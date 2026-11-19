@@ -92,8 +92,9 @@ std::shared_ptr<const HipOnflyQ6p> load_hip_onfly_q6p(const MappedModelFile& map
         hip_check(hipMalloc(&device, bytes), "onfly Q6P32 allocation");
         owner->copies.push_back({original, device, bytes, next_uma_owner_view_identity()});
         hip_check(hipMemcpy(device, rows_q6.data(), bytes, hipMemcpyHostToDevice), "onfly Q6P32 upload");
+        // Lossy unless every block was already 6-bit (then the copy equals the original and stays visible to the golden).
         q6p::register_tensor(original, {static_cast<const unsigned char*>(device), static_cast<std::uint32_t>(rows),
-            static_cast<std::uint32_t>(cols), q6p::Kind::q6p32});
+            static_cast<std::uint32_t>(cols), q6p::Kind::q6p32, verbatim.load() != rows * (cols / 32U)});
         owner->source_bytes += t.byte_size;
         owner->copy_bytes += bytes;
         owner->blocks += rows * (cols / 32U);

@@ -75,7 +75,7 @@ const Tensor* find(const void* original_address) noexcept {
     auto& r = registry();
     const std::shared_lock lock(r.mutex);
     const auto it = r.tensors.find(original_address);
-    if (it == r.tensors.end()) return nullptr;
+    if (it == r.tensors.end() || (it->second.lossy && iu4::suspended())) return nullptr;
     r.hits.fetch_add(1U, std::memory_order_relaxed);
     return &it->second;
 }
@@ -84,7 +84,8 @@ bool registered(const void* original_address) noexcept {
     if (!kernels_enabled()) return false;
     auto& r = registry();
     const std::shared_lock lock(r.mutex);
-    return r.tensors.contains(original_address);
+    const auto it = r.tensors.find(original_address);
+    return it != r.tensors.end() && !(it->second.lossy && iu4::suspended());
 }
 
 std::uint64_t hits() noexcept { return registry().hits.load(std::memory_order_relaxed); }

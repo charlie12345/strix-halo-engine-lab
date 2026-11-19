@@ -38,6 +38,9 @@ struct Tensor {
     const unsigned char* base = nullptr;  // device address of the Q6P32 rows (or the BF16 values)
     std::uint32_t rows = 0, cols = 0;
     Kind kind = Kind::q6p32;
+    // Load-time requantised copy (FAST decode, core/q6p_onfly.hpp) whose values differ from the Q8_0 original: hidden
+    // from find()/registered() inside an iu4::SuspendScope (the exact MTP golden replay), like the onfly INT4 copies.
+    bool lossy = false;
 };
 
 constexpr std::uint64_t q6p32_bytes(std::uint64_t rows, std::uint64_t cols) noexcept { return rows * (cols / 32U) * 26U; }

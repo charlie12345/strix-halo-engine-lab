@@ -161,9 +161,25 @@ void qwen_selection_and_census() {
     check(plan.setup_host_bytes == manifest.tensors[1].byte_size + s::q6p::q6p32_bytes(151936, 2560), "host staging = largest tensor");
     check(s::plan_onfly_q6p(manifest, nullptr).device_bytes == 0U, "off: no copies");
 }
+void lossy_copies_hidden_from_exact_golden() {
+    namespace q6p = strix::q6p;
+    static const unsigned char lossy_original[64] = {}, exact_original[64] = {}, copy[64] = {};
+    q6p::register_tensor(lossy_original, {copy, 2U, 32U, q6p::Kind::q6p32, true});
+    q6p::register_tensor(exact_original, {copy, 2U, 32U, q6p::Kind::q6p32, false});
+    check(q6p::find(lossy_original) && q6p::registered(lossy_original), "a lossy copy serves decode");
+    {
+        const q6p::iu4::SuspendScope golden;
+        check(!q6p::find(lossy_original) && !q6p::registered(lossy_original), "the exact golden replay does not see a lossy copy");
+        check(q6p::find(exact_original) && q6p::registered(exact_original), "an exact (pack) copy stays visible to the golden");
+    }
+    check(q6p::find(lossy_original) != nullptr, "the lossy copy returns after the golden scope");
+    q6p::unregister_tensor(lossy_original, copy);
+    q6p::unregister_tensor(exact_original, copy);
+}
 }  // namespace
 
 int main() {
+    lossy_copies_hidden_from_exact_golden();
     verbatim_blocks_are_identical();
     requantised_blocks();
     qwen_selection_and_census();

@@ -113,6 +113,7 @@ void product() {
     check(pr::resolve(pr::Name::quality, inputs).json().find("\"note\":\"quality: no quality rows for this model, using default\"") != std::string::npos &&
         pr::resolve(pr::Name::standard, inputs).json().find("\"note\"") == std::string::npos, "quality receipt names the default it runs");
     for (const auto& lever : pr::levers()) {
+<<<<<<< HEAD
         check(!lever.name.empty() && (!lever.option.empty() || !lever.env.empty() || lever.name == "prefill_f16wmma") && !lever.source.empty(), "editable table has provenance and a CLI or environment control");
         const bool exact_off = lever.name == "prefill_f16wmma" || lever.name == "hc_output_wmma";
         check(exact_off ? lever.value[0] == lever.off && lever.value[2] == lever.off : lever.value[0].empty() && lever.value[2].empty(),
@@ -120,6 +121,19 @@ void product() {
         check((exact_off ? lever.ready[1] && lever.value[1] == lever.builtin : !lever.ready[1]) && lever.runnable[1] == (lever.name == "qsa_budget" || lever.name == "moe_route_bf16" || lever.name == "gdn_fp16_chunk" ||
                 lever.name == "moe_route_prune" || exact_off),
             "QSA budget, MoE route storage, the GDN chunk route and the optional route prune are runnable");
+||||||| parent of 7a11e38a31 (FAST decode dense weights for Qwen MoE HIP: load-time Q6P32 copies (opt-in row decode_q6p))
+        check(!lever.name.empty() && (!lever.option.empty() || !lever.env.empty()) && !lever.source.empty(), "editable table has provenance and a CLI or environment control");
+        check(lever.value[0].empty() && lever.value[2].empty(), "default and quality leave every lever alone");
+        check(!lever.ready[1] && lever.runnable[1] == (lever.name == "qsa_budget" || lever.name == "moe_route_bf16" || lever.name == "gdn_fp16_chunk" ||
+                lever.name == "moe_route_prune"),
+            "QSA budget, MoE route storage, the GDN chunk route and the optional route prune are runnable");
+=======
+        check(!lever.name.empty() && (!lever.option.empty() || !lever.env.empty()) && !lever.source.empty(), "editable table has provenance and a CLI or environment control");
+        check(lever.value[0].empty() && lever.value[2].empty(), "default and quality leave every lever alone");
+        check(!lever.ready[1] && lever.runnable[1] == (lever.name == "qsa_budget" || lever.name == "moe_route_bf16" || lever.name == "gdn_fp16_chunk" ||
+                lever.name == "moe_route_prune" || lever.name == "decode_q6p"),
+            "QSA budget, MoE route storage, the GDN chunk route, the optional route prune and decode Q6P32 are runnable");
+>>>>>>> 7a11e38a31 (FAST decode dense weights for Qwen MoE HIP: load-time Q6P32 copies (opt-in row decode_q6p))
         check(!lever.provisional[0] && !lever.provisional[2] &&
             lever.provisional[1] == (lever.name == "qsa_budget" || lever.name == "moe_route_bf16" || lever.name == "gdn_fp16_chunk"),
             "fast QSA budget, MoE route storage and the GDN chunk route are provisional");

@@ -583,6 +583,10 @@ inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request
         }();
         (void)noted;
     }
+    // FAST decode dense Q6P32 copies (row decode_q6p: explicit environment or a profile column). A dense Q6P32 pack
+    // already supplies the copies of an emulated checkpoint, so the load-time conversion stays off beside it.
+    if (const auto* row = result.options.product_profile.find("decode_q6p"))
+        result.options.qwen_decode_q6p = row->value == "1" && enabled("STRIX_Q6P") && result.options.dense_q6p_pack_path.empty();
     // TURBO+ weight source: one resolver for the CLI and the server (both build their Options through this function).
     decline_profile_lowbit_on_batching(result.options, result.environment);
     result.options.turbo = strix::onfly_i4::resolve(request.options.turbo_request, [&](const char* name) -> const char* {

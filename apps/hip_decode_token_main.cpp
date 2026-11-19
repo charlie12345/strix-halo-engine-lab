@@ -44,6 +44,7 @@
 #include "strix/hip_q6p_pack.hpp"
 #include "strix/hip_qwen_router_bf16.hpp"
 #include "strix/hip_qwen_onfly_i4.hpp"
+#include "strix/hip_onfly_q6p.hpp"
 #include <map>
 #include "strix/qwen_router_bf16.hpp"
 #include "strix/hip_dense_trellis_pack.hpp"
@@ -2694,6 +2695,31 @@ static int run_decode_entry(
         auto views = shared_model_inventory.pinned_views;
         views.insert(views.end(), inventory.pinned_views.begin(), inventory.pinned_views.end());
         shared_model_inventory = strix::build_uma_owner_inventory(views);
+    }
+    // FAST decode dense weights (row decode_q6p): load-time Q6P32 copies of the Q8_0 dense decode projections and the head,
+    // admitted against shared storage like the router copy, registered before any kernel plan. Prefill keeps Q8_0.
+    const strix::OnflyQ6pSelect q6p_select = options.qwen_decode_q6p ? &strix::qwen_onfly_q6p_candidate : nullptr;
+    if (const auto q6p_plan = strix::plan_onfly_q6p(manifest, q6p_select); q6p_plan.device_bytes) {
+        (void)strix::plan_uma_reservation_growth(shared_model_inventory, q6p_plan.device_bytes, q6p_plan.setup_host_bytes,
+            {options.model_retained_budget, options.model_setup_peak_budget});
+        strix::decode_cli::PrefillCapabilities caps;
+        const auto free = strix::decode_cli::observe_prefill_memory(caps);
+        if ((free.available && q6p_plan.device_bytes + q6p_plan.setup_host_bytes > *free.available) ||
+            (free.gtt_limit && free.gtt_used && (*free.gtt_used > *free.gtt_limit ||
+                q6p_plan.device_bytes > *free.gtt_limit - *free.gtt_used)))
+            throw std::runtime_error("FAST decode Q6P32 copies exceed available UMA/GTT");
+    }
+    const auto onfly_q6p_owner = strix::load_hip_onfly_q6p(mapped, manifest, model_residency.binding(), q6p_select);
+    if (onfly_q6p_owner->active()) {
+        const auto inventory = onfly_q6p_owner->owner_inventory(onfly_q6p_owner);
+        auto views = shared_model_inventory.pinned_views;
+        views.insert(views.end(), inventory.pinned_views.begin(), inventory.pinned_views.end());
+        shared_model_inventory = strix::build_uma_owner_inventory(views);
+        optimization_profile_receipt += onfly_q6p_owner->receipt_json();
+        std::cerr << "decode Q6P32 copies: " << onfly_q6p_owner->copies.size() << " tensors, " << onfly_q6p_owner->source_bytes
+                  << " Q8_0 bytes -> " << onfly_q6p_owner->copy_bytes << " Q6P32 bytes in " << onfly_q6p_owner->convert_seconds
+                  << " s (" << onfly_q6p_owner->verbatim_blocks << "/" << onfly_q6p_owner->blocks << " blocks verbatim, "
+                  << onfly_q6p_owner->skipped << " already registered)\n";
     }
     // TURBO+ onfly INT4 g64 copies of the dense decode projections (--turbo-weights onfly): after the router copy, before any kernel plan.
     const auto onfly_i4_owner = strix::load_hip_qwen_onfly_i4(manifest, model_residency.binding(), options.turbo,

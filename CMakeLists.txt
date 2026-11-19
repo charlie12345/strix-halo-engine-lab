@@ -3227,6 +3227,12 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-iu4-gptq-tests)
     add_test(NAME strix-iu4-gptq-tests COMMAND strix-iu4-gptq-tests)
     set_tests_properties(strix-iu4-gptq-tests PROPERTIES LABELS "cpu")
+    add_executable(strix-q6p-onfly-tests tests/q6p_onfly_tests.cpp)
+    target_link_libraries(strix-q6p-onfly-tests PRIVATE strix_core)
+    target_include_directories(strix-q6p-onfly-tests PRIVATE src)
+    strix_target_warnings(strix-q6p-onfly-tests)
+    add_test(NAME strix-q6p-onfly-tests COMMAND strix-q6p-onfly-tests)
+    set_tests_properties(strix-q6p-onfly-tests PROPERTIES LABELS "cpu")
     add_executable(strix-onfly-i4-route-tests tests/onfly_i4_route_tests.cpp)
     target_link_libraries(strix-onfly-i4-route-tests PRIVATE strix_core strix_serve)
     target_include_directories(strix-onfly-i4-route-tests PRIVATE src)
@@ -5289,6 +5295,7 @@ int main() { return 0; }"
         src/hip_qwen_router_bf16.cpp
         src/hip_qwen_onfly_i4.cpp
         src/hip_lowbit_iu4_copies.cpp
+        src/hip_onfly_q6p.cpp
         src/hip_dense_trellis_pack.cpp
         src/hip_runtime_allocator.cpp
         src/hip_sampled_target_logits_reader.cpp

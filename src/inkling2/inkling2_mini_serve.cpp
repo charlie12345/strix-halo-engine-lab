@@ -143,6 +143,7 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     out.attn_projected_bias = mini_attn_projected_bias(resolution);
     out.screened_head = resolution.selected(kMiniScreenedVariant) || mini_screened_head(resolution);
     out.controller_one_plane = mini_controller_one_plane(resolution);
+    out.dense_a4w4 = mini_dense_a4w4(resolution);
     if (out.checkpoint.empty()) throw std::invalid_argument("Inkling requires --checkpoint FILE");
     if (out.tokenizer.empty())
         out.tokenizer = (std::filesystem::path(out.checkpoint).parent_path() / "tokenizer.json").string();

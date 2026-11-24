@@ -250,7 +250,16 @@ constexpr profile::Lever mini_integer_measurement_lever(std::string_view name, s
                           {"w4a8", "signed-w4a8-g32-v1"}, {"w4a4", "signed-w4a4-g32-v1"}}},
             .omit_off_from_ladder = true};
 }
-inline constexpr std::array<profile::Lever, 24> kMiniLevers{{
+// Bit-changing TURBO lever: the prompt-side attention projections of multi-row HIP prefill chunks on the rotated A4W4
+// class (core/iu4a4_projections.hpp, dense-iu4a4-rot-v1; one quantise pass + one GEMM per call over a rotated image of
+// the call's BF16 weights built at load). Value = the projections it covers: "all", or letters of q (query), r
+// (relative), g (output gate), k (key + key taps), v (value + value taps), o (output, gate fused into the quantiser).
+// TURBO "all" runs in the prefill regimes of its ladder rows below; STRIX_INK_DENSE_A4W4 selects it explicitly.
+inline constexpr std::string_view kMiniDenseA4w4 = "inkling2-mini-dense-a4w4@1";
+// Projections of the A4W4 dense lever, one bit each (letters q r g k v o); taps ride with their key / value projection.
+inline constexpr unsigned kMiniDenseQuery = 1U, kMiniDenseRelative = 2U, kMiniDenseGate = 4U, kMiniDenseKey = 8U,
+                          kMiniDenseValue = 16U, kMiniDenseOutput = 32U, kMiniDenseAll = 63U;
+inline constexpr std::array<profile::Lever, 25> kMiniLevers{{
     {kMiniMoeW4a4, "STRIX_INK_MOE_W4A4", "", {"", "r2", "", "iu4"}, "0", profile::Kind::bit_changing,
      {false, true, false, true}, {false, true, false, true}, "r2", "0",
      "FAST r2 (CUDA sm_120, prompt prefill) in the regimes of its sealed promotion band (kMiniLadder); elsewhere the tier "
@@ -372,6 +381,12 @@ inline constexpr std::array<profile::Lever, 24> kMiniLevers{{
     mini_integer_measurement_lever(kMiniIntegerPrefillMoe, "STRIX_INK_INTEGER_PREFILL_MOE"),
     mini_integer_measurement_lever(kMiniIntegerDecodeDense, "STRIX_INK_INTEGER_DECODE_DENSE"),
     mini_integer_measurement_lever(kMiniIntegerDecodeMoe, "STRIX_INK_INTEGER_DECODE_MOE"),
+    {kMiniDenseA4w4, "STRIX_INK_DENSE_A4W4", "", {"", "", "", "all"}, "0", profile::Kind::bit_changing,
+     {false, false, false, true}, {false, false, false, true}, "", "0",
+     "TURBO all declared on top of TURBO iu4 experts, gate v2 prefill (16 held-out prose windows, 1,008 rows, routes "
+     "replayed): KL 0.0417, top-1 0.8879, dNLL +0.0113, free route-flip ratio 7.76 (iu4 experts alone: KL 0.0173, top-1 "
+     "0.9266); per projection over the experts: o +0.0172 KL, v +0.0072, g +0.0030, q +0.0026, k +0.0016, r +0.0013",
+     false, {}, true, {}, {{{"0", "v1"}, {"all", "v1"}}}},
 }};
 
 // TURBO prefill timing of the iu4 cell on gfx1151 (one node, one binary for the CLI and strix-serve, prompt prefill time
@@ -437,7 +452,16 @@ inline constexpr std::string_view kMiniSp4AttnGate =
 // 0.9940, dNLL +0.0015; free-running KL 0.0041, top-1 0.9732, dNLL -0.0035, route flips x1.08 of the null. ABBA on the
 // gate binary, prefill ms, W4A4 0 / r2: 8,217 tokens x1.160, 32,793 tokens x1.152. Shorter prompts (chunks below
 // 8,192 rows), longer ones, more lanes and the server keep the tier below.
-inline constexpr std::array<profile::LadderRow, 6> kMiniLadder{{
+// TURBO prefill timing of the dense A4W4 cell on gfx1151 (one node, one binary, CLI, TURBO iu4 experts with and without
+// the cell, interleaved, medians): prompts of 4,309 tokens 1,849 -> 1,775 ms (x1.0418), 8,236 tokens 3,578 -> 3,436 ms
+// (x1.0412), 32,760 tokens 16,549 -> 16,009 ms (x1.0337); re-measured 8,382 tokens 3,501 / 3,589 -> 3,417 / 3,416 ms
+// (x1.038, ABBA). A band takes the lower speedup of its two ends, rounded down; prompts below 4,309 or above 32,760
+// tokens are unmeasured and keep the BF16 tile.
+inline constexpr std::string_view kMiniDenseA4w4PrefillReceipt =
+    "dense-iu4a4-rot-v1 attention projections prefill timing, gfx1151, CLI, TURBO with/without, prompts of 4,309..32,760 tokens";
+inline constexpr std::string_view kMiniDenseA4w4Gate =
+    "Gate v2 prefill on the TURBO iu4 expert composition, 16 replayed prose windows, 1,008 scored rows (KL 0.0417).";
+inline constexpr std::array<profile::LadderRow, 8> kMiniLadder{{
     {.lever = kMiniLowBitHead, .value = "sp4t-attn", .tier = profile::Name::fast, .phase = profile::Phase::decode,
      .device = "gfx1151", .min_context = 175, .max_context = 32832, .min_lanes = 1, .max_lanes = 1,
      .speedup = 1.04, .noise = 0.03, .receipt = kMiniSp4AttnDecodeReceipt, .identity = "sp4t-attention-head-v1",
@@ -454,6 +478,14 @@ inline constexpr std::array<profile::LadderRow, 6> kMiniLadder{{
      .device = "gfx1151", .min_context = 8237, .max_context = 35170, .min_lanes = 1, .max_lanes = 1,
      .speedup = 1.068, .noise = 0.01, .receipt = kMiniIu4PrefillReceipt, .identity = "v1", .band_bound = true,
      .band_evidence = {{8234, 8236, 35170, 35170}, {}, kMiniIu4Gate}},
+    {.lever = kMiniDenseA4w4, .value = "all", .tier = profile::Name::turbo, .phase = profile::Phase::prefill,
+     .device = "gfx1151", .min_context = 4309, .max_context = 8236, .min_lanes = 1, .max_lanes = 1,
+     .speedup = 1.041, .noise = 0.01, .receipt = kMiniDenseA4w4PrefillReceipt, .identity = "v1", .band_bound = true,
+     .band_evidence = {{4309, 4309, 8236, 8236}, {}, kMiniDenseA4w4Gate}},
+    {.lever = kMiniDenseA4w4, .value = "all", .tier = profile::Name::turbo, .phase = profile::Phase::prefill,
+     .device = "gfx1151", .min_context = 8237, .max_context = 32760, .min_lanes = 1, .max_lanes = 1,
+     .speedup = 1.033, .noise = 0.01, .receipt = kMiniDenseA4w4PrefillReceipt, .identity = "v1", .band_bound = true,
+     .band_evidence = {{8236, 8236, 32760, 32760}, {}, kMiniDenseA4w4Gate}},
     profile::promotion_band("inkling2-mini-cuda-w4a4-r2-prefill-fast"),
     profile::promotion_band("inkling2-mini-cuda-decode-split-fast"),
 }};

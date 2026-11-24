@@ -8,6 +8,12 @@
 #include "strix/profile/all_on_engaged.hpp"
 
 #include <iostream>
+#include "core/iu4a4_projections.hpp"
+
+#include <algorithm>
+#include <array>
+#include <type_traits>
+#include <variant>
 
 namespace strix::inkling2 {
 
@@ -170,6 +176,106 @@ struct MiniPreparedHipProjectedBackend : MiniPreparedHipBackend {
 // The resident image backend for a visit whose flash projects the relative bias.
 struct MiniPreparedHipImageProjectedBackend : MiniPreparedHipImageBackend {
     bool relative_bias_in_attention(unsigned) const { return true; }
+};
+
+// The A4W4 dense lever's load-time state (kMiniDenseA4w4): the rotated call images of the resident backend, keyed by
+// the BF16 weights of their segments, and the quantised-row workspace. Calls of at least min_rows rows use it.
+struct MiniHipDenseA4w4 {
+    std::span<const core::iu4a4_projections::SegmentKey> keys;
+    std::span<const core::iu4a4_projections::Layout> layouts;
+    std::span<const core::iu4a4_projections::Image> images;
+    core::iu4a4_projections::Workspace workspace{};
+    unsigned min_rows = 2U;
+};
+
+// Base (an image backend above) with the A4W4 dense lever: a call whose projections hold every segment of one image
+// runs those on the image (one quantise pass + one GEMM, core/iu4a4_projections.hpp) and its other projections on
+// Base; the output projection quantises gate(attended, gate_logits) in the same pass (gated_linear). a4w4 null, a
+// shorter call or no matching image: Base's routes, unchanged.
+template <class Base>
+struct MiniPreparedHipA4w4 : Base {
+    const MiniHipDenseA4w4* a4w4 = nullptr;
+
+    hipError_t linear(const float* input, unsigned width, unsigned rows, std::span<const MiniAttentionLinear> views) const {
+        namespace ip = core::iu4a4_projections;
+        unsigned index[ip::kMaxSegments]{};
+        const unsigned image = matched(width, rows, views, index);
+        if (image == ip::kNoImage) return Base::linear(input, width, rows, views);
+        if (auto status = run(input, nullptr, width, rows, image, views, index); status != hipSuccess) return status;
+        std::array<MiniAttentionLinear, kMaxCall> rest{};
+        std::size_t count = 0;
+        const unsigned* first = index;
+        const unsigned* last = index + a4w4->layouts[image].count;
+        for (std::size_t i = 0; i < views.size(); ++i)
+            if (std::find(first, last, static_cast<unsigned>(i)) == last) rest[count++] = views[i];
+        return count == 0U ? hipSuccess : Base::linear(input, width, rows, std::span(rest).first(count));
+    }
+
+    template <class Linear>
+    bool gated_linear_admits(unsigned width, unsigned rows, std::span<const Linear> call) const {
+        unsigned index[core::iu4a4_projections::kMaxSegments]{};
+        const auto views = bf16_views(call);
+        if (views.count != call.size()) return false;
+        const unsigned image = matched(width, rows, std::span(views.rows).first(views.count), index);
+        return image != core::iu4a4_projections::kNoImage && a4w4->layouts[image].count == call.size();
+    }
+    template <class Linear>
+    hipError_t gated_linear(const float* attended, const float* gate_logits, unsigned width, unsigned rows,
+                            std::span<const Linear> call) const {
+        unsigned index[core::iu4a4_projections::kMaxSegments]{};
+        const auto views = bf16_views(call);
+        const std::span<const MiniAttentionLinear> all = std::span(views.rows).first(views.count);
+        const unsigned image = views.count == call.size() ? matched(width, rows, all, index) : core::iu4a4_projections::kNoImage;
+        if (image == core::iu4a4_projections::kNoImage) return hipErrorInvalidValue;
+        return run(attended, gate_logits, width, rows, image, all, index);
+    }
+
+private:
+    static constexpr std::size_t kMaxCall = 16U;
+    struct Views {
+        std::array<MiniAttentionLinear, kMaxCall> rows{};
+        std::size_t count = 0;
+    };
+    // The BF16 projections of a call (a compact resident weight has no image: such a call keeps its route).
+    template <class Linear>
+    static Views bf16_views(std::span<const Linear> call) {
+        Views out;
+        for (const auto& projection : call) {
+            if (out.count == kMaxCall) return {};
+            MiniAttentionLinear view{};
+            if constexpr (std::is_same_v<Linear, MiniAttentionLinear>) {
+                view = projection;
+            } else {
+                const auto* bits = std::get_if<const std::uint16_t*>(&projection.weights);
+                if (!bits) return {};
+                view.weights = *bits;
+                view.outputs = projection.outputs;
+                view.output = projection.output;
+            }
+            out.rows[out.count++] = view;
+        }
+        return out;
+    }
+    unsigned matched(unsigned width, unsigned rows, std::span<const MiniAttentionLinear> views,
+                     unsigned (&index)[core::iu4a4_projections::kMaxSegments]) const {
+        namespace ip = core::iu4a4_projections;
+        if (!a4w4 || rows < a4w4->min_rows || views.empty() || views.size() > kMaxCall) return ip::kNoImage;
+        const unsigned image = ip::match_call<MiniAttentionLinear>(a4w4->keys, a4w4->layouts, views, index);
+        if (image == ip::kNoImage || image >= a4w4->images.size() || a4w4->layouts[image].in != width ||
+            !ip::admits(a4w4->images[image], rows, a4w4->workspace, false))
+            return ip::kNoImage;
+        return image;  // the image holds each matrix as stored (its row pitch included): keyed by the weights pointer
+    }
+    hipError_t run(const float* x0, const float* x1, unsigned width, unsigned rows, unsigned image,
+                   std::span<const MiniAttentionLinear> views,
+                   const unsigned (&index)[core::iu4a4_projections::kMaxSegments]) const {
+        namespace ip = core::iu4a4_projections;
+        const auto& im = a4w4->images[image];
+        float* outputs[ip::kMaxSegments]{};
+        for (unsigned s = 0; s < im.layout.count; ++s) outputs[s] = views[index[s]].output;
+        return ip::enqueue_call(x0, x1, width, rows, im, std::span<float* const>(outputs, im.layout.count),
+                                views[index[0]].round_bf16, a4w4->workspace, this->stream);
+    }
 };
 
 }  // namespace detail

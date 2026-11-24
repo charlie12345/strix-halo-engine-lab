@@ -86,6 +86,8 @@ struct MiniServeOptions {
     MiniSpeculationPolicy speculation_policy{};  // the resolved rule (mini_speculation_line)
     // SCL as the command line resolves it (quality::scl::resolve over mini_scl_defaults); the served cohort declines it.
     quality::scl::Params scl{};
+    // Resolved A4W4 dense lever (mini_dense_a4w4 role bits, 0 = off): the served prefill runs what the CLI runs.
+    unsigned dense_a4w4 = 0U;
 };
 
 // The served speculation field of the startup and model lines: off, auto, or declined (requested, not admitted).

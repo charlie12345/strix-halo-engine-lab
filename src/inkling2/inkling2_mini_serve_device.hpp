@@ -164,9 +164,14 @@ inline MiniServeCohort make_mini_device_cohort(
                                            moe_core::grouped_w4a4::Activations::iu4_rot,
                                            MiniPromptExecution{scope.cost_device, opt.context, chunk}))
                 decoder->set_moe_w4a4(moe_core::grouped_w4a4::Activations::iu4_rot);
+            // The same for the A4W4 dense projections (their rotated images).
+            if (const unsigned roles = mini_prompt_dense_may_select(weight_options, scope.device_class,
+                                                                    MiniPromptExecution{scope.cost_device, opt.context, chunk});
+                roles != 0U)
+                static_cast<void>(decoder->set_dense_a4w4(roles));
 #endif
             levers = configure_mini_decoder(*decoder, opt.moe_w4a4, opt.combine_image, opt.prepared_round_fold,
-                                            opt.attn_projected_bias, opt.screened_head, opt.verify_rows);
+                                            opt.attn_projected_bias, opt.screened_head, opt.verify_rows, opt.dense_a4w4);
             // Admitted speculation: one-lane verify windows on any slot (per-slot tapes count in the slot's bytes). The
             // decoder declines windows on a calibrated low-bit target (mini_speculation_policy never requests both).
             windows = decoder->set_slot_windows(wants_windows);
@@ -258,18 +263,22 @@ inline MiniServeCohort make_mini_device_cohort(
             if (!kMiniProfile.ladder.empty()) {
                 const auto select_prompt = [options = weight_options, device = scope.device_class,
                                             product = scope.cost_device, context = opt.context, chunk, route](
-                                               std::uint64_t tokens, std::uint64_t positions, bool receipt) {
+                                               std::uint64_t tokens, std::uint64_t positions, bool receipt,
+                                               profile::Resolution* selected) {
                     const auto run = mini_served_prompt_execution({product, context, chunk}, kServeHip && route,
                                                                   tokens, positions);
-                    return mini_prompt_moe(options, device, tokens, receipt, nullptr, run);
+                    return mini_prompt_moe(options, device, tokens, receipt, selected, run);
                 };
+                // The prompt-size cells of one request: the MoE arithmetic class and the A4W4 dense projections.
                 policy = [select_prompt](MiniResidentDecoder& resident, const serve::CohortPrefillScope& request,
                                          bool first) {
-                    resident.set_moe_w4a4(select_prompt(request.prompt_rows, request.positions, first));
+                    profile::Resolution selected;
+                    resident.set_moe_w4a4(select_prompt(request.prompt_rows, request.positions, first, &selected));
+                    static_cast<void>(resident.set_dense_a4w4(mini_dense_a4w4(selected)));
                 };
                 // Route classification and execution resolve the same request. Integer prompts keep their solo pass.
                 decoder->set_prompt_integer_rows([select_prompt](std::uint64_t tokens, std::uint64_t positions) {
-                    return select_prompt(tokens, positions, false) == moe_core::grouped_w4a4::Activations::iu4_rot;
+                    return select_prompt(tokens, positions, false, nullptr) == moe_core::grouped_w4a4::Activations::iu4_rot;
                 });
             }
             // A forward's row budget holds a lone lane's whole window even under --slots 1 (the verify width is not the
@@ -355,6 +364,7 @@ inline MiniServeCohort make_mini_device_cohort(
               << " verify_rows "
               << mini_verify_rows_name(mini_served_verify_rows(levers.verify_rows, lanes), opt.verify_rows)
               << " down_image " << mini_down_image_name(levers.down_image, opt.combine_image)
+              << " dense_a4w4 " << (levers.dense_a4w4 ? opt.dense_a4w4 : 0U)
               << " head " << mini_head_field(levers.head)
               << " experts " << (opt.experts_nvfp4 ? "nvfp4" : "checkpoint")
               << " speculation " << (windows ? "auto" : opt.speculation_requested ? "declined" : "off")

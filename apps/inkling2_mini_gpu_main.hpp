@@ -53,7 +53,8 @@ public:
                      bool controller_one_plane = false, bool attn_projected_bias = false, bool screened_head = false,
                      unsigned verify_rows = 0U, MiniLowBitRows lowbit = {}, bool plain_program = false,
                      const char* dflash = nullptr, bool block_wins_ties = false, bool decode_split = false,
-                     MiniIntegerSelection integer = {}, profile::Name tier = profile::Name::standard)
+                     MiniIntegerSelection integer = {}, profile::Name tier = profile::Name::standard,
+                     unsigned dense_a4w4 = 0U)
         : decoder_(load.checkpoint, load.positions, load.prefill_chunk, load.packed_decode, step_graphs, storage,
                    load.verify_rows, dspark != nullptr || dflash != nullptr || load.scl, 1U, load.prefill_tail, narrow_experts, controller_one_plane, false, lowbit, 0U,
                    load.verify_rows > kMiniMaxVerifyRows &&
@@ -61,7 +62,8 @@ public:
           projected_bias_(attn_projected_bias), block_wins_ties_(block_wins_ties) {
         decoder_.set_integer_projection(integer, tier);
         const auto levers = configure_mini_decoder(decoder_, moe_w4a4, combine_image, prepared_round_fold,
-                                                   attn_projected_bias, screened_head, verify_rows);
+                                                   attn_projected_bias, screened_head, verify_rows, dense_a4w4);
+        std::cerr << "Inkling dense_a4w4 " << (levers.dense_a4w4 ? dense_a4w4 : 0U) << '\n';
         require_mini_calibrated_cli_slot(lowbit, decoder_.slot_bytes());
         std::cerr << "Inkling down_image " << mini_down_image_name(levers.down_image, combine_image) << '\n';
         std::cerr << "Inkling prepared_round_fold " << mini_round_fold_name(levers.prepared_round_fold, prepared_round_fold)
@@ -348,8 +350,8 @@ inline void run_gate(const char* checkpoint, const Options& options, std::span<c
     for (const auto& window : windows) {
         if (!kMiniProfile.ladder.empty()) {
             const auto prompt_tokens = mode == session::HeadGateMode::decode ? window.ids.size() - options.gate_rows : window.ids.size();
-            decoder.set_moe_w4a4(mini_prompt_moe(options.weights, device, prompt_tokens, true, nullptr,
-                                                 MiniPromptExecution{product, positions, static_cast<std::uint32_t>(max_rows)}));
+            mini_prompt_select(decoder, options.weights, device, prompt_tokens, true,
+                               MiniPromptExecution{product, positions, static_cast<std::uint32_t>(max_rows)});
         }
         const auto dump = out / (window.name + "-" + options.gate_arm + ".f32");
         const auto ids_dump = out / (window.name + "-" + options.gate_arm + ".ids");
@@ -713,7 +715,7 @@ int main(int argc, char** argv) {
                 return std::make_unique<cli::DeviceCliDecoder>(load, step_graphs, loaded->plan.roles(), dspark,
                     moe_w4a4, combine_image, round_fold, narrow, controller_one_plane, projected_bias, screened_head,
                     verify_rows, std::move(lowbit), plain_program, dflash, block_arm.wins_ties, decode_split,
-                    integer, options.tier.profile);
+                    integer, options.tier.profile, mini_dense_a4w4(options.tier));
             });
             const bool pack_declined = weight_options.governed_sp4 &&
                                        loaded->plan.head_storage != strix::weight::kSP4TWeightStorage;

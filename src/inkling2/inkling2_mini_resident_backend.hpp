@@ -2,6 +2,7 @@
 
 #include "core/resident_q8_rows.hpp"
 #include "core/row_transforms.hpp"
+#include "strix/profiles/inkling2_mini.hpp"
 #include "strix/device/runtime.hpp"
 #include "strix/env_flags.hpp"
 #include "inkling2_mini_calibration.hpp"
@@ -21,6 +22,7 @@
 #include <cstdio>
 #include <memory>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -488,6 +490,24 @@ public:
         static_cast<void>(enabled);
 #endif
     }
+    // A4W4 dense lever (kMiniDenseA4w4; roles = mini_dense_a4w4 bits, 0 = off): HIP builds a rotated image of every
+    // covered attention call of every layer on the first selection of a role set (from the resident BF16 weights; a
+    // compact resident load has none and declines) and multi-row prefill chunks run those calls on it. Off (a prompt
+    // outside the ladder rows) keeps the images for the next prompt. CUDA declines. True when active.
+    bool set_dense_a4w4(unsigned roles) {
+#if defined(__HIPCC__)
+        if (roles != 0U && roles != a4w4_roles_) {
+            a4w4_roles_ = roles;
+            build_dense_a4w4(roles);
+        }
+        a4w4_on_ = roles != 0U && !a4w4_images_.empty();
+        return a4w4_on_;
+#else
+        static_cast<void>(roles);
+        return false;
+#endif
+    }
+
     bool set_combine_image(bool selected) {
 #if defined(__HIPCC__)
         if (!selected || moe_nan_seen_) return moe_nan_seen_.has_value();
@@ -1054,8 +1074,9 @@ private:
                                                 workspace(splits).size(), splits))
                 check(hipErrorInvalidValue);
         };
-        const detail::MiniResidentGqaBackend<detail::MiniPreparedHipImageBackend> adapter{
-            {{{stream_}, prepared_round_fold_}, operand_image}, gate_order_null_ ? &null_applications_ : nullptr, lowbit_arithmetic_, integer_dense};
+        const detail::MiniResidentGqaBackend<detail::MiniPreparedHipA4w4<detail::MiniPreparedHipImageBackend>> adapter{
+            {{{{stream_}, prepared_round_fold_}, operand_image}, chunk_a4w4_ ? &a4w4_ : nullptr},
+            gate_order_null_ ? &null_applications_ : nullptr, lowbit_arithmetic_, integer_dense};
         const auto prepare_with = [&](const auto& body) { return body(adapter); };
         auto* operand_failure = failure;
         const auto launch_group = [&](const MiniResidentAttentionGroup& group, std::size_t base) {
@@ -1259,8 +1280,9 @@ private:
             if (single && !adapter.null_applications && route_.attention_rows >= rows &&
                 mini_hip_bias_in_attention(rows, key_splits(image_of(*single, 0U)), device_position,
                                            work.relative_features, bias_weights)) {
-                const detail::MiniResidentGqaBackend<detail::MiniPreparedHipImageProjectedBackend> projected{
-                    {{{{stream_}, prepared_round_fold_}, operand_image}}, nullptr, lowbit_arithmetic_, integer_dense};
+                const detail::MiniResidentGqaBackend<detail::MiniPreparedHipA4w4<detail::MiniPreparedHipImageProjectedBackend>>
+                    projected{{{{{{stream_}, prepared_round_fold_}, operand_image}}, chunk_a4w4_ ? &a4w4_ : nullptr}, nullptr,
+                              lowbit_arithmetic_, integer_dense};
                 check(prepare(projected));
                 check(enqueue_mini_hip_attention_projected<true>(visit, image_of(*single, 0U), cache_of(*single),
                                                                  work.relative_features, bias_weights, failure, stream_));
@@ -1576,6 +1598,96 @@ private:
     }
 
 #if defined(__HIPCC__)
+    // Rotated images of the covered attention calls of every layer (one image per call: its selected projections in
+    // call order), built from the resident BF16 matrices.
+    void build_dense_a4w4(unsigned roles) {
+        namespace ip = core::iu4a4_projections;
+        using Role = MiniAttentionProjection;
+        a4w4_keys_.clear();
+        a4w4_layouts_.clear();
+        a4w4_images_.clear();
+        a4w4_codes_.clear();
+        a4w4_steps_.clear();
+        a4w4_ = {};
+        if (roles == 0U || weights_.compact()) return;
+        unsigned widest = 0U;
+        struct Member {
+            Role role;
+            unsigned bit;
+        };
+        const auto add = [&](unsigned layer, std::initializer_list<Member> group) {
+            std::array<Role, ip::kMaxSegments> chosen{};
+            std::array<unsigned, ip::kMaxSegments> outputs{};
+            unsigned count = 0U;
+            for (const auto& member : group)
+                if ((roles & member.bit) != 0U) {
+                    chosen[count] = member.role;
+                    outputs[count++] = mini_attention_projection_spec(member.role).output_width;
+                }
+            if (count == 0U) return;
+            const unsigned in = mini_attention_projection_spec(chosen[0]).input_width;
+            const ip::Layout layout = ip::make_layout(in, std::span<const unsigned>(outputs.data(), count));
+            if (!layout.admitted()) throw std::runtime_error("Inkling 2 Mini: dense A4W4 call layout refused");
+            ip::Bf16Segments source{};
+            source.layout = layout;
+            const auto image = static_cast<unsigned>(a4w4_images_.size());
+            for (unsigned s = 0; s < count; ++s) {
+                const auto spec = mini_attention_projection_spec(chosen[s]);
+                const std::string name = "layers." + std::to_string(layer) + "." + std::string(spec.tensor_suffix);
+                const std::uint16_t* data = nullptr;
+                std::size_t pitch = spec.input_width;
+                if (chosen[s] == Role::output) {  // resident with a row pitch (mini_device_projection_weights reads it so)
+                    const auto view = weights_.bf16_rows(name);
+                    if (view.rows != spec.output_width || view.columns != spec.input_width ||
+                        view.row_bytes % sizeof(std::uint16_t) != 0U || view.row_bytes / sizeof(std::uint16_t) < in)
+                        throw std::runtime_error("Inkling 2 Mini: dense A4W4 weight shape: " + name);
+                    data = view.data;
+                    pitch = static_cast<std::size_t>(view.row_bytes) / sizeof(std::uint16_t);
+                } else {
+                    const auto view = weights_.bf16(name);
+                    if (view.size() != std::size_t{spec.input_width} * spec.output_width)
+                        throw std::runtime_error("Inkling 2 Mini: dense A4W4 weight shape: " + name);
+                    data = view.data();
+                }
+                if (spec.input_width != in) throw std::runtime_error("Inkling 2 Mini: dense A4W4 call widths differ: " + name);
+                source.weights[s] = data;
+                source.pitch[s] = pitch;
+                a4w4_keys_.push_back({data, image, s});
+            }
+            auto& codes = a4w4_codes_.emplace_back(layout.weight_code_bytes());
+            auto& steps = a4w4_steps_.emplace_back(layout.weight_step_bytes() / sizeof(float));
+            check(ip::enqueue_build_image(source, codes.data(), steps.data(), stream_));
+            a4w4_layouts_.push_back(layout);
+            a4w4_images_.push_back({codes.data(), steps.data(), layout});
+            widest = std::max(widest, in);
+        };
+        // The calls of enqueue_prepared_gqa: a local layer projects query, relative, sink, gate, key and value from one
+        // input in one call (the sink keeps the BF16 route: 24 outputs); a full layer makes three calls (query group,
+        // key + key taps, value + value taps). The output projection is its own call.
+        for (unsigned layer = 0; layer < kPhysicalLayers; ++layer) {
+            if (is_full_attention(layer)) {
+                add(layer, {{Role::query, kMiniDenseQuery}, {Role::relative, kMiniDenseRelative},
+                            {Role::output_gate, kMiniDenseGate}});
+                add(layer, {{Role::key, kMiniDenseKey}, {Role::key_taps, kMiniDenseKey}});
+                add(layer, {{Role::value, kMiniDenseValue}, {Role::value_taps, kMiniDenseValue}});
+            } else {
+                add(layer, {{Role::query, kMiniDenseQuery}, {Role::relative, kMiniDenseRelative},
+                            {Role::output_gate, kMiniDenseGate}, {Role::key, kMiniDenseKey}, {Role::value, kMiniDenseValue}});
+            }
+            add(layer, {{Role::output, kMiniDenseOutput}});
+        }
+        mini_gpu::synchronize(stream_);
+        if (a4w4_images_.empty()) return;
+        a4w4_act_codes_.emplace(ip::workspace_code_bytes(max_rows_, widest));
+        a4w4_act_u_.emplace(ip::workspace_u_bytes(max_rows_, widest) / sizeof(std::uint32_t));
+        a4w4_act_base_.emplace(ip::workspace_base_bytes(max_rows_) / sizeof(float));
+        a4w4_.keys = a4w4_keys_;
+        a4w4_.layouts = a4w4_layouts_;
+        a4w4_.images = a4w4_images_;
+        a4w4_.workspace = {a4w4_act_codes_->data(), a4w4_act_u_->data(), a4w4_act_base_->data(), max_rows_, widest};
+        std::fprintf(stderr, "Inkling dense_a4w4 roles %u images %zu\n", roles, a4w4_images_.size());
+    }
+
     // Rotated images of both expert projections of every admitted layer (gate/up in the paired column order), built once
     // from the resident matrices; a layer whose matrices do not sit at one code stride keeps the BF16 tile.
     void build_iu4_images() {
@@ -1642,6 +1754,7 @@ private:
                                           integer_ && integer_->moe_active(integer_kind_));
 #if defined(__HIPCC__)
         chunk_iu4_ = iu4_on_ && kind == MiniAppendKind::prefill && rows > 1U;
+        chunk_a4w4_ = a4w4_on_ && kind == MiniAppendKind::prefill && rows > 1U;
 #else
         chunk_w4a4_ = mini_w4a4_rows(moe_w4a4_, kind);
 #endif
@@ -1840,6 +1953,18 @@ private:
     std::deque<mini_gpu::Buffer<std::uint8_t>> iu4_codes_;  // deque: Buffer is not movable
     std::deque<mini_gpu::Buffer<float>> iu4_steps_;
     std::optional<mini_gpu::Buffer<std::uint8_t>> moe_nvfp4_;  // A4 activation images of a pass (grouped_iu4a4::act_bytes)
+    // A4W4 dense lever: call images (deque: Buffer is not movable), their keys / layouts, the row workspace.
+    unsigned a4w4_roles_ = 0U;
+    bool a4w4_on_ = false, chunk_a4w4_ = false;  // images built, this chunk
+    std::deque<mini_gpu::Buffer<std::uint8_t>> a4w4_codes_;
+    std::deque<mini_gpu::Buffer<float>> a4w4_steps_;
+    std::vector<core::iu4a4_projections::SegmentKey> a4w4_keys_;
+    std::vector<core::iu4a4_projections::Layout> a4w4_layouts_;
+    std::vector<core::iu4a4_projections::Image> a4w4_images_;
+    std::optional<mini_gpu::Buffer<std::uint8_t>> a4w4_act_codes_;
+    std::optional<mini_gpu::Buffer<std::uint32_t>> a4w4_act_u_;
+    std::optional<mini_gpu::Buffer<float>> a4w4_act_base_;
+    detail::MiniHipDenseA4w4 a4w4_{};
 #endif
     core::LowBitArithmetic lowbit_arithmetic_;
     std::optional<MiniIntegerBindings> integer_;

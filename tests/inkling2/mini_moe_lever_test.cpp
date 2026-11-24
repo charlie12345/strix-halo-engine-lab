@@ -54,12 +54,13 @@ struct PresetEnv {
 // Hermetic environment: only the Inkling switches under test, when given.
 profile::Inputs inputs(profile::Name tier, const char* value = nullptr, const char* image = nullptr,
                        const char* fold = nullptr, const char* narrow = nullptr,
-                       const char* controller = nullptr) {
+                       const char* controller = nullptr, const char* dense = nullptr) {
     profile::Inputs in;
     in.profile = tier;
-    in.env = [value, image, fold, narrow, controller](const char* key) -> const char* {
+    in.env = [value, image, fold, narrow, controller, dense](const char* key) -> const char* {
         if (std::strcmp(key, "STRIX_INK_MOE_W4A4") == 0) return value;
         if (std::strcmp(key, "STRIX_INK_COMBINE_IMAGE") == 0) return image;
+        if (std::strcmp(key, "STRIX_INK_DENSE_A4W4") == 0) return dense;
         if (std::strcmp(key, "STRIX_INK_PREPARED_ROUND_FOLD") == 0) return fold;
         if (std::strcmp(key, "STRIX_MOE_EXPERTS_NVFP4") == 0) return narrow;
         return std::strcmp(key, "STRIX_INK_CONTROLLER_PLANES") == 0 ? controller : nullptr;
@@ -439,7 +440,60 @@ struct FakeDecoder {
         return mini::mini_select_head(selected, [this] { ++screen_builds; return builds; });
     }
     unsigned set_verify_rows(unsigned selected) { verify = selected; return selected < verifies ? selected : verifies; }
+    unsigned dense = 0xFFU;
+    bool set_dense_a4w4(unsigned roles) { dense = roles; return roles != 0U && runs; }
 };
+
+// The A4W4 dense lever: role letters; TURBO "all" only inside its ladder rows (gfx1151 prefill, prompts of
+// 4,309..32,760 tokens), FAST / EXACT never; an explicit value reaches the decoder; a load builds the images it may use.
+void test_dense_a4w4() {
+    require(mini::mini_dense_a4w4_roles("") == 0U && mini::mini_dense_a4w4_roles("0") == 0U, "dense off");
+    require(mini::mini_dense_a4w4_roles("all") == mini::kMiniDenseAll, "dense all");
+    require(mini::mini_dense_a4w4_roles("qo") == (mini::kMiniDenseQuery | mini::kMiniDenseOutput), "dense q + o");
+    require(mini::mini_dense_a4w4_roles("kvgr") ==
+                (mini::kMiniDenseKey | mini::kMiniDenseValue | mini::kMiniDenseGate | mini::kMiniDenseRelative),
+            "dense k v g r");
+    for (const char* bad : {"qq", "x", "1", "q,o", "ALL"}) {
+        bool refused = false;
+        try {
+            static_cast<void>(mini::mini_dense_a4w4_roles(bad));
+        } catch (const std::invalid_argument&) {
+            refused = true;
+        }
+        require(refused, "malformed dense value refused");
+    }
+    mini::MiniWeightOptions options;
+    // A known HIP execution (as the iu4 rows' test): an unknown one has no ladder row deciding.
+    const mini::MiniPromptExecution known{"gfx1151|product|cu40|mem", 65536U, 128U, "hip"};
+    const auto prompt = [&](profile::Name tier, const char* device, std::uint64_t tokens, const char* dense = nullptr) {
+        options.tier = inputs(tier, nullptr, nullptr, nullptr, nullptr, nullptr, dense);
+        FakeDecoder decoder;
+        static_cast<void>(mini::mini_prompt_select(decoder, options, device, tokens, false, known));
+        return decoder.dense;
+    };
+    for (const std::uint64_t tokens : {4309ULL, 8236ULL, 8237ULL, 32760ULL})
+        require(prompt(profile::Name::turbo, "gfx1151", tokens) == mini::kMiniDenseAll, "TURBO prefill inside the rows");
+    for (const std::uint64_t tokens : {0ULL, 4308ULL, 32761ULL, 131072ULL})
+        require(prompt(profile::Name::turbo, "gfx1151", tokens) == 0U, "unmeasured prompt sizes keep BF16 projections");
+    require(prompt(profile::Name::turbo, "sm_120", 8236U) == 0U, "other devices keep BF16 projections");
+    require(prompt(profile::Name::fast, "gfx1151", 8236U) == 0U, "FAST keeps BF16 projections");
+    require(prompt(profile::Name::standard, "gfx1151", 8236U) == 0U, "EXACT keeps BF16 projections");
+    require(prompt(profile::Name::turbo, "gfx1151", 8236U, "0") == 0U, "off switch wins in TURBO");
+    require(prompt(profile::Name::fast, "gfx1151", 2048U, "kq") == (mini::kMiniDenseKey | mini::kMiniDenseQuery),
+            "explicit roles run as set");
+    options.tier = inputs(profile::Name::turbo);
+    require(mini::mini_prompt_dense_may_select(options, "gfx1151", known) == mini::kMiniDenseAll,
+            "a TURBO gfx1151 load builds");
+    require(mini::mini_prompt_dense_may_select(options, "sm_120", known) == 0U, "a TURBO load elsewhere builds none");
+    require(mini::mini_prompt_dense_may_select(options, "gfx1151") == 0U, "an unknown execution builds none");
+    options.tier = inputs(profile::Name::fast);
+    require(mini::mini_prompt_dense_may_select(options, "gfx1151", known) == 0U, "a FAST load builds none");
+    options.tier = inputs(profile::Name::turbo, nullptr, nullptr, nullptr, nullptr, nullptr, "qgo");
+    FakeDecoder decoder;
+    static_cast<void>(mini::configure_mini_decoder(decoder, mini::resolve_mini_profile(options, true)));
+    require(decoder.dense == (mini::kMiniDenseQuery | mini::kMiniDenseGate | mini::kMiniDenseOutput),
+            "the explicit dense value reaches the decoder");
+}
 
 void test_configure() {
     mini::MiniWeightOptions options;
@@ -1060,6 +1114,7 @@ int main() {
         test_narrow_experts();
         test_screened_head_row();
         test_screened_head_decision();
+        test_dense_a4w4();
     } catch (const std::exception& error) {
         std::cerr << "inkling2-mini-moe-lever: " << error.what() << '\n';
         return 1;

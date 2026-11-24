@@ -597,7 +597,27 @@ struct MiniDecoderLevers {
     bool prepared_round_fold = false;  // the prepared-attention round fold runs
     MiniHead head{};                   // the greedy head the decoder runs (screened-head lever) and why
     unsigned verify_rows = 0U;         // verify rows level admitted (mini_verify_rows: 0 off, 1 rows, 2 rows + lanes pick)
+    bool dense_a4w4 = false;           // the A4W4 dense projections run (mini_dense_a4w4 roles; HIP builds the images)
 };
+
+// The lever value as role bits: "0" / absent = none, "all", or a set of the letters q r g k v o (each at most once).
+inline unsigned mini_dense_a4w4_roles(std::string_view value) {
+    if (value.empty() || value == "0") return 0U;
+    if (value == "all") return kMiniDenseAll;
+    constexpr std::string_view letters = "qrgkvo";
+    unsigned roles = 0U;
+    for (const char c : value) {
+        const auto at = letters.find(c);
+        if (at == std::string_view::npos || (roles & (1U << at)) != 0U)
+            throw std::invalid_argument("STRIX_INK_DENSE_A4W4 must be 0, all, or distinct letters of qrgkvo");
+        roles |= 1U << at;
+    }
+    return roles;
+}
+inline unsigned mini_dense_a4w4(const profile::Resolution& tier) {
+    const auto* entry = tier.find(kMiniDenseA4w4);
+    return entry == nullptr ? 0U : mini_dense_a4w4_roles(entry->value);
+}
 
 // The one place a resident decoder takes its resolved profile levers; the serial CLI, the gate and the server all call
 // it, so a lever cannot reach one entry point and not the others. Returns what the backend admitted (a lever the target
@@ -605,10 +625,11 @@ struct MiniDecoderLevers {
 template <class Decoder>
 MiniDecoderLevers configure_mini_decoder(Decoder& decoder, moe_core::grouped_w4a4::Activations moe_w4a4,
                                          bool combine_image, bool prepared_round_fold, bool attn_projected_bias,
-                                         bool screened_head, unsigned verify_rows) {
+                                         bool screened_head, unsigned verify_rows, unsigned dense_a4w4 = 0U) {
     decoder.set_moe_w4a4(moe_w4a4);
     decoder.set_attention_projected_bias(attn_projected_bias);
     MiniDecoderLevers levers;
+    levers.dense_a4w4 = decoder.set_dense_a4w4(dense_a4w4);
     levers.prepared_round_fold = decoder.set_prepared_round_fold(prepared_round_fold);
     levers.down_image = decoder.set_combine_image(combine_image);
     levers.verify_rows = decoder.set_verify_rows(verify_rows);
@@ -624,7 +645,7 @@ template <class Decoder>
 MiniDecoderLevers configure_mini_decoder(Decoder& decoder, const profile::Resolution& tier) {
     return configure_mini_decoder(decoder, mini_moe_w4a4_class(tier), mini_combine_image(tier),
                                   mini_prepared_round_fold(tier), mini_attn_projected_bias(tier),
-                                  mini_screened_head(tier), mini_verify_rows(tier));
+                                  mini_screened_head(tier), mini_verify_rows(tier), mini_dense_a4w4(tier));
 }
 
 // The expert operand class a run on `backend` ("hip", "cuda") executes. The NVFP4 W4A4 classes run on the CUDA backend only
@@ -768,6 +789,7 @@ inline profile::Resolution resolve_mini_profile(const MiniWeightOptions& options
         throw std::invalid_argument("the low-bit arithmetic candidate requires native HIP execution");
     static_cast<void>(mini_lowbit_head(tier));
     spec::require_block_draft_execution(spec::block_draft_selection(tier));
+    static_cast<void>(mini_dense_a4w4(tier));
     return tier;
 }
 
@@ -999,6 +1021,35 @@ inline void mini_record_decode_entry(profile::Resolution& receipt, profile::Entr
         recorded = std::move(decoded);
         return;
     }
+}
+
+// The prompt-size cells of a decoder, resolved once per prompt (serial CLI load, gate window, served prompt): the MoE
+// arithmetic class and the A4W4 dense projections.
+// `run`: as mini_prompt_moe. Returns the MoE class it bound.
+template <class Decoder>
+moe_core::grouped_w4a4::Activations mini_prompt_select(Decoder& decoder, const MiniWeightOptions& options,
+                                                       std::string_view device, std::uint64_t tokens, bool print = true,
+                                                       const MiniPromptExecution& run = {}) {
+    profile::Resolution selected;
+    const auto moe = mini_prompt_moe(options, device, tokens, print, &selected, run);
+    decoder.set_moe_w4a4(moe);
+    static_cast<void>(decoder.set_dense_a4w4(mini_dense_a4w4(selected)));
+    return moe;
+}
+
+// The dense projections some prompt of a load may select on `device` (the tier's own resolution, or a prompt size
+// inside one of the lever's ladder rows): the load builds their images once instead of inside the first such prompt.
+// `run`: as mini_prompt_moe.
+inline unsigned mini_prompt_dense_may_select(const MiniWeightOptions& options, std::string_view device,
+                                             const MiniPromptExecution& run = {}) {
+    unsigned roles = mini_dense_a4w4(profile::resolve(kMiniProfile, options.tier));
+    for (const auto& row : kMiniProfile.ladder)
+        if (row.lever == kMiniDenseA4w4 && !row.incumbent && row.device == device && row.phase == profile::Phase::prefill) {
+            profile::Resolution selected;
+            static_cast<void>(mini_prompt_moe(options, device, row.min_context, false, &selected, run));
+            roles |= mini_dense_a4w4(selected);
+        }
+    return roles;
 }
 
 inline const char* mini_profile_name(profile::Name tier) {

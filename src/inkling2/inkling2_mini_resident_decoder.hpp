@@ -1198,6 +1198,9 @@ public:
         return admitted;
     }
     [[nodiscard]] std::uint64_t projected_attention_dispatches() const { return backend_.projected_attention_dispatches(); }
+    // Resolved A4W4 dense lever (mini_dense_a4w4 role bits; 0 = off): multi-row HIP prefill chunks run the covered
+    // attention projections on their rotated images. True when active (HIP builds the images; CUDA declines).
+    bool set_dense_a4w4(unsigned roles) { return backend_.set_dense_a4w4(roles); }
     [[nodiscard]] std::uint64_t gate_null_applications() const { return backend_.gate_null_applications(); }
 
     void prefill_gate_rows(std::span<const unsigned> prompt, std::span<float> logits) {

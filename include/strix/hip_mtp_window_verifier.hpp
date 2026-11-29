@@ -62,6 +62,9 @@ struct HipMtpCohortVerifyRequest {
     // Sampled decoding: one draft distribution per candidate (empty when the target selects first-max).
     std::span<const TokenDraft> drafts;
     MtpSelectionTransaction* transaction=nullptr;
+    // The transaction decides at most this many rows (0 = budget): a caller that keeps every decided row of a window
+    // narrower than its prefix owner (the serve cohort's planned rows) bounds the sealed receipt to them.
+    std::uint32_t selection_rows=0;
 };
 // One actual closed known-row window per cycle, with retained capture pools per owner.
 // Several prefix owners (distinct 2/4/8 rows over one session) share one deferred

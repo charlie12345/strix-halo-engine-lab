@@ -14,6 +14,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -258,6 +259,9 @@ void test_pair_abort() {
 }
 
 void test_exchange_callback_failure() {
+    // The socketpair stands in for the USB4 device descriptors, whose writes never raise SIGPIPE: a write after the
+    // peer closed must fail with EPIPE here as well, not end the process.
+    std::signal(SIGPIPE, SIG_IGN);
     for (const std::size_t size : {1024U, 512U << 10U}) {
         // Give the transports ownership of the sockets. The relay fixture retains
         // duplicate descriptors and cannot model the peer observing close here.

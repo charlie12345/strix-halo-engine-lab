@@ -19,6 +19,12 @@
 //
 // Null-Rand uses q_gate.random_positions(case, N, K, seed) over Cand's N emitted rows and K triggers of the same case,
 // so Cand always runs before Null-Rand (the order rotation keeps that).
+//
+// MoE routes (--qgate-routes DIR, q_gate --routes): for every window with Cand triggers, one more teacher-forced pass
+// probes, at each Cand-triggered row i and for each arm, the arm's emitted id of row i as a one-row scored window
+// (discarded: the committed state is the labels'), with the router recorded to DIR/<case>.<arm>.routes
+// (strix-route-file/v1). Every arm's file has the same calls (same positions), as gate_v2.route_flips needs. Needs a
+// decoder with SerialGenerationDecoder::set_route_tap and scored windows.
 
 #include <array>
 #include <cstdint>
@@ -68,12 +74,14 @@ public:
 // STRIX_QGATE_WARMUP, STRIX_QGATE_THINK_END).
 struct QgateOptions {
     std::string prompts, out_dir, setup_sha256;
+    bool dry = false;    // --qgate-dry: render and hash the prompts only (DIR/inputs.jsonl), no model load
+    std::string routes;  // --qgate-routes DIR: per-arm MoE route probes of the window rows (q_gate --routes)
     std::uint32_t seed = 0, warmup = 1;
     std::optional<std::uint32_t> think_end;
     [[nodiscard]] bool on() const { return !prompts.empty(); }
 };
 struct QgateCli {
-    std::string_view prompts, out_dir, setup_sha256, seed, warmup, think_end;
+    std::string_view prompts, out_dir, setup_sha256, seed, warmup, think_end, routes, dry;
 };
 [[nodiscard]] QgateOptions resolve_qgate_options(const QgateCli& cli);
 

@@ -193,6 +193,11 @@ public:
         prompt_ids_.clear();
         return true;
     }
+    // MoE route tap of the resident decoder (the Q-gate runner's route probes run on its verify windows).
+    bool set_route_tap(moe::RouteTap* tap) override {
+        decoder_.set_gate_route_tap(tap);
+        return true;
+    }
 
     // SCL contrast tap: the draft tap plane's row (recorded when the load asked for SCL) early-exited through the head.
     bool scl_tap_scores(std::uint32_t layer, std::span<float> scores) override {

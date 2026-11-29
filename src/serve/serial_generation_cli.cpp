@@ -436,6 +436,8 @@ SerialGenerationOptions parse_serial_generation_cli(int argc, char** argv, const
         else if (argument == "--qgate-setup") qgate.setup_sha256 = value();
         else if (argument == "--qgate-warmup") qgate.warmup = value();
         else if (argument == "--qgate-think-end") qgate.think_end = value();
+        else if (argument == "--qgate-routes") qgate.routes = value();
+        else if (argument == "--qgate-dry") qgate.dry = "1";
         else if (family.supports_speculation && argument == "--speculation") {
             options.speculation_requested = true;
             const std::string_view mode(value());
@@ -822,7 +824,7 @@ int run_serial_generation_cli(int argc, char** argv, const SerialGenerationFamil
         if (family.supports_speculation) error << " [--speculation " << speculation_modes << "]";
         error << " [--generate N] [--logits FILE] [--temperature T] [--top-k K] [--top-p P] [--min-p P] [--seed N]"
                  " [--qgate PROMPTS.jsonl --qgate-out DIR --qgate-setup SHA256 [--qgate-seed N] [--qgate-warmup N]"
-                 " [--qgate-think-end ID]]\n";
+                 " [--qgate-think-end ID] [--qgate-routes DIR] [--qgate-dry]]\n";
         return 2;
     }
     try {

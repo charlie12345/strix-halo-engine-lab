@@ -6,6 +6,8 @@
 #include "strix/token_sampling.hpp"
 
 #include <functional>
+
+namespace strix::moe { class RouteTap; }
 #include <vector>
 
 #include <cstdint>
@@ -88,6 +90,11 @@ public:
     // Optional: return to an empty context for a new request in the same load (positions and chunk capacity
     // unchanged), with the bits of a fresh load. false (default): unsupported; the Q-gate runner then reloads.
     virtual bool rewind() { return false; }
+    // Optional: record every MoE router call into `tap` from now on (nullptr: stop). false: no route tap here.
+    virtual bool set_route_tap(moe::RouteTap* tap) {
+        (void)tap;
+        return false;
+    }
 };
 
 struct SerialGenerationLoad {

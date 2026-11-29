@@ -2,6 +2,8 @@
 
 #include "core/sha256.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/moe/route_file.hpp"
+#include "strix/spec/block_drafter.hpp"
 #include "strix/serve/bpe_tokenizer.hpp"
 #include "strix/serve/json.hpp"
 #include "strix/serve/serial_generation_cli.hpp"
@@ -229,6 +231,43 @@ public:
         return result;
     }
 
+    // Route probes of one window (see the header): one teacher-forced pass, at each Cand-triggered row the arms' ids.
+    // Returns the probes written per arm.
+    std::size_t probe_routes(const Prompt& prompt, const std::array<std::optional<ArmResult>, 4>& results,
+                             const std::filesystem::path& dir) {
+        const auto& cand = *results[static_cast<std::size_t>(QualityArm::cand)];
+        if (cand.triggered.empty()) return 0;
+        fresh();
+        dirty_ = true;
+        auto* target = decoder_->verify_target();
+        if (!target || !target->supports_scored_windows())
+            throw std::invalid_argument("--qgate-routes: this decoder has no scored windows for the route probes");
+        std::array<std::unique_ptr<moe::RouteTap>, 4> taps;
+        for (std::size_t a = 0; a < taps.size(); ++a) {
+            moe::RouteTapConfig config;
+            config.out_path = (dir / (prompt.id + "." + std::string(kQualityArmNames[a]) + ".routes")).string();
+            taps[a] = std::make_unique<moe::RouteTap>(config);
+        }
+        const std::set<std::uint32_t> at(cand.triggered.begin(), cand.triggered.end());
+        std::vector<std::uint32_t> greedy;
+        decoder_->prefill(prompt.ids, row_);
+        const auto steps = static_cast<std::uint32_t>(prompt.labels.size());
+        for (std::uint32_t i = 0; i < steps; ++i) {
+            if (at.contains(i)) {
+                for (std::size_t a = 0; a < taps.size(); ++a) {
+                    if (!decoder_->set_route_tap(taps[a].get()))
+                        throw std::invalid_argument("--qgate-routes: this engine offers no MoE route tap");
+                    const std::uint32_t id = results[a]->ids.at(i);
+                    target->verify_scored(std::span<const std::uint32_t>(&id, 1), greedy);
+                    target->discard();
+                    decoder_->set_route_tap(nullptr);
+                }
+            }
+            if (i + 1U < steps) decoder_->decode(prompt.labels[i], row_);
+        }
+        return at.size();
+    }
+
 private:
     std::uint32_t choose(const Prompt& prompt, QualityArm arm, std::uint32_t index, const std::set<std::uint32_t>& forced,
                          std::span<float> row, std::uint32_t pick, ArmResult& result) {
@@ -286,6 +325,8 @@ QgateOptions resolve_qgate_options(const QgateCli& cli) {
     options.setup_sha256 = std::string(pick(cli.setup_sha256, "STRIX_QGATE_SETUP"));
     if (const auto seed = pick(cli.seed, "STRIX_QGATE_SEED"); !seed.empty()) options.seed = parse_count(seed, "--qgate-seed");
     if (const auto warm = pick(cli.warmup, "STRIX_QGATE_WARMUP"); !warm.empty()) options.warmup = parse_count(warm, "--qgate-warmup");
+    options.routes = std::string(pick(cli.routes, "STRIX_QGATE_ROUTES"));
+    options.dry = !pick(cli.dry, "STRIX_QGATE_DRY").empty();
     if (const auto end = pick(cli.think_end, "STRIX_QGATE_THINK_END"); !end.empty())
         options.think_end = parse_count(end, "--qgate-think-end");
     if (options.out_dir.empty()) throw std::invalid_argument("--qgate needs --qgate-out DIR");
@@ -363,6 +404,21 @@ void run_qgate(const std::string& checkpoint, const SerialGenerationOptions& opt
     }
     const fs::path dir(options.qgate.out_dir);
     fs::create_directories(dir);
+    // Dry: the frozen plan's input digests (q_gate items prompt_sha256 / windows) before any capture.
+    if (options.qgate.dry) {
+        std::ofstream inputs(dir / "inputs.jsonl", std::ios::binary | std::ios::trunc);
+        for (const auto& prompt : prompts) {
+            Json row = Json::object();
+            row.set("case", Json(prompt.id));
+            row.set("kind", Json(std::string(prompt.window ? "window" : "task")));
+            row.set("input_sha256", Json(prompt.input_sha256));
+            row.set("prompt_tokens", Json(static_cast<std::uint64_t>(prompt.ids.size())));
+            inputs << row.dump() << '\n';
+        }
+        if (!inputs) throw std::runtime_error("cannot write the Q-gate inputs in " + dir.string());
+        out << "strix-qgate/v1 dry cases " << prompts.size() << " out " << dir.string() << '\n';
+        return;
+    }
     std::ofstream tasks(dir / "tasks.jsonl", std::ios::binary | std::ios::trunc);
     std::ofstream tokens(dir / "tokens.jsonl", std::ios::binary | std::ios::trunc);
     if (!tasks || !tokens) throw std::runtime_error("cannot write the Q-gate outputs in " + dir.string());
@@ -384,7 +440,7 @@ void run_qgate(const std::string& checkpoint, const SerialGenerationOptions& opt
             if (arm == QualityArm::cand) cand = std::move(result);
         }
     }
-    std::size_t task_rows = 0, window_rows = 0;
+    std::size_t task_rows = 0, window_rows = 0, probes = 0;
     for (std::size_t n = 0; n < prompts.size(); ++n) {
         const auto& prompt = prompts[n];
         const auto order = qgate_order(n);
@@ -426,6 +482,10 @@ void run_qgate(const std::string& checkpoint, const SerialGenerationOptions& opt
             arms.set(std::string(kQualityArmNames[a]), std::move(record));
         }
         row.set("arms", std::move(arms));
+        if (prompt.window && !options.qgate.routes.empty()) {
+            fs::create_directories(options.qgate.routes);
+            probes += runner.probe_routes(prompt, results, options.qgate.routes);
+        }
         auto& stream = prompt.window ? tokens : tasks;
         stream << row.dump() << '\n';
         if (!stream) throw std::runtime_error("cannot write the Q-gate outputs in " + dir.string());
@@ -435,7 +495,7 @@ void run_qgate(const std::string& checkpoint, const SerialGenerationOptions& opt
     tokens.close();
     if (!tasks || !tokens) throw std::runtime_error("cannot finish the Q-gate outputs in " + dir.string());
     out << "strix-qgate/v1 tasks " << task_rows << " windows " << window_rows << " warmup " << options.qgate.warmup
-        << " rewinds " << runner.rewinds() << " reloads " << runner.reloads() << " wall_ms "
+        << " route_probes " << probes << " rewinds " << runner.rewinds() << " reloads " << runner.reloads() << " wall_ms "
         << session::cli_milliseconds(Clock::now() - start) << " out " << dir.string() << '\n';
 }
 

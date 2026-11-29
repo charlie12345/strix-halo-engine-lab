@@ -232,6 +232,16 @@ void test_refusals() {
     check(run(with({"--qgate-setup", kSetup, "1", "2"}), family()) == 1, "no prompt ids with --qgate");
     check(run(with({"--qgate-setup", kSetup}), family(false), &output) == 1 &&
           output.find("binds no quality lever") != std::string::npos, "an engine without a lever refuses");
+    {
+        const auto before = loads;
+        check(run(with({"--qgate-setup", kSetup, "--qgate-dry"}), family()) == 0 && loads == before &&
+                  read_rows(dir / "out" / "inputs.jsonl").size() == 3U,
+              "dry: input digests of every case, no model load");
+    }
+    // Route probes need scored windows and a route tap (the fake has neither; w1 has Cand triggers).
+    check(run(with({"--qgate-setup", kSetup, "--qgate-routes", (dir / "routes").string()}), family(), &output) == 1 &&
+              output.find("--qgate-routes") != std::string::npos,
+          "route probes without scored windows refused");
     std::ofstream(prompts) << "{\"case\":\"a\",\"prompt\":[1],\"generate\":2}\n{\"case\":\"a\",\"prompt\":[1],\"generate\":2}\n";
     check(run(with({"--qgate-setup", kSetup}), family(), &output) == 1 && output.find("twice") != std::string::npos,
           "duplicate case refused");

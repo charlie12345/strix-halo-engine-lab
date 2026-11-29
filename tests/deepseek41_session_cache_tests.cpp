@@ -1039,6 +1039,10 @@ int main(int argc, char** argv) {
     const auto dir = std::filesystem::temp_directory_path() / ("ds41-session-tests-" + session_generation());
     try {
         std::filesystem::create_directories(dir);
+#ifdef __linux__
+        require(setenv("STRIX_HASH_CACHE", (dir / "file-hashes").c_str(), 1) == 0,
+                "set temporary hash cache directory");
+#endif
         envelopes();
         startup_failures();
         draft_envelopes();

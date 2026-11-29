@@ -272,6 +272,10 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config) : back
     // the engine's burst admission data, or the A/B switch (0 = off, 1 = on); scheduling only
     config_.burst_admission =
         env_number<unsigned>("STRIX_SERVE_BURST_ADMISSION", config_.burst_admission ? 1U : 0U, 0U, 1U) != 0U;
+    // the engine's select-by-live data, or the A/B switch (0 = off, 1 = on); scheduling only
+    config_.lane_speculation.select_by_live =
+        env_number<unsigned>("STRIX_SERVE_LANE_SELECT_BY_LIVE", config_.lane_speculation.select_by_live ? 1U : 0U, 0U,
+                             1U) != 0U;
     lanes_.resize(n);
     step_scratch_ = std::make_unique<StepScratch>(n);
 }

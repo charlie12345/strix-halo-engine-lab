@@ -443,7 +443,8 @@ struct CohortConfig {
         // "stats": the strix-spec-stats JSON of the lane's drafter}` (diagnostic only: no schedule or bits change).
         bool log = false;
         std::vector<std::uint32_t> max_draft_by_live{};  // empty uses the full verify width at every admitted lane count
-        // Choice by live lanes from measured cost (the engine's data; off by default). With select_by_live, a step with
+        // Choice by live lanes from measured cost (the engine's data, off by default; STRIX_SERVE_LANE_SELECT_BY_LIVE=0/1
+        // overrides it). With select_by_live, a step with
         // 2 <= live() <= max_live does not always speculate: one spec::ArmSelector per live lane count (the regime)
         // picks "round" (the cohort's one forward for every lane; the incumbent arm) or "lanes" (each greedy lane runs
         // its own speculator step) from each step's measured emitted ids per ms (speculator steps plus the round). A

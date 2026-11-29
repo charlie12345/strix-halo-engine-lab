@@ -19,7 +19,10 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
+#include <exception>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -38,6 +41,7 @@ public:
         : runner_(runner), lanes_(static_cast<std::uint32_t>(runner.slots())), max_positions_(max_positions),
           state_(lanes_) {
         if (lanes_ == 0U || max_positions_ < kOwnerRows) throw std::invalid_argument("cohort backend: slots and context");
+        runner_.use_external_scheduler();
     }
 
     [[nodiscard]] std::uint32_t lanes() const override { return lanes_; }
@@ -65,7 +69,13 @@ public:
         st.prompt.insert(st.prompt.end(), tokens.begin(), tokens.end());
         if (st.prompt.size() < prompt_tokens) return;
         if (st.prompt.size() != prompt_tokens) throw std::logic_error("cohort backend: prompt slices exceed the prompt");
-        runner_.lane_prompt(lane, st.prompt);
+        if (trace()) std::fprintf(stderr, "cohort backend: lane %u prompt %zu rows\n", lane, st.prompt.size());
+        try {
+            runner_.lane_prompt(lane, st.prompt);
+        } catch (...) {
+            report("prefill");
+            throw;
+        }
         if (!runner_.lane(lane).greedy) throw std::logic_error("cohort backend: the lane has no greedy MTP runtime");
     }
     [[nodiscard]] std::uint32_t prefill_top(std::uint32_t lane) override {
@@ -74,17 +84,19 @@ public:
 
     [[nodiscard]] bool device_drafts() const override { return true; }
     void propose_round(std::span<const serve::CohortProposal> lanes) override {
-        std::vector<Open> open;
-        for (const auto& p : lanes) open.push_back({p.lane, p.room});
-        draft(open);
+        guarded("propose_round", [&] {
+            std::vector<Open> open;
+            for (const auto& p : lanes) open.push_back({p.lane, p.room});
+            draft(open);
+        });
     }
     void propose(std::uint32_t lane, std::uint32_t room, std::vector<std::uint32_t>& tokens,
                  std::vector<double>& probability) override {
         auto& st = state_.at(lane);
-        if (!st.open) {
+        if (!st.open) guarded("propose", [&] {
             const Open one[1] = {{lane, room}};
             draft(one);
-        }
+        });
         const auto n = std::min<std::size_t>(room, st.drafts.size());
         tokens.assign(st.drafts.begin(), st.drafts.begin() + static_cast<std::ptrdiff_t>(n));
         probability.assign(st.probabilities.begin(),
@@ -93,15 +105,19 @@ public:
 
     void verify(std::span<const serve::CohortGroup> groups, std::span<const std::uint32_t> tokens,
                 std::span<std::uint32_t> top) override {
-        if (pass_) throw std::logic_error("cohort backend: verify while a window is pending");
+        if (step_) throw std::logic_error("cohort backend: verify while a window is pending");
         groups_.assign(groups.begin(), groups.end());
         std::vector<Open> closed;
         for (const auto& g : groups_)
             if (!state_.at(g.lane).open) closed.push_back({g.lane, 0U});
         if (!closed.empty()) draft(closed);  // a lane without proposals verifies its pending row alone
         try {
-            std::vector<std::uint32_t> owners(groups_.size());
+            step_ = true;
             first_row_.assign(groups_.size(), 0U);
+            solo_.clear();
+            solo_.resize(groups_.size());
+            std::vector<std::size_t> shared;  // the groups of the shared pass, with their prefix owners
+            std::vector<std::uint32_t> owners;
             std::size_t off = 0;
             for (std::size_t i = 0; i < groups_.size(); ++i) {
                 const auto& g = groups_[i];
@@ -109,35 +125,57 @@ public:
                 auto& st = state_[g.lane];
                 if (g.rows == 0U || off + g.rows > tokens.size() || tokens[off] != slot.pending.predicted_token())
                     throw std::logic_error("cohort backend: a verify group does not start at the lane's pending token");
-                st.candidates.assign(tokens.begin() + static_cast<std::ptrdiff_t>(off + 1U),
-                                     tokens.begin() + static_cast<std::ptrdiff_t>(off + g.rows));
-                st.candidate_p.assign(st.probabilities.begin(),
-                                      st.probabilities.begin() +
-                                          static_cast<std::ptrdiff_t>(std::min(st.candidates.size(), st.probabilities.size())));
-                if (st.candidate_p.size() != st.candidates.size()) st.candidate_p.clear();
-                owners[i] = cohort_owner_rows(g.rows, [&](std::uint32_t rows) { return fits(g.lane, rows); });
-                if (owners[i] == 0U)
-                    throw std::runtime_error("cohort backend: lane " + std::to_string(g.lane) + " window of " +
-                                             std::to_string(g.rows) + " rows fits no prefix owner");
+                // The decoder's draft rows are a prefix of the lane's drafts. The window runs on the drafts, on the
+                // smallest 2/4/8-row owner that holds the decoder's rows: rows past them are computed, never read or kept.
+                const auto first = tokens.begin() + static_cast<std::ptrdiff_t>(off + 1U);
+                if (g.rows - 1U > st.drafts.size() ||
+                    !std::equal(first, first + static_cast<std::ptrdiff_t>(g.rows - 1U), st.drafts.begin()))
+                    throw std::logic_error("cohort backend: the verify rows are not the lane's drafts");
+                st.candidates = st.drafts;
+                st.candidate_p = st.probabilities.size() == st.drafts.size() ? st.probabilities : std::vector<float>{};
                 first_row_[i] = static_cast<std::uint32_t>(off);
                 off += g.rows;
+                if (st.candidates.empty()) continue;  // a lane without drafts verifies alone (below)
+                const auto owner = cohort_owner_rows(g.rows, [&](std::uint32_t rows) { return fits(g.lane, rows); });
+                if (owner == 0U)
+                    throw std::runtime_error("cohort backend: lane " + std::to_string(g.lane) + " window of " +
+                                             std::to_string(g.rows) + " rows fits no prefix owner");
+                shared.push_back(i);
+                owners.push_back(owner);
             }
-            const auto plan = cohort_chunk_plan(owners, [&](std::size_t i, std::uint32_t rows) {
-                return fits(groups_[i].lane, rows);
-            });
+            // A cohort window needs a draft row: a lane without drafts verifies its pending row alone, as the engine's
+            // cohort cycle does. Its only outcome is that one row, which every acceptance keeps.
+            for (std::size_t i = 0; i < groups_.size(); ++i) {
+                const auto lane = groups_[i].lane;
+                if (!state_[lane].candidates.empty()) continue;
+                auto& slot = runner_.lane(lane);
+                auto& r = *slot.greedy;
+                auto verified = r.window_verifier()->verify(r.target_session(), r.target_dispatcher(), slot.pending, {},
+                                                            max_positions_, {});
+                if (verified.emitted_tokens.size() != 1U)
+                    throw std::logic_error("cohort backend: a lone pending row did not decide exactly one row");
+                top[first_row_[i]] = verified.emitted_tokens.front();
+                solo_[i].emplace(std::move(verified));
+            }
             requests_.clear();
             request_group_.clear();
             primaries_.clear();
             primary_owners_.clear();
+            chunks_.clear();
+            if (shared.empty()) return;
+            const auto plan = cohort_chunk_plan(owners, [&](std::size_t k, std::uint32_t rows) {
+                return fits(groups_[shared[k]].lane, rows);
+            });
             chunks_ = plan.chunks;
             for (const auto& q : plan.requests) {
-                const auto lane = groups_[q.lane].lane;
+                const auto i = shared[q.lane];
+                const auto lane = groups_[i].lane;
                 auto& slot = runner_.lane(lane);
                 auto& st = state_[lane];
                 auto& r = *slot.greedy;
                 requests_.push_back({r.window_verifier(), &r.target_session(), &slot.pending, st.candidates,
                                      st.candidate_p, max_positions_, {}, q.rows, {}, nullptr});
-                request_group_.push_back(q.lane);
+                request_group_.push_back(i);
             }
             std::size_t at = 0;
             for (const auto chunk : chunks_) {
@@ -164,32 +202,47 @@ public:
                 std::copy_n(selected.begin(), groups_[i].rows, top.begin() + first_row_[i]);
             }
         } catch (...) {
+            report("verify");
             abandon();
             throw;
         }
     }
 
     void commit(std::span<const std::uint32_t> accept) override {
-        if (!pass_ || accept.size() != groups_.size()) throw std::logic_error("cohort backend: commit without its window");
+        if (!step_ || accept.size() != groups_.size()) throw std::logic_error("cohort backend: commit without its window");
         try {
-            std::vector<std::uint32_t> keep(requests_.size());
-            for (std::size_t a = 0; a < requests_.size(); ++a) {
-                const auto i = request_group_[a];
-                keep[a] = std::clamp<std::uint32_t>(accept[i], 1U, groups_[i].rows);  // the pending row is always consumed
+            if (pass_) {
+                std::vector<std::uint32_t> keep(requests_.size());
+                for (std::size_t a = 0; a < requests_.size(); ++a) {
+                    const auto i = request_group_[a];
+                    keep[a] = std::clamp<std::uint32_t>(accept[i], 1U, groups_[i].rows);  // the pending row is always consumed
+                }
+                auto verified = HipMtpWindowVerifier::commit_cohort(std::move(pass_), keep);
+                std::vector<std::uint32_t> last(requests_.size(), 0U);
+                members_.clear();
+                for (std::size_t a = 0; a < requests_.size(); ++a) {
+                    const auto lane = groups_[request_group_[a]].lane;
+                    auto& slot = runner_.lane(lane);
+                    if (!verified[a].emitted_tokens.empty()) last[a] = verified[a].emitted_tokens.back();
+                    members_.push_back({slot.greedy.get(), &slot.pending, 0U, max_positions_, {}, lane, nullptr});
+                }
+                // One finish phase for the pass: the lanes drafted as one packed cohort settle together.
+                auto results = hip_mtp_greedy_cohort_finish(members_, std::move(verified));
+                for (std::size_t a = 0; a < requests_.size(); ++a)
+                    publish(groups_[request_group_[a]].lane, std::move(results[a]), last[a]);
             }
-            auto verified = HipMtpWindowVerifier::commit_cohort(std::move(pass_), keep);
-            for (std::size_t a = 0; a < requests_.size(); ++a) {
-                const auto lane = groups_[request_group_[a]].lane;
+            for (std::size_t i = 0; i < groups_.size(); ++i) {
+                if (!solo_[i]) continue;
+                if (accept[i] != 1U) throw std::logic_error("cohort backend: a lone pending row keeps exactly one row");
+                const auto lane = groups_[i].lane;
+                const auto last = solo_[i]->emitted_tokens.back();
                 auto& slot = runner_.lane(lane);
-                auto& st = state_[lane];
-                const auto last = verified[a].emitted_tokens.empty() ? 0U : verified[a].emitted_tokens.back();
-                auto result = slot.greedy->finish_cycle(slot.pending, std::move(verified[a]), max_positions_, {});
-                st.open = false;
-                slot.pending = std::move(result.final_target);
-                if (!slot.pending.valid() || slot.pending.predicted_token() != last)
-                    throw std::logic_error("cohort backend: the published pending row differs from the kept selection");
+                publish(lane, slot.greedy->finish_cycle(slot.pending, std::move(*solo_[i]), max_positions_, {}), last);
             }
+            solo_.clear();
+            step_ = false;
         } catch (...) {
+            report("commit");
             abandon();
             throw;
         }
@@ -199,6 +252,7 @@ public:
         auto& st = state_.at(lane);
         st.open = false;  // an open draft cycle ends with the request's greedy runtime
         st.prompt.clear();
+        if (trace()) std::fprintf(stderr, "cohort backend: lane %u release\n", lane);
         runner_.lane_release(lane);
     }
 
@@ -229,7 +283,11 @@ private:
         std::uint32_t cap = 1;
         for (const auto& o : lanes) {
             auto& slot = runner_.lane(o.lane);
-            if (!slot.greedy || !slot.pending.valid()) throw std::logic_error("cohort backend: draft on a lane without a request");
+            if (!slot.greedy || !slot.pending.valid())
+                throw std::logic_error("cohort backend: draft on lane " + std::to_string(o.lane) + " without a request (greedy " +
+                                       std::to_string(slot.greedy != nullptr) + ", pending " + std::to_string(slot.pending.valid()) +
+                                       ", active " + std::to_string(slot.active) + ", prompt " +
+                                       std::to_string(state_.at(o.lane).prompt.size()) + ")");
             if (state_.at(o.lane).open) continue;
             const auto room = std::min<std::uint32_t>(o.room, max_window(o.lane) - 1U);
             members_.push_back({slot.greedy.get(), &slot.pending, room, max_positions_, {}, o.lane, nullptr});
@@ -250,9 +308,42 @@ private:
         }
     }
 
+    [[nodiscard]] static bool trace() {
+        static const bool on = strix::envcfg::flag("STRIX_COHORT_TRACE_STEPS", false);
+        return on;
+    }
+    template <class F>
+    static void guarded(const char* phase, F&& body) {
+        try {
+            body();
+        } catch (...) {
+            report(phase);
+            throw;
+        }
+    }
+    // One stderr line per failed engine phase (the serve loop ends on the exception; this keeps its reason).
+    static void report(const char* phase) noexcept {
+        try {
+            throw;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "cohort backend: %s failed: %s\n", phase, e.what());
+        } catch (...) {
+            std::fprintf(stderr, "cohort backend: %s failed\n", phase);
+        }
+    }
+    // A verified window's end: the lane's next pending row (its predicted token = the last kept id).
+    void publish(std::uint32_t lane, HipMtpGreedyCycleResult result, std::uint32_t last) {
+        auto& slot = runner_.lane(lane);
+        state_[lane].open = false;
+        slot.pending = std::move(result.final_target);
+        if (!slot.pending.valid() || slot.pending.predicted_token() != last)
+            throw std::logic_error("cohort backend: the published pending row differs from the kept selection");
+    }
     // A failed step: the pending window (if any) fails its verifiers; every open cycle of the step's lanes fails.
     void abandon() noexcept {
         pass_.reset();
+        solo_.clear();
+        step_ = false;
         for (const auto& g : groups_) {
             auto& st = state_[g.lane];
             if (!st.open) continue;
@@ -274,6 +365,8 @@ private:
     std::vector<std::shared_ptr<HipKnownPrefixWindow>> primary_owners_;
     std::vector<std::size_t> chunks_;
     std::shared_ptr<HipMtpWindowVerifier::CohortPass> pass_;
+    std::vector<std::optional<HipMtpVerifiedTargetRows>> solo_;  // lanes without drafts, verified alone
+    bool step_ = false;                                         // a verify waits for its commit
 };
 
 }  // namespace strix::decode_cli

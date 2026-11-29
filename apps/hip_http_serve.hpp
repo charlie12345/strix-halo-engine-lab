@@ -428,8 +428,14 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
     const std::shared_ptr<const serve::BpeTokenizer>& tokenizer, serve::GenerationQueue& queue, serve::ApiConfig config,
     bool samples, std::atomic<bool>& failed, const std::function<void()>& before_listen,
     const serve::ServiceFactory::ServeScoped* scoped) {
-    if (samples) throw std::invalid_argument("--serve-route cohort serves greedy requests (--http-sampling greedy)");
+    // The backend reads no final logits: the route serves greedy requests whatever the startup sampling policy says
+    // (a request with a temperature is refused by the API as on a greedy server).
+    if (samples) std::fputs("http serve route cohort: sampling policy greedy (the cohort backend reads no final logits)\n", stderr);
+    config.sampling_policy = "greedy";
     if (options.context_tokens > UINT32_MAX) throw std::invalid_argument("--serve-route cohort context exceeds uint32");
+    // The decoder's lanes are the runner's slots: build the lazily grown ones up to the batch capacity first.
+    if (!runner.prepare_admission_slots(runner.slots_capacity))
+        std::fprintf(stderr, "http serve route cohort: %zu of %zu slots built\n", runner.slots(), runner.slots_capacity);
     HipMtpCohortBackend backend(runner, static_cast<std::uint32_t>(options.context_tokens));
     serve::CohortConfig cohort;
     cohort.context_draft = false;                  // the lanes draft on the device (MTP), never the host n-gram drafter
@@ -438,6 +444,7 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
     cohort.prompt_slice = static_cast<std::uint32_t>(options.context_tokens);  // one tiled prompt run per request
     cohort.prompt_share = 0;
     cohort.forward_prompts = false;
+    cohort.trace_steps = strix::envcfg::flag("STRIX_COHORT_TRACE_STEPS", false);  // diagnostic: one line per step
     serve::CohortSessionHooks hooks;
     hooks.validate = [vocab = runner.vocabulary()](const serve::GenerationJob& job) {
         if (job.constraint || job.copy_rows || job.window_rows)
@@ -457,8 +464,7 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
     };
     serve::ApiService api(config, tokenizer, queue, options.context_tokens, false);
     QwenHttpService service(options, api, session.runtime(), false, runner.slots(), [&] { return failed.load(); });
-    std::fputs("http serve route: cohort (shared multi-request decoder)
-", stderr);
+    std::fputs("http serve route: cohort (shared multi-request decoder)\n", stderr);
     run_http_service(options, service, before_listen, scoped);
 }
 

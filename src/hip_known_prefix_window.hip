@@ -2195,8 +2195,9 @@ struct HipKnownPrefixWindow::Impl {
     static bool& cohort_last_wide() { thread_local bool wide = false; return wide; }
     static std::vector<HipMtpTargetWindowExecution> execute_cohort_chunks(std::span<Impl* const> primaries,
         std::span<const std::size_t> sizes, std::span<CohortMember> members) {
-        if (primaries.empty() || primaries.size() != sizes.size() || members.size() < 2U)
-            throw std::invalid_argument("known-window cohort requires two or more sessions in one or more chunks");
+        // A lone session is admitted (a chunk of one runs its own window, as a solo chunk beside others does).
+        if (primaries.empty() || primaries.size() != sizes.size() || members.empty())
+            throw std::invalid_argument("known-window cohort requires one or more sessions in one or more chunks");
         struct Chunk { Impl* primary; std::span<CohortMember> members; };
         std::vector<Chunk> chunks;
         std::size_t offset = 0;

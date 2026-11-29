@@ -185,6 +185,11 @@ class MtpBatchWindowController;
 // member m has an open cycle (false: its pending token is EOS); each open cycle ends with finish_cycle or fail_cycle.
 [[nodiscard]] std::vector<bool> hip_mtp_greedy_cohort_draft(std::span<const HipMtpGreedyCohortMember> members,
     std::uint32_t cap,HipMtpGreedyCohortStats* stats=nullptr);
+// The finish phase of such a cycle: finish_cycle of every member (initial = its pending row before the window) with
+// its rows from HipMtpWindowVerifier::commit_cohort, under the cycle-pack reconciliation of hip_mtp_greedy_cohort_cycle
+// (members drafted as one packed cohort settle their predictor reconciliation together).
+[[nodiscard]] std::vector<HipMtpGreedyCycleResult> hip_mtp_greedy_cohort_finish(
+    std::span<const HipMtpGreedyCohortMember> members,std::vector<HipMtpVerifiedTargetRows> verified);
 [[nodiscard]] std::vector<HipMtpGreedyCycleResult> hip_mtp_greedy_cohort_cycle(
     std::span<const HipMtpGreedyCohortMember> members,HipMtpGreedyCohortStats* stats=nullptr,
     MtpBatchWindowController* joint=nullptr,MtpBatchWindowController* policy_joint=nullptr);

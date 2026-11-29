@@ -1444,6 +1444,19 @@ std::vector<bool> hip_mtp_greedy_cohort_draft(std::span<const HipMtpGreedyCohort
     }
     return open;
 }
+std::vector<HipMtpGreedyCycleResult> hip_mtp_greedy_cohort_finish(std::span<const HipMtpGreedyCohortMember> members,
+    std::vector<HipMtpVerifiedTargetRows> verified) {
+    require(verified.size()==members.size(),"MTP cohort finish needs one verified window per member");
+    std::vector<HipMtpGreedyCycleResult> out(members.size());
+    PackedReconcile packed(members,members.size());
+    for(std::size_t k=0;k<members.size();++k) {
+        const auto& c=members[k];
+        packed.defer(k);
+        out[k]=c.runtime->finish_cycle(*c.initial,std::move(verified[k]),c.budget,c.eos);
+    }
+    packed.settle();
+    return out;
+}
 double hip_mtp_take_serve_draft_ms() noexcept {
     const auto ms=serve_draft_ms();
     serve_draft_ms()=0.0;

@@ -1411,6 +1411,7 @@ public:
     std::function<bool()> growth_memory_ok;
     // STRIX_HTTP_SPARE_SLOTS (default 1; 0 = grow only for queued work): keep one built slot free while capacity remains.
     bool spare_slot_=strix::envcfg::flag("STRIX_HTTP_SPARE_SLOTS", true);
+    bool external_scheduler_ = false;  // use_external_scheduler
     std::size_t slots_capacity = 0;
     // Called only by the engine loop, between steps and outside service callbacks.
     bool add_slot(bool queued) {
@@ -1527,6 +1528,9 @@ public:
     // end without emission (complete_prompt_state): the slot then holds the pending row (its predicted token is the
     // request's first id) and the request's greedy runtime. lane_release: the slot's request ends (finish).
     [[nodiscard]] Slot& lane(std::size_t index) { return *slots_.at(index); }
+    // The lanes are scheduled by the caller (the shared decoder): a prompt's service points never run this runner's
+    // own decode rounds or nested prompts on the other slots.
+    void use_external_scheduler() noexcept { external_scheduler_ = true; }
     void lane_prompt(std::size_t index, std::span<const std::uint32_t> prompt) {
         EngineCall call(engine_call_);
         auto& s = *slots_.at(index);
@@ -2253,7 +2257,7 @@ private:
             const bool nest_due=nest_rows_ && slot &&
                 (std::any_of(slots_.begin(),slots_.end(),[&](const auto& s){return s.get()!=slot && s->prefilling && !nested_decline(*s) && !joins_group(*s);}) ||
                  (has_free_slot() && has_queued_work_ && has_queued_work_() != 0U));
-            if(!decode_due && !nest_due) return;
+            if(external_scheduler_ || (!decode_due && !nest_due)) return;
             prepare();retire(boundary);
             metrics.service_overshoot_ms_max=std::max(metrics.service_overshoot_ms_max,completed_ms-service_ms_);
             const auto start=std::chrono::steady_clock::now();

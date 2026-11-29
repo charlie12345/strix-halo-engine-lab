@@ -36,7 +36,7 @@ function(strix_link_qwen_serve)
         target_include_directories(strix_qwen_hip_decode PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
         target_link_libraries(strix_qwen_hip_decode PRIVATE strix_hip_runtime strix_serve strix_serve_json
             strix_assets strix_qwen_model_description strix_device_profile strix_native_batch_owner
-            strix_qwen_serve_options)
+            strix_qwen_serve_options strix_cohort_session)
         target_compile_options(strix_qwen_hip_decode PRIVATE
             "SHELL:-include \"${CMAKE_CURRENT_SOURCE_DIR}/include/strix/hip_runtime_telemetry.hpp\"")
         strix_target_warnings(strix_qwen_hip_decode)

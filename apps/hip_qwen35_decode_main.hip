@@ -188,8 +188,8 @@ int main(int argc, char** argv) try {
     // --tp-rank splits only the decode: every rank prefills the whole prompt alone first (enable_tp after the prompt).
     const auto profile = hip_profile::resolve_prefill(hip_profile::App::decode, profile_inputs, pf, HipEngine::max_rows(),
                                                       {true, iu4_pack});
-    if (kv_flags.bf16_tail && tp_rank >= 0)
-        throw std::invalid_argument("--kv-bf16-tail requires single-device split-K decode");
+    if (tp_rank >= 0 && (kv_flags.bf16_tail || kv_flags.kv.value == strix::session::kv_precision::Precision::k8v4))
+        throw std::invalid_argument("--kv-bf16-tail and --kv k8v4 require single-device split-K decode");
     const auto decode_kv = hip_profile::resolve_decode_kv(profile.profile, kv_flags);
     const bool inspect_kv = kv_flags.kv.given() || kv_flags.bf16_tail || kv_flags.walk != hip_profile::DecodeWalk::tier;
     if (hip_profile::finish(hip_profile::App::decode, profile, inspect, inspect_kv ? &decode_kv.kv : nullptr)) return 0;
@@ -235,7 +235,7 @@ int main(int argc, char** argv) try {
         std::printf("tp rates: %.1f, %.1f GB/s (%s)\n", tp_rates[0], tp_rates[1], rr.source.c_str());
     }
     if (model.empty() || pf.rows > HipEngine::max_rows())
-        throw std::invalid_argument("usage: --model GGUF [--prompt-ids 1,2,3] [--gen N] [--rows 1..16 (row-path diagnostic)] [--dump-logits FILE] [--iu4-reference] [--mtp auto|off|F] [--draft-rows on|off] [--draft-pack F1,F2] [--spec-costs calibrated|table|learned] [--wide N | --wide-exact N] [--tf-rows N] [--dump-window] [--max-pos N] [--repeat N]; --prompt-ids @FILE reads the list from FILE");
+        throw std::invalid_argument("usage: --model GGUF [--prompt-ids 1,2,3] [--gen N] [--rows 1..16 (row-path diagnostic)] [--dump-logits FILE] [--iu4-reference] [--mtp auto|off|F] [--draft-rows on|off] [--draft-pack F1,F2] [--spec-costs calibrated|table|learned] [--wide N | --wide-exact N] [--tf-rows N] [--dump-window] [--kv native|bf16|int8|int4|nvfp4|k8v4] [--kv-bf16-tail N] [--max-pos N] [--repeat N]; --prompt-ids @FILE reads the list from FILE");
     if (prompt.empty()) throw std::invalid_argument("empty prompt");
     strix::core::require_capacity(prompt.size(), gen, 0xFFFFFFFFULL);
     const auto required = prompt.size() + gen;
@@ -245,7 +245,8 @@ int main(int argc, char** argv) try {
     HipEngineOptions opt;
     opt.max_positions = maxpos;
     opt.kv_bf16_tail = decode_kv.bf16_tail;
-    opt.decode_kv = decode_kv.kv8 ? strix::qwen35::DecodeKv::kv8 : decode_kv.kv4 ? strix::qwen35::DecodeKv::kv4
+    opt.decode_kv = decode_kv.k8v4 ? strix::qwen35::DecodeKv::k8v4
+                    : decode_kv.kv8 ? strix::qwen35::DecodeKv::kv8 : decode_kv.kv4 ? strix::qwen35::DecodeKv::kv4
                     : decode_kv.fp4 ? strix::qwen35::DecodeKv::fp4 : decode_kv.split ? strix::qwen35::DecodeKv::split
                                                                      : strix::qwen35::DecodeKv::exact;
     apply_prefill_flags(pf, HipEngine::max_rows(), opt);

@@ -233,8 +233,8 @@ int run(unsigned positions, unsigned rows, std::mt19937& rng, int& failures) {
 // 5. The 4-bit shadows: writer bytes and reads, the steps of run() over the form's decoded values.
 template <cs::Form F>
 int run_q4(unsigned positions, unsigned rows, std::mt19937& rng, int& failures) {
-    constexpr sd::Read Read = F == cs::Form::i4 ? sd::Read::i4 : sd::Read::fp4;
-    const char* form = F == cs::Form::i4 ? "i4" : "fp4";
+    constexpr sd::Read Read = F == cs::Form::i4 ? sd::Read::i4 : F == cs::Form::fp4 ? sd::Read::fp4 : sd::Read::k8v4;
+    const char* form = F == cs::Form::i4 ? "i4" : F == cs::Form::fp4 ? "fp4" : "k8v4";
     std::normal_distribution<float> n01(0.0F, 1.0F);
     std::vector<std::uint16_t> hk(std::size_t(positions) * Width), hv(hk.size());
     for (std::size_t i = 0; i < hk.size(); ++i) {
@@ -250,7 +250,9 @@ int run_q4(unsigned positions, unsigned rows, std::mt19937& rng, int& failures) 
         fv[i] = widen(hv[i]);
     }
     const unsigned groups = Width / cs::group;
-    std::vector<std::uint8_t> rck(hk.size() / 2U), rcv(rck.size());
+    constexpr auto k_stride = cs::code_bytes(cs::plane_form(F, false), Width);
+    constexpr auto v_stride = cs::code_bytes(cs::plane_form(F, true), Width);
+    std::vector<std::uint8_t> rck(std::size_t(positions) * k_stride), rcv(std::size_t(positions) * v_stride);
     std::vector<std::uint16_t> rsk(std::size_t(positions) * groups), rsv(rsk.size());
     const unsigned ref_failure = cs::mirror_q4_bf16_ref<F>(hk.data(), hv.data(), nullptr, 0, positions, Width, Dim, rck.data(),
                                                            rcv.data(), rsk.data(), rsv.data());
@@ -258,8 +260,8 @@ int run_q4(unsigned positions, unsigned rows, std::mt19937& rng, int& failures) 
     for (std::size_t i = 0; i < hk.size(); ++i) {
         const std::size_t p = i / Width;
         const unsigned e = unsigned(i % Width);
-        dk[i] = cs::q4_value<F>(rck.data() + p * Width / 2U, rsk.data() + p * groups, e);
-        dv[i] = cs::q4_value<F>(rcv.data() + p * Width / 2U, rsv.data() + p * groups, e);
+        dk[i] = cs::plane_value<F, false>(rck.data() + p * k_stride, rsk.data() + p * groups, e);
+        dv[i] = cs::plane_value<F, true>(rcv.data() + p * v_stride, rsv.data() + p * groups, e);
     }
     std::vector<float> hq(std::size_t(rows) * Heads * Dim), hg(std::size_t(rows) * Heads * Dim);
     for (auto& x : hq)
@@ -277,7 +279,7 @@ int run_q4(unsigned positions, unsigned rows, std::mt19937& rng, int& failures) 
     CHECK(hipMalloc(&k, hk.size() * 2U));
     CHECK(hipMalloc(&v, hk.size() * 2U));
     CHECK(hipMalloc(&ck, rck.size()));
-    CHECK(hipMalloc(&cv, rck.size()));
+    CHECK(hipMalloc(&cv, rcv.size()));
     CHECK(hipMalloc(&sk, rsk.size() * 2U));
     CHECK(hipMalloc(&sv, rsk.size() * 2U));
     CHECK(hipMalloc(&q, hq.size() * 4U));
@@ -294,7 +296,7 @@ int run_q4(unsigned positions, unsigned rows, std::mt19937& rng, int& failures) 
     acs::mirror_q4_bf16<F, Dim>(k, v, 0, pos0, Width, ck, cv, sk, sv, failure, nullptr);
     acs::mirror_q4_bf16<F, Dim>(k, v, pos0, rows, Width, ck, cv, sk, sv, failure, nullptr);
     CHECK(hipDeviceSynchronize());
-    std::vector<std::uint8_t> gck(rck.size()), gcv(rck.size());
+    std::vector<std::uint8_t> gck(rck.size()), gcv(rcv.size());
     std::vector<std::uint16_t> gsk(rsk.size()), gsv(rsk.size());
     unsigned dev_failure = 0;
     CHECK(hipMemcpy(gck.data(), ck, gck.size(), hipMemcpyDeviceToHost));
@@ -311,8 +313,8 @@ int run_q4(unsigned positions, unsigned rows, std::mt19937& rng, int& failures) 
     kv.k = k;
     kv.v = v;
     kv.shadow = {ck, cv, sk, sv, positions, Width, std::uint32_t(F)};
-    for (unsigned mode = 0; mode < 2U; ++mode) {
-        const unsigned head = mode == 1U ? Tile : 0U, tail = mode == 1U ? Tile : 0U;
+    for (const unsigned tail : {0U, Tile, 4U * Tile}) {
+        const unsigned head = tail == 0U ? 0U : Tile;
         sd::Args a{rows, Heads, KvHeads, pos0, scale, gate, Dim};
         a.bf16_head = head;
         a.bf16_tail = tail;
@@ -331,7 +333,7 @@ int run_q4(unsigned positions, unsigned rows, std::mt19937& rng, int& failures) 
             const std::uint64_t last = pos0 + r;
             vk = dk;
             vv = dv;
-            for (std::uint64_t begin = 0; mode == 1U && begin <= last; begin += Tile) {
+            for (std::uint64_t begin = 0; tail != 0U && begin <= last; begin += Tile) {
                 const std::uint64_t end = std::min<std::uint64_t>(begin + Tile, last + 1U);
                 if (begin < head || end + tail > last + 1U)
                     for (std::size_t i = begin * Width; i < end * Width; ++i) {
@@ -362,9 +364,9 @@ int run_q4(unsigned positions, unsigned rows, std::mt19937& rng, int& failures) 
             rows_equal &= std::memcmp(single.data(), out.data() + std::size_t(r) * Heads * Dim, single.size() * 4U) == 0;
         }
         const bool ok = repeat && rows_equal && worst < 2e-4;
-        std::printf("L=%u rows=%u %s%s: max rel err %.3g vs FP64 over its values (output rel-L2 %.4f vs the BF16 cache), "
-                    "repeat %s, rows==one-row %s -> %s\n",
-                    positions, rows, form, mode == 1U ? " bf16 head/tail" : "", worst, std::sqrt(err2 / ref2),
+        std::printf("L=%u rows=%u %s BF16 head/tail %u/%u: max rel err %.3g vs FP64 over its values (output rel-L2 %.4f "
+                    "vs the BF16 cache), repeat %s, rows==one-row %s -> %s\n",
+                    positions, rows, form, head, tail, worst, std::sqrt(err2 / ref2),
                     repeat ? "EQUAL" : "DIFFER", rows_equal ? "EQUAL" : "DIFFER", ok ? "PASS" : "FAIL");
         failures += ok ? 0 : 1;
     }
@@ -431,6 +433,9 @@ int main() {
         return 1;
     for (const auto& c : cases)
         if (run_q4<cs::Form::i4>(c[0], c[1], rng, failures) != 0 || run_q4<cs::Form::fp4>(c[0], c[1], rng, failures) != 0)
+            return 1;
+    for (const auto& c : cases)
+        if (run_q4<cs::Form::k8v4>(c[0], c[1], rng, failures) != 0)
             return 1;
     std::printf("%s (%d failures)\n", failures == 0 ? "ALL PASS" : "FAILED", failures);
     return failures == 0 ? 0 : 1;

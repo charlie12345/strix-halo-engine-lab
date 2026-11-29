@@ -9,6 +9,8 @@
 #include "strix/session/kv_row_codec.hpp"
 #include "strix/weight/formats/scalar_float.hpp"
 
+#include <bit>
+#include <array>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -388,9 +390,79 @@ void portable_half_tests(std::mt19937& rng) {
     }
 }
 
+// Compare the mixed writer to the two independent homogeneous writers at nonzero row offsets.
+void mixed_bf16() {
+    constexpr auto form = cs::Form::k8v4;
+    constexpr unsigned width = 64U, rows = 4U, groups = width / cs::group;
+    constexpr auto k_stride = cs::code_bytes(cs::plane_form(form, false), width);
+    constexpr auto v_stride = cs::code_bytes(cs::plane_form(form, true), width);
+    static_assert(k_stride == width && v_stride == width / 2U);
+    static_assert(cs::shadow_bytes(form, rows, width) == rows * (k_stride + v_stride + 4U * groups));
+    static_assert(cs::shadow_bytes(form, 1U, 1024U) == 1792U);
+
+    std::array<std::uint16_t, rows * width> k{}, v{};
+    std::array<float, rows * width> fk{}, fv{};
+    for (unsigned i = 0; i < k.size(); ++i) {
+        k[i] = std::uint16_t((i % 2U == 0U ? 0x4000U : 0xc000U) + i % 113U);
+        v[i] = std::uint16_t((i % 3U == 0U ? 0x3d80U : 0xbd80U) + i % 79U);
+    }
+    k[width + 17U] = 0x7fc0U;   // NaN on K
+    v[2U * width + 2U] = 0x4a00U;  // scale overflow on V
+    for (unsigned i = 0; i < k.size(); ++i) {
+        fk[i] = cs::bf16_value(k[i]);
+        fv[i] = cs::bf16_value(v[i]);
+    }
+
+    constexpr std::uint8_t sentinel = 0xaaU;
+    std::array<std::uint8_t, rows * k_stride> ck{};
+    std::array<std::uint8_t, rows * v_stride> cv{}, i4k{}, i4v{};
+    std::array<std::int8_t, rows * k_stride> i8k{}, i8v{};
+    std::array<std::uint16_t, rows * groups> sk{}, sv{}, i8sk{}, i8sv{}, i4sk{}, i4sv{};
+    ck.fill(sentinel);
+    cv.fill(sentinel);
+    sk.fill(sentinel);
+    sv.fill(sentinel);
+    const std::uint64_t tags[rows] = {0U, 7U, 2U, 3U};
+    const auto flags = cs::mirror_q4_bf16_ref<form, cs::Tagged>(k.data(), v.data(), tags, 1U, 2U, width, width,
+                                                              ck.data(), cv.data(), sk.data(), sv.data());
+    expect(flags == (cs::flag_nonfinite | cs::flag_overflow | cs::flag_tag), "mixed combined flags", flags);
+    expect(cs::mirror_q4_bf16_ref<form>(k.data(), v.data(), nullptr, 1U, 0U, width, width,
+                                       ck.data(), cv.data(), sk.data(), sv.data()) == 0U, "mixed empty range", 0U);
+    (void)cs::mirror_i8g16_ref(fk.data(), fv.data(), nullptr, 1U, 2U, width, i8k.data(), i8v.data(), i8sk.data(), i8sv.data());
+    (void)cs::mirror_q4_bf16_ref<cs::Form::i4>(k.data(), v.data(), nullptr, 1U, 2U, width, width,
+                                               i4k.data(), i4v.data(), i4sk.data(), i4sv.data());
+    for (unsigned p = 0; p < rows; ++p) {
+        const bool written = p == 1U || p == 2U;
+        for (unsigned i = 0; i < k_stride; ++i) {
+            const auto at = p * k_stride + i;
+            expect(ck[at] == (written ? std::uint8_t(i8k[at]) : sentinel), "mixed K bytes/stride", at);
+            if (written)
+                expect(cs::plane_value<form, false>(ck.data() + p * k_stride, sk.data() + p * groups, i) ==
+                           cs::Int8G16::decode(int(i8k[at]), cs::Int8G16::scale_value(i8sk[p * groups + i / cs::group])),
+                       "mixed K value", at);
+        }
+        for (unsigned i = 0; i < v_stride; ++i) {
+            const auto at = p * v_stride + i;
+            expect(cv[at] == (written ? i4v[at] : sentinel), "mixed V bytes/stride", at);
+        }
+        for (unsigned g = 0; g < groups; ++g) {
+            const unsigned at = p * groups + g;
+            expect(sk[at] == (written ? i8sk[at] : sentinel), "mixed K scales", at);
+            expect(sv[at] == (written ? i4sv[at] : sentinel), "mixed V scales", at);
+        }
+        if (written)
+            for (unsigned i = 0; i < width; ++i) {
+                const auto got = cs::plane_value<form, true>(cv.data() + p * v_stride, sv.data() + p * groups, i);
+                const auto ref = cs::q4_value<cs::Form::i4>(i4v.data() + p * v_stride, i4sv.data() + p * groups, i);
+                expect(std::bit_cast<std::uint32_t>(got) == std::bit_cast<std::uint32_t>(ref), "mixed V value", i);
+            }
+    }
+}
+
 }  // namespace
 
 int main() {
+    mixed_bf16();
     constexpr strix::attn::KvBf16Window record;
     constexpr strix::attn::KvBf16Window extended{256U, 1024U};
     constexpr strix::attn::KvBf16Window no_recent{256U, 0U};

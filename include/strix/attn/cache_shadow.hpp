@@ -89,17 +89,20 @@ inline constexpr unsigned flag_nonfinite = 1U, flag_tag = 2U, flag_overflow = 4U
 inline constexpr unsigned group = 16U;  // Int8G16 features per scale
 
 // KV-format trait of a shadow reader (src/attn_core/shadow_kv_read.hpp): none = read the FP32 master, f16 = F16 form,
-// kv8 = Int8G16 form, i4 = Int4G16 form, fp4 = Fp4G16 form.
-enum class Form : std::uint32_t { none = 0, f16 = 1, kv8 = 2, i4 = 3, fp4 = 4 };
+// kv8 = Int8G16, i4 = Int4G16, fp4 = Fp4G16, k8v4 = Int8G16 keys and Int4G16 values.
+enum class Form : std::uint32_t { none = 0, f16 = 1, kv8 = 2, i4 = 3, fp4 = 4, k8v4 = 5 };
 // Identity of a shadow form (receipts, gate records).
 STRIX_CS_HD constexpr const char* name(Form f) {
     return f == Form::f16 ? "kv-shadow-f16-v1" : f == Form::kv8 ? "kv-shadow-i8g16-v1" : f == Form::i4 ? "kv-shadow-i4g16-v1"
-           : f == Form::fp4 ? "kv-nvfp4-g16-row-pow2-v1" : "none";
+           : f == Form::fp4 ? "kv-nvfp4-g16-row-pow2-v1" : f == Form::k8v4 ? "kv-shadow-k8v4g16-v1" : "none";
 }
 STRIX_CS_HD constexpr bool four_bit(Form f) { return f == Form::i4 || f == Form::fp4; }
-// Read descriptor of one shadow layer: K and V planes [admitted][width] (halves or codes; 4-bit forms [admitted][width / 2]
-// bytes), 16-bit scales [admitted][width / group] per plane (Int8G16 / Int4G16 half scales, Fp4G16 BF16 exponents), rows [0, mirrored) valid (newer rows are converted from the master by the
-// reader with the same encode).
+STRIX_CS_HD constexpr Form plane_form(Form f, bool value) {
+    return f == Form::k8v4 ? (value ? Form::i4 : Form::kv8) : f;
+}
+// Read descriptor of one shadow layer. Each plane uses its own code stride and, for scaled forms,
+// [admitted][width / group] scale words (half for Int8G16/Int4G16, BF16 for Fp4G16). Rows [0, mirrored) are valid.
+// A reader with an on-the-fly conversion can use the same encode for newer rows.
 struct ShadowRead {
     const void* k = nullptr;
     const void* v = nullptr;
@@ -109,14 +112,20 @@ struct ShadowRead {
     std::uint32_t width = 0;
     std::uint32_t format = 0;  // Form
 };
+// Code bytes of one row of `width` features, using the form of that plane.
+constexpr std::uint64_t code_bytes(Form f, std::uint32_t width) {
+    return four_bit(f) ? width / 2U : f == Form::f16 ? 2ULL * width : width;
+}
 // Shadow bytes of `rows` positions of one layer (K and V planes, scales included).
 constexpr std::uint64_t shadow_bytes(Form f, std::uint64_t rows, std::uint32_t width) {
+    if (f == Form::k8v4) {
+        const auto codes = code_bytes(plane_form(f, false), width) + code_bytes(plane_form(f, true), width);
+        return rows * (codes + 4ULL * (width / group));
+    }
     const std::uint64_t elements = 2ULL * rows * width;
     return f == Form::f16 ? 2ULL * elements : f == Form::kv8 ? elements + 2ULL * (elements / group)
            : four_bit(f) ? elements / 2ULL + 2ULL * (elements / group) : 0ULL;
 }
-// Code bytes of one row of `width` features of a plane.
-constexpr std::uint64_t code_bytes(Form f, std::uint32_t width) { return four_bit(f) ? width / 2U : f == Form::f16 ? 2ULL * width : width; }
 
 // A half whose exponent field is all ones (infinity or NaN).
 STRIX_CS_HD inline bool half_special(std::uint16_t bits) { return (bits & 0x7c00U) == 0x7c00U; }
@@ -299,13 +308,13 @@ STRIX_CS_HD inline unsigned encode_fp4_head(const std::uint16_t* x, unsigned dim
     return failure;
 }
 
-// Host reference of the 4-bit writers over a BF16 master (rows [from, from + rows) of K and V, [slots][width] BF16 bits
-// each, width = kv_heads * head_dim): codes [slots][width / 2] bytes, scale words [slots][width / 16].
+// Host reference of BF16-master writers with at least one 4-bit plane. Width = kv_heads * head_dim. Codes use each
+// plane's own byte stride and scale words use [slots][width / 16].
 template <Form F, class Tags = Untagged>
 inline unsigned mirror_q4_bf16_ref(const std::uint16_t* k, const std::uint16_t* v, const std::uint64_t* tags,
                                    std::uint64_t from, unsigned rows, unsigned width, unsigned head_dim, std::uint8_t* ck,
                                    std::uint8_t* cv, std::uint16_t* sk, std::uint16_t* sv) {
-    static_assert(four_bit(F));
+    static_assert(four_bit(F) || F == Form::k8v4);
     unsigned failure = 0U;
     const unsigned groups = width / group;
     for (std::uint64_t p = from; p < from + rows; ++p) {
@@ -314,7 +323,9 @@ inline unsigned mirror_q4_bf16_ref(const std::uint16_t* k, const std::uint16_t* 
                 failure |= flag_tag;
         for (unsigned plane = 0; plane < 2U; ++plane) {
             const std::uint16_t* src = (plane == 0U ? k : v) + static_cast<std::size_t>(p) * width;
-            std::uint8_t* codes = (plane == 0U ? ck : cv) + static_cast<std::size_t>(p) * (width / 2U);
+            const auto form = plane_form(F, plane != 0U);
+            const auto stride = code_bytes(form, width);
+            std::uint8_t* codes = (plane == 0U ? ck : cv) + static_cast<std::size_t>(p) * stride;
             std::uint16_t* scales = (plane == 0U ? sk : sv) + static_cast<std::size_t>(p) * groups;
             if constexpr (F == Form::fp4) {
                 for (unsigned h = 0; h < width / head_dim; ++h)
@@ -325,7 +336,10 @@ inline unsigned mirror_q4_bf16_ref(const std::uint16_t* k, const std::uint16_t* 
                     float x[group];
                     for (unsigned j = 0; j < group; ++j)
                         x[j] = bf16_value(src[g * group + j]);
-                    failure |= encode_group4(x, codes + g * group / 2U, scales[g]);
+                    if (form == Form::kv8)
+                        failure |= encode_group(x, reinterpret_cast<std::int8_t*>(codes) + g * group, scales[g]);
+                    else
+                        failure |= encode_group4(x, codes + g * group / 2U, scales[g]);
                 }
             }
         }
@@ -341,6 +355,16 @@ STRIX_CS_HD inline float q4_value(const std::uint8_t* codes, const std::uint16_t
         return Fp4G16::decode(nibble, bf16_value(scales[i / group]));
     else
         return Int4G16::decode(Int4G16::widen(nibble), F16::decode(scales[i / group]));
+}
+
+// Feature value of a plane in a 4-bit or mixed shadow row.
+template <Form F, bool Value>
+STRIX_CS_HD inline float plane_value(const std::uint8_t* codes, const std::uint16_t* scales, unsigned i) {
+    constexpr Form format = plane_form(F, Value);
+    if constexpr (format == Form::kv8)
+        return Int8G16::decode(int(std::int8_t(codes[i])), Int8G16::scale_value(scales[i / group]));
+    else
+        return q4_value<format>(codes, scales, i);
 }
 
 }  // namespace strix::attn::cache_shadow

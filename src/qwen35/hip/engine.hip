@@ -359,6 +359,18 @@ strix::attn::KvBf16Window kv_shadow_window() {
     }();
     return p;
 }
+constexpr attn_core::split_decode::Read decode_read(DecodeKv kv) {
+    using attn_core::split_decode::Read;
+    switch (kv) {
+        case DecodeKv::kv8: return Read::kv8;
+        case DecodeKv::kv4: return Read::i4;
+        case DecodeKv::fp4: return Read::fp4;
+        case DecodeKv::k8v4: return Read::k8v4;
+        case DecodeKv::split:
+        case DecodeKv::exact: return Read::bf16;
+    }
+    return Read::bf16;
+}
 bool a4_ok(const Tensor& t, const WideScratch& wide) { return t.a4 && wide.a4.codes; }
 // out = x W^T in the A4W4 class; quantise = false reuses the activation operand of the previous call (same x, same in).
 void a4_linear(const Tensor& w, const float* x, float* out, unsigned rows, hipStream_t s, const WideScratch& wide, bool quantise = true) {
@@ -819,13 +831,14 @@ struct HipEngine::Impl {
                 alloc0(&y.v_cache, kb);
                 kv_pos_bytes += 2U * KW * 2U;
                 if (decode_kv_shadow(opt.decode_kv)) {
-                    const std::size_t rows = opt.max_positions, scales = rows * (KW / 16U) * 2U;
-                    const std::size_t code_row = opt.decode_kv == DecodeKv::kv8 ? KW : KW / 2U;
-                    alloc0(&y.k8, rows * code_row);
-                    alloc0(&y.v8, rows * code_row);
+                    namespace cs = strix::attn::cache_shadow;
+                    const auto form = attn_core::split_decode::shadow_form(decode_read(opt.decode_kv));
+                    const std::size_t rows = opt.max_positions, scales = rows * (KW / cs::group) * sizeof(std::uint16_t);
+                    alloc0(&y.k8, rows * cs::code_bytes(cs::plane_form(form, false), KW));
+                    alloc0(&y.v8, rows * cs::code_bytes(cs::plane_form(form, true), KW));
                     alloc0(&y.k8_scale, scales);
                     alloc0(&y.v8_scale, scales);
-                    kv_pos_bytes += 2U * code_row + 2U * (KW / 16U) * 2U;
+                    kv_pos_bytes += cs::shadow_bytes(form, 1U, KW);
                 }
             }
         }
@@ -2095,6 +2108,9 @@ struct HipEngine::Impl {
                     if (opt.decode_kv == DecodeKv::kv4)
                         acs::mirror_q4_bf16<Form::i4, 256>(y.k_cache, y.v_cache, from, rows, KW, k4, v4, y.k8_scale,
                                                            y.v8_scale, kv8_fail, stream);
+                    else if (opt.decode_kv == DecodeKv::k8v4)
+                        acs::mirror_q4_bf16<Form::k8v4, 256>(y.k_cache, y.v_cache, from, rows, KW, k4, v4, y.k8_scale,
+                                                              y.v8_scale, kv8_fail, stream);
                     else if (opt.decode_kv == DecodeKv::fp4)
                         acs::mirror_q4_bf16<Form::fp4, 256>(y.k_cache, y.v_cache, from, rows, KW, k4, v4, y.k8_scale,
                                                             y.v8_scale, kv8_fail, stream);
@@ -2107,10 +2123,7 @@ struct HipEngine::Impl {
                     sd::Kv kv;
                     kv.k = y.k_cache;
                     kv.v = y.v_cache;
-                    const sd::Read read = opt.decode_kv == DecodeKv::kv8   ? sd::Read::kv8
-                                          : opt.decode_kv == DecodeKv::kv4 ? sd::Read::i4
-                                          : opt.decode_kv == DecodeKv::fp4 ? sd::Read::fp4
-                                                                           : sd::Read::bf16;
+                    const auto read = decode_read(opt.decode_kv);
                     kv.shadow = {y.k8, y.v8, y.k8_scale, y.v8_scale, pos + n, KW, std::uint32_t(sd::shadow_form(read))};
                     sd::Args a{n, cfg.heads, cfg.kv_heads, pos, p.scale, q_in + D, 2U * D};
                     const auto window = kv_shadow_window();

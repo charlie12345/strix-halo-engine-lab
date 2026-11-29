@@ -237,10 +237,15 @@ void decode_kv_resolution() {
                 tail_refused(p::Name::fast, {"--kv-bf16-tail", "4294967296"}) &&
                 tail_refused(p::Name::fast, {"--kv-bf16-tail", "0", "--kv-bf16-tail", "1024"}),
             "decode kv: incompatible or malformed BF16 tail is refused");
+    const auto mixed = hp::resolve_decode_kv(p::Name::fast, with({"--kv", "k8v4"}));
+    require(mixed.k8v4 && mixed.shadow() && mixed.split && mixed.kv.form == "kv-shadow-k8v4g16-v1" &&
+                mixed.kv.identity() == "kv=k8v4" && mixed.kv.source == hp::kvp::Source::explicit_option &&
+                !mixed.bf16_tail && !fast.k8v4 && !turbo.k8v4,
+            "decode kv: mixed key/value shadow is opt-in and has its own identity");
     const auto fp4 = hp::resolve_decode_kv(p::Name::turbo, with({"--kv", "nvfp4"}));
     require(fp4.fp4 && !fp4.kv4 && !fp4.kv8 && fp4.split && fp4.kv.form == "kv-nvfp4-g16-row-pow2-v1",
             "decode kv: --kv nvfp4 = Fp4G16 shadow (NVFP4 row form values)");
-    for (const char* four : {"int4", "nvfp4"}) {
+    for (const char* four : {"int4", "nvfp4", "k8v4"}) {
         bool no = false;
         try {
             (void)hp::resolve_decode_kv(p::Name::standard, with({"--kv", four}));

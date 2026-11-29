@@ -158,8 +158,8 @@ inline void mirror_i8g16_bf16(const std::uint16_t* k, const std::uint16_t* v, st
 }
 
 // The 4-bit shadows of a BF16 master (Form::i4 = Int4G16, Form::fp4 = Fp4G16; contract strix/attn/cache_shadow.hpp): rows
-// [from, from + rows) of K and V, the same writer after prefill and decode. One thread per 16-feature group (8 code bytes,
-// one scale word); blockIdx.y: 0 = K, 1 = V; block 256, grid (ceil(rows * width / 16 / 256), 2). Fp4G16's head maximum is
+// [from, from + rows) of K and V, the same writer after prefill and decode. In Form::k8v4 only V is Int4G16; K is Int8G16.
+// One thread per 16-feature group, one block plane per K or V, and 256 threads per block. Fp4G16's head maximum is
 // the integer maximum of the BF16 magnitudes over the HeadDim / 16 consecutive lanes of one head (xor shuffles; order free),
 // so every lane takes part in the shuffle before an out-of-range lane leaves. Bits equal mirror_q4_bf16_ref<F>.
 // width % HeadDim == 0, HeadDim / 16 a power of two <= 32, master rows 32-byte aligned.
@@ -168,7 +168,7 @@ __global__ void __launch_bounds__(256) mirror_q4_bf16_kernel(const std::uint16_t
                                                              const std::uint64_t* tags, std::uint64_t from, unsigned rows,
                                                              unsigned width, std::uint8_t* ck, std::uint8_t* cv,
                                                              std::uint16_t* sk, std::uint16_t* sv, unsigned* failure) {
-    static_assert(cs::four_bit(F));
+    static_assert(cs::four_bit(F) || F == cs::Form::k8v4);
     constexpr unsigned G = cs::group, lanes = HeadDim / G;
     static_assert(HeadDim % G == 0U && lanes >= 1U && lanes <= 32U && (lanes & (lanes - 1U)) == 0U);
     const auto group_index = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -237,6 +237,18 @@ __global__ void __launch_bounds__(256) mirror_q4_bf16_kernel(const std::uint16_t
             f[j] = cs::bf16_value(x[j]);
             note_nonfinite(f[j], failure);
             amax = cs::Int8G16::max_step(amax, cs::Int8G16::magnitude(f[j]));
+        }
+        if constexpr (F == cs::Form::k8v4) {
+            if (!value) {
+                scale = scale_flagged(amax, failure);
+                const float d = cs::Int8G16::scale_value(scale);
+                auto* codes = reinterpret_cast<std::int8_t*>(ck) + at;
+#pragma unroll
+                for (unsigned j = 0; j < G; ++j)
+                    codes[j] = std::int8_t(cs::Int8G16::code(f[j], d));
+                sk[std::size_t(p) * groups + group_index % groups] = scale;
+                return;
+            }
         }
         scale = cs::Int4G16::scale_bits(amax);
         if (cs::half_special(scale))

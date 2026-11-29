@@ -1,5 +1,5 @@
 #pragma once
-// KV precision toggle shared by every engine: one CLI option `--kv native|fp32|fp16|bf16|fp8|int8|int4|nvfp4` and one
+// KV precision toggle shared by every engine: one CLI option `--kv native|fp32|fp16|bf16|fp8|int8|int4|nvfp4|k8v4` and one
 // serve-config key `kv = "..."` (kServeConfigOption expands the key to the same flag, so the binary's parser sees one spelling).
 //
 // Resolution (resolve()):
@@ -37,8 +37,8 @@ struct RequestError : std::invalid_argument {
 };
 
 // int4 / nvfp4: 4-bit KV forms (strix/attn/cache_shadow.hpp kv-shadow-i4g16-v1 and kv-nvfp4-g16-row-pow2-v1).
-enum class Precision : std::uint8_t { fp32 = 0, fp16 = 1, bf16 = 2, fp8 = 3, int8 = 4, int4 = 5, nvfp4 = 6 };
-inline constexpr std::array<std::string_view, 7> kWords{"fp32", "fp16", "bf16", "fp8", "int8", "int4", "nvfp4"};
+enum class Precision : std::uint8_t { fp32 = 0, fp16 = 1, bf16 = 2, fp8 = 3, int8 = 4, int4 = 5, nvfp4 = 6, k8v4 = 7 };
+inline constexpr std::array<std::string_view, 8> kWords{"fp32", "fp16", "bf16", "fp8", "int8", "int4", "nvfp4", "k8v4"};
 inline constexpr std::string_view kOption = "--kv";
 inline constexpr serve::config_file::Option kServeConfigOption{"kv", "--kv", serve::config_file::Kind::value};
 
@@ -62,6 +62,7 @@ inline constexpr serve::config_file::Option kServeConfigOption{"kv", "--kv", ser
         case Precision::int8: return kv::name(kv::Form::int8_token);
         case Precision::int4: return "kv-shadow-i4g16-v1";
         case Precision::nvfp4: return kv::name(kv::Form::nvfp4_g16_row);
+        case Precision::k8v4: return "kv-shadow-k8v4g16-v1";
     }
     return "?";
 }
@@ -105,7 +106,7 @@ inline void set(Request& r, std::string_view value, std::string_view spelling = 
         throw RequestError(std::string(spelling) + ": the KV precision is already set by " + r.spelling);
     if (value == "native") r.native = true;
     else if (const auto p = parse(value)) r.value = *p;
-    else throw RequestError(std::string(spelling) + " expects native|fp32|fp16|bf16|fp8|int8|int4|nvfp4 (got '" +
+    else throw RequestError(std::string(spelling) + " expects native|fp32|fp16|bf16|fp8|int8|int4|nvfp4|k8v4 (got '" +
                                      std::string(value) + "')");
     r.spelling = std::string(spelling);
 }
@@ -114,7 +115,7 @@ inline void set(Request& r, std::string_view value, std::string_view spelling = 
 inline bool take(int argc, const char* const* argv, int& i, Request& r) {
     const std::string_view a = argv[i];
     if (a == kOption) {
-        if (i + 1 >= argc) throw RequestError("--kv requires a value (native|fp32|fp16|bf16|fp8|int8|int4|nvfp4)");
+        if (i + 1 >= argc) throw RequestError("--kv requires a value (native|fp32|fp16|bf16|fp8|int8|int4|nvfp4|k8v4)");
         set(r, argv[++i]);
         return true;
     }

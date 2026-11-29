@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <span>
+#include <stdexcept>
 
 namespace strix::session {
 
@@ -29,6 +31,24 @@ public:
     [[nodiscard]] virtual std::uint32_t units_done() const noexcept { return 0; }
     [[nodiscard]] virtual std::uint32_t units_total() const noexcept { return 0; }
 };
+
+// Subdivide the next default piece at an aligned boundary. Both the new
+// unit and the tail must have at least min_rows, or the whole piece runs.
+// A zero budget also selects the whole remaining piece.
+template <std::uint32_t Alignment>
+[[nodiscard]] inline std::uint32_t aligned_prefill_unit_end(std::uint32_t at,
+                                                            std::span<const std::uint32_t> default_ends,
+                                                            std::uint32_t budget_rows, std::uint32_t min_rows) {
+    static_assert(Alignment > 0U);
+    const auto it = std::upper_bound(default_ends.begin(), default_ends.end(), at);
+    if (it == default_ends.end()) throw std::invalid_argument("next_unit_end: the prefill is complete");
+    const std::uint32_t d = *it;
+    if (budget_rows == 0U || d - at <= budget_rows) return d;
+    std::uint32_t end = at + budget_rows / Alignment * Alignment;
+    if (d - end < min_rows) end = d >= min_rows ? (d - min_rows) / Alignment * Alignment : at;
+    if (end <= at || end - at < min_rows) return d;
+    return end;
+}
 
 // Rows of the next piece of a prompt cut into pieces of at most `max_rows` rows. `even`: every multi-row piece is
 // even (an odd piece gives its last row to the next piece, so only a final 1-row piece or a 1-row prompt is odd).

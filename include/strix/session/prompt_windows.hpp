@@ -34,6 +34,18 @@ void append_chunks(std::span<const Token> prompt, std::size_t max_rows, Append&&
     }
 }
 
+// Stop starting grouped chunks once the remaining prompt is within
+// scalar_rows + anchor_rows. A chunk already admitted may reach the anchor.
+// The offset is absolute so restored prefixes preserve the same boundaries.
+[[nodiscard]] constexpr std::size_t next_aligned_chunk(
+    std::size_t prompt, std::size_t processed, std::uint64_t position,
+    std::size_t chunk, std::size_t scalar_rows, std::size_t anchor_rows) noexcept {
+    if (chunk == 0 || processed >= prompt || anchor_rows >= prompt - processed) return 0;
+    const auto available = prompt - processed - anchor_rows;
+    if (available <= scalar_rows) return 0;
+    return std::min<std::size_t>(available, chunk - position % chunk);
+}
+
 struct Rule {
     std::uint32_t align = 8;      // window start and rows are multiples of align
     std::uint32_t min_rows = 16;  // smallest window (a multiple of align)

@@ -5,6 +5,7 @@
 #include "gemma4/prefill/prefill.hpp"
 #include "strix/dist/pipeline_timeline.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/pair/layer_pipeline.hpp"
 #include "strix/pair/link.hpp"
 #include "strix/pair/regime.hpp"
 #include "xport/hip_pipe_staging.hpp"
@@ -27,10 +28,6 @@ unsigned env_cut(const ModelConfig& config) {
     const auto cut = std::strtoul(value, &end, 10);
     if (*end || cut == 0 || cut >= config.layers) throw std::invalid_argument("STRIX_G4_PAIR_CUT must be in [1, layers)");
     return unsigned(cut);
-}
-std::uint64_t fnv(std::uint64_t hash, std::string_view bytes) {
-    for (const char b : bytes) { hash ^= static_cast<unsigned char>(b); hash *= 1099511628211ULL; }
-    return hash;
 }
 struct StageReset { ~StageReset() { prefill::pair_stage = {}; } };
 void add_breakdown(Json& pair_json) {
@@ -71,8 +68,8 @@ int run_pair(const Options& options, const Runtime& runtime, std::span<const std
         return coordinator.result(slot).status == Status::failed ? 1 : 0;
     }
     // Both ranks must run the same model, tables, profile and cut: their words go in every seam header.
-    std::uint64_t identity = fnv(14695981039346656037ULL, backend.identity().dump());
-    identity = fnv(identity, std::to_string(cut) + ":" + std::to_string(prompt.size()));
+    std::uint64_t identity = pair::layers::fnv(14695981039346656037ULL, backend.identity().dump());
+    identity = pair::layers::fnv(identity, std::to_string(cut) + ":" + std::to_string(prompt.size()));
     // Control on the host transport; with --transport usb4gpu seam pieces move device to device, one way, with the
     // seam CRC computed on the device (the shared pair::DeviceLink, as the Qwen pair).
     pair::DeviceLink link(unsigned(rank), 0x50503447ULL /* "G4PP" */, pair::open_device_link(unsigned(rank), prefix, tcp_port), "g4-pair");

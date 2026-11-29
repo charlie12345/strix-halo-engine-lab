@@ -10,9 +10,9 @@ Additional routes cover Qwen3.8-27B, Hy4-flash, Inkling 2 Mini, ERNIE 5.5 Flash 
 Nemotron 3.5 Bolt E4B, MiniMax H3 (audio + video) and MiniMax-H3-Image (text to image).
 Models declare their forward pass, tensor roles, state and drafters as specifications on the shared core.
 Each generation path binds its model's drafter by default. Compatible assets and target verification
-determine whether a request can draft. The shared cohort decoder schedules served requests with
-independent state and can select proposal arms by live concurrency on supported bindings.
-[Model specifications](docs/model-specification.md) · [Serving](docs/engine/serving/serving.md#drafter-selection-in-serving) ·
+determine whether a request can draft. The shared cohort decoder schedules independent request
+lanes and selects among the proposal arms a route binds.
+[Model specifications](docs/model-specification.md) · [Cohort serving](docs/engine/scheduling/multi-request-cohort.md#shared-serving-decoder) ·
 [KV state](docs/architecture/07-state-kv-and-recurrence.md#shared-kv-and-tier-policy).
 
 Qwen3.8-27B and Hy4-flash can split pair prefill by layer while keeping tensor-parallel decode. The shared
@@ -25,93 +25,10 @@ The same build selects the tier and individual levers at runtime.
 
 ## Results
 
-Historical results measured on 2026-11-25 on `main` at commit `ca2de6ae8`, on AMD Strix Halo (Ryzen AI Max+ 395, Radeon 8060S, 128 GB per
-node), one Release HIP build per node (GCC 15.2, HIP clang 24.0, ROCm 10.1, Linux 7.4 with the in-tree `amdgpu`). A pair
-is two nodes over USB4 and runs the same binary on both. Power limits are the node defaults; the GPU clock and power were
-sampled during every request: long prefills ran at 1,950–2,900 MHz and 120–150 W per node.
-No lever was set by hand: `--profile exact|fast|turbo` decides, and every run printed its effective configuration.
-Prompts are real English text (a set of short documents plus a project document). Token counts differ by tokenizer and
-are shown per row. Each engine and tier was loaded once; "a / b" are two repeats on that resident server (or two CLI
-processes). Each long request started below 70 °C. A lower second value comes from one node holding a lower GPU clock
-after about two minutes of sustained load; the receipts show the clock per request.
-Decode is one request (B1), greedy, in the engine's default decode mode, 128 tokens after a short chat prompt unless noted.
-EXACT runs repeated the same ids; FAST and TURBO rows report what their profile prints (a qualification state or the
-FAST identities it applies). See [methodology](docs/methodology.md) for measurement conditions.
-
-| Model | Hardware | Route | Decode mode | Profile | Prompt (tokens) | Decode (tok/s) | Prefill (tok/s) | Main |
-|---|---|---|---|---|---|---|---|---|
-| DeepSeek V4.1 Flash | pair | HTTP served | DSpark (default) | EXACT | 1,971 / 7,994 / 30,975; decode after 344 | 57.2 / 57.7 | 2K 782 / 739, 8K 1,101 / 1,111, 32K 1,273 / 1,245 | `ca2de6ae8` |
-| DeepSeek V4.1 Flash | pair | HTTP served | DSpark (default) | FAST | same | 53.4 / 53.7 | 2K 969 / 922, 8K 1,425 / 1,588, 32K 1,689 / 1,708 | `ca2de6ae8` |
-| DeepSeek V4.1 Flash | pair | HTTP served | DSpark (default) | TURBO (= FAST levers) | same | — | 8K 1,444 / 1,591, 32K 1,683 / 1,710 | `ca2de6ae8` |
-| MiniMax M3.1 Flash | pair | HTTP served | plain | EXACT | 1,102 / 7,791 / 30,179; decode after 508 | 27.0 / 26.9 (after 1,102: 32.6 / 28.7) | 1K 417 / 451, 8K 667 / 587, 32K 590 / 565 | `ca2de6ae8` |
-| MiniMax M3.1 Flash | pair | HTTP served | plain | FAST | same | 27.1 / 26.9 | 1K 415 / 457, 8K 709 / 660, 32K 640 / 611 | `ca2de6ae8` |
-| MiniMax M3.1 Flash | pair | HTTP served | plain | TURBO | same | 26.7 / 26.6 | 1K 422 / 459, 8K 709 / 662, 32K 674 / 624 | `ca2de6ae8` |
-| GLM-5.3 Flash | pair | HTTP served | default | EXACT | 2,037 / 8,108 / 31,258; decode after 362 | 40.2 / 42.8 | 2K 531, 8K 629 / 604, 32K 578 / 552 | `ca2de6ae8` |
-| GLM-5.3 Flash | pair | HTTP served | default | FAST (exact prefill in this run) | same | 41.1 / 41.1 | 2K 530, 8K 628 / 596, 32K 568 / 545 | `ca2de6ae8` |
-| GLM-5.3 Flash | pair | HTTP served | default | TURBO (FP16 WMMA prefill) | same | 41.3 / 41.3 | 2K 718, 8K 949 / 941, 32K 879 / 854 | `ca2de6ae8` |
-| Qwen3.8-Flash-Next | 1 node | CLI | plain (no MTP drafter bundle on our nodes) | EXACT | 2,048 / 8,192 / 32,500 | 20.6–22.1 | 2K 1,435, 8K 1,667 / 1,840, 32K 1,669 / 1,677 | `ca2de6ae8` |
-| Qwen3.8-Flash-Next | 1 node | CLI | plain | FAST | same | 21.6–21.9 | 2K 1,673, 8K 1,865 / 1,880, 32K 1,681 / 1,663 | `ca2de6ae8` |
-| Qwen3.8-Flash-Next | 1 node | CLI | plain | TURBO (= FAST levers) | same | 21.5–21.8 | 2K 1,188 (one run), 8K 1,915, 32K 1,665 | `ca2de6ae8` |
-| Qwen3.8-27B | 1 node | CLI | MTP (default) | EXACT | 2,048 / 8,192 | 2K 35.2 / 35.3, 8K 25.8 / 25.0 | 2K 187–199, 8K 115–117 | `ca2de6ae8` |
-| Qwen3.8-27B | 1 node | CLI | plain (`--no-mtp`) | EXACT | 2,048 / 8,192 | 2K 14.05, 8K 13.22 | 2K 195, 8K 121 | `ca2de6ae8` |
-| Qwen3.8-27B | 1 node | CLI | MTP (default) | FAST (TURBO = FAST) | 2,048 / 8,192 | 2K 35.2, 8K 25.0–25.1 | 2K 188–196, 8K 115–117 | `ca2de6ae8` |
-| Qwen3.8-27B | pair (TP) | CLI | MTP (default) | EXACT / FAST | 2,048 | 45.4 / 45.5 | — | `ca2de6ae8` |
-| Qwen3.8-27B | pair (TP) | CLI | plain | EXACT | 2,048 | 20.22 | — | `ca2de6ae8` |
-| Hy4-flash | pair (layer split) | CLI | plain | FAST (the pair always runs a batched prompt) | 4,096 / 8,192 / 32,500 | 12.3–14.0 | 4K 1,265 / 1,216, 8K 1,327 / 1,387, 32K 1,328 (one run) | `ca2de6ae8` |
-| Hy4-flash | pair (TP) | CLI | plain | FAST / `exact` | 1,024 | 22.64 / 22.42 | — | `ca2de6ae8` |
-| Inkling 2 Mini | 1 node | HTTP served | plain | EXACT | 2,280 / 9,116 / 35,170; decode after 396 | 23.6 / 23.6 (after 35,170: 20.9) | 2K 591 / 591, 8K 601 / 595, 32K 578 / 568 | `ca2de6ae8` |
-
-This table is a historical receipt for the named build and assets. Consult the
-[performance ledger](docs/records/best_on_record.md) for measurements by regime.
-
-### RTX PRO 6000 (CUDA)
-
-Measured on 2026-11-21 on `main` at `f42edd05e`, on one machine with one RTX PRO 6000 and a 528 W power limit.
-
-**Qwen 27B dense · CLI decode.** Warm rates in tok/s for 256 output tokens. Prompt lengths are unreported.
-Within FAST, the output digest matched across all three modes for each content class.
-
-| Profile | Content | Serial | MTP | MTP + wide |
-|---|---|---:|---:|---:|
-| FAST (`fast`, FAST4) | code | 85.90 | 283.3 | 292.2 |
-| FAST (`fast`, FAST4) | prose | 87.15 | 162.3 | 172.8 |
-| FAST (`fast`, FAST4) | reasoning | 86.52 | 244.0 | 271.1 |
-| FAST (`fast`, FAST4) | JSON | 85.12 | 403.1 | 602.5 |
-| FAST (`fast`, FAST4) | edit | 86.13 | 738.9 | 848.6 |
-| EXACT (`exact`) | code | 84.46 | 280.9 | — |
-| EXACT (`exact`) | prose | 87.01 | 161.4 | — |
-
-**Qwen 27B dense · CLI prefill.** FAST4, admitted `large` route, 2,048-token chunks and two slots.
-Rates and elapsed times are warm. Prompt class is unreported.
-
-| Prompt (tokens) | Prefill (tok/s) | Time (s) |
-|---|---:|---:|
-| 2K (2,048) | 13,372 | 0.153 |
-| 8K (8,192) | 13,642 | 0.600 |
-| 32K (32,768) | 11,954 | 2.741 |
-| 128K (130,326) | 7,910 | 16.48 |
-
-**Qwen3.8-Flash-Next · HTTP decode.** Warm rates in tok/s with four server slots and 128 output tokens per request.
-Prompt lengths are unreported. C1 is the rate per request with one client. C8 is the aggregate after the last
-client receives its first signal, with eight concurrent clients. Slashes show both reported values.
-The FAST prose output digest matched across plain, MTP and MTP + wide.
-
-| Profile | Content | Mode | C1 (tok/s) | C8 (tok/s) |
-|---|---|---|---:|---:|
-| FAST | prose | plain | 96.5 / 96.4 | 506 / 504 |
-| FAST | prose | MTP (sidecar) | 120.5 / 120.4 | 621 / 565 |
-| FAST | prose | MTP + wide | 125.6 / 125.8 | 609 / 626 |
-| FAST | edit | MTP + wide | 426.9 / 426.2 | 1,086 / 1,131 |
-| FAST | JSON | MTP + wide | 294.9 / 294.2 | 921 / 1,055 |
-| EXACT (`--profile default`) | prose | MTP + wide | 71.7 / 73.1 | 301.7 / 292.5 |
-
-**Qwen3.8-Flash-Next · HTTP prefill.** FAST, warm. The decode mode and prompt class are unreported for these runs.
-
-| Prompt (tokens) | TTFT (ms) | Prefill (tok/s) | Client TTFT (s) |
-|---|---:|---:|---:|
-| 2K (2,048) | 449 | 4,557 | 0.489 |
-| 8K (8,192) | 1,359 | 6,030 | 1.392 |
-| 32K (32,768) | 5,358 | 6,116 | 5.394 |
+The [performance ledger](docs/records/best_on_record.md) records measurements by model, route,
+hardware and profile. For the latest route-specific qualification and rollout status, see
+[cohort serving](docs/engine/scheduling/multi-request-cohort.md#shared-serving-decoder) and
+[KV precision](docs/architecture/07-state-kv-and-recurrence.md#shared-kv-and-tier-policy).
 
 <a id="hardware"></a>
 
@@ -221,9 +138,9 @@ Every engine's build and launch command: [getting started](docs/getting-started/
 | Qwen3.8-Flash-Next (UD-Q4_K_XL) | single, two replicas behind a router or opt-in pair prefill | MTP with drafter bundle; automatic prefill; `fast` | 111 GB weights on a 128 GB node | [UD-Q4_K_XL GGUF](https://huggingface.co/hyukudan/Qwen3.8-Flash-Next-GGUF-mirror) (mirror of `unsloth`, read as published); [distilled Q8_0 MTP draft head](https://huggingface.co/hyukudan/Qwen3.8-Flash-Next-MTP-distillG-Q8_0) |
 | Qwen3.8-27B (IU4 GGUF) | single or TP pair, opt-in HIP build | FAST model preset, EXACT reference, route-specific TURBO | 128 GB per node | [GGUF contract](docs/models/qwen3.8-27b/README.md) |
 | Hy4-flash (Q4_K_M GGUF) | single or USB4 pair, experimental HIP build | FAST default; BASE reference | 128 GB per node | [two-part GGUF](docs/models/hy4-flash/README.md#pack) |
-| DeepSeek V4.1 Flash (2-bit experts, 6.5-bit trellis dense) | pair over USB4 | exact default; `fast` | 2 x 128 GB | [expert GGUF](https://huggingface.co/hyukudan/deepseek-v4.1-flash-gguf-mirror), [dense overlay](https://huggingface.co/hyukudan/DeepSeek-V4.1-Flash-1017-strix-dense-U6), [trellis packs](https://huggingface.co/hyukudan/DeepSeek-V4.1-Flash-1017-strix-trellis-EXL3) |
-| MiniMax M3.1 Flash (EXL3 3.06 bpw) | pair TP2 | exact | 2 x 128 GB | [EXL3 3.06 bpw](https://huggingface.co/hyukudan/MiniMax-M3.1-Flash-EXL3-EAQ-v1-3.06-bpw-mirror) (mirror of `Mia-AiLab`, with our EXL3 draft); [draft source](https://huggingface.co/hyukudan/MiniMax-M3.1-Flash-DFlash2-mirror) |
-| GLM-5.3 Flash (EXL3 4.05 bpw) | pair TP2 | exact; opt-in WMMA prefill | 2 x 128 GB | [EXL3 4.05 bpw](https://huggingface.co/hyukudan/GLM-5.3-Flash-exl3-mirror) (mirror of `turboderp`) |
+| DeepSeek V4.1 Flash (2-bit experts, 6.5-bit trellis dense) | pair over USB4 | FAST model preset, EXACT reference | 2 x 128 GB | [expert GGUF](https://huggingface.co/hyukudan/deepseek-v4.1-flash-gguf-mirror), [dense overlay](https://huggingface.co/hyukudan/DeepSeek-V4.1-Flash-1017-strix-dense-U6), [trellis packs](https://huggingface.co/hyukudan/DeepSeek-V4.1-Flash-1017-strix-trellis-EXL3) |
+| MiniMax M3.1 Flash (EXL3 3.06 bpw) | pair TP2 | FAST model preset, EXACT reference | 2 x 128 GB | [EXL3 3.06 bpw](https://huggingface.co/hyukudan/MiniMax-M3.1-Flash-EXL3-EAQ-v1-3.06-bpw-mirror) (mirror of `Mia-AiLab`, with our EXL3 draft); [draft source](https://huggingface.co/hyukudan/MiniMax-M3.1-Flash-DFlash2-mirror) |
+| GLM-5.3 Flash (EXL3 4.05 bpw) | pair TP2 | FAST model preset, EXACT reference, TURBO with admitted WMMA prefill | 2 x 128 GB | [EXL3 4.05 bpw](https://huggingface.co/hyukudan/GLM-5.3-Flash-exl3-mirror) (mirror of `turboderp`) |
 | Inkling 2 Mini | single HIP or CUDA, or served replicas | EXACT model preset, FAST and TURBO by regime | Budget at load | [Checkpoint and route details](docs/models/inkling2-mini/README.md) |
 | ERNIE 5.5 Flash Preview | HIP pair | EXACT model preset, automatic admitted drafting | Budget per rank | [Pair and assets](docs/models/ernie-5.5-flash-preview/device-pair.md) |
 | Nemotron 3.5 Bolt E4B (Q4_K_M; EXL3 for `quality`) | single, opt-in build; opt-in pair prefill (`STRIX_G4_PAIR=1`) | exact default; `fast`; `quality` | 128 GB per node | official Q4_K_M GGUF (not mirrored by us); [EXL3 pack](https://huggingface.co/hyukudan/Nemotron-3.5-Bolt-E4B-EXL3); [MTP drafter](https://huggingface.co/hyukudan/Nemotron-3.5-Bolt-E4B-MTP-Drafter) |

@@ -10,20 +10,23 @@ budget. Each lane tracks its own slot, positions, selection policy and accepted 
 Greedy verification commits only that lane's matching prefix and target-selected token.
 Cancellation or completion releases the lane through the session owner.
 
-Qwen dense HIP's packed-slot binding uses paged KV by default. Use `--linear-kv` to
-select linear KV, `--separate-prefill` to schedule prompt forwards separately, or
-`--no-draft` to disable its context proposals. Its capabilities report the scheduler,
-mixed-prefill setting, KV layout and drafter mode. Adoption is route-specific. A
-pair or replica binding still admits rank resources and session features under its own
-execution contract. [Cohort decoder](../../../include/strix/serve/cohort_decode.hpp) ·
-[Session KV and precision](../../architecture/07-state-kv-and-recurrence.md#shared-kv-and-tier-policy).
+The session owns each lane's KV, recurrent state and accepted frontier. Pair bindings
+coordinate admission and commits across ranks. The resolved route, supported requests and
+effective scheduler settings are specific to each binding.
 
-GLM can opt in to the shared cohort on both ranks with `STRIX_GLM_SERVE_COHORT=1`;
-its default serving route retains its own admission policy. MiniMax serves on the
-shared cohort by default when the server has two or more slots; a one-slot server
-keeps the private lead, whose lone lane runs the DSpark block and prompt lookup
-under the shared arm selector (`STRIX_MM_SERVE_COHORT=1` / `=0` forces either route). The GLM option is for text
-serving. ERNIE's incoming shared serving binding uses one resident lane.
+| Route | Default and runtime controls | Integration status |
+| --- | --- | --- |
+| MiniMax M3.1 Flash HIP pair | Shared cohort when the server has two or more slots and both ranks admit it; a one-slot server keeps the lead route, whose lone lane runs the DSpark block and prompt lookup under the shared arm selector. `STRIX_MM_SERVE_COHORT=1` / `=0` on both ranks forces either route. | READY adds grouped prompt prefill (default on, `STRIX_SERVE_PREFILL_GROUP=0` off), named turns and the shared session disk format. The latest save/load and named-turn receipts match cold token IDs and restore zero rows. The recorded lead route remains available for session reuse. |
+| GLM-5.3 Flash HIP pair | Lead route by default. Enable the text cohort with `--cohort` or `STRIX_GLM_SERVE_COHORT=1` on both ranks. | READY moves greedy verification and drafting through the shared pair contract. The latest paired 1/2/4/8-client receipt matches lead token IDs at every width. |
+| DeepSeek V4.1 Flash HIP pair | Native route by default. Use `--serve-route cohort` on both ranks for the shared route. | READY adds shared burst-prefix checkpoints to the cohort binding. A host fixture verifies token IDs and block-aligned reuse. Set `STRIX_SERVE_BURST_PREFIX_ROWS=0` to disable burst reuse. End-to-end two-rank checks are pending. |
+| Qwen3.8-27B HIP | Packed slots with paged KV. Use `--linear-kv` to select linear slots, `--separate-prefill` to schedule prompt forwards separately or `--no-draft` to disable context proposals. | READY adds per-lane MTP when the pack carries the layer and a lone wide prompt pass with linear KV. `--no-mtp` disables MTP on this binding. The same-build capacity and throughput checks for linear slots are pending. |
+| Qwen3.8-27B CUDA | Packed cohort with per-lane MTP when the assets and policy admit it. | READY moves slot bookkeeping and batched MTP proposals into the shared implementation. |
+| Qwen3.8-Flash-Next HIP | The existing batch runner remains the default. | READY exposes greedy HTTP cohort serving with `--serve-route cohort`. Use `--serve-route private` to select the default explicitly. The latest 1/2/4/8-client trial matched the incumbent and solo token IDs. At 2–8 clients the default had higher aggregate throughput. |
+| ERNIE 5.5 Flash Preview HIP pair | One resident lane. | Multi-lane serving is pending. |
+
+READY entries describe integration candidates. Inspect effective configuration and
+`GET /v1/capabilities` where exposed before relying on a route.
+[Session KV and precision](../../architecture/07-state-kv-and-recurrence.md#shared-kv-and-tier-policy).
 
 ### Selecting speculation by live concurrency
 
@@ -33,9 +36,8 @@ arms bound by the backend and target-only decode. Qwen dense CUDA can batch MTP
 catch-up and each draft depth across lanes with the shared round proposal hook.
 Bindings without the batched hook can still propose per lane.
 
-The incoming lane selector handles bindings whose speculative windows run one lane
-per forward. A route can bound that work with `STRIX_SERVE_LANE_SPEC_MAX_LIVE`
-at server start once the shared cap is integrated. Above the cap it runs a cohort
+The lane selector handles bindings whose speculative windows run one lane per forward.
+On bindings that expose the cap, set `STRIX_SERVE_LANE_SPEC_MAX_LIVE` at server start. Above the cap it runs a cohort
 round. With `CohortConfig::LaneSpeculation::select_by_live`, it measures
 ordinary cohort rounds and per-lane speculative steps separately for each live count
 from two through the configured lane speculation cap. Rounds that include prompt

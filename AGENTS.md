@@ -180,9 +180,11 @@ laboratory paths. Publish README performance numbers from merged main receipts o
 
 # Production defaults for humans and coding agents
 
-The model preset selects the production tier. Start with the plain command and let the
-resolver select qualified production settings for the route. Do not pass legacy opt-in organization flags that
-are already defaults: they can force an explicit route and decline the automatic one.
+Start with the model's recorded preset and let the shared resolver select qualified settings for
+the route and regime. Keep runtime overrides for controlled comparisons. When a READY binding
+changes the implementation, retain the recorded serving default until the same-build device
+check establishes bitwise EXACT identity and confirms the winning regime. Record resolved
+route, capacity and policy. [Cohort serving defaults and readiness](docs/engine/scheduling/multi-request-cohort.md#shared-serving-decoder).
 
 | Engine | Recommended command / contract | Inspect | Baseline |
 |---|---|---|---|

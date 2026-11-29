@@ -2983,6 +2983,11 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
         // execution, and the session moves to the decode execution only after the replay.
         if(serial_split)hand_off_serial_session(session,{&compiled,&r},{parents->prompt.compiled,&parents->prompt.resources});
         const auto prompt_rows=tiled_prompt ? calibration_rows+1U : options.tokens.size();
+        // Rolling PLE: issue the prompt pipeline's first-block reads now, behind the calibration GPU work; the
+        // turn->phase(true) below adopts the pipeline (shared page ledger; bytes and order unchanged).
+        if(tiled_prompt)
+            if(auto* lookup=dynamic_cast<FileMappedPleLookupBackend*>(parents->ple.get()))
+                if(auto turn=lookup->residency()) (void)turn->prestart_prompt();
         const auto calibration_start=std::chrono::steady_clock::now();
         for(std::size_t i=0;i<prompt_rows;++i) {
             check_yarn_memory();

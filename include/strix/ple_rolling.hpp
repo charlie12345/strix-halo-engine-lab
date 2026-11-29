@@ -2,6 +2,7 @@
 
 #include "strix/ple_direct.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <condition_variable>
 #include <memory>
@@ -45,6 +46,9 @@ public:
         std::shared_ptr<DirectPageCache> owned;
         std::function<void()> finish; // drained request boundary only
         std::function<std::uint64_t(std::span<const std::uint64_t>)> critical = {};
+        // Optional: pages entering this owner's set (before any read/copy). Paired with evict, it lets several
+        // owners of one backing share pages through a PageLedger.
+        std::function<void(std::span<const std::uint64_t>)> acquire = {};
     };
     RollingPages(std::uint64_t h, std::uint64_t page, std::uint64_t offset, std::uint64_t row_bytes,
         std::uint32_t heads, std::span<const std::uint32_t> rows, std::uint64_t admitted,
@@ -128,6 +132,23 @@ private:
     std::thread thread_;
 };
 
+// Owner counts per page of one backing. Every owner reports a page when it enters its set (acquire) and when it
+// leaves it (drop); the physical evict runs only for pages whose last owner left, under the ledger lock, so an
+// acquire can never race an evict of the same page. Leaf lock: evict is the only callback made under it.
+class PageLedger {
+public:
+    using Evict = std::function<void(std::span<const std::uint64_t>)>;
+    explicit PageLedger(Evict evict);
+    void acquire(std::span<const std::uint64_t> pages);
+    void drop(std::span<const std::uint64_t> pages); // returns after the dead pages are evicted
+    [[nodiscard]] std::uint32_t owners(std::uint64_t page) const;
+    [[nodiscard]] std::size_t pages() const;
+private:
+    Evict evict_;
+    mutable std::mutex mutex_;
+    std::map<std::uint64_t, std::uint32_t> owners_;
+};
+
 // One eviction authority per immutable backing. Turns share physical page
 // references, one nonblocking prefill permit and fixed per-slot decode quotas.
 // No callbacks which read table bytes run under the manager mutex.
@@ -164,6 +185,10 @@ public:
         void observe(std::uint64_t first, std::span<const std::uint64_t> rows,
             std::uint64_t ns, std::uint64_t minflt, std::uint64_t majflt);
         void phase(bool prompt); // drained calibration -> prompt -> decode
+        // Start the configured prompt pipeline's reads now (calibration phase). The next phase(true) adopts it;
+        // calibration and prompt pages share the manager's PageLedger, so neither evicts the other's pages.
+        // Returns false when no prompt pipeline is configured or one already exists.
+        bool prestart_prompt();
         void finish();
         void cancel() noexcept;
         [[nodiscard]] bool prompt() const;
@@ -199,6 +224,7 @@ private:
         PromptObserver observer;
         std::uint64_t readers = 0, completions = 0, stages = 0;
         std::shared_ptr<RollingPipeline> pipeline;
+        std::shared_ptr<RollingPipeline> pending; // pre-started prompt pipeline, adopted by phase(true)
         // Cache refs and in-flight source refs are separate, even on hits.
         std::list<std::uint64_t> lru;
         std::map<std::uint64_t, std::list<std::uint64_t>::iterator> cache;
@@ -211,6 +237,9 @@ private:
     void release(const Pages& pages);
     void clear(State& state);
     void retire_prompt(State& state);
+    void retire(std::shared_ptr<RollingPipeline>& pipeline);
+    [[nodiscard]] std::shared_ptr<RollingPipeline> make_prompt_pipeline();
+    bool prestart(std::uint64_t id);
     void sample();
     void source(std::uint64_t id, std::uintptr_t table, std::uint64_t generation,
         std::span<const std::uint64_t> rows, const std::function<void()>& copy, std::uint64_t epoch,
@@ -223,6 +252,7 @@ private:
     std::uint64_t generation_, h_, page_, offset_, row_bytes_, row_count_, admitted_, quota_;
     std::uint32_t heads_, slots_;
     RollingPages::Io io_;
+    std::shared_ptr<PageLedger> ledger_; // shared with every prompt pipeline of this backing
     PromptConfig prompt_config_;
     mutable std::mutex mutex_;
     std::condition_variable drained_;

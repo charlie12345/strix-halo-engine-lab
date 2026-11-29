@@ -4,6 +4,10 @@
 #include "strix/mtp_window_controller.hpp"
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <mutex>
+#include <thread>
+#include <vector>
 #include <condition_variable>
 #include <cstdlib>
 #include <string>
@@ -1241,10 +1245,85 @@ void long_file() {
     std::cout << "200000 positions: " << reference.size() << " gathered row hashes and bytes identical\n";
 }
 #endif
+// qf_ple: one shared page ledger between the calibration cache and a pre-started prompt pipeline.
+void shared_ledger_prestart() {
+    {
+        std::vector<std::uint64_t> erased;
+        PageLedger ledger([&](auto pages) { erased.insert(erased.end(), pages.begin(), pages.end()); });
+        const std::array<std::uint64_t,2> a{5,6}, b{6};
+        ledger.acquire(a); ledger.acquire(b);
+        ledger.drop(b);
+        expect(erased.empty() && ledger.owners(6) == 1U, "a page leaves memory only with its last owner");
+        ledger.drop(a);
+        expect(erased.size() == 2U && ledger.pages() == 0U, "last owner drop evicts every dead page once");
+        refuses([&] { ledger.drop(b); });
+    }
+    struct Io {
+        std::mutex mutex;
+        std::set<std::uint64_t> resident, evicted;
+        std::map<std::uint64_t, std::uint32_t> reads;
+    } io;
+    RollingPages::Io callbacks;
+    callbacks.prefetch = [&io](auto pages) {
+        const std::lock_guard lock(io.mutex);
+        for (auto pg : pages) { ++io.reads[pg]; io.resident.insert(pg); }
+        return static_cast<std::uint64_t>(pages.size());
+    };
+    callbacks.evict = [&io](auto pages) {
+        const std::lock_guard lock(io.mutex);
+        for (auto pg : pages) { io.resident.erase(pg); io.evicted.insert(pg); }
+    };
+    callbacks.resident = [&io] { const std::lock_guard lock(io.mutex); return static_cast<std::uint64_t>(io.resident.size()) * 4096U; };
+    callbacks.reclaimable = [](auto pg) { return pg >= 2U && pg < 1000000U; };
+    constexpr std::uint64_t page = 4096, quota = 16U * page, cap = 64U * page;
+    // Row r is page r + 2; 4 positions x 16 heads = rows 0..63 = pages 2..65.
+    std::vector<std::uint32_t> prompt(64);
+    for (std::uint32_t i = 0; i < prompt.size(); ++i) prompt[i] = i;
+    auto m = std::make_shared<ResidencyManager>("prestart", 8192, 7, 256, page, 8192, page,
+        1000000, 16, cap + quota, quota, 1, callbacks);
+    m->configure_prompt({prompt, cap, 4, 4, 0});
+    auto t = m->begin();
+    const auto copy_in = [&io](std::span<const std::uint64_t> rows) {
+        const std::lock_guard lock(io.mutex);
+        for (auto r : rows) { ++io.reads[r + 2U]; io.resident.insert(r + 2U); }
+    };
+    const std::array<std::uint64_t,2> calibration{0,1};
+    t->source(8192,7,calibration,[&] { copy_in(calibration); });
+    expect(t->prestart_prompt() && !t->prestart_prompt(), "one pre-started prompt pipeline per turn");
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    for (;;) {
+        { const std::lock_guard lock(io.mutex); if (io.reads.contains(33)) break; }
+        expect(std::chrono::steady_clock::now() < deadline, "pre-started pipeline issues block 0 before phase(true)");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    // Calibration keeps sourcing: its LRU drops rows 0/1, which the prompt pipeline also owns.
+    for (std::uint64_t r = 100; r < 120; ++r) {
+        const std::array<std::uint64_t,1> rows{r};
+        t->source(8192,7,rows,[&] { copy_in(rows); });
+    }
+    {
+        const std::lock_guard lock(io.mutex);
+        expect(!io.evicted.contains(2) && !io.evicted.contains(3) && io.resident.contains(2),
+            "calibration eviction keeps pages the prompt pipeline owns");
+        expect(io.evicted.contains(102), "calibration-only pages still leave through the ledger");
+    }
+    t->phase(true);
+    {
+        const std::lock_guard lock(io.mutex);
+        expect(!io.evicted.contains(2) && io.resident.contains(33) && !io.resident.contains(119),
+            "phase(true) clears calibration pages, the adopted pipeline keeps block 0");
+    }
+    expect(m->healthy(), "adopted pipeline healthy");
+    t->phase(false);
+    t->finish();
+    const std::lock_guard lock(io.mutex);
+    expect(io.resident.empty(), "turn end evicts every page of both owners");
+    expect(io.reads.at(2) == 2U && io.reads.at(33) == 1U, "block-0 pages read once by the pipeline, never re-read");
+}
 } // namespace
 int main() {
     try {
-        windows(); completion(); pipeline(); leases(); bf16_reader_binding(); accounting();
+        windows(); completion(); pipeline(); leases(); shared_ledger_prestart(); bf16_reader_binding(); accounting();
 #if defined(__linux__)
         verified_credit(); long_file();
 #endif

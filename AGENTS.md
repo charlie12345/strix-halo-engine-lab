@@ -104,6 +104,8 @@ reason why the specification and shared components cannot express the model's re
   server and CLI resolve through the same code and a parity test covers it. Record a qualified
   value as the default in its measured regime, with an individual runtime switch to restore the
   incumbent. Use one build for every tier and lever setting. EXACT admits only bit-exact levers.
+- Quality levers that spend compute for quality (for example [SCL](docs/optimizations/scl.md),
+  `--scl`) are off on every model and outside the tiers; off must keep the bits.
 
 ## Quality gate for FAST levers
 

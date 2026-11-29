@@ -1,3 +1,4 @@
+#include "strix/spec/greedy_prefix.hpp"
 #include "strix/ds41_dspark.hpp"
 
 #include <algorithm>
@@ -384,7 +385,7 @@ Draft draft(const Weights& w, const State& state, std::uint32_t token, bool keep
 VerifyOutcome verify_greedy(std::span<const std::uint32_t> drafts, std::span<const std::uint32_t> target) {
     require(target.size() == drafts.size() + 1U && drafts.size() <= block_size, "verify window");
     VerifyOutcome out;
-    while (out.accepted < drafts.size() && drafts[out.accepted] == target[out.accepted]) ++out.accepted;
+    out.accepted = static_cast<std::uint32_t>(spec::greedy_matching_prefix(drafts, target));
     out.committed_rows = out.accepted + 1U;
     out.next_token = target[out.accepted];
     return out;

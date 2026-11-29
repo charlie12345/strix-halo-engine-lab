@@ -1,5 +1,6 @@
 #include "strix/model_input.hpp"
 #include "strix/ds41_pipeline_dspark.hpp"
+#include "strix/spec/greedy_prefix.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -172,9 +173,7 @@ std::pair<std::uint32_t, std::uint32_t> decode_spec_commit(std::span<const std::
 
 std::uint32_t accepted_prefix(std::span<const std::uint32_t> inputs, std::span<const std::uint32_t> argmax) {
     if (inputs.empty() || argmax.size() != inputs.size()) throw std::invalid_argument("accepted_prefix: one argmax per input row");
-    std::uint32_t a = 0;
-    while (a + 1U < inputs.size() && inputs[a + 1U] == argmax[a]) ++a;
-    return a;
+    return static_cast<std::uint32_t>(spec::greedy_matching_prefix(inputs.subspan(1U), argmax));
 }
 
 SpecOutcome spec_outcome(std::span<const std::uint32_t> inputs, std::span<const std::uint32_t> argmax, std::uint32_t remaining,

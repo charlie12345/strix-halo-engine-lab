@@ -5,6 +5,7 @@
 #include "strix/ds41_dspark_driver.hpp"
 #include "strix/hip_ds41_dspark.hpp"
 #include "strix/lookup/index.hpp"
+#include "strix/model_data/deepseek_v4_1_flash.hpp"
 #include "strix/spec/drafting.hpp"
 
 #include <array>
@@ -289,7 +290,7 @@ private:
     };
     bool lookup_on_ = false;
     double lookup_margin_ = 1.0;
-    std::uint32_t lookup_capacity_ = 1U << 16;
+    std::uint32_t lookup_capacity_ = static_cast<std::uint32_t>(strix::model_data::deepseek_v4_1_flash::drafter::lookup_tokens);
     std::vector<LookupSlot> lookup_slots_;
     std::vector<bool> lookup_;  // per owner (index into seqs): its window came from prompt lookup
     std::vector<std::uint32_t> lookup_cap_;  // per owner: the drafts of its lookup window (executed as chosen)

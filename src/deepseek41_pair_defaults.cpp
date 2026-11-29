@@ -10,6 +10,7 @@
 #include "strix/device/profiles.hpp"
 #include "strix/host_memory.hpp"
 #include "strix/session/speculation_default.hpp"
+#include "strix/model_data/deepseek_v4_1_flash.hpp"
 
 #include <algorithm>
 #include <array>
@@ -552,10 +553,14 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& raw_
                 auto names = probe.list(root);
                 std::sort(names.begin(), names.end());
                 for (const auto& n : names)
-                    if (n.ends_with("-DSpark-MXFP4.gguf")) { draft = root + "/" + n; break; }
+                    if (n.ends_with(strix::model_data::deepseek_v4_1_flash::drafter::file_suffix)) {
+                        draft = root + "/" + n;
+                        break;
+                    }
             }
             if (draft.empty()) {
-                notice("serve DSpark off (no *-DSpark-MXFP4.gguf next to the model)");
+                notice("serve DSpark off (no *" + std::string(strix::model_data::deepseek_v4_1_flash::drafter::file_suffix) +
+                       " next to the model)");
             } else {
                 def.insert(def.end(), {"--dspark", draft});
                 const auto vocab = find("vocab", true);

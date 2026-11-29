@@ -1,0 +1,184 @@
+// Device test of the NVFP4 K/V shadow (cuda_core kv_shadow_nvfp4 / kv_shadow_nvfp4_rows / attention_decode_nvfp4 and the
+// attention_decode_kv trait): (1) the device writer's bytes == the host row codec's bytes for BF16 master rows, (2) the decode
+// read == a double-precision reference over the same values (shadow values for the shadow tiles, BF16 for the sink / recent
+// tiles of strix/attn/kv_nvfp4_decode.hpp), (3) verify rows == serial one-row calls bitwise, (4) the attention_decode_kv trait
+// == the direct entry. Dense Qwen 27B geometry (24 heads, 4 kv heads, 256 dims). Exit 77 when no device.
+#include "strix/attn/kv_nvfp4_decode.hpp"
+#include "strix/cuda_core/attention.hpp"
+#include "strix/session/kv_row_codec.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <vector>
+
+namespace cc = strix::cuda_core;
+namespace kn = strix::attn::kv_nvfp4;
+namespace sf = strix::weight::scalar_float;
+namespace rc = strix::kv::row_codec;
+
+#define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { std::fprintf(stderr, "%s:%d %s\n", __FILE__, __LINE__, cudaGetErrorString(e_)); return 1; } } while (0)
+
+namespace {
+int failures = 0;
+void check(bool ok, const char* what) {
+    if (!ok) {
+        std::fprintf(stderr, "FAIL: %s\n", what);
+        ++failures;
+    }
+}
+template <class T> T* dev(const std::vector<T>& h) {
+    T* p = nullptr;
+    if (cudaMalloc(&p, h.size() * sizeof(T)) != cudaSuccess) return nullptr;
+    cudaMemcpy(p, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice);
+    return p;
+}
+float bf16_value(std::uint16_t b) { return sf::u2f(std::uint32_t{b} << 16U); }
+}  // namespace
+
+int main() {
+    int n = 0;
+    if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) return 77;
+    cc::AttentionDims d;
+    d.heads = 24, d.kv_heads = 4, d.head_dim = 256, d.scale = 1.0f / 16.0f, d.max_positions = 1280;
+    const unsigned D = d.head_dim, P = d.max_positions, G = d.heads / d.kv_heads, last = 1099, rows_total = last + 1;
+    std::mt19937 g(5);
+    std::normal_distribution<float> normal(0.0f, 1.0f);
+    std::vector<std::uint16_t> kc(std::size_t{d.kv_heads} * P * D, 0), vc(kc.size(), 0);
+    for (unsigned h = 0; h < d.kv_heads; ++h)
+        for (unsigned p = 0; p < rows_total; ++p)
+            for (unsigned i = 0; i < D; ++i) {
+                kc[(std::size_t{h} * P + p) * D + i] = sf::bf16_encode(normal(g) * (1.0f + float(i % 16 == 0)));
+                vc[(std::size_t{h} * P + p) * D + i] = sf::bf16_encode(normal(g));
+            }
+    const std::size_t plane = cc::kv_shadow_nvfp4_plane_bytes(d);
+    check(plane == std::size_t{d.kv_heads} * P * 148U, "plane bytes = kv_heads * max_positions * 148");
+    std::uint8_t *kb = nullptr, *vb = nullptr;
+    unsigned* failure = nullptr;
+    CK(cudaMalloc(&kb, plane));
+    CK(cudaMalloc(&vb, plane));
+    CK(cudaMalloc(&failure, 4));
+    CK(cudaMemset(kb, 0, plane));
+    CK(cudaMemset(vb, 0, plane));
+    CK(cudaMemset(failure, 0, 4));
+    const cc::KvShadowNvfp4 sh{kb, vb, failure};
+    auto* dk = reinterpret_cast<__nv_bfloat16*>(dev(kc));
+    auto* dv = reinterpret_cast<__nv_bfloat16*>(dev(vc));
+    // (1) writer: positions [0, 1000) by count, [1000, 1100) by the decode-row entry (device positions)
+    CK(cc::kv_shadow_nvfp4(d, dk, dv, sh, 0, 1000, nullptr));
+    std::vector<std::uint32_t> pos(100);
+    for (unsigned i = 0; i < 100; ++i) pos[i] = 1000 + i;
+    auto* dpos = dev(pos);
+    cc::RowMap rm{dpos, nullptr, 0, nullptr};
+    CK(cc::kv_shadow_nvfp4_rows(d, dk, dv, sh, nullptr, 100, nullptr, rm));
+    CK(cudaDeviceSynchronize());
+    std::vector<std::uint8_t> hk(plane), hv(plane);
+    CK(cudaMemcpy(hk.data(), kb, plane, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(hv.data(), vb, plane, cudaMemcpyDeviceToHost));
+    unsigned fail_word = 1;
+    CK(cudaMemcpy(&fail_word, failure, 4, cudaMemcpyDeviceToHost));
+    check(fail_word == 0, "no failure word for finite rows");
+    const auto lay = *strix::kv::plane_layout(kn::form, {d.kv_heads, D}, P);
+    std::size_t bad = 0;
+    std::vector<float> dk_val(kc.size(), 0.0f), dv_val(kc.size(), 0.0f);  // decoded shadow values [kvh][P][D]
+    for (int plane_id = 0; plane_id < 2; ++plane_id) {
+        const auto& src = plane_id == 0 ? kc : vc;
+        const auto& out = plane_id == 0 ? hk : hv;
+        auto& values = plane_id == 0 ? dk_val : dv_val;
+        for (unsigned h = 0; h < d.kv_heads; ++h)
+            for (unsigned p = 0; p < rows_total; ++p) {
+                const std::size_t row = std::size_t{h} * P + p;
+                std::vector<std::uint8_t> codes(D / 2), scales(D / kn::group);
+                float outer = 0.0f;
+                rc::detail::pack_head<strix::kv::Form::nvfp4_g16_row, true>(std::span<const std::uint16_t>(&src[row * D], D), codes.data(), scales.data(), &outer);
+                const float got_outer = reinterpret_cast<const float*>(out.data() + lay.outer_offset)[row];
+                bad += std::memcmp(codes.data(), out.data() + row * lay.row.codes, codes.size()) != 0;
+                bad += std::memcmp(scales.data(), out.data() + lay.scale_offset + row * lay.row.scales, scales.size()) != 0;
+                bad += std::memcmp(&outer, &got_outer, 4) != 0;
+                for (unsigned i = 0; i < D; ++i)
+                    values[row * D + i] = kn::value((codes[i / 2U] >> (4U * (i & 1U))) & 15U, kn::group_multiplier(scales[i / kn::group], outer));
+            }
+    }
+    check(bad == 0, "device writer bytes == host row codec bytes (codes, multipliers, outer; K and V)");
+    // (2) decode read vs the double reference; rows at last positions 1099, 700, 300 (mixed BF16 / shadow tiles)
+    const std::vector<std::uint32_t> row_pos{1099, 700, 300};
+    const unsigned R = 3;
+    std::vector<float> q(std::size_t{R} * d.heads * D), gate(q.size());
+    for (auto& x : q) x = normal(g) * 0.4f;
+    for (auto& x : gate) x = normal(g);
+    std::vector<std::uint32_t> pos_rows(row_pos.begin(), row_pos.end());
+    auto *dq = dev(q), *dgate = dev(gate);
+    auto* dpr = dev(pos_rows);
+    float *dout = nullptr, *dout_ser = nullptr, *dscr = nullptr;
+    CK(cudaMalloc(&dout, q.size() * 4));
+    CK(cudaMalloc(&dout_ser, q.size() * 4));
+    CK(cudaMalloc(&dscr, cc::attention_decode_nvfp4_scratch_floats(d, cc::kMaxRows) * 4));
+    cc::GroupedView qv{R, d.heads, D, d.heads * D, D};
+    const cc::RowMap rmr{dpr, nullptr, 0, nullptr};
+    CK(cc::attention_decode_nvfp4(d, dq, qv, dgate, qv, dk, dv, sh, nullptr, R, dout, dscr, nullptr, rmr));
+    CK(cudaDeviceSynchronize());
+    std::vector<float> out(q.size());
+    CK(cudaMemcpy(out.data(), dout, out.size() * 4, cudaMemcpyDeviceToHost));
+    double worst = 0;
+    for (unsigned r = 0; r < R; ++r)
+        for (unsigned head = 0; head < d.heads; ++head) {
+            const unsigned h = head / G, lastk = row_pos[r];
+            std::vector<double> s(lastk + 1U);
+            const auto key = [&](unsigned k, unsigned i) {
+                const std::size_t e = (std::size_t{h} * P + k) * D + i;
+                return kn::tile_from_bf16((k / kn::tile) * std::uint64_t{kn::tile}, lastk) ? double(bf16_value(kc[e])) : double(dk_val[e]);
+            };
+            const auto val = [&](unsigned k, unsigned i) {
+                const std::size_t e = (std::size_t{h} * P + k) * D + i;
+                return kn::tile_from_bf16((k / kn::tile) * std::uint64_t{kn::tile}, lastk) ? double(bf16_value(vc[e])) : double(dv_val[e]);
+            };
+            double m = -1e300;
+            for (unsigned k = 0; k <= lastk; ++k) {
+                double a = 0;
+                for (unsigned i = 0; i < D; ++i) a += double(q[(std::size_t{r} * d.heads + head) * D + i]) * key(k, i);
+                s[k] = a * d.scale, m = std::max(m, s[k]);
+            }
+            std::vector<double> o(D, 0.0);
+            double l = 0;
+            for (unsigned k = 0; k <= lastk; ++k) {
+                const double w = std::exp(s[k] - m);
+                l += w;
+                for (unsigned i = 0; i < D; ++i) o[i] += w * val(k, i);
+            }
+            for (unsigned i = 0; i < D; ++i) {
+                const double gt = gate[(std::size_t{r} * d.heads + head) * D + i];
+                const double want = o[i] / l / (1.0 + std::exp(-gt));
+                worst = std::max(worst, std::fabs(double(out[(std::size_t{r} * d.heads + head) * D + i]) - want));
+            }
+        }
+    std::printf("decode read vs reference: worst abs error %.3e\n", worst);
+    check(worst < 5e-4, "attention_decode_nvfp4 == double reference over the same values");
+    // (3) verify rows == serial one-row calls, bitwise
+    std::vector<float> serial(q.size());
+    for (unsigned r = 0; r < R; ++r) {
+        const cc::GroupedView one{1, d.heads, D, d.heads * D, D};
+        const cc::RowMap rm1{dpr + r, nullptr, 0, nullptr};
+        CK(cc::attention_decode_nvfp4(d, dq + std::size_t{r} * d.heads * D, one, dgate + std::size_t{r} * d.heads * D, one, dk, dv, sh, nullptr, 1,
+                                      dout_ser + std::size_t{r} * d.heads * D, dscr, nullptr, rm1));
+        CK(cudaDeviceSynchronize());
+    }
+    CK(cudaMemcpy(serial.data(), dout_ser, serial.size() * 4, cudaMemcpyDeviceToHost));
+    check(std::memcmp(serial.data(), out.data(), out.size() * 4) == 0, "verify rows == serial one-row calls (bitwise)");
+    // (4) the trait entry: attention_decode_kv(kv4) == the direct entry
+    CK(cudaMemset(dout_ser, 0, q.size() * 4));
+    CK(cc::attention_decode_kv(d, dq, qv, dgate, qv, dk, dv, &sh, nullptr, R, dout_ser, dscr, nullptr, rmr));
+    CK(cudaDeviceSynchronize());
+    CK(cudaMemcpy(serial.data(), dout_ser, serial.size() * 4, cudaMemcpyDeviceToHost));
+    check(std::memcmp(serial.data(), out.data(), out.size() * 4) == 0, "attention_decode_kv(NVFP4 trait) == attention_decode_nvfp4");
+    // refusals
+    const cc::RowMap slot{dpr, dpr, 0, nullptr};
+    check(cc::attention_decode_nvfp4(d, dq, qv, dgate, qv, dk, dv, sh, nullptr, R, dout, dscr, nullptr, slot) == cudaErrorNotSupported, "slot rows refused");
+    if (failures != 0) {
+        std::fprintf(stderr, "%d failure(s)\n", failures);
+        return 1;
+    }
+    std::puts("kv_nvfp4_decode_cuda: ok");
+    return 0;
+}

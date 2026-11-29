@@ -515,7 +515,11 @@ struct CudaEngine::Impl {
         ao = alloc<float>(static_cast<std::size_t>(RM) * c.heads * c.head_dim);
         hid = alloc<float>(static_cast<std::size_t>(RM) * c.intermediate);
         logits = alloc<float>(static_cast<std::size_t>(RM) * c.vocab);
-        scratch = alloc<float>(std::max(cc::attention_scratch_floats(ad, RM), cc::attention_decode8_scratch_floats(ad, RM)));
+        if (opt.decode_attn8 && opt.decode_nvfp4) throw std::invalid_argument("decode_attn8 and decode_nvfp4 are two KV read forms: pick one");
+        scratch = alloc<float>(std::max({cc::attention_scratch_floats(ad, RM), cc::attention_decode8_scratch_floats(ad, RM),
+                                         opt.decode_nvfp4 ? cc::attention_decode_nvfp4_scratch_floats(ad, RM) : std::size_t{0}}));
+        if (opt.decode_nvfp4 && cc::kv_shadow_nvfp4_plane_bytes(ad) == 0)
+            throw std::invalid_argument("decode_nvfp4: the NVFP4 K/V shadow does not support this attention geometry");
         d_ids = alloc<std::uint32_t>(RM);
         d_pos = alloc<std::uint32_t>(1);
         d_tree = alloc<std::uint32_t>(si::kTreeWords, true);
@@ -610,6 +614,7 @@ struct CudaEngine::Impl {
         cc::RowMap rm{};
         const cc::KvShadowE4m3* sh8 = nullptr;  // decode_attn8: the layer's e4m3 shadow (FAST8 decode attention), else BF16 attention
         bool trunk_projection = false;
+        const cc::KvShadowNvfp4* sh4 = nullptr;  // decode_nvfp4: the layer's NVFP4 shadow (split-K decode over the 4-bit planes)
     };
 
     // GEMVs that share x: one launch when format and in agree (bitwise equal either way), else separate launches.
@@ -651,7 +656,8 @@ struct CudaEngine::Impl {
         CK(cc::rope_apply(q, qdst, c.rotary_dim, cos_t, sin_t, b.pos, s, b.rm));
         CK(cc::rope_apply(k, kvv, c.rotary_dim, cos_t, sin_t, b.pos, s, b.rm));
         CK(cc::kv_store(ad, k, v, b.kc, b.vc, b.pos, rows, s, b.rm));
-        CK(cc::attention_decode_kv(ad, q, qdst, qg + D, qsrc, b.kc, b.vc, b.sh8, b.pos, rows, ao, scratch, s, b.rm));
+        if (b.sh4) CK(cc::attention_decode_kv(ad, q, qdst, qg + D, qsrc, b.kc, b.vc, b.sh4, b.pos, rows, ao, scratch, s, b.rm));
+        else CK(cc::attention_decode_kv(ad, q, qdst, qg + D, qsrc, b.kc, b.vc, b.sh8, b.pos, rows, ao, scratch, s, b.rm));
         window_project(w.o, attn_output_activation, b.trunk_projection, ao, b.x, rows, b.x);
     }
 
@@ -687,6 +693,7 @@ struct CudaEngine::Impl {
                 window_project(w.out, recur_output_activation, true, gout, x, rows, x);
             } else {
                 Bufs ab{x, xn, d_pos, kc[l], vc[l], {}, decode8_on() ? &pf.sh[l] : nullptr, true};
+                if (q4_on()) ab.sh4 = &q4[l];
                 if (tree_mode) ab.rm = cc::RowMap{d_tree + 1, nullptr, 0, d_tree + 1 + cc::kMaxRows};
                 attn_mixer(w, ab, rows);
             }
@@ -708,7 +715,7 @@ struct CudaEngine::Impl {
     // shadow is allocated on first use. run_rows refuses a window whose entry skipped this.
     void window_prologue(std::uint32_t rows) {
         core::require_capacity(committed, rows, opt.max_positions);
-        if (decode8_on()) decode8_catch_up();
+        if (shadow_on()) decode8_catch_up();
     }
 
     RowsOut forward(const std::uint32_t* tokens, std::uint32_t rows, LogitRows want, const strix::spec::TreeWindow* tree = nullptr) {
@@ -716,7 +723,7 @@ struct CudaEngine::Impl {
         if (tree && tree->rows != rows) throw std::runtime_error("forward_tree: descriptor rows != rows");
         // decode_attn8 reads keys from the e4m3 shadow by position (attention.hpp attention_decode8: no own-K/V index), so a
         // leaf row could not read its own key there: tree windows run on the exact BF16 attention only.
-        if (tree && decode8_on()) throw std::runtime_error("forward_tree: not with decode_attn8 (the e4m3 shadow has no leaf K/V index)");
+        if (tree && shadow_on()) throw std::runtime_error("forward_tree: not with decode_attn8 / decode_nvfp4 (the shadow has no leaf K/V index)");
         core::validate_token_ids(tokens, rows, c.vocab);
         window_prologue(rows);
         StepUpload in{};
@@ -789,7 +796,7 @@ struct CudaEngine::Impl {
 #ifdef STRIX_QWEN27_STEP_PROGRAM
     void prepare_step_program() {
         if (step_program) return;
-        if (!graphs_on || !opt.multi_gemv || opt.pdl || decode8_on() || opt.dense_activation || opt.qual_null_order ||
+        if (!graphs_on || !opt.multi_gemv || opt.pdl || shadow_on() || opt.dense_activation || opt.qual_null_order ||
             opt.dense_arithmetic != cc::DenseArith::mma3 || opt.turbo_weights != TurboWeights::off)
             throw std::invalid_argument("--step-program requires graphs, grouped MMA3, BF16 KV, and PDL off");
 
@@ -874,7 +881,7 @@ struct CudaEngine::Impl {
 
     // The window after its inputs are on the device (d_pos, d_ids): replay (or capture) the trunk graph of (rows, want).
     RowsOut run_rows(std::uint32_t rows, LogitRows want) {
-        if (decode8_on() && d8_end != committed) throw std::logic_error("forward_rows: decode_attn8 shadow behind the committed prefix (window_prologue not run)");
+        if (shadow_on() && d8_end != committed) throw std::logic_error("forward_rows: decode shadow (decode_attn8 / decode_nvfp4) behind the committed prefix (window_prologue not run)");
         const std::uint32_t key = rows * 4 + static_cast<std::uint32_t>(want) + (tree_mode ? 1u << 16 : 0u);  // tree graphs keyed apart
         if (graphs_on) {
             auto it = graphs.find(key);
@@ -921,7 +928,7 @@ struct CudaEngine::Impl {
         }
         // decode_attn8: the window's rows were quantised into the shadow right after kv_store (attn_mixer), so the committed
         // prefix stays mirrored when the shadow was current at the window start (window_prologue catches up first).
-        if (decode8_on() && d8_end == committed) d8_end += kk;
+        if (shadow_on() && d8_end == committed) d8_end += kk;
         committed += kk;
         last_rows = 0;
     }
@@ -996,7 +1003,7 @@ struct CudaEngine::Impl {
     }
 
     void configure_slots(std::uint32_t n, bool mtp) {
-        if (opt.dense_activation || opt.decode_attn8 || opt.qual_null_order)
+        if (opt.dense_activation || opt.decode_attn8 || opt.decode_nvfp4 || opt.qual_null_order)
             throw std::invalid_argument("configure_slots: narrow activations, FP8 decode and the qualification null require a single session");
         if (n == 0) throw std::runtime_error("configure_slots: n must be >= 1");
         if (ss.n != 0) throw std::runtime_error("configure_slots: already configured");
@@ -1284,11 +1291,29 @@ struct CudaEngine::Impl {
     // BF16 cache for decode. Main-session trunk only: slot batches (rm.slot) and the MTP block keep BF16 attention_decode.
     std::uint32_t d8_end = 0;
     [[nodiscard]] bool decode8_on() const { return opt.decode_attn8; }
+    // decode_nvfp4 (--kv nvfp4): the same bookkeeping over the NVFP4 K/V shadow (d8_end counts the mirrored prefix of either shadow).
+    [[nodiscard]] bool q4_on() const { return opt.decode_nvfp4; }
+    [[nodiscard]] bool shadow_on() const { return decode8_on() || q4_on(); }
+    std::vector<cc::KvShadowNvfp4> q4;
+    void q4_init() {
+        if (!q4.empty()) return;
+        const std::size_t bytes = cc::kv_shadow_nvfp4_plane_bytes(ad);
+        auto* failure = alloc<unsigned>(1, true);
+        for (std::uint32_t l = 0; l < c.layers; ++l) {
+            cc::KvShadowNvfp4 sh;
+            if (L[l].attn) sh = {alloc<std::uint8_t>(bytes, true), alloc<std::uint8_t>(bytes, true), failure};
+            q4.push_back(sh);
+        }
+    }
     void decode8_catch_up() {
-        pf_shadow_init();
+        if (q4_on()) q4_init();
+        else pf_shadow_init();
         if (d8_end >= committed) return;
-        for (std::uint32_t l = 0; l < c.layers; ++l)
-            if (L[l].attn) CK(cc::kv_shadow_e4m3(ad, kc[l], vc[l], pf.sh[l], d8_end, committed - d8_end, s));
+        for (std::uint32_t l = 0; l < c.layers; ++l) {
+            if (!L[l].attn) continue;
+            if (q4_on()) CK(cc::kv_shadow_nvfp4(ad, kc[l], vc[l], q4[l], d8_end, committed - d8_end, s));
+            else CK(cc::kv_shadow_e4m3(ad, kc[l], vc[l], pf.sh[l], d8_end, committed - d8_end, s));
+        }
         d8_end = committed;
     }
     void pf_shadow_init() {
@@ -2305,6 +2330,10 @@ void print_effective_config(const EngineOptions& o, const char* arith, std::FILE
         std::fprintf(f, "  dense activation: attention output %s, recurrent output %s, FFN down %s (NVFP4 trunk windows)\n",
                      narrow::attention_output.data(), narrow::recurrent_output.data(), narrow::ffn_down.data());
     }
+    std::fprintf(f, "  decode-kv: %s\n",
+                 o.decode_nvfp4 ? "nvfp4 (FAST class kq4: split-K decode / verify over the NVFP4 K/V shadow of the BF16 cache, values of "
+                                  "kv-nvfp4-g16-row-pow2-v1, first/last 256 keys from BF16, identity -kq4; slot batches and the MTP block keep BF16 attention)"
+                                : "bf16 cache (no 4-bit shadow)");
     std::fprintf(f, "  decode-attn8: %s\n",
                  o.decode_attn8 ? "on (FAST class d8: decode/verify attention on e4m3 tensor cores over the e4m3 shadow, identity -d8; "
                                   "verify rows == serial rows inside the class; slot batches and the MTP block keep BF16 attention)"

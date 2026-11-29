@@ -460,6 +460,39 @@ inline cudaError_t attention_decode_kv(const AttentionDims& d, const float* q, c
     if (const cudaError_t e = kv_shadow_e4m3_rows(d, k_cache, v_cache, *kv8, pos0_dev, rows, stream, rm); e != cudaSuccess) return e;
     return attention_decode8(d, q, qv, gate, gv, *kv8, pos0_dev, rows, out, scratch, stream, rm);
 }
+// NVFP4 SHADOW of the BF16 cache (--kv nvfp4; FAST class, bit-changing, own identity; contract strix/attn/kv_nvfp4_decode.hpp):
+// two planes (K, V) of kv::plane_layout(Form::nvfp4_g16_row, {kv_heads, head_dim}, max_positions) = the row-codec values of
+// kv-nvfp4-g16-row-pow2-v1, [head][position] arrays of E2M1 codes, E4M3 group multipliers and an outer power of two. The BF16 cache
+// stays the source of truth; a tile holding a sink key or a recent key is read from it (policy in the contract header).
+struct KvShadowNvfp4 {
+    std::uint8_t* k = nullptr;    // K plane, kv_shadow_nvfp4_plane_bytes bytes
+    std::uint8_t* v = nullptr;    // V plane
+    unsigned* failure = nullptr;  // device word, zero-initialised by the owner: bit 0 = a non-finite BF16 master row was encoded
+};
+[[nodiscard]] std::size_t kv_shadow_nvfp4_plane_bytes(const AttentionDims& d);  // 0: geometry not supported
+// Encodes cache positions pos_begin .. pos_begin + count - 1 (all kv heads) into the shadow (the shared row codec body).
+cudaError_t kv_shadow_nvfp4(const AttentionDims& d, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache, const KvShadowNvfp4& sh,
+                            std::uint32_t pos_begin, std::uint32_t count, cudaStream_t stream);
+// Same bytes for the positions of `rows` decode rows (device positions *pos0_dev + r or rm.pos[r]); call after kv_store.
+cudaError_t kv_shadow_nvfp4_rows(const AttentionDims& d, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache, const KvShadowNvfp4& sh,
+                                 const std::uint32_t* pos0_dev, std::uint32_t rows, cudaStream_t stream, const RowMap& rm = {});
+[[nodiscard]] std::size_t attention_decode_nvfp4_scratch_floats(const AttentionDims& d, std::uint32_t rows);
+// Same contract as attention_decode (rows at device positions, ascending, gated output [rows][heads][head_dim]) with the K/V read
+// of the NVFP4 shadow (keys 0 .. last row position must be in it). rm.slot / rm.self are not supported (cudaErrorNotSupported).
+cudaError_t attention_decode_nvfp4(const AttentionDims& d, const float* q, const GroupedView& qv, const float* gate, const GroupedView& gv,
+                                   const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache, const KvShadowNvfp4& sh,
+                                   const std::uint32_t* pos0_dev, std::uint32_t rows, float* out, float* scratch, cudaStream_t stream,
+                                   const RowMap& rm = {});
+// attention_decode_kv with the NVFP4 shadow as the read-form trait (the step rows are encoded into the shadow, then read).
+inline cudaError_t attention_decode_kv(const AttentionDims& d, const float* q, const GroupedView& qv, const float* gate,
+                                       const GroupedView& gv, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
+                                       const KvShadowNvfp4* kv4, const std::uint32_t* pos0_dev, std::uint32_t rows, float* out,
+                                       float* scratch, cudaStream_t stream, const RowMap& rm = {}) {
+    if (kv4 == nullptr) return attention_decode(d, q, qv, gate, gv, k_cache, v_cache, pos0_dev, rows, out, scratch, stream, rm);
+    if (rm.slot != nullptr || rm.self != nullptr) return cudaErrorNotSupported;
+    if (const cudaError_t e = kv_shadow_nvfp4_rows(d, k_cache, v_cache, *kv4, pos0_dev, rows, stream, rm); e != cudaSuccess) return e;
+    return attention_decode_nvfp4(d, q, qv, gate, gv, k_cache, v_cache, *kv4, pos0_dev, rows, out, scratch, stream, rm);
+}
 // p[i] = base + step * i for i < n (small device helper used to address attention windows).
 cudaError_t iota_u32(std::uint32_t* p, std::uint32_t n, std::uint32_t base, std::uint32_t step, cudaStream_t stream);
 

@@ -894,6 +894,14 @@ if(BUILD_TESTING)
     target_compile_features(strix-kv-storage-tests PRIVATE cxx_std_20)
     strix_target_warnings(strix-kv-storage-tests)
     add_test(NAME strix-kv-storage-tests COMMAND strix-kv-storage-tests)
+    # NVFP4 K/V shadow decode contract (strix/attn/kv_nvfp4_decode.hpp): layout, BF16 sink / recent tile policy, dequantisation ==
+    # the row codec, bytes per step, tile-split merge.
+    add_executable(strix-kv-nvfp4-decode-tests tests/kv_nvfp4_decode_tests.cpp)
+    target_include_directories(strix-kv-nvfp4-decode-tests PRIVATE include)
+    target_compile_features(strix-kv-nvfp4-decode-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-kv-nvfp4-decode-tests)
+    add_test(NAME strix-kv-nvfp4-decode-tests COMMAND strix-kv-nvfp4-decode-tests)
+    set_tests_properties(strix-kv-nvfp4-decode-tests PROPERTIES LABELS "cpu;attn")
     # Shared row-weight images (strix/lowprec/row_weight.hpp): bytes, ties, staging, allocation sums, resolver fallback.
     add_executable(strix-lowprec-row-weight-tests tests/lowprec_row_weight_tests.cpp)
     target_link_libraries(strix-lowprec-row-weight-tests PRIVATE strix-weight)

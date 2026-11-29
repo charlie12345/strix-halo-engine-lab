@@ -54,6 +54,7 @@ add_library(strix_cuda_core_kernels STATIC
     ${_cc_root}/src/cuda/core/attn_flash.cu
     ${_cc_root}/src/cuda/core/attn_flash_decode_split.cu  # FAST decode key split of the prepared D128 flash
     ${_cc_root}/src/cuda/core/attn_flash8.cu
+    ${_cc_root}/src/cuda/core/attn_decode_nvfp4.cu
     ${_cc_root}/src/cuda/core/recur_parity.cu
     ${_cc_root}/src/cuda/core/recur_chunk.cu  # FAST chunked GDN prefill (gdn-chunk16-f32-v1)
     ${_cc_root}/src/cuda/core/attn_decode.cu  # decode_position_split (attn_core/position_split.hpp) and the decode kernels
@@ -290,19 +291,21 @@ if(BUILD_TESTING)
             target_compile_options(strix_lowprec_ref PRIVATE -fno-fast-math -ffp-contract=off)
         endif()
     endif()
-    foreach(_lp_case lowprec-gemm kv-q-read kv-q-resident row-weight)
+    foreach(_lp_case lowprec-gemm kv-q-read kv-q-resident row-weight kv-nvfp4-decode)
         if(_lp_case STREQUAL "lowprec-gemm")
             set(_lp_src ${_cc_root}/tests/cuda_lowprec_tests.cu)
         elseif(_lp_case STREQUAL "kv-q-read")
             set(_lp_src ${_cc_root}/tests/attn_core/kv_q_read_cuda.cu)
         elseif(_lp_case STREQUAL "kv-q-resident")
             set(_lp_src ${_cc_root}/tests/attn_core/kv_q_resident_cuda.cu)
+        elseif(_lp_case STREQUAL "kv-nvfp4-decode")
+            set(_lp_src ${_cc_root}/tests/cuda_core/kv_nvfp4_decode_cuda.cu)
         else()
             set(_lp_src ${_cc_root}/tests/cuda_core/row_weight_cuda.cu)
         endif()
         add_executable(strix-cuda-${_lp_case}-test ${_lp_src})
         target_link_libraries(strix-cuda-${_lp_case}-test PRIVATE strix_lowprec_ref)
-        if(_lp_case STREQUAL "kv-q-resident")
+        if(_lp_case STREQUAL "kv-q-resident" OR _lp_case STREQUAL "kv-nvfp4-decode")
             # The resident page fixture compares the paged reads with the incumbent prepared BF16 attention bodies.
             target_link_libraries(strix-cuda-${_lp_case}-test PRIVATE strix_cuda_core_kernels)
         endif()

@@ -1,8 +1,17 @@
 #include "executor_cuda.hpp"
 #include "strix/device/decode_geometry.hpp"
 #include "strix/cuda_core/attention_policy.hpp"
+#include "strix/device/dense_tma_plan.hpp"
 
 namespace {
+namespace tma = strix::device::dense_tma;
+static_assert(tma::compatible(2304, 16, 32));
+static_assert(!tma::compatible(128, 16, 32));
+static_assert(!tma::compatible(256, 8, 32));
+static_assert(tma::weight_coordinate(0) == 0 && tma::weight_shift(0) == 0);
+static_assert(tma::weight_coordinate(1) == 128 && tma::weight_shift(1) == 8);
+static_assert(tma::weight_coordinate(2) == 272 && tma::weight_shift(2) == 0);
+static_assert(tma::weight_shift(3) + tma::packed_q8_stage_bytes == tma::shared_row_bytes);
 using PromptRing = strix::device::decode_geometry::SwizzledFlashStorage<128, 4>;
 static_assert(PromptRing::STAGES * PromptRing::STAGE == 64 * 1024);
 using strix::cuda_core::prepared_flash_swz4_eligible;

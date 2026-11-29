@@ -36,6 +36,11 @@
 // Host only, backend-neutral. Home: shared (spec layer); the swap binding (device gather, socket) is the engine's.
 namespace strix::spec::pair_round {
 
+// Assign an independently draftable slot. A leader-only drafter owns every slot when ranks is 1.
+[[nodiscard]] constexpr std::uint32_t slot_drafter_rank(std::uint32_t slot, std::uint32_t ranks) noexcept {
+    return ranks > 1U ? slot % ranks : 0U;
+}
+
 inline constexpr std::uint32_t kMaxRows = 8;
 inline constexpr std::uint32_t kNoCommit = ~std::uint32_t{0};
 inline constexpr std::uint32_t kNoAccept = ~std::uint32_t{0};

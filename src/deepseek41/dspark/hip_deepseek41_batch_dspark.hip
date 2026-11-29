@@ -1,4 +1,5 @@
 #include "strix/deepseek41/dspark/deepseek41_batch_dspark.hpp"
+#include "strix/spec/verify/pair_round.hpp"
 
 #include "strix/deepseek41/dspark/ds41_dspark_vocab.hpp"
 #include "strix/deepseek41_pair_defaults.hpp"
@@ -274,7 +275,7 @@ void BatchSpeculator::start(std::uint32_t slot, std::span<const std::uint32_t> p
     prompts_[slot].assign(prompt.begin(), prompt.end());
     positions_[slot] = 0;
     lookup_reset(slot, prompt);
-    owners_[slot] = options_.world == 2U && options_.split_started ? slot % 2U : 0U;
+    owners_[slot] = spec::pair_round::slot_drafter_rank(slot, options_.world == 2U && options_.split_started ? 2U : 1U);
     in_step_[slot] = false;  // rank 1 may not see a prompt read in rows: imported() requests only
 }
 
@@ -290,7 +291,7 @@ void BatchSpeculator::imported(std::uint32_t slot, std::span<const std::uint32_t
     ctx.push_back(first);
     lookup_commit(slot, first, position);
     positions_[slot] = position;
-    owners_[slot] = options_.world == 2U ? slot % 2U : 0U;
+    owners_[slot] = spec::pair_round::slot_drafter_rank(slot, options_.world == 2U ? 2U : 1U);
     in_step_[slot] = coop_;  // both ranks import it with the same seed rows
     rows = keeps(slot) && seed[0] != nullptr ? std::min({rows, position, stage_rows}) : 0U;
     drafter_.skip_to(position - rows);  // the seed rows (if any) come first

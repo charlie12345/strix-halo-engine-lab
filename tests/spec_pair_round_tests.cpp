@@ -277,6 +277,11 @@ void test_wire_and_lockstep() {
 
 }  // namespace
 
+static_assert(strix::spec::pair_round::slot_drafter_rank(7, 1) == 0);
+static_assert(strix::spec::pair_round::slot_drafter_rank(6, 2) == 0);
+static_assert(strix::spec::pair_round::slot_drafter_rank(7, 2) == 1);
+static_assert(strix::spec::pair_round::slot_drafter_rank(7, 3) == 1);
+
 int main() {
     test_wire_and_lockstep();
     test_replay();

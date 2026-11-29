@@ -790,6 +790,15 @@ struct MiniPromptExecution {
     const profile::PromotionScope* promotion = nullptr;
 };
 
+// Match the serial loader: the request owns its positions and a prompt shorter than the nominal chunk has one
+// prompt-sized pass. A server's reservation and its workspace size are admission inputs, outside this decision.
+[[nodiscard]] inline MiniPromptExecution mini_request_prompt_execution(MiniPromptExecution run, std::uint64_t tokens,
+                                                                       std::uint64_t positions) {
+    run.context = positions;
+    if (tokens != 0U) run.chunk = static_cast<std::uint32_t>(std::min<std::uint64_t>(run.chunk, tokens));
+    return run;
+}
+
 [[nodiscard]] inline profile::JointWorkload mini_prompt_workload(const MiniPromptExecution& run, std::uint64_t tokens) {
     return {tokens, std::max(run.context, tokens), 1U, run.chunk, run.chunk, 0U, 0U, 0U};
 }
@@ -859,7 +868,11 @@ inline bool mini_prompt_moe_may_select(const MiniWeightOptions& options, std::st
         if (row.lever != kMiniMoeW4a4 || row.incumbent || row.device != device || row.phase != profile::Phase::prefill)
             continue;
         const auto edge = profile::ladder_min_context(row);
-        if (edge != 0U && mini_prompt_moe(options, device, edge, false, nullptr, run) == wanted) return true;
+        if (edge == 0U || (run.context != 0U && edge >= run.context)) continue;
+        if (mini_prompt_moe(options, device, edge, false, nullptr, run) == wanted ||
+            mini_prompt_moe(options, device, edge, false, nullptr,
+                            mini_request_prompt_execution(run, edge, edge + 1U)) == wanted)
+            return true;
     }
     return false;
 }

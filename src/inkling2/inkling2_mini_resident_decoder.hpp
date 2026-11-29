@@ -236,11 +236,7 @@ public:
     // committed, retire the session so a retry cannot append the prefix twice.
     [[nodiscard]] unsigned prefill(std::span<const unsigned> prompt, std::span<float> logits = {}) {
         backend_.abandon_step_capture();  // the verify window programs stay (prewarm_window_programs)
-        auto& state = slots_.front()->state();
-        validate_inputs(state, prompt, logits);
-        return state.append_sequence(prompt, [&](std::span<const unsigned> chunk, bool last) {
-            return append(state, chunk, last, last ? logits : std::span<float>{});
-        }, prefill_rows_, served_cli_route_ ? call_tail_rows(prompt.size()) : tail_rows_);
+        return append_prefill(slots_.front()->state(), prompt, true, logits);
     }
 
     // Prefill whose `splice` rows (e.g. the projected rows of an image) replace the looked-up rows. They pass
@@ -461,14 +457,15 @@ public:
     // as calls of whole chunks, or, beside a decoding lane, as pieces cut inside those chunks by prefill_piece_rule()
     // only, so a lane's prompt bits never depend on other lanes.
     [[nodiscard]] unsigned prefill_slot_first(unsigned slot, std::span<const unsigned> ids, bool first) {
+        return prefill_slot_piece(slot, ids, first, true);
+    }
+
+    [[nodiscard]] unsigned prefill_slot_piece(unsigned slot, std::span<const unsigned> ids, bool first, bool final) {
         if (first) reset_slot(slot);
-        auto& state = slots_.at(slot)->state();
-        validate_inputs(state, ids, {});
+        const bool project = final || !served_cli_route_;
         last_logit_rows_ = 0U;
-        const auto token = state.append_sequence(ids, [&](std::span<const unsigned> chunk, bool last) {
-            return append(state, chunk, last, {});
-        }, prefill_rows_, served_cli_route_ ? call_tail_rows(ids.size()) : tail_rows_);
-        last_logit_rows_ = 1U;
+        const auto token = append_prefill(slots_.at(slot)->state(), ids, project);
+        last_logit_rows_ = project ? 1U : 0U;
         return token;
     }
     // Grouped emits-first prefill (serve::FixedKvCohort::prefill_group, serve::plan_prefill_group): whole waiting prompts
@@ -487,9 +484,11 @@ public:
     // Route class 2: a whole prompt of `rows` rows whose served prompt policy selects the integer prefill class (TURBO
     // inside its band). Its solo call runs that class, so it is never grouped (rejected_class_mask): a group member is
     // always an EXACT BF16 row, and the policy each member applies before the group call cannot turn the class on.
-    void set_prompt_integer_rows(std::function<bool(std::uint64_t rows)> rule) { prompt_integer_rows_ = std::move(rule); }
-    [[nodiscard]] std::uint32_t prefill_route_class(std::uint64_t rows) const {
-        return mini_group_route_class(rows) | (prompt_integer_rows_ && prompt_integer_rows_(rows) ? 2U : 0U);
+    void set_prompt_integer_rows(std::function<bool(std::uint64_t, std::uint64_t)> rule) {
+        prompt_integer_rows_ = std::move(rule);
+    }
+    [[nodiscard]] std::uint32_t prefill_route_class(std::uint64_t rows, std::uint64_t positions = 0U) const {
+        return mini_group_route_class(rows) | (prompt_integer_rows_ && prompt_integer_rows_(rows, positions) ? 2U : 0U);
     }
     [[nodiscard]] serve::PrefillGroupCapacity prefill_group_capacity() const noexcept {
         serve::PrefillGroupCapacity capacity;
@@ -1940,6 +1939,15 @@ private:
         return mini_group_refusal(facts);
     }
 
+    unsigned append_prefill(MiniResidentSessionState& state, std::span<const unsigned> prompt, bool project_final,
+                            std::span<float> logits = {}) {
+        validate_inputs(state, prompt, logits);
+        return state.append_sequence(prompt, [&](std::span<const unsigned> chunk, bool last) {
+            const bool project = last && project_final;
+            return append(state, chunk, project, project ? logits : std::span<float>{});
+        }, prefill_rows_, served_cli_route_ ? call_tail_rows(prompt.size()) : tail_rows_);
+    }
+
     // Tail rows one prefill call of `rows` rows absorbs (mini_call_tail_rows within the admitted capacity).
     [[nodiscard]] unsigned call_tail_rows(std::size_t rows) const noexcept {
 #if defined(__HIPCC__)
@@ -2012,7 +2020,7 @@ private:
     std::vector<unsigned> pass_picks_;  // decode_slots picks, published after the last pass
     std::optional<mini_gpu::Buffer<float>> group_heads_;  // the last row of each member of the last prompt group
     bool served_cli_route_;             // served route lever, fixed at construction (admits_served_route)
-    std::function<bool(std::uint64_t)> prompt_integer_rows_;  // set_prompt_integer_rows (empty: no integer class)
+    std::function<bool(std::uint64_t, std::uint64_t)> prompt_integer_rows_;  // set_prompt_integer_rows (empty: no integer class)
     bool calibrated_decode_;            // calibrated decode-only image bound (BF16 prefill rows, compact decode rows)
     core::ResidentGreedy greedy_;
     std::optional<mini_gpu::Buffer<float>> verify_logits_;

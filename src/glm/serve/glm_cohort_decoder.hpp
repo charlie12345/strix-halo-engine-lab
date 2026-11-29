@@ -385,7 +385,7 @@ template <class Ops>
     const auto context = static_cast<std::uint32_t>(std::min<std::uint64_t>(config.capacity, ~std::uint32_t{0}));
     return std::make_unique<FixedKvCohort<Decoder>>(
         std::move(decoder), context, kMaxRows, lanes,
-        [](Decoder& d, std::uint64_t prompt_rows, bool /*first*/) { d.set_prompt_rows(prompt_rows); });
+        [](Decoder& d, const ::strix::serve::CohortPrefillScope& scope, bool) { d.set_prompt_rows(scope.prompt_rows); });
 }
 
 }  // namespace strix::glm::serve

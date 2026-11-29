@@ -4,6 +4,7 @@
 #include "inkling2/inkling2_mini_weight_options.hpp"
 #include "inkling2_mini_cli.hpp"
 #include "strix/model_data/inkling2_mini.hpp"
+#include "strix/session/prompt_windows.hpp"
 #include "strix/serve/fixed_kv_cohort.hpp"
 #include "strix/serve/http_client.hpp"
 #include "strix/serve/replica_router.hpp"
@@ -82,6 +83,41 @@ private:
 };
 
 using FixtureCohort = sv::FixedKvCohort<FixtureDecoder>;
+
+using PrefillPasses = std::vector<std::pair<std::size_t, bool>>;  // rows, projects the head
+
+class PrefillPlanDecoder : public FixtureDecoder {
+public:
+    PrefillPlanDecoder(unsigned chunk, unsigned tail, PrefillPasses& passes)
+        : chunk_(chunk), tail_(tail), passes_(passes) {}
+
+    [[nodiscard]] bool prefill_emits_first() const { return true; }
+    [[nodiscard]] unsigned prefill_tail_rows() const { return tail_; }
+    [[nodiscard]] sv::PromptPieceRule prefill_piece_rule() const {
+        return mini::mini_prefill_piece_rule(true, true);
+    }
+    [[nodiscard]] std::uint64_t prefill_call_chunk_rows(std::uint64_t rows) const {
+        return mini::mini_call_first_chunk(rows, chunk_, call_tail(rows));
+    }
+
+    unsigned prefill_slot_first(unsigned slot, std::span<const unsigned> ids, bool first) {
+        return prefill_slot_piece(slot, ids, first, true);
+    }
+    unsigned prefill_slot_piece(unsigned slot, std::span<const unsigned> ids, bool first, bool final) {
+        strix::session::prompt_windows::append_chunks(ids, chunk_, [&](auto chunk, bool last) {
+            passes_.emplace_back(chunk.size(), last && final);
+        }, call_tail(ids.size()));
+        prefill_slot(slot, ids, first);
+        return 1U;
+    }
+
+private:
+    [[nodiscard]] unsigned call_tail(std::uint64_t rows) const {
+        return mini::mini_call_tail_rows(rows, chunk_, tail_, [](unsigned) { return true; });
+    }
+    const unsigned chunk_, tail_;
+    PrefillPasses& passes_;
+};
 
 // The served prompt group policy: on by default for whole prompts of up to one chunk, the group at most eight chunks of
 // rows (one pass per chunk), the shared switch turns it off, the shared limits tighten it.
@@ -548,6 +584,62 @@ void profile_parity() {
         }
     }
     set_cli_route_env(nullptr);
+    // Use the startup default and a larger server reservation than the actual request. The actual shared scheduler
+    // and FixedKvCohort must issue the same passes and one final head as the full serial prefill.
+    for (const auto* tier : {"exact", "fast", "turbo"}) {
+        selection.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", "hip", "--profile", tier,
+                               "--context", "65536", "--slots", "1", "--speculation", "off"};
+        loaded.reset();
+        const auto service = factory->create(selection);
+        require(service && loaded && loaded->served_cli_route, "default HIP service must offer the CLI prefill");
+        const auto cli = parse_cli(tier, "hip", {"1", "--generate", "1", "--speculation", "off"});
+        const auto schedule = mini::mini_prefill_schedule_from_env(true, cli.tier.profile);
+        require(cli.tier.profile == loaded->tier && cli.generation.packed_decode &&
+                    mini::mini_served_packed_decode(true, loaded->served_cli_route),
+                "HIP tier and packed decode must match");
+        require(mini::mini_lowbit_turbo(cli.tier) == loaded->weight_options.lowbit_turbo,
+                "TURBO pack request must match");
+
+        using A = strix::moe_core::grouped_w4a4::Activations;
+        for (const unsigned rows : {512U, 1024U, 2048U, 4096U, 8192U, 8193U, 8236U, 12288U, 32768U}) {
+            constexpr std::string_view product = "gfx1151|Radeon 8060S|cu40|mem131072|clk2900|hip7|drv70000";
+            constexpr std::string_view device = "gfx1151";
+            const unsigned cli_chunk = std::min(schedule.chunk, rows);
+            const auto cli_tail = mini::mini_call_tail_rows(
+                rows, cli_chunk, sv::prefill_tail_rows(rows, cli_chunk, schedule.tail_divisor),
+                [](unsigned) { return true; });
+            auto prompt = std::vector<unsigned>(rows, 1U);
+            PrefillPasses serial;
+            strix::session::prompt_windows::append_chunks(std::span<const unsigned>(prompt), cli_chunk,
+                [&](auto chunk, bool final) { serial.emplace_back(chunk.size(), final); }, cli_tail);
+            const auto cli_run = mini::mini_request_prompt_execution({product, 0U, cli_chunk, "hip"}, rows, rows + 1U);
+            const auto cli_moe = mini::mini_prompt_moe(cli.weights, device, rows, false, nullptr, cli_run);
+            require(cli_moe == (std::string_view(tier) == "turbo" && rows >= 2048U ? A::iu4_rot : A::bf16),
+                    "retained gfx1151 record bands and EXACT arithmetic");
+
+            PrefillPasses served;
+            auto decoder = std::make_unique<PrefillPlanDecoder>(loaded->prefill_rows, loaded->prefill_tail, served);
+            sv::FixedKvCohort<PrefillPlanDecoder> backend(std::move(decoder), loaded->context, 1U, 1U,
+                [&](PrefillPlanDecoder&, const sv::CohortPrefillScope& scope, bool first) {
+                    require(scope.prompt_rows == rows && scope.positions == rows + 1U && first == served.empty(),
+                            "served pieces must carry the full request scope");
+                    const auto run = mini::mini_served_prompt_execution(
+                        {product, loaded->context, loaded->prefill_rows, "hip"}, loaded->served_cli_route,
+                        scope.prompt_rows, scope.positions);
+                    require(mini::mini_ladder_execution(run, scope.prompt_rows) == mini::mini_ladder_execution(cli_run, rows) &&
+                                mini::mini_prompt_moe(loaded->weight_options, device, rows, false, nullptr, run) == cli_moe,
+                            "served and CLI prompt execution identity must match");
+                });
+            sv::CohortDecoder cohort(backend, mini::mini_serve_scheduling(loaded->prefill_rows,
+                                                                       backend.prompt_piece_rule()));
+            cohort.submit({1U, std::move(prompt), 1U, {}});
+            cohort.run();
+            const auto result = cohort.take_finished();
+            require(result.size() == 1U && result[0].error.empty() && result[0].ids == std::vector{1U} &&
+                        served == serial,
+                    "served plan must match CLI passes and project only the final prompt row");
+        }
+    }
     // SCL: the command line and the server resolve --scl over the same model row (mini_scl_defaults) to equal values.
     {
         auto scl_family = family;

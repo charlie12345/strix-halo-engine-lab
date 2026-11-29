@@ -632,7 +632,7 @@ void CohortDecoder::admit() {
         if (l.request.selection && !l.request.selection_reads_logits)
             l.pass_selects = backend_.bind_selection(index, l.request.id, l.request.selection);
         l.result.weight_extent = l.request.prompt.size() + token_limit(l.request);
-        l.result.weight_route = backend_.request_weight_route(index, l.result.weight_extent);
+        l.result.weight_route = backend_.request_weight_route_scoped(index, {l.request.prompt.size(), l.result.weight_extent});
         // With a shared KV home every admitted lane opens there (it decides reuse); without one, the round-1 calls.
         if (config_.lane_home != nullptr || l.request.reuse) {
             // A retained prefix replaces the first prompt rows; the last prompt token stays the first decode row.
@@ -1050,7 +1050,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
                 c.id = i;
                 c.rows = static_cast<std::uint32_t>(std::min<std::uint64_t>(rows, std::numeric_limits<std::uint32_t>::max()));
                 c.arrival_seq = head_first ? offered++ : lanes_[i]->order;  // the head first, then oldest first
-                c.route_class = backend_.prompt_route_class(rows);
+                c.route_class = backend_.prompt_route_class_scoped(rows, lanes_[i]->result.weight_extent);
                 c.overtakes = lanes_[i]->overtakes;
                 candidates.push_back(c);
             };
@@ -1086,7 +1086,8 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         for (const auto i : group) {
             const Lane& m = *lanes_[static_cast<std::size_t>(i)];
             members.push_back({static_cast<std::uint32_t>(i),
-                               std::span<const std::uint32_t>(m.request.prompt.data(), m.prompt_left()), true});
+                               std::span<const std::uint32_t>(m.request.prompt.data(), m.prompt_left()), true,
+                               m.result.weight_extent});
             prompt_rows += m.prompt_left();
         }
         account_gap(prompt_rows, false);
@@ -1137,9 +1138,10 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         const bool one_pass = config_.prompt_slice_decoding == 0U || l.prompt_read + prompt_rows <= l.chunk_end;
         const double t0 = now_ms();
         try {
-            backend_.prefill_scoped(plan.prompt.front().lane,
-                                    std::span<const std::uint32_t>(l.request.prompt.data() + l.prompt_read, prompt_rows),
-                                    l.prompt_read == 0, l.request.prompt.size());
+            backend_.prefill_request(plan.prompt.front().lane,
+                                     std::span<const std::uint32_t>(l.request.prompt.data() + l.prompt_read, prompt_rows),
+                                     l.prompt_read == 0,
+                                     {l.request.prompt.size(), l.result.weight_extent, prompt_rows == l.prompt_left()});
         } catch (const std::exception& ex) {
             const std::uint32_t one[1] = {plan.prompt.front().lane};
             if (dynamic_cast<const std::logic_error*>(&ex) != nullptr) {

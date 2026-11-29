@@ -268,19 +268,20 @@ inline MiniServeCohort make_mini_device_cohort(
             auto* observed = decoder.get();
             Cohort::PrefillPolicy policy;
             if (!kMiniProfile.ladder.empty()) {
-                policy = [options = weight_options, device = scope.device_class, product = scope.cost_device,
-                          context = std::uint64_t{opt.context}, chunk](MiniResidentDecoder& resident,
-                                                                      std::uint64_t tokens, bool first) {
-                    resident.set_moe_w4a4(mini_prompt_moe(options, device, tokens, first, nullptr,
-                                                          MiniPromptExecution{product, context, chunk}));
+                const auto select_prompt = [options = weight_options, device = scope.device_class,
+                                            product = scope.cost_device, context = opt.context, chunk, route](
+                                               std::uint64_t tokens, std::uint64_t positions, bool receipt) {
+                    const auto run = mini_served_prompt_execution({product, context, chunk}, kServeHip && route,
+                                                                  tokens, positions);
+                    return mini_prompt_moe(options, device, tokens, receipt, nullptr, run);
                 };
-                // The same rule for a whole waiting prompt: one the policy would run in the integer class stays alone.
-                decoder->set_prompt_integer_rows([options = weight_options, device = scope.device_class,
-                                                  product = scope.cost_device, context = std::uint64_t{opt.context},
-                                                  chunk](std::uint64_t prompt_rows) {
-                    return mini_prompt_moe(options, device, prompt_rows, true, nullptr,
-                                           MiniPromptExecution{product, context, chunk}) ==
-                           moe_core::grouped_w4a4::Activations::iu4_rot;
+                policy = [select_prompt](MiniResidentDecoder& resident, const serve::CohortPrefillScope& request,
+                                         bool first) {
+                    resident.set_moe_w4a4(select_prompt(request.prompt_rows, request.positions, first));
+                };
+                // Route classification and execution resolve the same request. Integer prompts keep their solo pass.
+                decoder->set_prompt_integer_rows([select_prompt](std::uint64_t tokens, std::uint64_t positions) {
+                    return select_prompt(tokens, positions, false) == moe_core::grouped_w4a4::Activations::iu4_rot;
                 });
             }
             // A forward's row budget holds a lone lane's whole window even under --slots 1 (the verify width is not the
@@ -294,8 +295,8 @@ inline MiniServeCohort make_mini_device_cohort(
             candidate->bind_request_weights(
                 [request_weights, profiled_dual_image, calibrated, lanes, options = opt.weight_options,
                  device = scope.device_class,
-                 product = scope.cost_device, chunk](MiniResidentDecoder& resident, std::uint32_t,
-                                                      std::uint64_t positions) {
+                 product = scope.cost_device, chunk](MiniResidentDecoder& resident,
+                                                      const serve::CohortPrefillScope& request) {
                     if (!request_weights) {
                         if (!calibrated) return "incumbent";
                         if (profiled_dual_image && lanes == 1U) return "sp4t-attn";
@@ -303,10 +304,11 @@ inline MiniServeCohort make_mini_device_cohort(
                     }
                     // The request extent includes its final output token even when that token never occupies KV.
                     const auto context = static_cast<std::uint32_t>(
-                        std::min<std::uint64_t>(positions, std::numeric_limits<std::uint32_t>::max()));
+                        std::min<std::uint64_t>(request.positions, std::numeric_limits<std::uint32_t>::max()));
                     auto selected = options;
                     mini_decode_lowbit_head(selected, device, {context, 1U},
-                                            MiniPromptExecution{product, positions, chunk}, kServeHip);
+                        mini_request_prompt_execution({product, 0U, chunk}, request.prompt_rows, request.positions),
+                        kServeHip);
                     const bool compact = selected.qualify != nullptr;
                     resident.set_request_compact_weights(compact);
                     return compact ? "sp4t-attn" : "incumbent";

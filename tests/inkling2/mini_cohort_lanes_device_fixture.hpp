@@ -449,7 +449,7 @@ inline int served_prefill(const char* checkpoint, weight::FormatId storage, std:
             for (std::size_t at = 0; at < rows;) {
                 const auto region = static_cast<std::size_t>(
                     serve::prompt_slice_rows(schedule.chunk, schedule.chunk, rows - at, capacity));
-                arms[a].first = decoder.prefill_slot_first(0U, ids.subspan(at, region), first_call);
+                arms[a].first = decoder.prefill_slot_piece(0U, ids.subspan(at, region), first_call, at + region == rows);
                 first_call = false;
                 at += region;
             }
@@ -468,7 +468,8 @@ inline int served_prefill(const char* checkpoint, weight::FormatId storage, std:
                     for (std::uint64_t left = part; left != 0U;) {
                         const auto piece = static_cast<std::size_t>(
                             serve::prompt_piece_rows(left, kMiniServeDecodingRows, schedule.chunk, rule));
-                        arms[2].first = decoder.prefill_slot_first(0U, ids.subspan(at, piece), first_call);
+                        arms[2].first =
+                            decoder.prefill_slot_piece(0U, ids.subspan(at, piece), first_call, at + piece == rows);
                         first_call = false;
                         at += piece;
                         left -= piece;

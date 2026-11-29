@@ -169,6 +169,12 @@ constexpr bool mini_served_tall_chunk_admitted(bool hip, profile::Name tier, boo
            !decode_only_image && context > kMiniServedHeldBackChunk;
 }
 
+// On the HIP CLI route a server reservation only sizes the resident workspaces.
+inline MiniPromptExecution mini_served_prompt_execution(MiniPromptExecution resident, bool hip_cli_route,
+                                                        std::uint64_t tokens, std::uint64_t positions) {
+    return hip_cli_route && positions != 0U ? mini_request_prompt_execution(resident, tokens, positions) : resident;
+}
+
 // Grouped prompt service policy: waiting whole prompts of up to one admitted chunk share a group work of at most
 // kMiniGroupPasses chunks of rows (the decoder's capacity decides where it may run: the EXACT BF16 tile rows of the served
 // route, serve::PrefillGroupCapacity). On by default; STRIX_SERVE_PREFILL_GROUP=0 serves every prompt alone again,

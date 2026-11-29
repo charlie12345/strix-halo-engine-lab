@@ -95,7 +95,6 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     out.prepared_round_fold = mini_prepared_round_fold(resolution);
     out.experts_nvfp4 = mini_experts_nvfp4(resolution);
     out.combine_image = mini_combine_image(resolution);
-    (void)mini_served_cli_route(resolution);  // a malformed served route setting refuses the server here
     out.attn_projected_bias = mini_attn_projected_bias(resolution);
     out.screened_head = mini_screened_head(resolution);
     out.controller_one_plane = mini_controller_one_plane(resolution);

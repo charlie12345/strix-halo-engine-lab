@@ -84,6 +84,13 @@ struct CohortPrompt {
     std::uint32_t lane = 0;
     std::span<const std::uint32_t> tokens = {};
     bool first = true;
+    std::uint64_t positions = 0;  // prompt plus generation budget
+};
+
+struct CohortPrefillScope {
+    std::uint64_t prompt_rows = 0;
+    std::uint64_t positions = 0;
+    bool final = true;  // this piece contains the prompt's final row
 };
 
 // Prompt rows a backend's decode forward carries beside its verify rows (CohortBackend::forward_prompt_rows): the
@@ -160,6 +167,10 @@ public:
                                 std::uint64_t /*prompt_tokens*/) {
         prefill(lane, tokens, first);
     }
+    virtual void prefill_request(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first,
+                                 const CohortPrefillScope& scope) {
+        prefill_scoped(lane, tokens, first, scope.prompt_rows);
+    }
     // One forward over `groups` (tokens in group order). top[i] = greedy id after row i. The rows stay a pending
     // window until commit(). A greedy-only backend may already commit the
     // guaranteed row inside verify() when every group has exactly one row.
@@ -195,6 +206,9 @@ public:
     // positions includes the prompt and the maximum output allowed by the request.
     // A non-null result names the effective route in the request's completion receipt.
     virtual const char* request_weight_route(std::uint32_t /*lane*/, std::uint64_t /*positions*/) { return nullptr; }
+    virtual const char* request_weight_route_scoped(std::uint32_t lane, const CohortPrefillScope& scope) {
+        return request_weight_route(lane, scope.positions);
+    }
 
     // Device drafter (MTP head, EAGLE, ...): the proposal the backend's last forward made for the lane's next window,
     // at most `room` draft rows after the pending token; probability[r] = the drafter's chance of row r given the rows
@@ -249,6 +263,9 @@ public:
     // prefill_group: one pass over the members; each member's state and bits equal prefill(lane, tokens, first).
     [[nodiscard]] virtual PrefillGroupCapacity prompt_group_capacity() const;
     [[nodiscard]] virtual std::uint32_t prompt_route_class(std::uint64_t rows) const;
+    [[nodiscard]] virtual std::uint32_t prompt_route_class_scoped(std::uint64_t rows, std::uint64_t) const {
+        return prompt_route_class(rows);
+    }
     virtual void prefill_group(std::span<const CohortPrompt> members);
     // Prompt rows inside the decode forward. forward_prompt_rows: the limits (default: none, prompts run in passes of
     // their own). verify_with_prompts: ONE forward that appends each member's tokens to its lane as

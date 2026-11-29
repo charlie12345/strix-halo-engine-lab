@@ -485,8 +485,6 @@ int main(int argc, char** argv) {
         family.scl_bound = true;
         // The Q-gate runner's lever (--qgate): the shared SCL lever over the same model row.
         serve::bind_scl_quality_lever(family);
-        family.prefill_tail_divisor =
-            mini_prefill_schedule_from_env(strix::inkling2::cli::kMiniHipSchedule, strix::profile::Name::standard).tail_divisor;
 #if defined(STRIX_INKLING2_MEDIA)
         family.render_media_messages = serve::render_inkling2_chat_media_request;
 #endif
@@ -500,9 +498,11 @@ int main(int argc, char** argv) {
 #if defined(STRIX_INKLING2_MEDIA)
         family.media = cli::mini_media_opener(options.tier, std::cerr);  // image recipe: this run's resolution
 #endif
-        if (!options.generation.prefill_chunk_explicit) {  // the declared chunk of this backend and profile
-            family.default_prefill_chunk = mini_prefill_schedule(cli::kMiniHipSchedule, options.tier.profile).chunk;
-            options.generation.prefill_chunk = family.default_prefill_chunk;
+        const auto schedule = mini_prefill_schedule_from_env(cli::kMiniHipSchedule, options.tier.profile);
+        family.prefill_tail_divisor = schedule.tail_divisor;
+        if (!options.generation.prefill_chunk_explicit) {
+            family.default_prefill_chunk = schedule.chunk;
+            options.generation.prefill_chunk = schedule.chunk;
         }
         // The implicit chunk's pressure fallback of this backend and profile (shared load; never an explicit chunk).
         family.prefill_chunk_fallback = mini_cli_prefill_fallback_rows(
@@ -631,7 +631,7 @@ int main(int argc, char** argv) {
             // The SP4 attention + head column in this run's decode regime (the server's rule with its own extent).
             weight_options = parsed_weights;
             const auto lowbit_head = mini_decode_lowbit_head(weight_options, device, extent,
-                MiniPromptExecution{product, load.positions, load.prefill_chunk},
+                mini_request_prompt_execution({product, 0U, load.prefill_chunk}, load.prompt_tokens, load.positions),
                 kMiniWeightBackend == strix::weight::Backend::hip);
             if (!lowbit_head.ladder.empty()) std::cerr << lowbit_head.ladder << '\n';
             // The promotion key of the CUDA rows (the decode split, the prefill W4A4 class): as the program route.
@@ -647,9 +647,10 @@ int main(int argc, char** argv) {
             loaded = resolve_weights(extent);
             const auto moe_w4a4 = mini_prompt_moe(weight_options, loaded->scope.device_class,
                                                  load.prompt_tokens, false, &options.tier,
-                                                 MiniPromptExecution{loaded->scope.cost_device, load.positions,
-                                                                     load.prefill_chunk, kMiniBuildBackend,
-                                                                     &promotion});
+                                                 mini_request_prompt_execution(
+                                                     {loaded->scope.cost_device, 0U, load.prefill_chunk,
+                                                      kMiniBuildBackend, &promotion},
+                                                     load.prompt_tokens, load.positions));
             mini_record_decode_entry(options.tier, lowbit_head);
             return load_mini_weights(load.checkpoint, loaded->plan, options.tier.profile, weight_options, loaded->scope.view(),
                                      extent, "cli", [&](MiniLowBitRows lowbit) {

@@ -136,8 +136,8 @@ template <class Decoder>
 
 class FixedKvCohort final : public CohortBackend {
 public:
-    using PrefillPolicy = std::function<void(Decoder&, std::uint64_t, bool)>;
-    using RequestWeightPolicy = std::function<const char*(Decoder&, std::uint32_t, std::uint64_t)>;
+    using PrefillPolicy = std::function<void(Decoder&, const CohortPrefillScope&, bool)>;
+    using RequestWeightPolicy = std::function<const char*(Decoder&, const CohortPrefillScope&)>;
 
     FixedKvCohort(std::unique_ptr<Decoder> decoder, std::uint32_t context,
                   std::uint32_t rows, std::uint32_t lanes, PrefillPolicy policy = {}, std::uint32_t round_rows = 0U)
@@ -161,9 +161,12 @@ public:
 
     void bind_request_weights(RequestWeightPolicy policy) { request_weight_policy_ = std::move(policy); }
     const char* request_weight_route(std::uint32_t lane, std::uint64_t positions) override {
+        return request_weight_route_scoped(lane, {0U, positions});
+    }
+    const char* request_weight_route_scoped(std::uint32_t, const CohortPrefillScope& scope) override {
         if (!request_weight_policy_) return nullptr;
         discard_staged();
-        return request_weight_policy_(*decoder_, lane, positions);
+        return request_weight_policy_(*decoder_, scope);
     }
 
     void prefill(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first) override {
@@ -172,16 +175,26 @@ public:
 
     void prefill_scoped(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first,
                         std::uint64_t prompt_tokens) override {
+        prefill_request(lane, tokens, first, {prompt_tokens});
+    }
+
+    void prefill_request(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first,
+                         const CohortPrefillScope& scope) override {
         discard_staged();  // before any backend work: a staged window's rollback state must not be overwritten
         // A new sequence on the slot starts its generation record afresh: generations order the windows of ONE
         // sequence, and a scheduler (a new decoder over the same backend) may number its sequences from 1 again.
         if (first && lane < generations_.size()) generations_[lane] = {};
-        if (prefill_policy_) prefill_policy_(*decoder_, prompt_tokens, first);
+        if (prefill_policy_) prefill_policy_(*decoder_, scope, first);
         withdraw();  // a prefill call replaces the decoder's score rows: no verify window stays readable
         if constexpr (kEmitsFirst) {
             if (emits_first_) {
                 // The window is now this lane's prefill at row 0.
-                prefill_top_ = decoder_->prefill_slot_first(lane, tokens, first);
+                if constexpr (requires { decoder_->prefill_slot_piece(lane, tokens, first, scope.final); }) {
+                    prefill_top_ = decoder_->prefill_slot_piece(lane, tokens, first, scope.final);
+                    if (!scope.final) return;
+                } else {
+                    prefill_top_ = decoder_->prefill_slot_first(lane, tokens, first);
+                }
                 prefill_lane_ = lane;
                 return;
             }
@@ -213,6 +226,12 @@ public:
         }
         return CohortBackend::prompt_route_class(rows);
     }
+    [[nodiscard]] std::uint32_t prompt_route_class_scoped(std::uint64_t rows, std::uint64_t positions) const override {
+        if constexpr (requires { decoder_->prefill_route_class(rows, positions); }) {
+            if (emits_first_) return decoder_->prefill_route_class(rows, positions);
+        }
+        return prompt_route_class(rows);
+    }
     void prefill_group(std::span<const CohortPrompt> members) override {
         if constexpr (kGroups) {
             if (emits_first_) {
@@ -222,7 +241,7 @@ public:
                 group_prompts_.clear();
                 for (const auto& member : members) {
                     if (!member.first) throw std::logic_error("fixed KV cohort: a group member must start its prompt");
-                    if (prefill_policy_) prefill_policy_(*decoder_, member.tokens.size(), true);
+                    if (prefill_policy_) prefill_policy_(*decoder_, {member.tokens.size(), member.positions}, true);
                     if (member.lane < generations_.size()) generations_[member.lane] = {};
                     group_slots_.push_back(member.lane);
                     group_prompts_.push_back(member.tokens);

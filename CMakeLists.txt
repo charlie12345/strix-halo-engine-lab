@@ -168,8 +168,9 @@ function(strix_check_kernel_scratch target)
 endfunction()
 option(STRIX_ENABLE_EXPERIMENTAL_DENSE_TRELLIS "Build the explicit experimental dense trellis pack route" OFF)
 option(STRIX_BUILD_EXPERIMENTAL_Q4K_A8_PROBE "Build standalone experimental Q4K A8G32 HIP probe" OFF)
-# ON with the HIP runtime: the default Qwen serve / auto-prefill route needs it (README build). Set OFF to drop it.
-option(STRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME "Build native Q4K A8G32 gate/up integration (Qwen default route)" ${STRIX_ENABLE_HIP_RUNTIME})
+# OFF by default: with the Qwen 3.5 family its known-rows prefill kernels exceed the scratch budget (CI kernel scratch
+# check). The README build line sets it ON for the Qwen default route; without it Qwen refuses the A8 profile by name.
+option(STRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME "Build opt-in native Q4K A8G32 gate/up integration" OFF)
 set(STRIX_HC_REPACKED_ADMITTED_SCHEDULES "" CACHE STRING
     "Externally admitted HC research schedules (canonical ascending comma-separated subset of 31,32,33)")
 # This only validates syntax, never compiler/ISA or numerical admission. The

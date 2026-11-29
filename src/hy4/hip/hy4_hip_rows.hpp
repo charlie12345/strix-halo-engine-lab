@@ -508,7 +508,7 @@ inline void tune_drafter(spec::BlockConfig& config, const SpecOptions& o) {
     config.fixed_costs = !o.verify_ms.empty();
 }
 inline void seed_drafter(spec::BlockDrafter& d, const SpecOptions& o, std::span<const double> survival) {
-    for (std::uint32_t r = 1; r <= o.max_rows && r <= o.verify_ms.size(); ++r) d.seed_verify_ms(r, o.verify_ms[r - 1U]);
+    d.seed_verify_curve(std::span(o.verify_ms), o.max_rows);
     if (!survival.empty()) d.seed_chain_survival(survival, o.survival_weight);
 }
 

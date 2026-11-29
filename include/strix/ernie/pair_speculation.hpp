@@ -151,8 +151,7 @@ public:
         config.hybrid = false;
     }
     void seed(spec::BlockDrafter& drafter) const override {
-        for (std::uint32_t row = 1; row <= kVerifyRows; ++row)
-            drafter.seed_verify_ms(row, static_cast<double>(draft_data::speculation::verify_prior_ms[row - 1U]));
+        drafter.seed_verify_curve(std::span(draft_data::speculation::verify_prior_ms), kVerifyRows);
     }
 
 private:

@@ -236,6 +236,13 @@ public:
     void commit(std::span<const std::uint32_t> tokens) { if (proposer_) proposer_->commit(tokens); }
     // Engine's tabled verify wall at `rows` (shape of the cost curve; measured walls rescale it).
     void seed_verify_ms(std::uint32_t rows, double ms) { arbiter_.seed_cost(rows, ms); }
+    // A dense declared prior starts at one verify row, with entries ordered by row count.
+    template <class Cost, std::size_t Extent>
+    void seed_verify_curve(std::span<const Cost, Extent> milliseconds, std::uint32_t max_rows) {
+        const auto count = std::min<std::size_t>(milliseconds.size(), max_rows);
+        for (std::size_t index = 0; index < count; ++index)
+            seed_verify_ms(static_cast<std::uint32_t>(index + 1), static_cast<double>(milliseconds[index]));
+    }
     // Stated confidence of the chain drafter: conditional survival P(draft d accepted | drafts < d accepted), d = 1 ..,
     // as `weight` pseudo-observations per depth (Arbiter::seed_model_survival). An offline acceptance measurement (a host
     // oracle's) becomes the prior the online counts refine. Prices the chain windows only; emitted ids never change.

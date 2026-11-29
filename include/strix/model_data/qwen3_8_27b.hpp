@@ -57,6 +57,27 @@ inline constexpr std::string_view adapter = "qwen35-dense-v1";
 inline constexpr std::string_view attention_pattern = "gdn,gdn,gdn,attn";
 inline constexpr std::string_view ffn_pattern = "dense:0-63";
 } // namespace graph
+namespace loop {
+namespace adapter {
+inline constexpr std::string_view file = "ckpt_200.safetensors";
+inline constexpr std::int64_t lora_alpha = 32;
+inline constexpr double omega = 0x1.3333333333333p-3 /* 0.15 */;
+inline constexpr std::int64_t omega_min_passes = 3;
+inline constexpr std::int64_t trained_passes = 4;
+} // namespace adapter
+namespace drafter {
+inline constexpr std::string_view file = "model-mtp.safetensors";
+inline constexpr std::int64_t passes[] = {4};
+} // namespace drafter
+inline constexpr std::string_view exit_rule = "fixed";
+inline constexpr std::int64_t first = 24;
+inline constexpr std::string_view gdn_state = "per_pass";
+inline constexpr std::string_view kv = "per_pass";
+inline constexpr std::int64_t last = 39;
+inline constexpr std::int64_t passes_default = 4;
+inline constexpr std::int64_t passes_max = 8;
+inline constexpr std::int64_t passes_native = 1;
+} // namespace loop
 namespace multi_device {
 namespace legacy_env {
 inline constexpr std::string_view STRIX_TP_F16_GATHER = "forms.tensor.wire";

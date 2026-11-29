@@ -837,7 +837,7 @@ private:
             bool moved = false;
             for (std::size_t k = 0; k < used; ++k) {
                 if (!wbusy[k] && !rbusy[k]) continue;
-                on_link(k, [&] { moved |= links_[k]->progress(rbusy[k]); });
+                on_link(k, [&] { moved |= links_[k]->progress_eager(rbusy[k]); });
                 if (wbusy[k] && links_[k]->send_written()) {
                     wbusy[k] = false;
                     --open;

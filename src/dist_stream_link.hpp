@@ -225,6 +225,13 @@ public:
         moved |= step_tx();
         return moved;
     }
+    // The eager caller holds the link out of the service thread. When progress
+    // stops, it must also check for a completely lost unit or acknowledgement.
+    bool progress_eager(bool need_rx) {
+        const bool moved = progress(need_rx);
+        if (!moved) check_ack_timeout();
+        return moved;
+    }
     // Events worth polling for: POLLIN always (acknowledgements, data), POLLOUT while a unit waits for the driver.
     [[nodiscard]] short events() {
         std::lock_guard lock(tx_mutex_);

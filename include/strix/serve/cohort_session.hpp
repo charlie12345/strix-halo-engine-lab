@@ -52,6 +52,11 @@ struct CohortSessionHooks {
     // requests land a few ms apart starts as one prompt group instead of a lone whole prompt the others wait behind.
     // Costs at most this wait per idle start; no effect while the cohort runs (arrivals join at step boundaries).
     std::chrono::microseconds arrival_gather{0};
+    // Output selections the owner builds in prepare (CohortRequest::selection): response_format programs and / or
+    // thinking budgets. The session advertises them to the shared admission (session::Capabilities) only when set;
+    // default false: such jobs are refused before prepare, as before.
+    bool constraints = false;
+    bool thinking_budget = false;
 };
 
 [[nodiscard]] Json cohort_timeline_json(const CohortTimelineEvent&);

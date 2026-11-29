@@ -67,6 +67,8 @@ session::Capabilities CohortSession::caps() const {
     capability.batch_decode = slots_ > 1U;
     const bool samples = backend_.supports_final_logits() || backend_.samples_on_device();
     capability.temperature = capability.top_k = capability.top_p = capability.min_p = capability.seed = samples;
+    capability.constraints = owner_.constraints;
+    capability.thinking_budget = owner_.thinking_budget;
     capability.owner_control = true;
     return capability;
 }

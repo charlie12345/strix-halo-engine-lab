@@ -304,7 +304,7 @@ inline constexpr std::array<profile::Lever, 20> kMiniLevers{{
                "prose 8,192 + 64 (15 arms); decode tok/s level 0 -> 2: prose 42.4 -> 44.4, code 32.4 -> 34.2, 8K "
                "49.0 -> 49.2 (fewer multi-row windows); the lanes pick reads the 474 MiB screen plane once per window "
                "instead of the 0.93 GB BF16 head per row group (4.1 ms each); HIP only (CUDA declines)",
-     .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "v1"}}}},
+     .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "v1"}, {"2", "v1"}}}},
     {.name = kMiniSpeculation, .env = "STRIX_INK_SPECULATION", .option = "",
      .value = {"", "", "", ""}, .builtin = "auto",
      .kind = profile::Kind::exact, .ready = {}, .runnable = {true, true, true, true},

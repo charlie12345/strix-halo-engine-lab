@@ -131,6 +131,16 @@ public:
         succ_[rows - 1] = next_after;
         push_hidden(o, rows, succ_.data());
     }
+    // `rows` committed prefill rows whose MTP K/V the engine already wrote at positions mtp_position() .. (a wide prompt
+    // pass of its own): rows still queued are written first, then the chain only advances (no output of these rows is
+    // ever read: they are the K/V-only catch-up rows of observe_prefill).
+    void skip_prefill_rows(std::uint32_t rows) {
+        if (!next_.empty()) flush(false, false);
+        mtp_pos_ += rows;
+        rows_ += rows;
+    }
+    // The MTP position the next observed row takes (rows still queued included).
+    [[nodiscard]] std::uint64_t mtp_position() const { return std::uint64_t{mtp_pos_} + next_.size(); }
 
     void draft(std::span<const std::uint32_t> prefix, std::uint32_t k, std::vector<std::uint32_t>& out) override {
         const auto t0 = std::chrono::steady_clock::now();

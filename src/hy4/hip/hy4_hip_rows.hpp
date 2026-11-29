@@ -204,6 +204,8 @@ public:
         base_ = f_.position();
         fed_ = 0;
         if (!last_) last_ = f_.alloc_f32(f_.config().hidden);
+        // The prompt windows write the block's K/V themselves when the chain's positions are the prompt's.
+        if constexpr (requires { f_.set_prompt_kv(true); }) f_.set_prompt_kv(chain_.mtp_position() == base_);
     }
     // After f.prefill(prompt): anchor = the greedy id after the prompt (the last prompt row's successor).
     void finish_prompt(std::uint32_t anchor) override {
@@ -218,7 +220,12 @@ public:
         const std::uint32_t* toks = prompt_.data() + fed_;
         const bool tail = std::size_t{fed_} + n == prompt_.size();
         const std::uint32_t head = tail ? n - 1U : n;  // rows whose successor is known now
-        if (head) {
+        std::uint32_t written = 0;  // leading rows whose block K/V the prompt window wrote (Forward::set_prompt_kv)
+        if constexpr (requires { f_.prompt_kv_rows(); }) written = f_.prompt_kv_rows();
+        if (written != 0U && written != head) throw std::logic_error("hy4 rows: MTP prompt K/V rows differ from the known successors");
+        if (written != 0U) {
+            chain_.skip_prefill_rows(written);
+        } else if (head) {
             const typename MtpEngine<Fwd>::Rows o{nullptr, nullptr, rows};
             chain_.observe_prefill(o, head, toks, prompt_[fed_ + head]);
         }

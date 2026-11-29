@@ -463,6 +463,9 @@ struct Forward::Impl {
         hcc::MixRow<kHead>* mixh = nullptr;        // [rmax]
         float* partial = nullptr;
         std::function<void(const float*, std::uint32_t, std::uint32_t)> sink;
+        bool prompt_kv = false;                    // set_prompt_kv: the windows write the block's prompt K/V (wide)
+        std::uint32_t kv_written = 0;              // rows of the current sink call whose block K/V the window wrote
+        float *we = nullptr, *wcat = nullptr;      // [rmax][hidden] e / x rows, [rmax][2 hidden] eh_proj input rows
     } nx;
 
     template <class T> T* alloc(std::size_t count) {
@@ -1835,7 +1838,7 @@ struct Forward::Impl {
             times = {};
             const bool head = wi + 1U == plan.windows.size() && plan.tail == 0U;
             prefill_window(win.p0, win.rows, head);
-            prompt_hidden_rows(win.p0, win.rows);
+            prompt_hidden_rows(win.p0, win.rows, true, i < prompt.size() ? &prompt[i] : nullptr);
             pos += win.rows;
             sum.embed += times.embed; sum.engram += times.engram; sum.attention += times.attention; sum.ffn += times.ffn; sum.head += times.head;
             if (head) out = &logits;
@@ -2008,6 +2011,8 @@ struct Forward::Impl {
             nx.pu = alloc<float>(std::size_t{rmax} * h);
             nx.mixh = alloc<hcc::MixRow<kHead>>(rmax);
             nx.partial = alloc<float>(hcc::mix_partial_floats<kHead>(rmax, c.hidden));
+            nx.we = alloc<float>(std::size_t{rmax} * h);
+            nx.wcat = alloc<float>(std::size_t{rmax} * 2U * h);
         }
     }
 
@@ -2186,7 +2191,10 @@ struct Forward::Impl {
     void prompt_hidden_step() {  // after a whole-model step(): xn holds the head's input
         if (nx.sink) nx.sink(xn, pos - 1U, 1U);
     }
-    void prompt_hidden_rows(std::uint32_t p0, std::uint32_t R) {  // after prefill_window: pr.x0 holds the window's X rows
+    // after prefill_window: pr.x0 holds the window's X rows. wide (the one-node prefill only): the window may write the
+    // block's prompt K/V (set_prompt_kv); next = the id after the window's last row when the prompt holds it (the next
+    // window's first id or a tail step's), else nullptr (the anchor, known after the prompt).
+    void prompt_hidden_rows(std::uint32_t p0, std::uint32_t R, bool wide = false, const std::uint32_t* next = nullptr) {
         if (!nx.sink) return;
         if (!nx.ph) throw std::logic_error("hy4 hip forward: prompt hidden rows without the next-token workspace");
         check(hcc::enqueue_mixes<kHead>(pr.x0, t("output_hc_fn.weight").f(), t("output_hc_base.weight").f(), t("output_hc_scale.weight").f(), R,
@@ -2194,7 +2202,50 @@ struct Forward::Impl {
               "prompt head mixes");
         check(hcc::enqueue_collapse<kHead>(pr.x0, nx.mixh, R, c.hidden, nx.pu, s), "prompt head collapse");
         norm_rows(nx.pu, t("output_norm.weight").f(), c.hidden, R, nx.ph);
+        nx.kv_written = 0;
+        if (wide && nx.prompt_kv && nx.we && tp.world != 2U && !nx.tp) {
+            const std::uint32_t n = next ? R : R - 1U;
+            // whole index groups only, except the prompt's last window (its open group closes on the anchor's row)
+            if (n != 0U && p0 % kIdxRatio == 0U && (n % kIdxRatio == 0U || next == nullptr)) {
+                nextn_prompt_kv(p0, n, next ? *next : 0U);
+                nx.kv_written = n;
+            }
+        }
+        struct Clear {
+            std::uint32_t& v;
+            ~Clear() { v = 0; }
+        } clear{nx.kv_written};
         nx.sink(nx.ph, p0, R);
+    }
+    // The next-token block's K/V of prompt rows p0 .. p0 + n - 1 (input: nx.ph rows, successor ids from the prompt) in
+    // the window's row GEMMs: the kv-only part of nextn_chunk_rows (e, h norms, eh_proj, attn_norm, latent row, indexer
+    // token keys and the groups the rows close) over all n rows at once instead of verify-row chunks.
+    void nextn_prompt_kv(std::uint32_t p0, std::uint32_t n, std::uint32_t next_id) {
+        namespace dcr = strix::attn_core::cache_rows;
+        namespace rp = strix::ops::rope;
+        const std::uint32_t L = c.layers, kl = c.kv_lora, rope = c.qk_rope, row = kl + rope;
+        const std::size_t h = c.hidden, nh = std::size_t{n} * h;
+        const bool idx = indexed_of(L);
+        std::vector<std::uint32_t> ids(n);
+        for (std::uint32_t r = 0; r < n; ++r) {
+            const std::size_t q = std::size_t{p0} + r + 1U;
+            ids[r] = q < tokens.size() ? tokens[q] : next_id;
+            if (ids[r] >= c.vocab) throw std::invalid_argument("hy4 hip forward: token outside the vocabulary");
+        }
+        const auto& te = t("token_embd.weight");
+        launch_hip_embedding_rows({te.p, te.type, c.hidden, c.vocab}, HipActivationStorage::fp32, ids, nx.we, c.hidden, s);
+        glu::launch_epilogue<glu::Round::bf16>(nx.we, nullptr, nh, nh, nx.we, s);  // e: BF16 values
+        norm_rows(nx.we, t(blk(L, "nextn.enorm.weight")).f(), c.hidden, n, nx.we);
+        norm_rows(nx.ph, t(blk(L, "nextn.hnorm.weight")).f(), c.hidden, n, nx.pu);
+        check(hipMemcpy2DAsync(nx.wcat, 2U * h * 4U, nx.we, h * 4U, h * 4U, n, hipMemcpyDeviceToDevice, s), "next-token prompt e rows");
+        check(hipMemcpy2DAsync(nx.wcat + h, 2U * h * 4U, nx.pu, h * 4U, h * 4U, n, hipMemcpyDeviceToDevice, s), "next-token prompt h rows");
+        linear_rows(blk(L, "nextn.eh_proj.weight"), nx.wcat, 2U * c.hidden, c.hidden, n, nx.we);
+        norm_rows(nx.we, t(blk(L, "attn_norm.weight")).f(), c.hidden, n, pr.xn);
+        linear_rows(blk(L, "attn_kv_a_mqa.weight"), pr.xn, c.hidden, row, n, pr.ckv);
+        norm_rows_strided(pr.ckv, row, t(blk(L, "attn_kv_a_norm.weight")).f(), kl, n);
+        rp::launch<rp::Round::bf16>({pr.ckv, n, 1U, row, row, kl, rope / 2U, idx ? cos_idx : cos_swa, idx ? sin_idx : sin_swa, iota + p0, false}, s);
+        check(dcr::store_rows({pr.ckv, row, iota + p0, 0U, n, latent_rows[L], latent[L], flag}, s), "next-token prompt latent rows store");
+        if (idx) index_keys_rows(L, p0, n);
     }
 
     // ---- pair prime on a whole-model rank: layer-stage windows, then the state re-laid out (strix/pair/relayout.hpp) ----
@@ -2484,8 +2535,11 @@ const std::vector<float>& Forward::nextn_logits() {
 }
 void Forward::set_prompt_hidden(std::function<void(const float*, std::uint32_t, std::uint32_t)> sink) {
     if (sink && impl_->rmax && !impl_->nx.ph) throw std::logic_error("hy4 hip forward: prompt hidden rows need ForwardOptions::nextn");
+    if (!sink) impl_->nx.prompt_kv = false;
     impl_->nx.sink = std::move(sink);
 }
+void Forward::set_prompt_kv(bool on) { impl_->nx.prompt_kv = on && strix::envcfg::flag("STRIX_HY4_PROMPT_KV_WIDE", true); }
+std::uint32_t Forward::prompt_kv_rows() const noexcept { return impl_->nx.kv_written; }
 float* Forward::alloc_f32(std::size_t floats) {
     void* p = nullptr;
     check(hipMalloc(&p, std::max<std::size_t>(1U, floats) * sizeof(float)), "hipMalloc f32");

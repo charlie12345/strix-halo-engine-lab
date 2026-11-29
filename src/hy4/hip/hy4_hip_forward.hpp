@@ -219,6 +219,12 @@ public:
     // prefill() reports every prompt row's output_norm(hidden) (device rows, valid during the call) with its first position:
     // the MTP teacher input of the prompt. Empty function = off (the default; no extra work).
     void set_prompt_hidden(std::function<void(const float* rows, std::uint32_t p0, std::uint32_t n)> sink);
+    // Wide teacher K/V (FAST prompt windows, one node): with set_prompt_kv(true) the prompt window itself writes the
+    // next-token block's K/V (latent row, indexer keys) of every window row whose successor id is known, with the
+    // window's row GEMMs, before the sink runs; prompt_kv_rows() = how many leading rows of the sink call it wrote (0:
+    // none, the caller feeds them as before). Drafts only: the target's rows and ids are untouched. Cleared with the sink.
+    void set_prompt_kv(bool on);
+    [[nodiscard]] std::uint32_t prompt_kv_rows() const noexcept;
     // Device glue of the shared MTP chain (strix/spec/mtp_chain.hpp EngineChainDev) and a synchronising id read.
     float* alloc_f32(std::size_t floats);
     void free_f32(float* p) noexcept;

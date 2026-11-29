@@ -30,6 +30,7 @@
 #include "strix/qwen35/iu4_draft_head.hpp"
 #include "strix/spec/draft_rows.hpp"
 #include "strix/session/kv_block_pool.hpp"
+#include "strix/session/slot_book.hpp"
 #include "strix/hip_gdn_dims.hpp"
 #include "strix/owned_layer_ordinals.hpp"
 #include "strix/pair/tp_layout.hpp"
@@ -573,17 +574,26 @@ struct HipEngine::Impl {
         std::uint16_t* conv_backup = nullptr;
         std::uint16_t** kv_table = nullptr;
         std::uint16_t* linear_kv = nullptr;
-        unsigned length = 0;
+        SlotStorage mtp_kv;  // MTP K then V, max_positions each (with load_mtp; allocated at the slot's first reset)
     };
-    struct SlotGroup {
-        session::SlotRows group;
-        unsigned row;
+    // Lengths, batch layout (row offset, first position), the staged window and its per-group commit: the shared book.
+    using SlotGroup = session::SlotBook::Group;
+    // Attention run of an MTP pass: rows [row0, row0 + rows) at positions pos .. pos + rows - 1 of one MTP cache.
+    struct AttnRun {
+        unsigned row0 = 0, rows = 0, pos = 0;
+        std::uint16_t *k = nullptr, *v = nullptr;
     };
     session::KvBlockPool<SlotStorage> slot_kv;
     std::vector<Slot> slots;
-    std::vector<SlotGroup> staged;
+    session::SlotBook book;
     HipRowsOut slot_out;
     unsigned score_rows = 0;
+    // MTP round on packed slots (mtp_slot_rows): the lone MTP cache pointers (restored before MtpData frees them), the
+    // round's device ids, their pinned read and the staged hidden inputs of one pass.
+    std::uint16_t *mtp_home_k = nullptr, *mtp_home_v = nullptr;
+    int* round_feed = nullptr;
+    std::uint32_t* round_host = nullptr;
+    float* mtp_hin = nullptr;
     unsigned own_begin = 0, own_end = 0;  // owned layer range (HipEngineOptions::layer_begin / layer_end)
     unsigned stage_begin = 0, stage_end = 0;  // prefill stage range inside the owned one (set_stage; default = owned)
     unsigned win_vt_from = 0;             // vt_from of the current window (set by its first range)
@@ -635,6 +645,12 @@ struct HipEngine::Impl {
     ~Impl() {
         if (stream) (void)hipStreamSynchronize(stream);
         auto fr = [](auto* p) { if (p) (void)hipFree(p); };
+        if (mtp_home_k) {  // a slot's MTP cache may be selected: MtpData frees the lone one
+            mtp.blk.k_cache = mtp_home_k;
+            mtp.blk.v_cache = mtp_home_v;
+        }
+        fr(round_feed); fr(mtp_hin);
+        if (round_host) (void)hipHostFree(round_host);
         auto fn = [&](Tensor& t) { fr(t.data); fr(t.a4); fr(t.a4_step); };
         fn(embd); fn(onorm); fn(head);
         for (auto& y : L)
@@ -1266,13 +1282,20 @@ struct HipEngine::Impl {
         HK(hipStreamSynchronize(stream));
     }
     void configure_slots(unsigned count) {
-        if (count == 0 || count > kMaxRows || !slots.empty() || tp.on || mtp.ok
+        if (count == 0 || count > kMaxRows || !slots.empty() || tp.on
             || own_begin != 0 || own_end != cfg.layers || !opt.wide_exact
             || dense_null_site(cfg.layers, H))
-            throw std::invalid_argument("packed slots require one exact full-model engine without a model drafter");
+            throw std::invalid_argument("packed slots require one exact full-model engine");
         if (opt.packed_paged_kv) slot_kv.set_capacity(std::size_t(count) * count_kv_blocks(opt.max_positions));
-        staged.reserve(count);
+        book.configure(count, opt.max_positions, kMaxRows);
         slots.resize(count);
+        if (mtp.ok) {  // each slot's MTP cache is allocated at its first reset_slot
+            mtp_home_k = mtp.blk.k_cache;
+            mtp_home_v = mtp.blk.v_cache;
+            alloc0(&round_feed, HipEngine::kMtpRoundFeed * 4U);
+            HK(hipHostMalloc(reinterpret_cast<void**>(&round_host), HipEngine::kMtpRoundFeed * 4U, hipHostMallocDefault));
+            alloc0(&mtp_hin, std::size_t(kMaxRows) * H * 4U);
+        }
     }
 
     static std::size_t count_kv_blocks(unsigned rows) {
@@ -1308,16 +1331,19 @@ struct HipEngine::Impl {
     void release_slot(unsigned index) {
         auto& slot = slots.at(index);
         trim_slot(slot, 0);
-        slot.length = 0;
+        book.set_committed(index, 0);
+    }
+
+    // A staged group back to its committed state: conv history from the backup, KV pages past the length released.
+    void restore_staged(const SlotGroup& work) {
+        auto& slot = slots[work.slot];
+        HK(hipMemcpyAsync(slot.conv, slot.conv_backup, cb * n_gdn, hipMemcpyDeviceToDevice, stream));
+        trim_slot(slot, book.committed(work.slot));
     }
 
     void clear_staged() {
-        for (const auto& work : staged) {
-            auto& slot = slots[work.group.slot];
-            HK(hipMemcpyAsync(slot.conv, slot.conv_backup, cb * n_gdn, hipMemcpyDeviceToDevice, stream));
-            trim_slot(slot, slot.length);
-        }
-        staged.clear();
+        for (const auto& work : book.pending()) restore_staged(work);
+        book.discard();
     }
 
     void reset_slot(unsigned index) {
@@ -1344,9 +1370,13 @@ struct HipEngine::Impl {
             if (opt.packed_paged_kv) slot.kv_table = reinterpret_cast<std::uint16_t**>(storage + state_bytes);
             else slot.linear_kv = reinterpret_cast<std::uint16_t*>(storage + state_bytes);
         }
+        if (mtp.ok && !slot.mtp_kv) {  // written from position 0 by the slot's MTP chain before any read
+            std::byte* memory = nullptr;
+            HK(hipMalloc(&memory, 2U * std::size_t(opt.max_positions) * KW * 2U));
+            slot.mtp_kv.reset(memory);
+        }
         HK(hipMemsetAsync(slot.matrix, 0, matrix_bytes, stream));
         HK(hipMemsetAsync(slot.conv, 0, conv_bytes, stream));
-        slot.length = 0;
     }
 
     void forward_slots(std::span<const session::SlotRows> groups, std::span<const std::uint32_t> tokens,
@@ -1354,26 +1384,20 @@ struct HipEngine::Impl {
         if (groups.empty() || groups.size() > slots.size() || eager > groups.size()
             || tokens.empty() || tokens.size() > kMaxRows || top.size() != tokens.size())
             throw std::invalid_argument("invalid packed Qwen forward");
-        std::array<SlotGroup, kMaxRows> work{};
-        std::array<bool, kMaxRows> seen{};
-        unsigned rows = 0;
-        for (std::size_t i = 0; i < groups.size(); ++i) {
-            const auto group = groups[i];
-            const auto& slot = slots.at(group.slot);
-            if (!slot.storage || seen[group.slot] || group.rows == 0 || group.rows > kMaxRows - rows)
+        for (const auto& group : groups)
+            if (group.slot >= slots.size() || !slots[group.slot].storage)
                 throw std::invalid_argument("invalid packed Qwen slot group");
-            core::require_capacity(slot.length, group.rows, opt.max_positions);
-            seen[group.slot] = true;
-            work[i] = {group, rows};
-            rows += group.rows;
-        }
+        // Slot range, one group per slot, <= 16 rows, capacity: checked by the book before any device work.
+        const auto packed = std::span<const SlotGroup>(book.plan(groups));
+        const unsigned rows = book.planned_rows();
         if (rows != tokens.size()) throw std::invalid_argument("packed Qwen groups do not cover the tokens");
         core::validate_token_ids(tokens.data(), rows, cfg.vocab);
         clear_staged();
         score_rows = 0;
-        const auto packed = std::span(work).first(groups.size());
+        bool backed = false;  // the staged groups hold a conv backup
         try {
             stage_slots(packed, eager);
+            backed = true;
             slot_out = run_range(0, cfg.layers, tokens.data(), rows, LogitRows::all, false, packed, eager);
             HK(hipMemcpyAsync(top.data(), slot_out.top, rows * sizeof(std::uint32_t), hipMemcpyDeviceToHost, stream));
             HK(hipStreamSynchronize(stream));
@@ -1381,37 +1405,32 @@ struct HipEngine::Impl {
         } catch (...) {
             // Host page-table and token uploads may still use caller-owned memory.
             (void)hipStreamSynchronize(stream);
+            if (backed)
+                for (const auto& item : packed.subspan(eager)) restore_staged(item);
             throw;
         }
-        for (const auto& item : packed.first(eager)) slots[item.group.slot].length += item.group.rows;
+        book.finish_eager(eager);
         score_rows = rows;
     }
 
     void stage_slots(std::span<const SlotGroup> packed, unsigned eager) {
         if (opt.packed_paged_kv) {
-            for (const auto& item : packed) {
-                auto& slot = slots[item.group.slot];
-                extend_slot(slot, slot.length + item.group.rows);
-            }
+            for (const auto& item : packed) extend_slot(slots[item.slot], item.pos0 + item.rows);
         }
         for (const auto& item : packed.subspan(eager)) {
-            auto& slot = slots[item.group.slot];
+            auto& slot = slots[item.slot];
             HK(hipMemcpyAsync(slot.conv_backup, slot.conv, cb * n_gdn, hipMemcpyDeviceToDevice, stream));
-            staged.push_back(item);
         }
     }
 
     void commit_slots(std::span<const std::uint32_t> keep) {
-        if (staged.empty() || keep.size() != staged.size())
-            throw std::logic_error("packed Qwen commit does not match a staged window");
-        for (std::size_t i = 0; i < staged.size(); ++i)
-            if (keep[i] > staged[i].group.rows)
-                throw std::logic_error("packed Qwen commit exceeds the staged rows");
+        book.check_accept(keep);  // a staged window, one count per group, each <= its rows
+        const auto& staged = book.pending();
         for (std::size_t i = 0; i < staged.size(); ++i) {
             const auto& item = staged[i];
-            auto& slot = slots[item.group.slot];
+            auto& slot = slots[item.slot];
             const unsigned kept = keep[i];
-            if (kept == item.group.rows) {
+            if (kept == item.rows) {
                 std::swap(slot.matrix, slot.spare);
             } else {
                 HK(hipMemcpyAsync(slot.conv, slot.conv_backup, cb * n_gdn, hipMemcpyDeviceToDevice, stream));
@@ -1419,24 +1438,94 @@ struct HipEngine::Impl {
                     for (unsigned l = 0; l < cfg.layers; ++l) {
                         if (gdn_index[l] == ~0U) continue;
                         const std::size_t gi = gdn_index[l];
-                        const std::size_t raw_row = gi * kMaxRows + item.row;
+                        const std::size_t raw_row = gi * kMaxRows + item.row0;
                         auto g = gdn_step(L[l], kept);
                         g.qkv = raw_qkv + raw_row * GC;
                         g.beta = raw_beta + raw_row * GH;
                         g.gate = raw_gate + raw_row * GH;
                         g.core = core_r;
-                        g.z += std::size_t(item.row) * GV;
+                        g.z += std::size_t(item.row0) * GV;
                         g.matrix = slot.matrix + gi * sb / sizeof(float);
                         g.conv_state = slot.conv + gi * cb / sizeof(std::uint16_t);
                         hip_gdn_decode_step_dims(g, stream);
                     }
                 }
             }
-            slot.length += kept;
-            trim_slot(slot, slot.length);
+            trim_slot(slot, item.pos0 + kept);
         }
-        staged.clear();
+        book.commit(keep);
         score_rows = 0;
+    }
+
+    // ---- MTP on packed slots (load_mtp before configure_slots): each slot owns its MTP K/V; the shared MtpChain of a lane
+    // runs on the selected slot, and the round (spec::MtpRoundEngine) runs rows of several slots in ONE MTP pass.
+    Slot& mtp_slot(unsigned index, const char* what) {
+        if (index >= slots.size() || !slots[index].mtp_kv)
+            throw std::logic_error(std::string(what) + ": no slot MTP cache (load_mtp, configure_slots, reset_slot)");
+        return slots[index];
+    }
+    std::uint16_t* mtp_k_of(Slot& slot) const { return reinterpret_cast<std::uint16_t*>(slot.mtp_kv.get()); }
+    std::uint16_t* mtp_v_of(Slot& slot) const { return mtp_k_of(slot) + std::size_t(opt.max_positions) * KW; }
+    void select_mtp_slot(unsigned index) {
+        auto& slot = mtp_slot(index, "select_mtp_slot");
+        mtp.blk.k_cache = mtp_k_of(slot);
+        mtp.blk.v_cache = mtp_v_of(slot);
+    }
+    // Inputs are staged first (ids on the device, hidden rows into mtp_hin), so a row may write the hidden another row
+    // reads; attention runs per slot stretch (same slot, consecutive positions) on that slot's cache. Every other launch
+    // is mtp_layer's on n rows.
+    void mtp_slot_rows(const HipEngine::MtpSlotRow* rows, unsigned n, bool post) {
+        if (!mtp.ok || !mtp_hin) throw std::logic_error("mtp_slot_rows: load_mtp, then configure_slots");
+        if (n < 1U || n > kMaxRows) throw std::invalid_argument("mtp_slot_rows: rows must be 1..16");
+        std::array<std::uint32_t, kMaxRows> host_ids{};
+        std::array<AttnRun, kMaxRows> runs{};
+        unsigned run_count = 0;
+        for (unsigned r = 0; r < n; ++r) {
+            if (!rows[r].hidden) throw std::invalid_argument("mtp_slot_rows: hidden input required");
+            core::require_capacity(rows[r].pos, 1U, opt.max_positions);
+            if (!rows[r].dev_id) {
+                if (rows[r].host_id >= cfg.vocab) throw std::invalid_argument("mtp_slot_rows: token id out of range");
+                host_ids[r] = rows[r].host_id;
+            }
+        }
+        for (unsigned r = 0; r < n;) {
+            auto& slot = mtp_slot(rows[r].slot, "mtp_slot_rows");
+            unsigned e = r + 1U;
+            while (e < n && rows[e].slot == rows[r].slot && rows[e].pos == rows[e - 1U].pos + 1U) ++e;
+            runs[run_count++] = {r, e - r, rows[r].pos, mtp_k_of(slot), mtp_v_of(slot)};
+            r = e;
+        }
+        HK(hipMemcpyAsync(mtp.ids, host_ids.data(), n * 4U, hipMemcpyHostToDevice, stream));
+        for (unsigned r = 0; r < n; ++r)
+            if (rows[r].dev_id) HK(hipMemcpyAsync(mtp.ids + r, rows[r].dev_id, 4U, hipMemcpyDeviceToDevice, stream));
+        for (unsigned r = 0; r < n;) {  // hidden rows, contiguous sources in one copy
+            unsigned e = r + 1U;
+            while (e < n && rows[e].hidden == rows[e - 1U].hidden + H) ++e;
+            HK(hipMemcpyAsync(mtp_hin + std::size_t(r) * H, rows[r].hidden, std::size_t(e - r) * H * 4U,
+                              hipMemcpyDeviceToDevice, stream));
+            r = e;
+        }
+        bool want_top = false;
+        for (unsigned r = 0; r < n; ++r) want_top = want_top || rows[r].top_out;
+        const HipMtpOut o = mtp_layer(mtp.ids, mtp_hin, n, 0U, want_top, mtp.top, std::span<const AttnRun>(runs.data(), run_count));
+        const float* hsrc = post ? o.hidden_post : o.hidden_pre;
+        for (unsigned r = 0; r < n; ++r) {
+            if (rows[r].top_out) HK(hipMemcpyAsync(rows[r].top_out, mtp.top + r, 4U, hipMemcpyDeviceToDevice, stream));
+            if (rows[r].hidden_out)
+                HK(hipMemcpyAsync(rows[r].hidden_out, hsrc + std::size_t(r) * H, std::size_t(H) * 4U, hipMemcpyDeviceToDevice, stream));
+        }
+        HK(hipGetLastError());
+    }
+    std::uint32_t* mtp_round_feed() {
+        if (!round_feed) throw std::logic_error("mtp_round_feed: load_mtp, then configure_slots");
+        return reinterpret_cast<std::uint32_t*>(round_feed);
+    }
+    void mtp_round_read(unsigned n, std::uint32_t* host) {
+        if (!round_feed || n > HipEngine::kMtpRoundFeed) throw std::invalid_argument("mtp_round_read: no round feed or bad count");
+        HK(hipMemcpyAsync(round_host, round_feed, std::size_t(n) * 4U, hipMemcpyDeviceToHost, stream));
+        HK(hipStreamSynchronize(stream));
+        pick.check("mtp_round_read");
+        std::memcpy(host, round_host, std::size_t(n) * 4U);
     }
 
     HipGdnDimsStep gdn_step(const Layer& y, unsigned rows) const {
@@ -1452,9 +1541,9 @@ struct HipEngine::Impl {
     void gdn_slots(const Layer& y, std::size_t gi, std::span<const SlotGroup> packed, unsigned eager) {
         for (std::size_t i = 0; i < packed.size(); ++i) {
             const auto& item = packed[i];
-            const auto& slot = slots[item.group.slot];
-            const std::size_t row = item.row;
-            auto g = gdn_step(y, item.group.rows);
+            const auto& slot = slots[item.slot];
+            const std::size_t row = item.row0;
+            auto g = gdn_step(y, item.rows);
             g.qkv += row * GC;
             g.beta += row * GH;
             g.gate += row * GH;
@@ -1471,11 +1560,11 @@ struct HipEngine::Impl {
         const auto kv_rows = opt.packed_paged_kv ? kKvBlockRows : opt.max_positions;
         const std::size_t kv_stride = std::size_t(kv_rows) * KW;
         for (const auto& item : packed) {
-            const auto& slot = slots[item.group.slot];
+            const auto& slot = slots[item.slot];
             const std::size_t plane = 2U * layer * kv_stride;
-            const std::size_t row = item.row;
-            const attn_core::dense_decode::Params p{item.group.rows, cfg.heads, cfg.kv_heads, 2U * D, cfg.rotary_dim,
-                                                   slot.length, cfg.rms_eps, 1.0F / std::sqrt(float(D)),
+            const std::size_t row = item.row0;
+            const attn_core::dense_decode::Params p{item.rows, cfg.heads, cfg.kv_heads, 2U * D, cfg.rotary_dim,
+                                                   item.pos0, cfg.rms_eps, 1.0F / std::sqrt(float(D)),
                                                    cfg.rope_theta, true};
             const auto launch = [&](auto k_cache, auto v_cache) {
                 attn_core::dense_decode::launch<256>(p, q_in + row * 2U * QW, kk + row * KW, vv + row * KW,
@@ -1687,6 +1776,7 @@ struct HipEngine::Impl {
 
     void load_mtp(const std::string& path) {
         if (mtp.ok) throw std::logic_error("load_mtp: already loaded");
+        if (!slots.empty()) throw std::logic_error("load_mtp: load the MTP layer before configure_slots (slot caches)");
         if (tp.on) throw std::logic_error("load_mtp: load the MTP layer before enable_tp (its cache is sliced there)");
         if (own_begin != 0U || own_end != cfg.layers) throw std::logic_error("load_mtp: needs the whole model on this rank");
         Loader loader(path);
@@ -1871,7 +1961,10 @@ struct HipEngine::Impl {
         std::memcpy(host, mtp.feed_host, std::size_t(n) * 4U);
     }
     // The MTP layer on n rows whose input ids are on the device (ids[n]); the pick of each row goes to top[n].
-    HipMtpOut mtp_layer(const int* ids, const float* hidden_dev, unsigned n, unsigned pos0, bool want_top, int* top) {
+    // runs (mtp_slot_rows): attention of rows [row0, row0 + rows) at positions pos.. on that cache, one launch per run;
+    // empty = one run of all n rows at pos0 on the selected cache.
+    HipMtpOut mtp_layer(const int* ids, const float* hidden_dev, unsigned n, unsigned pos0, bool want_top, int* top,
+                        std::span<const AttnRun> runs = {}) {
         if (tp.on && tp.split_draft) return mtp_run_tp(ids, hidden_dev, n, pos0, want_top, top);
         auto& y = mtp.blk;
         STRIX_HIP_LAUNCH(Rdna3Layout, core::embedding::embedding_rows_kernel<<<n, 256, 0, stream>>>(embd.data, embd.fmt, embd.row_bytes, H, ids, mtp.tA));
@@ -1884,10 +1977,15 @@ struct HipEngine::Impl {
         linear(y.q, mtp.mxn, q_in, n, stream, wide, iu4);
         linear(y.k, mtp.mxn, kk, n, stream, wide, iu4);
         linear(y.v, mtp.mxn, vv, n, stream, wide, iu4);
-        attn_core::dense_decode::Params p{n, cfg.heads, cfg.kv_heads, 2U * D, cfg.rotary_dim, pos0, cfg.rms_eps,
-                                          1.0F / std::sqrt(float(D)), cfg.rope_theta, true};
-        attn_core::dense_decode::launch<256>(p, q_in, kk, vv, reinterpret_cast<const float*>(y.qnorm.data),
-                                             reinterpret_cast<const float*>(y.knorm.data), qn, y.k_cache, y.v_cache, ctx, stream);
+        const AttnRun one[1] = {{0U, n, pos0, y.k_cache, y.v_cache}};
+        for (const AttnRun& r : runs.empty() ? std::span<const AttnRun>(one) : runs) {
+            const attn_core::dense_decode::Params p{r.rows, cfg.heads, cfg.kv_heads, 2U * D, cfg.rotary_dim, r.pos,
+                                                    cfg.rms_eps, 1.0F / std::sqrt(float(D)), cfg.rope_theta, true};
+            attn_core::dense_decode::launch<256>(p, q_in + std::size_t(r.row0) * 2U * QW, kk + std::size_t(r.row0) * KW,
+                                                 vv + std::size_t(r.row0) * KW, reinterpret_cast<const float*>(y.qnorm.data),
+                                                 reinterpret_cast<const float*>(y.knorm.data), qn + std::size_t(r.row0) * QW,
+                                                 r.k, r.v, ctx + std::size_t(r.row0) * QW, stream);
+        }
         linear(y.o, ctx, proj, n, stream, wide, iu4);
         STRIX_HIP_LAUNCH(Rdna3Layout, core::pointwise::elements_kernel<false><<<nb, 256, 0, stream>>>(n * H, core::pointwise::Add{mtp.mx, proj, mtp.mx}));
         rmsnorm(mtp.mx, y.post_norm, H, cfg.rms_eps, mtp.mxn, n, stream);
@@ -1952,6 +2050,11 @@ void HipEngine::read_slot_logits(std::uint32_t row, std::span<float> logits) con
     out.logits += std::size_t(row) * p_->V;
     read_logits(out, 1, logits.data());
 }
+HipRowsOut HipEngine::slot_rows() const { return p_->slot_out; }
+void HipEngine::select_mtp_slot(std::uint32_t slot) { p_->select_mtp_slot(slot); }
+void HipEngine::mtp_slot_rows(const MtpSlotRow* rows, std::uint32_t n, bool post) { p_->mtp_slot_rows(rows, n, post); }
+std::uint32_t* HipEngine::mtp_round_feed() { return p_->mtp_round_feed(); }
+void HipEngine::mtp_round_read(std::uint32_t n, std::uint32_t* host) { p_->mtp_round_read(n, host); }
 HipRowsOut HipEngine::forward_rows(const std::uint32_t* t, std::uint32_t rows, LogitRows want) { return p_->run(t, rows, want, true); }
 HipRowsOut HipEngine::forward_commit(const std::uint32_t* t, std::uint32_t rows, LogitRows want) { return p_->run(t, rows, want, false); }
 HipRowsOut HipEngine::forward_range(std::uint32_t first, std::uint32_t last, const std::uint32_t* t, std::uint32_t rows, LogitRows want) {

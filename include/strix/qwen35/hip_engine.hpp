@@ -170,6 +170,27 @@ public:
                        std::uint32_t eager, std::span<std::uint32_t> top);
     void commit_slots(std::span<const std::uint32_t> keep);
     void read_slot_logits(std::uint32_t row, std::span<float> logits) const;
+    // Device rows of the last forward_slots in packed row order (hidden_pre / hidden_post with load_mtp; valid until the
+    // next forward or MTP call).
+    [[nodiscard]] HipRowsOut slot_rows() const;
+    // MTP on packed slots (load_mtp before configure_slots; a slot's MTP cache exists after its first reset_slot): the
+    // shared MtpChain of one lane runs on the cache select_mtp_slot names. MTP round (strix/spec/mtp_chain.hpp
+    // MtpRoundEngine): rows of several slots in ONE MTP pass, row r at slot / pos with input id host_id or *dev_id
+    // (device), hidden input `hidden`; top_out (device, optional) receives the row's draft id, hidden_out (optional) its
+    // hidden (post = after shared_head_norm, else the block output). Inputs are read before outputs are written.
+    // mtp_round_feed(): kMtpRoundFeed device ids; mtp_round_read(n, host) copies the first n (synchronizes).
+    void select_mtp_slot(std::uint32_t slot);
+    struct MtpSlotRow {
+        std::uint32_t slot = 0, pos = 0, host_id = 0;
+        const std::uint32_t* dev_id = nullptr;
+        const float* hidden = nullptr;
+        float* hidden_out = nullptr;
+        std::uint32_t* top_out = nullptr;
+    };
+    static constexpr std::uint32_t kMtpRoundFeed = 32 * 17;
+    void mtp_slot_rows(const MtpSlotRow* rows, std::uint32_t n, bool post);
+    [[nodiscard]] std::uint32_t* mtp_round_feed();
+    void mtp_round_read(std::uint32_t n, std::uint32_t* host);
 
     // MTP layer (blk.<layers>.* of a side GGUF: attn_norm, post_attention_norm, ffn_*, attn_q/k/v/output, q/k norms, nextn.enorm /
     // hnorm / eh_proj / shared_head_norm; bf16 or q8_0 matrices, F32 norms). The embedding and lm_head are the trunk's.

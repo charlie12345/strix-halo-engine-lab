@@ -2,6 +2,7 @@
 #include "storage.hpp"
 #include "attn_core/kv_publication_device.hpp"
 #include "gemma4/kernels/internal.hpp"
+#include "strix/attn/cache_rows.hpp"
 #include "strix/model_content_hash.hpp"
 #include "strix/env_flags.hpp"
 #include <algorithm>
@@ -233,6 +234,10 @@ KvView DeviceStream::kv_view(std::uint32_t layer, const KvTxn* transaction) cons
     }
     return v;
 }
+bool compact_checkpoint_enabled() {
+    static const bool on = envcfg::flag("STRIX_G4_KV_COMPACT_CHECKPOINT", false, EnvFlagMatch::exact);
+    return on;
+}
 std::unique_ptr<DeviceStream> DeviceStream::fork(std::uint32_t admitted) const {
     if (impl_->busy || impl_->poisoned || admitted < impl_->frontier)
         throw std::runtime_error("device stream cannot be forked");
@@ -248,11 +253,20 @@ std::unique_ptr<DeviceStream> DeviceStream::fork(std::uint32_t admitted) const {
             const auto& from = impl_->cache[l];
             auto& to = out->impl_->cache[l];
             if (!from.width) continue;
-            const auto slots = from.global ? impl_->frontier : std::uint64_t(from.slots);
-            const auto bytes = slots * from.width * sizeof(float);
-            copy(to.k.data(), from.k.data(), bytes);
-            copy(to.v.data(), from.v.data(), bytes);
-            copy(to.tags.data(), from.tags.data(), slots * sizeof(std::uint64_t));
+            namespace cr = strix::attn::cache_rows;
+            const cr::Rows layout{from.width, from.global ? 0U : from.slots};
+            const auto spans = compact_checkpoint_enabled()
+                ? cr::checkpoint_spans(layout, impl_->frontier, impl_->config.window)
+                : cr::slot_spans(layout, 0U, from.global ? impl_->frontier : from.slots);
+            for (unsigned i = 0; i < spans.count; ++i) {
+                const auto [slot, rows] = spans.span[i];
+                const auto offset = std::size_t(slot) * from.width;
+                const auto bytes = std::size_t(rows) * from.width * sizeof(float);
+                copy(to.k.as<float>() + offset, from.k.as<float>() + offset, bytes);
+                copy(to.v.as<float>() + offset, from.v.as<float>() + offset, bytes);
+                copy(to.tags.as<std::uint64_t>() + slot, from.tags.as<std::uint64_t>() + slot,
+                     std::size_t(rows) * sizeof(std::uint64_t));
+            }
         }
         fork_checked(hipStreamSynchronize(q));
     } catch (...) {

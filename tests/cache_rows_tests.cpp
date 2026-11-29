@@ -4,6 +4,8 @@
 #include "strix/attn/cache_rows.hpp"
 #include "strix/attn/group_indexer.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -142,6 +144,31 @@ std::uint16_t operand_bf16(float x) {
     return static_cast<std::uint16_t>((u + 0x7fffU + ((u >> 16U) & 1U)) >> 16U);
 }
 
+void checkpoint_ranges() {
+    constexpr unsigned capacity = 11U;
+    for (const unsigned ring : {0U, capacity}) {
+        for (const unsigned keep : {0U, 4U, capacity, 15U}) {
+            for (std::uint64_t frontier = 0; frontier <= 4U * capacity; ++frontier) {
+                const cr::Rows layout{3U, ring};
+                const auto spans = cr::checkpoint_spans(layout, frontier, keep);
+                std::array<bool, 4U * capacity> copied{}, expected{};
+                const auto history = std::min(ring, keep);
+                const auto first = ring != 0U && frontier > history ? frontier - history : 0U;
+                for (auto position = first; position < frontier; ++position)
+                    expected[cr::slot(layout, position)] = true;
+                for (unsigned i = 0; i < spans.count; ++i)
+                    for (auto slot = spans.span[i].slot; slot < spans.span[i].slot + spans.span[i].rows; ++slot) {
+                        CHECK(!copied[slot]);
+                        copied[slot] = true;
+                    }
+                CHECK(copied == expected);
+                if (ring && keep >= ring && frontier >= ring)
+                    CHECK(spans.count == 1U && spans.span[0].slot == 0U && spans.span[0].rows == ring);
+            }
+        }
+    }
+}
+
 void store_epilogue_image() {
     // (1) operand rounding == encode on every non-NaN input; a NaN input raises the flag on both paths
     bool same = true, nan_flags = true;
@@ -208,6 +235,7 @@ int main() {
     encoding();
     slots_and_rings();
     store_reference();
+    checkpoint_ranges();
     store_epilogue_image();
     if (failures != 0) {
         std::fprintf(stderr, "cache_rows: %d failures\n", failures);

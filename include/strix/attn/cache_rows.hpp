@@ -75,6 +75,16 @@ constexpr SlotSpans slot_spans(const Rows& r, std::uint64_t p0, std::uint64_t p1
     return out;
 }
 
+// Physical spans to snapshot at a quiescent frontier. Copy only the live
+// suffix, leaving uncommitted slots in their destination's initial state.
+// A full live ring can be copied from slot 0 in one transfer.
+constexpr SlotSpans checkpoint_spans(const Rows& r, std::uint64_t frontier, unsigned retained) {
+    if (r.ring == 0U) return slot_spans(r, 0U, frontier);
+    const auto live = retained < r.ring ? retained : r.ring;
+    if (frontier >= r.ring && live == r.ring) return slot_spans(r, 0U, r.ring);
+    return slot_spans(r, frontier < live ? 0U : frontier - live, frontier);
+}
+
 // RNE to bfloat16 of a finite float.
 STRIX_CR_HD inline std::uint16_t encode(float x) {
     const auto u = __builtin_bit_cast(std::uint32_t, x);

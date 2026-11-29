@@ -1565,6 +1565,8 @@ int main(int argc, char** argv) {
             // engine call, which both ranks make (rank 1 applies the commit record carried by that call's frame)
             replica.local_ops = true;
             replica.collective_reads = true;  // propose runs drafter forwards on both ranks
+            const bool gpu_direct = comm && comm->device_exchange();
+            if (gpu_direct) replica.on_keepalive = [&ops] { ops.quiesce_idle(); };
             std::printf("rank %u: cohort route (shared decoder) slots %u kmax %u chunk %u mtp %d\n", opt.rank, cc.slots,
                         cc.kmax, cc.prefill_chunk, cc.mtp ? 1 : 0);
             if (opt.rank != 0) {
@@ -1585,7 +1587,12 @@ int main(int argc, char** argv) {
             hooks.validate = [](const sv::GenerationJob& job) {
                 if (job.sampling.temperature > 0.0) throw std::invalid_argument("the GLM cohort route serves greedy requests");
             };
-            if (pair) hooks.idle = [&pair] { pair->keepalive(); };
+            if (pair) {
+                hooks.idle = [&pair, &ops, gpu_direct] {
+                    pair->keepalive();
+                    if (gpu_direct) ops.quiesce_idle();
+                };
+            }
             auto scheduling = gs::glm_cohort_scheduling(cc);
             // STRIX_GLM_SERVE_COHORT_TRACE=1: one stderr line per scheduler step (diagnostic; no schedule or bits change)
             scheduling.trace_steps = strix::envcfg::flag("STRIX_GLM_SERVE_COHORT_TRACE", false, strix::EnvFlagMatch::exact);

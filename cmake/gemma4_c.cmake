@@ -1,6 +1,8 @@
 # Host-only DFlash arithmetic reference and diagnostic probe.
 add_library(strix_gemma4_dflash STATIC
-    src/gemma4/dflash/host.cpp
+    src/spec/dflash/f32_host.cpp
+    src/gemma4/dflash/assets.cpp
+    src/gemma4/dflash/target_cycle.cpp
     src/gguf_reader.cpp)
 target_include_directories(strix_gemma4_dflash PUBLIC src include)
 target_compile_features(strix_gemma4_dflash PUBLIC cxx_std_20)

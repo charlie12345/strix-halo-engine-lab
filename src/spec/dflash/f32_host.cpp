@@ -1,170 +1,23 @@
-// Host-only DFlash loader/reference and target-owned greedy verification.
+// Host reference drafter.
 #include "strix/env_flags.hpp"
-#include "dflash.hpp"
+#include "gemma4/dflash/dflash.hpp"
+#include "spec/dflash/host_checks.hpp"
 #include "strix/spec/greedy_prefix.hpp"
 #include "gemma4/exl3/format.hpp"
-#include "strix/gguf_reader.hpp"
 #include "strix/attn/tagged_block_plan.hpp"
 
 #include <algorithm>
 #include <bit>
 #include <cmath>
-#include <cstdlib>
-#include <fstream>
 #include <limits>
-#include <set>
 #include <stdexcept>
 
 namespace strix::gemma4::dflash {
+using host_detail::require;
+using host_detail::finite;
 namespace {
 
 using AttentionPlan = attn::tagged_block::Plan<window, block, attention_chunk>;
-
-void require(bool condition, const std::string& message) {
-    if (!condition) throw std::runtime_error("dflash: " + message);
-}
-
-void finite(std::span<const float> values) {
-    for (float x : values) require(std::isfinite(x), "nonfinite tensor or execution value");
-}
-
-class Loader {
-public:
-    Loader(const std::filesystem::path& path, Shape shape) : input_(path, std::ios::binary) {
-        shape.validate();
-        gguf::Limits limits;
-        limits.max_retained_array_elements = 64;
-        info_ = gguf::read_file(path, limits);
-        require(static_cast<bool>(input_), "cannot open checkpoint");
-        weights_.shape = shape;
-    }
-
-    Weights load() {
-        const Shape& s = weights_.shape;
-        require(text("general.architecture") == "dflash", "unsupported architecture");
-        integer("dflash.block_count", s.layers);
-        integer("dflash.embedding_length", s.hidden);
-        integer("dflash.feed_forward_length", s.inter);
-        integer("dflash.attention.head_count", s.heads);
-        integer("dflash.attention.head_count_kv", s.kv_heads);
-        integer("dflash.attention.key_length", s.head_dim);
-        integer("dflash.attention.value_length", s.head_dim);
-        integer("dflash.block_size", block);
-        integer("dflash.attention.sliding_window", window);
-        require(number("dflash.rope.freq_base") == 1000000.0, "unsupported RoPE theta");
-        require(static_cast<float>(number("dflash.attention.layer_norm_rms_epsilon")) == 1e-6F,
-                "unsupported RMSNorm epsilon");
-        const auto* causal = info_.find_metadata("dflash.attention.causal");
-        require(causal && causal->boolean_value && !*causal->boolean_value, "block must be non-causal");
-        const auto* pattern = info_.find_metadata("dflash.attention.sliding_window_pattern");
-        require(pattern && pattern->unsigned_array.size() == s.layers, "missing sliding-window pattern");
-        for (auto v : pattern->unsigned_array) require(v == 1, "all draft layers must use sliding context");
-        const auto* taps = info_.find_metadata("dflash.target_layers");
-        require(taps && (taps->unsigned_array.size() == tap_count || taps->signed_array.size() == tap_count),
-                "missing target taps");
-        for (std::size_t i = 0; i < tap_count; ++i)
-            require(taps->signed_array.empty() ? taps->unsigned_array[i] == tap_layers[i] + 1 :
-                    taps->signed_array[i] == static_cast<std::int64_t>(tap_layers[i] + 1), "target tap mapping mismatch");
-        if (info_.find_metadata("dflash.mask_token_id")) integer("dflash.mask_token_id", mask_id);
-        if (info_.find_metadata("dflash.rope.dimension_count")) integer("dflash.rope.dimension_count", s.head_dim);
-        if (info_.find_metadata("dflash.rope.scaling.factor"))
-            require(number("dflash.rope.scaling.factor") == 1.0, "RoPE scaling is unsupported");
-        if (info_.find_metadata("dflash.attention.scale"))
-            require(static_cast<float>(number("dflash.attention.scale")) == attention_scale,
-                    "attention scale override is unsupported");
-        weights_.checkpoint_embedding_scale = static_cast<float>(number("dflash.embedding_scale"));
-        if (info_.find_metadata("dflash.logit_scale"))
-            weights_.logit_scale = static_cast<float>(number("dflash.logit_scale"));
-        if (info_.find_metadata("dflash.final_logit_softcapping"))
-            weights_.logit_cap = static_cast<float>(number("dflash.final_logit_softcapping"));
-        weights_.license = text("general.license", false);
-        weights_.license_name = text("general.license.name", false);
-        weights_.license_link = text("general.license.link", false);
-        weights_.fc = matrix("fc", s.hidden, static_cast<std::uint32_t>(s.tap_width()));
-        weights_.context_norm = norm("enc.output_norm", s.hidden);
-        weights_.final_norm = norm("output_norm", s.hidden);
-        weights_.layer.resize(s.layers);
-        for (std::uint32_t l = 0; l < s.layers; ++l) {
-            LayerWeights& w = weights_.layer[l];
-            const std::string p = "blk." + std::to_string(l) + ".";
-            w.q = matrix(p + "attn_q", static_cast<std::uint32_t>(s.q_width()), s.hidden);
-            w.k = matrix(p + "attn_k", static_cast<std::uint32_t>(s.kv_width()), s.hidden);
-            w.v = matrix(p + "attn_v", static_cast<std::uint32_t>(s.kv_width()), s.hidden);
-            w.o = matrix(p + "attn_output", s.hidden, static_cast<std::uint32_t>(s.q_width()));
-            w.gate = matrix(p + "ffn_gate", s.inter, s.hidden);
-            w.up = matrix(p + "ffn_up", s.inter, s.hidden);
-            w.down = matrix(p + "ffn_down", s.hidden, s.inter);
-            w.input_norm = norm(p + "attn_norm", s.hidden);
-            w.ffn_norm = norm(p + "ffn_norm", s.hidden);
-            w.q_norm = norm(p + "attn_q_norm", s.head_dim);
-            w.k_norm = norm(p + "attn_k_norm", s.head_dim);
-        }
-        require(used_.size() == info_.tensors.size(), "unexpected tensor (bias, head, embedding or unsupported layer)");
-        weights_.validate();
-        return std::move(weights_);
-    }
-
-private:
-    std::string text(const std::string& key, bool mandatory = true) const {
-        const auto* e = info_.find_metadata(key);
-        if (!mandatory && !e) return {};
-        require(e && e->string_value, "missing/string metadata " + key);
-        return *e->string_value;
-    }
-    double number(const std::string& key) const {
-        const auto* e = info_.find_metadata(key);
-        require(e != nullptr, "missing numeric metadata " + key);
-        if (e->floating_value) return *e->floating_value;
-        if (e->unsigned_value) return static_cast<double>(*e->unsigned_value);
-        if (e->signed_value) return static_cast<double>(*e->signed_value);
-        throw std::runtime_error("dflash: invalid numeric metadata " + key);
-    }
-    void integer(const std::string& key, std::uint32_t expected) const {
-        require(number(key) == expected, "metadata mismatch " + key);
-    }
-    const gguf::TensorInfo& tensor(const std::string& base, const std::vector<std::uint64_t>& shape) {
-        const std::string name = base + ".weight";
-        const auto it = std::find_if(info_.tensors.begin(), info_.tensors.end(),
-                                     [&](const auto& t) { return t.name == name; });
-        require(it != info_.tensors.end(), "missing tensor " + name);
-        require(it->dimensions == shape, "shape mismatch " + name);
-        used_.insert(name);
-        weights_.tensor_bytes += it->byte_size;
-        return *it;
-    }
-    std::vector<std::uint8_t> bytes(const gguf::TensorInfo& t) {
-        std::vector<std::uint8_t> data(static_cast<std::size_t>(t.byte_size));
-        input_.seekg(static_cast<std::streamoff>(t.absolute_offset));
-        input_.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(data.size()));
-        require(static_cast<bool>(input_), "truncated tensor " + t.name);
-        return data;
-    }
-    Bf16Matrix matrix(const std::string& name, std::uint32_t outputs, std::uint32_t width) {
-        const auto& t = tensor(name, {width, outputs});
-        require(t.ggml_type == 30, "matrix must be BF16 " + name);
-        const auto data = bytes(t);
-        Bf16Matrix m{outputs, width, std::vector<std::uint16_t>(std::size_t{outputs} * width)};
-        for (std::size_t i = 0; i < m.bits.size(); ++i)
-            m.bits[i] = static_cast<std::uint16_t>(data[2 * i] | (std::uint16_t{data[2 * i + 1]} << 8));
-        return m;
-    }
-    std::vector<float> norm(const std::string& name, std::uint32_t width) {
-        const auto& t = tensor(name, {width});
-        require(t.ggml_type == 0, "norm must retain FP32 storage " + name);
-        const auto data = bytes(t);
-        std::vector<float> out(width);
-        for (std::size_t i = 0; i < width; ++i) {
-            std::uint32_t bits = 0;
-            for (std::size_t b = 0; b < 4; ++b) bits |= std::uint32_t{data[4 * i + b]} << (8 * b);
-            out[i] = std::bit_cast<float>(bits);
-        }
-        return out;
-    }
-    std::ifstream input_;
-    gguf::FileInfo info_;
-    Weights weights_;
-    std::set<std::string> used_;
-};
 
 void check_matrix(const Bf16Matrix& m, std::size_t outputs, std::size_t width) {
     require(m.outputs == outputs && m.width == width && m.bits.size() == outputs * width,
@@ -210,47 +63,12 @@ void Weights::validate() const {
     require(std::isfinite(checkpoint_embedding_scale), "invalid embedding scale metadata");
 }
 
-DraftFile DraftFile::open(const std::filesystem::path& path) { return open_fixture(path, Shape{}); }
-DraftFile DraftFile::open_fixture(const std::filesystem::path& path, const Shape& shape) {
-    DraftFile file;
-    file.weights_ = Loader(path, shape).load();
-    return file;
-}
-
 void RopeView::validate() const {
     require(positions > 0 && positions <= position_limit && head_dim > 0 && head_dim % 2 == 0 &&
             cosine.size() == std::size_t{positions} * (head_dim / 2) && sine.size() == cosine.size(),
             "invalid RoPE table dimensions");
     finite(cosine);
     finite(sine);
-}
-
-RopeFile RopeFile::open(const std::filesystem::path& path) {
-    std::ifstream in(path, std::ios::binary);
-    char magic[4]{};
-    in.read(magic, 4);
-    require(std::string(magic, 4) == "G4DR", "invalid draft RoPE table magic");
-    auto word = [&]() {
-        std::uint32_t v = 0;
-        for (unsigned i = 0; i < 4; ++i) {
-            const int c = in.get();
-            require(c != std::char_traits<char>::eof(), "truncated draft RoPE table");
-            v |= static_cast<std::uint32_t>(c) << (8 * i);
-        }
-        return v;
-    };
-    require(word() == 1, "unsupported draft RoPE table version");
-    RopeFile file;
-    file.positions = word(); file.head_dim = word();
-    require(file.positions > 0 && file.positions <= position_limit && file.head_dim > 0 &&
-            file.head_dim <= 128 && file.head_dim % 2 == 0, "unsupported draft RoPE table dimensions");
-    file.cosine.resize(std::size_t{file.positions} * (file.head_dim / 2));
-    file.sine.resize(file.cosine.size());
-    for (float& x : file.cosine) x = std::bit_cast<float>(word());
-    for (float& x : file.sine) x = std::bit_cast<float>(word());
-    require(in.get() == std::char_traits<char>::eof(), "trailing draft RoPE table bytes");
-    file.view().validate();
-    return file;
 }
 
 bool context_visible(std::uint64_t query, std::uint64_t anchor, std::uint64_t key) {
@@ -302,10 +120,6 @@ std::uint32_t admit_window(std::uint32_t requested, std::uint64_t position, std:
     return static_cast<std::uint32_t>(std::min<std::size_t>(requested, budget - 1));
 }
 
-bool enabled_from_environment() {
-    const char* value = strix::envcfg::lookup_unrecorded("STRIX_G4_DFLASH");
-    return !value || std::string(value) != "0";
-}
 
 namespace {
 
@@ -577,40 +391,6 @@ std::array<std::uint32_t, max_drafts> proposals_from_hidden(const Weights& w,
             if (gemma4::better(logit, token, best[d], result[d])) { best[d] = logit; result[d] = token; }
         }
     }
-    return result;
-}
-
-CycleResult run_cycle(Target& target, KvTxn& transaction, std::uint32_t anchor, std::uint32_t k,
-    const DraftCallback& draft, std::size_t budget, std::span<const std::uint32_t> eos, Acceptance* stats,
-    std::uint64_t stream, std::uint64_t generation) {
-    CycleResult result;
-    result.next_anchor = anchor;
-    if (budget == 0) return result;
-    const std::uint64_t position = transaction.frontier();
-    k = admit_window(k, position, budget, enabled_from_environment(), false);
-    std::array<std::uint32_t, max_drafts> tokens{};
-    if (k > 0) { require(static_cast<bool>(draft), "missing draft callback"); tokens = draft(); }
-    std::vector<RowPlan> plan(k + 1);
-    for (std::uint32_t r = 0; r <= k; ++r)
-        plan[r] = RowPlan{stream, generation, position + r, r == 0 ? anchor : tokens[r - 1], &transaction, r, true};
-    const ForwardResult forward = target.forward_rows(plan);
-    require(forward.rows == plan.size() && forward.vocab > 0 &&
-            forward.logits.size() == forward.rows * forward.vocab &&
-            forward.taps.size() == forward.rows * forward.tap_width, "invalid target forward result");
-    finite(forward.logits); finite(forward.taps);
-    std::vector<std::uint32_t> greedy(plan.size());
-    for (std::size_t r = 0; r < plan.size(); ++r) {
-        float best = -std::numeric_limits<float>::infinity();
-        for (std::uint32_t id = 0; id < forward.vocab; ++id) {
-            const float x = forward.logits[r * forward.vocab + id];
-            if (gemma4::better(x, id, best, greedy[r])) { best = x; greedy[r] = id; }
-        }
-    }
-    result.verdict = verify_greedy(std::span<const std::uint32_t>(tokens).first(k), greedy, budget, eos, stats);
-    result.committed_taps.assign(forward.taps.begin(), forward.taps.begin() + static_cast<std::ptrdiff_t>(std::size_t{result.verdict.processed} * forward.tap_width));
-    for (std::uint32_t r = 0; r < result.verdict.processed; ++r) result.committed_positions.push_back(position + r);
-    result.next_anchor = result.verdict.emitted.back();
-    transaction.commit(result.verdict.processed);
     return result;
 }
 

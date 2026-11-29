@@ -454,15 +454,16 @@ private:
                 const std::size_t head = cur_.nheads * sizeof(Unit);
                 const std::size_t total = head + cur_.payload.size();
                 std::array<iovec, 2> iov{};
-                int count = 0;
+                int count = 1;
                 if (cur_.done < head) {
                     iov[0] = iovec{reinterpret_cast<std::byte*>(cur_.heads.data()) + cur_.done, head - cur_.done};
-                    count = 1;
-                    if (!cur_.payload.empty()) iov[count++] = iovec{const_cast<std::byte*>(cur_.payload.data()), cur_.payload.size()};
+                    if (!cur_.payload.empty()) {
+                        iov[1] = iovec{const_cast<std::byte*>(cur_.payload.data()), cur_.payload.size()};
+                        count = 2;
+                    }
                 } else {
                     const auto off = cur_.done - head;
                     iov[0] = iovec{const_cast<std::byte*>(cur_.payload.data() + off), cur_.payload.size() - off};
-                    count = 1;
                 }
                 const auto n = ::writev(fd_, iov.data(), count);
                 if (n < 0) {

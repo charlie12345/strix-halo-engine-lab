@@ -4,6 +4,7 @@
 #include "strix/spec/greedy_prefix.hpp"
 #include "gemma4/exl3/format.hpp"
 #include "strix/gguf_reader.hpp"
+#include "strix/attn/tagged_block_plan.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -16,6 +17,8 @@
 
 namespace strix::gemma4::dflash {
 namespace {
+
+using AttentionPlan = attn::tagged_block::Plan<window, block, attention_chunk>;
 
 void require(bool condition, const std::string& message) {
     if (!condition) throw std::runtime_error("dflash: " + message);
@@ -251,16 +254,14 @@ RopeFile RopeFile::open(const std::filesystem::path& path) {
 }
 
 bool context_visible(std::uint64_t query, std::uint64_t anchor, std::uint64_t key) {
-    return key < anchor && (query < window || key > query - window);
+    return key < anchor && key >= AttentionPlan::first(query, 0U);
 }
 
 std::vector<std::uint64_t> visible_positions(std::uint64_t anchor, std::uint32_t row) {
     require(row < block && anchor <= position_limit - block, "invalid full draft block position");
-    const std::uint64_t q = anchor + row;
-    const std::uint64_t first = q >= window ? q - window + 1 : 0;
+    const auto first = AttentionPlan::first(anchor, row);
     std::vector<std::uint64_t> result;
-    for (std::uint64_t p = first; p < anchor; ++p) result.push_back(p);
-    for (std::uint64_t p = anchor; p < anchor + block; ++p) result.push_back(p);
+    for (std::uint64_t p = first; p < anchor + block; ++p) result.push_back(p);
     return result;
 }
 

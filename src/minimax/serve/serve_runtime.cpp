@@ -38,7 +38,7 @@ void on_signal(int) { g_stop.store(true); }
 using Borrowed = strix::xport::BorrowedTransport<
     strix::xport::BorrowedAbort::forward, strix::xport::BorrowedState::base_default>;
 
-// The shared multi-request decoder route (default; STRIX_MM_SERVE_COHORT=0 on a rank keeps the private lead; minimax_cohort.hpp): the
+// The shared multi-request decoder route (default with two or more slots; STRIX_MM_SERVE_COHORT=0 on a rank keeps the private lead; minimax_cohort.hpp): the
 // engine calls it binds. Prefill is the private lead's whole-prompt call sequence (a task opened, with the drafter's
 // prefill taps when the lane holds a context, then resumed to completion); decode the runner's step with the drafter
 // context appends; draft the runner's DSpark block (both ranks); sampling the runner's pair slice exchange. Task ids and
@@ -114,8 +114,9 @@ inline bool cohort_prefix_requested() {
     const char* v = strix::envcfg::text("STRIX_MM_SERVE_PREFIX");
     return v == nullptr || std::string_view(v) != "0";
 }
-inline bool cohort_route_requested() {
-    return strix::envcfg::flag("STRIX_MM_SERVE_COHORT", true, strix::EnvFlagMatch::exact);
+inline bool cohort_route_requested(std::uint32_t slots) {
+    // default by slots (cohort::default_route: one slot keeps the private lead's lane speculator)
+    return strix::envcfg::flag("STRIX_MM_SERVE_COHORT", cohort::default_route(slots), strix::EnvFlagMatch::exact);
 }
 
 
@@ -284,7 +285,7 @@ public:
         bool prefix_agreed = false;
         // The cohort route retains prefixes by default (its slots' prefill rows, restored at the reuse alignment: ids equal
         // the cold prefill); STRIX_MM_SERVE_PREFIX=0 turns that off. The private lead keeps its opt-in.
-        const bool cohort_prefix = cohort_route_requested() && cohort_prefix_requested();
+        const bool cohort_prefix = cohort_route_requested(eng.slots()) && cohort_prefix_requested();
         const bool prefix_requested = session_config.reason != "baseline" && (lead::prefix_cache_requested() || cohort_prefix);
         bool conversation_agreed = false;
         const bool conversation_requested = prefix_requested && lead::conversation_cache_requested();
@@ -292,7 +293,7 @@ public:
         const bool session_vote = ms::session_hello(eng, session_config.reason != "baseline" &&
             (session_config.enabled || session_explicit), prefix_requested, &prefix_agreed, eng.prefill_reuse_rows(),
             conversation_requested, &conversation_agreed, sv::pair_sampling_replays_seeds() ? &shared.sampling : nullptr,
-            cohort_route_requested(), &cohort_agreed);
+            cohort_route_requested(eng.slots()), &cohort_agreed);
         // Every condition below is agreed by both ranks (hello votes, negotiated transport), so both take one route.
         if (cohort_agreed) {
             const char* refused = nullptr;  // the session command line runs on the shared route too (cohort_session_cli)

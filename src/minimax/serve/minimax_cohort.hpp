@@ -1,5 +1,5 @@
 #pragma once
-// MiniMax served decode on the shared multi-request decoder (default route; STRIX_MM_SERVE_COHORT=0 on a rank keeps the private lead).
+// MiniMax served decode on the shared multi-request decoder (default route with two or more slots, default_route; STRIX_MM_SERVE_COHORT=0 / =1 on a rank forces the private lead / this route).
 //
 // Adapter only: the scheduling is serve::CohortDecoder, the slot contract serve::FixedKvCohort and the pair
 // replication serve::ReplicatedCohort (rank 0 schedules, rank 1 makes the same backend calls in the same order). This
@@ -526,6 +526,14 @@ std::unique_ptr<Backend<Native>> make_backend(Native& native, std::uint32_t lane
 // Draft windows while at most two lanes are live (same-turn pair arms, one binary, lookup on vs off): one lane decoded
 // 95 tokens in 3.43 vs 4.13 s, two lanes 29.7 vs 29.2 tok/s, four lanes 37.7 vs 39.2 tok/s (a window step costs about
 // two plain steps there); eight lanes leave no spare rows. The private lead opened no window at four lanes either.
+// The route's default by the server's slots (STRIX_MM_SERVE_COHORT unset; =1 / =0 force it on / off). One slot keeps
+// the private lead: its lone lane runs the shared lane speculator (DSpark 7-row block and prompt lookup under one
+// spec::ArmSelector, minimax_speculation.hpp), while this route's single lane only gets the round's context drafts
+// (the adapter binds no lane_chain_drafter yet). Same node and command (cluster1, served B=1 greedy, 128 tokens):
+// this route 27.75 tok/s with 2..4-row lookup windows and 158 of 334 traced steps carrying no draft row; the private
+// lead 30.3 tok/s with 7-row DSpark blocks (48 cycles, 79 of 131 drafts kept). Two or more slots take this route.
+[[nodiscard]] constexpr bool default_route(std::uint32_t slots) noexcept { return slots >= 2U; }
+
 [[nodiscard]] inline strix::serve::CohortConfig config(std::uint64_t capacity, bool windows = true) {
     strix::serve::CohortConfig c;
     c.prompt_slice = context_positions(capacity);

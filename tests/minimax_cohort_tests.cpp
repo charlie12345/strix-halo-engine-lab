@@ -826,9 +826,19 @@ void decoder_contract() {
           "decoder: a group sets every member's frontier; its score rows are the members in order");
 }
 
+// The route's default by slots (record route of served B=1 decode: the private lead's lane speculator, DSpark block
+// + lookup). A one-slot server must not take the cohort route unless STRIX_MM_SERVE_COHORT=1 asks for it.
+void default_route_by_slots() {
+    static_assert(!mc::default_route(0U) && !mc::default_route(1U), "one slot keeps the private lead");
+    static_assert(mc::default_route(2U) && mc::default_route(8U), "two or more slots take the cohort route");
+    check(!mc::default_route(1U), "default route: one slot -> private lead");
+    check(mc::default_route(4U), "default route: four slots -> cohort");
+}
+
 }  // namespace
 
 int main() {
+    default_route_by_slots();
     decoder_contract();
     pair_grouped();
     pair_prefix_reuse();

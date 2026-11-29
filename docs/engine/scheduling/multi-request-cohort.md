@@ -18,9 +18,11 @@ pair or replica binding still admits rank resources and session features under i
 execution contract. [Cohort decoder](../../../include/strix/serve/cohort_decode.hpp) ·
 [Session KV and precision](../../architecture/07-state-kv-and-recurrence.md#shared-kv-and-tier-policy).
 
-GLM and MiniMax can opt in to the shared cohort on both ranks with
-`STRIX_GLM_SERVE_COHORT=1` and `STRIX_MM_SERVE_COHORT=1`, respectively. Their
-default serving routes retain their own admission policy. The GLM option is for text
+GLM can opt in to the shared cohort on both ranks with `STRIX_GLM_SERVE_COHORT=1`;
+its default serving route retains its own admission policy. MiniMax serves on the
+shared cohort by default when the server has two or more slots; a one-slot server
+keeps the private lead, whose lone lane runs the DSpark block and prompt lookup
+under the shared arm selector (`STRIX_MM_SERVE_COHORT=1` / `=0` forces either route). The GLM option is for text
 serving. ERNIE's incoming shared serving binding uses one resident lane.
 
 ### Selecting speculation by live concurrency

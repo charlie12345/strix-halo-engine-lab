@@ -185,22 +185,8 @@ std::uint32_t ob_split(std::uint32_t hidden) {
 // STRIX_DS41_LATE_HC_LAYERS=all (default since P17.5) | none | <comma-separated layers>: see late_mix in the forward.
 bool late_hc_layer(std::uint32_t layer) {
     static const std::vector<bool> on = [] {
-        std::vector<bool> r(1024, false);
-        const char* v = std::getenv("STRIX_DS41_LATE_HC_LAYERS");
-        if (!v || !*v) return std::vector<bool>(1024, true);
-        const std::string s(v);
-        if (s == "all") return std::vector<bool>(1024, true);
-        if (s == "none" || s == "off") return r;
-        std::size_t i = 0;
-        while (i < s.size()) {
-            const std::size_t j = s.find(',', i);
-            const auto l = std::stoul(s.substr(i, j == std::string::npos ? std::string::npos : j - i));
-            if (l >= r.size()) throw std::invalid_argument("STRIX_DS41_LATE_HC_LAYERS: layer out of range");
-            r[l] = true;
-            if (j == std::string::npos) break;
-            i = j + 1U;
-        }
-        return r;
+        constexpr const char* key = "STRIX_DS41_LATE_HC_LAYERS";
+        return strix::ds41::exact_layer_switch(key, std::getenv(key));
     }();
     return layer < on.size() && on[layer];
 }
@@ -1225,7 +1211,7 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
         // Production defaults: BATCH_PREFETCH 24 MB with PREFETCH_SIDE on (=0 turns each off; SIDE=0 is the slower main-stream form)
         {
             const char* pf = std::getenv("STRIX_DS41_BATCH_PREFETCH");
-            m.prefetch_bytes = (pf && *pf ? std::strtoull(pf, nullptr, 10) : 24U) << 20U;
+            m.prefetch_bytes = strix::ds41::prefetch_bytes(pf, strix::ds41::PrefetchPath::batch);
         }
         if (const char* side = std::getenv("STRIX_DS41_PREFETCH_SIDE"); m.prefetch_bytes && !(side && *side == '0')) {
             int least = 0, greatest = 0;
@@ -1279,7 +1265,7 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
         throw std::logic_error("deepseek41 batch forward: footprint() disagrees with the allocations");
     m.control = Dev<std::uint8_t>(2U * control_bytes);
     if (m.distributed()) {
-        const bool requested = strix::envcfg::flag("STRIX_DS41_ENGRAM_FROM_LEAD", true);
+        const bool requested = strix::ds41::engram_from_lead_default();
         // Use the maximum admitted step, independent of projection TP admission.
         // No new workspace: if either scratch/transport is too small, both read locally.
         m.engram_from_lead = options.communicator->agree_exchange(
@@ -2105,7 +2091,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
     // in one launch per kernel (enqueue_*_segments), each segment's blocks unchanged, same bits. The segment views below
     // hold one view per request of the configured step limit (8, or 16 with STRIX_DS41_BATCH_ROWS16=1); the device side
     // flushes a launch every attn::hip::kMaxSegments views, so 16 requests are two launches per kernel instead of 16.
-    static const bool batch_segments = strix::envcfg::flag("STRIX_DS41_BATCH_SEGMENTS", true);
+    static const bool batch_segments = strix::ds41::batch_segments_default();
     // sub_low/sub_high (both or neither): the sublayer input is the canonical rank sum (sub + sub_low) + sub_high, read in
     // place by the expansion (HcSiteView::sub_low); the three buffers stay unwritten until the expansion is enqueued.
     struct PendingPost {
@@ -2370,7 +2356,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                 // STRIX_DS41_ENGRAM_READY (default on, =0 off): the halves through the ready views, in chunks of token rows that
                 // fit one view. Each chunk's product runs while the chunk before it is on the wire; no device copies or events.
                 // Same per-row products, plain copies: the same bits.
-                static const bool engram_views = strix::envcfg::flag("STRIX_DS41_ENGRAM_READY", true);
+                static const bool engram_views = strix::ds41::engram_ready_default();
                 const std::uint32_t chunk = engram_views ? wire.staged_ready_chunk_rows(R, std::size_t{half} * 4U) : 0U;
                 bool exchanged = false;
                 if (chunk != 0U) {

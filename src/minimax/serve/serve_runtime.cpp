@@ -1,3 +1,4 @@
+#include "minimax/engine/mm_defaults.hpp"
 #include "strix/route_receipt.hpp"
 #include "serve_runtime.hpp"
 #include <stdexcept>
@@ -212,9 +213,9 @@ public:
         if (deployment_plan) group.plan ^= std::stoull(deployment_plan->hash(),nullptr,16);
         const std::size_t max_bytes = std::max<std::size_t>(std::size_t{opt.max_rows} * 6144, 256 * 782 * 128) * sizeof(float);
         // exchange module for the decode steps (default on, STRIX_MM_XFER=off disables)
-        const char* xfer_env = std::getenv("STRIX_MM_XFER");
-
-        if (xfer_env == nullptr || std::string(xfer_env) != "off") {
+        namespace md = strix::minimax::defaults;
+        const auto xfer_mode = md::decode_exchange([](const char* key) { return std::getenv(key); });
+        if (xfer_mode != md::DecodeExchange::off) {
             strix::minimax::xfer::Options xo;
             xo.rank = opt.rank;
             xo.capacity = strix::minimax::xfer::MmSchedule::row_bytes(8);
@@ -238,7 +239,7 @@ public:
         }, draft_overlap);
         engine_owner = std::make_unique<mm::Engine>(opt, comm);
         auto& eng = *engine_owner;
-        if (exchanger) eng.set_exchanger(exchanger.get(), true);
+        if (exchanger) eng.set_exchanger(exchanger.get(), xfer_mode == md::DecodeExchange::active);
         const auto lr = eng.load();
         phases.mark("weights");
         const std::uint32_t dspark_config = 0x4d4d0400U | (static_cast<std::uint32_t>(dspark_prior) << 7) | (static_cast<std::uint32_t>(dspark_mode) << 5) |

@@ -210,22 +210,8 @@ std::uint32_t ob_split(std::uint32_t hidden) {
 // STRIX_DS41_LATE_HC_LAYERS=all (default since P17.5) | none | <comma-separated layers>: see late_mix in the forward.
 bool late_hc_layer(std::uint32_t layer) {
     static const std::vector<bool> on = [] {
-        std::vector<bool> r(1024, false);
-        const char* v = std::getenv("STRIX_DS41_LATE_HC_LAYERS");
-        if (!v || !*v) return std::vector<bool>(1024, true);
-        const std::string s(v);
-        if (s == "all") return std::vector<bool>(1024, true);
-        if (s == "none" || s == "off") return r;
-        std::size_t i = 0;
-        while (i < s.size()) {
-            const std::size_t j = s.find(',', i);
-            const auto l = std::stoul(s.substr(i, j == std::string::npos ? std::string::npos : j - i));
-            if (l >= r.size()) throw std::invalid_argument("STRIX_DS41_LATE_HC_LAYERS: layer out of range");
-            r[l] = true;
-            if (j == std::string::npos) break;
-            i = j + 1U;
-        }
-        return r;
+        constexpr const char* key = "STRIX_DS41_LATE_HC_LAYERS";
+        return strix::ds41::exact_layer_switch(key, std::getenv(key));
     }();
     return layer < on.size() && on[layer];
 }
@@ -557,7 +543,7 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
     check(hipStreamCreateWithFlags(&m.stream, hipStreamNonBlocking), "stream");
     if (options.world == 2U) {  // default 2 MB per row (=0 off)
         const char* pf = std::getenv("STRIX_DS41_DECODE_PREFETCH");
-        m.prefetch_bytes = (pf && *pf ? std::strtoull(pf, nullptr, 10) : 2U) << 20U;
+        m.prefetch_bytes = strix::ds41::prefetch_bytes(pf, strix::ds41::PrefetchPath::decode);
         if (m.prefetch_bytes) {
             int least = 0, greatest = 0;
             check(hipDeviceGetStreamPriorityRange(&least, &greatest), "stream priorities");

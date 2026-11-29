@@ -277,7 +277,7 @@ raw-getenv src/device_profile.cpp 1
 raw-getenv src/dist_communicator.cpp 25
 raw-getenv src/dist_latency_trace.hpp 1
 raw-getenv src/ds41_dspark_driver.cpp 2
-raw-getenv src/ds41_engram.cpp 2
+raw-getenv src/ds41_engram.cpp 1
 raw-getenv src/ds41_prefill_adapter.inc 1
 raw-getenv src/ds41_prepared_load.cpp 1
 raw-getenv src/ds41_trellis.cpp 5
@@ -333,7 +333,7 @@ raw-getenv src/h3/te/te_gpu.hip 2
 raw-getenv src/hip_deepseek41_batch_dspark.hip 6
 raw-getenv src/hip_deepseek41_batch_forward.hip 17
 raw-getenv src/hip_deepseek41_device_forward.hip 10
-raw-getenv src/hip_deepseek41_prefill.hip 30
+raw-getenv src/hip_deepseek41_prefill.hip 25
 raw-getenv src/hip_dense_f16_tiled.hpp 4
 raw-getenv src/hip_ds41_attention.hip 4
 raw-getenv src/hip_ds41_dense_fp16.hip 6
@@ -341,13 +341,13 @@ raw-getenv src/hip_ds41_dspark.hip 4
 raw-getenv src/hip_ds41_f8_rows_fast.hip 1
 raw-getenv src/hip_ds41_formats.hip 3
 raw-getenv src/hip_ds41_layer.hip 14
-raw-getenv src/hip_ds41_prefill.hip 16
+raw-getenv src/hip_ds41_prefill.hip 15
 raw-getenv src/hip_ds41_prepared_load.hpp 2
 raw-getenv src/hip_ds41_rn_table.hip 2
 raw-getenv src/hip_ds41_rn_wide.hip 1
 raw-getenv src/hip_ds41_staged_ready.hpp 2
 raw-getenv src/hip_ds41_step_trace.hpp 2
-raw-getenv src/hip_ds41_trellis.hip 5
+raw-getenv src/hip_ds41_trellis.hip 4
 raw-getenv src/hip_ds41_trellis_group.hip 2
 raw-getenv src/hip_gdn_fp16_chunk.inc 1
 raw-getenv src/hip_gdn_launcher.hip 16

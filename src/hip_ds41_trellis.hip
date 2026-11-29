@@ -89,7 +89,7 @@ bool trellis_dense_row_slices_enabled() noexcept {
 }
 bool trellis_qakv_pair_enabled() noexcept {
     // default on (=0 off): the pair has the bits of the individual q_a / kv submissions
-    static strix::lever_cache<bool> on{[] { const auto* e = std::getenv("STRIX_DS41_TRELLIS_QAKV_PAIR"); return !(e && e[0] == '0'); }};
+    static strix::lever_cache<bool> on{strix::ds41::trellis_qakv_pair_default};
     return on.get();
 }
 bool trellis_row_views_enabled() noexcept {

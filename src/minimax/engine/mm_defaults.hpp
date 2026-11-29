@@ -60,6 +60,11 @@ struct Resolved {
 
 using Lookup = profile::Lookup;
 
+// The decode exchange can be absent, loaded for later use, or active at startup.
+enum class DecodeExchange { off, loaded, active };
+DecodeExchange decode_exchange(const Lookup& env);
+std::string_view decode_exchange_name(DecodeExchange mode);
+
 bool baseline(const Lookup& env);                 // STRIX_MM_BASELINE set and not 0
 std::vector<Resolved> resolve(const Lookup& env);  // pure: same order as items()
 

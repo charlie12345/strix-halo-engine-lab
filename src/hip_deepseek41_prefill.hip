@@ -1,3 +1,4 @@
+#include "strix/ds41_exact_flags.hpp"
 #include <cassert>
 #include "strix/ds41_dense_geometry.hpp"
 #include "strix/env_flags.hpp"
@@ -306,8 +307,7 @@ __global__ void final_entries_kernel(FinalEntries f) {
 }
 // STRIX_DS41_PREFILL_O_A8_FUSED (read per call; default on, =0 off): the attention combine writes o's A8 operands
 bool prefill_o_a8_fused() {
-    const char* v = std::getenv("STRIX_DS41_PREFILL_O_A8_FUSED");
-    return !(v && v[0] == '0');
+    return strix::ds41::prefill_o_a8_fused_default();
 }
 // STRIX_DS41_PREFILL_O_LOW_A8_FUSED (read per call; default on, =0 off): o_a's dense calls write o_low's A8 operands for
 // o_b (quantize_a8's bits) when their form owns whole 32-output groups; else the separate quantize_a8 as before
@@ -361,28 +361,13 @@ bool prefill_hc_fuse() {
 // next site's collapsed rows (the collapse uses the expansion's own pre), so the site's RMSNorm reads x instead of the
 // 4-copy stream; same bits
 bool prefill_hc_collapse() {
-    const char* v = std::getenv("STRIX_DS41_PREFILL_HC_COLLAPSE");
-    return !(v && v[0] == '0');
+    return strix::ds41::prefill_hc_collapse_default();
 }
 // STRIX_DS41_PREFILL_FINAL_KV=all (default since P17.5: 8K prefill +1.8 %, bitwise) | none | <comma-separated layers>
 bool prefill_final_kv(std::uint32_t layer) {
     static strix::lever_cache<std::vector<bool>> on_cache{[] {
-        std::vector<bool> r(1024, false);
-        const char* v = std::getenv("STRIX_DS41_PREFILL_FINAL_KV");
-        if (!v || !*v) return std::vector<bool>(1024, true);
-        const std::string s(v);
-        if (s == "all") return std::vector<bool>(1024, true);
-        if (s == "none" || s == "off") return r;
-        std::size_t i = 0;
-        while (i < s.size()) {
-            const std::size_t j = s.find(',', i);
-            const auto l = std::stoul(s.substr(i, j == std::string::npos ? std::string::npos : j - i));
-            if (l >= r.size()) throw std::invalid_argument("STRIX_DS41_PREFILL_FINAL_KV: layer out of range");
-            r[l] = true;
-            if (j == std::string::npos) break;
-            i = j + 1U;
-        }
-        return r;
+        constexpr const char* key = "STRIX_DS41_PREFILL_FINAL_KV";
+        return strix::ds41::exact_layer_switch(key, std::getenv(key));
     }};
     const std::vector<bool> on = on_cache.get();
     return layer < on.size() && on[layer];
@@ -1913,7 +1898,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
     result.decoder_replay_oracle = bounded_oracle;
     bool defer = false;
     {
-        static strix::lever_cache<bool> defer_on_cache{[] { const char* v = std::getenv("STRIX_DS41_DEFER_DECODER"); return !(v && std::strcmp(v, "0") == 0); }};
+        static strix::lever_cache<bool> defer_on_cache{strix::ds41::defer_decoder_default};
         const bool defer_on = defer_on_cache.get();
         if (deferral_rows != 0U && defer_on && m.options.cone && m.options.layers == c.num_hidden_layers && m.options.layers > first_decoder &&
             m.snap_points.empty() && (P0 + T) % W == 0U && grp == nullptr) {
@@ -2435,8 +2420,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
             engram_data = m.engram_pinned;
             if (!requests.empty())
             {
-                const char* split_env = std::getenv("STRIX_DS41_ENGRAM_SPLIT_READ");
-                engram_split_read = !(split_env && std::strcmp(split_env, "0") == 0);
+                engram_split_read = strix::ds41::engram_split_read_default();
                 engram_layer_blocks = structure_enabled("STRIX_DS41_ENGRAM_DEVICE_READY");
                 // OFF retains the qualified first/rest read order. ON generalises
                 // the same shared read-ahead loop to independently ready layers.
@@ -4501,7 +4485,7 @@ std::vector<PrefillResult> DevicePrefill::run_group(std::span<const PrefillSegme
 }
 
 void DevicePrefill::set_engram_lookahead(std::span<const std::uint32_t> next) {
-    static strix::lever_cache<bool> on_cache{[] { const char* v = std::getenv("STRIX_DS41_ENGRAM_LOOKAHEAD"); return !(v && std::strcmp(v, "0") == 0); }};
+    static strix::lever_cache<bool> on_cache{strix::ds41::engram_lookahead_default};
     const bool on = on_cache.get();
     impl_->engram_next.assign(next.begin(), next.end());
     if (!on) impl_->engram_next.clear();

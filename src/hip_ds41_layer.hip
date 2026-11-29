@@ -2749,7 +2749,7 @@ void enqueue_engram_f16_rows(const F16RowsView& v, void* stream) {
 
 void enqueue_f16_rows_pair(const F16RowsView& a, const F16RowsView& b, void* stream) {
     // STRIX_DS41_F16_PAIR (on by default since P16, =0 off): one launch when both views take the lanes kernels (hip_ds41_f16_rows.hip)
-    static strix::lever_cache<bool> pair_cache{[] { return strix::envcfg::flag("STRIX_DS41_F16_PAIR", true); }};
+    static strix::lever_cache<bool> pair_cache{[] { return strix::ds41::f16_pair_default(); }};
     static strix::lever_cache<bool> lanes_cache{[] { return strix::envcfg::flag("STRIX_DS41_F16_LANES", true); }};
     if (pair_cache.get() && lanes_cache.get() && a.rows <= max_rows && f16_rows_pair_supported(a, b)) {
         enqueue_f16_rows_lanes_pair(a, b, stream);

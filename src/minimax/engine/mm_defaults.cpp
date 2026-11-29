@@ -81,6 +81,22 @@ std::size_t pf_async_min_rows(const char* value) {
     return rows;
 }
 
+DecodeExchange decode_exchange(const Lookup& env) {
+    const char* value = env("STRIX_MM_XFER");
+    if (!value || std::string_view(value) == "on") return DecodeExchange::active;
+    if (std::string_view(value) == "off") return DecodeExchange::off;
+    return DecodeExchange::loaded;
+}
+
+std::string_view decode_exchange_name(DecodeExchange mode) {
+    switch (mode) {
+    case DecodeExchange::off: return "off";
+    case DecodeExchange::loaded: return "load";
+    case DecodeExchange::active: return "on";
+    }
+    return {};
+}
+
 bool baseline(const Lookup& env) {
     const char* v = env(kBaselineEnv);
     return v != nullptr && *v != '\0' && std::strcmp(v, "0") != 0;
@@ -668,6 +684,7 @@ void apply_host_defaults(const std::string& app) {
 std::string effective_config(const Cli& cli, const Lookup& env) {
     std::ostringstream o;
     o << "app=" << cli.app << "\n"
+      << "decode_exchange=" << decode_exchange_name(decode_exchange(env)) << "\n"
       << "transport=" << cli.transport << "\n"
       << "transport_capabilities=" << transport_capabilities(cli.transport, env) << "\n"
       << "slots=" << cli.slots << "\n"

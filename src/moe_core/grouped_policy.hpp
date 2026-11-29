@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cerrno>
+#include <cstdlib>
 #include <stdexcept>
 #include <string_view>
 
@@ -12,6 +14,18 @@
 #endif
 
 namespace strix::moe_core {
+
+// STRIX_PF_P1 bit 0 selects the packed decode form. An empty mask uses
+// the qualified packed schedule.
+inline bool packed_decode_enabled(const char* value) {
+    if (!value || !*value) return true;
+    char* end = nullptr;
+    errno = 0;
+    const unsigned long mask = std::strtoul(value, &end, 0);
+    if (value[0] < '0' || value[0] > '9' || end == value || *end != '\0' || errno == ERANGE)
+        throw std::invalid_argument("STRIX_PF_P1 must be an unsigned bitmask");
+    return (mask & 1UL) != 0;
+}
 
 template <class Types> struct GroupedF16Fragments;
 

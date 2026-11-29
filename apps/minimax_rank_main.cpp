@@ -2143,8 +2143,9 @@ int main(int argc, char** argv) {
         group.plan = 0x4d4d4531ULL;  // "MME1"
         const std::size_t max_bytes = std::max<std::size_t>(std::size_t{opt.max_rows} * kHidden, 256 * 782 * 128) * sizeof(float);
         // STRIX_MM_XFER=load|on: exchange module for decode steps (shares the host transport)
-        const char* xfer_env = std::getenv("STRIX_MM_XFER");
-        const bool xfer_load = (xfer_env == nullptr || std::string(xfer_env) != "off");  // default on (measurement: bitwise, never slower); =off; =load
+        namespace md = strix::minimax::defaults;
+        const auto xfer_mode = md::decode_exchange([](const char* key) { return std::getenv(key); });
+        const bool xfer_load = xfer_mode != md::DecodeExchange::off;
         std::unique_ptr<strix::minimax::xfer::Exchanger> exchanger;
         if (xfer_load) {
             strix::minimax::xfer::Options xo;
@@ -2189,7 +2190,7 @@ int main(int argc, char** argv) {
                     comm.route_text().c_str(), secs(t_start, Clock::now()));
         std::fflush(stdout);
         mm::Engine eng(opt, comm);
-        if (exchanger) eng.set_exchanger(exchanger.get(), xfer_env == nullptr || std::string(xfer_env) == "on");
+        if (exchanger) eng.set_exchanger(exchanger.get(), xfer_mode == md::DecodeExchange::active);
         if (pfx) eng.set_prefill_exchanger(pfx.get(), pfx_on);
         const auto lr = eng.load();
         const bool shared_tail = speculate && (!sessions.empty() || !offloads.empty() || !offload_imports.empty() ||

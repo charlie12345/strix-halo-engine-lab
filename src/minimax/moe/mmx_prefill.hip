@@ -27,7 +27,6 @@
 
 #include <algorithm>
 #include <chrono>
-#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1064,18 +1063,7 @@ constexpr const char* kDnLabel[8] = {"down.mt1", "down.mt2", "down.mt3", "down.m
                                    "down.mt5", "down.mt6", "down.mt7", "down.mt8"};
 
 bool prefill_p1_packed() {
-    static const bool enabled = [] {
-        // Default on: the packed decode is bitwise-equal to the scalar decode (exhaustive E1, K3..K6) and faster on
-        // PAIR/PIPE; STRIX_PF_P1=0 restores the scalar decode. Empty means unset.
-        const char* value = std::getenv("STRIX_PF_P1");
-        if (value == nullptr || value[0] == '\0') return true;
-        char* end = nullptr;
-        errno = 0;
-        const unsigned long mask = std::strtoul(value, &end, 0);
-        if (value[0] < '0' || value[0] > '9' || end == value || *end != '\0' || errno == ERANGE)
-            throw std::invalid_argument("STRIX_PF_P1 must be an unsigned bitmask");
-        return (mask & 1UL) != 0;
-    }();
+    static const bool enabled = strix::moe_core::packed_decode_enabled(std::getenv("STRIX_PF_P1"));
     return enabled;
 }
 

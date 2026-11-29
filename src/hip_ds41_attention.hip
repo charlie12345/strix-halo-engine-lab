@@ -1,3 +1,4 @@
+#include "strix/ds41_exact_flags.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "ops/a8/a8_group_device.hpp"  // a8g32-v1 group scale / code (shared device steps)
 #include "strix/hip/legacy_launch.hpp"
@@ -1470,7 +1471,7 @@ static void check_compress(const CompressView& v) {
 // 2 fast, 1 ahead, 0 the default kernel
 static int compress_form() {
     static strix::lever_cache<bool> ahead_env{[] { return strix::envcfg::flag("STRIX_DS41_COMPRESS_AHEAD", false); }};
-    static strix::lever_cache<bool> fast_env{[] { return strix::envcfg::flag("STRIX_DS41_COMPRESS_FAST", true); }};  // default on
+    static strix::lever_cache<bool> fast_env{[] { return strix::ds41::compress_fast_default(); }};  // default on
     if (compress_fast_mode < 0 ? fast_env.get() : compress_fast_mode != 0) return 2;
     if (compress_ahead_mode < 0 ? ahead_env.get() : compress_ahead_mode != 0) return 1;
     return 0;
@@ -1532,12 +1533,12 @@ unsigned attention_min_blocks_value = 0;
 }  // namespace
 void set_index_candidate_filter(int mode) { index_candidate_filter_mode = mode; }
 bool index_candidate_filter() {
-    static strix::lever_cache<bool> env{[] { return strix::env_flag_default_on("STRIX_DS41_IDX_CAND_FILTER"); }};
+    static strix::lever_cache<bool> env{[] { return strix::ds41::idx_cand_filter_default(); }};
     return index_candidate_filter_mode < 0 ? env.get() : index_candidate_filter_mode != 0;
 }
 void set_index_direct(int mode) { index_direct_mode = mode; }
 bool index_direct() {
-    static strix::lever_cache<bool> env{[] { return strix::env_flag_default_on("STRIX_DS41_IDX_DIRECT"); }};
+    static strix::lever_cache<bool> env{[] { return strix::ds41::idx_direct_default(); }};
     return index_direct_mode < 0 ? env.get() : index_direct_mode != 0;
 }
 void set_attention_segment_hpw(int mode) { attention_segment_hpw_mode = mode; }
@@ -1548,7 +1549,7 @@ static unsigned attention_min_blocks() {
     return attention_min_blocks_value != 0U ? attention_min_blocks_value : env.get();
 }
 static bool attention_segment_hpw() {
-    static strix::lever_cache<bool> env{[] { return strix::env_flag_default_on("STRIX_DS41_ATTN_SEG_HPW"); }};
+    static strix::lever_cache<bool> env{[] { return strix::ds41::attn_seg_hpw_default(); }};
     return attention_segment_hpw_mode < 0 ? env.get() : attention_segment_hpw_mode != 0;
 }
 static void check_select_direct(const SelectView& v) {
@@ -1582,7 +1583,7 @@ static unsigned attention_hpw(const AttentionView& v) {
 int attention_lds_swizzle_mode = -1;
 void set_attention_lds_swizzle(int mode) { attention_lds_swizzle_mode = mode; }
 static bool attention_lds_swizzle() {
-    static strix::lever_cache<bool> env{[] { return strix::envcfg::flag("STRIX_DS41_ATTN_LDS_SWIZZLE", true, strix::EnvFlagMatch::exact); }};  // default on, =0 off
+    static strix::lever_cache<bool> env{[] { return strix::ds41::attn_lds_swizzle_default(); }};  // default on, =0 off
     return attention_lds_swizzle_mode < 0 ? env.get() : attention_lds_swizzle_mode != 0;
 }
 int attention_live_chunks_mode = -1;
@@ -1614,7 +1615,9 @@ int attention_lean_mode = -1;
 void set_attention_lean(int mode) { attention_lean_mode = mode; }
 int attention_lean() {
     // default 3 (2 + permuted-key / dual-issue QK, PV addressing, rescale skip, spread exp), 2 softmax/PV + dequant, 1 softmax/PV only, 0 off
-    static strix::lever_cache<int> env{[] { const char* e = std::getenv("STRIX_DS41_ATTN_LEAN"); return e == nullptr || e[0] == 0 ? 3 : e[0] >= '0' && e[0] <= '3' ? e[0] - '0' : 3; }};
+    static strix::lever_cache<int> env{[] {
+        return static_cast<int>(strix::ds41::decode_attention_lean(std::getenv("STRIX_DS41_ATTN_LEAN")));
+    }};
     const int m = attention_lean_mode < 0 ? env.get() : attention_lean_mode;
     return m > 3 ? 3 : m;
 }

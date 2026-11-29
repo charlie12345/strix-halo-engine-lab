@@ -7,6 +7,7 @@
 #include "gemma4/exl3/device.hpp"
 #include "pair.hpp"
 #include "strix/prefill_row_liveness.hpp"
+#include "strix/env_flags.hpp"
 #include <hip/hip_runtime.h>
 #include <cstdlib>
 #include <string_view>
@@ -631,14 +632,21 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
     // the read row alone. Kept rows run the same kernels on the same inputs: the many-row linears and canonical
     // attention give a row the same bytes whatever rows share the call (README); the packed / flash attention routes
     // and the WMMA / a8 linears are not declared row-invariant, so with them a read last row keeps the full stack. Off: STRIX_G4_PREFILL_LAST_KV=0.
+    // DRAFT_TAIL: a last row read only as the drafter's hidden (last_committed, no logits, not kept) is a tolerant
+    // reader: the one-row tail runs on any linears and the canonical / flash attention (the flash tail is given the
+    // row's own position below). Ids and K/V are unchanged; only the drafter's input row is computed in a one-row call.
+    // Off: STRIX_G4_PREFILL_DRAFT_TAIL=0 (a drafter-read row keeps the full stack, as before).
     // The pair stages ship every row through the seam (pair.hpp): not narrowed.
     namespace lv = strix::prefill_liveness;
+    static const bool draft_tail = strix::env_flag_default_on("STRIX_G4_PREFILL_DRAFT_TAIL");
     const auto liveness = !stage_a && !stage_b && lever_enabled(lever_last_kv)
         ? lv::plan(c.layers, [&](unsigned l) { return c.layer[l].producer == l; },
                    {.taps = want_taps ? std::span<const std::uint32_t>(tap_layers) : std::span<const std::uint32_t>{},
                     .every_row = all_logits || hidden_every || (hidden_last && parts.size() > 1),
                     .head_row = logits || b.keep_last_row || hidden_last,
-                    .tail_row_invariant = b.stats.attention == AttentionMode::canonical && b.stats.linears == Linears::exact})
+                    .tail_row_invariant = b.stats.attention == AttentionMode::canonical && b.stats.linears == Linears::exact,
+                    .head_row_tolerant = draft_tail && hidden_last && !logits && !b.keep_last_row &&
+                                         b.stats.attention != AttentionMode::wmma})
         : lv::Plan{c.layers, c.layers, false, false};
     if (liveness.narrows()) result.levers |= lever_last_kv;
     // Rows the layers run: n, then 1 (the pass's last row, moved to row 0) once the plan narrows.
@@ -915,7 +923,9 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
             }
             };
             for (const auto& seg : live_parts) {
-                if (narrowed) { attend(seg, seg.tx->start, false); continue; }
+                // The narrowed tail is the pass's last row: its own position (the flash route packs and attends up to it;
+                // the canonical / row-loop routes read positions from the descriptors and ignore `start`).
+                if (narrowed) { attend(seg, seg.tx->start + seg.tx->rows - 1U, false); continue; }
                 for_each_attention_piece(seg.tx->start, seg.rows, [&](const AttentionPiece& piece) {
                     attend(Part{seg.tx, seg.first + piece.offset, piece.rows, unsigned((piece.start + piece.rows + 63U) / 64U * 64U)},
                            piece.start, piece.offset != 0);

@@ -110,6 +110,10 @@ attention give a row the same bytes whatever rows share the call). The engine ca
 block-drafter taps; no cut when every row's final output is read). Committed KV,
 last logits and taps are unchanged (`strix-gemma4-prefill-check --last-kv-ab`).
 `STRIX_G4_PREFILL_LAST_KV=0` runs every layer for every row.
+A last row read only as the MTP drafter's hidden (`HiddenDemand::last_committed`, no logits, not kept) is a
+tolerant reader (`head_row_tolerant`): the one-row tail also runs on the WMMA / a8 / EXL3 linears and flash
+attention, at the row's own position. Committed KV, packs and emitted ids are unchanged; the drafter's input row
+is computed in a one-row call. `STRIX_G4_PREFILL_DRAFT_TAIL=0` keeps the full stack for such a pass.
 
 Canonical attention evaluates the whole chunk with the kernels in
 `canonical.hip`, byte-identical to the target's `gpu::attention` called row by

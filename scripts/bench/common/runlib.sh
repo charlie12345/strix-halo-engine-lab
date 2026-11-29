@@ -294,7 +294,8 @@ kit_pair_arm() {
     local peer_ready=0 peer_rc=0 local_rc=0 failure=()
     local -n peer_cmd=$4 local_cmd=$5
     root=$(kit_peer_root)
-    pdir=${KIT_PEER_OUT:-$KIT_OUT}/$(basename "$base")-r1
+    # A unique peer directory prevents the probe from matching READY from a previous arm.
+    pdir=${KIT_PEER_OUT:-$KIT_OUT}/$(basename "$base")-r1-$(date +%s%N)-$BASHPID
     preflight_env=$(kit_host_guard_env)
     if kit_host_guarded; then
         kit_pair_preflight "$base-r0.preflight.json" "$base-r1.preflight.json" || kit_die 'pair preflight failed'

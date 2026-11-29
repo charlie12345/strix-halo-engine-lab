@@ -346,6 +346,59 @@ public:
         });
     }
 
+#if !defined(__HIPCC__)
+    // Mixed verify pass (serve::FixedKvCohort kMixed): the windows (and one-row greedy lanes) of several slots staged in
+    // packed passes of at most decode_rows_ rows, each lane whole inside one pass. A pass is ONE session::stage_batch
+    // over its lanes (each lane its own checkpoint images, so each keeps its own prefix at commit) and one packed forward
+    // (run_batch: every row on the cohort decode body, each lane's attention and convolutions on its own state), so the
+    // dense and expert weights are read once per pass for every lane's rows. Lane bits = its lone window's (the cohort
+    // decode's row invariance; identity: served replies equal the lone-window run). CUDA only, windows on.
+    [[nodiscard]] std::uint32_t max_mixed_rows() const noexcept {
+        return slot_windows_ ? std::max(decode_rows_, slot_capacity_) : 0U;
+    }
+    void stage_slot_rows(std::span<const session::SlotRows> lanes, std::span<const std::uint32_t> tokens,
+                         std::span<std::uint32_t> top) {
+        std::size_t total = 0;
+        for (const auto& lane : lanes) {
+            if (lane.rows == 0U || lane.rows > max_slot_window()) throw std::invalid_argument("invalid Mini mixed lane");
+            total += lane.rows;
+        }
+        if (!slot_windows_ || lanes.empty() || total != tokens.size() || top.size() != total || total > max_mixed_rows())
+            throw std::invalid_argument("invalid Mini mixed verify");
+        if (staged_window_) throw std::logic_error("Mini mixed verify: a window is staged");
+        last_logit_rows_ = 0U;
+        settle_pending_scores(false);
+        pending_scores_ = {};
+        if (mixed_history_.size() < slot_capacity_) {
+            mixed_history_.resize(slot_capacity_);
+            mixed_kv_.resize(slot_capacity_);
+        }
+        std::size_t lane = 0, row = 0;
+        while (lane < lanes.size()) {
+            std::size_t end = lane, rows = 0;
+            while (end < lanes.size() && rows + lanes[end].rows <= decode_rows_) rows += lanes[end++].rows;
+            mixed_pass(lanes.subspan(lane, end - lane), tokens.subspan(row, rows), top.subspan(row, rows));
+            lane = end;
+            row += rows;
+        }
+    }
+    void commit_slot_rows(std::span<const session::SlotRows> lanes, std::span<const std::uint32_t> tokens,
+                          std::span<const std::uint32_t> keep) {
+        if (keep.size() != lanes.size()) throw std::logic_error("invalid Mini mixed commit");
+        std::size_t row = 0;
+        for (std::size_t i = 0; i < lanes.size(); ++i) {
+            const auto ids = tokens.subspan(row, lanes[i].rows);
+            row += lanes[i].rows;
+            auto& state = slots_.at(lanes[i].slot)->state();
+            if (!state.staged()) continue;  // a pass that failed retired its lanes (poisoned): nothing staged
+            if (keep[i] > ids.size()) throw std::logic_error("invalid Mini mixed commit");
+            state.commit_staged(backend_, keep[i], [&](unsigned kept) {
+                (void)append(state, ids.first(kept), kept == 1U, {}, MiniAppendKind::verify);
+            });
+        }
+    }
+#endif
+
     // Served prompt route (serve::FixedKvCohort reads it once, at its construction): emits-first (prefill_slot_first)
     // where the decoder was built with the served route lever, or while a W4A4 expert
     // class is bound (the final prompt token is then a prefill row on both entry points, so a served lane quantises
@@ -1950,6 +2003,55 @@ private:
     bool slot0_taps_stale_{false};  // a slot-0 row ran in a grouped forward (no tap store) since the slot's reset
     std::uint64_t slot0_sequence_{0};  // reset_slot(0) calls (slot0_sequence)
     // A grouped forward or cohort program over `slots` stores no DSpark taps: slot 0 inside it leaves its plane short.
+#if !defined(__HIPCC__)
+    void mixed_pass(std::span<const session::SlotRows> lanes, std::span<const std::uint32_t> ids,
+                    std::span<std::uint32_t> top) {
+        const auto rows = static_cast<unsigned>(ids.size());
+        staged_groups_.clear();
+        groups_.clear();
+        mixed_slots_.clear();
+        std::size_t at = 0;
+        for (const auto& lane : lanes) {
+            auto& state = slots_.at(lane.slot)->state();
+            validate_inputs(state, ids.subspan(at, lane.rows), {});
+            at += lane.rows;
+            auto& history = mixed_history_.at(lane.slot);
+            auto& kv = mixed_kv_.at(lane.slot);
+            if (!history) history.emplace(session::cache_buffer_elements<float>(layout_.convolution_elements()));
+            if (!kv) kv.emplace(mini_resident_max_kv_checkpoint_elements());
+            const session::KvAppendChunk chunk{state.committed(), lane.rows};
+            staged_groups_.push_back({&state, chunk, history->span(), kv->span()});
+            groups_.push_back({&state, chunk});
+            mixed_slots_.push_back(lane.slot);
+        }
+        taps_skip_group(mixed_slots_);
+        const auto embeddings = embeddings_.span().first(std::size_t{rows} * kHiddenWidth);
+        const auto hidden = hidden_.span().first(embeddings.size());
+        const auto logits = logits_.span().first(::strix::head::logit_rows_elements(rows, kOutputVocabulary, kLogitPitch));
+        const auto kind = rows <= kMaxVerifyRows ? MiniAppendKind::verify : MiniAppendKind::decode;
+        pass_ids_.assign(ids.begin(), ids.end());
+        select_lowbit_cohort(groups_, rows);
+        MiniResidentForward forward(backend_, workspace());
+        MiniResidentSessionState::stage_batch(backend_, std::span<const MiniResidentSessionState::StagedGroup>(staged_groups_), [&] {
+            forward.run_batch(groups_, rows, embeddings, hidden, [&] {
+                embed(pass_ids_, embeddings, rows, kind, rows);
+            });
+            for (unsigned r = 0; r < rows; ++r)
+                project_head(hidden.data() + std::size_t{r} * kHiddenWidth,
+                             logits.subspan(::strix::head::logit_row_offset(r, kLogitPitch), kOutputVocabulary), true);
+            greedy_.enqueue_rows(logits, rows, kLogitPitch, stream_.get());
+        }, [&] {
+            for (unsigned r = 0; r < rows; ++r) (void)checked_token(greedy_, r);
+        });
+        for (unsigned r = 0; r < rows; ++r) top[r] = greedy_.token(r);
+        ++mixed_passes_;
+    }
+    std::vector<MiniResidentSessionState::StagedGroup> staged_groups_;
+    std::vector<unsigned> mixed_slots_;
+    std::vector<std::optional<mini_gpu::Buffer<float>>> mixed_history_;
+    std::vector<std::optional<mini_gpu::Buffer<std::uint16_t>>> mixed_kv_;
+    std::uint64_t mixed_passes_ = 0;
+#endif
     void taps_skip_group(std::span<const unsigned> slots) noexcept {
         if (!draft_taps_.span().empty() && std::ranges::find(slots, 0U) != slots.end()) slot0_taps_stale_ = true;
     }

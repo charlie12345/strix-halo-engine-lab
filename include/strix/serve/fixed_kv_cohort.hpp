@@ -117,6 +117,11 @@ inline bool request_weight_routing_enabled() { return envcfg::flag("STRIX_SERVE_
     return round_rows <= rows || envcfg::flag("STRIX_SERVE_SPLIT_SPEC", enabled_by_default);
 }
 
+// Drafted rounds over the mixed pass (a decoder with stage_slot_rows: the draft rows of every lane verified in packed
+// passes) for engines that otherwise keep plain rounds. Default on; STRIX_SERVE_MIXED_ROUNDS=0 is the run-time off
+// switch (scheduling only).
+[[nodiscard]] inline bool mixed_rounds_enabled() { return envcfg::flag("STRIX_SERVE_MIXED_ROUNDS", true); }
+
 template <class Decoder>
 
 class FixedKvCohort final : public CohortBackend {
@@ -281,7 +286,10 @@ public:
         for (const auto& group : groups)
             if (group.generation != 0U) generations_[group.lane] = {group.generation, true};
         if constexpr (kMixed) {
-            if (std::ranges::any_of(groups, [](const CohortGroup& g) { return g.rows != 1U; })) {
+            // A lone window (one group) keeps the decoder's window path when it has one (its window programs); any
+            // verify of several lanes with a window takes the mixed pass.
+            const bool lone_window = kWindows && groups.size() == 1U;
+            if (!lone_window && std::ranges::any_of(groups, [](const CohortGroup& g) { return g.rows != 1U; })) {
                 verify_mixed(groups, tokens, top);
                 return;
             }

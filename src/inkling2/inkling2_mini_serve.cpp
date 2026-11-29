@@ -4,6 +4,7 @@
 
 #include "strix/profile/all_on_engaged.hpp"
 #include "strix/serve/bpe_tokenizer.hpp"
+#include "strix/serve/fixed_kv_cohort.hpp"
 #include "strix/serve/inkling2_chat.hpp"
 
 #include <algorithm>
@@ -190,6 +191,15 @@ serve::CohortConfig scheduling(const MiniServeOptions& opt, const MiniServeCohor
     const auto spec_lanes = device.cohort_verify_matches_decode ? std::min(backend.lanes(), opt.lane_max_live) : 1U;
     config.lane_speculation =
         mini_served_lane_speculation(opt.speculation && backend.max_window(0U) > 1U, opt.probe_loss, spec_lanes);
+    // Drafted rounds where the decoder verifies every lane's window in packed passes (the mixed pass, CUDA): each lane
+    // drafts by copy (lookup) within the model's per-live-lanes table; the shared row planner buys draft rows only when
+    // the measured row cost pays for them, and the per-regime round arms keep plain rounds where drafts lose.
+    if (opt.speculation && backend.max_batch_verify_rows() > 1U && backend.max_window(0U) > 1U &&
+        serve::mixed_rounds_enabled()) {
+        config.context_draft = true;
+        config.max_draft_by_live = mini_served_draft_by_live();
+        config.max_draft = std::min<std::uint32_t>(backend.max_window(0U) - 1U, 7U);
+    }
     return config;
 }
 

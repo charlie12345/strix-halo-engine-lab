@@ -5,6 +5,7 @@
 #include "strix/session/slot_book.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -23,14 +24,17 @@ std::uint32_t pick(std::uint32_t t, std::uint32_t pos) { return (t * 17U + pos *
 
 struct Engine {
     ss::SlotBook book;
-    std::uint32_t widest = 0;
+    std::uint32_t widest = 0, widest_group = 0;
+    std::uint32_t decode_rows = kRows, lone_rows = kPromptRows, group_rows = 0;
     [[nodiscard]] std::uint32_t vocab() const { return kVocab; }
-    void configure_slots(std::uint32_t n) { book.configure(n, 4096, kPromptRows); }
+    void configure_slots(std::uint32_t n) { book.configure(n, 4096, decode_rows); }
     void reset_slot(std::uint32_t s) { book.reset(s); }
     void release_slot(std::uint32_t s) { book.set_committed(s, 0); }
     void forward_slots(std::span<const ss::SlotRows> groups, std::span<const std::uint32_t> tokens, std::uint32_t eager,
                        std::span<std::uint32_t> top) {
-        const auto& plan = book.plan(groups);
+        const auto limit = eager == groups.size() ? (groups.size() == 1U ? lone_rows : group_rows) : decode_rows;
+        const auto& plan = book.plan(groups, limit);
+        if (eager == groups.size() && groups.size() > 1U) widest_group = std::max(widest_group, book.planned_rows());
         CHECK(book.planned_rows() == tokens.size() && top.size() == tokens.size());
         widest = std::max(widest, book.planned_rows());
         for (const auto& g : plan)
@@ -49,6 +53,59 @@ bool throws(F&& f) {
         return true;
     }
     return false;
+}
+
+void grouped_burst_matches_solo() {
+    constexpr std::uint32_t kDecodeRows = 16, kLoneRows = 64, kGroupRows = 512;
+    constexpr std::array lengths{177U, 203U, 143U, 121U, 206U, 119U, 150U, 115U};
+    std::vector<sv::CohortRequest> requests(lengths.size());
+    for (std::size_t lane = 0; lane < lengths.size(); ++lane) {
+        auto& request = requests[lane];
+        request.id = lane + 1U;
+        request.max_tokens = 7;
+        for (std::uint32_t row = 0; row < lengths[lane]; ++row)
+            request.prompt.push_back((row * 13U + static_cast<std::uint32_t>(lane) * 29U) % kVocab);
+    }
+
+    const auto run = [&](std::span<const sv::CohortRequest> work, bool grouped) {
+        Engine engine;
+        engine.decode_rows = kDecodeRows;
+        engine.lone_rows = kLoneRows;
+        engine.group_rows = grouped ? kGroupRows : 0U;
+        sv::PackedSlotCohort<Engine> cohort(engine, 8, kDecodeRows, 4096);
+        cohort.set_prompt_passes({.rows = kLoneRows, .members = grouped ? 8U : 1U, .group_rows = engine.group_rows,
+                                  .pieces = {1, 0}});
+        sv::CohortConfig cfg;
+        cfg.prompt_slice = kLoneRows;
+        cfg.prompt_slice_decoding = kDecodeRows;
+        cfg.prompt_share = 0;
+        cfg.context_draft = false;
+        cfg.burst_admission = grouped;
+        cfg.prompt_group.short_rows = kGroupRows + 1U;
+        if (!grouped) cfg.prompt_group.mode = sv::PrefillGroupPolicy::Mode::off;
+        sv::CohortDecoder decoder(cohort, cfg);
+        for (const auto& request : work) decoder.submit(request);
+        decoder.run();
+        if (grouped) {
+            CHECK(decoder.prompt_groups() >= 2U && decoder.grouped_prompts() == work.size());
+            CHECK(engine.widest_group > kLoneRows && engine.widest_group <= kGroupRows);
+        } else {
+            CHECK(decoder.prompt_groups() == 0U && engine.widest <= kLoneRows);
+        }
+        auto result = decoder.take_finished();
+        CHECK(result.size() == work.size());
+        std::ranges::sort(result, {}, &sv::CohortResult::id);
+        for (const auto& row : result) CHECK(row.error.empty() && row.first_from_prefill && row.ids.size() == 7U);
+        return result;
+    };
+
+    const auto grouped = run(requests, true);
+    const auto separate = run(requests, false);
+    for (std::size_t lane = 0; lane < requests.size(); ++lane) {
+        const auto solo = run(std::span(requests).subspan(lane, 1), false);
+        CHECK(grouped[lane].id == separate[lane].id && grouped[lane].id == solo[0].id);
+        CHECK(grouped[lane].ids == separate[lane].ids && grouped[lane].ids == solo[0].ids);
+    }
 }
 
 }  // namespace
@@ -81,6 +138,7 @@ int main() {
     const std::uint32_t five[] = {1, 2, 3, 4, 5};
     std::uint32_t top5[5] = {};
     CHECK(throws([&] { cohort.verify(over, five, top5); }));  // a verify forward keeps the row limit
+    grouped_burst_matches_solo();
     std::printf("packed prompt passes tests: PASS\n");
     return 0;
 }

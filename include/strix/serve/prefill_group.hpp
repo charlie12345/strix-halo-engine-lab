@@ -66,6 +66,9 @@ struct PrefillGroupCapacity {
     // together); beside a decoding lane the group stays within one slice unit (and the priced gap). The owner splits the
     // members into its sub-passes; `rows` still bounds the whole group.
     std::uint32_t passes = 1;
+    // An independent group window can exceed the solo slice during burst admission.
+    // Once a lane has run decode, the ordinary decode-side prompt budget applies.
+    std::uint32_t burst_rows = 0;
 
     [[nodiscard]] bool accepts(std::uint32_t route) const noexcept {
         return members >= 2U && window_rows != 0U && (route & rejected_class_mask) == 0U;

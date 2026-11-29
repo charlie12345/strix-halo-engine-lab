@@ -164,7 +164,8 @@ struct SlotEngine : MtpPart {
     void release_slot(std::uint32_t s) { book.set_committed(s, 0); }
     void forward_slots(std::span<const se::SlotRows> groups, std::span<const std::uint32_t> tokens, std::uint32_t eager,
                        std::span<std::uint32_t> top) {
-        const auto& plan = book.plan(groups, groups.size() == 1U && eager == 1U ? slot_prompt_rows() : 0U);
+        const auto limit = eager != groups.size() ? 0U : groups.size() == 1U ? slot_prompt_rows() : 64U;
+        const auto& plan = book.plan(groups, limit);
         SB_CHECK(book.planned_rows() == tokens.size() && top.size() == tokens.size(), "forward covers the tokens");
         book.discard();
         hid.assign(tokens.size() * kH, 0.0F);
@@ -334,11 +335,33 @@ void wide_lone_prompt_window() {
     std::printf("wide lone prompt window: last row scored, drafts == lone chain\n");
 }
 
+void grouped_wide_prompt_window() {
+    SlotEngine engine;
+    sv::PackedSlotCohort<SlotEngine, Drafts> cohort(engine, 2, 16, 4096, Drafts::Declared{16, kArms});
+    cohort.set_prompt_passes({.rows = engine.slot_prompt_rows(), .group_rows = 64});
+    const std::vector<std::uint32_t> first(37, 91U), second(27, 713U);
+    const sv::CohortPrompt prompts[] = {{1, first, true}, {0, second, true}};
+    cohort.prefill_group(prompts);
+    SB_CHECK(engine.book.planned_rows() == 64U && engine.book.pending().empty(), "one committed wide forward");
+    for (const auto& prompt : prompts) {
+        const auto count = static_cast<std::uint32_t>(prompt.tokens.size());
+        const auto anchor = cohort.prefill_top(prompt.lane);
+        SB_CHECK(anchor == trunk_pick(prompt.tokens.back(), count - 1U), "each group's last score");
+        auto* draft = cohort.lane_chain_drafter(prompt.lane, anchor, count);
+        SB_CHECK(draft != nullptr, "grouped lane has its own drafter");
+        std::vector<std::uint32_t> got;
+        draft->draft({}, 4, got);
+        const Lane lane{{prompt.tokens.begin(), prompt.tokens.end()}, anchor};
+        SB_CHECK(!got.empty() && got == lone_drafts(prompt.lane, lane, 4), "grouped hidden rows == lone chain");
+    }
+}
+
 }  // namespace
 
 int main() {
     slot_book_contract();
     packed_cohort_drafts_equal_lone();
     wide_lone_prompt_window();
+    grouped_wide_prompt_window();
     return 0;
 }

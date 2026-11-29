@@ -21,6 +21,10 @@ struct PackedPromptPasses {
     std::uint32_t rows = 0;
     std::uint32_t members = 0;
     bool ride = true;
+    // Independent row budget for a fully eager pass of several prompt members.
+    // Zero uses rows for both lone and grouped calls.
+    std::uint32_t group_rows = 0;
+    PromptPieceRule pieces{};  // optional bit-safe cuts of a lone prompt chunk
 };
 
 // No device drafter (the default Drafts of PackedSlotCohort).
@@ -67,8 +71,11 @@ public:
         if (passes.members > slots_) throw std::invalid_argument("packed cohort prompt members above the slots");
         prompt_rows_ = passes.rows != 0U ? passes.rows : row_limit_;
         prompt_members_ = passes.members != 0U ? passes.members : slots_;
+        group_rows_ = passes.group_rows;
         ride_ = passes.ride;
-        if (picks_.size() < prompt_rows_) picks_.resize(prompt_rows_);
+        pieces_ = passes.pieces;
+        const auto rows = std::max(prompt_rows_, group_rows_);
+        if (picks_.size() < rows) picks_.resize(rows);
     }
 
     [[nodiscard]] std::uint32_t lanes() const override { return slots_; }
@@ -82,9 +89,12 @@ public:
         if (!ride_) return {};
         return {row_limit_, 0, 0, context_};
     }
+    [[nodiscard]] PromptPieceRule prompt_piece_rule() const override { return pieces_; }
     [[nodiscard]] PrefillGroupCapacity prompt_group_capacity() const override {
-        return {.members = prompt_members_, .rows = prompt_rows_, .member_rows = prompt_rows_,
-                .windows = prompt_members_, .local_rows = prompt_rows_, .window_rows = row_limit_};
+        const auto rows = group_rows_ != 0U ? group_rows_ : prompt_rows_;
+        const auto window = group_rows_ != 0U ? group_rows_ : row_limit_;
+        return {.members = prompt_members_, .rows = rows, .member_rows = rows, .windows = prompt_members_,
+                .local_rows = rows, .window_rows = window, .burst_rows = group_rows_};
     }
 
     void prefill(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first) override {
@@ -107,8 +117,9 @@ public:
         ids_.clear();
         packed_rows_ = 0;
         std::ranges::fill(starts_, kAbsent);
-        // a pass of prompts alone may be wider than the decode forward (set_prompt_passes)
-        const std::uint32_t limit = groups.empty() ? prompt_rows_ : row_limit_;
+        // Fully eager lone and grouped prompts may have their own budgets.
+        const auto prompt_limit = prompts.size() > 1U && group_rows_ != 0U ? group_rows_ : prompt_rows_;
+        const auto limit = groups.empty() ? prompt_limit : row_limit_;
         if (groups.empty() && prompts.size() > prompt_members_)
             throw std::invalid_argument("packed cohort prompt pass above its members");
         for (const auto& prompt : prompts) {
@@ -190,8 +201,9 @@ private:
     static constexpr auto kAbsent = std::numeric_limits<std::uint32_t>::max();
     Engine& engine_;
     std::uint32_t slots_, row_limit_, context_;
-    std::uint32_t prompt_rows_ = row_limit_, prompt_members_ = slots_;
+    std::uint32_t prompt_rows_ = row_limit_, prompt_members_ = slots_, group_rows_ = 0;
     bool ride_ = true;
+    PromptPieceRule pieces_{};
     std::vector<std::uint32_t> starts_, widths_, picks_, ids_;
     std::vector<float> logits_;
     std::vector<session::SlotRows> groups_;

@@ -887,6 +887,13 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     // 0. Prompts inside the decode forward (CohortConfig::forward_prompts): while a lane decodes, a fresh prompt within
     // the backend's ForwardPromptRows rides in the decode round's forward; once riding, it rides to its end (its cuts
     // stay within the backend's limits). Riding lanes take no part in the prompt service below.
+    const bool grouping = config_.prompt_group.groups();
+    const auto capacity = grouping ? backend_.prompt_group_capacity() : PrefillGroupCapacity{};
+    const bool burst_window = capacity.burst_rows != 0U && capacity.members >= 2U;
+    const bool group_before_ride = burst_window && config_.burst_admission &&
+        std::none_of(lanes_.begin(), lanes_.end(), [](const auto& lane) {
+            return lane && lane->prompt_left() == 0 && lane->decoded;
+        });
     const ForwardPromptRows fwd = config_.forward_prompts && !config_.uniform_verify_windows
         ? backend_.forward_prompt_rows() : ForwardPromptRows{};
     auto& ride = round.ride;
@@ -897,8 +904,11 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         for (std::size_t i = 0; i < lanes_.size(); ++i) {
             const auto& l = lanes_[i];
             if (!l || l->prompt_left() == 0) continue;
-            const bool fresh = l->prompt_read == l->prompt_start && l->prompt_left() <= fwd.prompt_rows;
-            ride[i] = l->riding || (decoder_live && fresh) ? 1 : 0;
+            const auto rows = l->prompt_left();
+            const bool fresh = l->prompt_read == l->prompt_start && rows <= fwd.prompt_rows;
+            const bool group_candidate = group_before_ride && fresh && l->prompt_start == 0 &&
+                rows <= capacity.burst_rows && rows <= capacity.member_rows && rows < config_.prompt_group.short_rows;
+            ride[i] = l->riding || (decoder_live && fresh && !group_candidate) ? 1 : 0;
             any_ride = any_ride || ride[i] != 0;
         }
     }
@@ -968,7 +978,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         return entry.prompt || !lanes_[entry.lane]->decoded;
     });
     bool injected = false;  // the planner held the prompts for the decoders' debt: the oldest waiting prompt heads the group
-    if (burst_follow && plan.prompt.empty() && config_.prompt_group.groups() && backend_.prompt_group_capacity().passes > 1U) {
+    if (burst_follow && plan.prompt.empty() && (capacity.passes > 1U || (burst_window && config_.burst_admission))) {
         std::int64_t oldest = -1;
         for (std::size_t i = 0; i < lanes_.size(); ++i) {
             const auto& c = lanes_[i];
@@ -981,31 +991,34 @@ void CohortDecoder::step(std::uint64_t external_queued) {
             injected = true;
         }
     }
-    if (!plan.prompt.empty() && config_.prompt_group.groups()) {
+    if (!plan.prompt.empty() && grouping) {
         const std::uint32_t head = plan.prompt.front().lane;
         const Lane& h = *lanes_[head];
         // the planner runs the head's whole prompt this step (its entry = the rows it gives the head, 0 = one unit);
         // the group may fill the rest of one slice unit
-        const PrefillGroupCapacity capacity = backend_.prompt_group_capacity();
-        const bool wide = capacity.passes > 1U && (!lane_decoding || burst_follow);
-        const std::uint64_t head_rows = burst_follow && wide ? full_slice
+        const bool prefill_burst = !lane_decoding || burst_follow;
+        const bool wide = capacity.passes > 1U && prefill_burst;
+        const auto group_window = burst_window && (!lane_decoding || (burst_follow && config_.burst_admission))
+            ? capacity.burst_rows : 0U;
+        const std::uint64_t head_rows = group_window != 0U ? group_window : burst_follow && wide ? full_slice
             : plan.prompt.front().rows ? plan.prompt.front().rows : units[0];
         // company fills at most one unit, and under a priced gap never past the unfloored room (the head itself runs
         // even when it alone exceeds it: a floor overshoot, recorded below)
         // (a backend that runs the group as several sub-passes, capacity.passes, offers more rows while no lane decodes: the
         // whole burst of waiting prompts then starts decoding together)
         const std::uint64_t passes = wide ? capacity.passes : 1U;
-        const std::uint64_t want = burst_follow && wide ? std::uint64_t{full_slice} * passes
-                                                         : std::min<std::uint64_t>(units[0] * passes, gap_room);
+        const std::uint64_t want = group_window != 0U ? group_window : burst_follow && wide
+            ? std::uint64_t{full_slice} * passes : std::min<std::uint64_t>(units[0] * passes, gap_room);
+        const bool head_first = wide || group_window != 0U;
         if (capacity.members >= 2U && h.prompt_start == 0 && h.prompt_read == 0 && h.prompt_left() <= head_rows) {
             auto& others = round.others;
             others.clear();
             for (std::size_t i = 0; i < lanes_.size(); ++i) {
                 const auto& c = lanes_[i];
-                // a multi-pass group also takes waiting prompts older than the head (the planner's short-first pick):
+                // A prefill burst also takes waiting prompts older than the head (the planner's short-first pick):
                 // they are served earlier, never later, than they would be alone
                 if (c && i != head && ride[i] == 0 && c->prompt_start == 0 && c->prompt_read == 0 && c->prompt_left() > 0 &&
-                    (passes > 1U || c->order > h.order))
+                    (head_first || c->order > h.order))
                     others.push_back(static_cast<std::uint32_t>(i));
             }
             std::sort(others.begin(), others.end(), [&](auto a, auto b) { return lanes_[a]->order < lanes_[b]->order; });
@@ -1017,7 +1030,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
                 GroupCandidate c;
                 c.id = i;
                 c.rows = static_cast<std::uint32_t>(std::min<std::uint64_t>(rows, std::numeric_limits<std::uint32_t>::max()));
-                c.arrival_seq = passes > 1U ? offered++ : lanes_[i]->order;  // the head first, then oldest first
+                c.arrival_seq = head_first ? offered++ : lanes_[i]->order;  // the head first, then oldest first
                 c.route_class = backend_.prompt_route_class(rows);
                 c.overtakes = lanes_[i]->overtakes;
                 candidates.push_back(c);

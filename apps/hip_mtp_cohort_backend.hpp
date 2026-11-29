@@ -213,20 +213,12 @@ public:
                 st.decided.clear();
                 st.selected = 0;
                 st.refusal.clear();
-                if (st.selection) {
-                    // A constrained window keeps every row its selection decides (the sealed receipt covers them):
-                    // its candidates stop at the decoder's rows. (A sampled window verifies all its drafts, as the
-                    // private route's cohort window does; the decoder keeps a prefix of the decided rows.)
-                    const auto n = static_cast<std::ptrdiff_t>(g.rows - 1U);
-                    st.candidates.assign(st.drafts.begin(), st.drafts.begin() + n);
-                    if (st.probabilities.size() >= st.candidates.size())
-                        st.candidate_p.assign(st.probabilities.begin(), st.probabilities.begin() + n);
-                    else
-                        st.candidate_p.clear();
-                } else {
-                    st.candidates = st.drafts;
-                    st.candidate_p = st.probabilities.size() == st.drafts.size() ? st.probabilities : std::vector<float>{};
-                }
+                // Every lane's window carries all its drafts (rows past the decoder's are computed, never kept), as
+                // the private route's cohort window does. A sampled window's decoder keeps a prefix of the decided
+                // rows; a constrained window keeps every row its selection decides (the sealed receipt covers
+                // them), so its selection's output limit is the decoder's rows (the request budget, plan_pass).
+                st.candidates = st.drafts;
+                st.candidate_p = st.probabilities.size() == st.drafts.size() ? st.probabilities : std::vector<float>{};
                 first_row_[i] = static_cast<std::uint32_t>(off);
                 off += g.rows;
                 if (st.candidates.empty()) continue;  // a lane without drafts verifies alone (below)
@@ -291,7 +283,9 @@ public:
                 }
                 if (st.selection) {
                     // the selection's decided prefix (rows after a corrected draft are not decided), or its refusal
-                    st.selected = static_cast<std::uint32_t>(std::min<std::size_t>(selected.size(), groups_[i].rows));
+                    if (selected.size() > groups_[i].rows)
+                        throw std::logic_error("cohort backend: a constrained window decided past its output limit");
+                    st.selected = static_cast<std::uint32_t>(selected.size());
                     if (const auto failure = HipMtpWindowVerifier::selection_failure(*pass_, a)) st.refusal = *failure;
                     std::copy_n(selected.begin(), st.selected, top.begin() + first_row_[i]);
                     continue;
@@ -396,8 +390,10 @@ private:
             auto& r = *slot.greedy;
             const auto distributions = st.sampler ? std::span<const TokenDraft>(st.distributions).first(st.candidates.size())
                                                   : std::span<const TokenDraft>{};
+            // a constrained window decides (and keeps) at most the decoder's rows: its output limit
+            const auto budget = st.selection ? groups_[i].rows : max_positions_;
             requests_.push_back({r.window_verifier(), &r.target_session(), &slot.pending, st.candidates,
-                                 st.candidate_p, max_positions_, {}, rows, distributions, st.selection.get()});
+                                 st.candidate_p, budget, {}, rows, distributions, st.selection.get()});
             request_group_.push_back(i);
         };
         const auto alone = [&](std::size_t k, std::uint32_t rows) {

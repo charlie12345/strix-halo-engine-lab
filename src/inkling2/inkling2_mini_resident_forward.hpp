@@ -280,14 +280,29 @@ private:
             } else {
                 capture_calibration(MiniCalibrationInput::query, physical, query, true);
             }
-            if constexpr (Batched) backend_.attention_batch(visit, visit_groups_, query, key, value, operator_output_);
-            else backend_.attention(visit, chunk_, query, key, value, visit_state_, operator_output_);
-            if (starts_residual_block(visit)) {
-                convolve(visit, MiniConvolutionStream::attention, operator_output_, residual_);
+            const bool block_start = starts_residual_block(visit);
+            // One decode row with no convolution tape: the backend may run the output projection, its round, the
+            // attention post convolution and the residual add as one launch (attention_tail, the mirror of moe_tail).
+            bool tailed = false, attended = false;
+            if constexpr (!Batched && requires { backend_.attention_tail_enabled(); }) {
+                const auto path = static_cast<unsigned>(MiniConvolutionStream::attention);
+                if (chunk_.rows == 1U && visit_state_.tape[path].empty() && backend_.attention_tail_enabled()) {
+                    tailed = backend_.attention_tail(visit, chunk_, query, key, value, visit_state_, operator_output_,
+                                                     visit_state_.history[path], residual_,
+                                                     block_start ? MiniConstRows{} : MiniConstRows(hidden_));
+                    attended = true;
+                }
+            }
+            if (!attended) {
+                if constexpr (Batched) backend_.attention_batch(visit, visit_groups_, query, key, value, operator_output_);
+                else backend_.attention(visit, chunk_, query, key, value, visit_state_, operator_output_);
+            }
+            if (block_start) {
+                if (!tailed) convolve(visit, MiniConvolutionStream::attention, operator_output_, residual_);
                 const auto block = block_storage_[block_count_];
                 backend_.copy(MiniConstRows(hidden_), block);
                 blocks_[block_count_++] = block;
-            } else {
+            } else if (!tailed) {
                 convolve_add(visit, MiniConvolutionStream::attention, operator_output_, residual_, hidden_,
                              residual_, true, false);
             }

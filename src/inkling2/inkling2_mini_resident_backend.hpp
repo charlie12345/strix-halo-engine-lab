@@ -1284,6 +1284,19 @@ private:
                 }
 #endif
             }
+#if defined(__HIPCC__)
+            // attention_tail(): the output stage, its round, the post convolution and the residual add as one launch
+            // where enqueue_prepared_gqa_output_tail admits the call; otherwise the incumbent stage below.
+            std::optional<hipError_t> tailed;
+            if (attention_tail_ && single && rows == 1U)
+                tailed = attn_core::enqueue_prepared_gqa_output_tail<MiniPreparedGqaShape>(
+                    adapter, rows, weights.projection(MiniAttentionProjection::output), attended, prep.gate_logits,
+                    gated, output.data(), weights.output_row_bytes, *attention_tail_);
+            if (tailed) {
+                check(*tailed);
+                attention_tail_ran_ = true;
+            } else
+#endif
             check(attn_core::enqueue_prepared_gqa_output<MiniPreparedGqaShape>(
                 adapter, rows, weights.projection(MiniAttentionProjection::output), attended, prep.gate_logits,
                 gated, output.data(), weights.output_row_bytes));
@@ -1388,6 +1401,53 @@ public:
             residual.data(), sum.data(), attn_core::kPreparedGqaPostConvolutionRound, true,
         };
         moe_with(visit, input, moe_output, tail);
+    }
+
+    // The attention mirror of moe_tail: one decode row whose output projection stores its rounded row and, in the same
+    // launch, the attention post convolution (history commit included) and the residual add, where the stage admits it
+    // (attn_core::enqueue_prepared_gqa_output_tail; BF16 output on the tight rows). `addend` empty: the visit starts a
+    // residual block, conv_output receives the convolved row and no add runs. Otherwise conv_output receives
+    // addend + convolved row (unrounded, the incumbent add(conv, addend, false); IEEE addition commutes, so the sum
+    // has the incumbent bits) and the convolved row itself is not stored (the incumbent add overwrote it).
+    // Returns false when the stage was not admitted: attention ran unchanged and the caller convolves and adds.
+    // STRIX_ATTN_TAIL=0 keeps the separate round, convolution and add.
+    [[nodiscard]] bool attention_tail_enabled() const noexcept { return attention_tail_switch_ && chunk_rows_ == 1U; }
+    bool attention_tail(LayerVisit visit, MiniResidentChunk chunk, MiniConstRows query, MiniConstRows key,
+                        MiniConstRows value, const MiniResidentVisitState& state, MiniMutableRows output,
+                        MiniMutableRows history, MiniMutableRows conv_output, MiniConstRows addend) {
+        const bool add = !addend.empty();
+        if (!attention_tail_enabled() || rows_of(query) != 1U || history.size() != (kConvTaps - 1U) * kHiddenWidth ||
+            output.size() != kHiddenWidth || conv_output.size() != kHiddenWidth ||
+            (add && addend.size() != kHiddenWidth))
+            throw std::invalid_argument("Inkling 2 Mini: incompatible attention tail rows");
+        static_assert(MiniPreparedGqaShape::kConvTaps == kConvTaps);
+        const moe_core::r1_tail::ConvResidualTail<kConvTaps> tail{
+            attn_core::prepared_gqa_post_convolution_plan<MiniPreparedGqaShape>(),
+            mini_post_convolution_weights(lag_weights_.data(), visit, false), history.data(),
+            add ? nullptr : conv_output.data(), add ? addend.data() : nullptr, add ? conv_output.data() : nullptr,
+            attn_core::kPreparedGqaPostConvolutionRound, false,
+        };
+        // The tail's own legality plus disjointness from the projection's store (the GEMV writes `output` while
+        // other waves stage history / addend: no byte may be shared).
+        const auto f = moe_core::r1_tail::footprint(tail, 1U, kHiddenWidth);
+        const auto out = moe_core::r1_tail::range_of(output.data(), output.size(), sizeof(float));
+        bool admitted = moe_core::r1_tail::admits(tail, 1U, kHiddenWidth);
+        for (const auto& r : f.reads) admitted = admitted && !moe_core::r1_tail::overlap(r, out);
+        for (const auto& w : f.writes) admitted = admitted && !moe_core::r1_tail::overlap(w, out);
+        if (!admitted) {
+            attention(visit, chunk, query, key, value, state, output);
+            return false;
+        }
+        attention_tail_ = &tail;
+        attention_tail_ran_ = false;
+        try {
+            attention(visit, chunk, query, key, value, state, output);
+        } catch (...) {
+            attention_tail_ = nullptr;
+            throw;
+        }
+        attention_tail_ = nullptr;
+        return attention_tail_ran_;
     }
 #endif
 
@@ -1748,6 +1808,12 @@ private:
     // The shared fused controller (STRIX_RESIDUAL_CONTROLLER_FUSED=0 keeps the launches).
     bool controller_fused_ = env_flag_default_on("STRIX_RESIDUAL_CONTROLLER_FUSED");
     bool moe_tail_ = mini_moe_tail_switch();
+#if defined(__HIPCC__)
+    // attention_tail(): the switch, and the tail of the one attention call in flight (set only inside attention_tail).
+    bool attention_tail_switch_ = env_flag_default_on("STRIX_ATTN_TAIL");
+    const moe_core::r1_tail::ConvResidualTail<kConvTaps>* attention_tail_{};
+    bool attention_tail_ran_ = false;
+#endif
     // The bank whose message rows the last batch produced (the controller scratch after one controller row).
     std::array<const float*, 2> batched_bank_{};
 #endif

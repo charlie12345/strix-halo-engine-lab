@@ -379,6 +379,43 @@ PolicyRun run_constant(double ratio, std::uint32_t passes) {
     return r;
 }
 
+void test_cold_probe_warmup() {
+    sp::ArmSelectorConfig cfg;
+    cfg.warmup_passes = 2U;
+    cfg.first_probe = cfg.probe_passes = cfg.probe_passes_max = 1U;
+    const std::vector<std::uint32_t> emitted(3U, 5U);
+    sp::ArmSelector selector(cfg);
+    selector.add("incumbent");
+    selector.add("candidate");
+    for (unsigned pass = 0; pass < 3U; ++pass) {
+        const auto arm = selector.begin_pass();
+        AS_CHECK(arm == 0U, "incumbent establishes its warm rate first");
+        selector.end_pass(arm, emitted, 10.0);
+    }
+    for (unsigned pass = 0; pass < 2U; ++pass) {
+        const auto arm = selector.begin_pass();
+        AS_CHECK(arm == 1U, "probe continues through affordable cold passes");
+        selector.end_pass(arm, emitted, 12.0);
+        AS_CHECK(selector.active() == 0U && selector.rate(1U) == 0.0, "cold samples do not decide a probe");
+    }
+    const auto warm = selector.begin_pass();
+    AS_CHECK(warm == 1U, "candidate needs a warm measurement");
+    selector.end_pass(warm, emitted, 6.0);
+    AS_CHECK(selector.active() == 1U && selector.rate(1U) == 0.5 && selector.probe_ledger_ms() > 3.9,
+             "warm rate decides while cold wall consumes probe credit");
+
+    sp::ArmSelector expensive(cfg);
+    expensive.add("incumbent");
+    expensive.add("candidate");
+    for (unsigned pass = 0; pass < 3U; ++pass)
+        expensive.end_pass(expensive.begin_pass(), emitted, 10.0);
+    const auto cold = expensive.begin_pass();
+    AS_CHECK(cold == 1U, "first probe opens");
+    expensive.end_pass(cold, emitted, 40.0);
+    AS_CHECK(expensive.probing() == sp::ArmSelector::kNone && expensive.active() == 0U &&
+             expensive.rate(1U) == 0.0 && expensive.begin_pass() == 0U, "over-budget cold probe stops and backs off");
+}
+
 void test_wins_ties_lower_edge() {
     // an arm 5 % slower sits inside the inconclusive band (0.909..1.01 x the active rate) for its whole episode; wins_ties
     // must not hand it the decode (it keeps losing its probes); an equal arm still takes the tie
@@ -684,6 +721,7 @@ int main() {
     test_code_switch();
     test_regime_change();
     test_equal_arms_bounded();
+    test_cold_probe_warmup();
     test_wins_ties_lower_edge();
     test_context_limit();
     test_speculator_two_arms();

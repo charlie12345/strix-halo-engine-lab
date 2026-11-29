@@ -16,6 +16,7 @@ namespace strix::spec {
 ArmSelector::ArmSelector(ArmSelectorConfig config) : cfg_(std::move(config)) {
     cfg_.quiesce_retired = envcfg::flag("STRIX_SPEC_QUIESCE_RETIRED", cfg_.quiesce_retired,
                                         EnvFlagMatch::exact);
+    cfg_.warmup_passes = envcfg::number("STRIX_SPEC_ARM_WARMUP", cfg_.warmup_passes);
     if (!(cfg_.decay > 0.0 && cfg_.decay <= 1.0)) throw std::invalid_argument("ArmSelector: decay outside (0, 1]");
     if (!(cfg_.switch_in >= 1.0)) throw std::invalid_argument("ArmSelector: switch_in below 1");
     if (cfg_.probe_passes == 0U || cfg_.probe_passes_max < cfg_.probe_passes || cfg_.probe_every == 0U ||
@@ -132,13 +133,15 @@ std::size_t ArmSelector::begin_pass(std::uint64_t context, std::uint32_t rows) {
         if (j == active_) continue;
         const auto& b = arms_[j];
         if (a_tokens < b.min_tokens || a_tokens > b.max_tokens || !room(j)) continue;
+        const bool due = pass_ - b.last >= b.interval && ledger_ <= cfg_.probe_loss * run_ms_;
         bool go = false;
-        if (!(b.ms > 0.0)) {
+        if (b.ms > 0.0) {
+            go = a_rate < cfg_.drop * (b.tok / b.ms) || due;
+        } else if (cfg_.warmup_passes == 0U || b.stats.probes == 0U) {
             go = pass_ >= cfg_.first_probe;
         } else {
-            const bool regime = a_rate < cfg_.drop * (b.tok / b.ms);
-            const bool due = pass_ - b.last >= b.interval && ledger_ <= cfg_.probe_loss * run_ms_;
-            go = regime || due;
+            // A cold probe can exhaust its budget before recording a warm sample.
+            go = due;
         }
         if (go) {
             start_probe(j);
@@ -161,9 +164,12 @@ void ArmSelector::end_pass(std::size_t arm, std::span<const std::uint32_t> emitt
     ++pass_;
     run_ms_ += pass_ms;
     auto& x = arms_[arm];
-    x.tok = x.tok * cfg_.decay + n;
-    x.ms = x.ms * cfg_.decay + pass_ms;
-    x.n = x.n * cfg_.decay + 1.0;
+    const bool warm_sample = x.stats.passes >= cfg_.warmup_passes;
+    if (warm_sample) {
+        x.tok = x.tok * cfg_.decay + n;
+        x.ms = x.ms * cfg_.decay + pass_ms;
+        x.n = x.n * cfg_.decay + 1.0;
+    }
     x.last = pass_;
     ++x.stats.passes;
     x.stats.tokens += emitted.size();
@@ -174,8 +180,9 @@ void ArmSelector::end_pass(std::size_t arm, std::span<const std::uint32_t> emitt
     // base arm's measured rate, or (base not measured yet) under exit_tokens per pass on average (a block drafter that
     // still emits ~2 tokens a pass where it drafts keeps paying, its dry streaks are noise).
     const auto& base = arms_[base_];
-    const bool losing = base.ms > 0.0 && base.n > 0.0 ? x.tok / x.ms < base.tok / base.ms
-                                                      : x.n > 0.0 && x.tok / x.n < cfg_.exit_tokens;
+    const bool losing = base.ms > 0.0 && base.n > 0.0
+        ? (warm_sample ? x.tok / x.ms : (pass_ms > 0.0 ? n / pass_ms : 0.0)) < base.tok / base.ms
+        : (warm_sample ? x.tok / x.n : n) < cfg_.exit_tokens;
     const bool exit = cfg_.exit_after != 0U && x.dry >= cfg_.exit_after &&
                       (arm == probing_ || (arm != base_ && losing));
     const auto leave = [&] {
@@ -196,7 +203,7 @@ void ArmSelector::end_pass(std::size_t arm, std::span<const std::uint32_t> emitt
     const double net = n * ms_per_token - pass_ms;
     ep_net_ += net;
     if (net < 0.0) ledger_ -= net;
-    ++ep_n_;
+    if (warm_sample) ++ep_n_;
     if (exit) {  // the probe ends as lost (its losses are in the ledger)
         leave();
         probing_ = kNone;

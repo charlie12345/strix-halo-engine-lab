@@ -4204,7 +4204,10 @@ inline void apply_numerical_profile(
     // STRIX_GSQ_Q20_A8=1 admits GSQ-RCO content to the same profile (as in resolve_optimization_profile).
     const char* gsq_admit = std::getenv("STRIX_GSQ_Q20_A8");
     const bool gsq_content = gsq_admit && std::string_view(gsq_admit) == "1";
-    if (!has_q4k_a8_runtime || (content_identity != validated_model_content_identity && !gsq_content) ||
+    if (!has_q4k_a8_runtime)
+        throw std::invalid_argument("numerical profile requires the Q4K A8 runtime: this build lacks it, configure with "
+            "-DSTRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME=ON");
+    if ((content_identity != validated_model_content_identity && !gsq_content) ||
         !model.validate().empty() || model.hidden_size != canonical.hidden_size ||
         model.hidden_layers != canonical.hidden_layers || model.vocab_size != canonical.vocab_size ||
         model.hc_count != canonical.hc_count || model.hc_lowrank != canonical.hc_lowrank ||

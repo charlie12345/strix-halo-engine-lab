@@ -821,7 +821,7 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
         result.reason = std::move(reason);
         if (!baseline) inject(qpf2k::Organization{qpf2k::historical_items |
             (single_session_mtp ? qpf2k::bit(qpf2k::Item::dispatch_fuse) : 0U), ~0U});
-        if (o.prefill_profile_deferred && !o.numerical_profile_explicit) o.numerical_profile = dense_a8_profile;
+        if (o.prefill_profile_deferred && !o.numerical_profile_explicit && capabilities.a8_runtime) o.numerical_profile = dense_a8_profile;
         const auto schedule = result.environment.find("STRIX_QPF2K_SCHED");
         const bool injected_gsq = qpf2k::has_gsq_gate(manifest) && schedule != result.environment.end() &&
             !request.environment.contains("STRIX_QPF2K_SCHED");

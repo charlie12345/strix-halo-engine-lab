@@ -48,7 +48,7 @@ for number, line in enumerate(big.splitlines() + fp8.splitlines(), 1):
     if uses:
         assert any(scopes), f"unguarded E4M3 conversion at dense_big.cu + bound_fp8.cuh line {number}"
         conversions += len(uses)
-assert conversions >= 2, "expected E4M3 conversion instructions"
+assert conversions >= 1, "expected E4M3 conversion instructions"  # one guarded e4m3_pair helper serves every quantizer
 assert not scopes, "unbalanced preprocessor scopes"
 for marker, guard in (("cudaError_t dense_big_split(", "f8"), ("cudaError_t dense_big_gemm(", "a.f8")):
     function = big[big.index(marker):]

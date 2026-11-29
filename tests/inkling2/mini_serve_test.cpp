@@ -185,7 +185,10 @@ void admission() {
     require(owner.step() && cancelled->stats().finish == "cancelled" && owner.live() == 0U,
             "cancelled stream did not release its slot");
 
-    sv::CohortDecoder boundary(backend, config);
+    // A second decoder on its own backend: slot generations are per backend, so a fresh decoder (orders from 1 again)
+    // never shares slots another decoder already admitted.
+    FixtureCohort boundary_backend(std::make_unique<FixtureDecoder>(), 32U, 3U, slots);
+    sv::CohortDecoder boundary(boundary_backend, config);
     boundary.submit({1U, {1U, 0U}, 30U, {}});
     boundary.submit({2U, {1U, 0U}, 31U, {}});
     boundary.run();

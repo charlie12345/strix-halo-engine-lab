@@ -7,6 +7,7 @@
 // when the lead retires the arm (set_live(false): the frontier is then stale and the arm stays off for the request).
 #include "dspark_common/ernie_dspark_device.hpp"
 #include "ernie/hip/rank_device.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/spec/dspark_block_forward.hpp"
 
 #include <algorithm>
@@ -128,10 +129,7 @@ private:
     bool live_ = false;
     std::span<const float> embedding_;
     std::vector<float> noise_, streams_, host_;
-    bool host_taps_ = [] {
-        const char* v = std::getenv("STRIX_ERNIE_DSPARK_HOST_TAPS");
-        return v && v[0] == '1';
-    }();
+    bool host_taps_ = ::strix::envcfg::flag("STRIX_ERNIE_DSPARK_HOST_TAPS", false);
 };
 
 }  // namespace strix::ernie::device

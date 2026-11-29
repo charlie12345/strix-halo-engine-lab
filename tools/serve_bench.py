@@ -351,7 +351,6 @@ def burst_metrics(events):
     gaps = [b - a for times in text_times for a, b in zip(times, times[1:])]
     rates = [r["tok_s"] for r in done if r["tok_s"] is not None]
     ttft = [r["ttft_s"] for r in done]
-    latency = [r["last_token"] - r["arrival"] for r in done]
     restored = [r["restored_tokens"] for r in done if r["restored_tokens"] is not None]
     return dict(
         requests=len(requests), failed=len(requests) - len(done), output_tokens=tokens, wall_s=wall,

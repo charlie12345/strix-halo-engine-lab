@@ -554,7 +554,7 @@ inline bool decline_profile_lowbit_on_batching(Options& o, Env& environment) {
     w.method.clear();
     if (o.product_profile.is_turbo())
         environment[std::string(strix::profile::turbo::kCacheNamespaceEnv)] = o.product_profile.cache_namespace();
-    std::cerr << "turbo weights: " << w.note << '\n';
+    std::cerr << "turbo weights: TIER DOWNGRADE weights=native (" << w.note << ")" << '\n';
     return true;
 }
 inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request) {

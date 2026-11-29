@@ -191,20 +191,29 @@ struct Tables {
     unsigned pairs, rows, shared_group;
     unsigned tpairs;  // padded rows of the tile-major layout (v4); xt = [2][tpairs][6144], at = [tpairs][1536]
     unsigned fakeq;   // STRIX_MMX_FAKEQ_A4 (quality study): v4 transformed rows fake-quantised to A4 g64 before the FP16 store
-    // Group-wide call: row r lives in chunk r / seg_rows (seg_rows = 0: one buffer, the kernels' y / out arguments).
-    unsigned seg_rows;
+    // Group-wide call: row r lives in the chunk s with seg_row0[s] <= r < seg_row0[s + 1] (segments = 0: one buffer,
+    // the kernels' y / out arguments).
+    unsigned segments;
+    unsigned seg_row0[kPrefillMoeSegments + 1];
     const float* seg_y[kPrefillMoeSegments];
     float* seg_out[kPrefillMoeSegments];
 };
+// The chunk of row r of a group-wide call (row0: its first rows; at most kPrefillMoeSegments chunks).
+__device__ __forceinline__ unsigned moe_segment(const unsigned* row0, unsigned segments, unsigned r) {
+    unsigned s = 0;
+#pragma unroll
+    for (unsigned i = 1; i < kPrefillMoeSegments; ++i) s += i < segments && r >= row0[i] ? 1U : 0U;
+    return s;
+}
 __device__ __forceinline__ const float* moe_row_in(const float* y, const Tables& t, unsigned r) {
-    if (t.seg_rows == 0) return y + static_cast<std::size_t>(r) * kHidden;
-    const unsigned s = r / t.seg_rows;
-    return t.seg_y[s] + static_cast<std::size_t>(r - s * t.seg_rows) * kHidden;
+    if (t.segments == 0) return y + static_cast<std::size_t>(r) * kHidden;
+    const unsigned s = moe_segment(t.seg_row0, t.segments, r);
+    return t.seg_y[s] + static_cast<std::size_t>(r - t.seg_row0[s]) * kHidden;
 }
 __device__ __forceinline__ float* moe_row_out(float* out, const Tables& t, unsigned r) {
-    if (t.seg_rows == 0) return out + static_cast<std::size_t>(r) * kHidden;
-    const unsigned s = r / t.seg_rows;
-    return t.seg_out[s] + static_cast<std::size_t>(r - s * t.seg_rows) * kHidden;
+    if (t.segments == 0) return out + static_cast<std::size_t>(r) * kHidden;
+    const unsigned s = moe_segment(t.seg_row0, t.segments, r);
+    return t.seg_out[s] + static_cast<std::size_t>(r - t.seg_row0[s]) * kHidden;
 }
 
 // FAST_I4 fake-quant (quality study): FP16-exact values -> q * s of the A4 g64 quantiser (core/activation_quant.hpp).
@@ -1284,7 +1293,8 @@ struct DevOut {
     // per-chunk expert counts [segments][128] of seg_count_kernel.
     const std::uint32_t* seg_routes[kPrefillMoeSegments];
     unsigned* seg_count;
-    unsigned seg_rows, segments;
+    unsigned segments;
+    unsigned seg_row0[kPrefillMoeSegments + 1];
 };
 template <unsigned C> struct DevPolicyT {
     static constexpr unsigned kReal = ::strix::minimax::moe::opt::kExperts;
@@ -1301,9 +1311,9 @@ template <unsigned C> struct DevPolicyT {
         unsigned local = r;
         seg = 0;
         if constexpr (C > 1) {
-            seg = r / p.out.seg_rows;
-            local = r - seg * p.out.seg_rows;
-            const unsigned n = seg + 1U == p.out.segments ? p.rows - seg * p.out.seg_rows : p.out.seg_rows;
+            seg = moe_segment(p.out.seg_row0, p.out.segments, r);
+            local = r - p.out.seg_row0[seg];
+            const unsigned n = p.out.seg_row0[seg + 1U] - p.out.seg_row0[seg];
             ids = p.out.seg_routes[seg];
             weights = reinterpret_cast<const float*>(ids + std::size_t{n} * kTopE);
         }
@@ -1878,11 +1888,11 @@ void enqueue_device_moe(const PrefillMoeDeviceView& v, void* workspace, std::siz
 // Group-wide call: seg_count -> the planner over all rows with the split-class policy -> the same launches.
 void enqueue_group_moe(const PrefillMoeGroupView& v, void* workspace, std::size_t workspace_bytes, hipStream_t stream) {
     const unsigned T = v.rows, S = v.segments;
-    if (S == 0 || S > kPrefillMoeSegments || v.seg_rows == 0 || T <= (S - 1U) * v.seg_rows || T > S * v.seg_rows ||
-        T - (S - 1U) * v.seg_rows < prefill_moe_group_min_rows() || v.experts == nullptr)
+    if (S == 0 || S > kPrefillMoeSegments || v.row0[0] != 0U || v.row0[S] != T || v.experts == nullptr)
         throw std::invalid_argument("minimax prefill moe: invalid group view");
     for (unsigned c = 0; c < S; ++c)
-        if (v.y[c] == nullptr || v.routes[c] == nullptr || v.out[c] == nullptr)
+        if (v.y[c] == nullptr || v.routes[c] == nullptr || v.out[c] == nullptr || v.row0[c + 1U] < v.row0[c] ||
+            v.row0[c + 1U] - v.row0[c] < prefill_moe_group_min_rows())
             throw std::invalid_argument("minimax prefill moe: invalid group view");
     const DevLayout l = dev_layout(T, false, kGwClasses);
     if (workspace == nullptr || workspace_bytes < l.bytes) throw std::invalid_argument("minimax prefill moe: workspace too small");
@@ -1907,8 +1917,8 @@ void enqueue_group_moe(const PrefillMoeGroupView& v, void* workspace, std::size_
     a.out.bound_gu = prefill_moe_order().gate.splits;
     a.out.bound_dn = prefill_moe_order().down.splits;
     a.out.seg_count = reinterpret_cast<unsigned*>(ws + l.seg_count);
-    a.out.seg_rows = v.seg_rows;
     a.out.segments = S;
+    for (unsigned c = 0; c <= S; ++c) a.out.seg_row0[c] = v.row0[c];
     for (unsigned c = 0; c < S; ++c) a.out.seg_routes[c] = v.routes[c];
     const auto grids = class_grids(T, kGwClasses, S);
     for (unsigned c = 0; c < 16; ++c) a.out.grid[c] = grids[c];
@@ -1930,7 +1940,8 @@ void enqueue_group_moe(const PrefillMoeGroupView& v, void* workspace, std::size_
     t.rows = T;
     t.shared_group = GwPolicy::kExperts;
     t.tpairs = l.tpairs;
-    t.seg_rows = v.seg_rows;
+    t.segments = S;
+    for (unsigned c = 0; c <= S; ++c) t.seg_row0[c] = v.row0[c];
     for (unsigned c = 0; c < S; ++c) t.seg_y[c] = v.y[c], t.seg_out[c] = v.out[c];
     launch_device_planned(t, nullptr, nullptr, a.out.items, a.out.meta, grids, GwPolicy::kGuSlot, GwPolicy::kDnSlot,
                           prefill_gather_tok(), stream);

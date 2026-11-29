@@ -60,6 +60,20 @@ struct CohortNative {
         while (!run.prefill_unit(~0U, &next)) {}
         return next;
     }
+    // Grouped prompts (the decoder's prefill_group_first): the runner's multi-slot prefill; one task id per member, as
+    // the members' solo prefill calls would count them.
+    unsigned group_width() const { return run.eng.prefill_slots_width(); }
+    std::uint64_t group_member_rows() const { return run.eng.prefill_slots_member_rows(); }
+    bool int4_regime(std::uint64_t rows) const { return run.eng.prefill_int4_regime(rows); }
+    void prefill_group(std::span<const std::uint32_t> slots, std::span<const std::span<const std::uint32_t>> prompts,
+                       std::span<std::uint32_t> firsts) {
+        std::vector<mm::Engine::PrefillMember> members(slots.size());
+        for (std::size_t i = 0; i < slots.size(); ++i) members[i] = {slots[i], prompts[i], 0U};
+        const std::uint64_t generation0 = task + 1U;
+        task += members.size();
+        const auto next = run.prefill_slots(members, generation0);
+        std::copy(next.begin(), next.end(), firsts.begin());
+    }
     std::vector<std::uint32_t> step(std::span<const mm::Row> rows, std::uint32_t append) {
         auto next = run.step(rows, append);
         if (append != 0U) Runner::synchronize();  // as the private lead's step plan: appends complete before the next call

@@ -165,6 +165,35 @@ struct FakeEngine {
         if (c.size() < cap) c.resize(cap, 0U);
         c[pos] = token;
     }
+    // Grouped prefill (Engine::prefill_slots): units of group_width members, ONE call, the members' last rows are the
+    // readable rows in order. 0 = the engine offers none.
+    unsigned width = 0;
+    std::uint64_t member_rows = 64;
+    unsigned group_width() const { return width; }
+    std::uint64_t group_member_rows() const { return member_rows; }
+    bool int4_regime(std::uint64_t rows) const { return rows >= 48U; }
+    void prefill_group(std::span<const std::uint32_t> slots, std::span<const std::span<const std::uint32_t>> prompts,
+                       std::span<std::uint32_t> firsts) {
+        if (width < 2U || slots.size() < 2U || slots.size() > 8U || prompts.size() != slots.size() ||
+            firsts.size() != slots.size())
+            throw std::logic_error("fake engine: a grouped prefill of 2 .. 8 members");
+        std::string call = "G";
+        last.clear();
+        for (std::size_t i = 0; i < slots.size(); ++i) {
+            if (prompts[i].empty() || prompts[i].size() > member_rows || int4_regime(prompts[i].size()))
+                throw std::logic_error("fake engine: a grouped member outside one EXL3 chunk");
+            call += " " + std::to_string(slots[i]) + ":";
+            for (std::size_t j = 0; j < prompts[i].size(); ++j) {
+                write(slots[i], j, prompts[i][j]);
+                call += (j == 0 ? "" : ",") + std::to_string(prompts[i][j]);
+            }
+            last.emplace_back(slots[i], prompts[i].size() - 1U);
+            firsts[i] = greedy_at(cache[slots[i]], prompts[i].size() - 1U);
+        }
+        collective(call);
+        groups.push_back(static_cast<std::uint32_t>(slots.size()));
+    }
+    std::vector<std::uint32_t> groups;  // members of each grouped prefill call
     std::uint32_t prefill(std::uint32_t slot, std::span<const std::uint32_t> tokens, std::uint64_t pos0, bool context) {
         if (context && (!has_drafter || !taps)) throw std::logic_error("fake engine: a drafter context without taps");
         std::string call = "P " + std::to_string(slot) + " " + std::to_string(pos0) + (context ? " c" : "");
@@ -288,11 +317,13 @@ void collect(sv::CohortDecoder& decoder, std::vector<sv::CohortResult>& results)
 }
 
 // Both ranks through the production assembly (make_lead / follow) over one pipe.
-void run_pair(Run& run, const std::vector<sv::CohortRequest>& reqs, const mc::Options& options, bool windows = false) {
+void run_pair(Run& run, const std::vector<sv::CohortRequest>& reqs, const mc::Options& options, bool windows = false,
+              unsigned group_width = 0) {
     const std::uint64_t cap = options.capacity;
     Pipe pipe;
     run.rank0 = FakeEngine(0, true, &pipe, cap);
     run.rank1 = FakeEngine(1, true, &pipe, cap);
+    run.rank0.width = run.rank1.width = group_width;
     run.rank0.has_drafter = run.rank1.has_drafter = options.drafter_inflight != 0U;
     run.rank0.taps = run.rank1.taps = options.taps_always;
     std::thread follower([&] {
@@ -671,6 +702,72 @@ void pair_prefix_reuse() {
                                std::to_string(keepalives) + ")");
 }
 
+// Grouped prompt prefill (Decoder::prefill_group_first through the shared scheduler and the pair replica): every lane's
+// ids == its solo run (greedy) and == the ungrouped route (sampled: member i's score row is row i), both ranks make the
+// same calls, and the burst's prompts run in grouped calls of at most 8 members.
+void pair_grouped() {
+    for (const std::uint32_t n : {2U, 4U, 8U}) {
+        const std::string tag = "pair grouped C" + std::to_string(n) + ": ";
+        const auto reqs = requests(n, 0U, false);
+        Run run;
+        run_pair(run, reqs, opts(256, false), false, 4U);
+        check(run.follower_error.empty(), tag + "rank 1 ended cleanly (" + run.follower_error + ")");
+        check(run.results.size() == n, tag + "every request finished");
+        for (std::size_t i = 0; i < std::min<std::size_t>(n, run.results.size()); ++i) {
+            check(run.results[i].error.empty() && run.results[i].first_from_prefill, tag + "first id from the prefill");
+            check(run.results[i].ids == solo_greedy(reqs[i], 256), tag + "request " + std::to_string(i + 1) + " ids == solo");
+        }
+        check(!run.rank0.trace.empty() && run.rank1.trace == run.rank0.trace, tag + "rank 1 makes rank 0's calls in order");
+        check(!run.rank0.mismatch && !run.rank1.mismatch, tag + "every collective call agreed");
+        std::uint32_t grouped = 0;
+        for (const auto g : run.rank0.groups) {
+            check(g >= 2U && g <= 8U, tag + "a group holds 2 .. 8 members");
+            grouped += g;
+        }
+        const auto solo = std::count_if(run.rank0.trace.begin(), run.rank0.trace.end(),
+                                        [](const std::string& t) { return t[0] == 'P'; });
+        check(grouped + static_cast<std::uint32_t>(solo) == n, tag + "every prompt read once (grouped or solo)");
+        check(grouped == n, tag + "the burst's prompts all ran grouped (" + std::to_string(grouped) + " of " +
+                                std::to_string(n) + ", " + std::to_string(run.rank0.groups.size()) + " calls)");
+        std::cout << tag << run.rank0.groups.size() << " grouped call(s), " << grouped << " members, " << solo << " solo\n";
+    }
+    {  // sampled lanes read their member row: the same ids as the ungrouped route
+        const auto reqs = requests(6, 2U, false);
+        Run grouped, plain;
+        run_pair(grouped, reqs, opts(256, true), false, 4U);
+        run_pair(plain, reqs, opts(256, true), false, 0U);
+        check(!grouped.rank0.groups.empty() && plain.rank0.groups.empty(), "pair grouped sampled: grouped vs plain route");
+        check(grouped.results.size() == 6U && plain.results.size() == 6U, "pair grouped sampled: every request finished");
+        for (std::size_t i = 0; i < std::min(grouped.results.size(), plain.results.size()); ++i)
+            check(grouped.results[i].ids == plain.results[i].ids,
+                  "pair grouped sampled: request " + std::to_string(i + 1) + " ids == ungrouped route");
+        check(grouped.rank1.trace == grouped.rank0.trace, "pair grouped sampled: rank 1 makes rank 0's calls");
+    }
+    {  // drafter: one live context at most (the default) groups and retires every context; two offer no groups
+        const auto reqs = requests(4, 0U, false);
+        Run one, two;
+        run_pair(one, reqs, opts(256, false, 1U), false, 4U);
+        run_pair(two, reqs, opts(256, false, 2U), false, 4U);
+        check(!one.rank0.groups.empty(), "pair grouped drafter 1: grouped");
+        check(two.rank0.groups.empty(), "pair grouped drafter 2: no groups (contexts may live on two lanes)");
+        for (std::size_t i = 0; i < std::min<std::size_t>(4U, one.results.size()); ++i)
+            check(one.results[i].ids == solo_greedy(reqs[i], 256), "pair grouped drafter 1: ids == solo");
+        check(one.rank1.trace == one.rank0.trace && !one.rank0.mismatch, "pair grouped drafter 1: ranks agree");
+    }
+    {  // a long prompt (another route class) runs alone
+        auto reqs = requests(3, 0U, false);
+        reqs[1].prompt.resize(50U, 7U);
+        Run run;
+        run_pair(run, reqs, opts(256, false), false, 4U);
+        for (std::size_t i = 0; i < std::min<std::size_t>(3U, run.results.size()); ++i)
+            check(run.results[i].ids == solo_greedy(reqs[i], 256), "pair grouped long prompt: ids == solo");
+        const auto solo = std::count_if(run.rank0.trace.begin(), run.rank0.trace.end(), [](const std::string& t) {
+            return t.rfind("P ", 0) == 0 && t.find(" 7 7 7") != std::string::npos;
+        });
+        check(solo == 1, "pair grouped long prompt: the INT4-regime prompt ran alone");
+    }
+}
+
 void decoder_contract() {
     FakeEngine engine(0, false, nullptr, 64);
     mc::Decoder<FakeEngine> decoder(engine, opts(64, false));
@@ -705,12 +802,35 @@ void decoder_contract() {
     check(decoder.frontier(0U) == 5U, "decoder: a discard leaves the frontier");
     decoder.release_slot(0U);
     check(decoder.frontier(0U) == 0U, "decoder: release resets the slot");
+    check(decoder.prefill_group_capacity().members == 0U, "decoder: no engine unit, no groups");
+    engine.width = 4U;
+    check(decoder.prefill_group_capacity().members == 2U && decoder.prefill_group_capacity().passes == 1U,
+          "decoder: group capacity = the lanes, units of the engine width");
+    check(decoder.prefill_route_class(20U) == mc::kRouteGroup && decoder.prefill_route_class(48U) == mc::kRouteSolo &&
+              decoder.prefill_route_class(65U) == mc::kRouteSolo,
+          "decoder: route class (one EXL3 chunk groups)");
+    const std::uint32_t same[] = {1U, 1U};
+    const std::span<const std::uint32_t> two[] = {prompt, prompt};
+    std::uint32_t firsts[2] = {};
+    threw = false;
+    try {
+        decoder.prefill_group_first(same, two, firsts);
+    } catch (const std::logic_error&) {
+        threw = true;
+    }
+    check(threw, "decoder: a slot twice in one group is refused");
+    const std::uint32_t pair_slots[] = {1U, 0U};
+    decoder.prefill_group_first(pair_slots, two, firsts);
+    check(decoder.frontier(0U) == 3U && decoder.frontier(1U) == 3U && engine.last.size() == 2U &&
+              engine.last[0].first == 1U && engine.last[1].first == 0U,
+          "decoder: a group sets every member's frontier; its score rows are the members in order");
 }
 
 }  // namespace
 
 int main() {
     decoder_contract();
+    pair_grouped();
     pair_prefix_reuse();
     admission_hooks();
     session_pair();

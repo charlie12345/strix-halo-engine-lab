@@ -131,13 +131,15 @@ struct PrefillMoeDeviceView {
 };
 bool prefill_moe_device_plan(std::uint32_t rows);
 // Group-wide device-planned call: the MoE of one layer over all chunks of a prefill group at once (chunk c = rows
-// [c x seg_rows, ...) of the call, every chunk but the last full). An expert's weights are decoded once for the
-// group's rows instead of once per chunk; the plan keeps each row's per-chunk K splits (rows merge per expert and split
-// class), so every chunk's output is bitwise that of its own enqueue_prefill_moe_device call. Every chunk needs at
-// least prefill_moe_group_min_rows() rows; the workspace is prefill_moe_group_workspace_bound(rows). EXL3 only.
+// [row0[c], row0[c + 1]) of the call, row0[0] = 0, row0[segments] = rows; the chunks of one prompt, or the whole
+// prompts of several slots). An expert's weights are decoded once for the group's rows instead of once per chunk; the
+// plan keeps each row's per-chunk K splits (rows merge per expert and split class), so every chunk's output is bitwise
+// that of its own enqueue_prefill_moe_device call. Every chunk needs at least prefill_moe_group_min_rows() rows; the
+// workspace is prefill_moe_group_workspace_bound(rows). EXL3 only.
 inline constexpr unsigned kPrefillMoeSegments = 8;
 struct PrefillMoeGroupView {
-    std::uint32_t rows = 0, segments = 0, seg_rows = 0;
+    std::uint32_t rows = 0, segments = 0;
+    std::uint32_t row0[kPrefillMoeSegments + 1] = {};      // chunk c = rows [row0[c], row0[c + 1]) of the call
     const float* y[kPrefillMoeSegments] = {};               // per chunk: rows x 6144 normed hidden (device)
     const std::uint32_t* routes[kPrefillMoeSegments] = {};  // per chunk: the router layout of PrefillMoeDeviceView
     float* out[kPrefillMoeSegments] = {};                   // per chunk: rows x 6144 (device)

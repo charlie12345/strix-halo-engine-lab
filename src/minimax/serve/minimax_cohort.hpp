@@ -6,6 +6,9 @@
 // file binds the engine's calls to the FixedKvCohort decoder traits and assembles the two rank sides:
 //  - prefill_slot_first: one request's WHOLE prompt in one engine prefill (the prompt slice covers the context), the
 //    first id is the prefill's greedy pick (the emits-first route, as the private lead's prefill units).
+//  - prefill_group_first: whole cold prompts of several lanes in the engine's multi-slot prefill (Engine::prefill_slots:
+//    units of the interleaved prefill group width, one head call; each member == its prefill_slot_first run), offered
+//    through prefill_group_capacity / prefill_route_class to the shared scheduler's plan_prefill_group.
 //  - decode_slots: ONE engine step of <= 8 rows {slot, token, frontier} for the lanes of a round.
 //  - stage_slot_rows / commit_slot_rows: the draft windows of several lanes (the shared context drafts, the private
 //    lead's prompt lookup, and the device drafter's) in ONE engine step; the KV is positional, so a commit only moves
@@ -26,6 +29,9 @@
 // Native is the engine's call surface (the production binding wraps the runner; tests bind a host fake):
 //   std::uint32_t slots() const;  bool drafter() const;  void set_taps(bool on);  void retire(std::uint32_t mask);
 //   std::uint32_t prefill(std::uint32_t slot, std::span<const std::uint32_t> tokens, std::uint64_t pos0, bool context);
+//   unsigned group_width() const;  std::uint64_t group_member_rows() const;  bool int4_regime(std::uint64_t rows) const;
+//   void prefill_group(std::span<const std::uint32_t> slots, std::span<const std::span<const std::uint32_t>> prompts,
+//                      std::span<std::uint32_t> firsts);
 //   std::vector<std::uint32_t> step(std::span<const engine::Row> rows, std::uint32_t append);
 //   void draft(std::uint32_t slot, std::uint32_t anchor, std::uint64_t pos, std::vector<std::uint32_t>& tokens,
 //              std::vector<double>& probability);
@@ -37,6 +43,7 @@
 #include "minimax/dspark/minimax_auto.hpp"
 #include "minimax/dspark/minimax_dspark.hpp"
 #include "strix/dist/exchange_transport.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/minimax/prefill_types.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/cohort_session.hpp"
@@ -61,6 +68,13 @@
 namespace strix::minimax::serve::cohort {
 
 inline constexpr std::uint32_t kStepRows = 8;  // Engine::step: at most 8 rows per call (one per slot plus drafts)
+// Prompt route classes of the grouped prefill (bits: PrefillGroupCapacity::rejected_class_mask): a prompt of one engine
+// chunk on the EXL3 route groups; a longer prompt or one in the INT4 regime runs alone.
+inline constexpr std::uint32_t kRouteGroup = 1U, kRouteSolo = 2U;
+// The family's short-prompt limit for grouping (PrefillGroupPolicy::short_rows: prompts below it group). A pair pass
+// has a large fixed part (198-row prompt 830 ms, 8K 1.49 ms/row: fit ~550 ms + ~1.4 ms/row): grouping saves one fixed
+// part per member and holds the first member's first id for the unit; at 1024 rows the fixed part is still ~28 %.
+inline constexpr std::uint32_t kGroupShortRows = 1025U;
 
 // Both ranks build the decoder with the same options (pair-agreed data: capacity, drafter mode and in-flight cap).
 struct Options {
@@ -161,6 +175,69 @@ public:
         context_[slot] = context;
         last_rows_ = 1U;  // the prefill's last row is the readable score row 0
         return next;
+    }
+
+    // Grouped whole prompts (FixedKvCohort's emits-first group route): the engine's multi-slot prefill. Each member's
+    // state and first id are those of prefill_slot_first(slot, prompt, true): cold prompts only (a restored prefix
+    // restarts one lane's prefill, the scheduler never groups it), and no member keeps a drafter context: a group
+    // admits >= 2 lanes, so with drafter_inflight <= 1 the solo calls would have retired every context before any
+    // decode (the admission rule of prefill_slot_first). A drafter allowing more live contexts offers no groups.
+    // Score rows: member i is row i (sample_slot_rows reads them like a step's rows).
+    [[nodiscard]] strix::serve::PrefillGroupCapacity prefill_group_capacity() const {
+        strix::serve::PrefillGroupCapacity c;
+        const unsigned width = native_.group_width();
+        if (width < 2U || (drafter_enabled() && options_.drafter_inflight >= 2U)) {
+            c.members = 0U;
+            c.reason = width < 2U ? "minimax: no interleaved multi-slot prefill unit" : "minimax: drafter contexts on >= 2 lanes";
+            return c;
+        }
+        const std::uint64_t lanes = std::min<std::uint64_t>(frontier_.size(), kStepRows);  // one head call's rows
+        c.members = lanes;
+        c.member_rows = native_.group_member_rows();
+        c.rows = lanes * c.member_rows;
+        c.passes = static_cast<std::uint32_t>((lanes + width - 1U) / width);  // engine units of `width` members
+        c.rejected_class_mask = kRouteSolo;
+        c.reason = "minimax multi-slot prefill (one engine chunk per member, EXL3)";
+        return c;
+    }
+    [[nodiscard]] std::uint32_t prefill_route_class(std::uint64_t rows) const {
+        return rows == 0U || rows > native_.group_member_rows() || native_.int4_regime(rows) ? kRouteSolo : kRouteGroup;
+    }
+    void prefill_group_first(std::span<const std::uint32_t> slots, std::span<const std::span<const std::uint32_t>> prompts,
+                             std::span<std::uint32_t> firsts) {
+        if (slots.size() < 2U || slots.size() > kStepRows || prompts.size() != slots.size() || firsts.size() != slots.size())
+            throw std::logic_error("minimax cohort: a prompt group holds 2 .. 8 members");
+        for (std::size_t i = 0; i < slots.size(); ++i) {
+            check_slot(slots[i]);
+            if (restored_[slots[i]] != 0U) throw std::logic_error("minimax cohort: a grouped prompt starts cold");
+            if (prompts[i].empty() || prefill_route_class(prompts[i].size()) != kRouteGroup)
+                throw std::invalid_argument("minimax cohort: a grouped prompt outside the group route");
+            for (std::size_t j = 0; j < i; ++j)
+                if (slots[j] == slots[i]) throw std::logic_error("minimax cohort: a slot twice in one group");
+        }
+        if (prefill_group_capacity().members < 2U) throw std::logic_error("minimax cohort: no grouped prefill offered");
+        resolve_stage();
+        if (drafter_enabled()) {  // the outcome of the solo admissions: every context retired (live lanes and members)
+            std::uint32_t mask = 0;
+            for (std::size_t s = 0; s < context_.size(); ++s)
+                if (context_[s]) mask |= 1U << s;
+            if (mask != 0U) retire(mask);
+        }
+        for (const auto slot : slots) {
+            retained_[slot].clear();
+            wants_[slot] = false;
+        }
+        sync_taps(false);
+        native_.prefill_group(slots, prompts, firsts);
+        for (std::size_t i = 0; i < slots.size(); ++i) {
+            const auto slot = slots[i];
+            frontier_[slot] = prompts[i].size();
+            prefilled_[slot] = options_.reuse_rows == 0U ? 0U : frontier_[slot] - frontier_[slot] % options_.reuse_rows;
+            pending_[slot] = firsts[i];
+            live_[slot] = true;
+            context_[slot] = false;
+        }
+        last_rows_ = static_cast<std::uint32_t>(slots.size());
     }
 
     void decode_slots(const std::vector<std::uint32_t>& slots, std::span<const std::uint32_t> tokens,
@@ -461,6 +538,15 @@ std::unique_ptr<Backend<Native>> make_backend(Native& native, std::uint32_t lane
     c.prompt_slice = context_positions(capacity);
     c.prompt_share = 0.0;
     c.burst_admission = true;
+    // Grouped whole prompts (Decoder::prefill_group_first): default on; STRIX_SERVE_PREFILL_GROUP=0 keeps one prefill per
+    // prompt (STRIX_SERVE_PREFILL_GROUP_MEMBERS / _ROWS narrow it). A group stays within the engine's capacity.
+    const auto env = [](const char* name) {
+        const char* v = strix::envcfg::text(name);
+        return std::string(v == nullptr ? "" : v);
+    };
+    c.prompt_group = strix::serve::PrefillGroupPolicy::from_env(env, strix::serve::PrefillGroupPolicy::Mode::automatic,
+                                                                kGroupShortRows);
+    if (env("STRIX_SERVE_PREFILL_GROUP_ROWS").empty()) c.prompt_group.max_rows = kStepRows * (kGroupShortRows - 1U);
     c.max_draft_by_live = {c.max_draft, c.max_draft, 0U};
     if (!windows) {
         c.context_draft = false;

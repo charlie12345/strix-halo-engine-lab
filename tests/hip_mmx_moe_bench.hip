@@ -1585,19 +1585,30 @@ struct Bench {
     // Group-wide call (enqueue_prefill_moe_group) == one enqueue_prefill_moe_device call per chunk, bitwise.
     struct GroupFix {
         unsigned T = 0, S = 0, seg = 0;
+        std::vector<unsigned> row0;  // chunk c = rows [row0[c], row0[c + 1])
         Prefill q{};
         opt::ExpertSlices* ex_d = nullptr;
         std::uint32_t* routes_d[opt::kPrefillMoeSegments] = {};
         float *out_ref = nullptr, *out_grp = nullptr;
         void *ws_chunk = nullptr, *ws_group = nullptr;
         std::size_t chunk_bytes = 0, group_bytes = 0;
-        unsigned rows(unsigned c) const { return std::min(seg, T - c * seg); }
+        unsigned rows(unsigned c) const { return row0[c + 1U] - row0[c]; }
     };
+    // Chunks of `sizes` rows (seg = the largest: the per-chunk workspace); uniform groups pass seg x (S - 1) + last.
     GroupFix make_group(unsigned seg, unsigned S, unsigned last, bool real_routes) {
+        std::vector<unsigned> sizes(S, seg);
+        sizes.back() = last;
+        return make_group(sizes, real_routes);
+    }
+    GroupFix make_group(const std::vector<unsigned>& sizes, bool real_routes) {
         GroupFix f;
-        f.seg = seg;
-        f.S = S;
-        f.T = (S - 1U) * seg + last;
+        f.S = static_cast<unsigned>(sizes.size());
+        f.row0.assign(1, 0U);
+        for (const unsigned n : sizes) {
+            f.row0.push_back(f.row0.back() + n);
+            f.seg = std::max(f.seg, n);
+        }
+        f.T = f.row0.back();
         f.q = make_prefill(f.T);
         if (real_routes && !o.routes.empty()) {
             if (route_file.empty()) {
@@ -1617,7 +1628,7 @@ struct Bench {
             std::vector<std::uint32_t> routes(std::size_t{n} * 8);
             for (unsigned t = 0; t < n; ++t)
                 for (unsigned k = 0; k < 4; ++k) {
-                    const std::size_t g = std::size_t{c} * seg + t;
+                    const std::size_t g = std::size_t{f.row0[c]} + t;
                     const unsigned src = (k + t) % 4U;  // rotated slots
                     routes[std::size_t{t} * 4 + k] = f.q.ids[g * 4 + src];
                     std::memcpy(&routes[std::size_t{n} * 4 + std::size_t{t} * 4 + k], &f.q.w4[g * 4 + src], 4);
@@ -1627,7 +1638,7 @@ struct Bench {
         }
         f.out_ref = dalloc<float>(std::size_t{f.T} * H);
         f.out_grp = dalloc<float>(std::size_t{f.T} * H);
-        f.chunk_bytes = opt::prefill_moe_workspace_bound(seg);
+        f.chunk_bytes = opt::prefill_moe_workspace_bound(f.seg);
         f.group_bytes = opt::prefill_moe_group_workspace_bound(f.T);
         hip_ok(hipMalloc(&f.ws_chunk, f.chunk_bytes), "chunk ws");
         hip_ok(hipMalloc(&f.ws_group, f.group_bytes), "group ws");
@@ -1646,11 +1657,11 @@ struct Bench {
         for (unsigned c = 0; c < f.S; ++c) {
             opt::PrefillMoeDeviceView dv;
             dv.rows = f.rows(c);
-            dv.y = f.q.yy + std::size_t{c} * f.seg * H;
+            dv.y = f.q.yy + std::size_t{f.row0[c]} * H;
             dv.routes = f.routes_d[c];
             dv.experts = f.ex_d;
             dv.shared = L.shared;
-            dv.out = f.out_ref + std::size_t{c} * f.seg * H;
+            dv.out = f.out_ref + std::size_t{f.row0[c]} * H;
             opt::enqueue_prefill_moe_device(dv, f.ws_chunk, f.chunk_bytes, nullptr);
         }
     }
@@ -1658,11 +1669,11 @@ struct Bench {
         opt::PrefillMoeGroupView gv;
         gv.rows = f.T;
         gv.segments = f.S;
-        gv.seg_rows = f.seg;
+        for (unsigned c = 0; c <= f.S; ++c) gv.row0[c] = f.row0[c];
         for (unsigned c = 0; c < f.S; ++c) {
-            gv.y[c] = f.q.yy + std::size_t{c} * f.seg * H;
+            gv.y[c] = f.q.yy + std::size_t{f.row0[c]} * H;
             gv.routes[c] = f.routes_d[c];
-            gv.out[c] = f.out_grp + std::size_t{c} * f.seg * H;
+            gv.out[c] = f.out_grp + std::size_t{f.row0[c]} * H;
         }
         gv.experts = f.ex_d;
         gv.shared = L.shared;
@@ -1686,6 +1697,28 @@ struct Bench {
             std::printf("prefill group test seg=%u chunks=%u last=%u %s: %s (ws %.1f MB vs chunk %.1f MB)\n", k.seg, k.S, k.last,
                         k.real ? "routes" : "router", same ? "bitwise" : "DIFF", static_cast<double>(f.group_bytes) / 1e6,
                         static_cast<double>(f.chunk_bytes) / 1e6);
+            std::fflush(stdout);
+            free_group(f);
+        }
+        // Ragged chunks (whole prompts of several slots in one unit, serve multi-slot prefill): every chunk any length
+        // >= prefill_moe_group_min_rows(), bitwise its own call.
+        const std::vector<unsigned> ragged[] = {{198, 198, 198, 198}, {198, 197, 120, 230, 198, 198, 199, 97},
+                                                {97, 4096, 300}, {1500, 198}};
+        for (const auto& sizes : ragged) {
+            GroupFix f = make_group(sizes, true);
+            group_chunks(f);
+            hip_ok(hipMemsetAsync(f.out_grp, 0xff, std::size_t{f.T} * H * 4, nullptr), "poison");
+            group_call(f);
+            hip_ok(hipDeviceSynchronize(), "group");
+            opt::prefill_moe_device_check();
+            std::size_t at = 0;
+            const auto a = d2h(f.out_ref, std::size_t{f.T} * H), b = d2h(f.out_grp, std::size_t{f.T} * H);
+            const bool same = same_bits(a, b, &at);
+            std::string label;
+            for (const unsigned n : sizes) label += (label.empty() ? "" : ",") + std::to_string(n);
+            check(same, "prefill group ragged " + label + " differs at " + std::to_string(at));
+            std::printf("prefill group test ragged=%s: %s
+", label.c_str(), same ? "bitwise" : "DIFF");
             std::fflush(stdout);
             free_group(f);
         }

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "strix/serve/step_planner.hpp"
+
 // Rank-0 scheduling arithmetic. All times are milliseconds; no device or wall-clock reads.
 #include <algorithm>
 #include <array>
@@ -226,30 +228,11 @@ inline double gap_ms(const char* value) {
         throw std::invalid_argument("STRIX_MM_SERVE_GAP_MS: finite milliseconds >= 1 required");
     return n;
 }
-// No service target may override a decoder deadline. Margin covers control/setup and host tail;
-// these are predictions, not a hard bound on an indivisible device operation.
+// Per-engine margin for paired control and the host tail.
 inline constexpr double control_margin_ms = 20;
-inline double remaining_ms(double gap, double cycle, double waited, double margin = 0) {
-    if (!std::isfinite(gap) || !std::isfinite(cycle) || !std::isfinite(waited) || !std::isfinite(margin)) return 0;
-    return std::max(0.0, gap - std::max(0.0, cycle) - std::max(0.0, waited) - std::max(0.0, margin));
-}
-inline bool runs_whole(bool fresh, double predicted, double service, bool decoding, double gap, double cycle,
-                       double waited, double margin = 0) {
-    if (!std::isfinite(predicted) || predicted < 0) return false;
-    if (!decoding && service <= 0) return true;
-    const double budget = decoding ? remaining_ms(gap, cycle, waited, margin) : service;
-    return fresh && predicted <= budget;
-}
-inline unsigned unit_layers(double service, bool decoding, double gap, double cycle,
-                            double fixed, double layer, double waited = 0, double margin = 0) {
-    const double budget = decoding ? remaining_ms(gap, cycle, waited, margin) :
-                          service > 0 ? service : std::numeric_limits<double>::infinity();
-    if (!std::isfinite(budget)) return ~0U;
-    // Zero means decode first. Only the caller may force one indivisible layer AFTER a decode
-    // when even a fresh deadline cannot fit it (a documented unavoidable target overrun).
-    const double n = std::floor(std::max(0.0, budget - fixed) / std::max(0.001, layer));
-    return static_cast<unsigned>(std::clamp(n, 0.0, static_cast<double>(std::numeric_limits<unsigned>::max())));
-}
+using ::strix::serve::remaining_ms;
+using ::strix::serve::runs_whole;
+using ::strix::serve::unit_layers;
 // One level, two children, and a returned parent unit between children. No clock reads.
 struct NestQuota {
     unsigned children = 0;

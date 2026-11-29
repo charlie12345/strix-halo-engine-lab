@@ -95,8 +95,25 @@ inline std::string file(const Value::Table& t, std::string_view key) {
     if (const auto it = t.find("adapter"); it != t.end()) {
         const auto* sub = std::get_if<Value::Table>(&it->second.data);
         if (!sub) bad("adapter", "must be a table");
-        for (const auto& [key, value] : *sub) { if (key != "file") bad("adapter." + key, "unknown field"); (void)value; }
+        for (const auto& [key, value] : *sub) {
+            if (key != "file" && key != "trained_passes" && key != "omega" && key != "omega_min_passes" &&
+                key != "lora_alpha")
+                bad("adapter." + key, "unknown field");
+            (void)value;
+        }
         s.adapter = file(*sub, "adapter");
+        // The depth the adapter was trained at (its conditioning slots saturate there) and the extrapolation after the
+        // last pass (omega on thinking rows from omega_min_passes passes on; 0 = none): data of the checkpoint.
+        s.adapter_trained_passes = count(*sub, "trained_passes", false, s.passes_max, 1);
+        if (s.adapter_trained_passes > s.passes_max) bad("adapter.trained_passes", "exceeds passes_max");
+        if (const auto o = sub->find("omega"); o != sub->end()) {
+            if (const auto* d = std::get_if<double>(&o->second.data)) s.adapter_omega = *d;
+            else if (const auto* n = std::get_if<std::int64_t>(&o->second.data)) s.adapter_omega = static_cast<double>(*n);
+            else bad("adapter.omega", "must be a number");
+            if (!(s.adapter_omega >= 0.0 && s.adapter_omega <= 1.0)) bad("adapter.omega", "must be within [0, 1]");
+        }
+        s.adapter_omega_min_passes = count(*sub, "omega_min_passes", false, 2, 2);
+        s.adapter_lora_alpha = count(*sub, "lora_alpha", false, 0, 1);
     }
     if (const auto it = t.find("drafter"); it != t.end()) {
         const auto* sub = std::get_if<Value::Table>(&it->second.data);

@@ -36,6 +36,9 @@
 #include "strix/pair/split_plan.hpp"
 #include "strix/pair/tp_inputs.hpp"
 #include "strix/qwen35/hip_engine.hpp"
+#include "strix/core/loop_adapter_file.hpp"
+#include "strix/core/loop_spec.hpp"
+#include "strix/profile/loop.hpp"
 #include "strix/qwen35/prefill_windows.hpp"
 #include "strix/profiles/qwen_dense_hip.hpp"
 #include "strix/qwen35/hip_spec_defaults.hpp"
@@ -103,6 +106,10 @@ int main(int argc, char** argv) try {
     double tp_gap_us = -1.0;       // --tp-gap-us: measured host gap per join of the staged route (a receipt value); < 0 = unknown
     bool tp_force = false;
     std::string state_in, state_out;  // --state-in / --state-out: prompt state image (strix/session/state_image.hpp)
+    // Looped depth: --loop off|N|auto (env STRIX_LOOP) over the [loop] section of --loop-spec MODEL.toml, the adapter
+    // sidecar --loop-adapter FILE (default: the [loop.adapter] file beside the GGUF), --loop-think OPEN,CLOSE token ids
+    // of the thinking block (the extrapolation runs on its rows; none without them).
+    std::string loop_text, loop_spec_path, loop_adapter_path, loop_think;
     hip_profile::KvFlags kv_flags;  // --kv / --decode-attn (hip_profile::resolve_decode_kv)
     for (std::size_t i = 0; i < args.size(); ++i) {
         const auto& a = args[i];
@@ -151,6 +158,10 @@ int main(int argc, char** argv) try {
         // windows are batch-invariant in EXACT, so the continued run is the uninterrupted one. One rank, no MTP, one pass.
         else if (a == "--state-in") state_in = next();
         else if (a == "--state-out") state_out = next();
+        else if (a == "--loop") { loop_text = next(); (void)strix::profile::loop::parse_value_text(loop_text); }
+        else if (a == "--loop-spec") loop_spec_path = next();
+        else if (a == "--loop-adapter") loop_adapter_path = next();
+        else if (a == "--loop-think") loop_think = next();
         else throw std::invalid_argument("unknown flag " + a);
     }
     // The profile resolves for this run (before load): prompt length, device class and product, the IU4 pack, one rank.
@@ -181,6 +192,24 @@ int main(int argc, char** argv) try {
     hip_profile::apply_window(hip_profile::App::decode, profile, pf);  // the window the profile applied runs
     const auto decode_kv = hip_profile::resolve_decode_kv(profile.profile, kv_flags);
     strix::session::kv_precision::emit_receipt(decode_kv.kv, stdout);
+    // Looped depth: one resolver with the launchers (strix/profile/loop.hpp); this engine executes a depth != native
+    // only with the adapter loaded (HipEngine::load_loop_adapter below), one rank, no MTP, no state image.
+    std::optional<strix::profile::loop::Decision> loop;
+    strix::core::LoopSpec loop_spec;
+    if (!loop_spec_path.empty()) {
+        loop_spec = strix::core::loop_spec(strix::model_description::load(loop_spec_path));
+        loop = loop_text.empty() ? strix::profile::loop::from_environment(loop_spec, profile.profile)
+                                 : strix::profile::loop::resolve(loop_spec, profile.profile, loop_text.c_str(), nullptr);
+    } else if (!loop_text.empty() && loop_text != "off" && loop_text != "1") {
+        throw std::invalid_argument("--loop " + loop_text + " needs --loop-spec MODEL.toml (its [loop] section)");
+    }
+    const bool looped = loop && loop->changes_schedule();
+    if (looped) {
+        if (tp_rank >= 0 || !state_in.empty() || !state_out.empty())
+            throw std::invalid_argument("--loop: one rank, no --state-in / --state-out (the state image holds the stock layers)");
+        if (loop_spec.adapter.empty()) throw std::invalid_argument("--loop: the [loop] section declares no adapter");
+        spec_args.mtp = "off";  // the drafter is calibrated per depth; the spec line below reports it
+    }
     if (tp_rank > 1) throw std::invalid_argument("--tp-rank 0|1");
     // Tensor-parallel decode: every rank must pick the same verify windows, so the speculation costs are the compiled
     // table (identical bits on every rank; calibrated or learned walls are per rank and could differ). An explicit
@@ -220,6 +249,29 @@ int main(int argc, char** argv) try {
     auto E = HipEngine::from_gguf(model, opt);
     const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
     std::printf("load time %.1f s\n", load_s);
+    if (looped) {
+        const auto& lc = E->config();
+        // The engine's GDN kernels read value heads in tiled order (value head j -> key head j % key heads).
+        const strix::core::ValueHeadOrder order{lc.gdn_key_heads, lc.gdn_value_heads, lc.gdn_key_dim, lc.gdn_value_dim, true};
+        const std::string adapter = !loop_adapter_path.empty()
+                                        ? loop_adapter_path
+                                        : (std::filesystem::path(model).parent_path() / loop_spec.adapter).string();
+        strix::core::ThinkingRows think;
+        if (!loop_think.empty()) {
+            const auto ids = parse_ids(loop_think);
+            if (ids.size() != 2U) throw std::invalid_argument("--loop-think OPEN,CLOSE (two token ids)");
+            think.open = std::uint32_t(ids[0]);
+            think.close = std::uint32_t(ids[1]);
+        }
+        const auto t_ad0 = std::chrono::steady_clock::now();
+        const auto pack = strix::core::load_loop_adapter_pack(adapter, loop->plan, loop_spec, lc.hidden, order);
+        std::printf("%s\n", E->load_loop_adapter(loop->plan, pack, think).c_str());
+        std::printf("loop: --loop %s -> %u passes (%s), schedule %s, adapter %s (%.1f s)\n", loop->value.word.c_str(),
+                    loop->passes, loop->reason.c_str(), loop->plan.order().c_str(), adapter.c_str(),
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t_ad0).count());
+    } else if (loop) {
+        std::printf("loop: --loop %s -> native depth %u (%s)\n", loop->value.word.c_str(), loop->passes, loop->reason.c_str());
+    }
     std::unique_ptr<strix::xport::tp_gather::HipPairGather> tpg;
     // The pair link opens after the load (the peer may load slower; open_pair waits up to its timeout). The gather owns
     // it from make_tpg() on; before that the host transport is free for the layer-split prefill below (one reader).

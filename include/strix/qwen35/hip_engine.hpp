@@ -22,6 +22,7 @@
 #include "strix/session/slot_rows.hpp"
 
 namespace strix::spec { class DraftRows; }
+namespace strix::core { struct LoopPlan; struct LoopAdapterPack; struct ThinkingRows; }
 
 namespace strix::qwen35 {
 
@@ -118,6 +119,16 @@ public:
     [[nodiscard]] std::uint64_t state_bytes_per_pass() const;  // GDN state read + write per pass
     [[nodiscard]] std::uint32_t kv_bytes_per_position() const;
     void reset();  // committed length 0, recurrent state zero, window discarded
+
+    // Looped depth (strix/core/loop_plan.hpp, adapter strix/core/loop_adapter.hpp): after from_gguf, on a one-rank
+    // whole-model engine with exact decode KV, before load_mtp / enable_tp. Passes 1..T-1 of [plan.first, plan.end) get
+    // their own KV and GDN state; every forward_commit then runs the plan (pass 0 stock, entry + mixer + conditioned LoRA
+    // on later passes, extrapolation after the last pass on thinking rows, coda LoRA). forward_rows (speculation),
+    // slots, layer ranges and tensor parallel refuse while it is on. Returns one receipt line. Without this call the
+    // engine is unchanged (the off path never reads the adapter).
+    std::string load_loop_adapter(const core::LoopPlan& plan, const core::LoopAdapterPack& pack,
+                                  const core::ThinkingRows& thinking);
+    [[nodiscard]] bool looped() const;
 
     // rows 1..max_rows(). tokens: host array. Async on the stream; read outputs after read_top / sync.
     HipRowsOut forward_rows(const std::uint32_t* tokens, std::uint32_t rows, LogitRows want = LogitRows::all);

@@ -29,8 +29,10 @@
 #include <algorithm>
 #include <cmath>
 #include <initializer_list>
+#include <limits>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <map>
 #include <optional>
 #include <span>
@@ -407,5 +409,253 @@ inline void lora_row_reference(std::span<const float> x, std::span<const float> 
         y[o] += scale * acc;
     }
 }
+
+// ---- host pack: the sidecar folded for one depth, in the layout of the trunk checkpoint ----
+//
+// Per-pass conditioning is folded on the host (it depends only on the pass and the depth): gate_state = tanh(base +
+// pass + rem), gate_mix / gamma / kappa = base + pass + rem, core LoRA B x diag(alpha/r (1 + pass_delta + rem_delta)),
+// coda LoRA B x alpha/r. An engine uploads the matrices into its dense family and runs rmsnorm / dense / pointwise.
+//
+// The adapter was trained on the grouped GDN value-head order (value head j reads key head j / ratio); a trunk
+// checkpoint that stores its value heads tiled (value head j reads key head j % key_heads, model data
+// attention.gdn.value_head_order = "tiled") gets the value-head rows of the qkv V part, of a and b, and the value-head
+// columns of out_proj's lora_a in its own order.
+struct ValueHeadOrder {
+    unsigned key_heads = 0, value_heads = 0, key_dim = 0, value_dim = 0;
+    bool tiled = false;
+};
+// Grouped index of the value head stored at `stored` in tiled order.
+[[nodiscard]] inline unsigned grouped_value_head(unsigned stored, unsigned key_heads, unsigned value_heads) {
+    const unsigned ratio = value_heads / key_heads;
+    return (stored % key_heads) * ratio + stored / key_heads;
+}
+namespace loop_adapter_detail {
+// Rows [first, first + heads * width) of a row-major [*][cols] matrix, grouped order -> tiled order.
+inline void tile_head_rows(std::vector<float>& m, std::size_t cols, std::size_t first, const ValueHeadOrder& o,
+                           std::size_t width) {
+    const auto begin = m.begin() + static_cast<std::ptrdiff_t>(first * cols);
+    const std::vector<float> src(begin, begin + static_cast<std::ptrdiff_t>(std::size_t{o.value_heads} * width * cols));
+    for (unsigned t = 0; t < o.value_heads; ++t) {
+        const auto g = grouped_value_head(t, o.key_heads, o.value_heads);
+        std::copy_n(src.begin() + static_cast<std::ptrdiff_t>(g * width * cols), width * cols,
+                    begin + static_cast<std::ptrdiff_t>(t * width * cols));
+    }
+}
+// Columns [0, heads * width) of every row of a row-major [rows][cols] matrix, grouped order -> tiled order.
+inline void tile_head_cols(std::vector<float>& m, std::size_t rows, std::size_t cols, const ValueHeadOrder& o,
+                           std::size_t width) {
+    std::vector<float> src(cols);
+    for (std::size_t r = 0; r < rows; ++r) {
+        const auto row = m.begin() + static_cast<std::ptrdiff_t>(r * cols);
+        std::copy_n(row, cols, src.begin());
+        for (unsigned t = 0; t < o.value_heads; ++t) {
+            const auto g = grouped_value_head(t, o.key_heads, o.value_heads);
+            std::copy_n(src.begin() + static_cast<std::ptrdiff_t>(g * width), width,
+                        row + static_cast<std::ptrdiff_t>(t * width));
+        }
+    }
+}
+inline float half_to_float(std::uint16_t h) {
+    const std::uint32_t sign = (h >> 15) & 1U, exp = (h >> 10) & 0x1FU, man = h & 0x3FFU;
+    float v = 0.0F;
+    if (exp == 0) v = std::ldexp(static_cast<float>(man), -24);
+    else if (exp == 31) v = man ? std::numeric_limits<float>::quiet_NaN() : std::numeric_limits<float>::infinity();
+    else v = std::ldexp(static_cast<float>(man | 0x400U), static_cast<int>(exp) - 25);
+    return sign ? -v : v;
+}
+}  // namespace loop_adapter_detail
+
+// The payload of one sidecar tensor (F32 / BF16 / F16, little-endian) as FP32; `file` = the mapped file (absolute
+// offsets, as weights::read_safetensors reports them).
+[[nodiscard]] inline std::vector<float> decode_adapter_tensor(const AdapterTensorInfo& t, const std::byte* file) {
+    std::uint64_t n = 1;
+    for (const auto d : t.shape) n *= d;
+    const std::uint64_t width = t.dtype == "F32" ? 4U : 2U;
+    if (t.bytes != n * width) loop_adapter_detail::bad(t.name, "payload bytes do not match the shape");
+    std::vector<float> out(static_cast<std::size_t>(n));
+    const std::byte* p = file + t.offset;
+    for (std::size_t i = 0; i < out.size(); ++i) {
+        if (width == 4U) {
+            std::uint32_t u = 0;
+            for (unsigned b = 0; b < 4U; ++b) u |= std::uint32_t(std::to_integer<std::uint8_t>(p[4 * i + b])) << (8U * b);
+            std::memcpy(&out[i], &u, 4);
+            continue;
+        }
+        const auto h = static_cast<std::uint16_t>(std::to_integer<std::uint8_t>(p[2 * i]) |
+                                                  (std::to_integer<std::uint8_t>(p[2 * i + 1]) << 8U));
+        if (t.dtype == "BF16") {
+            const std::uint32_t u = std::uint32_t{h} << 16U;
+            std::memcpy(&out[i], &u, 4);
+        } else {
+            out[i] = loop_adapter_detail::half_to_float(h);
+        }
+    }
+    return out;
+}
+
+struct AdapterMatrix {  // row-major [rows][cols] = a projection [outputs][inputs]
+    std::vector<float> w;
+    unsigned rows = 0, cols = 0;
+};
+struct AdapterLoraPack {
+    AdapterSite site{};
+    AdapterMatrix a;               // [rank][in]
+    std::vector<AdapterMatrix> b;  // [out][rank] x diag(rank scale): pass 1..T-1 (core), or one (coda)
+};
+struct AdapterMixerPass { std::vector<float> gamma, kappa; };
+struct AdapterLayerPack {
+    unsigned layer = 0;
+    bool core = false;
+    std::vector<AdapterLoraPack> lora;
+    std::vector<float> mixer_norm;          // core steps
+    AdapterMatrix mix_a, mix_b;             // [Rm][H], [H][Rm]
+    std::vector<AdapterMixerPass> mixer;    // pass 1..T-1
+    [[nodiscard]] const AdapterLoraPack* find(AdapterSite s) const {
+        for (const auto& l : lora) if (l.site == s) return &l;
+        return nullptr;
+    }
+};
+struct AdapterEntryPass { std::vector<float> gate_state, gate_mix; };  // gate_state through tanh
+struct LoopAdapterPack {
+    unsigned hidden = 0, passes = 0, trained_passes = 0;
+    float omega = 0.0F;                  // extrapolation after the last pass at this depth (0: none)
+    std::vector<float> norm_a, norm_s;
+    AdapterMatrix entry_a_state, entry_a_anchor, entry_b;  // entry_a [Re][2H] split into its [ns] and [na] halves
+    std::vector<AdapterEntryPass> entry;  // pass 1..T-1
+    std::vector<AdapterLayerPack> layers;
+    [[nodiscard]] const AdapterLayerPack* find(unsigned layer) const {
+        for (const auto& l : layers) if (l.layer == layer) return &l;
+        return nullptr;
+    }
+};
+// The depth and the checkpoint data the pack folds for (strix/core/loop_plan.hpp LoopSpec adapter fields).
+struct LoopAdapterDepth {
+    unsigned passes = 0, trained_passes = 0, omega_min_passes = 2;
+    float lora_alpha = 0.0F, omega = 0.0F;
+};
+
+// Folds the mapped sidecar for `depth` (2 <= passes <= map.max_passes()). `file` = the mapped sidecar file.
+[[nodiscard]] inline LoopAdapterPack build_loop_adapter_pack(const LoopAdapterMap& m, const std::byte* file,
+                                                             const LoopAdapterDepth& depth, const ValueHeadOrder& order) {
+    using loop_adapter_detail::bad;
+    const unsigned T = depth.passes, H = m.hidden, rows = m.conditioning_rows;
+    if (T < 2 || T > m.max_passes()) throw std::invalid_argument("loop adapter pack: depth outside 2..max passes");
+    if (depth.trained_passes < 1) throw std::invalid_argument("loop adapter pack: trained_passes must be >= 1");
+    if (order.tiled && (order.key_heads == 0 || order.value_heads % order.key_heads != 0))
+        throw std::invalid_argument("loop adapter pack: value heads are not a multiple of key heads");
+    const auto get = [&](const AdapterTensorInfo* t) { return decode_adapter_tensor(*t, file); };
+    const auto matrix = [&](const AdapterTensorInfo* t) {
+        return AdapterMatrix{get(t), static_cast<unsigned>(t->shape[0]), static_cast<unsigned>(t->shape[1])};
+    };
+    LoopAdapterPack p;
+    p.hidden = H;
+    p.passes = T;
+    p.trained_passes = depth.trained_passes;
+    p.omega = T >= depth.omega_min_passes ? depth.omega : 0.0F;
+    const auto& e = m.entry;
+    p.norm_a = get(e.norm_a);
+    p.norm_s = get(e.norm_s);
+    {
+        const auto a = matrix(e.entry_a);
+        p.entry_a_state = {std::vector<float>(std::size_t{a.rows} * H), a.rows, H};
+        p.entry_a_anchor = p.entry_a_state;
+        for (std::size_t r = 0; r < a.rows; ++r) {
+            std::copy_n(a.w.begin() + static_cast<std::ptrdiff_t>(r * 2 * H), H,
+                        p.entry_a_state.w.begin() + static_cast<std::ptrdiff_t>(r * H));
+            std::copy_n(a.w.begin() + static_cast<std::ptrdiff_t>(r * 2 * H + H), H,
+                        p.entry_a_anchor.w.begin() + static_cast<std::ptrdiff_t>(r * H));
+        }
+    }
+    p.entry_b = matrix(e.entry_b);
+    const auto gs_base = get(e.g_state_base), gs_pass = get(e.g_state_pass), gs_rem = get(e.g_state_rem);
+    const auto gm_base = get(e.g_mix_base), gm_pass = get(e.g_mix_pass), gm_rem = get(e.g_mix_rem);
+    for (unsigned pass = 1; pass < T; ++pass) {
+        const auto slot = adapter_slots(pass, T, rows, depth.trained_passes);
+        AdapterEntryPass ep{std::vector<float>(H), std::vector<float>(H)};
+        fold_gate(gs_base, gs_pass, gs_rem, slot, true, ep.gate_state);
+        fold_gate(gm_base, gm_pass, gm_rem, slot, false, ep.gate_mix);
+        p.entry.push_back(std::move(ep));
+    }
+    for (const auto& l : m.layers) {
+        AdapterLayerPack lp;
+        lp.layer = l.layer;
+        lp.core = l.core;
+        if (l.mixer) {
+            const auto& x = *l.mixer;
+            lp.mixer_norm = get(x.norm);
+            lp.mix_a = matrix(x.mix_a);
+            lp.mix_b = matrix(x.mix_b);
+            const auto g = get(x.gamma), gp = get(x.gamma_pass), gr = get(x.gamma_rem);
+            const auto k = get(x.delta_kappa), kp = get(x.dkappa_pass), kr = get(x.dkappa_rem);
+            for (unsigned pass = 1; pass < T; ++pass) {
+                const auto slot = adapter_slots(pass, T, rows, depth.trained_passes);
+                AdapterMixerPass mp{std::vector<float>(H), std::vector<float>(H)};
+                fold_gate(g, gp, gr, slot, false, mp.gamma);
+                fold_gate(k, kp, kr, slot, false, mp.kappa);
+                lp.mixer.push_back(std::move(mp));
+            }
+        }
+        for (const auto& [site, lora] : l.lora) {
+            if (!(depth.lora_alpha > 0.0F)) throw std::invalid_argument("loop adapter pack: LoRA present but lora_alpha unset");
+            AdapterLoraPack pk;
+            pk.site = site;
+            pk.a = matrix(lora.a);
+            auto b = matrix(lora.b);
+            if (order.tiled) {
+                const std::size_t kq = std::size_t{order.key_heads} * order.key_dim;
+                const std::size_t vw = std::size_t{order.value_heads} * order.value_dim;
+                if (site == AdapterSite::gdn_qkv) {
+                    if (b.rows != 2 * kq + vw) bad(lora.b->name, "qkv rows differ from the trunk's GDN geometry");
+                    loop_adapter_detail::tile_head_rows(b.w, b.cols, 2 * kq, order, order.value_dim);
+                } else if (site == AdapterSite::gdn_a || site == AdapterSite::gdn_b) {
+                    if (b.rows != order.value_heads) bad(lora.b->name, "rows differ from the value heads");
+                    loop_adapter_detail::tile_head_rows(b.w, b.cols, 0, order, 1);
+                } else if (site == AdapterSite::gdn_out) {
+                    if (pk.a.cols != vw) bad(lora.a->name, "columns differ from the trunk's GDN value width");
+                    loop_adapter_detail::tile_head_cols(pk.a.w, pk.a.rows, pk.a.cols, order, order.value_dim);
+                }
+            }
+            const std::size_t rank = lora.rank;
+            std::vector<float> scale(rank);
+            const auto fold = [&](std::span<const float> sc) {
+                AdapterMatrix out = b;
+                for (std::size_t o = 0; o < out.rows; ++o)
+                    for (std::size_t r = 0; r < rank; ++r) out.w[o * rank + r] = b.w[o * rank + r] * sc[r];
+                return out;
+            };
+            if (l.core) {
+                const auto pd = get(lora.pass_delta), rd = get(lora.rem_delta);
+                for (unsigned pass = 1; pass < T; ++pass) {
+                    lora_rank_scale(depth.lora_alpha, pd, rd, adapter_slots(pass, T, rows, depth.trained_passes), scale);
+                    pk.b.push_back(fold(scale));
+                }
+            } else {
+                lora_rank_scale(depth.lora_alpha, {}, {}, {}, scale);
+                pk.b.push_back(fold(scale));
+            }
+            lp.lora.push_back(std::move(pk));
+        }
+        p.layers.push_back(std::move(lp));
+    }
+    return p;
+}
+
+// Rows inside a thinking block (the extrapolation's row gate): the row of the opening token and every row after it
+// up to, not including, the closing token. The state carries across windows of one sequence (advance after commit).
+struct ThinkingRows {
+    std::uint32_t open = ~0U, close = ~0U;
+    bool inside = false;
+    [[nodiscard]] bool enabled() const { return open != ~0U && close != ~0U; }
+    // flags[r] = 1 for thinking rows of the window `tokens` (n rows) from the current state; returns the state after it.
+    bool mark(const std::uint32_t* tokens, std::size_t n, std::uint8_t* flags) const {
+        bool in = inside;
+        for (std::size_t r = 0; r < n; ++r) {
+            if (tokens[r] == open) in = true;
+            else if (tokens[r] == close) in = false;
+            flags[r] = enabled() && in ? 1U : 0U;
+        }
+        return in;
+    }
+};
 
 }  // namespace strix::core

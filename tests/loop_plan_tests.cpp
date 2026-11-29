@@ -226,7 +226,8 @@ void models(const std::filesystem::path& root) {
         else if (entry.path().filename() == "qwen3.8-27b.toml")
             check(s.declared && s.passes_native == 1 && s.native().order() == "0..63" && d.passes == 1 &&
                       s.plan(4).order() == "0..23, (24..39)*4, 40..63" && s.adapter == "ckpt_200.safetensors" &&
-                      s.drafter_covers(4) && !s.drafter_covers(3),
+                      s.adapter_trained_passes == 4 && s.adapter_lora_alpha == 32 && s.adapter_omega == 0.15 &&
+                      s.adapter_omega_min_passes == 3 && s.drafter_covers(4) && !s.drafter_covers(3),
                   "Qwen 27B: flat native, optional adapter loop 24..39");
         else
             check(!s.declared, "only Inkling and Qwen 27B declare [loop] today");

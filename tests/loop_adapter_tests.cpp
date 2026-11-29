@@ -1,10 +1,14 @@
 // Loop adapter sidecar map (strix/core/loop_adapter.hpp): the Qwen3.8-27B gated_workspace layout is rebuilt from its
 // rules (no third-party data in the tree) and must map to 682 tensors / 62,853,632 parameters, the counts of the
 // published v3.1 header; broken variants must be refused naming the tensor; the LoRA host reference is checked.
+// The host pack (per-pass folding, grouped -> tiled GDN value heads) is checked over a small synthetic sidecar.
 #include "strix/core/loop_adapter.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <cstddef>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <functional>
 
@@ -147,6 +151,128 @@ int main() {
         check(sc[0] == 40.F && sc[1] == 40.F, "core LoRA scale = alpha/r (1 + pd + rd)");
         lora_rank_scale(32.F, {}, {}, {}, sc);
         check(sc[0] == 16.F, "coda LoRA scale = alpha/r");
+    }
+
+    {  // GDN value heads: tiled position t holds grouped head g; both read the same key head.
+        using strix::core::grouped_value_head;
+        std::vector<bool> seen(48, false);
+        bool same_key = true;
+        for (unsigned t = 0; t < 48; ++t) {
+            const unsigned g = grouped_value_head(t, 16, 48);
+            if (g < 48) seen[g] = true;
+            same_key = same_key && g / 3U == t % 16U;
+        }
+        check(same_key && std::all_of(seen.begin(), seen.end(), [](bool b) { return b; }), "tiled <- grouped permutation");
+        check(grouped_value_head(1, 2, 4) == 2 && grouped_value_head(2, 2, 4) == 1, "tiled 1 <- grouped 2 (2 key heads)");
+    }
+    {  // Host pack over a synthetic sidecar: H 32, core layers 1..2 (GDN, attention), coda layer 3, 3 rows (4 passes).
+        using namespace strix::core;
+        const std::uint64_t H = 32, P = 3, Re = 4, Rm = 4, R = 2, I = 48, GC = 32, GV = 16, VH = 4, QW = 48, KW = 8;
+        std::vector<AdapterTensorInfo> v;
+        const auto put = [&](std::string name, std::vector<std::uint64_t> shape) { add(v, std::move(name), std::move(shape)); };
+        for (const char* n : {"norm_a.weight", "norm_s.weight", "g_mix_base", "g_state_base"}) put(std::string("workspace_entry.") + n, {H});
+        for (const char* n : {"g_mix_pass", "g_mix_rem", "g_state_pass", "g_state_rem"}) put(std::string("workspace_entry.") + n, {P, H});
+        put("workspace_entry.entry_a", {Re, 2 * H});
+        put("workspace_entry.entry_b", {H, Re});
+        const auto lora = [&](const std::string& site, std::uint64_t in, std::uint64_t out, bool conditioned) {
+            put(site + ".lora_a", {R, in});
+            put(site + ".lora_b", {out, R});
+            if (conditioned) { put(site + ".pass_delta", {P, R}); put(site + ".rem_delta", {P, R}); }
+        };
+        for (unsigned s = 0; s < 2; ++s) {
+            const std::string mx = "core_steps." + std::to_string(s) + ".mixer.";
+            for (const char* n : {"norm.weight", "gamma", "delta_kappa"}) put(mx + n, {H});
+            for (const char* n : {"gamma_pass", "gamma_rem", "dkappa_pass", "dkappa_rem"}) put(mx + n, {P, H});
+            put(mx + "mix_a", {Rm, H});
+            put(mx + "mix_b", {H, Rm});
+            const std::string l = "core_steps." + std::to_string(s) + ".layer.";
+            if (s == 0) {
+                lora(l + "linear_attn.in_proj_qkv", H, GC, true);
+                lora(l + "linear_attn.in_proj_a", H, VH, true);
+                lora(l + "linear_attn.out_proj", GV, H, true);
+            } else {
+                lora(l + "self_attn.q_proj", H, QW, true);
+                lora(l + "self_attn.k_proj", H, KW, true);
+            }
+            lora(l + "mlp.up_proj", H, I, true);
+            lora(l + "mlp.down_proj", I, H, true);
+        }
+        lora("coda.0.linear_attn.in_proj_qkv", H, GC, false);
+        std::uint64_t off = 0;
+        for (auto& t : v) { t.offset = off; off += t.bytes; }
+        std::vector<std::byte> file(static_cast<std::size_t>(off));
+        for (std::size_t i = 0; i < file.size() / 4; ++i) {
+            const float f = 0.5F * std::sin(0.37F * static_cast<float>(i)) + 0.01F * static_cast<float>(i % 7U);
+            std::memcpy(file.data() + 4 * i, &f, 4);
+        }
+        const auto at = [&](const std::string& name) {
+            for (const auto& t : v)
+                if (t.name == name) return decode_adapter_tensor(t, file.data());
+            return std::vector<float>{};
+        };
+        LoopPlan pl{4, 1, 3, 3};
+        const auto sm = map_loop_adapter(v, pl, static_cast<unsigned>(H));
+        const ValueHeadOrder order{2, 4, 4, 4, true};
+        LoopAdapterDepth depth;
+        depth.passes = 3; depth.trained_passes = 3; depth.omega_min_passes = 3; depth.lora_alpha = 4.F; depth.omega = 0.15F;
+        const auto pk = build_loop_adapter_pack(sm, file.data(), depth, order);
+        check(pk.entry.size() == 2 && pk.omega == 0.15F && pk.layers.size() == 3, "pack: 2 later passes, omega at 3 passes");
+        {
+            const auto base = at("workspace_entry.g_state_base"), pass = at("workspace_entry.g_state_pass"),
+                       rem = at("workspace_entry.g_state_rem"), mix = at("workspace_entry.g_mix_base");
+            const auto s1 = adapter_slots(1, 3, 3, 3);
+            bool ok = true;
+            for (std::size_t i = 0; i < H; ++i)
+                ok = ok && pk.entry[0].gate_state[i] == std::tanh(base[i] + pass[s1.pass * H + i] + rem[s1.remaining * H + i]);
+            check(ok && pk.entry[1].gate_mix[0] != mix[0], "pack: tanh-folded entry gate of pass 1");
+            const auto a = at("workspace_entry.entry_a");
+            check(pk.entry_a_state.w[H] == a[2 * H] && pk.entry_a_anchor.w[H + 3] == a[3 * H + 3], "pack: entry_a halves [ns ; na]");
+        }
+        {
+            const auto* l1 = pk.find(1);
+            const auto* qkv = l1 ? l1->find(AdapterSite::gdn_qkv) : nullptr;
+            const auto b = at("core_steps.0.layer.linear_attn.in_proj_qkv.lora_b");
+            const auto pd = at("core_steps.0.layer.linear_attn.in_proj_qkv.pass_delta");
+            const auto rd = at("core_steps.0.layer.linear_attn.in_proj_qkv.rem_delta");
+            std::vector<float> sc(R);
+            lora_rank_scale(4.F, pd, rd, adapter_slots(2, 3, 3, 3), sc);
+            // Q/K rows (16) keep their place; V block t (4 rows) is grouped block g(t): tiled 1 <- grouped 2.
+            const bool qk = qkv && qkv->b.size() == 2 && qkv->b[1].w[5 * R + 1] == b[5 * R + 1] * sc[1];
+            const bool vrow = qkv && qkv->b[1].w[(16 + 4 * 1) * R + 0] == b[(16 + 4 * 2) * R + 0] * sc[0];
+            check(qk && vrow, "pack: core LoRA B x pass scale, qkv V rows tiled");
+            const auto* ga = l1 ? l1->find(AdapterSite::gdn_a) : nullptr;
+            const auto ba = at("core_steps.0.layer.linear_attn.in_proj_a.lora_b");
+            const auto pda = at("core_steps.0.layer.linear_attn.in_proj_a.pass_delta");
+            const auto rda = at("core_steps.0.layer.linear_attn.in_proj_a.rem_delta");
+            lora_rank_scale(4.F, pda, rda, adapter_slots(1, 3, 3, 3), sc);
+            check(ga && ga->b[0].w[1 * R] == ba[2 * R] * sc[0] && ga->b[0].w[2 * R] == ba[1 * R] * sc[0],
+                  "pack: a rows tiled per value head");
+            const auto* go = l1 ? l1->find(AdapterSite::gdn_out) : nullptr;
+            const auto ao = at("core_steps.0.layer.linear_attn.out_proj.lora_a");
+            check(go && go->a.w[GV + 4 * 1 + 2] == ao[GV + 4 * 2 + 2], "pack: out_proj lora_a columns tiled");
+            check(l1 && l1->mixer.size() == 2 && l1->mix_a.rows == Rm, "pack: mixer per later pass");
+        }
+        {
+            const auto* l3 = pk.find(3);
+            const auto* q = l3 ? l3->find(AdapterSite::gdn_qkv) : nullptr;
+            const auto b = at("coda.0.linear_attn.in_proj_qkv.lora_b");
+            check(q && !l3->core && q->b.size() == 1 && q->b[0].w[1] == b[1] * 2.F, "pack: coda LoRA B x alpha/r");
+        }
+        depth.passes = 2;
+        check(build_loop_adapter_pack(sm, file.data(), depth, order).omega == 0.F, "pack: no extrapolation below omega_min_passes");
+        depth.lora_alpha = 0.F;
+        check(refuses([&] { (void)build_loop_adapter_pack(sm, file.data(), depth, order); }), "pack: LoRA without alpha refused");
+    }
+    {  // Thinking rows: the opening row and the rows after it, not the closing row; the state carries across windows.
+        strix::core::ThinkingRows th;
+        th.open = 7; th.close = 8;
+        const std::uint32_t w1[] = {1, 7, 2, 3}, w2[] = {4, 8, 5};
+        std::uint8_t f1[4], f2[3];
+        th.inside = th.mark(w1, 4, f1);
+        th.inside = th.mark(w2, 3, f2);
+        check(f1[0] == 0 && f1[1] == 1 && f1[3] == 1 && f2[0] == 1 && f2[1] == 0 && f2[2] == 0 && !th.inside, "thinking rows");
+        strix::core::ThinkingRows none;
+        check(!none.mark(w1, 4, f1) && f1[1] == 0, "no think ids: no thinking rows");
     }
 
     if (failures == 0) std::puts("strix-loop-adapter-tests PASS");

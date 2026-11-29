@@ -26,6 +26,8 @@
 #include <vector>
 
 #include "strix/env_flags.hpp"
+#include "strix/core/loop_adapter.hpp"
+#include "strix/numeric/bf16_bits.hpp"
 #include "strix/gguf_reader.hpp"
 #include "strix/qwen35/iu4_draft_head.hpp"
 #include "strix/spec/draft_rows.hpp"
@@ -54,6 +56,7 @@
 #include "../../core/head_argmax_mapped_hip.hpp"
 #include "../../core/pointwise.hpp"
 #include "../../core/row_copy_device.hpp"
+#include "../../core/loop_adapter_device.hpp"
 #include "../../ops/a8/a8_quant_device.hpp"
 #include "../../ops/glu/glu_device.hpp"
 #include "../../ops/norm/norm_device.hpp"
@@ -642,6 +645,46 @@ struct HipEngine::Impl {
     std::size_t dhead_cap = 0;
     std::uint32_t dmap_cap = 0, dcols = 0;
 
+    // Looped depth (load_loop_adapter). Adapter projections are BF16 rows of the shared dense family (the pack's FP32
+    // rows rounded once), gains / gates FP32; per-pass layers share the trunk weights of L and own their KV / GDN state.
+    struct LoopLora {
+        core::AdapterSite site{};
+        Tensor a;               // [rank][in]
+        std::vector<Tensor> b;  // [out][rank] x rank scale: one per pass 1..T-1 (core) or one (coda)
+    };
+    struct LoopLayer {
+        std::vector<LoopLora> lora;
+        Tensor norm, mix_a, mix_b;               // core steps: the mixer
+        std::vector<float*> gamma, kappa;        // pass 1..T-1, [H]
+        const LoopLora* find(core::AdapterSite s) const {
+            for (const auto& l : lora) if (l.site == s) return &l;
+            return nullptr;
+        }
+        bool mlp_lora() const { return find(core::AdapterSite::mlp_up) || find(core::AdapterSite::mlp_down); }
+    };
+    struct LoopData {
+        bool on = false;
+        core::LoopPlan plan{};
+        float omega = 0.0F;
+        core::ThinkingRows think;
+        Tensor norm_a, norm_s, entry_as, entry_aa, entry_b;
+        std::vector<float*> gate_state, gate_mix;     // pass 1..T-1, [H]
+        std::vector<LoopLayer> layers;                // by physical layer (empty lora / no mixer: none)
+        std::vector<std::vector<Layer>> pass_layers;  // [pass - 1][layer - first]: weights of L, own state
+        float *anchor = nullptr, *m_prev = nullptr, *ns = nullptr, *na = nullptr, *ta = nullptr, *t = nullptr,
+              *delta = nullptr, *site = nullptr, *g = nullptr, *u = nullptr;
+        std::uint8_t* think_dev = nullptr;
+        std::uint8_t* think_host = nullptr;  // pinned, rows of the window
+        std::vector<std::pair<void*, std::size_t>> state;  // per-pass KV / GDN allocations (zeroed by reset)
+        std::vector<void*> owned;                          // every other allocation of the loop
+        std::uint64_t adapter_bytes = 0, state_bytes = 0;
+        ~LoopData() {
+            for (auto& [p, bytes] : state) { (void)bytes; (void)hipFree(p); }
+            for (auto* p : owned) (void)hipFree(p);
+            if (think_host) (void)hipHostFree(think_host);
+        }
+    } lp;
+
     ~Impl() {
         if (stream) (void)hipStreamSynchronize(stream);
         auto fr = [](auto* p) { if (p) (void)hipFree(p); };
@@ -855,6 +898,8 @@ struct HipEngine::Impl {
     void reset_state() {
         HK(hipMemsetAsync(gdn_buf.committed(), 0, sb * n_gdn, stream));
         HK(hipMemsetAsync(conv_all, 0, cb * n_gdn, stream));
+        for (auto& [p, bytes] : lp.state) HK(hipMemsetAsync(p, 0, bytes, stream));  // looped depth: per-pass state
+        lp.think.inside = false;
         committed = pending = 0;
         HK(hipStreamSynchronize(stream));
     }
@@ -1045,6 +1090,7 @@ struct HipEngine::Impl {
         namespace ptp = strix::pair::tp;
         const unsigned R = unsigned(rates.size());
         if (tp.on) throw std::logic_error("enable_tp: already on");
+        if (lp.on) throw std::logic_error("enable_tp: the looped depth runs one rank");
         if (R < 1U || rank >= R || !gather.fn) throw std::invalid_argument("enable_tp: rank must be < ranks and the gather set");
         if (pending || own_begin != 0U || own_end != cfg.layers) throw std::invalid_argument("enable_tp: whole model on this rank, no pending window");
         if (core::dense_iu4::reference_flag() || !iu4.xh) throw std::invalid_argument("enable_tp: needs IU4 weights on the exact core");
@@ -1655,9 +1701,312 @@ struct HipEngine::Impl {
         }
     }
 
+    // ---- looped depth -------------------------------------------------------------------------------------------------
+    template <class T> T* loop_alloc(std::size_t bytes, bool state) {
+        T* p = nullptr;
+        alloc0(&p, bytes);
+        HK(hipMemsetAsync(p, 0, bytes, stream));
+        if (state) { lp.state.emplace_back(p, bytes); lp.state_bytes += bytes; }
+        else lp.owned.push_back(p);
+        return p;
+    }
+    float* loop_f32(const std::vector<float>& v) {
+        auto* p = loop_alloc<float>(v.size() * 4U, false);
+        HK(hipMemcpy(p, v.data(), v.size() * 4U, hipMemcpyHostToDevice));
+        lp.adapter_bytes += v.size() * 4U;
+        return p;
+    }
+    Tensor loop_gain(const std::vector<float>& v) {  // FP32 gain of the shared rmsnorm (plain stored weight)
+        Tensor t;
+        t.data = reinterpret_cast<std::uint8_t*>(loop_f32(v));
+        t.inputs = unsigned(v.size()); t.outputs = 1U; t.fmt = 0U; t.bytes = t.row_bytes = v.size() * 4U;
+        return t;
+    }
+    Tensor loop_rows(const core::AdapterMatrix& m) {  // BF16 rows of the shared dense family (inputs % 16)
+        if (m.cols % 16U != 0U) throw std::invalid_argument("loop adapter: projection inputs must be a multiple of 16");
+        std::vector<std::uint16_t> h(m.w.size());
+        for (std::size_t i = 0; i < h.size(); ++i) h[i] = numeric::bf16_bits::float_to_bf16(m.w[i]);
+        Tensor t;
+        t.data = loop_alloc<std::uint8_t>(h.size() * 2U, false);
+        HK(hipMemcpy(t.data, h.data(), h.size() * 2U, hipMemcpyHostToDevice));
+        t.inputs = m.cols; t.outputs = m.rows; t.fmt = 30U; t.row_bytes = std::size_t(m.cols) * 2U; t.bytes = h.size() * 2U;
+        lp.adapter_bytes += t.bytes;
+        return t;
+    }
+
+    std::string load_loop_adapter(const core::LoopPlan& plan, const core::LoopAdapterPack& pack, const core::ThinkingRows& think) {
+        if (lp.on) throw std::logic_error("load_loop_adapter: already loaded");
+        if (tp.on || mtp.ok) throw std::logic_error("load_loop_adapter: before load_mtp / enable_tp (the looped depth runs one rank, no MTP)");
+        if (own_begin != 0U || own_end != cfg.layers) throw std::logic_error("load_loop_adapter: needs the whole model on this rank");
+        if (opt.decode_kv != DecodeKv::exact)
+            throw std::invalid_argument("looped depth: decode KV must be exact (the split / kv8 shadows are per physical layer)");
+        if (!plan.valid() || !plan.looped() || plan.layers != cfg.layers || plan.first == 0U)
+            throw std::invalid_argument("looped depth: the plan must loop a range after layer 0 of this trunk");
+        if (plan.kv != core::LoopKv::per_pass || plan.state != core::LoopState::per_pass || plan.exit != core::LoopExit::fixed)
+            throw std::invalid_argument("looped depth: this engine executes per-pass KV / state and a fixed exit");
+        if (pack.hidden != H || pack.passes != plan.passes || pack.entry.size() + 1U != plan.passes)
+            throw std::invalid_argument("looped depth: the adapter pack was folded for another depth or width");
+        const unsigned T = plan.passes, RS = std::max(kMaxRows, opt.prefill_rows);
+        lp.plan = plan;
+        lp.omega = pack.omega;
+        lp.think = think;
+        lp.norm_a = loop_gain(pack.norm_a);
+        lp.norm_s = loop_gain(pack.norm_s);
+        lp.entry_as = loop_rows(pack.entry_a_state);
+        lp.entry_aa = loop_rows(pack.entry_a_anchor);
+        lp.entry_b = loop_rows(pack.entry_b);
+        for (const auto& e : pack.entry) {
+            lp.gate_state.push_back(loop_f32(e.gate_state));
+            lp.gate_mix.push_back(loop_f32(e.gate_mix));
+        }
+        // Projection widths (input, output) of each site in this trunk, checked against the pack.
+        const auto widths = [&](core::AdapterSite s) -> std::pair<unsigned, unsigned> {
+            using S = core::AdapterSite;
+            switch (s) {
+            case S::gdn_qkv: return {H, GC};
+            case S::gdn_a: case S::gdn_b: return {H, GH};
+            case S::gdn_out: return {GV, H};
+            case S::attn_q: return {H, 2U * QW};
+            case S::attn_k: case S::attn_v: return {H, KW};
+            case S::attn_o: return {QW, H};
+            case S::mlp_up: return {H, I};
+            case S::mlp_down: return {I, H};
+            default: return {0U, 0U};
+            }
+        };
+        unsigned rank_max = std::max(pack.entry_b.cols, 1U);
+        lp.layers.assign(cfg.layers, LoopLayer{});
+        for (const auto& lpk : pack.layers) {
+            if (lpk.layer >= cfg.layers) throw std::invalid_argument("loop adapter: layer past the trunk");
+            const bool core_layer = plan.is_core(lpk.layer);
+            if (core_layer != lpk.core)
+                throw std::invalid_argument("loop adapter: layer " + std::to_string(lpk.layer) + " role differs from the plan");
+            auto& dst = lp.layers[lpk.layer];
+            const bool gdn = gdn_index[lpk.layer] != ~0U;
+            for (const auto& lo : lpk.lora) {
+                using S = core::AdapterSite;
+                const bool gdn_site = lo.site == S::gdn_qkv || lo.site == S::gdn_a || lo.site == S::gdn_b || lo.site == S::gdn_out;
+                const bool attn_site = lo.site == S::attn_q || lo.site == S::attn_k || lo.site == S::attn_v || lo.site == S::attn_o;
+                const auto [in, out] = widths(lo.site);
+                if ((gdn_site && !gdn) || (attn_site && gdn) || lo.a.cols != in || lo.b.empty() || lo.b.front().rows != out ||
+                    lo.b.size() != (core_layer ? T - 1U : 1U))
+                    throw std::invalid_argument("loop adapter: layer " + std::to_string(lpk.layer) + " site " +
+                                                std::string(core::adapter_site_name(lo.site)) + " does not fit this trunk");
+                LoopLora l;
+                l.site = lo.site;
+                l.a = loop_rows(lo.a);
+                for (const auto& b : lo.b) l.b.push_back(loop_rows(b));
+                rank_max = std::max(rank_max, lo.a.rows);
+                dst.lora.push_back(std::move(l));
+            }
+            if (core_layer) {
+                if (lpk.mixer.size() + 1U != T || lpk.mixer_norm.size() != H)
+                    throw std::invalid_argument("loop adapter: core layer " + std::to_string(lpk.layer) + " lacks its mixer");
+                dst.norm = loop_gain(lpk.mixer_norm);
+                dst.mix_a = loop_rows(lpk.mix_a);
+                dst.mix_b = loop_rows(lpk.mix_b);
+                rank_max = std::max(rank_max, lpk.mix_a.rows);
+                for (const auto& m : lpk.mixer) {
+                    dst.gamma.push_back(loop_f32(m.gamma));
+                    dst.kappa.push_back(loop_f32(m.kappa));
+                }
+            }
+        }
+        for (unsigned l = plan.first; l < plan.end; ++l)
+            if (!lp.layers[l].mix_a.data) throw std::invalid_argument("loop adapter: core layer " + std::to_string(l) + " has no mixer");
+        // Per-pass layers: the trunk's weights, their own KV (max_positions rows) and GDN matrix / conv state.
+        lp.pass_layers.assign(T - 1U, {});
+        for (unsigned p = 1; p < T; ++p)
+            for (unsigned l = plan.first; l < plan.end; ++l) {
+                Layer y = L[l];
+                y.v_t = nullptr;
+                y.k8 = y.v8 = nullptr;
+                y.k8_scale = y.v8_scale = nullptr;
+                if (gdn_index[l] != ~0U) {
+                    y.gdn_state = loop_alloc<float>(sb, true);
+                    y.conv_state = loop_alloc<std::uint16_t>(cb, true);
+                } else {
+                    const std::size_t kb = std::size_t(opt.max_positions) * KW * 2U;
+                    y.k_cache = loop_alloc<std::uint16_t>(kb, true);
+                    y.v_cache = loop_alloc<std::uint16_t>(kb, true);
+                }
+                lp.pass_layers[p - 1U].push_back(y);
+            }
+        const auto rows = [&](std::size_t width) { return loop_alloc<float>(width * RS * 4U, false); };
+        lp.anchor = rows(H);
+        lp.m_prev = rows(H);
+        lp.ns = rows(H);
+        lp.na = rows(H);
+        lp.delta = rows(H);
+        lp.ta = rows(rank_max);
+        lp.t = rows(rank_max);
+        lp.site = rows(std::max<std::size_t>({H, GC, 2U * QW, I}));
+        lp.g = rows(I);
+        lp.u = rows(I);
+        lp.think_dev = loop_alloc<std::uint8_t>(RS, false);
+        HK(hipHostMalloc(reinterpret_cast<void**>(&lp.think_host), RS, hipHostMallocDefault));
+        HK(hipStreamSynchronize(stream));
+        lp.on = true;
+        char line[320];
+        std::snprintf(line, sizeof line,
+                      "loop: %u passes over layers %u..%u (pass 0 stock, per-pass KV/GDN state %.1f MiB), adapter %.1f MiB "
+                      "(BF16 rows), extrapolation omega %.2f on %s",
+                      T, plan.first, plan.end - 1U, double(lp.state_bytes) / double(1U << 20),
+                      double(lp.adapter_bytes) / double(1U << 20), double(lp.omega),
+                      lp.omega == 0.0F ? "no rows" : think.enabled() ? "thinking rows" : "no rows (no think token ids)");
+        return line;
+    }
+
+    // y += B (A x) of one adapter site (no-op when the layer has none); slot = pass - 1 (core) or 0 (coda).
+    void loop_lora(const LoopLayer* ad, core::AdapterSite s, unsigned slot, const float* in, float* out, unsigned n) {
+        const LoopLora* q = ad ? ad->find(s) : nullptr;
+        if (!q) return;
+        const Tensor& b = q->b[std::min<std::size_t>(slot, q->b.size() - 1U)];
+        linear(q->a, in, lp.t, n, stream, wide, iu4);
+        linear(b, lp.t, lp.site, n, stream, wide, iu4);
+        loop_add(out, lp.site, std::size_t(n) * b.outputs);
+    }
+    void loop_add(float* acc, const float* rhs, std::size_t count) {
+        const auto blocks = unsigned(std::min<std::size_t>((count + 255U) / 256U, 4096U));
+        STRIX_HIP_LAUNCH(Rdna3Layout, core::pointwise::elements_kernel<true><<<blocks, 256, 0, stream>>>(count, core::pointwise::Add{acc, rhs, acc}));
+    }
+
+    // One layer of a looped window on x (the full residual stream) with the adapter sites of `ad` (null: stock layer),
+    // in the separate-launch form of the stock layer (no decode fusion, exact decode attention).
+    void loop_layer(Layer& y, unsigned l, unsigned n, unsigned pos, const LoopLayer* ad, unsigned slot) {
+        using S = core::AdapterSite;
+        const unsigned nb = (n * H + 255U) / 256U;
+        rmsnorm(x, y.attn_norm, H, cfg.rms_eps, xn, n, stream);
+        if (gdn_index[l] != ~0U) {
+            linear(y.qkv, xn, qkv, n, stream, wide, iu4);
+            loop_lora(ad, S::gdn_qkv, slot, xn, qkv, n);
+            linear(y.z, xn, z, n, stream, wide, iu4);
+            linear(y.beta, xn, beta, n, stream, wide, iu4);
+            loop_lora(ad, S::gdn_b, slot, xn, beta, n);
+            linear(y.alpha, xn, gate, n, stream, wide, iu4);
+            loop_lora(ad, S::gdn_a, slot, xn, gate, n);
+            hip_gdn_decode_step_dims(gdn_step(y, n), stream);
+            linear(y.out, core, proj, n, stream, wide, iu4);
+            loop_lora(ad, S::gdn_out, slot, core, proj, n);
+        } else {
+            linear(y.q, xn, q_in, n, stream, wide, iu4);
+            loop_lora(ad, S::attn_q, slot, xn, q_in, n);
+            linear(y.k, xn, kk, n, stream, wide, iu4);
+            loop_lora(ad, S::attn_k, slot, xn, kk, n);
+            linear(y.v, xn, vv, n, stream, wide, iu4);
+            loop_lora(ad, S::attn_v, slot, xn, vv, n);
+            attn_core::dense_decode::Params p{n, cfg.heads, cfg.kv_heads, 2U * D, cfg.rotary_dim, pos, cfg.rms_eps,
+                                              1.0F / std::sqrt(float(D)), cfg.rope_theta, true};
+            attn_core::dense_decode::launch<256>(p, q_in, kk, vv, reinterpret_cast<const float*>(y.qnorm.data),
+                                                 reinterpret_cast<const float*>(y.knorm.data), qn, y.k_cache, y.v_cache, ctx, stream);
+            linear(y.o, ctx, proj, n, stream, wide, iu4);
+            loop_lora(ad, S::attn_o, slot, ctx, proj, n);
+        }
+        STRIX_HIP_LAUNCH(Rdna3Layout, core::pointwise::elements_kernel<false><<<nb, 256, 0, stream>>>(n * H, core::pointwise::Add{x, proj, x}));
+        rmsnorm(x, y.post_norm, H, cfg.rms_eps, xn, n, stream);
+        if (ad && ad->mlp_lora()) {  // up / down sites need the separate gate and up rows
+            linear(y.gate, xn, lp.g, n, stream, wide, iu4);
+            linear(y.up, xn, lp.u, n, stream, wide, iu4);
+            loop_lora(ad, S::mlp_up, slot, xn, lp.u, n);
+            STRIX_HIP_LAUNCH(Rdna3Layout, ops::glu::swiglu_grid_kernel<<<1024, 256, 0, stream>>>(lp.g, lp.u, gu, std::size_t(n) * I,
+                                                                                                  ops::glu::NoPreparedStore{}));
+            linear(y.down, gu, proj, n, stream, wide, iu4);
+            loop_lora(ad, S::mlp_down, slot, gu, proj, n);
+        } else {
+            mlp(y.gate, y.up, y.down, xn, gu, proj, n, stream, wide, iu4);
+        }
+        STRIX_HIP_LAUNCH(Rdna3Layout, core::pointwise::elements_kernel<false><<<nb, 256, 0, stream>>>(n * H, core::pointwise::Add{x, proj, x}));
+    }
+
+    // A committed window over the visits of the LoopPlan (strix/core/loop_plan.hpp LoopPlan::visit). Pass p >= 1 of the
+    // core range: entry from the stream m of the previous pass and the anchor a (stream after layer first-1), then
+    // before each core layer the mixer over rmsnorm(m), then the layer on its own state with the LoRA scale of the pass.
+    // After the last pass the extrapolation from m of the previous pass (thinking rows), then the coda and the head.
+    HipRowsOut run_looped(unsigned first, unsigned last, const std::uint32_t* tokens, unsigned n, LogitRows want, bool defer,
+                          bool packed) {
+        if (defer || packed || first != 0U || last != cfg.layers)
+            throw std::invalid_argument("looped depth: committed windows over the whole model only (no forward_rows, slots or layer ranges)");
+        if (n < 1U || n > std::max(kMaxRows, opt.prefill_rows)) throw std::invalid_argument("rows must be 1..prefill_rows");
+        if (pending) { rollback(0U); pending = 0; }
+        core::require_capacity(committed, n, opt.max_positions);
+        core::validate_token_ids(tokens, n, cfg.vocab);
+        const unsigned pos = committed;
+        // No flash V^T copy and no kv8 shadow is written by a looped window: their valid prefixes stop here.
+        win_vt_from = std::min(vt_valid, pos);
+        vt_valid = win_vt_from;
+        win_kv8_from = std::min(kv8_valid, pos);
+        kv8_valid = win_kv8_from;
+        HK(hipStreamSynchronize(stream));  // the pinned think rows of the previous window were consumed
+        const bool inside_after = lp.think.mark(tokens, n, lp.think_host);
+        HK(hipMemcpyAsync(lp.think_dev, lp.think_host, n, hipMemcpyHostToDevice, stream));
+        HK(hipMemcpyAsync(d_ids, tokens, n * 4U, hipMemcpyHostToDevice, stream));
+        STRIX_HIP_LAUNCH(Rdna3Layout, core::embedding::embedding_rows_kernel<<<n, 256, 0, stream>>>(embd.data, embd.fmt, embd.row_bytes, H, d_ids, x));
+        namespace lad = core::loop_adapter_device;
+        const auto& P = lp.plan;
+        const std::size_t row_bytes = std::size_t(n) * H * 4U;
+        for (unsigned v = 0; v < P.visits(); ++v) {
+            const auto visit = P.visit(v);
+            const unsigned l = visit.physical_layer, pass = visit.pass;
+            const LoopLayer* ad = &lp.layers[l];
+            if (P.is_core(l) && pass >= 1U) {
+                if (l == P.first) {  // entry; m of the previous pass stays in m_prev for the mixers and the extrapolation
+                    HK(hipMemcpyAsync(lp.m_prev, x, row_bytes, hipMemcpyDeviceToDevice, stream));
+                    rmsnorm(lp.m_prev, lp.norm_s, H, core::kAdapterNormEps, lp.ns, n, stream);
+                    linear(lp.entry_as, lp.ns, lp.t, n, stream, wide, iu4);
+                    loop_add(lp.t, lp.ta, std::size_t(n) * lp.entry_as.outputs);
+                    linear(lp.entry_b, lp.t, lp.delta, n, stream, wide, iu4);
+                    STRIX_HIP_LAUNCH(Rdna3Layout, lad::entry_combine_rows<<<n, lad::kThreads, 0, stream>>>(
+                                                      lad::EntryArgs{lp.anchor, lp.ns, lp.delta, lp.gate_state[pass - 1U],
+                                                                     lp.gate_mix[pass - 1U], x, H}));
+                }
+                rmsnorm(lp.m_prev, ad->norm, H, core::kAdapterNormEps, lp.ns, n, stream);  // mixer: u = rmsnorm(m)
+                linear(ad->mix_a, lp.ns, lp.t, n, stream, wide, iu4);
+                linear(ad->mix_b, lp.t, lp.delta, n, stream, wide, iu4);
+                const std::size_t count = std::size_t(n) * H;
+                const auto blocks = unsigned(std::min<std::size_t>((count + 255U) / 256U, 4096U));
+                STRIX_HIP_LAUNCH(Rdna3Layout, core::pointwise::elements_kernel<true><<<blocks, 256, 0, stream>>>(
+                                                  count, lad::MixerCombine{x, lp.delta, ad->gamma[pass - 1U], ad->kappa[pass - 1U], H}));
+                loop_layer(lp.pass_layers[pass - 1U][l - P.first], l, n, pos, ad, pass - 1U);
+            } else {
+                loop_layer(L[l], l, n, pos, P.is_core(l) ? nullptr : ad, 0U);  // pass 0 of the core range is stock
+            }
+            if (l + 1U == P.first && pass == 0U) {  // anchor a and the anchor half of the entry projection (once per window)
+                HK(hipMemcpyAsync(lp.anchor, x, row_bytes, hipMemcpyDeviceToDevice, stream));
+                rmsnorm(lp.anchor, lp.norm_a, H, core::kAdapterNormEps, lp.na, n, stream);
+                linear(lp.entry_aa, lp.na, lp.ta, n, stream, wide, iu4);
+            }
+            if (l + 1U == P.end && pass + 1U == P.passes)  // extrapolation from m of the previous pass (m_prev)
+                STRIX_HIP_LAUNCH(Rdna3Layout, lad::loopcd_rows<<<n, lad::kThreads, 0, stream>>>(
+                                                  lad::LoopCdArgs{x, lp.m_prev, lp.think_dev, lp.omega, H}));
+        }
+        HipRowsOut out;
+        if (want != LogitRows::none) {  // the head of run_range (same final norm, 16-row slices, argmax of the last row)
+            const unsigned f = want == LogitRows::last ? n - 1U : 0U, m = want == LogitRows::last ? 1U : n;
+            float* lg = logits;
+            if (m > kMaxRows) {
+                if (!wide_logits) alloc0(&wide_logits, std::size_t(V) * std::max(kMaxRows, opt.prefill_rows) * 4U);
+                lg = wide_logits;
+            }
+            rmsnorm(x + std::size_t(f) * H, onorm, H, cfg.rms_eps, xn, m, stream);
+            for (unsigned r = 0; r < m; r += kMaxRows)
+                linear(head, xn + std::size_t(r) * H, lg + std::size_t(r) * V, std::min(kMaxRows, m - r), stream, wide, iu4);
+            if (m > kMaxRows)
+                STRIX_HIP_LAUNCH(Rdna3Layout, argmax::mapped_status_kernel<<<1, 1024, 0, stream>>>(lg + std::size_t(m - 1U) * V, V, d_arg, pick.dev));
+            else
+                STRIX_HIP_LAUNCH(Rdna3Layout, argmax::mapped_status_kernel<<<m, 1024, 0, stream>>>(lg, V, d_arg, pick.dev));
+            out.logits = lg;
+            out.top = reinterpret_cast<const std::uint32_t*>(d_arg);
+        }
+        HK(hipGetLastError());
+        lp.think.inside = inside_after;
+        committed += n;
+        return out;
+    }
+
     HipRowsOut run_range(unsigned first, unsigned last, const std::uint32_t* tokens, unsigned n, LogitRows want, bool defer,
                          std::span<const SlotGroup> packed = {}, unsigned eager = 0) {
         if (tp.on) throw std::logic_error("tensor-parallel windows run the whole model (forward_rows / forward_commit)");
+        if (lp.on) return run_looped(first, last, tokens, n, want, defer, !packed.empty());
         if (first >= last || first < own_begin || last > own_end)
             throw std::invalid_argument("layer range must be non-empty and inside the owned range");
         if (defer && (own_begin != 0U || own_end != cfg.layers || first != 0U || last != cfg.layers))
@@ -1852,6 +2201,7 @@ struct HipEngine::Impl {
     void load_mtp(const std::string& path) {
         if (mtp.ok) throw std::logic_error("load_mtp: already loaded");
         if (!slots.empty()) throw std::logic_error("load_mtp: load the MTP layer before configure_slots (slot caches)");
+        if (lp.on) throw std::logic_error("load_mtp: the looped depth has no MTP chain (its drafter is calibrated per depth)");
         if (tp.on) throw std::logic_error("load_mtp: load the MTP layer before enable_tp (its cache is sliced there)");
         if (own_begin != 0U || own_end != cfg.layers) throw std::logic_error("load_mtp: needs the whole model on this rank");
         Loader loader(path);
@@ -2110,6 +2460,11 @@ std::uint64_t HipEngine::mtp_weight_bytes() const { return p_->mtp_bytes; }
 std::uint64_t HipEngine::state_bytes_per_pass() const { return 2ULL * p_->sb * p_->n_gdn; }
 std::uint32_t HipEngine::kv_bytes_per_position() const { return std::uint32_t(p_->kv_pos_bytes); }
 void HipEngine::reset() { p_->reset_state(); }
+std::string HipEngine::load_loop_adapter(const core::LoopPlan& plan, const core::LoopAdapterPack& pack,
+                                         const core::ThinkingRows& thinking) {
+    return p_->load_loop_adapter(plan, pack, thinking);
+}
+bool HipEngine::looped() const { return p_->lp.on; }
 void HipEngine::configure_slots(std::uint32_t slots) { p_->configure_slots(slots); }
 void HipEngine::reset_slot(std::uint32_t slot) { p_->reset_slot(slot); }
 void HipEngine::release_slot(std::uint32_t slot) { p_->release_slot(slot); }

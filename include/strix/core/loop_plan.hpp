@@ -145,6 +145,10 @@ struct LoopSpec {
     LoopExit exit = LoopExit::fixed;
     double omega = 0.0;
     std::string adapter;                   // [loop.adapter] file: sidecar beside the checkpoint (empty: none)
+    unsigned adapter_trained_passes = 0;   // [loop.adapter] trained_passes (default passes_max)
+    double adapter_omega = 0.0;            // [loop.adapter] omega: extrapolation after the last pass (thinking rows)
+    unsigned adapter_omega_min_passes = 2; // [loop.adapter] omega_min_passes: omega applies from this depth on
+    unsigned adapter_lora_alpha = 0;       // [loop.adapter] lora_alpha: LoRA scale alpha / rank (0: no LoRA declared)
     std::string drafter;                   // [loop.drafter] file (empty: the stock drafter)
     std::vector<unsigned> drafter_passes;  // depths the loop drafter is calibrated for
 

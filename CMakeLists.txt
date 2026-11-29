@@ -5250,6 +5250,12 @@ int main() { return 0; }"
         add_executable(strix-hip-qwen35-decode apps/hip_qwen35_decode_main.hip)
         set_target_properties(strix-hip-qwen35-decode PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
         target_link_libraries(strix-hip-qwen35-decode PRIVATE strix_qwen35_hip_engine strix_spec strix_dist strix_device strix_tp_xport)  # --tp-rank: pair link, topology rates
+        target_link_libraries(strix-hip-qwen35-decode PRIVATE strix_model_preset strix_weight_archive)  # --loop: [loop] spec, adapter sidecar
+        # Manual GPU check of the loop adapter device bodies against the host reference (prints max error; no ctest).
+        add_executable(strix-loop-adapter-device-check tests/loop_adapter_device_check.hip)
+        set_target_properties(strix-loop-adapter-device-check PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        target_include_directories(strix-loop-adapter-device-check PRIVATE include src)
+        target_link_libraries(strix-loop-adapter-device-check PRIVATE strix_hip_runtime)
         # N-rank layer split over the topology declaration + shared planner + shared layer pipeline (one rank = the
         # decode app's path); --self-cut runs the one-process cut test of the engine's range hooks.
         add_executable(strix-hip-qwen35-pair apps/hip_qwen35_pair_main.hip)

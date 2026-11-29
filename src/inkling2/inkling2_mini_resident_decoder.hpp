@@ -2018,8 +2018,8 @@ private:
             at += lane.rows;
             auto& history = mixed_history_.at(lane.slot);
             auto& kv = mixed_kv_.at(lane.slot);
-            if (!history) history.emplace(session::cache_buffer_elements<float>(layout_.convolution_elements()));
-            if (!kv) kv.emplace(mini_resident_max_kv_checkpoint_elements());
+            if (!history) history = std::make_unique<mini_gpu::Buffer<float>>(session::cache_buffer_elements<float>(layout_.convolution_elements()));
+            if (!kv) kv = std::make_unique<mini_gpu::Buffer<std::uint16_t>>(mini_resident_max_kv_checkpoint_elements());
             const ::strix::session::KvAppendChunk chunk{state.committed(), lane.rows};
             staged_groups_.push_back({&state, chunk, history->span(), kv->span()});
             groups_.push_back({&state, chunk});
@@ -2049,8 +2049,8 @@ private:
     }
     std::vector<MiniResidentSessionState::StagedGroup> staged_groups_;
     std::vector<unsigned> mixed_slots_;
-    std::vector<std::optional<mini_gpu::Buffer<float>>> mixed_history_;
-    std::vector<std::optional<mini_gpu::Buffer<std::uint16_t>>> mixed_kv_;
+    std::vector<std::unique_ptr<mini_gpu::Buffer<float>>> mixed_history_;
+    std::vector<std::unique_ptr<mini_gpu::Buffer<std::uint16_t>>> mixed_kv_;
     std::uint64_t mixed_passes_ = 0;
 #endif
     void taps_skip_group(std::span<const unsigned> slots) noexcept {

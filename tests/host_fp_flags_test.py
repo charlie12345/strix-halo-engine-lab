@@ -11,9 +11,9 @@ REFERENCES = {
     "src/iq4_nl.cpp",
     "src/iq4_xs.cpp",
     "src/token_sampling.cpp",
-    "src/speculation_sampling.cpp",
+    "src/spec/verify/speculation_sampling.cpp",
     "src/serial_decode_reference.cpp",
-    "src/mtp_forward_semantics.cpp",
+    "src/spec/mtp/mtp_forward_semantics.cpp",
     "src/oracles.cpp",
     "src/cuda/core/nvfp4_reference.cpp",
 }

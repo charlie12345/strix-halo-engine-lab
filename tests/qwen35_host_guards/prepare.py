@@ -117,7 +117,7 @@ b = text.index(";", a) + 1
 # The host window guard records scratch writes with its existing CPU mocks.
 # Project the shared scatter views into the mocks' by-value inputs.
 (out / "window_types.inc").write_text(f'#include "{(root / "src/core/step_inputs_plan.hpp").as_posix()}"\n' + r'''
-#include "strix/session/linear_verify_step.hpp"
+#include "strix/spec/verify/linear_verify_step.hpp"
 #include <array>
 #include <bit>
 #include <cstring>

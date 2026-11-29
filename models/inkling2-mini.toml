@@ -55,11 +55,11 @@ kv = "per_pass"
 gdn_state = "per_pass"
 exit_rule = "fixed"
 
-# Speculation: the MTP block drafter's sidecar beside the checkpoint (strix/spec/drafter_source.hpp), and the draft
+# Speculation: the MTP block drafter's sidecar beside the checkpoint (strix/spec/draft/drafter_source.hpp), and the draft
 # rows per lane by live lanes of the served cohort (serve::CohortConfig::LaneSpeculation).
 [speculation]
 drafter = "mtp.safetensors"
-# The block-diffusion drafter (DFlash 2, src/spec/dflash_resident.hpp): a directory beside the checkpoint (config.json +
+# The block-diffusion drafter (DFlash 2, src/spec/dflash/dflash_resident.hpp): a directory beside the checkpoint (config.json +
 # model.safetensors). The HIP CLI resident route binds it when present and valid, beside the MTP sidecar, both under the
 # shared per-regime selector, in the tiers of [speculation.block_by_default]; CUDA binds it so where
 # [speculation.block_lead] has its row, else only when named (--dflash DIR).
@@ -68,7 +68,7 @@ block_drafter = "dflash2"
 max_draft_by_live = [7, 2]
 lookup = true
 
-# Charged re-probe episodes of the shared arbiter (include/strix/spec/probe_policy.hpp), per backend with a receipt.
+# Charged re-probe episodes of the shared arbiter (include/strix/spec/selector/probe_policy.hpp), per backend with a receipt.
 # cuda: RTX CLI EXACT, 256 tokens, ids equal: code 130.2 / 131.4 tok/s vs 116.0 with the fixed interval (90.8 with
 # speculation off); prose 91.3 / 91.2 vs 94.8 with speculation off (0.963). hip / cpu: no row, the fixed interval.
 [speculation.probe_loss]
@@ -83,7 +83,7 @@ cuda = 0.015
 [speculation.lane_max_live]
 cuda = 1
 
-# The block drafter's arm under the shared per-regime selector (include/strix/spec/arm_selector.hpp), per tier, HIP.
+# The block drafter's arm under the shared per-regime selector (include/strix/spec/selector/arm_selector.hpp), per tier, HIP.
 # by_default: the selector over both drafters is the run's default when the directory is beside the checkpoint.
 # wins_ties: the block arm takes an inconclusive probe episode; declared from the tier's own device receipts (gfx1151
 # CLI, one request, 255 tokens, ids equal between arms). EXACT, selector vs the MTP sidecar alone: code 53.1 -> 61.0

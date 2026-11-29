@@ -2,7 +2,7 @@
 // strix/spec/mtp_defer.hpp (namespace strix::spec::mtp_defer). Kept until the CUDA Qwen driver includes the new path.
 #pragma once
 
-#include "strix/spec/mtp_defer.hpp"
+#include "strix/spec/mtp/mtp_defer.hpp"
 
 namespace strix::cuda {
 namespace qwen_mtp_defer = ::strix::spec::mtp_defer;

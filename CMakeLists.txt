@@ -213,14 +213,14 @@ include(cmake/StrixStateCache.cmake)
 # Prompt-lookup (n-gram) index shared by the engines' drafting (it only proposes draft tokens: verification decides).
 include(cmake/StrixSpec.cmake)
 # Shared block-diffusion drafter (DFlash family) host reference: the drafter's config.json as data, its safetensors
-# file, the forward over the target's committed taps (include/strix/spec/dflash_drafter.hpp).
-add_library(strix_spec_dflash STATIC src/spec/dflash_drafter.cpp)
+# file, the forward over the target's committed taps (include/strix/spec/dflash/dflash_drafter.hpp).
+add_library(strix_spec_dflash STATIC src/spec/dflash/dflash_drafter.cpp)
 target_include_directories(strix_spec_dflash PRIVATE src)
 target_link_libraries(strix_spec_dflash PUBLIC strix_spec strix-weight strix_serve_json Threads::Threads)
 strix_target_warnings(strix_spec_dflash)
 
 # Host mathematical oracle and candidate adapter; production device paths stay unbound.
-add_library(strix_block_candidate STATIC src/core/block_draft_reference.cpp src/spec/block_candidate.cpp)
+add_library(strix_block_candidate STATIC src/spec/block/block_draft_reference.cpp src/spec/block/block_candidate.cpp)
 target_link_libraries(strix_block_candidate PUBLIC strix_spec strix-weight)
 strix_target_warnings(strix_block_candidate)
 if(MSVC)
@@ -248,10 +248,10 @@ add_library(strix_core STATIC
     src/gguf_reader.cpp
     src/model_manifest.cpp
     src/model_family_registry.cpp
-    src/cost_table_cache.cpp
+    src/spec/cost/cost_table_cache.cpp
     src/logprob_partials.cpp
     src/token_sampling.cpp  # shared sampler: sampled replica requests
-    src/speculation_rng.cpp
+    src/spec/verify/speculation_rng.cpp
 )
 else()
 add_library(strix_core STATIC
@@ -303,10 +303,10 @@ add_library(strix_core STATIC
     src/linux_direct_transport_driver.cpp
     src/direct_gpu_stream_commissioning.cpp
     src/raw_baseline_recording.cpp
-    src/compiled_mtp_draft_plan.cpp
-    src/compiled_speculative_verify.cpp
-    src/compiled_speculation_backend.cpp
-    src/compiled_sampled_speculation_backend.cpp
+    src/spec/mtp/compiled_mtp_draft_plan.cpp
+    src/spec/verify/compiled_speculative_verify.cpp
+    src/spec/verify/compiled_speculation_backend.cpp
+    src/spec/verify/compiled_sampled_speculation_backend.cpp
     src/dispatch_resources.cpp
     src/distributed_flow.cpp
     src/distributed_placement.cpp
@@ -331,7 +331,7 @@ add_library(strix_core STATIC
     src/direct_transport_pool_memory.cpp
     src/dual_link_runtime.cpp
     src/dual_link_telemetry.cpp
-    src/draft_proposal_state.cpp
+    src/spec/draft/draft_proposal_state.cpp
     src/execution_arena.cpp
     src/execution_binding.cpp
     src/execution_buffers.cpp
@@ -356,36 +356,36 @@ add_library(strix_core STATIC
     src/low_precision.cpp
     src/memory_plan.cpp
     src/model_contract.cpp
-    src/mtp_draft_binding.cpp
-    src/mtp_draft_contract.cpp
-    src/mtp_draft_qualification.cpp
-    src/mtp_ngram_draft.cpp
-    src/mtp_frame_draft.cpp
-    src/mtp_context_draft.cpp
-    src/mtp_draft_tensor_audit.cpp
-    src/mtp_draft_state_contract.cpp
-    src/mtp_draft_state_memory.cpp
-    src/mtp_draft_readiness.cpp
-    src/mtp_draft_activation.cpp
-    src/mtp_draft_cycle_input.cpp
-    src/mtp_forward_replay.cpp
-    src/mtp_forward_contract.cpp
-    src/mtp_forward_golden_file.cpp
-    src/mtp_target_window_policy.cpp
-    src/mtp_selection_transaction.cpp
-    src/mtp_window_controller.cpp
-    src/cost_table_cache.cpp
-    src/mtp_cost_table_session.cpp
-    src/mtp_depth_window_controller.cpp
+    src/spec/mtp/mtp_draft_binding.cpp
+    src/spec/mtp/mtp_draft_contract.cpp
+    src/spec/mtp/mtp_draft_qualification.cpp
+    src/spec/lookup/mtp_ngram_draft.cpp
+    src/spec/lookup/mtp_frame_draft.cpp
+    src/spec/lookup/mtp_context_draft.cpp
+    src/spec/mtp/mtp_draft_tensor_audit.cpp
+    src/spec/mtp/mtp_draft_state_contract.cpp
+    src/spec/mtp/mtp_draft_state_memory.cpp
+    src/spec/mtp/mtp_draft_readiness.cpp
+    src/spec/mtp/mtp_draft_activation.cpp
+    src/spec/mtp/mtp_draft_cycle_input.cpp
+    src/spec/mtp/mtp_forward_replay.cpp
+    src/spec/mtp/mtp_forward_contract.cpp
+    src/spec/mtp/mtp_forward_golden_file.cpp
+    src/spec/verify/mtp_target_window_policy.cpp
+    src/spec/verify/mtp_selection_transaction.cpp
+    src/spec/mtp/mtp_window_controller.cpp
+    src/spec/cost/cost_table_cache.cpp
+    src/spec/mtp/mtp_cost_table_session.cpp
+    src/spec/mtp/mtp_depth_window_controller.cpp
     src/mtp_sidecar_binding.cpp
-    src/mtp_forward_semantics.cpp
-    src/mtp_forward_runtime.cpp
-    src/mtp_input_fusion.cpp
-    src/mtp_output_contract.cpp
-    src/mtp_attention_contract.cpp
+    src/spec/mtp/mtp_forward_semantics.cpp
+    src/spec/mtp/mtp_forward_runtime.cpp
+    src/spec/mtp/mtp_input_fusion.cpp
+    src/spec/mtp/mtp_output_contract.cpp
+    src/spec/mtp/mtp_attention_contract.cpp
     src/qsa_selection_plan.cpp
-    src/qualified_mtp_draft_backend.cpp
-    src/qualified_mtp_forward_runtime.cpp
+    src/spec/mtp/qualified_mtp_draft_backend.cpp
+    src/spec/mtp/qualified_mtp_forward_runtime.cpp
     src/model_manifest.cpp
     src/model_tensor_index.cpp
     src/moe_plan.cpp
@@ -408,25 +408,25 @@ add_library(strix_core STATIC
     src/session_snapshot.cpp
     src/session_snapshot_memory.cpp
     src/session_snapshot_transfer.cpp
-    src/mtp_target_checkpoint_plan.cpp
-    src/mtp_draft_vocabulary.cpp
+    src/spec/verify/mtp_target_checkpoint_plan.cpp
+    src/spec/mtp/mtp_draft_vocabulary.cpp
     src/session_restore.cpp
     src/sparse_lookup.cpp
     src/sparse_lookup_executor.cpp
-    src/speculation.cpp
-    src/speculation_controller.cpp
-    src/speculation_measurement.cpp
-    src/speculation_multi_draft.cpp
-    src/speculation_sampling.cpp
-    src/speculation_sampling_cycle.cpp
-    src/speculation_sampling_executor.cpp
-    src/speculation_cycle.cpp
-    src/speculation_executor.cpp
-    src/speculative_verify_plan.cpp
-    src/speculative_verify_runtime.cpp
-    src/speculative_verify_binding.cpp
+    src/spec/verify/speculation.cpp
+    src/spec/verify/speculation_controller.cpp
+    src/spec/verify/speculation_measurement.cpp
+    src/spec/selector/speculation_multi_draft.cpp
+    src/spec/verify/speculation_sampling.cpp
+    src/spec/verify/speculation_sampling_cycle.cpp
+    src/spec/verify/speculation_sampling_executor.cpp
+    src/spec/verify/speculation_cycle.cpp
+    src/spec/verify/speculation_executor.cpp
+    src/spec/verify/speculative_verify_plan.cpp
+    src/spec/verify/speculative_verify_runtime.cpp
+    src/spec/verify/speculative_verify_binding.cpp
     src/platform_probe.cpp
-    src/prompt_lookup_draft.cpp
+    src/spec/lookup/prompt_lookup_draft.cpp
     src/projection_reduction.cpp
     src/ple_lookup.cpp
     src/ple_reclaim.cpp

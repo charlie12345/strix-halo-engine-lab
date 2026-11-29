@@ -124,7 +124,7 @@ prose, summaries and answers the gate stays closed and nothing changes. Cohort c
 
 Wide copy verify (`--mtp-copy-wide-rows 32`, `16`, `32,16` or `auto`; 0 = off). On the CLI it is off unless listed.
 On `--http-serve` it is the default when the command names neither `--mtp-ngram-draft` nor `--mtp-copy-wide-rows`: the
-`auto` sizes of the shared wide-window rule (`include/strix/spec/wide_window.hpp`, today 32 rows) with the observing
+`auto` sizes of the shared wide-window rule (`include/strix/spec/verify/wide_window.hpp`, today 32 rows) with the observing
 copy drafter of `=wide`, while the n-gram extension keeps its own default policy. The resolved prompt route withdraws
 the default (no error) when it has no tiled tail block of the size; `--mtp-copy-wide-rows 0`, an explicit
 `--mtp-ngram-draft` mode or `STRIX_MTP_SERVE_WIDE=0` turn it off. It needs `copy` (or `wide`) on the tiled
@@ -228,7 +228,7 @@ another bundle. The distill-g sidecar is published at [hyukudan/Qwen3.8-Flash-Ne
 [draft profiles](decode-defaults.md#draft-profiles-includestrixmtp_draft_profileshpp)); the base draft published with
 the model is a different file and must not be renamed.
 
-Selection is the shared default resolution in `include/strix/session/speculation_default.hpp`; the engine only
+Selection is the shared default resolution in `include/strix/spec/draft/speculation_default.hpp`; the engine only
 declares that its path is exact, faster and needs assets:
 
 - The command must be the plain one: model, at least 17 prompt tokens, `--generate N` with N >= 2, and

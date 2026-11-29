@@ -1955,7 +1955,7 @@ Inside a tool-call frame, the MTP draft chain proposes the continuation of an ea
 - **Exactness evidence:** Drafts only: the target verifies every row, so committed tokens are unchanged; 9 tool-call cases 54/54 exact, 24/24 on repeated waves, and 18/18 default against off in one process.
 - **Off switch:** `STRIX_BATCH_TOOL_DRAFT=0` (or `"tool_draft":false` per request); `STRIX_TOOL_DRAFT_PREFIX_GATE=0` restores the ungated drafter
 - **Measured gain:** Tool-call traces: one case +3.3 to +3.5 %, all others within -0.08 to +0.9 %.
-- **Implementation / evidence:** [frame drafts](../include/strix/mtp_frame_draft.hpp)
+- **Implementation / evidence:** [frame drafts](../include/strix/spec/lookup/mtp_frame_draft.hpp)
 
 <a id="qwen-ple-warm-parallel"></a>
 
@@ -2744,7 +2744,7 @@ change acceptance, not committed target-greedy tokens. Compare within one load w
 ### Qwen 27B CUDA spec: K/V-only MTP catch-up
 
 **Engine:** `qwen-rtx` (27B dense, CUDA: `strix-cuda-qwen35-spec`). **Control:** `--mtp-catchup kv|full`. **Default:**
-`kv` where the engine has the hook. **Home:** shared (host spec layer `include/strix/spec/mtp_chain.hpp`: the
+`kv` where the engine has the hook. **Home:** shared (host spec layer `include/strix/spec/mtp/mtp_chain.hpp`: the
 `MtpKvEngine` concept and the catch-up policy); the CUDA Qwen adapter supplies `mtp_kv` (`src/qwen35/cuda/engine.cu`).
 
 - The MTP chain catches up on committed positions lazily. A catch-up chunk whose block output and draft are never read
@@ -3259,7 +3259,7 @@ Form 2 runs the shared expert's down first (its inputs come from the previous la
 
 **Engine:** `minimax`. **Control:** `STRIX_MM_LOOKUP` (startup), `/admin/sched {"lookup": bool}` (runtime). **Default:** on.
 
-Rank 0 keeps a prompt-lookup index (`include/strix/lookup/index.hpp`) per request over its prompt and committed tokens.
+Rank 0 keeps a prompt-lookup index (`include/strix/spec/lookup/index.hpp`) per request over its prompt and committed tokens.
 Each cycle's longest earlier match is scored against what the request then commits (per match length and depth). A
 request drafts its window from the match where the expected tokens per second of the whole cycle beat its alternative
 (its measured DSpark windows while DSpark may draft, else a plain row); DSpark plans the other requests in the rows left.
@@ -5731,7 +5731,7 @@ queues behind it, the next verify window synchronises first, and the host does i
 - **Exactness evidence:** Scheduling only: the same launches in the same order on one stream, host synchronisations removed; the commit tail reads no pinned host input, and every reader that rewrites pinned inputs synchronises first (host test of the shared protocol). Emitted ids, logits and state bits unchanged by construction. A device fault in the tail surfaces at the next synchronisation and fails that step.
 - **Off switch:** `STRIX_QRTX_COMMIT_ASYNC=0` (the default).
 - **Measured gain:** Not yet measured.
-- **Implementation / evidence:** [shared protocol](../include/strix/spec/commit_tail.hpp), [CUDA binding](../src/cuda/models/qwen/qwen_prefill_driver.cu), [backend notes](engine/cuda-backend.md)
+- **Implementation / evidence:** [shared protocol](../include/strix/spec/verify/commit_tail.hpp), [CUDA binding](../src/cuda/models/qwen/qwen_prefill_driver.cu), [backend notes](engine/cuda-backend.md)
 
 <a id="qwen-dense-cuda-splitk-fast"></a>
 
@@ -5767,7 +5767,7 @@ host wait for the ids. The host no longer stands between the last draft kernel a
 - **Exactness evidence:** Scheduling only: the verify runs the same graph on the same position and id contents in the same stream order; emitted ids equal the serial greedy ids in every block (host tests: same MTP calls and proposals, feed slots resolve to the drafted ids, identical emitted ids and block traces with the controller on and off).
 - **Off switch:** `--prelaunch 0` (the default).
 - **Measured gain:** Not yet measured.
-- **Implementation / evidence:** [contract](../include/strix/spec/block_drafter.hpp), [MTP chain](../include/strix/spec/mtp_chain.hpp), [CUDA binding](../src/qwen35/cuda/engine.cu)
+- **Implementation / evidence:** [contract](../include/strix/spec/block/block_drafter.hpp), [MTP chain](../include/strix/spec/mtp/mtp_chain.hpp), [CUDA binding](../src/qwen35/cuda/engine.cu)
 
 <a id="qwen-dense-cuda-fast4-tile-bulk-feed"></a>
 ### Qwen dense 27B CUDA FAST4 tile GEMM: bulk stage feed
@@ -6976,7 +6976,7 @@ model pending a matched timing comparison.
 
 A probe of a learned per-depth drafter runs the deepest legal window and opens an episode whose realized ledger (every model pass at the plain row's ms per token; allowance half a priced excess, credit capped at three probe walls) keeps the drafter while it is not losing; the closed episode's realized loss paces the next probe. Bound: exploration loses at most probe_loss of decode time plus one episode and the first measurements.
 
-- **Shared home:** include/strix/spec/drafting.hpp + src/spec/drafting.cpp (spec::Arbiter); include/strix/spec/probe_policy.hpp (resolver, switch); the per-model value is `[speculation.probe_loss]` in the model TOML.
+- **Shared home:** include/strix/spec/selector/drafting.hpp + src/spec/selector/drafting.cpp (spec::Arbiter); include/strix/spec/selector/probe_policy.hpp (resolver, switch); the per-model value is `[speculation.probe_loss]` in the model TOML.
 - **Tier and regime:** EXACT, FAST, QUALITY, TURBO; speculative decode at one request.
 - **Exactness evidence:** Drafts never change emitted tokens (greedy verify). RTX q47: ids equal on code and prose (new auto == off == q46 resident).
 - **Off switch:** `STRIX_SPEC_PROBE_LOSS=0`.
@@ -7235,7 +7235,7 @@ conversion changes the source weights and requires explicit opt-in. See [the use
 ## Speculation arbiter: cold passes are left out of the probe episode
 **Engine:** `shared`. **Control:** none (ArbiterConfig::cold_walls > 0 with probe_loss > 0). **Default:** on wherever both are set (today: the serial generation CLI with learned walls).
 A probe episode's realized net leaves out the first wall of every window width (a capture or first-touch wall is neither a price nor the drafter's loss): before, the capture walls of an unlucky opening closed the episode and paced the next probe beyond the request.
-- **Shared home:** src/spec/drafting.cpp, include/strix/spec/drafting.hpp
+- **Shared home:** src/spec/selector/drafting.cpp, include/strix/spec/selector/drafting.hpp
 - **Tier and regime:** EXACT, FAST, QUALITY, TURBO; speculative decode
 - **Exactness evidence:** EXACT: the arbiter only chooses windows; emitted ids are the target's picks. q62 ids equal in all 7 arms. Host: strix-spec-drafting-tests cold_episode_tests (4 seeds, measured q53 opening and cold walls: >= 90 % model passes after the cold opening).
 - **Off switch:** cold_walls = 0 (every wall counts) or STRIX_SPEC_PROBE_LOSS=0 (fixed re-probe interval)
@@ -7286,7 +7286,7 @@ A sampled CLI row is drawn on the device by the shared sampler (one 4-byte reply
 
 While one lane is live, the HIP and CUDA servers run the command line's speculator step for it (same drafter setup, arbiter and verify windows as the CLI's auto); two or more live lanes take the cohort round. One strix-lane-spec line per finished request carries the lane's receipt.
 
-- **Shared home:** src/serve/cohort_decode.cpp (LaneSpeculator, strix-lane-spec receipt), src/spec/drafting.cpp; src/inkling2/inkling2_mini_serve.cpp binding
+- **Shared home:** src/serve/cohort_decode.cpp (LaneSpeculator, strix-lane-spec receipt), src/spec/selector/drafting.cpp; src/inkling2/inkling2_mini_serve.cpp binding
 - **Tier and regime:** EXACT, FAST, QUALITY, TURBO; HIP and CUDA served decode, one live lane
 - **Exactness evidence:** EXACT: the lone lane verifies every window on the target (LaneSpeculator: the command line's drafter setup, arbiter and verify windows; DSpark drafter on slot 0); sampled lanes draft nothing (max_draft 0). q65: served code C1 ids == CLI Ac 2/2; served C1 == q45 8/8; C8 == C1 8/8 x3. HIP (gfx1151, one node, 11-27, build 229647315f): served ids == CLI auto == CLI --speculation off, 256/256, code and prose, EXACT / FAST / TURBO; 8-slot server C1 / C2 / C4 / C8 ids equal with speculation on and off (t2). Host: strix-cohort-lane-speculation-tests, strix-fixed-kv-cohort-tests, inkling2-mini-serve (both backends bind the lone-lane speculator).
 - **Off switch:** --speculation off (every lane on the one-row route)
@@ -7567,7 +7567,7 @@ binds both and runs them under the shared per-regime selector, in every tier the
 (models/inkling2-mini.toml [speculation.block_by_default] / [speculation.block_wins_ties]; the block arm wins ties in all
 three). CUDA (models/inkling2-mini.toml [speculation.block_lead] cuda = 2): the block arm leads and the MTP sidecar is probed only while the block arm emits at most 2 tokens per pass; the block drafter binds by default in the same tiers. RTX PRO CLI, one request, 256 tokens, ids equal, vs the sidecar alone on the same binary: EXACT code 177.0 vs 177.2 (0.999x), prose 98.2 vs 98.4 (0.999x), reasoning 153.8 vs 144.7 (1.063x); FAST code 180.8 vs 177.3 (1.020x, 2 pairs), prose 99.2 vs 98.9 (1.003x); TURBO code 182.6 vs 178.8 (1.021x).
 
-- **Shared home:** include/strix/spec/arm_selector.hpp, src/serve/serial_generation_cli.cpp (chain_arms), include/strix/spec/drafter_source.hpp; binding in apps/inkling2_mini_gpu_main.hpp
+- **Shared home:** include/strix/spec/selector/arm_selector.hpp, src/serve/serial_generation_cli.cpp (chain_arms), include/strix/spec/draft/drafter_source.hpp; binding in apps/inkling2_mini_gpu_main.hpp
 - **Tier and regime:** EXACT, FAST, TURBO; one-request CLI decode with speculation
 - **Exactness evidence:** drafters only propose; ids equal with and without the selector (code and prose)
 - **Off switch:** `--dflash off` or `--dspark off`

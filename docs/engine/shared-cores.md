@@ -139,7 +139,7 @@ named.
 Preprocessing, one data-driven ViT encoder, the bridge to the API media layer and an LRU of projected image rows
 (`EmbedCache`). A family supplies a `VisionAdapter` ([vision adapters](vision-adapters.md)).
 
-**Speculative drafting** ([`include/strix/spec/drafting.hpp`](../../include/strix/spec/drafting.hpp)). Context
+**Speculative drafting** ([`include/strix/spec/selector/drafting.hpp`](../../include/strix/spec/selector/drafting.hpp)). Context
 proposals, one arbiter and one stats line for every engine; sources are `serial`, `lookup` and `model`.
 
 **Quality gate** ([`tools/strix-gate`](../../tools/strix-gate/README.md)). `gate.py` runs scoped A/B jobs and

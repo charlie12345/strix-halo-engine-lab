@@ -94,7 +94,7 @@ add_library(minimax_replay_family STATIC
     "${MM_SOURCE_ROOT}/src/minimax/serve/minimax_tokenizer.cpp"
     "${MM_SOURCE_ROOT}/src/minimax/serve/minimax_observe.cpp"
     "${MM_SOURCE_ROOT}/src/minimax/dspark/minimax_dspark_host.cpp"
-    "${MM_SOURCE_ROOT}/src/lookup/index.cpp")
+    "${MM_SOURCE_ROOT}/src/spec/lookup/index.cpp")
 target_include_directories(minimax_replay_family PUBLIC "${MM_SOURCE_ROOT}/include" "${MM_SOURCE_ROOT}/src")
 target_compile_features(minimax_replay_family PUBLIC cxx_std_20)
 target_compile_definitions(minimax_replay_family PUBLIC STRIX_SERVE_QUEUE_TEST=1)
@@ -122,7 +122,7 @@ if(NOT MINIMAX_SESSION_BASELINE)
     # The lead binds the shared lane speculator (drafters on the served lanes).
     target_link_libraries(minimax_replay_family PUBLIC strix_state_cache strix_session_owner strix_power strix_spec)
     target_sources(minimax_replay_family PRIVATE
-        "${REPO_ROOT}/src/serve/lane_speculation.cpp"
+        "${REPO_ROOT}/src/spec/lane/lane_speculation.cpp"
         "${REPO_ROOT}/src/serve/api.cpp"
         "${REPO_ROOT}/src/serve/token_memo.cpp"
         "${REPO_ROOT}/src/serve/ollama.cpp"

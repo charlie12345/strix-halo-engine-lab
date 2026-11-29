@@ -79,5 +79,5 @@ set_tests_properties(strix-cluster-serve-cli-parity-tests PROPERTIES
     FAIL_REGULAR_EXPRESSION "skipped: (glm|minimax|ds41)")
 
 profile_host_test(strix-job-sampling-tests "${STRIX_ROOT}/tests/job_sampling_tests.cpp"
-    "${STRIX_ROOT}/src/token_sampling.cpp" "${STRIX_ROOT}/src/speculation_rng.cpp")
+    "${STRIX_ROOT}/src/token_sampling.cpp" "${STRIX_ROOT}/src/spec/verify/speculation_rng.cpp")
 set_tests_properties(strix-job-sampling-tests PROPERTIES ENVIRONMENT "STRIX_SAMPLING_REQUEST_IDENTITY=single")

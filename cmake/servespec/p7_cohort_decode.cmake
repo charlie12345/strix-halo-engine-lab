@@ -1,6 +1,6 @@
 # Shared multi-request decoder (join / leave at step boundaries, plan_rows + StepPlanner, context drafts) and its
 # host test over a fake engine (each request's ids == its solo run).
-strix_servespec_serve_sources(src/serve/cohort_decode.cpp src/serve/lane_speculation.cpp)
+strix_servespec_serve_sources(src/serve/cohort_decode.cpp src/spec/lane/lane_speculation.cpp)
 if(TARGET strix_session_runtime)
     add_library(strix_cohort_session STATIC src/serve/cohort_session.cpp src/serve/cohort_lane_store.cpp
         src/serve/cohort_session_cli.cpp)

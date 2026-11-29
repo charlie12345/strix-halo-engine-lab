@@ -1166,7 +1166,7 @@ path stays the reference and the default.
 ## D-065: context copy/n-gram drafter (`--mtp-ngram-draft=ctx|copy`, opt-in; the D-055 default is unchanged)
 
 The D-047 extension stays the default (`auto`, same code and gate). `ctx` and `copy` select a separate drafter
-(strix/mtp_context_draft.hpp) with different criteria: the 2-16 token exact suffix votes for the continuation
+(strix/spec/lookup/mtp_context_draft.hpp) with different criteria: the 2-16 token exact suffix votes for the continuation
 (recency only breaks ties); a 0.75/weight-1 prior lets it propose on a cold request; each selected row must meet
 both the 0.7 floor and the active window threshold; it proposes after any confident prefix, also none; shadows
 from the pending token alone learn even when the MTP prefix is rejected. `copy` also lets a context span of four

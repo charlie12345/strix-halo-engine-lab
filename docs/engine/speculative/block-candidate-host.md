@@ -11,7 +11,7 @@ source or model asset is included in this change.
 | Stage | Shared home | Family binding |
 |---|---|---|
 | Header admission, tensor shapes, explicit BF16 read and digests | `weight/block_draft.hpp` | Config data |
-| Scalar mathematical forward and candidate selector | `spec/block_draft_reference.hpp`, `src/core/block_draft_reference.cpp` | Target embedding, raw head, feature taps |
+| Scalar mathematical forward and candidate selector | `spec/block_draft_reference.hpp`, `src/spec/block/block_draft_reference.cpp` | Target embedding, raw head, feature taps |
 | One-pass proposal adapter | `spec/block_candidate.hpp` | Accepted feature frontier callback |
 | Window selection and speculative cycle | Existing `ParallelBlockDrafter`, `BlockDrafter`, `BlockSpeculator` | Existing verify-rows target and prefix commit |
 | Lever | `spec/block_draft_policy.hpp`, common profile resolver | Profile-table row and common option parser |

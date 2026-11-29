@@ -1,4 +1,4 @@
-add_library(strix_draft_verify STATIC src/spec/draft_verify_runner.cpp)
+add_library(strix_draft_verify STATIC src/spec/verify/draft_verify_runner.cpp)
 target_link_libraries(strix_draft_verify PUBLIC strix_draft_runner)
 strix_target_warnings(strix_draft_verify)
 

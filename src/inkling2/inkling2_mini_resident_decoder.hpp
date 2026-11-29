@@ -137,7 +137,7 @@ public:
                         bool capture_draft_taps = false, unsigned decode_rows = 1U, unsigned tail_rows = 0U,
                         bool narrow_experts = false, bool controller_one_plane = false, bool served_route = false,
                         MiniLowBitRows lowbit = {}, unsigned slot_capacity = 0U,
-                        bool wide_verify = false)
+                        bool wide_verify = false, bool explicit_packed_cohort = false)
         : prefill_rows_(MiniResidentBackend::checked_chunk_rows(max_chunk_rows)),
           tail_rows_((admits_served_route(served_route) ? admitted_tail_capacity : admitted_tail_rows)(
               prefill_rows_, tail_rows <= std::numeric_limits<unsigned>::max() - prefill_rows_
@@ -160,8 +160,10 @@ public:
           token_ids_(max_rows_),
 #endif
           weights_(upload_weights(controller_one_plane, lowbit)), backend_(weights_, max_rows_, stream_.get(), packed_decode, step_graphs,
-                                                     admits_served_route(served_route), lowbit.arithmetic, verify_limit_),
+                                                     admits_served_route(served_route) || explicit_packed_cohort,
+                                                     lowbit.arithmetic, verify_limit_),
           lowbit_timing_(std::move(lowbit.timing)), served_cli_route_(admits_served_route(served_route)),
+          explicit_packed_cohort_(explicit_packed_cohort),
           calibrated_decode_(lowbit.admitted != nullptr && lowbit.decode_only), greedy_(decode_rows_, kOutputVocabulary) {
 #if defined(__HIPCC__)
         // EXACT screened greedy head (core/hip_screened_head.hpp) over the BF16 head: same token and status as the
@@ -702,9 +704,8 @@ public:
         }
 #endif
 #if defined(__HIPCC__)
-        // Served route lever (the decoder was built with it): balanced packed passes, decode_slots_served below. Without
-        // the lever every cohort takes the incumbent body that follows.
-        if (served_cli_route_) {
+        // The explicit form shares the packed passes without changing prompt admission.
+        if (served_cli_route_ || explicit_packed_cohort_) {
             decode_slots_served(slots, ids, top, reads_scores);
             return;
         }
@@ -2023,6 +2024,7 @@ private:
     std::vector<unsigned> pass_picks_;  // decode_slots picks, published after the last pass
     std::optional<mini_gpu::Buffer<float>> group_heads_;  // the last row of each member of the last prompt group
     bool served_cli_route_;             // served route lever, fixed at construction (admits_served_route)
+    [[maybe_unused]] bool explicit_packed_cohort_;  // HIP decode form independent of prefill
     std::function<bool(std::uint64_t, std::uint64_t)> prompt_integer_rows_;  // set_prompt_integer_rows (empty: no integer class)
     bool calibrated_decode_;            // calibrated decode-only image bound (BF16 prefill rows, compact decode rows)
     core::ResidentGreedy greedy_;

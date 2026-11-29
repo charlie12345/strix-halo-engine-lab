@@ -1267,18 +1267,13 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
         require(off_rc == 0 && off_out.str().find(" speculation off") != std::string::npos,
                 "served speculation: an explicit off wins over the row");
     }
-    // Decode form flags: a CUDA server takes the command line's (mini_served_packed_decode; naming both is refused before
-    // native load); a HIP server refuses them, its form follows the served route lever's row.
-    const bool hip_backend = std::string_view(backend) == "hip";
+    // Both backends accept an explicit decode form and reject contradictory requests before native load.
     for (const auto* flag : {"--packed-decode", "--grouped-decode"}) {
         std::ostringstream out, error;
         strings.insert(strings.end(), {flag, "--family-inspect"});
         const auto rc = run({}, out, error);
         strings.resize(strings.size() - 2U);
-        if (hip_backend)
-            require(rc == 2 && !created && error.str().find("takes no decode form flag") != std::string::npos,
-                    "a decode form flag reached the HIP server outside the shared lever row");
-        else require(rc == 0 && !created, "the CUDA server refused a decode form flag");
+        require(rc == 0 && !created, "the server refused an explicit decode form");
     }
     {
         std::ostringstream out, error;
@@ -1286,7 +1281,7 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
         const auto rc = run({}, out, error);
         strings.resize(strings.size() - 2U);
         require(rc == 2 && !created &&
-                    error.str().find(hip_backend ? "takes no decode form flag" : "are exclusive") != std::string::npos,
+                    error.str().find("are exclusive") != std::string::npos,
                 "both decode form flags did not fail before native load");
     }
     // The block-candidate switch through the production start-up parser (the tier under test; EXACT refuses sampled

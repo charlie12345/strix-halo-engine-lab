@@ -442,8 +442,20 @@ inline constexpr std::array<profile::LadderRow, 6> kMiniLadder{{
 }};
 
 // The lever table must stay bound here: an unbound row is never resolved, so its switch is silently ignored.
+inline constexpr std::string_view kMiniPackedVariant = "inkling2-mini-moe-packed";
+inline constexpr std::string_view kMiniScreenedVariant = "inkling2-mini-cuda-screened-head";
+inline constexpr std::array<profile::IdentityVariant, 2> kMiniVariants{{
+    {kMiniPackedVariant, 1, "run served MoE decode through the packed row form",
+     "each lane's lone packed decode", "hip", {true, true, true, true}, true, "--packed-decode", "packed_decode",
+     "HIP BF16 packed-cohort fixture with C17 and C34"},
+    {kMiniScreenedVariant, 1, "use the screened head for greedy picks without full score reads",
+     "full-head argmax and score rows", "cuda", {true, true, true, true}, true, "--screened-head", "screened_head",
+     "CUDA screened-score decoder fixture"},
+}};
+static_assert(profile::valid_variants(kMiniVariants, kMiniLevers));
+
 inline constexpr profile::Engine kMiniProfile{
-    "inkling2-mini", "", kMiniLevers, false, "inkling2-mini-turbo-v1", {}, {}, kMiniLadder,
+    "inkling2-mini", "", kMiniLevers, false, "inkling2-mini-turbo-v1", {}, kMiniVariants, kMiniLadder,
 };
 
 // The image recipe applies only to a request with image input. The text resolution (resolve_mini_profile, shared by

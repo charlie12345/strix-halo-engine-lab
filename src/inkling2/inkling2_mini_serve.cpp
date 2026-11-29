@@ -50,6 +50,11 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
             (name == "--packed-decode" ? out.packed_decode_flag : out.grouped_decode_flag) = true;
             continue;
         }
+        if (name == "--screened-head" || name == profile::kIdentityVariantOption) {
+            const auto token = name == profile::kIdentityVariantOption ? std::string_view(next()) : name;
+            profile::request_variant(kMiniProfile, out.weight_options.tier, token, profile::VariantOrigin::serve);
+            continue;
+        }
         const auto& value = next();
         if (name == "--checkpoint") out.checkpoint = value;
         else if (name == "--tokenizer") out.tokenizer = value;
@@ -81,7 +86,13 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
         } else if (name == "--scl") scl_text = value;
         else throw std::invalid_argument("unknown Inkling argument " + std::string(name));
     }
+    if (resolved.backend.empty()) resolved.backend = backends.hip ? "hip" : "cuda";
+    if (resolved.backend == "hip" && out.packed_decode_flag) {
+        profile::request_variant(kMiniProfile, out.weight_options.tier, kMiniPackedVariant, profile::VariantOrigin::serve);
+    }
+    out.weight_options.tier.backend = resolved.backend;
     const auto resolution = resolve_mini_profile(out.weight_options, true);
+    out.packed_decode_flag = out.packed_decode_flag || resolution.selected(kMiniPackedVariant);
     out.tier = resolution.profile;
     out.weight_options.lowbit_turbo = mini_lowbit_turbo(resolution);
     // STRIX_INK_LOWBIT_HEAD=sp4t|sp4t-attn (FAST / TURBO, explicit): the SP4 head or attention + head decode arm through the same
@@ -96,13 +107,12 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     out.experts_nvfp4 = mini_experts_nvfp4(resolution);
     out.combine_image = mini_combine_image(resolution);
     out.attn_projected_bias = mini_attn_projected_bias(resolution);
-    out.screened_head = mini_screened_head(resolution);
+    out.screened_head = resolution.selected(kMiniScreenedVariant) || mini_screened_head(resolution);
     out.controller_one_plane = mini_controller_one_plane(resolution);
     if (out.checkpoint.empty()) throw std::invalid_argument("Inkling requires --checkpoint FILE");
     if (out.tokenizer.empty())
         out.tokenizer = (std::filesystem::path(out.checkpoint).parent_path() / "tokenizer.json").string();
     if (out.context < 3U) throw std::invalid_argument("Inkling context must hold a prompt and a reply");
-    if (resolved.backend.empty()) resolved.backend = backends.hip ? "hip" : "cuda";
     if (!(resolved.backend == "hip" ? backends.hip : backends.cuda))
         throw std::invalid_argument("Inkling backend " + std::string(resolved.backend) + " is not built");
     if (out.weight_options.qualify_decode_only && resolved.backend != "hip")
@@ -133,8 +143,6 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     const bool hip = resolved.backend == "hip";
     out.served_route_requested = mini_served_route_request(resolution);
     out.served_cli_route = mini_served_prefill_emits_first(hip, out.served_route_requested);
-    if (hip && (out.packed_decode_flag || out.grouped_decode_flag))
-        throw std::invalid_argument("a HIP Inkling server takes no decode form flag (the served route lever row sets it)");
     (void)mini_served_packed_decode(hip, out.served_cli_route, out.packed_decode_flag, out.grouped_decode_flag);
     // The prompt chunk: --prefill-rows, else the route's from the command line's schedule resolver (the held-back
     // route: the command line's chunk where the backend's prefill is chunk-invariant (CUDA), else 128 rows; the lever:

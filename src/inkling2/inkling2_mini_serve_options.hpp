@@ -41,8 +41,7 @@ struct MiniServeOptions {
     // Held-back route: rows the decoder load retries at when the implicit chunk's device workspaces are refused
     // (mini_served_prefill_fallback_rows, serve::load_with_chunk_ladder); 0 = no retry.
     unsigned prefill_fallback_rows = 0;
-    // Decode form flags of a CUDA server (--packed-decode / --grouped-decode, mini_served_packed_decode); a HIP server
-    // refuses them.
+    // Admitted explicit decode form, resolved before native loading.
     bool packed_decode_flag = false;
     bool grouped_decode_flag = false;
     std::uint64_t kv_bytes = 0;

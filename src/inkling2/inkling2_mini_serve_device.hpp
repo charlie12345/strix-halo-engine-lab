@@ -171,7 +171,8 @@ inline MiniServeCohort make_mini_device_cohort(
                 packed_decode, MiniResidentBackend::default_step_graphs,
                 weights.roles(), tape_rows, draft_taps, rows, route ? opt.prefill_tail : 0U,
                 opt.experts_nvfp4, opt.controller_one_plane, route, lowbit, slot_cap,
-                wants_windows && mini_verify_limit(packed_decode) == kMiniWideVerifyRows);
+                wants_windows && mini_verify_limit(packed_decode) == kMiniWideVerifyRows,
+                kServeHip && opt.packed_decode_flag);
             if (!mini_decode_only_pack_route_ok(calibrated, decode_only_pack, decoder->prefill_emits_first())) {
                 if (expanded_residency)
                     throw std::runtime_error("request weight residency requires the admitted emits-first route");
@@ -349,7 +350,7 @@ inline MiniServeCohort make_mini_device_cohort(
     });
     // The served route lever as admitted: at the command line's chunk only (a smaller candidate runs held-back).
     const bool served_route = opt.served_cli_route && chunk_rows == opt.prefill_rows;
-    const bool cohort_verify_matches_decode = packed_decode && (!kServeHip || served_route);
+    const bool cohort_verify_matches_decode = packed_decode && (!kServeHip || served_route || opt.packed_decode_flag);
     auto shown = opt;
     shown.served_cli_route = served_route;
     if (opt.served_cli_route && !served_route)

@@ -126,6 +126,11 @@ inline bool request_weight_routing_enabled() { return envcfg::flag("STRIX_SERVE_
 // switch (scheduling only). Default OFF: measured on Inkling CUDA (11-29), the copy drafts of a mixed round never
 // bought rows at C8 and the per-lane context drafters cost C32 -9 % / C64 -18 %; STRIX_SERVE_MIXED_ROUNDS=1 opts in.
 [[nodiscard]] inline bool mixed_rounds_enabled() { return envcfg::flag("STRIX_SERVE_MIXED_ROUNDS", false); }
+// The mixed cohort program (one replayed step program per width for the packed mixed pass) and the mixed-row pricing of
+// the shared row planner are opt-in as well: STRIX_INKLING_MIXED_PROGRAM=1 / STRIX_SERVE_MIXED_ROW_COST=1. Off, the
+// eager packed pass and the plain-round pricing run unchanged.
+[[nodiscard]] inline bool mixed_program_enabled() { return envcfg::flag("STRIX_INKLING_MIXED_PROGRAM", false); }
+[[nodiscard]] inline bool mixed_row_cost_enabled() { return envcfg::flag("STRIX_SERVE_MIXED_ROW_COST", false); }
 
 template <class Decoder>
 

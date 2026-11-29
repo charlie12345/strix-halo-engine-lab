@@ -387,13 +387,13 @@ inline MiniServeCohort make_mini_device_cohort(
     speculation.admitted = windows;
     std::cerr << mini_speculation_line(speculation, opt.verify_rows) << '\n';
     if (windows) {
-        if (mixed_dspark_rows != 0U)
-            std::cerr << "Inkling CUDA mixed DSpark tap_rows=" << mixed_dspark_rows << '\n';
         // Learned arms use slot 0's tap plane. Each other lane has its own lookup context.
         for (auto* found : {&drafter, &drafters.block})
             if (!lanes_bound && found->enabled()) *found = spec::decline_drafter(*found, "verify windows declined");
         std::cerr << spec::drafter_receipt("served", drafter) << '\n';
         std::cerr << spec::drafter_receipt("served-block", drafters.block) << '\n';
+        if (mixed_dspark_rows != 0U)
+            std::cerr << "Inkling CUDA mixed DSpark tap_rows=" << mixed_dspark_rows << '\n';
         std::cerr << "Inkling lane_speculation on max_live "
                   << (cohort_verify_matches_decode ? std::min(lanes, opt.lane_max_live) : 1U)
                   << " drafter " << lanes_name << '\n';

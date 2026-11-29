@@ -2158,9 +2158,10 @@ private:
     static MiniAppendKind kind_of_rows(unsigned count) {
         return count <= kMaxVerifyRows ? MiniAppendKind::verify : MiniAppendKind::decode;
     }
-    // STRIX_INKLING_MIXED_PROGRAM=0: the mixed pass keeps the eager packed forward (A/B switch).
+    // STRIX_INKLING_MIXED_PROGRAM=1 (opt-in, default off): the mixed pass replays one cohort program per width; off, it
+    // keeps the eager packed forward (byte-identical to the incumbent pass).
     static bool mixed_program_enabled() {
-        static const bool on = envcfg::flag("STRIX_INKLING_MIXED_PROGRAM", true);
+        static const bool on = serve::mixed_program_enabled();
         return on;
     }
     // The program width of a mixed pass, 0 = eager: two or more lanes (one lane is the window program's), the rows of a
@@ -2171,7 +2172,7 @@ private:
             return 0U;
         return cohort_policy_.width(rows, decode_rows_);
     }
-    // Replays (or captures) the mixed program of `width` over groups_ (the staged lanes); false = declined, run eager.
+    // Replays (or captures) the mixed program of `width` over groups_ (the staged lanes); false = not replayed, run eager.
     template <class Forward>
     bool mixed_program(std::span<const ::strix::session::SlotRows> lanes, std::uint32_t width, Forward& forward) {
         mixed_windows_.clear();
@@ -2209,7 +2210,7 @@ private:
             return lanes_view;
         }, program, key);
         if (!ran && !had_failed && backend_.mixed_graphs().policy().failed(width))
-            std::fprintf(stderr, "Inkling CUDA mixed program width=%u capture=declined fallback=eager\n", width);
+            std::fprintf(stderr, "Inkling CUDA mixed program width=%u capture=failed fallback=eager\n", width);
         return ran;
     }
     std::vector<exec::CohortWindow> mixed_windows_;
@@ -2221,10 +2222,7 @@ private:
     std::uint64_t mixed_passes_ = 0, mixed_calls_ = 0, mixed_rows_ = 0, mixed_lanes_ = 0, mixed_screened_ = 0;
     // STRIX_INKLING_MIXED_SCREENED_HEAD=0: the mixed pass keeps one full head per row (A/B switch).
     static bool mixed_screened_head_enabled() {
-        static const bool on = [] {
-            const char* v = std::getenv("STRIX_INKLING_MIXED_SCREENED_HEAD");
-            return v == nullptr || std::string_view(v) != "0";
-        }();
+        static const bool on = envcfg::flag("STRIX_INKLING_MIXED_SCREENED_HEAD", true);
         return on;
     }
 #endif

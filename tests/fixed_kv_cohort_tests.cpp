@@ -1044,6 +1044,20 @@ MixedRun run_mixed(std::uint32_t lanes, std::uint32_t rows, std::uint32_t max_dr
     return out;
 }
 
+// The mixed cohort switches are opt-in: unset, rounds, program and row pricing are all off.
+void test_mixed_switches_default_off() {
+    for (const char* name : {"STRIX_SERVE_MIXED_ROUNDS", "STRIX_INKLING_MIXED_PROGRAM", "STRIX_SERVE_MIXED_ROW_COST"}) {
+#if defined(_WIN32)
+        _putenv_s(name, "");
+#else
+        unsetenv(name);
+#endif
+    }
+    check(!strix::serve::mixed_rounds_enabled(), "mixed rounds are off by default");
+    check(!strix::serve::mixed_program_enabled(), "the mixed cohort program is off by default");
+    check(!strix::serve::mixed_row_cost_enabled(), "mixed-row pricing is off by default");
+}
+
 void test_mixed_pass() {
     // Direct contract: two drafted lanes and a greedy one-row lane in one staged pass; a one-row lane that reads
     // scores runs after it (decode_slots); each lane commits its own prefix; a released lane's rows are discarded.
@@ -1385,6 +1399,7 @@ int main() {
     test_prompt_group();
     test_verify_windows();
     test_lane_binding();
+    test_mixed_switches_default_off();
     test_mixed_pass();
     if (failures != 0) {
         std::fprintf(stderr, "fixed-kv-cohort: %d failures\n", failures);

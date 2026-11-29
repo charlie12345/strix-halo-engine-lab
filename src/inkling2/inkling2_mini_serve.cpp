@@ -197,7 +197,7 @@ serve::CohortConfig scheduling(const MiniServeOptions& opt, const MiniServeCohor
     if (opt.speculation && backend.max_batch_verify_rows() > 1U && backend.max_window(0U) > 1U &&
         serve::mixed_rounds_enabled()) {
         config.context_draft = true;
-        config.price_mixed_rows = envcfg::flag("STRIX_SERVE_MIXED_ROW_COST", true);
+        config.price_mixed_rows = serve::mixed_row_cost_enabled();
         config.max_draft_by_live = mini_served_draft_by_live();
         config.max_draft = std::min<std::uint32_t>(backend.max_window(0U) - 1U, 7U);
     }

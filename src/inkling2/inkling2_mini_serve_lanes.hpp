@@ -83,7 +83,7 @@ public:
                 }
             } catch (const std::runtime_error& error) {
                 round_declined_ = true;
-                std::fprintf(stderr, "Inkling CUDA mixed DSpark declined: %s\n", error.what());
+                std::fprintf(stderr, "Inkling CUDA mixed DSpark stopped: %s\n", error.what());
                 break;
             }
         }

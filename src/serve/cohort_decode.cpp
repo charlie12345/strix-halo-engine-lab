@@ -5,6 +5,7 @@
 #include "strix/env_flags.hpp"
 #include "strix/serve/job_sampling.hpp"
 #include "strix/serve/lane_speculation.hpp"
+#include "strix/spec/lane/propose_round.hpp"
 
 #include "strix/serve/short_first.hpp"
 #include "strix/session/kv.hpp"
@@ -1473,15 +1474,12 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         const Lane& l = *run[k];
         const std::uint64_t left = token_limit(l.request) - l.result.ids.size();
         const std::uint64_t room_pos = backend_.max_positions() - l.position - 1U;
-        // a selection that reads logits decides one row per step from the lane's final logits
         const bool one_row = l.request.selection && l.request.selection_reads_logits;
-        // the backend's own cap on the lane's window (pending row + drafts)
-        const std::uint64_t window_cap = std::max<std::uint32_t>(backend_.max_window(decode_ids[k]), 1U) - 1U;
-        rooms[k] = one_row ? 0U : static_cast<std::uint32_t>(std::min<std::uint64_t>(
-                                      {draft_cap, left - 1U, room_pos, window_cap}));
-        if (drafts_on_device && (!l.sampler || l.sampled_drafts) && rooms[k] != 0U)
-            proposals.push_back({decode_ids[k], rooms[k], l.order + 1U, l.position, l.pending,
-                                 l.sampler ? CohortOutput::sampled : CohortOutput::greedy});
+        const auto output = l.sampler ? CohortOutput::sampled : CohortOutput::greedy;
+        rooms[k] = spec::append_round_proposal(
+            proposals, {decode_ids[k], 0, l.order + 1U, l.position, l.pending, output},
+            {left, room_pos, backend_.max_window(decode_ids[k]), draft_cap, one_row},
+            drafts_on_device && (!l.sampler || l.sampled_drafts));
     }
     if (!proposals.empty()) backend_.propose_round(proposals);
     for (std::size_t k = 0; k < n; ++k) {

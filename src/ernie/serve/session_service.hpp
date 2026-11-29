@@ -2,12 +2,14 @@
 // ERNIE 5.5 Flash Preview serve binding: the family's options, its shared-API binding and its ServiceFactory for strix-serve.
 //
 // ONE RESOLVER: the native rank (apps/ernie_rank_main.hip) and the service read --rank / --model / --port / --ctx through
-// the same pair::take_pair_option + pair::resolve_settings (include/strix/ernie/pair_session.hpp). The pair runs the shared
-// session protocol there (lead_generate / follow): rank 0 is the HTTP leader, rank 1 the follower role of the shared shell.
+// the same pair::take_pair_option + pair::resolve_settings (include/strix/ernie/pair_session.hpp), and the cohort
+// schedule through pair::cohort_config. Rank 0 is the HTTP leader on the shared CohortSession, rank 1 the follower role
+// of the shared shell (pair::follow, the wire of the command line).
 // Request-level values (sampling, stop, reasoning) are resolved per request by the shared HTTP layer (src/serve/api.cpp);
-// nothing here is a second defaults branch. EXACT: greedy unless the request samples (shared sampler, lead side).
+// nothing here is a second defaults branch. EXACT: greedy (the verify protocol returns the follower's ids).
 #include "strix/ernie/pair_session.hpp"
 #include "strix/serve/api.hpp"
+#include "strix/serve/cohort_session.hpp"
 #include "strix/serve/ernie_chat.hpp"
 #include "strix/serve/json.hpp"
 #include "strix/serve/run.hpp"
@@ -43,14 +45,35 @@ struct Options {
 // The effective values, each with its origin, plus the context limits (labelled) and the levers where serving differs.
 [[nodiscard]] sv::Json effective_config(const Options&);
 // Fills the family hooks of the shared HTTP layer from the options (shared chat binding first).
-void bind_api(sv::ApiConfig&, const Options&, std::shared_ptr<const sv::BpeTokenizer>, const sv::SessionRuntime&);
+void bind_api(sv::ApiConfig&, const Options&, std::shared_ptr<const sv::BpeTokenizer>);
 [[nodiscard]] const char* usage();
 
-struct SessionAssets {
-    std::shared_ptr<const sv::BpeTokenizer> tokenizer;   // leader
-    std::unique_ptr<sv::GenerationEngine> engine;        // leader: generates over the pair
-    std::function<int()> follow;                         // follower: the protocol loop until the lead is done
+// The leader's cohort: the engine declares its backend (the resident pair slot as a shared FixedKvCohort, the drafter
+// bound as lane data) and the shared server owns everything else: queue, CohortSession (scheduling, lone-lane
+// speculation), HTTP. The scheduling values are pair::cohort_config, the command line's own resolver.
+struct LeaderAssets {
+    std::shared_ptr<const sv::BpeTokenizer> tokenizer;
+    std::unique_ptr<sv::CohortBackend> backend;
+    sv::CohortConfig config;
+    std::function<void()> abort;   // a failed request leaves the pair link out of step: stop it (optional)
 };
+struct SessionAssets {
+    LeaderAssets leader;                 // rank 0
+    std::function<int()> follow;         // rank 1: the protocol loop until the lead is done
+};
+
+// The shared owner of a leader: queue + CohortSession over the engine's backend (no ERNIE scheduling).
+class CohortOwner {
+public:
+    explicit CohortOwner(LeaderAssets& assets);
+    [[nodiscard]] sv::GenerationQueue& queue() { return queue_; }
+    [[nodiscard]] sv::CohortSession& session() { return session_; }
+private:
+    static sv::CohortSessionHooks hooks(LeaderAssets&);
+    sv::GenerationQueue queue_;
+    sv::CohortSession session_;
+};
+
 using SessionAssetLoader = std::function<SessionAssets(const Options&, const TokenSamplerOptions&)>;
 void install_session_service(sv::ServiceFactories& factories, SessionAssetLoader loader);
 void install_session_service(sv::ServiceFactories& factories);

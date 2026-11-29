@@ -34,22 +34,22 @@ public:
 };
 
 class LeaderService final : public sv::SessionService {
-    SessionAssets assets_;
-    sv::GenerationQueue queue_;
-    sv::SerialSessionOwner owner_;
+    LeaderAssets assets_;
+    CohortOwner owner_;
     sv::ApiService api_;
 
-    static sv::ApiConfig api_config(const Options& options, const SessionAssets& assets, const sv::SessionRuntime& runtime) {
+    static sv::ApiConfig api_config(const Options& options, const LeaderAssets& assets, const sv::CohortSession& session) {
         sv::ApiConfig config;
-        bind_api(config, options, assets.tokenizer, runtime);
+        session.configure_api(config);
+        bind_api(config, options, assets.tokenizer);
         return config;
     }
 public:
-    LeaderService(const Options& options, SessionAssets assets)
-        : assets_(std::move(assets)), owner_(queue_, *assets_.engine),
-          api_(api_config(options, assets_, owner_.runtime()), assets_.tokenizer, queue_, assets_.engine->context_tokens(),
-               assets_.engine->supports_sampling()) {}
-    sv::SessionRuntime& runtime() override { return owner_.runtime(); }
+    LeaderService(const Options& options, LeaderAssets assets)
+        : assets_(std::move(assets)), owner_(assets_),
+          api_(api_config(options, assets_, owner_.session()), assets_.tokenizer, owner_.queue(),
+               assets_.backend->max_positions(), assets_.backend->supports_final_logits()) {}
+    sv::SessionRuntime& runtime() override { return owner_.session().runtime(); }
     void handle(const sv::HttpRequest& r, sv::HttpResponseWriter& w) override { api_.handle(r, w); }
 };
 
@@ -67,6 +67,23 @@ public:
 };
 
 }  // namespace
+
+sv::CohortSessionHooks CohortOwner::hooks(LeaderAssets& assets) {
+    sv::CohortSessionHooks h;
+    h.validate = [](const sv::GenerationJob& job) {
+        if (job.prompt.empty()) throw std::invalid_argument("ERNIE: empty prompt");
+        if (job.copy_rows) throw std::invalid_argument("ERNIE serving does not support copy_rows");
+        if (job.window_rows) throw std::invalid_argument("ERNIE serving does not support window_rows");
+    };
+    if (assets.abort)
+        h.finished = [abort = assets.abort](const sv::GenerationJob&, const sv::CohortResult& result) {
+            if (result.finish == "error") abort();
+        };
+    return h;
+}
+
+CohortOwner::CohortOwner(LeaderAssets& assets)
+    : session_(queue_, *assets.backend, assets.config, hooks(assets)) {}
 
 Options parse_options(std::span<const std::string> args) {
     Options o;
@@ -128,8 +145,8 @@ sv::Json effective_config(const Options& options) {
     auto sampling = sv::Json::object();
     sampling.set("default", sv::Json("greedy (exact)"));
     sampling.set("engine_samples", sv::Json(true));
-    sampling.set("rule", sv::Json("temperature 0 is the follower id (first maximum); temperature > 0 returns the vocabulary row "
-                                  "to the lead, which samples it with the shared sampler (strix/serve/job_sampling.hpp)"));
+    sampling.set("rule", sv::Json("temperature 0 is the follower id (first maximum, device argmax); temperature > 0: the "
+                                  "follower returns the last row's scores and the lead samples them with the shared sampler"));
     request.set("sampling", std::move(sampling));
     request.set("prompt", sv::Json("chat template, or /v1/completions with a token-id prompt and return_token_ids"));
 
@@ -141,8 +158,10 @@ sv::Json effective_config(const Options& options) {
         serve_only.push(std::move(l));
     };
     lever("bind/port/api_key", "strix-serve shell options (before --): listener and authentication only, no effect on tokens");
-    lever("http_slots", "one shared session owner serializes generation requests (one resident rank pair)");
+    lever("http_slots", "shared CohortSession over one resident lane (one rank pair): requests queue in the shared owner");
     lever("per-request reset", "attention caches restart at position 0 for every request; nothing is carried between requests");
+    lever("schedule", "pair::cohort_config: the command line's cohort values (whole prompt in one pipeline call, lone-lane "
+                      "speculation unless --draft off)");
 
     auto out = sv::Json::object();
     out.set("family", sv::Json(kFamily));
@@ -158,14 +177,11 @@ sv::Json effective_config(const Options& options) {
     return out;
 }
 
-void bind_api(sv::ApiConfig& config, const Options& options, std::shared_ptr<const sv::BpeTokenizer> tokenizer,
-              const sv::SessionRuntime& runtime) {
+void bind_api(sv::ApiConfig& config, const Options& options, std::shared_ptr<const sv::BpeTokenizer> tokenizer) {
     if (!tokenizer) throw std::invalid_argument("ERNIE: serving requires a tokenizer");
-    runtime.configure_api(config);
     sv::bind_ernie_chat(config, std::move(tokenizer));
     if (!options.model_id.empty()) config.model_id = options.model_id;
     config.default_max_tokens = options.max_tokens;
-    config.status_slots = 1;
     config.strict_context_limit = true;
 }
 
@@ -218,8 +234,8 @@ void install_session_service(sv::ServiceFactories& factories, SessionAssetLoader
             if (!assets.follow) throw std::logic_error("incomplete ERNIE follower assets");
             return std::make_unique<FollowerService>(std::move(assets));
         }
-        if (!assets.engine || !assets.tokenizer) throw std::logic_error("incomplete ERNIE serve assets");
-        return std::make_unique<LeaderService>(p.options, std::move(assets));
+        if (!assets.leader.backend || !assets.leader.tokenizer) throw std::logic_error("incomplete ERNIE serve assets");
+        return std::make_unique<LeaderService>(p.options, std::move(assets.leader));
     };
     factories.install(kFamily, std::move(f));
 }

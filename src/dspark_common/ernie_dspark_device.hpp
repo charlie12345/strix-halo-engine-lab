@@ -124,6 +124,19 @@ public:
         }
     }
 
+    // Diagnostic (STRIX_ERNIE_DSPARK_HOST_TAPS=1): host-computed taps [rows][4096] of tap layer `tap` into the slots.
+    void upload_taps(unsigned tap, std::span<const float> host, unsigned rows, unsigned first) {
+        for (unsigned done = 0; done < rows;) {
+            const unsigned slot = (first + done) % kTapRing, n = std::min(rows - done, kTapRing - slot);
+            check(hipMemcpy2DAsync(taps_ + std::size_t{slot} * kTapWidth + std::size_t{tap} * kHidden,
+                                   kTapWidth * sizeof(float), host.data() + std::size_t{done} * kHidden,
+                                   kHidden * sizeof(float), kHidden * sizeof(float), n, hipMemcpyHostToDevice, s_),
+                  "dspark host taps upload");
+            done += n;
+        }
+        check(hipStreamSynchronize(s_), "dspark host taps sync");
+    }
+
     // The committed rows [first, first+rows) from their tap slots into the rings (stream order, no fence).
     void append_context(unsigned first, unsigned rows) {
         if (std::uint64_t{first} + rows > positions_ || rows > kTapRing) throw std::invalid_argument("ERNIE dspark: context rows");

@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <optional>
 
 namespace strix::ernie::device {
@@ -96,9 +97,21 @@ private:
             if (tap == dspark_taps.end()) return;
             if (std::uint64_t{write_} + rows > kPositions) return;  // no slot: the commit that reaches it detaches
             const unsigned skip = first_ > write_ ? std::min(rows, first_ - write_) : 0U;  // prompt rows before the window
-            if (skip < rows)
-                device_->write_taps(static_cast<unsigned>(tap - dspark_taps.begin()), block + std::size_t{skip} * kFlat,
-                                    rows - skip, write_ + skip);
+            const auto index = static_cast<unsigned>(tap - dspark_taps.begin());
+            if (skip < rows && host_taps_) {  // diagnostic: the CPU reference of the tap mean (download, mean, upload)
+                const unsigned n = rows - skip;
+                streams_.resize(std::size_t{n} * kFlat);
+                host_.resize(std::size_t{n} * kHidden);
+                check(hipMemcpyAsync(streams_.data(), block + std::size_t{skip} * kFlat, streams_.size() * sizeof(float),
+                                     hipMemcpyDeviceToHost, rank_.stream()), "draft tap download");
+                check(hipStreamSynchronize(rank_.stream()), "draft tap sync");
+                for (unsigned r = 0; r < n; ++r)
+                    spec::dspark::tap_mean_bf16(std::span<const float>(streams_).subspan(std::size_t{r} * kFlat, kFlat),
+                                                kStreams, std::span<float>(host_).subspan(std::size_t{r} * kHidden, kHidden));
+                device_->upload_taps(index, host_, n, write_ + skip);
+            } else if (skip < rows) {
+                device_->write_taps(index, block + std::size_t{skip} * kFlat, rows - skip, write_ + skip);
+            }
             if (layer == static_cast<unsigned>(dspark_taps.back())) write_ += rows;  // prompt windows follow each other
         });
     }
@@ -114,7 +127,11 @@ private:
     unsigned first_ = 0;  // first position that enters the drafter context (prompt tail)
     bool live_ = false;
     std::span<const float> embedding_;
-    std::vector<float> noise_;
+    std::vector<float> noise_, streams_, host_;
+    bool host_taps_ = [] {
+        const char* v = std::getenv("STRIX_ERNIE_DSPARK_HOST_TAPS");
+        return v && v[0] == '1';
+    }();
 };
 
 }  // namespace strix::ernie::device

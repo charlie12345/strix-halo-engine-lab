@@ -192,7 +192,8 @@ struct SplitWorkspace {
     [[nodiscard]] constexpr std::size_t bytes() const noexcept {
         constexpr auto max = std::numeric_limits<std::size_t>::max();
         if (lanes == 0U || query_rows == 0U || query_heads == 0U || value_dim == 0U ||
-            splits == 0U || splits > attn_split::kMaxSplits || value_dim > max / sizeof(float) - 2U) return 0U;
+            splits == 0U || splits > attn_split::kMaxSplits ||
+            std::size_t{value_dim} + 2U > max / sizeof(float)) return 0U;
         std::size_t extent = (std::size_t{value_dim} + 2U) * sizeof(float);
         for (const auto n : {lanes, query_rows, query_heads, splits}) {
             if (extent > max / n) return 0U;

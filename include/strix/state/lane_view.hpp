@@ -38,6 +38,11 @@ struct LaneView {
 };
 
 inline constexpr std::uint32_t kLaneWrites = 1U;
+// Bit 6 set = lane l's window records its convolution inputs on its slot's tape (a staged window whose partial
+// commit rebuilds the histories by copies). Equal to exec::step_tape.
+inline constexpr std::uint32_t kLaneTape = 1U << 6U;
+// LaneState::tape of a launch without a tape plane.
+inline constexpr std::uint32_t kNoLanePlane = 0xffffffffU;
 
 // One state plane of a visit: directory state index plus the byte offset of the visit inside a slot.
 struct LanePlane {
@@ -53,9 +58,29 @@ struct LanePlane {
     return view.position[static_cast<std::size_t>(lane) * view.stride];
 }
 
+[[nodiscard]] STRIX_LANE_VIEW_HD inline std::uint32_t lane_slot(const LaneView& view, unsigned lane) {
+    return view.slot[static_cast<std::size_t>(lane) * view.stride];
+}
+
+// Windows: consecutive writing lanes of ONE slot at consecutive positions are the rows of one causal window of that
+// slot (a staged verify window inside a mixed cohort step). Lane l continues the window of lane l - 1 when both write,
+// name the same slot and l sits one position after l - 1. A cohort step with one row per slot has only one-row
+// windows (every lane is the head of its own window), so a window-aware kernel runs it exactly as before.
+[[nodiscard]] STRIX_LANE_VIEW_HD inline bool lane_continues_window(const LaneView& view, unsigned lane) {
+    return lane != 0U && lane < view.lanes && lane_writes(view, lane) && lane_writes(view, lane - 1U) &&
+           lane_slot(view, lane) == lane_slot(view, lane - 1U) &&
+           lane_position(view, lane) == lane_position(view, lane - 1U) + 1U;
+}
+// Rows of the window headed by `lane` (1 for a lane that continues another window's rows: callers skip those).
+[[nodiscard]] STRIX_LANE_VIEW_HD inline unsigned lane_window_rows(const LaneView& view, unsigned lane) {
+    unsigned rows = 1U;
+    while (lane_continues_window(view, lane + rows)) ++rows;
+    return rows;
+}
+
 template <class T>
 [[nodiscard]] STRIX_LANE_VIEW_HD inline T* lane_plane(const LaneView& view, LanePlane plane, unsigned lane) {
-    const auto slot = view.slot[static_cast<std::size_t>(lane) * view.stride];
+    const auto slot = lane_slot(view, lane);
     const auto& entry = view.entries[static_cast<std::size_t>(plane.state) * view.slots + slot];
     return reinterpret_cast<T*>(static_cast<std::uintptr_t>(entry.base + plane.offset));
 }
@@ -66,8 +91,18 @@ template <class T>
 struct LaneState {
     LaneView view;
     LanePlane plane;
+    // Optional tape plane of this visit's stream inside a slot ([row][channel] of the window), kNoLanePlane = none.
+    LanePlane tape{kNoLanePlane, 0U};
     [[nodiscard]] STRIX_LANE_VIEW_HD T* operator()(unsigned lane) const { return lane_plane<T>(view, plane, lane); }
     [[nodiscard]] STRIX_LANE_VIEW_HD bool writes(unsigned lane) const { return lane_writes(view, lane); }
+    // Window structure (lane_continues_window): a kernel convolves a window from its head, row by row.
+    [[nodiscard]] STRIX_LANE_VIEW_HD bool window_head(unsigned lane) const { return !lane_continues_window(view, lane); }
+    [[nodiscard]] STRIX_LANE_VIEW_HD unsigned window_rows(unsigned lane) const { return lane_window_rows(view, lane); }
+    [[nodiscard]] STRIX_LANE_VIEW_HD bool tapes(unsigned lane) const {
+        return tape.state != kNoLanePlane && writes(lane) &&
+               (view.flags[static_cast<std::size_t>(lane) * view.stride] & kLaneTape) != 0U;
+    }
+    [[nodiscard]] STRIX_LANE_VIEW_HD T* tape_of(unsigned lane) const { return lane_plane<T>(view, tape, lane); }
 };
 
 }  // namespace strix::state

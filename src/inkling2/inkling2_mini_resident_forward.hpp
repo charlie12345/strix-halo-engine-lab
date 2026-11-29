@@ -331,11 +331,11 @@ private:
                       MiniMutableRows output) {
             const auto path = static_cast<unsigned>(stream);
             if constexpr (Batched) {
-                // Cohort lane mode: one launch over every lane, histories resolved on the device. A taped (staged)
-                // group records its rows below, one group at a time.
-                if constexpr (requires { backend_.convolve_lanes(visit, stream, input, visit_groups_.front().state.history[path], output); }) {
-                    if (backend_.cohort_lanes_active() && visit_groups_.front().state.tape[path].empty()) {
-                        backend_.convolve_lanes(visit, stream, input, visit_groups_.front().state.history[path], output);
+                // Cohort lane mode: one launch over every lane, histories (and the tapes of staged windows of a mixed
+                // step) resolved on the device.
+                if constexpr (requires { backend_.convolve_lanes(visit, stream, input, visit_groups_, output); }) {
+                    if (backend_.cohort_lanes_active()) {
+                        backend_.convolve_lanes(visit, stream, input, visit_groups_, output);
                         return;
                     }
                 }

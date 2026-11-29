@@ -161,6 +161,80 @@ bool conv_case(const char* name, bool dynamic, std::vector<std::uint32_t> slots,
     return ok;
 }
 
+// Mixed step windows (exec::make_cohort_window_step): several consecutive rows of one slot are one causal window.
+// Reference: each window's multi-row launch_with_store on its slot (the eager staged window). The lanes launch must give
+// the same output rows and history bytes, write the window's input rows on the slot tape of a taped window (the
+// history rows they become), and leave untaped tapes and padding untouched.
+template <bool RoundOutput, bool RoundInput>
+bool conv_window_case(const char* name, bool dynamic, std::vector<ex::CohortWindow> windows, std::uint32_t width,
+                      std::uint32_t seed) {
+    constexpr std::uint32_t kSlots = 6, kTapeRows = 8;
+    const strix::core::ShortConvolution plan{1024, 4, dynamic ? 8U : 0U, 1.0F, dynamic ? 3.0F : 2.0F};
+    const std::size_t history_floats = (plan.taps - 1) * plan.channels;
+    const std::size_t visit_offset = 3 * history_floats;
+    const std::size_t slot_floats = visit_offset + history_floats + 256;
+    const std::size_t tape_offset = 2 * kTapeRows * plan.channels;  // other streams first
+    const std::size_t tape_floats = tape_offset + kTapeRows * plan.channels;
+    Values values(seed);
+    std::uint32_t rows = 0;
+    for (const auto& w : windows) rows += w.rows;
+    const auto input = values.make<float>(std::size_t{width} * plan.channels, 2.0F);
+    const auto weights = values.make<float>(plan.taps * plan.channels, 1.0F);
+    const auto taps = values.make<float>(std::size_t{width} * (dynamic ? plan.dynamic_groups * plan.taps : 1U), 0.5F);
+    const auto pool = values.make<float>(kSlots * slot_floats, 1.5F);
+    const auto tapes = values.make<float>(kSlots * tape_floats, 3.0F);
+
+    const Device<float> d_input(input), d_weights(weights), d_taps(taps);
+    Device<float> ref_pool(pool), lane_pool(pool), lane_tapes(tapes);
+    const Device<float> ref_out(std::vector<float>(std::size_t{width} * plan.channels, NAN));
+    const Device<float> lane_out(std::vector<float>(std::size_t{width} * plan.channels, -NAN));
+    std::uint32_t row = 0;
+    for (const auto& w : windows) {
+        const conv::Args args{w.rows, d_input.data() + std::size_t{row} * plan.channels, d_weights.data(),
+                              dynamic ? d_taps.data() + std::size_t{row} * plan.dynamic_groups * plan.taps : nullptr,
+                              ref_pool.data() + w.slot * slot_floats + visit_offset,
+                              ref_out.data() + std::size_t{row} * plan.channels};
+        check(conv::launch_with_store<RoundOutput, RoundInput>(plan, args, nullptr), "per-window conv");
+        row += w.rows;
+    }
+    Directory directory(2, kSlots);
+    for (std::uint32_t s = 0; s < kSlots; ++s) {
+        directory.set(0, s, lane_pool.data() + s * slot_floats);
+        directory.set(1, s, lane_tapes.data() + s * tape_floats);
+    }
+    directory.publish();
+    std::vector<std::uint32_t> ids(rows, 7U);
+    directory.upload_step(ex::make_cohort_window_step(windows, ids, width, kSlots, 4096U));
+    const strix::state::LaneState<float> history{directory.lanes(width), {0U, visit_offset * sizeof(float)},
+                                                 {1U, tape_offset * sizeof(float)}};
+    const conv::LaneArgs<strix::state::LaneState<float>> args{width, d_input.data(), d_weights.data(),
+                                                        dynamic ? d_taps.data() : nullptr, history, lane_out.data()};
+    check(conv::launch_lanes<RoundOutput, RoundInput>(plan, args, nullptr), "lanes window conv");
+    check(cudaDeviceSynchronize(), "sync");
+    const auto ro = ref_out.download(), lo = lane_out.download();
+    bool ok = same_bytes(ref_pool.download(), lane_pool.download());
+    for (std::uint32_t i = 0; i < rows; ++i) ok = ok && same_rows(ro, lo, i, plan.channels);
+    for (std::uint32_t i = rows; i < width; ++i) {
+        for (std::size_t c = 0; c < plan.channels; ++c) ok = ok && std::isfinite(lo[i * plan.channels + c]);
+    }
+    auto expected = tapes;
+    row = 0;
+    for (const auto& w : windows) {
+        for (std::uint32_t r = 0; w.tape && r < w.rows; ++r) {
+            for (std::size_t c = 0; c < plan.channels; ++c) {
+                float v = input[(row + r) * plan.channels + c];
+                if constexpr (RoundInput) v = strix::weight::scalar_float::bf16_round(v);
+                expected[w.slot * tape_floats + tape_offset + r * plan.channels + c] = v;
+            }
+        }
+        row += w.rows;
+    }
+    ok = ok && same_bytes(expected, lane_tapes.download());
+    std::printf("step-lanes conv-window-%s %s
+", name, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 // ---- clip ------------------------------------------------------------------------------------------------
 
 bool clip_case(const char* name, bool scale, std::vector<std::uint32_t> positions, std::uint32_t seed) {
@@ -441,6 +515,10 @@ int main() {
     run(conv_case<false, false>("dynamic-5of8", true, {0, 5, 3, 2, 1}, 8, 22));
     run(conv_case<true, false>("post-2of2", false, {3, 0}, 2, 23));
     run(conv_case<true, true>("folded-6of8", true, {5, 4, 3, 2, 1, 0}, 8, 24));
+    run(conv_window_case<false, false>("static-3w", false, {{4, 9, 3, true}, {1, 2, 1, false}, {2, 40, 4, true}}, 8, 31));
+    run(conv_window_case<false, false>("dynamic-2w", true, {{0, 5, 5, true}, {5, 3, 2, true}}, 8, 32));
+    run(conv_window_case<true, false>("post-1row", false, {{3, 7, 1, true}, {0, 1, 1, false}}, 2, 33));
+    run(conv_window_case<true, true>("folded-4w", true, {{5, 2, 2, true}, {4, 8, 3, false}, {3, 1, 1, true}, {2, 6, 6, true}}, 16, 34));
     // clip: positions below / at / far past the scale floor, across a grid row each.
     run(clip_case("scaled", true, {0, 7, 8, 9, 300, 4095, 70000, 12}, 31));
     run(clip_case("plain", false, {0, 7, 8, 9}, 32));

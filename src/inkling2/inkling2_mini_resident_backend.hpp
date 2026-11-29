@@ -39,8 +39,9 @@
 namespace strix::inkling2 {
 
 // Slot directory states of the cohort decode programs (strix/exec/step_lanes.hpp): every slot's K plane,
-// V plane and convolution histories, in that order.
-inline constexpr std::uint32_t kMiniLaneKeys = 0U, kMiniLaneValues = 1U, kMiniLaneHistory = 2U, kMiniLaneStates = 3U;
+// V plane, convolution histories and convolution tape (staged windows of a mixed step), in that order.
+inline constexpr std::uint32_t kMiniLaneKeys = 0U, kMiniLaneValues = 1U, kMiniLaneHistory = 2U, kMiniLaneTape = 3U,
+                               kMiniLaneStates = 4U;
 
 // The device lanes of a cohort decode program (step block + slot directory) and the host base addresses of
 // lane 0's slot for each directory state: a visit's pointers of lane 0 minus these bases are the plane
@@ -48,6 +49,23 @@ inline constexpr std::uint32_t kMiniLaneKeys = 0U, kMiniLaneValues = 1U, kMiniLa
 struct MiniCohortLanes {
     state::LaneView lanes;
     std::array<std::uintptr_t, kMiniLaneStates> base;
+    // Mixed steps: the tape base of each append group's slot (group order = window order of the step block), so a
+    // visit's tape pointer of a taped group gives the tape plane offset (uniform per slot, like the other planes).
+    std::array<std::uintptr_t, exec::kStepMaxRows> tape_base{};
+    std::uint32_t tape_groups = 0U;
+
+    // The tape plane of one stream of a visit: from the first group whose tape is bound; none when no group tapes.
+    template <class Groups>
+    [[nodiscard]] state::LanePlane tape_plane(const Groups& groups, unsigned stream) const {
+        for (std::size_t i = 0; i < groups.size() && i < tape_groups; ++i) {
+            const auto tape = groups[i].state.tape[stream];
+            if (tape.empty() || tape_base[i] == 0U) continue;
+            const auto at = reinterpret_cast<std::uintptr_t>(tape.data());
+            if (at < tape_base[i]) throw std::logic_error("Inkling 2 Mini: lane tape outside its slot");
+            return {kMiniLaneTape, static_cast<std::uint64_t>(at - tape_base[i])};
+        }
+        return {state::kNoLanePlane, 0U};
+    }
 
     [[nodiscard]] state::LanePlane plane(std::uint32_t which, const void* address) const {
         const auto at = reinterpret_cast<std::uintptr_t>(address);
@@ -457,6 +475,7 @@ public:
         graph_.reset();
 #if !defined(__HIPCC__)
         cohort_graphs_.reset();
+        mixed_graphs_.reset();
         window_graphs_.reset();
 #endif
     }
@@ -464,6 +483,7 @@ public:
     void invalidate_width_graphs() noexcept {
 #if !defined(__HIPCC__)
         cohort_graphs_.invalidate();
+        mixed_graphs_.invalidate();
         window_graphs_.invalidate();
 #endif
     }
@@ -501,6 +521,27 @@ public:
     bool try_cohort_graph(bool enabled, const exec::StepBlock& block, MakeLanes make_lanes, Work& work,
                           const exec::CohortProgramKey& key) {
         return cohort_graphs_.try_launch(stream_, enabled && step_graphs_, host_taps_off(), block,
+            [&] {
+                struct Leave {
+                    std::optional<MiniCohortLanes>& active;
+                    ~Leave() { active.reset(); }
+                } leave{cohort_lanes_};
+                cohort_lanes_ = make_lanes();
+                clear_flags();
+                work();
+            }, key);
+    }
+
+    // Mixed cohort programs (several rows of one slot: the staged windows of a mixed verify step, exec::
+    // make_cohort_window_step): one captured graph per program width over their own device step block, so the decode
+    // cohort programs of the same width stay installed. Lane mode as above; the lane kernels read the windows from
+    // the block (state::lane_continues_window) and the staged windows' tapes through the slot directory.
+    [[nodiscard]] exec::StepBlock* mixed_block() { return mixed_graphs_.block(); }
+    [[nodiscard]] const auto& mixed_graphs() const noexcept { return mixed_graphs_; }
+    template <class MakeLanes, class Work>
+    bool try_mixed_graph(bool enabled, const exec::StepBlock& block, MakeLanes make_lanes, Work& work,
+                         const exec::CohortProgramKey& key) {
+        return mixed_graphs_.try_launch(stream_, enabled && step_graphs_, host_taps_off(), block,
             [&] {
                 struct Leave {
                     std::optional<MiniCohortLanes>& active;
@@ -805,7 +846,8 @@ public:
         if (groups.empty()) throw std::invalid_argument("Inkling 2 Mini: empty attention batch");
         if (groups.size() == 1U) {
             attention_grouped(visit, &groups.front(), {}, query, key, value, output);
-        } else if (std::ranges::all_of(groups, [](const auto& group) { return group.chunk.rows > kMiniGroupSoloRows; })) {
+        } else if (!cohort_lanes_ &&
+                   std::ranges::all_of(groups, [](const auto& group) { return group.chunk.rows > kMiniGroupSoloRows; })) {
             // Grouped prompt members: each runs the attention stage of its own solo chunk (the same single-chunk route,
             // flash geometry and projected-bias form), on its rows of the packed images.
             std::size_t base = 0;
@@ -1062,7 +1104,9 @@ private:
             const auto& front = visits.front().state;
             prep_step = attn_core::PreparedGqaStepLanes{cohort->lanes,
                 cohort->plane(kMiniLaneHistory, front.history[static_cast<unsigned>(MiniConvolutionStream::key)].data()),
-                cohort->plane(kMiniLaneHistory, front.history[static_cast<unsigned>(MiniConvolutionStream::value)].data())};
+                cohort->plane(kMiniLaneHistory, front.history[static_cast<unsigned>(MiniConvolutionStream::value)].data()),
+                cohort->tape_plane(visits, static_cast<unsigned>(MiniConvolutionStream::key)),
+                cohort->tape_plane(visits, static_cast<unsigned>(MiniConvolutionStream::value))};
         }
         const attn_core::PreparedGqaStepLanes* prep_lanes = prep_step ? &*prep_step : nullptr;
         const auto enqueue = [&](const auto& weights) {
@@ -1188,14 +1232,20 @@ public:
 
     // Lane mode: one post convolution launch over every lane; `history` is lane 0's visit history of this
     // stream (its plane offset), each lane's own history is resolved on the device.
+    // `groups`: the visit's append groups (the windows of a mixed step), whose bound tapes give the tape plane.
+    template <class Groups>
     void convolve_lanes(LayerVisit visit, MiniConvolutionStream path, MiniConstRows input,
-                        MiniMutableRows history, MiniMutableRows output) {
+                        const Groups& groups, MiniMutableRows output) {
+        if (groups.empty()) throw std::invalid_argument("Inkling 2 Mini: lane convolution without groups");
+        const auto stream = static_cast<unsigned>(path);
+        const auto history = groups.front().state.history[stream];
         if (!cohort_lanes_ || (path != MiniConvolutionStream::attention && path != MiniConvolutionStream::moe) ||
             output.size() != input.size() || history.size() != (kConvTaps - 1U) * kHiddenWidth ||
             rows_of(input) != cohort_lanes_->lanes.lanes)
             throw std::invalid_argument("Inkling 2 Mini: incompatible lane convolution rows");
         const auto* weights = mini_post_convolution_weights(lag_weights_.data(), visit, path == MiniConvolutionStream::moe);
-        const state::LaneState<float> lanes{cohort_lanes_->lanes, cohort_lanes_->plane(kMiniLaneHistory, history.data())};
+        const state::LaneState<float> lanes{cohort_lanes_->lanes, cohort_lanes_->plane(kMiniLaneHistory, history.data()),
+                                            cohort_lanes_->tape_plane(groups, stream)};
 #if defined(__HIPCC__)
         check(attn_core::enqueue_prepared_gqa_post_convolution_lanes<MiniPreparedGqaShape>(
             detail::MiniPreparedHipBackend{{stream_}}, rows_of(input), weights, input.data(), lanes, output.data()));
@@ -1538,6 +1588,7 @@ private:
     exec::WidthStepGraphs cohort_graphs_;
 #else
     exec::BoundWidthStepGraphs<exec::CohortProgramKey> cohort_graphs_;
+    exec::BoundWidthStepGraphs<exec::CohortProgramKey> mixed_graphs_;
 #endif
     std::optional<MiniCohortLanes> cohort_lanes_;  // set while a cohort is captured or submitted eagerly
 #if !defined(__HIPCC__)

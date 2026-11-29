@@ -437,6 +437,8 @@ public:
         tape_rows_ = rows;
     }
     unsigned convolution_tape_rows() const { return tape_rows_; }
+    // Rows of the chunk being staged whose work records the tape (0 = none); read by a work that tapes on the device.
+    unsigned taping_rows() const noexcept { return taping_; }
     const float* convolution_tape_data() const noexcept { return tape_.data(); }
 
     void require_append(KvAppendChunk chunk) const {

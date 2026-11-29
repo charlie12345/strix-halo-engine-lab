@@ -1153,6 +1153,8 @@ private:
             entry(kMiniLaneKeys, planes.keys.data());
             entry(kMiniLaneValues, planes.values.data());
             entry(kMiniLaneHistory, slots_[slot]->history().data());
+            // The slot's convolution tape (staged windows of a mixed step record their inputs there); 0 = none bound.
+            if (const auto* tape = slots_[slot]->state().convolution_tape_data()) entry(kMiniLaneTape, tape);
         }
         mini_gpu::copy(slot_directory_.data(), slot_directory_host_.data(),
                        slot_directory_host_.size() * sizeof(state::SlotEntry), mini_gpu::host_to_device, stream_.get());
@@ -1231,11 +1233,11 @@ private:
     }
 
     // Embedding of a cohort program: the ids come from the device step block (padded rows read id 0).
-    void embed_lanes(MiniMutableRows output, unsigned rows, MiniAppendKind kind) {
+    void embed_lanes(MiniMutableRows output, unsigned rows, MiniAppendKind kind, const exec::StepBlock* block = nullptr) {
         const auto table = weights_.bf16("embed.weight");
         const auto gain = weights_.bf16("embed_norm.weight");
         backend_.start_chunk(rows, kind);
-        backend_.check(cuda::core::step_inputs::enqueue(backend_.cohort_block(),
+        backend_.check(cuda::core::step_inputs::enqueue(block ? block : backend_.cohort_block(),
             cuda::core::step_inputs::Linear{{lane_anchor_.data(), lane_ids_.data()}}, stream_.get()));
         backend_.check(enqueue_mini_cuda_embeddings(table.data(), gain.data(), lane_ids_.data(), output.data(), rows,
                                                     stream_.get()));
@@ -2043,10 +2045,20 @@ private:
             false, screen_.has_value(), head_.reason, rows, screen_ ? screen_->max_lanes() : 0U,
             weights_.compact_head_bound() && backend_.lowbit_chunk());
         MiniResidentForward forward(backend_, workspace());
+        // Mixed program (mixed_kernel): the pass replays the captured cohort program of its row width with the lanes'
+        // windows in the step block (exec::make_cohort_window_step): the lane kernels attend and convolve each window
+        // causally (state::lane_continues_window) and a staged window records its convolution tape on the device, so a
+        // partial commit stays copies. Declined (or off): the eager packed forward below.
+        const auto width = mixed_program_width(lanes, rows);
+        if (width != 0U) backend_.prepare_route(width, kind_of_rows(width));
+        bool graphed = false;
         MiniResidentSessionState::stage_batch(backend_, std::span<const MiniResidentSessionState::StagedGroup>(staged_groups_), [&] {
-            forward.run_batch(groups_, rows, embeddings, hidden, [&] {
-                embed(pass_ids_, embeddings, rows, kind, rows);
-            });
+            if (width != 0U) graphed = mixed_program(lanes, width, forward);
+            if (!graphed) {
+                forward.run_batch(groups_, rows, embeddings, hidden, [&] {
+                    embed(pass_ids_, embeddings, rows, kind, rows);
+                });
+            }
             // Batched head (mixed_graph): the mixed pass's picks are read as tokens only (the shared decoder accepts on
             // ids), so every row picks through the lanes form of the EXACT screened head (one plane read for the pass,
             // each row bitwise its one-row token, as decode_cohort) instead of one full BF16 head read per row.
@@ -2071,7 +2083,68 @@ private:
             ++mixed_screened_;
         }
         ++mixed_passes_;
+        if (graphed && mixed_graphed_++ == 0U)
+            std::fprintf(stderr, "Inkling CUDA mixed program width=%u rows=%u lanes=%zu\n", width, rows, lanes.size());
     }
+    static MiniAppendKind kind_of_rows(unsigned count) {
+        return count <= kMaxVerifyRows ? MiniAppendKind::verify : MiniAppendKind::decode;
+    }
+    // STRIX_INKLING_MIXED_PROGRAM=0: the mixed pass keeps the eager packed forward (A/B switch).
+    static bool mixed_program_enabled() {
+        static const bool on = envcfg::flag("STRIX_INKLING_MIXED_PROGRAM", true);
+        return on;
+    }
+    // The program width of a mixed pass, 0 = eager: two or more lanes (one lane is the window program's), the rows of a
+    // step block, programs on and the slot directory published.
+    [[nodiscard]] std::uint32_t mixed_program_width(std::span<const ::strix::session::SlotRows> lanes, unsigned rows) const {
+        if (!mixed_program_enabled() || !cohort_policy_.enabled || lanes.size() < 2U || rows > exec::kStepMaxRows ||
+            slot_directory_.span().empty())
+            return 0U;
+        return cohort_policy_.width(rows, decode_rows_);
+    }
+    // Replays (or captures) the mixed program of `width` over groups_ (the staged lanes); false = declined, run eager.
+    template <class Forward>
+    bool mixed_program(std::span<const ::strix::session::SlotRows> lanes, std::uint32_t width, Forward& forward) {
+        mixed_windows_.clear();
+        for (std::size_t i = 0; i < lanes.size(); ++i) {
+            const auto& state = *groups_[i].state;
+            // The directory must name the tape this lane records into (tapes are rebound when slots are added).
+            const auto* tape = state.convolution_tape_data();
+            const auto& entry = slot_directory_host_.at(std::size_t{kMiniLaneTape} * slot_capacity_ + lanes[i].slot);
+            if (state.taping_rows() != 0U && (!tape || entry.base != reinterpret_cast<std::uint64_t>(tape)))
+                publish_slot_directory();
+            mixed_windows_.push_back({lanes[i].slot, state.committed(), lanes[i].rows, state.taping_rows() != 0U});
+        }
+        const auto block = exec::make_cohort_window_step(mixed_windows_, pass_ids_, width,
+                                                         static_cast<std::uint32_t>(slots_.size()), cohort_context_);
+        const auto program_rows = std::size_t{width} * kHiddenWidth;
+        const exec::CohortProgramKey key{.width = width, .step = exec::CohortStepClass::mixed,
+            .epilogue = exec::CohortEpilogue::scores, .format = static_cast<std::uint64_t>(backend_.lowbit_chunk())};
+        auto* device_block = backend_.mixed_block();
+        auto program = [&] {
+            padded_groups_.assign(groups_.begin(), groups_.end());
+            for (auto rows = static_cast<std::uint32_t>(pass_ids_.size()); rows < width; ++rows)
+                padded_groups_.push_back({groups_.front().state, {groups_.front().chunk.first_position, 1U}});
+            forward.run_batch(padded_groups_, width, embeddings_.span().first(program_rows),
+                              hidden_.span().first(program_rows), [&] {
+                embed_lanes(embeddings_.span().first(program_rows), width, kind_of_rows(width), device_block);
+            });
+        };
+        const bool had_failed = backend_.mixed_graphs().policy().failed(width);
+        const bool ran = backend_.try_mixed_graph(true, block, [&] {
+            auto lanes_view = cohort_lanes(lanes.front().slot, width);
+            lanes_view.lanes = exec::step_lane_view(device_block, slot_directory_.data(), slot_capacity_, width);
+            lanes_view.tape_groups = static_cast<std::uint32_t>(lanes.size());
+            for (std::size_t i = 0; i < lanes.size(); ++i)
+                lanes_view.tape_base[i] = reinterpret_cast<std::uintptr_t>(groups_[i].state->convolution_tape_data());
+            return lanes_view;
+        }, program, key);
+        if (!ran && !had_failed && backend_.mixed_graphs().policy().failed(width))
+            std::fprintf(stderr, "Inkling CUDA mixed program width=%u capture=declined fallback=eager\n", width);
+        return ran;
+    }
+    std::vector<exec::CohortWindow> mixed_windows_;
+    std::uint64_t mixed_graphed_ = 0;
     std::vector<MiniResidentSessionState::StagedGroup> staged_groups_;
     std::vector<unsigned> mixed_slots_;
     std::vector<std::unique_ptr<mini_gpu::Buffer<float>>> mixed_history_;

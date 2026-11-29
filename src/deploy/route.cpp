@@ -291,11 +291,19 @@ std::optional<std::vector<double>> layer_work(const Ctx& c, const StageCost& ent
     return w;
 }
 // Apply the same gain comparison used by the single- and split-phase pair planner.
-void require_route_gain(const RouteRequest& request, RouteOption& option) {
-    if (!request.multi_device_gain || !option.selectable) return;
+void require_route_gain(const RouteRequest& request, RouteOption& option, bool native_capacity = false) {
+    if (!option.selectable) return;
     std::set<std::string_view> units(option.decode.begin(), option.decode.end());
     for (const auto& stage : option.stages) units.insert(stage.unit.begin(), stage.unit.end());
     if (units.size() <= 1U) return;
+    if (!request.multi_device_gain) {
+        // Native placement already prefers a fitting single device. A pair there is a capacity
+        // requirement or an explicit topology, so there may be no executable single-device arm.
+        if (native_capacity || !request.pin.empty()) return;
+        option.selectable = false;
+        option.reason = "automatic multi-device route needs measured prefill and decode single-device comparisons";
+        return;
+    }
     const auto& gains = *request.multi_device_gain;
     const auto row = std::find_if(gains.begin(), gains.end(), [&](const RouteGain& gain) { return gain.label == option.label; });
     if (row == gains.end() ||
@@ -395,7 +403,7 @@ RoutePlan native_route(const Ctx& c, const NativePairPrefill& prefill) {
         else option.reason += " Topology pinned.";
     }
     if (placement.refused && !placement.reasons.empty()) option.reason += ". " + placement.reasons.back();
-    require_route_gain(c.request, option);
+    require_route_gain(c.request, option, true);
     if (!option.selectable && !placement.refused) refuse(option.reason);
     result.chosen = option.selectable ? 0 : -1;
     result.reason = option.reason;

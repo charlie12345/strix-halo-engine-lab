@@ -11,6 +11,7 @@
 #include "strix/weight/formats/scalar_float.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <limits>
 #include <optional>
@@ -59,6 +60,27 @@ inline decltype(auto) with_round_store(const Bf16RowProjection& first, Body&& bo
 inline bool bf16_rows_gfx1151() {
     namespace arch = ::strix::hip::arch;
     return arch::target_from_name(arch::detail::current_device_caps().arch) == arch::Target::Gfx1151;
+}
+
+// One decode row of ONE unrounded projection that enqueue_bf16_rows would run on the tight rows
+// (dense_linear::kernel<1, 1, bf16, store_tight_rows>), followed by the separate Bf16Round of its output and a
+// per-channel store tail, as one launch (dense_linear::tail_kernel: same sum bits, same rounded store, then
+// tail.finish). nullopt: not that call (nothing enqueued); the caller keeps the incumbent launches. The caller admits
+// the tail's own footprint (e.g. moe_core::r1_tail::admits) and its disjointness from input, weights and output.
+template <class Tail>
+inline std::optional<hipError_t> try_enqueue_bf16_row_tail(const float* input, unsigned input_width,
+                                                          const Bf16RowProjection& projection, unsigned max_outputs,
+                                                          const Tail& tail, hipStream_t stream) {
+    const std::array call{projection};
+    if (projection.round_bf16 || !bf16_rows_input_aligned(input) ||
+        bf16_rows_path(input_width, 1U, call, max_outputs) != Bf16RowsPath::tight_rows)
+        return std::nullopt;
+    const auto row_bytes =
+        projection.row_bytes != 0U ? projection.row_bytes : std::size_t{input_width} * sizeof(std::uint16_t);
+    const dense_linear::View view{reinterpret_cast<const std::uint8_t*>(projection.weights), input_width,
+                                  projection.outputs, row_bytes};
+    return dense_linear::enqueue_tight_row_tail<weight_decode::Format::bf16>(view, input, projection.output, tail,
+                                                                             stream);
 }
 
 // store_used (optional) receives the round store the WMMA tile or the FMA rows were launched with (incumbent when the

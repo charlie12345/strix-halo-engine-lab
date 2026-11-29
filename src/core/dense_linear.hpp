@@ -120,6 +120,7 @@ inline constexpr unsigned kChunkGridMaxBlocks = 64U;
 #if defined(__HIPCC__)
 #include "gemv_rows.hpp"
 #include "strix/attn/group_indexer.hpp"
+#include "strix/weight/formats/scalar_float.hpp"
 #include "weight_decode.hpp"
 
 namespace strix::core::dense_linear {
@@ -215,6 +216,51 @@ __global__ void __launch_bounds__(128) kernel(View w, View up, const float* x, f
 // Tall form of `kernel` (enqueue_tight_row_chunks): block (x, y) runs the incumbent Rows-row body of column block x on
 // the y-th whole Rows-row chunk of the launch. Each chunk is exactly one incumbent Rows-row call (same body, same
 // nrows = Rows), only many of them share one grid.
+// One decode row, one output per wave, followed by a per-output store tail: the sweep of kernel<1, 1, Format,
+// store_tight_rows> (same macros, same .inc, same K unroll: the same sum bits), then lane 0 of output o stores
+// v = weight::scalar_float::bf16_round(sum) (the bits of the separate row_transforms::Bf16Round pass, NaN payloads
+// included) and hands v to tail.finish(tail.stage(0, o), 0, o, v). Tail is any per-channel consumer with the
+// moe_core::r1_tail stage / finish contract (e.g. ConvResidualTail: causal short convolution + residual add), so a
+// projection followed by a round, a per-channel convolution and an add is one launch instead of four.
+template <weight_decode::Format Format, class Tail>
+__global__ void __launch_bounds__(128) tail_kernel(View w, const float* x, float* out, Tail tail) {
+    constexpr unsigned Rows = 1U, T = 1U, Streams = 1U;
+    const unsigned first = blockIdx.x * 4U + threadIdx.x / 32U, lane = threadIdx.x % 32U;
+    const unsigned nrows = 1U;
+    const auto inputs = w.inputs, outputs = w.outputs;
+#define GEMV_ROWS_WEIGHT_ROW(stream, o) (w.data + std::size_t(o) * w.row_bytes)
+#define GEMV_ROWS_CHUNK weight_decode::Chunk<Format>
+#define GEMV_ROWS_LOAD_CHUNK(row, start) weight_decode::Chunk<Format>(row, start)
+#define GEMV_ROWS_LANE_SUM(partial) wave_sum32(partial)
+#define GEMV_ROWS_ROW_GROUP (kRowGroup<Format, Rows, Streams>)
+#define GEMV_ROWS_INPUT_ROW(row) ((row) != 0U && (row) >= nrows ? 0U : (row))
+#define GEMV_ROWS_STORE(row, o, sa, sb)                                                                              \
+    if (lane == 0 && (o) < outputs && (row) < nrows) {                                                             \
+        const float stored_ = weight::scalar_float::bf16_round(sa);                                                 \
+        out[(o)] = stored_;                                                                                         \
+        tail.finish(tail.stage(0U, (o)), 0U, (o), stored_);                                                         \
+    }
+#define GEMV_ROWS_K_UNROLL 2
+#include "gemv_rows_direct.inc"
+#undef GEMV_ROWS_K_UNROLL
+#undef GEMV_ROWS_WEIGHT_ROW
+#undef GEMV_ROWS_CHUNK
+#undef GEMV_ROWS_LOAD_CHUNK
+#undef GEMV_ROWS_LANE_SUM
+#undef GEMV_ROWS_ROW_GROUP
+#undef GEMV_ROWS_INPUT_ROW
+#undef GEMV_ROWS_STORE
+}
+
+// The caller validates the view (one matrix of a chunk format, aligned input, one live row) and the tail's footprint
+// against the input, the weights and `output` (r1_tail::admits plus disjointness from the projection's buffers).
+template <weight_decode::Format Format, class Tail>
+inline hipError_t enqueue_tight_row_tail(View w, const float* input, float* output, const Tail& tail,
+                                         hipStream_t stream) {
+    tail_kernel<Format, Tail><<<(w.outputs + 3U) / 4U, 128, 0, stream>>>(w, input, output, tail);
+    return hipGetLastError();
+}
+
 template <unsigned Rows, unsigned T, weight_decode::Format Format, Epilogue Ep>
 __global__ void __launch_bounds__(128) chunk_kernel(View w, const float* x, float* out) {
     const std::size_t first = std::size_t{blockIdx.y} * Rows;

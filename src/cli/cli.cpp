@@ -57,6 +57,9 @@ constexpr Route routes[] = {
     {"qwen35", "apps/cuda_qwen35_decode_main.cu", "strix-cuda-qwen35-decode", "cuda", "cli-generate", false, "--model"},
     {"hy4_flash", "apps/hy4_rank_main.cpp", "strix-hy4-rank", "hip", "cli-generate", false},
     {"hy4_flash", "apps/strix_serve_main.cpp", "strix-serve", "hip", "serve", true, "--asset", "", "--bind", "--port"},
+    // Inkling Mini native CLI (support/matrix.toml inkling2 cli-generate rows): MODEL.safetensors first; presets project --profile.
+    {"inkling2", "apps/inkling2_mini_hip.hip", "strix-inkling2-mini-hip", "hip", "cli-generate", false},
+    {"inkling2", "apps/inkling2_mini_cuda.cu", "strix-inkling2-mini-cuda", "cuda", "cli-generate", false},
 };
 
 [[noreturn]] void invalid(std::string reason) { throw std::invalid_argument(std::move(reason)); }

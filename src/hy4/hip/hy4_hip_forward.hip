@@ -2226,14 +2226,14 @@ struct Forward::Impl {
         const std::uint32_t L = c.layers, kl = c.kv_lora, rope = c.qk_rope, row = kl + rope;
         const std::size_t h = c.hidden, nh = std::size_t{n} * h;
         const bool idx = indexed_of(L);
-        std::vector<std::uint32_t> ids(n);
+        std::vector<std::uint32_t> succ(n);
         for (std::uint32_t r = 0; r < n; ++r) {
             const std::size_t q = std::size_t{p0} + r + 1U;
-            ids[r] = q < tokens.size() ? tokens[q] : next_id;
-            if (ids[r] >= c.vocab) throw std::invalid_argument("hy4 hip forward: token outside the vocabulary");
+            succ[r] = q < tokens.size() ? tokens[q] : next_id;
+            if (succ[r] >= c.vocab) throw std::invalid_argument("hy4 hip forward: token outside the vocabulary");
         }
         const auto& te = t("token_embd.weight");
-        launch_hip_embedding_rows({te.p, te.type, c.hidden, c.vocab}, HipActivationStorage::fp32, ids, nx.we, c.hidden, s);
+        launch_hip_embedding_rows({te.p, te.type, c.hidden, c.vocab}, HipActivationStorage::fp32, succ, nx.we, c.hidden, s);
         glu::launch_epilogue<glu::Round::bf16>(nx.we, nullptr, nh, nh, nx.we, s);  // e: BF16 values
         norm_rows(nx.we, t(blk(L, "nextn.enorm.weight")).f(), c.hidden, n, nx.we);
         norm_rows(nx.ph, t(blk(L, "nextn.hnorm.weight")).f(), c.hidden, n, nx.pu);

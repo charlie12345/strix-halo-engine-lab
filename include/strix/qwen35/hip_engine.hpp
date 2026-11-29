@@ -76,6 +76,7 @@ struct HipEngineOptions {
     std::optional<unsigned> kv_bf16_tail{};  // unset follows the recorded policy and its legacy environment override
     // Fully committed multi-slot prefill rows. Zero disables the independent group window.
     std::uint32_t slot_group_rows = 0;
+    std::uint32_t packed_rows = 16;  // opt in to 32 rows of shared cohort attention and dense projections
 };
 
 // Window rows the engine uses for a requested forward_commit width. EXACT wide windows (wide_exact, rows > 16) were

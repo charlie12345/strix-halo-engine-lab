@@ -606,7 +606,7 @@ struct HipEngine::Impl {
     session::SlotBook book;
     HipRowsOut slot_out;
     unsigned score_rows = 0, score_first = 0;
-    std::array<unsigned, kMaxRows> score_prompt_ends{};
+    std::array<unsigned, 32> score_prompt_ends{};  // one entry per packed lane (packed_rows <= 32)
     unsigned score_prompt_count = 0;
     // MTP round on packed slots (mtp_slot_rows): the lone MTP cache pointers (restored before MtpData frees them), the
     // round's device ids, their pinned read and the staged hidden inputs of one pass.
@@ -636,7 +636,7 @@ struct HipEngine::Impl {
     }
 
     unsigned slot_group_rows() const { return opt.slot_group_rows; }
-    unsigned scratch_rows() const { return std::max({kMaxRows, opt.prefill_rows, slot_group_rows()}); }
+    unsigned scratch_rows() const { return std::max({kMaxRows, opt.prefill_rows, opt.packed_rows, slot_group_rows()}); }
 
     // MTP layer (load_mtp): own tensors, own bf16 KV (max_positions), own scratch; the trunk's embedding / lm_head are shared.
     struct MtpData {
@@ -798,7 +798,7 @@ struct HipEngine::Impl {
         const session::RecurrentStateShape gdn_shape{n_gdn, std::uint64_t{GH} * cfg.gdn_key_dim * cfg.gdn_value_dim,
                                                      GC, cfg.gdn_conv_kernel, GH};
         const session::RecurrentStateFormat gdn_format{.matrix_spare = true, .conv_bytes = sizeof(std::uint16_t),
-                                                       .conv_backup = true, .replay_rows = kMaxRows};
+                                                       .conv_backup = true, .replay_rows = opt.packed_rows};
         const session::RecurrentSlotLayout gdn_layout(gdn_shape, gdn_format, 1U, session::SlotPlacement::slot_major);
         if (n_gdn != 0U && (gdn_layout.layer_bytes(session::RecurrentPiece::matrix) != sb ||
                             gdn_layout.layer_bytes(session::RecurrentPiece::conv) != cb))
@@ -884,7 +884,7 @@ struct HipEngine::Impl {
             const unsigned requested = opt.prefill_rows;
             opt.prefill_rows = qwen35::resolve_prefill_rows(requested, opt.wide_exact, other == nullptr);
             if (!opt.wide_exact || opt.decode_kv != DecodeKv::exact || other != nullptr ||
-                opt.slot_group_rows <= kMaxRows)
+                opt.slot_group_rows <= opt.packed_rows)
                 opt.slot_group_rows = 0;
             if (!opt.quiet && opt.prefill_rows != requested)
                 std::printf("prefill windows: %u -> %u rows (EXACT wide windows need IU4 dense projections; a format %u tensor is loaded)\n",
@@ -893,7 +893,7 @@ struct HipEngine::Impl {
         const unsigned RS = scratch_rows();
         auto fm = [&](float** p, std::size_t n) { alloc0(p, n * RS * 4U); };
         fm(&x, H); fm(&xn, H); fm(&qkv, GC); fm(&z, GV); fm(&beta, GH); fm(&gate, GH); fm(&core, GV); fm(&proj, H);
-        fm(&q_in, 2U * QW); fm(&kk, KW); fm(&vv, KW); fm(&qn, QW); fm(&ctx, QW); fm(&gu, I); alloc0(&logits, std::size_t(V) * kMaxRows * 4U);
+        fm(&q_in, 2U * QW); fm(&kk, KW); fm(&vv, KW); fm(&qn, QW); fm(&ctx, QW); fm(&gu, I); alloc0(&logits, std::size_t(V) * opt.packed_rows * 4U);
         fm(&core_r, GV);
         alloc0(&d_ids, RS * 4U);
         // EXACT wide windows (opt.wide_exact): no FAST scratch, so the dense projections take the exact core (one Grid2 call
@@ -924,7 +924,7 @@ struct HipEngine::Impl {
             alloc0(&iu4.g, IR * I * 4U);
             alloc0(&iu4.u, IR * I * 4U);
         }
-        alloc0(&d_arg, kMaxRows * 4U);
+        alloc0(&d_arg, opt.packed_rows * 4U);
         pick.init();
     }
 
@@ -953,7 +953,7 @@ struct HipEngine::Impl {
             const std::size_t gi = gdn_index[l];
             auto& y = L[l];
             HipGdnDimsStep g{};
-            g.qkv = raw_qkv + gi * kMaxRows * GC; g.beta = raw_beta + gi * kMaxRows * GH; g.gate = raw_gate + gi * kMaxRows * GH;
+            g.qkv = raw_qkv + gi * opt.packed_rows * GC; g.beta = raw_beta + gi * opt.packed_rows * GH; g.gate = raw_gate + gi * opt.packed_rows * GH;
             g.core = core_r; g.matrix = y.gdn_state; g.z = z;
             g.conv_state = y.conv_state; g.conv = y.conv.data; g.dt = y.dt.data; g.a = y.a.data; g.norm = y.snorm.data;
             g.small_type = 0; g.key_heads = cfg.gdn_key_heads; g.value_heads = GH; g.head_dim = cfg.gdn_key_dim;
@@ -1272,8 +1272,8 @@ struct HipEngine::Impl {
                 STRIX_HIP_LAUNCH(Rdna3Layout, tp_select_kernel<<<1, 256, 0, stream>>>(tp.bfull, tp.sel_vh, GH, tp.gh, n, beta));
                 STRIX_HIP_LAUNCH(Rdna3Layout, tp_select_kernel<<<1, 256, 0, stream>>>(tp.afull, tp.sel_vh, GH, tp.gh, n, gate));
                 if (defer)
-                    STRIX_HIP_LAUNCH(Rdna3Layout, core::row_copy::copy_three_planes_kernel<<<64, 256, 0, stream>>>(qkv, beta, gate, raw_qkv + gi * kMaxRows * GC, raw_beta + gi * kMaxRows * GH,
-                                                               raw_gate + gi * kMaxRows * GH, n * tp.gc, n * tp.gh));
+                    STRIX_HIP_LAUNCH(Rdna3Layout, core::row_copy::copy_three_planes_kernel<<<64, 256, 0, stream>>>(qkv, beta, gate, raw_qkv + gi * opt.packed_rows * GC, raw_beta + gi * opt.packed_rows * GH,
+                                                               raw_gate + gi * opt.packed_rows * GH, n * tp.gc, n * tp.gh));
                 HipGdnDimsStep g{};
                 g.qkv = qkv; g.beta = beta; g.gate = gate; g.core = slot; g.matrix = y.gdn_state; g.z = z;
                 g.conv_state = y.conv_state; g.norm = y.snorm.data;
@@ -1361,12 +1361,12 @@ struct HipEngine::Impl {
         HK(hipStreamSynchronize(stream));
     }
     void configure_slots(unsigned count) {
-        if (count == 0 || count > kMaxRows || !slots.empty() || tp.on
+        if (count == 0 || count > opt.packed_rows || !slots.empty() || tp.on
             || own_begin != 0 || own_end != cfg.layers || !opt.wide_exact
             || dense_null_site(cfg.layers, H))
             throw std::invalid_argument("packed slots require one exact full-model engine");
         if (opt.packed_paged_kv) slot_kv.set_capacity(std::size_t(count) * count_kv_blocks(opt.max_positions));
-        book.configure(count, opt.max_positions, kMaxRows);
+        book.configure(count, opt.max_positions, opt.packed_rows);
         slots.resize(count);
         if (mtp.ok) {  // each slot's MTP cache is allocated at its first reset_slot
             mtp_home_k = mtp.blk.k_cache;
@@ -1462,7 +1462,7 @@ struct HipEngine::Impl {
 
     // Rows of a lone committed prompt window on one slot: wider than a packed forward on linear slot K/V (the session
     // window kernels: wide prefill attention), 16 on paged slot K/V.
-    unsigned slot_prompt_rows() const { return opt.packed_paged_kv ? kMaxRows : std::max(kMaxRows, opt.prefill_rows); }
+    unsigned slot_prompt_rows() const { return opt.packed_paged_kv ? opt.packed_rows : std::max(opt.packed_rows, opt.prefill_rows); }
 
     // A lone committed prompt window on one slot through the session window: the slot's GDN state, conv history and
     // linear K/V take the session's place for the call (pointers only, the session's own kernels), then go back. Only
@@ -1521,10 +1521,10 @@ struct HipEngine::Impl {
 
     void forward_slots(std::span<const session::SlotRows> groups, std::span<const std::uint32_t> tokens,
                        unsigned eager, std::span<std::uint32_t> top) {
-        const bool wide = tokens.size() > kMaxRows && eager == groups.size();
+        const bool wide = tokens.size() > opt.packed_rows && eager == groups.size();
         const bool lone = wide && groups.size() == 1U;
         const bool grouped = wide && groups.size() > 1U;
-        const auto limit = lone ? slot_prompt_rows() : grouped ? slot_group_rows() : kMaxRows;
+        const auto limit = lone ? slot_prompt_rows() : grouped ? slot_group_rows() : opt.packed_rows;
         if (groups.empty() || groups.size() > slots.size() || eager > groups.size()
             || tokens.empty() || tokens.size() > limit || top.size() != tokens.size())
             throw std::invalid_argument("invalid packed Qwen forward");
@@ -1543,7 +1543,7 @@ struct HipEngine::Impl {
         } else {
             // The grouped prompt pass stages every lane's state and publishes it only after scoring succeeds.
             const unsigned in_place = grouped ? 0U : eager;
-            std::array<std::uint32_t, kMaxRows> group_top{};
+            std::array<std::uint32_t, 32> group_top{};  // one entry per packed lane
             bool backed = false;
             try {
                 stage_slots(packed, in_place);
@@ -1604,7 +1604,7 @@ struct HipEngine::Impl {
                     for (unsigned l = 0; l < cfg.layers; ++l) {
                         if (gdn_index[l] == ~0U) continue;
                         const std::size_t gi = gdn_index[l];
-                        const std::size_t raw_row = gi * kMaxRows + item.row0;
+                        const std::size_t raw_row = gi * opt.packed_rows + item.row0;
                         auto g = gdn_step(L[l], kept);
                         g.qkv = raw_qkv + raw_row * GC;
                         g.beta = raw_beta + raw_row * GH;
@@ -2077,9 +2077,9 @@ struct HipEngine::Impl {
         if (defer && (own_begin != 0U || own_end != cfg.layers || first != 0U || last != cfg.layers))
             throw std::invalid_argument("deferred windows (forward_rows / commit) need the whole model on this rank");
         if (want != LogitRows::none && last != cfg.layers) throw std::invalid_argument("logits need the range to end at the last layer");
-        const bool grouped = !packed.empty() && n > kMaxRows;
-        const unsigned limit = defer ? kMaxRows : packed.empty() ? std::max(kMaxRows, opt.prefill_rows)
-            : grouped && eager == packed.size() ? slot_group_rows() : kMaxRows;
+        const bool grouped = !packed.empty() && n > opt.packed_rows;
+        const unsigned limit = packed.empty() ? (defer ? kMaxRows : std::max(kMaxRows, opt.prefill_rows))
+            : grouped && eager == packed.size() ? slot_group_rows() : opt.packed_rows;
         if (n == 0U || n > limit)
             throw std::invalid_argument("rows exceed the Qwen forward window");
         if (packed.empty()) {
@@ -2124,8 +2124,8 @@ struct HipEngine::Impl {
                 linear(y.alpha, xn, gate, n, stream, wide, iu4);
                 const std::size_t gi = gdn_index[l];
                 if (defer || eager < packed.size()) {
-                    STRIX_HIP_LAUNCH(Rdna3Layout, core::row_copy::copy_three_planes_kernel<<<64, 256, 0, stream>>>(qkv, beta, gate, raw_qkv + gi * kMaxRows * GC, raw_beta + gi * kMaxRows * GH,
-                                                               raw_gate + gi * kMaxRows * GH, n * GC, n * GH));
+                    STRIX_HIP_LAUNCH(Rdna3Layout, core::row_copy::copy_three_planes_kernel<<<64, 256, 0, stream>>>(qkv, beta, gate, raw_qkv + gi * opt.packed_rows * GC, raw_beta + gi * opt.packed_rows * GH,
+                                                               raw_gate + gi * opt.packed_rows * GH, n * GC, n * GH));
                 }
                 if (packed.empty()) {
                     auto g = gdn_step(y, n);
@@ -2214,7 +2214,8 @@ struct HipEngine::Impl {
             // All rows of a wide window (quality-gate dumps): the head in 16-row slices (the arithmetic of the
             // last-row path) into wide_logits; top = the last row's argmax.
             float* lg = logits;
-            if (m > kMaxRows) {
+            const bool wide_diagnostic = packed.empty() && m > kMaxRows;
+            if (wide_diagnostic) {
                 if (!wide_logits) alloc0(&wide_logits, std::size_t(V) * std::max(kMaxRows, opt.prefill_rows) * 4U);
                 lg = wide_logits;
             }
@@ -2229,7 +2230,7 @@ struct HipEngine::Impl {
             }
             for (unsigned r = 0; r < m; r += kMaxRows)
                 linear(head, xn + std::size_t(r) * H, lg + std::size_t(r) * V, std::min(kMaxRows, m - r), stream, wide, iu4);
-            if (m > kMaxRows) STRIX_HIP_LAUNCH(Rdna3Layout, argmax::mapped_status_kernel<<<1, 1024, 0, stream>>>(lg + std::size_t(m - 1U) * V, V, d_arg, pick.dev));
+            if (wide_diagnostic) STRIX_HIP_LAUNCH(Rdna3Layout, argmax::mapped_status_kernel<<<1, 1024, 0, stream>>>(lg + std::size_t(m - 1U) * V, V, d_arg, pick.dev));
             else STRIX_HIP_LAUNCH(Rdna3Layout, argmax::mapped_status_kernel<<<m, 1024, 0, stream>>>(lg, V, d_arg, pick.dev));
             out.logits = lg;
             out.top = reinterpret_cast<const std::uint32_t*>(d_arg);
@@ -2526,6 +2527,8 @@ HipEngine::HipEngine() : p_(std::make_unique<Impl>()) {}
 HipEngine::~HipEngine() = default;
 
 std::unique_ptr<HipEngine> HipEngine::from_gguf(const std::string& path, const HipEngineOptions& opt) {
+    if (opt.packed_rows != kMaxRows && (opt.packed_rows != 32U || !opt.wide_exact))
+        throw std::invalid_argument("packed rows must be 16 or 32 (32 requires exact wide projections)");
     std::unique_ptr<HipEngine> e(new HipEngine());
     e->p_->opt = opt;
     e->p_->load(path);

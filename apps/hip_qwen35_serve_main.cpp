@@ -61,6 +61,7 @@ Options parse(int argc, char** argv) {
         };
         if (flag == "--model") o.model = next();
         else if (flag == "--slots") o.slots = number(next(), flag);
+        else if (flag == "--packed-rows") o.engine.packed_rows = number(next(), flag);
         else if (flag == "--context") o.engine.max_positions = number(next(), flag);
         else if (flag == "--bind") o.http.bind_address = next();
         else if (flag == "--port") {
@@ -79,11 +80,13 @@ Options parse(int argc, char** argv) {
         else if (flag == "--trace-steps") o.trace = true;
         else throw std::invalid_argument("unknown option " + std::string(flag));
     }
-    if (o.model.empty() || o.engine.max_positions == 0 || o.slots == 0 || o.slots > q::HipEngine::max_rows())
-        throw std::invalid_argument("--model, positive --context, and --slots in 1..16 are required");
-    // Paged slot K/V: 16-row prompt pieces (one packed forward). Linear slot K/V: a lone prompt piece takes the engine's
-    // wide window (EXACT wide windows, HipEngineOptions::prefill_rows) on the slot's own K/V.
-    if (o.engine.packed_paged_kv) o.engine.prefill_rows = q::HipEngine::max_rows();
+    if (o.engine.packed_rows != q::HipEngine::max_rows() && o.engine.packed_rows != 32U)
+        throw std::invalid_argument("--packed-rows expects 16 or 32");
+    if (o.model.empty() || o.engine.max_positions == 0 || o.slots == 0 || o.slots > o.engine.packed_rows)
+        throw std::invalid_argument("--model, positive --context, and --slots within the packed row limit are required");
+    // Paged K/V uses the packed width. Linear K/V can use the exact wide
+    // prefill window when a prompt runs alone.
+    if (o.engine.packed_paged_kv) o.engine.prefill_rows = o.engine.packed_rows;
     if (o.slots > 1U && o.prompt_groups.groups()) {
         const auto slot_rows = std::uint64_t{o.slots} * o.engine.max_positions;
         o.engine.slot_group_rows = static_cast<std::uint32_t>(
@@ -97,7 +100,7 @@ using Backend = sv::PackedSlotCohort<q::HipEngine, Drafts>;
 sv::CohortConfig schedule(Backend& backend, const q::HipEngine& engine, const Options& o) {
     const auto solo = engine.slot_prompt_rows();
     const auto grouped = engine.slot_group_rows();
-    const auto decode = q::HipEngine::max_rows();
+    const auto decode = o.engine.packed_rows;
     // EXACT prefill may be cut at any row. Paged KV already uses the decode-sized solo slice.
     const bool cuttable = solo > decode;
     backend.set_prompt_passes({.rows = solo, .members = grouped != 0U ? 0U : 1U, .group_rows = grouped,
@@ -120,7 +123,7 @@ class DenseService final : public sv::SessionService {
 public:
     explicit DenseService(const Options& o)
         : tokenizer_(sv::BpeTokenizer::load_gguf(o.model)), engine_(load(o)),
-          backend_(*engine_, o.slots, q::HipEngine::max_rows(), o.engine.max_positions,
+          backend_(*engine_, o.slots, o.engine.packed_rows, o.engine.max_positions,
                    Drafts::Declared{q::HipEngine::mtp_max_rows(), strix::model_data::qwen3_8_27b::drafter::arms}),
           queue_(64),
           session_(queue_, backend_, schedule(backend_, *engine_, o), [vocab = engine_->vocab()](const sv::GenerationJob& job) {
@@ -134,7 +137,8 @@ public:
     sv::SessionRuntime& runtime() override { return session_.runtime(); }
     bool stop_requested() const noexcept override { return stopping.load(std::memory_order_relaxed); }
     void listening(const sv::HttpServerConfig&, std::uint16_t port) override {
-        std::cerr << "Qwen dense cohort listening on port " << port << std::endl;
+        std::cerr << "Qwen dense cohort listening on port " << port
+                  << " packed_rows=" << backend_.rows_per_forward() << std::endl;
     }
     void handle(const sv::HttpRequest& request, sv::HttpResponseWriter& response) override {
         api_.handle(request, response);
@@ -181,7 +185,7 @@ private:
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--help") {
-            std::cout << "strix-hip-qwen35-serve --model FILE [--slots N] [--context N] [--bind ADDRESS] [--port N]"
+            std::cout << "strix-hip-qwen35-serve --model FILE [--slots N] [--packed-rows 16|32] [--context N] [--bind ADDRESS] [--port N]"
                          " [--no-draft] [--no-mtp] [--separate-prefill] [--linear-kv] [--group-rows N] [--trace-steps]\n";
             return 0;
         }

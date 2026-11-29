@@ -139,6 +139,33 @@ int main() {
     std::uint32_t top5[5] = {};
     CHECK(throws([&] { cohort.verify(over, five, top5); }));  // a verify forward keeps the row limit
     grouped_burst_matches_solo();
+    {
+        Engine wide_engine;
+        wide_engine.decode_rows = wide_engine.lone_rows = wide_engine.group_rows = 32;
+        sv::PackedSlotCohort<Engine> wide_cohort(wide_engine, 32, 32, 4096);
+        const std::vector<std::uint32_t> prompt_ids(32, 5U);
+        wide_cohort.prefill(0, prompt_ids, true);
+        CHECK(wide_cohort.prefill_top(0) == pick(5U, 31U));
+
+        // A mixed forward crosses the old 16-row boundary; verify and replay
+        // must use the packed offsets while each slot keeps its own position.
+        const std::vector<std::uint32_t> new_prompt(15, 4U), verify_ids(17, 8U);
+        std::vector<std::uint32_t> verify_top(17);
+        const sv::CohortPrompt pp[] = {{.lane = 31, .tokens = new_prompt, .first = true}};
+        const sv::CohortGroup vv[] = {{.lane = 0, .rows = 17}};
+        wide_cohort.verify_with_prompts(pp, vv, verify_ids, verify_top);
+        CHECK(wide_engine.widest == 32U && verify_top.front() == pick(8U, 32U) &&
+              verify_top.back() == pick(8U, 48U));
+        const std::uint32_t retain[] = {8};
+        wide_cohort.commit(retain);
+        CHECK(wide_engine.book.committed(0) == 40U && wide_engine.book.committed(31) == 15U);
+        wide_cohort.verify_with_prompts(pp, vv, verify_ids, verify_top);
+        CHECK(verify_top.front() == pick(8U, 40U));
+        wide_cohort.commit(retain);
+
+        const std::vector<std::uint32_t> overflow(33, 1U);
+        CHECK(throws([&] { wide_cohort.prefill(0, overflow, false); }));
+    }
     std::printf("packed prompt passes tests: PASS\n");
     return 0;
 }

@@ -682,8 +682,6 @@ private:
     std::vector<CohortResult> finished_;
     VerificationScratch verification_;
     std::unique_ptr<StepScratch> step_scratch_;
-    std::vector<std::unique_ptr<RoundRegime>> round_regimes_;  // index = decoding lanes of the round
-    std::uint64_t round_arm_rounds_[3] = {};
     std::uint64_t order_ = 0, steps_ = 0, rows_ = 0, used_bytes_ = 0;
     std::uint64_t admission_blocked_ = 0;
     std::uint64_t prompt_groups_ = 0, grouped_prompts_ = 0, gap_overshoots_ = 0;
@@ -698,7 +696,6 @@ private:
     // Gap-bounded pieces: ms per row of the last prefill pass (its fixed cost removed) and of the last decode round.
     double last_row_ms_ = 0, last_decode_ms_ = 0;
     double last_step_end_ms_ = 0;  // trace_steps: the end of the previous step (scheduler idle before the next)
-    struct RoundRegime;
     struct LaneRegime;
     std::vector<std::unique_ptr<LaneRegime>> lane_regimes_;  // index = live lanes of the step
     std::uint64_t lane_select_steps_[2] = {0, 0};

@@ -68,7 +68,7 @@ model-kernel src/gemma4/kernels/a8.hip 3
 model-kernel src/gemma4/kernels/attention.hip 14
 model-kernel src/gemma4/kernels/attention_fast_decode.hip 3
 model-kernel src/gemma4/kernels/linear.hip 8
-model-kernel src/gemma4/kernels/ple.hip 20
+model-kernel src/gemma4/kernels/ple.hip 16
 model-kernel src/gemma4/kernels/rows_linear.hip 2
 model-kernel src/gemma4/prefill/a8_linear.hip 5
 model-kernel src/gemma4/prefill/attention.hip 4

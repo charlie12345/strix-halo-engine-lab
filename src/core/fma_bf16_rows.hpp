@@ -89,7 +89,7 @@ inline hipError_t enqueue_bf16_rows(const float* input, unsigned input_width, un
                         projections[p].outputs, effective_pitch(projections[p])};
             outputs[p] = projections[p].output;
         }
-        if (env_flag_default_on("STRIX_DENSE_FMA_ROWS_SPLIT") &&
+        if (env_flag_default_off("STRIX_DENSE_FMA_ROWS_SPLIT") &&
             bf16_fma_rows_split(input, input_width, rows, projections) && bf16_rows_gfx1151())
             return dense_linear::launch_bf16_tight_rows_group<1U, false, true>(views, outputs, group.count, input,
                                                                              rows, stream);

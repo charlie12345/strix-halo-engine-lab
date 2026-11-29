@@ -13,6 +13,16 @@
 
 namespace strix::serve {
 
+// Prompt passes of their own (PackedSlotCohort::set_prompt_passes; default: a prompt shares the decode forward's rows).
+// rows: the widest prompt pass (0 = the decode forward's row limit; an engine whose prompt pass runs its own windows can
+// take far more rows than a verify pass); members: prompt groups one such pass carries (0 = every slot); ride: prompt
+// rows may ride in the decode forward beside verify rows (CohortBackend::forward_prompt_rows, within the row limit).
+struct PackedPromptPasses {
+    std::uint32_t rows = 0;
+    std::uint32_t members = 0;
+    bool ride = true;
+};
+
 // No device drafter (the default Drafts of PackedSlotCohort).
 struct NoSlotDrafts {
     struct Staged {
@@ -49,6 +59,18 @@ public:
 
     [[nodiscard]] Drafts& drafts() { return drafts_; }
 
+    // Before the first forward. A pass of prompts alone takes up to passes.rows rows (>= the row limit) in at most
+    // passes.members groups; a forward with verify rows keeps the row limit.
+    void set_prompt_passes(PackedPromptPasses passes) {
+        if (passes.rows != 0U && passes.rows < row_limit_)
+            throw std::invalid_argument("packed cohort prompt passes narrower than the forward");
+        if (passes.members > slots_) throw std::invalid_argument("packed cohort prompt members above the slots");
+        prompt_rows_ = passes.rows != 0U ? passes.rows : row_limit_;
+        prompt_members_ = passes.members != 0U ? passes.members : slots_;
+        ride_ = passes.ride;
+        if (picks_.size() < prompt_rows_) picks_.resize(prompt_rows_);
+    }
+
     [[nodiscard]] std::uint32_t lanes() const override { return slots_; }
     [[nodiscard]] std::uint32_t rows_per_forward() const override { return row_limit_; }
     [[nodiscard]] std::uint32_t max_batch_verify_rows() const override { return row_limit_; }
@@ -57,11 +79,12 @@ public:
     [[nodiscard]] bool supports_final_logits() const override { return true; }
     [[nodiscard]] bool reads_window_rows() const override { return true; }
     [[nodiscard]] ForwardPromptRows forward_prompt_rows() const override {
+        if (!ride_) return {};
         return {row_limit_, 0, 0, context_};
     }
     [[nodiscard]] PrefillGroupCapacity prompt_group_capacity() const override {
-        return {.members = slots_, .rows = row_limit_, .member_rows = row_limit_,
-                .windows = slots_, .local_rows = row_limit_, .window_rows = row_limit_};
+        return {.members = prompt_members_, .rows = prompt_rows_, .member_rows = prompt_rows_,
+                .windows = prompt_members_, .local_rows = prompt_rows_, .window_rows = row_limit_};
     }
 
     void prefill(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first) override {
@@ -84,16 +107,20 @@ public:
         ids_.clear();
         packed_rows_ = 0;
         std::ranges::fill(starts_, kAbsent);
+        // a pass of prompts alone may be wider than the decode forward (set_prompt_passes)
+        const std::uint32_t limit = groups.empty() ? prompt_rows_ : row_limit_;
+        if (groups.empty() && prompts.size() > prompt_members_)
+            throw std::invalid_argument("packed cohort prompt pass above its members");
         for (const auto& prompt : prompts) {
-            if (prompt.tokens.size() > row_limit_)
+            if (prompt.tokens.size() > limit)
                 throw std::invalid_argument("packed cohort prompt exceeds the forward");
-            append(prompt.lane, static_cast<std::uint32_t>(prompt.tokens.size()));
+            append(prompt.lane, static_cast<std::uint32_t>(prompt.tokens.size()), limit);
             ids_.insert(ids_.end(), prompt.tokens.begin(), prompt.tokens.end());
         }
         const auto prompt_rows = ids_.size();
         std::size_t decode_rows = 0;
         for (const auto& group : groups) {
-            append(group.lane, group.rows);
+            append(group.lane, group.rows, limit);
             decode_rows += group.rows;
         }
         if (decode_rows != tokens.size() || tokens.size() != top.size() || groups_.empty())
@@ -163,6 +190,8 @@ private:
     static constexpr auto kAbsent = std::numeric_limits<std::uint32_t>::max();
     Engine& engine_;
     std::uint32_t slots_, row_limit_, context_;
+    std::uint32_t prompt_rows_ = row_limit_, prompt_members_ = slots_;
+    bool ride_ = true;
     std::vector<std::uint32_t> starts_, widths_, picks_, ids_;
     std::vector<float> logits_;
     std::vector<session::SlotRows> groups_;
@@ -170,8 +199,8 @@ private:
     Drafts drafts_;
     std::vector<typename Drafts::Staged> staged_;
 
-    void append(std::uint32_t lane, std::uint32_t rows) {
-        if (lane >= slots_ || starts_[lane] != kAbsent || rows == 0 || rows > row_limit_ - packed_rows_)
+    void append(std::uint32_t lane, std::uint32_t rows, std::uint32_t limit) {
+        if (lane >= slots_ || starts_[lane] != kAbsent || rows == 0 || rows > limit - packed_rows_)
             throw std::invalid_argument("invalid packed cohort group");
         starts_[lane] = packed_rows_;
         widths_[lane] = rows;

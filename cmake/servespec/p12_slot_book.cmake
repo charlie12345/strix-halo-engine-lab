@@ -4,3 +4,7 @@
 strix_servespec_host_test(NAME strix-slot-mtp-drafts-tests
     SOURCES tests/slot_mtp_drafts_tests.cpp
     LIBS strix_serve)
+# PackedSlotCohort prompt passes of their own (set_prompt_passes): wider lone prompt passes, the verify row limit kept.
+strix_servespec_host_test(NAME strix-packed-prompt-passes-tests
+    SOURCES tests/packed_prompt_passes_tests.cpp
+    LIBS strix_serve)

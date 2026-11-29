@@ -100,6 +100,10 @@ reason why the specification and shared components cannot express the model's re
   turbo set contains the fast set, each turbo lever is enabled only in regimes where a receipt
   shows it faster than FAST, so TURBO is never slower than FAST. Explicit opt-in, never a default.
   A lever that passes the FAST gate belongs in FAST.
+- **quality** (`--profile quality`): a base tier (EXACT or FAST) plus extra depth (`--loop`, the model's
+  `[loop]` section, `strix/core/loop_plan.hpp`). It may be slower per token, so the speed ladder does not
+  apply; a quality gate judges it. Opt-in, never a default; `--loop off` keeps every model's native schedule
+  ([loop depth](docs/engine/loop-and-quality.md)).
 - Levers are data (name, versioned identity, receipts, regime, default per tier, off switch). The
   server and CLI resolve through the same code and a parity test covers it. Record a qualified
   value as the default in its measured regime, with an individual runtime switch to restore the

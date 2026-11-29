@@ -1,5 +1,6 @@
 #include "constants_profiles.hpp"
 
+#include "strix/core/loop_plan.hpp"
 #include "strix/engine_profile.hpp"
 #include "strix/weight/types.hpp"
 
@@ -217,6 +218,14 @@ void validate_and_project(model_description::ModelDescription& description, std:
         validate_fusion(expect<Value::Table>(*fusion, "fusion", "a table"));
     if (const auto* schedule = description.find("schedule"))
         validate_schedule(expect<Value::Table>(*schedule, "schedule", "a table"), description);
+    // [loop]: the run-time loop plan (strix/core/loop_plan.hpp); the legacy [schedule] core_* keys stay readable
+    // during the migration but never together with it.
+    if (description.find("loop")) {
+        if (description.find("schedule.core_first") || description.find("schedule.core_last") ||
+            description.find("schedule.core_passes"))
+            bad_field("schedule.core_first", "legacy loop keys conflict with [loop]");
+        (void)core::loop_spec(description);
+    }
     if (auto found = description.fields.find("profile"); found != description.fields.end())
         project_profiles(found->second, model, lever_names);
 }

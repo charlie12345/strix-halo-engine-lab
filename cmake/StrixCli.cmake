@@ -100,6 +100,13 @@ function(strix_add_cli)
         strix_target_warnings(strix-all-on-tests)
         add_test(NAME strix-all-on-tests COMMAND strix-all-on-tests "${root}")
         set_tests_properties(strix-all-on-tests PROPERTIES LABELS "cpu;profile")
+        # LoopPlan, [loop], multi-valued levers, the quality tier and --loop (CLI = server = environment).
+        add_executable(strix-loop-plan-tests "${root}/tests/loop_plan_tests.cpp")
+        target_include_directories(strix-loop-plan-tests PRIVATE "${root}/src")
+        target_link_libraries(strix-loop-plan-tests PRIVATE strix_cli strix_cli_inspection_bindings strix_model_preset strix_model_registry strix_serve_json)
+        strix_target_warnings(strix-loop-plan-tests)
+        add_test(NAME strix-loop-plan-tests COMMAND strix-loop-plan-tests "${root}")
+        set_tests_properties(strix-loop-plan-tests PROPERTIES LABELS "cpu;profile")
         find_package(Python3 COMPONENTS Interpreter QUIET)
         if(Python3_Interpreter_FOUND)
             add_test(NAME strix-all-on-export-check

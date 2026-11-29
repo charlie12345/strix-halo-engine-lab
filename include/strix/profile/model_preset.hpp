@@ -18,6 +18,7 @@ struct ModelPreset {
     serve::Json config;
     multi_device::Decision placement;   // also config["multi_device"]
     std::string weights_pack{};         // presets.turbo[.backend].weights_pack: resident pack beside the model
+    std::string loop{};                 // presets.quality.loop: the quality profile's --loop cell (empty: auto)
 
     void append_options(std::vector<std::string>& args) const;
 };

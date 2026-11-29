@@ -17,10 +17,11 @@ namespace strix::inkling2 {
 
 using core::LayerVisit;
 namespace mini_layer_schedule = model_data::inkling2_mini::schedule;
+namespace mini_loop = model_data::inkling2_mini::loop;  // [loop] of models/inkling2-mini.toml (inclusive last)
 inline constexpr auto kPhysicalLayers = model::narrow<unsigned>(model_data::inkling2_mini::dims::layers);
-inline constexpr auto kCoreFirst = model::narrow<unsigned>(mini_layer_schedule::core_first);
-inline constexpr auto kCoreLast = model::narrow<unsigned>(mini_layer_schedule::core_last);
-inline constexpr auto kCorePasses = model::narrow<unsigned>(mini_layer_schedule::core_passes);
+inline constexpr auto kCoreFirst = model::narrow<unsigned>(mini_loop::first);
+inline constexpr auto kCoreLast = model::narrow<unsigned>(mini_loop::last + 1);
+inline constexpr auto kCorePasses = model::narrow<unsigned>(mini_loop::passes_native);
 inline constexpr auto kResidualBlockLayers = model::narrow<unsigned>(mini_layer_schedule::residual_block_layers);
 using MiniLayers = core::LoopedLayers<kPhysicalLayers, kCoreFirst, kCoreLast, kCorePasses>;
 inline constexpr unsigned kLogicalVisits = MiniLayers::visits;

@@ -386,6 +386,16 @@ See [SCL](optimizations/scl.md) and [adaptive depth](quality/adaptive-depth.md).
 
 ## Baselines, inspection and exactness
 
+<a id="run-time-loop-depth-and-the-quality-profile"></a>
+### Run-time loop depth and the quality profile
+
+**Engine:** shared. **Control:** `--loop off|N|auto` / `STRIX_LOOP`, `--profile quality`. **Default:** off.
+
+A model declares a `[loop]` section, and `strix/core/loop_plan.hpp` builds its layer schedule. `off` and the
+native depth run the same program as before; Inkling 2 Mini keeps its trained 3 passes. `--profile quality` is a
+base tier (exact or fast) plus `loop = auto`, and no model selects it by default. A launch at a non-native depth is
+refused until an engine executes run-time depth. See [loop depth and the quality profile](engine/loop-and-quality.md).
+
 ### Native profile resolution through the product launchers
 
 **Engine:** shared. **Control:** `--native-profile`. **Default:** off.

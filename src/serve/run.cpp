@@ -1,5 +1,6 @@
 #include "strix/token_sampling.hpp"
 #include "strix/profile/all_on.hpp"
+#include "strix/profile/loop.hpp"
 #include "strix/serve/run.hpp"
 #include "strix/serve/serve_config.hpp"
 
@@ -49,7 +50,8 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
             {"description", "--description", Kind::value}, {"bind", "--bind", Kind::value}, {"port", "--port", Kind::value},
             {"profile", "--profile", Kind::value}, {"backend", "--backend", Kind::value}, {"asset", "--asset", Kind::path},
             {"device_count", "--device-count", Kind::value}, {"placement", "--placement", Kind::value},
-            {"all_on", "--all-on", Kind::flag}, {"all_on_band", "--all-on-band", Kind::value}};
+            {"all_on", "--all-on", Kind::flag}, {"all_on_band", "--all-on-band", Kind::value},
+            {"loop", "--loop", Kind::value}};
         auto file = config_file::expand(argc, argv, shell_options);
         if (file.print) { out << file.effective; return 0; }
         std::vector<char*> expanded;
@@ -69,7 +71,7 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
             const std::string arg = argv[i];
             if (arg == "--") { while (++i < argc) family_args.emplace_back(argv[i]); break; }
             if (arg == "--help" || arg == "-h") {
-                out << "strix-serve --model FAMILY|ID|NAME [--profile exact|fast|turbo] [--asset PATH]\n"
+                out << "strix-serve --model FAMILY|ID|NAME [--profile exact|fast|quality|turbo] [--loop off|N|auto] [--asset PATH]\n"
                     "  --backend hip|cuda --native-profile --print-effective-config [-- ENGINE_ARGS]\n"
                     "  --device-count N --placement single|replica|layers|tensor|speculation\n"
                     "  --registry-root DIR --registry PATH --description PATH\n"
@@ -90,6 +92,10 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
                 request.all_on = true;
             } else if (arg == "--all-on-band") {
                 request.all_on_band = value(i);
+            } else if (arg == "--loop") {
+                if (!request.loop.empty()) throw std::invalid_argument("duplicate --loop");
+                request.loop = value(i);
+                (void)profile::loop::parse_value_text(request.loop);
             } else if (arg == "--native-profile") {
                 if (request.native_profile) throw std::invalid_argument("duplicate --native-profile");
                 request.native_profile = true;
@@ -201,9 +207,14 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
             }
             return profile::resolve_model_preset(selection.description, request.tier, backend_name, request.placement).placement;
         };
+        // --loop / STRIX_LOOP: the decision shared with the strix launcher.
+        const auto loop = profile::loop::launch(&selection.description, request.tier, request.loop);
+        if (!request.print) profile::loop::admit(loop);
         if (request.print && request.asset.empty() && selection.arguments.empty()) {
             if (request.native_profile) throw std::invalid_argument("--native-profile inspection requires an engine asset");
-            out << profile::resolve_model_preset(selection.description, request.tier, backend, request.placement).config.dump() << '\n';
+            auto config = profile::resolve_model_preset(selection.description, request.tier, backend, request.placement).config;
+            if (loop.reported()) config.set("loop", loop.json());
+            out << config.dump() << '\n';
             return 0;
         }
         // --all-on / STRIX_ALL_ON=1: the resolver shared with the strix launcher; one line per lever, then the exports.

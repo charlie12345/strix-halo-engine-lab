@@ -453,7 +453,11 @@ void model_presets(const fs::path& data, const ExecutableExists& exists) {
             "launcher forwards an explicit native attention selection under EXACT");
     req.args = {"--profile", "exact"};
     refuses([&] { (void)resolve(req, entries, matrix, probes, "bin", exists, &dense); }, "before engine arguments");
-    refuses([] { (void)parse({"run", "qwen3.8-27b", "--profile", "quality"}); }, "requires exact, fast or turbo");
+    refuses([] { (void)parse({"run", "qwen3.8-27b", "--profile", "best"}); }, "requires exact, fast, quality or turbo");
+    // quality parses (a base tier + the loop depth) but a model without [presets.quality] refuses it.
+    require(parse({"run", "qwen3.8-27b", "--profile", "quality"}).profile == profile::Name::quality, "quality tier parses");
+    refuses([&] { (void)profile::resolve_model_preset(dense, profile::Name::quality, "hip"); }, "declares no quality profile");
+    refuses([] { (void)parse({"run", "qwen3.8-27b", "--loop", "fast"}); }, "--loop=fast: expected off|auto|1..64");
 
     const auto invalid = strix::model_description::parse(
         "[presets]\ndefault = 'fast'\n[presets.fast]\nkv = 'fp8'\n");

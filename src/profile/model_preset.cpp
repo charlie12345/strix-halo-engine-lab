@@ -50,7 +50,9 @@ std::string_view tier_word(Name tier) { return tier == Name::standard ? "exact" 
 
 Name parse_tier(std::string_view tier) {
     if (tier == "exact" || tier == "fast" || tier == "turbo") return parse(tier);
-    throw std::invalid_argument("--profile requires exact, fast or turbo (got '" + std::string(tier) + "')");
+    // quality: a base tier (presets.quality.levers, exact or fast) plus the model's loop depth (strix/profile/loop.hpp).
+    if (tier == "quality") return Name::quality;
+    throw std::invalid_argument("--profile requires exact, fast, quality or turbo (got '" + std::string(tier) + "')");
 }
 
 Name model_default_tier(const model_description::ModelDescription& description) {
@@ -61,6 +63,7 @@ Name model_default_tier(const model_description::ModelDescription& description) 
     if (!fallback) throw std::invalid_argument("missing presets.default");
     const auto tier = parse_tier(setting(*fallback, "presets.default"));
     if (tier == Name::turbo) throw std::invalid_argument("presets.default cannot select turbo");
+    if (tier == Name::quality) throw std::invalid_argument("presets.default cannot select quality");
     return tier;
 }
 
@@ -97,6 +100,11 @@ ModelPreset resolve_model_preset(const model_description::ModelDescription& desc
     auto column = requested;
     std::string kv = "resolver";
     std::string weights_pack;  // a calibrated pack resident beside the model (TURBO only)
+    std::string loop;          // presets.quality.loop: the depth cell of the quality profile
+    if (requested == Name::quality && (!presets || !description.find(path)))
+        throw std::invalid_argument("the model declares no quality profile (" + path + ")");
+    if (requested == Name::quality && !description.find("loop"))
+        throw std::invalid_argument("the quality profile requires a [loop] section");
     if (presets) {
         const auto* selected = description.find(path);
         if (!selected) throw std::invalid_argument("missing " + path);
@@ -105,6 +113,7 @@ ModelPreset resolve_model_preset(const model_description::ModelDescription& desc
                 if (key == "levers") column = parse_tier(setting(item, std::string(field) + ".levers"));
                 else if (key == "kv") kv = setting(item, std::string(field) + ".kv");
                 else if (key == "weights_pack") weights_pack = setting(item, std::string(field) + ".weights_pack");
+                else if (key == "loop" && requested == Name::quality) loop = setting(item, std::string(field) + ".loop");
                 else if (base && (key == "hip" || key == "cuda")) (void)table(item, key);
                 else throw std::invalid_argument("unknown preset field: " + std::string(field) + "." + key);
             }
@@ -115,6 +124,8 @@ ModelPreset resolve_model_preset(const model_description::ModelDescription& desc
             if (const auto* over = description.find(field)) read(*over, field, false);
         }
     }
+    if (requested == Name::quality && column != Name::standard && column != Name::fast)
+        throw std::invalid_argument(path + ".levers must be exact or fast");
     if ((requested == Name::standard && column != Name::standard) ||
         (requested != Name::turbo && column == Name::turbo) ||
         (requested != Name::turbo && kv == "fp8"))
@@ -138,13 +149,15 @@ ModelPreset resolve_model_preset(const model_description::ModelDescription& desc
         if (const auto* value = description.find(field)) config.set(field, description_json(*value));
     }
     auto query = placement;
-    query.tier = requested;
+    query.tier = requested == Name::quality ? column : requested;   // quality places like its base tier
     const auto policy = multi_device::parse_policy(description);
     auto decision = multi_device::select(policy, query);
     decision.legacy = multi_device::legacy_overrides(policy);
     config.set("multi_device", decision.json(policy, query));
     if (!weights_pack.empty()) config.set("weights_pack", weights_pack);
-    return {requested, column, std::move(kv), std::move(config), std::move(decision), std::move(weights_pack)};
+    if (requested == Name::quality) config.set("loop", loop.empty() ? "auto" : loop);
+    return {requested, column, std::move(kv), std::move(config), std::move(decision), std::move(weights_pack),
+            std::move(loop)};
 }
 
 ModelPreset resolve_replica_router(const model_description::ModelDescription& description, std::optional<Name> tier,
@@ -224,6 +237,10 @@ void ModelPreset::append_options(std::vector<std::string>& args) const {
 
 void append_native_profile(std::vector<std::string>& args, std::optional<Name> requested) {
     if (!requested) return;
+    // The launcher's quality tier is a base tier plus the loop depth; it never reaches a native resolver, whose own
+    // columns may carry other meanings under the same word.
+    if (*requested == Name::quality)
+        throw std::invalid_argument("--profile quality is resolved by the model preset; this route resolves natively");
     if (std::ranges::any_of(args, [](std::string_view arg) { return arg == "--profile" || arg.starts_with("--profile="); }))
         throw std::invalid_argument("specify --profile once");
     args.emplace_back("--profile");

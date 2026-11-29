@@ -26,6 +26,7 @@ struct Request {
     bool native_profile = false;
     bool all_on = false;          // --all-on (or STRIX_ALL_ON=1): the shared resolver in strix/profile/all_on.hpp
     std::string all_on_band;      // --all-on-band any|prefill[:N]|decode[:N]
+    std::string loop;             // --loop off|N|auto (or STRIX_LOOP): the shared resolver in strix/profile/loop.hpp
     bool print_effective_config = false;
     std::string backend;
     std::string asset;

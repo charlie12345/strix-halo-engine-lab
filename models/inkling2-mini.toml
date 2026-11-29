@@ -41,11 +41,19 @@ experts = ["nvfp4", "mxfp8"]
 groups = ["qkv", "conv4.clip.kv_append"]
 
 [schedule]
-# The core repeats over [core_first, core_last), with distinct state per visit.
-core_first = 6
-core_last = 18
-core_passes = 3
 residual_block_layers = 6
+
+# Native recurrent depth (strix/core/loop_plan.hpp): layers 6..17 run three passes, with distinct KV and recurrent
+# state per visit. The checkpoint is trained at this depth only, so --loop selects nothing else.
+[loop]
+first = 6
+last = 17
+passes_native = 3
+passes_max = 3
+passes_default = 3
+kv = "per_pass"
+gdn_state = "per_pass"
+exit_rule = "fixed"
 
 # Speculation: the MTP block drafter's sidecar beside the checkpoint (strix/spec/drafter_source.hpp), and the draft
 # rows per lane by live lanes of the served cohort (serve::CohortConfig::LaneSpeculation).

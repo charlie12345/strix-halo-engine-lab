@@ -42,6 +42,16 @@ inline constexpr std::string_view groups[] = {"qkv", "conv4.clip.kv_append"};
 namespace head {
 inline constexpr double softcap = 0x1.ep+4 /* 30 */;
 } // namespace head
+namespace loop {
+inline constexpr std::string_view exit_rule = "fixed";
+inline constexpr std::int64_t first = 6;
+inline constexpr std::string_view gdn_state = "per_pass";
+inline constexpr std::string_view kv = "per_pass";
+inline constexpr std::int64_t last = 17;
+inline constexpr std::int64_t passes_default = 3;
+inline constexpr std::int64_t passes_max = 3;
+inline constexpr std::int64_t passes_native = 3;
+} // namespace loop
 namespace moe {
 inline constexpr double gate_softcap = 0x1p+2 /* 4 */;
 inline constexpr std::int64_t mxfp8_first = 20;
@@ -87,9 +97,6 @@ inline constexpr double tau_branch = 0x1p-2 /* 0.25 */;
 } // namespace adaptive
 } // namespace quality
 namespace schedule {
-inline constexpr std::int64_t core_first = 6;
-inline constexpr std::int64_t core_last = 18;
-inline constexpr std::int64_t core_passes = 3;
 inline constexpr std::int64_t residual_block_layers = 6;
 } // namespace schedule
 inline constexpr std::string_view schema = "strix-model/v1";

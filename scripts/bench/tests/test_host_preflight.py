@@ -214,6 +214,27 @@ class RunnerHooks(unittest.TestCase):
                 self.assertFalse(receipt["valid"])
                 self.assertIn("peer exited or never became ready within the pair budget", receipt["invalid_reasons"])
 
+    def test_cleanup_runs_only_after_receipts_are_archived(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out, dest = Path(tmp) / "trial", Path(tmp) / "archive"
+            write(out, "arm/receipt.json", "{}")
+            env = {"KIT_RECEIPT_COPY_DIR": str(dest), "KIT_CLEANUP_PREFIX": "kit-", "KIT_CLEANUP_TTL_S": "3600"}
+            r = self.bash(f"""
+                stat() {{ printf 'ext2/ext3\\n'; }}
+                kit_py() {{
+                    if [[ $1 == abab.py ]]; then
+                        echo summary
+                    elif [[ $1 == host_preflight.py && $2 == clean ]]; then
+                        [[ -f {str(dest / "trial/arm/receipt.json")!r} ]] || return 2
+                        echo 'cleanup after archive'
+                    fi
+                }}
+                kit_summary_done {str(out)!r}
+            """, env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("cleanup after archive", r.stderr)
+            self.assertTrue((out / ".done").is_file())
+
     def test_receipts_are_copied_to_the_durable_directory(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "t1"

@@ -251,19 +251,17 @@ kit_run() {
 # kit_receipt DIR TAG [receipt.py options]: write receipt.json and print one summary line.
 kit_receipt() { kit_py receipt.py summarize "$1" --tag "$2" "${@:3}"; }
 
-# kit_copy_receipts OUT: when KIT_RECEIPT_COPY_DIR is set, copy summary.txt and every receipt.json / meta.json /
-# preflight JSON under OUT to KIT_RECEIPT_COPY_DIR/<basename OUT>/ keeping relative paths (kit scratch may be
-# cleaned by TTL; the copy is the durable record). A failed copy is logged, never fatal.
+# Archive receipts before any optional cleanup. Return failure when any file cannot be copied.
 kit_copy_receipts() {
-    local out=$1 dest rel f
+    local out=$1 dest
     [[ -n ${KIT_RECEIPT_COPY_DIR:-} ]] || return 0
     dest=$KIT_RECEIPT_COPY_DIR/$(basename -- "$out")
-    mkdir -p -- "$dest" || { kit_log "receipt copy: cannot create $dest"; return 0; }
-    while IFS= read -r -d '' f; do
-        rel=${f#"$out"/}
-        { mkdir -p -- "$dest/$(dirname -- "$rel")" && cp -p -- "$f" "$dest/$rel"; } || kit_log "receipt copy failed: $rel"
-    done < <(find "$out" -type f \( -name receipt.json -o -name meta.json -o -name preflight.json \
-        -o -name '*.preflight.json' -o -name summary.txt \) -print0)
+    mkdir -p -- "$dest" && dest=$(cd -- "$dest" && pwd -P) || return 1
+    (
+        cd -- "$out" || return 1
+        find . -type f \( -name receipt.json -o -name meta.json -o -name preflight.json \
+            -o -name '*.preflight.json' -o -name summary.txt \) -exec cp --parents -p -t "$dest" -- {} +
+    )
 }
 
 # kit_summary_done OUT: final step of every ticket: summary.txt (<= 60 lines) and a .done marker.
@@ -279,7 +277,19 @@ kit_summary_done() {
     head -60 "$out/summary.full" >"$out/summary.tmp"
     mv -f "$out/summary.tmp" "$out/summary.txt"
     rm -f "$out/summary.full"
-    kit_copy_receipts "$out"
+    if ! kit_copy_receipts "$out"; then
+        kit_log "receipt archive failed; scratch retained"
+    elif [[ -n ${KIT_CLEANUP_PREFIX:-} ]]; then
+        local archive_fs
+        if [[ -n ${KIT_RECEIPT_COPY_DIR:-} ]] &&
+            archive_fs=$(stat -f -c %T -- "$KIT_RECEIPT_COPY_DIR") && [[ $archive_fs != tmpfs ]] &&
+            [[ -s $KIT_RECEIPT_COPY_DIR/$(basename -- "$out")/summary.txt ]]; then
+            kit_py host_preflight.py clean "$KIT_CLEANUP_PREFIX" "${KIT_CLEANUP_TTL_S:-}" >&2 ||
+                kit_log 'scratch cleanup failed'
+        else
+            kit_log 'scratch retained: cleanup needs a receipt archive outside tmpfs'
+        fi
+    fi
     touch "$out/.done"
 }
 

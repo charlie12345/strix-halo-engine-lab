@@ -31,6 +31,8 @@
 //              std::vector<double>& probability);
 //   void sample_outputs(std::size_t rows, std::uint32_t mask, std::span<const serve::PairSamplingRow> choices,
 //                       std::span<std::uint32_t> out);
+// Optional lane state (the shared KV home): std::vector<std::uint8_t> export_state(slot, rows),
+//   void import_state(slot, rows, bytes), std::size_t state_row_bytes() const.
 // The link side (control_link) needs exchange_bytes(out, in, bytes) and abort(why) of the engine.
 #include "minimax/dspark/minimax_auto.hpp"
 #include "minimax/dspark/minimax_dspark.hpp"
@@ -270,6 +272,54 @@ public:
         native_.sample_outputs(last_rows_, mask, std::span<const strix::serve::PairSamplingRow>(choices).first(last_rows_),
                                std::span(out).first(last_rows_));
         for (auto& s : samples) s.token = out[s.lane];
+    }
+
+    // Lane state of the shared KV home (CohortLaneStore through FixedKvCohort capture_lane / restore_lane): each rank
+    // keeps its own share, the slot's K / V / index rows (Engine::export_rows layout), read and installed rank-locally
+    // in the replicated call order. Offered when the native exports rows and prefix reuse is agreed (the runner's
+    // resident frontier is what lets a prefill restart past row 0). A restore covers whole reuse-aligned prefixes
+    // only, so the continuation prefill tiles like the cold one and every id equals the cold run; any other row count
+    // is refused (the lane prefills cold). Decode rows are not prefill bits: decode_rows_reusable is false.
+    [[nodiscard]] bool slot_state_supported() const {
+        if constexpr (requires { native_.export_state(0U, std::uint64_t{}); }) return options_.reuse_rows != 0U;
+        else return false;
+    }
+    [[nodiscard]] bool decode_rows_reusable() const { return false; }
+    [[nodiscard]] strix::session::RankState capture_slot_state(std::uint32_t slot, std::uint64_t rows,
+                                                               strix::serve::CohortBackend::LaneStatePurpose /*purpose*/) {
+        check_slot(slot);
+        if constexpr (requires { native_.export_state(0U, std::uint64_t{}); }) {
+            if (rows == 0U || rows > frontier_[slot])
+                throw std::invalid_argument("minimax cohort: a slot state is captured inside the slot's frontier");
+            resolve_stage();
+            auto bytes = std::make_shared<std::vector<std::uint8_t>>(native_.export_state(slot, rows));
+            strix::session::RankState state;
+            state.bytes = bytes->size();
+            state.owner = std::move(bytes);
+            return state;
+        } else {
+            throw std::logic_error("minimax cohort: no slot state on this native");
+        }
+    }
+    [[nodiscard]] bool restore_slot_state(std::uint32_t slot, const strix::session::RankState& state, std::uint64_t rows) {
+        check_slot(slot);
+        if constexpr (requires { native_.import_state(0U, std::uint64_t{}, std::span<const std::uint8_t>{}); }) {
+            restored_[slot] = 0U;
+            if (options_.reuse_rows == 0U || rows == 0U || rows % options_.reuse_rows != 0U ||
+                rows + 1U >= options_.capacity || (wants_[slot] && drafter_enabled()) || !state.owner)
+                return false;
+            const auto* bytes = static_cast<const std::vector<std::uint8_t>*>(state.owner.get());
+            if (bytes->size() < rows * native_.state_row_bytes()) return false;
+            resolve_stage();
+            if (context_[slot]) retire(1U << slot);
+            native_.import_state(slot, rows, std::span<const std::uint8_t>(bytes->data(), rows * native_.state_row_bytes()));
+            retained_[slot].clear();
+            restored_[slot] = rows;
+            frontier_[slot] = rows;
+            return true;
+        } else {
+            return false;
+        }
     }
 
     void release_slot(std::uint32_t slot) {

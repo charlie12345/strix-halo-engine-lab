@@ -74,6 +74,19 @@ struct CohortNative {
                         std::span<std::uint32_t> out) {
         run.sample_outputs(rows, mask, choices, out);
     }
+    // Lane state (the shared KV home): this rank's K / V / index rows of the slot, rank-local, no exchange.
+    std::size_t state_row_bytes() const { return mm::Engine::kStateRowBytes; }
+    std::vector<std::uint8_t> export_state(std::uint32_t slot, std::uint64_t rows) {
+        std::vector<std::uint8_t> bytes(static_cast<std::size_t>(rows) * mm::Engine::kStateRowBytes);
+        run.eng.export_rows(slot, 0, rows, bytes.data());
+        return bytes;
+    }
+    void import_state(std::uint32_t slot, std::uint64_t rows, std::span<const std::uint8_t> bytes) {
+        if (bytes.size() != static_cast<std::size_t>(rows) * mm::Engine::kStateRowBytes)
+            throw std::invalid_argument("MiniMax cohort route: slot state size");
+        run.eng.import_rows(slot, 0, rows, bytes.data());
+        run.install_resident(slot, rows);  // the next prefill of the slot may restart at `rows`
+    }
 };
 inline bool cohort_prefix_requested() {
     // on the cohort route prefix reuse is default on; only STRIX_MM_SERVE_PREFIX=0 turns it off
@@ -433,6 +446,14 @@ public:
                 cohort_lead.replica->keepalive();
                 runner_owner->quiesce();  // both ranks idle (rank 1 quiesces on the keepalive), as the private lead's heartbeat
             });
+            if (cohort_options.reuse_rows != 0U && session_config.enabled) {
+                // The shared KV home (CohortLaneStore): prompt checkpoints of the slots' reuse-aligned prefill rows, each
+                // rank holding its own share (one logical payload per lane), under the session layer's RAM budget.
+                hooks.retention.identity = {opt.model_dir.substr(opt.model_dir.find_last_of('/') + 1), "default",
+                                            "minimax-kv-rows-v1-c" + std::to_string(eng.capacity()), 1};
+                hooks.retention.policy.max_entries = 64;
+                hooks.retention.policy.max_bytes = session_config.ram_bytes != 0U ? session_config.ram_bytes : 4ULL << 30U;
+            }
             auto cohort_config = cohort::config(eng.capacity());
             const char* lookup_windows = lookup("STRIX_MM_LOOKUP");  // =0 drops the lookup windows, as on the Lead
             cohort_config.context_draft = lookup_windows == nullptr || std::strcmp(lookup_windows, "0") != 0;

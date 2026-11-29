@@ -33,6 +33,14 @@ struct Runner {
     struct ResidentFrontier { std::uint64_t rows = 0, generation = 0, total = 0; };
     std::vector<ResidentFrontier> resident_frontiers;
     void invalidate_residents() noexcept { for (auto& f : resident_frontiers) f.rows = 0; }
+    // Rows installed into a slot from a captured state (the shared KV home): a resident frontier the slot's next prefill
+    // may restart at, as if its last prefill had written them (callers restore reuse-aligned prefixes only).
+    void install_resident(std::uint32_t slot, std::uint64_t rows) {
+        if (!prefix_reuse) throw std::runtime_error("MiniMax resident vote OFF");
+        if (resident_frontiers.empty()) resident_frontiers.resize(eng.slots());
+        auto& f = resident_frontiers.at(slot);
+        f.rows = rows; f.total = rows;
+    }
     std::uint64_t local_id = 0, control_round = 0;
     std::uint32_t last_next = 0, contexts = 0;
     std::size_t sampling_vocab = 0;

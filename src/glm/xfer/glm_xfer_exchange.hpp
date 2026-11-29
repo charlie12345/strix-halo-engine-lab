@@ -75,7 +75,7 @@ public:
     XferExchange(std::unique_ptr<dist::Transport> transport, std::uint32_t rank, unsigned max_rows);
     ~XferExchange() override;
     void reduce(float* p, unsigned rows, hipStream_t s) override;
-    void argmax(float* value, std::uint32_t* id, unsigned rows, hipStream_t s) override;
+    void argmax(float* value, std::uint32_t* id, const unsigned* nonfinite, unsigned rows, hipStream_t s) override;
     void merge(MergeRow* rows, unsigned n, MergeCtl& ctl, hipStream_t s) override;
     // The fused boundary (design notes section 3), for an engine hook in place of `reduce(part)` + `dev::hc_expand(X, mix, part,
     // Xout, flag)`: send_copy(part), [the C X bracket while the message travels], then R17 + R7 expand in one kernel that

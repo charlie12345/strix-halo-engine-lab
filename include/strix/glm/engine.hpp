@@ -245,7 +245,9 @@ public:
     virtual void start_reduce(float* p, unsigned rows, hipStream_t s) { reduce(p, rows, s); }
     virtual void finish_reduce(hipStream_t /*s*/) {}
     // (value, id) of each row's local argmax -> the global one on both ranks (larger value, ties -> lower id).
-    virtual void argmax(float* value, std::uint32_t* id, unsigned rows, hipStream_t s) = 0;
+    // `nonfinite` (device, may be null) is this rank's sticky non-finite flag: when set, the rank's candidates travel
+    // as strix::pair::kNonFiniteId, which dominates the merge, so both ranks fail after the same exchange.
+    virtual void argmax(float* value, std::uint32_t* id, const unsigned* nonfinite, unsigned rows, hipStream_t s) = 0;
     // Completion point of a call that ends without argmax (prefill chunk, gate_residual): returns once every exchange
     // posted on `s` is complete and verified, throws otherwise. Asynchronous exchanges (XferExchange) seal
     // their last deferred CRC here; synchronous ones have nothing to do.

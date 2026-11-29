@@ -6,6 +6,7 @@
 #include "row_fold.hpp"
 // Shared TP2 staging/progress engine; engine-specific wire ABI lives in Traits.
 #include "strix/dist/communicator.hpp"
+#include "strix/pair/argmax_status.hpp"
 
 
 #include <atomic>
@@ -246,7 +247,7 @@ private:
 // pick kernel writes per row the peer-agreed token, rank 0 winning ties (lower ids), into `out_ids` (device memory),
 // so the next step's embedding can be read on the GPU without the CPU. A row with any non-finite logit on either rank
 // gives kNonFinite (the caller treats it as an error after the step). `logits` is rows x ld, the first vn of each row.
-inline constexpr std::uint32_t kNonFinite = 0xFFFFFFFFU;
+inline constexpr std::uint32_t kNonFinite = strix::pair::kNonFiniteId;  // one sentinel for every head collective
 template<class Traits>
 void argmax_exchange(Channel<Traits>& x, const float* logits, unsigned rows, unsigned vn, unsigned ld, std::uint32_t id0, std::uint64_t step,
                      std::uint32_t* out_ids);

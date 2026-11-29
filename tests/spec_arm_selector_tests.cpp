@@ -284,6 +284,33 @@ void test_speculator_two_arms() {
                 (unsigned long long)sel.switches());
 }
 
+void test_retired_follow() {
+    const World world;
+    const std::uint32_t token = 11;
+    const std::span<const std::uint32_t> ids(&token, 1U);
+    for (const bool quiesce : {false, true}) {
+        Chain chain(world, 0.5, 0.5, 1U, 0.0, 1.0);
+        const sp::BlockConfig block;
+        sp::BlockDrafter base(block), idle(block, &chain);
+        sp::ArmSelectorConfig config;
+        config.quiesce_retired = quiesce;
+        sp::ArmSelector selector(config);
+        selector.add(base, "base");
+        selector.add(idle, "idle");
+        selector.end_pass(selector.begin_pass(), ids, 1.0);
+        AS_CHECK(chain.accepts == 1U, "a live idle arm must remain synchronized");
+        selector.retire(1);
+        selector.commit(ids);
+        const auto active = selector.begin_pass();
+        AS_CHECK(active == 0U, "the retired arm must stay unavailable");
+        selector.end_pass(active, ids, 1.0);
+        const auto calls = quiesce ? 1U : 2U;
+        AS_CHECK(chain.accepts == calls,
+                 "a permanently retired arm follows text only with the incumbent policy");
+        AS_CHECK(selector.stats(0).tokens == 2U, "base emissions are unchanged");
+    }
+}
+
 void test_qwen_declared_arms() {
     World world;
     world.prompt = {2U, 3U, 4U, 5U, 6U, 7U};
@@ -666,6 +693,7 @@ int main() {
     test_batched_arms();
     test_fast_exit();
     test_retirement();
+    test_retired_follow();
     std::printf("strix-spec-arm-selector-tests PASS\n");
     return 0;
 }

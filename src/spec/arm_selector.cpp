@@ -1,4 +1,5 @@
 #include "strix/spec/arm_selector.hpp"
+#include "strix/env_flags.hpp"
 
 #include <array>
 #include <bit>
@@ -13,6 +14,8 @@
 namespace strix::spec {
 
 ArmSelector::ArmSelector(ArmSelectorConfig config) : cfg_(std::move(config)) {
+    cfg_.quiesce_retired = envcfg::flag("STRIX_SPEC_QUIESCE_RETIRED", cfg_.quiesce_retired,
+                                        EnvFlagMatch::exact);
     if (!(cfg_.decay > 0.0 && cfg_.decay <= 1.0)) throw std::invalid_argument("ArmSelector: decay outside (0, 1]");
     if (!(cfg_.switch_in >= 1.0)) throw std::invalid_argument("ArmSelector: switch_in below 1");
     if (cfg_.probe_passes == 0U || cfg_.probe_passes_max < cfg_.probe_passes || cfg_.probe_every == 0U ||
@@ -83,7 +86,8 @@ void ArmSelector::retire(std::size_t arm) {
 }
 
 void ArmSelector::commit(std::span<const std::uint32_t> tokens) {
-    for (auto& a : arms_) if (a.drafter) a.drafter->commit(tokens);
+    for (auto& a : arms_)
+        if (a.drafter && !(cfg_.quiesce_retired && a.retired)) a.drafter->commit(tokens);
 }
 
 double ArmSelector::now_ms() const { return cfg_.clock_ms(); }
@@ -148,8 +152,10 @@ void ArmSelector::end_pass(std::size_t arm, std::span<const std::uint32_t> emitt
                            std::span<const std::uint32_t> path) {
     if (arm >= arms_.size()) throw std::out_of_range("ArmSelector: arm index");
     if (arm != active_ && arm != probing_) throw std::logic_error("ArmSelector: pass of an arm that was not picked");
-    for (std::size_t j = 0; j < arms_.size(); ++j)
-        if (j != arm && arms_[j].drafter) arms_[j].drafter->follow(emitted, path);
+    for (std::size_t j = 0; j < arms_.size(); ++j) {
+        auto& other = arms_[j];
+        if (j != arm && other.drafter && !(cfg_.quiesce_retired && other.retired)) other.drafter->follow(emitted, path);
+    }
     pass_ms = std::max(pass_ms, 0.0);
     const auto n = static_cast<double>(emitted.size());
     ++pass_;

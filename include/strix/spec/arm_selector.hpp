@@ -70,6 +70,7 @@ struct ArmSelectorConfig {
     std::uint32_t exit_after = 3;
     double exit_tokens = 1.5;        // fast exit of the active arm while the base is unmeasured: below this many tokens a pass    // fast exit: consecutive own passes of <= 1 token that send a non-base arm back to arm 0
     std::function<double()> clock_ms;  // wall clock in ms (default steady_clock); tests inject a virtual clock
+    bool quiesce_retired = false;    // stop forwarding committed text to permanently retired drafters
 };
 
 struct ArmStats {

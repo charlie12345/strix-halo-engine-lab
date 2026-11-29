@@ -1814,7 +1814,11 @@ public:
                 std::span<std::uint32_t> top) override {
         bool drafted = false;
         for (const auto& g : groups) drafted = drafted || g.rows > 1U;
-        std::this_thread::sleep_for(std::chrono::milliseconds(drafted ? 40 : 2));
+        // A spin, not a sleep: a sleep rounds up to the host timer tick (~15.6 ms on Windows), which made the plain
+        // round cost a third of the drafted one instead of a twentieth, so the drafts paid and nothing was stripped.
+        const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(drafted ? 40 : 2);
+        while (std::chrono::steady_clock::now() < until) {
+        }
         drafted_rounds += drafted ? 1U : 0U;
         FakeBackend::verify(groups, tokens, top);
     }

@@ -2,7 +2,8 @@
 # host test over a fake engine (each request's ids == its solo run).
 strix_servespec_serve_sources(src/serve/cohort_decode.cpp src/serve/lane_speculation.cpp)
 if(TARGET strix_session_runtime)
-    add_library(strix_cohort_session STATIC src/serve/cohort_session.cpp src/serve/cohort_lane_store.cpp)
+    add_library(strix_cohort_session STATIC src/serve/cohort_session.cpp src/serve/cohort_lane_store.cpp
+        src/serve/cohort_session_cli.cpp)
     target_link_libraries(strix_cohort_session PUBLIC strix_session_runtime)
     if(TARGET strix_state_cache)  # session/checkpoint_io (the home's disk tier)
         target_link_libraries(strix_cohort_session PUBLIC strix_state_cache)

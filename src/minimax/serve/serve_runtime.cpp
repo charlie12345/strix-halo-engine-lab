@@ -13,6 +13,7 @@
 #include "minimax/xfer/minimax_xfer.hpp"
 #include "strix/minimax/session_startup.hpp"
 #include "strix/serve/startup_phases.hpp"
+#include "strix/serve/cohort_session_cli.hpp"
 #include <csignal>
 #include <cstring>
 #include <cstdio>
@@ -280,7 +281,7 @@ public:
             cohort_route_requested(), &cohort_agreed);
         // Every condition below is agreed by both ranks (hello votes, negotiated transport), so both take one route.
         if (cohort_agreed) {
-            const char* refused = session_cli ? "a session command line" : nullptr;
+            const char* refused = nullptr;  // the session command line runs on the shared route too (cohort_session_cli)
             if (refused) std::printf("minimax serve: cohort route off (%s); private lead\n", refused);
             cohort_route = refused == nullptr;
         }
@@ -519,6 +520,33 @@ public:
             }
             cohort_session = std::make_unique<sv::CohortSession>(queue, *cohort_lead.replica, cohort_config,
                                                                  std::move(hooks));
+            if (session_cli) {
+                // the session command line through the shared home's disk tier (one named session, then exit)
+                if (!cohort_turns) throw std::runtime_error("MiniMax session command line: named sessions are off");
+                sv::CohortCliOptions cli_options;
+                cli_options.id = session_options.id;
+                cli_options.prompt = session_options.prompt;
+                cli_options.load = session_options.load;
+                cli_options.save = session_options.save;
+                cli_options.suffix = session_options.suffix;
+                cli_options.output = session_options.output;
+                cli_options.control_output = session_options.control_output;
+                cli_options.generate = session_options.generate;
+                cli_options.suffix_generate = session_options.suffix_generate;
+                const std::uint64_t turn_bytes = eng.capacity() * mm::Engine::kStateRowBytes;
+                const auto r = sv::run_cohort_cli(*cohort_session, queue, cli_options,
+                    [turn_bytes](const std::string& id) -> std::shared_ptr<const sv::CohortTurn> {
+                        auto turn = std::make_shared<sv::CohortTurn>();
+                        turn->metadata = {id, "minimax-chat", "pair-tp2", ""};
+                        turn->max_state_bytes = turn_bytes;
+                        return turn;
+                    });
+                std::printf("rank 0: session cli (shared home): history %zu ids, continuation %zu ids, restored %llu rows\n",
+                            r.history.size(), r.suffix_ids.size(), static_cast<unsigned long long>(r.restored));
+                std::fflush(stdout);
+                exit_code = 0;
+                return;
+            }
         } else {
             lead_owner=make_lead<mm::Engine,Runner>(eng,run,opt.max_rows,dspark_on,g_stop,
                 session_runtime ? &sessions : nullptr);

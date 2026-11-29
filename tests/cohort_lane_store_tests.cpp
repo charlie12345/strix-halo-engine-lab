@@ -6,6 +6,8 @@
 #include "strix/serve/cohort_lane_store.hpp"
 #include "strix/serve/cohort_session.hpp"
 #include "strix/serve/lane_state_file.hpp"
+#include "strix/serve/cohort_session_cli.hpp"
+#include "strix/session/checkpoint_io.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -485,6 +487,86 @@ void test_turn_files() {
     std::filesystem::remove_all(dir);
 }
 
+// The session command line on the shared trunk: prompt -> generate -> save (process 1); load -> suffix -> generate
+// (process 2) emits the ids of the cold run of the whole conversation, restoring the saved turn; the never-saved control
+// writes the same ids.
+void test_session_cli() {
+    namespace fs = std::filesystem;
+    const auto base = fs::temp_directory_path() / "strix-cohort-cli-test";
+    fs::remove_all(base);
+    fs::create_directories(base);
+    const auto write_u32 = [](const fs::path& path, const std::vector<std::uint32_t>& ids) {
+        std::vector<std::uint8_t> bytes(ids.size() * 4U);
+        for (std::size_t i = 0; i < ids.size(); ++i)
+            for (unsigned b = 0; b < 4U; ++b) bytes[i * 4U + b] = static_cast<std::uint8_t>(ids[i] >> (8U * b));
+        session::checkpoint_io::atomic_write(path, std::as_bytes(std::span(bytes)));
+    };
+    const auto prompt = prompt_of(14, 5);
+    const std::vector<std::uint32_t> suffix{4, 8, 9};
+    write_u32(base / "prompt.u32", prompt);
+    write_u32(base / "suffix.u32", suffix);
+    auto turn_of = [](const std::string& id) -> std::shared_ptr<const CohortTurn> {
+        auto t = std::make_shared<CohortTurn>();
+        t->metadata = {id, "chat-v1", "one-node", ""};
+        t->max_state_bytes = 1U << 16;
+        return t;
+    };
+    auto job_turn = [turn_of](const GenerationJob& job) -> std::shared_ptr<const CohortTurn> {
+        return job.session_id.empty() ? nullptr : turn_of(job.session_id);
+    };
+    CohortConfig cfg = config(nullptr);
+    cfg.prompt_share = 0.0;
+    CohortCliOptions o;
+    o.id = "cli";
+    o.generate = 5;
+    o.suffix_generate = 6;
+    std::vector<std::uint32_t> history;
+    {
+        LaneBackend be(2);
+        be.reusable = true;
+        GenerationQueue queue;
+        CohortSessionHooks hooks;
+        hooks.retention = retention(true);
+        hooks.turn = job_turn;
+        CohortSession sess(queue, be, cfg, hooks);
+        auto first = o;
+        first.prompt = (base / "prompt.u32").string();
+        first.save = (base / "saved").string();
+        const auto r = run_cohort_cli(sess, queue, first, turn_of);
+        history = r.history;
+        auto expect = prompt;
+        const auto ids = solo(prompt, 5);
+        expect.insert(expect.end(), ids.begin(), ids.end());
+        check(history == expect, "cli: the first turn == solo, saved with its history");
+    }
+    LaneBackend be(2);
+    be.reusable = true;
+    GenerationQueue queue;
+    CohortSessionHooks hooks;
+    hooks.retention = retention(true);
+    hooks.turn = job_turn;
+    CohortSession sess(queue, be, cfg, hooks);
+    auto second = o;
+    second.load = (base / "saved").string();
+    second.suffix = (base / "suffix.u32").string();
+    second.output = (base / "out").string();
+    const auto r = run_cohort_cli(sess, queue, second, turn_of);
+    auto whole = history;
+    whole.insert(whole.end(), suffix.begin(), suffix.end());
+    check(r.history == history, "cli: the loaded history == the saved one");
+    check(r.suffix_ids == solo(whole, 6), "cli: the loaded continuation == the cold run of the conversation");
+    check(r.restored == history.size() - 1U, "cli: the continuation restored the saved turn (" + std::to_string(r.restored) + ")");
+    check(read_token_file((base / "out.u32").string()) == r.suffix_ids && fs::exists(base / "out.fnv64"),
+          "cli: the output files hold the continuation");
+    auto control = o;
+    control.prompt = (base / "prompt.u32").string();
+    control.suffix = (base / "suffix.u32").string();
+    control.control_output = (base / "control").string();
+    const auto c = run_cohort_cli(sess, queue, control, turn_of);
+    check(c.control_ids == r.suffix_ids, "cli: the never-saved control == the loaded continuation");
+    fs::remove_all(base);
+}
+
 } // namespace
 
 int main() {
@@ -497,6 +579,7 @@ int main() {
         test_home_refuses_backend_without_state();
         test_session_named();
         test_turn_files();
+        test_session_cli();
     } catch (const std::exception& ex) {
         std::cerr << "FAIL: unexpected exception: " << ex.what() << '\n';
         return 1;

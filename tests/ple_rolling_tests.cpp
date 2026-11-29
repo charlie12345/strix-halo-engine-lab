@@ -1263,11 +1263,17 @@ void shared_ledger_prestart() {
         std::mutex mutex;
         std::set<std::uint64_t> resident, evicted;
         std::map<std::uint64_t, std::uint32_t> reads;
+        std::set<std::uint64_t> critical;
     } io;
     RollingPages::Io callbacks;
     callbacks.prefetch = [&io](auto pages) {
         const std::lock_guard lock(io.mutex);
         for (auto pg : pages) { ++io.reads[pg]; io.resident.insert(pg); }
+        return static_cast<std::uint64_t>(pages.size());
+    };
+    callbacks.critical = [&io](auto pages) {
+        const std::lock_guard lock(io.mutex);
+        for (auto pg : pages) { io.critical.insert(pg); if (io.resident.insert(pg).second) ++io.reads[pg]; }
         return static_cast<std::uint64_t>(pages.size());
     };
     callbacks.evict = [&io](auto pages) {
@@ -1307,6 +1313,8 @@ void shared_ledger_prestart() {
         expect(!io.evicted.contains(2) && !io.evicted.contains(3) && io.resident.contains(2),
             "calibration eviction keeps pages the prompt pipeline owns");
         expect(io.evicted.contains(102), "calibration-only pages still leave through the ledger");
+        expect(io.critical.contains(102) && !io.critical.contains(33) && !io.critical.contains(2),
+            "calibration demand outranks the prelude; the prelude reads at lookahead priority");
     }
     t->phase(true);
     {

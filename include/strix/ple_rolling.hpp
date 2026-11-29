@@ -86,8 +86,11 @@ public:
     RollingPipeline(std::uint64_t h, std::uint64_t page, std::uint64_t offset,
         std::uint64_t row_bytes, std::uint32_t heads, std::span<const std::uint32_t> rows,
         std::uint64_t admitted, std::uint64_t decode, std::uint64_t cap,
-        std::uint64_t ahead, RollingPages::Io io, std::uint64_t block_rows = 0);
+        std::uint64_t ahead, RollingPages::Io io, std::uint64_t block_rows = 0, bool prelude = false);
     ~RollingPipeline();
+    // A prelude pipeline (started before its prompt) issues every read at lookahead priority, so the
+    // owner's demand reads outrank it; adopt() ends the prelude when the prompt starts.
+    void adopt();
     void gather(std::uint64_t first, std::uint64_t count, const std::function<void()>& copy);
     void gather_range(std::uint64_t first, std::uint64_t count,
         const std::function<void(std::uint64_t, std::uint64_t)>& copy);
@@ -124,7 +127,7 @@ private:
     std::deque<Window> lookahead_;
     std::set<std::uint64_t> cold_; // unreferenced owned pages; retained while the cap has space
     std::uint64_t frontier_ = 0, planned_ = 0, target_ = 0, copies_ = 0, gpu_end_ = 0;
-    bool gathering_ = false, stopping_ = false, finished_ = false;
+    bool gathering_ = false, stopping_ = false, finished_ = false, prelude_ = false;
     std::exception_ptr error_;
     RollingStats stats_;
     struct IoRecord { std::uint64_t first, count; DirectActivity activity; bool complete = true; };
@@ -238,7 +241,7 @@ private:
     void clear(State& state);
     void retire_prompt(State& state);
     void retire(std::shared_ptr<RollingPipeline>& pipeline);
-    [[nodiscard]] std::shared_ptr<RollingPipeline> make_prompt_pipeline();
+    [[nodiscard]] std::shared_ptr<RollingPipeline> make_prompt_pipeline(bool prelude);
     bool prestart(std::uint64_t id);
     void sample();
     void source(std::uint64_t id, std::uintptr_t table, std::uint64_t generation,

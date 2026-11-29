@@ -151,7 +151,8 @@ RollingStats RollingPages::stats() const { const std::lock_guard lock(mutex_); r
 namespace strix::ple_reclaim {
 RollingPipeline::RollingPipeline(std::uint64_t h, std::uint64_t page, std::uint64_t offset,
     std::uint64_t row_bytes, std::uint32_t heads, std::span<const std::uint32_t> rows,
-    std::uint64_t admitted, std::uint64_t decode, std::uint64_t cap, std::uint64_t ahead, RollingPages::Io io, std::uint64_t block_rows)
+    std::uint64_t admitted, std::uint64_t decode, std::uint64_t cap, std::uint64_t ahead, RollingPages::Io io, std::uint64_t block_rows,
+    bool prelude)
     : h_(h), page_(page), offset_(offset), row_bytes_(row_bytes), admitted_(admitted),
       decode_allowance_(decode), cap_(cap),
       reserve_(page ? std::min(cap / 2U / page * page, h * heads * ((row_bytes + 2U * page - 2U) / page) * page) : 0U),
@@ -162,6 +163,7 @@ RollingPipeline::RollingPipeline(std::uint64_t h, std::uint64_t page, std::uint6
         !io_.prefetch || !io_.evict || !io_.resident || !io_.reclaimable)
         throw std::invalid_argument("PLE rolling pipeline configuration incomplete or cap below two source positions");
     target_ = std::min<std::uint64_t>(rows_.size() / heads_, ahead_);
+    prelude_ = prelude;
     thread_ = std::thread([this] { helper(); });
 }
 RollingPipeline::~RollingPipeline() {
@@ -262,7 +264,8 @@ void RollingPipeline::helper() noexcept {
             // Complete the entire next GPU block before issuing later blocks.
             // A small cap splits this ordered wave; it never changes its order.
             const auto first = planned_;
-            const bool critical = first < gpu_end_ + std::min(block_rows_, rows_.size() / heads_ - gpu_end_);
+            // A prelude has no GPU consumer yet: its block is not on the critical path.
+            const bool critical = !prelude_ && first < gpu_end_ + std::min(block_rows_, rows_.size() / heads_ - gpu_end_);
             auto count = std::min(block_rows_ - planned_ % block_rows_, target_ - planned_);
             Pages p;
             for (;;) {
@@ -310,6 +313,10 @@ void RollingPipeline::helper() noexcept {
         error_ = std::current_exception();
         wake_.notify_all();
     }
+}
+void RollingPipeline::adopt() {
+    { const std::lock_guard lock(mutex_); check(); prelude_ = false; }
+    wake_.notify_all();
 }
 void RollingPipeline::advance(std::uint64_t gpu_end) {
     const std::lock_guard lock(mutex_);
@@ -588,14 +595,15 @@ void ResidencyManager::retire(std::shared_ptr<RollingPipeline>& pipeline) {
     if (error) { failed_ = true; std::rethrow_exception(error); }
 }
 void ResidencyManager::retire_prompt(State& s) { retire(s.pipeline); }
-std::shared_ptr<RollingPipeline> ResidencyManager::make_prompt_pipeline() {
+std::shared_ptr<RollingPipeline> ResidencyManager::make_prompt_pipeline(bool prelude) {
     // The pipeline and this manager's turn caches own pages of one backing: both report ownership to the
     // shared ledger, which evicts a page only when its last owner leaves.
     auto io = io_;
     io.acquire = [ledger = ledger_](auto pages) { ledger->acquire(pages); };
     io.evict = [ledger = ledger_](auto pages) { ledger->drop(pages); };
     try { return std::make_shared<RollingPipeline>(h_, page_, offset_, row_bytes_, heads_,
-        prompt_config_.rows, admitted_, quota_, prompt_config_.cap, prompt_config_.ahead, std::move(io), prompt_config_.block_rows); }
+        prompt_config_.rows, admitted_, quota_, prompt_config_.cap, prompt_config_.ahead, std::move(io), prompt_config_.block_rows,
+        prelude); }
     catch (...) { failed_ = true; throw; }
 }
 bool ResidencyManager::prestart(std::uint64_t id) {
@@ -604,7 +612,7 @@ bool ResidencyManager::prestart(std::uint64_t id) {
     if (prompt_config_.rows.empty() || s.prompt || s.pipeline || s.pending) return false;
     // Budget: the pipeline ctor requires admitted >= cap + decode quota, so it fits beside this turn's
     // calibration cache (<= quota); shared pages count once.
-    s.pending = make_prompt_pipeline();
+    s.pending = make_prompt_pipeline(true);
     return true;
 }
 ResidencyManager::State& ResidencyManager::state(std::uint64_t id) {
@@ -725,6 +733,7 @@ void ResidencyManager::source(std::uint64_t id, std::uintptr_t table, std::uint6
         return;
     }
     const auto p = pages(rows);
+    bool demand_first = false;
     {
         const std::lock_guard lock(mutex_);
         auto& s = state(id);
@@ -772,6 +781,7 @@ void ResidencyManager::source(std::uint64_t id, std::uintptr_t table, std::uint6
                 if (!--s.sources.at(p[i])) s.sources.erase(p[i]);
             failed_ = true; throw; // cache refs remain owned and can be drained
         }
+        demand_first = s.pending && io_.critical;
         ++s.readers;
         try { if (io_.missing) stats_.faulted_pages += io_.missing(p); }
         catch (...) {
@@ -781,7 +791,12 @@ void ResidencyManager::source(std::uint64_t id, std::uintptr_t table, std::uint6
         }
     }
     std::exception_ptr error;
-    try { if (io_.prepare) io_.prepare(p); copy(); } catch (...) { error = std::current_exception(); }
+    try {
+        // While a prelude pipeline reads at lookahead priority, this turn's demand reads go first.
+        if (demand_first) (void)io_.critical(p);
+        else if (io_.prepare) io_.prepare(p);
+        copy();
+    } catch (...) { error = std::current_exception(); }
     {
         const std::lock_guard lock(mutex_);
         auto& s = turns_.at(id); // closing is legal: this reader owns its lease
@@ -837,8 +852,10 @@ void ResidencyManager::phase(std::uint64_t id, bool prompt) {
     if (prompt && !prompt_config_.rows.empty()) {
         // Calibration pages are retired before a single prompt authority starts (a pre-started pipeline keeps the
         // pages it owns through the ledger). Turn::owner_ retains the row-id storage and mapped backing.
-        if (s.pending) s.pipeline = std::move(s.pending);
-        else s.pipeline = make_prompt_pipeline();
+        if (s.pending) {
+            s.pipeline = std::move(s.pending);
+            try { s.pipeline->adopt(); } catch (...) { failed_ = true; throw; }
+        } else s.pipeline = make_prompt_pipeline(false);
     }
 }
 void ResidencyManager::close(std::uint64_t id, bool cancelled) {

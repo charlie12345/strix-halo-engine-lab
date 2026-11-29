@@ -3,7 +3,7 @@
 // The drafters of an Inkling 2 Mini run: ONE resolver for the command line (apps/inkling2_mini_gpu_main.hpp) and the
 // server (inkling2_mini_serve_device.hpp), so a served request binds the drafters the command line binds for the same
 // tier and checkpoint. Two drafters: the block-diffusion drafter directory (DFlash 2, models/inkling2-mini.toml
-// [speculation].block_drafter) and the MTP sidecar (DSpark, [speculation].drafter), each beside the checkpoint unless
+// [drafter.policy].block_drafter) and the MTP sidecar (DSpark, [drafter.policy].drafter), each beside the checkpoint unless
 // named. Where the backend binds the block drafter by default (the tier's [drafter.policy.block_by_default] row: HIP) both
 // bind and run under the shared per-regime selector; elsewhere the block drafter binds only when named. An explicit
 // --dspark FILE / off excludes the block drafter beside the checkpoint; --dflash off keeps the sidecar alone; --dflash

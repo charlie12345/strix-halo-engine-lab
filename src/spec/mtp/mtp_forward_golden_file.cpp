@@ -1,5 +1,6 @@
 #include "strix/spec/mtp/mtp_forward_golden_file.hpp"
 #include "strix/model_content_hash.hpp"
+#include "strix/rotary_descriptor.hpp"
 #include <array>
 #include <bit>
 #include <cmath>

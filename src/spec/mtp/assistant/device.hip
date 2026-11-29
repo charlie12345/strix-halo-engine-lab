@@ -1,6 +1,6 @@
 #include "strix/device/graph_inspection.hpp"
 #include <hip/hip_runtime.h>
-#include "device.hpp"
+#include "gemma4/eagle/mtp/device.hpp"
 #include "gemma4/kernels/capture_guard.hpp"
 
 #include <array>

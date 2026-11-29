@@ -1,15 +1,11 @@
 #pragma once
 #include "strix/qwen35/mtp/hip_mtp_runtime.hpp"
-#include "strix/mtp_forward_payload.hpp"
+#include "strix/spec/mtp/mtp_forward_golden_file.hpp"
 #include "strix/mtp_forward_replay.hpp"
 #include <span>
 #include <functional>
 #include <vector>
 namespace strix {
-// Checks the v3 contract before any target/predictor mutation. Legacy files are native only.
-void validate_mtp_forward_golden_rotary(const HipMtpForwardGolden&,const RotaryIdentity&,
-    std::uint64_t capacity,std::uint64_t prompt_prefill=0,std::uint64_t calibration_profile=0,
-    std::uint64_t decode_profile=0);
 // Framed SHA256 of supplied metadata and ALL source/next hidden/logit bytes.
 // This binds payloads, not the truth/independence of a supplied reference source.
 [[nodiscard]] ModelContentIdentity hip_mtp_forward_golden_payload_identity(const HipMtpForwardGolden&);

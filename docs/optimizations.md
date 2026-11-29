@@ -6972,11 +6972,11 @@ model pending a matched timing comparison.
 
 ## Shared speculation arbiter: measured probe episodes
 
-**Engine:** `shared`. **Control:** `STRIX_SPEC_PROBE_LOSS` (a value in [0, 1); 0 = the previous fixed re-probe interval, bit-identical), one resolver for command line and server (`spec::resolve_probe_loss`). **Default:** per model and backend as data in the model TOML (`[speculation.probe_loss]`): 0.015 only for Inkling 2 Mini CUDA (`models/inkling2-mini.toml`, receipt below); every other engine keeps the fixed interval until its off-vs-on device arms exist.
+**Engine:** `shared`. **Control:** `STRIX_SPEC_PROBE_LOSS` (a value in [0, 1); 0 = the previous fixed re-probe interval, bit-identical), one resolver for command line and server (`spec::resolve_probe_loss`). **Default:** per model and backend as data in the model TOML (`[drafter.policy.probe_loss]`): 0.015 only for Inkling 2 Mini CUDA (`models/inkling2-mini.toml`, receipt below); every other engine keeps the fixed interval until its off-vs-on device arms exist.
 
 A probe of a learned per-depth drafter runs the deepest legal window and opens an episode whose realized ledger (every model pass at the plain row's ms per token; allowance half a priced excess, credit capped at three probe walls) keeps the drafter while it is not losing; the closed episode's realized loss paces the next probe. Bound: exploration loses at most probe_loss of decode time plus one episode and the first measurements.
 
-- **Shared home:** include/strix/spec/selector/drafting.hpp + src/spec/selector/drafting.cpp (spec::Arbiter); include/strix/spec/selector/probe_policy.hpp (resolver, switch); the per-model value is `[speculation.probe_loss]` in the model TOML.
+- **Shared home:** include/strix/spec/selector/drafting.hpp + src/spec/selector/drafting.cpp (spec::Arbiter); include/strix/spec/selector/probe_policy.hpp (resolver, switch); the per-model value is `[drafter.policy.probe_loss]` in the model TOML.
 - **Tier and regime:** EXACT, FAST, QUALITY, TURBO; speculative decode at one request.
 - **Exactness evidence:** Drafts never change emitted tokens (greedy verify). RTX q47: ids equal on code and prose (new auto == off == q46 resident).
 - **Off switch:** `STRIX_SPEC_PROBE_LOSS=0`.
@@ -7564,8 +7564,8 @@ grid dimension, so the groups read each plane row together; the screen is now si
 
 With both drafters beside the checkpoint (the MTP sidecar and the `dflash2` block-diffusion directory), the HIP EXACT CLI
 binds both and runs them under the shared per-regime selector, in every tier the model data names
-(models/inkling2-mini.toml [speculation.block_by_default] / [speculation.block_wins_ties]; the block arm wins ties in all
-three). CUDA (models/inkling2-mini.toml [speculation.block_lead] cuda = 2): the block arm leads and the MTP sidecar is probed only while the block arm emits at most 2 tokens per pass; the block drafter binds by default in the same tiers. RTX PRO CLI, one request, 256 tokens, ids equal, vs the sidecar alone on the same binary: EXACT code 177.0 vs 177.2 (0.999x), prose 98.2 vs 98.4 (0.999x), reasoning 153.8 vs 144.7 (1.063x); FAST code 180.8 vs 177.3 (1.020x, 2 pairs), prose 99.2 vs 98.9 (1.003x); TURBO code 182.6 vs 178.8 (1.021x).
+(models/inkling2-mini.toml [drafter.policy.block_by_default] / [drafter.policy.block_wins_ties]; the block arm wins ties in all
+three). CUDA (models/inkling2-mini.toml [drafter.policy.block_lead] cuda = 2): the block arm leads and the MTP sidecar is probed only while the block arm emits at most 2 tokens per pass; the block drafter binds by default in the same tiers. RTX PRO CLI, one request, 256 tokens, ids equal, vs the sidecar alone on the same binary: EXACT code 177.0 vs 177.2 (0.999x), prose 98.2 vs 98.4 (0.999x), reasoning 153.8 vs 144.7 (1.063x); FAST code 180.8 vs 177.3 (1.020x, 2 pairs), prose 99.2 vs 98.9 (1.003x); TURBO code 182.6 vs 178.8 (1.021x).
 
 - **Shared home:** include/strix/spec/selector/arm_selector.hpp, src/serve/serial_generation_cli.cpp (chain_arms), include/strix/spec/draft/drafter_source.hpp; binding in apps/inkling2_mini_gpu_main.hpp
 - **Tier and regime:** EXACT, FAST, TURBO; one-request CLI decode with speculation

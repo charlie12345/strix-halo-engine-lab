@@ -5045,15 +5045,15 @@ int main() { return 0; }"
         src/qwen35/hip/mtp/hip_mtp_resources.hip
         src/core/cycle_pack.hip
         src/qwen35/hip/mtp/hip_mtp_runtime.hip
-        src/qwen35/hip/mtp/hip_mtp_draft_head.hip
-        src/qwen35/hip/mtp/hip_mtp_fast_draft.hip
+        src/core/mtp/hip_mtp_draft_head.hip
+        src/core/mtp/hip_mtp_fast_draft.hip
         src/qwen35/hip/mtp/hip_mtp_target_window.hip
         src/qwen35/hip/mtp/hip_mtp_target_checkpoint.hip
         src/qwen35/hip/mtp/hip_mtp_window_verifier.hip
         src/qwen35/hip/mtp/hip_mtp_target_hidden.hip
         src/qwen35/hip/mtp/hip_mtp_greedy_runtime.hip
         src/qwen35/hip/mtp/hip_mtp_asset_loader.hip
-        src/qwen35/hip/mtp/hip_mtp_input_fusion.hip
+        src/core/mtp/hip_mtp_input_fusion.hip
         src/qwen35/hip/mtp/hip_mtp_forward_replay.hip
         src/hip_embedding_launcher.hip
         src/hip_gdn_launcher.hip
@@ -5144,7 +5144,7 @@ int main() { return 0; }"
     # logprob partials: the nonfinite test and the contract's FP32 lane order hold as written
     set_source_files_properties(src/hip_logprob_partials.hip tests/hip_logprob_partials_tests.hip
         PROPERTIES COMPILE_OPTIONS "${STRIX_HIP_WAVE32_FLAG};-fno-fast-math;-ffp-contract=off;-fdenormal-fp-math=ieee")
-    set_source_files_properties(src/qwen35/hip/mtp/hip_mtp_input_fusion.hip
+    set_source_files_properties(src/core/mtp/hip_mtp_input_fusion.hip
         PROPERTIES COMPILE_OPTIONS "${STRIX_HIP_WAVE32_FLAG};-fno-fast-math;-ffp-contract=off;-fhip-fp32-correctly-rounded-divide-sqrt;-fdenormal-fp-math=ieee")
     strix_target_warnings(strix_hip_runtime)
     if(BUILD_TESTING)

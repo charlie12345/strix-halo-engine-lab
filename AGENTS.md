@@ -75,6 +75,8 @@ reason why the specification and shared components cannot express the model's re
    copied.
 2. The model directory holds only what no other model can use: the tensor naming map (as data the
    shared loader consumes), numerics the model requires, its family adapter and `models/<model>.toml`.
+   Declare the drafter contract in `[drafter]` and its route defaults in `[drafter.policy]`.
+   Retain the runtime controls for choosing assets and turning drafting off.
    Tokenizer, chat template, quant decoders, loaders, caches, speculation, serving, placement and
    every kernel come from shared code.
 3. A stage with no shared implementation is built in the shared home as a trait or policy of an

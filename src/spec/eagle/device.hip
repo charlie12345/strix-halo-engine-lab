@@ -1,5 +1,5 @@
 #include <hip/hip_runtime.h>
-#include "device.hpp"
+#include "gemma4/eagle/device.hpp"
 #include "attn_core/kv_publication_device.hpp"
 #include "gemma4/kv/storage.hpp"
 

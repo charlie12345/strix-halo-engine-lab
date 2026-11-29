@@ -482,10 +482,9 @@ void test_d1_request_profile() {
             };
             const auto hit = resolve(8128, measured);
             const bool expect_d1 = std::string_view(tier) != "exact";
-            // Held-out gate v2: R=512 passes FAST in 4,096..8,192; TURBO nests the FAST cell. 8,193..32,768
-            // keeps D1 without replay until its gate completes.
+            // The R512 timing floor is 8,128 and TURBO nests FAST. D1 runs without replay on either side.
             const auto expect_replay = [&](std::uint64_t prompt) -> std::string_view {
-                return expect_d1 && prompt >= 4096U && prompt <= 8192U ? "512" : "0";
+                return expect_d1 && prompt >= 8128U && prompt <= 8192U ? "512" : "0";
             };
             check(hit.find("d1_prefill")->value == (expect_d1 ? "1" : "0"), "D1 matches the measured execution under FAST and TURBO");
             check(hit.find("decoder_replay")->value == expect_replay(8128), "R512 rides on the D1 band in FAST and TURBO");
@@ -493,11 +492,11 @@ void test_d1_request_profile() {
             ds::PrefillOptions native;
             native.world = 2;
             native.max_positions = 32768;
-            for (std::uint64_t prompt : {4096U, 8192U, 8193U, 32768U}) {
+            for (std::uint64_t prompt : {4096U, 7994U, 8127U, 8128U, 8192U, 8193U, 32768U}) {
                 const auto cli = resolve(prompt, native);
                 check(cli.find("d1_prefill")->value == (expect_d1 ? "1" : "0") &&
                           cli.find("decoder_replay")->value == expect_replay(prompt),
-                      "CLI and serve requests in the 8K and 32K bands take D1 under FAST and TURBO, R512 only <= 8,192");
+                      "CLI and serve requests in the 8K and 32K bands take D1 under FAST and TURBO, R512 only in 8,128..8,192");
             }
             for (std::uint64_t prompt : {4095U, 32769U})
                 check(resolve(prompt, native).find("d1_prefill")->value == "0" &&

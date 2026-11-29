@@ -199,7 +199,7 @@ arithmetic identity is separate from the import protocol and requires its own qu
 Use the same `--profile exact|fast|turbo` on both ranks. `exact` (also `default`)
 keeps the production arithmetic above. FAST (the implicit model preset) selects the D1
 prefill composition, per request, for prompts of 4,096-8,192 and 8,193-32,768 tokens on
-the gfx1151 pair with one lane, and, on top of an admitted D1 request of 4,096-8,192
+the gfx1151 pair with one lane, and, on top of an admitted D1 request of 8,128-8,192
 tokens, the bounded decoder replay R=512. Held-out gate v2 passed for D1 in the 8K and
 32K classes and for D1 + R512 in the 8K class (R=256 failed FAST and stays explicit
 only; the 32K replay row waits for its gate); the timing receipts are pair prefill CLI runs at 8,128 / 8,192 and 32,768 tokens

@@ -38,7 +38,7 @@ inline constexpr std::array<strix::profile::Lever, 14> profile_table{{
     // Prefill only: FAST policy ds41-decoder-replay-bounded-v1 (value R rows, a multiple of 128): every decoder layer
     // runs its last R rows, window keys floored at the cut round_down(T - R, 256), its dense products in the exact form
     // (not bit-equal to the full prefill). 'fast' runs R=512 on an admitted D1 request inside its band receipt
-    // (4,096..8,192); TURBO nests it (empty cell); OFF in default / quality. Held-out gate v2 (heldout/v1): R=256 fails FAST in both
+    // (8,128..8,192); TURBO nests it (empty cell); OFF in default / quality. Held-out gate v2 (heldout/v1): R=256 fails FAST in both
     // bands by design, not a bug: the key floor truncates the window of the
     // first 127 rows above the cut in each of the 20 decoder layers and the error grows layer by layer (largest on
     // fragile rows, not detectable before the pass). R=512 passes FAST at 8,128; 8,193..32,768 has no replay row until
@@ -49,7 +49,7 @@ inline constexpr std::array<strix::profile::Lever, 14> profile_table{{
     {"decoder_replay", "STRIX_DS41_DECODER_REPLAY", "", {"", "512", "", "256"}, "0", strix::profile::Kind::bit_changing,
      {true, true, true, false}, {true, false, true, true}, "", "0",
      "FAST bounded decoder replay R=512 (ds41-replay-r512-v1, key floor round_down(T - R, 256)) over D1, prompts "
-     "4,096..8,192. Held-out gate v2 (heldout/v1, 13 windows / 819 rows): FAST PASS 8,128 (KL 0.0104, top-1 0.970, "
+     "8,128..8,192. Held-out gate v2 (heldout/v1, 13 windows / 819 rows): FAST PASS 8,128 (KL 0.0104, top-1 0.970, "
      "dNLL +0.0010 se 0.0067, flips 0.42 x null). R=256 (explicit only) fails FAST in both bands",
      false, {false, false, false, false}, true, {},
      {{{"0", "v1"}, {"256", "ds41-replay-r256-v1"}, {"512", "ds41-replay-r512-v1"}, {"1024", "ds41-replay-r1024-v1"}}}},
@@ -99,13 +99,13 @@ inline constexpr strix::profile::FastGate fast_gates[] = {{"d1_prefill", "1", kF
 
 inline constexpr strix::profile::LadderRow ladder_rows[] = {
     // Band receipts (bind_band_receipts per request): the complete D1 composition (FAST) and, on top of it, the bounded
-    // decoder replay R=512 (FAST, 4,096..8,192; TURBO nests it). Timed on the pair CLI (gfx1151, one request) at 8,192 and
+    // decoder replay R=512 (FAST, 8,128..8,192; TURBO nests it). Timed on the pair CLI (gfx1151, one request) at 8,192 and
     // 32,768 prompt tokens; the quality arms at 8,128 gave the same direction (16.148 / 16.179 s EXACT, 12.564 / 12.695 s
     // D1). Outside the bands, or when either rank declines, the request keeps the previous prefill route. Lower edges
     // of D1 alone timed on the quality runner (gate_r, no row split, no cone, head 64, two runs, bit-equal hashes):
     // 4,096 EXACT 9.84 / 9.01 s, D1 7.55 / 7.56 s (x1.19..1.30); 8,193 EXACT 17.81 / 17.68 s, D1 14.61 / 14.58 s (x1.21)
-    // -> the nominal edges stay. A drafter seed (served DSpark) rides only on the replay (seed <= R): seeded requests
-    // above 8,192 (no replay row) decline D1.
+    // D1 keeps its nominal edges. Replay starts at its first timed point, 8,128. A served seed rides on replay when
+    // it fits in R, and extends the D1 exact cone when replay is off.
     {.lever = "d1_prefill", .value = "1", .tier = strix::profile::Name::fast, .phase = strix::profile::Phase::prefill,
      .device = "gfx1151", .min_context = 4096, .max_context = 8192, .min_lanes = 1, .max_lanes = 1,
      .speedup = 1614.0 / 1128.5, .noise = 0.05,
@@ -126,7 +126,8 @@ inline constexpr strix::profile::LadderRow ladder_rows[] = {
                 "Quality runner 8,128 tokens (13 windows): D1 + R512 8.28..8.65 s, D1 + R1024 8.76..9.07 s, EXACT "
                 "18.1..19.5 s, the same hours. Lower edge 4,096 untimed for R512.",
      .identity = "ds41-replay-r512-v1", .band_bound = true,
-     .band_evidence = {{8128, 8192}, {8128}, kFastGateD1R512, true}},
+     .band_evidence = {.timed = {8128, 8192}, .gated = {8128}, .gate_scope = kFastGateD1R512,
+                       .lower_edge_unproven = true, .narrow_to_floor = true}},
 };
 
 }  // namespace strix::deepseek41::pair_defaults

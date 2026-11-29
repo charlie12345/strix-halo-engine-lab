@@ -519,9 +519,9 @@ void ds41() {
         const auto cli = request(pd::App::prefill, "0", prompt);
         const auto server = request(pd::App::serve, "1", prompt);
         gate("ds41+prompt+" + std::to_string(prompt), cli, server, {});
-        const bool banded = prompt >= 4096U && prompt <= 32768U, replay = banded && prompt <= 8192U;
+        const bool banded = prompt >= 4096U && prompt <= 32768U, replay = prompt >= 8128U && prompt <= 8192U;
         check(cli.at("d1_prefill") == (banded ? "1" : "0") && cli.at("decoder_replay") == (replay ? "512" : "0"),
-              "ds41: both ranks use D1 inside the measured bands, R512 only up to 8,192");
+              "ds41: both ranks use D1 inside the measured bands, R512 only in 8,128..8,192");
     }
     // The default server (eight slots, session RAM, no disk tier) sends a fresh whole text prompt to the same device
     // admission as the CLI; the slot count is not a scope. Pieces, image rows and disk tiers keep the previous route.
@@ -543,9 +543,8 @@ void ds41() {
     // The options each entry really builds. The pair CLI (apps/deepseek41_prefill_main.cpp options()): positions =
     // the prompt, no row cap, no drafter seed. The default server (slot_prefill_options): positions = --context, rows =
     // the auto capacity, and DSpark's 128-row seed. Same request -> same D1 / replay cells (the seed rides on the
-    // replay: plan_bounded_replay computes the same rows for any seed <= R). R=512 is a FAST row up to 8,192 (held-out
-    // gate v2), so FAST and TURBO seeded server requests there resolve the CLI cells; above 8,192 (no replay
-    // row yet) the seeded server declines D1 and keeps the previous prefill route while the CLI runs D1.
+    // replay: plan_bounded_replay computes the same rows for any seed <= R). The FAST R512 row applies in
+    // 8,128..8,192. Seeded server requests outside that range still use D1 with the seed in the exact cone.
     const auto cells = [&](const ds::PrefillOptions& o, const char* rank, std::uint64_t prompt, pd::App app,
                            const char* profile) -> sp::Config {
         const auto startup = pd::resolve(app, {model, "--rank", rank,
@@ -562,7 +561,7 @@ void ds41() {
                 {"profile.receipt", result->json()}};
     };
     for (const char* profile : {"exact", "fast", "turbo"})
-        for (const auto prompt : {2048U, 8192U, 32768U}) {
+        for (const auto prompt : {2048U, 7994U, 8128U, 8192U, 32768U}) {
             ds::PrefillOptions cli_o;  // the CLI defaults (row split, cone, head 1, window 8, chunk 1024, lanes 4)
             cli_o.world = 2;
             cli_o.max_positions = prompt;
@@ -574,11 +573,11 @@ void ds41() {
             const auto cli = cells(cli_o, "0", prompt, pd::App::prefill, profile);
             const auto server = cells(serve_o, "1", prompt, pd::App::serve, profile);
             const bool fast = std::string_view(profile) != "exact", banded = fast && prompt >= 4096U;
-            const bool replay = banded && prompt <= 8192U;
+            const bool replay = banded && prompt >= 8128U && prompt <= 8192U;
             // Without a replay row (8,193..32,768) the seed widens the cone and the seeded server keeps the CLI's D1.
             gate(std::string("ds41+request+") + profile + "+" + std::to_string(prompt), cli, server, {});
             check(server.at("d1_prefill") == (banded ? "1" : "0") && server.at("decoder_replay") == (replay ? "512" : "0"),
-                  std::string("ds41: the seeded server request resolves the CLI cells (") + profile + ")");
+                  std::string("ds41: the seeded server request resolves the CLI cells (") + profile + ", " + std::to_string(prompt) + ")");
         }
     {
         ds::PrefillOptions seeded;

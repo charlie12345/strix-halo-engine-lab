@@ -219,15 +219,20 @@ __global__ void __launch_bounds__(128) kernel(View w, View up, const float* x, f
 // One decode row, one output per wave, followed by a per-output store tail: the sweep of kernel<1, 1, Format,
 // store_tight_rows> (same macros, same .inc, same K unroll: the same sum bits), then lane 0 of output o stores
 // v = weight::scalar_float::bf16_round(sum) (the bits of the separate row_transforms::Bf16Round pass, NaN payloads
-// included) and hands v to tail.finish(tail.stage(0, o), 0, o, v). Tail is any per-channel consumer with the
+// included) and hands v to tail.finish(staged, 0, o, v). Tail is any per-channel consumer with the
 // moe_core::r1_tail stage / finish contract (e.g. ConvResidualTail: causal short convolution + residual add), so a
-// projection followed by a round, a per-channel convolution and an add is one launch instead of four.
+// projection followed by a round, a per-channel convolution and an add is one launch instead of four. The wave stages
+// its output's tail operands before the sweep (as the R1 tails do), so their latency hides under the weight stream:
+// staged after the reduction they cost +1.3 us per launch (gfx1151 trace, 64.0 vs 62.7 us).
 template <weight_decode::Format Format, class Tail>
 __global__ void __launch_bounds__(128) tail_kernel(View w, const float* x, float* out, Tail tail) {
     constexpr unsigned Rows = 1U, T = 1U, Streams = 1U;
     const unsigned first = blockIdx.x * 4U + threadIdx.x / 32U, lane = threadIdx.x % 32U;
     const unsigned nrows = 1U;
     const auto inputs = w.inputs, outputs = w.outputs;
+    // Only the owner of a channel reads or writes its tail state, and the admitted footprint is disjoint from `out`,
+    // so the early read sees the bytes the late one would. A wave past the last output stages a valid channel unused.
+    const auto staged = tail.stage(0U, first < outputs ? first : outputs - 1U);
 #define GEMV_ROWS_WEIGHT_ROW(stream, o) (w.data + std::size_t(o) * w.row_bytes)
 #define GEMV_ROWS_CHUNK weight_decode::Chunk<Format>
 #define GEMV_ROWS_LOAD_CHUNK(row, start) weight_decode::Chunk<Format>(row, start)
@@ -239,7 +244,7 @@ __global__ void __launch_bounds__(128) tail_kernel(View w, const float* x, float
     if (lane == 0 && (o) < outputs && (row) < nrows) {                                                             \
         const float stored_ = weight::scalar_float::bf16_round(sa);                                                 \
         out[(o)] = stored_;                                                                                         \
-        tail.finish(tail.stage(0U, (o)), 0U, (o), stored_);                                                         \
+        tail.finish(staged, 0U, (o), stored_);                                                                      \
     }
 #define GEMV_ROWS_K_UNROLL 2
 #include "gemv_rows_direct.inc"

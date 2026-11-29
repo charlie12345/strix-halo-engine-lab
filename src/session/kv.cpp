@@ -317,6 +317,22 @@ void KvStore::restore(KvHandle handle, const StateSnapshot& snapshot) {
   slot.pending = snapshot.pending;
 }
 
+bool KvStore::restore_prompt_prefix(KvHandle handle, const StateSnapshot& snapshot, std::uint64_t rows) {
+  if (rows == 0 || rows > snapshot.tokens.size() || snapshot.consumed != snapshot.tokens.size())
+    throw std::invalid_argument("prompt prefix restore: rows outside the checkpoint");
+  if (rows == snapshot.tokens.size()) return restore_prompt(handle, snapshot);
+  auto& slot = checked(handle);
+  validate_snapshot(snapshot);
+  if (snapshot.purpose != SnapshotPurpose::prompt_reuse || snapshot.pending || !hooks_.restore_prompt ||
+      slot.consumed || slot.pending) throw std::invalid_argument("prompt restore requires a fresh lane and prompt checkpoint");
+  std::vector<std::uint32_t> tokens(snapshot.tokens.begin(), snapshot.tokens.begin() + static_cast<std::ptrdiff_t>(rows));
+  bool accepted = false;
+  try { accepted = hooks_.restore_prompt(handle, snapshot.ranks); }
+  catch (...) { slot.poisoned = true; throw; }
+  if (!accepted) return false;
+  slot.tokens.swap(tokens); slot.consumed = rows;
+  return true;
+}
 bool KvStore::restore_prompt(KvHandle handle, const StateSnapshot& snapshot) {
   auto& slot = checked(handle);
   validate_snapshot(snapshot);

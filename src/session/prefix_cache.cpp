@@ -205,6 +205,23 @@ std::shared_ptr<const PrefixSnapshot> PrefixCache::lookup_turn(
   return find(prompt, identity, &turn);
 }
 
+std::pair<std::shared_ptr<const PrefixSnapshot>, std::uint64_t> PrefixCache::lookup_turn_prefix(
+    std::span<const std::uint32_t> prompt, const Identity& identity, const TurnMetadata& turn) const {
+  if (!turns_enabled() || !turn.known() || !policy_.enabled || !identity.known() || prompt.empty()) return {};
+  const std::uint64_t cap = policy_.leave_one_token ? prompt.size() - 1U : prompt.size();
+  auto best = owner_->query(scope_, [&](const PrefixCacheCheckpoint& c) -> std::uint64_t {
+    if (!c.snapshot) return 0;
+    const auto& snapshot = *c.snapshot;
+    if (!safe_checkpoint(snapshot) || snapshot.identity != identity || !snapshot.state.sealed() ||
+        snapshot.state.purpose != SnapshotPurpose::prompt_reuse || !snapshot.turn || !same_turn(*snapshot.turn, turn))
+      return 0;
+    return std::min<std::uint64_t>(prefix_length(snapshot.state.tokens, prompt), cap);
+  });
+  if (!best) return {};
+  const auto rows = std::min<std::uint64_t>(prefix_length(best->snapshot->state.tokens, prompt), cap);
+  return {std::shared_ptr<const PrefixSnapshot>(best, best->snapshot.get()), rows};
+}
+
 std::shared_ptr<const PrefixSnapshot> PrefixCache::find(
     std::span<const std::uint32_t> prompt, const Identity& identity, const TurnMetadata* turn) const {
   if (!policy_.enabled || !identity.known()) return {};

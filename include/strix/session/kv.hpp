@@ -158,6 +158,9 @@ public:
   [[nodiscard]] StateSnapshot capture(KvHandle) const;
   [[nodiscard]] StateSnapshot capture_prompt(KvHandle) const;
   bool restore_prompt(KvHandle, const StateSnapshot&);
+  // The leading `rows` tokens of a prompt checkpoint (rows <= its tokens; the hook restores that many rows of each
+  // rank's state, the caller tells it how many). The lane then holds exactly those rows.
+  bool restore_prompt_prefix(KvHandle, const StateSnapshot&, std::uint64_t rows);
   void restore(KvHandle, const StateSnapshot&);
   // Retains exactly [0,prefix), discarding pending even when prefix==consumed.
   // At that boundary no physical rows or committed RNG draws are rewound.

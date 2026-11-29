@@ -150,6 +150,28 @@ std::uint64_t CohortLaneStore::admit(std::uint32_t lane, const CohortRequest& re
     if (request.turn && turn_mode() && request.turn->metadata.known()) {
         hit = cache_.lookup_turn(prompt, retention_.identity, request.turn->metadata);
         turn = static_cast<bool>(hit);
+        if (!hit && backend_.decode_rows_reusable()) {
+            // the follow-up does not extend the whole turn (its template re-rendered the reply): restore the rows it
+            // shares with the turn (positional lane state: a leading part of the captured rows)
+            auto [partial, shared] = cache_.lookup_turn_prefix(prompt, retention_.identity, request.turn->metadata);
+            if (partial && shared != 0U) {
+                restore_rows_ = shared;
+                bool restored = false;
+                try {
+                    restored = store_.restore_prompt_prefix(handle, partial->state, shared);
+                } catch (const std::exception& ex) {
+                    ++stats_.restore_failed;
+                    throw std::runtime_error(std::string("cohort lane restore failed: ") + ex.what());
+                }
+                if (restored) {
+                    ++stats_.hits;
+                    ++stats_.turn_hits;
+                    stats_.restored_rows += shared;
+                    return shared;
+                }
+                ++stats_.restore_declined;
+            }
+        }
     } else if (prompt_mode()) {
         hit = cache_.lookup(prompt, retention_.identity);
     } else {

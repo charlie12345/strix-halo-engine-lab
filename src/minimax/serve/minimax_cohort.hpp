@@ -32,7 +32,7 @@
 //   void sample_outputs(std::size_t rows, std::uint32_t mask, std::span<const serve::PairSamplingRow> choices,
 //                       std::span<std::uint32_t> out);
 // Optional lane state (the shared KV home): std::vector<std::uint8_t> export_state(slot, rows),
-//   void import_state(slot, rows, bytes), std::size_t state_row_bytes() const.
+//   void import_state(slot, rows, captured_rows, bytes), std::size_t state_row_bytes() const.
 // The link side (control_link) needs exchange_bytes(out, in, bytes) and abort(why) of the engine.
 #include "minimax/dspark/minimax_auto.hpp"
 #include "minimax/dspark/minimax_dspark.hpp"
@@ -306,16 +306,19 @@ public:
     }
     [[nodiscard]] bool restore_slot_state(std::uint32_t slot, const strix::session::RankState& state, std::uint64_t rows) {
         check_slot(slot);
-        if constexpr (requires { native_.import_state(0U, std::uint64_t{}, std::span<const std::uint8_t>{}); }) {
+        if constexpr (requires { native_.import_state(0U, std::uint64_t{}, std::uint64_t{}, std::span<const std::uint8_t>{}); }) {
             restored_[slot] = 0U;
             if (options_.reuse_rows == 0U || rows == 0U || (!options_.unaligned && rows % options_.reuse_rows != 0U) ||
                 rows + 1U >= options_.capacity || (wants_[slot] && drafter_enabled()) || !state.owner)
                 return false;
             const auto* bytes = static_cast<const std::vector<std::uint8_t>*>(state.owner.get());
-            if (bytes->size() < rows * native_.state_row_bytes()) return false;
+            const std::size_t row_bytes = native_.state_row_bytes();
+            if (bytes->size() % row_bytes != 0U || bytes->size() / row_bytes < rows) return false;
             resolve_stage();
             if (context_[slot]) retire(1U << slot);
-            native_.import_state(slot, rows, std::span<const std::uint8_t>(bytes->data(), rows * native_.state_row_bytes()));
+            // the captured rows are layer-major (Engine::export_rows: per layer, its rows); a leading part of them
+            // takes each layer's first `rows`
+            native_.import_state(slot, rows, bytes->size() / row_bytes, std::span<const std::uint8_t>(*bytes));
             retained_[slot].clear();
             restored_[slot] = rows;
             frontier_[slot] = rows;

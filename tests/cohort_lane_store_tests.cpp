@@ -107,8 +107,8 @@ public:
         if (decline) return false;
         if (fail) throw std::runtime_error("device copy failed");
         const auto& rows_kept = *static_cast<const Rows*>(state.owner.get());
-        check(rows_kept.size() == rows, "restored rows == the snapshot's rows");
-        ctx_[lane] = rows_kept;
+        check(rows <= rows_kept.size(), "restored rows within the snapshot's rows");
+        ctx_[lane].assign(rows_kept.begin(), rows_kept.begin() + static_cast<std::ptrdiff_t>(rows));
         ++restores;
         return true;
     }
@@ -354,6 +354,17 @@ void test_session_named() {
     const auto b_ids = finished(b, error);
     check(error.empty() && b_ids == solo(second.prompt, 5), "session: continued named turn == solo");
     check(sess.lane_store()->stats().turn_hits == 1, "session: the second turn restored the first");
+    // a follow-up that re-renders the previous reply (it shares the previous prompt, not the reply) restores the
+    // rows it shares with the kept turn, and its ids still equal the solo run
+    GenerationJob third = first;
+    third.prompt.push_back(9);
+    third.prompt.insert(third.prompt.end(), a_ids.begin(), a_ids.end());
+    third.prompt.push_back(4);
+    auto c = queue.submit(third);
+    drain_owner(runtime, queue);
+    const auto c_ids = finished(c, error);
+    check(error.empty() && c_ids == solo(third.prompt, 5), "session: a re-rendered follow-up == solo");
+    check(sess.lane_store()->stats().turn_hits == 2, "session: the re-rendered follow-up restored the shared rows");
     // without a turn hook a named job keeps the runtime's refusal
     LaneBackend plain_be(1);
     GenerationQueue plain_queue;

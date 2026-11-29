@@ -81,10 +81,21 @@ struct CohortNative {
         run.eng.export_rows(slot, 0, rows, bytes.data());
         return bytes;
     }
-    void import_state(std::uint32_t slot, std::uint64_t rows, std::span<const std::uint8_t> bytes) {
-        if (bytes.size() != static_cast<std::size_t>(rows) * mm::Engine::kStateRowBytes)
+    void import_state(std::uint32_t slot, std::uint64_t rows, std::uint64_t captured, std::span<const std::uint8_t> bytes) {
+        if (rows > captured || bytes.size() != static_cast<std::size_t>(captured) * mm::Engine::kStateRowBytes)
             throw std::invalid_argument("MiniMax cohort route: slot state size");
-        run.eng.import_rows(slot, 0, rows, bytes.data());
+        if (rows == captured) {
+            run.eng.import_rows(slot, 0, rows, bytes.data());
+        } else {
+            // per layer: its first `rows` rows of the `captured` (the export layout is layer-major)
+            constexpr std::size_t layer_bytes = strix::minimax::kv::layer_row_bytes;
+            constexpr std::size_t layers = mm::Engine::kStateRowBytes / layer_bytes;
+            std::vector<std::uint8_t> part(static_cast<std::size_t>(rows) * mm::Engine::kStateRowBytes);
+            for (std::size_t l = 0; l < layers; ++l)
+                std::memcpy(part.data() + l * rows * layer_bytes, bytes.data() + l * captured * layer_bytes,
+                            static_cast<std::size_t>(rows) * layer_bytes);
+            run.eng.import_rows(slot, 0, rows, part.data());
+        }
         run.install_resident(slot, rows);  // the next prefill of the slot may restart at `rows`
     }
 };

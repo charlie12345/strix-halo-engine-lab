@@ -57,6 +57,7 @@
 #include "strix/hip_moe_q4k_a8_probe.hpp"
 #include "strix/moe/route_policy.hpp"
 #include "strix/moe_a8_down_contract.hpp"
+#include "strix/weight/bf16_storage.hpp"
 
 #include <hip/hip_runtime.h>
 
@@ -536,10 +537,14 @@ struct Forward::Impl {
         const auto t0 = std::chrono::steady_clock::now();
         for (const auto l : c.engram_layers)
             if (l >= first && l < last) engram_w1[l] = alloc<float>(5U * std::size_t{c.hidden});
+        const bool compact_router = strix::envcfg::flag("STRIX_HY4_ROUTER_BF16", false, strix::EnvFlagMatch::exact);
+        std::size_t compacted = 0, declined = 0;
+        std::uint64_t saved_bytes = 0;
         std::vector<std::unique_ptr<strix::core::HipRangeWeightLoader>> loaders;
         for (const auto& part : parts) {
             const auto info = gguf::read_file(part);
             auto loader = std::make_unique<strix::core::HipRangeWeightLoader>(part.string());
+            std::optional<strix::core::FileWeightSource> router_source;
             for (const auto& ti : info.tensors) {
                 if (ti.name == "per_layer_token_embd.weight") {  // the Engram table stays in host pages: read by row
                     engram_reader = std::make_unique<strix::engram::RowReader>(
@@ -548,6 +553,34 @@ struct Forward::Impl {
                     continue;
                 }
                 if (!wanted(ti.name)) continue;
+                if (compact_router && !loader->options().hash && ti.ggml_type == 0U &&
+                    ti.name.ends_with(".ffn_gate_inp.weight") && ti.dimensions.size() == 2U &&
+                    ti.dimensions[0] == c.hidden && ti.dimensions[1] == c.experts &&
+                    ti.byte_size / 4U == std::uint64_t{c.hidden} * c.experts && ti.byte_size % 4U == 0U) {
+                    if (!router_source) router_source.emplace(part.string(), false);
+                    std::vector<std::uint8_t> source(static_cast<std::size_t>(ti.byte_size));
+                    std::uint64_t done = 0;
+                    while (done < ti.byte_size) {
+                        const auto n = router_source->read(ti.absolute_offset + done, ti.byte_size - done, source.data() + done);
+                        if (n == 0U) throw std::runtime_error("hy4 hip forward: short read of " + ti.name);
+                        done += n;
+                    }
+                    const auto bytes = std::as_bytes(std::span(source));
+                    if (strix::weight::bf16_storage_exact(bytes)) {
+                        std::vector<std::uint16_t> image(source.size() / 4U);
+                        strix::weight::copy_bf16_storage(bytes, image);
+                        const auto storage_bytes = std::as_bytes(std::span(image)).size();
+                        auto* device = alloc<std::uint8_t>(storage_bytes);
+                        check(hipMemcpy(device, image.data(), storage_bytes, hipMemcpyHostToDevice), "compact router upload");
+                        w[ti.name] = Tensor{device, 30U, ti.dimensions, storage_bytes};
+                        report.bytes += ti.byte_size;
+                        ++report.tensors;
+                        ++compacted;
+                        saved_bytes += ti.byte_size - storage_bytes;
+                        continue;
+                    }
+                    ++declined;
+                }
                 std::uint8_t* dst = nullptr;
                 const auto dot = ti.name.find(".engram_");
                 if (dot != std::string::npos && (ti.name.ends_with("engram_hc_scale.weight") || ti.name.ends_with("engram_pre_gamma.weight"))) {
@@ -569,6 +602,10 @@ struct Forward::Impl {
             report.queue_line += strix::core::weight_load_line(l->stats(), l->peak_pinned_bytes(), l->options()) + "\n";
         }
         report.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        if (compact_router) {
+            report.queue_line += "router bf16 compacted=" + std::to_string(compacted) + " declined=" + std::to_string(declined) +
+                                 " saved_device_bytes=" + std::to_string(saved_bytes) + "\n";
+        }
         bool engram_here = false;
         for (const auto l : c.engram_layers) engram_here = engram_here || (l >= first && l < last);
         if (engram_here && !engram_reader) throw std::runtime_error("hy4 hip forward: the pack has no Engram table");

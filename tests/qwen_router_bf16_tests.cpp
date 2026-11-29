@@ -15,7 +15,11 @@ int main() try {
     for (const auto bits : {0U, 0x80000000U, 0x3f800000U, 0xbf800000U, 0x00010000U,
              0x7f800000U, 0xff800000U, 0x7fc10000U, 0xffc30000U, 0x7f810000U}) {
         const std::array values{bits};
-        require(router_bf16_exact(std::as_bytes(std::span(values))), "representable coefficient rejected");
+        const auto source = std::as_bytes(std::span(values));
+        require(router_bf16_exact(source), "representable coefficient rejected");
+        std::array<std::uint16_t, 1> image{};
+        weight::copy_bf16_storage(source, image);
+        require((std::uint32_t{image.front()} << 16U) == bits, "compact coefficient did not widen bitwise");
     }
     for (const auto bits : {1U, 0x80000001U, 0x3f800001U, 0x7f800001U, 0x7fc10001U, 0xffc30001U}) {
         // A single bad coefficient anywhere must decline the whole tensor.
@@ -26,6 +30,13 @@ int main() try {
     }
     const std::array<std::byte, 3> truncated{};
     require(!router_bf16_exact(truncated), "partial F32 accepted");
+    const std::array image_source{0x80000000U, 0x3f800000U, 0x7fc10000U, 0x00010000U};
+    std::array<std::uint16_t, image_source.size()> image{};
+    const auto image_bytes = std::as_bytes(std::span(image_source));
+    weight::copy_bf16_storage(image_bytes.first(4U), std::span(image).first(1U));
+    weight::copy_bf16_storage(image_bytes.subspan(4U), std::span(image).subspan(1U));
+    for (std::size_t i = 0; i < image.size(); ++i)
+        require((std::uint32_t{image[i]} << 16U) == image_source[i], "chunked compact image failed");
     ModelManifest manifest;
     for (unsigned layer = 0; layer < 48U; ++layer) {
         ManifestTensor t;

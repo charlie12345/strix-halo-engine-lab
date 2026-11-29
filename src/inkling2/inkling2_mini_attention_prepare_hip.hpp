@@ -95,9 +95,11 @@ struct MiniPreparedHipBackend : attn_core::PreparedGqaRowsDevice<MiniPreparedGqa
         return core::for_each_bf16_projection_group<core::fma_rows::kGroupMax>(views, success, launch);
     }
 
+    // Default on: EXACT plain decode ids equal in 3/3 ABAB pairs and +0.7 % (32.27 -> 32.50 tok/s, 1,093 -> 1,037
+    // dispatches per token; gfx1151 one node). STRIX_INK_HIP_GROUP_QKV=0 keeps the separate launches.
     static bool grouped_linear_enabled() {
         static const bool enabled = strix::envcfg::flag(
-            "STRIX_INK_HIP_GROUP_QKV", false, strix::EnvFlagMatch::exact);
+            "STRIX_INK_HIP_GROUP_QKV", true, strix::EnvFlagMatch::exact);
         return enabled;
     }
     std::optional<Status> try_grouped_linear(

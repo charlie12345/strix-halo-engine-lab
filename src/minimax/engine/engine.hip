@@ -784,7 +784,7 @@ struct Engine::Impl {
     // member (198 rows: ~6 rows per local expert) reads every local expert's weights (~77 GiB per rank) per call, so a
     // unit of 4 reads them once instead of four times (the long-prompt automatic MoE width, half the chunks of >= 8, is 1
     // for a unit of 4). The workspace is sized at start-up for pf_slots_rows rows per member of the group width
-    // (STRIX_MM_PF_SLOTS_ROWS, default 512: a unit of 4 x 512 rows, ~1.5 GiB; 0 = one MoE call per member); a unit with
+    // (STRIX_MM_PF_SLOTS_ROWS, default 512: a unit of 4 x 512 rows, 2.10 GiB measured; 0 = one MoE call per member); a unit with
     // more summed rows calls per member (same bits either way).
     std::uint32_t pf_slots_rows = 512;
     void* pf_sws = nullptr;

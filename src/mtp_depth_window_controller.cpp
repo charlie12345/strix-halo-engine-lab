@@ -13,6 +13,7 @@ std::size_t bin(float p) {return std::min<std::size_t>(9U,static_cast<std::size_
 const char* domain_suffix() {
     const std::string_view d=mtp_depth_domain();
     if(d=="code")return "CODE";
+    if(d=="math")return "MATH";
     if(d=="prose")return "PROSE";
     if(d=="copy")return "COPY";
     return "GENERAL";
@@ -195,7 +196,8 @@ bool mtp_depth_controller_enabled() noexcept {
 const char* mtp_depth_domain() {
     const char* v=std::getenv("STRIX_MTP_DOMAIN");if(!v || !*v)return "general";
     const std::string_view d=v;
-    require(d=="general" || d=="code" || d=="prose" || d=="copy","MTP domain must be general, code, prose or copy");
+    require(d=="general" || d=="code" || d=="math" || d=="prose" || d=="copy",
+            "MTP domain must be general, code, math, prose or copy");
     return v;
 }
 float mtp_depth_domain_min_probability(float fallback) {

@@ -123,6 +123,21 @@ int main() {
             expect(rejected,"incomplete depth prior is rejected");
         }
     }
+    {
+        Env controller("STRIX_MTP_CONTROLLER", "depth"), domain("STRIX_MTP_DOMAIN", "math"),
+            code("STRIX_MTP_DEPTH_PRIOR_CODE", ".1,.1,.1,.1,.1,.1,.1"),
+            code_min("STRIX_MTP_MINP_CODE", ".9"), no_math("STRIX_MTP_DEPTH_PRIOR_MATH", nullptr),
+            no_math_min("STRIX_MTP_MINP_MATH", nullptr);
+        expect(strix::mtp_depth_domain_prior() == C::Prior{.5,.5,.5,.5,.5,.5,.5},
+               "math without calibration keeps the neutral prior");
+        expect(strix::mtp_depth_domain_min_probability(.7F) == .7F, "math inherits the caller threshold");
+        Env prior("STRIX_MTP_DEPTH_PRIOR_MATH", ".95,.9,.85,.8,.75,.7,.65"),
+            minp("STRIX_MTP_MINP_MATH", ".8");
+        expect(strix::mtp_depth_domain_prior()[4] == .75, "math uses its own fifth-position prior");
+        expect(strix::mtp_depth_domain_min_probability(.7F) == .8F, "math uses its own threshold");
+        expect(strix::mtp_depth_state_line(.7F).find("domain=math") != std::string::npos,
+               "math is named in the controller receipt");
+    }
     if(failures)return 1;
     std::cout<<"depth controller prototype PASS\n";
 }

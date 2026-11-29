@@ -1,7 +1,9 @@
 // Host invariants of the shared block-diffusion drafter (strix::spec::dflash).
 #include "strix/spec/dflash_drafter.hpp"
 #include "strix/token_sampling.hpp"
+#include "../src/spec/dflash_rows.hpp"
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -25,6 +27,47 @@ void check(bool ok, const char* what) {
         std::fprintf(stderr, "FAIL %s\n", what);
         ++failures;
     }
+}
+
+void resident_selector_path() {
+    using namespace strix;
+    constexpr unsigned k = 2U;
+    const std::array<std::uint32_t, 4> candidates{7U, 1U, 6U, 3U};
+    const std::array<float, 8> edges{0.0F, 0.0F, 0.0F, 0.0F, 2.0F, -1.0F, -3.0F, 2.0F};
+    TokenSampler sampler(TokenSamplingPolicy{.temperature = 0.6F, .seed = 19U}, {});
+    exec::ResidentDraftVerifyInput input{.lease = {1U, 3U, 0U},
+        .rng_key = speculation_rng_detail::identity_key(sampler.rng_identity()),
+        .frontier = 64U, .anchor = 3U, .context = 80U, .remaining = 3U};
+    std::array<std::uint32_t, 2> picks{};
+    std::array<std::uint32_t, 4> sorted{};
+    std::array<double, 4> probabilities{};
+    ResidentTokenDraftBatch batch{};
+    unsigned failure = 0U;
+    row_ops::SamplePath path{edges.data(), candidates.data(), 2U, k, 8U, 0.6, false, false,
+        &input, picks.data(), sorted.data(), probabilities.data(), &batch, &failure};
+    path(0U);
+    const auto predecessor = sampler.draft_uniform(65U) < 0.5 ? 0U : 1U;
+    check(failure == 0U && batch.count == 2U && picks.front() == candidates[predecessor],
+          "resident selector uses the request's absolute position draw and selector order");
+    const auto offset = (2U + predecessor) * k;
+    Draft reference;
+    reference.tokens = {picks[1]};
+    reference.candidates.assign(candidates.begin() + 2, candidates.end());
+    reference.scores.assign(edges.begin() + offset, edges.begin() + offset + k);
+    const auto expected = proposal(reference, 0U, k, 0.6);
+    check(sorted[2] == expected.tokens[1] && sorted[3] == expected.tokens[0] &&
+          std::abs(probabilities[2] - expected.probabilities[1]) < 1e-14 &&
+          std::abs(probabilities[3] - expected.probabilities[0]) < 1e-14,
+          "resident q is the complete oracle softmax of the predecessor actually sampled");
+    path.coupled = true;
+    path.argmax = true;
+    path(0U);
+    check(picks[0] == 7U && probabilities[0] == 0.0 && probabilities[1] == 1.0,
+          "coupled argmax follows the first selector column on ties and has delta q");
+    const std::array<std::uint32_t, 4> duplicate{7U, 7U, 6U, 3U};
+    path.candidates = duplicate.data();
+    path(0U);
+    check(failure != 0U && batch.count == 0U, "duplicate proposal support cannot be published");
 }
 
 // The published DFlash 2 drafter config of Inkling 2 Mini (trimmed to the read keys).
@@ -142,6 +185,7 @@ bool same(const Draft& a, const Draft& b) { return a.tokens == b.tokens && a.q =
 }  // namespace
 
 int main() {
+    resident_selector_path();
     {  // the published file's geometry and inventory
         const auto c = Config::from_json_text(kInklingConfig);
         check(c.hidden == 2304 && c.heads == 32 && c.kv_heads == 8 && c.head_dim == 128 && c.intermediate == 6912 && c.layers == 5,

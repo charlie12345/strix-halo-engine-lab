@@ -1,4 +1,5 @@
 #pragma once
+#include "strix/exec/descriptor.hpp"
 #include "strix/execution_memory.hpp"
 #include "strix/token_sampling.hpp"
 
@@ -41,6 +42,56 @@ struct DeviceSampleGroup {
 };
 // Rows of all groups of one decide call (one results slot per row).
 inline constexpr std::uint32_t device_sample_max_rows = 64;
+
+// Small resident proposal rows borrow the same view as TokenDraft. The
+// producer owns the arrays through publication or rollback of this pass.
+inline constexpr std::uint32_t resident_draft_max_support = 16;
+struct ResidentTokenDraft {
+    std::uint64_t position = 0;
+    std::uint32_t token = 0;
+    TokenDraftDevice distribution;
+};
+
+struct ResidentTokenDraftBatch {
+    exec::ResidentDraftVerifyLease lease;
+    ResidentTokenDraft rows[exec::kResidentDraftVerifyRows - 1U]{};
+    std::uint32_t count = 0;
+};
+
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#define STRIX_RESIDENT_SAMPLE_HD __host__ __device__
+#else
+#define STRIX_RESIDENT_SAMPLE_HD
+#endif
+
+[[nodiscard]] STRIX_RESIDENT_SAMPLE_HD constexpr bool valid_resident_token_draft(
+    const ResidentTokenDraft& draft, std::uint64_t position, std::uint32_t vocabulary) noexcept {
+    const auto& q = draft.distribution;
+    if (draft.position != position || draft.token >= vocabulary || !q.tokens || !q.probabilities ||
+        q.count == 0U || q.count > resident_draft_max_support) return false;
+    double sum = 0.0;
+    double picked = 0.0;
+    for (std::uint32_t i = 0; i < q.count; ++i) {
+        const auto token = q.tokens[i];
+        const double probability = q.probabilities[i];
+        if (token >= vocabulary || (i != 0U && token <= q.tokens[i - 1U]) ||
+            !(probability >= 0.0 && probability <= 1.0)) return false;
+        if (token == draft.token) picked = probability;
+        sum += probability;
+    }
+    return picked > 0.0 && sum >= 1.0 - 1e-12 && sum <= 1.0 + 1e-12;
+}
+
+[[nodiscard]] STRIX_RESIDENT_SAMPLE_HD constexpr TokenSampler::Uniforms resident_token_uniforms(
+    std::uint64_t key, std::uint64_t position, bool reject) noexcept {
+    using enum SpeculationRandomDrawClass;
+    using speculation_rng_detail::uniform;
+    return {uniform(key, position, serial_target),
+            reject ? uniform(key, position, draft_acceptance) : 0.0,
+            reject ? uniform(key, position, residual_fallback) : 0.0};
+}
+
+#undef STRIX_RESIDENT_SAMPLE_HD
 
 // True when two policies apply the same transform (temperature, top-k, top-p, min-p); the seed only keys uniforms.
 [[nodiscard]] inline bool same_token_transform(const TokenSamplingPolicy& a, const TokenSamplingPolicy& b) noexcept {

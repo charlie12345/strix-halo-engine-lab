@@ -31,6 +31,7 @@
 #include "core/hip_weight_uploader.hpp"
 #include "ops/norm/rms_bf16_rows.hpp"
 #else
+#include "cuda/core/lowprec/row_weight.cuh"
 #include "cuda/core/weight_uploader.hpp"
 #include "strix/cuda_core/attention.hpp"
 #include "strix/cuda_core/norms.hpp"
@@ -46,6 +47,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace strix::spec::dflash {
@@ -77,11 +79,25 @@ inline void rms(const float* input, const std::uint16_t* gain, float* output, un
     check(status, "normalize DFlash rows");
 }
 
+struct RotateAtPosition {
+    ops::rope::SplitHalfBf16 rotary;
+    const std::uint32_t* position;
+    __device__ void operator()(std::size_t i) const {
+        auto body = rotary;
+        body.first_position = *position;
+        body(i);
+    }
+};
+
 inline void norm_rotary(float* rows_data, const std::uint16_t* gain, unsigned rows, unsigned heads, unsigned first,
-                        float eps, float theta, gpu::Stream stream) {
+                        float eps, float theta, gpu::Stream stream, const std::uint32_t* device_first = nullptr) {
     rms(rows_data, gain, rows_data, rows * heads, kHeadDim, eps, stream);
-    transform(std::size_t{rows} * heads * (kHeadDim / 2U), ops::rope::SplitHalfBf16{rows_data, kHeadDim, heads, first, theta},
-              stream, "rotate DFlash heads");
+    const auto elements = std::size_t{rows} * heads * (kHeadDim / 2U);
+    const ops::rope::SplitHalfBf16 rotary{rows_data, kHeadDim, heads, first, theta};
+    if (device_first)
+        transform(elements, RotateAtPosition{rotary, device_first}, stream, "rotate resident DFlash heads");
+    else
+        transform(elements, rotary, stream, "rotate DFlash heads");
 }
 
 // One layer's context K/V ring (BF16 prepared rows, slot = position % slots).
@@ -121,9 +137,10 @@ struct HipAttentionPolicy
 // Block rows [anchor, anchor + rows) attend every block row and the `window` context keys preceding the anchor.
 inline void attend(unsigned heads, unsigned kv_heads, unsigned window, unsigned anchor, unsigned rows, const KvRing& ring,
                    const float* q, const float* k, const float* v, float* output, const std::uint16_t* zeros,
-                   unsigned* failure, gpu::Stream stream) {
+                   unsigned* failure, gpu::Stream stream, const std::uint32_t* device_anchor = nullptr) {
 #if defined(__HIPCC__)
     (void)heads;
+    if (device_anchor) throw std::invalid_argument("resident DFlash block attention is unbound");
     const attn_core::PreparedGqaAttentionRows block{q, k, v, nullptr, nullptr, output, anchor, rows};
     const attn_core::dense::PreparedBf16Cache view{ring.keys.data(), ring.values.data(), zeros, ring.slots, true};
     check(attn_core::dense::append_prepared_bf16<HipAttentionPolicy, true>(kv_heads, window, 0U, block, view, failure,
@@ -135,9 +152,20 @@ inline void attend(unsigned heads, unsigned kv_heads, unsigned window, unsigned 
     const cuda_core::PreparedBf16Flash policy{nullptr, nullptr, 0U, window, true, true};
     check(cuda_core::append_attention_prepared_bf16(dims, policy, q, k, v,
         reinterpret_cast<__nv_bfloat16*>(ring.keys.data()), reinterpret_cast<__nv_bfloat16*>(ring.values.data()),
-        anchor, rows, output, stream, cuda_core::FlashPipe::pad2, failure), "attend DFlash block");
+        anchor, rows, output, stream, cuda_core::FlashPipe::pad2, failure, device_anchor), "attend DFlash block");
 #endif
 }
+
+template <class Row>
+struct AtResidentAnchor {
+    Row row;
+    const exec::ResidentDraftVerifyInput* input;
+    __device__ void operator()(std::size_t i) const {
+        auto body = row;
+        body.anchor = input->anchor;
+        body(i);
+    }
+};
 
 }  // namespace device_ops
 
@@ -188,6 +216,18 @@ class Resident final : public ChainDrafter {
     static constexpr unsigned kChunk = 256U;
 
 public:
+    struct ProposalStorage {
+        std::span<std::uint32_t> tokens;
+        std::span<double> probabilities;
+        ResidentTokenDraftBatch* batch = nullptr;
+    };
+
+    struct ResidentProposals {
+        const std::uint32_t* ids;
+        const unsigned* failure;
+        const ResidentTokenDraftBatch* batch;
+    };
+
     Resident(Target target, const std::filesystem::path& dir)
         : target_(std::move(target)), stream_(target_.stream()), weights_(dir, stream_), c_(weights_.config()),
           qw_(c_.heads * c_.head_dim), kvw_(c_.kv_heads * c_.head_dim), dw_(2U * c_.conv_taps * c_.conv_groups()),
@@ -218,7 +258,147 @@ public:
 
     [[nodiscard]] const Config& config() const noexcept { return c_; }
     [[nodiscard]] unsigned max_drafts() const noexcept { return c_.block - 1U; }
+    [[nodiscard]] unsigned projected_tap_frontier() const noexcept { return projected_; }
 
+#if !defined(__HIPCC__)
+    struct RowWeightOffer {
+        std::string_view tensor;
+        lowprec::Candidate<lowprec::GemmQContract> exact;
+        lowprec::Candidate<lowprec::GemmQContract> candidate;
+        lowprec::OperandView pack;
+        std::span<std::uint16_t> activations;
+        std::span<float> partials;
+        lowprec::RowWeightPlan plan;
+        std::uint64_t image_generation = 0;
+        bool fixed_storage = false;
+    };
+
+    // The caller pins the packed image, identity strings and both workspaces
+    // for the drafter's lifetime. Resolve before capture or tap projection.
+    [[nodiscard]] std::string_view bind_row_weight(const RowWeightOffer& offer, lowprec::DeviceCaps caps,
+                                                  lowprec::Tier tier) {
+        namespace body = cuda::core::lowprec;
+        const auto& shape = offer.plan;
+        const auto& contract = offer.candidate.contract;
+        if (projection_binding_frozen_ || failed_ || !shape || shape.k == 0U ||
+            shape != lowprec::row_weight_plan(shape.m, shape.n, shape.k, shape.splits) || offer.image_generation == 0U ||
+            (offer.tensor != "fc.weight" && !offer.tensor.starts_with("layers.")) ||
+            (!offer.tensor.ends_with("_proj.weight") && offer.tensor != "fc.weight") ||
+            contract.a != lowprec::Operand{lowprec::Format::bf16} || contract.b != lowprec::int8_row_weight ||
+            contract.output != lowprec::Format::fp32 || lowprec::row_weight_matrix(contract) == lowprec::MatrixClass::none ||
+            shape.m > offer.activations.size() / shape.k)
+            throw std::invalid_argument("invalid resident DFlash row-weight offer");
+        const auto* source = weights_.get(std::string(offer.tensor));
+        if (std::ranges::any_of(row_weights_, [&](const auto& bound) {
+            return source == bound.source && shape.m == bound.launch.plan.m;
+        })) throw std::invalid_argument("duplicate resident DFlash row-weight offer");
+
+        auto candidate = offer.candidate;
+        body::RowWeightLaunch launch{};
+        candidate.matrix = lowprec::row_weight_matrix(contract);
+        candidate.native_body = candidate.native_body &&
+            body::prepare_row_weight(contract, shape, false, launch) == cudaSuccess;
+        const auto resolved = offer.fixed_storage ? lowprec::resolve_required(caps, tier, offer.exact, candidate) :
+            lowprec::resolve(caps, tier, offer.exact, std::span{&candidate, 1U});
+        if (!resolved || resolved.identity() == offer.exact.identity) return resolved.identity();
+        if (!offer.pack.data || !offer.pack.scales ||
+            (resolved.body == lowprec::Body::native && offer.partials.size_bytes() < shape.scratch_bytes))
+            throw std::invalid_argument("resident DFlash row-weight storage is incomplete");
+        // Fixed-storage fallback uses the same geometry for the dequant body.
+        if (!launch.plan) launch.plan = shape;
+        row_weights_.push_back({source, resolved, offer.pack, offer.activations, offer.partials, launch,
+                                offer.image_generation});
+        return resolved.identity();
+    }
+
+    // Include this along with the target identity and the arena epoch in the
+    // captured program key. No alternate image has the reference identity.
+    [[nodiscard]] std::uint64_t row_weight_graph_identity() const noexcept {
+        if (row_weights_.empty()) return 0U;
+        auto identity = speculation_rng_detail::offset;
+        for (const auto& bound : row_weights_) {
+            const auto& shape = bound.launch.plan;
+            speculation_rng_detail::hash_word(identity, reinterpret_cast<std::uintptr_t>(bound.source));
+            speculation_rng_detail::hash_word(identity, bound.image_generation);
+            speculation_rng_detail::hash_word(identity, shape.m);
+            speculation_rng_detail::hash_word(identity, shape.n);
+            speculation_rng_detail::hash_word(identity, shape.k);
+            speculation_rng_detail::hash_word(identity, shape.splits);
+            for (const auto byte : bound.resolution.identity())
+                speculation_rng_detail::hash_word(identity, static_cast<std::uint8_t>(byte));
+        }
+        return identity == 0U ? 1U : identity;
+    }
+#endif
+
+    // This submission uses the same forward as the greedy host adapter. The
+    // lease owner supplies the device copy of input, and owns storage until
+    // the target has published or rolled back. Position-valued attention
+    // launches are still keyed to this input's host frontier.
+    [[nodiscard]] ResidentProposals enqueue_resident(const exec::ResidentDraftVerifyInput& input,
+        const exec::ResidentDraftVerifyInput* device_input, unsigned count, const TokenSampler* sampler = nullptr,
+        ProposalStorage storage = {}) {
+        if (!device_input || (sampler && input.rng_key != speculation_rng_detail::identity_key(sampler->rng_identity())))
+            throw std::invalid_argument("invalid resident DFlash request identity");
+        validate_proposal_storage(count, sampler, storage);
+        prepare_resident_context(input, count);
+        forward_block(input.anchor, input.frontier, count);
+        return select_resident_path(device_input, count, sampler, storage);
+    }
+
+    // Eager refresh enqueues only the committed tap delta. Keep the same
+    // stream through replay so the draft block sees those projected rows.
+    void prepare_resident_context(const exec::ResidentDraftVerifyInput& input, unsigned count) {
+        if (failed_ || count == 0U || count > max_drafts() || count >= exec::kResidentDraftVerifyRows ||
+            count >= exec::resident_draft_verify_room(input) || input.anchor >= c_.vocab ||
+            c_.block > input.context - input.frontier || input.tap_frontier != projected_)
+            throw std::invalid_argument("invalid resident DFlash proposal window");
+        prepare_context(input.frontier);
+    }
+
+#if !defined(__HIPCC__)
+    // The slot owner prepares context before each replay and guarantees that
+    // its device input is the validated request. Enable only on a backend with
+    // the device-position block store and flash bound as one append.
+    [[nodiscard]] ResidentProposals enqueue_captured_proposal(const exec::ResidentDraftVerifyInput* device_input,
+        unsigned count, bool has_resident_block_append, const TokenSampler* sampler = nullptr,
+        ProposalStorage storage = {}) {
+        if (!device_input || !has_resident_block_append)
+            throw std::invalid_argument("resident DFlash block append is unbound");
+        validate_proposal_storage(count, sampler, storage);
+        forward_block(0U, 0U, count, device_input);
+        return select_resident_path(device_input, count, sampler, storage);
+    }
+#endif
+
+private:
+    void validate_proposal_storage(unsigned count, const TokenSampler* sampler, const ProposalStorage& storage) const {
+        if (count == 0U || count > max_drafts() || count >= exec::kResidentDraftVerifyRows ||
+            (!sampler && storage.batch))
+            throw std::invalid_argument("invalid resident DFlash proposal storage");
+        if (!sampler) return;
+        const auto entries = std::size_t{count} * top_k_;
+        if (!storage.batch || storage.tokens.size() < entries || storage.probabilities.size() < entries ||
+            sampler->policy().temperature <= 0.0F ||
+            sampler->options().force_reject_row != TokenSamplerOptions::forced_rejection_off)
+            throw std::invalid_argument("invalid resident DFlash sampling binding");
+    }
+
+    [[nodiscard]] ResidentProposals select_resident_path(const exec::ResidentDraftVerifyInput* device_input,
+        unsigned count, const TokenSampler* sampler, ProposalStorage storage) {
+        if (sampler) {
+            device_ops::transform(1U, device_ops::SamplePath{edges_.data(), cand_.data(), count, top_k_, vocab_out_,
+                sampler->policy().temperature, sampler->coupled(),
+                sampler->coupled() && sampler->policy().temperature < sampler->options().argmax_draft_below,
+                device_input, picks_.data(), storage.tokens.data(), storage.probabilities.data(), storage.batch,
+                failure_.data()}, stream_, "sample DFlash selector path");
+        } else {
+            enqueue_greedy_path(count);
+        }
+        return {picks_.data(), failure_.data(), storage.batch};
+    }
+
+public:
     void start(std::uint32_t anchor, std::uint32_t position) {
         if (target_.committed_taps().size() != std::size_t{position} * c_.tap_width())
             throw std::logic_error("invalid resident DFlash start frontier");
@@ -253,8 +433,54 @@ private:
     };
 
     void dense(const float* input, unsigned width, unsigned rows, std::span<const Projection> projections) {
+#if !defined(__HIPCC__)
+        if (!row_weights_.empty()) {
+            while (!projections.empty()) {
+                const auto first = std::ranges::find_if(projections, [&](const Projection& projection) {
+                    return find_row_weight(projection, rows, width) != row_weights_.end();
+                });
+                const auto count = static_cast<std::size_t>(first - projections.begin());
+                if (count != 0U) target_.dense(input, width, rows, projections.first(count));
+                projections = projections.subspan(count);
+                if (projections.empty()) return;
+                const auto& projection = projections.front();
+                const auto& bound = *find_row_weight(projection, rows, width);
+                device_ops::transform(std::size_t{rows} * width, core::row_transforms::StoreBf16Slice{
+                    input, bound.activations.data(), width, width}, stream_, "form DFlash BF16 operand");
+                const lowprec::GemmQArgs args{{.data = bound.activations.data()}, bound.pack,
+                    {.data = projection.output}, rows, projection.outputs, width};
+                device_ops::check(cuda::core::lowprec::gemm_q_enqueue(bound.resolution, args, stream_, bound.launch,
+                    bound.partials), "run DFlash row-weight projection");
+                if (projection.round_bf16)
+                    device_ops::transform(std::size_t{rows} * projection.outputs,
+                        core::row_transforms::Bf16Round{projection.output}, stream_, "round DFlash projection");
+                projections = projections.subspan(1U);
+            }
+            return;
+        }
+#endif
         target_.dense(input, width, rows, projections);
     }
+
+#if !defined(__HIPCC__)
+    struct BoundRowWeight {
+        const std::uint16_t* source;
+        lowprec::Resolution<lowprec::GemmQContract> resolution;
+        lowprec::OperandView pack;
+        std::span<std::uint16_t> activations;
+        std::span<float> partials;
+        cuda::core::lowprec::RowWeightLaunch launch;
+        std::uint64_t image_generation;
+    };
+
+    [[nodiscard]] auto find_row_weight(const Projection& projection, unsigned rows, unsigned width) const {
+        return std::ranges::find_if(row_weights_, [&](const BoundRowWeight& bound) {
+            const auto& shape = bound.launch.plan;
+            return bound.source == projection.weights && shape.m == rows && shape.n == projection.outputs &&
+                   shape.k == width;
+        });
+    }
+#endif
 
     // Context rows [projected_, end): c = hidden_norm(fc taps); per layer K = rope(k_norm(W_k c)), V = W_v c. Only the
     // last `window` positions are read by the next block.
@@ -298,7 +524,7 @@ private:
         device_ops::gpu::copy(rows, t_.data(), t_.span().size_bytes(), device_ops::gpu::device_to_device, stream_);
     }
 
-    void run_layer(unsigned l, unsigned anchor) {
+    void run_layer(unsigned l, unsigned anchor, const std::uint32_t* device_anchor) {
         const auto R = c_.block;
         device_ops::rms(x_.data(), weights_.layer(l, "input_layernorm.weight"), n_.data(), R, c_.hidden, c_.eps, stream_);
         if (c_.conv_taps) conv(l, "attention_conv.", 0U, n_.data());
@@ -307,13 +533,13 @@ private:
                              Projection{weights_.layer(l, "self_attn.v_proj.weight"), kvw_, v_.data(), true}};
         dense(n_.data(), c_.hidden, R, qkv);
         device_ops::norm_rotary(q_.data(), weights_.layer(l, "self_attn.q_norm.weight"), R, c_.heads, anchor, c_.eps,
-                                c_.rope_theta, stream_);
+                                c_.rope_theta, stream_, device_anchor);
         device_ops::norm_rotary(k_.data(), weights_.layer(l, "self_attn.k_norm.weight"), R, c_.kv_heads, anchor, c_.eps,
-                                c_.rope_theta, stream_);
+                                c_.rope_theta, stream_, device_anchor);
         // Window: the reference row r sees context keys > anchor + r - window; the shared bidirectional mask gives every
         // row the same preceding keys, so `window - 1` matches row 0 exactly and row r sees r older keys (r < block).
         device_ops::attend(c_.heads, c_.kv_heads, c_.window - 1U, anchor, R, *rings_[l], q_.data(), k_.data(), v_.data(),
-                           att_.data(), zero_.data(), failure_.data(), stream_);
+                           att_.data(), zero_.data(), failure_.data(), stream_, device_anchor);
         device_ops::transform(att_.span().size(), core::row_transforms::Bf16Round{att_.data()}, stream_, "round DFlash attention");
         const std::array o{Projection{weights_.layer(l, "self_attn.o_proj.weight"), c_.hidden, branch_.data(), true}};
         dense(att_.data(), qw_, R, o);
@@ -346,21 +572,29 @@ private:
                   "DFlash top-k merge");
     }
 
-    void forward(const BlockRequest& request, std::vector<std::uint32_t>& proposals, std::vector<float>& confidence) {
+    void prepare_context(std::uint64_t position) {
         const auto taps = target_.committed_taps();
-        if (request.anchor_pos == 0U || request.anchor_pos != taps.size() / c_.tap_width() || request.ids.size() != c_.block ||
-            request.prefix != 0U || request.k == 0U || request.k > max_drafts() || request.ids.front() >= c_.vocab)
-            throw std::invalid_argument("invalid resident DFlash block");
-        const auto anchor = static_cast<unsigned>(request.anchor_pos);
-        const auto k = request.k;
+        if (position == 0U || position > UINT32_MAX || position != taps.size() / c_.tap_width())
+            throw std::invalid_argument("invalid resident DFlash tap frontier");
+#if !defined(__HIPCC__)
+        projection_binding_frozen_ = true;
+#endif
         device_ops::gpu::clear(failure_.data(), sizeof(unsigned), stream_);
         refresh(taps);
+    }
+
+    void forward_block(std::uint32_t token, std::uint32_t anchor, unsigned k,
+                       const exec::ResidentDraftVerifyInput* device_input = nullptr) {
         const auto R = c_.block;
-        device_ops::transform(std::size_t{R} * c_.hidden, device_ops::EmbedBlock{target_.embed_table(), request.ids.front(),
-            c_.mask_token, c_.hidden, x_.data()}, stream_, "DFlash block embedding");
+        const auto elements = std::size_t{R} * c_.hidden;
+        const device_ops::EmbedBlock embedding{target_.embed_table(), token, c_.mask_token, c_.hidden, x_.data()};
+        if (device_input)
+            device_ops::transform(elements, device_ops::AtResidentAnchor{embedding, device_input}, stream_, "DFlash block embedding");
+        else
+            device_ops::transform(elements, embedding, stream_, "DFlash block embedding");
         if (const auto* gain = target_.embed_norm())
             device_ops::rms(x_.data(), gain, x_.data(), R, c_.hidden, target_.embed_eps(), stream_);
-        for (unsigned l = 0; l < c_.layers; ++l) run_layer(l, anchor);
+        for (unsigned l = 0; l < c_.layers; ++l) run_layer(l, anchor, device_input ? &device_input->frontier : nullptr);
         device_ops::rms(x_.data(), weights_.get("norm.weight"), n_.data(), R, c_.hidden, c_.eps, stream_);
         // Proposal j reads block row j + 1.
         const float* rows = n_.data() + c_.hidden;
@@ -370,16 +604,34 @@ private:
             const std::array h{Projection{weights_.get("candidate_selector.hidden_projection.weight"), c_.selector_rank,
                                           hsel_.data(), false}};
             dense(rows, c_.hidden, k, h);
-            device_ops::transform(std::size_t{k} * top_k_ * top_k_, device_ops::EdgeScores{unary_.data(), cand_.data(),
+            const auto count = std::size_t{k} * top_k_ * top_k_;
+            const device_ops::EdgeScores score{unary_.data(), cand_.data(),
                 hsel_.data(), weights_.get("candidate_selector.predecessor_codebook"),
-                weights_.get("candidate_selector.successor_codebook"), request.ids.front(), c_.vocab, top_k_,
-                c_.selector_rank, c_.softcap, !c_.softcap_after_correction, edges_.data()}, stream_, "DFlash selector scores");
+                weights_.get("candidate_selector.successor_codebook"), token, c_.vocab, top_k_,
+                c_.selector_rank, c_.softcap, !c_.softcap_after_correction, edges_.data()};
+            if (device_input)
+                device_ops::transform(count, device_ops::AtResidentAnchor{score, device_input}, stream_, "DFlash selector scores");
+            else
+                device_ops::transform(count, score, stream_, "DFlash selector scores");
         } else {
             device_ops::gpu::copy(edges_.data(), unary_.data(), std::size_t{k} * sizeof(float), device_ops::gpu::device_to_device,
                                   stream_);
         }
-        device_ops::transform(1U, device_ops::GreedyPath{edges_.data(), cand_.data(), k, top_k_, picks_.data()}, stream_,
+    }
+
+    void enqueue_greedy_path(unsigned count) {
+        device_ops::transform(1U, device_ops::GreedyPath{edges_.data(), cand_.data(), count, top_k_, picks_.data()}, stream_,
                               "DFlash selector path");
+    }
+
+    void forward(const BlockRequest& request, std::vector<std::uint32_t>& proposals, std::vector<float>& confidence) {
+        if (request.ids.size() != c_.block || request.ids.empty() || request.prefix != 0U ||
+            request.ids.front() >= c_.vocab || request.k == 0U || request.k > max_drafts())
+            throw std::invalid_argument("invalid resident DFlash block");
+        const auto k = request.k;
+        prepare_context(request.anchor_pos);
+        forward_block(request.ids.front(), static_cast<unsigned>(request.anchor_pos), k);
+        enqueue_greedy_path(k);
         proposals.resize(k);
         confidence.clear();
         device_ops::gpu::copy(proposals.data(), picks_.data(), std::size_t{k} * sizeof(std::uint32_t),
@@ -398,6 +650,10 @@ private:
     unsigned qw_, kvw_, dw_, top_k_, vocab_out_;
     ForwardBinding forward_binding_;
     ParallelBlockDrafter controller_;
+#if !defined(__HIPCC__)
+    std::vector<BoundRowWeight> row_weights_;
+    bool projection_binding_frozen_ = false;
+#endif
     std::vector<std::unique_ptr<device_ops::KvRing>> rings_;
     device_ops::gpu::Buffer<float> x_, n_, t_, branch_, q_, att_, k_, v_, gate_, up_, delta_;
     device_ops::gpu::Buffer<std::uint16_t> zero_;

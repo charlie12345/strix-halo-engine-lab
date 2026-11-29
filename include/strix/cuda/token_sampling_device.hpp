@@ -1,12 +1,43 @@
 #pragma once
+#include "strix/session/linear_verify_step.hpp"
 #include "strix/token_sampling_device.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <span>
 #include <vector>
 
 namespace strix {
+
+// All addresses are device-resident and stable across replays. The source
+// contains either a greedy prefix or its sampled proposal batch.
+struct CudaResidentVerify {
+    const exec::ResidentDraftVerifyInput* input = nullptr;
+    const std::uint32_t* greedy_proposals = nullptr;
+    const ResidentTokenDraftBatch* sampled_proposals = nullptr;
+    const unsigned* draft_failure = nullptr;
+    session::ResidentVerifyMetadata* metadata = nullptr;
+    exec::StepBlock* target_step = nullptr;
+    std::uint32_t width = 0;
+    std::uint32_t draft_block = 0;
+    std::uint32_t greedy_count = 0;
+    session::LinearVerifyRows rows = session::LinearVerifyRows::inclusive_valid;
+};
+
+void cuda_prepare_resident_verify(const CudaResidentVerify&, void* stream);
+void cuda_decide_resident_greedy(const exec::ResidentDraftVerifyInput*, const session::ResidentVerifyMetadata*,
+    const std::uint32_t* target_tokens, exec::ResidentDraftVerifyOutput*, void* stream);
+
+struct CudaResidentSampleRows {
+    const exec::ResidentDraftVerifyInput* input = nullptr;
+    const session::ResidentVerifyMetadata* metadata = nullptr;
+    const ResidentTokenDraftBatch* proposals = nullptr;
+    const float* logits = nullptr;
+    std::size_t stride = 0;  // FP32 elements between physical rows
+    std::uint32_t width = 0;
+    exec::ResidentDraftVerifyOutput* output = nullptr;
+};
 
 class CudaTokenSamplerDevice {
 public:
@@ -22,6 +53,10 @@ public:
     // same transform share one kernel sequence (plan_device_sample_enqueues) and the call waits once; the tokens
     // equal one decide call per group.
     [[nodiscard]] std::vector<TokenDecision> decide(std::span<const DeviceSampleGroup> groups,void* stream);
+    // Enqueue a linear decision over resident logits and q. The result stays
+    // on device. The policy, width and mode are fixed for a capture; request
+    // RNG and lease are read at replay. The caller holds the checkpoint.
+    void enqueue_resident(const TokenSamplingPolicy&, SampledAcceptance, const CudaResidentSampleRows&, void* stream);
     [[nodiscard]] std::uint64_t host_fallbacks() const noexcept;
     struct Impl; // also used by the testing functions
 private:

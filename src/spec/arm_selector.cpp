@@ -1,5 +1,9 @@
 #include "strix/spec/arm_selector.hpp"
 
+#include <array>
+#include <bit>
+#include <cmath>
+
 #include <algorithm>
 #include <chrono>
 #include <sstream>
@@ -213,6 +217,68 @@ void ArmSelector::end_pass(std::size_t arm, std::span<const std::uint32_t> emitt
         x.interval = std::min(x.interval * 2U, cfg_.probe_max);
     }
     probing_ = kNone;
+}
+
+void ArmSelector::end_resident_pass(std::size_t arm, const ResidentArmRegime& regime, const ResidentArmWindow& window,
+                                   std::span<const std::uint32_t> emitted) {
+    const auto width = window.width;
+    const auto stage_fields = std::array{&ResidentArmStages::draft, &ResidentArmStages::taps, &ResidentArmStages::descriptor,
+        &ResidentArmStages::verify, &ResidentArmStages::sampler, &ResidentArmStages::commit, &ResidentArmStages::copy,
+        &ResidentArmStages::wait};
+    if (!std::has_single_bit(width) || width > 8U || window.proposed >= width || window.accepted > window.proposed ||
+        emitted.empty() || emitted.size() > window.proposed + 1U || emitted.size() < window.accepted ||
+        emitted.size() > window.accepted + 1U || !std::isfinite(window.wall_ms) || window.wall_ms <= 0.0 ||
+        std::ranges::any_of(stage_fields, [&](auto field) {
+            const auto ms = window.stages.*field;
+            return !std::isfinite(ms) || ms < 0.0;
+        }))
+        throw std::invalid_argument("ArmSelector: invalid resident pass observation");
+
+    auto& prices = arms_.at(arm).prices;
+    auto found = std::ranges::find(prices, regime, &Arm::Prices::regime);
+    if (found == prices.end()) {
+        prices.push_back({regime, {}});
+        found = prices.end() - 1;
+    }
+    end_pass(arm, emitted, window.wall_ms);
+    auto& stats = found->widths[static_cast<std::size_t>(std::countr_zero(width))];
+    ++stats.passes;
+    stats.tokens += emitted.size();
+    stats.proposed += window.proposed;
+    stats.accepted += window.accepted;
+    stats.wall_ms += window.wall_ms;
+    if (window.accepted < window.proposed && emitted.size() == window.accepted + 1U)
+        ++stats.rejects[window.accepted];
+    for (const auto field : stage_fields) stats.stages.*field += window.stages.*field;
+}
+
+const ResidentArmWindowStats* ArmSelector::resident_window_stats(
+    std::size_t arm, const ResidentArmRegime& regime, std::uint32_t width) const noexcept {
+    if (arm >= arms_.size() || !std::has_single_bit(width) || width > 8U) return nullptr;
+    const auto& prices = arms_[arm].prices;
+    const auto found = std::ranges::find(prices, regime, &Arm::Prices::regime);
+    if (found == prices.end()) return nullptr;
+    const auto& stats = found->widths[static_cast<std::size_t>(std::countr_zero(width))];
+    return stats.passes == 0U ? nullptr : &stats;
+}
+
+std::uint32_t ArmSelector::best_resident_width(
+    std::size_t arm, const ResidentArmRegime& regime, std::uint32_t room) const noexcept {
+    if (room == 0U) return 0U;
+    const auto* serial = resident_window_stats(arm, regime, 1U);
+    if (!serial) return 1U;
+    auto best = 1U;
+    auto rate = static_cast<double>(serial->tokens) / serial->wall_ms;
+    for (std::uint32_t width = 2U; width <= 8U && width <= room; width *= 2U) {
+        const auto* stats = resident_window_stats(arm, regime, width);
+        if (!stats) continue;
+        const auto candidate = static_cast<double>(stats->tokens) / stats->wall_ms;
+        if (candidate > rate) {
+            rate = candidate;
+            best = width;
+        }
+    }
+    return best;
 }
 
 std::string selector_receipt(const ArmSelector& selector) {

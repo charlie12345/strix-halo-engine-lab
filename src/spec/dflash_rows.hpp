@@ -7,6 +7,7 @@
 // against the host reference's order.
 
 #include "strix/attn/cache_rows.hpp"
+#include "strix/token_sampling_device.hpp"
 #include "strix/weight/formats/scalar_float.hpp"
 
 #include <cmath>
@@ -24,7 +25,7 @@ namespace strix::spec::dflash::row_ops {
 
 using weight::scalar_float::bf16_round;
 
-inline constexpr unsigned kMaxTopK = 16U;      // selector candidates per row (registers of the top-k functors)
+inline constexpr unsigned kMaxTopK = resident_draft_max_support;
 inline constexpr unsigned kTopChunks = 1024U;  // first top-k stage: interleaved chunks per row (coalesced reads)
 
 STRIX_DFLASH_HD inline float decode_bf16(std::uint16_t v) {
@@ -205,6 +206,90 @@ struct GreedyPath {
             prev = best;
             picks[j] = cand[std::size_t{j} * K + best];
         }
+    }
+};
+
+// Sample in selector order, then store the complete q in token order for the
+// target's residual search. The chosen column conditions the next edge row.
+struct SamplePath {
+    const float* scores;            // [steps][K][K]
+    const std::uint32_t* candidates; // [steps][K]
+    unsigned steps, K, vocabulary;
+    double temperature;
+    bool coupled, argmax;
+    const exec::ResidentDraftVerifyInput* input;
+    std::uint32_t* picks;           // [steps]
+    std::uint32_t* tokens;          // [steps][K]
+    double* probabilities;         // [steps][K]
+    ResidentTokenDraftBatch* batch;
+    unsigned* failure;
+
+    STRIX_DFLASH_HD void operator()(std::size_t) const {
+        *batch = {};
+        if (*failure != 0U) return;
+        if (steps == 0U || steps >= exec::kResidentDraftVerifyRows || steps >= exec::resident_draft_verify_room(*input) ||
+            K == 0U || K > kMaxTopK || !(temperature > 0.0 && temperature <= std::numeric_limits<double>::max())) {
+            *failure = 1U;
+            return;
+        }
+        unsigned previous = 0U;
+        for (unsigned row = 0U; row < steps; ++row) {
+            const auto begin = std::size_t{row} * K;
+            const float* edge = scores + (begin + previous) * K;
+            double mass[kMaxTopK];
+            double maximum = -std::numeric_limits<double>::infinity();
+            unsigned best = 0U;
+            for (unsigned col = 0U; col < K; ++col) {
+                const double scaled = static_cast<double>(edge[col]) / temperature;
+                if (!(scaled - scaled == 0.0)) {
+                    *failure = 1U;
+                    return;
+                }
+                if (scaled > maximum) {
+                    maximum = scaled;
+                    best = col;
+                }
+                mass[col] = scaled;
+            }
+            double sum = 0.0;
+            for (unsigned col = 0U; col < K; ++col) {
+                mass[col] = argmax ? static_cast<double>(col == best) : std::exp(mass[col] - maximum);
+                sum += mass[col];
+            }
+            const auto position = std::uint64_t{input->frontier} + row + 1U;
+            const auto draw = speculation_rng_detail::uniform(input->rng_key, position, coupled ?
+                SpeculationRandomDrawClass::serial_target : SpeculationRandomDrawClass::draft_proposal);
+            double cumulative = 0.0;
+            unsigned chosen = K;
+            unsigned last = best;
+            for (unsigned col = 0U; col < K; ++col) {
+                mass[col] /= sum;
+                if (mass[col] > 0.0) last = col;
+                cumulative += mass[col];
+                if (chosen == K && draw < cumulative) chosen = col;
+
+                const auto id = candidates[begin + col];
+                unsigned at = col;
+                while (at > 0U && tokens[begin + at - 1U] > id) {
+                    tokens[begin + at] = tokens[begin + at - 1U];
+                    probabilities[begin + at] = probabilities[begin + at - 1U];
+                    --at;
+                }
+                tokens[begin + at] = id;
+                probabilities[begin + at] = mass[col];
+            }
+            previous = chosen != K ? chosen : last;
+            const auto token = candidates[begin + previous];
+            auto& draft = batch->rows[row];
+            draft = {position, token, {tokens + begin, probabilities + begin, K}};
+            if (!valid_resident_token_draft(draft, position, vocabulary)) {
+                *failure = 1U;
+                return;
+            }
+            picks[row] = token;
+        }
+        batch->lease = input->lease;
+        batch->count = steps;
     }
 };
 

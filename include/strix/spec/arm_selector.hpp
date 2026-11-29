@@ -42,6 +42,7 @@
 #include "strix/spec/block_drafter.hpp"
 #include "strix/spec/chain_arm.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -75,6 +76,33 @@ struct ArmStats {
     std::string name;
     std::uint64_t passes = 0, tokens = 0, probes = 0, probe_passes = 0, wins = 0;
     double ms = 0.0;  // wall of this arm's passes
+};
+
+// A resolved configuration owns its prices. The stage times can overlap;
+// width and arm choices are priced on the complete wall per emitted token.
+struct ResidentArmRegime {
+    std::uint64_t numeric_identity = 0, draft_identity = 0, sampler_identity = 0;
+    std::uint32_t context_band = 0, occupancy = 1;
+    bool captured = false, cold = false;
+    bool operator==(const ResidentArmRegime&) const = default;
+};
+
+struct ResidentArmStages {
+    double draft = 0.0, taps = 0.0, descriptor = 0.0, verify = 0.0, sampler = 0.0, commit = 0.0, copy = 0.0, wait = 0.0;
+};
+
+struct ResidentArmWindow {
+    std::uint32_t width = 0;
+    std::uint32_t proposed = 0, accepted = 0;
+    double wall_ms = 0.0;
+    ResidentArmStages stages;
+};
+
+struct ResidentArmWindowStats {
+    std::uint64_t passes = 0, tokens = 0, proposed = 0, accepted = 0;
+    std::array<std::uint64_t, 7> rejects{};
+    double wall_ms = 0.0;
+    ResidentArmStages stages;
 };
 
 class ArmSelector {
@@ -112,6 +140,12 @@ public:
     // path = the accepted tree path (empty: linear). The other arms follow the stream.
     void end_pass(std::size_t arm, std::span<const std::uint32_t> emitted, double pass_ms,
                   std::span<const std::uint32_t> path = {});
+    void end_resident_pass(std::size_t arm, const ResidentArmRegime&, const ResidentArmWindow&,
+                           std::span<const std::uint32_t> emitted);
+    [[nodiscard]] const ResidentArmWindowStats* resident_window_stats(
+        std::size_t arm, const ResidentArmRegime&, std::uint32_t width) const noexcept;
+    [[nodiscard]] std::uint32_t best_resident_width(
+        std::size_t arm, const ResidentArmRegime&, std::uint32_t room) const noexcept;
     [[nodiscard]] BlockDrafter& drafter(std::size_t arm) const;
     [[nodiscard]] std::size_t size() const { return arms_.size(); }
     [[nodiscard]] std::size_t active() const { return active_; }
@@ -128,6 +162,10 @@ public:
 
 private:
     struct Arm {
+        struct Prices {
+            ResidentArmRegime regime;
+            std::array<ResidentArmWindowStats, 4> widths{};
+        };
         BlockDrafter* drafter = nullptr;
         double min_tokens = 0.0;
         double max_tokens = std::numeric_limits<double>::infinity();
@@ -142,6 +180,7 @@ private:
         Retired on_retired;
         Expired expired;
         ArmStats stats;
+        std::vector<Prices> prices;
     };
     void start_probe(std::size_t arm);
     ArmSelectorConfig cfg_;

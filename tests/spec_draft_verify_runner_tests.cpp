@@ -427,6 +427,60 @@ void retry_test() {
     std::puts("PASS B1 failed catch-up leaves both frontiers ready to retry");
 }
 
+void resident_transaction_test() {
+    const ex::ResidentDraftVerifyInput input{
+        .lease = {3U, 4U, 1U}, .frontier = 15U, .anchor = 9U, .context = 23U,
+        .remaining = 4U, .tap_frontier = 13U, .window = 8U, .stops = {{12U}}, .stop_count = 1U};
+    const std::array<std::uint32_t, 3> proposals{10U, 11U, 12U};
+    const std::array<std::uint32_t, 4> ids{9U, 10U, 11U, 12U};
+    se::ResidentVerifyMetadata metadata{};
+    for (const auto convention : {se::LinearVerifyRows::exclusive_pending, se::LinearVerifyRows::inclusive_valid}) {
+        check(se::prepare_resident_verify(input, 8U, 8U, proposals.data(), 3U, convention, metadata),
+              "resident verify did not admit the fitting prefix");
+        const auto original = se::linear_verify_step({8U, 15U, 1U, 4U, convention}, ids);
+        check(std::memcmp(&original, &metadata.step, sizeof(original)) == 0, "resident step differs from eager builder");
+        check(metadata.tap_first == 13U && metadata.tap_end == 15U && metadata.draft_key_first == 8U &&
+              metadata.draft_key_end == 23U && metadata.verify_key_limits[3] == 11U &&
+              metadata.verify_key_limits[4] == 0U, "resident attention ranges or padding");
+    }
+    for (std::uint32_t rejected = 0; rejected < proposals.size(); ++rejected) {
+        std::array<se::ResidentVerifyPick, 4> picks{{{10U, true}, {11U, true}, {12U, true}, {13U, false}}};
+        picks[rejected] = {22U, false};
+        const auto out = se::decide_resident_verify(input, metadata, picks.data());
+        check(out.keep == rejected + 1U && out.accepted == rejected && out.ids[rejected] == 22U && !out.stop,
+              "resident decision did not retain the first rejected row and pending correction");
+    }
+    const std::array<se::ResidentVerifyPick, 4> picks{{{10U, true}, {11U, true}, {12U, true}, {13U, false}}};
+    const auto stopped = se::decide_resident_verify(input, metadata, picks.data());
+    check(stopped.keep == 3U && stopped.stop, "EOS must retain the producing input without the later bonus");
+    se::ResidentVerifyTransaction transaction(input);
+    transaction.submit();
+    auto stale = stopped;
+    ++stale.lease.generation;
+    check(!transaction.observe(stale) && transaction.observe(stopped), "a recycled slot result was observed");
+    std::uint32_t applied = 99U;
+    const auto& committed = transaction.commit(2U, true, [&](std::uint32_t keep) { applied = keep; });
+    check(applied == 2U && committed.keep == 2U && committed.frontier == 17U && committed.ids[1] == 11U &&
+          committed.ids[2] == 0U && committed.stop, "host stop publication did not trim the prefix");
+    rejects<std::logic_error>([&] { (void)transaction.commit(1U, false, [](std::uint32_t) {}); }, "published twice");
+
+    se::ResidentVerifyTransaction restored(input);
+    restored.submit();
+    restored.restore([&] { applied = 0U; });
+    check(applied == 0U && restored.state() == se::ResidentVerifyTransaction::State::restored,
+          "failed window did not permit a restored fallback");
+    se::ResidentVerifyTransaction uncertain(input);
+    uncertain.submit();
+    check(uncertain.observe(stopped), "commit failure fixture failed to observe its output");
+    rejects<std::runtime_error>([&] {
+        (void)uncertain.commit(3U, false, [](std::uint32_t) { throw std::runtime_error("lost acknowledgement"); });
+    }, "commit failure did not propagate");
+    check(uncertain.state() == se::ResidentVerifyTransaction::State::retired, "ambiguous commit must retire the slot");
+    check(!se::prepare_resident_verify(input, 8U, 9U, proposals.data(), 3U, se::LinearVerifyRows::inclusive_valid,
+                                       metadata) && metadata.step.h.valid_mask == 0U,
+          "context overflow retained a valid descriptor");
+}
+
 }  // namespace
 
 int main() {
@@ -435,6 +489,7 @@ int main() {
         linear_descriptor_test();
         greedy_test();
         retry_test();
+        resident_transaction_test();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL B1 draft verify runner: %s\n", error.what());
         return 1;

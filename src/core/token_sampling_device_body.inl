@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <numeric>
 #include <optional>
 #include <stdexcept>
@@ -35,7 +36,16 @@ struct RowArgs {
     std::uint32_t draft = kNone, q_count = 0;
     double u_plain = 0.0, u_accept = 0.0, u_residual = 0.0;
 };
-struct Rows { RowArgs row[kMaxRows]; };
+struct Rows {
+    RowArgs row[kMaxRows];
+    __device__ const RowArgs& operator[](unsigned at) const { return row[at]; }
+};
+#if defined(STRIX_SAMPLE_RESIDENT_CUDA)
+struct ResidentRows {
+    const RowArgs* rows;
+    __device__ const RowArgs& operator[](unsigned at) const { return rows[at]; }
+};
+#endif
 struct Policy {
     std::uint32_t vocab = 0, top_k = 0, top_p_active = 0, rows = 0;
     double temperature = 1.0, cutoff = -40.0, top_p = 1.0;
@@ -68,6 +78,65 @@ struct Scratch {
     RowState* state;
 };
 struct Result { std::uint32_t token, flags; };
+
+#if defined(STRIX_SAMPLE_RESIDENT_CUDA)
+__global__ void resident_sample_rows_kernel(CudaResidentSampleRows args, RowArgs* rows, std::uint32_t* valid,
+    std::uint32_t vocabulary, SampledAcceptance acceptance) {
+    const auto& input = *args.input;
+    const auto& metadata = *args.metadata;
+    *valid = 0U;
+    for (std::uint32_t i = 0; i < args.width; ++i) {
+        // Padding aliases a valid logits extent and carries no proposal.
+        rows[i] = RowArgs{.logits = args.logits};
+    }
+    if (!exec::same_resident_pass(input.lease, metadata.lease) || metadata.step.h.rows != args.width) return;
+    std::uint32_t count = 0U;
+    while (count < args.width && exec::step_row_valid(metadata.step, count)) ++count;
+    if (count == 0U || count > exec::resident_draft_verify_room(input)) return;
+    const auto* batch = args.proposals;
+    if (count > 1U && (!batch || !exec::same_resident_pass(input.lease, batch->lease) || batch->count != count - 1U))
+        return;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        auto& row = rows[i];
+        const bool has_draft = i + 1U < count;
+        const bool reject = has_draft && acceptance == SampledAcceptance::rejection;
+        const auto position = std::uint64_t{input.frontier} + 1U + i;
+        const auto draws = resident_token_uniforms(input.rng_key, position, reject);
+        row.logits = args.logits + args.stride * i;
+        row.u_plain = draws.plain;
+        row.u_accept = draws.accept;
+        row.u_residual = draws.residual;
+        if (has_draft) {
+            const auto& draft = batch->rows[i];
+            if (!valid_resident_token_draft(draft, position, vocabulary) ||
+                draft.token != metadata.step.row[i + 1U].token) return;
+            if (reject) {
+                row.draft = draft.token;
+                row.q_tokens = draft.distribution.tokens;
+                row.q_probs = draft.distribution.probabilities;
+                row.q_count = draft.distribution.count;
+            }
+        }
+    }
+    *valid = count;
+}
+
+__global__ void finish_resident_sample_kernel(CudaResidentSampleRows args, const Result* results,
+    const std::uint32_t* valid, SampledAcceptance acceptance) {
+    session::ResidentVerifyPick picks[kMaxRows]{};
+    for (std::uint32_t i = 0; i < *valid; ++i) {
+        const auto result = results[i];
+        if ((result.flags & (flag_nonfinite | flag_host | flag_bad_draft)) != 0U ||
+            (result.flags & flag_done) == 0U) break;
+        const bool has_draft = i + 1U < *valid;
+        const bool accepted = has_draft && (acceptance == SampledAcceptance::coupled ?
+            result.token == args.metadata->step.row[i + 1U].token : (result.flags & flag_accepted) != 0U);
+        picks[i] = {result.token, accepted, false};
+        if (!accepted || exec::resident_draft_verify_stops(*args.input, result.token)) break;
+    }
+    *args.output = session::decide_resident_verify(*args.input, *args.metadata, picks);
+}
+#endif
 
 __device__ __forceinline__ std::uint32_t order_key(float x) {
     const auto u = __float_as_uint(x);
@@ -137,9 +206,10 @@ __device__ std::uint32_t block_exclusive(std::uint32_t value, std::uint32_t* lds
     return out;
 }
 
-__global__ __launch_bounds__(kThreads) void sample_max_kernel(Rows rows, Policy policy, Scratch s) {
+template <class RowSet>
+__global__ __launch_bounds__(kThreads) void sample_max_kernel(RowSet rows, Policy policy, Scratch s) {
     const auto row = blockIdx.y;
-    const RowArgs& a = rows.row[row];
+    const RowArgs& a = rows[row];
     std::uint32_t begin, end;
     thread_range(policy.vocab, blockIdx.x, threadIdx.x, begin, end);
     float m = -INFINITY;
@@ -156,9 +226,10 @@ __device__ float row_max(const Scratch& s, unsigned row) {
     return m;
 }
 // Elements passing the cutoff, per block.
-__global__ __launch_bounds__(kThreads) void sample_count_kernel(Rows rows, Policy policy, Scratch s) {
+template <class RowSet>
+__global__ __launch_bounds__(kThreads) void sample_count_kernel(RowSet rows, Policy policy, Scratch s) {
     const auto row = blockIdx.y;
-    const RowArgs& a = rows.row[row];
+    const RowArgs& a = rows[row];
     const float max = row_max(s, row);
     std::uint32_t begin, end;
     thread_range(policy.vocab, blockIdx.x, threadIdx.x, begin, end);
@@ -181,14 +252,15 @@ __global__ void sample_after_count_kernel(Policy policy, Scratch s) {
     if ((topk ? policy.top_k : cut) <= kCand) st.flags |= flag_small;
 }
 // One radix round of the top-k selection over every finite element.
-__global__ __launch_bounds__(kThreads) void sample_hist_kernel(Rows rows, Policy policy, Scratch s, unsigned shift) {
+template <class RowSet>
+__global__ __launch_bounds__(kThreads) void sample_hist_kernel(RowSet rows, Policy policy, Scratch s, unsigned shift) {
     const auto row = blockIdx.y;
     const auto sel = s.state[row].topk;
     if (!sel.active) return;
     __shared__ std::uint32_t hist[256];
     hist[threadIdx.x] = 0U;
     __syncthreads();
-    const RowArgs& a = rows.row[row];
+    const RowArgs& a = rows[row];
     std::uint32_t begin, end;
     thread_range(policy.vocab, blockIdx.x, threadIdx.x, begin, end);
     for (auto i = begin; i < end; ++i) {
@@ -221,11 +293,12 @@ __global__ __launch_bounds__(kThreads) void sample_pick_kernel(Scratch s, unsign
     }
 }
 // Elements equal to the selected key, per block.
-__global__ __launch_bounds__(kThreads) void sample_equal_kernel(Rows rows, Policy policy, Scratch s) {
+template <class RowSet>
+__global__ __launch_bounds__(kThreads) void sample_equal_kernel(RowSet rows, Policy policy, Scratch s) {
     const auto row = blockIdx.y;
     const auto sel = s.state[row].topk;
     if (!sel.active) return;
-    const RowArgs& a = rows.row[row];
+    const RowArgs& a = rows[row];
     std::uint32_t begin, end;
     thread_range(policy.vocab, blockIdx.x, threadIdx.x, begin, end);
     std::uint32_t n = 0;
@@ -354,11 +427,12 @@ __device__ void decide_kept(const RowArgs& a, const Policy& policy, Candidate* c
 
 // Small rows: at most kCand entries pass the cutoff and top-k. They are compacted in token order and decided by
 // decide_kept.
-__global__ __launch_bounds__(kThreads) void sample_small_count_kernel(Rows rows, Policy policy, Scratch s) {
+template <class RowSet>
+__global__ __launch_bounds__(kThreads) void sample_small_count_kernel(RowSet rows, Policy policy, Scratch s) {
     const auto row = blockIdx.y;
     const auto& st = s.state[row];
     if ((st.flags & (flag_small | flag_nonfinite)) != flag_small) return;
-    const RowArgs& a = rows.row[row];
+    const RowArgs& a = rows[row];
     std::uint32_t begin, end;
     thread_range(policy.vocab, blockIdx.x, threadIdx.x, begin, end);
     __shared__ std::uint32_t ranks[kThreads];
@@ -374,11 +448,12 @@ __global__ __launch_bounds__(kThreads) void sample_small_count_kernel(Rows rows,
     const auto total = block_reduce(n, counts, [](std::uint32_t x, std::uint32_t y) { return x + y; });
     if (threadIdx.x == 0U) s.block_count[row * kBlocks + blockIdx.x] = total;
 }
-__global__ __launch_bounds__(kThreads) void sample_small_collect_kernel(Rows rows, Policy policy, Scratch s) {
+template <class RowSet>
+__global__ __launch_bounds__(kThreads) void sample_small_collect_kernel(RowSet rows, Policy policy, Scratch s) {
     const auto row = blockIdx.y;
     const auto& st = s.state[row];
     if ((st.flags & (flag_small | flag_nonfinite)) != flag_small) return;
-    const RowArgs& a = rows.row[row];
+    const RowArgs& a = rows[row];
     std::uint32_t begin, end;
     thread_range(policy.vocab, blockIdx.x, threadIdx.x, begin, end);
     __shared__ std::uint32_t ranks[kThreads];
@@ -401,7 +476,8 @@ __global__ __launch_bounds__(kThreads) void sample_small_collect_kernel(Rows row
         if (z >= policy.cutoff && selected(topk, order_key(l), rank) && position < kCand) out[position++] = {order_key(l), i, exp(z)};
     }
 }
-__global__ __launch_bounds__(kSmallThreads) void sample_small_decide_kernel(Rows rows, Policy policy, Scratch s, Result* results) {
+template <class RowSet>
+__global__ __launch_bounds__(kSmallThreads) void sample_small_decide_kernel(RowSet rows, Policy policy, Scratch s, Result* results) {
     const auto row = blockIdx.x;
     const auto& st = s.state[row];
     if ((st.flags & (flag_small | flag_nonfinite)) != flag_small) return;
@@ -416,15 +492,16 @@ __global__ __launch_bounds__(kSmallThreads) void sample_small_decide_kernel(Rows
     const auto n = kept_shared;
     const Candidate* in = s.candidates + static_cast<std::uint64_t>(row) * kCand;
     for (unsigned j = threadIdx.x; j < n; j += blockDim.x) c[j] = in[j];
-    decide_kept(rows.row[row], policy, c, n, results + row);
+    decide_kept(rows[row], policy, c, n, results + row);
 }
 
 // Top-k up to kTopkOnePass in one pass over the logits. Each workgroup selects its own k largest entries
 // (radix selection in LDS; ties at the k-th key take the lowest ids) and writes them in token order: the global
 // top-k under (key desc, id asc) is contained in the union of these lists.
-__global__ __launch_bounds__(kThreads) void topk_block_kernel(Rows rows, Policy policy, Scratch s) {
+template <class RowSet>
+__global__ __launch_bounds__(kThreads) void topk_block_kernel(RowSet rows, Policy policy, Scratch s) {
     const auto row = blockIdx.y;
-    const RowArgs& a = rows.row[row];
+    const RowArgs& a = rows[row];
     std::uint32_t begin, end;
     thread_range(policy.vocab, blockIdx.x, threadIdx.x, begin, end);
     __shared__ std::uint32_t hist[256];
@@ -492,10 +569,11 @@ __global__ __launch_bounds__(kThreads) void topk_block_kernel(Rows rows, Policy 
 }
 // Merge: the block lists in block order are in token order; the k largest of them (key desc, id asc) that pass
 // the cutoff are the kept set, decided by decide_kept.
-__global__ __launch_bounds__(kSmallThreads) void topk_merge_kernel(Rows rows, Policy policy, Scratch s, Result* results) {
+template <class RowSet>
+__global__ __launch_bounds__(kSmallThreads) void topk_merge_kernel(RowSet rows, Policy policy, Scratch s, Result* results) {
     const auto row = blockIdx.x;
     if (s.state[row].flags & flag_nonfinite) return;
-    const RowArgs& a = rows.row[row];
+    const RowArgs& a = rows[row];
     __shared__ std::uint32_t offsets[kBlocks + 1U];
     __shared__ std::uint32_t index[kCand];
     __shared__ u64 order[kCand];
@@ -543,11 +621,12 @@ __global__ __launch_bounds__(kSmallThreads) void topk_merge_kernel(Rows rows, Po
 
 // Large rows: weights w = exp(z) of the kept elements (cutoff, then top-k), written per index (0 elsewhere);
 // block sums.
-__global__ __launch_bounds__(kThreads) void sample_weights_kernel(Rows rows, Policy policy, Scratch s) {
+template <class RowSet>
+__global__ __launch_bounds__(kThreads) void sample_weights_kernel(RowSet rows, Policy policy, Scratch s) {
     const auto row = blockIdx.y;
     auto& st = s.state[row];
     if (st.flags & flag_small) return;
-    const RowArgs& a = rows.row[row];
+    const RowArgs& a = rows[row];
     const float max = st.max;
     std::uint32_t begin, end;
     thread_range(policy.vocab, blockIdx.x, threadIdx.x, begin, end);
@@ -586,10 +665,11 @@ __global__ void sample_after_weights_kernel(Policy policy, Scratch s) {
     }
 }
 // Large draft rows without top-p: the distribution per index.
-__global__ __launch_bounds__(kThreads) void sample_q_out_kernel(Rows rows, Policy policy, Scratch s) {
+template <class RowSet>
+__global__ __launch_bounds__(kThreads) void sample_q_out_kernel(RowSet rows, Policy policy, Scratch s) {
     const auto row = blockIdx.y;
     const auto& st = s.state[row];
-    const RowArgs& a = rows.row[row];
+    const RowArgs& a = rows[row];
     if (!a.q_out || (st.flags & (flag_small | flag_nonfinite | flag_top_p))) return;
     const double* weights = s.weights + static_cast<std::uint64_t>(row) * policy.vocab;
     std::uint32_t begin, end;
@@ -613,7 +693,8 @@ __device__ __forceinline__ bool quant_hit(const Quant& q, u128 cumulative) {
     return q.kind == 0U ? cumulative >= q.target : cumulative > q.target;
 }
 // One radix round: per-block fixed-point value per 8-bit digit of the entries matching the current key prefix.
-__global__ __launch_bounds__(kThreads) void quant_hist_kernel(Rows rows, Policy policy, Scratch s, unsigned shift) {
+template <class RowSet>
+__global__ __launch_bounds__(kThreads) void quant_hist_kernel(RowSet rows, Policy policy, Scratch s, unsigned shift) {
     const auto row = blockIdx.y;
     const auto& st = s.state[row];
     const auto& q = st.quant;
@@ -621,7 +702,7 @@ __global__ __launch_bounds__(kThreads) void quant_hist_kernel(Rows rows, Policy 
     __shared__ u64 hist[256][2];
     hist[threadIdx.x][0] = 0ULL; hist[threadIdx.x][1] = 0ULL;
     __syncthreads();
-    const RowArgs& a = rows.row[row];
+    const RowArgs& a = rows[row];
     std::uint32_t begin, end;
     thread_range(policy.vocab, blockIdx.x, threadIdx.x, begin, end);
     for (auto i = begin; i < end; ++i) {
@@ -685,12 +766,13 @@ __global__ __launch_bounds__(kThreads) void quant_pick_kernel(Scratch s, unsigne
     q.mask |= 255U << shift;
 }
 // Entries at the final key: per-block fixed-point sums, then a walk in token order.
-__global__ __launch_bounds__(kThreads) void quant_tie_sum_kernel(Rows rows, Policy policy, Scratch s) {
+template <class RowSet>
+__global__ __launch_bounds__(kThreads) void quant_tie_sum_kernel(RowSet rows, Policy policy, Scratch s) {
     const auto row = blockIdx.y;
     const auto& st = s.state[row];
     const auto& q = st.quant;
     if (!q.active) return;
-    const RowArgs& a = rows.row[row];
+    const RowArgs& a = rows[row];
     std::uint32_t begin, end;
     thread_range(policy.vocab, blockIdx.x, threadIdx.x, begin, end);
     u128 mine = 0;
@@ -711,12 +793,13 @@ __global__ __launch_bounds__(kThreads) void quant_tie_sum_kernel(Rows rows, Poli
         out[1] = static_cast<u64>(sum);
     }
 }
-__global__ __launch_bounds__(kThreads) void quant_walk_kernel(Rows rows, Policy policy, Scratch s) {
+template <class RowSet>
+__global__ __launch_bounds__(kThreads) void quant_walk_kernel(RowSet rows, Policy policy, Scratch s) {
     const auto row = blockIdx.x;
     auto& st = s.state[row];
     auto& q = st.quant;
     if (!q.active) return;
-    const RowArgs& a = rows.row[row];
+    const RowArgs& a = rows[row];
     __shared__ unsigned chosen_block, chosen_thread;
     __shared__ u128 start;
     __shared__ u128 sums[kThreads];
@@ -774,14 +857,15 @@ __device__ void quant_reset(Quant& q, std::uint32_t kind, double scale) {
     q.scale = scale; q.active = 1U; q.kind = kind; q.prefix = 0U; q.mask = 0U; q.index = 0U; q.zero = 0U;
 }
 // After the prefix: its mass, the draft's acceptance, and the next quantile (sample or residual).
-__global__ void topp_after_prefix_kernel(Rows rows, Policy policy, Scratch s, Result* results) {
+template <class RowSet>
+__global__ void topp_after_prefix_kernel(RowSet rows, Policy policy, Scratch s, Result* results) {
     const auto row = blockIdx.x;
     auto& st = s.state[row];
     if (!(st.flags & flag_top_p)) return;
     auto& q = st.quant;
     if (!q.active || q.index == kNone) { q.active = 0U; return; }
     st.prefix_key = q.prefix; st.prefix_index = q.index; st.mass = fp_double(q.cum);
-    const RowArgs& a = rows.row[row];
+    const RowArgs& a = rows[row];
     if (a.draft == kNone) { quant_reset(q, 1U, a.u_plain); return; }
     const double* weights = s.weights + static_cast<std::uint64_t>(row) * policy.vocab;
     const double w = weights[a.draft];
@@ -793,11 +877,12 @@ __global__ void topp_after_prefix_kernel(Rows rows, Policy policy, Scratch s, Re
     quant_reset(q, 2U, a.u_residual);
 }
 // Residual values r = max(0, p - q) over the prefix (drafted rows are target rows: index = token id).
-__global__ __launch_bounds__(kThreads) void topp_residual_kernel(Rows rows, Policy policy, Scratch s) {
+template <class RowSet>
+__global__ __launch_bounds__(kThreads) void topp_residual_kernel(RowSet rows, Policy policy, Scratch s) {
     const auto row = blockIdx.y;
     const auto& st = s.state[row];
     if (!(st.flags & flag_top_p) || !st.quant.active || st.quant.kind != 2U) return;
-    const RowArgs& a = rows.row[row];
+    const RowArgs& a = rows[row];
     const std::uint64_t base = static_cast<std::uint64_t>(row) * policy.vocab;
     std::uint32_t begin, end;
     thread_range(policy.vocab, blockIdx.x, threadIdx.x, begin, end);
@@ -807,10 +892,11 @@ __global__ __launch_bounds__(kThreads) void topp_residual_kernel(Rows rows, Poli
     }
 }
 // Large top-p draft rows: the distribution per index.
-__global__ __launch_bounds__(kThreads) void topp_q_out_kernel(Rows rows, Policy policy, Scratch s) {
+template <class RowSet>
+__global__ __launch_bounds__(kThreads) void topp_q_out_kernel(RowSet rows, Policy policy, Scratch s) {
     const auto row = blockIdx.y;
     const auto& st = s.state[row];
-    const RowArgs& a = rows.row[row];
+    const RowArgs& a = rows[row];
     if (!a.q_out || !(st.flags & flag_top_p)) return;
     const double* weights = s.weights + static_cast<std::uint64_t>(row) * policy.vocab;
     std::uint32_t begin, end;
@@ -821,12 +907,13 @@ __global__ __launch_bounds__(kThreads) void topp_q_out_kernel(Rows rows, Policy 
     }
 }
 // After a sample or residual quantile: the token, or (zero residual mass) a sample of p with the residual uniform.
-__global__ void topp_finish_kernel(Rows rows, Scratch s, Result* results) {
+template <class RowSet>
+__global__ void topp_finish_kernel(RowSet rows, Scratch s, Result* results) {
     const auto row = blockIdx.x;
     auto& st = s.state[row];
     if (!(st.flags & flag_top_p)) return;
     auto& q = st.quant;
-    const RowArgs& a = rows.row[row];
+    const RowArgs& a = rows[row];
     if (!q.active) {
         if (q.kind == 2U && q.zero) quant_reset(q, 1U, a.u_residual);
         return;
@@ -901,11 +988,12 @@ __device__ std::uint32_t token_order_search(const double* block_sums, double tar
     return found;
 }
 // Drafted rows are target rows (index = token id).
-__global__ __launch_bounds__(kThreads) void sample_decide_kernel(Rows rows, Policy policy, Scratch s, Result* results) {
+template <class RowSet>
+__global__ __launch_bounds__(kThreads) void sample_decide_kernel(RowSet rows, Policy policy, Scratch s, Result* results) {
     const auto row = blockIdx.x;
     auto& st = s.state[row];
     if (st.flags & (flag_nonfinite | flag_top_p | flag_small)) return;
-    const RowArgs& a = rows.row[row];
+    const RowArgs& a = rows[row];
     const double* weights = s.weights + static_cast<std::uint64_t>(row) * policy.vocab;
     const double total = st.total;
     __shared__ double lds_d[kThreads];
@@ -932,11 +1020,12 @@ __global__ __launch_bounds__(kThreads) void sample_decide_kernel(Rows rows, Poli
     if (threadIdx.x == 0U) st.flags |= flag_need_residual;
 }
 // Residual rows: r = max(0, p - q) per kept token, block sums.
-__global__ __launch_bounds__(kThreads) void sample_residual_kernel(Rows rows, Policy policy, Scratch s) {
+template <class RowSet>
+__global__ __launch_bounds__(kThreads) void sample_residual_kernel(RowSet rows, Policy policy, Scratch s) {
     const auto row = blockIdx.y;
     auto& st = s.state[row];
     if (!(st.flags & flag_need_residual)) return;
-    const RowArgs& a = rows.row[row];
+    const RowArgs& a = rows[row];
     const double* weights = s.weights + static_cast<std::uint64_t>(row) * policy.vocab;
     std::uint32_t begin, end;
     thread_range(policy.vocab, blockIdx.x, threadIdx.x, begin, end);
@@ -953,11 +1042,12 @@ __global__ __launch_bounds__(kThreads) void sample_residual_kernel(Rows rows, Po
     if (any) atomicMax(&st.last_residual, last);
     if (threadIdx.x == 0U) s.block_residual[row * kBlocks + blockIdx.x] = block;
 }
-__global__ __launch_bounds__(kThreads) void sample_residual_decide_kernel(Rows rows, Policy policy, Scratch s, Result* results) {
+template <class RowSet>
+__global__ __launch_bounds__(kThreads) void sample_residual_decide_kernel(RowSet rows, Policy policy, Scratch s, Result* results) {
     const auto row = blockIdx.x;
     auto& st = s.state[row];
     if (!(st.flags & flag_need_residual)) return;
-    const RowArgs& a = rows.row[row];
+    const RowArgs& a = rows[row];
     const double* weights = s.weights + static_cast<std::uint64_t>(row) * policy.vocab;
     __shared__ double lds_d[kThreads];
     __shared__ std::uint32_t lds_u[kThreads];
@@ -1020,7 +1110,19 @@ struct ScratchLayout {
         candidates = take(sizeof(Candidate) * kMaxRows * kCand); state = take(sizeof(RowState) * kMaxRows);
         rvals = take(8ULL * rows * c); qhist = take(16ULL * kMaxRows * kBlocks * 256U);
         qtie = take(16ULL * kMaxRows * kBlocks);
+#if defined(STRIX_SAMPLE_RESIDENT_CUDA)
+        take_resident_rows(rows, take);
+#endif
     }
+#if defined(STRIX_SAMPLE_RESIDENT_CUDA)
+    std::uint64_t resident_rows = 0, resident_results = 0, resident_valid = 0;
+
+    void take_resident_rows(std::uint32_t rows, const auto& take) {
+        resident_rows = take(sizeof(RowArgs) * rows);
+        resident_results = take(sizeof(Result) * rows);
+        resident_valid = take(sizeof(std::uint32_t));
+    }
+#endif
 };
 
 // Scratch for `max_rows` rows of at most `capacity` entries, and the kernel sequence.
@@ -1028,6 +1130,11 @@ struct Engine {
     std::uint32_t capacity, max_rows;
     Scratch scratch{};
     void* device_memory = nullptr;
+#if defined(STRIX_SAMPLE_RESIDENT_CUDA)
+    RowArgs* resident_rows = nullptr;
+    Result* resident_results = nullptr;
+    std::uint32_t* resident_valid = nullptr;
+#endif
     Engine(std::uint32_t c, std::uint32_t rows) : capacity(c), max_rows(rows) {
         const ScratchLayout l(c, rows);
         check(STRIX_SAMPLE_RT(Malloc)(&device_memory, l.bytes), "device token sampler scratch");
@@ -1044,6 +1151,11 @@ struct Engine {
         scratch.rvals = reinterpret_cast<double*>(base + l.rvals);
         scratch.qhist = reinterpret_cast<u64*>(base + l.qhist);
         scratch.qtie = reinterpret_cast<u64*>(base + l.qtie);
+#if defined(STRIX_SAMPLE_RESIDENT_CUDA)
+        resident_rows = reinterpret_cast<RowArgs*>(base + l.resident_rows);
+        resident_results = reinterpret_cast<Result*>(base + l.resident_results);
+        resident_valid = reinterpret_cast<std::uint32_t*>(base + l.resident_valid);
+#endif
     }
     ~Engine() { if (device_memory) (void)STRIX_SAMPLE_RT(Free)(device_memory); }
     Engine(const Engine&) = delete;
@@ -1053,6 +1165,18 @@ struct Engine {
     void enqueue(const Rows& r, unsigned count, std::uint32_t vocab, const TokenSamplingPolicy& policy, ResultView output,
         Stream stream) {
         require(count > 0U && count <= max_rows && vocab > 0U && vocab <= capacity, "device token sampling geometry is invalid");
+        for (unsigned i = 0; i < count; ++i) output.host[i] = {0U, 0U};
+        bool drafts = false;
+        for (unsigned k = 0; k < count; ++k)
+            drafts = drafts || r.row[k].draft != kNone || r.row[k].q_out != nullptr;
+        enqueue_rows(r, count, vocab, policy, output.device, drafts, stream);
+    }
+
+    // Row geometry and policy are fixed. RowSet supplies the arguments either
+    // by value or by addressing storage written by the preceding device node.
+    template <class RowSet>
+    void enqueue_rows(const RowSet& r, unsigned count, std::uint32_t vocab, const TokenSamplingPolicy& policy,
+                      Result* results, bool drafts, Stream stream) {
         Policy p;
         p.vocab = vocab; p.top_k = policy.top_k; p.top_p_active = policy.top_p < 1.0F ? 1U : 0U; p.rows = count;
         p.temperature = policy.temperature; p.top_p = policy.top_p;
@@ -1060,62 +1184,55 @@ struct Engine {
         p.cutoff = -40.0;
         if (policy.min_p > 0.0F) p.cutoff = std::max(p.cutoff, std::log(static_cast<double>(policy.min_p)));
         check(STRIX_SAMPLE_RT(MemsetAsync)(scratch.state, 0, sizeof(RowState) * kMaxRows, stream), "device sampler state reset");
-        for (unsigned i = 0; i < count; ++i) output.host[i] = {0U, 0U};
-        auto* results = output.device;
         const dim3 grid(kBlocks, count);
-        // Rows with a draft or a draft distribution output (rejection rule, draft chain). Without one, the residual,
-        // q-out and zero-residual kernels return at once for every row (coupled acceptance never stages a draft), so
-        // they are not launched; the decisions are the same.
-        bool drafts = false;
-        for (unsigned k = 0; k < count; ++k) drafts = drafts || r.row[k].draft != kNone || r.row[k].q_out != nullptr;
         if (p.top_k > 0U && p.top_k <= kTopkOnePass) {
             // Small top-k: one pass over the logits and one merging workgroup per row.
-            STRIX_SAMPLE_LAUNCH(topk_block_kernel, grid, dim3(kThreads), 0, stream, r, p, scratch);
-            STRIX_SAMPLE_LAUNCH(topk_merge_kernel, dim3(count), dim3(kSmallThreads), 0, stream, r, p, scratch, results);
+            STRIX_SAMPLE_LAUNCH(topk_block_kernel<RowSet>, grid, dim3(kThreads), 0, stream, r, p, scratch);
+            STRIX_SAMPLE_LAUNCH(topk_merge_kernel<RowSet>, dim3(count), dim3(kSmallThreads), 0, stream, r, p, scratch, results);
         } else {
-            STRIX_SAMPLE_LAUNCH(sample_max_kernel, grid, dim3(kThreads), 0, stream, r, p, scratch);
-            STRIX_SAMPLE_LAUNCH(sample_count_kernel, grid, dim3(kThreads), 0, stream, r, p, scratch);
+            STRIX_SAMPLE_LAUNCH(sample_max_kernel<RowSet>, grid, dim3(kThreads), 0, stream, r, p, scratch);
+            STRIX_SAMPLE_LAUNCH(sample_count_kernel<RowSet>, grid, dim3(kThreads), 0, stream, r, p, scratch);
             STRIX_SAMPLE_LAUNCH(sample_after_count_kernel, dim3(count), dim3(1), 0, stream, p, scratch);
             if (p.top_k) {
                 for (unsigned shift = 24U, round = 0U; round < 4U; ++round, shift -= 8U) {
-                    STRIX_SAMPLE_LAUNCH(sample_hist_kernel, grid, dim3(kThreads), 0, stream, r, p, scratch, shift);
+                    STRIX_SAMPLE_LAUNCH(sample_hist_kernel<RowSet>, grid, dim3(kThreads), 0, stream, r, p, scratch, shift);
                     STRIX_SAMPLE_LAUNCH(sample_pick_kernel, dim3(count), dim3(kThreads), 0, stream, scratch, shift);
                 }
-                STRIX_SAMPLE_LAUNCH(sample_equal_kernel, grid, dim3(kThreads), 0, stream, r, p, scratch);
+                STRIX_SAMPLE_LAUNCH(sample_equal_kernel<RowSet>, grid, dim3(kThreads), 0, stream, r, p, scratch);
             }
-            STRIX_SAMPLE_LAUNCH(sample_small_count_kernel, grid, dim3(kThreads), 0, stream, r, p, scratch);
-            STRIX_SAMPLE_LAUNCH(sample_small_collect_kernel, grid, dim3(kThreads), 0, stream, r, p, scratch);
-            STRIX_SAMPLE_LAUNCH(sample_small_decide_kernel, dim3(count), dim3(kSmallThreads), 0, stream, r, p, scratch, results);
-            STRIX_SAMPLE_LAUNCH(sample_weights_kernel, grid, dim3(kThreads), 0, stream, r, p, scratch);
+            STRIX_SAMPLE_LAUNCH(sample_small_count_kernel<RowSet>, grid, dim3(kThreads), 0, stream, r, p, scratch);
+            STRIX_SAMPLE_LAUNCH(sample_small_collect_kernel<RowSet>, grid, dim3(kThreads), 0, stream, r, p, scratch);
+            STRIX_SAMPLE_LAUNCH(sample_small_decide_kernel<RowSet>, dim3(count), dim3(kSmallThreads), 0, stream, r, p, scratch, results);
+            STRIX_SAMPLE_LAUNCH(sample_weights_kernel<RowSet>, grid, dim3(kThreads), 0, stream, r, p, scratch);
             STRIX_SAMPLE_LAUNCH(sample_after_weights_kernel, dim3(count), dim3(1), 0, stream, p, scratch);
             if (p.top_p_active) {
                 // Prefix boundary, then the sample or the residual quantile, then (zero residual mass) a sample of p.
                 const auto quantile = [&] {
                     for (unsigned shift = 24U, round = 0U; round < 4U; ++round, shift -= 8U) {
-                        STRIX_SAMPLE_LAUNCH(quant_hist_kernel, grid, dim3(kThreads), 0, stream, r, p, scratch, shift);
+                        STRIX_SAMPLE_LAUNCH(quant_hist_kernel<RowSet>, grid, dim3(kThreads), 0, stream, r, p, scratch, shift);
                         STRIX_SAMPLE_LAUNCH(quant_pick_kernel, dim3(count), dim3(kThreads), 0, stream, scratch, shift);
                     }
-                    STRIX_SAMPLE_LAUNCH(quant_tie_sum_kernel, grid, dim3(kThreads), 0, stream, r, p, scratch);
-                    STRIX_SAMPLE_LAUNCH(quant_walk_kernel, dim3(count), dim3(kThreads), 0, stream, r, p, scratch);
+                    STRIX_SAMPLE_LAUNCH(quant_tie_sum_kernel<RowSet>, grid, dim3(kThreads), 0, stream, r, p, scratch);
+                    STRIX_SAMPLE_LAUNCH(quant_walk_kernel<RowSet>, dim3(count), dim3(kThreads), 0, stream, r, p, scratch);
                 };
                 quantile();
-                STRIX_SAMPLE_LAUNCH(topp_after_prefix_kernel, dim3(count), dim3(1), 0, stream, r, p, scratch, results);
+                STRIX_SAMPLE_LAUNCH(topp_after_prefix_kernel<RowSet>, dim3(count), dim3(1), 0, stream, r, p, scratch, results);
                 if (drafts) {
-                    STRIX_SAMPLE_LAUNCH(topp_residual_kernel, grid, dim3(kThreads), 0, stream, r, p, scratch);
-                    STRIX_SAMPLE_LAUNCH(topp_q_out_kernel, grid, dim3(kThreads), 0, stream, r, p, scratch);
+                    STRIX_SAMPLE_LAUNCH(topp_residual_kernel<RowSet>, grid, dim3(kThreads), 0, stream, r, p, scratch);
+                    STRIX_SAMPLE_LAUNCH(topp_q_out_kernel<RowSet>, grid, dim3(kThreads), 0, stream, r, p, scratch);
                 }
                 quantile();
-                STRIX_SAMPLE_LAUNCH(topp_finish_kernel, dim3(count), dim3(1), 0, stream, r, scratch, results);
+                STRIX_SAMPLE_LAUNCH(topp_finish_kernel<RowSet>, dim3(count), dim3(1), 0, stream, r, scratch, results);
                 if (drafts) {
                     quantile();
-                    STRIX_SAMPLE_LAUNCH(topp_finish_kernel, dim3(count), dim3(1), 0, stream, r, scratch, results);
+                    STRIX_SAMPLE_LAUNCH(topp_finish_kernel<RowSet>, dim3(count), dim3(1), 0, stream, r, scratch, results);
                 }
             } else {
-                if (drafts) { STRIX_SAMPLE_LAUNCH(sample_q_out_kernel, grid, dim3(kThreads), 0, stream, r, p, scratch); }
-                STRIX_SAMPLE_LAUNCH(sample_decide_kernel, dim3(count), dim3(kThreads), 0, stream, r, p, scratch, results);
+                if (drafts) { STRIX_SAMPLE_LAUNCH(sample_q_out_kernel<RowSet>, grid, dim3(kThreads), 0, stream, r, p, scratch); }
+                STRIX_SAMPLE_LAUNCH(sample_decide_kernel<RowSet>, dim3(count), dim3(kThreads), 0, stream, r, p, scratch, results);
                 if (drafts) {
-                    STRIX_SAMPLE_LAUNCH(sample_residual_kernel, grid, dim3(kThreads), 0, stream, r, p, scratch);
-                    STRIX_SAMPLE_LAUNCH(sample_residual_decide_kernel, dim3(count), dim3(kThreads), 0, stream, r, p, scratch, results);
+                    STRIX_SAMPLE_LAUNCH(sample_residual_kernel<RowSet>, grid, dim3(kThreads), 0, stream, r, p, scratch);
+                    STRIX_SAMPLE_LAUNCH(sample_residual_decide_kernel<RowSet>, dim3(count), dim3(kThreads), 0, stream, r, p, scratch, results);
                 }
             }
         }
@@ -1191,6 +1308,31 @@ std::uint64_t STRIX_SAMPLE_TARGET::scratch_bytes(std::uint32_t vocabulary, std::
     return ScratchLayout(vocabulary, max_rows).bytes;
 }
 std::uint64_t STRIX_SAMPLE_TARGET::host_fallbacks() const noexcept { return impl_->fallbacks; }
+
+#if defined(STRIX_SAMPLE_RESIDENT_CUDA)
+void STRIX_SAMPLE_TARGET::enqueue_resident(const TokenSamplingPolicy& policy, SampledAcceptance acceptance,
+    const CudaResidentSampleRows& args, void* stream) {
+    validate_token_sampling_policy(policy);
+    require(policy.temperature > 0.0F && (acceptance == SampledAcceptance::rejection ||
+            acceptance == SampledAcceptance::coupled), "invalid resident sampling policy");
+    auto& engine = impl_->engine;
+    const auto width = args.width;
+    require(args.input && args.metadata && args.logits && args.output && width > 0U &&
+            width <= engine.max_rows && args.stride >= engine.capacity &&
+            args.stride <= (std::numeric_limits<std::size_t>::max() - engine.capacity) / width,
+            "invalid resident sampling binding");
+    const auto native = static_cast<Stream>(stream);
+    check(STRIX_SAMPLE_RT(MemsetAsync)(engine.resident_results, 0, sizeof(Result) * width, native),
+          "reset resident sampler results");
+    STRIX_SAMPLE_LAUNCH(resident_sample_rows_kernel, dim3(1), dim3(1), 0, native, args, engine.resident_rows,
+                        engine.resident_valid, engine.capacity, acceptance);
+    engine.enqueue_rows(ResidentRows{engine.resident_rows}, width, engine.capacity, policy, engine.resident_results,
+                        args.proposals && acceptance == SampledAcceptance::rejection, native);
+    STRIX_SAMPLE_LAUNCH(finish_resident_sample_kernel, dim3(1), dim3(1), 0, native, args, engine.resident_results,
+                        engine.resident_valid, acceptance);
+    check(STRIX_SAMPLE_RT(GetLastError)(), "resident token sampling launch");
+}
+#endif
 
 TokenDraft STRIX_SAMPLE_HOST_DRAFT(const TokenDraft& draft, void* stream) {
     if (!draft.device.probabilities) return draft;

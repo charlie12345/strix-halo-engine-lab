@@ -491,6 +491,29 @@ void test_external_window_selection() {
     AS_CHECK(selector.begin_pass(14, 8) == 1 && selector.switches() == 1, "faster verified window wins");
 }
 
+void test_resident_width_prices() {
+    sp::ArmSelector selector;
+    const auto arm = selector.add("draft");
+    const sp::ResidentArmRegime steady{1U, 2U, 3U, 4U, 1U, true, false};
+    const sp::ResidentArmRegime cold{1U, 2U, 3U, 4U, 1U, true, true};
+    const std::array<std::uint32_t, 4> ids{7U, 8U, 9U, 10U};
+    const auto pass = [&](const sp::ResidentArmRegime& regime, const sp::ResidentArmWindow& window, std::size_t count) {
+        AS_CHECK(selector.begin_pass(10U, window.width) == arm, "resident arm is available");
+        selector.end_resident_pass(arm, regime, window, std::span(ids).first(count));
+    };
+    pass(steady, {1U, 0U, 0U, 2.0, {}}, 1U);
+    pass(steady, {2U, 1U, 0U, 5.0, {.verify = 3.0}}, 1U);
+    pass(steady, {4U, 3U, 2U, 4.0, {.verify = 2.0, .commit = 0.2}}, 3U);
+    pass(steady, {8U, 3U, 3U, 12.0, {}}, 4U);
+    pass(cold, {4U, 3U, 3U, 12.0, {}}, 4U);
+    AS_CHECK(selector.best_resident_width(arm, steady, 8U) == 4U, "full-wall rate wins over acceptance alone");
+    AS_CHECK(selector.best_resident_width(arm, steady, 3U) == 1U, "remaining room limits the selected width");
+    AS_CHECK(selector.best_resident_width(arm, cold, 8U) == 1U, "cold prices do not borrow the steady serial rate");
+    const auto* stats = selector.resident_window_stats(arm, steady, 4U);
+    AS_CHECK(stats && stats->tokens == 3U && stats->rejects[2] == 1U && stats->stages.verify == 2.0,
+             "window receipt preserves physical width, rejection depth and stage wall");
+}
+
 void test_batched_arms() {
     sp::ArmSelectorConfig config;
     config.first_probe = 1;
@@ -627,6 +650,7 @@ void test_retirement() {
 int main() {
     test_config_refused();
     test_external_window_selection();
+    test_resident_width_prices();
     test_prose_gate();
     test_prose_ungated();
     test_upper_gate();

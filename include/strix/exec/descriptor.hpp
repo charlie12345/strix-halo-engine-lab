@@ -65,6 +65,65 @@ struct RowOut {
     RowStatus status;
 };
 
+// Stable addresses belong to the slot lease. Its generation changes when a slot
+// is recycled. Pass numbers distinguish replays within that lease.
+struct ResidentDraftVerifyLease {
+    std::uint64_t generation = 0;
+    std::uint64_t pass = 0;
+    std::uint32_t slot = 0;
+};
+
+enum class ResidentDraftVerifyStatus : std::uint32_t { invalid, decided, stopped, committed };
+inline constexpr std::uint32_t kResidentDraftVerifyRows = 8;
+
+struct ResidentDraftVerifyInput {
+    ResidentDraftVerifyLease lease;
+    std::uint64_t rng_key = 0;     // Raw counter key from the resolved request sampler.
+    std::uint32_t frontier = 0;     // Committed state is [0, frontier).
+    std::uint32_t anchor = 0;       // Pending input at frontier.
+    std::uint32_t context = 0;      // Exclusive state position limit.
+    std::uint32_t remaining = 0;    // Token budget, including the next pending token.
+    std::uint32_t tap_frontier = 0; // [0, tap_frontier) was projected for this lease.
+    std::uint32_t window = 0;       // Zero means the full visible context.
+    StepStopTable stops{};
+    std::uint32_t stop_count = 0;
+};
+
+struct ResidentDraftVerifyOutput {
+    ResidentDraftVerifyLease lease;
+    std::uint32_t frontier = 0;  // Input frontier, until the owner publishes the prefix.
+    std::uint32_t ids[kResidentDraftVerifyRows]{};
+    std::uint32_t keep = 0;      // Input rows retained. ids[keep - 1] becomes the pending anchor.
+    std::uint32_t proposed = 0;
+    std::uint32_t accepted = 0;
+    ResidentDraftVerifyStatus status = ResidentDraftVerifyStatus::invalid;
+    bool stop = false;
+};
+
+[[nodiscard]] STRIX_EXEC_STEP_HD constexpr bool same_resident_pass(
+    ResidentDraftVerifyLease a, ResidentDraftVerifyLease b) noexcept {
+    return a.generation != 0U && a.generation == b.generation && a.pass == b.pass && a.slot == b.slot;
+}
+
+[[nodiscard]] STRIX_EXEC_STEP_HD constexpr bool resident_draft_verify_stops(
+    const ResidentDraftVerifyInput& input, std::uint32_t id) noexcept {
+    for (std::uint32_t i = 0; i < input.stop_count && i < kStepMaxStops; ++i)
+        if (input.stops.ids[i] == id) return true;
+    return false;
+}
+
+[[nodiscard]] STRIX_EXEC_STEP_HD constexpr std::uint32_t resident_draft_verify_room(
+    const ResidentDraftVerifyInput& input) noexcept {
+    if (input.lease.generation == 0U || input.anchor == kStepNoParent || input.frontier >= input.context ||
+        input.tap_frontier > input.frontier || input.stop_count > kStepMaxStops)
+        return 0U;
+    const auto room = input.context - input.frontier;
+    return room < input.remaining ? room : input.remaining;
+}
+
+static_assert(std::is_trivially_copyable_v<ResidentDraftVerifyInput>);
+static_assert(std::is_trivially_copyable_v<ResidentDraftVerifyOutput>);
+
 static_assert(std::is_standard_layout_v<StepRow> && std::is_trivial_v<StepRow> &&
               sizeof(StepRow) == 32 && alignof(StepRow) == 4);
 static_assert(offsetof(StepRow, token) == 0 && offsetof(StepRow, position) == 4 &&

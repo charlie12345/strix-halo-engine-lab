@@ -26,6 +26,7 @@
 #include "strix/serve/prefill_group.hpp"
 #include "strix/session/embed_splice_device.hpp"
 #include "strix/session/linear_verify_step.hpp"
+#include "strix/session/slot_rows.hpp"
 
 #if !defined(__HIPCC__)
 #include "cuda/core/step_inputs.cuh"
@@ -356,7 +357,7 @@ public:
     [[nodiscard]] std::uint32_t max_mixed_rows() const noexcept {
         return slot_windows_ ? std::max(decode_rows_, slot_capacity_) : 0U;
     }
-    void stage_slot_rows(std::span<const session::SlotRows> lanes, std::span<const std::uint32_t> tokens,
+    void stage_slot_rows(std::span<const ::strix::session::SlotRows> lanes, std::span<const std::uint32_t> tokens,
                          std::span<std::uint32_t> top) {
         std::size_t total = 0;
         for (const auto& lane : lanes) {
@@ -382,7 +383,7 @@ public:
             row += rows;
         }
     }
-    void commit_slot_rows(std::span<const session::SlotRows> lanes, std::span<const std::uint32_t> tokens,
+    void commit_slot_rows(std::span<const ::strix::session::SlotRows> lanes, std::span<const std::uint32_t> tokens,
                           std::span<const std::uint32_t> keep) {
         if (keep.size() != lanes.size()) throw std::logic_error("invalid Mini mixed commit");
         std::size_t row = 0;
@@ -2004,7 +2005,7 @@ private:
     std::uint64_t slot0_sequence_{0};  // reset_slot(0) calls (slot0_sequence)
     // A grouped forward or cohort program over `slots` stores no DSpark taps: slot 0 inside it leaves its plane short.
 #if !defined(__HIPCC__)
-    void mixed_pass(std::span<const session::SlotRows> lanes, std::span<const std::uint32_t> ids,
+    void mixed_pass(std::span<const ::strix::session::SlotRows> lanes, std::span<const std::uint32_t> ids,
                     std::span<std::uint32_t> top) {
         const auto rows = static_cast<unsigned>(ids.size());
         staged_groups_.clear();
@@ -2019,7 +2020,7 @@ private:
             auto& kv = mixed_kv_.at(lane.slot);
             if (!history) history.emplace(session::cache_buffer_elements<float>(layout_.convolution_elements()));
             if (!kv) kv.emplace(mini_resident_max_kv_checkpoint_elements());
-            const session::KvAppendChunk chunk{state.committed(), lane.rows};
+            const ::strix::session::KvAppendChunk chunk{state.committed(), lane.rows};
             staged_groups_.push_back({&state, chunk, history->span(), kv->span()});
             groups_.push_back({&state, chunk});
             mixed_slots_.push_back(lane.slot);

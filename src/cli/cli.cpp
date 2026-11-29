@@ -17,7 +17,7 @@ constexpr std::string_view usage =
     "       strix support [--family F] [--backend B] [--state S] [--json]\n"
     "       strix models list [--json] | inspect MODEL [--json]\n"
     "       strix plan MODEL --context N [--devices FILE] --json\n"
-    "       strix run|serve [--model] MODEL [--profile exact|fast|quality|turbo] [--loop off|N|auto] [--backend hip|cuda]\n"
+    "       strix run|serve [--model] MODEL [--profile exact|fast|quality|turbo] [--loop off|N|auto] [--loop-exit off|on] [--backend hip|cuda]\n"
     "             [--asset PATH] [--device-count N] [--placement single|replica|layers|tensor|speculation]\n"
     "             [--native-profile] [--print-effective-config] [--dry-run] [-- ENGINE_ARGS]\n"
     "             (serve also takes --host H and --port P)\n"
@@ -201,6 +201,10 @@ Request parse(const std::vector<std::string>& args) {
             r.loop = value();
             (void)profile::loop::parse_value_text(r.loop);
         }
+        else if (launch && arg == "--loop-exit" && r.loop_exit.empty()) {
+            r.loop_exit = value();
+            (void)profile::loop::parse_exit_text(r.loop_exit);
+        }
         else if (launch && (arg == "--profile" || arg.starts_with("--profile=")) && !r.profile)
             r.profile = profile::parse_tier(arg == "--profile" ? std::string_view(value()) : std::string_view(arg).substr(10));
         else if (launch && arg == "--asset" && r.asset.empty()) r.asset = value();
@@ -365,13 +369,13 @@ int launch(const Request& request, const std::vector<model_registry::Entry>& ent
         if (req.native_profile) invalid("--native-profile inspection requires an engine asset");
         auto config = profile::resolve_model_preset(*description, req.profile, req.backend.empty() ? "hip" : req.backend,
                                                     placement_query(req)).config;
-        if (const auto loop = profile::loop::launch(description, req.profile, req.loop); loop.reported())
+        if (const auto loop = profile::loop::launch(description, req.profile, req.loop, req.loop_exit); loop.reported())
             config.set("loop", loop.json());
         out << config.dump() << '\n';
         return 0;
     }
     // --loop / STRIX_LOOP: one decision with strix-serve (strix/profile/loop.hpp); printed with the effective config.
-    const auto loop = profile::loop::launch(description, req.profile, req.loop);
+    const auto loop = profile::loop::launch(description, req.profile, req.loop, req.loop_exit);
     if (!req.print_effective_config && !req.dry_run) profile::loop::admit(loop);
     auto command = resolve(req, entries, support::load(data / "support/matrix.toml"), probes, bin, exists, description);
     if (command.preset && loop.reported()) command.preset->config.set("loop", loop.json());

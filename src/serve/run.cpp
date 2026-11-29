@@ -51,7 +51,7 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
             {"profile", "--profile", Kind::value}, {"backend", "--backend", Kind::value}, {"asset", "--asset", Kind::path},
             {"device_count", "--device-count", Kind::value}, {"placement", "--placement", Kind::value},
             {"all_on", "--all-on", Kind::flag}, {"all_on_band", "--all-on-band", Kind::value},
-            {"loop", "--loop", Kind::value}};
+            {"loop", "--loop", Kind::value}, {"loop_exit", "--loop-exit", Kind::value}};
         auto file = config_file::expand(argc, argv, shell_options);
         if (file.print) { out << file.effective; return 0; }
         std::vector<char*> expanded;
@@ -71,7 +71,7 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
             const std::string arg = argv[i];
             if (arg == "--") { while (++i < argc) family_args.emplace_back(argv[i]); break; }
             if (arg == "--help" || arg == "-h") {
-                out << "strix-serve --model FAMILY|ID|NAME [--profile exact|fast|quality|turbo] [--loop off|N|auto] [--asset PATH]\n"
+                out << "strix-serve --model FAMILY|ID|NAME [--profile exact|fast|quality|turbo] [--loop off|N|auto] [--loop-exit off|on] [--asset PATH]\n"
                     "  --backend hip|cuda --native-profile --print-effective-config [-- ENGINE_ARGS]\n"
                     "  --device-count N --placement single|replica|layers|tensor|speculation\n"
                     "  --registry-root DIR --registry PATH --description PATH\n"
@@ -96,6 +96,10 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
                 if (!request.loop.empty()) throw std::invalid_argument("duplicate --loop");
                 request.loop = value(i);
                 (void)profile::loop::parse_value_text(request.loop);
+            } else if (arg == "--loop-exit") {
+                if (!request.loop_exit.empty()) throw std::invalid_argument("duplicate --loop-exit");
+                request.loop_exit = value(i);
+                (void)profile::loop::parse_exit_text(request.loop_exit);
             } else if (arg == "--native-profile") {
                 if (request.native_profile) throw std::invalid_argument("duplicate --native-profile");
                 request.native_profile = true;
@@ -208,7 +212,7 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
             return profile::resolve_model_preset(selection.description, request.tier, backend_name, request.placement).placement;
         };
         // --loop / STRIX_LOOP: the decision shared with the strix launcher.
-        const auto loop = profile::loop::launch(&selection.description, request.tier, request.loop);
+        const auto loop = profile::loop::launch(&selection.description, request.tier, request.loop, request.loop_exit);
         if (!request.print) profile::loop::admit(loop);
         if (request.print && request.asset.empty() && selection.arguments.empty()) {
             if (request.native_profile) throw std::invalid_argument("--native-profile inspection requires an engine asset");

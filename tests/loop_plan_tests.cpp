@@ -207,6 +207,49 @@ void tiers() {
     refuses("strix run --loop bad", "--loop=fast: expected", [] { (void)strix::cli::parse({"run", "fixture", "--loop", "fast"}); });
 }
 
+// [loop.exit] + --loop-exit: the recorded threshold is armed only by on (option > environment > off).
+void selective_exit() {
+    namespace loop = strix::profile::loop;
+    using strix::profile::Name;
+    const std::string ink_text = "[loop]\nfirst = 6\nlast = 17\npasses_native = 3\npasses_max = 3\n"
+                                 "[loop.adapter]\nfile = \"loop_adapter.safetensors\"\n";
+    const auto ink = core::loop_spec(model(ink_text + "[loop.exit]\nthreshold = 0.5\n"));
+    check(ink.exit_declared() && ink.exit_threshold == 0.5 && ink.exit_min_passes == 1, "[loop.exit] parsed");
+    check(!ink.native().selective(), "declared exit is off by default");
+    refuses("exit without adapter", "needs [loop.adapter]", [] {
+        (void)core::loop_spec(model("[loop]\nfirst = 6\nlast = 17\npasses_max = 3\n[loop.exit]\nthreshold = 0.5\n")); });
+    refuses("threshold range", "loop.exit.threshold", [&] { (void)core::loop_spec(model(ink_text + "[loop.exit]\nthreshold = 1.0\n")); });
+    refuses("threshold missing", "loop.exit.threshold", [&] { (void)core::loop_spec(model(ink_text + "[loop.exit]\nmin_passes = 1\n")); });
+    refuses("min_passes at max", "loop.exit.min_passes", [&] {
+        (void)core::loop_spec(model(ink_text + "[loop.exit]\nthreshold = 0.5\nmin_passes = 3\n")); });
+    refuses("unknown exit key", "loop.exit.cut: unknown field", [&] {
+        (void)core::loop_spec(model(ink_text + "[loop.exit]\nthreshold = 0.5\ncut = 1\n")); });
+
+    auto d = loop::resolve(ink, Name::fast, nullptr, nullptr);
+    loop::resolve_exit(d, ink, nullptr, nullptr);
+    check(!d.plan.selective() && d.exit_value.word == "off" && !d.reported(), "builtin off, not reported");
+    loop::resolve_exit(d, ink, "on", nullptr);
+    check(d.plan.selective() && d.plan.exit_threshold == 0.5 && d.reported() && d.passes == 3, "--loop-exit on arms");
+    check(d.json().dump().find("\"exit_threshold\"") != std::string::npos, "effective config lists the threshold");
+    refuses("admit selective", "no engine executes selective exit", [&] { loop::admit(d); });
+    auto env = loop::resolve(ink, Name::fast, nullptr, nullptr);
+    loop::resolve_exit(env, ink, nullptr, "on");
+    check(env.plan.selective() && env.exit_value.origin == strix::lever::ValueOrigin::environment, "STRIX_LOOP_EXIT=on");
+    auto e = loop::resolve(ink, Name::fast, nullptr, nullptr);
+    loop::resolve_exit(e, ink, "off", "on");
+    check(!e.plan.selective() && e.reported(), "option off beats environment on");
+    const auto plain = core::loop_spec(model("[loop]\nfirst = 6\nlast = 17\npasses_native = 3\npasses_max = 3\n"));
+    refuses("on without [loop.exit]", "--loop-exit on: selective exit", [&] {
+        auto x = loop::resolve(plain, Name::fast, nullptr, nullptr);
+        loop::resolve_exit(x, plain, "on", nullptr); });
+    refuses("on at one pass", "looped depth", [&] {
+        auto x = loop::resolve(ink, Name::fast, "1", nullptr);
+        loop::resolve_exit(x, ink, "on", nullptr); });
+    refuses("bad word", "--loop-exit=2: expected", [] { (void)loop::parse_exit_text("2"); });
+    const auto request = strix::cli::parse({"run", "fixture", "--loop-exit", "on"});
+    check(request.loop_exit == "on", "strix run --loop-exit");
+}
+
 // Every shipped model: default and off keep the native schedule; Inkling keeps its trained 3 passes.
 void models(const std::filesystem::path& root) {
     unsigned seen = 0;
@@ -244,12 +287,13 @@ int main(int argc, char** argv) {
         value_lever();
         resolver();
         tiers();
+        selective_exit();
         if (argc > 1) models(argv[1]);
     } catch (const std::exception& error) {
         std::cerr << "FAIL unexpected: " << error.what() << '\n';
         return 1;
     }
     if (failures) return 1;
-    std::puts("PASS loop plan, [loop] spec, value levers, quality tier, --loop resolver");
+    std::puts("PASS loop plan, [loop] spec, value levers, quality tier, --loop / --loop-exit resolver");
     return 0;
 }

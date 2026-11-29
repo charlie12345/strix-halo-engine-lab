@@ -69,6 +69,8 @@ struct Options {
     std::uint32_t drafter_inflight = 0;  // live lanes that may hold drafter contexts (0 = no device drafts)
     bool taps_always = false;            // DSpark mode on: the draft taps stay on
     std::uint64_t reuse_rows = 0;        // retained prefixes: the engine's prefill reuse alignment (0 = no reuse)
+    bool unaligned = false;              // conversation mode agreed (Engine::set_unaligned_resume): a restore may end at any
+                                         // committed row, decode rows included (the private conversation cache's contract)
 };
 
 template <class Native>
@@ -104,7 +106,7 @@ public:
                                                          static_cast<std::size_t>(prefilled_[slot])});
         std::size_t n = 0;
         while (n < limit && kept[n] == prompt[n]) ++n;
-        n -= n % options_.reuse_rows;
+        if (!options_.unaligned) n -= n % options_.reuse_rows;
         if (n == 0U) return 0U;
         resolve_stage();
         restored_[slot] = n;
@@ -151,7 +153,8 @@ public:
         frontier_[slot] = pos0;
         const std::uint32_t next = native_.prefill(slot, tokens, pos0, context);
         frontier_[slot] = pos0 + tokens.size();
-        prefilled_[slot] = options_.reuse_rows == 0U ? 0U : frontier_[slot] - frontier_[slot] % options_.reuse_rows;
+        prefilled_[slot] = options_.reuse_rows == 0U ? 0U : options_.unaligned ? frontier_[slot] :
+            frontier_[slot] - frontier_[slot] % options_.reuse_rows;
         pending_[slot] = next;
         live_[slot] = true;
         context_[slot] = context;
@@ -284,7 +287,7 @@ public:
         if constexpr (requires { native_.export_state(0U, std::uint64_t{}); }) return options_.reuse_rows != 0U;
         else return false;
     }
-    [[nodiscard]] bool decode_rows_reusable() const { return false; }
+    [[nodiscard]] bool decode_rows_reusable() const { return options_.unaligned; }
     [[nodiscard]] strix::session::RankState capture_slot_state(std::uint32_t slot, std::uint64_t rows,
                                                                strix::serve::CohortBackend::LaneStatePurpose /*purpose*/) {
         check_slot(slot);
@@ -305,7 +308,7 @@ public:
         check_slot(slot);
         if constexpr (requires { native_.import_state(0U, std::uint64_t{}, std::span<const std::uint8_t>{}); }) {
             restored_[slot] = 0U;
-            if (options_.reuse_rows == 0U || rows == 0U || rows % options_.reuse_rows != 0U ||
+            if (options_.reuse_rows == 0U || rows == 0U || (!options_.unaligned && rows % options_.reuse_rows != 0U) ||
                 rows + 1U >= options_.capacity || (wants_[slot] && drafter_enabled()) || !state.owner)
                 return false;
             const auto* bytes = static_cast<const std::vector<std::uint8_t>*>(state.owner.get());
@@ -514,8 +517,6 @@ struct DrafterPolicy {
                                                                     std::function<void()> idle) {
     strix::serve::CohortSessionHooks hooks;
     hooks.validate = [capacity, sampling](const strix::serve::GenerationJob& job) {
-        if (!job.session.empty() || !job.session_id.empty())
-            throw std::invalid_argument("MiniMax cohort route: named sessions are served by the default route");
         if (job.copy_rows != 0U || job.window_rows != 0U)
             throw std::invalid_argument("MiniMax cohort route: copy_rows / window_rows are not supported");
         if (job.prompt.empty() || job.prompt.size() + 1U >= capacity)
@@ -528,7 +529,9 @@ struct DrafterPolicy {
                                                                              strix::serve::CohortRequest& request) {
         request.sampler_options = sampler_options;
         request.context_tokens = static_cast<std::uint32_t>(capacity - job.prompt.size());
-        request.traits = {drafter_trait(drafter, job, capacity) ? 1U : 0U};
+        // named requests decode without the device drafter (as the private session cache: restores keep the lane)
+        const bool named = !job.session.empty() || !job.session_id.empty();
+        request.traits = {!named && drafter_trait(drafter, job, capacity) ? 1U : 0U};
     };
     hooks.idle = std::move(idle);
     hooks.idle_interval = std::chrono::milliseconds(1000);  // the private lead's idle heartbeat

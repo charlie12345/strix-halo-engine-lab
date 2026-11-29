@@ -265,13 +265,18 @@ public:
             cohort_route_requested(), &cohort_agreed);
         // Every condition below is agreed by both ranks (hello votes, negotiated transport), so both take one route.
         if (cohort_agreed) {
-            const char* refused = conversation_agreed ? "conversation cache is on" : session_cli ? "a session command line" : nullptr;
+            const char* refused = session_cli ? "a session command line" : nullptr;
             if (refused) std::printf("minimax serve: cohort route off (%s); private lead\n", refused);
             cohort_route = refused == nullptr;
         }
         // Agreed on both ranks: a prefix vote cast only for the cohort route does not turn reuse on in the private lead.
         if (!cohort_route && prefix_agreed && !lead::prefix_cache_requested()) prefix_agreed = false;
         cohort_options.reuse_rows = cohort_route && prefix_agreed ? eng.prefill_reuse_rows() : 0U;
+        // Named sessions on the shared route (both ranks voted sessions and prefix reuse): their complete turns are
+        // restored at the reply's end row, so the engine resumes prefill mid-chunk there (the private session cache's
+        // continuation contract); prompt prefixes stay reuse-aligned (turn mode keeps no ordinary prefixes).
+        const bool cohort_turns = cohort_route && prefix_agreed && session_vote && session_config.enabled;
+        cohort_options.unaligned = cohort_route && prefix_agreed && (conversation_agreed || cohort_turns);
         if (cohort_route)
             std::printf("minimax serve: cohort route prefix reuse %s\n", prefix_agreed ? "on (slot prefixes, aligned)" : "off");
         if (prefix_requested && !prefix_agreed)
@@ -281,9 +286,9 @@ public:
         run.prefix_reuse = prefix_agreed;
         shared.prefix_reuse = prefix_agreed;
         shared.prefill_int4_regime = [&eng](std::uint64_t rows) { return eng.prefill_int4_regime(rows); };
-        run.conversation = conversation_agreed;
+        run.conversation = conversation_agreed || cohort_options.unaligned;
         shared.conversation = conversation_agreed;
-        eng.set_unaligned_resume(conversation_agreed);
+        eng.set_unaligned_resume(conversation_agreed || cohort_options.unaligned);
         if (prefix_agreed) {
             const auto snapshot = eng.loader_snapshot();
             strix::verify_loader_snapshot(snapshot);
@@ -296,7 +301,8 @@ public:
         }
         if (session_vote && cohort_route) {
             session_config.enabled = false;
-            session_config.reason = "cohort route (named sessions are served by the private lead)";
+            session_config.reason = cohort_turns ? "cohort route (named sessions in the shared KV home)" :
+                                                   "cohort route (named sessions off)";
         }
         if (session_vote && !cohort_route) {
             try {
@@ -446,13 +452,29 @@ public:
                 cohort_lead.replica->keepalive();
                 runner_owner->quiesce();  // both ranks idle (rank 1 quiesces on the keepalive), as the private lead's heartbeat
             });
-            if (cohort_options.reuse_rows != 0U && session_config.enabled) {
+            if (cohort_options.reuse_rows != 0U) {
                 // The shared KV home (CohortLaneStore): prompt checkpoints of the slots' reuse-aligned prefill rows, each
                 // rank holding its own share (one logical payload per lane), under the session layer's RAM budget.
                 hooks.retention.identity = {opt.model_dir.substr(opt.model_dir.find_last_of('/') + 1), "default",
                                             "minimax-kv-rows-v1-c" + std::to_string(eng.capacity()), 1};
                 hooks.retention.policy.max_entries = 64;
                 hooks.retention.policy.max_bytes = session_config.ram_bytes != 0U ? session_config.ram_bytes : 4ULL << 30U;
+                if (cohort_turns || conversation_agreed) {
+                    // conversation mode: named sessions keep their complete turns (session / session_id), at most
+                    // max_parked of them, each bounded by the whole context's rows
+                    hooks.retention.policy.completed_turns = true;
+                    hooks.retention.policy.max_entries = std::max<std::uint64_t>(session_config.max_parked, 1U);
+                    hooks.retention.resident = sv::CohortRetention::Resident::conversation;
+                    const std::uint64_t turn_bytes = eng.capacity() * mm::Engine::kStateRowBytes;
+                    hooks.turn = [turn_bytes](const sv::GenerationJob& job) -> std::shared_ptr<const sv::CohortTurn> {
+                        const std::string& id = !job.session_id.empty() ? job.session_id : job.session;
+                        if (id.empty()) return {};
+                        auto turn = std::make_shared<sv::CohortTurn>();
+                        turn->metadata = {id, "minimax-chat", "pair-tp2", ""};
+                        turn->max_state_bytes = turn_bytes;
+                        return turn;
+                    };
+                }
             }
             auto cohort_config = cohort::config(eng.capacity());
             const char* lookup_windows = lookup("STRIX_MM_LOOKUP");  // =0 drops the lookup windows, as on the Lead

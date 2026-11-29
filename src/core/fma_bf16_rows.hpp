@@ -7,6 +7,7 @@
 #include "core/f16_tile_gemm.hpp"
 #include "core/fma_rows.hpp"
 #include "strix/hip/legacy_launch.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/weight/formats/scalar_float.hpp"
 
 #include <algorithm>
@@ -54,6 +55,11 @@ inline decltype(auto) with_round_store(const Bf16RowProjection& first, Body&& bo
     return body(std::integral_constant<RoundStore, RoundStore::incumbent>{});
 }
 
+inline bool bf16_rows_gfx1151() {
+    namespace arch = ::strix::hip::arch;
+    return arch::target_from_name(arch::detail::current_device_caps().arch) == arch::Target::Gfx1151;
+}
+
 // store_used (optional) receives the round store the WMMA tile or the FMA rows were launched with (incumbent when the
 // call does not round or runs the tight rows).
 template <Bf16RowsSchedule Schedule = Bf16RowsSchedule::legacy>
@@ -83,6 +89,10 @@ inline hipError_t enqueue_bf16_rows(const float* input, unsigned input_width, un
                         projections[p].outputs, effective_pitch(projections[p])};
             outputs[p] = projections[p].output;
         }
+        if (env_flag_default_on("STRIX_DENSE_FMA_ROWS_SPLIT") &&
+            bf16_fma_rows_split(input, input_width, rows, projections) && bf16_rows_gfx1151())
+            return dense_linear::launch_bf16_tight_rows_group<1U, false, true>(views, outputs, group.count, input,
+                                                                             rows, stream);
         if (group.count == 1U)
             return round_bf16 ? dense_linear::enqueue_bf16_tight_rows<true>(views[0], input, outputs[0], rows, stream)
                               : dense_linear::enqueue_bf16_tight_rows(views[0], input, outputs[0], rows, stream);

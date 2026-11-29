@@ -4,6 +4,7 @@
 #include "core/dense_row_plan.hpp"
 #include "core/f16_tile_gemm.hpp"
 #include "core/gemv_rows.hpp"
+#include "strix/device/decode_geometry.hpp"
 #include "strix/fma_rows_policy.hpp"
 
 namespace strix::core::fma_rows {
@@ -79,6 +80,18 @@ inline Bf16RowsPath bf16_rows_path(unsigned input_width, unsigned rows, std::spa
     return std::ranges::all_of(projections, [&](const Bf16RowProjection& projection) {
                return projection.contiguous(input_width);
            }) ? Bf16RowsPath::fma : Bf16RowsPath::refused;
+}
+
+// The schedule can rearrange CTAs only for a group with independent reads and writes.
+// Limit the FMA split to a whole group of narrow FP32 projections rather than copying
+// weights by row for a wide projection sharing the same launch.
+inline bool bf16_fma_rows_split(const float* input, unsigned width, unsigned rows,
+                                std::span<const Bf16RowProjection> projections) noexcept {
+    return !projections.empty() && rows <= gemv_rows::max_rows &&
+           std::ranges::all_of(projections, [rows](const Bf16RowProjection& projection) {
+               return !projection.round_bf16 && projection.outputs != 0U &&
+                      device::decode_geometry::dense_fma_rows_split(projection.outputs, rows);
+           }) && image_routes_order_free(input, width, rows, projections, true);
 }
 
 inline bool bf16_rows_input_aligned(const float* input) noexcept {

@@ -37,6 +37,18 @@ constexpr LaunchGeometry dense_fma(unsigned outputs, unsigned row_tiles = 1) {
     return row_groups((outputs - 1U) / dense_warps + 1U, row_tiles, dense_warps * 32U);
 }
 
+// Few-output FMA rows: each (output, row) of the dense FMA family is its own one-row chain (lane chunk order, then
+// the warp sum), so rows can move to grid.y, one row per CTA row, without changing a bit. The cut applies when the
+// output warps alone are fewer than dense_fma_fill_warps, which leaves a multi-row step on a few CTAs whose warps
+// walk K once per output for every row: the 24-output sink and the 128-output router of an 8-row step take
+// 1 and 4 CTAs.
+constexpr unsigned dense_fma_fill_warps = 256;
+constexpr bool dense_fma_rows_split(unsigned outputs, unsigned rows) {
+    return rows > 1U && outputs < dense_fma_fill_warps;
+}
+static_assert(dense_fma_rows_split(24, 8) && dense_fma_rows_split(128, 8) && dense_fma_rows_split(255, 2));
+static_assert(!dense_fma_rows_split(128, 1) && !dense_fma_rows_split(256, 8) && !dense_fma_rows_split(4608, 8));
+
 constexpr LaunchGeometry mapped_dense(unsigned blocks, unsigned rows) {
     return row_groups(blocks, rows, dense_warps * 32U);
 }

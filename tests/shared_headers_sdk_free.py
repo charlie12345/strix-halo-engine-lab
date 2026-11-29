@@ -10,6 +10,7 @@ HEADER_SUFFIXES = {".h", ".hpp", ".cuh", ".hh", ".hxx", ".inl"}
 NATIVE_PREFIXES = ("include/strix/cuda/", "include/strix/hip_", "src/core/lowprec_hip/")  # HIP low-precision bodies
 # Native bindings and kernel bodies sharing directories with neutral contracts.
 NATIVE_HEADERS = {
+    "src/hip_ds41_carry_restore.hpp",  # HIP-only carry restoration kernel.
     "include/strix/cuda_core/attention.hpp",
     "include/strix/cuda_core/attention_step_lanes.hpp",
     "include/strix/cuda_core/dense.hpp",

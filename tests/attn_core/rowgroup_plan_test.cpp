@@ -1,4 +1,5 @@
 #include "attn_core/rowgroup_plan.hpp"
+#include "attn_core/causal_prefill_order.hpp"
 
 #include <array>
 #include <cstdint>
@@ -25,6 +26,18 @@ static_assert(rg::workspace_bytes<Layout>(3) == 328);
 }  // namespace
 
 int main() {
+    std::array<bool, 35> visited{};
+    unsigned previous = 7;
+    for (unsigned job = 0; job < visited.size(); ++job) {
+        const auto tile = strix::attn_core::longest_first_tile(job, 7, 5);
+        if (tile.row_block >= 7 || tile.head >= 5 || tile.row_block > previous ||
+            visited[tile.row_block * 5 + tile.head]) {
+            std::fputs("causal prefill tile order FAIL\n", stderr);
+            return EXIT_FAILURE;
+        }
+        visited[tile.row_block * 5 + tile.head] = true;
+        previous = tile.row_block;
+    }
     alignas(std::uint32_t) std::array<std::uint8_t, rg::workspace_bytes<Layout>(3)> workspace{};
     const auto layout = rg::carve<Layout>(workspace.data(), 3);
     if (static_cast<void*>(layout.tok) != workspace.data() ||

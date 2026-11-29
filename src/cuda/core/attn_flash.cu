@@ -11,6 +11,7 @@
 #include "attn_lanes.cuh"
 
 #include "common.cuh"
+#include "attn_core/causal_prefill_order.hpp"
 #include "attn_core/masks.hpp"
 #include "attn_core/prepared_step.hpp"
 #include "attn_core/relative_bias.hpp"
@@ -205,7 +206,8 @@ static_assert(kPW == 16U && kPreparedProjectedBiasMaxExtent % 8U == 0U, "project
 constexpr std::uint32_t projected_smem_bytes(std::uint32_t extent) { return extent * kPW * 2U + 16U; }
 
 template <class LY, bool Prepared, bool Bf16Gate = false, bool Bidirectional = false, class Keys = ContiguousFlashKeys,
-          bool Projected = false, bool BiasAhead = false, bool Fp16 = false, bool QueryTwo = false, bool HeadRows = false>
+          bool Projected = false, bool BiasAhead = false, bool Fp16 = false, bool QueryTwo = false, bool HeadRows = false,
+          bool LongestFirst = false>
 __device__ __forceinline__ void flash_body(AttentionDims d, const float* q, GroupedView qv, const float* gate, GroupedView gv,
                                            const std::conditional_t<HeadRows, __half, __nv_bfloat16>* kc,
                                            const std::conditional_t<HeadRows, __half, __nv_bfloat16>* vc, std::uint32_t pos0,
@@ -227,9 +229,12 @@ __device__ __forceinline__ void flash_body(AttentionDims d, const float* q, Grou
         wlo = (k % per) * tail_w;
         wn = tail_w;
     }
-    const std::uint32_t qb = nqb - 1 - tile % nqb;  // heavy (late) blocks first
-    const std::uint32_t head = tile / nqb, G = d.heads / d.kv_heads;
-    const std::uint32_t kvh = HeadRows ? tile : head / G;
+    const auto mapped = [&] {
+        if constexpr (LongestFirst) return attn_core::longest_first_tile(tile, nqb, d.heads);
+        else return attn_core::CausalPrefillTile{nqb - 1U - tile % nqb, tile / nqb};
+    }();
+    const std::uint32_t qb = mapped.row_block, head = mapped.head;
+    const std::uint32_t G = d.heads / d.kv_heads, kvh = HeadRows ? tile : head / G;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, q4 = lane & 3;
     const std::uint32_t row_base = qb * QB, wrow0 = row_base + warp * 16;
     // Prepared forms: a warp whose 16 rows all lie at or past `rows` (the one-row step, verify-row and lane forms, planned
@@ -595,13 +600,13 @@ __global__ void __launch_bounds__(256, 1)
     flash_body<LY, false>(d, q, qv, gate, gv, kc, vc, pos0, rows, out, nqb, n_full, tail_w, {});
 }
 
-template <class LY, bool Bidirectional>
+template <class LY, bool Bidirectional, bool LongestFirst = false>
 __global__ void __launch_bounds__(256, 1)
     flash_prepared_kernel(AttentionDims d, PreparedBf16Flash prepared, const float* q,
                           const __nv_bfloat16* kc, const __nv_bfloat16* vc, std::uint32_t pos0,
                           std::uint32_t rows, float* out, std::uint32_t tiles) {
-    flash_body<LY, true, false, Bidirectional>(d, q, {rows, d.heads, d.head_dim}, nullptr, {}, kc, vc,
-                         pos0, rows, out, tiles, tiles * d.heads, 8, prepared);
+    flash_body<LY, true, false, Bidirectional, ContiguousFlashKeys, false, false, false, false, false, LongestFirst>(
+        d, q, {rows, d.heads, d.head_dim}, nullptr, {}, kc, vc, pos0, rows, out, tiles, tiles * d.heads, 8, prepared);
 }
 
 template <class LY>
@@ -619,13 +624,14 @@ flash_prepared_block_at_position_kernel(AttentionDims d, PreparedBf16Flash prepa
                                     first, rows, out, tiles, tiles * d.heads, 8U, prepared);
 }
 
-template <class LY>
+template <class LY, bool LongestFirst = false>
 __global__ void __launch_bounds__(256, 1)
     flash_prepared_projected_kernel(AttentionDims d, PreparedBf16Flash prepared, FlashProjection projection,
                                     const float* q, const __nv_bfloat16* kc, const __nv_bfloat16* vc, std::uint32_t pos0,
                                     std::uint32_t rows, float* out, std::uint32_t tiles) {
-    flash_body<LY, true, false, false, ContiguousFlashKeys, true>(d, q, {rows, d.heads, d.head_dim}, nullptr, {}, kc, vc,
-                         pos0, rows, out, tiles, tiles * d.heads, 8, prepared, {}, projection);
+    flash_body<LY, true, false, false, ContiguousFlashKeys, true, false, false, false, false, LongestFirst>(
+        d, q, {rows, d.heads, d.head_dim}, nullptr, {}, kc, vc, pos0, rows, out, tiles, tiles * d.heads, 8, prepared,
+        {}, projection);
 }
 
 template <class LY>
@@ -748,10 +754,15 @@ cudaError_t launch_flash_prepared(const AttentionDims& d, const PreparedBf16Flas
         return cudaGetLastError();
     }
     const auto tiles = (rows + QB - 1U) / QB;
-    if (auto e = cudaFuncSetAttribute(flash_prepared_kernel<LY, Bidirectional>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                      smem_bytes<LY>()); e != cudaSuccess) return e;
-    const device::LaunchGeometry geometry = device::decode_geometry::prepared_flash(tiles * d.heads, 1, smem_bytes<LY>());
-    flash_prepared_kernel<LY, Bidirectional><<<geometry.grid<dim3>(), geometry.block<dim3>(), geometry.shared_bytes, stream>>>(
+    auto kernel = flash_prepared_kernel<LY, Bidirectional>;
+    if constexpr (!Bidirectional) {
+        if (tiles > 1 && d.heads > 1 && prepared.window == 0 && attn_core::longest_first_prefill())
+            kernel = flash_prepared_kernel<LY, false, true>;
+    }
+    if (auto e = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes<LY>());
+        e != cudaSuccess) return e;
+    const auto geometry = device::decode_geometry::prepared_flash(tiles * d.heads, 1, smem_bytes<LY>());
+    kernel<<<geometry.grid<dim3>(), geometry.block<dim3>(), geometry.shared_bytes, stream>>>(
         d, prepared, q, k_cache, v_cache, pos0, rows, out, tiles);
     return cudaGetLastError();
 }
@@ -959,7 +970,7 @@ std::atomic<int> projected_optin_override{0};  // test seam: a smaller opt-in li
 // The dynamic shared-memory ceiling of one projected specialization on one device: set once, at the largest extent the
 // device's opt-in limit admits, and never changed again, so launches of different extents (other threads, other
 // streams) only ever read it. A refused setup is not remembered.
-template <class LY>
+template <class LY, bool LongestFirst>
 cudaError_t projected_ceiling(int& ceiling) {
     static std::mutex guard;
     static std::map<int, int> per_device;
@@ -972,7 +983,7 @@ cudaError_t projected_ceiling(int& ceiling) {
         if (auto e = cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device); e != cudaSuccess) return e;
         const int widest = smem_bytes<LY>() + static_cast<int>(projected_smem_bytes(kPreparedProjectedBiasMaxExtent));
         const int set = widest < optin ? widest : optin;
-        if (auto e = cudaFuncSetAttribute(flash_prepared_projected_kernel<LY>, cudaFuncAttributeMaxDynamicSharedMemorySize, set);
+        if (auto e = cudaFuncSetAttribute(flash_prepared_projected_kernel<LY, LongestFirst>, cudaFuncAttributeMaxDynamicSharedMemorySize, set);
             e != cudaSuccess) return e;
         found = per_device.emplace(device, set).first;
     }
@@ -984,11 +995,12 @@ cudaError_t projected_ceiling(int& ceiling) {
 // Every fallible host step of the projected launch: the dynamic shared memory of this extent must fit the ceiling.
 // A runtime failure is returned; `fits` false (with cudaSuccess) is the predictable refusal of a too-wide extent.
 template <class LY>
-cudaError_t projected_setup(std::uint32_t extent, int& smem, bool& fits) {
+cudaError_t projected_setup(std::uint32_t extent, int& smem, bool& fits, bool longest_first) {
     smem = smem_bytes<LY>() + static_cast<int>(projected_smem_bytes(extent));
     fits = false;
     int ceiling = 0;
-    if (auto e = projected_ceiling<LY>(ceiling); e != cudaSuccess) return e;
+    const auto status = longest_first ? projected_ceiling<LY, true>(ceiling) : projected_ceiling<LY, false>(ceiling);
+    if (status != cudaSuccess) return status;
     fits = smem <= ceiling;
     return cudaSuccess;
 }
@@ -1002,10 +1014,10 @@ template <class LY>
 cudaError_t launch_flash_projected(int smem, const AttentionDims& d, const PreparedBf16Flash& prepared,
                                    const FlashProjection& projection, const float* q, const __nv_bfloat16* k_cache,
                                    const __nv_bfloat16* v_cache, std::uint32_t pos0, std::uint32_t rows, float* out,
-                                   cudaStream_t stream) {
+                                   cudaStream_t stream, bool longest_first) {
     const auto tiles = (rows + QB - 1U) / QB;
-    flash_prepared_projected_kernel<LY><<<tiles * d.heads, 256, smem, stream>>>(d, prepared, projection, q, k_cache, v_cache,
-                                                                              pos0, rows, out, tiles);
+    const auto kernel = longest_first ? flash_prepared_projected_kernel<LY, true> : flash_prepared_projected_kernel<LY>;
+    kernel<<<tiles * d.heads, 256, smem, stream>>>(d, prepared, projection, q, k_cache, v_cache, pos0, rows, out, tiles);
     return cudaGetLastError();
 }
 
@@ -1040,16 +1052,17 @@ cudaError_t prepare_prepared_bf16_projected(const AttentionDims& d, const Prepar
         return cudaSuccess;
     int smem = 0;
     bool fits = false;
+    const bool longest_first = rows > QB && d.heads > 1 && prepared.window == 0 && attn_core::longest_first_prefill();
     bool four_stages = four_stage_prompt(pos0, rows, prepared.window);
     auto status = cudaSuccess;
     if (four_stages) {
-        status = projected_setup<SwzLayoutShape<128, 4>>(prepared.relative_extent, smem, fits);
+        status = projected_setup<SwzLayoutShape<128, 4>>(prepared.relative_extent, smem, fits, longest_first);
         four_stages = fits;
     }
     if (!four_stages && status == cudaSuccess) {
         status = pipe == FlashPipe::swz3
-            ? projected_setup<SwzLayoutShape<128>>(prepared.relative_extent, smem, fits)
-            : projected_setup<PadLayoutShape<128>>(prepared.relative_extent, smem, fits);
+            ? projected_setup<SwzLayoutShape<128>>(prepared.relative_extent, smem, fits, longest_first)
+            : projected_setup<PadLayoutShape<128>>(prepared.relative_extent, smem, fits, longest_first);
     }
     if (status != cudaSuccess) {
         declined = false;  // a runtime error, not a refusal
@@ -1060,6 +1073,7 @@ cudaError_t prepare_prepared_bf16_projected(const AttentionDims& d, const Prepar
     launch.pipe_ = pipe;
     launch.smem_bytes_ = smem;
     launch.four_stages_ = four_stages;
+    launch.longest_first_ = longest_first;
     launch.dims_ = d;
     launch.prepared_ = prepared;
     launch.projection_ = projection;
@@ -1090,14 +1104,14 @@ cudaError_t launch_prepared_bf16_projected(const PreparedProjectedLaunch& launch
     if (launch.four_stages_)
         return launch_flash_projected<SwzLayoutShape<128, 4>>(launch.smem_bytes_, launch.dims_, launch.prepared_, bound,
                                                               launch.q_, launch.k_cache_, launch.v_cache_, launch.pos0_,
-                                                              launch.rows_, launch.out_, stream);
+                                                              launch.rows_, launch.out_, stream, launch.longest_first_);
     if (launch.pipe_ == FlashPipe::swz3)
         return launch_flash_projected<SwzLayoutShape<128>>(launch.smem_bytes_, launch.dims_, launch.prepared_, bound,
                                                            launch.q_, launch.k_cache_, launch.v_cache_, launch.pos0_,
-                                                           launch.rows_, launch.out_, stream);
+                                                           launch.rows_, launch.out_, stream, launch.longest_first_);
     return launch_flash_projected<PadLayoutShape<128>>(launch.smem_bytes_, launch.dims_, launch.prepared_, bound, launch.q_,
                                                        launch.k_cache_, launch.v_cache_, launch.pos0_, launch.rows_,
-                                                       launch.out_, stream);
+                                                       launch.out_, stream, launch.longest_first_);
 }
 
 cudaError_t attention_prefill_prepared_bf16(const AttentionDims& d, const PreparedBf16Flash& prepared,

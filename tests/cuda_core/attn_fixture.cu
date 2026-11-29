@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -372,9 +373,54 @@ void flash_and_shadow() {
     compare("FAST8 prefill", context, ref, got);
     std::puts("k4c production-flash-e4m3 PASS");
 }
+void prepared_prefill_schedule(unsigned context, unsigned rows, unsigned window) {
+    constexpr unsigned heads = 24, kv_heads = 8, dim = 128;
+    const auto slots = window ? window + rows : context;
+    const auto cells = std::size_t{slots} * kv_heads * dim;
+    const auto elements = std::size_t{rows} * heads * dim;
+    Values values(239U);
+    Device<__nv_bfloat16> k(values.make<__nv_bfloat16>(cells, 1.75F));
+    Device<__nv_bfloat16> v(values.make<__nv_bfloat16>(cells, 0.75F));
+    Device<float> q(values.make<float>(elements, 2.75F)), out(elements);
+    Device<float> sink(values.make<float>(std::size_t{rows} * heads, 3.0F));
+    const incumbent::AttentionDims dims{heads, kv_heads, dim, 0.08838834764831844F, slots};
+    const incumbent::PreparedBf16Flash policy{nullptr, sink.data(), 0U, window, window != 0U};
+    const auto enqueue = [&] {
+        check(incumbent::attention_prefill_prepared_bf16(dims, policy, q.data(), k.data(), v.data(),
+                    context - rows, rows, out.data(), nullptr, incumbent::FlashPipe::swz3), "prepared prefill schedule");
+    };
+    out.poison();
+    enqueue();
+    cudaEvent_t begin{}, end{};
+    check(cudaEventCreate(&begin), "create start");
+    check(cudaEventCreate(&end), "create end");
+    check(cudaEventRecord(begin), "record start");
+    constexpr unsigned repeats = 10;
+    for (unsigned i = 0; i < repeats; ++i) enqueue();
+    check(cudaEventRecord(end), "record end");
+    check(cudaEventSynchronize(end), "wait for end");
+    float ms = 0.0F;
+    check(cudaEventElapsedTime(&ms, begin, end), "elapsed time");
+    check(cudaEventDestroy(begin), "destroy start");
+    check(cudaEventDestroy(end), "destroy end");
+    std::uint64_t hash = 14695981039346656037ULL;
+    for (const auto value : out.download()) {
+        if (!std::isfinite(value)) std::exit(EXIT_FAILURE);
+        hash = (hash ^ std::bit_cast<std::uint32_t>(value)) * 1099511628211ULL;
+    }
+    std::printf("schedule context=%u rows=%u window=%u digest=%016llx milliseconds=%.6f\n",
+                context, rows, window, static_cast<unsigned long long>(hash), ms / repeats);
+}
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--prepared-prefill") {
+        for (const unsigned context : {513U, 4096U, 32768U})
+            for (const unsigned rows : {129U, 257U})
+                for (const unsigned window : {0U, 512U})
+                    prepared_prefill_schedule(context, rows, window);
+        return EXIT_SUCCESS;
+    }
     for (unsigned context : {1U, 17U, 4096U, 8191U}) {
         prepared("inkling2-window", context, 24, 8, 1024, 1, incumbent::FlashPipe::pad2);
         prepared("prepared-full", context, 12, 3, 0, context < 3U ? context : 3U, incumbent::FlashPipe::swz3);

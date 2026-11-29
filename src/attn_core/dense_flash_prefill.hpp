@@ -1,5 +1,6 @@
 #pragma once
 
+#include "causal_prefill_order.hpp"
 #include "masks.hpp"
 // Shared FAST dense causal GQA flash-attention prefill core (f16/bf16 WMMA 16x16x16 -> FP32, FP32 online softmax).
 // Tile helpers (operand rounding, fragments, WMMA call) come from flash_tile.hpp (namespace tile, canonical).
@@ -163,8 +164,8 @@ struct SinkRebase {
 };
 
 // block_x is the work-group's row-block index: blockIdx.x for flash_prefill; a lanes grid (prepared_bf16_attention.hpp)
-// binds one single-block lane per blockIdx.x and passes 0. The split is always blockIdx.z, the KV head blockIdx.y.
-template <class P>
+// binds one single-block lane per blockIdx.x and passes 0. The split is always blockIdx.z.
+template <class P, bool LongestFirst = false>
 __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsigned splits, unsigned seg_tiles,
                                            unsigned block_x) {
     using S = typename P::Shape;
@@ -196,8 +197,12 @@ __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsign
         return;
     }
     const unsigned rows = P::rows(a), blocks = (rows + S::positions - 1U) / S::positions;
-    const unsigned block = blocks - 1U - block_x, kvh = blockIdx.y, row_base = block * S::positions;
     const unsigned p0 = P::position(a), window = P::window(a);
+    CausalPrefillTile tile_pos{blocks - 1U - block_x, blockIdx.y};
+    if constexpr (LongestFirst && !requires { P::key_range(a); }) {
+        if (window == 0U) tile_pos = longest_first_tile(blockIdx.y * blocks + block_x, blocks, gridDim.y);
+    }
+    const unsigned kvh = tile_pos.head, row_base = tile_pos.row_block * S::positions;
     const unsigned block_rows = min(S::positions, rows - row_base);
     const unsigned pos_first = p0 + row_base, pos_last = pos_first + block_rows - 1U;
     const auto key_range = [&] {
@@ -639,14 +644,14 @@ template <class P> constexpr unsigned waves_per_eu() {
     if constexpr (requires { P::kWavesPerEu; }) return P::kWavesPerEu;
     else return occupancy_target(P::Shape::frags, P::Shape::per_thread, terms_of<P>::value, P::Shape::waves);
 }
-template <class P>
+template <class P, bool LongestFirst = false>
 __global__ __launch_bounds__(P::Shape::threads) __attribute__((amdgpu_waves_per_eu(waves_per_eu<P>()))) void flash_prefill(
     typename P::Args a, float* ws, unsigned splits, unsigned seg_tiles) {
     if constexpr (requires { P::bind_device_step(a); }) {
         splits = P::bind_device_step(a);
         if (blockIdx.z >= splits) return;
     }
-    flash_body<P>(a, ws, splits, seg_tiles, blockIdx.x);
+    flash_body<P, LongestFirst>(a, ws, splits, seg_tiles, blockIdx.x);
 }
 
 // Split-K merge of one (row, head): D / 4 threads x 4 components, splits ascending.
@@ -715,6 +720,14 @@ inline std::conditional_t<CheckLaunch, hipError_t, void> launch(
     if (!ws) splits = 1;
     if (splits == 1U) seg_tiles = 0; // one segment: the direct path is bitwise the one-segment combine
     const dim3 grid((rows + S::positions - 1U) / S::positions, heads / S::group, splits);
+    if constexpr (!requires(typename P::Args args) { P::bind_device_step(args); } &&
+                  !requires(typename P::Args args) { P::key_range(args); }) {
+        if (grid.x > 1U && grid.y > 1U && splits == 1U && longest_first_prefill()) {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (flash_prefill<P, true>), grid, dim3(S::threads), 0, stream, a, ws, splits, seg_tiles);
+            if constexpr (CheckLaunch) return hipGetLastError();
+            else return;
+        }
+    }
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, flash_prefill<P>, grid, dim3(S::threads), 0, stream, a, ws, splits, seg_tiles);
     if constexpr (CheckLaunch) {
         if (const auto status = hipGetLastError(); status != hipSuccess) return status;

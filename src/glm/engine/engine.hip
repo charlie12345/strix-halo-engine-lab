@@ -33,6 +33,8 @@
 #include "core/hip_bf16_embedding_rows.hpp"
 #include "core/pointwise.hpp"
 #include "strix/host_memory.hpp"
+#include "strix/env_flags.hpp"
+#include "strix/host_phase_timing.hpp"
 #include "core/iu4.hpp"
 #include "core/null_perturb.hpp"
 #include "moe_core/int4_layer_policy.hpp"
@@ -2592,6 +2594,7 @@ struct Engine::Impl {
     bool reference_prefill_installed() const { return dynamic_cast<const ReferencePrefill*>(pf.get()) != nullptr; }
     // Chunked prefill through the PrefillPath (prefill): chunks of max_rows rows; head on the last row only.
     unsigned score_calls_ = 0;  // prefill calls of this process (score dump file index)
+    const bool piece_log = strix::envcfg::flag("STRIX_GLM_PF_PIECE_LOG", false, strix::EnvFlagMatch::exact);
     std::uint32_t prefill_chunked(std::uint32_t slot, std::span<const std::uint32_t> tokens, std::uint64_t pos0,
                                   const strix::session::EmbedSplice& embeds = {}) {
         if (tokens.empty()) throw std::invalid_argument("prefill: no tokens");
@@ -2612,7 +2615,9 @@ struct Engine::Impl {
             rows.resize(n);
             for (std::size_t i = 0; i < n; ++i) rows[i] = Row{slot, tokens[c0 + i], pos0 + c0 + i};
             embed_chunk = embeds.empty() ? strix::session::EmbedSplice{} : embeds.slice(c0, c0 + n);
-            layers_forward(rows, opt.layers, ForwardKind::Prefill);
+            strix::trace_prefill_piece(piece_log, "glm", opt.rank, score_calls_, n, pos0 + c0,
+                [&] { layers_forward(rows, opt.layers, ForwardKind::Prefill); },
+                [&] { hip_ok(hipStreamSynchronize(stream), "piece log sync"); });
         }
         const unsigned last = static_cast<unsigned>(rows.size() - 1);
         D::hc_final(X + static_cast<std::size_t>(last) * kHc * kHidden, hfin, 1, stream);

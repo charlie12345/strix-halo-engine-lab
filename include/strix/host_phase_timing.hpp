@@ -1,5 +1,7 @@
 #pragma once
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <map>
@@ -45,5 +47,22 @@ inline void host_phase_mark(const char* name, bool reset = false) {
         }
     }
     t.last = now;
+}
+
+// A piece may enqueue asynchronous work. Wait for its stream only when tracing is requested.
+template<class Run, class Synchronize>
+void trace_prefill_piece(bool enabled, const char* engine, unsigned rank, unsigned call, std::size_t rows,
+                         std::uint64_t position, Run&& run, Synchronize&& synchronize) {
+    if (!enabled) {
+        run();
+        return;
+    }
+    const auto start = std::chrono::steady_clock::now();
+    run();
+    synchronize();
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    std::fprintf(stderr, "rank %u %s-pf-piece call %u rows %zu ctx0 %llu %.1f ms (%.3f ms/row)\n",
+                 rank, engine, call, rows, static_cast<unsigned long long>(position), ms,
+                 ms / static_cast<double>(rows));
 }
 }  // namespace strix

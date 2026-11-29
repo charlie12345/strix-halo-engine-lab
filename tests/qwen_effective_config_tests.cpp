@@ -455,6 +455,21 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
         auto fixed=parse(one_cohort);
         expect(admit_http_batch_slots(fixed,one.slots,false)==1 && fixed.http_sampling_policy=="sample",
             "Qwen HTTP: a one-slot cohort samples");
+        // --serve-route auto (the default) serves batched HTTP through the cohort route unless the deployment needs
+        // what only the private route serves; private / cohort pin it.
+        auto route=parse(args);
+        expect(route.serve_route=="auto" && serve_route_cohort(route),"Qwen HTTP: the default route of a batched server is the cohort");
+        auto route_pinned=args;
+        route_pinned.insert(route_pinned.end(),{"--serve-route","private"});
+        expect(!serve_route_cohort(parse(route_pinned)),"Qwen HTTP: --serve-route private pins the private route");
+        route_pinned.back()="cohort";
+        expect(serve_route_cohort(parse(route_pinned)),"Qwen HTTP: --serve-route cohort pins the cohort route");
+        auto route_session=route;route_session.session_management_requested=true;
+        auto route_live=route;route_live.session_live_control=true;
+        auto route_build=route;route_build.http_build_slots_at_admission=true;
+        auto route_single=route;route_single.http_batch=0;
+        expect(!serve_route_cohort(route_session) && !serve_route_cohort(route_live) && !serve_route_cohort(route_build) &&
+               !serve_route_cohort(route_single),"Qwen HTTP: auto keeps the private route for session control, slot build and the single runner");
         // Only an explicit --http-sampling sample is a startup requirement; it runs on AUTO too.
         auto explicit_sample=automatic;
         explicit_sample.insert(explicit_sample.end(),{"--http-sampling","sample"});

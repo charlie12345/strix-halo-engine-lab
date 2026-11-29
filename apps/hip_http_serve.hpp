@@ -532,7 +532,8 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
     };
     serve::ApiService api(config, tokenizer, queue, options.context_tokens, samples);
     QwenHttpService service(options, api, session.runtime(), false, runner.slots(), [&] { return failed.load(); });
-    std::fputs("http serve route: cohort (shared multi-request decoder)\n", stderr);
+    std::fprintf(stderr, "http serve route: cohort (shared multi-request decoder; --serve-route %s)\n",
+                 std::string(options.serve_route).c_str());
     run_http_service(options, service, before_listen, scoped);
 }
 
@@ -616,7 +617,7 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
             return serve::ServeCapacity{runner.slots(), q.running, std::nullopt, q.queued};
         };
         std::atomic<bool> failed{false};
-        if (options.serve_route == "cohort") {
+        if (serve_route_cohort(options)) {
             serve_http_cohort(options, runner, tokenizer, queue, std::move(config), samples, failed, before_listen, scoped,
                               constraints);
             return;

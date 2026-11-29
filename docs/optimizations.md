@@ -377,7 +377,8 @@ and [qualification](engine/serving/ds41-prefix-cache-qualification.md).
 **Engine:** shared. **Control:** `--scl` / `STRIX_SCL`. **Default:** off.
 
 A training-free quality option outside the tiers: on a narrow logit margin it contrasts with an intermediate layer
-or scores a few drafted branches in one multi-row verify pass with rollback. Off runs the same programs.
+or scores a few drafted branches in scored verify windows that are discarded whole (keep 0). Off runs the same
+programs. Bound on the Inkling 2 Mini command line; its server resolves the value and declines it.
 See [SCL](optimizations/scl.md) and [adaptive depth](quality/adaptive-depth.md).
 
 - **Evidence:** Host tests cover the trigger, contrast, lookahead plan and LoopCD. No engine binds it yet; an unbound

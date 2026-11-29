@@ -15,10 +15,13 @@
 #include <vector>
 
 #ifndef _WIN32
+#include <cerrno>
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <utility>
 #include "qwen_prefill_request.hpp"
 #endif
 #include "qwen_prefill_request.hpp"
@@ -207,7 +210,7 @@ void test_high_descriptor() {
     const int high = ::fcntl(pair.a, F_DUPFD, 1200);
     CHECK(high >= 1200);
     CHECK(!strix::serve::wire_wait_readable(high, 10));
-    CHECK(::send(pair.b, "x", 1, 0) == 1);
+    CHECK(::write(pair.b, "x", 1) == 1);
     CHECK(strix::serve::wire_wait_readable(high, 1000));
     char c = 0;
     CHECK(strix::serve::wire_recv(high, &c, 1, 100) == 1 && c == 'x');
@@ -215,25 +218,32 @@ void test_high_descriptor() {
     ::close(high);
 }
 
-// Qwen service reader over a real socket pair. 
-std::string qwen_read(const std::string& wire, std::size_t max_body, strix::serve::HttpWireMessage& m, bool close_after = true,
-                      int deadline_ms = 60000) {
+// Qwen service reader over a real socket pair. The fixture owns the writer
+// endpoint, so closing it delivers EOF without needing socket shutdown.
+std::string qwen_read(const std::string& wire, std::size_t max_body, strix::serve::HttpWireMessage& m) {
     Pair pair;
-    std::thread writer([&] {
+    if (pair.b < 0) throw std::runtime_error("test socketpair failed");
+    const int flags = ::fcntl(pair.b, F_GETFL);
+    if (flags < 0 || ::fcntl(pair.b, F_SETFL, flags | O_NONBLOCK) < 0)
+        throw std::runtime_error("set HTTP test writer nonblocking");
+    std::jthread writer([&](std::stop_token stop) {
+        const int peer = std::exchange(pair.b, -1);
         std::size_t off = 0;
-        while (off < wire.size()) {
-            const auto k = ::send(pair.b, wire.data() + off, std::min<std::size_t>(wire.size() - off, 1U << 16U), MSG_NOSIGNAL);
+        while (off < wire.size() && !stop.stop_requested()) {
+            const auto k = ::write(peer, wire.data() + off, std::min<std::size_t>(wire.size() - off, 1U << 16U));
+            if (k < 0 && errno == EINTR) continue;
+            if (k < 0 && errno == EAGAIN) {
+                pollfd ready{peer, POLLOUT, 0};
+                (void)::poll(&ready, 1, 10);
+                continue;
+            }
             if (k <= 0) break;
             off += static_cast<std::size_t>(k);
         }
-        if (close_after) ::shutdown(pair.b, SHUT_WR);
+        ::close(peer);
     });
     std::string carry;
-    const std::string err = strix::serve::wire_read_message(pair.a, m, max_body, false, carry, deadline_ms);
-    ::shutdown(pair.a, SHUT_RDWR);
-    ::shutdown(pair.b, SHUT_RDWR);
-    writer.join();
-    return err;
+    return strix::serve::wire_read_message(pair.a, m, max_body, false, carry, 60000);
 }
 
 void test_qwen_reader() {
@@ -285,14 +295,13 @@ void test_qwen_reader() {
         Pair pair;
         std::atomic<bool> stop{false};
         std::thread writer([&] {
-            for (const char ch : trickle) if (::send(pair.b, &ch, 1, MSG_NOSIGNAL) != 1) return;
-            while (!stop.load()) { if (::send(pair.b, "a", 1, MSG_NOSIGNAL) != 1) return; std::this_thread::sleep_for(20ms); }
+            for (const char ch : trickle) if (::write(pair.b, &ch, 1) != 1) return;
+            while (!stop.load()) { if (::write(pair.b, "a", 1) != 1) return; std::this_thread::sleep_for(20ms); }
         });
         std::string carry;
         const std::string err = strix::serve::wire_read_message(pair.a, m, cap, false, carry, 300);
         const auto took = std::chrono::steady_clock::now() - begin;
         stop = true;
-        ::shutdown(pair.a, SHUT_RDWR);
         writer.join();
         CHECK(err == "request timed out");
         CHECK(took < 2000ms);

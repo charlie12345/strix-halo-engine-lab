@@ -4762,7 +4762,7 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         # Device bit fixture of the Strix pack expert launches against a plain reference on the host decoder's weights
         # (prints `sp3 expert fixture: rows=8 layers=1 mismatches=N`); not a ctest (needs a GPU).
         add_executable(strix-hip-microscaled-r1-sp-fixture tests/moe_core/microscaled_r1_sp_fixture_hip.hip)
-        target_link_libraries(strix-hip-microscaled-r1-sp-fixture PRIVATE strix_core)
+        target_link_libraries(strix-hip-microscaled-r1-sp-fixture PRIVATE strix_core strix-weight)
         strix_target_warnings(strix-hip-microscaled-r1-sp-fixture)
         target_compile_options(strix-hip-microscaled-r1-sp-fixture PRIVATE -O3 -mno-wavefrontsize64 -ffp-contract=off
             -fno-fast-math -fdenormal-fp-math=ieee -fhip-fp32-correctly-rounded-divide-sqrt)

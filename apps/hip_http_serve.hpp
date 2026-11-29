@@ -482,11 +482,9 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
     // startup acceptance, coupled by default, and request identity), so a seed draws the same ids on both routes.
     hooks.prepare = [samples, &options, &constraints, table](const serve::GenerationJob& job, serve::CohortRequest& request) {
         if (job.constraint) {
-            // greedy constrained requests on the MTP window route; logprobs and logit transforms stay on the private route
+            // greedy selections (response_format, thinking budget, logprobs, logit transforms) on the MTP window route
             if (job.sampling.temperature != 0.0)
                 throw std::invalid_argument("--serve-route cohort: a constraint with a temperature is unavailable");
-            if (job.constraint->logprobs || job.constraint->top_logprobs != 0 || job.constraint->transform.active())
-                throw std::invalid_argument("--serve-route cohort: constraint logprobs and logit transforms are unavailable");
             auto row = constraints.make(job.constraint);
             request.selection = std::shared_ptr<MtpSelectionTransaction>(row->window_transaction());
             request.selection_reads_logits = false;
@@ -513,17 +511,19 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
     };
     hooks.constraints = config.engine_constraints;  // built in prepare, run in the cohort pass (bind_selection)
     hooks.thinking_budget = config.engine_thinking_budget;
+    hooks.logprobs = config.engine_logprobs;
+    hooks.logit_transforms = config.engine_logit_transforms;
     serve::CohortSession session(queue, backend, std::move(cohort), std::move(hooks));
-    // The session's generic API fields (configure_api: sampling policy "reject", no constraints) are the engine's
-    // here: the startup sampling policy, and constraints / thinking budgets as the private route advertises them
-    // (computed by the caller). No logprobs, logit transforms or session routes on this route.
-    const bool constraints_on = config.engine_constraints, thinking_on = config.engine_thinking_budget;
+    // The session's generic API fields (configure_api) are the engine's here: the startup sampling policy, and the
+    // selections as the private route advertises them (computed by the caller). No session routes on this route.
+    const bool constraints_on = config.engine_constraints, thinking_on = config.engine_thinking_budget,
+               logprobs_on = config.engine_logprobs, transforms_on = config.engine_logit_transforms;
     session.configure_api(config);
     config.sampling_policy = options.http_sampling_policy;
     config.engine_constraints = constraints_on;
     config.engine_thinking_budget = thinking_on;
-    config.engine_logprobs = false;
-    config.engine_logit_transforms = false;
+    config.engine_logprobs = logprobs_on;
+    config.engine_logit_transforms = transforms_on;
     config.engine_routes = {};
     const auto extra = config.capabilities_extra;
     config.capabilities_extra = [extra](serve::Json& out) {

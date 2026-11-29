@@ -245,7 +245,13 @@ void decode_kv_resolution() {
     const auto fp4 = hp::resolve_decode_kv(p::Name::turbo, with({"--kv", "nvfp4"}));
     require(fp4.fp4 && !fp4.kv4 && !fp4.kv8 && fp4.split && fp4.kv.form == "kv-nvfp4-g16-row-pow2-v1",
             "decode kv: --kv nvfp4 = Fp4G16 shadow (NVFP4 row form values)");
-    for (const char* four : {"int4", "nvfp4", "k8v4"}) {
+    const auto rne = hp::resolve_decode_kv(p::Name::turbo, with({"--kv", "nvfp4-rne"}));
+    require(rne.fp4 && rne.split && rne.kv.form == "kv-nvfp4-g16-row-e4m3-rne-v1", "decode kv: RNE shadow is distinct");
+    require(rne.kv.source == hp::kvp::Source::explicit_option && rne.kv.precision == hp::kvp::Precision::nvfp4_rne &&
+                !fast.fp4 && !turbo.fp4 && turbo.kv.precision != hp::kvp::Precision::nvfp4_rne &&
+                fast.kv.precision != hp::kvp::Precision::nvfp4_rne,
+            "decode kv: RNE is explicit-only, no profile defaults to it");
+    for (const char* four : {"int4", "nvfp4", "k8v4", "nvfp4-rne"}) {
         bool no = false;
         try {
             (void)hp::resolve_decode_kv(p::Name::standard, with({"--kv", four}));

@@ -145,6 +145,7 @@ struct EngineOptions {
     // decode_int4 (--kv int4): the Int4G16 trait of the same shadow writer / split-K reader (values of kv-shadow-i4g16-v1, the HIP
     // Form::i4 shadow; signed nibbles x half scale per 16 features); identity suffix "-ki4"; exclusive with decode_nvfp4 / decode_attn8.
     bool decode_int4 = false;
+    bool nvfp4_rne = false;  // scale policy of the NVFP4 shadow when enabled (--kv nvfp4-rne; default false = pow2 scales)
     bool qual_null_order = false;  // gate control: swap the final two warp partials of output RMSNorm
     bool dense_activation = false;  // narrow MMA for selected trunk-window projections
     // Resident expanded prefill operands (strix/cuda_core/operand_cache_plan.hpp, shared dense_big core): each NVFP4 / q8_0 weight
@@ -178,7 +179,7 @@ struct EngineOptions {
         : std::string("-pf-") + pf_names[static_cast<unsigned>(o.prefill_arith)] + (o.prefill_attn8 ? "-a8" : "") +
               (o.prefill_gdn == PrefillGdn::chunk16 ? "-gdnc16" : o.prefill_gdn == PrefillGdn::chunk16tc ? "-gdnc16t2" : "") +
               (o.prefill_arith == PrefillArith::fast4 && o.prefill_hid == PrefillHid::bf16 ? "-h16" : "")) +
-          (o.decode_attn8 ? "-d8" : "") + (o.decode_nvfp4 ? "-kq4" : "") + (o.decode_int4 ? "-ki4" : "") + narrow_id + (o.qual_null_order ? "-null-rms-v1" : "");
+          (o.decode_attn8 ? "-d8" : "") + (o.decode_nvfp4 ? (o.nvfp4_rne ? "-kq4-rne" : "-kq4") : "") + (o.decode_int4 ? "-ki4" : "") + narrow_id + (o.qual_null_order ? "-null-rms-v1" : "");
     if (o.turbo_weights == TurboWeights::off) return "qwen35-cuda-exact-" + a + "-v1" + pf;
     // the FAST split policy changes the NVFP4 GEMV summation order (decode, verify and the exact prefill's split ranges)
     const std::string sk = o.nvfp4_split == split_k::Profile::fast ? "-skf1" : "";

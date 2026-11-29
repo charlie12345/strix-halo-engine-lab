@@ -672,7 +672,8 @@ namespace kvp = ::strix::session::kv_precision;
 // kv-shadow-i4g16-v1 = the HIP Form::i4 shadow; engine option decode_int4, identity -ki4), explicit only on CUDA as well (the
 // HIP TURBO verdict is a different engine; no CUDA gate yet), exact refuses it, the e4m3 levers go off as for nvfp4.
 inline constexpr kvp::Caps kKvCaps{"qwen35-cuda-dense", kvp::Precision::bf16,
-                                   kvp::bit(kvp::Precision::fp8) | kvp::bit(kvp::Precision::int4) | kvp::bit(kvp::Precision::nvfp4),
+                                   kvp::bit(kvp::Precision::fp8) | kvp::bit(kvp::Precision::int4) | kvp::bit(kvp::Precision::nvfp4) |
+                                       kvp::bit(kvp::Precision::nvfp4_rne),
                                    {}, "kv-e4m3-tok-v1 (e4m3 shadow, attn8)", "use --kv int4 / nvfp4 (4-bit) or --kv fp8"};
 inline constexpr std::string_view kKvLevers[] = {"decode_attn8", "prefill_attn8"};
 
@@ -693,7 +694,9 @@ inline kvp::Resolution resolve_kv(std::optional<Name> profile, const kvp::Reques
 }
 
 // Whether the resolved --kv selects the NVFP4 decode shadow (engine option decode_nvfp4).
-[[nodiscard]] inline bool kv_nvfp4(const kvp::Resolution& kv) noexcept { return kv.precision == kvp::Precision::nvfp4; }
+[[nodiscard]] inline bool kv_nvfp4(const kvp::Resolution& kv) noexcept {
+    return kv.precision == kvp::Precision::nvfp4 || kv.precision == kvp::Precision::nvfp4_rne;
+}
 // Whether the resolved --kv selects the Int4G16 trait of that shadow (engine option decode_int4).
 [[nodiscard]] inline bool kv_int4(const kvp::Resolution& kv) noexcept { return kv.precision == kvp::Precision::int4; }
 

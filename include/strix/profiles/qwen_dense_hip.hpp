@@ -384,7 +384,7 @@ namespace kvp = ::strix::session::kv_precision;
 // The 4-bit and mixed shadows use the same split-K walk. NVFP4 and K8V4 are explicit candidates.
 inline constexpr kvp::Caps kKvCaps{"qwen35-hip", kvp::Precision::bf16,
                                    kvp::bit(kvp::Precision::int8) | kvp::bit(kvp::Precision::int4) |
-                                       kvp::bit(kvp::Precision::nvfp4) | kvp::bit(kvp::Precision::k8v4),
+                                       kvp::bit(kvp::Precision::nvfp4) | kvp::bit(kvp::Precision::nvfp4_rne) | kvp::bit(kvp::Precision::k8v4),
                                    {}, {},
                                    "the HIP 8-bit KV form is --kv int8 (kv-shadow-i8g16-v1, split-K decode)",
                                    "kv-shadow-i8g16-v1"};
@@ -454,7 +454,7 @@ inline DecodeKvResolution resolve_decode_kv(sp::Name tier, const KvFlags& flags)
     }
     r.kv8 = r.kv.precision == kvp::Precision::int8;
     r.kv4 = r.kv.precision == kvp::Precision::int4;
-    r.fp4 = r.kv.precision == kvp::Precision::nvfp4;
+    r.fp4 = r.kv.precision == kvp::Precision::nvfp4 || r.kv.precision == kvp::Precision::nvfp4_rne;
     r.k8v4 = r.kv.precision == kvp::Precision::k8v4;
     if (flags.walk == DecodeWalk::split && tier == sp::Name::standard)
         throw kvp::RequestError("qwen35-hip: --decode-attn split refused: exact requires the exact decode walk; strix-kv: " +

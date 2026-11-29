@@ -246,7 +246,8 @@ int main(int argc, char** argv) try {
     opt.kv_bf16_tail = decode_kv.bf16_tail;
     opt.decode_kv = decode_kv.k8v4 ? strix::qwen35::DecodeKv::k8v4
                     : decode_kv.kv8 ? strix::qwen35::DecodeKv::kv8 : decode_kv.kv4 ? strix::qwen35::DecodeKv::kv4
-                    : decode_kv.fp4 ? strix::qwen35::DecodeKv::fp4 : decode_kv.split ? strix::qwen35::DecodeKv::split
+                    : decode_kv.fp4 ? (decode_kv.kv.precision == strix::session::kv_precision::Precision::nvfp4_rne
+                            ? strix::qwen35::DecodeKv::fp4_rne : strix::qwen35::DecodeKv::fp4) : decode_kv.split ? strix::qwen35::DecodeKv::split
                                                                      : strix::qwen35::DecodeKv::exact;
     apply_prefill_flags(pf, HipEngine::max_rows(), opt);
     const auto t_load0 = std::chrono::steady_clock::now();

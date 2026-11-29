@@ -200,8 +200,9 @@ __global__ void __launch_bounds__(256) mirror_q4_bf16_kernel(const std::uint16_t
     }
     unsigned word[2] = {0U, 0U};
     std::uint16_t scale = 0U;
-    if constexpr (F == cs::Form::fp4) {
+    if constexpr (cs::fp4(F)) {
         namespace rc = strix::kv::row_codec;
+        namespace kn = strix::attn::kv_nvfp4;
         constexpr auto K = strix::kv::Form::nvfp4_g16_row;
         unsigned gmax = 0U;
 #pragma unroll
@@ -220,13 +221,24 @@ __global__ void __launch_bounds__(256) mirror_q4_bf16_kernel(const std::uint16_t
         if (!rc::finite(hmax)) {
             if (group_index % lanes == 0U)
                 atomicOr(failure, cs::flag_nonfinite);
+            if constexpr (F == cs::Form::fp4_rne) return;
         }
-        const int outer = rc::outer_exponent<K>(hmax);
-        const int e = rc::group_exponent<K>(gmax, outer) + outer;
-        scale = cs::pow2_bf16(e - 1);
+        if constexpr (F == cs::Form::fp4_rne) {
+            const int outer = kn::rne_outer_exponent(hmax);
+            const auto sc = kn::rne_scale_code(gmax, outer);
+            const float inner = kn::sf::e4m3(sc);
+            scale = kn::rne_hip_scale(sc, outer);
 #pragma unroll
-        for (unsigned j = 0; j < G; ++j)
-            word[j / 8U] |= unsigned(rc::code<K>(x[j], e, gmax == 0U)) << (4U * (j % 8U));
+            for (unsigned j = 0; j < G; ++j)
+                word[j / 8U] |= unsigned(kn::rne_code(x[j], outer, inner)) << (4U * (j % 8U));
+        } else {
+            const int outer = rc::outer_exponent<K>(hmax);
+            const int e = rc::group_exponent<K>(gmax, outer) + outer;
+            scale = cs::pow2_bf16(e - 1);
+#pragma unroll
+            for (unsigned j = 0; j < G; ++j)
+                word[j / 8U] |= unsigned(rc::code<K>(x[j], e, gmax == 0U)) << (4U * (j % 8U));
+        }
     } else {
         if (!live)
             return;

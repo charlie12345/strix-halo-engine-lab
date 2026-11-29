@@ -38,14 +38,14 @@ namespace strix::qwen35 {
 //   fp4    the same walk over the Fp4G16 shadow (values of kv-nvfp4-g16-row-pow2-v1, +20 KiB per position): `--kv nvfp4`.
 //   k8v4   Int8G16 keys / Int4G16 values (+28 KiB per position): `--kv k8v4`.
 // Every shadow read takes the same BF16 sink / recent tile policy (split_decode Args::bf16_head / bf16_tail).
-enum class DecodeKv : std::uint8_t { exact = 0, split = 1, kv8 = 2, kv4 = 3, fp4 = 4, k8v4 = 5 };
+enum class DecodeKv : std::uint8_t { exact = 0, split = 1, kv8 = 2, kv4 = 3, fp4 = 4, k8v4 = 5, fp4_rne = 6 };
 [[nodiscard]] constexpr const char* decode_kv_name(DecodeKv k) noexcept {
     return k == DecodeKv::kv8 ? "kv8" : k == DecodeKv::kv4 ? "kv4" : k == DecodeKv::fp4 ? "fp4"
-           : k == DecodeKv::k8v4 ? "k8v4" : k == DecodeKv::split ? "split" : "exact";
+           : k == DecodeKv::k8v4 ? "k8v4" : k == DecodeKv::fp4_rne ? "fp4-rne" : k == DecodeKv::split ? "split" : "exact";
 }
 // Whether the decode walk reads a shadow of the BF16 cache.
 [[nodiscard]] constexpr bool decode_kv_shadow(DecodeKv k) noexcept {
-    return k == DecodeKv::kv8 || k == DecodeKv::kv4 || k == DecodeKv::fp4 || k == DecodeKv::k8v4;
+    return k == DecodeKv::kv8 || k == DecodeKv::kv4 || k == DecodeKv::fp4 || k == DecodeKv::fp4_rne || k == DecodeKv::k8v4;
 }
 
 struct HipEngineOptions {

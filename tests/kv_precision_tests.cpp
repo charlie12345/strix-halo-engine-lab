@@ -58,7 +58,7 @@ void words() {
     check(kvp::default_form(Precision::fp8) == "kv-e4m3-tok-v1" && kvp::default_form(Precision::int8) == "kv-int8-tok-v1" &&
               kvp::default_form(Precision::bf16) == "bf16",
           "default forms are strix/kv_storage.hpp's identities");
-    check(kHip.supported_text() == "bf16|int8" && kBf16Only.supported_text() == "bf16" && kCuda.supported_text() == "bf16|fp8|int4|nvfp4",
+    check(kHip.supported_text() == "bf16|int8" && kBf16Only.supported_text() == "bf16" && kCuda.supported_text() == "bf16|fp8|int4|nvfp4|nvfp4-rne",
           "supported list");
 }
 
@@ -237,6 +237,13 @@ void cuda_adapter() {
               cli.size() == 2 && cli[0] == std::pair<std::string, std::string>{"decode_attn8", "off"} &&
               cli[1] == std::pair<std::string, std::string>{"prefill_attn8", "off"},
           "--kv nvfp4 = NVFP4 shadow, explicit, e4m3 levers off");
+    cli.clear();
+    cli.clear();
+    const auto rne = qp::resolve_kv(Name::fast, request("nvfp4-rne"), qp::Route::windows, cli);
+    check(qp::kv_nvfp4(rne) && rne.form == "kv-nvfp4-g16-row-e4m3-rne-v1" &&
+              rne.source == kvp::Source::explicit_option, "--kv nvfp4-rne has distinct explicit identity");
+    check(refusal([&] { (void)qp::resolve_kv(Name::standard, request("nvfp4-rne"), qp::Route::windows, cli); })
+              .find("--kv nvfp4-rne refused: exact requires native KV") != std::string::npos, "exact refuses RNE shadow");
     cli.clear();
     check(!qp::kv_nvfp4(qp::resolve_kv(Name::fast, request("fp8"), qp::Route::windows, cli)) &&
               !qp::kv_nvfp4(qp::resolve_kv(Name::fast, {}, qp::Route::windows, cli)),

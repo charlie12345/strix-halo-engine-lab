@@ -303,6 +303,7 @@ int main(int argc, char** argv) {
         qp::observe_kv(kv, *resolved);
         opt.decode_nvfp4 = qp::kv_nvfp4(kv);  // --kv nvfp4: NVFP4 K/V shadow read by decode / verify attention (FAST class kq4)
         opt.decode_int4 = qp::kv_int4(kv);    // --kv int4: Int4G16 trait of that shadow (TURBO class ki4)
+        opt.nvfp4_rne = kv.precision == strix::session::kv_precision::Precision::nvfp4_rne;
         if ((opt.decode_attn8 || opt.decode_nvfp4 || opt.decode_int4) && !regime.linear_session)
             throw std::invalid_argument("--decode-attn8/--kv fp8/--kv int4/--kv nvfp4: token-tree verification needs the BF16 KV path");
         std::fputs((qp::describe(*resolved) + "  kv: " + kv.receipt() + "\n").c_str(), stderr);

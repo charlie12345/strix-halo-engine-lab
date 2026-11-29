@@ -20,7 +20,9 @@
 // even feature low) at row * head_dim / 2, then one half scale per 16 features at scale_offset + row * head_dim / 8 bytes
 // (int4_layout). Value = widen(nibble) * half(scale), encoded by cache_shadow::encode_group4 from the BF16 row.
 #include "strix/attn/cache_shadow.hpp"
+#include "strix/attn/kv_nvfp4_rne.hpp"
 #include "strix/kv_storage.hpp"
+#include "strix/session/kv_row_codec.hpp"
 #include "strix/weight/formats/scalar_float.hpp"
 
 #include <cstdint>

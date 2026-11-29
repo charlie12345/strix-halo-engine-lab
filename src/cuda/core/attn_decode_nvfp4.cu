@@ -49,7 +49,7 @@ __device__ __forceinline__ std::uint32_t row_pos(const DecodeRows& rp, std::uint
 // One warp per (position slot i, kv head, plane): the shared codec body on that head row.
 __global__ void __launch_bounds__(32) shadow_kernel(AttentionDims d, const std::uint16_t* kc, const std::uint16_t* vc, kv::PlaneLayout lay,
                                                     std::uint8_t* kb, std::uint8_t* vb, unsigned* failure, std::uint32_t pos_begin,
-                                                    DecodeRows rp, bool by_rows, bool int4) {
+                                                    DecodeRows rp, bool by_rows, bool int4, bool rne) {
     const std::uint32_t item = blockIdx.x, plane = item & 1U, h = (item >> 1U) % d.kv_heads, i = (item >> 1U) / d.kv_heads;
     const std::uint32_t position = by_rows ? row_pos(rp, i) : pos_begin + i;
     if (position >= d.max_positions) return;
@@ -70,7 +70,10 @@ __global__ void __launch_bounds__(32) shadow_kernel(AttentionDims d, const std::
         return;
     }
     auto* outer = reinterpret_cast<float*>(base + lay.outer_offset) + row;
-    pack::detail::pack_head<kv::Form::nvfp4_g16_row, true>(src, d.head_dim, base + row * lay.row.codes, scales, outer, failure);
+    if (rne)
+        pack::detail::pack_head<kv::Form::nvfp4_g16_row, true, true>(src, d.head_dim, base + row * lay.row.codes, scales, outer, failure);
+    else
+        pack::detail::pack_head<kv::Form::nvfp4_g16_row, true>(src, d.head_dim, base + row * lay.row.codes, scales, outer, failure);
 }
 
 template <unsigned PER>
@@ -310,7 +313,7 @@ cudaError_t kv_shadow_nvfp4(const AttentionDims& d, const __nv_bfloat16* k_cache
         return cudaErrorInvalidValue;
     shadow_kernel<<<count * d.kv_heads * 2U, 32, 0, stream>>>(d, reinterpret_cast<const std::uint16_t*>(k_cache),
                                                               reinterpret_cast<const std::uint16_t*>(v_cache), *lay, sh.k, sh.v, sh.failure,
-                                                              pos_begin, DecodeRows{nullptr, nullptr}, false, sh.int4);
+                                                              pos_begin, DecodeRows{nullptr, nullptr}, false, sh.int4, sh.rne);
     return cudaGetLastError();
 }
 
@@ -322,7 +325,7 @@ cudaError_t kv_shadow_nvfp4_rows(const AttentionDims& d, const __nv_bfloat16* k_
     if (rows == 0) return cudaSuccess;
     shadow_kernel<<<rows * d.kv_heads * 2U, 32, 0, stream>>>(d, reinterpret_cast<const std::uint16_t*>(k_cache),
                                                              reinterpret_cast<const std::uint16_t*>(v_cache), *lay, sh.k, sh.v, sh.failure, 0,
-                                                             DecodeRows{pos0_dev, rm.pos}, true, sh.int4);
+                                                             DecodeRows{pos0_dev, rm.pos}, true, sh.int4, sh.rne);
     return cudaGetLastError();
 }
 

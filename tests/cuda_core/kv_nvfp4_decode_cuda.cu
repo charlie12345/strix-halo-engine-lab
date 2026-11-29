@@ -38,8 +38,8 @@ template <class T> T* dev(const std::vector<T>& h) {
 }
 float bf16_value(std::uint16_t b) { return sf::u2f(std::uint32_t{b} << 16U); }
 
-int run(bool int4) {
-    std::puts(int4 ? "[int4]" : "[nvfp4]");
+int run(bool int4, bool rne) {
+    std::puts(int4 ? "[int4]" : rne ? "[nvfp4-rne]" : "[nvfp4]");
     cc::AttentionDims d;
     d.heads = 24, d.kv_heads = 4, d.head_dim = 256, d.scale = 1.0f / 16.0f, d.max_positions = 1280;
     const unsigned D = d.head_dim, P = d.max_positions, G = d.heads / d.kv_heads, last = 1099, rows_total = last + 1;
@@ -62,7 +62,7 @@ int run(bool int4) {
     CK(cudaMemset(kb, 0, plane));
     CK(cudaMemset(vb, 0, plane));
     CK(cudaMemset(failure, 0, 4));
-    const cc::KvShadowNvfp4 sh{kb, vb, failure, int4};
+    const cc::KvShadowNvfp4 sh{kb, vb, failure, int4, rne};
     auto* dk = reinterpret_cast<__nv_bfloat16*>(dev(kc));
     auto* dv = reinterpret_cast<__nv_bfloat16*>(dev(vc));
     // (1) writer: positions [0, 1000) by count, [1000, 1100) by the decode-row entry (device positions)
@@ -108,7 +108,26 @@ int run(bool int4) {
                 }
                 std::vector<std::uint8_t> codes(D / 2), scales(D / kn::group);
                 float outer = 0.0f;
-                rc::detail::pack_head<strix::kv::Form::nvfp4_g16_row, true>(std::span<const std::uint16_t>(&src[row * D], D), codes.data(), scales.data(), &outer);
+                const auto input = std::span(src).subspan(row * D, D);
+                if (rne) {
+                    unsigned amax = 0;
+                    for (auto bits : input) amax = std::max(amax, rc::magnitude(bits));
+                    const int exp = kn::rne_outer_exponent(amax);
+                    outer = sf::pow2f(exp);
+                    for (unsigned gidx = 0; gidx < scales.size(); ++gidx) {
+                        const auto block = input.subspan(gidx * kn::group, kn::group);
+                        unsigned gmax = 0;
+                        for (auto bits : block) gmax = std::max(gmax, rc::magnitude(bits));
+                        auto& sc = scales[gidx];
+                        sc = kn::rne_scale_code(gmax, exp);
+                        const float inner = sf::e4m3(sc);
+                        for (unsigned i = 0; i < block.size(); i += 2)
+                            codes[(gidx * kn::group + i) / 2U] =
+                                static_cast<std::uint8_t>(kn::rne_code(block[i], exp, inner) | (kn::rne_code(block[i + 1], exp, inner) << 4U));
+                    }
+                } else {
+                    rc::detail::pack_head<strix::kv::Form::nvfp4_g16_row, true>(input, codes.data(), scales.data(), &outer);
+                }
                 const float got_outer = reinterpret_cast<const float*>(out.data() + lay.outer_offset)[row];
                 bad += std::memcmp(codes.data(), out.data() + row * lay.row.codes, codes.size()) != 0;
                 bad += std::memcmp(scales.data(), out.data() + lay.scale_offset + row * lay.row.scales, scales.size()) != 0;
@@ -199,8 +218,8 @@ int run(bool int4) {
 int main() {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) return 77;
-    for (const bool int4 : {false, true})
-        if (const int rc = run(int4); rc != 0) return rc;
+    for (const auto [int4, rne] : {std::pair{false, false}, std::pair{true, false}, std::pair{false, true}})
+        if (const int rc = run(int4, rne); rc != 0) return rc;
     if (failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", failures);
         return 1;

@@ -365,7 +365,8 @@ constexpr attn_core::split_decode::Read decode_read(DecodeKv kv) {
     switch (kv) {
         case DecodeKv::kv8: return Read::kv8;
         case DecodeKv::kv4: return Read::i4;
-        case DecodeKv::fp4: return Read::fp4;
+        case DecodeKv::fp4:
+        case DecodeKv::fp4_rne: return Read::fp4;
         case DecodeKv::k8v4: return Read::k8v4;
         case DecodeKv::split:
         case DecodeKv::exact: return Read::bf16;
@@ -2147,6 +2148,9 @@ struct HipEngine::Impl {
                                                               y.v8_scale, kv8_fail, stream);
                     else if (opt.decode_kv == DecodeKv::fp4)
                         acs::mirror_q4_bf16<Form::fp4, 256>(y.k_cache, y.v_cache, from, rows, KW, k4, v4, y.k8_scale,
+                                                            y.v8_scale, kv8_fail, stream);
+                    else if (opt.decode_kv == DecodeKv::fp4_rne)
+                        acs::mirror_q4_bf16<Form::fp4_rne, 256>(y.k_cache, y.v_cache, from, rows, KW, k4, v4, y.k8_scale,
                                                             y.v8_scale, kv8_fail, stream);
                     else
                         acs::mirror_i8g16_bf16(y.k_cache, y.v_cache, from, rows, KW, y.k8, y.v8, y.k8_scale, y.v8_scale,

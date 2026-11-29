@@ -44,6 +44,33 @@ void layout() {
     check(strix::kv::bytes_per_token(kn::form, {kHeads, kDim}) == 2U * kHeads * 148U, "kv_storage bytes_per_token agrees (1184 B per token per layer)");
 }
 
+void rne_grid() {
+    // Fit the entire finite BF16 range into the common HIP/CUDA scale
+    // representation. The normal cases also check the scale against FP64.
+    for (unsigned b = 1; b < 0x7f80U; ++b) {
+        const int outer = kn::rne_outer_exponent(b);
+        const auto sc = kn::rne_scale_code(b, outer);
+        const auto inner = sf::e4m3(sc);
+        const auto d = kn::group_multiplier(sc, sf::pow2f(outer));
+        const double wanted = std::ldexp(static_cast<double>(bf16_value(static_cast<std::uint16_t>(b))), -outer) / 6.0;
+        if (sc > 1U && outer < 117) {
+            const double distance = std::abs(wanted - inner);
+            check(distance <= std::abs(wanted - sf::e4m3(static_cast<std::uint8_t>(sc - 1U))) &&
+                  (sc == 126U || distance <= std::abs(wanted - sf::e4m3(static_cast<std::uint8_t>(sc + 1U)))),
+                  "RNE scale is a nearest E4M3 value");
+        }
+        const auto half = bf16_value(kn::rne_hip_scale(sc, outer));
+        check(half * 2.0F == d && std::isfinite(6.0F * d), "HIP folded BF16 scale is exact and dequant stays finite");
+    }
+    constexpr float midpoint[] = {0.25F, 0.75F, 1.25F, 1.75F, 2.5F, 3.5F, 5.0F};
+    for (unsigned i = 0; i < std::size(midpoint); ++i) {
+        const unsigned even = (i + 1U) & ~1U;
+        const float x = midpoint[i] * 1.375F;
+        check(kn::rne_code(bf16_bits(x), 0, 1.375F) == even &&
+              kn::rne_code(bf16_bits(-x), 0, 1.375F) == (even | 8U), "scaled E2M1 midpoint is ties-to-even");
+    }
+}
+
 void policy() {
     // last = 1000: tile 0 holds the sink keys, tiles 2 and 3 hold keys of the last 256; only tile 1 (keys 256..511) reads the shadow
     check(kn::tile_from_bf16(0, 1000) && !kn::tile_from_bf16(256, 1000) && kn::tile_from_bf16(512, 1000) && kn::tile_from_bf16(768, 1000),
@@ -214,6 +241,7 @@ void int4_trait() {
 
 int main() {
     layout();
+    rne_grid();
     policy();
     bytes();
     codec_values();

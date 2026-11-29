@@ -82,13 +82,19 @@ STRIX_SCALAR_FLOAT_HD int e2m1_doubled(std::uint8_t c) {
     const int v = m < 5U ? static_cast<int>(m) : m == 5U ? 6 : m == 6U ? 8 : 12;
     return (c & 8U) != 0U ? -v : v;
 }
-// Round to nearest even over {0, .5, 1, 1.5, 2, 3, 4, 6}, saturate to +-6.
-STRIX_SCALAR_FLOAT_HD std::uint8_t e2m1_encode(float x) {
+// Round against scaled E2M1 midpoints. For a finite E4M3 scale the
+// midpoint products are exact, including ties in a BF16 source.
+STRIX_SCALAR_FLOAT_HD std::uint8_t e2m1_encode_scaled(float x, float scale) {
     const std::uint8_t sign = (f2u(x) >> 31U) != 0U ? 8U : 0U;
     const float a = x < 0.0F ? -x : x;
-    const std::uint8_t m = a <= 0.25F ? 0U : a < 0.75F ? 1U : a <= 1.25F ? 2U : a < 1.75F ? 3U : a <= 2.5F ? 4U
-        : a < 3.5F ? 5U : a <= 5.0F ? 6U : 7U;
+    const std::uint8_t m = a <= 0.25F * scale ? 0U : a < 0.75F * scale ? 1U : a <= 1.25F * scale ? 2U
+        : a < 1.75F * scale ? 3U : a <= 2.5F * scale ? 4U : a < 3.5F * scale ? 5U : a <= 5.0F * scale ? 6U : 7U;
     return static_cast<std::uint8_t>(m | sign);
+}
+
+// Round to nearest even over {0, .5, 1, 1.5, 2, 3, 4, 6}, saturate to +-6.
+STRIX_SCALAR_FLOAT_HD std::uint8_t e2m1_encode(float x) {
+    return e2m1_encode_scaled(x, 1.0F);
 }
 
 }  // namespace strix::weight::scalar_float

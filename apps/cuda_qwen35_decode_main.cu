@@ -331,6 +331,7 @@ int main(int argc, char** argv) {
         qp::observe_kv(kv, *resolved);
         opt.decode_nvfp4 = qp::kv_nvfp4(kv);  // --kv nvfp4: NVFP4 K/V shadow read by decode attention (FAST class kq4)
         opt.decode_int4 = qp::kv_int4(kv);    // --kv int4: Int4G16 trait of that shadow (TURBO class ki4)
+        opt.nvfp4_rne = kv.precision == strix::session::kv_precision::Precision::nvfp4_rne;
         // the prompt route: ONE host-side plan (qp::plan_prompt), executed after the engine's admission (qp::execute_route)
         qp::PromptRequest preq;
         preq.prompt_tokens = prompt.empty() ? static_cast<std::uint64_t>(prompt_len) + ctx_fill : prompt.size();

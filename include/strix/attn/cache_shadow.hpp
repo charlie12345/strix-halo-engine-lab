@@ -29,6 +29,7 @@
 // row p is valid iff tags[p] == p; checked once per row, a mismatch raises flag_tag).
 // Failure word: OR of flag_nonfinite = 1, flag_tag = 2, flag_overflow = 4. The shadow's bits are written either way; a
 // pass whose failure word is nonzero must not publish the converted rows.
+#include "strix/attn/kv_nvfp4_rne.hpp"
 #include "strix/session/kv_row_codec.hpp"
 #include "strix/numeric/f16_bits.hpp"
 
@@ -89,14 +90,17 @@ inline constexpr unsigned flag_nonfinite = 1U, flag_tag = 2U, flag_overflow = 4U
 inline constexpr unsigned group = 16U;  // Int8G16 features per scale
 
 // KV-format trait of a shadow reader (src/attn_core/shadow_kv_read.hpp): none = read the FP32 master, f16 = F16 form,
-// kv8 = Int8G16, i4 = Int4G16, fp4 = Fp4G16, k8v4 = Int8G16 keys and Int4G16 values.
-enum class Form : std::uint32_t { none = 0, f16 = 1, kv8 = 2, i4 = 3, fp4 = 4, k8v4 = 5 };
+// kv8 = Int8G16, i4 = Int4G16, fp4 = Fp4G16, k8v4 = Int8G16 keys and Int4G16 values, fp4_rne = Fp4G16 with E4M3 RNE
+// group scales (opt-in --kv nvfp4-rne).
+enum class Form : std::uint32_t { none = 0, f16 = 1, kv8 = 2, i4 = 3, fp4 = 4, k8v4 = 5, fp4_rne = 6 };
 // Identity of a shadow form (receipts, gate records).
 STRIX_CS_HD constexpr const char* name(Form f) {
     return f == Form::f16 ? "kv-shadow-f16-v1" : f == Form::kv8 ? "kv-shadow-i8g16-v1" : f == Form::i4 ? "kv-shadow-i4g16-v1"
-           : f == Form::fp4 ? "kv-nvfp4-g16-row-pow2-v1" : f == Form::k8v4 ? "kv-shadow-k8v4g16-v1" : "none";
+           : f == Form::fp4 ? "kv-nvfp4-g16-row-pow2-v1" : f == Form::k8v4 ? "kv-shadow-k8v4g16-v1"
+           : f == Form::fp4_rne ? kv_nvfp4::rne_name : "none";
 }
-STRIX_CS_HD constexpr bool four_bit(Form f) { return f == Form::i4 || f == Form::fp4; }
+STRIX_CS_HD constexpr bool fp4(Form f) { return f == Form::fp4 || f == Form::fp4_rne; }
+STRIX_CS_HD constexpr bool four_bit(Form f) { return f == Form::i4 || fp4(f); }
 STRIX_CS_HD constexpr Form plane_form(Form f, bool value) {
     return f == Form::k8v4 ? (value ? Form::i4 : Form::kv8) : f;
 }
@@ -283,15 +287,20 @@ STRIX_CS_HD inline unsigned encode_group4(const float* x, std::uint8_t* codes, s
 inline constexpr auto fp4_row_form = strix::kv::Form::nvfp4_g16_row;
 // One Fp4G16 head row of `dim` BF16 values (dim % 16 == 0): dim / 2 code bytes and dim / 16 exponent words, the steps of
 // strix/session/kv_row_codec.hpp for kv-nvfp4-g16-row-pow2-v1; returns flag_nonfinite for a non-finite value.
+template <Form Codec = Form::fp4>
 STRIX_CS_HD inline unsigned encode_fp4_head(const std::uint16_t* x, unsigned dim, std::uint8_t* codes, std::uint16_t* exps) {
     namespace rc = strix::kv::row_codec;
+    static_assert(fp4(Codec));
     unsigned maximum = 0U;
     for (unsigned i = 0; i < dim; ++i) {
         const unsigned m = rc::magnitude(x[i]);
         maximum = m > maximum ? m : maximum;
     }
     const unsigned failure = rc::finite(maximum) ? 0U : flag_nonfinite;
-    const int outer = rc::outer_exponent<fp4_row_form>(maximum);
+    if constexpr (Codec == Form::fp4_rne)
+        if (failure != 0U) return failure;
+    const int outer = Codec == Form::fp4 ? rc::outer_exponent<fp4_row_form>(maximum)
+                                        : kv_nvfp4::rne_outer_exponent(maximum);
     for (unsigned g = 0; g < dim / group; ++g) {
         const std::uint16_t* gx = x + g * group;
         unsigned gmax = 0U;
@@ -299,11 +308,20 @@ STRIX_CS_HD inline unsigned encode_fp4_head(const std::uint16_t* x, unsigned dim
             const unsigned m = rc::magnitude(gx[j]);
             gmax = m > gmax ? m : gmax;
         }
-        const int e = rc::group_exponent<fp4_row_form>(gmax, outer) + outer;
-        exps[g] = pow2_bf16(e - 1);
-        for (unsigned j = 0; j < group; j += 2U)
-            codes[(g * group + j) / 2U] =
-                std::uint8_t(rc::code<fp4_row_form>(gx[j], e, gmax == 0U) | (rc::code<fp4_row_form>(gx[j + 1U], e, gmax == 0U) << 4U));
+        if constexpr (Codec == Form::fp4_rne) {
+            const auto scale = kv_nvfp4::rne_scale_code(gmax, outer);
+            exps[g] = kv_nvfp4::rne_hip_scale(scale, outer);
+            const float inner = kv_nvfp4::sf::e4m3(scale);
+            for (unsigned j = 0; j < group; j += 2U)
+                codes[(g * group + j) / 2U] = std::uint8_t(kv_nvfp4::rne_code(gx[j], outer, inner) |
+                                                          (kv_nvfp4::rne_code(gx[j + 1U], outer, inner) << 4U));
+        } else {
+            const int e = rc::group_exponent<fp4_row_form>(gmax, outer) + outer;
+            exps[g] = pow2_bf16(e - 1);
+            for (unsigned j = 0; j < group; j += 2U)
+                codes[(g * group + j) / 2U] =
+                    std::uint8_t(rc::code<fp4_row_form>(gx[j], e, gmax == 0U) | (rc::code<fp4_row_form>(gx[j + 1U], e, gmax == 0U) << 4U));
+        }
     }
     return failure;
 }
@@ -327,9 +345,9 @@ inline unsigned mirror_q4_bf16_ref(const std::uint16_t* k, const std::uint16_t* 
             const auto stride = code_bytes(form, width);
             std::uint8_t* codes = (plane == 0U ? ck : cv) + static_cast<std::size_t>(p) * stride;
             std::uint16_t* scales = (plane == 0U ? sk : sv) + static_cast<std::size_t>(p) * groups;
-            if constexpr (F == Form::fp4) {
+            if constexpr (fp4(F)) {
                 for (unsigned h = 0; h < width / head_dim; ++h)
-                    failure |= encode_fp4_head(src + h * head_dim, head_dim, codes + h * head_dim / 2U,
+                    failure |= encode_fp4_head<F>(src + h * head_dim, head_dim, codes + h * head_dim / 2U,
                                                scales + h * head_dim / group);
             } else {
                 for (unsigned g = 0; g < groups; ++g) {
@@ -351,7 +369,7 @@ template <Form F>
 STRIX_CS_HD inline float q4_value(const std::uint8_t* codes, const std::uint16_t* scales, unsigned i) {
     static_assert(four_bit(F));
     const unsigned nibble = (codes[i / 2U] >> (4U * (i % 2U))) & 15U;
-    if constexpr (F == Form::fp4)
+    if constexpr (fp4(F))
         return Fp4G16::decode(nibble, bf16_value(scales[i / group]));
     else
         return Int4G16::decode(Int4G16::widen(nibble), F16::decode(scales[i / group]));

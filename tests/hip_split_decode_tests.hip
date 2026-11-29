@@ -233,8 +233,8 @@ int run(unsigned positions, unsigned rows, std::mt19937& rng, int& failures) {
 // 5. The 4-bit shadows: writer bytes and reads, the steps of run() over the form's decoded values.
 template <cs::Form F>
 int run_q4(unsigned positions, unsigned rows, std::mt19937& rng, int& failures) {
-    constexpr sd::Read Read = F == cs::Form::i4 ? sd::Read::i4 : F == cs::Form::fp4 ? sd::Read::fp4 : sd::Read::k8v4;
-    const char* form = F == cs::Form::i4 ? "i4" : F == cs::Form::fp4 ? "fp4" : "k8v4";
+    constexpr sd::Read Read = F == cs::Form::i4 ? sd::Read::i4 : (F == cs::Form::fp4 || F == cs::Form::fp4_rne) ? sd::Read::fp4 : sd::Read::k8v4;
+    const char* form = F == cs::Form::i4 ? "i4" : F == cs::Form::fp4 ? "fp4" : F == cs::Form::fp4_rne ? "fp4-rne" : "k8v4";
     std::normal_distribution<float> n01(0.0F, 1.0F);
     std::vector<std::uint16_t> hk(std::size_t(positions) * Width), hv(hk.size());
     for (std::size_t i = 0; i < hk.size(); ++i) {
@@ -432,7 +432,8 @@ int main() {
     if (nonfinite(failures) != 0)
         return 1;
     for (const auto& c : cases)
-        if (run_q4<cs::Form::i4>(c[0], c[1], rng, failures) != 0 || run_q4<cs::Form::fp4>(c[0], c[1], rng, failures) != 0)
+        if (run_q4<cs::Form::i4>(c[0], c[1], rng, failures) != 0 || run_q4<cs::Form::fp4>(c[0], c[1], rng, failures) != 0 ||
+            run_q4<cs::Form::fp4_rne>(c[0], c[1], rng, failures) != 0)
             return 1;
     for (const auto& c : cases)
         if (run_q4<cs::Form::k8v4>(c[0], c[1], rng, failures) != 0)

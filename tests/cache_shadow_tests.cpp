@@ -20,6 +20,7 @@
 #include <limits>
 #include <random>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace cs = strix::attn::cache_shadow;
@@ -338,6 +339,28 @@ void q4_tests(std::mt19937& rng) {
     expect(cs::shadow_bytes(cs::Form::i4, 4U, 1024U) == 4U * 2U * (512U + 128U), "4-bit shadow bytes", 0U);
 }
 
+// --kv nvfp4 stays the power-of-two scale form (default arm of the encoder, unchanged); --kv nvfp4-rne (Form::fp4_rne) is a
+// separate opt-in form: full E4M3 group scales, its own identity, other bytes on a group whose amax / 6 is not a power of two.
+void nvfp4_rne_is_opt_in() {
+    expect(std::string(cs::name(cs::Form::fp4)) == "kv-nvfp4-g16-row-pow2-v1", "default fp4 identity is pow2", 0U);
+    expect(std::string(cs::name(cs::Form::fp4_rne)) == "kv-nvfp4-g16-row-e4m3-rne-v1", "rne identity", 0U);
+    std::array<std::uint16_t, 32> x{};
+    for (unsigned i = 0; i < x.size(); ++i) x[i] = to_bf16(0.37F * float(int(i % 7U) - 3));
+    x[0] = to_bf16(3.1F);   // group 0 amax / 6 = 0.5167: pow2 scale 1.0 (ceil), E4M3 RNE keeps ~0.5
+    x[16] = to_bf16(-5.3F);
+    std::array<std::uint8_t, 16> c0{}, c1{}, c2{};
+    std::array<std::uint16_t, 2> e0{}, e1{}, e2{};
+    expect(cs::encode_fp4_head(x.data(), 32U, c0.data(), e0.data()) == 0U, "default encode ok", 0U);
+    expect(cs::encode_fp4_head<cs::Form::fp4>(x.data(), 32U, c1.data(), e1.data()) == 0U, "explicit fp4 encode ok", 0U);
+    expect(c0 == c1 && e0 == e1, "default encode == explicit pow2 form", 0U);
+    for (auto e : e0) expect((e & 0x7fU) == 0U, "default group scale is a power of two", e);
+    expect(cs::encode_fp4_head<cs::Form::fp4_rne>(x.data(), 32U, c2.data(), e2.data()) == 0U, "rne encode ok", 0U);
+    expect(c0 != c2 || e0 != e2, "rne form encodes differently", 0U);
+    bool full_scale = false;
+    for (auto e : e2) full_scale = full_scale || (e & 0x7fU) != 0U;
+    expect(full_scale, "rne group scale carries E4M3 mantissa bits", 0U);
+}
+
 // The portable half (strix/numeric/f16_bits.hpp, used where _Float16 is missing: MSVC hosts, nvcc) == the contract's half
 // on this compiler, and both == the FP64 binary16 definition: every bit pattern decodes exactly; every half, every midpoint
 // between neighbours (ties to the even code), one float ulp either side of it, overflow and random floats encode alike.
@@ -483,6 +506,7 @@ int main() {
         run(20U, t % 2U ? 512U : 256U, t % 5U, 8U + t % 8U, false, t % 7U == 3U, rng, "random");
     reader_tests(rng);
     q4_tests(rng);
+    nvfp4_rne_is_opt_in();
     portable_half_tests(rng);
     if (failures != 0) {
         std::fprintf(stderr, "cache_shadow_tests: %d failures\n", failures);

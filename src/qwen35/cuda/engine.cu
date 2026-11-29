@@ -1,5 +1,6 @@
 // Qwen3.8-27B dense family (`qwen35`) CUDA engine over the shared cuda_core. See include/strix/qwen35/cuda_engine.hpp.
 // Home: specific (model layer composition); all arithmetic is in src/cuda_core (shared).
+#include "strix/attn/kv_nvfp4_decode.hpp"
 #include "strix/device/graph_inspection.hpp"
 #include "strix/qwen35/cuda_engine.hpp"
 #include "strix/session/slot_book.hpp"
@@ -1310,7 +1311,7 @@ struct CudaEngine::Impl {
         auto* failure = alloc<unsigned>(1, true);
         for (std::uint32_t l = 0; l < c.layers; ++l) {
             cc::KvShadowNvfp4 sh;
-            if (L[l].attn) sh = {alloc<std::uint8_t>(bytes, true), alloc<std::uint8_t>(bytes, true), failure, opt.decode_int4};
+            if (L[l].attn) sh = {alloc<std::uint8_t>(bytes, true), alloc<std::uint8_t>(bytes, true), failure, opt.decode_int4, opt.nvfp4_rne};
             q4.push_back(sh);
         }
     }
@@ -2342,8 +2343,10 @@ void print_effective_config(const EngineOptions& o, const char* arith, std::FILE
     std::fprintf(f, "  decode-kv: %s\n",
                  o.decode_int4  ? "int4 (TURBO class ki4: split-K decode / verify over the Int4G16 K/V shadow of the BF16 cache, values of "
                                   "kv-shadow-i4g16-v1, first/last 256 keys from BF16, identity -ki4; slot batches and the MTP block keep BF16 attention)"
-                 : o.decode_nvfp4 ? "nvfp4 (FAST class kq4: split-K decode / verify over the NVFP4 K/V shadow of the BF16 cache, values of "
-                                  "kv-nvfp4-g16-row-pow2-v1, first/last 256 keys from BF16, identity -kq4; slot batches and the MTP block keep BF16 attention)"
+                 : o.decode_nvfp4 ? (o.nvfp4_rne ? "nvfp4-rne (FAST class kq4-rne: split-K decode / verify over the NVFP4 K/V shadow of the BF16 cache, values of "
+                                  "kv-nvfp4-g16-row-e4m3-rne-v1, first/last 256 keys from BF16, identity -kq4-rne; slot batches and the MTP block keep BF16 attention)"
+                                : "nvfp4 (FAST class kq4: split-K decode / verify over the NVFP4 K/V shadow of the BF16 cache, values of "
+                                  "kv-nvfp4-g16-row-pow2-v1, first/last 256 keys from BF16, identity -kq4; slot batches and the MTP block keep BF16 attention)")
                                 : "bf16 cache (no 4-bit shadow)");
     std::fprintf(f, "  decode-attn8: %s\n",
                  o.decode_attn8 ? "on (FAST class d8: decode/verify attention on e4m3 tensor cores over the e4m3 shadow, identity -d8; "

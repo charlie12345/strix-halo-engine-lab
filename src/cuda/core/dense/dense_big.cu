@@ -8,11 +8,13 @@
 // Shared memory rows are 32 bf16/f16 (64 B); the 8-byte unit u of a row is stored at u ^ ((row >> 1) & 1) so the LDS.64 fragment
 // reads (4 rows x 4 quad lanes per half warp) are conflict free.
 #include "strix/cuda_core/dense_big.hpp"
+#include "strix/cuda_core/dense_prefill.hpp"
 #include "strix/cuda_core/dense.hpp"
 #include "row_plan.hpp"
 #include "strix/attn/group_indexer.hpp"
 
 #include <algorithm>
+#include <array>
 #include <map>
 #include <mutex>
 #include <memory>
@@ -108,6 +110,16 @@ struct BigArgs {
     const float* rscale;        // f8 kernel: per activation row dequant scale
 };
 
+namespace pf = ::strix::core::dense_prefill;
+
+struct RowE4m3Args {
+    unsigned char* output;
+    const unsigned* activation_failure;
+    const unsigned* weight_failure;
+    std::size_t activation_row, weight_row, output_row, activation_scale_row, weight_scale_row;
+    bool bf16_output;
+};
+
 __device__ __forceinline__ void cp8(std::uint32_t smem_addr, const void* g) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8;" ::"r"(smem_addr), "l"(g));
 }
@@ -167,10 +179,10 @@ __device__ __forceinline__ void load_unit(const BigArgs& a, std::uint16_t* sbase
 // FAST4 tile GEMM: +0.19-0.20 ms per residual launch, rtx_dense3 11-18). Each element is read and written only by the thread
 // that owns its accumulator, so a mt group's aux loads all go before its stores (f8 row scales are hoisted by the caller): the
 // same operations on the same values, bitwise equal.
-template <int NT, bool RoundBf16 = false, int MT = 4, class Value>
+template <int NT, bool RoundBf16 = false, int MT = 4, bool RowScaled = false, class Value>
 __device__ __forceinline__ void big_epilogue(const BigArgs& a, std::uint32_t o0, std::uint32_t r0, int wm, int wn, int g, int q,
-                                             const Value& value) {
-    const bool use_aux = a.epi == 1 || a.epi == 2;
+                                             const Value& value, const RowE4m3Args* row_args = nullptr) {
+    const bool use_aux = !RowScaled && (a.epi == 1 || a.epi == 2);
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt) {
         float av[2][NT][2];
@@ -195,9 +207,17 @@ __device__ __forceinline__ void big_epilogue(const BigArgs& a, std::uint32_t o0,
                     const std::uint32_t r = r0 + wn * NT * 8 + nt * 8 + 2 * q + j;
                     if (r >= a.rows) continue;
                     float v = value(mt, nt, h * 2 + j, j);
-                    if (a.epi == 1) v = __fadd_rn(av[h][nt][j], v);
-                    else if (a.epi == 2) v = __fmul_rn(cc_silu(av[h][nt][j]), v);
-                    a.y[static_cast<std::size_t>(r) * a.out + o] = RoundBf16 ? attn::group_indexer::bf16_round(v) : v;
+                    if constexpr (RowScaled) {
+                        auto* dst = row_args->output + static_cast<std::size_t>(r) * row_args->output_row;
+                        if (row_args->bf16_output)
+                            reinterpret_cast<std::uint16_t*>(dst)[o] = weight::scalar_float::bf16_encode(v);
+                        else
+                            reinterpret_cast<float*>(dst)[o] = v;
+                    } else {
+                        if (a.epi == 1) v = __fadd_rn(av[h][nt][j], v);
+                        else if (a.epi == 2) v = __fmul_rn(cc_silu(av[h][nt][j]), v);
+                        a.y[static_cast<std::size_t>(r) * a.out + o] = RoundBf16 ? attn::group_indexer::bf16_round(v) : v;
+                    }
                 }
         }
     }
@@ -524,6 +544,144 @@ bool dense_big_fast8_supported() {
 #else
     return false;
 #endif
+}
+
+namespace {
+
+constexpr std::size_t kMaxE4m3Dimension = 0x7fffff00U;
+
+struct E4m3Range {
+    std::uintptr_t begin{}, end{};
+    explicit operator bool() const { return begin != 0U; }
+};
+
+E4m3Range e4m3_range(const void* ptr, std::size_t rows, std::size_t stride, std::size_t width,
+                     std::size_t alignment) {
+    const auto address = reinterpret_cast<std::uintptr_t>(ptr);
+    const auto available = std::numeric_limits<std::uintptr_t>::max() - address;
+    if (!address || address % alignment != 0U || !rows || !width || stride < width ||
+        stride % alignment != 0U || width > available || rows - 1U > (available - width) / stride) return {};
+    return {address, address + (rows - 1U) * stride + width};
+}
+
+bool overlaps(E4m3Range a, E4m3Range b) { return a.begin < b.end && b.begin < a.end; }
+
+using E4m3Ranges = std::array<E4m3Range, 3>;
+
+E4m3Ranges e4m3_ranges(const lowprec::OperandView& view, const unsigned* failure, std::size_t rows, std::size_t padded_k) {
+    if (view.outer_scales || view.metadata || view.plane_stride_bytes != 0U || view.scale_plane_stride_bytes != 0U ||
+        view.column_stride_bytes != 0U) return {};
+    return {e4m3_range(view.data, rows, view.row_stride_bytes, padded_k, 8U),
+            e4m3_range(view.scales, rows, view.scale_row_stride_bytes, sizeof(float), alignof(float)),
+            e4m3_range(failure, 1U, sizeof(unsigned), sizeof(unsigned), alignof(unsigned))};
+}
+
+bool valid_ranges(const E4m3Ranges& ranges) {
+    return ranges[0] && ranges[1] && ranges[2] && !overlaps(ranges[0], ranges[1]) &&
+           !overlaps(ranges[0], ranges[2]) && !overlaps(ranges[1], ranges[2]);
+}
+
+}  // namespace
+
+cudaError_t dense_big_pack_e4m3_rows(const void* source, std::size_t source_stride_bytes, lowprec::Format source_format,
+                                    std::size_t rows, std::size_t k, DenseE4m3Image image, cudaStream_t stream) {
+    if ((source_format != lowprec::Format::bf16 && source_format != lowprec::Format::fp32) ||
+        !rows || rows > kMaxE4m3Dimension || !k || k > kMaxE4m3Dimension) return cudaErrorInvalidValue;
+    const std::size_t padded_k = pf::row_e4m3_padded_k(k);
+    const auto source_size = lowprec::format_info(source_format).block_bytes;
+    if (k > std::numeric_limits<std::size_t>::max() / source_size) return cudaErrorInvalidValue;
+    const auto input = e4m3_range(source, rows, source_stride_bytes, k * source_size, source_size);
+    const auto dst = e4m3_ranges(image.view(), image.failure, rows, padded_k);
+    if (!input || !valid_ranges(dst) || std::ranges::any_of(dst, [&](auto r) { return overlaps(r, input); }))
+        return cudaErrorInvalidValue;
+    if (!dense_big_fast8_supported()) return cudaErrorNotSupported;
+    if (auto status = cudaMemsetAsync(image.failure, 0, sizeof(unsigned), stream); status != cudaSuccess) return status;
+    const auto grid = static_cast<unsigned>(rows);
+    const auto width = static_cast<unsigned>(k), packed_width = static_cast<unsigned>(padded_k);
+    if (source_format == lowprec::Format::bf16)
+        pack_row_e4m3<<<grid, 256, 0, stream>>>(static_cast<const std::uint16_t*>(source),
+            source_stride_bytes / source_size, width, packed_width, image);
+    else
+        pack_row_e4m3<<<grid, 256, 0, stream>>>(static_cast<const float*>(source),
+            source_stride_bytes / source_size, width, packed_width, image);
+    return cudaGetLastError();
+}
+
+cudaError_t dense_big_repack_e4m3_weights(lowprec::OperandView source, std::size_t rows, std::size_t k,
+                                        DenseE4m3Image image, cudaStream_t stream) {
+    if (!rows || rows > kMaxE4m3Dimension || !k || k > kMaxE4m3Dimension || source.outer_scales ||
+        source.metadata || source.plane_stride_bytes || source.scale_plane_stride_bytes ||
+        source.column_stride_bytes > 1U) return cudaErrorInvalidValue;
+    const auto padded_k = pf::row_e4m3_padded_k(k);
+    const auto codes = e4m3_range(source.data, rows, source.row_stride_bytes, k, 1U);
+    const auto scales = e4m3_range(source.scales, rows, source.scale_row_stride_bytes, sizeof(float), alignof(float));
+    const auto dst = e4m3_ranges(image.view(), image.failure, rows, padded_k);
+    if (!codes || !scales || overlaps(codes, scales) || !valid_ranges(dst) ||
+        std::ranges::any_of(dst, [&](auto r) { return overlaps(r, codes) || overlaps(r, scales); }))
+        return cudaErrorInvalidValue;
+    if (!dense_big_fast8_supported()) return cudaErrorNotSupported;
+    if (auto status = cudaMemsetAsync(image.failure, 0, sizeof(unsigned), stream); status != cudaSuccess) return status;
+    repack_row_e4m3<<<static_cast<unsigned>(rows), 256, 0, stream>>>(
+        source, static_cast<unsigned>(k), static_cast<unsigned>(padded_k), image);
+    return cudaGetLastError();
+}
+
+cudaError_t dense_big_e4m3_rows(const lowprec::Resolution<lowprec::GemmQContract>& route,
+                               std::span<const DenseE4m3Projection> projections, cudaStream_t stream) {
+    if (!pf::is_row_e4m3(route)) return cudaErrorNotSupported;
+    if (projections.empty()) return cudaErrorInvalidValue;
+    using C = Cfg8<4, 2, 3>;
+    const auto format = route.candidate.contract.output;
+    const auto output_size = lowprec::format_info(format).block_bytes;
+    const auto output_range = [output_size](const lowprec::GemmQArgs& a) {
+        if (a.output.plane_stride_bytes != 0U || a.n > std::numeric_limits<std::size_t>::max() / output_size)
+            return E4m3Range{};
+        return e4m3_range(a.output.data, a.m, a.output.row_stride_bytes, a.n * output_size, output_size);
+    };
+    for (std::size_t i = 0; i < projections.size(); ++i) {
+        const auto& a = projections[i].args;
+        if (!a.m || !a.n || !a.k || a.m > kMaxE4m3Dimension || a.n > kMaxE4m3Dimension || a.k > kMaxE4m3Dimension)
+            return cudaErrorInvalidValue;
+        const auto tiles_x = (a.n + C::Outputs - 1U) / C::Outputs;
+        const auto tiles_y = (a.m + C::BN - 1U) / C::BN;
+        const auto out = output_range(a);
+        if (!out || tiles_y > 0x7fffffffU / tiles_x) return cudaErrorInvalidValue;
+        for (std::size_t j = 0; j < projections.size(); ++j) {
+            const auto& other = projections[j];
+            const auto& b = other.args;
+            const auto k = pf::row_e4m3_padded_k(b.k);
+            const auto ra = e4m3_ranges(b.a, other.activation_failure, b.m, k);
+            const auto rb = e4m3_ranges(b.b, other.weight_failure, b.n, k);
+            const auto aliases = [out](auto r) { return overlaps(r, out); };
+            if (!valid_ranges(ra) || !valid_ranges(rb) || std::ranges::any_of(ra, aliases) ||
+                std::ranges::any_of(rb, aliases) || (j < i && overlaps(out, output_range(b))))
+                return cudaErrorInvalidValue;
+        }
+    }
+    if (!dense_big_fast8_supported()) return cudaErrorNotSupported;
+    if (const auto status = cudaFuncSetAttribute(big_kernel_f8_rows<4, 2, 3>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM); status != cudaSuccess) return status;
+    for (const auto& projection : projections) {
+        const auto& p = projection.args;
+        BigArgs a{};
+        a.A = static_cast<const std::uint16_t*>(p.b.data);
+        a.P = static_cast<const std::uint16_t*>(p.a.data);
+        a.scales = static_cast<const float*>(p.b.scales);
+        a.rscale = static_cast<const float*>(p.a.scales);
+        a.in = static_cast<std::uint32_t>(pf::row_e4m3_padded_k(p.k));
+        a.out = static_cast<std::uint32_t>(p.n);
+        a.rows = static_cast<std::uint32_t>(p.m);
+        a.tiles_x = (a.out + C::Outputs - 1U) / C::Outputs;
+        a.tiles_y = (a.rows + C::BN - 1U) / C::BN;
+        a.group = std::min(a.tiles_x, g_group);
+        const RowE4m3Args row_args{static_cast<unsigned char*>(p.output.data), projection.activation_failure,
+                                  projection.weight_failure, p.a.row_stride_bytes, p.b.row_stride_bytes,
+                                  p.output.row_stride_bytes, p.a.scale_row_stride_bytes, p.b.scale_row_stride_bytes,
+                                  format == lowprec::Format::bf16};
+        big_kernel_f8_rows<4, 2, 3><<<a.tiles_x * a.tiles_y, C::Threads, C::SMEM, stream>>>(a, row_args);
+        if (auto status = cudaGetLastError(); status != cudaSuccess) return status;
+    }
+    return cudaSuccess;
 }
 
 bool dense_big_supported(const DenseWeight& w) {

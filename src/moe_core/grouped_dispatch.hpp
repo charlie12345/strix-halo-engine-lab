@@ -364,6 +364,8 @@ struct DevicePlan {
     // form (Backend::small_form) and BF16 activations; it runs gate-up without the activation epilogue. A row's bits are
     // the same at every plan row count, so a binder selects it per launch class, never per row count.
     grouped_microscaled::Form form = grouped_microscaled::Form::bf16_tile;
+    // Per-projection scheduling from compatible measured W4A4 regimes.
+    grouped_w4a4::Tile gate_up_tile{}, down_tile{};
 };
 
 // Load-time admission of the W4A4 operand class for one layer's experts (stage copies need 16-byte code rows and 8-byte scale
@@ -519,6 +521,10 @@ inline typename Backend::Status enqueue_visit(
             // cannot hold the class's image (a two-term class on a one-term reservation, say) never runs the BF16 tile
             // under the class's name. MXFP8 layers take the deliberate BF16 route below.
             if (!nvfp4_image_fits<Config>(workspace.nvfp4, plan.rows, plan.activations)) return Backend::invalid_value;
+            if (!grouped_w4a4::valid_tile(plan.gate_up_tile) || gate_width % plan.gate_up_tile.outputs != 0U ||
+                (grouped_w4a4::w4a4_down(plan.activations) &&
+                 (!grouped_w4a4::valid_tile(plan.down_tile) || Config::hidden % plan.down_tile.outputs != 0U)))
+                return Backend::invalid_value;
             const auto rule = grouped_w4a4::scale_rule(plan.activations);
             // Token image: each token row is quantised once (plan.rows <= assignments rows, so the class's image bytes hold
             // it) and the gate/up projection reads it through the assignment -> token map; the rows of a token's
@@ -530,7 +536,7 @@ inline typename Backend::Status enqueue_visit(
                                             stream, rule);
             if (status != Backend::success) return status;
             status = Backend::launch_w4a4({gate_up, workspace.bf16.data(), hidden_image, plan.assignment_rows.data(),
-                                           gate_up_terms}, stream);
+                                           gate_up_terms, plan.gate_up_tile}, stream);
             if (status != Backend::success) return status;
             status = Config::Activation::launch({workspace.fp32.data(), workspace.bf16.data(), assignments,
                                                 Config::intermediate, gate_width, Config::intermediate, plan.failure}, stream);
@@ -549,7 +555,7 @@ inline typename Backend::Status enqueue_visit(
                                                 Config::intermediate, nullptr, assignments, Config::intermediate,
                                                 inner_image, plan.failure, down_terms}, stream, rule);
             if (status != Backend::success) return status;
-            status = Backend::launch_w4a4({down, workspace.bf16.data(), inner_image, nullptr, down_terms}, stream);
+            status = Backend::launch_w4a4({down, workspace.bf16.data(), inner_image, nullptr, down_terms, plan.down_tile}, stream);
             if (status != Backend::success) return status;
             return Config::Combine::launch(
                 {workspace.fp32.data(), Config::hidden, plan.combine_rows.data(), plan.assignment_weights.data(),

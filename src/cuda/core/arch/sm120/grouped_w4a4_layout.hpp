@@ -35,8 +35,20 @@ inline constexpr unsigned kOutputs = 128U, kRows = 128U, kStageInputs = 128U;
 inline constexpr unsigned kRowBytes = 80U, kCodeBytes = 64U, kScaleOffset = 64U, kScaleBytes = 8U;
 inline constexpr unsigned kWBytes = kOutputs * kRowBytes, kXBytes = kRows * kRowBytes;
 inline constexpr unsigned kStageBytes = kWBytes + kXBytes;
+inline constexpr unsigned kMaxSharedBytes = 99U * 1024U;
+constexpr unsigned tile_smem_bytes(unsigned outputs, unsigned rows, unsigned stages, unsigned terms) {
+    return stages * (outputs + terms * rows) * kRowBytes;
+}
+template <unsigned Outputs, unsigned Rows>
+struct TileLayout {
+    static constexpr unsigned threads = Outputs * 2U;
+    static constexpr unsigned row_fragments = Rows / 32U;
+    static constexpr unsigned weight_bytes = Outputs * kRowBytes;
+    static constexpr unsigned input_bytes = Rows * kRowBytes;
+    STRIX_GW4_HD static constexpr unsigned stage_size(unsigned terms) { return weight_bytes + terms * input_bytes; }
+};
 inline constexpr unsigned kSmem = kStages * kStageBytes;  // 81,920 B dynamic (sm_120: <= 99 KiB per CTA)
-static_assert(kSmem <= 99U * 1024U && kRowBytes % 16U == 0U && kScaleOffset % 16U == 0U);
+static_assert(kSmem <= kMaxSharedBytes && kRowBytes % 16U == 0U && kScaleOffset % 16U == 0U);
 // Two activation terms (one K sweep): a stage holds the weight block once and one activation block per term; three stages.
 STRIX_GW4_HD constexpr unsigned stage_bytes(unsigned terms) { return kWBytes + terms * kXBytes; }
 // Activation stage-copy extents of a slice with `rows` live rows (<= kRows), shared by the kernel and the host simulation: code
@@ -47,7 +59,7 @@ STRIX_GW4_HD constexpr unsigned code_copy_rows(unsigned rows) { return (rows + 1
 STRIX_GW4_HD constexpr unsigned scale_copy_rows(unsigned rows) { return (rows + 7U) & ~7U; }
 STRIX_GW4_HD constexpr unsigned stage_count(unsigned terms) { return terms == 1U ? kStages : 3U; }
 STRIX_GW4_HD constexpr unsigned smem_bytes(unsigned terms) { return stage_count(terms) * stage_bytes(terms); }
-static_assert(smem_bytes(1U) == kSmem && smem_bytes(2U) <= 99U * 1024U, "92,160 B for two terms");
+static_assert(smem_bytes(1U) == kSmem && smem_bytes(2U) <= kMaxSharedBytes, "92,160 B for two terms");
 
 // Copy plan of one stage: 2 + 2 terms code chunks (16 B) per thread (j 0, 1: weight rows; j >= 2: activation stage rows) and
 // scale chunks (8 B) c = thread + 256 j < 128 + 128 terms (c < 128: weight row c; else activation stage row c - 128). Activation
@@ -61,54 +73,69 @@ struct Chunk {
     unsigned row;
     unsigned part;  // 16-byte part of the row's 64 code bytes
 };
+template <unsigned Outputs = kOutputs>
 STRIX_GW4_HD Chunk code_chunk(unsigned thread, unsigned j) {
-    const unsigned c = thread + kThreads * j;
-    return c < 4U * kOutputs ? Chunk{false, c / 4U, c % 4U} : Chunk{true, (c - 4U * kOutputs) / 4U, c % 4U};
+    const unsigned c = thread + TileLayout<Outputs, kRows>::threads * j;
+    return c < 4U * Outputs ? Chunk{false, c / 4U, c % 4U} : Chunk{true, (c - 4U * Outputs) / 4U, c % 4U};
 }
 STRIX_GW4_HD bool has_scale_chunk(unsigned thread, unsigned j = 0U, unsigned terms = 1U) {
     return thread + kThreads * j < kOutputs + terms * kRows;
 }
+template <unsigned Outputs = kOutputs>
 STRIX_GW4_HD Chunk scale_chunk(unsigned thread, unsigned j = 0U) {
-    const unsigned c = thread + kThreads * j;
-    return c < kOutputs ? Chunk{false, c, 0U} : Chunk{true, c - kOutputs, 0U};
+    const unsigned c = thread + TileLayout<Outputs, kRows>::threads * j;
+    return c < Outputs ? Chunk{false, c, 0U} : Chunk{true, c - Outputs, 0U};
 }
+template <unsigned Outputs = kOutputs>
 STRIX_GW4_HD unsigned stage_offset(bool activation, unsigned row, unsigned byte) {
-    return (activation ? kWBytes : 0U) + row * kRowBytes + byte;
+    return (activation ? TileLayout<Outputs, kRows>::weight_bytes : 0U) + row * kRowBytes + byte;
 }
 
 // Warp w: wm = w & 1 (64-output half), wn = w >> 1 (32-row quarter). mt = m16 block (4 per warp), nt = n8 block (4 per warp).
-STRIX_GW4_HD unsigned warp_outputs(unsigned warp) { return (warp & 1U) * 64U; }
-STRIX_GW4_HD unsigned warp_rows(unsigned warp) { return (warp >> 1U) * 32U; }
+template <unsigned Outputs = kOutputs>
+STRIX_GW4_HD unsigned warp_outputs(unsigned warp) { return (warp % (Outputs / 64U)) * 64U; }
+template <unsigned Outputs = kOutputs, unsigned Rows = kRows>
+STRIX_GW4_HD unsigned warp_rows(unsigned warp) { return (warp / (Outputs / 64U)) * (Rows / 4U); }
 // ldmatrix row address supplied by `lane` (row, byte of 64-input block kb):
 //   A x4 of block mt: matrix j = lane / 8 -> rows + 8 (j & 1), half j >> 1  => registers {g lo, g + 8 lo, g hi, g + 8 hi}.
 //   B x4 of blocks 2 p, 2 p + 1: matrix j -> block 2 p + (j >> 1), half j & 1 => registers {2p lo, 2p hi, 2p+1 lo, 2p+1 hi}.
+template <unsigned Outputs = kOutputs>
 STRIX_GW4_HD unsigned ldsm_a_row(unsigned warp, unsigned mt, unsigned lane) {
-    return warp_outputs(warp) + 16U * mt + 8U * ((lane >> 3U) & 1U) + (lane & 7U);
+    return warp_outputs<Outputs>(warp) + 16U * mt + 8U * ((lane >> 3U) & 1U) + (lane & 7U);
 }
 STRIX_GW4_HD unsigned ldsm_a_byte(unsigned kb, unsigned lane) { return 32U * kb + 16U * (lane >> 4U); }
+template <unsigned Outputs = kOutputs, unsigned Rows = kRows>
 STRIX_GW4_HD unsigned ldsm_b_row(unsigned warp, unsigned p, unsigned lane) {
-    return warp_rows(warp) + 8U * (2U * p + (lane >> 4U)) + (lane & 7U);
+    return warp_rows<Outputs, Rows>(warp) + 8U * (2U * p + (lane >> 4U)) + (lane & 7U);
 }
 STRIX_GW4_HD unsigned ldsm_b_byte(unsigned kb, unsigned lane) { return 32U * kb + 16U * ((lane >> 3U) & 1U); }
 // E4M3 scale words (LDS.32): A row g + 8 (lane & 1) of block mt, B row g of block nt.
+template <unsigned Outputs = kOutputs>
 STRIX_GW4_HD unsigned a_scale_row(unsigned warp, unsigned mt, unsigned lane) {
-    return warp_outputs(warp) + 16U * mt + lane / 4U + 8U * (lane & 1U);
+    return warp_outputs<Outputs>(warp) + 16U * mt + lane / 4U + 8U * (lane & 1U);
 }
-STRIX_GW4_HD unsigned b_scale_row(unsigned warp, unsigned nt, unsigned lane) { return warp_rows(warp) + 8U * nt + lane / 4U; }
+template <unsigned Outputs = kOutputs, unsigned Rows = kRows>
+STRIX_GW4_HD unsigned b_scale_row(unsigned warp, unsigned nt, unsigned lane) {
+    return warp_rows<Outputs, Rows>(warp) + 8U * nt + lane / 4U;
+}
 STRIX_GW4_HD unsigned scale_byte(unsigned kb) { return kScaleOffset + 4U * kb; }
 // Accumulator acc[mt][nt][z] of lane (g, t): output g + 8 (z >> 1) of block mt, row 2 t + (z & 1) of block nt.
+template <unsigned Outputs = kOutputs>
 STRIX_GW4_HD unsigned acc_output(unsigned warp, unsigned mt, unsigned lane, unsigned z) {
-    return warp_outputs(warp) + 16U * mt + lane / 4U + 8U * (z >> 1U);
+    return warp_outputs<Outputs>(warp) + 16U * mt + lane / 4U + 8U * (z >> 1U);
 }
+template <unsigned Outputs = kOutputs, unsigned Rows = kRows>
 STRIX_GW4_HD unsigned acc_row(unsigned warp, unsigned nt, unsigned lane, unsigned z) {
-    return warp_rows(warp) + 8U * nt + 2U * (lane % 4U) + (z & 1U);
+    return warp_rows<Outputs, Rows>(warp) + 8U * nt + 2U * (lane % 4U) + (z & 1U);
 }
 // n8 blocks of the warp that hold live rows (0..4): a warp-uniform bound for the B loads and the MMAs.
+template <unsigned Outputs = kOutputs, unsigned Rows = kRows>
 STRIX_GW4_HD unsigned live_blocks(unsigned warp, unsigned rows) {
-    const unsigned first = warp_rows(warp);
+    const unsigned first = warp_rows<Outputs, Rows>(warp);
     if (rows <= first) return 0U;
     const unsigned n = (rows - first + 7U) / 8U;
-    return n < 4U ? n : 4U;
+    constexpr unsigned fragments = TileLayout<Outputs, Rows>::row_fragments;
+    return n < fragments ? n : fragments;
 }
 
 }  // namespace strix::cuda::core::grouped_w4a4::sm120

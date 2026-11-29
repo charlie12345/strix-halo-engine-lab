@@ -11,6 +11,7 @@
 // 4. Two-term rule r2@1: quantiser [term 1 | residual term] bitwise against the host rule, projection q1 W + q2 W (one K sweep)
 //    against the double reference.
 #include "cuda/core/grouped_w4a4.hpp"
+#include "cuda/core/arch/sm120/grouped_w4a4_layout.hpp"
 #include "cuda/core/mma_tile.cuh"
 
 #include <cuda_runtime.h>
@@ -153,6 +154,21 @@ struct Expert {
     packed::RowOrder order;
 };
 
+void check_tiles(gw::Args args, float* output, const std::vector<float>& incumbent, std::vector<float>& result) {
+    const auto bytes = incumbent.size() * sizeof(float);
+    for (unsigned rows : {64U, 128U}) {
+        for (unsigned outputs : {64U, 128U}) {
+            for (unsigned stages : {2U, 3U, 4U}) {
+                args.tile = {rows, outputs, stages};
+                CK(cudaMemset(output, 0xff, bytes));
+                CK(strix::cuda::core::grouped_w4a4::launch(args, nullptr));
+                CK(cudaMemcpy(result.data(), output, bytes, cudaMemcpyDeviceToHost));
+                check(std::memcmp(incumbent.data(), result.data(), bytes) == 0, "tile schedule preserves projection bits");
+            }
+        }
+    }
+}
+
 void correctness(std::mt19937& rng) {
     constexpr unsigned kOut = 256U, kTokens = 40U;
     const unsigned widths[2] = {2304U, 1152U};
@@ -294,6 +310,7 @@ void correctness(std::mt19937& rng) {
             CK(strix::cuda::core::grouped_w4a4::launch(margs, nullptr));
             CK(cudaMemcpy(again.data(), dout, out_bytes, cudaMemcpyDeviceToHost));
             check(std::memcmp(got.data(), again.data(), out_bytes) == 0, "128-row plan (row slices) bitwise the 64-row plan");
+            check_tiles(margs, dout, got, again);
             CK(cudaFree(dmerged));
         }
         {  // token image: the kTokens token rows quantised once, the projection reads image row index[first + r]: bitwise the
@@ -386,6 +403,7 @@ void correctness(std::mt19937& rng) {
                 CK(cudaMemset(dout, 0xff, out_bytes));
                 CK(strix::cuda::core::grouped_w4a4::launch(args2, nullptr));
                 CK(cudaMemcpy(got.data(), dout, out_bytes, cudaMemcpyDeviceToHost));
+                check_tiles(args2, dout, got, again);
                 double worst2 = 0.0;
                 first = 0;
                 for (const auto& t : tiles_spec) {
@@ -667,6 +685,25 @@ void ragged_bench() {
             CK(strix::cuda::core::grouped_w4a4::quantize(gw::QuantizeArgs<float>{tokens, K, index, kAssign, K, image, nullptr}, nullptr));
         });
         const float t_w4a4 = median_ms([&] { CK(strix::cuda::core::grouped_w4a4::launch(wargs, nullptr)); });
+        const auto sweep = [&](gw::Args args, float quant_ms) {
+            namespace layout = strix::cuda::core::grouped_w4a4::sm120;
+            const auto histogram = view::row_histogram(count);
+            for (unsigned rows : {64U, 128U}) {
+                for (unsigned outputs : {64U, 128U}) {
+                    for (unsigned stages : {2U, 3U, 4U}) {
+                        const auto smem = layout::tile_smem_bytes(outputs, rows, stages, args.terms);
+                        if (smem > layout::kMaxSharedBytes || kOut % outputs != 0U) continue;
+                        args.tile = {rows, outputs, stages};
+                        const auto ms = median_ms([&] { CK(strix::cuda::core::grouped_w4a4::launch(args, nullptr)); });
+                        std::printf("candidate %s terms %u K %u M %u N %u stages %u shared %u panels64 %llu panels128 %llu "
+                                    "pack %.3f ms GEMM %.3f ms\n", pj.name, args.terms, K, rows, outputs, stages, smem,
+                                    static_cast<unsigned long long>(histogram.panels64),
+                                    static_cast<unsigned long long>(histogram.panels128), quant_ms, ms);
+                    }
+                }
+            }
+        };
+        sweep(wargs, t_quant);
         std::vector<float> h(std::size_t{kAssign} * kOut);
         CK(cudaMemcpy(h.data(), out, h.size() * 4U, cudaMemcpyDeviceToHost));
         const double macs = double(kAssign) * kOut * K;
@@ -712,6 +749,7 @@ void ragged_bench() {
             const auto da = fnv1a64(h.data(), h.size() * 4U);
             const float t_qt = median_ms([&] { quant2(gw::ScaleRule::nearest, true); });
             const float t_rt = median_ms([&] { CK(strix::cuda::core::grouped_w4a4::launch(targs2, nullptr)); });
+            sweep(targs2, t_qt);
             CK(cudaMemcpy(h.data(), out, h.size() * 4U, cudaMemcpyDeviceToHost));
             const auto dt = fnv1a64(h.data(), h.size() * 4U);
             std::printf("RAGGED-R2 %s K %u rows %u: quant_mse %.3f  quant_nearest %.3f  token %.3f ms | w4a4_r2 %.3f ms (%.2fx one term)  "

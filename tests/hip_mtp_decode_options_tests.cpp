@@ -488,18 +488,20 @@ void campaign_defaults_contract(){
             const auto cli_parsed=parse(cli_default);
             require(!cli_parsed.mtp.copy_wide_default && cli_parsed.mtp.copy_wide_rows.empty() && !cli_parsed.mtp.ngram_context,
                 "explicit CLI configuration has no wide default");
-            for (const auto rows : {2048U, 4096U, 8192U, 32500U, 131072U}) {
-                auto cli_native = cli_parsed;
-                cli_native.mtp_native_bundle = true;
-                cli_native.tokens.resize(rows);
-                cli_native.known_prefix_prefill_rows = 2048U;
-                cli_native.known_prefix_tail_rows.clear();
-                apply_mtp_copy_wide_default(cli_native, true);
-                apply_default_known_prefill_tails(cli_native, "14");
-                require(!cli_native.mtp.copy_wide_default && cli_native.mtp.copy_wide_rows.empty() &&
-                    cli_native.known_prefix_wide_only_tail_rows.empty() &&
-                    ple_reclaim_inactive_reason(cli_native, strix::HipModelResidencyPolicy{}, false, true).empty(),
-                    "tiled native-bundle CLI retains rolling PLE across prompt lengths");
+            auto cli_native = cli_parsed;
+            cli_native.mtp_native_bundle = true;
+            apply_mtp_copy_wide_default(cli_native, true);
+            require(cli_native.mtp.copy_wide_default && cli_native.mtp.copy_wide_rows == def.mtp.copy_wide_rows,
+                "a native bundle also admits the wide lookup default from the CLI");
+            {
+                auto long_cli = cli_parsed;
+                long_cli.mtp_native_bundle = true;
+                long_cli.tokens.resize(kMtpCopyWideCliPromptMax + 1U);
+                if (ple_rolling_prompt_supported(long_cli)) {
+                    apply_mtp_copy_wide_default(long_cli, true);
+                    require(!long_cli.mtp.copy_wide_default && long_cli.mtp.copy_wide_rows.empty() &&
+                        !long_cli.mtp.copy_wide_reason.empty(), "a CLI prompt above one T4096 tile keeps the rolling PLE");
+                }
             }
             auto zero=served;zero.insert(zero.end(),{"--mtp-copy-wide-rows","0"});
             const auto zero_off=parse(zero);

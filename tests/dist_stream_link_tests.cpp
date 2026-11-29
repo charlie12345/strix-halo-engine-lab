@@ -10,7 +10,9 @@
 
 #include <fcntl.h>
 #include <poll.h>
+#include <pty.h>
 #include <sys/socket.h>
+#include <termios.h>
 #include <unistd.h>
 
 #include <array>
@@ -72,14 +74,23 @@ struct RelayStream {
 
 class Relay {
 public:
-    Relay(std::size_t streams, std::vector<Fault> faults) : faults_(std::move(faults)) {
+    Relay(std::size_t streams, std::vector<Fault> faults, bool character_stream) : faults_(std::move(faults)) {
         for (std::size_t s = 0; s < streams; ++s) {
             auto rs = std::make_unique<RelayStream>();
             for (int r = 0; r < 2; ++r) {
-                int sv[2];
-                if (::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) throw std::runtime_error("socketpair");
-                rs->rank_fd[r] = sv[0];
-                rs->relay_fd[r] = sv[1];
+                if (character_stream) {
+                    if (::openpty(&rs->relay_fd[r], &rs->rank_fd[r], nullptr, nullptr, nullptr) < 0)
+                        throw std::runtime_error("openpty");
+                    termios raw{};
+                    if (::tcgetattr(rs->rank_fd[r], &raw) < 0) throw std::runtime_error("read PTY settings");
+                    ::cfmakeraw(&raw);
+                    if (::tcsetattr(rs->rank_fd[r], TCSANOW, &raw) < 0) throw std::runtime_error("set raw PTY settings");
+                } else {
+                    int sv[2];
+                    if (::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) throw std::runtime_error("socketpair");
+                    rs->rank_fd[r] = sv[0];
+                    rs->relay_fd[r] = sv[1];
+                }
                 const int fd = rs->relay_fd[r];
                 const int flags = ::fcntl(fd, F_GETFL);
                 if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0)
@@ -173,8 +184,9 @@ using Step = std::function<void(dist::Transport&, int rank)>;
 
 // Runs both ranks over a relay; returns the error text of each rank ("" when it finished).
 std::array<std::string, 2> run_pair(std::size_t streams, std::vector<Fault> faults, const Step& step, std::string* state0 = nullptr,
-                                    std::chrono::milliseconds timeout = std::chrono::milliseconds(8000)) {
-    Relay relay(streams, std::move(faults));
+                                    std::chrono::milliseconds timeout = std::chrono::milliseconds(8000),
+                                    bool character_stream = false) {
+    Relay relay(streams, std::move(faults), character_stream);
     std::array<std::string, 2> errors;
     std::array<std::unique_ptr<dist::Transport>, 2> t;
     std::vector<std::string> names;
@@ -258,6 +270,8 @@ void test_unit_format() {
 }
 
 void test_pair_abort() {
+    // The USB4 driver exposes character devices. A raw PTY exercises that
+    // notice path while preserving the real descriptors, relay and frame checks.
     constexpr pair::Failure failure{1U, pair::FailureReason::worker};
     std::array<std::optional<pair::Failure>, 2> seen;
     const auto errors = run_pair(1, {}, [&](dist::Transport& t, int rank) {
@@ -273,7 +287,7 @@ void test_pair_abort() {
             seen[0] = t.pair_failure();
             throw;
         }
-    });
+    }, nullptr, std::chrono::seconds(8), true);
     require(seen[0] == failure && seen[1] == failure, "both ranks keep the same failure reason");
     require(errors[0].find("peer rank 1 aborted: worker") != std::string::npos && errors[1].empty(),
             "the failed collective surfaces the notice: " + errors[0] + " / " + errors[1]);

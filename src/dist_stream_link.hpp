@@ -28,6 +28,7 @@
 
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
@@ -158,8 +159,12 @@ public:
         u.kind = kind_abort;
         u.flags = pair::encode_failure(failure);
         u = sealed(u);
-        if (::send(fd_, &u, sizeof u, MSG_DONTWAIT | MSG_NOSIGNAL) < 0 && errno == ENOTSOCK) {
-            // Best effort: a notice that cannot be written leaves the plain close as the signal.
+        struct stat descriptor{};
+        if (::fstat(fd_, &descriptor) < 0) return;
+        // Device streams use write(). Sockets need MSG_NOSIGNAL if the peer
+        // already closed. A failed notice leaves the descriptor close as the signal.
+        if (S_ISSOCK(descriptor.st_mode)) (void)::send(fd_, &u, sizeof u, MSG_DONTWAIT | MSG_NOSIGNAL);
+        else {
             [[maybe_unused]] const ssize_t written = ::write(fd_, &u, sizeof u);
         }
     }

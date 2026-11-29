@@ -8,6 +8,7 @@
 #include "strix/serve/replicated_cohort.hpp"
 #ifdef STRIX_TEST_LANE_HOME
 #include "strix/serve/cohort_lane_store.hpp"
+#include "strix/serve/lane_state_file.hpp"
 #endif
 
 #ifdef STRIX_TEST_REPLICA_TRANSPORTS
@@ -28,6 +29,7 @@
 #include <cstring>
 #include <deque>
 #include <exception>
+#include <filesystem>
 #include <functional>
 #include <future>
 #include <iostream>
@@ -329,6 +331,24 @@ public:
         return true;
     }
 
+    // lane state files: this rank's share as words in the shared file body ("tag" names the rank in the layout key)
+    std::string file_tag = "rank";
+    bool lane_state_files() const override { return lane_state; }
+    void save_lane_state(const strix::session::RankState& state, const std::string& file) override {
+        const auto& rows_of = *static_cast<const std::vector<std::uint32_t>*>(state.owner.get());
+        std::vector<std::uint8_t> bytes(rows_of.size() * 4U);
+        if (!rows_of.empty()) std::memcpy(bytes.data(), rows_of.data(), bytes.size());
+        lane_state_file::write(file, "fake-lane-rows-v1 " + file_tag, bytes);
+        log.push_back("Lw");
+    }
+    strix::session::RankState load_lane_state(const std::string& file) override {
+        const auto bytes = lane_state_file::read(file, "fake-lane-rows-v1 " + file_tag);
+        auto rows_of = std::make_shared<std::vector<std::uint32_t>>(bytes.size() / 4U);
+        if (!bytes.empty()) std::memcpy(rows_of->data(), bytes.data(), bytes.size());
+        log.push_back("Ll");
+        return {std::shared_ptr<const std::vector<std::uint32_t>>(std::move(rows_of)), bytes.size()};
+    }
+
     std::vector<std::string> log;
     std::uint64_t forwards = 0, prefills = 0, commits = 0, releases = 0, binds = 0, controls = 0;
 
@@ -503,6 +523,98 @@ void run_resident_conversation(bool local_ops) {
     }
     follower.thread.join();
     check(follower.error.empty() && be0.log == be1.log, "paired resident: follower ran the same lane operations");
+}
+
+// The home's disk tier over a pair: rank 0 saves a kept turn (its share at .r0, rank 1 its own at .r1 by the same
+// handle), a new pair loads it (each rank reads its share), and the follow-up restores it: ids == solo on both ranks,
+// the same lane operations on both ranks, and each rank's file under its own layout key.
+void run_lane_files() {
+    const std::string dir = (std::filesystem::temp_directory_path() / "strix-replica-lane-files").string();
+    std::filesystem::remove_all(dir);
+    const std::uint32_t vocab = 23, lanes = 2, rows = 8;
+    const auto make = [](std::uint64_t id, std::vector<std::uint32_t> prompt, std::uint32_t max_tokens) {
+        CohortRequest r;
+        r.id = id;
+        r.prompt = std::move(prompt);
+        r.max_tokens = max_tokens;
+        auto t = std::make_shared<CohortTurn>();
+        t->metadata = {"conv", "chat-v1", "pair", ""};
+        t->max_state_bytes = 1U << 16;
+        r.turn = t;
+        return r;
+    };
+    CohortRetention ret;
+    ret.identity = {"fake-model", "exact", "fake-lane-rows-v1", 1};
+    ret.policy.max_entries = 4;
+    ret.policy.max_bytes = 1U << 20;
+    ret.policy.completed_turns = true;
+    CohortConfig cfg;
+    cfg.context_draft = false;
+    cfg.prompt_slice = 8;
+    std::vector<std::uint32_t> p;
+    for (std::uint32_t k = 0; k < 20; ++k) p.push_back((k * 7U + 3U) % vocab);
+    const auto run_one = [](CohortDecoder& dec, CohortRequest r) {
+        const auto id = r.id;
+        dec.submit(std::move(r));
+        dec.run();
+        for (auto& res : dec.take_finished())
+            if (res.id == id) return res;
+        throw std::runtime_error("request did not finish");
+    };
+    CohortTurn turn;
+    turn.metadata = {"conv", "chat-v1", "pair", ""};
+    turn.max_state_bytes = 1U << 16;
+    CohortResult a, b;
+    bool saved = false, loaded = false;
+    {
+        Pair link;
+        FakeBackend be0(lanes, rows, vocab), be1(lanes, rows, vocab);
+        be0.lane_state = be1.lane_state = true;
+        be0.file_tag = "r0";
+        be1.file_tag = "r1";
+        Follower follower;
+        follower.start(be1, link.t1, {});
+        {
+            ReplicatedCohort rep(be0, link.t0, {});
+            CohortLaneStore home(rep, ret);
+            cfg.lane_home = &home;
+            CohortDecoder dec(rep, cfg);
+            a = run_one(dec, make(1, p, 6));
+            saved = home.save_turn(turn, dir);
+            rep.close();
+        }
+        follower.thread.join();
+        check(follower.error.empty() && be0.log == be1.log, "lane files: rank 1 saved its share in step (" + follower.error + ")");
+    }
+    check(saved && std::filesystem::exists(dir + "/lane.r0") && std::filesystem::exists(dir + "/lane.r1") &&
+              std::filesystem::exists(dir + "/turn"), "lane files: turn + one share per rank on disk");
+    auto next = p;
+    next.insert(next.end(), a.ids.begin(), a.ids.end());
+    for (std::uint32_t k = 0; k < 5; ++k) next.push_back((k * 3U + 2U) % vocab);
+    {
+        Pair link;
+        FakeBackend be0(lanes, rows, vocab), be1(lanes, rows, vocab);
+        be0.lane_state = be1.lane_state = true;
+        be0.file_tag = "r0";
+        be1.file_tag = "r1";
+        Follower follower;
+        follower.start(be1, link.t1, {});
+        {
+            ReplicatedCohort rep(be0, link.t0, {});
+            CohortLaneStore home(rep, ret);
+            cfg.lane_home = &home;
+            CohortDecoder dec(rep, cfg);
+            loaded = home.load_turn(turn, dir);
+            b = run_one(dec, make(2, next, 7));
+            rep.close();
+        }
+        follower.thread.join();
+        check(follower.error.empty() && be0.log == be1.log, "lane files: rank 1 loaded and restored in step (" + follower.error + ")");
+    }
+    check(loaded, "lane files: the saved turn loads into a new pair");
+    check(b.error.empty() && b.ids == solo(make(2, next, 7), vocab), "lane files: the loaded follow-up == solo");
+    check(b.restored == p.size() + a.ids.size() - 1U, "lane files: the whole turn restored (" + std::to_string(b.restored) + ")");
+    std::filesystem::remove_all(dir);
 }
 
 // The shared KV home over a pair: rank 0's CohortLaneStore keeps lane states through ReplicatedCohort; rank 1 captures
@@ -1292,6 +1404,7 @@ int main() {
 #ifdef STRIX_TEST_LANE_HOME
     run_lane_home(true);
     run_lane_home(false);
+    run_lane_files();
     run_resident_conversation(true);
     run_resident_conversation(false);
 #endif

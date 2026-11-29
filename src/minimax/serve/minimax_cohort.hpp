@@ -327,9 +327,11 @@ public:
         auto image = std::make_shared<SlotImage>();
         for (unsigned b = 0; b < 8U; ++b) image->prefill_rows |= std::uint64_t{bytes[b]} << (8U * b);
         image->bytes.assign(bytes.begin() + 8, bytes.end());
-        if (image->bytes.size() % native_.state_row_bytes() != 0U ||
-            image->prefill_rows > image->bytes.size() / native_.state_row_bytes())
-            throw std::runtime_error("minimax cohort: a slot state file of another row size");
+        if constexpr (requires { native_.state_row_bytes(); }) {
+            if (image->bytes.size() % native_.state_row_bytes() != 0U ||
+                image->prefill_rows > image->bytes.size() / native_.state_row_bytes())
+                throw std::runtime_error("minimax cohort: a slot state file of another row size");
+        }
         strix::session::RankState state;
         state.bytes = image->bytes.size();
         state.owner = std::move(image);

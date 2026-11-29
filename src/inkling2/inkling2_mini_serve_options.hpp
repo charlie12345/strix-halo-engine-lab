@@ -201,7 +201,11 @@ inline serve::CohortConfig mini_serve_scheduling(unsigned chunk, serve::PromptPi
 inline serve::CohortConfig::LaneSpeculation mini_served_lane_speculation(bool windows, double probe_loss,
                                                                       std::uint32_t lanes) {
     if (!windows) return {};
-    return {true, lanes, kMiniMaxVerifyRows, probe_loss, true, mini_served_draft_by_live()};
+    serve::CohortConfig::LaneSpeculation out{true, lanes, kMiniMaxVerifyRows, probe_loss, true, mini_served_draft_by_live()};
+    // Each speculating lane is a forward of its own (one staged window at a time): the shared decoder measures, per
+    // live lane count, whether the lanes' windows or the cohort round emit more ids per ms.
+    out.select_by_live = lanes > 1U;
+    return out;
 }
 
 MiniServeCohort make_mini_hip_cohort(const MiniServeOptions&);

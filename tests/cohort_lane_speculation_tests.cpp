@@ -507,6 +507,30 @@ void test_cohort_lane_arms() {
           "cohort arms: both decoding lanes used the shared speculator");
 }
 
+// 4c. select_by_live: per live count the decoder measures round against lanes; ids stay the solo targets.
+void test_select_by_live() {
+    SpecBackend be(2, true, true);
+    auto config = spec_config();
+    config.lane_speculation.max_live = 2;
+    config.lane_speculation.select_by_live = true;
+    config.lane_speculation.selector.first_probe = 2;
+    config.lane_speculation.selector.probe_every = 4;
+    config.lane_speculation.selector.probe_loss = 1e9;  // probe on schedule (the test backend's wall is noise)
+    CohortDecoder dec(be, config);
+    const auto a = request(1, kPromptA, 160);
+    const auto b = request(2, kPromptB, 160);
+    dec.submit(a);
+    dec.submit(b);
+    dec.run();
+    const auto res = collect(dec);
+    check(res.at(1).error.empty() && res.at(2).error.empty(), "select by live: no error");
+    check(res.at(1).ids == solo(a) && res.at(2).ids == solo(b), "select by live: both lanes equal their solo targets");
+    check(dec.lane_select_steps(0) > 0 && dec.lane_select_steps(1) > 0, "select by live: both arms ran at two live lanes");
+    check(be.shared_rounds > 0 && dec.lane_speculation_steps() > 0, "select by live: rounds and speculator steps ran");
+    check(dec.lane_select_receipt(2).find("arms 2") != std::string::npos, "select by live: the two-lane regime receipt");
+    check(dec.lane_select_receipt(1).empty(), "select by live: a lone lane always speculates (no regime)");
+}
+
 // 5. Cancellation while speculating (the cancelled flag, and a publish refusal): ends at a step boundary.
 void test_cancel(bool by_publish) {
     const std::string name = by_publish ? "cancel by publish" : "cancel";
@@ -618,6 +642,7 @@ int main() {
     test_admit_mid_run(false, true);
     test_survivor_speculates();
     test_cohort_lane_arms();
+    test_select_by_live();
     test_cancel(false);
     test_cancel(true);
     test_default_off();

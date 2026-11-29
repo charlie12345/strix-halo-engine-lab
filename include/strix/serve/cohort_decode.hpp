@@ -443,6 +443,15 @@ struct CohortConfig {
         // "stats": the strix-spec-stats JSON of the lane's drafter}` (diagnostic only: no schedule or bits change).
         bool log = false;
         std::vector<std::uint32_t> max_draft_by_live{};  // empty uses the full verify width at every admitted lane count
+        // Choice by live lanes from measured cost (the engine's data; off by default). With select_by_live, a step with
+        // 2 <= live() <= max_live does not always speculate: one spec::ArmSelector per live lane count (the regime)
+        // picks "round" (the cohort's one forward for every lane; the incumbent arm) or "lanes" (each greedy lane runs
+        // its own speculator step) from each step's measured emitted ids per ms (speculator steps plus the round). A
+        // backend whose windows run one lane per forward pays one forward per speculating lane, so lanes win at few live
+        // lanes and lose to the round at many; where the crossing lies is measured, not declared. Steps with prompt rows
+        // run the active arm and are not samples. Scheduling only: every emitted id is the target's greedy choice.
+        bool select_by_live = false;
+        spec::ArmSelectorConfig selector{};
     } lane_speculation;
     // Round drafting chosen per regime from measured cost (default on; enabled = false is the off switch). The verify
     // of a drafted round costs more than its plain step, and how much depends on the decoding lanes: a dense target
@@ -540,6 +549,10 @@ public:
     [[nodiscard]] std::uint64_t lane_speculation_lookup_only() const noexcept { return lane_spec_lookup_only_; }
     // Speculator starts where CohortBackend::lane_speculation_ready answered false (every lane, every request).
     [[nodiscard]] std::uint64_t lane_speculation_ready_false() const noexcept { return lane_spec_ready_false_; }
+    // Lane speculation by live lanes (LaneSpeculation::select_by_live): steps run per arm (0 = "round", 1 = "lanes") over
+    // every regime, and the receipt of the regime of `live` lanes (empty when that regime never chose).
+    [[nodiscard]] std::uint64_t lane_select_steps(std::size_t arm) const noexcept { return arm < 2 ? lane_select_steps_[arm] : 0U; }
+    [[nodiscard]] std::string lane_select_receipt(std::uint32_t live) const;
     // Round arms (CohortConfig::round_arms): rounds run per arm ("drafts", "context", "off"; index order) over every
     // regime, and the receipt of the regime of `lanes` decoding lanes (empty when that regime never chose).
     [[nodiscard]] std::uint64_t round_arm_rounds(std::size_t arm) const noexcept { return arm < 3 ? round_arm_rounds_[arm] : 0U; }
@@ -600,6 +613,9 @@ private:
     double last_row_ms_ = 0, last_decode_ms_ = 0;
     double last_step_end_ms_ = 0;  // trace_steps: the end of the previous step (scheduler idle before the next)
     struct RoundRegime;
+    struct LaneRegime;
+    std::vector<std::unique_ptr<LaneRegime>> lane_regimes_;  // index = live lanes of the step
+    std::uint64_t lane_select_steps_[2] = {0, 0};
     std::vector<std::unique_ptr<RoundRegime>> round_regimes_;  // index = decoding lanes of the round
     std::uint64_t round_arm_rounds_[3] = {};
     CycleLedger::FitSums sums_{};  // observed decode steps: y = ms, r = physical rows, l = lanes (CycleLedger::fit)

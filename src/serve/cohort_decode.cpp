@@ -191,6 +191,21 @@ struct CohortDecoder::RoundRegime {
     std::size_t kind[3] = {spec::ArmSelector::kNone, spec::ArmSelector::kNone, spec::ArmSelector::kNone};
 };
 
+// One regime of LaneSpeculation::select_by_live: the selector of steps with the same live lane count.
+struct CohortDecoder::LaneRegime {
+    explicit LaneRegime(const spec::ArmSelectorConfig& config) : selector(config) {
+        round = selector.add("round");  // first: the incumbent active arm
+        lanes = selector.add("lanes");
+    }
+    spec::ArmSelector selector;
+    std::size_t round = spec::ArmSelector::kNone, lanes = spec::ArmSelector::kNone;
+};
+
+std::string CohortDecoder::lane_select_receipt(std::uint32_t live) const {
+    if (live >= lane_regimes_.size() || !lane_regimes_[live]) return {};
+    return spec::selector_receipt(lane_regimes_[live]->selector);
+}
+
 std::string CohortDecoder::round_arms_receipt(std::uint32_t lanes) const {
     if (lanes >= round_regimes_.size() || !round_regimes_[lanes]) return {};
     return spec::selector_receipt(round_regimes_[lanes]->selector);
@@ -945,7 +960,27 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     const auto decode_begin = stamp();
     const auto live_lanes = live();
     const auto& lane_speculation = config_.lane_speculation;
-    const bool speculate = lane_speculation.enabled && live_lanes <= lane_speculation.max_live;
+    bool speculate = lane_speculation.enabled && live_lanes <= lane_speculation.max_live;
+    // select_by_live: the regime of this live count chooses round or lanes; a step without prompt rows is a sample.
+    LaneRegime* lane_regime = nullptr;
+    std::size_t lane_arm = spec::ArmSelector::kNone;
+    std::size_t step_emitted = 0;  // ids emitted by this step's decode (speculator steps and round)
+    if (speculate && lane_speculation.select_by_live && live_lanes >= 2U) {
+        if (lane_regimes_.size() <= live_lanes) lane_regimes_.resize(live_lanes + 1U);
+        auto& slot = lane_regimes_[live_lanes];
+        if (!slot) slot = std::make_unique<LaneRegime>(lane_speculation.selector);
+        lane_regime = slot.get();
+        if (prompt_rows == 0U && !any_ride) lane_arm = lane_regime->selector.begin_pass(0, ~0U);
+        const std::size_t arm = lane_arm != spec::ArmSelector::kNone ? lane_arm : lane_regime->selector.active();
+        speculate = arm == lane_regime->lanes;
+        ++lane_select_steps_[speculate ? 1 : 0];
+    }
+    const auto end_lane_select = [&](double ms) {
+        if (lane_arm == spec::ArmSelector::kNone) return;
+        round.round_emitted.assign(step_emitted, 0U);  // the selector reads the count (its arms follow no stream)
+        lane_regime->selector.end_pass(lane_arm, round.round_emitted, ms);
+        lane_arm = spec::ArmSelector::kNone;
+    };
     const auto spec_rows = speculate ? 1U + spec::draft_depth_for_lanes(
         lane_speculation.max_draft_by_live, live_lanes, lane_speculation.max_rows - 1U) : 0U;
     for (const auto id : plan.decode_lanes) {
@@ -999,6 +1034,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
             l.result.drafted += record.rows - 1U;
             l.result.accepted += record.accepted;
             l.position += out.size();
+            step_emitted += out.size();
             if (l.drafter) {
                 if (l.spec_unseen.empty()) l.spec_anchor = l.pending;
                 l.spec_unseen.insert(l.spec_unseen.end(), out.begin(), out.end());
@@ -1137,6 +1173,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         advance_riders();
     }
     if (run.empty()) {
+        end_lane_select(spec_ms);
         planner_.account(prompt_ms, spec_ms, 0.0, prompt_rows);
         trace(spec_lanes, spec_ms);
         receipt.forwards = static_cast<std::uint32_t>(spec_lanes);
@@ -1480,6 +1517,10 @@ void CohortDecoder::step(std::uint64_t external_queued) {
                                         fitted_cost(sums_, config_, static_cast<std::uint32_t>(n)).row_ms);
     planner_.account(prompt_ms, decode_ms + spec_ms, 0.0, prompt_rows);
     trace(n + spec_lanes, decode_ms + spec_ms);
+    if (lane_arm != spec::ArmSelector::kNone) {
+        for (std::size_t k = 0; k < n; ++k) step_emitted += round.decode[k].chosen.size();
+        end_lane_select(decode_ms + spec_ms);
+    }
 
     for (std::size_t k = 0; k < n; ++k) {
         Lane& l = *run[k];

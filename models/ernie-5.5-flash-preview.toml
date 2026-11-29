@@ -178,14 +178,24 @@ default = "exact"
 levers = "exact"
 
 [speculation]
-arms = ["lookup", "dspark"]
+# Arm preference order: arm 0 starts the decode (the shared selector probes the others from measured passes) and the
+# first available arm takes over when the active one cannot draft. DSpark first: on the pair it emitted 4.2-5.7 tokens
+# per pass where it drafts (code 22.07 tok/s alone vs 19.84 starting on lookup), and the selector probes lookup.
+arms = ["dspark", "lookup"]
 block_arm = "dspark"
 default_arm = "auto"
 lookup_arm = "lookup"
-context_positions = 127
+# The selector probes lookup only while the active arm emits at most this many tokens per pass: a lookup pass emits
+# ~1 token per one-row step (73.8 ms on the pair) and a DSpark pass costs ~190-215 ms, so lookup can only win below
+# ~2.9 tokens per DSpark pass (measured: a lookup probe at 5.6 tokens per pass cost 6-7 serial passes per 64 ids).
+lookup_probe_max_tokens = 3.0
+# Position bound of the drafter (its sliding-window cache and RoPE tables are sized by it: ~3 KiB per position for the
+# three blocks). The drafter attends the last 128 rows (attention.sliding_window), so any bound past it is valid.
+context_positions = 32768
 pass_prior_ms = 25
-# Initial wall estimate for a two-stage window. The selector measures actual pass costs.
-verify_prior_ms = [74, 111, 148, 185, 222, 259, 296, 333]
+# Initial wall estimate of a verify window of 1..8 rows, one forward per rank (batched; measured one-rank costs plus the
+# routed-expert union of distinct tokens). The selector measures actual pass costs.
+verify_prior_ms = [77, 100, 118, 137, 160, 183, 207, 230]
 
 # Catalogue engines whose levers --all-on may turn on for this model (docs/optimizations.json "all_on" rows).
 [catalogue]

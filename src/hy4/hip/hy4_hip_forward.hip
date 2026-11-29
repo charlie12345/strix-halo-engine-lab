@@ -282,6 +282,9 @@ struct Forward::Impl {
     // STRIX_DECODE_FUSE (same switch name and default as the Qwen HIP decode): FFN input group + combine with the rounded
     // expert outputs (bits unchanged); 0 = the separate launches.
     bool decode_fuse = strix::envcfg::flag("STRIX_DECODE_FUSE", true);
+    // STRIX_HY4_VERIFY_WINDOW: Engram and indexer token keys of a verify window as one launch set per stage (rows bitwise ==
+    // the per-row path, ROWS_BITWISE 15/15; R8 verify -1.6 ms on gfx1151); 0 = the per-row launches.
+    bool verify_window = strix::envcfg::flag("STRIX_HY4_VERIFY_WINDOW", true);
 
     std::vector<DevMem> mem;  // every allocation (weights, caches, workspace)
     std::map<std::string, Tensor> w;
@@ -966,11 +969,19 @@ struct Forward::Impl {
     // (shared pool core), rotate the trailing 64 at its first slot (shared rope), store it in the group-key cache.
     void index_keys(std::uint32_t l, bool projected) {
         namespace dcr = strix::attn_core::cache_rows;
-        namespace rp = strix::ops::rope;
         if (!projected) linear(blk(l, "indexer.attn_k.weight"), xn, c.hidden, kIdxDim, ik);
         norm(ik, t(blk(l, "indexer.k_norm.weight")).f(), kIdxDim, c.rms_eps, ik);
         check(dcr::store_rows({ik, kIdxDim, dpos, 0U, 1U, tk_rows[l], tkeys[l], flag}, s), "token key store");
-        if ((pos + 1U) % kIdxRatio != 0U) return;
+        index_group(l);
+    }
+
+    // The group a row closes (its position is the 4th slot of the group): pool the group's token keys (shared pool core),
+    // rotate the trailing 64 at the group's first slot (shared rope), store it in the group-key cache. No-op for any other
+    // row. Reads the position words of the bound row (RowBind in the verify rows form).
+    void index_group(std::uint32_t l) {
+        namespace dcr = strix::attn_core::cache_rows;
+        namespace rp = strix::ops::rope;
+        if (!rows::closes_group(pos, kIdxRatio)) return;
         constexpr std::uint64_t q8_square = std::uint64_t{kIdxDim} * (kIdxDim / 32U) * 34U;
         constexpr std::uint64_t bf16_square = std::uint64_t{kIdxDim} * kIdxDim * 2U;
         const auto& ape = tensor_of(l, "indexer_compressor_ape.weight", 0U, std::uint64_t{kIdxRatio} * kIdxDim * 4U);

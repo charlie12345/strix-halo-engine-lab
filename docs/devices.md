@@ -101,11 +101,11 @@ for NVIDIA cards is the total the runtime reports. The build embeds the profiles
 [data/devices/profiles.toml](../data/devices/profiles.toml). Run `strix-device-plan --toml` to export
 the built-in profiles with the interconnect classes.
 
-Entries marked `unmeasured = true` describe hardware classes without supplying memory capacity, bandwidth,
-tensor throughput or a tuned schedule. The current generic rows cover 32-CU Strix Halo, Gorgon
-(`gfx1152`, `gfx1153`), AMD CDNA (`gfx942`, `gfx950`), Intel Arc Xe2, Apple Silicon and a HIP catch-all.
-Supply sizing facts in the declaration when planning with these entries. A catalogue entry alone confers
-no model or kernel support.
+Entries marked `unmeasured = true` leave bandwidth, arithmetic rates and schedule tuning unset. They can provide
+a default memory capacity with `memory_source = "specified"`. The generic rows with unknown capacity cover 32-CU
+Strix Halo, Gorgon (`gfx1152`, `gfx1153`), AMD CDNA (`gfx942`, `gfx950`), Intel Arc Xe2, Apple Silicon and a HIP
+catch-all. Supply unknown sizing facts in the device declaration. A catalogue entry alone confers no model or kernel
+support.
 
 | profile | arch | memory GiB | GB/s | units | FP32 | FP16 | BF16 | FP8 | FP4 | INT8 | host link | measured |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|
@@ -113,12 +113,37 @@ no model or kernel support.
 | rtx-5090-32 | sm_120 | 31.84 | 1792 | 170 SM | 104.8 | 419.0 | 209.5 | 838.0 | 1676.0 | 838.0 | pcie5x16 | - |
 | rtx-5080-16 | sm_120 | 15.92 | 960 | 84 SM | 56.3 | 225.1 | 112.6 | 450.2 | 900.5 | 450.2 | pcie5x16 | - |
 | rtx-4090-24 | sm_89 | 23.99 | 1008 | 128 SM | 82.6 | 330.3 | 165.2 | 660.6 | 0 | 660.6 | pcie4x16 | - |
-| strix-halo-128 | gfx1151 | 117.19 | 256 | 40 CU | 29.7 | 59.4 | 59.4 | 0 | 0 | 59.4 | integrated | memory_bytes |
+| strix-halo-128 | gfx1151 | 117.19 | 243 | 40 CU | 29.7 | 59.4 | 59.4 | 0 | 0 | 59.4 | integrated | memory_bytes, memory_gbytes_ps, units |
 | dgx-spark-gb10-128 | sm_121 | 128.00 | 273 | 48 SM | 0 | 125.0 | 125.0 | 250.0 | 500.0 | 250.0 | nvlink-c2c | - |
 | rx-9070-xt-16 | gfx1201 | 16.00 | 640 | 64 CU | 48.7 | 195.0 | 195.0 | 389.0 | 0 | 389.0 | pcie5x16 | - |
+| gorgon-halo-192 | - | 192.00 (specified) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | integrated | - |
 
 The RTX 5090 has the RTX PRO 6000's SM generation and memory speed with 170 of its 188 SMs: compute-bound phases run
 about 10 % slower than on the PRO at equal memory; memory-bound decode at equal residency is close.
+
+### Adding or tuning a profile; unequal pairs
+
+A profile is one `[[profiles]]` row in [data/devices/profiles.toml](../data/devices/profiles.toml) (rebuild to
+embed it). On an `unmeasured = true` row, set `memory_bytes` and `memory_source = "specified"` if the vendor
+specifies a capacity. Use zero bytes for unknown capacity. For observed capacity, list `memory_bytes` in `measured`.
+If you also set `memory_source`, use `"measured"` for that observation.
+
+`gorgon-halo-192` defaults to 192 GiB of total unified memory for planning. Bandwidth and CU count are unmeasured
+and remain zero. The runtime architecture ID is unconfirmed, so `arch` is empty and the profile is selected by name.
+
+To tune a rank at runtime, select its profile and set `memory_gib`, `bandwidth_gbytes_ps` or `units` in its device
+declaration or topology entry. An explicit `memory_gib` takes precedence over the profile. Use it to declare the
+GPU-visible budget when it differs from total unified memory. The effective-config line reports the resolved memory
+and its source in the topology. Measure sustained stream-read bandwidth on the device before entering it as
+`bandwidth_gbytes_ps` in the declaration or `memory_gbytes_ps` in the catalogue.
+
+The rank split planner (`include/strix/plan/rank_split.hpp`) uses per rank: device memory (resident weights, KV
+bytes and serving slots are admitted against it) and memory bandwidth (the layer cut balances the predicted
+bandwidth bottleneck among the memory-admitted cuts). Bandwidth predictions require a rate for both ranks. A
+Strix Halo 128 + Gorgon Halo 192 pair can use both capacity defaults. Strix Halo supplies 117.19 GiB of observed
+GPU-visible memory, and the 192 GiB rank has more room for KV state and resident weights. With equal or incomplete
+bandwidth data, the planner keeps the existing cut when it fits. Unequal known bandwidth can move layers toward the
+faster rank within the memory limits.
 
 ## Measured plan data
 

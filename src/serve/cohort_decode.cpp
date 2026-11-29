@@ -1,6 +1,7 @@
 // Shared multi-request decoder (strix/serve/cohort_decode.hpp).
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/spec/draft_depth.hpp"
+#include "strix/spec/greedy_prefix.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/serve/job_sampling.hpp"
 #include "strix/serve/lane_speculation.hpp"
@@ -183,6 +184,18 @@ struct CohortDecoder::Lane {
     }
 };
 
+// One regime of CohortConfig::round_arms: the selector of rounds with the same decoding lane count.
+struct CohortDecoder::RoundRegime {
+    explicit RoundRegime(const spec::ArmSelectorConfig& config) : selector(config) {}
+    spec::ArmSelector selector;
+    std::size_t kind[3] = {spec::ArmSelector::kNone, spec::ArmSelector::kNone, spec::ArmSelector::kNone};
+};
+
+std::string CohortDecoder::round_arms_receipt(std::uint32_t lanes) const {
+    if (lanes >= round_regimes_.size() || !round_regimes_[lanes]) return {};
+    return spec::selector_receipt(round_regimes_[lanes]->selector);
+}
+
 struct CohortDecoder::StepScratch {
     struct DecodeLane {
         std::vector<std::uint32_t> drafts, chosen;
@@ -214,6 +227,7 @@ struct CohortDecoder::StepScratch {
     std::vector<std::uint32_t> device;
     std::vector<double> device_p, acc, device_acc;
     std::vector<std::uint32_t> rooms;       // each decoding lane's draft room this round
+    std::vector<std::uint32_t> round_emitted;  // round arms: one entry per id the round emitted
     std::vector<CohortProposal> proposals;  // the round's device proposal (CohortBackend::propose_round)
     std::vector<CohortSample> samples;      // the round's sampled lanes (CohortBackend::sample_round)
     std::vector<std::uint32_t> sampled;     // per decoding lane: index into samples + 1 (0 = not a round sample)
@@ -228,6 +242,9 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config) : back
     validate_prompt_pieces(config_, backend_.prompt_piece_rule(),
                            config_.prompt_slice_decoding != 0U ? backend_.prompt_call_chunk(config_.prompt_slice) : 0U);
     if (config_.lane_speculation.enabled) lane_spec_rows_ = validate_lane_speculation(backend_, config_.lane_speculation);
+    // the engine's burst admission data, or the A/B switch (0 = off, 1 = on); scheduling only
+    config_.burst_admission =
+        env_number<unsigned>("STRIX_SERVE_BURST_ADMISSION", config_.burst_admission ? 1U : 0U, 0U, 1U) != 0U;
     lanes_.resize(n);
     step_scratch_ = std::make_unique<StepScratch>(n);
 }
@@ -422,6 +439,8 @@ void CohortDecoder::admit() {
         // the engine's per-request words reach the backend (every rank under ReplicatedCohort) before any prompt row;
         // a request without traits makes no bind call, so plain requests make exactly the round-1 backend calls
         if (!l.request.traits.empty()) backend_.bind_lane(index, l.request.id, l.request.traits);
+        l.result.weight_extent = l.request.prompt.size() + token_limit(l.request);
+        l.result.weight_route = backend_.request_weight_route(index, l.result.weight_extent);
         if (l.request.reuse) {
             // A retained prefix replaces the first prompt rows; the last prompt token stays the first decode row.
             const auto& p = l.request.prompt;
@@ -468,6 +487,12 @@ void CohortDecoder::finish(Lane& lane, std::string error) {
         else lane.result.finish = r.context_tokens != 0 && ids.size() >= r.context_tokens ? "context" : "length";
     }
     lane.result.done_ms = now_ms();
+    if (lane.result.weight_route != nullptr) {
+        std::fprintf(stderr, "strix-request-weights {\"id\":%llu,\"positions\":%llu,\"effective\":\"%s\",\"wall_ms\":%.3f}\n",
+                     static_cast<unsigned long long>(lane.result.id),
+                     static_cast<unsigned long long>(lane.result.weight_extent), lane.result.weight_route,
+                     lane.result.done_ms - lane.result.submit_ms);
+    }
     if (lane.sampler) lane.result.sampling_receipt = job_sampling_receipt(*lane.sampler);
     for (std::size_t i = 0; i < lanes_.size(); ++i) {
         if (lanes_[i].get() != &lane) continue;
@@ -846,6 +871,18 @@ void CohortDecoder::step() {
         emit_first(plan.prompt.front().lane);
     }
     for (auto& [l, error] : first_done) finish(*l, std::move(error));
+    // Burst admission (CohortConfig::burst_admission): a prompt pass ran while every decoding lane still holds only its
+    // first id, and either it completed a prompt (that lane joins the next round) or another whole prompt waits in a
+    // lane: no decode round this step, so the burst's lanes take their first decode round together.
+    if (config_.burst_admission && burst_follow && (group.size() > 1U || !plan.prompt.empty())) {
+        const Lane* head = plan.prompt.empty() ? nullptr : lanes_[plan.prompt.front().lane].get();
+        bool hold = group.size() > 1U || (head != nullptr && head->prompt_left() == 0U);
+        for (std::size_t i = 0; i < lanes_.size() && !hold; ++i) {
+            const auto& c = lanes_[i];
+            hold = c && ride[i] == 0 && c->prompt_read == 0 && c->prompt_left() > 0;
+        }
+        if (hold) plan.decode_lanes.clear();
+    }
 
     // 2. Lone-lane speculation (CohortConfig::lane_speculation): while at most max_live requests are live, a greedy
     // decoding lane runs one speculator step (one verify + commit of its own) instead of the round; the ids go through
@@ -991,11 +1028,11 @@ void CohortDecoder::step() {
         for (const auto& s : step_lanes) waiting += s.prompt ? 1U : 0U;
         std::fprintf(stderr,
                      "cohort-trace step %llu start_ms %.3f idle_ms %.3f prompt_rows %llu prompt_ms %.3f decode_lanes %zu "
-                     "decode_ms %.3f step_ms %.3f prompts_waiting %zu debt_ms %.3f\n",
+                     "decode_ms %.3f step_ms %.3f prompts_waiting %zu debt_ms %.3f mixed_prompt_rows %u\n",
                      static_cast<unsigned long long>(steps_), step_start_ms,
                      last_step_end_ms_ > 0.0 ? step_start_ms - last_step_end_ms_ : 0.0,
                      static_cast<unsigned long long>(prompt_rows), prompt_ms, decode_lanes, decode_ms,
-                     end - step_start_ms, waiting, planner_.debt_ms());
+                     end - step_start_ms, waiting, planner_.debt_ms(), rider_rows);
         last_step_end_ms_ = end;
     };
     if (run.empty() && !riders.empty()) {  // no decode round this step (lone-lane speculation): the riders alone
@@ -1037,6 +1074,33 @@ void CohortDecoder::step() {
     const bool uniform = batch_rows >= n;
     auto draft_cap = max_draft_for_live(config_, live());
     if (uniform) draft_cap = std::min(draft_cap, batch_rows / static_cast<std::uint32_t>(n) - 1U);
+    // Round arms (CohortConfig::round_arms): 0 = drafts (device + context), 1 = context only, 2 = off.
+    const bool device_on = backend_.device_drafts();
+    bool any_context = false;
+    for (const Lane* l : run) any_context = any_context || l->drafter != nullptr;
+    std::size_t round_kind = 0, round_arm = spec::ArmSelector::kNone;
+    RoundRegime* regime = nullptr;
+    if (config_.round_arms.enabled && n >= std::max(config_.round_arms.min_lanes, 2U) && draft_cap != 0U &&
+        (device_on || any_context)) {
+        if (round_regimes_.size() <= n) round_regimes_.resize(n + 1U);
+        auto& slot = round_regimes_[n];
+        if (!slot) {
+            slot = std::make_unique<RoundRegime>(config_.round_arms.selector);
+            slot->kind[0] = slot->selector.add("drafts");
+            if (device_on && any_context) slot->kind[1] = slot->selector.add("context");
+            slot->kind[2] = slot->selector.add("off");
+        }
+        regime = slot.get();
+        // a round of host-scale cost (below min_round_ms) is noise, not a measured rate: the active arm runs it
+        if (riders.empty() && last_decode_ms_ >= config_.round_arms.min_round_ms)
+            round_arm = regime->selector.begin_pass(0, ~0U);
+        const std::size_t arm = round_arm != spec::ArmSelector::kNone ? round_arm : regime->selector.active();
+        for (std::size_t k = 0; k < 3; ++k)
+            if (regime->kind[k] == arm) round_kind = k;
+        ++round_arm_rounds_[round_kind];
+        if (round_kind == 2U) draft_cap = 0U;
+    }
+    const bool drafts_on_device = device_on && round_kind == 0U;
     auto& device = round.device;
     auto& device_p = round.device_p;
     auto& acc = round.acc;
@@ -1047,7 +1111,6 @@ void CohortDecoder::step() {
     auto& proposals = round.proposals;
     rooms.resize(n);
     proposals.clear();
-    const bool drafts_on_device = backend_.device_drafts();
     for (std::size_t k = 0; k < n; ++k) {
         const Lane& l = *run[k];
         const std::uint64_t left = token_limit(l.request) - l.result.ids.size();
@@ -1248,7 +1311,9 @@ void CohortDecoder::step() {
                              std::ranges::find(l.request.stop, top[base + a - 1U]) == l.request.stop.end());
                 }
             } else {
-                while (a < rows && tokens[base + a] == top[base + a - 1U]) ++a;
+                a = static_cast<std::uint32_t>(spec::greedy_verified_rows(
+                    std::span<const std::uint32_t>(tokens).subspan(base + 1U, rows - 1U),
+                    std::span<const std::uint32_t>(top).subspan(base, rows), rows));
             }
             keep[k] = a;
             chosen.assign(top.begin() + static_cast<std::ptrdiff_t>(base),
@@ -1274,6 +1339,12 @@ void CohortDecoder::step() {
     rows_ += total_rows;
     total_rows += rider_rows;  // the forward's rows: its prompt rows are priced as rows (the row cost fit)
     observe_cost(total_rows, static_cast<std::uint32_t>(n), decode_ms);
+    if (round_arm != spec::ArmSelector::kNone) {
+        std::size_t emitted_ids = 0;
+        for (std::size_t k = 0; k < n; ++k) emitted_ids += round.decode[k].chosen.size();
+        round.round_emitted.assign(emitted_ids, 0U);  // the selector reads the count (its arms follow no stream)
+        regime->selector.end_pass(round_arm, round.round_emitted, decode_ms);
+    }
     // last_decode_ms_ prices the decode round a prompt pass waits beside (the gap bound). A round that carried draft
     // rows is priced without them (the fitted row cost per draft row): a prompt arriving raises the live lanes and the
     // next round runs under the by-live draft cap, so a lone lane's long window must not shrink the next prompt's

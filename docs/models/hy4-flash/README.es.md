@@ -118,8 +118,8 @@ nodo B: strix-hy4-rank PART1.gguf PART2.gguf --rank 1 --peer NODO_A --ids-file p
 un ancho de ventana: `--prompt-rows R`, o una calibración `--window-costs FILAS:MS,...` (milisegundos de media ventana
 por ancho, medidos en el despliegue) con la que elige el ancho de menor tiempo de canalización.
 
-Decodificación exacta en paralelo de tensores (los dos nodos tienen el pack entero y prellenan el prompt cada uno; cada
-paso de decodificación se reparte):
+Decodificación exacta en paralelo de tensores (los dos nodos tienen el pack entero y se reparten cada paso de
+decodificación):
 
 ```
 nodo A: strix-hy4-rank PART1.gguf PART2.gguf --tp-rank 0 --tp-rates 217,217 --ids-file prompt.ids --gen 128 --context 4160 --prompt-rows 1024 --top 0
@@ -132,6 +132,12 @@ par (`--tp-transport`, por defecto `usb4auto`) unen las partes. Cada salida repa
 kernel y las uniones son concatenaciones, así que los ids son los de un nodo. Al arrancar, los dos rangos miden el
 enlace y el planificador compartido imprime `tp placement:`; rechaza el par cuando lo predice más lento (`--tp-force`
 lo ejecuta igualmente, `--tp-trip-us` sustituye el viaje medido).
+
+Para un prompt TP por ventanas, `--prefill-route auto` elige el anillo compartido
+de etapas por capas cuando lo admite la regla de costes. `--prefill-route one`
+ejecuta el prefill completo en cada rango. Ambas rutas pasan a la misma
+decodificación TP con la caché de cada rango y las entradas del predictor listas.
+[Prefill en par y medición](../../engine/prefill/pair-prefill.md#layer-split-prefill-before-tensor-parallel-decode).
 
 Antes de la primera colectiva los dos rangos intercambian su decisión de colocación (la forma y un hash de la
 referencia del recibo medido) y ambos se niegan a arrancar si difieren, por ejemplo cuando solo un rango recibió el
@@ -172,6 +178,19 @@ dispositivo, ruta de gather por el host), un nodo | par | un nodo en una secuenc
 (mediana por paso 60,5 | 49,9 | 60,5 ms); los ids del par son los de un nodo en los dos rangos (y 300 de 300 en una
 ejecución más larga). Cada rango lee cerca del 56 % de los bytes por token de un nodo; el resto del paso son los 128
 gathers.
+
+### Resultados históricos en un nodo
+
+Estas ejecuciones CLI usaron decodificación plana en un nodo el 25-11-2026. Los anchos de prompt explícitos
+de la tabla eran controles de esa revisión. La página principal recoge las medidas posteriores con MTP por defecto.
+
+| Modelo | Hardware | Ruta | Modo de decode | Perfil | Prompt (tokens) | Decode (tok/s) | Prefill (tok/s) | Main |
+|---|---|---|---|---|---|---|---|---|
+| Hy4-flash | 1 nodo | CLI | plain | FAST (por defecto, referencia BASE; el tier elige filas de prompt 4096) | 1,024 / 8,192 | 1K 17.5, 8K 14.25 | 1K 602, 8K 755 / 782 | `ca2de6ae8` |
+| Hy4-flash | 1 nodo | CLI | plain | FAST, filas de prompt 2048 fijadas a mano | 2,048 / 8,192 / 32,500 | 16.9–17.0 | 2K 689–810, 8K 721–766, 32K 699 / 693 | `ca2de6ae8` |
+| Hy4-flash | 1 nodo | CLI | plain | `exact` (BASE; prompt posición a posición) | 2,048 | 15.75 | 15.2 | `ca2de6ae8` |
+| Hy4-flash | 1 nodo | CLI | plain | `exact` (BASE), filas de prompt 2048 fijadas a mano | 8,192 / 32,500 | 16.5–16.6 | 8K 687–723, 32K 661 (una ejecución) | `ca2de6ae8` |
+| Hy4-flash | 1 nodo | CLI | plain | TURBO (el tier elige filas de prompt 4096) | 8,192 | 15.65 | 739 / 728 | `ca2de6ae8` |
 
 ## Pruebas
 

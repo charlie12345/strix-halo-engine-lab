@@ -276,7 +276,8 @@ std::map<std::string, std::uint64_t> resident_weight_sizes(const TargetModel& mo
         const std::uint64_t bytes = tensors.at(n)->byte_size;
         if (n.ends_with("_exps.weight") && ds41::expert_tp::decode_enabled(options.world, c.moe_intermediate_size, false))  // every expert's part
             sizes[n] = ds41::expert_tp::part_bytes(bytes, c.n_routed_experts, n.ends_with("ffn_down_exps.weight"), c.hidden_size);
-        else if (n.ends_with("_exps.weight")) sizes[n] = bytes / c.n_routed_experts * (c.n_routed_experts / options.world);
+        else if (n.ends_with("_exps.weight"))
+            sizes[n] = bytes / c.n_routed_experts * strix::plan::uniform_rank_cut(c.n_routed_experts, options.world);
         else if (n == "output.weight") sizes[n] = bytes / c.vocab_size * head.count;
         else sizes[n] = bytes;
     }
@@ -760,9 +761,9 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
     check(hipStreamCreateWithFlags(&m.stream, hipStreamNonBlocking), "stream");
     const auto& c = m.model.config;
     {
-        const std::uint32_t per_rank = c.n_routed_experts / options.world;
-        m.expert_first = options.rank * per_rank;
-        m.expert_end = m.expert_first + per_rank;
+        const auto resident = plan::uniform_rank_range(c.n_routed_experts, options.world, options.rank);
+        m.expert_first = resident.begin;
+        m.expert_end = resident.end;
         m.expert_tp = ds41::expert_tp::decode_enabled(options.world, c.moe_intermediate_size, false);  // default on since P16
         if (m.expert_tp) {
             if (!m.distributed() || c.moe_intermediate_size != ds41::expert_tp::inter)
@@ -1345,12 +1346,14 @@ void BatchForward::exchange_host(std::span<const std::byte> out, std::span<std::
     if (host_control && m.options.communicator->host_routed(out.size())) {
         check(hipStreamSynchronize(m.stream), "control");
         m.options.communicator->exchange_host(out, in, tag);
+        m.options.communicator->transport().note_peer_response();
         return;
     }
     check(hipMemcpyAsync(m.control.p, out.data(), out.size(), hipMemcpyHostToDevice, m.stream), "control upload");
     m.options.communicator->exchange(m.stream, m.control.p, m.control.p + control_bytes, out.size(), tag);
     check(hipMemcpyAsync(in.data(), m.control.p + control_bytes, in.size(), hipMemcpyDeviceToHost, m.stream), "control download");
     check(hipStreamSynchronize(m.stream), "control");
+    m.options.communicator->transport().note_peer_response();
 }
 void BatchForward::quiesce() {
     auto& m = *impl_;

@@ -279,18 +279,44 @@ void defects() {
     require(!defect(row).empty(), "unordered lane band");
 }
 
+// The promotion execution a sealed promotion row's key spells at another point of its band: the recorded execution with
+// that prompt and lane count (the only coordinates promoted_band_matches lets vary). Empty when the key lacks either.
+std::string promotion_execution_at(std::string_view over, std::uint64_t prompt, std::uint32_t lanes) {
+    std::string execution(p::ladder_reference_execution(over));
+    for (const auto& [field, value] : {std::pair<std::string_view, std::uint64_t>{" prompt=", prompt}, {" lanes=", lanes}}) {
+        const auto at = execution.find(field);
+        const auto end = at == std::string::npos ? at : execution.find(' ', at + field.size());
+        if (end == std::string::npos) return {};
+        execution.replace(at + field.size(), end - at - field.size(), std::to_string(value));
+    }
+    return execution;
+}
+
 // The defect of one shipped ordinary timing row (empty: none). Resolved at its band corner on the execution it names,
 // its cell must be eligible and judged over exactly the reference the row names; an entry alone proves nothing (a cell
-// whose column admission is off has an entry with no judgment).
+// whose column admission is off has an entry with no judgment). A sealed promotion row is judged on the promotion
+// execution of that corner and must report the row's key spelled there.
 std::string shipped_row_defect(const p::Engine& engine, const p::LadderRow& row) {
-    const auto actual = resolve(engine, row.tier, {row.phase, p::ladder_min_context(row), row.min_lanes, row.device,
-                                                   row.band_bound && row.over.empty() ? p::kBandProbeExecution
-                                                                                     : p::ladder_reference_execution(row.over)});
+    const auto floor = p::ladder_min_context(row);
+    const bool promoted = !row.promotion.empty();
+    const auto corner = promoted ? promotion_execution_at(row.over, floor, row.min_lanes) : std::string{};
+    if (promoted && corner.empty()) return "a promotion row without a prompt and lanes in its key";
+    p::Regime regime{row.phase, floor, row.min_lanes, row.device,
+                     row.band_bound && row.over.empty() ? p::kBandProbeExecution : p::ladder_reference_execution(row.over)};
+    regime.promotion_execution = corner;
+    const auto actual = resolve(engine, row.tier, regime);
     const auto* entry = actual.find(row.lever);
     if (entry == nullptr) return "no entry for the lever";
     const std::string step = " " + std::string(p::name(row.tier)) + "=" + std::string(row.value) + " ";
     if (entry->ladder.find(step) == std::string::npos) return "the cell was not judged in its regime: " + entry->ladder;
-    if (!row.over.empty() && entry->ladder_reference != row.over) return "judged over " + entry->ladder_reference + ", not the row's reference";
+    if (promoted) {
+        const auto recorded = p::ladder_reference_execution(row.over);
+        const auto at = row.over.find(recorded);
+        const auto expected = std::string(row.over.substr(0, at)) + corner + std::string(row.over.substr(at + recorded.size()));
+        if (entry->promotion_reference != expected)
+            return "promotion key " + entry->promotion_reference + ", not the row's key at its corner";
+    } else if (!row.over.empty() && entry->ladder_reference != row.over)
+        return "judged over " + entry->ladder_reference + ", not the row's reference";
     if (entry->ladder.find(std::string(row.receipt)) == std::string::npos) return "the row did not decide: " + entry->ladder;
     return {};
 }
@@ -1988,6 +2014,43 @@ void promoted_band() {
     const p::LadderExecution inconsistent{"hip", kProductA, {1024, 1024, 1, 512, 512}, "tp2", kScope};
     require(p::ladder_promotion_execution(inconsistent, Capacity::prompt_sized).empty(),
             "the reported capacities must both equal the prompt length");
+
+    // A request-sized capacity (a command line reserving prompt + generation budget): one declaration for every request.
+    const auto request_run = [](std::uint32_t prompt, std::uint32_t capacity, p::PromotionCapacity policy) {
+        const p::LadderExecution execution{"hip", kProductA, {prompt, capacity, 1, 512, 512}, "tp2", kScope};
+        return Run{keep(p::ladder_execution(execution)), keep(p::ladder_promotion_execution(execution, policy))};
+    };
+    const auto request_capture = request_run(4096, 4096 + 256, Capacity::request_sized);
+    require(request_capture.ordinary.find("context=4352 lanes=1 chunk=512 prefill_rows=512") != std::string_view::npos &&
+            request_capture.promotion.find("context=request lanes=1 chunk=512 prefill_rows=512") !=
+                std::string_view::npos,
+            "the request-sized promotion key names the policy, the ordinary key the number");
+    band.over = measured_over(band, kExactArm, request_capture.promotion).over;
+    const std::array request_rows{band};
+    engine.ladder = request_rows;
+    require(runs(1024, 1, request_run(1024, 1024 + 300, Capacity::request_sized)) && runs(4096, 1, request_capture) &&
+            runs(8192, 1, request_run(8192, 8192, Capacity::request_sized)),
+            "a request-sized capture admits any request-sized capacity inside the band");
+    require(!runs(8193, 1, request_run(8193, 8193 + 256, Capacity::request_sized)),
+            "the prompt band still bounds admission");
+    require(!runs(4096, 1, request_run(4096, 4096 + 256, Capacity::fixed)),
+            "numeric capacity never aliases the request policy");
+    require(p::ladder_promotion_execution({"hip", kProductA, {4096, 4095, 1, 512, 512}, "tp2", kScope},
+                                          Capacity::request_sized).empty(),
+            "a request-sized capacity holds at least the prompt");
+    // A request-sized decode pass (no prefill rows) prices no prefill chunk: requests whose command line sized another
+    // chunk share the key; the prefill key keeps its chunk.
+    const auto decode_key = [](std::uint32_t positions, std::uint32_t chunk) {
+        return p::ladder_promotion_execution({"hip", kProductA, {positions, positions, 1, chunk, 0, 1}, "tp2", kScope},
+                                             Capacity::request_sized);
+    };
+    const auto short_decode = decode_key(734, 478), long_decode = decode_key(8473, 8192);
+    require(short_decode.find("context=request lanes=1 chunk=request prefill_rows=0 decode_rows=1") != std::string::npos &&
+                short_decode.substr(short_decode.find(" context=")) == long_decode.substr(long_decode.find(" context=")),
+            "a request-sized decode key leaves the request's prefill chunk out");
+    require(request_run(4096, 4352, Capacity::request_sized).promotion.find("chunk=512 prefill_rows=512") !=
+                std::string_view::npos,
+            "a request-sized prefill key keeps its chunk");
 }
 
 void recaptured_grant() {

@@ -157,7 +157,7 @@ struct Probe {
 class HipRank {
 public:
     HipRank(unsigned rank, const std::string& model, unsigned positions, Probe probe = {}, const std::string& expert_pack = {})
-        : rank_(rank), w_(model, {}, expert_pack), first_(rank == 0U ? 0U : kCut), last_(rank == 0U ? kCut : kLayers),
+        : rank_(rank), w_(model, CheckpointReadPolicy{.drafter = rank == 1U}, expert_pack), first_(rank == 0U ? 0U : kCut), last_(rank == 0U ? kCut : kLayers),
           forward_(w_, first_, last_, positions), probe_(std::move(probe)), host_rows_(std::size_t{kMaxRows} * kFlat) {
         // The head runs on the last row of a step (plain decode) or on a DSpark verify window (<= 128 rows), never on a
         // whole prompt step: its rows (logits rows x vocab FP32) are sized by those, not by kMaxRows.
@@ -237,18 +237,36 @@ public:
         check(hipStreamSynchronize(stream_), "prompt head sync");
         return prompt_logits_;
     }
-    // Rank 1: one decode row: seam row, layers, head on the row, logits to the host.
+    // Rank 1: the step's rows (one decode row or a verify window): seam rows, layers, head on every row, logits
+    // [rows][vocab] to the host.
     void follow_rows(const pair::StepInfo& info, std::span<const float> seam, std::vector<float>& logits) {
         if (probe_.seam) probe_.seam(info, seam);
         check(hipMemcpyAsync(forward_.streams(), seam.data(), seam_bytes(info.rows), hipMemcpyHostToDevice, stream_),
               "seam upload");
         run_layers(info, info.rows);
-        const auto last_row = forward_.streams() + std::size_t{info.rows - 1U} * kFlat;
-        check(head_->rows(last_row, 1U, stream_), "head");
-        logits.resize(head_->vocab());
+        check(head_->rows(forward_.streams(), info.rows, stream_), "head");
+        logits.resize(std::size_t{info.rows} * head_->vocab());
         check(hipMemcpyAsync(logits.data(), head_->logits(), logits.size() * sizeof(float), hipMemcpyDeviceToHost, stream_),
               "logits download");
         check(hipStreamSynchronize(stream_), "head sync");
+    }
+    // Rank 1, greedy steps: follow_rows, then only the ids of the rows (ids.size() == info.rows). Up to the head's
+    // screen lanes the shared EXACT screened head picks them on the device (Head::tokens); otherwise (more rows, no
+    // screen, a non-finite status) the full head and first_argmax. The ids are the same either way.
+    void follow_ids(const pair::StepInfo& info, std::span<const float> seam, std::span<std::uint32_t> ids) {
+        if (probe_.seam) probe_.seam(info, seam);
+        check(hipMemcpyAsync(forward_.streams(), seam.data(), seam_bytes(info.rows), hipMemcpyHostToDevice, stream_),
+              "seam upload");
+        run_layers(info, info.rows);
+        if (head_->tokens(forward_.streams(), info.rows, ids, stream_)) return;
+        check(head_->rows(forward_.streams(), info.rows, stream_), "head");
+        const std::size_t vocab = head_->vocab();
+        id_logits_.resize(std::size_t{info.rows} * vocab);
+        check(hipMemcpyAsync(id_logits_.data(), head_->logits(), id_logits_.size() * sizeof(float), hipMemcpyDeviceToHost,
+                             stream_), "logits download");
+        check(hipStreamSynchronize(stream_), "head sync");
+        for (unsigned r = 0; r < info.rows; ++r)
+            ids[r] = pair::first_argmax(std::span<const float>(id_logits_).subspan(std::size_t{r} * vocab, vocab));
     }
 
 private:
@@ -293,7 +311,7 @@ private:
     RankForward::Observer draft_observer_;
     std::unique_ptr<Head> head_;
     hipStream_t stream_ = nullptr;
-    std::vector<float> host_rows_, prompt_logits_;
+    std::vector<float> host_rows_, prompt_logits_, id_logits_;
 };
 
 }  // namespace strix::ernie::device

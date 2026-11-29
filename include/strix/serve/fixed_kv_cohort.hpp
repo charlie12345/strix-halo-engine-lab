@@ -1,6 +1,8 @@
 #pragma once
 
+#include "strix/env_flags.hpp"
 #include "strix/serve/cohort_decode.hpp"
+#include "strix/session/slot_rows.hpp"
 
 #include <algorithm>
 #include <concepts>
@@ -53,10 +55,7 @@ namespace strix::serve {
 // every drafted lane and every one-row lane without a score consumer in that one staged pass (a staged one-row lane
 // keeps its row); a one-row lane that reads scores runs after it in a decode_slots pass, so its score row stays the
 // readable one. A verify of one-row lanes only keeps the decode_slots pass (no staging, the incumbent programs).
-struct SlotRows {
-    std::uint32_t slot = 0;
-    std::uint32_t rows = 1;
-};
+using SlotRows = session::SlotRows;
 
 // A decoder that offers BOTH prefill calls also declares which one it serves with at run time
 // (prefill_emits_first() const -> bool, fixed for its lifetime). This is an arithmetic lever whose resolved value
@@ -100,11 +99,15 @@ public:
     [[nodiscard]] virtual bool ready(std::uint32_t lane) const = 0;
 };
 
+// A process may hold both weight images when the engine binds a request policy.
+inline bool request_weight_routing_enabled() { return envcfg::flag("STRIX_SERVE_REQUEST_WEIGHTS", true); }
+
 template <class Decoder>
 
 class FixedKvCohort final : public CohortBackend {
 public:
     using PrefillPolicy = std::function<void(Decoder&, std::uint64_t, bool)>;
+    using RequestWeightPolicy = std::function<const char*(Decoder&, std::uint32_t, std::uint64_t)>;
 
     FixedKvCohort(std::unique_ptr<Decoder> decoder, std::uint32_t context,
                   std::uint32_t rows, std::uint32_t lanes, PrefillPolicy policy = {})
@@ -121,6 +124,13 @@ public:
     std::uint32_t max_positions() const override { return context_; }
 
     [[nodiscard]] bool prefill_emits_first() const override { return emits_first_; }
+
+    void bind_request_weights(RequestWeightPolicy policy) { request_weight_policy_ = std::move(policy); }
+    const char* request_weight_route(std::uint32_t lane, std::uint64_t positions) override {
+        if (!request_weight_policy_) return nullptr;
+        discard_staged();
+        return request_weight_policy_(*decoder_, lane, positions);
+    }
 
     void prefill(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first) override {
         prefill_scoped(lane, tokens, first, 0);
@@ -715,6 +725,7 @@ private:
     std::unique_ptr<FixedKvLaneBinding> lanes_binding_;  // after decoder_: destroyed first
     std::uint32_t context_, rows_, lanes_;
     PrefillPolicy prefill_policy_;
+    RequestWeightPolicy request_weight_policy_;
     // The last verify window (lane per decode row; kNoLane = released since), readable until commit.
     std::vector<std::uint32_t> window_;
     bool verify_pending_ = false;

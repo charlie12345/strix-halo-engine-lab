@@ -1379,6 +1379,68 @@ void test_step_trace_changes_nothing() {
     }
 }
 
+// Burst admission (CohortConfig::burst_admission): 8 whole prompts arriving together are read back to back and all 8
+// lanes take every decode round together (no thin rounds during the admission, no staggered tail: fewer forwards);
+// without it each prompt pass is followed by a round of the lanes admitted so far. Ids equal the solo runs either way.
+class GroupCountBackend : public FakeBackend {
+public:
+    using FakeBackend::FakeBackend;
+    void verify(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
+                std::span<std::uint32_t> top) override {
+        widths.push_back(groups.size());
+        FakeBackend::verify(groups, tokens, top);
+    }
+    std::vector<std::size_t> widths;
+};
+
+void test_burst_admission() {
+    const std::uint32_t vocab = 23;
+    std::vector<CohortRequest> burst;
+    for (std::uint32_t i = 0; i < 8; ++i) {
+        CohortRequest r;
+        r.id = 1U + i;
+        for (std::uint32_t k = 0; k < 10U + i; ++k) r.prompt.push_back((i * 13U + k * 5U + 1U) % vocab);
+        r.max_tokens = 12;
+        burst.push_back(r);
+    }
+    const auto config = [](bool on) {
+        CohortConfig cfg;
+        cfg.context_draft = false;
+        cfg.prompt_slice = 64;  // a whole prompt per pass
+        cfg.prompt_share = 0.0;
+        cfg.burst_admission = on;
+        return cfg;
+    };
+    std::vector<std::vector<std::uint32_t>> solo;
+    for (const auto& r : burst) {
+        FakeBackend be(8, 8, vocab);
+        CohortDecoder dec(be, config(false));
+        dec.submit(r);
+        dec.run();
+        const auto done = dec.take_finished();
+        check(done.size() == 1U && done[0].error.empty(), "burst admission: solo run");
+        solo.push_back(done[0].ids);
+    }
+    std::vector<std::size_t> widths[2];
+    for (int on = 0; on < 2; ++on) {
+        GroupCountBackend be(8, 8, vocab);
+        CohortDecoder dec(be, config(on == 1));
+        for (const auto& r : burst) dec.submit(r);
+        dec.run();
+        const auto done = dec.take_finished();
+        check(done.size() == burst.size(), "burst admission: every request finishes");
+        for (const auto& r : done)
+            check(r.error.empty() && r.ids == solo.at(r.id - 1U), "burst admission: ids equal the solo run");
+        widths[on] = be.widths;
+    }
+    const bool all_wide = std::ranges::all_of(widths[1], [](std::size_t w) { return w == 8U; });
+    const bool thin_off = std::ranges::any_of(widths[0], [](std::size_t w) { return w < 8U; });
+    check(all_wide && !widths[1].empty(), "burst admission: every decode round holds all 8 lanes");
+    check(thin_off && widths[1].size() < widths[0].size(),
+          "burst admission: without it thin rounds run, with it fewer forwards");
+    std::cout << "burst admission: forwards " << widths[0].size() << " (off) -> " << widths[1].size() << " (on)\n";
+}
+
 // The constructor's checks are one shared function a launcher can call before device work (validate_prompt_pieces).
 void test_piece_validation() {
     const PromptPieceRule rule{16, 16};
@@ -1605,6 +1667,56 @@ void test_backend_faults() {
     }
 }
 
+// Round arms (CohortConfig::round_arms): a backend whose draft rows cost more than the tokens they add (the C8 verify
+// priced far above its plain step) moves the regime to "off"; one whose draft rows are nearly free keeps "drafts".
+// Either way every request's ids equal its solo run, and the switch off keeps the drafted schedule.
+void test_round_arms() {
+    struct Priced : FakeBackend {
+        Priced(double fixed, double per_row) : FakeBackend(4, 32, 23), fixed_(fixed), per_row_(per_row) {}
+        void verify(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
+                    std::span<std::uint32_t> top) override {
+            FakeBackend::verify(groups, tokens, top);
+            // a drafted round pays a flat per-round cost (per-lane drafter chains) on top of its rows
+            const bool drafted = tokens.size() > groups.size();
+            if (clock) clock->advance_fake_clock(fixed_ + (drafted ? per_row_ * 20.0 : 0.0) + 0.1 * static_cast<double>(tokens.size()));
+        }
+        CohortDecoder* clock = nullptr;
+        double fixed_, per_row_;
+    };
+    const std::uint32_t vocab = 23;
+    for (const bool dear : {true, false}) {
+        for (const bool enabled : {true, false}) {
+            Priced be(10.0, dear ? 12.0 : 0.0);
+            CohortConfig cfg;
+            cfg.prior = {13.3, 0.113, 0.13, 0.0};
+            cfg.round_arms.enabled = enabled;
+            CohortDecoder dec(be, cfg);
+            be.clock = &dec;
+            dec.set_fake_clock(1e-6);
+            std::vector<CohortRequest> reqs;
+            for (std::uint32_t i = 0; i < 4; ++i) {
+                CohortRequest r;
+                r.id = 500 + i;
+                for (std::uint32_t k = 0; k < 6; ++k) r.prompt.push_back((i * 3U + k) % vocab);
+                r.max_tokens = 200;
+                reqs.push_back(r);
+            }
+            for (const auto& r : reqs) dec.submit(r);
+            dec.run();
+            const auto res = dec.take_finished();
+            const std::string name = std::string("round arms ") + (dear ? "dear" : "cheap") + (enabled ? "" : " off");
+            check(res.size() == reqs.size(), name + ": every request finished");
+            for (const auto& r : res)
+                check(r.ids == solo(reqs.at(r.id - 500), vocab), name + ": ids == solo for " + std::to_string(r.id));
+            const auto off = dec.round_arm_rounds(2), drafts = dec.round_arm_rounds(0);
+            if (!enabled) check(off == 0 && drafts == 0, name + ": no regime chose");
+            else if (dear) check(off > 3 * drafts, name + ": the dear regime runs without drafts (" + std::to_string(off) + " off, " + std::to_string(drafts) + " drafts)");
+            else check(drafts > 3 * off, name + ": the cheap regime keeps its drafts (" + std::to_string(drafts) + " drafts, " + std::to_string(off) + " off)");
+            std::cout << name << ": rounds drafts " << drafts << " off " << off << " " << dec.round_arms_receipt(4) << std::endl;
+        }
+    }
+}
+
 int main() {
     test_backend_faults();
     test_owner_callbacks_and_boundary();
@@ -1629,10 +1741,12 @@ int main() {
     test_gap_forward_price();
     test_bounded_slices_keep_forms();
     test_step_trace_changes_nothing();
+    test_burst_admission();
     test_gap_debt();
     test_gap_row_cost_floor();
     test_piece_validation();
     test_chunk_ladder();
+    test_round_arms();
     if (failures) {
         std::cerr << failures << " failure(s)\n";
         return 1;

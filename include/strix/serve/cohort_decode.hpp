@@ -7,6 +7,7 @@
 #include "strix/serve/prompt_piece.hpp"
 #include "strix/serve/row_budget.hpp"
 #include "strix/serve/step_planner.hpp"
+#include "strix/spec/arm_selector.hpp"
 #include "strix/spec/chain_arm.hpp"
 #include "strix/token_sampling.hpp"
 
@@ -145,6 +146,11 @@ public:
     virtual void release(std::uint32_t lane) = 0;  // the lane is free
 
     // Optional hooks. Each default keeps the behaviour of a backend that does not bind it.
+
+    // Select a resident weight route before the first prompt row or prefix restore.
+    // positions includes the prompt and the maximum output allowed by the request.
+    // A non-null result names the effective route in the request's completion receipt.
+    virtual const char* request_weight_route(std::uint32_t /*lane*/, std::uint64_t /*positions*/) { return nullptr; }
 
     // Device drafter (MTP head, EAGLE, ...): the proposal the backend's last forward made for the lane's next window,
     // at most `room` draft rows after the pending token; probability[r] = the drafter's chance of row r given the rows
@@ -321,6 +327,8 @@ struct CohortResult {
     // Lone-lane speculation receipt (CohortConfig::lane_speculation; empty when the lane never ran a speculator step):
     // one JSON object of integers and booleans (CohortDecoder::finish).
     std::string lane_speculation{};  // a default member initialiser: positional initialisers may stop before it
+    std::uint64_t weight_extent = 0;
+    const char* weight_route = nullptr;  // backend route name with static storage
 };
 
 struct CohortConfig;
@@ -369,6 +377,13 @@ struct CohortConfig {
     double prompt_gap_ms = 0.0;
     double prompt_pass_fixed_ms = 0.0;  // the backend's fixed cost of one prefill pass (data: weights re-read per pass)
     double prompt_share = 1.0;          // ms of decode owed per ms of prompt while lanes decode
+    // Burst admission (the engine's data; STRIX_SERVE_BURST_ADMISSION=0/1 overrides it): while every decoding lane
+    // holds only its prefill's first id (no decode pass ran for it yet) and another whole prompt waits in a lane, a
+    // step that ran a prompt pass skips the decode round. The prompts of a burst are then read back to back and all
+    // its lanes start decoding together: a backend whose decode step costs about the same for one lane as for all of
+    // them runs no thin passes during the admission and no staggered tail. Once any lane has run a decode pass the
+    // plan is the planner's. Scheduling only: every lane's ids are those of its solo run.
+    bool burst_admission = false;
     std::uint64_t short_first_rows = 2048;
     // Grouped prompts: whole short prompts ready together share one backend pass when the backend's capacity admits
     // it. A group never carries more rows than one prompt slice, so it never widens the decode gap of a slice.
@@ -405,6 +420,29 @@ struct CohortConfig {
         bool log = false;
         std::vector<std::uint32_t> max_draft_by_live{};  // empty uses the full verify width at every admitted lane count
     } lane_speculation;
+    // Round drafting chosen per regime from measured cost (default on; enabled = false is the off switch). The verify
+    // of a drafted round costs more than its plain step, and how much depends on the decoding lanes: a dense target
+    // that reads its weights once for all rows still pays per-lane device drafting (one drafter chain per lane) and
+    // per-row attention, so a source that wins at one lane can lose at eight. One spec::ArmSelector per decoding lane
+    // count (the regime) picks the round's source among "drafts" (device + context, the incumbent), "context" (context
+    // drafts only: no device proposal is asked; listed when the backend has device drafts and the lane a context
+    // drafter) and "off" (no draft rows), from each round's measured tokens per ms (proposal, verify and commit). Rounds
+    // that carry prompt rows run the active arm and are not samples. Scheduling only: every emitted id is the target's
+    // verified choice, so ids equal those of any single source (EXACT holds). Below min_lanes the round keeps its
+    // drafts (one lane runs the qualified lane policy).
+    struct RoundArms {
+        bool enabled = true;
+        std::uint32_t min_lanes = 2;
+        double min_round_ms = 1.0;  // the previous round's wall below this: the active arm runs, no sample
+        spec::ArmSelectorConfig selector = default_selector();
+        static spec::ArmSelectorConfig default_selector() {
+            spec::ArmSelectorConfig c;
+            c.first_probe = 2;   // a round sums every lane's tokens: fewer passes measure a rate than one lane needs
+            c.probe_passes = 4;
+            c.probe_every = 32;
+            return c;
+        }
+    } round_arms;
 };
 
 // Binds a mixed-service policy (prompt_piece.hpp) to a cohort: pieces of the policy's rows beside decoding lanes where
@@ -474,6 +512,10 @@ public:
     [[nodiscard]] std::uint64_t lane_speculation_lookup_only() const noexcept { return lane_spec_lookup_only_; }
     // Speculator starts where CohortBackend::lane_speculation_ready answered false (every lane, every request).
     [[nodiscard]] std::uint64_t lane_speculation_ready_false() const noexcept { return lane_spec_ready_false_; }
+    // Round arms (CohortConfig::round_arms): rounds run per arm ("drafts", "context", "off"; index order) over every
+    // regime, and the receipt of the regime of `lanes` decoding lanes (empty when that regime never chose).
+    [[nodiscard]] std::uint64_t round_arm_rounds(std::size_t arm) const noexcept { return arm < 3 ? round_arm_rounds_[arm] : 0U; }
+    [[nodiscard]] std::string round_arms_receipt(std::uint32_t lanes) const;
     // Decode time (ms) still owed to decoding lanes for prompt time (CohortConfig::prompt_share).
     [[nodiscard]] double prompt_debt_ms() const noexcept { return planner_.debt_ms(); }
     // Test hook: a fixed clock step (ms) per call instead of the wall clock; 0 = wall clock.
@@ -528,6 +570,9 @@ private:
     // Gap-bounded pieces: ms per row of the last prefill pass (its fixed cost removed) and of the last decode round.
     double last_row_ms_ = 0, last_decode_ms_ = 0;
     double last_step_end_ms_ = 0;  // trace_steps: the end of the previous step (scheduler idle before the next)
+    struct RoundRegime;
+    std::vector<std::unique_ptr<RoundRegime>> round_regimes_;  // index = decoding lanes of the round
+    std::uint64_t round_arm_rounds_[3] = {};
     CycleLedger::FitSums sums_{};  // observed decode steps: y = ms, r = physical rows, l = lanes (CycleLedger::fit)
 };
 

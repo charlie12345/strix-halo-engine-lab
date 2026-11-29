@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -18,10 +19,23 @@
 #include "strix/pair/gather_fn.hpp"
 #include "strix/qwen35/config.hpp"
 #include "strix/qwen35/engine_types.hpp"
+#include "strix/session/slot_rows.hpp"
 
 namespace strix::spec { class DraftRows; }
 
 namespace strix::qwen35 {
+
+// Decode attention read form of windows of 1..16 rows (wider prefill windows keep their attention):
+//   exact  the dense_decode walk (EXACT, bitwise; the default);
+//   split  the shared split-K walk over the BF16 cache (attn_core/split_decode.hpp): FP32 throughout, only the summation
+//          order differs from exact (FAST lever);
+//   kv8    the split-K walk over the cache's Int8G16 shadow (kv-shadow-i8g16-v1, strix/attn/cache_shadow.hpp; +36 KiB
+//          per position for the shadow, written after every cache write of prefill and decode by one shared writer):
+//          `--kv int8` through strix/session/kv_precision.hpp, a FAST / TURBO lever behind gate v2.
+enum class DecodeKv : std::uint8_t { exact = 0, split = 1, kv8 = 2 };
+[[nodiscard]] constexpr const char* decode_kv_name(DecodeKv k) noexcept {
+    return k == DecodeKv::kv8 ? "kv8" : k == DecodeKv::split ? "split" : "exact";
+}
 
 struct HipEngineOptions {
     std::uint32_t max_positions = 4096;  // KV capacity per full-attention layer
@@ -46,6 +60,8 @@ struct HipEngineOptions {
     // range starts at layer 0, the final norm and head when it ends at the last layer.
     std::uint32_t layer_begin = 0;
     std::uint32_t layer_end = 0;
+    bool packed_paged_kv = true;  // independent of the single-session cache
+    DecodeKv decode_kv = DecodeKv::exact;
 };
 
 // Window rows the engine uses for a requested forward_commit width. EXACT wide windows (wide_exact, rows > 16) were
@@ -136,6 +152,16 @@ public:
         read_logits(o, rows, host);
     }
     void sync() const;
+
+    // One full-model forward over independent, contiguous groups of rows. Leading eager groups
+    // append prompt rows immediately. The rest stage a window whose prefix is kept by commit_slots.
+    void configure_slots(std::uint32_t slots);
+    void reset_slot(std::uint32_t slot);
+    void release_slot(std::uint32_t slot);
+    void forward_slots(std::span<const session::SlotRows> groups, std::span<const std::uint32_t> tokens,
+                       std::uint32_t eager, std::span<std::uint32_t> top);
+    void commit_slots(std::span<const std::uint32_t> keep);
+    void read_slot_logits(std::uint32_t row, std::span<float> logits) const;
 
     // MTP layer (blk.<layers>.* of a side GGUF: attn_norm, post_attention_norm, ffn_*, attn_q/k/v/output, q/k norms, nextn.enorm /
     // hnorm / eh_proj / shared_head_norm; bf16 or q8_0 matrices, F32 norms). The embedding and lm_head are the trunk's.

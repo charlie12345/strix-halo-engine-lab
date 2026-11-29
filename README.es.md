@@ -2,13 +2,26 @@
 
 [English](README.md) · [Español](README.es.md)
 
-Es un motor de inferencia en C++/HIP para AMD Strix Halo: Ryzen AI Max+ 395, Radeon 8060S (`gfx1151`), 128 GB de memoria
-unificada, Linux y ROCm. Funciona en un nodo, o en dos nodos unidos por USB4. Una RTX PRO 6000 añade rutas opcionales.
+Strix ejecuta inferencia en un nodo AMD Strix Halo o en dos nodos unidos por USB4, con rutas opcionales para
+NVIDIA RTX. La asignación usa la memoria y el ancho de banda declarados o medidos. El catálogo incluye
+un perfil Gorgon Halo de 192 GiB pendiente de calibración. [Topología y reparto por rango](docs/engine/topology.md).
 Ejecuta Qwen3.8-Flash-Next, DeepSeek V4.1 Flash, MiniMax M3.1 Flash y GLM-5.3 Flash en producción.
 También incluye compilaciones opcionales de Qwen3.8-27B, Hy4-flash, Nemotron 3.5 Bolt E4B,
 MiniMax H3 (audio + vídeo) y MiniMax-H3-Image (texto a imagen).
-Los perfiles dependen del motor. EXACT conserva los bits de su referencia declarada.
-Cómo medimos y qué cubre "exacto": [metodología](docs/methodology.es.md).
+Los modelos especifican el pase hacia adelante, los tensores, el estado y los predictores sobre un núcleo
+compartido. La decodificación especulativa voraz se activa automáticamente en las rutas compatibles de CLI,
+servidor, par y RTX. Los modelos conectados al decodificador compartido atienden varias peticiones con
+estado independiente y precisión KV resuelta según el perfil.
+[Especificaciones de modelo](docs/model-specification.md) · [Servidor](docs/engine/serving/serving.md#drafter-selection-in-serving) ·
+[Estado KV](docs/architecture/07-state-kv-and-recurrence.md#shared-kv-and-tier-policy).
+
+Qwen3.8-27B y Hy4-flash pueden repartir el prefill por capas en el par y mantener la decodificación con
+paralelismo tensorial. El contrato de baja precisión conecta los formatos y las capacidades del dispositivo
+con los kernels. EXACT conserva los bits de la referencia declarada. FAST activa las mejoras que superan la
+validación v2. TURBO se solicita explícitamente y añade mejoras medidas.
+[Prefill en par](docs/engine/prefill/pair-prefill.md#layer-split-prefill-before-tensor-parallel-decode) ·
+[Baja precisión](docs/architecture/06-quantization-and-numerics.md#shared-low-precision-operations) ·
+[Perfiles y validación v2](docs/methodology.es.md#perfiles-y-validación-v2).
 
 ## Resultados
 
@@ -46,17 +59,16 @@ su perfil (estado de calificación o las identidades FAST que aplica). Consulte 
 | Qwen3.8-27B | 1 nodo | CLI | MTP (por defecto) | FAST (TURBO = FAST) | 2,048 / 8,192 | 2K 35.2, 8K 25.0–25.1 | 2K 188–196, 8K 115–117 | `ca2de6ae8` |
 | Qwen3.8-27B | par (TP) | CLI | MTP (por defecto) | EXACT / FAST | 2,048 | 45.4 / 45.5 | — | `ca2de6ae8` |
 | Qwen3.8-27B | par (TP) | CLI | plain | EXACT | 2,048 | 20.22 | — | `ca2de6ae8` |
-| Hy4-flash | 1 nodo | CLI | plain | FAST (por defecto, referencia BASE; el tier elige filas de prompt 4096) | 1,024 / 8,192 | 1K 17.5, 8K 14.25 | 1K 602, 8K 755 / 782 | `ca2de6ae8` |
-| Hy4-flash | 1 nodo | CLI | plain | FAST, filas de prompt 2048 fijadas a mano | 2,048 / 8,192 / 32,500 | 16.9–17.0 | 2K 689–810, 8K 721–766, 32K 699 / 693 | `ca2de6ae8` |
-| Hy4-flash | 1 nodo | CLI | plain | `exact` (BASE; prompt posición a posición) | 2,048 | 15.75 | 15.2 | `ca2de6ae8` |
-| Hy4-flash | 1 nodo | CLI | plain | `exact` (BASE), filas de prompt 2048 fijadas a mano | 8,192 / 32,500 | 16.5–16.6 | 8K 687–723, 32K 661 (una ejecución) | `ca2de6ae8` |
-| Hy4-flash | 1 nodo | CLI | plain | TURBO (el tier elige filas de prompt 4096) | 8,192 | 15.65 | 739 / 728 | `ca2de6ae8` |
 | Hy4-flash | par (reparto por capas) | CLI | plain | FAST (el par siempre usa prompt por lotes) | 4,096 / 8,192 / 32,500 | 12.3–14.0 | 4K 1,265 / 1,216, 8K 1,327 / 1,387, 32K 1,328 (una ejecución) | `ca2de6ae8` |
 | Hy4-flash | par (TP) | CLI | plain | FAST / `exact` | 1,024 | 22.64 / 22.42 | — | `ca2de6ae8` |
 | Inkling 2 Mini | 1 nodo | HTTP servido | plain | EXACT | 2,280 / 9,116 / 35,170; decode tras 396 | 23.6 / 23.6 (tras 35,170: 20.9) | 2K 591 / 591, 8K 601 / 595, 32K 578 / 568 | `ca2de6ae8` |
 
 Esta tabla es un recibo histórico de la revisión y los activos indicados. Consulta
 el [registro de rendimiento](docs/records/best_on_record.md) para ver mediciones por régimen.
+
+**Hy4-flash, un nodo con MTP por defecto.** A 8K en la revisión `68e8f8a1c`, la decodificación CLI midió
+22,44 tok/s en EXACT (BASE), 22,55 en FAST y 22,43 en TURBO. Las filas anteriores con decodificación
+plana se conservan en las [medidas de Hy4-flash](docs/models/hy4-flash/README.es.md#resultados-históricos-en-un-nodo).
 
 ### RTX PRO 6000 (CUDA)
 

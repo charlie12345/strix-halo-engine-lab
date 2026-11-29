@@ -61,6 +61,16 @@ void dsa_short_skip_tests(){
     check(parse("").dsa_short_skip==-1,"command short skip omitted leaves setting unchanged");
     for(int value:{0,1}){auto c=parse(",\"dsa_short_skip\":"+std::to_string(value));set_dsa_short_skip_value(d,std::to_string(c.dsa_short_skip));check(d.dsa_short_skip==(value==1),"command short skip options plumbing");}
     for(const char* bad:{"true","false","2","-1","0.5","\"1\"","null"})rejects([&]{parse(",\"dsa_short_skip\":"+std::string(bad));},"command short skip type/range");
+    // HC pre-site projection: serial (v1) by default, packed (v2) by CLI value or per command; strict spellings.
+    DecodeOptions h;check(!h.hc_packed&&std::string(hc_projection_name(h))=="serial","HC projection defaults to serial");
+    set_hc_projection_value(h,"packed");check(h.hc_packed&&std::string(hc_projection_name(h))=="packed","HC projection CLI packed");
+    set_hc_projection_value(h,"serial");check(!h.hc_packed,"HC projection CLI serial");
+    for(const char* bad:{"","1","0","Packed","r1b","packed "})rejects([&]{set_hc_projection_value(h,bad);},"HC projection strictly serial|packed");
+    check(!h.hc_packed,"invalid HC projection leaves options unchanged");
+    check(parse("").hc_packed==-1,"command HC projection omitted leaves setting unchanged");
+    check(parse(",\"hc_projection\":\"packed\"").hc_packed==1&&parse(",\"hc_projection\":\"serial\"").hc_packed==0,"command HC projection values");
+    for(const char* bad:{"1","true","\"r1b\"","\"\"","null"})rejects([&]{parse(",\"hc_projection\":"+std::string(bad));},"command HC projection type/range");
+    rejects([]{parse_decode_command(strix::serve::parse_json("{\"op\":\"quit\",\"hc_projection\":\"packed\"}"));},"HC projection is not a field of quit");
 }
 void session_tests(){
     SessionFrontier s(16);std::vector<std::uint32_t> q{5,6,7};
@@ -1012,6 +1022,8 @@ void profile_tests(){
     auto* pp=def.find("predicted_prefetch");
     check(pp&&pp->status==rp::Status::pending&&pp->value=="0"&&pp->wanted=="1","predicted prefetch pending in default: its builtin (off) runs");
     check(!def.find("prefill_tile_large")&&!def.find("dsa_index_mma"),"default leaves the fast-only rows alone");
+    auto* hp=def.find("hc_projection");
+    check(hp&&hp->status==rp::Status::profile&&hp->value=="packed","HC projection: packed in the default profile");
     check(def.pending()==std::vector<std::string>{"predicted_prefetch","skip_empty_expert_groups","persistent_dense_fp16"},"default pending list");
     const auto fast=run({"--profile","fast"});
     check(fast.pending()==std::vector<std::string>{"predicted_prefetch","skip_empty_expert_groups","persistent_dense_fp16","prefill_tile_large","dsa_index_mma"},"fast: every fast-only row pending (none qualified)");

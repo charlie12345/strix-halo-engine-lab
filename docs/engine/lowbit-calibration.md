@@ -75,6 +75,27 @@ columns), and E4M3 FP8 with an F32 scale per 128×128 block. Paired scales use th
   filesystem. `--report` and the diagnostic `--dequant-out` also take new paths. The dequant diagnostic
   accumulates its selected BF16 output in memory. Use `--out` for whole-model work.
 
+### Choosing a Strix Pack width by layer
+
+Run `strix-lowbit-calib-pack` with the matrix selection, calibration options and independent
+`--eval` moments. Add `--sp-layer-map MAP --sp-plan-out PLAN --sp-error-limit LIMIT` for a study
+that writes a regular pack plan. The tab-separated map has header `tensor<TAB>layer` and lists
+every selected matrix exactly once. A layer label groups the matrices that must share a width,
+such as all experts in one physical layer. Every matrix needs the attributed fit and evaluation
+input that feeds it. Use `importance` with diagonal fit moments or `both` with full fit moments.
+
+The planner tries ascending widths from SP2 through `--sp-max-bits` (default 4). At each width
+the layer score is the largest relative output error of any of its matrices, measured on the
+evaluation moments. The smallest width at or below the limit wins. If a layer cannot meet the
+limit at any permitted width, the study fails before writing a plan. `--report` records the
+per-matrix scores. Use `--sp-max-bits 3` for the SP2/SP3 expert consumer. Use fixed SP4 and
+calibrated rounding for consumers that require `strix.sp4t@1`.
+
+To make the candidate pack, run the same source and calibration options with `--plan PLAN --out PACK`
+and repeat the table mode, damping and moments. The plan carries each matrix's width, bytes and coder.
+The error limit is a selection proxy. Qualification of the resulting pack and its runtime regime
+uses the independent device quality and throughput gates.
+
 ### Layer moments and memory
 
 A capture binding can register the calibration windows once, declare the inputs for its current layer, and
@@ -134,6 +155,9 @@ routes.json. The diagonal moments track the row presented to each projection. Em
 records unit channel gains and a separate per-token count. Route counts sum logical visits into
 physical layers. A gate or up expert entry names one logical half of the fused source, decoded with
 the same BF16 conversion as the exact CPU projection.
+For whole expert layers, use `--inkling2-mini --inkling-experts LAYERS=sp2|sp3[/sp2|sp3]` with optional
+separate down width. The packer reuses the existing separate gate and up moments for the fused
+`gate_up` tensor after checking that the two captures agree. The CPU study can score a fused pack.
 
 The qualification script's inventory command records geometry and retained bytes. Its arm command
 writes a description for one role, format and coder. A matrices entry has name, rows, columns,

@@ -78,12 +78,11 @@ model-kernel src/gemma4/prefill/linear.hip 13
 model-kernel src/gemma4/prefill/target.hip 5
 model-kernel src/glm/attn/glm_attn_fast.hip 15
 model-kernel src/glm/attn/glm_attn_tierb.hip 1
-model-kernel src/glm/engine/engine.hip 7
+model-kernel src/glm/engine/engine.hip 3
 model-kernel src/glm/engine/glm_fast_attn.hip 2
 model-kernel src/glm/engine/glm_kvshard.hip 11
 model-kernel src/glm/engine/glm_r1b.hip 6
-model-kernel src/glm/kernels/glm_dsa.hip 6
-model-kernel src/glm/kernels/glm_tier_a.hip 7
+model-kernel src/glm/kernels/glm_tier_a.hip 3
 model-kernel src/glm/moe/glm_moe.hip 3
 model-kernel src/glm/prefill/glm_pf_exact.hip 5
 model-kernel src/glm/prefill/glm_pf_exact_moe.hip 8
@@ -92,9 +91,8 @@ model-kernel src/glm/prefill/glm_pf_moe.hip 4
 model-kernel src/glm/prefill/glm_pf_path.hip 3
 model-kernel src/glm/prefill/glm_pf_router_wmma.hpp 1
 model-kernel src/glm/prefill/glm_pf_wmma_moe.inc 1
-model-kernel src/glm/prefill/glm_prefill.hip 42
-model-kernel src/glm/spec/glm_spec_dev.hip 5
-model-kernel src/glm/xfer/glm_post_exchange.hip 2
+model-kernel src/glm/prefill/glm_prefill.hip 41
+model-kernel src/glm/spec/glm_spec_dev.hip 4
 model-kernel src/glm/xfer/glm_post_fast.hip 7
 model-kernel src/glm/xfer/glm_xfer_exchange.hip 3
 model-kernel src/glm/xfer/glmxch_bench.hip 12
@@ -157,11 +155,10 @@ model-kernel src/hip_qsa_pooled_score.inc 2
 model-kernel src/hip_qsa_prefill_flash.inc 11
 model-kernel src/hip_qsa_prefill_index.inc 6
 model-kernel src/hip_qsa_prefill_stages.inc 2
-model-kernel src/minimax/attn/index_proj.hip 8
 model-kernel src/minimax/attn/index_proj_tests.hip 2
 model-kernel src/minimax/attn/msa_fused.hip 12
 model-kernel src/minimax/attn/msa_fused_tests.hip 2
-model-kernel src/minimax/dspark/hip_minimax_dspark.hip 25
+model-kernel src/minimax/dspark/hip_minimax_dspark.hip 24
 model-kernel src/minimax/engine/engine.hip 1
 model-kernel src/minimax/engine/mm_kernels.hpp 9
 model-kernel src/minimax/moe/mmx_moe.hip 23
@@ -289,8 +286,6 @@ raw-getenv src/ds41_trellis.cpp 5
 raw-getenv src/gemma4/dflash/device.hip 1
 raw-getenv src/gemma4/eagle/device.hip 3
 raw-getenv src/gemma4/eagle/mtp/device.hip 2
-raw-getenv src/gemma4/engine/coordinator.cpp 3
-raw-getenv src/gemma4/engine/runtime.cpp 12
 raw-getenv src/gemma4/exl3/device.hip 4
 raw-getenv src/gemma4/exl3/format.hpp 1
 raw-getenv src/gemma4/kernels/a8.hip 8
@@ -316,7 +311,6 @@ raw-getenv src/glm/engine/glm_fast_attn.hip 1
 raw-getenv src/glm/engine/glm_fast_i4_pack.hpp 3
 raw-getenv src/glm/engine/glm_lib.hpp 6
 raw-getenv src/glm/engine/glm_mem.cpp 3
-raw-getenv src/glm/engine/glm_pack.cpp 2
 raw-getenv src/glm/engine/glm_r1b.hip 7
 raw-getenv src/glm/load/glm_model_description.cpp 2
 raw-getenv src/glm/moe/glm_moe.hip 2
@@ -399,7 +393,6 @@ raw-getenv src/minimax/dspark/tests/minimax_dspark_tests.cpp 2
 raw-getenv src/minimax/engine/draft_lin.hip 1
 raw-getenv src/minimax/engine/engine.hip 33
 raw-getenv src/minimax/engine/mm_defaults.cpp 2
-raw-getenv src/minimax/engine/mm_pack.cpp 2
 raw-getenv src/minimax/model_description.cpp 1
 raw-getenv src/minimax/model_graph.cpp 2
 raw-getenv src/minimax/moe/mmx_moe.hip 17
@@ -444,7 +437,7 @@ spin-wait src/minimax/pfx/pf_exchange.hip 4
 spin-wait src/moe_core/hip_moe_prefill_p1.inc 1
 spin-wait src/moe_core/hip_moe_prefill_p1da16.inc 1
 spin-wait src/xport/channel_device.hpp 2
-spin-wait src/xport/channel_impl.hip 3
+spin-wait src/xport/channel_impl.hip 1
 tu-include src/cuda/models/minimax/bench/core_bench.cu 1
 tu-include src/cuda/models/minimax/mm_fp32_identity_tests.cu 1
 tu-include src/glm/xfer/glm_xfer.hip 1

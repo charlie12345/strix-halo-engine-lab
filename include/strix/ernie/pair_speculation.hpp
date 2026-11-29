@@ -42,12 +42,11 @@ public:
         if (ids.empty() || ids.size() != top.size() || ids.size() > verify_room(position_))
             throw std::logic_error("ernie pair: verify outside compressor group");
         send_value(link_, WindowCommand{WindowOp::verify, static_cast<std::uint32_t>(ids.size())});
-        // Use the serial target's one-row forward to preserve its exact arithmetic at every width.
-        for (std::uint32_t row = 0; row < ids.size(); ++row) {
-            const auto seam = device_.lead_rows(ids.subspan(row, 1U), StepInfo{request_.chat, position_ + row, 1U, false});
-            if (seam.size() != kFlatFloats) throw std::logic_error("ernie pair: wrong verify seam size");
-            link_.send(std::as_bytes(seam));
-        }
+        // The window in one forward: the rank's rows are batch invariant (bits of every row = the serial one-row step).
+        const auto rows = static_cast<unsigned>(ids.size());
+        const auto seam = device_.lead_rows(ids, StepInfo{request_.chat, position_, rows, false});
+        if (seam.size() != std::size_t{rows} * kFlatFloats) throw std::logic_error("ernie pair: wrong verify seam size");
+        link_.send(std::as_bytes(seam));
         link_.receive(std::as_writable_bytes(top));
     }
     void commit_slot_window(std::uint32_t, std::span<const std::uint32_t> ids, std::uint32_t keep) {
@@ -108,10 +107,17 @@ public:
 
     std::vector<spec::ChainArm> chain_arms(std::uint32_t lane, std::uint32_t anchor, std::uint64_t position) override {
         if (mode_ != "auto" || !ready(lane)) return {};
-        return {{.name = std::string(draft_data::speculation::lookup_arm)},
-                {.chain = chain_drafter(lane, anchor, position), .name = std::string(dspark_declaration.id),
-                 .available = [](std::uint64_t at, std::uint32_t rows) { return rows > 1U && fits(at); },
-                 .copy = false}};
+        std::vector<spec::ChainArm> arms;  // the model's preference order (speculation.arms): arm 0 starts
+        for (const auto name : draft_data::speculation::arms) {
+            if (name == draft_data::speculation::lookup_arm)
+                arms.push_back({.name = std::string(name),
+                                .probe_max_tokens = draft_data::speculation::lookup_probe_max_tokens});
+            else if (name == dspark_declaration.id)
+                arms.push_back({.chain = chain_drafter(lane, anchor, position), .name = std::string(name),
+                                .available = [](std::uint64_t at, std::uint32_t rows) { return rows > 1U && fits(at); },
+                                .copy = false});
+        }
+        return arms;
     }
     void tune(spec::BlockConfig& config) const override {
         if (!slot_.model_ready()) return;

@@ -11,6 +11,7 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -28,11 +29,14 @@
 #include "strix/gguf_reader.hpp"
 #include "strix/qwen35/iu4_draft_head.hpp"
 #include "strix/spec/draft_rows.hpp"
+#include "strix/session/kv_block_pool.hpp"
 #include "strix/hip_gdn_dims.hpp"
 #include "strix/owned_layer_ordinals.hpp"
 #include "strix/pair/tp_layout.hpp"
 #include "../../attn_core/dense_decode.hpp"
 #include "../../attn_core/dense_decode_flash.hpp"
+#include "../../attn_core/cache_shadow.hpp"
+#include "../../attn_core/split_decode.hpp"
 #include "../../core/dense_linear.hpp"
 #include "../../core/hip_range_weight_loader.hpp"
 #include "../../core/dense_linear_iu4.hpp"
@@ -84,6 +88,7 @@ struct Tensor {
     float* a4_step = nullptr;
 };
 constexpr unsigned kMaxRows = HipEngine::max_rows();
+constexpr unsigned kSplitTile = 256U;  // decode_kv split / kv8: positions per split-K block (attn_core/split_decode.hpp)
 
 class Loader {
 public:
@@ -140,6 +145,10 @@ struct Layer {
     std::uint16_t* conv_state = nullptr;
     std::uint16_t *k_cache = nullptr, *v_cache = nullptr;
     std::uint16_t* v_t = nullptr;  // V^T copy for the wide-window flash attention (prefill_rows > 16 only)
+    // Int8G16 shadow of the K / V cache (HipEngineOptions::decode_kv == kv8 only): codes [position][KW], half scales
+    // [position][KW / 16] (strix/attn/cache_shadow.hpp kv-shadow-i8g16-v1), written by the shared BF16-master writer.
+    std::int8_t *k8 = nullptr, *v8 = nullptr;
+    std::uint16_t *k8_scale = nullptr, *v8_scale = nullptr;
     // Tensor-parallel rank-local GDN tensors (enable_tp): qkv / z packs of this rank's heads in local order (same tile
     // and scale bytes as the full packs), conv weights of its channels, dt / a of its value heads.
     Tensor tqkv, tz;
@@ -534,6 +543,32 @@ struct HipEngine::Impl {
         ~PickStatus() { if (host) (void)hipHostFree(host); }
     } pick;
     unsigned committed = 0, pending = 0;
+    struct SlotAllocation {
+        void operator()(std::byte* ptr) const noexcept { (void)hipFree(ptr); }
+    };
+    static constexpr unsigned kKvBlockRows = 64;
+    using SlotStorage = std::unique_ptr<std::byte, SlotAllocation>;
+    struct Slot {
+        SlotStorage storage;
+        std::vector<std::size_t> blocks;
+        std::vector<std::uint16_t*> block_ptrs;
+        float* matrix = nullptr;
+        float* spare = nullptr;
+        std::uint16_t* conv = nullptr;
+        std::uint16_t* conv_backup = nullptr;
+        std::uint16_t** kv_table = nullptr;
+        std::uint16_t* linear_kv = nullptr;
+        unsigned length = 0;
+    };
+    struct SlotGroup {
+        session::SlotRows group;
+        unsigned row;
+    };
+    session::KvBlockPool<SlotStorage> slot_kv;
+    std::vector<Slot> slots;
+    std::vector<SlotGroup> staged;
+    HipRowsOut slot_out;
+    unsigned score_rows = 0;
     unsigned own_begin = 0, own_end = 0;  // owned layer range (HipEngineOptions::layer_begin / layer_end)
     unsigned stage_begin = 0, stage_end = 0;  // prefill stage range inside the owned one (set_stage; default = owned)
     unsigned win_vt_from = 0;             // vt_from of the current window (set by its first range)
@@ -543,6 +578,13 @@ struct HipEngine::Impl {
     float* fws = nullptr;
     std::size_t fws_floats = 0;
     unsigned* ffail = nullptr;
+    // Decode windows (rows <= 16) under HipEngineOptions::decode_kv split / kv8: the shared split-K walk
+    // (attn_core/split_decode.hpp) over the BF16 cache or its Int8G16 shadow. kv8_valid = positions whose shadow rows
+    // match the cache (any other cache write lowers it, as vt_valid); win_kv8_from = the window's first stale row.
+    float* split_ws = nullptr;
+    unsigned* kv8_fail = nullptr;
+    unsigned kv8_valid = 0, win_kv8_from = 0;
+    bool split_on() const { return opt.decode_kv != DecodeKv::exact && split_ws != nullptr && !tp.on; }
     bool wide_flash(unsigned n) const {
         static const bool off = strix::envcfg::choice("STRIX_Q35_WIDE_ATTN", {"flash", "decode"}, 0) == 1;
         return n > kMaxRows && vt_stride && !off;
@@ -583,8 +625,8 @@ struct HipEngine::Impl {
         for (auto& y : L)
             for (Tensor* t : {&y.attn_norm, &y.post_norm, &y.gate, &y.up, &y.down, &y.qkv, &y.z, &y.beta, &y.alpha, &y.conv, &y.dt,
                               &y.a, &y.snorm, &y.out, &y.q, &y.k, &y.v, &y.o, &y.qnorm, &y.knorm}) fn(*t);
-        for (auto& y : L) { fr(y.k_cache); fr(y.v_cache); fr(y.v_t); }
-        fr(fws); fr(ffail);
+        for (auto& y : L) { fr(y.k_cache); fr(y.v_cache); fr(y.v_t); fr(y.k8); fr(y.v8); fr(y.k8_scale); fr(y.v8_scale); }
+        fr(fws); fr(ffail); fr(split_ws); fr(kv8_fail);
         for (auto* p : {gdn_all, bak_state, raw_qkv, raw_beta, raw_gate, core_r, x, xn, qkv, z, beta, gate, core, proj, q_in, kk, vv,
                         qn, ctx, gu, logits, wide_logits}) fr(p);
         for (auto* p : {conv_all, bak_conv}) fr(p);
@@ -702,10 +744,27 @@ struct HipEngine::Impl {
                 alloc0(&y.k_cache, kb);
                 alloc0(&y.v_cache, kb);
                 kv_pos_bytes += 2U * KW * 2U;
+                if (opt.decode_kv == DecodeKv::kv8) {
+                    const std::size_t rows = opt.max_positions, scales = rows * (KW / 16U) * 2U;
+                    alloc0(&y.k8, rows * KW);
+                    alloc0(&y.v8, rows * KW);
+                    alloc0(&y.k8_scale, scales);
+                    alloc0(&y.v8_scale, scales);
+                    kv_pos_bytes += 2U * KW + 2U * (KW / 16U) * 2U;
+                }
             }
         }
         loader.ready(opt.quiet);
         pass_weight_bytes = loader.total() - embd.bytes;
+        if (opt.decode_kv != DecodeKv::exact) {  // the split-K walk is instantiated for Dim 256, GQA group 6
+            if (D != 256U || cfg.heads != 6U * cfg.kv_heads)
+                throw std::invalid_argument("decode_kv split / kv8: the shared split-K decode is built for head_dim 256 and 6 "
+                                            "query heads per KV head (this model: head_dim " + std::to_string(D) + ", " +
+                                            std::to_string(cfg.heads) + " / " + std::to_string(cfg.kv_heads) + ")");
+            alloc0(&split_ws, attn_core::split_decode::scratch_floats<256, 6, kSplitTile>(kMaxRows, cfg.kv_heads,
+                                                                                         opt.max_positions) * 4U);
+            alloc0(&kv8_fail, 4U);
+        }
         if (!opt.quiet)
             std::printf("loaded %.2f GiB (layers %u, hidden %u, vocab %u, GDN layers %u)\n", double(loader.total()) / double(1ULL << 30),
                         cfg.layers, H, V, n_gdn);
@@ -1056,6 +1115,7 @@ struct HipEngine::Impl {
         HK(hipStreamSynchronize(stream));
         HK(hipFree(tmp));
         vt_valid = 0;  // the V^T copy (wide windows) no longer matches the local caches
+        kv8_valid = 0;  // nor the Int8G16 shadow
         tp.on = true;
         char buf[768];
         std::snprintf(buf, sizeof buf,
@@ -1189,7 +1249,234 @@ struct HipEngine::Impl {
         HK(hipMemcpyAsync(at, &bits, 4, hipMemcpyHostToDevice, stream));
         HK(hipStreamSynchronize(stream));
     }
-    HipRowsOut run_range(unsigned first, unsigned last, const std::uint32_t* tokens, unsigned n, LogitRows want, bool defer) {
+    void configure_slots(unsigned count) {
+        if (count == 0 || count > kMaxRows || !slots.empty() || tp.on || mtp.ok
+            || own_begin != 0 || own_end != cfg.layers || !opt.wide_exact
+            || dense_null_site(cfg.layers, H))
+            throw std::invalid_argument("packed slots require one exact full-model engine without a model drafter");
+        if (opt.packed_paged_kv) slot_kv.set_capacity(std::size_t(count) * count_kv_blocks(opt.max_positions));
+        staged.reserve(count);
+        slots.resize(count);
+    }
+
+    static std::size_t count_kv_blocks(unsigned rows) {
+        return (std::size_t(rows) + kKvBlockRows - 1U) / kKvBlockRows;
+    }
+
+    void trim_slot(Slot& slot, unsigned length) noexcept {
+        const auto count = count_kv_blocks(length);
+        while (slot.blocks.size() > count) {
+            slot_kv.release(slot.blocks.back());
+            slot.blocks.pop_back();
+            slot.block_ptrs.pop_back();
+        }
+    }
+
+    void extend_slot(Slot& slot, unsigned length) {
+        const auto count = count_kv_blocks(length);
+        const auto before = slot.blocks.size();
+        while (slot.blocks.size() < count) {
+            const auto block = slot_kv.acquire([&] {
+                std::byte* memory = nullptr;
+                HK(hipMalloc(&memory, kKvBlockRows * kv_pos_bytes));
+                return SlotStorage(memory);
+            });
+            slot.blocks.push_back(block);
+            slot.block_ptrs.push_back(reinterpret_cast<std::uint16_t*>(slot_kv[block].get()));
+        }
+        if (count > before)
+            HK(hipMemcpyAsync(slot.kv_table + before, slot.block_ptrs.data() + before,
+                             (count - before) * sizeof(std::uint16_t*), hipMemcpyHostToDevice, stream));
+    }
+
+    void release_slot(unsigned index) {
+        auto& slot = slots.at(index);
+        trim_slot(slot, 0);
+        slot.length = 0;
+    }
+
+    void clear_staged() {
+        for (const auto& work : staged) {
+            auto& slot = slots[work.group.slot];
+            HK(hipMemcpyAsync(slot.conv, slot.conv_backup, cb * n_gdn, hipMemcpyDeviceToDevice, stream));
+            trim_slot(slot, slot.length);
+        }
+        staged.clear();
+    }
+
+    void reset_slot(unsigned index) {
+        auto& slot = slots.at(index);
+        clear_staged();
+        score_rows = 0;
+        release_slot(index);
+        const std::size_t matrix_bytes = sb * n_gdn;
+        const std::size_t conv_bytes = cb * n_gdn;
+        if (!slot.storage) {
+            std::byte* storage = nullptr;
+            const auto max_blocks = opt.packed_paged_kv ? count_kv_blocks(opt.max_positions) : 0U;
+            slot.blocks.reserve(max_blocks);
+            slot.block_ptrs.reserve(max_blocks);
+            const auto kv_bytes = opt.packed_paged_kv ? max_blocks * sizeof(std::uint16_t*)
+                : std::size_t(opt.max_positions) * kv_pos_bytes;
+            const std::size_t state_bytes = 2U * (matrix_bytes + conv_bytes);
+            HK(hipMalloc(&storage, state_bytes + kv_bytes));
+            slot.storage.reset(storage);
+            slot.matrix = reinterpret_cast<float*>(storage);
+            slot.spare = reinterpret_cast<float*>(storage + matrix_bytes);
+            slot.conv = reinterpret_cast<std::uint16_t*>(storage + 2U * matrix_bytes);
+            slot.conv_backup = slot.conv + conv_bytes / sizeof(std::uint16_t);
+            if (opt.packed_paged_kv) slot.kv_table = reinterpret_cast<std::uint16_t**>(storage + state_bytes);
+            else slot.linear_kv = reinterpret_cast<std::uint16_t*>(storage + state_bytes);
+        }
+        HK(hipMemsetAsync(slot.matrix, 0, matrix_bytes, stream));
+        HK(hipMemsetAsync(slot.conv, 0, conv_bytes, stream));
+        slot.length = 0;
+    }
+
+    void forward_slots(std::span<const session::SlotRows> groups, std::span<const std::uint32_t> tokens,
+                       unsigned eager, std::span<std::uint32_t> top) {
+        if (groups.empty() || groups.size() > slots.size() || eager > groups.size()
+            || tokens.empty() || tokens.size() > kMaxRows || top.size() != tokens.size())
+            throw std::invalid_argument("invalid packed Qwen forward");
+        std::array<SlotGroup, kMaxRows> work{};
+        std::array<bool, kMaxRows> seen{};
+        unsigned rows = 0;
+        for (std::size_t i = 0; i < groups.size(); ++i) {
+            const auto group = groups[i];
+            const auto& slot = slots.at(group.slot);
+            if (!slot.storage || seen[group.slot] || group.rows == 0 || group.rows > kMaxRows - rows)
+                throw std::invalid_argument("invalid packed Qwen slot group");
+            core::require_capacity(slot.length, group.rows, opt.max_positions);
+            seen[group.slot] = true;
+            work[i] = {group, rows};
+            rows += group.rows;
+        }
+        if (rows != tokens.size()) throw std::invalid_argument("packed Qwen groups do not cover the tokens");
+        core::validate_token_ids(tokens.data(), rows, cfg.vocab);
+        clear_staged();
+        score_rows = 0;
+        const auto packed = std::span(work).first(groups.size());
+        try {
+            stage_slots(packed, eager);
+            slot_out = run_range(0, cfg.layers, tokens.data(), rows, LogitRows::all, false, packed, eager);
+            HK(hipMemcpyAsync(top.data(), slot_out.top, rows * sizeof(std::uint32_t), hipMemcpyDeviceToHost, stream));
+            HK(hipStreamSynchronize(stream));
+            pick.check("Qwen packed head");
+        } catch (...) {
+            // Host page-table and token uploads may still use caller-owned memory.
+            (void)hipStreamSynchronize(stream);
+            throw;
+        }
+        for (const auto& item : packed.first(eager)) slots[item.group.slot].length += item.group.rows;
+        score_rows = rows;
+    }
+
+    void stage_slots(std::span<const SlotGroup> packed, unsigned eager) {
+        if (opt.packed_paged_kv) {
+            for (const auto& item : packed) {
+                auto& slot = slots[item.group.slot];
+                extend_slot(slot, slot.length + item.group.rows);
+            }
+        }
+        for (const auto& item : packed.subspan(eager)) {
+            auto& slot = slots[item.group.slot];
+            HK(hipMemcpyAsync(slot.conv_backup, slot.conv, cb * n_gdn, hipMemcpyDeviceToDevice, stream));
+            staged.push_back(item);
+        }
+    }
+
+    void commit_slots(std::span<const std::uint32_t> keep) {
+        if (staged.empty() || keep.size() != staged.size())
+            throw std::logic_error("packed Qwen commit does not match a staged window");
+        for (std::size_t i = 0; i < staged.size(); ++i)
+            if (keep[i] > staged[i].group.rows)
+                throw std::logic_error("packed Qwen commit exceeds the staged rows");
+        for (std::size_t i = 0; i < staged.size(); ++i) {
+            const auto& item = staged[i];
+            auto& slot = slots[item.group.slot];
+            const unsigned kept = keep[i];
+            if (kept == item.group.rows) {
+                std::swap(slot.matrix, slot.spare);
+            } else {
+                HK(hipMemcpyAsync(slot.conv, slot.conv_backup, cb * n_gdn, hipMemcpyDeviceToDevice, stream));
+                if (kept != 0) {
+                    for (unsigned l = 0; l < cfg.layers; ++l) {
+                        if (gdn_index[l] == ~0U) continue;
+                        const std::size_t gi = gdn_index[l];
+                        const std::size_t raw_row = gi * kMaxRows + item.row;
+                        auto g = gdn_step(L[l], kept);
+                        g.qkv = raw_qkv + raw_row * GC;
+                        g.beta = raw_beta + raw_row * GH;
+                        g.gate = raw_gate + raw_row * GH;
+                        g.core = core_r;
+                        g.z += std::size_t(item.row) * GV;
+                        g.matrix = slot.matrix + gi * sb / sizeof(float);
+                        g.conv_state = slot.conv + gi * cb / sizeof(std::uint16_t);
+                        hip_gdn_decode_step_dims(g, stream);
+                    }
+                }
+            }
+            slot.length += kept;
+            trim_slot(slot, slot.length);
+        }
+        staged.clear();
+        score_rows = 0;
+    }
+
+    HipGdnDimsStep gdn_step(const Layer& y, unsigned rows) const {
+        HipGdnDimsStep g{};
+        g.qkv = qkv; g.beta = beta; g.gate = gate; g.core = core; g.matrix = y.gdn_state; g.z = z;
+        g.conv_state = y.conv_state; g.conv = y.conv.data; g.dt = y.dt.data; g.a = y.a.data; g.norm = y.snorm.data;
+        g.small_type = 0; g.key_heads = cfg.gdn_key_heads; g.value_heads = GH; g.head_dim = cfg.gdn_key_dim;
+        g.kernel = cfg.gdn_conv_kernel; g.rows = rows; g.qk_epsilon = 1e-6F; g.rms_epsilon = cfg.rms_eps;
+        g.norm_kind = HipGdnGatedNorm::swish;
+        return g;
+    }
+
+    void gdn_slots(const Layer& y, std::size_t gi, std::span<const SlotGroup> packed, unsigned eager) {
+        for (std::size_t i = 0; i < packed.size(); ++i) {
+            const auto& item = packed[i];
+            const auto& slot = slots[item.group.slot];
+            const std::size_t row = item.row;
+            auto g = gdn_step(y, item.group.rows);
+            g.qkv += row * GC;
+            g.beta += row * GH;
+            g.gate += row * GH;
+            g.z += row * GV;
+            g.core += row * GV;
+            g.matrix = slot.matrix + gi * sb / sizeof(float);
+            g.conv_state = slot.conv + gi * cb / sizeof(std::uint16_t);
+            if (i >= eager) g.matrix_out = slot.spare + gi * sb / sizeof(float);
+            hip_gdn_decode_step_dims(g, stream);
+        }
+    }
+
+    void attention_slots(const Layer& y, unsigned layer, std::span<const SlotGroup> packed) {
+        const auto kv_rows = opt.packed_paged_kv ? kKvBlockRows : opt.max_positions;
+        const std::size_t kv_stride = std::size_t(kv_rows) * KW;
+        for (const auto& item : packed) {
+            const auto& slot = slots[item.group.slot];
+            const std::size_t plane = 2U * layer * kv_stride;
+            const std::size_t row = item.row;
+            const attn_core::dense_decode::Params p{item.group.rows, cfg.heads, cfg.kv_heads, 2U * D, cfg.rotary_dim,
+                                                   slot.length, cfg.rms_eps, 1.0F / std::sqrt(float(D)),
+                                                   cfg.rope_theta, true};
+            const auto launch = [&](auto k_cache, auto v_cache) {
+                attn_core::dense_decode::launch<256>(p, q_in + row * 2U * QW, kk + row * KW, vv + row * KW,
+                    reinterpret_cast<const float*>(y.qnorm.data), reinterpret_cast<const float*>(y.knorm.data),
+                    qn + row * QW, k_cache, v_cache, ctx + row * QW, stream);
+            };
+            if (opt.packed_paged_kv) {
+                using Cache = attn_core::dense_decode::PagedCache<std::uint16_t, kKvBlockRows>;
+                launch(Cache{slot.kv_table, plane}, Cache{slot.kv_table, plane + kv_stride});
+            } else {
+                launch(slot.linear_kv + plane, slot.linear_kv + plane + kv_stride);
+            }
+        }
+    }
+
+    HipRowsOut run_range(unsigned first, unsigned last, const std::uint32_t* tokens, unsigned n, LogitRows want, bool defer,
+                         std::span<const SlotGroup> packed = {}, unsigned eager = 0) {
         if (tp.on) throw std::logic_error("tensor-parallel windows run the whole model (forward_rows / forward_commit)");
         if (first >= last || first < own_begin || last > own_end)
             throw std::invalid_argument("layer range must be non-empty and inside the owned range");
@@ -1198,9 +1485,11 @@ struct HipEngine::Impl {
         if (want != LogitRows::none && last != cfg.layers) throw std::invalid_argument("logits need the range to end at the last layer");
         if (n < 1U || n > (defer ? kMaxRows : std::max(kMaxRows, opt.prefill_rows)))
             throw std::invalid_argument("rows must be 1..16 (decode windows) or 1..prefill_rows (forward_commit)");
-        if (pending) { rollback(0U); pending = 0; }  // an uncommitted window is discarded
-        core::require_capacity(committed, n, opt.max_positions);
-        if (first == 0U) core::validate_token_ids(tokens, n, cfg.vocab);
+        if (packed.empty()) {
+            if (pending) { rollback(0U); pending = 0; }  // an uncommitted window is discarded
+            core::require_capacity(committed, n, opt.max_positions);
+            if (first == 0U) core::validate_token_ids(tokens, n, cfg.vocab);
+        }
         const unsigned pos = committed;
         // GDN matrices: a deferred window reads the committed buffer and writes the spare (gdn_buf), no snapshot copy.
         if (defer) HK(hipMemcpyAsync(bak_conv, conv_all, cb * n_gdn, hipMemcpyDeviceToDevice, stream));
@@ -1209,10 +1498,12 @@ struct HipEngine::Impl {
             STRIX_HIP_LAUNCH(Rdna3Layout, core::embedding::embedding_rows_kernel<<<n, 256, 0, stream>>>(embd.data, embd.fmt, embd.row_bytes, H, d_ids, x));
         }
         const unsigned nb = (n * H + 255U) / 256U;
-        const bool flash = wide_flash(n);
-        if (first == stage_begin) {  // once per window: a later range of the same window (one-process cut) reuses it
+        const bool flash = packed.empty() && wide_flash(n);
+        if (packed.empty() && first == stage_begin) {  // once per window: a later range of the same window (one-process cut) reuses it
             win_vt_from = std::min(vt_valid, pos);
             vt_valid = flash ? pos + n : win_vt_from;
+            win_kv8_from = std::min(kv8_valid, pos);
+            kv8_valid = opt.decode_kv == DecodeKv::kv8 && !tp.on ? pos + n : win_kv8_from;
         }
         const unsigned vt_from = win_vt_from;
         // Decode launch fusion (STRIX_DECODE_FUSE, default on; 0 = the separate launches): each residual add folds into the
@@ -1222,7 +1513,8 @@ struct HipEngine::Impl {
         const bool pre = fuse && n <= kMaxRows && iu4.xh && !core::dense_iu4::reference_flag();
         _Float16* const xh_pre = pre ? iu4.xh : nullptr;
         const float* carry = nullptr;  // the previous MLP output, not yet added to x
-        const core::NullSite* null_site = dense_null_site(cfg.layers, H);
+        const core::NullSite* null_site = packed.empty() ? dense_null_site(cfg.layers, H) : nullptr;
+        unsigned attn_layer = 0;
         for (unsigned l = first; l < last; ++l) {
             auto& y = L[l];
             if (null_site != nullptr && null_site->layer == l && null_site->pos >= pos && null_site->pos < std::uint64_t(pos) + n)
@@ -1233,31 +1525,52 @@ struct HipEngine::Impl {
                 group_ready({{&y.qkv, qkv}, {&y.z, z}}, xn, pre, n, stream, wide, iu4);
                 linear(y.beta, xn, beta, n, stream, wide, iu4);
                 linear(y.alpha, xn, gate, n, stream, wide, iu4);
-                if (defer) {
-                    const std::size_t gi = gdn_index[l];
+                const std::size_t gi = gdn_index[l];
+                if (defer || eager < packed.size()) {
                     STRIX_HIP_LAUNCH(Rdna3Layout, core::row_copy::copy_three_planes_kernel<<<64, 256, 0, stream>>>(qkv, beta, gate, raw_qkv + gi * kMaxRows * GC, raw_beta + gi * kMaxRows * GH,
                                                                raw_gate + gi * kMaxRows * GH, n * GC, n * GH));
                 }
-                HipGdnDimsStep g{};
-                g.qkv = qkv; g.beta = beta; g.gate = gate; g.core = core; g.matrix = y.gdn_state; g.z = z;
-                g.conv_state = y.conv_state; g.conv = y.conv.data; g.dt = y.dt.data; g.a = y.a.data; g.norm = y.snorm.data;
-                g.small_type = 0; g.key_heads = cfg.gdn_key_heads; g.value_heads = GH; g.head_dim = cfg.gdn_key_dim;
-                g.kernel = cfg.gdn_conv_kernel; g.rows = n; g.qk_epsilon = 1e-6F; g.rms_epsilon = cfg.rms_eps;
-                g.norm_kind = HipGdnGatedNorm::swish;
-                if (defer) g.matrix_out = gdn_buf.target_at(std::size_t(gdn_index[l]) * sb / 4U);  // committed slice stays the checkpoint
-                hip_gdn_decode_step_dims(g, stream);
+                if (packed.empty()) {
+                    auto g = gdn_step(y, n);
+                    if (defer) g.matrix_out = gdn_buf.target_at(gi * sb / sizeof(float));
+                    hip_gdn_decode_step_dims(g, stream);
+                } else {
+                    gdn_slots(y, gi, packed, eager);
+                }
                 linear(y.out, core, proj, n, stream, wide, iu4);
             } else {
                 group_ready({{&y.q, q_in}, {&y.k, kk}, {&y.v, vv}}, xn, pre, n, stream, wide, iu4);
                 attn_core::dense_decode::Params p{n, cfg.heads, cfg.kv_heads, 2U * D, cfg.rotary_dim, pos, cfg.rms_eps,
                                                   1.0F / std::sqrt(float(D)), cfg.rope_theta, true};
-                if (flash)
-                    attn_core::dense_decode_flash::launch<256, 6>(p, q_in, kk, vv, reinterpret_cast<const float*>(y.qnorm.data),
-                                                                  reinterpret_cast<const float*>(y.knorm.data), qn, y.k_cache, y.v_cache,
+                const auto* qg = reinterpret_cast<const float*>(y.qnorm.data);
+                const auto* kg = reinterpret_cast<const float*>(y.knorm.data);
+                // Packed slots attend over their paged KV; the single-session cache, its shadow and the split walk are not touched.
+                const bool slots = !packed.empty();
+                const bool split = !slots && !flash && split_on();
+                if (slots)
+                    attention_slots(y, attn_layer++, packed);
+                else if (flash)
+                    attn_core::dense_decode_flash::launch<256, 6>(p, q_in, kk, vv, qg, kg, qn, y.k_cache, y.v_cache,
                                                                   y.v_t, vt_stride, vt_from, ffail, fws, fws_floats, ctx, stream);
+                else if (split)
+                    attn_core::dense_decode::prep<256>(p, q_in, kk, vv, qg, kg, qn, y.k_cache, y.v_cache, stream);
                 else
-                    attn_core::dense_decode::launch<256>(p, q_in, kk, vv, reinterpret_cast<const float*>(y.qnorm.data),
-                                                         reinterpret_cast<const float*>(y.knorm.data), qn, y.k_cache, y.v_cache, ctx, stream);
+                    attn_core::dense_decode::launch<256>(p, q_in, kk, vv, qg, kg, qn, y.k_cache, y.v_cache, ctx, stream);
+                // The shadow follows every cache write of the window, prefill and decode alike (one writer).
+                if (y.k8 != nullptr && !tp.on && !slots)
+                    attn_core::cache_shadow::mirror_i8g16_bf16(y.k_cache, y.v_cache, win_kv8_from, pos + n - win_kv8_from, KW,
+                                                               y.k8, y.v8, y.k8_scale, y.v8_scale, kv8_fail, stream);
+                if (split) {
+                    namespace sd = attn_core::split_decode;
+                    sd::Kv kv;
+                    kv.k = y.k_cache;
+                    kv.v = y.v_cache;
+                    kv.shadow = {y.k8, y.v8, y.k8_scale, y.v8_scale, pos + n, KW,
+                                 std::uint32_t(strix::attn::cache_shadow::Form::kv8)};
+                    const sd::Args a{n, cfg.heads, cfg.kv_heads, pos, p.scale, q_in + D, 2U * D};
+                    sd::attend<256, 6, kSplitTile>(a, qn, kv, opt.decode_kv == DecodeKv::kv8 ? sd::Read::kv8 : sd::Read::bf16,
+                                                   split_ws, ctx, stream);
+                }
                 linear(y.o, ctx, proj, n, stream, wide, iu4);
             }
             if (fuse) {
@@ -1296,7 +1609,7 @@ struct HipEngine::Impl {
         }
         HK(hipGetLastError());
         if (defer) pending = n;
-        else if (last == stage_end) committed += n;
+        else if (packed.empty() && last == stage_end) committed += n;
         return out;
     }
 
@@ -1591,6 +1904,21 @@ std::uint64_t HipEngine::mtp_weight_bytes() const { return p_->mtp_bytes; }
 std::uint64_t HipEngine::state_bytes_per_pass() const { return 2ULL * p_->sb * p_->n_gdn; }
 std::uint32_t HipEngine::kv_bytes_per_position() const { return std::uint32_t(p_->kv_pos_bytes); }
 void HipEngine::reset() { p_->reset_state(); }
+void HipEngine::configure_slots(std::uint32_t slots) { p_->configure_slots(slots); }
+void HipEngine::reset_slot(std::uint32_t slot) { p_->reset_slot(slot); }
+void HipEngine::release_slot(std::uint32_t slot) { p_->release_slot(slot); }
+void HipEngine::forward_slots(std::span<const session::SlotRows> groups, std::span<const std::uint32_t> tokens,
+                              std::uint32_t eager, std::span<std::uint32_t> top) {
+    p_->forward_slots(groups, tokens, eager, top);
+}
+void HipEngine::commit_slots(std::span<const std::uint32_t> keep) { p_->commit_slots(keep); }
+void HipEngine::read_slot_logits(std::uint32_t row, std::span<float> logits) const {
+    if (row >= p_->score_rows || logits.size() != p_->V)
+        throw std::invalid_argument("invalid packed Qwen score row");
+    auto out = p_->slot_out;
+    out.logits += std::size_t(row) * p_->V;
+    read_logits(out, 1, logits.data());
+}
 HipRowsOut HipEngine::forward_rows(const std::uint32_t* t, std::uint32_t rows, LogitRows want) { return p_->run(t, rows, want, true); }
 HipRowsOut HipEngine::forward_commit(const std::uint32_t* t, std::uint32_t rows, LogitRows want) { return p_->run(t, rows, want, false); }
 HipRowsOut HipEngine::forward_range(std::uint32_t first, std::uint32_t last, const std::uint32_t* t, std::uint32_t rows, LogitRows want) {
@@ -1679,6 +2007,7 @@ void HipEngine::import_state(std::uint32_t first, std::uint32_t last, std::uint3
         else { const auto kv = std::size_t(p.committed) * p.KW * 2U; copy(y.k_cache, kv); copy(y.v_cache, kv); }
     }
     p.vt_valid = 0;   // imported V rows: the V^T copy is rebuilt from the cache by the next wide window
+    p.kv8_valid = 0;  // and the Int8G16 shadow by the next window
     HK(hipStreamSynchronize(p.stream));
 }
 void HipEngine::bench_seek(std::uint32_t pos) {

@@ -4,7 +4,8 @@
 //
 // Resolution (resolve()):
 //   exact / fast / quality   the model's native KV precision (Caps::native).
-//   turbo                    fp8 when the engine has an fp8 KV path, else the native precision with a note saying so.
+//   turbo                    fp8 when the engine has an fp8 KV path, else the native precision with a note saying so
+//                            (TierDefault::eight_bit_if_supported: fp8, else the engine's int8 form, else native).
 //   explicit --kv X          wins over non-exact tier defaults. EXACT requires the engine's native KV.
 //                            Refusals include a receipt for the effective tier and its native KV.
 //   unsupported X            refused by name, with the precisions the engine does implement (Caps::unavailable gives the
@@ -70,10 +71,12 @@ struct Caps {
     std::string_view native_form{};          // form identity of the native KV (empty: default_form(native))
     std::string_view fp8_form{};             // form identity of the fp8 path (empty: kv-e4m3-tok-v1)
     std::string_view unavailable{};          // engine hint appended to a refusal / turbo note (e.g. "use --kv int8")
+    std::string_view int8_form{};            // form identity of the int8 path (empty: kv-int8-tok-v1)
     [[nodiscard]] constexpr bool supports(Precision p) const noexcept { return p == native || (supported & bit(p)) != 0U; }
     [[nodiscard]] constexpr std::string_view form(Precision p) const noexcept {
         if (p == native && !native_form.empty()) return native_form;
         if (p == Precision::fp8 && !fp8_form.empty()) return fp8_form;
+        if (p == Precision::int8 && !int8_form.empty()) return int8_form;
         return default_form(p);
     }
     [[nodiscard]] std::string supported_text() const {
@@ -181,7 +184,10 @@ struct Resolution {
     }
 };
 
-enum class TierDefault { fp8_if_supported, resolved_by_levers };
+// fp8_if_supported: turbo reads fp8 when the engine has it, else native with a note. eight_bit_if_supported: turbo reads
+// the backend's 8-bit KV form, fp8 first, else int8 (a backend without FP8, e.g. gfx1151), else native with a note; an
+// engine opts in once its int8 form holds a TURBO gate receipt. resolved_by_levers: the engine's lever table decides.
+enum class TierDefault { fp8_if_supported, resolved_by_levers, eight_bit_if_supported };
 
 // Throws RequestError naming the engine, the request and what the engine implements.
 inline Resolution resolve(profile::Name tier, const Request& request, const Caps& caps,
@@ -208,10 +214,13 @@ inline Resolution resolve(profile::Name tier, const Request& request, const Caps
                                         " refused: exact requires native KV; strix-kv: " + r.json());
         r.precision = want;
         r.source = Source::explicit_option;
-    } else if (!request.native && tier == profile::Name::turbo && policy == TierDefault::fp8_if_supported) {
+    } else if (!request.native && tier == profile::Name::turbo && policy != TierDefault::resolved_by_levers) {
         if (caps.supports(Precision::fp8)) {
             r.precision = Precision::fp8;
             r.source = caps.native == Precision::fp8 ? Source::native : Source::tier;
+        } else if (policy == TierDefault::eight_bit_if_supported && caps.supports(Precision::int8)) {
+            r.precision = Precision::int8;
+            r.source = caps.native == Precision::int8 ? Source::native : Source::tier;
         } else {
             r.note = "turbo default fp8 unavailable on this engine: native kept";
             if (!caps.unavailable.empty()) r.note += " (" + std::string(caps.unavailable) + ")";

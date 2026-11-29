@@ -15,6 +15,7 @@
 #include "inkling2/inkling2_mini_resident_dspark.hpp"
 #include "inkling2/inkling2_mini_weight_device.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/profile/decline.hpp"
 #include "strix/serve/inkling2_chat.hpp"
 #include "strix/session/cli_output.hpp"
 #include "strix/session/embed_splice.hpp"
@@ -48,7 +49,7 @@ public:
                      bool combine_image = false, bool prepared_round_fold = false, bool narrow_experts = false,
                      bool controller_one_plane = false, bool attn_projected_bias = false, bool screened_head = false,
                      unsigned verify_rows = 0U, MiniLowBitRows lowbit = {}, bool plain_program = false,
-                     const char* dflash = nullptr, bool block_wins_ties = false)
+                     const char* dflash = nullptr, bool block_wins_ties = false, bool decode_split = false)
         : decoder_(load.checkpoint, load.positions, load.prefill_chunk, load.packed_decode, step_graphs, storage,
                    load.verify_rows, dspark != nullptr || dflash != nullptr, 1U, load.prefill_tail, narrow_experts, controller_one_plane, false, lowbit),
           projected_bias_(attn_projected_bias), block_wins_ties_(block_wins_ties) {
@@ -83,6 +84,16 @@ public:
         // The fold the backend runs (levers), not the request: CUDA declines the default-on fold, so the program stays.
         if (plain_program && !combine_image && !levers.prepared_round_fold && !narrow_experts) {
             plain_.emplace(decoder_, true, mini_latency_forms(kMiniDefaultForms));
+            // The decode split's band row was timed without speculation. With a drafter the split moves the trajectory
+            // and the drafter's acceptance with it and measured no gain (ink_rtx s4, block drafter, 5 prompts: geometric
+            // mean 0.967x), so a drafting load keeps the tier below (EXACT bits) on its one-row steps.
+            const bool split = decode_split && !dspark && !dflash;
+            if (decode_split && !split)
+                strix::profile::record_decline({std::string(kMiniDecodeSplit), "1", "0",
+                                                strix::profile::DeclineOrigin::conflict, {},
+                                                "drafting load: the band row was measured without speculation"},
+                                               std::cerr);
+            plain_->select_decode_split(split);
             decoder_.set_plain_row_route([this](unsigned token, std::span<float> logits) {
                 return plain_->decode(token, logits);
             });
@@ -90,6 +101,7 @@ public:
         std::cerr << "inkling2 plain-row route=" << (plain_ ? "program" : "resident") << '\n';
 #else
         (void)plain_program;
+        (void)decode_split;
 #endif
 #if !defined(__HIPCC__)
         // Verify window programs (one captured graph per window rows; device identity fixture q52r PASS; timing q62: code
@@ -293,7 +305,13 @@ inline void run_gate(const char* checkpoint, const Options& options, std::span<c
               << '\n';
 #if defined(STRIX_INKLING2_STEP_PROGRAM)
     std::optional<MiniCudaProgramDecoder> program;
-    if (step_program) program.emplace(decoder, epilogue_fusion, mini_latency_forms(latency_forms));
+    if (step_program) {
+        program.emplace(decoder, epilogue_fusion, mini_latency_forms(latency_forms));
+        // The gate decodes with the FAST decode split of its decode regime (the windows' extent, one lane) as the CLI
+        // does (route-tap steps: the host-position form).
+        program->select_decode_split(mini_decode_split_in_regime(options.weights, device, extent,
+            MiniPromptExecution{product, positions, static_cast<std::uint32_t>(max_rows)}));
+    }
 #endif
     session::write_load_timing(std::cout, load_start);
     std::vector<float> logits(std::size_t{options.gate_rows} * kOutputVocabulary);
@@ -366,7 +384,7 @@ static_assert(kLatencyFormsMix == kMiniFormsMix && kLatencyFormsMoe == kMiniForm
 
 using MiniCudaProgramLoad = std::unique_ptr<serve::SerialGenerationDecoder> (*)(const serve::SerialGenerationLoad&,
                                                                                 moe_core::grouped_w4a4::Activations, bool, bool,
-                                                                                bool);
+                                                                                bool, bool);
 
 // The exact R1 latency forms are a template parameter of the loader; map the CLI mask to its instance.
 inline MiniCudaProgramLoad select_mini_cuda_program(bool fuse, unsigned forms) {
@@ -553,9 +571,16 @@ int main(int argc, char** argv) {
                            controller_one_plane = mini_controller_one_plane(options.tier),
                            projected_bias = mini_attn_projected_bias(options.tier),
                            screened_head = mini_screened_head(options.tier)](const serve::SerialGenerationLoad& load) {
+                // The promotion key (STRIX_PROMOTION_KEY=1, or a sealed promotion row of the ladder): this checkpoint's
+                // pack content identity, the command-line route, one rank.
+                const auto promotion = strix::profile::promotion_scope(mini_promotion_key_wanted(), product,
+                                                                       load.checkpoint, "cli", 1U);
+                const MiniPromptExecution run{product, load.positions, load.prefill_chunk, kMiniBuildBackend, &promotion};
+                // The decode split in this run's decode regime (prompt + generated positions, one lane).
+                const bool decode_split = mini_decode_split_in_regime(options.weights, device, {load.positions, 1U}, run);
                 return program_load(load, mini_prompt_moe(options.weights, device, load.prompt_tokens, false, &options.tier,
-                                                MiniPromptExecution{product, load.positions, load.prefill_chunk}),
-                                    controller_one_plane, projected_bias, screened_head);
+                                                run),
+                                    controller_one_plane, projected_bias, screened_head, decode_split);
             };
         else
 #endif
@@ -582,6 +607,12 @@ int main(int argc, char** argv) {
                 MiniPromptExecution{product, load.positions, load.prefill_chunk},
                 kMiniWeightBackend == strix::weight::Backend::hip);
             if (!lowbit_head.ladder.empty()) std::cerr << lowbit_head.ladder << '\n';
+            // The promotion key of the CUDA rows (the decode split, the prefill W4A4 class): as the program route.
+            const auto promotion = kMiniBuildBackend == "cuda"
+                ? strix::profile::promotion_scope(mini_promotion_key_wanted(), product, load.checkpoint, "cli", 1U)
+                : strix::profile::PromotionScope{};
+            const bool decode_split = mini_decode_split_in_regime(parsed_weights, device, extent,
+                MiniPromptExecution{product, load.positions, load.prefill_chunk, kMiniBuildBackend, &promotion});
             if (const auto decline = mini_lowbit_row_decline(options.tier.profile, weight_options, kMiniWeightBackend,
                                                              extent);
                 !decline.empty())
@@ -590,13 +621,14 @@ int main(int argc, char** argv) {
             const auto moe_w4a4 = mini_prompt_moe(weight_options, loaded->scope.device_class,
                                                  load.prompt_tokens, false, &options.tier,
                                                  MiniPromptExecution{loaded->scope.cost_device, load.positions,
-                                                                     load.prefill_chunk});
+                                                                     load.prefill_chunk, kMiniBuildBackend,
+                                                                     &promotion});
             mini_record_decode_entry(options.tier, lowbit_head);
             return load_mini_weights(load.checkpoint, loaded->plan, options.tier.profile, weight_options, loaded->scope.view(),
                                      extent, "cli", [&](MiniLowBitRows lowbit) {
                 return std::make_unique<cli::DeviceCliDecoder>(load, step_graphs, loaded->plan.roles(), dspark,
                     moe_w4a4, combine_image, round_fold, narrow, controller_one_plane, projected_bias, screened_head,
-                    verify_rows, std::move(lowbit), plain_program, dflash, block_arm.wins_ties);
+                    verify_rows, std::move(lowbit), plain_program, dflash, block_arm.wins_ties, decode_split);
             });
         };
         // The rows the decoder was loaded with once the shared load fell back (strix-prefill-chunk line): a second load

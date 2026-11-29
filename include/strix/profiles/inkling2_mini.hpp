@@ -132,8 +132,9 @@ inline weight::WeightLoadPlan resolve_mini_weight_load(
 // FAST lever: W4A4 experts. Multi-row prompt-prefill chunks run the NVFP4 expert layers through the shared grouped W4A4
 // operand class (moe_core/grouped_w4a4.hpp, identity grouped-nvfp4-w4a4-f32-v1: activations quantised once per projection
 // input by the family NVFP4 rule, sm_120 block-scaled FP4 MMA, weights used as stored). MXFP8 layers, decode, verify and
-// one-row calls keep the BF16 tile. CUDA sm_120 only (HIP refuses a selected class). Runnable, not ready: opt in with
-// STRIX_INK_MOE_W4A4=1 until the FAST gate (prefill regime) and a prefill receipt exist. Off switch: STRIX_INK_MOE_W4A4=0.
+// one-row calls keep the BF16 tile. CUDA sm_120 only (HIP refuses a selected class). The FAST cell is class r2 (two
+// nearest@1 NVFP4 terms per activation on both projections, nvfp4-r2@1): it runs in the prompt-prefill regimes of its
+// sealed promotion band and the tier below runs elsewhere. Off switch: STRIX_INK_MOE_W4A4=0.
 // TURBO cell iu4: the rotated integer class on HIP (moe_core/grouped_iu4a4.hpp, grouped-iu4a4-rot-v1; multi-row prefill
 // chunks of every expert layer, rotated images built once at load). Ready under --profile turbo with its declared quality
 // (gate v2, prefill regime; TURBO needs a measured quality and a speed receipt, not the FAST gate), so the CLI and a model
@@ -222,13 +223,27 @@ inline constexpr std::string_view kMiniSpeculation = "inkling2-mini-speculation@
 // mini_vision_media_tier); a text-only run never applies it (mini_defer_vision_recipe), and at its builtin the row
 // stays out of the fingerprint and the receipt, so a text-only run resolves as before the row.
 inline constexpr std::string_view kMiniVisionRecipe = "inkling2-vision-recipe";
-inline constexpr std::array<profile::Lever, 19> kMiniLevers{{
-    {kMiniMoeW4a4, "STRIX_INK_MOE_W4A4", "", {"", "1", "", "iu4"}, "0", profile::Kind::bit_changing,
-     {false, false, false, true}, {false, true, false, true}, "1", "0",
-     "FAST 1 waits for the FAST gate (prefill regime, routes replayed) and an RTX prefill receipt; TURBO iu4 declared, "
-     "gate v2 prefill (16 held-out prose windows, 1,008 rows, routes replayed): KL 0.0179, top-1 0.9296, dNLL +0.0035, "
-     "free route-flip ratio 5.55",
-     false, {}, true, {}, {{{"0", "v1"}, {"1", "v1"}, {"iu4", "v1"}}}},
+// FAST lever (TURBO inherits): the CUDA decode attention of one row runs the shared key-split schedule of the prepared
+// D128 flash (cuda_core::attention_decode_prepared_split_bf16, identity cuda-sm120-prepared-flash-decode-split-d128-v1:
+// grid KV head x key chunk of the backend-neutral plan strix/attention_split_plan.hpp, FP32, chunks merged in ascending
+// order) instead of the prefill flash with one row (one CTA per query head: 24 CTAs on 188 SMs). Bit-changing (FP32
+// reduction order), deterministic and batch-invariant. Bound from the plan's crossover on (a row with two chunks or more,
+// attn_split::crossover_position): shorter rows keep the flash, so a sequence switches programs once. CUDA step program
+// (plain decode and the serial rows of the verifying route) and the route-tap gate route; HIP ignores the value.
+// Receipts: RTX, the step program's nsys attribution (ink_rtx n1, code prompt): the flash takes 40.8 us x 48 visits =
+// 1.94 ms of a 9.45 ms critical path per token; the binding's earlier RTX rows (ink_rtx_dec2 s2, 2,521-token prompt):
+// 82.0 / 81.4 -> 104.8 / 103.8 tok/s. FAST band: the sealed promotion inkling2-mini-cuda-decode-split-fast (kMiniLadder).
+// Switch: STRIX_INKLING_DECODE_SPLIT=0/1.
+inline constexpr std::string_view kMiniDecodeSplit = "attn.decode.split@1";
+inline constexpr std::array<profile::Lever, 20> kMiniLevers{{
+    {kMiniMoeW4a4, "STRIX_INK_MOE_W4A4", "", {"", "r2", "", "iu4"}, "0", profile::Kind::bit_changing,
+     {false, true, false, true}, {false, true, false, true}, "r2", "0",
+     "FAST r2 (CUDA sm_120, prompt prefill) in the regimes of its sealed promotion band (kMiniLadder); elsewhere the tier "
+     "below. RTX gate v2 prefill (route_q, 16 prose windows): replay KL 0.00022, free route flips x1.15 of the null, "
+     "dNLL +0.0026 -> PASS; prefill x1.27 at 8,217 / x1.17 at 32,793 prompt tokens. Class 1 (nearest@1) failed the "
+     "free-running gate (route flips x2.08). TURBO iu4 declared, gate v2 prefill (16 held-out prose windows, 1,008 "
+     "rows, routes replayed): KL 0.0179, top-1 0.9296, dNLL +0.0035, free route-flip ratio 5.55",
+     false, {}, true, {}, {{{"0", "v1"}, {"1", "v1"}, {"r2", "nvfp4-r2@1"}, {"iu4", "v1"}}}},
     {kMiniCombineImage, "STRIX_INK_COMBINE_IMAGE", "", {"", "", "", ""}, "0", profile::Kind::exact,
      {true, true, true, true}, {true, true, true, true}, "", "0",
      "BF16 down image + combine: output bits of the FP32 down rows (device A/B through the grouped down producer, NaN "
@@ -318,6 +333,22 @@ inline constexpr std::array<profile::Lever, 19> kMiniLevers{{
                "(one sample). \"sp4t\" (head alone) stays explicit: its gate fails 1/39 FAST windows",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"sp4t", "sp4t-head-v1"}, {"sp4t-attn", "sp4t-attention-head-v1"},
                   {"sp4t-attn-gate", "sp4t-attention-gate-head-v1"}}}},
+    {.name = kMiniDecodeSplit, .env = "STRIX_INKLING_DECODE_SPLIT", .option = "",
+     .value = {"", "1", "", ""}, .builtin = "0", .kind = profile::Kind::bit_changing,
+     .ready = {false, true, false, true}, .runnable = {false, true, false, true}, .target = "1", .off = "0",
+     .source = "FAST (TURBO inherits) in the decode regimes of its kMiniLadder row (sm_120, one lane, 734..8,473 "
+               "resident positions: x1.12 .. x1.42; elsewhere the tier below; a drafting load keeps the tier below: "
+               "block drafter over 5 prompts 0.72x .. 1.20x, geometric mean 0.967x, ink_rtx s4), CUDA only, from the plan crossover on (two key chunks or more). RTX nsys attribution of the step program "
+               "(ink_rtx n1, code prompt, EXACT): the one-row prefill flash takes 40.8 us x 48 visits = 1.94 ms of a "
+               "9.45 ms critical path per token. RTX PRO 6000 2026-11-28 (ink_rtx s1, one binary, env the only "
+               "difference, no speculation): code 98.1 / 97.6 -> 113.6 / 114.7 tok/s (1.16x / 1.17x), prose 102.5 -> "
+               "115.1 (1.12x); block drafter code 162.6 -> 161.2 (verify windows keep the lanes path), prose 97.5 -> "
+               "110.1; EXACT ids unchanged. Gate v2 decode (FAST) 2026-11-28, 16 held-out prose windows of 2,048 ids, "
+               "1008 rows: replay KL 0.00015 top-1 0.998 dNLL -0.00005, free-running KL 0.00232 top-1 0.981 dNLL "
+               "+0.00468 -> PASS (the order null alone: KL 0.00018); the reference without the lever is byte-identical "
+               "on re-run (16 / 16)",
+     .omit_builtin_fingerprint = true,
+     .identity = {{{"0", "v1"}, {"1", "cuda-sm120-prepared-flash-decode-split-d128-v1"}}}},
 }};
 
 // TURBO prefill timing of the iu4 cell on gfx1151 (one node, one binary for the CLI and strix-serve, prompt prefill time
@@ -364,7 +395,22 @@ inline constexpr std::string_view kMiniSp4AttnGate =
     "Gate v2 decode 2026-11-26, 39 held-out windows / 2,457 rows at 8K / 32K / 64K contexts: FAST PASS (KL 0.00207, "
     "top-1 0.981, dNLL -0.00014, 0 windows FAIL). The 916..2,141-position band reuses this gate: the arm's per-row "
     "weight error does not depend on the context; no window of that length was scored.";
-inline constexpr std::array<profile::LadderRow, 4> kMiniLadder{{
+// FAST decode band of the CUDA decode attention split (kMiniDecodeSplit) on sm_120 (RTX PRO 6000): the sealed promotion
+// inkling2-mini-cuda-decode-split-fast (data/profile/promotion-receipts.json, tools/strix-gate/promote.py). Serial CLI,
+// one lane, FAST, speculation off; regime context = the instance's resident positions (prompt + generated), the value
+// the command line and the gate resolve with (mini_decode_split_in_regime), under the request-sized promotion key of
+// the command line. Held-out gate v2 decode on 16 new prose windows of 2,048 ids (1,008 rows, plan frozen before any
+// candidate capture): PASS, KL 0.00145, top-1 0.9851, dNLL -0.0018. ABBA on the gate binary, decode ms per 256
+// tokens, split off / on: 734 positions x1.120, 8,473 positions x1.416. Shorter or longer contexts and more than one
+// lane (served cohort passes keep the lanes path) are unmeasured and keep the tier below.
+// FAST prefill band of the W4A4 expert class r2 (kMiniMoeW4a4 = r2, nvfp4-r2@1) on sm_120 (RTX PRO 6000): the sealed
+// promotion inkling2-mini-cuda-w4a4-r2-prefill-fast. Serial CLI, one lane, prompt prefill of 8,217..32,793 tokens (one
+// 8,192-row chunk and more), under the request-sized promotion key of the command line. Held-out gate v2 prefill on 16
+// new prose windows of 8,217 ids (1,008 rows, plan frozen before any candidate capture): PASS, replay KL 0.00025, top-1
+// 0.9940, dNLL +0.0015; free-running KL 0.0041, top-1 0.9732, dNLL -0.0035, route flips x1.08 of the null. ABBA on the
+// gate binary, prefill ms, W4A4 0 / r2: 8,217 tokens x1.160, 32,793 tokens x1.152. Shorter prompts (chunks below
+// 8,192 rows), longer ones, more lanes and the server keep the tier below.
+inline constexpr std::array<profile::LadderRow, 6> kMiniLadder{{
     {.lever = kMiniLowBitHead, .value = "sp4t-attn", .tier = profile::Name::fast, .phase = profile::Phase::decode,
      .device = "gfx1151", .min_context = 916, .max_context = 2141, .min_lanes = 1, .max_lanes = 1,
      .speedup = 1.08, .noise = 0.03, .receipt = kMiniSp4AttnDecodeReceipt, .identity = "sp4t-attention-head-v1",
@@ -381,6 +427,8 @@ inline constexpr std::array<profile::LadderRow, 4> kMiniLadder{{
      .device = "gfx1151", .min_context = 8237, .max_context = 35170, .min_lanes = 1, .max_lanes = 1,
      .speedup = 1.068, .noise = 0.01, .receipt = kMiniIu4PrefillReceipt, .identity = "v1", .band_bound = true,
      .band_evidence = {{8234, 8236, 35170, 35170}, {}, kMiniIu4Gate}},
+    profile::promotion_band("inkling2-mini-cuda-w4a4-r2-prefill-fast"),
+    profile::promotion_band("inkling2-mini-cuda-decode-split-fast"),
 }};
 
 // The lever table must stay bound here: an unbound row is never resolved, so its switch is silently ignored.

@@ -7,7 +7,7 @@ from pathlib import Path
 
 SHARED_ROOTS = ("include/strix", "src/core", "src/moe_core", "src/attn_core", "src/xport")
 HEADER_SUFFIXES = {".h", ".hpp", ".cuh", ".hh", ".hxx", ".inl"}
-NATIVE_PREFIXES = ("include/strix/cuda/", "include/strix/hip_")
+NATIVE_PREFIXES = ("include/strix/cuda/", "include/strix/hip_", "src/core/lowprec_hip/")  # HIP low-precision bodies
 # Native bindings and kernel bodies sharing directories with neutral contracts.
 NATIVE_HEADERS = {
     "include/strix/cuda_core/attention.hpp",
@@ -51,6 +51,7 @@ NATIVE_HEADERS = {
     "src/attn_core/compressor_pool.hpp",
     "src/attn_core/dense_decode.hpp",
     "src/attn_core/shadow_kv_read.hpp",
+    "src/attn_core/split_decode.hpp",
     "src/attn_core/dense_decode_flash.hpp",
     "src/attn_core/dense_flash_prefill.hpp",
     "src/attn_core/eager_selected.hpp",
@@ -62,8 +63,10 @@ NATIVE_HEADERS = {
     "src/attn_core/index_score_band.hpp",
     "src/attn_core/index_score_wmma.hpp",
     "src/attn_core/kv_publication_device.hpp",  # HIP / CUDA staged FP32 KV publication kernels.
+    "src/attn_core/kv_q_read.hpp",  # HIP body of the quantised KV read.
     "src/attn_core/masks.hpp",
     "src/attn_core/prepared_bf16_attention.hpp",
+    "src/attn_core/recurrent_gated_rms.hpp",
     "src/attn_core/prepared_gqa_glue_hip.hpp",  # HIP body and launch of the grouped prepared-GQA decode glue.
     "src/attn_core/select.hpp",
     "src/attn_core/select_radix3.hpp",
@@ -90,6 +93,7 @@ NATIVE_HEADERS = {
     "src/core/f16_tile_gemm_small.hpp",  # HIP launch for the small-M schedule.
     "src/core/fma_bf16_rows.hpp",
     "src/core/fma_rows.hpp",
+    "src/core/fma_rows_chunked.hpp",
     "src/core/gemv_rows.hpp",
     "src/core/gemv_tree.hpp",  # HIP block-tree GEMV body of the launchers' reference projections.
     "src/core/hadamard.hpp",
@@ -97,6 +101,8 @@ NATIVE_HEADERS = {
     "src/core/hc_core.hpp",
     "src/core/hc_expand_rows.hpp",
     "src/core/hc_lane_chain.hpp",
+    "src/core/hc_packed_rows.hpp",
+    "src/core/hip_bf16_embedding_rows.hpp",
     "src/core/hip_host_ready.hpp",
     "src/core/hip_screened_head.hpp",
     "src/core/hip_weight_uploader.hpp",

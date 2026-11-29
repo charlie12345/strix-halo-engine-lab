@@ -5,6 +5,7 @@
 #include "strix/gguf_reader.hpp"
 #include "strix/profile/promotion_scope.hpp"
 #include "strix/qwen35/prefill_windows.hpp"
+#include "strix/session/kv_precision.hpp"
 
 #include <algorithm>
 #include <array>
@@ -357,5 +358,67 @@ inline bool finish(App app, const sp::Resolution& resolution, bool inspect) {
                          std::string(entry.lever->name).c_str(), entry.target.c_str(), entry.value.c_str());
     }
     return false;
+}
+// KV read of the decode windows (strix/session/kv_precision.hpp, one resolver for the decode and speculative apps; the
+// engine field is HipEngineOptions::decode_kv). Native BF16. `--kv int8` = the Int8G16 shadow (kv-shadow-i8g16-v1)
+// read by the shared split-K decode (attn_core/split_decode.hpp). `--decode-attn split|exact` = the split-K walk over
+// the BF16 cache (FP32, order-only change) or the exact walk. Tier defaults (data below; receipts: docs/optimizations.json
+// rows "Qwen3.8 27B HIP FAST: decode windows ..." and "... TURBO: ... Int8G16 KV shadow ..."):
+//   exact   the exact walk over BF16; --decode-attn split and --kv int8 are refused.
+//   others  the split-K walk over BF16 (off switch --decode-attn exact); FAST gate v2 PASS.
+//   turbo   also the 8-bit KV (kvp::TierDefault::eight_bit_if_supported: gfx1151 has no FP8, so the int8 shadow), off
+//           switch --kv bf16 (or --kv native); --decode-attn exact without --kv also keeps BF16, with a note. TURBO
+//           gate v2 PASS; FAST gate v2 FAIL, so --kv int8 stays explicit in FAST.
+// The precision is never chosen by anything else (slots, context): the strix-kv receipt states it.
+namespace kvp = ::strix::session::kv_precision;
+inline constexpr kvp::Caps kKvCaps{"qwen35-hip", kvp::Precision::bf16, kvp::bit(kvp::Precision::int8), {}, {},
+                                   "the HIP 8-bit KV form is --kv int8 (kv-shadow-i8g16-v1, split-K decode)",
+                                   "kv-shadow-i8g16-v1"};
+inline constexpr bool kSplitWalkDefault = true;                                    // non-exact tiers
+inline constexpr kvp::TierDefault kTurboKv = kvp::TierDefault::eight_bit_if_supported;  // turbo KV precision
+enum class DecodeWalk : std::uint8_t { tier, split, exact };  // --decode-attn (tier: the tier default)
+struct KvFlags {
+    kvp::Request kv;
+    DecodeWalk walk = DecodeWalk::tier;
+};
+// `--kv X` / `--decode-attn split|exact` at `arg` (the value from next()); true when consumed.
+template <class Next>
+bool take_kv_flag(std::string_view arg, const Next& next, KvFlags& flags) {
+    if (arg == kvp::kOption) {
+        kvp::set(flags.kv, next());
+        return true;
+    }
+    if (arg == "--decode-attn") {
+        const std::string value = next();
+        if (value != "split" && value != "exact") throw std::invalid_argument("--decode-attn split|exact");
+        flags.walk = value == "split" ? DecodeWalk::split : DecodeWalk::exact;
+        return true;
+    }
+    return false;
+}
+struct DecodeKvResolution {
+    bool kv8 = false;    // read the Int8G16 shadow (HipEngineOptions::decode_kv = kv8)
+    bool split = false;  // split-K walk (kv8 implies it)
+    kvp::Resolution kv;  // receipt (kvp::emit_receipt)
+};
+inline DecodeKvResolution resolve_decode_kv(sp::Name tier, const KvFlags& flags) {
+    DecodeKvResolution r;
+    const bool exact_walk = flags.walk == DecodeWalk::exact;
+    // An explicit exact walk keeps the native KV unless --kv asks otherwise (then it is a contradiction, refused below).
+    r.kv = kvp::resolve(tier, flags.kv, kKvCaps, exact_walk ? kvp::TierDefault::fp8_if_supported : kTurboKv);
+    r.kv8 = r.kv.precision == kvp::Precision::int8;
+    if (flags.walk == DecodeWalk::split && tier == sp::Name::standard)
+        throw kvp::RequestError("qwen35-hip: --decode-attn split refused: exact requires the exact decode walk; strix-kv: " +
+                                r.kv.json());
+    if (exact_walk && r.kv8)
+        throw kvp::RequestError("qwen35-hip: --decode-attn exact contradicts --kv int8 (the int8 shadow is read only by the "
+                                "split-K walk); strix-kv: " + r.kv.json());
+    const bool tier_split = kSplitWalkDefault && tier != sp::Name::standard;
+    r.split = r.kv8 || flags.walk == DecodeWalk::split || (flags.walk == DecodeWalk::tier && tier_split);
+    if (exact_walk && tier == sp::Name::turbo && !flags.kv.value && !flags.kv.native)
+        r.kv.note = "turbo int8 KV off: --decode-attn exact reads the BF16 cache";
+    else if (r.split && r.kv.note.empty())
+        r.kv.note = r.kv8 ? "split-K decode over the Int8G16 shadow" : "split-K decode, BF16 cache";
+    return r;
 }
 }  // namespace strix::qwen35::hip_profile

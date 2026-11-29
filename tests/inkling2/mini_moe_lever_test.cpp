@@ -82,9 +82,9 @@ void test_controller_planes() {
 // The engine resolves the W4A4 row: an unbound table would ignore STRIX_INK_MOE_W4A4 at every prompt length.
 void test_row() {
     require(mini::kMiniProfile.table.size() == mini::kMiniLevers.size(), "Inkling lever table bound to the engine");
-    require(mini::kMiniProfile.table.size() == 19U,
+    require(mini::kMiniProfile.table.size() == 20U,
             "W4A4, down image, prepared round fold, narrow experts, controller planes, projected-bias, served route, "
-            "screened head, calibrated low-bit, verify rows, speculation, image recipe, block-candidate, three StrixPack rows, folded scale, rows-select and the SP4 fixed-table head");
+            "screened head, calibrated low-bit, verify rows, speculation, image recipe, block-candidate, three StrixPack rows, folded scale, rows-select, the SP4 fixed-table head and the CUDA decode split");
     require(mini::kMiniLevers[11].name == mini::kMiniVisionRecipe, "image recipe sits before the block-candidate row");
     require(mini::kMiniLevers[12].name == strix::spec::kBlockDraftLever.name &&
                 mini::kMiniLevers[13].name == strix::weight::kAttentionHeadSP4Lever.name &&
@@ -93,7 +93,11 @@ void test_row() {
                 mini::kMiniLevers[16].name == strix::weight::kLowBitFoldedScaleLever.name &&
                 mini::kMiniLevers[17].name == strix::weight::kLowBitRowsSelectLever.name,
             "existing block row retains its slot and StrixPack and both low-bit candidates are bound");
-    require(mini::kMiniLevers[18].name == mini::kMiniLowBitHead, "the SP4 fixed-table head row closes the table");
+    require(mini::kMiniLevers[18].name == mini::kMiniLowBitHead, "the SP4 fixed-table head row follows rows-select");
+    const auto& split = mini::kMiniLevers[19];
+    require(split.name == mini::kMiniDecodeSplit && split.kind == profile::Kind::bit_changing &&
+                !split.ready[0] && split.ready[1] && !split.ready[2] && split.ready[3] && split.builtin == "0",
+            "the CUDA decode split row closes the table: bit-changing, ready in FAST and TURBO only, builtin off");
     // The speculation row: exact, builtin auto (the default of every tier, legacy identity), off explicit.
     const auto speculation = std::ranges::find_if(mini::kMiniLevers, [](const profile::Lever& lever) {
         return lever.name == mini::kMiniSpeculation;
@@ -119,10 +123,13 @@ void test_row() {
     require(lever.name == mini::kMiniMoeW4a4 && lever.name == "inkling2-mini-moe-w4a4@1", "w4a4 identity");
     require(lever.env == "STRIX_INK_MOE_W4A4" && lever.off == "0" && lever.builtin == "0", "w4a4 off switch");
     require(lever.kind == profile::Kind::bit_changing, "bit-changing lever");
-    require(lever.value[0].empty() && lever.value[1] == "1" && lever.value[3] == "iu4", "exact off, fast 1, turbo iu4");
+    require(lever.value[0].empty() && lever.value[1] == "r2" && lever.value[3] == "iu4", "exact off, fast r2, turbo iu4");
     for (std::size_t column = 0; column < profile::kProfileColumns; ++column)
-        require(lever.ready[column] == (column == 3U) && !lever.provisional[column],
-                "fast stays opt-in until its FAST gate; turbo iu4 is ready with its declared quality");
+        require(lever.ready[column] == (column == 1U || column == 3U) && !lever.provisional[column],
+                "fast r2 is ready in its promotion band; turbo iu4 is ready with its declared quality");
+    require(profile::declared_identity(lever.identity, "r2") == strix::moe_core::grouped_w4a4::identity(
+                strix::moe_core::grouped_w4a4::Activations::nvfp4_r2),
+            "the FAST cell is identified by its activation class");
     require(profile::ladder_defect(mini::kMiniProfile).empty(), "Inkling ladder rows are well formed");
     require(lever.runnable[1] && lever.runnable[3] && !lever.runnable[0], "fast/turbo columns runnable");
 }
@@ -157,8 +164,8 @@ void test_resolution() {
     mini::MiniWeightOptions options;
     for (const auto tier : {profile::Name::fast, profile::Name::turbo}) {
         const auto pending = profile::resolve(mini::kMiniProfile, inputs(tier));
-        require(pending.find(mini::kMiniMoeW4a4)->status == profile::Status::pending, "pending fast/turbo row");
-        require(!mini::mini_moe_w4a4(pending), "pending row keeps the BF16 expert tile by default");
+        require(pending.find(mini::kMiniMoeW4a4) != nullptr, "fast/turbo resolution carries the row");
+        require(!mini::mini_moe_w4a4(pending), "outside a measured band the BF16 expert tile runs by default");
         options.tier = inputs(tier, "1");
         const auto opted = mini::resolve_mini_profile(options, true);
         require(mini::mini_moe_w4a4(opted), "explicit opt-in runs W4A4");
@@ -248,8 +255,8 @@ void test_ladder() {
     require(mini::mini_ladder_execution(known, 8236U) != mini::mini_ladder_execution(known, 8237U),
             "the execution spells the prompt");
     for (const auto& row : mini::kMiniProfile.ladder)
-        require(row.band_bound && row.over.empty() && !row.incumbent && row.joint.empty(),
-                "Inkling timing rows are band receipts");
+        require(row.band_bound && (row.over.empty() || !row.promotion.empty()) && !row.incumbent && row.joint.empty(),
+                "Inkling timing rows are band receipts or sealed promotions");
 
     profile::Resolution receipt;
     options.tier = inputs(profile::Name::turbo);
@@ -269,6 +276,42 @@ void test_ladder() {
     require(!mini::mini_prompt_moe_may_select(options, "gfx1151", A::iu4_rot, known), "a FAST load builds none");
     options.tier = inputs(profile::Name::fast, "iu4");
     require(mini::mini_prompt_moe_may_select(options, "sm_120", A::iu4_rot, known), "an explicit iu4 load builds them");
+
+    // FAST r2 on CUDA runs in the prefill regimes of its sealed promotion row only (sm_120, one lane, the request-sized
+    // command-line key on the sealed device product and pack, 8,192-row chunks, 8,217..32,793 prompt tokens); TURBO
+    // inherits it there; the tier below elsewhere and without the key; EXACT never; the off switch stands in the band.
+    {
+        const auto row = std::find_if(mini::kMiniLadder.begin(), mini::kMiniLadder.end(),
+                                      [](const profile::LadderRow& r) { return r.promotion == "inkling2-mini-cuda-w4a4-r2-prefill-fast"; });
+        require(row != mini::kMiniLadder.end() && row->lever == mini::kMiniMoeW4a4 && row->value == "r2" &&
+                    row->tier == profile::Name::fast && row->phase == profile::Phase::prefill && row->device == "sm_120" &&
+                    !row->over.empty(),
+                "the r2 prefill band is a sealed promotion row");
+        const std::string_view over = row->over;
+        const auto device_at = over.find(" device=") + 8U;
+        const std::string sealed_product(over.substr(device_at, over.find(" prompt=") - device_at));
+        const strix::profile::PromotionScope sealed{sealed_product, std::string(over.substr(over.find("pack=") + 5U, 64U)),
+                                                    "cli", 1U};
+        const auto lo = row->min_context, hi = row->max_context;
+        const auto sealed_run = [&](std::uint64_t tokens, std::uint32_t chunk = 8192U) {
+            return mini::MiniPromptExecution{sealed_product, static_cast<std::uint32_t>(tokens + 8U), chunk, "cuda", &sealed};
+        };
+        for (const auto tokens : {lo, hi, (lo + hi) / 2U})
+            for (const auto tier : {profile::Name::fast, profile::Name::turbo})
+                require(prompt(tier, "sm_120", tokens, nullptr, sealed_run(tokens)) == A::nvfp4_r2,
+                        "FAST r2 runs in its sealed band (TURBO inherits it)");
+        require(prompt(profile::Name::standard, "sm_120", lo, nullptr, sealed_run(lo)) == A::bf16, "EXACT never runs r2");
+        for (const auto tokens : {lo - 1U, hi + 1U})
+            require(prompt(profile::Name::fast, "sm_120", tokens, nullptr, sealed_run(tokens)) == A::bf16,
+                    "outside the band the tier below runs");
+        require(prompt(profile::Name::fast, "sm_120", 4096U, nullptr, sealed_run(4096U, 4096U)) == A::bf16,
+                "a shorter chunk is another execution");
+        require(prompt(profile::Name::fast, "gfx1151", lo, nullptr, sealed_run(lo)) == A::bf16, "other devices keep BF16");
+        require(prompt(profile::Name::fast, "sm_120", lo, nullptr,
+                       mini::MiniPromptExecution{sealed_product, static_cast<std::uint32_t>(lo + 8U), 8192U, "cuda"}) == A::bf16,
+                "a run that spells no promotion key keeps the tier below");
+        require(prompt(profile::Name::fast, "sm_120", lo, "0", sealed_run(lo)) == A::bf16, "the off switch stands in the band");
+    }
 
     // strix-serve resolves under a model preset, which admits only ready cells: the server selects what the CLI
     // selects for the same prompt (served prompts of the receipts: 1,148 / 4,307 / 8,234 / 32,758 tokens).

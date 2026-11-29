@@ -113,6 +113,7 @@ struct MtpServeResult {
     std::uint64_t paid_drafts = 0;
     bool qsa_mtp_pool_active = false; // actual request owner, not the requested default
     std::array<std::uint64_t,9> chosen_window_rows{};
+    serve::VerifyWallByRows verify_wall;
     std::uint64_t ngram_rows = 0, ngram_accepted = 0;
     // Context-source diagnostics (batched, opt-in sources): shadow proposals made / scored / leading rows right
     // (n-gram or context drafter), and the frame drafter's cycles inside a frame / its shadow proposals.
@@ -1701,7 +1702,7 @@ public:
         };
         for (auto& s : slots_) {
             if (s->prefilling && !s->waits_for && (!prompt || ahead(*s, *prompt))) prompt = s.get();
-            if (s->active && !s->prefilling) decoding = true;
+            if (!startup_prefill_only_ && s->active && !s->prefilling) decoding = true;
         }
         if (!prompt) prompt_debt_ms_ = 0.0;
         if (prompt && (!decoding || prompt_debt_ms_ <= 0.0)) {
@@ -1748,6 +1749,11 @@ public:
         if constexpr (track_completion) return run_decode_round() || serial_completed;
         else (void)run_decode_round();
     }
+    void step_startup_prefill() {
+        struct Reset { bool& flag; ~Reset() { flag = false; } } reset{startup_prefill_only_};
+        startup_prefill_only_ = true;
+        step();
+    }
 private:
     void step_single_prompt(Slot& s) {
         try {
@@ -1767,6 +1773,7 @@ private:
         return !paused_;
     }
     bool run_decode_round() {
+        if (startup_prefill_only_) return false;
         using clock=std::chrono::steady_clock;
         last_decode_round_=clock::now();
         std::vector<Slot*> live;
@@ -2665,6 +2672,7 @@ private:
             serve::PromptJoinLimits{prompt_groups_on(),nest_ratio_})==serve::PromptJoin::group;
     }
     bool service_mode_=false;
+    bool startup_prefill_only_ = false;
     Slot* leaf_=nullptr;
     std::function<std::size_t()> has_queued_work_;
     AdmissionPump admission_pump_;
@@ -3202,6 +3210,7 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                             pending=result.final_target;++out.cycles;
                             out.proposed+=result.proposed_candidates;out.accepted+=result.accepted_candidates;
                             if(!wide)++out.chosen_window_rows[std::clamp<std::uint32_t>(result.target_window_rows,1U,8U)];
+                            if(result.verify_wall_ms) out.verify_wall.observe(result.target_window_rows, *result.verify_wall_ms);
                             out.generated_tokens+=result.emitted_tokens.size();
                             if(q.backend_probe) q.backend_probe->boundary(serve::BackendProof::work_completion);
                             if(!q.on_tokens(result.emitted_tokens)){out.finish="cancelled";break;}
@@ -3735,6 +3744,7 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
         const auto draft_rows_begin=runtime->execution_stats().full_forward_rows;
         pending.begin_step_logits_digest();
         publish_yarn_output([&] { strix::startup::first_token(); generated.push_back(pending.predicted_token()); });
+        serve::VerifyWallByRows verify_wall;
         const auto start=std::chrono::steady_clock::now();
         settle_deferred_mtp_priming(*runtime,qualified,activated,deferred_priming);
         while(generated.size()<options.generate_tokens && generated.back()!=eos.front()) {
@@ -3749,7 +3759,8 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
             pending=result.final_target;++cycles;proposed+=result.proposed_candidates;accepted+=result.accepted_candidates;
             target_rows+=result.consumed_target_rows;window_attempts+=result.attempted_target_window;window_accepts+=result.accepted_target_window;
             window_restores+=result.target_checkpoint_restored;r2_dispatches+=result.target_r2_dispatches;
-            if(!wide)++chosen_rows[std::clamp<std::uint32_t>(result.target_window_rows,1U,8U)]; // wide cycles: mtp_ngram_draft
+            if(!wide)++chosen_rows[std::clamp<std::uint32_t>(result.target_window_rows,1U,8U)];
+            if(result.verify_wall_ms) verify_wall.observe(result.target_window_rows, *result.verify_wall_ms);
         }
         const auto elapsed=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
         if(generated.back()==eos.front())stop="eos";
@@ -3896,6 +3907,8 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
             <<"  \"mtp_chosen_window_rows_histogram\":{";
         for(std::size_t t=0,first=1;t<chosen_rows.size();++t)if(chosen_rows[t]){output<<(first?"":",")<<"\""<<t<<"\":"<<chosen_rows[t];first=0;}
         output<<"},\n  \"mtp_chosen_window_rows_scope\":\"verifier-choice-per-cycle-1-is-serial-target-steps\",\n"
+            <<"  \"mtp_verify_wall_by_chosen_rows\":"<<verify_wall.json()<<",\n"
+            <<"  \"mtp_verify_wall_scope\":\"host-wall-in-target-verifier-or-serial-loop-excludes-draft-reconciliation-and-wide-copy\",\n"
             <<"  \"mtp_window_owner_cycle_ms_ema\":{";
         if(window){const auto stats=window->owner_stats();
             for(std::size_t s=0;s<stats.size();++s)output<<(s?",":"")<<"\""<<stats[s].rows<<"\":{\"cycles\":"<<stats[s].cycles<<",\"ema_ms\":"<<stats[s].cycle_ms_ema

@@ -50,7 +50,7 @@ inline std::string file(const Value::Table& t, std::string_view key) {
     using namespace loop_detail;
     for (const auto& [key, value] : t) {
         static constexpr std::string_view known[] = {"first", "last", "passes_native", "passes_max", "passes_default",
-            "kv", "gdn_state", "exit_rule", "omega", "adapter", "drafter"};
+            "kv", "gdn_state", "exit_rule", "omega", "adapter", "exit", "drafter"};
         bool ok = false;
         for (const auto k : known) ok |= key == k;
         if (!ok) bad(key, "unknown field");
@@ -114,6 +114,23 @@ inline std::string file(const Value::Table& t, std::string_view key) {
         }
         s.adapter_omega_min_passes = count(*sub, "omega_min_passes", false, 2, 2);
         s.adapter_lora_alpha = count(*sub, "lora_alpha", false, 0, 1);
+    }
+    if (const auto it = t.find("exit"); it != t.end()) {
+        // Selective exit: the exit heads / bridges are tensors of the [loop.adapter] sidecar; threshold = the P(exit)
+        // cut the checkpoint was validated at (armed only by --loop-exit on), min_passes = first head.
+        const auto* sub = std::get_if<Value::Table>(&it->second.data);
+        if (!sub) bad("exit", "must be a table");
+        for (const auto& [key, value] : *sub) {
+            if (key != "threshold" && key != "min_passes") bad("exit." + key, "unknown field");
+            (void)value;
+        }
+        if (s.adapter.empty()) bad("exit", "needs [loop.adapter] (the exit heads are adapter tensors)");
+        const auto th = sub->find("threshold");
+        const auto* d = th == sub->end() ? nullptr : std::get_if<double>(&th->second.data);
+        if (!d || !(*d > 0.0 && *d < 1.0)) bad("exit.threshold", "required, a number within (0, 1)");
+        s.exit_threshold = *d;
+        s.exit_min_passes = count(*sub, "min_passes", false, 1, 1);
+        if (s.exit_min_passes >= s.passes_max) bad("exit.min_passes", "must be below passes_max");
     }
     if (const auto it = t.find("drafter"); it != t.end()) {
         const auto* sub = std::get_if<Value::Table>(&it->second.data);

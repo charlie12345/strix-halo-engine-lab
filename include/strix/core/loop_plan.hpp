@@ -11,6 +11,7 @@
 //
 // LoopSpec is the model data ([loop] keys, see docs/engine/loop-and-quality.md); LoopPlan is the resolved plan for
 // one depth. Header-only and host-only: no HIP/CUDA types; the [loop] parser is strix/core/loop_spec.hpp.
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
@@ -58,6 +59,11 @@ struct LoopPlan {
     LoopState state = LoopState::per_pass;
     LoopExit exit = LoopExit::fixed;
     double omega = 0.0;    // extrapolate only
+    // Selective exit (--loop-exit on): after core pass k (exit_min_passes <= k < passes, counted from 1) a per-row exit
+    // head scores the row; sigmoid(logit) > exit_threshold skips the remaining core passes of that row and feeds the
+    // coda from pass k (through the exit bridge of the adapter). 0: off, every row runs every pass (the stock plan).
+    double exit_threshold = 0.0;
+    unsigned exit_min_passes = 1;
 
     // An unlooped plan of `count` layers (one pass, empty range): the stock schedule.
     [[nodiscard]] static constexpr LoopPlan flat(unsigned count) { return {count, 0, 0, 1}; }
@@ -68,6 +74,18 @@ struct LoopPlan {
         if (end == first) return passes == 1;
         return first < end && end <= layers &&
                std::uint64_t{end - first} * passes + layers - (end - first) <= std::numeric_limits<unsigned>::max();
+    }
+    [[nodiscard]] constexpr bool selective() const { return looped() && exit_threshold > 0.0; }
+    // An exit head scores the row after `completed` core passes (1-based); never after the last pass.
+    [[nodiscard]] constexpr bool exit_head_after(unsigned completed) const {
+        return selective() && completed >= exit_min_passes && completed < passes;
+    }
+    // sigmoid(logit) > t  <=>  logit > log(t / (1 - t)): the head is compared in logit space (t = 0.5: logit > 0).
+    [[nodiscard]] double exit_logit_threshold() const {
+        return exit_threshold == 0.5 ? 0.0 : std::log(exit_threshold / (1.0 - exit_threshold));
+    }
+    [[nodiscard]] bool exits(unsigned completed, double logit) const {
+        return exit_head_after(completed) && logit > exit_logit_threshold();
     }
     [[nodiscard]] constexpr unsigned core_width() const { return end - first; }
     [[nodiscard]] constexpr unsigned core_end_visit() const { return first + passes * core_width(); }
@@ -115,6 +133,22 @@ struct LoopPlan {
         for (unsigned ordinal = 0; ordinal < visits(); ++ordinal) plan.push_back(visit(ordinal));
         return plan;
     }
+    // Visits a row executes when it exits after `completed` core passes (completed = passes: the full schedule).
+    // The skipped visits keep their slots: logical_layer still names the full-plan visit, so KV / state slots of the
+    // coda are those of the full schedule. The engine fills the skipped core slots of that row (see
+    // docs/engine/loop-and-quality.md, selective exit).
+    [[nodiscard]] std::vector<LayerVisit> schedule_exiting_after(unsigned completed) const {
+        if (completed == 0 || completed > passes || (completed < passes && !exit_head_after(completed)))
+            throw std::out_of_range("invalid selective-exit pass");
+        std::vector<LayerVisit> plan;
+        plan.reserve(visits() - (passes - completed) * core_width());
+        for (unsigned ordinal = 0; ordinal < visits(); ++ordinal) {
+            const LayerVisit v = visit(ordinal);
+            if (is_core(v.physical_layer) && ordinal < core_end_visit() && v.pass >= completed) continue;
+            plan.push_back(v);
+        }
+        return plan;
+    }
 
     // The same plan in the [schedule] order syntax of graph::ModelDecl ("0..5, (6..17)*3, 18..23").
     [[nodiscard]] std::string order() const {
@@ -149,9 +183,23 @@ struct LoopSpec {
     double adapter_omega = 0.0;            // [loop.adapter] omega: extrapolation after the last pass (thinking rows)
     unsigned adapter_omega_min_passes = 2; // [loop.adapter] omega_min_passes: omega applies from this depth on
     unsigned adapter_lora_alpha = 0;       // [loop.adapter] lora_alpha: LoRA scale alpha / rank (0: no LoRA declared)
+    double exit_threshold = 0.0;           // [loop.exit] threshold: recorded P(exit) cut of the exit heads (0: none)
+    unsigned exit_min_passes = 1;          // [loop.exit] min_passes: first pass count with an exit head
     std::string drafter;                   // [loop.drafter] file (empty: the stock drafter)
     std::vector<unsigned> drafter_passes;  // depths the loop drafter is calibrated for
 
+    [[nodiscard]] bool exit_declared() const { return declared && exit_threshold > 0.0; }
+    // `selective_exit`: arm the recorded [loop.exit] threshold (refused without one or on an unlooped depth).
+    [[nodiscard]] LoopPlan plan(unsigned passes, bool selective_exit) const {
+        LoopPlan p = plan(passes);
+        if (!selective_exit) return p;
+        if (!exit_declared()) throw std::invalid_argument("selective exit: the model declares no [loop.exit] threshold");
+        if (!p.looped() || passes <= exit_min_passes)
+            throw std::invalid_argument("selective exit needs a looped depth above loop.exit.min_passes");
+        p.exit_threshold = exit_threshold;
+        p.exit_min_passes = exit_min_passes;
+        return p;
+    }
     [[nodiscard]] LoopPlan plan(unsigned passes) const {
         if (!declared) {
             if (passes != 1) throw std::invalid_argument("the model declares no [loop] section");

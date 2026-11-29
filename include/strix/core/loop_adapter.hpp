@@ -34,6 +34,7 @@
 #include <cstdint>
 #include <cstring>
 #include <map>
+#include <utility>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -657,5 +658,220 @@ struct ThinkingRows {
         return in;
     }
 };
+
+// ---- selective exit (LoopPlan::selective, --loop-exit on) ----
+// Sidecar layout ("selective_exit" adapter, one set per exit pass k = plan.exit_min_passes .. plan.passes-1):
+//   loop.exit.p<k>.{norm [H], w1 [R, H+1], b1 [R], w2 [1, R], b2 [1]}                     exit head
+//   loop.bridge.p<k>.{norm [H], down [Rb, H], gate [Rb, H], up [H, Rb], alpha [1]}         bridge into the coda
+//   loop.coda_lora.p<k>.layers.<l>.<site>.{A [r, in], B [out, r]}                          coda LoRA, scale 1
+// Arithmetic (FP32, fixed order; h = hidden after core pass k, h_prev = after pass k-1, the core input for k = 1):
+//   head:   x = [rms(h; norm) ; |h - h_prev| / (|h| + 1e-6)], logit = w2 silu(w1 x + b1) + b2   (rms eps 1e-6)
+//   exit:   logit > log(t / (1 - t)) (LoopPlan::exits); the row skips core passes k+1..passes
+//   bridge: n = rms(h; norm), coda input = h + tanh(alpha) * up (silu(gate n) * down n)   (hidden only: the rest of
+//           the row's pass-k stream, e.g. residual blocks, is kept as is)
+//   coda:   y += B A x on the listed sites of rows that exited after pass k; rows running every pass use the stock
+//           coda (no exit tensors).
+struct ExitHeadRoles {
+    const AdapterTensorInfo *norm = nullptr, *w1 = nullptr, *b1 = nullptr, *w2 = nullptr, *b2 = nullptr;
+};
+struct ExitBridgeRoles {
+    const AdapterTensorInfo *norm = nullptr, *down = nullptr, *gate = nullptr, *up = nullptr, *alpha = nullptr;
+};
+struct ExitCodaLora {
+    unsigned layer = 0;
+    std::string site;  // projection name of the family (wq, wk, wv, wo, router, ...)
+    const AdapterTensorInfo *a = nullptr, *b = nullptr;
+};
+struct ExitPassRoles {
+    unsigned pass = 0;  // exit after this many core passes
+    ExitHeadRoles head;
+    ExitBridgeRoles bridge;
+    std::vector<ExitCodaLora> coda;  // ordered by (layer, site)
+};
+// The mapped exit sidecar. Pointers refer into `tensors` (keep the map alive and unmoved-from while bound).
+struct ExitAdapterMap {
+    std::vector<AdapterTensorInfo> tensors;
+    unsigned hidden = 0, head_rank = 0, bridge_rank = 0, lora_rank = 0;
+    std::vector<ExitPassRoles> passes;  // exit passes in order
+    std::uint64_t parameters = 0;
+
+    [[nodiscard]] const ExitPassRoles* find(unsigned pass) const {
+        for (const auto& p : passes) if (p.pass == pass) return &p;
+        return nullptr;
+    }
+};
+
+namespace loop_adapter_detail {
+// "<digits>" at the start of s -> n, rest after the digits.
+inline bool leading_index(std::string_view s, unsigned& n, std::string_view& rest) {
+    std::size_t i = 0;
+    std::uint64_t v = 0;
+    while (i < s.size() && i < 6 && s[i] >= '0' && s[i] <= '9') v = v * 10U + static_cast<unsigned>(s[i++] - '0');
+    if (i == 0) return false;
+    n = static_cast<unsigned>(v);
+    rest = s.substr(i);
+    return true;
+}
+}  // namespace loop_adapter_detail
+
+// Maps and validates a selective-exit sidecar for `plan` (looped) over a trunk of `hidden` width: a full head and
+// bridge for every exit pass, coda LoRA pairs on coda layers only (end..layers-1), one rank per role kind. Unknown
+// names, passes outside the plan, missing roles and shape mismatches are std::invalid_argument naming the tensor.
+[[nodiscard]] inline ExitAdapterMap map_exit_adapter(std::vector<AdapterTensorInfo> tensors, const LoopPlan& plan,
+                                                     unsigned hidden) {
+    using namespace loop_adapter_detail;
+    if (!plan.looped() || plan.exit_min_passes == 0 || plan.exit_min_passes >= plan.passes || hidden == 0)
+        throw std::invalid_argument("selective-exit adapter: needs a looped plan above loop.exit.min_passes");
+    ExitAdapterMap m;
+    m.tensors = std::move(tensors);
+    m.hidden = hidden;
+    const std::uint64_t H = hidden;
+    std::map<unsigned, ExitPassRoles> by_pass;
+    std::map<std::pair<std::pair<unsigned, unsigned>, std::string>, ExitCodaLora> coda;  // ((pass, layer), site)
+    const auto matrix = [](const AdapterTensorInfo& t) {
+        if (t.shape.size() != 2 || t.shape[0] == 0 || t.shape[1] == 0) bad(t.name, "shape " + dims(t.shape));
+    };
+    for (const auto& t : m.tensors) {
+        if (t.dtype != "F32" && t.dtype != "BF16" && t.dtype != "F16") bad(t.name, "dtype " + t.dtype);
+        const std::string_view n = t.name;
+        std::string_view rest;
+        unsigned k = 0;
+        const auto pass_of = [&](std::string_view prefix) {
+            if (!starts(n, prefix) || !leading_index(n.substr(prefix.size()), k, rest) || rest.empty() || rest[0] != '.')
+                return false;
+            if (k < plan.exit_min_passes || k >= plan.passes) bad(t.name, "exit pass outside the plan");
+            rest.remove_prefix(1);
+            by_pass[k].pass = k;
+            return true;
+        };
+        if (pass_of("loop.exit.p")) {
+            auto& h = by_pass[k].head;
+            if (rest == "norm") { want(t, {H}); h.norm = &t; }
+            else if (rest == "w1") {
+                matrix(t);
+                if (t.shape[1] != H + 1) bad(t.name, "shape " + dims(t.shape) + " expected [R," + std::to_string(H + 1) + "]");
+                h.w1 = &t;
+            } else if (rest == "b1") h.b1 = &t;
+            else if (rest == "w2") h.w2 = &t;
+            else if (rest == "b2") { want(t, {1}); h.b2 = &t; }
+            else bad(t.name, "unknown exit-head role");
+        } else if (pass_of("loop.bridge.p")) {
+            auto& b = by_pass[k].bridge;
+            if (rest == "norm") { want(t, {H}); b.norm = &t; }
+            else if (rest == "down" || rest == "gate") {
+                matrix(t);
+                if (t.shape[1] != H) bad(t.name, "shape " + dims(t.shape) + " expected [Rb," + std::to_string(H) + "]");
+                (rest == "down" ? b.down : b.gate) = &t;
+            } else if (rest == "up") b.up = &t;
+            else if (rest == "alpha") { want(t, {1}); b.alpha = &t; }
+            else bad(t.name, "unknown bridge role");
+        } else if (pass_of("loop.coda_lora.p")) {
+            unsigned layer = 0;
+            std::string_view tail;
+            if (!starts(rest, "layers.") || !leading_index(rest.substr(7), layer, tail) || tail.size() < 4 || tail[0] != '.')
+                bad(t.name, "expected layers.<l>.<site>.{A,B}");
+            tail.remove_prefix(1);
+            const auto dot = tail.rfind('.');
+            const std::string_view site = dot == std::string_view::npos ? "" : tail.substr(0, dot);
+            const std::string_view ab = dot == std::string_view::npos ? "" : tail.substr(dot + 1);
+            if (site.empty() || (ab != "A" && ab != "B")) bad(t.name, "expected <site>.{A,B}");
+            if (layer < plan.end || layer >= plan.layers) bad(t.name, "coda LoRA outside the coda layers");
+            matrix(t);
+            auto& e = coda[{{k, layer}, std::string(site)}];
+            e.layer = layer;
+            e.site = std::string(site);
+            (ab == "A" ? e.a : e.b) = &t;
+        } else {
+            bad(t.name, "not a selective-exit role");
+        }
+        m.parameters += elements(t);
+    }
+    const auto rank = [](unsigned& slot, std::uint64_t r, const AdapterTensorInfo& t) {
+        if (slot == 0) slot = static_cast<unsigned>(r);
+        else if (slot != r) bad(t.name, "rank " + std::to_string(r) + " differs from " + std::to_string(slot));
+    };
+    for (const auto& [key, e] : coda) {
+        if (!e.a || !e.b) bad((e.a ? e.a : e.b)->name, "LoRA pair incomplete");
+        if (e.b->shape[1] != e.a->shape[0]) bad(e.b->name, "rank differs from its A");
+        rank(m.lora_rank, e.a->shape[0], *e.a);
+        by_pass[key.first.first].coda.push_back(e);
+    }
+    for (unsigned k = plan.exit_min_passes; k < plan.passes; ++k) {
+        const auto it = by_pass.find(k);
+        const std::string tag = "loop.*.p" + std::to_string(k);
+        if (it == by_pass.end()) bad(tag, "exit pass without tensors");
+        auto& p = it->second;
+        const auto& h = p.head;
+        const auto& b = p.bridge;
+        if (!h.norm || !h.w1 || !h.b1 || !h.w2 || !h.b2) bad(tag, "exit head incomplete (norm, w1, b1, w2, b2)");
+        if (!b.norm || !b.down || !b.gate || !b.up || !b.alpha) bad(tag, "bridge incomplete (norm, down, gate, up, alpha)");
+        const std::uint64_t R = h.w1->shape[0];
+        want(*h.b1, {R});
+        want(*h.w2, {1, R});
+        rank(m.head_rank, R, *h.w1);
+        const std::uint64_t Rb = b.down->shape[0];
+        want(*b.gate, {Rb, H});
+        want(*b.up, {H, Rb});
+        rank(m.bridge_rank, Rb, *b.down);
+        m.passes.push_back(std::move(p));
+    }
+    return m;
+}
+
+// Host reference of the exit head (layout above). `scratch` >= H + 1 + R floats.
+[[nodiscard]] inline float exit_head_logit_reference(std::span<const float> h, std::span<const float> h_prev,
+                                                     std::span<const float> norm, std::span<const float> w1,
+                                                     std::span<const float> b1, std::span<const float> w2, float b2,
+                                                     std::span<float> scratch) {
+    const std::size_t H = h.size(), R = b1.size();
+    if (h_prev.size() != H || norm.size() != H || w1.size() != R * (H + 1) || w2.size() != R ||
+        scratch.size() < H + 1 + R)
+        throw std::invalid_argument("exit_head_logit_reference: extents");
+    const float r = 1.0F / std::sqrt(mean_square(h) + kAdapterRmsEps);
+    double dd = 0.0, hh = 0.0;
+    for (std::size_t i = 0; i < H; ++i) {
+        scratch[i] = h[i] * r * norm[i];
+        const double d = static_cast<double>(h[i]) - static_cast<double>(h_prev[i]);
+        dd += d * d;
+        hh += static_cast<double>(h[i]) * static_cast<double>(h[i]);
+    }
+    scratch[H] = static_cast<float>(std::sqrt(dd)) / (static_cast<float>(std::sqrt(hh)) + kAdapterRmsEps);
+    float logit = b2;
+    for (std::size_t j = 0; j < R; ++j) {
+        float acc = b1[j];
+        for (std::size_t i = 0; i <= H; ++i) acc += w1[j * (H + 1) + i] * scratch[i];
+        const float act = acc / (1.0F + std::exp(-acc));
+        scratch[H + 1 + j] = act;
+        logit += w2[j] * act;
+    }
+    return logit;
+}
+
+// Host reference of the exit bridge: out = h + tanh(alpha) * up (silu(gate n) * down n), n = rms(h; norm).
+// `scratch` >= H + Rb floats; out may not alias h.
+inline void exit_bridge_row_reference(std::span<const float> h, std::span<const float> norm, std::span<const float> down,
+                                      std::span<const float> gate, std::span<const float> up, float alpha,
+                                      std::span<float> out, std::span<float> scratch) {
+    const std::size_t H = h.size(), Rb = H ? down.size() / H : 0;
+    if (norm.size() != H || down.size() != Rb * H || gate.size() != Rb * H || up.size() != H * Rb || out.size() != H ||
+        scratch.size() < H + Rb)
+        throw std::invalid_argument("exit_bridge_row_reference: extents");
+    const float r = 1.0F / std::sqrt(mean_square(h) + kAdapterRmsEps);
+    for (std::size_t i = 0; i < H; ++i) scratch[i] = h[i] * r * norm[i];
+    for (std::size_t j = 0; j < Rb; ++j) {
+        float g = 0.0F, d = 0.0F;
+        for (std::size_t i = 0; i < H; ++i) {
+            g += gate[j * H + i] * scratch[i];
+            d += down[j * H + i] * scratch[i];
+        }
+        scratch[H + j] = g / (1.0F + std::exp(-g)) * d;
+    }
+    const float ta = std::tanh(alpha);
+    for (std::size_t i = 0; i < H; ++i) {
+        float acc = 0.0F;
+        for (std::size_t j = 0; j < Rb; ++j) acc += up[i * Rb + j] * scratch[H + j];
+        out[i] = h[i] + ta * acc;
+    }
+}
 
 }  // namespace strix::core

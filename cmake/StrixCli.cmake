@@ -120,6 +120,13 @@ function(strix_add_cli)
             strix_target_warnings(strix-loop-adapter-real-check)
         endif()
         set_tests_properties(strix-loop-adapter-tests PROPERTIES LABELS "cpu;profile")
+        # Selective exit of the LoopPlan: exit schedule, logit threshold, exit sidecar roles, head/bridge references.
+        add_executable(strix-loop-exit-tests "${root}/tests/loop_exit_tests.cpp")
+        target_include_directories(strix-loop-exit-tests PRIVATE "${root}/include")
+        target_compile_features(strix-loop-exit-tests PRIVATE cxx_std_20)
+        strix_target_warnings(strix-loop-exit-tests)
+        add_test(NAME strix-loop-exit-tests COMMAND strix-loop-exit-tests)
+        set_tests_properties(strix-loop-exit-tests PROPERTIES LABELS "cpu;profile")
         find_package(Python3 COMPONENTS Interpreter QUIET)
         if(Python3_Interpreter_FOUND)
             add_test(NAME strix-all-on-export-check

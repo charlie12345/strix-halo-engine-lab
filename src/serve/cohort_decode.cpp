@@ -95,7 +95,12 @@ bool draft_premium_enabled() {
     static const bool on = envcfg::flag("STRIX_SERVE_DRAFT_PREMIUM", true);
     return on;
 }
-constexpr std::uint32_t kDraftPremiumReprobe = 64;  // every 64th gated round runs its drafts (premium re-measured)
+constexpr std::uint32_t kDraftPremiumReprobe = 64;
+constexpr std::uint32_t kColdLookups = 8, kColdProbe = 16;
+bool cold_lookup_enabled() {
+    static const bool on = envcfg::flag("STRIX_SERVE_COLD_LOOKUP", true);
+    return on;
+}  // every 64th gated round runs its drafts (premium re-measured)
 // Cleanup while a contract violation (std::logic_error) is in flight: the lanes are retired either way, and a backend
 // release failure inside the cleanup is dropped so that the contract error is the one rethrown.
 template <class Cleanup>
@@ -181,6 +186,9 @@ struct CohortDecoder::Lane {
     double waited_ms = 0;
     std::uint64_t bytes = 0;
     std::unique_ptr<MtpContextDraft> drafter;
+    // Cold context lookups (mixed_why): consecutive cycles whose lookup proposed nothing; at kColdLookups the lane
+    // only observes (room 0: no index walk) except every kColdProbe-th step. STRIX_SERVE_COLD_LOOKUP=0 is the off switch.
+    std::uint32_t empty_lookups = 0;
     std::optional<TokenSampler> sampler;
     bool sampled_drafts = false;  // a sampled lane that takes device drafts (CohortConfig::sampled_drafts)
     // Lone-lane speculation (CohortConfig::lane_speculation): the lane's speculator, made at its first speculator step
@@ -1451,8 +1459,12 @@ void CohortDecoder::step(std::uint64_t external_queued) {
             // is the confident prefix: the context drafter continues it, or replaces it with a long exact copy span
             // expected to deliver more rows.
             const auto replaced = l.drafter->stats().replaced_cycles;
-            const auto context = l.drafter->begin_cycle_view(l.pending, device, device.size(), room, acc, config_.min_p,
+            const bool cold = cold_lookup_enabled() && l.empty_lookups >= kColdLookups && device.empty() &&
+                              (l.empty_lookups - kColdLookups) % kColdProbe != 0U;
+            const auto context = l.drafter->begin_cycle_view(l.pending, device, device.size(), cold ? 0U : room, acc,
+                                                            config_.min_p,
                                                             device.empty() ? -1.0 : device_expected);
+            if (room != 0U) l.empty_lookups = context.empty() ? l.empty_lookups + 1U : 0U;
             if (device.empty() || l.drafter->stats().replaced_cycles != replaced) {
                 drafts.assign(context.begin(), context.end());
             } else {

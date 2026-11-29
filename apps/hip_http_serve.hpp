@@ -512,17 +512,23 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
         stats.constraint = row->verdict(stats.finish);
     };
     serve::CohortSession session(queue, backend, std::move(cohort), std::move(hooks));
-    // constraints and thinking budgets as the private route advertises them (computed by the caller); no session routes
+    // The session's generic API fields (configure_api: sampling policy "reject", no constraints) are the engine's
+    // here: the startup sampling policy, and constraints / thinking budgets as the private route advertises them
+    // (computed by the caller). No logprobs, logit transforms or session routes on this route.
+    const bool constraints_on = config.engine_constraints, thinking_on = config.engine_thinking_budget;
+    session.configure_api(config);
+    config.sampling_policy = options.http_sampling_policy;
+    config.engine_constraints = constraints_on;
+    config.engine_thinking_budget = thinking_on;
     config.engine_logprobs = false;
     config.engine_logit_transforms = false;
     config.engine_routes = {};
-    session.configure_api(config);
     const auto extra = config.capabilities_extra;
     config.capabilities_extra = [extra](serve::Json& out) {
         if (extra) extra(out);
         out.set("scheduler", "cohort");
     };
-    serve::ApiService api(config, tokenizer, queue, options.context_tokens, false);
+    serve::ApiService api(config, tokenizer, queue, options.context_tokens, samples);
     QwenHttpService service(options, api, session.runtime(), false, runner.slots(), [&] { return failed.load(); });
     std::fputs("http serve route: cohort (shared multi-request decoder)\n", stderr);
     run_http_service(options, service, before_listen, scoped);

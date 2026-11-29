@@ -16,7 +16,7 @@ if(TARGET strix_spec)
     target_link_libraries(dspark-plan-host-tests PRIVATE strix_spec)
 else()
     target_sources(dspark-plan-host-tests PRIVATE
-        "${STRIX_ROOT}/src/spec/selector/drafting.cpp" "${STRIX_ROOT}/src/spec/lookup/index.cpp")
+        "${STRIX_ROOT}/src/spec/selector/drafting.cpp" "${STRIX_ROOT}/src/spec/lookup/context_proposer.cpp" "${STRIX_ROOT}/src/spec/lookup/index.cpp")
 endif()
 target_include_directories(dspark-plan-host-tests PRIVATE "${STRIX_ROOT}/include")
 target_compile_features(dspark-plan-host-tests PRIVATE cxx_std_20)

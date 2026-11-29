@@ -14,7 +14,7 @@
 // Exactness: proposals are arbitrary ids; the engine verifies them with its serial arithmetic, commits the greedy-equal
 // prefix + correction and rolls back the rejected rows' state. The layer only reads emitted tokens, so it needs no
 // rollback, and no decision of it can change the emitted ids.
-#include "strix/spec/lookup/index.hpp"
+#include "strix/spec/lookup/context_proposer.hpp"
 #include "strix/spec/verify/wide_window.hpp"
 
 #include <array>
@@ -26,61 +26,10 @@
 
 namespace strix::spec {
 
-inline constexpr std::uint32_t max_proposal = 64;  // longest lookup proposal (verify windows up to 65 rows)
 
 enum class Source : std::uint8_t { serial = 0, lookup = 1, model = 2 };
 inline constexpr std::size_t source_count = 3;
 [[nodiscard]] const char* source_name(Source source);
-
-struct Proposal {
-    std::vector<std::uint32_t> tokens;  // empty: no proposal
-    std::uint32_t match_length = 0;     // matched suffix length (resumed: run length followed by the cursor)
-    std::uint64_t distance = 0;         // recency of the source occurrence
-    bool resumed = false;               // continued from the copy cursor
-    std::uint64_t run = 0;              // copy run id (a fresh source starts a new run; resumed proposals keep it)
-    [[nodiscard]] std::uint32_t bucket() const;  // survival bucket (fresh match class, or resumed run class)
-};
-inline constexpr std::uint32_t lookup_buckets = 6;  // fresh: match 2-3, 4-7, 8-15, 16+; resumed: run < 16, >= 16
-
-struct ProposerConfig {
-    strix::lookup::IndexConfig index{1U << 17, 64};  // 128K tokens: prompt + output of every suite task
-    std::uint32_t min_match = 2;                     // shortest fresh match proposed
-    std::uint32_t edit_copy_scan = 0;                // committed history to search on an ordinary lookup miss
-};
-
-class ContextProposer {
-public:
-    explicit ContextProposer(const ProposerConfig& config = {});
-    // Emitted tokens, once each, in stream order (prompt first). Advances or drops the copy cursor.
-    void commit(std::span<const std::uint32_t> tokens);
-    // Continuation of stream + extra (extra = a hypothetical prefix, e.g. a model draft to extend), at most max_len.
-    [[nodiscard]] Proposal propose(std::span<const std::uint32_t> extra, std::uint32_t max_len);
-    // The same into a caller-owned proposal (its token storage is reused across steps).
-    void propose(Proposal& out, std::span<const std::uint32_t> extra, std::uint32_t max_len);
-    [[nodiscard]] std::uint64_t tokens() const { return index_->tokens(); }
-    [[nodiscard]] std::size_t bytes() const { return index_->bytes(); }
-
-private:
-    void propose_edit(Proposal& out, std::size_t max_len) const;
-
-    ProposerConfig config_;
-    std::unique_ptr<strix::lookup::Index> index_;
-    bool cursor_valid_ = false;
-    std::uint64_t cursor_ = 0;  // source position whose successor is predicted to be the next emitted token
-    std::uint32_t run_ = 0;     // tokens the cursor has followed (anchor match included)
-    std::uint64_t run_id_ = 0;
-};
-
-// One confirmed row feeds a pipeline's shared lookup index. Its next row
-// can be prepared while the other rank verifies the current token.
-inline bool copy_next(ContextProposer& proposer, Proposal& scratch, std::uint32_t confirmed,
-                      std::uint32_t& guess) {
-    proposer.commit(std::span(&confirmed, 1U));
-    proposer.propose(scratch, {}, 1U);
-    if (scratch.tokens.empty()) return false;
-    guess = scratch.tokens.front();
-    return true;
-}
 
 // Survival per depth class: depths 1..8 each, then 9-12, 13-16, 17-24, 25-32, 33-48, 49-64 (one hazard per class).
 inline constexpr std::size_t depth_classes = 14;

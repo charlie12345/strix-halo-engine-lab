@@ -75,6 +75,17 @@ inline constexpr std::string_view levers = "turbo";
 inline constexpr std::string_view levers = "fast";
 } // namespace turbo
 } // namespace presets
+namespace quality {
+namespace adaptive {
+inline constexpr double alpha = 0x1p-1 /* 0.5 */;
+inline constexpr std::int64_t branches = 2;
+inline constexpr std::int64_t depth = 4;
+inline constexpr double plausible = 0x1.999999999999ap-4 /* 0.1 */;
+inline constexpr std::int64_t tap = 5;
+inline constexpr double tau = 0x1p+0 /* 1 */;
+inline constexpr double tau_branch = 0x1p-2 /* 0.25 */;
+} // namespace adaptive
+} // namespace quality
 namespace schedule {
 inline constexpr std::int64_t core_first = 6;
 inline constexpr std::int64_t core_last = 18;

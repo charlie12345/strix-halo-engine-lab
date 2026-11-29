@@ -36,6 +36,7 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     const auto& args = selection.arguments;
     std::optional<unsigned> explicit_rows;  // --prefill-rows
     std::optional<bool> explicit_speculation;  // --speculation off|auto
+    std::string scl_text;                      // --scl off|on|on:key=value,...
     for (std::size_t i = 0; i < args.size(); ++i) {
         const std::string_view name = args[i];
         if (name == "--dspark") throw std::invalid_argument("Inkling serving does not support --dspark");
@@ -73,7 +74,8 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
         else if (name == "--speculation") {
             if (value != "off" && value != "auto") throw std::invalid_argument("Inkling --speculation must be off or auto");
             explicit_speculation = value == "auto";
-        } else throw std::invalid_argument("unknown Inkling argument " + std::string(name));
+        } else if (name == "--scl") scl_text = value;
+        else throw std::invalid_argument("unknown Inkling argument " + std::string(name));
     }
     const auto resolution = resolve_mini_profile(out.weight_options, true);
     out.tier = resolution.profile;
@@ -106,6 +108,12 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     // wins over the row; speculation and a requested low-bit row never share a run). Admitted served speculation is the
     // shared lone-lane speculator on either backend (mini_served_lane_speculation, with the backend's probe loss as the
     // command line's). The admitted windows take the verify rows body; a run that does not speculate keeps the row's level.
+    // SCL: the command line's resolver over the same model row (mini_scl_defaults; --scl, else STRIX_SCL, else off). The
+    // served cohort binds no SCL epilogue (its lanes decode one picked row per step), so a request for it declines.
+    out.scl = quality::scl::resolve(scl_text, mini_scl_defaults());
+    if (out.scl.on)
+        std::cerr << "strix-scl/v1 requested on effective off (the served cohort binds no SCL epilogue; the command "
+                     "line's serial decode does)\n";
     out.speculation_policy = mini_speculation_policy(explicit_speculation.value_or(mini_speculation(resolution)),
                                                      explicit_speculation.has_value(), out.weight_options.lowbit_turbo);
     out.weight_options.lowbit_turbo = out.speculation_policy.lowbit;

@@ -51,7 +51,7 @@ public:
                      unsigned verify_rows = 0U, MiniLowBitRows lowbit = {}, bool plain_program = false,
                      const char* dflash = nullptr, bool block_wins_ties = false, bool decode_split = false)
         : decoder_(load.checkpoint, load.positions, load.prefill_chunk, load.packed_decode, step_graphs, storage,
-                   load.verify_rows, dspark != nullptr || dflash != nullptr, 1U, load.prefill_tail, narrow_experts, controller_one_plane, false, lowbit),
+                   load.verify_rows, dspark != nullptr || dflash != nullptr || load.scl, 1U, load.prefill_tail, narrow_experts, controller_one_plane, false, lowbit),
           projected_bias_(attn_projected_bias), block_wins_ties_(block_wins_ties) {
         const auto levers = configure_mini_decoder(decoder_, moe_w4a4, combine_image, prepared_round_fold,
                                                    attn_projected_bias, screened_head, verify_rows);
@@ -182,6 +182,11 @@ public:
     }
 
     spec::VerifyTarget* verify_target() override { return &target_; }
+
+    // SCL contrast tap: the draft tap plane's row (recorded when the load asked for SCL) early-exited through the head.
+    bool scl_tap_scores(std::uint32_t layer, std::span<float> scores) override {
+        return decoder_.tap_scores(layer, scores);
+    }
 
     std::uint32_t max_verify_rows(serve::CliSpeculation) const override {
         return decoder_.max_verify_rows();
@@ -459,6 +464,9 @@ int main(int argc, char** argv) {
             packed_decode_default, serve::render_inkling2_chat_request, true};
         // The served schedule's resolver (STRIX_INKLING_PREFILL_TAIL=0 restores greedy chunks on both entry points).
         family.speculation_probe_loss = kMiniProbeLoss;  // models/inkling2-mini.toml [speculation.probe_loss]
+        // SCL (off unless --scl / STRIX_SCL): models/inkling2-mini.toml [quality.adaptive], the server's same defaults.
+        family.scl_defaults = mini_scl_defaults();
+        family.scl_bound = true;
         family.prefill_tail_divisor =
             mini_prefill_schedule_from_env(strix::inkling2::cli::kMiniHipSchedule, strix::profile::Name::standard).tail_divisor;
 #if defined(STRIX_INKLING2_MEDIA)
@@ -595,8 +603,9 @@ int main(int argc, char** argv) {
                        screened_head = mini_screened_head(options.tier),
                        verify_rows = mini_speculation_verify_rows(mini_verify_rows(options.tier), speculating)](
                           const serve::SerialGenerationLoad& load) {
-            // The drafter loads only when this request may draft (the shared CLI's resolved mode).
-            const char* dspark = drafter.enabled() && load.speculation == serve::CliSpeculation::automatic
+            // The drafter loads only when this request may draft (the shared CLI's resolved mode, or SCL's lookahead
+            // branches).
+            const char* dspark = drafter.enabled() && (load.speculation == serve::CliSpeculation::automatic || load.scl)
                                      ? drafter.path.c_str() : nullptr;
             const char* dflash = block_drafter.enabled() && load.speculation == serve::CliSpeculation::automatic
                                      ? block_drafter.path.c_str() : nullptr;

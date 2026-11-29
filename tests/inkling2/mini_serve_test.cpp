@@ -548,6 +548,30 @@ void profile_parity() {
         }
     }
     set_cli_route_env(nullptr);
+    // SCL: the command line and the server resolve --scl over the same model row (mini_scl_defaults) to equal values.
+    {
+        auto scl_family = family;
+        scl_family.scl_defaults = mini::mini_scl_defaults();
+        scl_family.scl_bound = true;
+        for (const auto* text : {"off", "on", "on:tau=2,tau_branch=0.5,alpha=0.25,b=3,d=5,tap=23"}) {
+            selection.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", "hip", "--profile", "fast",
+                                   "--speculation", "off", "--scl", text};
+            loaded.reset();
+            std::vector<std::string> args{"mini", "MODEL.safetensors", "1", "--generate", "2", "--speculation", "off",
+                                          "--scl", text, "--profile", "fast"};
+            std::vector<char*> argv;
+            for (auto& arg : args) argv.push_back(arg.data());
+            const auto cli = mini::cli::parse(static_cast<int>(argv.size()), argv.data(), scl_family, "hip");
+            const auto service = factory->create(selection);
+            require(service && loaded, "the server resolves --scl");
+            const auto& a = cli.generation.scl;
+            const auto& b = loaded->scl;
+            require(a.on == b.on && a.tau == b.tau && a.tau_branch == b.tau_branch && a.alpha == b.alpha &&
+                        a.plausible == b.plausible && a.tap_layer == b.tap_layer && a.branches == b.branches &&
+                        a.depth == b.depth && a.loopcd_beta == b.loopcd_beta && a.on == (std::string_view(text) != "off"),
+                    "CLI = server: --scl resolves to the same SCL row");
+        }
+    }
     selection.arguments = previous_arguments;
     selection.arguments.back() = "exact";
     for (const auto* backend : {"hip", "cuda"}) {

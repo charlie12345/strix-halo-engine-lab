@@ -78,6 +78,8 @@ struct MiniServeOptions {
     // speculates; the cohort's lanes cap it.
     std::uint32_t lane_max_live = UINT32_MAX;
     MiniSpeculationPolicy speculation_policy{};  // the resolved rule (mini_speculation_line)
+    // SCL as the command line resolves it (quality::scl::resolve over mini_scl_defaults); the served cohort declines it.
+    quality::scl::Params scl{};
 };
 
 // The served speculation field of the startup and model lines: off, auto, or declined (requested, not admitted).

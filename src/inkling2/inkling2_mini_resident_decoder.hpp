@@ -5,6 +5,7 @@
 #include "inkling2_mini_resident_backend.hpp"
 #include "inkling2_mini_schedule.hpp"
 #include "inkling2_mini_weight_options.hpp"
+#include "strix/numeric/bf16_bits.hpp"
 #include "strix/profiles/inkling2_mini.hpp"
 
 #if defined(__HIPCC__)
@@ -35,6 +36,7 @@
 #include <functional>
 #include <bitset>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdint>
 #include <iostream>
@@ -933,6 +935,53 @@ public:
 
     // Forward and prefix commit already wait before publishing results.
     void sync() const noexcept {}
+
+    // Scored windows (spec::EngineVerifyTarget::verify_scored): forward_rows writes every row's host scores and commit(0)
+    // discards the whole staged window (KvStore::RowAppendState::commit_staged, keep 0: no replay).
+    [[nodiscard]] static unsigned scored_vocab() noexcept { return kOutputVocabulary; }
+
+    // SCL contrast tap (strix/quality/scl_decode.hpp): head scores of the draft tap plane's row `visit` (a logical visit
+    // the plane records, MiniDSparkTapPlan; not the final row) at slot 0's last committed position, early-exited as the
+    // final row is (RMS norm with norm.weight, then the softcapped head). The plane is recorded by every decode route
+    // (resident step, step graph, plain-row program), so the keep path does no extra work. False without the plane or for
+    // a visit it does not record. Reads committed rows only; the session state is unchanged.
+    bool tap_scores(unsigned visit, std::span<float> host) {
+        const auto tap = MiniDSparkTapPlan::index(visit);
+        auto& state = slots_.front()->state();
+        if (tap == MiniDSparkTapPlan::count || visit == kLogicalVisits || draft_taps_.span().empty() ||
+            state.committed() == 0U || state.staged())
+            return false;
+        if (host.size() != kOutputVocabulary) throw std::invalid_argument("invalid Mini tap scores shape");
+        const auto stream = stream_.get();
+        const auto row = draft_taps_.span().subspan(
+            MiniDSparkTapPlan::elements(state.committed() - 1U) + std::size_t{tap} * kHiddenWidth, kHiddenWidth);
+        std::array<std::uint16_t, kHiddenWidth> bits{};
+        mini_gpu::copy(bits.data(), row.data(), row.size_bytes(), mini_gpu::device_to_host, stream);
+        if (tap_scale_.empty()) {
+            std::array<std::uint16_t, kHiddenWidth> scale{};
+            mini_gpu::copy(scale.data(), weights_.bf16("norm.weight").data(), sizeof(scale), mini_gpu::device_to_host,
+                           stream);
+            mini_gpu::synchronize(stream);
+            tap_scale_.resize(kHiddenWidth);
+            for (unsigned i = 0; i < kHiddenWidth; ++i) tap_scale_[i] = numeric::bf16_bits::bf16_to_float(scale[i]);
+            tap_row_.emplace(kHiddenWidth);
+            tap_logits_.emplace(kOutputVocabulary);
+        }
+        mini_gpu::synchronize(stream);
+        std::array<float, kHiddenWidth> x{};
+        double square = 0.0;
+        for (unsigned i = 0; i < kHiddenWidth; ++i) {
+            x[i] = numeric::bf16_bits::bf16_to_float(bits[i]);
+            square += static_cast<double>(x[i]) * static_cast<double>(x[i]);
+        }
+        const auto inverse = static_cast<float>(1.0 / std::sqrt(square / kHiddenWidth + 1e-6));
+        for (unsigned i = 0; i < kHiddenWidth; ++i) x[i] = (x[i] * inverse) * tap_scale_[i];
+        mini_gpu::copy(tap_row_->data(), x.data(), sizeof(x), mini_gpu::host_to_device, stream);
+        project_head(tap_row_->data(), tap_logits_->span(), true);
+        mini_gpu::copy(host.data(), tap_logits_->data(), host.size_bytes(), mini_gpu::device_to_host, stream);
+        mini_gpu::synchronize(stream);
+        return true;
+    }
 
     void reset_gate_session() {
         backend_.reset_step_graph();
@@ -1835,6 +1884,9 @@ private:
     mini_gpu::Buffer<float> embeddings_, hidden_, logits_;
     std::optional<mini_gpu::Buffer<std::uint16_t>> splice_staging_;  // allocated by the first provided-rows prefill
     mini_gpu::Buffer<std::uint16_t> draft_taps_;
+    // SCL contrast tap (tap_scores): norm.weight on the host, the early-exit row and its head scores (first use).
+    std::vector<float> tap_scale_;
+    std::optional<mini_gpu::Buffer<float>> tap_row_, tap_logits_;
     unsigned tape_rows_;
     mini_gpu::Buffer<float> convolution_tape_;
 #if !defined(__HIPCC__)

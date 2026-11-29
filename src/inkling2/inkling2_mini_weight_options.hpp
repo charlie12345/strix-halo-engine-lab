@@ -8,6 +8,7 @@
 #include "strix/profile/all_on_engaged.hpp"
 #include "strix/profile/promotion_scope.hpp"
 #include "strix/profiles/inkling2_mini.hpp"
+#include "strix/quality/scl.hpp"
 #include "strix/serve/row_budget.hpp"
 #include "strix/spec/probe_policy.hpp"
 #include "strix/weight/lowbit_pack.hpp"
@@ -662,6 +663,22 @@ inline constexpr double kMiniProbeLoss = mini_probe_loss(kMiniBuildBackend == "h
     if (hip) return lanes;
     const auto cap = static_cast<std::uint32_t>(model_data::inkling2_mini::speculation::lane_max_live::cuda);
     return lanes < cap ? lanes : cap;
+}
+
+// SCL defaults (off; --scl / STRIX_SCL turn it on): the model TOML's [quality.adaptive] row, one value for the command
+// line and the server resolvers (quality::scl::resolve over it on both).
+[[nodiscard]] inline quality::scl::Params mini_scl_defaults() {
+    namespace row = model_data::inkling2_mini::quality::adaptive;
+    quality::scl::Params p;
+    p.tau = static_cast<float>(row::tau);
+    p.tau_branch = static_cast<float>(row::tau_branch);
+    p.alpha = static_cast<float>(row::alpha);
+    p.plausible = static_cast<float>(row::plausible);
+    p.tap_layer = static_cast<std::uint32_t>(row::tap);
+    p.branches = static_cast<std::uint32_t>(row::branches);
+    p.depth = static_cast<std::uint32_t>(row::depth);
+    quality::scl::validate(p);
+    return p;
 }
 
 // The two drafters' order under the shared selector on a backend (models/inkling2-mini.toml [speculation.block_lead]):

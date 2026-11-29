@@ -105,6 +105,18 @@ turbo = true
 [speculation.block_lead]
 cuda = 2.0
 
+# SCL, selective contrastive lookahead (include/strix/quality/scl.hpp): an optional quality lever, OFF unless --scl /
+# STRIX_SCL turns it on, one row for the command line and the server. Margins are softcapped logit units; tap is the
+# logical visit whose residual row the contrast early-exits (a visit of the draft tap plane: 5, 23 or 41).
+[quality.adaptive]
+tau = 1.0
+tau_branch = 0.25
+alpha = 0.5
+plausible = 0.1
+tap = 5
+branches = 2
+depth = 4
+
 # Chat: the reasoning effort of a request that names none, one default for the command line (--messages) and the
 # server (serve::inkling2_reasoning_effort); a request's own reasoning_effort overrides it. "none" = the served effort.
 [chat]

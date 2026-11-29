@@ -2811,6 +2811,8 @@ if(BUILD_TESTING)
     target_link_libraries(strix-session-state-cache-tests PRIVATE strix_core)
     strix_target_warnings(strix-session-state-cache-tests)
     add_test(NAME strix-session-state-cache-tests COMMAND strix-session-state-cache-tests)
+    # The Linux mincore assertions measure the page-cache effect of this save.
+    set_tests_properties(strix-session-state-cache-tests PROPERTIES RUN_SERIAL TRUE)
 
     add_executable(strix-qwen-tiled-prompt-plan-tests tests/qwen_tiled_prompt_plan_tests.cpp)
     target_link_libraries(strix-qwen-tiled-prompt-plan-tests PRIVATE strix_core)
@@ -3656,7 +3658,8 @@ if(BUILD_TESTING)
     target_link_libraries(strix-ple-rolling-tests PRIVATE strix_core)
     strix_target_warnings(strix-ple-rolling-tests)
     add_test(NAME strix-ple-rolling-tests COMMAND strix-ple-rolling-tests)
-    set_tests_properties(strix-ple-rolling-tests PROPERTIES TIMEOUT 120)
+    # Keep the full 200K-row I/O fixture clear of other page-cache and I/O load.
+    set_tests_properties(strix-ple-rolling-tests PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
 
     add_executable(strix-ple-discard-safety-tests tests/ple_discard_safety_tests.cpp)
     target_include_directories(strix-ple-discard-safety-tests PRIVATE include)

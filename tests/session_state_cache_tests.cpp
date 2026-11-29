@@ -302,11 +302,11 @@ void unbuffered_session_io_tests(const std::filesystem::path& root,const strix::
     // saved file itself is not left in the page cache (direct writes, or the fallback's drops).
     for(const bool refuse:{false,true}) {
         faults.refuse_direct=refuse;
+        const auto blob=strix::encode_session_checkpoint(large_checkpoint(compat,std::uint64_t{256}<<20,7),heap);
         const auto table=root/"resident-table.bin";
         { std::ofstream t(table,std::ios::binary); std::vector<char> z(1U<<20,'p'); for(int i=0;i<64;++i) t.write(z.data(),static_cast<std::streamsize>(z.size())); }
         { auto bytes=file_bytes(table); check(bytes.size()==(64U<<20),"table size"); }  // make it resident
         const auto before=resident_pages(table);
-        const auto blob=strix::encode_session_checkpoint(large_checkpoint(compat,std::uint64_t{256}<<20,7),heap);
         set_env("STRIX_SESSION_DIRECT_IO","1");
         const auto writes=strix::state_file_io::io_counters().direct_writes.load();
         strix::publish_session_checkpoint(root/"big",blob);

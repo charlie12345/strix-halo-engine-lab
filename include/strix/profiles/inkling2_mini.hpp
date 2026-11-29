@@ -328,7 +328,7 @@ inline constexpr std::array<profile::Lever, 20> kMiniLevers{{
     {.name = kMiniLowBitHead, .env = "STRIX_INK_LOWBIT_HEAD", .option = "",
      .value = {"", "sp4t-attn", "", ""}, .builtin = "0", .kind = profile::Kind::bit_changing,
      .ready = {false, true, false, true}, .runnable = {false, true, false, true}, .target = "sp4t-attn", .off = "0",
-     .source = "FAST (TURBO inherits) in the decode regimes of its kMiniLadder rows (one lane, 916..2141 resident positions; elsewhere the tier below), HIP gfx1151 only: SP4 fixed-table attention projections + head, decode-only "
+     .source = "FAST (TURBO inherits) in the decode regimes of its kMiniLadder rows (one lane, 175..32,832 resident positions; elsewhere the tier below), HIP gfx1151 only: SP4 fixed-table attention projections + head, decode-only "
                "(BF16 image prefills), governed pack beside the model (kMiniSp4AttnPackFile, pinned identity). Device "
                "gate v2 decode 2026-11-26, 39 held-out windows / 2457 rows, 8K / 32K / 64K: FAST PASS (KL 0.00207, "
                "top-1 0.981, dNLL -0.00014; 0 windows FAIL). CLI B=1 FAST with speculation, same binary, 6 prompts "
@@ -387,17 +387,21 @@ inline constexpr std::string_view kMiniIu4GateLow =
 // FAST decode timing of the SP4 attention + head arm (sp4t-attn) on gfx1151: serial CLI, one lane, 256 generated tokens,
 // FAST with speculation, same binary, ABBA, the arm against the FAST builtin (BF16 attention + head). Regime context = the
 // instance's resident positions (WeightLoadExtent: prompt + generated), the value the command line and the server resolve
-// with (mini_decode_lowbit_head). Measured ends: 916 / 922 positions (prompts of 660 / 666 tokens: code 0.95x, two prose
-// 1.20x / 1.13x, geometric mean 1.088x) and 2,135 / 2,141 (prompts of 1,879 / 1,885: 1.37x / 1.28x / 1.27x, 1.306x);
-// plain decode (no speculation) 1.18x at both ends. The band takes the lower end, rounded down, with a 3 % noise margin
-// (largest arm spread). Contexts outside 916..2141 positions and more than one lane (served 8 / 16 slots: one sample,
+// with (mini_decode_lowbit_head). First receipt (2026-11-27, 256 tokens): 916 / 922 positions (prompts of 660 / 666
+// tokens: code 0.95x, two prose 1.20x / 1.13x, geometric mean 1.088x) and 2,135 / 2,141 (prompts of 1,879 / 1,885:
+// 1.37x / 1.28x / 1.27x, 1.306x); plain decode (no speculation) 1.18x at both ends. Extension (ink_hip t4/t5,
+// 2026-11-29, integ build 99e3f969, 128 / 64 tokens, speculation ABBA, plain AB): 175 positions (code chat 47 + 128):
+// 1.20x / plain 1.18x; 256 (prose 128 + 128): 1.04x / 1.18x; 8,320 (prose 8,192 + 128): 1.157x / 1.167x; 32,832
+// (that prose four times + 64): 1.084x / 1.144x. The row states the lowest arm (1.04x) with a 3 % noise margin (largest
+// arm spread). Fewer than 175 or more than 32,832 positions and more than one lane (served 8 / 16 slots: one sample,
 // 1.05x / 1.04x) are unmeasured and keep the tier below.
 inline constexpr std::string_view kMiniSp4AttnDecodeReceipt =
     "sp4t-attention-head-v1 decode timing, gfx1151, CLI one lane, FAST + speculation ABBA vs FAST builtin, 256 tokens, "
-    "prompts of 660 / 666 / 1,879 / 1,885 tokens (resident positions 916..2,141)";
+    "prompts of 660 / 666 / 1,879 / 1,885 tokens (resident positions 916..2,141); extension ink_hip t4/t5 (175 / 256 / "
+    "8,320 / 32,832 positions, speculation ABBA + plain AB, lowest arm 1.04x)";
 inline constexpr std::string_view kMiniSp4AttnGate =
     "Gate v2 decode 2026-11-26, 39 held-out windows / 2,457 rows at 8K / 32K / 64K contexts: FAST PASS (KL 0.00207, "
-    "top-1 0.981, dNLL -0.00014, 0 windows FAIL). The 916..2,141-position band reuses this gate: the arm's per-row "
+    "top-1 0.981, dNLL -0.00014, 0 windows FAIL). The band's positions below 8K reuse this gate: the arm's per-row "
     "weight error does not depend on the context; no window of that length was scored.";
 // FAST decode band of the CUDA decode attention split (kMiniDecodeSplit) on sm_120 (RTX PRO 6000): the sealed promotion
 // inkling2-mini-cuda-decode-split-fast (data/profile/promotion-receipts.json, tools/strix-gate/promote.py). Serial CLI,
@@ -416,9 +420,9 @@ inline constexpr std::string_view kMiniSp4AttnGate =
 // 8,192 rows), longer ones, more lanes and the server keep the tier below.
 inline constexpr std::array<profile::LadderRow, 6> kMiniLadder{{
     {.lever = kMiniLowBitHead, .value = "sp4t-attn", .tier = profile::Name::fast, .phase = profile::Phase::decode,
-     .device = "gfx1151", .min_context = 916, .max_context = 2141, .min_lanes = 1, .max_lanes = 1,
-     .speedup = 1.08, .noise = 0.03, .receipt = kMiniSp4AttnDecodeReceipt, .identity = "sp4t-attention-head-v1",
-     .band_bound = true, .band_evidence = {{916, 922, 2135, 2141}, {}, kMiniSp4AttnGate}},
+     .device = "gfx1151", .min_context = 175, .max_context = 32832, .min_lanes = 1, .max_lanes = 1,
+     .speedup = 1.04, .noise = 0.03, .receipt = kMiniSp4AttnDecodeReceipt, .identity = "sp4t-attention-head-v1",
+     .band_bound = true, .band_evidence = {{175, 256, 8320, 32832}, {}, kMiniSp4AttnGate}},
     {.lever = kMiniMoeW4a4, .value = "iu4", .tier = profile::Name::turbo, .phase = profile::Phase::prefill,
      .device = "gfx1151", .min_context = 1143, .max_context = 4306, .min_lanes = 1, .max_lanes = 1,
      .speedup = 1.117, .noise = 0.01, .receipt = kMiniIu4PrefillLowReceipt, .identity = "v1", .band_bound = true,

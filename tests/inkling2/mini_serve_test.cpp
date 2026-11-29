@@ -673,7 +673,7 @@ void profile_parity() {
                     !loaded->weight_options.qualify_decode_only && loaded->weight_options.qualify == nullptr,
                 "the SP4 column selects no arm on CUDA, CLI and server alike");
     }
-    // The column runs in the decode regimes of its kMiniLadder rows only (one lane, 916..2141 resident positions,
+    // The column runs in the decode regimes of its kMiniLadder rows only (one lane, 175..32832 resident positions,
     // gfx1151, HIP): the command line (prompt + generated positions, one lane) and the server (context, slot cap) call
     // mini_decode_lowbit_head with their extent. EXACT never takes it; outside the band the tier below (builtin 0).
     {
@@ -683,9 +683,10 @@ void profile_parity() {
             bool hip, band;  // band: the regime is inside the decode row (the arm loads on HIP only)
         };
         const DecodeCase cases[] = {
-            {{916U, 1U}, "gfx1151", true, true},   {{2141U, 1U}, "gfx1151", true, true},
-            {{1500U, 1U}, "gfx1151", true, true},  {{915U, 1U}, "gfx1151", true, false},
-            {{2142U, 1U}, "gfx1151", true, false}, {{16384U, 16U}, "gfx1151", true, false},
+            {{175U, 1U}, "gfx1151", true, true},   {{32832U, 1U}, "gfx1151", true, true},
+            {{1500U, 1U}, "gfx1151", true, true},  {{174U, 1U}, "gfx1151", true, false},
+            {{32833U, 1U}, "gfx1151", true, false}, {{16384U, 16U}, "gfx1151", true, false},
+            {{915U, 1U}, "gfx1151", true, true},   {{8320U, 1U}, "gfx1151", true, true},
             {{1500U, 8U}, "gfx1151", true, false}, {{1500U, 0U}, "gfx1151", true, false},
             {{1500U, 1U}, "sm_120", true, false},  {{1500U, 1U}, "", true, false},
             {{1500U, 1U}, "gfx1151", false, true},
@@ -712,7 +713,7 @@ void profile_parity() {
                     require(entry.ladder.find("decode ctx=") != std::string::npos,
                             "the decode cell prints its ladder route line");
                 // No silent decline: a column that does not run in this regime is one recorded decline, with the
-                // residency over the extent (some request inside it may select the row: gfx1151, >= 916 positions).
+                // residency over the extent (some request inside it may select the row: gfx1151, >= 175 positions).
                 const auto decline = mini::mini_lowbit_head_decline(cli.weights, entry, c.device, c.extent,
                     mini::MiniPromptExecution{"gfx1151 test product", c.extent.context, 128U});
                 require(decline.has_value() == strix::profile::entry_declined(entry),
@@ -725,8 +726,8 @@ void profile_parity() {
                                 decline->effective == "0" && !decline->reason.empty() &&
                                 decline->regime.rfind("phase=decode", 0) == 0U,
                             "the decline names the requested and effective values, its origin and regime");
-                    const bool resident = c.device == "gfx1151" && c.extent.context >= 916U;
-                    require((decline->reason.find(" resident: requests in 916..2141 x 1..1") != std::string::npos) ==
+                    const bool resident = c.device == "gfx1151" && c.extent.context >= 175U;
+                    require((decline->reason.find(" resident: requests in 175..32832 x 1..1") != std::string::npos) ==
                                 resident,
                             ("residency is decided over the extent, not by the extent's own regime: ctx " +
                              std::to_string(c.extent.context) + " lanes " + std::to_string(c.extent.lanes) + " dev " +

@@ -2241,12 +2241,12 @@ void residency_split() {
     require(own.resident && own.reason.find("extent's own regime") != std::string::npos,
             "inside the band the extent's own regime selects it: " + own.reason);
     for (const std::uint32_t lanes : {0U, 1U, 16U}) {
-        const auto wide = p::may_select(engine, lever, "sp4t-attn", p::Phase::decode, "gfx1151", 16384U, lanes, at);
-        require(wide.resident && wide.reason.find("requests in 916..2141 x 1..1") != std::string::npos,
-                "a 16K instance keeps the image resident for the requests its row decides: " + wide.reason);
+        const auto wide = p::may_select(engine, lever, "sp4t-attn", p::Phase::decode, "gfx1151", 65536U, lanes, at);
+        require(wide.resident && wide.reason.find("requests in 175..32832 x 1..1") != std::string::npos,
+                "a 64K instance keeps the image resident for the requests its row decides: " + wide.reason);
     }
-    const auto short_extent = p::may_select(engine, lever, "sp4t-attn", p::Phase::decode, "gfx1151", 800U, 1U, at);
-    require(!short_extent.resident && short_extent.reason.find("(rows: 916..2141 x 1..1)") != std::string::npos,
+    const auto short_extent = p::may_select(engine, lever, "sp4t-attn", p::Phase::decode, "gfx1151", 160U, 1U, at);
+    require(!short_extent.resident && short_extent.reason.find("(rows: 175..32832 x 1..1)") != std::string::npos,
             "no row meets an extent below the band: " + short_extent.reason);
     const auto other = p::may_select(engine, lever, "sp4t-attn", p::Phase::decode, "sm_120", 16384U, 1U, at);
     require(!other.resident && other.reason.find("(no row)") != std::string::npos,

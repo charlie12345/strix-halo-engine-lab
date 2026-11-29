@@ -179,6 +179,12 @@ struct HipMtpGreedyCohortMember {
 struct HipMtpGreedyCohortStats {std::uint64_t cohort_windows=0,cohort_sessions=0,cohort_rows=0,solo_windows=0,cohort_chunks=0;
     MtpSharedExecutionStats shared;};
 class MtpBatchWindowController;
+// The draft phase of hip_mtp_greedy_cohort_cycle alone, for a caller that verifies through
+// HipMtpWindowVerifier::forward_cohort / commit_cohort and publishes with finish_cycle (the shared multi-request
+// decoder): every member drafts as in that cycle with `cap` rows per session (the pending row included). Result:
+// member m has an open cycle (false: its pending token is EOS); each open cycle ends with finish_cycle or fail_cycle.
+[[nodiscard]] std::vector<bool> hip_mtp_greedy_cohort_draft(std::span<const HipMtpGreedyCohortMember> members,
+    std::uint32_t cap,HipMtpGreedyCohortStats* stats=nullptr);
 [[nodiscard]] std::vector<HipMtpGreedyCycleResult> hip_mtp_greedy_cohort_cycle(
     std::span<const HipMtpGreedyCohortMember> members,HipMtpGreedyCohortStats* stats=nullptr,
     MtpBatchWindowController* joint=nullptr,MtpBatchWindowController* policy_joint=nullptr);

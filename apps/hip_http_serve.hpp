@@ -6,6 +6,7 @@
 #include "http_session_completion.hpp"
 #include "qwen_effective_config.hpp"
 #include "hip_mtp_decode_bridge.hpp"
+#include "hip_mtp_cohort_backend.hpp"
 #include "rtx_state_import_routes.hpp"
 #include "strix/serve/api.hpp"
 #include "strix/serve/session_api.hpp"
@@ -16,6 +17,7 @@
 #include "qwen_rotary_capabilities.hpp"
 #include "qwen_moe_route_bf16.hpp"
 #include "strix/serve/bpe_tokenizer.hpp"
+#include "strix/serve/cohort_session.hpp"
 #include "strix/serve/engine.hpp"
 #include "strix/serve/job_sampling.hpp"
 #include "strix/serve/serial_session_owner.hpp"
@@ -418,6 +420,48 @@ inline void warm_up_batch_runner(MtpBatchRunner& runner, const Options& options)
         run(serve::plan_startup_cohort_warmup(serve::startup_cohort_warmup_enabled(), runner.slots(), options.context_tokens));
 }
 
+// --serve-route cohort: the batched slots served by the shared multi-request decoder (serve::CohortSession over
+// HipMtpCohortBackend). The decoder schedules, admits and accepts; the runner's slots run the engine work. Greedy
+// requests only (the backend reads no final logits); per-request constraints, copy_rows and window_rows belong to the
+// private route.
+inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
+    const std::shared_ptr<const serve::BpeTokenizer>& tokenizer, serve::GenerationQueue& queue, serve::ApiConfig config,
+    bool samples, std::atomic<bool>& failed, const std::function<void()>& before_listen,
+    const serve::ServiceFactory::ServeScoped* scoped) {
+    if (samples) throw std::invalid_argument("--serve-route cohort serves greedy requests (--http-sampling greedy)");
+    if (options.context_tokens > UINT32_MAX) throw std::invalid_argument("--serve-route cohort context exceeds uint32");
+    HipMtpCohortBackend backend(runner, static_cast<std::uint32_t>(options.context_tokens));
+    serve::CohortConfig cohort;
+    cohort.context_draft = false;                  // the lanes draft on the device (MTP), never the host n-gram drafter
+    cohort.max_draft = HipMtpCohortBackend::kOwnerRows - 1U;
+    cohort.max_draft_by_live = HipMtpCohortBackend::draft_rows_by_live();
+    cohort.prompt_slice = static_cast<std::uint32_t>(options.context_tokens);  // one tiled prompt run per request
+    cohort.prompt_share = 0;
+    cohort.forward_prompts = false;
+    serve::CohortSessionHooks hooks;
+    hooks.validate = [vocab = runner.vocabulary()](const serve::GenerationJob& job) {
+        if (job.constraint || job.copy_rows || job.window_rows)
+            throw std::invalid_argument("--serve-route cohort: constraints, copy_rows and window_rows are unavailable");
+        if (job.prompt.empty() || std::any_of(job.prompt.begin(), job.prompt.end(), [vocab](std::uint32_t id) { return id >= vocab; }))
+            throw std::invalid_argument("invalid prompt token IDs");
+    };
+    serve::CohortSession session(queue, backend, std::move(cohort), std::move(hooks));
+    config.engine_constraints = false;
+    config.engine_thinking_budget = false;
+    config.engine_routes = {};
+    session.configure_api(config);
+    const auto extra = config.capabilities_extra;
+    config.capabilities_extra = [extra](serve::Json& out) {
+        if (extra) extra(out);
+        out.set("scheduler", "cohort");
+    };
+    serve::ApiService api(config, tokenizer, queue, options.context_tokens, false);
+    QwenHttpService service(options, api, session.runtime(), false, runner.slots(), [&] { return failed.load(); });
+    std::fputs("http serve route: cohort (shared multi-request decoder)
+", stderr);
+    run_http_service(options, service, before_listen, scoped);
+}
+
 inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::string engine_description,
     std::optional<StartupPreflight> startup = {}, serve::Json assets = {},
     std::shared_ptr<const serve::BpeTokenizer> supplied_tokenizer = {}, std::function<void()> before_listen = {},
@@ -498,6 +542,10 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
             return serve::ServeCapacity{runner.slots(), q.running, std::nullopt, q.queued};
         };
         std::atomic<bool> failed{false};
+        if (options.serve_route == "cohort") {
+            serve_http_cohort(options, runner, tokenizer, queue, std::move(config), samples, failed, before_listen, scoped);
+            return;
+        }
         // Qwen native-control binding begin.
         serve::NativeBatchOwner::Native native;
         native.family = "Qwen";

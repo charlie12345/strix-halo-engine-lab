@@ -147,6 +147,20 @@ public:
     [[nodiscard]] static std::vector<HipMtpVerifiedTargetRows> verify_cohort(
         std::span<const HipMtpCohortVerifyRequest> requests,std::span<HipKnownPrefixWindow* const> primaries,
         std::span<const std::size_t> chunks);
+    // verify_cohort in two phases, for a caller whose scheduler decides the accepted rows (the shared multi-request
+    // decoder, apps/hip_mtp_cohort_backend.hpp). verify_cohort is exactly forward_cohort, the accepted prefix of each
+    // request by its rule, then commit_cohort. forward_cohort runs the chunks' windows (a chunk of one request with a
+    // null primary runs that request's own window, so a single request is admitted) and leaves every request's rows
+    // pending with its verifier busy; selected(pass, a) is request a's target selection per decided row.
+    // commit_cohort keeps rows [0, keep[a]) of request a and rewinds the rest exactly as verify_cohort commits its
+    // accepted prefix, then returns the rows in request order. The requests' spans must outlive the pass; a pass
+    // released before its commit fails its verifiers, as an exception inside verify_cohort does.
+    class CohortPass;
+    [[nodiscard]] static std::shared_ptr<CohortPass> forward_cohort(std::span<const HipMtpCohortVerifyRequest> requests,
+        std::span<HipKnownPrefixWindow* const> primaries,std::span<const std::size_t> chunks);
+    [[nodiscard]] static std::span<const std::uint32_t> selected(const CohortPass& pass,std::size_t request);
+    [[nodiscard]] static std::vector<HipMtpVerifiedTargetRows> commit_cohort(std::shared_ptr<CohortPass> pass,
+        std::span<const std::uint32_t> keep);
     // A new session over the same owners after the target state was reset: pending deferred rows
     // of the previous session are dropped. Adaptive policy state starts from its
     // configured prior, retaining the device owners. STRIX_MTP_REQUEST_RESET=0

@@ -1521,6 +1521,43 @@ public:
         }
         return index;
     }
+    // Cohort lane API (--serve-route cohort, apps/hip_mtp_cohort_backend.hpp): the shared multi-request decoder
+    // schedules and decides the accepted rows; each call runs one slot's engine work as this runner's own admission,
+    // prompt and finish do. lane_prompt: a fresh request state (prepare_slot), the whole tiled prompt and the prompt's
+    // end without emission (complete_prompt_state): the slot then holds the pending row (its predicted token is the
+    // request's first id) and the request's greedy runtime. lane_release: the slot's request ends (finish).
+    [[nodiscard]] Slot& lane(std::size_t index) { return *slots_.at(index); }
+    void lane_prompt(std::size_t index, std::span<const std::uint32_t> prompt) {
+        EngineCall call(engine_call_);
+        auto& s = *slots_.at(index);
+        if (s.retired) throw std::runtime_error("cohort lane " + std::to_string(index) + " is retired");
+        if (prompt.empty() || prompt.size() >= options_.context_tokens)
+            throw std::invalid_argument("cohort lane prompt must be shorter than the context");
+        for (const auto t : prompt) if (t >= model_.vocab_size) throw std::invalid_argument("cohort lane prompt token outside the vocabulary");
+        if (s.active) finish(s);
+        s.request = {};
+        s.request.prompt.assign(prompt.begin(), prompt.end());
+        MtpServeResult fresh_result;
+        fresh_result.service.nest_rows_limit = nest_rows_;
+        s.result = std::move(fresh_result);
+        try {
+            prepare_slot(s, static_cast<std::ptrdiff_t>(index));
+            if (s.waits_for) throw std::logic_error("cohort lane prompt waits for another slot's prompt");
+            while (!s.prefill->done()) s.prefill->step();
+            complete_prompt_state(s);
+        } catch (...) {
+            s.prefill.reset();s.prefilling = false;s.active = false;
+            s.greedy.reset();s.pending = {};
+            end_prefix_entries(s);
+            if (s.session->health == SerialSessionHealth::poisoned || (s.window && s.window->failed())) s.retired = true;
+            throw;
+        }
+    }
+    void lane_release(std::size_t index) {
+        EngineCall call(engine_call_);
+        auto& s = *slots_.at(index);
+        if (s.active) finish(s);
+    }
 private:
     [[nodiscard]] auto free_slot() const noexcept -> std::vector<std::unique_ptr<Slot>>::const_iterator {
         return std::find_if(slots_.begin(), slots_.end(), [](const auto& s) { return !s->active && !s->retired; });
@@ -2448,6 +2485,20 @@ private:
     }
     // The end of a request's prompt: its pending row, its greedy runtime and its first token.
     void complete_prompt(Slot& s) {
+        complete_prompt_state(s);
+        const std::array<std::uint32_t, 1> first{s.pending.predicted_token()};
+        s.draft_rows_begin=s.runtime->execution_stats().full_forward_rows;
+        s.pending.begin_step_logits_digest();
+        s.result.generated_tokens = 1;
+        if(prefix_batch_cert_execution_mode(options_) && !s.request.constraint && prompt_terminal_digest_enabled()) {
+            s.output_chain.append(s.pending.terminal_logits_digest());
+            if(diagnostic_failed(s)) return;
+        }
+        emitted(s, first);
+    }
+    // The prompt's end without its emission (complete_prompt and the cohort lane API): the pending row and the
+    // request's greedy runtime with its draft sources.
+    void complete_prompt_state(Slot& s) {
         const auto& m = options_.mtp;
         s.pending = s.prefill->finish(s.prompt_receipt);
         static const bool state_digest=strix::envcfg::flag("STRIX_PREFIX_CACHE_DIGEST", false);
@@ -2488,15 +2539,6 @@ private:
                 s.greedy->enable_frame_draft(s.request.prompt, frame);
             }
         }
-        const std::array<std::uint32_t, 1> first{s.pending.predicted_token()};
-        s.draft_rows_begin=s.runtime->execution_stats().full_forward_rows;
-        s.pending.begin_step_logits_digest();
-        s.result.generated_tokens = 1;
-        if(prefix_batch_cert_execution_mode(options_) && !s.request.constraint && prompt_terminal_digest_enabled()) {
-            s.output_chain.append(s.pending.terminal_logits_digest());
-            if(diagnostic_failed(s)) return;
-        }
-        emitted(s, first);
     }
     void apply(Slot& s, HipMtpGreedyCycleResult result, bool wide = false) {
         if (result.emitted_tokens.empty() && !result.selection_failure) throw std::runtime_error("batched MTP generation made no completed target progress");

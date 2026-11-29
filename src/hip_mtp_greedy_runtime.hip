@@ -1352,6 +1352,44 @@ std::vector<HipMtpGreedyCycleResult> hip_mtp_greedy_cohort_cycle(std::span<const
     return out;
 }
 namespace {
+// The draft phase of a cohort cycle (cohort_cycle and hip_mtp_greedy_cohort_draft): every member drafts up to
+// min(its candidates, cap - 1) and then the context rows of extend_cohort_drafts(cap). open[m]: member m's cycle is
+// open (false: its pending token is EOS). On an exception the caller fails the open cycles.
+std::vector<MtpSharedExecutionCycle> cohort_draft_phase(std::span<const HipMtpGreedyCohortMember> members,
+    std::uint32_t cap,std::vector<bool>& open,HipMtpGreedyCohortStats* stats) {
+    // Drafts: every session's chain in phases, step k of all sessions (each on its own stream) enqueued
+    // before any wait (STRIX_COHORT_DRAFT_INTERLEAVE=0: one session's chain after another). Each session's
+    // launches and waits are those of its own chain.
+    static const bool interleave=strix::envcfg::flag("STRIX_COHORT_DRAFT_INTERLEAVE", true);
+    const bool interleaved=interleave && !known_window_cohort_feature_off("draft");
+    ServeDraftScope serve_draft;
+    for(std::size_t m=0;m<members.size();++m) {
+        const auto& c=members[m];
+        require(c.runtime && c.initial && c.runtime->window_verifier(),"MTP cohort cycle requires window-verified greedy runtimes");
+        for(std::size_t o=0;o<m;++o)require(members[o].runtime!=c.runtime,"MTP cohort cycle requires distinct sessions");
+        if(interleaved) {
+            static_cast<void>(c.runtime->draft_begin(*c.initial,std::min(c.maximum_candidates,cap-1U),c.budget,c.eos,false));
+            if(c.runtime->drafting()) open[m]=true;
+        } else {
+            static_cast<void>(c.runtime->begin_cycle_draft(*c.initial,std::min(c.maximum_candidates,cap-1U),c.budget,c.eos,false));
+            if(c.runtime->drafting()) open[m]=true;
+        }
+    }
+    std::vector<MtpSharedExecutionCycle> drafts;
+    if(interleaved) {
+        drafts=cohort_drafts(members,open,stats);
+        if(cohort_cycle_pack(members.size()) && !draft_batch_enabled()) {
+            std::vector<bool> chains(members.size(),false);
+            for(std::size_t m=0;m<members.size();++m) chains[m]=open[m] && members[m].runtime->draft_chain_open();
+            pack_predictor_owners(members,chains);
+        }
+        for(std::size_t m=0;m<members.size();++m) if(open[m]) members[m].runtime->draft_end();
+    }
+    for(std::size_t m=0;m<members.size();++m) if(open[m])
+        static_cast<void>(members[m].runtime->extend_cohort_drafts(cap,cohort_context_gate()));
+    serve_draft.close();
+    return drafts;
+}
 std::vector<HipMtpGreedyCycleResult> cohort_cycle(std::span<const HipMtpGreedyCohortMember> members,
     HipMtpGreedyCohortStats* stats) {
     std::vector<HipMtpGreedyCycleResult> out(members.size());
@@ -1370,37 +1408,7 @@ std::vector<HipMtpGreedyCycleResult> cohort_cycle(std::span<const HipMtpGreedyCo
     const std::uint32_t budget_rows=cohort_budget_rows();
     const std::uint32_t cap=max_rows_override?max_rows_override:members.size()>=3U?2U:members.size()==2U?4U:8U;
     try {
-        // Drafts: every session's chain in phases, step k of all sessions (each on its own stream) enqueued
-        // before any wait (STRIX_COHORT_DRAFT_INTERLEAVE=0: one session's chain after another). Each session's
-        // launches and waits are those of its own chain.
-        static const bool interleave=strix::envcfg::flag("STRIX_COHORT_DRAFT_INTERLEAVE", true);
-        const bool interleaved=interleave && !known_window_cohort_feature_off("draft");
-        ServeDraftScope serve_draft;
-        for(std::size_t m=0;m<members.size();++m) {
-            const auto& c=members[m];
-            require(c.runtime && c.initial && c.runtime->window_verifier(),"MTP cohort cycle requires window-verified greedy runtimes");
-            for(std::size_t o=0;o<m;++o)require(members[o].runtime!=c.runtime,"MTP cohort cycle requires distinct sessions");
-            if(interleaved) {
-                static_cast<void>(c.runtime->draft_begin(*c.initial,std::min(c.maximum_candidates,cap-1U),c.budget,c.eos,false));
-                if(c.runtime->drafting()) open[m]=true;
-            } else {
-                static_cast<void>(c.runtime->begin_cycle_draft(*c.initial,std::min(c.maximum_candidates,cap-1U),c.budget,c.eos,false));
-                if(c.runtime->drafting()) open[m]=true;
-            }
-        }
-        std::vector<MtpSharedExecutionCycle> drafts;
-        if(interleaved) {
-            drafts=cohort_drafts(members,open,stats);
-            if(cohort_cycle_pack(members.size()) && !draft_batch_enabled()) {
-                std::vector<bool> chains(members.size(),false);
-                for(std::size_t m=0;m<members.size();++m) chains[m]=open[m] && members[m].runtime->draft_chain_open();
-                pack_predictor_owners(members,chains);
-            }
-            for(std::size_t m=0;m<members.size();++m) if(open[m]) members[m].runtime->draft_end();
-        }
-        for(std::size_t m=0;m<members.size();++m) if(open[m])
-            static_cast<void>(members[m].runtime->extend_cohort_drafts(cap,cohort_context_gate()));
-        serve_draft.close();
+        auto drafts=cohort_draft_phase(members,cap,open,stats);
         for(std::size_t m=0;m<members.size();++m) {
             const auto& c=members[m];
             if(!open[m]){out[m].final_target=*c.initial;out[m].eos=true;continue;}
@@ -1423,6 +1431,18 @@ std::vector<HipMtpGreedyCycleResult> cohort_cycle(std::span<const HipMtpGreedyCo
         throw;
     }
 }
+}
+std::vector<bool> hip_mtp_greedy_cohort_draft(std::span<const HipMtpGreedyCohortMember> members,std::uint32_t cap,
+    HipMtpGreedyCohortStats* stats) {
+    require(cap>=1U,"MTP cohort draft needs at least the pending row");
+    std::vector<bool> open(members.size(),false);
+    try {
+        static_cast<void>(cohort_draft_phase(members,cap,open,stats));
+    } catch(...) {
+        for(std::size_t m=0;m<members.size();++m) if(open[m]) members[m].runtime->fail_cycle();
+        throw;
+    }
+    return open;
 }
 double hip_mtp_take_serve_draft_ms() noexcept {
     const auto ms=serve_draft_ms();

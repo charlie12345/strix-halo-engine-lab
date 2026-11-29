@@ -67,6 +67,13 @@ inline constexpr std::string_view objective = "throughput";
 inline constexpr std::int64_t ranks = 2;
 } // namespace replica
 } // namespace forms
+namespace regimes {
+namespace concurrent {
+inline constexpr std::int64_t min_ready_requests = 2;
+inline constexpr std::string_view phase = "request";
+inline constexpr std::string_view prefer[] = {"replica"};
+} // namespace concurrent
+} // namespace regimes
 inline constexpr std::int64_t version = 1;
 } // namespace multi_device
 inline constexpr std::string_view name = "inkling2-mini";

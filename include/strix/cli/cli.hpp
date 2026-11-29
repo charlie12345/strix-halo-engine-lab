@@ -33,6 +33,7 @@ struct Request {
     std::string asset;
     // run/serve: whole-model devices available (--device-count N; --devices stays the device-file option of strix plan and of engines) and an explicit multi-device form (--placement).
     std::uint32_t device_count = 0;
+    std::uint32_t concurrency = 0;      // --concurrency N: requests expected in flight (0: one)
     std::string placement;
 };
 

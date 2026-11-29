@@ -164,6 +164,13 @@ fallback = "single"
 ranks = 2
 objective = "throughput"
 
+# Two or more requests ready at once (strix-serve --concurrency N, strix-router with N endpoints): each request runs on
+# one node with the single-node identity, so both nodes work instead of one. A single request keeps the default.
+[multi_device.regimes.concurrent]
+phase = "request"
+min_ready_requests = 2
+prefer = ["replica"]
+
 # Catalogue engines whose levers --all-on may turn on for this model (docs/optimizations.json "all_on" rows).
 [catalogue]
 engines = ["inkling2-mini"]

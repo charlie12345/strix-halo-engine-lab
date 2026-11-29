@@ -97,6 +97,13 @@ namespace legacy_env {
 inline constexpr std::string_view STRIX_G4_PAIR = "forms.layers";
 inline constexpr std::string_view STRIX_G4_PAIR_CUT = "forms.layers.cut";
 } // namespace legacy_env
+namespace regimes {
+namespace concurrent {
+inline constexpr std::int64_t min_ready_requests = 2;
+inline constexpr std::string_view phase = "request";
+inline constexpr std::string_view prefer[] = {"replica"};
+} // namespace concurrent
+} // namespace regimes
 inline constexpr std::int64_t version = 1;
 } // namespace multi_device
 inline constexpr std::string_view name = "nemotron-3.5-bolt-e4b";

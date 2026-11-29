@@ -18,7 +18,7 @@ constexpr std::string_view usage =
     "       strix models list [--json] | inspect MODEL [--json]\n"
     "       strix plan MODEL --context N [--devices FILE] --json\n"
     "       strix run|serve [--model] MODEL [--profile exact|fast|quality|turbo] [--loop off|N|auto] [--loop-exit off|on] [--backend hip|cuda]\n"
-    "             [--asset PATH] [--device-count N] [--placement single|replica|layers|tensor|speculation]\n"
+    "             [--asset PATH] [--device-count N] [--concurrency N] [--placement single|replica|layers|tensor|speculation]\n"
     "             [--native-profile] [--print-effective-config] [--dry-run] [-- ENGINE_ARGS]\n"
     "             (serve also takes --host H and --port P)\n"
     "       strix update | rollback\n";
@@ -70,6 +70,7 @@ bool value_token(std::string_view value) { return !value.empty() && value.front(
 profile::multi_device::Query placement_query(const Request& req) {
     profile::multi_device::Query query;
     if (req.device_count) query.devices = req.device_count;
+    if (req.concurrency) query.ready_requests = req.concurrency;
     if (!req.placement.empty()) query.placement = profile::multi_device::parse_form(req.placement);
     return query;
 }
@@ -221,6 +222,8 @@ Request parse(const std::vector<std::string>& args) {
             (void)number(r.port, "--port", 1, 65535);
         } else if (launch && arg == "--device-count" && !r.device_count)
             r.device_count = number(value(), "--device-count", 1, 64);
+        else if (launch && arg == "--concurrency" && !r.concurrency)
+            r.concurrency = number(value(), "--concurrency", 1, 4096);
         else if (launch && arg == "--placement" && r.placement.empty()) {
             r.placement = value();
             if (!profile::multi_device::parse_form(r.placement))
@@ -322,6 +325,7 @@ Command resolve(const Request& req, const std::vector<model_registry::Entry>& en
             if (req.profile) cmd.args.insert(cmd.args.end(), {"--profile", std::string(profile::tier_word(*req.profile))});
             if (req.native_profile) cmd.args.emplace_back("--native-profile");
             if (req.device_count) cmd.args.insert(cmd.args.end(), {"--device-count", std::to_string(req.device_count)});
+            if (req.concurrency) cmd.args.insert(cmd.args.end(), {"--concurrency", std::to_string(req.concurrency)});
             if (!req.placement.empty()) cmd.args.insert(cmd.args.end(), {"--placement", req.placement});
             if (req.print_effective_config) cmd.args.emplace_back("--print-effective-config");
             cmd.args.emplace_back("--");

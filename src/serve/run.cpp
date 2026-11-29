@@ -49,7 +49,8 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
             {"model", "--model", Kind::value}, {"registry_root", "--registry-root", Kind::path}, {"registry", "--registry", Kind::path},
             {"description", "--description", Kind::value}, {"bind", "--bind", Kind::value}, {"port", "--port", Kind::value},
             {"profile", "--profile", Kind::value}, {"backend", "--backend", Kind::value}, {"asset", "--asset", Kind::path},
-            {"device_count", "--device-count", Kind::value}, {"placement", "--placement", Kind::value},
+            {"device_count", "--device-count", Kind::value}, {"concurrency", "--concurrency", Kind::value},
+            {"placement", "--placement", Kind::value},
             {"all_on", "--all-on", Kind::flag}, {"all_on_band", "--all-on-band", Kind::value},
             {"loop", "--loop", Kind::value}, {"loop_exit", "--loop-exit", Kind::value}};
         auto file = config_file::expand(argc, argv, shell_options);
@@ -73,7 +74,7 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
             if (arg == "--help" || arg == "-h") {
                 out << "strix-serve --model FAMILY|ID|NAME [--profile exact|fast|quality|turbo] [--loop off|N|auto] [--loop-exit off|on] [--asset PATH]\n"
                     "  --backend hip|cuda --native-profile --print-effective-config [-- ENGINE_ARGS]\n"
-                    "  --device-count N --placement single|replica|layers|tensor|speculation\n"
+                    "  --device-count N --concurrency N --placement single|replica|layers|tensor|speculation\n"
                     "  --registry-root DIR --registry PATH --description PATH\n"
                     "  --list-models --inspect --family-inspect --bind ADDRESS --port N\n"
                     "Use -- before family arguments that overlap shell options.\n"
@@ -122,6 +123,13 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
                 if (parsed.ec != std::errc{} || parsed.ptr != number.data() + number.size() || devices < 1 || devices > 64)
                     throw std::invalid_argument("--device-count requires an integer in 1..64");
                 request.placement.devices = devices;
+            } else if (arg == "--concurrency") {  // requests expected in flight (default 1): the model's regimes may pick replicas
+                const auto number = value(i);
+                std::uint64_t ready = 0;
+                const auto parsed = std::from_chars(number.data(), number.data() + number.size(), ready);
+                if (parsed.ec != std::errc{} || parsed.ptr != number.data() + number.size() || ready < 1 || ready > 4096)
+                    throw std::invalid_argument("--concurrency requires an integer in 1..4096");
+                request.placement.ready_requests = ready;
             } else if (arg == "--placement") {
                 const auto form = value(i);
                 request.placement.placement = profile::multi_device::parse_form(form);

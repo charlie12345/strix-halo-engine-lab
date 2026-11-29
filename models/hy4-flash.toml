@@ -41,7 +41,7 @@ block_flush_ms = 8.0
 
 [multi_device]
 version = 1
-order = ["measured_decode", "pair_prefill", "pair_decode_fast", "pair_decode"]
+order = ["concurrent", "measured_decode", "pair_prefill", "pair_decode_fast", "pair_decode"]
 
 [multi_device.forms.layers]
 ranks = 2
@@ -56,10 +56,17 @@ expert_shares = [0.5, 0.5]
 draft_placement = "split"
 
 # The whole model also fits one node (the served one-node launch, speculation on): two such nodes serve independent
-# requests as replicas behind strix-router (--placement replica). No regime selects it, so a pair launch is unchanged.
+# requests as replicas behind strix-router. One ready request keeps the pair forms below (the regime is first because
+# the pair regimes carry no concurrency bound); two or more (strix-serve --concurrency N, the router's endpoints) give
+# each request one whole node.
 [multi_device.forms.replica]
 ranks = 2
 objective = "throughput"
+
+[multi_device.regimes.concurrent]
+phase = "request"
+min_ready_requests = 2
+prefer = ["replica"]
 
 [multi_device.regimes.measured_decode]
 phase = "decode"

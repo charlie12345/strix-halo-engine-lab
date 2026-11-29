@@ -90,6 +90,13 @@ inline constexpr std::string_view STRIX_QWEN_PF_PIPE = "forms.layers";
 inline constexpr std::string_view STRIX_QWEN_PF_PIPE_CHUNK = "forms.layers.window_rows";
 inline constexpr std::string_view STRIX_QWEN_PF_PIPE_CUT = "forms.layers.cut";
 } // namespace legacy_env
+namespace regimes {
+namespace concurrent {
+inline constexpr std::int64_t min_ready_requests = 2;
+inline constexpr std::string_view phase = "request";
+inline constexpr std::string_view prefer[] = {"replica"};
+} // namespace concurrent
+} // namespace regimes
 inline constexpr std::int64_t version = 1;
 } // namespace multi_device
 inline constexpr std::string_view name = "qwen3.8-flash-next";

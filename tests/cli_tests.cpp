@@ -360,6 +360,11 @@ void model_presets(const fs::path& data, const ExecutableExists& exists) {
         refuses([&] { (void)resolve(placed, entries, matrix, probes, "bin", exists, &dense); }, "replica is not declared");
         refuses([] { (void)parse({"run", "qwen3.8-27b", "--placement", "mirror"}); }, "--placement requires");
         refuses([] { (void)parse({"run", "qwen3.8-27b", "--device-count", "0"}); }, "--device-count");
+        // --concurrency is the resolver's ready-request count (G21): parsed and bounded like --device-count.
+        auto concurrent = parse({"run", "--model", "qwen3.8-27b", "--backend", "cuda", "--asset", "model.gguf",
+                                 "--device-count", "2", "--concurrency", "4", "--", "--n-gen", "32"});
+        require(concurrent.concurrency == 4 && concurrent.device_count == 2, "run parses --concurrency");
+        refuses([] { (void)parse({"run", "qwen3.8-27b", "--concurrency", "0"}); }, "--concurrency");
         // Inspection vs execution: with a model whose two-device default is replica, --dry-run reports the command,
         // while a real launch is refused before anything executes (one engine process cannot run replicas).
         std::stringstream text;

@@ -17,6 +17,7 @@
 #include "strix/env_flags.hpp"
 #include "strix/profile/decline.hpp"
 #include "strix/serve/inkling2_chat.hpp"
+#include "strix/serve/scl_quality_lever.hpp"
 #include "strix/session/cli_output.hpp"
 #include "strix/session/embed_splice.hpp"
 #include "strix/spec/drafter_source.hpp"
@@ -182,6 +183,16 @@ public:
     }
 
     spec::VerifyTarget* verify_target() override { return &target_; }
+
+    // A new request in the same load (the Q-gate runner): slot 0 and the step graph start fresh (the decoder's
+    // rewind), and the drafters' context restarts with the new sequence's taps.
+    bool rewind() override {
+        decoder_.rewind();
+        if (drafter_) drafter_->restart_sequence();
+        if (dflash_) dflash_->restart_sequence();
+        prompt_ids_.clear();
+        return true;
+    }
 
     // SCL contrast tap: the draft tap plane's row (recorded when the load asked for SCL) early-exited through the head.
     bool scl_tap_scores(std::uint32_t layer, std::span<float> scores) override {
@@ -467,6 +478,8 @@ int main(int argc, char** argv) {
         // SCL (off unless --scl / STRIX_SCL): models/inkling2-mini.toml [quality.adaptive], the server's same defaults.
         family.scl_defaults = mini_scl_defaults();
         family.scl_bound = true;
+        // The Q-gate runner's lever (--qgate): the shared SCL lever over the same model row.
+        serve::bind_scl_quality_lever(family);
         family.prefill_tail_divisor =
             mini_prefill_schedule_from_env(strix::inkling2::cli::kMiniHipSchedule, strix::profile::Name::standard).tail_divisor;
 #if defined(STRIX_INKLING2_MEDIA)

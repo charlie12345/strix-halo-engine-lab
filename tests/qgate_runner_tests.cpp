@@ -89,7 +89,7 @@ SerialGenerationFamily family(bool bind_lever = true) {
                                  check(load.positions == 3U + 20U, "positions = the longest request");
                                  return std::make_unique<FakeDecoder>();
                              }};
-    if (bind_lever) f.quality_lever = [](SerialGenerationDecoder&) { return std::make_unique<FakeLever>(); };
+    if (bind_lever) f.quality_lever = [](SerialGenerationDecoder&, const SerialGenerationLoad&) { return std::make_unique<FakeLever>(); };
     return f;
 }
 

@@ -176,6 +176,36 @@ int main() {
         scl::Decoder d2(on(1.0f, 0.25f, 5), kVocab, 64, 7, make_hooks(e2, &t2, false, true));
         check(d2.step(4, 0) == 5 && d2.stats().declined == 1, "no tap: declined, plain pick");
     }
+    // Q-gate modes over choose (strix/serve/scl_quality_lever.hpp): forced acts on a sure row, never keeps, structural
+    // runs the level's work (windows discarded, contrast alpha 0) and emits the plain pick without acting.
+    {
+        using Mode = scl::Decoder::Mode;
+        std::array<float, kVocab> row{};
+        ToyEngine e;
+        Target t(e);
+        scl::Decoder d(on(1.0f, 0.25f, 5), kVocab, 64, 7, make_hooks(e, &t, true, true));
+        const auto plain4 = e.decode(4, row);  // 4 -> margin 0.5: contrast
+        auto c = d.choose(row, plain4, 1, Mode::natural);
+        check(c.acted && c.token == 6, "natural: contrast acts");
+        c = d.choose(row, plain4, 1, Mode::never);
+        check(!c.acted && c.token == plain4, "never: plain pick");
+        c = d.choose(row, plain4, 1, Mode::structural);
+        check(!c.acted && c.token == plain4 && d.stats().contrast == 2, "structural contrast: work, no effect");
+        const auto plain0 = e.decode(0, row);  // 0 -> sure: keep
+        c = d.choose(row, plain0, 2, Mode::natural);
+        check(!c.acted && c.token == plain0, "natural keeps a sure row");
+        c = d.choose(row, plain0, 2, Mode::forced);
+        check(c.acted, "forced acts on a sure row");
+        const auto before = e.committed;
+        const auto plain1 = e.decode(1, row);  // 1 -> margin 0.1: lookahead
+        const int windows = e.windows;
+        c = d.choose(row, plain1, 3, Mode::structural);
+        check(!c.acted && c.token == plain1 && e.windows == windows + 1 && e.discards == windows + 1 && e.staged.empty(),
+              "structural lookahead: one branch verified and discarded, plain pick");
+        c = d.choose(row, plain1, 3, Mode::natural);
+        check(c.acted && c.token == 3 && e.staged.empty(), "natural lookahead acts");
+        check(e.committed.size() == before.size() + 1U, "choose never commits");
+    }
     // Scored rows: log-probabilities normalise; discard needs a staged scored window.
     {
         ToyEngine e;

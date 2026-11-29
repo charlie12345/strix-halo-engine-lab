@@ -87,17 +87,40 @@ public:
     // `input` is placed at stream position `position` (not yet in the target). Returns the emitted token.
     std::uint32_t step(std::uint32_t input, std::uint64_t position) {
         const auto plain = hooks_.decode(input, std::span<float>(scores_));
+        return choose(scores_, plain, position + 1U, Mode::natural).token;
+    }
+
+    // How a level is chosen for one row (the Q-gate arms, strix/serve/scl_quality_lever.hpp):
+    //   natural    - the margin rule (decide); the SCL decode itself.
+    //   forced     - a level runs whatever the margin (the margin's level, else contrast, else lookahead).
+    //   never      - no level runs (the plain pick).
+    //   structural - the margin's level runs with no effect (contrast alpha 0, one lookahead branch: the plain pick).
+    enum class Mode : std::uint8_t { natural, forced, never, structural };
+    struct Choice {
+        std::uint32_t token = 0;
+        bool acted = false;  // a level ran and its result was emitted (structural: always false)
+    };
+
+    // One row's choice over `scores` (the row the plain step returned with its pick `plain`); the candidate token
+    // sits at stream position `candidate_position`. The committed state is unchanged (lookahead windows discarded).
+    Choice choose(std::span<const float> scores, std::uint32_t plain, std::uint64_t candidate_position, Mode mode) {
+        if (scores.size() != vocab_) throw std::invalid_argument("scl decoder: scores row width");
         ++stats_.tokens;
-        const auto t = top2(scores_);
-        auto level = decide(t, p_);
-        if (level == Level::keep) return plain;
+        if (mode == Mode::never) return {plain, false};
+        auto level = decide(top2(scores), p_);
+        if (mode == Mode::forced && level == Level::keep)
+            level = p_.tap_layer != 0U && hooks_.tap_scores ? Level::contrast : Level::lookahead;
+        if (level == Level::keep) return {plain, false};
         if (level == Level::lookahead && !lookahead_ready_) {
             ++stats_.declined;
             level = p_.tap_layer != 0U ? Level::contrast : Level::keep;
-            if (level == Level::keep) return plain;
+            if (level == Level::keep) return {plain, false};
         }
-        if (level == Level::contrast) return contrast(plain);
-        return lookahead(plain, position + 1U);
+        const bool structural = mode == Mode::structural;
+        const auto made = level == Level::contrast ? contrast(scores, plain, structural)
+                                                   : lookahead(scores, plain, candidate_position, structural);
+        if (!made.acted || structural) return {plain, false};
+        return made;
     }
 
 private:
@@ -106,23 +129,27 @@ private:
         return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
     }
 
-    std::uint32_t contrast(std::uint32_t plain) {
+    Choice contrast(std::span<const float> scores, std::uint32_t plain, bool structural) {
         const auto start = Clock::now();
         tap_.resize(vocab_);
         if (!hooks_.tap_scores || !hooks_.tap_scores(std::span<float>(tap_))) {
             ++stats_.declined;
-            return plain;
+            return {plain, false};
         }
         ++stats_.contrast;
-        const auto pick = contrast_pick(scores_, tap_, p_);
+        Params p = p_;
+        if (structural) p.alpha = 0.0f;
+        const auto pick = contrast_pick(scores, tap_, p);
         if (pick != plain) ++stats_.contrast_changed;
         stats_.contrast_ms += ms_since(start);
-        return pick;
+        return {pick, true};
     }
 
-    std::uint32_t lookahead(std::uint32_t plain, std::uint64_t next_position) {
+    Choice lookahead(std::span<const float> scores, std::uint32_t plain, std::uint64_t next_position, bool structural) {
+        // Structural: one branch (the plain pick), drafted, verified and discarded as a real branch is.
+        const std::uint32_t want = structural ? 1U : p_.branches;
         const auto start = Clock::now();
-        auto candidates = top_k(scores_, p_.branches);
+        auto candidates = top_k(scores, want);
         // The device pick heads the candidates (it equals the host argmax up to ties).
         if (auto it = std::find(candidates.begin(), candidates.end(), plain); it != candidates.end()) {
             std::rotate(candidates.begin(), it, it + 1);
@@ -131,22 +158,22 @@ private:
             candidates.pop_back();
         }
         const auto branches = static_cast<std::uint32_t>(candidates.size());
-        if (branches != p_.branches) {  // a vocabulary narrower than the branches
+        if (branches != want) {  // a vocabulary narrower than the branches
             ++stats_.declined;
-            return plain;
+            return {plain, false};
         }
         const std::uint32_t tail = p_.depth - 1U;
         // Window rows fit the context after the candidate's own position.
         const auto room = next_position + 1U < capacity_ ? capacity_ - next_position - 1U : 0U;
         const auto k = static_cast<std::uint32_t>(std::min<std::uint64_t>(tail, room));
-        const double lse = log_sum_exp(scores_);
+        const double lse = log_sum_exp(scores);
         std::vector<double> root(p_.branches, -std::numeric_limits<double>::infinity());
         std::vector<double> rows(static_cast<std::size_t>(p_.branches) * tail, -std::numeric_limits<double>::infinity());
         std::vector<std::uint32_t> drafts, window, greedy;
         bool scored = false;
         for (std::uint32_t b = 0; b < branches; ++b) {
             const auto c = candidates[b];
-            root[b] = static_cast<double>(scores_[c]) - lse;
+            root[b] = static_cast<double>(scores[c]) - lse;
             drafts.clear();
             if (k != 0U && c != eos_) hooks_.draft(c, next_position, k, drafts);
             if (drafts.size() > k) drafts.resize(k);
@@ -166,13 +193,17 @@ private:
         if (!scored) {
             ++stats_.declined;
             stats_.lookahead_ms += ms_since(start);
-            return plain;
+            return {plain, false};
         }
         ++stats_.lookahead;
+        if (structural) {
+            stats_.lookahead_ms += ms_since(start);
+            return {plain, true};
+        }
         const auto pick = candidates[choose_branch(root, rows, p_).branch];
         if (pick != plain) ++stats_.lookahead_changed;
         stats_.lookahead_ms += ms_since(start);
-        return pick;
+        return {pick, true};
     }
 
     Params p_;

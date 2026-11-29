@@ -108,6 +108,8 @@ struct SerialGenerationLoad {
     // SCL drives the decode (options.scl on, the family binds it, greedy): the decoder loads its drafter for the
     // lookahead branches, records its tap row and admits verify_rows scored window rows. False: nothing changes.
     bool scl = false;
+    // The SCL parameters of a Q-gate load (scl on): the quality lever's arms (strix/serve/scl_quality_lever.hpp).
+    quality::scl::Params scl_params{};
 };
 
 // Image input of --messages: owns the family's media adapter (e.g. vision::ApiMediaBridge over its VisionAdapter,
@@ -176,7 +178,7 @@ struct SerialGenerationFamily {
     quality::scl::Params scl_defaults{};
     bool scl_bound = false;
     // Optional quality lever of the Q-gate runner (qgate_runner.hpp), built per loaded decoder. Unbound: --qgate refuses.
-    std::function<std::unique_ptr<QualityLever>(SerialGenerationDecoder&)> quality_lever = {};
+    std::function<std::unique_ptr<QualityLever>(SerialGenerationDecoder&, const SerialGenerationLoad&)> quality_lever = {};
 };
 
 // Tail rows for a prompt of prompt_size rows in chunks of `chunk` (already clamped to the prompt): the remainder after

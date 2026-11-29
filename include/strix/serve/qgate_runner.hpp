@@ -42,6 +42,7 @@ struct QualityStep {
     QualityArm arm{};
     std::string_view case_id;
     std::uint64_t index = 0;      // emitted row of this request (0 = the prefill row)
+    std::uint64_t position = 0;   // stream position of the emitted token (prompt tokens + index)
     std::optional<bool> forced;   // Null-Rand: the seeded selection (the lever must act exactly there); else nullopt
 };
 

@@ -989,6 +989,11 @@ public:
         mini_gpu::synchronize(stream_.get());
     }
 
+    // An empty context for a new request in the same load, with a fresh load's bits: the load's own reset (slot 0's
+    // committed and staged rows, histories cleared, a new tap sequence; the step graph recaptured on next use).
+    // Positions, chunk capacity, levers and the tap scale cache are unchanged.
+    void rewind() { reset_gate_session(); }
+
     void set_request_compact_weights(bool enabled) noexcept { backend_.set_request_compact_weights(enabled); }
     void set_gate_route_tap(moe::RouteTap* tap) { backend_.set_gate_route_tap(tap); }
     void set_calibration_moments(weight::calib::MomentSet* moments) { backend_.set_calibration_moments(moments); }

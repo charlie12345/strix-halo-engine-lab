@@ -2,6 +2,7 @@
 
 #include "strix/spec/chain_arm.hpp"
 #include "strix/quality/scl.hpp"
+#include "strix/serve/qgate_runner.hpp"
 #include "strix/token_sampling.hpp"
 
 #include <functional>
@@ -84,6 +85,9 @@ public:
         (void)scores;
         return false;
     }
+    // Optional: return to an empty context for a new request in the same load (positions and chunk capacity
+    // unchanged), with the bits of a fresh load. false (default): unsupported; the Q-gate runner then reloads.
+    virtual bool rewind() { return false; }
 };
 
 struct SerialGenerationLoad {
@@ -171,6 +175,8 @@ struct SerialGenerationFamily {
     // this engine binds the SCL epilogue. An unbound engine reports the request as declined and decodes as with off.
     quality::scl::Params scl_defaults{};
     bool scl_bound = false;
+    // Optional quality lever of the Q-gate runner (qgate_runner.hpp), built per loaded decoder. Unbound: --qgate refuses.
+    std::function<std::unique_ptr<QualityLever>(SerialGenerationDecoder&)> quality_lever = {};
 };
 
 // Tail rows for a prompt of prompt_size rows in chunks of `chunk` (already clamped to the prompt): the remainder after
@@ -198,7 +204,12 @@ struct SerialGenerationOptions {
     TokenSamplerOptions sampler_options;
     CliSpeculation speculation = CliSpeculation::off;
     quality::scl::Params scl{};  // resolved --scl / STRIX_SCL (off by default)
+    QgateOptions qgate{};        // resolved --qgate* / STRIX_QGATE* (off unless a prompts file is named)
 };
+
+// The Q-gate multi-prompt mode of run_serial_generation (qgate_runner.hpp); out receives the receipt line.
+void run_qgate(const std::string& checkpoint, const SerialGenerationOptions&, const SerialGenerationFamily&,
+               std::ostream& out);
 
 using SerialCliOption = std::function<bool(std::string_view, const std::function<const char*()>&)>;
 

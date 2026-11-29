@@ -2017,6 +2017,8 @@ add_library(strix_serve STATIC
     src/serve/inkling2_chat.cpp
     src/serve/ernie_chat.cpp
     src/serve/serial_generation_cli.cpp
+    src/serve/qgate_runner.cpp
+    src/core/sha256.cpp
     src/serve/file_key.cpp
     src/serve/http_server.cpp
     src/serve/engine.cpp
@@ -3908,6 +3910,11 @@ if(BUILD_TESTING)
     target_include_directories(strix-serial-generation-cli-tests BEFORE PRIVATE tests/stubs/cuda_status)
     strix_target_warnings(strix-serial-generation-cli-tests)
     add_test(NAME strix-serial-generation-cli-tests COMMAND strix-serial-generation-cli-tests)
+
+    add_executable(strix-qgate-runner-tests tests/qgate_runner_tests.cpp)
+    target_link_libraries(strix-qgate-runner-tests PRIVATE strix_serve)
+    strix_target_warnings(strix-qgate-runner-tests)
+    add_test(NAME strix-qgate-runner-tests COMMAND strix-qgate-runner-tests)
 
     add_executable(strix-serial-request-tests tests/serial_request_tests.cpp)
     target_link_libraries(strix-serial-request-tests PRIVATE strix_core)

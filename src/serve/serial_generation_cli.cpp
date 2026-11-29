@@ -417,6 +417,7 @@ SerialGenerationOptions parse_serial_generation_cli(int argc, char** argv, const
     if (family.supports_speculation) options.speculation = family.default_speculation;
     std::optional<float> temperature;
     std::string_view scl_text;
+    QgateCli qgate;
     for (int i = 2; i < argc; ++i) {
         const std::string_view argument(argv[i]);
         const auto value = [&]() {
@@ -429,6 +430,12 @@ SerialGenerationOptions parse_serial_generation_cli(int argc, char** argv, const
         }
         else if (argument == "--logits") options.logits = value();
         else if (argument == "--scl") scl_text = value();
+        else if (argument == "--qgate") qgate.prompts = value();
+        else if (argument == "--qgate-out") qgate.out_dir = value();
+        else if (argument == "--qgate-seed") qgate.seed = value();
+        else if (argument == "--qgate-setup") qgate.setup_sha256 = value();
+        else if (argument == "--qgate-warmup") qgate.warmup = value();
+        else if (argument == "--qgate-think-end") qgate.think_end = value();
         else if (family.supports_speculation && argument == "--speculation") {
             options.speculation_requested = true;
             const std::string_view mode(value());
@@ -482,12 +489,20 @@ SerialGenerationOptions parse_serial_generation_cli(int argc, char** argv, const
         throw std::invalid_argument("--speculation " + std::string(speculation_name(options.speculation)) +
                                     " requires greedy decoding");
     options.scl = quality::scl::resolve(scl_text, family.scl_defaults);
+    options.qgate = resolve_qgate_options(qgate);
+    if (options.qgate.on() && (inputs != 0U || options.logits || options.sampling_requested || options.generate_requested))
+        throw std::invalid_argument("--qgate reads its prompts from the file (no prompt, --generate, --logits or sampling)");
     return options;
 }
 
 void run_serial_generation(const std::string& checkpoint, SerialGenerationOptions options,
                            const SerialGenerationFamily& family, std::ostream& out,
                            const std::function<void()>& on_loaded) {
+    if (options.qgate.on()) {
+        run_qgate(checkpoint, options, family, out);
+        if (on_loaded) on_loaded();
+        return;
+    }
     std::optional<LogitsOutput> output;  // opened first: every input below is checked against the opened file
     // SCL is an optional quality lever (docs/optimizations/scl.md): off prints nothing and changes nothing.
     if (options.scl.on && !family.scl_bound)
@@ -805,7 +820,9 @@ int run_serial_generation_cli(int argc, char** argv, const SerialGenerationFamil
         if (family.default_prefill_chunk) error << " [--prefill-chunk N]";
         if (family.supports_packed_decode) error << " [--packed-decode]";
         if (family.supports_speculation) error << " [--speculation " << speculation_modes << "]";
-        error << " [--generate N] [--logits FILE] [--temperature T] [--top-k K] [--top-p P] [--min-p P] [--seed N]\n";
+        error << " [--generate N] [--logits FILE] [--temperature T] [--top-k K] [--top-p P] [--min-p P] [--seed N]"
+                 " [--qgate PROMPTS.jsonl --qgate-out DIR --qgate-setup SHA256 [--qgate-seed N] [--qgate-warmup N]"
+                 " [--qgate-think-end ID]]\n";
         return 2;
     }
     try {

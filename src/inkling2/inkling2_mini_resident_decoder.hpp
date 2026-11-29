@@ -378,8 +378,7 @@ public:
         mixed_rows_ += total;
         mixed_lanes_ += lanes.size();
         if (mixed_calls_ == 1U || mixed_calls_ % 64U == 0U)
-            std::fprintf(stderr, "Inkling mixed pass calls=%llu lanes=%llu rows=%llu passes=%llu
-",
+            std::fprintf(stderr, "Inkling mixed pass calls=%llu lanes=%llu rows=%llu passes=%llu\n",
                          static_cast<unsigned long long>(mixed_calls_), static_cast<unsigned long long>(mixed_lanes_),
                          static_cast<unsigned long long>(mixed_rows_), static_cast<unsigned long long>(mixed_passes_));
         std::size_t lane = 0, row = 0;

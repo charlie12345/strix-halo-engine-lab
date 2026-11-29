@@ -1735,5 +1735,164 @@
       "receipt": "docs/performance.md#current-snapshot"
     }
   },
-  "acceptances": []
+  "acceptances": [
+    {
+      "row": "qwen3.8-27b/one/fast/cli/decode-b1",
+      "reason": "The 35.2 row was a --gen 64 run; the record binary ca2de6ae8 re-measured at 128 generated tokens (the ledger workload) gives 34.16.",
+      "previous": {
+        "value": 35.2,
+        "workload": {
+          "prompt_tokens": 2048,
+          "generated_tokens": 128,
+          "requests": 1,
+          "timing": "decode",
+          "notes": "MTP default after 2K."
+        },
+        "commit": "ca2de6ae8",
+        "date": "2026-11-25",
+        "receipt": "README.md#results"
+      },
+      "replacement": {
+        "value": 34.16,
+        "workload": {
+          "prompt_tokens": 2048,
+          "generated_tokens": 128,
+          "requests": 1,
+          "timing": "decode",
+          "notes": "MTP default after 2K, 128 generated tokens (record binary ca2de6ae8 re-measured at --gen 128; the earlier 35.2 was a --gen 64 run)."
+        },
+        "commit": "ca2de6ae8",
+        "date": "2026-11-29",
+        "receipt": "README.md#results"
+      }
+    },
+    {
+      "row": "qwen3.8-27b/one/fast/cli/prefill-2k",
+      "reason": "The previous row came from the provisional window + A4W4 layers 48-63 arm, which failed gate v2; the qualified gate-v2 512-row window alone is the FAST/TURBO record.",
+      "previous": {
+        "value": 728.83,
+        "workload": {
+          "prompt_tokens": 2048,
+          "generated_tokens": 1,
+          "requests": 1,
+          "timing": "prefill",
+          "notes": "Qualified 512-row window: 2K/8K fastest profile arm, 32K explicit window."
+        },
+        "commit": "3d9c562e",
+        "date": "2026-11-26",
+        "receipt": "docs/models/qwen3.8-27b/README.md#fast-prefill-window-hip-decode-and-speculative-apps",
+        "receipt_revision": true
+      },
+      "replacement": {
+        "value": 685.0,
+        "workload": {
+          "prompt_tokens": 2048,
+          "generated_tokens": 1,
+          "requests": 1,
+          "timing": "prefill",
+          "notes": "Gate-v2-qualified 512-row window alone (2.99 s / 12.93 s). The earlier 728.83 / 677.02 came from the provisional window + A4W4 48-63 arm that failed gate v2."
+        },
+        "commit": "3d9c562e",
+        "date": "2026-11-26",
+        "receipt": "docs/models/qwen3.8-27b/README.md#fast-prefill-window-hip-decode-and-speculative-apps",
+        "receipt_revision": true
+      }
+    },
+    {
+      "row": "qwen3.8-27b/one/fast/cli/prefill-8k",
+      "reason": "The previous row came from the provisional window + A4W4 layers 48-63 arm, which failed gate v2; the qualified gate-v2 512-row window alone is the FAST/TURBO record.",
+      "previous": {
+        "value": 677.02,
+        "workload": {
+          "prompt_tokens": 8192,
+          "generated_tokens": 1,
+          "requests": 1,
+          "timing": "prefill",
+          "notes": "Qualified 512-row window: 2K/8K fastest profile arm, 32K explicit window."
+        },
+        "commit": "3d9c562e",
+        "date": "2026-11-26",
+        "receipt": "docs/models/qwen3.8-27b/README.md#fast-prefill-window-hip-decode-and-speculative-apps",
+        "receipt_revision": true
+      },
+      "replacement": {
+        "value": 634.0,
+        "workload": {
+          "prompt_tokens": 8192,
+          "generated_tokens": 1,
+          "requests": 1,
+          "timing": "prefill",
+          "notes": "Gate-v2-qualified 512-row window alone (2.99 s / 12.93 s). The earlier 728.83 / 677.02 came from the provisional window + A4W4 48-63 arm that failed gate v2."
+        },
+        "commit": "3d9c562e",
+        "date": "2026-11-26",
+        "receipt": "docs/models/qwen3.8-27b/README.md#fast-prefill-window-hip-decode-and-speculative-apps",
+        "receipt_revision": true
+      }
+    },
+    {
+      "row": "qwen3.8-27b/one/turbo/cli/prefill-2k",
+      "reason": "The previous row came from the provisional window + A4W4 layers 48-63 arm, which failed gate v2; the qualified gate-v2 512-row window alone is the FAST/TURBO record.",
+      "previous": {
+        "value": 728.83,
+        "workload": {
+          "prompt_tokens": 2048,
+          "generated_tokens": 1,
+          "requests": 1,
+          "timing": "prefill",
+          "notes": "TURBO inherits the same default windows in these admitted bands."
+        },
+        "commit": "3d9c562e",
+        "date": "2026-11-26",
+        "receipt": "docs/models/qwen3.8-27b/README.md#fast-prefill-window-hip-decode-and-speculative-apps",
+        "receipt_revision": true
+      },
+      "replacement": {
+        "value": 685.0,
+        "workload": {
+          "prompt_tokens": 2048,
+          "generated_tokens": 1,
+          "requests": 1,
+          "timing": "prefill",
+          "notes": "TURBO inherits the same gate-v2-qualified 512-row window in these bands."
+        },
+        "commit": "3d9c562e",
+        "date": "2026-11-26",
+        "receipt": "docs/models/qwen3.8-27b/README.md#fast-prefill-window-hip-decode-and-speculative-apps",
+        "receipt_revision": true
+      }
+    },
+    {
+      "row": "qwen3.8-27b/one/turbo/cli/prefill-8k",
+      "reason": "The previous row came from the provisional window + A4W4 layers 48-63 arm, which failed gate v2; the qualified gate-v2 512-row window alone is the FAST/TURBO record.",
+      "previous": {
+        "value": 677.02,
+        "workload": {
+          "prompt_tokens": 8192,
+          "generated_tokens": 1,
+          "requests": 1,
+          "timing": "prefill",
+          "notes": "TURBO inherits the same default windows in these admitted bands."
+        },
+        "commit": "3d9c562e",
+        "date": "2026-11-26",
+        "receipt": "docs/models/qwen3.8-27b/README.md#fast-prefill-window-hip-decode-and-speculative-apps",
+        "receipt_revision": true
+      },
+      "replacement": {
+        "value": 634.0,
+        "workload": {
+          "prompt_tokens": 8192,
+          "generated_tokens": 1,
+          "requests": 1,
+          "timing": "prefill",
+          "notes": "TURBO inherits the same gate-v2-qualified 512-row window in these bands."
+        },
+        "commit": "3d9c562e",
+        "date": "2026-11-26",
+        "receipt": "docs/models/qwen3.8-27b/README.md#fast-prefill-window-hip-decode-and-speculative-apps",
+        "receipt_revision": true
+      }
+    }
+  ]
 }

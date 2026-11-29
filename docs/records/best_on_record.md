@@ -136,3 +136,11 @@ Generated from [the ledger](best_on_record.json). See the [integration guide](RE
 | qwen3.8/pair/exact/cli/prefill-8k | 2233 | 8192 | — | 1 | prefill | e5886cb79 | 2026-11-14 | [Evidence](../../docs/performance.md#current-snapshot) | USB4 state handoff; 8K forced pipeline. |
 | qwen3.8/pair/fast/cli/prefill-32k | 3191 | 32768 | — | 1 | prefill | e5886cb79 | 2026-11-14 | [Evidence](../../docs/performance.md#current-snapshot) | USB4 state handoff; 8K forced pipeline. |
 | qwen3.8/pair/fast/cli/prefill-8k | 2389 | 8192 | — | 1 | prefill | e5886cb79 | 2026-11-14 | [Evidence](../../docs/performance.md#current-snapshot) | USB4 state handoff; 8K forced pipeline. |
+
+## Accepted regressions
+
+- qwen3.8-27b/one/fast/cli/decode-b1, 35.2 → 34.16 tok/s. The 35.2 row was a --gen 64 run; the record binary ca2de6ae8 re-measured at 128 generated tokens (the ledger workload) gives 34.16.
+- qwen3.8-27b/one/fast/cli/prefill-2k, 728.83 → 685 tok/s. The previous row came from the provisional window + A4W4 layers 48-63 arm, which failed gate v2; the qualified gate-v2 512-row window alone is the FAST/TURBO record.
+- qwen3.8-27b/one/fast/cli/prefill-8k, 677.02 → 634 tok/s. The previous row came from the provisional window + A4W4 layers 48-63 arm, which failed gate v2; the qualified gate-v2 512-row window alone is the FAST/TURBO record.
+- qwen3.8-27b/one/turbo/cli/prefill-2k, 728.83 → 685 tok/s. The previous row came from the provisional window + A4W4 layers 48-63 arm, which failed gate v2; the qualified gate-v2 512-row window alone is the FAST/TURBO record.
+- qwen3.8-27b/one/turbo/cli/prefill-8k, 677.02 → 634 tok/s. The previous row came from the provisional window + A4W4 layers 48-63 arm, which failed gate v2; the qualified gate-v2 512-row window alone is the FAST/TURBO record.

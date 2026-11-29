@@ -83,7 +83,7 @@ int main() {
     check(l40 && !l40->core && !l40->mixer && l40->lora.at(AdapterSite::gdn_qkv).out == 10240 &&
               !l40->lora.at(AdapterSite::gdn_qkv).pass_delta, "layer 40 = plain GDN coda LoRA");
     check(m.find(51) && m.find(51)->lora.count(AdapterSite::attn_o) != 0 && !m.find(52), "coda ends at 51");
-    check(!loop_adapter_semantics_known, "execution stays refused until the formula is reviewed");
+    check(loop_adapter_semantics_known, "arithmetic documented");
     check(map_loop_adapter(layout, plan(8), 5120).max_passes() == 8, "8 passes accepted");
 
     check(refuses([&] { (void)map_loop_adapter(layout, plan(4), 4096); }), "wrong hidden refused");
@@ -102,10 +102,52 @@ int main() {
     check(refuses([&] { auto v = layout; v[0].dtype = "I8"; (void)map_loop_adapter(v, plan(4), 5120); }), "dtype refused");
 
     // LoRA reference: x = [1,2], A = [[1,0],[0,1],[1,1]] (rank 3), B = [[1,1,1]], scale 2 -> y += 2 * (1+2+3) = 12.
-    const float x[] = {1.F, 2.F}, a[] = {1.F, 0.F, 0.F, 1.F, 1.F, 1.F}, b[] = {1.F, 1.F, 1.F};
-    float y[] = {0.5F}, scratch[3];
-    lora_row_reference(x, a, b, 3, 2.F, y, scratch);
-    check(y[0] == 12.5F, "lora_row_reference");
+    {
+        const float x[] = {1.F, 2.F}, a[] = {1.F, 0.F, 0.F, 1.F, 1.F, 1.F}, b[] = {1.F, 1.F, 1.F};
+        float y[] = {0.5F}, scratch[3];
+        lora_row_reference(x, a, b, 3, 2.F, y, scratch);
+        check(y[0] == 12.5F, "lora_row_reference");
+    }
+
+    // Slots: T = 4 -> (0,2) (1,1) (2,0); trained depth 4 caps slots at 2 (T = 8 pass 7 -> (2,0), pass 1 -> (0,2)).
+    {
+        const auto s1 = adapter_slots(1, 4, 7, 4), s2 = adapter_slots(2, 4, 7, 4), s3 = adapter_slots(3, 4, 7, 4);
+        check(s1.pass == 0 && s1.remaining == 2 && s2.pass == 1 && s2.remaining == 1 && s3.pass == 2 && s3.remaining == 0,
+              "slots T=4");
+        const auto s7 = adapter_slots(7, 8, 7, 4), s8 = adapter_slots(1, 8, 7, 4);
+        check(s7.pass == 2 && s7.remaining == 0 && s8.pass == 0 && s8.remaining == 2, "slots capped by trained depth");
+        check(refuses([] { (void)adapter_slots(0, 4, 7, 4); }), "pass 0 has no slots");
+    }
+    // Zero gates: entry = anchor, mixer = identity; full state gate: entry = state rescaled to the anchor RMS.
+    {
+        constexpr std::size_t h = 4, r = 2;
+        const std::vector<float> a{1.F, -2.F, 3.F, 0.5F}, st{4.F, 1.F, -1.F, 2.F}, ones(h, 1.F), zeros(h, 0.F),
+            ea(r * 2 * h, 0.25F), eb(h * r, 0.5F), ma(r * h, 0.3F), kappa(h, 0.5F);
+        std::vector<float> x(h), scratch(3 * h + r);
+        entry_row_reference(a, st, {ones, ones, ea, eb, zeros, zeros}, x, scratch);
+        check(x == a, "entry with zero gates = anchor");
+        entry_row_reference(a, st, {ones, ones, ea, eb, ones, zeros}, x, scratch);
+        check(std::fabs(mean_square(x) - mean_square(a)) < 1e-4F && x[0] > 0.F && x[2] < 0.F,
+              "entry with gate 1 = state at the anchor RMS");
+        std::vector<float> y = a, ms(2 * h + r);
+        mixer_row_reference(y, st, {ones, ma, eb, zeros, zeros}, ms);
+        check(y == a, "mixer with zero gates = identity");
+        mixer_row_reference(y, st, {ones, ma, eb, zeros, kappa}, ms);
+        check(y[1] == -3.F, "mixer kappa scales x");
+        std::vector<float> o(h);
+        loopcd_row_reference(a, st, 0.F, true, o);
+        check(o == a, "loopcd omega 0 = identity");
+        loopcd_row_reference(a, st, 0.15F, false, o);
+        check(o == a, "loopcd off on non-thinking rows");
+        loopcd_row_reference(a, st, 0.15F, true, o);
+        check(std::fabs(mean_square(o) - mean_square(a)) < 1e-4F && o != a, "loopcd keeps the RMS");
+        std::vector<float> sc(r);
+        const std::vector<float> pd{0.F, 0.F, 1.F, 1.F}, rd{0.5F, 0.5F, 0.F, 0.F};
+        lora_rank_scale(32.F, pd, rd, {1, 0}, sc);
+        check(sc[0] == 40.F && sc[1] == 40.F, "core LoRA scale = alpha/r (1 + pd + rd)");
+        lora_rank_scale(32.F, {}, {}, {}, sc);
+        check(sc[0] == 16.F, "coda LoRA scale = alpha/r");
+    }
 
     if (failures == 0) std::puts("strix-loop-adapter-tests PASS");
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;

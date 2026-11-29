@@ -15,10 +15,17 @@
 //   coda.<c>.<site>.{lora_a, lora_b}                      plain LoRA on the coda layers (core end + c)
 // with s = 0..core layers-1 (physical layer first + s), P = passes_max of the adapter (P-1 conditioning rows).
 //
-// What this header does NOT fix: the arithmetic of the entry gate, the mixer and the per-pass conditioning. Their
-// names and shapes are known; their formula is not documented by the publisher, so loop_adapter_semantics_known
-// stays false and engines must refuse to execute an adapter until a reviewed formula lands here (host reference
-// first, then the HIP/CUDA bodies). The plain LoRA term (y += alpha/rank * B (A x)) is standard and provided.
+// Arithmetic (host reference below; the HIP/CUDA bodies are compared against it):
+//   pass 0 = the stock layers; anchor a = residual stream after layer first-1, m = stream after each pass.
+//   slots: pi = clamp(p-1), ri = clamp(T-1-p), clamped to 0..min(rows-1, max(0, trained_passes-2)).
+//   entry (pass p >= 1, state s = m of pass p-1): ns = rms(s; norm_s), na = rms(a; norm_a),
+//     s^ = ns * rms_of(a) / rms_of(ns), x = a + tanh(gs) (s^ - a) + gm * entry_b entry_a [ns ; na],
+//     gs/gm = base + pass[pi] + rem[ri].
+//   mixer before every core layer of pass p, u = rms(m of pass p-1; norm): x += dk * x + g * mix_b mix_a u.
+//   core layers of pass p >= 1 restart the residual stream at x and keep their own KV / recurrent state.
+//   core LoRA: y += alpha/r * B diag(1 + pass_delta[pi] + rem_delta[ri]) A x; coda LoRA: y += alpha/r * B A x.
+//   after the last pass: extrapolate from the previous pass on inlier channels, RMS kept (loopcd_row_reference),
+//   omega 0.15 for T >= 3 on thinking rows.
 #include <algorithm>
 #include <cmath>
 #include <initializer_list>
@@ -36,7 +43,7 @@
 
 namespace strix::core {
 
-inline constexpr bool loop_adapter_semantics_known = false;
+inline constexpr bool loop_adapter_semantics_known = true;
 
 // One tensor of the sidecar header (name, dtype, row-major extents, payload byte range).
 struct AdapterTensorInfo {
@@ -271,6 +278,115 @@ inline bool split_index(std::string_view name, std::string_view prefix, unsigned
             m.layers.push_back(std::move(l));
         }
     return m;
+}
+
+
+// ---- host reference of the adapter arithmetic (FP32, fixed order) ----
+inline constexpr float kAdapterNormEps = 1e-5F;  // adapter RMSNorm (plain weight, not 1+w)
+inline constexpr float kAdapterRmsEps = 1e-6F;   // RMS matching / outlier guard
+inline constexpr float kAdapterOutlierRms = 8.0F;
+
+struct AdapterSlots { unsigned pass = 0, remaining = 0; };
+// Conditioning rows of pass p (1..T-1) of a T-pass run; `trained_passes` = T_max of the checkpoint.
+[[nodiscard]] inline AdapterSlots adapter_slots(unsigned p, unsigned T, unsigned rows, unsigned trained_passes) {
+    if (p == 0 || p >= T || rows == 0) throw std::invalid_argument("adapter_slots: pass outside 1..T-1");
+    const unsigned cap = std::min(rows - 1U, trained_passes >= 2 ? trained_passes - 2U : 0U);
+    return {std::min(p - 1U, cap), std::min(T - 1U - p, cap)};
+}
+inline float mean_square(std::span<const float> x) {
+    double acc = 0.0;
+    for (const float v : x) acc += static_cast<double>(v) * static_cast<double>(v);
+    return static_cast<float>(acc / static_cast<double>(x.size()));
+}
+inline void rms_norm_reference(std::span<const float> x, std::span<const float> w, std::span<float> out) {
+    const float r = 1.0F / std::sqrt(mean_square(x) + kAdapterNormEps);
+    for (std::size_t i = 0; i < x.size(); ++i) out[i] = x[i] * r * w[i];
+}
+// out = base + pass_rows[slot.pass] + rem_rows[slot.remaining] (rows of width n), tanh when `squash`.
+inline void fold_gate(std::span<const float> base, std::span<const float> pass_rows, std::span<const float> rem_rows,
+                      AdapterSlots slot, bool squash, std::span<float> out) {
+    const std::size_t n = base.size();
+    for (std::size_t i = 0; i < n; ++i) {
+        const float v = base[i] + pass_rows[slot.pass * n + i] + rem_rows[slot.remaining * n + i];
+        out[i] = squash ? std::tanh(v) : v;
+    }
+}
+// y (=|+=) B diag(rank_scale) (A x), A [r, in], B [out, r].
+inline void low_rank_row(std::span<const float> x, std::span<const float> a, std::span<const float> b,
+                         std::span<const float> rank_scale, std::span<float> y, std::span<float> scratch,
+                         bool accumulate) {
+    const std::size_t in = x.size(), out = y.size(), rank = rank_scale.size();
+    if (a.size() != rank * in || b.size() != out * rank || scratch.size() < rank)
+        throw std::invalid_argument("low_rank_row: extents");
+    for (std::size_t r = 0; r < rank; ++r) {
+        float acc = 0.0F;
+        for (std::size_t i = 0; i < in; ++i) acc += a[r * in + i] * x[i];
+        scratch[r] = acc * rank_scale[r];
+    }
+    for (std::size_t o = 0; o < out; ++o) {
+        float acc = 0.0F;
+        for (std::size_t r = 0; r < rank; ++r) acc += b[o * rank + r] * scratch[r];
+        y[o] = accumulate ? y[o] + acc : acc;
+    }
+}
+// Per-rank LoRA scale: alpha/r * (1 + pass_delta[pi] + rem_delta[ri]) on core steps, alpha/r on the coda (null deltas).
+inline void lora_rank_scale(float alpha, std::span<const float> pass_delta, std::span<const float> rem_delta,
+                            AdapterSlots slot, std::span<float> out) {
+    const std::size_t rank = out.size();
+    const float s = rank ? alpha / static_cast<float>(rank) : 0.0F;
+    for (std::size_t r = 0; r < rank; ++r)
+        out[r] = pass_delta.empty() ? s
+                                    : s * (1.0F + pass_delta[slot.pass * rank + r] + rem_delta[slot.remaining * rank + r]);
+}
+struct EntryRow {  // folded for one pass: gate_state already through tanh
+    std::span<const float> norm_a, norm_s, entry_a, entry_b, gate_state, gate_mix;
+};
+// x = a + gs (s^ - a) + gm * entry_b entry_a [ns ; na]; scratch >= 3H + rank.
+inline void entry_row_reference(std::span<const float> anchor, std::span<const float> state, const EntryRow& w,
+                                std::span<float> x, std::span<float> scratch) {
+    const std::size_t h = anchor.size(), rank = w.entry_b.size() / h;
+    const auto cat = scratch.subspan(0, 2 * h), delta = scratch.subspan(2 * h, h), tmp = scratch.subspan(3 * h, rank);
+    rms_norm_reference(state, w.norm_s, cat.subspan(0, h));
+    rms_norm_reference(anchor, w.norm_a, cat.subspan(h, h));
+    const float ratio = std::sqrt(mean_square(anchor) + kAdapterRmsEps) /
+                        std::sqrt(mean_square(cat.subspan(0, h)) + kAdapterRmsEps);
+    const std::vector<float> ones(rank, 1.0F);
+    low_rank_row(cat, w.entry_a, w.entry_b, ones, delta, tmp, false);
+    for (std::size_t i = 0; i < h; ++i)
+        x[i] = anchor[i] + w.gate_state[i] * (cat[i] * ratio - anchor[i]) + w.gate_mix[i] * delta[i];
+}
+struct MixerRow { std::span<const float> norm, mix_a, mix_b, gamma, kappa; };  // folded for one pass
+// x += dk * x + g * mix_b mix_a rms(m_prev); scratch >= 2H + rank.
+inline void mixer_row_reference(std::span<float> x, std::span<const float> m_prev, const MixerRow& w,
+                                std::span<float> scratch) {
+    const std::size_t h = x.size(), rank = w.mix_b.size() / h;
+    const auto u = scratch.subspan(0, h), delta = scratch.subspan(h, h), tmp = scratch.subspan(2 * h, rank);
+    rms_norm_reference(m_prev, w.norm, u);
+    const std::vector<float> ones(rank, 1.0F);
+    low_rank_row(u, w.mix_a, w.mix_b, ones, delta, tmp, false);
+    for (std::size_t i = 0; i < h; ++i) x[i] = x[i] + w.kappa[i] * x[i] + w.gamma[i] * delta[i];
+}
+// Extrapolation after the last pass: inlier channels (|m| <= 8 rms(m)) move omega * (m - m_ref), then are rescaled
+// to the inlier mean square of m; outliers and non-thinking rows keep m. omega 0: identity.
+inline void loopcd_row_reference(std::span<const float> m, std::span<const float> m_ref, float omega, bool thinking,
+                                 std::span<float> out) {
+    const std::size_t h = m.size();
+    std::copy(m.begin(), m.end(), out.begin());
+    if (omega == 0.0F || !thinking) return;
+    const float lim = kAdapterOutlierRms * std::sqrt(mean_square(m) + kAdapterRmsEps);
+    double src = 0.0, ref = 0.0;
+    std::size_t n = 0;
+    for (std::size_t i = 0; i < h; ++i) {
+        if (std::fabs(m[i]) > lim) continue;
+        out[i] = m[i] + omega * (m[i] - m_ref[i]);
+        src += static_cast<double>(out[i]) * static_cast<double>(out[i]);
+        ref += static_cast<double>(m[i]) * static_cast<double>(m[i]);
+        ++n;
+    }
+    const double count = static_cast<double>(std::max<std::size_t>(n, 1));
+    const float scale = static_cast<float>(std::sqrt(ref / count + double{kAdapterRmsEps}) /
+                                           std::sqrt(src / count + double{kAdapterRmsEps}));
+    for (std::size_t i = 0; i < h; ++i) if (std::fabs(m[i]) <= lim) out[i] *= scale;
 }
 
 // Standard LoRA term over one row: y[out] += scale * B (A x), scale = alpha / rank. FP32 accumulation, fixed order

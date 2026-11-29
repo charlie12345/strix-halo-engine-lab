@@ -31,7 +31,7 @@ Status index_safetensors(std::shared_ptr<const Source> source, TensorIndex& out,
             const auto* metadata = root.find("__metadata__");
             if (members.size() - (metadata ? 1U : 0U) > limits.max_tensors)
                 return {Error::malformed, "too many safetensors tensors"};
-            if (metadata && metadata->as_object().size() > limits.max_metadata_entries)
+            if (metadata && !metadata->is_null() && metadata->as_object().size() > limits.max_metadata_entries)
                 return {Error::malformed, "too many safetensors metadata entries"};
         }
         const auto base=8+n;
@@ -40,7 +40,7 @@ Status index_safetensors(std::shared_ptr<const Source> source, TensorIndex& out,
         const std::map<std::string,std::uint64_t> widths={{"BF16",2},{"F16",2},{"F32",4},{"F64",8},{"I8",1},{"U8",1},{"BOOL",1},{"I16",2},{"U16",2},{"I32",4},{"U32",4},{"I64",8},{"U64",8},{"F8_E4M3",1},{"F8_E4M3FN",1},{"F8_E5M2",1},{"F8_E8M0",1}};
         std::vector<std::pair<std::uint64_t,std::uint64_t>> spans;
         for(const auto& [name,d]:members) {
-            if(name=="__metadata__") {for(const auto& [key,value]:d.as_object())result.metadata.emplace_back(key,value.as_string());continue;}
+            if(name=="__metadata__") {if(d.is_null())continue;for(const auto& [key,value]:d.as_object())result.metadata.emplace_back(key,value.as_string());continue;}
             if(d.as_object().size()!=3)return {Error::malformed,"unsupported safetensors fields/strides"};
             RawTensor t;t.name=name;t.id=tensor_id(*source,name,result.header_identity);t.wire_dtype=require(d,"dtype").as_string();
             auto width=widths.find(t.wire_dtype);if(width==widths.end())return {Error::unknown_format,"unrecognised safetensors dtype "+t.wire_dtype};

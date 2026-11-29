@@ -56,7 +56,7 @@ kit_peer_root() { echo "${KIT_PEER_ROOT:-$KIT_ROOT}"; }
 # The preflight limits a kit may declare (host_preflight.py): forwarded unchanged to the peer rank.
 KIT_GUARD_KEYS=(KIT_MAX_TCTL_C KIT_MAX_GPU_C KIT_MAX_NVME_C KIT_MIN_MEM_GIB KIT_MAX_SHM_USED_GIB KIT_MAX_OWN_SHM_GIB
     KIT_BUILD_LOCK KIT_BUILD_EXCLUSIVE KIT_GPU_EXCLUSIVE KIT_LAST_TURN_FILE KIT_MIN_GAP_S KIT_REQUIRE_LOCALE_C
-    KIT_REQUIRE_IOMMU_PERFOPT KIT_REQUIRE_USB4_CLX)
+    KIT_REQUIRE_IOMMU_PERFOPT KIT_REQUIRE_USB4_CLX KIT_REQUIRE_USB4_LAYOUT)
 kit_host_guard_env() {
     local key out=("LC_ALL=C")
     for key in "${KIT_GUARD_KEYS[@]}"; do out+=("$key=${!key:-}"); done
@@ -273,11 +273,13 @@ kit_summary_done() {
 
 # kit_pair_arm BASE CAP READY_RX PEER_CMD_ARRAY LOCAL_CMD_ARRAY
 # Two-rank arm: rank 1 starts on KIT_PEER (run1.sh there, same receipt rules), the kit waits until the peer's
-# stderr matches READY_RX (or the peer exits, max KIT_PEER_WAIT s, default 120), then runs rank 0 locally.
+# stderr matches READY_RX (max KIT_PEER_WAIT s, default 120), then runs rank 0 locally.
+# A peer exit or a missing ready signal refuses the arm before rank 0 starts.
 # Receipts: BASE-r0/receipt.json (arm KIT_ARM) and BASE-r1/receipt.json copied back (arm KIT_ARM@r1).
 # The peer writes under KIT_PEER_OUT (default: the same path as KIT_OUT).
 kit_pair_arm() {
-    local base=$1 cap=$2 ready=$3 l0 i pdir cap0 root preflight_env
+    local base=$1 cap=$2 ready=$3 started wait_limit pdir cap0 root preflight_env
+    local peer_ready=0 peer_rc=0 local_rc=0 failure=()
     local -n peer_cmd=$4 local_cmd=$5
     root=$(kit_peer_root)
     pdir=${KIT_PEER_OUT:-$KIT_OUT}/$(basename "$base")-r1
@@ -289,18 +291,31 @@ kit_pair_arm() {
         KIT_WORKLOAD=$(printf %q "${KIT_WORKLOAD:-}") KIT_ROUND=${KIT_ROUND:-0} KIT_TOKENS=${KIT_TOKENS:-0} KIT_HOST_TAG=peer KIT_RECEIPT_ARGS=$(printf %q "${KIT_RECEIPT_ARGS:-}") \
         bash scripts/bench/common/run1.sh $(printf %q "$pdir") $cap -- $(printf '%q ' "${peer_cmd[@]}")" >"$base-r1.log" 2>&1 &
     local pid=$!
-    l0=$(date +%s)
-    for ((i = 0; i < ${KIT_PEER_WAIT:-120} * 2; i++)); do
-        kit_peer "grep -aqE $(printf %q "$ready") $(printf %q "$pdir/stderr") $(printf %q "$pdir/stdout") 2>/dev/null" && break
-        kill -0 "$pid" 2>/dev/null || break
+    started=$SECONDS
+    wait_limit=${KIT_PEER_WAIT:-120}
+    ((wait_limit > cap - 2)) && wait_limit=$((cap - 2))
+    while ((SECONDS - started < wait_limit)) && kill -0 "$pid" 2>/dev/null; do
+        if kit_peer "grep -aqE $(printf %q "$ready") $(printf %q "$pdir/stderr") $(printf %q "$pdir/stdout") 2>/dev/null"; then
+            peer_ready=1
+            break
+        fi
         sleep 0.5
     done
-    echo "  peer ready after $(($(date +%s) - l0)) s"
-    cap0=$((cap - ($(date +%s) - l0) - 2)); ((cap0 < 20)) && cap0=20
-    KIT_HOST_TAG=local bash "$KIT_LIB/run1.sh" "$base-r0" "$cap0" -- "${local_cmd[@]}"
-    wait "$pid"
-    mkdir -p -- "$base-r1"
+    cap0=$((cap - (SECONDS - started) - 2))
+    if ((peer_ready && cap0 > 0)) && kill -0 "$pid" 2>/dev/null; then
+        echo "  peer ready after $((SECONDS - started)) s"
+        KIT_HOST_TAG=local bash "$KIT_LIB/run1.sh" "$base-r0" "$cap0" -- "${local_cmd[@]}" || local_rc=$?
+    else
+        local reason='peer exited or never became ready within the pair budget'
+        kit_log "ABORT $reason"
+        failure=(--failure "$reason")
+        kill -TERM "$pid" 2>/dev/null || true
+        local_rc=2
+    fi
+    wait "$pid" || peer_rc=$?
+    mkdir -p -- "$base-r0" "$base-r1"
     kit_peer "cat $(printf %q "$pdir/receipt.json")" >"$base-r1/receipt.json" 2>/dev/null || rm -f -- "$base-r1/receipt.json"
-    kit_py receipt.py pair "$base-r0/receipt.json" "$base-r1/receipt.json" --expected "${KIT_EXPECTED:-0}" || true
-    sed 's/^/  r1| /' "$base-r1.log" | head -8
+    kit_py receipt.py pair "$base-r0/receipt.json" "$base-r1/receipt.json" --expected "${KIT_EXPECTED:-0}" "${failure[@]}" || true
+    head -8 "$base-r1.log" | sed 's/^/  r1| /'
+    ((local_rc == 0 && peer_rc == 0))
 }

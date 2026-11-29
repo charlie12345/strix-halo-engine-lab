@@ -72,10 +72,10 @@ def telemetry_reasons(rows, min_avail_gb, evictions, klog=(), sampler_error=""):
     return reasons
 
 
-def pair_receipts(paths, expected=0):
+def pair_receipts(paths, expected=0, failure=None):
     """Fail both ranks closed, preserving ordered, full-width evidence and peer validity."""
     recs = [json.loads(read_text(p) or "{}") for p in paths]
-    reasons = []
+    reasons = [failure] if failure else []
     if not all(r.get("valid") for r in recs):
         reasons.append("pair rank invalid or missing receipt")
     if expected:
@@ -439,6 +439,7 @@ def main(argv=None):
     pair = sub.add_parser("pair")
     pair.add_argument("paths", nargs=2)
     pair.add_argument("--expected", type=int, default=0)
+    pair.add_argument("--failure", help="pair failure independent of either rank's receipt")
     s = sub.add_parser("summarize")
     s.add_argument("dir")
     s.add_argument("--tag", required=True)
@@ -463,7 +464,7 @@ def main(argv=None):
     s.add_argument("--strict-klog", action="store_true", help="kernel-log events invalidate instead of warning")
     args = p.parse_args(argv)
     if args.cmd == "pair":
-        reasons = pair_receipts(args.paths, args.expected)
+        reasons = pair_receipts(args.paths, args.expected, args.failure)
         # The per-rank '== tag VALID' lines are printed before this fold; this line is the pair arm's verdict.
         print(pair_verdict_line(args.paths))
         return bool(reasons)

@@ -14,9 +14,12 @@ Every limit is opt-in through the environment, so a kit states exactly what its 
     KIT_LAST_TURN_FILE + KIT_MIN_GAP_S              seconds since the marker's mtime (the previous GPU turn)
     KIT_REQUIRE_LOCALE_C=1                          numeric locale must be C / POSIX (decimal point is '.')
     KIT_REQUIRE_IOMMU_PERFOPT, KIT_REQUIRE_USB4_CLX expected amdgpu iommu_perfopt / thunderbolt clx values
+    KIT_REQUIRE_USB4_LAYOUT                        JSON object of service/stream glob patterns to configfs attributes
+      Example: {"*/data0":{"gpu_direct":"0"},"*/data1":{"gpu_direct":"1","gpu_poll":"1"}}
 Each failure names the observed value and the knob that refused it, so a refusal says what to change.
 """
 
+from fnmatch import fnmatchcase
 import json
 import math
 import os
@@ -30,6 +33,7 @@ COMPILERS = frozenset(("cc1", "cc1plus", "clang", "clang++", "clang-offload-bu",
                        "nvcc", "cicc", "ptxas", "ninja", "make"))
 SCRATCH = ("tmp", "dev/shm")
 OWN_SCAN_LIMIT = 20000
+USB4_STREAM_ATTRIBUTES = ("gpu_direct", "gpu_poll", "latency_qos_us")
 
 
 def read(path):
@@ -156,6 +160,20 @@ def collect(root, env=None, self_pid=None, uid=None, now=None):
         if any(value is not None for value in values.values()):
             links[link.name] = values
 
+    layout = {}
+    stream_root = root / "sys/kernel/config/thunderbolt/stream"
+    for stream in sorted(stream_root.glob("*/*")):
+        fields = {name: read(stream / name) for name in USB4_STREAM_ATTRIBUTES}
+        if any(value is not None for value in fields.values()):
+            layout[stream.relative_to(stream_root).as_posix()] = fields
+
+    gpu_clocks = []
+    for hwmon in sorted(root.glob("sys/class/hwmon/hwmon*")):
+        if read(hwmon / "name") == "amdgpu":
+            value = read(hwmon / "freq1_input")
+            if value is not None and value.isdecimal():
+                gpu_clocks.append(int(value))
+
     compilers = sorted(f"{pid}:{comm}" for pid, comm, _ in processes(root) if comm in COMPILERS and pid != self_pid)
 
     since_turn = None
@@ -171,7 +189,8 @@ def collect(root, env=None, self_pid=None, uid=None, now=None):
             "nvme_temp_c": max(hwmon_temps(root, "nvme", "Composite"), default=None),
             "mem_available_bytes": available, "filesystems": filesystems,
             "own_shm_bytes": own_bytes(root / "dev/shm", uid) if uid >= 0 else None,
-            "iommu_perfopt": perfopt, "usb4_links": links, "usb4_clx_policy": read(params / "thunderbolt/parameters/clx"),
+            "gpu_sclk_hz": gpu_clocks, "iommu_perfopt": perfopt, "usb4_links": links,
+            "usb4_clx_policy": read(params / "thunderbolt/parameters/clx"), "usb4_layout": layout,
             "compile_procs": compilers, "kfd_holders": kfd_holders(root, self_pid),
             "since_last_turn_s": since_turn, "numeric_locale": numeric_locale(env)}
 
@@ -190,6 +209,32 @@ def enabled(env, key):
     if value not in ("", "0", "1"):
         raise ValueError(f"{key} must be 0 or 1")
     return value == "1"
+
+
+def layout_failures(layout, declared):
+    try:
+        expected = json.loads(declared)
+        if not isinstance(expected, dict) or not expected or any(
+            pattern.count("/") != 1 or not isinstance(attributes, dict) or not attributes
+            or any(name not in USB4_STREAM_ATTRIBUTES or not isinstance(value, str)
+                   for name, value in attributes.items())
+            for pattern, attributes in expected.items()
+        ):
+            raise ValueError
+    except ValueError:
+        return ["KIT_REQUIRE_USB4_LAYOUT must map service/stream patterns to supported configfs string values"]
+
+    failures = []
+    for pattern, attributes in expected.items():
+        matches = [name for name in layout if fnmatchcase(name, pattern)]
+        if not matches:
+            failures.append(f"USB4 layout has no readable stream matching {pattern} (KIT_REQUIRE_USB4_LAYOUT)")
+        for stream in matches:
+            for name, value in attributes.items():
+                observed = layout[stream].get(name)
+                if observed != value:
+                    failures.append(f"USB4 layout {stream}/{name} is {observed}, expected {value} (KIT_REQUIRE_USB4_LAYOUT)")
+    return failures
 
 
 def assess(data, env):
@@ -251,6 +296,8 @@ def assess(data, env):
                              ("KIT_REQUIRE_USB4_CLX", "usb4_clx_policy", "thunderbolt clx")):
         if env.get(key) and data.get(field) != env[key]:
             failures.append(f"{name} is {data.get(field)}, the kit requires {env[key]} ({key})")
+    if env.get("KIT_REQUIRE_USB4_LAYOUT"):
+        failures.extend(layout_failures(data.get("usb4_layout", {}), env["KIT_REQUIRE_USB4_LAYOUT"]))
     return failures
 
 

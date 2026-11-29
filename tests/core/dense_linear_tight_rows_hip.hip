@@ -15,6 +15,11 @@
 #include <cstring>
 #include <random>
 #include <vector>
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <numeric>
+#include <span>
 
 namespace {
 
@@ -91,6 +96,73 @@ bool run(unsigned K, const std::vector<unsigned>& widths, std::mt19937& random, 
         for (void* q : {static_cast<void*>(weights[p]), static_cast<void*>(group_out[p]),
                         static_cast<void*>(single_out[p]), static_cast<void*>(reference[p])})
             if (q) (void)hipFree(q);
+    return pass;
+}
+
+bool wide_group(std::mt19937& random) {
+    constexpr unsigned width = 2304U, guard = 4U;
+    constexpr std::array widths{3072U, 384U, 24U, 3072U, 1024U, 32U, 1024U, 32U};
+    constexpr auto elements = std::accumulate(widths.begin(), widths.end(), 0U);
+    constexpr auto pitch = width + 8U;
+    std::vector<float> input(3U * width);
+    std::uniform_real_distribution<float> values(-2.0F, 2.0F);
+    for (auto& x : input) x = values(random);
+    std::vector<std::uint16_t> weights(std::size_t{pitch} * elements);
+    std::uniform_int_distribution<unsigned> bits(0x3e80U, 0x3f80U);
+    for (auto& w : weights) w = static_cast<std::uint16_t>(bits(random));
+
+    constexpr float canary = -45678.0F;
+    const std::vector<float> initial(elements + 2U * guard, canary);
+    auto* x = upload(input);
+    auto* w = upload(weights);
+    auto* separate = upload(initial);
+    auto* grouped = upload(initial);
+    bool pass = x && w && separate && grouped;
+    if (pass) {
+        dl::WideTightGroup group{};
+        std::array<float*, widths.size()> baseline{};
+        unsigned first = 0U;
+        for (std::size_t i = 0; i < widths.size(); ++i) {
+            const auto lane = i < 4U ? 0U : i < 6U ? 1U : 2U;
+            const auto* weight = w + std::size_t{first} * pitch;
+            group.w[i] = {reinterpret_cast<const std::uint8_t*>(weight), width, widths[i], pitch * sizeof(*w)};
+            group.in[i] = x + lane * width;
+            group.out[i] = grouped + guard + first;
+            baseline[i] = separate + guard + first;
+            first += widths[i];
+        }
+        const auto submit = [&](bool fused) {
+            if (fused)
+                return ok(dl::enqueue_wide_tight_rows_group<Format::bf16, false>(
+                    group, static_cast<unsigned>(widths.size()), 1U, nullptr));
+            return ok(dl::enqueue_bf16_tight_rows_group(group.w, baseline.data(), 4U, x, 1U, nullptr)) &&
+                   ok(dl::enqueue_bf16_tight_rows_group(group.w + 4U, baseline.data() + 4U, 2U, x + width, 1U, nullptr)) &&
+                   ok(dl::enqueue_bf16_tight_rows_group(group.w + 6U, baseline.data() + 6U, 2U, x + 2U * width, 1U, nullptr));
+        };
+        pass = submit(false) && submit(true) && ok(hipDeviceSynchronize());
+        const auto a = pass ? download(separate, initial.size()) : std::vector<float>{};
+        const auto b = pass ? download(grouped, initial.size()) : std::vector<float>{};
+        pass = a.size() == initial.size() && b.size() == initial.size() &&
+            std::memcmp(a.data(), b.data(), b.size() * sizeof(float)) == 0 &&
+            std::ranges::all_of(std::span(b).first(guard), [](float v) { return v == canary; }) &&
+            std::ranges::all_of(std::span(b).last(guard), [](float v) { return v == canary; }) &&
+            std::ranges::none_of(std::span(b).subspan(guard, elements), [](float v) { return v == canary; });
+        if (pass) std::printf("dense-linear-wide-row: %u outputs bitwise equal, guards intact\n", elements);
+        constexpr unsigned repeats = 64U;
+        for (const bool fused : {false, true, false, true, false, true}) {
+            const auto start = std::chrono::steady_clock::now();
+            for (unsigned repeat = 0; pass && repeat < repeats; ++repeat) pass = submit(fused);
+            pass = pass && ok(hipDeviceSynchronize());
+            if (pass) {
+                const auto us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+                std::printf("dense-linear-wide-row: launches %u, wall %.2f us/visit\n", fused ? 1U : 3U, us / repeats);
+            }
+        }
+    }
+    if (x) (void)hipFree(x);
+    if (w) (void)hipFree(w);
+    if (separate) (void)hipFree(separate);
+    if (grouped) (void)hipFree(grouped);
     return pass;
 }
 
@@ -220,6 +292,10 @@ bool compare_few_rows(unsigned K, unsigned rows, std::size_t pitch, const std::v
 
 int main() {
     std::mt19937 random(20261122U);
+    if (!wide_group(random)) {
+        std::printf("dense-linear-wide-row: FAIL\n");
+        return 1;
+    }
     std::size_t compared = 0;
     // K 3072 (6 chunks per lane), K 2304 (4-5, an odd count on half the lanes), K 48 (lanes past the chunk count idle),
     // K 1040 (65 chunks: one lane runs a third iteration); widths with a partial last block and a group of four.

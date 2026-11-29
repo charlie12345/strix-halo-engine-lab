@@ -1,5 +1,8 @@
 #pragma once
 
+#include <array>
+
+#include "core/byte_range.hpp"
 #include "core/dense_linear.hpp"
 #include "core/dense_row_plan.hpp"
 #include "core/f16_tile_gemm.hpp"
@@ -110,6 +113,36 @@ inline bool bf16_rows_call_admitted(const float* input, unsigned width, unsigned
            for_each_bf16_projection_group<kGroupMax>(projections, true, [&](auto group) {
                return bf16_rows_path(width, rows, group, max_outputs) != Bf16RowsPath::refused;
            });
+}
+
+// Group only independent one-row projections. Read-only inputs and weights may alias each other.
+inline bool bf16_wide_row_admitted(unsigned width, std::span<const InputRowProjection<Bf16RowProjection>> members,
+                                  unsigned max_outputs) noexcept {
+    if (members.size() < 2U || members.size() > dense_linear::kWideTightGroupMax) return false;
+
+    const auto input_bytes = std::size_t{width} * sizeof(float);
+    const auto natural_pitch = std::size_t{width} * sizeof(std::uint16_t);
+    std::array<ByteRange, dense_linear::kWideTightGroupMax> inputs{}, outputs{}, weights{};
+    for (std::size_t i = 0; i < members.size(); ++i) {
+        const auto& [input, projection] = members[i];
+        if (!bf16_rows_input_aligned(input) || projection.round_bf16 ||
+            bf16_rows_path(width, 1U, std::span(&projection, 1U), max_outputs) != Bf16RowsPath::tight_rows)
+            return false;
+        const auto pitch = projection.row_bytes != 0U ? projection.row_bytes : natural_pitch;
+        inputs[i] = {input, input_bytes};
+        outputs[i] = {projection.output, std::size_t{projection.outputs} * sizeof(float)};
+        weights[i] = {projection.weights, std::size_t{projection.outputs} * pitch};
+        if (!byte_range_valid(inputs[i]) || !byte_range_valid(outputs[i]) || !byte_range_valid(weights[i]))
+            return false;
+    }
+    for (std::size_t i = 0; i < members.size(); ++i) {
+        for (std::size_t j = 0; j < members.size(); ++j) {
+            if (byte_ranges_overlap(outputs[i], inputs[j]) || byte_ranges_overlap(outputs[i], weights[j]) ||
+                (i != j && byte_ranges_overlap(outputs[i], outputs[j])))
+                return false;
+        }
+    }
+    return true;
 }
 
 }  // namespace strix::core::fma_rows

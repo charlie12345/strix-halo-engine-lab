@@ -140,6 +140,38 @@ bool check_compact_call_split() {
            bf16_compact_narrow_present(width, rows, aliased) && !bf16_compact_call_split(input, width, rows, aliased);
 }
 
+bool check_hip_wide_row_admission() {
+    using namespace strix::core;
+    constexpr unsigned width = 32U;
+    alignas(16) std::array<float, width> q{}, k{};
+    std::array<float, 12U> output{};
+    std::array<std::uint16_t, 4U * (width + 8U)> weights{};
+    const std::array<InputRowProjection<Bf16RowProjection>, 3> members{{
+        {q.data(), {weights.data(), 4U, output.data()}},
+        {k.data(), {weights.data(), 4U, output.data() + 4U, false, (width + 8U) * sizeof(std::uint16_t)}},
+        {k.data(), {weights.data(), 4U, output.data() + 8U}},
+    }};
+    const auto admitted = [](auto projections) {
+        return fma_rows::bf16_wide_row_admitted(width, projections, 4U);
+    };
+    if (!admitted(std::span(members)) || admitted(std::span(members).first(1U))) return false;
+    auto bad = members;
+    bad[0].projection.output = k.data() + width - 1U;
+    if (admitted(std::span(bad))) return false;
+    bad = members;
+    bad[1].projection.output = output.data() + 3U;
+    if (admitted(std::span(bad))) return false;
+    bad = members;
+    bad[1].projection.output = reinterpret_cast<float*>(weights.data() + width);
+    if (admitted(std::span(bad))) return false;
+    bad = members;
+    bad[0].input = q.data() + 1U;
+    if (admitted(std::span(bad))) return false;
+    bad = members;
+    bad[0].projection.round_bf16 = true;
+    return !admitted(std::span(bad));
+}
+
 bool check_hip_compact_bf16() {
     using namespace strix::core;
     using f16_tile_gemm::Bf16TileShape;
@@ -756,6 +788,10 @@ int main() {
         !check_image_route_order() || !check_dense_declared() || !check_low_rank_bound() ||
         !check_staged_scan() || !check_hip_compact_bf16() || !check_compact_call_split()) {
         std::cerr << "Dense row or projection chunk policy failed\n";
+        return 1;
+    }
+    if (!check_hip_wide_row_admission()) {
+        std::cerr << "Independent BF16 projection admission failed\n";
         return 1;
     }
     return 0;

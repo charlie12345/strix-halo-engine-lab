@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <atomic>
 #include <limits>
+#include <optional>
 #include <string_view>
 #include <type_traits>
 
@@ -343,6 +344,24 @@ inline bool image_routes_device_qualified(hipStream_t stream) {
     if (const auto* injected = image_device_class_override())
         return image_routes_measured_device(injected->arch, injected->wave_size, injected->compute_units);
     return image_routes_device_qualified_ordinal(image_routes_current_device());
+}
+
+// Empty means the ordered per-input calls are still required. A returned HIP status
+// belongs to a submitted group and must be propagated by the caller.
+inline std::optional<hipError_t> try_enqueue_bf16_wide_row(
+    unsigned width, std::span<const InputRowProjection<Bf16RowProjection>> members,
+    unsigned max_outputs, hipStream_t stream) {
+    if (!bf16_wide_row_admitted(width, members, max_outputs)) return std::nullopt;
+    dense_linear::WideTightGroup group{};
+    for (std::size_t i = 0; i < members.size(); ++i) {
+        const auto& [input, projection] = members[i];
+        const auto pitch = projection.row_bytes == 0U ? std::size_t{width} * sizeof(std::uint16_t) : projection.row_bytes;
+        group.in[i] = input;
+        group.out[i] = projection.output;
+        group.w[i] = {reinterpret_cast<const std::uint8_t*>(projection.weights), width, projection.outputs, pitch};
+    }
+    return dense_linear::enqueue_wide_tight_rows_group<weight_decode::Format::bf16, false>(
+        group, static_cast<unsigned>(members.size()), 1U, stream);
 }
 
 // The same for the current device (the default stream).

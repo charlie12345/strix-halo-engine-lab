@@ -490,12 +490,45 @@ void expert_rows_union(std::uint32_t l, std::uint32_t R, const std::uint32_t* ro
     a8::enqueue_down_rawdots_union(dq, db, R, plan, s);
 }
 
+// Both weights address rows of the same input and keep the Linear BF16
+// epilogue before SwiGLU. TP changes the output slice only.
+bool q8_vrows_glu(std::uint32_t l, const char* gate, const char* up, std::uint32_t ff,
+                  std::size_t first_out, std::size_t count, std::uint32_t R, float* act) {
+    static const bool enabled = strix::envcfg::flag("STRIX_HY4_VERIFY_Q8_GLU", false, strix::EnvFlagMatch::exact);
+    if (!enabled || R < 2U || R > 8U || count == 0U || first_out > ff || count > ff - first_out ||
+        c.hidden % 32U != 0U) return false;
+    const auto& wg = t(blk(l, gate));
+    const auto& wu = t(blk(l, up));
+    const auto pitch = row_bytes(8U, c.hidden);
+    if (wg.type != 8U || wu.type != 8U || wg.dims.at(0) != c.hidden || wu.dims.at(0) != c.hidden ||
+        wg.bytes != pitch * ff || wu.bytes != pitch * ff) return false;
+    const auto run = [&]<unsigned Rows>() {
+        const auto site = glu::q8_rows_glu_pair<glu::DeclaredExp, glu::Round::bf16, Rows>(
+            vr.xn, c.hidden, nullptr, 0U, nullptr, wg.p + pitch * first_out, wu.p + pitch * first_out,
+            static_cast<std::uint32_t>(count), act, glu::no_clamp);
+        strix::q8_rows::launch(site, false, s);
+    };
+    switch (R) {
+    case 2U: run.template operator()<2U>(); break;
+    case 3U: run.template operator()<3U>(); break;
+    case 4U: run.template operator()<4U>(); break;
+    case 5U: run.template operator()<5U>(); break;
+    case 6U: run.template operator()<6U>(); break;
+    case 7U: run.template operator()<7U>(); break;
+    default: run.template operator()<8U>(); break;
+    }
+    check(hipGetLastError(), "paired Q8 verify GLU");
+    return true;
+}
+
 void ffn_vrows(std::uint32_t l, std::uint32_t R) {  // vr.xn -> vr.f
     const std::uint32_t h = c.hidden;
     if (dense_of(l)) {
-        linear_vrows(blk(l, "ffn_gate.weight"), vr.xn, h, c.dense_ff, R, vr.g);
-        linear_vrows(blk(l, "ffn_up.weight"), vr.xn, h, c.dense_ff, R, vr.up);
-        glu::launch_swiglu<glu::DeclaredExp, glu::Round::bf16>(vr.g, vr.up, std::size_t{R} * c.dense_ff, glu::no_clamp, vr.act, s);
+        if (!q8_vrows_glu(l, "ffn_gate.weight", "ffn_up.weight", c.dense_ff, 0U, c.dense_ff, R, vr.act)) {
+            linear_vrows(blk(l, "ffn_gate.weight"), vr.xn, h, c.dense_ff, R, vr.g);
+            linear_vrows(blk(l, "ffn_up.weight"), vr.xn, h, c.dense_ff, R, vr.up);
+            glu::launch_swiglu<glu::DeclaredExp, glu::Round::bf16>(vr.g, vr.up, std::size_t{R} * c.dense_ff, glu::no_clamp, vr.act, s);
+        }
         linear_vrows(blk(l, "ffn_down.weight"), vr.act, c.dense_ff, h, R, vr.f);
     } else {
         const std::size_t K = c.top_k, L = c.latent;
@@ -516,9 +549,11 @@ void ffn_vrows(std::uint32_t l, std::uint32_t R) {  // vr.xn -> vr.f
         glu::launch_epilogue<glu::Round::bf16>(vr.rawdots, nullptr, L, R * K * L, vr.rawdots, s);  // each expert's down output
         strix::moe_core::enqueue_combine<strix::moe::CombineForm::bf16_steps, 16U, 1536U>(vr.rw, vr.rawdots, nullptr, vr.acc, R, s);
         linear_vrows(blk(l, "ffn_routed_up.weight"), vr.acc, c.latent, h, R, vr.routed);
-        linear_vrows(blk(l, "ffn_gate_shexp.weight"), vr.xn, h, c.shared_ff, R, vr.g);
-        linear_vrows(blk(l, "ffn_up_shexp.weight"), vr.xn, h, c.shared_ff, R, vr.up);
-        glu::launch_swiglu<glu::DeclaredExp, glu::Round::bf16>(vr.g, vr.up, std::size_t{R} * c.shared_ff, glu::no_clamp, vr.act, s);
+        if (!q8_vrows_glu(l, "ffn_gate_shexp.weight", "ffn_up_shexp.weight", c.shared_ff, 0U, c.shared_ff, R, vr.act)) {
+            linear_vrows(blk(l, "ffn_gate_shexp.weight"), vr.xn, h, c.shared_ff, R, vr.g);
+            linear_vrows(blk(l, "ffn_up_shexp.weight"), vr.xn, h, c.shared_ff, R, vr.up);
+            glu::launch_swiglu<glu::DeclaredExp, glu::Round::bf16>(vr.g, vr.up, std::size_t{R} * c.shared_ff, glu::no_clamp, vr.act, s);
+        }
         linear_vrows(blk(l, "ffn_down_shexp.weight"), vr.act, c.shared_ff, h, R, vr.shared);
         strix::moe_core::enqueue_combine<strix::moe::CombineForm::bf16_steps, 1U, 3072U>(nullptr, vr.routed, vr.shared, vr.f, R, s);
     }
@@ -648,9 +683,11 @@ void ffn_vrows_tp(std::uint32_t l, std::uint32_t R) {  // vr.xn -> vr.f, this ra
         const auto fr = share(c.dense_ff), hr = share(h);
         const std::size_t sa = std::size_t{R} * fr.count;
         float* const am = tp_rows_mine(sa);
-        linear_vrows_range(blk(l, "ffn_gate.weight"), vr.xn, h, c.dense_ff, fr, R, vr.g);
-        linear_vrows_range(blk(l, "ffn_up.weight"), vr.xn, h, c.dense_ff, fr, R, vr.up);
-        glu::launch_swiglu<glu::DeclaredExp, glu::Round::bf16>(vr.g, vr.up, sa, glu::no_clamp, am, s);
+        if (!q8_vrows_glu(l, "ffn_gate.weight", "ffn_up.weight", c.dense_ff, fr.first, fr.count, R, am)) {
+            linear_vrows_range(blk(l, "ffn_gate.weight"), vr.xn, h, c.dense_ff, fr, R, vr.g);
+            linear_vrows_range(blk(l, "ffn_up.weight"), vr.xn, h, c.dense_ff, fr, R, vr.up);
+            glu::launch_swiglu<glu::DeclaredExp, glu::Round::bf16>(vr.g, vr.up, sa, glu::no_clamp, am, s);
+        }
         tp_rows_swap(sa);
         tp_rows_place(vr.act, c.dense_ff, R, fr.count, sa, 0U, fr.count);
         tp_rows_next();
@@ -684,9 +721,11 @@ void ffn_vrows_tp(std::uint32_t l, std::uint32_t R) {  // vr.xn -> vr.f, this ra
         else
             for (std::uint32_t r = 0; r < R; ++r) expert_row(l, vr.z + r * L, tp.tids + r * Ks, mine + std::size_t{r} * Ks * L, Ks);
         glu::launch_epilogue<glu::Round::bf16>(mine, nullptr, L, raw_n, mine, s);  // each expert's down output
-        linear_vrows_range(blk(l, "ffn_gate_shexp.weight"), vr.xn, h, c.shared_ff, sr, R, vr.g);
-        linear_vrows_range(blk(l, "ffn_up_shexp.weight"), vr.xn, h, c.shared_ff, sr, R, vr.up);
-        glu::launch_swiglu<glu::DeclaredExp, glu::Round::bf16>(vr.g, vr.up, std::size_t{R} * sr.count, glu::no_clamp, mine + raw_n, s);
+        if (!q8_vrows_glu(l, "ffn_gate_shexp.weight", "ffn_up_shexp.weight", c.shared_ff, sr.first, sr.count, R, mine + raw_n)) {
+            linear_vrows_range(blk(l, "ffn_gate_shexp.weight"), vr.xn, h, c.shared_ff, sr, R, vr.g);
+            linear_vrows_range(blk(l, "ffn_up_shexp.weight"), vr.xn, h, c.shared_ff, sr, R, vr.up);
+            glu::launch_swiglu<glu::DeclaredExp, glu::Round::bf16>(vr.g, vr.up, std::size_t{R} * sr.count, glu::no_clamp, mine + raw_n, s);
+        }
         tp_rows_swap(sa);
         tp_rows_place(vr.rawdots, K * L, R, std::size_t{Ks} * L, sa, 0U, std::size_t{Ks} * L);  // 16 slot rows per row, slot order
         tp_rows_place(vr.act, c.shared_ff, R, sr.count, sa, raw_n, sr.count);

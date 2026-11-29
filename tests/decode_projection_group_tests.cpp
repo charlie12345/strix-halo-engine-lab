@@ -6,6 +6,7 @@
 // dense_iu4 group launch) are checked by name.
 #include "strix/decode_projection_group.hpp"
 
+#include <bit>
 #include <cstdint>
 #include <cstdio>
 #include <random>
@@ -99,6 +100,20 @@ int main() {
     check_pair(2U, 1U, 2U, "smallest pair");
     for (std::uint32_t p = 0; p < 40U; p += 2U)
         for (std::uint32_t h = 1; h < 23U; ++h) check_pair(p, h, 4U, "pair sweep");
+    // The up output's root must belong to the same activation row, even
+    // when a three-, five-, six- or seven-row window pads the root count.
+    for (unsigned rows = 1U; rows <= 8U; ++rows) {
+        const unsigned outs = rows <= 2U ? 4U : 2U;
+        const unsigned roots = std::bit_ceil(outs * rows);
+        const unsigned stride = 32U / roots;
+        const unsigned delta = strix::decode::paired_output_lane_delta(32U, roots, rows);
+        for (unsigned gate = 0; gate < outs; gate += 2U)
+            for (unsigned row = 0; row < rows; ++row) {
+                const unsigned source = (gate * rows + row) * stride + delta;
+                check(source < 32U && source / stride / rows == gate + 1U && source / stride % rows == row,
+                      "paired output root uses the same input row");
+            }
+    }
     // Qwen 27B dense (HIP dense_iu4 group launch, units = 64-column blocks): gate+up, GDN qkv+z, attention q+k+v.
     check_group<4>({17408U / 64U, 17408U / 64U}, "gate+up");
     check_group<4>({10240U / 64U, 6144U / 64U}, "qkv+z");

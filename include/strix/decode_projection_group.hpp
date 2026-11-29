@@ -39,6 +39,13 @@ STRIX_DECODE_HD inline std::uint32_t pair_unit(std::uint32_t unit, std::uint32_t
     return first + (k & 1U) * half + (k >> 1U);
 }
 
+// Roots of the (output, row) trees appear in output-major order on
+// evenly spaced lanes. The next output's value for the same row is rows
+// roots away. Callers pad the root count to a power of two.
+STRIX_DECODE_HD inline constexpr unsigned paired_output_lane_delta(unsigned lanes, unsigned roots, unsigned rows) {
+    return rows * (lanes / roots);
+}
+
 // Host builder of the prefix table: first[m + 1] = first[m] + units of member m.
 template <unsigned Max> struct GroupIndex {
     std::uint32_t first[Max + 1U] = {};

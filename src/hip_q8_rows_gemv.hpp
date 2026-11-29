@@ -349,14 +349,14 @@ __device__ __forceinline__ const typename Site::Input* direct_input(const Site& 
                ::strix::decode::head_input_offset(first_out, site.head_outputs, site.input_stride);
     else return static_cast<const Input*>(site.input[r]);
 }
-// Paired store (strix/decode_projection_group.hpp pair_unit): a one-row Site with pair_first, pair_half and
-// store_pair(unit, value, next) walks the units from pair_first on interleaved (gate j, up j adjacent), so the
+// Paired store (strix/decode_projection_group.hpp pair_unit): a Site with pair_first, pair_half and
+// store_pair(unit, row, value, next) walks the units from pair_first interleaved (gate j, up j adjacent), so the
 // store of an even paired unit receives its partner's value (`next`) and can apply a GLU to both: one launch for
 // gate + up + GLU. Every unit keeps its row, operands and tree (the tree adds lane l to lane l ^ D at every level
 // whatever the unit's slot in the wave), so each value is bitwise the one-member launch's. Direct form only;
 // launch() takes no other path for such a Site. Other Sites compile to the same code.
 template <class Site> constexpr bool paired_store_of() {
-    return requires(const Site& s, std::uint32_t u, float v) { s.pair_first; s.pair_half; s.store_pair(u, v, v); };
+    return requires(const Site& s, std::uint32_t u, float v) { s.pair_first; s.pair_half; s.store_pair(u, 0U, v, v); };
 }
 
 // Staged: every block copies all rows to LDS once, then loops over output groups.
@@ -364,8 +364,8 @@ template <class Site> constexpr bool paired_store_of() {
 template <class Site, unsigned Outs, bool Staged, bool Q6 = false>
 __global__ __launch_bounds__(kThreads) void project_rows_kernel(Site site) {
     static_assert(!head_input_of<Site>() || (!Staged && !Q6), "head input: direct non-Q6 form only");
-    static_assert(!paired_store_of<Site>() || (!Staged && !Q6 && Site::rows == 1U && Outs % 2U == 0U),
-                  "paired store: one-row direct Q8_0 form, an even number of outputs per wave");
+    static_assert(!paired_store_of<Site>() || (!Staged && !Q6 && Outs % 2U == 0U),
+                  "paired store: direct Q8_0 form, an even number of outputs per wave");
     using Input = typename Site::Input;
     using Format = RowsFormat<Q6>;
     constexpr unsigned Rows = Site::rows, Pairs = Outs * Rows, N = pow2u(Pairs) * 8U, Depth = prefetch_of<Site, Staged>();
@@ -417,10 +417,11 @@ __global__ __launch_bounds__(kThreads) void project_rows_kernel(Site site) {
         }
         reduce<Site, N, 8U>(v, lane);
         if constexpr (paired_store_of<Site>()) {
-            // Pair p's value is on lane p * (32 / P), the next unit's on the next such lane (every lane shuffles).
-            const float partner = __shfl_down(v[0], 32U / pow2u(Pairs));
+            constexpr unsigned delta = ::strix::decode::paired_output_lane_delta(32U, pow2u(Pairs), Rows);
+            const float partner = __shfl_down(v[0], delta);
             store_pairs<pow2u(Pairs)>(v[0], lane, [&](unsigned pair, float value) {
-                if (pair < Pairs && g * Outs + pair < site.outputs) site.store_pair(g * Outs + pair, value, partner);
+                const auto unit = g * Outs + pair / Rows;
+                if (pair < Pairs && unit < site.outputs) site.store_pair(unit, pair % Rows, value, partner);
             });
         } else
             store_pairs<pow2u(Pairs)>(v[0], lane, [&](unsigned pair, float value) {

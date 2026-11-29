@@ -1,5 +1,7 @@
 #include "strix/ds41_expert_rpc.hpp"
 
+#include "strix/dist/frame_checksum.hpp"
+
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
@@ -84,12 +86,6 @@ private:
     std::size_t at_ = 0;
 };
 
-std::uint32_t fnv32(const std::uint8_t* p, std::size_t n) {
-    std::uint32_t h = 2166136261U;
-    for (std::size_t i = 0; i < n; ++i) h = (h ^ p[i]) * 16777619U;
-    return h;
-}
-
 void put_geometry(Writer& w, const Geometry& g) {
     w.u32(g.layers); w.u32(g.hidden); w.u32(g.inter); w.u32(g.experts); w.u32(g.top_k); w.u32(g.split);
 }
@@ -165,7 +161,7 @@ std::array<std::uint8_t, kHeaderBytes> encode_header(const Header& h) {
     std::memcpy(b.data() + 8, &h.request, 8);
     std::memcpy(b.data() + 16, &h.bytes, 8);
     std::memcpy(b.data() + 24, &h.flags, 4);
-    const auto check = fnv32(b.data(), 28);
+    const auto check = dist::frame_checksum({b.data(), 28});
     std::memcpy(b.data() + 28, &check, 4);
     return b;
 }
@@ -184,7 +180,7 @@ Header decode_header(std::span<const std::uint8_t> b, std::uint64_t max_bytes) {
     std::memcpy(&check, b.data() + 28, 4);
     if (h.magic != kMagic) throw WireError("ds41 expert rpc: bad magic (not a strix/ds41-expert-rpc peer)");
     if (h.version != kVersion) throw WireError("ds41 expert rpc: unsupported version " + std::to_string(h.version));
-    if (check != fnv32(b.data(), 28)) throw WireError("ds41 expert rpc: header check mismatch");
+    if (check != dist::frame_checksum({b.data(), 28})) throw WireError("ds41 expert rpc: header check mismatch");
     if (type < 1U || type > 9U) throw WireError("ds41 expert rpc: unknown message type " + std::to_string(type));
     if (h.bytes > max_bytes) throw WireError("ds41 expert rpc: message of " + std::to_string(h.bytes) + " bytes exceeds the limit");
     h.type = static_cast<MsgType>(type);

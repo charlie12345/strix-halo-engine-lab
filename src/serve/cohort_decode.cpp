@@ -1557,8 +1557,8 @@ void CohortDecoder::step(std::uint64_t external_queued) {
                                  std::ranges::find(l.request.stop, top[base + a - 1U]) == l.request.stop.end());
                     }
                 } else {
-                    while (a < rows && tokens[base + a] == top[base + a - 1U] &&
-                           std::ranges::find(l.request.stop, top[base + a - 1U]) == l.request.stop.end()) ++a;
+                    a = greedy_window_keep(std::span<const std::uint32_t>(tokens).subspan(base, rows),
+                                           std::span<const std::uint32_t>(top).subspan(base, rows), l.request.stop);
                 }
                 keep[k] = a;
                 chosen.assign(top.begin() + static_cast<std::ptrdiff_t>(base),

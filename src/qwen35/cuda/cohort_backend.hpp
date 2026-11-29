@@ -109,6 +109,7 @@ public:
 
     // Every asked lane's MTP chain in one round (SpecEngine::Chain::draft_round: one MTP pass per catch-up chunk and per
     // depth step for all lanes, one id read). A lane whose drafter is not ready keeps the per-lane answer (none).
+    [[nodiscard]] bool proposes_in_round() const override { return true; }
     void propose_round(std::span<const serve::CohortProposal> lanes) override {
         round_.resize(lanes_);
         for (auto& h : round_) h.held = false;

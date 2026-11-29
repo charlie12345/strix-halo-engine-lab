@@ -125,6 +125,22 @@ struct CohortSample {
 
 // Engine side of the contract. Lanes are independent sessions held by the backend.
 // The greedy id and final logits of each row depend only on that lane's committed state and the row's inputs.
+// The greedy acceptance of one verify window (rows = the pending row then its drafts, top = the target's pick per row):
+// the pending row is always kept, and each draft row equal to the target's pick before it, while that pick is not a
+// stop id. The decoder's rule for greedy lanes; a replica rank that must know the kept rows of a window without a
+// message calls the same rule (with no stop ids it keeps at least as many rows as the decoder).
+[[nodiscard]] inline std::uint32_t greedy_window_keep(std::span<const std::uint32_t> rows, std::span<const std::uint32_t> top,
+                                                      std::span<const std::uint32_t> stop = {}) {
+    std::uint32_t a = 1;
+    while (a < rows.size() && a <= top.size() && rows[a] == top[a - 1U]) {
+        bool stopped = false;
+        for (const auto s : stop) stopped = stopped || s == top[a - 1U];
+        if (stopped) break;
+        ++a;
+    }
+    return a;
+}
+
 class CohortBackend {
 public:
     virtual ~CohortBackend() = default;
@@ -195,6 +211,12 @@ public:
     // what the round left for the lane. The ids are the same as without the round: propose's answer must not depend
     // on whether propose_round ran. Default: no-op (each propose drafts on its own).
     virtual void propose_round(std::span<const CohortProposal> /*lanes*/) {}
+    // True when propose_round does work (a backend keeping the default no-op returns false): a replica sends the
+    // round to its peer only when the peer has a round to run.
+    [[nodiscard]] virtual bool proposes_in_round() const { return false; }
+    // True when propose(lane, room) runs no engine work now (its drafts are already resident, or it declines): a pure
+    // query, which a replica answers on rank 0 alone. Both ranks must hold the same drafter state when it is true.
+    [[nodiscard]] virtual bool proposal_is_local(std::uint32_t /*lane*/, std::uint32_t /*room*/) const { return false; }
     // Round sampling (device sampling): when samples_on_device() and samples_in_round() are both true, the decoder
     // decides a step's sampled lanes with ONE sample_round call after verify and before any read_final_logits of the
     // step, lanes in group order; each entry's token must be the id sample_final(lane, *sampler, position) returns,

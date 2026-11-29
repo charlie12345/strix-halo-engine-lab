@@ -90,6 +90,7 @@ public:
         trace.push_back("W" + std::to_string(lane) + "/" + std::to_string(row));
         return decide_on(lane, row_context(lane, row), sampler, position);
     }
+    bool proposes_in_round() const override { return true; }
     void propose_round(std::span<const CohortProposal> lanes) override {
         if (!round_ && !drafts_) throw std::logic_error("propose_round without device drafts");
         if (!asked_.empty()) throw std::logic_error("propose_round before the last round's lanes were asked");

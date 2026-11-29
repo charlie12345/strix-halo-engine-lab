@@ -110,6 +110,8 @@ public:
     // The round's drafter pass follows propose: with collective_reads ONE call carrying every (lane, room), else a rank
     // 0 query.
     void propose_round(std::span<const CohortProposal> lanes) override;
+    [[nodiscard]] bool proposes_in_round() const override;
+    [[nodiscard]] bool proposal_is_local(std::uint32_t lane, std::uint32_t room) const override;
     [[nodiscard]] std::uint64_t restore(std::uint32_t lane, std::span<const std::uint32_t> prompt) override;
     // Rank 0 scores free lanes. The selected lane and the actual restore still follow the replicated protocol.
     [[nodiscard]] std::uint64_t resident_prefix_rows(std::uint32_t lane, std::span<const std::uint32_t> prompt,

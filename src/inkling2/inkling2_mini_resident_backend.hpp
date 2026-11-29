@@ -118,6 +118,25 @@ struct MiniResidentGqaBackend : Base {
             });
     }
 
+#if defined(__HIPCC__)
+    using Base::try_grouped_linear;
+
+    std::optional<Status> try_grouped_linear(
+        unsigned width, std::span<const core::InputRowProjection<core::ResidentRowProjection>> members) const {
+        if (!Base::grouped_linear_enabled()) return std::nullopt;
+        std::array<core::InputRowProjection<MiniAttentionLinear>, core::dense_linear::kWideTightGroupMax> bf16{};
+        if (members.size() > bf16.size()) return std::nullopt;
+        for (std::size_t i = 0; i < members.size(); ++i) {
+            const auto& [input, projection] = members[i];
+            const auto* weights = std::get_if<const std::uint16_t*>(&projection.weights);
+            if (!weights) return std::nullopt;
+            bf16[i] = {input, {*weights, projection.outputs, projection.output}};
+        }
+        return Base::try_grouped_linear(width, std::span(bf16).first(members.size()));
+    }
+
+#endif
+
     // The grouped glue computes the logits in the forward order only: the null-order count keeps the separate stages.
     bool decode_glue_admitted() const requires requires(const Base& base) { base.decode_glue_admitted(); } {
         return !null_applications && Base::decode_glue_admitted();

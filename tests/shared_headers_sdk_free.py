@@ -117,6 +117,7 @@ NATIVE_HEADERS = {
     "src/core/ordered_reduce.hpp",
     "src/core/pointwise.hpp",
     "src/core/q8_f16_staging.hpp",
+    "src/core/recurrent_slot_store_hip.hpp",  # HIP allocation for the SDK-free recurrent slot layout.
     "src/core/residual_mix.hpp",
     "src/core/residual_transition_hip.hpp",  # Only the HIP kernel and launcher.
     "src/core/resident_greedy.hpp",  # Native HIP/CUDA buffers, pinned replies and selector binding.

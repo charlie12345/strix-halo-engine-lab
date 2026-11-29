@@ -242,15 +242,11 @@ public:
 
     void decode_slots(const std::vector<std::uint32_t>& slots, std::span<const std::uint32_t> tokens,
                       std::span<std::uint32_t> top) {
-        if (slots.empty() || slots.size() > kStepRows || slots.size() != tokens.size() || top.size() != tokens.size())
-            throw std::invalid_argument("minimax cohort: one decode row per lane, at most 8");
+        strix::serve::check_slot_decode(kWho, slots, tokens.size(), top.size(), limits());
         resolve_stage();
         rows_.clear();
         std::uint32_t append = 0;
         for (std::size_t i = 0; i < slots.size(); ++i) {
-            check_slot(slots[i]);
-            for (std::size_t j = 0; j < i; ++j)
-                if (slots[j] == slots[i]) throw std::logic_error("minimax cohort: a slot twice in one decode step");
             rows_.push_back({slots[i], tokens[i], frontier_[slots[i]]});
             if (context_[slots[i]]) append |= 1U << slots[i];
         }
@@ -266,23 +262,15 @@ public:
     void stage_slot_rows(std::span<const strix::serve::SlotRows> lanes, std::span<const std::uint32_t> tokens,
                          std::span<std::uint32_t> top) {
         resolve_stage();
+        strix::serve::check_slot_windows(kWho, lanes, tokens.size(), top.size(), limits());
         rows_.clear();
         std::uint32_t append = 0;
         std::size_t at = 0;
-        for (std::size_t i = 0; i < lanes.size(); ++i) {
-            const auto& lane = lanes[i];
-            check_slot(lane.slot);
-            if (lane.rows == 0U) throw std::logic_error("minimax cohort: a staged lane holds at least one row");
-            for (std::size_t j = 0; j < i; ++j)
-                if (lanes[j].slot == lane.slot) throw std::logic_error("minimax cohort: a slot twice in one stage");
-            for (std::uint32_t r = 0; r < lane.rows; ++r, ++at) {
-                if (at >= tokens.size()) throw std::invalid_argument("minimax cohort: staged rows exceed the tokens");
+        for (const auto& lane : lanes) {
+            for (std::uint32_t r = 0; r < lane.rows; ++r, ++at)
                 rows_.push_back({lane.slot, tokens[at], frontier_[lane.slot] + r});
-            }
             if (context_[lane.slot]) append |= 1U << lane.slot;
         }
-        if (at == 0U || at != tokens.size() || top.size() != tokens.size() || at > kStepRows)
-            throw std::invalid_argument("minimax cohort: staged rows must match the tokens, at most 8");
         run(top, append);
         staged_.assign(lanes.begin(), lanes.end());
         staged_top_.assign(top.begin(), top.end());
@@ -292,12 +280,13 @@ public:
     void commit_slot_rows(std::span<const strix::serve::SlotRows> lanes, std::span<const std::uint32_t> /*tokens*/,
                           std::span<const std::uint32_t> keep) {
         if (staged_.empty()) throw std::logic_error("minimax cohort: commit without a staged pass");
-        if (lanes.size() != staged_.size() || keep.size() != lanes.size())
+        if (lanes.size() != staged_.size())
             throw std::logic_error("minimax cohort: commit lanes differ from the staged pass");
         for (std::size_t i = 0; i < lanes.size(); ++i) {
-            if (lanes[i].slot != staged_[i].slot || lanes[i].rows != staged_[i].rows || keep[i] > lanes[i].rows)
+            if (lanes[i].slot != staged_[i].slot || lanes[i].rows != staged_[i].rows)
                 throw std::logic_error("minimax cohort: commit lanes differ from the staged pass");
         }
+        strix::serve::check_slot_keeps(kWho, lanes, keep);
         // Positional KV: the kept rows advance the frontier; rows past it are overwritten before they are read.
         std::size_t at = 0;
         for (std::size_t i = 0; i < lanes.size(); ++i) {
@@ -458,8 +447,12 @@ public:
     [[nodiscard]] bool taps() const noexcept { return taps_; }
 
 private:
+    static constexpr const char* kWho = "minimax cohort";
+    [[nodiscard]] strix::serve::SlotWindowLimits limits() const {
+        return {static_cast<std::uint32_t>(frontier_.size()), kStepRows, kStepRows};
+    }
     void check_slot(std::uint32_t slot) const {
-        if (slot >= frontier_.size()) throw std::out_of_range("minimax cohort: slot outside the allocated lanes");
+        strix::serve::check_slot_index(kWho, slot, static_cast<std::uint32_t>(frontier_.size()));
     }
     // FixedKvCohort resolves every staged pass (commit or discard) before other work; a stage left open is a bug.
     void resolve_stage() const {

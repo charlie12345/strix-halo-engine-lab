@@ -130,18 +130,14 @@ public:
     // ---- one row per lane
     void decode_slots(const std::vector<std::uint32_t>& window, std::span<const std::uint32_t> tokens,
                       std::span<std::uint32_t> top) {
-        if (window.size() != tokens.size() || top.size() != tokens.size() || window.empty() ||
-            window.size() > cfg_.row_limit)
-            throw std::invalid_argument("DeepSeek cohort decoder: decode rows do not match the lanes");
+        ::strix::serve::check_slot_decode(kWho, window, tokens.size(), top.size(), limits());
         rows_.clear();
         for (std::size_t k = 0; k < window.size(); ++k) {
-            check_slot(window[k]);
             require_usable(window[k]);
             if (std::uint64_t{pos_[window[k]]} + 1U >= cfg_.capacity)
                 throw std::invalid_argument("DeepSeek cohort decoder: a decode row past the slot capacity");
             rows_.push_back({window[k], tokens[k]});
         }
-        check_distinct();
         const auto ids = ops_.step(std::span<const CohortRow>(rows_));
         if (ids.size() != rows_.size()) throw std::runtime_error("DeepSeek cohort decoder: step returned a wrong row count");
         for (std::size_t k = 0; k < rows_.size(); ++k) {
@@ -157,24 +153,14 @@ public:
     void stage_slot_rows(std::span<const SlotRows> lanes, std::span<const std::uint32_t> tokens,
                          std::span<std::uint32_t> top) {
         if (staged_) throw std::logic_error("DeepSeek cohort decoder: a staged pass is still open");
+        ::strix::serve::check_slot_windows(kWho, lanes, tokens.size(), top.size(), limits());
         rows_.clear();
         for (const auto& lane : lanes) {
-            check_slot(lane.slot);
             require_usable(lane.slot);
-            if (lane.rows == 0U || lane.rows > max_slot_window())
-                throw std::invalid_argument("DeepSeek cohort decoder: a window of 1..max_draft + 1 rows");
             if (std::uint64_t{pos_[lane.slot]} + lane.rows >= cfg_.capacity)
                 throw std::invalid_argument("DeepSeek cohort decoder: a window past the slot capacity");
-            if (rows_.size() + lane.rows > tokens.size())
-                throw std::invalid_argument("DeepSeek cohort decoder: staged rows do not match the windows");
-            for (std::uint32_t j = 0; j < lane.rows; ++j) {
-                const std::uint32_t token = tokens[rows_.size()];
-                rows_.push_back({lane.slot, token});
-            }
+            for (std::uint32_t j = 0; j < lane.rows; ++j) rows_.push_back({lane.slot, tokens[rows_.size()]});
         }
-        if (rows_.size() != tokens.size() || top.size() != rows_.size() || rows_.empty() || rows_.size() > cfg_.row_limit)
-            throw std::invalid_argument("DeepSeek cohort decoder: staged rows do not match the windows");
-        check_distinct_segments(lanes);
         const auto ids = ops_.step(std::span<const CohortRow>(rows_));
         if (ids.size() != rows_.size()) throw std::runtime_error("DeepSeek cohort decoder: step returned a wrong row count");
         std::copy(ids.begin(), ids.end(), top.begin());
@@ -185,10 +171,9 @@ public:
                           std::span<const std::uint32_t> keep) {
         if (!staged_) throw std::logic_error("DeepSeek cohort decoder: commit without a staged pass");
         staged_ = false;  // resolved whatever happens below: the engine holds no second checkpoint
-        if (keep.size() != lanes.size()) throw std::invalid_argument("DeepSeek cohort decoder: one kept count per window");
+        ::strix::serve::check_slot_keeps(kWho, lanes, keep);
         for (std::size_t i = 0; i < lanes.size(); ++i) {
             const auto slot = lanes[i].slot;
-            if (keep[i] > lanes[i].rows) throw std::invalid_argument("DeepSeek cohort decoder: kept rows past the window");
             if (keep[i] == 0U) {  // discarded: no rollback to zero rows exists; the slot waits for its next prompt
                 usable_[slot] = false;
                 continue;
@@ -238,21 +223,13 @@ public:
     [[nodiscard]] std::uint32_t position(std::uint32_t slot) const { return pos_.at(slot); }
 
 private:
-    void check_slot(std::uint32_t slot) const {
-        if (slot >= cfg_.slots) throw std::out_of_range("DeepSeek cohort decoder: slot out of range");
+    static constexpr const char* kWho = "DeepSeek cohort decoder";
+    [[nodiscard]] ::strix::serve::SlotWindowLimits limits() const {
+        return {cfg_.slots, max_slot_window(), cfg_.row_limit};
     }
+    void check_slot(std::uint32_t slot) const { ::strix::serve::check_slot_index(kWho, slot, cfg_.slots); }
     void require_usable(std::uint32_t slot) const {
         if (!usable_[slot]) throw std::logic_error("DeepSeek cohort decoder: the slot holds no live request");
-    }
-    void check_distinct() const {
-        for (std::size_t a = 0; a < rows_.size(); ++a)
-            for (std::size_t b = a + 1U; b < rows_.size(); ++b)
-                if (rows_[a].slot == rows_[b].slot) throw std::invalid_argument("DeepSeek cohort decoder: two rows of one slot");
-    }
-    static void check_distinct_segments(std::span<const SlotRows> lanes) {
-        for (std::size_t a = 0; a < lanes.size(); ++a)
-            for (std::size_t b = a + 1U; b < lanes.size(); ++b)
-                if (lanes[a].slot == lanes[b].slot) throw std::invalid_argument("DeepSeek cohort decoder: two windows of one slot");
     }
 
     Ops& ops_;

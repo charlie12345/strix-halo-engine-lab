@@ -3,6 +3,7 @@
 #include "strix/env_flags.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/lane_state_file.hpp"
+#include "strix/serve/slot_windows.hpp"
 #include "strix/session/kv.hpp"
 #include "strix/session/slot_rows.hpp"
 

@@ -131,8 +131,7 @@ public:
     // ---- one row per lane
     void decode_slots(const std::vector<std::uint32_t>& window, std::span<const std::uint32_t> tokens,
                       std::span<std::uint32_t> top) {
-        if (window.size() != tokens.size() || top.size() != tokens.size() || window.empty() || window.size() > kMaxRows)
-            throw std::invalid_argument("GLM cohort decoder: decode rows do not match the lanes");
+        ::strix::serve::check_slot_decode(kWho, window, tokens.size(), top.size(), {cfg_.slots, 1U, kMaxRows});
         settle_keeps();
         order_by_slot(window);
         rows_.clear();
@@ -173,18 +172,15 @@ public:
     void stage_slot_rows(std::span<const SlotRows> lanes, std::span<const std::uint32_t> tokens,
                          std::span<std::uint32_t> top) {
         if (staged_) throw std::logic_error("GLM cohort decoder: a staged pass is still open");
+        ::strix::serve::check_slot_windows(kWho, lanes, tokens.size(), top.size(),
+                                           {cfg_.slots, max_slot_window(), kMaxRows});
         settle_keeps();
         lane_offset_.assign(lanes.size(), 0U);
         std::size_t at = 0;
         for (std::size_t i = 0; i < lanes.size(); ++i) {
-            check_slot(lanes[i].slot);
-            if (lanes[i].rows == 0U || lanes[i].rows > max_slot_window())
-                throw std::invalid_argument("GLM cohort decoder: a window of 1..kmax + 1 rows");
             lane_offset_[i] = static_cast<std::uint32_t>(at);
             at += lanes[i].rows;
         }
-        if (at != tokens.size() || top.size() != at || at == 0U || at > kMaxRows)
-            throw std::invalid_argument("GLM cohort decoder: staged rows do not match the windows");
         // verify_multi takes the windows sorted by slot (Engine::verify_multi), each at consecutive positions
         lane_order_.resize(lanes.size());
         std::iota(lane_order_.begin(), lane_order_.end(), std::size_t{0});
@@ -192,8 +188,6 @@ public:
         rows_.clear();
         staged_row0_.assign(lanes.size(), 0U);
         for (const auto i : lane_order_) {
-            if (i != lane_order_.front() && lanes[i].slot == rows_.back().slot)
-                throw std::invalid_argument("GLM cohort decoder: two windows of one slot");
             staged_row0_[i] = static_cast<std::uint32_t>(rows_.size());
             for (std::uint32_t j = 0; j < lanes[i].rows; ++j)
                 rows_.push_back(row(lanes[i].slot, tokens[lane_offset_[i] + j], j));
@@ -231,11 +225,11 @@ public:
                           std::span<const std::uint32_t> keep) {
         if (!staged_) throw std::logic_error("GLM cohort decoder: commit without a staged pass");
         staged_ = false;  // resolved whatever happens below: the engine holds no second checkpoint
-        if (keep.size() != lanes.size() || lanes.size() != lane_offset_.size())
+        if (lanes.size() != lane_offset_.size())
             throw std::invalid_argument("GLM cohort decoder: one kept count per staged window");
+        ::strix::serve::check_slot_keeps(kWho, lanes, keep);
         // first the aborts (a kept row the plain run would process is non-finite), then the commits in slot order
         for (std::size_t i = 0; i < lanes.size(); ++i) {
-            if (keep[i] > lanes[i].rows) throw std::invalid_argument("GLM cohort decoder: kept rows past the window");
             for (std::uint32_t j = 0; j < keep[i]; ++j)
                 if (staged_out_.flag[staged_row0_[i] + j] != 0U)
                     throw std::runtime_error("non-finite required row: request aborted (as plain greedy)");
@@ -330,9 +324,8 @@ private:
         const auto& st = ops_.spec_state(slot);
         return st.seeded && !st.disabled && st.p == pos_[slot] && !st.drafts.empty();
     }
-    void check_slot(std::uint32_t slot) const {
-        if (slot >= cfg_.slots) throw std::out_of_range("GLM cohort decoder: slot out of range");
-    }
+    static constexpr const char* kWho = "GLM cohort decoder";
+    void check_slot(std::uint32_t slot) const { ::strix::serve::check_slot_index(kWho, slot, cfg_.slots); }
     static void check_rows(const SpecStageOut& v, std::size_t rows) {
         if (v.id.size() < rows || v.flag.size() < rows)
             throw std::runtime_error("GLM cohort decoder: verify returned a wrong row count");
@@ -346,11 +339,6 @@ private:
         order_.resize(window.size());
         std::iota(order_.begin(), order_.end(), std::size_t{0});
         std::ranges::sort(order_, [&](std::size_t a, std::size_t b) { return window[a] < window[b]; });
-        for (std::size_t r = 0; r < window.size(); ++r) {
-            check_slot(window[order_[r]]);
-            if (r != 0U && window[order_[r]] == window[order_[r - 1U]])
-                throw std::invalid_argument("GLM cohort decoder: two rows of one slot in a step");
-        }
     }
 
     Ops& ops_;

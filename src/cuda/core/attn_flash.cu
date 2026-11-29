@@ -52,10 +52,10 @@ struct PadLayoutShape : device::decode_geometry::PaddedFlashStorage<Dim> {
     __device__ static std::uint32_t k_read(std::uint32_t r, int ks, int q4) { return r * KB + 32 * ks + 8 * q4; }
     __device__ static std::uint32_t v_chunk(std::uint32_t key, std::uint32_t ch) { return K_TILE + key * VB + ch * 16; }
 };
-template <int Dim>
-struct SwzLayoutShape {  // FlashPipe::swz3: XOR-swizzled, three stages, prefetch distance 2, one barrier per tile.
+template <int Dim, int Stages = 3>
+struct SwzLayoutShape {  // XOR-swizzled, prefetch distance Stages - 1, one barrier per tile.
     static constexpr int D = Dim, BYTES = 2 * D;
-    static constexpr int STAGES = 3, K_TILE = KT * BYTES, STAGE = K_TILE + KT * BYTES;
+    static constexpr int STAGES = Stages, K_TILE = KT * BYTES, STAGE = K_TILE + KT * BYTES;
     __device__ static std::uint32_t k_chunk(std::uint32_t r, std::uint32_t ch) { return r * BYTES + ((((ch >> 1) ^ (r & 3)) << 5) | ((ch & 1) << 4)); }
     __device__ static std::uint32_t k_read(std::uint32_t r, int ks, int q4) { return r * BYTES + ((ks ^ (r & 3)) << 5) + 8 * q4; }
     __device__ static std::uint32_t v_chunk(std::uint32_t key, std::uint32_t ch) { return K_TILE + key * BYTES + ((ch ^ (key & 7)) << 4); }
@@ -845,6 +845,10 @@ cudaError_t attention_prefill_prepared_bf16(const AttentionDims& d, const Prepar
         !can_launch_prepared_bf16_flash(d, prepared, q, k_cache, v_cache, pos0, rows, out, pipe)) {
         return cudaErrorInvalidValue;
     }
+    static const bool four_stages = envcfg::flag("STRIX_CUDA_PREPARED_FLASH_SWZ4", false, EnvFlagMatch::exact);
+    if (prepared_flash_swz4_eligible(four_stages, rows, device_position != nullptr, prepared.bidirectional))
+        return launch_flash_prepared<SwzLayoutShape<128, 4>>(d, prepared, q, k_cache, v_cache, pos0, rows, out, stream,
+                                                           nullptr);
     if (pipe == FlashPipe::swz3) {
         if (prepared.bidirectional)
             return launch_flash_prepared<SwzLayoutShape<128>, true>(d, prepared, q, k_cache, v_cache, pos0, rows, out, stream,

@@ -1,6 +1,7 @@
 #include "strix/model_input.hpp"
 #include "strix/ds41_dspark_driver.hpp"
 #include "strix/ds41_dspark_vocab.hpp"
+#include "strix/spec/window_rate.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -43,14 +44,8 @@ float SurvivalController::probability(std::uint32_t depth, float confidence) con
 }
 std::uint32_t SurvivalController::choose(const Draft& d) {
     if (windows_++ % 16U == 0U) return block_size;
-    float survival = 1.0F, expected = 1.0F, best_value = 1.0F / cost_[0];
-    std::uint32_t best = 0;
-    for (std::uint32_t k = 1; k <= block_size; ++k) {
-        survival = survival * probability(k - 1U, d.confidence[k - 1U]);
-        expected = expected + survival;
-        if (expected / cost_[k] > best_value) { best_value = expected / cost_[k]; best = k; }
-    }
-    return best;
+    return spec::best_window_rate(std::span<const float>(cost_), 1U, block_size, 0U, 1.0F / cost_[0],
+        [&](std::uint32_t depth) { return probability(depth, d.confidence[depth]); });
 }
 void SurvivalController::observe(const Draft& d, std::uint32_t verified, std::uint32_t accepted) {
     for (std::uint32_t j = 0; j < verified && j <= accepted; ++j) {

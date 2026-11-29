@@ -9,6 +9,7 @@
 #include <thread>
 
 #include "strix/spec/greedy_prefix.hpp"
+#include "strix/spec/window_rate.hpp"
 
 namespace strix::minimax::dspark {
 namespace {
@@ -299,20 +300,8 @@ Verdict verify_greedy(std::span<const std::uint32_t> drafts, std::span<const std
 std::uint32_t choose_window(std::span<const float> conf, std::span<const double> cost, std::uint32_t min_k) {
     if (cost.empty()) throw std::invalid_argument("choose_window: no costs");
     const auto max_k = static_cast<std::uint32_t>(std::min<std::size_t>(cost.size() - 1, conf.size()));
-    std::uint32_t best = std::min(min_k, max_k);
-    double expected = 1.0, survival = 1.0, best_rate = -1.0;
-    for (std::uint32_t k = 0; k <= max_k; ++k) {
-        if (k > 0) {
-            survival *= static_cast<double>(conf[k - 1]);
-            expected += survival;
-        }
-        const double rate = expected / cost[k];
-        if (k >= min_k && rate > best_rate) {
-            best_rate = rate;
-            best = k;
-        }
-    }
-    return best;
+    return spec::best_window_rate(cost, min_k, max_k, std::min(min_k, max_k), -1.0,
+                                  [&](std::uint32_t depth) { return static_cast<double>(conf[depth]); });
 }
 
 double SurvivalController::probability(std::uint32_t depth, float confidence) const {
@@ -332,17 +321,8 @@ std::uint32_t SurvivalController::choose(std::span<const float> conf, std::span<
     const auto max_k = static_cast<std::uint32_t>(std::min<std::size_t>({cost.size() - 1, conf.size(), std::size_t{block}}));
     if (calls_++ == 0) return max_k;
     const bool explore = explore_ != 0 && calls_ % explore_ == 0;
-    std::uint32_t best = 0;
-    double expected = 1.0, survival = 1.0, best_rate = expected / cost[0];
-    for (std::uint32_t k = 1; k <= max_k; ++k) {
-        survival *= probability(k - 1, conf[k - 1]);
-        expected += survival;
-        const double rate = expected / cost[k];
-        if (rate > best_rate) {
-            best_rate = rate;
-            best = k;
-        }
-    }
+    const auto best = spec::best_window_rate(cost, 1U, max_k, 0U, 1.0 / cost[0],
+        [&](std::uint32_t depth) { return probability(depth, conf[depth]); });
     return explore ? std::min(max_k, best + 2) : best;
 }
 

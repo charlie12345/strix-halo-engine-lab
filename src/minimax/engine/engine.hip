@@ -3131,9 +3131,9 @@ struct Engine::Impl {
     }
     std::vector<std::uint32_t> prefill_slots(std::span<const Engine::PrefillMember> members) {
         no_task("prefill_slots");
-        const std::size_t k = members.size();
+        const std::size_t count = members.size();
         const std::size_t width = prefill_slots_width();
-        if (width < 2U || k < 2U || k > kMaxStepRows) throw std::logic_error("prefill_slots: no multi-slot unit / 2..8 members");
+        if (width < 2U || count < 2U || count > kMaxStepRows) throw std::logic_error("prefill_slots: no multi-slot unit / 2..8 members");
         std::vector<bool> seen(opt.slots, false);
         for (const auto& mb : members) {
             const std::uint64_t end = mb.pos0 + mb.tokens.size();
@@ -3151,7 +3151,7 @@ struct Engine::Impl {
         task.slot = members[0].slot;
         task.pos0 = members[0].pos0;
         task.i4.begin(members[0].pos0 + members[0].tokens.size(), i4_min_rows);
-        task.chunks = k;
+        task.chunks = count;
         task.open = true;
         pf_i4_chain = chain;
         last_out = {};
@@ -3179,8 +3179,8 @@ struct Engine::Impl {
         pf_active = pf != nullptr && pf_on && !pf_force_comm;
         if (pf_active && comm.device_exchange()) comm.release_transport(nullptr);
         try {
-            for (std::size_t u0 = 0; u0 < k; u0 += width) {
-                const std::size_t m = std::min(width, k - u0);
+            for (std::size_t u0 = 0; u0 < count; u0 += width) {
+                const std::size_t m = std::min(width, count - u0);
                 std::array<UnitMember, kPfGroupMax> unit{};
                 for (std::size_t c = 0; c < m; ++c) {
                     const auto& mb = members[u0 + c];
@@ -3198,7 +3198,7 @@ struct Engine::Impl {
                 task.c += m;
             }
             if (pf_active) pf->drain();
-            auto next = head_pick_rows(pf_heads_d, k);
+            auto next = head_pick_rows(pf_heads_d, count);
             ++calls;
             const bool half = pf_half();
             pf_active = false;

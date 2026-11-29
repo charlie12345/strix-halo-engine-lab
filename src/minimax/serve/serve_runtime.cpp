@@ -123,6 +123,16 @@ class NativeAssets final : public ServiceAssets {
     std::unique_ptr<sv::CohortSession> cohort_session;
     std::optional<int> exit_code;
     void close_cohort() noexcept {
+        if (cohort_session) if (const auto* home = cohort_session->lane_store()) {
+            const auto st = home->stats();
+            std::fprintf(stderr, "rank 0: cohort home entries %llu hits %llu misses %llu restored rows %llu turn hits %llu "
+                         "turns kept %llu refused %llu checkpoints %llu declined %llu capture failed %llu\n",
+                         static_cast<unsigned long long>(st.entries), static_cast<unsigned long long>(st.hits),
+                         static_cast<unsigned long long>(st.misses), static_cast<unsigned long long>(st.restored_rows),
+                         static_cast<unsigned long long>(st.turn_hits), static_cast<unsigned long long>(st.turn_admitted),
+                         static_cast<unsigned long long>(st.turn_refused), static_cast<unsigned long long>(st.checkpoints),
+                         static_cast<unsigned long long>(st.restore_declined), static_cast<unsigned long long>(st.capture_failed));
+        }
         cohort_session.reset();
         cohort_lead.close();
     }
@@ -482,6 +492,25 @@ public:
             // STRIX_SERVE_STEP_TRACE=1: one stderr line per scheduler step (diagnostic; no schedule or bits change)
             const char* step_trace = lookup("STRIX_SERVE_STEP_TRACE");
             cohort_config.trace_steps = step_trace != nullptr && std::strcmp(step_trace, "1") == 0;
+            if (cohort_config.trace_steps) {
+                // diagnostic: each request's prompt ids and, when it ends, its ids and restored rows (the home's keys)
+                auto prepare = std::move(hooks.prepare);
+                hooks.prepare = [prepare = std::move(prepare)](const sv::GenerationJob& job, sv::CohortRequest& request) {
+                    if (prepare) prepare(job, request);
+                    std::string line = "cohort-trace prompt session '" + (!job.session_id.empty() ? job.session_id : job.session) +
+                                       "' n " + std::to_string(job.prompt.size()) + " ids";
+                    for (const auto id : job.prompt) line += " " + std::to_string(id);
+                    std::fprintf(stderr, "%s\n", line.c_str());
+                };
+                auto finished = std::move(hooks.finished);
+                hooks.finished = [finished = std::move(finished)](const sv::GenerationJob& job, const sv::CohortResult& result) {
+                    std::string line = "cohort-trace result restored " + std::to_string(result.restored) + " n " +
+                                       std::to_string(result.ids.size()) + " ids";
+                    for (const auto id : result.ids) line += " " + std::to_string(id);
+                    std::fprintf(stderr, "%s\n", line.c_str());
+                    if (finished) finished(job, result);
+                };
+            }
             cohort_session = std::make_unique<sv::CohortSession>(queue, *cohort_lead.replica, cohort_config,
                                                                  std::move(hooks));
         } else {

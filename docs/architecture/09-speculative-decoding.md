@@ -24,10 +24,11 @@ available one.
 
 ## Default drafting by route
 
-Automatic drafting is the default for eligible greedy requests on the routes below.
-The target tier, draft assets, context, state, lane count and verification cost decide
-which proposals are available. The target always owns the emitted greedy tokens. A route
-can take a one-row target step when it has no eligible or profitable proposal.
+Each generation route binds the model's declared drafter by default, including CLI,
+serving and pair bindings. The target tier, draft assets, context, state, lane count
+and verification cost decide which proposals are available for each request. The
+target owns every emitted token. It can take a one-row step when it has no eligible
+or profitable proposal. Explicit draft-off controls select target-only decoding.
 
 | Model | Default on supported routes |
 | --- | --- |

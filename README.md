@@ -4,19 +4,21 @@
 
 Strix runs inference on one AMD Strix Halo node or two nodes linked by USB4, with optional NVIDIA RTX routes.
 Placement uses declared or measured memory and bandwidth. The device catalog includes a Gorgon Halo 192 GiB
-profile with calibration pending. [Device topology and rank placement](docs/engine/topology.md).
+profile with adjustable rank budgets and bandwidth calibration pending. [Device topology and rank placement](docs/engine/topology.md).
 It runs Qwen3.8-Flash-Next, DeepSeek V4.1 Flash, MiniMax M3.1 Flash and GLM-5.3 Flash in production.
-Opt-in builds include Qwen3.8-27B, Hy4-flash, Nemotron 3.5 Bolt E4B, MiniMax H3 (audio + video)
-and MiniMax-H3-Image (text to image).
+Additional routes cover Qwen3.8-27B, Hy4-flash, Inkling 2 Mini, ERNIE 5.5 Flash Preview,
+Nemotron 3.5 Bolt E4B, MiniMax H3 (audio + video) and MiniMax-H3-Image (text to image).
 Models declare their forward pass, tensor roles, state and drafters as specifications on the shared core.
-Greedy drafting is automatic on eligible CLI, server, pair and RTX routes. Multi-request serving uses the
-shared cohort decoder where the model is bound, with per-request state and tier-resolved KV precision.
+Each generation path binds its model's drafter by default. Compatible assets and target verification
+determine whether a request can draft. The shared cohort decoder schedules served requests with
+independent state and can select proposal arms by live concurrency on supported bindings.
 [Model specifications](docs/model-specification.md) · [Serving](docs/engine/serving/serving.md#drafter-selection-in-serving) ·
 [KV state](docs/architecture/07-state-kv-and-recurrence.md#shared-kv-and-tier-policy).
 
 Qwen3.8-27B and Hy4-flash can split pair prefill by layer while keeping tensor-parallel decode. The shared
 low-precision contract binds storage formats and device capabilities to backend kernels. EXACT preserves the
 declared reference bits, FAST enables gains that pass gate v2, and TURBO adds measured gains by explicit opt-in.
+The same build selects the tier and individual levers at runtime.
 [Pair prefill](docs/engine/prefill/pair-prefill.md#layer-split-prefill-before-tensor-parallel-decode) ·
 [Low-precision operations](docs/architecture/06-quantization-and-numerics.md#shared-low-precision-operations) ·
 [Tiers and gate v2](docs/methodology.md#tiers-and-gate-v2).
@@ -61,10 +63,6 @@ FAST identities it applies). See [methodology](docs/methodology.md) for measurem
 
 This table is a historical receipt for the named build and assets. Consult the
 [performance ledger](docs/records/best_on_record.md) for measurements by regime.
-
-**Hy4-flash, one node with default MTP.** At 8K on build `68e8f8a1c`, CLI decode measured
-22.44 tok/s in EXACT (BASE), 22.55 in FAST and 22.43 in TURBO. The older plain-decode rows
-are in the [Hy4-flash measurements](docs/models/hy4-flash/README.md#historical-one-node-results).
 
 ### RTX PRO 6000 (CUDA)
 
@@ -221,11 +219,13 @@ Every engine's build and launch command: [getting started](docs/getting-started/
 | Model | Single / pair | Profiles | Memory | Weights |
 |---|---|---|---|---|
 | Qwen3.8-Flash-Next (UD-Q4_K_XL) | single, two replicas behind a router or opt-in pair prefill | MTP with drafter bundle; automatic prefill; `fast` | 111 GB weights on a 128 GB node | [UD-Q4_K_XL GGUF](https://huggingface.co/hyukudan/Qwen3.8-Flash-Next-GGUF-mirror) (mirror of `unsloth`, read as published); [distilled Q8_0 MTP draft head](https://huggingface.co/hyukudan/Qwen3.8-Flash-Next-MTP-distillG-Q8_0) |
-| Qwen3.8-27B (IU4 GGUF) | single or TP pair, opt-in HIP build | EXACT default and opt-in FAST on one node | 128 GB per node | [GGUF contract](docs/models/qwen3.8-27b/README.md) |
+| Qwen3.8-27B (IU4 GGUF) | single or TP pair, opt-in HIP build | FAST model preset, EXACT reference, route-specific TURBO | 128 GB per node | [GGUF contract](docs/models/qwen3.8-27b/README.md) |
 | Hy4-flash (Q4_K_M GGUF) | single or USB4 pair, experimental HIP build | FAST default; BASE reference | 128 GB per node | [two-part GGUF](docs/models/hy4-flash/README.md#pack) |
 | DeepSeek V4.1 Flash (2-bit experts, 6.5-bit trellis dense) | pair over USB4 | exact default; `fast` | 2 x 128 GB | [expert GGUF](https://huggingface.co/hyukudan/deepseek-v4.1-flash-gguf-mirror), [dense overlay](https://huggingface.co/hyukudan/DeepSeek-V4.1-Flash-1017-strix-dense-U6), [trellis packs](https://huggingface.co/hyukudan/DeepSeek-V4.1-Flash-1017-strix-trellis-EXL3) |
 | MiniMax M3.1 Flash (EXL3 3.06 bpw) | pair TP2 | exact | 2 x 128 GB | [EXL3 3.06 bpw](https://huggingface.co/hyukudan/MiniMax-M3.1-Flash-EXL3-EAQ-v1-3.06-bpw-mirror) (mirror of `Mia-AiLab`, with our EXL3 draft); [draft source](https://huggingface.co/hyukudan/MiniMax-M3.1-Flash-DFlash2-mirror) |
 | GLM-5.3 Flash (EXL3 4.05 bpw) | pair TP2 | exact; opt-in WMMA prefill | 2 x 128 GB | [EXL3 4.05 bpw](https://huggingface.co/hyukudan/GLM-5.3-Flash-exl3-mirror) (mirror of `turboderp`) |
+| Inkling 2 Mini | single HIP or CUDA, or served replicas | EXACT model preset, FAST and TURBO by regime | Budget at load | [Checkpoint and route details](docs/models/inkling2-mini/README.md) |
+| ERNIE 5.5 Flash Preview | HIP pair | EXACT model preset, automatic admitted drafting | Budget per rank | [Pair and assets](docs/models/ernie-5.5-flash-preview/device-pair.md) |
 | Nemotron 3.5 Bolt E4B (Q4_K_M; EXL3 for `quality`) | single, opt-in build; opt-in pair prefill (`STRIX_G4_PAIR=1`) | exact default; `fast`; `quality` | 128 GB per node | official Q4_K_M GGUF (not mirrored by us); [EXL3 pack](https://huggingface.co/hyukudan/Nemotron-3.5-Bolt-E4B-EXL3); [MTP drafter](https://huggingface.co/hyukudan/Nemotron-3.5-Bolt-E4B-MTP-Drafter) |
 | MiniMax H3 (audio + video) | single or pair, opt-in build | dense reference; FAST levers each with its own flag | 128 GB per node | not published by us; upstream [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3/tree/54472221d27c695fca9621b0c3ed52f06c4af707) ([files](docs/models/minimax-h3/README.md#install-and-run)) |
 | MiniMax-H3-Image (int8 or W4A8) | single or pair (`strix-h3-image`), opt-in build | GPU VAE; `--parallel sequence` for one image, `request` for several | 128 GB per node | not published by us; upstream [Comfy-Org/MiniMax-H3-Image](https://huggingface.co/Comfy-Org/MiniMax-H3-Image/tree/0bb149f51e3156ed4b90dd45d5620346bfe1df8f) |

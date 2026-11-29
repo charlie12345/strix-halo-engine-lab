@@ -143,7 +143,9 @@ bandwidth bottleneck among the memory-admitted cuts). Bandwidth predictions requ
 Strix Halo 128 + Gorgon Halo 192 pair can use both capacity defaults. Strix Halo supplies 117.19 GiB of observed
 GPU-visible memory, and the 192 GiB rank has more room for KV state and resident weights. With equal or incomplete
 bandwidth data, the planner keeps the existing cut when it fits. Unequal known bandwidth can move layers toward the
-faster rank within the memory limits.
+faster rank within the memory limits. This policy applies to layer-cut routes that bind
+the shared planner. Tensor and expert splits keep the geometry declared by their model
+and exchange contract. See [device profiles and rank splits](engine/topology.md#device-profiles-and-rank-splits).
 
 ## Measured plan data
 

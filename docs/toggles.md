@@ -30,7 +30,9 @@ arithmetic in the regimes covered by its receipts. TURBO is opt-in and inherits 
 FAST rows. A TURBO addition needs evidence of a gain over FAST in that regime. The model's
 omitted-profile preset is separate from the explicit `default` alias. Some backends project
 TURBO onto their FAST column. The model manifests and native profile tables define the
-effective defaults.
+effective defaults. Select tiers and levers at runtime from one build. Each lever's own
+switch restores its incumbent in the selected tier. See the route notes for switches
+read at process start and the conditions under which a lower-tier choice is used.
 
 | Model | Omitted profile in model data | Tier and backend details |
 |---|---|---|
@@ -75,7 +77,8 @@ the resolved tier, the regime band and the backend but is still an explicit opti
 
 - EXACT: exact levers only, the result stays bit-exact. FAST: exact levers plus lossy levers whose gate v2 verdict is
   pass. TURBO: everything, each lossy line with its stated quality. A lever of a looser tier is never switched on.
-- KV precision is not touched: it stays the tier preset's own toggle (OFF in EXACT and FAST, ON in TURBO).
+- The all-on bundle leaves KV precision to the route's tier policy or explicit `--kv`
+  setting. See [KV formats and defaults](architecture/07-state-kv-and-recurrence.md#shared-kv-and-tier-policy).
 - Output: `all-on: tier=... backend=... levers=N`, then one line per lever,
   `lever NAME source=default|all-on|refused [reason=...]`. `refused` carries the reason: incompatible with another
   lever, a missing requirement, a band the lever is not qualified for, a failed or pending gate, an unmet

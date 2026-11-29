@@ -53,13 +53,32 @@ prefix reuse. Cache identity and rank agreement include the effective KV precisi
 
 On routes that expose the shared KV control, use `--kv native|fp32|fp16|bf16|fp8|int8`
 or the equivalent server configuration key `kv`. EXACT uses the native storage of the
-reference, including any model-defined quantization. FAST starts with native storage;
-a change to its KV arithmetic needs a qualified lever for the regime. TURBO can select
-FP8 through a model preset or an admitted tier default. The route keeps native storage
-when its optional FP8 default is unavailable. An explicit unsupported value is refused.
-For example, Qwen3.8-27B CUDA presets use native BF16 in EXACT and FAST and request
-FP8 in TURBO. Inspect the effective precision, storage form and source in the route's
-configuration or receipt. [Shared KV precision resolver](../../include/strix/session/kv_precision.hpp).
+reference, including any model-defined quantization. FAST starts with native storage
+and can select a bit-changing KV lever after gate v2 and timing qualification.
+TURBO can request FP8, or use an admitted eight-bit policy that prefers FP8 then
+the backend's INT8 form and finally native storage. Explicit unsupported values
+are refused. Inspect the effective precision, form and source in the configuration
+or `strix-kv` receipt. [Shared KV precision resolver](../../include/strix/session/kv_precision.hpp).
+
+| Format | Model-route behavior |
+| --- | --- |
+| BF16 | Native reference storage on Qwen3.8-27B HIP and CUDA. Use `--kv bf16` on bindings that expose it. |
+| FP8 | An admitted route can use token-scaled E4M3. Dense Qwen CUDA can select the FP8 shadow and matching decode attention together in its qualified TURBO regime. |
+| INT8 | Group-scaled signed KV. Dense Qwen HIP reads an Int8G16 shadow through split-K. It retains the BF16 master, so this lever reduces read bandwidth without reducing allocation. |
+| INT4 | Planned as a model-route KV option. Shared quantized read fixtures already cover the format. |
+| NVFP4 | Shared read fixtures exist and resident sidecars and paged reads are in integration. The model-route KV option remains planned, pending route admission and qualification. |
+
+At the integration base, Qwen3.8-27B HIP uses the exact BF16 walk in EXACT, BF16
+split-K in FAST and the Int8G16 shadow in TURBO. The incoming INT8 promotion changes
+the HIP decode and speculative CLI FAST default to mixed Int8G16 and BF16 and
+keeps INT8 in TURBO. It reads tiles overlapping the first 256 sink positions or
+the last 256 visible positions from BF16 and reads the other tiles from INT8.
+The boundary is tile-granular and follows each query's position.
+`STRIX_KV8_BF16_HEAD` and `STRIX_KV8_BF16_TAIL` override the policy at runtime.
+`0` for both reads the whole shadow. In FAST, `--kv bf16` keeps BF16 split-K.
+`--decode-attn exact` restores the exact walk when used without a conflicting KV
+request. The promoted FAST preset reports `source=fast-default`.
+[HIP tier defaults and qualification scope](../models/qwen3.8-27b/README.md#tier-defaults).
 
 The shared quantized read contract covers mapped rows, independent key/value scales
 and causal and window masking. HIP binds IU8/IU4 products and CUDA binds INT8,

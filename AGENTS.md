@@ -21,8 +21,11 @@ pass; theoretical throughput and external results do not establish local qualifi
 
 # Shared code first (all engines)
 
-Every improvement that can apply to more than one engine is implemented once, in shared code, and
-each engine only adapts it. This is the default for new work, not a later refactor.
+Models are specifications on the shared core. Keep all reusable execution, including device
+kernels, loading, KV and state, placement, speculation and serving, in its shared owner.
+A model adds data and thin family bindings. Private engines and duplicate implementations
+of shared operations are prohibited. Bind the model's drafter by default on every generation path, with runtime
+admission and an explicit target-only switch.
 
 - Shared homes: `src/core` (linear/integer/IU4 kernels and plans), `src/moe_core` (MoE routing,
   grouped GEMM, activation quantisation policies), `src/attn_core` (attention kernels),
@@ -98,8 +101,9 @@ reason why the specification and shared components cannot express the model's re
   shows it faster than FAST, so TURBO is never slower than FAST. Explicit opt-in, never a default.
   A lever that passes the FAST gate belongs in FAST.
 - Levers are data (name, versioned identity, receipts, regime, default per tier, off switch). The
-  server and the CLI resolve through the same code; a parity test covers it. A lever that wins in
-  some regimes ships with per-regime selection, not a global switch.
+  server and CLI resolve through the same code and a parity test covers it. Record a qualified
+  value as the default in its measured regime, with an individual runtime switch to restore the
+  incumbent. Use one build for every tier and lever setting. EXACT admits only bit-exact levers.
 
 ## Quality gate for FAST levers
 
@@ -159,16 +163,19 @@ stage declaration. See "Shared code first".
 
 ## Route to main
 
+Use one integration branch for each integration batch. Fold shared owners before their model
+bindings in that branch and qualify the resulting tree together.
+
 A change merges only with: an independent review that says GO, identity proof for every engine
 whose shared code changed, a clean build under the public CI warning set
 (`-Wall -Wextra -Wpedantic -Wconversion -Wshadow -Werror`), and green CI. Pull request text
 carries `Docs:` and `Home:` lines, numbers only from receipts on the tree being merged, and no
-laboratory paths.
+laboratory paths. Publish README performance numbers from merged main receipts only.
 
 # Production defaults for humans and coding agents
 
-The fast path is the default for all five public engines. Start with the plain command; let the
-resolver select qualified production settings. Do not pass legacy opt-in organization flags that
+The model preset selects the production tier. Start with the plain command and let the
+resolver select qualified production settings for the route. Do not pass legacy opt-in organization flags that
 are already defaults: they can force an explicit route and decline the automatic one.
 
 | Engine | Recommended command / contract | Inspect | Baseline |
@@ -233,8 +240,10 @@ bash scripts/bench/bench.sh run --engine E --only exactness --suite quick --json
 Use an engine key reported as available by `list`. Verdicts are `EXACT`, `MISMATCH` and `NO-REFERENCE`;
 missing reference data is not an exactness pass. A `pending-publication` engine reports a skipped run.
 
-For A/B, change one off switch at a time, preserve model/profile/state/capacity, restart startup-cached
-readers and both ranks as needed, verify tokens/digests first, then compare medians from interleaved runs.
+For A/B, change one off switch at a time, preserve model/profile/state/capacity, and restart
+startup-cached readers and both ranks as needed. Discard the first request after each load
+from the timed comparison. Verify tokens and digests before comparing medians from
+interleaved runs.
 Do not add individual gains from different workloads or call a changed numerical identity bit-identical.
 Qwen long-context answers are checked with `tools/qualification/longctx_fidelity/` (generator ground truth,
 CPU tests first; its README states what a pilot does and does not establish). Keep comparative-runtime

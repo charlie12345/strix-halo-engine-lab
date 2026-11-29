@@ -238,6 +238,7 @@ Optional RTX PRO 6000 (96 GB) routes: DeepSeek standalone, DeepSeek RTX + pair, 
 GLM on one card (draft). See [using a discrete GPU](docs/discrete-gpu.md).
 
 Every switch, its default and when other hardware wants a different value: [toggles](docs/toggles.md).
+Optional quality levers (off by default, EXACT unchanged): [adaptive depth and selective lookahead](docs/quality/adaptive-depth.md).
 
 ## Image input
 

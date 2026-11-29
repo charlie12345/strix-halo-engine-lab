@@ -24,6 +24,8 @@ declares its defaults; the switch is the only thing that turns SCL on.
 
 ## Status
 
+See also [adaptive depth](../quality/adaptive-depth.md).
+
 The shared arithmetic (trigger, contrast, lookahead plan and choice, LoopCD) lives in
 `include/strix/quality/scl.hpp` with host tests (`strix-scl-host-tests`). It is not yet bound to an
 engine's decode loop, so no quality or speed result exists. A quality claim needs the paired

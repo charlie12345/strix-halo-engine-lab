@@ -133,6 +133,11 @@ void edit_copy_tests() {
     SP_CHECK(emitted == (std::vector<std::uint32_t>{7, 42}) && edit.tokens() == history.size() + 2U,
              "reject a substituted field and commit only the verified prefix and correction");
 
+    config.min_match = 3;
+    sp::ContextProposer strict(config);
+    strict.commit(history);
+    SP_CHECK(strict.propose({}, 8).tokens.empty(), "two literal anchors cannot meet a longer minimum match");
+    config.min_match = 2;
     config.edit_copy_scan = 64;
     auto long_history = history;
     long_history.insert(long_history.begin() + 7, 48U, 99U);

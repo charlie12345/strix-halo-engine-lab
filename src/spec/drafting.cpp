@@ -96,7 +96,8 @@ Proposal ContextProposer::propose(std::span<const std::uint32_t> extra, std::uin
 // agree on the continuation. At a differing position each must repeat its own field, which the proposal replaces
 // with the current field. All examples are disjoint, and the proposal stops at the first unexplained difference.
 void ContextProposer::propose_edit(Proposal& out, std::size_t max_len) const {
-    if (config_.edit_copy_scan == 0U || max_len < 2U) return;
+    constexpr std::uint32_t literal_anchors = 2;
+    if (config_.edit_copy_scan == 0U || config_.min_match > literal_anchors || max_len < 2U) return;
     const auto end = index_->tokens();
     const auto first = end - std::min<std::uint64_t>(config_.edit_copy_scan, end - index_->oldest());
     constexpr std::uint64_t header = 3;
@@ -134,7 +135,7 @@ void ContextProposer::propose_edit(Proposal& out, std::size_t max_len) const {
         }
         if (n >= 2U && substituted) {
             out.tokens.assign(continuation.begin(), continuation.begin() + static_cast<std::ptrdiff_t>(n));
-            out.match_length = 2;
+            out.match_length = literal_anchors;
             out.distance = current - recent;
             return;
         }

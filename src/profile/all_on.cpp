@@ -175,13 +175,16 @@ std::string unmet_need(const Lever& lever, const Query& query) {
 // The measured losing regime the band falls in ("" when none): a band without a length overlaps every length.
 std::string slower_defect(const Lever& lever, const Band& band) {
     for (const auto& slower : lever.slower) {
-        if (band.phase != Phase::any && slower.phase != Phase::any && band.phase != slower.phase) continue;
-        if (slower.tokens && band.tokens && (*band.tokens < slower.tokens->first || *band.tokens > slower.tokens->second))
+        const bool other_phase = band.phase != Phase::any && slower.phase != Phase::any && band.phase != slower.phase;
+        // A whole-run switch also changes the phase outside the selected band. Its context is unknown.
+        if (other_phase && lever.phase != Phase::any) continue;
+        if (!other_phase && slower.tokens && band.tokens &&
+            (*band.tokens < slower.tokens->first || *band.tokens > slower.tokens->second))
             continue;
         std::string text = "measured slower in " + std::string(phase_word(slower.phase)) +
                            (slower.tokens ? " " + range_word(*slower.tokens) + " tokens" : std::string{});
         if (!slower.receipt.empty()) text += " (" + slower.receipt + ")";
-        if (slower.tokens && !band.tokens) text += "; a --all-on-band length outside it applies it";
+        if (slower.tokens && !band.tokens && !other_phase) text += "; a --all-on-band length outside it applies it";
         return text;
     }
     return {};

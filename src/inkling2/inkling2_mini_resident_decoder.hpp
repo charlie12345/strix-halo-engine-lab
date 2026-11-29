@@ -374,6 +374,14 @@ public:
             mixed_history_.resize(slot_capacity_);
             mixed_kv_.resize(slot_capacity_);
         }
+        ++mixed_calls_;
+        mixed_rows_ += total;
+        mixed_lanes_ += lanes.size();
+        if (mixed_calls_ == 1U || mixed_calls_ % 64U == 0U)
+            std::fprintf(stderr, "Inkling mixed pass calls=%llu lanes=%llu rows=%llu passes=%llu
+",
+                         static_cast<unsigned long long>(mixed_calls_), static_cast<unsigned long long>(mixed_lanes_),
+                         static_cast<unsigned long long>(mixed_rows_), static_cast<unsigned long long>(mixed_passes_));
         std::size_t lane = 0, row = 0;
         while (lane < lanes.size()) {
             std::size_t end = lane, rows = 0;
@@ -2051,7 +2059,7 @@ private:
     std::vector<unsigned> mixed_slots_;
     std::vector<std::unique_ptr<mini_gpu::Buffer<float>>> mixed_history_;
     std::vector<std::unique_ptr<mini_gpu::Buffer<std::uint16_t>>> mixed_kv_;
-    std::uint64_t mixed_passes_ = 0;
+    std::uint64_t mixed_passes_ = 0, mixed_calls_ = 0, mixed_rows_ = 0, mixed_lanes_ = 0;
 #endif
     void taps_skip_group(std::span<const unsigned> slots) noexcept {
         if (!draft_taps_.span().empty() && std::ranges::find(slots, 0U) != slots.end()) slot0_taps_stale_ = true;

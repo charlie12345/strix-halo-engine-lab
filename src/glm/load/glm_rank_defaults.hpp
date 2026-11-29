@@ -591,15 +591,14 @@ inline Effective resolve(const Request& r, const EnvGet& env, const ModelFacts& 
     else if (r.xch == "xfer") e.max_rows = {"4096", "auto-4096-xfer"};
     else if (e.prefill == "ref") e.max_rows = {"4096", "auto-4096-ref"};
     else e.max_rows = {"8192", "auto-8192"};
-    for (const auto& it : env_items()) {
-        const auto v = strix::profile::resolve_default(it, e.baseline, env);
+    strix::profile::for_each_default(env_items(), e.baseline, env, [&](const EnvItem& it, const auto& v) {
         using Source = strix::profile::DefaultSource;
         e.env[it.env] = {v.value, v.source == Source::env || v.source == Source::cli ? "explicit" :
                                 v.source == Source::baseline ? "baseline" : "default"};
         // Prefill variant selectors: an unknown value fails here, at startup, instead of
         // silently selecting the default inside the engine.
         if (const auto* p = strix::glm::pf::pf_variant_find(it.env)) (void)strix::glm::pf::pf_variant_parse(*p, v.value.c_str());
-    }
+    });
     // Split frames are cut by the publishing producers on the fused boundary (engine split_on gate): with either one
     // resolved off the engine never splits, so the effective policy is off and the receipt says so.
     if (e.split_policy.mode != strix::xport::SplitFramePolicy::Mode::off &&

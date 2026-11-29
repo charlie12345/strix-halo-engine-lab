@@ -1225,6 +1225,10 @@ inline DefaultValue resolve_default(const DefaultItem& row, bool baseline, const
     if (baseline && row.in_baseline) return {row.off, DefaultSource::baseline};
     return {row.on, DefaultSource::on};
 }
+template <class Visit>
+void for_each_default(std::span<const DefaultItem> rows, bool baseline, const Lookup& env, Visit&& visit) {
+    for (const auto& row : rows) visit(row, resolve_default(row, baseline, env));
+}
 using Pairs = std::vector<std::pair<std::string, std::string>>;
 // Where an identity-variant request came from (receipt provenance only: every origin is admitted by the same rule).
 enum class VariantOrigin { cli, toml, serve };

@@ -456,10 +456,9 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& raw_
                          (baseline && !set(value) ? "baseline" : strix::lever::origin_name(xport.origin)) + ")";
     }
     if (baseline) {
-        for (const auto& row : default_items()) {
-            const auto value = strix::profile::resolve_default(row, true, env);
+        strix::profile::for_each_default(default_items(), true, env, [&](const auto& row, const auto& value) {
             if (value.source == strix::profile::DefaultSource::baseline) put(row.env, value.value);
-        }
+        });
         r.args = std::move(user);
         resolve_sessions(app, r, env, probe, true);
         return r;

@@ -583,6 +583,8 @@ inline typename Backend::Status enqueue_visit(
         activated.rebase_to = workspace.activation.data();
         activated.gate_cap = Config::Activation::gate_cap;
         activated.up_cap = Config::Activation::up_cap;
+        if constexpr (requires { Config::Activation::form; })
+            activated.activation = Config::Activation::form;
         auto rebased = down;
         rebased.rebase_from = workspace.bf16.data();
         rebased.rebase_to = workspace.activation.data();
@@ -646,6 +648,15 @@ struct SoftcappedSwigluBf16 {
     static constexpr float up_cap = Caps::up;
     static constexpr auto launch = [](const expert_activation::Args& args, auto stream) {
         return expert_activation::launch(args, Caps::gate, Caps::up, stream);
+    };
+};
+
+struct GeluTanhBf16 {
+    static constexpr auto form = expert_activation::Form::gelu_tanh;
+    static constexpr float gate_cap = 0.0F, up_cap = 0.0F;
+    static constexpr auto launch = [](expert_activation::Args args, auto stream) {
+        args.form = form;
+        return expert_activation::launch(args, gate_cap, up_cap, stream);
     };
 };
 

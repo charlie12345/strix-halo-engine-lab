@@ -71,6 +71,7 @@ struct Args {
     float* output;
     unsigned experts, hidden, intermediate;
     float gate_cap, up_cap;
+    expert_activation::Form activation_form = expert_activation::Form::softcapped_swiglu;
 };
 
 struct StepArgs {
@@ -95,7 +96,7 @@ inline bool fits(const Args& a) {
            a.experts >= TopK && a.hidden >= k && a.hidden <= max_columns && a.hidden % k == 0U &&
            a.intermediate >= k && a.intermediate <= max_columns && a.intermediate % k == 0U &&
            std::uint64_t{TopK} * a.intermediate <= std::numeric_limits<std::size_t>::max() / sizeof(std::uint16_t) &&
-           std::isfinite(a.gate_cap) && a.gate_cap > 0.0F && std::isfinite(a.up_cap) && a.up_cap > 0.0F;
+           expert_activation::fits_form(a.activation_form, a.gate_cap, a.up_cap);
 }
 
 // Several routed rows in one launch (decode verify windows, short chunks): row r reads input + r * hidden, ids and
@@ -1145,7 +1146,10 @@ __device__ __forceinline__ void gate_up_assignment(Args args, unsigned assignmen
         for (unsigned i = 0; i < GateColumns; ++i) {
             if (i >= live) break;
             activation_row[col + i] =
-                activation::activate_bf16(swiglu, pair[i], pair[GateColumns + i]);
+                args.activation_form == expert_activation::Form::gelu_tanh
+                    ? expert_activation::encode<expert_activation::Form::gelu_tanh, activation::DeviceMath>(
+                          pair[i], pair[GateColumns + i], 0.0F, 0.0F)
+                    : activation::activate_bf16(swiglu, pair[i], pair[GateColumns + i]);
         }
     }
 }
@@ -1533,7 +1537,10 @@ __global__ __launch_bounds__(kThreads) void gate_up_union(Args args, unsigned ro
 #pragma unroll
                 for (unsigned i = 0; i < GateColumns; ++i) {
                     if (i >= live) break;
-                    activation_row[col + i] = activation::activate_bf16(swiglu, pair[n][i], pair[n][GateColumns + i]);
+                    activation_row[col + i] = args.activation_form == expert_activation::Form::gelu_tanh
+                        ? expert_activation::encode<expert_activation::Form::gelu_tanh, activation::DeviceMath>(
+                              pair[n][i], pair[n][GateColumns + i], 0.0F, 0.0F)
+                        : activation::activate_bf16(swiglu, pair[n][i], pair[n][GateColumns + i]);
                 }
             }
         }

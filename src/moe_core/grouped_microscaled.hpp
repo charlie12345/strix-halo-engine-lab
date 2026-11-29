@@ -105,6 +105,13 @@ struct ImageTileBinding {
 // Gate-up with the expert activation as the tile epilogue: the CTA owns gate columns [64 x, 64 x + 64) and the matching
 // up columns (+ outputs / 2), and stores activate_bf16(gate sum, up sum) -- the bits the FP32 [gate | up] image plus
 // expert_activation::launch would store -- at row r, column c of the tile's activation rows.
+inline bool fits_activated_form(const Args& args) {
+    return args.activation == expert_activation::Form::gelu_tanh ||
+           (args.activation == expert_activation::Form::softcapped_swiglu &&
+            args.gate_cap > 0.0F && args.up_cap > 0.0F);
+}
+
+template <expert_activation::Form Activation>
 struct ActivationPair {
     static constexpr bool kPaired = true;
     unsigned half;
@@ -115,12 +122,12 @@ struct ActivationPair {
 #if defined(__clang__)
 #pragma clang fp contract(off) reassociate(off)
 #endif
-        const moe::SoftcappedSwiglu<expert_activation::detail::DeviceMath> swiglu{gate_cap, up_cap};
-        output[std::size_t{row} * output_row + column] = expert_activation::detail::activate_bf16(swiglu, gate, up);
+        output[std::size_t{row} * output_row + column] =
+            expert_activation::encode<Activation, expert_activation::detail::DeviceMath>(gate, up, gate_cap, up_cap);
     }
 };
 
-template <packed::MatrixFormat Format>
+template <packed::MatrixFormat Format, expert_activation::Form Activation>
 struct ActivatedTileBinding {
     using Args = grouped_microscaled::Args;
     using Store = gemm::RawStore;
@@ -128,7 +135,7 @@ struct ActivatedTileBinding {
         gemm::Args shape;
         Store store;
         packed::PackedOperand<Format> weights;
-        ActivationPair pair;
+        ActivationPair<Activation> pair;
     };
 
     __device__ static __forceinline__ bool active(const Args& args, unsigned tile) {
@@ -336,9 +343,11 @@ inline hipError_t launch_image(const DownImageArgs& args, hipStream_t stream) {
 template <packed::MatrixFormat Format>
 inline hipError_t launch_activated(const Args& args, hipStream_t stream) {
     if (!fits(args) || !args.pair_rows || !args.rebase_from || !args.rebase_to || (args.outputs / 2U) % 64U != 0U ||
-        !(args.gate_cap > 0.0F) || !(args.up_cap > 0.0F) || args.form != Form::bf16_tile)
+        !fits_activated_form(args) || args.form != Form::bf16_tile)
         return hipErrorInvalidValue;
-    return launch_tiles<ActivatedTileBinding<Format>>(args, stream);
+    if (args.activation == expert_activation::Form::gelu_tanh)
+        return launch_tiles<ActivatedTileBinding<Format, expert_activation::Form::gelu_tanh>>(args, stream);
+    return launch_tiles<ActivatedTileBinding<Format, expert_activation::Form::softcapped_swiglu>>(args, stream);
 }
 
 // launch / launch_activated with the input rows read in place (IndirectArgs): the same bits as on the gathered copy.
@@ -352,9 +361,11 @@ inline hipError_t launch_indirect(const IndirectArgs& args, hipStream_t stream) 
 template <packed::MatrixFormat Format>
 inline hipError_t launch_activated_indirect(const IndirectArgs& args, hipStream_t stream) {
     if (!fits_indirect(args) || !args.pair_rows || !args.rebase_from || !args.rebase_to || (args.outputs / 2U) % 64U != 0U ||
-        !(args.gate_cap > 0.0F) || !(args.up_cap > 0.0F) || args.form != Form::bf16_tile)
+        !fits_activated_form(args) || args.form != Form::bf16_tile)
         return hipErrorInvalidValue;
-    return launch_tiles<IndirectRows<ActivatedTileBinding<Format>>>(args, stream);
+    if (args.activation == expert_activation::Form::gelu_tanh)
+        return launch_tiles<IndirectRows<ActivatedTileBinding<Format, expert_activation::Form::gelu_tanh>>>(args, stream);
+    return launch_tiles<IndirectRows<ActivatedTileBinding<Format, expert_activation::Form::softcapped_swiglu>>>(args, stream);
 }
 
 #endif

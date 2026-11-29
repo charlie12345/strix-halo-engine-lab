@@ -16,11 +16,19 @@
 #include <cuda_runtime.h>
 #endif
 
+#if defined(__HIPCC__) || defined(__CUDACC__)
+#define STRIX_EXPERT_ACT_HD __host__ __device__
+#else
+#define STRIX_EXPERT_ACT_HD
+#endif
+
 namespace strix::moe_core::expert_activation {
 
 // The first GEMM emits rows [gate | up] in FP32 accumulation storage.
 // The activation writes BF16 operands for the expert's down GEMM.
 // Strides are in elements. Input and output allocations must not overlap.
+using Form = moe::ExpertActivation;
+
 struct Args {
     const float* gate_up{};
     std::uint16_t* output{};
@@ -29,6 +37,7 @@ struct Args {
     std::size_t gate_up_row{};
     std::size_t output_row{};
     const unsigned* failure{};
+    Form form = Form::softcapped_swiglu;
 };
 
 inline device::LaunchGeometry launch_geometry(std::size_t width, std::size_t rows) {
@@ -38,6 +47,23 @@ inline device::LaunchGeometry launch_geometry(std::size_t width, std::size_t row
     return device::decode_geometry::row_groups(columns, static_cast<unsigned>(std::min(rows, limit)), threads);
 }
 
+inline bool fits_form(Form form, float gate_cap, float up_cap) {
+    if (form == Form::gelu_tanh) return true;
+    return form == Form::softcapped_swiglu &&
+           std::isfinite(gate_cap) && gate_cap > 0.0F && std::isfinite(up_cap) && up_cap > 0.0F;
+}
+
+// Fixed storage contract of the microscaled BF16 down path.
+template <Form Activation, class Math>
+STRIX_EXPERT_ACT_HD inline std::uint16_t encode(float gate, float up, float gate_cap, float up_cap) {
+    using namespace weight::scalar_float;
+    if constexpr (Activation == Form::gelu_tanh) {
+        return bf16_encode(moe::GeluTanh<Math>{}(gate, up));
+    } else {
+        return bf16_encode(moe::SoftcappedSwiglu<Math>{gate_cap, up_cap}(bf16_round(gate), bf16_round(up)));
+    }
+}
+
 inline bool fits(const Args& args, float gate_cap, float up_cap) {
     if (args.rows == 0) return true;
     constexpr auto max_input = std::numeric_limits<std::size_t>::max() / sizeof(float);
@@ -45,7 +71,7 @@ inline bool fits(const Args& args, float gate_cap, float up_cap) {
     return args.gate_up && args.output && args.width != 0 && args.width <= max_input / 2U &&
            args.gate_up_row >= 2U * args.width && args.output_row >= args.width &&
            args.rows <= max_input / args.gate_up_row && args.rows <= max_output / args.output_row &&
-           std::isfinite(gate_cap) && gate_cap > 0.0F && std::isfinite(up_cap) && up_cap > 0.0F;
+           fits_form(args.form, gate_cap, up_cap);
 }
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
@@ -77,7 +103,8 @@ __device__ __forceinline__ std::uint16_t activate_bf16(const moe::SoftcappedSwig
     return weight::scalar_float::bf16_encode(activation(round_linear(gate), round_linear(up)));
 }
 
-static __global__ void activate(const Args args, const moe::SoftcappedSwiglu<DeviceMath> activation) {
+template <Form Activation>
+static __global__ void activate(const Args args, float gate_cap, float up_cap) {
 #if defined(__clang__)
 #pragma clang fp contract(off) reassociate(off)
 #endif
@@ -89,7 +116,7 @@ static __global__ void activate(const Args args, const moe::SoftcappedSwiglu<Dev
         const auto* up = gate + args.width;
         auto* out = args.output + row * args.output_row;
         for (std::size_t col = first; col < args.width; col += step)
-            out[col] = activate_bf16(activation, gate[col], up[col]);
+            out[col] = encode<Activation, DeviceMath>(gate[col], up[col], gate_cap, up_cap);
     }
 }
 
@@ -108,7 +135,12 @@ inline cudaError_t launch(const Args& args, float gate_cap, float up_cap, cudaSt
 #endif
 
     const auto geometry = launch_geometry(args.width, args.rows);
-    detail::activate<<<geometry.grid<dim3>(), geometry.block<dim3>(), 0, stream>>>(args, {gate_cap, up_cap});
+    const auto grid = geometry.grid<dim3>();
+    const auto block = geometry.block<dim3>();
+    if (args.form == Form::gelu_tanh)
+        detail::activate<Form::gelu_tanh><<<grid, block, 0, stream>>>(args, gate_cap, up_cap);
+    else
+        detail::activate<Form::softcapped_swiglu><<<grid, block, 0, stream>>>(args, gate_cap, up_cap);
 #if defined(__HIPCC__)
     return hipGetLastError();
 #else
@@ -119,3 +151,5 @@ inline cudaError_t launch(const Args& args, float gate_cap, float up_cap, cudaSt
 #endif
 
 }  // namespace strix::moe_core::expert_activation
+
+#undef STRIX_EXPERT_ACT_HD

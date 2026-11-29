@@ -1,5 +1,7 @@
 #pragma once
 
+#include "strix/moe/activation_policy.hpp"
+
 #include "strix/weight/formats/microscaled.hpp"
 
 #include <cmath>
@@ -104,6 +106,7 @@ struct Args {
     const TileRows* pair_rows{};
     float gate_cap{};
     float up_cap{};
+    moe::ExpertActivation activation = moe::ExpertActivation::softcapped_swiglu;
     Decode decode{Decode::reference};
     Schedule schedule{Schedule::automatic};
     Form form{Form::bf16_tile};

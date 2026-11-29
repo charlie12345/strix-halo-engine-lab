@@ -1250,7 +1250,8 @@ void shared_ledger_prestart() {
     {
         std::vector<std::uint64_t> erased;
         PageLedger ledger([&](auto pages) { erased.insert(erased.end(), pages.begin(), pages.end()); });
-        const std::array<std::uint64_t,2> a{5,6}, b{6};
+        const std::array<std::uint64_t,2> a{5,6};
+        const std::array<std::uint64_t,1> b{6};
         ledger.acquire(a); ledger.acquire(b);
         ledger.drop(b);
         expect(erased.empty() && ledger.owners(6) == 1U, "a page leaves memory only with its last owner");

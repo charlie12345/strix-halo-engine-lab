@@ -2,7 +2,9 @@
 # DraftSession adapter; optional HIP device drafter. Included by the gemma4_*.cmake glob after gemma4_c/d2.
 if(TARGET strix_gemma4_dflash)
     # EAGLE fallback + MTP assistant (primary, src/gemma4/eagle/mtp) host code.
-    add_library(strix_gemma4_eagle STATIC src/gemma4/eagle/host.cpp src/gemma4/eagle/session.cpp
+    add_library(strix_gemma4_eagle STATIC src/spec/eagle/host.cpp
+    src/gemma4/eagle/assets.cpp
+    src/gemma4/eagle/target_cycle.cpp src/gemma4/eagle/session.cpp
         src/gemma4/eagle/mtp/host.cpp src/gemma4/eagle/mtp/session.cpp)
     target_link_libraries(strix_gemma4_eagle PUBLIC strix_gemma4_dflash strix_gemma4_model)
     if(MSVC)

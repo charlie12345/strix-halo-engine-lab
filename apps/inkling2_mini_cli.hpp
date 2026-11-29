@@ -34,6 +34,7 @@ struct Options {
     const char* gate_arm{};
     unsigned gate_rows{};
     std::optional<unsigned> forced_verify_rows;
+    bool verify_compare{};
     std::optional<session::HeadGateMode> gate_mode;
     std::optional<bool> step_graphs;
     MiniWeightOptions weights;
@@ -77,6 +78,9 @@ inline Options parse(int argc, char** argv, const serve::SerialGenerationFamily&
             else if (argument == "--verify-rows" && backend == "cuda") {
                 if (options.forced_verify_rows) throw std::invalid_argument("duplicate --verify-rows");
                 options.forced_verify_rows = core::parse_u32(value());
+            } else if (argument == "--verify-compare" && backend == "cuda") {
+                if (options.verify_compare) throw std::invalid_argument("duplicate --verify-compare");
+                options.verify_compare = true;
             } else if (argument == "--gate-rows") {
                 options.gate_rows = core::parse_u32(value());
                 if (options.gate_rows < 2U) throw std::invalid_argument("--gate-rows must be at least 2");
@@ -103,6 +107,8 @@ inline Options parse(int argc, char** argv, const serve::SerialGenerationFamily&
                  generation.sampling_requested))
         throw std::invalid_argument("gate mode takes no prompt, --tokenize, --generate, --logits or sampling options");
     options.tier = resolve_mini_profile(options.weights, native && !generation.tokenize_file);
+    if (options.verify_compare && !options.forced_verify_rows)
+        throw std::invalid_argument("--verify-compare requires --verify-rows");
     if (options.forced_verify_rows) {
         const auto rows = *options.forced_verify_rows;
         if (rows == 0U || rows > kMiniMaxVerifyRows || (rows & (rows - 1U)) != 0U)

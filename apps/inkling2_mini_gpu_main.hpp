@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -443,7 +444,21 @@ inline void run_forced_verify(const char* checkpoint, const Options& options) {
         std::min(generation.prefill_chunk, static_cast<unsigned>(prefix.size())), true, false, {}, rows);
     (void)decoder.prefill(prefix);
     std::vector<float> logits(std::size_t{rows} * kOutputVocabulary);
-    (void)decoder.forward_rows(forced.data(), rows, MiniResidentDecoder::LogitRows::all, logits);
+    const auto staged = decoder.forward_rows(forced.data(), rows, MiniResidentDecoder::LogitRows::all, logits);
+    if (options.verify_compare) {
+        std::vector<unsigned> top(rows);
+        decoder.read_top(staged, rows, top.data());
+        decoder.reset_gate_session();
+        (void)decoder.prefill(prefix);
+        std::vector<float> serial(kOutputVocabulary);
+        for (unsigned row = 0; row < rows; ++row) {
+            const auto pick = decoder.decode(forced[row], serial);
+            const auto actual = logits.data() + std::size_t{row} * kOutputVocabulary;
+            if (pick != top[row] || std::memcmp(actual, serial.data(), serial.size() * sizeof(float)) != 0)
+                throw std::runtime_error("Inkling forced verify differs from serial at row " + std::to_string(row));
+        }
+        std::cout << "Inkling forced verify: " << rows << " rows match serial logits and token picks bitwise\n";
+    }
     session::write_logits(generation.logits, logits);
 }
 #endif

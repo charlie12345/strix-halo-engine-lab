@@ -189,9 +189,11 @@ void decode_kv_resolution() {
     const auto fast_split = hp::resolve_decode_kv(p::Name::fast, with({"--decode-attn", "split"}));
     require(fast_split.split && !fast_split.kv8, "decode kv: fast --decode-attn split = split over BF16");
     const auto turbo = hp::resolve_decode_kv(p::Name::turbo, {});
-    require(turbo.kv8 && turbo.split && turbo.kv.form == "kv-shadow-i8g16-v1" &&
+    require(turbo.kv4 && !turbo.kv8 && turbo.split && turbo.kv.form == "kv-shadow-i4g16-v1" &&
                 turbo.kv.source == hp::kvp::Source::tier && turbo.kv.json().find("turbo-default") != std::string::npos,
-            "decode kv: turbo default = int8 shadow, receipt names the tier default");
+            "decode kv: turbo default = int4 shadow (gate v2 TURBO PASS), receipt names the tier default");
+    const auto turbo8 = hp::resolve_decode_kv(p::Name::turbo, with({"--kv", "int8"}));
+    require(turbo8.kv8 && !turbo8.kv4 && turbo8.kv.form == "kv-shadow-i8g16-v1", "decode kv: turbo --kv int8 switches back");
     const auto fast_off = hp::resolve_decode_kv(p::Name::fast, with({"--decode-attn", "exact"}));
     require(!fast_off.split && !fast_off.kv8, "decode kv: fast --decode-attn exact = exact walk");
     const auto turbo_bf16 = hp::resolve_decode_kv(p::Name::turbo, with({"--kv", "bf16"}));

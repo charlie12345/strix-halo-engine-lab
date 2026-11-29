@@ -82,6 +82,28 @@ The description is checked against what each engine actually reads; nothing here
 The adapters compare against compiled names, dimensions and templates. Changing the name or a dimension in a TOML and
 adding a registry row therefore does not make a different size run.
 
+### External safetensors shards
+
+GLM and MiniMax packs can reference external shards in `model.safetensors.index.json`.
+For every `weight_map` path outside the pack, including paths resolved through
+symlinks, add a `shard_integrity` entry keyed by the exact path used in `weight_map`.
+Replace the example size and lowercase SHA-256 with values from the approved artifact.
+
+```json
+{
+  "weight_map": { "tensor.name": "../weights/shard.safetensors" },
+  "shard_integrity": {
+    "../weights/shard.safetensors": {
+      "bytes": 123456,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  }
+}
+```
+
+Internal shards may also declare integrity. Verification reads the selected
+shard before indexing and rejects a size or digest mismatch at admission.
+
 ### Commands
 
 From the repository root, host only (no GPU, no model files):

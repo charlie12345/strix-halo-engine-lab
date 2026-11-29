@@ -1,4 +1,5 @@
 #pragma once
+#include "strix/weight/shard_integrity.hpp"
 // GLM pack inventory and tensor bindings for the shared safetensors reader.
 #include "glm_json.hpp"
 
@@ -41,7 +42,7 @@ public:
 private:
     // [pos, pos + n) of shard `file`: O_DIRECT through the bounce, or buffered (no readahead) + DONTNEED.
     void read_at(std::uint32_t file, std::uint64_t pos, std::uint64_t n, void* dst);
-    void open_shards(const std::vector<std::string>& files);
+    void open_shards(const std::vector<weight::PackShard>& files);
     std::string dir_;
     std::vector<int> fds_;
     std::vector<int> direct_;  // 1 if opened with O_DIRECT

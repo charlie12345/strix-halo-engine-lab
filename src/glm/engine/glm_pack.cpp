@@ -41,13 +41,14 @@ PackReader::PackReader(std::string dir) : dir_(std::move(dir)) {
     const std::string index_path = dir_ + "/model.safetensors.index.json";
     std::ifstream manifest(index_path, std::ios::binary);
     std::set<std::string> listed;
-    for (const auto& entry : weight::read_safetensors_weight_map(manifest, index_path))
-        listed.insert(entry.second);
-    std::vector<std::string> files(listed.begin(), listed.end());
+    const auto spec = weight::read_safetensors_manifest(manifest, index_path);
+    for (const auto& entry : spec.weights) listed.insert(entry.second);
+    std::vector<weight::PackShard> files;
+    for (const auto& name : listed) files.push_back(spec.shard(dir_, name));
     // The shipped MTP layer may live beside the indexed trunk.
     constexpr const char* auxiliary = "mtp.safetensors";
     if (!listed.contains(auxiliary) && std::filesystem::is_regular_file(std::filesystem::path(dir_) / auxiliary))
-        files.emplace_back(auxiliary);
+        files.push_back(spec.shard(dir_, auxiliary));
     void* p = nullptr;
     if (posix_memalign(&p, io::kAlign, io::kBounce) != 0) throw std::runtime_error("bounce buffer");
     bounce_ = static_cast<std::uint8_t*>(p);
@@ -62,16 +63,19 @@ PackReader::PackReader(std::string dir) : dir_(std::move(dir)) {
 
 // O_DIRECT by default; an O_DIRECT open failure FAILS (strict: no page cache). STRIX_GLM_LOAD_DIRECT=0 = buffered reads
 // without readahead + DONTNEED after every read (advisory; the small index JSON is always read buffered).
-void PackReader::open_shards(const std::vector<std::string>& files) {
+void PackReader::open_shards(const std::vector<weight::PackShard>& files) {
+    const auto root = std::filesystem::canonical(dir_);
     fds_.reserve(files.size());  // the push_backs below cannot throw: no opened fd is ever unowned
     direct_.reserve(files.size());
     const bool want_direct = io::wants_direct(kLoadPolicy);
     for (std::uint32_t f = 0; f < files.size(); ++f) {
-        const std::string path = dir_ + "/" + files[f];
+        const auto& shard = files[f];
+        const auto path = shard.path.string();
         const auto file = io::open(path, kLoadPolicy, want_direct);
         fds_.push_back(file.fd);
         direct_.push_back(file.direct ? 1 : 0);
-        const auto index = weight::index_open_safetensors(file.fd, path, files[f]);
+        const auto identity = weight::verify_open_shard(file, shard, root, kLoadPolicy);
+        const auto index = weight::index_open_safetensors(file.fd, path, shard.name, identity);
         for (const auto& raw : index.tensors) {
             TensorInfo t;
             t.dtype = raw.wire_dtype;

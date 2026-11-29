@@ -1,6 +1,7 @@
 #pragma once
 #include <filesystem>
 #include "strix/file_snapshot.hpp"
+#include "strix/weight/shard_integrity.hpp"
 #include "strix/model_data/minimax_m3_1_flash.hpp"
 #include <map>
 #include <string>
@@ -10,6 +11,7 @@ namespace strix::minimax::assets {
 // Loader resolution is also the authority for session compatibility inventory.
 std::map<std::string, std::filesystem::path> pack_weight_map(const std::filesystem::path& dir, LoaderSnapshot* snapshot = nullptr);
 std::vector<std::filesystem::path> pack_files(const std::filesystem::path& dir, LoaderSnapshot* snapshot = nullptr);
+std::vector<weight::PackShard> pack_shards(const std::filesystem::path& dir, LoaderSnapshot* snapshot = nullptr);
 
 inline std::vector<std::filesystem::path> draft_files(const std::filesystem::path& dir) {
     std::vector<std::filesystem::path> files;

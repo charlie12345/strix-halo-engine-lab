@@ -59,6 +59,8 @@ constexpr ScopeRule scope_rules[] = {
     {"include/strix/minimax", "", true, "public headers of the strix_minimax_* libraries"},
     {"include/strix/session", "", true, "shared contracts and storage APIs consumed by MiniMax"},
     {"include/strix/serve", "session_runtime", false, "shared SessionRuntime API consumed by MiniMax"},
+    {"include/strix/serve", "cohort_", false, "shared cohort scheduler and request state APIs"},
+    {"src/serve", "cohort_", false, "shared cohort scheduler and request state"},
     {"src/session", "", true, "shared queue, storage, backend and prefix owners used by MiniMax"},
     {"apps", "minimax_", false, "strix-minimax-rank / strix-minimax-serve mains"},
     {"src", "minimax_", false, "strix_minimax_msa (minimax_msa.cpp, minimax_moe.cpp)"},
@@ -77,6 +79,10 @@ constexpr const char* exact_scope_files[] = {
     "src/core/fma_rows_chunked.hpp", "src/core/fma_rows_chunked_view.hpp", "src/core/pointwise.hpp",
     "cmake/StrixSession.cmake", "include/strix/serve/engine.hpp",
     "src/serve/engine.cpp", "src/serve/session_runtime.cpp",
+    "include/strix/serve/replicated_cohort.hpp", "src/serve/replicated_cohort.cpp",
+    "include/strix/dist/deadline.hpp", "include/strix/weight/shard_integrity.hpp",
+    "src/weight/posix_read.hpp", "src/weight/readers/pack_integrity.hpp",
+    "src/weight/readers/pack_safetensors.hpp", "src/weight/readers/posix_safetensors.hpp",
     "include/strix/model_data/minimax_m3_1_flash.hpp", "models/minimax-m3.1-flash.toml",
     "include/strix/serve/lane_speculation.hpp", "src/serve/lane_speculation.cpp",
     "include/strix/spec/arm_selector.hpp", "include/strix/spec/block_drafter.hpp",
@@ -472,6 +478,10 @@ void refreshed_selector_proofs() {
         {"prefill-pipe-tail", "src/minimax/moe/mmx_prefill.hip", "v == 1U ? 0x7FU : v >> 1U"},
         {"serve-conversation", "src/minimax/serve/minimax_lead.hpp", R"(flag("STRIX_MM_SERVE_CONVERSATION", false, strix::EnvFlagMatch::exact))"},
         {"serve-conversation", "src/minimax/serve/serve_runtime.cpp", "eng.set_unaligned_resume(conversation_agreed)"},
+        {"serve-cohort", "src/minimax/serve/serve_runtime.cpp", R"(flag("STRIX_MM_SERVE_COHORT", true, strix::EnvFlagMatch::exact))"},
+        {"serve-cohort", "src/minimax/serve/minimax_control.hpp", "(hello.pflags & peer.pflags & kHelloCohortVote) != 0"},
+        {"serve-cohort", "src/minimax/serve/serve_runtime.cpp", "cohort_route = refused == nullptr;"},
+        {"serve-cohort-prefix", "src/minimax/serve/serve_runtime.cpp", "cohort_route && prefix_agreed ? eng.prefill_reuse_rows() : 0U"},
         {"serve-token-memo", "src/minimax/serve/minimax_api.cpp", "TokenMemo::enabled_by_default()"},
         {"serve-token-memo", "src/minimax/serve/minimax_api.cpp", "tokenizer->encode_marked(tail,true,marks)"},
         // Both pair entry points agree through the shared pair hello, which carries the route and profile fingerprints.
@@ -555,7 +565,7 @@ int main(int argc, char** argv) {
         require(argc == 1 || (argc == 2 && (mode == "--require-identity" || mode == "--audit-sources")) ||
                 (argc == 3 && mode == "--audit-sources"),
                 "usage: [--require-identity | --audit-sources [source-root]]");
-        // Source fingerprints are an audit aid, not a CI gate: any edit to a MiniMax source would fail them.
+        // The source gate also runs independently of native identity qualification.
         if (argc >= 2) source_coverage(argc == 3 ? fs::path(argv[2]) : fs::path(STRIX_ROUTE_SOURCE_DIR));
         selector_boundary_proofs();
         refreshed_selector_proofs();

@@ -116,7 +116,7 @@ std::string random_generation() {
   Writer w;
   for (int i = 0; i < 8; ++i)
     w.u64(r());
-  w.u64(std::chrono::steady_clock::now().time_since_epoch().count());
+  w.u64(static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()));
   return sha(w.b);
 }
 void frontier(Writer &w, const Frontier &f) {
@@ -537,7 +537,7 @@ Bytes encode_with(const Checkpoint &c, std::vector<std::string> &digests,
   for (std::size_t i = 0, o = header; i < c.sections.size(); o += c.sections[i].bytes.size(), ++i)
     at[i] = o;
   for_each_section(c.sections.size(), [&](std::size_t i) {
-    std::copy(c.sections[i].bytes.begin(), c.sections[i].bytes.end(), w.b.begin() + at[i]);
+    std::copy(c.sections[i].bytes.begin(), c.sections[i].bytes.end(), w.b.begin() + static_cast<std::ptrdiff_t>(at[i]));
   });
   root = sha(w.b);
   w.text(root);

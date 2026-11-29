@@ -2,6 +2,7 @@
 
 #include "strix/env_flags.hpp"
 #include "strix/serve/cohort_decode.hpp"
+#include "strix/session/kv.hpp"
 #include "strix/session/slot_rows.hpp"
 
 #include <algorithm>
@@ -73,6 +74,10 @@ using SlotRows = session::SlotRows;
 //  - restore_slot(slot, prompt) -> rows and capture_slot(slot, committed): the decoder's retained prefixes
 //    (CohortBackend::restore / capture). Through this adapter a restore covers at most prompt.size() - 1 rows: the
 //    lane's last prompt row is always read by a prefill call (a larger answer is refused as a contract error).
+//  - slot_state_supported() const, capture_slot_state(slot, rows, purpose) -> session::RankState,
+//    restore_slot_state(slot, state, rows) -> bool and decode_rows_reusable() const: the lane state of the shared KV
+//    home (CohortBackend::lane_state_supported / capture_lane / restore_lane / decode_rows_reusable), same contract;
+//    capture_slot_state reads the slot's state without disturbing the score rows of the last call.
 //  - prefill_group_capacity() -> PrefillGroupCapacity, prefill_route_class(rows) -> class and prefill_slots(members):
 //    one grouped prompt pass (CohortBackend::prompt_group_capacity / prompt_route_class / prefill_group) on the plain
 //    prefill route; the emits-first route groups through prefill_group_first (above), else reads one member.
@@ -467,6 +472,16 @@ public:
         }
     }
 
+    [[nodiscard]] std::uint64_t resident_prefix_rows(std::uint32_t lane, std::span<const std::uint32_t> prompt,
+                                                    std::span<const std::uint32_t> traits) const noexcept override {
+        if constexpr (requires(const Decoder& decoder) {
+            { decoder.resident_prefix_rows(lane, prompt, traits) } noexcept -> std::same_as<std::uint64_t>;
+        }) {
+            return std::as_const(*decoder_).resident_prefix_rows(lane, prompt, traits);
+        } else {
+            return 0;
+        }
+    }
     [[nodiscard]] std::uint64_t restore(std::uint32_t lane, std::span<const std::uint32_t> prompt) override {
         if constexpr (kRetains) {
             before_work();
@@ -485,6 +500,36 @@ public:
         } else {
             CohortBackend::capture(lane, committed);
         }
+    }
+
+    // Lane state for the shared KV home (CohortBackend::capture_lane / restore_lane), detected on the decoder.
+    [[nodiscard]] bool lane_state_supported() const override {
+        if constexpr (kLaneState) return decoder_->slot_state_supported();
+        else return false;
+    }
+    [[nodiscard]] session::RankState capture_lane(std::uint32_t lane, std::uint64_t rows,
+                                                  LaneStatePurpose purpose) override {
+        if constexpr (kLaneState) {
+            // The home captures at the prompt boundary right after the prefill pass, before the decoder reads that
+            // pass's first id: a capture resolves a staged window but keeps the readable score rows (a decoder's
+            // capture_slot_state is a read of the slot's state and must not disturb them).
+            discard_staged();
+            return decoder_->capture_slot_state(lane, rows, purpose);
+        } else {
+            return CohortBackend::capture_lane(lane, rows, purpose);
+        }
+    }
+    [[nodiscard]] bool restore_lane(std::uint32_t lane, const session::RankState& state, std::uint64_t rows) override {
+        if constexpr (kLaneState) {
+            before_work();
+            return decoder_->restore_slot_state(lane, state, rows);
+        } else {
+            return CohortBackend::restore_lane(lane, state, rows);
+        }
+    }
+    [[nodiscard]] bool decode_rows_reusable() const override {
+        if constexpr (kLaneState) return decoder_->decode_rows_reusable();
+        else return false;
     }
 
     [[nodiscard]] bool samples_on_device() const override {
@@ -595,6 +640,12 @@ private:
     static constexpr bool kRetains = requires(Decoder& decoder, std::span<const std::uint32_t> tokens) {
         { decoder.restore_slot(std::uint32_t{}, tokens) } -> std::convertible_to<std::uint64_t>;
         decoder.capture_slot(std::uint32_t{}, tokens);
+    };
+    static constexpr bool kLaneState = requires(Decoder& decoder, const Decoder& view, const session::RankState& state) {
+        { view.slot_state_supported() } -> std::convertible_to<bool>;
+        { view.decode_rows_reusable() } -> std::convertible_to<bool>;
+        { decoder.capture_slot_state(std::uint32_t{}, std::uint64_t{}, LaneStatePurpose{}) } -> std::same_as<session::RankState>;
+        { decoder.restore_slot_state(std::uint32_t{}, state, std::uint64_t{}) } -> std::convertible_to<bool>;
     };
     static constexpr bool kSlotGroups = requires(Decoder& decoder, const Decoder& view,
                                                  std::span<const CohortPrompt> members) {

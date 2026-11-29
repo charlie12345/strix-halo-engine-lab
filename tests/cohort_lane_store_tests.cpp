@@ -1,0 +1,389 @@
+// Host-only tests for the shared KV home of a cohort (strix/serve/cohort_lane_store.hpp) over a fake engine whose
+// lane state is its committed context. Invariant: a request that restores a retained prefix, a progress checkpoint or a
+// named complete turn emits exactly the ids of its cold solo run and prefills only the rows it did not restore; a
+// declined restore leaves the lane fresh, a throwing one fails only that request; without a home the decoder makes
+// the round-1 backend calls (restore / capture) and never touches lane state.
+#include "strix/serve/cohort_lane_store.hpp"
+#include "strix/serve/cohort_session.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+using namespace strix::serve;
+namespace session = strix::session;
+
+namespace {
+
+int failures = 0;
+void check(bool value, const std::string& label) {
+    if (!value) {
+        ++failures;
+        std::cerr << "FAIL: " << label << '\n';
+    }
+}
+
+constexpr std::uint32_t kVocab = 31;
+
+std::uint32_t next_id(const std::vector<std::uint32_t>& ctx) {
+    const std::uint32_t a = ctx.empty() ? 0U : ctx.back();
+    const auto parity = static_cast<std::uint32_t>(ctx.size() % 2U);  // the position enters: a wrong row count shows
+    return (a * 7U + 3U + parity * (a % 3U)) % kVocab;
+}
+
+std::vector<std::uint32_t> solo(const std::vector<std::uint32_t>& prompt, std::uint32_t max_tokens,
+                                const std::vector<std::uint32_t>& stop = {}) {
+    std::vector<std::uint32_t> ctx = prompt, out;
+    while (out.size() < max_tokens) {
+        const std::uint32_t t = next_id(ctx);
+        out.push_back(t);
+        ctx.push_back(t);
+        if (std::find(stop.begin(), stop.end(), t) != stop.end()) break;
+    }
+    return out;
+}
+
+using Rows = std::vector<std::uint32_t>;
+
+class LaneBackend final : public CohortBackend {
+public:
+    explicit LaneBackend(std::uint32_t lanes) : ctx_(lanes) {}
+    std::uint32_t lanes() const override { return static_cast<std::uint32_t>(ctx_.size()); }
+    std::uint32_t rows_per_forward() const override { return 16; }
+    std::uint32_t max_positions() const override { return 4096; }
+    void prefill(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first) override {
+        check(window_.empty(), "prefill with an open window");
+        if (first) check(ctx_.at(lane).empty(), "a first prefill into a used lane");
+        ctx_.at(lane).insert(ctx_[lane].end(), tokens.begin(), tokens.end());
+        prompt_rows += tokens.size();
+    }
+    void verify(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
+                std::span<std::uint32_t> top) override {
+        check(window_.empty(), "verify with an open window");
+        std::size_t base = 0;
+        for (const auto& g : groups) {
+            Rows c = ctx_.at(g.lane);
+            for (std::uint32_t i = 0; i < g.rows; ++i) {
+                c.push_back(tokens[base + i]);
+                top[base + i] = next_id(c);
+            }
+            window_.push_back({g.lane, Rows(tokens.begin() + static_cast<std::ptrdiff_t>(base),
+                                            tokens.begin() + static_cast<std::ptrdiff_t>(base + g.rows))});
+            base += g.rows;
+        }
+    }
+    void commit(std::span<const std::uint32_t> accept) override {
+        check(accept.size() == window_.size(), "one keep count per group");
+        for (std::size_t g = 0; g < window_.size(); ++g) {
+            auto& c = ctx_.at(window_[g].first);
+            c.insert(c.end(), window_[g].second.begin(), window_[g].second.begin() + accept[g]);
+        }
+        window_.clear();
+    }
+    void release(std::uint32_t lane) override { ctx_.at(lane).clear(); }
+    // round-1 retained prefixes: counted only (the decoder with a home must never call them)
+    std::uint64_t restore(std::uint32_t, std::span<const std::uint32_t>) override {
+        ++own_restores;
+        return 0;
+    }
+    void capture(std::uint32_t, std::span<const std::uint32_t>) override { ++own_captures; }
+    // lane state: the committed context itself
+    bool lane_state_supported() const override { return true; }
+    session::RankState capture_lane(std::uint32_t lane, std::uint64_t rows, LaneStatePurpose purpose) override {
+        check(window_.empty(), "lane capture with an open window");
+        check(rows == ctx_.at(lane).size(), "lane capture rows == the lane's committed rows");
+        ++captures[static_cast<std::uint32_t>(purpose)];
+        auto copy = std::make_shared<const Rows>(ctx_[lane]);
+        return {copy, copy->size() * sizeof(std::uint32_t)};
+    }
+    bool restore_lane(std::uint32_t lane, const session::RankState& state, std::uint64_t rows) override {
+        check(ctx_.at(lane).empty(), "restore into a used lane");
+        if (decline) return false;
+        if (fail) throw std::runtime_error("device copy failed");
+        const auto& rows_kept = *static_cast<const Rows*>(state.owner.get());
+        check(rows_kept.size() == rows, "restored rows == the snapshot's rows");
+        ctx_[lane] = rows_kept;
+        ++restores;
+        return true;
+    }
+    bool decode_rows_reusable() const override { return reusable; }
+
+    bool reusable = false, decline = false, fail = false;
+    std::uint64_t prompt_rows = 0, own_restores = 0, own_captures = 0, restores = 0;
+    std::map<std::uint32_t, std::uint64_t> captures;
+
+private:
+    std::vector<Rows> ctx_;
+    std::vector<std::pair<std::uint32_t, Rows>> window_;
+};
+
+CohortRequest request(std::uint64_t id, Rows prompt, std::uint32_t max_tokens) {
+    CohortRequest r;
+    r.id = id;
+    r.prompt = std::move(prompt);
+    r.max_tokens = max_tokens;
+    return r;
+}
+
+Rows prompt_of(std::uint32_t len, std::uint32_t seed) {
+    Rows p;
+    for (std::uint32_t k = 0; k < len; ++k) p.push_back((seed * 13U + k * 5U + 1U) % kVocab);
+    return p;
+}
+
+CohortResult run_one(CohortDecoder& dec, CohortRequest r) {
+    const auto id = r.id;
+    dec.submit(std::move(r));
+    dec.run();
+    for (auto& res : dec.take_finished())
+        if (res.id == id) return res;
+    throw std::runtime_error("request did not finish");
+}
+
+CohortRetention retention(bool turns) {
+    CohortRetention ret;
+    ret.identity = {"fake-model", "exact", "fake-lane-rows-v1", 1};
+    ret.policy.max_entries = 8;
+    ret.policy.max_bytes = 1U << 20;
+    ret.policy.completed_turns = turns;
+    return ret;
+}
+
+CohortConfig config(CohortLaneHome* home) {
+    CohortConfig cfg;
+    cfg.prompt_slice = 8;
+    cfg.context_draft = false;
+    cfg.lane_home = home;
+    return cfg;
+}
+
+void test_no_home_is_round_one() {
+    LaneBackend be(2);
+    CohortDecoder dec(be, config(nullptr));
+    const auto p = prompt_of(20, 1);
+    auto r = run_one(dec, request(1, p, 6));
+    check(r.error.empty() && r.ids == solo(p, 6), "no home: ids == solo");
+    check(be.own_restores == 1 && be.own_captures == 1, "no home: the backend's own restore / capture, once each");
+    check(be.captures.empty() && be.restores == 0, "no home: lane state untouched");
+}
+
+void test_prompt_checkpoint(bool reusable) {
+    const std::string name = std::string("prompt mode (decode rows ") + (reusable ? "reusable" : "not reusable") + ")";
+    LaneBackend be(2);
+    be.reusable = reusable;
+    CohortLaneStore home(be, retention(false));
+    CohortDecoder dec(be, config(&home));
+    const auto p = prompt_of(20, 2);
+    auto a = run_one(dec, request(1, p, 6));
+    check(a.error.empty() && a.ids == solo(p, 6) && a.restored == 0, name + ": first request == solo, cold");
+    check(home.stats().checkpoints == 1, name + ": one progress checkpoint at the prompt boundary");
+    check(home.stats().terminal_kept == (reusable ? 1U : 0U), name + ": prompt + reply kept only when reusable");
+    check(be.own_restores == 0 && be.own_captures == 0, name + ": the backend's own prefix store is never used");
+    // the follow-up: the first prompt, its reply, a new user turn
+    Rows next = p;
+    next.insert(next.end(), a.ids.begin(), a.ids.end());
+    for (std::uint32_t k = 0; k < 5; ++k) next.push_back((k * 3U + 2U) % kVocab);
+    const auto rows_before = be.prompt_rows;
+    auto b = run_one(dec, request(2, next, 7));
+    const std::uint64_t expect = reusable ? p.size() + a.ids.size() - 1U : p.size() - 1U;
+    check(b.error.empty() && b.ids == solo(next, 7), name + ": restored request == solo");
+    check(b.restored == expect, name + ": the longest retained prefix was restored");
+    check(be.prompt_rows - rows_before == next.size() - 1U - b.restored, name + ": only the new rows were prefilled");
+    check(home.stats().hits == 1 && home.stats().restored_rows == expect, name + ": hit accounting");
+    // reuse off starts cold; retain off keeps nothing
+    auto c = request(3, next, 7);
+    c.reuse = false;
+    c.retain = false;
+    const auto entries = home.stats().entries;
+    const auto checkpoints = home.stats().checkpoints;
+    auto cr = run_one(dec, c);
+    check(cr.restored == 0 && cr.ids == solo(next, 7), name + ": reuse off is cold, ids == solo");
+    check(home.stats().entries == entries && home.stats().checkpoints == checkpoints, name + ": retain off keeps nothing");
+}
+
+void test_named_turns() {
+    LaneBackend be(2);
+    be.reusable = true;
+    CohortLaneStore home(be, retention(true));
+    CohortDecoder dec(be, config(&home));
+    const auto turn = [](const char* conversation) {
+        auto t = std::make_shared<CohortTurn>();
+        t->metadata = {conversation, "chat-v1", "one-node", ""};
+        t->max_state_bytes = 1U << 16;
+        return std::shared_ptr<const CohortTurn>(t);
+    };
+    const auto p = prompt_of(18, 3);
+    auto first = request(1, p, 6);
+    first.turn = turn("c1");
+    auto a = run_one(dec, first);
+    check(a.error.empty() && a.ids == solo(p, 6), "turns: first turn == solo");
+    check(home.stats().turn_admitted == 1 && home.stats().checkpoints == 0, "turns: one sealed turn, no prompt entries");
+    Rows next = p;
+    next.insert(next.end(), a.ids.begin(), a.ids.end());
+    for (std::uint32_t k = 0; k < 4; ++k) next.push_back((k * 7U + 5U) % kVocab);
+    check(home.named(next, *turn("c1")) != nullptr && home.named(next, *turn("c2")) == nullptr,
+          "turns: a named lookup sees only its own conversation");
+    // another conversation, then an ordinary request: neither restores the turn
+    auto other = request(2, next, 5);
+    other.turn = turn("c2");
+    auto o = run_one(dec, other);
+    check(o.restored == 0 && o.ids == solo(next, 5), "turns: another conversation starts cold");
+    auto plain = run_one(dec, request(3, next, 5));
+    check(plain.restored == 0 && plain.ids == solo(next, 5), "turns: an unnamed request starts cold");
+    // the same conversation continues from its whole committed turn
+    auto second = request(4, next, 5);
+    second.turn = turn("c1");
+    const auto rows_before = be.prompt_rows;
+    auto b = run_one(dec, second);
+    check(b.error.empty() && b.ids == solo(next, 5), "turns: continued turn == solo");
+    check(b.restored == p.size() + a.ids.size() - 1U, "turns: the whole committed turn was restored");
+    check(be.prompt_rows - rows_before == next.size() - 1U - b.restored, "turns: only the new user rows were prefilled");
+    check(home.stats().turn_hits == 1, "turns: one named hit");
+    // a turn without reusable decode rows is never kept
+    LaneBackend strict(1);
+    CohortLaneStore strict_home(strict, retention(true));
+    CohortDecoder strict_dec(strict, config(&strict_home));
+    auto s = request(1, p, 6);
+    s.turn = turn("c1");
+    (void)run_one(strict_dec, s);
+    check(strict_home.stats().turn_admitted == 0 && strict_home.stats().entries == 0,
+          "turns: no turn kept when decode rows are not prefill rows");
+}
+
+void test_restore_declined_and_failed() {
+    LaneBackend be(1);
+    CohortLaneStore home(be, retention(false));
+    CohortDecoder dec(be, config(&home));
+    const auto p = prompt_of(16, 4);
+    (void)run_one(dec, request(1, p, 4));
+    Rows next = p;
+    next.push_back(9);
+    next.push_back(10);
+    be.decline = true;
+    auto d = run_one(dec, request(2, next, 4));
+    check(d.error.empty() && d.restored == 0 && d.ids == solo(next, 4), "declined restore: cold, ids == solo");
+    check(home.stats().restore_declined == 1, "declined restore: counted");
+    be.decline = false;
+    be.fail = true;
+    auto f = run_one(dec, request(3, next, 4));
+    check(!f.error.empty() && f.error.find("restore failed") != std::string::npos, "throwing restore: the request fails");
+    check(home.stats().restore_failed == 1, "throwing restore: counted");
+    be.fail = false;
+    auto g = run_one(dec, request(4, next, 4));
+    // the declined request's own progress checkpoint (next minus its last token) is the longest retained prefix now
+    check(g.error.empty() && g.restored == next.size() - 1U && g.ids == solo(next, 4),
+          "after a failed restore the lane and its lease are fresh again");
+}
+
+void test_home_refuses_backend_without_state() {
+    class Plain final : public CohortBackend {
+    public:
+        std::uint32_t lanes() const override { return 1; }
+        std::uint32_t rows_per_forward() const override { return 4; }
+        std::uint32_t max_positions() const override { return 64; }
+        void prefill(std::uint32_t, std::span<const std::uint32_t>, bool) override {}
+        void verify(std::span<const CohortGroup>, std::span<const std::uint32_t>, std::span<std::uint32_t>) override {}
+        void commit(std::span<const std::uint32_t>) override {}
+        void release(std::uint32_t) override {}
+    } plain;
+    bool refused = false;
+    try {
+        CohortLaneStore home(plain, retention(false));
+    } catch (const std::invalid_argument&) {
+        refused = true;
+    }
+    check(refused, "a backend without lane state refuses a retention");
+}
+
+void drain_owner(SessionRuntime& runtime, GenerationQueue& queue) {
+    for (unsigned step = 0; step < 200; ++step) {
+        const auto snapshot = queue.snapshot();
+        if (snapshot.running == 0 && snapshot.queued == 0) return;
+        runtime.step(false);
+    }
+    throw std::runtime_error("cohort session failed to finish bounded host work");
+}
+
+std::vector<std::uint32_t> finished(const std::shared_ptr<GenerationTicket>& ticket, std::string& error) {
+    bool done = false;
+    auto ids = ticket->wait(std::chrono::milliseconds(0), done, false);
+    check(done, "ticket was not completed");
+    error = ticket->error();
+    return ids;
+}
+
+void test_session_named() {
+    LaneBackend be(2);
+    be.reusable = true;
+    GenerationQueue queue;
+    CohortConfig cfg = config(nullptr);
+    cfg.prompt_share = 0.0;
+    CohortSessionHooks hooks;
+    hooks.retention = retention(true);
+    hooks.turn = [](const GenerationJob& job) -> std::shared_ptr<const CohortTurn> {
+        if (job.session_id.empty()) return {};
+        auto t = std::make_shared<CohortTurn>();
+        t->metadata = {job.session_id, "chat-v1", "one-node", ""};
+        t->max_state_bytes = 1U << 16;
+        return t;
+    };
+    CohortSession sess(queue, be, cfg, hooks);
+    check(sess.lane_store() != nullptr, "session: the home exists with a known identity");
+    auto& runtime = sess.runtime();
+    GenerationJob first;
+    first.prompt = prompt_of(14, 5);
+    first.max_tokens = 5;
+    first.session_id = "s1";
+    auto a = queue.submit(first);
+    drain_owner(runtime, queue);
+    std::string error;
+    const auto a_ids = finished(a, error);
+    check(error.empty() && a_ids == solo(first.prompt, 5), "session: named first turn == solo");
+    GenerationJob second = first;
+    second.prompt.insert(second.prompt.end(), a_ids.begin(), a_ids.end());
+    second.prompt.push_back(4);
+    second.prompt.push_back(8);
+    auto b = queue.submit(second);
+    drain_owner(runtime, queue);
+    const auto b_ids = finished(b, error);
+    check(error.empty() && b_ids == solo(second.prompt, 5), "session: continued named turn == solo");
+    check(sess.lane_store()->stats().turn_hits == 1, "session: the second turn restored the first");
+    // without a turn hook a named job keeps the runtime's refusal
+    LaneBackend plain_be(1);
+    GenerationQueue plain_queue;
+    CohortSession plain(plain_queue, plain_be, config(nullptr));
+    check(plain.lane_store() == nullptr, "session: no retention, no home");
+    auto refused = plain_queue.submit(first);
+    drain_owner(plain.runtime(), plain_queue);
+    const auto refused_ids = finished(refused, error);
+    check(refused_ids.empty() && !error.empty(), "session: a named job is refused without a turn hook");
+}
+
+} // namespace
+
+int main() {
+    try {
+        test_no_home_is_round_one();
+        test_prompt_checkpoint(false);
+        test_prompt_checkpoint(true);
+        test_named_turns();
+        test_restore_declined_and_failed();
+        test_home_refuses_backend_without_state();
+        test_session_named();
+    } catch (const std::exception& ex) {
+        std::cerr << "FAIL: unexpected exception: " << ex.what() << '\n';
+        return 1;
+    }
+    if (failures != 0) {
+        std::cerr << failures << " failure(s)\n";
+        return 1;
+    }
+    std::cout << "cohort lane store tests: PASS\n";
+    return 0;
+}

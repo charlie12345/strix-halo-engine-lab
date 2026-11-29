@@ -7,6 +7,7 @@
 #include "strix/serve/lane_speculation.hpp"
 
 #include "strix/serve/short_first.hpp"
+#include "strix/session/kv.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -54,6 +55,12 @@ void CohortBackend::propose(std::uint32_t, std::uint32_t, std::vector<std::uint3
 std::uint64_t CohortBackend::restore(std::uint32_t, std::span<const std::uint32_t>) { return 0; }
 
 void CohortBackend::capture(std::uint32_t, std::span<const std::uint32_t>) {}
+
+session::RankState CohortBackend::capture_lane(std::uint32_t, std::uint64_t, LaneStatePurpose) {
+    throw std::logic_error("lane state: this cohort backend cannot capture a lane");
+}
+
+bool CohortBackend::restore_lane(std::uint32_t, const session::RankState&, std::uint64_t) { return false; }
 
 PrefillGroupCapacity CohortBackend::prompt_group_capacity() const {
     PrefillGroupCapacity capacity;
@@ -176,6 +183,7 @@ struct CohortDecoder::Lane {
     bool whole = false;               // the backend's prefill reads the whole prompt and emits the first id
     bool first_due = false;           // whole prompt restored: the first id is due from the restored last row
     bool riding = false;              // the prompt is served inside decode forwards (CohortConfig::forward_prompts)
+    bool home_read = false;           // the shared KV home saw the lane's prompt boundary (CohortLaneHome::prompt_read)
     // Bounded slices (prompt_slice_decoding): the rows [region_start, region_end) the unbounded schedule passes in one
     // call and the end of the backend chunk being read (prompt_read units).
     std::uint64_t region_start = 0, region_end = 0, chunk_end = 0;
@@ -420,6 +428,20 @@ std::uint32_t CohortDecoder::live() const noexcept {
 
 std::vector<CohortResult> CohortDecoder::take_finished() { return std::exchange(finished_, {}); }
 
+void CohortDecoder::timeline(std::string_view kind, const Lane& lane, std::uint64_t rows, double start_ms,
+                             double duration_ms) noexcept {
+    if (!config_.timeline) return;
+    try {
+        config_.timeline({kind, ++timeline_sequence_, lane.request.id, steps_, lane.result.lane, rows,
+                          start_ms, duration_ms});
+    } catch (...) {} // diagnostics cannot fail a request
+}
+
+double CohortDecoder::timeline_now_ms() {
+    if (!config_.timeline) return 0.0;
+    return fake_clock_ms_ > 0.0 ? fake_now_ : now_ms();
+}
+
 // Join at the step boundary using the configured queue policy, while a lane is free and the
 // reserved bytes fit. An aged request that does not fit blocks younger ones (no starvation by smaller requests).
 void CohortDecoder::admit() {
@@ -435,7 +457,7 @@ void CohortDecoder::admit() {
         return true;
     });
     while (!waiting_.empty()) {
-        const auto free = std::find_if(lanes_.begin(), lanes_.end(), [](const auto& l) { return !l; });
+        auto free = std::find_if(lanes_.begin(), lanes_.end(), [](const auto& l) { return !l; });
         if (free == lanes_.end()) return;
         const auto fits = [&](const Waiting& w) {
             return config_.memory_budget == 0U || w.bytes <= config_.memory_budget - used_bytes_;
@@ -454,6 +476,21 @@ void CohortDecoder::admit() {
         Waiting w = std::move(waiting_[pick]);
         waiting_.erase(waiting_.begin() + static_cast<std::ptrdiff_t>(pick));
         lane->request = std::move(w.request);
+        const auto& request = lane->request;
+        if (request.reuse) {
+            std::uint64_t best = 0;
+            for (auto slot = free; slot != lanes_.end(); ++slot) {
+                if (*slot) continue;
+                const auto index = static_cast<std::uint32_t>(slot - lanes_.begin());
+                const auto rows = config_.lane_home
+                    ? config_.lane_home->resident_prefix_rows(index, request)
+                    : backend_.resident_prefix_rows(index, request.prompt, request.traits);
+                if (rows > best) {
+                    best = rows;
+                    free = slot;
+                }
+            }
+        }
         lane->order = w.order;
         lane->result.id = lane->request.id;
         lane->result.submit_ms = w.submit_ms;
@@ -484,6 +521,8 @@ void CohortDecoder::admit() {
         }
         Lane& l = *lane;
         const auto index = static_cast<std::uint32_t>(free - lanes_.begin());
+        l.result.lane = index;
+        const double admission_start = timeline_now_ms();
         used_bytes_ += lane->bytes;
         *free = std::move(lane);
         peak_live_ = std::max(peak_live_, live());
@@ -495,22 +534,30 @@ void CohortDecoder::admit() {
         if (!l.request.traits.empty()) backend_.bind_lane(index, l.request.id, l.request.traits);
         l.result.weight_extent = l.request.prompt.size() + token_limit(l.request);
         l.result.weight_route = backend_.request_weight_route(index, l.result.weight_extent);
-        if (l.request.reuse) {
+        // With a shared KV home every admitted lane opens there (it decides reuse); without one, the round-1 calls.
+        if (config_.lane_home != nullptr || l.request.reuse) {
             // A retained prefix replaces the first prompt rows; the last prompt token stays the first decode row.
             const auto& p = l.request.prompt;
-            const std::uint64_t restored = backend_.restore(index, std::span<const std::uint32_t>(p.data(), p.size()));
+            const std::uint64_t restored = config_.lane_home != nullptr
+                ? config_.lane_home->admit(index, l.request)
+                : backend_.restore(index, std::span<const std::uint32_t>(p.data(), p.size()));
             // a whole-prompt backend may restore the whole prompt: its first id then comes from the restored last row
             if (restored > p.size() - (l.whole ? 0U : 1U))
                 throw std::logic_error("cohort decoder: restore returned more rows than the lane may restore");
             l.prompt_read = l.prompt_start = l.position = l.result.restored = restored;
+            if (config_.lane_home)
+                l.result.restored_reply = config_.lane_home->restored_reply_rows(index);
             if (restored != 0 && l.request.prefilled) l.request.prefilled(restored);
             if (l.whole && l.prompt_left() == 0) l.first_due = true;
             else if (l.prompt_left() == 0) l.pending = p.back();
         }
+        timeline("admit", l, l.result.restored, admission_start, timeline_now_ms() - admission_start);
         } catch (const std::logic_error& ex) {  // a contract violation stays fatal, after the lane is retired
+            timeline("admit", l, l.result.restored, admission_start, timeline_now_ms() - admission_start);
             cleanup_keeping_contract_error([&] { finish(l, std::string("admit: ") + ex.what()); });
             throw;
         } catch (const std::exception& ex) {
+            timeline("admit", l, l.result.restored, admission_start, timeline_now_ms() - admission_start);
             finish(l, std::string("admit: ") + ex.what());
         }
     }
@@ -547,6 +594,7 @@ void CohortDecoder::finish(Lane& lane, std::string error) {
                      static_cast<unsigned long long>(lane.result.weight_extent), lane.result.weight_route,
                      lane.result.done_ms - lane.result.submit_ms);
     }
+    timeline(lane.result.cancelled ? "cancel" : "finish", lane, lane.result.ids.size(), lane.result.done_ms);
     if (lane.sampler) lane.result.sampling_receipt = job_sampling_receipt(*lane.sampler);
     for (std::size_t i = 0; i < lanes_.size(); ++i) {
         if (lanes_[i].get() != &lane) continue;
@@ -571,7 +619,15 @@ void CohortDecoder::finish(Lane& lane, std::string error) {
         used_bytes_ -= lane.bytes;
         // prefix capture is optional: its failure must never keep the lane from retiring
         try {
-        if (lane.request.retain && lane.result.error.empty() && !lane.result.cancelled && !lane.result.ids.empty()) {
+        if (config_.lane_home != nullptr) {
+            // every admitted lane leaves its home (failed / cancelled ones too); the home reads reuse / retain itself
+            std::vector<std::uint32_t> committed = lane.request.prompt;
+            committed.insert(committed.end(), lane.result.ids.begin(), lane.result.ids.end());
+            committed.resize(static_cast<std::size_t>(std::min<std::uint64_t>(committed.size(), lane.position)));
+            config_.lane_home->retire(static_cast<std::uint32_t>(i), lane.request, committed,
+                                      lane.result.error.empty() && !lane.result.cancelled && !lane.result.ids.empty());
+        } else if (lane.request.retain && lane.result.error.empty() && !lane.result.cancelled &&
+                   !lane.result.ids.empty()) {
             // committed inputs: the prompt (its last token was the first decode row), then every emitted id that a
             // later row consumed; ids cut at a stop are all consumed, so prompt ++ ids is cut at `position`.
             std::vector<std::uint32_t> committed = lane.request.prompt;
@@ -586,6 +642,7 @@ void CohortDecoder::finish(Lane& lane, std::string error) {
         try {
             backend_.release(static_cast<std::uint32_t>(i));
         } catch (...) {
+            if (config_.lane_home) config_.lane_home->forget_resident(static_cast<std::uint32_t>(i));
             lanes_[i].reset();
             throw;
         }
@@ -595,6 +652,12 @@ void CohortDecoder::finish(Lane& lane, std::string error) {
 }
 
 CycleCost CohortDecoder::cost() const { return fitted_cost(sums_, config_, live()); }
+
+void CohortDecoder::set_prompt_gap_ms(double gap_ms) {
+    if (!std::isfinite(gap_ms) || gap_ms < 0.0 || (gap_ms > 0.0 && config_.prompt_slice_decoding == 0U))
+        throw std::invalid_argument("cohort decoder: a positive finite gap needs a configured prompt piece");
+    config_.prompt_gap_ms = gap_ms;
+}
 
 CycleCost CohortDecoder::fitted_cost(const CycleLedger::FitSums& sums, const CohortConfig& config, std::uint32_t lanes) {
     if (!config.learn_cost || sums.n < static_cast<double>(std::max(config.fit_min_steps, 2U))) return config.prior;
@@ -629,6 +692,20 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         }
     }
     if (live() == 0) return;
+    // The shared KV home's prompt boundary (CohortLaneHome::prompt_read): every prompt row read, no decode row committed
+    // (position == prompt_read), once per request and only when rows beyond the restored ones were read. Asked right
+    // after a prompt pass and, for prompts that rode a decode forward, at the next step's start (after its commit).
+    const auto home_boundary = [&](std::size_t index) {
+        if (config_.lane_home == nullptr) return;
+        Lane* l = lanes_[index].get();
+        if (l == nullptr || l->home_read || l->prompt_left() != 0 || l->position != l->prompt_read) return;
+        l->home_read = true;
+        if (l->prompt_read == l->prompt_start) return;
+        config_.lane_home->prompt_read(
+            static_cast<std::uint32_t>(index), l->request,
+            std::span<const std::uint32_t>(l->request.prompt.data(), static_cast<std::size_t>(l->prompt_read)));
+    };
+    for (std::size_t i = 0; i < lanes_.size(); ++i) home_boundary(i);
     auto& round = *step_scratch_;
     ++steps_;
     const double step_start_ms = config_.trace_steps ? now_ms() : 0.0;
@@ -888,15 +965,19 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         }
         prompt_ms = now_ms() - t0;
         prompt_ms_ += prompt_ms;
+        ++prefill_passes_;
         ++prompt_groups_;
         grouped_prompts_ += group.size();
         for (const auto i : group) {
             Lane& m = *lanes_[static_cast<std::size_t>(i)];
             const std::uint64_t rows = m.prompt_left();
             prompt_rows += rows;
+            prefill_rows_ += rows;
+            timeline("prefill", m, rows, t0, prompt_ms);
             m.prompt_read += rows;
             m.position += rows;
             if (m.request.prefilled) m.request.prefilled(m.prompt_read);
+            home_boundary(static_cast<std::size_t>(i));
         }
         for (const auto i : group) emit_first(static_cast<std::uint32_t>(i));
     } else if (!plan.prompt.empty()) {
@@ -926,6 +1007,9 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         }
         prompt_ms = now_ms() - t0;
         prompt_ms_ += prompt_ms;
+        ++prefill_passes_;
+        prefill_rows_ += prompt_rows;
+        timeline("prefill", l, prompt_rows, t0, prompt_ms);
         // The gap's row cost is learned from passes of at least the decoding floor only: a shorter pass (a lone short
         // prompt, a remainder) is dominated by the fixed cost it is priced with and under-prices the next piece (gfx1151:
         // a ~280-row lane prompt priced the first piece of an 8K prompt at ~2 s against a 1000 ms target).
@@ -934,6 +1018,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         l.prompt_read += prompt_rows;
         l.position += prompt_rows;
         if (l.request.prefilled) l.request.prefilled(l.prompt_read);
+        home_boundary(plan.prompt.front().lane);
         emit_first(plan.prompt.front().lane);
     }
     for (auto& [l, error] : first_done) finish(*l, std::move(error));
@@ -1044,7 +1129,10 @@ void CohortDecoder::step(std::uint64_t external_queued) {
                 l.spec_unseen.insert(l.spec_unseen.end(), out.begin(), out.end());
             }
             if (deliver(l, out)) done.emplace_back(&l, std::string());
-            spec_ms += now_ms() - s0;
+            const double elapsed = now_ms() - s0;
+            spec_ms += elapsed;
+            ++decode_passes_;
+            timeline("decode", l, record.rows, s0, elapsed);
             ++spec_lanes;
             continue;
         }
@@ -1101,15 +1189,17 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         rider_run.resize(kept);
     }
     // After the forward: the riders' rows are committed (prefill semantics), then their first ids (emit_first).
-    const auto advance_riders = [&] {
+    const auto advance_riders = [&](double start_ms, double duration_ms) {
         for (const auto& m : riders) {
             Lane& l = *lanes_[m.lane];
             l.riding = true;
             l.prompt_read += m.tokens.size();
             l.position += m.tokens.size();
+            timeline("prefill", l, m.tokens.size(), start_ms, duration_ms);
             if (l.request.prefilled) l.request.prefilled(l.prompt_read);
         }
         forward_prompt_rows_ += rider_rows;
+        prefill_rows_ += rider_rows;
         ++forward_prompt_passes_;
         for (const auto& m : riders) emit_first(m.lane);
     };
@@ -1174,7 +1264,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         prompt_ms += ms;
         prompt_ms_ += ms;
         prompt_rows += rider_rows;
-        advance_riders();
+        advance_riders(r0, ms);
     }
     if (run.empty()) {
         end_lane_select(spec_ms);
@@ -1381,7 +1471,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     }
     receipt.verify_ms = millis(stamp() - verify_begin);
     if (receipt_on && riders.empty()) work = backend_.verify_work();
-    if (!riders.empty()) advance_riders();
+    if (!riders.empty()) advance_riders(t0, config_.timeline ? timeline_now_ms() - t0 : 0.0);
     const auto decision_begin = stamp();
     const bool can_abort = backend_.aborts_verify_lanes();
     const auto cancel = [&](Lane& l) {
@@ -1499,6 +1589,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         if (selection_receipt) selection_receipt->publish();  // the model prefix is committed: the selection state follows it
     const double decode_ms = now_ms() - t0;
     decode_ms_ += decode_ms;
+    ++decode_passes_;
     std::uint32_t total_rows = 0;
     for (const auto& g : groups) total_rows += g.rows;
     rows_ += total_rows;
@@ -1528,6 +1619,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
 
     for (std::size_t k = 0; k < n; ++k) {
         Lane& l = *run[k];
+        timeline("decode", l, groups[k].rows, t0, decode_ms);
         auto& picked = round.decode[k];
         if (l.result.cancelled) {
             done.emplace_back(&l, std::string());

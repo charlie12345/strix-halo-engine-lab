@@ -39,6 +39,12 @@ constexpr int QB = 128, KT = 32;
 static_assert(QB == static_cast<int>(kPrefillFlashRowsPerTile) && KT == static_cast<int>(kPrefillFlashKeysPerTile));
 constexpr auto step_position_limit = std::numeric_limits<unsigned>::max() - QB - KT;
 
+bool four_stage_prompt(std::uint32_t pos0, std::uint32_t rows, std::uint32_t window) {
+    // One four-stage lever: the prepared-flash SWZ4 opt-in and its eligibility rule (causal prompt, no device position).
+    static const bool enabled = envcfg::flag("STRIX_CUDA_PREPARED_FLASH_SWZ4", false, EnvFlagMatch::exact);
+    return prepared_flash_swz4_eligible(enabled, rows, false, false);
+}
+
 // Shared-memory layouts of one K/V tile stage (byte offsets inside a stage). Both give conflict-free K LDS.64 and V ldmatrix;
 // the arithmetic per row is identical (same tiles, same order), so every layout produces the same bits.
 template <int Dim>
@@ -53,9 +59,10 @@ struct PadLayoutShape : device::decode_geometry::PaddedFlashStorage<Dim> {
     __device__ static std::uint32_t v_chunk(std::uint32_t key, std::uint32_t ch) { return K_TILE + key * VB + ch * 16; }
 };
 template <int Dim, int Stages = 3>
-struct SwzLayoutShape {  // XOR-swizzled, prefetch distance Stages - 1, one barrier per tile.
-    static constexpr int D = Dim, BYTES = 2 * D;
-    static constexpr int STAGES = Stages, K_TILE = KT * BYTES, STAGE = K_TILE + KT * BYTES;
+struct SwzLayoutShape : device::decode_geometry::SwizzledFlashStorage<Dim, Stages> {
+    using Storage = device::decode_geometry::SwizzledFlashStorage<Dim, Stages>;
+    using Storage::BYTES;
+    using Storage::K_TILE;
     __device__ static std::uint32_t k_chunk(std::uint32_t r, std::uint32_t ch) { return r * BYTES + ((((ch >> 1) ^ (r & 3)) << 5) | ((ch & 1) << 4)); }
     __device__ static std::uint32_t k_read(std::uint32_t r, int ks, int q4) { return r * BYTES + ((ks ^ (r & 3)) << 5) + 8 * q4; }
     __device__ static std::uint32_t v_chunk(std::uint32_t key, std::uint32_t ch) { return K_TILE + key * BYTES + ((ch ^ (key & 7)) << 4); }
@@ -1033,9 +1040,17 @@ cudaError_t prepare_prepared_bf16_projected(const AttentionDims& d, const Prepar
         return cudaSuccess;
     int smem = 0;
     bool fits = false;
-    const auto status = pipe == FlashPipe::swz3
-        ? projected_setup<SwzLayoutShape<128>>(prepared.relative_extent, smem, fits)
-        : projected_setup<PadLayoutShape<128>>(prepared.relative_extent, smem, fits);
+    bool four_stages = four_stage_prompt(pos0, rows, prepared.window);
+    auto status = cudaSuccess;
+    if (four_stages) {
+        status = projected_setup<SwzLayoutShape<128, 4>>(prepared.relative_extent, smem, fits);
+        four_stages = fits;
+    }
+    if (!four_stages && status == cudaSuccess) {
+        status = pipe == FlashPipe::swz3
+            ? projected_setup<SwzLayoutShape<128>>(prepared.relative_extent, smem, fits)
+            : projected_setup<PadLayoutShape<128>>(prepared.relative_extent, smem, fits);
+    }
     if (status != cudaSuccess) {
         declined = false;  // a runtime error, not a refusal
         return status;
@@ -1044,6 +1059,7 @@ cudaError_t prepare_prepared_bf16_projected(const AttentionDims& d, const Prepar
     declined = false;
     launch.pipe_ = pipe;
     launch.smem_bytes_ = smem;
+    launch.four_stages_ = four_stages;
     launch.dims_ = d;
     launch.prepared_ = prepared;
     launch.projection_ = projection;
@@ -1071,6 +1087,10 @@ cudaError_t prepare_prepared_bf16_projected(const AttentionDims& d, const Prepar
 cudaError_t launch_prepared_bf16_projected(const PreparedProjectedLaunch& launch, cudaStream_t stream) {
     if (!launch.admitted()) return cudaErrorInvalidValue;  // never prepared, or the preparation was refused
     const FlashProjection bound{launch.projection_.features, launch.projection_.weights, launch.failure_};
+    if (launch.four_stages_)
+        return launch_flash_projected<SwzLayoutShape<128, 4>>(launch.smem_bytes_, launch.dims_, launch.prepared_, bound,
+                                                              launch.q_, launch.k_cache_, launch.v_cache_, launch.pos0_,
+                                                              launch.rows_, launch.out_, stream);
     if (launch.pipe_ == FlashPipe::swz3)
         return launch_flash_projected<SwzLayoutShape<128>>(launch.smem_bytes_, launch.dims_, launch.prepared_, bound,
                                                            launch.q_, launch.k_cache_, launch.v_cache_, launch.pos0_,

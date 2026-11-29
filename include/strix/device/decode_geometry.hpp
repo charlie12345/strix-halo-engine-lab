@@ -88,6 +88,13 @@ struct PaddedFlashStorage {
     static constexpr int keys = 32, STAGES = 2, K_TILE = keys * KB, STAGE = K_TILE + keys * VB;
 };
 
+// The unpadded XOR-swizzled K/V image used by the native CUDA prompt flash.
+template <int Width, int Stages>
+struct SwizzledFlashStorage {
+    static constexpr int D = Width, BYTES = 2 * D, keys = 32;
+    static constexpr int STAGES = Stages, K_TILE = keys * BYTES, STAGE = 2 * K_TILE;
+};
+
 constexpr LaunchGeometry prepared_flash(unsigned heads, unsigned rows, unsigned shared) {
     return {{heads, rows, 1}, {256, 1, 1}, shared};
 }

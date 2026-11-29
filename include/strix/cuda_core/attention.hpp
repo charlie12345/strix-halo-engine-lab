@@ -300,7 +300,8 @@ private:
                                                        PreparedProjectedLaunch&, bool&);
     friend cudaError_t launch_prepared_bf16_projected(const PreparedProjectedLaunch&, cudaStream_t);
     FlashPipe pipe_ = FlashPipe::pad2;
-    int smem_bytes_ = 0;  // 0: not prepared
+    int smem_bytes_ = 0;
+    bool four_stages_ = false;  // 0: not prepared
     AttentionDims dims_{};
     PreparedBf16Flash prepared_{};
     PreparedBf16Projection projection_{};

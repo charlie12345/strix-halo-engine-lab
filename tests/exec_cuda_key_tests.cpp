@@ -1,5 +1,15 @@
 #include "executor_cuda.hpp"
 #include "strix/device/decode_geometry.hpp"
+#include "strix/cuda_core/attention_policy.hpp"
+
+namespace {
+using PromptRing = strix::device::decode_geometry::SwizzledFlashStorage<128, 4>;
+static_assert(PromptRing::STAGES * PromptRing::STAGE == 64 * 1024);
+using strix::cuda_core::prepared_flash_swz4_eligible;
+static_assert(prepared_flash_swz4_eligible(true, 128, false, false));
+static_assert(!prepared_flash_swz4_eligible(false, 128, false, false));
+static_assert(!prepared_flash_swz4_eligible(true, 127, false, false));
+}  // namespace
 #include "executor_cuda_binding.hpp"
 
 #include <array>

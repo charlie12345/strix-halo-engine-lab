@@ -311,7 +311,7 @@ struct DrainRun {
     std::uint64_t forwards = 0, rows = 0, drafted = 0, prose_drafted = 0;
 };
 
-DrainRun run_drain(bool draft, std::uint32_t copy_lanes, std::uint32_t prose_lanes) {
+DrainRun run_drain(bool draft, std::uint32_t copy_lanes, std::uint32_t prose_lanes, bool outside = false) {
     const std::uint32_t vocab = 23, lanes = copy_lanes + prose_lanes;
     FakeBackend be(lanes, 32, vocab);
     CohortConfig cfg;
@@ -331,7 +331,8 @@ DrainRun run_drain(bool draft, std::uint32_t copy_lanes, std::uint32_t prose_lan
         reqs.push_back(r);
         dec.submit(r);
     }
-    dec.run();
+    // outside: one request waits in the owner's queue at every step (step's external_queued)
+    while (!dec.idle()) dec.step(outside ? 1U : 0U);
     DrainRun out;
     for (const auto& r : dec.take_finished()) {
         const auto& q = reqs.at(r.id - 200);
@@ -346,6 +347,11 @@ DrainRun run_drain(bool draft, std::uint32_t copy_lanes, std::uint32_t prose_lan
 
 void test_mixed_drain() {
     const DrainRun off = run_drain(false, 2, 2), on = run_drain(true, 2, 2);
+    // A request waiting outside the decoder (the session's queue, every lane taken): a lane that ends early frees a
+    // lane for it, so the copy lanes keep buying their drafts (no drain pacing); ids stay solo.
+    const DrainRun outside = run_drain(true, 2, 2, true);
+    check(outside.drafted - outside.prose_drafted > on.drafted - on.prose_drafted,
+          "outside waiting: the copy lanes keep their drafts (no drain pacing)");
     std::cout << "mixed drain: off forwards " << off.forwards << " rows " << off.rows << "; on forwards " << on.forwards
               << " rows " << on.rows << " drafted " << on.drafted << " (prose " << on.prose_drafted << ")\n";
     check(on.forwards <= off.forwards, "mixed drain: draft=on never takes more steps");

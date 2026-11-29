@@ -9,6 +9,10 @@
 // Optional: decode_committed_row(token, host_logits) -> next token, the engine's plain one-row decode step
 // (committed at once; host_logits empty or [vocab()]). A one-row verify (a serial step of the speculator) then
 // runs as that decode step and the following commit(1) has nothing left to do: a one-row window is always kept.
+// Optional scored windows (VerifyTarget::verify_scored / row_scores / discard): an engine whose
+// forward_rows(tokens, rows, LogitRows::scores, std::span<float> host) writes [rows][scored_vocab()] host scores and whose
+// commit(0) discards the whole staged window. A scored window always stages (no one-row decode shortcut) and is never
+// shown to the observer (it is a probe, not a pass a drafter learns from). Unused, it changes nothing.
 // Home: shared (host spec layer): no device types; each backend binds it with its own engine type.
 #include <algorithm>
 #include <concepts>
@@ -40,6 +44,11 @@ class EngineVerifyTarget final : public VerifyTarget {
         { e.forward_tree_rows(tree, Engine::LogitRows::all) } -> std::same_as<Rows>;
         e.commit_path(path);
     };
+    static constexpr bool has_scored_rows = requires(Engine& e, const std::uint32_t* ids, std::uint32_t rows,
+                                                     std::span<float> host) {
+        { e.scored_vocab() } -> std::convertible_to<std::uint32_t>;
+        e.forward_rows(ids, rows, Engine::LogitRows::scores, host);
+    };
 
 public:
     explicit EngineVerifyTarget(Engine& e) : e_(e) {}
@@ -60,6 +69,8 @@ public:
         const auto rows = static_cast<std::uint32_t>(tokens.size());
         const auto first = verify_position();
         row_committed_ = false;
+        scored_rows_ = 0;
+        scored_staged_ = false;
         if constexpr (has_decode_row) {
             if (rows == 1U && !observer_) {
                 greedy.resize(1);
@@ -78,6 +89,7 @@ public:
             row_committed_ = false;
             return;
         }
+        scored_staged_ = false;
         e_.commit(k);
         e_.sync();
     }
@@ -88,6 +100,8 @@ public:
     void verify_tree(const TreeRows& tree, std::vector<std::uint32_t>& greedy) override {
         if constexpr (has_tree) {
             const auto rows = static_cast<std::uint32_t>(tree.tokens.size());
+            scored_rows_ = 0;
+            scored_staged_ = false;
             if (tree.depth.size() != rows) throw std::logic_error("engine verify target: missing tree row depths");
             const auto first = verify_position();
             const auto out = e_.forward_tree_rows(tree, logit_rows());
@@ -103,6 +117,44 @@ public:
             e_.sync();
         } else {
             VerifyTarget::commit_path(path);
+        }
+    }
+    [[nodiscard]] bool supports_scored_windows() const override { return has_scored_rows; }
+    void verify_scored(std::span<const std::uint32_t> tokens, std::vector<std::uint32_t>& greedy) override {
+        if constexpr (has_scored_rows) {
+            const auto rows = static_cast<std::uint32_t>(tokens.size());
+            const auto vocab = static_cast<std::uint32_t>(e_.scored_vocab());
+            if (rows == 0U || vocab == 0U) throw std::invalid_argument("engine verify target: empty scored window");
+            row_committed_ = false;
+            scored_rows_ = 0;
+            scores_.resize(static_cast<std::size_t>(rows) * vocab);
+            const auto out = e_.forward_rows(tokens.data(), rows, Engine::LogitRows::scores, std::span<float>(scores_));
+            greedy.resize(rows);
+            e_.read_top(out, rows, greedy.data());
+            scored_rows_ = rows;
+            scored_vocab_ = vocab;
+            scored_staged_ = true;
+        } else {
+            VerifyTarget::verify_scored(tokens, greedy);
+        }
+    }
+    [[nodiscard]] std::span<const float> row_scores(std::uint32_t row) const override {
+        if constexpr (has_scored_rows) {
+            if (row >= scored_rows_) throw std::out_of_range("engine verify target: row outside the scored window");
+            return std::span<const float>(scores_).subspan(static_cast<std::size_t>(row) * scored_vocab_, scored_vocab_);
+        } else {
+            return VerifyTarget::row_scores(row);
+        }
+    }
+    void discard() override {
+        if constexpr (has_scored_rows) {
+            if (row_committed_ || !scored_staged_)
+                throw std::logic_error("engine verify target: discard needs a staged scored window");
+            scored_staged_ = false;
+            e_.commit(0U);
+            e_.sync();
+        } else {
+            VerifyTarget::discard();
         }
     }
     Engine& engine() { return e_; }
@@ -171,6 +223,9 @@ private:
     RowRule rule_;
     std::uint64_t first_position_ = 1;
     std::vector<float> logits_;
+    std::vector<float> scores_;  // host scores of the last scored window ([scored_rows_][scored_vocab_])
+    std::uint32_t scored_rows_ = 0, scored_vocab_ = 0;
+    bool scored_staged_ = false;  // the last verify was scored and is still staged (discard() may drop it)
     bool row_committed_ = false;  // the last verify was one row, already committed by decode_committed_row
 };
 

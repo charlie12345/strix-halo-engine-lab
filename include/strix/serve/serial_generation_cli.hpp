@@ -77,6 +77,13 @@ public:
     // measured verify walls per (executable, device, model, policy) through the shared cost table and seed the next
     // run from them (strix/spec/verify_cost_table.hpp; off: STRIX_COST_TABLE=0). Empty (default): nothing persists.
     [[nodiscard]] virtual std::string verify_cost_device() const { return {}; }
+    // SCL contrast tap (strix/quality/scl_decode.hpp, a decoder loaded with SerialGenerationLoad::scl): writes the head
+    // scores of the declared tap row (`layer`, the family's tap_layer) of the last decoded row; false: no tap row.
+    virtual bool scl_tap_scores(std::uint32_t layer, std::span<float> scores) {
+        (void)layer;
+        (void)scores;
+        return false;
+    }
 };
 
 struct SerialGenerationLoad {
@@ -94,6 +101,9 @@ struct SerialGenerationLoad {
     // chunk capacity is prefill_chunk + prefill_tail. Zero unless the family opts in (prefill_tail_divisor).
     std::uint32_t prefill_tail = 0;
     std::uint32_t prompt_tokens = 0;
+    // SCL drives the decode (options.scl on, the family binds it, greedy): the decoder loads its drafter for the
+    // lookahead branches, records its tap row and admits verify_rows scored window rows. False: nothing changes.
+    bool scl = false;
 };
 
 // Image input of --messages: owns the family's media adapter (e.g. vision::ApiMediaBridge over its VisionAdapter,

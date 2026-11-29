@@ -37,11 +37,14 @@
 // non-leaf row before it (a recurrent target evaluates rows in order and does not keep a leaf row's state). The accepted
 // path (anchor + main prefix [+ sibling]) is committed by VerifyTarget::commit_path; a block without siblings uses
 // verify / commit(k) exactly as before.
+#include <algorithm>
 #include <array>
 #include <charconv>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <functional>
+#include <limits>
 #include <optional>
 #include <ostream>
 #include <span>
@@ -363,6 +366,33 @@ public:
         for (std::size_t i = 0; i < path.size(); ++i)
             if (path[i] != i) throw std::logic_error("verify target: no tree rows (tree_rows() == 0)");
         commit(static_cast<std::uint32_t>(path.size()));
+    }
+
+    // Scored windows (optional; the quality probes of strix/quality/scl_decode.hpp read them, the speculator never does).
+    // verify_scored stages the window like verify (a one-row window too: it is never committed at once) and keeps every
+    // row's host scores (row_scores(r): [vocabulary] floats, the target's logits after its head transform) readable until
+    // the next verify. commit(k) or discard() follows it.
+    [[nodiscard]] virtual bool supports_scored_windows() const { return false; }
+    virtual void verify_scored(std::span<const std::uint32_t> tokens, std::vector<std::uint32_t>& greedy) {
+        (void)tokens;
+        (void)greedy;
+        throw std::logic_error("verify target: no scored windows");
+    }
+    [[nodiscard]] virtual std::span<const float> row_scores(std::uint32_t row) const {
+        (void)row;
+        throw std::logic_error("verify target: no scored windows");
+    }
+    // Whole-window discard (keep 0) of the last verify_scored: the committed state is the one before it.
+    virtual void discard() { throw std::logic_error("verify target: no scored windows"); }
+    // Log-probability of `id` under row `row` of the last verify_scored (log-softmax of its scores, in double).
+    [[nodiscard]] double row_logprob(std::uint32_t row, std::uint32_t id) const {
+        const auto scores = row_scores(row);
+        if (id >= scores.size()) throw std::out_of_range("verify target: scored id outside the vocabulary");
+        double peak = -std::numeric_limits<double>::infinity();
+        for (const float v : scores) peak = std::max(peak, static_cast<double>(v));
+        double sum = 0.0;
+        for (const float v : scores) sum += std::exp(static_cast<double>(v) - peak);
+        return static_cast<double>(scores[id]) - peak - std::log(sum);
     }
 };
 

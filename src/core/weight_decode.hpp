@@ -36,6 +36,8 @@ namespace strix::core::weight_decode {
 
 enum class Format : std::uint8_t { bf16, q8_0, q4_g64, q6_g64, e4m3_b128, mxfp4_b32, sp2_b32 };
 enum class HalfScale : std::uint8_t { hardware, software };
+// The shared Q4 operand source trait. Other formats keep their incumbent source.
+enum class Q4Source : std::uint8_t { packed_alu, expanded_global, expanded_texture };
 
 // SP2 row images prefix each wire row with the tensor base (biased by 127), both magnitudes and one pad byte.
 // The payload stays in its wire layout, and all 16-code loads are word aligned in the resident image.
@@ -112,7 +114,9 @@ STRIX_WEIGHT_CHUNK_INLINE std::uint32_t software_half_bits(std::uint16_t h) {
     return sign | ((e + 112U) << 23U) | (m << 13U);
 }
 
-template <Format F, bool Streaming = false, HalfScale Scale = HalfScale::hardware> struct Chunk;
+template <Format F, bool Streaming = false, HalfScale Scale = HalfScale::hardware,
+          Q4Source Source = Q4Source::packed_alu>
+struct Chunk;
 template <bool Streaming, HalfScale Scale> struct Chunk<Format::bf16, Streaming, Scale> {
     uint4 a, b;
     STRIX_WEIGHT_CHUNK_DEVICE Chunk() = default;

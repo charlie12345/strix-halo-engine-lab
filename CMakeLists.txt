@@ -686,6 +686,13 @@ if(BUILD_TESTING)
         COMMAND "${CMAKE_COMMAND}" "-DSTRIX_REPO_ROOT=${CMAKE_SOURCE_DIR}"
                 -P "${CMAKE_SOURCE_DIR}/tests/cmake/hip_toolkit_paths_tests.cmake")
     set_tests_properties(strix-hip-toolkit-lookup-tests PROPERTIES LABELS "cpu;build")
+    add_executable(strix-hip-hw-contract-tests tests/core/hip_hw_contract_test.cpp)
+    target_include_directories(strix-hip-hw-contract-tests PRIVATE include src)
+    target_compile_features(strix-hip-hw-contract-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-hip-hw-contract-tests)
+    add_test(NAME strix-hip-hw-contract-tests COMMAND strix-hip-hw-contract-tests)
+    set_tests_properties(strix-hip-hw-contract-tests PROPERTIES LABELS "cpu;weight;moe")
+
     add_executable(strix-exact-reduce-contract-tests tests/exact_reduce_contract_tests.cpp)
     target_compile_features(strix-exact-reduce-contract-tests PRIVATE cxx_std_20)
     strix_target_warnings(strix-exact-reduce-contract-tests)

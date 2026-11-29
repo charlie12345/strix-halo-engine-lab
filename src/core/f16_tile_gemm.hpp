@@ -447,12 +447,11 @@ __global__ __launch_bounds__(kThreads) void gemm_kernel(Args p, Store store) {
 // The binding may decline a descriptor before any LDS barrier is reached.
 // Grid y = row slices of Sched::kRows rows: a descriptor tile taller than the CTA is covered by several CTAs (each a
 // 16-aligned row range of the same tile, so the bits do not change); a slice past the tile's rows leaves before any barrier.
-template <class Binding, class Sched = IncumbentSchedule>
-__global__ __launch_bounds__(Sched::kThreads) void gemm_kernel(typename Binding::Args descriptors) {
-    if (!Binding::active(descriptors, blockIdx.z)) return;
-    const auto tile = Binding::bind(descriptors, blockIdx.z);
+template <class Binding, class Sched>
+__device__ __forceinline__ void run_packed_tile(const typename Binding::Args& descriptors, unsigned index,
+                                                typename Sched::Storage& lds) {
+    const auto tile = Binding::bind(descriptors, index);
     if (blockIdx.y != 0U && blockIdx.y * Sched::kRows >= tile.shape.rows) return;
-    __shared__ typename Sched::Storage lds;
     if constexpr (requires { tile.rows; }) {  // the binding maps its A rows (MappedRows)
         if constexpr (requires { tile.pair; })
             core<Layout::NK, typename Binding::Store, true, decltype(tile.weights), decltype(tile.pair), MappedRows,
@@ -469,14 +468,42 @@ __global__ __launch_bounds__(Sched::kThreads) void gemm_kernel(typename Binding:
     }
 }
 
+template <class Binding, class Sched = IncumbentSchedule>
+__global__ __launch_bounds__(Sched::kThreads) void gemm_kernel(typename Binding::Args descriptors) {
+    if (!Binding::active(descriptors, blockIdx.z)) return;
+    __shared__ typename Sched::Storage lds;
+    run_packed_tile<Binding, Sched>(descriptors, blockIdx.z, lds);
+}
+
+// The device count comes from a stream-ordered producer. Each CTA owns the
+// same column panel and row slice for every tile assigned to its z lane.
+template <class Binding, class Sched>
+__global__ __launch_bounds__(Sched::kThreads) void gemm_bounded_kernel(typename Binding::Args descriptors, unsigned bound) {
+    __shared__ typename Sched::Storage lds;
+    for (unsigned tile = blockIdx.z; tile < bound && Binding::active(descriptors, tile); tile += gridDim.z) {
+        run_packed_tile<Binding, Sched>(descriptors, tile, lds);
+        __syncthreads();  // all waves have finished reading LDS before the next tile reuses it
+    }
+}
+
 // inputs / outputs: K and N of every descriptor; a shape the schedule does not take (Sched::admits, e.g. K = 96 under a
 // K64 stage) is refused before the grid. row_slices: grid y (grouped_microscaled::tile_row_slices of the largest tile
-// rows and Sched::kRows); 1 when every tile fits one CTA.
-template <class Binding, class Sched = IncumbentSchedule>
+// rows and Sched::kRows); 1 when every tile fits one CTA. DeviceTiles binds stream-produced descriptors with
+// descriptor-local inputs and outputs (zero batch strides), so a physical z lane may compute multiple logical tiles.
+template <class Binding, class Sched = IncumbentSchedule, bool DeviceTiles = false>
 inline hipError_t gemm_packed_bf16(const typename Binding::Args& descriptors, unsigned inputs, unsigned outputs,
-                                  unsigned count, hipStream_t stream, unsigned row_slices = 1U) {
+                                  unsigned count, hipStream_t stream, unsigned row_slices = 1U,
+                                  unsigned grid_tiles = 0U) {
     if (!Sched::admits(inputs, outputs) || count == 0U || count > 65535U || row_slices == 0U || row_slices > 65535U)
         return hipErrorInvalidValue;
+    if constexpr (DeviceTiles) {
+        if (grid_tiles != 0U && grid_tiles < count) {
+            const dim3 grid(outputs / kBN, row_slices, grid_tiles);
+            STRIX_HIP_LAUNCH(Rdna3Layout, gemm_bounded_kernel<Binding, Sched>
+                <<<grid, Sched::kThreads, 0, stream>>>(descriptors, count));
+            return hipGetLastError();
+        }
+    }
     const dim3 grid(outputs / kBN, row_slices, count);
     STRIX_HIP_LAUNCH(Rdna3Layout, gemm_kernel<Binding, Sched><<<grid, Sched::kThreads, 0, stream>>>(descriptors));
     return hipGetLastError();

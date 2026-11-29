@@ -7,6 +7,8 @@
 #endif
 #include "moe_core/expert_activation.hpp"
 #include "moe_core/grouped_microscaled_rows.hpp"
+#include "core/work_submission.hpp"
+#include "strix/env_flags.hpp"
 
 namespace strix::moe_core::grouped_microscaled {
 
@@ -302,21 +304,35 @@ inline hipError_t launch_small(const Args& args, const std::uint32_t* gather_row
 // where the inputs are a multiple of their K64 stage (both refused when explicitly requested otherwise; narrow covers
 // taller tiles with ceil(max tile rows / 32) row slices); Schedule::staged or a narrower K: the incumbent over
 // ceil(max tile rows / 128) row slices.
+inline unsigned bounded_grid_tiles(const Args& args, unsigned slices) {
+    if (!args.tile_count) return 0U;
+    static const bool requested = envcfg::flag("STRIX_HIP_MOE_BOUNDED_GRID", false);
+    if (!requested) return 0U;
+    const auto& device = hip::arch::detail::current_device_caps();
+    if (hip::arch::target_from_name(device.arch) != hip::arch::Target::Gfx1151) return 0U;
+    // Four CTAs per CU is an admission budget, not an occupancy estimate.
+    return core::bounded_tile_grid(args.count, args.outputs / gemm::kBN, slices, 4U * device.compute_units);
+}
+
+template <class Binding, class Sched = gemm::IncumbentSchedule, class A>
+inline hipError_t launch_tile_schedule(const A& args, hipStream_t stream) {
+    const unsigned slices = tile_row_slices(args.max_tile_rows, kRowsPerTile, Sched::kRows);
+    return gemm::gemm_packed_bf16<Binding, Sched, true>(
+        args, args.inputs, args.outputs, args.count, stream, slices, bounded_grid_tiles(args, slices));
+}
+
 template <class Binding, class A>
 inline hipError_t launch_tiles(const A& args, hipStream_t stream) {
     const bool k64 = args.inputs % TallSchedule::kStageK == 0U;
     switch (resolve_schedule(args.schedule, args.max_tile_rows, NarrowSchedule::kRows, k64, args.mean_tile_rows)) {
     case Schedule::tall:
         if (!k64) return hipErrorInvalidValue;
-        return gemm::gemm_packed_bf16<Binding, TallSchedule>(args, args.inputs, args.outputs, args.count, stream);
+        return launch_tile_schedule<Binding, TallSchedule>(args, stream);
     case Schedule::narrow:
         if (!k64) return hipErrorInvalidValue;
-        return gemm::gemm_packed_bf16<Binding, NarrowSchedule>(
-            args, args.inputs, args.outputs, args.count, stream,
-            tile_row_slices(args.max_tile_rows, kRowsPerTile, NarrowSchedule::kRows));
+        return launch_tile_schedule<Binding, NarrowSchedule>(args, stream);
     default:
-        return gemm::gemm_packed_bf16<Binding>(args, args.inputs, args.outputs, args.count, stream,
-                                               tile_row_slices(args.max_tile_rows, kRowsPerTile, gemm::kBM));
+        return launch_tile_schedule<Binding>(args, stream);
     }
 }
 

@@ -140,13 +140,15 @@ inline Request extract(int& argc, char** argv) {
 }
 
 // lever: an engine's per-phase lever (its profile cell or its own option) selected the precision; the engine reports it.
-enum class Source : std::uint8_t { native = 0, tier = 1, explicit_option = 2, lever = 3 };
+// fast_tier: an engine's FAST default whose 8-bit form holds a FAST gate v2 receipt (named by the engine profile).
+enum class Source : std::uint8_t { native = 0, tier = 1, explicit_option = 2, lever = 3, fast_tier = 4 };
 [[nodiscard]] constexpr std::string_view source_name(Source s) noexcept {
     switch (s) {
         case Source::native: return "native";
         case Source::tier: return "turbo-default";
         case Source::explicit_option: return "explicit";
         case Source::lever: return "lever";
+        case Source::fast_tier: return "fast-default";
     }
     return "?";
 }

@@ -365,16 +365,19 @@ inline bool finish(App app, const sp::Resolution& resolution, bool inspect) {
 // the BF16 cache (FP32, order-only change) or the exact walk. Tier defaults (data below; receipts: docs/optimizations.json
 // rows "Qwen3.8 27B HIP FAST: decode windows ..." and "... TURBO: ... Int8G16 KV shadow ..."):
 //   exact   the exact walk over BF16; --decode-attn split and --kv int8 are refused.
-//   others  the split-K walk over BF16 (off switch --decode-attn exact); FAST gate v2 PASS.
+//   others  the split-K walk over BF16 (off switch --decode-attn exact).
+//   fast    also the Int8G16 shadow with BF16 sink / recent tiles (kFastKv8; gate v2 PASS 2,032 rows, pooled KL 0.00004;
+//           8K -1.1 %, 32K -5.1 % ms/token vs BF16 split); off switch --kv bf16 or --decode-attn split|exact.
 //   turbo   also the 8-bit KV (kvp::TierDefault::eight_bit_if_supported: gfx1151 has no FP8, so the int8 shadow), off
 //           switch --kv bf16 (or --kv native); --decode-attn exact without --kv also keeps BF16, with a note. TURBO
-//           gate v2 PASS; FAST gate v2 FAIL, so --kv int8 stays explicit in FAST.
+//           gate v2 PASS.
 // The precision is never chosen by anything else (slots, context): the strix-kv receipt states it.
 namespace kvp = ::strix::session::kv_precision;
 inline constexpr kvp::Caps kKvCaps{"qwen35-hip", kvp::Precision::bf16, kvp::bit(kvp::Precision::int8), {}, {},
                                    "the HIP 8-bit KV form is --kv int8 (kv-shadow-i8g16-v1, split-K decode)",
                                    "kv-shadow-i8g16-v1"};
 inline constexpr bool kSplitWalkDefault = true;                                    // non-exact tiers
+inline constexpr bool kFastKv8 = true;                                            // fast KV precision
 inline constexpr kvp::TierDefault kTurboKv = kvp::TierDefault::eight_bit_if_supported;  // turbo KV precision
 enum class DecodeWalk : std::uint8_t { tier, split, exact };  // --decode-attn (tier: the tier default)
 struct KvFlags {
@@ -406,6 +409,11 @@ inline DecodeKvResolution resolve_decode_kv(sp::Name tier, const KvFlags& flags)
     const bool exact_walk = flags.walk == DecodeWalk::exact;
     // An explicit exact walk keeps the native KV unless --kv asks otherwise (then it is a contradiction, refused below).
     r.kv = kvp::resolve(tier, flags.kv, kKvCaps, exact_walk ? kvp::TierDefault::fp8_if_supported : kTurboKv);
+    if (kFastKv8 && tier == sp::Name::fast && flags.walk == DecodeWalk::tier && !flags.kv.value && !flags.kv.native) {
+        r.kv.precision = kvp::Precision::int8;
+        r.kv.source = kvp::Source::fast_tier;
+        r.kv.form = std::string(kKvCaps.form(kvp::Precision::int8));
+    }
     r.kv8 = r.kv.precision == kvp::Precision::int8;
     if (flags.walk == DecodeWalk::split && tier == sp::Name::standard)
         throw kvp::RequestError("qwen35-hip: --decode-attn split refused: exact requires the exact decode walk; strix-kv: " +

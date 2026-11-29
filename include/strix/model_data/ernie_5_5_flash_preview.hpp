@@ -79,9 +79,19 @@ inline constexpr std::int64_t n_kv_heads = 1;
 inline constexpr std::int64_t vocab = 201216;
 } // namespace dims
 namespace drafter {
+inline constexpr std::string_view arms[] = {"dspark", "lookup"};
 inline constexpr std::int64_t block = 7;
 inline constexpr std::string_view kind = "block";
 inline constexpr std::int64_t layers = 3;
+namespace policy {
+inline constexpr std::string_view block_arm = "dspark";
+inline constexpr std::int64_t context_positions = 32768;
+inline constexpr std::string_view default_arm = "auto";
+inline constexpr std::string_view lookup_arm = "lookup";
+inline constexpr double lookup_probe_max_tokens = 0x1.8p+1 /* 3 */;
+inline constexpr std::int64_t pass_prior_ms = 25;
+inline constexpr std::int64_t verify_prior_ms[] = {77, 100, 118, 137, 160, 183, 207, 230};
+} // namespace policy
 inline constexpr std::int64_t rank = 256;
 inline constexpr std::int64_t taps[] = {40, 41, 42};
 } // namespace drafter
@@ -133,16 +143,6 @@ inline constexpr std::string_view levers = "exact";
 } // namespace exact
 } // namespace presets
 inline constexpr std::string_view schema = "strix-model/v1";
-namespace speculation {
-inline constexpr std::string_view arms[] = {"dspark", "lookup"};
-inline constexpr std::string_view block_arm = "dspark";
-inline constexpr std::int64_t context_positions = 32768;
-inline constexpr std::string_view default_arm = "auto";
-inline constexpr std::string_view lookup_arm = "lookup";
-inline constexpr double lookup_probe_max_tokens = 0x1.8p+1 /* 3 */;
-inline constexpr std::int64_t pass_prior_ms = 25;
-inline constexpr std::int64_t verify_prior_ms[] = {77, 100, 118, 137, 160, 183, 207, 230};
-} // namespace speculation
 namespace tokens {
 inline constexpr std::int64_t bos_token_id = 1;
 inline constexpr std::int64_t eos_token_id = 2;

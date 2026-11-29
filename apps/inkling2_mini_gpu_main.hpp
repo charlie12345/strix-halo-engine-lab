@@ -565,7 +565,7 @@ int main(int argc, char** argv) {
         // shared per-regime selector (DeviceCliDecoder::chain_arms). An explicit --dspark FILE / off excludes the
         // registry's block drafter; --dflash off keeps the MTP sidecar alone, --dflash DIR --dspark off the block alone.
         // The block drafter beside the checkpoint binds by default in the tiers of the model data, each with its own
-        // tie declaration (mini_block_arm, models/inkling2-mini.toml [speculation.block_by_default] / block_wins_ties):
+        // tie declaration (mini_block_arm, models/inkling2-mini.toml [drafter.policy.block_by_default] / block_wins_ties):
         // on HIP, and on CUDA through its [speculation.block_lead] row (the block arm leads there; mini_block_by_default).
         // A backend without either binds the block drafter only when named, and --dflash DIR alone runs it alone.
         const auto block_arm = mini_block_arm(options.tier.profile);

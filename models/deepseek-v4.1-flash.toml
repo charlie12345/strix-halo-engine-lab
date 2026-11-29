@@ -94,7 +94,7 @@ lookup_tokens = 65536
 # =0: window_rows). Served FAST pair, decode B=1 + C8 8x128, three A/B pairs: sixteen-row steps 65.45-65.83 tok/s at C8
 # against 67.05-68.14 with eight (B=1 equal, 56.0-56.6): at eight requests the drafter runs for every request and
 # the window controller buys almost no window, so the default stays eight.
-[speculation]
+[drafter.policy]
 forward_rows = 16
 default_rows = 8
 window_rows = 8

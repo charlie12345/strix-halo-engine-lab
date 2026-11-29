@@ -227,7 +227,7 @@ inline int window_program_identity(const char* checkpoint, bool screened, std::s
 #endif
     // The command line's drafter: an explicit file, else the MTP block beside the checkpoint when present.
     const auto drafter_file = spec::resolve_drafter_file({.file = dspark, .off = false, .speculating = true},
-                                                         checkpoint, model_data::inkling2_mini::speculation::drafter);
+                                                         checkpoint, model_data::inkling2_mini::drafter::policy::drafter);
     std::optional<MiniResidentDSpark> eager_drafter, program_drafter;
     if (!drafter_file.path.empty()) {
         eager_drafter.emplace(eager, kWindowContext, drafter_file.path);

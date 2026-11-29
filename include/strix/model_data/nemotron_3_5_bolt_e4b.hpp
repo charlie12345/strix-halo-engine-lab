@@ -76,6 +76,12 @@ inline constexpr std::int64_t vocab = 262144;
 } // namespace dims
 namespace drafter {
 inline constexpr std::string_view kind = "model";
+namespace policy {
+inline constexpr std::string_view assistant = "drafter-mtp";
+inline constexpr std::string_view block_rope = "drafter-dflash/rope.g4dr";
+inline constexpr std::string_view block_weights = "drafter-dflash/model.gguf";
+inline constexpr bool lookup = true;
+} // namespace policy
 } // namespace drafter
 namespace extras {
 inline constexpr double embedding_scale = 0x1.94p+5 /* 50.5 */;
@@ -124,12 +130,6 @@ namespace source {
 inline constexpr std::string_view gguf_architecture = "gemma4";
 inline constexpr std::string_view text_model_type = "gemma4_text";
 } // namespace source
-namespace speculation {
-inline constexpr std::string_view assistant = "drafter-mtp";
-inline constexpr std::string_view block_rope = "drafter-dflash/rope.g4dr";
-inline constexpr std::string_view block_weights = "drafter-dflash/model.gguf";
-inline constexpr bool lookup = true;
-} // namespace speculation
 namespace weights {
 namespace format {
 inline constexpr std::string_view dense[] = {"q4_k", "exl3"};

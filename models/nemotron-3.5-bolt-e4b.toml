@@ -70,7 +70,7 @@ dense = ["q4_k", "exl3"]
 [drafter]
 kind = "model"
 
-[speculation]
+[drafter.policy]
 lookup = true
 assistant = "drafter-mtp"
 block_weights = "drafter-dflash/model.gguf"

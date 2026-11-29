@@ -4,7 +4,7 @@
 // server (inkling2_mini_serve_device.hpp), so a served request binds the drafters the command line binds for the same
 // tier and checkpoint. Two drafters: the block-diffusion drafter directory (DFlash 2, models/inkling2-mini.toml
 // [speculation].block_drafter) and the MTP sidecar (DSpark, [speculation].drafter), each beside the checkpoint unless
-// named. Where the backend binds the block drafter by default (the tier's [speculation.block_by_default] row: HIP) both
+// named. Where the backend binds the block drafter by default (the tier's [drafter.policy.block_by_default] row: HIP) both
 // bind and run under the shared per-regime selector; elsewhere the block drafter binds only when named. An explicit
 // --dspark FILE / off excludes the block drafter beside the checkpoint; --dflash off keeps the sidecar alone; --dflash
 // DIR without the default row runs the block drafter alone. A drafter beside the checkpoint that the target refuses
@@ -33,7 +33,7 @@ namespace strix::inkling2 {
     if (sidecar) arms.push_back({sidecar, "dspark", 0.0, false,
         block && order.block_first ? order.sidecar_probe_max_tokens : std::numeric_limits<double>::infinity()});
     if (block && !order.block_first) arms.push_back({block, "dflash2", 0.0, block_wins_ties});
-    if (!arms.empty() && model_data::inkling2_mini::speculation::lookup) arms.push_back({nullptr, "lookup"});
+    if (!arms.empty() && model_data::inkling2_mini::drafter::policy::lookup) arms.push_back({nullptr, "lookup"});
     return arms;
 }
 
@@ -58,7 +58,7 @@ using MiniDrafterProblem = std::function<std::string(const std::filesystem::path
                                                         const std::filesystem::path& checkpoint,
                                                         const MiniDrafterProblem& block_problem,
                                                         const MiniDrafterProblem& dspark_problem) {
-    namespace data = model_data::inkling2_mini::speculation;
+    namespace data = model_data::inkling2_mini::drafter::policy;
     const auto validated = [](spec::ResolvedDrafter found, const MiniDrafterProblem& problem) {
         if (found.source == spec::DrafterSource::beside_model && problem)
             if (auto reason = problem(found.path); !reason.empty())

@@ -108,7 +108,7 @@ inline MiniServeCohort make_mini_device_cohort(
 #endif
     // Lone-lane speculation (either backend): the command line's drafters for this tier (mini_resolve_drafters, the
     // command line's resolver with nothing named: the DSpark sidecar beside the checkpoint, and the block drafter beside
-    // it in the tiers of [speculation.block_by_default] where the command line binds it by default: HIP, and CUDA
+    // it in the tiers of [drafter.policy.block_by_default] where the command line binds it by default: HIP, and CUDA
     // through its [speculation.block_lead] row, mini_block_by_default), validated like the command line's (absent or
     // declined: the lone lane drafts lookup-only). Found, the decoder captures slot 0's taps and the cohort binds the
     // drafters (MiniServeLaneBinding: both under the shared selector, in the backend's order) before the slots are

@@ -598,7 +598,7 @@ void draft_frontier() {
         }
     } slot;
     namespace er = strix::ernie;
-    constexpr std::uint64_t last = er::draft_data::speculation::context_positions - er::dspark_declaration.block;
+    constexpr std::uint64_t last = er::draft_data::drafter::policy::context_positions - er::dspark_declaration.block;
     pr::PairDraft<Slot> automatic(slot, "auto");
     const auto arms = automatic.chain_arms(0U, 7U, last);
     const auto it = std::find_if(arms.begin(), arms.end(), [](const auto& arm) {

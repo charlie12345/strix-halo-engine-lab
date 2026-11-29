@@ -25,7 +25,10 @@ levers = "turbo"
 
 # Exact arms for the whole-model rank (CLI and served lanes). Copy is available
 # with either model drafter and supplies proposals when neither asset is present.
-[speculation]
+[drafter]
+kind = "model"
+
+[drafter.policy]
 lookup = true
 mtp = true
 block = true

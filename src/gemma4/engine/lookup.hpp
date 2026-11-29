@@ -20,7 +20,7 @@ namespace strix::gemma4::engine::lookup {
 
 // STRIX_G4_LOOKUP: auto (default; also 1/on) = offer a copy arm beside any loaded model drafter | 0/off.
 struct LookupConfig {
-    bool enabled = model_data::nemotron_3_5_bolt_e4b::speculation::lookup;
+    bool enabled = model_data::nemotron_3_5_bolt_e4b::drafter::policy::lookup;
     std::uint32_t min_length = 2;    // STRIX_G4_LOOKUP_MIN (1..16): shortest match proposed
     double margin = 1.0;             // STRIX_G4_LOOKUP_MARGIN (1..2): lookup must beat the alternative by this factor
     std::uint32_t evidence = 4;      // shadow-scored candidates a match bucket needs before it may be used

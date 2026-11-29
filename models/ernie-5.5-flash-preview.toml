@@ -171,17 +171,18 @@ block = 7
 rank = 256
 taps = [40, 41, 42]
 
+# Arm preference order: arm 0 starts the decode (the shared selector probes the others from measured passes) and the
+# first available arm takes over when the active one cannot draft. DSpark first: on the pair it emitted 4.2-5.7 tokens
+# per pass where it drafts (code 22.07 tok/s alone vs 19.84 starting on lookup), and the selector probes lookup.
+arms = ["dspark", "lookup"]
+
 [presets]
 default = "exact"
 
 [presets.exact]
 levers = "exact"
 
-[speculation]
-# Arm preference order: arm 0 starts the decode (the shared selector probes the others from measured passes) and the
-# first available arm takes over when the active one cannot draft. DSpark first: on the pair it emitted 4.2-5.7 tokens
-# per pass where it drafts (code 22.07 tok/s alone vs 19.84 starting on lookup), and the selector probes lookup.
-arms = ["dspark", "lookup"]
+[drafter.policy]
 block_arm = "dspark"
 default_arm = "auto"
 lookup_arm = "lookup"

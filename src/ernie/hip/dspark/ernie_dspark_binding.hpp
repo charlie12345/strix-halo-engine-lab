@@ -19,7 +19,7 @@ namespace strix::ernie::device {
 
 // Rank 1 owns the model taps and the DSpark weights. Rank 0 supplies an anchor embedding.
 class DsparkBinding {
-    static constexpr auto kPositions = model::narrow<unsigned>(draft_data::speculation::context_positions);
+    static constexpr auto kPositions = model::narrow<unsigned>(draft_data::drafter::policy::context_positions);
     static constexpr auto kWindow = model::narrow<unsigned>(draft_data::attention::sliding_window);
 
 public:

@@ -472,7 +472,7 @@ inline constexpr MiniSpeculationPolicy mini_speculation_policy(bool requested, b
 }
 
 // The block drafter's arm of a tier under the shared per-regime selector (spec::ArmSelector), from the model data
-// (models/inkling2-mini.toml [speculation.block_by_default] / [speculation.block_wins_ties]): by_default = the block
+// (models/inkling2-mini.toml [drafter.policy.block_by_default] / [speculation.block_wins_ties]): by_default = the block
 // drafter beside the checkpoint binds beside the MTP sidecar without being named; wins_ties = its inconclusive probe
 // episodes hand it the decode. A tier without a row binds it only when named and never takes ties.
 struct MiniBlockArm {
@@ -481,7 +481,7 @@ struct MiniBlockArm {
 };
 
 inline constexpr MiniBlockArm mini_block_arm(profile::Name tier) noexcept {
-    namespace spec_data = strix::model_data::inkling2_mini::speculation;
+    namespace spec_data = strix::model_data::inkling2_mini::drafter::policy;
     switch (tier) {
     case profile::Name::standard: return {spec_data::block_by_default::exact, spec_data::block_wins_ties::exact};
     case profile::Name::fast: return {spec_data::block_by_default::fast, spec_data::block_wins_ties::fast};
@@ -509,7 +509,7 @@ inline std::string mini_speculation_line(const MiniSpeculationPolicy& policy, un
 // Draft rows per lane by live lanes of the served cohort (models/inkling2-mini.toml [speculation]).
 inline std::vector<std::uint32_t> mini_served_draft_by_live() {
     std::vector<std::uint32_t> rows;
-    for (const auto value : model_data::inkling2_mini::speculation::max_draft_by_live)
+    for (const auto value : model_data::inkling2_mini::drafter::policy::max_draft_by_live)
         rows.push_back(static_cast<std::uint32_t>(value));
     return rows;
 }
@@ -653,7 +653,7 @@ inline constexpr std::string_view kMiniBuildBackend = "cuda";
 // (spec::resolve_probe_loss), the fixed interval where the TOML has none. mini_probe_loss: the same row for a backend
 // chosen at run time (the server, compiled once for both backends).
 [[nodiscard]] constexpr double mini_probe_loss(bool hip) noexcept {
-    return hip ? strix::spec::kFixedReprobeInterval : model_data::inkling2_mini::speculation::probe_loss::cuda;
+    return hip ? strix::spec::kFixedReprobeInterval : model_data::inkling2_mini::drafter::policy::probe_loss::cuda;
 }
 inline constexpr double kMiniProbeLoss = mini_probe_loss(kMiniBuildBackend == "hip");
 
@@ -661,7 +661,7 @@ inline constexpr double kMiniProbeLoss = mini_probe_loss(kMiniBuildBackend == "h
 // cohort's lanes; a backend without a row speculates at every admitted lane count.
 [[nodiscard]] constexpr std::uint32_t mini_served_lane_max_live(bool hip, std::uint32_t lanes) noexcept {
     if (hip) return lanes;
-    const auto cap = static_cast<std::uint32_t>(model_data::inkling2_mini::speculation::lane_max_live::cuda);
+    const auto cap = static_cast<std::uint32_t>(model_data::inkling2_mini::drafter::policy::lane_max_live::cuda);
     return lanes < cap ? lanes : cap;
 }
 
@@ -691,9 +691,9 @@ struct MiniArmOrder {
 };
 [[nodiscard]] constexpr MiniArmOrder mini_arm_order(bool hip) noexcept {
     if (hip) return {};
-    return {true, model_data::inkling2_mini::speculation::block_lead::cuda};
+    return {true, model_data::inkling2_mini::drafter::policy::block_lead::cuda};
 }
-// The block drafter beside the checkpoint binds by default in the tiers of [speculation.block_by_default]: on HIP, and
+// The block drafter beside the checkpoint binds by default in the tiers of [drafter.policy.block_by_default]: on HIP, and
 // on a backend whose [speculation.block_lead] row orders the arms (CUDA); elsewhere only when named.
 [[nodiscard]] constexpr bool mini_block_by_default(profile::Name tier, bool hip) noexcept {
     return mini_block_arm(tier).by_default && (hip || mini_arm_order(hip).block_first);

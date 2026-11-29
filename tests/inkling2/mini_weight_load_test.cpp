@@ -594,9 +594,9 @@ void test_drafter_resolver() {
     namespace fs = std::filesystem;
     const fs::path dir = fs::temp_directory_path() / "inkling2-mini-drafters-test";
     fs::remove_all(dir);
-    fs::create_directories(dir / strix::model_data::inkling2_mini::speculation::block_drafter);
-    std::ofstream(dir / strix::model_data::inkling2_mini::speculation::drafter) << "x";
-    std::ofstream(dir / strix::model_data::inkling2_mini::speculation::block_drafter / "config.json") << "{}";
+    fs::create_directories(dir / strix::model_data::inkling2_mini::drafter::policy::block_drafter);
+    std::ofstream(dir / strix::model_data::inkling2_mini::drafter::policy::drafter) << "x";
+    std::ofstream(dir / strix::model_data::inkling2_mini::drafter::policy::block_drafter / "config.json") << "{}";
     const fs::path ckpt = dir / "model-00001-of-00001.safetensors";
     const auto ok = [](const fs::path&) { return std::string(); };
     const auto refuse = [](const fs::path&) { return std::string("refused"); };
@@ -644,7 +644,7 @@ void test_block_lead_per_backend() {
     constexpr auto hip = mini::mini_arm_order(true), cuda = mini::mini_arm_order(false);
     require(!hip.block_first && hip.sidecar_probe_max_tokens == std::numeric_limits<double>::infinity(),
             "HIP: sidecar first, no probe ceiling");
-    require(cuda.block_first && cuda.sidecar_probe_max_tokens == strix::model_data::inkling2_mini::speculation::block_lead::cuda &&
+    require(cuda.block_first && cuda.sidecar_probe_max_tokens == strix::model_data::inkling2_mini::drafter::policy::block_lead::cuda &&
                 cuda.sidecar_probe_max_tokens > 0.0,
             "CUDA: block arm first, sidecar probe ceiling from the TOML row");
     for (const bool on_hip : {true, false}) {

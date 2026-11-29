@@ -708,7 +708,7 @@ struct Runtime::Impl {
     std::optional<strix::spec::ContextProposer> spec_context;
     strix::spec::Proposal lookup_proposal;
     static constexpr unsigned spec_drafts =
-        static_cast<unsigned>(::strix::model_data::glm_5_3_flash::speculation::rtx::max_lookup_drafts);
+        static_cast<unsigned>(::strix::model_data::glm_5_3_flash::drafter::policy::rtx::max_lookup_drafts);
     static_assert(spec_drafts >= 1 && spec_drafts <= 3);  // four rows fit the native decode workspace
     void reset_speculation() {
         have_draft = false;

@@ -6,7 +6,7 @@
 
 namespace strix::glm::spec {
 namespace {
-namespace draft = model_data::glm_5_3_flash::speculation::hip;
+namespace draft = model_data::glm_5_3_flash::drafter::policy::hip;
 enum DraftArm : std::size_t { kModelArm, kPlainArm, kLookupArm };
 using Clock = std::chrono::steady_clock;
 double ms(Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); }

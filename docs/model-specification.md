@@ -21,7 +21,7 @@ selection, serving and placement belong to the shared runtime.
 | Attention kind | The attention form for each applicable layer class and its parameters, such as head geometry, a sliding window or sparse indexing. |
 | MoE routing | The expert inventory and selection count, the score transform and any selection bias, and the order, normalization and scale of the selected weights. |
 | KV layout | The key/value state representation, dimensions, data type, scope and retention or rollback behavior. Recurrent and index state can have their own declarations. |
-| Drafters | The proposal arms, asset discovery and order, target activations and shared state, and any verify-width or live-lane limits that the route consumes. |
+| Drafters | `[drafter]` declares the kind, model contract and any ordered arm list. `[drafter.policy]` holds asset discovery, admission limits and backend or tier settings used by the binding. |
 | Tiers and levers | The default tier, the lever column selected for EXACT, FAST or TURBO, and any backend override or tier-specific KV policy. A lever is a named execution option. Its registry entry carries the versioned identity, admission conditions, receipts, defaults and off switch. |
 | Pair layout | The prompt state pieces passed between ranks, their owners and layer coverage, and whether their extent is fixed or depends on stored rows. |
 
@@ -36,10 +36,12 @@ compile execution with the kernels supplied by its binding.
 [Graph declaration reader](../src/graph/model_decl.cpp) · [Generic CPU executor](../src/exec/generic_engine.cpp)
 
 The preset resolver selects the tier, lever column and KV policy for CLI and serving.
-The engine's registry and runtime facts determine which levers apply. Shared speculation
-binds the declared drafter by default on every generation path and verifies its
-candidates against the resolved target. Routes use target-only steps when assets,
-context, the selected policy or lane budgets decline drafting. Shared
+The engine's registry and runtime facts determine which levers apply. The drafter
+binding reads constants generated from the model TOML. Shared speculation verifies
+every candidate against the resolved target. Each route applies its declared arm
+order, asset requirements and eligibility limits. When model assets are unavailable,
+an eligible lookup arm can propose from committed context. Use the route's
+run-time off control to compare against target-only steps. Shared
 session and serving code own lane lifetimes, KV and request scheduling. The pair planner
 uses ownership and extent declarations for prompt-state hand-off and device profiles
 for eligible placement cuts. The optional `multi_device` policy describes available
@@ -66,8 +68,10 @@ adapter validates these declarations and supplies the checkpoint tensor map.
 
 For a routed layer, `[moe.route]` binds the shared router to sigmoid scoring, a selection
 bias, an ordered-bit selection key, ascending expert ID order and renormalized weights.
-For generation, `[drafter]` names a model drafter and `[extras.mtp]` describes its prediction
-layer. The preset names the native KV representation as a BF16 latent and selects FAST by
+For generation, `[drafter]` declares a model drafter and `[extras.mtp]` describes its prediction
+layer. `[drafter.policy.hip]` and `[drafter.policy.rtx]` keep backend-specific
+admission settings. The HIP rank route reads the declared MTP default and accepts
+`--mtp 0` for target-only decode. The preset names the native KV representation as a BF16 latent and selects FAST by
 default, with explicit EXACT and TURBO lever columns.
 [GLM routing binding](../src/glm/common/glm_math.hpp)
 

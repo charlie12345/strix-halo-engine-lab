@@ -1,6 +1,7 @@
 #include "internal.hpp"
 #include "a8_device.hpp"
 #include "chunk.hpp"
+#include "core/head_argmax_ordered_hip.hpp"
 #include "weight_policy.hpp"
 #include <cstdlib>
 #include <string_view>
@@ -568,75 +569,6 @@ __global__ void finite_kernel(const float* x, std::size_t n, unsigned* failure) 
     if (i < n)
         finite_flag(x[i], failure);
 }
-__global__ void candidate_kernel(const float* x, unsigned vocabulary, Candidate* candidates) {
-    if (threadIdx.x != 0)
-        return;
-    const auto row = blockIdx.y, begin = blockIdx.x * 256U, end = min(vocabulary, begin + 256U);
-    Candidate a{bit_cast<float>(0xff800000U), UINT32_MAX};
-    for (auto i = begin; i < end; ++i) {
-        const float v = x[std::size_t(row) * vocabulary + i];
-        if (better(v, i, a.value, a.id))
-            a = {v, i};
-    }
-    candidates[std::size_t(row) * gridDim.x + blockIdx.x] = a;
-}
-__global__ void merge_kernel(const Candidate* candidates, unsigned count, Candidate* result) {
-    if (threadIdx.x != 0)
-        return;
-    Candidate a{bit_cast<float>(0xff800000U), UINT32_MAX};
-    for (unsigned i = 0; i < count; ++i) {
-        const auto b = candidates[std::size_t(blockIdx.x) * count + i];
-        if (better(b.value, b.id, a.value, a.id))
-            a = b;
-    }
-    result[blockIdx.x] = a;
-}
-// (value, id) under better() is a total order on non-NaN values with distinct
-// ids, and NaN never wins, so any reduction tree selects the same candidate as
-// the ordered scan.
-__device__ void keep_better(float& value, unsigned& id, float other, unsigned other_id) {
-    if (better(other, other_id, value, id)) {
-        value = other;
-        id = other_id;
-    }
-}
-__device__ void block_select(float value, unsigned id, Candidate* out) {
-    __shared__ float values[8];
-    __shared__ unsigned ids[8];
-    for (unsigned d = 16; d; d >>= 1U)
-        keep_better(value, id, __shfl_down(value, d, 32), unsigned(__shfl_down(int(id), d, 32)));
-    if (threadIdx.x % 32U == 0) {
-        values[threadIdx.x / 32U] = value;
-        ids[threadIdx.x / 32U] = id;
-    }
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        for (unsigned w = 1; w < blockDim.x / 32U; ++w)
-            keep_better(value, id, values[w], ids[w]);
-        *out = {value, id};
-    }
-}
-__global__ void block_candidate_kernel(const float* x, unsigned vocabulary, Candidate* candidates) {
-    const auto row = blockIdx.y, begin = blockIdx.x * 2048U;
-    float value = bit_cast<float>(0xff800000U);
-    unsigned id = UINT32_MAX;
-#pragma unroll
-    for (unsigned j = 0; j < 8; ++j) {
-        const auto i = begin + threadIdx.x + 256U * j;
-        if (i < vocabulary)
-            keep_better(value, id, x[std::size_t(row) * vocabulary + i], i);
-    }
-    block_select(value, id, candidates + std::size_t(row) * gridDim.x + blockIdx.x);
-}
-__global__ void block_merge_kernel(const Candidate* candidates, unsigned count, Candidate* result) {
-    float value = bit_cast<float>(0xff800000U);
-    unsigned id = UINT32_MAX;
-    for (unsigned i = threadIdx.x; i < count; i += blockDim.x) {
-        const auto c = candidates[std::size_t(blockIdx.x) * count + i];
-        keep_better(value, id, c.value, c.id);
-    }
-    block_select(value, id, result + blockIdx.x);
-}
 bool fast_epilogue() {
     static const bool enabled = [] {
         const auto* p = std::getenv("STRIX_G4_FAST_EPILOGUE");
@@ -972,19 +904,19 @@ void argmax(const float* x, unsigned rows, unsigned vocabulary, Candidate* scrat
     }();
     if (parallel) {
         const auto groups = (vocabulary + 2047U) / 2048U;
-        hipLaunchKernelGGL(block_candidate_kernel, dim3(groups, rows), dim3(256), 0, static_cast<hipStream_t>(q), x,
+        hipLaunchKernelGGL(strix::argmax::ordered::block_candidate_kernel<Candidate>, dim3(groups, rows), dim3(256), 0, static_cast<hipStream_t>(q), x,
                            vocabulary, scratch);
         launch_checked();
-        hipLaunchKernelGGL(block_merge_kernel, dim3(rows), dim3(256), 0, static_cast<hipStream_t>(q), scratch, groups,
+        hipLaunchKernelGGL(strix::argmax::ordered::block_merge_kernel<Candidate>, dim3(rows), dim3(256), 0, static_cast<hipStream_t>(q), scratch, groups,
                            result);
         launch_checked();
         return;
     }
     const auto blocks = (vocabulary + 255U) / 256U;
-    hipLaunchKernelGGL(candidate_kernel, dim3(blocks, rows), dim3(32), 0, static_cast<hipStream_t>(q), x, vocabulary,
+    hipLaunchKernelGGL(strix::argmax::ordered::candidate_kernel<Candidate>, dim3(blocks, rows), dim3(32), 0, static_cast<hipStream_t>(q), x, vocabulary,
                        scratch);
     launch_checked();
-    hipLaunchKernelGGL(merge_kernel, dim3(rows), dim3(32), 0, static_cast<hipStream_t>(q), scratch, blocks, result);
+    hipLaunchKernelGGL(strix::argmax::ordered::merge_kernel<Candidate>, dim3(rows), dim3(32), 0, static_cast<hipStream_t>(q), scratch, blocks, result);
     launch_checked();
 }
 } // namespace strix::gemma4::gpu

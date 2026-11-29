@@ -27,11 +27,17 @@ struct Pick {
 };
 static_assert(sizeof(Pick) == 12, "Pick is three 32-bit words");
 
+// Ordered floating-point comparison for callers that own candidate validity.
+// NaN compares false, and both zeros compare equal.
+STRIX_HEAD_ARGMAX_HD inline bool ordered_better(float v, std::uint32_t i, float bv, std::uint32_t bi) {
+    return v > bv || (v == bv && i < bi);
+}
+
 // true when candidate (v, i) beats (bv, bi).
 STRIX_HEAD_ARGMAX_HD inline bool better(float v, std::uint32_t i, float bv, std::uint32_t bi) {
     if (i == kNone) return false;
     if (bi == kNone) return true;
-    return v > bv || (v == bv && i < bi);
+    return ordered_better(v, i, bv, bi);
 }
 
 STRIX_HEAD_ARGMAX_HD inline Pick merge(Pick a, const Pick& b) {

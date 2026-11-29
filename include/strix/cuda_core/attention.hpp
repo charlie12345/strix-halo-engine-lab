@@ -2,6 +2,7 @@
 #include "strix/device/decode_geometry.hpp"
 #include "strix/attn/fp8_plan.hpp"
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -196,6 +197,16 @@ cudaError_t attention_prefill_prepared_bf16(const AttentionDims& d, const Prepar
                                             std::uint32_t pos0, std::uint32_t rows, float* out, cudaStream_t stream,
                                             FlashPipe pipe = FlashPipe::pad2,
                                             const std::uint32_t* device_position = nullptr);
+
+// Experimental FP16-cache decode flash, one row at a time, D128 or D256. Q and output are contiguous FP32.
+// K/V are FP16 [slot][kv_head][dim]; the caller provides finite FP16 K/V and FP32 Q in the finite FP16 range.
+// QK uses RNE(Q) and its FP16 residual, P V uses one FP16 probability and FP32 accumulation.
+// With a device position, pos is its inclusive upper bound. A row beyond that bound leaves output untouched.
+// Select explicitly under a bit-changing policy. Cache bytes and the result's numerical identity are caller-owned.
+cudaError_t attention_decode_prepared_f16x2(const AttentionDims& d, const PreparedBf16Flash& prepared,
+                                             const float* q, const __half* k, const __half* v,
+                                             std::uint32_t pos, float* out, cudaStream_t stream,
+                                             const std::uint32_t* device_position = nullptr);
 
 // DECODE schedule of the prepared D128 GQA binding (FAST class, NOT bitwise equal to attention_prefill_prepared_bf16):
 // one row at the DEVICE position *device_position, same operands, mask, relative bias and sink as the prepared flash.

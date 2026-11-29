@@ -24,6 +24,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <type_traits>
 
 namespace strix::cuda_core {
 
@@ -158,8 +159,8 @@ struct PagedFlashKeys {
     }
 };
 
-template <class LY, bool Prepared, class Keys>
-__device__ __forceinline__ void load_kv_tile(std::uint32_t smem_stage, const __nv_bfloat16* kbase, const __nv_bfloat16* vbase,
+template <class LY, bool Prepared, class Keys, class Cache>
+__device__ __forceinline__ void load_kv_tile(std::uint32_t smem_stage, const Cache* kbase, const Cache* vbase,
                                              std::uint32_t key0, std::uint32_t nkeys_total, std::uint32_t first_key,
                                              std::uint32_t kvh, const AttentionDims& d, bool wrapped, const Keys& keys) {
     constexpr std::uint32_t D = LY::D, chunks = D / 8;
@@ -197,14 +198,17 @@ static_assert(kPW == 16U && kPreparedProjectedBiasMaxExtent % 8U == 0U, "project
 constexpr std::uint32_t projected_smem_bytes(std::uint32_t extent) { return extent * kPW * 2U + 16U; }
 
 template <class LY, bool Prepared, bool Bf16Gate = false, bool Bidirectional = false, class Keys = ContiguousFlashKeys,
-          bool Projected = false, bool BiasAhead = false, bool Fp16 = false, bool QueryTwo = false>
+          bool Projected = false, bool BiasAhead = false, bool Fp16 = false, bool QueryTwo = false, bool HeadRows = false>
 __device__ __forceinline__ void flash_body(AttentionDims d, const float* q, GroupedView qv, const float* gate, GroupedView gv,
-                                           const __nv_bfloat16* kc, const __nv_bfloat16* vc, std::uint32_t pos0,
+                                           const std::conditional_t<HeadRows, __half, __nv_bfloat16>* kc,
+                                           const std::conditional_t<HeadRows, __half, __nv_bfloat16>* vc, std::uint32_t pos0,
                                            std::uint32_t rows, float* out, std::uint32_t nqb, std::uint32_t n_full,
                                            std::uint32_t tail_w, const PreparedBf16Flash& prepared, const Keys& keys = {},
                                            const FlashProjection& projection = {}) {
     static_assert(!Projected || (Prepared && !Bidirectional && !Keys::step), "projected bias: prompt rows only");
     static_assert(!QueryTwo || Fp16);
+    // HeadRows: decode with the MMA rows = the query heads sharing one K/V head (block = K/V head), FP16 cache and query residual.
+    static_assert(!HeadRows || (Prepared && Fp16 && QueryTwo && !Bf16Gate && !Bidirectional && !Keys::step && !Projected && !BiasAhead));
     constexpr int D = LY::D;
     extern __shared__ __align__(16) unsigned char smem[];
     // job -> tile (linear order = the former 2D grid: head-major, x fastest). Jobs below n_full are whole tiles (8 warps); the rest
@@ -217,7 +221,8 @@ __device__ __forceinline__ void flash_body(AttentionDims d, const float* q, Grou
         wn = tail_w;
     }
     const std::uint32_t qb = nqb - 1 - tile % nqb;  // heavy (late) blocks first
-    const std::uint32_t head = tile / nqb, G = d.heads / d.kv_heads, kvh = head / G;
+    const std::uint32_t head = tile / nqb, G = d.heads / d.kv_heads;
+    const std::uint32_t kvh = HeadRows ? tile : head / G;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, q4 = lane & 3;
     const std::uint32_t row_base = qb * QB, wrow0 = row_base + warp * 16;
     // Prepared forms: a warp whose 16 rows all lie at or past `rows` (the one-row step, verify-row and lane forms, planned
@@ -232,8 +237,8 @@ __device__ __forceinline__ void flash_body(AttentionDims d, const float* q, Grou
         (Prepared ? attn_core::mask::window_lo(pos0 + row_base, prepared.window) : 0U);
     const std::uint32_t tile_start = first_key / KT * KT;
     const std::uint32_t ntiles = (nkeys - tile_start + KT - 1) / KT;
-    const __nv_bfloat16* kbase = Prepared ? kc : kc + static_cast<std::size_t>(kvh) * d.max_positions * D;
-    const __nv_bfloat16* vbase = Prepared ? vc : vc + static_cast<std::size_t>(kvh) * d.max_positions * D;
+    const auto* kbase = Prepared ? kc : kc + static_cast<std::size_t>(kvh) * d.max_positions * D;
+    const auto* vbase = Prepared ? vc : vc + static_cast<std::size_t>(kvh) * d.max_positions * D;
     const std::uint32_t smem_base = static_cast<std::uint32_t>(__cvta_generic_to_shared(smem));
 
     // prefetch tiles 0 .. STAGES - 2 (one commit group per tile slot; empty groups past the end keep the count uniform)
@@ -246,10 +251,17 @@ __device__ __forceinline__ void flash_body(AttentionDims d, const float* q, Grou
         asm volatile("cp.async.commit_group;");
     }
 
+    // HeadRows: the MMA rows are the query heads sharing this K/V head; otherwise consecutive positions of one head.
+    const std::uint32_t h0 = HeadRows ? kvh * G + min(static_cast<unsigned>(g), G - 1U) : head;
+    const std::uint32_t h1 = HeadRows ? kvh * G + min(static_cast<unsigned>(g + 8), G - 1U) : head;
+    // D256 HeadRows keeps the once-rounded query image in shared memory (past the K/V stages), so the output
+    // fragment fits in registers. Each 32-lane stripe spans all banks.
+    constexpr bool StageQuery = HeadRows && D == 256;
+    [[maybe_unused]] auto* staged_q = reinterpret_cast<std::uint32_t*>(smem + LY::STAGES * LY::STAGE);
     // Q fragments (rows g and g + 8 of the warp's 16)
-    std::uint32_t qa[D / 16][4];
-    [[maybe_unused]] std::uint32_t qlo[QueryTwo ? D / 16 : 1][4];
-    {
+    std::uint32_t qa[StageQuery ? 1 : D / 16][4];
+    [[maybe_unused]] std::uint32_t qlo[QueryTwo && !StageQuery ? D / 16 : 1][4];
+    if constexpr (!HeadRows) {
         const std::uint32_t r0 = wrow0 + g, r1 = wrow0 + g + 8;
         const float* p0 = q + static_cast<std::size_t>(min(r0, rows - 1)) * qv.rs() + static_cast<std::size_t>(head) * qv.gs() + 4 * q4;
         const float* p1 = q + static_cast<std::size_t>(min(r1, rows - 1)) * qv.rs() + static_cast<std::size_t>(head) * qv.gs() + 4 * q4;
@@ -267,6 +279,27 @@ __device__ __forceinline__ void flash_body(AttentionDims d, const float* q, Grou
                 qlo[ks][3] = pack2<true>(query_residual(b.z), query_residual(b.w));
             }
         }
+    } else if (act) {
+        const float* p0 = q + static_cast<std::size_t>(h0) * qv.gs() + 4 * q4;
+        const float* p1 = q + static_cast<std::size_t>(h1) * qv.gs() + 4 * q4;
+#pragma unroll
+        for (int ks = 0; ks < D / 16; ++ks) {
+            const float4 a = *reinterpret_cast<const float4*>(p0 + 16 * ks), b = *reinterpret_cast<const float4*>(p1 + 16 * ks);
+            const std::uint32_t hi[4] = {pack2<true>(a.x, a.y), pack2<true>(b.x, b.y), pack2<true>(a.z, a.w), pack2<true>(b.z, b.w)};
+            const std::uint32_t lo[4] = {
+                pack2<true>(query_residual(a.x), query_residual(a.y)), pack2<true>(query_residual(b.x), query_residual(b.y)),
+                pack2<true>(query_residual(a.z), query_residual(a.w)), pack2<true>(query_residual(b.z), query_residual(b.w))};
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                if constexpr (StageQuery) {
+                    staged_q[(ks * 8 + i) * 32 + lane] = hi[i];
+                    staged_q[(ks * 8 + 4 + i) * 32 + lane] = lo[i];
+                } else {
+                    qa[ks][i] = hi[i];
+                    qlo[ks][i] = lo[i];
+                }
+            }
+        }
     }
     float o[D / 8][4];
 #pragma unroll
@@ -274,14 +307,17 @@ __device__ __forceinline__ void flash_body(AttentionDims d, const float* q, Grou
     float m0 = attn_core::mask::excluded_score, m1 = attn_core::mask::excluded_score, l0 = 0.0f, l1 = 0.0f;
     constexpr float log2e = 1.4426950408889634f;
     const float sl2 = d.scale * log2e;
-    const std::uint32_t qpos0 = pos0 + wrow0 + g, qpos1 = qpos0 + 8;
-    const std::uint32_t qrow0 = wrow0 + g, qrow1 = qrow0 + 8;
+    const std::uint32_t qpos0 = HeadRows ? pos0 : pos0 + wrow0 + g;
+    const std::uint32_t qpos1 = HeadRows ? pos0 : qpos0 + 8;
+    // HeadRows: row 0 of the one-row window; MMA rows past the group are masked (row 1 >= rows)
+    const std::uint32_t qrow0 = HeadRows ? static_cast<unsigned>(g) >= G : wrow0 + g;
+    const std::uint32_t qrow1 = HeadRows ? static_cast<unsigned>(g + 8) >= G : qrow0 + 8;
     [[maybe_unused]] const attn_core::RelativeBiasRows bias{prepared.relative_bias, d.heads, prepared.relative_extent};
     if constexpr (Prepared) {
         if (!Bidirectional && prepared.sinks != nullptr) {
             const attn_core::AttentionSinkRows sinks{prepared.sinks, d.heads};
-            if (qrow0 < rows) { m0 = sinks.sink(qrow0, head) * log2e; l0 = q4 == 0 ? 1.0f : 0.0f; }
-            if (qrow1 < rows) { m1 = sinks.sink(qrow1, head) * log2e; l1 = q4 == 0 ? 1.0f : 0.0f; }
+            if (qrow0 < rows) { m0 = sinks.sink(qrow0, h0) * log2e; l0 = q4 == 0 ? 1.0f : 0.0f; }
+            if (qrow1 < rows) { m1 = sinks.sink(qrow1, h1) * log2e; l1 = q4 == 0 ? 1.0f : 0.0f; }
         }
     }
     // Projected bias: the BF16 weights transposed to [distance][kPW] in the smem past the K/V stages (lanes walk k
@@ -351,7 +387,7 @@ __device__ __forceinline__ void flash_body(AttentionDims d, const float* q, Grou
             for (int j = 0; j < 4; ++j) {
                 const std::uint32_t kp = key0 + nt * 8 + 2 * q4 + (j & 1);
                 const std::uint32_t qp = j < 2 ? qpos0 : qpos1, qr = j < 2 ? qrow0 : qrow1;
-                dst[nt][j] = qr < rows ? bias.score_bias(qr, head, qp, kp) : 0.0f;
+                dst[nt][j] = qr < rows ? bias.score_bias(qr, j < 2 ? h0 : h1, qp, kp) : 0.0f;
             }
     };
     if constexpr (kTileBias)
@@ -398,13 +434,31 @@ __device__ __forceinline__ void flash_body(AttentionDims d, const float* q, Grou
             }
 #pragma unroll
             for (int nt = 0; nt < 4; ++nt) s[nt][0] = s[nt][1] = s[nt][2] = s[nt][3] = 0.0f;
+            if constexpr (StageQuery) {
+#pragma unroll 1
+                for (int ks = 0; ks < D / 16; ++ks) {
+                    std::uint32_t hi[4], lo[4];
 #pragma unroll
-            for (int ks = 0; ks < D / 16; ++ks) {
+                    for (int i = 0; i < 4; ++i) {
+                        hi[i] = staged_q[(ks * 8 + i) * 32 + lane];
+                        lo[i] = staged_q[(ks * 8 + 4 + i) * 32 + lane];
+                    }
 #pragma unroll
-                for (int nt = 0; nt < 4; ++nt) {
-                    const uint2 b = *reinterpret_cast<const uint2*>(sK + LY::k_read(nt * 8 + g, ks, q4));
-                    if constexpr (QueryTwo) mma16<true>(s[nt], qlo[ks], b.x, b.y);
-                    mma16<Fp16>(s[nt], qa[ks], b.x, b.y);
+                    for (int nt = 0; nt < 4; ++nt) {
+                        const uint2 b = *reinterpret_cast<const uint2*>(sK + LY::k_read(nt * 8 + g, ks, q4));
+                        mma16<true>(s[nt], lo, b.x, b.y);
+                        mma16<true>(s[nt], hi, b.x, b.y);
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int ks = 0; ks < D / 16; ++ks) {
+#pragma unroll
+                    for (int nt = 0; nt < 4; ++nt) {
+                        const uint2 b = *reinterpret_cast<const uint2*>(sK + LY::k_read(nt * 8 + g, ks, q4));
+                        if constexpr (QueryTwo) mma16<true>(s[nt], qlo[ks], b.x, b.y);
+                        mma16<Fp16>(s[nt], qa[ks], b.x, b.y);
+                    }
                 }
             }
             const std::uint32_t key0 = tile_start + t * KT;
@@ -440,7 +494,7 @@ __device__ __forceinline__ void flash_body(AttentionDims d, const float* q, Grou
                             } else if constexpr (kTileBias) {
                                 v += bias_tile[nt][j] * log2e;
                             } else {
-                                v += bias.score_bias(qr, head, qp, kp) * log2e;
+                                v += bias.score_bias(qr, j < 2 ? h0 : h1, qp, kp) * log2e;
                             }
                         }
                     } else if (need_mask) {
@@ -503,12 +557,12 @@ __device__ __forceinline__ void flash_body(AttentionDims d, const float* q, Grou
     l1 += __shfl_xor_sync(0xffffffffu, l1, 1);
     l1 += __shfl_xor_sync(0xffffffffu, l1, 2);
     const float i0 = 1.0f / l0, i1 = 1.0f / l1;
-    const std::uint32_t r0 = wrow0 + g, r1 = r0 + 8;
 #pragma unroll
     for (int nt = 0; nt < D / 8; ++nt) {
         const std::uint32_t dd = 8 * nt + 2 * q4;
         for (int h = 0; h < 2; ++h) {
-            const std::uint32_t r = h ? r1 : r0;
+            const std::uint32_t r = h ? qrow1 : qrow0;
+            const std::uint32_t output_head = h ? h1 : h0;
             if (r >= rows) continue;
             float v0 = o[nt][2 * h] * (h ? i1 : i0), v1 = o[nt][2 * h + 1] * (h ? i1 : i0);
             if constexpr (Bf16Gate) {
@@ -521,7 +575,7 @@ __device__ __forceinline__ void flash_body(AttentionDims d, const float* q, Grou
                 v0 *= cc_sigmoid(gt.x);
                 v1 *= cc_sigmoid(gt.y);
             }
-            *reinterpret_cast<float2*>(out + (static_cast<std::size_t>(r) * d.heads + head) * D + dd) = make_float2(v0, v1);
+            *reinterpret_cast<float2*>(out + (static_cast<std::size_t>(r) * d.heads + output_head) * D + dd) = make_float2(v0, v1);
         }
     }
 }
@@ -599,6 +653,35 @@ void flash_prepared_step_kernel(AttentionDims d, PreparedBf16Flash prepared, con
                                 const std::uint32_t* position, float* out) {
     flash_body<LY, true>(d, q, {1U, d.heads, d.head_dim}, nullptr, {}, kc, vc,
                          *position, 1U, out, 1U, d.heads, 8, prepared);
+}
+
+// Experimental FP16-cache decode: one block per K/V head, the MMA rows are its query heads (HeadRows).
+template <class LY>
+__global__ __launch_bounds__(256, 1)
+void flash_prepared_f16x2_step_kernel(AttentionDims d, PreparedBf16Flash prepared, const float* q,
+                                     const __half* k, const __half* v, std::uint32_t pos,
+                                     const std::uint32_t* device_position, float* out) {
+    if (device_position) {
+        const auto actual = *device_position;
+        if (actual > pos) return;
+        pos = actual;
+    }
+    flash_body<LY, true, false, false, ContiguousFlashKeys, false, false, true, true, true>(
+        d, q, {1U, d.heads, d.head_dim}, nullptr, {}, k, v, pos, 1U, out, 1U, d.kv_heads, 8, prepared);
+}
+
+template <int D>
+cudaError_t launch_flash_prepared_f16x2_step(const AttentionDims& d, const PreparedBf16Flash& prepared,
+                                             const float* q, const __half* k, const __half* v,
+                                             std::uint32_t pos, const std::uint32_t* device_position,
+                                             float* out, cudaStream_t stream) {
+    using Layout = PadLayoutShape<D>;
+    constexpr int shared = smem_bytes<Layout>() + (D == 256 ? (D / 16) * 8 * 32 * 4 : 0);
+    const auto kernel = flash_prepared_f16x2_step_kernel<Layout>;
+    if (auto e = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shared);
+        e != cudaSuccess) return e;
+    kernel<<<d.kv_heads, 256, shared, stream>>>(d, prepared, q, k, v, pos, device_position, out);
+    return cudaGetLastError();
 }
 
 // The same step with the relative bias loaded one key tile ahead (use_prepared_flash_bias_ahead picks it per launch).
@@ -774,6 +857,28 @@ cudaError_t attention_prefill_prepared_bf16(const AttentionDims& d, const Prepar
                                                                device_position);
     return launch_flash_prepared<PadLayoutShape<128>>(d, prepared, q, k_cache, v_cache, pos0, rows, out, stream,
                                                      device_position);
+}
+
+cudaError_t attention_decode_prepared_f16x2(const AttentionDims& d, const PreparedBf16Flash& prepared,
+                                             const float* q, const __half* k, const __half* v,
+                                             std::uint32_t pos, float* out, cudaStream_t stream,
+                                             const std::uint32_t* device_position) {
+    constexpr std::uint32_t limit = UINT32_MAX - QB - KT;
+    constexpr auto max_floats = std::numeric_limits<std::size_t>::max() / sizeof(float);
+    constexpr auto max_halves = std::numeric_limits<std::size_t>::max() / sizeof(__half);
+    const auto aligned = [](const void* ptr) { return ptr && reinterpret_cast<std::uintptr_t>(ptr) % 16U == 0; };
+    if ((d.head_dim != 128U && d.head_dim != 256U) || !d.kv_heads || !d.heads || d.heads % d.kv_heads ||
+        d.heads / d.kv_heads > 16U || d.heads > limit / d.head_dim || d.heads > max_floats / d.head_dim || !std::isfinite(d.scale) ||
+        !d.max_positions || d.kv_heads > max_halves / d.max_positions / d.head_dim || pos > limit ||
+        prepared.bidirectional || !aligned(q) || !aligned(k) || !aligned(v) || !aligned(out) || q == out ||
+        (prepared.relative_extent && (!prepared.relative_bias || d.heads > max_floats / prepared.relative_extent))) {
+        return cudaErrorInvalidValue;
+    }
+    if (prepared.wrapped ? !prepared.window || d.max_positions < (prepared.window < pos + 1U ? prepared.window : pos + 1U)
+                         : d.max_positions <= pos) return cudaErrorInvalidValue;
+    if (d.head_dim == 128U)
+        return launch_flash_prepared_f16x2_step<128>(d, prepared, q, k, v, pos, device_position, out, stream);
+    return launch_flash_prepared_f16x2_step<256>(d, prepared, q, k, v, pos, device_position, out, stream);
 }
 
 cudaError_t PreparedPagedBf16Prefill::prepare(const AttentionDims& dims, unsigned lanes, unsigned max_chunk,

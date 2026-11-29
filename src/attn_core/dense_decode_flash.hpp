@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 #include "dense_decode.hpp"
 #include "strix/env_flags.hpp"
@@ -27,8 +28,8 @@ struct Args {
     const float* q;           // prep output [row][head][Dim] FP32
     float* out;               // [row][head][Dim] FP32
     unsigned* failure;
-    const std::uint16_t* k;   // BF16 cache [position][kv_head][Dim]
-    const std::uint16_t* vt;  // BF16 V^T [kv_head * Dim + d][vstride]
+    const std::uint16_t* k;   // Policy operand bits [position][kv_head][Dim]
+    const std::uint16_t* vt;  // Policy operand bits V^T [kv_head * Dim + d][vstride]
     unsigned rows, heads, kv_heads, pos0, vstride;
 };
 
@@ -57,6 +58,32 @@ struct Policy {
     }
     __device__ static unsigned* failure(const Args& a) { return a.failure; }
 };
+
+template <unsigned Dim, unsigned Group>
+struct F16QueryResidualPolicy : Policy<Dim, Group> {
+    static constexpr tile::Operand kOp = tile::Operand::f16;
+    static constexpr bool kQueryTwo = true;
+};
+
+// Explicit FAST candidate over an already prepared FP16 K and V^T cache. Optional split-K
+// workspace uses the shared dense layout. The caller owns cache preparation and identity.
+template <unsigned Dim, unsigned Group>
+hipError_t launch_f16_query_residual(const Args& a, hipStream_t stream, float* ws = nullptr,
+                                     std::size_t ws_floats = 0, unsigned splits = 1) {
+    const auto aligned = [](const void* ptr) {
+        return ptr && reinterpret_cast<std::uintptr_t>(ptr) % 16U == 0U;
+    };
+    constexpr unsigned limit = std::numeric_limits<unsigned>::max() - 256U;
+    if (!aligned(a.q) || !aligned(a.out) || a.q == a.out || !a.failure || !aligned(a.k) ||
+        !aligned(a.vt) || !a.rows || a.rows > 32U || !a.kv_heads || a.kv_heads > 65535U ||
+        a.vstride > limit ||
+        a.heads % Group || a.heads / Group != a.kv_heads || !a.vstride || a.vstride % 16U ||
+        a.pos0 >= a.vstride || a.rows > a.vstride - a.pos0 || splits == 0U || splits > 65535U ||
+        (splits > 1U && (!aligned(ws) || dense::workspace_floats(a.rows, a.heads, Dim, splits) > ws_floats))) {
+        return hipErrorInvalidValue;
+    }
+    return dense::launch<F16QueryResidualPolicy<Dim, Group>, true>(a, a.heads, stream, ws, splits);
+}
 
 // V^T refresh of positions [from, to): 32 x 32 tiles through LDS (coalesced reads and writes). width = kv_heads * Dim.
 template <int = 0>

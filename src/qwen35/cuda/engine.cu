@@ -29,6 +29,7 @@
 #include "strix/gguf_reader.hpp"
 #include "strix/gguf_writer.hpp"
 #include "strix/session/linear_verify_step.hpp"
+#include "strix/session/recurrent_slot_state.hpp"
 #include "strix/spec/draft_rows.hpp"
 #include "strix/wave_fit.hpp"
 #include "../../core/dense_linear.hpp"
@@ -1016,8 +1017,23 @@ struct CudaEngine::Impl {
             ss.mtp_k = alloc<__nv_bfloat16>(core::checked_product({ss.kv_stride, n}), true);
             ss.mtp_v = alloc<__nv_bfloat16>(core::checked_product({ss.kv_stride, n}), true);
         }
-        ss.conv_stride = static_cast<std::size_t>(gd.conv_channels()) * 3;
-        ss.delta_stride = 2 * static_cast<std::size_t>(gd.value_heads) * gd.key_dim * gd.value_dim;
+        std::uint32_t recurrent_layers = 0;
+        for (std::uint32_t l = 0; l < c.layers; ++l) recurrent_layers += L[l].attn ? 0U : 1U;
+        const session::RecurrentStateShape shape{recurrent_layers,
+            static_cast<std::uint64_t>(gd.value_heads) * gd.key_dim * gd.value_dim,
+            gd.conv_channels(), gd.conv_kernel, gd.value_heads};
+        const session::RecurrentStateFormat format{.matrix_copies = 2U,
+            .conv_history = session::ConvHistory::kernel_minus_one};
+        const session::RecurrentSlotLayout layout(shape, format, n, session::SlotPlacement::layer_major);
+        constexpr auto conv = session::RecurrentPiece::conv;
+        constexpr auto matrix = session::RecurrentPiece::matrix;
+        ss.conv_stride = layout.slot_stride_elems(conv);
+        ss.delta_stride = layout.slot_stride_elems(matrix);
+        if (recurrent_layers != 0U && ss.conv_stride != static_cast<std::size_t>(gd.conv_channels()) * 3U)
+            throw std::runtime_error("configure_slots: the GDN slot kernels hold 3 conv taps");
+        float* conv_base = recurrent_layers != 0U ? alloc<float>(layout.bytes(conv) / sizeof(float), true) : nullptr;
+        float* delta_base = recurrent_layers != 0U ? alloc<float>(layout.bytes(matrix) / sizeof(float), true) : nullptr;
+        std::uint32_t recurrent_layer = 0;
         for (std::uint32_t l = 0; l < c.layers; ++l) {
             if (L[l].attn) {
                 ss.kc.push_back(alloc<__nv_bfloat16>(core::checked_product({ss.kv_stride, n}), true));
@@ -1027,8 +1043,9 @@ struct CudaEngine::Impl {
             } else {
                 ss.kc.push_back(nullptr);
                 ss.vc.push_back(nullptr);
-                ss.conv.push_back(alloc<float>(core::checked_product({ss.conv_stride, n}), true));
-                ss.delta.push_back(alloc<float>(core::checked_product({ss.delta_stride, n}), true));
+                ss.conv.push_back(layout.element(conv_base, conv, 0U, recurrent_layer));
+                ss.delta.push_back(layout.element(delta_base, matrix, 0U, recurrent_layer));
+                ++recurrent_layer;
             }
         }
         std::uint32_t gi = 0;

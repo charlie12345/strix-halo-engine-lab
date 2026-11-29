@@ -46,6 +46,7 @@
 #include "../../core/tp_join.hpp"
 #include "../../xport/tp_join_map_hip.hpp"
 #include "../../core/window_state_buffers.hpp"
+#include "../../core/recurrent_slot_store_hip.hpp"
 #include "../../core/a4_tiles.hpp"
 #include "../../core/iu4a4_dense.hpp"
 #include "../../core/layer_set.hpp"
@@ -544,7 +545,8 @@ struct HipEngine::Impl {
     unsigned n_gdn = 0;               // owned GDN layers: state, backup, conv and raw slices are sized by it
     std::size_t sb = 0, cb = 0;       // GDN matrix bytes / conv bytes per layer
     std::size_t pass_weight_bytes = 0, kv_pos_bytes = 0, mtp_bytes = 0;
-    float *gdn_all = nullptr, *bak_state = nullptr;  // allocations; roles (committed / window target) live in gdn_buf
+    core::RecurrentSlotStoreHip lone_state;
+    float *gdn_all = nullptr, *bak_state = nullptr;  // views; committed and target roles live in gdn_buf
     core::WindowStateBuffers<float> gdn_buf;
     std::uint16_t *conv_all = nullptr, *bak_conv = nullptr;
     float *raw_qkv = nullptr, *raw_beta = nullptr, *raw_gate = nullptr, *core_r = nullptr;
@@ -718,9 +720,8 @@ struct HipEngine::Impl {
                               &y.a, &y.snorm, &y.out, &y.q, &y.k, &y.v, &y.o, &y.qnorm, &y.knorm}) fn(*t);
         for (auto& y : L) { fr(y.k_cache); fr(y.v_cache); fr(y.v_t); fr(y.k8); fr(y.v8); fr(y.k8_scale); fr(y.v8_scale); }
         fr(fws); fr(ffail); fr(split_ws); fr(kv8_fail);
-        for (auto* p : {gdn_all, bak_state, raw_qkv, raw_beta, raw_gate, core_r, x, xn, qkv, z, beta, gate, core, proj, q_in, kk, vv,
+        for (auto* p : {core_r, x, xn, qkv, z, beta, gate, core, proj, q_in, kk, vv,
                         qn, ctx, gu, logits, wide_logits}) fr(p);
-        for (auto* p : {conv_all, bak_conv}) fr(p);
         fr(d_ids); fr(d_arg);
         fr(dhead); fr(d_dmap);
         fr(wide.codes); fr(wide.deltas); fr(wide.g); fr(wide.u); fr(wide.xt);
@@ -793,14 +794,24 @@ struct HipEngine::Impl {
         }
         sb = std::size_t(GH) * cfg.gdn_key_dim * cfg.gdn_value_dim * 4U;
         cb = std::size_t(GC) * cfg.gdn_conv_kernel * 2U;
-        alloc0(&gdn_all, sb * n_gdn);
-        alloc0(&conv_all, cb * n_gdn);
-        alloc0(&bak_state, sb * n_gdn);
-        alloc0(&bak_conv, cb * n_gdn);
+        const session::RecurrentStateShape gdn_shape{n_gdn, std::uint64_t{GH} * cfg.gdn_key_dim * cfg.gdn_value_dim,
+                                                     GC, cfg.gdn_conv_kernel, GH};
+        const session::RecurrentStateFormat gdn_format{.matrix_spare = true, .conv_bytes = sizeof(std::uint16_t),
+                                                       .conv_backup = true, .replay_rows = kMaxRows};
+        const session::RecurrentSlotLayout gdn_layout(gdn_shape, gdn_format, 1U, session::SlotPlacement::slot_major);
+        if (n_gdn != 0U && (gdn_layout.layer_bytes(session::RecurrentPiece::matrix) != sb ||
+                            gdn_layout.layer_bytes(session::RecurrentPiece::conv) != cb))
+            throw std::logic_error("GDN state layout differs from the kernels' layer stride");
+        lone_state = core::RecurrentSlotStoreHip(gdn_layout);
+        const auto recurrent = lone_state.lane<float, std::uint16_t, float>(0U);
+        gdn_all = recurrent.matrix;
+        bak_state = recurrent.matrix_spare;
+        conv_all = recurrent.conv;
+        bak_conv = recurrent.conv_backup;
+        raw_qkv = recurrent.replay_qkv;
+        raw_beta = recurrent.replay_beta;
+        raw_gate = recurrent.replay_gate;
         gdn_buf = core::WindowStateBuffers<float>(gdn_all, bak_state);
-        alloc0(&raw_qkv, std::size_t(n_gdn) * kMaxRows * GC * 4U);
-        alloc0(&raw_beta, std::size_t(n_gdn) * kMaxRows * GH * 4U);
-        alloc0(&raw_gate, std::size_t(n_gdn) * kMaxRows * GH * 4U);
         for (unsigned l = 0; l < cfg.layers; ++l) {
             const std::string b = "blk." + std::to_string(l) + ".";
             auto& y = L[l];
@@ -1418,8 +1429,10 @@ struct HipEngine::Impl {
         clear_staged();
         score_rows = 0;
         release_slot(index);
-        const std::size_t matrix_bytes = sb * n_gdn;
-        const std::size_t conv_bytes = cb * n_gdn;
+        // The packed slot keeps its lazy allocation with KV. Reuse the recurrent piece extents of the lone lane.
+        const auto& layout = lone_state.layout();
+        const std::size_t matrix_bytes = layout.slot_bytes(session::RecurrentPiece::matrix);
+        const std::size_t conv_bytes = layout.slot_bytes(session::RecurrentPiece::conv);
         if (!slot.storage) {
             std::byte* storage = nullptr;
             const auto max_blocks = opt.packed_paged_kv ? count_kv_blocks(opt.max_positions) : 0U;

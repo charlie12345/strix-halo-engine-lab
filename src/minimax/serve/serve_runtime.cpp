@@ -36,7 +36,7 @@ void on_signal(int) { g_stop.store(true); }
 using Borrowed = strix::xport::BorrowedTransport<
     strix::xport::BorrowedAbort::forward, strix::xport::BorrowedState::base_default>;
 
-// The shared multi-request decoder route (opt-in, STRIX_MM_SERVE_COHORT=1 on both ranks; minimax_cohort.hpp): the
+// The shared multi-request decoder route (default; STRIX_MM_SERVE_COHORT=0 on a rank keeps the private lead; minimax_cohort.hpp): the
 // engine calls it binds. Prefill is the private lead's whole-prompt call sequence (a task opened, with the drafter's
 // prefill taps when the lane holds a context, then resumed to completion); decode the runner's step with the drafter
 // context appends; draft the runner's DSpark block (both ranks); sampling the runner's pair slice exchange. Task ids and
@@ -74,7 +74,7 @@ struct CohortNative {
     }
 };
 inline bool cohort_route_requested() {
-    return strix::envcfg::flag("STRIX_MM_SERVE_COHORT", false, strix::EnvFlagMatch::exact);
+    return strix::envcfg::flag("STRIX_MM_SERVE_COHORT", true, strix::EnvFlagMatch::exact);
 }
 
 

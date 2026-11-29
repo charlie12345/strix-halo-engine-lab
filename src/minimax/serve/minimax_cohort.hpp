@@ -1,5 +1,5 @@
 #pragma once
-// MiniMax served decode on the shared multi-request decoder (opt-in route, STRIX_MM_SERVE_COHORT=1 on both ranks).
+// MiniMax served decode on the shared multi-request decoder (default route; STRIX_MM_SERVE_COHORT=0 on a rank keeps the private lead).
 //
 // Adapter only: the scheduling is serve::CohortDecoder, the slot contract serve::FixedKvCohort and the pair
 // replication serve::ReplicatedCohort (rank 0 schedules, rank 1 makes the same backend calls in the same order). This

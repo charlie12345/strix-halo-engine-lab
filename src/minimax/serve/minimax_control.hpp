@@ -106,7 +106,7 @@ inline constexpr std::uint32_t kHelloPrefixVote = 2U;
 // finished reply left in the slot. Both ranks must vote; one missing vote keeps chunk-aligned reuse (or none).
 inline constexpr std::uint32_t kHelloConversationVote = 4U;
 inline constexpr std::uint32_t kHelloSamplingVote = 8U;
-// The shared multi-request decoder route (STRIX_MM_SERVE_COHORT=1, minimax_cohort.hpp). Both ranks must vote; one
+// The shared multi-request decoder route (default; STRIX_MM_SERVE_COHORT=0 votes no; minimax_cohort.hpp). Both ranks must vote; one
 // missing vote keeps the private lead / follower. A rank that does not vote sends the previous hello bytes.
 inline constexpr std::uint32_t kHelloCohortVote = 16U;
 

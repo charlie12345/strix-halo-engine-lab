@@ -699,8 +699,6 @@ private:
     struct LaneRegime;
     std::vector<std::unique_ptr<LaneRegime>> lane_regimes_;  // index = live lanes of the step
     std::uint64_t lane_select_steps_[2] = {0, 0};
-    std::vector<std::unique_ptr<RoundRegime>> round_regimes_;  // index = decoding lanes of the round
-    std::uint64_t round_arm_rounds_[3] = {};
     CycleLedger::FitSums sums_{};  // observed decode steps: y = ms, r = physical rows, l = lanes (CycleLedger::fit)
 };
 

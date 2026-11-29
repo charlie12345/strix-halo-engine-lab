@@ -237,6 +237,15 @@ void band_max_edge() {
 }
 
 void defects() {
+    p::Lever hidden = kRows.front();
+    hidden.kind = p::Kind::bit_changing;
+    hidden.builtin = "1";
+    hidden.omit_builtin_fingerprint = true;
+    const std::array hidden_rows{hidden};
+    const p::Engine hidden_engine{"fixture", "", hidden_rows};
+    require(p::ladder_defect(hidden_engine).find("enabled bit-changing builtin") != std::string::npos,
+            "an enabled bit-changing builtin cannot opt out of fingerprinting, even without timing rows");
+
     const auto defect = [](p::LadderRow row) {
         const std::array rows{row};
         const p::Engine engine{"fixture", "", kRows, false, "fixture-turbo-v1", {}, {}, rows};

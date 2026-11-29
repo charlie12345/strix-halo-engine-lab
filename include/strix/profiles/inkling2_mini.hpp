@@ -282,7 +282,7 @@ inline constexpr std::array<profile::Lever, 20> kMiniLevers{{
                "to the held-back route; HIP: ink_fix2 t1 server ids == CLI 128/128; gfx1151 served EXACT prefill, 1 slot, "
                "held-back -> this route (served receipts S1/S2): 1K 582 -> 1,590, 8K 580 -> 2,203, 32K 543 -> 1,942, 58K 515 -> "
                "1,661 tok/s, ids equal at the five lengths",
-     .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "v1"}}}},
+     .identity = {{{"0", "v1"}, {"1", "v1"}}}},
     {.name = kMiniScreenedHead, .env = "STRIX_INK_SCREENED_HEAD", .option = "",
      .value = {"1", "1", "1", ""}, .builtin = "0",
      .kind = profile::Kind::exact, .ready = {true, true, true, true},

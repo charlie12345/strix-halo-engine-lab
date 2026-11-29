@@ -1913,6 +1913,9 @@ template <class ResolveAt>
 // [0, 1) and ordered bands starting at context >= 1.
 [[nodiscard]] inline std::string ladder_defect(const Engine& engine) {
     const std::string tag(engine.tag);
+    for (const auto& lever : engine.table)
+        if (lever.kind == Kind::bit_changing && lever.builtin == "1" && lever.omit_builtin_fingerprint)
+            return tag + "/" + std::string(lever.name) + ": enabled bit-changing builtin must contribute to the fingerprint";
     // A table read with timing receipts declares the implementation identity of every value of every row.
     if (std::any_of(engine.ladder.begin(), engine.ladder.end(), [](const LadderRow& row) { return !row.incumbent; }))
         for (const auto& lever : engine.table)

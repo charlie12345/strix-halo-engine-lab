@@ -213,9 +213,10 @@ public:
                 st.decided.clear();
                 st.selected = 0;
                 st.refusal.clear();
-                if (st.sampler || st.selection) {
-                    // A sampled window decides at most the decoder's rows: candidates (and their distributions) stop
-                    // there, so the device sampler draws and counts exactly the rows the decoder may keep.
+                if (st.selection) {
+                    // A constrained window keeps every row its selection decides (the sealed receipt covers them):
+                    // its candidates stop at the decoder's rows. (A sampled window verifies all its drafts, as the
+                    // private route's cohort window does; the decoder keeps a prefix of the decided rows.)
                     const auto n = static_cast<std::ptrdiff_t>(g.rows - 1U);
                     st.candidates.assign(st.drafts.begin(), st.drafts.begin() + n);
                     if (st.probabilities.size() >= st.candidates.size())

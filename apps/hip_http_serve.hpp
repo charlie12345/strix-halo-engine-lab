@@ -511,6 +511,8 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
         }
         stats.constraint = row->verdict(stats.finish);
     };
+    hooks.constraints = config.engine_constraints;  // built in prepare, run in the cohort pass (bind_selection)
+    hooks.thinking_budget = config.engine_thinking_budget;
     serve::CohortSession session(queue, backend, std::move(cohort), std::move(hooks));
     // The session's generic API fields (configure_api: sampling policy "reject", no constraints) are the engine's
     // here: the startup sampling policy, and constraints / thinking budgets as the private route advertises them

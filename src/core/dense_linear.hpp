@@ -235,6 +235,7 @@ __global__ void __launch_bounds__(128) tail_kernel(View w, const float* x, float
 #define GEMV_ROWS_ROW_GROUP (kRowGroup<Format, Rows, Streams>)
 #define GEMV_ROWS_INPUT_ROW(row) ((row) != 0U && (row) >= nrows ? 0U : (row))
 #define GEMV_ROWS_STORE(row, o, sa, sb)                                                                              \
+    (void)(sb);                                                                                                     \
     if (lane == 0 && (o) < outputs && (row) < nrows) {                                                             \
         const float stored_ = weight::scalar_float::bf16_round(sa);                                                 \
         out[(o)] = stored_;                                                                                         \

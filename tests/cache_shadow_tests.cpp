@@ -4,6 +4,7 @@
 // master (Int4G16, Fp4G16) are checked against FP64: nearest code on their grid, the NVFP4 row codec's values bit for bit,
 // flags, and the element error of the read on outlier-bearing rows.
 #include "strix/attn/cache_shadow.hpp"
+#include "strix/numeric/f16_bits.hpp"
 #include "strix/session/kv_row_codec.hpp"
 #include "strix/weight/formats/scalar_float.hpp"
 
@@ -334,6 +335,58 @@ void q4_tests(std::mt19937& rng) {
     expect(cs::shadow_bytes(cs::Form::i4, 4U, 1024U) == 4U * 2U * (512U + 128U), "4-bit shadow bytes", 0U);
 }
 
+// The portable half (strix/numeric/f16_bits.hpp, used where _Float16 is missing: MSVC hosts, nvcc) == the contract's half
+// on this compiler, and both == the FP64 binary16 definition: every bit pattern decodes exactly; every half, every midpoint
+// between neighbours (ties to the even code), one float ulp either side of it, overflow and random floats encode alike.
+double half_ref(std::uint16_t h) {
+    const int e = (h >> 10) & 31, m = h & 1023;
+    const double v = e == 0 ? std::ldexp(double(m), -24) : std::ldexp(double(1024 + m), e - 25);
+    return (h & 0x8000U) ? -v : v;
+}
+void portable_half_tests(std::mt19937& rng) {
+    namespace fb = strix::numeric::f16_bits;
+    for (std::uint32_t h = 0; h < 65536U; ++h) {
+        const auto b = static_cast<std::uint16_t>(h);
+        const float s = fb::f16_bits_to_f32(b), c = cs::f16_decode(b);
+        if (cs::half_special(b)) {
+            expect((s != s) == ((h & 0x3ffU) != 0U) && (c != c) == ((h & 0x3ffU) != 0U), "half decode special", h);
+            continue;
+        }
+        expect(f_bits(s) == f_bits(c) && double(s) == half_ref(b), "half decode", h);
+        expect(fb::f32_to_f16_bits(s) == b && cs::f16_encode(s) == b, "half encode exact", h);
+    }
+    for (std::uint32_t h = 0; h < 0x7bffU; ++h) {  // midpoints of the positive finite neighbours h, h + 1 (sign mirrored)
+        const double mid = (half_ref(std::uint16_t(h)) + half_ref(std::uint16_t(h + 1U))) / 2.0;
+        const float x = static_cast<float>(mid);
+        expect(double(x) == mid, "half midpoint representable", h);
+        const auto even = std::uint16_t((h & 1U) ? h + 1U : h);
+        for (const float sgn : {1.0F, -1.0F}) {
+            const auto want = std::uint16_t(even | (sgn < 0.0F ? 0x8000U : 0U));
+            expect(fb::f32_to_f16_bits(sgn * x) == want && cs::f16_encode(sgn * x) == want, "half encode tie", h);
+            const float up = std::nextafter(sgn * x, sgn * 1e30F), down = std::nextafter(sgn * x, 0.0F);
+            const auto hi = std::uint16_t((h + 1U) | (sgn < 0.0F ? 0x8000U : 0U)), lo = std::uint16_t(h | (sgn < 0.0F ? 0x8000U : 0U));
+            expect(fb::f32_to_f16_bits(up) == hi && cs::f16_encode(up) == hi, "half encode above tie", h);
+            expect(fb::f32_to_f16_bits(down) == lo && cs::f16_encode(down) == lo, "half encode below tie", h);
+        }
+    }
+    expect(fb::f32_to_f16_bits(65520.0F) == 0x7c00U && cs::f16_encode(65520.0F) == 0x7c00U, "half overflow", 0);
+    expect(fb::f32_to_f16_bits(std::nextafter(65520.0F, 0.0F)) == 0x7bffU, "half max finite", 0);
+    expect(fb::f32_to_f16_bits(0x1p-25F) == 0U && fb::f32_to_f16_bits(std::nextafter(0x1p-25F, 1.0F)) == 1U, "half min subnormal", 0);
+    std::uniform_int_distribution<std::uint32_t> any;
+    for (unsigned t = 0; t < 4000000U; ++t) {
+        const float x = bits_f(any(rng));
+        if (x != x) continue;
+        expect(fb::f32_to_f16_bits(x) == cs::f16_encode(x), "half encode random", t);
+    }
+    // Code rounding of the 8- and 4-bit forms: nearest, ties to even (the portable rint on MSVC hosts).
+    const float ties[] = {0.5F, 1.5F, 2.5F, 3.5F, -0.5F, -2.5F, -3.5F, 6.5F, -6.5F, 2.4999998F, 126.5F};
+    const int want4[] = {0, 2, 2, 4, 0, -2, -4, 6, -6, 2, 7}, want8[] = {0, 2, 2, 4, 0, -2, -4, 6, -6, 2, 126};
+    for (unsigned i = 0; i < sizeof(ties) / sizeof(ties[0]); ++i) {
+        expect(cs::Int4G16::code(ties[i], 1.0F) == want4[i], "int4 code rint", i);
+        expect(cs::Int8G16::code(ties[i], 1.0F) == want8[i], "int8 code rint", i);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -344,6 +397,7 @@ int main() {
         run(20U, t % 2U ? 512U : 256U, t % 5U, 8U + t % 8U, false, t % 7U == 3U, rng, "random");
     reader_tests(rng);
     q4_tests(rng);
+    portable_half_tests(rng);
     if (failures != 0) {
         std::fprintf(stderr, "cache_shadow_tests: %d failures\n", failures);
         return EXIT_FAILURE;

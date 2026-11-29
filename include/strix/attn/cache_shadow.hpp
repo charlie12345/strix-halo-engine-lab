@@ -30,6 +30,7 @@
 // Failure word: OR of flag_nonfinite = 1, flag_tag = 2, flag_overflow = 4. The shadow's bits are written either way; a
 // pass whose failure word is nonzero must not publish the converted rows.
 #include "strix/session/kv_row_codec.hpp"
+#include "strix/numeric/f16_bits.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -40,7 +41,49 @@
 #define STRIX_CS_HD
 #endif
 
+// Half conversions: _Float16 where the compiler has it in this pass (HIP, GCC / Clang hosts), else the software codec of
+// strix/numeric/f16_bits.hpp (MSVC hosts, nvcc): the same bits for every non-NaN value (tests/cache_shadow_tests.cpp).
+#if defined(__HIPCC__) || (!defined(__CUDACC__) && !defined(_MSC_VER) && defined(__FLT16_MANT_DIG__))
+#define STRIX_CS_NATIVE_F16 1
+#else
+#define STRIX_CS_NATIVE_F16 0
+#endif
+// Round to nearest integer, ties to even (the default rounding mode).
+#if defined(__CUDA_ARCH__)
+#define STRIX_CS_RINT(x) ::rintf(x)
+#elif defined(_MSC_VER) && !defined(__clang__)
+#define STRIX_CS_RINT(x) ::strix::attn::cache_shadow::rint_even(x)
+#else
+#define STRIX_CS_RINT(x) __builtin_rintf(x)
+#endif
+
 namespace strix::attn::cache_shadow {
+
+// Bits of half(x), round to nearest even, and the FP32 value of half bits.
+STRIX_CS_HD inline std::uint16_t f16_encode(float x) {
+#if STRIX_CS_NATIVE_F16
+    return __builtin_bit_cast(std::uint16_t, static_cast<_Float16>(x));
+#else
+    return ::strix::numeric::f16_bits::f32_to_f16_bits(x);
+#endif
+}
+STRIX_CS_HD inline float f16_decode(std::uint16_t bits) {
+#if STRIX_CS_NATIVE_F16
+    return float(__builtin_bit_cast(_Float16, bits));
+#else
+    return ::strix::numeric::f16_bits::f16_bits_to_f32(bits);
+#endif
+}
+#if defined(_MSC_VER) && !defined(__clang__) && !defined(__CUDA_ARCH__)
+// MSVC host rint: nearest integer, ties to even (|x| >= 2^23 is already integral; NaN and infinities pass through).
+inline float rint_even(float x) {
+    const float a = x < 0.0F ? -x : x;
+    if (!(a < 8388608.0F)) return x;
+    const float big = x < 0.0F ? -8388608.0F : 8388608.0F;
+    volatile float t = x + big;  // FP32 add rounds to nearest even at the unit place
+    return t - big;
+}
+#endif
 
 inline constexpr unsigned flag_nonfinite = 1U, flag_tag = 2U, flag_overflow = 4U;
 inline constexpr unsigned group = 16U;  // Int8G16 features per scale
@@ -81,8 +124,8 @@ STRIX_CS_HD inline bool finite(float x) { return (__builtin_bit_cast(std::uint32
 
 struct F16 {
     using Code = std::uint16_t;
-    STRIX_CS_HD static std::uint16_t encode(float x) { return __builtin_bit_cast(std::uint16_t, static_cast<_Float16>(x)); }
-    STRIX_CS_HD static float decode(std::uint16_t bits) { return float(__builtin_bit_cast(_Float16, bits)); }
+    STRIX_CS_HD static std::uint16_t encode(float x) { return f16_encode(x); }
+    STRIX_CS_HD static float decode(std::uint16_t bits) { return f16_decode(bits); }
 };
 
 struct Int8G16 {
@@ -93,13 +136,13 @@ struct Int8G16 {
     // One step of the group maximum (feature order; also the combine of two partial maxima).
     STRIX_CS_HD static float max_step(float amax, float a) { return a > amax ? a : amax; }
     STRIX_CS_HD static std::uint16_t scale_bits(float amax) {
-        return __builtin_bit_cast(std::uint16_t, static_cast<_Float16>(amax / 127.0F));
+        return f16_encode(amax / 127.0F);
     }
-    STRIX_CS_HD static float scale_value(std::uint16_t bits) { return float(__builtin_bit_cast(_Float16, bits)); }
+    STRIX_CS_HD static float scale_value(std::uint16_t bits) { return f16_decode(bits); }
     STRIX_CS_HD static int code(float x, float d) {
         if (d == 0.0F)
             return 0;
-        float c = __builtin_rintf(x / d);
+        float c = STRIX_CS_RINT(x / d);
         if (c != c)
             return 0; // NaN quotient: x or the scale not finite (encode_group has raised its flag); no UB conversion
         c = c > 127.0F ? 127.0F : (c < -127.0F ? -127.0F : c);
@@ -111,12 +154,12 @@ struct Int8G16 {
 
 struct Int4G16 {
     STRIX_CS_HD static std::uint16_t scale_bits(float amax) {
-        return __builtin_bit_cast(std::uint16_t, static_cast<_Float16>(amax / 7.0F));
+        return f16_encode(amax / 7.0F);
     }
     STRIX_CS_HD static int code(float x, float d) {
         if (d == 0.0F)
             return 0;
-        float c = __builtin_rintf(x / d);
+        float c = STRIX_CS_RINT(x / d);
         if (c != c)
             return 0;
         c = c > 7.0F ? 7.0F : (c < -7.0F ? -7.0F : c);

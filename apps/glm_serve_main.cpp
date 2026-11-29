@@ -1413,15 +1413,13 @@ int main(int argc, char** argv) {
         const auto promotion = strix::profile::promotion_scope(promotion_wanted,
             promotion_wanted ? strix::device::hip_cost_device_identity() : std::string{}, opt.model_dir, "serve",
             opt.world);
-        auto probe = rd::serve_prefill_work(turbo_candidate, true, rd::kPrefillProbePrompt, opt.capacity, opt.max_rows,
-                                            rd::kTurboPrefillGenerated, rd::routed_prefill_scratch(), pair_link);
-        rd::apply_promotion_scope(probe, promotion);
+        const auto probe = rd::serve_prefill_work(turbo_candidate, true, rd::kPrefillProbePrompt, opt.capacity, opt.max_rows,
+                                                  rd::kTurboPrefillGenerated, rd::routed_prefill_scratch(), pair_link, promotion);
         ops.turbo_prefill_pair = rd::select_prefill_wmma(request, eff, rd::process_env(), probe);
         if (rd::ordinary_lossy_prefill(request, eff) && !strix::glm::pf::wmma_x::enabled()) {
             ops.turbo_prefill_policy = [&](std::uint64_t prompt, unsigned generated, bool fresh) {
-                auto work = rd::serve_prefill_work(ops.turbo_prefill_pair, fresh, prompt, opt.capacity, opt.max_rows,
-                                                   generated, rd::routed_prefill_scratch(), pair_link);
-                rd::apply_promotion_scope(work, promotion);
+                const auto work = rd::serve_prefill_work(ops.turbo_prefill_pair, fresh, prompt, opt.capacity, opt.max_rows,
+                                                         generated, rd::routed_prefill_scratch(), pair_link, promotion);
                 const bool selected = rd::select_prefill_wmma(request, eff, rd::process_env(), work);
                 rd::report_prefill_wmma(opt.rank, request, eff, rd::process_env(), work, selected);
                 return selected;

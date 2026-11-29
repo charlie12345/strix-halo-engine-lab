@@ -5,6 +5,7 @@
 #include "strix/serve_cli_parity.hpp"
 #include "strix/env_arms.hpp"
 
+#include <array>
 #include <span>
 
 #include <cstring>
@@ -229,7 +230,43 @@ void glm() {
     static_assert(rd::kPrefillBandMaxPrompt == 8192, "GLM FAST pf_wmma band edge (gate v2 windows of 8,192 tokens)");
     check(rd::serve_prefill_work(true, true, rd::kPrefillBandMaxPrompt, 36864, 8192, 64, true).pair_ready &&
               !rd::serve_prefill_work(true, true, rd::kPrefillBandMaxPrompt + 1, 36864, 8192, 64, true).pair_ready,
-          "GLM serve asks the ladder up to the FAST band edge and not beyond");
+          "GLM serve without a promotion scope uses the measured FAST band edge");
+    const strix::profile::PromotionScope long_scope{
+        "gfx1151|AMD Radeon 8060S Graphics|cu40|mem137438953472|clk2900000|hip70000000|drv70000000",
+        std::string(64, 'a'), "serve", 2};
+    const auto long_prompt = rd::serve_prefill_work(true, true, 31258, 36864, 8192, 64, true,
+                                                    rd::kMeasuredPrefillLayouts[0], long_scope);
+    const auto scoped_product = rd::resolve_product(c1_turbo, none, false, long_prompt);
+    const auto* scoped_cell = scoped_product->find("pf_wmma");
+    check(long_prompt.pair_ready && scoped_cell->ladder_reference.empty() &&
+          scoped_cell->promotion_reference.find("|route=serve|ranks=2") != std::string::npos &&
+          !rd::select_prefill_wmma(c1_turbo, c1_turbo_config, none, long_prompt),
+          "GLM served 32K captures its own promotion key without admitting the old CLI literal");
+    const auto promoted_rows = [&] {
+        auto row = rd::product_ladder_rows[0];
+        row.promotion = "fixture-serve-32k";
+        row.receipt = row.promotion;
+        row.band_evidence = {{31258}, {31258}, "fixture quality evidence"};
+        row.identity = "v1";
+        row.band_bound = true;
+        row.over = scoped_cell->promotion_reference;
+        return std::array{rd::product_ladder_rows[1], rd::product_ladder_rows[2], row};
+    }();
+    namespace p = strix::profile;
+    auto promoted_engine = rd::product_profile_engine;
+    promoted_engine.ladder = promoted_rows;
+    auto promoted_inputs = c1_turbo.product;
+    promoted_inputs.env = none;
+    const auto promoted_execution = p::ladder_promotion_execution({"hip", long_prompt.product,
+        {31258, 36864, 1, 8192, 8192, 1, 0, 64}, rd::kTurboPrefillSettings, long_prompt.scope});
+    promoted_inputs.regime = {p::Phase::prefill, 31258, 1, rd::kTurboPrefillDevice};
+    promoted_inputs.regime.promotion_execution = promoted_execution;
+    check(p::resolve(promoted_engine, promoted_inputs).find("pf_wmma")->value == "1",
+          "GLM served key admits a matching sealed row through the shared ladder");
+    const auto continuation = rd::serve_prefill_work(true, false, 31258, 36864, 8192, 64, true,
+                                                     rd::kMeasuredPrefillLayouts[0], long_scope);
+    check(!continuation.pair_ready && !rd::select_prefill_wmma(c1_turbo, c1_turbo_config, none, continuation),
+          "GLM served scope does not make a continuation eligible for whole-prompt prefill");
     // Scratch storage (full arena vs routed) is spelled in the execution key: the band row binds either (the gate and
     // the FAST timing ran on the full arena), the TURBO literal key names routed scratch only.
     verify_profile("fast", {true, 8192, 8448, 8192, 1, 64, false}, none, true);

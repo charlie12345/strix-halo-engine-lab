@@ -1,4 +1,5 @@
 #include "device/hip_cost_identity.hpp"
+#include "strix/profile/decline.hpp"
 #include "strix/profile/promotion_scope.hpp"
 #include "strix/token_sampling.hpp"
 #include "strix/ds41_dense_plan.hpp"
@@ -4596,6 +4597,11 @@ void run_rank(Args a, std::uint32_t rank, std::unique_ptr<strix::dist::Transport
             if (why.empty() && (!a.prefix_dir.empty() || !a.session_dir.empty())) why = "disk tier: band prompts keep the previous route";
             std::fprintf(stderr, "rank %u: served prefill band %u..%u tokens: %s%s\n", rank, band.min, top,
                          why.empty() ? "geometry admitted" : "DECLINED: ", why.c_str());
+            if (!why.empty())
+                strix::profile::record_decline({"served-prefill-band", std::to_string(band.min) + ".." + std::to_string(top),
+                                                "previous prefill route", strix::profile::DeclineOrigin::load,
+                                                strix::profile::decline_regime("prefill", top, 1U), why},
+                                               std::cerr);
         }
         dog.pause(false);
         rows = a.prefill_rows;

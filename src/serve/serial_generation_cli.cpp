@@ -1,5 +1,6 @@
 #include "strix/serve/serial_generation_cli.hpp"
 
+#include "strix/profile/decline.hpp"
 #include "strix/quality/scl_decode.hpp"
 
 #include "core/dense_linear.hpp"
@@ -510,7 +511,9 @@ void run_serial_generation(const std::string& checkpoint, SerialGenerationOption
     if (options.scl.on && !family.scl_bound)
         std::cerr << "strix-scl/v1 requested on effective off (this engine binds no SCL epilogue)\n";
     if (options.scl.on && family.scl_bound && token_sampling_enabled(options.sampling))
-        std::cerr << "strix-scl/v1 requested on effective off (SCL replaces the greedy pick; sampled decode declines)\n";
+        profile::record_decline({"scl", "on", "off", profile::DeclineOrigin::request, {},
+                                 "SCL replaces the greedy pick; a sampled decode keeps the sampler"},
+                                std::cerr);
     if (options.logits) output.emplace(options.logits);
     const auto protect_asset = [&](const fs::path& asset, const char* error) {
         if (output) output->refuse(asset, error);
@@ -661,7 +664,7 @@ void run_serial_generation(const std::string& checkpoint, SerialGenerationOption
         const auto& p = options.scl;
         std::cerr << "strix-scl/v1 on tau " << p.tau << " tau_branch " << p.tau_branch << " alpha " << p.alpha
                   << " plausible " << p.plausible << " tap " << p.tap_layer << " branches " << p.branches << " depth "
-                  << p.depth << " lookahead " << (scl_decoder->lookahead_ready() ? "ready" : "declined")
+                  << p.depth << " lookahead " << (scl_decoder->lookahead_ready() ? "ready" : "off")
                   << " speculation serial\n";
     }
     if (scl_decoder) {

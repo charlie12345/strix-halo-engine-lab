@@ -1767,7 +1767,7 @@ PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> toke
         std::fprintf(stderr, "deepseek41 D1: %zu prompt tokens, no paired D1 admission (this rank: %s%s; peer: %s); previous prefill route\n",
                      tokens.size(), local ? "admitted" : why, missing.c_str(), peer[1] != 0U ? "admitted" : "declined");
         auto previous = run(tokens);
-        previous.profile_route = std::string("previous: ") + (local ? "peer declined" : std::string(why) + missing);
+        previous.profile_route = std::string("previous: ") + (local ? "peer not admitted" : std::string(why) + missing);
         return previous;
     }
     std::fprintf(stderr, "%s\n", d1->ladder.c_str());

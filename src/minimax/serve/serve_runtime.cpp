@@ -147,7 +147,7 @@ class NativeAssets final : public ServiceAssets {
         if (cohort_session) if (const auto* home = cohort_session->lane_store()) {
             const auto st = home->stats();
             std::fprintf(stderr, "rank 0: cohort home entries %llu hits %llu misses %llu restored rows %llu turn hits %llu "
-                         "turns kept %llu refused %llu checkpoints %llu declined %llu capture failed %llu\n",
+                         "turns kept %llu refused %llu checkpoints %llu declined=%llu capture failed %llu\n",
                          static_cast<unsigned long long>(st.entries), static_cast<unsigned long long>(st.hits),
                          static_cast<unsigned long long>(st.misses), static_cast<unsigned long long>(st.restored_rows),
                          static_cast<unsigned long long>(st.turn_hits), static_cast<unsigned long long>(st.turn_admitted),

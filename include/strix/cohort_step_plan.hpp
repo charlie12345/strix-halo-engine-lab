@@ -47,39 +47,6 @@ constexpr std::array<CohortRowLaunch, 3> cohort_row_split(std::size_t count) {
     }
     return plan;
 }
-// Served MTP cohort policy: <=8 rows -> default path, 9-15 -> wide R16 MoE,
-// exactly 16 -> wide with project G=4. STRIX_COHORT_AUTO=0 restores the old defaults; explicit knobs win.
-inline bool cohort_auto() {
-    static const bool enabled = [] {
-#if defined(_MSC_VER)
-        char setting[3]{};
-        std::size_t required = 0;
-        if (getenv_s(&required, setting, sizeof(setting), "STRIX_COHORT_AUTO") != 0 || required == 0) return true;
-        const char* value = setting;
-#else
-        const char* value = std::getenv("STRIX_COHORT_AUTO");
-        if (!value) return true;
-#endif
-        return !(value[0] == '0' && value[1] == '\0');
-    }();
-    return enabled;
-}
-inline std::uint32_t cohort_step_rows() {
-    static const std::uint32_t rows = [] {
-#if defined(_MSC_VER)
-        char setting[3]{};
-        std::size_t required = 0;
-        if (getenv_s(&required, setting, sizeof(setting), "STRIX_COHORT_STEP_ROWS") != 0 || required == 0)
-            return cohort_auto() ? 16U : 8U;
-        const char* value = setting;
-#else
-        const char* value = std::getenv("STRIX_COHORT_STEP_ROWS");
-        if (!value) return cohort_auto() ? 16U : 8U;
-#endif
-        return std::string_view(value) == "16" ? 16U : 8U;
-    }();
-    return rows;
-}
 namespace detail {
 // One process-wide setting, read once by the callers' statics (nullptr when unset).
 inline const char* cohort_setting(const char* name, char (&buffer)[8]) {
@@ -92,6 +59,26 @@ inline const char* cohort_setting(const char* name, char (&buffer)[8]) {
     return std::getenv(name);
 #endif
 }
+}  // namespace detail
+// Served MTP cohort policy: <=8 rows -> default path, 9-15 -> wide R16 MoE,
+// exactly 16 -> wide with project G=4. STRIX_COHORT_AUTO=0 restores the old defaults; explicit knobs win.
+inline bool cohort_auto() {
+    static const bool enabled = [] {
+        char buffer[8]{};
+        const char* value = detail::cohort_setting("STRIX_COHORT_AUTO", buffer);
+        if (!value) return true;
+        return !(value[0] == '0' && value[1] == '\0');
+    }();
+    return enabled;
+}
+inline std::uint32_t cohort_step_rows() {
+    static const std::uint32_t rows = [] {
+        char buffer[8]{};
+        const char* value = detail::cohort_setting("STRIX_COHORT_STEP_ROWS", buffer);
+        if (!value) return cohort_auto() ? 16U : 8U;
+        return std::string_view(value) == "16" ? 16U : 8U;
+    }();
+    return rows;
 }
 // The joint cycle's row budget (STRIX_COHORT_ROWS=16|32, default 32): every cohort route's cycle holds at most
 // max(this, 2 * lanes) verify rows (the batch runner's joint cycle and the serve cohort route).

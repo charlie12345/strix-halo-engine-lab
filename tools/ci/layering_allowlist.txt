@@ -208,7 +208,7 @@ raw-getenv apps/qwen_prefill_options.hpp 1
 raw-getenv apps/qwen_prefill_plan.hpp 1
 raw-getenv apps/qwen_service_health.hpp 1
 raw-getenv apps/qwen_yarn_owner_inventory.hpp 1
-raw-getenv include/strix/cohort_step_plan.hpp 2
+raw-getenv include/strix/cohort_step_plan.hpp 1
 raw-getenv include/strix/compact_stage_images.hpp 4
 raw-getenv include/strix/ctx_exact_memory.hpp 4
 raw-getenv include/strix/cuda/qwen_cohort.hpp 2
@@ -367,7 +367,7 @@ raw-getenv src/hip_moe_q4k_a8_known_rows.hip 6
 raw-getenv src/hip_moe_route_launcher.hip 5
 raw-getenv src/hip_mtp_draft_head.hip 1
 raw-getenv src/hip_mtp_fast_draft.hip 2
-raw-getenv src/hip_mtp_greedy_runtime.hip 14
+raw-getenv src/hip_mtp_greedy_runtime.hip 12
 raw-getenv src/hip_mtp_input_fusion.hip 2
 raw-getenv src/hip_mtp_runtime.hip 3
 raw-getenv src/hip_mtp_window_verifier.hip 5

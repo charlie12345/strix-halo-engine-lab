@@ -1447,16 +1447,16 @@ struct NoExplicitSetting {
     return banded;
 }
 
-// The longest context a band-bound timing row of `lever` (any value, any tier) covers in `phase` on `device`; 0 when
-// there is none. Literal rows, joint rows and incumbent grants do not count. A per-request entry gate in front of the
-// shared judgement (a serving path that asks the ladder only where a band row can decide) is bounded by this instead
-// of a literal, so widening a band stays a change of its row.
+// The longest context a band-bound timing row of `lever` covers in `phase` on `device`, or 0. Literal rows, joint
+// rows and incumbent grants do not count. A route that admits scoped receipts separately can exclude promotions
+// from its ordinary timing bands because promotions carry their own pack and route.
 [[nodiscard]] constexpr std::uint64_t band_max_context(std::span<const LadderRow> rows, std::string_view lever,
-                                                       Phase phase, std::string_view device) noexcept {
+                                                       Phase phase, std::string_view device,
+                                                       bool include_promotions = true) noexcept {
     std::uint64_t edge = 0;
     for (const auto& row : rows)
-        if (!row.incumbent && row.band_bound && row.joint.empty() && row.lever == lever && row.phase == phase &&
-            !row.device.empty() && row.device == device && row.max_context > edge)
+        if (!row.incumbent && row.band_bound && (include_promotions || row.promotion.empty()) && row.joint.empty() &&
+            row.lever == lever && row.phase == phase && !row.device.empty() && row.device == device && row.max_context > edge)
             edge = row.max_context;
     return edge;
 }

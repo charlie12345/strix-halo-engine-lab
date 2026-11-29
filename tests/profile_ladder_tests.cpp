@@ -224,6 +224,15 @@ void band_max_edge() {
     constexpr std::array wider{row("pf", p::Name::fast, p::Phase::prefill, "dev", 2049, 8192, true),
                                row("pf", p::Name::fast, p::Phase::prefill, "dev", 8193, 32768, true)};
     static_assert(p::band_max_context(wider, "pf", p::Phase::prefill, "dev") == 32768, "a wider band row moves the edge");
+    constexpr auto promoted = [wider] {
+        auto result = wider;
+        result[1].promotion = "fixture-scoped-receipt";
+        return result;
+    }();
+    static_assert(p::band_max_context(promoted, "pf", p::Phase::prefill, "dev") == 32768,
+                  "promotion rows count by default");
+    static_assert(p::band_max_context(promoted, "pf", p::Phase::prefill, "dev", false) == 8192,
+                  "a route can exclude promotions from its unscoped limit");
     require(p::band_max_context(rows, "pf", p::Phase::decode, "dev") == 65536, "phase selects the rows");
 }
 

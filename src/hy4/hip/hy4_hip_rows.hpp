@@ -19,6 +19,7 @@
 #include "strix/spec/mtp_chain.hpp"
 #include "strix/spec/pair_round.hpp"
 #include "strix/spec/probe_policy.hpp"
+#include "strix/session/slot_book.hpp"
 
 #include <algorithm>
 #include <array>
@@ -172,6 +173,95 @@ private:
 };
 template <class Fwd>
 using MtpDrafter = spec::MtpChain<MtpEngine<Fwd>, spec::EngineChainDev>;
+
+// ---- multi-slot: the engine contract of the shared packed slot cohort (strix/serve/packed_slot_cohort.hpp, with the
+// shared per-lane MTP drafts strix/serve/slot_mtp_drafts.hpp) over a forward with slots. Fwd additionally:
+// configure_slots(n, prefill_cap), reset_slot, forward_slots(groups, n, tokens, auto_commit) -> device output_norm rows,
+// commit_slots(accept), bind_slot (the MTP chain's slot), rows_greedy() (the rows pass's ids, host), rows_logits_device(),
+// slot_prompt_logits() (host logits of a prompt piece's last row), read_f32, has_nextn(), config().vocab. The cohort is
+// declared with prompt passes of their own (PackedPromptPasses{prompt rows, 1 member, no ride}): a forward is either ONE
+// prompt group (committed at once: Fwd's prompt piece, prefill windows) or decode groups only (one rows pass, pending until
+// commit_slots). A slot pass's Rows carry no device ids (top == nullptr: read_top answers from the pass's host ids); the
+// next-token block's rows carry its device ids. Glue only: the schedule, acceptance and drafting are the shared cohort's.
+template <class Fwd>
+class SlotEngine {
+public:
+    struct Cfg { std::uint32_t hidden = 0, vocab = 0; };
+    using Rows = typename MtpEngine<Fwd>::Rows;
+    using MtpOut = Rows;
+
+    SlotEngine(Fwd& f, std::uint32_t prefill_cap) : f_(f), mtp_(f), prefill_cap_(prefill_cap) {
+        cfg_.hidden = f.config().hidden;
+        cfg_.vocab = f.config().vocab;
+    }
+    [[nodiscard]] const Cfg& config() const { return cfg_; }
+    [[nodiscard]] std::uint32_t vocab() const { return cfg_.vocab; }
+    [[nodiscard]] std::uint32_t max_positions() const { return f_.max_positions(); }
+    [[nodiscard]] std::uint32_t prefill_cap() const { return prefill_cap_; }
+    void configure_slots(std::uint32_t n) { f_.configure_slots(n, prefill_cap_); }
+    void reset_slot(std::uint32_t slot) { f_.reset_slot(slot); }
+    void release_slot(std::uint32_t) {}  // a freed slot's rows are rewritten from position 0 after its next reset_slot
+    // `prompts` leading groups committed at once, then decode groups pending until commit_slots; picks = every row's
+    // greedy id (a prompt piece: its last row's, from the piece's last-row logits by the first-max rule).
+    void forward_slots(std::span<const session::SlotRows> groups, std::span<const std::uint32_t> ids, std::uint32_t prompts,
+                       std::span<std::uint32_t> picks) {
+        if (prompts > 1U || (prompts == 1U && groups.size() != 1U))
+            throw std::logic_error("hy4 slots: a prompt piece runs alone (PackedPromptPasses: one member, no ride)");
+        const auto n = static_cast<std::uint32_t>(groups.size());
+        const float* hidden = f_.forward_slots(groups.data(), n, ids.data(), prompts == 1U);
+        rows_ = {nullptr, hidden, hidden};
+        prompt_ = prompts == 1U;
+        if (prompt_) {
+            const auto& logits = f_.slot_prompt_logits();
+            if (logits.size() != cfg_.vocab) throw std::logic_error("hy4 slots: prompt piece logits");
+            std::fill(picks.begin(), picks.end(), 0U);
+            picks.back() = static_cast<std::uint32_t>(std::ranges::max_element(logits) - logits.begin());
+            return;
+        }
+        const auto greedy = f_.rows_greedy();
+        if (greedy.size() < picks.size()) throw std::logic_error("hy4 slots: greedy rows of the slot pass");
+        std::copy_n(greedy.begin(), picks.size(), picks.begin());
+    }
+    [[nodiscard]] Rows slot_rows() const { return rows_; }
+    void read_slot_logits(std::uint32_t row, std::span<float> out) {
+        if (prompt_) {  // only the piece's last row is asked (PackedSlotCohort::read_final_logits)
+            const auto& logits = f_.slot_prompt_logits();
+            std::copy_n(logits.begin(), std::min(out.size(), logits.size()), out.begin());
+            return;
+        }
+        f_.read_f32(f_.rows_logits_device() + std::size_t{row} * cfg_.vocab, std::min<std::size_t>(out.size(), cfg_.vocab), out.data());
+    }
+    void commit_slots(std::span<const std::uint32_t> keep) {
+        if (prompt_) return;  // a prompt piece committed at once
+        f_.commit_slots(keep.data());
+    }
+    void read_top(const Rows& r, std::uint32_t n, std::uint32_t* host) {
+        if (r.top != nullptr) return f_.read_ids(r.top, n, host);
+        const auto greedy = f_.rows_greedy();
+        if (greedy.size() < n) throw std::logic_error("hy4 slots: greedy rows of the slot pass");
+        std::copy_n(greedy.begin(), n, host);
+    }
+    [[nodiscard]] bool has_mtp() const { return f_.has_nextn(); }
+    void select_mtp_slot(std::uint32_t slot) { f_.bind_slot(slot); }
+    MtpOut mtp_forward(const std::uint32_t* next, const float* hidden, std::uint32_t rows, std::uint32_t pos0, bool want_top) {
+        return mtp_.mtp_forward(next, hidden, rows, pos0, want_top);
+    }
+    MtpOut mtp_forward(const std::uint32_t* next, const float* hidden, std::uint32_t rows, std::uint32_t pos0, bool want_top,
+                       std::uint32_t outputs) {
+        return mtp_.mtp_forward(next, hidden, rows, pos0, want_top, outputs);
+    }
+    float* alloc_f32(std::size_t n) { return f_.alloc_f32(n); }
+    void free_f32(float* p) { f_.free_f32(p); }
+    void copy_f32_async(float* d, const float* src, std::size_t n) { f_.copy_f32_async(d, src, n); }
+
+private:
+    Fwd& f_;
+    MtpEngine<Fwd> mtp_;
+    std::uint32_t prefill_cap_;
+    Cfg cfg_;
+    Rows rows_{};
+    bool prompt_ = false;
+};
 
 // The MTP drafter of one sequence. The teacher pass over the prompt rides on prefill: install(prompt) before
 // f.prefill(prompt) routes every prompt row's hidden into the chain's ring (row i's successor = prompt[i + 1]); the last

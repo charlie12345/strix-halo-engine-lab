@@ -2614,6 +2614,11 @@ if(BUILD_TESTING)
     target_link_libraries(strix-hy4-rows-tests PRIVATE strix_hy4_ref strix_spec strix_core)
     strix_target_warnings(strix-hy4-rows-tests)
     add_test(NAME strix-hy4-rows-tests COMMAND strix-hy4-rows-tests ${STRIX_HY4_GGUF})
+    # Hy4 slot binding (host): rows::SlotEngine + the shared packed slot cohort (prompt passes, MTP drafts) + decoder, ids == greedy reference at C1/C4/C8.
+    add_executable(strix-hy4-slot-engine-tests tests/hy4_slot_engine_tests.cpp)
+    target_link_libraries(strix-hy4-slot-engine-tests PRIVATE strix_hy4_ref strix_spec strix_serve)
+    strix_target_warnings(strix-hy4-slot-engine-tests)
+    add_test(NAME strix-hy4-slot-engine-tests COMMAND strix-hy4-slot-engine-tests)
     # Rows tile of the head-family dense kernel: tile map and tree map (bits of the single-row reduction).
     add_executable(strix-dense-rows-tile-tests tests/dense_rows_tile_tests.cpp)
     target_include_directories(strix-dense-rows-tile-tests PRIVATE include)
@@ -8995,6 +9000,10 @@ if(STRIX_FAMILY_HY4)
     add_executable(strix-hy4-rows apps/hy4_rows_main.cpp)  # verify rows bench + speculative decode (hy4_hip_rows)
     target_link_libraries(strix-hy4-rows PRIVATE strix_hy4_hip strix_spec strix_dist strix_tp_xport strix_core)
     strix_target_warnings(strix-hy4-rows)
+    # N concurrent requests through the shared slot cohort (strix/serve/packed_slot_cohort.hpp): ids vs solo, tok/s.
+    add_executable(strix-hip-hy4-cohort apps/hip_hy4_cohort_main.cpp)
+    target_link_libraries(strix-hip-hy4-cohort PRIVATE strix_hy4_hip strix_spec strix_serve)
+    strix_target_warnings(strix-hip-hy4-cohort)
 endif()
 
 # --- core packages (CORE-SPEC 17.4) ---

@@ -341,6 +341,37 @@ struct Forward::Impl {
     std::vector<StateRegion> state_regions;
     std::uint32_t state_launch_rows = 0;
     std::array<std::uint32_t, 4> hpos{};    // uploaded to dpos: {position, rope slot 4g, closing group g, 0}
+    // ---- slots (Forward::configure_slots): the per-sequence state is {latent, tkeys, gkeys, pos, tokens}; the members
+    // above hold the BOUND slot's, seqs[s] holds every other slot's (seqs[bound] is empty). bind_slot swaps host pointers.
+    struct SlotSeq {
+        std::vector<std::uint16_t*> latent, tkeys, gkeys;
+        std::uint32_t pos = 0;
+        std::vector<std::uint32_t> tokens;
+    };
+    std::map<const void*, std::size_t> seq_bytes;  // bytes of every per-sequence cache allocation (text layers + next-token block)
+    std::vector<SlotSeq> seqs;
+    std::uint32_t bound = 0;
+    strix::session::SlotBook book;
+    float* slot_hidden = nullptr;        // [verify_rows][hidden]: output_norm rows of the last rows pass (stable copy)
+    float* slot_ph = nullptr;            // [prefill_cap][hidden]: output_norm rows of the last prompt piece (next-token block on)
+    std::uint32_t slot_prefill_cap = 0;
+    std::uint64_t slot_cache_bytes = 0;        // device bytes of the caches of slots 1 .. n-1
+    std::vector<std::uint32_t> slot_row_slot;  // slot of every row of the current multi-group pass
+    std::vector<float> slot_last;              // host logits of the last prompt piece's last row (slot_prompt)
+    void bind_slot(std::uint32_t slot) {
+        if (slot == bound) return;
+        if (slot >= seqs.size()) throw std::out_of_range("hy4 hip forward: slot out of range");
+        auto swap_into = [this](SlotSeq& q) {
+            std::swap(latent, q.latent);
+            std::swap(tkeys, q.tkeys);
+            std::swap(gkeys, q.gkeys);
+            std::swap(pos, q.pos);
+            std::swap(tokens, q.tokens);
+        };
+        swap_into(seqs[bound]);  // the members -> the bound slot's storage
+        swap_into(seqs[slot]);   // slot's storage -> the members
+        bound = slot;
+    }
 
     // workspace
     float *x0 = nullptr, *x1 = nullptr, *u = nullptr, *xn = nullptr, *f = nullptr, *partial = nullptr;
@@ -618,6 +649,7 @@ struct Forward::Impl {
             state_regions.push_back({"gkeys." + std::to_string(l), gkeys[l], std::size_t{group_cap} * kIdxDim * 2U});
             any_indexed = true;
         }
+        for (const auto& r : state_regions) seq_bytes[r.p] = r.bytes;  // the per-sequence caches a slot repeats
         if (any_indexed) {
             ik = alloc<float>(kIdxDim); pooled = alloc<float>(kIdxDim);
             iq = alloc<float>(std::size_t{kIdxHeads} * kIdxDim); hwraw = alloc<float>(kIdxHeads);
@@ -2009,7 +2041,10 @@ struct Forward::Impl {
             if (!ik) throw std::runtime_error("hy4 hip forward: indexed next-token block without an indexed text layer (select scratch)");
             tkeys[L] = alloc<std::uint16_t>(std::size_t{k.token_rows} * k.token_keys.width);
             gkeys[L] = alloc<std::uint16_t>(std::size_t{group_cap} * kIdxDim);
+            seq_bytes[tkeys[L]] = std::size_t{k.token_rows} * k.token_keys.width * 2U;
+            seq_bytes[gkeys[L]] = std::size_t{group_cap} * kIdxDim * 2U;
         }
+        seq_bytes[latent[L]] = std::size_t{k.latent_rows} * k.latent.width * 2U;
         nx.pre = alloc<float>(kNextnRows * h);
         nx.post = alloc<float>(kNextnRows * h);
         nx.x = alloc<float>(h);
@@ -2470,6 +2505,22 @@ Forward::Forward(const ForwardOptions& o) : impl_(std::make_unique<Impl>()) {
     if (!o.dfly.empty()) impl_->allocate_dfly(o.dfly, o.dfly_format);
 }
 void Forward::forward_rows(std::span<const std::uint32_t> tokens, bool logits) { impl_->forward_rows(tokens, logits); }
+const float* Forward::rows_logits_device() const noexcept { return impl_->vr.logits; }
+std::uint32_t Forward::max_positions() const noexcept { return impl_->context; }
+void Forward::configure_slots(std::uint32_t n, std::uint32_t prefill_cap) { impl_->configure_slots(n, prefill_cap); }
+std::uint32_t Forward::slot_count() const noexcept { return static_cast<std::uint32_t>(impl_->seqs.size()); }
+std::uint64_t Forward::slot_bytes() const noexcept { return impl_->slot_cache_bytes; }
+std::uint32_t Forward::slot_committed(std::uint32_t slot) const { return impl_->book.committed(slot); }
+void Forward::reset_slot(std::uint32_t slot) { impl_->reset_slot(slot); }
+void Forward::bind_slot(std::uint32_t slot) {
+    if (impl_->seqs.empty()) throw std::logic_error("hy4 hip forward: configure_slots first");
+    impl_->bind_slot(slot);
+}
+const float* Forward::forward_slots(const session::SlotRows* groups, std::uint32_t n, const std::uint32_t* tokens, bool auto_commit) {
+    return impl_->forward_slots(groups, n, tokens, auto_commit);
+}
+void Forward::commit_slots(const std::uint32_t* accept) { impl_->commit_slots(accept); }
+const std::vector<float>& Forward::slot_prompt_logits() const noexcept { return impl_->slot_last; }
 std::span<const std::uint32_t> Forward::rows_greedy() const noexcept { return impl_->vr.greedy; }
 const std::vector<float>& Forward::rows_logits() const noexcept { return impl_->vr.logits_host; }
 void Forward::commit_rows(std::uint32_t k) { impl_->commit_rows(k); }
@@ -2675,6 +2726,7 @@ std::string Forward::state_layout() const {
 void Forward::save_state(const std::filesystem::path& file) const {
     auto& m = *impl_;
     if (m.nx.on) throw std::logic_error("hy4 state image: the next-token block's caches are not in the image (nextn off)");
+    if (m.seqs.size() > 1U) throw std::logic_error("hy4 state image: one sequence only (slots configured)");
     if (m.vr.rows != 0U) throw std::logic_error("hy4 state image: save between a verify pass and its commit_rows");
     namespace si = strix::session::state_image;
     si::Image im;
@@ -2692,6 +2744,7 @@ void Forward::save_state(const std::filesystem::path& file) const {
 void Forward::load_state(const std::filesystem::path& file) {
     auto& m = *impl_;
     if (m.nx.on) throw std::logic_error("hy4 state image: the next-token block's caches are not in the image (nextn off)");
+    if (m.seqs.size() > 1U) throw std::logic_error("hy4 state image: one sequence only (slots configured)");
     if (m.vr.rows != 0U) throw std::logic_error("hy4 state image: load between a verify pass and its commit_rows");
     namespace si = strix::session::state_image;
     const auto im = si::load(file, state_layout());

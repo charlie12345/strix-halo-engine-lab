@@ -84,6 +84,11 @@ void option_tests() {
     check(h::parse_options(std::vector<std::string>{"--dfly", "off"}).dfly == "off", "--dfly off parsed");
     check(refused({"--dfly"}), "--dfly without a value refused");
     check(refused({"--dfly", ""}), "--dfly with an empty value refused");
+    check(o.slots == 1U && !o.slots_given, "one slot is the default");
+    check(refused({"--slots", "0"}), "zero slots refused");
+    check(refused({"--slots", "4", "--dfly", "beside"}), "DFly2 requires a serial slot");
+    const auto multi = h::parse_options(std::vector<std::string>{"--slots", "4", "--dfly", "off"});
+    check(multi.slots == 4U && multi.slots_given, "explicit slots with DFly2 off");
     check(refused({"--ctx", "12k"}), "malformed number refused");
 }
 

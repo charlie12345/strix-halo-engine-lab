@@ -291,6 +291,9 @@ struct EngineOps {
     static std::uint64_t prefix_state_bound(std::uint64_t p) { return gs::prefix_snapshot_bound(p); }
     // Store rule of this rank: MemAvailable covers the snapshot bound and leaves the load admission's RAM margin.
     std::uint64_t ram_margin = ge::mem::Margins::from_env().ram;
+    std::uint64_t prefix_pressure_bytes() const {
+        return gs::prefix_pressure_shortfall(gs::prefix_memory_bytes(), ram_margin);
+    }
     bool prefix_store_allowed(std::uint64_t bound) const {
         return gs::prefix_store_fits(gs::prefix_memory_bytes(), bound, ram_margin);
     }

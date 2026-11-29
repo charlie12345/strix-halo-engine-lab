@@ -830,8 +830,7 @@ private:
         (void)control_round(ev);
     }
 
-    // Live requests win over kept prefixes: when this rank's MemAvailable is below the RAM margin (the margin the store
-    // rule leaves, prefix_pressure_shortfall), kept entries go (LRU, never a leased one) instead of the request starving.
+    // Live requests win over kept prefixes. Reclaim the larger rank's shortfall using the same unleased LRU entries.
     void relieve_pressure() {
         if (!prefix_cache_ || prefix_cache_->size() == 0) return;
         std::uint64_t shortfall = 0;
@@ -841,6 +840,12 @@ private:
             if (!eng_.prefix_store_allowed(std::uint64_t{0})) shortfall = 1;
         } else {
             shortfall = prefix_pressure_shortfall(prefix_memory_bytes(), cfg_.host_floor);
+        }
+        if (ch_.paired()) {
+            Control probe;
+            probe.cmd = static_cast<std::uint32_t>(Cmd::prefix_pressure);
+            probe.prefix_bytes = shortfall;
+            (void)control_round(probe, nullptr, {}, &shortfall);
         }
         if (!shortfall) return;
         for (const auto id : prefix_cache_->reclaim_plan(shortfall)) evict_kept(id, true);
@@ -1043,14 +1048,15 @@ private:
     }
     // A control round without an engine command (import_expect, heartbeat): seeds and last rows stay valid.
     std::vector<std::uint32_t> control_round(Control& c, std::vector<std::uint32_t>* prompt = nullptr,
-                                             std::span<const strix::serve::PairSamplingRow> choices = {}) {
+                                             std::span<const strix::serve::PairSamplingRow> choices = {},
+                                             std::uint64_t* paired_pressure = nullptr) {
         const auto before = ch_.round();
         const auto x0 = Clock::now();
         note_peer(ch_.exchange(c));
         control_ms_ += std::chrono::duration<double, std::milli>(Clock::now() - x0).count();
         std::vector<std::uint32_t> none;
         auto out = replay(eng_, ch_, c, prompt ? *prompt : none, true, cfg_.slots, cfg_.capacity,
-                          prefix_cache_ ? &*prefix_cache_ : nullptr, choices);
+                          prefix_cache_ ? &*prefix_cache_ : nullptr, choices, paired_pressure);
         { std::lock_guard<std::mutex> l(m_); stats_.rounds += ch_.round() - before; }
         return out;
     }

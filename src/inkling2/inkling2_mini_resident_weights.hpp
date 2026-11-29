@@ -13,6 +13,7 @@
 #include "strix/weight/row_pitch.hpp"
 
 #include <functional>
+#include <iosfwd>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -57,7 +58,8 @@ public:
     // so a step can read either (a decision row's decode band); false: one image, the compact rows replace BF16.
     [[nodiscard]] static MiniResidentWeightPlan make(
         const MiniTextWeights& weights, weight::RoleStorage storage = {}, weight::RowPitchRule rule = {},
-        bool narrow_experts = false, const weight::LowbitPack* pack = nullptr, bool keep_bf16 = false);
+        bool narrow_experts = false, const weight::LowbitPack* pack = nullptr, bool keep_bf16 = false,
+        weight::microscaled::Nvfp4ScaleSearch narrow_policy = weight::microscaled::Nvfp4ScaleSearch::mse_radius2);
     [[nodiscard]] unsigned prepacked() const noexcept { return prepacked_; }
     [[nodiscard]] const weight::ResidentSlicePlan& slices() const { return slices_; }
     [[nodiscard]] std::size_t bytes() const { return slices_.bytes(); }
@@ -80,6 +82,13 @@ public:
         return narrow_ranges_.at(physical).at(projection == MiniExpertProjection::gate_up ? 0U : 1U);
     }
     [[nodiscard]] std::size_t narrow_bytes() const { return narrow_bytes_; }
+    [[nodiscard]] std::string_view narrow_pack_identity() const {
+        return narrow_experts_ ? weight::microscaled::nvfp4_pack_identity(narrow_policy_) : std::string_view{};
+    }
+    [[nodiscard]] weight::Status stage_narrow(unsigned physical, MiniExpertProjection projection,
+                                              weight::microscaled::Nvfp4Slab& slab, unsigned threads = 0U,
+                                              std::istream* cached = nullptr, std::ostream* output = nullptr,
+                                              weight::Digest256* fingerprint = nullptr) const;
 
 private:
     friend class MiniResidentWeights;
@@ -89,6 +98,7 @@ private:
     unsigned prepacked_{};
     std::array<std::array<MiniExpertLayerView, 2>, kPhysicalLayers> slabs_;
     bool narrow_experts_ = false;
+    weight::microscaled::Nvfp4ScaleSearch narrow_policy_ = weight::microscaled::Nvfp4ScaleSearch::mse_radius2;
     std::array<std::array<NarrowRange, 2>, kPhysicalLayers> narrow_ranges_{};
     std::size_t narrow_bytes_ = 0;
 };
@@ -156,6 +166,7 @@ private:
     std::vector<MiniMoeExpert> experts_;
     std::optional<weight::ResidentMatrixView> head_;
     bool narrow_ = false;
+    weight::microscaled::Nvfp4ScaleSearch narrow_policy_ = weight::microscaled::Nvfp4ScaleSearch::mse_radius2;
     bool compact_attention_ = false, bf16_kept_ = false;
     std::array<attn_core::ResidentPreparedGqaWeights, kPhysicalLayers> attention_{};
     MiniAttentionCertificate attention_certificate_;

@@ -1,5 +1,6 @@
 #include "inkling2_mini_resident_weights.hpp"
 #include "inkling2_mini_attention_prepare.hpp"
+#include "strix/weight/formats/microscaled_pack.hpp"
 
 #include <algorithm>
 #include <deque>
@@ -56,7 +57,8 @@ bool is_compact_q8_attention_tensor(std::string_view name) {
 
 MiniResidentWeightPlan MiniResidentWeightPlan::make(const MiniTextWeights& weights, weight::RoleStorage storage,
                                                     weight::RowPitchRule rule, bool narrow_experts,
-                                                    const weight::LowbitPack* pack, bool keep_bf16) {
+                                                    const weight::LowbitPack* pack, bool keep_bf16,
+                                                    weight::microscaled::Nvfp4ScaleSearch narrow_policy) {
     const auto stored = [](weight::FormatId format) {
         return format == weight::kBf16WeightStorage || format == weight::kQ8WeightStorage ||
                format == weight::kQ4G64WeightStorage || format == weight::kQ6G64WeightStorage ||
@@ -72,6 +74,9 @@ MiniResidentWeightPlan MiniResidentWeightPlan::make(const MiniTextWeights& weigh
                                     storage.gate != weight::kBf16WeightStorage);
     const auto schema = mini_text_tensor_schema();
     plan.narrow_experts_ = narrow_experts;
+    if (narrow_experts && weight::microscaled::nvfp4_pack_identity(narrow_policy).empty())
+        throw std::invalid_argument("invalid Inkling 2 Mini expert weight policy");
+    plan.narrow_policy_ = narrow_policy;
     std::set<std::string, std::less<>> narrowed_tensors;
     if (narrow_experts)
         for (unsigned layer = 0; layer < kPhysicalLayers; ++layer)
@@ -142,11 +147,39 @@ MiniResidentWeightPlan MiniResidentWeightPlan::make(const MiniTextWeights& weigh
     return plan;
 }
 
+weight::Status MiniResidentWeightPlan::stage_narrow(unsigned physical, MiniExpertProjection projection,
+                                                     weight::microscaled::Nvfp4Slab& slab, unsigned threads,
+                                                     std::istream* cached, std::ostream* output,
+                                                     weight::Digest256* fingerprint) const {
+    namespace ms = weight::microscaled;
+    if (!narrow_experts_ || physical >= kPhysicalLayers || !narrowed(physical))
+        return {weight::Error::unsupported_shape, "no narrow expert image for this layer"};
+    const auto& source = expert_slab(physical, projection);
+    ms::Nvfp4SourceIdentity identity;
+    if (cached || output || fingerprint) {
+        if (const auto status = ms::nvfp4_source_identity(source, identity); !status) return status;
+        if (cached && ms::read_nvfp4_slab(*cached, source, identity, narrow_policy_, slab)) {
+            if (fingerprint) *fingerprint = ms::nvfp4_slab_fingerprint(source, identity, slab);
+            return {weight::Error::ok, {}};
+        }
+    }
+    ms::Nvfp4Slab packed;
+    if (const auto status = ms::transcode_slab_to_nvfp4(source, packed, threads, narrow_policy_); !status)
+        return status;
+    if (output) {
+        if (const auto status = ms::write_nvfp4_slab(*output, source, identity, packed); !status) return status;
+    }
+    if (fingerprint) *fingerprint = ms::nvfp4_slab_fingerprint(source, identity, packed);
+    slab = std::move(packed);
+    return {weight::Error::ok, {}};
+}
+
 MiniResidentWeights MiniResidentWeights::bind(const MiniResidentWeightPlan& plan,
                                               std::span<const std::uint8_t> storage,
                                               const MiniReadControllerBits& read_controller_bits) {
     MiniResidentWeights bound(weight::ResidentSlices::bind(plan.slices_, storage));
     bound.narrow_ = plan.narrow_experts_;
+    bound.narrow_policy_ = plan.narrow_policy_;
     if (read_controller_bits)
         bound.certify_controller(read_controller_bits);
     const auto compact_name = [&](std::string_view name) {
@@ -228,7 +261,8 @@ void MiniResidentWeights::certify_attention(core::Bf16StagedScan& scan, const Mi
 void MiniResidentWeights::attach_narrow(unsigned physical, MiniExpertProjection projection,
                                         const weight::microscaled::Nvfp4Slab& slab, std::span<const std::uint8_t> codes,
                                         std::span<const std::uint8_t> scales) {
-    if (!narrow_ || physical >= kPhysicalLayers || !MiniResidentWeightPlan::narrowed(physical))
+    if (!narrow_ || physical >= kPhysicalLayers || !MiniResidentWeightPlan::narrowed(physical) ||
+        slab.policy != narrow_policy_)
         throw std::invalid_argument("Inkling 2 Mini: narrow expert slab for a layer the image does not narrow");
     std::array<weight::microscaled::PackedMatrix, kExperts> matrices;
     check(slab.bind_storage(codes, scales, matrices));

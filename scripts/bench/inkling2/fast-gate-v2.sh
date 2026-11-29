@@ -17,6 +17,7 @@ vocabulary=200058
 # within its receipt caps. decode-arm (the low-bit default) uses --qualify-decode-weights to collect evidence on
 # BF16 prefill plus compact decode without a decision row. arm uses --qualify-weights (one image for all chunks).
 # Each candidate process must report its route and the full identity of the opened pack.
+# "resolved" checks a load-time image fingerprint supplied in STRIX_INKLING_GATE_PACK_IDENTITY.
 weight_policy=${STRIX_INKLING_GATE_WEIGHTS:-weights.attention_head.q8_0@1}
 default_policy=weights.attention_head.q8_0@1  # the policy the BF16 arms resolve under (no qualification arm)
 legacy_policy=inkling2-mini-attention-head-bf16-q8_0@1
@@ -26,12 +27,17 @@ case "$cand_tier" in fast|turbo) ;; *) echo "STRIX_INKLING_GATE_TIER must be fas
 lowbit_candidate=0
 [[ $weight_policy == *q4_g64* || $weight_policy == *q6_g64* || $weight_policy == *sp4t* ]] && lowbit_candidate=1
 cand_route=${STRIX_INKLING_GATE_ROUTE:-$([[ $lowbit_candidate == 1 ]] && echo decode-arm || echo arm)}
+pack_identity=${STRIX_INKLING_GATE_PACK_IDENTITY:-}
 case "$cand_route" in
     arm) ;;
     row|decode-arm) [[ $lowbit_candidate == 1 ]] || { echo "$cand_route needs a low-bit candidate policy" >&2; exit 2; } ;;
-    *) echo "STRIX_INKLING_GATE_ROUTE must be row, decode-arm or arm" >&2; exit 2 ;;
+    resolved)
+        [[ $pack_identity =~ ^[0-9a-f]{64}$ ]] || { echo "resolved route needs a complete pack fingerprint" >&2; exit 2; }
+        ;;
+    *) echo "STRIX_INKLING_GATE_ROUTE must be row, decode-arm, arm or resolved" >&2; exit 2 ;;
 esac
 ticket_settings="tier=$cand_tier policy=$weight_policy storage=$cand_storage route=$cand_route"
+if [[ $cand_route == resolved ]]; then ticket_settings+=" pack=$pack_identity"; fi
 
 usage() {
     echo "usage: $0 arm BIN MODEL MANIFEST OUT REF|REF2|NULL|CAND|CANDF|NULLF prefill|decode [--case NAME ...] [ENGINE_ARGS...]" >&2
@@ -110,6 +116,12 @@ check_outputs() {
             grep -Fxq -- "strix-weight-load/v1 $legacy_policy $storage" "$out/log/$case_name.$arm.stderr"; } ||
             fail "missing effective $storage receipt for $case_name $arm"
         case "$arm" in
+            CAND|CANDF)
+                if [[ $cand_route == resolved ]]; then
+                    grep -Fxq -- "strix-weight-image/v1 $mode $pack_identity" "$out/log/$case_name.$arm.stderr" ||
+                        fail "missing resolved $mode pack fingerprint for $case_name $arm"
+                fi
+                ;;
             NULL|NULLF)
                 grep -Eq '^strix-route-file/v1 .*"null":\{"order":"[a-zA-Z0-9_.@-]+","applications":[1-9][0-9]*\}' \
                     "$out/log/$case_name.$arm.stderr" || fail "missing evaluation-order null receipt for $case_name $arm"
@@ -135,6 +147,18 @@ check_ticket() {
         done
     fi
     check_outputs "$arm" "$@"
+}
+
+check_reference_repeat() {
+    check_ticket REF "${cases[@]}"
+    check_ticket REF2 "${cases[@]}"
+    local case_name
+    for case_name in "${cases[@]}"; do
+        cmp -- "$out/$case_name-REF.f32" "$out/$case_name-REF2.f32"
+        cmp -- "$out/$case_name-REF.ids" "$out/$case_name-REF2.ids"
+        cmp -- "$out/routes/$case_name.REF.rte" "$out/routes/$case_name.REF2.rte"
+    done
+    echo "PASS: REF and REF2 IDs, logits and routes are byte-identical across ${#cases[@]} windows"
 }
 
 action=${1:-}
@@ -202,13 +226,14 @@ case "$action" in
                         weight_args=(--qualify-decode-weights "$weight_policy")
                         ;;
                     arm) weight_args=(--qualify-weights "$weight_policy") ;;
+                    resolved) weight_args=() ;;
                 esac
                 ;;
         esac
         pack_line=
         case "$arm" in
             CAND|CANDF)
-                if [[ $lowbit_candidate == 1 ]]; then
+                if [[ $lowbit_candidate == 1 && $cand_route != resolved ]]; then
                     [[ -n ${STRIX_LOWBIT_PACK:-} && -f $STRIX_LOWBIT_PACK ]] ||
                         fail "a low-bit candidate pins its calibrated pack: set STRIX_LOWBIT_PACK to the pack file"
                     pack_line="pack $(sha256sum < "$STRIX_LOWBIT_PACK" | cut -d' ' -f1) route $cand_route"
@@ -253,6 +278,9 @@ case "$action" in
             fi
             printf '%s\n' "$pack_line" > "$out/candidate.pack"
         fi
+        if [[ $cand_route == resolved && ( $arm == CAND || $arm == CANDF ) ]]; then
+            printf 'pack %s route %s\n' "$pack_identity" "$cand_route" > "$out/candidate.pack"
+        fi
         printf '%s\n' "$ticket" > "$out/$arm.ticket"
         if [[ -d "$out/tickets" ]]; then
             for case_name in "${selected[@]}"; do touch -- "$out/tickets/$arm-$case_name"; done
@@ -264,23 +292,43 @@ case "$action" in
         shift 4
         read_windows
         for arm in REF NULL CAND CANDF NULLF; do check_ticket "$arm" "${cases[@]}"; done
-        for option in "$@"; do
-            case "$option" in
-                --allow-null-floor) ;;   # Gate v2's explicit diagnostic policy; default bars are absolute.
-                *) fail "unsupported qual option: $option" ;;
+        promotion=0
+        qual_args=()
+        band_args=()
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                --allow-null-floor) qual_args+=("$1"); band_args+=("$1"); shift ;;
+                --promotion) promotion=1; qual_args+=("$1"); shift ;;
+                --null-control-witness|--held-out-witness)
+                    [[ $# -ge 2 && -f $2 ]] || fail "$1 needs a witness file"
+                    qual_args+=("$1" "$2")
+                    shift 2
+                    ;;
+                --frozen-qualification)
+                    [[ $# -ge 3 && -f $2 && $3 =~ ^[0-9a-f]{64}$ ]] || fail "$1 needs a plan file and SHA-256"
+                    qual_args+=("$1" "$2" "$3")
+                    shift 3
+                    ;;
+                *) fail "unsupported qual option: $1" ;;
             esac
         done
+        if [[ $promotion == 1 ]]; then check_reference_repeat; fi
         reducer=(python3 "$repo/tools/strix-gate/gate_v2.py" qual "$out" --format head --manifest "$manifest"
-            --head-rows "$rows" --ref REF --null NULL --cand CAND --cand-free CANDF --null-free NULLF --tier "$cand_tier" "$@")
+            --head-rows "$rows" --ref REF --null NULL --cand CAND --cand-free CANDF --null-free NULLF --tier "$cand_tier")
+        reducer_args=("${reducer[@]}" "${qual_args[@]}")
         receipt="$out/qual-$mode.receipt"
         {
             echo "strix-gate-qual/v1 mode $mode tier $cand_tier policy $weight_policy storage $cand_storage route $cand_route inputs $inputs"
-            echo "reducer $(sha256sum < "$repo/tools/strix-gate/gate_v2.py" | cut -d' ' -f1) ${reducer[*]}"
+            echo "reducer $(sha256sum < "$repo/tools/strix-gate/gate_v2.py" | cut -d' ' -f1) ${reducer_args[*]}"
             if [[ -f "$out/candidate.pack" ]]; then cat -- "$out/candidate.pack"; else echo "pack none"; fi
         } > "$receipt"
-        "${reducer[@]}" --classes "$(dirname "$manifest")/classes.json" --json "$out/gate-$mode.json" | tee -a -- "$receipt"
-        if [[ -f "$(dirname "$manifest")/bands.json" ]]; then
-            "${reducer[@]}" --classes "$(dirname "$manifest")/bands.json" --json "$out/gate-$mode-bands.json" |
+        if [[ $promotion == 1 && -f "$(dirname "$manifest")/bands.json" ]]; then
+            "${reducer[@]}" "${band_args[@]}" --classes "$(dirname "$manifest")/bands.json" --json "$out/gate-$mode-bands.json" |
+                tee -a -- "$receipt"
+        fi
+        "${reducer_args[@]}" --classes "$(dirname "$manifest")/classes.json" --json "$out/gate-$mode.json" | tee -a -- "$receipt"
+        if [[ $promotion == 0 && -f "$(dirname "$manifest")/bands.json" ]]; then
+            "${reducer_args[@]}" --classes "$(dirname "$manifest")/bands.json" --json "$out/gate-$mode-bands.json" |
                 tee -a -- "$receipt"
         fi
         ;;
@@ -288,14 +336,7 @@ case "$action" in
         [[ $# == 4 ]] || usage
         manifest=$2 out=$3 mode=$4
         read_windows
-        check_ticket REF "${cases[@]}"
-        check_ticket REF2 "${cases[@]}"
-        for case_name in "${cases[@]}"; do
-            cmp -- "$out/$case_name-REF.f32" "$out/$case_name-REF2.f32"
-            cmp -- "$out/$case_name-REF.ids" "$out/$case_name-REF2.ids"
-            cmp -- "$out/routes/$case_name.REF.rte" "$out/routes/$case_name.REF2.rte"
-        done
-        echo "PASS: REF and REF2 IDs, logits and routes are byte-identical across ${#cases[@]} windows"
+        check_reference_repeat
         ;;
     *) usage ;;
 esac

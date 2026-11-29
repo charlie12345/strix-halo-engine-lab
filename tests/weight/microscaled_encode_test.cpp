@@ -3,6 +3,7 @@
 // alone and visits its neighbors; (3) finite scale limits and midpoint rounding; (4) MXFP8 matrix error matches a
 // recomputation; (5) slab layout, validation and worker failure handling.
 #include "strix/weight/formats/microscaled_encode.hpp"
+#include "strix/weight/formats/microscaled_pack.hpp"
 
 #include <algorithm>
 #include <array>
@@ -14,6 +15,7 @@
 #include <limits>
 #include <memory>
 #include <random>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -340,6 +342,91 @@ void slab_source_failure() {
            "worker failure preserves the previous output");
 }
 
+void scale_search_and_cache() {
+    using enum ms::Nvfp4ScaleSearch;
+    constexpr std::size_t experts = 3U, rows = 2U, columns = 32U;
+    constexpr auto code_bytes = experts * rows * columns;
+    std::array<std::uint8_t, code_bytes + code_bytes / 32U> source_bytes{};
+    for (std::size_t i = 0; i < code_bytes; ++i)
+        source_bytes[i] = static_cast<std::uint8_t>((i * 17U + 5U) % 127U);
+    for (std::size_t i = code_bytes; i < source_bytes.size(); ++i)
+        source_bytes[i] = static_cast<std::uint8_t>(125U + i % 5U);
+    const auto source = w::memory_source(std::as_bytes(std::span(source_bytes)));
+    const ms::ExpertSlabView view{ms::MatrixFormat::mxfp8, ms::RowOrder::interleaved_halves, experts, rows, columns,
+        {source, {0U, code_bytes}}, {source, {code_bytes, code_bytes / 32U}}, {}, {}};
+    ms::Nvfp4Slab old, wide, parallel, oracle;
+    expect(static_cast<bool>(ms::transcode_slab_to_nvfp4(view, old, 1U)), "legacy policy");
+    expect(static_cast<bool>(ms::transcode_slab_to_nvfp4(view, wide, 1U, mse_radius10)), "wide policy");
+    expect(static_cast<bool>(ms::transcode_slab_to_nvfp4(view, parallel, 3U, mse_radius10)), "wide parallel");
+    expect(static_cast<bool>(ms::transcode_slab_to_nvfp4(view, oracle, 2U, mse_exhaustive)), "exhaustive policy");
+    expect(oracle.error.sse <= wide.error.sse && wide.error.sse <= old.error.sse,
+           "SSE falls monotonically on nested candidate sets");
+    expect(wide.outer == old.outer && wide.outer == oracle.outer, "all candidates hold outer scales fixed");
+    expect(wide.codes == parallel.codes && wide.scales == parallel.scales && wide.outer == parallel.outer &&
+           wide.error.sse == parallel.error.sse, "deterministic across expert worker counts");
+    if (oracle.scales.size() != experts * rows * (columns / 16U)) return;
+    std::array<float, columns> values{};
+    for (std::size_t row = 0; row < experts * rows; ++row) {
+        const auto bytes = std::span<const std::uint8_t>(source_bytes);
+        ms::decode_mxfp8_row(bytes.subspan(row * columns, columns), bytes.subspan(code_bytes + row, 1U), values);
+        for (std::size_t block = 0; block < columns / 16U; ++block) {
+            const float outer = oracle.outer[row / rows];
+            double best = std::numeric_limits<double>::infinity();
+            unsigned best_scale = 0U;
+            for (unsigned scale = 0; scale <= 0x7eU; ++scale) {
+                double error = 0.0;
+                for (const float x : std::span(values).subspan(block * 16U, 16U)) {
+                    const float factor = sf::e4m3(static_cast<std::uint8_t>(scale));
+                    double distance = std::numeric_limits<double>::infinity();
+                    unsigned best_code = 0U;
+                    for (unsigned code = 0; code < 8U; ++code) {
+                        const float level = sf::e2m1(static_cast<std::uint8_t>(code)) * factor;
+                        const double d = std::fabs(double{level} * outer - x);
+                        if (d < distance || (d == distance && best_code % 2U != 0U && code % 2U == 0U)) {
+                            distance = d;
+                            best_code = code;
+                        }
+                    }
+                    const float scaled = (sf::e2m1(static_cast<std::uint8_t>(best_code)) * factor) * outer;
+                    const double d = double{scaled} - double{x};
+                    error += d * d;
+                }
+                if (error < best) {
+                    best = error;
+                    best_scale = scale;
+                }
+            }
+            expect(oracle.scales[row * (columns / 16U) + block] == best_scale, "exhaustive scale and ascending tie");
+        }
+    }
+    ms::Nvfp4SourceIdentity identity;
+    expect(static_cast<bool>(ms::nvfp4_source_identity(view, identity)), "source fingerprint");
+    std::stringstream stream;
+    expect(static_cast<bool>(ms::write_nvfp4_slab(stream, view, identity, wide)), "write wide cache");
+    ms::Nvfp4Slab reopened;
+    expect(static_cast<bool>(ms::read_nvfp4_slab(stream, view, identity, mse_radius10, reopened)) &&
+           reopened.policy == mse_radius10 && reopened.codes == wide.codes && reopened.scales == wide.scales &&
+           reopened.outer == wide.outer && reopened.error.sse == wide.error.sse, "reopen complete wide cache");
+    expect(ms::nvfp4_slab_fingerprint(view, identity, wide).bytes ==
+               ms::nvfp4_slab_fingerprint(view, identity, reopened).bytes &&
+           ms::nvfp4_slab_fingerprint(view, identity, wide).bytes != ms::nvfp4_slab_fingerprint(view, identity, old).bytes,
+           "pack fingerprint survives reopen and includes the policy");
+    std::stringstream wrong_policy(stream.str());
+    expect(ms::read_nvfp4_slab(wrong_policy, view, identity, mse_radius2, reopened).code == w::Error::stale_source,
+           "reject identical source with different policy");
+    auto altered = identity;
+    altered.scales.bytes[0] ^= 1U;
+    std::stringstream wrong_source(stream.str());
+    expect(ms::read_nvfp4_slab(wrong_source, view, altered, mse_radius10, reopened).code == w::Error::stale_source,
+           "source scale hash participates in the cache key");
+    auto corrupt = stream.str();
+    if (corrupt.empty()) return;
+    corrupt.back() = static_cast<char>(corrupt.back() ^ 1);
+    std::stringstream damaged(corrupt);
+    expect(!ms::read_nvfp4_slab(damaged, view, identity, mse_radius10, reopened) && reopened.codes == wide.codes,
+           "reject corrupt payload atomically");
+}
+
 }  // namespace
 
 int main() {
@@ -353,6 +440,7 @@ int main() {
     slab(rng);
     slab_extents();
     slab_source_failure();
+    scale_search_and_cache();
     std::printf("%s\n", failures == 0 ? "PASS" : "FAIL");
     return failures == 0 ? 0 : 1;
 }

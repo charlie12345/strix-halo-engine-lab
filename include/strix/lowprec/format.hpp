@@ -1,7 +1,7 @@
 #pragma once
 
 #include "strix/weight/decoder.hpp"
-#include "strix/weight/host_lowbit.hpp"
+#include "strix/weight/formats/sp_storage.hpp"
 
 #include <cstdint>
 #include <string_view>

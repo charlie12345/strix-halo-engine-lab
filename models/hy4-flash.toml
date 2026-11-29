@@ -31,6 +31,10 @@ mtp = true
 block = true
 block_sidecar = "official/model-00148-of-00148.safetensors"
 block_probe_min_tokens = 2.5
+# Pair (TP2) gate of the block arm: there the bundled head verifies R3 windows at ~63 ms
+# and a DFly2 R8 pass costs ~80 ms, so the block arm ties only at >= 4.0 tokens per
+# pass (record route receipt: one 6-pass probe at 3.0 lost ~150 ms of 6.6 s, -1.6 %).
+block_probe_min_tokens_pair = 4.0
 block_wins_ties = true
 block_step_ms = 0.5
 block_flush_ms = 8.0

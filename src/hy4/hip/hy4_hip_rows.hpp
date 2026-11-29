@@ -47,6 +47,7 @@ inline constexpr std::array<double, 6> kChainSurvival{0.714, 0.633, 0.436, 0.675
 // flush = one block pass (embedding, 5 draft layers, the head over the rows), step = one hidden-correction slot.
 inline constexpr double kDflySeedStepMs = draft_data::block_step_ms, kDflySeedFlushMs = draft_data::block_flush_ms;
 inline constexpr double kDflyProbeMinTokens = draft_data::block_probe_min_tokens;
+inline constexpr double kDflyProbeMinTokensPair = draft_data::block_probe_min_tokens_pair;
 // The selector's DFly2 arm starts from this stated confidence (conditional survival by depth, BlockDrafter::
 // seed_chain_survival): without it the arm's Arbiter opens depth one frontier probe at a time and a probe episode measures
 // only that cold start (measured code workload: 6 probe passes at 2.67 tokens / pass vs 3.88 for DFly2 alone). Flat 0.80 =
@@ -501,9 +502,11 @@ inline void seed_drafter(spec::BlockDrafter& d, const SpecOptions& o, std::span<
     if (!survival.empty()) d.seed_chain_survival(survival, o.survival_weight);
 }
 
+// pair: the TP2 route, where a block pass costs more bundled-head tokens (kDflyProbeMinTokensPair).
 inline spec::ChainArm block_arm(spec::ChainDrafter& chain, const SpecOptions& options,
-                               spec::ArmSelector::Available room, bool with_mtp) {
-    spec::ChainArm arm{&chain, "dfly", with_mtp ? kDflyProbeMinTokens : 0.0, draft_data::block_wins_ties};
+                               spec::ArmSelector::Available room, bool with_mtp, bool pair = false) {
+    const double gate = !with_mtp ? 0.0 : pair ? kDflyProbeMinTokensPair : kDflyProbeMinTokens;
+    spec::ChainArm arm{&chain, "dfly", gate, draft_data::block_wins_ties};
     arm.available = std::move(room);
     arm.tune = [options](spec::BlockConfig& c) { tune_drafter(c, options); };
     arm.seed = [options](spec::BlockDrafter& d) {
@@ -656,7 +659,8 @@ SpecResult spec_decode(Fwd& f, std::span<const std::uint32_t> prompt, std::uint3
     const double dms0 = f.dfly_ms();
     SpecResult res;
     spec::ChainArm arms[]{ {&mc, "mtp"},
-        block_arm(dc, dfo, [&f](std::uint64_t p, std::uint32_t width) { return f.dfly_room(p, width); }, true) };
+        block_arm(dc, dfo, [&f](std::uint64_t p, std::uint32_t width) { return f.dfly_room(p, width); }, true,
+                  pair != nullptr) };
     if (pair == nullptr) res = detail::spec_run(f.position(), prompt, anchor, n, mto, target, arms, cfg);
     else {
         spec::pair_round::PairVerifyLeader lead(target, *pair, [&f] { return std::uint64_t{f.position()}; });

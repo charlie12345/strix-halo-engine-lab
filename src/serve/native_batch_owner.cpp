@@ -4,11 +4,6 @@
 
 namespace strix::serve {
 namespace {
-[[noreturn]] void unsupported() { throw std::invalid_argument("native-control owner has no generic state execution"); }
-session::Policy no_retention() {
-    session::Policy p; p.enabled = false; p.store = false; p.completed_turns = false;
-    return p;
-}
 std::string error_text() {
     try { throw; }
     catch (const std::exception& e) { return e.what()[0] ? e.what() : "engine failure"; }
@@ -16,28 +11,6 @@ std::string error_text() {
 }
 }
 
-NativeBatchOwner::ControlEngine::ControlEngine(std::uint64_t context, std::uint32_t capacity) {
-    caps_.max_context = context; caps_.max_slots = capacity; caps_.max_batch = 1;
-    caps_.owner_control = true;
-    // Native ABI execution is supplied by Native, not scalar Engine methods.
-    // No generic batching, snapshots, cache, fanout or arithmetic is advertised.
-}
-void NativeBatchOwner::ControlEngine::prefill(std::span<const std::uint32_t>, session::KvHandle&) { unsupported(); }
-session::StepResult NativeBatchOwner::ControlEngine::decode(session::KvHandle&, const session::SamplerState&) { unsupported(); }
-session::Capabilities NativeBatchOwner::ControlEngine::caps() const { return caps_; }
-::strix::profile::ExecutionReceipt NativeBatchOwner::ControlEngine::receipt() const { return {}; }
-
-session::Hooks NativeBatchOwner::logical_hooks() {
-    session::Hooks h;
-    h.initialize = [](session::KvHandle) {};
-    h.reset = [](session::KvHandle) { unsupported(); };
-    h.release = [](session::KvHandle) {};
-    h.view = [](session::KvHandle, std::uint32_t) -> session::RankState { unsupported(); };
-    h.capture = h.view;
-    h.restore = [](session::KvHandle, std::uint32_t, const session::RankState&) { unsupported(); };
-    h.truncate = [](session::KvHandle, std::uint32_t, std::uint64_t) { unsupported(); };
-    return h;
-}
 SessionHooks NativeBatchOwner::owner_hooks() {
     SessionHooks h;
     h.control_turn = [this](SessionRuntime&) {
@@ -72,8 +45,10 @@ SessionHooks NativeBatchOwner::owner_hooks() {
 }
 NativeBatchOwner::NativeBatchOwner(GenerationQueue& q, std::uint64_t context,
     std::uint32_t capacity, Native native)
-    : queue_(q), context_(context), native_(std::move(native)), engine_(context, capacity),
-      leases_(capacity, 1, logical_hooks()), runtime_(q, engine_, leases_, no_retention(), owner_hooks()),
+    : queue_(q), context_(context), native_(std::move(native)),
+      engine_(context, capacity, "native-control owner has no generic state execution"),
+      leases_(capacity, 1, engine_.logical_hooks()),
+      runtime_(q, engine_, leases_, NativeControlEngine::retention_disabled(), owner_hooks()),
       protection_(queued_prefix_protection_policy_from_env(), native_.queue_protection) {
     if ((!native_.add_slot && !native_.prepare_admission_slots) || !native_.has_free_slot || !native_.active || !native_.submit ||
         !native_.service_admission || !native_.step || !native_.fail_requests || !native_.abandon)

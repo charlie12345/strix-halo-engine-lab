@@ -6,6 +6,7 @@
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "core/dense_linear.hpp"
+#include "core/fma_bf16_rows.hpp"
 
 #include <hip/hip_runtime.h>
 
@@ -145,6 +146,76 @@ bool tall(unsigned K, unsigned outputs, unsigned rows, std::mt19937& random, std
     return pass;
 }
 
+// Compare the public shared dispatch with the direct incumbent launcher, including canaries after each output.
+bool compare_few_rows(unsigned K, unsigned rows, std::size_t pitch, const std::vector<unsigned>& widths,
+                      bool round, bool separate, std::mt19937& random) {
+    namespace core = strix::core;
+    namespace tile = core::f16_tile_gemm;
+    constexpr unsigned kGuard = 16U;
+    const std::uint32_t specials[] = {0x7F800000U, 0xFF800000U, 0x7FC10000U, 0x80000000U, 1U, 0x7F7FFFFFU};
+    std::uniform_real_distribution<float> value(-2.0F, 2.0F);
+    std::vector<float> x(std::size_t{rows} * K);
+    for (auto& f : x) f = value(random);
+    for (std::size_t i = K; i < x.size(); i += 7U * K + 5U)
+        std::memcpy(&x[i], &specials[random() % 6U], sizeof(float));
+    auto* d_x = upload(x);
+    const auto count = static_cast<unsigned>(widths.size());
+    std::vector<std::uint16_t*> weights(count, nullptr);
+    std::vector<float*> got(count, nullptr), want(count, nullptr);
+    std::vector<core::Bf16RowProjection> projections(count);
+    tile::Bf16ProjectionGroup<core::fma_rows::kGroupMax> legacy_group{};
+    bool pass = d_x != nullptr;
+    for (unsigned p = 0; p < count && pass; ++p) {
+        std::vector<std::uint16_t> w(std::size_t{widths[p]} * pitch);
+        for (auto& b : w) {
+            const float f = value(random);
+            std::uint32_t bits;
+            std::memcpy(&bits, &f, sizeof(bits));
+            b = static_cast<std::uint16_t>(bits >> 16U);
+        }
+        const std::size_t bytes = (std::size_t{rows} * widths[p] + kGuard) * sizeof(float);
+        weights[p] = upload(w);
+        pass = weights[p] && ok(hipMalloc(&got[p], bytes)) && ok(hipMalloc(&want[p], bytes)) &&
+               ok(hipMemset(got[p], 0xA5, bytes)) && ok(hipMemset(want[p], 0xA5, bytes));
+        projections[p] = {weights[p], widths[p], got[p], round, pitch * sizeof(std::uint16_t), separate};
+        legacy_group.append({weights[p], widths[p], want[p], round});
+    }
+    if (pass) {
+        if (rows <= core::gemv_rows::max_rows) {
+            dl::View views[dl::kTightGroupMax]{};
+            for (unsigned p = 0; p < count; ++p)
+                views[p] = {reinterpret_cast<const std::uint8_t*>(weights[p]), K, widths[p], pitch * sizeof(std::uint16_t)};
+            pass = ok(dl::enqueue_bf16_tight_rows_group(views, want.data(), count, d_x, rows, nullptr));
+        } else {
+            if (separate)
+                tile::gemm_bf16_projections<core::RoundStore::separate>(d_x, rows, K, legacy_group, nullptr, pitch);
+            else
+                tile::gemm_bf16_projections(d_x, rows, K, legacy_group, nullptr, pitch);
+            pass = ok(hipGetLastError());
+        }
+        pass = pass && ok(core::fma_rows::enqueue_bf16_rows(d_x, K, rows, projections, 4096U, nullptr)) &&
+               ok(hipDeviceSynchronize());
+    }
+    for (unsigned p = 0; p < count && pass; ++p) {
+        const auto live = std::size_t{rows} * widths[p];
+        const auto a = download(want[p], live + kGuard), b = download(got[p], live + kGuard);
+        pass = a.size() == live + kGuard && b.size() == a.size() &&
+               std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+        for (std::size_t i = live; pass && i < b.size(); ++i) {
+            std::uint32_t bits;
+            std::memcpy(&bits, &b[i], sizeof(bits));
+            pass = bits == 0xA5A5A5A5U;
+        }
+    }
+    (void)hipFree(d_x);
+    for (unsigned p = 0; p < count; ++p) {
+        (void)hipFree(weights[p]);
+        (void)hipFree(got[p]);
+        (void)hipFree(want[p]);
+    }
+    return pass;
+}
+
 }  // namespace
 
 int main() {
@@ -179,5 +250,17 @@ int main() {
         }
     }
     std::printf("dense-linear-tight-rows: %zu outputs bitwise equal (tall row chunks vs the 16-row loop)\n", tall_compared);
+    for (const unsigned rows : {1U, 2U, 3U, 4U, 8U, 9U, 16U, 17U, 31U, 32U, 33U, 63U, 64U, 65U}) {
+        const bool tight = rows <= strix::core::gemv_rows::max_rows;
+        const auto widths = tight ? std::vector<unsigned>{24U, 128U} : std::vector<unsigned>{65U, 129U};
+        if (!compare_few_rows(48U, rows, 56U, widths, false, false, random) ||
+            !compare_few_rows(2304U, rows, 2304U, {widths.back()}, false, false, random) ||
+            (!tight && (!compare_few_rows(48U, rows, 48U, widths, true, false, random) ||
+                       !compare_few_rows(64U, rows, 72U, widths, true, true, random)))) {
+            std::printf("bf16-few-rows: FAIL rows %u\n", rows);
+            return 1;
+        }
+    }
+    std::printf("bf16-few-rows: PASS byte equality and output canaries\n");
     return 0;
 }

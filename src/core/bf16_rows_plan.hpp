@@ -94,6 +94,12 @@ inline bool bf16_fma_rows_split(const float* input, unsigned width, unsigned row
            }) && image_routes_order_free(input, width, rows, projections, true);
 }
 
+inline bool bf16_wmma_few_rows(const float* input, unsigned width, unsigned rows,
+                               std::span<const Bf16RowProjection> projections) noexcept {
+    return !projections.empty() && device::decode_geometry::dense_wmma_few_rows(rows, gemv_rows::max_rows) &&
+           image_routes_order_free(input, width, rows, projections, true);
+}
+
 inline bool bf16_rows_input_aligned(const float* input) noexcept {
     return input && reinterpret_cast<std::uintptr_t>(input) % 16U == 0U;
 }

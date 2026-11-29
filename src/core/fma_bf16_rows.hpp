@@ -122,6 +122,10 @@ inline hipError_t enqueue_bf16_rows(const float* input, unsigned input_width, un
                     if (wmma_group.count == 0U) return hipSuccess;
                 }
             }
+            if (env_flag_default_on("STRIX_HIP_BF16_FEW_ROWS") &&
+                bf16_wmma_few_rows(input, input_width, rows, projections) && bf16_rows_gfx1151())
+                return f16_tile_gemm::gemm_bf16_few_rows_projections<round>(input, rows, input_width,
+                                                                         pitch / sizeof(std::uint16_t), wmma_group, stream);
             if (pitch == natural_row_bytes)
                 f16_tile_gemm::gemm_bf16_projections<round>(input, rows, input_width, wmma_group, stream);
             else

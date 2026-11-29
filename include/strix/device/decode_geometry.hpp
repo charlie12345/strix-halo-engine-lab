@@ -55,6 +55,13 @@ constexpr LaunchGeometry mapped_dense(unsigned blocks, unsigned rows) {
 
 constexpr LaunchGeometry dense_mma(unsigned tiles, unsigned row_tiles = 1) { return row_groups(tiles, row_tiles); }
 
+// Only change placement on an existing WMMA route. The rows below that route's
+// minimum keep the backend's incumbent decode arithmetic.
+inline constexpr unsigned dense_few_rows_tile = 64U;
+constexpr bool dense_wmma_few_rows(unsigned rows, unsigned short_rows) noexcept {
+    return rows > short_rows && rows <= dense_few_rows_tile;
+}
+
 #if defined(__CUDACC__) || defined(__HIPCC__)
 __host__ __device__
 #endif

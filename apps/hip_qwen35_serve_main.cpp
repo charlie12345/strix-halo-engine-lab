@@ -1,3 +1,4 @@
+#include "strix/env_flags.hpp"
 #include "strix/model_data/qwen3_8_27b.hpp"
 #include "strix/qwen35/hip_engine.hpp"
 #include "strix/qwen35/hip_spec_defaults.hpp"
@@ -27,6 +28,7 @@ struct Options {
     std::string model;
     sv::HttpServerConfig http;
     q::HipEngineOptions engine;
+    sv::PrefillGroupPolicy prompt_groups;
     std::uint32_t slots = 8;
     bool draft = true, mtp = true, mixed = true, trace = false;
 };
@@ -46,6 +48,11 @@ std::uint32_t number(std::string_view text, std::string_view option) {
 
 Options parse(int argc, char** argv) {
     Options o;
+    constexpr auto group_rows = sv::PrefillGroupPolicy::kDefaultMaxRows;
+    o.prompt_groups = sv::PrefillGroupPolicy::from_env([](const char* name) {
+        const char* value = strix::envcfg::text(name);
+        return std::string(value ? value : "");
+    }, sv::PrefillGroupPolicy::Mode::automatic, group_rows + 1U);
     for (int i = 1; i < argc; ++i) {
         const std::string_view flag = argv[i];
         const auto next = [&]() -> std::string_view {
@@ -64,6 +71,11 @@ Options parse(int argc, char** argv) {
         else if (flag == "--no-mtp") o.mtp = false;
         else if (flag == "--separate-prefill") o.mixed = false;
         else if (flag == "--linear-kv") o.engine.packed_paged_kv = false;
+        else if (flag == "--group-rows") {
+            o.prompt_groups.max_rows = number(next(), flag);
+            o.prompt_groups.mode = o.prompt_groups.max_rows == 0U
+                ? sv::PrefillGroupPolicy::Mode::off : sv::PrefillGroupPolicy::Mode::automatic;
+        }
         else if (flag == "--trace-steps") o.trace = true;
         else throw std::invalid_argument("unknown option " + std::string(flag));
     }
@@ -72,29 +84,36 @@ Options parse(int argc, char** argv) {
     // Paged slot K/V: 16-row prompt pieces (one packed forward). Linear slot K/V: a lone prompt piece takes the engine's
     // wide window (EXACT wide windows, HipEngineOptions::prefill_rows) on the slot's own K/V.
     if (o.engine.packed_paged_kv) o.engine.prefill_rows = q::HipEngine::max_rows();
+    if (o.slots > 1U && o.prompt_groups.groups()) {
+        const auto slot_rows = std::uint64_t{o.slots} * o.engine.max_positions;
+        o.engine.slot_group_rows = static_cast<std::uint32_t>(
+            std::min<std::uint64_t>({o.prompt_groups.max_rows, group_rows, slot_rows}));
+    }
     return o;
 }
 
-sv::CohortConfig schedule(std::uint32_t prompt_rows, const Options& o) {
+using Backend = sv::PackedSlotCohort<q::HipEngine, Drafts>;
+
+sv::CohortConfig schedule(Backend& backend, const q::HipEngine& engine, const Options& o) {
+    const auto solo = engine.slot_prompt_rows();
+    const auto grouped = engine.slot_group_rows();
+    const auto decode = q::HipEngine::max_rows();
+    // EXACT prefill may be cut at any row. Paged KV already uses the decode-sized solo slice.
+    const bool cuttable = solo > decode;
+    backend.set_prompt_passes({.rows = solo, .members = grouped != 0U ? 0U : 1U, .group_rows = grouped,
+                               .pieces = {cuttable ? 1U : 0U, 0U}});
     sv::CohortConfig config;
-    config.prompt_slice = prompt_rows;  // a lone prompt piece: the backend's widest prompt window
-    config.prompt_slice_decoding = q::HipEngine::max_rows();  // beside decoding lanes: one packed forward
+    config.prompt_slice = solo;
+    config.prompt_slice_decoding = cuttable ? decode : 0U;
+    config.prompt_group = o.prompt_groups;
+    config.burst_admission = grouped != 0U;
+    if (grouped == 0U) config.prompt_group.mode = sv::PrefillGroupPolicy::Mode::off;
     config.prompt_share = 0;
     config.forward_prompts = o.mixed;
     config.context_draft = o.draft;
     if (!o.draft) config.max_draft = 0;
     config.trace_steps = o.trace;
     return config;
-}
-
-using Backend = sv::PackedSlotCohort<q::HipEngine, Drafts>;
-
-// Linear slot K/V: a pass of ONE prompt alone takes the engine's wide window (shared prompt passes); a prompt beside
-// decoding lanes rides in the 16-row forward. Paged slot K/V: the incumbent geometry. Returns the widest prompt piece.
-std::uint32_t prompt_passes(Backend& backend, const q::HipEngine& engine) {
-    const std::uint32_t rows = engine.slot_prompt_rows();
-    if (rows > q::HipEngine::max_rows()) backend.set_prompt_passes({rows, 1, true});
-    return rows;
 }
 
 class DenseService final : public sv::SessionService {
@@ -104,7 +123,7 @@ public:
           backend_(*engine_, o.slots, q::HipEngine::max_rows(), o.engine.max_positions,
                    Drafts::Declared{q::HipEngine::mtp_max_rows(), strix::model_data::qwen3_8_27b::drafter::arms}),
           queue_(64),
-          session_(queue_, backend_, schedule(prompt_passes(backend_, *engine_), o), [vocab = engine_->vocab()](const sv::GenerationJob& job) {
+          session_(queue_, backend_, schedule(backend_, *engine_, o), [vocab = engine_->vocab()](const sv::GenerationJob& job) {
               if (job.copy_rows || job.window_rows)
                   throw std::invalid_argument("per-request copy_rows and window_rows are unavailable");
               if (job.prompt.empty() || std::ranges::any_of(job.prompt, [vocab](auto id) { return id >= vocab; }))
@@ -138,11 +157,13 @@ private:
         config.request_timings = true;
         config.stop_tokens = {tokenizer_->eos_token()};
         config.capabilities_extra = [cohort = std::move(config.capabilities_extra), mixed = o.mixed, draft = o.draft,
-                                     mtp = engine_->has_mtp(), paged = o.engine.packed_paged_kv](sv::Json& value) {
+                                     mtp = engine_->has_mtp(), paged = o.engine.packed_paged_kv,
+                                     group_rows = engine_->slot_group_rows()](sv::Json& value) {
             cohort(value);
             value.set("scheduler", "cohort");
             value.set("mixed_prefill", mixed);
             value.set("kv_layout", paged ? "paged" : "linear");
+            value.set("prefill_group_rows", sv::Json(static_cast<std::uint64_t>(group_rows)));
             value.set("drafter", !draft ? "off" : mtp ? "mtp+context" : "context");
         };
         return config;
@@ -161,7 +182,7 @@ int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--help") {
             std::cout << "strix-hip-qwen35-serve --model FILE [--slots N] [--context N] [--bind ADDRESS] [--port N]"
-                         " [--no-draft] [--no-mtp] [--separate-prefill] [--linear-kv] [--trace-steps]\n";
+                         " [--no-draft] [--no-mtp] [--separate-prefill] [--linear-kv] [--group-rows N] [--trace-steps]\n";
             return 0;
         }
         const auto options = parse(argc, argv);

@@ -602,7 +602,9 @@ struct HipEngine::Impl {
     std::vector<Slot> slots;
     session::SlotBook book;
     HipRowsOut slot_out;
-    unsigned score_rows = 0, score_first = 0;  // scored packed rows [score_first, score_rows) of the last forward
+    unsigned score_rows = 0, score_first = 0;
+    std::array<unsigned, kMaxRows> score_prompt_ends{};
+    unsigned score_prompt_count = 0;
     // MTP round on packed slots (mtp_slot_rows): the lone MTP cache pointers (restored before MtpData frees them), the
     // round's device ids, their pinned read and the staged hidden inputs of one pass.
     std::uint16_t *mtp_home_k = nullptr, *mtp_home_v = nullptr;
@@ -629,6 +631,9 @@ struct HipEngine::Impl {
         static const bool off = strix::envcfg::choice("STRIX_Q35_WIDE_ATTN", {"flash", "decode"}, 0) == 1;
         return n > kMaxRows && vt_stride && !off;
     }
+
+    unsigned slot_group_rows() const { return opt.slot_group_rows; }
+    unsigned scratch_rows() const { return std::max({kMaxRows, opt.prefill_rows, slot_group_rows()}); }
 
     // MTP layer (load_mtp): own tensors, own bf16 KV (max_positions), own scratch; the trunk's embedding / lm_head are shared.
     struct MtpData {
@@ -866,11 +871,14 @@ struct HipEngine::Impl {
             note(head);
             const unsigned requested = opt.prefill_rows;
             opt.prefill_rows = qwen35::resolve_prefill_rows(requested, opt.wide_exact, other == nullptr);
+            if (!opt.wide_exact || opt.decode_kv != DecodeKv::exact || other != nullptr ||
+                opt.slot_group_rows <= kMaxRows)
+                opt.slot_group_rows = 0;
             if (!opt.quiet && opt.prefill_rows != requested)
                 std::printf("prefill windows: %u -> %u rows (EXACT wide windows need IU4 dense projections; a format %u tensor is loaded)\n",
                             requested, opt.prefill_rows, other->fmt);
         }
-        const unsigned RS = std::max(kMaxRows, opt.prefill_rows);  // scratch rows (wide prefill windows)
+        const unsigned RS = scratch_rows();
         auto fm = [&](float** p, std::size_t n) { alloc0(p, n * RS * 4U); };
         fm(&x, H); fm(&xn, H); fm(&qkv, GC); fm(&z, GV); fm(&beta, GH); fm(&gate, GH); fm(&core, GV); fm(&proj, H);
         fm(&q_in, 2U * QW); fm(&kk, KW); fm(&vv, KW); fm(&qn, QW); fm(&ctx, QW); fm(&gu, I); alloc0(&logits, std::size_t(V) * kMaxRows * 4U);
@@ -1499,52 +1507,62 @@ struct HipEngine::Impl {
 
     void forward_slots(std::span<const session::SlotRows> groups, std::span<const std::uint32_t> tokens,
                        unsigned eager, std::span<std::uint32_t> top) {
-        if (groups.size() == 1U && eager == 1U && tokens.size() > kMaxRows) {  // a lone wide prompt window
-            if (tokens.size() > slot_prompt_rows() || top.size() != tokens.size() || groups[0].slot >= slots.size()
-                || !slots[groups[0].slot].storage)
-                throw std::invalid_argument("invalid Qwen slot prompt window");
-            const auto& plan = book.plan(groups, slot_prompt_rows());
-            if (book.planned_rows() != tokens.size()) throw std::invalid_argument("packed Qwen groups do not cover the tokens");
-            core::validate_token_ids(tokens.data(), book.planned_rows(), cfg.vocab);
-            clear_staged();
-            score_rows = 0;
-            prefill_slot(plan[0], tokens, top);
-            book.finish_eager(1);
-            score_first = book.planned_rows() - 1U;
-            score_rows = book.planned_rows();
-            return;
-        }
+        const bool wide = tokens.size() > kMaxRows && eager == groups.size();
+        const bool lone = wide && groups.size() == 1U;
+        const bool grouped = wide && groups.size() > 1U;
+        const auto limit = lone ? slot_prompt_rows() : grouped ? slot_group_rows() : kMaxRows;
         if (groups.empty() || groups.size() > slots.size() || eager > groups.size()
-            || tokens.empty() || tokens.size() > kMaxRows || top.size() != tokens.size())
+            || tokens.empty() || tokens.size() > limit || top.size() != tokens.size())
             throw std::invalid_argument("invalid packed Qwen forward");
         for (const auto& group : groups)
             if (group.slot >= slots.size() || !slots[group.slot].storage)
                 throw std::invalid_argument("invalid packed Qwen slot group");
-        // Slot range, one group per slot, <= 16 rows, capacity: checked by the book before any device work.
-        const auto packed = std::span<const SlotGroup>(book.plan(groups));
+        const auto packed = std::span<const SlotGroup>(book.plan(groups, limit));
         const unsigned rows = book.planned_rows();
         if (rows != tokens.size()) throw std::invalid_argument("packed Qwen groups do not cover the tokens");
         core::validate_token_ids(tokens.data(), rows, cfg.vocab);
         clear_staged();
         score_rows = 0;
-        bool backed = false;  // the staged groups hold a conv backup
-        try {
-            stage_slots(packed, eager);
-            backed = true;
-            slot_out = run_range(0, cfg.layers, tokens.data(), rows, LogitRows::all, false, packed, eager);
-            HK(hipMemcpyAsync(top.data(), slot_out.top, rows * sizeof(std::uint32_t), hipMemcpyDeviceToHost, stream));
-            HK(hipStreamSynchronize(stream));
-            pick.check("Qwen packed head");
-        } catch (...) {
-            // Host page-table and token uploads may still use caller-owned memory.
-            (void)hipStreamSynchronize(stream);
-            if (backed)
-                for (const auto& item : packed.subspan(eager)) restore_staged(item);
-            throw;
+        score_prompt_count = 0;
+        if (lone) {
+            prefill_slot(packed.front(), tokens, top);
+        } else {
+            // The grouped prompt pass stages every lane's state and publishes it only after scoring succeeds.
+            const unsigned in_place = grouped ? 0U : eager;
+            std::array<std::uint32_t, kMaxRows> group_top{};
+            bool backed = false;
+            try {
+                stage_slots(packed, in_place);
+                backed = true;
+                slot_out = run_range(0, cfg.layers, tokens.data(), rows, LogitRows::all, false, packed, eager);
+                HK(hipMemcpyAsync(grouped ? group_top.data() : top.data(), slot_out.top,
+                                  (grouped ? packed.size() : rows) * sizeof(std::uint32_t), hipMemcpyDeviceToHost, stream));
+                HK(hipStreamSynchronize(stream));
+                pick.check("Qwen packed head");
+            } catch (...) {
+                (void)hipStreamSynchronize(stream);
+                if (backed) {
+                    for (const auto& item : packed.subspan(in_place)) restore_staged(item);
+                } else if (grouped) {
+                    for (const auto& item : packed) trim_slot(slots[item.slot], item.pos0);
+                }
+                throw;
+            }
+            if (grouped) {
+                for (std::size_t i = 0; i < packed.size(); ++i) {
+                    const auto& item = packed[i];
+                    auto& slot = slots[item.slot];
+                    std::swap(slot.matrix, slot.spare);
+                    const auto row = item.row0 + item.rows - 1U;
+                    score_prompt_ends[i] = row;
+                    top[row] = group_top[i];
+                }
+            }
         }
         book.finish_eager(eager);
-        score_first = 0;
+        score_first = lone ? rows - 1U : 0U;
         score_rows = rows;
+        if (grouped) score_prompt_count = static_cast<unsigned>(packed.size());
     }
 
     void stage_slots(std::span<const SlotGroup> packed, unsigned eager) {
@@ -2025,8 +2043,11 @@ struct HipEngine::Impl {
         if (defer && (own_begin != 0U || own_end != cfg.layers || first != 0U || last != cfg.layers))
             throw std::invalid_argument("deferred windows (forward_rows / commit) need the whole model on this rank");
         if (want != LogitRows::none && last != cfg.layers) throw std::invalid_argument("logits need the range to end at the last layer");
-        if (n < 1U || n > (defer ? kMaxRows : std::max(kMaxRows, opt.prefill_rows)))
-            throw std::invalid_argument("rows must be 1..16 (decode windows) or 1..prefill_rows (forward_commit)");
+        const bool grouped = !packed.empty() && n > kMaxRows;
+        const unsigned limit = defer ? kMaxRows : packed.empty() ? std::max(kMaxRows, opt.prefill_rows)
+            : grouped && eager == packed.size() ? slot_group_rows() : kMaxRows;
+        if (n == 0U || n > limit)
+            throw std::invalid_argument("rows exceed the Qwen forward window");
         if (packed.empty()) {
             if (pending) { rollback(0U); pending = 0; }  // an uncommitted window is discarded
             core::require_capacity(committed, n, opt.max_positions);
@@ -2077,7 +2098,7 @@ struct HipEngine::Impl {
                     if (defer) g.matrix_out = gdn_buf.target_at(gi * sb / sizeof(float));
                     hip_gdn_decode_step_dims(g, stream);
                 } else {
-                    gdn_slots(y, gi, packed, eager);
+                    gdn_slots(y, gi, packed, grouped ? 0U : eager);
                 }
                 linear(y.out, core, proj, n, stream, wide, iu4);
             } else {
@@ -2151,7 +2172,8 @@ struct HipEngine::Impl {
             out.hidden_pre = x;
         }
         if (want != LogitRows::none) {
-            const unsigned first = want == LogitRows::last ? n - 1U : 0U, m = want == LogitRows::last ? 1U : n;
+            const unsigned score_start = want == LogitRows::last ? n - 1U : 0U;
+            const unsigned m = grouped ? static_cast<unsigned>(packed.size()) : want == LogitRows::last ? 1U : n;
             // All rows of a wide window (quality-gate dumps): the head in 16-row slices (the arithmetic of the
             // last-row path) into wide_logits; top = the last row's argmax.
             float* lg = logits;
@@ -2159,7 +2181,15 @@ struct HipEngine::Impl {
                 if (!wide_logits) alloc0(&wide_logits, std::size_t(V) * std::max(kMaxRows, opt.prefill_rows) * 4U);
                 lg = wide_logits;
             }
-            rmsnorm(x + std::size_t(first) * H, onorm, H, cfg.rms_eps, xn, m, stream);
+            if (grouped) {
+                for (std::size_t i = 0; i < packed.size(); ++i) {
+                    const auto& item = packed[i];
+                    const auto row = std::size_t(item.row0) + item.rows - 1U;
+                    rmsnorm(x + row * H, onorm, H, cfg.rms_eps, xn + i * H, 1U, stream);
+                }
+            } else {
+                rmsnorm(x + std::size_t(score_start) * H, onorm, H, cfg.rms_eps, xn, m, stream);
+            }
             for (unsigned r = 0; r < m; r += kMaxRows)
                 linear(head, xn + std::size_t(r) * H, lg + std::size_t(r) * V, std::min(kMaxRows, m - r), stream, wide, iu4);
             if (m > kMaxRows) STRIX_HIP_LAUNCH(Rdna3Layout, argmax::mapped_status_kernel<<<1, 1024, 0, stream>>>(lg + std::size_t(m - 1U) * V, V, d_arg, pick.dev));
@@ -2248,7 +2278,7 @@ struct HipEngine::Impl {
         const std::size_t kb = std::size_t(opt.max_positions) * KW * 2U;
         alloc0(&y.k_cache, kb);
         alloc0(&y.v_cache, kb);
-        const unsigned RS = std::max(kMaxRows, opt.prefill_rows);
+        const unsigned RS = scratch_rows();
         alloc0(&mtp.tA, std::size_t(kMaxRows) * H * 4U);
         alloc0(&mtp.tB, std::size_t(kMaxRows) * H * 4U);
         alloc0(&mtp.cat, std::size_t(kMaxRows) * 2U * H * 4U);
@@ -2490,12 +2520,20 @@ void HipEngine::commit_slots(std::span<const std::uint32_t> keep) { p_->commit_s
 void HipEngine::read_slot_logits(std::uint32_t row, std::span<float> logits) const {
     if (row < p_->score_first || row >= p_->score_rows || logits.size() != p_->V)
         throw std::invalid_argument("invalid packed Qwen score row");
+    std::size_t score = row - p_->score_first;
+    if (p_->score_prompt_count != 0U) {
+        const auto ends = std::span(p_->score_prompt_ends).first(p_->score_prompt_count);
+        const auto it = std::ranges::find(ends, row);
+        if (it == ends.end()) throw std::invalid_argument("invalid grouped Qwen prompt score row");
+        score = static_cast<std::size_t>(it - ends.begin());
+    }
     auto out = p_->slot_out;
-    out.logits += std::size_t(row - p_->score_first) * p_->V;
+    out.logits += score * p_->V;
     read_logits(out, 1, logits.data());
 }
 HipRowsOut HipEngine::slot_rows() const { return p_->slot_out; }
 std::uint32_t HipEngine::slot_prompt_rows() const { return p_->slot_prompt_rows(); }
+std::uint32_t HipEngine::slot_group_rows() const { return p_->slot_group_rows(); }
 void HipEngine::select_mtp_slot(std::uint32_t slot) { p_->select_mtp_slot(slot); }
 void HipEngine::mtp_slot_rows(const MtpSlotRow* rows, std::uint32_t n, bool post) { p_->mtp_slot_rows(rows, n, post); }
 std::uint32_t* HipEngine::mtp_round_feed() { return p_->mtp_round_feed(); }

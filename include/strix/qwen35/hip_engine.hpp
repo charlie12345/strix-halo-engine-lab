@@ -74,6 +74,8 @@ struct HipEngineOptions {
     bool packed_paged_kv = true;  // independent of the single-session cache
     DecodeKv decode_kv = DecodeKv::exact;
     std::optional<unsigned> kv_bf16_tail{};  // unset follows the recorded policy and its legacy environment override
+    // Fully committed multi-slot prefill rows. Zero disables the independent group window.
+    std::uint32_t slot_group_rows = 0;
 };
 
 // Window rows the engine uses for a requested forward_commit width. EXACT wide windows (wide_exact, rows > 16) were
@@ -191,6 +193,9 @@ public:
     // on linear slot K/V (the session's wide prefill kernels on the slot's state; only the last row is scored: its pick
     // and read_slot_logits(rows - 1)), max_rows() on paged slot K/V.
     [[nodiscard]] std::uint32_t slot_prompt_rows() const;
+    // A fully eager wide pass of multiple slots scores only the last packed row of each group.
+    // Zero when the model or precision does not admit the wide grouped route.
+    [[nodiscard]] std::uint32_t slot_group_rows() const;
     // MTP on packed slots (load_mtp before configure_slots; a slot's MTP cache exists after its first reset_slot): the
     // shared MtpChain of one lane runs on the cache select_mtp_slot names. MTP round (strix/spec/mtp_chain.hpp
     // MtpRoundEngine): rows of several slots in ONE MTP pass, row r at slot / pos with input id host_id or *dev_id

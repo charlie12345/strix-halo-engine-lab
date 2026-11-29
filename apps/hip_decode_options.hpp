@@ -2247,8 +2247,9 @@ inline strix::qwen::profile::Resolution resolve_request_product_profile(const Op
     const std::string execution = qwen_ladder_execution(o, prompt_tokens);
     auto inputs = o.product_profile_inputs;
     if (prompt_tokens != 0) inputs.max_prompt_tokens = prompt_tokens;
+    const std::string promotion_execution = qwen_promotion_execution(o, prompt_tokens);
     inputs.regime = strix::profile::Regime{strix::profile::Phase::prefill, prompt_tokens, 1, o.profile_device_class, execution};
-    inputs.regime.promotion_execution = qwen_promotion_execution(o, prompt_tokens);
+    inputs.regime.promotion_execution = promotion_execution;
     return strix::qwen::profile::resolve_requested(o.product_profile_requested, inputs);
 }
 

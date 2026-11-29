@@ -872,6 +872,26 @@ if(BUILD_TESTING)
     target_compile_features(strix-kv-storage-tests PRIVATE cxx_std_20)
     strix_target_warnings(strix-kv-storage-tests)
     add_test(NAME strix-kv-storage-tests COMMAND strix-kv-storage-tests)
+    # Shared row-weight images (strix/lowprec/row_weight.hpp): bytes, ties, staging, allocation sums, resolver fallback.
+    add_executable(strix-lowprec-row-weight-tests tests/lowprec_row_weight_tests.cpp)
+    target_link_libraries(strix-lowprec-row-weight-tests PRIVATE strix-weight)
+    target_include_directories(strix-lowprec-row-weight-tests PRIVATE include src)
+    target_compile_features(strix-lowprec-row-weight-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-lowprec-row-weight-tests)
+    add_test(NAME strix-lowprec-row-weight-tests COMMAND strix-lowprec-row-weight-tests)
+    # Resident KV page pool (strix/session/resident_kv_pages.hpp): byte budget, admission, pins, rollback, restore.
+    add_executable(strix-session-resident-kv-pages-tests tests/session_resident_kv_pages_tests.cpp)
+    target_link_libraries(strix-session-resident-kv-pages-tests PRIVATE strix_session Threads::Threads)
+    target_include_directories(strix-session-resident-kv-pages-tests PRIVATE include src)
+    target_compile_features(strix-session-resident-kv-pages-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-session-resident-kv-pages-tests)
+    # The fixture checks with assert(): keep them live in Release / RelWithDebInfo.
+    if(MSVC)
+        target_compile_options(strix-session-resident-kv-pages-tests PRIVATE /UNDEBUG)
+    else()
+        target_compile_options(strix-session-resident-kv-pages-tests PRIVATE -UNDEBUG)
+    endif()
+    add_test(NAME strix-session-resident-kv-pages-tests COMMAND strix-session-resident-kv-pages-tests)
     # Shared KV precision toggle (strix/session/kv_precision.hpp): --kv / serve-config kv, per-tier resolution, per-engine
     # refusals, receipts, the CUDA Qwen dense attn8 adapter.
     add_executable(strix-kv-precision-tests tests/kv_precision_tests.cpp)

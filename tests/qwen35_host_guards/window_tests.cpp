@@ -60,6 +60,14 @@ cudaError_t kv_shadow_e4m3(int, const std::uint16_t*, const std::uint16_t*, cons
     shadow_writes.push_back({sh.layer, from, count});
     return cudaSuccess;
 }
+struct KvShadowNvfp4 { int layer = -1; };  // decode_nvfp4 (--kv nvfp4): the same catch-up over the NVFP4 shadow
+cudaError_t kv_shadow_nvfp4(int, const std::uint16_t*, const std::uint16_t*, const KvShadowNvfp4& sh, std::uint32_t from,
+                            std::uint32_t count, cudaStream_t) {
+    check(!capturing, "shadow catch-up must run outside graph capture");
+    calls += 'Q';
+    shadow_writes.push_back({sh.layer, from, count});
+    return cudaSuccess;
+}
 template <class G>
 cudaError_t gdn_commit(const G&, const GdnCommitLayer*, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t*, cudaStream_t) {
     return cudaSuccess;
@@ -123,6 +131,12 @@ struct Impl {
     std::unordered_map<std::uint32_t, Graph> graphs;
     std::uint64_t last_nodes = 0;
     struct Pf { std::vector<cc::KvShadowE4m3> sh; } pf;
+    std::vector<cc::KvShadowNvfp4> q4;
+    void q4_init() {  // engine.cu allocates the NVFP4 shadow per attention layer on first use; tagged like pf.sh
+        if (!q4.empty()) return;
+        calls += 'A';
+        for (std::uint32_t l = 0; l < c.layers; ++l) q4.push_back({L[l].attn ? static_cast<int>(l) : -1});
+    }
     bool trunk_saw_stale = false;
     void pf_shadow_init() {  // engine.cu allocates one shadow per attention layer on first use; the mock tags each layer
         if (!pf.sh.empty()) return;
@@ -131,7 +145,7 @@ struct Impl {
     }
     void trunk(std::uint32_t, LogitRows) {  // the window's attention reads &pf.sh[l] and shadow positions < committed + row
         calls += 'T';
-        if (decode8_on() && (pf.sh.size() != c.layers || d8_end != committed)) trunk_saw_stale = true;
+        if (shadow_on() && ((q4_on() ? q4.size() : pf.sh.size()) != c.layers || d8_end != committed)) trunk_saw_stale = true;
     }
     void prefill_big(std::uint32_t n) { committed += n; }  // engine.cu prefill(): `committed += n;`, the decode shadow is not touched
 #include "window.inc"
@@ -222,6 +236,18 @@ static void run() {
         bool same = a.pos_word == b.pos_word;
         for (std::uint32_t i = 0; i < cc::kMaxRows; ++i) same = same && a.ids_words[i] == b.ids_words[i];
         check(same && a.graphs.size() == 1 && b.graphs.count(a.graphs.begin()->first) == 1, "fed and unfed window inputs identical");
+    }
+    {  // decode_nvfp4 (--kv nvfp4): the same prologue over the NVFP4 shadow; the e4m3 shadow stays unallocated
+        Impl e;
+        e.opt.max_positions = 512;
+        e.opt.decode_nvfp4 = true;
+        clear();
+        e.prefill_big(100);
+        e.forward_fed(ids, 1, host_slot, ids + 1, 3, q::LogitRows::all);
+        check(calls == "AQQFBTEL" && shadow_writes == attn_catch_up(0, 100) && !e.trunk_saw_stale, "nvfp4 fed verify catches up");
+        check(e.q4.size() == 4 && e.pf.sh.empty(), "nvfp4 shadow allocated, e4m3 shadow untouched");
+        e.commit_rows(4);
+        check(e.committed == 104 && e.d8_end == 104, "commit keeps the nvfp4 shadow current");
     }
     {  // decode_attn8 off (default): no shadow, no catch-up, no guard
         Impl e;

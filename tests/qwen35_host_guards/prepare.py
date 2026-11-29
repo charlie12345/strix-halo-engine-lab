@@ -132,7 +132,8 @@ struct TreePack { std::uint32_t leaf, pos[si::kRows], idx[si::kRows]; };
 ''' + "\n".join([body(eng, "struct StepUpload {") + ";", body(eng, "exec::StepBlock linear_inputs(")]))
 parts = [body(eng, "void reset() {"), body(eng, "void window_prologue("), body(eng, "RowsOut forward("),
          body(eng, "RowsOut forward_fed("), body(eng, "RowsOut run_rows("), body(eng, "void commit_rows("),
-         body(eng, "[[nodiscard]] bool decode8_on()"), body(eng, "void decode8_catch_up()")]
+         body(eng, "[[nodiscard]] bool decode8_on()"), body(eng, "[[nodiscard]] bool q4_on()"),
+         body(eng, "[[nodiscard]] bool shadow_on()"), body(eng, "void decode8_catch_up()")]
 code = "\n".join(parts)
 for view in ("Linear", "Tree", "FedRows"):
     launch = f"si::enqueue(&d_step->step, si::{view}"

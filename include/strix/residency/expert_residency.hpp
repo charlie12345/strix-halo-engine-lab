@@ -176,13 +176,16 @@ struct RefillLayer {
 // Refill in route order, within one token-wide copy budget. The adapter
 // supplies its device wait and copy operations and publishes the table after
 // apply() returns true. All routed hits are marked before choosing any victim.
+// A nonzero top_k gives token-major windows and prioritizes misses by their
+// distinct row count, with first occurrence as the tie-breaker.
 class ExpertRefill {
 public:
     void begin_token(std::uint32_t copy_budget) noexcept;
     [[nodiscard]] const RefillStats& stats() const noexcept { return stats_; }
     bool apply(RefillLayer layer, std::span<const std::uint32_t> ids,
                const std::function<void()>& wait,
-               const std::function<void(std::size_t, const std::uint8_t*)>& copy);
+               const std::function<void(std::size_t, const std::uint8_t*)>& copy,
+               std::uint32_t top_k = 0U);
 
 private:
     std::uint64_t token_ = 0;

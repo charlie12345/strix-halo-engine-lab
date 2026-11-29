@@ -453,19 +453,41 @@ void ExpertRefill::begin_token(std::uint32_t copy_budget) noexcept {
 
 bool ExpertRefill::apply(RefillLayer layer, std::span<const std::uint32_t> ids,
                          const std::function<void()>& wait,
-                         const std::function<void(std::size_t, const std::uint8_t*)>& copy) {
+                         const std::function<void(std::size_t, const std::uint8_t*)>& copy, std::uint32_t top_k) {
+    if (top_k != 0U && (ids.size() % top_k != 0U ||
+        std::ranges::any_of(ids, [&](auto expert) { return expert >= layer.slot_of.size(); })))
+        throw std::invalid_argument("expert refill: invalid routes");
+
+    struct Use {
+        std::size_t rows = 0U;
+        std::size_t last_row = 0U;
+    };
     std::vector<std::uint32_t> misses;
-    for (const auto expert : ids) {
+    std::vector<Use> uses;
+    if (top_k != 0U) uses.resize(layer.slot_of.size());
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        const auto expert = ids[i];
         const auto slot = layer.slot_of[expert];
         if (slot >= static_cast<std::int32_t>(layer.static_slots)) {
             ++stats_.dynamic_hits;
             layer.last_used[static_cast<std::size_t>(slot) - layer.static_slots] = token_;
         } else if (slot < 0) {
             ++stats_.remote;
-            misses.push_back(expert);
+            if (top_k == 0U) {
+                misses.push_back(expert);
+                continue;
+            }
+            const auto row = i / top_k;
+            auto& use = uses[expert];
+            if (use.rows == 0U) misses.push_back(expert);
+            else if (use.last_row == row) continue;
+            ++use.rows;
+            use.last_row = row;
         }
     }
     if (misses.empty() || layer.occupants.empty()) return false;
+    if (top_k != 0U)
+        std::stable_sort(misses.begin(), misses.end(), [&](auto a, auto b) { return uses[a].rows > uses[b].rows; });
 
     using Rank = std::pair<bool, std::uint64_t>; // empty before occupied; then oldest
     constexpr Rank empty{false, 0};

@@ -24,6 +24,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -96,6 +97,9 @@ public:
     // token used, and enqueues copies of its remote experts that are in the source. `layer_done` is recorded on the
     // layer stream after the layer's last use of the tables and weights (the combine); the copies wait for it.
     void after_layer(std::uint32_t layer, const std::uint32_t* host_ids, std::uint32_t top_k, cudaEvent_t layer_done);
+    // A whole window can rank reuse before consuming the copy budget.
+    void after_window(std::uint32_t layer, const std::uint32_t* host_ids, std::uint32_t rows,
+                      std::uint32_t top_k, cudaEvent_t layer_done);
     // The same for steps that run as graphs: the copies wait on the refill stream until the mapped word
     // done_flag_dev >= sequence (written by the layer's site after its combine), and the layer's refill generation is
     // published in refill_done (stream write) and required (host write): the next token's site waits for it.
@@ -119,8 +123,8 @@ private:
     std::uint32_t* required_dev_ = nullptr;
     std::uint32_t* refill_done_dev_ = nullptr;
     std::vector<std::uint32_t> gen_;
-    void refill(std::uint32_t layer, const std::uint32_t* host_ids, std::uint32_t top_k, cudaEvent_t layer_done, const std::uint32_t* done_flag_dev,
-                std::uint32_t sequence);
+    void refill(std::uint32_t layer, std::span<const std::uint32_t> ids, cudaEvent_t layer_done,
+                const std::uint32_t* done_flag_dev, std::uint32_t sequence, std::uint32_t top_k = 0U);
 };
 
 }  // namespace strix::ds41::cuda

@@ -2,6 +2,7 @@
 
 #include "strix/cuda/ds41_hot_residency.hpp"
 
+#include "strix/env_flags.hpp"
 #include "strix/gguf_reader.hpp"
 
 #include <cuda.h>
@@ -52,7 +53,7 @@ struct GgufExpertReader::Impl {
     }
 #else
     int fd = -1;
-    ~Impl() { if (fd >= 0) close(fd); }
+    ~Impl() { if (fd >= 0) ::close(fd); }
     bool open(const std::string& path) {
         fd = ::open(path.c_str(), O_RDONLY);
         return fd >= 0;
@@ -340,20 +341,30 @@ void HotResidency::before_layer(std::uint32_t l, cudaStream_t stream) {
 }
 
 void HotResidency::after_layer(std::uint32_t l, const std::uint32_t* ids, std::uint32_t K, cudaEvent_t layer_done) {
-    refill(l, ids, K, layer_done, nullptr, 0U);
+    refill(l, {ids, K}, layer_done, nullptr, 0U);
+}
+
+void HotResidency::after_window(std::uint32_t l, const std::uint32_t* ids, std::uint32_t rows, std::uint32_t K,
+                                cudaEvent_t layer_done) {
+    static const bool shared_rows = strix::envcfg::flag("STRIX_EXPERT_REFILL_SHARED_ROWS", false, strix::EnvFlagMatch::exact);
+    if (shared_rows && rows > 1U) {
+        refill(l, {ids, std::size_t{rows} * K}, layer_done, nullptr, 0U, K);
+        return;
+    }
+    for (std::uint32_t r = 0; r < rows; ++r) after_layer(l, ids + std::size_t{r} * K, K, layer_done);
 }
 
 void HotResidency::after_layer_mapped(std::uint32_t l, const std::uint32_t* ids, std::uint32_t K, const std::uint32_t* done_flag_dev,
                                       std::uint32_t sequence) {
-    refill(l, ids, K, nullptr, done_flag_dev, sequence);
+    refill(l, {ids, K}, nullptr, done_flag_dev, sequence);
 }
 
-void HotResidency::refill(std::uint32_t l, const std::uint32_t* ids, std::uint32_t K, cudaEvent_t layer_done, const std::uint32_t* done_flag_dev,
-                          std::uint32_t sequence) {
+void HotResidency::refill(std::uint32_t l, std::span<const std::uint32_t> ids, cudaEvent_t layer_done,
+                          const std::uint32_t* done_flag_dev, std::uint32_t sequence, std::uint32_t top_k) {
     auto& lay = *layers_.at(l);
     const std::uint64_t gb = shape_.gate_expert_bytes(), db = shape_.down_expert_bytes();
     const bool any = refill_policy_.apply(
-        {lay.statics, lay.rl.host_slot_of, lay.dyn_expert, lay.dyn_used, lay.source, 2U * gb + db}, {ids, K},
+        {lay.statics, lay.rl.host_slot_of, lay.dyn_expert, lay.dyn_used, lay.source, 2U * gb + db}, ids,
         [&] {
             // the table staging of the previous update must be consumed, and this token's layer done with the slots
             STRIX_CUDA_CHECK(cudaEventSynchronize(lay.refilled));
@@ -369,7 +380,7 @@ void HotResidency::refill(std::uint32_t l, const std::uint32_t* ids, std::uint32
             STRIX_CUDA_CHECK(cudaMemcpyAsync(lay.gate.get() + slot * gb, src, gb, cudaMemcpyHostToDevice, refill_));
             STRIX_CUDA_CHECK(cudaMemcpyAsync(lay.up.get() + slot * gb, src + gb, gb, cudaMemcpyHostToDevice, refill_));
             STRIX_CUDA_CHECK(cudaMemcpyAsync(lay.down.get() + slot * db, src + 2U * gb, db, cudaMemcpyHostToDevice, refill_));
-        });
+        }, top_k);
     if (!any) return;
     std::copy(lay.rl.host_slot_of.begin(), lay.rl.host_slot_of.end(), lay.staging);
     STRIX_CUDA_CHECK(cudaMemcpyAsync(lay.d_slot_of.get(), lay.staging, shape_.experts * 4U, cudaMemcpyHostToDevice, refill_));

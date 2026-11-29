@@ -87,6 +87,16 @@ std::uint32_t CohortBackend::max_window(std::uint32_t) const { return std::numer
 
 void CohortBackend::bind_lane(std::uint32_t, std::uint64_t, std::span<const std::uint32_t>) {}
 
+void CohortBackend::bind_sampler(std::uint32_t, const std::shared_ptr<TokenSampler>&) {}
+
+bool CohortBackend::bind_selection(std::uint32_t, std::uint64_t, const std::shared_ptr<MtpSelectionTransaction>&) {
+    return false;
+}
+
+CohortBackend::PassSelection CohortBackend::pass_selection(std::uint32_t) {
+    throw std::logic_error("cohort backend: pass_selection without bind_selection");
+}
+
 void CohortBackend::control(std::span<const std::uint32_t>) {}
 
 namespace {
@@ -199,8 +209,9 @@ struct CohortDecoder::Lane {
     // Cold context lookups (mixed_why): consecutive cycles whose lookup proposed nothing; at kColdLookups the lane
     // only observes (room 0: no index walk) except every kColdProbe-th step. STRIX_SERVE_COLD_LOOKUP=0 is the off switch.
     std::uint32_t empty_lookups = 0;
-    std::optional<TokenSampler> sampler;
+    std::shared_ptr<TokenSampler> sampler;  // a sampled request's sampler (shared with the backend: bind_sampler)
     bool sampled_drafts = false;  // a sampled lane that takes device drafts (CohortConfig::sampled_drafts)
+    bool pass_selects = false;    // the backend runs the lane's selection inside its forwards (bind_selection)
     // Lone-lane speculation (CohortConfig::lane_speculation): the lane's speculator, made at its first speculator step
     // and kept for the request (suspended while the lane takes the round), and the ids it emitted that the context
     // drafter has not seen yet (fed to it when the lane takes the round again), after the pending token spec_anchor.
@@ -583,7 +594,7 @@ void CohortDecoder::admit() {
         if (token_sampling_enabled(lane->request.sampling)) {
             // A stable request identity makes an explicit seed replayable across lane assignments (the request's
             // options carry it: the default identity, or the one the engine's own job sampler would have drawn).
-            lane->sampler.emplace(lane->request.sampling, lane->request.sampler_options);
+            lane->sampler = std::make_shared<TokenSampler>(lane->request.sampling, lane->request.sampler_options);
             lane->result.sampling = "sampling-v1";
             // coupled acceptance keeps the ids of the run without drafts; rejection acceptance keeps one row
             if (config_.sampled_drafts && lane->sampler->coupled() && backend_.reads_window_rows() &&
@@ -616,6 +627,9 @@ void CohortDecoder::admit() {
         // the engine's per-request words reach the backend (every rank under ReplicatedCohort) before any prompt row;
         // a request without traits makes no bind call, so plain requests make exactly the round-1 backend calls
         if (!l.request.traits.empty()) backend_.bind_lane(index, l.request.id, l.request.traits);
+        if (l.sampler) backend_.bind_sampler(index, l.sampler);
+        if (l.request.selection && !l.request.selection_reads_logits)
+            l.pass_selects = backend_.bind_selection(index, l.request.id, l.request.selection);
         l.result.weight_extent = l.request.prompt.size() + token_limit(l.request);
         l.result.weight_route = backend_.request_weight_route(index, l.result.weight_extent);
         // With a shared KV home every admitted lane opens there (it decides reuse); without one, the round-1 calls.
@@ -845,7 +859,9 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         }
         l.result.first_from_prefill = true;
         std::uint32_t id = 0;
-        if (auto& selection = l.request.selection) {
+        if (l.pass_selects) {
+            id = backend_.prefill_top(index);  // selected and committed by the backend's prompt (bind_selection)
+        } else if (auto& selection = l.request.selection) {
             try {
                 selection->reset();
                 std::unique_ptr<MtpSelectionReceipt> selection_receipt;
@@ -1598,7 +1614,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         // a lane has no score consumer only when it is greedy: no sampler (host or device sampling both read the
         // final scores) and no selection that reads logits
         const Lane& l = *run[k];
-        const bool reads_scores = l.request.selection ? l.request.selection_reads_logits : l.sampler.has_value();
+        const bool reads_scores = l.request.selection ? l.request.selection_reads_logits : l.sampler != nullptr;
         groups[k] = {demands[k].lane, rows, reads_scores, l.order + 1U, l.position,
                      static_cast<std::uint32_t>(tokens.size()), l.sampler ? CohortOutput::sampled
                          : reads_scores ? CohortOutput::scores : CohortOutput::greedy};
@@ -1610,7 +1626,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     }
     std::size_t base = 0;
     for (std::size_t k = 0; k < n; ++k) {
-        if (auto& selection = run[k]->request.selection) {
+        if (auto& selection = run[k]->request.selection; selection && !run[k]->pass_selects) {
             // one attempt per step; the hint lets the policy prepare the rows' masks while the device runs
             selection->reset();
             selection->expect(std::span<const std::uint32_t>(tokens.data() + base + 1U, groups[k].rows - 1U));
@@ -1683,7 +1699,19 @@ void CohortDecoder::step(std::uint64_t external_queued) {
                 base += rows;
                 continue;
             }
-            if (auto& selection = l.request.selection) {
+            if (l.pass_selects) {
+                // the backend's forward selected the window (bind_selection): its decided prefix, or its refusal
+                const auto pass = backend_.pass_selection(groups[k].lane);
+                if (pass.rows > rows) throw std::logic_error("cohort backend: a pass selection beyond its window");
+                if (pass.rows == 0U) {
+                    picked.refused = "selection: " + (pass.refusal.empty() ? std::string("the policy selected no token") : pass.refusal);
+                    chosen.clear();
+                } else {
+                    chosen.assign(top.begin() + static_cast<std::ptrdiff_t>(base),
+                                  top.begin() + static_cast<std::ptrdiff_t>(base + pass.rows));
+                }
+                keep[k] = std::max(can_abort ? 0U : 1U, static_cast<std::uint32_t>(chosen.size()));
+            } else if (auto& selection = l.request.selection) {
                 try {
                     if (l.request.selection_reads_logits) {
                         chosen = {selection->select(backend_.read_final_logits(groups[k].lane))};

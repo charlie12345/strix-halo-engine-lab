@@ -87,6 +87,13 @@ public:
     std::uint32_t sample_row(std::uint32_t lane, std::uint32_t row, TokenSampler& sampler,
                              std::uint64_t position) override {
         if (!device_) throw std::logic_error("sample_row on a host backend");
+        if (in_pass_) {
+            // the ids the verify forward decided on the bound sampler: handed out, never drawn or counted again
+            if (bound_.at(lane).get() != &sampler) throw std::logic_error("sample_row with another sampler than the bound one");
+            if (row >= decided_.at(lane).size()) throw std::logic_error("sample_row of a row the forward did not decide");
+            trace.push_back("W" + std::to_string(lane) + "/" + std::to_string(row));
+            return decided_[lane][row];
+        }
         trace.push_back("W" + std::to_string(lane) + "/" + std::to_string(row));
         return decide_on(lane, row_context(lane, row), sampler, position);
     }
@@ -127,7 +134,17 @@ public:
         trace.push_back(e);
         ++round_calls;
     }
+    // In-pass sampling (in_pass_): the backend samples inside its verify forward on the sampler bound at admission,
+    // as the HIP cohort backend does through the window verifier's device sampler.
+    void bind_sampler(std::uint32_t lane, const std::shared_ptr<TokenSampler>& sampler) override {
+        if (!in_pass_) return;
+        if (prefilled_.at(lane)) throw std::logic_error("bind_sampler after the request's prefill");
+        if (!sampler) throw std::logic_error("bind_sampler without a sampler");
+        bound_.at(lane) = sampler;
+        ++binds;
+    }
     void prefill(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first) override {
+        prefilled_.at(lane) = true;
         if (first) ctx_.at(lane).clear();
         ctx_[lane].insert(ctx_[lane].end(), tokens.begin(), tokens.end());
         final_[lane] = ctx_[lane];
@@ -150,7 +167,20 @@ public:
             }
             final_[g.lane] = window_[g.lane];
             e += std::to_string(g.lane) + "x" + std::to_string(g.rows) + ",";
+            if (in_pass_ && bound_[g.lane]) {
+                // all the group's rows in the forward, coupled stopping rule: row r + 1 only after the draft at r + 1
+                // equals the id decided at r (the decoder asks no further)
+                auto& d = decided_[g.lane];
+                d.clear();
+                const auto first = at - g.rows;
+                const auto base = ctx_[g.lane].size() + offset_[g.lane] + 1U;
+                for (std::uint32_t r = 0; r < g.rows; ++r) {
+                    if (r > 0U && tokens[first + r] != d.back()) break;
+                    d.push_back(decide_on(g.lane, row_context(g.lane, r), *bound_[g.lane], base + r));
+                }
+            }
         }
+        in_window_ = true;
         trace.push_back(e);
     }
     std::span<const float> read_final_logits(std::uint32_t lane) override {
@@ -162,9 +192,19 @@ public:
     std::uint32_t sample_final(std::uint32_t lane, TokenSampler& sampler, std::uint64_t position) override {
         if (!device_) throw std::logic_error("sample_final on a host backend");
         trace.push_back("F" + std::to_string(lane));
+        if (in_pass_) {
+            if (bound_.at(lane).get() != &sampler) throw std::logic_error("sample_final with another sampler than the bound one");
+            if (in_window_) {
+                if (decided_.at(lane).empty()) throw std::logic_error("sample_final of a window the forward did not sample");
+                return decided_[lane].front();
+            }
+            // the prompt's final row (drawn by the prompt forward); its position fixes the lane's offset
+            offset_.at(lane) = position - ctx_.at(lane).size();
+        }
         return decide(lane, sampler, position);
     }
     void commit(std::span<const std::uint32_t> accept) override {
+        in_window_ = false;
         std::string e = "C";
         for (std::size_t g = 0; g < accept.size(); ++g) {
             const auto lane = groups_.at(g).lane;
@@ -174,11 +214,16 @@ public:
         }
         trace.push_back(e);
     }
-    void release(std::uint32_t lane) override { trace.push_back("R" + std::to_string(lane)); }
+    void release(std::uint32_t lane) override {
+        trace.push_back("R" + std::to_string(lane));
+        bound_.at(lane).reset();
+        decided_.at(lane).clear();
+        prefilled_.at(lane) = false;
+    }
 
     std::vector<std::string> trace, samples;
-    unsigned unread_groups = 0, round_calls = 0;
-    bool round_ = false, drafts_ = false;
+    unsigned unread_groups = 0, round_calls = 0, binds = 0;
+    bool round_ = false, drafts_ = false, in_pass_ = false;
 
 private:
     static std::uint32_t argmax(const std::vector<float>& l) {
@@ -204,6 +249,11 @@ private:
         return id;
     }
     std::vector<CohortProposal> asked_;
+    std::vector<std::shared_ptr<TokenSampler>> bound_ = std::vector<std::shared_ptr<TokenSampler>>(4);
+    std::vector<std::vector<std::uint32_t>> decided_ = std::vector<std::vector<std::uint32_t>>(4);
+    std::vector<std::uint64_t> offset_ = std::vector<std::uint64_t>(4, 0U);
+    std::vector<bool> prefilled_ = std::vector<bool>(4, false);
+    bool in_window_ = false;
     bool device_, emits_first_;
     std::vector<std::vector<std::uint32_t>> ctx_, window_, final_;
     std::vector<CohortGroup> groups_;
@@ -366,6 +416,30 @@ void sampled_drafts(bool device, bool emits_first) {
     check(sum_of(rejected, &CohortResult::drafted) == 0U, n + ": rejection acceptance drafts nothing");
 }
 
+// In-pass sampling (CohortBackend::bind_sampler): a backend that samples every sampled lane's window inside its own
+// verify forward on the sampler the decoder bound at admission, and only hands the ids out through sample_final /
+// sample_row, serves the same ids and the same sampling receipts (one count per decision) as the per-row device
+// path, at C4 and at C1, with sampled drafts kept.
+void in_pass_sampling() {
+    const std::string n = "in-pass sampling";
+    Backend rows(true, true), pass(true, true);
+    rows.drafts_ = pass.drafts_ = true;
+    pass.in_pass_ = true;
+    const auto a = run(rows, drafted_requests(true));
+    const auto b = run(pass, drafted_requests(true));
+    same_ids(a, b, n);
+    same_results(a, b, n);
+    check(pass.binds == drafted_requests(true).size(), n + ": one bind per sampled request, before its prefill");
+    check(rows.binds == 0U, n + ": a backend that keeps the default draws per row");
+    check(sum_of(b, &CohortResult::accepted) > 0U, n + ": sampled drafts kept on the in-pass path");
+    for (const auto& r : drafted_requests(true)) {
+        Backend one(true, true);
+        one.drafts_ = true;
+        one.in_pass_ = true;
+        same_ids(run(one, {r}), run(rows, {r}), n + " C1");
+    }
+}
+
 // In-memory two-rank transport: whole messages, in order, per direction.
 struct Wire {
     std::mutex m;
@@ -467,6 +541,7 @@ int main() {
             replicated(true, emits_first, false, true);
             replicated(false, emits_first, false, true);
         }
+        in_pass_sampling();
     } catch (const std::exception& e) {
         std::cerr << "FAIL: exception " << e.what() << '\n';
         return 1;

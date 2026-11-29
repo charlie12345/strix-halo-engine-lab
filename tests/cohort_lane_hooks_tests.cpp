@@ -77,6 +77,7 @@ public:
             window_.push_back({g.lane, std::vector<std::uint32_t>(tokens.begin() + static_cast<std::ptrdiff_t>(base),
                                                                   tokens.begin() + static_cast<std::ptrdiff_t>(base + g.rows))});
             final_[g.lane] = top[base + g.rows - 1U];
+            if (const auto it = selections_.find(g.lane); it != selections_.end()) select_in_pass(*it->second, g, tokens, top, base);
             base += g.rows;
         }
         ++forwards;
@@ -88,9 +89,29 @@ public:
         ++logit_reads;
         return logits_;
     }
+    // In-pass selection (in_pass): the backend runs the lane's selection inside its verify, as the HIP cohort backend
+    // does through the window verifier: reset, expect the drafts, select row by row on the row's scores, a draft row
+    // only after the draft before it was selected; a refusal decides no row. Sealed and published after the commit.
+    bool bind_selection(std::uint32_t lane, std::uint64_t, const std::shared_ptr<strix::MtpSelectionTransaction>& s) override {
+        if (!in_pass) return false;
+        check(!decoded_.at(lane) && s != nullptr, "bind_selection at admission, with the selection");
+        selections_[lane] = s;
+        ++bound_selections;
+        return true;
+    }
+    PassSelection pass_selection(std::uint32_t lane) override { return passes_.at(lane); }
     void commit(std::span<const std::uint32_t> accept) override {
         check(accept.size() == window_.size(), "one keep count per group");
         for (std::size_t g = 0; g < window_.size(); ++g) {
+            if (const auto it = selections_.find(window_[g].first); it != selections_.end()) {
+                const auto& pass = passes_.at(window_[g].first);
+                check(accept[g] == std::max<std::uint32_t>(1U, pass.rows), "a pass-selected lane keeps its decided rows");
+                auto& c = ctx_.at(window_[g].first);
+                c.insert(c.end(), window_[g].second.begin(), window_[g].second.begin() + pass.rows);
+                decoded_.at(window_[g].first) = true;
+                if (auto receipt = it->second->seal()) receipt->publish();  // after the rows are committed
+                continue;
+            }
             check(accept[g] >= 1 && accept[g] <= window_[g].second.size(), "keep out of range");
             partial_commits += accept[g] < window_[g].second.size() ? 1U : 0U;
             auto& c = ctx_.at(window_[g].first);
@@ -102,6 +123,30 @@ public:
     void release(std::uint32_t lane) override {
         ctx_.at(lane).clear();
         decoded_.at(lane) = false;
+        selections_.erase(lane);
+        passes_.erase(lane);
+    }
+    void select_in_pass(strix::MtpSelectionTransaction& s, const CohortGroup& g, std::span<const std::uint32_t> tokens,
+                        std::span<std::uint32_t> top, std::size_t base) {
+        auto& pass = passes_[g.lane];
+        pass = {};
+        s.reset();
+        s.expect(tokens.subspan(base + 1U, g.rows - 1U));
+        std::vector<std::uint32_t> c = ctx_.at(g.lane);
+        std::vector<float> scores(kVocab);
+        try {
+            for (std::uint32_t i = 0; i < g.rows; ++i) {
+                if (i > 0U && tokens[base + i] != top[base + i - 1U]) break;  // the draft before was corrected
+                c.push_back(tokens[base + i]);
+                std::fill(scores.begin(), scores.end(), 0.0F);
+                scores.at(next_id(c)) = 1.0F;
+                top[base + i] = s.select(scores);
+                ++pass.rows;
+            }
+        } catch (const strix::MtpSelectionError& e) {
+            pass.refusal = e.what();
+            if (pass.rows == 0U) s.discard();
+        }
     }
 
     // Device drafts: the true continuation of the lane's committed context, with row `wrong` corrupted.
@@ -167,7 +212,10 @@ public:
         }
     }
 
-    bool drafts_on = false, track_weight_routes = false;
+    bool drafts_on = false, track_weight_routes = false, in_pass = false;
+    unsigned bound_selections = 0;
+    std::map<std::uint32_t, std::shared_ptr<strix::MtpSelectionTransaction>> selections_;
+    std::map<std::uint32_t, PassSelection> passes_;
     std::size_t restores = 0;
     std::vector<std::uint64_t> request_extents;
     std::uint32_t batch_rows = 0;
@@ -353,7 +401,10 @@ public:
         const auto best = static_cast<std::uint32_t>(std::max_element(row.begin(), row.end()) - row.begin());
         return decide(best);
     }
-    std::optional<std::uint32_t> select_known(std::uint32_t token, std::uint32_t) override { return decide(token); }
+    std::optional<std::uint32_t> select_known(std::uint32_t token, std::uint32_t) override {
+        ++known_calls;
+        return decide(token);
+    }
     std::unique_ptr<strix::MtpSelectionReceipt> seal() override {
         struct Receipt final : strix::MtpSelectionReceipt {
             ForceAt* owner;
@@ -365,6 +416,7 @@ public:
         return std::make_unique<Receipt>(this, branch_, branch_ - committed_);
     }
     std::size_t committed_ = 0;
+    unsigned known_calls = 0;
 
 private:
     std::uint32_t decide(std::uint32_t greedy) { return branch_++ == at_ ? token_ : greedy; }
@@ -417,6 +469,10 @@ void test_selection(bool reads_logits) {
     check(!refused[60].error.empty() && refused[60].ids.empty(), name + ": sampled selection refused");
 }
 
+// The same policies run by the backend inside its forwards (CohortBackend::bind_selection): equal ids, every emitted
+// row published, the decoder never selects itself; a refusal ends only its own request with the policy's text.
+void test_selection_in_pass();
+
 class Refuses final : public strix::MtpSelectionTransaction {
 public:
     void reset() override {}
@@ -426,6 +482,52 @@ public:
     std::unique_ptr<strix::MtpSelectionReceipt> seal() override { return nullptr; }
     int discards = 0;
 };
+
+void test_selection_in_pass() {
+    const std::string name = "selection (in pass)";
+    HookBackend be(3, 32);
+    be.drafts_on = true;
+    be.wrong = 9;
+    be.in_pass = true;
+    CohortDecoder dec(be, CohortConfig{});
+    std::vector<CohortRequest> reqs;
+    std::vector<std::map<std::size_t, std::uint32_t>> forced;
+    for (std::uint32_t i = 0; i < 3; ++i) {
+        auto r = request(80 + i, 6 + i, 16, i + 5U);
+        if (i != 1) {
+            const std::size_t at = 3 + i;
+            const std::uint32_t token = (solo(r)[at] + 1U) % kVocab;
+            r.selection = std::make_shared<ForceAt>(at, token);
+            forced.push_back({{at, token}});
+        } else {
+            forced.push_back({});
+        }
+        reqs.push_back(r);
+    }
+    for (const auto& r : reqs) dec.submit(r);
+    auto res = run_all(dec);
+    check(be.bound_selections == 2U, name + ": one bind per selection request");
+    for (std::size_t i = 0; i < reqs.size(); ++i) {
+        const auto& r = res[reqs[i].id];
+        check(r.error.empty(), name + ": no error for " + std::to_string(reqs[i].id));
+        check(r.ids == solo(reqs[i], forced[i]), name + ": ids == solo under the policy for " + std::to_string(reqs[i].id));
+        if (reqs[i].selection) {
+            const auto* f = static_cast<const ForceAt*>(reqs[i].selection.get());
+            check(f->committed_ >= r.ids.size(), name + ": receipts published every emitted row");
+            check(f->known_calls == 0U, name + ": the decoder did not select");
+        }
+    }
+    std::uint64_t kept = 0;
+    for (const auto& [id, r] : res) kept += r.accepted;
+    check(kept > 0U, name + ": drafted rows kept under the in-pass policy");
+    CohortRequest plain = request(90, 6, 10, 2), bad = request(91, 6, 10, 4);
+    bad.selection = std::make_shared<Refuses>();
+    dec.submit(plain);
+    dec.submit(bad);
+    auto refused = run_all(dec);
+    check(refused[90].error.empty() && refused[90].ids == solo(plain), name + ": refusal leaves the other lane");
+    check(refused[91].error.find("needs a full mask") != std::string::npos, name + ": the refusal's text ends the request");
+}
 
 void test_selection_refusal() {
     HookBackend be(2, 16);
@@ -454,6 +556,7 @@ int main() {
     test_selection(false);
     test_selection(true);
     test_selection_refusal();
+    test_selection_in_pass();
     if (failures != 0) {
         std::cerr << failures << " failure(s)\n";
         return 1;

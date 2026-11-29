@@ -686,6 +686,11 @@ std::span<const std::uint32_t> HipMtpWindowVerifier::selected(const CohortPass& 
     require(pass.pending && request<pass.selected.size(),"MTP cohort selection outside a pending pass");
     return pass.selected[request];
 }
+std::optional<std::string> HipMtpWindowVerifier::selection_failure(const CohortPass& pass,std::size_t request) {
+    require(pass.pending && request<pass.provisional.size(),"MTP cohort selection outside a pending pass");
+    const auto* prefix=pass.provisional[request]?pass.provisional[request]->selection_prefix():nullptr;
+    return prefix?prefix->selection_failure:std::nullopt;
+}
 std::shared_ptr<HipMtpWindowVerifier::CohortPass> HipMtpWindowVerifier::forward_cohort(
     std::span<const HipMtpCohortVerifyRequest> requests,std::span<HipKnownPrefixWindow* const> primaries,
     std::span<const std::size_t> chunks) {

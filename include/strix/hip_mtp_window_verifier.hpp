@@ -159,6 +159,8 @@ public:
     [[nodiscard]] static std::shared_ptr<CohortPass> forward_cohort(std::span<const HipMtpCohortVerifyRequest> requests,
         std::span<HipKnownPrefixWindow* const> primaries,std::span<const std::size_t> chunks);
     [[nodiscard]] static std::span<const std::uint32_t> selected(const CohortPass& pass,std::size_t request);
+    // A selection transaction's refusal in request a of a pending pass (its selected rows stop before the refused row).
+    [[nodiscard]] static std::optional<std::string> selection_failure(const CohortPass& pass,std::size_t request);
     [[nodiscard]] static std::vector<HipMtpVerifiedTargetRows> commit_cohort(std::shared_ptr<CohortPass> pass,
         std::span<const std::uint32_t> keep);
     // A new session over the same owners after the target state was reset: pending deferred rows

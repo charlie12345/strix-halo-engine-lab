@@ -290,6 +290,31 @@ public:
     // length, pool reservation, ...); it is the only per-request data a follower rank receives, so a backend whose
     // prefill depends on the request reads it from here. Default: no-op.
     virtual void bind_lane(std::uint32_t lane, std::uint64_t request_id, std::span<const std::uint32_t> traits);
+    // The lane's sampler (sampled requests only). At admission, after bind_lane and before restore / prefill, the
+    // decoder hands the backend the TokenSampler it owns for the request; the object lives until release(lane). A
+    // backend that samples inside its own forwards (the engine's device sampler on the prompt's final row and on each
+    // verify window, as its single-request route does) draws and counts on THIS object, then answers sample_final /
+    // sample_row with the ids it decided and does not count them again: the decision is recorded exactly once and the
+    // sampler's stats and receipt stay the decoder's. Default: no-op (sampling stays sample_final / read logits).
+    virtual void bind_sampler(std::uint32_t lane, const std::shared_ptr<TokenSampler>& sampler);
+    // The lane's output selection (requests with a selection that does not read logits). At admission, after
+    // bind_sampler and before restore / prefill. Returning true: the backend selects inside its own forwards, as its
+    // single-request route does (the prompt's final row through the engine's row selector, each verify window through
+    // `selection`: reset, expect the window's drafts, select row by row on the device's logits, seal at commit and
+    // publish once the rows are committed). The decoder then neither resets, selects nor seals that selection: the
+    // first id is prefill_top, a window's kept rows are the first pass_selection(lane).rows ids of the group's top, and
+    // a window that decided no row ends the request with pass_selection(lane).refusal. Default false: the decoder
+    // selects (select_greedy_window over the rows' greedy ids).
+    virtual bool bind_selection(std::uint32_t lane, std::uint64_t request_id,
+                                const std::shared_ptr<MtpSelectionTransaction>& selection);
+    // Between verify and commit, for a lane whose selection the backend runs (bind_selection true): the rows its
+    // selection decided (a prefix of the group; rows after a corrected draft are not decided) and, when it stopped on
+    // a policy refusal, the refusal's text.
+    struct PassSelection {
+        std::uint32_t rows = 0;
+        std::string refusal;
+    };
+    [[nodiscard]] virtual PassSelection pass_selection(std::uint32_t lane);
     // An engine control message (sessions, drafter taps, imports): an engine-defined word list the engine's own owner
     // passes through CohortDecoder::control. Under ReplicatedCohort every rank receives the same message at the same
     // point between backend calls. Default: no-op.

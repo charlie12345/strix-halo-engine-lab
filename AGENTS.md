@@ -266,6 +266,16 @@ Keep deployment endpoints, machine/account identifiers, private paths, prompts, 
 benchmark/review material out of public changes. Use relative asset placeholders in commands and public
 implementation or qualification contracts for links.
 
+## KV precision defaults
+
+Resolve precision through the shared KV policy. EXACT keeps native reference storage.
+Qwen3.8-27B HIP decode and speculative CLI FAST defaults to Int8G16 with BF16 sink and
+recent tiles. The READY HIP Int4G16 row is TURBO, with `--kv int8` and `--kv bf16`
+as runtime overrides. Keep CUDA four-bit KV explicit pending its own device checks and
+gate. Verify the format and source in effective configuration and keep separate cache
+identities for each numerical policy.
+[KV precision and route qualification](docs/architecture/07-state-kv-and-recurrence.md#shared-kv-and-tier-policy).
+
 ## Bit-changing Qwen prefill options
 
 The single registry and active-set identity live in

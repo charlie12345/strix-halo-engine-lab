@@ -43,10 +43,14 @@ orchestrator APIs and current integration limits, including pending INT4 runtime
 
 `strix-serve --model NAME --profile fast` starts the configured server. Use
 `strix run --model NAME --profile fast` for CLI generation. Replace `fast` with
-`exact` or `turbo` to select another column in the model TOML. The default
-is `fast`. FAST admits the native resolver's qualified levers for the active regime.
-TURBO inherits that set. The optional E4M3 KV shadow is selected by TURBO on
-CUDA Qwen3.8-27B. DeepSeek keeps its model-defined KV format in every tier.
+`exact` or `turbo` to select another column in the model TOML. When omitted,
+the model's recorded preset selects the tier. FAST admits qualified levers for
+the active regime.
+TURBO inherits that set. Qwen3.8-27B HIP decode CLIs select Int8G16 KV in FAST.
+The incoming HIP TURBO option selects Int4G16 and can be overridden with `--kv int8`
+or `--kv bf16`. Dense Qwen CUDA selects E4M3 KV in admitted TURBO regimes and has
+separate READY four-bit options. DeepSeek keeps its model-defined KV in every tier.
+[KV defaults and qualification](docs/architecture/07-state-kv-and-recurrence.md#shared-kv-and-tier-policy).
 
 For the short commands, put the local asset and launch arguments in
 `launch/NAME.toml` in your working directory. Use one file per model on each node.

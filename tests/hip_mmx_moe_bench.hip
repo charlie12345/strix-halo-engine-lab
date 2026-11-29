@@ -1623,7 +1623,7 @@ struct Bench {
         }
         f.ex_d = dalloc<opt::ExpertSlices>(opt::kExperts);
         hip_ok(hipMemcpy(f.ex_d, f.q.ex.data(), opt::kExperts * sizeof(opt::ExpertSlices), hipMemcpyHostToDevice), "experts");
-        for (unsigned c = 0; c < S; ++c) {
+        for (unsigned c = 0; c < f.S; ++c) {
             const unsigned n = f.rows(c);
             std::vector<std::uint32_t> routes(std::size_t{n} * 8);
             for (unsigned t = 0; t < n; ++t)
@@ -1717,8 +1717,7 @@ struct Bench {
             std::string label;
             for (const unsigned n : sizes) label += (label.empty() ? "" : ",") + std::to_string(n);
             check(same, "prefill group ragged " + label + " differs at " + std::to_string(at));
-            std::printf("prefill group test ragged=%s: %s
-", label.c_str(), same ? "bitwise" : "DIFF");
+            std::printf("prefill group test ragged=%s: %s\n", label.c_str(), same ? "bitwise" : "DIFF");
             std::fflush(stdout);
             free_group(f);
         }

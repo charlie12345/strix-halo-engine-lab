@@ -216,9 +216,9 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
         if (!request.print) profile::loop::admit(loop);
         if (request.print && request.asset.empty() && selection.arguments.empty()) {
             if (request.native_profile) throw std::invalid_argument("--native-profile inspection requires an engine asset");
-            auto config = profile::resolve_model_preset(selection.description, request.tier, backend, request.placement).config;
-            if (loop.reported()) config.set("loop", loop.json());
-            out << config.dump() << '\n';
+            auto effective = profile::resolve_model_preset(selection.description, request.tier, backend, request.placement).config;
+            if (loop.reported()) effective.set("loop", loop.json());
+            out << effective.dump() << '\n';
             return 0;
         }
         // --all-on / STRIX_ALL_ON=1: the resolver shared with the strix launcher; one line per lever, then the exports.

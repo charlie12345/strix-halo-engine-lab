@@ -8,6 +8,7 @@ Every limit is opt-in through the environment, so a kit states exactly what its 
     KIT_MAX_TCTL_C, KIT_MAX_GPU_C, KIT_MAX_NVME_C   temperatures (CPU Tctl, GPU hwmon, NVMe composite)
     KIT_MIN_MEM_GIB                                 MemAvailable floor
     KIT_MAX_SHM_USED_GIB, KIT_MAX_OWN_SHM_GIB       shared memory in use (all users / this user)
+    KIT_MAX_TMPFS_USED_GIB                          combined tmpfs occupancy behind /tmp and /dev/shm
     KIT_BUILD_LOCK                                  a held build lock refuses the run
     KIT_BUILD_EXCLUSIVE=1                           any running compiler process refuses the run
     KIT_GPU_EXCLUSIVE=1                             any other readable process holding /dev/kfd refuses the run
@@ -108,6 +109,30 @@ def own_bytes(path, uid):
     return total
 
 
+def scratch_tmpfs_used(mountinfo, filesystems):
+    """Bytes used by the tmpfs mounts behind the scratch paths, each tmpfs counted once (same device)."""
+    if mountinfo is None:
+        return None
+    mounts = []
+    for line in mountinfo.splitlines():
+        mount, sep, filesystem = line.partition(" - ")
+        fields = mount.split()
+        if sep and len(fields) >= 5 and filesystem.split():
+            mounts.append((fields[4].rstrip("/"), fields[2], filesystem.split()[0]))
+    used = {}
+    for name in SCRATCH:
+        path = "/" + name
+        matches = [m for m in mounts if path == m[0] or path.startswith(m[0] + "/")]
+        if not matches:
+            return None
+        _, device, kind = max(matches, key=lambda m: len(m[0]))
+        if kind == "tmpfs":
+            if name not in filesystems:
+                return None
+            used[device] = filesystems[name]["used_bytes"]
+    return sum(used.values())
+
+
 def numeric_locale(env):
     for key in ("LC_ALL", "LC_NUMERIC", "LANG"):
         if env.get(key):
@@ -188,6 +213,7 @@ def collect(root, env=None, self_pid=None, uid=None, now=None):
             "gpu_temp_c": max(hwmon_temps(root, "amdgpu"), default=None),
             "nvme_temp_c": max(hwmon_temps(root, "nvme", "Composite"), default=None),
             "mem_available_bytes": available, "filesystems": filesystems,
+            "tmpfs_used_bytes": scratch_tmpfs_used(read(root / "proc/self/mountinfo"), filesystems),
             "own_shm_bytes": own_bytes(root / "dev/shm", uid) if uid >= 0 else None,
             "gpu_sclk_hz": gpu_clocks, "iommu_perfopt": perfopt, "usb4_links": links,
             "usb4_clx_policy": read(params / "thunderbolt/parameters/clx"), "usb4_layout": layout,
@@ -245,6 +271,7 @@ def assess(data, env):
         max_nvme = limit(env, "KIT_MAX_NVME_C")
         min_memory = limit(env, "KIT_MIN_MEM_GIB")
         max_shm = limit(env, "KIT_MAX_SHM_USED_GIB")
+        max_tmpfs = limit(env, "KIT_MAX_TMPFS_USED_GIB")
         max_own_shm = limit(env, "KIT_MAX_OWN_SHM_GIB")
         min_gap = limit(env, "KIT_MIN_GAP_S")
         build_exclusive = enabled(env, "KIT_BUILD_EXCLUSIVE")
@@ -264,6 +291,9 @@ def assess(data, env):
     shm = data["filesystems"].get("dev/shm", {}).get("used_bytes")
     if max_shm is not None and (shm is None or shm > max_shm * 2**30):
         failures.append(f"Shared memory usage {shm} bytes exceeds {max_shm} GiB or is unavailable")
+    tmpfs = data.get("tmpfs_used_bytes")
+    if max_tmpfs is not None and (tmpfs is None or tmpfs >= max_tmpfs * 2**30):
+        failures.append(f"Combined /tmp and /dev/shm tmpfs usage {tmpfs} bytes is not below {max_tmpfs} GiB or is unavailable")
     own_shm = data.get("own_shm_bytes")
     if max_own_shm is not None and (own_shm is None or own_shm > max_own_shm * 2**30):
         failures.append(f"Own shared memory {own_shm} bytes exceeds {max_own_shm} GiB or is unavailable "

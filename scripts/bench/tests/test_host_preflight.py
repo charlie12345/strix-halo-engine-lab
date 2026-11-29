@@ -71,6 +71,18 @@ class Collect(unittest.TestCase):
         self.assertIn("no readable stream", host_preflight.assess(base_data(), env)[0])
         self.assertIn("must map", host_preflight.assess(data, {"KIT_REQUIRE_USB4_LAYOUT": "[]"})[0])
 
+    def test_tmpfs_occupancy_counts_each_tmpfs_once(self):
+        mounts = "1 0 0:1 / / rw - ext4 root rw\n2 1 0:2 / /dev/shm rw - tmpfs tmpfs rw\n"
+        usage = {"tmp": {"used_bytes": 1024}, "dev/shm": {"used_bytes": 1024}}
+        self.assertEqual(host_preflight.scratch_tmpfs_used(mounts, usage), 1024)
+        self.assertEqual(host_preflight.scratch_tmpfs_used(
+            mounts + "3 1 0:2 /sub /tmp rw - tmpfs tmpfs rw\n", usage), 1024)
+        self.assertEqual(host_preflight.scratch_tmpfs_used(
+            mounts + "3 1 0:3 / /tmp rw - tmpfs tmpfs rw\n", usage), 2048)
+        self.assertEqual(len(host_preflight.assess(base_data(tmpfs_used_bytes=2**30),
+                                                   {"KIT_MAX_TMPFS_USED_GIB": "1"})), 1)
+        self.assertEqual(host_preflight.assess(base_data(tmpfs_used_bytes=2**29), {"KIT_MAX_TMPFS_USED_GIB": "1"}), [])
+
     def test_compilers_and_kfd_holders_exclude_this_process(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

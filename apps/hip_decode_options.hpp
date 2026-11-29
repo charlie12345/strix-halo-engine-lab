@@ -1479,12 +1479,7 @@ inline void apply_default_known_prefill_tail_rows(Options& options, const char* 
             options.known_prefix_wide_only_tail_rows.push_back(wide);
         }
 }
-inline void apply_mtp_copy_wide_default(Options& o,
-    bool serve_switch = strix::envcfg::flag("STRIX_MTP_SERVE_WIDE", true));
-
 inline void apply_default_known_prefill_tails(Options& options, const char* schedule = nullptr) {
-    if (!options.http_serve && options.mtp_native_bundle && mtp_tiled_prompt(options))
-        apply_mtp_copy_wide_default(options);
     apply_default_known_prefill_tail_rows(options, schedule);
     settle_mtp_copy_wide_default(options);
 }
@@ -1496,6 +1491,15 @@ inline void apply_default_known_prefill_tails(Options& options, const char* sche
 [[nodiscard]] inline bool known_prefix_tail_tiles_prompts(const Options& options, std::uint32_t rows, bool split_prefill_profile) {
     const auto& w = options.known_prefix_wide_only_tail_rows;
     return !split_prefill_profile || std::find(w.begin(), w.end(), rows) == w.end();
+}
+
+inline void settle_known_prefill_prompt_ladder(Options& options) {
+    // A configured ladder may include pruned owners that are needed to prove the row classes.
+    if (!options.known_prefix_ladder_tail_rows.empty()) return;
+    const bool split = numerical_profile_pair(options).split();
+    for (const auto rows : options.known_prefix_tail_rows)
+        if (known_prefix_tail_tiles_prompts(options, rows, split))
+            options.known_prefix_ladder_tail_rows.push_back(rows);
 }
 
 inline void validate_known_prefill_options(const Options& options) {
@@ -1741,34 +1745,26 @@ inline void validate_resolved_gdn_islands(const Options& options) {
 // owner 166.7 ms, 16-row 142 ms (one sample). The wide cycle is all-or-nothing (apps/hip_mtp_wide_copy.hpp: a rejected
 // row discards the pass); about 9 of 15 long copy-edit proposals were accepted to the last row (0.60). With these the rule
 // admits 32 (break-even 0.53) and refuses 16 (0.91). Re-measure after a verify-owner change or a keep_stride change.
-// Largest CLI prompt for which the wide copy default applies (one T4096 prefill tile; see apply_mtp_copy_wide_default).
-inline constexpr std::size_t kMtpCopyWideCliPromptMax = 4096U;
 [[nodiscard]] inline strix::spec::WideWindowTable hip_qwen_wide_copy_table() {
     strix::spec::WideWindowTable t;
     t.narrow_rows=8U;t.narrow_ms=78.2;t.wide={{32U,166.7},{16U,142.0}};t.keep_stride=0U;t.full_accept=0.60;
     return t;
 }
-// The wide copy default for serving and native bundle generation. An --http-serve MTP command that names neither --mtp-ngram-draft nor
+// The wide copy default for serving. An --http-serve MTP command that names neither --mtp-ngram-draft nor
 // --mtp-copy-wide-rows, where n-gram drafting is admissible on the tiled prompt and no fixed-MTP session route is asked
 // for, takes the auto sizes of the shared rule with the observing copy drafter of =wide. The n-gram extension keeps
 // its own policy (ngram_draft stays false; the batch route resolves the context drafter separately). Per cycle, a wide forward runs only on a unanimous 16-token copy anchor of a lone greedy
 // request; other cycles and requests run the ordinary windows with the same tokens. The resolved prompt route can
 // still withdraw it (settle_mtp_copy_wide_default). Off: --mtp-copy-wide-rows 0, an explicit --mtp-ngram-draft mode, or
-// STRIX_MTP_SERVE_WIDE=0.
-inline void apply_mtp_copy_wide_default(Options& o, bool serve_switch) {
+// STRIX_MTP_SERVE_WIDE=0. CLI wide copy is explicit because its verifier owners prevent rolling PLE.
+inline void apply_mtp_copy_wide_default(Options& o,
+    bool serve_switch = strix::envcfg::flag("STRIX_MTP_SERVE_WIDE", true)) {
     auto& m=o.mtp;
     const bool tiled=mtp_tiled_prompt(o) || http_prefill_pending(o) || (o.mtp_native_bundle && !o.known_prefix_window);
-    if ((!o.http_serve && !o.mtp_native_bundle) || !serve_switch || !m.enabled ||
+    if (!o.http_serve || !serve_switch || !m.enabled ||
         !m.golden_dump.empty() || m.ngram_mode_explicit || m.copy_wide_explicit ||
        !mtp_ngram_draft_admissible(m) || !tiled || o.session_mtp_fixed || o.baseline)
         return;
-    // CLI regime: wide copy owners are not rolling-PLE writers (ple_reclaim_inactive_reason), so above one T4096 tile
-    // the default keeps the rolling PLE instead (its reclaimed pages admit the T8192 prefill tile; measured 8K FAST
-    // 1,430 vs 1,142 tok/s with the wide default, decode -4.5 %). Explicit --mtp-copy-wide-rows still applies.
-    if (!o.http_serve && o.tokens.size()>kMtpCopyWideCliPromptMax && ple_rolling_prompt_supported(o)) {
-        m.copy_wide_reason="cli prompt above "+std::to_string(kMtpCopyWideCliPromptMax)+" rows keeps the rolling PLE";
-        return;
-    }
     m.copy_wide_rows=strix::spec::wide_window_sizes(hip_qwen_wide_copy_table(),&m.copy_wide_reason);
     if(m.copy_wide_rows.empty()) return;
     m.ngram_context=m.ngram_copy_edit=m.ngram_wide_only=true;

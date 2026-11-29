@@ -940,8 +940,6 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
             try {
                 apply_default_known_prefill_tails(candidate, result.environment.contains("STRIX_QPF2K_SCHED") ?
                     result.environment.at("STRIX_QPF2K_SCHED").c_str() : "14");
-                if (candidate.known_prefix_ladder_tail_rows.empty())
-                    candidate.known_prefix_ladder_tail_rows = candidate.known_prefix_tail_rows;
                 if (rows == 16384U) {
                     // Compile under the UMA ceiling, then replace these sizing
                     // bounds with the actual main+tail requirements below.
@@ -971,6 +969,7 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
                     validate_prefill_numerical_profile_cli(candidate);
                     required = memory.estimate(candidate);
                 }
+                settle_known_prefill_prompt_ladder(candidate);
                 const auto add = prefill_checked_add;
                 std::uint64_t native_gtt = 0;
                 if (rows == 16384U) {

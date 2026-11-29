@@ -1,4 +1,5 @@
 #include "../apps/hip_decode_options.hpp"
+#include "../apps/qwen_tiled_prompt_plan.hpp"
 #include <algorithm>
 #include <iostream>
 #include <stdexcept>
@@ -418,6 +419,35 @@ void campaign_defaults_contract(){
             if(std::find(cli.known_prefix_wide_only_tail_rows.begin(),cli.known_prefix_wide_only_tail_rows.end(),rows)==
                cli.known_prefix_wide_only_tail_rows.end())
                 require(known_prefix_tail_tiles_prompts(cli,rows,true),"a requested tail size still tiles prompts");
+        {
+            // 32,500 rows at T4096 leave 52 rows after the last 64-row unit. Only an
+            // actual prompt owner may appear as the 32-row unit in the ladder.
+            auto fallback = cli;
+            fallback.known_prefix_prefill_rows = 4096U;
+            fallback.known_prefix_tail_rows = {1024U,256U,64U,32U,16U};
+            fallback.numerical_profile = strix::DecodeNumericalProfile::hc_splitk_f32_q51_q80_a8_down_q5k_a8_gateup_dense_a8_v1;
+            fallback.prefill_numerical_profile = strix::DecodeNumericalProfile::fast_prefill_f16wmma_v1;
+            settle_known_prefill_prompt_ladder(fallback);
+            QwenTiledPlanConfig plan;
+            plan.rows = fallback.known_prefix_prefill_rows;
+            plan.schedule = qwen_bridge_plan_schedule("14");
+            plan.ladder = fallback.known_prefix_ladder_tail_rows;
+            for (const auto rows : fallback.known_prefix_tail_rows)
+                if (known_prefix_tail_tiles_prompts(fallback, rows, numerical_profile_pair(fallback).split()))
+                    plan.tails.push_back({rows});
+            require(plan.ladder == std::vector<std::uint32_t>{1024U,256U,64U,16U},
+                "split T4096 prompt ladder excludes the verifier-only 32-row owner");
+            QwenPlanCursor cursor;
+            std::uint64_t pos = 0;
+            while (const auto unit = qwen_prompt_next(plan, cursor, pos, 32500U)) pos = unit->end;
+            require(pos == 32500U, "the split T4096 prompt reaches the terminal row");
+
+            fallback.prefill_numerical_profile.reset();
+            fallback.known_prefix_ladder_tail_rows.clear();
+            settle_known_prefill_prompt_ladder(fallback);
+            require(fallback.known_prefix_ladder_tail_rows == fallback.known_prefix_tail_rows,
+                "the unified arithmetic prompt can still use the 32-row owner");
+        }
         {   // --mtp-copy-wide-rows auto: the shared rule over the measured table admits 32 and refuses 16 (all-or-nothing
             // abandon: 16 rows break even only at 0.91 span acceptance); the CLI and the serve route resolve the same.
             auto auto_args=cli_args;
@@ -458,20 +488,18 @@ void campaign_defaults_contract(){
             const auto cli_parsed=parse(cli_default);
             require(!cli_parsed.mtp.copy_wide_default && cli_parsed.mtp.copy_wide_rows.empty() && !cli_parsed.mtp.ngram_context,
                 "explicit CLI configuration has no wide default");
-            auto cli_native = cli_parsed;
-            cli_native.mtp_native_bundle = true;
-            apply_mtp_copy_wide_default(cli_native, true);
-            require(cli_native.mtp.copy_wide_default && cli_native.mtp.copy_wide_rows == def.mtp.copy_wide_rows,
-                "a native bundle also admits the wide lookup default from the CLI");
-            {
-                auto long_cli = cli_parsed;
-                long_cli.mtp_native_bundle = true;
-                long_cli.tokens.resize(kMtpCopyWideCliPromptMax + 1U);
-                if (ple_rolling_prompt_supported(long_cli)) {
-                    apply_mtp_copy_wide_default(long_cli, true);
-                    require(!long_cli.mtp.copy_wide_default && long_cli.mtp.copy_wide_rows.empty() &&
-                        !long_cli.mtp.copy_wide_reason.empty(), "a CLI prompt above one T4096 tile keeps the rolling PLE");
-                }
+            for (const auto rows : {2048U, 4096U, 8192U, 32500U, 131072U}) {
+                auto cli_native = cli_parsed;
+                cli_native.mtp_native_bundle = true;
+                cli_native.tokens.resize(rows);
+                cli_native.known_prefix_prefill_rows = 2048U;
+                cli_native.known_prefix_tail_rows.clear();
+                apply_mtp_copy_wide_default(cli_native, true);
+                apply_default_known_prefill_tails(cli_native, "14");
+                require(!cli_native.mtp.copy_wide_default && cli_native.mtp.copy_wide_rows.empty() &&
+                    cli_native.known_prefix_wide_only_tail_rows.empty() &&
+                    ple_reclaim_inactive_reason(cli_native, strix::HipModelResidencyPolicy{}, false, true).empty(),
+                    "tiled native-bundle CLI retains rolling PLE across prompt lengths");
             }
             auto zero=served;zero.insert(zero.end(),{"--mtp-copy-wide-rows","0"});
             const auto zero_off=parse(zero);

@@ -2039,11 +2039,25 @@ private:
         const auto kind = rows <= kMaxVerifyRows ? MiniAppendKind::verify : MiniAppendKind::decode;
         pass_ids_.assign(ids.begin(), ids.end());
         select_lowbit_cohort(groups_, rows);
+        const bool lanes_screened = mixed_screened_head_enabled() && mini_cohort_lanes_screened(
+            false, screen_.has_value(), head_.reason, rows, screen_ ? screen_->max_lanes() : 0U,
+            weights_.compact_head_bound() && backend_.lowbit_chunk());
         MiniResidentForward forward(backend_, workspace());
         MiniResidentSessionState::stage_batch(backend_, std::span<const MiniResidentSessionState::StagedGroup>(staged_groups_), [&] {
             forward.run_batch(groups_, rows, embeddings, hidden, [&] {
                 embed(pass_ids_, embeddings, rows, kind, rows);
             });
+            // Batched head (mixed_graph): the mixed pass's picks are read as tokens only (the shared decoder accepts on
+            // ids), so every row picks through the lanes form of the EXACT screened head (one plane read for the pass,
+            // each row bitwise its one-row token, as decode_cohort) instead of one full BF16 head read per row.
+            if (lanes_screened) {
+                greedy_.enqueue_produced_rows(rows, [&](std::uint32_t* device_tokens) {
+                    return screen_->enqueue(hidden.data(),
+                        ::strix::cuda::core::head_argmax::EmitIndexOrNone{device_tokens}, stream_.get(), rows,
+                        kHiddenWidth);
+                }, stream_.get());
+                return;
+            }
             for (unsigned r = 0; r < rows; ++r)
                 project_head(hidden.data() + std::size_t{r} * kHiddenWidth,
                              logits.subspan(::strix::head::logit_row_offset(r, kLogitPitch), kOutputVocabulary), true);
@@ -2052,13 +2066,25 @@ private:
             for (unsigned r = 0; r < rows; ++r) (void)checked_token(greedy_, r);
         });
         for (unsigned r = 0; r < rows; ++r) top[r] = greedy_.token(r);
+        if (lanes_screened) {
+            pending_scores_ = {hidden.data(), rows, logits.data()};  // a score read projects from hidden_ (materialize)
+            ++mixed_screened_;
+        }
         ++mixed_passes_;
     }
     std::vector<MiniResidentSessionState::StagedGroup> staged_groups_;
     std::vector<unsigned> mixed_slots_;
     std::vector<std::unique_ptr<mini_gpu::Buffer<float>>> mixed_history_;
     std::vector<std::unique_ptr<mini_gpu::Buffer<std::uint16_t>>> mixed_kv_;
-    std::uint64_t mixed_passes_ = 0, mixed_calls_ = 0, mixed_rows_ = 0, mixed_lanes_ = 0;
+    std::uint64_t mixed_passes_ = 0, mixed_calls_ = 0, mixed_rows_ = 0, mixed_lanes_ = 0, mixed_screened_ = 0;
+    // STRIX_INKLING_MIXED_SCREENED_HEAD=0: the mixed pass keeps one full head per row (A/B switch).
+    static bool mixed_screened_head_enabled() {
+        static const bool on = [] {
+            const char* v = std::getenv("STRIX_INKLING_MIXED_SCREENED_HEAD");
+            return v == nullptr || std::string_view(v) != "0";
+        }();
+        return on;
+    }
 #endif
     void taps_skip_group(std::span<const unsigned> slots) noexcept {
         if (!draft_taps_.span().empty() && std::ranges::find(slots, 0U) != slots.end()) slot0_taps_stale_ = true;

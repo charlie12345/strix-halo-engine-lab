@@ -2,8 +2,10 @@
 // invariant (a drafter reading a quantised cache changes acceptance, never the ids emitted by exact verification).
 #include "strix/kv_storage.hpp"
 #include "strix/model_contract.hpp"
+#include "strix/session/kv_row_codec.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -273,6 +275,88 @@ void test_draft_cache_exact() {
     }
 }
 
+void test_compact_row_images() {
+    namespace kv = strix::kv;
+    namespace codec = kv::row_codec;
+    namespace lp = strix::lowprec;
+    constexpr kv::Shape shape{2U, 33U};
+    constexpr unsigned rows = 3U;
+    const std::array<std::uint32_t, 2> order{2U, 0U};
+    check(kv::bytes_per_token(Form::e4m3_e8m0_g32, {8U, 128U}) == 2112U, "FP8 visit payload");
+    check(kv::bytes_per_token(Form::nvfp4_g16_row, {8U, 128U}) == 1216U, "NVFP4 visit payload");
+    check(!kv::allowed(Form::nvfp4_g16_row, Role::target, false), "compact target under exact refused");
+    check(!kv::allowed(Form::e4m3_e8m0_g32, Role::draft, false), "compact drafter under exact refused");
+    check(!kv::plane_layout(Form::nvfp4_g16_row, {UINT32_MAX, UINT32_MAX}, UINT32_MAX), "layout overflow");
+
+    const auto source_bits = [](float v) { return codec::sf::bf16_encode(v); };
+    std::vector<std::uint16_t> source(order.size() * shape.kv_heads * shape.head_dim);
+    source[0] = source_bits(448.0F);
+    source[1] = source_bits(-448.0F);
+    source[2] = source_bits(1.0625F);
+    source[3] = source_bits(1.1875F);
+    source[32] = source_bits(1.0F);
+    source[33] = source_bits(450.0F);
+    source[34] = 0x8000U;
+    source[66] = 0x0001U;
+    const auto fp8 = *kv::plane_layout(Form::e4m3_e8m0_g32, shape, rows);
+    std::vector<std::byte> image(static_cast<std::size_t>(fp8.bytes + 4U), std::byte{0xa5U});
+    check(codec::pack_rows(fp8.form, shape, rows, image, source, order), "pack FP8");
+    auto view = fp8.view(image.data());
+    const auto* data = static_cast<const std::uint8_t*>(view.data);
+    const auto* scales = static_cast<const std::uint8_t*>(view.scales);
+    check(data[66] == 0x7eU && data[67] == 0xfeU && data[68] == 0x38U && data[69] == 0x3aU,
+          "E4M3 upper values and even ties");
+    check(data[98] == 0x78U && scales[4] == 127U && scales[5] == 119U, "FP8 tail scale");
+    check(scales[10] == 128U && scales[11] == 127U && data[166] == 0x80U && data[197] == 0U,
+          "FP8 second head and canonical zero group");
+    check(scales[0] == 0U && data[0] == 0x08U, "FP8 minimum scale clamps before encoding");
+    check(data[33] == 0xa5U && image[static_cast<std::size_t>(fp8.bytes)] == std::byte{0xa5U},
+          "FP8 untouched physical row and slab canary");
+    lp::operand::Bound bound;
+    check(lp::operand::bind(kv::operand(fp8.form), view, rows, shape.head_dim, bound, shape.kv_heads) &&
+          lp::operand::value(bound, 2U, 0U, 0U) == 448.0F &&
+          lp::operand::value(bound, 2U, 32U, 0U) == 1.0F, "FP8 shared unpack");
+    const auto prior = image;
+    auto bad = source;
+    bad.back() = 0x7f80U;
+    check(!codec::pack_rows(fp8.form, shape, rows, image, bad, order) && image == prior,
+          "late nonfinite refuses entire batch");
+    bad.back() = 0x7f7fU;
+    check(!codec::pack_rows(fp8.form, shape, rows, image, bad, order) && image == prior,
+          "widened overflow refuses entire batch");
+
+    constexpr kv::Shape short_shape{2U, 17U};
+    source.assign(order.size() * short_shape.kv_heads * short_shape.head_dim, 0U);
+    source[0] = source_bits(1536.0F);
+    source[1] = source_bits(-128.0F);
+    source[16] = source_bits(3.0F);
+    source[17] = source_bits(3072.0F);
+    source[33] = source_bits(12.0F);
+    source[34] = 0x8000U;
+    source.back() = 0x0001U;
+    const auto fp4 = *kv::plane_layout(Form::nvfp4_g16_row, short_shape, rows);
+    image.assign(static_cast<std::size_t>(fp4.bytes + 4U), std::byte{0xa5U});
+    check(codec::pack_rows(fp4.form, short_shape, rows, image, source, order), "pack NVFP4");
+    view = fp4.view(image.data());
+    data = static_cast<const std::uint8_t*>(view.data);
+    scales = static_cast<const std::uint8_t*>(view.scales);
+    check(data[18] == 0x97U && data[26] == 7U && scales[4] == 0x78U && scales[5] == 0x30U,
+          "NVFP4 nibble order and partial tail");
+    check(lp::operand::bind(kv::operand(fp4.form), view, rows, short_shape.head_dim, bound, short_shape.kv_heads) &&
+          lp::operand::outer_scale(bound, 2U, 0U) == 1.0F &&
+          lp::operand::outer_scale(bound, 2U, 1U) == 2.0F &&
+          lp::operand::value(bound, 2U, 0U, 1U) == 3072.0F &&
+          lp::operand::value(bound, 2U, 16U, 1U) == 12.0F, "independent NVFP4 outer scales by row/head");
+    // The lone BF16 subnormal 2^-133 is exactly 0.5 x 2^-6 (clamped E4M3 group scale) x 2^-126 (clamped outer): code 1.
+    check(data[0] == 0U && scales[0] == 0x38U && scales[7] == 0x08U && data[35] == 1U && data[9] == 0xa5U,
+          "NVFP4 zero group, lower scale clamp and untouched page");
+    std::vector<std::byte> chunks(image.size(), std::byte{0xa5U});
+    const auto half = source.size() / 2U;
+    check(codec::pack_rows(fp4.form, short_shape, rows, chunks, std::span(source).first(half), std::span(order).first(1)) &&
+          codec::pack_rows(fp4.form, short_shape, rows, chunks, std::span(source).last(half), std::span(order).last(1)) &&
+          chunks == image, "chunk, replay and batch produce identical bytes");
+}
+
 }  // namespace
 
 int main() {
@@ -280,6 +364,7 @@ int main() {
     test_contract_binding();
     test_layouts();
     test_draft_cache_exact();
+    test_compact_row_images();
     if (failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", failures);
         return 1;

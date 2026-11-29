@@ -16,6 +16,7 @@
 #include "core/byte_range.hpp"
 #include "core/row_transforms.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/lowprec/kv_q.hpp"
 
 #include <atomic>
 #include <cmath>
@@ -111,6 +112,31 @@ struct StepFlashKeys {
                      "r"(smem_k), "l"(cache.pending_keys + offset), "r"(bytes));
         asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::
                      "r"(smem_v), "l"(cache.pending_values + offset), "r"(bytes));
+    }
+};
+
+template <unsigned D>
+struct PagedFlashKeys {
+    static constexpr bool step = true;
+    lowprec::KvQRowSelection selection;
+    const __nv_bfloat16* keys;
+    const __nv_bfloat16* values;
+    std::uint64_t kv_position = 0;
+
+    __device__ __forceinline__ bool visible(unsigned position) const {
+        return lowprec::kv_q::physical_row(*this, position) < selection.physical_rows;
+    }
+    __device__ __forceinline__ void load(unsigned smem_k, unsigned smem_v, unsigned position,
+                                         unsigned column, unsigned) const {
+        const auto physical = lowprec::kv_q::physical_row(*this, position);
+        const bool present = physical < selection.physical_rows;
+        const auto head = column / D;
+        const auto offset = (std::size_t{head} * selection.physical_rows + (present ? physical : 0U)) * D + column % D;
+        const unsigned bytes = present ? 16U : 0U;
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::
+                     "r"(smem_k), "l"(keys + offset), "r"(bytes));
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::
+                     "r"(smem_v), "l"(values + offset), "r"(bytes));
     }
 };
 
@@ -492,11 +518,51 @@ __global__ void __launch_bounds__(256, 1)
 
 template <class LY>
 __global__ void __launch_bounds__(256, 1)
+flash_prepared_block_at_position_kernel(AttentionDims d, PreparedBf16Flash prepared, const float* q,
+                                        const __nv_bfloat16* kc, const __nv_bfloat16* vc,
+                                        const std::uint32_t* position, std::uint32_t rows, float* out,
+                                        std::uint32_t tiles) {
+    const auto first = *position;
+    constexpr auto limit = std::numeric_limits<std::uint32_t>::max() - QB - KT;
+    if (first > limit - rows) return;
+    const auto keys = attn_core::mask::block_range(first, rows, prepared.window);
+    if (prepared.wrapped ? keys.end - keys.begin > d.max_positions : keys.end > d.max_positions) return;
+    flash_body<LY, true, false, true>(d, q, {rows, d.heads, d.head_dim}, nullptr, {}, kc, vc,
+                                    first, rows, out, tiles, tiles * d.heads, 8U, prepared);
+}
+
+template <class LY>
+__global__ void __launch_bounds__(256, 1)
     flash_prepared_projected_kernel(AttentionDims d, PreparedBf16Flash prepared, FlashProjection projection,
                                     const float* q, const __nv_bfloat16* kc, const __nv_bfloat16* vc, std::uint32_t pos0,
                                     std::uint32_t rows, float* out, std::uint32_t tiles) {
     flash_body<LY, true, false, false, ContiguousFlashKeys, true>(d, q, {rows, d.heads, d.head_dim}, nullptr, {}, kc, vc,
                          pos0, rows, out, tiles, tiles * d.heads, 8, prepared, {}, projection);
+}
+
+template <class LY>
+__global__ void __launch_bounds__(256, 1)
+flash_prepared_paged_kernel(AttentionDims dims, unsigned max_chunk, const lowprec::kv_q::Lane* lanes,
+                            const std::uint64_t* generations, const unsigned* failure) {
+    const auto& lane = lanes[blockIdx.y];
+    const auto& a = lane.read;
+    const auto& s = a.selection;
+    if ((failure && *failure != 0U) || lane.generation == 0U || lane.generation != generations[blockIdx.y] ||
+        a.query_rows == 0U || a.query_rows > max_chunk || a.query_position >= dims.max_positions ||
+        a.query_rows > dims.max_positions - a.query_position || a.window > UINT32_MAX ||
+        !lowprec::kv_q::prepared_paged_bf16(lane, dims.heads, dims.kv_heads, dims.head_dim)) return;
+    const auto rows = static_cast<unsigned>(a.query_rows);
+    const auto tiles = (rows + QB - 1U) / QB;
+    if (blockIdx.x >= tiles * dims.heads) return;
+    const PreparedBf16Flash prepared{lane.options.bias.logits, lane.options.sinks.logits, lane.options.bias.extent,
+                                     static_cast<unsigned>(a.window), false};
+    const auto* q = static_cast<const float*>(a.q.data);
+    auto* out = static_cast<float*>(a.output.data);
+    const auto* keys = static_cast<const __nv_bfloat16*>(a.k.data);
+    const auto* values = static_cast<const __nv_bfloat16*>(a.v.data);
+    flash_body<LY, true>(dims, q, {rows, dims.heads, LY::D}, nullptr, {}, keys, values,
+                         static_cast<unsigned>(a.query_position), rows, out, tiles, tiles * dims.heads, 8,
+                         prepared, PagedFlashKeys<LY::D>{s, keys, values});
 }
 
 template <class LY>
@@ -546,6 +612,16 @@ cudaError_t launch_flash_prepared(const AttentionDims& d, const PreparedBf16Flas
                                  std::uint32_t pos0, std::uint32_t rows, float* out, cudaStream_t stream,
                                  const std::uint32_t* device_position) {
     if (device_position) {
+        if constexpr (Bidirectional) {
+            const auto tiles = (rows + QB - 1U) / QB;
+            const auto kernel = flash_prepared_block_at_position_kernel<LY>;
+            if (auto e = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes<LY>());
+                e != cudaSuccess) return e;
+            const auto geometry = device::decode_geometry::prepared_flash(tiles * d.heads, 1, smem_bytes<LY>());
+            kernel<<<geometry.grid<dim3>(), geometry.block<dim3>(), geometry.shared_bytes, stream>>>(
+                d, prepared, q, k_cache, v_cache, device_position, rows, out, tiles);
+            return cudaGetLastError();
+        }
         const auto kernel = !Bidirectional && use_prepared_flash_bias_ahead(prepared) ? flash_prepared_step_bias_ahead_kernel<LY>
                                                                                    : flash_prepared_step_kernel<LY>;
         if (auto e = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes<LY>()); e != cudaSuccess)
@@ -655,7 +731,8 @@ cudaError_t attention_prefill_prepared_bf16(const AttentionDims& d, const Prepar
                                             const float* q, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
                                             std::uint32_t pos0, std::uint32_t rows, float* out, cudaStream_t stream,
                                             FlashPipe pipe, const std::uint32_t* device_position) {
-    if ((device_position && (rows != 1U || prepared.bidirectional)) || !can_launch_prepared_bf16_flash(d, prepared, q, k_cache, v_cache, pos0, rows, out, pipe)) {
+    if ((device_position && rows != 1U && !prepared.bidirectional) ||
+        !can_launch_prepared_bf16_flash(d, prepared, q, k_cache, v_cache, pos0, rows, out, pipe)) {
         return cudaErrorInvalidValue;
     }
     if (pipe == FlashPipe::swz3) {
@@ -670,6 +747,45 @@ cudaError_t attention_prefill_prepared_bf16(const AttentionDims& d, const Prepar
                                                                device_position);
     return launch_flash_prepared<PadLayoutShape<128>>(d, prepared, q, k_cache, v_cache, pos0, rows, out, stream,
                                                      device_position);
+}
+
+cudaError_t PreparedPagedBf16Prefill::prepare(const AttentionDims& dims, unsigned lanes, unsigned max_chunk,
+                                               FlashPipe pipe, PreparedPagedBf16Prefill& result) {
+    result = {};
+    constexpr auto limit = UINT32_MAX - QB - KT;
+    if (dims.head_dim != 128U || !dims.kv_heads || !dims.heads || dims.heads % dims.kv_heads != 0U ||
+        dims.heads / dims.kv_heads > 8U || !std::isfinite(dims.scale) || dims.max_positions > limit ||
+        lanes == 0U || lanes > 65535U || max_chunk == 0U || max_chunk > dims.max_positions ||
+        dims.heads > static_cast<unsigned>(std::numeric_limits<int>::max()) / ((max_chunk + QB - 1U) / QB) ||
+        (pipe != FlashPipe::pad2 && pipe != FlashPipe::swz3)) return cudaErrorInvalidValue;
+    const auto err = pipe == FlashPipe::swz3
+                         ? cudaFuncSetAttribute(flash_prepared_paged_kernel<SwzLayoutShape<128>>,
+                                               cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes<SwzLayoutShape<128>>())
+                         : cudaFuncSetAttribute(flash_prepared_paged_kernel<PadLayoutShape<128>>,
+                                               cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes<PadLayoutShape<128>>());
+    if (err != cudaSuccess) return err;
+    result.dims_ = dims;
+    result.lanes_ = lanes;
+    result.max_chunk_ = max_chunk;
+    result.pipe_ = pipe;
+    return cudaSuccess;
+}
+
+cudaError_t PreparedPagedBf16Prefill::enqueue(const lowprec::kv_q::Lane* device_lanes,
+                                               const std::uint64_t* generations, cudaStream_t stream,
+                                               const unsigned* failure) const {
+    if (!device_lanes || !generations || !lanes_) return cudaErrorInvalidValue;
+    const dim3 grid((max_chunk_ + QB - 1U) / QB * dims_.heads, lanes_);
+    if (pipe_ == FlashPipe::swz3) {
+        using Layout = SwzLayoutShape<128>;
+        flash_prepared_paged_kernel<Layout><<<grid, 256U, smem_bytes<Layout>(), stream>>>(
+            dims_, max_chunk_, device_lanes, generations, failure);
+    } else {
+        using Layout = PadLayoutShape<128>;
+        flash_prepared_paged_kernel<Layout><<<grid, 256U, smem_bytes<Layout>(), stream>>>(
+            dims_, max_chunk_, device_lanes, generations, failure);
+    }
+    return cudaGetLastError();
 }
 
 bool can_launch_prepared_bf16_projected(const AttentionDims& d, const PreparedBf16Flash& prepared,

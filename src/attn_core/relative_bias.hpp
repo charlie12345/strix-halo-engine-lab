@@ -30,6 +30,12 @@ struct RelativeBiasRows {
         const std::size_t query = std::size_t(row) * heads + head;
         return logits[query * extent + distance];
     }
+
+    STRIX_ATTN_BIAS_FN float score_bias_absolute(unsigned row, unsigned head, std::uint64_t query_pos,
+                                                std::uint64_t key_pos) const {
+        if (key_pos > query_pos || query_pos - key_pos >= extent) return 0.0F;
+        return score_bias(row, head, static_cast<unsigned>(query_pos - key_pos), 0U);
+    }
 };
 
 // The same bias projected where a consumer reads it, instead of a [row][head][distance] image:

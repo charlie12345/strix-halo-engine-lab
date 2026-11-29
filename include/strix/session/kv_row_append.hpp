@@ -3,6 +3,7 @@
 #include "strix/session/prompt_windows.hpp"
 
 #include "strix/attn/cache_rows.hpp"
+#include "strix/kv_storage.hpp"
 #include "strix/session/kv.hpp"
 
 #include <algorithm>
@@ -24,6 +25,18 @@ struct KvAppendChunk {
     unsigned rows;
 };
 
+// Prepared K/V are contiguous [row][head][feature]. The staged table maps
+// absolute positions to writable physical rows in one stable slab.
+struct PreparedPagedKvAppend {
+    const void* keys = nullptr;
+    const void* values = nullptr;
+    lowprec::KvQRowSelection selection{};
+    std::uint64_t first_position = 0;
+    std::uint64_t generation = 0;
+    unsigned rows = 0;
+    bool fp32_input = false;
+};
+
 template <class T>
 constexpr std::size_t cache_buffer_elements(std::uint64_t count) {
     if (count > std::numeric_limits<std::size_t>::max() / sizeof(T))
@@ -33,6 +46,17 @@ constexpr std::size_t cache_buffer_elements(std::uint64_t count) {
 
 // Stream loops below test stream != count: a visit with no convolution stream (Streams == 0) then compiles no unsigned
 // comparison against zero (nvcc rejects that under -Werror).
+constexpr std::uint64_t checked_cache_bytes(std::uint64_t count, std::uint64_t item_bytes) {
+    if (item_bytes != 0U && count > UINT64_MAX / item_bytes)
+        throw std::length_error("resident cache byte size overflows");
+    return count * item_bytes;
+}
+
+constexpr std::uint64_t add_cache_bytes(std::uint64_t a, std::uint64_t b) {
+    if (a > UINT64_MAX - b) throw std::length_error("resident cache byte size overflows");
+    return a + b;
+}
+
 template <std::size_t Streams>
 struct VisitCacheLayout {
     static constexpr auto stream_count = Streams;
@@ -45,7 +69,9 @@ struct VisitCacheLayout {
     unsigned history_rows{};
 
     constexpr std::uint64_t kv_elements() const { return std::uint64_t{kv_rows} * kv.width; }
-    constexpr std::uint64_t kv_bytes() const { return kv_elements() * sizeof(std::uint16_t) * 2U; }
+    constexpr std::uint64_t kv_bytes() const {
+        return checked_cache_bytes(kv_rows, strix::kv::bytes_per_token(strix::kv::Form::bf16, {1, kv.width}));
+    }
     constexpr std::uint64_t convolution_elements(std::size_t stream) const {
         if constexpr (Streams == 0U) {  // no stream: every index is out of range (and no unreachable product for MSVC)
             static_cast<void>(stream);
@@ -86,10 +112,10 @@ public:
         for (const auto visit : visits()) {
             auto layout = Traits::layout(visit, context_, max_chunk_);
             layout.kv_offset = kv_elements_;
-            kv_elements_ += layout.kv_elements();
+            kv_elements_ = add_cache_bytes(kv_elements_, layout.kv_elements());
             for (std::size_t stream = 0; stream != layout.convolution_offsets.size(); ++stream) {
                 layout.convolution_offsets[stream] = convolution_elements_;
-                convolution_elements_ += layout.convolution_elements(stream);
+                convolution_elements_ = add_cache_bytes(convolution_elements_, layout.convolution_elements(stream));
             }
             layouts_[Traits::index(visit)] = layout;
         }
@@ -112,7 +138,9 @@ public:
     }
 
     constexpr std::uint64_t kv_elements_per_plane() const { return kv_elements_; }
-    constexpr std::uint64_t kv_bytes() const { return kv_elements_ * sizeof(std::uint16_t) * 2U; }
+    constexpr std::uint64_t kv_bytes() const {
+        return checked_cache_bytes(kv_elements_, kv::bytes_per_token(kv::Form::bf16, {1, 1}));
+    }
     constexpr std::uint64_t convolution_elements() const { return convolution_elements_; }
     // Elements of one input row of every convolution stream of every visit. A convolution tape for staged
     // chunks of up to R rows holds R times this many floats.
@@ -122,7 +150,8 @@ public:
             for (const auto width : layouts_[Traits::index(entry)].convolution_widths) total += width;
         return total;
     }
-    constexpr std::uint64_t convolution_bytes() const { return convolution_elements_ * sizeof(float); }
+    constexpr std::uint64_t convolution_bytes() const { return checked_cache_bytes(convolution_elements_, sizeof(float)); }
+    constexpr std::uint64_t resident_bytes() const { return add_cache_bytes(kv_bytes(), convolution_bytes()); }
     constexpr std::size_t kv_checkpoint_elements() const {
         std::uint64_t count = 0;
         for (const auto& layout : layouts_)

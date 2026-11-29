@@ -10,6 +10,8 @@
 //               admits bf16 and int8_token).
 //   e4m3_token  per (token, kv head) e4m3 codes of x / s, s = absmax / 448, one FP32 scale for K and one for V (CUDA
 //               cuda_core::KvShadowE4m3: attn8 prefill, attention_decode8 through attention_decode_kv).
+//   e4m3_e8m0_g32     E4M3 codes with a power-of-two exponent for each group of 32.
+//   nvfp4_g16_row     E2M1 codes with one E4M3 scale per group of 16 and an outer FP32 power of two per row/head.
 //
 // Role decides what a non-BF16 form may change. A TARGET cache feeds the logits: its form is part of the arithmetic identity
 // and is a FAST lever behind the quality gate. A DRAFT cache feeds only a drafter whose proposals pass exact verification
@@ -18,37 +20,120 @@
 //
 // Per-channel key layouts (4-bit keys need them: per-token 4-bit keys lose most of the score signal on keys with outlier
 // channels, see tests/kv_storage_tests.cpp) are not a form here: no backend has a reader for them.
+#include "strix/lowprec/contract.hpp"
+
+#include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string_view>
 
 namespace strix::kv {
 
-enum class Form : std::uint32_t { bf16 = 0, int8_token = 1, e4m3_token = 2 };
+enum class Form : std::uint32_t { bf16 = 0, int8_token = 1, e4m3_token = 2, e4m3_e8m0_g32 = 3, nvfp4_g16_row = 4 };
 enum class Role : std::uint32_t { target = 0, draft = 1 };
 
 struct Shape {
     std::uint32_t kv_heads = 0, head_dim = 0;
 };
 
-// Bytes of one token's K and V rows in one layer, scales included.
+[[nodiscard]] constexpr lowprec::Operand operand(Form f) noexcept {
+    using enum lowprec::ScaleGranularity;
+    using lowprec::Format;
+    using lowprec::ScaleEncoding;
+    switch (f) {
+        case Form::bf16: return {Format::bf16};
+        case Form::int8_token: return {Format::int8, {token_head, ScaleEncoding::fp32}};
+        case Form::e4m3_token: return {Format::fp8_e4m3, {token_head, ScaleEncoding::fp32}};
+        case Form::e4m3_e8m0_g32: return {Format::fp8_e4m3, {group, ScaleEncoding::e8m0, 32U}};
+        case Form::nvfp4_g16_row: {
+            lowprec::Operand op{Format::nvfp4};
+            op.scales.outer = row;
+            return op;
+        }
+    }
+    return {Format::int32};
+}
+
+struct HeadRowBytes {
+    std::uint64_t codes = 0, scales = 0, outer = 0;
+    [[nodiscard]] constexpr std::uint64_t payload() const noexcept { return codes + scales + outer; }
+};
+
+[[nodiscard]] constexpr HeadRowBytes head_row_bytes(Form f, std::uint32_t dim) noexcept {
+    const auto op = operand(f);
+    if (dim == 0U || !lowprec::valid(op)) return {};
+    const auto info = lowprec::format_info(op.format);
+    using lowprec::ScaleEncoding;
+    using lowprec::ScaleGranularity;
+    const auto count = op.scales.granularity == ScaleGranularity::group
+                           ? 1U + (dim - 1U) / op.scales.group_size : 1U;
+    const auto scale_bytes = op.scales.encoding == ScaleEncoding::none ? 0U :
+                             op.scales.encoding == ScaleEncoding::fp32 ? sizeof(float) : 1U;
+    return {(std::uint64_t{dim} * info.bits_per_value + 7U) / 8U, count * scale_bytes,
+            op.scales.outer == ScaleGranularity::row ? sizeof(float) : 0U};
+}
+
+// Logical payload of one token of K and V. Zero indicates invalid geometry or overflow.
 [[nodiscard]] constexpr std::uint64_t bytes_per_token(Form f, Shape s) noexcept {
-    const std::uint64_t elems = static_cast<std::uint64_t>(s.kv_heads) * s.head_dim;
-    if (f == Form::bf16) return 2U * elems * 2U;
-    return 2U * elems + 2U * static_cast<std::uint64_t>(s.kv_heads) * 4U;  // codes K + V, one FP32 scale per kv head and half
+    const auto both_heads = 2U * head_row_bytes(f, s.head_dim).payload();
+    if (s.kv_heads == 0U || both_heads > UINT64_MAX / s.kv_heads) return 0;
+    return both_heads * s.kv_heads;
+}
+
+// Canonical addressable slab. Each operand has separate code, scale and outer
+// arrays in [head][physical row] order. Each page spans consecutive physical
+// rows in all arrays. K and V use distinct instances of this layout.
+struct PlaneLayout {
+    Form form{};
+    Shape shape{};
+    std::uint32_t rows = 0;
+    HeadRowBytes row{};
+    std::uint64_t scale_offset = 0, outer_offset = 0, bytes = 0;
+
+    [[nodiscard]] lowprec::OperandView view(const void* base) const noexcept {
+        if (!base || bytes == 0U) return {};
+        const auto* p = static_cast<const std::uint8_t*>(base);
+        return {p, row.scales != 0U ? p + scale_offset : nullptr,
+                row.outer != 0U ? reinterpret_cast<const float*>(p + outer_offset) : nullptr, nullptr,
+                static_cast<std::size_t>(row.codes), static_cast<std::size_t>(row.codes * rows),
+                static_cast<std::size_t>(row.scales), static_cast<std::size_t>(row.scales * rows), 0,
+                static_cast<std::size_t>(row.outer), static_cast<std::size_t>(row.outer * rows)};
+    }
+};
+
+[[nodiscard]] constexpr std::optional<PlaneLayout> plane_layout(Form f, Shape s, std::uint32_t rows) noexcept {
+    const auto row = head_row_bytes(f, s.head_dim);
+    const auto n = std::uint64_t{s.kv_heads} * rows;
+    constexpr auto limit = std::numeric_limits<std::size_t>::max();
+    constexpr auto alignment = alignof(float);
+    if (row.codes == 0U || n == 0U || n > (limit - 2U * (alignment - 1U)) / row.payload()) return std::nullopt;
+    const auto align = [](std::uint64_t end) { return (end + alignment - 1U) / alignment * alignment; };
+    const auto end_codes = n * row.codes;
+    const auto scale_offset = row.scales == sizeof(float) && operand(f).scales.encoding == lowprec::ScaleEncoding::fp32
+                                  ? align(end_codes) : end_codes;
+    const auto end_scales = scale_offset + n * row.scales;
+    const auto outer_offset = row.outer != 0U ? align(end_scales) : end_scales;
+    return PlaneLayout{f, s, rows, row, scale_offset, outer_offset, outer_offset + n * row.outer};
 }
 
 // Whether storing a cache of this role in this form can change the emitted token ids.
 [[nodiscard]] constexpr bool changes_output(Form f, Role r) noexcept { return r == Role::target && f != Form::bf16; }
 
 // Whether a tier admits the form for the role: exact tiers take only forms that cannot change the output.
-[[nodiscard]] constexpr bool allowed(Form f, Role r, bool fast_tier) noexcept { return fast_tier || !changes_output(f, r); }
+[[nodiscard]] constexpr bool allowed(Form f, Role r, bool fast_tier) noexcept {
+    if (fast_tier) return true;
+    if (f == Form::e4m3_e8m0_g32 || f == Form::nvfp4_g16_row) return false;
+    return !changes_output(f, r); // Published token-scale draft identities retain their admission contract.
+}
 
 [[nodiscard]] constexpr std::string_view name(Form f) noexcept {
     switch (f) {
         case Form::bf16: return "bf16";
         case Form::int8_token: return "kv-int8-tok-v1";
         case Form::e4m3_token: return "kv-e4m3-tok-v1";
+        case Form::e4m3_e8m0_g32: return "kv-e4m3-e8m0-g32-pow2-v1";
+        case Form::nvfp4_g16_row: return "kv-nvfp4-g16-row-pow2-v1";
     }
     return "?";
 }

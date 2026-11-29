@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <functional>
 #include <memory>
 #include <stdexcept>
@@ -49,6 +50,18 @@ public:
   void append(std::unique_ptr<Page> page) {
     if (!page) throw std::invalid_argument("null page");
     pages_.emplace_back(std::move(page));
+  }
+  // A transaction can pre-reserve a replacement before issuing a backend
+  // clone. Only its private table changes; published snapshots retain owners.
+  void replace(std::size_t i, std::unique_ptr<Page> page) {
+    if (!page) throw std::invalid_argument("null replacement page");
+    pages_.at(i) = std::move(page);
+  }
+  void retain(std::size_t first, std::size_t count) {
+    if (first > pages_.size() || count > pages_.size() - first)
+      throw std::out_of_range("KV page retention range");
+    pages_.resize(first + count);
+    pages_.erase(pages_.begin(), pages_.begin() + static_cast<std::ptrdiff_t>(first));
   }
   // A live snapshot ALWAYS counts as an owner, even after source/siblings die.
   // No mutable shared_ptr escapes. First write detaches exactly this page; later

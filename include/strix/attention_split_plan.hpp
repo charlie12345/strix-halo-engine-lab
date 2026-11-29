@@ -64,22 +64,27 @@ STRIX_SPLIT_PLAN_HD constexpr unsigned split_window_lo(unsigned position, unsign
     return window != 0U && position >= window ? position - window + 1U : 0U;
 }
 
-STRIX_SPLIT_PLAN_HD constexpr DecodeSplitPlan decode_split_plan(unsigned position, unsigned window,
-                                                                SplitShape shape = kDecodeShape) {
+STRIX_SPLIT_PLAN_HD constexpr DecodeSplitPlan decode_split_interval(unsigned first, unsigned last,
+                                                                    SplitShape shape = kDecodeShape) {
     DecodeSplitPlan p;
-    p.first = split_window_lo(position, window);
-    p.last = position;
-    p.keys = position - p.first + 1U;
-    const unsigned span = position / shape.unit - p.first / shape.unit + 1U;
+    p.first = first;
+    p.last = last;
+    p.keys = last - first + 1U;
+    const unsigned span = last / shape.unit - first / shape.unit + 1U;
     const unsigned k = shape.max_splits == 0U || span <= shape.max_splits
                            ? 1U
                            : (span + shape.max_splits - 2U) / (shape.max_splits - 1U);
     p.chunk = k * shape.unit;
-    p.first_chunk = p.first / p.chunk;
+    p.first_chunk = first / p.chunk;
     const bool short_row = shape.short_one_pass && p.keys <= shape.unit;
-    p.splits = short_row ? 1U : position / p.chunk - p.first_chunk + 1U;
-    p.origin = short_row ? p.first : p.first / shape.unit * shape.unit;  // no fully masked leading pass
+    p.splits = short_row ? 1U : last / p.chunk - p.first_chunk + 1U;
+    p.origin = short_row ? first : first / shape.unit * shape.unit;  // no fully masked leading pass
     return p;
+}
+
+STRIX_SPLIT_PLAN_HD constexpr DecodeSplitPlan decode_split_plan(unsigned position, unsigned window,
+                                                                SplitShape shape = kDecodeShape) {
+    return decode_split_interval(split_window_lo(position, window), position, shape);
 }
 
 // Crossover: from which row the split is bound at all (backend neutral; derived from the shape, no device constant).

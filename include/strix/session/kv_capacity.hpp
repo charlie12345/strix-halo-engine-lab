@@ -39,6 +39,9 @@ public:
     struct Result { Admission admission; Lease lease; };
     [[nodiscard]] Result reserve(KvPageLayout, std::uint64_t context, std::size_t slots,
                                  std::uint64_t retained_bytes);
+    // Physical slab credit. Share the returned owner for the lifetime of the
+    // slab and its snapshots. Slot admission is independent of slab bytes.
+    [[nodiscard]] Credit reserve_bytes(std::uint64_t bytes);
     [[nodiscard]] std::uint64_t reserved_bytes() const;
     // Optional snapshots use the same strict byte owner and its existing eviction policy.
     // Serialize capture/restore with admission. Only evictable entries may

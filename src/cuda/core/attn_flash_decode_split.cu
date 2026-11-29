@@ -13,6 +13,7 @@
 #include "attn_core/relative_bias.hpp"
 #include "strix/attention_split_plan.hpp"
 #include "strix/attn/prepared_lanes.hpp"
+#include "strix/lowprec/kv_q.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -66,9 +67,14 @@ struct SplitRow {
     bool wrapped;
 };
 
-template <unsigned G>
+struct PagedRows {
+    lowprec::KvQRowSelection selection{};
+    std::uint64_t kv_position = 0;
+};
+
+template <unsigned G, bool Paged = false>
 __device__ __forceinline__ void split_body(const AttentionDims& d, const PreparedBf16Flash& prepared, const SplitRow& sr,
-                                           std::uint32_t capacity) {
+                                           std::uint32_t capacity, PagedRows pages = {}) {
     const float* q = sr.q;
     const __nv_bfloat16* kc = sr.kc;
     const __nv_bfloat16* vc = sr.vc;
@@ -95,9 +101,10 @@ __device__ __forceinline__ void split_body(const AttentionDims& d, const Prepare
     for (unsigned i = t; i < G * kDim; i += kThreads) sq[i / kDim][i % kDim] = q[static_cast<std::size_t>(head0) * kDim + i];
     const float sl2 = d.scale * log2e;
     const attn_core::RelativeBiasRows bias{prepared.relative_bias, d.heads, prepared.relative_extent};
-    const std::size_t row_stride = static_cast<std::size_t>(d.kv_heads) * kDim;
-    const __nv_bfloat16* kh = kc + static_cast<std::size_t>(kvh) * kDim;
-    const __nv_bfloat16* vh = vc + static_cast<std::size_t>(kvh) * kDim;
+    const std::size_t row_stride = Paged ? kDim : static_cast<std::size_t>(d.kv_heads) * kDim;
+    const std::size_t head_offset = std::size_t{kvh} * kDim * (Paged ? pages.selection.physical_rows : 1U);
+    const __nv_bfloat16* kh = kc + head_offset;
+    const __nv_bfloat16* vh = vc + head_offset;
     const bool wrapped = sr.wrapped;
     const unsigned slots = sr.slots;
     float m[G], l[G], acc[G][2];
@@ -108,10 +115,19 @@ __device__ __forceinline__ void split_body(const AttentionDims& d, const Prepare
 
     for (unsigned base = k_origin; base < k_end; base += kThreads) {
         const unsigned key = base + t;
-        const bool valid = key >= k_begin && key < k_end;
+        bool valid = key >= k_begin && key < k_end;
+        unsigned slot = 0U;
+        if constexpr (Paged) {
+            if (valid) {
+                const auto physical = lowprec::kv_q::physical_row(pages, key);
+                valid = physical < pages.selection.physical_rows;
+                slot = static_cast<unsigned>(physical);
+            }
+        } else {
+            if (valid) slot = wrapped ? key % slots : key;
+        }
         float s[G];
         if (valid) {
-            const unsigned slot = wrapped ? key % slots : key;
             const uint4* kr = reinterpret_cast<const uint4*>(kh + static_cast<std::size_t>(slot) * row_stride);
             float dot[G];
 #pragma unroll
@@ -169,6 +185,11 @@ __device__ __forceinline__ void split_body(const AttentionDims& d, const Prepare
             unsigned slot = wrapped ? (base + j0) % slots : base + j0;
 #pragma unroll 16
             for (unsigned j = j0; j < n; j += kQuarters) {
+                if constexpr (Paged) {
+                    const auto physical = lowprec::kv_q::physical_row(pages, base + j);
+                    if (physical >= pages.selection.physical_rows) continue;
+                    slot = static_cast<unsigned>(physical);
+                }
                 const __nv_bfloat162 v2 = *reinterpret_cast<const __nv_bfloat162*>(
                     vh + static_cast<std::size_t>(slot) * row_stride + 2U * dp);
                 const float2 vf = __bfloat1622float2(v2);
@@ -177,8 +198,10 @@ __device__ __forceinline__ void split_body(const AttentionDims& d, const Prepare
                     acc[r][0] = fmaf(sp[r][j], vf.x, acc[r][0]);
                     acc[r][1] = fmaf(sp[r][j], vf.y, acc[r][1]);
                 }
-                slot += kQuarters;
-                if (wrapped && slot >= slots) slot -= slots;
+                if constexpr (!Paged) {
+                    slot += kQuarters;
+                    if (wrapped && slot >= slots) slot -= slots;
+                }
             }
         }
         __syncthreads();  // sp is rewritten by the next pass
@@ -246,6 +269,30 @@ __device__ __forceinline__ void split_body(const AttentionDims& d, const Prepare
     if (t == 0) tickets[kvh] = 0U;
 }
 
+template <unsigned G>
+__global__ void __launch_bounds__(kThreads)
+paged_split_kernel(AttentionDims d, const lowprec::kv_q::Lane* lanes, const std::uint64_t* generations,
+                   std::uint32_t* tickets, float* partials, attn_split::SplitLaneLayout layout,
+                   const unsigned* failure) {
+    const unsigned slot = blockIdx.z;
+    const auto& lane = lanes[slot];
+    const auto& a = lane.read;
+    const auto& s = a.selection;
+    if ((failure && *failure != 0U) || lane.generation == 0U || lane.generation != generations[slot] ||
+        a.query_rows != 1U || a.query_position >= d.max_positions || a.window > UINT32_MAX ||
+        !lowprec::kv_q::prepared_paged_bf16(lane, d.heads, d.kv_heads, d.head_dim)) return;
+    const auto pos = static_cast<unsigned>(a.query_position);
+    const auto window = static_cast<unsigned>(a.window);
+    const PreparedBf16Flash prepared{lane.options.bias.logits, lane.options.sinks.logits,
+                                     lane.options.bias.extent, window, false};
+    const SplitRow row{static_cast<const float*>(a.q.data),
+                       static_cast<const __nv_bfloat16*>(a.k.data),
+                       static_cast<const __nv_bfloat16*>(a.v.data), static_cast<float*>(a.output.data),
+                       tickets + layout.lane_ticket(slot), partials + layout.lane_partials(slot),
+                       pos, 0U, 0U, false};
+    split_body<G, true>(d, prepared, row, layout.capacity, {s, 0U});
+}
+
 // One row at the device position: the incumbent entry (same arguments, row 0 of the bias / sink images).
 template <unsigned G>
 __global__ void __launch_bounds__(kThreads)
@@ -306,6 +353,42 @@ attn_split::SplitLaneLayout lane_layout(const AttentionDims& d, std::uint32_t wi
 }
 
 }  // namespace decode_split
+
+std::size_t paged_bf16_split_workspace_bytes(const AttentionDims& d, unsigned lanes) {
+    if (lanes == 0U || lanes > 65535U || d.head_dim != decode_split::kDim || d.kv_heads == 0U ||
+        d.kv_heads > 65535U / lanes || d.heads == 0U || d.heads % d.kv_heads != 0U ||
+        d.heads / d.kv_heads > decode_split::kMaxGroup || d.max_positions == 0U ||
+        d.max_positions > UINT32_MAX - attn_split::kUnit) return 0U;
+    auto layout = decode_split::lane_layout(d, 0U);
+    layout.lane_slots = lanes;
+    if constexpr (sizeof(std::size_t) < sizeof(unsigned long long)) {
+        if (layout.bytes() > SIZE_MAX) return 0U;
+    }
+    return static_cast<std::size_t>(layout.bytes());
+}
+
+cudaError_t attention_decode_paged_split_bf16(const AttentionDims& d, unsigned lanes,
+                                              const lowprec::kv_q::Lane* device_lanes,
+                                              const std::uint64_t* generations, void* workspace,
+                                              std::size_t bytes, cudaStream_t stream, const unsigned* failure) {
+    const auto needed = paged_bf16_split_workspace_bytes(d, lanes);
+    if (!device_lanes || !generations || !workspace || reinterpret_cast<std::uintptr_t>(workspace) % 16U != 0U ||
+        needed == 0U || bytes < needed || !std::isfinite(d.scale)) return cudaErrorInvalidValue;
+    auto layout = decode_split::lane_layout(d, 0U);
+    layout.lane_slots = lanes;
+    auto* tickets = static_cast<std::uint32_t*>(workspace);
+    const auto ticket_bytes = std::size_t{layout.ticket_words()} * sizeof(std::uint32_t);
+    auto* partials = reinterpret_cast<float*>(static_cast<std::uint8_t*>(workspace) + ticket_bytes);
+    if (const auto err = cudaMemsetAsync(tickets, 0, ticket_bytes, stream); err != cudaSuccess) return err;
+    const auto grid = device::decode_geometry::prepared_split(d.kv_heads, layout.capacity, lanes, decode_split::kThreads);
+    const auto kernel = layout.group == 1U ? decode_split::paged_split_kernel<1U> :
+                        layout.group == 2U ? decode_split::paged_split_kernel<2U> :
+                        layout.group == 3U ? decode_split::paged_split_kernel<3U> :
+                                             decode_split::paged_split_kernel<4U>;
+    kernel<<<grid.grid<dim3>(), grid.block<dim3>(), 0U, stream>>>(d, device_lanes, generations, tickets, partials,
+                                                                layout, failure);
+    return cudaGetLastError();
+}
 
 std::size_t decode_split_workspace_bytes(const AttentionDims& d, std::uint32_t window) {
     if (d.kv_heads == 0 || d.heads == 0 || d.heads % d.kv_heads != 0 || d.max_positions == 0) return 0;

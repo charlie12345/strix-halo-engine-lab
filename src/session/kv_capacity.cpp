@@ -71,6 +71,12 @@ KvCapacity::Result KvCapacity::reserve(KvPageLayout layout, std::uint64_t contex
 }
 
 std::uint64_t KvCapacity::reserved_bytes() const { return state_->owner->reserved_bytes(); }
+
+KvCapacity::Credit KvCapacity::reserve_bytes(std::uint64_t bytes) {
+    std::lock_guard lock(state_->mutex);
+    return state_->owner->reserve(bytes);
+}
+
 void KvCapacity::with_optional_cache(const std::function<void(PrefixStateCache&)>& visit) const {
     std::lock_guard lock(state_->mutex);
     visit(*state_->owner);

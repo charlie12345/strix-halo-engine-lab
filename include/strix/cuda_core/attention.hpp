@@ -11,12 +11,37 @@
 #include "strix/cuda_core/types.hpp"
 #include "strix/cuda_core/attention_policy.hpp"  // FlashPipe, FlashTail
 
+namespace strix::lowprec::kv_q { struct Lane; }
+
 namespace strix::cuda_core {
 
 struct AttentionDims {
     std::uint32_t heads = 0, kv_heads = 0, head_dim = 256;  // GQA: q head h reads kv head h / (heads / kv_heads)
     float scale = 1.0f;
     std::uint32_t max_positions = 0;  // KV cache capacity per kv head
+};
+
+// Paged BF16 uses the prepared split reduction order. Resident lane images
+// and their generation array have stable device addresses across replays.
+// Query/output rows are FP32, with contiguous head features. K/V slabs are
+// BF16 [head][physical row][feature]. The caller pins every page it submits.
+[[nodiscard]] std::size_t paged_bf16_split_workspace_bytes(const AttentionDims&, unsigned lanes);
+cudaError_t attention_decode_paged_split_bf16(const AttentionDims&, unsigned lanes,
+                                              const lowprec::kv_q::Lane* device_lanes,
+                                              const std::uint64_t* generations, void* workspace,
+                                              std::size_t bytes, cudaStream_t stream,
+                                              const unsigned* failure = nullptr);
+
+class PreparedPagedBf16Prefill {
+public:
+    [[nodiscard]] static cudaError_t prepare(const AttentionDims&, unsigned lanes, unsigned max_chunk,
+                                               FlashPipe, PreparedPagedBf16Prefill&);
+    [[nodiscard]] cudaError_t enqueue(const lowprec::kv_q::Lane* device_lanes, const std::uint64_t* generations,
+                                      cudaStream_t, const unsigned* failure = nullptr) const;
+private:
+    AttentionDims dims_{};
+    unsigned lanes_ = 0, max_chunk_ = 0;
+    FlashPipe pipe_ = FlashPipe::pad2;
 };
 
 // KV cache BF16, layout [kv_head][max_positions][head_dim] (one buffer each for K and V).
@@ -150,7 +175,8 @@ inline constexpr std::uint32_t kPreparedFlashBiasAheadMinWindow = 256;
 cudaError_t kv_store_prepared_bf16(const AttentionDims& d, const float* k, const float* v,
                                    __nv_bfloat16* k_cache, __nv_bfloat16* v_cache, std::uint32_t pos0,
                                    std::uint32_t rows, bool wrapped, cudaStream_t stream,
-                                   const std::uint32_t* device_position = nullptr);
+                                   const std::uint32_t* device_position = nullptr,
+                                   std::uint32_t retained_window = 0, unsigned* failure = nullptr);
 
 // Validate the prepared binding before enqueuing any cache writes.
 [[nodiscard]] bool can_launch_prepared_bf16_flash(const AttentionDims& d, const PreparedBf16Flash& prepared,
@@ -162,6 +188,9 @@ cudaError_t kv_store_prepared_bf16(const AttentionDims& d, const float* k, const
 // [row][head][dim] and BF16 K/V [slot][kv_head][dim]. Store the chunk's own K/V
 // before launch. A wrapped cache must fit the whole live prefix of the chunk.
 // FP32 online softmax and BF16 PV operands. Relative bias is added after QK scaling.
+// A device position can address either one causal row or a whole bidirectional
+// block at replay. The caller must stage valid K/V and attest the replay position
+// fits the cache. An out-of-bounds bidirectional block writes no output.
 cudaError_t attention_prefill_prepared_bf16(const AttentionDims& d, const PreparedBf16Flash& prepared,
                                             const float* q, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
                                             std::uint32_t pos0, std::uint32_t rows, float* out, cudaStream_t stream,

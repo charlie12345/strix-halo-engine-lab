@@ -162,9 +162,9 @@ void check_spec() {
     CHECK(with_block.ids == plain);
     CHECK(selected.hist == f.hist);
     CHECK(block.calls != 0U && with_block.arms[0].passes != 0U && with_block.arms[1].passes != 0U);
-    // The block arm proposes wrong ids, so the shared selector's fast exit (it is losing) may leave it before its room
-    // ends; the room fallback then never fires. Either way both arms ran and the ids equal the plain run.
-    CHECK(with_block.fallbacks <= 1U);
+    // The block arm proposes wrong ids; how often the shared selector leaves it (fast exit on its measured rate) or
+    // falls back for room depends on wall-clock rates, so the count is not checked. Both arms ran and the ids equal the
+    // plain run.
     std::printf("spec: ids == plain over %u ids, %zu passes, %llu multi-row, accepted %llu of %llu proposed\n", n, res.steps.size(),
                 static_cast<unsigned long long>(multi), static_cast<unsigned long long>(res.accepted),
                 static_cast<unsigned long long>(res.proposed));

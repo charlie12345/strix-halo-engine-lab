@@ -1,9 +1,15 @@
 #pragma once
-
-#include "ernie/hip/dspark_device.hpp"
+// ERNIE DSpark on rank 1, in the one DSpark home (src/dspark_common): the follower hooks of the pair protocol bound to the
+// shared strix/spec/dspark_block_forward.hpp. The taps STAY ON THE DEVICE: the observer of the target forward writes the
+// BF16 stream mean of each tap layer into the drafter's position slots (one kernel per tap layer, no download, no fence);
+// a commit only moves the frontier; the projection into the draft rings runs at the next proposal, so a decode on another
+// arm pays the tap kernels only. The observer detaches when DSpark cannot draft any more (past its ring positions) or
+// when the lead retires the arm (set_live(false): the frontier is then stale and the arm stays off for the request).
+#include "dspark_common/ernie_dspark_device.hpp"
 #include "ernie/hip/rank_device.hpp"
-#include "strix/ernie/dspark_forward.hpp"
+#include "strix/spec/dspark_block_forward.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <optional>
 
@@ -34,31 +40,35 @@ public:
     }
     ~DsparkBinding() { rank_.observe_draft({}); }
 
+    // The lead's arm choice (pair protocol): false retires DSpark for the rest of the request (observer detached).
+    void set_live(bool live) {
+        if (live || !binding_) return;
+        detach();
+    }
+
     pair::FollowerDraft hooks() {
         if (!binding_) return {};
         return {
             [this](std::uint32_t prompt) {
                 binding_->reset();
-                collected_ = 0;
-                const bool active = prompt != 0U && binding_->can_draft(prompt);
-                if (active) {
-                    rank_.observe_draft([this](unsigned layer, const float*, const float* block, unsigned rows) {
-                        collect(layer, block, rows);
-                    });
-                } else rank_.observe_draft({});
-                return active;
+                write_ = 0;
+                live_ = prompt != 0U && binding_->can_draft(prompt);
+                if (live_) attach();
+                else rank_.observe_draft({});
+                return live_;
             },
             [this](std::uint32_t position, std::uint32_t keep) {
-                if (keep != 0U && binding_->can_draft(std::uint64_t{position} + keep)) {
-                    binding_->committed(std::span<const float>(taps_).first(std::size_t{keep} * dspark::kTapWidth),
-                                        keep, position);
-                } else if (keep != 0U) {
-                    rank_.observe_draft({});
+                if (!live_ || keep == 0U) return;
+                if (binding_->can_draft(std::uint64_t{position} + keep)) {
+                    binding_->committed(keep, position);
+                    write_ = position + keep;  // the next window starts at the frontier (rejected slots are rewritten)
+                } else {
+                    detach();
                 }
-                collected_ = 0;
             },
             [this](std::span<const float> embedding, std::uint32_t anchor, std::uint32_t position,
                    std::span<std::uint32_t> ids) {
+                if (!live_) throw std::logic_error("ernie draft: proposal after the drafter was retired");
                 embedding_ = embedding.first(kHidden);
                 if (embedding.size() == 2U * kHidden) std::ranges::copy(embedding.last(kHidden), noise_.begin());
                 spec::ParallelBlockDrafter drafter(dspark_block_policy, *binding_);
@@ -69,31 +79,32 @@ public:
                 std::ranges::copy(proposals, ids.begin());
                 embedding_ = {};
             },
+            [this](bool live) { set_live(live); },  // the lead retired the model arm (WindowOp::live)
         };
     }
 
 private:
-    void collect(unsigned layer, const float* block, unsigned rows) {
-        const auto tap = std::ranges::find(dspark_taps, static_cast<std::int32_t>(layer));
-        if (tap == dspark_taps.end()) return;
-        streams_.resize(std::size_t{rows} * kFlat);
-        taps_.resize(std::size_t{collected_ + rows} * dspark::kTapWidth);
-        check(hipMemcpyAsync(streams_.data(), block, streams_.size() * sizeof(float), hipMemcpyDeviceToHost,
-                             rank_.stream()), "draft tap download");
-        check(hipStreamSynchronize(rank_.stream()), "draft tap sync");
-        const auto offset = static_cast<std::size_t>(tap - dspark_taps.begin()) * kHidden;
-        for (unsigned row = 0; row < rows; ++row)
-            dspark::tap_mean_bf16(std::span<const float>(streams_).subspan(std::size_t{row} * kFlat, kFlat),
-                                std::span<float>(taps_).subspan(std::size_t{collected_ + row} * dspark::kTapWidth + offset, kHidden));
-        if (layer == static_cast<unsigned>(dspark_taps.back())) collected_ += rows;
+    void attach() {
+        rank_.observe_draft([this](unsigned layer, const float*, const float* block, unsigned rows) {
+            const auto tap = std::ranges::find(dspark_taps, static_cast<std::int32_t>(layer));
+            if (tap == dspark_taps.end()) return;
+            if (std::uint64_t{write_} + rows > kPositions) return;  // no slot: the commit that reaches it detaches
+            device_->write_taps(static_cast<unsigned>(tap - dspark_taps.begin()), block, rows, write_);
+            if (layer == static_cast<unsigned>(dspark_taps.back())) write_ += rows;  // prompt windows follow each other
+        });
+    }
+    void detach() {
+        rank_.observe_draft({});
+        live_ = false;
     }
 
     HipRank& rank_;
     std::unique_ptr<DsparkDevice> device_;
-    std::optional<dspark::BlockForwardBinding<DsparkDevice>> binding_;
-    unsigned collected_ = 0;
+    std::optional<spec::dspark::BlockForwardBinding<DsparkDevice>> binding_;
+    unsigned write_ = 0;  // position of the next target row the observer sees
+    bool live_ = false;
     std::span<const float> embedding_;
-    std::vector<float> noise_, streams_, taps_;
+    std::vector<float> noise_;
 };
 
 }  // namespace strix::ernie::device

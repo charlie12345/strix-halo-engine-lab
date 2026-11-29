@@ -1,8 +1,12 @@
 #pragma once
-// ERNIE 5.5 Flash Preview DSpark drafter on the device (model adapter on the shared families; rank 1, the rank that holds the
-// tapped layers 40/41/42 and the lm_head). The Device of ernie/dspark_forward.hpp (BlockForwardBinding):
+// ERNIE 5.5 Flash Preview DSpark drafter on the device, in the one DSpark home (src/dspark_common, next to the DeepSeek /
+// MiniMax Markov kernels; model adapter on the shared families; rank 1, the rank that holds the tapped layers 40/41/42 and
+// the lm_head). The Device of the shared strix/spec/dspark_block_forward.hpp (BlockForwardBinding):
 //
-//   append_context(taps, rows, first)  f = RMS(B(W_feat . concat(a_0, a_1, a_2)), w_feat) per committed row (FP8 feature
+//   write_taps(tap, block, rows, first) the target's stream rows of a tap layer -> the BF16 stream mean in the tap slots
+//                                      of positions [first, first+rows) (device kernel, dspark_common/tap_mean_device.hpp;
+//                                      no host copy, no fence; a rejected row's slot is rewritten by the next window).
+//   append_context(first, rows)        f = RMS(B(W_feat . concat(a_0, a_1, a_2)), w_feat) per committed row (FP8 feature
 //                                      projection on the shared row sweep), then per block i the key/value row
 //                                      c_i = RMS(B(W_kv_i f), w_kv_i) with the draft RoPE at the row's true position into
 //                                      the block's own cache (AttentionLayer::context_rows).
@@ -11,11 +15,14 @@
 //                                      FfnLayer, all under "model.mtp.I."), the mtp head closure (hc_head_*, model.mtp.norm)
 //                                      and the shared lm_head: the base logits z_j of the seven rows, once.
 //   select(row, prev)                  b = markov_w2 . markov_w1[:, prev]; scores = z_row + b; MultiMax (shared hinges) once;
-//                                      the first maximum. Markov rows are read in order by the binding (prev = last pick).
+//                                      the first maximum by the shared device argmax (core::ResidentGreedy; one id to
+//                                      the host, never the scores). Markov rows are read in order by the binding (prev = last pick).
 //
 // Every operator is a shared family call (dense row sweep, hc_core, ops/norm, row_transforms, the ERNIE attention / FFN
 // classes bound to the drafter's tensors); no kernel body lives here. The embedding rows of the target live on rank 0: the
 // caller provides them (Embedder), the draft path asks for the anchor's row and reuses the constant noise row.
+#include "core/resident_greedy.hpp"
+#include "dspark_common/tap_mean_device.hpp"
 #include "ernie/hip/attention_device.hpp"
 #include "ernie/hip/block_device.hpp"
 #include "ernie/hip/ffn_device.hpp"
@@ -41,7 +48,7 @@ public:
     using Embedder = std::function<void(std::uint32_t id, std::span<float> row)>;
 
     DsparkDevice(Weights& w, Embedder embed, unsigned positions, std::uint32_t fill_token, hipStream_t stream)
-        : embed_(std::move(embed)), fill_token_(fill_token), s_(stream),
+        : embed_(std::move(embed)), fill_token_(fill_token), positions_(positions), s_(stream),
           proj_(&w.matrix("model.mtp.feature_projection.weight")), feature_gain_(gain_bits(w, "model.mtp.feature_norm.weight")),
           head_fn_(fn_rows(w, "model.mtp.mhc_contract.hc_head_fn", kStreams)),
           head_base_(w.vector("model.mtp.mhc_contract.hc_head_base", kStreams)),
@@ -78,11 +85,11 @@ public:
         bias_ = dev<float>(vocab_);
         scores_ = dev<float>(vocab_);
         e_ = dev<float>(kRank);
-        f_in_ = dev<float>(std::size_t{kContextChunk} * kTapWidth);
+        taps_ = dev<float>(std::size_t{positions} * kTapWidth);  // one tap slot per ring position
+        greedy_ = std::make_unique<core::ResidentGreedy>(1U, vocab_);
         f_ = dev<float>(std::size_t{kContextChunk} * kHidden);
         f_norm_ = dev<float>(std::size_t{kContextChunk} * kHidden);
         stage_.resize(std::size_t{kBlock} * kFlat);
-        host_scores_.resize(vocab_);
     }
     DsparkDevice(const DsparkDevice&) = delete;
     DsparkDevice& operator=(const DsparkDevice&) = delete;
@@ -99,18 +106,26 @@ public:
     }
     [[nodiscard]] unsigned vocab() const { return vocab_; }
 
-    void append_context(std::span<const float> taps, unsigned rows, unsigned first) {
+    // Tap layer `tap` (index into dspark_taps) of a target window: block = its stream rows [rows][4][4096] on the device.
+    void write_taps(unsigned tap, const float* block, unsigned rows, unsigned first) {
+        if (tap >= dspark_taps.size() || std::uint64_t{first} + rows > positions_)
+            throw std::invalid_argument("ERNIE dspark: tap slot outside the ring positions");
+        check(::strix::dspark::taps::enqueue_stream_mean_bf16<kStreams>(block, rows, kHidden,
+                                                               taps_ + std::size_t{first} * kTapWidth + std::size_t{tap} * kHidden,
+                                                               kTapWidth, s_), "dspark tap mean");
+    }
+
+    // The committed rows [first, first+rows) from their tap slots into the rings (stream order, no fence).
+    void append_context(unsigned first, unsigned rows) {
+        if (std::uint64_t{first} + rows > positions_) throw std::invalid_argument("ERNIE dspark: context past the tap slots");
         for (unsigned done = 0; done < rows;) {
             const unsigned n = std::min(kContextChunk, rows - done);
-            check(hipMemcpyAsync(f_in_, taps.data() + std::size_t{done} * kTapWidth, std::size_t{n} * kTapWidth * sizeof(float),
-                                 hipMemcpyHostToDevice, s_), "dspark taps upload");
-            check(linear<true>(*proj_, f_in_, f_, n, s_), "dspark feature projection");
+            check(linear<true>(*proj_, taps_ + std::size_t{first + done} * kTapWidth, f_, n, s_), "dspark feature projection");
             const norm::Bf16RmsRows rms{f_, feature_gain_, f_norm_, n, kHidden, kHidden, kHidden};
             check(norm::enqueue_rms_bf16_rows(rms, kHcEps, norm::RmsRowsReduction::parallel, s_), "dspark feature norm");
             for (auto& a : attention_) check(a->context_rows(f_norm_, n, first + done, s_), "dspark context rows");
             done += n;
         }
-        check(hipStreamSynchronize(s_), "dspark context sync");  // the host taps may be reused by the caller
     }
 
     void run_block(std::span<const std::uint32_t> ids, unsigned anchor) {
@@ -150,10 +165,11 @@ public:
         check(core::row_transforms::elements(vocab_, core::row_transforms::Add{logits_ + std::size_t{row} * vocab_, bias_, scores_}, s_),
               "dspark markov sum");
         check(core::enqueue_logit_hinges(1U, vocab_, scores_, hinges_, true, s_), "dspark multimax");
-        check(hipMemcpyAsync(host_scores_.data(), scores_, host_scores_.size() * sizeof(float), hipMemcpyDeviceToHost, s_),
-              "dspark scores download");
+        greedy_->enqueue(std::span<const float>(scores_, vocab_), s_);
         check(hipStreamSynchronize(s_), "dspark select sync");
-        return first_argmax(host_scores_);
+        const auto id = greedy_->token(0);
+        if (id == ::strix::head_argmax::kNone) throw std::runtime_error("ERNIE dspark: no finite draft score");
+        return id;
     }
 
 private:
@@ -175,6 +191,7 @@ private:
 
     Embedder embed_;
     std::uint32_t fill_token_;
+    unsigned positions_;
     hipStream_t s_;
     const Matrix* proj_;
     const std::uint16_t* feature_gain_;
@@ -189,11 +206,12 @@ private:
     std::vector<std::unique_ptr<FfnLayer>> ffn_;
     core::LinearQuadraticHinges hinges_{};
     unsigned vocab_ = 0;
-    std::vector<float> w1t_, stage_, host_scores_, fill_;
+    std::vector<float> w1t_, stage_, fill_;
+    std::unique_ptr<core::ResidentGreedy> greedy_;  // the shared device argmax of select()
     Mix* fp_mix_ = nullptr;
     float* fp_partial_ = nullptr;
     float *streams_ = nullptr, *next_ = nullptr, *x_ = nullptr, *branch_ = nullptr, *collapsed_ = nullptr, *row_ = nullptr,
-          *logits_ = nullptr, *bias_ = nullptr, *scores_ = nullptr, *e_ = nullptr, *f_in_ = nullptr, *f_ = nullptr, *f_norm_ = nullptr;
+          *logits_ = nullptr, *bias_ = nullptr, *scores_ = nullptr, *e_ = nullptr, *taps_ = nullptr, *f_ = nullptr, *f_norm_ = nullptr;
     std::vector<void*> owned_;
     std::size_t bytes_ = 0;
 };

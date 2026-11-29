@@ -4606,7 +4606,8 @@ if(STRIX_ENABLE_HIP_RUNTIME)
             HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
         # ERNIE pair rank runner: native device forward on shared families (src/ernie/hip), seam over the pair link
         add_executable(strix-ernie-rank apps/ernie_rank_main.hip)
-        target_link_libraries(strix-ernie-rank PRIVATE strix_ernie_engine strix_hc strix_tiled_core strix_dist strix_serve)
+        target_link_libraries(strix-ernie-rank PRIVATE strix_ernie_engine strix_hc strix_tiled_core strix_dist strix_serve
+            strix_hip_runtime)  # shared device argmax (core::ResidentGreedy) of the verify rows and the DSpark pick
         target_include_directories(strix-ernie-rank PRIVATE include src)
         strix_target_warnings(strix-ernie-rank)
         target_compile_options(strix-ernie-rank PRIVATE -O3 -mno-wavefrontsize64 -ffp-contract=off -fno-fast-math)
@@ -4616,7 +4617,7 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         # serve shell by cmake/StrixErnieServe.cmake
         add_library(strix_ernie_hip_session STATIC src/ernie/serve/hip_session.hip)
         target_link_libraries(strix_ernie_hip_session PUBLIC strix_ernie_engine strix_hc strix_tiled_core
-            strix_dist strix_serve)
+            strix_dist strix_serve strix_hip_runtime)
         target_include_directories(strix_ernie_hip_session PUBLIC include src)
         strix_target_warnings(strix_ernie_hip_session)
         target_compile_options(strix_ernie_hip_session PRIVATE -O3 -mno-wavefrontsize64 -ffp-contract=off -fno-fast-math)

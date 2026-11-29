@@ -21,12 +21,14 @@ each contribute eight rows. Longer segments are rejected before state changes.
 DSpark plans its windows inside the same step budget (`BatchSpecOptions::max_rows`
 0 = the forward's `row_limit()`): at eight requests each one keeps its row plus
 up to one draft row on average, where an eight-row step left no row for a draft.
-The serve cap on drafting requests defaults to `serve::drafting_lanes(rows)`
-(eight at sixteen rows, four at eight). The shared gate/up SwiGLU pair launches
+The shared selector can choose DSpark, copy or plain decode when there is room
+for verification. At eight one-row anchors an eight-row step has no spare row.
+The shared gate/up SwiGLU pair launches
 take at most eight rows each, so a wider step is two launches of the same plans.
 
-The batch runner accepts `--n` up to 16 (`--mode spec` up to eight requests, now inside a sixteen-row step). Planners
-must pass the forward's runtime limit as the third argument of `plan_step()`;
+The batch runner accepts `--n` up to 16. Automatic mode uses plain batch when any
+requested batch exceeds eight requests, the limit of explicit `--mode spec`.
+Planners must pass the forward's runtime limit as the third argument of `plan_step()`;
 the default argument retains the eight-row schedule. Each prompt segment is
 still bounded to eight rows.
 
@@ -41,7 +43,8 @@ their existing semantics.
 For serving, the initial control block remains 512 bytes. Only a step above
 eight rows exchanges a further 64 bytes containing rows 8 through 15. The hello
 checks that both ranks agree on the row-limit flag. `--slots` can be up to
-sixteen; `--prompt-rows` remains bounded to eight.
+sixteen. Serving above eight slots uses plain batch. `--prompt-rows` remains
+bounded to eight.
 
 Qualification: native product tests and focused CPU tests pass; four-layer
 two-rank emulation passes at nine through sixteen requests (each request's tokens,

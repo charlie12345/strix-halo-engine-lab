@@ -122,7 +122,6 @@
 #include "strix/deepseek41_prefill.hpp"
 #include "strix/deepseek41_prefix_cache.hpp"
 #include "strix/serve/prefill_group.hpp"
-#include "strix/serve/row_budget.hpp"
 #include "strix/serve/batch_sampling.hpp"
 #include "strix/serve/job_sampling.hpp"
 #include "strix/ds41_fast_profile.hpp"
@@ -155,6 +154,9 @@
 #include "strix/serve/cycle_receipt.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/serve/deepseek_chat.hpp"
+#include "strix/serve/cohort_session.hpp"
+#include "strix/serve/replicated_cohort.hpp"
+#include "deepseek41/serve/ds41_cohort.hpp"
 #include "strix/serve/engine.hpp"
 #include "strix/serve/http_server.hpp"
 #include "strix/serve/json.hpp"
@@ -238,14 +240,17 @@ struct Args : strix::deepseek41::ServeCachePolicy {
     // DSpark windows inside the batch steps (--dspark DSPARK.gguf): the drafter on rank 0, one drafting context per slot
     std::string dspark, dspark_window = "controller", dspark_vocab = "full";
     std::uint32_t dspark_ranks = 2;  // 2 (default since P17.2): a drafter on each rank, requests draft on rank slot % 2; 1: rank 0
-    // --dspark-max-inflight: draft only while <= N requests are in flight (0: always). Unset: every request that can hold
-    // its row plus a draft in one step (serve::drafting_lanes of the step rows: 4 at 8 rows, 8 at the model's 16).
-    std::uint32_t dspark_max_inflight = UINT32_MAX;
+    std::uint32_t dspark_max_inflight = 0;  // --dspark-max-inflight: draft only while <= N requests are in flight (0: always)
+    bool lookup = true, no_spec = false;
     std::uint32_t dspark_seed_rows = 128;  // the device prefill keeps the inputs of its last rows for the drafter (0: none)
     std::string hetero_listen, hetero_token;  // split decode (ds41_hetero_stage.hpp)
     std::uint32_t hetero_cut = 22, hetero_groups = 2;
     std::string deploy;
     bool deploy_check = false;
+    // --serve-route native|cohort (both ranks): cohort = the shared multi-request decoder (CohortSession over
+    // CohortDecoder, ReplicatedCohort on the pair, the shared KV home when --prefix-cache-mb is set) instead of the
+    // native lead / follow scheduler. Text requests, greedy.
+    bool cohort = false;
     std::shared_ptr<const strix::deploy::Spec> deploy_spec;
     std::shared_ptr<const strix::deploy::Plan> deployment_plan;
 };
@@ -1183,6 +1188,22 @@ public:
                                 std::uint32_t stable = 0, std::shared_ptr<const strix::session::EmbedTable> embeds = {},
                                 bool sample = false, strix::TokenSampler* sampler = nullptr) {
         return std::make_unique<Task>(*this, slot, prompt, hit, insert, stable, std::move(embeds), sample, sampler);
+    }
+    // --serve-route cohort: the prompt rows `tokens` after the state `slot` holds (positions [0, history.size()), a
+    // multiple of the window rows): the slot's state continues in the device prefill (import + extend, every row and the
+    // final state those of one run of the whole prompt) and goes back into the slot. Returns the greedy id of the last row.
+    std::uint32_t continue_slot(std::uint32_t slot, const std::vector<std::uint32_t>& history, std::span<const std::uint32_t> tokens) {
+        auto st = fwd_.export_state(slot);
+        if (st.position != history.size()) throw std::logic_error("cohort prefill: slot history out of step");
+        st.tokens = history;
+        prefill_->import_state(st);
+        const auto r = prefill_->extend(tokens);
+        auto out = prefill_->export_state();
+        out.tokens = history;
+        out.tokens.insert(out.tokens.end(), tokens.begin(), tokens.end());
+        out.next_token = r.next_token;
+        fwd_.import_state(slot, out);
+        return r.next_token;
     }
     // One dummy prompt through the device prefill on both ranks (first launches, scratch first touch). Nothing enters
     // the prefix cache or a slot; the next run is a fresh sequence.
@@ -2290,13 +2311,17 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
     std::unique_ptr<strix::deepseek41::BatchSpeculator> spec;
     std::uint64_t dspark_free_before = 0;
     double hetero_step_seconds = 0.0;  // split decode: the wall of the last batch step
-    if (!a.dspark.empty()) {
-        const auto w = strix::ds41::dspark::load_weights(a.model, a.dspark);
-        const auto free_before = dspark_free_before = fwd.device_memory().first;
-        drafter = std::make_unique<strix::ds41::dspark::DeviceDrafter>(w->weights);
+    if (!a.dspark.empty() || a.lookup) {
+        std::unique_ptr<strix::ds41::dspark::LoadedWeights> w;
+        if (!a.dspark.empty()) {
+            w = strix::ds41::dspark::load_weights(a.model, a.dspark);
+            dspark_free_before = fwd.device_memory().first;
+            drafter = std::make_unique<strix::ds41::dspark::DeviceDrafter>(w->weights);
+        }
         strix::deepseek41::BatchSpecOptions so;
         so.vocabulary = a.dspark_vocab;
         so.prompt_rows = a.prompt_rows;
+        so.lookup = a.lookup;
         so.align = a.prefix_session ? a.prefix_block : 0U;
         if (a.dspark_ranks == 2U) {
             so.world = 2U;
@@ -2307,9 +2332,9 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
         if (a.dspark_window.rfind("fixed:", 0) == 0) so.fixed_rows = static_cast<std::uint32_t>(std::stoul(a.dspark_window.substr(6)));
         if (stage) so.step_seconds = [&] { return hetero_step_seconds; };  // the split step's wall (FRONT wait, forward, TAIL)
         so.calib = serve_warm_on() && stage == nullptr;  // with the warm-up (split decode skips it)
-        spec = std::make_unique<strix::deepseek41::BatchSpeculator>(fwd, *drafter, a.slots, so);
-        log_dspark_memory(0U, w->weights, a, free_before, fwd.device_memory().first);
-        std::cerr << "strix serve: DSpark windows in the batch steps (drafter " << a.dspark << ", window " << a.dspark_window << ", ranks "
+        spec = std::make_unique<strix::deepseek41::BatchSpeculator>(fwd, drafter.get(), a.slots, so);
+        if (w) log_dspark_memory(0U, w->weights, a, dspark_free_before, fwd.device_memory().first);
+        std::cerr << "strix serve: verified batch windows (drafter " << (w ? a.dspark : "copy") << ", window " << a.dspark_window << ", ranks "
                   << a.dspark_ranks << ", drafting while <= " << a.dspark_max_inflight << " requests in flight (0: always))" << std::endl;
     }
     const auto prefill_owner = make_prefill(a.prefill_rows);  // after the drafter (follow() does the same)
@@ -3366,8 +3391,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
                 const std::uint64_t room = a.context > r->seq.position + 1U ? a.context - r->seq.position - 1U : 1U;
                 remaining.push_back(static_cast<std::uint32_t>(std::max<std::uint64_t>(1U, std::min(left, room))));
             }
-            // the drafting cap: above N requests in flight the steps are plain (DSpark gains little there and delays
-            // the prefills of new requests: campaign P17.1, C8 TTFT +45 %)
+            // A configured inflight cap limits DSpark proposals. Copy uses the same step row budget.
             spec->allow_drafts(a.dspark_max_inflight == 0U || running.size() <= a.dspark_max_inflight);
             planned = spec->plan(seqs, remaining);
         } else {
@@ -4224,6 +4248,281 @@ std::uint32_t auto_prefill_rows(const Args& a, BatchForward& fwd, strix::dist::C
 
 #include "deepseek41_deploy.inc"
 
+// --serve-route cohort: the shared serving path. The engine operations of the DeepSeek cohort decoder
+// (src/deepseek41/serve/ds41_cohort.hpp) over this rank's batch forward and device prefill; every call is collective on
+// the pair (rank 0's ReplicatedCohort sends each call before making it, rank 1's follow_cohort makes the same call).
+struct CohortEngineOps {
+    BatchForward& fwd;
+    SlotPrefill& device;
+    Watchdog& dog;
+    std::uint32_t context = 0;
+    std::vector<std::vector<std::uint32_t>> hist;  // the ids each slot's state holds, positions [0, position)
+    std::vector<BatchRow> step_rows;
+    std::vector<std::uint32_t> ids;
+    StepProfile profile{};  // the native route's per-row-count step profile (printed at stop)
+    // host time between consecutive steps while busy (gaps under 1 s): the shared scheduler's cost per step
+    double between_s = 0.0;
+    std::uint64_t between_n = 0;
+    std::chrono::steady_clock::time_point last_end{};
+    std::vector<std::vector<std::uint32_t>> group_prompts;  // the members of the last grouped prompt pass
+
+    void reserve(std::uint32_t slot) {
+        if (!fwd.reserve(slot, context)) throw std::runtime_error("cohort route: no KV room for slot " + std::to_string(slot));
+        hist.at(slot).clear();
+    }
+    void release(std::uint32_t slot) {
+        fwd.release(slot);
+        hist.at(slot).clear();
+    }
+    std::span<const std::uint32_t> step(std::span<const strix::deepseek41::serve::CohortRow> r) {
+        step_rows.clear();
+        for (const auto& row : r) {
+            step_rows.push_back(BatchRow{row.slot, row.token});
+            hist.at(row.slot).push_back(row.token);
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        if (last_end != std::chrono::steady_clock::time_point{}) {
+            const double gap = std::chrono::duration<double>(t0 - last_end).count();
+            if (gap < 1.0) between_s += gap, ++between_n;
+        }
+        const auto& t = fwd.step(step_rows);
+        last_end = std::chrono::steady_clock::now();
+        profile.add(fwd.last_stats());
+        dog.progress();
+        ids.assign(t.begin(), t.end());
+        return ids;
+    }
+    void commit(std::uint32_t slot, std::uint32_t kept) {
+        fwd.commit(slot, kept);
+        hist.at(slot).resize(fwd.position(slot));
+    }
+    [[nodiscard]] std::uint32_t route_class(std::uint64_t rows) const {
+        return device.route_class(static_cast<std::uint32_t>(std::min<std::uint64_t>(rows, context)));
+    }
+    // Grouped whole prompts into fresh reserved slots: ONE DevicePrefill::run_group pass (the private lead's group).
+    void prefill_group(std::span<const std::uint32_t> slots, std::span<const std::span<const std::uint32_t>> prompts,
+                       std::span<std::uint32_t> firsts) {
+        group_prompts.assign(prompts.size(), {});
+        std::vector<SlotPrefill::GroupMember> members(slots.size());
+        for (std::size_t i = 0; i < slots.size(); ++i) {
+            group_prompts[i].assign(prompts[i].begin(), prompts[i].end());
+            members[i].slot = slots[i];
+            members[i].prompt = &group_prompts[i];
+        }
+        const auto outs = device.run_group(members, std::vector<bool>(slots.size(), false));
+        for (std::size_t i = 0; i < slots.size(); ++i) {
+            firsts[i] = outs.at(i).next_token;
+            hist.at(slots[i]) = group_prompts[i];
+        }
+        dog.progress();
+    }
+    std::uint32_t prefill(std::uint32_t slot, std::span<const std::uint32_t> tokens, std::uint64_t at) {
+        auto& h = hist.at(slot);
+        if (h.size() != at) throw std::logic_error("cohort route: prefill out of step with the slot");
+        if (at == 0U) {  // a fresh prompt: the device prefill in its default pieces (no prefix cache on this route)
+            const std::vector<std::uint32_t> prompt(tokens.begin(), tokens.end());
+            const auto out = device.run(slot, prompt, strix::deepseek41::PrefixLookup{}, false);
+            h = prompt;
+            dog.progress();
+            return out.next_token;
+        }
+        // after a restored state: step rows up to the next window boundary (the device prefill continues a state only
+        // there), then the device prefill continues the slot's state with the rest
+        constexpr std::uint32_t window = BatchForward::max_rows;
+        std::uint32_t next = 0;
+        std::size_t used = 0;
+        const auto lead = static_cast<std::size_t>((window - at % window) % window);
+        if (lead != 0U) {
+            used = std::min(lead, tokens.size());
+            std::vector<strix::deepseek41::serve::CohortRow> seg;
+            for (std::size_t i = 0; i < used; ++i) seg.push_back({slot, tokens[i]});
+            const auto t = step(seg);
+            next = t.back();
+        }
+        if (used < tokens.size()) {
+            const auto rest = tokens.subspan(used);
+            next = device.continue_slot(slot, h, rest);
+            h.insert(h.end(), rest.begin(), rest.end());
+            dog.progress();
+        }
+        return next;
+    }
+    // The slot's whole attention state at its position (the shared KV home's lane state on this rank).
+    strix::session::RankState capture(std::uint32_t slot) {
+        auto st = fwd.export_state(slot);
+        st.tokens = hist.at(slot);
+        const std::uint64_t bytes = st.bytes() + st.tokens.size() * 4U;
+        return {std::make_shared<const strix::deepseek41::AttentionState>(std::move(st)), bytes};
+    }
+    bool restore(std::uint32_t slot, const strix::session::RankState& state, std::uint64_t rows) {
+        const auto& st = *static_cast<const strix::deepseek41::AttentionState*>(state.owner.get());
+        if (st.position != rows || st.tokens.size() != rows || fwd.capacity(slot) <= st.position) return false;
+        fwd.import_state(slot, st);
+        hist.at(slot) = st.tokens;
+        return true;
+    }
+};
+
+void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Watchdog& dog, const PrefillFactory& make_prefill,
+                  std::uint32_t rank) {
+    namespace dsv = strix::deepseek41::serve;
+    if (!a.device_prefill || !a.vision.empty() || !a.hetero_listen.empty() || a.import_frames_port != 0U || a.session_explicit)
+        throw std::invalid_argument("--serve-route cohort serves text requests on the device prefill path: no --vision, "
+                                    "--hetero-listen, --import-frames or session options on this route");
+    if (!a.dspark.empty())
+        std::fprintf(stderr, "rank %u: cohort route: DSpark windows are not bound to the shared decoder yet; drafts are the "
+                             "lanes' context copies\n", rank);
+    auto prefill = make_prefill(a.prefill_rows);  // both ranks at the same point, as lead() / follow()
+    if (!prefill) throw std::logic_error("cohort route: no device prefill");
+    // grouped short prompts: both ranks agree the pair minimum at the same point as lead() / follow() (before warm-up)
+    const auto group_pair = pair_group_agreement(fwd, prefill_group_policy(),
+                                                 serve::qualify_fast(prefill->group_capacity(), prefill_group_policy(),
+                                                                     strix::ds41::kGroupFastQualified));
+    warm_up(a, fwd, prefill.get(), nullptr, dog, rank);
+    CohortEngineOps ops{fwd, *prefill, dog, a.context, std::vector<std::vector<std::uint32_t>>(a.slots), {}, {}, {}, 0.0, 0U, {}, {}};
+    const auto print_profile = [&ops, rank] {
+        ops.profile.print(rank);
+        std::fprintf(stderr, "rank %u: cohort route between steps %.2f ms over %llu busy gaps\n", rank,
+                     ops.between_n ? 1e3 * ops.between_s / static_cast<double>(ops.between_n) : 0.0,
+                     static_cast<unsigned long long>(ops.between_n));
+    };
+    dsv::CohortDecoderConfig cc;
+    cc.slots = a.slots;
+    cc.capacity = a.context;
+    cc.row_limit = fwd.row_limit();
+    cc.window_rows = BatchForward::max_rows;
+    cc.max_draft = a.no_spec ? 0U : BatchForward::max_rows - 1U;
+    if (group_pair.policy.groups()) {
+        cc.group = group_pair.capacity;
+        cc.group_policy = group_pair.policy;
+    }
+    auto local = dsv::make_ds41_cohort(ops, cc);
+    serve::ReplicaOptions replica;
+    replica.local_ops = true;          // commit and release touch rank-local state only (positions, slot room)
+    replica.collective_reads = false;  // greedy picks come from the forward on both ranks; no score reads, no drafter
+    // GPU-direct: a receive posted early for a guessed next exchange must not outlive an idle period (the driver's DMA
+    // deadline resets the host interface): both ranks quiesce at each idle keepalive and after the last message, as the
+    // native lead's quiesce command does when it goes idle.
+    const bool comm_direct = comm.device_exchange() != nullptr;
+    if (comm_direct) replica.on_keepalive = [&fwd] { fwd.quiesce(); };
+    std::fprintf(stderr, "rank %u: cohort route (shared decoder) slots %u rows %u window %u drafts %u retain %llu MiB group %s "
+                         "(members %llu, rows %llu, short rows %u)\n", rank,
+                 cc.slots, cc.row_limit, cc.window_rows, cc.max_draft, static_cast<unsigned long long>(a.prefix_cache_mb),
+                 cc.group.members >= 2U ? "auto" : "off", static_cast<unsigned long long>(cc.group.members),
+                 static_cast<unsigned long long>(cc.group.rows), cc.group_policy.short_rows);
+    if (rank != 0U) {
+        dog.pause(true);  // idle waits for rank 0 are not rounds; the forward's own exchanges keep their deadlines
+        serve::Json ready = serve::Json::object();
+        ready.set("event", serve::Json("READY"));
+        ready.set("rank", serve::Json(1));
+        ready.set("group_id", serve::Json(a.group_id));
+        ready.set("epoch", serve::Json(a.epoch));
+        ready.set("route", serve::Json("cohort"));
+        event(ready);
+        const auto rounds = serve::follow_cohort(*local, comm.transport(), replica);
+        if (comm_direct) fwd.quiesce();
+        print_profile();
+        std::fprintf(stderr, "rank %u: cohort route STOPPED after %llu messages\n", rank, static_cast<unsigned long long>(rounds));
+        return;
+    }
+    serve::ReplicatedCohort pair(*local, comm.transport(), replica);
+    const auto tokenizer = serve::BpeTokenizer::load_gguf(a.model);
+    serve::GenerationQueue queue(a.max_queue);
+    serve::CohortSessionHooks hooks;
+    hooks.validate = [](const serve::GenerationJob& job) {
+        if (job.sampling.temperature > 0.0) throw std::invalid_argument("the DeepSeek cohort route serves greedy requests");
+    };
+    hooks.idle = [&pair, &fwd, comm_direct] {
+        pair.keepalive();
+        if (comm_direct) fwd.quiesce();  // rank 1 quiesces at the same point (ReplicaOptions::on_keepalive)
+    };
+    hooks.idle_interval = std::chrono::milliseconds(250);
+    if (a.prefix_cache_mb != 0U) {
+        hooks.retention.identity = {a.model_id, strix::deepseek41::pair_defaults::profile_json().empty() ? "default" : "profile-" + hex16(fnv(strix::deepseek41::pair_defaults::profile_json())),
+                                    "ds41-attention-state-v1-l" + std::to_string(a.layers) + "-c" + std::to_string(a.context), 1};
+        hooks.retention.policy.max_entries = 64;
+        hooks.retention.policy.max_bytes = a.prefix_cache_mb << 20U;
+    }
+    auto scheduling = dsv::ds41_cohort_scheduling(cc);
+    serve::CohortSession cohort(queue, pair, std::move(scheduling), std::move(hooks));
+    serve::ApiConfig config;
+    config.model_id = a.model_id;
+    config.default_max_tokens = a.default_max_tokens;
+    config.default_thinking = a.default_thinking;
+    config.sampling_policy = "greedy";
+    config.responses = a.http_responses;
+    config.capabilities = a.http_capabilities;
+    config.stream_receipts = a.http_stream_receipts;
+    config.sse_keepalive_seconds = a.http_sse_keepalive;
+    config.sse_progress_seconds = a.http_sse_progress_interval;
+    config.engine_description = "deepseek41 engine group (2 ranks, EP experts" + std::string(a.tp ? " + TP attention" : "") + "), " +
+                                std::to_string(a.slots) + " slots, shared multi-request decoder, greedy, exact per request";
+    config.stop_tokens = {tokenizer->eos_token()};
+    config.chat_renderer = [](const serve::ChatTemplateInput& in) { return serve::render_deepseek_v41_chat(in); };
+    config.output_parser = [](const std::string& t, bool thinking, const serve::Json& tools) { return serve::parse_deepseek_v41_output(t, thinking, tools); };
+    config.tool_call_marker = serve::deepseek_v41_tool_marker;
+    if (!a.api_key_file.empty()) {
+        auto key = file_text(a.api_key_file);
+        while (!key.empty() && (key.back() == '\n' || key.back() == '\r' || key.back() == ' ')) key.pop_back();
+        if (key.empty()) throw std::invalid_argument("--http-api-key-file is empty");
+        config.api_key = key;
+    }
+    cohort.configure_api(config);
+    serve::ApiService api(config, tokenizer, queue, a.context, false);
+    serve::HttpServerConfig http;
+    http.bind_address = a.http_bind;
+    http.port = static_cast<std::uint16_t>(a.http_port);
+    http.max_connections = a.max_connections;
+    serve::HttpServer server(http, [&](const serve::HttpRequest& r, serve::HttpResponseWriter& w) { api.handle(r, w); });
+    server.listen();
+    std::thread http_thread([&] { server.serve(); });
+    std::atomic<bool> done{false};
+    std::thread stopper([&] {
+        while (!done.load() && !stop_requested().load()) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        queue.shutdown();
+    });
+    dog.pause(true);  // the shared owner waits for work in the queue; the pair heartbeat is hooks.idle
+    api.set_state("ready");
+    std::cerr << "strix serve: listening on " << a.http_bind << ':' << server.port() << " model " << a.model_id << " route cohort" << std::endl;
+    {
+        serve::Json ready = serve::Json::object();
+        ready.set("event", serve::Json("READY"));
+        ready.set("rank", serve::Json(0));
+        ready.set("http", serve::Json(a.http_bind + ":" + std::to_string(server.port())));
+        ready.set("model", serve::Json(a.model_id));
+        ready.set("slots", serve::Json(static_cast<std::uint64_t>(a.slots)));
+        ready.set("context", serve::Json(static_cast<std::uint64_t>(a.context)));
+        ready.set("group_id", serve::Json(a.group_id));
+        ready.set("epoch", serve::Json(a.epoch));
+        ready.set("route", serve::Json("cohort"));
+        event(ready);
+    }
+    const auto finish = [&] {
+        done.store(true);
+        stopper.join();
+        server.stop();
+        http_thread.join();
+    };
+    try {
+        cohort.runtime().run();
+    } catch (...) {
+        api.set_state("failed");
+        finish();
+        throw;
+    }
+    pair.close();
+    if (comm_direct) fwd.quiesce();  // rank 1 too, after its last message
+    finish();
+    print_profile();
+    if (const auto* home = cohort.lane_store()) {
+        const auto st = home->stats();
+        std::fprintf(stderr, "rank 0: cohort home entries %llu hits %llu misses %llu restored rows %llu checkpoints %llu kept %llu\n",
+                     static_cast<unsigned long long>(st.entries), static_cast<unsigned long long>(st.hits),
+                     static_cast<unsigned long long>(st.misses), static_cast<unsigned long long>(st.restored_rows),
+                     static_cast<unsigned long long>(st.checkpoints), static_cast<unsigned long long>(st.terminal_kept));
+    }
+}
+
 void run_rank(Args a, std::uint32_t rank, std::unique_ptr<strix::dist::Transport> transport,
               std::unique_ptr<strix::dist::DeviceExchange> direct = nullptr) {
     if (a.deploy_spec) resolve_live_deployment(a, rank, *transport);
@@ -4298,6 +4597,14 @@ void run_rank(Args a, std::uint32_t rank, std::unique_ptr<strix::dist::Transport
     StepTokenDigest step_tokens;
     StepProfile step_profile;
     const strix::dist::PairAbortOnUnwind abort_on_failure(&comm.transport(), rank);
+    if (a.cohort) {
+        serve_cohort(a, fwd, comm, dog, make_prefill, rank);
+        serve::Json stopped = serve::Json::object();
+        stopped.set("event", serve::Json("STOPPED"));
+        stopped.set("rank", serve::Json(static_cast<std::uint64_t>(rank)));
+        event(stopped);
+        return;
+    }
     if (rank == 0U) lead(a, fwd, comm, dog, make_prefill, stage.get(), step_tokens, step_profile);
     else follow(a, fwd, comm, dog, make_prefill, stage.get(), step_tokens, step_profile);
     if (stage) stage->close();
@@ -4393,8 +4700,12 @@ int main(int argc, char** argv) try {
     const auto sampler_options = strix::validate_sampling_startup_environment_only(strix::SampledAcceptance::coupled,
         "the DeepSeek pair verifier");
     bool session_explicit = std::getenv("STRIX_SESSION_CACHE") && std::string_view(std::getenv("STRIX_SESSION_CACHE")) != "0";
-    for (int i = 1; i < argc; ++i)
-        if (std::string_view(argv[i]).starts_with("--session-")) session_explicit = true;
+    bool dspark_explicit = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view option(argv[i]);
+        if (option.starts_with("--session-")) session_explicit = true;
+        if (option == "--dspark") dspark_explicit = true;
+    }
     const auto& resolved_group_policy = prefill_group_policy();
     const bool pair_import_commit = strix::envcfg::flag("STRIX_HANDOFF_PAIR_COMMIT", true);
     for (int i = 1; i < argc; ++i)
@@ -4430,8 +4741,8 @@ int main(int argc, char** argv) try {
         else if (s == "--slots") a.slots = u32();
         else if (s == "--pool-positions") a.pool = u32();
         else if (s == "--prompt-rows") a.prompt_rows = u32();
-        else if (s == "--dspark") a.dspark = next();
-        else if (s == "--no-dspark" || strix::session::speculation_opt_out_argument(s)) a.dspark.clear();
+        else if (s == "--dspark") a.dspark = next(), a.no_spec = false;
+        else if (s == "--no-dspark" || strix::session::speculation_opt_out_argument(s)) a.dspark.clear(), a.no_spec = true;
         else if (s == "--dspark-window") a.dspark_window = next();
         else if (s == "--dspark-vocab") a.dspark_vocab = next();
         else if (s == "--dspark-ranks") a.dspark_ranks = u32();
@@ -4453,6 +4764,11 @@ int main(int argc, char** argv) try {
         else if (s == "--http-api-key-file") a.api_key_file = next();
         else if (s == "--http-max-queue") a.max_queue = u32();
         else if (s == "--http-max-connections") a.max_connections = u32();
+        else if (s == "--serve-route") {
+            const auto v = next();
+            if (v != "native" && v != "cohort") throw std::invalid_argument(s + " requires native|cohort");
+            a.cohort = v == "cohort";
+        }
         else if (s == "--default-thinking") {
             const auto v = next();
             if (v != "on" && v != "off") throw std::invalid_argument(s + " requires on|off");
@@ -4516,6 +4832,12 @@ int main(int argc, char** argv) try {
     (void)tp_set;
     if (a.model.empty()) throw std::invalid_argument("usage: strix-deepseek41-serve MODEL.gguf --rank R --transport T | --group-manifest FILE | --describe-json | --deploy FILE|auto [--deploy-check]");
     if (!a.manifest.empty()) apply_manifest(a);
+    const bool fits_drafting = a.slots <= strix::ds41::dspark::BatchWindowController::max_requests;
+    if (!fits_drafting && !a.dspark.empty()) {
+        if (dspark_explicit) throw std::invalid_argument("DSpark supports at most eight drafting contexts");
+        a.dspark.clear();
+    }
+    if (a.dspark.empty()) a.dspark_ranks = 1;
     if (a.deploy_check && a.deploy.empty()) a.deploy = "auto";
     // Vision's retained host data and lazy device peaks are not in either admission estimate yet.
     // Refuse before deployment preparation and before rank 1 clears its --vision flag.
@@ -4531,6 +4853,11 @@ int main(int argc, char** argv) try {
     // The device prefill runs the expert-TP identity too (d647d6d4) and the cache namespace records the decode identity
     // (prefix_namespace_from_env), so the agent profile applies with STRIX_DS41_EXPERT_TP=1 as well.
     apply_cache_profile(a);
+    const char* baseline = strix::envcfg::text("STRIX_DS41_BASELINE");
+    a.lookup = fits_drafting && !a.no_spec && !a.prefix_session && (!baseline || !*baseline || baseline[0] == '0') &&
+        !strix::session::speculation_environment_off(strix::envcfg::text(strix::session::speculation_environment)) &&
+        !strix::session::speculation_environment_off(strix::envcfg::text("STRIX_DS41_LOOKUP")) &&
+        strix::deepseek41::pair_defaults::resolve_dspark_settings().arbiter;
     if (!a.vision.empty()) {
         if (!a.device_prefill) throw std::invalid_argument("--vision needs --prefill-path device (image rows exist only in the device prefill)");
         if (a.rank != 0) {  // the tower and its weights live on rank 0 (rank 1 receives the rows in the prefill frame)
@@ -4559,7 +4886,6 @@ int main(int argc, char** argv) try {
     }
     if (a.slots == 0U || a.slots > BatchForward::configured_row_limit())
         throw std::invalid_argument("--slots exceeds the step row limit (the model's default_rows; 16 with STRIX_DS41_BATCH_ROWS16=1, 8 with =0)");
-    if (a.dspark_max_inflight == UINT32_MAX) a.dspark_max_inflight = strix::serve::drafting_lanes(BatchForward::configured_row_limit());
     if (a.slots > strix::deepseek41::serve_observe::kMaxStepOwners)  // the per-step draft accounting covers every slot
         throw std::invalid_argument("--slots exceeds the per-step draft accounting limit (64)");
     if (a.prompt_rows == 0U || a.prompt_rows > BatchForward::max_rows) throw std::invalid_argument("--prompt-rows must be in 1..8");

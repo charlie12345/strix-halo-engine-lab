@@ -463,6 +463,16 @@ void campaign_defaults_contract(){
             apply_mtp_copy_wide_default(cli_native, true);
             require(cli_native.mtp.copy_wide_default && cli_native.mtp.copy_wide_rows == def.mtp.copy_wide_rows,
                 "a native bundle also admits the wide lookup default from the CLI");
+            {
+                auto long_cli = cli_parsed;
+                long_cli.mtp_native_bundle = true;
+                long_cli.tokens.resize(kMtpCopyWideCliPromptMax + 1U);
+                if (ple_rolling_prompt_supported(long_cli)) {
+                    apply_mtp_copy_wide_default(long_cli, true);
+                    require(!long_cli.mtp.copy_wide_default && long_cli.mtp.copy_wide_rows.empty() &&
+                        !long_cli.mtp.copy_wide_reason.empty(), "a CLI prompt above one T4096 tile keeps the rolling PLE");
+                }
+            }
             auto zero=served;zero.insert(zero.end(),{"--mtp-copy-wide-rows","0"});
             const auto zero_off=parse(zero);
             require(!zero_off.mtp.copy_wide_default && zero_off.mtp.copy_wide_rows.empty() && !zero_off.mtp.ngram_context &&

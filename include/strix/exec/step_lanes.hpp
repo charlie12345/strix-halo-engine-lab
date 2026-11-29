@@ -15,6 +15,7 @@
 #include "strix/exec/descriptor.hpp"
 #include "strix/state/lane_view.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -105,6 +106,109 @@ struct CohortLane {
         block.row[i].flags = 0U;
     }
     return block;
+}
+
+
+// The table descriptor has its own layout version. It leaves StepBlock and its 32-row mask intact.
+inline constexpr std::uint32_t kCohortTableVersion = 1U;
+inline constexpr std::uint32_t kCohortTableMaxRows = 512U;
+inline constexpr std::array<std::uint32_t, 11> kCohortTableWidths{1U, 2U, 4U, 8U, 16U, 32U, 64U, 96U, 128U, 256U, 512U};
+
+enum class CohortStepClass : std::uint8_t { decode, verify, mixed };
+enum class CohortEpilogue : std::uint8_t { picks, scores, sampled };
+
+// The key lists the values a capture may bake in. Slot, position, page map and generation are table data.
+struct CohortProgramKey {
+    std::uint32_t width = 0;
+    CohortStepClass step = CohortStepClass::decode;
+    CohortEpilogue epilogue = CohortEpilogue::picks;
+    std::uint64_t layout = 0, format = 0, profile = 0, arena_epoch = 0;
+    bool capture_output = false;
+    bool operator==(const CohortProgramKey&) const = default;
+};
+
+struct CohortTableWindow {
+    std::uint32_t slot, position, offset, rows;
+    std::uint64_t generation;
+    CohortEpilogue output;
+};
+
+struct CohortTableRow {
+    std::uint32_t token, position, slot, flags;
+    std::uint32_t window, window_row;
+    std::uint64_t generation;
+};
+static_assert(sizeof(CohortTableRow) == 32U && offsetof(CohortTableRow, generation) == 24U);
+
+[[nodiscard]] inline state::LaneView cohort_table_lane_view(const CohortTableRow* device_rows,
+    const state::SlotEntry* entries, std::uint32_t slots, std::uint32_t width) {
+    const auto* base = reinterpret_cast<const unsigned char*>(device_rows);
+    const auto column = [&](std::size_t field) { return reinterpret_cast<const std::uint32_t*>(base + field); };
+    constexpr auto stride = static_cast<std::uint32_t>(sizeof(CohortTableRow) / sizeof(std::uint32_t));
+    return {column(offsetof(CohortTableRow, position)), column(offsetof(CohortTableRow, slot)),
+            column(offsetof(CohortTableRow, flags)), entries, stride, slots, width};
+}
+
+struct CohortTableHeader {
+    std::uint32_t version, width, active_rows, windows;
+};
+
+struct CohortTableSubmission {
+    CohortTableHeader header;
+    std::span<const CohortTableRow> rows;
+};
+
+[[nodiscard]] constexpr std::uint32_t cohort_table_width(
+    std::uint32_t rows, std::uint32_t capacity, CohortWidths strategy,
+    std::span<const std::uint32_t> classes = kCohortTableWidths) noexcept {
+    if (rows == 0U || rows > capacity || rows > kCohortTableMaxRows) return 0U;
+    if (strategy == CohortWidths::exact) return rows;
+    std::uint32_t previous = 0U, selected = 0U;
+    for (auto width : classes) {
+        if (width <= previous || width > kCohortTableMaxRows) return 0U;
+        if (selected == 0U && width >= rows && width <= capacity) selected = width;
+        previous = width;
+    }
+    return selected;
+}
+
+// The caller owns both storage and publication. A rejected descriptor leaves that storage untouched.
+// Each window owns a unique slot and covers an in-order, gap-free subspan of the flattened token IDs.
+// A caller may place holes between windows; padding has no state, output, or RNG flags.
+[[nodiscard]] inline CohortTableHeader fill_cohort_table(
+    std::span<CohortTableRow> table, std::span<const CohortTableWindow> windows,
+    std::span<const std::uint32_t> tokens, std::span<const std::uint64_t> generations, std::uint32_t context) {
+    if (table.empty() || table.size() > kCohortTableMaxRows || windows.empty() ||
+        windows.size() > table.size() || tokens.size() != table.size())
+        throw std::invalid_argument("invalid cohort table geometry");
+    std::uint32_t previous_end = 0U, active = 0U;
+    for (std::size_t w = 0; w < windows.size(); ++w) {
+        const auto& window = windows[w];
+        if (window.offset < previous_end || window.offset >= table.size() || window.rows == 0U ||
+            window.rows > table.size() - window.offset || window.slot >= generations.size() ||
+            window.generation == 0U || window.generation != generations[window.slot] ||
+            window.position >= context || window.rows > context - window.position ||
+            (window.output != CohortEpilogue::picks && window.output != CohortEpilogue::scores &&
+             window.output != CohortEpilogue::sampled))
+            throw std::invalid_argument("invalid cohort table window");
+        for (std::size_t prior = 0; prior < w; ++prior)
+            if (windows[prior].slot == window.slot)
+                throw std::invalid_argument("two cohort table windows share a slot");
+        previous_end = window.offset + window.rows;
+        active += window.rows;
+    }
+    const auto& first = windows.front();
+    std::ranges::fill(table, CohortTableRow{tokens[first.offset], first.position, first.slot, 0U, 0U, 0U, first.generation});
+    for (std::uint32_t w = 0; w < windows.size(); ++w) {
+        const auto& window = windows[w];
+        for (std::uint32_t i = 0; i < window.rows; ++i) {
+            const auto row = window.offset + i;
+            const auto output = window.output == CohortEpilogue::scores ? 0U : step_sample;
+            table[row] = {tokens[row], window.position + i, window.slot, step_valid | output, w, i, window.generation};
+        }
+    }
+    return {kCohortTableVersion, static_cast<std::uint32_t>(table.size()), active,
+            static_cast<std::uint32_t>(windows.size())};
 }
 
 }  // namespace strix::exec

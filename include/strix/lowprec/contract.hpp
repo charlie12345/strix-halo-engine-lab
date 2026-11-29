@@ -48,7 +48,8 @@ struct KvQReadContract {
 // implicit strides. A zero plane stride denotes a single plane. Tensor scales
 // broadcast over the view; row scales index rows and channel scales index
 // logical columns. Token-head scales index rows within their plane. NVFP4 outer
-// scales are tensor-wide or per row for each separately bound tensor. For SP,
+// scales are tensor-wide or per row. An explicit outer plane pitch supports
+// independent planes; zero broadcasts the scale(s) across planes. For SP,
 // metadata points to the encoded tensor header. A native binding may require
 // its existing physical packing.
 struct OperandView {
@@ -61,6 +62,8 @@ struct OperandView {
     std::size_t scale_row_stride_bytes = 0;
     std::size_t scale_plane_stride_bytes = 0;
     std::size_t column_stride_bytes = 0; // Zero means the format's contiguous packing.
+    std::size_t outer_row_stride_bytes = 0;
+    std::size_t outer_plane_stride_bytes = 0;
 };
 
 struct OutputView {
@@ -80,6 +83,11 @@ struct KvQRowSelection {
     const std::uint32_t* map = nullptr; // Logical to physical KV rows.
     std::size_t physical_rows = 0; // Extent of each physical plane when map is present.
     const std::uint32_t* key_limits = nullptr; // Exclusive logical key limit per query row.
+    const std::uint32_t* pages = nullptr; // Absolute logical pages starting at first_page, UINT32_MAX is a hole.
+    std::uint32_t page_rows = 0;
+    std::uint64_t first_page = 0;
+    std::size_t page_count = 0;
+    const std::uint64_t* key_positions = nullptr; // Optional absolute position per logical key.
 };
 
 // One request. Head planes are explicit in the views. The caller supplies
@@ -174,13 +182,16 @@ constexpr std::size_t groups(std::size_t count, std::size_t width) noexcept {
 
 inline bool bind_bytes(const void* base, std::size_t rows, std::size_t planes, std::size_t row_bytes,
                        std::size_t& row_stride, std::size_t& plane_stride) noexcept {
-    if (!base) return false;
+    if (!base || rows == 0U || planes == 0U || row_bytes == 0U) return false;
     if (row_stride == 0U) row_stride = row_bytes;
     const auto limit = std::numeric_limits<std::uintptr_t>::max() - reinterpret_cast<std::uintptr_t>(base);
     if (row_stride < row_bytes || row_bytes > limit || rows - 1U > (limit - row_bytes) / row_stride) return false;
     if (planes == 1U) return true;
-    const auto extent = (rows - 1U) * row_stride + row_bytes;
-    return plane_stride >= extent && planes - 1U <= (limit - extent) / plane_stride;
+    const auto row_extent = (rows - 1U) * row_stride + row_bytes;
+    if (plane_stride < row_bytes || planes - 1U > (limit - row_extent) / plane_stride) return false;
+    // Either planes are separate full row runs, or each row holds all
+    // its plane slices and the next row starts after the last plane.
+    return plane_stride >= row_extent || row_stride >= (planes - 1U) * plane_stride + row_bytes;
 }
 
 } // namespace detail
@@ -227,10 +238,13 @@ inline bool bind_bytes(const void* base, std::size_t rows, std::size_t planes, s
     }
     if (scale.outer != ScaleGranularity::none) {
         const auto outer_rows = scale.outer == ScaleGranularity::row ? rows : 1U;
-        std::size_t row_stride = sizeof(float), plane_stride = 0;
+        const auto outer_planes = view.outer_plane_stride_bytes == 0U ? 1U : planes;
         if (reinterpret_cast<std::uintptr_t>(view.outer_scales) % alignof(float) != 0U ||
-            !detail::bind_bytes(view.outer_scales, outer_rows, 1, sizeof(float), row_stride, plane_stride)) return false;
-    }
+            view.outer_row_stride_bytes % alignof(float) != 0U ||
+            view.outer_plane_stride_bytes % alignof(float) != 0U ||
+            !detail::bind_bytes(view.outer_scales, outer_rows, outer_planes, sizeof(float),
+                                view.outer_row_stride_bytes, view.outer_plane_stride_bytes)) return false;
+    } else if (view.outer_row_stride_bytes != 0U || view.outer_plane_stride_bytes != 0U) return false;
     result = {operand, view};
     return true;
 }
@@ -242,6 +256,10 @@ inline bool bind_bytes(const void* base, std::size_t rows, std::size_t planes, s
 #endif
 
 namespace detail {
+
+inline constexpr std::size_t kQ4kBlockElements = format_info(Format::q4k_a8).block_elements;
+inline constexpr std::size_t kQ4kBlockBytes = format_info(Format::q4k_a8).block_bytes;
+inline constexpr unsigned kQ4kGroupSize = format_info(Format::q4k_a8).default_scale.group_size;
 
 STRIX_LOWPREC_HD const std::uint8_t* row_data(const Bound& bound, std::size_t row, std::size_t plane) noexcept {
     return static_cast<const std::uint8_t*>(bound.view.data) +
@@ -304,11 +322,15 @@ STRIX_LOWPREC_HD std::uint32_t raw_code(const Bound& bound, std::size_t row, std
 }
 
 // Sign-extended code for the planar INT4 and INT8 formats.
+STRIX_LOWPREC_HD int signed_code(Format format, std::uint32_t raw) noexcept {
+    const auto q = static_cast<int>(raw);
+    const auto limit = format == Format::int4 ? 8 : 128;
+    return q < limit ? q : q - 2 * limit;
+}
+
 STRIX_LOWPREC_HD int code(const Bound& bound, std::size_t row, std::size_t column,
                          std::size_t plane = 0) noexcept {
-    const auto q = static_cast<int>(raw_code(bound, row, column, plane));
-    const auto limit = bound.operand.format == Format::int4 ? 8 : 128;
-    return q < limit ? q : q - 2 * limit;
+    return signed_code(bound.operand.format, raw_code(bound, row, column, plane));
 }
 
 // Raw bits from a separate scale plane, including the NVFP4 E4M3 block scale.
@@ -347,6 +369,18 @@ STRIX_LOWPREC_HD float scale(const Bound& bound, std::size_t row, std::size_t co
     }
 }
 
+// FP32 multiplier outside NVFP4 group scales; plane zero is implicit for
+// the existing single-plane and broadcast views.
+STRIX_LOWPREC_HD float outer_scale(const Bound& bound, std::size_t row, std::size_t plane = 0) noexcept {
+    const auto granularity = bound.operand.scales.outer;
+    if (granularity == ScaleGranularity::none) return 1.0F;
+    const auto& view = bound.view;
+    const auto stride = view.outer_row_stride_bytes == 0U ? sizeof(float) : view.outer_row_stride_bytes;
+    const auto offset = plane * view.outer_plane_stride_bytes + (granularity == ScaleGranularity::row ? row * stride : 0U);
+    const auto* address = reinterpret_cast<const std::uint8_t*>(view.outer_scales) + offset;
+    return weight::scalar_float::u2f(detail::load_le(address, sizeof(float)));
+}
+
 // Logical FP32 value before any BF16 materialization by the selected body.
 STRIX_LOWPREC_HD float value(const Bound& bound, std::size_t row, std::size_t column,
                             std::size_t plane = 0) noexcept {
@@ -366,20 +400,19 @@ STRIX_LOWPREC_HD float value(const Bound& bound, std::size_t row, std::size_t co
                 : half::decode(static_cast<std::uint16_t>(bits << 8U));
             return bound.operand.scales.encoding == ScaleEncoding::none ? raw : raw * scale(bound, row, column, plane);
         }
-        case Format::nvfp4: {
-            const auto outer = bound.view.outer_scales[bound.operand.scales.outer == ScaleGranularity::row ? row : 0U];
+        case Format::nvfp4:
             return weight::microscaled::nvfp4_value(static_cast<std::uint8_t>(raw_code(bound, row, column, plane)),
-                                                    scale(bound, row, column, plane), outer);
-        }
+                                                    scale(bound, row, column, plane), outer_scale(bound, row, plane));
         case Format::sp2: return detail::sp_value<weight::sp::SP2Storage>(bound, data, column);
         case Format::sp3: return detail::sp_value<weight::sp::SP3Storage>(bound, data, column);
         case Format::sp4:
         case Format::sp4t: return detail::sp_value<weight::sp::SP4Storage>(bound, data, column);
         case Format::q4k_a8: {
-            constexpr auto info = format_info(Format::q4k_a8);
-            constexpr auto group_size = info.default_scale.group_size;
-            const auto* block = data + (column / info.block_elements) * info.block_bytes;
-            const auto j = static_cast<unsigned>(column % info.block_elements);
+            // Scalars of format_info(Format::q4k_a8) (a host constexpr function): device code reads only the scalars.
+            constexpr std::size_t block_elements = detail::kQ4kBlockElements, block_bytes = detail::kQ4kBlockBytes;
+            constexpr unsigned group_size = detail::kQ4kGroupSize;
+            const auto* block = data + (column / block_elements) * block_bytes;
+            const auto j = static_cast<unsigned>(column % block_elements);
             const auto group = j / group_size;
             const auto factors = q4k_factors(block + 4U, group);
             const auto q = detail::nibble(block[16U + (group / 2U) * group_size + j % group_size], group);

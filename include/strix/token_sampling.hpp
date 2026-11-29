@@ -177,6 +177,7 @@ public:
     // argmax_draft_below.
     [[nodiscard]] const TokenSamplingPolicy& draft_policy() const noexcept {return draft_policy_;}
     [[nodiscard]] const TokenSamplerOptions& options() const noexcept {return options_;}
+    [[nodiscard]] const SpeculationRngIdentity& rng_identity() const noexcept {return rng_;}
     [[nodiscard]] bool coupled() const noexcept {return options_.acceptance==SampledAcceptance::coupled;}
     [[nodiscard]] TokenDraft draft(std::span<const float> logits,std::span<const std::uint32_t> ids,
         std::uint64_t position);

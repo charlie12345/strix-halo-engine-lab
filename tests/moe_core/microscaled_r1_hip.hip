@@ -369,7 +369,7 @@ __global__ __launch_bounds__(256) void read_floor(const Expert* matrices, const 
 }
 
 template <MatrixFormat F>
-void bench(const Bank& bank, Buffers& b, std::mt19937& rng, const char* name) {
+void bench(const Bank& bank, Buffers& b, std::mt19937& rng, const char* name, bool only_one_row = false) {
     constexpr unsigned kRounds = 8U;
     constexpr bool kNv = F == MatrixFormat::nvfp4;
     hipEvent_t start, stop;
@@ -380,6 +380,7 @@ void bench(const Bank& bank, Buffers& b, std::mt19937& rng, const char* name) {
     CHECK_HIP(hipMalloc(&sink, sizeof(unsigned)));
     CHECK_HIP(hipMemset(sink, 0, sizeof(unsigned)));
     for (unsigned rows : {1U, 2U, 4U, 8U, 9U, 10U, 11U, 12U, 13U, 14U, 15U, 16U}) {
+        if (only_one_row && rows != 1U) continue;
         for (Mode mode : {Mode::uniform, Mode::skewed, Mode::collide}) {
             if (rows == 1U && mode == Mode::skewed) continue;
             // Every row count of one launch above kMaxRows is measured on uniform routes; 12 and 16 on all three.
@@ -456,7 +457,8 @@ void bench(const Bank& bank, Buffers& b, std::mt19937& rng, const char* name) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    const bool run_bench = argc > 1 && std::strcmp(argv[1], "--bench") == 0;
+    const bool run_bench = argc > 1 && (std::strcmp(argv[1], "--bench") == 0 || std::strcmp(argv[1], "--bench-one-row") == 0);
+    const bool one_row = argc > 1 && std::strcmp(argv[1], "--bench-one-row") == 0;
     std::printf("staged input bytes nvfp4 %u mxfp8 %u (hidden %u)\n", r1::staged_input_bytes<MatrixFormat::nvfp4>(kHidden),
                 r1::staged_input_bytes<MatrixFormat::mxfp8>(kHidden), kHidden);
     // Publish a fixture table so the check covers tiled start order on a matching HIP device.
@@ -488,12 +490,12 @@ int main(int argc, char** argv) {
     {
         const Bank nv(MatrixFormat::nvfp4);
         ok = check<MatrixFormat::nvfp4>(nv, b, rng, "nvfp4") && ok;
-        if (run_bench) bench<MatrixFormat::nvfp4>(nv, b, rng, "nvfp4");
+        if (run_bench) bench<MatrixFormat::nvfp4>(nv, b, rng, "nvfp4", one_row);
     }
     {
         const Bank mx(MatrixFormat::mxfp8);
         ok = check<MatrixFormat::mxfp8>(mx, b, rng, "mxfp8") && ok;
-        if (run_bench) bench<MatrixFormat::mxfp8>(mx, b, rng, "mxfp8");
+        if (run_bench) bench<MatrixFormat::mxfp8>(mx, b, rng, "mxfp8", one_row);
     }
     {
         // NVFP4 scale planes at odd addresses: the same streamed arithmetic (digests equal the base build's).

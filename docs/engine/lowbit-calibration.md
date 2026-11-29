@@ -179,6 +179,22 @@ The choose subcommand searches measured role options to maximize bytes saved und
 pooled limits. It adds KL and disagreement and sums positive delta NLL. Its output is a model
 description and a prediction. Score the combined pack on the same held-out windows to verify
 that prediction. Tier qualification uses the gate's null, class and window rules.
+## Incoming shared calibration
+
+The calibration integration adds rank-local moment joins through `--moments-peer`
+and `--eval-peer`, optional value/output folding through `--fold-vo` and identity
+inspection with `--pack-identity`. MiniMax can collect output-projection moments
+on both ranks and use `STRIX_MM_ROUTES_OUT` and `STRIX_MM_ROUTES_IN` for gate v2
+route record and replay. Packs with experts that receive no calibration rows can
+request `--unrouted rtn` and carry no proxy score for those matrices. Use full
+evaluation moments or model evaluation for error-feedback packs.
+
+The shared SP4 expert body matches the host packed decode on its device fixture.
+Model pack promotion requires a separate gate. MiniMax attention SP4 failed
+the held-out check, its calibrated head remains unresolved, and Inkling's
+calibrated SP3 failed FAST and remains unresolved for TURBO. The calibration
+integration leaves tier defaults at their current qualified settings.
+
 ## Procedure
 
 1. Collect statistics with an engine that binds the taps (Inkling 2 Mini: `STRIX_CALIB_MOMENTS=FILE` on an EXACT

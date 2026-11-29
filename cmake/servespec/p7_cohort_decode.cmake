@@ -2,12 +2,17 @@
 # host test over a fake engine (each request's ids == its solo run).
 strix_servespec_serve_sources(src/serve/cohort_decode.cpp src/serve/lane_speculation.cpp)
 if(TARGET strix_session_runtime)
-    add_library(strix_cohort_session STATIC src/serve/cohort_session.cpp)
+    add_library(strix_cohort_session STATIC src/serve/cohort_session.cpp src/serve/cohort_lane_store.cpp)
     target_link_libraries(strix_cohort_session PUBLIC strix_session_runtime)
     strix_target_warnings(strix_cohort_session)
     strix_servespec_host_test(NAME strix-cohort-session-tests
         SOURCES tests/cohort_session_tests.cpp
         LIBS strix_cohort_session)
+    # Shared KV home (CohortLaneStore) over a fake lane-state engine: restored / checkpointed / named-turn requests emit
+    # the ids of their cold solo run, declined and throwing restores, no home = the round-1 backend calls.
+    strix_servespec_host_test(NAME strix-cohort-lane-store-tests
+        SOURCES tests/cohort_lane_store_tests.cpp
+        LIBS strix_cohort_session strix_serve)
 endif()
 strix_servespec_host_test(NAME strix-cohort-decode-tests
     SOURCES tests/cohort_decode_tests.cpp

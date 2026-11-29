@@ -7,6 +7,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <limits>
 #include <iostream>
@@ -394,7 +395,7 @@ void test_owner_callbacks_and_boundary() {
         }
     }
     check(progress == std::vector<std::uint64_t>{2U, 4U}, "prefill callback reports cumulative completed prompt slices");
-    check(be.releases == 2U && be.forwards == 1U, "cancelled lanes release and do not keep consuming forwards");
+    check(be.releases == 1U && be.forwards == 1U, "queued cancellation takes no slot or forward");
 
     CohortRequest boundary;
     boundary.id = 903;
@@ -1717,7 +1718,87 @@ void test_round_arms() {
     }
 }
 
+void test_long_queue_and_credits() {
+    struct Entry { unsigned size, id, overtakes = 0; };
+    std::deque<Entry> queue;
+    for (unsigned i = 0; i < 164U; ++i) queue.push_back({i % 9U, i});
+    const auto pick = [&](QueueSelection order, bool eligible_first = true) {
+        return select_waiting(queue, order, [](const Entry& e) { return e.size; },
+                              [](Entry& e) -> unsigned& { return e.overtakes; }, queue.size(),
+                              [eligible_first](const Entry& e) { return e.id != 0U || eligible_first; });
+    };
+    for (unsigned i = 0; i < kMaxQueueOvertakes; ++i) {
+        const auto chosen = pick(QueueSelection::long_first);
+        check(queue.at(chosen).id == 8U + 9U * i, "longest ties preserve arrival order");
+        queue.erase(queue.begin() + static_cast<std::ptrdiff_t>(chosen));
+    }
+    check(pick(QueueSelection::long_first, false) == queue.size(), "aged request keeps priority while blocked");
+    check(pick(QueueSelection::long_first) == 0U, "aged request takes the next free slot");
+    check(pick(QueueSelection::fifo) == 0U, "fifo retains original order");
+    check(cohort_lane_bytes(64U, 16U, 200U, 31U) == 831U &&
+          cohort_lane_bytes(65U, 16U, 200U, 31U) == 1031U, "page-rounded credits across boundary");
+    const auto limit = std::numeric_limits<std::uint64_t>::max();
+    check(cohort_lane_bytes(1U, 1U, limit - 1U, 1U) == limit &&
+          !cohort_lane_bytes(1U, 1U, limit, 1U), "one-byte capacity overflow refused");
+    FakeBackend backend(1U, 1U, 13U);
+    CohortConfig cfg;
+    cfg.memory_budget = limit;
+    cfg.position_bytes = limit;
+    CohortDecoder decoder(backend, cfg);
+    decoder.submit({17U, {1U, 2U}, 4U, {}});
+    const auto results = decoder.take_finished();
+    check(results.size() == 1U && !results.front().error.empty(), "impossible reservation refused before admission");
+}
+
+class AbortBackend : public FakeBackend {
+public:
+    AbortBackend() : FakeBackend(2U, 2U, 13U) {}
+    bool after_verify = false;
+    std::vector<std::uint32_t> keeps = {99U, 99U};  // last kept rows per lane; 99 = never committed / aborted
+    [[nodiscard]] bool aborts_verify_lanes() const override { return true; }
+    void verify(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
+                std::span<std::uint32_t> top) override {
+        for (const auto& group : groups)
+            check(group.generation != 0U && group.position == ctx_[group.lane].size(),
+                  "round carries active generation and committed position");
+        FakeBackend::verify(groups, tokens, top);
+        after_verify = true;
+    }
+    void commit_or_abort(std::span<const std::uint32_t> keep) override {
+        // Per lane (the decoder may verify the two lanes in one round or in two).
+        for (std::size_t g = 0; g < window_.size(); ++g) keeps.at(window_[g].first) = keep[g];
+        for (std::size_t g = 0; g < window_.size(); ++g) {
+            auto& c = ctx_.at(window_[g].first);
+            c.insert(c.end(), window_[g].second.begin(), window_[g].second.begin() + keep[g]);
+        }
+        window_.clear();
+    }
+};
+
+void test_verify_cancellation() {
+    AbortBackend backend;
+    CohortConfig cfg;
+    cfg.context_draft = false;
+    cfg.max_draft = 0;
+    CohortDecoder decoder(backend, cfg);
+    CohortRequest first{91U, {1U, 2U}, 1U, {}};
+    CohortRequest second{92U, {2U, 3U}, 1U, {}};
+    first.cancelled = [&] { return backend.after_verify; };
+    decoder.submit(first);
+    decoder.submit(second);
+    decoder.run();
+    check(backend.keeps == std::vector<std::uint32_t>{0U, 1U}, "cancelled verify lane aborts while its peer commits");
+    for (const auto& result : decoder.take_finished()) {
+        if (result.id == first.id)
+            check(result.cancelled && result.ids.empty(), "aborted lane publishes no ids");
+        else
+            check(result.ids == solo(second, 13U), "peer lane retains solo ids");
+    }
+}
+
 int main() {
+    test_long_queue_and_credits();
+    test_verify_cancellation();
     test_backend_faults();
     test_owner_callbacks_and_boundary();
     test_mixed_drain();

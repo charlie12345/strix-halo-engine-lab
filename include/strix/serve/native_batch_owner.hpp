@@ -3,23 +3,27 @@
 #include "strix/serve/queued_prefix_protection.hpp"
 #include "strix/serve/session_runtime.hpp"
 
-namespace strix::qwen {
+#include <string>
 
+namespace strix::serve {
+
+// Shared owner for an engine's own native batch runner (continuous batching with its own scheduler, e.g. the
+// Qwen HIP MtpBatchRunner): binds it to the common SessionRuntime / HTTP queue.
 // A request-owner adapter, not a native slot manager. Every native callback
 // carries a logical generation; its slot number NEVER addresses native state.
 // The existing runner independently selects its first free physical slot.
-class HttpSessionOwner {
+class NativeBatchOwner {
 public:
     struct Callbacks {
         std::function<bool(std::span<const std::uint32_t>)> tokens;
-        std::function<void(serve::GenerationProgress)> progress;
+        std::function<void(GenerationProgress)> progress;
         std::function<bool()> cancelled;
         std::function<void()> before_submit;
-        std::function<void(serve::GenerationStats, std::string)> finish;
+        std::function<void(GenerationStats, std::string)> finish;
     };
     // Translation happens once per admission, receipt formatting once per
     // completion. submit may synchronously publish, finish, or reenter pump.
-    using Submit = std::function<void(const serve::GenerationJob&, Callbacks)>;
+    using Submit = std::function<void(const GenerationJob&, Callbacks)>;
     using Pump = std::function<void(const Submit&, const std::function<bool()>&)>;
     struct Native {
         std::function<void(bool)> add_slot;
@@ -35,23 +39,25 @@ public:
         std::function<void()> abandon;
         // Named execution uses the same logical publication/completion route;
         // GenerationRequestError retains the complete fixed-protocol receipt.
-        std::function<serve::GenerationStats(serve::GenerationJob&)> named;
+        std::function<GenerationStats(GenerationJob&)> named;
         std::function<bool()> named_failed;
         std::function<bool()> stop_requested;
         std::function<void()> failed;
         std::mutex* session_mutex = nullptr;
         // Optional cache binding of the queue protection (STRIX_PREFIX_QUEUE_PROTECT, default OFF).
-        serve::QueuedPrefixProtection::Binding queue_protection;
+        QueuedPrefixProtection::Binding queue_protection;
+        // Engine name used in refusal and binding error texts.
+        std::string family = "native";
     };
 
-    HttpSessionOwner(serve::GenerationQueue&, std::uint64_t context,
+    NativeBatchOwner(GenerationQueue&, std::uint64_t context,
                      std::uint32_t capacity, Native);
-    ~HttpSessionOwner();
-    HttpSessionOwner(const HttpSessionOwner&) = delete;
-    HttpSessionOwner& operator=(const HttpSessionOwner&) = delete;
+    ~NativeBatchOwner();
+    NativeBatchOwner(const NativeBatchOwner&) = delete;
+    NativeBatchOwner& operator=(const NativeBatchOwner&) = delete;
     void run();
-    serve::SessionRuntime& runtime() noexcept { return runtime_; }
-    [[nodiscard]] const serve::QueuedPrefixProtection::Stats& queue_protection_stats() const noexcept { return protection_.stats(); }
+    SessionRuntime& runtime() noexcept { return runtime_; }
+    [[nodiscard]] const QueuedPrefixProtection::Stats& queue_protection_stats() const noexcept { return protection_.stats(); }
 
 private:
     class ControlEngine final : public session::Engine {
@@ -65,13 +71,13 @@ private:
         session::Capabilities caps_;
     };
     static session::Hooks logical_hooks();
-    serve::SessionHooks owner_hooks();
+    SessionHooks owner_hooks();
     void turn();
     void pump(const Submit&, const std::function<bool()>&);
     void admit(const Submit&);
-    void named(serve::SessionLease);
+    void named(SessionLease);
 
-    serve::GenerationQueue& queue_; // read-only queue hints; all takes/finishes are in runtime_
+    GenerationQueue& queue_; // read-only queue hints; all takes/finishes are in runtime_
     const std::uint64_t context_;
     Native native_;
     ControlEngine engine_;
@@ -81,8 +87,8 @@ private:
     bool drained_ = false;
     bool admission_paused_ = false;
     enum class Turn { growth, admission, work } turn_ = Turn::growth;
-    serve::SessionRuntime runtime_;
-    serve::QueuedPrefixProtection protection_;
+    SessionRuntime runtime_;
+    QueuedPrefixProtection protection_;
 };
 
-} // namespace strix::qwen
+} // namespace strix::serve

@@ -11,3 +11,8 @@ if(TARGET strix-replicated-cohort-tests AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_include_directories(strix-replicated-cohort-tests PRIVATE tests/stubs/dist_communicator src)
     target_compile_definitions(strix-replicated-cohort-tests PRIVATE STRIX_TEST_REPLICA_TRANSPORTS)
 endif()
+if(TARGET strix-replicated-cohort-tests AND TARGET strix_cohort_session)
+    # The shared KV home (CohortLaneStore) over the pair: both ranks keep their share of each lane state.
+    target_link_libraries(strix-replicated-cohort-tests PRIVATE strix_cohort_session)
+    target_compile_definitions(strix-replicated-cohort-tests PRIVATE STRIX_TEST_LANE_HOME)
+endif()

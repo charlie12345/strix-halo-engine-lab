@@ -51,14 +51,19 @@ operation also checks its backend body, compiled image, operand layout and execu
 
 | Architecture family | Matrix instructions | Classes in the capability table |
 | --- | --- | --- |
-| AMD RDNA 3 and 3.5, including `gfx1151` | Wave32 WMMA | BF16, FP16, IU8, IU4 |
-| AMD RDNA 4 | WMMA | BF16, FP16, IU8, IU4, FP8, sparse capability |
-| AMD CDNA 3 | MFMA | BF16, FP16, INT8, FP8 FNUZ |
-| AMD CDNA 4 | MFMA | BF16, FP16, INT8, FP8, FP4, MXFP4, FP6 |
-| NVIDIA Ampere (`sm_80` family) | Warp MMA | BF16, FP16, INT8, INT4 |
-| NVIDIA Ada (`sm_89`) | Warp MMA | BF16, FP16, INT8, INT4, FP8 |
-| NVIDIA Hopper (`sm_90`) | Warp-group MMA capability | BF16, FP16, INT8, FP8 |
-| NVIDIA Blackwell (`sm_100`, `sm_120` families) | Blackwell matrix instructions | BF16, FP16, INT8, FP8, NVFP4, FP4, MXFP4, FP6 |
+| AMD RDNA 3 (`gfx110x`) | Wave32 WMMA | BF16, FP16, IU8, IU4 |
+| AMD RDNA 3.5 (`gfx1150` to `gfx1153`) | Wave32 WMMA | BF16, FP16, IU8, IU4 |
+| AMD RDNA 4 (`gfx1200`, `gfx1201`) | WMMA | BF16, FP16, IU8, IU4, FP8 E4M3/E5M2, sparse capability |
+| AMD CDNA 3 (`gfx940` to `gfx942`) | MFMA | BF16, FP16, INT8, FP8 E4M3/E5M2 FNUZ |
+| AMD CDNA 4 (`gfx950`) | MFMA | BF16, FP16, INT8, FP8 E4M3/E5M2, FP4, MXFP4, FP6 |
+| NVIDIA Ampere (`sm_80`, `sm_86`, `sm_87`) | Warp MMA | BF16, FP16, INT8, INT4 |
+| NVIDIA Ada (`sm_89`) | Warp MMA | BF16, FP16, INT8, INT4, FP8 E4M3/E5M2 |
+| NVIDIA Hopper (`sm_90`) | Warp-group MMA capability | BF16, FP16, INT8, FP8 E4M3/E5M2 |
+| NVIDIA Blackwell (`sm_100`, `sm_103`, `sm_120`, `sm_121`) | Blackwell matrix instructions | BF16, FP16, INT8, FP8 E4M3/E5M2, NVFP4, FP4, MXFP4, FP6 |
+| CPU reference | Scalar | Shared packed-format oracle |
+
+Unknown devices can resolve an explicitly bound, qualified portable BF16 fallback.
+The [support matrix](../support-matrix.md) records route-level support.
 
 The new HIP integer body uses the RDNA 3/3.5 WMMA layout. The CUDA implementation
 binds warp MMA for the supported GEMM forms and the `sm_120` family image for native

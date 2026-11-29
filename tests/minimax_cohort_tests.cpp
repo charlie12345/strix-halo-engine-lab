@@ -601,6 +601,75 @@ void admission_hooks() {
           "replica options: local commits, collective reads, 64 KiB frames");
 }
 
+
+// Retained prefixes (Options::reuse_rows): a repeated prompt on the same slot restarts the prefill at the longest shared
+// prefix cut to the reuse alignment and to the rows the slot's last prefill wrote; ids equal the cold run, rank 1
+// mirrors the restore, a drafter-context request restores nothing.
+void pair_prefix_reuse() {
+    const std::uint64_t cap = 256;
+    auto options = opts(cap, false);
+    options.reuse_rows = 4U;
+    sv::CohortRequest a;
+    a.id = 1U;
+    for (std::uint32_t i = 0; i < 21U; ++i) a.prompt.push_back((i * 7U + 3U) % 16U);
+    a.max_tokens = 12U;
+    sv::CohortRequest b = a;  // the same prompt again: 20 rows restorable (the last row is the prefill's), aligned 20
+    b.id = 2U;
+    sv::CohortRequest c = a;  // shares 13 rows, then differs: restores 12
+    c.id = 3U;
+    c.prompt.resize(13U);
+    c.prompt.insert(c.prompt.end(), {1U, 2U, 3U, 4U, 5U});
+    sv::CohortRequest d;      // a disjoint prompt: no restore
+    d.id = 4U;
+    d.prompt = {9U, 9U, 8U, 1U, 0U, 6U};
+    d.max_tokens = 8U;
+    Pipe pipe;
+    FakeEngine r0(0, true, &pipe, cap), r1(1, true, &pipe, cap);
+    std::string follower_error;
+    int keepalives = 0;
+    std::thread follower([&] {
+        try {
+            (void)mc::follow(r1, r1, kSlots, options, [&] { ++keepalives; });
+        } catch (const std::exception& e) {
+            follower_error = e.what();
+        }
+    });
+    std::vector<sv::CohortResult> results;
+    try {
+        auto lead = mc::make_lead(r0, r0, kSlots, options);
+        sv::CohortDecoder decoder(*lead.replica, mc::config(cap, false));
+        for (const auto* r : {&a, &b, &c, &d}) {
+            decoder.submit(*r);
+            collect(decoder, results);
+        }
+        lead.replica->keepalive();
+        lead.close();
+    } catch (const std::exception& e) {
+        check(false, std::string("prefix reuse run threw: ") + e.what());
+        pipe.abort();
+    }
+    follower.join();
+    check(follower_error.empty(), "prefix reuse: rank 1 ended cleanly (" + follower_error + ")");
+    const sv::CohortRequest* reqs[] = {&a, &b, &c, &d};
+    const std::uint64_t restored[] = {0U, 20U, 12U, 0U};
+    for (std::size_t i = 0; i < 4U; ++i) {
+        check(i < results.size() && results[i].error.empty() && results[i].ids == solo_greedy(*reqs[i], cap),
+              "prefix reuse: request " + std::to_string(i + 1) + " ids == the cold run");
+        if (i < results.size())
+            check(results[i].restored == restored[i],
+                  "prefix reuse: request " + std::to_string(i + 1) + " restored " + std::to_string(restored[i]) +
+                      " rows (got " + std::to_string(results[i].restored) + ")");
+    }
+    std::vector<std::string> prefills;
+    for (const auto& t : r0.trace)
+        if (t[0] == 'P') prefills.push_back(t.substr(0, t.find(' ', 4)));
+    check(prefills == std::vector<std::string>({"P 0 0", "P 0 20", "P 0 12", "P 0 0"}),
+          "prefix reuse: each prefill starts at the restored row on the same slot");
+    check(r1.trace == r0.trace && !r0.mismatch && !r1.mismatch, "prefix reuse: rank 1 mirrors the restores");
+    check(keepalives == 1, "replica: rank 1 runs on_keepalive once per keepalive, never on plain flushes (got " +
+                               std::to_string(keepalives) + ")");
+}
+
 void decoder_contract() {
     FakeEngine engine(0, false, nullptr, 64);
     mc::Decoder<FakeEngine> decoder(engine, opts(64, false));
@@ -641,6 +710,7 @@ void decoder_contract() {
 
 int main() {
     decoder_contract();
+    pair_prefix_reuse();
     admission_hooks();
     session_pair();
     pair_greedy();

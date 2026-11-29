@@ -123,6 +123,9 @@ int main(int argc, char** argv) try {
         std::cout << "top-p zero-residual fallback: host and device draft distributions PASS\n";
     }
     if (argc > 1 && std::string(argv[1]) == "--zero-residual-only") return 0;
+#ifdef STRIX_TEST_RESIDENT_CASES
+    STRIX_TEST_RESIDENT_CASES();
+#endif
     const unsigned cases = argc > 1 ? static_cast<unsigned>(std::stoul(argv[1])) : kDefaultCases;
     std::mt19937_64 rng(0x5eedULL);
     std::uniform_real_distribution<double> uniform(0.0, 1.0);

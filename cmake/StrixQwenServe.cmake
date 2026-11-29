@@ -35,7 +35,7 @@ function(strix_link_qwen_serve)
         add_library(strix_qwen_hip_decode STATIC apps/hip_decode_token_main.cpp)
         target_include_directories(strix_qwen_hip_decode PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
         target_link_libraries(strix_qwen_hip_decode PRIVATE strix_hip_runtime strix_serve strix_serve_json
-            strix_assets strix_qwen_model_description strix_device_profile strix_qwen_http_session_owner
+            strix_assets strix_qwen_model_description strix_device_profile strix_native_batch_owner
             strix_qwen_serve_options)
         target_compile_options(strix_qwen_hip_decode PRIVATE
             "SHELL:-include \"${CMAKE_CURRENT_SOURCE_DIR}/include/strix/hip_runtime_telemetry.hpp\"")
@@ -64,7 +64,7 @@ function(strix_link_qwen_serve)
     endif()
     if(TARGET strix-http-batch-session-tests)
         target_link_libraries(strix-http-batch-session-tests PRIVATE
-            strix_qwen_http_session_owner strix_qwen_serve_options)
+            strix_native_batch_owner strix_qwen_serve_options)
     endif()
 endfunction()
 cmake_language(DEFER CALL strix_link_qwen_serve)

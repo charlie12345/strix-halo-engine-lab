@@ -11,7 +11,9 @@
 // computed here exactly as the host reference does (one float product of the integer magnitude and the scale).
 #pragma once
 
+#include <cmath>
 #include <cstdint>
+#include <cstring>
 
 #include "strix/weight/host_lowbit.hpp"
 
@@ -48,7 +50,11 @@ struct ExpertSpChunk {
     // Little-endian word at p; the payload of a tensor is 4-byte aligned (every plane offset is a multiple of 4).
     STRIX_EXPERT_SP_HD static std::uint32_t load_u32(const std::uint8_t* p) {
         std::uint32_t v;
+#if defined(_MSC_VER) && !defined(__clang__) && !defined(__CUDA_ARCH__)
+        std::memcpy(&v, p, sizeof v);
+#else
         __builtin_memcpy(&v, __builtin_assume_aligned(p, 4), sizeof v);
+#endif
         return v;
     }
 
@@ -68,9 +74,7 @@ struct ExpertSpChunk {
 
     STRIX_EXPERT_SP_HD static Scaled scaled(const std::uint8_t* table, std::uint32_t scale_byte, int base) {
         Scaled s{};
-        const std::uint32_t bits = weight::sp::scale_bits(static_cast<std::uint8_t>(scale_byte), base);
-        float scale = 0.0F;
-        __builtin_memcpy(&scale, &bits, sizeof scale);
+        const float scale = scale_value(scale_byte, base);
         for (unsigned i = 0; i < kLevels; ++i) s.magnitude[i] = static_cast<float>(table[i]) * scale;
         return s;
     }
@@ -146,10 +150,14 @@ struct ExpertSpChunk {
     }
 
     STRIX_EXPERT_SP_HD static float scale_value(std::uint32_t scale_byte, int base) {
+#if defined(_MSC_VER) && !defined(__clang__) && !defined(__CUDA_ARCH__)
+        return weight::sp::scale_value(static_cast<std::uint8_t>(scale_byte), base);
+#else
         const std::uint32_t bits = weight::sp::scale_bits(static_cast<std::uint8_t>(scale_byte), base);
         float scale = 0.0F;
         __builtin_memcpy(&scale, &bits, sizeof scale);
         return scale;
+#endif
     }
 
     // Weights 4q .. 4q + 3 of the chunk; neg32 = -32 * scale.
@@ -157,7 +165,12 @@ struct ExpertSpChunk {
                                         float (&w)[4]) {
         const std::uint32_t u = permute(table.hi, table.lo, quad_selector(c, q));
         for (unsigned k = 0; k < 4U; ++k) {
-            w[k] = __builtin_fmaf(static_cast<float>((u >> (8U * k)) & 0xffU), scale, neg32);
+            const float level = static_cast<float>((u >> (8U * k)) & 0xffU);
+#if defined(_MSC_VER) && !defined(__clang__) && !defined(__CUDA_ARCH__)
+            w[k] = std::fma(level, scale, neg32);
+#else
+            w[k] = __builtin_fmaf(level, scale, neg32);
+#endif
         }
     }
 };

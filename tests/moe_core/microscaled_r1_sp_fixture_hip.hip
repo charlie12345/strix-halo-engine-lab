@@ -5,17 +5,22 @@
 // dequantised FP32 weights (the encoder's output, equal bit for bit to weight::sp::decode) in the family's lane order
 // (lane l owns 32-column chunks l, l + 32, ..., ascending FMA, butterfly) with the same epilogues. Both banks of the
 // fixture are one "layer": SP3 gate_up with SP3 down (reported as `sp3`), and SP3 gate_up with SP2 down (`sp3+sp2`).
-// Exit 0 only when every output matches. Not a ctest (needs a GPU).
+// --pack PATH L...: the same comparison on real banks, the first experts of each listed layer of a Strix lowbit pack
+// (Inkling expert names; the host decoder dequantises the stored bytes). Exit 0 only when every output matches. Not a
+// ctest (needs a GPU).
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "moe_core/microscaled_r1_sp_launch.hpp"
+#include "strix/weight/lowbit_pack.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <string>
 #include <vector>
 
 namespace {
@@ -118,12 +123,67 @@ void encode_bank(std::mt19937& rng, unsigned count, std::size_t rows, std::size_
     }
 }
 
+// A bank of real matrices from a Strix lowbit pack: the first `count` experts of layer `layer`, role `role` (gate_up /
+// down), published as blobs with the host decoder's FP32 weights (weight::sp::decode of the stored bytes). Returns the
+// storage width of the bank (the down role may be SP2).
+unsigned load_pack_bank(const strix::weight::LowbitPack& pack, unsigned layer, const char* role, unsigned count,
+                        std::size_t rows, std::size_t columns, Matrices& out) {
+    unsigned width = 0;
+    for (unsigned e = 0; e < count; ++e) {
+        const std::string name = "model.llm.layers." + std::to_string(layer) + ".mlp.experts." + std::to_string(e) + "." + role + ".weight";
+        const auto* entry = pack.entry(name);
+        strix::weight::MappedBytes mapped;
+        if (entry == nullptr || !entry->sp_header || entry->rows != rows || entry->columns != columns || !pack.map_tensor(name, mapped)) {
+            std::fprintf(stderr, "pack bank: %s missing, not SP or not %zu x %zu\n", name.c_str(), rows, columns);
+            std::exit(2);
+        }
+        const auto* bytes = reinterpret_cast<const std::uint8_t*>(mapped.bytes.data());
+        const auto& header = *entry->sp_header;
+        if (e != 0U && header.bits != width) {
+            std::fprintf(stderr, "pack bank: %s is SP%u, expected SP%u for this projection\n",
+                         name.c_str(), static_cast<unsigned>(header.bits), width);
+            std::exit(2);
+        }
+        width = header.bits;
+        const std::size_t dq_at = out.dequant.size();
+        out.dequant.resize(dq_at + rows * columns);
+        const auto decode_all = [&]<unsigned Bits>() {
+            using S = sp::Storage<Bits>;
+            for (std::size_t r = 0; r < rows; ++r)
+                for (std::size_t c = 0; c < columns; ++c)
+                    out.dequant[dq_at + r * columns + c] = sp::decode<S>(
+                        bytes + r * S::row_bytes(columns) + (c / S::elements) * S::bytes, static_cast<unsigned>(c % S::elements), header);
+        };
+        if (width == 3U) decode_all.template operator()<3>();
+        else if (width == 2U) decode_all.template operator()<2>();
+        else {
+            std::fprintf(stderr, "pack bank: %s is SP%u (SP2 / SP3 only)\n", name.c_str(), width);
+            std::exit(2);
+        }
+        out.offsets.push_back(out.blobs.size());
+        out.blobs.resize(out.blobs.size() + sp::kHeaderBytes + mapped.bytes.size());
+        header.write(out.blobs.data() + out.offsets.back());
+        std::memcpy(out.blobs.data() + out.offsets.back() + sp::kHeaderBytes, bytes, mapped.bytes.size());
+        out.blobs.resize((out.blobs.size() + 15U) / 16U * 16U);
+    }
+    return width;
+}
+
 // Runs one bank (gate_up SP3, down SP`down_bits`); returns the number of mismatching words (activations + outputs).
-unsigned run_bank(unsigned down_bits, const char* label, std::mt19937& rng) {
+unsigned run_bank(unsigned down_bits, const char* label, std::mt19937& rng, const strix::weight::LowbitPack* pack = nullptr,
+                  unsigned layer = 0) {
     Matrices up, dn;
-    encode_bank<3>(rng, kExperts, 2U * kFfn, kHidden, up);
-    if (down_bits == 3U) encode_bank<3>(rng, kExperts, kHidden, kFfn, dn);
-    else encode_bank<2>(rng, kExperts, kHidden, kFfn, dn);
+    if (pack != nullptr) {
+        if (load_pack_bank(*pack, layer, "gate_up", kExperts, 2U * kFfn, kHidden, up) != 3U) {
+            std::fprintf(stderr, "pack bank: gate_up of layer %u is not SP3\n", layer);
+            std::exit(2);
+        }
+        down_bits = load_pack_bank(*pack, layer, "down", kExperts, kHidden, kFfn, dn);
+    } else {
+        encode_bank<3>(rng, kExperts, 2U * kFfn, kHidden, up);
+        if (down_bits == 3U) encode_bank<3>(rng, kExperts, kHidden, kFfn, dn);
+        else encode_bank<2>(rng, kExperts, kHidden, kFfn, dn);
+    }
     std::uint8_t* d_up = upload(up.blobs);
     std::uint8_t* d_dn = upload(dn.blobs);
     float* d_up_dq = upload(up.dequant);
@@ -256,14 +316,46 @@ void time_bank(unsigned down_bits, const char* label, std::mt19937& rng) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    const bool timing = argc == 2 && std::strcmp(argv[1], "--time") == 0;
+    const bool real_pack = argc >= 4 && std::strcmp(argv[1], "--pack") == 0;
+    if (argc != 1 && !timing && !real_pack) {
+        std::fprintf(stderr, "usage: %s [--time | --pack PATH L...]\n", argv[0]);
+        return 2;
+    }
+    strix::weight::LowbitPack pack;
+    std::vector<unsigned> layers;
+    if (real_pack) {
+        for (int i = 3; i < argc; ++i) {
+            unsigned layer = 0;
+            const char* const end = argv[i] + std::strlen(argv[i]);
+            const auto parsed = std::from_chars(argv[i], end, layer);
+            if (parsed.ec != std::errc{} || parsed.ptr != end) {
+                std::fprintf(stderr, "pack bank: invalid layer %s\n", argv[i]);
+                return 2;
+            }
+            layers.push_back(layer);
+        }
+        if (const auto status = strix::weight::LowbitPack::inspect(argv[2], pack); !status) {
+            std::fprintf(stderr, "pack %s: %s\n", argv[2], status.detail.c_str());
+            return 2;
+        }
+    }
+
     std::mt19937 rng(20261128U);
     const unsigned sp3 = run_bank(3U, "sp3 bank", rng);
     std::printf("sp3 expert fixture: rows=%u layers=1 mismatches=%u\n", kRows, sp3);
     const unsigned mixed = run_bank(2U, "sp3+sp2 bank", rng);
     std::printf("sp3+sp2 expert fixture: rows=%u layers=1 mismatches=%u\n", kRows, mixed);
-    if (argc > 1 && std::strcmp(argv[1], "--time") == 0) {
+    if (timing) {
         time_bank(3U, "sp3", rng);
         time_bank(2U, "sp3+sp2", rng);
     }
-    return sp3 + mixed == 0U ? 0 : 1;
+    bool matched = sp3 == 0U && mixed == 0U;
+    for (const unsigned layer : layers) {
+        const std::string label = "real pack layer " + std::to_string(layer);
+        const unsigned bad = run_bank(3U, label.c_str(), rng, &pack, layer);
+        std::printf("real SP pack bank: layer %u experts 0..%u rows=%u mismatches=%u\n", layer, kExperts - 1U, kRows, bad);
+        matched = matched && bad == 0U;
+    }
+    return matched ? 0 : 1;
 }

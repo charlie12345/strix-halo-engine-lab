@@ -28,11 +28,21 @@
 //   incumbent keeps a tie);
 // - available (per arm, optional): whether the arm can draft a pass at (context, rows) (a drafter with a context limit).
 //   An unavailable arm is neither run nor probed; when the active one becomes unavailable the first available arm in
-//   preference order takes over (a fallback, counted apart from switches).
+//   preference order takes over (a fallback, counted apart from switches);
+// - fast exit (every engine): `exit_after` own passes in a row of at most one token (every draft rejected, or nothing
+//   drafted) end a probe of any arm at once (as lost), and send an active arm other than the base arm (set_base, default
+//   arm 0; the cheap fallback) back to the base when it is losing: its rate below the base arm's measured rate, or, the
+//   base not measured yet, under exit_tokens per pass on average. Its probe interval doubles (counted in exits()). A
+//   losing drafter costs at most exit_after passes instead of a whole episode or decay window; 0 disables;
+// - retirement (every engine, distinct from the fast exit): an arm other than the base arm is retired for the rest of the
+//   request after `retire_after` fast exits, when its `expired(context)` predicate (on_retire) says it can never draft
+//   again (e.g. past a drafter's ring positions), or by retire(). A retired arm is never run or probed again; its
+//   `retired` callback fires once (the engine stops feeding that drafter: taps, observers, rings).
 
 #include "strix/spec/block_drafter.hpp"
 #include "strix/spec/chain_arm.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -56,6 +66,9 @@ struct ArmSelectorConfig {
     double probe_stop = 1.5;         // early end: realised net loss above this many active passes
     double probe_loss = 0.01;        // periodic probes wait while the probe ledger > probe_loss x decode wall
     double drop = 0.80;              // active rate < drop x an arm's last rate: probe that arm now
+    std::uint32_t retire_after = 2;  // fast exits of one arm before it is retired for the request (0: never)
+    std::uint32_t exit_after = 3;
+    double exit_tokens = 1.5;        // fast exit of the active arm while the base is unmeasured: below this many tokens a pass    // fast exit: consecutive own passes of <= 1 token that send a non-base arm back to arm 0
     std::function<double()> clock_ms;  // wall clock in ms (default steady_clock); tests inject a virtual clock
 };
 
@@ -63,6 +76,33 @@ struct ArmStats {
     std::string name;
     std::uint64_t passes = 0, tokens = 0, probes = 0, probe_passes = 0, wins = 0;
     double ms = 0.0;  // wall of this arm's passes
+};
+
+// A resolved configuration owns its prices. The stage times can overlap;
+// width and arm choices are priced on the complete wall per emitted token.
+struct ResidentArmRegime {
+    std::uint64_t numeric_identity = 0, draft_identity = 0, sampler_identity = 0;
+    std::uint32_t context_band = 0, occupancy = 1;
+    bool captured = false, cold = false;
+    bool operator==(const ResidentArmRegime&) const = default;
+};
+
+struct ResidentArmStages {
+    double draft = 0.0, taps = 0.0, descriptor = 0.0, verify = 0.0, sampler = 0.0, commit = 0.0, copy = 0.0, wait = 0.0;
+};
+
+struct ResidentArmWindow {
+    std::uint32_t width = 0;
+    std::uint32_t proposed = 0, accepted = 0;
+    double wall_ms = 0.0;
+    ResidentArmStages stages;
+};
+
+struct ResidentArmWindowStats {
+    std::uint64_t passes = 0, tokens = 0, proposed = 0, accepted = 0;
+    std::array<std::uint64_t, 7> rejects{};
+    double wall_ms = 0.0;
+    ResidentArmStages stages;
 };
 
 class ArmSelector {
@@ -79,6 +119,18 @@ public:
                     bool wins_ties = false,
                     double probe_max_tokens = std::numeric_limits<double>::infinity());
     void set_row_rule(const RowRule& rule);
+    // Retirement hooks of an arm (index != 0): `retired` fires once when it is retired; `expired(context)` true = it can
+    // never draft again in this request (retired at the next pass).
+    using Retired = std::function<void()>;
+    using Expired = std::function<bool(std::uint64_t context)>;
+    void on_retire(std::size_t arm, Retired retired, Expired expired = {});
+    void retire(std::size_t arm);  // permanent for this selector (request); the base arm cannot be retired
+    // The base arm (default 0): the cheap fallback that fast exits hand back to and that is never retired. It may differ
+    // from arm 0 (the arm that starts), e.g. a block drafter that starts with a lookup base.
+    void set_base(std::size_t arm);
+    [[nodiscard]] std::size_t base() const { return base_; }
+    [[nodiscard]] bool retired(std::size_t arm) const { return arms_.at(arm).retired; }
+    [[nodiscard]] std::uint64_t retirements() const { return retirements_; }
     // Stream tokens committed outside the passes (prompt, anchor): every arm.
     void commit(std::span<const std::uint32_t> tokens);
     // The arm that drafts the next pass at `context` committed positions with up to `rows` verify rows (may open a probe
@@ -88,6 +140,12 @@ public:
     // path = the accepted tree path (empty: linear). The other arms follow the stream.
     void end_pass(std::size_t arm, std::span<const std::uint32_t> emitted, double pass_ms,
                   std::span<const std::uint32_t> path = {});
+    void end_resident_pass(std::size_t arm, const ResidentArmRegime&, const ResidentArmWindow&,
+                           std::span<const std::uint32_t> emitted);
+    [[nodiscard]] const ResidentArmWindowStats* resident_window_stats(
+        std::size_t arm, const ResidentArmRegime&, std::uint32_t width) const noexcept;
+    [[nodiscard]] std::uint32_t best_resident_width(
+        std::size_t arm, const ResidentArmRegime&, std::uint32_t room) const noexcept;
     [[nodiscard]] BlockDrafter& drafter(std::size_t arm) const;
     [[nodiscard]] std::size_t size() const { return arms_.size(); }
     [[nodiscard]] std::size_t active() const { return active_; }
@@ -98,11 +156,16 @@ public:
     [[nodiscard]] double rate(std::size_t arm) const;
     [[nodiscard]] std::uint64_t switches() const { return switches_; }
     [[nodiscard]] std::uint64_t fallbacks() const { return fallbacks_; }
+    [[nodiscard]] std::uint64_t exits() const { return exits_; }  // fast exits (probe or active arm back to arm 0)
     [[nodiscard]] double probe_ledger_ms() const { return ledger_; }
     [[nodiscard]] const ArmSelectorConfig& config() const { return cfg_; }
 
 private:
     struct Arm {
+        struct Prices {
+            ResidentArmRegime regime;
+            std::array<ResidentArmWindowStats, 4> widths{};
+        };
         BlockDrafter* drafter = nullptr;
         double min_tokens = 0.0;
         double max_tokens = std::numeric_limits<double>::infinity();
@@ -111,13 +174,19 @@ private:
         double tok = 0.0, ms = 0.0, n = 0.0;  // decayed sums of own passes
         std::uint64_t last = 0;               // decode pass index of its last pass
         std::uint32_t interval = 0;
+        std::uint32_t dry = 0;                // consecutive own passes that emitted <= 1 token
+        std::uint32_t exits = 0;              // fast exits of this arm
+        bool retired = false;
+        Retired on_retired;
+        Expired expired;
         ArmStats stats;
+        std::vector<Prices> prices;
     };
     void start_probe(std::size_t arm);
     ArmSelectorConfig cfg_;
     std::vector<Arm> arms_;
-    std::size_t active_ = 0, probing_ = kNone;
-    std::uint64_t pass_ = 0, switches_ = 0, fallbacks_ = 0;
+    std::size_t active_ = 0, probing_ = kNone, base_ = 0;
+    std::uint64_t pass_ = 0, switches_ = 0, fallbacks_ = 0, exits_ = 0, retirements_ = 0;
     std::uint32_t ep_n_ = 0;
     double ep_net_ = 0.0, run_ms_ = 0.0, ledger_ = 0.0;
 };

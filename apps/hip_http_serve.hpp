@@ -9,7 +9,7 @@
 #include "rtx_state_import_routes.hpp"
 #include "strix/serve/api.hpp"
 #include "strix/serve/session_api.hpp"
-#include "../src/qwen/http_session_owner.hpp"
+#include "strix/serve/native_batch_owner.hpp"
 #include "qwen/session_service.hpp"
 #include "../src/core/host_lane.hpp"
 #include "qwen_service_health.hpp"
@@ -499,8 +499,9 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
         };
         std::atomic<bool> failed{false};
         // Qwen native-control binding begin.
-        qwen::HttpSessionOwner::Native native;
-        const auto translate = [&](const serve::GenerationJob& job, qwen::HttpSessionOwner::Callbacks callbacks,
+        serve::NativeBatchOwner::Native native;
+        native.family = "Qwen";
+        const auto translate = [&](const serve::GenerationJob& job, serve::NativeBatchOwner::Callbacks callbacks,
                                    const MtpBatchRunner::AdmissionSink& submit) {
             MtpBatchRequest request;
             try {
@@ -596,14 +597,14 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
         }
         native.active = [&] { return runner.active(); };
         native.has_free_slot = [&] { return runner.http_can_admit(); };
-        native.submit = [&](const serve::GenerationJob& job, qwen::HttpSessionOwner::Callbacks callbacks) {
+        native.submit = [&](const serve::GenerationJob& job, serve::NativeBatchOwner::Callbacks callbacks) {
             translate(job, std::move(callbacks), [&](MtpBatchRequest request) { runner.admit(std::move(request)); });
         };
-        native.service_admission = [&](std::function<std::size_t()> queued, qwen::HttpSessionOwner::Pump pump) {
+        native.service_admission = [&](std::function<std::size_t()> queued, serve::NativeBatchOwner::Pump pump) {
             if (!pump) { runner.set_service_admission({}, {}); return; }
             runner.set_service_admission(std::move(queued), [&, pump=std::move(pump)](
                 const MtpBatchRunner::AdmissionSink& prepare, const std::function<bool()>& can_prepare) {
-                pump([&](const serve::GenerationJob& job, qwen::HttpSessionOwner::Callbacks callbacks) {
+                pump([&](const serve::GenerationJob& job, serve::NativeBatchOwner::Callbacks callbacks) {
                     translate(job, std::move(callbacks), prepare);
                 }, can_prepare);
             });
@@ -642,7 +643,7 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
         native.queue_protection = runner.queue_protection_binding();
         const auto capacity = std::max(runner.slots(), runner.slots_capacity);
         if (capacity > UINT32_MAX) throw std::invalid_argument("Qwen owner slot capacity overflow");
-        qwen::HttpSessionOwner owner(queue, options.context_tokens, static_cast<std::uint32_t>(capacity), std::move(native));
+        serve::NativeBatchOwner owner(queue, options.context_tokens, static_cast<std::uint32_t>(capacity), std::move(native));
         // Qwen native-control binding end.
         serve::ApiService api(config, tokenizer, queue, options.context_tokens, samples);
         QwenHttpService service(options, api, owner.runtime(), false, runner.slots(), [&] { return failed.load(); });

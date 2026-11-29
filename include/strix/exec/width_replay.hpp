@@ -14,9 +14,10 @@ enum class WidthReplayAction { eager, capture, replay };
 // only that width eager until reset. The owner invalidates every width before it replaces a
 // captured allocation (workspace, slot directory, device step block) or changes a host-side
 // route the capture baked in.
-class WidthReplayPolicy {
+template <std::uint32_t MaxRows>
+class BasicWidthReplayPolicy {
 public:
-    static constexpr std::uint32_t kWidths = kStepMaxRows;
+    static constexpr std::uint32_t kWidths = MaxRows;
 
     [[nodiscard]] static constexpr std::uint32_t index(std::uint32_t width) noexcept {
         return width != 0U && width <= kWidths ? width - 1U : kWidths;
@@ -64,5 +65,7 @@ private:
     };
     std::array<State, kWidths> states_{};
 };
+
+using WidthReplayPolicy = BasicWidthReplayPolicy<kStepMaxRows>;
 
 }  // namespace strix::exec

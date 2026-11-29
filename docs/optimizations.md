@@ -370,6 +370,19 @@ OFF: `--cache-profile off` supplies no fills; explicit options remain. Hard veto
 becomes default without a percentage threshold. See [controls](engine/serving/prefix-state-cache.md#deepseek-pair-agent-prefix-cache)
 and [qualification](engine/serving/ds41-prefix-cache-qualification.md).
 
+## Quality options
+
+### SCL selective contrastive lookahead (quality option)
+
+**Engine:** shared. **Control:** `--scl` / `STRIX_SCL`. **Default:** off.
+
+A training-free quality option outside the tiers: on a narrow logit margin it contrasts with an intermediate layer
+or scores a few drafted branches in one multi-row verify pass with rollback. Off runs the same programs.
+See [SCL](optimizations/scl.md) and [adaptive depth](quality/adaptive-depth.md).
+
+- **Evidence:** Host tests cover the trigger, contrast, lookahead plan and LoopCD. No engine binds it yet; an unbound
+  engine prints a decline line. No quality or speed claim.
+
 ## Baselines, inspection and exactness
 
 ### Native profile resolution through the product launchers

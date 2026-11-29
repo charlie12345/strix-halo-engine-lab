@@ -3,6 +3,8 @@
 #include "attn_core/prepared_gqa_attention.hpp"
 #include "strix/cuda_core/attention.hpp"
 #include "strix/cuda_core/attention_step_lanes.hpp"
+#include "strix/lowprec/kv_q.hpp"
+#include "strix/session/resident_kv_pages.hpp"
 #include "inkling2_mini_attention_prepare.hpp"
 #include "inkling2_mini_state.hpp"
 
@@ -11,6 +13,42 @@
 namespace strix::inkling2 {
 
 using MiniCudaAttentionRows = attn_core::PreparedGqaAttentionRows;
+
+// Bind the prepared model tensors to the common paged append and read
+// programs. The slot owner prepares and uploads these lane images after
+// staging the visit, and keeps the page table pinned through retirement.
+[[nodiscard]] inline bool bind_mini_paged_cuda_attention(
+    LayerVisit visit, const MiniCudaAttentionRows& rows, const session::ResidentKvSlabLayout& slab,
+    const void* allocation, const std::uint32_t* device_pages, std::uint64_t first_page, std::size_t page_count,
+    std::uint64_t generation, session::PreparedPagedKvAppend& write, lowprec::kv_q::Lane& read) {
+    if (!valid_mini_visit(visit) || rows.count == 0U || rows.first_position >= kMaxContext ||
+        rows.count > kMaxContext - rows.first_position || !rows.queries || !rows.keys || !rows.values ||
+        !rows.relative_logits || !rows.sinks || !rows.output || slab.plane.shape.kv_heads != kKvHeads ||
+        slab.plane.shape.head_dim != kHeadWidth || !allocation || !device_pages || page_count == 0U ||
+        slab.page_rows == 0U || generation == 0U) return false;
+    constexpr auto head_bytes = std::size_t{kHeadWidth} * sizeof(float);
+    constexpr auto row_bytes = kQueryHeads * head_bytes;
+    const unsigned window = is_full_attention(visit.physical_layer) ? 0U : MiniPreparedGqaShape::kSlidingWindow;
+    const auto first = attn_split::split_window_lo(rows.first_position, window);
+    const auto end = rows.first_position + rows.count;
+    const auto last_page = (end - 1U) / slab.page_rows;
+    if (first_page > first / slab.page_rows || last_page - first_page >= page_count) return false;
+    read = {};
+    read.generation = generation;
+    read.read.q = {rows.queries, nullptr, nullptr, nullptr, row_bytes, head_bytes};
+    read.read.output = {rows.output, row_bytes, head_bytes};
+    read.read.query_rows = rows.count;
+    read.read.query_heads = kQueryHeads;
+    read.read.query_position = rows.first_position;
+    read.read.kv_position = first;
+    read.read.kv_rows = end - first;
+    read.read.window = window;
+    read.read.softmax_scale = MiniPreparedGqaShape::kScoreScale;
+    slab.bind_read(read.read, allocation, device_pages, first_page, page_count);
+    read.options = {{rows.relative_logits, kQueryHeads, kRelativeExtent}, {rows.sinks, kQueryHeads}};
+    write = {rows.keys, rows.values, read.read.selection, rows.first_position, generation, rows.count, true};
+    return true;
+}
 
 inline cudaError_t enqueue_mini_cuda_attention(
     LayerVisit visit, const MiniCudaAttentionRows& rows, MiniVisitKvCache cache,

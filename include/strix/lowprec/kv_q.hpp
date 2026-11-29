@@ -1,12 +1,17 @@
 #pragma once
 
+#include "strix/attention_split_plan.hpp"
+#include "strix/kv_storage.hpp"
 #include "strix/lowprec/contract.hpp"
 #include "strix/weight/formats/scalar_float.hpp"
+#include "attn_core/relative_bias.hpp"
 
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <limits>
+#include <string_view>
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
 #define STRIX_KV_Q_DEVICE __device__ __forceinline__
@@ -32,16 +37,40 @@ inline constexpr Operand int4_g16{Format::int4, {ScaleGranularity::group, ScaleE
 inline constexpr Operand fp8_token{Format::fp8_e4m3, {ScaleGranularity::token_head, ScaleEncoding::fp32}};
 inline constexpr Operand nvfp4{Format::nvfp4};
 inline constexpr Operand bf16{Format::bf16};
+inline constexpr Operand fp8_g32 = kv::operand(kv::Form::e4m3_e8m0_g32);
+inline constexpr Operand nvfp4_row = kv::operand(kv::Form::nvfp4_g16_row);
 
 inline constexpr bool supported(Operand op) {
     return op == bf16 || op == int8_g16 || op == int4_g16 || op == nvfp4 || op == fp8_token ||
+           op == fp8_g32 || op == nvfp4_row ||
            op == Operand{Format::fp8_e4m3, {ScaleGranularity::row, ScaleEncoding::fp32}};
+}
+
+STRIX_KV_Q_HD inline constexpr std::uint64_t key_position(const auto& args, std::size_t key) {
+    return args.selection.key_positions ? args.selection.key_positions[key] : args.kv_position + key;
+}
+
+STRIX_KV_Q_HD inline constexpr std::size_t physical_extent(const KvQRowSelection& selection, std::size_t rows) {
+    return selection.map || selection.pages ? selection.physical_rows : rows;
+}
+
+STRIX_KV_Q_HD inline constexpr std::size_t physical_row(const auto& args, std::size_t key) {
+    const auto& s = args.selection;
+    if (s.map) return s.map[key];
+    if (!s.pages) return key;
+    const auto position = key_position(args, key);
+    const auto page = position / s.page_rows;
+    if (page < s.first_page || page - s.first_page >= s.page_count) return s.physical_rows;
+    const auto id = s.pages[page - s.first_page];
+    if (id == UINT32_MAX) return s.physical_rows;
+    const auto row = std::uint64_t{id} * s.page_rows + position % s.page_rows;
+    return row < s.physical_rows ? static_cast<std::size_t>(row) : s.physical_rows;
 }
 
 STRIX_KV_Q_HD inline constexpr bool key_visible(const auto& args, std::size_t query_row, std::size_t key_row) {
     if (args.selection.key_limits && key_row >= args.selection.key_limits[query_row]) return false;
     const std::uint64_t q = args.query_position + query_row;
-    const std::uint64_t k = args.kv_position + key_row;
+    const std::uint64_t k = key_position(args, key_row);
     if (k > q) return !args.causal;
     return args.window == 0U || q - k < args.window;
 }
@@ -66,12 +95,15 @@ inline bool bind_read(const KvQReadContract& contract, KvQReadArgs& args) {
         args.value_dim == 0U || args.value_dim > limit || args.query_rows > limit || args.kv_rows > limit ||
         args.query_heads == 0U || args.query_heads > 65535U || args.kv_heads == 0U ||
         args.query_heads % args.kv_heads != 0U ||
-        (selection.map && args.kv_rows != 0U && selection.physical_rows == 0U) ||
+        ((selection.map || selection.pages) && args.kv_rows != 0U && selection.physical_rows == 0U) ||
+        (selection.pages && (selection.map || selection.page_rows == 0U ||
+                             selection.physical_rows % selection.page_rows != 0U ||
+                             (args.kv_rows != 0U && selection.page_count == 0U))) ||
         selection.physical_rows > limit ||
         (args.query_rows != 0U && args.query_rows - 1U > UINT64_MAX - args.query_position) ||
         (args.kv_rows != 0U && args.kv_rows - 1U > UINT64_MAX - args.kv_position)) return false;
     if (args.query_rows == 0U) return true;
-    const auto physical_rows = selection.map ? selection.physical_rows : args.kv_rows;
+    const auto physical_rows = physical_extent(selection, args.kv_rows);
     if (args.kv_rows != 0U && (!bind_plane(args.k, contract.k, physical_rows, args.head_dim, args.kv_heads) ||
                               !bind_plane(args.v, contract.v, physical_rows, args.value_dim, args.kv_heads))) return false;
     const auto value_bytes = args.value_dim * sizeof(float);
@@ -97,6 +129,109 @@ inline constexpr bool native_contract(const KvQReadContract& contract, Format fo
            contract.rounding == Rounding::nearest_even_saturate;
 }
 
+struct Options {
+    attn_core::RelativeBiasRows bias{};
+    attn_core::AttentionSinkRows sinks{};
+};
+
+struct Lane {
+    KvQReadArgs read{};
+    Options options{};
+    std::uint64_t generation = 0; // Zero marks an inactive lane.
+};
+
+// Prepared BF16 consumers retain their slot-major query/output images and
+// read a canonical head-major slab. Their fixed-order masks require a dense
+// logical prefix; sparse selections bind the general kv_q reader.
+STRIX_KV_Q_HD inline bool prepared_paged_bf16(const Lane& lane, unsigned heads, unsigned kv_heads, unsigned dim) {
+    const auto& a = lane.read;
+    const auto& s = a.selection;
+    const auto head_bytes = std::size_t{dim} * sizeof(float);
+    const auto kv_bytes = std::size_t{dim} * sizeof(std::uint16_t);
+    return dim != 0U && a.causal && a.query_heads == heads && a.kv_heads == kv_heads &&
+           a.head_dim == dim && a.value_dim == dim &&
+           a.q.data && a.output.data && a.k.data && a.v.data && a.k.data != a.v.data && a.q.data != a.output.data &&
+           reinterpret_cast<std::uintptr_t>(a.q.data) % 16U == 0U &&
+           reinterpret_cast<std::uintptr_t>(a.output.data) % 16U == 0U &&
+           reinterpret_cast<std::uintptr_t>(a.k.data) % 16U == 0U &&
+           reinterpret_cast<std::uintptr_t>(a.v.data) % 16U == 0U &&
+           a.q.row_stride_bytes == heads * head_bytes && a.output.row_stride_bytes == heads * head_bytes &&
+           a.q.plane_stride_bytes == head_bytes && a.output.plane_stride_bytes == head_bytes &&
+           (!a.q.column_stride_bytes || a.q.column_stride_bytes == sizeof(float)) &&
+           s.pages && s.page_rows && s.physical_rows && s.physical_rows <= UINT32_MAX &&
+           s.physical_rows % s.page_rows == 0U && s.page_count && !s.map && !s.key_positions && !s.key_limits &&
+           a.k.row_stride_bytes == kv_bytes && a.v.row_stride_bytes == kv_bytes &&
+           s.physical_rows <= SIZE_MAX / kv_bytes &&
+           a.k.plane_stride_bytes == s.physical_rows * kv_bytes && a.v.plane_stride_bytes == s.physical_rows * kv_bytes &&
+           (lane.options.bias.extent == 0U || (lane.options.bias.logits && lane.options.bias.heads == heads)) &&
+           (!lane.options.sinks.logits || lane.options.sinks.heads == heads);
+}
+
+struct KeyInterval {
+    unsigned begin, end;
+};
+
+STRIX_KV_Q_HD inline constexpr KeyInterval visible_interval(const auto& args, unsigned first_query,
+                                                            unsigned rows, unsigned key_rows) {
+    if (args.selection.key_positions) return {0, key_rows};
+    const auto earliest = args.query_position + first_query;
+    const auto latest = earliest + (rows - 1U);
+    std::uint64_t end = key_rows;
+    if (args.causal) {
+        if (latest < args.kv_position) end = 0;
+        else if (latest - args.kv_position < end) end = latest - args.kv_position + 1U;
+    }
+    const auto past = earliest > args.kv_position ? earliest - args.kv_position : 0U;
+    const auto first = args.window != 0U && past >= args.window ? past - args.window + 1U : 0U;
+    return {static_cast<unsigned>(first < end ? first : end), static_cast<unsigned>(end)};
+}
+
+struct SplitWorkspace {
+    unsigned lanes = 0, query_rows = 0, query_heads = 0, value_dim = 0, splits = 0;
+
+    [[nodiscard]] constexpr std::size_t bytes() const noexcept {
+        constexpr auto max = std::numeric_limits<std::size_t>::max();
+        if (lanes == 0U || query_rows == 0U || query_heads == 0U || value_dim == 0U ||
+            splits == 0U || splits > attn_split::kMaxSplits ||
+            std::size_t{value_dim} + 2U > max / sizeof(float)) return 0U;
+        std::size_t extent = (std::size_t{value_dim} + 2U) * sizeof(float);
+        for (const auto n : {lanes, query_rows, query_heads, splits}) {
+            if (extent > max / n) return 0U;
+            extent *= n;
+        }
+        return extent;
+    }
+    STRIX_KV_Q_HD constexpr std::size_t record(unsigned lane, unsigned head, unsigned row, unsigned split) const {
+        return (((std::size_t{lane} * query_heads + head) * query_rows + row) * splits + split) *
+               (std::size_t{value_dim} + 2U);
+    }
+};
+
+// Execution order is recorded alongside the separately selected storage and
+// precision identity. A one-row GQA tile shares the K/V reads across heads.
+[[nodiscard]] constexpr std::string_view schedule_identity(bool grouped_heads, bool split_keys) noexcept {
+    if (grouped_heads) return split_keys ? "kvq-t16-gqa-split-asc-v1" : "kvq-t16-gqa-online-v1";
+    return split_keys ? "kvq-t16-row-split-asc-v1" : "kvq-t16-row-online-v1";
+}
+
+struct TileSplit {
+    attn_split::DecodeSplitPlan plan{};
+    unsigned origin = 0;
+    STRIX_KV_Q_HD constexpr KeyInterval interval(unsigned chunk) const {
+        return {plan.chunk_begin(chunk) - origin, plan.chunk_end(chunk) - origin};
+    }
+};
+
+// Split bands are aligned to absolute key positions for dense/ring/page
+// views and to selection order for a sparse view.
+STRIX_KV_Q_HD inline constexpr TileSplit split_tile(const auto& args, unsigned first_query,
+                                                    unsigned rows, unsigned key_rows) {
+    const auto keys = visible_interval(args, first_query, rows, key_rows);
+    if (keys.begin == keys.end) return {};
+    const auto origin = args.selection.key_positions ? 0U : static_cast<unsigned>(args.kv_position);
+    return {attn_split::decode_split_interval(origin + keys.begin, origin + (keys.end - 1U)), origin};
+}
+
 namespace detail {
 namespace sf = weight::scalar_float;
 
@@ -108,6 +243,8 @@ struct Read {
     std::uint64_t query_position, kv_position, window;
     float score_scale;
     bool causal;
+    Options options;
+    unsigned head;
 };
 
 STRIX_KV_Q_DEVICE const void* byte_offset(const void* address, std::size_t offset) {
@@ -117,10 +254,13 @@ STRIX_KV_Q_DEVICE const void* byte_offset(const void* address, std::size_t offse
 STRIX_KV_Q_DEVICE OperandView plane(OperandView view, unsigned index) {
     view.data = byte_offset(view.data, std::size_t(index) * view.plane_stride_bytes);
     view.scales = byte_offset(view.scales, std::size_t(index) * view.scale_plane_stride_bytes);
+    view.outer_scales = static_cast<const float*>(
+        byte_offset(view.outer_scales, std::size_t(index) * view.outer_plane_stride_bytes));
     return view;
 }
 
-STRIX_KV_Q_DEVICE Read bind_head(const KvQReadArgs& args, const KvQReadContract& contract, unsigned query_head) {
+STRIX_KV_Q_DEVICE Read bind_head(const KvQReadArgs& args, const KvQReadContract& contract, unsigned query_head,
+                               Options options = {}) {
     const auto& selection = args.selection;
     const auto kv_head = static_cast<unsigned>(query_head / (args.query_heads / args.kv_heads));
     OutputView output = args.output;
@@ -129,14 +269,15 @@ STRIX_KV_Q_DEVICE Read bind_head(const KvQReadArgs& args, const KvQReadContract&
             {contract.v, plane(args.v, kv_head)}, output, selection,
             static_cast<unsigned>(args.query_rows), static_cast<unsigned>(args.kv_rows),
             static_cast<unsigned>(args.head_dim), static_cast<unsigned>(args.value_dim),
-            static_cast<unsigned>(selection.map ? selection.physical_rows : args.kv_rows),
-            args.query_position, args.kv_position, args.window, args.softmax_scale, args.causal};
+            static_cast<unsigned>(physical_extent(selection, args.kv_rows)),
+            args.query_position, args.kv_position, args.window, args.softmax_scale, args.causal,
+            options, query_head};
 }
 
 template <Format F>
 STRIX_KV_Q_DEVICE float value_scale(const operand::Bound& bound, unsigned row, unsigned d) {
     const float scale = operand::scale(bound, row, d);
-    if constexpr (F == Format::nvfp4) return scale * *bound.view.outer_scales;
+    if constexpr (F == Format::nvfp4) return scale * operand::outer_scale(bound, row);
     else return scale;
 }
 
@@ -208,28 +349,39 @@ STRIX_KV_Q_DEVICE void scalar_bf16(unsigned lane, const auto& a, const auto& b, 
 
 STRIX_KV_Q_DEVICE float maximum(float a, float b) { return fmaxf(a, b); }
 
+STRIX_KV_Q_DEVICE float sink_score(const Read& args, unsigned row) {
+    return args.options.sinks.logits ? args.options.sinks.sink(row, args.head) : sf::u2f(0xff800000U);
+}
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
+struct Partial {
+    float* record = nullptr; // [max, denominator, numerator...]
+    std::size_t row_stride = 0;
+    KeyInterval keys{};
+};
+
 // Backend supplies one 16x16 product with a format-specific K step. The inputs
 // are indexed as rows of A and rows of B^T. The warp publishes FP32 partials
 // (exactly widened i32 for signed integer products) in row-major order.
-template <class Backend, Format F>
-STRIX_KV_Q_DEVICE void run_tile(const Read& args, unsigned first_query, unsigned lane, Scratch& s, float* accum) {
+template <class Backend, Format F, bool Grouped = false>
+STRIX_KV_Q_DEVICE void run_tile(const Read& args, unsigned first_query, unsigned lane, Scratch& s, float* accum,
+                               Partial partial = {}, unsigned rows_in_group = 1U) {
     constexpr bool fallback = F == Format::bf16;
     constexpr unsigned key_step = Backend::template key_step<F>();
     const float negative_infinity = sf::u2f(0xff800000U);
     const unsigned live_queries = args.query_rows - first_query;
-    const unsigned rows = live_queries < tile_rows ? live_queries : tile_rows;
+    const unsigned rows = Grouped ? rows_in_group : live_queries < tile_rows ? live_queries : tile_rows;
     const auto kv_index = [](unsigned row, unsigned column) { return row * tile_rows + column; };
     const auto no_scale = [](unsigned, unsigned) { return 0x38U; }; // E4M3 one
-    const auto query_live = [&](unsigned row) { return first_query + row < args.query_rows; };
+    const auto query_live = [&](unsigned row) { return row < rows; };
+    const auto query_row = [&](unsigned row) { return first_query + (Grouped ? 0U : row); };
+    const auto query_head = [&](unsigned row) { return args.head + (Grouped ? row : 0U); };
     const auto query = [&](unsigned row, unsigned feature) {
         return query_live(row) && feature < args.key_width
-                   ? operand::value(args.query, first_query + row, feature)
-                   : 0.0F;
+                   ? operand::value(args.query, query_row(row), feature, Grouped ? row : 0U) : 0.0F;
     };
     const auto visible = [&](unsigned row, unsigned key) {
-        return query_live(row) && key_visible(args, first_query + row, key);
+        return query_live(row) && key_visible(args, query_row(row), key);
     };
 
     if (lane < tile_rows) {
@@ -237,25 +389,18 @@ STRIX_KV_Q_DEVICE void run_tile(const Read& args, unsigned first_query, unsigned
         if constexpr (!fallback)
             for (unsigned d = 0; d < args.key_width; ++d) amax = maximum(amax, fabsf(query(lane, d)));
         s.query_scale[lane] = amplitude_scale<F>(amax);
-        s.running_max[lane] = negative_infinity;
-        s.sum[lane] = 0.0F;
+        const auto sink = partial.record || !query_live(lane) || !args.options.sinks.logits ? negative_infinity
+                          : args.options.sinks.sink(query_row(lane), query_head(lane));
+        s.running_max[lane] = sink;
+        s.sum[lane] = sink == negative_infinity ? 0.0F : 1.0F;
     }
     const std::size_t output_elements = std::size_t(tile_rows) * args.value_width;
     for (std::size_t i = lane; i < output_elements; i += 32U) accum[i] = 0.0F;
     Backend::sync();
 
-    const std::uint64_t earliest = args.query_position + first_query;
-    const std::uint64_t latest = earliest + (rows - 1U);
-    std::uint64_t end = args.key_rows;
-    if (args.causal) {
-        if (latest < args.kv_position) end = 0;
-        else if (latest - args.kv_position < end) end = latest - args.kv_position + 1U;
-    }
-    const std::uint64_t past = earliest > args.kv_position ? earliest - args.kv_position : 0U;
-    const std::uint64_t begin = args.window != 0U && past >= args.window ? past - args.window + 1U : 0U;
-    for (unsigned block = begin >= end ? tiles(static_cast<unsigned>(end))
-                                      : static_cast<unsigned>(begin) / tile_rows;
-         block < tiles(static_cast<unsigned>(end)); ++block) {
+    const auto [begin, end] = partial.record ? partial.keys
+                                          : visible_interval(args, first_query, Grouped ? 1U : rows, args.key_rows);
+    for (unsigned block = begin == end ? tiles(end) : begin / tile_rows; block < tiles(end); ++block) {
         const unsigned first_key = block * tile_rows;
         if (lane < tile_rows) {
             const unsigned row = first_key + lane;
@@ -263,8 +408,8 @@ STRIX_KV_Q_DEVICE void run_tile(const Read& args, unsigned first_query, unsigned
             if (row >= begin && row < end) {
                 for (unsigned q = 0; q < rows; ++q) used = used || visible(q, row);
             }
-            const unsigned physical = used && args.selection.map ? args.selection.map[row] : row;
-            s.physical[lane] = physical;
+            const auto physical = used ? physical_row(args, row) : args.physical_rows;
+            s.physical[lane] = static_cast<std::uint32_t>(physical);
             s.live[lane] = used && physical < args.physical_rows;
         }
         for (unsigned i = lane; i < tile_rows * tile_rows; i += 32U) s.scores[i] = 0.0F;
@@ -293,7 +438,7 @@ STRIX_KV_Q_DEVICE void run_tile(const Read& args, unsigned first_query, unsigned
                 if constexpr (fallback) {
                     s.scores[i] += s.product[i];
                 } else if (s.live[key]) {
-                    const float scale = F == Format::nvfp4 ? *args.k.view.outer_scales
+                    const float scale = F == Format::nvfp4 ? operand::outer_scale(args.k, s.physical[key])
                                                          : value_scale<F>(args.k, s.physical[key], feature);
                     s.scores[i] = fmaf(s.product[i], s.query_scale[row] * scale, s.scores[i]);
                 }
@@ -305,7 +450,15 @@ STRIX_KV_Q_DEVICE void run_tile(const Read& args, unsigned first_query, unsigned
             auto* p = s.scores + lane * tile_rows;
             float tile_max = negative_infinity;
             for (unsigned j = 0; j < tile_rows; ++j) {
-                p[j] = s.live[j] && visible(lane, first_key + j) ? p[j] * args.score_scale : negative_infinity;
+                const unsigned key = first_key + j;
+                if (s.live[j] && visible(lane, key)) {
+                    p[j] *= args.score_scale;
+                    if (args.options.bias.extent != 0U)
+                        p[j] += args.options.bias.score_bias_absolute(query_row(lane), query_head(lane),
+                            args.query_position + query_row(lane), key_position(args, key));
+                } else {
+                    p[j] = negative_infinity;
+                }
                 tile_max = maximum(tile_max, p[j]);
             }
             const float next_max = maximum(s.running_max[lane], tile_max);
@@ -366,11 +519,22 @@ STRIX_KV_Q_DEVICE void run_tile(const Read& args, unsigned first_query, unsigned
         }
     }
 
+    if (partial.record && lane < rows) {
+        auto* record = partial.record + lane * partial.row_stride;
+        record[0] = s.running_max[lane];
+        record[1] = s.sum[lane];
+    }
     for (std::size_t i = lane; i < std::size_t(rows) * args.value_width; i += 32U) {
         const std::size_t row = i / args.value_width;
-        auto* dst = static_cast<std::uint8_t*>(args.output.data) + (first_query + row) * args.output.row_stride_bytes;
-        reinterpret_cast<float*>(dst)[i % args.value_width] =
-            s.sum[row] == 0.0F ? 0.0F : accum[i] / s.sum[row];
+        if (partial.record) {
+            partial.record[row * partial.row_stride + 2U + i % args.value_width] = accum[i];
+        } else {
+            auto* dst = static_cast<std::uint8_t*>(args.output.data) +
+                        (Grouped ? first_query * args.output.row_stride_bytes + row * args.output.plane_stride_bytes :
+                                   (first_query + row) * args.output.row_stride_bytes);
+            reinterpret_cast<float*>(dst)[i % args.value_width] =
+                s.sum[row] == 0.0F ? 0.0F : accum[i] / s.sum[row];
+        }
     }
 }
 #endif

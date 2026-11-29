@@ -30,7 +30,9 @@ arithmetic in the regimes covered by its receipts. TURBO is opt-in and inherits 
 FAST rows. A TURBO addition needs evidence of a gain over FAST in that regime. The model's
 omitted-profile preset is separate from the explicit `default` alias. Some backends project
 TURBO onto their FAST column. The model manifests and native profile tables define the
-effective defaults.
+effective defaults. Select tiers and levers at runtime from one build. Each lever's own
+switch restores its incumbent in the selected tier. See the route notes for switches
+read at process start and the conditions under which a lower-tier choice is used.
 
 | Model | Omitted profile in model data | Tier and backend details |
 |---|---|---|
@@ -75,7 +77,8 @@ the resolved tier, the regime band and the backend but is still an explicit opti
 
 - EXACT: exact levers only, the result stays bit-exact. FAST: exact levers plus lossy levers whose gate v2 verdict is
   pass. TURBO: everything, each lossy line with its stated quality. A lever of a looser tier is never switched on.
-- KV precision is not touched: it stays the tier preset's own toggle (OFF in EXACT and FAST, ON in TURBO).
+- The all-on bundle leaves KV precision to the route's tier policy or explicit `--kv`
+  setting. See [KV formats and defaults](architecture/07-state-kv-and-recurrence.md#shared-kv-and-tier-policy).
 - Output: `all-on: tier=... backend=... levers=N`, then one line per lever,
   `lever NAME source=default|all-on|refused [reason=...]`. `refused` carries the reason: incompatible with another
   lever, a missing requirement, a band the lever is not qualified for, a failed or pending gate, an unmet
@@ -161,6 +164,7 @@ The tables below list the curated flags. The full list of environment variables 
 | Flag | Engine | Default | What it does | When other hardware wants it |
 |---|---|---|---|---|
 | `--mtp-bundle`, `--rope-yarn 2\|4 --context C` | qwen | - | MTP draft bundle; YaRN for long context. | - |
+| `--scl off\|on\|on:k=v,...` | shared | `off` | Optional quality lever outside the tiers ([SCL](optimizations/scl.md)). | - |
 | `--prelaunch 0\|1` | qwen-rtx (dense 27B spec CLI) | `0` | Launches the verify behind the device-fed MTP draft (same ids). | - |
 | `--mtp-catchup kv\|full` | qwen-rtx (27B spec CLI) | `kv` | K/V-only MTP catch-up: catch-up chunks whose outputs nobody reads write only the MTP K/V (same K/V, same drafts). `full` = the full MTP pass (off switch). [Details](optimizations.md#qwen27-cuda-mtp-kv-catchup) | - |
 | `--mtp 0\|1` | glm | resolved (see `--print-effective-config`) | Turns the MTP draft off or on. | `0` when memory is short. |
@@ -412,7 +416,7 @@ Follow the link for the gain, preconditions and off switch. Defaults are shorten
 | `STRIX_SERVE_FP16_MTP` | qwen | ON: explicit-sidecar MTP servers keep the automatic FP16 prefill arithmetic with the unqualified fast options off; `0` declines it | [default-prompt-prefill](engine/serving/serving.md#default-prompt-prefill) |
 | `STRIX_QRTX_PLE_A8` | qwen-rtx | off (opt-in under `--profile fast`, FAST gate pending) | [qwen-rtx-ple-a8](optimizations.md#qwen-rtx-ple-a8) |
 
-### Decode, MTP and DSpark (26)
+### Decode, MTP and DSpark (27)
 
 | Toggle | Engine | Default | Details |
 |---|---|---|---|
@@ -442,6 +446,7 @@ Follow the link for the gain, preconditions and off switch. Defaults are shorten
 | `STRIX_QSA_DECODE_VALUE_V2` | qwen | 1 (eager plain one-row decode) | [qwen-plain-decode-step](optimizations.md#qwen-plain-decode-step) |
 | `STRIX_QWEN_DECODE_FUSE` | qwen | ON (code default; STRIX_QWEN_DECODE_FUSE=0 restores the three-launch sequence) | [qwen-decode-fuse](optimizations.md#qwen-decode-fuse) |
 | `STRIX_QWEN_YARN_MTP` | qwen | table-backed QSA MTP pool and rolling... | [qwen-yarn-mtp](optimizations.md#qwen-yarn-mtp) |
+| `STRIX_SCL` | shared | off | [scl-selective-contrastive-lookahead-quality-option](optimizations.md#scl-selective-contrastive-lookahead-quality-option) |
 | `STRIX_TOOL_DRAFT_PREFIX_GATE` | qwen | ON (batched decoding) | [qwen-tool-draft](optimizations.md#qwen-tool-draft) |
 | `STRIX_QRTX_COMMIT_ASYNC` | qwen-rtx | off | [qwen-rtx-commit-async](optimizations.md#qwen-rtx-commit-async) |
 

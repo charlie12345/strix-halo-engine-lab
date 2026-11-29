@@ -237,14 +237,10 @@ public:
         check(hipStreamSynchronize(stream_), "prompt head sync");
         return prompt_logits_;
     }
-    // Rank 1: the step's rows (one decode row or a verify window): seam rows, layers, head on every row, logits
-    // [rows][vocab] to the host.
+    // Rank 1: the step's rows (one decode row or a verify window in one call): seam rows, layers, head on every row,
+    // logits [rows][vocab] to the host (sampled requests; greedy uses follow_ids).
     void follow_rows(const pair::StepInfo& info, std::span<const float> seam, std::vector<float>& logits) {
-        if (probe_.seam) probe_.seam(info, seam);
-        check(hipMemcpyAsync(forward_.streams(), seam.data(), seam_bytes(info.rows), hipMemcpyHostToDevice, stream_),
-              "seam upload");
-        run_layers(info, info.rows);
-        check(head_->rows(forward_.streams(), info.rows, stream_), "head");
+        follow_head(info, seam);
         logits.resize(std::size_t{info.rows} * head_->vocab());
         check(hipMemcpyAsync(logits.data(), head_->logits(), logits.size() * sizeof(float), hipMemcpyDeviceToHost, stream_),
               "logits download");
@@ -289,6 +285,14 @@ private:
               "seam download");
         check(hipStreamSynchronize(stream_), "seam sync");
         return std::span<const float>(host_rows_).first(std::size_t{rows} * kFlat);
+    }
+    void follow_head(const pair::StepInfo& info, std::span<const float> seam) {
+        if (!head_) throw std::logic_error("ernie rank: only rank 1 has the head");
+        if (probe_.seam) probe_.seam(info, seam);
+        check(hipMemcpyAsync(forward_.streams(), seam.data(), seam_bytes(info.rows), hipMemcpyHostToDevice, stream_),
+              "seam upload");
+        run_layers(info, info.rows);
+        check(head_->rows(forward_.streams(), info.rows, stream_), "head");
     }
     void run_layers(const pair::StepInfo& info, unsigned rows) {
         if (probe_.begin) probe_.begin(info);

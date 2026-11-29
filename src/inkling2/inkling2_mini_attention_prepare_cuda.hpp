@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/bf16_lm_head.hpp"
+#include "cuda/core/dense/bf16_prefill_projection.cuh"
 #include "inkling2_mini_attention_prepare_device.hpp"
 #include "inkling2_mini_attention_operands.hpp"
 #include "inkling2_mini_dense_cuda.hpp"
@@ -14,6 +15,13 @@ using MiniCudaPreparedAttention = MiniPreparedAttention;
 
 namespace detail {
 
+// The load-time binder publishes only the tensors and row bands selected
+// by the shared policy. Activations belong to this stream and producer call.
+using MiniE4m3Prefill = cuda_core::Bf16E4m3Prefill;
+inline constexpr std::array kMiniE4m3Qkv{
+    MiniAttentionProjection::query, MiniAttentionProjection::key, MiniAttentionProjection::value};
+inline constexpr std::array kMiniE4m3Output{MiniAttentionProjection::output};
+
 struct MiniPreparedCudaBackend : attn_core::PreparedGqaRowsDevice<MiniPreparedGqaShape, cudaStream_t> {
     using Status = cudaError_t;
     static constexpr auto success = cudaSuccess;
@@ -26,6 +34,7 @@ struct MiniPreparedCudaBackend : attn_core::PreparedGqaRowsDevice<MiniPreparedGq
     // sigmoid-gated product; the shared BF16 rows entry then runs the tall chain on one plane with the same bits.
     core::Bf16Operand operand = core::Bf16Operand::fp32;
     int* planes_report = nullptr;  // receives the planes each linear() dispatch selected (qualification only)
+    const MiniE4m3Prefill* e4m3 = nullptr;
 
     bool linear_admitted(const float* input, unsigned width, unsigned rows,
                          std::span<const MiniAttentionLinear> views) const {
@@ -36,11 +45,16 @@ struct MiniPreparedCudaBackend : attn_core::PreparedGqaRowsDevice<MiniPreparedGq
     }
 
     Status linear(const float* input, unsigned width, unsigned rows, std::span<const MiniAttentionLinear> views) const {
-        return core::for_each_bf16_projection_group<cuda_core::kMaxBf16RowProjections>(views, success,
+        const auto exact = [&](std::span<const MiniAttentionLinear> projections) {
+            return core::for_each_bf16_projection_group<cuda_core::kMaxBf16RowProjections>(projections, success,
             [&](std::span<const MiniAttentionLinear> group) {
                 return enqueue_mini_cuda_dense_rows(input, width, rows, group, stream, arithmetic, big_context, operand,
                                                   planes_report);
             });
+        };
+        if (operand != core::Bf16Operand::bf16_exact || arithmetic != cuda_core::DenseArith::mma3)
+            return exact(views);
+        return cuda_core::enqueue_bf16_prefill_projection(e4m3, input, width, rows, views, stream, exact);
     }
 
     Status rms_values(float* value, unsigned rows) const {
@@ -59,9 +73,9 @@ struct MiniPreparedCudaProjectedBackend : MiniPreparedCudaBackend {
 // weights are certified (finite, ranges kept finite); otherwise the FP32 class (three planes) runs.
 inline MiniPreparedCudaBackend mini_attention_backend(cudaStream_t stream, cuda_core::BigCtx* big_context,
                                                       const MiniAttentionCertificate& certificate,
-                                                      int* planes_report = nullptr) {
+                                                      int* planes_report = nullptr, const MiniE4m3Prefill* e4m3 = nullptr) {
     return {{stream}, cuda_core::DenseArith::mma3, big_context, certificate.route(core::Bf16Operand::bf16_exact),
-            planes_report};
+            planes_report, e4m3};
 }
 
 // The shared preparation issues all linear calls before the first round,

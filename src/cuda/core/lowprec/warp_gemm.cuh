@@ -87,10 +87,6 @@ __device__ __forceinline__ std::uint32_t nvfp4_scales(lp::OperandView view, std:
     return packed;
 }
 
-__device__ __forceinline__ float nvfp4_outer(lp::Scale scale, lp::OperandView view, std::size_t row) {
-    return view.outer_scales[scale.outer == lp::ScaleGranularity::row ? row : 0U];
-}
-
 __device__ __forceinline__ void store_output(lp::OutputView output, lp::Format format,
                                              std::size_t row, std::size_t col, float value) {
     auto* dst = static_cast<std::uint8_t*>(output.data) + row * output.row_stride_bytes;
@@ -216,8 +212,8 @@ struct Nvfp4Tile {
         for (unsigned slot = 0U; slot < 4U; ++slot) {
             const auto row = tile.m + tile.m_offset(slot), col = tile.n + tile.n_offset(slot);
             if (row < args.m && col < args.n)
-                acc[slot] = __fmul_rn(acc[slot], __fmul_rn(nvfp4_outer(contract.a.scales, args.a, row),
-                                                          nvfp4_outer(contract.b.scales, args.b, col)));
+                acc[slot] = __fmul_rn(acc[slot], __fmul_rn(lp::operand::outer_scale({contract.a, args.a}, row),
+                                                          lp::operand::outer_scale({contract.b, args.b}, col)));
         }
     }
 };

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/spec/chain_arm.hpp"
+#include "strix/quality/scl.hpp"
 #include "strix/token_sampling.hpp"
 
 #include <functional>
@@ -156,6 +157,10 @@ struct SerialGenerationFamily {
     // The model TOML's [speculation.probe_loss] value for this build's backend (spec::resolve_probe_loss). Default:
     // the fixed re-probe interval unless STRIX_SPEC_PROBE_LOSS is set.
     double speculation_probe_loss = 0.0;
+    // SCL defaults declared by the model (strix/quality/scl.hpp; off unless --scl / STRIX_SCL turns it on) and whether
+    // this engine binds the SCL epilogue. An unbound engine reports the request as declined and decodes as with off.
+    quality::scl::Params scl_defaults{};
+    bool scl_bound = false;
 };
 
 // Tail rows for a prompt of prompt_size rows in chunks of `chunk` (already clamped to the prompt): the remainder after
@@ -182,6 +187,7 @@ struct SerialGenerationOptions {
     TokenSamplingPolicy sampling;
     TokenSamplerOptions sampler_options;
     CliSpeculation speculation = CliSpeculation::off;
+    quality::scl::Params scl{};  // resolved --scl / STRIX_SCL (off by default)
 };
 
 using SerialCliOption = std::function<bool(std::string_view, const std::function<const char*()>&)>;

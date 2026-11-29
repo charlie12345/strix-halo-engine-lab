@@ -32,6 +32,7 @@ public:
     std::uint32_t lanes() const override { return 2; }
     std::uint32_t rows_per_forward() const override { return 2; }
     std::uint32_t max_positions() const override { return 32; }
+    sv::PromptPieceRule prompt_piece_rule() const override { return {1U, 0U}; }
     void prefill(std::uint32_t lane, std::span<const std::uint32_t> ids, bool first) override {
         backend_contract(pending.empty(), "prefill overlaps an uncommitted batch");
         auto& context = contexts.at(lane);
@@ -70,6 +71,23 @@ public:
         return logits;
     }
     void release(std::uint32_t lane) override { contexts.at(lane).clear(); ++releases; }
+    std::uint64_t resident_prefix_rows(std::uint32_t lane, std::span<const std::uint32_t> prompt,
+                                       std::span<const std::uint32_t>) const noexcept override {
+        if (!retain || prompt.empty()) return 0;
+        const auto& kept = retained[lane];
+        const auto match = std::ranges::mismatch(kept, prompt.first(prompt.size() - 1U));
+        return static_cast<std::uint64_t>(match.in1 - kept.begin());
+    }
+    std::uint64_t restore(std::uint32_t lane, std::span<const std::uint32_t> prompt) override {
+        const auto rows = resident_prefix_rows(lane, prompt, {});
+        retained.at(lane).clear();
+        const auto prefix = prompt.first(static_cast<std::size_t>(rows));
+        contexts.at(lane).assign(prefix.begin(), prefix.end());
+        return rows;
+    }
+    void capture(std::uint32_t lane, std::span<const std::uint32_t> rows) override {
+        if (retain) retained.at(lane).assign(rows.begin(), rows.end());
+    }
     void bind_lane(std::uint32_t, std::uint64_t, std::span<const std::uint32_t> words) override {
         bound.emplace_back(words.begin(), words.end());
     }
@@ -79,10 +97,10 @@ public:
         for (const auto id : context) value = (value * 5U + id) % 97U;
         return value;
     }
-    std::array<std::vector<std::uint32_t>, 2> contexts;
+    std::array<std::vector<std::uint32_t>, 2> contexts, retained;
     std::vector<std::pair<std::uint32_t, std::uint32_t>> pending;
     std::size_t max_groups = 0, starts = 0, releases = 0, prefill_rows = 0, logit_reads = 0;
-    bool sampled = false;
+    bool sampled = false, retain = false;
     std::array<float, 3> logits{-4.0F, 3.0F, 2.0F};
 };
 
@@ -432,6 +450,122 @@ void exercise_idle_and_annotate() {
     }
 }
 
+void exercise_scheduler() {
+    Backend backend;
+    backend.retain = true;
+    sv::GenerationQueue queue;
+    sv::CohortConfig config;
+    config.context_draft = false;
+    config.prompt_share = 0;
+    config.prompt_slice = 8U;
+    config.prompt_slice_decoding = 4U;
+    std::vector<sv::CohortTimelineEvent> events;
+    config.timeline = [&](const sv::CohortTimelineEvent& event) {
+        events.push_back(event);
+        if (event.kind == "decode") throw std::runtime_error("diagnostic sink failed");
+    };
+    sv::CohortSessionHooks hooks;
+    hooks.scheduler_admin = hooks.scheduler_metrics = true;
+    bool annotated = false;
+    hooks.annotate = [&](const sv::GenerationJob& request, const sv::CohortResult& result, sv::GenerationStats& stats) {
+        if (request.prompt.front() != 20U || request.prompt.size() != 4U) return;
+        annotated = result.lane == 1U && stats.cached_tokens == 2U &&
+                    std::ranges::any_of(stats.engine_extra, [](const auto& field) {
+                        return field.first == "cohort_scheduler" &&
+                               sv::parse_json(field.second).find("restored_rows")->as_int() == 2;
+                    });
+    };
+    sv::CohortSession session(queue, backend, config, hooks);
+    session.set_fake_clock(0.1);
+    sv::ApiConfig api;
+    api.api_key = "test-key";
+    api.route_data = [](const sv::HttpRequest& req) -> std::optional<sv::Json> {
+        if (req.path == "/test") return sv::Json("original route");
+        return std::nullopt;
+    };
+    api.metrics_extra = [] { return std::string("existing_metric 1"); };
+    session.configure_api(api);
+    sv::ApiService service(api, std::shared_ptr<const sv::BpeTokenizer>{}, queue, 32, false);
+    struct Writer final : sv::HttpResponseWriter {
+        int status = 0;
+        std::string body;
+        void send(int code, std::string_view, std::string_view data,
+                  const std::vector<std::pair<std::string, std::string>>&) override { status = code; body = data; }
+        bool begin_stream(int, std::string_view, const std::vector<std::pair<std::string, std::string>>&) override {
+            return false;
+        }
+        bool write(std::string_view) override { return false; }
+        void end_stream() override {}
+        bool client_gone() const override { return false; }
+    };
+    const auto http = [&](std::string method, std::string path, std::string body = {}, bool auth = true) {
+        sv::HttpRequest req;
+        req.method = std::move(method);
+        req.path = req.target = std::move(path);
+        req.body = std::move(body);
+        if (auth) req.headers.emplace_back("authorization", "Bearer test-key");
+        Writer writer;
+        service.handle(req, writer);
+        return writer;
+    };
+    check(http("GET", "/admin/sched", {}, false).status == 401, "scheduler admin bypassed authentication");
+    check(http("GET", "/test").body == "\"original route\"", "scheduler setup replaced another route");
+    auto a = queue.submit(job({10, 11, 12}, 1));
+    auto b = queue.submit(job({20, 21, 22}, 1));
+    drain_owner(session.runtime(), queue);
+    drain(a);
+    drain(b);
+    const auto follow = job({20, 21, 30, 31}, 2);
+    const auto warm = queue.submit(follow);
+    drain_owner(session.runtime(), queue);
+    check(drain(warm) == solo(follow) && annotated, "prefix hit did not select lane 1 or reach annotate");
+    const auto cold = queue.submit(job({1, 2, 3}, 6));
+    session.runtime().step(false);
+    cold->cancel();
+    drain_owner(session.runtime(), queue);
+    drain(cold);
+    check(events.size() >= 4U && events.front().kind == "admit" && events.back().kind == "cancel",
+          "scheduler timeline omitted admission or cancellation");
+    const auto own_events = [&](std::string_view kind) {
+        return std::ranges::count_if(events, [&](const auto& event) {
+            return event.request == 3U && event.lane == 1U && event.kind == kind;
+        });
+    };
+    check(own_events("admit") == 1 && own_events("prefill") == 1 && own_events("decode") == 2 &&
+          own_events("finish") == 1, "timeline omitted a warm request phase");
+    for (std::size_t i = 0; i < events.size(); ++i)
+        check(events[i].sequence == i + 1U && events[i].duration_ms >= 0.0, "invalid timeline ordering or duration");
+    const auto row = sv::parse_json(sv::cohort_timeline_json(events.front()).dump());
+    check(row.find("event")->as_string() == "strix-cohort-timeline" && row.find("request")->as_int() == 1 &&
+          row.find("kind")->as_string() == "admit", "invalid timeline JSON shape");
+
+    const auto get = http("GET", "/admin/sched");
+    const auto admin = sv::parse_json(get.body);
+    check(get.status == 200 && admin.find("schema")->as_string() == "strix-cohort-scheduler-v1" &&
+          admin.find("slots")->as_int() == 2 && admin.find("epoch")->as_int() == 0 &&
+          admin.find("counters")->find("step_rows")->as_int() > 0 &&
+          admin.find("counters")->find("units")->as_int() > 0, "invalid scheduler JSON shape or counters");
+    check(http("POST", "/admin/sched", R"({"reset_counters":1})").status == 400 &&
+          http("PUT", "/admin/sched").status == 405, "scheduler accepted an invalid update");
+    const auto reset = sv::parse_json(http("POST", "/admin/sched", R"({"reset_counters":true})").body);
+    check(reset.find("epoch")->as_int() == 1 && reset.find("counters")->find("steps")->as_int() == 0,
+          "scheduler did not reset at the published boundary");
+    const auto metrics = http("GET", "/metrics");
+    check(metrics.status == 200 && metrics.body.find("existing_metric 1\n# HELP") != std::string::npos &&
+          metrics.body.find("strix_cohort_decode_rows_total 0\n") == std::string::npos &&
+          metrics.body.find("# TYPE strix_cohort_decode_rows_total counter") != std::string::npos,
+          "shared metrics were lost or reset with the admin counters");
+    const auto pending = sv::parse_json(http("POST", "/admin/sched", R"({"gap_ms":10})").body);
+    check(pending.find("epoch")->as_int() == 2 && pending.find("gap_ms")->as_double() == 10.0 &&
+          pending.find("effective_gap_ms")->as_double() == 0.0, "HTTP thread applied a gap update directly");
+    auto next = queue.submit(job({7, 8, 9}, 1));
+    drain_owner(session.runtime(), queue);
+    drain(next);
+    const auto applied = sv::parse_json(http("GET", "/admin/sched").body);
+    check(applied.find("effective_gap_ms")->as_double() == 10.0 &&
+          applied.find("counters")->find("steps")->as_int() > 0, "owner did not apply the published scheduler policy");
+}
+
 // Source compatibility of the round-2 header: a braced fourth argument selects the hooks overload (not ambiguous), a
 // validate callable alone still binds, and positional CohortResult initialisers keep their field order.
 void exercise_compatibility() {
@@ -465,6 +599,7 @@ int main() {
         exercise_sampling();
         exercise_hooks();
         exercise_idle_and_annotate();
+        exercise_scheduler();
         exercise_compatibility();
         std::cout << "cohort session: concurrent streams, cancellation, reuse, stop and no-prefix policy PASS\n";
         return 0;

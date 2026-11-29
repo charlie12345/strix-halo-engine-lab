@@ -14,6 +14,7 @@ NATIVE_HEADERS = {
     "include/strix/cuda_core/attention_step_lanes.hpp",
     "include/strix/cuda_core/dense.hpp",
     "include/strix/cuda_core/dense_big.hpp",
+    "include/strix/cuda_core/dense_prefill.hpp",  # CUDA E4M3 prefill projection launchers.
     "include/strix/cuda_core/gdn.hpp",
     "include/strix/cuda_core/norms.hpp",
     "include/strix/cuda_core/nvfp4.hpp",
@@ -52,6 +53,7 @@ NATIVE_HEADERS = {
     "src/attn_core/dense_decode.hpp",
     "src/attn_core/shadow_kv_read.hpp",
     "src/attn_core/split_decode.hpp",
+    "src/attn_core/tagged_block_attention.hpp",
     "src/attn_core/dense_decode_flash.hpp",
     "src/attn_core/dense_flash_prefill.hpp",
     "src/attn_core/eager_selected.hpp",

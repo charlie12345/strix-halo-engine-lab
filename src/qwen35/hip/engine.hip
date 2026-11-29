@@ -340,6 +340,20 @@ const core::NullSite* dense_null_site(unsigned layers, unsigned width) {
     }();
     return site ? &*site : nullptr;
 }
+// Int8G16 read policy of the split-K decode (attn_core/split_decode.hpp Args::bf16_head / bf16_tail): tiles holding the
+// first `head` keys or the row's last `tail` keys read the BF16 cache. STRIX_KV8_BF16_HEAD / STRIX_KV8_BF16_TAIL (test
+// hooks) override the defaults.
+struct Kv8Policy { unsigned head, tail; };
+Kv8Policy kv8_policy() {
+    static const Kv8Policy p = [] {
+        const auto num = [](const char* name, unsigned dflt) {
+            const char* v = strix::envcfg::text(name);
+            return v == nullptr || *v == 0 ? dflt : unsigned(std::strtoul(v, nullptr, 10));
+        };
+        return Kv8Policy{num("STRIX_KV8_BF16_HEAD", 256U), num("STRIX_KV8_BF16_TAIL", 256U)};
+    }();
+    return p;
+}
 bool a4_ok(const Tensor& t, const WideScratch& wide) { return t.a4 && wide.a4.codes; }
 // out = x W^T in the A4W4 class; quantise = false reuses the activation operand of the previous call (same x, same in).
 void a4_linear(const Tensor& w, const float* x, float* out, unsigned rows, hipStream_t s, const WideScratch& wide, bool quantise = true) {
@@ -1567,7 +1581,9 @@ struct HipEngine::Impl {
                     kv.v = y.v_cache;
                     kv.shadow = {y.k8, y.v8, y.k8_scale, y.v8_scale, pos + n, KW,
                                  std::uint32_t(strix::attn::cache_shadow::Form::kv8)};
-                    const sd::Args a{n, cfg.heads, cfg.kv_heads, pos, p.scale, q_in + D, 2U * D};
+                    sd::Args a{n, cfg.heads, cfg.kv_heads, pos, p.scale, q_in + D, 2U * D};
+                    a.bf16_head = kv8_policy().head;
+                    a.bf16_tail = kv8_policy().tail;
                     sd::attend<256, 6, kSplitTile>(a, qn, kv, opt.decode_kv == DecodeKv::kv8 ? sd::Read::kv8 : sd::Read::bf16,
                                                    split_ws, ctx, stream);
                 }

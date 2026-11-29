@@ -377,11 +377,65 @@ bool graph_case(const char* name, cc::FlashPipe pipe, std::uint32_t width, const
     return ok;
 }
 
+// The wide graph fixture exercises descriptor publication and the validity mask only.
+__global__ void table_fixture_rows(const ex::CohortTableRow* rows, std::uint64_t* output, std::uint32_t width) {
+    const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= width || (rows[i].flags & ex::step_valid) == 0U) return;
+    output[i + 1U] = rows[i].generation + rows[i].position + rows[i].slot + rows[i].token;
+}
+
+bool table_graph_case() {
+    constexpr auto capacity = ex::kCohortTableMaxRows;
+    constexpr std::uint64_t guard = 0xbadbeefULL;
+    const std::vector<std::uint64_t> pristine(capacity + 2U, guard);
+    Device<std::uint64_t> output(pristine);
+    cudaStream_t stream{};
+    check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "table graph stream");
+    bool ok = true;
+    {
+        ex::CohortTableGraphs graphs(capacity);
+        for (const auto width : {16U, 32U, 64U, 128U, 256U, 512U}) {
+            std::vector<ex::CohortTableRow> rows(width);
+            std::vector<std::uint32_t> tokens(width, 5U);
+            const auto launch = [&] {
+                table_fixture_rows<<<(width + 127U) / 128U, 128U, 0, stream>>>(graphs.block(), output.data(), width);
+                check(cudaGetLastError(), "wide table fixture launch");
+            };
+            const auto before = graphs.instantiations();
+            for (std::uint32_t pass = 0; pass < 3U; ++pass) {
+                output.upload(pristine);
+                const std::uint64_t generations[] = {pass + 1U, pass + 2U};
+                const ex::CohortTableWindow windows[] = {
+                    {pass % 2U, pass, 0U, 1U, generations[pass % 2U], ex::CohortEpilogue::picks},
+                    {1U - pass % 2U, 64U, width - 2U, 2U, generations[1U - pass % 2U], ex::CohortEpilogue::picks}
+                };
+                const auto header = ex::fill_cohort_table(rows, windows, tokens, generations, 66U);
+                const ex::CohortProgramKey key{width, ex::CohortStepClass::verify, ex::CohortEpilogue::picks,
+                                               1U, 1U, 1U, pass < 2U ? 1U : 2U};
+                const bool submitted = graphs.try_launch(stream, true, true, {header, rows}, launch, key);
+                check(cudaStreamSynchronize(stream), "table graph fence");
+                auto expected = pristine;
+                for (std::size_t i = 0; i < rows.size(); ++i)
+                    if ((rows[i].flags & ex::step_valid) != 0U)
+                        expected[i + 1U] = rows[i].generation + rows[i].position + rows[i].slot + rows[i].token;
+                ok = ok && submitted && output.download() == expected;
+            }
+            ok = ok && graphs.instantiations() == before + 2U && graphs.nodes(width) != 0U;
+        }
+        const ex::CohortProgramKey over{capacity + 1U};
+        ok = ok && !graphs.try_launch(stream, true, true, {{ex::kCohortTableVersion, capacity + 1U, 1U, 1U}, {}},
+                                     [] {}, over);
+    }
+    check(cudaStreamDestroy(stream), "destroy table graph stream");
+    return ok;
+}
+
 }  // namespace
 
 int main() {
     int cases = 0, failed = 0;
     const auto run = [&](bool ok) { ++cases; failed += ok ? 0 : 1; };
+    run(table_graph_case());
     // conv: R valid lanes in a width class, padded rows repeat lane 0 and commit nothing.
     run(conv_case<false, false>("static-3of4", false, {4, 1, 2}, 4, 21));
     run(conv_case<false, false>("dynamic-5of8", true, {0, 5, 3, 2, 1}, 8, 22));

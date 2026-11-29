@@ -320,7 +320,7 @@ remain held until production adoption. Their frozen fanout contracts are retaine
 | GLM | Request ownership in `src/glm/serve/glm_serve_lead.hpp`; cache policy in `src/glm/serve/glm_serve_prefix_cache.hpp` | Preserve R1/R1b identity, prefill boundaries and speculative-oracle equality; qualify partial-prefix restore before widening whole-snapshot reuse; preserve supported on-disk schemas |
 
 Qwen HIP HTTP request ownership is adopted for both entries: the batched entry
-through [`qwen::HttpSessionOwner`](session-qwen-owner-adoption.md) and the serial
+through [`serve::NativeBatchOwner`](session-qwen-owner-adoption.md) and the serial
 entry through [`serve::SerialSessionOwner`](session-qwen-serial-adoption.md). The
 CUDA serve entry and cache-policy consolidation remain Qwen migration work.
 

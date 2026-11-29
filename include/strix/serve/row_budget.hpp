@@ -2,6 +2,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -12,6 +14,18 @@
 // plan_rows() is a pure host function: descriptors in, plan out. It decides scheduling only; every
 // lane's tokens still come from its own rows, so any plan gives the ids of a solo run.
 namespace strix::serve {
+
+inline constexpr std::uint32_t kCohortServingSlots = 64U;
+
+// Flat or page-rounded bytes for one promised context, including fixed lane state.
+[[nodiscard]] constexpr std::optional<std::uint64_t> cohort_lane_bytes(
+    std::uint64_t positions, std::uint64_t page_rows, std::uint64_t page_bytes, std::uint64_t lane_bytes) noexcept {
+    if (page_rows == 0U) return std::nullopt;
+    const auto pages = positions / page_rows + (positions % page_rows != 0U ? 1U : 0U);
+    if (page_bytes != 0U && pages > (std::numeric_limits<std::uint64_t>::max() - lane_bytes) / page_bytes)
+        return std::nullopt;
+    return lane_bytes + pages * page_bytes;
+}
 
 // Capacity of equal-sized physical KV slots. The forward must fit every live
 // slot with at least one row. A zero cap means use all affordable slots.

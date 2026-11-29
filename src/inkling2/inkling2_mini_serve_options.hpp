@@ -26,6 +26,9 @@ struct MiniServeOptions {
     // Prefill chunk rows (resolve: --prefill-rows, else the route's chunk, clamped to the context).
     unsigned prefill_rows = 128;
     unsigned slots = 0;
+    unsigned queue_depth = 0;  // automatic when omitted
+    serve::QueueSelection admission = serve::QueueSelection::short_first;
+    double admission_max_wait_ms = 0.0;
     // Served route lever (kMiniServedCliRoute): requested by the profile resolution, and admitted by the backend (HIP;
     // a CUDA server declines). Only the admitted route reads the three fields below it.
     bool served_route_requested = false;
@@ -71,6 +74,9 @@ struct MiniServeOptions {
     bool speculation = false;
     // The resolved backend's [speculation.probe_loss] row (mini_probe_loss), the command line's value for that backend.
     double probe_loss = 0.0;
+    // The resolved backend's [speculation.lane_max_live] row (mini_served_lane_max_live): live lanes up to which a lane
+    // speculates; the cohort's lanes cap it.
+    std::uint32_t lane_max_live = UINT32_MAX;
     MiniSpeculationPolicy speculation_policy{};  // the resolved rule (mini_speculation_line)
 };
 
@@ -195,7 +201,11 @@ inline serve::CohortConfig mini_serve_scheduling(unsigned chunk, serve::PromptPi
 inline serve::CohortConfig::LaneSpeculation mini_served_lane_speculation(bool windows, double probe_loss,
                                                                       std::uint32_t lanes) {
     if (!windows) return {};
-    return {true, lanes, kMiniMaxVerifyRows, probe_loss, true, mini_served_draft_by_live()};
+    serve::CohortConfig::LaneSpeculation out{true, lanes, kMiniMaxVerifyRows, probe_loss, true, mini_served_draft_by_live()};
+    // Each speculating lane is a forward of its own (one staged window at a time): the shared decoder measures, per
+    // live lane count, whether the lanes' windows or the cohort round emit more ids per ms.
+    out.select_by_live = lanes > 1U;
+    return out;
 }
 
 MiniServeCohort make_mini_hip_cohort(const MiniServeOptions&);

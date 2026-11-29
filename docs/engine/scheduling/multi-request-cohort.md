@@ -18,6 +18,31 @@ pair or replica binding still admits rank resources and session features under i
 execution contract. [Cohort decoder](../../../include/strix/serve/cohort_decode.hpp) ·
 [Session KV and precision](../../architecture/07-state-kv-and-recurrence.md#shared-kv-and-tier-policy).
 
+GLM and MiniMax can opt in to the shared cohort on both ranks with
+`STRIX_GLM_SERVE_COHORT=1` and `STRIX_MM_SERVE_COHORT=1`, respectively. Their
+default serving routes retain their own admission policy. The GLM option is for text
+serving. ERNIE's incoming shared serving binding uses one resident lane.
+
+### Selecting speculation by live concurrency
+
+Cohort scheduling can keep independent arm costs for each number of decoding lanes.
+The round selector uses verified output per unit of time to choose among the proposal
+arms bound by the backend and target-only decode. Qwen dense CUDA can batch MTP
+catch-up and each draft depth across lanes with the shared round proposal hook.
+Bindings without the batched hook can still propose per lane.
+
+The incoming lane selector handles bindings whose speculative windows run one lane
+per forward. A route can bound that work with `STRIX_SERVE_LANE_SPEC_MAX_LIVE`
+at server start once the shared cap is integrated. Above the cap it runs a cohort
+round. With `CohortConfig::LaneSpeculation::select_by_live`, it measures
+ordinary cohort rounds and per-lane speculative steps separately for each live count
+from two through the configured lane speculation cap. Rounds that include prompt
+rows are excluded from the cost samples. Inkling opts in when its lane-window policy
+admits multiple lanes. A cap of one uses single-lane speculation and cohort
+rounds at higher concurrency. Host coverage checks solo token identity. Native throughput
+for the new selector remains pending. The target still verifies and commits each
+lane independently.
+
 ## Qwen CLI cohort benchmark
 
 This opt-in mode measures aggregate throughput with several independent requests.

@@ -318,10 +318,38 @@ void copy_extents() {
     }
 }
 
+void measured_tile_policy() {
+    constexpr unsigned valid[] = {0U, 1U, 15U, 16U, 17U, 63U, 64U, 65U, 127U, 128U, 129U};
+    constexpr auto histogram = strix::moe_core::grouped_microscaled::row_histogram(valid);
+    static_assert(histogram.live_rows == 625U && histogram.panels64 == 15U &&
+                  histogram.panels128 == 11U && histogram.max_rows == 129U);
+    constexpr gw::TileRegime regime{histogram, 256U, 384U, 8192U, gw::Activations::nvfp4_mse_r2, gw::Leg::down};
+    constexpr gw::TileReceipt receipts[] = {
+        {regime, {64U, 64U, 2U}, 0U},
+        {regime, {64U, 64U, 3U}, 90U},
+        {regime, {128U, 64U, 3U}, 80U},
+        {regime, {64U, 128U, 3U}, 80U},
+    };
+    constexpr gw::Tile images[] = {{64U, 64U, 3U}, {128U, 64U, 3U}, {64U, 128U, 3U}};
+    static_assert(gw::resolve_tile(regime, 100U, receipts, images) == gw::Tile{128U, 64U, 3U});
+    static_assert(gw::resolve_tile(regime, 80U, receipts, images) == gw::Tile{});
+    static_assert(gw::resolve_tile(regime, 100U, receipts, {}) == gw::Tile{});
+    auto incompatible = regime;
+    incompatible.workspace_bytes /= 2U;
+    check(gw::resolve_tile(incompatible, 100U, receipts, images) == gw::Tile{}, "limited workspace keeps the incumbent");
+    incompatible = regime;
+    incompatible.leg = gw::Leg::gate_up;
+    check(gw::resolve_tile(incompatible, 100U, receipts, images) == gw::Tile{}, "projection receipts are independent");
+    incompatible = regime;
+    incompatible.k += 1U;
+    check(gw::resolve_tile(incompatible, 100U, receipts, images) == gw::Tile{}, "K tails retain incumbent selection");
+}
+
 int main() {
     admission();
     copy_plan_terms();
     copy_extents();
+    measured_tile_policy();
     std::mt19937 rng(20261122U);
     const Case cases[] = {{128, 256, 64, 0, packed::RowOrder::contiguous},
                           {256, 384, 37, 5, packed::RowOrder::interleaved_halves},

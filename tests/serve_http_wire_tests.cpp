@@ -1,5 +1,5 @@
 // Host tests of the shared raw-socket HTTP reader (include/strix/serve/http_wire.hpp) and of the Qwen prefill
-// service's reader built on it (src/cuda/models/qwen/qwen_http.hpp): malformed or ambiguous heads give a clean
+// service's reader built on it (strix::serve::wire_read_message in strix/serve/http_wire.hpp): malformed or ambiguous heads give a clean
 // error, a slow peer is cut off by one total deadline, and the body buffer follows the bytes received. The Qwen
 // service's request body reader (qwen_prefill_request.hpp) refuses malformed bodies with an exception.
 #include "strix/serve/http_wire.hpp"
@@ -18,7 +18,7 @@
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <unistd.h>
-#include "qwen_http.hpp"
+#include "qwen_prefill_request.hpp"
 #endif
 #include "qwen_prefill_request.hpp"
 
@@ -214,8 +214,8 @@ void test_high_descriptor() {
     ::close(high);
 }
 
-// Qwen service reader over a real socket pair. `BASE_QWEN` builds against the unhardened header.
-std::string qwen_read(const std::string& wire, std::size_t max_body, strix::qwen_http::Message& m, bool close_after = true,
+// Qwen service reader over a real socket pair. 
+std::string qwen_read(const std::string& wire, std::size_t max_body, strix::serve::HttpWireMessage& m, bool close_after = true,
                       int deadline_ms = 60000) {
     Pair pair;
     std::thread writer([&] {
@@ -228,12 +228,7 @@ std::string qwen_read(const std::string& wire, std::size_t max_body, strix::qwen
         if (close_after) ::shutdown(pair.b, SHUT_WR);
     });
     std::string carry;
-#ifdef BASE_QWEN
-    (void)deadline_ms;
-    const std::string err = strix::qwen_http::read_message(pair.a, m, max_body, false, carry);
-#else
-    const std::string err = strix::qwen_http::read_message(pair.a, m, max_body, false, carry, deadline_ms);
-#endif
+    const std::string err = strix::serve::wire_read_message(pair.a, m, max_body, false, carry, deadline_ms);
     ::shutdown(pair.a, SHUT_RDWR);
     ::shutdown(pair.b, SHUT_RDWR);
     writer.join();
@@ -241,7 +236,7 @@ std::string qwen_read(const std::string& wire, std::size_t max_body, strix::qwen
 }
 
 void test_qwen_reader() {
-    using strix::qwen_http::Message;
+    using Message = strix::serve::HttpWireMessage;
     const std::size_t cap = std::size_t{64} << 20;
     const auto post = [](const std::string& fields, const std::string& body) {
         return "POST /v1/prefill HTTP/1.1\r\nHost: x" + fields + "\r\n\r\n" + body;
@@ -293,7 +288,7 @@ void test_qwen_reader() {
             while (!stop.load()) { if (::send(pair.b, "a", 1, MSG_NOSIGNAL) != 1) return; std::this_thread::sleep_for(20ms); }
         });
         std::string carry;
-        const std::string err = strix::qwen_http::read_message(pair.a, m, cap, false, carry, 300);
+        const std::string err = strix::serve::wire_read_message(pair.a, m, cap, false, carry, 300);
         const auto took = std::chrono::steady_clock::now() - begin;
         stop = true;
         ::shutdown(pair.a, SHUT_RDWR);

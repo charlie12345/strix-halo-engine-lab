@@ -160,6 +160,14 @@ defaults to projected attention bias and the screened decode head. See
 | FAST | One Strix Halo node (gfx1151) | Resident CLI, one greedy request, SP4 attention and head, five code and two prose prompts with two repetitions | 2026-11-28, `47f64ab942` | Selector with block ties 1.089× geometric mean vs MTP alone, minimum 0.978×. Token IDs agree |
 | TURBO | One Strix Halo node (gfx1151) | HTTP prefill, first request at 35,170 tokens, 36,864-position capacity | 2026-11-28, `a729d50b2e` | BF16 tile 18.215 / 18.268 s, IU4 16.774 / 16.810 s |
 
+On CUDA, FAST selects the sealed one-row split-K attention band and the sealed
+W4A4 class r2 prefill band when their respective execution keys match. TURBO
+inherits them. EXACT and out-of-band requests keep the admitted lower-tier
+arithmetic. The decode promotion covers a non-drafting load. Verify and cohort
+steps keep their existing attention forms. Use `STRIX_INKLING_DECODE_SPLIT=0`
+and `STRIX_INK_MOE_W4A4=0` to disable the individual levers.
+[Decode band and gate](../../optimizations.md#inkling-2-mini-cuda-decode-one-row-attention-through-the-shared-split-kv-decode-fast--turbo-default).
+
 ## Two nodes: replicas
 
 The model fits one node, so two nodes serve independent requests as

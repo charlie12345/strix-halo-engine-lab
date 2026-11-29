@@ -167,7 +167,7 @@ void check_gates(std::string_view tag, std::span<const p::Lever> rows, std::span
 
 // The checker itself: both forms of the original MiniMax defect must fail.
 // Qwen 27B HIP decode KV read (hip_profile::resolve_decode_kv): --kv int8 = the Int8G16 shadow through the split-K
-// decode, --decode-attn split = the BF16 split-K walk; exact refuses both; fast defaults to split, turbo to int8.
+// decode, --decode-attn split = the BF16 split-K walk; exact refuses both; fast and turbo default to int8.
 void decode_kv_resolution() {
     namespace hp = strix::qwen35::hip_profile;
     const auto with = [](std::vector<std::string> words) {
@@ -181,7 +181,13 @@ void decode_kv_resolution() {
     const auto ex = hp::resolve_decode_kv(p::Name::standard, {});
     require(!ex.kv8 && !ex.split && ex.kv.precision == hp::kvp::Precision::bf16, "decode kv: exact = exact walk, BF16");
     const auto fast = hp::resolve_decode_kv(p::Name::fast, {});
-    require(fast.split && !fast.kv8 && fast.kv.precision == hp::kvp::Precision::bf16, "decode kv: fast default = split, BF16");
+    require(fast.split && fast.kv8 && fast.kv.form == "kv-shadow-i8g16-v1" && fast.kv.source == hp::kvp::Source::fast_tier &&
+                fast.kv.json().find("fast-default") != std::string::npos,
+            "decode kv: fast default = int8 shadow, receipt names the fast default");
+    const auto fast_bf16 = hp::resolve_decode_kv(p::Name::fast, with({"--kv", "bf16"}));
+    require(fast_bf16.split && !fast_bf16.kv8, "decode kv: fast --kv bf16 = split over BF16");
+    const auto fast_split = hp::resolve_decode_kv(p::Name::fast, with({"--decode-attn", "split"}));
+    require(fast_split.split && !fast_split.kv8, "decode kv: fast --decode-attn split = split over BF16");
     const auto turbo = hp::resolve_decode_kv(p::Name::turbo, {});
     require(turbo.kv8 && turbo.split && turbo.kv.form == "kv-shadow-i8g16-v1" &&
                 turbo.kv.source == hp::kvp::Source::tier && turbo.kv.json().find("turbo-default") != std::string::npos,

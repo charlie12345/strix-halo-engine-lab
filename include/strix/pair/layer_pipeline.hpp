@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -348,6 +349,75 @@ inline void send_chunked(const Link& link, std::span<const std::byte> bytes, std
 inline void receive_chunked(const Link& link, std::span<std::byte> bytes, std::size_t chunk = link_chunk_bytes) {
     if (chunk == 0) throw std::invalid_argument("link chunk must be positive");
     for (std::size_t at = 0; at < bytes.size(); at += chunk) link.receive(bytes.subspan(at, std::min(chunk, bytes.size() - at)));
+}
+
+// ---- two-stage session helpers (shared by the pair sessions; bound by ERNIE and first_token) ---------------------
+// Any transport with send(span<const byte>) / receive(span<byte>) as a layer Link (the decode messages ride it).
+template <class Transport>
+[[nodiscard]] Link link_of(Transport& link) {
+    return {[&link](std::span<const std::byte> bytes) { link.send(bytes); },
+            [&link](std::span<std::byte> bytes) { link.receive(bytes); }};
+}
+// One trivially copyable session word (request header, command, id) on such a transport.
+template <class Transport, class T>
+void send_value(Transport& link, const T& value) { link.send(std::as_bytes(std::span(&value, 1))); }
+template <class Transport, class T>
+void receive_value(Transport& link, T& value) { link.receive(std::as_writable_bytes(std::span(&value, 1))); }
+
+// Identity word of one prompt's pipeline: fnv(fnv(offset, tag), cuts) then the prompt ids. The tag names the model,
+// layer count and window width; both ranks derive it and the consumer refuses a seam frame of another prompt or plan.
+[[nodiscard]] inline std::uint64_t pipeline_identity(std::string_view tag, std::span<const std::uint32_t> cuts,
+                                                     std::span<const std::uint32_t> prompt) {
+    return fnv(fnv(fnv(14695981039346656037ULL, tag), cuts), prompt);
+}
+
+// --window-costs ROWS:MS[,ROWS:MS...] (half-window ms per width measured on the deployment). Rows must be a positive
+// multiple of `multiple` up to `max_rows`, ms > 0. Throws std::invalid_argument.
+[[nodiscard]] inline std::vector<WindowCost> parse_window_costs(const std::string& list, std::uint32_t max_rows,
+                                                                std::uint32_t multiple) {
+    std::vector<WindowCost> costs;
+    for (std::size_t at = 0; at <= list.size();) {
+        const auto end = std::min(list.find(',', at), list.size());
+        const auto item = list.substr(at, end - at);
+        const auto colon = item.find(':');
+        if (colon == std::string::npos) throw std::invalid_argument("--window-costs takes ROWS:MS[,ROWS:MS...]");
+        const auto text = item.substr(0, colon);
+        std::size_t used = 0;
+        unsigned long rows = 0;
+        try { rows = std::stoul(text, &used); } catch (const std::exception&) { used = 0; }
+        if (text.empty() || used != text.size() || text[0] == '-')
+            throw std::invalid_argument("--window-costs needs a non-negative integer, got '" + text + "'");
+        const double ms = std::stod(item.substr(colon + 1U));
+        if (rows == 0UL || rows > max_rows || multiple == 0U || rows % multiple != 0UL || !(ms > 0.0))
+            throw std::invalid_argument("--window-costs: rows a multiple of " + std::to_string(multiple) + " up to " +
+                                        std::to_string(max_rows) + ", ms > 0");
+        costs.push_back({static_cast<std::uint32_t>(rows), ms});
+        at = end + 1U;
+    }
+    return costs;
+}
+
+// One two-stage prefill over a transport: builds the seam pair::Pipe (role = the stage, validator over the identity,
+// window count and cut), runs prefill() and joins the pipe before returning, so the transport serves the session
+// messages again. `staging` (optional) returns the engine's seam staging; `abort_reason` goes to link.abort when the
+// transport has one.
+template <class Transport>
+PrefillStats prefill_two_stage(const Placement& p, std::span<const std::uint32_t> prompt, std::uint32_t width,
+                               std::uint64_t identity, Transport& link, const StageOps& ops, PipeOptions options,
+                               std::function<std::shared_ptr<PipeStaging>()> staging = {},
+                               std::string abort_reason = "layer pipeline: prefill pipe failed") {
+    p.check();
+    if (p.stages() != 2U) throw std::invalid_argument("layer pipeline: prefill_two_stage needs two stages");
+    const auto count = windows(prompt.size(), width).size();
+    options.validate = validator(identity, count, p.cuts.at(1), width, ops.row_bytes);
+    const auto pipe = std::make_unique<Pipe>(
+        p.stage, count, [&link](std::span<const std::byte> d) { link.send(d); },
+        [&link](std::span<std::byte> d) { link.receive(d); },
+        [&link, abort_reason] {
+            if constexpr (requires { link.abort(std::string{}); }) link.abort(abort_reason);
+        },
+        std::move(options), std::move(staging));
+    return prefill(p, prompt, width, identity, p.embeds() ? nullptr : pipe.get(), p.head() ? nullptr : pipe.get(), ops);
 }
 
 // One bulk message with end-to-end integrity: {magic, id, bytes, checksum, extra} + payload. The receiver answers every

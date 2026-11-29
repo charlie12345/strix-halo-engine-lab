@@ -1440,7 +1440,8 @@ int main() {
                 "numerical profile requires the admitted canonical content, model and context");
             rejects([&] { auto result = base; apply_numerical_profile(candidate, model, manifest,
                 validated_model_content_identity, false, result); },
-                "numerical profile requires the admitted canonical content, model and context");
+                "numerical profile requires the Q4K A8 runtime: this build lacks it, configure with "
+                "-DSTRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME=ON");
             auto stale_manifest = manifest; ++stale_manifest.layout_identity;
             rejects([&] { auto result = base; apply_numerical_profile(candidate, model, stale_manifest,
                 validated_model_content_identity, true, result); },

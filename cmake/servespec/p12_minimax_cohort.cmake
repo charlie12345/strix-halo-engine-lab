@@ -1,4 +1,4 @@
-# MiniMax served decode on the shared multi-request decoder (opt-in route, STRIX_MM_SERVE_COHORT=1 on both ranks):
+# MiniMax served decode on the shared multi-request decoder (default route; STRIX_MM_SERVE_COHORT=0 on a rank keeps the private lead):
 # the serve library binds the shared cohort session, and the adapter's host test runs the pair over an in-process
 # exchange (every request's ids == its solo run; rank 1's engine makes rank 0's calls in order).
 if(TARGET strix_minimax_session_service AND TARGET strix_cohort_session)

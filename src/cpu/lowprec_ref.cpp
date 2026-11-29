@@ -1,6 +1,7 @@
 #include "strix/lowprec/reference.hpp"
 
 #include "strix/lowprec/kv_q.hpp"
+#include "strix/lowprec/row_weight.hpp"
 #include "strix/moe_q4k_a8_contract.hpp"
 #include "strix/weight/formats/ieee_half.hpp"
 #include "strix/weight/formats/microscaled_encode.hpp"
@@ -30,12 +31,6 @@ std::size_t checked_mul(std::size_t a, std::size_t b) {
     if (b != 0U && a > std::numeric_limits<std::size_t>::max() / b)
         throw std::overflow_error("low-precision reference extent overflow");
     return a * b;
-}
-
-std::size_t checked_add(std::size_t a, std::size_t b) {
-    if (a > std::numeric_limits<std::size_t>::max() - b)
-        throw std::overflow_error("low-precision reference extent overflow");
-    return a + b;
 }
 
 std::size_t ceil_div(std::size_t value, std::size_t divisor) {
@@ -248,6 +243,16 @@ float scalar_code_limit(Format format) {
 void pack_scaled(ReferenceMatrix& result, std::span<const float> values) {
     const auto scale = result.operand.scales;
     const auto scale_bytes = side_scale_bytes(scale.encoding);
+    if (result.operand == int8_row_weight || result.operand == e4m3_row_weight) {
+        for (std::size_t row = 0; row < result.rows; ++row) {
+            const auto input = values.subspan(row * result.columns, result.columns);
+            const auto codes = std::span{result.codes}.subspan(row * result.code_stride, result.columns);
+            const float multiplier = encode_row_weight(result.operand, input, codes);
+            store_le(result.scales.data() + row * result.scale_stride,
+                     std::bit_cast<std::uint32_t>(multiplier), scale_bytes);
+        }
+        return;
+    }
     const auto limit = scalar_code_limit(result.operand.format);
     const bool tensor = scale.granularity == ScaleGranularity::tensor;
     const bool channel = scale.granularity == ScaleGranularity::channel;
@@ -305,18 +310,6 @@ void pack_unscaled(ReferenceMatrix& result, std::span<const float> values) {
     }
 }
 
-std::size_t row_extent(std::size_t rows, std::size_t stride, std::size_t width) {
-    return rows == 0U ? 0U : checked_add(checked_mul(rows - 1U, stride), width);
-}
-
-void validate_strides(std::size_t width, std::size_t rows, std::size_t planes, std::size_t row_stride,
-                      std::size_t plane_stride) {
-    require(row_stride >= width, "low-precision row stride is too small");
-    const auto plane_bytes = row_extent(rows, row_stride, width);
-    require(planes <= 1U || plane_stride >= plane_bytes, "low-precision plane stride is too small");
-    (void)row_extent(planes, plane_stride, plane_bytes);
-}
-
 bool is_sp(Format format) {
     return format_info(format).packing == Packing::sp_superblock;
 }
@@ -354,8 +347,8 @@ struct MatrixReader {
         return lowprec::operand::code(bound, row, column, plane);
     }
 
-    [[nodiscard]] float outer_at(std::size_t row) const {
-        return bound.view.outer_scales[operand.scales.outer == ScaleGranularity::tensor ? 0U : row];
+    [[nodiscard]] float outer_at(std::size_t plane, std::size_t row) const {
+        return lowprec::operand::outer_scale(bound, row, plane);
     }
 
     [[nodiscard]] float raw_float(std::size_t plane, std::size_t row, std::size_t column) const {
@@ -432,8 +425,8 @@ public:
         const auto width = checked_mul(columns, element_bytes_);
         if (view_.row_stride_bytes == 0U) view_.row_stride_bytes = width;
         if (rows == 0U) return;
-        require(view_.data != nullptr, "low-precision output pointer is null");
-        validate_strides(width, rows, planes, view_.row_stride_bytes, view_.plane_stride_bytes);
+        require(lowprec::operand::detail::bind_bytes(view_.data, rows, planes, width,
+                view_.row_stride_bytes, view_.plane_stride_bytes), "invalid low-precision output view");
     }
 
     void store(std::size_t plane, std::size_t row, std::size_t column, float value) const {
@@ -531,7 +524,7 @@ float formed_score(std::span<const float> query, const FormedOperand& formed, co
             // FP32 partial is multiplied by the common outer scale.
             constexpr auto nvfp4_dot_columns = 4U * microscaled::kNvfp4BlockColumns;
             end = first + std::min(nvfp4_dot_columns, width - first);
-            scale = keys.outer_at(row);
+            scale = keys.outer_at(head, row);
             for (auto i = first; i < end; ++i) {
                 const auto k = keys.raw_float(head, row, i) * keys.scale_at(head, row, i);
                 partial = std::fma(formed.low_float(query[i]), k, partial);
@@ -586,7 +579,7 @@ void update_values(const KvTile& tile, const MatrixReader& values, std::size_t h
         for (std::size_t j = 0; j < tile.size; ++j) {
             if (tile.probabilities[j] == 0.0F) continue;
             float scale = values.scale_at(head, tile.rows[j], first);
-            if (format == Format::nvfp4) scale *= values.outer_at(tile.rows[j]);
+            if (format == Format::nvfp4) scale *= values.outer_at(head, tile.rows[j]);
             weighted[j] = tile.probabilities[j] * scale;
         }
         const FormedOperand formed(format, contract.rounding, weighted);
@@ -621,7 +614,11 @@ void read_kv(const KvQReadContract& contract, const KvQReadArgs& args, bool fall
     require(args.query_rows - 1U <= std::numeric_limits<std::uint64_t>::max() - args.query_position &&
             (args.kv_rows == 0U || args.kv_rows - 1U <= std::numeric_limits<std::uint64_t>::max() - args.kv_position),
             "KV logical position overflow");
-    const auto physical = args.selection.map == nullptr ? args.kv_rows : args.selection.physical_rows;
+    const auto& selection = args.selection;
+    require(!selection.pages || (!selection.map && selection.page_rows != 0U &&
+            selection.physical_rows % selection.page_rows == 0U &&
+            (args.kv_rows == 0U || selection.page_count != 0U)), "invalid KV page map");
+    const auto physical = kv_q::physical_extent(selection, args.kv_rows);
     require(args.kv_rows == 0U || physical != 0U, "KV row map has no physical rows");
     const MatrixReader q(contract.q, args.q, args.query_rows, args.head_dim, args.query_heads);
     const MatrixReader k(contract.k, args.k, physical, args.head_dim, args.kv_heads);
@@ -661,7 +658,7 @@ void read_kv(const KvQReadContract& contract, const KvQReadArgs& args, bool fall
                 bool any = false;
                 for (std::size_t j = 0; j < tile.size; ++j) {
                     const auto logical = first + j;
-                    const auto key = args.selection.map == nullptr ? logical : args.selection.map[logical];
+                    const auto key = kv_q::physical_row(args, logical);
                     if (key >= physical || !kv_q::key_visible(args, row, logical)) continue;
                     tile.rows[j] = key;
                     tile.visible[j] = true;

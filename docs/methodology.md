@@ -112,7 +112,9 @@ several requests together, reading each weight once for all of them.
 
 CLI and serving resolve `--profile exact|fast|turbo` through the same profile rules. Each lever
 declares a versioned identity, its admitted device and workload regime, receipts, tier default
-and off switch. Model presets choose the default tier.
+and off switch. Model presets choose the default tier. Use the same binary for every tier
+and every lever arm. Set the profile and per-lever overrides at runtime, with a process
+restart when the route reads the switch at load.
 
 | Tier | Admission |
 | --- | --- |

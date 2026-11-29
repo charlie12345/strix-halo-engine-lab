@@ -124,6 +124,7 @@ int main() {
     check_blob<3>(blob, gate_up, "SP3 gate_up blob decode");
     check(blob_of("e.down", blob), "map down");
     check_blob<2>(blob, down, "SP2 down blob decode");
+    pack = {};  // Close the backing file before removing it.
     std::filesystem::remove(file);
     if (failures != 0) return 1;
     std::cout << "moe_sp_expert_blob_tests ok\n";

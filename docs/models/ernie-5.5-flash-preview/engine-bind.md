@@ -127,6 +127,14 @@ The shared selector considers prompt lookup and DSpark where the draft tensors,
 request and verification route admit them. The pair's drafter rank needs the
 draft tensors. Use `--draft off` for target-only generation.
 
+The incoming shared binding starts on DSpark when admitted and keeps prompt lookup
+as the base arm. It uses the model's sliding-window and lookup-probe settings and
+measured batched verification costs. The shared selector leaves a losing arm early
+and can retire it for the request. Device-resident activation taps are the default.
+`STRIX_ERNIE_DSPARK_HOST_TAPS=1` selects the host diagnostic. On the pair each
+rank verifies a window in one forward. The incoming server uses a single resident
+cohort lane and publishes final-row logits for sampled requests.
+
 On 2026-11-28, the FAST 8K prefill measurement on one Strix Halo rank rose from
 749.5 to 852.2 tok/s for its 22-layer slice. The measured path uses the shared
 projection sweep and BF16-rounded head mix folded into the integration branch

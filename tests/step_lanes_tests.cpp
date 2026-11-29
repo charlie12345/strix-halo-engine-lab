@@ -146,6 +146,38 @@ void lane_resolution() {
     }
 }
 
+void wide_table() {
+    using E = ex::CohortEpilogue;
+    using W = ex::CohortWidths;
+    for (const auto width : {16U, 32U, 64U, 96U, 128U, 256U, 512U}) {
+        CHECK(ex::cohort_table_width(width, width, W::exact) == width);
+        CHECK(ex::cohort_table_width(width - 1U, width, W::classes) == width);
+        CHECK(ex::cohort_table_width(width + 1U, width, W::exact) == 0U);
+        std::vector<ex::CohortTableRow> table(width);
+        std::vector<std::uint32_t> ids(width, 32U);
+        const std::uint64_t generations[] = {8U, 9U, 10U};
+        ex::CohortTableWindow windows[] = {{2U, 62U, 0U, 2U, 10U, E::picks},
+                                          {1U, 50U, 3U, 1U, 9U, E::scores},
+                                          {0U, 60U, width - 4U, 4U, 8U, E::sampled}};
+        auto h = ex::fill_cohort_table(table, windows, ids, generations, 64U);
+        CHECK(h.version == ex::kCohortTableVersion && h.width == width && h.active_rows == 7U && h.windows == 3U);
+        CHECK(table[0].slot == 2U && table[0].position == 62U && table[0].generation == 10U);
+        CHECK(table[1].window_row == 1U && table[2].flags == 0U && table[3].flags == ex::step_valid);
+        CHECK(table.back().window == 2U && table.back().position == 63U);
+        windows[2].generation = 7U;
+        CHECK(throws([&] { (void)ex::fill_cohort_table(table, windows, ids, generations, 64U); }));
+        CHECK(table.back().generation == 8U);
+        windows[2].slot = 2U;
+        windows[2].generation = 10U;
+        CHECK(throws([&] { (void)ex::fill_cohort_table(table, windows, ids, generations, 64U); }));
+        windows[2].slot = 0U;
+        windows[2].generation = 8U;
+        windows[2].position = 61U;
+        CHECK(throws([&] { (void)ex::fill_cohort_table(table, windows, ids, generations, 64U); }));
+    }
+    CHECK(ex::cohort_table_width(513U, 1024U, W::exact) == 0U);
+}
+
 void width_policy() {
     ex::WidthReplayPolicy policy;
     static_assert(ex::WidthReplayPolicy::kWidths == 32U);
@@ -183,6 +215,7 @@ int main() {
     step_block();
     lane_resolution();
     width_policy();
+    wide_table();
     if (failures != 0) {
         std::fprintf(stderr, "step-lanes-tests: %d failure(s)\n", failures);
         return 1;

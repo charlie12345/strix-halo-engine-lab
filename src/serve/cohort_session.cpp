@@ -2,6 +2,9 @@
 #include "strix/serve/job_sampling.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <locale>
+#include <sstream>
 
 namespace strix::serve {
 namespace {
@@ -21,19 +24,37 @@ session::Hooks request_lease_hooks() {
     return hooks;
 }
 
+std::unique_ptr<CohortLaneStore> lane_home(CohortBackend& backend, const CohortRetention& retention) {
+    if (!retention.identity.known()) return {};
+    return std::make_unique<CohortLaneStore>(backend, retention);
+}
+
+CohortConfig with_home(CohortConfig config, CohortLaneStore* home) {
+    if (home != nullptr) config.lane_home = home;
+    return config;
+}
+
 } // namespace
 
 CohortSession::CohortSession(GenerationQueue& queue, CohortBackend& backend, CohortConfig config,
                              CohortSessionHooks session_hooks)
-    : queue_(queue), backend_(backend), owner_(std::move(session_hooks)), slots_(std::min(backend.lanes(), backend.rows_per_forward())),
-      cohort_(backend, std::move(config)), store_(slots_, 1U, request_lease_hooks()),
+    : queue_(queue), backend_(backend), owner_(std::move(session_hooks)), slots_(std::min(backend.lanes(), backend.rows_per_round())),
+      queue_selection_(config.memory_budget == 0U ? config.admission : QueueSelection::fifo),
+      queue_max_wait_ms_(config.admission_max_wait_ms),
+      prompt_slice_(config.prompt_slice), prompt_slice_decoding_(config.prompt_slice_decoding),
+      home_(lane_home(backend, owner_.retention)), cohort_(backend, with_home(std::move(config), home_.get())),
+      store_(slots_, 1U, request_lease_hooks()),
       runtime_(queue, *this, store_, {.enabled = false, .store = false}, [&] {
           SessionHooks hooks;
           hooks.disable_native_cache = true;
           hooks.control_turn = [this](SessionRuntime& owner) { turn(owner); };
           hooks.validate = owner_.validate;
+          // Named sessions: admitted only when the engine keeps them (a home and its turn hook) and names this one.
+          if (home_ && owner_.turn) hooks.validate_session = [this](const GenerationJob& job) {
+              if (!owner_.turn(job)) throw std::invalid_argument("session: this engine keeps no state for this session");
+          };
           return hooks;
-      }()) {
+      }()), requested_gap_ms_(cohort_.prompt_gap_ms()), applied_gap_ms_(requested_gap_ms_) {
     if (owner_.idle && owner_.idle_interval <= std::chrono::milliseconds::zero())
         throw std::invalid_argument("cohort session idle interval must be positive");
 }
@@ -41,7 +62,8 @@ CohortSession::CohortSession(GenerationQueue& queue, CohortBackend& backend, Coh
 session::Capabilities CohortSession::caps() const {
     session::Capabilities capability;
     capability.max_context = backend_.max_positions();
-    capability.max_slots = capability.max_batch = slots_;
+    capability.max_slots = slots_;
+    capability.max_batch = std::min(slots_, backend_.rows_per_forward());
     capability.batch_decode = slots_ > 1U;
     const bool samples = backend_.supports_final_logits() || backend_.samples_on_device();
     capability.temperature = capability.top_k = capability.top_p = capability.min_p = capability.seed = samples;
@@ -53,11 +75,150 @@ void CohortSession::configure_api(ApiConfig& config) const {
     runtime_.configure_api(config);
     config.http_slots = slots_;
     const auto sampling = config.capabilities_extra;
-    config.capabilities_extra = [sampling, slots = slots_](Json& value) {
+    config.capabilities_extra = [sampling, slots = slots_, physical = backend_.rows_per_forward(),
+                                 round = backend_.rows_per_round(), selection = queue_selection_](Json& value) {
         sampling(value);
         value.set("batch_decode", Json(slots > 1U));
         value.set("decode_slots", Json(static_cast<std::uint64_t>(slots)));
+        value.set("decode_physical_rows", Json(static_cast<std::uint64_t>(physical)));
+        value.set("decode_round_rows", Json(static_cast<std::uint64_t>(round)));
+        value.set("queue_admission", Json(std::string(selection == QueueSelection::fifo ? "fifo"
+            : selection == QueueSelection::short_first ? "shortest" : "longest")));
     };
+    if (owner_.scheduler_admin) {
+        config.route_data = [this, previous = std::move(config.route_data)](const HttpRequest& request) -> std::optional<Json> {
+            if (request.path == "/admin/sched") return scheduler_admin(request);
+            return previous ? previous(request) : std::nullopt;
+        };
+    }
+    if (owner_.scheduler_metrics) {
+        if (config.metrics_data) {
+            config.metrics_data = [this, previous = std::move(config.metrics_data)](const QueueSnapshot& queue) {
+                auto lines = previous(queue);
+                if (!lines.empty() && lines.back() != '\n') lines += '\n';
+                return lines + scheduler_metrics();
+            };
+        } else {
+            config.metrics_extra = [this, previous = std::move(config.metrics_extra)] {
+                auto lines = previous ? previous() : std::string{};
+                if (!lines.empty() && lines.back() != '\n') lines += '\n';
+                return lines + scheduler_metrics();
+            };
+        }
+    }
+}
+
+Json cohort_timeline_json(const CohortTimelineEvent& event) {
+    Json row = Json::object();
+    row.set("event", Json("strix-cohort-timeline"));
+    row.set("kind", Json(event.kind));
+    row.set("op", Json(event.sequence));
+    row.set("request", Json(event.request));
+    row.set("step", Json(event.step));
+    row.set("lane", Json(static_cast<std::uint64_t>(event.lane)));
+    row.set("rows", Json(event.rows));
+    row.set("start_ms", Json(event.start_ms));
+    row.set("duration_ms", Json(event.duration_ms));
+    return row;
+}
+
+CohortSession::SchedulerCounters CohortSession::SchedulerCounters::since(const SchedulerCounters& base) const noexcept {
+    return {steps - base.steps, decode_passes - base.decode_passes, step_rows - base.step_rows, units - base.units,
+            prompt_rows - base.prompt_rows, mixed_prefill_passes - base.mixed_prefill_passes,
+            gap_overshoots - base.gap_overshoots, step_s - base.step_s, prefill_s - base.prefill_s};
+}
+
+void CohortSession::publish_scheduler() {
+    const std::lock_guard lock(scheduler_mutex_);
+    scheduler_ = {cohort_.steps(), cohort_.decode_passes(), cohort_.physical_rows(), cohort_.prefill_passes(),
+                  cohort_.prefill_rows(), cohort_.forward_prompt_passes(), cohort_.gap_overshoots(),
+                  cohort_.decode_ms() / 1000.0, cohort_.prompt_ms() / 1000.0};
+    applied_gap_ms_ = cohort_.prompt_gap_ms();
+}
+
+void CohortSession::apply_scheduler() {
+    const std::lock_guard lock(scheduler_mutex_);
+    if (requested_gap_ms_ != applied_gap_ms_) cohort_.set_prompt_gap_ms(requested_gap_ms_);
+}
+
+Json CohortSession::scheduler_admin(const HttpRequest& request) const {
+    bool reset = false;
+    std::optional<double> gap;
+    if (request.method == "POST") {
+        const auto body = parse_request_json(request.body);
+        if (!body.is_object()) throw std::invalid_argument("scheduler update must be an object");
+        for (const auto& [key, value] : body.as_object()) {
+            if (key == "reset_counters") {
+                if (!value.is_bool()) throw std::invalid_argument("reset_counters must be a boolean");
+                reset = value.as_bool();
+            } else if (key == "gap_ms") {
+                if (!value.is_number()) throw std::invalid_argument("gap_ms must be a number");
+                gap = value.as_double();
+                if (!std::isfinite(*gap) || *gap < 0.0 || (*gap > 0.0 && prompt_slice_decoding_ == 0U))
+                    throw std::invalid_argument("gap_ms must be finite and nonnegative, and needs a prompt piece when positive");
+            } else {
+                throw std::invalid_argument("unsupported scheduler field: " + key);
+            }
+        }
+    } else if (request.method != "GET") {
+        throw ApiRouteError(405, "scheduler route accepts GET and POST");
+    }
+    SchedulerCounters counts;
+    std::uint64_t epoch;
+    double requested_gap, applied_gap;
+    {
+        const std::lock_guard lock(scheduler_mutex_);
+        if (reset) scheduler_baseline_ = scheduler_;
+        if (gap) requested_gap_ms_ = *gap;
+        if (reset || gap) ++scheduler_epoch_;
+        counts = scheduler_.since(scheduler_baseline_);
+        epoch = scheduler_epoch_;
+        requested_gap = requested_gap_ms_;
+        applied_gap = applied_gap_ms_;
+    }
+    Json result = Json::object();
+    result.set("schema", Json("strix-cohort-scheduler-v1"));
+    result.set("sched", Json("cohort"));
+    result.set("effective_sched", Json("cohort"));
+    result.set("slots", Json(static_cast<std::uint64_t>(slots_)));
+    result.set("prompt_slice", Json(static_cast<std::uint64_t>(prompt_slice_)));
+    result.set("gap_ms", Json(requested_gap));
+    result.set("effective_gap_ms", Json(applied_gap));
+    result.set("burst_admission", Json(cohort_.burst_admission()));
+    result.set("epoch", Json(epoch));
+    Json counters = Json::object();
+    counters.set("steps", Json(counts.steps));
+    counters.set("decode_passes", Json(counts.decode_passes));
+    counters.set("step_rows", Json(counts.step_rows));
+    counters.set("units", Json(counts.units));
+    counters.set("prompt_rows", Json(counts.prompt_rows));
+    counters.set("mixed_prefill_passes", Json(counts.mixed_prefill_passes));
+    counters.set("gap_overshoots", Json(counts.gap_overshoots));
+    counters.set("step_s", Json(counts.step_s));
+    counters.set("prefill_s", Json(counts.prefill_s));
+    result.set("counters", std::move(counters));
+    return result;
+}
+
+std::string CohortSession::scheduler_metrics() const {
+    SchedulerCounters counts;
+    {
+        const std::lock_guard lock(scheduler_mutex_);
+        counts = scheduler_;
+    }
+    std::ostringstream lines;
+    lines.imbue(std::locale::classic());
+    const auto counter = [&](const char* name, const char* help, auto value) {
+        lines << "# HELP " << name << ' ' << help << "\n# TYPE " << name << " counter\n" << name << ' ' << value << '\n';
+    };
+    counter("strix_cohort_scheduler_steps_total", "Cohort scheduler steps.", counts.steps);
+    counter("strix_cohort_decode_passes_total", "Completed cohort decode passes.", counts.decode_passes);
+    counter("strix_cohort_decode_rows_total", "Rows evaluated in cohort decode passes.", counts.step_rows);
+    counter("strix_cohort_prefill_passes_total", "Standalone cohort prefill passes.", counts.units);
+    counter("strix_cohort_prefill_rows_total", "Cohort prefill rows, including mixed passes.", counts.prompt_rows);
+    counter("strix_cohort_decode_seconds_total", "Time spent in cohort decode passes.", counts.step_s);
+    counter("strix_cohort_prefill_seconds_total", "Time spent serving prompts outside decode passes.", counts.prefill_s);
+    return lines.str();
 }
 
 void CohortSession::prefill(std::span<const std::uint32_t>, session::KvHandle&) {
@@ -71,7 +232,7 @@ session::StepResult CohortSession::decode(session::KvHandle&, const session::Sam
 void CohortSession::turn(SessionRuntime& owner) {
     // With an idle hook the owner never blocks in the queue: it waits at most idle_interval below.
     bool wait = cohort_.idle() && !owner_.idle;
-    while (owner.live() < slots_ && owner.reserve_fifo(wait)) {
+    while (owner.live() < slots_ && owner.reserve_ordered(wait, queue_selection_, queue_max_wait_ms_)) {
         wait = false;
         const auto& job = owner.reservation()->job;
         CohortRequest request{++next_request_, job.prompt, job.max_tokens, job.stop_tokens};
@@ -81,6 +242,7 @@ void CohortSession::turn(SessionRuntime& owner) {
         try {
             if (job.sampling.temperature > 0.0 && !token_sampling_enabled(request.sampling))
                 throw std::invalid_argument("temperature is too small to sample with");
+            if (home_ && owner_.turn) request.turn = owner_.turn(job);
             if (owner_.prepare) owner_.prepare(job, request);
             handle = owner.activate(0, true).state;
         } catch (const std::invalid_argument& error) {
@@ -105,7 +267,10 @@ void CohortSession::turn(SessionRuntime& owner) {
         cohort_.submit(std::move(request));
     }
     if (!cohort_.idle()) {
-        cohort_.step();
+        if (owner_.scheduler_admin) apply_scheduler();
+        const auto waiting = cycle_receipt_enabled() ? queue_.snapshot().queued : (queue_.has_queued_work() ? 1U : 0U);
+        cohort_.step(waiting);
+        if (owner_.scheduler_admin || owner_.scheduler_metrics) publish_scheduler();
     } else if (owner_.idle && owner.live() == 0 && !owner.reservation()) {
         const auto now = std::chrono::steady_clock::now();
         if (now - last_idle_ >= owner_.idle_interval) {
@@ -127,6 +292,7 @@ void CohortSession::turn(SessionRuntime& owner) {
         stats.proposed = result.drafted;
         stats.accepted = result.accepted;
         stats.sampling = result.sampling;
+        stats.cached_tokens = result.restored;
         if (!result.sampling_receipt.empty())
             stats.engine_extra.emplace_back("sampling_receipt", result.sampling_receipt);  // copy: annotate still reads it from the result
         if (!result.lane_speculation.empty())
@@ -143,6 +309,14 @@ void CohortSession::turn(SessionRuntime& owner) {
             ((result.finish == "stop" || (!result.ids.empty() &&
                 std::ranges::find(job.stop_tokens, result.ids.back()) != job.stop_tokens.end()))
                 ? "stop" : "length");
+        if (owner_.scheduler_metrics && result.lane != UINT32_MAX) {
+            Json metrics = Json::object();
+            metrics.set("lane", Json(static_cast<std::uint64_t>(result.lane)));
+            metrics.set("steps", Json(static_cast<std::uint64_t>(result.steps)));
+            metrics.set("restored_rows", Json(result.restored));
+            metrics.set("restored_reply_rows", Json(result.restored_reply));
+            stats.engine_extra.emplace_back("cohort_scheduler", metrics.dump());
+        }
         if (owner_.annotate) owner_.annotate(job, result, stats);
         owner.complete_native(handle, std::move(stats), std::move(result.error));
         requests_.erase(result.id);

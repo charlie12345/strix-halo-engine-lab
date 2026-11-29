@@ -58,6 +58,20 @@ EXACT keeps the route's reference arithmetic. FAST (the model preset) adds the
 admitted 512-row single-node HIP prefill window on the IU4 pack. HIP TURBO inherits
 that row. The A4W4 layer candidate remains pending. See [HIP prefill bands](#fast-prefill-window-hip-decode-and-speculative-apps).
 
+| HIP decode and speculative CLI | EXACT | FAST | TURBO |
+| --- | --- | --- | --- |
+| Integration base | BF16 exact walk | BF16 split-K | INT8 split-K |
+| Incoming INT8 promotion | BF16 exact walk | Int8G16 split-K with BF16 sink and recent tiles | INT8 remains the tier default and uses the shared head/tail policy |
+
+The incoming FAST row passed gate v2 on eight held-out teacher-forced decode
+windows. In a same-binary one-request comparison after warm-up, it reduced decode
+time per token by about 1% at 8K and 5% at 32K versus BF16 split-K, with identical
+generated IDs. The gate covers plain decode. The speculative CLI inherits the
+preset and its verify windows still need a separate gate. Use `--kv bf16` to keep
+the BF16 split-K walk or `--decode-attn exact` to return to the exact walk.
+[The BF16 head/tail policy](../../architecture/07-state-kv-and-recurrence.md#shared-kv-and-tier-policy)
+describes the runtime overrides.
+
 On CUDA, FAST admits FAST4 prefill arithmetic, the chunked GDN, prefill attention and
 the speculative split-K schedule in their compatible routes and pack regimes. NVFP4
 native, on-load conversion and converted packs follow weight-source admission. A tier
@@ -74,8 +88,7 @@ The packed-slot HIP server binds the [shared cohort decoder](../../engine/schedu
 
 `--profile turbo` on the CUDA decode and speculative CLIs inherits the admitted FAST options and
 prints a quality warning. The joint FP8 KV and attention row needs a matching regime.
-The dense activation and longer drafter-window candidates remain pending. HIP TURBO
-inherits the qualified HIP FAST rows.
+The dense activation and longer drafter-window candidates remain pending.
 
 | Candidate | Explicit qualification switch | Off switch |
 |---|---|---|

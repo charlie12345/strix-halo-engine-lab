@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <span>
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
 #define STRIX_GROUPED_ROWS_HD __host__ __device__
@@ -127,6 +128,28 @@ STRIX_GROUPED_ROWS_HD constexpr unsigned tile_row_slices(unsigned max_tile_rows,
                                                          unsigned cta_rows) {
     const unsigned rows = max_tile_rows == 0U || max_tile_rows > tile_capacity ? tile_capacity : max_tile_rows;
     return cta_rows == 0U ? 0U : rows / cta_rows + (rows % cta_rows != 0U ? 1U : 0U);
+}
+
+// Counts expert panels at both candidate row heights before output tiling.
+// Build this from actual expert counts, excluding empty experts and padding.
+struct RowHistogram {
+    std::uint64_t live_rows{};
+    std::uint64_t panels64{};
+    std::uint64_t panels128{};
+    unsigned max_rows{};
+
+    constexpr bool operator==(const RowHistogram&) const = default;
+};
+
+constexpr RowHistogram row_histogram(std::span<const unsigned> valid_rows) {
+    RowHistogram result{};
+    for (const unsigned rows : valid_rows) {
+        result.live_rows += rows;
+        result.panels64 += tile_row_slices(rows, rows, 64U);
+        result.panels128 += tile_row_slices(rows, rows, 128U);
+        if (rows > result.max_rows) result.max_rows = rows;
+    }
+    return result;
 }
 
 // Shape and grid of a small-form launch (Form::small_f16): the one predicate its launcher and the dispatcher's

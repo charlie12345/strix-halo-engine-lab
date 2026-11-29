@@ -19,6 +19,7 @@
 // Header-only, host-only.
 #include "strix/engine_profile.hpp"
 #include "strix/kv_storage.hpp"
+#include "strix/lowprec/resolver.hpp"
 #include "strix/serve/serve_config.hpp"
 
 #include <array>
@@ -140,13 +141,15 @@ inline Request extract(int& argc, char** argv) {
 }
 
 // lever: an engine's per-phase lever (its profile cell or its own option) selected the precision; the engine reports it.
-enum class Source : std::uint8_t { native = 0, tier = 1, explicit_option = 2, lever = 3 };
+// fast_tier: an engine's FAST default whose 8-bit form holds a FAST gate v2 receipt (named by the engine profile).
+enum class Source : std::uint8_t { native = 0, tier = 1, explicit_option = 2, lever = 3, fast_tier = 4 };
 [[nodiscard]] constexpr std::string_view source_name(Source s) noexcept {
     switch (s) {
         case Source::native: return "native";
         case Source::tier: return "turbo-default";
         case Source::explicit_option: return "explicit";
         case Source::lever: return "lever";
+        case Source::fast_tier: return "fast-default";
     }
     return "?";
 }
@@ -188,6 +191,45 @@ struct Resolution {
 // the backend's 8-bit KV form, fp8 first, else int8 (a backend without FP8, e.g. gfx1151), else native with a note; an
 // engine opts in once its int8 form holds a TURBO gate receipt. resolved_by_levers: the engine's lever table decides.
 enum class TierDefault { fp8_if_supported, resolved_by_levers, eight_bit_if_supported };
+
+// Shared binding for engines whose cache form is selected by a profile lever.
+// The adapter supplies candidates admitted for its geometry, compiled bodies
+// and complete-workload regime. A fixed image is resolved before state creation.
+using ReadCandidate = lowprec::Candidate<lowprec::KvQReadContract>;
+using ReadResolution = lowprec::Resolution<lowprec::KvQReadContract>;
+
+[[nodiscard]] inline ReadResolution resolve_read(profile::Name tier, lowprec::DeviceCaps device,
+                                                const ReadCandidate& reference,
+                                                std::span<const ReadCandidate> candidates,
+                                                const ReadCandidate* fixed_image = nullptr) noexcept {
+    using lowprec::Tier;
+    const auto resolved_tier = tier == profile::Name::turbo ? Tier::turbo :
+                               tier == profile::Name::fast ? Tier::fast : Tier::exact;
+    if (fixed_image) return lowprec::resolve_required(device, resolved_tier, reference, *fixed_image);
+    return lowprec::resolve(device, resolved_tier, reference, candidates);
+}
+
+[[nodiscard]] constexpr std::string_view read_body_name(lowprec::Body body) noexcept {
+    switch (body) {
+        case lowprec::Body::native: return "native";
+        case lowprec::Body::reference: return "reference";
+        case lowprec::Body::dequant_bf16: return "dequant_bf16";
+        case lowprec::Body::unavailable: return "unavailable";
+    }
+    return "unavailable";
+}
+
+[[nodiscard]] inline std::string read_receipt(const ReadResolution& read, kv::Form keys, kv::Form values,
+                                             std::uint64_t bytes, std::uint64_t context, unsigned slots,
+                                             std::string_view reason = {}, std::string_view schedule = {}) {
+    return "strix-kv: {\"keys\":" + profile::json_string(kv::name(keys)) +
+           ",\"values\":" + profile::json_string(kv::name(values)) +
+           ",\"identity\":" + profile::json_string(read.identity()) +
+           ",\"body\":" + profile::json_string(read_body_name(read.body)) +
+           ",\"schedule\":" + profile::json_string(schedule) +
+           ",\"bytes\":" + std::to_string(bytes) + ",\"context\":" + std::to_string(context) +
+           ",\"slots\":" + std::to_string(slots) + ",\"reason\":" + profile::json_string(reason) + "}";
+}
 
 // Throws RequestError naming the engine, the request and what the engine implements.
 inline Resolution resolve(profile::Name tier, const Request& request, const Caps& caps,

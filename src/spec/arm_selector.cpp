@@ -1,5 +1,9 @@
 #include "strix/spec/arm_selector.hpp"
 
+#include <array>
+#include <bit>
+#include <cmath>
+
 #include <algorithm>
 #include <chrono>
 #include <sstream>
@@ -56,6 +60,28 @@ void ArmSelector::set_row_rule(const RowRule& rule) {
     for (auto& a : arms_) if (a.drafter) a.drafter->set_row_rule(rule);
 }
 
+void ArmSelector::on_retire(std::size_t arm, Retired retired, Expired expired) {
+    if (arm >= arms_.size()) throw std::out_of_range("ArmSelector: retirement hooks of a missing arm");
+    arms_[arm].on_retired = std::move(retired);
+    arms_[arm].expired = std::move(expired);
+}
+
+void ArmSelector::set_base(std::size_t arm) {
+    if (arm >= arms_.size()) throw std::out_of_range("ArmSelector: base arm index");
+    base_ = arm;
+}
+
+void ArmSelector::retire(std::size_t arm) {
+    if (arm == base_ || arm >= arms_.size()) throw std::out_of_range("ArmSelector: retirement of the base arm or a missing arm");
+    auto& a = arms_[arm];
+    if (a.retired) return;
+    a.retired = true;
+    ++retirements_;
+    if (probing_ == arm) probing_ = kNone;
+    if (active_ == arm) active_ = base_;
+    if (a.on_retired) a.on_retired();
+}
+
 void ArmSelector::commit(std::span<const std::uint32_t> tokens) {
     for (auto& a : arms_) if (a.drafter) a.drafter->commit(tokens);
 }
@@ -69,6 +95,7 @@ double ArmSelector::rate(std::size_t arm) const {
 
 void ArmSelector::start_probe(std::size_t arm) {
     auto& b = arms_[arm];
+    b.dry = 0;
     b.tok = b.ms = b.n = 0.0;  // the episode measures the arm afresh (its last rate may be another regime's)
     ++b.stats.probes;
     probing_ = arm;
@@ -78,7 +105,11 @@ void ArmSelector::start_probe(std::size_t arm) {
 
 std::size_t ArmSelector::begin_pass(std::uint64_t context, std::uint32_t rows) {
     if (arms_.empty()) throw std::logic_error("ArmSelector: no arms");
-    const auto room = [&](std::size_t j) { return !arms_[j].available || arms_[j].available(context, rows); };
+    for (std::size_t j = 0; j < arms_.size(); ++j)
+        if (j != base_ && !arms_[j].retired && arms_[j].expired && arms_[j].expired(context)) retire(j);
+    const auto room = [&](std::size_t j) {
+        return !arms_[j].retired && (!arms_[j].available || arms_[j].available(context, rows));
+    };
     if (probing_ != kNone) {
         if (room(probing_)) return probing_;
         probing_ = kNone;  // the episode ends without a decision (its arm ran out of room)
@@ -131,6 +162,27 @@ void ArmSelector::end_pass(std::size_t arm, std::span<const std::uint32_t> emitt
     ++x.stats.passes;
     x.stats.tokens += emitted.size();
     x.stats.ms += pass_ms;
+    x.dry = emitted.size() <= 1U ? x.dry + 1U : 0U;
+    // fast exit of a losing non-base arm: exit_after own passes in a row emitted <= 1 token
+    // A probe (of any arm, the base included) ends at once; the active arm leaves only when it is losing: below the
+    // base arm's measured rate, or (base not measured yet) under exit_tokens per pass on average (a block drafter that
+    // still emits ~2 tokens a pass where it drafts keeps paying, its dry streaks are noise).
+    const auto& base = arms_[base_];
+    const bool losing = base.ms > 0.0 && base.n > 0.0 ? x.tok / x.ms < base.tok / base.ms
+                                                      : x.n > 0.0 && x.tok / x.n < cfg_.exit_tokens;
+    const bool exit = cfg_.exit_after != 0U && x.dry >= cfg_.exit_after &&
+                      (arm == probing_ || (arm != base_ && losing));
+    const auto leave = [&] {
+        x.dry = 0;
+        x.interval = std::min(x.interval * 2U, cfg_.probe_max);
+        ++exits_;
+        if (arm != base_ && cfg_.retire_after != 0U && ++x.exits >= cfg_.retire_after) retire(arm);
+    };
+    if (exit && arm != probing_) {
+        leave();
+        active_ = base_;
+        return;
+    }
     if (arm != probing_) return;
     ++x.stats.probe_passes;
     const auto& a = arms_[active_];
@@ -139,6 +191,11 @@ void ArmSelector::end_pass(std::size_t arm, std::span<const std::uint32_t> emitt
     ep_net_ += net;
     if (net < 0.0) ledger_ -= net;
     ++ep_n_;
+    if (exit) {  // the probe ends as lost (its losses are in the ledger)
+        leave();
+        probing_ = kNone;
+        return;
+    }
     const double a_pass = a.n > 0.0 ? a.ms / a.n : 0.0;
     const bool lost = ep_net_ < -cfg_.probe_stop * a_pass;
     if (ep_n_ < cfg_.probe_passes && !lost) return;
@@ -160,6 +217,68 @@ void ArmSelector::end_pass(std::size_t arm, std::span<const std::uint32_t> emitt
         x.interval = std::min(x.interval * 2U, cfg_.probe_max);
     }
     probing_ = kNone;
+}
+
+void ArmSelector::end_resident_pass(std::size_t arm, const ResidentArmRegime& regime, const ResidentArmWindow& window,
+                                   std::span<const std::uint32_t> emitted) {
+    const auto width = window.width;
+    const auto stage_fields = std::array{&ResidentArmStages::draft, &ResidentArmStages::taps, &ResidentArmStages::descriptor,
+        &ResidentArmStages::verify, &ResidentArmStages::sampler, &ResidentArmStages::commit, &ResidentArmStages::copy,
+        &ResidentArmStages::wait};
+    if (!std::has_single_bit(width) || width > 8U || window.proposed >= width || window.accepted > window.proposed ||
+        emitted.empty() || emitted.size() > window.proposed + 1U || emitted.size() < window.accepted ||
+        emitted.size() > window.accepted + 1U || !std::isfinite(window.wall_ms) || window.wall_ms <= 0.0 ||
+        std::ranges::any_of(stage_fields, [&](auto field) {
+            const auto ms = window.stages.*field;
+            return !std::isfinite(ms) || ms < 0.0;
+        }))
+        throw std::invalid_argument("ArmSelector: invalid resident pass observation");
+
+    auto& prices = arms_.at(arm).prices;
+    auto found = std::ranges::find(prices, regime, &Arm::Prices::regime);
+    if (found == prices.end()) {
+        prices.push_back({regime, {}});
+        found = prices.end() - 1;
+    }
+    end_pass(arm, emitted, window.wall_ms);
+    auto& stats = found->widths[static_cast<std::size_t>(std::countr_zero(width))];
+    ++stats.passes;
+    stats.tokens += emitted.size();
+    stats.proposed += window.proposed;
+    stats.accepted += window.accepted;
+    stats.wall_ms += window.wall_ms;
+    if (window.accepted < window.proposed && emitted.size() == window.accepted + 1U)
+        ++stats.rejects[window.accepted];
+    for (const auto field : stage_fields) stats.stages.*field += window.stages.*field;
+}
+
+const ResidentArmWindowStats* ArmSelector::resident_window_stats(
+    std::size_t arm, const ResidentArmRegime& regime, std::uint32_t width) const noexcept {
+    if (arm >= arms_.size() || !std::has_single_bit(width) || width > 8U) return nullptr;
+    const auto& prices = arms_[arm].prices;
+    const auto found = std::ranges::find(prices, regime, &Arm::Prices::regime);
+    if (found == prices.end()) return nullptr;
+    const auto& stats = found->widths[static_cast<std::size_t>(std::countr_zero(width))];
+    return stats.passes == 0U ? nullptr : &stats;
+}
+
+std::uint32_t ArmSelector::best_resident_width(
+    std::size_t arm, const ResidentArmRegime& regime, std::uint32_t room) const noexcept {
+    if (room == 0U) return 0U;
+    const auto* serial = resident_window_stats(arm, regime, 1U);
+    if (!serial) return 1U;
+    auto best = 1U;
+    auto rate = static_cast<double>(serial->tokens) / serial->wall_ms;
+    for (std::uint32_t width = 2U; width <= 8U && width <= room; width *= 2U) {
+        const auto* stats = resident_window_stats(arm, regime, width);
+        if (!stats) continue;
+        const auto candidate = static_cast<double>(stats->tokens) / stats->wall_ms;
+        if (candidate > rate) {
+            rate = candidate;
+            best = width;
+        }
+    }
+    return best;
 }
 
 std::string selector_receipt(const ArmSelector& selector) {

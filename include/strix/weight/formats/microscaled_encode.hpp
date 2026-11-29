@@ -18,6 +18,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <thread>
 #include <vector>
@@ -28,6 +29,17 @@
 #include "strix/weight/source.hpp"
 
 namespace strix::weight::microscaled {
+
+enum class Nvfp4ScaleSearch : std::uint8_t { mse_radius2, mse_radius10, mse_exhaustive };
+
+inline constexpr std::string_view nvfp4_pack_identity(Nvfp4ScaleSearch policy) {
+    switch (policy) {
+        case Nvfp4ScaleSearch::mse_radius2: return "mse@2";
+        case Nvfp4ScaleSearch::mse_radius10: return "nvfp4-weight-mse-radius10@1";
+        case Nvfp4ScaleSearch::mse_exhaustive: return "nvfp4-weight-mse-exhaustive@1";
+    }
+    return {};
+}
 
 namespace detail {
 
@@ -77,10 +89,14 @@ inline double nvfp4_block_error(const float* x, float outer, std::uint8_t scale,
 
 // Encode one row of finite values (size a multiple of 16) with the matrix outer scale.
 inline void encode_nvfp4_row(std::span<const float> x, float outer, std::span<std::uint8_t> codes,
-                             std::span<std::uint8_t> scales) {
+                             std::span<std::uint8_t> scales,
+                             Nvfp4ScaleSearch policy = Nvfp4ScaleSearch::mse_radius2) {
     if (x.empty() || x.size() % kNvfp4BlockColumns != 0U || codes.size() != x.size() / 2U ||
-        scales.size() != x.size() / kNvfp4BlockColumns || !(outer > 0.0F) || !std::isfinite(outer))
+        scales.size() != x.size() / kNvfp4BlockColumns || !(outer > 0.0F) || !std::isfinite(outer) ||
+        nvfp4_pack_identity(policy).empty())
         throw std::invalid_argument("NVFP4 encode: inconsistent row");
+    constexpr int last = 0x7e;
+    const int radius = policy == Nvfp4ScaleSearch::mse_radius2 ? 2 : 10;
     for (std::size_t b = 0; b < scales.size(); ++b) {
         const float* block = x.data() + b * kNvfp4BlockColumns;
         float amax = 0.0F;
@@ -88,11 +104,12 @@ inline void encode_nvfp4_row(std::span<const float> x, float outer, std::span<st
             if (!std::isfinite(block[i])) throw std::invalid_argument("NVFP4 encode: non-finite value");
             amax = std::fmax(amax, std::fabs(block[i]));
         }
-        const int center = detail::nearest_scaled_code<scalar_float::e4m3, 0x7e>(amax, 6.0 * double{outer});
+        const int center = detail::nearest_scaled_code<scalar_float::e4m3, last>(amax, 6.0 * double{outer});
+        const int first = policy == Nvfp4ScaleSearch::mse_exhaustive ? 0 : std::max(0, center - radius);
+        const int end = policy == Nvfp4ScaleSearch::mse_exhaustive ? last : std::min(last, center + radius);
         std::uint8_t best = 0U;
         double best_error = -1.0;
-        for (int s = center - 2; s <= center + 2; ++s) {
-            if (s < 0 || s > 0x7E) continue;
+        for (int s = first; s <= end; ++s) {
             const double error = nvfp4_block_error(block, outer, static_cast<std::uint8_t>(s), nullptr);
             if (best_error < 0.0 || error < best_error) {
                 best = static_cast<std::uint8_t>(s);
@@ -120,7 +137,8 @@ struct Nvfp4Matrix {
 // MXFP8 matrix (rows x columns E4M3 codes, rows x columns / 32 E8M0 scales) -> NVFP4 with one outer scale (from the
 // matrix amax). Throws on malformed input (decode_mxfp8_row).
 inline Nvfp4Matrix transcode_mxfp8_to_nvfp4(std::span<const std::uint8_t> codes, std::span<const std::uint8_t> scales,
-                                           std::size_t rows, std::size_t columns) {
+                                           std::size_t rows, std::size_t columns,
+                                           Nvfp4ScaleSearch policy = Nvfp4ScaleSearch::mse_radius2) {
     if (rows == 0U || columns == 0U || columns % kMxfp8BlockColumns != 0U || codes.size() / columns != rows ||
         codes.size() % columns != 0U || scales.size() != rows * (columns / kMxfp8BlockColumns))
         throw std::invalid_argument("MXFP8 transcode: inconsistent matrix");
@@ -141,7 +159,7 @@ inline Nvfp4Matrix transcode_mxfp8_to_nvfp4(std::span<const std::uint8_t> codes,
         const std::span<std::uint8_t> row_codes(out.codes.data() + r * columns / 2U, columns / 2U);
         const std::span<std::uint8_t> row_scales(out.scales.data() + r * (columns / kNvfp4BlockColumns),
                                                  columns / kNvfp4BlockColumns);
-        encode_nvfp4_row(row, out.outer, row_codes, row_scales);
+        encode_nvfp4_row(row, out.outer, row_codes, row_scales, policy);
         for (std::size_t c = 0; c < columns; ++c) {
             const auto byte = row_codes[c / 2U];
             const auto code = static_cast<std::uint8_t>(c % 2U == 0U ? byte & 0x0FU : byte >> 4U);
@@ -165,6 +183,7 @@ struct Nvfp4Slab {
     std::vector<std::uint8_t> codes, scales;
     std::vector<float> outer;
     PackError error;  // summed over the experts in expert order; max_abs over the slab
+    Nvfp4ScaleSearch policy = Nvfp4ScaleSearch::mse_radius2;
 
     [[nodiscard]] std::size_t code_stride() const { return rows * columns / 2U; }
     [[nodiscard]] std::size_t scale_stride() const { return rows * (columns / kNvfp4BlockColumns); }
@@ -190,8 +209,10 @@ struct Nvfp4Slab {
 // Reads each expert of a MXFP8 slab from its source and transcodes it (transcode_mxfp8_to_nvfp4) on up to `threads`
 // host threads (0: hardware concurrency). Each expert is encoded alone, so the bytes do not depend on `threads`. Refuses a
 // slab that is not MXFP8 (a NVFP4 slab is already narrow) and any malformed or non-finite source.
-[[nodiscard]] inline Status transcode_slab_to_nvfp4(const ExpertSlabView& slab, Nvfp4Slab& out, unsigned threads = 0U) try {
+[[nodiscard]] inline Status transcode_slab_to_nvfp4(const ExpertSlabView& slab, Nvfp4Slab& out, unsigned threads = 0U,
+                                                   Nvfp4ScaleSearch policy = Nvfp4ScaleSearch::mse_radius2) try {
     if (slab.format != MatrixFormat::mxfp8) return {Error::unknown_format, "NVFP4 transcode reads a MXFP8 slab"};
+    if (nvfp4_pack_identity(policy).empty()) return {Error::malformed, "unknown NVFP4 scale policy"};
     // matrix() validates the geometry and both complete parent slices without reading their payloads.
     MatrixView first;
     if (auto status = slab.matrix(0, first); !status) return status;
@@ -200,6 +221,7 @@ struct Nvfp4Slab {
     result.rows = slab.rows;
     result.columns = slab.columns;
     result.row_order = slab.row_order;
+    result.policy = policy;
     result.codes.resize(slab.experts * result.code_stride());
     result.scales.resize(slab.experts * result.scale_stride());
     result.outer.resize(slab.experts);
@@ -216,7 +238,7 @@ struct Nvfp4Slab {
         std::vector<std::uint8_t> codes(view.codes.range.bytes), scales(view.block_scales.range.bytes);
         if (auto status = read_slice(view.codes, std::as_writable_bytes(std::span(codes))); !status) return status;
         if (auto status = read_slice(view.block_scales, std::as_writable_bytes(std::span(scales))); !status) return status;
-        auto matrix = transcode_mxfp8_to_nvfp4(codes, scales, slab.rows, slab.columns);
+        auto matrix = transcode_mxfp8_to_nvfp4(codes, scales, slab.rows, slab.columns, policy);
         std::ranges::copy(matrix.codes, result.codes.begin() + static_cast<std::ptrdiff_t>(expert * result.code_stride()));
         std::ranges::copy(matrix.scales, result.scales.begin() + static_cast<std::ptrdiff_t>(expert * result.scale_stride()));
         result.outer[expert] = matrix.outer;

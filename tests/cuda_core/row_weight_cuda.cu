@@ -1,0 +1,177 @@
+#include "cuda/core/lowprec/row_weight.cuh"
+
+#include <array>
+#include <bit>
+#include <cmath>
+#include <iostream>
+#include <limits>
+#include <span>
+#include <stdexcept>
+#include <vector>
+
+namespace {
+
+namespace lp = strix::lowprec;
+namespace gpu = strix::cuda::core::lowprec;
+namespace scalar = strix::weight::scalar_float;
+namespace half = strix::weight::ieee_half;
+
+void require(bool pass, const char* text) {
+    if (!pass) throw std::runtime_error(text);
+}
+
+void check(cudaError_t status) {
+    if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+}
+
+template <class T>
+class Device {
+public:
+    explicit Device(std::size_t count) { check(cudaMalloc(&data, count * sizeof(T))); }
+    ~Device() { (void)cudaFree(data); }
+    Device(const Device&) = delete;
+    Device& operator=(const Device&) = delete;
+    void put(std::span<const T> values) const {
+        check(cudaMemcpy(data, values.data(), values.size_bytes(), cudaMemcpyHostToDevice));
+    }
+    void get(std::span<T> values) const {
+        check(cudaMemcpy(values.data(), data, values.size_bytes(), cudaMemcpyDeviceToHost));
+    }
+    T* data{};
+};
+
+struct Graph {
+    cudaStream_t stream{};
+    cudaGraph_t capture{};
+    cudaGraphExec_t execution{};
+    Graph() { check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking)); }
+    ~Graph() {
+        if (execution) (void)cudaGraphExecDestroy(execution);
+        if (capture) (void)cudaGraphDestroy(capture);
+        (void)cudaStreamDestroy(stream);
+    }
+};
+
+void exercise(lp::Format a_format, lp::Operand b_operand, bool exercise_graph) {
+    constexpr std::size_t m = 3U, n = 11U, k = 35U, a_pitch = k + 3U, b_pitch = k + 1U, out_pitch = n + 6U;
+    constexpr float untouched = -1234.0F, cap = 7.0F;
+    std::array<std::uint16_t, m * a_pitch> activation{};
+    std::array<std::uint8_t, n * b_pitch> codes{};
+    std::array<float, n * 2U> scales{};
+    const bool fp8 = b_operand.format == lp::Format::fp8_e4m3;
+    for (std::size_t row = 0; row < m; ++row)
+        for (std::size_t col = 0; col < k; ++col) {
+            const auto x = static_cast<float>(static_cast<int>((3U * row + col) % 7U) - 3) * 0.125F;
+            if (a_format == lp::Format::bf16) activation[row * a_pitch + col] = scalar::bf16_encode(x);
+            else require(half::encode_finite(x, activation[row * a_pitch + col]), "encode FP16 fixture");
+        }
+    for (std::size_t row = 0; row < n; ++row) {
+        scales[row * 2U] = row == 0U ? 1.0F : std::ldexp(1.0F, -static_cast<int>(row % 3U + 3U));
+        for (std::size_t col = 0; col < k; ++col)
+            if (row != 0U)
+                codes[row * b_pitch + col] = fp8
+                    ? static_cast<std::uint8_t>((row * 17U + col * 13U) % 127U)
+                    : static_cast<std::uint8_t>((row * 29U + col * 11U) % 256U);
+    }
+    if (!fp8) codes[k + 1U] = 0x80U;
+    std::array<float, m * out_pitch> initial{};
+    initial.fill(untouched);
+    Device<std::uint16_t> da(activation.size());
+    Device<std::uint8_t> db(codes.size());
+    Device<float> ds(scales.size()), dy(initial.size()), scratch(m * n * 3U);
+    da.put(activation);
+    db.put(codes);
+    ds.put(scales);
+    Graph graph;
+    const lp::GemmQContract contract{lp::Operand{a_format}, b_operand};
+    const lp::GemmQArgs args{{da.data, nullptr, nullptr, nullptr, a_pitch * 2U},
+        {db.data, ds.data, nullptr, nullptr, b_pitch, 0U, 2U * sizeof(float)},
+        {dy.data, out_pitch * sizeof(float)}, m, n, k};
+
+    const auto launch = [&](std::size_t splits, bool pdl, lp::RowWeightEpilogue epilogue, bool captured) {
+        gpu::RowWeightLaunch binding;
+        check(gpu::prepare_row_weight(contract, lp::row_weight_plan(m, n, k, splits), pdl, binding));
+        const auto identity = gpu::row_weight_execution_identity(binding, epilogue);
+        const lp::Resolution<lp::GemmQContract> resolution{{contract, identity, lp::row_weight_matrix(contract),
+            lp::Tier::fast, true, false, true}, lp::Body::native};
+        const auto enqueue = [&] {
+            return gpu::gemm_q_enqueue(resolution, args, graph.stream, binding,
+                {scratch.data, binding.plan.scratch_bytes / sizeof(float)}, epilogue, cap);
+        };
+        dy.put(initial);
+        if (splits > 1U && !captured)
+            require(gpu::gemm_q_enqueue(resolution, args, graph.stream, binding, {}, epilogue, cap) ==
+                    cudaErrorInvalidValue, "short split scratch");
+        if (captured) {
+            check(cudaStreamBeginCapture(graph.stream, cudaStreamCaptureModeThreadLocal));
+            const auto status = enqueue();
+            const auto end_status = cudaStreamEndCapture(graph.stream, &graph.capture);
+            check(status);
+            check(end_status);
+            check(cudaGraphInstantiate(&graph.execution, graph.capture, 0U));
+            check(cudaGraphLaunch(graph.execution, graph.stream));
+        } else {
+            check(enqueue());
+        }
+        check(cudaStreamSynchronize(graph.stream));
+        std::array<float, m * out_pitch> actual{};
+        dy.get(actual);
+        return actual;
+    };
+
+    const auto a = launch(1U, false, lp::RowWeightEpilogue::raw, false);
+    const auto b = launch(3U, false, lp::RowWeightEpilogue::raw, false);
+    const auto c = launch(3U, true, lp::RowWeightEpilogue::raw, false);
+    const auto soft = launch(3U, false, lp::RowWeightEpilogue::bf16_softcap, false);
+    const auto replay = exercise_graph ? launch(3U, true, lp::RowWeightEpilogue::raw, true) : c;
+    require(b == c && c == replay, "split reduction PDL and capture parity");
+    const lp::Resolution<lp::GemmQContract> fallback{{contract, "mixed-test", lp::row_weight_matrix(contract),
+        lp::Tier::fast, false, true, false, 0U, "bf16-widen-test", true}, lp::Body::dequant_bf16};
+    dy.put(initial);
+    check(gpu::gemm_q_enqueue(fallback, args, graph.stream, {}, {}));
+    check(cudaStreamSynchronize(graph.stream));
+    std::array<float, m * out_pitch> widened{};
+    dy.get(widened);
+    for (std::size_t row = 0; row < m; ++row) {
+        for (std::size_t out = 0; out < out_pitch; ++out) {
+            const auto i = row * out_pitch + out;
+            if (out >= n) {
+                require(a[i] == untouched && b[i] == untouched && soft[i] == untouched && widened[i] == untouched,
+                        "pitched output tail");
+                continue;
+            }
+            double dot = 0.0;
+            for (std::size_t col = 0; col < k; ++col) {
+                const auto bits = activation[row * a_pitch + col];
+                const auto x = a_format == lp::Format::bf16 ? scalar::u2f(std::uint32_t{bits} << 16U) : half::decode(bits);
+                const auto code = static_cast<int>(codes[out * b_pitch + col]);
+                const float y = fp8 ? scalar::e4m3(static_cast<std::uint8_t>(code))
+                                    : static_cast<float>(code < 128 ? code : code - 256);
+                dot += double{x} * y;
+            }
+            const auto expected = static_cast<float>(dot * scales[out * 2U]);
+            const auto capped = cap * std::tanh(scalar::bf16_round(expected) / cap);
+            require(std::fabs(a[i] - expected) <= 0.0001F && std::fabs(b[i] - expected) <= 0.0001F &&
+                    std::fabs(widened[i] - expected) <= 0.0001F && std::fabs(soft[i] - capped) <= 0.0001F,
+                    "mixed row dot, widened fallback or epilogue");
+        }
+    }
+}
+
+} // namespace
+
+int main() try {
+    int devices{};
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) return 77;
+    lp::DeviceCaps caps{};
+    check(gpu::gemm_q_device(caps));
+    if (!caps.supports(lp::MatrixClass::bf16)) return 77;
+    exercise(lp::Format::bf16, lp::int8_row_weight, true);
+    exercise(lp::Format::bf16, lp::e4m3_row_weight, false);
+    exercise(lp::Format::fp16, lp::int8_row_weight, false);
+    exercise(lp::Format::fp16, lp::e4m3_row_weight, false);
+    return 0;
+} catch (const std::exception& e) {
+    std::cerr << e.what() << '\n';
+    return 1;
+}

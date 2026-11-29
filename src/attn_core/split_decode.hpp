@@ -53,6 +53,10 @@ struct Args {
     float scale = 0.0F;                                    // score scale
     const float* gate = nullptr;                           // optional sigmoid gate[(row * heads + head) * gate_stride + d]
     unsigned gate_stride = 0;
+    // Read::kv8 precision policy (shared, tile-granular, depends only on the row's position): a tile that holds a key
+    // below bf16_head (sink rows) or one of the row's last bf16_tail keys (recent rows) is read from the BF16 cache;
+    // the other tiles read the Int8G16 shadow. 0 / 0 = every tile from the shadow. Ignored by Read::bf16.
+    unsigned bf16_head = 0, bf16_tail = 0;
 };
 
 template <unsigned Dim, unsigned Group>
@@ -111,7 +115,7 @@ __device__ inline void decode(const Raw<Count, R>& raw, float (&out)[Count]) {
 
 // q [row][head][Dim] FP32 (normed / rotated); partials [row][kv head][tile stride = gridDim.y][partial_floats].
 template <unsigned Dim, unsigned Group, unsigned Tile, Read R>
-__global__ void __launch_bounds__(threads) split_kernel(Args a, const float* q, Kv kv, float* partials) {
+__device__ inline void split_body(const Args& a, const float* q, const Kv& kv, float* partials, float (&prob)[Group][Tile]) {
 #pragma clang fp contract(off)  // the bits do not depend on the translation unit's contraction option
     constexpr unsigned per_lane = Dim / 32U;
     static_assert(per_lane == 8U || per_lane == 16U, "Dim 256 or 512");
@@ -123,7 +127,6 @@ __global__ void __launch_bounds__(threads) split_kernel(Args a, const float* q, 
         return;  // the merge reads only the tiles of keys [0, pos0 + row]
     const unsigned count = last + 1U - begin < Tile ? unsigned(last + 1U - begin) : Tile;
     const unsigned lane = threadIdx.x % 32U, wave = core::wave_index(threadIdx.x);
-    __shared__ float prob[Group][Tile];
     float* out = partials + (std::size_t(row) * a.kv_heads + kvh) * gridDim.y * std::size_t(stride) + std::size_t(tile) * stride;
     {
         constexpr unsigned batch = 4U;  // keys of one wave in flight
@@ -238,6 +241,21 @@ __global__ void __launch_bounds__(threads) split_kernel(Args a, const float* q, 
                 for (unsigned e = 0; e < per_lane; ++e)
                     out[2U * Group + h * Dim + wave * per_wave + sub * per_lane + e] = acc[h][e];
     }
+}
+
+template <unsigned Dim, unsigned Group, unsigned Tile, Read R>
+__global__ void __launch_bounds__(threads) split_kernel(Args a, const float* q, Kv kv, float* partials) {
+    __shared__ float prob[Group][Tile];
+    if constexpr (R == Read::kv8) {
+        const std::uint64_t begin = std::uint64_t(blockIdx.y) * Tile, last = std::uint64_t(a.pos0) + blockIdx.x / a.kv_heads;
+        const std::uint64_t end = last + 1U - begin < Tile ? last + 1U : begin + Tile;  // block-uniform
+        const bool bf16 = begin < a.bf16_head || (a.bf16_tail != 0U && begin <= last && end + a.bf16_tail > last + 1U);
+        if (bf16) {
+            split_body<Dim, Group, Tile, Read::bf16>(a, q, kv, partials, prob);
+            return;
+        }
+    }
+    split_body<Dim, Group, Tile, R>(a, q, kv, partials, prob);
 }
 
 // ctx [row][head][Dim] FP32; tiles_stride = the split grid's y.

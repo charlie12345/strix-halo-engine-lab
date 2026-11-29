@@ -44,7 +44,7 @@ struct Shape {
 
 struct PolicyRun {
     double tokens = 0.0, ms = 0.0;
-    std::uint64_t switches = 0, probes1 = 0, passes1 = 0;
+    std::uint64_t switches = 0, exits = 0, probes1 = 0, passes1 = 0;
     std::size_t final_active = 0;
 };
 
@@ -77,6 +77,7 @@ PolicyRun run_policy(std::uint32_t passes, double min_tokens1, Regime regime, st
         r.ms += ms;
     }
     r.switches = sel.switches();
+    r.exits = sel.exits();
     r.probes1 = sel.stats(1).probes;
     r.passes1 = sel.stats(1).passes;
     r.final_active = sel.active();
@@ -122,7 +123,9 @@ void test_regime_change() {
     const auto regime = [](std::uint32_t i) { return i < 200 ? std::pair{kCode0, kCode1} : std::pair{kProse0, kProse1}; };
     const auto r = run_policy(400, 2.5, regime);
     AS_CHECK(r.final_active == 0, "did not return to the bundled arm in prose");
-    AS_CHECK(r.switches >= 2, "switches %llu (expected code -> block, prose -> bundled)", (unsigned long long)r.switches);
+    // prose -> bundled is a switch or a fast exit (the block arm's one-token passes hand back to arm 0)
+    AS_CHECK(r.switches >= 1 && r.switches + r.exits >= 2, "switches %llu exits %llu (expected code -> block, prose -> bundled)",
+             (unsigned long long)r.switches, (unsigned long long)r.exits);
     const auto whole = r.tokens / r.ms * 1000.0;
     const double ideal_ms = 200.0 * kCode1.ms + 200.0 * kProse0.ms;
     const double ideal = (200.0 * kCode1.tokens + 200.0 * kProse0.tokens) / ideal_ms * 1000.0;
@@ -488,6 +491,29 @@ void test_external_window_selection() {
     AS_CHECK(selector.begin_pass(14, 8) == 1 && selector.switches() == 1, "faster verified window wins");
 }
 
+void test_resident_width_prices() {
+    sp::ArmSelector selector;
+    const auto arm = selector.add("draft");
+    const sp::ResidentArmRegime steady{1U, 2U, 3U, 4U, 1U, true, false};
+    const sp::ResidentArmRegime cold{1U, 2U, 3U, 4U, 1U, true, true};
+    const std::array<std::uint32_t, 4> ids{7U, 8U, 9U, 10U};
+    const auto pass = [&](const sp::ResidentArmRegime& regime, const sp::ResidentArmWindow& window, std::size_t count) {
+        AS_CHECK(selector.begin_pass(10U, window.width) == arm, "resident arm is available");
+        selector.end_resident_pass(arm, regime, window, std::span(ids).first(count));
+    };
+    pass(steady, {1U, 0U, 0U, 2.0, {}}, 1U);
+    pass(steady, {2U, 1U, 0U, 5.0, {.verify = 3.0}}, 1U);
+    pass(steady, {4U, 3U, 2U, 4.0, {.verify = 2.0, .commit = 0.2}}, 3U);
+    pass(steady, {8U, 3U, 3U, 12.0, {}}, 4U);
+    pass(cold, {4U, 3U, 3U, 12.0, {}}, 4U);
+    AS_CHECK(selector.best_resident_width(arm, steady, 8U) == 4U, "full-wall rate wins over acceptance alone");
+    AS_CHECK(selector.best_resident_width(arm, steady, 3U) == 1U, "remaining room limits the selected width");
+    AS_CHECK(selector.best_resident_width(arm, cold, 8U) == 1U, "cold prices do not borrow the steady serial rate");
+    const auto* stats = selector.resident_window_stats(arm, steady, 4U);
+    AS_CHECK(stats && stats->tokens == 3U && stats->rejects[2] == 1U && stats->stages.verify == 2.0,
+             "window receipt preserves physical width, rejection depth and stage wall");
+}
+
 void test_batched_arms() {
     sp::ArmSelectorConfig config;
     config.first_probe = 1;
@@ -520,9 +546,111 @@ void test_batched_arms() {
 }
 }  // namespace
 
+// Fast exit (every engine): a non-base arm whose drafts are all rejected (one token per pass) leaves after exit_after
+// passes: a probe ends as lost, an active arm hands back to arm 0; ids never depend on it (scheduling only).
+void test_fast_exit() {
+    sp::ArmSelectorConfig cfg;
+    cfg.clock_ms = [] { return g_clock; };
+    cfg.first_probe = 2;
+    sp::ArmSelector sel(cfg);
+    sel.add("lookup");
+    sel.add("dspark");
+    const std::vector<std::uint32_t> one{7U}, three{7U, 8U, 9U};
+    std::uint32_t probe_passes = 0;
+    for (std::uint32_t i = 0; i < 12; ++i) {
+        const auto arm = sel.begin_pass();
+        if (arm == 1U) ++probe_passes;
+        sel.end_pass(arm, arm == 1U ? std::span<const std::uint32_t>(one) : std::span<const std::uint32_t>(three),
+                     40.0);
+    }
+    AS_CHECK(sel.exits() == 1U && probe_passes == cfg.exit_after && sel.active() == 0U,
+             "probe exit: exits %llu passes %u", static_cast<unsigned long long>(sel.exits()), probe_passes);
+    // an active arm that turns dry hands back to arm 0 after exit_after passes
+    sp::ArmSelectorConfig c2 = cfg;
+    c2.switch_in = 1.0;
+    c2.drop = 0.01;  // no regime probe: the dry active arm leaves by the fast exit once it is losing to the base
+    sp::ArmSelector s2(c2);
+    s2.add("lookup");
+    s2.add("dspark");
+    bool dry = false;
+    std::uint32_t dry_passes = 0;
+    for (std::uint32_t i = 0; i < 200 && s2.exits() == 0U; ++i) {
+        const auto arm = s2.begin_pass();
+        if (arm == 1U && s2.active() == 1U && s2.probing() == sp::ArmSelector::kNone) dry = true;
+        const bool good = arm == 0U || !dry;  // the base emits 3 tokens per 40 ms pass: the dry block arm loses to it
+        if (arm == 1U && dry) ++dry_passes;
+        s2.end_pass(arm, good ? std::span<const std::uint32_t>(three) : std::span<const std::uint32_t>(one),
+                    arm == 1U ? 20.0 : 40.0);
+    }
+    AS_CHECK(s2.exits() == 1U && s2.active() == 0U && dry_passes >= c2.exit_after && dry_passes < 40U,
+             "active exit: exits %llu dry %u", static_cast<unsigned long long>(s2.exits()), dry_passes);
+    sp::ArmSelectorConfig off = cfg;
+    off.exit_after = 0;
+    sp::ArmSelector s3(off);
+    s3.add("lookup");
+    s3.add("dspark");
+    for (std::uint32_t i = 0; i < 12; ++i) {
+        const auto arm = s3.begin_pass();
+        s3.end_pass(arm, arm == 1U ? std::span<const std::uint32_t>(one) : std::span<const std::uint32_t>(three), 40.0);
+    }
+    AS_CHECK(s3.exits() == 0U, "exit_after 0 still exits");
+}
+
+// Retirement (every engine, distinct from the fast exit): retire_after fast exits, an expired arm, or retire() take an arm
+// out for the rest of the request; its callback fires once and it is never probed again.
+void test_retirement() {
+    const std::vector<std::uint32_t> one{7U}, three{7U, 8U, 9U};
+    sp::ArmSelectorConfig cfg;
+    cfg.clock_ms = [] { return g_clock; };
+    cfg.first_probe = 2;
+    cfg.probe_every = 4;
+    cfg.probe_max = 8;
+    sp::ArmSelector sel(cfg);
+    sel.add("lookup");
+    sel.add("dspark");
+    int fired = 0;
+    sel.on_retire(1, [&] { ++fired; });
+    std::uint64_t after = 0;
+    for (std::uint32_t i = 0; i < 400; ++i) {
+        const auto arm = sel.begin_pass();
+        if (sel.retired(1) && arm == 1U) ++after;
+        sel.end_pass(arm, arm == 1U ? std::span<const std::uint32_t>(one) : std::span<const std::uint32_t>(three), 40.0);
+    }
+    AS_CHECK(sel.exits() == cfg.retire_after && sel.retired(1) && fired == 1 && after == 0U && sel.retirements() == 1U,
+             "retire after exits: exits %llu fired %d", static_cast<unsigned long long>(sel.exits()), fired);
+    // expired predicate: retired at the first pass past the frontier, also while active
+    sp::ArmSelector s2(cfg);
+    s2.add("lookup");
+    s2.add("dspark");
+    int f2 = 0;
+    s2.on_retire(1, [&] { ++f2; }, [](std::uint64_t context) { return context >= 50U; });
+    for (std::uint64_t c = 0; c < 100; ++c) {
+        const auto arm = s2.begin_pass(c);
+        AS_CHECK(!(c >= 50U && arm == 1U), "expired arm ran at %llu", static_cast<unsigned long long>(c));
+        s2.end_pass(arm, std::span<const std::uint32_t>(three), arm == 1U ? 20.0 : 40.0);
+    }
+    AS_CHECK(s2.retired(1) && f2 == 1 && s2.active() == 0U, "expired retirement");
+    bool threw = false;
+    try { s2.retire(0); } catch (const std::out_of_range&) { threw = true; }
+    AS_CHECK(threw, "arm 0 retired");
+    // a base arm other than arm 0: the block drafter starts, its dry passes hand back to the lookup base
+    sp::ArmSelectorConfig c3 = cfg;
+    c3.first_probe = 100;
+    sp::ArmSelector s3(c3);
+    s3.add("dspark");
+    s3.add("lookup");
+    s3.set_base(1);
+    for (std::uint32_t i = 0; i < 3; ++i) s3.end_pass(s3.begin_pass(), std::span<const std::uint32_t>(one), 40.0);
+    AS_CHECK(s3.active() == 1U && s3.exits() == 1U, "the starting arm exits to the base arm");
+    threw = false;
+    try { s3.retire(1); } catch (const std::out_of_range&) { threw = true; }
+    AS_CHECK(threw, "base arm retired");
+}
+
 int main() {
     test_config_refused();
     test_external_window_selection();
+    test_resident_width_prices();
     test_prose_gate();
     test_prose_ungated();
     test_upper_gate();
@@ -536,6 +664,8 @@ int main() {
     test_verify_preserves_greedy_prefix_and_stop();
     test_qwen_declared_arms();
     test_batched_arms();
+    test_fast_exit();
+    test_retirement();
     std::printf("strix-spec-arm-selector-tests PASS\n");
     return 0;
 }

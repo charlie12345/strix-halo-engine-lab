@@ -1,11 +1,13 @@
 #pragma once
 
 #include "strix/serve/cohort_decode.hpp"
+#include "strix/serve/cohort_lane_store.hpp"
 #include "strix/serve/session_runtime.hpp"
 
 #include <chrono>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <type_traits>
 #include <utility>
 
@@ -34,7 +36,20 @@ struct CohortSessionHooks {
     // is published: the owner adds what only it knows, e.g. the constraint verdict of a selection it built in
     // prepare (stats.constraint), or engine receipts (stats.engine_extra). Unset: the shared stats are published.
     std::function<void(const GenerationJob&, const CohortResult&, GenerationStats&)> annotate;
+    // Shared KV home (serve/cohort_lane_store.hpp): retained prompt prefixes, progress checkpoints and complete-turn
+    // snapshots in the session layer's store, through the backend's lane state. identity unknown (the default) = off:
+    // the backend's own restore / capture, as before. A backend without lane state refuses a known identity.
+    CohortRetention retention{};
+    // The named session of a job (complete-turn metadata and its byte bound); null = an ordinary request. When set, a
+    // job naming a session (session / session_id) is admitted only if this returns its turn; unset, such jobs keep the
+    // runtime's blanket refusal.
+    std::function<std::shared_ptr<const CohortTurn>(const GenerationJob&)> turn;
+    // Bind the authenticated scheduler route and shared request/Prometheus metrics when selected by the server.
+    bool scheduler_admin = false;
+    bool scheduler_metrics = false;
 };
+
+[[nodiscard]] Json cohort_timeline_json(const CohortTimelineEvent&);
 
 class CohortSession final : private session::Engine {
 public:
@@ -51,6 +66,8 @@ public:
     // Test hook: the decoder clock advances a fixed step (ms) per read instead of the wall clock; 0 = wall clock.
     void set_fake_clock(double ms_per_read) noexcept { cohort_.set_fake_clock(ms_per_read); }
     void configure_api(ApiConfig&) const;
+    // The shared KV home (null = retention off). Owner-thread reads only (stats between turns, named lookups).
+    [[nodiscard]] CohortLaneStore* lane_store() noexcept { return home_.get(); }
 
 private:
     static CohortSessionHooks validate_hooks(std::function<void(const GenerationJob&)> validate) {
@@ -63,17 +80,38 @@ private:
     void prefill(std::span<const std::uint32_t>, session::KvHandle&) override;
     session::StepResult decode(session::KvHandle&, const session::SamplerState&) override;
     void turn(SessionRuntime&);
+    void apply_scheduler();
+    void publish_scheduler();
+    [[nodiscard]] Json scheduler_admin(const HttpRequest&) const;
+    [[nodiscard]] std::string scheduler_metrics() const;
 
     GenerationQueue& queue_;
     CohortBackend& backend_;
     CohortSessionHooks owner_;
     std::uint32_t slots_;
+    QueueSelection queue_selection_;
+    double queue_max_wait_ms_;
+    const std::uint32_t prompt_slice_;
+    const std::uint32_t prompt_slice_decoding_;
+    std::unique_ptr<CohortLaneStore> home_;  // before cohort_: the decoder borrows it (CohortConfig::lane_home)
     CohortDecoder cohort_;
     session::KvStore store_;
     SessionRuntime runtime_;
     std::map<std::uint64_t, session::KvHandle> requests_;
     std::uint64_t next_request_ = 0;
     std::chrono::steady_clock::time_point last_idle_{};
+    struct SchedulerCounters {
+        std::uint64_t steps = 0, decode_passes = 0, step_rows = 0, units = 0, prompt_rows = 0;
+        std::uint64_t mixed_prefill_passes = 0, gap_overshoots = 0;
+        double step_s = 0, prefill_s = 0;
+        [[nodiscard]] SchedulerCounters since(const SchedulerCounters&) const noexcept;
+    };
+    mutable std::mutex scheduler_mutex_;
+    SchedulerCounters scheduler_;
+    mutable SchedulerCounters scheduler_baseline_;
+    mutable std::uint64_t scheduler_epoch_ = 0;
+    mutable double requested_gap_ms_;
+    double applied_gap_ms_;
 };
 
 } // namespace strix::serve

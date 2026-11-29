@@ -4,6 +4,8 @@
 #include "strix/serve/cohort_decode.hpp"
 
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <span>
 #include <vector>
 
@@ -44,6 +46,10 @@ struct ReplicaOptions {
     // engine whose final logits are gathered from both ranks' vocabulary shares or whose drafter is a two-rank
     // forward. false: both are rank 0 queries (rank 1's backend never sees them).
     bool collective_reads = false;
+    // Rank 1, after an idle keepalive (ReplicatedCohort::keepalive, no forward in flight on either rank): the engine's
+    // idle work at that boundary, e.g. a GPU-direct transport retiring its preposted receives. Empty = nothing (the
+    // default; plain flushes never call it).
+    std::function<void()> on_keepalive;
 };
 
 // Rank 0 side. Forwards every query to `local`; mirrors every state change to rank 1.
@@ -105,7 +111,25 @@ public:
     // 0 query.
     void propose_round(std::span<const CohortProposal> lanes) override;
     [[nodiscard]] std::uint64_t restore(std::uint32_t lane, std::span<const std::uint32_t> prompt) override;
+    // Rank 0 scores free lanes. The selected lane and the actual restore still follow the replicated protocol.
+    [[nodiscard]] std::uint64_t resident_prefix_rows(std::uint32_t lane, std::span<const std::uint32_t> prompt,
+                                                    std::span<const std::uint32_t> traits) const noexcept override {
+        return local_.resident_prefix_rows(lane, prompt, traits);
+    }
     void capture(std::uint32_t lane, std::span<const std::uint32_t> committed) override;
+    // Lane state for the shared KV home (CohortLaneStore): each rank keeps its own share of a lane's state. rank 0's
+    // capture_lane captures its lane and returns a state that names a handle; the capture rides on the next message
+    // like capture(), and rank 1 captures the same lane at the same point of the call sequence into its handle table.
+    // restore_lane installs rank 0's share and, when it succeeds, rank 1 installs the share of the same handle before
+    // the next call (a missing handle or a refused install on rank 1 is a ProtocolError: both shares were captured from
+    // the same lane at the same point). A refused rank 0 install sends nothing (both lanes stay as they were). When rank
+    // 0 drops a state (the home evicts it) the handle's drop rides on the next message, so rank 1 holds exactly the
+    // states rank 0's home holds. bytes are rank 0's share (each rank's memory holds its own share).
+    [[nodiscard]] bool lane_state_supported() const override;
+    [[nodiscard]] session::RankState capture_lane(std::uint32_t lane, std::uint64_t rows,
+                                                  LaneStatePurpose purpose) override;
+    [[nodiscard]] bool restore_lane(std::uint32_t lane, const session::RankState& state, std::uint64_t rows) override;
+    [[nodiscard]] bool decode_rows_reusable() const override;
     [[nodiscard]] PrefillGroupCapacity prompt_group_capacity() const override;
     [[nodiscard]] std::uint32_t prompt_route_class(std::uint64_t rows) const override;
     void prefill_group(std::span<const CohortPrompt> members) override;
@@ -136,8 +160,16 @@ private:
     void check_open() const;  // runtime_error after an abort, logic_error after close()
     void send(std::uint32_t op, std::uint32_t arg, std::uint32_t flag, std::span<const std::uint32_t> body);
     void defer(std::uint32_t kind, std::span<const std::uint32_t> head, std::span<const std::uint32_t> body);
+    void defer_drops();  // the handles of dropped lane states, as records
+
+    // Handles of lane states rank 0 dropped since the last message (filled by the states' owners when they go), and
+    // the owner of one captured state (rank 0's share plus its handle).
+    struct LaneDrops;
+    struct LaneShare;
 
     CohortBackend& local_;
+    std::shared_ptr<LaneDrops> lane_drops_;
+    std::uint64_t next_lane_handle_ = 0;
     dist::Transport& link_;
     ReplicaOptions options_;
     std::vector<std::uint32_t> deferred_;  // encoded commit / release records not yet on the wire

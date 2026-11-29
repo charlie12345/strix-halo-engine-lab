@@ -31,6 +31,11 @@ struct ChainArm {
     // Arm-specific tuning and seeds; when supplied they replace the request's common ones.
     std::function<void(BlockConfig&)> tune{};
     std::function<void(BlockDrafter&)> seed{};
+    // Retirement (ArmSelector::on_retire): fires once when the selector retires the arm for the request; expired(context)
+    // true = the arm can never draft again (retired at the next pass).
+    std::function<void()> retired{};
+    std::function<bool(std::uint64_t)> expired{};
+    bool base = false;  // the selector's base arm (ArmSelector::set_base): fast exits return to it, it is never retired
 };
 
 // The block setup of one arm: its chain, its own tuning / seed when supplied, and copy off when the arm declines it.

@@ -1,8 +1,8 @@
-// ERNIE DSpark drafter binding (include/strix/ernie/dspark_forward.hpp) on a synthetic deterministic target: the tap mean,
+// ERNIE DSpark on the shared DSpark binding (include/strix/spec/dspark_block_forward.hpp) on a synthetic deterministic target: the tap mean,
 // the Markov readout order, the accept rule, the committed-context order, and the whole shared speculation loop
 // (ParallelBlockDrafter + BlockDrafter + BlockSpeculator) emitting exactly the plain greedy ids whatever the drafter gets right.
 #include "strix/ernie/draft.hpp"
-#include "strix/ernie/dspark_forward.hpp"
+#include "strix/spec/dspark_block_forward.hpp"
 #include "strix/spec/block_drafter.hpp"
 
 #include <array>
@@ -14,7 +14,8 @@
 #include <vector>
 
 namespace {
-namespace ds = strix::ernie::dspark;
+namespace ds = strix::spec::dspark;
+constexpr unsigned kHidden = 4096U, kStreams = 4U, kTapWidth = 3U * kHidden;  // ERNIE tap shape
 namespace sp = strix::spec;
 
 #define DS_CHECK(c, ...) do { if (!(c)) { std::fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__); \
@@ -28,13 +29,13 @@ std::uint64_t mix(std::uint64_t x) {
 std::uint32_t next_token(std::uint64_t t, std::uint64_t p) { return static_cast<std::uint32_t>(mix(t * 131ULL + p) % 50000U); }
 
 void test_taps() {
-    std::vector<float> streams(std::size_t{ds::kStreams} * ds::kHidden), out(ds::kHidden);
-    for (unsigned s = 0; s < ds::kStreams; ++s)
-        for (unsigned i = 0; i < ds::kHidden; ++i)
-            streams[std::size_t{s} * ds::kHidden + i] = float(s + 1U) * (1.0F + float(i) * 1.0e-3F);
-    ds::tap_mean_bf16(streams, out);
+    std::vector<float> streams(std::size_t{kStreams} * kHidden), out(kHidden);
+    for (unsigned s = 0; s < kStreams; ++s)
+        for (unsigned i = 0; i < kHidden; ++i)
+            streams[std::size_t{s} * kHidden + i] = float(s + 1U) * (1.0F + float(i) * 1.0e-3F);
+    ds::tap_mean_bf16(streams, kStreams, out);
     DS_CHECK(out[0] == 2.5F, "mean of row 0 is %.9g", double(out[0]));
-    for (unsigned i = 0; i < ds::kHidden; ++i) {
+    for (unsigned i = 0; i < kHidden; ++i) {
         const float exact = 2.5F * (1.0F + float(i) * 1.0e-3F);
         DS_CHECK(std::fabs(out[i] - exact) <= std::fabs(exact) * 0.00391F, "tap %u", i);  // 2^-8
         std::uint32_t bits;
@@ -61,11 +62,12 @@ struct FakeDevice {
     unsigned context = 0, wrong_modulus = 3;
     std::uint64_t anchor_pos = 0;
     std::uint64_t blocks = 0;
-    void append_context(std::span<const float> taps, unsigned rows, unsigned first) {
+    std::vector<float> slots = std::vector<float>(std::size_t{127} * kTapWidth, -1.0F);  // device tap slots by position
+    void write_tap(unsigned position) { slots[std::size_t{position} * kTapWidth] = float(position); }
+    void append_context(unsigned first, unsigned rows) {
         DS_CHECK(first == context, "context append at %u, have %u", first, context);
-        DS_CHECK(taps.size() == std::size_t{rows} * ds::kTapWidth, "tap rows");
         for (unsigned r = 0; r < rows; ++r)
-            DS_CHECK(taps[std::size_t{r} * ds::kTapWidth] == float(first + r), "tap of row %u", first + r);
+            DS_CHECK(slots[std::size_t{first + r} * kTapWidth] == float(first + r), "tap slot of row %u", first + r);
         context += rows;
     }
     void run_block(std::span<const std::uint32_t> ids, unsigned anchor) {
@@ -83,21 +85,23 @@ struct FakeDevice {
 
 struct Target final : sp::VerifyTarget {
     ds::BlockForwardBinding<FakeDevice>& binding;
+    FakeDevice& device;
     std::uint64_t position;
     std::vector<std::uint32_t> last;
     std::uint64_t rows_run = 0;
-    Target(ds::BlockForwardBinding<FakeDevice>& b, std::uint64_t pos) : binding(b), position(pos) {}
+    Target(ds::BlockForwardBinding<FakeDevice>& b, FakeDevice& d, std::uint64_t pos) : binding(b), device(d), position(pos) {}
     void verify(std::span<const std::uint32_t> tokens, std::vector<std::uint32_t>& greedy) override {
         DS_CHECK(tokens.size() <= 8U, "verify rows");
         greedy.clear();
-        for (std::size_t i = 0; i < tokens.size(); ++i) greedy.push_back(next_token(tokens[i], position + i));
+        for (std::size_t i = 0; i < tokens.size(); ++i) {
+            greedy.push_back(next_token(tokens[i], position + i));
+            if (position + i < 127U) device.write_tap(static_cast<unsigned>(position + i));  // taps written provisionally
+        }
         last.assign(tokens.begin(), tokens.end());
         rows_run += tokens.size();
     }
     void commit(std::uint32_t k) override {
-        std::vector<float> taps(std::size_t{k} * ds::kTapWidth);
-        for (std::uint32_t r = 0; r < k; ++r) taps[std::size_t{r} * ds::kTapWidth] = float(position + r);
-        binding.committed(taps, k, static_cast<unsigned>(position));
+        if (position + k <= 127U) binding.committed(k, static_cast<unsigned>(position));
         position += k;
     }
 };
@@ -111,9 +115,8 @@ std::vector<std::uint32_t> run_spec(unsigned wrong_modulus, std::uint64_t& rows_
     const auto policy = strix::ernie::dspark_block_policy;
     ds::BlockForwardBinding<FakeDevice> binding(device, policy, 127U);
     // prefill: the prompt rows verified and committed as one pass, the last row's pick is the first anchor
-    std::vector<float> taps(prompt.size() * ds::kTapWidth);
-    for (std::size_t r = 0; r < prompt.size(); ++r) taps[r * ds::kTapWidth] = float(r);
-    binding.committed(taps, static_cast<unsigned>(prompt.size()), 0U);
+    for (unsigned r = 0; r < prompt.size(); ++r) device.write_tap(r);
+    binding.committed(static_cast<unsigned>(prompt.size()), 0U);
     std::vector<std::uint32_t> out{next_token(prompt.back(), prompt.size() - 1U)};
     sp::ParallelBlockDrafter pbd(policy, binding);
     sp::BlockConfig base;
@@ -122,7 +125,7 @@ std::vector<std::uint32_t> run_spec(unsigned wrong_modulus, std::uint64_t& rows_
     for (std::uint32_t w = 1; w <= 8; ++w) base.arbiter.windows.push_back(w);
     sp::BlockDrafter drafter(sp::parallel_block_config(policy, 25.0, base), &pbd);
     for (std::uint32_t r = 1; r <= 8; ++r) drafter.seed_verify_ms(r, 50.0 + 10.0 * double(r));
-    Target target(binding, prompt.size());
+    Target target(binding, device, prompt.size());
     drafter.commit(prompt);
     drafter.commit(std::span<const std::uint32_t>(out.data(), 1));
     pbd.start(out[0], prompt.size());

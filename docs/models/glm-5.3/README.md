@@ -23,7 +23,11 @@ The FAST band requires the measured Radeon 8060S pair and host-stream layout, on
 a matching EXL3 route and admitted prefill capacity. Cached, interleaved or out-of-band
 requests use the fallback. `STRIX_GLM_PF_WMMA=0` disables the bundle and `--mtp 0` disables
 MTP. Sampled MTP is explicit. The CUDA preset projects TURBO onto FAST. Its pending pair
-arithmetic does not become a CUDA default.
+arithmetic does not become a CUDA default. The RTX producer defaults to
+`--hc-projection packed` in every tier. Prefill, decode and verification use the
+same packed identity. Use `--hc-projection serial` to select the earlier serial
+identity. Enable the shared HIP pair cohort on both ranks with
+`STRIX_GLM_SERVE_COHORT=1` for admitted text requests.
 
 Eligible greedy pair CLI and server requests can use context lookup with bundled
 MTP. The RTX decode service also offers MTP self-speculation and lookup under the

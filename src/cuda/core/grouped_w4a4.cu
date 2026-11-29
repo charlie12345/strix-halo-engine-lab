@@ -26,16 +26,41 @@ cudaError_t quantize_rows(const contract::QuantizeArgs<T>& args, cudaStream_t st
     return cudaGetLastError();
 }
 
-// smem_bytes(Terms) of dynamic shared memory (80 KiB one term, 90 KiB two): above the 48 KiB default, so the kernel's limit is
-// raised (per device, idempotent).
+template <unsigned Terms, unsigned Outputs, unsigned Rows, unsigned Stages>
+cudaError_t launch_projection(const contract::Args& args, cudaStream_t stream) {
+    using Layout = sm120::TileLayout<Outputs, Rows>;
+    constexpr unsigned smem = sm120::tile_smem_bytes(Outputs, Rows, Stages, Terms);
+    if constexpr (smem > sm120::kMaxSharedBytes) {
+        return cudaErrorNotSupported;
+    } else {
+        const unsigned slices = ::strix::moe_core::grouped_microscaled::tile_row_slices(
+            args.tiles.max_tile_rows, contract::kMaxTileRows, Rows);
+        const dim3 grid(args.tiles.outputs / Outputs, slices, args.tiles.count);
+        const auto attr = cudaFuncSetAttribute(sm120::projection<Terms, Outputs, Rows, Stages>,
+                                               cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
+        if (attr != cudaSuccess) return attr;
+        sm120::projection<Terms, Outputs, Rows, Stages><<<grid, Layout::threads, smem, stream>>>(args);
+        return cudaGetLastError();
+    }
+}
+
+template <unsigned Terms, unsigned Outputs, unsigned Rows>
+cudaError_t launch_stages(const contract::Args& args, cudaStream_t stream) {
+    switch (args.tile.stages) {
+        case 2U: return launch_projection<Terms, Outputs, Rows, 2U>(args, stream);
+        case 3U: return launch_projection<Terms, Outputs, Rows, 3U>(args, stream);
+        case 4U: return launch_projection<Terms, Outputs, Rows, 4U>(args, stream);
+        default: return launch_projection<Terms, Outputs, Rows, sm120::stage_count(Terms)>(args, stream);
+    }
+}
+
 template <unsigned Terms>
-cudaError_t launch_projection(const contract::Args& args, dim3 grid, cudaStream_t stream) {
-    constexpr unsigned smem = sm120::smem_bytes(Terms);
-    const cudaError_t attr =
-        cudaFuncSetAttribute(sm120::projection<Terms>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
-    if (attr != cudaSuccess) return attr;
-    sm120::projection<Terms><<<grid, sm120::kThreads, smem, stream>>>(args);
-    return cudaGetLastError();
+cudaError_t launch_tile(const contract::Args& args, cudaStream_t stream) {
+    if (args.tile.outputs == 64U)
+        return args.tile.rows == 64U ? launch_stages<Terms, 64U, 64U>(args, stream)
+                                     : launch_stages<Terms, 64U, 128U>(args, stream);
+    return args.tile.rows == 64U ? launch_stages<Terms, 128U, 64U>(args, stream)
+                                 : launch_stages<Terms, 128U, 128U>(args, stream);
 }
 }  // namespace
 
@@ -49,10 +74,14 @@ cudaError_t quantize(const contract::QuantizeArgs<std::uint16_t>& args, cudaStre
 cudaError_t launch(const contract::Args& args, cudaStream_t stream) {
     if (!contract::fits(args)) return cudaErrorInvalidValue;
     if (const auto e = arch::native_nvfp4_status(); e != cudaSuccess) return e;
-    const unsigned bound = args.tiles.max_tile_rows == 0U ? contract::kMaxTileRows : args.tiles.max_tile_rows;
-    const dim3 grid(args.tiles.outputs / contract::kTileOutputs, (bound + contract::kTileRows - 1U) / contract::kTileRows,
-                    args.tiles.count);
-    return args.terms == 2U ? launch_projection<2U>(args, grid, stream) : launch_projection<1U>(args, grid, stream);
+    const auto submit = [&](const contract::Args& work) {
+        return work.terms == 2U ? launch_tile<2U>(work, stream) : launch_tile<1U>(work, stream);
+    };
+    const auto status = submit(args);
+    if (status != cudaErrorNotSupported || args.tile == contract::Tile{}) return status;
+    auto incumbent = args;
+    incumbent.tile = {};
+    return contract::fits(incumbent) ? submit(incumbent) : status;
 }
 
 }  // namespace strix::cuda::core::grouped_w4a4

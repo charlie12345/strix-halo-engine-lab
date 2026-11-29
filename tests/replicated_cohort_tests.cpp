@@ -6,6 +6,9 @@
 #include "strix/pair/lockstep.hpp"
 #include "strix/dist/exchange_transport.hpp"
 #include "strix/serve/replicated_cohort.hpp"
+#ifdef STRIX_TEST_LANE_HOME
+#include "strix/serve/cohort_lane_store.hpp"
+#endif
 
 #ifdef STRIX_TEST_REPLICA_TRANSPORTS
 #include "strix/dist/communicator.hpp"
@@ -214,6 +217,13 @@ public:
         ++releases;
     }
     bool prefill_emits_first() const override { return whole; }
+    std::uint64_t resident_prefix_rows(std::uint32_t lane, std::span<const std::uint32_t> prompt,
+                                       std::span<const std::uint32_t>) const noexcept override {
+        if (!positional || !restores || prompt.empty()) return 0;
+        const auto& kept = resident[lane];
+        const auto match = std::ranges::mismatch(kept, prompt.first(prompt.size() - 1U));
+        return static_cast<std::uint64_t>(match.in1 - kept.begin());
+    }
     std::uint64_t restore(std::uint32_t lane, std::span<const std::uint32_t> prompt) override {
         check(std::ranges::find(prompt, kSentinel) == prompt.end(), "restore read a word past the prompt");
         std::size_t best = 0;
@@ -223,13 +233,15 @@ public:
             while (n < kept.size() && n + (whole ? 0U : 1U) < prompt.size() && kept[n] == prompt[n]) ++n;
             best = std::max(best, n);
         }
+        if (positional) best = static_cast<std::size_t>(resident_prefix_rows(lane, prompt, {}));
         if (best == 0) return 0;  // nothing restored: no state change (the lane starts with prefill(first = true))
         ctx_.at(lane).assign(prompt.begin(), prompt.begin() + static_cast<std::ptrdiff_t>(best));
         log.push_back("S" + std::to_string(lane) + ":" + std::to_string(best));
         return best;
     }
     void capture(std::uint32_t lane, std::span<const std::uint32_t> committed) override {
-        retained.emplace_back(committed.begin(), committed.end());
+        if (positional) resident[lane].assign(committed.begin(), committed.end());
+        else retained.emplace_back(committed.begin(), committed.end());
         log.push_back("K" + std::to_string(lane) + ":" + join(committed));
     }
     void prefill_group(std::span<const CohortPrompt> members) override {
@@ -264,6 +276,8 @@ public:
     std::uint64_t call_chunk = 0;
     PromptPieceRule rule{};
     std::vector<std::vector<std::uint32_t>> retained;
+    bool positional = false;
+    std::vector<std::vector<std::uint32_t>> resident;
     std::function<void()> on_verify;
     bool restores = true;  // false: this rank's store cannot restore (a diverging replica)
     bool whole = false;    // prefill_emits_first: restore may return the whole prompt
@@ -283,6 +297,37 @@ public:
     }
     ForwardPromptRows forward_limits{};  // prompt rows inside the decode forward (none by default)
     std::uint64_t mixed = 0;
+
+    // Lane state (shared KV home): a copy of the lane's first `rows` committed ids; live / peak count this rank's shares.
+    bool lane_state = false, refuse_lane_restore = false;
+    std::shared_ptr<std::uint64_t> live = std::make_shared<std::uint64_t>(0);
+    std::uint64_t peak_live = 0;
+    bool lane_state_supported() const override { return lane_state; }
+    bool decode_rows_reusable() const override { return lane_state; }
+    strix::session::RankState capture_lane(std::uint32_t lane, std::uint64_t rows, LaneStatePurpose purpose) override {
+        const auto& c = ctx_.at(lane);
+        check(rows <= c.size(), "lane capture within the committed rows");
+        auto counter = live;
+        ++*counter;
+        peak_live = std::max(peak_live, *counter);
+        std::shared_ptr<const std::vector<std::uint32_t>> copy(
+            new std::vector<std::uint32_t>(c.begin(), c.begin() + static_cast<std::ptrdiff_t>(std::min<std::uint64_t>(rows, c.size()))),
+            [counter](const std::vector<std::uint32_t>* p) {
+                --*counter;
+                delete p;
+            });
+        log.push_back("Ls" + std::to_string(lane) + ":" + std::to_string(rows) + ":" +
+                      std::to_string(static_cast<std::uint32_t>(purpose)));
+        return {copy, rows * 4U};
+    }
+    bool restore_lane(std::uint32_t lane, const strix::session::RankState& state, std::uint64_t rows) override {
+        if (refuse_lane_restore) return false;  // no state change, nothing logged
+        const auto* rows_of = static_cast<const std::vector<std::uint32_t>*>(state.owner.get());
+        check(rows_of != nullptr && rows_of->size() >= rows, "lane restore of a captured state");
+        ctx_.at(lane).assign(rows_of->begin(), rows_of->begin() + static_cast<std::ptrdiff_t>(rows));
+        log.push_back("Lr" + std::to_string(lane) + ":" + std::to_string(rows));
+        return true;
+    }
 
     std::vector<std::string> log;
     std::uint64_t forwards = 0, prefills = 0, commits = 0, releases = 0, binds = 0, controls = 0;
@@ -386,6 +431,165 @@ void run_identity(bool local_ops, const char* name) {
     check(rounds == expect, n + ": control messages per call (" + std::to_string(rounds) + " vs " +
                                 std::to_string(expect) + ")");
 }
+
+#ifdef STRIX_TEST_LANE_HOME
+void run_resident_conversation(bool local_ops) {
+    constexpr std::uint32_t vocab = 23;
+    Pair link;
+    FakeBackend be0(2, 8, vocab), be1(2, 8, vocab);
+    for (auto* rank : {&be0, &be1}) {
+        rank->positional = true;
+        rank->resident.resize(2);
+    }
+    ReplicaOptions options;
+    options.local_ops = local_ops;
+    Follower follower;
+    follower.start(be1, link.t1, options);
+    {
+        ReplicatedCohort rep(be0, link.t0, options);
+        CohortRetention retention;
+        retention.identity = {"fixture", "exact", "paired-resident-v1", 1};
+        retention.resident = CohortRetention::Resident::conversation;
+        {
+            CohortLaneStore store(rep, retention);
+            CohortConfig config;
+            config.context_draft = false;
+            config.lane_home = &store;
+            CohortDecoder decoder(rep, config);
+            const CohortRequest first{1, {1, 2, 3, 4}, 5, {}};
+            const CohortRequest second{2, {5, 6, 7, 8}, 5, {}};
+            decoder.submit(first);
+            decoder.submit(second);
+            decoder.run();
+            const auto seeded = decoder.take_finished();
+            check(seeded.size() == 2U && seeded[0].ids == solo(first, vocab) && seeded[1].ids == solo(second, vocab),
+                  "paired resident: seeded both lanes");
+
+            auto prompt = second.prompt;
+            const auto previous = solo(second, vocab);
+            prompt.insert(prompt.end(), previous.begin(), previous.end());
+            prompt.push_back(9);
+            CohortRequest follow{3, prompt, 3, {}};
+            follow.retain = false;
+            decoder.submit(follow);
+            decoder.run();
+            const auto warm = decoder.take_finished().at(0);
+            check(warm.lane == 1U && warm.restored == 8U && warm.restored_reply == 4U && warm.ids == solo(follow, vocab),
+                  "paired resident: lane 1 restored committed reply rows and left the pending anchor");
+            check(store.stats().resident_reply_hits == 1U && store.stats().resident_reply_rows == 4U,
+                  "paired resident: reply-hit accounting");
+
+            follow.id = 4U;
+            decoder.submit(follow);
+            decoder.run();
+            const auto cold = decoder.take_finished().at(0);
+            check(cold.lane == 0U && cold.restored == 0U && cold.ids == warm.ids,
+                  "paired resident: no-store reads but leaves no reusable record");
+
+            auto prompt_only = second;
+            prompt_only.id = 5U;
+            prompt_only.retain_resident_reply = false;
+            decoder.submit(prompt_only);
+            decoder.run();
+            (void)decoder.take_finished();
+            follow.id = 6U;
+            decoder.submit(follow);
+            decoder.run();
+            const auto partial = decoder.take_finished().at(0);
+            check(partial.restored == second.prompt.size() && partial.restored_reply == 0U && partial.ids == warm.ids,
+                  "paired resident: reply opt-out keeps only the prompt");
+        }
+        rep.close();
+    }
+    follower.thread.join();
+    check(follower.error.empty() && be0.log == be1.log, "paired resident: follower ran the same lane operations");
+}
+
+// The shared KV home over a pair: rank 0's CohortLaneStore keeps lane states through ReplicatedCohort; rank 1 captures
+// and installs its own share of the same handle at the same point, and drops it when rank 0's home evicts it. A
+// restored follow-up emits the solo ids and prefills only the new rows on both ranks; a refused rank 0 install sends
+// nothing (the request runs cold on both ranks).
+void run_lane_home(bool local_ops) {
+    const std::string name = std::string("lane home (") + (local_ops ? "local" : "sent") + ")";
+    const std::uint32_t vocab = 23, lanes = 2, rows = 8;
+    Pair link;
+    FakeBackend be0(lanes, rows, vocab), be1(lanes, rows, vocab);
+    be0.lane_state = be1.lane_state = true;
+    ReplicaOptions options;
+    options.local_ops = local_ops;
+    Follower follower;
+    follower.start(be1, link.t1, options);
+    const auto make = [](std::uint64_t id, std::vector<std::uint32_t> prompt, std::uint32_t max_tokens) {
+        CohortRequest r;
+        r.id = id;
+        r.prompt = std::move(prompt);
+        r.max_tokens = max_tokens;
+        return r;
+    };
+    std::vector<std::uint32_t> p;
+    for (std::uint32_t k = 0; k < 20; ++k) p.push_back((k * 7U + 3U) % vocab);
+    CohortResult a, b, c;
+    std::vector<CohortResult> later;
+    std::uint64_t peak0 = 0;
+    std::vector<CohortRequest> others;
+    {
+        ReplicatedCohort rep(be0, link.t0, options);
+        CohortRetention ret;
+        ret.identity = {"fake-model", "exact", "fake-lane-rows-v1", 1};
+        ret.policy.max_entries = 2;  // evictions: rank 1 must drop the same shares
+        ret.policy.max_bytes = 1U << 20;
+        CohortLaneStore home(rep, ret);
+        CohortConfig cfg;
+        cfg.context_draft = false;
+        cfg.prompt_slice = 8;
+        cfg.lane_home = &home;
+        CohortDecoder dec(rep, cfg);
+        const auto run_one = [&dec](CohortRequest r) {
+            const auto id = r.id;
+            dec.submit(std::move(r));
+            dec.run();
+            for (auto& res : dec.take_finished())
+                if (res.id == id) return res;
+            throw std::runtime_error("request did not finish");
+        };
+        a = run_one(make(1, p, 6));
+        auto next = p;
+        next.insert(next.end(), a.ids.begin(), a.ids.end());
+        for (std::uint32_t k = 0; k < 5; ++k) next.push_back((k * 3U + 2U) % vocab);
+        b = run_one(make(2, next, 7));
+        be0.refuse_lane_restore = true;  // rank 0 declines: nothing reaches rank 1, both run cold
+        c = run_one(make(3, next, 7));
+        be0.refuse_lane_restore = false;
+        for (std::uint32_t i = 0; i < 6; ++i) {
+            std::vector<std::uint32_t> q;
+            for (std::uint32_t k = 0; k < 12U + i; ++k) q.push_back((k * 5U + i * 11U + 1U) % vocab);
+            others.push_back(make(10U + i, q, 5));
+            later.push_back(run_one(others.back()));
+        }
+        peak0 = be0.peak_live;
+        rep.close();
+    }
+    follower.thread.join();
+    check(follower.error.empty(), name + ": rank 1 finished cleanly (" + follower.error + ")");
+    check(a.error.empty() && a.ids == solo(make(1, p, 6), vocab) && a.restored == 0, name + ": first request == solo, cold");
+    auto next = p;
+    next.insert(next.end(), a.ids.begin(), a.ids.end());
+    for (std::uint32_t k = 0; k < 5; ++k) next.push_back((k * 3U + 2U) % vocab);
+    check(b.error.empty() && b.ids == solo(make(2, next, 7), vocab), name + ": restored follow-up == solo");
+    check(b.restored == p.size() + a.ids.size() - 1U, name + ": prompt + reply restored (" + std::to_string(b.restored) + ")");
+    check(c.error.empty() && c.restored == 0 && c.ids == b.ids, name + ": refused install runs cold, same ids");
+    for (std::size_t i = 0; i < later.size(); ++i)
+        check(later[i].error.empty() && later[i].ids == solo(others[i], vocab), name + ": later request == solo");
+    check(be0.log == be1.log, name + ": rank 1 made exactly rank 0's calls (captures and installs included)");
+    check(be0.state() == be1.state(), name + ": per-lane state equal on both ranks");
+    check(std::ranges::count_if(be1.log, [](const std::string& s) { return s.rfind("Lr", 0) == 0; }) == 1,
+          name + ": one install on rank 1 (the refused one sent nothing)");
+    // without the drop records rank 1 would hold every share it ever captured (one per request at least)
+    check(be1.peak_live <= peak0 + 2U && be1.peak_live < 2U + later.size(),
+          name + ": rank 1 drops the shares rank 0 evicts (peak " + std::to_string(be1.peak_live) + " vs " +
+              std::to_string(peak0) + ")");
+}
+#endif  // STRIX_TEST_LANE_HOME
 
 // Prompt rows inside the decode forward replicate as ONE call per forward: rank 1 appends the same pieces and runs
 // the same verify rows; ids == solo, and the prompts that arrive while lanes decode take no prefill call.
@@ -1085,6 +1289,12 @@ int main() {
     run_forward_prompts(false);
     run_hooks(true, true);
     run_hooks(false, true);
+#ifdef STRIX_TEST_LANE_HOME
+    run_lane_home(true);
+    run_lane_home(false);
+    run_resident_conversation(true);
+    run_resident_conversation(false);
+#endif
     run_tamper();
     Pair wire;
     run_score_reads(wire.t0, wire.t1);

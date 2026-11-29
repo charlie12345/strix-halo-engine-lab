@@ -37,7 +37,9 @@ compile execution with the kernels supplied by its binding.
 
 The preset resolver selects the tier, lever column and KV policy for CLI and serving.
 The engine's registry and runtime facts determine which levers apply. Shared speculation
-admits draft arms and verifies their candidates against the resolved target. Shared
+binds the declared drafter by default on every generation path and verifies its
+candidates against the resolved target. Routes use target-only steps when assets,
+context, the selected policy or lane budgets decline drafting. Shared
 session and serving code own lane lifetimes, KV and request scheduling. The pair planner
 uses ownership and extent declarations for prompt-state hand-off and device profiles
 for eligible placement cuts. The optional `multi_device` policy describes available

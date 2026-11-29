@@ -33,6 +33,22 @@ inline constexpr unsigned kTileOutputs = 128U;
 inline constexpr unsigned kInputBlock = 128U;   // inputs per pipeline stage (two 64-input MMA blocks)
 inline constexpr unsigned kGroup = 16U;
 
+// Scheduling only. Stage zero selects the incumbent depth for the number
+// of activation terms. K panels and the reduction order are fixed.
+struct Tile {
+    unsigned rows = kTileRows;
+    unsigned outputs = kTileOutputs;
+    unsigned stages = 0U;
+
+    constexpr bool operator==(const Tile&) const = default;
+};
+
+constexpr bool valid_tile(Tile tile) {
+    return (tile.rows == 64U || tile.rows == kTileRows) &&
+           (tile.outputs == 64U || tile.outputs == kTileOutputs) &&
+           (tile.stages == 0U || (tile.stages >= 2U && tile.stages <= 4U));
+}
+
 // Activation operand class of a grouped projection pair (backend-neutral trait; bf16 = grouped_microscaled, the default).
 //   nvfp4          both projections on the NVFP4 image, group scale rule nearest@1 (identity grouped-nvfp4-w4a4-f32-v1).
 //   nvfp4_mse      both projections on the NVFP4 image, scale rule mse@1 (moe_core/nvfp4_act_rule.hpp); same GEMM identity.
@@ -70,6 +86,45 @@ constexpr const char* identity(Activations a) {
          : a == Activations::nvfp4_mse ? "nvfp4-mse@1" : a == Activations::nvfp4_mse_gate_up ? "nvfp4-mse-gate-up@1"
          : a == Activations::nvfp4_mse_r2_gate_up ? "nvfp4-mse-r2-gate-up@1" : a == Activations::nvfp4_mse_r2 ? "nvfp4-mse-r2@1"
          : a == Activations::nvfp4_r2 ? "nvfp4-r2@1" : "iu4a4-rot@1";
+}
+
+enum class Leg : std::uint8_t { gate_up, down };
+
+// The caller supplies records for one device and one kernel-image catalogue.
+// Rates include operand preparation and the selected projection epilogue.
+struct TileRegime {
+    grouped_microscaled::RowHistogram rows{};
+    unsigned n{}, k{};
+    std::size_t workspace_bytes{};
+    Activations activations = Activations::bf16;
+    Leg leg = Leg::gate_up;
+
+    constexpr bool operator==(const TileRegime&) const = default;
+};
+
+struct TileReceipt {
+    TileRegime regime{};
+    Tile tile{};
+    std::uint64_t time_ns{};
+};
+
+constexpr Tile resolve_tile(const TileRegime& regime, std::uint64_t incumbent_ns,
+                            std::span<const TileReceipt> receipts, std::span<const Tile> images) {
+    const bool uses_w4a4 = regime.leg == Leg::gate_up ? w4a4_gate_up(regime.activations)
+                                                     : w4a4_down(regime.activations);
+    Tile best{};
+    if (!uses_w4a4 || !regime.rows.live_rows || !incumbent_ns ||
+        !regime.n || !regime.k || regime.k % kInputBlock != 0U) return best;
+    for (const auto& receipt : receipts) {
+        bool bound = false;
+        for (const auto& image : images) bound |= receipt.tile == image;
+        if (receipt.regime == regime && valid_tile(receipt.tile) && regime.n % receipt.tile.outputs == 0U &&
+            bound && receipt.time_ns && receipt.time_ns < incumbent_ns) {
+            best = receipt.tile;
+            incumbent_ns = receipt.time_ns;
+        }
+    }
+    return best;
 }
 
 // NVFP4 image of assignment rows (device addresses). Row a holds assignment a of the plan.
@@ -121,6 +176,7 @@ struct Args {
     Image input;
     const std::uint32_t* row_index{};  // optional
     unsigned terms{1U};
+    Tile tile{};
 };
 
 // Quantiser launch: dst row a = quantise(source row (index ? index[a] : a)), rows x width.
@@ -153,7 +209,7 @@ inline bool fits_quantize(const Image& image, unsigned width, unsigned terms) {
 }
 
 inline bool fits(const Args& args) {
-    return grouped_microscaled::fits_args(args.tiles, kInputBlock, kTileOutputs) && args.row_base &&
+    return valid_tile(args.tile) && grouped_microscaled::fits_args(args.tiles, kInputBlock, args.tile.outputs) && args.row_base &&
            args.tiles.max_tile_rows <= kMaxTileRows &&
            valid_terms(args.terms) && args.tiles.inputs <= ~0U / args.terms &&
            fits_image(args.input, args.tiles.inputs * args.terms);

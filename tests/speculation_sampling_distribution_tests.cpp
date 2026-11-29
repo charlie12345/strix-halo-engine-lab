@@ -2,6 +2,7 @@
 #include "strix/speculation.hpp"
 #include "strix/speculation_sampling.hpp"
 #include "strix/token_sampling.hpp"
+#include "strix/token_sampling_device.hpp"
 
 #include <algorithm>
 #include <array>
@@ -39,6 +40,45 @@ std::uint32_t sample_categorical(
     }
     return static_cast<std::uint32_t>(
         probabilities.size() - 1U);
+}
+
+void check_resident_sparse_distribution() {
+    using namespace strix;
+    constexpr std::array<std::uint32_t, 3> ids{0U, 2U, 3U};
+    constexpr std::array<double, 3> probabilities{0.8, 0.0, 0.2};
+    constexpr std::array<std::uint32_t, 4> all_ids{0U, 1U, 2U, 3U};
+    constexpr std::array<double, 4> target{0.1, 0.3, 0.0, 0.6};
+    constexpr std::uint64_t position = 8231U;
+    constexpr std::uint64_t samples = 60000U;
+    const auto p = make_token_distribution_from_probabilities(all_ids, target);
+    const auto q = make_token_distribution_from_probabilities(ids, probabilities);
+    std::array<std::uint64_t, 4> observed{};
+    std::uint64_t accepted = 0;
+    for (std::uint64_t request = 1U; request <= samples; ++request) {
+        const SpeculationRngIdentity identity{17U, request, 13U};
+        const auto key = speculation_rng_detail::identity_key(identity);
+        const auto draft = q.sample(speculation_uniform01(identity, position, SpeculationRandomDrawClass::draft_proposal));
+        const ResidentTokenDraft resident{position, draft, {ids.data(), probabilities.data(), 3U}};
+        expect(valid_resident_token_draft(resident, position, 4U), "resident sparse q admits a valid zero-mass entry");
+        const TokenDraft host{position, draft, q, {}};
+        const auto draws = resident_token_uniforms(key, position, true);
+        const auto decision = decide_token(p, &host, draws.plain, draws.accept, draws.residual);
+        ++observed[decision.token];
+        accepted += static_cast<std::uint64_t>(decision.accepted);
+    }
+    // At 60,000 draws, 0.013 is more than 6 standard errors for this
+    // reference. The zero-mass token must never be emitted.
+    for (std::size_t i = 0; i < target.size(); ++i) {
+        const double frequency = static_cast<double>(observed[i]) / static_cast<double>(samples);
+        expect(target[i] == 0.0 ? observed[i] == 0U : std::abs(frequency - target[i]) < 0.013,
+               "sparse resident rejection preserves target mass, including tokens outside q");
+    }
+    expect(std::abs(static_cast<double>(accepted) / static_cast<double>(samples) - 0.3) < 0.013,
+           "sparse rejection acceptance matches the overlap of p and q");
+    constexpr std::array<double, 3> incomplete{0.6, 0.0, 0.2};
+    expect(!valid_resident_token_draft({position, 0U, {ids.data(), incomplete.data(), 3U}}, position, 4U) &&
+           !valid_resident_token_draft({position, 2U, {ids.data(), probabilities.data(), 3U}}, position, 4U),
+           "resident sparse q rejects incomplete mass and an impossible draw");
 }
 
 struct Interval {
@@ -412,6 +452,7 @@ int main() {
             << "speculation sampling distribution tests passed\n";
     }
     check_chain_joint();
+    check_resident_sparse_distribution();
     print_coupling_table();
     return failures == 0 ? 0 : 1;
 }

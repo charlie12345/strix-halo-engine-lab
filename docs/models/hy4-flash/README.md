@@ -111,7 +111,9 @@ A layer split uses the shared pipeline's copy proposer, since each rank owns onl
 
 The FAST one-node prompt schedule can use 2,048 or 4,096 rows according to the regime.
 Each distinct routed expert is read once per eligible multirow verification window in
-all tiers. `STRIX_HY4_ROWS_EXPERT_UNION=0` restores per-row dispatch. The HIP prefill
+all tiers. `STRIX_HY4_ROWS_EXPERT_UNION=0` restores per-row dispatch. Verify
+windows batch Engram and indexer token-key launches per layer with per-row bit
+identity. Set `STRIX_HY4_VERIFY_WINDOW=0` to restore the per-row launches. The HIP prefill
 A8 producer and the Q8 and prefill store epilogues are on where admitted. The proposed
 IU4 attention pack remains pending. Two whole-model workers can use the
 [replica router](../../engine/serving/serving.md#replica-routing).

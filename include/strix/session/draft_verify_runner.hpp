@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/exec/draft_runner.hpp"
+#include "strix/session/linear_verify_step.hpp"
 #include "strix/session/ring_plan.hpp"
 
 #include <array>
@@ -13,9 +14,148 @@
 
 namespace strix::session {
 
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#define STRIX_DRAFT_VERIFY_HD __host__ __device__
+#else
+#define STRIX_DRAFT_VERIFY_HD
+#endif
+
+struct ResidentVerifyPick {
+    std::uint32_t token = exec::kStepNoParent;
+    bool accepted = false;    // Acceptance of the draft conditioning the next row.
+    bool stop = false;
+};
+
+// Each decided row retains its input. The last output remains pending at the
+// new frontier. The caller owns the checkpoint until it publishes that prefix.
+[[nodiscard]] STRIX_DRAFT_VERIFY_HD constexpr exec::ResidentDraftVerifyOutput decide_resident_verify(
+    const exec::ResidentDraftVerifyInput& input, const ResidentVerifyMetadata& metadata,
+    const ResidentVerifyPick* picks) noexcept {
+    exec::ResidentDraftVerifyOutput out{};
+    out.lease = input.lease;
+    out.frontier = input.frontier;
+    if (!picks || !exec::same_resident_pass(input.lease, metadata.lease) ||
+        metadata.step.row[0].position != input.frontier || metadata.step.row[0].token != input.anchor)
+        return out;
+    const auto width = metadata.step.h.rows;
+    const auto mask = metadata.step.h.valid_mask;
+    if (width == 0U || width > exec::kResidentDraftVerifyRows || mask == 0U ||
+        (mask & (mask + 1U)) != 0U || mask >= (std::uint32_t{1} << width))
+        return out;
+    std::uint32_t valid = 0U;
+    while (exec::step_row_valid(metadata.step, valid)) ++valid;
+    if (valid == 0U || valid > exec::resident_draft_verify_room(input) ||
+        mask != (std::uint32_t{1} << valid) - 1U)
+        return out;
+    out.proposed = valid - 1U;
+    for (std::uint32_t i = 0; i < valid; ++i) {
+        const auto pick = picks[i];
+        const bool has_draft = i < out.proposed;
+        if (pick.token == exec::kStepNoParent ||
+            (pick.accepted && (!has_draft || pick.token != metadata.step.row[i + 1U].token))) {
+            return {.lease = input.lease, .frontier = input.frontier};
+        }
+        out.ids[out.keep++] = pick.token;
+        out.accepted += static_cast<std::uint32_t>(pick.accepted);
+        if (pick.stop || exec::resident_draft_verify_stops(input, pick.token)) {
+            out.status = exec::ResidentDraftVerifyStatus::stopped;
+            out.stop = true;
+            return out;
+        }
+        if (!pick.accepted) break;
+    }
+    out.status = exec::ResidentDraftVerifyStatus::decided;
+    return out;
+}
+
+// Apply only after the state owner has committed `keep` on its checkpoint.
+// A host stop rule may confirm a shorter prefix, including zero on cancellation.
+[[nodiscard]] STRIX_DRAFT_VERIFY_HD constexpr bool resident_verify_can_commit(
+    const exec::ResidentDraftVerifyOutput& out, exec::ResidentDraftVerifyLease lease,
+    std::uint32_t frontier, std::uint32_t keep) noexcept {
+    return exec::same_resident_pass(out.lease, lease) && out.frontier == frontier &&
+           (out.status == exec::ResidentDraftVerifyStatus::decided ||
+            out.status == exec::ResidentDraftVerifyStatus::stopped) &&
+           out.keep <= exec::kResidentDraftVerifyRows && keep <= out.keep && frontier <= UINT32_MAX - keep;
+}
+
+[[nodiscard]] STRIX_DRAFT_VERIFY_HD constexpr bool publish_resident_verify(
+    exec::ResidentDraftVerifyOutput& out, exec::ResidentDraftVerifyLease lease,
+    std::uint32_t frontier, std::uint32_t keep, bool host_stop = false) noexcept {
+    if (!resident_verify_can_commit(out, lease, frontier, keep)) return false;
+    out.stop = host_stop || (out.stop && keep == out.keep);
+    out.keep = keep;
+    if (out.accepted > keep) out.accepted = keep;
+    out.frontier += keep;
+    for (auto i = keep; i < exec::kResidentDraftVerifyRows; ++i) out.ids[i] = 0U;
+    out.status = exec::ResidentDraftVerifyStatus::committed;
+    return true;
+}
+
+#undef STRIX_DRAFT_VERIFY_HD
+
+// The caller checkpoints before submission and drains submitted work before
+// observation or restoration. A failed restore or an ambiguous commit retires
+// the transaction; only a verified restore allows a one-row fallback.
+class ResidentVerifyTransaction {
+public:
+    enum class State : std::uint8_t { prepared, submitted, observed, committed, restored, retired };
+
+    explicit ResidentVerifyTransaction(exec::ResidentDraftVerifyInput input) : input_(input) {
+        if (exec::resident_draft_verify_room(input) == 0U)
+            throw std::invalid_argument("resident verify transaction has no room");
+    }
+    ResidentVerifyTransaction(const ResidentVerifyTransaction&) = delete;
+    ResidentVerifyTransaction& operator=(const ResidentVerifyTransaction&) = delete;
+
+    void submit() {
+        if (state_ != State::prepared) throw std::logic_error("resident verify already submitted");
+        state_ = State::submitted;
+    }
+
+    [[nodiscard]] bool observe(const exec::ResidentDraftVerifyOutput& out) noexcept {
+        if (state_ != State::submitted || !resident_verify_can_commit(out, input_.lease, input_.frontier, out.keep) ||
+            out.keep == 0U || out.keep > exec::resident_draft_verify_room(input_) || out.accepted > out.keep ||
+            out.proposed >= exec::kResidentDraftVerifyRows || out.accepted > out.proposed ||
+            out.keep > out.accepted + 1U || out.stop != (out.status == exec::ResidentDraftVerifyStatus::stopped))
+            return false;
+        output_ = out;
+        state_ = State::observed;
+        return true;
+    }
+
+    template <class Commit>
+    const exec::ResidentDraftVerifyOutput& commit(std::uint32_t keep, bool stop, Commit&& apply) {
+        if (state_ != State::observed || !resident_verify_can_commit(output_, input_.lease, input_.frontier, keep))
+            throw std::logic_error("resident verify commit is not an observed prefix");
+        // If apply throws its publication state is unknown.
+        state_ = State::retired;
+        std::invoke(std::forward<Commit>(apply), keep);
+        (void)publish_resident_verify(output_, input_.lease, input_.frontier, keep, stop);
+        state_ = State::committed;
+        return output_;
+    }
+
+    template <class Restore>
+    void restore(Restore&& apply) {
+        if (state_ != State::submitted && state_ != State::observed)
+            throw std::logic_error("resident verify has no outstanding checkpoint");
+        state_ = State::retired;
+        std::invoke(std::forward<Restore>(apply));
+        state_ = State::restored;
+    }
+
+    [[nodiscard]] State state() const noexcept { return state_; }
+
+private:
+    exec::ResidentDraftVerifyInput input_;
+    exec::ResidentDraftVerifyOutput output_{};
+    State state_ = State::prepared;
+};
+
 class VerifyWindowPlan {
 public:
-    static constexpr std::uint32_t max_width = 8;
+    static constexpr std::uint32_t max_width = exec::kResidentDraftVerifyRows;
 
     explicit VerifyWindowPlan(const RingPlan& ring, exec::ProgramKey target_key = {});
 

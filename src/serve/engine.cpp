@@ -296,7 +296,12 @@ std::optional<TakenJob> GenerationQueue::take_serial(bool wait) {
 }
 
 std::optional<TakenJob> GenerationQueue::take(bool wait, bool short_first) {
-    return take_selected(wait, short_first, false, false);
+    return take_ordered(wait, short_first ? QueueSelection::short_first : QueueSelection::fifo);
+}
+
+std::optional<TakenJob> GenerationQueue::take_ordered(bool wait, QueueSelection selection,
+    const std::function<bool(std::chrono::steady_clock::time_point)>& reorder) {
+    return take_selected(wait, selection, false, false, {}, reorder);
 }
 
 std::optional<TakenJob> GenerationQueue::take(bool wait, QueueSelection selection,
@@ -304,7 +309,7 @@ std::optional<TakenJob> GenerationQueue::take(bool wait, QueueSelection selectio
     const std::function<bool(std::chrono::steady_clock::time_point)>& reorder,
     const std::function<bool(const GenerationJob&, std::chrono::steady_clock::time_point)>& timed_eligible,
     const std::function<void()>& overtake_blocked) {
-    return take_selected(wait, selection == QueueSelection::short_first, selection == QueueSelection::short_first, true, eligible, reorder, timed_eligible, overtake_blocked);
+    return take_selected(wait, selection, selection != QueueSelection::fifo, true, eligible, reorder, timed_eligible, overtake_blocked);
 }
 
 std::optional<TakenJob> GenerationQueue::take(bool wait, QueueSelection selection,
@@ -312,10 +317,10 @@ std::optional<TakenJob> GenerationQueue::take(bool wait, QueueSelection selectio
     const std::function<bool(std::chrono::steady_clock::time_point)>& reorder,
     const std::function<bool(const GenerationJob&, std::chrono::steady_clock::time_point)>& timed_eligible,
     const std::function<void()>& overtake_blocked, bool* blocked) {
-    return take_selected(wait, selection == QueueSelection::short_first, selection == QueueSelection::short_first, true, eligible, reorder, timed_eligible, overtake_blocked, blocked);
+    return take_selected(wait, selection, selection != QueueSelection::fifo, true, eligible, reorder, timed_eligible, overtake_blocked, blocked);
 }
 
-std::optional<TakenJob> GenerationQueue::take_selected(bool wait, bool short_first, bool cancel_first, bool finite,
+std::optional<TakenJob> GenerationQueue::take_selected(bool wait, QueueSelection selection, bool cancel_first, bool finite,
     const std::function<bool(const GenerationJob&)>& eligible,
     const std::function<bool(std::chrono::steady_clock::time_point)>& reorder,
     const std::function<bool(const GenerationJob&, std::chrono::steady_clock::time_point)>& timed_eligible,
@@ -345,7 +350,7 @@ std::optional<TakenJob> GenerationQueue::take_selected(bool wait, bool short_fir
             // Producers cannot extend the explicit MiniMax batch during cancellation cleanup.
             const auto end = entries_.begin() + static_cast<std::ptrdiff_t>(remaining);
             auto it = end;
-            const bool ordered = short_first && (!reorder || reorder(entries_.front().submitted));
+            const bool ordered = selection != QueueSelection::fifo && (!reorder || reorder(entries_.front().submitted));
             if (cancel_first && ordered) it = std::find_if(entries_.begin(), end,
                 [&](const Entry& e) {
 #ifdef STRIX_SERVE_QUEUE_TEST
@@ -353,7 +358,7 @@ std::optional<TakenJob> GenerationQueue::take_selected(bool wait, bool short_fir
 #endif
                     return e.ticket->cancelled(); });
             if (it == end) {
-                const auto pick = select_waiting(entries_, ordered,
+                const auto pick = select_waiting(entries_, ordered ? selection : QueueSelection::fifo,
                     [](const auto& e) { return e.job.prompt.size(); },
                     [](auto& e) -> std::uint32_t& { return e.overtakes; }, remaining,
                     [&](const Entry& e) {

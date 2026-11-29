@@ -540,6 +540,23 @@ inline void select_mtp_bundle_golden(Options& options, const ModelContract& mode
         options.mtp.golden.clear();options.mtp.golden_sha256.clear();
     }
 }
+// Profile-origin TURBO weights on a cohort/batching route fall back to native (onfly_i4::require_serial refuses
+// those routes). Explicit weight requests still refuse. Returns true when it declined.
+template <class Env>
+inline bool decline_profile_lowbit_on_batching(Options& o, Env& environment) {
+    auto& w = o.product_profile.weights;
+    if (w.effective == strix::profile::turbo::Source::native || w.origin != "profile") return false;
+    if (o.mtp.cohort.empty() && !(o.http_serve && o.http_batch)) return false;
+    w.note = "profile " + w.identity() + " declined: cohort/batching route is not serial-equivalence qualified";
+    w.effective = strix::profile::turbo::Source::native;
+    w.effective_bits = 0;
+    w.pack.clear();
+    w.method.clear();
+    if (o.product_profile.is_turbo())
+        environment[std::string(strix::profile::turbo::kCacheNamespaceEnv)] = o.product_profile.cache_namespace();
+    std::cerr << "turbo weights: " << w.note << '\n';
+    return true;
+}
 inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request) {
     EffectiveConfig result;
     result.options = request.options;
@@ -568,12 +585,13 @@ inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request
         (void)noted;
     }
     // TURBO+ weight source: one resolver for the CLI and the server (both build their Options through this function).
+    decline_profile_lowbit_on_batching(result.options, result.environment);
     result.options.turbo = strix::onfly_i4::resolve(request.options.turbo_request, [&](const char* name) -> const char* {
         const auto it = result.environment.find(name);
         return it == result.environment.end() ? nullptr : it->second.c_str();
-    }, request.options.product_profile.weights.effective == strix::profile::turbo::Source::onfly ? strix::onfly_i4::Source::onfly :
-       request.options.product_profile.weights.effective == strix::profile::turbo::Source::converted ? strix::onfly_i4::Source::converted :
-       strix::onfly_i4::Source::native, request.options.product_profile.weights.pack);
+    }, result.options.product_profile.weights.effective == strix::profile::turbo::Source::onfly ? strix::onfly_i4::Source::onfly :
+       result.options.product_profile.weights.effective == strix::profile::turbo::Source::converted ? strix::onfly_i4::Source::converted :
+       strix::onfly_i4::Source::native, result.options.product_profile.weights.pack);
     result.options.product_profile.onfly = result.options.turbo;
     validate_onfly_i4_routes(result.options);
     if (result.options.eager_code_load && !result.environment.contains("HIP_ENABLE_DEFERRED_LOADING"))
@@ -803,7 +821,7 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
         result.reason = std::move(reason);
         if (!baseline) inject(qpf2k::Organization{qpf2k::historical_items |
             (single_session_mtp ? qpf2k::bit(qpf2k::Item::dispatch_fuse) : 0U), ~0U});
-        if (o.prefill_profile_deferred && !o.numerical_profile_explicit) o.numerical_profile = dense_a8_profile;
+        if (o.prefill_profile_deferred && !o.numerical_profile_explicit && capabilities.a8_runtime) o.numerical_profile = dense_a8_profile;
         const auto schedule = result.environment.find("STRIX_QPF2K_SCHED");
         const bool injected_gsq = qpf2k::has_gsq_gate(manifest) && schedule != result.environment.end() &&
             !request.environment.contains("STRIX_QPF2K_SCHED");
@@ -1256,7 +1274,10 @@ inline void resolve_serve_prefill(EffectiveConfig& result, const ModelContract& 
     for (const char* name : {"STRIX_KNOWN_PREFIX_WINDOW", "STRIX_KNOWN_PREFIX_FULL_ROWS",
             "STRIX_KNOWN_PREFIX_EXPERT_UNION", "STRIX_KNOWN_WINDOW_ROUTER_ROWS", "STRIX_KNOWN_PREFIX_PREFILL_ROWS"})
         if (env_is(result.environment,name,"0")) return notice("off; explicit tiled configuration required");
-    if (content != validated_model_content_identity || !capabilities.target_qualified || !capabilities.a8_runtime ||
+    if (!capabilities.a8_runtime)
+        return notice("route not admitted: this build lacks the Q4K A8 runtime: configure with "
+            "-DSTRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME=ON");
+    if (content != validated_model_content_identity || !capabilities.target_qualified ||
         (numerical_profile_pair(o).fast_components & kFastPrefillDense8) ||
         o.rotary.mode() != RotaryMode::native || o.prompt_lookup || o.known_prefix_rows_explicit ||
         o.teacher_forced_score || o.execution.mode != DecodeExecutionMode::eager ||

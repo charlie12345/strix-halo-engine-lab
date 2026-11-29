@@ -8,7 +8,7 @@
 #include "strix/token_sampling.hpp"
 #include "../../apps/http_session_completion.hpp"
 #ifndef QWEN_ENTRY
-#include "qwen/http_session_owner.hpp"
+#include "strix/serve/native_batch_owner.hpp"
 #endif
 #include <algorithm>
 #include <atomic>
@@ -608,7 +608,7 @@ static void request_failure_keeps_serving(bool fail_prepare) {
 // The actual owner, eight occupied slots, and no native nested-pump calls.
 static void queue_protection_without_nesting() {
     namespace serve = strix::serve;
-    using Owner = strix::qwen::HttpSessionOwner;
+    using Owner = strix::serve::NativeBatchOwner;
     serve::GenerationQueue queue;
     std::vector<std::shared_ptr<serve::GenerationTicket>> tickets;
     for (std::uint32_t i = 0; i < 10; ++i) {

@@ -216,7 +216,7 @@ public:
                 // Every lane's window carries all its drafts (rows past the decoder's are computed, never kept), as
                 // the private route's cohort window does. A sampled window's decoder keeps a prefix of the decided
                 // rows; a constrained window keeps every row its selection decides (the sealed receipt covers
-                // them), so its selection's output limit is the decoder's rows (the request budget, plan_pass).
+                // them), so its selection decides at most the decoder's rows (selection_rows, plan_pass).
                 st.candidates = st.drafts;
                 st.candidate_p = st.probabilities.size() == st.drafts.size() ? st.probabilities : std::vector<float>{};
                 first_row_[i] = static_cast<std::uint32_t>(off);
@@ -390,10 +390,10 @@ private:
             auto& r = *slot.greedy;
             const auto distributions = st.sampler ? std::span<const TokenDraft>(st.distributions).first(st.candidates.size())
                                                   : std::span<const TokenDraft>{};
-            // a constrained window decides (and keeps) at most the decoder's rows: its output limit
-            const auto budget = st.selection ? groups_[i].rows : max_positions_;
+            // a constrained window decides (and keeps) at most the decoder's rows (selection_rows)
             requests_.push_back({r.window_verifier(), &r.target_session(), &slot.pending, st.candidates,
-                                 st.candidate_p, budget, {}, rows, distributions, st.selection.get()});
+                                 st.candidate_p, max_positions_, {}, rows, distributions, st.selection.get(),
+                                 st.selection ? groups_[i].rows : 0U});
             request_group_.push_back(i);
         };
         const auto alone = [&](std::size_t k, std::uint32_t rows) {

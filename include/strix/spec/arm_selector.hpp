@@ -29,11 +29,11 @@
 // - available (per arm, optional): whether the arm can draft a pass at (context, rows) (a drafter with a context limit).
 //   An unavailable arm is neither run nor probed; when the active one becomes unavailable the first available arm in
 //   preference order takes over (a fallback, counted apart from switches);
-// - fast exit (every engine): an arm other than arm 0 (the base / fallback arm) whose last `exit_after` own passes each
+// - fast exit (every engine): an arm other than the base arm (set_base, default arm 0; the cheap fallback) whose last `exit_after` own passes each
 //   emitted at most one token (every draft rejected, or nothing drafted) leaves at once: a probe ends as lost, an active
-//   arm hands the decode back to arm 0; its probe interval doubles (counted in exits()). A losing drafter costs at most
+//   arm hands the decode back to the base arm; its probe interval doubles (counted in exits()). A losing drafter costs at most
 //   exit_after passes instead of a whole episode or decay window. 0 disables;
-// - retirement (every engine, distinct from the fast exit): an arm other than arm 0 is retired for the rest of the
+// - retirement (every engine, distinct from the fast exit): an arm other than the base arm is retired for the rest of the
 //   request after `retire_after` fast exits, when its `expired(context)` predicate (on_retire) says it can never draft
 //   again (e.g. past a drafter's ring positions), or by retire(). A retired arm is never run or probed again; its
 //   `retired` callback fires once (the engine stops feeding that drafter: taps, observers, rings).
@@ -94,7 +94,11 @@ public:
     using Retired = std::function<void()>;
     using Expired = std::function<bool(std::uint64_t context)>;
     void on_retire(std::size_t arm, Retired retired, Expired expired = {});
-    void retire(std::size_t arm);  // permanent for this selector (request); arm 0 cannot be retired
+    void retire(std::size_t arm);  // permanent for this selector (request); the base arm cannot be retired
+    // The base arm (default 0): the cheap fallback that fast exits hand back to and that is never retired. It may differ
+    // from arm 0 (the arm that starts), e.g. a block drafter that starts with a lookup base.
+    void set_base(std::size_t arm);
+    [[nodiscard]] std::size_t base() const { return base_; }
     [[nodiscard]] bool retired(std::size_t arm) const { return arms_.at(arm).retired; }
     [[nodiscard]] std::uint64_t retirements() const { return retirements_; }
     // Stream tokens committed outside the passes (prompt, anchor): every arm.
@@ -140,7 +144,7 @@ private:
     void start_probe(std::size_t arm);
     ArmSelectorConfig cfg_;
     std::vector<Arm> arms_;
-    std::size_t active_ = 0, probing_ = kNone;
+    std::size_t active_ = 0, probing_ = kNone, base_ = 0;
     std::uint64_t pass_ = 0, switches_ = 0, fallbacks_ = 0, exits_ = 0, retirements_ = 0;
     std::uint32_t ep_n_ = 0;
     double ep_net_ = 0.0, run_ms_ = 0.0, ledger_ = 0.0;

@@ -609,6 +609,18 @@ void test_retirement() {
     bool threw = false;
     try { s2.retire(0); } catch (const std::out_of_range&) { threw = true; }
     AS_CHECK(threw, "arm 0 retired");
+    // a base arm other than arm 0: the block drafter starts, its dry passes hand back to the lookup base
+    sp::ArmSelectorConfig c3 = cfg;
+    c3.first_probe = 100;
+    sp::ArmSelector s3(c3);
+    s3.add("dspark");
+    s3.add("lookup");
+    s3.set_base(1);
+    for (std::uint32_t i = 0; i < 3; ++i) s3.end_pass(s3.begin_pass(), std::span<const std::uint32_t>(one), 40.0);
+    AS_CHECK(s3.active() == 1U && s3.exits() == 1U, "the starting arm exits to the base arm");
+    threw = false;
+    try { s3.retire(1); } catch (const std::out_of_range&) { threw = true; }
+    AS_CHECK(threw, "base arm retired");
 }
 
 int main() {

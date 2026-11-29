@@ -57,19 +57,24 @@ void ArmSelector::set_row_rule(const RowRule& rule) {
 }
 
 void ArmSelector::on_retire(std::size_t arm, Retired retired, Expired expired) {
-    if (arm == 0U || arm >= arms_.size()) throw std::out_of_range("ArmSelector: retirement of arm 0 or a missing arm");
+    if (arm >= arms_.size()) throw std::out_of_range("ArmSelector: retirement hooks of a missing arm");
     arms_[arm].on_retired = std::move(retired);
     arms_[arm].expired = std::move(expired);
 }
 
+void ArmSelector::set_base(std::size_t arm) {
+    if (arm >= arms_.size()) throw std::out_of_range("ArmSelector: base arm index");
+    base_ = arm;
+}
+
 void ArmSelector::retire(std::size_t arm) {
-    if (arm == 0U || arm >= arms_.size()) throw std::out_of_range("ArmSelector: retirement of arm 0 or a missing arm");
+    if (arm == base_ || arm >= arms_.size()) throw std::out_of_range("ArmSelector: retirement of the base arm or a missing arm");
     auto& a = arms_[arm];
     if (a.retired) return;
     a.retired = true;
     ++retirements_;
     if (probing_ == arm) probing_ = kNone;
-    if (active_ == arm) active_ = 0;
+    if (active_ == arm) active_ = base_;
     if (a.on_retired) a.on_retired();
 }
 
@@ -96,8 +101,8 @@ void ArmSelector::start_probe(std::size_t arm) {
 
 std::size_t ArmSelector::begin_pass(std::uint64_t context, std::uint32_t rows) {
     if (arms_.empty()) throw std::logic_error("ArmSelector: no arms");
-    for (std::size_t j = 1; j < arms_.size(); ++j)
-        if (!arms_[j].retired && arms_[j].expired && arms_[j].expired(context)) retire(j);
+    for (std::size_t j = 0; j < arms_.size(); ++j)
+        if (j != base_ && !arms_[j].retired && arms_[j].expired && arms_[j].expired(context)) retire(j);
     const auto room = [&](std::size_t j) {
         return !arms_[j].retired && (!arms_[j].available || arms_[j].available(context, rows));
     };
@@ -155,7 +160,7 @@ void ArmSelector::end_pass(std::size_t arm, std::span<const std::uint32_t> emitt
     x.stats.ms += pass_ms;
     x.dry = emitted.size() <= 1U ? x.dry + 1U : 0U;
     // fast exit of a losing non-base arm: exit_after own passes in a row emitted <= 1 token
-    const bool exit = cfg_.exit_after != 0U && arm != 0U && x.dry >= cfg_.exit_after;
+    const bool exit = cfg_.exit_after != 0U && arm != base_ && x.dry >= cfg_.exit_after;
     const auto leave = [&] {
         x.dry = 0;
         x.interval = std::min(x.interval * 2U, cfg_.probe_max);
@@ -164,7 +169,7 @@ void ArmSelector::end_pass(std::size_t arm, std::span<const std::uint32_t> emitt
     };
     if (exit && arm != probing_) {
         leave();
-        active_ = 0;
+        active_ = base_;
         return;
     }
     if (arm != probing_) return;

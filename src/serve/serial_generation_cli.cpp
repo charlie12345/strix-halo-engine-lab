@@ -674,7 +674,8 @@ void run_serial_generation(const std::string& checkpoint, SerialGenerationOption
                 seed_costs(arm);
                 const auto index = selector.add(arm, offered.name, offered.probe_min_tokens, offered.available,
                                                 offered.wins_ties, offered.probe_max_tokens);
-                if (index != 0U && (offered.retired || offered.expired)) selector.on_retire(index, offered.retired, offered.expired);
+                if (offered.base) selector.set_base(index);
+                if (!offered.base && (offered.retired || offered.expired)) selector.on_retire(index, offered.retired, offered.expired);
             }
             generated = spec::execute_block_token_continuation(request, options.prompt, selector, *verify, max_rows, emit,
                                                                row_rule, round_log ? &*round_log : nullptr);

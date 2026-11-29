@@ -64,9 +64,18 @@ public:
         if (std::uint64_t{first_position} + rows > positions_) throw std::logic_error("dspark committed: past the tap slots");
         pending_rows_ += rows;
     }
-    void reset() {
+    // A new request whose drafter context starts at first_position (rows before it are never attended: e.g. a prompt
+    // longer than the drafter's sliding window).
+    void reset(unsigned first_position = 0) {
         pending_rows_ = 0;
-        committed_ = 0;
+        committed_ = first_position;
+    }
+    // Project the pending rows now (a bounded tap store: the adapter calls it before its slots could be reused).
+    void flush() {
+        if (pending_rows_ == 0U) return;
+        device_.append_context(committed_, pending_rows_);
+        committed_ += pending_rows_;
+        pending_rows_ = 0;
     }
     [[nodiscard]] unsigned committed_rows() const { return committed_ + pending_rows_; }
     [[nodiscard]] unsigned pending_rows() const { return pending_rows_; }
@@ -77,11 +86,7 @@ public:
         confidence.clear();
         if (req.anchor_pos != committed_ + pending_rows_) throw std::logic_error("dspark: anchor is not the committed frontier");
         if (!can_draft(req.anchor_pos)) throw std::logic_error("dspark: block past the ring positions");
-        if (pending_rows_ != 0U) {
-            device_.append_context(committed_, pending_rows_);
-            committed_ += pending_rows_;
-            pending_rows_ = 0;
-        }
+        flush();
         device_.run_block(req.ids, static_cast<unsigned>(req.anchor_pos));
         rows_.clear();
         for (std::uint32_t j = 0; j < req.k; ++j) rows_.push_back(proposal_row(policy_, j));

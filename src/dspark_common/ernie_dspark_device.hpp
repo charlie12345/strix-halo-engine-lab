@@ -44,6 +44,9 @@ public:
     static constexpr unsigned kBlock = dspark_declaration.block, kLayers = dspark_declaration.layers;
     static constexpr unsigned kRank = model::narrow<unsigned>(draft_data::drafter::rank);
     static constexpr unsigned kTapWidth = static_cast<unsigned>(dspark_taps.size()) * kHidden, kContextChunk = 64U;
+    // Tap slots: a ring of positions (slot = position % kTapRing). The binding projects pending rows before the ring
+    // could wrap onto them (at most kTapRing / 2 pending + one verify window ahead).
+    static constexpr unsigned kTapRing = 256U;
     // Fills row[0..4096) with the BF16 embedding row of the token (already BF16-valued floats).
     using Embedder = std::function<void(std::uint32_t id, std::span<float> row)>;
 
@@ -85,7 +88,7 @@ public:
         bias_ = dev<float>(vocab_);
         scores_ = dev<float>(vocab_);
         e_ = dev<float>(kRank);
-        taps_ = dev<float>(std::size_t{positions} * kTapWidth);  // one tap slot per ring position
+        taps_ = dev<float>(std::size_t{kTapRing} * kTapWidth);
         greedy_ = std::make_unique<core::ResidentGreedy>(1U, vocab_);
         f_ = dev<float>(std::size_t{kContextChunk} * kHidden);
         f_norm_ = dev<float>(std::size_t{kContextChunk} * kHidden);
@@ -106,21 +109,28 @@ public:
     }
     [[nodiscard]] unsigned vocab() const { return vocab_; }
 
-    // Tap layer `tap` (index into dspark_taps) of a target window: block = its stream rows [rows][4][4096] on the device.
+    // Tap layer `tap` (index into dspark_taps) of target rows at positions [first, first+rows): block = their stream
+    // rows [rows][4][4096] on the device; written into the ring slots (two launches when the ring wraps).
     void write_taps(unsigned tap, const float* block, unsigned rows, unsigned first) {
-        if (tap >= dspark_taps.size() || std::uint64_t{first} + rows > positions_)
-            throw std::invalid_argument("ERNIE dspark: tap slot outside the ring positions");
-        check(::strix::dspark::taps::enqueue_stream_mean_bf16<kStreams>(block, rows, kHidden,
-                                                               taps_ + std::size_t{first} * kTapWidth + std::size_t{tap} * kHidden,
-                                                               kTapWidth, s_), "dspark tap mean");
+        if (tap >= dspark_taps.size() || rows > kTapRing / 2U || std::uint64_t{first} + rows > positions_)
+            throw std::invalid_argument("ERNIE dspark: tap rows outside the slots");
+        for (unsigned done = 0; done < rows;) {
+            const unsigned slot = (first + done) % kTapRing, n = std::min(rows - done, kTapRing - slot);
+            check(::strix::dspark::taps::enqueue_stream_mean_bf16<kStreams>(
+                      block + std::size_t{done} * kFlat, n, kHidden,
+                      taps_ + std::size_t{slot} * kTapWidth + std::size_t{tap} * kHidden, kTapWidth, s_),
+                  "dspark tap mean");
+            done += n;
+        }
     }
 
     // The committed rows [first, first+rows) from their tap slots into the rings (stream order, no fence).
     void append_context(unsigned first, unsigned rows) {
-        if (std::uint64_t{first} + rows > positions_) throw std::invalid_argument("ERNIE dspark: context past the tap slots");
+        if (std::uint64_t{first} + rows > positions_ || rows > kTapRing) throw std::invalid_argument("ERNIE dspark: context rows");
         for (unsigned done = 0; done < rows;) {
-            const unsigned n = std::min(kContextChunk, rows - done);
-            check(linear<true>(*proj_, taps_ + std::size_t{first + done} * kTapWidth, f_, n, s_), "dspark feature projection");
+            const unsigned slot = (first + done) % kTapRing;
+            const unsigned n = std::min({kContextChunk, rows - done, kTapRing - slot});
+            check(linear<true>(*proj_, taps_ + std::size_t{slot} * kTapWidth, f_, n, s_), "dspark feature projection");
             const norm::Bf16RmsRows rms{f_, feature_gain_, f_norm_, n, kHidden, kHidden, kHidden};
             check(norm::enqueue_rms_bf16_rows(rms, kHcEps, norm::RmsRowsReduction::parallel, s_), "dspark feature norm");
             for (auto& a : attention_) check(a->context_rows(f_norm_, n, first + done, s_), "dspark context rows");

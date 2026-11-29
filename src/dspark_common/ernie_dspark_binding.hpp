@@ -18,6 +18,7 @@ namespace strix::ernie::device {
 // Rank 1 owns the model taps and the DSpark weights. Rank 0 supplies an anchor embedding.
 class DsparkBinding {
     static constexpr auto kPositions = model::narrow<unsigned>(draft_data::speculation::context_positions);
+    static constexpr auto kWindow = model::narrow<unsigned>(draft_data::attention::sliding_window);
 
 public:
     DsparkBinding(HipRank& rank, std::string_view mode) : rank_(rank) {
@@ -50,7 +51,9 @@ public:
         if (!binding_) return {};
         return {
             [this](std::uint32_t prompt) {
-                binding_->reset();
+                // the drafter attends its sliding window only: prompt rows before the last window never enter its rings
+                first_ = prompt > kWindow ? prompt - kWindow : 0U;
+                binding_->reset(first_);
                 write_ = 0;
                 live_ = prompt != 0U && binding_->can_draft(prompt);
                 if (live_) attach();
@@ -60,8 +63,11 @@ public:
             [this](std::uint32_t position, std::uint32_t keep) {
                 if (!live_ || keep == 0U) return;
                 if (binding_->can_draft(std::uint64_t{position} + keep)) {
-                    binding_->committed(keep, position);
-                    write_ = position + keep;  // the next window starts at the frontier (rejected slots are rewritten)
+                    const auto end = position + keep, from = std::max(position, binding_->committed_rows());
+                    if (end > from) binding_->committed(end - from, from);
+                    // bounded tap ring: project before the slots of pending rows could be rewritten
+                    if (binding_->pending_rows() >= DsparkDevice::kTapRing / 2U) binding_->flush();
+                    write_ = end;  // the next window starts at the frontier (rejected slots are rewritten)
                 } else {
                     detach();
                 }
@@ -89,7 +95,10 @@ private:
             const auto tap = std::ranges::find(dspark_taps, static_cast<std::int32_t>(layer));
             if (tap == dspark_taps.end()) return;
             if (std::uint64_t{write_} + rows > kPositions) return;  // no slot: the commit that reaches it detaches
-            device_->write_taps(static_cast<unsigned>(tap - dspark_taps.begin()), block, rows, write_);
+            const unsigned skip = first_ > write_ ? std::min(rows, first_ - write_) : 0U;  // prompt rows before the window
+            if (skip < rows)
+                device_->write_taps(static_cast<unsigned>(tap - dspark_taps.begin()), block + std::size_t{skip} * kFlat,
+                                    rows - skip, write_ + skip);
             if (layer == static_cast<unsigned>(dspark_taps.back())) write_ += rows;  // prompt windows follow each other
         });
     }
@@ -102,6 +111,7 @@ private:
     std::unique_ptr<DsparkDevice> device_;
     std::optional<spec::dspark::BlockForwardBinding<DsparkDevice>> binding_;
     unsigned write_ = 0;  // position of the next target row the observer sees
+    unsigned first_ = 0;  // first position that enters the drafter context (prompt tail)
     bool live_ = false;
     std::span<const float> embedding_;
     std::vector<float> noise_;

@@ -240,6 +240,7 @@ struct Args : strix::deepseek41::ServeCachePolicy {
     bool session_explicit = false;
     // DSpark windows inside the batch steps (--dspark DSPARK.gguf): the drafter on rank 0, one drafting context per slot
     std::string dspark, dspark_window = "controller", dspark_vocab = "full";
+    bool no_spec = false;  // --no-dspark / the shared opt-out: the cohort route drafts no rows
     std::uint32_t dspark_ranks = 2;  // 2 (default since P17.2): a drafter on each rank, requests draft on rank slot % 2; 1: rank 0
     // --dspark-max-inflight: draft only while <= N requests are in flight (0: always). Unset: every request that can hold
     // its row plus a draft in one step (serve::drafting_lanes of the step rows: 4 at 8 rows, 8 at the model's 16).
@@ -4737,7 +4738,7 @@ int main(int argc, char** argv) try {
         else if (s == "--pool-positions") a.pool = u32();
         else if (s == "--prompt-rows") a.prompt_rows = u32();
         else if (s == "--dspark") a.dspark = next();
-        else if (s == "--no-dspark" || strix::session::speculation_opt_out_argument(s)) a.dspark.clear();
+        else if (s == "--no-dspark" || strix::session::speculation_opt_out_argument(s)) a.dspark.clear(), a.no_spec = true;
         else if (s == "--dspark-window") a.dspark_window = next();
         else if (s == "--dspark-vocab") a.dspark_vocab = next();
         else if (s == "--dspark-ranks") a.dspark_ranks = u32();

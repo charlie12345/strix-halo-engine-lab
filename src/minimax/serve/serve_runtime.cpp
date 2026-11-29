@@ -17,6 +17,7 @@
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
+#include <string_view>
 
 namespace strix::minimax::serve {
 namespace {
@@ -50,9 +51,10 @@ struct CohortNative {
     void set_taps(bool on) { run.eng.set_taps(on); }
     void retire(std::uint32_t mask) { run.retire_contexts(mask); }
     std::uint32_t prefill(std::uint32_t slot, std::span<const std::uint32_t> tokens, std::uint64_t pos0, bool context) {
-        if (pos0 != 0) throw std::logic_error("MiniMax cohort route: a prompt is one prefill from position 0");
+        // pos0 != 0: the slot's retained prefix (the decoder's restore, aligned to prefill_reuse_rows; the runner checks it
+        // against the rows the slot's last prefill wrote)
         ++task;
-        run.prefill_begin(slot, tokens, context, task, 0, task, 0);
+        run.prefill_begin(slot, tokens, context, task, 0, task, pos0);
         std::uint32_t next = 0;
         while (!run.prefill_unit(~0U, &next)) {}
         return next;
@@ -73,6 +75,11 @@ struct CohortNative {
         run.sample_outputs(rows, mask, choices, out);
     }
 };
+inline bool cohort_prefix_requested() {
+    // on the cohort route prefix reuse is default on; only STRIX_MM_SERVE_PREFIX=0 turns it off
+    const char* v = std::getenv("STRIX_MM_SERVE_PREFIX");
+    return v == nullptr || std::string_view(v) != "0";
+}
 inline bool cohort_route_requested() {
     return strix::envcfg::flag("STRIX_MM_SERVE_COHORT", true, strix::EnvFlagMatch::exact);
 }
@@ -231,7 +238,10 @@ public:
         const bool session_explicit = session_cli || (session_switch &&
             (std::string(session_switch) == "1" || std::string(session_switch) == "on"));
         bool prefix_agreed = false;
-        const bool prefix_requested = session_config.reason != "baseline" && lead::prefix_cache_requested();
+        // The cohort route retains prefixes by default (its slots' prefill rows, restored at the reuse alignment: ids equal
+        // the cold prefill); STRIX_MM_SERVE_PREFIX=0 turns that off. The private lead keeps its opt-in.
+        const bool cohort_prefix = cohort_route_requested() && cohort_prefix_requested();
+        const bool prefix_requested = session_config.reason != "baseline" && (lead::prefix_cache_requested() || cohort_prefix);
         bool conversation_agreed = false;
         const bool conversation_requested = prefix_requested && lead::conversation_cache_requested();
         bool cohort_agreed = false;
@@ -241,11 +251,15 @@ public:
             cohort_route_requested(), &cohort_agreed);
         // Every condition below is agreed by both ranks (hello votes, negotiated transport), so both take one route.
         if (cohort_agreed) {
-            const char* refused = prefix_agreed ? "prefix reuse is on" : session_cli ? "a session command line" :
-                comm.device_exchange() != nullptr ? "a GPU-direct transport needs the follower quiesce" : nullptr;
+            const char* refused = conversation_agreed ? "conversation cache is on" : session_cli ? "a session command line" : nullptr;
             if (refused) std::printf("minimax serve: cohort route off (%s); private lead\n", refused);
             cohort_route = refused == nullptr;
         }
+        // Agreed on both ranks: a prefix vote cast only for the cohort route does not turn reuse on in the private lead.
+        if (!cohort_route && prefix_agreed && !lead::prefix_cache_requested()) prefix_agreed = false;
+        cohort_options.reuse_rows = cohort_route && prefix_agreed ? eng.prefill_reuse_rows() : 0U;
+        if (cohort_route)
+            std::printf("minimax serve: cohort route prefix reuse %s\n", prefix_agreed ? "on (slot prefixes, aligned)" : "off");
         if (prefix_requested && !prefix_agreed)
             std::printf("minimax serve: prefix reuse off (peer vote or prefill alignment differs)\n");
         if (conversation_requested && !conversation_agreed)
@@ -416,6 +430,7 @@ public:
                                                std::move(drafter_policy), [this] {
                 if (g_stop.load()) queue.shutdown();  // a signal ends the owner between requests
                 cohort_lead.replica->keepalive();
+                runner_owner->quiesce();  // both ranks idle (rank 1 quiesces on the keepalive), as the private lead's heartbeat
             });
             auto cohort_config = cohort::config(eng.capacity());
             const char* lookup_windows = lookup("STRIX_MM_LOOKUP");  // =0 drops the lookup windows, as on the Lead
@@ -448,7 +463,9 @@ public:
     int follow() override {
         if(cohort_route) {
             cohort_native=std::make_unique<CohortNative>(*runner_owner);
-            const auto messages=cohort::follow(*cohort_native,*engine_owner,engine_owner->slots(),cohort_options);
+            // after rank 0's idle keepalive both ranks are at an idle boundary: the private follower's heartbeat quiesce
+            const auto messages=cohort::follow(*cohort_native,*engine_owner,engine_owner->slots(),cohort_options,
+                                               [this]{ runner_owner->quiesce(); });
             std::printf("rank 1: cohort route, %llu control messages\n",static_cast<unsigned long long>(messages));
             std::printf("rank 1: STOPPED\n"); return 0;
         }

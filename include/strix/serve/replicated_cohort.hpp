@@ -4,6 +4,7 @@
 #include "strix/serve/cohort_decode.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <vector>
 
@@ -44,6 +45,10 @@ struct ReplicaOptions {
     // engine whose final logits are gathered from both ranks' vocabulary shares or whose drafter is a two-rank
     // forward. false: both are rank 0 queries (rank 1's backend never sees them).
     bool collective_reads = false;
+    // Rank 1, after an idle keepalive (ReplicatedCohort::keepalive, no forward in flight on either rank): the engine's
+    // idle work at that boundary, e.g. a GPU-direct transport retiring its preposted receives. Empty = nothing (the
+    // default; plain flushes never call it).
+    std::function<void()> on_keepalive;
 };
 
 // Rank 0 side. Forwards every query to `local`; mirrors every state change to rank 1.

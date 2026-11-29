@@ -66,6 +66,7 @@ struct Options {
     bool sampling = false;               // pair sampling agreed
     std::uint32_t drafter_inflight = 0;  // live lanes that may hold drafter contexts (0 = no device drafts)
     bool taps_always = false;            // DSpark mode on: the draft taps stay on
+    std::uint64_t reuse_rows = 0;        // retained prefixes: the engine's prefill reuse alignment (0 = no reuse)
 };
 
 template <class Native>
@@ -81,6 +82,37 @@ public:
         live_.assign(lanes, false);
         context_.assign(lanes, false);
         wants_.assign(lanes, false);
+        retained_.assign(lanes, {});
+        prefilled_.assign(lanes, 0U);
+        restored_.assign(lanes, 0U);
+    }
+
+    // Retained prefixes (FixedKvCohort restore_slot / capture_slot; the slot's own KV, positional). A slot keeps the
+    // rows its last prefill wrote: a later prompt on the same slot sharing a prefix restarts the prefill at the
+    // longest shared prefix, cut down to the engine's reuse alignment (a restart at a multiple of it tiles exactly
+    // like the cold prefill, so the state and every id equal the cold run) and to the rows a PREFILL wrote (decode
+    // rows are not the prefill's bits). Lanes asking for a drafter context restore nothing (the drafter needs the
+    // whole prompt's taps), as the private lead abandons its resident rows for a context.
+    std::uint64_t restore_slot(std::uint32_t slot, std::span<const std::uint32_t> prompt) {
+        check_slot(slot);
+        restored_[slot] = 0U;
+        if (options_.reuse_rows == 0U || prompt.size() < 2U || (wants_[slot] && drafter_enabled())) return 0U;
+        const auto& kept = retained_[slot];
+        const std::size_t limit = std::min<std::size_t>({kept.size(), prompt.size() - 1U,
+                                                         static_cast<std::size_t>(prefilled_[slot])});
+        std::size_t n = 0;
+        while (n < limit && kept[n] == prompt[n]) ++n;
+        n -= n % options_.reuse_rows;
+        if (n == 0U) return 0U;
+        resolve_stage();
+        restored_[slot] = n;
+        frontier_[slot] = n;
+        return n;
+    }
+    void capture_slot(std::uint32_t slot, std::span<const std::uint32_t> committed) {
+        check_slot(slot);
+        if (options_.reuse_rows == 0U) return;
+        retained_[slot].assign(committed.begin(), committed.end());
     }
 
     // Per-request words (both ranks): word 0 = the request asks for a drafter context (drafter_trait).
@@ -93,9 +125,12 @@ public:
     // would cut the engine's prefill chunks elsewhere than the private path does, so it is refused.
     std::uint32_t prefill_slot_first(std::uint32_t slot, std::span<const std::uint32_t> tokens, bool first) {
         check_slot(slot);
-        if (!first) throw std::logic_error("minimax cohort: a prompt is read by ONE prefill call");
+        const std::uint64_t pos0 = first ? 0U : restored_[slot];
+        restored_[slot] = 0U;
+        if (!first && pos0 == 0U) throw std::logic_error("minimax cohort: a prompt is read by ONE prefill call");
         if (tokens.empty()) throw std::invalid_argument("minimax cohort: empty prompt");
         resolve_stage();
+        retained_[slot].clear();  // the prefill overwrites the slot's rows from pos0: only a capture retains again
         if (context_[slot]) retire(1U << slot);  // a reused slot never inherits a context
         const auto others = static_cast<std::uint32_t>(std::count(live_.begin(), live_.end(), true)) -
                             (live_[slot] ? 1U : 0U);
@@ -107,13 +142,14 @@ public:
                     if (context_[s]) mask |= 1U << s;
                 if (mask != 0U) retire(mask);
             }
-            context = wants_[slot] && others + 1U <= options_.drafter_inflight;
+            context = pos0 == 0U && wants_[slot] && others + 1U <= options_.drafter_inflight;
         }
         wants_[slot] = false;
         sync_taps(context);
-        frontier_[slot] = 0U;
-        const std::uint32_t next = native_.prefill(slot, tokens, 0U, context);
-        frontier_[slot] = tokens.size();
+        frontier_[slot] = pos0;
+        const std::uint32_t next = native_.prefill(slot, tokens, pos0, context);
+        frontier_[slot] = pos0 + tokens.size();
+        prefilled_[slot] = options_.reuse_rows == 0U ? 0U : frontier_[slot] - frontier_[slot] % options_.reuse_rows;
         pending_[slot] = next;
         live_[slot] = true;
         context_[slot] = context;
@@ -284,6 +320,9 @@ private:
     std::vector<std::uint64_t> frontier_;          // committed positions per slot
     std::vector<std::uint32_t> pending_;           // the greedy pick at the frontier (the drafter's anchor)
     std::vector<bool> live_, context_, wants_;     // lane holds a request / a drafter context / asked for one
+    std::vector<std::vector<std::uint32_t>> retained_;  // the slot's committed inputs at its last capture
+    std::vector<std::uint64_t> prefilled_;         // rows the slot's last prefill wrote, cut to the reuse alignment
+    std::vector<std::uint64_t> restored_;          // rows restored for the slot's next prefill (0 = cold prefill)
     std::vector<engine::Row> rows_;                // the rows of the current engine step
     std::vector<strix::serve::SlotRows> staged_;   // the unresolved staged pass (empty = none)
     std::vector<std::uint32_t> staged_top_;        // its picks, for the pending token of each kept prefix
@@ -377,11 +416,15 @@ Lead<Native> make_lead(Native& native, Engine& engine, std::uint32_t lanes, Opti
 }
 
 // Rank 1: makes rank 0's backend calls on its own backend until rank 0 closes. Returns the messages handled.
+// on_keepalive: rank 1's idle work after rank 0's keepalive (the private follower's heartbeat quiesce).
 template <class Native, class Engine>
-std::uint64_t follow(Native& native, Engine& engine, std::uint32_t lanes, Options options) {
+std::uint64_t follow(Native& native, Engine& engine, std::uint32_t lanes, Options options,
+                     std::function<void()> on_keepalive = {}) {
     auto link = control_link(engine);
     auto backend = make_backend(native, lanes, options);
-    return strix::serve::follow_cohort(*backend, *link, replica_options());
+    auto replica = replica_options();
+    replica.on_keepalive = std::move(on_keepalive);
+    return strix::serve::follow_cohort(*backend, *link, std::move(replica));
 }
 
 // Rank 0's drafter admission prior, as the private lead's (minimax_lead.hpp admit): mode on asks for a context for every

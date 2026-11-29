@@ -433,7 +433,7 @@ void ReplicatedCohort::release(std::uint32_t lane) {
     }
 }
 
-void ReplicatedCohort::keepalive() { send(kOpFlush, 0U, 0U, {}); }
+void ReplicatedCohort::keepalive() { send(kOpFlush, 0U, 1U, {}); }  // flag 1: an idle keepalive (on_keepalive)
 
 void ReplicatedCohort::close() {
     if (aborted_) return;  // the abort already ended rank 1
@@ -650,6 +650,9 @@ std::uint64_t follow_cohort(CohortBackend& local, dist::Transport& link, Replica
             }
             case kOpStop:
                 return round;
+            case kOpFlush:
+                if (in[kWFlag] != 0U && options.on_keepalive) options.on_keepalive();
+                break;
             default:
                 break;  // flush: the records were the message
             }

@@ -548,7 +548,8 @@ void admission_hooks() {
     check(!refused(ok), "hooks: a plain greedy prompt is admitted");
     auto named = ok;
     named.session = "s";
-    check(refused(named), "hooks: a named session stays on the default route");
+    // admission of a named session is the shared session runtime's (CohortSessionHooks::turn), not the adapter's
+    check(!refused(named), "hooks: the adapter admits a named session (the shared home decides)");
     auto big = ok;
     big.prompt.assign(99U, 1U);
     check(refused(big), "hooks: a prompt that leaves no decode row is refused");

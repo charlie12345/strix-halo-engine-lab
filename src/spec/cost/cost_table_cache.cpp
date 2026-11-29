@@ -1,4 +1,5 @@
 #include "strix/spec/cost/cost_table_cache.hpp"
+#include "../../git_checkout.hpp"
 #include "strix/model_content_hash.hpp"
 
 #include <algorithm>
@@ -204,7 +205,7 @@ bool cost_table_directory_admitted(const std::filesystem::path& directory) {
     path=path.lexically_normal();
     // Never inside a source checkout: a table is per machine, never source.
     for(auto at=path;;at=at.parent_path()) {
-        if(std::filesystem::exists(at/".git",ec)) return false;
+        if(has_git_checkout_marker(at)) return false;
         if(at==at.parent_path() || at.empty()) break;
     }
     return true;

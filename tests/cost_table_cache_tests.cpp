@@ -73,7 +73,10 @@ void test_buckets() {
 void test_directory_rules() {
     const auto dir=fresh_dir("dir");
     expect(strix::cost_table_directory_admitted(dir/"tables"),"a temp directory is admitted");
-    fs::create_directories(dir/"checkout"/".git");
+    const auto marker=dir/"checkout"/".git";
+    fs::create_directories(marker);
+    expect(strix::cost_table_directory_admitted(dir/"checkout"/"build"/"costs"),"an empty marker is not a checkout");
+    write(marker/"HEAD","ref: refs/heads/main\n");
     expect(!strix::cost_table_directory_admitted(dir/"checkout"/"build"/"costs"),"inside a checkout is refused");
     expect(!strix::cost_table_directory_admitted(fs::path{}),"empty is refused");
     set_env("STRIX_COST_TABLE_DIR",(dir/"checkout").string().c_str());
@@ -113,7 +116,7 @@ void test_directory_rules() {
     set_env("STRIX_COST_TABLE",nullptr);
     {   // a store creates the default directory on demand; an unwritable one is ignored (no throw, no table)
         CostTableKey k=key();
-        CostTableCache c(*strix::cost_table_directory_from_env(),k);
+        CostTableCache c(strix::cost_table_directory_from_env().value(),k);
         (void)c.load();c.record("r4",{50.0,4U});
         expect(c.store() && fs::exists(expected),"default directory created on the first store");
         write(dir/"afile","x");

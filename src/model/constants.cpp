@@ -1,6 +1,6 @@
 #include "constants_profiles.hpp"
 
-#include "strix/core/loop_plan.hpp"
+#include "strix/core/loop_spec.hpp"
 #include "strix/engine_profile.hpp"
 #include "strix/weight/types.hpp"
 

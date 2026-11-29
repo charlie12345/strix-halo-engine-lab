@@ -1,7 +1,7 @@
 // LoopPlan, the [loop] model section, the multi-valued lever rule, the quality tier and the --loop resolver.
 //   strix-loop-plan-tests SOURCE_DIR
 #include "strix/cli/cli.hpp"
-#include "strix/core/loop_plan.hpp"
+#include "strix/core/loop_spec.hpp"
 #include "strix/lever.hpp"
 #include "strix/model_description.hpp"
 #include "strix/profile/loop.hpp"

@@ -34,7 +34,7 @@ passes = [3]
   When `[schedule] order` is also present, both must give the same visits. `ModelDecl::loop` keeps the parsed
   section.
 
-`include/strix/core/loop_plan.hpp` holds `LoopSpec` (the section) and `LoopPlan` (one resolved depth: visits, state
+`include/strix/core/loop_plan.hpp` holds `LoopSpec` (the section; parsed by `strix/core/loop_spec.hpp`) and `LoopPlan` (one resolved depth: visits, state
 slots, the order string `0..5, (6..17)*3, 18..23`). The compile-time `core::LoopedLayers` used by Inkling 2 Mini is a
 view of a per-pass `LoopPlan`, so the native schedule and a run-time schedule share one set of index rules.
 

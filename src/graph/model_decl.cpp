@@ -1,5 +1,6 @@
 #include "strix/graph/model_decl.hpp"
 
+#include "strix/core/loop_spec.hpp"
 #include "strix/weight/admission.hpp"
 
 #include <algorithm>

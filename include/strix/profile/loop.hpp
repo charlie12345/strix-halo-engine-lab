@@ -10,7 +10,7 @@
 // Precedence: --loop > STRIX_LOOP > presets.quality.loop (quality profile only) > builtin "off". Nothing loops by
 // default: no model selects the quality profile by default (presets.default is exact or fast), so every default run
 // keeps its native schedule. The plan itself is strix/core/loop_plan.hpp.
-#include "strix/core/loop_plan.hpp"
+#include "strix/core/loop_spec.hpp"
 #include "strix/engine_profile.hpp"
 #include "strix/lever.hpp"
 #include "strix/model_description.hpp"

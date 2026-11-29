@@ -657,11 +657,10 @@ inline constexpr std::string_view kMiniBuildBackend = "cuda";
 }
 inline constexpr double kMiniProbeLoss = mini_probe_loss(kMiniBuildBackend == "hip");
 
-// Live lanes up to which a served lane speculates (models/inkling2-mini.toml [drafter.policy.lane_max_live]), capped by the
-// cohort's lanes; a backend without a row speculates at every admitted lane count.
+// The backend's measured live-lane limit (models/inkling2-mini.toml [drafter.policy.lane_max_live]), capped by the cohort.
 [[nodiscard]] constexpr std::uint32_t mini_served_lane_max_live(bool hip, std::uint32_t lanes) noexcept {
-    if (hip) return lanes;
-    const auto cap = static_cast<std::uint32_t>(model_data::inkling2_mini::drafter::policy::lane_max_live::cuda);
+    namespace row = model_data::inkling2_mini::drafter::policy::lane_max_live;
+    const auto cap = static_cast<std::uint32_t>(hip ? row::hip : row::cuda);
     return lanes < cap ? lanes : cap;
 }
 

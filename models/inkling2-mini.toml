@@ -79,12 +79,14 @@ cuda = 0.015
 
 # Served lane speculation (include/strix/serve/cohort_decode.hpp, CohortConfig::lane_speculation) runs one verify window
 # per live lane, one lane after another; above this many live lanes the cohort takes its one batched decode pass instead.
-# Per backend with a receipt; no row = every admitted lane (the cohort's slot count). Scheduling only: replies are the
-# same ids. STRIX_SERVE_LANE_SPEC_MAX_LIVE overrides it at server start.
+# Per backend, from served throughput receipts. STRIX_SERVE_LANE_SPEC_MAX_LIVE overrides it at server start.
 # cuda: RTX PRO, served FAST, --slots 8, greedy 256 tokens, replies equal, aggregate tok/s with 1 vs 8: C2 144.8 vs 114.3,
 # C4 206.6 vs 102.0, C8 268.2 vs 94.9; C1 156.8 vs 155.7 (one live lane speculates either way).
+# hip: gfx1151, served FAST, --slots 8, context 4096, aggregate tok/s with speculation off vs per-lane speculation:
+# C2 45.0 vs 30.5, C4 62.7 vs 31.2, C8 89.5 vs 31.5. Keep speculation for one live lane and batch the wider rounds.
 [drafter.policy.lane_max_live]
 cuda = 1
+hip = 1
 
 # The block drafter's arm under the shared per-regime selector (include/strix/spec/selector/arm_selector.hpp), per tier, HIP.
 # by_default: the selector over both drafters is the run's default when the directory is beside the checkpoint.

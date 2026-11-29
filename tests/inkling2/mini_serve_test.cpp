@@ -593,20 +593,17 @@ void profile_parity() {
                         "CLI and server must resolve both rows independently (screened head default on, verify rows lanes pick default)");
                 // Served speculation selects the same probe-loss row as the CLI, with a window cap for cohorts.
                 const bool hip = std::string_view(backend) == "hip";
-                const auto lane = mini::mini_served_lane_speculation(loaded->speculation, loaded->probe_loss, 8U);
+                const auto lane = mini::mini_served_lane_speculation(
+                    loaded->speculation, loaded->probe_loss, std::min(8U, loaded->lane_max_live));
                 require(loaded->speculation && loaded->probe_loss == mini::mini_probe_loss(hip) && lane.enabled &&
-                            lane.max_live == 8U && lane.max_rows == mini::kMiniMaxVerifyRows && lane.log &&
+                            lane.max_live == 1U && !lane.select_by_live && lane.max_rows == mini::kMiniMaxVerifyRows && lane.log &&
                             lane.max_draft_by_live == mini::mini_served_draft_by_live() &&
                             lane.probe_loss == loaded->probe_loss && !mini::mini_served_lane_speculation(false, 0.0, 8U).enabled,
-                        "an admitted served speculation binds the shared per-lane speculator on HIP and CUDA");
-                // The model's lane_max_live row caps the speculating live lanes on CUDA; HIP has no row.
-                const auto cuda_cap = static_cast<std::uint32_t>(
-                    strix::model_data::inkling2_mini::drafter::policy::lane_max_live::cuda);
-                require(mini::mini_served_lane_max_live(false, 64U) == std::min(64U, cuda_cap) &&
-                            mini::mini_served_lane_max_live(false, 1U) == 1U &&
-                            mini::mini_served_lane_max_live(true, 64U) == 64U &&
+                        "an eight-slot HIP or CUDA server speculates only while one lane is live");
+                require(mini::mini_served_lane_max_live(hip, 64U) == 1U &&
+                            mini::mini_served_lane_max_live(hip, 1U) == 1U &&
                             loaded->lane_max_live == mini::mini_served_lane_max_live(hip, UINT32_MAX),
-                        "served lane speculation takes the model's per-backend live-lane row");
+                        "the serve factory binds the model's measured live-lane limit");
             }
         }
     }

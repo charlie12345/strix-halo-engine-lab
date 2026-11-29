@@ -79,6 +79,14 @@ public:
     // The retained complete turn a prompt of this named session would restore (null = none). Read only.
     [[nodiscard]] std::shared_ptr<const session::PrefixSnapshot> named(std::span<const std::uint32_t> prompt,
                                                                        const CohortTurn& turn) const;
+    // Disk tier (the session command line's save / load, one body for every engine): save_turn writes the newest kept
+    // turn of this conversation to `directory` (directory/turn: identity, turn metadata and token history as a
+    // strix-state-image with checksums; directory/lane: the backend's share(s), CohortBackend::save_lane_state).
+    // false = no such turn or the backend writes no lane files. load_turn reads them back, checks the identity and
+    // metadata against this home's and admits the turn as if it had just ended here (false = refused by the budget).
+    // A wrong identity / metadata, a corrupt or short file throws std::runtime_error and admits nothing.
+    bool save_turn(const CohortTurn& turn, const std::string& directory);
+    bool load_turn(const CohortTurn& turn, const std::string& directory);
     // Removes the protection of a kept name (the entry stays until evicted). False = no such name.
     bool unpin(const std::string& keep);
     [[nodiscard]] CohortLaneStoreStats stats() const noexcept;

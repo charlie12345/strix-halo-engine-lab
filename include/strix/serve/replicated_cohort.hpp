@@ -131,6 +131,12 @@ public:
     [[nodiscard]] bool restore_lane(std::uint32_t lane, const session::RankState& state, std::uint64_t rows) override;
     [[nodiscard]] bool decode_rows_reusable() const override;
     [[nodiscard]] std::uint64_t lane_restore_alignment() const override { return local_.lane_restore_alignment(); }
+    // Lane state files: rank 0 writes / reads its share at file + ".r0" now; the same record makes rank 1 write / read
+    // its share of the same handle at file + ".r1" (on its own disk) before the next call. A rank 1 file that cannot be
+    // read is a ProtocolError on rank 1 (the pair stops: rank 0 has already installed its share's handle).
+    [[nodiscard]] bool lane_state_files() const override;
+    void save_lane_state(const session::RankState& state, const std::string& file) override;
+    [[nodiscard]] session::RankState load_lane_state(const std::string& file) override;
     [[nodiscard]] PrefillGroupCapacity prompt_group_capacity() const override;
     [[nodiscard]] std::uint32_t prompt_route_class(std::uint64_t rows) const override;
     void prefill_group(std::span<const CohortPrompt> members) override;

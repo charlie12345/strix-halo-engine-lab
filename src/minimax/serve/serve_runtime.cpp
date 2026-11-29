@@ -76,6 +76,10 @@ struct CohortNative {
     }
     // Lane state (the shared KV home): this rank's K / V / index rows of the slot, rank-local, no exchange.
     std::size_t state_row_bytes() const { return mm::Engine::kStateRowBytes; }
+    std::string state_layout() const {  // a share is this rank's half of the pair at this capacity and row size
+        return "minimax-kv-rows-v1 rank " + std::to_string(run.eng.rank()) + " capacity " +
+               std::to_string(run.eng.capacity()) + " row " + std::to_string(mm::Engine::kStateRowBytes);
+    }
     std::vector<std::uint8_t> export_state(std::uint32_t slot, std::uint64_t rows) {
         std::vector<std::uint8_t> bytes(static_cast<std::size_t>(rows) * mm::Engine::kStateRowBytes);
         run.eng.export_rows(slot, 0, rows, bytes.data());

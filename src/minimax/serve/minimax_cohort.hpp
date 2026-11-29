@@ -309,6 +309,32 @@ public:
             throw std::logic_error("minimax cohort: no slot state on this native");
         }
     }
+    // Lane state files (the shared KV home's disk tier): this rank's SlotImage as [prefill rows u64][bytes].
+    [[nodiscard]] std::string slot_state_layout() const {
+        if constexpr (requires { native_.state_layout(); }) return native_.state_layout();
+        else return "minimax-slot-rows-v1";
+    }
+    [[nodiscard]] std::vector<std::uint8_t> encode_slot_state(const strix::session::RankState& state) const {
+        const auto* image = static_cast<const SlotImage*>(state.owner.get());
+        if (image == nullptr) throw std::invalid_argument("minimax cohort: an empty slot state");
+        std::vector<std::uint8_t> out(8U + image->bytes.size());
+        for (unsigned b = 0; b < 8U; ++b) out[b] = static_cast<std::uint8_t>(image->prefill_rows >> (8U * b));
+        std::copy(image->bytes.begin(), image->bytes.end(), out.begin() + 8);
+        return out;
+    }
+    [[nodiscard]] strix::session::RankState decode_slot_state(std::vector<std::uint8_t> bytes) const {
+        if (bytes.size() < 8U) throw std::runtime_error("minimax cohort: a short slot state file");
+        auto image = std::make_shared<SlotImage>();
+        for (unsigned b = 0; b < 8U; ++b) image->prefill_rows |= std::uint64_t{bytes[b]} << (8U * b);
+        image->bytes.assign(bytes.begin() + 8, bytes.end());
+        if (image->bytes.size() % native_.state_row_bytes() != 0U ||
+            image->prefill_rows > image->bytes.size() / native_.state_row_bytes())
+            throw std::runtime_error("minimax cohort: a slot state file of another row size");
+        strix::session::RankState state;
+        state.bytes = image->bytes.size();
+        state.owner = std::move(image);
+        return state;
+    }
     [[nodiscard]] bool restore_slot_state(std::uint32_t slot, const strix::session::RankState& state, std::uint64_t rows) {
         check_slot(slot);
         if constexpr (requires { native_.import_state(0U, std::uint64_t{}, std::uint64_t{}, std::span<const std::uint8_t>{}); }) {

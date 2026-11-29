@@ -5,9 +5,12 @@
 // the round-1 backend calls (restore / capture) and never touches lane state.
 #include "strix/serve/cohort_lane_store.hpp"
 #include "strix/serve/cohort_session.hpp"
+#include "strix/serve/lane_state_file.hpp"
 
 #include <algorithm>
 #include <chrono>
+#include <cstring>
+#include <filesystem>
 #include <cstdint>
 #include <iostream>
 #include <map>
@@ -113,6 +116,23 @@ public:
         return true;
     }
     bool decode_rows_reusable() const override { return reusable; }
+    // lane state files: the rows as little-endian words in the shared file body
+    bool lane_state_files() const override { return true; }
+    void save_lane_state(const session::RankState& state, const std::string& file) override {
+        const auto& rows = *static_cast<const Rows*>(state.owner.get());
+        std::vector<std::uint8_t> bytes(rows.size() * sizeof(std::uint32_t));
+        if (!rows.empty()) std::memcpy(bytes.data(), rows.data(), bytes.size());
+        lane_state_file::write(file, "fake-lane-rows-v1", bytes);
+        ++saves;
+    }
+    session::RankState load_lane_state(const std::string& file) override {
+        const auto bytes = lane_state_file::read(file, "fake-lane-rows-v1");
+        auto rows = std::make_shared<Rows>(bytes.size() / sizeof(std::uint32_t));
+        if (!bytes.empty()) std::memcpy(rows->data(), bytes.data(), bytes.size());
+        ++loads;
+        return {std::shared_ptr<const Rows>(std::move(rows)), bytes.size()};
+    }
+    int saves = 0, loads = 0;
 
     bool reusable = false, decline = false, fail = false;
     std::uint64_t prompt_rows = 0, own_restores = 0, own_captures = 0, restores = 0;
@@ -376,6 +396,95 @@ void test_session_named() {
     check(refused_ids.empty() && !error.empty(), "session: a named job is refused without a turn hook");
 }
 
+// Disk tier: a turn kept by one home is saved, a fresh home (a new process) loads it, and the follow-up restores it:
+// ids == solo, and a corrupt turn file or another conversation is refused.
+void test_turn_files() {
+    const auto dir = (std::filesystem::temp_directory_path() / "strix-cohort-lane-files-test").string();
+    std::filesystem::remove_all(dir);
+    auto turn_of = [](const GenerationJob& job) -> std::shared_ptr<const CohortTurn> {
+        if (job.session_id.empty()) return {};
+        auto t = std::make_shared<CohortTurn>();
+        t->metadata = {job.session_id, "chat-v1", "one-node", ""};
+        t->max_state_bytes = 1U << 16;
+        return t;
+    };
+    CohortConfig cfg = config(nullptr);
+    cfg.prompt_share = 0.0;
+    GenerationJob first;
+    first.prompt = prompt_of(14, 5);
+    first.max_tokens = 5;
+    first.session_id = "disk";
+    std::vector<std::uint32_t> a_ids;
+    std::string error;
+    {
+        LaneBackend be(2);
+        be.reusable = true;
+        GenerationQueue queue;
+        CohortSessionHooks hooks;
+        hooks.retention = retention(true);
+        hooks.turn = turn_of;
+        CohortSession sess(queue, be, cfg, hooks);
+        auto a = queue.submit(first);
+        drain_owner(sess.runtime(), queue);
+        a_ids = finished(a, error);
+        CohortTurn turn;
+        turn.metadata = {"disk", "chat-v1", "one-node", ""};
+        turn.max_state_bytes = 1U << 16;
+        check(sess.lane_store()->save_turn(turn, dir), "files: the kept turn is saved");
+        check(be.saves == 1, "files: the backend wrote its share");
+        CohortTurn other = turn;
+        other.metadata.conversation = "none";
+        check(!sess.lane_store()->save_turn(other, dir + "-x"), "files: no turn of another conversation to save");
+    }
+    LaneBackend be(2);
+    be.reusable = true;
+    GenerationQueue queue;
+    CohortSessionHooks hooks;
+    hooks.retention = retention(true);
+    hooks.turn = turn_of;
+    CohortSession sess(queue, be, cfg, hooks);
+    CohortTurn turn;
+    turn.metadata = {"disk", "chat-v1", "one-node", ""};
+    turn.max_state_bytes = 1U << 16;
+    CohortTurn wrong = turn;
+    wrong.metadata.template_id = "chat-v2";
+    bool refused = false;
+    try {
+        (void)sess.lane_store()->load_turn(wrong, dir);
+    } catch (const std::runtime_error&) {
+        refused = true;
+    }
+    check(refused, "files: a turn saved under other metadata is refused");
+    check(sess.lane_store()->load_turn(turn, dir), "files: the saved turn loads into a fresh home");
+    check(be.loads == 1, "files: the backend read its share");
+    GenerationJob second = first;
+    second.prompt.insert(second.prompt.end(), a_ids.begin(), a_ids.end());
+    second.prompt.push_back(4);
+    auto b = queue.submit(second);
+    drain_owner(sess.runtime(), queue);
+    const auto b_ids = finished(b, error);
+    check(error.empty() && b_ids == solo(second.prompt, 5), "files: the follow-up of a loaded turn == solo");
+    check(sess.lane_store()->stats().turn_hits == 1, "files: the follow-up restored the loaded turn");
+    {   // a corrupt lane file: the load throws and admits nothing
+        std::vector<std::uint8_t> raw;
+        session::checkpoint_io::read(dir + "/lane", raw, session::checkpoint_io::DirectIo::buffered, false);
+        raw[raw.size() / 2U] ^= 0x5AU;
+        session::checkpoint_io::atomic_write(dir + "/lane", std::as_bytes(std::span(raw)));
+        LaneBackend be2(2);
+        be2.reusable = true;
+        GenerationQueue q2;
+        CohortSession s2(q2, be2, cfg, hooks);
+        bool corrupt = false;
+        try {
+            (void)s2.lane_store()->load_turn(turn, dir);
+        } catch (const std::runtime_error&) {
+            corrupt = true;
+        }
+        check(corrupt && s2.lane_store()->stats().entries == 0U, "files: a corrupt share is refused, nothing admitted");
+    }
+    std::filesystem::remove_all(dir);
+}
+
 } // namespace
 
 int main() {
@@ -387,6 +496,7 @@ int main() {
         test_restore_declined_and_failed();
         test_home_refuses_backend_without_state();
         test_session_named();
+        test_turn_files();
     } catch (const std::exception& ex) {
         std::cerr << "FAIL: unexpected exception: " << ex.what() << '\n';
         return 1;

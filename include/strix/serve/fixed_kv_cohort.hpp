@@ -2,6 +2,7 @@
 
 #include "strix/env_flags.hpp"
 #include "strix/serve/cohort_decode.hpp"
+#include "strix/serve/lane_state_file.hpp"
 #include "strix/session/kv.hpp"
 #include "strix/session/slot_rows.hpp"
 
@@ -11,6 +12,7 @@
 #include <memory>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -527,6 +529,22 @@ public:
             return CohortBackend::restore_lane(lane, state, rows);
         }
     }
+    [[nodiscard]] bool lane_state_files() const override {
+        if constexpr (kLaneFiles) return decoder_->slot_state_supported();
+        else return false;
+    }
+    void save_lane_state(const session::RankState& state, const std::string& file) override {
+        if constexpr (kLaneFiles) {
+            const auto bytes = decoder_->encode_slot_state(state);
+            lane_state_file::write(file, decoder_->slot_state_layout(), bytes);
+        } else {
+            CohortBackend::save_lane_state(state, file);
+        }
+    }
+    [[nodiscard]] session::RankState load_lane_state(const std::string& file) override {
+        if constexpr (kLaneFiles) return decoder_->decode_slot_state(lane_state_file::read(file, decoder_->slot_state_layout()));
+        else return CohortBackend::load_lane_state(file);
+    }
     [[nodiscard]] std::uint64_t lane_restore_alignment() const override {
         if constexpr (requires(const Decoder& d) { { d.restore_alignment() } -> std::convertible_to<std::uint64_t>; })
             return decoder_->restore_alignment();
@@ -651,6 +669,14 @@ private:
         { view.decode_rows_reusable() } -> std::convertible_to<bool>;
         { decoder.capture_slot_state(std::uint32_t{}, std::uint64_t{}, LaneStatePurpose{}) } -> std::same_as<session::RankState>;
         { decoder.restore_slot_state(std::uint32_t{}, state, std::uint64_t{}) } -> std::convertible_to<bool>;
+    };
+    // Lane state files: slot_state_layout() names the share's format (model, rank range, capacity ...),
+    // encode_slot_state(state) -> bytes and decode_slot_state(bytes) -> state (the shared file body is lane_state_file).
+    static constexpr bool kLaneFiles = kLaneState && requires(Decoder& decoder, const Decoder& view,
+                                                              const session::RankState& state, std::vector<std::uint8_t> bytes) {
+        { view.slot_state_layout() } -> std::convertible_to<std::string>;
+        { view.encode_slot_state(state) } -> std::same_as<std::vector<std::uint8_t>>;
+        { decoder.decode_slot_state(std::move(bytes)) } -> std::same_as<session::RankState>;
     };
     static constexpr bool kSlotGroups = requires(Decoder& decoder, const Decoder& view,
                                                  std::span<const CohortPrompt> members) {

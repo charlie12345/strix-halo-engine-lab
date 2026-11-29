@@ -62,6 +62,14 @@ session::RankState CohortBackend::capture_lane(std::uint32_t, std::uint64_t, Lan
 
 bool CohortBackend::restore_lane(std::uint32_t, const session::RankState&, std::uint64_t) { return false; }
 
+void CohortBackend::save_lane_state(const session::RankState&, const std::string&) {
+    throw std::logic_error("lane state: this cohort backend writes no lane state files");
+}
+
+session::RankState CohortBackend::load_lane_state(const std::string&) {
+    throw std::logic_error("lane state: this cohort backend reads no lane state files");
+}
+
 PrefillGroupCapacity CohortBackend::prompt_group_capacity() const {
     PrefillGroupCapacity capacity;
     capacity.members = 1;  // no grouping

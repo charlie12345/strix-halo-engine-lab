@@ -321,6 +321,13 @@ public:
     // Rows a lane-state restore may end at so the lane's next prefill tiles like the cold one (ids equal the cold
     // run): the home cuts a restored prefix to a multiple of it. 1 = any row.
     [[nodiscard]] virtual std::uint64_t lane_restore_alignment() const { return 1U; }
+    // Lane state files (the shared KV home's disk tier, CohortLaneStore::save_turn / load_turn): save_lane_state writes
+    // THIS backend's share of a state capture_lane returned to `file` (serve/lane_state_file.hpp: the backend's layout
+    // key and an integrity trailer); load_lane_state reads one back as a state restore_lane accepts. A pair backend
+    // writes / reads each rank's share on its own rank (file + ".r<rank>"). false / throw = not offered.
+    [[nodiscard]] virtual bool lane_state_files() const { return false; }
+    virtual void save_lane_state(const session::RankState& state, const std::string& file);
+    [[nodiscard]] virtual session::RankState load_lane_state(const std::string& file);
     // Read-only score for a free physical lane. Report only rows restore() can safely reuse for these traits.
     // Zero opts out. The query must neither bind the lane nor trigger a backend operation.
     [[nodiscard]] virtual std::uint64_t resident_prefix_rows(std::uint32_t, std::span<const std::uint32_t>,

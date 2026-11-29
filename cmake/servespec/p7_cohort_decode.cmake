@@ -4,6 +4,9 @@ strix_servespec_serve_sources(src/serve/cohort_decode.cpp src/serve/lane_specula
 if(TARGET strix_session_runtime)
     add_library(strix_cohort_session STATIC src/serve/cohort_session.cpp src/serve/cohort_lane_store.cpp)
     target_link_libraries(strix_cohort_session PUBLIC strix_session_runtime)
+    if(TARGET strix_state_cache)  # session/checkpoint_io (the home's disk tier)
+        target_link_libraries(strix_cohort_session PUBLIC strix_state_cache)
+    endif()
     strix_target_warnings(strix_cohort_session)
     strix_servespec_host_test(NAME strix-cohort-session-tests
         SOURCES tests/cohort_session_tests.cpp

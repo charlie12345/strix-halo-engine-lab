@@ -116,6 +116,8 @@ struct Args {
     std::optional<double> sp_error_limit;
     unsigned sp_max_bits = 4U;
     std::vector<std::string> moments, eval, heldout;
+    std::vector<std::string> moments_peer, eval_peer;
+    bool unrouted_rtn = false;
     std::size_t moments_bytes = std::numeric_limits<std::size_t>::max();
     std::vector<Rule> rules;
     std::vector<ExpertRule> experts;
@@ -161,6 +163,12 @@ Args parse(int argc, char** argv) {
         }
         else if (arg == "--moments") a.moments.push_back(value());
         else if (arg == "--eval") a.eval.push_back(value());
+        else if (arg == "--moments-peer") a.moments_peer.push_back(value());
+        else if (arg == "--eval-peer") a.eval_peer.push_back(value());
+        else if (arg == "--unrouted") {
+            if (value() != "rtn") throw std::invalid_argument("--unrouted takes rtn");
+            a.unrouted_rtn = true;
+        }
         else if (arg == "--plan") a.plan = value();
         else if (arg == "--sp-layer-map") a.layer_map = value();
         else if (arg == "--sp-plan-out") a.sensitivity_plan = value();
@@ -226,6 +234,12 @@ Args parse(int argc, char** argv) {
         throw std::invalid_argument("need --storage or --inkling-experts rules, or --plan");
     if (!a.eval.empty() && a.eval.size() != a.moments.size())
         throw std::invalid_argument("need one --eval file for each --moments file");
+    if (!a.moments_peer.empty() && a.moments_peer.size() != a.moments.size())
+        throw std::invalid_argument("need one --moments-peer file for each --moments file");
+    if (!a.eval_peer.empty() && a.eval_peer.size() != a.eval.size())
+        throw std::invalid_argument("need one --eval-peer file for each --eval file");
+    if (a.unrouted_rtn && a.sp_error_limit)
+        throw std::invalid_argument("--unrouted rtn cannot score a sensitivity plan");
     if (a.moments.empty() && a.compare) throw std::invalid_argument("--compare requires --moments");
     if (!a.moments.empty() && a.heldout.empty())
         throw std::invalid_argument("moments require at least one --heldout gate manifest");
@@ -559,6 +573,9 @@ constexpr std::string_view kUsage =
     "  --inkling-experts LAYERS=sp2|sp3[/sp2|sp3]  select whole physical layers (gate_up/down)\n"
     "  --moments FILE           activation moments (repeatable); --moments-bytes N caps the bytes read\n"
     "  --eval FILE / --heldout FILE   scoring inputs (repeatable)\n"
+    "  --moments-peer FILE / --eval-peer FILE   rank-1 moments for each rank-0 input\n"
+    "  --unrouted rtn           round matrices without attributed rows and omit their proxy score\n"
+    "  --pack-identity PACK     print the identity a consumer pins (standalone)\n"
     "  --out FILE               calibrated pack; --checked-role ROLE checks one projection role of it\n"
     "  --report FILE            per-matrix numerical report\n"
     "  --technique NAME --damp X --threads N --compare --proxy-stride N --table fixed|auto\n"
@@ -575,6 +592,15 @@ int main(int argc, char** argv) {
             return 0;
         }
     try {
+        // --pack-identity PACK: the identity a consumer pins (SHA-256 of the header and payloads, or the checked digest).
+        if (argc == 3 && std::string_view(argv[1]) == "--pack-identity") {
+            wei::LowbitPack pack;
+            if (const auto status = wei::LowbitPack::inspect(argv[2], pack); !status) throw std::runtime_error(status.detail);
+            constexpr char hex[] = "0123456789abcdef";
+            for (const auto byte : pack.identity().bytes) std::cout << hex[byte >> 4U] << hex[byte & 15U];
+            std::cout << '\n';
+            return 0;
+        }
         const auto args = parse(argc, argv);
         const auto t0 = std::chrono::steady_clock::now();
         wei::PackCheckpoint checkpoint;
@@ -642,6 +668,7 @@ int main(int argc, char** argv) {
             return item.second.technique != Technique::rtn;
         });
         double total_rtn = 0.0, total_sel = 0.0;
+        std::size_t unrouted = 0;
         const auto process = [&](Selection& selection, const wei::calib::InputMoments* input,
                                  const wei::calib::InputMoments* held, const std::vector<float>& importance,
                                  const std::vector<float>& factor, const std::vector<std::uint8_t>& dead) {
@@ -680,13 +707,13 @@ int main(int argc, char** argv) {
             const bool fit = is_sp(format) && args.table_auto;
             std::vector<Arm> arms{{format, fit, Technique::rtn}};
             if (selection.technique != Technique::rtn) arms.push_back({format, fit, selection.technique});
-            if (args.compare && !is_sp(format)) {
+            if (held && args.compare && !is_sp(format)) {
                 for (const auto tech : {Technique::importance, Technique::feedback, Technique::both})
                     if (tech != selection.technique) arms.push_back({format, false, tech});
                 const Format other = format == Format::q4 ? Format::q6 : Format::q4;
                 arms.push_back({other, false, Technique::rtn});
                 if (selection.technique != Technique::rtn) arms.push_back({other, false, selection.technique});
-            } else if (args.compare) {  // SP: the other table mode and the incumbent q4_g64, rtn and the technique
+            } else if (held && args.compare) {  // SP: the other table mode and the incumbent q4_g64, rtn and the technique
                 arms.push_back({format, !fit, Technique::rtn});
                 if (selection.technique != Technique::rtn) arms.push_back({format, !fit, selection.technique});
                 arms.push_back({Format::q4, false, Technique::rtn});
@@ -742,7 +769,7 @@ int main(int argc, char** argv) {
             for (const auto& manifest : args.heldout) heldout.add_manifest(manifest);
             for (std::size_t layer = 0; layer < args.moments.size(); ++layer) {
                 const auto& fit_path = args.moments[layer];
-                const auto cal = [&] {
+                auto cal = [&] {
                     if (!checked_calibration)
                         return wei::calib::MomentSet::read(fit_path, args.moments_bytes);
                     std::shared_ptr<const wei::Source> fit;
@@ -765,9 +792,40 @@ int main(int argc, char** argv) {
                     calibration = {hash.finish()};
                     return result;
                 }();
+                if (!args.moments_peer.empty()) {
+                    const auto& peer_path = args.moments_peer[layer];
+                    const auto peer_limit = args.moments_bytes - cal.moment_bytes();
+                    const auto peer = [&] {
+                        if (!checked_calibration) return wei::calib::MomentSet::read(peer_path, peer_limit);
+                        std::shared_ptr<const wei::Source> source;
+                        if (const auto status = wei::open_source(peer_path, source); !status)
+                            throw std::runtime_error("open peer moments: " + status.detail);
+                        auto stream = wei::source_stream(source);
+                        auto moments = wei::calib::MomentSet::read(*stream, peer_path, peer_limit);
+                        wei::Digest256 digest{};
+                        if (const auto status = wei::digest_slice({source, {0, source->size()}}, digest); !status)
+                            throw std::runtime_error("digest peer moments: " + status.detail);
+                        strix::core::Sha256 hash;
+                        constexpr std::string_view tag = "strix-pack-calibration-peer@1";
+                        hash.update(tag.data(), tag.size());
+                        hash.update(calibration.bytes.data(), calibration.bytes.size());
+                        hash.update(digest.bytes.data(), digest.bytes.size());
+                        calibration = {hash.finish()};
+                        return moments;
+                    }();
+                    cal = wei::calib::MomentSet::join_rank_parts(cal, peer, args.moments_bytes);
+                }
                 std::optional<wei::calib::MomentSet> eval;
-                if (!args.eval.empty())
-                    eval.emplace(wei::calib::MomentSet::read(args.eval[layer], args.moments_bytes - cal.moment_bytes()));
+                if (!args.eval.empty()) {
+                    const auto eval_limit = args.moments_bytes - cal.moment_bytes();
+                    eval.emplace(wei::calib::MomentSet::read(args.eval[layer], eval_limit));
+                    if (!args.eval_peer.empty()) {
+                        const auto peer_eval = wei::calib::MomentSet::read(
+                            args.eval_peer[layer], eval_limit - eval->moment_bytes());
+                        auto joined = wei::calib::MomentSet::join_rank_parts(*eval, peer_eval, eval_limit);
+                        eval.emplace(std::move(joined));
+                    }
+                }
                 wei::calib::require_separation(cal.provenance(), eval ? &eval->provenance() : nullptr, heldout);
                 if (eval && args.moments.size() > 1U) {
                     all_cal.merge(cal.provenance());
@@ -797,6 +855,21 @@ int main(int argc, char** argv) {
                     if (!held) throw std::runtime_error("evaluation statistics lack " + input.name);
                     if (sensitivity && held->consumers != input.consumers)
                         throw std::runtime_error(input.name + ": evaluation and calibration list different consumers");
+                    // --unrouted rtn: an input no fit (or evaluation) row reached (a routed expert the windows never
+                    // selected) codes its matrices by rounding, without a proxy score, instead of refusing the pack.
+                    const auto attributed = [](const wei::calib::InputMoments& m) {
+                        std::uint64_t n = 0;
+                        for (const auto r : m.window_rows) n += r;
+                        return m.rows != 0U && n != 0U;
+                    };
+                    if (args.unrouted_rtn && (!attributed(input) || !attributed(*held))) {
+                        for (auto* item : inputs) {
+                            item->technique = Technique::rtn;
+                            process(*item, nullptr, nullptr, {}, {}, {});
+                        }
+                        ++unrouted;
+                        continue;
+                    }
                     wei::calib::require_rows(input, "calibration");
                     wei::calib::require_rows(*held, eval ? "evaluation" : "calibration");
                     const bool needs_factor = std::ranges::any_of(inputs, [&](const Selection* item) {
@@ -831,6 +904,7 @@ int main(int argc, char** argv) {
             report.close();
             if (!report) throw std::runtime_error("cannot finish report " + args.report);
         }
+        if (unrouted != 0U) std::cerr << "unrouted inputs coded by rounding " << unrouted << '\n';
         if (sensitivity) {
             sensitivity->write(args.sensitivity_plan, selected);
             std::cout << "strix-lowbit-calib-pack/v1 sensitivity matrices " << selected.size()

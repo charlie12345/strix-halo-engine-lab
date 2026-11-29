@@ -339,34 +339,35 @@ void placement_tests(const std::filesystem::path& root) {
     changed.tier = strix::profile::Name::turbo;
     verify(changed, md::Form::tensor);
     changed = query;
+    // FAST / TURBO decode without a winning receipt: the pair_decode_fast regime (whole-model TP, measured on the pair).
     changed.execution.receipt = nullptr;
-    verify(changed, md::Form::layers);
+    verify(changed, md::Form::tensor);
     changed = query;
     changed.execution.pair = "different-pair";
-    verify(changed, md::Form::layers);
+    verify(changed, md::Form::tensor);
     changed = query;
     changed.execution.link = "usb4auto/staged";
-    verify(changed, md::Form::layers);
+    verify(changed, md::Form::tensor);
     changed = query;
     changed.execution.layout = "different-layout";
-    verify(changed, md::Form::layers);
+    verify(changed, md::Form::tensor);
     changed = query;
     changed.execution.context = 4096;
-    verify(changed, md::Form::layers);
+    verify(changed, md::Form::tensor);
     changed = query;
     changed.prompt_rows = 513;
-    verify(changed, md::Form::layers);
+    verify(changed, md::Form::tensor);
     changed = query;
     changed.execution.decode_tokens = 16;
-    verify(changed, md::Form::layers);
+    verify(changed, md::Form::tensor);
     changed = query;
     changed.devices = 1;
     verify(changed, md::Form::single);
     receipt.speedup = 1.01;
-    verify(query, md::Form::layers);
+    verify(query, md::Form::tensor);
     receipt.speedup = 1.5;
     receipt.single_speedup = 0.95;
-    verify(query, md::Form::layers);
+    verify(query, md::Form::tensor);
 }
 
 void admission_tests() {

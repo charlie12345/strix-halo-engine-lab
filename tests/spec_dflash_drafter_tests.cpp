@@ -1,5 +1,7 @@
 // Host invariants of the shared block-diffusion drafter (strix::spec::dflash).
 #include "strix/spec/dflash_drafter.hpp"
+#include "strix/serve/json.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/token_sampling.hpp"
 #include "../src/spec/dflash_rows.hpp"
 
@@ -150,13 +152,20 @@ Draft run(const Config& c, std::unique_ptr<Weights> w, Target& target, const std
 }
 
 // A drafter directory written from synthetic weights (BF16 safetensors + config.json): the device loader's host half.
-std::filesystem::path write_drafter_dir(const Config& c, const std::string& config_text, std::uint64_t seed) {
-    const auto dir = std::filesystem::temp_directory_path() / ("strix-dflash-test-" + std::to_string(seed));
+std::filesystem::path write_drafter_dir(const Config& c, const std::string& config_text, std::uint64_t seed,
+                                        bool embedded = false) {
+    const auto dir = std::filesystem::temp_directory_path() / ("strix-dflash-test-" + std::to_string(seed) + (embedded ? "-packed" : ""));
     std::filesystem::create_directories(dir);
     std::ofstream(dir / "config.json", std::ios::binary) << config_text;
     const auto weights = synthetic_weights(c, seed);
     std::string header = "{";
     std::vector<std::uint16_t> data;
+    if (embedded) {
+        const auto encoded = strix::serve::Json(config_text).dump();
+        header += "\"__metadata__\":{\"" + std::string(embedded_config_key) + "\":" + encoded +
+                  "},\"target.weight\":{\"dtype\":\"BF16\",\"shape\":[1],\"data_offsets\":[0,2]}";
+        data.push_back(0U);
+    }
     for (const auto& [name, extents] : inventory(c)) {
         const auto v = weights->tensor(name);
         const auto first = data.size() * 2U;
@@ -167,7 +176,7 @@ std::filesystem::path write_drafter_dir(const Config& c, const std::string& conf
         }
         std::string shape;
         for (const auto e : extents) shape += (shape.empty() ? "" : ",") + std::to_string(e);
-        header += (header.size() > 1 ? "," : "") + std::string("\"") + name + "\":{\"dtype\":\"BF16\",\"shape\":[" + shape +
+        header += (header.size() > 1 ? "," : "") + std::string("\"") + (embedded ? std::string(embedded_prefix) : std::string{}) + name + "\":{\"dtype\":\"BF16\",\"shape\":[" + shape +
                   "],\"data_offsets\":[" + std::to_string(first) + "," + std::to_string(data.size() * 2U) + "]}";
     }
     header += "}";
@@ -359,8 +368,23 @@ int main() {
         check(all && !clobber.empty(), "resident plan binds every inventory tensor by name");
         const auto host_weights = load_weights(c, dir);
         check(host_weights->tensor("norm.weight").size() == c.hidden, "host loader reads the same directory");
+        const auto embedded_dir = write_drafter_dir(c, text, 42U, true);
+        const auto packed = embedded_dir / "model.safetensors";
+        const auto asset = open_asset(packed);
+        const auto packed_weights = load_weights(asset.config, packed);
+        for (const auto& [name, shape] : inventory(c))
+            check(std::ranges::equal(host_weights->tensor(name), packed_weights->tensor(name)),
+                  "embedded BF16 tensor bytes and relative offsets");
+        check(!asset.tensors.find("target.weight"), "the drafter cannot bind outside its namespace");
+        const auto source = resolve_asset({.speculating = true}, packed, "missing").source;
+        check(source == (strix::envcfg::flag("STRIX_DFLASH_EMBEDDED", false, strix::EnvFlagMatch::exact)
+                ? strix::spec::DrafterSource::embedded : strix::spec::DrafterSource::absent),
+              "automatic embedded discovery follows its startup switch");
+        check(resolve_asset({.off = true, .speculating = true}, packed, "missing").source ==
+                  strix::spec::DrafterSource::off, "explicit off takes precedence over an embedded drafter");
         std::error_code ignored;
         std::filesystem::remove_all(dir, ignored);
+        std::filesystem::remove_all(embedded_dir, ignored);
     }
     if (failures == 0) std::puts("PASS strix-spec-dflash-tests");
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;

@@ -12,8 +12,10 @@ namespace {
 using Extents = std::initializer_list<std::uint64_t>;
 using weight::Error;
 
-weight::TensorSchema text_schema(std::span<const MiniTextTensorSpec> specs) {
-    return {weight::Container::safetensors, "safetensors@1", specs, "model.visual."};
+weight::TensorSchema text_schema(std::span<const MiniTextTensorSpec> specs, const weight::TensorIndex& index) {
+    const auto auxiliary = weight::tensor_metadata(index, weight::dflash_config_metadata)
+        ? weight::dflash_tensor_namespace : std::string_view{};
+    return {weight::Container::safetensors, "safetensors@1", specs, "model.visual.", auxiliary};
 }
 
 }  // namespace
@@ -132,7 +134,7 @@ std::vector<MiniTextTensorSpec> mini_text_tensor_schema() {
 weight::Status validate_mini_text_checkpoint(const weight::TensorIndex& index, MiniCheckpointSummary& out) {
     const auto specs = mini_text_tensor_schema();
     weight::TensorSchemaSummary summary;
-    if (const auto status = weight::validate_tensor_schema(index, text_schema(specs), summary); !status)
+    if (const auto status = weight::validate_tensor_schema(index, text_schema(specs, index), summary); !status)
         return status;
     out = {summary.tensors, summary.ignored_tensors, summary.bytes};
     return {Error::ok, {}};
@@ -143,13 +145,17 @@ weight::Status validate_mini_checkpoint_index(const weight::TensorIndex& index, 
 }
 
 weight::Status MiniTextWeights::open(const std::string& path) {
-    const auto specs = mini_text_tensor_schema();
-    return tensors_.open_safetensors(path, text_schema(specs));
+    std::shared_ptr<const weight::Source> source;
+    if (const auto status = weight::open_source(path, source); !status) return status;
+    weight::TensorIndex index;
+    if (const auto status = weight::index_safetensors(std::move(source), index); !status) return status;
+    return bind(std::move(index));
 }
 
 weight::Status MiniTextWeights::bind(weight::TensorIndex index) {
     const auto specs = mini_text_tensor_schema();
-    return tensors_.bind(std::move(index), text_schema(specs));
+    const auto schema = text_schema(specs, index);
+    return tensors_.bind(std::move(index), schema);
 }
 
 weight::Status MiniTextWeights::expert_layer(unsigned physical, MiniExpertProjection projection,

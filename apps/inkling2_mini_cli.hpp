@@ -27,7 +27,7 @@ struct Options {
     const char* host_pack{};
     const char* host_pack_hot{};
     bool dspark_off{};  // --dspark off: no drafter, not even the model's sidecar under auto
-    const char* dflash{};  // --dflash DIR: the block-diffusion drafter directory (config.json + model.safetensors)
+    const char* dflash{};  // --dflash PATH: drafter directory or checkpoint with an embedded drafter
     bool dflash_off{};     // --dflash off: no block drafter, not even the registry's directory beside the model
     const char* gate_manifest{};
     const char* gate_out{};

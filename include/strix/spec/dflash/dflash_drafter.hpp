@@ -24,6 +24,7 @@
 //     (its probability is returned: the lossless acceptance rule needs q of the drafted token and q's support).
 
 #include "strix/spec/block/block_parallel.hpp"
+#include "strix/spec/draft/drafter_source.hpp"
 #include "strix/weight/resident_slices.hpp"
 #include "strix/weight/tensor_access.hpp"
 
@@ -59,8 +60,13 @@ struct Config {
 
 // Every tensor the forward reads: name -> extents (row-major, the file's order).
 [[nodiscard]] std::vector<std::pair<std::string, std::vector<std::uint64_t>>> inventory(const Config& config);
-// The drafter directory's config.json.
-[[nodiscard]] Config load_config(const std::filesystem::path& dir);
+// A directory contains config.json and model.safetensors. A model file can
+// carry the same JSON as metadata and the drafter tensors under this namespace.
+inline constexpr std::string_view embedded_config_key = weight::dflash_config_metadata;
+inline constexpr std::string_view embedded_prefix = weight::dflash_tensor_namespace;
+[[nodiscard]] Config load_config(const std::filesystem::path& path);
+[[nodiscard]] ResolvedDrafter resolve_asset(const DrafterRequest&, const std::filesystem::path& checkpoint,
+                                            std::string_view directory_name);
 // The checked schema of model.safetensors (every inventory() tensor, BF16), shared by the host and device loaders.
 // weight::TensorSchema is a view (a span of specs): this owns the specs; view() is valid while the Schema lives.
 struct Schema {
@@ -70,6 +76,13 @@ struct Schema {
 [[nodiscard]] Schema schema(const Config& config);
 // model.safetensors of a drafter directory opened against schema(config) (throws with the reader's reason).
 [[nodiscard]] weight::TensorLookup open_lookup(const Config& config, const std::filesystem::path& dir);
+struct Asset {
+    Config config;
+    weight::TensorLookup tensors;
+};
+
+[[nodiscard]] Asset open_asset(const std::filesystem::path& path);
+
 // The resident slice plan of every inventory() tensor of `lookup` (the device loader's input). The plan copies the names
 // it keeps; the inventory it reads them from lives for the whole call.
 [[nodiscard]] weight::ResidentSlicePlan resident_plan(const Config& config, const weight::TensorLookup& lookup,

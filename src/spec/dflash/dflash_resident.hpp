@@ -172,8 +172,12 @@ struct AtResidentAnchor {
 // The drafter's config.json + model.safetensors, resident (BF16, the file's tensors by name).
 class ResidentWeights {
 public:
-    ResidentWeights(const std::filesystem::path& dir, device_ops::gpu::Stream stream)
-        : config_(load_config(dir)), lookup_(open_lookup(config_, dir)), plan_(resident_plan(config_, lookup_, 256U)),
+    ResidentWeights(const std::filesystem::path& path, device_ops::gpu::Stream stream)
+        : ResidentWeights(open_asset(path), stream) {}
+
+private:
+    ResidentWeights(Asset asset, device_ops::gpu::Stream stream)
+        : config_(std::move(asset.config)), lookup_(std::move(asset.tensors)), plan_(resident_plan(config_, lookup_, 256U)),
           storage_(plan_.bytes()),
           tensors_(weight::ResidentSlices::bind(plan_, storage_.span())) {
 #if defined(__HIPCC__)
@@ -186,6 +190,7 @@ public:
         device_ops::gpu::synchronize(stream);
     }
 
+public:
     [[nodiscard]] const Config& config() const noexcept { return config_; }
     [[nodiscard]] const std::uint16_t* get(const std::string& name) const { return tensors_.bf16(name).data(); }
     [[nodiscard]] const std::uint16_t* layer(unsigned l, const char* rest) const {

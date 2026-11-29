@@ -1,4 +1,5 @@
 #include "strix/spec/dflash/dflash_drafter.hpp"
+#include "strix/env_flags.hpp"
 
 #include "ops/rope/rope.hpp"
 #include "strix/serve/json.hpp"
@@ -203,9 +204,57 @@ std::vector<std::pair<std::string, std::vector<std::uint64_t>>> inventory(const 
     return out;
 }
 
-Config load_config(const std::filesystem::path& dir) {
-    std::ifstream file(dir / "config.json", std::ios::binary);
-    if (!file) throw std::runtime_error("DFlash: cannot read " + (dir / "config.json").string());
+namespace {
+constexpr std::size_t max_embedded_config_bytes = 64U * 1024U;
+
+weight::Status index_asset_file(const std::filesystem::path& path, weight::TensorIndex& index) {
+    std::shared_ptr<const weight::Source> source;
+    if (const auto status = weight::open_source(path.string(), source); !status) return status;
+    return weight::index_safetensors(std::move(source), index);
+}
+
+weight::TensorIndex embedded_index(const std::filesystem::path& path) {
+    weight::TensorIndex index;
+    if (const auto status = index_asset_file(path, index); !status)
+        throw std::runtime_error("DFlash weights: " + status.detail);
+    return index;
+}
+
+Config embedded_config(const weight::TensorIndex& index) {
+    const auto* text = weight::tensor_metadata(index, embedded_config_key);
+    if (!text || text->empty() || text->size() > max_embedded_config_bytes)
+        throw std::runtime_error("DFlash: missing or invalid embedded config");
+    return Config::from_json_text(*text);
+}
+
+weight::TensorLookup embedded_lookup(const Config& config, weight::TensorIndex index) {
+    const auto owned = schema(config);
+    std::erase_if(index.tensors, [](const auto& tensor) { return !tensor.name.starts_with(embedded_prefix); });
+    for (auto& tensor : index.tensors) tensor.name.erase(0, embedded_prefix.size());
+    weight::TensorLookup lookup;
+    if (const auto status = lookup.bind(std::move(index), owned.view()); !status)
+        throw std::runtime_error("DFlash weights: " + status.detail);
+    return lookup;
+}
+}  // namespace
+
+ResolvedDrafter resolve_asset(const DrafterRequest& request, const std::filesystem::path& checkpoint,
+                              std::string_view directory_name) {
+    auto found = resolve_drafter_dir(request, checkpoint, directory_name);
+    if (found.source != DrafterSource::absent && found.source != DrafterSource::beside_model) return found;
+    static const bool enabled = envcfg::flag("STRIX_DFLASH_EMBEDDED", false, EnvFlagMatch::exact);
+    if (!enabled || checkpoint.extension() != ".safetensors") return found;
+    weight::TensorIndex index;
+    if (index_asset_file(checkpoint, index) && weight::tensor_metadata(index, embedded_config_key))
+        return {checkpoint.string(), DrafterSource::embedded, {}};
+    return found;
+}
+
+Config load_config(const std::filesystem::path& path) {
+    std::error_code error;
+    if (std::filesystem::is_regular_file(path, error)) return embedded_config(embedded_index(path));
+    std::ifstream file(path / "config.json", std::ios::binary);
+    if (!file) throw std::runtime_error("DFlash: cannot read " + (path / "config.json").string());
     std::ostringstream text;
     text << file.rdbuf();
     return Config::from_json_text(text.str());
@@ -217,12 +266,32 @@ Schema schema(const Config& config) {
     return out;
 }
 
-weight::TensorLookup open_lookup(const Config& config, const std::filesystem::path& dir) {
+weight::TensorLookup open_lookup(const Config& config, const std::filesystem::path& path) {
+    std::error_code error;
+    if (std::filesystem::is_regular_file(path, error)) {
+        auto index = embedded_index(path);
+        if (!weight::tensor_metadata(index, embedded_config_key))
+            throw std::runtime_error("DFlash: missing embedded config");
+        return embedded_lookup(config, std::move(index));
+    }
     const auto owned = schema(config);  // the schema view must outlive the open
     weight::TensorLookup lookup;
-    if (const auto status = lookup.open_safetensors((dir / "model.safetensors").string(), owned.view()); !status)
+    if (const auto status = lookup.open_safetensors((path / "model.safetensors").string(), owned.view()); !status)
         throw std::runtime_error("DFlash weights: " + status.detail);
     return lookup;
+}
+
+Asset open_asset(const std::filesystem::path& path) {
+    std::error_code error;
+    if (std::filesystem::is_regular_file(path, error)) {
+        auto index = embedded_index(path);
+        auto config = embedded_config(index);
+        auto tensors = embedded_lookup(config, std::move(index));
+        return {std::move(config), std::move(tensors)};
+    }
+    auto config = load_config(path);
+    auto tensors = open_lookup(config, path);
+    return {std::move(config), std::move(tensors)};
 }
 
 weight::ResidentSlicePlan resident_plan(const Config& config, const weight::TensorLookup& lookup, std::size_t alignment) {

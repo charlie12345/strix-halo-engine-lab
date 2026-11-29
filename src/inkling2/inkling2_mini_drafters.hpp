@@ -12,7 +12,7 @@
 
 #include "strix/model_data/inkling2_mini.hpp"
 #include "strix/spec/chain_arm.hpp"
-#include "strix/spec/drafter_source.hpp"
+#include "strix/spec/dflash_drafter.hpp"
 #include "inkling2_mini_weight_options.hpp"
 
 #include <filesystem>
@@ -60,7 +60,7 @@ using MiniDrafterProblem = std::function<std::string(const std::filesystem::path
                                                         const MiniDrafterProblem& dspark_problem) {
     namespace data = model_data::inkling2_mini::drafter::policy;
     const auto validated = [](spec::ResolvedDrafter found, const MiniDrafterProblem& problem) {
-        if (found.source == spec::DrafterSource::beside_model && problem)
+        if ((found.source == spec::DrafterSource::beside_model || found.source == spec::DrafterSource::embedded) && problem)
             if (auto reason = problem(found.path); !reason.empty())
                 return spec::decline_drafter(found, std::move(reason));
         return found;
@@ -68,7 +68,7 @@ using MiniDrafterProblem = std::function<std::string(const std::filesystem::path
     const bool block_named = !request.dflash.empty(), dspark_named = !request.dspark.empty();
     MiniDrafters drafters;
     drafters.block = validated(
-        spec::resolve_drafter_dir(
+        spec::dflash::resolve_asset(
             {.file = request.dflash,
              .off = request.dflash_off ||
                     (!block_named && (!request.block_by_default || request.dspark_off || dspark_named)),

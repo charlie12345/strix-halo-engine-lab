@@ -20,7 +20,7 @@
 
 namespace strix::spec {
 
-enum class DrafterSource { off, explicit_file, beside_model, absent, rejected, context, not_requested };
+enum class DrafterSource { off, explicit_file, beside_model, absent, rejected, context, not_requested, embedded };
 
 struct DrafterRequest {
     std::string_view file{};   // an explicit drafter file (empty: none given)
@@ -40,6 +40,7 @@ struct ResolvedDrafter {
     case DrafterSource::off: return "off";
     case DrafterSource::explicit_file: return "explicit";
     case DrafterSource::beside_model: return "beside-model";
+    case DrafterSource::embedded: return "embedded";
     case DrafterSource::absent: return "absent";
     case DrafterSource::rejected: return "rejected";
     case DrafterSource::context: return "context";
@@ -85,8 +86,8 @@ struct ResolvedDrafter {
 // A sidecar found beside the model that the model's loader cannot use (unreadable, wrong schema): the run keeps its
 // context drafts and says why. An explicit file is not declined (its loader error stands).
 [[nodiscard]] inline ResolvedDrafter decline_drafter(const ResolvedDrafter& drafter, std::string reason) {
-    if (drafter.source != DrafterSource::beside_model)
-        throw std::logic_error("only a drafter found beside the model is declined");
+    if (drafter.source != DrafterSource::beside_model && drafter.source != DrafterSource::embedded)
+        throw std::logic_error("only an automatically discovered drafter is declined");
     return {{}, DrafterSource::rejected, std::move(reason)};
 }
 

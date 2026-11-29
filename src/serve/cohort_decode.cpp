@@ -1761,6 +1761,16 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         for (std::size_t k = 0; k < n; ++k) step_emitted += round.decode[k].chosen.size();
         end_lane_select(decode_ms + spec_ms);
     }
+    if (config_.trace_steps) {  // the row plan's calibration: offered / bought rows, expected vs kept ids, priced ms
+        std::uint32_t offered = 0, kept = 0;
+        for (std::size_t k = 0; k < n; ++k) offered += demands[k].max_rows, kept += keep[k];
+        const CycleCost priced = fitted_cost(sums_, config_, static_cast<std::uint32_t>(n));
+        std::fprintf(stderr,
+                     "cohort-trace round lanes %zu offered %u rows %u expected %.3f kept %u ms %.3f fixed_ms %.2f "
+                     "row_ms %.3f lane_ms %.3f\n",
+                     n, offered, total_rows, rp.expected_tokens, kept, decode_ms, priced.fixed_ms, priced.row_ms,
+                     priced.lane_ms);
+    }
 
     for (std::size_t k = 0; k < n; ++k) {
         Lane& l = *run[k];

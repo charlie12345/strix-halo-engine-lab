@@ -1,6 +1,7 @@
 #include "strix/cohort_step_plan.hpp"
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <functional>
 #include <map>
 #include <memory>
@@ -242,6 +243,26 @@ void check_joint_plan() {
     require((strix::cohort_draft_rows_by_live(16U, 8U, 8U) == std::vector<std::uint32_t>{7, 3, 3, 3, 1, 1, 1, 1}));
     require((strix::cohort_draft_rows_by_live(8U, 8U, 4U) == std::vector<std::uint32_t>{7, 3, 1, 1}));
     require(strix::cohort_draft_rows_by_live(32U, 8U, 16U).back() == 1U);
+    // The priced decoder's draft budget (serve cohort route): one widest cohort step unless STRIX_COHORT_ROWS is set.
+    // Its table equals the joint table up to 4 live lanes; from 5 lanes a full round holds at most one step of rows.
+    {
+        const auto priced = strix::cohort_priced_rows();
+        if (std::getenv("STRIX_COHORT_ROWS") == nullptr) require(priced == strix::cohort_step_rows());
+        else require(priced == strix::cohort_joint_rows());
+        const auto table = strix::cohort_draft_rows_by_live(std::max(priced, 16U), 8U, 8U);
+        const auto joint = strix::cohort_draft_rows_by_live(32U, 8U, 8U);
+        if (priced == 16U) {
+            require(std::equal(table.begin(), table.begin() + 4, joint.begin()));
+            for (std::uint32_t live = 5; live <= 8; ++live) {
+                const std::vector<std::uint32_t> full(live, table[live - 1U] + 1U);
+                require(table[live - 1U] + 1U == 2U);
+                const auto p = shared_plan(full, std::max(priced, 2U * live), book);
+                // one budget group of at most one step of rows (16); at 8 lanes exactly one shared step
+                require(p.size() == 1U && 2U * live <= 16U);
+                if (live == 8U) require(p[0].size() == 1U && p[0][0].members.size() == live);
+            }
+        }
+    }
     require(strix::cohort_budget_groups(std::vector<std::uint32_t>{8, 8, 8, 8, 4, 2, 0}, 32U) ==
             (std::vector<std::vector<std::size_t>>{{0, 1, 2, 3}, {4, 5}}));
     std::cout << "joint plan: " << cases << " cases equal the former inline plan, " << shared_steps << " shared steps\n";

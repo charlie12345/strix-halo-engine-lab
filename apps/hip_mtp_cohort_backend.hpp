@@ -35,11 +35,12 @@ namespace strix::decode_cli {
 class HipMtpCohortBackend final : public serve::CohortBackend {
 public:
     static constexpr std::uint32_t kOwnerRows = 8;  // the largest prefix owner: one lane's window at most
-    // Draft rows per lane by live lanes (serve::CohortConfig::max_draft_by_live) = the private joint cycle's capacity:
-    // a cycle of at most max(cohort_joint_rows(), 2 * lanes) rows (32 by default; STRIX_COHORT_ROWS=16) on owners of
-    // at most 8 rows (strix::cohort_draft_rows_by_live), planned in cohort steps like the joint cycle (plan_pass).
+    // Draft rows per lane by live lanes (serve::CohortConfig::max_draft_by_live): a round of at most
+    // max(cohort_priced_rows(), 2 * lanes) rows (one 16-row cohort step by default; STRIX_COHORT_ROWS=32 = the joint
+    // cycle's budget) on owners of at most 8 rows (strix::cohort_draft_rows_by_live), planned in cohort steps like the
+    // joint cycle (plan_pass). The decoder buys rows by price inside it.
     [[nodiscard]] static std::vector<std::uint32_t> draft_rows_by_live(std::uint32_t lanes) {
-        return cohort_draft_rows_by_live(std::max(cohort_joint_rows(), 2U * lanes), kOwnerRows, lanes);
+        return cohort_draft_rows_by_live(std::max(cohort_priced_rows(), 2U * lanes), kOwnerRows, lanes);
     }
 
     HipMtpCohortBackend(MtpBatchRunner& runner, std::uint32_t max_positions)

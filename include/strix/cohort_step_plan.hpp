@@ -103,6 +103,18 @@ inline std::uint32_t cohort_joint_rows() {
     }();
     return rows;
 }
+// The draft budget of a decoder that buys draft rows by price (the serve cohort route's max_draft_by_live): one
+// widest cohort step (cohort_step_rows(), 16 by default), so from 5 live lanes on a round is one weight pass of the
+// expert union instead of 2-4 steps; at most 4 lanes the table equals the joint budget's. STRIX_COHORT_ROWS set
+// (16 | 32) overrides it (32 = the joint cycle's budget, the former table). The joint cycle keeps cohort_joint_rows().
+inline std::uint32_t cohort_priced_rows() {
+    static const std::uint32_t rows = [] {
+        char buffer[8]{};
+        if (detail::cohort_setting("STRIX_COHORT_ROWS", buffer)) return cohort_joint_rows();
+        return cohort_step_rows();
+    }();
+    return rows;
+}
 // A budget group of at most 8 rows runs the default small plan (STRIX_COHORT_SMALL_DEFAULT=1|0, default cohort_auto()).
 inline bool cohort_small_default() {
     static const bool enabled = [] {

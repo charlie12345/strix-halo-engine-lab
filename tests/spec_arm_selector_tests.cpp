@@ -545,6 +545,7 @@ void test_fast_exit() {
     // an active arm that turns dry hands back to arm 0 after exit_after passes
     sp::ArmSelectorConfig c2 = cfg;
     c2.switch_in = 1.0;
+    c2.drop = 0.01;  // no regime probe: the dry active arm leaves by the fast exit once it is losing to the base
     sp::ArmSelector s2(c2);
     s2.add("lookup");
     s2.add("dspark");
@@ -553,12 +554,12 @@ void test_fast_exit() {
     for (std::uint32_t i = 0; i < 200 && s2.exits() == 0U; ++i) {
         const auto arm = s2.begin_pass();
         if (arm == 1U && s2.active() == 1U && s2.probing() == sp::ArmSelector::kNone) dry = true;
-        const bool good = arm == 1U && !dry;
+        const bool good = arm == 0U || !dry;  // the base emits 3 tokens per 40 ms pass: the dry block arm loses to it
         if (arm == 1U && dry) ++dry_passes;
         s2.end_pass(arm, good ? std::span<const std::uint32_t>(three) : std::span<const std::uint32_t>(one),
                     arm == 1U ? 20.0 : 40.0);
     }
-    AS_CHECK(s2.exits() == 1U && s2.active() == 0U && dry_passes == c2.exit_after,
+    AS_CHECK(s2.exits() == 1U && s2.active() == 0U && dry_passes >= c2.exit_after && dry_passes < 40U,
              "active exit: exits %llu dry %u", static_cast<unsigned long long>(s2.exits()), dry_passes);
     sp::ArmSelectorConfig off = cfg;
     off.exit_after = 0;

@@ -160,12 +160,19 @@ void ArmSelector::end_pass(std::size_t arm, std::span<const std::uint32_t> emitt
     x.stats.ms += pass_ms;
     x.dry = emitted.size() <= 1U ? x.dry + 1U : 0U;
     // fast exit of a losing non-base arm: exit_after own passes in a row emitted <= 1 token
-    const bool exit = cfg_.exit_after != 0U && arm != base_ && x.dry >= cfg_.exit_after;
+    // A probe (of any arm, the base included) ends at once; the active arm leaves only when it is losing: below the
+    // base arm's measured rate, or (base not measured yet) under exit_tokens per pass on average (a block drafter that
+    // still emits ~2 tokens a pass where it drafts keeps paying, its dry streaks are noise).
+    const auto& base = arms_[base_];
+    const bool losing = base.ms > 0.0 && base.n > 0.0 ? x.tok / x.ms < base.tok / base.ms
+                                                      : x.n > 0.0 && x.tok / x.n < cfg_.exit_tokens;
+    const bool exit = cfg_.exit_after != 0U && x.dry >= cfg_.exit_after &&
+                      (arm == probing_ || (arm != base_ && losing));
     const auto leave = [&] {
         x.dry = 0;
         x.interval = std::min(x.interval * 2U, cfg_.probe_max);
         ++exits_;
-        if (cfg_.retire_after != 0U && ++x.exits >= cfg_.retire_after) retire(arm);
+        if (arm != base_ && cfg_.retire_after != 0U && ++x.exits >= cfg_.retire_after) retire(arm);
     };
     if (exit && arm != probing_) {
         leave();

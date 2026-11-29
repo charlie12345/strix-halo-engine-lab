@@ -29,10 +29,11 @@
 // - available (per arm, optional): whether the arm can draft a pass at (context, rows) (a drafter with a context limit).
 //   An unavailable arm is neither run nor probed; when the active one becomes unavailable the first available arm in
 //   preference order takes over (a fallback, counted apart from switches);
-// - fast exit (every engine): an arm other than the base arm (set_base, default arm 0; the cheap fallback) whose last `exit_after` own passes each
-//   emitted at most one token (every draft rejected, or nothing drafted) leaves at once: a probe ends as lost, an active
-//   arm hands the decode back to the base arm; its probe interval doubles (counted in exits()). A losing drafter costs at most
-//   exit_after passes instead of a whole episode or decay window. 0 disables;
+// - fast exit (every engine): `exit_after` own passes in a row of at most one token (every draft rejected, or nothing
+//   drafted) end a probe of any arm at once (as lost), and send an active arm other than the base arm (set_base, default
+//   arm 0; the cheap fallback) back to the base when it is losing: its rate below the base arm's measured rate, or, the
+//   base not measured yet, under exit_tokens per pass on average. Its probe interval doubles (counted in exits()). A
+//   losing drafter costs at most exit_after passes instead of a whole episode or decay window; 0 disables;
 // - retirement (every engine, distinct from the fast exit): an arm other than the base arm is retired for the rest of the
 //   request after `retire_after` fast exits, when its `expired(context)` predicate (on_retire) says it can never draft
 //   again (e.g. past a drafter's ring positions), or by retire(). A retired arm is never run or probed again; its
@@ -65,7 +66,8 @@ struct ArmSelectorConfig {
     double probe_loss = 0.01;        // periodic probes wait while the probe ledger > probe_loss x decode wall
     double drop = 0.80;              // active rate < drop x an arm's last rate: probe that arm now
     std::uint32_t retire_after = 2;  // fast exits of one arm before it is retired for the request (0: never)
-    std::uint32_t exit_after = 3;    // fast exit: consecutive own passes of <= 1 token that send a non-base arm back to arm 0
+    std::uint32_t exit_after = 3;
+    double exit_tokens = 1.5;        // fast exit of the active arm while the base is unmeasured: below this many tokens a pass    // fast exit: consecutive own passes of <= 1 token that send a non-base arm back to arm 0
     std::function<double()> clock_ms;  // wall clock in ms (default steady_clock); tests inject a virtual clock
 };
 

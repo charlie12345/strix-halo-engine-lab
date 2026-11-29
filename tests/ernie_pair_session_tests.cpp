@@ -576,8 +576,8 @@ void default_arms_identity() {
           "default arms preserve committed input state after rejection and the compressor boundary");
     check(serial.follow_device.last_hashes == automatic.follow_device.last_hashes,
           "default arms preserve the bits of the committed logits");
-    check(selected.speculation.find("\"arms\":2") != std::string::npos && proposals != 0U && latest <= 120U,
-          "the selector probes the model and retires it beyond its frontier");
+    check(selected.speculation.find("\"arms\":2") != std::string::npos && proposals != 0U && latest != 0U,
+          "the selector runs the model arm (its frontier, context_positions 32768, is past this decode)");
     check(automatic.lead_device.widest_step > 1U && serial.lead_device.widest_step <= 1U,
           "a verify window runs as ONE forward of k rows on the lead rank (ids and bits equal the serial steps)");
     check(selected.speculation.find(" | lookup passes ") != std::string::npos &&

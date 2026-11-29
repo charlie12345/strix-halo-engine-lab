@@ -429,6 +429,25 @@ inline MiniCudaProgramLoad select_mini_cuda_program(bool fuse, unsigned forms) {
 }
 #endif
 
+#if !defined(__HIPCC__)
+inline void run_forced_verify(const char* checkpoint, const Options& options) {
+    const auto& generation = options.generation;
+    const auto rows = *options.forced_verify_rows;
+    const std::span<const unsigned> ids(generation.prompt);
+    if (ids.size() > kMaxContext || std::filesystem::exists(generation.logits) ||
+        moe::route_tap_config_from_env().active())
+        throw std::invalid_argument("--verify-rows requires a valid context, new logits path and no route tap");
+    const auto prefix = ids.first(ids.size() - rows);
+    const auto forced = ids.last(rows);
+    MiniResidentDecoder decoder(checkpoint, static_cast<unsigned>(ids.size()),
+        std::min(generation.prefill_chunk, static_cast<unsigned>(prefix.size())), true, false, {}, rows);
+    (void)decoder.prefill(prefix);
+    std::vector<float> logits(std::size_t{rows} * kOutputVocabulary);
+    (void)decoder.forward_rows(forced.data(), rows, MiniResidentDecoder::LogitRows::all, logits);
+    session::write_logits(generation.logits, logits);
+}
+#endif
+
 }  // namespace strix::inkling2::cli
 
 int main(int argc, char** argv) {
@@ -508,6 +527,12 @@ int main(int argc, char** argv) {
             family.default_prefill_chunk = schedule.chunk;
             options.generation.prefill_chunk = schedule.chunk;
         }
+#if !defined(__HIPCC__)
+        if (options.forced_verify_rows) {
+            cli::run_forced_verify(argv[1], options);
+            return 0;
+        }
+#endif
         // The implicit chunk's pressure fallback of this backend and profile (shared load; never an explicit chunk).
         family.prefill_chunk_fallback = mini_cli_prefill_fallback_rows(
             cli::kMiniHipSchedule ? MiniPrefillBackend::hip : MiniPrefillBackend::cuda, options.tier.profile);

@@ -245,6 +245,14 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config) : back
         throw std::invalid_argument("cohort decoder: page row count must be positive");
     validate_prompt_pieces(config_, backend_.prompt_piece_rule(),
                            config_.prompt_slice_decoding != 0U ? backend_.prompt_call_chunk(config_.prompt_slice) : 0U);
+    // STRIX_SERVE_LANE_SPEC_MAX_LIVE=<n>: lane speculation only while at most n lanes are live (unset keeps the
+    // engine's value). The A/B switch of the measured regime; scheduling only, the ids stay the target's choice.
+    if (const auto live = env_number<std::uint32_t>("STRIX_SERVE_LANE_SPEC_MAX_LIVE", config_.lane_speculation.max_live,
+                                                    1U, 4096U);
+        live != config_.lane_speculation.max_live) {
+        config_.lane_speculation.max_live = live;
+        std::fprintf(stderr, "cohort decoder: lane speculation max_live %u (STRIX_SERVE_LANE_SPEC_MAX_LIVE)\n", live);
+    }
     if (config_.lane_speculation.enabled) lane_spec_rows_ = validate_lane_speculation(backend_, config_.lane_speculation);
     // the engine's burst admission data, or the A/B switch (0 = off, 1 = on); scheduling only
     config_.burst_admission =

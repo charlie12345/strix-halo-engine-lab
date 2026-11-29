@@ -6,9 +6,9 @@
 #include "strix/env_flags.hpp"
 #include "strix/model/bind.hpp"
 #include "strix/model_data/inkling2_mini.hpp"
+#include "strix/serve/prefill_chunk_fallback.hpp"
 #include "strix/serve/prompt_piece.hpp"
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -174,20 +174,8 @@ constexpr unsigned mini_served_prefill_fallback_rows(bool hip, profile::Name tie
 // when smaller than the one before. The server keeps the largest candidate whose whole load keeps the incumbent's slot
 // capacity, so the tall chunk never costs a session slot. One candidate: an explicit --prefill-rows, HIP. With the
 // served route lever the first candidate runs the command line's route, the smaller ones the held-back route.
-struct MiniChunkLadder {
-    std::array<std::uint32_t, 3> rows{};
-    std::size_t count = 0;
-    [[nodiscard]] constexpr std::span<const std::uint32_t> view() const noexcept { return {rows.data(), count}; }
-};
-
-constexpr MiniChunkLadder mini_served_chunk_ladder(unsigned chunk, unsigned fallback_rows) noexcept {
-    MiniChunkLadder ladder;
-    ladder.rows[ladder.count++] = chunk;
-    if (fallback_rows == 0U) return ladder;
-    if (fallback_rows < chunk) ladder.rows[ladder.count++] = fallback_rows;
-    if (kMiniServedHeldBackChunk < ladder.rows[ladder.count - 1U])
-        ladder.rows[ladder.count++] = kMiniServedHeldBackChunk;
-    return ladder;
+constexpr serve::PrefillChunkLadder mini_served_chunk_ladder(unsigned chunk, unsigned fallback_rows) noexcept {
+    return serve::prefill_chunk_ladder(chunk, fallback_rows, kMiniServedHeldBackChunk);
 }
 
 // Tail rows a chunk may absorb (before the decoder's own admission, mini_admitted_tail_capacity). None when the

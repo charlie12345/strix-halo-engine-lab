@@ -5,7 +5,7 @@
 #include "strix/env_flags.hpp"
 #include "strix/gguf_reader.hpp"
 #include "strix/model_family_registry.hpp"
-#include "strix/serve/serial_session_owner.hpp"
+#include "strix/serve/serial_session_service.hpp"
 #include "strix/weight/tensor_map.hpp"
 #include <algorithm>
 #include <charconv>
@@ -59,27 +59,13 @@ const Prepared& prepared(const sv::ServiceSelection& selection) {
     return *p;
 }
 
-class Service final : public sv::SessionService {
-    static sv::ApiConfig api_config(const Prepared& p) {
-        sv::ApiConfig config;
-        bind_api(config, p.options, p.pack);
-        config.status_slots = 1;
-        config.strict_context_limit = true;
-        return config;
-    }
-
-    SessionAssets assets_;
-    sv::GenerationQueue queue_;
-    sv::SerialSessionOwner owner_;
-    sv::ApiService api_;
-public:
-    Service(const Prepared& p, SessionAssets assets)
-        : assets_(std::move(assets)), owner_(queue_, *assets_.engine),
-          api_(api_config(p), sv::ApiTokenizerBinding(assets_.tokenizer), queue_, assets_.engine->context_tokens(), false) {}
-
-    sv::SessionRuntime& runtime() override { return owner_.runtime(); }
-    void handle(const sv::HttpRequest& r, sv::HttpResponseWriter& w) override { api_.handle(r, w); }
-};
+sv::ApiConfig api_config(const Prepared& p) {
+    sv::ApiConfig config;
+    bind_api(config, p.options, p.pack);
+    config.status_slots = 1;
+    config.strict_context_limit = true;
+    return config;
+}
 
 }  // namespace
 
@@ -295,7 +281,8 @@ void install_session_service(sv::ServiceFactories& factories, SessionAssetLoader
         md::admit(resolve_pair_placement(s.description, q), md::Executor::engine);
         auto assets = loader(p.options, p.pack);
         if (!assets.engine || !assets.tokenizer) throw std::logic_error("incomplete Hy4 serve assets");
-        return std::make_unique<Service>(p, std::move(assets));
+        return std::make_unique<sv::SerialSessionService>(api_config(p), std::move(assets.tokenizer),
+                                                          std::move(assets.engine));
     };
     factories.install(kFamily, std::move(f));
     register_family();  // a program serving hy4_flash admits its packs

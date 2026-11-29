@@ -1,4 +1,8 @@
 #include "strix/moe_plan.hpp"
+#include "../src/moe_core/decode_schedule.hpp"
+
+#include <array>
+#include <bit>
 
 #include <cmath>
 #include <cstdint>
@@ -17,6 +21,69 @@ void expect(bool condition, const char* message) {
         ++failures;
     }
 }
+
+// Reference for the round schedule: the expert-major traversal writes
+// each original row/route slot, and each row is reduced in route-slot order.
+void test_cohort_expert_union(std::span<const std::uint32_t> windows) {
+    constexpr std::uint32_t top_k = 3U, experts = 7U, width = 3U;
+    std::uint32_t row_count = 0;
+    for (const auto rows : windows) row_count += rows;
+    expect(strix::moe_core::decode_cohort_union_rows(row_count, 32U), "cohort union row count is admitted");
+
+    std::vector<std::uint32_t> routes;
+    for (std::uint32_t row = 0; row < row_count; ++row) {
+        routes.push_back(6U);
+        routes.push_back(row % 3U);
+        routes.push_back(row % 2U == 0U ? 5U : 4U);
+    }
+    const strix::MoeRouteRequest request{row_count, top_k, experts, 1U, routes};
+    const auto plan = strix::build_moe_grouping_plan(request);
+    using Projection = std::array<float, width>;
+    std::vector<Projection> direct(routes.size()), grouped(routes.size());
+
+    const auto project = [](std::uint32_t row, std::uint32_t expert) {
+        Projection output{};
+        for (std::uint32_t column = 0; column < width; ++column) {
+            const float scale = static_cast<float>(1U + expert * column) / 7.F;
+            output[column] = std::fma(static_cast<float>(row + column + 1U), scale,
+                                      -static_cast<float>(expert + column));
+        }
+        return output;
+    };
+
+    std::uint32_t first = 0;
+    for (const auto rows : windows) {
+        for (std::uint32_t row = first; row < first + rows; ++row)
+            for (std::uint32_t slot = 0; slot < top_k; ++slot) {
+                const auto i = row * top_k + slot;
+                direct[i] = project(row, routes[i]);
+            }
+        first += rows;
+    }
+    for (std::uint32_t expert = 0; expert < experts; ++expert)
+        for (auto a = plan.expert_offsets[expert]; a < plan.expert_offsets[expert + 1U]; ++a) {
+            const auto row = plan.assignment_rows[a];
+            grouped[row * top_k + plan.assignment_slots[a]] = project(row, expert);
+        }
+
+    constexpr std::array coeff{0.125F, -0.75F, 0.625F};
+    for (std::uint32_t row = 0; row < row_count; ++row)
+        for (std::uint32_t column = 0; column < width; ++column) {
+            float direct_sum = 0.F, grouped_sum = 0.F;
+            for (std::uint32_t slot = 0; slot < top_k; ++slot) {
+                const auto i = row * top_k + slot;
+                expect(std::bit_cast<std::uint32_t>(direct[i][column]) ==
+                       std::bit_cast<std::uint32_t>(grouped[i][column]), "route slot projection is bitwise");
+                direct_sum = std::fma(coeff[slot], direct[i][column], direct_sum);
+                grouped_sum = std::fma(coeff[slot], grouped[i][column], grouped_sum);
+            }
+            expect(std::bit_cast<std::uint32_t>(direct_sum) == std::bit_cast<std::uint32_t>(grouped_sum),
+                   "grouped cohort combine is bitwise with independent slots");
+        }
+}
+
+static_assert(!strix::moe_core::decode_cohort_union_rows(2U, 32U));
+static_assert(!strix::moe_core::decode_cohort_union_rows(33U, 32U));
 
 void test_padded_expert_tiles() {
     constexpr std::uint32_t rows = 34;
@@ -96,6 +163,11 @@ void test_padded_expert_tiles() {
 
 int main() {
     test_padded_expert_tiles();
+    test_cohort_expert_union(std::array{2U, 2U});
+    test_cohort_expert_union(std::array{2U, 4U});
+    test_cohort_expert_union(std::array{2U, 2U, 4U});
+    test_cohort_expert_union(std::array{8U, 2U, 4U, 2U});
+    test_cohort_expert_union(std::array{8U, 4U, 8U, 2U, 2U, 8U});
 
     strix::MoeExpertStorageRequest storage;
     storage.hidden_size = 2560;

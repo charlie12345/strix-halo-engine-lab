@@ -7,6 +7,7 @@
 #include "strix/hip_qwen_dpp_reduce.hpp"
 #include "strix/hip_arch_caps.hpp"
 #include "moe_core/grouped_policy.hpp"
+#include "moe_core/decode_schedule.hpp"
 #include "moe_core/device_plan.hpp"
 #include "moe_core/route_prune.hpp"
 #include "moe_core/kquant_block_reads.hpp"
@@ -1503,8 +1504,8 @@ template<unsigned Tune,bool DA16> bool direct_b_resource_admitted() {
 void range(DeviceBytes v){if(!v.address||!v.bytes||v.bytes>UINTPTR_MAX-v.address)throw std::invalid_argument("A8 CSR gate/up owner range is invalid");}
 struct Prepared {DeviceRows rows;DeviceCsr csr;};
 Prepared prepare(const Request& request,std::span<const Bindings> rows,const q51_known_rows::Workspace& workspace,hipStream_t stream) {
-    if(rows.size()!=2U&&rows.size()!=4U&&rows.size()!=8U&&(rows.size()<9U||rows.size()>max_union_rows))
-        throw std::invalid_argument("A8 CSR gate/up requires R2/R4/R8 (or a cohort union of 9..32 rows)");
+    if(rows.size()!=2U&&!moe_core::decode_cohort_union_rows(rows.size(),max_union_rows))
+        throw std::invalid_argument("A8 CSR gate/up requires R2/R4/R8 or a cohort union of 4..32 rows");
     // validate() admits the C1 envelope (I <= 1536, K <= 16); the multi-row forms keep the Qwen bounds: LDS [Rows][max_rows]
     // and admit_csr's 8 x max_top_k assignment table. Widening them is the window/prefill geometry lift, not this guard.
     if(request.shape.rows>max_rows||request.shape.top_k>max_top_k)

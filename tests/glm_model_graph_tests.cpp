@@ -43,7 +43,7 @@ std::vector<std::string> inventory() {
 void layer_contract(const mg::ModelGraph& graph) {
     CHECK(graph.layers.size() == 45);
     // Row liveness (strix/prefill_row_liveness.hpp): every trunk layer declares state, so prompt rows stop nowhere early.
-    { const auto lp = strix::prefill_liveness::plan_graph(graph, {.taps = {}, .every_row = false, .head_row = false, .tail_row_invariant = false});
+    { const auto lp = strix::prefill_liveness::plan_graph(graph, {.taps = {}, .every_row = false, .head_row = false, .tail_row_invariant = false, .head_row_tolerant = false});
       CHECK(!lp.cut() && lp.cache_only_last && strix::prefill_liveness::skipped_row_layers(lp, 512) == 0); }
     unsigned kda = 0, indexed = 0;
     for (std::size_t id = 0; id < graph.layers.size(); ++id) {

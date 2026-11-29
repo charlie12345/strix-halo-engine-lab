@@ -18,7 +18,10 @@
 // The rule is declared once from the stack's state ownership (a model description's per-layer states, or a family's
 // producer map) plus the pass's readers; engines bind the resulting plan. It changes which rows run, never how a row is
 // computed: rows that run keep their bits as long as the backend's kernels give a row the same bytes whatever the other
-// rows of the call are (`tail_row_invariant`); without that, a pass that must still deliver its last row runs in full.
+// rows of the call are (`tail_row_invariant`); without that, a pass that must still deliver its last row runs in full,
+// unless that row's only reader accepts bytes that depend on the call (`head_row_tolerant`: a drafter's input row, which
+// steers proposals but is never a cache, a recurrent state or an emitted token). The rows below the cut and every state
+// write are the same either way; only the tolerant reader's row is computed in a one-row call.
 namespace strix::prefill_liveness {
 
 // Who reads the rows of the pass once the layers have run.
@@ -27,6 +30,7 @@ struct Readers {
     bool every_row = false;                // every row's final output is read (final-norm rows, all-row logits, a pipeline seam)
     bool head_row = true;                  // the pass's last row continues to the final norm and the head (now or deferred)
     bool tail_row_invariant = false;       // one row's bytes do not depend on the rows beside it in a call (linears, attention)
+    bool head_row_tolerant = false;        // the head row's only reader takes row-dependent bytes (drafter input, no state, no token)
 };
 
 struct Plan {
@@ -53,7 +57,7 @@ template <class OwnsState>
         if (t < layers && t + 1 > tapped) tapped = t + 1;
     const unsigned depth = owners > tapped ? owners : tapped;
     // The last row must run past the cut with the others absent; only kernels that are row-invariant allow it.
-    if (depth == 0 || (r.head_row && !r.tail_row_invariant)) return p;
+    if (depth == 0 || (r.head_row && !r.tail_row_invariant && !r.head_row_tolerant)) return p;
     const bool cache_only = depth == owners && tapped < owners;
     if (depth >= layers && !cache_only) return p;
     p.full_layers = depth;

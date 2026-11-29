@@ -2248,7 +2248,7 @@ void residency_split() {
     const auto short_extent = p::may_select(engine, lever, "sp4t-attn", p::Phase::decode, "gfx1151", 160U, 1U, at);
     require(!short_extent.resident && short_extent.reason.find("(rows: 175..32832 x 1..1)") != std::string::npos,
             "no row meets an extent below the band: " + short_extent.reason);
-    const auto other = p::may_select(engine, lever, "sp4t-attn", p::Phase::decode, "sm_120", 16384U, 1U, at);
+    const auto other = p::may_select(engine, lever, "sp4t-attn", p::Phase::decode, "sm_120", 65536U, 1U, at);
     require(!other.resident && other.reason.find("(no row)") != std::string::npos,
             "a device without rows keeps nothing resident: " + other.reason);
 }

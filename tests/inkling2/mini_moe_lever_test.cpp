@@ -159,12 +159,12 @@ void test_resolution() {
     require(exact.find(mini::kMiniMoeW4a4) != nullptr, "exact resolution carries the row");
     require(exact.qualification() == "qualified", "exact receipt");
     const profile::Engine legacy{"inkling2-mini", "", {}, false, "inkling2-mini-turbo-v1"};
-    // The EXACT defaults (projected bias, screened head, prepared round fold) are non-builtin effective values, so the
+    // The EXACT defaults (projected bias, screened head, prepared round fold, verify rows) are non-builtin effective values, so the
     // default fingerprint mixes them; with all explicitly 0 (their builtins, which the fingerprint omits) it is the legacy one.
     auto incumbent_inputs = inputs(profile::Name::standard);
     incumbent_inputs.env = [](const char* key) -> const char* {
         return std::strcmp(key, "STRIX_INK_ATTN_PROJECTED_BIAS") == 0 || std::strcmp(key, "STRIX_INK_SCREENED_HEAD") == 0 ||
-                       std::strcmp(key, "STRIX_INK_PREPARED_ROUND_FOLD") == 0
+                       std::strcmp(key, "STRIX_INK_PREPARED_ROUND_FOLD") == 0 || std::strcmp(key, "STRIX_INK_VERIFY_ROWS") == 0
                    ? "0" : nullptr;
     };
     require(profile::resolve(mini::kMiniProfile, incumbent_inputs).fingerprint() ==
@@ -624,9 +624,10 @@ void test_verify_rows() {
     require(row.env == "STRIX_INK_VERIFY_ROWS" && row.off == "0" && row.builtin == "0" &&
                 row.kind == profile::Kind::exact, "verify rows row is an exact lever with an off switch");
     for (std::size_t column = 0; column < profile::kProfileColumns; ++column)
-        require((row.value[column].empty() || row.value[column] == "2") && row.ready[column] &&
+        require(row.value[column] == (column == 0U ? "2" : "") && row.ready[column] == (column == 0U) &&
                     !row.provisional[column] && row.runnable[column],
-                "every profile column selects the lanes pick level (gfx1151 identity receipt)");
+                "the EXACT column selects the lanes pick level (gfx1151 identity receipt); FAST / TURBO wait for the "
+                "re-sealed CUDA promotion keys");
     const auto in = [](profile::Name tier, const char* value) {
         profile::Inputs inputs;
         inputs.profile = tier;
@@ -638,8 +639,8 @@ void test_verify_rows() {
     mini::MiniWeightOptions options;
     for (const auto tier : {profile::Name::standard, profile::Name::fast, profile::Name::turbo}) {
         for (const auto& [value, expected] :
-             {std::pair<const char*, unsigned>{nullptr, mini::kMiniVerifyLanesPick}, {"0", 0U}, {"1", 1U},
-              {"2", mini::kMiniVerifyLanesPick}}) {
+             {std::pair<const char*, unsigned>{nullptr, tier == profile::Name::standard ? mini::kMiniVerifyLanesPick : 0U},
+              {"0", 0U}, {"1", 1U}, {"2", mini::kMiniVerifyLanesPick}}) {
             options.tier = in(tier, value);
             for (const bool native : {false, true}) {
                 const auto resolved = mini::resolve_mini_profile(options, native);

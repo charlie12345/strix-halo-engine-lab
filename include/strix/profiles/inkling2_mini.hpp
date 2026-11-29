@@ -199,8 +199,10 @@ inline constexpr std::string_view kMiniScreenedHead = "inkling2-mini-screened-he
 // Builtin 0 (per-row head launches, per-row attention launches, replayed partial commits); a speculating run takes level
 // 1 regardless (mini_speculation_verify_rows). CUDA declines it. Value 2 adds the lanes pick: greedy picks whose scores
 // nobody reads (verify windows, served cohorts whose groups declare no score read) take the lanes form of the EXACT
-// screened head (BF16). Level 2 is the default of every tier since the gfx1151 identity + timing receipt in the row;
+// screened head (BF16). Level 2 is the EXACT default since the gfx1151 identity + timing receipt in the row;
 // STRIX_INK_VERIFY_ROWS=0 / 1 restores the incumbent, through the one resolver the CLI, the gate and the server share.
+// FAST / TURBO keep builtin 0 until the two sealed CUDA promotions (data/profile/promotion-receipts.json) are re-captured:
+// their keys spell every lever of this table at its FAST value (inkling2-mini-verify-rows@1=0{v1}).
 inline constexpr std::string_view kMiniVerifyRows = "inkling2-mini-verify-rows@1";
 // Exact lever, builtin auto: the default of every tier, and the legacy identity (omit_builtin_fingerprint: only an explicit
 // off is fingerprinted; receipts in its source). Greedy speculation, exact by construction (a drafted row is committed
@@ -296,9 +298,9 @@ inline constexpr std::array<profile::Lever, 20> kMiniLevers{{
                "slower than FAST at B=1 with the screened BF16 head, within noise at C8 / C16",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "v1"}}}},
     {.name = kMiniVerifyRows, .env = "STRIX_INK_VERIFY_ROWS", .option = "",
-     .value = {"2", "2", "2", ""}, .builtin = "0",
-     .kind = profile::Kind::exact, .ready = {true, true, true, true}, .runnable = {true, true, true, true},
-     .target = "", .off = "0",
+     .value = {"2", "", "", ""}, .builtin = "0",
+     .kind = profile::Kind::exact, .ready = {true, false, false, false}, .runnable = {true, true, true, true},
+     .target = "2", .off = "0",
      .source = "gfx1151 EXACT CLI identity + timing (ink_hip t2/t3, 2026-11-29, integ build 99e3f969): greedy ids of "
                "levels 0 / 1 / 2 / 2 + DFlash 2 equal to --speculation off on prose 128 + 128, code chat 47 + 128 and "
                "prose 8,192 + 64 (15 arms); decode tok/s level 0 -> 2: prose 42.4 -> 44.4, code 32.4 -> 34.2, 8K "

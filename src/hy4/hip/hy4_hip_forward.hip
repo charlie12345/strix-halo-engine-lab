@@ -1861,8 +1861,7 @@ struct Forward::Impl {
                 const auto tw2 = std::chrono::steady_clock::now();
                 std::cerr << "pf trace window p0=" << win.p0 << " rows=" << win.rows << " window_ms="
                           << std::chrono::duration<double, std::milli>(tw1 - tw0).count() << " feed_ms="
-                          << std::chrono::duration<double, std::milli>(tw2 - tw1).count() << " sink=" << (nx.sink ? 1 : 0) << "
-";
+                          << std::chrono::duration<double, std::milli>(tw2 - tw1).count() << " sink=" << (nx.sink ? 1 : 0) << '\n';
             }
             pos += win.rows;
             sum.embed += times.embed; sum.engram += times.engram; sum.attention += times.attention; sum.ffn += times.ffn; sum.head += times.head;

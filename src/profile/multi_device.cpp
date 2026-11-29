@@ -88,7 +88,7 @@ Name parse_min_tier(const Value& v, const std::string& path) {
 Form form_word(const Value& v, const std::string& path) {
     const auto& s = text(v, path);
     const auto form = parse_form(s);
-    if (!form) refuse(path + " names an unknown form '" + s + "' (single, replica, layers, tensor, speculation)");
+    if (!form) refuse(path + " names an unknown form '" + s + "' (single, replica, layers, tensor, speculation, hybrid_ep_tp)");
     return *form;
 }
 
@@ -102,7 +102,7 @@ FormSpec parse_form_spec(Form form, const Value& v, const std::string& path) {
             if (std::ranges::find(forms, form) == forms.end()) refuse("unknown key " + at);
         };
         if (key == "ranks") {
-            allowed({Form::replica, Form::layers, Form::tensor, Form::speculation});
+            allowed({Form::replica, Form::layers, Form::tensor, Form::speculation, Form::hybrid_ep_tp});
             spec.ranks = static_cast<std::uint32_t>(integer(item, at, 2, 64));
         } else if (key == "objective") {
             allowed({Form::replica});
@@ -115,10 +115,10 @@ FormSpec parse_form_spec(Form form, const Value& v, const std::string& path) {
             auto_or_count(item, at);
         } else if (key == "window_rows" || key == "rows_per_message") {
             allowed(key == "window_rows" ? std::initializer_list<Form>{Form::layers}
-                                         : std::initializer_list<Form>{Form::tensor, Form::speculation});
+                                         : std::initializer_list<Form>{Form::tensor, Form::speculation, Form::hybrid_ep_tp});
             auto_or_count(item, at);
         } else if (key == "components") {
-            allowed({Form::layers, Form::tensor});
+            allowed({Form::layers, Form::tensor, Form::hybrid_ep_tp});
             for (const auto& c : words(item, at))
                 if (c != "trunk" && c != "attention" && c != "ffn" && c != "moe" && c != "head" && c != "drafter")
                     refuse(at + " has unknown component '" + c + "'");
@@ -126,13 +126,14 @@ FormSpec parse_form_spec(Form form, const Value& v, const std::string& path) {
             allowed({Form::layers});
             (void)one_of(item, at, {"relay-if-needed", "stage-owned"});
         } else if (key == "stages") {
-            allowed({Form::tensor});
+            allowed({Form::tensor, Form::hybrid_ep_tp});
             (void)text(item, at);
         } else if (key == "expert_partition") {
-            allowed({Form::tensor});
-            (void)one_of(item, at, {"intermediate", "expert_ids", "slots"});
+            allowed({Form::tensor, Form::hybrid_ep_tp});
+            const auto& mode = one_of(item, at, {"intermediate", "expert_ids", "slots"});
+            if (form == Form::hybrid_ep_tp && mode != "expert_ids") refuse(at + " must be expert_ids for hybrid_ep_tp");
         } else if (key == "expert_shares") {
-            allowed({Form::tensor});
+            allowed({Form::tensor, Form::hybrid_ep_tp});
             if (const auto* list = std::get_if<Value::Array>(&item.data)) {
                 double sum = 0;
                 for (const auto& share : *list) {
@@ -143,13 +144,13 @@ FormSpec parse_form_spec(Form form, const Value& v, const std::string& path) {
                 if (list->size() < 2 || sum < 0.999 || sum > 1.001) refuse(at + " fractions must sum to 1");
             } else if (text(item, at) != "auto") refuse(at + " must be \"auto\" or an array of fractions");
         } else if (key == "wire") {
-            allowed({Form::layers, Form::tensor, Form::speculation});
+            allowed({Form::layers, Form::tensor, Form::speculation, Form::hybrid_ep_tp});
             spec.wire = one_of(item, at, kWires);
         } else if (key == "draft_placement") {
-            allowed({Form::tensor, Form::speculation});
+            allowed({Form::tensor, Form::speculation, Form::hybrid_ep_tp});
             spec.draft_placement = one_of(item, at, {"none", "leader", "split"});
         } else if (key == "draft_rank") {
-            allowed({Form::tensor, Form::speculation});
+            allowed({Form::tensor, Form::speculation, Form::hybrid_ep_tp});
             spec.draft_rank = static_cast<std::uint32_t>(integer(item, at, 0, 63));
         } else {
             refuse("unknown key " + at);
@@ -173,6 +174,8 @@ Regime parse_regime(const std::string& name, const Value& v, const std::string& 
             r.phase = p == "request" ? Phase::request : p == "prefill" ? Phase::prefill : Phase::decode;
         } else if (key == "min_prompt_rows") r.min_prompt_rows = static_cast<std::uint64_t>(integer(item, at, 0, kMax));
         else if (key == "max_prompt_rows") r.max_prompt_rows = static_cast<std::uint64_t>(integer(item, at, 0, kMax));
+        else if (key == "min_context_tokens") r.min_context_tokens = static_cast<std::uint64_t>(integer(item, at, 1, kMax));
+        else if (key == "max_context_tokens") r.max_context_tokens = static_cast<std::uint64_t>(integer(item, at, 1, kMax));
         else if (key == "min_ready_requests") r.min_ready_requests = static_cast<std::uint64_t>(integer(item, at, 1, kMax));
         else if (key == "max_ready_requests") r.max_ready_requests = static_cast<std::uint64_t>(integer(item, at, 1, kMax));
         else if (key == "min_tier") r.min_tier = parse_min_tier(item, at);
@@ -196,6 +199,8 @@ Regime parse_regime(const std::string& name, const Value& v, const std::string& 
     if (r.prefer.empty()) refuse(path + ".prefer is required");
     if (r.min_prompt_rows && r.max_prompt_rows && *r.min_prompt_rows > *r.max_prompt_rows)
         refuse(path + " has min_prompt_rows > max_prompt_rows");
+    if (r.min_context_tokens && r.max_context_tokens && *r.min_context_tokens > *r.max_context_tokens)
+        refuse(path + " has min_context_tokens > max_context_tokens");
     if (r.min_ready_requests && r.max_ready_requests && *r.min_ready_requests > *r.max_ready_requests)
         refuse(path + " has min_ready_requests > max_ready_requests");
     if (!r.wire.empty() && !exact_wire(r.wire) && r.min_tier == Name::standard)
@@ -308,12 +313,13 @@ std::string_view form_name(Form form) noexcept {
     case Form::layers: return "layers";
     case Form::tensor: return "tensor";
     case Form::speculation: return "speculation";
+    case Form::hybrid_ep_tp: return "hybrid_ep_tp";
     }
     return "single";
 }
 
 std::optional<Form> parse_form(std::string_view word) noexcept {
-    for (auto f : {Form::single, Form::replica, Form::layers, Form::tensor, Form::speculation})
+    for (auto f : {Form::single, Form::replica, Form::layers, Form::tensor, Form::speculation, Form::hybrid_ep_tp})
         if (form_name(f) == word) return f;
     return std::nullopt;
 }
@@ -420,6 +426,8 @@ Decision select(const Policy& policy, const Query& q) {
         if (r.phase != Phase::request && r.phase != q.phase) continue;
         if (tier_rank(q.tier) < tier_rank(r.min_tier)) continue;
         if (!rows_match(q.prompt_rows, r.min_prompt_rows, r.max_prompt_rows)) continue;
+        if ((r.min_context_tokens || r.max_context_tokens) &&
+            (q.execution.context == 0 || !rows_match(q.execution.context, r.min_context_tokens, r.max_context_tokens))) continue;
         if (!rows_match(q.ready_requests, r.min_ready_requests, r.max_ready_requests)) continue;
         const auto reference = r.measured ? measured_reference(r, q) : std::string{};
         if (r.measured && reference.empty()) {

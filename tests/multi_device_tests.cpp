@@ -156,6 +156,34 @@ void regimes() {
             "effective JSON states the form and the declared forms: " + json);
 }
 
+void context_bands() {
+    const auto p = policy(R"(
+[multi_device]
+version = 1
+[multi_device.forms.hybrid_ep_tp]
+ranks = 2
+components = ["attention", "moe"]
+expert_partition = "expert_ids"
+[multi_device.regimes.long_decode]
+phase = "decode"
+min_context_tokens = 8192
+max_context_tokens = 32768
+prefer = ["hybrid_ep_tp"]
+)");
+    auto q = query(Name::standard, 2, md::Phase::decode, 100);
+    for (const auto ctx : {0U, 8191U, 32769U}) {
+        q.execution.context = ctx;
+        require(md::select(p, q).form == md::Form::single, "unknown/out-of-band context skips the regime");
+    }
+    for (const auto ctx : {8192U, 32768U}) {
+        q.execution.context = ctx;
+        const auto d = md::select(p, q);
+        require(d.form == md::Form::hybrid_ep_tp && d.ranks == 2 && d.wire == "reference",
+                "both limits admit the declared hybrid placement");
+        refuses([&] { md::admit(d, md::Executor::engine); }, "not executed");
+    }
+}
+
 void wire_tiers() {
     const auto p = policy(R"(
 [multi_device]
@@ -491,6 +519,7 @@ int main(int argc, char** argv) {
     defaults_are_single();
     regimes();
     wire_tiers();
+    context_bands();
     validation();
     legacy_environment(argv[1]);
     effective_wire_report();

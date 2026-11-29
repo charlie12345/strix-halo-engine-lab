@@ -2,6 +2,7 @@
 // Home: specific (model layer composition); all arithmetic is in src/cuda_core (shared).
 #include "strix/device/graph_inspection.hpp"
 #include "strix/qwen35/cuda_engine.hpp"
+#include "strix/session/slot_book.hpp"
 
 #include <algorithm>
 #include <array>
@@ -958,11 +959,9 @@ struct CudaEngine::Impl {
         std::uint32_t* parity = nullptr;     // [slot]
         SlotDev dev{};
         std::uint32_t *accept = nullptr;
-        std::vector<std::uint32_t> len;
+        strix::session::SlotBook book;  // lengths, batch layout, per-group commit (shared: strix/session/slot_book.hpp)
         std::vector<cc::GdnCommitLayer> cl;
         std::unordered_map<std::uint32_t, Graph> graphs;
-        std::uint32_t last_groups = 0, last_rows = 0;
-        std::vector<SlotRows> last;
         __nv_bfloat16 *mtp_k = nullptr, *mtp_v = nullptr;
         std::size_t kv_stride = 0, conv_stride = 0, delta_stride = 0;
     } ss;
@@ -1045,7 +1044,7 @@ struct CudaEngine::Impl {
         ss.dev.g_row0 = alloc<std::uint32_t>(RM, true);
         ss.dev.g_rows = alloc<std::uint32_t>(RM, true);
         ss.dev.g_slot = alloc<std::uint32_t>(RM, true);
-        ss.len.assign(n, 0);
+        ss.book.configure(n, opt.max_positions, RM);
         CK(cudaDeviceSynchronize());
         } catch (...) {
             (void)cudaStreamSynchronize(s);
@@ -1075,7 +1074,7 @@ struct CudaEngine::Impl {
         }
         CK(cudaMemsetAsync(ss.parity + slot, 0, 4, s));
         CK(cudaStreamSynchronize(s));
-        ss.len[slot] = 0;
+        ss.book.reset(slot);
     }
 
     void copy_slot(std::uint32_t dst, std::uint32_t src) {
@@ -1083,7 +1082,7 @@ struct CudaEngine::Impl {
         check_slot(src);
         if (dst == src) return;
         const std::size_t pitch = static_cast<std::size_t>(opt.max_positions) * c.head_dim * sizeof(__nv_bfloat16);
-        const std::size_t width = static_cast<std::size_t>(ss.len[src]) * c.head_dim * sizeof(__nv_bfloat16);
+        const std::size_t width = static_cast<std::size_t>(ss.book.committed(src)) * c.head_dim * sizeof(__nv_bfloat16);
         for (std::uint32_t l = 0; l < c.layers; ++l) {
             if (L[l].attn) {
                 if (width) {
@@ -1101,7 +1100,7 @@ struct CudaEngine::Impl {
         }
         CK(cudaMemcpyAsync(ss.parity + dst, ss.parity + src, 4, cudaMemcpyDeviceToDevice, s));
         CK(cudaStreamSynchronize(s));
-        ss.len[dst] = ss.len[src];
+        ss.book.set_committed(dst, ss.book.committed(src));
     }
 
     void trunk_slots(std::uint32_t rows, std::uint32_t groups, LogitRows want, bool auto_commit) {
@@ -1141,22 +1140,19 @@ struct CudaEngine::Impl {
         if (n == 0 || n > RM) throw std::runtime_error("forward_slots: 1..32 groups");
         StepUpload in{};
         in.groups = {};
+        std::vector<strix::session::SlotRows> want_groups(n);
+        for (std::uint32_t i = 0; i < n; ++i) want_groups[i] = {g[i].slot, g[i].rows};
+        const auto& plan = ss.book.plan(want_groups.data(), n);  // slot range, one group per slot, <= 32 rows, capacity
         std::uint32_t rows = 0;
-        std::vector<bool> seen(ss.n, false);
         for (std::uint32_t i = 0; i < n; ++i) {
-            check_slot(g[i].slot);
-            if (g[i].rows == 0 || g[i].rows > RM - rows) throw std::runtime_error("forward_slots: rows must total 1..32");
-            if (seen[g[i].slot]) throw std::runtime_error("forward_slots: a slot may appear once per batch");
-            seen[g[i].slot] = true;
-            core::require_capacity(ss.len[g[i].slot], g[i].rows, opt.max_positions);
-            core::validate_token_ids(tokens ? tokens + rows : nullptr, g[i].rows, c.vocab);
-            in.groups.row0[i] = rows;
-            in.groups.rows[i] = g[i].rows;
-            in.groups.slot[i] = g[i].slot;
+            core::validate_token_ids(tokens ? tokens + rows : nullptr, plan[i].rows, c.vocab);
+            in.groups.row0[i] = plan[i].row0;
+            in.groups.rows[i] = plan[i].rows;
+            in.groups.slot[i] = plan[i].slot;
             std::uint32_t ancestors = 0;
-            for (std::uint32_t r = 0; r < g[i].rows; ++r, ++rows) {
+            for (std::uint32_t r = 0; r < plan[i].rows; ++r, ++rows) {
                 ancestors |= 1U << rows;
-                in.step.row[rows] = {tokens[rows], ss.len[g[i].slot] + r, g[i].slot,
+                in.step.row[rows] = {tokens[rows], plan[i].pos0 + r, plan[i].slot,
                                      r == 0 ? exec::kStepNoParent : rows - 1, ancestors, exec::step_valid, 0U, 0U};
             }
         }
@@ -1195,14 +1191,7 @@ struct CudaEngine::Impl {
             trunk_slots(rows, n, want, auto_commit);
             last_nodes = 0;
         }
-        if (auto_commit) {
-            for (std::uint32_t i = 0; i < n; ++i) ss.len[g[i].slot] += g[i].rows;
-            ss.last_groups = 0;
-        } else {
-            ss.last.assign(g, g + n);
-            ss.last_groups = n;
-            ss.last_rows = rows;
-        }
+        ss.book.finish(auto_commit);
         RowsOut o;
         o.logits = want == LogitRows::none ? nullptr : logits;
         o.top = want == LogitRows::none ? nullptr : d_top;
@@ -1212,22 +1201,22 @@ struct CudaEngine::Impl {
     }
 
     void commit_slots(const std::uint32_t* accept) {
-        if (ss.last_groups == 0) throw std::runtime_error("commit_slots: no pending window");
+        ss.book.check_accept(accept);
+        const auto& last = ss.book.pending();
+        const auto last_groups = static_cast<std::uint32_t>(last.size());
         bool partial = false;
         std::uint32_t any = 0;
-        for (std::uint32_t i = 0; i < ss.last_groups; ++i) {
-            if (accept[i] > ss.last[i].rows) throw std::runtime_error("commit_slots: accept exceeds the window");
-            partial = partial || (accept[i] > 0 && accept[i] < ss.last[i].rows);
+        for (std::uint32_t i = 0; i < last_groups; ++i) {
+            partial = partial || (accept[i] > 0 && accept[i] < last[i].rows);
             any += accept[i];
         }
         if (any) {
-            CK(cudaMemcpyAsync(ss.accept, accept, ss.last_groups * 4, cudaMemcpyHostToDevice, s));
-            CK(cc::gdn_commit_slots(gd, ss.cl.data(), static_cast<std::uint32_t>(ss.cl.size()), ss.last_groups, slot_table(), ss.accept,
+            CK(cudaMemcpyAsync(ss.accept, accept, last_groups * 4, cudaMemcpyHostToDevice, s));
+            CK(cc::gdn_commit_slots(gd, ss.cl.data(), static_cast<std::uint32_t>(ss.cl.size()), last_groups, slot_table(), ss.accept,
                                     partial, s));
             CK(cudaStreamSynchronize(s));  // `accept` is pageable host memory
         }
-        for (std::uint32_t i = 0; i < ss.last_groups; ++i) ss.len[ss.last[i].slot] += accept[i];
-        ss.last_groups = 0;
+        ss.book.commit(accept);
     }
 
     // ============================================================ large-M prefill (see cuda_engine.hpp prefill())
@@ -2450,7 +2439,7 @@ void CudaEngine::select_mtp_slot(std::uint32_t slot) { p_->select_mtp_slot(slot)
 std::uint32_t CudaEngine::slot_count() const { return p_->ss.n; }
 std::uint32_t CudaEngine::slot_committed(std::uint32_t slot) const {
     p_->check_slot(slot);
-    return p_->ss.len[slot];
+    return p_->ss.book.committed(slot);
 }
 void CudaEngine::reset_slot(std::uint32_t slot) { p_->reset_slot(slot); }
 void CudaEngine::copy_slot(std::uint32_t dst, std::uint32_t src) { p_->copy_slot(dst, src); }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/exec/graph_submission.hpp"
+#include "strix/exec/step_lanes.hpp"
 #include "strix/exec/width_replay.hpp"
 
 #include <array>
@@ -52,7 +53,7 @@ struct StreamGraphPrograms {
 // instantiates and inspects the candidate, uploads into stable storage, then launches it.
 // The serial owner retires staging reads before submitting again. Only a pre-launch decline
 // may fall back to eager work; an uncertain submission is never retried here.
-template <class Binding = IndirectGraphBinding>
+template <class Binding = IndirectGraphBinding, class ReplayPolicy = WidthReplayPolicy>
 class StepGraphRunner {
 public:
     explicit StepGraphRunner(GraphRows layout = GraphRows::cohort) : layout_(layout) {}
@@ -66,7 +67,8 @@ public:
     template <class Runtime, class Stream, class Work>
     bool run(Runtime& runtime, Stream stream, bool enabled, bool stable, const StepBlock& block,
              const Binding& binding, Work& work) {
-        if (stream_programs_) return false;
+        if (stream_programs_ || ReplayPolicy::index(block.h.rows) >= ReplayPolicy::kWidths) return false;
+        if (enabled && stable) validate_graph_rows(block, layout_);
         return run_program(runtime, stream, enabled, stable, block, binding, work, block.h.rows);
     }
 
@@ -94,16 +96,30 @@ public:
         return run_program(runtime, stream, enabled, stable, block, binding, work, active_streams);
     }
 
+    template <class Runtime, class Stream, class Work>
+    bool run_table(Runtime& runtime, Stream stream, bool enabled, bool stable, const CohortTableSubmission& table,
+                   const Binding& binding, Work& work) {
+        if (stream_programs_ || table.header.width != binding.width ||
+            ReplayPolicy::index(binding.width) >= ReplayPolicy::kWidths)
+            return false;
+        if (enabled && stable &&
+            (table.header.version != kCohortTableVersion || table.header.width != table.rows.size() ||
+             table.header.active_rows == 0U || table.header.active_rows > table.header.width ||
+             table.header.windows == 0U || table.header.windows > table.header.active_rows))
+            throw std::invalid_argument("invalid cohort graph table");
+        return run_program(runtime, stream, enabled, stable, table, binding, work, binding.width);
+    }
+
     [[nodiscard]] bool uses_stream_programs() const noexcept { return stream_programs_.has_value(); }
 
     [[nodiscard]] std::uint32_t rows_per_stream(std::uint32_t active_streams) const noexcept {
-        const auto at = WidthReplayPolicy::index(active_streams);
-        return stream_programs_ && at < WidthReplayPolicy::kWidths ? stream_programs_->rows_per_stream[at] : 0U;
+        const auto at = ReplayPolicy::index(active_streams);
+        return stream_programs_ && at < ReplayPolicy::kWidths ? stream_programs_->rows_per_stream[at] : 0U;
     }
 
     template <class Runtime>
     void invalidate(Runtime& runtime) noexcept {
-        for (std::uint32_t i = 0; i < WidthReplayPolicy::kWidths; ++i) runtime.discard(i);
+        for (std::uint32_t i = 0; i < ReplayPolicy::kWidths; ++i) runtime.discard(i);
         policy_.invalidate();
     }
 
@@ -115,15 +131,14 @@ public:
     }
 
     // The replay policy is indexed by physical width in width mode and by active streams in stream mode.
-    [[nodiscard]] const WidthReplayPolicy& policy() const noexcept { return policy_; }
+    [[nodiscard]] const ReplayPolicy& policy() const noexcept { return policy_; }
 
 private:
-    template <class Runtime, class Stream, class Work>
-    bool run_program(Runtime& runtime, Stream stream, bool enabled, bool stable, const StepBlock& block,
+    template <class Runtime, class Stream, class Work, class Input>
+    bool run_program(Runtime& runtime, Stream stream, bool enabled, bool stable, const Input& block,
                      const Binding& binding, Work& work, std::uint32_t key) {
-        const auto at = WidthReplayPolicy::index(key);
-        if (at >= WidthReplayPolicy::kWidths) return false;
-        if (enabled && stable && !stream_programs_) validate_graph_rows(block, layout_);
+        const auto at = ReplayPolicy::index(key);
+        if (at >= ReplayPolicy::kWidths) return false;
         if (bindings_[at] && *bindings_[at] != binding) {
             runtime.discard(at);
             policy_.invalidate_width(key);
@@ -150,8 +165,8 @@ private:
 
     GraphRows layout_ = GraphRows::cohort;
     std::optional<StreamGraphPrograms> stream_programs_;
-    WidthReplayPolicy policy_;
-    std::array<std::optional<Binding>, WidthReplayPolicy::kWidths> bindings_{};
+    ReplayPolicy policy_;
+    std::array<std::optional<Binding>, ReplayPolicy::kWidths> bindings_{};
 };
 
 }  // namespace strix::exec

@@ -25,7 +25,9 @@ session::Hooks request_lease_hooks() {
 
 CohortSession::CohortSession(GenerationQueue& queue, CohortBackend& backend, CohortConfig config,
                              CohortSessionHooks session_hooks)
-    : queue_(queue), backend_(backend), owner_(std::move(session_hooks)), slots_(std::min(backend.lanes(), backend.rows_per_forward())),
+    : queue_(queue), backend_(backend), owner_(std::move(session_hooks)), slots_(std::min(backend.lanes(), backend.rows_per_round())),
+      queue_selection_(config.memory_budget == 0U ? config.admission : QueueSelection::fifo),
+      queue_max_wait_ms_(config.admission_max_wait_ms),
       cohort_(backend, std::move(config)), store_(slots_, 1U, request_lease_hooks()),
       runtime_(queue, *this, store_, {.enabled = false, .store = false}, [&] {
           SessionHooks hooks;
@@ -41,7 +43,8 @@ CohortSession::CohortSession(GenerationQueue& queue, CohortBackend& backend, Coh
 session::Capabilities CohortSession::caps() const {
     session::Capabilities capability;
     capability.max_context = backend_.max_positions();
-    capability.max_slots = capability.max_batch = slots_;
+    capability.max_slots = slots_;
+    capability.max_batch = std::min(slots_, backend_.rows_per_forward());
     capability.batch_decode = slots_ > 1U;
     const bool samples = backend_.supports_final_logits() || backend_.samples_on_device();
     capability.temperature = capability.top_k = capability.top_p = capability.min_p = capability.seed = samples;
@@ -53,10 +56,15 @@ void CohortSession::configure_api(ApiConfig& config) const {
     runtime_.configure_api(config);
     config.http_slots = slots_;
     const auto sampling = config.capabilities_extra;
-    config.capabilities_extra = [sampling, slots = slots_](Json& value) {
+    config.capabilities_extra = [sampling, slots = slots_, physical = backend_.rows_per_forward(),
+                                 round = backend_.rows_per_round(), selection = queue_selection_](Json& value) {
         sampling(value);
         value.set("batch_decode", Json(slots > 1U));
         value.set("decode_slots", Json(static_cast<std::uint64_t>(slots)));
+        value.set("decode_physical_rows", Json(static_cast<std::uint64_t>(physical)));
+        value.set("decode_round_rows", Json(static_cast<std::uint64_t>(round)));
+        value.set("queue_admission", Json(std::string(selection == QueueSelection::fifo ? "fifo"
+            : selection == QueueSelection::short_first ? "shortest" : "longest")));
     };
 }
 
@@ -71,7 +79,7 @@ session::StepResult CohortSession::decode(session::KvHandle&, const session::Sam
 void CohortSession::turn(SessionRuntime& owner) {
     // With an idle hook the owner never blocks in the queue: it waits at most idle_interval below.
     bool wait = cohort_.idle() && !owner_.idle;
-    while (owner.live() < slots_ && owner.reserve_fifo(wait)) {
+    while (owner.live() < slots_ && owner.reserve_ordered(wait, queue_selection_, queue_max_wait_ms_)) {
         wait = false;
         const auto& job = owner.reservation()->job;
         CohortRequest request{++next_request_, job.prompt, job.max_tokens, job.stop_tokens};
@@ -105,7 +113,8 @@ void CohortSession::turn(SessionRuntime& owner) {
         cohort_.submit(std::move(request));
     }
     if (!cohort_.idle()) {
-        cohort_.step();
+        const auto waiting = cycle_receipt_enabled() ? queue_.snapshot().queued : (queue_.has_queued_work() ? 1U : 0U);
+        cohort_.step(waiting);
     } else if (owner_.idle && owner.live() == 0 && !owner.reservation()) {
         const auto now = std::chrono::steady_clock::now();
         if (now - last_idle_ >= owner_.idle_interval) {

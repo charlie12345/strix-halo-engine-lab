@@ -236,9 +236,13 @@ struct CohortDecoder::StepScratch {
 };
 
 CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config) : backend_(backend), config_(std::move(config)) {
-    // Every running lane holds at least one row, so a step never parks a lane: lanes <= rows of one forward.
-    const std::uint32_t n = std::min(backend_.lanes(), backend_.rows_per_forward());
+    // Each running lane holds one certain row in the logical round.
+    const std::uint32_t n = std::min(backend_.lanes(), backend_.rows_per_round());
+    if (!std::isfinite(config_.admission_max_wait_ms) || config_.admission_max_wait_ms < 0.0)
+        throw std::invalid_argument("cohort decoder: admission age must be finite and nonnegative");
     if (n == 0) throw std::invalid_argument("cohort decoder: backend has no lanes");
+    if (config_.position_page_rows == 0U)
+        throw std::invalid_argument("cohort decoder: page row count must be positive");
     validate_prompt_pieces(config_, backend_.prompt_piece_rule(),
                            config_.prompt_slice_decoding != 0U ? backend_.prompt_call_chunk(config_.prompt_slice) : 0U);
     if (config_.lane_speculation.enabled) lane_spec_rows_ = validate_lane_speculation(backend_, config_.lane_speculation);
@@ -318,10 +322,13 @@ double CohortDecoder::now_ms() {
     return std::chrono::duration<double, std::milli>(Clock::now() - origin).count();
 }
 
-std::uint64_t CohortDecoder::reserved_bytes(const CohortRequest& r) const {
-    const std::uint64_t positions = r.prompt.size() + token_limit(r) + 1U +
-        (token_sampling_enabled(r.sampling) ? 0U : config_.max_draft);
-    return positions * config_.position_bytes + config_.lane_bytes;
+std::optional<std::uint64_t> CohortDecoder::reserved_bytes(const CohortRequest& r) const {
+    const bool may_draft = !token_sampling_enabled(r.sampling) ||
+        (config_.sampled_drafts && backend_.reads_window_rows() && backend_.device_drafts());
+    const std::uint64_t positions = r.prompt.size() + token_limit(r) + 1U + (may_draft ? config_.max_draft : 0U);
+    if (config_.position_page_bytes != 0U)
+        return cohort_lane_bytes(positions, config_.position_page_rows, config_.position_page_bytes, config_.lane_bytes);
+    return cohort_lane_bytes(positions, 1U, config_.position_bytes, config_.lane_bytes);
 }
 
 void CohortDecoder::submit(CohortRequest request) {
@@ -353,8 +360,11 @@ void CohortDecoder::submit(CohortRequest request) {
         else if (request.selection_reads_logits && !backend_.supports_final_logits())
             error = "selection: this cohort backend cannot read final logits";
     }
-    if (error.empty() && config_.memory_budget != 0 && reserved_bytes(request) > config_.memory_budget)
-        error = "request exceeds the memory budget";
+    if (error.empty() && config_.memory_budget != 0U) {
+        const auto bytes = reserved_bytes(request);
+        if (!bytes || *bytes > config_.memory_budget) error = "request exceeds the memory budget";
+        else w.bytes = *bytes;
+    }
     if (!error.empty()) {
         CohortResult r;
         r.id = request.id;
@@ -383,19 +393,36 @@ std::uint32_t CohortDecoder::live() const noexcept {
 
 std::vector<CohortResult> CohortDecoder::take_finished() { return std::exchange(finished_, {}); }
 
-// Join at the step boundary: shortest prompt first with the shared eight-overtake bound, while a lane is free and the
+// Join at the step boundary using the configured queue policy, while a lane is free and the
 // reserved bytes fit. An aged request that does not fit blocks younger ones (no starvation by smaller requests).
 void CohortDecoder::admit() {
+    std::erase_if(waiting_, [&](const Waiting& w) {
+        if (!w.request.cancelled || !w.request.cancelled()) return false;
+        CohortResult r;
+        r.id = w.request.id;
+        r.submit_ms = w.submit_ms;
+        r.done_ms = now_ms();
+        r.cancelled = true;
+        r.finish = "cancelled";
+        finished_.push_back(std::move(r));
+        return true;
+    });
     while (!waiting_.empty()) {
         const auto free = std::find_if(lanes_.begin(), lanes_.end(), [](const auto& l) { return !l; });
         if (free == lanes_.end()) return;
         const auto fits = [&](const Waiting& w) {
-            return config_.memory_budget == 0 || used_bytes_ + reserved_bytes(w.request) <= config_.memory_budget;
+            return config_.memory_budget == 0U || w.bytes <= config_.memory_budget - used_bytes_;
         };
+        const auto policy = config_.admission_max_wait_ms > 0.0 &&
+            now_ms() - waiting_.front().submit_ms >= config_.admission_max_wait_ms
+            ? QueueSelection::fifo : config_.admission;
         const std::size_t pick = select_waiting(
-            waiting_, true, [](const Waiting& w) { return w.request.prompt.size(); },
+            waiting_, policy, [](const Waiting& w) { return w.request.prompt.size(); },
             [](Waiting& w) -> unsigned& { return w.skips; }, waiting_.size(), fits);
-        if (pick >= waiting_.size()) return;
+        if (pick >= waiting_.size()) {
+            ++admission_blocked_;
+            return;
+        }
         auto lane = std::make_unique<Lane>();
         Waiting w = std::move(waiting_[pick]);
         waiting_.erase(waiting_.begin() + static_cast<std::ptrdiff_t>(pick));
@@ -403,7 +430,7 @@ void CohortDecoder::admit() {
         lane->order = w.order;
         lane->result.id = lane->request.id;
         lane->result.submit_ms = w.submit_ms;
-        lane->bytes = reserved_bytes(lane->request);
+        lane->bytes = w.bytes;
         lane->whole = backend_.prefill_emits_first();
         if (token_sampling_enabled(lane->request.sampling)) {
             // A stable request identity makes an explicit seed replayable across lane assignments (the request's
@@ -559,8 +586,15 @@ void CohortDecoder::observe_cost(std::uint32_t rows, std::uint32_t lanes, double
     sums_.y += ms, sums_.ry += r * ms, sums_.ly += l * ms, sums_.yy += ms * ms;
 }
 
-void CohortDecoder::step() {
+void CohortDecoder::step(std::uint64_t external_queued) {
+    using Clock = std::chrono::steady_clock;
+    const bool receipt_on = cycle_receipt_enabled();
+    const auto stamp = [receipt_on] { return receipt_on ? Clock::now() : Clock::time_point{}; };
+    const auto millis = [](auto duration) { return std::chrono::duration<double, std::milli>(duration).count(); };
+    const auto admission_begin = stamp();
+    const auto blocked_before = admission_blocked_;
     admit();
+    const auto admission_ms = millis(stamp() - admission_begin);
     for (auto& lane : lanes_) {
         if (lane && lane->request.cancelled && lane->request.cancelled()) {
             lane->result.cancelled = true;
@@ -572,6 +606,9 @@ void CohortDecoder::step() {
     ++steps_;
     const double step_start_ms = config_.trace_steps ? now_ms() : 0.0;
 
+    CycleReceipt receipt;
+    receipt.admitted = live();
+    std::uint32_t prefill_emitted = 0;
     // Appends a lane's emitted ids through max_tokens / stop and publishes them; true = the request ends here.
     const auto deliver = [&](Lane& l, std::span<const std::uint32_t> emitted) {
         l.pending = emitted.back();
@@ -586,6 +623,7 @@ void CohortDecoder::step() {
                 break;
             }
         }
+        if (receipt_on) receipt.emitted += static_cast<std::uint32_t>(l.result.ids.size() - before);
         if (l.request.publish && !l.request.publish(emitted.first(l.result.ids.size() - before))) {
             l.result.cancelled = true;
             end = true;
@@ -607,10 +645,10 @@ void CohortDecoder::step() {
         if (auto& selection = l.request.selection) {
             try {
                 selection->reset();
-                std::unique_ptr<MtpSelectionReceipt> receipt;
+                std::unique_ptr<MtpSelectionReceipt> selection_receipt;
                 if (l.request.selection_reads_logits) {
                     id = selection->select(backend_.read_final_logits(index));
-                    receipt = selection->seal();
+                    selection_receipt = selection->seal();
                 } else {
                     const std::uint32_t top[1] = {backend_.prefill_top(index)};
                     selection->expect(std::span<const std::uint32_t>());
@@ -618,9 +656,9 @@ void CohortDecoder::step() {
                                                        std::span<const std::uint32_t>(top));
                     if (window.ids.empty()) throw MtpSelectionError("the policy selected no first token");
                     id = window.ids.front();
-                    receipt = std::move(window.receipt);
+                    selection_receipt = std::move(window.receipt);
                 }
-                if (receipt) receipt->publish();  // the prompt is committed: the selection state follows it
+                if (selection_receipt) selection_receipt->publish();  // the prompt is committed: the selection state follows it
             } catch (const MtpSelectionError& error) {
                 selection->discard();
                 first_done.emplace_back(&l, std::string("selection: ") + error.what());
@@ -632,6 +670,7 @@ void CohortDecoder::step() {
             id = backend_.prefill_top(index);
         }
         const std::uint32_t one[1] = {id};
+        if (receipt_on) ++prefill_emitted;
         if (deliver(l, std::span<const std::uint32_t>(one))) first_done.emplace_back(&l, std::string());
     };
     // Whole prompts restored at admission: no prefill runs, the first id is due now (before the plan, so a lane that
@@ -894,6 +933,8 @@ void CohortDecoder::step() {
     decode_ids.clear();
     double spec_ms = 0;
     std::size_t spec_lanes = 0;
+    std::uint32_t spec_physical = 0;
+    const auto decode_begin = stamp();
     const auto live_lanes = live();
     const auto& lane_speculation = config_.lane_speculation;
     const bool speculate = lane_speculation.enabled && live_lanes <= lane_speculation.max_live;
@@ -942,6 +983,10 @@ void CohortDecoder::step() {
             ++lane_spec_steps_;
             ++l.spec_steps;
             rows_ += record.rows;
+            if (receipt_on) {
+                spec_physical += record.rows;
+                for (std::uint32_t depth = 1; depth < record.rows; ++depth) receipt.add_draft_depth(depth);
+            }
             l.result.steps += 1;
             l.result.drafted += record.rows - 1U;
             l.result.accepted += record.accepted;
@@ -1021,6 +1066,30 @@ void CohortDecoder::step() {
         for (const auto& m : riders) emit_first(m.lane);
     };
     // trace_steps: one line per step, after its accounting (debt_ms is the decode still owed after this step).
+    CohortVerifyWork work;
+    const auto write_receipt = [&](std::uint32_t lanes, std::uint32_t useful, double decision_ms, double commit_ms) {
+        if (!receipt_on) return;
+        const auto end = stamp();
+        receipt.lanes = lanes;
+        receipt.set_rows(useful + (work.physical_rows > useful - spec_physical
+            ? work.physical_rows - (useful - spec_physical) : 0U), useful);
+        receipt.emitted -= prefill_emitted;
+        receipt.prompt_unit_ran = prompt_rows != 0U;
+        receipt.total_ms = millis(end - decode_begin);
+        receipt.host_ms = std::max(0.0, receipt.total_ms - receipt.draft_ms - receipt.verify_ms);
+        receipt.begin_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(decode_begin.time_since_epoch()).count();
+        receipt.end_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(end.time_since_epoch()).count();
+        std::fprintf(stderr,
+                     "%s admission_ms=%.6f prompt_ms=%.6f prompt_rows=%llu spec_ms=%.6f decision_ms=%.6f "
+                     "commit_ms=%.6f queue_depth=%llu capacity_blocks=%llu physical_cap=%u graph_captures=%u "
+                     "graph_replays=%u eager_passes=%u pass_rows=%u h2d_bytes=%llu d2h_bytes=%llu d2d_bytes=%llu\n",
+                     format_cycle_receipt(receipt, steps_).c_str(), admission_ms, prompt_ms,
+                     static_cast<unsigned long long>(prompt_rows), spec_ms, decision_ms, commit_ms,
+                     static_cast<unsigned long long>(external_queued + waiting_.size()),
+                     static_cast<unsigned long long>(admission_blocked_ - blocked_before), backend_.rows_per_forward(),
+                     work.captures, work.replays, work.eager, work.max_pass_rows, static_cast<unsigned long long>(work.h2d_bytes),
+                     static_cast<unsigned long long>(work.d2h_bytes), static_cast<unsigned long long>(work.d2d_bytes));
+    };
     const auto trace = [&](std::size_t decode_lanes, double decode_ms) {
         if (!config_.trace_steps) return;
         const double end = now_ms();
@@ -1062,13 +1131,16 @@ void CohortDecoder::step() {
     if (run.empty()) {
         planner_.account(prompt_ms, spec_ms, 0.0, prompt_rows);
         trace(spec_lanes, spec_ms);
+        receipt.forwards = static_cast<std::uint32_t>(spec_lanes);
+        write_receipt(static_cast<std::uint32_t>(spec_lanes), spec_physical, 0.0, 0.0);
         for (auto& [l, error] : done) finish(*l, std::move(error));
         return;
     }
     const std::size_t n = run.size();
     auto& demands = round.demands;
     demands.resize(n);
-    const auto backend_rows = backend_.rows_per_forward();
+    const auto draft_begin = stamp();
+    const auto backend_rows = backend_.rows_per_round();
     const auto batch_rows = config_.uniform_verify_windows
         ? std::min(backend_rows, backend_.max_batch_verify_rows()) : 0U;
     const bool uniform = batch_rows >= n;
@@ -1122,7 +1194,8 @@ void CohortDecoder::step() {
         rooms[k] = one_row ? 0U : static_cast<std::uint32_t>(std::min<std::uint64_t>(
                                       {draft_cap, left - 1U, room_pos, window_cap}));
         if (drafts_on_device && (!l.sampler || l.sampled_drafts) && rooms[k] != 0U)
-            proposals.push_back({decode_ids[k], rooms[k]});
+            proposals.push_back({decode_ids[k], rooms[k], l.order + 1U, l.position, l.pending,
+                                 l.sampler ? CohortOutput::sampled : CohortOutput::greedy});
     }
     if (!proposals.empty()) backend_.propose_round(proposals);
     for (std::size_t k = 0; k < n; ++k) {
@@ -1197,10 +1270,11 @@ void CohortDecoder::step() {
     RowLimits row_limits;
     row_limits.rows_per_forward = uniform ? batch_rows : backend_rows - rider_rows;
     row_limits.uniform_windows = uniform;
-    row_limits.drain = waiting_.empty();  // nobody waits for a lane: a lane that ends early frees nothing
+    row_limits.drain = waiting_.empty() && external_queued == 0U;
     const RowPlan& rp = round.row_planner.plan(demands, fitted_cost(sums_, config_, static_cast<std::uint32_t>(n)),
                                               row_limits, config_.accept_prior);
 
+    receipt.draft_ms = millis(stamp() - draft_begin);
     auto scratch = std::exchange(verification_, {});
     auto& [groups, tokens, top, keep] = scratch;
     groups.resize(n);
@@ -1212,7 +1286,11 @@ void CohortDecoder::step() {
         // final scores) and no selection that reads logits
         const Lane& l = *run[k];
         const bool reads_scores = l.request.selection ? l.request.selection_reads_logits : l.sampler.has_value();
-        groups[k] = {demands[k].lane, rows, reads_scores};
+        groups[k] = {demands[k].lane, rows, reads_scores, l.order + 1U, l.position,
+                     static_cast<std::uint32_t>(tokens.size()), l.sampler ? CohortOutput::sampled
+                         : reads_scores ? CohortOutput::scores : CohortOutput::greedy};
+        if (receipt_on)
+            for (std::uint32_t depth = 1; depth < rows; ++depth) receipt.add_draft_depth(depth);
         tokens.push_back(run[k]->pending);
         const auto& drafts = round.decode[k].drafts;
         tokens.insert(tokens.end(), drafts.begin(), drafts.begin() + (rows - 1U));
@@ -1234,12 +1312,14 @@ void CohortDecoder::step() {
         for (std::size_t k = 0; k < n; ++k)
             if (auto& selection = run[k]->request.selection) selection->discard();
         verification_ = std::move(scratch);
+        cleanup_keeping_contract_error([&] { backend_.discard_verify(); });
         fail_lanes(std::span<Lane* const>(run.data(), n), std::string(what) + ": " + ex.what());
         if (!rider_run.empty()) fail_lanes(rider_run, std::string(what) + ": " + ex.what());
         // Lanes that already finished in this step's speculator pass are not in `run`: finish them as well.
         for (auto& [l, error] : done) finish(*l, std::move(error));
         done.clear();
     };
+    const auto verify_begin = stamp();
     try {
         if (riders.empty()) backend_.verify(groups, tokens, top);
         else backend_.verify_with_prompts(riders, groups, tokens, top);
@@ -1250,79 +1330,114 @@ void CohortDecoder::step() {
         fail_forward("verify", ex);
         return;
     }
+    receipt.verify_ms = millis(stamp() - verify_begin);
+    if (receipt_on && riders.empty()) work = backend_.verify_work();
     if (!riders.empty()) advance_riders();
-    keep.resize(n);
-    // Round sampling: a backend that samples on the device may decide every sampled lane of the step in one call.
-    auto& samples = round.samples;
-    auto& sampled = round.sampled;
-    samples.clear();
-    sampled.assign(n, 0U);
-    if (backend_.samples_on_device() && backend_.samples_in_round()) {
+    const auto decision_begin = stamp();
+    const bool can_abort = backend_.aborts_verify_lanes();
+    const auto cancel = [&](Lane& l) {
+        if (can_abort && !l.result.cancelled && l.request.cancelled && l.request.cancelled())
+            l.result.cancelled = true;
+        return l.result.cancelled;
+    };
+    auto& receipts = round.receipts;
+    const StepScratch::Receipts clear_receipts{receipts};
+    try {
+        receipts.resize(n);
+        keep.assign(n, 0U);
+        // Round sampling: a backend that samples on the device may decide every sampled lane of the step in one call.
+        auto& samples = round.samples;
+        auto& sampled = round.sampled;
+        samples.clear();
+        sampled.assign(n, 0U);
+        if (backend_.samples_on_device() && backend_.samples_in_round()) {
+            for (std::size_t k = 0; k < n; ++k) {
+                Lane& l = *run[k];
+                if (cancel(l) || l.request.selection || !l.sampler || groups[k].rows != 1U) continue;  // a drafted window: by row
+                samples.push_back({groups[k].lane, &*l.sampler, l.position + 1U, 0U, groups[k].generation});
+                sampled[k] = static_cast<std::uint32_t>(samples.size());
+            }
+            if (!samples.empty()) backend_.sample_round(samples);
+        }
+        base = 0;
         for (std::size_t k = 0; k < n; ++k) {
             Lane& l = *run[k];
-            if (l.request.selection || !l.sampler || groups[k].rows != 1U) continue;  // a drafted window: by row
-            samples.push_back({groups[k].lane, &*l.sampler, l.position + 1U, 0U});
-            sampled[k] = static_cast<std::uint32_t>(samples.size());
-        }
-        if (!samples.empty()) backend_.sample_round(samples);
-    }
-    auto& receipts = round.receipts;
-    receipts.resize(n);
-    const StepScratch::Receipts clear_receipts{receipts};
-    base = 0;
-    for (std::size_t k = 0; k < n; ++k) {
-        Lane& l = *run[k];
-        const std::uint32_t rows = groups[k].rows;
-        auto& picked = round.decode[k];
-        auto& chosen = picked.chosen;  // the ids each lane emits this step
-        picked.refused.clear();
-        if (auto& selection = l.request.selection) {
-            try {
-                if (l.request.selection_reads_logits) {
-                    chosen = {selection->select(backend_.read_final_logits(groups[k].lane))};
-                    receipts[k] = selection->seal();
-                } else {
-                    auto window = select_greedy_window(*selection,
-                                                       std::span<const std::uint32_t>(tokens.data() + base + 1U, rows - 1U),
-                                                       std::span<const std::uint32_t>(top.data() + base, rows));
-                    chosen = std::move(window.ids);
-                    receipts[k] = std::move(window.receipt);
-                }
-            } catch (const MtpSelectionError& error) {
-                selection->discard();
-                picked.refused = std::string("selection: ") + error.what();
-                chosen.clear();
+            const std::uint32_t rows = groups[k].rows;
+            auto& picked = round.decode[k];
+            auto& chosen = picked.chosen;  // the ids each lane emits this step
+            picked.refused.clear();
+            if (cancel(l)) {
+                base += rows;
+                continue;
             }
-            keep[k] = std::max<std::uint32_t>(1U, static_cast<std::uint32_t>(chosen.size()));
-        } else {
-            std::uint32_t a = 1;  // the pending row is always kept; each draft row equal to the target's choice is too
-            if (auto& sampler = l.sampler) {
-                if (rows == 1U) {
-                    top[base] = sampled[k] != 0U ? samples[sampled[k] - 1U].token
-                                                 : sample_lane(backend_, groups[k].lane, *sampler, l.position + 1U);
-                } else {
-                    // Sampled drafts (coupled): row r is decided as without a draft at its position, so a draft row is
-                    // kept while it equals the id before it; rows after a rejection or a stop id are not decided.
-                    a = 0;
-                    do {
-                        top[base + a] = sample_window_row(backend_, groups[k].lane, a, *sampler, l.position + 1U + a);
-                        ++a;
-                    } while (a < rows && tokens[base + a] == top[base + a - 1U] &&
-                             std::ranges::find(l.request.stop, top[base + a - 1U]) == l.request.stop.end());
+            if (auto& selection = l.request.selection) {
+                try {
+                    if (l.request.selection_reads_logits) {
+                        chosen = {selection->select(backend_.read_final_logits(groups[k].lane))};
+                        receipts[k] = selection->seal();
+                    } else {
+                        const auto drafts = std::span(tokens).subspan(base + 1U, rows - 1U);
+                        auto prefix = walk_mtp_selection(drafts, rows, demands[k].remaining_tokens, l.request.stop,
+                            [&](std::size_t row) {
+                                if (const auto id = selection->select_known(top[base + row], 0U)) return *id;
+                                throw MtpSelectionError("greedy window: row " + std::to_string(row) +
+                                    " needs host logits; this engine replies with each row's argmax only");
+                            });
+                        if (prefix.selection_failure) throw MtpSelectionError(*prefix.selection_failure);
+                        chosen = std::move(prefix.selected_ids);
+                        receipts[k] = selection->seal();
+                    }
+                } catch (const MtpSelectionError& error) {
+                    selection->discard();
+                    picked.refused = std::string("selection: ") + error.what();
+                    chosen.clear();
                 }
+                keep[k] = std::max(can_abort ? 0U : 1U, static_cast<std::uint32_t>(chosen.size()));
             } else {
-                a = static_cast<std::uint32_t>(spec::greedy_verified_rows(
-                    std::span<const std::uint32_t>(tokens).subspan(base + 1U, rows - 1U),
-                    std::span<const std::uint32_t>(top).subspan(base, rows), rows));
+                std::uint32_t a = 1;  // the pending row is always kept; each draft row equal to the target's choice is too
+                if (auto& sampler = l.sampler) {
+                    if (rows == 1U) {
+                        top[base] = sampled[k] != 0U ? samples[sampled[k] - 1U].token
+                                                     : sample_lane(backend_, groups[k].lane, *sampler, l.position + 1U);
+                    } else {
+                        // Sampled drafts (coupled): row r is decided as without a draft at its position, so a draft row is
+                        // kept while it equals the id before it; rows after a rejection or a stop id are not decided.
+                        a = 0;
+                        do {
+                            top[base + a] = sample_window_row(backend_, groups[k].lane, a, *sampler, l.position + 1U + a);
+                            ++a;
+                        } while (a < rows && tokens[base + a] == top[base + a - 1U] &&
+                                 std::ranges::find(l.request.stop, top[base + a - 1U]) == l.request.stop.end());
+                    }
+                } else {
+                    while (a < rows && tokens[base + a] == top[base + a - 1U] &&
+                           std::ranges::find(l.request.stop, top[base + a - 1U]) == l.request.stop.end()) ++a;
+                }
+                keep[k] = a;
+                chosen.assign(top.begin() + static_cast<std::ptrdiff_t>(base),
+                              top.begin() + static_cast<std::ptrdiff_t>(base + a));
             }
-            keep[k] = a;
-            chosen.assign(top.begin() + static_cast<std::ptrdiff_t>(base),
-                          top.begin() + static_cast<std::ptrdiff_t>(base + a));
+            base += rows;
         }
-        base += rows;
+        if (can_abort) {
+            for (std::size_t k = 0; k < n; ++k) {
+                if (!cancel(*run[k])) continue;
+                keep[k] = 0U;
+                receipts[k].reset();
+                if (auto& selection = run[k]->request.selection) selection->discard();
+            }
+        }
+    } catch (const std::logic_error& ex) {
+        cleanup_keeping_contract_error([&] { fail_forward("decision", ex); });
+        throw;
+    } catch (const std::exception& ex) {
+        fail_forward("decision", ex);
+        return;
     }
+    const auto commit_begin = stamp();
+    const double decision_ms = millis(commit_begin - decision_begin);
     try {
-        backend_.commit(keep);
+        backend_.commit_or_abort(keep);
     } catch (const std::logic_error& ex) {  // contract violations stay fatal after the cleanup
         cleanup_keeping_contract_error([&] { fail_forward("commit", ex); });
         throw;
@@ -1330,8 +1445,9 @@ void CohortDecoder::step() {
         fail_forward("commit", ex);
         return;
     }
-    for (auto& receipt : receipts)
-        if (receipt) receipt->publish();  // the model prefix is committed: the selection state follows it
+    const double commit_ms = millis(stamp() - commit_begin);
+    for (auto& selection_receipt : receipts)
+        if (selection_receipt) selection_receipt->publish();  // the model prefix is committed: the selection state follows it
     const double decode_ms = now_ms() - t0;
     decode_ms_ += decode_ms;
     std::uint32_t total_rows = 0;
@@ -1360,6 +1476,10 @@ void CohortDecoder::step() {
     for (std::size_t k = 0; k < n; ++k) {
         Lane& l = *run[k];
         auto& picked = round.decode[k];
+        if (l.result.cancelled) {
+            done.emplace_back(&l, std::string());
+            continue;
+        }
         if (!picked.refused.empty()) {
             done.emplace_back(&l, std::move(picked.refused));
             continue;
@@ -1388,6 +1508,9 @@ void CohortDecoder::step() {
         l.position += keep[k];
         if (deliver(l, emitted)) done.emplace_back(&l, std::string());
     }
+    receipt.forwards = static_cast<std::uint32_t>(spec_lanes) + std::max(1U, work.passes);
+    write_receipt(static_cast<std::uint32_t>(n + spec_lanes), total_rows - rider_rows + spec_physical,
+                  decision_ms, commit_ms);
     verification_ = std::move(scratch);
     for (auto& [l, error] : done) finish(*l, std::move(error));
 }

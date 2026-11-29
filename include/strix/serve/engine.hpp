@@ -1,4 +1,5 @@
 #pragma once
+
 #include "strix/profile/decline.hpp"
 #include "strix/serve/chat_template.hpp"
 
@@ -395,7 +396,6 @@ struct QueueSnapshot {
 };
 
 // FIFO is the default; MiniMax short-first also gives cancellation precedence.
-enum class QueueSelection { fifo, short_first };
 // Serial generate() measures TTFT from entry, unlike native batched producers.
 enum class QueueCompletion { taken, serial };
 
@@ -445,6 +445,8 @@ public:
     // nullopt when none is queued; cancelled entries are finished here. Selection preserves
     // submission times and updates arrival-order queue positions after removal.
     std::optional<TakenJob> take(bool wait, bool short_first = false);
+    std::optional<TakenJob> take_ordered(bool wait, QueueSelection selection,
+        const std::function<bool(std::chrono::steady_clock::time_point)>& reorder = {});
     // Under the queue lock, reorder may veto short-first using the FIFO head's submission time;
     // timed_eligible sees original submission times. Callbacks must not re-enter the queue.
     std::optional<TakenJob> take(bool wait, QueueSelection selection,
@@ -495,7 +497,7 @@ public:
     [[nodiscard]] QueueSnapshot snapshot() const;
     [[nodiscard]] ObserveSnapshot observed() const;
 private:
-    std::optional<TakenJob> take_selected(bool wait, bool short_first, bool cancel_first, bool finite,
+    std::optional<TakenJob> take_selected(bool wait, QueueSelection selection, bool cancel_first, bool finite,
         const std::function<bool(const GenerationJob&)>& eligible = {},
         const std::function<bool(std::chrono::steady_clock::time_point)>& reorder = {},
         const std::function<bool(const GenerationJob&, std::chrono::steady_clock::time_point)>& timed_eligible = {},

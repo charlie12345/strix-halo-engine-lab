@@ -87,6 +87,20 @@ class CycleParsing(unittest.TestCase):
         self.assertEqual((c["begin_ns"], c["end_ns"], c["draft_rows"][1]), (123, 456, 4))
 
 
+    def test_cohort_work_and_full_response_latency(self):
+        first = SERVE_LOG.splitlines()[0]
+        suffix = " admission_ms=2.5 prompt_rows=4 queue_depth=7 physical_cap=32 graph_replays=1 d2h_bytes=16"
+        cycles = sb.parse_cycles(first + suffix + "\n" + first + suffix + "\n")
+        event = dict(arrival=0.0, token_times=[1.0, 1.5], finished=2.0, tokens=2)
+        report = sb.burst_report(1, 2, [event], cycles, 1)
+        self.assertEqual(report["client"]["end_to_end_tok_s"], 1.0)
+        self.assertEqual(report["client"]["latency_p99_s"], 2.0)
+        self.assertEqual(report["client"]["stream_gap_p95_s"], 0.5)
+        self.assertEqual(report["cohort_work"]["admission_ms"], 5.0)
+        self.assertEqual(report["cohort_work"]["queue_depth"], 7)
+        self.assertEqual(report["cohort_work"]["d2h_bytes"], 32)
+
+
 class Fit(unittest.TestCase):
     def test_recovers_planted_coefficients(self):
         cycles = [cycle(lanes, lanes * per, 48.0 + 2.69 * lanes * per + 9.78 * lanes)

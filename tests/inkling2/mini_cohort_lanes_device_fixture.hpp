@@ -786,6 +786,67 @@ inline int w4a4_prompt_parity(const char* checkpoint, weight::FormatId storage,
 }
 #endif
 
+#if !defined(__HIPCC__)
+inline int split_slot_lanes(const char* checkpoint, weight::FormatId storage) {
+    constexpr unsigned context = 32U, physical = 32U, slots = 64U, steps = 2U;
+    auto owned = std::make_unique<MiniResidentDecoder>(checkpoint, context, 8U, true,
+        MiniResidentBackend::default_step_graphs, storage, 0U, false, physical, 0U, false, false, false,
+        MiniLowBitRows{}, slots);
+    auto& decoder = *owned;
+    decoder.keep_prefill_grouped();
+    MiniFixedCohort cohort(std::move(owned), context, physical, slots, {}, slots);
+    std::array<serve::CohortGroup, slots> groups;
+    std::array<unsigned, slots> tokens{}, picks{}, keep{};
+    keep.fill(1U);
+    std::vector<std::uint16_t> row;
+    std::vector<float> history;
+    std::array<std::array<LaneStep, steps>, slots> expected{};
+    const auto observe = [&](unsigned slot, unsigned step, unsigned pick, LaneStep& record) {
+        record.top = pick;
+        const auto logits = cohort.read_final_logits(slot);
+        Fnv64 hash;
+        hash.add(logits.data(), logits.size_bytes());
+        record.logits = hash.value;
+        digest_state(decoder, slot, record, row, history);
+        if (record.position != 3U + step) throw std::logic_error("split cohort frontier differs");
+    };
+    for (unsigned slot = 0; slot < slots; ++slot) {
+        const unsigned prompt[] = {cohort_token(slot, 0U), cohort_token(slot, 1U), cohort_token(slot, 2U)};
+        cohort.prefill(slot, prompt, true);
+        const serve::CohortGroup single{slot, 1U, true};
+        for (unsigned step = 0; step < steps; ++step) {
+            const unsigned input[] = {cohort_token(slot, 3U + step)};
+            unsigned pick[1] = {};
+            cohort.verify(std::span(&single, 1U), input, pick);
+            observe(slot, step, pick[0], expected[slot][step]);
+            cohort.commit(std::span(keep).first(1U));
+        }
+        cohort.release(slot);
+        cohort.prefill(slot, prompt, true);
+    }
+    for (unsigned step = 0; step < steps; ++step) {
+        for (unsigned i = 0; i < slots; ++i) {
+            const unsigned slot = (i * 13U + step) % slots;
+            groups[i] = {slot, 1U, true, slot + 1U, 3U + step, i};
+            tokens[i] = cohort_token(slot, 3U + step);
+        }
+        cohort.verify(groups, tokens, picks);
+        const auto work = cohort.verify_work();
+        if (work.passes != 2U || work.physical_rows != slots || work.max_pass_rows != physical)
+            throw std::logic_error("split cohort expected two physical passes");
+        for (unsigned i = 0; i < slots; ++i) {
+            const auto slot = groups[i].lane;
+            LaneStep got;
+            observe(slot, step, picks[i], got);
+            if (got != expected[slot][step]) throw std::logic_error("split cohort lane differs from solo");
+        }
+        cohort.commit(keep);
+    }
+    std::cout << "PASS split serve cohort slots=64 physical_rows=32\n";
+    return 0;
+}
+#endif
+
 }  // namespace strix::inkling2::test
 
 int main(int argc, char** argv) {
@@ -797,6 +858,9 @@ int main(int argc, char** argv) {
         auto storage = weight::kBf16WeightStorage;
         bool served_route = false;  // the served route lever (off: the incumbent served decoder)
         bool served_prefill = false;
+#if !defined(__HIPCC__)
+        bool split_slots = false;
+#endif
         unsigned held_back = 0;  // --served-held-back CHUNK
         bool held_back_levers = false, held_back_incumbent = false;
         std::vector<unsigned> prompt_lengths(inkling2::test::kServedPrompt.begin(), inkling2::test::kServedPrompt.end());
@@ -805,6 +869,9 @@ int main(int argc, char** argv) {
             if (option == "--qualify-q8") storage = weight::kQ8WeightStorage;
             else if (option == "--served-route") served_route = true;
             else if (option == "--served-prefill") served_prefill = true;
+#if !defined(__HIPCC__)
+            else if (option == "--split-slots") split_slots = true;
+#endif
             else if (option == "--served-held-back" && i + 1 < argc)
                 held_back = static_cast<unsigned>(std::stoul(argv[++i]));
             else if (option == "--held-back-levers") held_back_levers = true;
@@ -819,6 +886,7 @@ int main(int argc, char** argv) {
             return inkling2::test::served_held_back(argv[1], storage, prompt_lengths, held_back, held_back_levers,
                                                     held_back_incumbent);
 #if !defined(__HIPCC__)
+        if (split_slots) return inkling2::test::split_slot_lanes(argv[1], storage);
         inkling2::MiniWeightOptions options;
         options.tier.profile = profile::Name::fast;
         const auto activations = inkling2::admit_mini_moe_w4a4(inkling2::resolve_mini_profile(options, true), "cuda");

@@ -719,7 +719,9 @@ void test_verify_windows() {
     // Window decoder, direct calls: one window beside one-row lanes, picks in token order, keep bounds.
     auto decoder = std::make_unique<WindowDecoder>();
     auto* raw = decoder.get();
-    FixedKvCohort<WindowDecoder> cohort(std::move(decoder), 64U, 4U, 3U);
+    // Logical round rows (5 below: a 3-row window beside two single rows) are bounded by rows_per_round, not by the
+    // physical pass width.
+    FixedKvCohort<WindowDecoder> cohort(std::move(decoder), 64U, 4U, 3U, {}, 8U);
     check(cohort.max_window(0U) == 4U, "window decoder: its window bound");
     const std::uint32_t p0[] = {30U, 31U}, p1[] = {32U}, p2[] = {33U};
     cohort.prefill(0U, p0, true);
@@ -1308,7 +1310,29 @@ void test_optional_slot_hooks() {
     check(throws([&] { emits.prefill_group(members); }), "emits-first route: a group pass is refused");
 }
 
+void test_generation_and_split_capacity() {
+    auto decoder = std::make_unique<LogitsDecoder>();
+    auto* raw = decoder.get();
+    FixedKvCohort<LogitsDecoder> cohort(std::move(decoder), 64U, 32U, 64U, {}, 64U);
+    check(raw->allocated == 64U && cohort.rows_per_forward() == 32U && cohort.rows_per_round() == 64U,
+          "physical pass and resident slots are independent");
+    CohortGroup group{63U, 1U, true, 1U, 62U, 0U};
+    const std::uint32_t token[] = {7U};
+    std::uint32_t top[1] = {};
+    const std::uint32_t one[] = {1U}, none[] = {0U};
+    cohort.verify(std::span(&group, 1U), token, top);
+    check(cohort.read_final_logits(63U)[1] == 63.0F, "highest logical slot can read its scores");
+    check(throws([&] { cohort.commit(none); }), "legacy commit requires the anchor");
+    cohort.commit_or_abort(none);
+    cohort.release(63U);
+    check(throws([&] { cohort.verify(std::span(&group, 1U), token, top); }), "retired generation refused");
+    group.generation = 2U;
+    cohort.verify(std::span(&group, 1U), token, top);
+    cohort.commit(one);
+}
+
 int main() {
+    test_generation_and_split_capacity();
     test_optional_slot_hooks();
     test_round_slot_hooks();
     test_prompt_tail();

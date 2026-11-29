@@ -208,6 +208,7 @@ public:
     // wait=true preserves the legacy blocking FIFO take, including its repeated
     // cancellation sweep and control wake. step(false) remains nonblocking.
     bool reserve_fifo(bool wait = false, bool short_first = false);
+    bool reserve_ordered(bool wait, QueueSelection selection, double max_wait_ms = 0.0);
     bool reserve_serial(bool wait = false);
     // True while the current control turn was entered by a blocking step(true); false for step(false).
     bool blocking_turn() const noexcept;

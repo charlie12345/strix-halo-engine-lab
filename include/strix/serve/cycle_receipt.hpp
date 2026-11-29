@@ -45,6 +45,13 @@ inline constexpr std::size_t kCycleSoloReasons = static_cast<std::size_t>(CycleS
     return i < kCycleSoloReasons ? names[i] : "unknown";
 }
 
+struct CohortVerifyWork {
+    std::uint32_t physical_rows = 0, passes = 0;
+    std::uint32_t captures = 0, replays = 0, eager = 0;
+    std::uint64_t h2d_bytes = 0, d2h_bytes = 0, d2d_bytes = 0;
+    std::uint32_t max_pass_rows = 0;
+};
+
 struct CycleReceipt {
     // lanes: requests that decoded in this cycle. physical_rows: verify rows the forward ran;
     // useful_rows: rows that carried a real candidate position; padding_rows: the rest.

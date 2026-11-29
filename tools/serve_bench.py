@@ -34,6 +34,7 @@ Examples:
   serve_bench.py --compare base.json --out candidate.json ...      (token ids identical? rates within noise?)
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import math
@@ -49,6 +50,9 @@ LEDGER_SCHEMA = "strix.serve.cycle_ledger.v1"
 SERVE_CYCLE = re.compile(r"^.*?serve cycle (seq=.*)$", re.M)
 BATCH_CYCLE = re.compile(r"^.*?batch cycle (sessions=.*)$", re.M)
 PAIR = re.compile(r"(\w+)=(\S+)")
+COHORT_COUNTERS = ("admission_ms", "prompt_ms", "prompt_rows", "spec_ms", "decision_ms", "commit_ms",
+                   "queue_depth", "capacity_blocks", "physical_cap", "graph_captures", "graph_replays",
+                   "eager_passes", "pass_rows", "h2d_bytes", "d2h_bytes", "d2d_bytes")
 RESTORED_KEYS = ("restored_tokens", "prefix_restored_tokens", "inflight_restored_tokens", "prompt_tokens_restored")
 ID_KEYS = ("token_ids", "generated_ids")
 
@@ -96,7 +100,8 @@ def parse_cycles(log):
                            draft_ms=values.get("draft_ms"), verify_ms=values.get("verify_ms"),
                            host_ms=values.get("host_ms"), draft_rows=draft_rows,
                            begin_ns=values.get("begin_ns"), end_ns=values.get("end_ns"),
-                           admitted=values.get("admitted"), forwards=values.get("forwards"), solo=solo))
+                           admitted=values.get("admitted"), forwards=values.get("forwards"), solo=solo,
+                           **{k: values[k] for k in COHORT_COUNTERS if values.get(k) is not None}))
     if cycles:
         return cycles
     for line in BATCH_CYCLE.findall(log):
@@ -326,7 +331,10 @@ def request_metrics(event):
         tokens = len(times)
     first, last = (times[0], times[-1]) if times else (None, None)
     rate = (tokens - 1) / (last - first) if tokens >= 2 and times and last > first else None
-    return dict(tokens=tokens, arrival=event["arrival"], first_token=first, last_token=last,
+    finished = event.get("finished")
+    if finished is None:
+        finished = last
+    return dict(tokens=tokens, arrival=event["arrival"], first_token=first, last_token=last, finished=finished,
                 ttft_s=first - event["arrival"] if first is not None else None, tok_s=rate,
                 peak_1s_tok_s=peak_events_1s([event]), prompt_tokens=event.get("prompt_tokens"), restored_tokens=event.get("restored_tokens"),
                 ids_sha256=event.get("ids_sha256"), error=event.get("error"))
@@ -337,7 +345,10 @@ def burst_metrics(events):
     requests = [request_metrics(e) for e in events]
     done = [r for r in requests if r["error"] is None and r["last_token"] is not None]
     tokens = sum(r["tokens"] for r in done)
-    wall = max(r["last_token"] for r in done) - min(r["arrival"] for r in requests) if done else None
+    wall = max(r["finished"] for r in done) - min(r["arrival"] for r in requests) if done else None
+    latency = [r["finished"] - r["arrival"] for r in done]
+    text_times = [event.get("token_times") or () for event in events if event.get("error") is None]
+    gaps = [b - a for times in text_times for a, b in zip(times, times[1:])]
     rates = [r["tok_s"] for r in done if r["tok_s"] is not None]
     ttft = [r["ttft_s"] for r in done]
     latency = [r["last_token"] - r["arrival"] for r in done]
@@ -345,10 +356,10 @@ def burst_metrics(events):
     return dict(
         requests=len(requests), failed=len(requests) - len(done), output_tokens=tokens, wall_s=wall,
         end_to_end_tok_s=tokens / wall if wall and wall > 0 else None,
-        ttft_p50_s=percentile(ttft, 50), ttft_p95_s=percentile(ttft, 95),
-        ttft_p99_s=percentile(ttft, 99),
-        latency_p50_s=percentile(latency, 50), latency_p95_s=percentile(latency, 95),
-        latency_p99_s=percentile(latency, 99),
+        ttft_p50_s=percentile(ttft, 50), ttft_p95_s=percentile(ttft, 95), ttft_p99_s=percentile(ttft, 99),
+        latency_p50_s=percentile(latency, 50), latency_p95_s=percentile(latency, 95), latency_p99_s=percentile(latency, 99),
+        stream_gap_p50_s=percentile(gaps, 50), stream_gap_p95_s=percentile(gaps, 95),
+        stream_gap_p99_s=percentile(gaps, 99),
         ttft_samples_s=ttft, latency_samples_s=latency,
         per_request_tok_s_p50=percentile(rates, 50), per_request_tok_s_min=min(rates) if rates else None,
         sum_per_request_tok_s=sum(rates) if rates else None,
@@ -376,6 +387,12 @@ def burst_report(concurrency, max_tokens, events, cycles, slots, ledger_before=N
         report["steady"], report["fit"] = steady_state([], active), fit_from_sums(cycle_sums([]))
     report["draft_rows_by_depth"] = depth
     report["log_cycles"] = len(cycles)
+    counters = {k: [c[k] for c in cycles if k in c] for k in COHORT_COUNTERS}
+    report["cohort_work"] = {k: (max(values) if k in ("queue_depth", "physical_cap", "pass_rows") else sum(values))
+                             for k, values in counters.items() if values}
+    if report["cohort_work"]:
+        report["cohort_work"]["peak_live"] = max((c.get("admitted") or 0 for c in cycles), default=0)
+        report["cohort_work"]["peak_step_rows"] = max((c["rows"] for c in cycles), default=0)
     report["prompt_cycles"] = sum(1 for c in cycles if c["prompt"]) if cycles else None
     return report
 
@@ -558,6 +575,29 @@ def run_burst(url, prompts, concurrency, max_tokens, chat, extra, timeout):
     return events
 
 
+def run_campaign(url, prompts, concurrency, count, max_tokens, chat, extra, timeout, mode, rate):
+    if mode == "burst":
+        return run_burst(url, prompts, concurrency, max_tokens, chat, extra, timeout)
+    if mode == "offline":
+        return run_burst(url, prompts, count, max_tokens, chat, extra, timeout)
+
+    def send(index):
+        return stream_request(url, request_body(prompts[index % len(prompts)], max_tokens, chat, extra), timeout)
+
+    # Closed load submits a replacement as soon as a worker finishes. Open load has a fixed launch schedule.
+    with ThreadPoolExecutor(max_workers=concurrency if mode == "closed" else count) as pool:
+        if mode == "closed":
+            return list(pool.map(send, range(count)))
+        origin = time.perf_counter()
+        pending = []
+        for i in range(count):
+            delay = origin + i / rate - time.perf_counter()
+            if delay > 0.0:
+                time.sleep(delay)
+            pending.append(pool.submit(send, i))
+        return [request.result() for request in pending]
+
+
 def get_status(base, path, timeout=30):
     try:
         with urllib.request.urlopen(base + path, timeout=timeout) as response:
@@ -677,6 +717,10 @@ def build_parser():
                         help="JSON array of token IDs for completions; repeat to cycle prompts over the burst")
     p.add_argument("--concurrency", type=int_list, default=[1, 4, 8, 16])
     p.add_argument("--max-tokens", type=int_list, default=[128])
+    p.add_argument("--workload", choices=("burst", "closed", "open", "offline"), default="burst")
+    p.add_argument("--requests", type=int, help="request count for closed, open or offline load")
+    p.add_argument("--arrival-rate", type=float, help="requests per second for open load")
+    p.add_argument("--warmup", type=int, default=0, help="unmeasured requests before sampling each regime")
     p.add_argument("--receipt", action="store_true", help="require cycle receipts (fail when the steady window is empty)")
     p.add_argument("--log", help="server log file (local); the bytes each burst appends are parsed for cycle lines")
     p.add_argument("--status-path", help="status route that carries the cycle ledger and the slot count")
@@ -699,6 +743,11 @@ def main(argv=None):
             raise ValueError("not an object")
     except ValueError as error:
         raise SystemExit(f"--body-extra: {error}")
+    if args.warmup < 0 or (args.workload != "burst" and (args.requests is None or args.requests < 1)):
+        raise SystemExit("warmup must be nonnegative and non-burst workloads require a positive --requests")
+    if args.workload == "open" and (args.arrival_rate is None or not math.isfinite(args.arrival_rate) or
+                                    args.arrival_rate <= 0):
+        raise SystemExit("open load requires a finite positive --arrival-rate")
     bursts = []
     if args.replay_events:
         with open(args.replay_events, encoding="utf-8") as stream:
@@ -727,20 +776,31 @@ def main(argv=None):
             prompts.append(ids)
         base = args.url.rstrip("/")
         url = base + (args.path or ("/v1/chat/completions" if args.chat else "/v1/completions"))
+        regimes = (args.concurrency if args.workload in ("burst", "closed") else [args.requests])
         for max_tokens in args.max_tokens:
-            for concurrency in args.concurrency:
+            for concurrency in regimes:
+                if args.warmup:
+                    warm_requests = run_burst(url, prompts, args.warmup, max_tokens, args.chat, extra, args.timeout)
+                    if any(event["error"] for event in warm_requests):
+                        raise SystemExit("warmup request failed")
+                    time.sleep(max(args.settle, 0.0))
                 status = get_status(base, args.status_path) if args.status_path else None
                 slots = args.slots or find_key(status, "slots_total")
                 limiting = find_key(status, "slot_limit") or find_key(status, "limiting_term")
                 offset = file_size(args.log) if args.log else 0
-                events = run_burst(url, prompts, concurrency, max_tokens, args.chat, extra, args.timeout)
+                events = run_campaign(url, prompts, concurrency, args.requests or concurrency, max_tokens,
+                                      args.chat, extra, args.timeout, args.workload, args.arrival_rate)
                 time.sleep(max(args.settle, 0.0))
                 cycles = parse_cycles(read_from(args.log, offset)) if args.log else []
                 after = get_status(base, args.status_path) if args.status_path else None
-                bursts.append(burst_report(concurrency, max_tokens, events, cycles, slots if isinstance(slots, int) else None,
-                                           find_ledger(status), find_ledger(after),
-                                           limiting if isinstance(limiting, str) else None))
-    result = dict(schema=SCHEMA, bursts=bursts, notes=format_notes(bursts))
+                report = burst_report(concurrency, max_tokens, events, cycles, slots if isinstance(slots, int) else None,
+                                      find_ledger(status), find_ledger(after),
+                                      limiting if isinstance(limiting, str) else None)
+                report["request_count"] = len(events)
+                report["client_concurrency_limit"] = concurrency if args.workload in ("burst", "closed") else None
+                bursts.append(report)
+    result = dict(schema=SCHEMA, bursts=bursts, notes=format_notes(bursts), workload=args.workload,
+                  arrival_rate=args.arrival_rate, warmup_requests=args.warmup)
     print(format_table(bursts))
     for note in result["notes"]:
         print("- " + note)

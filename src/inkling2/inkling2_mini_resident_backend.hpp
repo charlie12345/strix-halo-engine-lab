@@ -489,7 +489,7 @@ public:
     // program is captured the backend is in lane mode: every lane-stateful stage (K/V and post convolutions,
     // position-scaled clips, cache store + attention) is one launch over the lanes, reading each lane's slot,
     // position and id from the step block (no host position or slot address is baked into the graph).
-    [[nodiscard]] const exec::WidthStepGraphs& cohort_graphs() const noexcept { return cohort_graphs_; }
+    [[nodiscard]] const auto& cohort_graphs() const noexcept { return cohort_graphs_; }
 
     // The host route of a chunk whose device work replays (the captured start_chunk also clears the flags).
     void prepare_route(unsigned rows, MiniAppendKind kind) {
@@ -498,7 +498,8 @@ public:
 
     // False: nothing ran (programs off, a gate tap or order-null arm, or this width declined); run eagerly.
     template <class MakeLanes, class Work>
-    bool try_cohort_graph(bool enabled, const exec::StepBlock& block, MakeLanes make_lanes, Work& work) {
+    bool try_cohort_graph(bool enabled, const exec::StepBlock& block, MakeLanes make_lanes, Work& work,
+                          const exec::CohortProgramKey& key) {
         return cohort_graphs_.try_launch(stream_, enabled && step_graphs_, host_taps_off(), block,
             [&] {
                 struct Leave {
@@ -508,7 +509,7 @@ public:
                 cohort_lanes_ = make_lanes();
                 clear_flags();
                 work();
-            });
+            }, key);
     }
 #endif
     [[nodiscard]] const session::StepDescriptor* capture_descriptor() const noexcept {
@@ -1533,7 +1534,11 @@ private:
 #if !defined(__HIPCC__)
     std::vector<attn::lanes::PreparedBf16Lane> lane_scratch_;  // cohort attention lanes of one visit
 #endif
-    exec::WidthStepGraphs cohort_graphs_;  // shared step descriptor, CUDA graph per width
+#if defined(__HIPCC__)
+    exec::WidthStepGraphs cohort_graphs_;
+#else
+    exec::BoundWidthStepGraphs<exec::CohortProgramKey> cohort_graphs_;
+#endif
     std::optional<MiniCohortLanes> cohort_lanes_;  // set while a cohort is captured or submitted eagerly
 #if !defined(__HIPCC__)
     exec::BoundWidthStepGraphs<WindowBinding> window_graphs_{exec::GraphRows::inclusive_window};

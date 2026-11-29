@@ -68,6 +68,8 @@ private:
     CohortBackend& backend_;
     CohortSessionHooks owner_;
     std::uint32_t slots_;
+    QueueSelection queue_selection_;
+    double queue_max_wait_ms_;
     CohortDecoder cohort_;
     session::KvStore store_;
     SessionRuntime runtime_;

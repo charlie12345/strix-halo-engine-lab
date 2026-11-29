@@ -793,8 +793,17 @@ bool SessionRuntime::reserve(QueueSelection selection,
     return impl_->reserved.has_value();
 }
 bool SessionRuntime::reserve_fifo(bool wait, bool short_first) {
+    return reserve_ordered(wait, short_first ? QueueSelection::short_first : QueueSelection::fifo);
+}
+bool SessionRuntime::reserve_ordered(bool wait, QueueSelection selection, double max_wait_ms) {
     if (!impl_->hooks.control_turn) throw std::logic_error("native reservation requires a control planner");
-    if (!impl_->reserved && !stopping()) impl_->reserved = impl_->queue.take(wait && impl_->control_wait, short_first);
+    if (!impl_->reserved && !stopping()) {
+        const auto reorder = [max_wait_ms](std::chrono::steady_clock::time_point submitted) {
+            const std::chrono::duration<double, std::milli> age = std::chrono::steady_clock::now() - submitted;
+            return max_wait_ms <= 0.0 || age.count() < max_wait_ms;
+        };
+        impl_->reserved = impl_->queue.take_ordered(wait && impl_->control_wait, selection, reorder);
+    }
     if (impl_->reserved) Impl::settle_prompt(impl_->reserved->job); // native reservations plan on whole prompts
     return impl_->reserved.has_value();
 }

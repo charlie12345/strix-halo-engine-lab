@@ -26,6 +26,9 @@ struct MiniServeOptions {
     // Prefill chunk rows (resolve: --prefill-rows, else the route's chunk, clamped to the context).
     unsigned prefill_rows = 128;
     unsigned slots = 0;
+    unsigned queue_depth = 0;  // automatic when omitted
+    serve::QueueSelection admission = serve::QueueSelection::short_first;
+    double admission_max_wait_ms = 0.0;
     // Served route lever (kMiniServedCliRoute): requested by the profile resolution, and admitted by the backend (HIP;
     // a CUDA server declines). Only the admitted route reads the three fields below it.
     bool served_route_requested = false;

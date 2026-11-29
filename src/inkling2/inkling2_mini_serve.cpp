@@ -61,7 +61,15 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
         else if (name == "--context") out.context = static_cast<unsigned>(number(name, value, kMaxContext));
         else if (name == "--prefill-rows") explicit_rows = static_cast<unsigned>(number(name, value, 65535U));
         else if (name == "--slots") out.slots = static_cast<unsigned>(number(name, value, 65535U));
-        else if (name == "--kv-bytes") out.kv_bytes = number(name, value, UINT64_MAX);
+        else if (name == "--queue-depth") out.queue_depth = static_cast<unsigned>(number(name, value, 65535U));
+        else if (name == "--admission") {
+            if (value == "fifo") out.admission = serve::QueueSelection::fifo;
+            else if (value == "shortest") out.admission = serve::QueueSelection::short_first;
+            else if (value == "longest") out.admission = serve::QueueSelection::long_first;
+            else throw std::invalid_argument("Inkling --admission requires fifo, shortest or longest");
+        } else if (name == "--admission-max-wait-ms") {
+            out.admission_max_wait_ms = static_cast<double>(number(name, value, UINT32_MAX));
+        } else if (name == "--kv-bytes") out.kv_bytes = number(name, value, UINT64_MAX);
         else if (name == "--speculation") {
             if (value != "off" && value != "auto") throw std::invalid_argument("Inkling --speculation must be off or auto");
             explicit_speculation = value == "auto";
@@ -164,6 +172,8 @@ serve::CohortConfig scheduling(const MiniServeOptions& opt, const MiniServeCohor
     // The chunk the load admitted (the chunk ladder may keep a smaller one), never the requested one.
     auto config = mini_serve_scheduling(device.prefill_rows != 0U ? device.prefill_rows : opt.prefill_rows,
                                         backend.prompt_piece_rule(), device.mixed_service);
+    config.admission = opt.admission;
+    config.admission_max_wait_ms = opt.admission_max_wait_ms;
     const auto spec_lanes = device.cohort_verify_matches_decode ? backend.lanes() : 1U;
     config.lane_speculation =
         mini_served_lane_speculation(opt.speculation && backend.max_window(0U) > 1U, opt.probe_loss, spec_lanes);
@@ -175,7 +185,7 @@ public:
     MiniService(const std::string& model, const MiniServeOptions& opt, const MiniServeBackend& backend,
                 const MiniServeTokenizer& tokenizer, MiniChat chat)
         : tokenizer_(tokenizer(opt.tokenizer)), device_(backend(opt)),
-          queue_(std::max(64U, device_.backend->lanes())),
+          queue_depth_(opt.queue_depth), queue_(queue_depth_ ? queue_depth_ : std::max(64U, device_.backend->lanes())),
           cohort_(queue_, *device_.backend, scheduling(opt, device_), [](const serve::GenerationJob& job) {
               if (job.copy_rows) throw std::invalid_argument("Inkling serving does not support copy_rows");
               if (job.window_rows) throw std::invalid_argument("Inkling serving does not support window_rows");
@@ -188,7 +198,8 @@ public:
 
     serve::SessionRuntime& runtime() override { return cohort_.runtime(); }
     void configure_listener(serve::HttpServerConfig& config) const override {
-        config.max_connections = std::max(config.max_connections, 2U * device_.backend->lanes());
+        const auto lanes = device_.backend->lanes();
+        config.max_connections = std::max(config.max_connections, lanes + (queue_depth_ ? queue_depth_ : lanes));
     }
     void listening(const serve::HttpServerConfig& config, std::uint16_t port) override {
         std::cerr << "Inkling listening " << config.bind_address << ':' << port << '\n';
@@ -269,6 +280,7 @@ private:
 
     std::shared_ptr<const serve::BpeTokenizer> tokenizer_;
     MiniServeCohort device_;
+    unsigned queue_depth_;
     serve::GenerationQueue queue_;
     serve::CohortSession cohort_;
     serve::ApiService api_;
@@ -294,13 +306,14 @@ void install_mini_service(serve::ServiceFactories& factories, MiniServeBackends 
             const auto& opt = resolved.options;
             out << "backend " << resolved.backend << " context " << opt.context << " prefill_rows " << opt.prefill_rows
                 << " served_route " << mini_served_route_startup_field(opt)
-                << " slot_cap " << opt.slots << " kv_budget_bytes " << opt.kv_bytes
+                << " slot_cap " << opt.slots << " queue_depth " << opt.queue_depth << " kv_budget_bytes " << opt.kv_bytes
                 << " profile " << mini_profile_name(opt.tier) << " speculation " << mini_served_speculation_name(opt);
             const auto backend = resolved.backend == "hip" ? weight::Backend::hip : weight::Backend::cuda;
             // Without a device the plan is exact unless a full row (gate + gain) of this backend could select for this
             // instance's extent there (the same extent make_mini_device_cohort resolves with).
             const auto of_backend = [backend](const weight::WeightLoadDecision& row) { return row.scope.backend == backend; };
-            const weight::WeightLoadExtent extent{opt.context, opt.slots};
+            const auto slots = resolved.backend == "cuda" ? std::min(opt.slots, serve::kCohortServingSlots) : opt.slots;
+            const weight::WeightLoadExtent extent{opt.context, slots};
             const bool device_dependent = opt.tier != profile::Name::standard && !opt.weight_options.disable_q8 &&
                 ((opt.weight_options.qualify != nullptr && !opt.weight_options.qualify_q8) ||
                  mini_may_load_lowbit_row(opt.tier, opt.weight_options, backend, extent) ||

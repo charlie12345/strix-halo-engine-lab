@@ -6,7 +6,7 @@ summary, an agent prompt with tool calls). These defaults follow from it. Every 
 drafts are proposed and which verify window runs; the target verifies every token, so the output is the output
 of the same command with the switches given explicitly (the gates below check it).
 
-## Draft profiles (`include/strix/mtp_draft_profiles.hpp`)
+## Draft profiles (`include/strix/qwen35/mtp/mtp_draft_profiles.hpp`)
 
 The engine takes every asset explicitly: the MTP sidecar is a local file with SHA-256 and provenance pins. A
 *draft profile* names a qualified sidecar and its best decode setting:

@@ -2,8 +2,8 @@
 
 Status: host reference and device kernels of the draft model's own layers, bitwise equal on the real
 weights; greedy verify protocol and window choice; not yet wired to the target model (the target's
-hidden states and verify windows come with the target runtime). Files: `include/strix/ds41_dspark.hpp`,
-`src/ds41_dspark.cpp` (host), `include/strix/hip_ds41_dspark.hpp`, `src/hip_ds41_dspark.hip` (device),
+hidden states and verify windows come with the target runtime). Files: `include/strix/deepseek41/dspark/ds41_dspark.hpp`,
+`src/deepseek41/dspark/ds41_dspark.cpp` (host), `include/strix/deepseek41/dspark/hip_ds41_dspark.hpp`, `src/deepseek41/dspark/hip_ds41_dspark.hip` (device),
 fixtures `tests/ds41_dspark_tests.cpp` (CPU) and `tests/hip_ds41_dspark_tests.hip` (GPU). The routed and
 shared experts are the MoE window of `moe.md`.
 

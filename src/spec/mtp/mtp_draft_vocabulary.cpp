@@ -1,4 +1,4 @@
-#include "strix/hip_mtp_draft_head.hpp"
+#include "strix/qwen35/mtp/hip_mtp_draft_head.hpp"
 #include <algorithm>
 #include <cstdlib>
 #include <fstream>

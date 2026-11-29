@@ -57,7 +57,7 @@ PROFILES['minimax-pair'] = (['strix-minimax-rank', 'strix-minimax-serve'], ['min
 PROFILES['nemotron'] = (nemotron.BINARIES, nemotron.assets())
 OPTIONAL = {'nemotron': nemotron.optional_assets()}
 # Actual adopted asset pins: include/strix/deepseek41_model.hpp:133-137;
-# include/strix/mtp_draft_profiles.hpp:47-48. Unknown pins stay null.
+# include/strix/qwen35/mtp/mtp_draft_profiles.hpp:47-48. Unknown pins stay null.
 PINS = {
     'hybrid-q2.gguf': (None, '106603af0bc020222b90ed73ebfa04fd812280f53ec69135202a6cc71fc98b1e'),
     'Qwen3.8-Flash-Next-UD-Q4_K_XL.gguf': (None, '8003d03db822cb089ab55caa5fff0f82f6f4199fe6ac58368bc9989365b6f8c2'),

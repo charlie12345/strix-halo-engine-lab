@@ -969,7 +969,7 @@ the decode window (a later phase). Status: opt-in.
 
 ## D-055: decode defaults from the final campaign (draft profiles, min-p by draft, n-gram auto)
 
-`include/strix/mtp_draft_profiles.hpp` registers the qualified MTP draft sidecars (`base`, `distill-d`,
+`include/strix/qwen35/mtp/mtp_draft_profiles.hpp` registers the qualified MTP draft sidecars (`base`, `distill-d`,
 `distill-g`) by SHA-256 with their identity and provenance pins and their best draft early-stop probability.
 `--mtp-draft-profile NAME` fills those pins (only the local path stays explicit; a disagreeing pin is an
 error). Without `--mtp-spec-min-p`, a run with a window row set takes the profiled draft's min-p: 0.85 for the

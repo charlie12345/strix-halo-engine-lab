@@ -377,7 +377,7 @@ add_library(strix_core STATIC
     src/spec/cost/cost_table_cache.cpp
     src/spec/mtp/mtp_cost_table_session.cpp
     src/spec/mtp/mtp_depth_window_controller.cpp
-    src/mtp_sidecar_binding.cpp
+    src/qwen35/mtp/mtp_sidecar_binding.cpp
     src/spec/mtp/mtp_forward_semantics.cpp
     src/spec/mtp/mtp_forward_runtime.cpp
     src/spec/mtp/mtp_input_fusion.cpp
@@ -663,7 +663,7 @@ if(NOT STRIX_CUDA_DS41_ONLY)
     strix_target_warnings(strix-inkling2-mini-cpu)
     # Offline drafter acceptance (teacher-forced on dumped target taps): DFlash 2 vs the bundled DSpark, same taps.
     add_executable(strix-inkling2-mini-dflash-accept
-        apps/inkling2_mini_dflash_accept.cpp
+        tests/inkling2/inkling2_mini_dflash_accept.cpp
         src/inkling2/inkling2_mini_dspark_reference.cpp)
     target_link_libraries(strix-inkling2-mini-dflash-accept PRIVATE strix_inkling2_mini_checkpoint strix_serve strix_spec_dflash)
     strix_target_warnings(strix-inkling2-mini-dflash-accept)
@@ -5042,24 +5042,24 @@ int main() { return 0; }"
         src/hip_moe_route_launcher.hip
         src/hip_moe_experts_launcher.hip
         src/hip_ple_launcher.hip
-        src/hip_mtp_resources.hip
+        src/qwen35/hip/mtp/hip_mtp_resources.hip
         src/core/cycle_pack.hip
-        src/hip_mtp_runtime.hip
-        src/hip_mtp_draft_head.hip
-        src/hip_mtp_fast_draft.hip
-        src/hip_mtp_target_window.hip
-        src/hip_mtp_target_checkpoint.hip
-        src/hip_mtp_window_verifier.hip
-        src/hip_mtp_target_hidden.hip
-        src/hip_mtp_greedy_runtime.hip
-        src/hip_mtp_asset_loader.hip
-        src/hip_mtp_input_fusion.hip
-        src/hip_mtp_forward_replay.hip
+        src/qwen35/hip/mtp/hip_mtp_runtime.hip
+        src/qwen35/hip/mtp/hip_mtp_draft_head.hip
+        src/qwen35/hip/mtp/hip_mtp_fast_draft.hip
+        src/qwen35/hip/mtp/hip_mtp_target_window.hip
+        src/qwen35/hip/mtp/hip_mtp_target_checkpoint.hip
+        src/qwen35/hip/mtp/hip_mtp_window_verifier.hip
+        src/qwen35/hip/mtp/hip_mtp_target_hidden.hip
+        src/qwen35/hip/mtp/hip_mtp_greedy_runtime.hip
+        src/qwen35/hip/mtp/hip_mtp_asset_loader.hip
+        src/qwen35/hip/mtp/hip_mtp_input_fusion.hip
+        src/qwen35/hip/mtp/hip_mtp_forward_replay.hip
         src/hip_embedding_launcher.hip
         src/hip_gdn_launcher.hip
         src/hip_known_prefix_window.hip
         src/hip_known_prompt_backend.cpp
-        src/hip_prompt_lookup_runtime.hip
+        src/qwen35/hip/lookup/hip_prompt_lookup_runtime.hip
         src/hip_serving_greedy_backend.hip
         src/hip_serving_cohort.hip
         src/hip_serving_prefix_cache.hip
@@ -5144,7 +5144,7 @@ int main() { return 0; }"
     # logprob partials: the nonfinite test and the contract's FP32 lane order hold as written
     set_source_files_properties(src/hip_logprob_partials.hip tests/hip_logprob_partials_tests.hip
         PROPERTIES COMPILE_OPTIONS "${STRIX_HIP_WAVE32_FLAG};-fno-fast-math;-ffp-contract=off;-fdenormal-fp-math=ieee")
-    set_source_files_properties(src/hip_mtp_input_fusion.hip
+    set_source_files_properties(src/qwen35/hip/mtp/hip_mtp_input_fusion.hip
         PROPERTIES COMPILE_OPTIONS "${STRIX_HIP_WAVE32_FLAG};-fno-fast-math;-ffp-contract=off;-fhip-fp32-correctly-rounded-divide-sqrt;-fdenormal-fp-math=ieee")
     strix_target_warnings(strix_hip_runtime)
     if(BUILD_TESTING)
@@ -7285,7 +7285,7 @@ endif()
 if(NOT STRIX_CUDA_DS41_ONLY)
 # deepseek41 heterogeneous pipeline (portable): the strix/ds41-pipeline-v1 wire between pipeline stages (messages, the
 # cut's side sections, TCP) and the tensormeld/engine-describe-v1 description generated from the model file header.
-add_library(strix_ds41_pipeline STATIC src/ds41_pipeline_wire.cpp src/ds41_pipeline_multi.cpp src/ds41_pipeline_dspark.cpp src/deepseek41_describe.cpp)
+add_library(strix_ds41_pipeline STATIC src/ds41_pipeline_wire.cpp src/ds41_pipeline_multi.cpp src/deepseek41/dspark/ds41_pipeline_dspark.cpp src/deepseek41_describe.cpp)
 target_link_libraries(strix_ds41_pipeline PUBLIC strix_family_deepseek41 strix_ds41_prefill strix_serve_json strix_dist_stream)
 strix_target_warnings(strix_ds41_pipeline)
 # the engine revision --describe-json reports: -DSTRIX_SOURCE_REVISION=..., else the tree's .source-revision file
@@ -7410,7 +7410,7 @@ if(STRIX_ENABLE_HIP_RUNTIME)
 endif()
 
 # deepseek41 DSpark drafter: host reference (declared arithmetic) and device kernels.
-add_library(strix_ds41_dspark STATIC src/ds41_dspark.cpp src/ds41_dspark_files.cpp src/ds41_dspark_driver.cpp src/ds41_dspark_vocab.cpp)
+add_library(strix_ds41_dspark STATIC src/deepseek41/dspark/ds41_dspark.cpp src/deepseek41/dspark/ds41_dspark_files.cpp src/deepseek41/dspark/ds41_dspark_driver.cpp src/deepseek41/dspark/ds41_dspark_vocab.cpp)
 target_link_libraries(strix_ds41_dspark PUBLIC strix_ds41_formats strix_core)
 find_package(Threads REQUIRED)
 target_link_libraries(strix_ds41_dspark PUBLIC Threads::Threads)
@@ -7435,7 +7435,7 @@ add_executable(strix-deepseek41-dspark apps/deepseek41_dspark_main.cpp)
 target_link_libraries(strix-deepseek41-dspark PRIVATE strix_ds41_runtime strix_ds41_dspark)
 strix_target_warnings(strix-deepseek41-dspark)
 if(STRIX_ENABLE_HIP_RUNTIME)
-    add_library(strix_ds41_dspark_hip STATIC src/hip_ds41_dspark.hip)
+    add_library(strix_ds41_dspark_hip STATIC src/deepseek41/dspark/hip_ds41_dspark.hip)
     target_link_libraries(strix_ds41_dspark_hip PUBLIC strix_ds41_dspark strix_ds41_hip)
     set(strix_ds41_dspark_hip_targets strix_ds41_dspark_hip)
     if(BUILD_TESTING)
@@ -7444,17 +7444,17 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         add_test(NAME strix-hip-ds41-dspark-tests COMMAND strix-hip-ds41-dspark-tests)
         list(APPEND strix_ds41_dspark_hip_targets strix-hip-ds41-dspark-tests)
     endif()
-    add_executable(strix-ds41-dspark-rank apps/ds41_dspark_rank_main.hip)
+    add_executable(strix-ds41-dspark-rank tests/deepseek41/dspark/ds41_dspark_rank_main.hip)
     target_link_libraries(strix-ds41-dspark-rank PRIVATE strix_ds41_dspark_hip strix_dist)
     list(APPEND strix_ds41_dspark_hip_targets strix-ds41-dspark-rank)
     # DSpark windows inside BatchForward (several requests per step): drafting contexts per request, the planner
-    add_library(strix_ds41_batch_dspark STATIC src/hip_deepseek41_batch_dspark.hip)
+    add_library(strix_ds41_batch_dspark STATIC src/deepseek41/dspark/hip_deepseek41_batch_dspark.hip)
     target_link_libraries(strix_ds41_batch_dspark PUBLIC strix_ds41_dspark_hip strix_ds41_batch_forward strix_lookup strix_spec)
     list(APPEND strix_ds41_dspark_hip_targets strix_ds41_batch_dspark)
     add_executable(strix-deepseek41-dspark-rank apps/deepseek41_dspark_rank_main.hip)
     target_link_libraries(strix-deepseek41-dspark-rank PRIVATE strix_ds41_dspark_hip strix_ds41_device_forward strix_dist)
     list(APPEND strix_ds41_dspark_hip_targets strix-deepseek41-dspark-rank)
-    add_executable(strix-ds41-dspark-replay apps/ds41_dspark_replay_main.hip)
+    add_executable(strix-ds41-dspark-replay tests/deepseek41/dspark/ds41_dspark_replay_main.hip)
     target_link_libraries(strix-ds41-dspark-replay PRIVATE strix_ds41_dspark_hip)
     list(APPEND strix_ds41_dspark_hip_targets strix-ds41-dspark-replay)
     # the drafter of a pipeline TAIL (speculative extension of strix/ds41-pipeline-v1)
@@ -7652,7 +7652,7 @@ if(STRIX_ENABLE_CUDA_DS41)
     # pipeline FRONT on the CUDA decode step: the strix/ds41-pipeline-v1 messages (the portable part of the wire) and its
     # own client socket
     if(STRIX_CUDA_DS41_ONLY)
-        add_library(strix_ds41_pipeline_messages STATIC src/ds41_pipeline_wire.cpp src/ds41_pipeline_multi.cpp src/ds41_pipeline_dspark.cpp)
+        add_library(strix_ds41_pipeline_messages STATIC src/ds41_pipeline_wire.cpp src/ds41_pipeline_multi.cpp src/deepseek41/dspark/ds41_pipeline_dspark.cpp)
         target_link_libraries(strix_ds41_pipeline_messages PUBLIC strix_family_deepseek41 strix_dist_stream)
         set(strix_ds41_pipeline_for_front strix_ds41_pipeline_messages)
     else()
@@ -7778,7 +7778,7 @@ if(STRIX_ENABLE_CUDA_DS41)
     # DSpark drafter on CUDA (design notes): the host reference library (built here in the CUDA-only tree) and
     # the device drafter, bitwise against the host reference on the real weights
     if(STRIX_CUDA_DS41_ONLY)
-        add_library(strix_ds41_dspark STATIC src/ds41_dspark.cpp src/ds41_dspark_files.cpp src/ds41_dspark_driver.cpp src/ds41_dspark_vocab.cpp)
+        add_library(strix_ds41_dspark STATIC src/deepseek41/dspark/ds41_dspark.cpp src/deepseek41/dspark/ds41_dspark_files.cpp src/deepseek41/dspark/ds41_dspark_driver.cpp src/deepseek41/dspark/ds41_dspark_vocab.cpp)
         target_link_libraries(strix_ds41_dspark PUBLIC strix_ds41_formats strix_core Threads::Threads)
         list(APPEND strix_ds41_cuda_targets strix_ds41_dspark)
         # the window controller's survival table + token identity under any table (CPU only)
@@ -8149,16 +8149,16 @@ if(STRIX_FAMILY_MINIMAX)
                 -fhip-fp32-correctly-rounded-divide-sqrt -fdenormal-fp-math=ieee>)
             strix_target_warnings(strix_minimax_dspark)
             if(BUILD_TESTING)
-                add_executable(strix-mm-dspark-tests src/minimax/dspark/tests/minimax_dspark_tests.cpp)
+                add_executable(strix-mm-dspark-tests tests/minimax/dspark/minimax_dspark_tests.cpp)
                 target_link_libraries(strix-mm-dspark-tests PRIVATE strix_minimax_dspark)
                 target_compile_options(strix-mm-dspark-tests PRIVATE -ffp-contract=off)
                 add_test(NAME strix-mm-dspark-tests COMMAND strix-mm-dspark-tests)
-                add_executable(strix-hip-mm-markov-cand-tests src/minimax/dspark/tests/hip_markov_cand_tests.hip)
+                add_executable(strix-hip-mm-markov-cand-tests tests/minimax/dspark/hip_markov_cand_tests.hip)
                 target_link_libraries(strix-hip-mm-markov-cand-tests PRIVATE strix_minimax_dspark Threads::Threads)
                 set_target_properties(strix-hip-mm-markov-cand-tests PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
                 target_compile_options(strix-hip-mm-markov-cand-tests PRIVATE ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off
                     -fhip-fp32-correctly-rounded-divide-sqrt -fdenormal-fp-math=ieee)
-                add_executable(strix-hip-mm-dspark-tests src/minimax/dspark/tests/hip_minimax_dspark_tests.hip)
+                add_executable(strix-hip-mm-dspark-tests tests/minimax/dspark/hip_minimax_dspark_tests.hip)
                 target_link_libraries(strix-hip-mm-dspark-tests PRIVATE strix_minimax_dspark)
                 set_target_properties(strix-hip-mm-dspark-tests PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
                 target_compile_options(strix-hip-mm-dspark-tests PRIVATE ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off

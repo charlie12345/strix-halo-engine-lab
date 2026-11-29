@@ -4,7 +4,7 @@ project(dspark_plan_host_tests LANGUAGES CXX)
 enable_testing()
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 get_filename_component(STRIX_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
-set(PLAN_SOURCE "${STRIX_ROOT}/src/hip_deepseek41_batch_dspark.hip" CACHE FILEPATH "Production plan source")
+set(PLAN_SOURCE "${STRIX_ROOT}/src/deepseek41/dspark/hip_deepseek41_batch_dspark.hip" CACHE FILEPATH "Production plan source")
 add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/dspark_plan_host_tests.cpp"
     COMMAND "${Python3_EXECUTABLE}" "${STRIX_ROOT}/tests/dspark_plan_host_extract.py"
         --source "${PLAN_SOURCE}" --template "${STRIX_ROOT}/tests/dspark_plan_host_tests.cpp.in"

@@ -1,5 +1,5 @@
 #pragma once
-#include "strix/hip_mtp_forward_replay.hpp"
+#include "strix/qwen35/mtp/hip_mtp_forward_replay.hpp"
 #include <cstddef>
 #include <filesystem>
 #include <span>

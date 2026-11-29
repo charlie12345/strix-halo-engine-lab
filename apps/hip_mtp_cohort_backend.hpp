@@ -13,6 +13,7 @@
 
 #include "hip_mtp_decode_bridge.hpp"
 #include "strix/cohort_small_plan.hpp"
+#include "strix/cohort_step_plan.hpp"
 #include "strix/hip_mtp_greedy_runtime.hpp"
 #include "strix/hip_mtp_window_verifier.hpp"
 #include "strix/serve/cohort_decode.hpp"
@@ -20,6 +21,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <memory>
 #include <optional>
@@ -33,9 +35,12 @@ namespace strix::decode_cli {
 class HipMtpCohortBackend final : public serve::CohortBackend {
 public:
     static constexpr std::uint32_t kOwnerRows = 8;  // the largest prefix owner: one lane's window at most
-    // Draft rows per lane by live lanes (serve::CohortConfig::max_draft_by_live): the engine's cohort cycle caps a
-    // session at 8 / 4 / 2 rows for 1 / 2 / >=3 sessions so that a cycle's sessions fill one 8-row prefix owner.
-    [[nodiscard]] static std::vector<std::uint32_t> draft_rows_by_live() { return {7U, 3U, 1U}; }
+    // Draft rows per lane by live lanes (serve::CohortConfig::max_draft_by_live) = the private joint cycle's capacity:
+    // a cycle of at most max(cohort_joint_rows(), 2 * lanes) rows (32 by default; STRIX_COHORT_ROWS=16) on owners of
+    // at most 8 rows (strix::cohort_draft_rows_by_live), planned in cohort steps like the joint cycle (plan_pass).
+    [[nodiscard]] static std::vector<std::uint32_t> draft_rows_by_live(std::uint32_t lanes) {
+        return cohort_draft_rows_by_live(std::max(cohort_joint_rows(), 2U * lanes), kOwnerRows, lanes);
+    }
 
     HipMtpCohortBackend(MtpBatchRunner& runner, std::uint32_t max_positions)
         : runner_(runner), lanes_(static_cast<std::uint32_t>(runner.slots())), max_positions_(max_positions),
@@ -77,6 +82,29 @@ public:
             throw;
         }
         if (!runner_.lane(lane).greedy) throw std::logic_error("cohort backend: the lane has no greedy MTP runtime");
+    }
+    // Grouped whole prompts (serve::plan_prefill_group): the runner's own prompt groups (segmented tiled blocks and
+    // serial-suffix window cohorts, MtpBatchRunner::lane_prompt_group); every member's bits equal its lone prompt.
+    [[nodiscard]] serve::PrefillGroupCapacity prompt_group_capacity() const override {
+        if (!MtpBatchRunner::prompt_batching()) return CohortBackend::prompt_group_capacity();
+        serve::PrefillGroupCapacity c;
+        c.members = lanes_;
+        c.reason = "hip-mtp-runner-groups";
+        return c;
+    }
+    void prefill_group(std::span<const serve::CohortPrompt> members) override {
+        std::vector<std::size_t> indices;
+        std::vector<std::span<const std::uint32_t>> prompts;
+        for (const auto& m : members) {
+            auto& st = state_.at(m.lane);
+            if (!m.first) throw std::logic_error("cohort backend: a grouped prompt must be whole");
+            st.prompt.assign(m.tokens.begin(), m.tokens.end());
+            st.open = false;
+            indices.push_back(m.lane);
+        }
+        for (const auto i : indices) prompts.emplace_back(state_[i].prompt);
+        if (trace()) std::fprintf(stderr, "cohort backend: prompt group of %zu lanes\n", indices.size());
+        guarded("prefill_group", [&] { runner_.lane_prompt_group(indices, prompts); });
     }
     [[nodiscard]] std::uint32_t prefill_top(std::uint32_t lane) override {
         return runner_.lane(lane).pending.predicted_token();
@@ -163,37 +191,7 @@ public:
             primary_owners_.clear();
             chunks_.clear();
             if (shared.empty()) return;
-            const auto plan = cohort_chunk_plan(owners, [&](std::size_t k, std::uint32_t rows) {
-                return fits(groups_[shared[k]].lane, rows);
-            });
-            chunks_ = plan.chunks;
-            for (const auto& q : plan.requests) {
-                const auto i = shared[q.lane];
-                const auto lane = groups_[i].lane;
-                auto& slot = runner_.lane(lane);
-                auto& st = state_[lane];
-                auto& r = *slot.greedy;
-                requests_.push_back({r.window_verifier(), &r.target_session(), &slot.pending, st.candidates,
-                                     st.candidate_p, max_positions_, {}, q.rows, {}, nullptr});
-                request_group_.push_back(i);
-            }
-            std::size_t at = 0;
-            for (const auto chunk : chunks_) {
-                HipKnownPrefixWindow* primary = nullptr;
-                if (chunk > 1U) {
-                    std::uint32_t total = 0;
-                    for (std::size_t k = 0; k < chunk; ++k) total += requests_[at + k].rows;
-                    for (std::size_t k = 0; k < chunk && !primary; ++k)
-                        if (requests_[at + k].rows != total)
-                            if (auto owner = requests_[at + k].verifier->owner_with_rows(total)) {
-                                primary = owner.get();
-                                primary_owners_.push_back(std::move(owner));
-                            }
-                    if (!primary) throw std::runtime_error("cohort backend: no idle owner of a chunk's total rows");
-                }
-                primaries_.push_back(primary);
-                at += chunk;
-            }
+            plan_pass(shared, owners);
             pass_ = HipMtpWindowVerifier::forward_cohort(requests_, primaries_, chunks_);
             for (std::size_t a = 0; a < requests_.size(); ++a) {
                 const auto i = request_group_[a];
@@ -269,6 +267,93 @@ private:
         std::vector<float> candidate_p;
     };
 
+    // The pass plan of the shared lanes (group index, prefix-owner rows), as the engine's budget cohorts plan one
+    // group (hip_mtp_greedy_runtime.hip budget_cohorts): a pass of at most 8 rows runs the default small plan
+    // (cohort_chunk_plan); a wider pass bins the lanes into cohort steps of cohort_step_rows() rows (16 by default,
+    // strix::cohort_step_plan, rows descending), each chunk of two or more on an idle 8-row owner, any other chunk alone.
+    void plan_pass(const std::vector<std::size_t>& shared, const std::vector<std::uint32_t>& owners) {
+        const auto add = [&](std::size_t k, std::uint32_t rows) {
+            const auto i = shared[k];
+            const auto lane = groups_[i].lane;
+            auto& slot = runner_.lane(lane);
+            auto& st = state_[lane];
+            auto& r = *slot.greedy;
+            requests_.push_back({r.window_verifier(), &r.target_session(), &slot.pending, st.candidates,
+                                 st.candidate_p, max_positions_, {}, rows, {}, nullptr});
+            request_group_.push_back(i);
+        };
+        const auto alone = [&](std::size_t k, std::uint32_t rows) {
+            primaries_.push_back(nullptr);
+            chunks_.push_back(1U);
+            add(k, rows);
+        };
+        // Lanes in stable descending window order, then the private route's budget groups (shared plan).
+        std::vector<std::size_t> order(shared.size());
+        for (std::size_t k = 0; k < order.size(); ++k) order[k] = k;
+        std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) { return owners[a] > owners[b]; });
+        std::vector<std::uint32_t> rows;
+        for (const auto k : order) rows.push_back(owners[k]);
+        const auto budget = std::max(cohort_joint_rows(), 2U * static_cast<std::uint32_t>(shared.size()));
+        for (const auto& group : cohort_budget_groups(rows, budget)) {
+            std::vector<std::size_t> g;  // indices into shared
+            std::vector<std::uint32_t> g_rows;
+            std::uint32_t total = 0;
+            for (const auto j : group) {
+                g.push_back(order[j]);
+                g_rows.push_back(rows[j]);
+                total += rows[j];
+            }
+            if (cohort_default_small_group(total, cohort_small_default())) {
+                small_plan(shared, g, g_rows, add);
+                continue;
+            }
+            if (g.size() < 2U) {
+                alone(g[0], g_rows[0]);
+                continue;
+            }
+            const auto steps = cohort_step_chunks<HipKnownPrefixWindow>(
+                g_rows, cohort_step_rows(), kOwnerRows, [&](std::size_t k, std::uint32_t n) {
+                    return runner_.lane(groups_[shared[g[k]]].lane).greedy->window_verifier()->owner_with_rows(n);
+                });
+            for (const auto& step : steps) {
+                if (step.primary) {
+                    primaries_.push_back(step.primary.get());
+                    primary_owners_.push_back(step.primary);
+                    chunks_.push_back(step.members.size());
+                    for (const auto j : step.members) add(g[j], g_rows[j]);
+                    continue;
+                }
+                for (const auto j : step.members) alone(g[j], g_rows[j]);
+            }
+        }
+    }
+    // The default small plan of one group of at most 8 rows (cohort_chunk_plan, owner chunks of 2/4/8 rows).
+    template <class Add>
+    void small_plan(const std::vector<std::size_t>& shared, const std::vector<std::size_t>& g, const std::vector<std::uint32_t>& g_rows, const Add& add) {
+        const auto plan = cohort_chunk_plan(g_rows, [&](std::size_t k, std::uint32_t rows) {
+            return fits(groups_[shared[g[k]]].lane, rows);
+        });
+        const auto first = requests_.size();
+        for (const auto& q : plan.requests) add(g[q.lane], q.rows);
+        std::size_t at = first;
+        for (const auto chunk : plan.chunks) {
+            HipKnownPrefixWindow* primary = nullptr;
+            if (chunk > 1U) {
+                std::uint32_t rows = 0;
+                for (std::size_t k = 0; k < chunk; ++k) rows += requests_[at + k].rows;
+                for (std::size_t k = 0; k < chunk && !primary; ++k)
+                    if (requests_[at + k].rows != rows)
+                        if (auto owner = requests_[at + k].verifier->owner_with_rows(rows)) {
+                            primary = owner.get();
+                            primary_owners_.push_back(std::move(owner));
+                        }
+                if (!primary) throw std::runtime_error("cohort backend: no idle owner of a chunk's total rows");
+            }
+            primaries_.push_back(primary);
+            chunks_.push_back(chunk);
+            at += chunk;
+        }
+    }
     [[nodiscard]] bool fits(std::uint32_t lane, std::uint32_t rows) const {
         const auto& slot = runner_.lane(lane);
         const auto& st = state_[lane];

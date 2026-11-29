@@ -1412,6 +1412,7 @@ public:
     // STRIX_HTTP_SPARE_SLOTS (default 1; 0 = grow only for queued work): keep one built slot free while capacity remains.
     bool spare_slot_=strix::envcfg::flag("STRIX_HTTP_SPARE_SLOTS", true);
     bool external_scheduler_ = false;  // use_external_scheduler
+    bool lane_prompting_ = false;      // lane_prompt_group runs (complete_prompt keeps the state, emits nothing)
     std::size_t slots_capacity = 0;
     // Called only by the engine loop, between steps and outside service callbacks.
     bool add_slot(bool queued) {
@@ -1556,6 +1557,45 @@ public:
             if (s.session->health == SerialSessionHealth::poisoned || (s.window && s.window->failed())) s.retired = true;
             throw;
         }
+    }
+    // lane_prompt_group: several lanes' whole prompts at once. Each lane is prepared as lane_prompt does; then the
+    // prompts run as this runner's own prompt units (run_prompt_group: one segmented prefill over the members' next
+    // tiled blocks; run_prompt_windows: their serial-suffix windows in one stream of steps; else one unit alone),
+    // oldest lane first. Each prompt's units, rows and bits are its own whatever shares a pass (the grouped prefill
+    // invariant), so every lane's state equals its lane_prompt. A lane that failed is retired; the call throws then.
+    void lane_prompt_group(std::span<const std::size_t> indices, std::span<const std::span<const std::uint32_t>> prompts) {
+        if (indices.size() != prompts.size() || indices.empty()) throw std::invalid_argument("cohort lane group");
+        EngineCall call(engine_call_);
+        struct Mode { bool& flag; ~Mode() { flag = false; } } mode{lane_prompting_};
+        lane_prompting_ = true;
+        std::vector<Slot*> members;
+        for (std::size_t k = 0; k < indices.size(); ++k) {
+            auto& s = *slots_.at(indices[k]);
+            const auto prompt = prompts[k];
+            if (s.retired) throw std::runtime_error("cohort lane " + std::to_string(indices[k]) + " is retired");
+            if (prompt.empty() || prompt.size() >= options_.context_tokens)
+                throw std::invalid_argument("cohort lane prompt must be shorter than the context");
+            for (const auto t : prompt) if (t >= model_.vocab_size) throw std::invalid_argument("cohort lane prompt token outside the vocabulary");
+            if (s.active) finish(s);
+            s.request = {};
+            s.request.prompt.assign(prompt.begin(), prompt.end());
+            MtpServeResult fresh_result;
+            fresh_result.service.nest_rows_limit = nest_rows_;
+            s.result = std::move(fresh_result);
+            prepare_slot(s, static_cast<std::ptrdiff_t>(indices[k]));
+            if (s.waits_for) throw std::logic_error("cohort lane prompt waits for another slot's prompt");
+            members.push_back(&s);
+        }
+        for (;;) {
+            Slot* prompt = nullptr;
+            for (auto* s : members)
+                if (s->prefilling && !s->retired && (!prompt || s->order < prompt->order)) prompt = s;
+            if (!prompt) break;
+            if (!run_prompt_group(*prompt) && !run_prompt_windows(*prompt)) step_single_prompt(*prompt);
+        }
+        for (auto* s : members)
+            if (s->retired || !s->greedy || !s->pending.valid())
+                throw std::runtime_error("cohort lane group: a member's prompt failed");
     }
     void lane_release(std::size_t index) {
         EngineCall call(engine_call_);
@@ -2490,6 +2530,7 @@ private:
     // The end of a request's prompt: its pending row, its greedy runtime and its first token.
     void complete_prompt(Slot& s) {
         complete_prompt_state(s);
+        if (lane_prompting_) return;  // lane_prompt_group: the shared decoder emits the first id
         const std::array<std::uint32_t, 1> first{s.pending.predicted_token()};
         s.draft_rows_begin=s.runtime->execution_stats().full_forward_rows;
         s.pending.begin_step_logits_digest();

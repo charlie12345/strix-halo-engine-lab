@@ -440,10 +440,17 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
     serve::CohortConfig cohort;
     cohort.context_draft = false;                  // the lanes draft on the device (MTP), never the host n-gram drafter
     cohort.max_draft = HipMtpCohortBackend::kOwnerRows - 1U;
-    cohort.max_draft_by_live = HipMtpCohortBackend::draft_rows_by_live();
+    cohort.max_draft_by_live = HipMtpCohortBackend::draft_rows_by_live(static_cast<std::uint32_t>(runner.slots_capacity));
     cohort.prompt_slice = static_cast<std::uint32_t>(options.context_tokens);  // one tiled prompt run per request
     cohort.prompt_share = 0;
     cohort.forward_prompts = false;
+    // Whole prompts ready together run as the runner's prompt groups (prefill_group): the family's short limit is
+    // the context (the runner bounds each segmented pass by its block owner). STRIX_SERVE_PREFILL_GROUP=0 runs alone.
+    cohort.prompt_group = serve::PrefillGroupPolicy::from_env(
+        [](const char* name) { const char* v = std::getenv(name); return std::string(v ? v : ""); },
+        serve::PrefillGroupPolicy::Mode::automatic, static_cast<std::uint32_t>(options.context_tokens));
+    if (!std::getenv("STRIX_SERVE_PREFILL_GROUP_ROWS"))
+        cohort.prompt_group.max_rows = static_cast<std::uint32_t>(options.context_tokens);
     cohort.trace_steps = strix::envcfg::flag("STRIX_COHORT_TRACE_STEPS", false);  // diagnostic: one line per step
     serve::CohortSessionHooks hooks;
     hooks.validate = [vocab = runner.vocabulary()](const serve::GenerationJob& job) {

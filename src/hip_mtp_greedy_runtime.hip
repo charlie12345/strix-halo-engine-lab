@@ -873,21 +873,21 @@ std::vector<HipMtpGreedyCycleResult> budget_cohorts(std::span<const HipMtpGreedy
     std::vector<CohortItem>& items,std::vector<HipMtpGreedyCycleResult>& out,std::vector<bool>& open,
     HipMtpGreedyCohortStats* stats,std::uint32_t budget) {
     // F1 is opt-in; cache at startup like the row-budget controls.
-    static const bool small_default=[] {
-        const char* value=std::getenv("STRIX_COHORT_SMALL_DEFAULT");
-        if (!value) return strix::cohort_auto();
-        return value[0]=='1' && value[1]=='\0';
-    }();
+    const bool small_default=strix::cohort_small_default();
     const auto sum_of=[](const std::vector<CohortItem>& v){std::uint32_t s=0;for(const auto& x:v)s+=x.rows;return s;};
     std::stable_sort(items.begin(),items.end(),[](const CohortItem& a,const CohortItem& b){return a.rows>b.rows;});
     std::vector<CohortItem> solo;
     std::vector<MtpCohortVerifyDecline> why(members.size(),MtpCohortVerifyDecline::none); // a solo session's reason
-    std::vector<std::vector<CohortItem>> groups;
+    // The joint cycle's passes (strix::cohort_budget_groups / cohort_step_chunks, shared with the serve cohort route).
+    std::vector<std::uint32_t> item_rows;
     for(const auto& item:items) {
-        if(!item.rows){solo.push_back(item);why[item.member]=MtpCohortVerifyDecline::no_rows;continue;}
-        bool placed=false;
-        for(auto& g:groups) if(sum_of(g)+item.rows<=budget){g.push_back(item);placed=true;break;}
-        if(!placed)groups.push_back({item});
+        item_rows.push_back(item.rows);
+        if(!item.rows){solo.push_back(item);why[item.member]=MtpCohortVerifyDecline::no_rows;}
+    }
+    std::vector<std::vector<CohortItem>> groups;
+    for(const auto& indices:cohort_budget_groups(item_rows,budget)) {
+        auto& g=groups.emplace_back();
+        for(const auto index:indices) g.push_back(items[index]);
     }
     for(auto& g:groups) {
         if(cohort_default_small_group(sum_of(g),small_default)) {
@@ -897,31 +897,22 @@ std::vector<HipMtpGreedyCycleResult> budget_cohorts(std::span<const HipMtpGreedy
         if(g.size()<2U){for(const auto& x:g) why[x.member]=MtpCohortVerifyDecline::alone;solo.insert(solo.end(),g.begin(),g.end());continue;}
         std::vector<std::uint32_t> row_counts;
         for (const auto& item : g) row_counts.push_back(item.rows);
-        std::vector<std::vector<CohortItem>> chunks;
-        for (const auto& indices : cohort_step_plan(row_counts, cohort_step_rows())) {
-            std::vector<CohortItem> chunk;
-            for (const auto index : indices) chunk.push_back(g[index]);
-            chunks.push_back(std::move(chunk));
-        }
         // Primaries: owners no member verifies with in this cycle, one per chunk.
-        std::vector<const HipKnownPrefixWindow*> used;
-        for(const auto& x:g) used.push_back(members[x.member].runtime->window_verifier()->owner_with_rows(x.rows).get());
+        const auto steps=cohort_step_chunks<HipKnownPrefixWindow>(row_counts,cohort_step_rows(),8U,
+            [&](std::size_t k,std::uint32_t rows){return members[g[k].member].runtime->window_verifier()->owner_with_rows(rows);});
         std::vector<std::shared_ptr<HipKnownPrefixWindow>> keep;
         std::vector<HipKnownPrefixWindow*> primaries;
         std::vector<std::size_t> sizes;
         std::vector<CohortItem> order;
         // Witness per order entry: the shared chunk's sessions (0: alone) and why a chunk member ran alone.
         std::vector<std::pair<std::uint32_t,MtpCohortVerifyDecline>> shared;
-        for(const auto& c:chunks) {
+        for(const auto& step:steps) {
+            std::vector<CohortItem> c;
+            for(const auto index:step.members) c.push_back(g[index]);
             if(c.size()>=2U) {
                 const auto total=sum_of(c);
-                std::shared_ptr<HipKnownPrefixWindow> primary;
-                for(const auto& x:g) {
-                    auto o=members[x.member].runtime->window_verifier()->owner_with_rows(std::min(total,8U));
-                    if(o && std::find(used.begin(),used.end(),o.get())==used.end()){primary=std::move(o);break;}
-                }
-                if(primary) {
-                    used.push_back(primary.get());primaries.push_back(primary.get());keep.push_back(std::move(primary));
+                if(step.primary) {
+                    primaries.push_back(step.primary.get());keep.push_back(step.primary);
                     sizes.push_back(c.size());order.insert(order.end(),c.begin(),c.end());
                     shared.insert(shared.end(),c.size(),std::pair{static_cast<std::uint32_t>(c.size()),MtpCohortVerifyDecline::none});
                     if(stats) stats->shared.shared_window(c.size(),total);
@@ -1176,8 +1167,7 @@ std::vector<HipMtpGreedyCycleResult> joint_cycle(std::span<const HipMtpGreedyCoh
         while(limit>2U && limit>cap+1U) limit/=2U;
         requests.push_back({c.slot,limit,{}});
     }
-    static const std::uint32_t configured=[] {const char* v=std::getenv("STRIX_COHORT_ROWS");
-        const auto n=v?std::atoi(v):32;return n==16?16U:32U;}();
+    const auto configured=strix::cohort_joint_rows();
     const auto budget=std::max(configured,2U*static_cast<std::uint32_t>(members.size()));
     const auto plan=controller.plan(requests,budget);
     const auto planned=clock::now();

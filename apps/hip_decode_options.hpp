@@ -1736,6 +1736,8 @@ inline void validate_resolved_gdn_islands(const Options& options) {
 // owner 166.7 ms, 16-row 142 ms (one sample). The wide cycle is all-or-nothing (apps/hip_mtp_wide_copy.hpp: a rejected
 // row discards the pass); about 9 of 15 long copy-edit proposals were accepted to the last row (0.60). With these the rule
 // admits 32 (break-even 0.53) and refuses 16 (0.91). Re-measure after a verify-owner change or a keep_stride change.
+// Largest CLI prompt for which the wide copy default applies (one T4096 prefill tile; see apply_mtp_copy_wide_default).
+inline constexpr std::size_t kMtpCopyWideCliPromptMax = 4096U;
 [[nodiscard]] inline strix::spec::WideWindowTable hip_qwen_wide_copy_table() {
     strix::spec::WideWindowTable t;
     t.narrow_rows=8U;t.narrow_ms=78.2;t.wide={{32U,166.7},{16U,142.0}};t.keep_stride=0U;t.full_accept=0.60;
@@ -1755,6 +1757,13 @@ inline void apply_mtp_copy_wide_default(Options& o, bool serve_switch) {
         !m.golden_dump.empty() || m.ngram_mode_explicit || m.copy_wide_explicit ||
        !mtp_ngram_draft_admissible(m) || !tiled || o.session_mtp_fixed || o.baseline)
         return;
+    // CLI regime: wide copy owners are not rolling-PLE writers (ple_reclaim_inactive_reason), so above one T4096 tile
+    // the default keeps the rolling PLE instead (its reclaimed pages admit the T8192 prefill tile; measured 8K FAST
+    // 1,430 vs 1,142 tok/s with the wide default, decode -4.5 %). Explicit --mtp-copy-wide-rows still applies.
+    if (!o.http_serve && o.tokens.size()>kMtpCopyWideCliPromptMax && ple_rolling_prompt_supported(o)) {
+        m.copy_wide_reason="cli prompt above "+std::to_string(kMtpCopyWideCliPromptMax)+" rows keeps the rolling PLE";
+        return;
+    }
     m.copy_wide_rows=strix::spec::wide_window_sizes(hip_qwen_wide_copy_table(),&m.copy_wide_reason);
     if(m.copy_wide_rows.empty()) return;
     m.ngram_context=m.ngram_copy_edit=m.ngram_wide_only=true;

@@ -1,0 +1,213 @@
+#pragma once
+// Per-lane MTP drafts of a slot cohort (strix/serve/cohort_decode.hpp device drafts), for every backend whose engine
+// runs one shared spec::MtpChain per slot: Engine::Rows (hidden_post, optional hidden_pre: device rows of a forward),
+// has_mtp(), config().hidden, select_mtp_slot(slot) and the chain's MTP calls; the round (propose_round) runs every
+// asked lane's chain in one pass per catch-up chunk and per depth step where the engine has the MTP round hook
+// (spec::MtpRoundEngine). A lane's chain is fed ONLY rows the slot committed: prompt rows when they are committed,
+// decode rows when commit keeps them; a prompt piece's final row waits for its successor (the next piece's first id
+// or the first committed decode id). The cohort backend calls begin / prompt / stage / commit around its forwards and
+// forwards the decoder's draft hooks here; acceptance stays in the shared decoder.
+// Home: shared (serve). A family declares its data only: chain device glue (Dev), widest MTP pass, declared arms.
+
+#include "strix/serve/cohort_decode.hpp"
+#include "strix/spec/declared_arms.hpp"
+#include "strix/spec/mtp_chain.hpp"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <stdexcept>
+#include <string_view>
+#include <vector>
+
+namespace strix::serve {
+
+template <class Engine, class Dev>
+class SlotMtpDrafts {
+public:
+    using Rows = typename Engine::Rows;
+    using Chain = spec::MtpChain<Engine, Dev>;
+    struct Declared {
+        std::uint32_t mtp_rows = 16;  // widest MTP pass of the engine
+        std::span<const std::string_view> arms{};
+    };
+    // A staged decode group of the last forward: `rows` rows of `lane` from packed row `row0`.
+    struct Staged {
+        std::uint32_t lane = 0, row0 = 0, rows = 0;
+    };
+
+    SlotMtpDrafts(Engine& engine, std::uint32_t lanes, Declared declared)
+        : e_(engine), lanes_(lanes), d_(declared), drafts_(lanes) {}
+
+    void set_drafting(bool enabled) { drafting_ = enabled; }
+    void set_round_drafts(bool enabled) { round_drafts_ = enabled; }  // false = each lane drafts on its own
+    [[nodiscard]] bool on() const { return drafting_ && e_.has_mtp(); }
+
+    // Rows `row` .. of a forward's output (hidden rows shifted; every other field as the forward left it).
+    [[nodiscard]] Rows at(Rows rows, std::size_t row) const {
+        const std::size_t shift = row * e_.config().hidden;
+        if (rows.hidden_post) rows.hidden_post += shift;
+        if constexpr (requires { rows.hidden_pre; })
+            if (rows.hidden_pre) rows.hidden_pre += shift;
+        return rows;
+    }
+
+    // Committed prompt rows of `lane`: `out` = the forward's rows from the piece's first row. `first` starts the
+    // request (the lane's chain forgets its positions; the engine resets the slot).
+    void prompt(std::uint32_t lane, bool first, const Rows& out, std::span<const std::uint32_t> tokens) {
+        if (!on() || tokens.empty()) return;
+        auto& slot = drafts_.at(lane);
+        if (!slot) slot = std::make_unique<SlotDraft>(e_, lane, d_.mtp_rows);
+        if (first) slot->reset();
+        slot->prefill(out, tokens);
+    }
+    // The staged decode window of the last forward: ids and top are the forward's packed rows (all of them).
+    void stage(const Rows& out, std::span<const Staged> groups, std::span<const std::uint32_t> ids,
+               std::span<const std::uint32_t> top) {
+        staged_.clear();
+        if (!on()) return;
+        pending_ = out;
+        staged_.assign(groups.begin(), groups.end());
+        ids_.assign(ids.begin(), ids.end());
+        top_.assign(top.begin(), top.end());
+    }
+    // After the engine committed accept[g] leading rows of staged group g.
+    void commit(std::span<const std::uint32_t> accept) {
+        if (staged_.empty()) return;
+        if (accept.size() != staged_.size()) throw std::logic_error("slot drafts: commit does not match the window");
+        for (std::size_t i = 0; i < staged_.size(); ++i) {
+            const auto& group = staged_[i];
+            auto* const draft = drafts_.at(group.lane).get();
+            if (!draft || accept[i] == 0U) continue;
+            const auto ids = std::span<const std::uint32_t>(ids_).subspan(group.row0, accept[i]);
+            draft->observe(at(pending_, group.row0), ids, top_.at(group.row0 + accept[i] - 1U));
+        }
+        staged_.clear();
+    }
+
+    // CohortBackend::propose: what this round's propose_round drafted for the lane, else the lane's own chain.
+    void propose(std::uint32_t lane, std::uint32_t room, std::vector<std::uint32_t>& tokens,
+                 std::vector<double>& probability) {
+        tokens.clear();
+        probability.clear();
+        if (lane < round_.size() && round_[lane].held) {
+            auto& held = round_[lane];
+            held.held = false;
+            tokens.assign(held.ids.begin(), held.ids.begin() + static_cast<std::ptrdiff_t>(
+                                                                 std::min<std::size_t>(room, held.ids.size())));
+            return;
+        }
+        auto* const draft = lane < drafts_.size() ? drafts_[lane].get() : nullptr;
+        if (draft && draft->ready()) draft->draft({}, room, tokens);
+    }
+    // CohortBackend::propose_round: every asked lane's chain in one round (Chain::draft_round). A lane whose chain is
+    // not ready keeps the per-lane answer (none).
+    void propose_round(std::span<const CohortProposal> lanes) {
+        round_.resize(lanes_);
+        for (auto& h : round_) h.held = false;
+        if (!round_drafts_ || lanes.size() < 2U) return;
+        chains_.clear();
+        slots_round_.clear();
+        depth_.clear();
+        for (const auto& p : lanes) {
+            auto* const draft = p.lane < drafts_.size() ? drafts_[p.lane].get() : nullptr;
+            if (!draft || !draft->ready() || p.room == 0U) continue;
+            chains_.push_back(&draft->chain());
+            slots_round_.push_back(p.lane);
+            depth_.push_back(p.room);
+        }
+        if (chains_.size() < 2U) return;
+        out_.resize(chains_.size());
+        if (!Chain::draft_round(e_, chains_, slots_round_, depth_, out_)) return;
+        for (std::size_t i = 0; i < chains_.size(); ++i) {
+            auto& h = round_[slots_round_[i]];
+            h.ids.swap(out_[i]);
+            h.held = true;
+        }
+    }
+    // CohortBackend::lane_chain_drafter / lane_chain_arms (lone-lane speculation): the lane's chain, its prompt tail
+    // completed with the anchor.
+    [[nodiscard]] spec::ChainDrafter* lane_chain_drafter(std::uint32_t lane, std::uint32_t anchor) {
+        auto* const draft = on() && lane < drafts_.size() ? drafts_[lane].get() : nullptr;
+        if (draft) draft->finish_prompt(anchor);
+        return draft;
+    }
+    [[nodiscard]] std::vector<spec::ChainArm> lane_chain_arms(std::uint32_t lane, std::uint32_t anchor) {
+        return spec::bind_declared_arms(d_.arms, [&](std::string_view name) {
+            return name == "mtp" ? lane_chain_drafter(lane, anchor) : nullptr;
+        });
+    }
+
+private:
+    // One lane's chain on its slot's MTP cache. A committed piece's final row has no known successor until the next
+    // piece or anchor: its hidden row waits in tail_.
+    class SlotDraft final : public spec::ChainDrafter {
+    public:
+        SlotDraft(Engine& engine, std::uint32_t slot, std::uint32_t mtp_rows)
+            : engine_(engine), slot_(slot), chain_(engine, false, mtp_rows),
+              tail_(Dev::alloc(engine, engine.config().hidden)) {}
+        ~SlotDraft() override { Dev::release(engine_, tail_); }
+        SlotDraft(const SlotDraft&) = delete;
+        SlotDraft& operator=(const SlotDraft&) = delete;
+        void reset() {
+            chain_.reset();
+            tail_pending_ = false;
+        }
+        [[nodiscard]] bool ready() const { return !tail_pending_; }
+        void finish_prompt(std::uint32_t successor) {
+            if (!tail_pending_) return;
+            engine_.select_mtp_slot(slot_);
+            Rows out{};
+            out.hidden_post = tail_;
+            chain_.observe_prefill(out, 1, &successor, successor);
+            tail_pending_ = false;
+        }
+        void prefill(const Rows& out, std::span<const std::uint32_t> tokens) {
+            finish_prompt(tokens.front());
+            if (tokens.size() > 1U) observe(out, tokens.first(tokens.size() - 1U), tokens.back());
+            const std::size_t hidden = engine_.config().hidden;
+            Dev::copy(engine_, tail_, out.hidden_post + (tokens.size() - 1U) * hidden, hidden);
+            tail_pending_ = true;
+        }
+        void observe(const Rows& out, std::span<const std::uint32_t> tokens, std::uint32_t successor) {
+            finish_prompt(tokens.front());
+            engine_.select_mtp_slot(slot_);
+            chain_.observe_prefill(out, static_cast<std::uint32_t>(tokens.size()), tokens.data(), successor);
+        }
+        void draft(std::span<const std::uint32_t> prefix, std::uint32_t depth, std::vector<std::uint32_t>& tokens) override {
+            engine_.select_mtp_slot(slot_);
+            chain_.draft(prefix, depth, tokens);
+        }
+        [[nodiscard]] Chain& chain() { return chain_; }
+        // The cohort's commit feeds the chain (observe); a lone-lane speculator's accept adds nothing.
+        void accept(std::span<const std::uint32_t>) override {}
+
+    private:
+        Engine& engine_;
+        std::uint32_t slot_;
+        Chain chain_;
+        float* tail_;
+        bool tail_pending_ = false;
+    };
+    struct Held {
+        bool held = false;
+        std::vector<std::uint32_t> ids;
+    };
+
+    Engine& e_;
+    std::uint32_t lanes_;
+    Declared d_;
+    std::vector<std::unique_ptr<SlotDraft>> drafts_;
+    Rows pending_{};
+    std::vector<Staged> staged_;
+    std::vector<std::uint32_t> ids_, top_;
+    bool drafting_ = true, round_drafts_ = true;
+    std::vector<Held> round_;
+    std::vector<Chain*> chains_;
+    std::vector<std::uint32_t> slots_round_, depth_;
+    std::vector<std::vector<std::uint32_t>> out_;
+};
+
+}  // namespace strix::serve

@@ -4,27 +4,50 @@
 #include "strix/session/slot_rows.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <limits>
 #include <stdexcept>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace strix::serve {
 
+// No device drafter (the default Drafts of PackedSlotCohort).
+struct NoSlotDrafts {
+    struct Staged {
+        std::uint32_t lane = 0, row0 = 0, rows = 0;
+    };
+    template <class... Args>
+    explicit NoSlotDrafts(Args&&...) {}
+};
+
 // Binds a rectangular or ragged slot engine to the shared scheduler. A forward
 // appends the leading prompt groups and stages the remaining groups until commit.
 // The engine owns all state and supplies the scores in packed row order.
-template <class Engine>
+// Drafts (optional, e.g. strix/serve/slot_mtp_drafts.hpp): a per-lane device drafter fed with the rows each forward
+// commits (Engine::slot_rows(): the last forward's device rows) and asked through the decoder's draft hooks; it is
+// built as Drafts(engine, slots, draft_args...).
+template <class Engine, class Drafts = NoSlotDrafts>
 class PackedSlotCohort final : public CohortBackend {
+    static constexpr bool kDrafts = !std::is_same_v<Drafts, NoSlotDrafts>;
+
 public:
-    PackedSlotCohort(Engine& engine, std::uint32_t slots, std::uint32_t row_limit, std::uint32_t context)
+    template <class... DraftArgs>
+    PackedSlotCohort(Engine& engine, std::uint32_t slots, std::uint32_t row_limit, std::uint32_t context,
+                     DraftArgs&&... draft_args)
         : engine_(engine), slots_(slots), row_limit_(row_limit), context_(context),
-          starts_(slots, kAbsent), widths_(slots), picks_(row_limit), logits_(engine.vocab()) {
+          starts_(slots, kAbsent), widths_(slots), picks_(row_limit), logits_(engine.vocab()),
+          drafts_(engine, slots, std::forward<DraftArgs>(draft_args)...) {
         if (slots == 0 || slots > row_limit || context == 0)
             throw std::invalid_argument("invalid packed cohort geometry");
         groups_.reserve(slots);
         ids_.reserve(row_limit);
+        staged_.reserve(slots);
         engine_.configure_slots(slots);
     }
+
+    [[nodiscard]] Drafts& drafts() { return drafts_; }
 
     [[nodiscard]] std::uint32_t lanes() const override { return slots_; }
     [[nodiscard]] std::uint32_t rows_per_forward() const override { return row_limit_; }
@@ -81,6 +104,16 @@ public:
         engine_.forward_slots(groups_, ids_, static_cast<std::uint32_t>(prompts.size()),
                               std::span(picks_).first(ids_.size()));
         std::ranges::copy(std::span(picks_).subspan(prompt_rows, decode_rows), top.begin());
+        if constexpr (kDrafts) {
+            if (drafts_.on()) {
+                const auto rows = engine_.slot_rows();
+                for (const auto& prompt : prompts)
+                    drafts_.prompt(prompt.lane, prompt.first, drafts_.at(rows, starts_[prompt.lane]), prompt.tokens);
+                staged_.clear();
+                for (const auto& group : groups) staged_.push_back({group.lane, starts_[group.lane], group.rows});
+                drafts_.stage(rows, staged_, ids_, std::span(picks_).first(ids_.size()));
+            }
+        }
     }
 
     std::uint32_t prefill_top(std::uint32_t lane) override {
@@ -94,7 +127,33 @@ public:
         return logits_;
     }
 
-    void commit(std::span<const std::uint32_t> keep) override { engine_.commit_slots(keep); }
+    void commit(std::span<const std::uint32_t> keep) override {
+        engine_.commit_slots(keep);
+        if constexpr (kDrafts) drafts_.commit(keep);
+    }
+
+    [[nodiscard]] bool device_drafts() const override {
+        if constexpr (kDrafts) return drafts_.on();
+        else return false;
+    }
+    void propose(std::uint32_t lane, std::uint32_t room, std::vector<std::uint32_t>& tokens,
+                 std::vector<double>& probability) override {
+        if constexpr (kDrafts) drafts_.propose(lane, room, tokens, probability);
+        else CohortBackend::propose(lane, room, tokens, probability);
+    }
+    void propose_round(std::span<const CohortProposal> lanes) override {
+        if constexpr (kDrafts) drafts_.propose_round(lanes);
+    }
+    [[nodiscard]] spec::ChainDrafter* lane_chain_drafter(std::uint32_t lane, std::uint32_t anchor,
+                                                        std::uint64_t position) override {
+        if constexpr (kDrafts) return drafts_.lane_chain_drafter(lane, anchor);
+        else return CohortBackend::lane_chain_drafter(lane, anchor, position);
+    }
+    [[nodiscard]] std::vector<spec::ChainArm> lane_chain_arms(std::uint32_t lane, std::uint32_t anchor,
+                                                             std::uint64_t position) override {
+        if constexpr (kDrafts) return drafts_.lane_chain_arms(lane, anchor);
+        else return CohortBackend::lane_chain_arms(lane, anchor, position);
+    }
     void release(std::uint32_t lane) override {
         starts_.at(lane) = kAbsent;
         engine_.release_slot(lane);
@@ -108,6 +167,8 @@ private:
     std::vector<float> logits_;
     std::vector<session::SlotRows> groups_;
     std::uint32_t packed_rows_ = 0;
+    Drafts drafts_;
+    std::vector<typename Drafts::Staged> staged_;
 
     void append(std::uint32_t lane, std::uint32_t rows) {
         if (lane >= slots_ || starts_[lane] != kAbsent || rows == 0 || rows > row_limit_ - packed_rows_)

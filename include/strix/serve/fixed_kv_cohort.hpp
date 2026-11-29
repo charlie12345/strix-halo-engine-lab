@@ -118,9 +118,10 @@ inline bool request_weight_routing_enabled() { return envcfg::flag("STRIX_SERVE_
 }
 
 // Drafted rounds over the mixed pass (a decoder with stage_slot_rows: the draft rows of every lane verified in packed
-// passes) for engines that otherwise keep plain rounds. Default on; STRIX_SERVE_MIXED_ROUNDS=0 is the run-time off
-// switch (scheduling only).
-[[nodiscard]] inline bool mixed_rounds_enabled() { return envcfg::flag("STRIX_SERVE_MIXED_ROUNDS", true); }
+// passes) for engines that otherwise keep plain rounds. Run-time
+// switch (scheduling only). Default OFF: measured on Inkling CUDA (11-29), the copy drafts of a mixed round never
+// bought rows at C8 and the per-lane context drafters cost C32 -9 % / C64 -18 %; STRIX_SERVE_MIXED_ROUNDS=1 opts in.
+[[nodiscard]] inline bool mixed_rounds_enabled() { return envcfg::flag("STRIX_SERVE_MIXED_ROUNDS", false); }
 
 template <class Decoder>
 

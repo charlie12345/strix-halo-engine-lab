@@ -71,11 +71,8 @@ struct FirstTokenOps {
         const Link channel{
             [&](std::span<const std::byte> bytes) { link.send(bytes); },
             [&](std::span<std::byte> bytes) { link.receive(bytes); }};
-        const auto windows_count = windows(prompt.size(), spec.prefill_rows).size();
-        PipeOptions options;
-        options.validate = validator(identity, windows_count, spec.cut, spec.prefill_rows, spec.row_bytes);
-        Pipe pipe(rank, windows_count, channel.send, channel.receive,
-                  [&] { link.abort("pair first token: prefill pipe failed"); }, std::move(options));
+        if (placement.stage != rank || placement.cuts.size() != 3U || placement.cuts[1] != spec.cut)
+            throw std::invalid_argument("pair first token: the placement does not match the rank and cut");
         StageOps prefill_ops;
         prefill_ops.forward = [&](std::span<const std::uint32_t> ids, const Window& window, bool head) {
             ops.forward(ids, window, placement.first(), placement.last(), head);
@@ -83,8 +80,8 @@ struct FirstTokenOps {
         prefill_ops.seam = ops.seam;
         prefill_ops.fence = ops.fence;
         prefill_ops.row_bytes = spec.row_bytes;
-        (void)prefill(placement, prompt, spec.prefill_rows, identity,
-                      placement.embeds() ? nullptr : &pipe, placement.head() ? nullptr : &pipe, prefill_ops);
+        (void)prefill_two_stage(placement, prompt, spec.prefill_rows, identity, link, prefill_ops, PipeOptions{}, {},
+                                "pair first token: prefill pipe failed");
 
         DecodeOps first;
         first.row_bytes = spec.row_bytes;

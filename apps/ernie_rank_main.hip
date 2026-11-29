@@ -13,7 +13,7 @@
 // digest (sum / sum of squares of the FP32 seam rows of the first prompt window) on both ranks.
 #include "ernie/hip/rank_device.hpp"
 #include "strix/profiles/ernie.hpp"
-#include "ernie/hip/dspark_binding.hpp"
+#include "dspark_common/ernie_dspark_binding.hpp"
 #include "core/sha256.hpp"
 #include "strix/ernie/pair_speculation.hpp"
 #include "strix/pair/link.hpp"

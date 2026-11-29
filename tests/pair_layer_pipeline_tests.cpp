@@ -354,6 +354,56 @@ std::string text(const std::vector<std::uint32_t>& cuts) {
     for (auto c : cuts) s += (s.empty() ? "" : ",") + std::to_string(c);
     return s;
 }
+
+// The shared two-stage session helpers (prefill_two_stage + link_of): one transport per rank end, the pipe built inside.
+struct End {
+    Channel* c;
+    int out, in;
+    bool aborted = false;
+    void send(std::span<const std::byte> b) { c->send(out, b); }
+    void receive(std::span<std::byte> b) { c->receive(in, b); }
+    void abort(const std::string&) { aborted = true; c->close(); }
+};
+std::vector<Result> run_two_stage(const Weights& m, const std::vector<std::uint32_t>& prompt, unsigned width, unsigned gen,
+                                  std::uint32_t cut, std::uint64_t bad_identity_stage = ~0ULL) {
+    Channel link;
+    std::vector<Result> out(2);
+    std::vector<std::thread> threads;
+    for (unsigned s = 0; s < 2U; ++s)
+        threads.emplace_back([&, s] {
+            End end{&link, s == 0U ? 0 : 1, s == 0U ? 1 : 0};
+            try {
+                const layers::Placement p{{0U, cut, m.layers}, s};
+                Toy t(m, p.first(), p.last(), width);
+                const std::uint32_t cuts[] = {0U, cut, m.layers};
+                auto identity = layers::pipeline_identity("toy|" + std::to_string(width), cuts, prompt);
+                if (s == bad_identity_stage) ++identity;
+                layers::StageOps ops;
+                ops.row_bytes = H * 4U;
+                ops.forward = [&](std::span<const std::uint32_t> tok, const layers::Window& w, bool head) {
+                    t.range(p.first(), p.last(), tok.data(), w.rows, head); };
+                ops.seam = [&](PipeFrame& f, bool save, std::size_t bytes) {
+                    if (save) std::memcpy(f.payload.data(), t.x.data(), bytes); else std::memcpy(t.x.data(), f.payload.data(), bytes); };
+                ops.fence = [] {};
+                (void)layers::prefill_two_stage(p, prompt, width, identity, end, ops, PipeOptions{});
+                if (p.head()) out[s].logits = t.logits;
+                const auto channel = layers::link_of(end);
+                layers::DecodeOps d;
+                d.row_bytes = H * 4U;
+                d.forward = [&](std::uint32_t tok, bool head) { t.range(p.first(), p.last(), &tok, 1U, head); };
+                d.top = [&] { return t.top(); };
+                d.export_row = [&](std::span<std::byte> b) { std::memcpy(b.data(), t.x.data(), b.size()); };
+                d.import_row = [&](std::span<const std::byte> b) { std::memcpy(t.x.data(), b.data(), b.size()); };
+                out[s].ids = layers::decode(p, p.head() ? t.top() : 0U, gen, p.embeds() ? nullptr : &channel,
+                                            p.head() ? nullptr : &channel, d).ids;
+            } catch (const std::exception& e) {
+                out[s].error = e.what();
+                link.close();
+            }
+        });
+    for (auto& t : threads) t.join();
+    return out;
+}
 } // namespace
 
 int main() {
@@ -366,6 +416,39 @@ int main() {
     // windows partition the prompt in order
     const auto ws = layers::windows(10, 3);
     expect(ws.size() == 4 && ws[3].start == 9 && ws[3].rows == 1, "windows 10/3 = 3,3,3,1");
+
+    // shared two-stage session helpers: every cut equals one rank byte for byte; a foreign identity is refused
+    for (std::uint32_t cut = 1; cut < 7; ++cut) {
+        const auto r = run_two_stage(m, prompt, width, gen, cut);
+        for (unsigned s = 0; s < 2U; ++s) {
+            expect(r[s].error.empty(), "two-stage cut " + std::to_string(cut) + " error: " + r[s].error);
+            expect(r[s].ids == ref.ids, "two-stage cut " + std::to_string(cut) + " ids differ from one rank");
+        }
+        expect(r[1].logits.size() == ref.logits.size() &&
+                   std::memcmp(r[1].logits.data(), ref.logits.data(), ref.logits.size() * 4U) == 0,
+               "two-stage cut " + std::to_string(cut) + " logits bytes differ from one rank");
+    }
+    {
+        const auto r = run_two_stage(m, prompt, width, gen, 3U, 1U);
+        expect(!r[1].error.empty(), "two-stage: a foreign identity is refused by the consumer");
+    }
+    {
+        const std::uint32_t cuts[] = {0U, 3U, 7U};
+        const std::uint32_t ids[] = {4U, 5U};
+        const auto want = layers::fnv(layers::fnv(layers::fnv(14695981039346656037ULL, "tag"), cuts), ids);
+        expect(layers::pipeline_identity("tag", cuts, ids) == want, "pipeline_identity = fnv(fnv(fnv(tag), cuts), prompt)");
+        const auto costs = layers::parse_window_costs("128:2.5,256:4", 512U, 128U);
+        expect(costs.size() == 2U && costs[0].rows == 128U && costs[1].half_ms == 4.0, "parse_window_costs reads ROWS:MS");
+        for (const std::string bad : {"100:1", "128:0", "128", "1024:1", "x:1", "-128:1"}) {
+            bool refused = false;
+            try { (void)layers::parse_window_costs(bad, 512U, 128U); } catch (const std::invalid_argument&) { refused = true; }
+            expect(refused, "parse_window_costs refuses " + bad);
+        }
+        int sent = 0;
+        struct Words { int& n; void send(std::span<const std::byte> b) { n += int(b.size()); } void receive(std::span<std::byte>) {} } w{sent};
+        layers::send_value(w, std::uint64_t{7});
+        expect(sent == 8, "send_value sends the value's bytes");
+    }
 
     std::vector<std::vector<std::uint32_t>> plans{{0, 7}};
     for (std::uint32_t k = 1; k < 7; ++k) plans.push_back({0, k, 7});                     // N = 2, every cut

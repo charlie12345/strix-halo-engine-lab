@@ -5,6 +5,7 @@
 // resolver.
 #include "strix/ernie/pair_speculation.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <condition_variable>
 #include <cstring>
@@ -98,7 +99,10 @@ struct LeadDevice {
         ops.fence = [] {};
         return ops;
     }
+    unsigned widest_step = 0;  // widest decode / verify step in ONE lead_rows call (batched verify window)
     std::span<const float> lead_rows(std::span<const std::uint32_t> ids, const pr::StepInfo& info) {
+        check(ids.size() == info.rows, "lead_rows: one id per row");
+        widest_step = std::max(widest_step, info.rows);
         seam.assign(std::size_t{info.rows} * pr::kFlatFloats, 0.0F);
         for (unsigned r = 0; r < info.rows; ++r) {
             seam[std::size_t{r} * pr::kFlatFloats] = static_cast<float>(ids[r]);
@@ -110,7 +114,7 @@ struct LeadDevice {
 struct FollowDevice {
     explicit FollowDevice(std::uint32_t repeat = 0U) : period(repeat) {}
     std::uint32_t period;
-    unsigned resets = 0, heads = 0;
+    unsigned resets = 0, heads = 0, id_steps = 0;  // id_steps: greedy verify windows (follow_ids)
     std::vector<unsigned> positions;   // window starts of the prompt, then the position of each decode row
     std::vector<unsigned> rewinds;
     std::vector<float> in_rows, last_logits;
@@ -170,17 +174,17 @@ struct FollowDevice {
         return ops;
     }
     std::span<const float> head_logits() { return last_logits; }
+    // Like the HIP rank: the head on every row of the step, logits [rows][vocab].
     void follow_rows(const pr::StepInfo& h, std::span<const float> seam, std::vector<float>& logits) {
-        check(seam.size() >= std::size_t{h.rows} * pr::kFlatFloats, "one seam row per step row");
-        std::vector<float> row;
+        check(seam.size() == std::size_t{h.rows} * pr::kFlatFloats, "the step's seam is one contiguous window");
         logits.clear();
-        for (unsigned r = 0; r < h.rows; ++r) {  // a verify window in one call: logits of every row, rows in order
+        std::vector<float> row;
+        for (unsigned r = 0; r < h.rows; ++r) {
             positions.push_back(h.position + r);
             ++heads;
             const auto at = std::size_t{r} * pr::kFlatFloats;
             const auto id = static_cast<std::uint32_t>(seam[at]);
-            check(static_cast<unsigned>(seam[at + 1U]) == h.position + r, "seam row r is position + r");
-            peak(id, h.position + r, row);
+            peak(id, static_cast<unsigned>(seam[at + 1U]), row);
             if (period) {
                 check(state.size() == h.position + r, "verify rows follow the state frontier");
                 state.push_back(id);
@@ -188,6 +192,16 @@ struct FollowDevice {
             }
             logits.insert(logits.end(), row.begin(), row.end());
         }
+    }
+    // Greedy verify: the same rows, only the ids (the device argmax of the HIP rank).
+    void follow_ids(const pr::StepInfo& h, std::span<const float> seam, std::span<std::uint32_t> ids) {
+        check(ids.size() == h.rows, "follow_ids takes one id per row");
+        ++id_steps;
+        std::vector<float> logits;
+        follow_rows(h, seam, logits);
+        const auto vocab = logits.size() / h.rows;
+        for (unsigned r = 0; r < h.rows; ++r)
+            ids[r] = pr::first_argmax(std::span<const float>(logits).subspan(std::size_t{r} * vocab, vocab));
     }
 
     static std::uint64_t logit_hash(std::span<const float> scores) {
@@ -320,6 +334,33 @@ void windows_and_identity() {
     check(pr::prompt_identity(prompt, 2048U) != pr::prompt_identity(other, 2048U), "identity differs per prompt");
     check(pr::prompt_identity(prompt, 2048U) != pr::prompt_identity(prompt, 1024U), "identity differs per window width");
     check(pr::prompt_identity(prompt, 2048U) == pr::prompt_identity(prompt, 2048U), "identity is stable");
+    // Bit-exact with the private formula the session carried before the shared pipeline_identity (same seam words).
+    for (const std::uint32_t width : {128U, 2048U}) {
+        namespace layers = ::strix::pair::layers;
+        const std::uint32_t cuts[] = {0U, pr::kCut, pr::kLayers};
+        const auto before = layers::fnv(
+            layers::fnv(layers::fnv(14695981039346656037ULL, "ernie55|43|" + std::to_string(width)),
+                        std::span<const std::uint32_t>(cuts)),
+            std::span<const std::uint32_t>(prompt));
+        check(pr::prompt_identity(prompt, width) == before, "identity equals the pre-trunk formula");
+    }
+    const auto p0 = pr::placement(0U), p1 = pr::placement(1U);
+    check(p0.cuts == std::vector<std::uint32_t>{0U, 22U, 43U} && p1.cuts == p0.cuts && p0.embeds() && p1.head(),
+          "pair placement is the spec cut 22 of 43 layers");
+    std::size_t at = 0;
+    const std::vector<std::string> costs{"--window-costs", "1024:300.5,2048:520"};
+    pr::Settings s;
+    check(pr::take_pair_option(costs, at, s) && s.window_costs.size() == 2U && s.window_costs[1].rows == 2048U &&
+              s.window_costs[0].half_ms == 300.5,
+          "--window-costs parses through the shared parser");
+    for (const std::string bad : {"100:1", "1024:0", "1024", "-128:2", "16384:1"}) {
+        std::size_t i = 0;
+        pr::Settings t;
+        bool refused = false;
+        const std::vector<std::string> args{"--window-costs", bad};
+        try { (void)pr::take_pair_option(args, i, t); } catch (const std::invalid_argument&) { refused = true; }
+        check(refused, "--window-costs " + bad + " refused");
+    }
 }
 
 void stop_context_cancel() {
@@ -429,6 +470,52 @@ void verify_rollback() {
     check(p.lead_device.rewinds == std::vector<unsigned>{4U} && p.follow_device.rewinds == p.lead_device.rewinds,
           "both ranks discard the same tail");
     check(committed == std::vector<unsigned>({3U, 4U, 5U}), "only committed target rows reach the model arm");
+    check(p.follow_device.id_steps == 2U, "greedy verify windows take the ids in one follow_ids call each");
+}
+
+// Sampled lanes of the served cohort: the verify protocol carries the last row's scores; the live command retires the
+// follower's model arm once.
+void verify_scores_and_live() {
+    std::vector<unsigned> committed;
+    std::vector<bool> lives;
+    pr::FollowerDraft draft;
+    draft.start = [](std::uint32_t prompt) { return prompt != 0U; };
+    draft.keep = [&](std::uint32_t position, std::uint32_t keep) { committed.push_back(position + keep); };
+    draft.propose = [](std::span<const float>, std::uint32_t anchor, std::uint32_t position, std::span<std::uint32_t> ids) {
+        ids.front() = model_next(anchor, position);
+    };
+    draft.live = [&](bool live) { lives.push_back(live); };
+    Pair p(std::move(draft));
+    const std::vector<std::uint32_t> prompt{11, 22, 33};
+    pr::LeadRequest request;
+    request.prompt = prompt;
+    request.max_tokens = 4U;
+    request.final_logits = true;
+    pr::PairSlot slot(p.lead_device, p.lead, request, true);
+    const auto first = slot.prefill_slot_first(0U, prompt, true);
+    check(slot.final_logits_supported() && slot.logit_width() > first, "the prompt's last-row scores reached the lead");
+    std::vector<float> scores(slot.logit_width());
+    slot.read_slot_logits(0U, scores);
+    check(pr::first_argmax(scores) == first, "the prompt scores pick the first id");
+    std::vector<std::uint32_t> draft_ids;
+    slot.propose(first, 1U, draft_ids);
+    const std::uint32_t window[]{first, draft_ids.front()};
+    std::uint32_t picks[2]{};
+    slot.stage_slot_window(0U, window, picks);
+    slot.read_slot_logits(0U, scores);
+    check(pr::first_argmax(scores) == picks[1], "the window's last-row scores reach the lead");
+    slot.commit_slot_window(0U, window, 2U);
+    slot.set_live(false);
+    slot.set_live(false);  // once
+    check(!slot.model_ready(), "a retired arm is not offered again");
+    slot.decode_slots({}, std::span(picks).last(1U), std::span(picks).first(1U));
+    slot.read_slot_logits(0U, scores);
+    check(pr::first_argmax(scores) == picks[0], "a decode row's scores reach the lead");
+    slot.release_slot(0U);
+    p.finish();
+    check(lives == std::vector<bool>{false}, "the follower retired its model arm once");
+    check(committed == std::vector<unsigned>({3U, 5U}), "a retired arm sees no further commits");
+    check(p.follow_device.id_steps == 0U, "sampled verify keeps every row's scores (follow_rows)");
 }
 
 void missing_model_arm() {
@@ -491,6 +578,8 @@ void default_arms_identity() {
           "default arms preserve the bits of the committed logits");
     check(selected.speculation.find("\"arms\":2") != std::string::npos && proposals != 0U && latest <= 120U,
           "the selector probes the model and retires it beyond its frontier");
+    check(automatic.lead_device.widest_step > 1U && serial.lead_device.widest_step <= 1U,
+          "a verify window runs as ONE forward of k rows on the lead rank (ids and bits equal the serial steps)");
     check(selected.speculation.find(" | lookup passes ") != std::string::npos &&
               selected.speculation.find(" | lookup passes 0 ") == std::string::npos,
           "the shared selector runs the lookup arm");
@@ -545,6 +634,7 @@ int main() {
         windows_and_identity();
         sampled();
         verify_rollback();
+    verify_scores_and_live();
         missing_model_arm();
         default_arms_identity();
         options();

@@ -8,11 +8,14 @@
 
 #include "dist_stream_link.hpp"
 
+#include <fcntl.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <cstdio>
@@ -60,6 +63,11 @@ struct RelayStream {
     std::thread pump[2];
     std::atomic<bool> stop{false};
     std::atomic<int> faults_done{0};
+
+    ~RelayStream() {
+        for (const int fd : rank_fd) if (fd >= 0) ::close(fd);
+        for (const int fd : relay_fd) if (fd >= 0) ::close(fd);
+    }
 };
 
 class Relay {
@@ -72,6 +80,10 @@ public:
                 if (::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) throw std::runtime_error("socketpair");
                 rs->rank_fd[r] = sv[0];
                 rs->relay_fd[r] = sv[1];
+                const int fd = rs->relay_fd[r];
+                const int flags = ::fcntl(fd, F_GETFL);
+                if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0)
+                    throw std::runtime_error("set relay descriptor nonblocking");
             }
             streams_.push_back(std::move(rs));
         }
@@ -79,15 +91,10 @@ public:
             for (int dir = 0; dir < 2; ++dir) streams_[s]->pump[dir] = std::thread([this, s, dir] { run(s, dir); });
     }
     ~Relay() {
-        for (auto& rs : streams_) {
-            rs->stop = true;
-            for (int r = 0; r < 2; ++r) ::shutdown(rs->relay_fd[r], SHUT_RDWR);
-        }
+        for (auto& rs : streams_) rs->stop = true;
         for (auto& rs : streams_)
             for (auto& t : rs->pump)
                 if (t.joinable()) t.join();
-        for (auto& rs : streams_)
-            for (int r = 0; r < 2; ++r) ::close(rs->relay_fd[r]);
     }
     std::vector<int> fds(int rank) const {
         std::vector<int> out;
@@ -101,14 +108,26 @@ public:
     }
 
 private:
+    static bool wait_ready(const RelayStream& stream, int fd, short events) {
+        // The test owns the stop flag. A peer close or a denied shutdown must not strand a pump.
+        while (!stream.stop) {
+            pollfd p{fd, events, 0};
+            const int ready = ::poll(&p, 1, 10);
+            if (ready > 0) return true;
+            if (ready < 0 && errno != EINTR) return false;
+        }
+        return false;
+    }
+
     void run(std::size_t s, int dir) {
         auto& rs = *streams_[s];
         const int from = rs.relay_fd[dir], to = rs.relay_fd[1 - dir];
         std::vector<char> frame(4096);
         std::uint64_t at = 0;
         bool dropping = false;
-        while (!rs.stop) {
+        while (wait_ready(rs, from, POLLIN)) {
             const auto n = ::read(from, frame.data(), frame.size());
+            if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
             if (n <= 0) break;
             const auto len = static_cast<std::uint64_t>(n);
             bool drop = dropping, twice = false;
@@ -125,7 +144,9 @@ private:
             for (int copy = 0; copy < (twice ? 2 : 1); ++copy) {
                 std::size_t done = 0;
                 while (done < len) {
+                    if (!wait_ready(rs, to, POLLOUT)) return;
                     const auto w = ::write(to, frame.data() + done, static_cast<std::size_t>(len) - done);
+                    if (w < 0 && (errno == EINTR || errno == EAGAIN)) continue;
                     if (w <= 0) return;
                     done += static_cast<std::size_t>(w);
                 }
@@ -444,6 +465,8 @@ void cost(const char* label) {
 }  // namespace
 
 int main() {
+    // Socket pairs stand in for device streams. Report peer close as EPIPE.
+    if (std::signal(SIGPIPE, SIG_IGN) == SIG_ERR) return 1;
     ::setenv("STRIX_DIST_USB4_LOSS_MS", "100", 1);
     ::setenv("STRIX_DIST_USB4_ACK_MS", "300", 1);
     ::setenv("STRIX_DIST_USB4_RESENDS", "3", 1);

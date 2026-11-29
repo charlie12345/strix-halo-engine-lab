@@ -111,6 +111,7 @@ NATIVE_HEADERS = {
     "src/core/i4_shadow.hpp",
     "src/core/iu4a4_dense.hpp",
     "src/core/iu4a4_projections.hpp",
+    "src/core/loop_adapter_device.hpp",  # HIP / CUDA device bodies of the loop adapter.
     "src/core/lowbit_f16_staging.hpp",  # HIP FP16 staging and packed-code operands.
     "src/core/moe_i4_chain.hpp",
     "src/core/null_ulp.hpp",  # host / device one-ulp null; its HIP launch is the device half.

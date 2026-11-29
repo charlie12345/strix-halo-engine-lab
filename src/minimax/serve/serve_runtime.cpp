@@ -77,8 +77,7 @@ struct CohortNative {
 };
 inline bool cohort_prefix_requested() {
     // on the cohort route prefix reuse is default on; only STRIX_MM_SERVE_PREFIX=0 turns it off
-    const char* v = std::getenv("STRIX_MM_SERVE_PREFIX");
-    return v == nullptr || std::string_view(v) != "0";
+    return strix::envcfg::flag("STRIX_MM_SERVE_PREFIX", true, strix::EnvFlagMatch::exact);
 }
 inline bool cohort_route_requested() {
     return strix::envcfg::flag("STRIX_MM_SERVE_COHORT", true, strix::EnvFlagMatch::exact);

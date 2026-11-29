@@ -27,6 +27,7 @@
 #include <string_view>
 #include <vector>
 
+#include "strix/env_flags.hpp"
 #include "strix/session/slot_rows.hpp"
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
@@ -107,7 +108,7 @@ inline void validate(const Params& p) {
 // CLI value first, then STRIX_SCL, else off.
 [[nodiscard]] inline Params resolve(std::string_view cli, const Params& model) {
     if (!cli.empty()) return parse(cli, model);
-    if (const char* env = std::getenv("STRIX_SCL")) return parse(env, model);
+    if (const char* env = ::strix::envcfg::text("STRIX_SCL")) return parse(env, model);
     return parse("off", model);
 }
 

@@ -26,6 +26,22 @@ kit_log() { printf '%s %s\n' "$(date +%T)" "$*" >&2; }
 kit_die() { printf 'kit: %s\n' "$*" >&2; exit 2; }
 kit_py() { "$KIT_PY" -I "$KIT_LIB/$1" "${@:2}"; }
 
+# Use the same per-node lock file with `flock -x FILE cmake --build ...` on the build lane.
+# An enclosing ticket keeps the descriptor open across all arms and nested run1.sh calls.
+kit_take_node_lease() {
+    [[ -n ${KIT_NODE_LOCK:-} && ${KIT_NODE_LEASE_HELD:-} != "$KIT_NODE_LOCK" ]] || return 0
+    if ! exec {KIT_NODE_LEASE_FD}>>"$KIT_NODE_LOCK"; then
+        kit_log "cannot open node lease $KIT_NODE_LOCK"
+        return 75
+    fi
+    if ! flock -n -x "$KIT_NODE_LEASE_FD"; then
+        exec {KIT_NODE_LEASE_FD}>&-
+        kit_log "node lease unavailable: $KIT_NODE_LOCK (build or GPU turn active)"
+        return 75
+    fi
+    export KIT_NODE_LEASE_HELD=$KIT_NODE_LOCK
+}
+
 # Seconds left in the ticket budget (KIT_BUDGET unset = unlimited, prints 999999).
 kit_left() {
     if [[ -z ${KIT_BUDGET:-} ]]; then echo 999999; return; fi
@@ -310,7 +326,7 @@ kit_pair_arm() {
     if kit_host_guarded; then
         kit_pair_preflight "$base-r0.preflight.json" "$base-r1.preflight.json" || kit_die 'pair preflight failed'
     fi
-    kit_peer "cd $(printf %q "$root") && env $preflight_env KIT_TAG=$(printf %q "${KIT_TAG:-x}-r1") KIT_ARM=$(printf %q "${KIT_ARM:-x}@r1") \
+    kit_peer "cd $(printf %q "$root") && env $preflight_env KIT_NODE_LOCK=$(printf %q "${KIT_PEER_NODE_LOCK:-${KIT_NODE_LOCK:-}}") KIT_TAG=$(printf %q "${KIT_TAG:-x}-r1") KIT_ARM=$(printf %q "${KIT_ARM:-x}@r1") \
         KIT_WORKLOAD=$(printf %q "${KIT_WORKLOAD:-}") KIT_ROUND=${KIT_ROUND:-0} KIT_TOKENS=${KIT_TOKENS:-0} KIT_HOST_TAG=peer KIT_RECEIPT_ARGS=$(printf %q "${KIT_RECEIPT_ARGS:-}") \
         bash scripts/bench/common/run1.sh $(printf %q "$pdir") $cap -- $(printf '%q ' "${peer_cmd[@]}")" >"$base-r1.log" 2>&1 &
     local pid=$!

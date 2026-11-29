@@ -183,6 +183,25 @@ class RunnerHooks(unittest.TestCase):
         return subprocess.run(["bash", "-c", f"source {lib!r}; {script}"], env=full, capture_output=True,
                               text=True, timeout=30, check=False)
 
+    @unittest.skipUnless(shutil.which("flock"), "needs flock")
+    def test_node_lease_excludes_build_and_allows_nested_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lock = Path(tmp) / "node.lock"
+            env = {"KIT_NODE_LOCK": str(lock), "KIT_NODE_LEASE_HELD": ""}
+            r = self.bash("""
+                exec 9>>"$KIT_NODE_LOCK"
+                flock -x 9 || exit 90
+                (kit_take_node_lease)
+                [ "$?" = 75 ] || exit 91
+                flock -u 9
+                kit_take_node_lease || exit 92
+                (kit_take_node_lease) || exit 93
+                (unset KIT_NODE_LEASE_HELD; kit_take_node_lease)
+                [ "$?" = 75 ]
+            """, env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("node lease unavailable", r.stderr)
+
     def test_every_declared_limit_reaches_the_peer(self):
         r = self.bash("kit_host_guard_env; echo; kit_host_guarded && echo guarded",
                       {"KIT_GPU_EXCLUSIVE": "1", "KIT_MIN_GAP_S": "240"})

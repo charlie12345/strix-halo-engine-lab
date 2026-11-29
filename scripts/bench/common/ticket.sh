@@ -16,11 +16,12 @@ fi
 out=$1 kit=$2; shift 2
 script=$here/../$kit.sh
 [[ -f $script ]] || { echo "ticket: no kit scripts/bench/$kit.sh" >&2; exit 64; }
-mkdir -p -- "$out"; rm -f -- "$out/.done"
 export KIT_OUT=$out KIT_T0=$(date +%s)
 export KIT_BUDGET=${KIT_BUDGET:-$(( ${GPU_TURN_MAX:-120} - ${KIT_MARGIN:-5} ))}
 # shellcheck source=scripts/bench/common/runlib.sh
 source "$here/runlib.sh"
+kit_take_node_lease || exit $?
+mkdir -p -- "$out"; rm -f -- "$out/.done"
 {
     echo "ticket $(date '+%F %T') kit=$kit budget=${KIT_BUDGET}s mem[$(kit_mem)]"
     bash "$script" "$@"

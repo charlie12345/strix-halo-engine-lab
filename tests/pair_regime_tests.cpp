@@ -3,6 +3,7 @@
 #include "strix/pair/producer_publish.hpp"
 #include "strix/pair/regime.hpp"
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <limits>
 #include <stdexcept>
@@ -34,6 +35,37 @@ int main() try {
     bool threw = false;
     try { (void)strix::pair::balance_split(layers, 0.0, [](std::uint32_t) { return false; }); } catch (const std::invalid_argument&) { threw = true; }
     require(threw, "no legal cut throws");
+    {
+        using namespace strix::pair;
+        PipelineCost cost{168.0, 0.5474, 35.0, 28.0, 0.0028, 0.536};
+        const auto flat = cost;
+        cost.causal_ms_per_pair = 0.0001;
+        require(causal_pairs(3U, 2U) == 9.0 && causal_pairs(0U, 5U) == 15.0, "causal pair count");
+        for (const std::uint64_t rows : {512U, 8192U, 32768U, 43008U}) {
+            for (const std::uint32_t chunk : {1024U, 4096U, 8192U, 16384U}) {
+                double first = 0.0, second = 0.0;
+                for (std::uint64_t at = 0U; at < rows; at += chunk) {
+                    const auto count = std::min<std::uint64_t>(chunk, rows - at);
+                    const auto n = static_cast<double>(count);
+                    const auto pairs = n * static_cast<double>(at) + n * (n + 1.0) / 2.0;
+                    const auto stage = (cost.fixed_ms + cost.ms_per_row * n + cost.causal_ms_per_pair * pairs) / 2.0;
+                    first += stage;
+                    second = std::max(first, second) + stage;
+                }
+                second += cost.seam_ms + cost.handoff_fixed_ms + cost.handoff_ms_per_row * static_cast<double>(rows);
+                require(std::abs(pipeline_wall_ms(rows, chunk, cost) - second) < 1e-8,
+                        "causal estimate matches two-stage flow shop with the real tail");
+            }
+        }
+        const std::array<std::uint32_t, 3> candidates{1024U, 2048U, 4096U};
+        const auto legal = [](std::uint32_t) { return true; };
+        const auto incumbent = choose_pipeline(43008U, flat, candidates, legal);
+        const auto long_context = choose_pipeline(43008U, cost, candidates, legal);
+        require(long_context.chunk < incumbent.chunk && long_context.mode == Mode::pipeline,
+                "late attention work can favor a narrower supported chunk");
+        require(long_context.single_ms > incumbent.single_ms,
+                "single rank also does the causal work");
+    }
     {  // interleaved virtual stages + layout gate (MMPIPE-PLAN section 6, PR-1)
         using strix::pair::PipelineCost;
         using strix::pair::interleaved_wall_ms;

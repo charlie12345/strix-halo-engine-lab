@@ -142,7 +142,10 @@ def samples(path):
         part = line.split()
         if len(part) >= 9:
             try:
-                rows.append([float(x) for x in part[:9]])
+                row = [float(x) for x in part[:9]]
+                if len(part) >= 10 and re.fullmatch(r"-?[0-9]+", part[9]):
+                    row.append(float(part[9]))
+                rows.append(row)
             except ValueError:
                 pass
     return rows
@@ -318,6 +321,7 @@ def cmd_summarize(args):
     window, covered = window_rows(rows, t0w, anchor) if pf else (rows, True)
     evw = [r[8] for r in window]
     avail = [r[6] for r in rows]
+    tctl = max((r[9] / 1000 for r in rows if len(r) > 9), default=None)
     klog = [l for l in read_text(os.path.join(d, "klog.txt")).splitlines() if l.strip()]
     metrics = {}
     if "generation_request_elapsed_ms" in out_json:
@@ -341,7 +345,7 @@ def cmd_summarize(args):
         tok_s_cold=(cold_tokens / (cold / 1e3) if cold_tokens and cold else 0.0),
         tok_s_warm=(tokens / (warm / 1e3) if tokens and warm else 0.0),
         window_s=round(span, 3), joules=round(joules, 1), watts=round(joules / sp, 1),
-        sclk_mhz=round(cyc / sp / 1e6, 0), busy_pct=round(busy / sp, 1), temp_max_c=round(temp, 0),
+        sclk_mhz=round(cyc / sp / 1e6, 0), busy_pct=round(busy / sp, 1), temp_max_c=round(temp, 0), tctl_max_c=tctl,
         gpu_clocks_per_token=(round(active_cycles / tokens, 1) if tokens and span else None),
         logits_sha=sha_file(os.path.join(d, "logits.f32")),
         gen_sha=(hashlib.sha256(json.dumps(gen).encode()).hexdigest()[:12] if gen is not None else "-"),

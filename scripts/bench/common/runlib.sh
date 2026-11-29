@@ -122,7 +122,7 @@ kit_warm_pagecache() {
 }
 
 # Sampler: one row per KIT_SAMPLE_S seconds:
-#   time power_uW sclk_Hz temp_mC busy_pct gtt_used_B MemAvailable_kB MemFree_kB evicted_ms
+#   time power_uW sclk_Hz temp_mC busy_pct gtt_used_B MemAvailable_kB MemFree_kB evicted_ms [tctl_mC]
 # evicted_ms sums /sys/class/kfd/kfd/proc/<pid>/stats_*/evicted_ms over the run's process and its children.
 # timeout owns a process group. Stop only that group, with a bounded grace period.
 kit_stop_group() {
@@ -140,7 +140,8 @@ kit_stop_group() {
 
 kit_sample_loop() {
     export LC_ALL=C
-    local dir=$1 kind=$2 hw=$3 dev=$4 ev p f
+    local dir=$1 kind=$2 hw=$3 dev=$4 ev p f tctl v
+    shift 4
     set -o pipefail
     while :; do
         if [[ $kind == nvidia ]]; then
@@ -159,17 +160,23 @@ kit_sample_loop() {
                     done
                 done
             fi
+            tctl=-
+            for f in "$@"; do
+                if { read -r v <"$f"; } 2>/dev/null && [[ $v =~ ^-?[0-9]+$ ]]; then
+                    if [[ $tctl == - ]] || ((v > tctl)); then tctl=$v; fi
+                fi
+            done
             printf '%s %s %s %s %s %s %s %s\n' "$(date +%s.%N)" \
                 "$(cat "$hw/power1_average")" "$(cat "$hw/freq1_input")" \
                 "$(cat "$hw/temp1_input")" "$(cat "$dev/gpu_busy_percent")" \
                 "$(cat "$dev/mem_info_gtt_used")" \
-                "$(awk '/^MemAvailable:/{a=$2} /^MemFree:/{f=$2} END{printf "%s %s", a, f}' /proc/meminfo)" "$ev" || return 1
+                "$(awk '/^MemAvailable:/{a=$2} /^MemFree:/{f=$2} END{printf "%s %s", a, f}' /proc/meminfo)" "$ev" "$tctl" || return 1
         fi
         sleep "${KIT_SAMPLE_S:-0.2}"
     done
 }
 kit_sampler_start() {
-    local dir=$1 kind=amd hw='' dev=''
+    local dir=$1 kind=amd hw='' dev='' label value tctl=()
     KIT_SAMPLER_DIR=$dir
     KIT_SAMPLER=''
     if [[ ${KIT_SAMPLER_KIND:-auto} == nvidia || ( ${KIT_SAMPLER_KIND:-auto} == auto && ! -d /sys/class/kfd ) ]] &&
@@ -182,8 +189,13 @@ kit_sampler_start() {
             echo 'no GPU telemetry source' >"$dir/sampler.error"; return 1;
         }
     fi
+    for label in /sys/class/hwmon/hwmon*/temp*_label; do
+        if [[ -r $label ]] && { read -r value <"$label"; } 2>/dev/null && [[ $value == Tctl ]]; then
+            tctl+=("${label%_label}_input")
+        fi
+    done
     timeout -k 1 999999 bash -c "$(declare -f kit_sample_loop); kit_sample_loop \"\$@\"" bench-sampler \
-        "$dir" "$kind" "$hw" "$dev" >>"$dir/samples.tsv" 2>>"$dir/sampler.error" &
+        "$dir" "$kind" "$hw" "$dev" "${tctl[@]}" >>"$dir/samples.tsv" 2>>"$dir/sampler.error" &
     KIT_SAMPLER=$!
 }
 kit_sampler_stop() {

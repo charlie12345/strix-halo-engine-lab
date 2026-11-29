@@ -70,6 +70,14 @@ class Receipts(unittest.TestCase):
         # busy 0.9 x 2.9 GHz x 0.8 s / 8192 tokens
         self.assertAlmostEqual(r["gpu_clocks_per_token"], 0.9 * 2.9e9 * r["window_s"] / 8192, delta=1.0)
 
+    def test_cpu_temperature_accepts_old_and_unavailable_samples(self):
+        d = os.path.join(self.out, "tctl")
+        lines = [(3, "prefill-wall-ms=2000")]
+        make_run(d, lines, [sample(0), sample(1) + [65100], sample(2) + ["-"], sample(3) + [69200]])
+        r = self.summarize(d, "--need-prefill")
+        self.assertTrue(r["valid"], r["invalid_reasons"])
+        self.assertEqual(r["tctl_max_c"], 69.2)
+
     def test_clocks_follow_busy_and_frequency_in_each_sample(self):
         d = os.path.join(self.out, "clocks")
         make_run(d, [(3, "prefill-wall-ms=2000")],

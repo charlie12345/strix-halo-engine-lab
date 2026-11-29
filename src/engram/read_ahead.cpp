@@ -1,5 +1,6 @@
 #include "strix/engram/read_ahead.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <stdexcept>
 #include <utility>
@@ -22,10 +23,19 @@ std::uint64_t ReadAhead::submit(std::vector<RowRequest> requests) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         ticket = next_ticket_++;
-        Block& b = blocks_[ticket];
+        auto [it, inserted] = blocks_.try_emplace(ticket);
+        if (!inserted) throw std::overflow_error("Engram read-ahead: ticket already in use");
+        Block& b = it->second;
         b.requests = std::move(requests);
         if (b.requests.empty()) b.done = true;
-        else queue_.push_back(ticket);
+        else {
+            try {
+                queue_.push_back(ticket);
+            } catch (...) {
+                blocks_.erase(it);
+                throw;
+            }
+        }
     }
     work_.notify_one();
     return ticket;
@@ -91,6 +101,29 @@ std::size_t ReadAhead::held() const {
 ReadAheadStats ReadAhead::stats() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return stats_;
+}
+
+WindowReadAhead::WindowReadAhead(ReadAhead& reader, std::span<const std::uint32_t> layers,
+                                 std::uint32_t first, std::uint32_t last, bool stagger)
+    : reader_(reader), tickets_(layers.size()) {
+    for (std::size_t i = 0; i < layers.size(); ++i)
+        if (layers[i] >= first && layers[i] < last) ordinals_.push_back(i);
+    if (stagger) {
+        std::stable_sort(ordinals_.begin(), ordinals_.end(), [&](auto a, auto b) { return layers[a] < layers[b]; });
+        ordinals_.erase(std::unique(ordinals_.begin(), ordinals_.end(), [&](auto a, auto b) {
+            return layers[a] == layers[b];
+        }), ordinals_.end());
+    }
+}
+
+WindowReadAhead::~WindowReadAhead() {
+    for (std::size_t i = 0; i < next_; ++i) reader_.release(*tickets_[ordinals_[i]]);
+}
+
+std::span<const std::uint8_t> WindowReadAhead::wait(std::size_t ordinal) {
+    const auto ticket = tickets_.at(ordinal);
+    if (!ticket) throw std::logic_error("Engram read-ahead: layer was not scheduled");
+    return reader_.wait(*ticket);
 }
 
 } // namespace strix::engram

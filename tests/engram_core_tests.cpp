@@ -478,6 +478,30 @@ void test_read_ahead() {
         expect(throws([&] { (void)ahead.wait(tickets[0]); }), "read-ahead rejects a released ticket");
         const auto st = ahead.stats();
         expect(st.blocks == blocks.size() - 1U, "read-ahead counts the read blocks (empty block not queued)");
+        // Stagger this stage's two eligible layers. The next window's first
+        // layer can already be staged while its final layer remains deferred.
+        {
+            const std::uint32_t layers[] = {1U, 21U, 11U, 31U, 11U};
+            strix::engram::WindowReadAhead current(ahead, layers, 10U, 30U, true);
+            strix::engram::WindowReadAhead next(ahead, layers, 10U, 30U, true);
+            std::vector<std::size_t> issued;
+            const auto requests = [&](std::size_t ord) {
+                issued.push_back(ord);
+                return blocks.at(ord);
+            };
+            current.submit_next(requests);
+            expect(ahead.held() == 1U && current.pending(), "stagger submits just the first stage layer");
+            expect(throws([&] { (void)current.wait(1U); }), "deferred layer cannot be consumed");
+            const auto first = current.wait(2U);
+            current.submit_next(requests);
+            expect(current.final_layer(1U) && !current.pending(), "stagger reaches the stage's final layer");
+            const auto last = current.wait(1U);
+            next.submit_next(requests);
+            expect(issued == std::vector<std::size_t>{2U, 1U, 2U} && next.pending(), "next window only issues its first layer");
+            expect(std::ranges::equal(first, direct[2]) && std::ranges::equal(last, direct[1]) &&
+                   std::ranges::equal(next.wait(2U), direct[2]), "stagger preserves all row bytes");
+        }
+        expect(ahead.held() == 0U, "window releases all issued tickets on destruction");
         // destruction with blocks still queued: finishes them, then joins
         strix::engram::ReadAhead drain(reader);
         for (std::size_t k = 0; k < 3U; ++k) (void)drain.submit(blocks[k]);

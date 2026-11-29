@@ -65,6 +65,8 @@
 #include <chrono>
 #include <iostream>
 #include <cstring>
+#include <exception>
+#include <functional>
 #include <initializer_list>
 #include <map>
 #include <numeric>
@@ -462,14 +464,17 @@ struct Forward::Impl {
     };
     A8Slot a8_xn, a8_qa, a8_pre;
     std::vector<const std::uint8_t*> kb_pad;
-    // Prompt-window Engram read-ahead (engram_submit): tickets per Engram ordinal of the window starting at the key.
+    // Prompt-window Engram read-ahead, indexed by the window's start position.
     struct EngramWindow {
         std::uint32_t rows = 0;
-        std::vector<std::uint64_t> tickets;
+        strix::engram::WindowReadAhead reads;
+        EngramWindow(std::uint32_t count, strix::engram::ReadAhead& reader, std::span<const std::uint32_t> layers,
+                     std::uint32_t first_layer, std::uint32_t last_layer, bool stagger)
+            : rows(count), reads(reader, layers, first_layer, last_layer, stagger) {}
     };
-    static constexpr std::uint64_t kNoEngramTicket = ~std::uint64_t{0};
+    std::unique_ptr<strix::engram::ReadAhead> engram_ahead;  // outlives its windows, dies before engram_reader
     std::map<std::uint32_t, EngramWindow> engram_windows;
-    std::unique_ptr<strix::engram::ReadAhead> engram_ahead;  // after engram_reader: destroyed (joined) before it
+    const bool engram_stagger = strix::envcfg::flag("STRIX_ENGRAM_STAGGER", false, strix::EnvFlagMatch::exact);
     std::vector<std::uint32_t> status_host;
 
     // next-token (MTP) block, block id c.layers (ForwardOptions::nextn): output rows, its workspace, the prompt sink
@@ -1476,30 +1481,25 @@ struct Forward::Impl {
     template <class Tok> void engram_submit(std::uint32_t p0, std::uint32_t R, Tok&& tok) {
         if (!engram_reader || engram_windows.count(p0) != 0U) return;
         if (!engram_ahead) engram_ahead = std::make_unique<strix::engram::ReadAhead>(*engram_reader);
-        EngramWindow queued{R, std::vector<std::uint64_t>(c.engram_layers.size(), kNoEngramTicket)};
-        bool here = false;
-        for (std::uint32_t ord = 0; ord < c.engram_layers.size(); ++ord)
-            if (c.engram_layers[ord] >= first && c.engram_layers[ord] < last) {
-                queued.tickets[ord] = engram_ahead->submit(engram_window_requests(ord, p0, R, tok));
-                here = true;
-            }
-        if (here) engram_windows.emplace(p0, std::move(queued));
+        auto it = engram_windows.try_emplace(p0, R, *engram_ahead, c.engram_layers, first, last, engram_stagger).first;
+        auto& reads = it->second.reads;
+        if (!reads.pending()) {
+            engram_windows.erase(it);
+            return;
+        }
+        const auto requests = [&](std::size_t ord) {
+            return engram_window_requests(static_cast<std::uint32_t>(ord), p0, R, tok);
+        };
+        try {
+            do { reads.submit_next(requests); } while (!engram_stagger && reads.pending());
+        } catch (...) {
+            engram_windows.erase(it);
+            throw;
+        }
     }
 
-    // Frees a window's read-ahead buffers (after the window sync: the uploads have consumed them).
-    void engram_release(std::uint32_t p0) noexcept {
-        const auto it = engram_windows.find(p0);
-        if (it == engram_windows.end()) return;
-        try {
-            for (const auto ticket : it->second.tickets)
-                if (ticket != kNoEngramTicket) engram_ahead->release(ticket);
-        } catch (...) {  // release only waits on the worker; nothing to recover
-        }
-        engram_windows.erase(it);
-    }
-    void engram_release_all() noexcept {
-        while (!engram_windows.empty()) engram_release(engram_windows.begin()->first);
-    }
+    // The uploads have consumed the window's buffers by the time it is erased.
+    void engram_release_all() noexcept { engram_windows.clear(); }
 
     void engram_rows_stage(std::uint32_t l, std::uint32_t ordinal, std::uint32_t p0, std::uint32_t R) {
         const std::uint32_t heads = c.engram_heads();
@@ -1508,12 +1508,12 @@ struct Forward::Impl {
         for (std::uint32_t r = 0; r < R; ++r)
             if (tokens[p0 + r] == c.pad_token) { off[r] = 1U; any_off = true; }  // masked position: no Engram output
         const auto win = engram_windows.find(p0);
-        if (win == engram_windows.end() || win->second.rows != R || win->second.tickets.at(ordinal) == kNoEngramTicket)
+        if (win == engram_windows.end() || win->second.rows != R)
             throw std::logic_error("hy4 hip forward: Engram rows of the window were not queued");
-        const auto host = engram_ahead->wait(win->second.tickets[ordinal]);
+        const auto host = win->second.reads.wait(ordinal);
         const std::size_t row_count = std::size_t{R} * heads;
         if (host.size() != row_count * c.engram_dim) throw std::logic_error("hy4 hip forward: Engram read-ahead block size");
-        // the block stays allocated until engram_release after the window sync
+        // the block stays allocated until this window is erased after stream synchronization
         check(hipMemcpyAsync(pr.erows, host.data(), host.size(), hipMemcpyHostToDevice, s), "engram rows upload");
         strix::engram::RowPrepView pv;
         pv.form = strix::engram::RowPrepForm::head_rms_bf16;
@@ -1790,16 +1790,22 @@ struct Forward::Impl {
     // One window [p0, p0 + R) whose tokens are already in `tokens`; head = the last row's logits.
     // resident: X rows stay in pr.x0 across consecutive layer ranges of one window (no seam copies); keep_engram: the
     // window's Engram rows stay queued for its later ranges (released by the last range or engram_release_all).
-    void prefill_window(std::uint32_t p0, std::uint32_t R, bool head, bool resident = false, bool keep_engram = false) {
+    void prefill_window(std::uint32_t p0, std::uint32_t R, bool head, bool resident = false, bool keep_engram = false,
+                        const std::function<void()>& prefetch_next = {}) {
         engram_submit(p0, R, [this](std::uint32_t q) { return tokens[q]; });  // no-op when prefill() queued it ahead
         struct EngramRelease {  // after the window sync below (or on a throw): the uploads have consumed the rows
             Impl& m;
             std::uint32_t at;
             bool keep;
+            int exceptions = std::uncaught_exceptions();
             ~EngramRelease() {
-                if (!keep) m.engram_release(at);
+                const bool failed = std::uncaught_exceptions() > exceptions;
+                if (failed && m.engram_windows.contains(at)) (void)hipStreamSynchronize(m.s);
+                if (failed || !keep) m.engram_windows.erase(at);
             }
         } engram_release_guard{*this, p0, keep_engram};
+        const auto window = engram_windows.find(p0);
+        if (prefetch_next && window == engram_windows.end()) prefetch_next();
         auto mark = std::chrono::steady_clock::now();
         const std::size_t n = 4U * std::size_t{c.hidden};
         if (first == 0U) {
@@ -1815,7 +1821,14 @@ struct Forward::Impl {
         for (std::uint32_t l = first; l < last; ++l) {
             const auto found = std::find(c.engram_layers.begin(), c.engram_layers.end(), l);
             if (found != c.engram_layers.end()) {
-                engram_rows_stage(l, static_cast<std::uint32_t>(found - c.engram_layers.begin()), p0, R);
+                const auto ordinal = static_cast<std::uint32_t>(found - c.engram_layers.begin());
+                engram_rows_stage(l, ordinal, p0, R);
+                auto& reads = window->second.reads;
+                reads.submit_next([&](std::size_t next) {
+                    return engram_window_requests(static_cast<std::uint32_t>(next), p0, R,
+                                                  [this](std::uint32_t q) { return tokens[q]; });
+                });
+                if (prefetch_next && reads.final_layer(ordinal)) prefetch_next();
                 sync_time(times.engram, mark);
             }
             site_rows(l, "hc_attn", "attn_norm.weight", R, [&] { attention_rows(l, p0, R); });
@@ -1868,23 +1881,27 @@ struct Forward::Impl {
                 tokens.push_back(prompt[i++]);
             }
             if (tokens.size() != std::size_t{win.p0} + win.rows) throw std::logic_error("hy4 hip forward: prompt history position");
-            // Engram read-ahead: this window's rows first, then the next window's (its ids are in the prompt), so the
-            // next window's reads run while this window computes.
             engram_submit(win.p0, win.rows, [this](std::uint32_t q) { return tokens[q]; });
+            std::function<void()> next_engram;
             if (wi + 1U < plan.windows.size()) {
                 const auto next_win = plan.windows[wi + 1U];
                 const std::size_t have = tokens.size();
                 bool ids_ok = next_win.p0 == win.p0 + win.rows && i + next_win.rows <= prompt.size();
                 for (std::uint32_t r = 0; ids_ok && r < next_win.rows; ++r) ids_ok = prompt[i + r] < c.vocab;
-                if (ids_ok)  // else the window's own checks throw when it is reached
-                    engram_submit(next_win.p0, next_win.rows, [this, &prompt, have, i](std::uint32_t q) {
-                        return q < have ? tokens[q] : prompt[i + (q - have)];
-                    });
+                if (ids_ok) {
+                    auto submit = [this, &prompt, next_win, have, i] {
+                        engram_submit(next_win.p0, next_win.rows, [this, &prompt, have, i](std::uint32_t q) {
+                            return q < have ? tokens[q] : prompt[i + (q - have)];
+                        });
+                    };
+                    if (engram_stagger) next_engram = submit;
+                    else submit();
+                }
             }
             times = {};
             const bool head = wi + 1U == plan.windows.size() && plan.tail == 0U;
             const auto tw0 = std::chrono::steady_clock::now();
-            prefill_window(win.p0, win.rows, head);
+            prefill_window(win.p0, win.rows, head, false, false, next_engram);
             const auto tw1 = std::chrono::steady_clock::now();
             prompt_hidden_rows(win.p0, win.rows, true, i < prompt.size() ? &prompt[i] : nullptr);
             if (pf_trace) {  // STRIX_HY4_PF_TRACE: window and drafter-feed walls (the feed synchronised)

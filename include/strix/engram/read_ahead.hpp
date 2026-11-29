@@ -16,6 +16,7 @@
 #include <exception>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <thread>
 #include <vector>
@@ -63,6 +64,37 @@ private:
     bool stop_ = false;
     ReadAheadStats stats_;
     std::thread thread_;
+};
+
+// Holds a window's blocks until the caller's last use of their bytes. The caller
+// schedules one layer at a time, or drains pending submissions for eager mode.
+class WindowReadAhead {
+public:
+    WindowReadAhead(ReadAhead& reader, std::span<const std::uint32_t> layers,
+                    std::uint32_t first, std::uint32_t last, bool stagger);
+    ~WindowReadAhead();
+    WindowReadAhead(const WindowReadAhead&) = delete;
+    WindowReadAhead& operator=(const WindowReadAhead&) = delete;
+
+    [[nodiscard]] bool pending() const noexcept { return next_ < ordinals_.size(); }
+    [[nodiscard]] bool final_layer(std::size_t ordinal) const noexcept {
+        return !ordinals_.empty() && ordinals_.back() == ordinal;
+    }
+
+    template <class Requests> void submit_next(Requests&& requests) {
+        if (!pending()) return;
+        const auto ordinal = ordinals_[next_];
+        tickets_[ordinal] = reader_.submit(requests(ordinal));
+        ++next_;
+    }
+
+    std::span<const std::uint8_t> wait(std::size_t ordinal);
+
+private:
+    ReadAhead& reader_;
+    std::vector<std::size_t> ordinals_;
+    std::vector<std::optional<std::uint64_t>> tickets_;
+    std::size_t next_ = 0;
 };
 
 } // namespace strix::engram

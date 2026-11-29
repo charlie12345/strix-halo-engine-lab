@@ -115,11 +115,18 @@ inline MiniServeCohort make_mini_device_cohort(
     // budgeted.
     const auto block_arm = mini_block_arm(opt.tier);
     MiniDrafters drafters{{{}, spec::DrafterSource::context, {}}, {{}, spec::DrafterSource::context, {}}};
-    if (opt.speculation && !spec_blocked)
+    if (opt.speculation && !spec_blocked) {
+        const auto block_problem = [](const std::filesystem::path& dir) { return MiniDFlashTarget::problem(dir); };
+        const bool named_block = !opt.dflash.empty();
+        if (named_block) {
+            if (auto problem = block_problem(opt.dflash); !problem.empty())
+                throw std::invalid_argument("--dflash " + opt.dflash + ": " + problem);
+        }
         drafters = mini_resolve_drafters(
-            {.speculating = true, .block_by_default = mini_block_by_default(opt.tier, kServeHip)}, opt.checkpoint,
-            [](const std::filesystem::path& dir) { return MiniDFlashTarget::problem(dir); },
+            {.dflash = opt.dflash, .dspark_off = named_block, .speculating = true,
+             .block_by_default = mini_block_by_default(opt.tier, kServeHip)}, opt.checkpoint, block_problem,
             [](const std::filesystem::path& file) { return MiniDSparkDeviceWeights::sidecar_problem(file.string()); });
+    }
     auto& drafter = drafters.dspark;
     const bool draft_taps = opt.speculation && !spec_blocked && envcfg::flag("STRIX_INKLING_SERVE_DRAFT_TAPS", true) &&
                             (drafter.enabled() || drafters.block.enabled());

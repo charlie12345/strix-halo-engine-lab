@@ -610,6 +610,14 @@ void profile_parity() {
             }
         }
     }
+    for (const auto* directory : {"", "DRAFTER_DIR"}) {
+        selection.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", "hip", "--profile", "fast"};
+        if (*directory) selection.arguments.insert(selection.arguments.end(), {"--dflash", directory});
+        loaded.reset();
+        const auto service = factory->create(selection);
+        require(service && loaded && loaded->dflash == directory && loaded->speculation,
+                "the served lane forwards an explicit block drafter directory");
+    }
     set_env("STRIX_INK_SCREENED_HEAD", nullptr);
     set_env("STRIX_INK_VERIFY_ROWS", nullptr);
     selection.arguments = previous_arguments;

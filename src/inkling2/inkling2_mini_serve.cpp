@@ -71,7 +71,10 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
         } else if (name == "--admission-max-wait-ms") {
             out.admission_max_wait_ms = static_cast<double>(number(name, value, UINT32_MAX));
         } else if (name == "--kv-bytes") out.kv_bytes = number(name, value, UINT64_MAX);
-        else if (name == "--speculation") {
+        else if (name == "--dflash") {
+            if (value.empty()) throw std::invalid_argument("Inkling --dflash requires a directory");
+            out.dflash = value;
+        } else if (name == "--speculation") {
             if (value != "off" && value != "auto") throw std::invalid_argument("Inkling --speculation must be off or auto");
             explicit_speculation = value == "auto";
         } else if (name == "--scl") scl_text = value;

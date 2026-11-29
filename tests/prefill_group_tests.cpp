@@ -96,6 +96,22 @@ int main() {
     check(plan_prefill_group(mixed, def, kDs41, kInf) == ids({100, 101}), "route class differs: not in the group");
     mixed[0].route_class = 1; mixed[1].route_class = 1;
     check(plan_prefill_group(mixed, def, kDs41, kInf) == ids({100, 101, 102}), "same non-default class groups");
+    {
+        auto alternating = burst({20, 17, 21, 23, 11});
+        alternating[1].route_class = 1;
+        alternating[3].route_class = 1;
+        auto look = def;
+        look.route_lookahead = 1;
+        check(plan_prefill_group(alternating, def, kDs41, kInf) == ids({100}), "default keeps the route barrier");
+        check(plan_prefill_group(alternating, look, kDs41, kInf) == ids({100, 102}), "lookahead joins one routed follower");
+        look.route_lookahead = 2;
+        check(plan_prefill_group(alternating, look, kDs41, kInf) == ids({100, 102, 104}), "lookahead preserves route and order");
+        check(plan_prefill_group(alternating, look, kDs41, kDs41.ms(40)) == ids({100}), "lookahead respects wall budget");
+        alternating[3].overtakes = kMaxQueueOvertakes;
+        check(plan_prefill_group(alternating, look, kDs41, kInf) == ids({100, 102}), "lookahead respects the fairness barrier");
+        alternating[1].image_rows = true;
+        check(plan_prefill_group(alternating, look, kDs41, kInf) == ids({100}), "lookahead respects the image barrier");
+    }
     // A failed / cancelled request is not offered again: the rest still group in arrival order.
     auto without = burst({20, 17, 23, 21});
     without.erase(without.begin() + 1);

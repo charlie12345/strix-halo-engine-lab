@@ -303,6 +303,8 @@ struct CohortDecoder::StepScratch {
 };
 
 CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config) : backend_(backend), config_(std::move(config)) {
+    config_.prompt_group.route_lookahead = envcfg::number<std::uint32_t>("STRIX_SERVE_PREFILL_ROUTE_LOOKAHEAD",
+        config_.prompt_group.route_lookahead, 0U, 64U);
     // Each running lane holds one certain row in the logical round.
     const std::uint32_t n = std::min(backend_.lanes(), backend_.rows_per_round());
     if (!std::isfinite(config_.admission_max_wait_ms) || config_.admission_max_wait_ms < 0.0)
@@ -1017,6 +1019,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
                 c.rows = static_cast<std::uint32_t>(std::min<std::uint64_t>(rows, std::numeric_limits<std::uint32_t>::max()));
                 c.arrival_seq = passes > 1U ? offered++ : lanes_[i]->order;  // the head first, then oldest first
                 c.route_class = backend_.prompt_route_class(rows);
+                c.overtakes = lanes_[i]->overtakes;
                 candidates.push_back(c);
             };
             offer(head);
@@ -1025,6 +1028,15 @@ void CohortDecoder::step(std::uint64_t external_queued) {
             policy.max_rows = static_cast<std::uint32_t>(std::min<std::uint64_t>(policy.max_rows, want));
             plan_prefill_group(candidates, policy, PrefillGroupCost{}, std::numeric_limits<double>::infinity(),
                                capacity, group);
+            if (policy.route_lookahead != 0U) {
+                // Charge a waiting prompt once per group that actually bypasses it.
+                std::size_t next_member = 1;
+                for (std::size_t i = 1; i < candidates.size() && next_member < group.size(); ++i) {
+                    const auto id = candidates[i].id;
+                    if (id == group[next_member]) ++next_member;
+                    else ++lanes_[id]->overtakes;
+                }
+            }
         }
     }
     if (injected && group.size() <= 1U) plan.prompt.clear();  // no company: the planner's hold stands

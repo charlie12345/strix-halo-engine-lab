@@ -8140,14 +8140,15 @@ if(STRIX_FAMILY_MINIMAX)
             endif()
             # DSpark speculative draft (src/minimax/dspark): host reference + gfx1151 kernels.
             add_library(strix_minimax_dspark STATIC src/minimax/dspark/hip_minimax_dspark.hip src/minimax/dspark/markov_cand.hip src/minimax/dspark/minimax_dspark_host.cpp
-                src/minimax/dspark/minimax_dspark_files.cpp src/minimax/dspark/minimax_ngram.cpp)
+                src/minimax/dspark/minimax_dspark_files.cpp)
             target_include_directories(strix_minimax_dspark PUBLIC src/minimax/dspark "${STRIX_HIP_INCLUDE_DIR}")
             target_link_libraries(strix_minimax_dspark PUBLIC strix_minimax_assets "${STRIX_HIP_RUNTIME_LIBRARY}" Threads::Threads)
             set_target_properties(strix_minimax_dspark PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
             target_compile_features(strix_minimax_dspark PUBLIC cxx_std_20)
             target_compile_options(strix_minimax_dspark PRIVATE -fno-fast-math -ffp-contract=off $<$<COMPILE_LANGUAGE:HIP>:${STRIX_HIP_WAVE32_FLAG}
                 -fhip-fp32-correctly-rounded-divide-sqrt -fdenormal-fp-math=ieee>)
-            strix_target_warnings(strix_minimax_dspark)
+            target_link_libraries(strix_minimax_dspark PUBLIC strix_lookup)
+    strix_target_warnings(strix_minimax_dspark)
             if(BUILD_TESTING)
                 add_executable(strix-mm-dspark-tests tests/minimax/dspark/minimax_dspark_tests.cpp)
                 target_link_libraries(strix-mm-dspark-tests PRIVATE strix_minimax_dspark)

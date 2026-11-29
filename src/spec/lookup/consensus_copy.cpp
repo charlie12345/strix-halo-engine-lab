@@ -1,17 +1,16 @@
-// Copy drafter (see minimax_ngram.hpp).
-#include "minimax_ngram.hpp"
+#include "strix/spec/lookup/consensus_copy.hpp"
 
 #include <algorithm>
 
-namespace strix::minimax::dspark {
+namespace strix::lookup {
 
-std::uint64_t CopyDrafter::key_at(std::size_t end) const {
+std::uint64_t ConsensusCopy::key_at(std::size_t end) const {
     std::uint64_t h = 1469598103934665603ULL;
     for (std::size_t i = end - anchor_; i < end; ++i) h = (h ^ history_[i]) * 1099511628211ULL;
     return h;
 }
 
-void CopyDrafter::append(std::span<const std::uint32_t> tokens) {
+void ConsensusCopy::append(std::span<const std::uint32_t> tokens) {
     for (const std::uint32_t t : tokens) {
         // Index the window that ends at the current end BEFORE this token joins: its continuation is `t`.
         if (history_.size() >= 3) {
@@ -28,7 +27,7 @@ void CopyDrafter::append(std::span<const std::uint32_t> tokens) {
     }
 }
 
-std::vector<std::uint32_t> CopyDrafter::propose(std::uint32_t k) const {
+std::vector<std::uint32_t> ConsensusCopy::propose(std::uint32_t k) const {
     std::vector<std::uint32_t> out;
     const std::size_t n = history_.size();
     if (n < anchor_ || k == 0) return out;
@@ -51,7 +50,7 @@ std::vector<std::uint32_t> CopyDrafter::propose(std::uint32_t k) const {
     return out;
 }
 
-std::vector<std::uint32_t> CopyDrafter::continuation(std::span<const std::uint32_t> extra, std::uint32_t k,
+std::vector<std::uint32_t> ConsensusCopy::continuation(std::span<const std::uint32_t> extra, std::uint32_t k,
                                                      std::uint32_t min_match) const {
     std::vector<std::uint32_t> out;
     const std::size_t h = history_.size(), n = h + extra.size();
@@ -75,4 +74,4 @@ std::vector<std::uint32_t> CopyDrafter::continuation(std::span<const std::uint32
     return out;
 }
 
-} // namespace strix::minimax::dspark
+} // namespace strix::lookup

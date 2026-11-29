@@ -49,7 +49,6 @@
 #include "xport/tp_join_bf16_hip.hpp"
 #include "../../hip_q8_rows_sites.hpp"
 #include "strix/env_flags.hpp"
-#include "strix/session/checkpoint_io.hpp"
 #include "strix/session/state_image.hpp"
 #include "strix/hip_moe_a8_down.hpp"
 #include "strix/hip_moe_q4k_a8_known_rows.hpp"
@@ -2688,18 +2687,14 @@ void Forward::save_state(const std::filesystem::path& file) const {
         check(hipMemcpy(reg.bytes.data(), r.p, r.bytes, hipMemcpyDeviceToHost), "state image read");
         im.regions.push_back(std::move(reg));
     }
-    const auto bytes = si::encode(im);
-    strix::session::checkpoint_io::atomic_write(file, bytes);
+    si::save(file, im);
 }
 void Forward::load_state(const std::filesystem::path& file) {
     auto& m = *impl_;
     if (m.nx.on) throw std::logic_error("hy4 state image: the next-token block's caches are not in the image (nextn off)");
     if (m.vr.rows != 0U) throw std::logic_error("hy4 state image: load between a verify pass and its commit_rows");
     namespace si = strix::session::state_image;
-    std::vector<std::uint8_t> raw;
-    strix::session::checkpoint_io::read(file, raw, strix::session::checkpoint_io::DirectIo::buffered, false);
-    auto im = si::decode(std::as_bytes(std::span<const std::uint8_t>(raw)), state_layout());
-    raw = {};
+    const auto im = si::load(file, state_layout());
     if (im.tokens.size() != im.position || im.position > m.context)
         throw std::runtime_error("hy4 state image: position " + std::to_string(im.position) + " with " + std::to_string(im.tokens.size()) +
                                  " tokens (context " + std::to_string(m.context) + ")");

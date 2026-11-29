@@ -42,7 +42,6 @@
 #include "strix/qwen35/prefill_windows.hpp"
 #include "strix/profiles/qwen_dense_hip.hpp"
 #include "strix/qwen35/hip_spec_defaults.hpp"
-#include "strix/session/checkpoint_io.hpp"
 #include "strix/session/state_image.hpp"
 #include "strix/spec/engine_target.hpp"
 #include "strix/spec/declared_arms.hpp"
@@ -328,7 +327,6 @@ int main(int argc, char** argv) try {
     // session/checkpoint_io.hpp), one region "layers" = HipEngine::export_state of every layer; the layout key binds the
     // model file, geometry and the resolved prompt windows, the token history binds the prompt prefix.
     namespace si = strix::session::state_image;
-    namespace ckio = strix::session::checkpoint_io;
     std::size_t resumed = 0;  // prompt positions imported from --state-in (the windows below start there)
     const auto& state_cf = E->config();
     const std::string state_layout = "qwen35-hip-state v1 model_bytes=" + std::to_string(std::filesystem::file_size(model)) +
@@ -339,10 +337,7 @@ int main(int argc, char** argv) try {
             throw std::invalid_argument("--state-in / --state-out: one rank, --no-mtp, one pass, window path");
     }
     if (!state_in.empty()) {
-        std::vector<std::uint8_t> raw;
-        ckio::read(state_in, raw, ckio::DirectIo::buffered, false);
-        auto image = si::decode(std::as_bytes(std::span<const std::uint8_t>(raw)), state_layout);
-        raw = {};
+        const auto image = si::load(state_in, state_layout);
         if (image.tokens.size() != image.position || image.position == 0 || image.position >= uprompt.size() ||
             !std::equal(image.tokens.begin(), image.tokens.end(), uprompt.begin()))
             throw std::invalid_argument("--state-in: the image's tokens are not a strict prefix of the prompt");
@@ -521,7 +516,7 @@ int main(int argc, char** argv) try {
         image.tokens = uprompt;
         image.regions.push_back({"layers", std::vector<std::byte>(E->state_bytes(0, state_cf.layers))});
         E->export_state(0, state_cf.layers, image.regions[0].bytes.data());
-        ckio::atomic_write(state_out, si::encode(image));
+        si::save(state_out, image);
         std::printf("state out: %s, %zu positions, %zu bytes\n", state_out.c_str(), prompt.size(), image.regions[0].bytes.size());
     }
     std::vector<int> generated{int(first_top)};

@@ -12,6 +12,8 @@
 //   u64 fnv64 of every byte before it (the trailer).
 // A decode that does not match in every field throws std::runtime_error naming the first defect; there is no partial
 // image.
+#include "strix/session/checkpoint_io.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -153,6 +155,16 @@ inline Image decode(std::span<const std::byte> data, std::string_view expected_l
     }
     if (r.left() != 0) throw std::runtime_error("state image: trailing bytes after the last region");
     return image;
+}
+
+inline Image load(const std::filesystem::path& file, std::string_view expected_layout) {
+    std::vector<std::uint8_t> raw;
+    checkpoint_io::read(file, raw, checkpoint_io::DirectIo::buffered, false);
+    return decode(std::as_bytes(std::span(raw)), expected_layout);
+}
+
+inline void save(const std::filesystem::path& file, const Image& image) {
+    checkpoint_io::atomic_write(file, encode(image));
 }
 
 }  // namespace strix::session::state_image

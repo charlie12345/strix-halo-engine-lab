@@ -2,7 +2,10 @@
 // bit for bit; another layout, another version, a flipped byte, a truncated file and trailing bytes are refused.
 #include "strix/session/state_image.hpp"
 
+#include <algorithm>
 #include <array>
+#include <chrono>
+#include <filesystem>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -61,6 +64,19 @@ int main() {
         same = back.regions[i].name == im.regions[i].name && back.regions[i].bytes == im.regions[i].bytes;
     expect(same, "round trip regions bit for bit");
     expect(si::encode(back) == bytes, "re-encode is byte identical");
+
+    const auto suffix = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto file = std::filesystem::temp_directory_path() / ("strix-state-image-" + std::to_string(suffix));
+    struct Cleanup {
+        std::filesystem::path file;
+        ~Cleanup() { std::error_code ignored; std::filesystem::remove(file, ignored); }
+    } cleanup{file};
+    si::save(file, im);
+    std::vector<std::uint8_t> on_disk;
+    strix::session::checkpoint_io::read(file, on_disk, strix::session::checkpoint_io::DirectIo::buffered, false);
+    const auto disk_bytes = std::as_bytes(std::span(on_disk));
+    expect(std::ranges::equal(disk_bytes, bytes), "shared publication writes the canonical bytes");
+    expect(si::encode(si::load(file, im.layout)) == bytes, "shared loader preserves the complete image");
 
     expect(refused(bytes, "hy4 first=0 last=42 context=4096 rows=8", "layout"), "another layout refused");
     auto flipped = bytes;

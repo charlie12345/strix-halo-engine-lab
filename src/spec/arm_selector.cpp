@@ -56,6 +56,23 @@ void ArmSelector::set_row_rule(const RowRule& rule) {
     for (auto& a : arms_) if (a.drafter) a.drafter->set_row_rule(rule);
 }
 
+void ArmSelector::on_retire(std::size_t arm, Retired retired, Expired expired) {
+    if (arm == 0U || arm >= arms_.size()) throw std::out_of_range("ArmSelector: retirement of arm 0 or a missing arm");
+    arms_[arm].on_retired = std::move(retired);
+    arms_[arm].expired = std::move(expired);
+}
+
+void ArmSelector::retire(std::size_t arm) {
+    if (arm == 0U || arm >= arms_.size()) throw std::out_of_range("ArmSelector: retirement of arm 0 or a missing arm");
+    auto& a = arms_[arm];
+    if (a.retired) return;
+    a.retired = true;
+    ++retirements_;
+    if (probing_ == arm) probing_ = kNone;
+    if (active_ == arm) active_ = 0;
+    if (a.on_retired) a.on_retired();
+}
+
 void ArmSelector::commit(std::span<const std::uint32_t> tokens) {
     for (auto& a : arms_) if (a.drafter) a.drafter->commit(tokens);
 }
@@ -69,6 +86,7 @@ double ArmSelector::rate(std::size_t arm) const {
 
 void ArmSelector::start_probe(std::size_t arm) {
     auto& b = arms_[arm];
+    b.dry = 0;
     b.tok = b.ms = b.n = 0.0;  // the episode measures the arm afresh (its last rate may be another regime's)
     ++b.stats.probes;
     probing_ = arm;
@@ -78,7 +96,11 @@ void ArmSelector::start_probe(std::size_t arm) {
 
 std::size_t ArmSelector::begin_pass(std::uint64_t context, std::uint32_t rows) {
     if (arms_.empty()) throw std::logic_error("ArmSelector: no arms");
-    const auto room = [&](std::size_t j) { return !arms_[j].available || arms_[j].available(context, rows); };
+    for (std::size_t j = 1; j < arms_.size(); ++j)
+        if (!arms_[j].retired && arms_[j].expired && arms_[j].expired(context)) retire(j);
+    const auto room = [&](std::size_t j) {
+        return !arms_[j].retired && (!arms_[j].available || arms_[j].available(context, rows));
+    };
     if (probing_ != kNone) {
         if (room(probing_)) return probing_;
         probing_ = kNone;  // the episode ends without a decision (its arm ran out of room)
@@ -131,6 +153,20 @@ void ArmSelector::end_pass(std::size_t arm, std::span<const std::uint32_t> emitt
     ++x.stats.passes;
     x.stats.tokens += emitted.size();
     x.stats.ms += pass_ms;
+    x.dry = emitted.size() <= 1U ? x.dry + 1U : 0U;
+    // fast exit of a losing non-base arm: exit_after own passes in a row emitted <= 1 token
+    const bool exit = cfg_.exit_after != 0U && arm != 0U && x.dry >= cfg_.exit_after;
+    const auto leave = [&] {
+        x.dry = 0;
+        x.interval = std::min(x.interval * 2U, cfg_.probe_max);
+        ++exits_;
+        if (cfg_.retire_after != 0U && ++x.exits >= cfg_.retire_after) retire(arm);
+    };
+    if (exit && arm != probing_) {
+        leave();
+        active_ = 0;
+        return;
+    }
     if (arm != probing_) return;
     ++x.stats.probe_passes;
     const auto& a = arms_[active_];
@@ -139,6 +175,11 @@ void ArmSelector::end_pass(std::size_t arm, std::span<const std::uint32_t> emitt
     ep_net_ += net;
     if (net < 0.0) ledger_ -= net;
     ++ep_n_;
+    if (exit) {  // the probe ends as lost (its losses are in the ledger)
+        leave();
+        probing_ = kNone;
+        return;
+    }
     const double a_pass = a.n > 0.0 ? a.ms / a.n : 0.0;
     const bool lost = ep_net_ < -cfg_.probe_stop * a_pass;
     if (ep_n_ < cfg_.probe_passes && !lost) return;

@@ -217,8 +217,9 @@ void LaneSpeculator::build_arms(const std::vector<spec::ChainArm>& offered) {
         auto setup = lane_setup(backend_, config_, max_rows_, chain);
         spec::bind_chain_arm(setup, offer, chain);
         (void)spec::make_block_drafter(arm.drafter, setup);
-        (void)selector_->add(*arm.drafter, offer.name, offer.probe_min_tokens, offer.available, offer.wins_ties,
-                             offer.probe_max_tokens);
+        const auto index = selector_->add(*arm.drafter, offer.name, offer.probe_min_tokens, offer.available,
+                                          offer.wins_ties, offer.probe_max_tokens);
+        if (index != 0U && (offer.retired || offer.expired)) selector_->on_retire(index, offer.retired, offer.expired);
     }
     speculator_.emplace(*selector_, target_);
 }

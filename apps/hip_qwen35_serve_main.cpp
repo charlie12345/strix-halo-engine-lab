@@ -69,19 +69,32 @@ Options parse(int argc, char** argv) {
     }
     if (o.model.empty() || o.engine.max_positions == 0 || o.slots == 0 || o.slots > q::HipEngine::max_rows())
         throw std::invalid_argument("--model, positive --context, and --slots in 1..16 are required");
-    o.engine.prefill_rows = q::HipEngine::max_rows();
+    // Paged slot K/V: 16-row prompt pieces (one packed forward). Linear slot K/V: a lone prompt piece takes the engine's
+    // wide window (EXACT wide windows, HipEngineOptions::prefill_rows) on the slot's own K/V.
+    if (o.engine.packed_paged_kv) o.engine.prefill_rows = q::HipEngine::max_rows();
     return o;
 }
 
-sv::CohortConfig schedule(const Options& o) {
+sv::CohortConfig schedule(std::uint32_t prompt_rows, const Options& o) {
     sv::CohortConfig config;
-    config.prompt_slice = q::HipEngine::max_rows();
+    config.prompt_slice = prompt_rows;  // a lone prompt piece: the backend's widest prompt window
+    config.prompt_slice_decoding = q::HipEngine::max_rows();  // beside decoding lanes: one packed forward
     config.prompt_share = 0;
     config.forward_prompts = o.mixed;
     config.context_draft = o.draft;
     if (!o.draft) config.max_draft = 0;
     config.trace_steps = o.trace;
     return config;
+}
+
+using Backend = sv::PackedSlotCohort<q::HipEngine, Drafts>;
+
+// Linear slot K/V: a pass of ONE prompt alone takes the engine's wide window (shared prompt passes); a prompt beside
+// decoding lanes rides in the 16-row forward. Paged slot K/V: the incumbent geometry. Returns the widest prompt piece.
+std::uint32_t prompt_passes(Backend& backend, const q::HipEngine& engine) {
+    const std::uint32_t rows = engine.slot_prompt_rows();
+    if (rows > q::HipEngine::max_rows()) backend.set_prompt_passes({rows, 1, true});
+    return rows;
 }
 
 class DenseService final : public sv::SessionService {
@@ -91,7 +104,7 @@ public:
           backend_(*engine_, o.slots, q::HipEngine::max_rows(), o.engine.max_positions,
                    Drafts::Declared{q::HipEngine::mtp_max_rows(), strix::model_data::qwen3_8_27b::drafter::arms}),
           queue_(64),
-          session_(queue_, backend_, schedule(o), [vocab = engine_->vocab()](const sv::GenerationJob& job) {
+          session_(queue_, backend_, schedule(prompt_passes(backend_, *engine_), o), [vocab = engine_->vocab()](const sv::GenerationJob& job) {
               if (job.copy_rows || job.window_rows)
                   throw std::invalid_argument("per-request copy_rows and window_rows are unavailable");
               if (job.prompt.empty() || std::ranges::any_of(job.prompt, [vocab](auto id) { return id >= vocab; }))
@@ -137,7 +150,7 @@ private:
 
     std::shared_ptr<const sv::BpeTokenizer> tokenizer_;
     std::unique_ptr<q::HipEngine> engine_;
-    sv::PackedSlotCohort<q::HipEngine, Drafts> backend_;
+    Backend backend_;
     sv::GenerationQueue queue_;
     sv::CohortSession session_;
     sv::ApiService api_;

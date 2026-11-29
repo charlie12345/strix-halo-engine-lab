@@ -173,6 +173,10 @@ public:
     // Device rows of the last forward_slots in packed row order (hidden_pre / hidden_post with load_mtp; valid until the
     // next forward or MTP call).
     [[nodiscard]] HipRowsOut slot_rows() const;
+    // Rows of a lone prompt window on one slot (forward_slots with ONE eager group): up to max(max_rows(), prefill_rows)
+    // on linear slot K/V (the session's wide prefill kernels on the slot's state; only the last row is scored: its pick
+    // and read_slot_logits(rows - 1)), max_rows() on paged slot K/V.
+    [[nodiscard]] std::uint32_t slot_prompt_rows() const;
     // MTP on packed slots (load_mtp before configure_slots; a slot's MTP cache exists after its first reset_slot): the
     // shared MtpChain of one lane runs on the cache select_mtp_slot names. MTP round (strix/spec/mtp_chain.hpp
     // MtpRoundEngine): rows of several slots in ONE MTP pass, row r at slot / pos with input id host_id or *dev_id

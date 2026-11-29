@@ -587,7 +587,7 @@ struct HipEngine::Impl {
     std::vector<Slot> slots;
     session::SlotBook book;
     HipRowsOut slot_out;
-    unsigned score_rows = 0;
+    unsigned score_rows = 0, score_first = 0;  // scored packed rows [score_first, score_rows) of the last forward
     // MTP round on packed slots (mtp_slot_rows): the lone MTP cache pointers (restored before MtpData frees them), the
     // round's device ids, their pinned read and the staged hidden inputs of one pass.
     std::uint16_t *mtp_home_k = nullptr, *mtp_home_v = nullptr;
@@ -1379,8 +1379,82 @@ struct HipEngine::Impl {
         HK(hipMemsetAsync(slot.conv, 0, conv_bytes, stream));
     }
 
+    // Rows of a lone committed prompt window on one slot: wider than a packed forward on linear slot K/V (the session
+    // window kernels: wide prefill attention), 16 on paged slot K/V.
+    unsigned slot_prompt_rows() const { return opt.packed_paged_kv ? kMaxRows : std::max(kMaxRows, opt.prefill_rows); }
+
+    // A lone committed prompt window on one slot through the session window: the slot's GDN state, conv history and
+    // linear K/V take the session's place for the call (pointers only, the session's own kernels), then go back. Only
+    // the last row is scored (its logits and pick).
+    void prefill_slot(const SlotGroup& group, std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top) {
+        auto& slot = slots[group.slot];
+        const std::size_t kv_stride = std::size_t(opt.max_positions) * KW;
+        struct Saved {
+            float* matrix;
+            std::uint16_t *conv, *k, *v;
+        };
+        std::vector<Saved> saved(cfg.layers);
+        const unsigned lone_committed = committed, lone_pending = pending;
+        unsigned attn = 0;
+        for (unsigned l = 0; l < cfg.layers; ++l) {
+            auto& y = L[l];
+            saved[l] = {y.gdn_state, y.conv_state, y.k_cache, y.v_cache};
+            if (gdn_index[l] != ~0U) {
+                y.gdn_state = slot.matrix + std::size_t(gdn_index[l]) * sb / sizeof(float);
+                y.conv_state = slot.conv + std::size_t(gdn_index[l]) * cb / sizeof(std::uint16_t);
+            } else {
+                y.k_cache = slot.linear_kv + 2U * attn * kv_stride;
+                y.v_cache = y.k_cache + kv_stride;
+                ++attn;
+            }
+        }
+        const auto restore = [&] {
+            for (unsigned l = 0; l < cfg.layers; ++l) {
+                auto& y = L[l];
+                y.gdn_state = saved[l].matrix;
+                y.conv_state = saved[l].conv;
+                y.k_cache = saved[l].k;
+                y.v_cache = saved[l].v;
+            }
+            committed = lone_committed;
+            pending = lone_pending;
+            vt_valid = 0;  // the V^T copy and the kv8 shadow hold slot rows now: rebuilt from the cache when read
+            kv8_valid = 0;
+        };
+        committed = group.pos0;
+        pending = 0;
+        vt_valid = 0;
+        kv8_valid = 0;
+        try {
+            slot_out = run_range(0, cfg.layers, tokens.data(), group.rows, LogitRows::last, false);
+            HK(hipMemcpyAsync(top.data() + group.rows - 1U, slot_out.top, sizeof(std::uint32_t), hipMemcpyDeviceToHost, stream));
+            HK(hipStreamSynchronize(stream));
+            pick.check("Qwen slot prompt head");
+        } catch (...) {
+            (void)hipStreamSynchronize(stream);
+            restore();
+            throw;
+        }
+        restore();
+    }
+
     void forward_slots(std::span<const session::SlotRows> groups, std::span<const std::uint32_t> tokens,
                        unsigned eager, std::span<std::uint32_t> top) {
+        if (groups.size() == 1U && eager == 1U && tokens.size() > kMaxRows) {  // a lone wide prompt window
+            if (tokens.size() > slot_prompt_rows() || top.size() != tokens.size() || groups[0].slot >= slots.size()
+                || !slots[groups[0].slot].storage)
+                throw std::invalid_argument("invalid Qwen slot prompt window");
+            const auto& plan = book.plan(groups, slot_prompt_rows());
+            if (book.planned_rows() != tokens.size()) throw std::invalid_argument("packed Qwen groups do not cover the tokens");
+            core::validate_token_ids(tokens.data(), book.planned_rows(), cfg.vocab);
+            clear_staged();
+            score_rows = 0;
+            prefill_slot(plan[0], tokens, top);
+            book.finish_eager(1);
+            score_first = book.planned_rows() - 1U;
+            score_rows = book.planned_rows();
+            return;
+        }
         if (groups.empty() || groups.size() > slots.size() || eager > groups.size()
             || tokens.empty() || tokens.size() > kMaxRows || top.size() != tokens.size())
             throw std::invalid_argument("invalid packed Qwen forward");
@@ -1410,6 +1484,7 @@ struct HipEngine::Impl {
             throw;
         }
         book.finish_eager(eager);
+        score_first = 0;
         score_rows = rows;
     }
 
@@ -2044,13 +2119,14 @@ void HipEngine::forward_slots(std::span<const session::SlotRows> groups, std::sp
 }
 void HipEngine::commit_slots(std::span<const std::uint32_t> keep) { p_->commit_slots(keep); }
 void HipEngine::read_slot_logits(std::uint32_t row, std::span<float> logits) const {
-    if (row >= p_->score_rows || logits.size() != p_->V)
+    if (row < p_->score_first || row >= p_->score_rows || logits.size() != p_->V)
         throw std::invalid_argument("invalid packed Qwen score row");
     auto out = p_->slot_out;
-    out.logits += std::size_t(row) * p_->V;
+    out.logits += std::size_t(row - p_->score_first) * p_->V;
     read_logits(out, 1, logits.data());
 }
 HipRowsOut HipEngine::slot_rows() const { return p_->slot_out; }
+std::uint32_t HipEngine::slot_prompt_rows() const { return p_->slot_prompt_rows(); }
 void HipEngine::select_mtp_slot(std::uint32_t slot) { p_->select_mtp_slot(slot); }
 void HipEngine::mtp_slot_rows(const MtpSlotRow* rows, std::uint32_t n, bool post) { p_->mtp_slot_rows(rows, n, post); }
 std::uint32_t* HipEngine::mtp_round_feed() { return p_->mtp_round_feed(); }

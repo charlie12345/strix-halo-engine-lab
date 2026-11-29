@@ -5,7 +5,8 @@ if(TARGET strix_gemma4_dflash)
     add_library(strix_gemma4_eagle STATIC src/spec/eagle/host.cpp
     src/gemma4/eagle/assets.cpp
     src/gemma4/eagle/target_cycle.cpp src/gemma4/eagle/session.cpp
-        src/gemma4/eagle/mtp/host.cpp src/gemma4/eagle/mtp/session.cpp)
+        src/spec/mtp/assistant/host.cpp
+    src/gemma4/eagle/mtp/assets.cpp src/gemma4/eagle/mtp/session.cpp)
     target_link_libraries(strix_gemma4_eagle PUBLIC strix_gemma4_dflash strix_gemma4_model)
     if(MSVC)
         target_compile_definitions(strix_gemma4_eagle PRIVATE _CRT_SECURE_NO_WARNINGS)

@@ -157,4 +157,107 @@ inline void mirror_i8g16_bf16(const std::uint16_t* k, const std::uint16_t* v, st
                                                                                                ck, cv, sk, sv, failure);
 }
 
+// The 4-bit shadows of a BF16 master (Form::i4 = Int4G16, Form::fp4 = Fp4G16; contract strix/attn/cache_shadow.hpp): rows
+// [from, from + rows) of K and V, the same writer after prefill and decode. One thread per 16-feature group (8 code bytes,
+// one scale word); blockIdx.y: 0 = K, 1 = V; block 256, grid (ceil(rows * width / 16 / 256), 2). Fp4G16's head maximum is
+// the integer maximum of the BF16 magnitudes over the HeadDim / 16 consecutive lanes of one head (xor shuffles; order free),
+// so every lane takes part in the shuffle before an out-of-range lane leaves. Bits equal mirror_q4_bf16_ref<F>.
+// width % HeadDim == 0, HeadDim / 16 a power of two <= 32, master rows 32-byte aligned.
+template <cs::Form F, unsigned HeadDim, class Tags = cs::Untagged>
+__global__ void __launch_bounds__(256) mirror_q4_bf16_kernel(const std::uint16_t* k, const std::uint16_t* v,
+                                                             const std::uint64_t* tags, std::uint64_t from, unsigned rows,
+                                                             unsigned width, std::uint8_t* ck, std::uint8_t* cv,
+                                                             std::uint16_t* sk, std::uint16_t* sv, unsigned* failure) {
+    static_assert(cs::four_bit(F));
+    constexpr unsigned G = cs::group, lanes = HeadDim / G;
+    static_assert(HeadDim % G == 0U && lanes >= 1U && lanes <= 32U && (lanes & (lanes - 1U)) == 0U);
+    const auto group_index = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const unsigned groups = width / G;
+    const bool live = group_index < std::size_t(rows) * groups;
+    const bool value = blockIdx.y != 0;
+    const auto p = from + (live ? group_index / groups : 0U);
+    const auto at = std::size_t(p) * width + (group_index % groups) * G;
+    std::uint16_t x[G];
+    if (live) {
+        if constexpr (Tags::checked)
+            if (!value && group_index % groups == 0 && tags[p] != p)
+                atomicOr(failure, cs::flag_tag);
+        const std::uint16_t* src = (value ? v : k) + at;
+#pragma unroll
+        for (unsigned c = 0; c < 2U; ++c) {
+            const uint4 u = *reinterpret_cast<const uint4*>(src + 8U * c);
+            const unsigned w[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+            for (unsigned i = 0; i < 4U; ++i) {
+                x[8U * c + 2U * i] = std::uint16_t(w[i] & 0xffffU);
+                x[8U * c + 2U * i + 1U] = std::uint16_t(w[i] >> 16U);
+            }
+        }
+    } else {
+#pragma unroll
+        for (unsigned j = 0; j < G; ++j)
+            x[j] = 0U;
+    }
+    unsigned word[2] = {0U, 0U};
+    std::uint16_t scale = 0U;
+    if constexpr (F == cs::Form::fp4) {
+        namespace rc = strix::kv::row_codec;
+        constexpr auto K = strix::kv::Form::nvfp4_g16_row;
+        unsigned gmax = 0U;
+#pragma unroll
+        for (unsigned j = 0; j < G; ++j) {
+            const unsigned m = rc::magnitude(x[j]);
+            gmax = m > gmax ? m : gmax;
+        }
+        unsigned hmax = gmax;
+#pragma unroll
+        for (unsigned o = 1U; o < lanes; o <<= 1U) {
+            const unsigned other = unsigned(__shfl_xor(int(hmax), int(o), 32));
+            hmax = other > hmax ? other : hmax;
+        }
+        if (!live)
+            return;
+        if (!rc::finite(hmax)) {
+            if (group_index % lanes == 0U)
+                atomicOr(failure, cs::flag_nonfinite);
+        }
+        const int outer = rc::outer_exponent<K>(hmax);
+        const int e = rc::group_exponent<K>(gmax, outer) + outer;
+        scale = cs::pow2_bf16(e - 1);
+#pragma unroll
+        for (unsigned j = 0; j < G; ++j)
+            word[j / 8U] |= unsigned(rc::code<K>(x[j], e, gmax == 0U)) << (4U * (j % 8U));
+    } else {
+        if (!live)
+            return;
+        float f[G];
+        float amax = 0.0F;
+#pragma unroll
+        for (unsigned j = 0; j < G; ++j) {
+            f[j] = cs::bf16_value(x[j]);
+            note_nonfinite(f[j], failure);
+            amax = cs::Int8G16::max_step(amax, cs::Int8G16::magnitude(f[j]));
+        }
+        scale = cs::Int4G16::scale_bits(amax);
+        if (cs::half_special(scale))
+            atomicOr(failure, cs::flag_overflow);
+        const float d = cs::F16::decode(scale);
+#pragma unroll
+        for (unsigned j = 0; j < G; ++j)
+            word[j / 8U] |= (unsigned(cs::Int4G16::code(f[j], d)) & 15U) << (4U * (j % 8U));
+    }
+    *reinterpret_cast<uint2*>((value ? cv : ck) + at / 2U) = make_uint2(word[0], word[1]);
+    (value ? sv : sk)[std::size_t(p) * groups + group_index % groups] = scale;
+}
+template <cs::Form F, unsigned HeadDim>
+inline void mirror_q4_bf16(const std::uint16_t* k, const std::uint16_t* v, std::uint64_t from, unsigned rows, unsigned width,
+                           std::uint8_t* ck, std::uint8_t* cv, std::uint16_t* sk, std::uint16_t* sv, unsigned* failure,
+                           hipStream_t stream) {
+    if (rows == 0U)
+        return;
+    const auto groups = std::size_t(rows) * (width / cs::group);
+    mirror_q4_bf16_kernel<F, HeadDim><<<dim3(unsigned((groups + 255U) / 256U), 2U), 256U, 0, stream>>>(
+        k, v, nullptr, from, rows, width, ck, cv, sk, sv, failure);
+}
+
 }  // namespace strix::attn_core::cache_shadow

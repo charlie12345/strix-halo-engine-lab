@@ -373,7 +373,12 @@ inline bool finish(App app, const sp::Resolution& resolution, bool inspect) {
 //           gate v2 PASS.
 // The precision is never chosen by anything else (slots, context): the strix-kv receipt states it.
 namespace kvp = ::strix::session::kv_precision;
-inline constexpr kvp::Caps kKvCaps{"qwen35-hip", kvp::Precision::bf16, kvp::bit(kvp::Precision::int8), {}, {},
+// int4 / nvfp4: the 4-bit shadows (kv-shadow-i4g16-v1 / kv-nvfp4-g16-row-pow2-v1) through the same split-K walk; explicit
+// only until their gate v2 verdict names a tier.
+inline constexpr kvp::Caps kKvCaps{"qwen35-hip", kvp::Precision::bf16,
+                                   kvp::bit(kvp::Precision::int8) | kvp::bit(kvp::Precision::int4) |
+                                       kvp::bit(kvp::Precision::nvfp4),
+                                   {}, {},
                                    "the HIP 8-bit KV form is --kv int8 (kv-shadow-i8g16-v1, split-K decode)",
                                    "kv-shadow-i8g16-v1"};
 inline constexpr bool kSplitWalkDefault = true;                                    // non-exact tiers
@@ -401,7 +406,10 @@ bool take_kv_flag(std::string_view arg, const Next& next, KvFlags& flags) {
 }
 struct DecodeKvResolution {
     bool kv8 = false;    // read the Int8G16 shadow (HipEngineOptions::decode_kv = kv8)
-    bool split = false;  // split-K walk (kv8 implies it)
+    bool kv4 = false;    // read the Int4G16 shadow (decode_kv = kv4)
+    bool fp4 = false;    // read the Fp4G16 shadow (decode_kv = fp4)
+    bool split = false;  // split-K walk (every shadow read implies it)
+    [[nodiscard]] bool shadow() const noexcept { return kv8 || kv4 || fp4; }
     kvp::Resolution kv;  // receipt (kvp::emit_receipt)
 };
 inline DecodeKvResolution resolve_decode_kv(sp::Name tier, const KvFlags& flags) {
@@ -415,18 +423,23 @@ inline DecodeKvResolution resolve_decode_kv(sp::Name tier, const KvFlags& flags)
         r.kv.form = std::string(kKvCaps.form(kvp::Precision::int8));
     }
     r.kv8 = r.kv.precision == kvp::Precision::int8;
+    r.kv4 = r.kv.precision == kvp::Precision::int4;
+    r.fp4 = r.kv.precision == kvp::Precision::nvfp4;
     if (flags.walk == DecodeWalk::split && tier == sp::Name::standard)
         throw kvp::RequestError("qwen35-hip: --decode-attn split refused: exact requires the exact decode walk; strix-kv: " +
                                 r.kv.json());
-    if (exact_walk && r.kv8)
-        throw kvp::RequestError("qwen35-hip: --decode-attn exact contradicts --kv int8 (the int8 shadow is read only by the "
-                                "split-K walk); strix-kv: " + r.kv.json());
+    if (exact_walk && r.shadow())
+        throw kvp::RequestError("qwen35-hip: --decode-attn exact contradicts --kv " + std::string(kvp::word(r.kv.precision)) +
+                                " (the shadow is read only by the split-K walk); strix-kv: " + r.kv.json());
     const bool tier_split = kSplitWalkDefault && tier != sp::Name::standard;
-    r.split = r.kv8 || flags.walk == DecodeWalk::split || (flags.walk == DecodeWalk::tier && tier_split);
+    r.split = r.shadow() || flags.walk == DecodeWalk::split || (flags.walk == DecodeWalk::tier && tier_split);
     if (exact_walk && tier == sp::Name::turbo && !flags.kv.value && !flags.kv.native)
         r.kv.note = "turbo int8 KV off: --decode-attn exact reads the BF16 cache";
     else if (r.split && r.kv.note.empty())
-        r.kv.note = r.kv8 ? "split-K decode over the Int8G16 shadow" : "split-K decode, BF16 cache";
+        r.kv.note = r.kv8 ? "split-K decode over the Int8G16 shadow"
+                    : r.kv4 ? "split-K decode over the Int4G16 shadow"
+                    : r.fp4 ? "split-K decode over the Fp4G16 (NVFP4 values) shadow"
+                            : "split-K decode, BF16 cache";
     return r;
 }
 }  // namespace strix::qwen35::hip_profile

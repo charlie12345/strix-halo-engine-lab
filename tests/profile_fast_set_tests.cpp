@@ -210,6 +210,29 @@ void decode_kv_resolution() {
     require(contradiction, "decode kv: --decode-attn exact with --kv int8 is refused");
     const auto kv8 = hp::resolve_decode_kv(p::Name::fast, with({"--kv", "int8"}));
     require(kv8.kv8 && kv8.split && kv8.kv.form == "kv-shadow-i8g16-v1", "decode kv: --kv int8 = kv8 shadow form");
+    const auto kv4 = hp::resolve_decode_kv(p::Name::fast, with({"--kv", "int4"}));
+    require(kv4.kv4 && !kv4.kv8 && !kv4.fp4 && kv4.split && kv4.kv.form == "kv-shadow-i4g16-v1" &&
+                kv4.kv.source == hp::kvp::Source::explicit_option,
+            "decode kv: --kv int4 = Int4G16 shadow, explicit");
+    const auto fp4 = hp::resolve_decode_kv(p::Name::turbo, with({"--kv", "nvfp4"}));
+    require(fp4.fp4 && !fp4.kv4 && !fp4.kv8 && fp4.split && fp4.kv.form == "kv-nvfp4-g16-row-pow2-v1",
+            "decode kv: --kv nvfp4 = Fp4G16 shadow (NVFP4 row form values)");
+    for (const char* four : {"int4", "nvfp4"}) {
+        bool no = false;
+        try {
+            (void)hp::resolve_decode_kv(p::Name::standard, with({"--kv", four}));
+        } catch (const std::invalid_argument&) {
+            no = true;
+        }
+        require(no, "decode kv: exact refuses a 4-bit KV");
+        no = false;
+        try {
+            (void)hp::resolve_decode_kv(p::Name::fast, with({"--decode-attn", "exact", "--kv", four}));
+        } catch (const std::invalid_argument&) {
+            no = true;
+        }
+        require(no, "decode kv: --decode-attn exact with a 4-bit KV is refused");
+    }
     const auto split = hp::resolve_decode_kv(p::Name::turbo, with({"--decode-attn", "split", "--kv", "bf16"}));
     require(split.split && !split.kv8 && split.kv.precision == hp::kvp::Precision::bf16, "decode kv: split keeps BF16");
     bool refused = false;

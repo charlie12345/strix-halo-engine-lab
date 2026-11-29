@@ -1,7 +1,11 @@
 // KV shadow contract (strix/attn/cache_shadow.hpp): the shared writer reference reproduces, bit for bit and flag for
 // flag, the scalar form of the engine mirror writers it replaces (FP32 master -> F16 halves; FP32 master -> int8 codes
-// with one FP16 scale per 16 features; position-tag check), on edge values and on random rows.
+// with one FP16 scale per 16 features; position-tag check), on edge values and on random rows. The 4-bit forms of a BF16
+// master (Int4G16, Fp4G16) are checked against FP64: nearest code on their grid, the NVFP4 row codec's values bit for bit,
+// flags, and the element error of the read on outlier-bearing rows.
 #include "strix/attn/cache_shadow.hpp"
+#include "strix/session/kv_row_codec.hpp"
+#include "strix/weight/formats/scalar_float.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -11,6 +15,7 @@
 #include <cstring>
 #include <limits>
 #include <random>
+#include <span>
 #include <vector>
 
 namespace cs = strix::attn::cache_shadow;
@@ -211,6 +216,124 @@ void reader_tests(std::mt19937& rng) {
     }
 }
 
+// --- 4-bit shadows of a BF16 master vs FP64 ---
+std::uint16_t to_bf16(float x) { return static_cast<std::uint16_t>(__builtin_bit_cast(std::uint32_t, x) >> 16U); }
+double grid_gap(double r) {  // distance from r to the nearest signed E2M1 value
+    static constexpr double g[8] = {0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0};
+    double best = 1e300;
+    for (double v : g)
+        best = std::min(best, std::min(std::fabs(r - v), std::fabs(r + v)));
+    return best;
+}
+std::vector<std::uint16_t> bf16_rows(unsigned rows, unsigned width, std::mt19937& rng) {
+    std::normal_distribution<float> n(0.0F, 1.0F);
+    std::uniform_int_distribution<unsigned> pick(0U, width - 1U);
+    std::vector<std::uint16_t> x(std::size_t(rows) * width);
+    for (unsigned p = 0; p < rows; ++p) {
+        const float row_scale = std::ldexp(1.0F, int(p % 9U) - 4);
+        for (unsigned i = 0; i < width; ++i)
+            x[std::size_t(p) * width + i] = to_bf16(n(rng) * row_scale);
+        for (unsigned o = 0; o < 3U; ++o)  // outlier channels (the case per-token 4-bit forms lose)
+            x[std::size_t(p) * width + pick(rng)] = to_bf16(n(rng) * row_scale * 24.0F);
+        if (p % 7U == 5U)  // a zero group and a tiny group
+            for (unsigned i = 0; i < 32U; ++i)
+                x[std::size_t(p) * width + i] = i < 16U ? std::uint16_t(0U) : to_bf16(n(rng) * 1e-30F);
+    }
+    return x;
+}
+template <cs::Form F>
+void q4_case(unsigned rows, unsigned width, unsigned head_dim, std::mt19937& rng, double rel_limit, const char* what) {
+    namespace sf = strix::weight::scalar_float;
+    const auto k = bf16_rows(rows, width, rng), v = bf16_rows(rows, width, rng);
+    std::vector<std::uint8_t> ck(std::size_t(rows) * width / 2U), cv(ck.size());
+    std::vector<std::uint16_t> sk(std::size_t(rows) * width / cs::group), sv(sk.size());
+    const unsigned failure = cs::mirror_q4_bf16_ref<F>(k.data(), v.data(), nullptr, 0U, rows, width, head_dim, ck.data(),
+                                                       cv.data(), sk.data(), sv.data());
+    expect(failure == 0U, what, 0U);
+    double err2 = 0.0, ref2 = 0.0;
+    for (unsigned plane = 0; plane < 2U; ++plane) {
+        const auto& x = plane == 0U ? k : v;
+        const auto& c = plane == 0U ? ck : cv;
+        const auto& sc = plane == 0U ? sk : sv;
+        for (unsigned p = 0; p < rows; ++p) {
+            const std::uint8_t* rc = c.data() + std::size_t(p) * width / 2U;
+            const std::uint16_t* rs = sc.data() + std::size_t(p) * width / cs::group;
+            for (unsigned i = 0; i < width; ++i) {
+                const double xi = double(cs::bf16_value(x[std::size_t(p) * width + i]));
+                const float q = cs::q4_value<F>(rc, rs, i);
+                err2 += (xi - double(q)) * (xi - double(q));
+                ref2 += xi * xi;
+                if constexpr (F == cs::Form::fp4) {
+                    const double step = 2.0 * double(cs::bf16_value(rs[i / cs::group]));  // 2^e of the group
+                    // nearest E2M1 point of x / 2^e (ties either way), and the group covered: |x| <= 6 * 2^e
+                    expect(std::fabs(xi / step - double(q) / step) <= grid_gap(xi / step) + 1e-12, what, i);
+                    expect(std::fabs(xi) <= 6.0 * step, what, i);
+                } else {
+                    const double d = double(cs::F16::decode(rs[i / cs::group]));
+                    if (d == 0.0) {
+                        expect(q == 0.0F, what, i);
+                    } else {
+                        const double r = xi / d, code = double(q) / d;
+                        const double nearest = std::max(-7.0, std::min(7.0, std::nearbyint(r)));
+                        expect(std::fabs(code - nearest) <= 1e-9 || std::fabs(std::fabs(r - code) - 0.5) <= 1e-9, what, i);
+                    }
+                }
+            }
+            if constexpr (F == cs::Form::fp4) {  // the NVFP4 row codec (kv-nvfp4-g16-row-pow2-v1), head by head
+                namespace rcd = strix::kv::row_codec;
+                for (unsigned h = 0; h < width / head_dim; ++h) {
+                    std::vector<std::uint8_t> codes(head_dim / 2U), scales(head_dim / cs::group);
+                    float outer = 0.0F;
+                    const bool ok = rcd::detail::pack_head<strix::kv::Form::nvfp4_g16_row, true>(
+                        std::span<const std::uint16_t>(x.data() + std::size_t(p) * width + std::size_t(h) * head_dim, head_dim),
+                        codes.data(), scales.data(), &outer);
+                    expect(ok, what, p);
+                    for (unsigned i = 0; i < head_dim; ++i) {
+                        const unsigned nib = (codes[i / 2U] >> (4U * (i % 2U))) & 15U;
+                        const unsigned mine = (rc[(h * head_dim + i) / 2U] >> (4U * (i % 2U))) & 15U;
+                        expect(nib == mine, "fp4 codes == row codec", i);
+                        const double codec = double(sf::e2m1(std::uint8_t(nib))) * double(sf::e4m3(scales[i / cs::group])) *
+                                             double(outer);
+                        const float mine_v = cs::q4_value<F>(rc, rs, h * head_dim + i);
+                        expect(double(mine_v) == codec, "fp4 value == row codec value", i);
+                    }
+                }
+            }
+        }
+    }
+    const double rel = std::sqrt(err2 / ref2);
+    std::printf("%s: rel-L2 %.4f over %u x %u (outliers, scaled rows)\n", what, rel, rows, width);
+    expect(rel < rel_limit, what, 0U);
+}
+void q4_tests(std::mt19937& rng) {
+    namespace sf = strix::weight::scalar_float;
+    for (unsigned c = 0; c < 16U; ++c) {  // nibble table == E2M1 (signed zero included)
+        const float mine = cs::Fp4G16::decode(c, 0.5F), ref = sf::e2m1(std::uint8_t(c));
+        expect(__builtin_bit_cast(std::uint32_t, mine) == __builtin_bit_cast(std::uint32_t, ref), "e2m1 table", c);
+        expect(cs::Int4G16::widen(c) == (c < 8U ? int(c) : int(c) - 16), "int4 widen", c);
+    }
+    for (int e = -133; e <= 127; ++e)
+        expect(double(cs::bf16_value(cs::pow2_bf16(e))) == std::ldexp(1.0, e), "pow2_bf16 exact", std::uint64_t(e + 200));
+    q4_case<cs::Form::i4>(64U, 1024U, 256U, rng, 0.12, "int4 g16");
+    q4_case<cs::Form::fp4>(64U, 1024U, 256U, rng, 0.15, "nvfp4 g16 row");
+    q4_case<cs::Form::fp4>(16U, 512U, 128U, rng, 0.15, "nvfp4 g16 row (head 128)");
+    // flags: a NaN raises flag_nonfinite (both forms); an int4 scale beyond the half range raises flag_overflow
+    std::vector<std::uint16_t> k(512U, to_bf16(1.0F)), v(512U, to_bf16(1.0F));
+    std::vector<std::uint8_t> ck(256U), cv(256U);
+    std::vector<std::uint16_t> sk(32U), sv(32U);
+    k[17] = 0x7fc0U;
+    expect((cs::mirror_q4_bf16_ref<cs::Form::i4>(k.data(), v.data(), nullptr, 0U, 1U, 512U, 256U, ck.data(), cv.data(),
+                                                sk.data(), sv.data()) & cs::flag_nonfinite) != 0U, "int4 nan flag", 0U);
+    expect((cs::mirror_q4_bf16_ref<cs::Form::fp4>(k.data(), v.data(), nullptr, 0U, 1U, 512U, 256U, ck.data(), cv.data(),
+                                                 sk.data(), sv.data()) & cs::flag_nonfinite) != 0U, "fp4 nan flag", 0U);
+    k[17] = to_bf16(1e6F);
+    expect(cs::mirror_q4_bf16_ref<cs::Form::i4>(k.data(), v.data(), nullptr, 0U, 1U, 512U, 256U, ck.data(), cv.data(),
+                                               sk.data(), sv.data()) == cs::flag_overflow, "int4 overflow flag", 0U);
+    expect(cs::mirror_q4_bf16_ref<cs::Form::fp4>(k.data(), v.data(), nullptr, 0U, 1U, 512U, 256U, ck.data(), cv.data(),
+                                                sk.data(), sv.data()) == 0U, "fp4 1e6 finite", 0U);
+    expect(cs::shadow_bytes(cs::Form::i4, 4U, 1024U) == 4U * 2U * (512U + 128U), "4-bit shadow bytes", 0U);
+}
+
 }  // namespace
 
 int main() {
@@ -220,6 +343,7 @@ int main() {
     for (unsigned t = 0; t < 40U; ++t)
         run(20U, t % 2U ? 512U : 256U, t % 5U, 8U + t % 8U, false, t % 7U == 3U, rng, "random");
     reader_tests(rng);
+    q4_tests(rng);
     if (failures != 0) {
         std::fprintf(stderr, "cache_shadow_tests: %d failures\n", failures);
         return EXIT_FAILURE;

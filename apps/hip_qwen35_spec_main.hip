@@ -325,7 +325,8 @@ int main(int argc, char** argv) try {
                                     "[--sources copy,chain,hybrid|none] [--mtp F.gguf] [--chain-hidden post|pre] [--chain-feed device|host] [--chain-k N] [--mtp-ref] [--dump-ref F] [--dump-out F] "
                                     "[--max-block 1..16] [--check 0|1] [--max-pos N] [--label S]");
     q::HipEngineOptions opt;
-    opt.decode_kv = decode_kv.kv8 ? q::DecodeKv::kv8 : decode_kv.split ? q::DecodeKv::split : q::DecodeKv::exact;
+    opt.decode_kv = decode_kv.kv8 ? q::DecodeKv::kv8 : decode_kv.kv4 ? q::DecodeKv::kv4 : decode_kv.fp4 ? q::DecodeKv::fp4
+                    : decode_kv.split ? q::DecodeKv::split : q::DecodeKv::exact;
     opt.max_positions = std::max<std::uint32_t>(max_pos, std::uint32_t(prompt.size()) + n_gen + 128U + (cost_table ? 512U : 0U));
     if (pf_bench) opt.max_positions = std::max(opt.max_positions, pf_bench + 64U);
     opt.quiet = true;

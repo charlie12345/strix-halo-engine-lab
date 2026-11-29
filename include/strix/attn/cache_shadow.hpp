@@ -18,10 +18,19 @@
 //            quotient (only in a flagged group) codes 0. Finite groups lose only bounded magnitude: a group with
 //            amax < 2^-25 * 127 (about 3.8e-6) has scale 0 and codes 0, and a subnormal-half scale may saturate codes, so
 //            the error of such a group is at most amax per feature (no flag: the values are below the form's resolution).
+//   Int4G16  "kv-shadow-i4g16-v1": the Int8G16 steps with limit 7: scale s = half(amax / 7), code = clamp(rint(x / s),
+//            -7, 7) as a two's-complement nibble, two per byte (feature 2j in the low nibble of byte j); decode float(s) * code.
+//   Fp4G16   values of kv-nvfp4-g16-row-pow2-v1 (strix/kv_storage.hpp, codec strix/session/kv_row_codec.hpp) of a BF16
+//            master: per (position, kv head) row of head_dim features an outer power of two from the head maximum, per 16
+//            features a power-of-two group exponent, E2M1 codes (nibbles as Int4G16). The shadow keeps the codes and, per
+//            group, the combined exponent as BF16 bits of 2^(e_group + e_outer - 1); decode = e2m1_doubled(code) * that
+//            value (exact in FP32, the same value as the codec's E2M1 * E4M3 scale * outer). Only from a BF16 master.
 // Validity of a master row (policy of the writer): Untagged (rows are valid by construction) or Tagged (position tags:
 // row p is valid iff tags[p] == p; checked once per row, a mismatch raises flag_tag).
 // Failure word: OR of flag_nonfinite = 1, flag_tag = 2, flag_overflow = 4. The shadow's bits are written either way; a
 // pass whose failure word is nonzero must not publish the converted rows.
+#include "strix/session/kv_row_codec.hpp"
+
 #include <cstddef>
 #include <cstdint>
 
@@ -37,10 +46,16 @@ inline constexpr unsigned flag_nonfinite = 1U, flag_tag = 2U, flag_overflow = 4U
 inline constexpr unsigned group = 16U;  // Int8G16 features per scale
 
 // KV-format trait of a shadow reader (src/attn_core/shadow_kv_read.hpp): none = read the FP32 master, f16 = F16 form,
-// kv8 = Int8G16 form.
-enum class Form : std::uint32_t { none = 0, f16 = 1, kv8 = 2 };
-// Read descriptor of one shadow layer: K and V planes [admitted][width] (halves or codes), Int8G16 scales
-// [admitted][width / group] per plane, rows [0, mirrored) valid (newer rows are converted from the master by the
+// kv8 = Int8G16 form, i4 = Int4G16 form, fp4 = Fp4G16 form.
+enum class Form : std::uint32_t { none = 0, f16 = 1, kv8 = 2, i4 = 3, fp4 = 4 };
+// Identity of a shadow form (receipts, gate records).
+constexpr const char* name(Form f) {
+    return f == Form::f16 ? "kv-shadow-f16-v1" : f == Form::kv8 ? "kv-shadow-i8g16-v1" : f == Form::i4 ? "kv-shadow-i4g16-v1"
+           : f == Form::fp4 ? "kv-nvfp4-g16-row-pow2-v1" : "none";
+}
+constexpr bool four_bit(Form f) { return f == Form::i4 || f == Form::fp4; }
+// Read descriptor of one shadow layer: K and V planes [admitted][width] (halves or codes; 4-bit forms [admitted][width / 2]
+// bytes), 16-bit scales [admitted][width / group] per plane (Int8G16 / Int4G16 half scales, Fp4G16 BF16 exponents), rows [0, mirrored) valid (newer rows are converted from the master by the
 // reader with the same encode).
 struct ShadowRead {
     const void* k = nullptr;
@@ -54,8 +69,11 @@ struct ShadowRead {
 // Shadow bytes of `rows` positions of one layer (K and V planes, scales included).
 constexpr std::uint64_t shadow_bytes(Form f, std::uint64_t rows, std::uint32_t width) {
     const std::uint64_t elements = 2ULL * rows * width;
-    return f == Form::f16 ? 2ULL * elements : f == Form::kv8 ? elements + 2ULL * (elements / group) : 0ULL;
+    return f == Form::f16 ? 2ULL * elements : f == Form::kv8 ? elements + 2ULL * (elements / group)
+           : four_bit(f) ? elements / 2ULL + 2ULL * (elements / group) : 0ULL;
 }
+// Code bytes of one row of `width` features of a plane.
+constexpr std::uint64_t code_bytes(Form f, std::uint32_t width) { return four_bit(f) ? width / 2U : f == Form::f16 ? 2ULL * width : width; }
 
 // A half whose exponent field is all ones (infinity or NaN).
 STRIX_CS_HD inline bool half_special(std::uint16_t bits) { return (bits & 0x7c00U) == 0x7c00U; }
@@ -89,6 +107,39 @@ struct Int8G16 {
     }
     // code: the int8 code widened to int (callers write int(std::int8_t(byte))).
     STRIX_CS_HD static float decode(int code, float d) { return d * float(code); }
+};
+
+struct Int4G16 {
+    STRIX_CS_HD static std::uint16_t scale_bits(float amax) {
+        return __builtin_bit_cast(std::uint16_t, static_cast<_Float16>(amax / 7.0F));
+    }
+    STRIX_CS_HD static int code(float x, float d) {
+        if (d == 0.0F)
+            return 0;
+        float c = __builtin_rintf(x / d);
+        if (c != c)
+            return 0;
+        c = c > 7.0F ? 7.0F : (c < -7.0F ? -7.0F : c);
+        return int(c);
+    }
+    // nibble: the 4-bit two's-complement code in bits [0, 4).
+    STRIX_CS_HD static int widen(unsigned nibble) { return int((nibble & 15U) ^ 8U) - 8; }
+    STRIX_CS_HD static float decode(int code, float d) { return d * float(code); }
+};
+
+// Fp4G16 group exponent value: BF16 bits of 2^k (k in [-133, 127]; below -126 a BF16 subnormal), exact.
+STRIX_CS_HD inline std::uint16_t pow2_bf16(int k) {
+    return k >= -126 ? std::uint16_t(unsigned(k + 127) << 7U) : std::uint16_t(1U << unsigned(k + 133));
+}
+STRIX_CS_HD inline float bf16_value(std::uint16_t bits) { return __builtin_bit_cast(float, std::uint32_t(bits) << 16U); }
+struct Fp4G16 {
+    // 2 x E2M1 magnitude of the low three bits (0, 1, 2, 3, 4, 6, 8, 12) from one 32-bit nibble table.
+    static constexpr unsigned doubled_table = 0xC8643210U;
+    STRIX_CS_HD static float decode(unsigned nibble, float half_scale) {
+        const unsigned m = (doubled_table >> (4U * (nibble & 7U))) & 15U;
+        const float v = float(m) * half_scale;
+        return __builtin_bit_cast(float, __builtin_bit_cast(std::uint32_t, v) | ((nibble & 8U) << 28U));
+    }
 };
 
 struct Untagged {
@@ -155,6 +206,96 @@ inline unsigned mirror_i8g16_ref(const float* k, const float* v, const std::uint
         }
     }
     return failure;
+}
+
+// One Int4G16 group of `x` (16 values): 8 code bytes and the scale bits; returns its failure bits.
+STRIX_CS_HD inline unsigned encode_group4(const float* x, std::uint8_t* codes, std::uint16_t& scale) {
+    unsigned failure = 0U;
+    float amax = 0.0F;
+    for (unsigned j = 0; j < group; ++j) {
+        if (!finite(x[j]))
+            failure |= flag_nonfinite;
+        amax = Int8G16::max_step(amax, Int8G16::magnitude(x[j]));
+    }
+    scale = Int4G16::scale_bits(amax);
+    if (half_special(scale))
+        failure |= flag_overflow;
+    const float d = F16::decode(scale);
+    for (unsigned j = 0; j < group; j += 2U)
+        codes[j / 2U] = std::uint8_t((unsigned(Int4G16::code(x[j], d)) & 15U) | ((unsigned(Int4G16::code(x[j + 1U], d)) & 15U) << 4U));
+    return failure;
+}
+
+// One Fp4G16 head row of `dim` BF16 values (dim % 16 == 0): dim / 2 code bytes and dim / 16 exponent words, the steps of
+// strix/session/kv_row_codec.hpp for kv-nvfp4-g16-row-pow2-v1; returns flag_nonfinite for a non-finite value.
+STRIX_CS_HD inline unsigned encode_fp4_head(const std::uint16_t* x, unsigned dim, std::uint8_t* codes, std::uint16_t* exps) {
+    namespace rc = strix::kv::row_codec;
+    constexpr auto F = strix::kv::Form::nvfp4_g16_row;
+    unsigned maximum = 0U;
+    for (unsigned i = 0; i < dim; ++i) {
+        const unsigned m = rc::magnitude(x[i]);
+        maximum = m > maximum ? m : maximum;
+    }
+    const unsigned failure = rc::finite(maximum) ? 0U : flag_nonfinite;
+    const int outer = rc::outer_exponent<F>(maximum);
+    for (unsigned g = 0; g < dim / group; ++g) {
+        const std::uint16_t* gx = x + g * group;
+        unsigned gmax = 0U;
+        for (unsigned j = 0; j < group; ++j) {
+            const unsigned m = rc::magnitude(gx[j]);
+            gmax = m > gmax ? m : gmax;
+        }
+        const int e = rc::group_exponent<F>(gmax, outer) + outer;
+        exps[g] = pow2_bf16(e - 1);
+        for (unsigned j = 0; j < group; j += 2U)
+            codes[(g * group + j) / 2U] =
+                std::uint8_t(rc::code<F>(gx[j], e, gmax == 0U) | (rc::code<F>(gx[j + 1U], e, gmax == 0U) << 4U));
+    }
+    return failure;
+}
+
+// Host reference of the 4-bit writers over a BF16 master (rows [from, from + rows) of K and V, [slots][width] BF16 bits
+// each, width = kv_heads * head_dim): codes [slots][width / 2] bytes, scale words [slots][width / 16].
+template <Form F, class Tags = Untagged>
+inline unsigned mirror_q4_bf16_ref(const std::uint16_t* k, const std::uint16_t* v, const std::uint64_t* tags,
+                                   std::uint64_t from, unsigned rows, unsigned width, unsigned head_dim, std::uint8_t* ck,
+                                   std::uint8_t* cv, std::uint16_t* sk, std::uint16_t* sv) {
+    static_assert(four_bit(F));
+    unsigned failure = 0U;
+    const unsigned groups = width / group;
+    for (std::uint64_t p = from; p < from + rows; ++p) {
+        if constexpr (Tags::checked)
+            if (tags[p] != p)
+                failure |= flag_tag;
+        for (unsigned plane = 0; plane < 2U; ++plane) {
+            const std::uint16_t* src = (plane == 0U ? k : v) + static_cast<std::size_t>(p) * width;
+            std::uint8_t* codes = (plane == 0U ? ck : cv) + static_cast<std::size_t>(p) * (width / 2U);
+            std::uint16_t* scales = (plane == 0U ? sk : sv) + static_cast<std::size_t>(p) * groups;
+            if constexpr (F == Form::fp4) {
+                for (unsigned h = 0; h < width / head_dim; ++h)
+                    failure |= encode_fp4_head(src + h * head_dim, head_dim, codes + h * head_dim / 2U,
+                                               scales + h * head_dim / group);
+            } else {
+                for (unsigned g = 0; g < groups; ++g) {
+                    float x[group];
+                    for (unsigned j = 0; j < group; ++j)
+                        x[j] = bf16_value(src[g * group + j]);
+                    failure |= encode_group4(x, codes + g * group / 2U, scales[g]);
+                }
+            }
+        }
+    }
+    return failure;
+}
+// Decoded value of feature i of a 4-bit shadow row (codes and scale words of that row).
+template <Form F>
+STRIX_CS_HD inline float q4_value(const std::uint8_t* codes, const std::uint16_t* scales, unsigned i) {
+    static_assert(four_bit(F));
+    const unsigned nibble = (codes[i / 2U] >> (4U * (i % 2U))) & 15U;
+    if constexpr (F == Form::fp4)
+        return Fp4G16::decode(nibble, bf16_value(scales[i / group]));
+    else
+        return Int4G16::decode(Int4G16::widen(nibble), F16::decode(scales[i / group]));
 }
 
 }  // namespace strix::attn::cache_shadow

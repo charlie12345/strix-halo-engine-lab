@@ -32,9 +32,17 @@ namespace strix::qwen35 {
 //   kv8    the split-K walk over the cache's Int8G16 shadow (kv-shadow-i8g16-v1, strix/attn/cache_shadow.hpp; +36 KiB
 //          per position for the shadow, written after every cache write of prefill and decode by one shared writer):
 //          `--kv int8` through strix/session/kv_precision.hpp, a FAST / TURBO lever behind gate v2.
-enum class DecodeKv : std::uint8_t { exact = 0, split = 1, kv8 = 2 };
+//   kv4    the same walk over the Int4G16 shadow (kv-shadow-i4g16-v1, +20 KiB per position): `--kv int4`.
+//   fp4    the same walk over the Fp4G16 shadow (values of kv-nvfp4-g16-row-pow2-v1, +20 KiB per position): `--kv nvfp4`.
+// Every shadow read takes the same BF16 sink / recent tile policy (split_decode Args::bf16_head / bf16_tail).
+enum class DecodeKv : std::uint8_t { exact = 0, split = 1, kv8 = 2, kv4 = 3, fp4 = 4 };
 [[nodiscard]] constexpr const char* decode_kv_name(DecodeKv k) noexcept {
-    return k == DecodeKv::kv8 ? "kv8" : k == DecodeKv::split ? "split" : "exact";
+    return k == DecodeKv::kv8 ? "kv8" : k == DecodeKv::kv4 ? "kv4" : k == DecodeKv::fp4 ? "fp4"
+           : k == DecodeKv::split ? "split" : "exact";
+}
+// Whether the decode walk reads a shadow of the BF16 cache.
+[[nodiscard]] constexpr bool decode_kv_shadow(DecodeKv k) noexcept {
+    return k == DecodeKv::kv8 || k == DecodeKv::kv4 || k == DecodeKv::fp4;
 }
 
 struct HipEngineOptions {

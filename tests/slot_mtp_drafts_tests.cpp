@@ -158,12 +158,13 @@ struct SlotEngine : MtpPart {
     se::SlotBook book;
     std::vector<float> hid;
     std::uint32_t vocab() const { return kV; }
+    std::uint32_t slot_prompt_rows() const { return 32; }  // a lone prompt window may be wider than a packed forward
     void configure_slots(std::uint32_t n) { book.configure(n, 4096, 16); }
     void reset_slot(std::uint32_t s) { book.reset(s); }
     void release_slot(std::uint32_t s) { book.set_committed(s, 0); }
     void forward_slots(std::span<const se::SlotRows> groups, std::span<const std::uint32_t> tokens, std::uint32_t eager,
                        std::span<std::uint32_t> top) {
-        const auto& plan = book.plan(groups);
+        const auto& plan = book.plan(groups, groups.size() == 1U && eager == 1U ? slot_prompt_rows() : 0U);
         SB_CHECK(book.planned_rows() == tokens.size() && top.size() == tokens.size(), "forward covers the tokens");
         book.discard();
         hid.assign(tokens.size() * kH, 0.0F);
@@ -301,10 +302,43 @@ void packed_cohort_drafts_equal_lone() {
     std::printf("packed cohort MTP drafts: round and lane drafts == lone chains over mixed forwards\n");
 }
 
+void wide_lone_prompt_window() {
+    SlotEngine engine;
+    sv::PackedSlotCohort<SlotEngine, Drafts> cohort(engine, 2, 16, 4096, Drafts::Declared{16, kArms});
+    cohort.set_prompt_passes({engine.slot_prompt_rows(), 1, true});  // lone wide prompt passes, 16-row prompts ride
+    std::vector<std::uint32_t> p(20), q(17);
+    for (std::uint32_t i = 0; i < 20; ++i) p[i] = 300U + i * 7U;
+    for (std::uint32_t i = 0; i < 17; ++i) q[i] = 600U + i;
+    {
+        const sv::CohortPrompt two[2] = {{0, p, true}, {1, q, true}};
+        SB_CHECK(throws<std::invalid_argument>([&] { cohort.verify_with_prompts(two, {}, {}, {}); }),
+                 "two wide prompts do not share a packed forward");
+    }
+    cohort.prefill(0, p, true);  // one 20-row window
+    Lane lane;
+    lane.ids = p;
+    lane.pending = cohort.prefill_top(0);
+    SB_CHECK(lane.pending == trunk_pick(p.back(), 19U), "the window's last row is scored");
+    const sv::CohortGroup gs[1] = {{0, 1}};
+    const std::uint32_t tok[1] = {lane.pending};
+    std::uint32_t top[1] = {};
+    cohort.verify(gs, tok, top);
+    const std::uint32_t keep[1] = {1};
+    cohort.commit(keep);
+    lane.ids.push_back(lane.pending);
+    lane.pending = top[0];
+    std::vector<std::uint32_t> got;
+    std::vector<double> prob;
+    cohort.propose(0, 4, got, prob);
+    SB_CHECK(got == lone_drafts(0, lane, 4), "drafts after a wide prompt window == lone chain");
+    std::printf("wide lone prompt window: last row scored, drafts == lone chain\n");
+}
+
 }  // namespace
 
 int main() {
     slot_book_contract();
     packed_cohort_drafts_equal_lone();
+    wide_lone_prompt_window();
     return 0;
 }

@@ -110,6 +110,13 @@ public:
 // A process may hold both weight images when the engine binds a request policy.
 inline bool request_weight_routing_enabled() { return envcfg::flag("STRIX_SERVE_REQUEST_WEIGHTS", true); }
 
+// A lone verification window runs within one physical pass even when the
+// logical cohort spans several passes.
+[[nodiscard]] inline bool windows_in_split_round(std::uint32_t rows, std::uint32_t round_rows,
+                                                  bool enabled_by_default) {
+    return round_rows <= rows || envcfg::flag("STRIX_SERVE_SPLIT_SPEC", enabled_by_default);
+}
+
 template <class Decoder>
 
 class FixedKvCohort final : public CohortBackend {
@@ -151,6 +158,9 @@ public:
     void prefill_scoped(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first,
                         std::uint64_t prompt_tokens) override {
         discard_staged();  // before any backend work: a staged window's rollback state must not be overwritten
+        // A new sequence on the slot starts its generation record afresh: generations order the windows of ONE
+        // sequence, and a scheduler (a new decoder over the same backend) may number its sequences from 1 again.
+        if (first && lane < generations_.size()) generations_[lane] = {};
         if (prefill_policy_) prefill_policy_(*decoder_, prompt_tokens, first);
         withdraw();  // a prefill call replaces the decoder's score rows: no verify window stays readable
         if constexpr (kEmitsFirst) {
@@ -198,6 +208,7 @@ public:
                 for (const auto& member : members) {
                     if (!member.first) throw std::logic_error("fixed KV cohort: a group member must start its prompt");
                     if (prefill_policy_) prefill_policy_(*decoder_, member.tokens.size(), true);
+                    if (member.lane < generations_.size()) generations_[member.lane] = {};
                     group_slots_.push_back(member.lane);
                     group_prompts_.push_back(member.tokens);
                 }
@@ -210,6 +221,8 @@ public:
         if constexpr (kSlotGroups) {
             if (emits_first_) throw std::logic_error("fixed KV cohort: no grouped prompt pass on the emits-first route");
             before_work();
+            for (const auto& member : members)
+                if (member.first && member.lane < generations_.size()) generations_[member.lane] = {};
             decoder_->prefill_slots(members);
         } else {
             CohortBackend::prefill_group(members);

@@ -795,6 +795,8 @@ public:
         if (!state_) throw std::logic_error("resident slot has no active state");
         return *state_;
     }
+    // The active state or nullptr (a slot never reset holds none): for identity tests that must not throw.
+    [[nodiscard]] KvStore::RowAppendState<Plan>* active_state() noexcept { return state_ ? &*state_ : nullptr; }
 
 private:
     Plan plan_;

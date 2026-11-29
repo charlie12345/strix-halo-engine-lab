@@ -440,6 +440,9 @@ public:
             reset_slot(slots[m]);
             validate_inputs(slots_.at(slots[m])->state(), prompts[m], {});
         }
+        // The grouped passes store no DSpark taps: a slot-0 member's plane stays short for this sequence (the lone lane
+        // then drafts lookup-only); a group means several live lanes, where no lane speculates.
+        taps_skip_group(slots);
         last_logit_rows_ = 0U;
         pending_scores_ = {};  // every forward below rewrites hidden_ (a lone prefill drops it the same way)
         if (!group_heads_) group_heads_.emplace(std::size_t{decode_rows_} * kHiddenWidth);
@@ -1148,7 +1151,7 @@ private:
         const auto rows = static_cast<std::uint32_t>(ids.size());
         if (rows < 2U || rows > attn::lanes::kMaxPreparedBf16Lanes || rows > exec::kStepMaxRows) return std::nullopt;
         std::uint32_t slot = 0;
-        while (slot < slots_.size() && &slots_[slot]->state() != &state) ++slot;
+        while (slot < slots_.size() && slots_[slot]->active_state() != &state) ++slot;
         if (slot >= slots_.size()) return std::nullopt;
         // The shared linear verify descriptor: it also sets the header valid mask that exec::step_row_valid reads (a block
         // with rows but no mask made every row invalid: ids read 0, no K/V store, picks 0; q52).
@@ -1293,7 +1296,7 @@ private:
     }
 
     [[nodiscard]] MiniResidentForwardWorkspace workspace(const MiniResidentSessionState* state = nullptr) {
-        const bool taps = state && state == &slots_.front()->state();
+        const bool taps = state && state == slots_.front()->active_state();
         return {activations_.span(), history_backup_.span(), kv_backup_.span(),
                 taps ? draft_taps_.span() : std::span<std::uint16_t>{}};
     }
@@ -1583,7 +1586,7 @@ private:
         // The one-row decode step of the single session replays from a device step descriptor; its DSpark tap store
         // takes the row from the descriptor too (store_draft_tap), so a drafting run's plain step is the same graph.
         // The other slots bind slot-dependent addresses, so they stay eager.
-        const bool decode_step = kind == MiniAppendKind::decode && rows == 1U && &state == &slots_.front()->state();
+        const bool decode_step = kind == MiniAppendKind::decode && rows == 1U && &state == slots_.front()->active_state();
         // A calibrated decode uses its admitted head for both single and lanes picks.
         const bool lowbit = backend_.lowbit_applies(kind, rows);
         // The single-pick screened head is HIP's own binding or the CUDA lever (CUDA verify rows stay full).
@@ -1830,7 +1833,9 @@ private:
         facts.compact_prompt_weights = backend_.lowbit_applies(MiniAppendKind::prefill, kMiniGroupSoloRows + 1U);
         facts.integer_class = backend_.prefill_iu4_selected() || backend_.moe_w4a4_bound();
         facts.narrow_expert_image = weight_plan_.narrow_bytes() != 0U;
-        facts.draft_taps = !draft_taps_.span().empty();
+        // Grouped prefill marks slot zero's tap plane stale. Allow this route
+        // with captured DSpark taps when explicitly requested.
+        facts.draft_taps = !draft_taps_.span().empty() && envcfg::flag("STRIX_INKLING_GROUP_TAPS_REFUSE", true);
         return mini_group_refusal(facts);
     }
 
@@ -1920,7 +1925,8 @@ private:
     std::optional<mini_gpu::Buffer<float>> slot_tapes_;
 
     [[nodiscard]] std::uint64_t slot_tape_elements() const {
-        return slot_windows_ && verify_rows_ ? std::uint64_t{max_verify_rows()} * layout_.convolution_row_elements() : 0U;
+        return slot_windows_ && verify_rows_ && envcfg::flag("STRIX_INKLING_SERVE_SLOT_TAPES", true)
+            ? std::uint64_t{max_verify_rows()} * layout_.convolution_row_elements() : 0U;
     }
 
     // Under served windows and the verify rows lever, every slot past slot 0 binds its own tape (slot 0: set_verify_rows).

@@ -1329,6 +1329,12 @@ void test_generation_and_split_capacity() {
     group.generation = 2U;
     cohort.verify(std::span(&group, 1U), token, top);
     cohort.commit(one);
+
+    cohort.release(63U);
+    cohort.prefill(63U, token, true);
+    group.generation = 1U;  // a new scheduler starts its sequence numbering over
+    cohort.verify(std::span(&group, 1U), token, top);
+    cohort.commit(one);
 }
 
 int main() {

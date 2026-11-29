@@ -42,7 +42,9 @@ inline MiniServeCohort make_mini_device_cohort(
     const auto rows = std::min(requested, row_limit);
     // An explicit larger CUDA slot count uses more fixed slots and the same physical pass bodies.
     const auto slot_cap = !kServeHip && packed_decode && opt.slots > rows ? std::min(opt.slots, serve::kCohortServingSlots) : rows;
-    const bool split_round = slot_cap > rows;
+    // A split round keeps lone-lane speculation by the shared rule (serve::windows_in_split_round).
+    const bool split_spec_default = !kServeHip && opt.tier != profile::Name::standard;
+    const bool spec_blocked = !serve::windows_in_split_round(rows, slot_cap, split_spec_default);
     // The instance's extent for the weight rows: its configured context and its slot cap (0 = left to the memory
     // budget: lane-banded gains do not select).
     const weight::WeightLoadExtent extent{opt.context, opt.slots ? slot_cap : 0U};
@@ -113,13 +115,14 @@ inline MiniServeCohort make_mini_device_cohort(
     // budgeted.
     const auto block_arm = mini_block_arm(opt.tier);
     MiniDrafters drafters{{{}, spec::DrafterSource::context, {}}, {{}, spec::DrafterSource::context, {}}};
-    if (opt.speculation && !split_round)
+    if (opt.speculation && !spec_blocked)
         drafters = mini_resolve_drafters(
             {.speculating = true, .block_by_default = mini_block_by_default(opt.tier, kServeHip)}, opt.checkpoint,
             [](const std::filesystem::path& dir) { return MiniDFlashTarget::problem(dir); },
             [](const std::filesystem::path& file) { return MiniDSparkDeviceWeights::sidecar_problem(file.string()); });
     auto& drafter = drafters.dspark;
-    const bool draft_taps = opt.speculation && !split_round && (drafter.enabled() || drafters.block.enabled());
+    const bool draft_taps = opt.speculation && !spec_blocked && envcfg::flag("STRIX_INKLING_SERVE_DRAFT_TAPS", true) &&
+                            (drafter.enabled() || drafters.block.enabled());
     bool lanes_bound = false;
     std::string lanes_name = "lookup";  // the bound drafters (MiniServeLaneBinding::drafters_name)
     [[maybe_unused]] bool window_programs = false, window_programs_declined = false;
@@ -149,7 +152,8 @@ inline MiniServeCohort make_mini_device_cohort(
 #if defined(__HIPCC__)
             const unsigned tape_rows = 0U;  // HIP served windows: unchanged
 #else
-            const unsigned tape_rows = opt.speculation && !split_round ? kMiniMaxVerifyRows : 0U;
+            const unsigned tape_rows = opt.speculation && !spec_blocked && envcfg::flag("STRIX_INKLING_SERVE_TAPES", true)
+                ? kMiniMaxVerifyRows : 0U;
 #endif
             auto decoder = std::make_unique<MiniResidentDecoder>(opt.checkpoint, opt.context, chunk,
                 packed_decode, MiniResidentBackend::default_step_graphs,
@@ -174,7 +178,7 @@ inline MiniServeCohort make_mini_device_cohort(
                                             opt.attn_projected_bias, opt.screened_head, opt.verify_rows);
             // Admitted speculation: one-lane verify windows on any slot (per-slot tapes count in the slot's bytes). The
             // decoder declines windows on a calibrated low-bit target (mini_speculation_policy never requests both).
-            windows = decoder->set_slot_windows(!split_round && opt.speculation);
+            windows = decoder->set_slot_windows(!spec_blocked && opt.speculation);
             windows_declined = "decoder declined verify windows";
 #if !defined(__HIPCC__)
             // Verify window programs for the staged windows: the command line's rule (on by default,
@@ -195,7 +199,7 @@ inline MiniServeCohort make_mini_device_cohort(
             if (windows && draft_taps)
                 binding = std::make_unique<MiniServeLaneBinding>(*decoder, opt.context, drafter.path, drafters.block.path,
                                                                  block_arm.wins_ties);
-            if (split_round && opt.speculation) windows_declined = "split round uses one row per lane";
+            if (spec_blocked && opt.speculation) windows_declined = "split round uses one row per lane";
             slot_bytes = decoder->slot_bytes();
             const auto plane = decoder->screen_device_bytes();
             // Keep the CUDA screened plane only when it costs no slot, then enforce the calibrated load's slot promise.

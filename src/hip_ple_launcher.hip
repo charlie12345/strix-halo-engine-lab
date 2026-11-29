@@ -185,12 +185,8 @@ Warmer& warmer() {
 }  // namespace
 
 bool enabled() noexcept {
-    static const bool on = [] {
-        if (const char* v = std::getenv("STRIX_PLE_WINDOW_WARM")) return std::strcmp(v, "0") != 0;
-        const char* defaults = std::getenv("STRIX_QPF2K_DEFAULTS");
-        const char* baseline = std::getenv("STRIX_BASELINE");
-        return !(defaults && defaults[0] == '0') && !(baseline && std::strcmp(baseline, "1") == 0);
-    }();
+    static const bool on = qpf2k::ple_window_warm_switch(
+        std::getenv("STRIX_PLE_WINDOW_WARM"), std::getenv("STRIX_QPF2K_DEFAULTS"), std::getenv("STRIX_BASELINE"));
     return on;
 }
 void begin(std::uint32_t token) noexcept {

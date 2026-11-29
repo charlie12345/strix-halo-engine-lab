@@ -4952,14 +4952,8 @@ void launch_draft_attention_tail(DraftTailVariant variant, const float* q_gate, 
 // tail. Prefill tiles, multi-session cohort windows, int8 KV and other shapes keep their kernels, and so do windows
 // with an explicit STRIX_QSA_WINDOW_GROUPED=1 or STRIX_QSA_SCORE_SLOTS other than 4 (the explicit selection wins).
 // Off with STRIX_QSA_WINDOW_ATTN_V2=0|off|false, under the baseline and under STRIX_QPF2K_DEFAULTS=0.
-bool window_attn_v2_switch(const char* setting, const char* defaults, bool baseline) {
-    const auto off = [](const char* v) {
-        return v && (std::string_view(v) == "0" || std::string_view(v) == "off" || std::string_view(v) == "false");
-    };
-    return !baseline && !off(setting) && !(defaults && defaults[0] == '0');
-}
 bool qsa_window_attn_v2_enabled() {
-    static const bool on = window_attn_v2_switch(std::getenv("STRIX_QSA_WINDOW_ATTN_V2"), std::getenv("STRIX_QPF2K_DEFAULTS"), false);
+    static const bool on = qpf2k::window_attn_v2_switch(std::getenv("STRIX_QSA_WINDOW_ATTN_V2"), std::getenv("STRIX_QPF2K_DEFAULTS"), false);
     return on && !qpf2k::baseline;
 }
 // STRIX_QSA_WINDOW_GROUPED=1 (opt-in KV-head-grouped window score) and STRIX_QSA_SCORE_SLOTS=1|2|4|8 (default 4).
@@ -10330,7 +10324,7 @@ void enqueue_draft_one_block(const DraftAttention& a, bool v2, bool tail, hipStr
     check_hip(hipGetLastError(), "qpersist diagnostic draft one-block tail");
 }
 bool window_v2_switch(const char* setting, const char* defaults, bool baseline) {
-    return window_attn_v2_switch(setting, defaults, baseline);
+    return qpf2k::window_attn_v2_switch(setting, defaults, baseline);
 }
 bool window_v2_routed(const WindowV2Route& r) {
     return window_attn_v2_route(r.enabled, r.verify_window, r.rows, r.int8, r.fast, r.window_grouped, r.score_slots, r.heads,

@@ -419,7 +419,7 @@ inline const attn_row_share::DeviceTable* device_table(unsigned group, unsigned 
 template <unsigned Dim, class Cache = const std::uint16_t*>
 inline void attend(const Params& p, const float* q_scratch, const float* q_in, Cache k_cache,
                    Cache v_cache, float* ctx, hipStream_t stream) {
-    static const bool share = envcfg::flag("STRIX_DECODE_ATTN_ROW_SHARE", true);
+    static const bool share = attn_row_share::switch_enabled();
     namespace rs = attn_row_share;
     const unsigned group = p.kv_heads == 0U ? 0U : p.heads / p.kv_heads;
     const rs::DeviceTable* table = share ? device_table(group, p.kv_heads, Dim) : nullptr;

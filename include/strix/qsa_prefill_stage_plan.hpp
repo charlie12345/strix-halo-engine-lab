@@ -2,6 +2,8 @@
 #include "strix/ctx_exact_memory.hpp"
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
+#include <string_view>
 #include <stdexcept>
 
 namespace strix {
@@ -22,6 +24,12 @@ struct QsaPrefillStagePlan {
     }
     std::uint32_t count(std::uint32_t slice) const { return std::min(capacity, rows - first(slice)); }
 };
+inline constexpr unsigned qsa_score_rows_auto = 1U;
+inline unsigned qsa_score_rows_mode(const char* value) {
+    if (value && std::string_view(value) == "auto") return qsa_score_rows_auto;
+    const int n = value ? std::atoi(value) : 16;
+    return n == 32 || n == 64 ? static_cast<unsigned>(n) : 16U;
+}
 inline unsigned qsa_auto_score_rows(std::uint32_t call_max_blocks, bool allow64) {
     if (allow64 && call_max_blocks >= 65536U) return 64U;
     return call_max_blocks > 4096U ? 32U : 16U;

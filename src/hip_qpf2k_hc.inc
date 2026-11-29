@@ -34,10 +34,8 @@ bool qpf2k_hc_check() {
 // 8.29 -> 7.19 ms with the mirrored 20480-byte stream pitch (8.33 -> 6.12 ms with a non-aliasing pitch); the lane-chain
 // output forms keep the image (not measured there).
 unsigned qpf2k_hc_recompute_norm_mode() {
-    static const unsigned mode = [] {
-        const char* v = strix::envcfg::text("STRIX_QPF2K_HC_RECOMPUTE_NORM");
-        return !v || !v[0] ? 2U : v[0] != '0' ? 1U : 0U;
-    }();
+    static const unsigned mode =
+        qpf2k::hc_recompute_norm_mode(strix::envcfg::text("STRIX_QPF2K_HC_RECOMPUTE_NORM"));
     return mode;
 }
 // Stream rows whose pitch is a multiple of 4096 bytes alias when a block reads many rows at the same column (what the
@@ -47,7 +45,7 @@ unsigned qpf2k_hc_recompute_norm_mode() {
 bool qpf2k_hc_recompute_mirror(std::uint64_t stream_stride) { return stream_stride % 4096U == 0U; }
 bool qpf2k_hc_recompute_norm(bool out16) {
     const unsigned mode = qpf2k_hc_recompute_norm_mode();
-    return mode == 1U || (mode == 2U && out16);
+    return qpf2k::hc_recompute_norm_enabled(mode, out16);
 }
 
 void qpf2k_hc_recompute_witness() {

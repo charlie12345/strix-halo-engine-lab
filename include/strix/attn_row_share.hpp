@@ -9,10 +9,15 @@
 // window stops re-reading K/V once per pair.
 // Home: shared (host shared policy): no backend, no model names; HIP binds it in attn_core/dense_decode.hpp, CUDA in
 // cuda_core/attention_row_walk.hpp. Each backend's measured device tables sit side by side in dense_decode_tables.
+#include "strix/env_flags.hpp"
 #include <cstddef>
 #include <string_view>
 
 namespace strix::attn_row_share {
+
+inline bool switch_enabled() {
+    return strix::envcfg::flag("STRIX_DECODE_ATTN_ROW_SHARE", true);
+}
 
 // Pair counts a backend instantiates (ascending). 6 and 12 cover one / two rows of a GQA group of 6.
 inline constexpr unsigned candidates[] = {1U, 2U, 3U, 6U, 12U};

@@ -4342,6 +4342,35 @@ int main(int argc, char** arguments) {
                     automatic_owner.t16k_policy_source==automatic_prompt.t16k_policy_source,
                     "automatic T16384 threshold is one rule for both callers");
             }
+            // Pin the 32K record's route independently of the resolver constants.
+            // At the boundary, the explicit switch restores the 8192-row owner.
+            for (const std::size_t rows : {32767U, 32768U}) {
+                for (const bool disable : {false, true}) {
+                    Environment env;
+                    if (disable) env.emplace("STRIX_QPF2K_T16K", "0");
+                    Options prompt = http.options, owner = http.options;
+                    const auto single = resolve_prompt_route(prompt, env, capabilities, PromptRouteShape{rows});
+                    const auto server = resolve_prompt_route(owner, env, capabilities, PromptRouteShape{rows, true});
+                    const auto expected = rows == 32768U && !disable ? 16384U : 8192U;
+                    expect(single.primary_rows == expected && server.primary_rows == expected,
+                        "Qwen record tile and its off switch resolve identically for CLI and server");
+                }
+            }
+            // Early setup is resolved before the synthetic fixture's memory admission.
+            for (const bool disable : {false, true}) {
+                auto prompt = request;
+                auto owner = http;
+                prompt.environment.erase("STRIX_QPF2K_EARLY_SETUP");
+                owner.environment.erase("STRIX_QPF2K_EARLY_SETUP");
+                if (disable) {
+                    prompt.environment["STRIX_QPF2K_EARLY_SETUP"] = "0";
+                    owner.environment["STRIX_QPF2K_EARLY_SETUP"] = "0";
+                }
+                const auto single = initialize_prefill_config(prompt);
+                const auto server = initialize_prefill_config(owner);
+                expect(single.options.early_setup == !disable && server.options.early_setup == !disable,
+                    "Qwen record early setup and its off switch");
+            }
             {   // EXACT keeps the tiled organization and runs the dense-a8 reference prefill; FAST and TURBO run FP16 WMMA
                 // (TIER-02): one rule for the single-request route and the server.
                 // No --profile (nullopt) resolves the implicit FAST preset through the same reader as a named tier.

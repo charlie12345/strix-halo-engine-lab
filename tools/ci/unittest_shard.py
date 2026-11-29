@@ -33,7 +33,11 @@ def main(argv):
         print(f'bad shard {index} of {count}', file=sys.stderr)
         return 2
     sys.path.insert(0, os.getcwd())  # import like `python -m unittest` (package imports from the working directory)
-    tests = list(flatten(unittest.defaultTestLoader.loadTestsFromName(module)))
+    loader = unittest.TestLoader()
+    tests = list(flatten(loader.loadTestsFromName(module)))
+    if loader.errors:
+        print(*loader.errors, sep="\n", file=sys.stderr)
+        return 1
     picked = shard(tests, index, count)
     print(f'{module}: shard {index}/{count} runs {len(picked)} of {len(tests)} test(s)', flush=True)
     result = unittest.TextTestRunner(verbosity=2).run(unittest.TestSuite(picked))

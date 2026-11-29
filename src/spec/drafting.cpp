@@ -1,4 +1,5 @@
 #include "strix/spec/drafting.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/spec/draft_depth.hpp"
 
 #include <algorithm>
@@ -62,6 +63,10 @@ bool kv_condition(double l, std::uint64_t lo, std::uint64_t hi, double cond) {
 ContextProposer::ContextProposer(const ProposerConfig& config)
     : config_(config), index_(strix::lookup::make_ngram_index(config.index)) {
     if (config_.min_match == 0) throw std::invalid_argument("lookup min_match must be >= 1");
+    constexpr std::uint32_t max_edit_scan = 4096;
+    if (config_.edit_copy_scan > max_edit_scan) throw std::invalid_argument("lookup edit_copy_scan exceeds 4096");
+    config_.edit_copy_scan = envcfg::number<std::uint32_t>("STRIX_SPEC_EDIT_COPY_SCAN", config_.edit_copy_scan,
+                                                         0U, max_edit_scan);
 }
 
 void ContextProposer::commit(std::span<const std::uint32_t> tokens) {
@@ -85,6 +90,55 @@ Proposal ContextProposer::propose(std::span<const std::uint32_t> extra, std::uin
     Proposal p;
     propose(p, extra, max_len);
     return p;
+}
+
+// A record starts with two literal tokens and one varying field. Two older records with distinct field values must
+// agree on the continuation. At a differing position each must repeat its own field, which the proposal replaces
+// with the current field. All examples are disjoint, and the proposal stops at the first unexplained difference.
+void ContextProposer::propose_edit(Proposal& out, std::size_t max_len) const {
+    if (config_.edit_copy_scan == 0U || max_len < 2U) return;
+    const auto end = index_->tokens();
+    const auto first = end - std::min<std::uint64_t>(config_.edit_copy_scan, end - index_->oldest());
+    constexpr std::uint64_t header = 3;
+    constexpr std::uint64_t min_record = header + 2;
+    if (end - first < 2U * min_record + header) return;
+    const auto current = end - header;
+    const auto head0 = index_->at(current);
+    const auto head1 = index_->at(current + 1U);
+    const auto field = index_->at(current + 2U);
+
+    std::uint64_t recent = current;
+    std::uint32_t recent_field = field;
+    for (auto pos = current - min_record + 1U; pos > first;) {
+        --pos;
+        if (index_->at(pos) != head0 || index_->at(pos + 1U) != head1) continue;
+        const auto older_field = index_->at(pos + 2U);
+        if (recent == current) {
+            recent = pos;
+            recent_field = older_field;
+            continue;
+        }
+        if (recent - pos < min_record || older_field == recent_field) continue;
+        const auto room = std::min({std::uint64_t{max_len}, current - recent - header, recent - pos - header});
+        std::array<std::uint32_t, max_proposal> continuation{};
+        std::size_t n = 0;
+        bool substituted = false;
+        for (; n < room; ++n) {
+            const auto a = index_->at(pos + header + n);
+            const auto b = index_->at(recent + header + n);
+            if (a == b) continuation[n] = a;
+            else if (a == older_field && b == recent_field) {
+                continuation[n] = field;
+                substituted = true;
+            } else break;
+        }
+        if (n >= 2U && substituted) {
+            out.tokens.assign(continuation.begin(), continuation.begin() + static_cast<std::ptrdiff_t>(n));
+            out.match_length = 2;
+            out.distance = current - recent;
+            return;
+        }
+    }
 }
 
 void ContextProposer::propose(Proposal& p, std::span<const std::uint32_t> extra, std::uint32_t max_len) {
@@ -114,7 +168,10 @@ void ContextProposer::propose(Proposal& p, std::span<const std::uint32_t> extra,
         }
     }
     const auto m = index_->longest(extra, config_.min_match, strix::lookup::max_draft);
-    if (m.length == 0) return;
+    if (m.length == 0) {
+        if (extra.empty()) propose_edit(p, max_len);
+        return;
+    }
     const auto n = index_->continuation(m.source_end, extra, out);
     if (n == 0) return;
     p.tokens.assign(buffer.begin(), buffer.begin() + std::ptrdiff_t(n));

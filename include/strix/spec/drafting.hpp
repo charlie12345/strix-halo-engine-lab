@@ -45,6 +45,7 @@ inline constexpr std::uint32_t lookup_buckets = 6;  // fresh: match 2-3, 4-7, 8-
 struct ProposerConfig {
     strix::lookup::IndexConfig index{1U << 17, 64};  // 128K tokens: prompt + output of every suite task
     std::uint32_t min_match = 2;                     // shortest fresh match proposed
+    std::uint32_t edit_copy_scan = 0;                // committed history to search on an ordinary lookup miss
 };
 
 class ContextProposer {
@@ -60,6 +61,8 @@ public:
     [[nodiscard]] std::size_t bytes() const { return index_->bytes(); }
 
 private:
+    void propose_edit(Proposal& out, std::size_t max_len) const;
+
     ProposerConfig config_;
     std::unique_ptr<strix::lookup::Index> index_;
     bool cursor_valid_ = false;

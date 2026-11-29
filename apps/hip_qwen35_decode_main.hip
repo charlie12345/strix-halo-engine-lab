@@ -607,6 +607,16 @@ int main(int argc, char** argv) try {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
     });
+    // A failed exchange (peer rank lost) throws out of the decode below: the sampler must be stopped and joined while
+    // unwinding, or ~thread on a joinable thread calls std::terminate before main's catch prints the published reason.
+    struct SamplerJoin {
+        std::atomic<bool>& run;
+        std::thread& thread;
+        ~SamplerJoin() {
+            run = false;
+            if (thread.joinable()) thread.join();
+        }
+    } sampler_join{run, sampler};
     std::uint64_t steps = 0, accepted = 0;
     std::string spec_lines;  // k histogram + strix-spec-stats (per-depth offered / accepted, verify walls per rows)
     const auto t0 = std::chrono::steady_clock::now();

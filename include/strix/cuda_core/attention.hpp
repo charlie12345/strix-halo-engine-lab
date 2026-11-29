@@ -468,8 +468,10 @@ struct KvShadowNvfp4 {
     std::uint8_t* k = nullptr;    // K plane, kv_shadow_nvfp4_plane_bytes bytes
     std::uint8_t* v = nullptr;    // V plane
     unsigned* failure = nullptr;  // device word, zero-initialised by the owner: bit 0 = a non-finite BF16 master row was encoded
+                                  // (Int4G16 also bit 2 = a group scale overflowed half)
+    bool int4 = false;            // Int4G16 trait (--kv int4, kv-shadow-i4g16-v1 values, kn::int4_layout): same writer and read body
 };
-[[nodiscard]] std::size_t kv_shadow_nvfp4_plane_bytes(const AttentionDims& d);  // 0: geometry not supported
+[[nodiscard]] std::size_t kv_shadow_nvfp4_plane_bytes(const AttentionDims& d, bool int4 = false);  // 0: geometry not supported
 // Encodes cache positions pos_begin .. pos_begin + count - 1 (all kv heads) into the shadow (the shared row codec body).
 cudaError_t kv_shadow_nvfp4(const AttentionDims& d, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache, const KvShadowNvfp4& sh,
                             std::uint32_t pos_begin, std::uint32_t count, cudaStream_t stream);

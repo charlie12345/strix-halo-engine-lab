@@ -92,11 +92,11 @@ inline constexpr unsigned group = 16U;  // Int8G16 features per scale
 // kv8 = Int8G16 form, i4 = Int4G16 form, fp4 = Fp4G16 form.
 enum class Form : std::uint32_t { none = 0, f16 = 1, kv8 = 2, i4 = 3, fp4 = 4 };
 // Identity of a shadow form (receipts, gate records).
-constexpr const char* name(Form f) {
+STRIX_CS_HD constexpr const char* name(Form f) {
     return f == Form::f16 ? "kv-shadow-f16-v1" : f == Form::kv8 ? "kv-shadow-i8g16-v1" : f == Form::i4 ? "kv-shadow-i4g16-v1"
            : f == Form::fp4 ? "kv-nvfp4-g16-row-pow2-v1" : "none";
 }
-constexpr bool four_bit(Form f) { return f == Form::i4 || f == Form::fp4; }
+STRIX_CS_HD constexpr bool four_bit(Form f) { return f == Form::i4 || f == Form::fp4; }
 // Read descriptor of one shadow layer: K and V planes [admitted][width] (halves or codes; 4-bit forms [admitted][width / 2]
 // bytes), 16-bit scales [admitted][width / group] per plane (Int8G16 / Int4G16 half scales, Fp4G16 BF16 exponents), rows [0, mirrored) valid (newer rows are converted from the master by the
 // reader with the same encode).
@@ -269,18 +269,20 @@ STRIX_CS_HD inline unsigned encode_group4(const float* x, std::uint8_t* codes, s
     return failure;
 }
 
+// The shared row-codec form whose values Fp4G16 stores (a namespace constant: MSVC flags a local one used only as a
+// template argument as unused).
+inline constexpr auto fp4_row_form = strix::kv::Form::nvfp4_g16_row;
 // One Fp4G16 head row of `dim` BF16 values (dim % 16 == 0): dim / 2 code bytes and dim / 16 exponent words, the steps of
 // strix/session/kv_row_codec.hpp for kv-nvfp4-g16-row-pow2-v1; returns flag_nonfinite for a non-finite value.
 STRIX_CS_HD inline unsigned encode_fp4_head(const std::uint16_t* x, unsigned dim, std::uint8_t* codes, std::uint16_t* exps) {
     namespace rc = strix::kv::row_codec;
-    constexpr auto F = strix::kv::Form::nvfp4_g16_row;
     unsigned maximum = 0U;
     for (unsigned i = 0; i < dim; ++i) {
         const unsigned m = rc::magnitude(x[i]);
         maximum = m > maximum ? m : maximum;
     }
     const unsigned failure = rc::finite(maximum) ? 0U : flag_nonfinite;
-    const int outer = rc::outer_exponent<F>(maximum);
+    const int outer = rc::outer_exponent<fp4_row_form>(maximum);
     for (unsigned g = 0; g < dim / group; ++g) {
         const std::uint16_t* gx = x + g * group;
         unsigned gmax = 0U;
@@ -288,11 +290,11 @@ STRIX_CS_HD inline unsigned encode_fp4_head(const std::uint16_t* x, unsigned dim
             const unsigned m = rc::magnitude(gx[j]);
             gmax = m > gmax ? m : gmax;
         }
-        const int e = rc::group_exponent<F>(gmax, outer) + outer;
+        const int e = rc::group_exponent<fp4_row_form>(gmax, outer) + outer;
         exps[g] = pow2_bf16(e - 1);
         for (unsigned j = 0; j < group; j += 2U)
             codes[(g * group + j) / 2U] =
-                std::uint8_t(rc::code<F>(gx[j], e, gmax == 0U) | (rc::code<F>(gx[j + 1U], e, gmax == 0U) << 4U));
+                std::uint8_t(rc::code<fp4_row_form>(gx[j], e, gmax == 0U) | (rc::code<fp4_row_form>(gx[j + 1U], e, gmax == 0U) << 4U));
     }
     return failure;
 }

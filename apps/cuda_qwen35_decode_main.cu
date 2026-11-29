@@ -330,6 +330,7 @@ int main(int argc, char** argv) {
         qp::apply(opt, *resolved);
         qp::observe_kv(kv, *resolved);
         opt.decode_nvfp4 = qp::kv_nvfp4(kv);  // --kv nvfp4: NVFP4 K/V shadow read by decode attention (FAST class kq4)
+        opt.decode_int4 = qp::kv_int4(kv);    // --kv int4: Int4G16 trait of that shadow (TURBO class ki4)
         // the prompt route: ONE host-side plan (qp::plan_prompt), executed after the engine's admission (qp::execute_route)
         qp::PromptRequest preq;
         preq.prompt_tokens = prompt.empty() ? static_cast<std::uint64_t>(prompt_len) + ctx_fill : prompt.size();
@@ -356,7 +357,7 @@ int main(int argc, char** argv) {
         opt.use_graphs = graphs;
         opt.multi_gemv = multi;
         opt.pdl = pdl;
-        if (step_program && (opt.dense_arithmetic != strix::cuda_core::DenseArith::mma3 || opt.decode_attn8 || opt.decode_nvfp4 || opt.dense_activation || opt.qual_null_order ||
+        if (step_program && (opt.dense_arithmetic != strix::cuda_core::DenseArith::mma3 || opt.decode_attn8 || opt.decode_nvfp4 || opt.decode_int4 || opt.dense_activation || opt.qual_null_order ||
                              opt.turbo_weights != q::TurboWeights::off))
             throw std::invalid_argument("--step-program requires MMA3, BF16 KV, and Q8_0 or BF16 weights");
         if (print_cfg) {

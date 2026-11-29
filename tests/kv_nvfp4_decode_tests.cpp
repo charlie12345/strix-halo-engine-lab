@@ -177,6 +177,39 @@ void tile_merge() {
     }
 }
 
+// Int4G16 trait: layout bytes, step bytes and values == strix/attn/cache_shadow.hpp (encode_group4 + Int4G16 decode).
+void int4_trait() {
+    namespace cs = strix::attn::cache_shadow;
+    const auto lay = kn::int4_layout(kHeads, kDim, 8192);
+    check(lay.row.codes == 128 && lay.row.scales == 32 && lay.row.outer == 0 && lay.scale_offset == 4ULL * 8192 * 128 &&
+              lay.bytes == 4ULL * 8192 * 160 && kn::shadow_row_bytes(kDim, true) == 320,
+          "int4 layout: 128 code bytes + 16 half scales per head row (160 B), K+V 320 B per key per kv head");
+    check(kn::int4_layout(kHeads, 120, 8192).bytes == 0 && kn::int4_layout(0, kDim, 8192).bytes == 0, "int4 layout refuses dim % 16 != 0");
+    for (const auto last : {8191ULL, 32767ULL, 131071ULL}) {
+        const std::uint64_t bf = (last + 1U) * kn::bf16_row_bytes(kDim) * kHeads * kLayers;
+        const double ratio = double(kn::read_bytes(last, kHeads, kDim, kLayers, true)) / double(bf);
+        std::printf("kv bytes/step last=%llu int4 ratio=%.4f\n", (unsigned long long)last, ratio);
+        check(ratio > 0.3125 && ratio < 0.37, "int4 step reads 0.31 .. 0.37 of the BF16 bytes");
+    }
+    std::mt19937 g(11);
+    std::normal_distribution<float> normal(0.0F, 1.0F);
+    unsigned bad = 0;
+    for (unsigned t = 0; t < 2000; ++t) {
+        float x[kn::group];
+        for (auto& v : x) v = bf16_value(bf16_bits(normal(g) * (t % 7U == 0U ? 40.0F : 1.0F)));
+        std::uint8_t codes[kn::group / 2];
+        std::uint16_t scale = 0;
+        bad += cs::encode_group4(x, codes, scale) != 0U;
+        const float d = cs::f16_decode(scale);
+        for (unsigned j = 0; j < kn::group; ++j) {
+            const unsigned nib = (codes[j / 2U] >> (4U * (j & 1U))) & 15U;
+            const int c = cs::Int4G16::code(x[j], d);
+            bad += kn::int4_value(nib, d) != d * float(c);
+            bad += std::fabs(double(x[j]) - double(d) * c) > 0.5 * double(d) * (1.0 + 1e-6) && std::fabs(x[j]) <= 7.0 * d;
+        }
+    }
+    check(bad == 0, "int4 values: widen(nibble) * half scale == encode_group4 codes, within half a step of the BF16 value");
+}
 }  // namespace
 
 int main() {
@@ -185,6 +218,7 @@ int main() {
     bytes();
     codec_values();
     tile_merge();
+    int4_trait();
     if (failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", failures);
         return 1;

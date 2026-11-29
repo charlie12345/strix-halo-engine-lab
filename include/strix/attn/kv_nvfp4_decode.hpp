@@ -14,6 +14,12 @@
 //   the keys of a row are split in absolute tiles of `tile` positions; tile t covers [t * tile, min((t + 1) * tile, last + 1))
 //   where last is the row's position. A tile that holds a key below `bf16_head` or one of the row's last `bf16_tail` keys
 //   reads the BF16 cache, every other tile reads the shadow (the HIP Args::bf16_head / bf16_tail policy, same defaults).
+//
+// Int4G16 trait (--kv int4, TURBO class; values of strix/attn/cache_shadow.hpp Form::i4, kv-shadow-i4g16-v1): the same read
+// policy and reader body with another code decode. Per (kv head, position) row: head_dim / 2 code bytes (signed nibbles,
+// even feature low) at row * head_dim / 2, then one half scale per 16 features at scale_offset + row * head_dim / 8 bytes
+// (int4_layout). Value = widen(nibble) * half(scale), encoded by cache_shadow::encode_group4 from the BF16 row.
+#include "strix/attn/cache_shadow.hpp"
 #include "strix/kv_storage.hpp"
 #include "strix/weight/formats/scalar_float.hpp"
 
@@ -53,8 +59,29 @@ STRIX_KVN_HD float group_multiplier(std::uint8_t multiplier_code, float outer) {
 // One feature: nibble of the packed code byte pair (feature f sits in bits 4 * (f & 1) of byte f / 2).
 STRIX_KVN_HD float value(unsigned nibble, float multiplier) { return sf::e2m1(static_cast<std::uint8_t>(nibble & 15U)) * multiplier; }
 
+// Int4G16 plane of `kv_heads` x `max_positions` rows: codes [head][position][head_dim / 2], then half scales
+// [head][position][head_dim / 16]. The fields row.codes / row.scales / scale_offset / bytes are set (form, outer unused).
+inline ::strix::kv::PlaneLayout int4_layout(unsigned kv_heads, unsigned head_dim, std::uint32_t max_positions) {
+    ::strix::kv::PlaneLayout l{};
+    if (kv_heads == 0U || head_dim == 0U || head_dim % group != 0U || max_positions == 0U) return l;
+    const std::uint64_t rows = std::uint64_t(kv_heads) * max_positions;
+    l.shape = {kv_heads, head_dim};
+    l.rows = max_positions;
+    l.row = {head_dim / 2U, head_dim / group * 2U, 0U};
+    l.scale_offset = rows * l.row.codes;
+    l.bytes = rows * l.row.payload();
+    return l;
+}
+// One Int4G16 feature: signed nibble times the group's half scale (decoded once per group by the caller).
+STRIX_KVN_HD float int4_value(unsigned nibble, float scale) {
+    namespace cs = ::strix::attn::cache_shadow;
+    return cs::Int4G16::decode(cs::Int4G16::widen(nibble), scale);
+}
+
+// Byte accounting (host only: kv_storage sizes are host constexpr).
 // Bytes one decode row reads from K and V of one kv head's `keys` shadow keys / BF16 keys (scales included).
-STRIX_KVN_HD std::uint64_t shadow_row_bytes(unsigned head_dim) {
+inline std::uint64_t shadow_row_bytes(unsigned head_dim, bool int4 = false) {
+    if (int4) return 2ULL * (head_dim / 2U + head_dim / group * 2U);
     const auto row = ::strix::kv::head_row_bytes(form, head_dim);
     return 2U * row.payload();
 }
@@ -62,9 +89,9 @@ STRIX_KVN_HD std::uint64_t bf16_row_bytes(unsigned head_dim) { return 2ULL * hea
 
 // Bytes one decode step reads from `layers` attention layers at last key `last`: shadow tiles at the shadow row size, the
 // others at BF16.
-STRIX_KVN_HD std::uint64_t read_bytes(std::uint64_t last, unsigned kv_heads, unsigned head_dim, unsigned layers) {
+inline std::uint64_t read_bytes(std::uint64_t last, unsigned kv_heads, unsigned head_dim, unsigned layers, bool int4 = false) {
     const std::uint64_t keys = last + 1U, shadow = shadow_keys(last);
-    return (shadow * shadow_row_bytes(head_dim) + (keys - shadow) * bf16_row_bytes(head_dim)) * kv_heads * layers;
+    return (shadow * shadow_row_bytes(head_dim, int4) + (keys - shadow) * bf16_row_bytes(head_dim)) * kv_heads * layers;
 }
 
 }  // namespace strix::attn::kv_nvfp4

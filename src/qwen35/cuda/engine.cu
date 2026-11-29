@@ -516,11 +516,13 @@ struct CudaEngine::Impl {
         ao = alloc<float>(static_cast<std::size_t>(RM) * c.heads * c.head_dim);
         hid = alloc<float>(static_cast<std::size_t>(RM) * c.intermediate);
         logits = alloc<float>(static_cast<std::size_t>(RM) * c.vocab);
-        if (opt.decode_attn8 && opt.decode_nvfp4) throw std::invalid_argument("decode_attn8 and decode_nvfp4 are two KV read forms: pick one");
+        if (int(opt.decode_attn8) + int(opt.decode_nvfp4) + int(opt.decode_int4) > 1)
+            throw std::invalid_argument("decode_attn8, decode_nvfp4 and decode_int4 are three KV read forms: pick one");
+        const bool q4 = opt.decode_nvfp4 || opt.decode_int4;
         scratch = alloc<float>(std::max({cc::attention_scratch_floats(ad, RM), cc::attention_decode8_scratch_floats(ad, RM),
-                                         opt.decode_nvfp4 ? cc::attention_decode_nvfp4_scratch_floats(ad, RM) : std::size_t{0}}));
-        if (opt.decode_nvfp4 && cc::kv_shadow_nvfp4_plane_bytes(ad) == 0)
-            throw std::invalid_argument("decode_nvfp4: the NVFP4 K/V shadow does not support this attention geometry");
+                                         q4 ? cc::attention_decode_nvfp4_scratch_floats(ad, RM) : std::size_t{0}}));
+        if (q4 && cc::kv_shadow_nvfp4_plane_bytes(ad, opt.decode_int4) == 0)
+            throw std::invalid_argument("decode_nvfp4 / decode_int4: the 4-bit K/V shadow does not support this attention geometry");
         d_ids = alloc<std::uint32_t>(RM);
         d_pos = alloc<std::uint32_t>(1);
         d_tree = alloc<std::uint32_t>(si::kTreeWords, true);
@@ -1002,7 +1004,7 @@ struct CudaEngine::Impl {
     }
 
     void configure_slots(std::uint32_t n, bool mtp) {
-        if (opt.dense_activation || opt.decode_attn8 || opt.decode_nvfp4 || opt.qual_null_order)
+        if (opt.dense_activation || opt.decode_attn8 || opt.decode_nvfp4 || opt.decode_int4 || opt.qual_null_order)
             throw std::invalid_argument("configure_slots: narrow activations, FP8 decode and the qualification null require a single session");
         if (n == 0) throw std::runtime_error("configure_slots: n must be >= 1");
         if (ss.n != 0) throw std::runtime_error("configure_slots: already configured");
@@ -1280,17 +1282,18 @@ struct CudaEngine::Impl {
     // BF16 cache for decode. Main-session trunk only: slot batches (rm.slot) and the MTP block keep BF16 attention_decode.
     std::uint32_t d8_end = 0;
     [[nodiscard]] bool decode8_on() const { return opt.decode_attn8; }
-    // decode_nvfp4 (--kv nvfp4): the same bookkeeping over the NVFP4 K/V shadow (d8_end counts the mirrored prefix of either shadow).
-    [[nodiscard]] bool q4_on() const { return opt.decode_nvfp4; }
+    // decode_nvfp4 (--kv nvfp4) / decode_int4 (--kv int4): the same bookkeeping over the 4-bit K/V shadow (NVFP4 or the Int4G16
+    // trait of the same writer / reader; d8_end counts the mirrored prefix of either shadow).
+    [[nodiscard]] bool q4_on() const { return opt.decode_nvfp4 || opt.decode_int4; }
     [[nodiscard]] bool shadow_on() const { return decode8_on() || q4_on(); }
     std::vector<cc::KvShadowNvfp4> q4;
     void q4_init() {
         if (!q4.empty()) return;
-        const std::size_t bytes = cc::kv_shadow_nvfp4_plane_bytes(ad);
+        const std::size_t bytes = cc::kv_shadow_nvfp4_plane_bytes(ad, opt.decode_int4);
         auto* failure = alloc<unsigned>(1, true);
         for (std::uint32_t l = 0; l < c.layers; ++l) {
             cc::KvShadowNvfp4 sh;
-            if (L[l].attn) sh = {alloc<std::uint8_t>(bytes, true), alloc<std::uint8_t>(bytes, true), failure};
+            if (L[l].attn) sh = {alloc<std::uint8_t>(bytes, true), alloc<std::uint8_t>(bytes, true), failure, opt.decode_int4};
             q4.push_back(sh);
         }
     }
@@ -2320,7 +2323,9 @@ void print_effective_config(const EngineOptions& o, const char* arith, std::FILE
                      narrow::attention_output.data(), narrow::recurrent_output.data(), narrow::ffn_down.data());
     }
     std::fprintf(f, "  decode-kv: %s\n",
-                 o.decode_nvfp4 ? "nvfp4 (FAST class kq4: split-K decode / verify over the NVFP4 K/V shadow of the BF16 cache, values of "
+                 o.decode_int4  ? "int4 (TURBO class ki4: split-K decode / verify over the Int4G16 K/V shadow of the BF16 cache, values of "
+                                  "kv-shadow-i4g16-v1, first/last 256 keys from BF16, identity -ki4; slot batches and the MTP block keep BF16 attention)"
+                 : o.decode_nvfp4 ? "nvfp4 (FAST class kq4: split-K decode / verify over the NVFP4 K/V shadow of the BF16 cache, values of "
                                   "kv-nvfp4-g16-row-pow2-v1, first/last 256 keys from BF16, identity -kq4; slot batches and the MTP block keep BF16 attention)"
                                 : "bf16 cache (no 4-bit shadow)");
     std::fprintf(f, "  decode-attn8: %s\n",

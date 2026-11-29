@@ -3,6 +3,7 @@
 // read == a double-precision reference over the same values (shadow values for the shadow tiles, BF16 for the sink / recent
 // tiles of strix/attn/kv_nvfp4_decode.hpp), (3) verify rows == serial one-row calls bitwise, (4) the attention_decode_kv trait
 // == the direct entry. Dense Qwen 27B geometry (24 heads, 4 kv heads, 256 dims). Exit 77 when no device.
+// Both traits of the shadow: NVFP4 (row codec bytes) and Int4G16 (KvShadowNvfp4::int4; cache_shadow::encode_group4 bytes).
 #include "strix/attn/kv_nvfp4_decode.hpp"
 #include "strix/cuda_core/attention.hpp"
 #include "strix/session/kv_row_codec.hpp"
@@ -36,11 +37,9 @@ template <class T> T* dev(const std::vector<T>& h) {
     return p;
 }
 float bf16_value(std::uint16_t b) { return sf::u2f(std::uint32_t{b} << 16U); }
-}  // namespace
 
-int main() {
-    int n = 0;
-    if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) return 77;
+int run(bool int4) {
+    std::puts(int4 ? "[int4]" : "[nvfp4]");
     cc::AttentionDims d;
     d.heads = 24, d.kv_heads = 4, d.head_dim = 256, d.scale = 1.0f / 16.0f, d.max_positions = 1280;
     const unsigned D = d.head_dim, P = d.max_positions, G = d.heads / d.kv_heads, last = 1099, rows_total = last + 1;
@@ -53,8 +52,8 @@ int main() {
                 kc[(std::size_t{h} * P + p) * D + i] = sf::bf16_encode(normal(g) * (1.0f + float(i % 16 == 0)));
                 vc[(std::size_t{h} * P + p) * D + i] = sf::bf16_encode(normal(g));
             }
-    const std::size_t plane = cc::kv_shadow_nvfp4_plane_bytes(d);
-    check(plane == std::size_t{d.kv_heads} * P * 148U, "plane bytes = kv_heads * max_positions * 148");
+    const std::size_t plane = cc::kv_shadow_nvfp4_plane_bytes(d, int4);
+    check(plane == std::size_t{d.kv_heads} * P * (int4 ? 160U : 148U), "plane bytes = kv_heads * max_positions * (148 nvfp4 | 160 int4)");
     std::uint8_t *kb = nullptr, *vb = nullptr;
     unsigned* failure = nullptr;
     CK(cudaMalloc(&kb, plane));
@@ -63,7 +62,7 @@ int main() {
     CK(cudaMemset(kb, 0, plane));
     CK(cudaMemset(vb, 0, plane));
     CK(cudaMemset(failure, 0, 4));
-    const cc::KvShadowNvfp4 sh{kb, vb, failure};
+    const cc::KvShadowNvfp4 sh{kb, vb, failure, int4};
     auto* dk = reinterpret_cast<__nv_bfloat16*>(dev(kc));
     auto* dv = reinterpret_cast<__nv_bfloat16*>(dev(vc));
     // (1) writer: positions [0, 1000) by count, [1000, 1100) by the decode-row entry (device positions)
@@ -80,7 +79,7 @@ int main() {
     unsigned fail_word = 1;
     CK(cudaMemcpy(&fail_word, failure, 4, cudaMemcpyDeviceToHost));
     check(fail_word == 0, "no failure word for finite rows");
-    const auto lay = *strix::kv::plane_layout(kn::form, {d.kv_heads, D}, P);
+    const auto lay = int4 ? kn::int4_layout(d.kv_heads, D, P) : *strix::kv::plane_layout(kn::form, {d.kv_heads, D}, P);
     std::size_t bad = 0;
     std::vector<float> dk_val(kc.size(), 0.0f), dv_val(kc.size(), 0.0f);  // decoded shadow values [kvh][P][D]
     for (int plane_id = 0; plane_id < 2; ++plane_id) {
@@ -90,6 +89,23 @@ int main() {
         for (unsigned h = 0; h < d.kv_heads; ++h)
             for (unsigned p = 0; p < rows_total; ++p) {
                 const std::size_t row = std::size_t{h} * P + p;
+                if (int4) {  // Int4G16: the shared encode_group4 per 16 features of the BF16 row
+                    namespace cs = strix::attn::cache_shadow;
+                    for (unsigned gi = 0; gi < D / kn::group; ++gi) {
+                        float x[kn::group];
+                        for (unsigned j = 0; j < kn::group; ++j) x[j] = bf16_value(src[row * D + gi * kn::group + j]);
+                        std::uint8_t codes[kn::group / 2];
+                        std::uint16_t scale = 0;
+                        bad += cs::encode_group4(x, codes, scale) != 0U;
+                        std::uint16_t got_scale = 0;
+                        std::memcpy(&got_scale, out.data() + lay.scale_offset + row * lay.row.scales + gi * 2U, 2);
+                        bad += std::memcmp(codes, out.data() + row * lay.row.codes + gi * (kn::group / 2U), sizeof(codes)) != 0;
+                        bad += got_scale != scale;
+                        for (unsigned j = 0; j < kn::group; ++j)
+                            values[row * D + gi * kn::group + j] = kn::int4_value((codes[j / 2U] >> (4U * (j & 1U))) & 15U, cs::f16_decode(scale));
+                    }
+                    continue;
+                }
                 std::vector<std::uint8_t> codes(D / 2), scales(D / kn::group);
                 float outer = 0.0f;
                 rc::detail::pack_head<strix::kv::Form::nvfp4_g16_row, true>(std::span<const std::uint16_t>(&src[row * D], D), codes.data(), scales.data(), &outer);
@@ -101,7 +117,8 @@ int main() {
                     values[row * D + i] = kn::value((codes[i / 2U] >> (4U * (i & 1U))) & 15U, kn::group_multiplier(scales[i / kn::group], outer));
             }
     }
-    check(bad == 0, "device writer bytes == host row codec bytes (codes, multipliers, outer; K and V)");
+    check(bad == 0, int4 ? "device writer bytes == host encode_group4 bytes (codes, half scales; K and V)"
+                         : "device writer bytes == host row codec bytes (codes, multipliers, outer; K and V)");
     // (2) decode read vs the double reference; rows at last positions 1099, 700, 300 (mixed BF16 / shadow tiles)
     const std::vector<std::uint32_t> row_pos{1099, 700, 300};
     const unsigned R = 3;
@@ -175,6 +192,15 @@ int main() {
     // refusals
     const cc::RowMap slot{dpr, dpr, 0, nullptr};
     check(cc::attention_decode_nvfp4(d, dq, qv, dgate, qv, dk, dv, sh, nullptr, R, dout, dscr, nullptr, slot) == cudaErrorNotSupported, "slot rows refused");
+    return 0;
+}
+}  // namespace
+
+int main() {
+    int n = 0;
+    if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) return 77;
+    for (const bool int4 : {false, true})
+        if (const int rc = run(int4); rc != 0) return rc;
     if (failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", failures);
         return 1;

@@ -414,6 +414,7 @@ SerialGenerationOptions parse_serial_generation_cli(int argc, char** argv, const
     options.prefill_chunk = family.default_prefill_chunk;
     if (family.supports_speculation) options.speculation = family.default_speculation;
     std::optional<float> temperature;
+    std::string_view scl_text;
     for (int i = 2; i < argc; ++i) {
         const std::string_view argument(argv[i]);
         const auto value = [&]() {
@@ -425,6 +426,7 @@ SerialGenerationOptions parse_serial_generation_cli(int argc, char** argv, const
             options.generate_requested = true;
         }
         else if (argument == "--logits") options.logits = value();
+        else if (argument == "--scl") scl_text = value();
         else if (family.supports_speculation && argument == "--speculation") {
             options.speculation_requested = true;
             const std::string_view mode(value());
@@ -477,6 +479,7 @@ SerialGenerationOptions parse_serial_generation_cli(int argc, char** argv, const
         token_sampling_enabled(options.sampling) && !family.sampled_speculation)
         throw std::invalid_argument("--speculation " + std::string(speculation_name(options.speculation)) +
                                     " requires greedy decoding");
+    options.scl = quality::scl::resolve(scl_text, family.scl_defaults);
     return options;
 }
 
@@ -484,6 +487,9 @@ void run_serial_generation(const std::string& checkpoint, SerialGenerationOption
                            const SerialGenerationFamily& family, std::ostream& out,
                            const std::function<void()>& on_loaded) {
     std::optional<LogitsOutput> output;  // opened first: every input below is checked against the opened file
+    // SCL is an optional quality lever (docs/optimizations/scl.md): off prints nothing and changes nothing.
+    if (options.scl.on && !family.scl_bound)
+        std::cerr << "strix-scl/v1 requested on effective off (this engine binds no SCL epilogue)\n";
     if (options.logits) output.emplace(options.logits);
     const auto protect_asset = [&](const fs::path& asset, const char* error) {
         if (output) output->refuse(asset, error);

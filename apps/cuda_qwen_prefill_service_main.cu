@@ -28,7 +28,8 @@
 #include "strix/handoff_policy.hpp"
 
 #include "qwen_handoff.hpp"
-#include "qwen_http.hpp"
+#include "strix/serve/http_client.hpp"
+#include "strix/serve/http_wire.hpp"
 #include "qwen_prefill_request.hpp"
 
 #include <algorithm>
@@ -51,7 +52,8 @@
 namespace qp = strix::cuda::qwen_prefill;
 namespace qh = strix::qwen_handoff;
 namespace qo = strix::cuda::qwen_options;
-namespace http = strix::qwen_http;
+namespace http = strix::serve;
+namespace qreq = strix::qwen_http;
 using strix::serve::Json;
 using Clock = std::chrono::steady_clock;
 
@@ -100,7 +102,7 @@ Json trace_json(const strix::qwen_prefill_trace::Trace& trace) {
     return t;
 }
 
-struct Job : http::PrefillRequest {
+struct Job : qreq::PrefillRequest {
     Clock::time_point queued_at;
     std::promise<std::pair<int, std::string>> reply;
 };
@@ -193,7 +195,7 @@ private:
             if (job.local_rows) {
                 std::string url = job.node_completions;
                 if (url.empty()) {
-                    const auto u = http::parse_url(job.handoff);
+                    const auto u = http::parse_http_url(job.handoff);
                     url = "http://" + u.host + ":" + u.port + "/v1/completions";
                 }
                 std::string body = "{\"prompt\":[";
@@ -202,12 +204,12 @@ private:
                 const auto key = job.api_key.empty() ? handoff_key_ : job.api_key;
                 node_prefix = std::async(std::launch::async, [url, body = std::move(body), key, &node_prefix_s] {
                     const auto t0 = Clock::now();
-                    const auto u = http::parse_url(url);
-                    http::Client client("http://" + u.host + ":" + u.port, 600);
-                    http::Headers h{{"Content-Type", "application/json"}};
+                    const auto u = http::parse_http_url(url);
+                    http::HttpKeepAliveClient client("http://" + u.host + ":" + u.port, 600);
+                    http::HttpKeepAliveClient::Headers h{{"Content-Type", "application/json"}};
                     if (!key.empty()) h.emplace_back("Authorization", "Bearer " + key);
                     auto r = client.request("POST", u.path, h,
-                        std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(body.data()), body.size()));
+                        std::string_view(body));
                     node_prefix_s = secs(t0, Clock::now());
                     return r;
                 });
@@ -286,41 +288,47 @@ private:
     std::thread worker_;
 };
 
-void handle(Service& svc, http::Sock s, std::uint32_t max_positions, const std::string& api_key) {
-    http::set_timeouts(s, 3600);
-    http::Message m;
+#ifdef _WIN32
+const http::WireSocket kNoListenSock = INVALID_SOCKET;
+#else
+constexpr http::WireSocket kNoListenSock = -1;
+#endif
+
+void handle(Service& svc, http::WireSocket s, std::uint32_t max_positions, const std::string& api_key) {
+    http::wire_set_timeouts(s, 3600);
+    http::HttpWireMessage m;
     std::string carry;
-    const auto err = http::read_message(s, m, std::size_t{64} << 20, false, carry);
+    const auto err = http::wire_read_message(s, m, std::size_t{64} << 20, false, carry);
     if (!err.empty()) {
-        http::respond(s, strix::serve::http_wire_error_status(err), R"({"error":")" + err + "\"}");
-        http::close_sock(s);
+        http::wire_respond_close(s, strix::serve::http_wire_error_status(err), R"({"error":")" + err + "\"}");
+        http::wire_close(s);
         return;
     }
     const auto sp1 = m.start.find(' '), sp2 = m.start.find(' ', sp1 + 1);
     const std::string method = m.start.substr(0, sp1), path = m.start.substr(sp1 + 1, sp2 - sp1 - 1);
-    if (path == "/health") { http::respond(s, 200, svc.health()); http::close_sock(s); return; }
+    if (path == "/health") { http::wire_respond_close(s, 200, svc.health()); http::wire_close(s); return; }
     if (!api_key.empty()) {
         // Both comparisons always run, each in time independent of the key content.
         const bool by_bearer = strix::serve::secure_equal(m.header("authorization"), "Bearer " + api_key);
         const bool by_header = strix::serve::secure_equal(m.header("x-api-key"), api_key);
-        if (!by_bearer && !by_header) { http::respond(s, 401, R"({"error":"unauthorized"})"); http::close_sock(s); return; }
+        if (!by_bearer && !by_header) { http::wire_respond_close(s, 401, R"({"error":"unauthorized"})"); http::wire_close(s); return; }
     }
-    if (path != "/v1/prefill" || method != "POST") { http::respond(s, 404, R"({"error":"not found"})"); http::close_sock(s); return; }
+    if (path != "/v1/prefill" || method != "POST") { http::wire_respond_close(s, 404, R"({"error":"not found"})"); http::wire_close(s); return; }
     auto job = std::make_unique<Job>();
     job->queued_at = Clock::now();
     try {
-        http::parse_prefill_request(strix::serve::parse_json(m.body), qp::kMaxBlockRows, *job);
+        qreq::parse_prefill_request(strix::serve::parse_json(m.body), qp::kMaxBlockRows, *job);
     } catch (const std::exception& e) {
-        http::respond(s, 400, R"({"error":"bad request body"})");
-        http::close_sock(s);
+        http::wire_respond_close(s, 400, R"({"error":"bad request body"})");
+        http::wire_close(s);
         return;
     }
-    if (job->tokens.size() < 2) { http::respond(s, 400, R"({"error":"need at least 2 tokens"})"); http::close_sock(s); return; }
-    if (job->tokens.size() - 1 > max_positions) { http::respond(s, 413, R"({"error":"prompt too long"})"); http::close_sock(s); return; }
+    if (job->tokens.size() < 2) { http::wire_respond_close(s, 400, R"({"error":"need at least 2 tokens"})"); http::wire_close(s); return; }
+    if (job->tokens.size() - 1 > max_positions) { http::wire_respond_close(s, 413, R"({"error":"prompt too long"})"); http::wire_close(s); return; }
     auto f = svc.submit(std::move(job));
     const auto [status, body] = f.get();
-    http::respond(s, status, body);
-    http::close_sock(s);
+    http::wire_respond_close(s, status, body);
+    http::wire_close(s);
 }
 
 }  // namespace
@@ -400,7 +408,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "invalid final block rows\n");
         return 1;
     }
-    http::startup();
+    http::wire_startup();
     // Bind before loading so a busy port fails fast.
     addrinfo hints{};
     hints.ai_family = AF_UNSPEC;
@@ -408,10 +416,10 @@ int main(int argc, char** argv) {
     hints.ai_flags = AI_PASSIVE;
     addrinfo* res = nullptr;
     if (getaddrinfo(bind.c_str(), port.c_str(), &hints, &res) != 0 || !res) { std::fprintf(stderr, "cannot resolve %s\n", bind.c_str()); return 2; }
-    http::Sock ls = ::socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    http::WireSocket ls = ::socket(res->ai_family, res->ai_socktype, res->ai_protocol);
     int one = 1;
     setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&one), sizeof(one));
-    if (ls == http::kNoSock || ::bind(ls, res->ai_addr, static_cast<int>(res->ai_addrlen)) != 0 || ::listen(ls, 16) != 0) {
+    if (ls == kNoListenSock || ::bind(ls, res->ai_addr, static_cast<int>(res->ai_addrlen)) != 0 || ::listen(ls, 16) != 0) {
         std::fprintf(stderr, "cannot listen on %s:%s\n", bind.c_str(), port.c_str());
         return 2;
     }
@@ -431,13 +439,13 @@ int main(int argc, char** argv) {
     constexpr int kMaxLiveConnections = 32;
     std::atomic<int> live{0};
     for (;;) {
-        const http::Sock s = ::accept(ls, nullptr, nullptr);
-        if (s == http::kNoSock) { std::this_thread::sleep_for(std::chrono::milliseconds(10)); continue; }
+        const http::WireSocket s = ::accept(ls, nullptr, nullptr);
+        if (s == kNoListenSock) { std::this_thread::sleep_for(std::chrono::milliseconds(10)); continue; }
         const bool started = strix::serve::spawn_counted_connection(live, kMaxLiveConnections,
             [&svc, s, &c, api_key] { handle(svc, s, c.max_positions, api_key); });
         if (!started) {
-            http::respond(s, 503, R"({"error":"too many live connections"})");
-            http::close_sock(s);
+            http::wire_respond_close(s, 503, R"({"error":"too many live connections"})");
+            http::wire_close(s);
         }
     }
 }

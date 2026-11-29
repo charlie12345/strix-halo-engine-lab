@@ -1256,7 +1256,10 @@ inline void resolve_serve_prefill(EffectiveConfig& result, const ModelContract& 
     for (const char* name : {"STRIX_KNOWN_PREFIX_WINDOW", "STRIX_KNOWN_PREFIX_FULL_ROWS",
             "STRIX_KNOWN_PREFIX_EXPERT_UNION", "STRIX_KNOWN_WINDOW_ROUTER_ROWS", "STRIX_KNOWN_PREFIX_PREFILL_ROWS"})
         if (env_is(result.environment,name,"0")) return notice("off; explicit tiled configuration required");
-    if (content != validated_model_content_identity || !capabilities.target_qualified || !capabilities.a8_runtime ||
+    if (!capabilities.a8_runtime)
+        return notice("route not admitted: this build lacks the Q4K A8 runtime: configure with "
+            "-DSTRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME=ON");
+    if (content != validated_model_content_identity || !capabilities.target_qualified ||
         (numerical_profile_pair(o).fast_components & kFastPrefillDense8) ||
         o.rotary.mode() != RotaryMode::native || o.prompt_lookup || o.known_prefix_rows_explicit ||
         o.teacher_forced_score || o.execution.mode != DecodeExecutionMode::eager ||

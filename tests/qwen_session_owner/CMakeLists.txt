@@ -6,11 +6,11 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND NOT TARGET strix_serve
     return()
 endif()
 get_filename_component(QWEN_ROOT "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
-if(NOT TARGET strix_qwen_http_session_owner)
-    add_library(strix_qwen_http_session_owner STATIC "${QWEN_ROOT}/src/qwen/http_session_owner.cpp")
-    target_include_directories(strix_qwen_http_session_owner PUBLIC "${QWEN_ROOT}/src")
-    target_link_libraries(strix_qwen_http_session_owner PUBLIC strix_session_owner)
-    strix_session_warnings(strix_qwen_http_session_owner)
+if(NOT TARGET strix_native_batch_owner)
+    add_library(strix_native_batch_owner STATIC "${QWEN_ROOT}/src/serve/native_batch_owner.cpp")
+    target_include_directories(strix_native_batch_owner PUBLIC "${QWEN_ROOT}/include")
+    target_link_libraries(strix_native_batch_owner PUBLIC strix_session_owner)
+    strix_session_warnings(strix_native_batch_owner)
 endif()
 
 # Compile the actual production binding against the host ABI. Fail closed on
@@ -44,7 +44,7 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${QWEN_ROOT}/app
 add_executable(qwen_session_owner_tests replay_tests.cpp
     "${QWEN_ROOT}/src/token_sampling.cpp" "${QWEN_ROOT}/src/speculation_rng.cpp")
 target_include_directories(qwen_session_owner_tests PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
-target_link_libraries(qwen_session_owner_tests PRIVATE strix_qwen_http_session_owner strix_serve)
+target_link_libraries(qwen_session_owner_tests PRIVATE strix_native_batch_owner strix_serve)
 if(MSVC)
     target_compile_options(qwen_session_owner_tests PRIVATE /EHsc /utf-8 /UNDEBUG)
 else()

@@ -915,6 +915,13 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
     // Synthetic verified-asset/owner evidence, deliberately far below ceilings.
     memory.serving=[](const Options&) { return HttpServingMemory{gib_bytes,gib_bytes,gib_bytes,gib_bytes}; };
     const auto startup=resolve(request,memory);
+    {
+        // A build without the Q4K A8 runtime names the missing configure option instead of a generic refusal.
+        const auto no_a8=resolve_effective_config(request,model,{},manifest,validated_model_content_identity,{false,true,true},memory);
+        expect(!no_a8.options.known_prefix_prefill_rows &&
+            no_a8.serve_prefill_notice.find("-DSTRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME=ON")!=std::string::npos,
+            "serve_prefill: a build without the A8 runtime names its configure option");
+    }
     expect(startup.options.known_prefix_prefill_rows==8192 && startup.options.automatic_prefill,
         "serve_prefill_production_mtp_ceilings: budget ceilings cannot reject the shared tiled owner");
     validate_effective_startup(startup);

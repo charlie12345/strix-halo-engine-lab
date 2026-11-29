@@ -29,7 +29,9 @@
 #else
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/types.h>
+#include <unistd.h>
 #endif
 
 namespace strix::serve {
@@ -297,6 +299,66 @@ template <class F>
         return false;
     }
     return true;
+}
+
+// Blocking-socket helpers for small fixed-protocol servers and clients (one socket per call site, e.g. the RTX
+// prefill service). Appended for the Qwen P10 migration; nothing above depends on them.
+inline void wire_startup() {
+#ifdef _WIN32
+    static const bool started = [] { WSADATA d; return WSAStartup(MAKEWORD(2, 2), &d) == 0; }();
+    (void)started;
+#endif
+}
+inline void wire_close(WireSocket s) {
+#ifdef _WIN32
+    closesocket(s);
+#else
+    ::close(s);
+#endif
+}
+// Receive and send timeouts of a blocking socket (each wait, not the whole exchange).
+inline void wire_set_timeouts(WireSocket s, int seconds) {
+#ifdef _WIN32
+    const DWORD ms = static_cast<DWORD>(seconds) * 1000U;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&ms), sizeof(ms));
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&ms), sizeof(ms));
+#else
+    timeval tv{};
+    tv.tv_sec = seconds;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#endif
+}
+inline bool wire_send_all(WireSocket s, const char* p, std::size_t n) {
+    while (n > 0) {
+        const std::size_t piece = std::min<std::size_t>(n, std::size_t{1} << 30U);
+#ifdef _WIN32
+        const int k = ::send(s, p, static_cast<int>(piece), 0);
+#elif defined(MSG_NOSIGNAL)
+        const auto k = ::send(s, p, piece, MSG_NOSIGNAL);
+#else
+        const auto k = ::send(s, p, piece, 0);
+#endif
+        if (k <= 0) return false;
+        p += k;
+        n -= static_cast<std::size_t>(k);
+    }
+    return true;
+}
+// Reads one message from a blocking socket (see read_http_message). A response is read without the total deadline
+// and its body may run to the connection's end; the socket's own timeouts bound each wait.
+[[nodiscard]] inline std::string wire_read_message(WireSocket s, HttpWireMessage& m, std::size_t max_body,
+    bool is_response, std::string& carry, int request_timeout_ms = 60'000) {
+    HttpWireLimits limits;
+    limits.max_body_bytes = max_body;
+    limits.request_timeout_ms = is_response ? 0 : request_timeout_ms;
+    limits.body_until_close = is_response;
+    return read_http_message([s](char* p, std::size_t n, int ms) { return wire_recv(s, p, n, ms); }, m, limits, carry);
+}
+// Writes a whole Connection: close response.
+inline void wire_respond_close(WireSocket s, int status, const std::string& body, const char* type = "application/json") {
+    const auto head = format_http_close_response_head(status, http_prefill_reason(status), type, body.size());
+    if (wire_send_all(s, head.data(), head.size())) wire_send_all(s, body.data(), body.size());
 }
 
 }  // namespace strix::serve

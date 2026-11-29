@@ -238,7 +238,7 @@ public:
         withdraw();
         if (tokens.size() != top.size() || tokens.size() > round_rows_)
             throw std::invalid_argument("fixed KV cohort: invalid verify row extent");
-        std::ranges::fill(active_slots_, 0U);
+        std::ranges::fill(active_slots_, typename decltype(active_slots_)::value_type{0});
         std::size_t row_offset = 0;
         for (const auto& group : groups) {
             if (group.lane >= lanes_ || active_slots_[group.lane] != 0U ||

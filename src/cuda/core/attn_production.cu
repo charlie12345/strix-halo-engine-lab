@@ -99,7 +99,7 @@ __global__ void kv_store_prepared_block_kernel(AttentionDims d, const float* k, 
                                                const std::uint32_t* position, std::uint32_t rows,
                                                bool wrapped, std::uint32_t window, unsigned* failure) {
     const auto first = *position;
-    constexpr auto limit = std::numeric_limits<std::uint32_t>::max() - 65535U;
+    constexpr std::uint32_t limit = UINT32_MAX - 65535U;
     if (first > limit - rows) {
         if (failure && blockIdx.x == 0U && blockIdx.y == 0U && threadIdx.x == 0U) atomicOr(failure, 1U);
         return;

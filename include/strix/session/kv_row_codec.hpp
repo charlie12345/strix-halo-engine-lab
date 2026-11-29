@@ -53,8 +53,9 @@ STRIX_KV_CODEC_HD int outer_exponent(unsigned row_maximum) {
         if (row_maximum == 0U) return 0;
         const auto e = covering_exponent(row_maximum, 192U, 2) - 8;
         return e < -126 ? -126 : e;
+    } else {
+        return 0;
     }
-    return 0;
 }
 
 template <Form F>

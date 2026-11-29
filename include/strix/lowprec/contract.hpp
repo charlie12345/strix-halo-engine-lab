@@ -257,6 +257,10 @@ inline bool bind_bytes(const void* base, std::size_t rows, std::size_t planes, s
 
 namespace detail {
 
+inline constexpr std::size_t kQ4kBlockElements = format_info(Format::q4k_a8).block_elements;
+inline constexpr std::size_t kQ4kBlockBytes = format_info(Format::q4k_a8).block_bytes;
+inline constexpr unsigned kQ4kGroupSize = format_info(Format::q4k_a8).default_scale.group_size;
+
 STRIX_LOWPREC_HD const std::uint8_t* row_data(const Bound& bound, std::size_t row, std::size_t plane) noexcept {
     return static_cast<const std::uint8_t*>(bound.view.data) +
            plane * bound.view.plane_stride_bytes + row * bound.view.row_stride_bytes;
@@ -404,10 +408,11 @@ STRIX_LOWPREC_HD float value(const Bound& bound, std::size_t row, std::size_t co
         case Format::sp4:
         case Format::sp4t: return detail::sp_value<weight::sp::SP4Storage>(bound, data, column);
         case Format::q4k_a8: {
-            constexpr auto info = format_info(Format::q4k_a8);
-            constexpr auto group_size = info.default_scale.group_size;
-            const auto* block = data + (column / info.block_elements) * info.block_bytes;
-            const auto j = static_cast<unsigned>(column % info.block_elements);
+            // Scalars of format_info(Format::q4k_a8) (a host constexpr function): device code reads only the scalars.
+            constexpr std::size_t block_elements = detail::kQ4kBlockElements, block_bytes = detail::kQ4kBlockBytes;
+            constexpr unsigned group_size = detail::kQ4kGroupSize;
+            const auto* block = data + (column / block_elements) * block_bytes;
+            const auto j = static_cast<unsigned>(column % block_elements);
             const auto group = j / group_size;
             const auto factors = q4k_factors(block + 4U, group);
             const auto q = detail::nibble(block[16U + (group / 2U) * group_size + j % group_size], group);

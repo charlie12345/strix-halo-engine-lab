@@ -523,7 +523,7 @@ flash_prepared_block_at_position_kernel(AttentionDims d, PreparedBf16Flash prepa
                                         const std::uint32_t* position, std::uint32_t rows, float* out,
                                         std::uint32_t tiles) {
     const auto first = *position;
-    constexpr auto limit = std::numeric_limits<std::uint32_t>::max() - QB - KT;
+    constexpr std::uint32_t limit = UINT32_MAX - QB - KT;
     if (first > limit - rows) return;
     const auto keys = attn_core::mask::block_range(first, rows, prepared.window);
     if (prepared.wrapped ? keys.end - keys.begin > d.max_positions : keys.end > d.max_positions) return;
@@ -706,7 +706,7 @@ cudaError_t attention_prefill_flash(const AttentionDims& d, const float* q, cons
 bool can_launch_prepared_bf16_flash(const AttentionDims& d, const PreparedBf16Flash& prepared,
                                     const float* q, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
                                     std::uint32_t pos0, std::uint32_t rows, float* out, FlashPipe pipe) {
-    constexpr auto limit = std::numeric_limits<std::uint32_t>::max() - QB - KT;
+    constexpr std::uint32_t limit = UINT32_MAX - QB - KT;
     constexpr auto grid_limit = static_cast<std::uint32_t>(std::numeric_limits<int>::max());
     constexpr auto max_floats = std::numeric_limits<std::size_t>::max() / sizeof(float);
     constexpr auto max_bf16 = std::numeric_limits<std::size_t>::max() / sizeof(__nv_bfloat16);

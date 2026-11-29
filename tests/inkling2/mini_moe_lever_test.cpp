@@ -453,7 +453,8 @@ void test_configure() {
         require(!levers.down_image && !by_default.image, "the down image is not applied by default");
         require(levers.prepared_round_fold && by_default.fold, "the round fold (same bits) is applied by default");
         require(by_default.projected, "the projected-bias route is the default (RTX identity receipts)");
-        require(by_default.verify == 0U && levers.verify_rows == 0U, "the verify rows lever is opt-in: off by default");
+        require(by_default.verify == mini::kMiniVerifyLanesPick && levers.verify_rows == mini::kMiniVerifyLanesPick,
+                "the verify rows lever runs its lanes pick level by default (gfx1151 identity receipt)");
     }
     options.tier = inputs(profile::Name::standard, nullptr, nullptr, "1");
     FakeDecoder fold_on;
@@ -621,10 +622,11 @@ void test_verify_rows() {
     require(row.name == mini::kMiniVerifyRows && row.name == "inkling2-mini-verify-rows@1", "verify rows row identity");
     require(mini::kMiniLevers[12].name == strix::spec::kBlockDraftLever.name, "the block-candidate row follows the image recipe");
     require(row.env == "STRIX_INK_VERIFY_ROWS" && row.off == "0" && row.builtin == "0" &&
-                row.kind == profile::Kind::exact, "verify rows row is an exact lever, off by default");
+                row.kind == profile::Kind::exact, "verify rows row is an exact lever with an off switch");
     for (std::size_t column = 0; column < profile::kProfileColumns; ++column)
-        require(row.value[column].empty() && !row.ready[column] && !row.provisional[column] && row.runnable[column],
-                "no profile column selects the verify rows route before its device identity");
+        require((row.value[column].empty() || row.value[column] == "2") && row.ready[column] &&
+                    !row.provisional[column] && row.runnable[column],
+                "every profile column selects the lanes pick level (gfx1151 identity receipt)");
     const auto in = [](profile::Name tier, const char* value) {
         profile::Inputs inputs;
         inputs.profile = tier;
@@ -636,7 +638,8 @@ void test_verify_rows() {
     mini::MiniWeightOptions options;
     for (const auto tier : {profile::Name::standard, profile::Name::fast, profile::Name::turbo}) {
         for (const auto& [value, expected] :
-             {std::pair<const char*, unsigned>{nullptr, 0U}, {"0", 0U}, {"1", 1U}, {"2", mini::kMiniVerifyLanesPick}}) {
+             {std::pair<const char*, unsigned>{nullptr, mini::kMiniVerifyLanesPick}, {"0", 0U}, {"1", 1U},
+              {"2", mini::kMiniVerifyLanesPick}}) {
             options.tier = in(tier, value);
             for (const bool native : {false, true}) {
                 const auto resolved = mini::resolve_mini_profile(options, native);
@@ -649,10 +652,11 @@ void test_verify_rows() {
         }
     }
     const profile::Engine legacy{"inkling2-mini", "", {}, false, "inkling2-mini-turbo-v1"};
-    profile::Inputs exact_off = in(profile::Name::standard, nullptr);  // the two CUDA EXACT defaults off (their builtins)
+    profile::Inputs exact_off = in(profile::Name::standard, nullptr);  // the EXACT defaults off (their builtins)
     exact_off.env = [](const char* key) -> const char* {
         return std::strcmp(key, "STRIX_INK_ATTN_PROJECTED_BIAS") == 0 || std::strcmp(key, "STRIX_INK_SCREENED_HEAD") == 0 ||
-                       std::strcmp(key, "STRIX_INK_PREPARED_ROUND_FOLD") == 0
+                       std::strcmp(key, "STRIX_INK_PREPARED_ROUND_FOLD") == 0 ||
+                       std::strcmp(key, "STRIX_INK_VERIFY_ROWS") == 0
                    ? "0" : nullptr;
     };
     require(profile::resolve(mini::kMiniProfile, exact_off).fingerprint() ==

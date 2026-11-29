@@ -578,7 +578,7 @@ void profile_parity() {
         selection.arguments[3] = backend;
         for (const auto* head : {static_cast<const char*>(nullptr), "0", "1"}) {
             set_env("STRIX_INK_SCREENED_HEAD", head);
-            for (const auto& [rows, level] : {std::pair<const char*, unsigned>{nullptr, 0U},
+            for (const auto& [rows, level] : {std::pair<const char*, unsigned>{nullptr, 2U},
                                              {"0", 0U}, {"1", 1U}, {"2", 2U}}) {
                 set_env("STRIX_INK_VERIFY_ROWS", rows);
                 loaded.reset();
@@ -590,7 +590,7 @@ void profile_parity() {
                             loaded->verify_rows == mini::mini_speculation_verify_rows(level, loaded->speculation) &&
                             loaded->verify_rows ==
                                 mini::mini_speculation_verify_rows(mini::mini_verify_rows(cli.tier), loaded->speculation),
-                        "CLI and server must resolve both rows independently (screened head default on, verify rows opt-in)");
+                        "CLI and server must resolve both rows independently (screened head default on, verify rows lanes pick default)");
                 // Served speculation selects the same probe-loss row as the CLI, with a window cap for cohorts.
                 const bool hip = std::string_view(backend) == "hip";
                 const auto lane = mini::mini_served_lane_speculation(loaded->speculation, loaded->probe_loss, 8U);

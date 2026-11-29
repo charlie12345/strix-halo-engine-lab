@@ -37,6 +37,7 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     const auto& args = selection.arguments;
     std::optional<unsigned> explicit_rows;  // --prefill-rows
     std::optional<bool> explicit_speculation;  // --speculation off|auto
+    bool decode_by_slots = false;             // --decode-by-slots
     std::string scl_text;                      // --scl off|on|on:key=value,...
     for (std::size_t i = 0; i < args.size(); ++i) {
         const std::string_view name = args[i];
@@ -46,6 +47,10 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
             return args[i];
         };
         if (parse_mini_weight_option(out.weight_options, name, next, true)) continue;
+        if (name == "--decode-by-slots") {
+            decode_by_slots = true;
+            continue;
+        }
         if (name == "--packed-decode" || name == "--grouped-decode") {
             (name == "--packed-decode" ? out.packed_decode_flag : out.grouped_decode_flag) = true;
             continue;
@@ -87,7 +92,15 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
         else throw std::invalid_argument("unknown Inkling argument " + std::string(name));
     }
     if (resolved.backend.empty()) resolved.backend = backends.hip ? "hip" : "cuda";
-    if (resolved.backend == "hip" && out.packed_decode_flag) {
+    const bool named_packed = std::ranges::any_of(out.weight_options.tier.variants, [](const auto& variant) {
+        return variant.id == kMiniPackedVariant;
+    });
+    if (decode_by_slots && !out.packed_decode_flag && !out.grouped_decode_flag && !named_packed) {
+        const auto slots = out.slots != 0U ? out.slots : std::min(explicit_rows.value_or(kMiniServeLaneRows), out.context);
+        out.packed_decode_flag = mini_packed_decode_for_slots(resolved.backend == "hip", slots);
+        out.grouped_decode_flag = !out.packed_decode_flag;
+    }
+    if (resolved.backend == "hip" && out.packed_decode_flag && !named_packed) {
         profile::request_variant(kMiniProfile, out.weight_options.tier, kMiniPackedVariant, profile::VariantOrigin::serve);
     }
     out.weight_options.tier.backend = resolved.backend;

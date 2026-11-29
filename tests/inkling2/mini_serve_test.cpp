@@ -27,6 +27,10 @@ namespace sv = strix::serve;
 namespace mini = strix::inkling2;
 
 // Served decode form: HIP packs only with the admitted lever; CUDA runs the command line's packed form at every width.
+static_assert(strix::inkling2::mini_packed_decode_for_slots(true, strix::inkling2::kMiniGroupedDecodeMinSlots - 1U));
+static_assert(!strix::inkling2::mini_packed_decode_for_slots(true, strix::inkling2::kMiniGroupedDecodeMinSlots));
+static_assert(!strix::inkling2::mini_packed_decode_for_slots(false, 1U));
+
 static_assert(strix::inkling2::mini_served_packed_decode(true, true) &&
               !strix::inkling2::mini_served_packed_decode(true, false) &&
               strix::inkling2::mini_served_packed_decode(false, false) &&
@@ -1283,6 +1287,13 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
         require(rc == 2 && !created &&
                     error.str().find("are exclusive") != std::string::npos,
                 "both decode form flags did not fail before native load");
+    }
+    {
+        std::ostringstream out, error;
+        strings.insert(strings.end(), {"--decode-by-slots", "--grouped-decode", "--family-inspect"});
+        const auto rc = run({}, out, error);
+        strings.resize(strings.size() - 3U);
+        require(rc == 0 && !created, "explicit decode form must win over the slot rule");
     }
     // The block-candidate switch through the production start-up parser (the tier under test; EXACT refuses sampled
     // verification with its own reason, as in mini_block_drafter_test): an explicit OFF starts,

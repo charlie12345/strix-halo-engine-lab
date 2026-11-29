@@ -1,6 +1,8 @@
 #pragma once
 
 #include "strix/env_flags.hpp"
+#include "strix/model_data/inkling2_mini.hpp"
+
 #include "strix/exec/descriptor.hpp"
 #include "strix/graph/rows_plan.hpp"
 #include "strix/serve/decode_form.hpp"
@@ -46,6 +48,13 @@ constexpr const char* mini_decode_form_name(bool packed_decode) noexcept { retur
 // lane too; naming both is refused). HIP admits an explicit form through the server resolver.
 constexpr bool mini_served_packed_decode(bool hip, bool cli_route, bool packed_flag = false, bool grouped_flag = false) {
     return ::strix::serve::resolve_decode_form(packed_flag, grouped_flag, !hip || cli_route);
+}
+
+inline constexpr auto kMiniGroupedDecodeMinSlots =
+    static_cast<unsigned>(model_data::inkling2_mini::moe::grouped_decode_min_slots);
+
+constexpr bool mini_packed_decode_for_slots(bool hip, unsigned slots) noexcept {
+    return hip && slots < kMiniGroupedDecodeMinSlots;
 }
 
 enum class MiniAppendKind { prefill, decode, verify };

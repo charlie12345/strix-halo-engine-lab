@@ -26,6 +26,7 @@ rank = 64
 softcap = 30.0
 
 [moe]
+grouped_decode_min_slots = 16
 mxfp8_first = 20
 route_scale = 8.0
 gate_softcap = 4.0

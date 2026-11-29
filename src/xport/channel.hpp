@@ -31,8 +31,7 @@ struct RxView {
     // Bounded wait (backstop for a host side that never releases the flag: dead or stuck progress thread): after
     // `budget` shader cycles spent polling (channel_device.hpp WaitMeter: clock64 deltas, no message inside the poll
     // loop) the poller records `sequence` once in `abort` (host-mapped, sticky: the first expiry stays), opens the gate
-    // and falls through; the owner's check() throws with that sequence, so the window that read the payload fails
-    // instead of the kernel hanging.
+    // and traps before reading payload; the owner's check() publishes terminal failure to the peer.
     // budget 0 (or abort nullptr) = unbounded: the form of every view built without them.
     std::uint64_t* abort = nullptr;
     std::uint64_t budget = 0;

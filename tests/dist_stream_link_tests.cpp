@@ -257,6 +257,43 @@ void test_pair_abort() {
             "the failed collective surfaces the notice: " + errors[0] + " / " + errors[1]);
 }
 
+void test_exchange_callback_failure() {
+    for (const std::size_t size : {1024U, 512U << 10U}) {
+        // Give the transports ownership of the sockets. The relay fixture retains
+        // duplicate descriptors and cannot model the peer observing close here.
+        int sockets[2];
+        if (::socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) != 0) throw std::runtime_error("socketpair");
+        auto local = dist::usb4_host_descriptors({sockets[0]}, {"local"}, {1U}, 0, std::chrono::milliseconds(1000));
+        auto peer = dist::usb4_host_descriptors({sockets[1]}, {"peer"}, {1U}, 0, std::chrono::milliseconds(1000));
+        std::string peer_error;
+        std::jthread receiver([&] {
+            try {
+                const std::vector<std::byte> out(size);
+                std::vector<std::byte> in(size);
+                peer->exchange(out, in);
+                // The first exchange may arrive before the local callback fails.
+                std::array<std::byte, 1> next{};
+                peer->receive(next);
+            } catch (const std::exception& error) {
+                peer_error = error.what();
+            }
+        });
+        std::string local_error;
+        try {
+            const std::vector<std::byte> out(size);
+            std::vector<std::byte> in(size);
+            local->exchange_overlapped(out, in,
+                [](void*) { throw std::runtime_error("fixture callback failed"); }, nullptr);
+        } catch (const std::exception& error) {
+            local_error = error.what();
+        }
+        receiver.join();
+        require(local_error.find("exchange") != std::string::npos && !peer_error.empty() &&
+                peer_error.find("timed out") == std::string::npos,
+                "callback failure cancels both ranks: " + local_error + " / " + peer_error);
+    }
+}
+
 void test_clean() {
     std::array<bool, 2> bad{};
     std::string state;
@@ -408,6 +445,7 @@ int main() {
     ::setenv("STRIX_DIST_USB4_RESENDS", "3", 1);
     test_unit_format();
     test_pair_abort();
+    test_exchange_callback_failure();
     test_clean();
     std::printf("repairs:\n");
     test_repaired("drop mid message 0->1", {Fault::drop, 3u << 20, 0, 0});

@@ -112,7 +112,8 @@ public:
     // synchronized first (every earlier producer published, every earlier slot released), the CPU publishes the TX
     // flag and waits for the RX flag itself. Every earlier send() must have been received.
     // Stream ordering uses coherent aliases directly with a separate trailer. The stream publishes and waits;
-    // both aliases must remain live until their stream consumers retire. Both peers select the same ordering.
+    // both aliases must remain live until their stream consumers retire and the channel has drained or been destroyed.
+    // Both peers select the same ordering; any CRC on a borrowed alias is inline.
     void exchange_host(const void* local, void* remote, std::size_t bytes, const Tag& tag,
                        HostOrdering ordering = HostOrdering::caller);
     [[nodiscard]] std::optional<pair::Failure> pair_failure() const noexcept { return transport_->pair_failure(); }
@@ -178,7 +179,7 @@ private:
     void run();
     void process(const Job& job);
     void post(const Job& job);
-    [[noreturn]] void fail(const std::string& why, pair::FailureReason reason = pair::FailureReason::protocol);
+    [[noreturn]] void fail(const std::string& why, pair::FailureReason reason = pair::FailureReason::protocol) const;
     std::byte* tx_slot(std::uint64_t sequence) const;
     std::byte* rx_slot(std::uint64_t sequence) const;
 
@@ -227,10 +228,11 @@ private:
     std::uint64_t folds_ = 0;  // progress thread only
     Job jobs_[kQueue];
     std::atomic<std::uint64_t> posted_{0}, done_{0};
-    std::atomic<bool> stop_{false}, failed_{false}, sleeping_{false};
+    std::atomic<bool> stop_{false}, sleeping_{false};
+    mutable std::atomic<bool> failed_{false};
     std::mutex mutex_;
     std::condition_variable wake_;
-    std::string failure_;
+    mutable std::string failure_;
     mutable std::mutex failure_mutex_;
     Stats stats_;
     HostWaitMetric slot_wait_{"channel", "slot"}; // caller only

@@ -275,7 +275,6 @@ raw-getenv src/device/process_topology.cpp 1
 raw-getenv src/device/topology.cpp 1
 raw-getenv src/device_profile.cpp 1
 raw-getenv src/dist_communicator.cpp 25
-raw-getenv src/dist_gpu_direct.cpp 5
 raw-getenv src/dist_latency_trace.hpp 1
 raw-getenv src/ds41_dspark_driver.cpp 2
 raw-getenv src/ds41_engram.cpp 2
@@ -419,7 +418,6 @@ raw-getenv src/speculative_verify_runtime.cpp 2
 raw-getenv src/token_sampling.cpp 4
 raw-getenv src/vision/embed_cache.cpp 1
 raw-getenv src/vision/reference.cpp 1
-raw-getenv src/xport/channel_impl.hip 7
 raw-getenv src/xport/kvshard_channel_hip.hpp 1
 spin-wait apps/cuda_ds41_prefill_service_main.cu 1
 spin-wait apps/deepseek41_rank_main.cpp 1
@@ -427,16 +425,13 @@ spin-wait src/cpu/core/routed_expert.cpp 1
 spin-wait src/cuda/models/ds41/ds41_prefill_driver.cu 1
 spin-wait src/cuda/models/qwen/qwen_prefill_driver.cu 1
 spin-wait src/dist_communicator.cpp 2
-spin-wait src/dist_gpu_direct.cpp 3
+spin-wait src/dist_gpu_direct.cpp 1
 spin-wait src/glm/serve/glm_serve_lead.hpp 1
 spin-wait src/hip_minimax_moe.hip 1
 spin-wait src/hip_qsa_fast_prefill_share.inc 1
 spin-wait src/hip_qsa_fast_prefill_shshare.inc 1
-spin-wait src/minimax/pfx/pf_exchange.hip 4
 spin-wait src/moe_core/hip_moe_prefill_p1.inc 1
 spin-wait src/moe_core/hip_moe_prefill_p1da16.inc 1
-spin-wait src/xport/channel_device.hpp 2
-spin-wait src/xport/channel_impl.hip 1
 tu-include src/cuda/models/minimax/bench/core_bench.cu 1
 tu-include src/cuda/models/minimax/mm_fp32_identity_tests.cu 1
 tu-include src/glm/xfer/glm_xfer.hip 1

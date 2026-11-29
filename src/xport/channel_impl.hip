@@ -1,9 +1,11 @@
 // Template implementation; included by each engine instantiation TU.
 #include "channel_hip.hpp"
+#include "strix/dist/deadline.hpp"
 #include "channel_device.hpp"
 #include "wire.hpp"
 #include "small_progress.hpp"
 #include "failure_log.hpp"
+#include "stream_retirement.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/hip_argmax_core.hpp"
 
@@ -13,6 +15,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <optional>
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
@@ -31,21 +34,11 @@ double seconds(Clock::time_point a, Clock::time_point b) { return std::chrono::d
 
 constexpr std::size_t kTxFlag = 0, kRxFlag = 8, kHeadFlag = 16;  // u64 index: separate 64-byte lines
 
-// Check cancellation on every poll and amortize the clock checks.
-template<class Ready, class Stop>
-bool wait_host(Clock::time_point deadline, Ready ready, Stop stop) {
-    unsigned n = 0;
-    while (!ready()) {
-        if (stop()) return false;
-        if ((++n & 1023U) == 0 && Clock::now() > deadline) return false;
-        _mm_pause();
-    }
-    return true;
-}
 template<class Stop>
 bool wait_host_flag(const std::uint64_t* flags, std::size_t index, std::uint64_t sequence, Clock::time_point deadline,
                     Stop stop) {
-    return wait_host(deadline, [&] { return __atomic_load_n(&flags[index], __ATOMIC_ACQUIRE) >= sequence; }, stop);
+    return dist::wait_until(deadline, [&] { return __atomic_load_n(&flags[index], __ATOMIC_ACQUIRE) >= sequence; },
+                            stop, [] { _mm_pause(); });
 }
 constexpr std::size_t kAbortWord = 24;  // u64 index: sticky device wait abort (RxView::abort), 0 = none
 constexpr std::size_t kHeadCounter = 8;  // unsigned index in counter_dev_ (64 bytes): the head producer's own counter
@@ -140,19 +133,23 @@ public:
         stop_ = true;
         thread_.join();
     }
-    std::uint64_t submit(const std::byte* p, std::size_t n) {
+    template<class Stop>
+    std::uint64_t submit(const std::byte* p, std::size_t n, Clock::time_point deadline, Stop stop) {
         const std::uint64_t t = submitted_.load(std::memory_order_relaxed) + 1;
         // a slot is reused only once its previous ticket is older than kRing - 1 newer ones: wait() of the most recent
         // completed ticket still reads a live slot
-        while (t - completed_.load(std::memory_order_acquire) >= kRing) _mm_pause();
+        if (!dist::wait_until(deadline, [&] { return t - completed_.load(std::memory_order_acquire) < kRing; },
+                              stop, [] { _mm_pause(); })) return 0;
         Task& k = ring_[t % kRing];
         k.p = p;
         k.n = n;
         submitted_.store(t, std::memory_order_release);
         return t;
     }
-    std::uint32_t wait(std::uint64_t ticket) {
-        while (completed_.load(std::memory_order_acquire) < ticket) _mm_pause();
+    template<class Stop>
+    std::optional<std::uint32_t> wait(std::uint64_t ticket, Clock::time_point deadline, Stop stop) {
+        if (!dist::wait_until(deadline, [&] { return completed_.load(std::memory_order_acquire) >= ticket; },
+                              stop, [] { _mm_pause(); })) return std::nullopt;
         return ring_[ticket % kRing].crc;
     }
 
@@ -187,7 +184,7 @@ private:
 
 template<class Traits>
 void ChannelOptions<Traits>::from_env() {
-    if (const char* v = std::getenv("STRIX_XPORT_SMALL_SPIN"); v != nullptr && *v != '\0') {
+    if (const char* v = envcfg::lookup_unrecorded("STRIX_XPORT_SMALL_SPIN"); v != nullptr && *v != '\0') {
         small_spin = SmallProgress::parse(v);
     }
     depth = static_cast<unsigned>(env_u64((std::string(Traits::kEnvironment) + "DEPTH").c_str(), depth, std::numeric_limits<unsigned>::max()));
@@ -200,13 +197,13 @@ void ChannelOptions<Traits>::from_env() {
                        std::numeric_limits<std::uint64_t>::max() / row_bytes);  // rows * row_bytes cannot wrap
         fold_capacity = std::min<std::size_t>(static_cast<std::size_t>(rows) * Traits::kWidth * sizeof(typename Traits::Payload), capacity);
     }
-    if (const char* v = std::getenv((std::string(Traits::kEnvironment) + "PUBLISH").c_str()); v != nullptr && *v != '\0') {
+    if (const char* v = envcfg::lookup_unrecorded((std::string(Traits::kEnvironment) + "PUBLISH").c_str()); v != nullptr && *v != '\0') {
         const std::string s(v);
         if (s == "kernel") publish = Publish::kernel;
         else if (s == "write_value") publish = Publish::write_value;
         else throw std::invalid_argument("STRIX_GLMX_PUBLISH must be kernel or write_value");
     }
-    if (const char* v = std::getenv((std::string(Traits::kEnvironment) + "CRC").c_str()); v != nullptr && *v != '\0') {
+    if (const char* v = envcfg::lookup_unrecorded((std::string(Traits::kEnvironment) + "CRC").c_str()); v != nullptr && *v != '\0') {
         const std::string c(v);
         if (c == "0") crc = false;
         else if (c == "1") crc = true, crc_deferred = false;
@@ -214,7 +211,7 @@ void ChannelOptions<Traits>::from_env() {
         else throw std::invalid_argument("STRIX_GLMX_CRC must be 0, 1 or deferred");
     }
     auto memory = [](const char* name, Memory fallback) {
-        const char* v = std::getenv(name);
+        const char* v = envcfg::lookup_unrecorded(name);
         if (v == nullptr || *v == '\0') return fallback;
         const std::string m(v);
         const int kind = Traits::memory_kind(m);
@@ -223,8 +220,8 @@ void ChannelOptions<Traits>::from_env() {
     };
     tx_memory = memory((std::string(Traits::kEnvironment) + "TX_MEM").c_str(), tx_memory);
     rx_memory = memory((std::string(Traits::kEnvironment) + "RX_MEM").c_str(), rx_memory);
-    if (const char* v = std::getenv((std::string(Traits::kEnvironment) + "PROGRESS_CPU").c_str()); v != nullptr && *v != '\0') progress_cpu = std::atoi(v);
-    if (const char* v = std::getenv((std::string(Traits::kEnvironment) + "CRC_CPU").c_str()); v != nullptr && *v != '\0') crc_cpu = std::atoi(v);
+    if (const char* v = envcfg::lookup_unrecorded((std::string(Traits::kEnvironment) + "PROGRESS_CPU").c_str()); v != nullptr && *v != '\0') progress_cpu = std::atoi(v);
+    if (const char* v = envcfg::lookup_unrecorded((std::string(Traits::kEnvironment) + "CRC_CPU").c_str()); v != nullptr && *v != '\0') crc_cpu = std::atoi(v);
     test_corrupt_sequence = env_u64((std::string(Traits::kEnvironment) + "TEST_CORRUPT").c_str(), test_corrupt_sequence);
     idle_spin_us = static_cast<unsigned>(env_u64((std::string(Traits::kEnvironment) + "IDLE_SPIN_US").c_str(), idle_spin_us,
                                                  std::numeric_limits<unsigned>::max()));
@@ -290,7 +287,7 @@ void Channel<Traits>::init() {
         std::memset(fx_host_, 0, fx_stride_ * options_.depth);
         folded_.assign(options_.depth, 0);
     }
-    if (const char* v = std::getenv((std::string(Traits::kEnvironment) + "RX_TRACE").c_str()); v != nullptr && *v != '\0') {
+    if (const char* v = envcfg::lookup_unrecorded((std::string(Traits::kEnvironment) + "RX_TRACE").c_str()); v != nullptr && *v != '\0') {
         rx_trace_path_ = v;
         rx_trace_.reserve(std::size_t{1} << 20);
     }
@@ -328,8 +325,10 @@ void Channel<Traits>::release_buffers() noexcept {
 
 template<class Traits>
 Channel<Traits>::~Channel() {
-    if (done_.load() < posted_.load() && transport_ != nullptr) transport_->abort("glmxfer: closing with exchanges in flight");
     stop_ = true;
+    if (done_.load() < posted_.load() && transport_ != nullptr) {
+        try { fail("glmxfer: closing with exchanges in flight", pair::FailureReason::worker); } catch (...) {}
+    }
     {
         std::lock_guard<std::mutex> g(mutex_);
         wake_.notify_all();
@@ -339,7 +338,7 @@ Channel<Traits>::~Channel() {
     bool retired = true;
     if (flags_host_ != nullptr) {
         __atomic_store_n(&flags_host_[kRxFlag], ~std::uint64_t{0}, __ATOMIC_RELEASE);  // release any waiting stream
-        retired = hipStreamSynchronize(options_.stream) == hipSuccess;
+        retired = stream_retired(options_.stream, Clock::now() + options_.timeout);
     }
     if (!rx_trace_path_.empty()) {
         if (std::FILE* f = std::fopen((rx_trace_path_ + "." + std::to_string(options_.rank)).c_str(), "w")) {
@@ -436,11 +435,11 @@ void Channel<Traits>::send(std::size_t bytes, const Tag& tag, Publish how) {
 
 template<class Traits>
 void Channel<Traits>::post(const Job& job) {
-    slot_wait_.block_while(static_cast<std::uint32_t>(job.tag.kind), [&] {
-        return jobs_posted_ - done_.load(std::memory_order_acquire) >= kQueue;
-    }, [&] {
-        check();
-        _mm_pause();
+    const auto room = [&] { return jobs_posted_ - done_.load(std::memory_order_acquire) < kQueue; };
+    if (!room()) slot_wait_.measure(static_cast<std::uint32_t>(job.tag.kind), [&] {
+        if (!dist::wait_until(Clock::now() + options_.timeout, room, [&] { check(); return false; },
+                              [] { _mm_pause(); }))
+            fail("glmxfer: job queue timed out", pair::FailureReason::deadline);
     });
     jobs_[jobs_posted_ % kQueue] = job;
     ++jobs_posted_;
@@ -474,7 +473,7 @@ void Channel<Traits>::exchange_host(const void* local, void* remote, std::size_t
     if (ordering == HostOrdering::stream) {
         hip_check(hipStreamWriteValue64(options_.stream, flags_dev_ + kTxFlag, s, 0), "direct host producer ready");
         next_ = s;
-        tail_deferred_ = options_.crc && options_.crc_deferred && bytes > kInlineCrcMax;
+        tail_deferred_ = false;  // a CRC worker must never retain borrowed host spans
         if (!folded_.empty()) folded_[(s - 1) % options_.depth] = 0;
         post(Job{s, bytes, tag, false, static_cast<const std::byte*>(local), static_cast<std::byte*>(remote)});
         (void)recv();
@@ -492,8 +491,8 @@ void Channel<Traits>::exchange_host(const void* local, void* remote, std::size_t
     if (!folded_.empty()) folded_[(s - 1) % options_.depth] = 0;
     __atomic_store_n(&flags_host_[kTxFlag], s, __ATOMIC_RELEASE);
     post(Job{s, bytes, tag, false});
-    // A failure releases the RX flag with ~0, so only the deadline ends the wait unanswered.
-    if (!wait_host_flag(flags_host_, kRxFlag, s, Clock::now() + options_.timeout, [] { return false; })) {
+    // A failure releases the RX flag with ~0 and cancels the host wait.
+    if (!wait_host_flag(flags_host_, kRxFlag, s, Clock::now() + options_.timeout, [&] { return failed_.load(std::memory_order_acquire); })) {
         fail("xport: host exchange of sequence " + std::to_string(s) + " not answered within the timeout", pair::FailureReason::deadline);
     }
     check();
@@ -538,6 +537,8 @@ template<class Traits>
 RxView Channel<Traits>::recv_view() {
     const std::uint64_t s = received_ + 1;
     if (s > next_) throw std::logic_error("glmxfer: recv_view() without a matching send()");
+    check();
+    if (wait_budget_ == 0) fail("glmxfer: no device wait budget", pair::FailureReason::deadline);
     received_ = s;
     last_local_ = tx_dev_ + (tx_slot(s) - tx_host_);
     last_folded_ = !folded_.empty() && folded_[(s - 1) % options_.depth] != 0 ? fx_dev_ + ((s - 1) % options_.depth) * fx_stride_ : nullptr;
@@ -552,7 +553,8 @@ void Channel<Traits>::drain() {
     }
     const auto posted = posted_.load(std::memory_order_acquire);
     const auto failed = [&] { return failed_.load(std::memory_order_acquire); };
-    if (!wait_host(Clock::now() + options_.timeout, [&] { return done_.load(std::memory_order_acquire) >= posted; }, failed) && !failed())
+    if (!dist::wait_until(Clock::now() + options_.timeout, [&] { return done_.load(std::memory_order_acquire) >= posted; },
+                          failed, [] { _mm_pause(); }) && !failed())
         fail("glmxfer: drain: exchanges still in flight after the deadline", pair::FailureReason::deadline);
     check();
 }
@@ -562,8 +564,8 @@ void Channel<Traits>::check() const {
     if (flags_host_ != nullptr) {
         const std::uint64_t aborted = __atomic_load_n(&flags_host_[kAbortWord], __ATOMIC_ACQUIRE);
         if (aborted != 0)
-            throw std::runtime_error("glmxfer: device wait for message " + std::to_string(aborted) + " ran out of its budget (" +
-                                     std::to_string(2 * options_.timeout.count()) + " ms): the RX flag was never released");
+            fail("glmxfer: device wait for message " + std::to_string(aborted) + " ran out of its budget",
+                 pair::FailureReason::deadline);
     }
     if (!failed_.load(std::memory_order_acquire)) return;
     std::lock_guard<std::mutex> g(failure_mutex_);
@@ -582,16 +584,16 @@ std::string Channel<Traits>::name() const {
 }
 
 template<class Traits>
-void Channel<Traits>::fail(const std::string& why, pair::FailureReason reason) {
+void Channel<Traits>::fail(const std::string& why, pair::FailureReason reason) const {
     bool first = false;
     {
         std::lock_guard<std::mutex> g(failure_mutex_);
         first = remember_first_failure(failure_, why);
     }
     if (first) {
-        try { transport_->abort_pair({options_.rank, reason}, why); } catch (...) {}
         failed_.store(true, std::memory_order_release);
         __atomic_store_n(&flags_host_[kRxFlag], ~std::uint64_t{0}, __ATOMIC_RELEASE);
+        try { transport_->abort_pair({options_.rank, reason}, why); } catch (...) {}
         log_failure(failure_, options_.rank);
     }
     throw std::runtime_error(why);
@@ -601,8 +603,11 @@ template<class Traits>
 void Channel<Traits>::process(const Job& job) {
     const auto t0 = Clock::now();
     const auto deadline = t0 + options_.timeout;
+    const auto stopped = [&] {
+        return stop_.load(std::memory_order_relaxed) || failed_.load(std::memory_order_acquire) ||
+               __atomic_load_n(&flags_host_[kAbortWord], __ATOMIC_ACQUIRE) != 0;
+    };
     const auto wait_flag = [&](std::size_t index, const char* what) {
-        const auto stopped = [&] { return stop_.load(std::memory_order_relaxed); };
         if (wait_host_flag(flags_host_, index, job.sequence, deadline, stopped)) return;
         if (stopped()) fail(std::string("glmxfer: stopped while waiting for a ") + what);
         fail(std::string("glmxfer: ") + what + " of sequence " + std::to_string(job.sequence) +
@@ -632,9 +637,19 @@ void Channel<Traits>::process(const Job& job) {
     if (job.head != 0) stats_.tail_wait += seconds(h1, t1);
     const std::byte* tx = job.direct_tx ? job.direct_tx : (job.seal ? seal_tx_ : tx_slot(job.sequence));
     std::byte* rx = job.direct_rx ? job.direct_rx : (job.seal ? seal_rx_ : rx_slot(job.sequence));
-    const bool deferred = options_.crc && options_.crc_deferred && job.bytes > kInlineCrcMax;
+    const bool deferred = !job.direct_tx && options_.crc && options_.crc_deferred && job.bytes > kInlineCrcMax;
     std::uint64_t tx_ticket = 0;
-    if (deferred) tx_ticket = crc_worker_->submit(tx, job.bytes);  // overlaps the wire below
+    const auto submit_crc = [&](const std::byte* data) {
+        const auto ticket = crc_worker_->submit(data, job.bytes, deadline, stopped);
+        if (!ticket) fail("glmxfer: CRC submission stopped or timed out", pair::FailureReason::deadline);
+        return ticket;
+    };
+    const auto finish_crc = [&](std::uint64_t ticket) {
+        const auto crc = crc_worker_->wait(ticket, deadline, stopped);
+        if (!crc) fail("glmxfer: CRC completion stopped or timed out", pair::FailureReason::deadline);
+        return *crc;
+    };
+    if (deferred) tx_ticket = submit_crc(tx);  // overlaps the wire below
     auto t = make_trailer<Traits>(job.tag, options_.epoch, options_.plan, job.sequence,
         job.bytes, options_.rank, deferred,
         !deferred && options_.crc ? dist::crc32c(std::span<const std::byte>(tx, job.bytes)) : 0U,
@@ -658,11 +673,11 @@ void Channel<Traits>::process(const Job& job) {
         fail("glmxfer: peer message identity differs at sequence " + std::to_string(job.sequence) + " (peer seq " +
              std::to_string(p.sequence) + " kind " + std::to_string(p.kind) + " layer " + std::to_string(p.layer) + " bytes " +
              std::to_string(p.bytes) + ")");
-    if (prev_deferred_ && p.prev_crc32c != crc_worker_->wait(prev_rx_ticket_))
+    if (prev_deferred_ && p.prev_crc32c != finish_crc(prev_rx_ticket_))
         fail("glmxfer: payload CRC mismatch at sequence " + std::to_string(prev_sequence_) + " (deferred check)");
     if (options_.crc && !deferred && p.crc32c != dist::crc32c(std::span<const std::byte>(rx, job.bytes)))
         fail("glmxfer: payload CRC mismatch at sequence " + std::to_string(job.sequence));
-    if (deferred) prev_tx_crc_ = crc_worker_->wait(tx_ticket);  // TX slot fully read before the stream may reuse it
+    if (deferred) prev_tx_crc_ = finish_crc(tx_ticket);  // TX slot fully read before the stream may reuse it
     prev_deferred_ = deferred;
     if (job.seal) return;
     if (job.fold != RowFold::none) {  // rank 0's partial first on both ranks; the consumer reads it only after the flag
@@ -670,12 +685,13 @@ void Channel<Traits>::process(const Job& job) {
         fold_rows(job.fold, fx_host_ + ((job.sequence - 1) % options_.depth) * fx_stride_, options_.rank == 0 ? tx : rx,
                   options_.rank == 0 ? rx : tx, job.bytes);
     }
+    if (stopped()) fail("glmxfer: cancelled before RX publication", pair::FailureReason::worker);
     auto previous = __atomic_load_n(&flags_host_[kRxFlag], __ATOMIC_RELAXED);
     // A caller-side deadline can release the waiting stream at the same time as this worker finishes.
     if (previous == ~std::uint64_t{0} ||
         !__atomic_compare_exchange_n(&flags_host_[kRxFlag], &previous, job.sequence, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) return;
     if (deferred) {
-        prev_rx_ticket_ = crc_worker_->submit(rx, job.bytes);  // after the release: off the critical path
+        prev_rx_ticket_ = submit_crc(rx);  // after the release: off the critical path
         prev_sequence_ = job.sequence;
     }
     const auto t3 = Clock::now();

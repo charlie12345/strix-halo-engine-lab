@@ -129,6 +129,7 @@ private:
         std::atomic<std::size_t> ready{0}, done{0};
         const std::byte* data = nullptr;
         std::size_t bytes = 0, chunk = 0, count = 0;
+        std::chrono::steady_clock::time_point deadline;
         std::vector<std::uint32_t> crcs;
         std::atomic<bool> stop{false};
         std::mutex mutex;  // sleep / wake of an idle lane (no std::atomic::wait: libstdc++ out-of-line ABI)
@@ -139,9 +140,10 @@ private:
     void lane_run(Lane& lane, int cpu);
     void process(const Job& job);
     void post_job(std::uint64_t s, std::size_t bytes, const Tag& tag);  // queue a launched copy / pack for the progress thread
-    void post_lane(Lane& lane, const std::byte* data, std::size_t bytes, std::size_t ready);
+    void post_lane(Lane& lane, const std::byte* data, std::size_t bytes, std::size_t ready,
+                   std::chrono::steady_clock::time_point deadline);
     void wait_lane(Lane& lane, std::chrono::steady_clock::time_point deadline);
-    [[noreturn]] void fail(const std::string& why);
+    [[noreturn]] void fail(const std::string& why, pair::FailureReason reason = pair::FailureReason::protocol);
     std::byte* tx_slot(std::uint64_t sequence) const;
     std::byte* rx_slot(std::uint64_t sequence) const;
 

@@ -941,7 +941,8 @@ private:
                 eager(out, in, used, on_wire, context, small_ordered);
                 return;
             } catch (...) {
-                if (!aborted_.load(std::memory_order_acquire)) throw;
+                if (!aborted_.load(std::memory_order_acquire))
+                    abort_pair({pair::Failure::unknown_rank, pair::FailureReason::worker}, "USB4 eager exchange failed");
                 close_all();
                 poisoned_ = true;
                 {
@@ -961,11 +962,26 @@ private:
                 readers_[k]->post([this, k, piece] { guarded([&] { read_part(k, piece); }); });
             }
         }
-        if (on_wire) on_wire(context); // the stream threads move the bytes meanwhile
         std::exception_ptr first;
+        try {
+            if (on_wire) on_wire(context);  // the stream threads move the bytes meanwhile
+        } catch (...) {
+            first = std::current_exception();
+            abort_pair({pair::Failure::unknown_rank, pair::FailureReason::worker}, "USB4 exchange callback failed");
+        }
+        const auto deadline = std::chrono::steady_clock::now() + timeout_;
+        const auto finish = [&](Worker& worker) {
+            try {
+                if (worker.wait_until(deadline)) return;
+                abort_pair({pair::Failure::unknown_rank, pair::FailureReason::deadline}, "USB4 stream worker timed out");
+                worker.wait();  // the cancelled non-blocking I/O must release the caller's span
+            } catch (...) {
+                if (!first) first = std::current_exception();
+            }
+        };
         for (std::size_t k = 0; k < used; ++k) {
-            if (out) try { writers_[k]->wait(); } catch (...) { if (!first) first = std::current_exception(); }
-            if (in) try { readers_[k]->wait(); } catch (...) { if (!first) first = std::current_exception(); }
+            if (out) finish(*writers_[k]);
+            if (in) finish(*readers_[k]);
         }
         if (aborted_.load(std::memory_order_acquire)) {
             // One stream failed: close every stream now (the peer reads CLOSE on the live ones and fails at
@@ -1664,16 +1680,23 @@ public:
     void exchange(std::span<const std::byte> out, std::span<std::byte> in) override {
         sender_->post([this, out] { send(out); });
         std::exception_ptr error;
-        try { receive(in); } catch (...) { error = std::current_exception(); }
-        sender_->wait();
+        try { receive(in); } catch (...) {
+            error = std::current_exception();
+            abort("TCP receive failed");
+        }
+        if (!sender_->wait_until(std::chrono::steady_clock::now() + timeout_)) {
+            abort_pair({pair::Failure::unknown_rank, pair::FailureReason::deadline}, "TCP send worker timed out");
+            sender_->wait();  // shutdown releases the worker before we return its borrowed span
+            throw std::runtime_error("TCP send worker timed out");
+        }
         if (error) std::rethrow_exception(error);
     }
     void send(std::span<const std::byte> message) override {
         std::size_t done = 0;
         while (done < message.size()) {
             wait_for(POLLOUT, "send");
-            const auto n = ::send(fd_, message.data() + done, message.size() - done, MSG_NOSIGNAL);
-            if (n < 0 && errno == EINTR) continue;
+            const auto n = ::send(fd_, message.data() + done, message.size() - done, MSG_NOSIGNAL | MSG_DONTWAIT);
+            if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
             if (n <= 0) connection_failed(std::string("send failed: ") + std::strerror(errno));
             done += static_cast<std::size_t>(n);
         }
@@ -1682,8 +1705,8 @@ public:
         std::size_t done = 0;
         while (done < message.size()) {
             wait_for(POLLIN, "receive");
-            const auto n = ::recv(fd_, message.data() + done, message.size() - done, 0);
-            if (n < 0 && errno == EINTR) continue;
+            const auto n = ::recv(fd_, message.data() + done, message.size() - done, MSG_DONTWAIT);
+            if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
             if (n == 0) connection_failed("peer closed the connection");
             if (n < 0) connection_failed(std::string("receive failed: ") + std::strerror(errno));
             done += static_cast<std::size_t>(n);

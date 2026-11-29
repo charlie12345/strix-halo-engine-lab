@@ -51,33 +51,43 @@ __device__ __forceinline__ void record_abort(const RxView& v) {
 // Consumer side of recv_view(): ALL threads of EVERY block of the first kernel that reads the payload call this before
 // reading it. One lane per block polls the RX flag with a system-scope acquire (s_sleep between polls); the barrier
 // publishes the result to the block. A failed exchange releases the flag with ~0; a bounded view (RxView::budget) also
-// stops polling when its budget runs out, records the sequence in the sticky abort word and falls through, so the kernel
-// never hangs even when nothing on the host releases the flag. Unbounded views run the former loop (the cycle counter
+// stops polling when its budget runs out and records the sequence in the sticky abort word.
+// A failed view traps before the kernel can read the payload. Unbounded views do not meter cycles (the cycle counter
 // is read only for a bounded view, see WaitMeter).
 __device__ __forceinline__ void wait_view(const RxView& v) {
+    constexpr auto terminal = ~std::uint64_t{0};
+    __shared__ bool block_failed;
     if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0) {
         const bool poller = v.gate == nullptr || (blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0);
         WaitMeter meter(v);
+        std::uint64_t seen = 0;
         if (poller) {
-            while (__hip_atomic_load(v.flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < v.sequence) {
+            while ((seen = __hip_atomic_load(v.flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM)) < v.sequence) {
                 if (meter.expired(v)) {
                     record_abort(v);
+                    seen = terminal;
                     break;
                 }
                 __builtin_amdgcn_s_sleep(2);
             }
-            if (v.gate != nullptr) __hip_atomic_store(v.gate, v.sequence, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
-        } else {  // block 0 is dispatched first and never waits on another block: no deadlock
-            while (__hip_atomic_load(v.gate, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < v.sequence) {
-                if (meter.expired(v)) {  // block 0 opens the gate when its own budget runs out; this is the backstop
+            if (v.abort && __hip_atomic_load(v.abort, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != 0)
+                seen = terminal;
+            if (v.gate != nullptr)
+                __hip_atomic_store(v.gate, seen == terminal ? terminal : v.sequence, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        } else {  // block 0 is dispatched first and never waits on another block
+            while ((seen = __hip_atomic_load(v.gate, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT)) < v.sequence) {
+                if (meter.expired(v)) {
                     record_abort(v);
+                    seen = terminal;
                     break;
                 }
                 __builtin_amdgcn_s_sleep(1);
             }
         }
+        block_failed = seen == terminal;
     }
     __syncthreads();
+    if (block_failed) __builtin_trap();
 }
 
 }  // namespace strix::xport

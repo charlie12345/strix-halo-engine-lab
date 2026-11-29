@@ -350,7 +350,7 @@ Kv8Policy kv8_policy() {
             const char* v = strix::envcfg::text(name);
             return v == nullptr || *v == 0 ? dflt : unsigned(std::strtoul(v, nullptr, 10));
         };
-        return Kv8Policy{num("STRIX_KV8_BF16_HEAD", 0U), num("STRIX_KV8_BF16_TAIL", 0U)};
+        return Kv8Policy{num("STRIX_KV8_BF16_HEAD", 256U), num("STRIX_KV8_BF16_TAIL", 256U)};
     }();
     return p;
 }

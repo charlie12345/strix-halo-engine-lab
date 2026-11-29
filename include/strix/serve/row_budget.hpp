@@ -52,12 +52,13 @@ struct PlaneKvSlots {
     std::uint64_t plane_bytes);
 
 // Cycle time model: fixed_ms + row_ms * rows + lane_ms * running lanes + draft_row_ms * drafted rows,
-// where a lane with r rows drafts r - 1 of them. The defaults are priors; callers pass measured costs.
+// plus draft_fixed_ms when any extra row is bought. A lane with r rows drafts r - 1 of them.
 struct CycleCost {
     double fixed_ms = 48;
     double row_ms = 7.5;
     double lane_ms = 0;
     double draft_row_ms = 0;
+    double draft_fixed_ms = 0;
 };
 
 struct LaneDemand {

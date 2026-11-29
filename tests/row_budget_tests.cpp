@@ -56,6 +56,15 @@ void cost_model_tests() {
     check(plan.rows == std::vector<std::uint32_t>{3, 3}, "single qualified total is used");
     check(near(plan.expected_ms, 10 + 2 * 6 + 3 * 2 + 1 * 4), "lane and draft cost terms");
 
+    // A fixed draft charge is paid once. The solver can take two profitable rows even when one would lose.
+    const auto offers = lanes(2, 1, 2);
+    CycleCost mixed{10.0, 0.0, 0.0, 1.0, 3.0};
+    plan = plan_rows(offers, mixed, RowLimits{}, 0.75);
+    check(total(plan) == 4U && near(plan.expected_ms, 15.0), "two rows can amortize the proposal charge");
+    mixed.draft_fixed_ms = 6.0;
+    plan = plan_rows(offers, mixed, RowLimits{}, 0.75);
+    check(total(plan) == 2U && near(plan.expected_ms, 10.0), "unprofitable proposals keep the plain round");
+
     // Nothing to run.
     plan = plan_rows({}, CycleCost{}, RowLimits{});
     check(plan.rows.empty() && plan.expected_ms == 0 && plan.expected_tokens == 0, "empty demand");

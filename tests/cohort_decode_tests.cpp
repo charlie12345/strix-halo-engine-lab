@@ -1814,25 +1814,28 @@ public:
                 std::span<std::uint32_t> top) override {
         bool drafted = false;
         for (const auto& g : groups) drafted = drafted || g.rows > 1U;
-        // A spin, not a sleep: a sleep rounds up to the host timer tick (~15.6 ms on Windows), which made the plain
-        // round cost a third of the drafted one instead of a twentieth, so the drafts paid and nothing was stripped.
-        const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(drafted ? 40 : 2);
-        while (std::chrono::steady_clock::now() < until) {
-        }
+        clock->advance_fake_clock(drafted ? 40.0 : 2.0);
         drafted_rounds += drafted ? 1U : 0U;
         FakeBackend::verify(groups, tokens, top);
     }
+    CohortDecoder* clock = nullptr;
     std::uint64_t drafted_rounds = 0;
 };
 
-void test_draft_premium_gate() {
+void test_draft_premium_gate(bool price_mixed) {
     const std::uint32_t vocab = 23, lanes = 4;
     SlowDraftBackend be(lanes, 32, vocab);
     CohortConfig cfg;
     cfg.context_draft = true;
     cfg.prompt_slice = 64;
     cfg.prior = {13.3, 0.113, 0.13, 0.0};
+    cfg.price_mixed_rows = price_mixed;
+    cfg.learn_cost = price_mixed;
+    // Exercise the row pricing independently of the round selector switching to its off arm.
+    cfg.round_arms.min_round_ms = 1000.0;
     CohortDecoder dec(be, cfg);
+    be.clock = &dec;
+    dec.set_fake_clock(1e-6);
     std::vector<CohortRequest> reqs;
     for (std::uint32_t i = 0; i < lanes; ++i) {
         CohortRequest r;
@@ -1845,7 +1848,10 @@ void test_draft_premium_gate() {
     dec.run();
     for (const auto& r : dec.take_finished())
         check(r.error.empty() && r.ids == solo(reqs.at(r.id - 300), vocab), "premium: ids == solo " + std::to_string(r.id));
-    check(dec.premium_stripped_rounds() > 0U, "premium: drafted rounds that do not pay are stripped");
+    if (price_mixed)
+        check(be.drafted_rounds != 0U, "mixed price: a drafted round was measured");
+    else
+        check(dec.premium_stripped_rounds() > 0U, "premium: drafted rounds that do not pay are stripped");
     check(be.drafted_rounds < be.forwards / 2U, "premium: most rounds run plain");
     check(dec.round_arms_receipt(4) == dec.round_arms_receipt(5), "bands: 4 and 5 lanes share one regime");
     std::cout << "draft premium: forwards " << be.forwards << " drafted " << be.drafted_rounds << " stripped "
@@ -1859,7 +1865,8 @@ void test_cold_lookup() {
 }
 
 int main() {
-    test_draft_premium_gate();
+    test_draft_premium_gate(false);
+    test_draft_premium_gate(true);
     test_cold_lookup();
     test_long_queue_and_credits();
     test_verify_cancellation();

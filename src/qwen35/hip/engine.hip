@@ -1705,6 +1705,26 @@ struct HipEngine::Impl {
     }
 
     void gdn_slots(const Layer& y, std::size_t gi, std::span<const SlotGroup> packed, unsigned eager) {
+        static const bool grouped = strix::envcfg::flag("STRIX_QWEN_PACKED_GDN_GROUPED", false);
+        if (grouped && packed.size() > 1U) {
+            static_assert(kMaxRows <= kHipGdnSlotGroups);
+            HipGdnSlotGroups groups{};
+            groups.count = static_cast<unsigned>(packed.size());
+            unsigned rows = 0;
+            for (unsigned i = 0; i < groups.count; ++i) {
+                const auto& item = packed[i];
+                const auto& slot = slots[item.group.slot];
+                groups.group[i] = {
+                    item.row, item.group.rows,
+                    slot.conv + gi * cb / sizeof(std::uint16_t),
+                    slot.matrix + gi * sb / sizeof(float),
+                    i >= eager ? slot.spare + gi * sb / sizeof(float) : nullptr,
+                };
+                rows += item.group.rows;
+            }
+            hip_gdn_decode_step_slots(gdn_step(y, rows), groups, stream);
+            return;
+        }
         for (std::size_t i = 0; i < packed.size(); ++i) {
             const auto& item = packed[i];
             const auto& slot = slots[item.slot];

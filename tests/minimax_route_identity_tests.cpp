@@ -74,6 +74,14 @@ constexpr ScopeRule scope_rules[] = {
 };
 constexpr const char* exact_scope_files[] = {
     "src/spec/dspark/device/markov_cand_kernels.hpp",
+    "include/strix/qwen35/mtp/mtp_draft_discovery.hpp",
+    "include/strix/spec/draft/drafter_discovery.hpp",
+    "include/strix/spec/draft/speculation_default.hpp",
+    "include/strix/spec/verify/draft_verify_runner.hpp",
+    "include/strix/spec/verify/linear_verify_step.hpp",
+    "src/ernie/hip/dspark/ernie_dspark_binding.hpp",
+    "src/ernie/hip/dspark/ernie_dspark_device.hpp",
+    "src/spec/dspark/device/tap_mean_device.hpp",
     "include/strix/spec/lookup/consensus_copy.hpp",
     "src/spec/lookup/consensus_copy.cpp",
     "include/strix/spec/lookup/context_proposer.hpp",

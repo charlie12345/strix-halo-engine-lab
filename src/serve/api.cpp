@@ -1726,6 +1726,7 @@ struct ApiService::Impl {
         t.set("predicted_per_second", Json(st.decode_ms > 0 ? 1000.0 * static_cast<double>(o.output_tokens) / st.decode_ms : 0.0));
         return t;
     }
+    static void request_declines_json(Json& out, const GenerationStats& stats) { set_declined_levers(out, stats.declined); }
     Json engine_json(const Outcome& o, const std::string& note, const Json& body) const { return with_media(engine_json_text(o, note, body)); }
     Json engine_json_text(const Outcome& o, const std::string& note, const Json& body) const {
         Json e = Json::object();
@@ -1778,16 +1779,17 @@ struct ApiService::Impl {
         if (spec && !config.stream_receipts) {
             Json out = Json::object();
             selection_json(out, *spec, o && o->stats.constraint ? *o->stats.constraint : initial_verdict(*spec), resolved.temperature > 0.0);
+            if (o) request_declines_json(out, o->stats);
             if (!note.empty()) out.set("note", Json(note));
             return out;
         }
         if (o && o->family && !o->family->receipt.is_null()) {
             // A family that states its own receipt keeps every member of it; the members every server answers the same
-            // way (requested token IDs, the queue / prompt / decode timings) come from the shared schema, never twice.
+            // way (requested token IDs, timings and declines) come from the shared schema, never twice.
             if (!o->family->receipt.is_object()) return o->family->receipt;
             Json out(o->family->receipt.as_object());  // a copy: Json containers share storage
             const auto shared = engine_json_text(*o, note, body);
-            for (const char* key : {"token_ids", "queue_ms", "prefill_ms", "decode_ms", "decode_tokens_per_second"})
+            for (const char* key : {"token_ids", "queue_ms", "prefill_ms", "decode_ms", "decode_tokens_per_second", "declined"})
                 if (const auto* value = shared.find(key); value && !out.find(key)) out.set(key, *value);
             return out;
         }

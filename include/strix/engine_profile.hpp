@@ -1040,8 +1040,10 @@ struct Resolution {
             }
             out += "]";
         }
-        // "declined" only when some lever is declined: a run that declines nothing keeps its legacy JSON.
-        if (const auto rows = declines(); !rows.empty()) out += ",\"declined\":" + declines_json(rows);
+        if (const auto rows = declines(); !rows.empty()) {
+            const auto list = declines_json(rows);
+            out += ",\"declined_levers\":" + list + ",\"declined\":" + list;
+        }
         return out + ",\"levers\":{" + levers + "},\"pending\":[" + pending + "],\"unqualified\":[" + unqualified +
             "],\"provisional\":[" + provisional + "]}";
     }

@@ -2171,7 +2171,7 @@ void decline_record() {
     p::process_declines().clear();
     p::record_decline(row, sink);
     p::record_decline(row, sink);
-    require(p::process_declines().snapshot().size() == 1U && sink.str().rfind("strix-decline/v1 ", 0) == 0U,
+    require(p::process_declines().snapshot().size() == 1U && sink.str() == p::decline_line(row) + "\n",
             "the process log collapses a repeated decision and every record prints its line");
     p::process_declines().clear();
     // An adapter's post-resolver decline joins the resolution's receipt in all three forms, with its regime.
@@ -2181,7 +2181,10 @@ void decline_record() {
     require(!declines.empty() && declines.back().regime == "phase=decode context=4096 lanes=2 device=gfx1151" &&
                 declines.back().origin == p::DeclineOrigin::memory,
             "an adapter decline takes the resolution's regime");
-    require(resolution.json().find("\"declined\":[") != std::string::npos &&
+    const auto receipt_json = resolution.json();
+    const auto list = p::declines_json(declines);
+    require(receipt_json.find("\"declined_levers\":" + list) != std::string::npos &&
+                receipt_json.find("\"declined\":" + list) != std::string::npos &&
                 resolution.describe().find(p::decline_line(declines.back())) != std::string::npos,
             "the adapter decline is in the JSON receipt and the effective-config text");
     p::process_declines().clear();

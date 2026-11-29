@@ -121,11 +121,12 @@ inline void require_recordable(const Decline& decline) {
 // collapse: an instance that probes the same decision twice declines once.
 class DeclineLog {
 public:
-    void record(Decline decline) {
+    void record(Decline decline, std::ostream* out = nullptr) {
         require_recordable(decline);
         const std::lock_guard lock(mutex_);
         for (const auto& row : rows_)
             if (row == decline) return;
+        if (out) *out << decline_line(decline) << '\n';
         rows_.push_back(std::move(decline));
     }
     [[nodiscard]] std::vector<Decline> snapshot() const {
@@ -151,9 +152,7 @@ private:
 // declines go to the request's own receipt instead (serve::GenerationStats::declined) and are written with
 // decline_line() only.
 inline void record_decline(Decline decline, std::ostream& out) {
-    require_recordable(decline);
-    out << decline_line(decline) << '\n';
-    process_declines().record(std::move(decline));
+    process_declines().record(std::move(decline), &out);
 }
 
 }  // namespace strix::profile

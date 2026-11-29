@@ -36,6 +36,13 @@ namespace {
 
 using Headers = std::vector<std::pair<std::string, std::string>>;
 
+void set_declined_levers(Json& output, const std::vector<profile::Decline>& declined) {
+    if (declined.empty()) return;
+    auto rows = parse_json(profile::declines_json(declined));
+    output.set("declined_levers", rows);
+    output.set("declined", std::move(rows));
+}
+
 class ApiError : public std::runtime_error {
 public:
     ApiError(int status, std::string type, const std::string& message, std::string param = {}, std::string code = {}, std::string keyword = {})
@@ -765,8 +772,7 @@ struct ApiService::Impl {
             out.set(entry.adapter->receipt_name(), std::move(m));
         }
         // The instance's load-time declines (strix/profile/decline.hpp): absent when nothing was declined.
-        if (const auto declined = profile::process_declines().snapshot(); !declined.empty())
-            out.set("declined", parse_json(profile::declines_json(declined)));
+        set_declined_levers(out, profile::process_declines().snapshot());
         if (config.capabilities_extra) {
             config.capabilities_extra(out);
             Json canonical = Json::object();
@@ -1760,7 +1766,7 @@ struct ApiService::Impl {
             e.set("draft_sources", std::move(d)); // [shadow, scored, right rows, frame cycles, frame shadows]
         }
         for (const auto& [name, value] : o.stats.engine_extra) e.set(name, parse_json(value));
-        if (!o.stats.declined.empty()) e.set("declined", parse_json(profile::declines_json(o.stats.declined)));
+        set_declined_levers(e, o.stats.declined);
         if (o.constraint && o.stats.constraint) selection_json(e, *o.constraint, *o.stats.constraint, o.stats.sampling == "sampling-v1");
         return e;
     }

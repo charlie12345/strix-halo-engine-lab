@@ -64,6 +64,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <iostream>
 #include <cstring>
 #include <initializer_list>
 #include <map>
@@ -285,6 +286,7 @@ struct Forward::Impl {
     // STRIX_HY4_VERIFY_WINDOW: Engram and indexer token keys of a verify window as one launch set per stage (rows bitwise ==
     // the per-row path, ROWS_BITWISE 15/15; R8 verify -1.6 ms on gfx1151); 0 = the per-row launches.
     bool verify_window = strix::envcfg::flag("STRIX_HY4_VERIFY_WINDOW", true);
+    bool pf_trace = strix::envcfg::flag("STRIX_HY4_PF_TRACE", false);
 
     std::vector<DevMem> mem;  // every allocation (weights, caches, workspace)
     std::map<std::string, Tensor> w;
@@ -1850,8 +1852,18 @@ struct Forward::Impl {
             }
             times = {};
             const bool head = wi + 1U == plan.windows.size() && plan.tail == 0U;
+            const auto tw0 = std::chrono::steady_clock::now();
             prefill_window(win.p0, win.rows, head);
+            const auto tw1 = std::chrono::steady_clock::now();
             prompt_hidden_rows(win.p0, win.rows, true, i < prompt.size() ? &prompt[i] : nullptr);
+            if (pf_trace) {  // STRIX_HY4_PF_TRACE: window and drafter-feed walls (the feed synchronised)
+                check(hipStreamSynchronize(s), "trace sync");
+                const auto tw2 = std::chrono::steady_clock::now();
+                std::cerr << "pf trace window p0=" << win.p0 << " rows=" << win.rows << " window_ms="
+                          << std::chrono::duration<double, std::milli>(tw1 - tw0).count() << " feed_ms="
+                          << std::chrono::duration<double, std::milli>(tw2 - tw1).count() << " sink=" << (nx.sink ? 1 : 0) << "
+";
+            }
             pos += win.rows;
             sum.embed += times.embed; sum.engram += times.engram; sum.attention += times.attention; sum.ffn += times.ffn; sum.head += times.head;
             if (head) out = &logits;

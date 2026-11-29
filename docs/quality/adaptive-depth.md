@@ -47,7 +47,8 @@ branch count and depth. [SCL controls](../optimizations/scl.md).
 The latest resident Inkling CUDA pilot ran all four arms on 83 cases at build
 `fb8d5dfe3f`. The reference after rewind matched a fresh model load on the identity
 cases. The pilot verified the capture protocol and observed higher candidate cost
-per token. It produced no quality verdict. The full held-out campaign is pending.
+per token. It produced no quality verdict. The full held-out [Q-gate campaign](q-gate.md)
+is pending.
 
 ## Prior work
 

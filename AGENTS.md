@@ -275,6 +275,12 @@ specification. Inspect the resolved plan and require each binding to state how i
 maintains KV and recurrent state for a skipped pass.
 [Adaptive depth and SCL](docs/quality/adaptive-depth.md).
 
+Require [Q-gate evidence](docs/quality/q-gate.md) for optional quality claims.
+Freeze tasks, aligned windows and arm identities before capture. Record the
+reference and both null arms, bitwise bypass parity, per-class correctness,
+token budgets, answer latency and applicable MoE routes. A pilot receipt
+establishes only the checks it exercised.
+
 ## KV precision defaults
 
 Resolve precision through the shared KV policy. EXACT keeps native reference storage.

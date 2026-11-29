@@ -26,6 +26,7 @@ The same build selects the tier and individual levers at runtime.
 The [adaptive depth and SCL options](docs/quality/adaptive-depth.md) default to off.
 They use shared plans and model-declared settings. The default preserves each model's
 native depth, including Inkling 2 Mini's trained loop.
+[Q-gate](docs/quality/q-gate.md) evaluates explicit quality modes against paired controls.
 
 ## Results
 

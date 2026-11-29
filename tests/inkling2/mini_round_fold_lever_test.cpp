@@ -63,7 +63,8 @@ void test_resolution() {
     // them off (their builtins) to compare with the legacy identity.
     plain.tier.env = [](const char* key) -> const char* {
         return std::strcmp(key, "STRIX_INK_ATTN_PROJECTED_BIAS") == 0 || std::strcmp(key, "STRIX_INK_SCREENED_HEAD") == 0 ||
-                       std::strcmp(key, "STRIX_INK_PREPARED_ROUND_FOLD") == 0
+                       std::strcmp(key, "STRIX_INK_PREPARED_ROUND_FOLD") == 0 ||
+                       std::strcmp(key, "STRIX_INK_VERIFY_ROWS") == 0
                    ? "0" : nullptr;
     };
     require(mini::resolve_mini_profile(plain, true).fingerprint() ==

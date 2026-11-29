@@ -544,7 +544,8 @@ void test_projected_bias() {
     profile::Inputs both_off = in(profile::Name::standard, nullptr);
     both_off.env = [](const char* key) -> const char* {
         return std::strcmp(key, "STRIX_INK_ATTN_PROJECTED_BIAS") == 0 || std::strcmp(key, "STRIX_INK_SCREENED_HEAD") == 0 ||
-                       std::strcmp(key, "STRIX_INK_PREPARED_ROUND_FOLD") == 0
+                       std::strcmp(key, "STRIX_INK_PREPARED_ROUND_FOLD") == 0 ||
+                       std::strcmp(key, "STRIX_INK_VERIFY_ROWS") == 0
                    ? "0" : nullptr;
     };
     require(profile::resolve(mini::kMiniProfile, both_off).fingerprint() == legacy_print,
@@ -856,7 +857,8 @@ void test_screened_head_row() {
     profile::Inputs both_off = in(profile::Name::standard, nullptr);  // the other CUDA EXACT default off too
     both_off.env = [](const char* key) -> const char* {
         return std::strcmp(key, "STRIX_INK_ATTN_PROJECTED_BIAS") == 0 || std::strcmp(key, "STRIX_INK_SCREENED_HEAD") == 0 ||
-                       std::strcmp(key, "STRIX_INK_PREPARED_ROUND_FOLD") == 0
+                       std::strcmp(key, "STRIX_INK_PREPARED_ROUND_FOLD") == 0 ||
+                       std::strcmp(key, "STRIX_INK_VERIFY_ROWS") == 0
                    ? "0" : nullptr;
     };
     require(profile::resolve(mini::kMiniProfile, both_off).fingerprint() ==

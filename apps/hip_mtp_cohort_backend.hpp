@@ -192,6 +192,13 @@ public:
             chunks_.clear();
             if (shared.empty()) return;
             plan_pass(shared, owners);
+            if (trace()) {
+                std::uint32_t rows = 0, wide = 0;
+                for (const auto& q : requests_) rows += q.rows;
+                for (const auto c : chunks_) wide += c > 1U ? 1U : 0U;
+                std::fprintf(stderr, "cohort backend: pass lanes %zu rows %u steps %zu shared %u solo %zu\n",
+                             requests_.size(), rows, chunks_.size(), wide, groups_.size() - shared.size());
+            }
             pass_ = HipMtpWindowVerifier::forward_cohort(requests_, primaries_, chunks_);
             for (std::size_t a = 0; a < requests_.size(); ++a) {
                 const auto i = request_group_[a];

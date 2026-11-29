@@ -453,6 +453,9 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
         cohort.prompt_group.max_rows = static_cast<std::uint32_t>(options.context_tokens);
     cohort.trace_steps = strix::envcfg::flag("STRIX_COHORT_TRACE_STEPS", false);  // diagnostic: one line per step
     serve::CohortSessionHooks hooks;
+    // A burst reaching the idle cohort starts as one prompt group (qflash_fix t12: requests land a few ms apart, and a
+    // lone 416-row prompt pass costs ~1.1 s that the next request waited behind; 15 ms is <= 0.4 % of a C1 request).
+    hooks.arrival_gather = std::chrono::milliseconds(15);
     hooks.validate = [vocab = runner.vocabulary()](const serve::GenerationJob& job) {
         if (job.constraint || job.copy_rows || job.window_rows)
             throw std::invalid_argument("--serve-route cohort: constraints, copy_rows and window_rows are unavailable");

@@ -9,6 +9,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -592,6 +593,55 @@ void exercise_compatibility() {
 }
 } // namespace
 
+// Arrival gather (CohortSessionHooks::arrival_gather): a request that reaches an idle cohort a few ms after another is
+// admitted in the same turn (one prompt group); off (0), the first turn starts the first request alone; with every
+// slot taken the turn never waits; the ids of both requests are their solo ids either way.
+void exercise_arrival_gather() {
+    for (const bool on : {true, false}) {
+        Backend backend;
+        sv::GenerationQueue queue;
+        sv::CohortConfig config;
+        config.prompt_share = 0.0;
+        config.context_draft = false;
+        config.prompt_slice = 32;
+        sv::CohortSessionHooks hooks;
+        if (on) hooks.arrival_gather = std::chrono::milliseconds(400);
+        sv::CohortSession session(queue, backend, config, hooks);
+        const auto a_job = job({11, 12, 13}, 6), b_job = job({21, 22}, 5);
+        const auto a = queue.submit(a_job);
+        std::shared_ptr<sv::GenerationTicket> b;
+        std::thread late([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(on ? 20 : 150));
+            b = queue.submit(b_job);
+        });
+        session.runtime().step(false);
+        const auto first_live = session.runtime().live();
+        late.join();
+        check(first_live == (on ? 2U : 1U), on ? "arrival gather did not admit the late request in the first turn"
+                                               : "without arrival gather the first turn waited for a late request");
+        drain_owner(session.runtime(), queue);
+        check(drain(a) == solo(a_job) && drain(b) == solo(b_job), "arrival gather changed a request's ids");
+    }
+    {   // every slot taken: the turn starts at once
+        Backend backend;
+        sv::GenerationQueue queue;
+        sv::CohortConfig config;
+        config.prompt_share = 0.0;
+        config.context_draft = false;
+        sv::CohortSessionHooks hooks;
+        hooks.arrival_gather = std::chrono::milliseconds(2000);
+        sv::CohortSession session(queue, backend, config, hooks);
+        const auto a = queue.submit(job({1, 2}, 3)), b = queue.submit(job({3, 4}, 3));
+        const auto start = std::chrono::steady_clock::now();
+        session.runtime().step(false);
+        const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        check(ms < 1000.0, "arrival gather waited with every slot taken");
+        drain_owner(session.runtime(), queue);
+        drain(a);
+        drain(b);
+    }
+}
+
 int main() {
     try {
         exercise_session();
@@ -600,6 +650,7 @@ int main() {
         exercise_hooks();
         exercise_idle_and_annotate();
         exercise_scheduler();
+        exercise_arrival_gather();
         exercise_compatibility();
         std::cout << "cohort session: concurrent streams, cancellation, reuse, stop and no-prefix policy PASS\n";
         return 0;

@@ -232,39 +232,56 @@ session::StepResult CohortSession::decode(session::KvHandle&, const session::Sam
 void CohortSession::turn(SessionRuntime& owner) {
     // With an idle hook the owner never blocks in the queue: it waits at most idle_interval below.
     bool wait = cohort_.idle() && !owner_.idle;
-    while (owner.live() < slots_ && owner.reserve_ordered(wait, queue_selection_, queue_max_wait_ms_)) {
-        wait = false;
-        const auto& job = owner.reservation()->job;
-        CohortRequest request{++next_request_, job.prompt, job.max_tokens, job.stop_tokens};
-        request.sampling = job_sampling_policy(job.sampling);
-        request.retain = job.cache_retention != CacheRetention::no_store;  // reuse stays the backend's (no_store keeps reads)
-        session::KvHandle handle;
-        try {
-            if (job.sampling.temperature > 0.0 && !token_sampling_enabled(request.sampling))
-                throw std::invalid_argument("temperature is too small to sample with");
-            if (home_ && owner_.turn) request.turn = owner_.turn(job);
-            if (owner_.prepare) owner_.prepare(job, request);
-            handle = owner.activate(0, true).state;
-        } catch (const std::invalid_argument& error) {
-            // a request error (sampling, an owner prepare refusal): HTTP 400, not the execution-failure default
-            GenerationStats refused;
-            refused.error_status = 400;
-            refused.error_code = "invalid_request";
-            owner.refuse(std::move(refused), error.what());
-            continue;
+    const bool from_idle = cohort_.idle();
+    std::size_t admitted = 0;
+    const auto admit = [&] {
+        while (owner.live() < slots_ && owner.reserve_ordered(wait, queue_selection_, queue_max_wait_ms_)) {
+            wait = false;
+            ++admitted;
+            const auto& job = owner.reservation()->job;
+            CohortRequest request{++next_request_, job.prompt, job.max_tokens, job.stop_tokens};
+            request.sampling = job_sampling_policy(job.sampling);
+            request.retain = job.cache_retention != CacheRetention::no_store;  // reuse stays the backend's (no_store keeps reads)
+            session::KvHandle handle;
+            try {
+                if (job.sampling.temperature > 0.0 && !token_sampling_enabled(request.sampling))
+                    throw std::invalid_argument("temperature is too small to sample with");
+                if (home_ && owner_.turn) request.turn = owner_.turn(job);
+                if (owner_.prepare) owner_.prepare(job, request);
+                handle = owner.activate(0, true).state;
+            } catch (const std::invalid_argument& error) {
+                // a request error (sampling, an owner prepare refusal): HTTP 400, not the execution-failure default
+                GenerationStats refused;
+                refused.error_status = 400;
+                refused.error_code = "invalid_request";
+                owner.refuse(std::move(refused), error.what());
+                continue;
+            }
+            requests_.emplace(request.id, handle);
+            request.cancelled = [&owner, handle] { return owner.ticket_cancelled(handle); };
+            const auto prompt_size = static_cast<std::uint64_t>(request.prompt.size());
+            request.prefilled = [&owner, handle, prompt_size](std::uint64_t rows) {
+                owner.publish_progress(handle, {GenerationPhase::prefill, rows, 0U, prompt_size});
+            };
+            request.publish = [&owner, handle, prompt_size](std::span<const std::uint32_t> ids) {
+                owner.publish_progress(handle, {GenerationPhase::decode, prompt_size, 0U, prompt_size});
+                return owner.publish(handle, ids);
+            };
+            owner.notify_admitted(handle);
+            cohort_.submit(std::move(request));
         }
-        requests_.emplace(request.id, handle);
-        request.cancelled = [&owner, handle] { return owner.ticket_cancelled(handle); };
-        const auto prompt_size = static_cast<std::uint64_t>(request.prompt.size());
-        request.prefilled = [&owner, handle, prompt_size](std::uint64_t rows) {
-            owner.publish_progress(handle, {GenerationPhase::prefill, rows, 0U, prompt_size});
-        };
-        request.publish = [&owner, handle, prompt_size](std::span<const std::uint32_t> ids) {
-            owner.publish_progress(handle, {GenerationPhase::decode, prompt_size, 0U, prompt_size});
-            return owner.publish(handle, ids);
-        };
-        owner.notify_admitted(handle);
-        cohort_.submit(std::move(request));
+    };
+    admit();
+    // Arrival gather (CohortSessionHooks::arrival_gather): a burst reaching an idle cohort starts as one prompt group.
+    if (from_idle && admitted > 0U && owner_.arrival_gather.count() > 0) {
+        auto deadline = std::chrono::steady_clock::now() + owner_.arrival_gather;
+        while (owner.live() < slots_ && std::chrono::steady_clock::now() < deadline) {
+            queue_.wait_for_work_until(deadline);
+            const auto before = admitted;
+            admit();
+            if (admitted == before) break;  // the deadline, a blocked head or control work: start now
+            deadline = std::chrono::steady_clock::now() + owner_.arrival_gather;
+        }
     }
     if (!cohort_.idle()) {
         if (owner_.scheduler_admin) apply_scheduler();

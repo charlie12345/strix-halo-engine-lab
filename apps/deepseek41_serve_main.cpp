@@ -4392,6 +4392,7 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
     cc.row_limit = fwd.row_limit();
     cc.window_rows = BatchForward::max_rows;
     cc.max_draft = a.no_spec ? 0U : BatchForward::max_rows - 1U;
+    if (a.prefix_cache_mb != 0U && a.prefix_block % BatchForward::max_rows == 0U) cc.prefix_block = a.prefix_block;
     if (group_pair.policy.groups()) {
         cc.group = group_pair.capacity;
         cc.group_policy = group_pair.policy;

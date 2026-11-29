@@ -192,6 +192,10 @@ struct CohortDecoder::Lane {
     bool first_due = false;           // whole prompt restored: the first id is due from the restored last row
     bool riding = false;              // the prompt is served inside decode forwards (CohortConfig::forward_prompts)
     bool home_read = false;           // the shared KV home saw the lane's prompt boundary (CohortLaneHome::prompt_read)
+    // CohortConfig::burst_prefix_rows: the shared boundary a waiting request restores (0 = none) and whether the lane
+    // reached it (checkpoint handed to the home, or the lane read past it in one pass).
+    std::uint64_t share_at = 0;
+    bool share_done = false;
     // Bounded slices (prompt_slice_decoding): the rows [region_start, region_end) the unbounded schedule passes in one
     // call and the end of the backend chunk being read (prompt_read units).
     std::uint64_t region_start = 0, region_end = 0, chunk_end = 0;
@@ -288,6 +292,10 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config) : back
     // the engine's burst admission data, or the A/B switch (0 = off, 1 = on); scheduling only
     config_.burst_admission =
         env_number<unsigned>("STRIX_SERVE_BURST_ADMISSION", config_.burst_admission ? 1U : 0U, 0U, 1U) != 0U;
+    // the engine's burst prefix sharing data, or the A/B switch (0 = off; rows otherwise); scheduling only
+    config_.burst_prefix_rows = env_number<std::uint32_t>("STRIX_SERVE_BURST_PREFIX_ROWS", config_.burst_prefix_rows, 0U,
+                                                          std::numeric_limits<std::uint32_t>::max());
+    if (config_.burst_prefix_rows != 0U && config_.burst_prefix_align == 0U) config_.burst_prefix_align = 1U;
     // the engine's select-by-live data, or the A/B switch (0 = off, 1 = on); scheduling only
     config_.lane_speculation.select_by_live =
         env_number<unsigned>("STRIX_SERVE_LANE_SELECT_BY_LIVE", config_.lane_speculation.select_by_live ? 1U : 0U, 0U,
@@ -450,6 +458,33 @@ double CohortDecoder::timeline_now_ms() {
     return fake_clock_ms_ > 0.0 ? fake_now_ : now_ms();
 }
 
+bool CohortDecoder::burst_prefix_wait(const CohortRequest& request) {
+    // the cut is a piece end of the unbounded schedule only (bounded slices keep their own chunk bookkeeping)
+    if (config_.burst_prefix_rows == 0U || config_.lane_home == nullptr || config_.prompt_slice_decoding != 0U ||
+        !request.reuse || request.turn || request.prompt.size() < 2U)
+        return false;
+    const std::uint64_t align = std::max<std::uint32_t>(config_.burst_prefix_align, 1U);
+    const auto& p = request.prompt;
+    for (auto& slot : lanes_) {
+        if (!slot) continue;
+        Lane& l = *slot;
+        if (l.share_done || l.riding || !l.request.retain || l.request.turn) continue;
+        const auto& q = l.request.prompt;
+        // the rows both prompts share, leaving each its last prompt token, cut down to the alignment
+        const std::size_t limit = std::min(p.size(), q.size()) - 1U;
+        std::size_t shared = 0;
+        while (shared < limit && p[shared] == q[shared]) ++shared;
+        const std::uint64_t boundary = shared / align * align;
+        if (boundary < config_.burst_prefix_rows || boundary <= l.prompt_start) continue;
+        if (l.share_at == 0U) {
+            if (l.prompt_read > boundary) continue;  // read past it already: nothing to hand over
+            l.share_at = boundary;
+        }
+        if (boundary >= l.share_at) return true;  // its checkpoint at share_at matches this prompt
+    }
+    return false;
+}
+
 // Join at the step boundary using the configured queue policy, while a lane is free and the
 // reserved bytes fit. An aged request that does not fit blocks younger ones (no starvation by smaller requests).
 void CohortDecoder::admit() {
@@ -467,7 +502,12 @@ void CohortDecoder::admit() {
     while (!waiting_.empty()) {
         auto free = std::find_if(lanes_.begin(), lanes_.end(), [](const auto& l) { return !l; });
         if (free == lanes_.end()) return;
-        const auto fits = [&](const Waiting& w) {
+        const auto fits = [&](Waiting& w) {
+            if (burst_prefix_wait(w.request)) {
+                if (!w.share_wait) ++burst_prefix_waits_;
+                w.share_wait = true;
+                return false;
+            }
             return config_.memory_budget == 0U || w.bytes <= config_.memory_budget - used_bytes_;
         };
         const auto policy = config_.admission_max_wait_ms > 0.0 &&
@@ -714,6 +754,21 @@ void CohortDecoder::step(std::uint64_t external_queued) {
             std::span<const std::uint32_t>(l->request.prompt.data(), static_cast<std::size_t>(l->prompt_read)));
     };
     for (std::size_t i = 0; i < lanes_.size(); ++i) home_boundary(i);
+    // CohortConfig::burst_prefix_rows: a lane at its shared boundary (every row before it read, none after) hands the
+    // home a checkpoint there; a lane past it, riding, or done with its prompt hands nothing (the waiting requests are
+    // then admitted and look up whatever the home holds).
+    const auto share_boundary = [&](std::size_t index) {
+        Lane* l = lanes_[index].get();
+        if (l == nullptr || l->share_at == 0U || l->share_done) return;
+        if (l->prompt_read < l->share_at && !l->riding && l->prompt_left() != 0) return;
+        l->share_done = true;
+        if (l->prompt_read != l->share_at || l->position != l->prompt_read || config_.lane_home == nullptr) return;
+        config_.lane_home->prompt_read(
+            static_cast<std::uint32_t>(index), l->request,
+            std::span<const std::uint32_t>(l->request.prompt.data(), static_cast<std::size_t>(l->share_at)));
+        ++burst_prefix_checkpoints_;
+    };
+    for (std::size_t i = 0; i < lanes_.size(); ++i) share_boundary(i);
     auto& round = *step_scratch_;
     ++steps_;
     const double step_start_ms = config_.trace_steps ? now_ms() : 0.0;
@@ -986,6 +1041,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
             m.position += rows;
             if (m.request.prefilled) m.request.prefilled(m.prompt_read);
             home_boundary(static_cast<std::size_t>(i));
+            share_boundary(static_cast<std::size_t>(i));  // a group pass reads past any shared boundary
         }
         for (const auto i : group) emit_first(static_cast<std::uint32_t>(i));
     } else if (!plan.prompt.empty()) {
@@ -995,6 +1051,10 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         prompt_rows = config_.prompt_slice_decoding == 0U
             ? prompt_slice_rows(want, units[0], l.prompt_left(), backend_.prompt_tail_rows())
             : piece_rows(l, want, full_slice, bounded_regime, gap_bounded, over);
+        // a waiting request restores this lane's shared boundary (CohortConfig::burst_prefix_rows): the piece ends there
+        if (config_.prompt_slice_decoding == 0U && l.share_at != 0U && !l.share_done && l.prompt_read < l.share_at &&
+            l.prompt_read + prompt_rows > l.share_at)
+            prompt_rows = l.share_at - l.prompt_read;
         account_gap(prompt_rows, over);  // a piece the target cannot hold (the floor, a piece above the grant)
         // a call of ONE backend pass (a chunk or a piece of one) prices the next piece; a region of two chunks (alone,
         // 8192 + 16) carries two fixed costs and is not a sample
@@ -1027,6 +1087,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         l.position += prompt_rows;
         if (l.request.prefilled) l.request.prefilled(l.prompt_read);
         home_boundary(plan.prompt.front().lane);
+        share_boundary(plan.prompt.front().lane);
         emit_first(plan.prompt.front().lane);
     }
     for (auto& [l, error] : first_done) finish(*l, std::move(error));

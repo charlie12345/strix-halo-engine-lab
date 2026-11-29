@@ -506,6 +506,15 @@ struct CohortConfig {
     // them runs no thin passes during the admission and no staggered tail. Once any lane has run a decode pass the
     // plan is the planner's. Scheduling only: every lane's ids are those of its solo run.
     bool burst_admission = false;
+    // Prefix sharing inside a burst (the engine's data; needs a shared KV home in prompt mode and the unbounded
+    // prompt schedule; STRIX_SERVE_BURST_PREFIX_ROWS=0 is the off switch): a waiting request whose prompt shares at
+    // least burst_prefix_rows rows (cut down to a multiple of burst_prefix_align, leaving each prompt its last token)
+    // with a live lane that has not read that far waits at admission. That lane's prompt piece ends at the shared
+    // boundary, the home keeps a checkpoint there (CohortLaneHome::prompt_read), and the waiting request is then
+    // admitted and restores it instead of reading the same rows again. Scheduling only: a restored lane's ids are
+    // those of its solo run when the backend continues a state bitwise at an aligned boundary (the alignment's job).
+    std::uint32_t burst_prefix_rows = 0;
+    std::uint32_t burst_prefix_align = 0;
     std::uint64_t short_first_rows = 2048;
     // Grouped prompts: whole short prompts ready together share one backend pass when the backend's capacity admits
     // it. A group never carries more rows than one prompt slice, so it never widens the decode gap of a slice.
@@ -644,6 +653,10 @@ public:
     // Grouped prompt passes run and the prompts they served.
     [[nodiscard]] std::uint64_t prompt_groups() const noexcept { return prompt_groups_; }
     [[nodiscard]] std::uint64_t grouped_prompts() const noexcept { return grouped_prompts_; }
+    // Prefix sharing inside a burst (CohortConfig::burst_prefix_rows): admissions that waited for a live lane's shared
+    // boundary, and the boundary checkpoints those lanes handed to the KV home.
+    [[nodiscard]] std::uint64_t burst_prefix_waits() const noexcept { return burst_prefix_waits_; }
+    [[nodiscard]] std::uint64_t burst_prefix_checkpoints() const noexcept { return burst_prefix_checkpoints_; }
     // Prompt rows served inside decode forwards (CohortConfig::forward_prompts), and the forwards that carried them.
     [[nodiscard]] std::uint64_t forward_prompt_rows() const noexcept { return forward_prompt_rows_; }
     [[nodiscard]] std::uint64_t forward_prompt_passes() const noexcept { return forward_prompt_passes_; }
@@ -688,7 +701,11 @@ private:
         double submit_ms = 0;
         unsigned skips = 0;
         std::uint64_t order = 0, bytes = 0;
+        bool share_wait = false;  // counted once in burst_prefix_waits
     };
+    // CohortConfig::burst_prefix_rows: true = the waiting request waits for a live lane's shared boundary checkpoint
+    // (that lane's share_at is set here).
+    [[nodiscard]] bool burst_prefix_wait(const CohortRequest& request);
     double now_ms();
     void admit();
     void timeline(std::string_view kind, const Lane&, std::uint64_t rows, double start_ms,
@@ -716,6 +733,7 @@ private:
     std::unique_ptr<StepScratch> step_scratch_;
     std::uint64_t order_ = 0, steps_ = 0, rows_ = 0, used_bytes_ = 0;
     std::uint64_t admission_blocked_ = 0;
+    std::uint64_t burst_prefix_waits_ = 0, burst_prefix_checkpoints_ = 0;
     std::uint64_t prompt_groups_ = 0, grouped_prompts_ = 0, gap_overshoots_ = 0;
     std::uint64_t forward_prompt_rows_ = 0, forward_prompt_passes_ = 0;
     std::uint64_t prefill_passes_ = 0, prefill_rows_ = 0, decode_passes_ = 0, timeline_sequence_ = 0;
@@ -731,6 +749,8 @@ private:
     struct LaneRegime;
     std::vector<std::unique_ptr<LaneRegime>> lane_regimes_;  // index = live lanes of the step
     std::uint64_t lane_select_steps_[2] = {0, 0};
+    std::vector<std::unique_ptr<RoundRegime>> round_regimes_;  // index = decoding lanes of the round
+    std::uint64_t round_arm_rounds_[3] = {};
     CycleLedger::FitSums sums_{};  // observed decode steps: y = ms, r = physical rows, l = lanes (CycleLedger::fit)
 };
 

@@ -55,6 +55,10 @@ struct CohortDecoderConfig {
     // Grouped whole prompts: the pair's agreed device prefill group capacity and policy (members < 2 = solo prompts).
     ::strix::serve::PrefillGroupCapacity group{0U};
     ::strix::serve::PrefillGroupPolicy group_policy{};
+    // Prefix sharing inside a burst (CohortConfig::burst_prefix_rows): the boundary alignment of a shared prompt
+    // prefix (the prefix cache block of the private lead, --prefix-block; a multiple of window_rows, so the device
+    // prefill continues the restored state at a window boundary); 0 = off (no KV home).
+    std::uint32_t prefix_block = 0;
 };
 
 template <class Ops>
@@ -277,6 +281,10 @@ private:
     // grouped whole short prompts (the private lead's prefill_group): the agreed policy, off without a group capacity
     config.prompt_group = c.group_policy;
     if (c.group.members < 2U) config.prompt_group.mode = ::strix::serve::PrefillGroupPolicy::Mode::off;
+    // requests of a burst sharing a prompt prefix (the same document, edit C8): the first reads it, the others restore
+    // its checkpoint at the last shared block boundary (the private lead served them from its prefix cache)
+    config.burst_prefix_rows = c.prefix_block;
+    config.burst_prefix_align = c.prefix_block;
     return config;
 }
 

@@ -446,12 +446,16 @@ __global__ __launch_bounds__(strix::dense_rows_wave::kLanes * strix::dense_rows_
 template <typename Input, WeightKind Kind>
 __global__ __launch_bounds__(kThreads) void dense_rows_tile_kernel(
     const Input* x, std::uint32_t x_stride, const void* weights, std::uint32_t width, std::uint32_t outputs,
-    std::uint32_t rows, float* out, std::uint32_t out_stride) {
+    std::uint32_t rows, float* out, std::uint32_t out_stride, std::uint32_t band) {
     namespace drt = strix::dense_rows_tile;
     static_assert(drt::kLanes == kThreads, "the rows tile keeps the single-row lane count");
     __shared__ float scratch[drt::kTreeValues * drt::kLanes];
     const auto lane = static_cast<std::uint32_t>(threadIdx.x);
-    const auto bx = static_cast<std::uint32_t>(blockIdx.x), by = static_cast<std::uint32_t>(blockIdx.y);
+    // banded launch order (strix/dense_rows_tile.hpp tile_of): which tile this block computes, never its bits
+    const drt::Tile tile = drt::tile_of(static_cast<std::uint32_t>(blockIdx.y) * static_cast<std::uint32_t>(gridDim.x) +
+                                            static_cast<std::uint32_t>(blockIdx.x),
+                                        {static_cast<std::uint32_t>(gridDim.x), static_cast<std::uint32_t>(gridDim.y)}, band);
+    const std::uint32_t bx = tile.x, by = tile.y;
     std::uint32_t wrow[drt::kOut];
     const Input* xrow[drt::kRows];
 #pragma unroll
@@ -1377,8 +1381,15 @@ void launch_dense_rows_typed(const HipDenseRowsView& v, hipStream_t stream) {
     if (v.rows > 1 && !v.row_loop) {
         const auto g = strix::dense_rows_tile::grid(v.rows, v.outputs);
         if (g.y > 65535U) throw std::invalid_argument("HIP dense rows: too many rows for one rows-tile launch");
+        if (std::uint64_t{g.x} * g.y > std::numeric_limits<std::uint32_t>::max())
+            throw std::invalid_argument("HIP dense rows: too many tiles for one rows-tile launch");
+        // banded tile order (same bits): STRIX_DENSE_ROWS_BAND = activation bytes per band, 0 = the plain order
+        static const std::uint64_t band_bytes =
+            strix::env_bytes("STRIX_DENSE_ROWS_BAND", strix::dense_rows_tile::kBandBytes, 0U, std::uint64_t{1} << 30U);
+        const std::uint32_t band =
+            band_bytes == 0U ? 1U : strix::dense_rows_tile::band_tiles(g.y, std::uint64_t{v.width} * sizeof(Input), band_bytes);
         STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(dense_rows_tile_kernel<Input, Kind>), dim3(g.x, g.y), dim3(kThreads), 0, stream,
-            static_cast<const Input*>(v.x), x_stride, v.weights, v.width, v.outputs, v.rows, v.out, out_stride);
+            static_cast<const Input*>(v.x), x_stride, v.weights, v.width, v.outputs, v.rows, v.out, out_stride, band);
         check_hip(hipGetLastError(), "HIP dense rows tile launch");
         return;
     }

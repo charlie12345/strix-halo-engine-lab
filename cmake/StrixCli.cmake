@@ -107,6 +107,13 @@ function(strix_add_cli)
         strix_target_warnings(strix-loop-plan-tests)
         add_test(NAME strix-loop-plan-tests COMMAND strix-loop-plan-tests "${root}")
         set_tests_properties(strix-loop-plan-tests PROPERTIES LABELS "cpu;profile")
+        # Loop adapter sidecar map (safetensors header roles over a GGUF base) + LoRA host reference.
+        add_executable(strix-loop-adapter-tests "${root}/tests/loop_adapter_tests.cpp")
+        target_include_directories(strix-loop-adapter-tests PRIVATE "${root}/include")
+        target_compile_features(strix-loop-adapter-tests PRIVATE cxx_std_20)
+        strix_target_warnings(strix-loop-adapter-tests)
+        add_test(NAME strix-loop-adapter-tests COMMAND strix-loop-adapter-tests)
+        set_tests_properties(strix-loop-adapter-tests PROPERTIES LABELS "cpu;profile")
         find_package(Python3 COMPONENTS Interpreter QUIET)
         if(Python3_Interpreter_FOUND)
             add_test(NAME strix-all-on-export-check

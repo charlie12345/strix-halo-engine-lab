@@ -223,8 +223,13 @@ void models(const std::filesystem::path& root) {
             check(std::get<std::string>(def->data) != "quality", "no model defaults to quality");
         if (entry.path().filename() == "inkling2-mini.toml")
             check(s.declared && s.native().order() == "0..5, (6..17)*3, 18..23" && d.passes == 3, "Inkling native loop");
+        else if (entry.path().filename() == "qwen3.8-27b.toml")
+            check(s.declared && s.passes_native == 1 && s.native().order() == "0..63" && d.passes == 1 &&
+                      s.plan(4).order() == "0..23, (24..39)*4, 40..63" && s.adapter == "ckpt_200.safetensors" &&
+                      s.drafter_covers(4) && !s.drafter_covers(3),
+                  "Qwen 27B: flat native, optional adapter loop 24..39");
         else
-            check(!s.declared, "only Inkling declares [loop] today");
+            check(!s.declared, "only Inkling and Qwen 27B declare [loop] today");
     }
     check(seen >= 8, "model specs found");
 }

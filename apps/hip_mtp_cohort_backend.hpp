@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -43,8 +44,11 @@ public:
         return cohort_draft_rows_by_live(std::max(cohort_priced_rows(), 2U * lanes), kOwnerRows, lanes);
     }
 
-    HipMtpCohortBackend(MtpBatchRunner& runner, std::uint32_t max_positions)
-        : runner_(runner), lanes_(static_cast<std::uint32_t>(runner.slots())), max_positions_(max_positions),
+    // The request's constraint (the HTTP layer's per-request MtpConstraintRow over the same ConstraintSelection as the
+    // decoder's selection transaction), by request id; null = the request is not served with an in-pass selection.
+    using ConstraintOf = std::function<std::shared_ptr<MtpConstraintRow>(std::uint64_t request_id)>;
+    HipMtpCohortBackend(MtpBatchRunner& runner, std::uint32_t max_positions, ConstraintOf constraint_of = {})
+        : constraint_of_(std::move(constraint_of)), runner_(runner), lanes_(static_cast<std::uint32_t>(runner.slots())), max_positions_(max_positions),
           state_(lanes_) {
         if (lanes_ == 0U || max_positions_ < kOwnerRows) throw std::invalid_argument("cohort backend: slots and context");
         runner_.use_external_scheduler();
@@ -77,12 +81,12 @@ public:
         if (st.prompt.size() != prompt_tokens) throw std::logic_error("cohort backend: prompt slices exceed the prompt");
         if (trace()) std::fprintf(stderr, "cohort backend: lane %u prompt %zu rows\n", lane, st.prompt.size());
         try {
-            runner_.lane_prompt(lane, st.prompt);
+            runner_.lane_prompt(lane, st.prompt, st.sampler, st.constraint);
         } catch (...) {
             report("prefill");
             throw;
         }
-        if (!runner_.lane(lane).greedy) throw std::logic_error("cohort backend: the lane has no greedy MTP runtime");
+        lane_ready(lane);
     }
     // Grouped whole prompts (serve::plan_prefill_group): the runner's own prompt groups (segmented tiled blocks and
     // serial-suffix window cohorts, MtpBatchRunner::lane_prompt_group); every member's bits equal its lone prompt.
@@ -103,12 +107,58 @@ public:
             st.open = false;
             indices.push_back(m.lane);
         }
-        for (const auto i : indices) prompts.emplace_back(state_[i].prompt);
+        std::vector<std::shared_ptr<TokenSampler>> samplers;
+        std::vector<std::shared_ptr<MtpConstraintRow>> constraints;
+        for (const auto i : indices) {
+            prompts.emplace_back(state_[i].prompt);
+            samplers.push_back(state_[i].sampler);
+            constraints.push_back(state_[i].constraint);
+        }
         if (trace()) std::fprintf(stderr, "cohort backend: prompt group of %zu lanes\n", indices.size());
-        guarded("prefill_group", [&] { runner_.lane_prompt_group(indices, prompts); });
+        guarded("prefill_group", [&] { runner_.lane_prompt_group(indices, prompts, samplers, constraints); });
+        for (const auto i : indices) lane_ready(static_cast<std::uint32_t>(i));
     }
     [[nodiscard]] std::uint32_t prefill_top(std::uint32_t lane) override {
         return runner_.lane(lane).pending.predicted_token();
+    }
+
+    // Sampled requests (serve::CohortBackend::bind_sampler): the decoder's sampler becomes the slot's request sampler,
+    // as the batched route's own admission sets it. The engine then draws on the device exactly as that route does:
+    // the prompt's final row through the tiled prompt's final sampler, every verify window through the window
+    // verifier's sampled selection (all rows at once, the coupled stopping rule, drafted distributions), counting each
+    // decision once on this sampler. sample_final / sample_row hand the decoder those ids; they never draw again.
+    void bind_sampler(std::uint32_t lane, const std::shared_ptr<TokenSampler>& sampler) override {
+        state_.at(lane).sampler = sampler;
+    }
+    // Constrained requests (serve::CohortBackend::bind_selection): as on the batched route, the prompt's final row
+    // selects through the request's MtpConstraintRow (committed with the prompt) and every verify window runs the
+    // decoder's transaction inside the pass (HipMtpCohortVerifyRequest::transaction: reset, expect, row selection on
+    // the device's logits, decided prefix); commit seals it and the receipt is published once the rows are committed.
+    bool bind_selection(std::uint32_t lane, std::uint64_t request_id,
+                        const std::shared_ptr<MtpSelectionTransaction>& selection) override {
+        auto& st = state_.at(lane);
+        st.constraint = constraint_of_ ? constraint_of_(request_id) : nullptr;
+        st.selection = st.constraint ? selection : nullptr;
+        return st.constraint != nullptr;
+    }
+    [[nodiscard]] PassSelection pass_selection(std::uint32_t lane) override {
+        const auto& st = state_.at(lane);
+        if (!st.selection || !step_) throw std::logic_error("cohort backend: a pass selection outside its window");
+        return {st.selected, st.refusal};
+    }
+    [[nodiscard]] bool samples_on_device() const override { return true; }
+    [[nodiscard]] bool reads_window_rows() const override { return true; }
+    std::uint32_t sample_final(std::uint32_t lane, TokenSampler& sampler, std::uint64_t position) override {
+        const auto& st = state_.at(lane);
+        if (st.sampler.get() != &sampler) throw std::logic_error("cohort backend: a sample of a lane without its sampler");
+        if (!step_) return prefill_top(lane);  // the prompt's final row, drawn by the tiled prompt
+        return sample_row(lane, 0U, sampler, position);
+    }
+    std::uint32_t sample_row(std::uint32_t lane, std::uint32_t row, TokenSampler& sampler, std::uint64_t) override {
+        const auto& st = state_.at(lane);
+        if (st.sampler.get() != &sampler || !step_) throw std::logic_error("cohort backend: a window sample outside its window");
+        if (row >= st.decided.size()) throw std::logic_error("cohort backend: a window row the device sampling did not decide");
+        return st.decided[row];
     }
 
     [[nodiscard]] bool device_drafts() const override { return true; }
@@ -160,8 +210,22 @@ public:
                 if (g.rows - 1U > st.drafts.size() ||
                     !std::equal(first, first + static_cast<std::ptrdiff_t>(g.rows - 1U), st.drafts.begin()))
                     throw std::logic_error("cohort backend: the verify rows are not the lane's drafts");
-                st.candidates = st.drafts;
-                st.candidate_p = st.probabilities.size() == st.drafts.size() ? st.probabilities : std::vector<float>{};
+                st.decided.clear();
+                st.selected = 0;
+                st.refusal.clear();
+                if (st.sampler || st.selection) {
+                    // A sampled window decides at most the decoder's rows: candidates (and their distributions) stop
+                    // there, so the device sampler draws and counts exactly the rows the decoder may keep.
+                    const auto n = static_cast<std::ptrdiff_t>(g.rows - 1U);
+                    st.candidates.assign(st.drafts.begin(), st.drafts.begin() + n);
+                    if (st.probabilities.size() >= st.candidates.size())
+                        st.candidate_p.assign(st.probabilities.begin(), st.probabilities.begin() + n);
+                    else
+                        st.candidate_p.clear();
+                } else {
+                    st.candidates = st.drafts;
+                    st.candidate_p = st.probabilities.size() == st.drafts.size() ? st.probabilities : std::vector<float>{};
+                }
                 first_row_[i] = static_cast<std::uint32_t>(off);
                 off += g.rows;
                 if (st.candidates.empty()) continue;  // a lane without drafts verifies alone (below)
@@ -179,11 +243,22 @@ public:
                 if (!state_[lane].candidates.empty()) continue;
                 auto& slot = runner_.lane(lane);
                 auto& r = *slot.greedy;
+                auto& st = state_[lane];
                 auto verified = r.window_verifier()->verify(r.target_session(), r.target_dispatcher(), slot.pending, {},
-                                                            max_positions_, {});
+                                                            max_positions_, {}, {}, {}, {}, st.selection.get());
+                if (st.selection) {
+                    // a lone constrained row: decided, or refused by the policy (no row)
+                    st.selected = static_cast<std::uint32_t>(verified.emitted_tokens.size());
+                    if (st.selected > 1U) throw std::logic_error("cohort backend: a lone pending row decided more than one row");
+                    if (verified.selection_failure) st.refusal = *verified.selection_failure;
+                    if (st.selected != 0U) top[first_row_[i]] = verified.emitted_tokens.front();
+                    solo_[i].emplace(std::move(verified));
+                    continue;
+                }
                 if (verified.emitted_tokens.size() != 1U)
                     throw std::logic_error("cohort backend: a lone pending row did not decide exactly one row");
                 top[first_row_[i]] = verified.emitted_tokens.front();
+                if (state_[lane].sampler) state_[lane].decided.assign(1U, verified.emitted_tokens.front());
                 solo_[i].emplace(std::move(verified));
             }
             requests_.clear();
@@ -204,6 +279,22 @@ public:
             for (std::size_t a = 0; a < requests_.size(); ++a) {
                 const auto i = request_group_[a];
                 const auto selected = HipMtpWindowVerifier::selected(*pass_, a);
+                auto& st = state_[groups_[i].lane];
+                if (st.sampler) {
+                    // device sampling decides a prefix (it stops after a rejected draft); the decoder asks no further
+                    if (selected.empty()) throw std::logic_error("cohort backend: a sampled window decided no row");
+                    const auto n = std::min<std::size_t>(selected.size(), groups_[i].rows);
+                    st.decided.assign(selected.begin(), selected.begin() + static_cast<std::ptrdiff_t>(n));
+                    std::copy_n(st.decided.begin(), n, top.begin() + first_row_[i]);
+                    continue;
+                }
+                if (st.selection) {
+                    // the selection's decided prefix (rows after a corrected draft are not decided), or its refusal
+                    st.selected = static_cast<std::uint32_t>(std::min<std::size_t>(selected.size(), groups_[i].rows));
+                    if (const auto failure = HipMtpWindowVerifier::selection_failure(*pass_, a)) st.refusal = *failure;
+                    std::copy_n(selected.begin(), st.selected, top.begin() + first_row_[i]);
+                    continue;
+                }
                 if (selected.size() < groups_[i].rows) throw std::logic_error("cohort backend: undecided window rows");
                 std::copy_n(selected.begin(), groups_[i].rows, top.begin() + first_row_[i]);
             }
@@ -221,7 +312,9 @@ public:
                 std::vector<std::uint32_t> keep(requests_.size());
                 for (std::size_t a = 0; a < requests_.size(); ++a) {
                     const auto i = request_group_[a];
-                    keep[a] = std::clamp<std::uint32_t>(accept[i], 1U, groups_[i].rows);  // the pending row is always consumed
+                    const auto& st = state_[groups_[i].lane];
+                    keep[a] = st.selection ? std::min(accept[i], st.selected)  // a refused window keeps no row
+                                           : std::clamp<std::uint32_t>(accept[i], 1U, groups_[i].rows);  // the pending row is always consumed
                 }
                 auto verified = HipMtpWindowVerifier::commit_cohort(std::move(pass_), keep);
                 std::vector<std::uint32_t> last(requests_.size(), 0U);
@@ -241,7 +334,7 @@ public:
                 if (!solo_[i]) continue;
                 if (accept[i] != 1U) throw std::logic_error("cohort backend: a lone pending row keeps exactly one row");
                 const auto lane = groups_[i].lane;
-                const auto last = solo_[i]->emitted_tokens.back();
+                const auto last = solo_[i]->emitted_tokens.empty() ? 0U : solo_[i]->emitted_tokens.back();
                 auto& slot = runner_.lane(lane);
                 publish(lane, slot.greedy->finish_cycle(slot.pending, std::move(*solo_[i]), max_positions_, {}), last);
             }
@@ -258,6 +351,13 @@ public:
         auto& st = state_.at(lane);
         st.open = false;  // an open draft cycle ends with the request's greedy runtime
         st.prompt.clear();
+        st.sampler.reset();
+        st.decided.clear();
+        st.distributions.clear();
+        st.constraint.reset();
+        st.selection.reset();
+        st.selected = 0;
+        st.refusal.clear();
         if (trace()) std::fprintf(stderr, "cohort backend: lane %u release\n", lane);
         runner_.lane_release(lane);
     }
@@ -273,6 +373,13 @@ private:
         std::vector<float> probabilities;           // their draft probabilities
         std::vector<std::uint32_t> candidates;      // the rows the decoder verifies (a prefix of drafts)
         std::vector<float> candidate_p;
+        std::vector<TokenDraft> distributions;      // a sampled lane's draft distributions (one per draft)
+        std::shared_ptr<TokenSampler> sampler;      // the decoder's sampler of a sampled request (bind_sampler)
+        std::vector<std::uint32_t> decided;         // ids the last verify sampled on the device (sampled lanes)
+        std::shared_ptr<MtpConstraintRow> constraint;         // the request's prompt-row selection (bind_selection)
+        std::shared_ptr<MtpSelectionTransaction> selection;  // the decoder's window selection, run in the pass
+        std::uint32_t selected = 0;                 // rows the last verify's selection decided
+        std::string refusal;                        // its refusal (no row decided)
     };
 
     // The pass plan of the shared lanes (group index, prefix-owner rows), as the engine's budget cohorts plan one
@@ -286,8 +393,10 @@ private:
             auto& slot = runner_.lane(lane);
             auto& st = state_[lane];
             auto& r = *slot.greedy;
+            const auto distributions = st.sampler ? std::span<const TokenDraft>(st.distributions).first(st.candidates.size())
+                                                  : std::span<const TokenDraft>{};
             requests_.push_back({r.window_verifier(), &r.target_session(), &slot.pending, st.candidates,
-                                 st.candidate_p, max_positions_, {}, rows, {}, nullptr});
+                                 st.candidate_p, max_positions_, {}, rows, distributions, st.selection.get()});
             request_group_.push_back(i);
         };
         const auto alone = [&](std::size_t k, std::uint32_t rows) {
@@ -394,7 +503,13 @@ private:
             st.open = open[m];
             const auto drafted = r->drafted_candidates();
             const auto p = r->drafted_probabilities();
-            const auto n = std::min<std::size_t>(drafted.size(), members_[m].maximum_candidates);
+            auto n = std::min<std::size_t>(drafted.size(), members_[m].maximum_candidates);
+            if (st.sampler) {
+                // a sampled window verifies drafts with their distributions only (none without sampled speculation)
+                const auto d = r->drafted_distributions();
+                n = std::min(n, d.size());
+                st.distributions.assign(d.begin(), d.begin() + static_cast<std::ptrdiff_t>(n));
+            }
             st.drafts.assign(drafted.begin(), drafted.begin() + static_cast<std::ptrdiff_t>(n));
             st.probabilities.assign(p.begin(), p.begin() + static_cast<std::ptrdiff_t>(std::min(n, p.size())));
             if (!st.open) throw std::logic_error("cohort backend: a lane's cycle did not open (EOS pending)");
@@ -424,13 +539,28 @@ private:
             std::fprintf(stderr, "cohort backend: %s failed\n", phase);
         }
     }
-    // A verified window's end: the lane's next pending row (its predicted token = the last kept id).
+    // A verified window's end: the lane's next pending row (its predicted token = the last kept id). A constrained
+    // window's sealed receipt is published here, once its rows are committed (the batched route's apply()); a refused
+    // window kept no row and its pending row is unchanged.
     void publish(std::uint32_t lane, HipMtpGreedyCycleResult result, std::uint32_t last) {
         auto& slot = runner_.lane(lane);
         state_[lane].open = false;
+        if (result.selection_receipt) {
+            result.selection_receipt->publish();
+            result.selection_receipt.reset();
+        }
+        const bool kept = !result.emitted_tokens.empty();
         slot.pending = std::move(result.final_target);
-        if (!slot.pending.valid() || slot.pending.predicted_token() != last)
+        if (!slot.pending.valid() || (kept && slot.pending.predicted_token() != last))
             throw std::logic_error("cohort backend: the published pending row differs from the kept selection");
+    }
+    // After a lane's prompt: the request runs on the greedy MTP runtime (a constrained request whose selection
+    // route is not the MTP window, e.g. --http-selection-mtp off, has none and is refused here).
+    void lane_ready(std::uint32_t lane) const {
+        if (runner_.lane(lane).greedy) return;
+        if (state_.at(lane).constraint)
+            throw std::invalid_argument("--serve-route cohort: this constraint's selection route is not the MTP window");
+        throw std::logic_error("cohort backend: the lane has no greedy MTP runtime");
     }
     // A failed step: the pending window (if any) fails its verifiers; every open cycle of the step's lanes fails.
     void abandon() noexcept {
@@ -445,6 +575,7 @@ private:
         }
     }
 
+    ConstraintOf constraint_of_;
     MtpBatchRunner& runner_;
     std::uint32_t lanes_;
     std::uint32_t max_positions_;

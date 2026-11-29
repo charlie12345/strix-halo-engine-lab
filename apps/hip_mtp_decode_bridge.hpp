@@ -1528,11 +1528,17 @@ public:
     // prompt and finish do. lane_prompt: a fresh request state (prepare_slot), the whole tiled prompt and the prompt's
     // end without emission (complete_prompt_state): the slot then holds the pending row (its predicted token is the
     // request's first id) and the request's greedy runtime. lane_release: the slot's request ends (finish).
+    // sampler (a sampled request; null = first-max): the request's sampler as the batched route's own admission sets
+    // it (prepare_slot: the final prompt row draws through it, the predictor drafts with distributions, every later
+    // verify window samples on the device through it with the coupled rule). constraint (a constrained request; null =
+    // none): the request's row selection as that admission sets it (the prompt's final row selects through it and is
+    // committed with the prompt; the caller runs its window transactions).
     [[nodiscard]] Slot& lane(std::size_t index) { return *slots_.at(index); }
     // The lanes are scheduled by the caller (the shared decoder): a prompt's service points never run this runner's
     // own decode rounds or nested prompts on the other slots.
     void use_external_scheduler() noexcept { external_scheduler_ = true; }
-    void lane_prompt(std::size_t index, std::span<const std::uint32_t> prompt) {
+    void lane_prompt(std::size_t index, std::span<const std::uint32_t> prompt, std::shared_ptr<TokenSampler> sampler = {},
+                     std::shared_ptr<MtpConstraintRow> constraint = {}) {
         EngineCall call(engine_call_);
         auto& s = *slots_.at(index);
         if (s.retired) throw std::runtime_error("cohort lane " + std::to_string(index) + " is retired");
@@ -1542,6 +1548,8 @@ public:
         if (s.active) finish(s);
         s.request = {};
         s.request.prompt.assign(prompt.begin(), prompt.end());
+        s.request.sampler = std::move(sampler);
+        s.request.constraint = std::move(constraint);
         MtpServeResult fresh_result;
         fresh_result.service.nest_rows_limit = nest_rows_;
         s.result = std::move(fresh_result);
@@ -1563,8 +1571,12 @@ public:
     // tiled blocks; run_prompt_windows: their serial-suffix windows in one stream of steps; else one unit alone),
     // oldest lane first. Each prompt's units, rows and bits are its own whatever shares a pass (the grouped prefill
     // invariant), so every lane's state equals its lane_prompt. A lane that failed is retired; the call throws then.
-    void lane_prompt_group(std::span<const std::size_t> indices, std::span<const std::span<const std::uint32_t>> prompts) {
-        if (indices.size() != prompts.size() || indices.empty()) throw std::invalid_argument("cohort lane group");
+    void lane_prompt_group(std::span<const std::size_t> indices, std::span<const std::span<const std::uint32_t>> prompts,
+                           std::span<const std::shared_ptr<TokenSampler>> samplers = {},
+                           std::span<const std::shared_ptr<MtpConstraintRow>> constraints = {}) {
+        if (indices.size() != prompts.size() || indices.empty() || (!samplers.empty() && samplers.size() != indices.size()) ||
+            (!constraints.empty() && constraints.size() != indices.size()))
+            throw std::invalid_argument("cohort lane group");
         EngineCall call(engine_call_);
         struct Mode { bool& flag; ~Mode() { flag = false; } } mode{lane_prompting_};
         lane_prompting_ = true;
@@ -1579,6 +1591,8 @@ public:
             if (s.active) finish(s);
             s.request = {};
             s.request.prompt.assign(prompt.begin(), prompt.end());
+            if (!samplers.empty()) s.request.sampler = samplers[k];
+            if (!constraints.empty()) s.request.constraint = constraints[k];
             MtpServeResult fresh_result;
             fresh_result.service.nest_rows_limit = nest_rows_;
             s.result = std::move(fresh_result);

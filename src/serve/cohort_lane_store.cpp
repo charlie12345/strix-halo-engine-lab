@@ -150,10 +150,14 @@ std::uint64_t CohortLaneStore::admit(std::uint32_t lane, const CohortRequest& re
     if (request.turn && turn_mode() && request.turn->metadata.known()) {
         hit = cache_.lookup_turn(prompt, retention_.identity, request.turn->metadata);
         turn = static_cast<bool>(hit);
+        const std::uint64_t align = std::max<std::uint64_t>(backend_.lane_restore_alignment(), 1U);
+        if (hit && hit->state.tokens.size() % align != 0U) hit = {};  // an unaligned end: the shared-rows path cuts it
         if (!hit && backend_.decode_rows_reusable()) {
-            // the follow-up does not extend the whole turn (its template re-rendered the reply): restore the rows it
-            // shares with the turn (positional lane state: a leading part of the captured rows)
+            // the follow-up does not extend the whole turn (its template re-rendered the reply), or the turn ends off
+            // the backend's restore alignment: restore the rows it shares with the turn, cut to that alignment
+            // (positional lane state: a leading part of the captured rows; ids equal the cold run)
             auto [partial, shared] = cache_.lookup_turn_prefix(prompt, retention_.identity, request.turn->metadata);
+            shared -= shared % align;
             if (partial && shared != 0U) {
                 restore_rows_ = shared;
                 bool restored = false;

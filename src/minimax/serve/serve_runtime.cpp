@@ -84,18 +84,8 @@ struct CohortNative {
     void import_state(std::uint32_t slot, std::uint64_t rows, std::uint64_t captured, std::span<const std::uint8_t> bytes) {
         if (rows > captured || bytes.size() != static_cast<std::size_t>(captured) * mm::Engine::kStateRowBytes)
             throw std::invalid_argument("MiniMax cohort route: slot state size");
-        if (rows == captured) {
-            run.eng.import_rows(slot, 0, rows, bytes.data());
-        } else {
-            // per layer: its first `rows` rows of the `captured` (the export layout is layer-major)
-            constexpr std::size_t layer_bytes = strix::minimax::kv::layer_row_bytes;
-            constexpr std::size_t layers = mm::Engine::kStateRowBytes / layer_bytes;
-            std::vector<std::uint8_t> part(static_cast<std::size_t>(rows) * mm::Engine::kStateRowBytes);
-            for (std::size_t l = 0; l < layers; ++l)
-                std::memcpy(part.data() + l * rows * layer_bytes, bytes.data() + l * captured * layer_bytes,
-                            static_cast<std::size_t>(rows) * layer_bytes);
-            run.eng.import_rows(slot, 0, rows, part.data());
-        }
+        // every captured row (export layout); the frontier is `rows`, rows past it are rewritten before any read
+        run.eng.import_rows(slot, 0, captured, bytes.data());
         run.install_resident(slot, rows);  // the next prefill of the slot may restart at `rows`
     }
 };
@@ -293,11 +283,10 @@ public:
         // Agreed on both ranks: a prefix vote cast only for the cohort route does not turn reuse on in the private lead.
         if (!cohort_route && prefix_agreed && !lead::prefix_cache_requested()) prefix_agreed = false;
         cohort_options.reuse_rows = cohort_route && prefix_agreed ? eng.prefill_reuse_rows() : 0U;
-        // Named sessions on the shared route (both ranks voted sessions and prefix reuse): their complete turns are
-        // restored at the reply's end row, so the engine resumes prefill mid-chunk there (the private session cache's
-        // continuation contract); prompt prefixes stay reuse-aligned (turn mode keeps no ordinary prefixes).
+        // Named sessions on the shared route (both ranks voted sessions and prefix reuse): their complete turns are kept
+        // (decode rows included) and restored cut to the prefill reuse alignment, so ids equal the cold run.
         const bool cohort_turns = cohort_route && prefix_agreed && session_vote && session_config.enabled;
-        cohort_options.unaligned = cohort_route && prefix_agreed && (conversation_agreed || cohort_turns);
+        cohort_options.keep_turns = cohort_route && prefix_agreed && (conversation_agreed || cohort_turns);
         if (cohort_route)
             std::printf("minimax serve: cohort route prefix reuse %s\n", prefix_agreed ? "on (slot prefixes, aligned)" : "off");
         if (prefix_requested && !prefix_agreed)
@@ -307,9 +296,9 @@ public:
         run.prefix_reuse = prefix_agreed;
         shared.prefix_reuse = prefix_agreed;
         shared.prefill_int4_regime = [&eng](std::uint64_t rows) { return eng.prefill_int4_regime(rows); };
-        run.conversation = conversation_agreed || cohort_options.unaligned;
+        run.conversation = conversation_agreed;
         shared.conversation = conversation_agreed;
-        eng.set_unaligned_resume(conversation_agreed || cohort_options.unaligned);
+        eng.set_unaligned_resume(conversation_agreed);
         if (prefix_agreed) {
             const auto snapshot = eng.loader_snapshot();
             strix::verify_loader_snapshot(snapshot);

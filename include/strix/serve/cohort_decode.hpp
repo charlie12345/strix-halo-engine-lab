@@ -318,6 +318,9 @@ public:
                                                           LaneStatePurpose purpose);
     [[nodiscard]] virtual bool restore_lane(std::uint32_t lane, const session::RankState& state, std::uint64_t rows);
     [[nodiscard]] virtual bool decode_rows_reusable() const { return false; }
+    // Rows a lane-state restore may end at so the lane's next prefill tiles like the cold one (ids equal the cold
+    // run): the home cuts a restored prefix to a multiple of it. 1 = any row.
+    [[nodiscard]] virtual std::uint64_t lane_restore_alignment() const { return 1U; }
     // Read-only score for a free physical lane. Report only rows restore() can safely reuse for these traits.
     // Zero opts out. The query must neither bind the lane nor trigger a backend operation.
     [[nodiscard]] virtual std::uint64_t resident_prefix_rows(std::uint32_t, std::span<const std::uint32_t>,

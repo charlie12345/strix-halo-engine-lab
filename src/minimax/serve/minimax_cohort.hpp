@@ -69,8 +69,8 @@ struct Options {
     std::uint32_t drafter_inflight = 0;  // live lanes that may hold drafter contexts (0 = no device drafts)
     bool taps_always = false;            // DSpark mode on: the draft taps stay on
     std::uint64_t reuse_rows = 0;        // retained prefixes: the engine's prefill reuse alignment (0 = no reuse)
-    bool unaligned = false;              // conversation mode agreed (Engine::set_unaligned_resume): a restore may end at any
-                                         // committed row, decode rows included (the private conversation cache's contract)
+    bool keep_turns = false;             // named turns kept: decode rows are reusable state (restores stay aligned,
+                                         // restore_alignment)
 };
 
 template <class Native>
@@ -89,6 +89,7 @@ public:
         retained_.assign(lanes, {});
         prefilled_.assign(lanes, 0U);
         restored_.assign(lanes, 0U);
+        written_.assign(lanes, 0U);
     }
 
     // Retained prefixes (FixedKvCohort restore_slot / capture_slot; the slot's own KV, positional). A slot keeps the
@@ -106,7 +107,7 @@ public:
                                                          static_cast<std::size_t>(prefilled_[slot])});
         std::size_t n = 0;
         while (n < limit && kept[n] == prompt[n]) ++n;
-        if (!options_.unaligned) n -= n % options_.reuse_rows;
+        n -= n % options_.reuse_rows;
         if (n == 0U) return 0U;
         resolve_stage();
         restored_[slot] = n;
@@ -153,8 +154,8 @@ public:
         frontier_[slot] = pos0;
         const std::uint32_t next = native_.prefill(slot, tokens, pos0, context);
         frontier_[slot] = pos0 + tokens.size();
-        prefilled_[slot] = options_.reuse_rows == 0U ? 0U : options_.unaligned ? frontier_[slot] :
-            frontier_[slot] - frontier_[slot] % options_.reuse_rows;
+        written_[slot] = frontier_[slot];
+        prefilled_[slot] = options_.reuse_rows == 0U ? 0U : frontier_[slot] - frontier_[slot] % options_.reuse_rows;
         pending_[slot] = next;
         live_[slot] = true;
         context_[slot] = context;
@@ -287,7 +288,9 @@ public:
         if constexpr (requires { native_.export_state(0U, std::uint64_t{}); }) return options_.reuse_rows != 0U;
         else return false;
     }
-    [[nodiscard]] bool decode_rows_reusable() const { return options_.unaligned; }
+    [[nodiscard]] bool decode_rows_reusable() const { return options_.keep_turns; }
+    // a restore ends at a multiple of the engine's prefill reuse rows, so the follow-up prefill tiles like the cold one
+    [[nodiscard]] std::uint64_t restore_alignment() const { return std::max<std::uint64_t>(options_.reuse_rows, 1U); }
     [[nodiscard]] strix::session::RankState capture_slot_state(std::uint32_t slot, std::uint64_t rows,
                                                                strix::serve::CohortBackend::LaneStatePurpose /*purpose*/) {
         check_slot(slot);
@@ -295,10 +298,12 @@ public:
             if (rows == 0U || rows > frontier_[slot])
                 throw std::invalid_argument("minimax cohort: a slot state is captured inside the slot's frontier");
             resolve_stage();
-            auto bytes = std::make_shared<std::vector<std::uint8_t>>(native_.export_state(slot, rows));
+            auto image = std::make_shared<SlotImage>();
+            image->bytes = native_.export_state(slot, rows);
+            image->prefill_rows = std::min<std::uint64_t>(rows, written_[slot]);
             strix::session::RankState state;
-            state.bytes = bytes->size();
-            state.owner = std::move(bytes);
+            state.bytes = image->bytes.size();
+            state.owner = std::move(image);
             return state;
         } else {
             throw std::logic_error("minimax cohort: no slot state on this native");
@@ -308,20 +313,24 @@ public:
         check_slot(slot);
         if constexpr (requires { native_.import_state(0U, std::uint64_t{}, std::uint64_t{}, std::span<const std::uint8_t>{}); }) {
             restored_[slot] = 0U;
-            if (options_.reuse_rows == 0U || rows == 0U || (!options_.unaligned && rows % options_.reuse_rows != 0U) ||
+            if (options_.reuse_rows == 0U || rows == 0U || rows % options_.reuse_rows != 0U ||
                 rows + 1U >= options_.capacity || (wants_[slot] && drafter_enabled()) || !state.owner)
                 return false;
-            const auto* bytes = static_cast<const std::vector<std::uint8_t>*>(state.owner.get());
+            const auto* image = static_cast<const SlotImage*>(state.owner.get());
+            // only rows a prefill wrote: decode rows are not the cold prefill's bits, so ids would not equal the cold run
+            if (rows > image->prefill_rows) return false;
+            const auto* bytes = &image->bytes;
             const std::size_t row_bytes = native_.state_row_bytes();
             if (bytes->size() % row_bytes != 0U || bytes->size() / row_bytes < rows) return false;
             resolve_stage();
             if (context_[slot]) retire(1U << slot);
-            // the captured rows are layer-major (Engine::export_rows: per layer, its rows); a leading part of them
-            // takes each layer's first `rows`
+            // all captured rows are installed (positional KV: rows past `rows` are rewritten by the next prefill
+            // before any row reads them); the slot's frontier is `rows`
             native_.import_state(slot, rows, bytes->size() / row_bytes, std::span<const std::uint8_t>(*bytes));
             retained_[slot].clear();
             restored_[slot] = rows;
             frontier_[slot] = rows;
+            written_[slot] = rows;
             return true;
         } else {
             return false;
@@ -378,6 +387,11 @@ private:
     std::vector<bool> live_, context_, wants_;     // lane holds a request / a drafter context / asked for one
     std::vector<std::vector<std::uint32_t>> retained_;  // the slot's committed inputs at its last capture
     std::vector<std::uint64_t> prefilled_;         // rows the slot's last prefill wrote, cut to the reuse alignment
+    std::vector<std::uint64_t> written_;           // rows of the slot a prefill wrote (from 0, through its last prefill)
+    struct SlotImage {                             // one rank's share of a slot state (the shared KV home's payload)
+        std::vector<std::uint8_t> bytes;           // Engine::export_rows layout
+        std::uint64_t prefill_rows = 0;            // leading rows a prefill wrote
+    };
     std::vector<std::uint64_t> restored_;          // rows restored for the slot's next prefill (0 = cold prefill)
     std::vector<engine::Row> rows_;                // the rows of the current engine step
     std::vector<strix::serve::SlotRows> staged_;   // the unresolved staged pass (empty = none)

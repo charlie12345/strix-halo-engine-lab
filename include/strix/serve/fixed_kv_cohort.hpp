@@ -527,6 +527,11 @@ public:
             return CohortBackend::restore_lane(lane, state, rows);
         }
     }
+    [[nodiscard]] std::uint64_t lane_restore_alignment() const override {
+        if constexpr (requires(const Decoder& d) { { d.restore_alignment() } -> std::convertible_to<std::uint64_t>; })
+            return decoder_->restore_alignment();
+        else return CohortBackend::lane_restore_alignment();
+    }
     [[nodiscard]] bool decode_rows_reusable() const override {
         if constexpr (kLaneState) return decoder_->decode_rows_reusable();
         else return false;

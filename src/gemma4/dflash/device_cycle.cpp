@@ -1,7 +1,7 @@
 #include "device.hpp"
+#include "strix/spec/verify/target_rows.hpp"
 #include <chrono>
 #include <cmath>
-#include <limits>
 #include <stdexcept>
 
 namespace strix::gemma4::dflash {
@@ -30,9 +30,8 @@ CycleResult run_device_cycle(Target& target, KvTxn& transaction, DeviceDrafter& 
             timings->head_ms = drafter.timings().head_ms;
         }
     }
-    std::vector<RowPlan> plan(k + 1);
-    for (std::uint32_t r = 0; r <= k; ++r)
-        plan[r] = {stream, generation, position + r, r ? tokens[r - 1] : anchor, &transaction, r, true};
+    const auto proposals = std::span<const std::uint32_t>(tokens).first(k);
+    const auto plan = spec::target_rows<RowPlan>(transaction, position, anchor, proposals, stream, generation);
     auto start = Clock::now();
     const auto forward = target.forward_rows(plan);
     if (timings) timings->verify_ms = elapsed(start);
@@ -40,21 +39,17 @@ CycleResult run_device_cycle(Target& target, KvTxn& transaction, DeviceDrafter& 
         forward.logits.size() != forward.rows * forward.vocab ||
         forward.taps.size() != forward.rows * forward.tap_width)
         throw std::runtime_error("dflash: invalid device target result");
-    std::vector<std::uint32_t> greedy(plan.size());
-    for (std::size_t r = 0; r < plan.size(); ++r) {
-        float best = -std::numeric_limits<float>::infinity();
-        for (std::uint32_t id = 0; id < forward.vocab; ++id) {
-            const float x = forward.logits[r * forward.vocab + id];
-            if (!std::isfinite(x)) throw std::runtime_error("dflash: nonfinite target logit");
-            if (better(x, id, best, greedy[r])) { best = x; greedy[r] = id; }
-        }
-    }
+    const auto greedy = spec::target_greedy_rows(
+        forward.logits, plan.size(), forward.vocab, [](float value) {
+        if (!std::isfinite(value)) throw std::runtime_error("dflash: nonfinite target logit");
+    },
+        [](float value, std::uint32_t id, float best, std::uint32_t chosen) {
+            return gemma4::better(value, id, best, chosen);
+        });
     Acceptance staged = stats ? *stats : Acceptance{};
-    result.verdict = verify_greedy(std::span<const std::uint32_t>(tokens).first(k), greedy, budget, eos, &staged);
-    const auto retained = std::span(forward.taps).first(std::size_t{result.verdict.processed} * forward.tap_width);
-    result.committed_taps.assign(retained.begin(), retained.end());
-    for (std::uint32_t r = 0; r < result.verdict.processed; ++r)
-        result.committed_positions.push_back(position + r);
+    result.verdict = verify_greedy(proposals, greedy, budget, eos, &staged);
+    spec::retain_target_taps(forward.taps, forward.tap_width, result.verdict.processed, position,
+                             result.committed_taps, result.committed_positions);
     drafter.stage_append(result.committed_taps, result.committed_positions);
     if (timings) timings->append_ms = drafter.timings().append_ms;
     start = Clock::now();

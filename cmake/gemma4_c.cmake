@@ -14,7 +14,7 @@ else()
 endif()
 
 if(TARGET strix_gemma4_device)
-    add_library(strix_gemma4_dflash_device STATIC src/gemma4/dflash/device.hip src/gemma4/dflash/controller.cpp)
+    add_library(strix_gemma4_dflash_device STATIC src/gemma4/dflash/device.hip src/gemma4/dflash/device_cycle.cpp)
     target_link_libraries(strix_gemma4_dflash_device PUBLIC strix_gemma4_dflash strix_gemma4_device)
     set_target_properties(strix_gemma4_dflash_device PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
     target_compile_options(strix_gemma4_dflash_device PRIVATE
@@ -39,7 +39,7 @@ if(TARGET strix_gemma4_device)
     endif()
 elseif(TARGET strix_gemma4_ref)
     add_library(strix_gemma4_dflash_device_host_compile OBJECT EXCLUDE_FROM_ALL
-        src/gemma4/dflash/controller.cpp tests/gemma4_dflash/device_probe_main.cpp
+        src/gemma4/dflash/device_cycle.cpp tests/gemma4_dflash/device_probe_main.cpp
         tests/gemma4_dflash/device_tests.cpp tests/gemma4_dflash/device_cycle_tests.cpp)
     target_link_libraries(strix_gemma4_dflash_device_host_compile PRIVATE strix_gemma4_dflash strix_gemma4_ref)
     strix_target_warnings(strix_gemma4_dflash_device_host_compile)

@@ -780,6 +780,16 @@ struct Engine::Impl {
     strix::core::LayerSet pf_router_wmma_layers;
     core::f16_dense_tall::DeviceStorage<std::uint32_t> router_flags;
     bool pf_tx_uncached = false;              // STRIX_MM_PF_TX_UNCACHED: prefill producers write uncached TX
+    // Multi-slot prefill units (prefill_slots): the routed experts of a unit's members in ONE group-wide call. A short
+    // member (198 rows: ~6 rows per local expert) reads every local expert's weights (~77 GiB per rank) per call, so a
+    // unit of 4 reads them once instead of four times (the long-prompt automatic MoE width, half the chunks of >= 8, is 1
+    // for a unit of 4). The workspace is sized at start-up for pf_slots_rows rows per member of the group width
+    // (STRIX_MM_PF_SLOTS_ROWS, default 512: a unit of 4 x 512 rows, ~1.5 GiB; 0 = one MoE call per member); a unit with
+    // more summed rows calls per member (same bits either way).
+    std::uint32_t pf_slots_rows = 512;
+    void* pf_sws = nullptr;
+    std::size_t pf_sws_bytes = 0;
+    std::uint32_t pf_sws_rows = 0;
     bool pf_inplace = false;                   // STRIX_MM_PFX_INPLACE: o_proj / FFN outputs written straight into the TX slot
     // STRIX_TP2_EXCHANGE_FMT (shared trait xport/exchange_format.hpp, one resolver mm_defaults prefill_policy): f16 =
     // FAST only. The producers then write FP32 into device buffers (part / grp_part), the module's pack kernel rounds
@@ -1596,8 +1606,23 @@ struct Engine::Impl {
                 std::fprintf(stderr, "mm rank %u: prefill MoE sub-group width up to %u (workspace %.2f GiB)\n",
                              static_cast<unsigned>(opt.rank), pf_moe_cap, static_cast<double>(pf_gws_bytes) / 1073741824.0);
             }
+            if (const char* e = std::getenv("STRIX_MM_PF_SLOTS_ROWS")) pf_slots_rows = static_cast<std::uint32_t>(std::stoul(e));
+            const bool slots_moe = moe_opt && pf_group >= 2 && pf_slots_rows != 0;
+            if (slots_moe) {
+                pf_sws_rows = static_cast<std::uint32_t>(std::min<std::size_t>(std::size_t{pf_group} * pf_slots_rows,
+                                                                              std::size_t{pf_group} * T));
+                pf_sws_bytes = mmoe::prefill_moe_group_workspace_bound(pf_sws_rows);
+                if (pf_gws != nullptr && pf_gws_bytes >= pf_sws_bytes) {
+                    pf_sws = pf_gws;  // the long-prompt workspace already covers it (same stream, never concurrent)
+                    pf_sws_bytes = pf_gws_bytes;
+                } else {
+                    hip_ok(hipMalloc(&pf_sws, pf_sws_bytes), "prefill multi-slot moe workspace");
+                }
+                std::fprintf(stderr, "mm rank %u: multi-slot prefill MoE group up to %u rows (workspace %.2f GiB)\n",
+                             static_cast<unsigned>(opt.rank), pf_sws_rows, static_cast<double>(pf_sws_bytes) / 1073741824.0);
+            }
             for (unsigned g = 1; g < pf_group; ++g) {
-                if (pf_moe_cap > 1) grp_route.push_back(dalloc<std::uint32_t>(2 * T * kTopE));
+                if (pf_moe_cap > 1 || slots_moe) grp_route.push_back(dalloc<std::uint32_t>(2 * T * kTopE));
                 grp_h.push_back(dalloc<float>(T * kHidden));
                 grp_hn.push_back(dalloc<float>(T * kHidden));
                 if (pf_comm_interleave) {
@@ -2536,8 +2561,18 @@ struct Engine::Impl {
             return 1;
         return std::min<std::size_t>(pf_moe_cap, strix::pair::prefill_group::moe_width(pf_moe_group, static_cast<unsigned>(m)));
     }
+    // Members per group-wide MoE call of a multi-slot unit: all of them when their summed rows fit the multi-slot
+    // workspace (the eligibility of pf_moe_width otherwise), else one call per member.
+    std::size_t pf_slots_moe_width(unsigned L, bool i4_layer, std::span<const std::size_t> rows) const {
+        if (pf_sws == nullptr || i4_layer || !layers[L].moe || !moe_opt || gemv || fp32_prefill || pf_table_stats ||
+            profiling || !mmoe::prefill_moe_device_plan(opt.max_rows) || grp_route.size() + 1U < rows.size())
+            return 1;
+        std::size_t total = 0;
+        for (const auto n : rows) total += n;
+        return total <= pf_sws_rows ? std::min<std::size_t>(rows.size(), mmoe::kPrefillMoeSegments) : 1U;
+    }
     // One group-wide MoE call (gv: the chunks' normed rows, router tables and outputs).
-    void stage_ffn_group(unsigned L, mmoe::PrefillMoeGroupView& gv) {
+    void stage_ffn_group(unsigned L, mmoe::PrefillMoeGroupView& gv, bool slots = false) {
         const Layer& y = layers[L];
         gv.experts = y.experts_raw_d;
         gv.shared = y.shared_raw;
@@ -2546,7 +2581,8 @@ struct Engine::Impl {
             ~TimelineMoe() { if (on) mmoe::set_prefill_marker(nullptr, nullptr); }
         } timeline_moe{tl != nullptr};
         if (tl) mmoe::set_prefill_marker(PrefillTimeline::moe_mark, tl);
-        mmoe::enqueue_prefill_moe_group(gv, pf_gws, pf_gws_bytes, nullptr);
+        if (slots) mmoe::enqueue_prefill_moe_group(gv, pf_sws, pf_sws_bytes, nullptr);
+        else mmoe::enqueue_prefill_moe_group(gv, pf_gws, pf_gws_bytes, nullptr);
     }
 
     void stage_ffn_impl(unsigned L, std::size_t n, float* out, const mmoe::I4Layer* prefill_i4,
@@ -3454,7 +3490,8 @@ struct Engine::Impl {
                 last_read(c);
                 if (tl) tl->mark("attention-post-router", false);
             };
-            const std::size_t moe_w = pf_moe_width(L, i4 != nullptr, m);
+            const std::size_t moe_w = slots ? pf_slots_moe_width(L, i4 != nullptr, std::span<const std::size_t>(N.data(), m))
+                                            : pf_moe_width(L, i4 != nullptr, m);
             if (i4 == nullptr && pf_stats && y.moe) jit_moe_begin(L);  // EXL3 timing does not depend on the row gate
             for (std::size_t c0 = skip0; c0 < m;) {
                 // A sub-group runs as one group-wide MoE call when every member writes its own output buffer (the
@@ -3496,7 +3533,7 @@ struct Engine::Impl {
                     gv.out[sm] = O[sm];
                 }
                 use(c0);
-                stage_ffn_group(L, gv);
+                stage_ffn_group(L, gv, slots);
                 jit_count(L, false);
                 for (std::size_t sm = 0; sm < span; ++sm) {
                     use(c0 + sm);

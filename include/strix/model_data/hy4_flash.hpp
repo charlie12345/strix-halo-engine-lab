@@ -35,7 +35,7 @@ namespace legacy_env {
 inline constexpr std::string_view STRIX_HY4_TP_DRAFT = "forms.tensor.draft_placement";
 inline constexpr std::string_view STRIX_HY4_TP_JOIN_BF16 = "forms.tensor.wire";
 } // namespace legacy_env
-inline constexpr std::string_view order[] = {"measured_decode", "pair_prefill", "pair_decode"};
+inline constexpr std::string_view order[] = {"measured_decode", "pair_prefill", "pair_decode_fast", "pair_decode"};
 namespace regimes {
 namespace measured_decode {
 inline constexpr std::string_view lever = "hy4_tp_mtp_decode";
@@ -48,6 +48,11 @@ namespace pair_decode {
 inline constexpr std::string_view phase = "decode";
 inline constexpr std::string_view prefer[] = {"layers"};
 } // namespace pair_decode
+namespace pair_decode_fast {
+inline constexpr std::string_view min_tier = "fast";
+inline constexpr std::string_view phase = "decode";
+inline constexpr std::string_view prefer[] = {"tensor"};
+} // namespace pair_decode_fast
 namespace pair_prefill {
 inline constexpr std::string_view phase = "prefill";
 inline constexpr std::string_view prefer[] = {"layers"};

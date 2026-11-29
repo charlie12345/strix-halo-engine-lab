@@ -41,7 +41,7 @@ block_flush_ms = 8.0
 
 [multi_device]
 version = 1
-order = ["measured_decode", "pair_prefill", "pair_decode"]
+order = ["measured_decode", "pair_prefill", "pair_decode_fast", "pair_decode"]
 
 [multi_device.forms.layers]
 ranks = 2
@@ -71,6 +71,13 @@ measured = true
 [multi_device.regimes.pair_prefill]
 phase = "prefill"
 prefer = ["layers"]
+
+# FAST / TURBO pair decode: whole-model TP (same ids as one node; d@2k 30.7 tok/s with the drafters vs 17.7 on the
+# layer split, plain 21.9 vs 22.6 record, one binary). EXACT keeps the layer split below.
+[multi_device.regimes.pair_decode_fast]
+phase = "decode"
+min_tier = "fast"
+prefer = ["tensor"]
 
 [multi_device.regimes.pair_decode]
 phase = "decode"

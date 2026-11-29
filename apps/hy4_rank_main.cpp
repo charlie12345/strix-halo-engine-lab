@@ -812,6 +812,8 @@ int run(int argc, char** argv) {
             if (!stage_route || o.depth != 0 || rows == 0U)
                 throw std::invalid_argument("tensor placement needs a whole model, windows and no stage overrides");
             if (tp_rates.empty()) for (const auto& node : topology.nodes) tp_rates.push_back(node.memory_gbytes_ps);
+            // A topology without read rates (the default two-node declaration): the form's equal expert shares.
+            if (std::any_of(tp_rates.begin(), tp_rates.end(), [](double g) { return !(g > 0.0); })) tp_rates.assign(2U, 1.0);
             (void)strix::pair::tp::rank_rates({}, tp_rates, 2U);
             layer_pair = false;
             tp_rank = static_cast<int>(rank);

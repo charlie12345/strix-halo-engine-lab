@@ -69,6 +69,8 @@ session::Capabilities CohortSession::caps() const {
     capability.temperature = capability.top_k = capability.top_p = capability.min_p = capability.seed = samples;
     capability.constraints = owner_.constraints;
     capability.thinking_budget = owner_.thinking_budget;
+    capability.logprobs = owner_.logprobs;
+    capability.logit_transforms = owner_.logit_transforms;
     capability.owner_control = true;
     return capability;
 }

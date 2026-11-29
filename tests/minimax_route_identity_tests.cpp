@@ -51,6 +51,8 @@ std::uint64_t fingerprint(const fs::path& path) {
 // libraries remain under their own gates. Recursive rules fail closed on adds.
 struct ScopeRule { const char* dir; const char* prefix; bool recursive; const char* why; };
 constexpr ScopeRule scope_rules[] = {
+    {"tests/minimax/dspark", "", true, "MiniMax DSpark qualification"},
+    {"tools/minimax/dspark/ref", "", true, "MiniMax DSpark reference tools"},
     {"src/minimax", "", true, "strix_minimax_{engine,assets,defaults,session,serve,pfx,dspark,moe_opt_hip,model_description}"},
     {"src/moe_core", "", true, "shared MoE device core included by the MiniMax engine kernels"},
     {"src/cuda/models/minimax", "", true, "MiniMax RTX prefill (CUDA backend, was src/minimax/rtxpf/cuda)"},
@@ -71,6 +73,18 @@ constexpr ScopeRule scope_rules[] = {
     {"include/strix", "bp_codec.", false, "header of bp_codec.cpp"},
 };
 constexpr const char* exact_scope_files[] = {
+    "src/spec/dspark/device/markov_cand_kernels.hpp",
+    "include/strix/spec/lookup/consensus_copy.hpp",
+    "src/spec/lookup/consensus_copy.cpp",
+    "include/strix/spec/lookup/context_proposer.hpp",
+    "src/spec/lookup/context_proposer.cpp",
+    "include/strix/spec/lookup/index.hpp",
+    "src/spec/lookup/index.cpp",
+    "include/strix/spec/selector/drafting.hpp",
+    "src/spec/selector/drafting.cpp",
+    "include/strix/spec/lane/propose_round.hpp",
+    "src/serve/cohort_decode.cpp",
+
     "src/core/cycle_pack.hip", "src/core/embed_splice.hip",
     "include/strix/prefill_headless.hpp",
     "include/strix/pinned_host.hpp", "include/strix/lever.hpp", "src/dist_communicator.cpp",
@@ -84,10 +98,10 @@ constexpr const char* exact_scope_files[] = {
     "src/weight/posix_read.hpp", "src/weight/readers/pack_integrity.hpp",
     "src/weight/readers/pack_safetensors.hpp", "src/weight/readers/posix_safetensors.hpp",
     "include/strix/model_data/minimax_m3_1_flash.hpp", "models/minimax-m3.1-flash.toml",
-    "include/strix/serve/lane_speculation.hpp", "src/serve/lane_speculation.cpp",
-    "include/strix/spec/arm_selector.hpp", "include/strix/spec/block_drafter.hpp",
-    "include/strix/spec/block_setup.hpp", "include/strix/spec/greedy_prefix.hpp",
-    "include/strix/spec/pair_round.hpp", "src/spec/arm_selector.cpp", "src/spec/block_drafter.cpp"};
+    "include/strix/spec/lane/lane_speculation.hpp", "src/spec/lane/lane_speculation.cpp",
+    "include/strix/spec/selector/arm_selector.hpp", "include/strix/spec/block/block_drafter.hpp",
+    "include/strix/spec/selector/block_setup.hpp", "include/strix/spec/verify/greedy_prefix.hpp",
+    "include/strix/spec/verify/pair_round.hpp", "src/spec/selector/arm_selector.cpp", "src/spec/block/block_drafter.cpp"};
 void source_coverage(const fs::path& source_root = fs::path(STRIX_ROUTE_SOURCE_DIR)) {
     const fs::path root = source_root;
     std::set<std::string> found, expected;

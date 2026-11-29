@@ -90,6 +90,12 @@ void CohortBackend::bind_lane(std::uint32_t, std::uint64_t, std::span<const std:
 void CohortBackend::control(std::span<const std::uint32_t>) {}
 
 namespace {
+// Draft premium gate (CohortDecoder::RoundRegime): on by default, STRIX_SERVE_DRAFT_PREMIUM=0 is the off switch.
+bool draft_premium_enabled() {
+    static const bool on = envcfg::flag("STRIX_SERVE_DRAFT_PREMIUM", true);
+    return on;
+}
+constexpr std::uint32_t kDraftPremiumReprobe = 64;  // every 64th gated round runs its drafts (premium re-measured)
 // Cleanup while a contract violation (std::logic_error) is in flight: the lanes are retired either way, and a backend
 // release failure inside the cleanup is dropped so that the contract error is the one rethrown.
 template <class Cleanup>
@@ -209,6 +215,13 @@ struct CohortDecoder::RoundRegime {
     explicit RoundRegime(const spec::ArmSelectorConfig& config) : selector(config) {}
     spec::ArmSelector selector;
     std::size_t kind[3] = {spec::ArmSelector::kNone, spec::ArmSelector::kNone, spec::ArmSelector::kNone};
+    // Draft premium (mixed_why): the measured wall of this regime's plain rounds (no draft row) and drafted rounds
+    // (draft rows verified in the backend's multi-row pass, which may run a different, slower route than the plain
+    // round, e.g. eager instead of a captured graph). A round buys its draft rows only when their expected extra tokens,
+    // priced at the plain round's ms per token, pay for the premium (drafted - plain); every reprobe-th stripped round
+    // runs drafted anyway so the premium follows the backend. Scheduling only: ids stay the target's (EXACT holds).
+    double plain_ms = 0.0, drafted_ms = 0.0;
+    std::uint32_t plain_n = 0, drafted_n = 0, stripped_run = 0;
 };
 
 // One regime of LaneSpeculation::select_by_live: the selector of steps with the same live lane count.
@@ -1475,6 +1488,34 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         demands[k].accept = accept;
         demands[k].waited_ms = l.waited_ms;
     }
+    // Draft premium gate (RoundRegime::plain_ms / drafted_ms; STRIX_SERVE_DRAFT_PREMIUM=0 is the off switch).
+    if (regime != nullptr && draft_premium_enabled() && riders.empty()) {
+        double extra = 0.0;
+        bool any = false;
+        for (std::size_t k = 0; k < n; ++k) {
+            if (demands[k].max_rows <= 1U) continue;
+            any = true;
+            double chain = 1.0;
+            for (std::size_t d = 1; d < demands[k].accept.size(); ++d) extra += chain *= static_cast<double>(demands[k].accept[d]);
+        }
+        if (any && regime->plain_n >= 2U && regime->drafted_n >= 1U) {
+            const double per_token = regime->plain_ms / static_cast<double>(n);
+            const double premium = regime->drafted_ms - regime->plain_ms;
+            if (extra * per_token < premium && regime->stripped_run + 1U < kDraftPremiumReprobe) {
+                ++regime->stripped_run;
+                if (++premium_stripped_rounds_ == 1U || premium_stripped_rounds_ % 256U == 0U)
+                    std::fprintf(stderr, "cohort draft-premium stripped=%llu lanes=%zu plain_ms=%.3f drafted_ms=%.3f extra=%.3f\n",
+                                 static_cast<unsigned long long>(premium_stripped_rounds_), n, regime->plain_ms,
+                                 regime->drafted_ms, extra);
+                for (std::size_t k = 0; k < n; ++k) {
+                    demands[k].max_rows = 1U;
+                    demands[k].accept = demands[k].accept.first(1U);
+                }
+            } else {
+                regime->stripped_run = 0;
+            }
+        }
+    }
     RowLimits row_limits;
     row_limits.rows_per_forward = uniform ? batch_rows : backend_rows - rider_rows;
     row_limits.uniform_windows = uniform;
@@ -1664,6 +1705,13 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     rows_ += total_rows;
     total_rows += rider_rows;  // the forward's rows: its prompt rows are priced as rows (the row cost fit)
     observe_cost(total_rows, static_cast<std::uint32_t>(n), decode_ms);
+    if (regime != nullptr && riders.empty()) {
+        const bool drafted = total_rows > static_cast<std::uint32_t>(n);
+        double& ema = drafted ? regime->drafted_ms : regime->plain_ms;
+        std::uint32_t& count = drafted ? regime->drafted_n : regime->plain_n;
+        ema = count == 0U ? decode_ms : ema + 0.25 * (decode_ms - ema);
+        ++count;
+    }
     if (round_arm != spec::ArmSelector::kNone) {
         std::size_t emitted_ids = 0;
         for (std::size_t k = 0; k < n; ++k) emitted_ids += round.decode[k].chosen.size();

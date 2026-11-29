@@ -679,6 +679,8 @@ public:
     [[nodiscard]] std::string lane_select_receipt(std::uint32_t live) const;
     // Round arms (CohortConfig::round_arms): rounds run per arm ("drafts", "context", "off"; index order) over every
     // regime, and the receipt of the regime of `lanes` decoding lanes (empty when that regime never chose).
+    // Rounds whose draft rows did not pay for the measured drafted-round premium (RoundRegime draft premium gate).
+    [[nodiscard]] std::uint64_t premium_stripped_rounds() const noexcept { return premium_stripped_rounds_; }
     [[nodiscard]] std::uint64_t round_arm_rounds(std::size_t arm) const noexcept { return arm < 3 ? round_arm_rounds_[arm] : 0U; }
     [[nodiscard]] std::string round_arms_receipt(std::uint32_t lanes) const;
     // Decode time (ms) still owed to decoding lanes for prompt time (CohortConfig::prompt_share).
@@ -750,6 +752,7 @@ private:
     std::vector<std::unique_ptr<LaneRegime>> lane_regimes_;  // index = live lanes of the step
     std::uint64_t lane_select_steps_[2] = {0, 0};
     std::vector<std::unique_ptr<RoundRegime>> round_regimes_;  // index = decoding lanes of the round
+    std::uint64_t premium_stripped_rounds_ = 0;  // rounds whose draft rows the draft premium gate dropped
     std::uint64_t round_arm_rounds_[3] = {};
     CycleLedger::FitSums sums_{};  // observed decode steps: y = ms, r = physical rows, l = lanes (CycleLedger::fit)
 };

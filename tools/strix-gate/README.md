@@ -584,3 +584,100 @@ The GLM rank captures the last N prompt rows' logits with `STRIX_GLM_PF_SCORE_LA
 --prompt P.u32 --vocab-size V [--rows 256] [--json OUT]` (V is the model's full vocabulary size) prints NLL ref/test, dNLL (offset-1 target = the scored rule), mean KL and
 top-1 agreement. The prompt must be the length being gated: a `.u32` file holds 4 bytes per token (a 32,768-byte file
 is an 8K prompt). Tests: `python -m unittest test_glm_score_nll` in this directory.
+
+## Optional quality levers
+
+Run the same host-side evaluator for selective contrastive lookahead and looped depth on
+any engine. The capture harness runs and grades the arms. Freeze the qualification plan
+and record its SHA-256 before running the held-out captures.
+
+    python tools/strix-gate/q_gate.py --plan plan.json --plan-sha256 PLAN_SHA256 \
+        --classes classes.json --tasks tasks.jsonl --manifest tokens.tsv --tokens tokens.jsonl
+
+The plan is a JSON object with these fields.
+
+| Field | Contents |
+| --- | --- |
+| schema | strix-q-gate-plan/v1 |
+| moe | Boolean. Use --routes DIR for MoE. |
+| seed | Unsigned 32-bit seed for the random control and bootstrap. |
+| setup_sha256 | Digest of the shared evaluation setup, including model, tokenizer, template, decoding policy and seed policy, scorer and warm timing protocol. |
+| config_sha256 | Object mapping Ref, Cand, Null-Rand and Null-Pass0 to digests of the resolved arm configurations. |
+| dev_sha256 | Nonempty array of development input digests, using the same encoding as the corresponding held-out inputs. |
+| items | Object mapping held-out task IDs to objects with prompt_sha256. Math items also carry a predeclared Boolean hard. |
+| windows | Object mapping held-out token window names to token-ID digests. Window names use ASCII letters, digits, underscores or hyphens. |
+| classes_sha256 | SHA-256 of the bytes of classes.json. |
+
+All digests use lowercase hex SHA-256. Use one unique held-out input per item or
+window. A token-ID digest hashes the consecutive little-endian unsigned 32-bit IDs.
+The classes file uses the gate_v2 mapping from case ID to class. Assign every task
+one of factual, math, code_edit or long_reason before seeing its outcomes.
+
+Both JSONL inputs contain one object per case. The fields case, input_sha256 and
+setup_sha256 identify the frozen input and setup. The arms object has exactly the four
+named arms, each with its config_sha256. Use the same prompts, template and deterministic
+decoding or paired seeds in each task block. Ref disables the lever. Null-Pass0 runs
+the structural pass with no extra depth, contrast or lookahead. Null-Rand uses the
+candidate lever with the confidence selection replaced by the randomized control.
+
+### Task scoring and timing
+
+A task row has warm set to true and order listing the observed measurement order of
+the four arms. Run the arms interleaved under the same warm conditions and rotate
+the order as the protocol permits. Each arm reports Boolean correct, generated
+tokens through the final answer (including reasoning), and wall_ms_to_answer from
+request start through the completed answer. An arm may include think_end_token, the
+generated token position of its reasoning close, when the template exposes that
+event. The receipt reports each arm's median and p90 time and paired Cand/Ref time
+ratios per class. Timing is a measured endpoint without a pass threshold.
+
+Each class needs at least 800 complete task pairs and all planned items. The
+receipt reports wins, losses, ties, the accuracy delta, a seeded paired 95%
+bootstrap interval and the exact two-sided sign test for Cand against each other
+arm. A class can veto the overall result.
+
+| Class | Accuracy decision |
+| --- | --- |
+| factual | Delta at least -1 percentage point and bootstrap lower bound at least zero. |
+| math | Delta at least -1 percentage point and a positive net gain on predeclared hard items. The hard-item bootstrap lower bound must be positive to settle the gain. |
+| code_edit | Delta at least -0.5 percentage points. |
+| long_reason | Cand must beat Ref and both null arms, with positive net wins and Bonferroni-adjusted p below 0.05 for all three comparisons. |
+
+Within each class, the ratio of total generated tokens must be at most 1.00 and the
+ratios of medians and p90s at most 1.02. At most 1% of all paired items may be a
+correct Ref answer turned incorrect by Cand with under 60% of Ref's output tokens
+or with the reasoning close before 60% of the Ref close position.
+
+### Aligned held-out token capture
+
+Use the gate_v2 manifest format for token windows. The manifest contains the
+scored next-token labels from independent text. Capture all arms on the same
+teacher-forced prefixes. Each arm reports four arrays:
+
+- triggered contains the sorted, unique, zero-based scored positions where the
+  optional lever ran. It is empty for Ref and Null-Pass0.
+- logits_sha256 contains one digest per scored position of the complete emitted
+  logit vector in its original precision, serialized in canonical little-endian
+  order. Use the same precision and vocabulary order in all four captures.
+- top1 contains the corresponding top-1 IDs.
+- nll contains the corresponding per-position negative log-likelihoods of the
+  manifest labels, calculated in the same way for all arms.
+
+Capture Cand first for the token trace. For a window with N scored positions and
+K Cand triggers, use q_gate.random_positions(case, N, K, seed) to construct
+Null-Rand's selection before capturing that arm. This selects K positions
+without replacement by ordering the SHA-256 bytes of the UTF-8 string
+seed:case:position, with ascending position as the tie break. Exact activation
+fractions are checked on these fixed-length paired windows. Free-running task
+outputs can have different lengths.
+
+A Cand or Null-Rand bypass must match Ref's raw logit digest, top-1 ID and NLL for
+the same prefix. The receipt includes triggered-token dNLL and the existing
+held-out label and R4 reference checks. For MoE, capture free-running expert routes
+on the same Cand-triggered prefixes in the v1 route format, with matched calls for
+Ref, Cand and Null-Rand. Write CASE.ARM.routes in the routes directory. Each
+window's Cand/Null-Rand route flip ratio must be at most 1.5.
+
+The JSON receipt is written to stdout. Exit codes are 0 PASS, 1 FAIL, 2 invalid
+evidence (including parity defects), 3 UNRESOLVED and 4 HOLD for reference or
+distribution issues. A PASS requires passing token checks and all four classes.

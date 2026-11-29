@@ -478,7 +478,9 @@ void refreshed_selector_proofs() {
         {"prefill-pipe-tail", "src/minimax/moe/mmx_prefill.hip", "v == 1U ? 0x7FU : v >> 1U"},
         {"serve-conversation", "src/minimax/serve/minimax_lead.hpp", R"(flag("STRIX_MM_SERVE_CONVERSATION", false, strix::EnvFlagMatch::exact))"},
         {"serve-conversation", "src/minimax/serve/serve_runtime.cpp", "eng.set_unaligned_resume(conversation_agreed)"},
-        {"serve-cohort", "src/minimax/serve/serve_runtime.cpp", R"(flag("STRIX_MM_SERVE_COHORT", true, strix::EnvFlagMatch::exact))"},
+        // Default by slot count: one slot keeps the private lead (its lane speculator), two or more take the shared route.
+        {"serve-cohort", "src/minimax/serve/serve_runtime.cpp", R"(flag("STRIX_MM_SERVE_COHORT", cohort::default_route(slots), strix::EnvFlagMatch::exact))"},
+        {"serve-cohort", "src/minimax/serve/minimax_cohort.hpp", "default_route(std::uint32_t slots) noexcept { return slots >= 2U; }"},
         {"serve-cohort", "src/minimax/serve/minimax_control.hpp", "(hello.pflags & peer.pflags & kHelloCohortVote) != 0"},
         {"serve-cohort", "src/minimax/serve/serve_runtime.cpp", "cohort_route = refused == nullptr;"},
         {"serve-cohort-prefix", "src/minimax/serve/serve_runtime.cpp", "cohort_route && prefix_agreed ? eng.prefill_reuse_rows() : 0U"},

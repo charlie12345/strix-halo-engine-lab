@@ -266,6 +266,15 @@ Keep deployment endpoints, machine/account identifiers, private paths, prompts, 
 benchmark/review material out of public changes. Use relative asset placeholders in commands and public
 implementation or qualification contracts for links.
 
+## Optional quality controls
+
+Default `--loop`, `--loop-exit` and `--scl` to off. Off runs the native schedule
+and preserves the EXACT reference bits. Keep schedule planning and verification in
+shared code and model-specific ranges, sidecar roles and thresholds in the model
+specification. Inspect the resolved plan and require each binding to state how it
+maintains KV and recurrent state for a skipped pass.
+[Adaptive depth and SCL](docs/quality/adaptive-depth.md).
+
 ## KV precision defaults
 
 Resolve precision through the shared KV policy. EXACT keeps native reference storage.

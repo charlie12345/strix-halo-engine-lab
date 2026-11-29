@@ -23,6 +23,10 @@ The same build selects the tier and individual levers at runtime.
 [Low-precision operations](docs/architecture/06-quantization-and-numerics.md#shared-low-precision-operations) ·
 [Tiers and gate v2](docs/methodology.md#tiers-and-gate-v2).
 
+The [adaptive depth and SCL options](docs/quality/adaptive-depth.md) default to off.
+They use shared plans and model-declared settings. The default preserves each model's
+native depth, including Inkling 2 Mini's trained loop.
+
 ## Results
 
 The [performance ledger](docs/records/best_on_record.md) records measurements by model, route,

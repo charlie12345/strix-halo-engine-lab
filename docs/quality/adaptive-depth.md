@@ -1,82 +1,53 @@
-# Adaptive depth and selective lookahead (quality options)
+# Adaptive depth and selective lookahead
 
-This note describes two **optional** quality levers: SCL (selective contrastive lookahead) and the
-loop option for models with a native loop. Both are **off by default on every model** and belong
-to the `quality` profile. They are not part of EXACT, FAST or TURBO. **EXACT never changes**: with
-the options off the decoder runs the same programs and emits the same bits.
+The shared core owns the layer schedule, scored verification windows and adaptive
+selection. Models declare the loop, sidecar roles and SCL parameters in their
+specifications. Optional extra depth, selective exit and SCL default to off.
+The off settings execute the checkpoint's native schedule, including the three
+trained core passes of Inkling 2 Mini. EXACT uses that reference bit for bit.
 
-## SCL
+## Looped depth
 
-Spend extra compute only on tokens where the model is unsure.
+| Runtime control | Resolution |
+| --- | --- |
+| `--loop off\|N\|auto` or `STRIX_LOOP` | `off` selects native depth. `N` requests a depth within the model's `[loop]` bound. `auto` selects the model's recorded quality depth under a declared quality preset and native depth otherwise. |
+| `--profile quality` | Explicit launcher preset combining a declared base tier with a loop setting. A model must declare both `[presets.quality]` and `[loop]`. |
+| `--loop-exit off\|on` or `STRIX_LOOP_EXIT` | `on` arms the model's `[loop.exit]` threshold on the resolved loop plan. The CLI value wins over the environment. |
 
-1. **Trigger.** After the final logits of a token, read the margin `z1 - z2`. If it is at least
-   `tau` (most tokens), keep the plain pick at no extra cost.
-2. **Layer contrast** (`tau_branch <= margin < tau`). The residual row of one declared intermediate
-   layer, already recorded during the normal forward, is early-exited the way the final row is
-   (final norm, then the head) only when the trigger fires. Among the plausible tokens
-   (`p >= plausible * p_max`) the pick is `argmax(logp_final - alpha * logp_tap)`; the two
-   log-normalisers are constant over that set, so only raw logits are compared.
-3. **Lookahead** (`margin < tau_branch`). The `B` best candidates are each extended `D - 1` tokens
-   by the model's **existing speculative drafter**. Each branch is scored in one multi-row verify
-   window that keeps every row's scores and is then discarded whole (keep 0), so the committed
-   state stays the plain decoder's. The branch with the best mean verified log-probability gives
-   the token, which then enters the model through the plain one-row step. Today the branches run
-   one window each; scoring all `B x D` rows in one pass on scratch slots is the next step.
+For depth, the CLI wins over the environment, then any selected quality preset, then
+the built-in off setting. The shared plan resolves the visit order and the KV and
+recurrent-state slots. With selective exit armed, an early row that passes the
+threshold feeds the coda through the corresponding exit bridge. Later tokens still
+need a defined KV and recurrent-state policy for the skipped passes.
 
-No training and no extra weights are needed. The shared arithmetic lives in
-`include/strix/quality/scl.hpp`, the decode controller in `include/strix/quality/scl_decode.hpp`
-(engine-neutral: a plain decode step with host scores, a tap, a chain drafter and the verify
-target's scored windows, `spec::VerifyTarget::verify_scored` / `row_scores` / `row_logprob` /
-`discard`). Engines only declare data and bind those hooks.
+The separate READY loop and exit slice exposes plan inspection and host references for the
+exit head and bridge. Changed depth and selective exit require an admitted engine
+binding. A Qwen3.8-27B adapter implementation has been exercised at build level
+with launcher forwarding pending. The Inkling selective-exit device binding and
+skipped-pass state rule are pending. Inspect the resolved plan before launch.
 
-## Loop option
+## Selective contrastive lookahead
 
-Models with a native loop (for example passes = 3) can extrapolate the last pass's hidden state,
-`h' = h_T + beta * (h_T - h_{T-1})` (LoopCD style). `beta = 0` leaves the bits untouched. Looping
-models trained without a loop needs adapters and is out of scope here.
+SCL reads the gap between the two highest final logits. Above the threshold it
+keeps the plain pick. Below it, layer contrast compares final logits with logits
+from a tapped intermediate residual over a plausible token set. At the lowest
+margins, the bound drafter extends promising branches. The target scores each
+branch in a multi-row verify window and discards the window in full. The selected
+token then enters the ordinary one-row step with no speculative state committed.
 
-## Configuration
-
-Per model, in the model specification:
-
-```toml
-[quality.adaptive]   # SCL defaults; the run-time switch decides whether they apply
-tau = 1.0
-tau_branch = 0.25
-alpha = 0.5
-plausible = 0.1
-tap = 5              # Inkling 2 Mini: logical visit 5 of the recorded tap rows
-branches = 2
-depth = 4
-
-[loop]               # native loop models only
-loopcd_beta = 0.0
-```
-
-At run time: `--scl off|on|on:tau=..,tau_branch=..,alpha=..,plausible=..,tap=..,b=..,d=..,beta=..`
-or `STRIX_SCL` (the command-line value wins). The CLI and the server resolve the same value. Bound today:
-the Inkling 2 Mini command line (HIP and CUDA builds; greedy text decode). SCL runs the serial path (block speculation
-does not run beside it; the drafter only extends the lookahead branches). The Inkling server resolves the value and
-declines it (its cohort has no SCL epilogue).
+Set `--scl off|on|on:key=value,...` or `STRIX_SCL`. The CLI value wins.
+The READY Inkling 2 Mini HIP and CUDA CLI binding supports greedy serial decode.
+Its server resolves the same option and declines activation. Normal block
+speculation yields to this serial path when SCL is active. The drafter extends the
+lookahead branches. The model specification supplies the initial thresholds, tap,
+branch count and depth. [SCL controls](../optimizations/scl.md).
 
 ## Measurement
 
-A quality claim needs the paired quality gate: thinking and non-thinking strata, at least 800 rows,
-a null arm and a wall-time budget (`scripts/bench/quality/`: 840 labelled rows, paired reducer). Cost is reported
-per token and as wall time per task. No quality claim exists yet: the gate has not run.
-
-Measured cost, Inkling 2 Mini, HIP, one node, FAST, greedy, chat prompt, 128 generated tokens (branch build):
-
-| arm | decode tok/s | per-token note |
-|---|---:|---|
-| default (block speculation) | 44.7 | |
-| serial, SCL off | 32.4 | 30.8 ms per token |
-| SCL on (defaults) | 27.5 | +5.5 ms per token vs serial: 12 contrast (6 changed), 3 lookahead (1 changed) of 127 |
-| contrast on every token | 26.9 | 4.2 ms per contrast token |
-| lookahead on every token | 6.6 | 121 ms per lookahead token (2 branches, 5.9 scored rows) |
-
-With SCL off the generated ids equal the build without it (FAST and EXACT prose, FAST chat), and the device code of
-both backends is unchanged (HIP code object and CUDA SASS identical).
+The latest resident Inkling CUDA pilot ran all four arms on 83 cases at build
+`fb8d5dfe3f`. The reference after rewind matched a fresh model load on the identity
+cases. The pilot verified the capture protocol and observed higher candidate cost
+per token. It produced no quality verdict. The full held-out campaign is pending.
 
 ## Prior work
 

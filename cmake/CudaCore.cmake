@@ -63,6 +63,10 @@ add_library(strix_cuda_core_kernels STATIC
     ${_cc_root}/src/cuda/core/step_inputs.cu  # X3 step-input scatter (plain / tree / fed rows / slots)
     ${_cc_root}/src/cuda/core/lookup_cuda.cu  # K10c token lookup family
     ${_cc_root}/src/cuda/core/embed_splice.cu)  # provided embedding rows (session/embed_splice_device.hpp)
+option(STRIX_CUDA_EXPERIMENTAL_MMA_PDL_PREFETCH "Prefetch dense MMA weights before the PDL wait" OFF)
+if(STRIX_CUDA_EXPERIMENTAL_MMA_PDL_PREFETCH)
+    target_compile_definitions(strix_cuda_core_kernels PRIVATE STRIX_CUDA_EXPERIMENTAL_MMA_PDL_PREFETCH=1)
+endif()
 target_link_libraries(strix_cuda_core_kernels PUBLIC strix_cuda_token_sampling strix_core_rows_plan)
 target_include_directories(strix_cuda_core_kernels PUBLIC ${_cc_root}/include PRIVATE ${_cc_root}/src)
 # Identity: no FMA contraction, IEEE division and sqrt, no flush-to-zero (as the existing Qwen CUDA build).

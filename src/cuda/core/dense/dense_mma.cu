@@ -49,6 +49,26 @@ __device__ __forceinline__ std::uint32_t pack_bf16(float lo_val, float hi_val) {
     return r;
 }
 
+#if defined(STRIX_CUDA_EXPERIMENTAL_MMA_PDL_PREFETCH)
+constexpr bool kPrefetchMmaWeights = true;
+#else
+constexpr bool kPrefetchMmaWeights = false;
+#endif
+
+// L2 prefetch of the tile's 16 contiguous weight rows before pdl_wait: the weights do not depend on the predecessor, so
+// they stream while it still runs and the K chains after the wait read L2 instead of DRAM. No arithmetic changes. Row
+// CTAs of one tile (grid.y > 1) share it; the first one prefetches.
+template <WeightFormat F>
+__device__ __forceinline__ void prefetch_tile(const void* base, std::uint32_t in, std::uint32_t o0) {
+    if (blockIdx.y != 0) return;
+    const std::uint32_t row_bytes = F == WeightFormat::bf16 ? in * 2U : (in >> 5) * 34U;
+    // 16 rows in 32 bits; a row of 2^28 bytes or more (no real shape) skips the hint.
+    const std::uint32_t bytes = row_bytes < (1U << 28) ? row_bytes * core::rows::kTileOut : 0U;
+    const char* p = static_cast<const char*>(base) + std::size_t{o0} * row_bytes;
+    for (std::uint32_t off = threadIdx.x * 128U; off < bytes; off += 256U * 128U)  // the 256-thread tile CTA
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(p + off));
+}
+
 // x terms of 8 consecutive k for one activation row: t[term][word] (term 0 = hi, 1 = mid, 2 = lo), word w = elements 2w, 2w+1.
 template <int TERMS>
 __device__ __forceinline__ void split8(const float* xp, bool valid, std::uint32_t (&t)[3][4]) {
@@ -203,6 +223,10 @@ _Pragma("unroll") \
     for (int nt = 0; nt < NT; ++nt) \
 _Pragma("unroll") \
         for (int i = 0; i < 4; ++i) a0[nt][i] = a1[nt][i] = 0.0f; \
+    if constexpr (kPrefetchMmaWeights) { \
+        prefetch_tile<F>(wsel, in, o0); \
+        if constexpr (FUSED) prefetch_tile<F>(w1, in, o0); \
+    } \
     pdl_wait(); \
     mma_dot<F, NT, TERMS, U>(wsel, in, o0, x, rows, warp, g, qd, a0, stg, lane); \
     if constexpr (FUSED) { __syncwarp(); mma_dot<F, NT, TERMS, U>(w1, in, o0, x, rows, warp, g, qd, a1, stg, lane); } \

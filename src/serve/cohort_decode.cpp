@@ -96,6 +96,16 @@ bool draft_premium_enabled() {
     return on;
 }
 constexpr std::uint32_t kDraftPremiumReprobe = 64;
+// Round-arm regime of a decoding lane count (mixed_why): one regime per width band (2, 3, 4-5, 6-7, 8-11, 12-15, ...:
+// two bands per power of two), so the ramp widths of an admission or drain share their neighbours' measurement instead
+// of each probing its own selector. STRIX_SERVE_ROUND_BANDS=0 keeps one regime per exact count.
+std::size_t round_regime_index(std::size_t lanes) {
+    static const bool bands = envcfg::flag("STRIX_SERVE_ROUND_BANDS", true);
+    if (!bands || lanes < 2U) return lanes;
+    std::size_t width = 0;
+    for (std::size_t v = lanes; v != 0U; v >>= 1U) ++width;
+    return width * 2U + ((lanes >> (width - 2U)) & 1U);
+}
 constexpr std::uint32_t kColdLookups = 8, kColdProbe = 16;
 bool cold_lookup_enabled() {
     static const bool on = envcfg::flag("STRIX_SERVE_COLD_LOOKUP", true);
@@ -248,8 +258,9 @@ std::string CohortDecoder::lane_select_receipt(std::uint32_t live) const {
 }
 
 std::string CohortDecoder::round_arms_receipt(std::uint32_t lanes) const {
-    if (lanes >= round_regimes_.size() || !round_regimes_[lanes]) return {};
-    return spec::selector_receipt(round_regimes_[lanes]->selector);
+    const auto index = round_regime_index(lanes);
+    if (index >= round_regimes_.size() || !round_regimes_[index]) return {};
+    return spec::selector_receipt(round_regimes_[index]->selector);
 }
 
 struct CohortDecoder::StepScratch {
@@ -1383,8 +1394,9 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     RoundRegime* regime = nullptr;
     if (config_.round_arms.enabled && n >= std::max(config_.round_arms.min_lanes, 2U) && draft_cap != 0U &&
         (device_on || any_context)) {
-        if (round_regimes_.size() <= n) round_regimes_.resize(n + 1U);
-        auto& slot = round_regimes_[n];
+        const auto regime_index = round_regime_index(n);
+        if (round_regimes_.size() <= regime_index) round_regimes_.resize(regime_index + 1U);
+        auto& slot = round_regimes_[regime_index];
         if (!slot) {
             slot = std::make_unique<RoundRegime>(config_.round_arms.selector);
             slot->kind[0] = slot->selector.add("drafts");
@@ -1511,8 +1523,9 @@ void CohortDecoder::step(std::uint64_t external_queued) {
             for (std::size_t d = 1; d < demands[k].accept.size(); ++d) extra += chain *= static_cast<double>(demands[k].accept[d]);
         }
         if (any && regime->plain_n >= 2U && regime->drafted_n >= 1U) {
-            const double per_token = regime->plain_ms / static_cast<double>(n);
-            const double premium = regime->drafted_ms - regime->plain_ms;
+            // the regime keeps walls per decoding lane (a band mixes lane counts)
+            const double per_token = regime->plain_ms;
+            const double premium = (regime->drafted_ms - regime->plain_ms) * static_cast<double>(n);
             if (extra * per_token < premium && regime->stripped_run + 1U < kDraftPremiumReprobe) {
                 ++regime->stripped_run;
                 if (++premium_stripped_rounds_ == 1U || premium_stripped_rounds_ % 256U == 0U)
@@ -1592,7 +1605,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         return;
     }
     receipt.verify_ms = millis(stamp() - verify_begin);
-    if (receipt_on && riders.empty()) work = backend_.verify_work();
+    if (riders.empty()) work = backend_.verify_work();
     if (!riders.empty()) advance_riders(t0, config_.timeline ? timeline_now_ms() - t0 : 0.0);
     const auto decision_begin = stamp();
     const bool can_abort = backend_.aborts_verify_lanes();
@@ -1716,12 +1729,15 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     for (const auto& g : groups) total_rows += g.rows;
     rows_ += total_rows;
     total_rows += rider_rows;  // the forward's rows: its prompt rows are priced as rows (the row cost fit)
-    observe_cost(total_rows, static_cast<std::uint32_t>(n), decode_ms);
-    if (regime != nullptr && riders.empty()) {
+    // A round that captured a graph prices the capture, not the rows (mixed_why): out of the row fit and the regime walls.
+    const bool captured = riders.empty() && work.captures != 0U;
+    if (!captured) observe_cost(total_rows, static_cast<std::uint32_t>(n), decode_ms);
+    if (regime != nullptr && riders.empty() && !captured) {
+        const double per_lane = decode_ms / static_cast<double>(n);
         const bool drafted = total_rows > static_cast<std::uint32_t>(n);
         double& ema = drafted ? regime->drafted_ms : regime->plain_ms;
         std::uint32_t& count = drafted ? regime->drafted_n : regime->plain_n;
-        ema = count == 0U ? decode_ms : ema + 0.25 * (decode_ms - ema);
+        ema = count == 0U ? per_lane : ema + 0.25 * (per_lane - ema);
         ++count;
     }
     if (round_arm != spec::ArmSelector::kNone) {

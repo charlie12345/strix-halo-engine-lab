@@ -365,7 +365,7 @@ struct End {
     void abort(const std::string&) { aborted = true; c->close(); }
 };
 std::vector<Result> run_two_stage(const Weights& m, const std::vector<std::uint32_t>& prompt, unsigned width, unsigned gen,
-                                  std::uint32_t cut, std::uint64_t bad_identity_stage = ~0ULL) {
+                                  std::uint32_t cut, std::uint64_t bad_identity_stage = ~0ULL, bool warmup = false) {
     Channel link;
     std::vector<Result> out(2);
     std::vector<std::thread> threads;
@@ -385,6 +385,13 @@ std::vector<Result> run_two_stage(const Weights& m, const std::vector<std::uint3
                 ops.seam = [&](PipeFrame& f, bool save, std::size_t bytes) {
                     if (save) std::memcpy(f.payload.data(), t.x.data(), bytes); else std::memcpy(t.x.data(), f.payload.data(), bytes); };
                 ops.fence = [] {};
+                (void)layers::warm_prefill_stage(warmup, p, prompt, width, ops,
+                    [&](unsigned rows) { std::fill_n(t.x.begin(), rows * H, 0.0F); },
+                    [&] {
+                        std::ranges::fill(t.rec, 0.0F);
+                        std::ranges::fill(t.hist, 0.0F);
+                        t.committed = 0;
+                    });
                 (void)layers::prefill_two_stage(p, prompt, width, identity, end, ops, PipeOptions{});
                 if (p.head()) out[s].logits = t.logits;
                 const auto channel = layers::link_of(end);
@@ -413,6 +420,37 @@ int main() {
     const unsigned width = 3, gen = 6;   // windows 3,3,3,1
     const auto ref = reference(m, prompt, width, gen);
 
+    {
+        // The warm-up owns one local forward and reset, with no seam traffic.
+        unsigned clears = 0, forwards = 0, resets = 0;
+        bool downstream = false;
+        layers::StageOps ops;
+        ops.forward = [&](std::span<const std::uint32_t> tokens, const layers::Window& window, bool head) {
+            ++forwards;
+            expect(tokens.size() == width && window.start == 0 && window.rows == width && head == downstream &&
+                   clears == (downstream ? 1U : 0U) && tokens.front() == prompt.front(), "warm-up forward shape");
+        };
+        const auto clear = [&](std::uint32_t rows) {
+            ++clears;
+            expect(rows == width && forwards == 1U, "warm-up clears the downstream input before forward");
+        };
+        const auto reset = [&] {
+            ++resets;
+            expect(resets == forwards, "warm-up discards state after forward");
+        };
+        const layers::Placement first{{0, 3, 7}, 0};
+        const layers::Placement second{{0, 3, 7}, 1};
+        const layers::Placement solo{{0, 7}, 0};
+        expect(layers::warm_prefill_stage(false, first, prompt, width, ops, clear, reset) == 0U &&
+               layers::warm_prefill_stage(true, solo, prompt, width, ops, clear, reset) == 0U &&
+               layers::warm_prefill_stage(true, second, std::span(prompt).first(width), width, ops, clear, reset) == 0U &&
+               forwards == 0U && clears == 0U && resets == 0U, "warm-up declines off, one stage and one window");
+        expect(layers::warm_prefill_stage(true, first, prompt, width, ops, clear, reset) == width, "warm first stage");
+        downstream = true;
+        expect(layers::warm_prefill_stage(true, second, prompt, width, ops, clear, reset) == width &&
+               forwards == 2U && clears == 1U && resets == 2U, "warm downstream stage");
+    }
+
     // windows partition the prompt in order
     const auto ws = layers::windows(10, 3);
     expect(ws.size() == 4 && ws[3].start == 9 && ws[3].rows == 1, "windows 10/3 = 3,3,3,1");
@@ -427,6 +465,14 @@ int main() {
         expect(r[1].logits.size() == ref.logits.size() &&
                    std::memcmp(r[1].logits.data(), ref.logits.data(), ref.logits.size() * 4U) == 0,
                "two-stage cut " + std::to_string(cut) + " logits bytes differ from one rank");
+    }
+    {
+        const auto warm = run_two_stage(m, prompt, width, gen, 3U, ~0ULL, true);
+        expect(warm[0].error.empty() && warm[1].error.empty() && warm[0].ids == ref.ids && warm[1].ids == ref.ids,
+               "warm two-stage pipeline preserves tokens");
+        expect(warm[1].logits.size() == ref.logits.size() &&
+                   std::memcmp(warm[1].logits.data(), ref.logits.data(), ref.logits.size() * sizeof(float)) == 0,
+               "warm two-stage pipeline preserves logit bits");
     }
     {
         const auto r = run_two_stage(m, prompt, width, gen, 3U, 1U);

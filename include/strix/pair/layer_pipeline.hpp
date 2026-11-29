@@ -25,6 +25,7 @@
 #include <string>
 #include <vector>
 
+#include "strix/lever.hpp"
 #include "strix/pair/pipe.hpp"
 #include "strix/pair/stage_map.hpp"
 #include "strix/plan/rank_split.hpp"
@@ -127,6 +128,25 @@ struct StageOps {
     std::function<void(std::span<const std::uint32_t> tokens, const Window& window, std::uint32_t first, std::uint32_t last,
                        bool head)> range;
 };
+inline constexpr lever::Decl stage_warmup_lever{
+    .name = "pair-prefill-warmup", .env = "STRIX_PAIR_PREFILL_WARMUP", .exactness = lever::Exactness::bitwise,
+    .default_on = false, .source = "warm a full local prefill window before starting the split pipeline"};
+
+// On a fresh stage, warm the same full-window kernels used by the real
+// pipeline. A downstream stage supplies a zero seam locally. The reset must
+// discard committed rows and recurrence and fence before returning.
+template <class ClearInput, class Reset>
+std::uint32_t warm_prefill_stage(bool enabled, const Placement& placement,
+                                std::span<const std::uint32_t> prompt, std::uint32_t width,
+                                const StageOps& ops, ClearInput&& clear_input, Reset&& reset) {
+    if (!enabled || placement.stages() < 2U || !width || prompt.size() <= width) return 0;
+    placement.check();
+    if (!placement.embeds()) clear_input(width);
+    ops.forward(prompt.first(width), Window{0, width}, placement.head());
+    reset();
+    return width;
+}
+
 struct PrefillStats {
     double wait_ms = 0, seal_ms = 0, total_ms = 0;
     std::vector<double> window_ms;   // forward enqueue + its seam work, per window

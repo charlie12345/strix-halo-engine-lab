@@ -14,6 +14,7 @@ NATIVE_HEADERS = {
     "include/strix/cuda_core/attention_step_lanes.hpp",
     "include/strix/cuda_core/dense.hpp",
     "include/strix/cuda_core/dense_big.hpp",
+    "include/strix/cuda_core/dense_prefill.hpp",  # CUDA E4M3 prefill projection launchers.
     "include/strix/cuda_core/gdn.hpp",
     "include/strix/cuda_core/norms.hpp",
     "include/strix/cuda_core/nvfp4.hpp",

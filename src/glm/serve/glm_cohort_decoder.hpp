@@ -9,10 +9,16 @@
 //    instead (spec_stage + spec_keep), so every lane's drafter chain stays seeded (G2 with k = 0).
 //  - stage_slot_rows / commit_slot_rows (the mixed pass) = ONE Engine::verify_multi of every lane's window
 //    (spec_stage), then per lane Engine::commit of the kept rows and the drafter catch-up over them (spec_keep): the
-//    split of EngineOps::spec_verify, which composes the same two halves. commit_slot_rows only records the kept rows;
-//    the next engine call (prefill, decode, stage, propose) settles them first, so a step sends no commit message.
+//    split of EngineOps::spec_verify, which composes the same two halves. With eager_drafts (default) each rank keeps
+//    the window's greedy rows inside the stage call (serve::greedy_window_keep, the decoder's own rule without stop
+//    ids, over the merged ids both ranks hold), commits them, and extends the lane's drafter chain to the next step's
+//    depth (draft_depth), as the lead did after each verify. commit_slot_rows then only checks the decoder's keep:
+//    equal, or fewer on a lane that ends there (stop id, cancel; its next use is a fresh prompt, which resets the slot).
+//    A drafted step sends ONE control message (the stage). Without eager_drafts the kept rows are recorded and the next
+//    engine call settles them (no commit message, but a propose message per lane).
 //  - propose_slot = the lane's MTP drafter chain (SlotSpec seeded by the prefill bootstrap or the last catch-up),
-//    extended by spec_draft up to the room the decoder asks for.
+//    extended by spec_draft up to the room the decoder asks for; propose_slot_local names the asks the resident chain
+//    already covers (a rank 0 query, no message).
 //  - prefill_slot_first = Engine::prefill / prefill_mtp in the lead's chunks (cut points at multiples of the chunk from
 //    position 0, `last` on the prompt's final chunk), returning the greedy id of the prompt's last row.
 // Every engine call is collective on the pair (both ranks make it; ids are merged): rank 1 runs the same adapter behind
@@ -55,7 +61,15 @@ struct CohortDecoderConfig {
     bool mtp = false;                 // prompts prefilled with the MTP bootstrap (drafter chain seeded)
     std::uint32_t kmax = 0;           // drafts of one window (the CLI kmax); 0 = one row per lane, plain steps only
     std::uint32_t prefill_chunk = 0;  // rows of one prefill call (the lead's chunk); 0 = the whole piece in one call
+    bool eager_drafts = true;         // keep + drafts inside the stage call (one message per drafted step)
 };
+
+// Draft depth for `live` lanes = the lane's fair share of the step's spare rows, ceil((kMaxRows - live) / live), 0 once
+// a draft per lane no longer fits (2 * live > kMaxRows: the G2 rule, plain steps), at most kmax.
+[[nodiscard]] inline std::uint32_t draft_depth(std::uint32_t kmax, std::uint32_t live) {
+    if (live == 0U || 2U * live > kMaxRows) return 0U;
+    return std::min(kmax, (kMaxRows - live + live - 1U) / live);
+}
 
 template <class Ops>
 class GlmCohortDecoder {
@@ -137,6 +151,11 @@ public:
                                std::span<const std::uint32_t>(cu));
                 ++pos_[rows_[r].slot];
             }
+            if (cfg_.eager_drafts) {
+                pass_slots_.clear();
+                for (const auto& w : rows_) pass_slots_.push_back(w.slot);
+                predraft();
+            }
             return;
         }
         const auto ids = ops_.step(std::span<const WireRow>(rows_));
@@ -185,6 +204,27 @@ public:
             for (std::uint32_t j = 0; j < lanes[i].rows; ++j)
                 top[lane_offset_[i] + j] = staged_out_.id[staged_row0_[i] + j];
         staged_ = true;
+        if (!cfg_.eager_drafts) return;
+        // Both ranks: keep each window's greedy rows now (commit + catch-up, slot order), then draft the next step.
+        eager_keep_.assign(lanes.size(), 0U);
+        pass_slots_.clear();
+        for (const auto i : lane_order_) {
+            const std::uint32_t row0 = staged_row0_[i];
+            const auto win = tokens.subspan(lane_offset_[i], lanes[i].rows);
+            const std::uint32_t k = ::strix::serve::greedy_window_keep(
+                win, std::span<const std::uint32_t>(staged_out_.id).subspan(row0, lanes[i].rows));
+            // a non-finite kept row aborts the request at commit: nothing settled for the lane (it ends there)
+            bool finite = true;
+            for (std::uint32_t j = 0; j < k; ++j) finite = finite && staged_out_.flag[row0 + j] == 0U;
+            if (!finite) continue;
+            catch_up_.assign(win.begin() + 1, win.begin() + k);
+            catch_up_.push_back(staged_out_.id[row0 + k - 1U]);
+            ops_.spec_keep(lanes[i].slot, row0, pos_[lanes[i].slot], k, std::span<const std::uint32_t>(catch_up_));
+            pos_[lanes[i].slot] += k;
+            eager_keep_[i] = k;
+            pass_slots_.push_back(lanes[i].slot);
+        }
+        predraft();
     }
 
     void commit_slot_rows(std::span<const SlotRows> lanes, std::span<const std::uint32_t> tokens,
@@ -200,6 +240,13 @@ public:
                 if (staged_out_.flag[staged_row0_[i] + j] != 0U)
                     throw std::runtime_error("non-finite required row: request aborted (as plain greedy)");
         }
+        if (cfg_.eager_drafts) {
+            // the stage call kept the greedy rows; the decoder keeps the same, or fewer on a lane that ends here
+            for (std::size_t i = 0; i < lanes.size(); ++i)
+                if (keep[i] > eager_keep_[i])
+                    throw std::logic_error("GLM cohort decoder: the decoder kept rows past the greedy window");
+            return;
+        }
         for (const auto i : lane_order_) {
             if (keep[i] == 0U) continue;  // discarded window (its lane was released): nothing committed
             const std::uint32_t row0 = staged_row0_[i];
@@ -214,6 +261,13 @@ public:
 
     // ---- drafts: the lane's MTP chain
     [[nodiscard]] bool device_drafts() const { return drafts_on(); }
+
+    // propose_slot(slot, room) makes no drafter forward now: a rank 0 query (both ranks hold the same chain).
+    [[nodiscard]] bool propose_slot_local(std::uint32_t slot, std::uint32_t room) const {
+        if (slot >= cfg_.slots || !kept_.empty()) return false;
+        if (!drafts_on() || room == 0U || !usable(slot)) return true;
+        return ops_.spec_state(slot).drafts.size() >= std::min(room, cfg_.kmax);
+    }
 
     void propose_slot(std::uint32_t slot, std::uint32_t room, std::vector<std::uint32_t>& tokens,
                       std::vector<double>& probability) {
@@ -252,6 +306,20 @@ private:
         std::uint32_t keep = 0;
         std::vector<std::uint32_t> catch_up;
     };
+    // Both ranks after a drafted decode or verify pass: extend the chain of every lane of the pass to the next step's
+    // depth for that many live lanes (a larger ask of the decoder drafts the rest by propose, with a message).
+    void predraft() {
+        const std::uint32_t want = draft_depth(cfg_.kmax, static_cast<std::uint32_t>(pass_slots_.size()));
+        if (!drafts_on() || want == 0U) return;
+        for (const auto slot : pass_slots_) {
+            if (pos_[slot] + want + 1U >= cfg_.capacity) continue;
+            if (!usable(slot)) continue;  // an unseeded or flagged chain drafts nothing (as propose_slot)
+            while (ops_.spec_state(slot).drafts.size() < want) {
+                (void)ops_.spec_draft(slot);
+                if (!usable(slot)) break;  // the drafter flagged a row: no drafts until the next catch-up
+            }
+        }
+    }
     void settle_keeps() {
         for (const auto& k : kept_)
             ops_.spec_keep(k.slot, k.row0, k.pos, k.keep, std::span<const std::uint32_t>(k.catch_up));
@@ -291,7 +359,7 @@ private:
     std::uint64_t prompt_rows_ = 0;
     std::vector<std::size_t> order_, lane_order_;
     std::vector<WireRow> rows_;
-    std::vector<std::uint32_t> lane_offset_, staged_row0_, catch_up_;
+    std::vector<std::uint32_t> lane_offset_, staged_row0_, catch_up_, eager_keep_, pass_slots_;
     SpecStageOut staged_out_;
     bool staged_ = false;
     std::vector<Kept> kept_;  // committed windows the next engine call settles (commit order)
@@ -316,9 +384,7 @@ private:
     // one MTP forward on both ranks before the row plan runs; the lead drafts lazily (draft_round only for a row its
     // cost model buys), so a deeper chain than the forward can verify is pure cost (C4: 12 drafts for 4 spare rows).
     config.max_draft_by_live.resize(kMaxRows);
-    for (std::uint32_t live = 1; live <= kMaxRows; ++live)
-        config.max_draft_by_live[live - 1U] =
-            2U * live > kMaxRows ? 0U : std::min(c.kmax, (kMaxRows - live + live - 1U) / live);
+    for (std::uint32_t live = 1; live <= kMaxRows; ++live) config.max_draft_by_live[live - 1U] = draft_depth(c.kmax, live);
     return config;
 }
 

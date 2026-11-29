@@ -1695,8 +1695,12 @@ PrefillResult DevicePrefill::run(std::span<const std::uint32_t> tokens) {
 PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> tokens) {
     auto& m = *impl_;
     const auto& startup = pair_defaults::profile_resolution();
-    if (!m.distributed() || (startup.profile != strix::profile::Name::fast && !startup.is_turbo()))
-        return run(tokens);
+    if (startup.profile != strix::profile::Name::fast && !startup.is_turbo()) return run(tokens);
+    if (!m.distributed()) {
+        auto single = run(tokens);
+        single.profile_route = "previous: one rank (the band rows bind the pair)";
+        return single;
+    }
 
     const auto& o = m.options;
     const char* baseline = strix::envcfg::text("STRIX_DS41_BASELINE");
@@ -1710,8 +1714,10 @@ PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> toke
         !baseline_on;
     // One sequence per forward: a multi-slot server keeps idle group-pass storage (group_members, run_group only), which
     // neither runs here nor changes this pass's arithmetic, so it is not a live lane.
-    const auto resolution = pair_defaults::resolve_prefill_profile(
-        startup, o, tokens.size(), 1U, scope ? strix::device::hip_cost_device_identity() : std::string{}, scope);
+    const std::string device_product = scope ? strix::device::hip_cost_device_identity() : std::string{};
+    const auto resolution = pair_defaults::resolve_prefill_profile(startup, o, tokens.size(), 1U, device_product, scope);
+    const std::string option_decline =
+        scope && !resolution ? pair_defaults::prefill_profile_decline(startup, o, tokens.size(), device_product, scope) : std::string{};
     // With a known promotion scope the prompt's profile receipt goes to stderr ("profile {json}"): the line the promotion
     // draft reads levers.LEVER.promotion_reference from. Nothing is printed without the scope.
     if (resolution && o.promotion.known())
@@ -1738,6 +1744,8 @@ PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> toke
             {m.snap_next.empty(), "snapshots"}, {m.embed_next.empty(), "embeds"}, {!baseline_on, "baseline"}};
         for (const auto& [ok, name] : terms)
             if (!ok) missing += std::string(" ") + name;
+    } else if (!option_decline.empty()) {
+        missing = " " + option_decline;  // the first term of the measured composition the options miss
     }
 
     // Either rank may decline before any arithmetic changes. The startup profile handshake
@@ -1758,7 +1766,9 @@ PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> toke
     if (!pair_defaults::paired_d1(mine[1], peer[1])) {
         std::fprintf(stderr, "deepseek41 D1: %zu prompt tokens, no paired D1 admission (this rank: %s%s; peer: %s); previous prefill route\n",
                      tokens.size(), local ? "admitted" : why, missing.c_str(), peer[1] != 0U ? "admitted" : "declined");
-        return run(tokens);
+        auto previous = run(tokens);
+        previous.profile_route = std::string("previous: ") + (local ? "peer declined" : std::string(why) + missing);
+        return previous;
     }
     std::fprintf(stderr, "%s\n", d1->ladder.c_str());
 
@@ -1769,11 +1779,17 @@ PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> toke
         ~RestoreOptions() { active = std::move(previous); }
     } restore{m.options, m.options};
     apply_d1_prefill(m.options);
+    std::string route = "d1";
     if (const auto bound = pair_defaults::resolved_replay_rows(*resolution); replay && bound != 0U) {
         std::fprintf(stderr, "%s\n", replay->ladder.c_str());
         m.options.decoder_replay_rows = bound;
+        route += "+r" + std::to_string(bound);
+    } else if (replay && replay->ladder_lowered) {
+        route += " (replay declined: " + replay->ladder + ")";
     }
-    return run(tokens);
+    auto result = run(tokens);
+    result.profile_route = std::move(route);
+    return result;
 }
 
 PrefillResult DevicePrefill::extend(std::span<const std::uint32_t> tokens) {

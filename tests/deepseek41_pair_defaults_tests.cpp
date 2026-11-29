@@ -525,6 +525,46 @@ void test_d1_request_profile() {
                 change(other);
                 check(resolve(8128, other).find("d1_prefill")->value == "0", "D1 requires measured shape and full composition");
             }
+            // ds_pfprof: the served geometry (slot_prefill_options: positions = --context, rows = the auto capacity,
+            // DSpark's 128-row seed) resolves the same 8K cells as the CLI; every decline names its term.
+            {
+                ds::PrefillOptions served;
+                served.world = 2;
+                served.max_positions = 65536;
+                served.max_rows = 32768;
+                served.draft_rows = 128;
+                const auto s8 = resolve(8192, served);
+                check(s8.find("d1_prefill")->value == (expect_d1 ? "1" : "0") &&
+                          s8.find("decoder_replay")->value == expect_replay(8192),
+                      "ds_pfprof: the served 8K geometry takes the CLI's D1 + R512 cells under FAST and TURBO");
+                check(pd::prefill_profile_decline(*startup.profile, served, 8192, device, true).empty(),
+                      "ds_pfprof: the served geometry is inside the measured composition");
+                const auto named = [&](void (*change)(ds::PrefillOptions&), std::uint64_t prompt, std::string_view want) {
+                    auto other = served;
+                    change(other);
+                    return pd::prefill_profile_decline(*startup.profile, other, prompt, device, true) == want &&
+                           !pd::resolve_prefill_profile(*startup.profile, other, prompt, 1U, device, true);
+                };
+                check(named(+[](ds::PrefillOptions& o) { o.chunk_rows = 2048; }, 8192, "chunk_rows != 1024") &&
+                          named(+[](ds::PrefillOptions& o) { o.max_positions = 4096; }, 8192, "prompt above max_positions") &&
+                          named(+[](ds::PrefillOptions& o) { o.decoder_replay_rows = 256; }, 8192, "explicit decoder replay"),
+                      "ds_pfprof: a declined served geometry names its first failing term");
+                check(pd::prefill_profile_decline(*startup.profile, served, 8192, device, false) == "outside the measured execution route",
+                      "ds_pfprof: an unmeasured route is named");
+                const auto band = pd::whole_prompt_band(*startup.profile);
+                check(pd::served_route_decline(0, 8192, 8192, band, false, false, false) == nullptr,
+                      "ds_pfprof: a fresh whole served prompt reaches the admission");
+                if (expect_d1) {
+                    const auto is = [](const char* got, std::string_view want) { return got != nullptr && want == got; };
+                    check(is(pd::served_route_decline(0, 4096, 8192, band, false, false, false), "served route: prompt cut into pieces (capacity or cache capture)") &&
+                              is(pd::served_route_decline(256, 8192, 8192, band, false, false, false), "served route: resumed from the prefix cache") &&
+                              is(pd::served_route_decline(0, 8192, 8192, band, false, false, true), "served route: phase-B unit task") &&
+                              is(pd::served_route_decline(0, 8192, 8192, band, false, true, false), "served route: disk tier"),
+                          "ds_pfprof: a served request in the band that skips the admission names why");
+                }
+                check(pd::served_route_decline(0, 4096, 40000, band, false, false, false) == nullptr,
+                      "ds_pfprof: outside the band nothing is declined");
+            }
             check(resolve(8128, measured, "gfx1151|other product|fixture").find("d1_prefill")->value == "0" &&
                   resolve(8128, measured, device, false).find("d1_prefill")->value == "0",
                   "D1 declines an unmatched device or transport");

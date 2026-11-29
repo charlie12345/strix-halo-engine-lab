@@ -266,21 +266,39 @@ PrefillExecutions prefill_executions(const PrefillOptions& o, std::uint64_t prom
                                 : std::string{}};
 }
 
+std::string prefill_profile_decline(const strix::profile::Resolution& startup, const PrefillOptions& o,
+    std::uint64_t prompt_tokens, std::string_view device_product, bool measured_reference) {
+    // Both measured executions bind the band receipts: the pair CLI / serve request (row split, exact cone, head1) and
+    // the quality arms (no row split, no cone, head64). The execution key spells which one ran. The capacity geometry
+    // (max_positions >= prompt, max_rows, the drafter seed) is not a term: the band rows bind the prompt, the lanes
+    // and the device, and the seed is decided against the resolved replay bound below.
+    const std::pair<bool, const char*> terms[] = {
+        {!measured_reference, "outside the measured execution route"},
+        {!device::hip_receipt_profile_matches("strix-halo-128", device_product), "device product"},
+        {o.world != 2U, "world"}, {!o.tp_attention, "tp-attention off"}, {o.expert_tp, "expert-tp"},
+        {o.stream_experts, "stream-experts"}, {o.layers != 40U, "layers"},
+        {prompt_tokens > o.max_positions, "prompt above max_positions"},
+        {o.chunk_rows != 1024U, "chunk_rows != 1024"}, {o.window_rows != 8U, "window_rows != 8"},
+        {o.attention_lanes != 4U, "attention_lanes != 4"},
+        {o.moe_chunk_rows != 0U && o.moe_chunk_rows != 4096U, "moe_chunk_rows"},
+        {!o.engram_direct_io, "engram direct I/O off"}, {o.fp16_dense, "explicit fp16 dense"},
+        {o.bf16_attention, "explicit bf16 attention"}, {o.fast_attention, "explicit fast attention"},
+        {o.fast_dense, "explicit fast dense"}, {o.fast_moe, "explicit fast moe"}, {o.fast_engram, "explicit fast engram"},
+        {o.fast_shared, "explicit fast shared"}, {o.fast_moe_f16, "explicit fast moe f16"}, {o.fast_i4 > 0, "explicit fast i4"},
+        {o.null_ulp_layer >= 0, "null-ulp diagnostic"},
+        {o.approx_layer_first != 0U || o.approx_layer_end != PrefillOptions{}.approx_layer_end, "approx layer range"},
+        {o.decoder_replay_rows != 0U, "explicit decoder replay"}, {o.trace, "trace"},
+        {startup_explicit(startup), "explicit or switched-off startup profile entry"}};
+    for (const auto& [fail, name] : terms)
+        if (fail) return name;
+    return {};
+}
+
 std::optional<strix::profile::Resolution> resolve_prefill_profile(const strix::profile::Resolution& startup,
     const PrefillOptions& o, std::uint64_t prompt_tokens, std::uint32_t lanes, std::string_view device_product,
     bool measured_reference) {
     namespace p = strix::profile;
-    // Both measured executions bind the band receipts: the pair CLI / serve request (row split, exact cone, head1) and
-    // the quality arms (no row split, no cone, head64). The execution key spells which one ran.
-    if (!measured_reference || !device::hip_receipt_profile_matches("strix-halo-128", device_product) ||
-        o.world != 2U || !o.tp_attention || o.expert_tp || o.stream_experts || o.layers != 40U ||
-        prompt_tokens > o.max_positions || o.chunk_rows != 1024U || o.window_rows != 8U || o.attention_lanes != 4U ||
-        (o.moe_chunk_rows != 0U && o.moe_chunk_rows != 4096U) || !o.engram_direct_io ||
-        o.fp16_dense || o.bf16_attention || o.fast_attention || o.fast_dense || o.fast_moe ||
-        o.fast_engram || o.fast_shared || o.fast_moe_f16 || o.fast_i4 > 0 || o.null_ulp_layer >= 0 ||
-        o.approx_layer_first != 0U || o.approx_layer_end != PrefillOptions{}.approx_layer_end ||
-        o.decoder_replay_rows != 0U || o.trace || startup_explicit(startup))
-        return std::nullopt;
+    if (!prefill_profile_decline(startup, o, prompt_tokens, device_product, measured_reference).empty()) return std::nullopt;
 
     const auto [execution, promotion] = prefill_executions(o, prompt_tokens, lanes, device_product);
     p::Inputs inputs;

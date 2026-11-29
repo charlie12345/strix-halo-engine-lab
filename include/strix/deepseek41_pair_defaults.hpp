@@ -133,6 +133,10 @@ struct PrefillExecutions {
 std::optional<strix::profile::Resolution> resolve_prefill_profile(const strix::profile::Resolution& startup,
     const PrefillOptions& options, std::uint64_t prompt_tokens, std::uint32_t lanes, std::string_view device_product,
     bool measured_reference);
+// The first term of the measured composition a request misses (empty: resolve_prefill_profile resolves the band rows).
+// Every decline is named: the device prefill's route line, the served receipt and the serve's startup band line.
+[[nodiscard]] std::string prefill_profile_decline(const strix::profile::Resolution& startup, const PrefillOptions& options,
+    std::uint64_t prompt_tokens, std::string_view device_product, bool measured_reference);
 // The decoder_replay bound R a value / a resolution sets: 0 when off ("0") or absent; otherwise the bound the run
 // executes (a multiple of 128, at least ds41::bounded_replay_min_rows). Any other value throws std::invalid_argument.
 // The drafter seed bound is this R (seed <= R), never a separate literal.
@@ -173,6 +177,18 @@ PromptBand whole_prompt_band(const strix::profile::Resolution& startup);
     const bool whole = resume == 0U && !image_rows && !disk_state && !capture && band.covers(prompt_tokens) &&
                        rows != 0U && rows <= capacity_rows;
     return whole && rows > piece_rows ? rows : piece_rows;
+}
+// Why a served request inside the band does not reach the whole-prompt admission (run_full_prompt): nullptr when
+// it does or when the band does not cover the prompt (nothing declined). `task` is a phase-B unit task.
+[[nodiscard]] constexpr const char* served_route_decline(std::uint32_t at, std::uint32_t end, std::uint32_t prompt_tokens,
+    PromptBand band, bool image_rows, bool disk_state, bool task) noexcept {
+    if (!band.covers(prompt_tokens)) return nullptr;
+    if (at != 0U) return "served route: resumed from the prefix cache";
+    if (image_rows) return "served route: image rows";
+    if (disk_state) return "served route: disk tier";
+    if (task) return "served route: phase-B unit task";
+    if (end != prompt_tokens) return "served route: prompt cut into pieces (capacity or cache capture)";
+    return nullptr;
 }
 // The wire decision is made before enabling D1. Zero is a decline, including a rank unable to allocate mirrors.
 inline bool paired_d1(std::uint64_t local, std::uint64_t peer) noexcept { return local != 0 && local == peer; }

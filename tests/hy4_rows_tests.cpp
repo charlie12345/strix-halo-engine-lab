@@ -6,6 +6,7 @@
 //  3. speculative decode through the shared strix::spec layer over a history-exact fake forward: ids == plain greedy,
 //     speculation engages (accepted drafts > 0) and a commit that keeps rejected rows is detected (ids differ).
 #include "hy4/hip/hy4_hip_rows.hpp"
+#include "strix/env_arms.hpp"
 
 #include <algorithm>
 #include <array>
@@ -14,6 +15,7 @@
 #include <filesystem>
 #include <functional>
 #include <limits>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -29,6 +31,17 @@ int failures = 0;
             std::fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond); \
         }                                                                           \
     } while (0)
+
+void check_expert_union_switch() {
+    const char* key = "STRIX_HY4_ROWS_EXPERT_UNION";
+    const char* raw = std::getenv(key);
+    const auto saved = raw ? std::optional<std::string>(raw) : std::nullopt;
+    strix::env_arms::set_env(key, std::nullopt);
+    CHECK(hb::rows::expert_union_enabled());
+    strix::env_arms::set_env(key, "0");
+    CHECK(!hb::rows::expert_union_enabled());
+    strix::env_arms::set_env(key, saved);
+}
 
 void check_rings(const strix::hy4::Config& c, const char* name) {
     const std::uint32_t context = 8192;
@@ -403,6 +416,7 @@ int main(int argc, char** argv) {
         wide.window = 512;  // the pack's sliding window: ring 1024 with 8 verify rows, 512 (clobbered) with one
         check_rings(wide, "window 512");
         if (argc > 1 && std::filesystem::exists(argv[1])) check_rings(strix::hy4::Config::from_gguf(argv[1]), "pack");
+        check_expert_union_switch();
         check_words();
         check_window_groups();
         check_nextn_rows(wide, "window 512");

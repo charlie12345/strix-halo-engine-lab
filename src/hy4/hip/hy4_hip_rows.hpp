@@ -11,6 +11,7 @@
 // Home: src/hy4 (binding: Hy4 positions / rings data); the controller, proposer and Arbiter are shared (strix::spec).
 #include "hy4/hip/hy4_hip_plan.hpp"
 #include "hy4/hy4_speculation.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/spec/arm_selector.hpp"
 #include "strix/spec/chain_arm.hpp"
 #include "strix/spec/block_parallel.hpp"
@@ -56,7 +57,9 @@ inline constexpr double kDflyProbeMinTokensPair = draft_data::block_probe_min_to
 inline constexpr std::array<double, 7> kDflySurvival{0.80, 0.80, 0.80, 0.80, 0.80, 0.80, 0.80};
 // Routed experts of a verify window in the shared A8 union rows form (each distinct expert read once, rows bitwise == the
 // per-row loop). Off switch: STRIX_HY4_ROWS_EXPERT_UNION=0.
-inline constexpr bool kExpertUnionDefault = true;  // measured bitwise (ROWS 30/30) and faster at R >= 2
+inline bool expert_union_enabled() {
+    return strix::envcfg::flag("STRIX_HY4_ROWS_EXPERT_UNION", true);
+}
 
 // The decode step's device position words of a row at position p: {position, rope slot of its group, closing group, 0}.
 [[nodiscard]] constexpr std::array<std::uint32_t, 4> position_words(std::uint32_t p, std::uint32_t ratio) {

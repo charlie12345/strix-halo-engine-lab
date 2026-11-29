@@ -793,7 +793,7 @@ int run(int argc, char** argv) {
             strix::hy4::speculation(spec_run).enabled && rows != 0U && (o.verify_rows == 0U || o.verify_rows == hr::kMaxVerifyRows) &&
             tp_trip_us == 0.0 && !tp_force && verify_seeds.empty() && tp_rates.empty() &&
             strix::envcfg::flag("STRIX_TP_CHANNEL", true) && strix::envcfg::flag("STRIX_HY4_TP_JOIN_BF16", true) &&
-            strix::envcfg::flag("STRIX_HY4_TP_DRAFT", true) && strix::envcfg::flag("STRIX_HY4_ROWS_EXPERT_UNION", true);
+            strix::envcfg::flag("STRIX_HY4_TP_DRAFT", true) && hr::expert_union_enabled();
         std::optional<md::BandReceipt> receipt;
         if (!pair_receipt.empty()) receipt = md::load_band_receipt(pair_receipt);
         const auto layout = compatible ? strix::hy4::tensor_layout(native->resolution, rows) : std::string{};
@@ -972,7 +972,7 @@ int run(int argc, char** argv) {
         const std::uint64_t flags = (spec_on ? 4U : 0U) | (channel ? 8U : 0U) |
             (strix::envcfg::flag("STRIX_HY4_TP_JOIN_BF16", true) ? 16U : 0U) |
             (strix::envcfg::flag("STRIX_HY4_TP_DRAFT", true) ? 32U : 0U) |
-            (strix::envcfg::flag("STRIX_HY4_ROWS_EXPERT_UNION", true) ? 64U : 0U) |
+            (hr::expert_union_enabled() ? 64U : 0U) |
             (tp_force ? 128U : 0U) | (opened.direct ? 256U : 0U);
         agree_hy4_pair(*opened.host, static_cast<std::uint32_t>(tp_rank), pair_vote, profile.fingerprint(), pair_model_identity, o, prompt,
                        gen, repeat, 0U, flags, tp_trip_us, tp_rates, teacher);

@@ -43,7 +43,7 @@ struct VerifyRows {
     std::uint8_t *ucodes = nullptr, *udeltas = nullptr, *usums = nullptr, *upout = nullptr, *udcodes = nullptr,
                  *uddeltas = nullptr, *udsums = nullptr, *uplan = nullptr;
     // the window's routed experts in the union rows form (each distinct expert read once; bitwise == the per-row loop).
-    // Default from STRIX_HY4_ROWS_EXPERT_UNION (kExpertUnionDefault when unset); Forward::set_rows_expert_union overrides.
+    // Default from STRIX_HY4_ROWS_EXPERT_UNION; Forward::set_rows_expert_union overrides.
     bool expert_union = false;
     std::uint8_t* greedy_partials = nullptr;
     std::uint64_t greedy_bytes = 0;
@@ -62,7 +62,7 @@ VerifyRows vr;
 void allocate_verify() {
     const std::size_t R = vr.max, h = c.hidden, hmax = 64U * c.v_head, row = c.kv_lora + c.qk_rope, K = c.top_k, L = c.latent;
     const std::size_t qmax = 64U * std::size_t{c.qk_head()};
-    vr.expert_union = strix::envcfg::flag("STRIX_HY4_ROWS_EXPERT_UNION", rows::kExpertUnionDefault);
+    vr.expert_union = rows::expert_union_enabled();
     vr.x0 = alloc<float>(R * 4U * h); vr.x1 = alloc<float>(R * 4U * h);
     vr.u = alloc<float>(R * h); vr.xn = alloc<float>(R * h); vr.f = alloc<float>(R * h);
     vr.partial = alloc<float>(std::max(hcc::mix_partial_floats<kSub>(vr.max, c.hidden), hcc::mix_partial_floats<kHead>(vr.max, c.hidden)));

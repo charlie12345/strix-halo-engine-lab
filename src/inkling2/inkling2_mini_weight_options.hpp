@@ -703,9 +703,13 @@ struct MiniArmOrder {
 // data. HIP: on (EXACT receipt, docs/optimizations.md#inkling2-hip-bank-tail; "0" turns it off). CUDA: off, an opt-in of
 // the step program without a receipt (a leading '1' turns it on, as before).
 inline constexpr bool kMiniMoeTailDefault = kMiniBuildBackend == "hip";
-inline bool mini_moe_tail_switch() {
-    return strix::envcfg::flag("STRIX_MOE_TAIL", kMiniMoeTailDefault,
-                               kMiniMoeTailDefault ? strix::EnvFlagMatch::exact : strix::EnvFlagMatch::first_character);
+inline bool mini_moe_tail_switch(bool hip_default = kMiniMoeTailDefault) {
+    return strix::envcfg::flag("STRIX_MOE_TAIL", hip_default,
+                               hip_default ? strix::EnvFlagMatch::exact : strix::EnvFlagMatch::first_character);
+}
+
+inline bool mini_residual_bank_batch_switch() {
+    return strix::env_flag_default_on("STRIX_RESIDUAL_BANK_BATCH");
 }
 
 inline profile::Resolution resolve_mini_weight_profile(const MiniWeightOptions& options, profile::Inputs inputs) {

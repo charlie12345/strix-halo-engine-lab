@@ -1,11 +1,13 @@
 #include "inkling2/inkling2_mini_resident_route.hpp"
 #include "inkling2/inkling2_mini_weight_options.hpp"
+#include "strix/env_arms.hpp"
 
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <optional>
 #include <span>
 #include <sstream>
 #include <stdexcept>
@@ -53,6 +55,21 @@ profile::Inputs inputs(profile::Name tier, const char* value = nullptr, const ch
         return std::strcmp(key, "STRIX_INK_CONTROLLER_PLANES") == 0 ? controller : nullptr;
     };
     return in;
+}
+
+void test_exact_decode_launch_switches() {
+    const auto check = [](const char* key, bool (*enabled)()) {
+        const char* raw = std::getenv(key);
+        const auto saved = raw ? std::optional<std::string>(raw) : std::nullopt;
+        strix::env_arms::set_env(key, std::nullopt);
+        const bool on = enabled();
+        strix::env_arms::set_env(key, "0");
+        const bool off = !enabled();
+        strix::env_arms::set_env(key, saved);
+        require(on && off, key);
+    };
+    check("STRIX_MOE_TAIL", [] { return mini::mini_moe_tail_switch(true); });
+    check("STRIX_RESIDUAL_BANK_BATCH", mini::mini_residual_bank_batch_switch);
 }
 
 void test_controller_planes() {
@@ -1004,6 +1021,7 @@ void test_served_route() {
 int main() {
     try {
         test_row();
+        test_exact_decode_launch_switches();
         test_vision_recipe_row();
         test_served_route();
         test_resolution();

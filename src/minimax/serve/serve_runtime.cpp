@@ -439,6 +439,7 @@ public:
         oi.prefix_cache = prefix_agreed;
 
         session_enabled = session_runtime != nullptr;
+        session_admin = session_enabled;
         if(deployment_plan) {
             deployment.deployment_json=[deployment_plan]{return deployment_plan->to_json();};
             deployment.deployment_id=[deployment_plan]{return deployment_plan->hash();};
@@ -476,6 +477,7 @@ public:
                     hooks.retention.policy.max_entries = std::max<std::uint64_t>(session_config.max_parked, 1U);
                     hooks.retention.resident = sv::CohortRetention::Resident::conversation;
                     const std::uint64_t turn_bytes = eng.capacity() * mm::Engine::kStateRowBytes;
+                    session_enabled = true;  // the API passes `session` to the job (the shared home keeps the turns)
                     hooks.turn = [turn_bytes](const sv::GenerationJob& job) -> std::shared_ptr<const sv::CohortTurn> {
                         const std::string& id = !job.session_id.empty() ? job.session_id : job.session;
                         if (id.empty()) return {};

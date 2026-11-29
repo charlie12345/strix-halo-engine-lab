@@ -345,17 +345,17 @@ const core::NullSite* dense_null_site(unsigned layers, unsigned width) {
     }();
     return site ? &*site : nullptr;
 }
-// Int8G16 read policy of the split-K decode (attn_core/split_decode.hpp Args::bf16_head / bf16_tail): tiles holding the
-// first `head` keys or the row's last `tail` keys read the BF16 cache. STRIX_KV8_BF16_HEAD / STRIX_KV8_BF16_TAIL (test
-// hooks) override the defaults.
-struct Kv8Policy { unsigned head, tail; };
-Kv8Policy kv8_policy() {
-    static const Kv8Policy p = [] {
+// Legacy environment overrides for the shared BF16 window. The explicit runtime option takes precedence for the tail.
+strix::attn::KvBf16Window kv_shadow_window() {
+    static const auto p = [] {
         const auto num = [](const char* name, unsigned dflt) {
             const char* v = strix::envcfg::text(name);
             return v == nullptr || *v == 0 ? dflt : unsigned(std::strtoul(v, nullptr, 10));
         };
-        return Kv8Policy{num("STRIX_KV8_BF16_HEAD", 256U), num("STRIX_KV8_BF16_TAIL", 256U)};
+        strix::attn::KvBf16Window window;
+        window.head = num("STRIX_KV8_BF16_HEAD", window.head);
+        window.tail = num("STRIX_KV8_BF16_TAIL", window.tail);
+        return window;
     }();
     return p;
 }
@@ -2113,8 +2113,9 @@ struct HipEngine::Impl {
                                                                            : sd::Read::bf16;
                     kv.shadow = {y.k8, y.v8, y.k8_scale, y.v8_scale, pos + n, KW, std::uint32_t(sd::shadow_form(read))};
                     sd::Args a{n, cfg.heads, cfg.kv_heads, pos, p.scale, q_in + D, 2U * D};
-                    a.bf16_head = kv8_policy().head;
-                    a.bf16_tail = kv8_policy().tail;
+                    const auto window = kv_shadow_window();
+                    a.bf16_head = window.head;
+                    a.bf16_tail = opt.kv_bf16_tail.value_or(window.tail);
                     sd::attend<256, 6, kSplitTile>(a, qn, kv, read, split_ws, ctx, stream);
                 }
                 linear(y.o, ctx, proj, n, stream, wide, iu4);

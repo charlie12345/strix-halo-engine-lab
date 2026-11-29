@@ -9,10 +9,12 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <iterator>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -346,9 +348,15 @@ struct Command {
 }
 
 // Complete resolution before loading weights or reading cached arithmetic switches.
-inline bool finish(App app, const sp::Resolution& resolution, bool inspect) {
+inline bool finish(App app, const sp::Resolution& resolution, bool inspect,
+                   const ::strix::session::kv_precision::Resolution* decode_kv = nullptr) {
     if (inspect) {
-        std::puts(effective_config(app, resolution).c_str());
+        auto config = effective_config(app, resolution);
+        if (decode_kv != nullptr) {
+            config.pop_back();
+            config += ",\"decode_kv\":" + decode_kv->json() + "}";
+        }
+        std::puts(config.c_str());
         return true;
     }
     sp::apply(resolution);
@@ -392,12 +400,24 @@ enum class DecodeWalk : std::uint8_t { tier, split, exact };  // --decode-attn (
 struct KvFlags {
     kvp::Request kv;
     DecodeWalk walk = DecodeWalk::tier;
+    std::optional<unsigned> bf16_tail{};
 };
-// `--kv X` / `--decode-attn split|exact` at `arg` (the value from next()); true when consumed.
+// Decode KV and walk options at `arg` (the value from next()); true when consumed.
 template <class Next>
 bool take_kv_flag(std::string_view arg, const Next& next, KvFlags& flags) {
     if (arg == kvp::kOption) {
         kvp::set(flags.kv, next());
+        return true;
+    }
+    if (arg == "--kv-bf16-tail") {
+        if (flags.bf16_tail)
+            throw kvp::RequestError("--kv-bf16-tail was specified twice");
+        const std::string value = next();
+        unsigned tail = 0;
+        const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), tail);
+        if (error != std::errc{} || end != value.data() + value.size())
+            throw kvp::RequestError("--kv-bf16-tail expects a nonnegative token count");
+        flags.bf16_tail = tail;
         return true;
     }
     if (arg == "--decode-attn") {
@@ -415,6 +435,7 @@ struct DecodeKvResolution {
     bool split = false;  // split-K walk (every shadow read implies it)
     [[nodiscard]] bool shadow() const noexcept { return kv8 || kv4 || fp4; }
     kvp::Resolution kv;  // receipt (kvp::emit_receipt)
+    std::optional<unsigned> bf16_tail{};
 };
 inline DecodeKvResolution resolve_decode_kv(sp::Name tier, const KvFlags& flags) {
     DecodeKvResolution r;
@@ -440,6 +461,9 @@ inline DecodeKvResolution resolve_decode_kv(sp::Name tier, const KvFlags& flags)
     if (exact_walk && r.shadow())
         throw kvp::RequestError("qwen35-hip: --decode-attn exact contradicts --kv " + std::string(kvp::word(r.kv.precision)) +
                                 " (the shadow is read only by the split-K walk); strix-kv: " + r.kv.json());
+    if (flags.bf16_tail && !r.shadow())
+        throw kvp::RequestError("qwen35-hip: --kv-bf16-tail requires shadow KV on the split-K decode walk");
+    r.bf16_tail = flags.bf16_tail;
     const bool tier_split = kSplitWalkDefault && tier != sp::Name::standard;
     r.split = r.shadow() || flags.walk == DecodeWalk::split || (flags.walk == DecodeWalk::tier && tier_split);
     if (exact_walk && tier == sp::Name::turbo && !flags.kv.value && !flags.kv.native)
@@ -449,6 +473,8 @@ inline DecodeKvResolution resolve_decode_kv(sp::Name tier, const KvFlags& flags)
                     : r.kv4 ? "split-K decode over the Int4G16 shadow"
                     : r.fp4 ? "split-K decode over the Fp4G16 (NVFP4 values) shadow"
                             : "split-K decode, BF16 cache";
+    if (r.bf16_tail)
+        r.kv.note += ", bf16_tail=" + std::to_string(*r.bf16_tail);
     return r;
 }
 }  // namespace strix::qwen35::hip_profile

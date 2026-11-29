@@ -188,9 +188,12 @@ int main(int argc, char** argv) try {
     // --tp-rank splits only the decode: every rank prefills the whole prompt alone first (enable_tp after the prompt).
     const auto profile = hip_profile::resolve_prefill(hip_profile::App::decode, profile_inputs, pf, HipEngine::max_rows(),
                                                       {true, iu4_pack});
-    if (hip_profile::finish(hip_profile::App::decode, profile, inspect)) return 0;
-    hip_profile::apply_window(hip_profile::App::decode, profile, pf);  // the window the profile applied runs
+    if (kv_flags.bf16_tail && tp_rank >= 0)
+        throw std::invalid_argument("--kv-bf16-tail requires single-device split-K decode");
     const auto decode_kv = hip_profile::resolve_decode_kv(profile.profile, kv_flags);
+    const bool inspect_kv = kv_flags.kv.given() || kv_flags.bf16_tail || kv_flags.walk != hip_profile::DecodeWalk::tier;
+    if (hip_profile::finish(hip_profile::App::decode, profile, inspect, inspect_kv ? &decode_kv.kv : nullptr)) return 0;
+    hip_profile::apply_window(hip_profile::App::decode, profile, pf);  // the window the profile applied runs
     strix::session::kv_precision::emit_receipt(decode_kv.kv, stdout);
     // Looped depth: one resolver with the launchers (strix/profile/loop.hpp); this engine executes a depth != native
     // only with the adapter loaded (HipEngine::load_loop_adapter below), one rank, no MTP, no state image.
@@ -241,6 +244,7 @@ int main(int argc, char** argv) try {
 
     HipEngineOptions opt;
     opt.max_positions = maxpos;
+    opt.kv_bf16_tail = decode_kv.bf16_tail;
     opt.decode_kv = decode_kv.kv8 ? strix::qwen35::DecodeKv::kv8 : decode_kv.kv4 ? strix::qwen35::DecodeKv::kv4
                     : decode_kv.fp4 ? strix::qwen35::DecodeKv::fp4 : decode_kv.split ? strix::qwen35::DecodeKv::split
                                                                      : strix::qwen35::DecodeKv::exact;

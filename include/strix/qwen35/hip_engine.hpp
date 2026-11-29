@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -71,6 +72,7 @@ struct HipEngineOptions {
     std::uint32_t layer_end = 0;
     bool packed_paged_kv = true;  // independent of the single-session cache
     DecodeKv decode_kv = DecodeKv::exact;
+    std::optional<unsigned> kv_bf16_tail{};  // unset follows the recorded policy and its legacy environment override
 };
 
 // Window rows the engine uses for a requested forward_commit width. EXACT wide windows (wide_exact, rows > 16) were

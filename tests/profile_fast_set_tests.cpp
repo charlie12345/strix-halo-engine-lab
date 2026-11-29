@@ -216,6 +216,27 @@ void decode_kv_resolution() {
     require(kv4.kv4 && !kv4.kv8 && !kv4.fp4 && kv4.split && kv4.kv.form == "kv-shadow-i4g16-v1" &&
                 kv4.kv.source == hp::kvp::Source::explicit_option,
             "decode kv: --kv int4 = Int4G16 shadow, explicit");
+    const auto tail = hp::resolve_decode_kv(p::Name::fast, with({"--kv", "int4", "--kv-bf16-tail", "1024"}));
+    require(!kv4.bf16_tail && !turbo.bf16_tail && tail.kv4 && tail.bf16_tail == 1024U &&
+                tail.kv.note.find("bf16_tail=1024") != std::string::npos,
+            "decode kv: larger BF16 tail is explicit and recorded");
+    require(hp::resolve_decode_kv(p::Name::fast, with({"--kv-bf16-tail", "0"})).bf16_tail == 0U,
+            "decode kv: explicit zero BF16 tail");
+    const auto tail_refused = [&](p::Name tier, const std::vector<std::string>& words) {
+        try {
+            (void)hp::resolve_decode_kv(tier, with(words));
+        } catch (const std::invalid_argument&) {
+            return true;
+        }
+        return false;
+    };
+    require(tail_refused(p::Name::standard, {"--kv-bf16-tail", "1024"}) &&
+                tail_refused(p::Name::fast, {"--kv", "bf16", "--kv-bf16-tail", "1024"}) &&
+                tail_refused(p::Name::fast, {"--kv-bf16-tail", "-1"}) &&
+                tail_refused(p::Name::fast, {"--kv-bf16-tail", "1x"}) &&
+                tail_refused(p::Name::fast, {"--kv-bf16-tail", "4294967296"}) &&
+                tail_refused(p::Name::fast, {"--kv-bf16-tail", "0", "--kv-bf16-tail", "1024"}),
+            "decode kv: incompatible or malformed BF16 tail is refused");
     const auto fp4 = hp::resolve_decode_kv(p::Name::turbo, with({"--kv", "nvfp4"}));
     require(fp4.fp4 && !fp4.kv4 && !fp4.kv8 && fp4.split && fp4.kv.form == "kv-nvfp4-g16-row-pow2-v1",
             "decode kv: --kv nvfp4 = Fp4G16 shadow (NVFP4 row form values)");

@@ -4,6 +4,7 @@
 // master (Int4G16, Fp4G16) are checked against FP64: nearest code on their grid, the NVFP4 row codec's values bit for bit,
 // flags, and the element error of the read on outlier-bearing rows.
 #include "strix/attn/cache_shadow.hpp"
+#include "strix/attn/kv_bf16_window.hpp"
 #include "strix/numeric/f16_bits.hpp"
 #include "strix/session/kv_row_codec.hpp"
 #include "strix/weight/formats/scalar_float.hpp"
@@ -390,6 +391,19 @@ void portable_half_tests(std::mt19937& rng) {
 }  // namespace
 
 int main() {
+    constexpr strix::attn::KvBf16Window record;
+    constexpr strix::attn::KvBf16Window extended{256U, 1024U};
+    constexpr strix::attn::KvBf16Window no_recent{256U, 0U};
+    static_assert(record.reads_bf16(0U, 8191U, 256U));
+    static_assert(record.reads_bf16(7936U, 8191U, 256U));
+    static_assert(!record.reads_bf16(7680U, 8191U, 256U));
+    static_assert(extended.reads_bf16(7168U, 8191U, 256U));
+    static_assert(!extended.reads_bf16(6912U, 8191U, 256U));
+    static_assert(extended.reads_bf16(7168U, 8192U, 256U));
+    static_assert(!extended.reads_bf16(7168U, 8447U, 256U));
+    static_assert(!extended.reads_bf16(8192U, 8191U, 256U));
+    static_assert(!no_recent.reads_bf16(7936U, 8191U, 256U));
+    static_assert(extended.reads_bf16(256U, 511U, 256U));
     std::mt19937 rng(20261122U);
     run(8U, 64U, 0U, 8U, true, false, rng, "edges");
     run(12U, 512U, 3U, 7U, true, true, rng, "edges bad tag");

@@ -33,6 +33,7 @@
 #include "attn_core/shadow_kv_read.hpp"
 #include "core/wave_uniform.hpp"
 #include "strix/attn/cache_shadow.hpp"
+#include "strix/attn/kv_bf16_window.hpp"
 
 #include <cmath>
 #include <cstddef>
@@ -255,9 +256,7 @@ __global__ void __launch_bounds__(threads) split_kernel(Args a, const float* q, 
     __shared__ float prob[Group][Tile];
     if constexpr (R != Read::bf16) {
         const std::uint64_t begin = std::uint64_t(blockIdx.y) * Tile, last = std::uint64_t(a.pos0) + blockIdx.x / a.kv_heads;
-        const std::uint64_t end = last + 1U - begin < Tile ? last + 1U : begin + Tile;  // block-uniform
-        const bool bf16 = begin < a.bf16_head || (a.bf16_tail != 0U && begin <= last && end + a.bf16_tail > last + 1U);
-        if (bf16) {
+        if (strix::attn::KvBf16Window{a.bf16_head, a.bf16_tail}.reads_bf16(begin, last, Tile)) {
             split_body<Dim, Group, Tile, Read::bf16>(a, q, kv, partials, prob);
             return;
         }

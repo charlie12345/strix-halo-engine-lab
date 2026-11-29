@@ -1606,7 +1606,7 @@ struct Engine::Impl {
                 std::fprintf(stderr, "mm rank %u: prefill MoE sub-group width up to %u (workspace %.2f GiB)\n",
                              static_cast<unsigned>(opt.rank), pf_moe_cap, static_cast<double>(pf_gws_bytes) / 1073741824.0);
             }
-            if (const char* e = std::getenv("STRIX_MM_PF_SLOTS_ROWS")) pf_slots_rows = static_cast<std::uint32_t>(std::stoul(e));
+            pf_slots_rows = strix::envcfg::number<std::uint32_t>("STRIX_MM_PF_SLOTS_ROWS", pf_slots_rows);
             const bool slots_moe = moe_opt && pf_group >= 2 && pf_slots_rows != 0;
             if (slots_moe) {
                 pf_sws_rows = static_cast<std::uint32_t>(std::min<std::size_t>(std::size_t{pf_group} * pf_slots_rows,

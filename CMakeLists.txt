@@ -8993,6 +8993,15 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME strix-route-lane-dot-test COMMAND strix-route-lane-dot-test)
     set_tests_properties(strix-route-lane-dot-test PROPERTIES LABELS "cpu;moe;exactness")
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        add_executable(strix-route-unfused-contract-test tests/moe_core/route_unfused_contract_test.cpp)
+        target_include_directories(strix-route-unfused-contract-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+        strix_target_warnings(strix-route-unfused-contract-test)
+        target_compile_features(strix-route-unfused-contract-test PRIVATE cxx_std_20)
+        target_compile_options(strix-route-unfused-contract-test PRIVATE -O3 -ffp-contract=fast)
+        add_test(NAME strix-route-unfused-contract-test COMMAND strix-route-unfused-contract-test)
+        set_tests_properties(strix-route-unfused-contract-test PROPERTIES LABELS "cpu;moe;exactness")
+    endif()
     # The unfused step must not depend on the host contraction flags: this TU keeps the compiler's default contraction
     # (GCC gnu++20: contract across expressions; Clang: within an expression, the literal acc + w * x) and enables FMA
     # where it can. No explicit contraction flag: nothing in the build asks for the mode that ignores the

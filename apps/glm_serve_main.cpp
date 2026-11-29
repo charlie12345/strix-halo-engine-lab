@@ -69,6 +69,7 @@
 #include "glm_route_levers.hpp"
 #include "strix/glm/engine.hpp"
 #include "strix/serve/api.hpp"
+#include "strix/serve/prefill_admission.hpp"
 #include "strix/serve/bpe_tokenizer.hpp"
 #include "strix/serve/cohort_session.hpp"
 #include "strix/serve/replicated_cohort.hpp"
@@ -1310,6 +1311,7 @@ int main(int argc, char** argv) {
         ge::Engine eng(opt, comm.get());
         const auto pf_tier = prefill_mode == "gemv" ? strix::glm::pf::TierB::gemv : strix::glm::pf::TierB::wmma;
         rd::PrefillLoad prefill_load{{opt.rank, opt.world, opt.capacity, opt.mtp, prefill_mode == "ref", pf_tier}};
+        sv::PrefillAdmission prefill_admission;
         const auto lr = prefill_load.load(eng, opt, [&](const ge::mem::LoadAdmission& admission) {
             prefill_load.margin = std::max(strix::glm::pf::admission_margin_bytes(), admission.margins.ram);
             if (!opt.auto_rows) return opt.max_rows;
@@ -1317,11 +1319,18 @@ int main(int argc, char** argv) {
             prefill_load.margin = std::max({strix::glm::pf::admission_margin_bytes(), admission.margins.ram, rd::kMaxRowsSafetyBytes});
             const rd::AutoRowsPlan plan{opt.rank, opt.world, opt.capacity, opt.mtp, prefill_mode == "ref", pf_tier};
             opt.max_rows = rd::admit_auto_rows(eff, admission, plan, prefill_load.margin, [&](std::uint32_t fits) {
-                std::uint32_t peer_fits = fits;
-                if (comm)
-                    comm->exchange_host(std::as_bytes(std::span{&fits, 1}), std::as_writable_bytes(std::span{&peer_fits, 1}),
+                const sv::PrefillRowVote local{fits, admission.snapshot.mem_available};
+                auto peer = local;
+                if (comm) {
+                    comm->exchange_host(std::as_bytes(std::span{&local, 1}), std::as_writable_bytes(std::span{&peer, 1}),
                         {static_cast<std::uint32_t>(strix::dist::TagKind::raw_slots), 0xFFFFFFFBU, admission.recheck ? 1U : 0U});
-                return peer_fits;
+                    const auto rows = [](std::uint64_t value) { return value == 1U ? rd::kAutoMaxRows : rd::kFallbackMaxRows; };
+                    prefill_admission.ranks[opt.rank] = {rows(local.value), local.mem_available};
+                    prefill_admission.ranks[1U - opt.rank] = {rows(peer.value), peer.mem_available};
+                    prefill_admission.requested = rd::kAutoMaxRows;
+                }
+                if (peer.value > 2U) throw std::runtime_error("glm capacity: invalid row probe vote");
+                return static_cast<std::uint32_t>(peer.value);
             }, [&](unsigned rows) {
                 return rd::recheck_rows(rows, comm != nullptr,
                     [&](auto* proposal, unsigned n, auto& ctl) { eng.exchange()->merge(proposal, n, ctl, nullptr); });
@@ -1409,6 +1418,12 @@ int main(int argc, char** argv) {
             !deployment.plan && !serial && rtx_prefill.empty() && import_listen.empty();
         // The promotion scope (device product, pack content identity, route, ranks): read once, only when this
         // server spells the promotion key (a sealed pf_wmma row or STRIX_PROMOTION_KEY=1).
+        prefill_admission.admitted = opt.max_rows;
+        if (!turbo_prefill_device || deployment.plan || serial || !rtx_prefill.empty() || !import_listen.empty())
+            prefill_admission.requested = 0U;
+        const auto prefill_capabilities = [prefill_admission](sv::Json& out) {
+            prefill_admission.record_decline(out, "pf_wmma");
+        };
         const bool promotion_wanted = rd::promotion_key_wanted(rd::process_env());
         const auto promotion = strix::profile::promotion_scope(promotion_wanted,
             promotion_wanted ? strix::device::hip_cost_device_identity() : std::string{}, opt.model_dir, "serve",
@@ -1594,6 +1609,10 @@ int main(int argc, char** argv) {
                 config.api_key = key;
             }
             cohort.configure_api(config);
+            config.capabilities_extra = [existing = std::move(config.capabilities_extra), prefill_capabilities](sv::Json& out) {
+                if (existing) existing(out);
+                prefill_capabilities(out);
+            };
             sv::ApiService api(config, tokenizer, queue, opt.capacity, false);
             sv::HttpServerConfig hc;
             hc.bind_address = host;
@@ -2067,6 +2086,7 @@ int main(int argc, char** argv) {
             if (key.empty()) throw std::invalid_argument("--api-key-file is empty");
             config.api_key = key;
         }
+        config.capabilities_extra = prefill_capabilities;
         config.status_extra = [&lead, &opt, serial](sv::Json& status) {
             const auto st = lead.stats();
             sv::Json g = sv::Json::object();

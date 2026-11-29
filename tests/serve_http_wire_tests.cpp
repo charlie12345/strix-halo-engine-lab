@@ -3,6 +3,7 @@
 // error, a slow peer is cut off by one total deadline, and the body buffer follows the bytes received. The Qwen
 // service's request body reader (qwen_prefill_request.hpp) refuses malformed bodies with an exception.
 #include "strix/serve/http_wire.hpp"
+#include "strix/serve/prefill_admission.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -340,6 +341,27 @@ void test_qwen_prefill_request() {
 }
 
 // A slow request is answered 408, an oversized body 413 and an oversized header 431; every other error 400.
+void test_pair_prefill_decline() {
+    using strix::serve::Json;
+    using strix::serve::PrefillAdmission;
+    PrefillAdmission admission;
+    admission.requested = 8192;
+    admission.admitted = 4096;
+    admission.ranks[0] = {8192, 118ULL << 30U};
+    admission.ranks[1] = {4096, 102ULL << 30U};
+    auto reply = strix::serve::parse_json(R"({"declined_levers":[{"lever":"previous"}]})");
+    admission.record_decline(reply, "pf_wmma");
+    const auto* declines = reply.find("declined_levers");
+    CHECK(declines && declines->size() == 2U);
+    if (!declines || declines->size() != 2U) return;
+    const auto& reason = declines->as_array()[1];
+    CHECK(reason.dump() == R"({"lever":"pf_wmma","reason":"pair-prefill-row-capacity","requested_rows":8192,"admitted_rows":4096,"limiting_ranks":[{"rank":1,"admitted_rows":4096,"mem_available_gib":102}]})");
+    admission.admitted = 8192;
+    reply = Json::object();
+    admission.record_decline(reply, "pf_wmma");
+    CHECK(!reply.find("declined_levers"));
+}
+
 void test_error_status() {
     using strix::serve::http_wire_error_status;
     CHECK(http_wire_error_status("request timed out") == 408);
@@ -360,6 +382,7 @@ void test_error_status() {
 
 int main() {
     test_qwen_prefill_request();
+    test_pair_prefill_decline();
     test_error_status();
     test_head_table();
     test_close_response_head();

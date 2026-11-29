@@ -362,7 +362,8 @@ inline MiniServeCohort make_mini_device_cohort(
             if (!lanes_bound && found->enabled()) *found = spec::decline_drafter(*found, "verify windows declined");
         std::cerr << spec::drafter_receipt("served", drafter) << '\n';
         std::cerr << spec::drafter_receipt("served-block", drafters.block) << '\n';
-        std::cerr << "Inkling lane_speculation on max_live " << (cohort_verify_matches_decode ? lanes : 1U)
+        std::cerr << "Inkling lane_speculation on max_live "
+                  << (cohort_verify_matches_decode ? std::min(lanes, opt.lane_max_live) : 1U)
                   << " drafter " << lanes_name << '\n';
 #if !defined(__HIPCC__)
         std::cerr << "Inkling verify window programs "

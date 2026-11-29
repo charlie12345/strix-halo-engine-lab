@@ -656,6 +656,14 @@ inline constexpr std::string_view kMiniBuildBackend = "cuda";
 }
 inline constexpr double kMiniProbeLoss = mini_probe_loss(kMiniBuildBackend == "hip");
 
+// Live lanes up to which a served lane speculates (models/inkling2-mini.toml [speculation.lane_max_live]), capped by the
+// cohort's lanes; a backend without a row speculates at every admitted lane count.
+[[nodiscard]] constexpr std::uint32_t mini_served_lane_max_live(bool hip, std::uint32_t lanes) noexcept {
+    if (hip) return lanes;
+    const auto cap = static_cast<std::uint32_t>(model_data::inkling2_mini::speculation::lane_max_live::cuda);
+    return lanes < cap ? lanes : cap;
+}
+
 // The two drafters' order under the shared selector on a backend (models/inkling2-mini.toml [speculation.block_lead]):
 // a backend with a row puts the block arm first (the incumbent and the fallback) and probes the MTP sidecar only while
 // the block arm emits at most that many tokens per pass (spec::ArmSelector probe_max_tokens); without a row the sidecar

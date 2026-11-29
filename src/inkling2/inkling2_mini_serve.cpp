@@ -112,6 +112,7 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     out.speculation_requested = out.speculation_policy.requested;
     out.speculation = out.speculation_policy.admitted;
     out.probe_loss = mini_probe_loss(resolved.backend == "hip");
+    out.lane_max_live = mini_served_lane_max_live(resolved.backend == "hip", UINT32_MAX);
     mini_record_verify_rows_idle(mini_verify_rows(resolution), out.speculation, std::cerr);
     out.verify_rows = mini_speculation_verify_rows(mini_verify_rows(resolution), out.speculation);
     // The W4A4 class is admitted for the resolved backend (HIP refuses a selected class instead of running BF16).
@@ -174,7 +175,8 @@ serve::CohortConfig scheduling(const MiniServeOptions& opt, const MiniServeCohor
                                         backend.prompt_piece_rule(), device.mixed_service);
     config.admission = opt.admission;
     config.admission_max_wait_ms = opt.admission_max_wait_ms;
-    const auto spec_lanes = device.cohort_verify_matches_decode ? backend.lanes() : 1U;
+    // Speculating lanes verify one after another: above the model's row for this backend the cohort's batched pass wins.
+    const auto spec_lanes = device.cohort_verify_matches_decode ? std::min(backend.lanes(), opt.lane_max_live) : 1U;
     config.lane_speculation =
         mini_served_lane_speculation(opt.speculation && backend.max_window(0U) > 1U, opt.probe_loss, spec_lanes);
     return config;

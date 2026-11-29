@@ -572,6 +572,14 @@ void profile_parity() {
                             lane.max_draft_by_live == mini::mini_served_draft_by_live() &&
                             lane.probe_loss == loaded->probe_loss && !mini::mini_served_lane_speculation(false, 0.0, 8U).enabled,
                         "an admitted served speculation binds the shared per-lane speculator on HIP and CUDA");
+                // The model's lane_max_live row caps the speculating live lanes on CUDA; HIP has no row.
+                const auto cuda_cap = static_cast<std::uint32_t>(
+                    strix::model_data::inkling2_mini::speculation::lane_max_live::cuda);
+                require(mini::mini_served_lane_max_live(false, 64U) == std::min(64U, cuda_cap) &&
+                            mini::mini_served_lane_max_live(false, 1U) == 1U &&
+                            mini::mini_served_lane_max_live(true, 64U) == 64U &&
+                            loaded->lane_max_live == mini::mini_served_lane_max_live(hip, UINT32_MAX),
+                        "served lane speculation takes the model's per-backend live-lane row");
             }
         }
     }

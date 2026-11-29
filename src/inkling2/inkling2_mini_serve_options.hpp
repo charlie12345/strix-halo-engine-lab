@@ -74,6 +74,9 @@ struct MiniServeOptions {
     bool speculation = false;
     // The resolved backend's [speculation.probe_loss] row (mini_probe_loss), the command line's value for that backend.
     double probe_loss = 0.0;
+    // The resolved backend's [speculation.lane_max_live] row (mini_served_lane_max_live): live lanes up to which a lane
+    // speculates; the cohort's lanes cap it.
+    std::uint32_t lane_max_live = UINT32_MAX;
     MiniSpeculationPolicy speculation_policy{};  // the resolved rule (mini_speculation_line)
 };
 

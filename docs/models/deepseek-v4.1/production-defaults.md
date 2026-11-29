@@ -15,7 +15,7 @@ deployment's environment (pack paths), listed below.
 | `STRIX_DS41_EXPERT_ROWS` | on: routed IQ2_XXS gate/up and Q2_K down hold every weight group of a wave in registers across the staged-row parts | `=0` | same bits (rank in-process ABA, both ranks: R1 tokens + logits slice, window tokens, attention state). EP decode (the serve identity): R1 -0.16 % [-0.060, -0.031 ms], R6 -1.43 % [-1.001, -0.524 ms], 4/4 faster; expert-TP decode: R1 +0.03 % (neutral), R6 -0.39 % (3/3 faster) |
 | `STRIX_DS41_SERVE_SCHED` | `interleave` | `=off` | 8K prompt under load: decode stall <= 1 s instead of ~13 s (its own TTFT about doubles) |
 | serve `--dspark-ranks` | 2 (a drafter on each rank) | `--dspark-ranks 1` | |
-| serve `--dspark-max-inflight` | `0`: the shared selector uses the available step rows | `N`: let DSpark propose while at most N requests are active | Draft windows require spare step rows. |
+| serve `--dspark-max-inflight` | the requests that can hold their row plus a draft in one step (`serve::drafting_lanes`: 8 at 16 rows, 4 at 8) | `N`, or `0`: always draft | at 8 rows the incumbent cap of 4 (C1..C4 +19..+76 %) |
 | batch app `--draft-ranks` | 2 | `--draft-ranks 1` | |
 | `STRIX_DIST_USB4_EAGER` | 65536 (P17.3) | `=0` | R1 decode +2.8 %, R6 / batch equal |
 | `STRIX_DS41_LATE_HC_LAYERS` | `all` (P17.5): the attention site's hc mixes run during the o_b exchange (not with `STRIX_DS41_BATCH_PREFETCH`) | `=none` | R1 -0.2 ms, R6 -0.35 ms, batch (no prefetch) N=2/4/8 -1.5/-0.7/-0.6 ms/step; bitwise |

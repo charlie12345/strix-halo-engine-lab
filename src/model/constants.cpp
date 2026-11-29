@@ -77,7 +77,7 @@ void validate_format(const Value& value, const std::string& field) {
 void validate_drafter(const Value::Table& table) {
     const std::string path = "drafter";
     known_fields(table, path, {"kind", "block", "taps", "layers", "windows", "rank", "head_screen", "weights",
-                               "max_window", "rollback", "arms", "asset_dir", "inflight", "lookup", "lookup_tokens", "file_suffix"});
+                               "max_window", "rollback", "arms", "asset_dir", "inflight", "lookup", "lookup_tokens"});
     const auto& kind = expect<std::string>(required(table, "kind", path), "drafter.kind", "a drafter kind");
     if (!one_of(kind, {"chain", "block", "lookup", "table", "model"}))
         bad_field("drafter.kind", "unknown drafter kind '" + kind + "'");
@@ -90,10 +90,6 @@ void validate_drafter(const Value::Table& table) {
             const auto& dir = expect<std::string>(value, field, "a directory name");
             if (dir.empty() || dir == "." || dir == ".." || dir.find_first_of("/\\:") != std::string::npos)
                 bad_field(field, "expected one directory name relative to the checkpoint");
-        } else if (key == "file_suffix") {
-            const auto& suffix = expect<std::string>(value, field, "a filename suffix");
-            if (suffix.empty() || suffix.find_first_of("/\\:") != std::string::npos)
-                bad_field(field, "expected a nonempty filename suffix");
         } else if (key == "inflight") {
             (void)count(value, field, 0);
         } else if (key == "lookup") {

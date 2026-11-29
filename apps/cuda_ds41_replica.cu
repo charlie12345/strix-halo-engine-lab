@@ -99,8 +99,6 @@
 #include "strix/ds41_rtx_drafter_select.hpp"
 #include "strix/profiles/ds41_rtx.hpp"
 #include "strix/session/drafter_discovery.hpp"
-#include "strix/session/speculation_default.hpp"
-#include "strix/spec/cohort_arms.hpp"
 #include "strix/spec/greedy_prefix.hpp"
 
 #include "cuda_ds41_replica_serve.hpp"
@@ -375,7 +373,7 @@ int main(int argc, char** argv) {
     catch (const std::exception& e) { usage(e.what()); }
     if (argc < 2) usage("MODEL.gguf [options]");
     const std::string model = argv[1];
-    std::string state_file, ref_file, routes, seqmod = "5:0", chats_arg, seqs_file, json_out, timeline_out, phases_arg = "auto";
+    std::string state_file, ref_file, routes, seqmod = "5:0", chats_arg, seqs_file, json_out, timeline_out, phases_arg = "exact0,pressure,exact8,chats8,chats0";
     std::uint32_t steps = 64, chat_prompt = 96, chat_steps = 128, spares = 96, host_spares = 48, predict = 8, verify_n = 0, warm = 4, pressure_spares = 8;
     std::uint32_t pf_layer = 4, pf_token = 48, layers_arg = 40, pressure_free = 2, pressure_recent = 12;
     double arena_gib = -1.0, host_margin_gib = 6.0, max_pinned_gib = 68.0;
@@ -441,6 +439,7 @@ int main(int argc, char** argv) {
     const char* wbs_env = std::getenv("STRIX_DS41_WB_STREAM");
     bool wb_stream = !(wbs_env && std::string(wbs_env) == "0");
     std::string draft_file, draft_vocab = "auto", window_arg = "controller", controller_scope = "chat";
+    bool phases_explicit = false;
     // --drafter auto|on|off (strix/ds41_rtx_drafter_select.hpp; STRIX_DS41_DRAFTER): whether --draft loads; auto = off
     // when a file tier is certain on one read location (plain decode measured faster there), else on; --baseline = on
     strix::ds41::rtx::DrafterMode drafter_mode = strix::ds41::rtx::DrafterMode::automatic;
@@ -582,7 +581,7 @@ int main(int argc, char** argv) {
         else if (a == "--prefetch-layer") pf_layer = u32();
         else if (a == "--prefetch-token") pf_token = u32();
         else if (a == "--pressure-spares") pressure_spares = u32();
-        else if (a == "--phases") phases_arg = next();
+        else if (a == "--phases") { phases_arg = next(); phases_explicit = true; }
         else if (a == "--routes") routes = next();
         else if (a == "--seqmod") seqmod = next();
         else if (a == "--chats") chats_arg = next();
@@ -805,14 +804,6 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "profile %s: %s (--allow-pending: benchmarks only)\n", rprof::name(prof.name), prof.qualification().c_str());
     }
     parse_args(launch_args);
-    const bool auto_spec = !baseline_arena &&
-        !strix::session::speculation_environment_off(strix::envcfg::text(strix::session::speculation_environment)) &&
-        drafter_mode != strix::ds41::rtx::DrafterMode::off;
-    const auto phase_list = [&]() -> std::string {
-        if (phases_arg != "auto") return phases_arg;
-        if (chats_arg.empty() || seqs_file.empty()) return "exact0,pressure,exact8,chats8,chats0";
-        return auto_spec && max_rows != 1U ? "schats0" : "chats0";
-    };
     {   // ONE budget resolver for the CLI and the server (this binary is both): --vram-total-gib / --ram-total-gib and
         // their env twins > the bound entry's profile / memory_gib (--device-profile NAME) > no cap (today's path).
         strix::device::BudgetOverrides given;
@@ -827,18 +818,21 @@ int main(int argc, char** argv) {
     }
     namespace fs = std::filesystem;
     const auto has_spec_phase = [&] {
-        return std::ranges::any_of(split(phase_list(), ','), [](const auto& phase) {
+        return std::ranges::any_of(split(phases_arg, ','), [](const auto& phase) {
             return !strix::ds41::rtx::plain_phase(phase).empty();
         });
     };
+    const bool default_chat_draft = !phases_explicit && serve_dir.empty() && max_rows != 1U;
     if (draft_file.empty() && drafter_mode != strix::ds41::rtx::DrafterMode::off &&
-        ((!serve_dir.empty() && auto_spec && max_rows != 1U) || has_spec_phase())) {
+        (!serve_dir.empty() || default_chat_draft || has_spec_phase())) {
         using namespace strix::deepseek41;
         const auto& asset = pinned_file(PinnedFileKind::draft_mxfp4);
         const std::array candidates{strix::session::DrafterCandidate{"dspark", {}, asset.file_name, asset.bytes}};
         if (const auto found = strix::session::discover_drafter_sidecar(model, candidates, "dspark"))
             draft_file = found->path.string();
     }
+    if (default_chat_draft && !draft_file.empty() && drafter_mode != strix::ds41::rtx::DrafterMode::off)
+        phases_arg = "exact0,pressure,exact8,schats8,schats0";
     // --drafter: decided before the load (the arena default and the planner then see no drafter when it is off). The
     // expert room is a pre-load estimate (strix/ds41_rtx_drafter_select.hpp): caps minus margins minus the trunk's
     // declared GGUF bytes on the device; an explicit --vram-expert-gib / --ram-expert-gib bounds its side too.
@@ -972,10 +966,9 @@ int main(int argc, char** argv) {
     };
     if (max_rows == 0 && serve_dir.empty()) {
         bool windows = false;
-        for (const auto& ph : split(phase_list(), ','))
+        for (const auto& ph : split(phases_arg, ','))  // (no drafter: speculative phases run plain, one row)
             windows = windows || ph.rfind("wforce", 0) == 0 || ph.rfind("wsmoke", 0) == 0 ||
-                      (!drafter_off && ph.rfind("spec", 0) == 0) ||
-                      ((phases_arg == "auto" || !drafter_off) && ph.rfind("schats", 0) == 0);
+                      (!drafter_off && (ph.rfind("spec", 0) == 0 || ph.rfind("schats", 0) == 0));
         max_rows = windows ? 6U : 1U;
     }
     // the profile receipt: the resolution plus every lever's effective form after the options ("on" = today's default)
@@ -1212,7 +1205,7 @@ int main(int argc, char** argv) {
     };
     std::optional<strix::TokenSampler> request_sampler;
     const auto prepare_request = [&]() {
-    phases = split(phase_list(), ',');
+    phases = split(phases_arg, ',');
     drafter_plain.clear();
     if (request_sampler) {
         // The speculative chat verifier has only greedy acceptance. Keep the phase's plain prefetch policy.
@@ -1225,7 +1218,7 @@ int main(int argc, char** argv) {
             if (plain != ph) drafter_plain += (drafter_plain.empty() ? "" : ",") + ph + "->" + plain;
             ph = plain;
         }
-    } else if (drafter_off && phases_arg != "auto")  // explicit DSpark phases fall back to their plain equivalent
+    } else if (drafter_off)  // the drafter is not loaded: speculative phases run their plain equivalent (the same tokens)
         for (auto& ph : phases) {
             const auto plain = strix::ds41::rtx::plain_phase(ph);
             if (plain.empty()) continue;
@@ -1239,10 +1232,7 @@ int main(int argc, char** argv) {
         if (ph.rfind("exact", 0) == 0 || ph.rfind("pressure", 0) == 0) any_exact = true;
         else if (ph.rfind("wforce", 0) == 0) any_exact = any_window = true;
         else if (ph.rfind("spec", 0) == 0) any_exact = any_window = any_draft = true;
-        else if (ph.rfind("schats", 0) == 0) {
-            any_chats = any_window = true;
-            any_draft = any_draft || phases_arg != "auto" || !draft_file.empty();
-        }
+        else if (ph.rfind("schats", 0) == 0) any_chats = any_window = any_draft = true;
         else if (ph.rfind("chats", 0) == 0 || ph.rfind("dchats", 0) == 0) any_chats = true;
         else if (ph.rfind("wsmoke", 0) == 0) { any_window = true; if (layers_arg >= 40) usage("smoke phases need --layers < 40"); }
         else if (ph.rfind("gsmoke", 0) == 0) { any_window = true; if (layers_arg >= 40 || layers_arg < 3) usage("gsmoke needs --layers 3..39"); }
@@ -2283,8 +2273,7 @@ int main(int argc, char** argv) {
             std::uint32_t windows = 0, committed = 0, drafted = 0, accepted = 0, draft_runs = 0;
             double ms = 0, draft_ms = 0, verify_ms = 0, append_ms = 0, misses = 0, fetched = 0, prefetched = 0, covered = 0, lookups = 0;
         };
-        const auto speculate = [&](std::uint32_t next, std::uint32_t count, const std::string& phase, bool compare, SpecTotals& tot,
-                                  strix::spec::CohortDraftArms* arms = nullptr) {
+        const auto speculate = [&](std::uint32_t next, std::uint32_t count, const std::string& phase, bool compare, SpecTotals& tot) {
             const std::uint32_t begin = p.position(), end = begin + count;
             std::chrono::steady_clock::time_point prev_t0{};
             bool prev_counted = false;
@@ -2331,13 +2320,9 @@ int main(int argc, char** argv) {
                 bool probe_here = probe;
                 for (const auto& n : probe_names)
                     if (!n.empty() && (phase == n || phase.rfind(n + "#", 0) == 0)) probe_here = true;
-                const bool want = drafter && (fixed_drafts || probe_here || controller.draft_next());
-                const auto choice = arms && !fixed_drafts && !probe_here
-                    ? arms->choose(1U, pos, std::min(max_rows, remaining), want, strix::ds41::dspark::block_size)
-                    : strix::spec::CohortDraftArms::Choice{};
+                const bool want = fixed_drafts || probe_here ? true : controller.draft_next();
                 bool drafted = false;
-                if (want && remaining > 1U && (choice.arm == strix::spec::ArmSelector::kNone ||
-                                               choice.source == strix::spec::Source::model)) {
+                if (want && remaining > 1U) {
                     DeviceScope ds(ddev);
                     const auto td = std::chrono::steady_clock::now();
                     d = drafter->draft(next, false, &dtimes);
@@ -2348,11 +2333,6 @@ int main(int argc, char** argv) {
                 }
                 std::vector<std::uint32_t> rows{next};
                 for (std::uint32_t j = 1; j <= k; ++j) rows.push_back(d.tokens[j]);
-                if (choice.source == strix::spec::Source::lookup) {
-                    const auto copy = arms->copy();
-                    rows.insert(rows.end(), copy.begin(), copy.end());
-                    k = static_cast<std::uint32_t>(copy.size());
-                }
                 hint_rows(rows.data() + 1, k);  // winpf: the drafts, right after the draft step
                 WindowTimes wt;
                 census_phase = phase;
@@ -2384,7 +2364,6 @@ int main(int argc, char** argv) {
                 }
                 std::ostringstream os;
                 os << "{\"event\":\"window\",\"phase\":\"" << phase << "\",\"pos\":" << pos << ",\"rows\":" << rows.size() << ",\"accepted\":" << a;
-                if (arms) os << ",\"draft_source\":\"" << strix::spec::source_name(choice.source) << '"';
                 bool all_match = true;
                 if (compare) {
                     os << ",\"match\":[";
@@ -2418,8 +2397,8 @@ int main(int argc, char** argv) {
                 if (spec_out)
                     for (std::uint32_t j = 0; j < kept; ++j) spec_out->push_back(j < a ? rows[j + 1U] : after);  // the committed greedy tokens
                 const auto ta = std::chrono::steady_clock::now();
-                if (drafter) {
-                    append_committed(kept);
+                append_committed(kept);
+                {
                     DeviceScope ds(ddev);
                     std::vector<std::uint32_t> ctx(rows.begin(), rows.begin() + kept);
                     ctx.push_back(after);
@@ -2427,12 +2406,7 @@ int main(int argc, char** argv) {
                 }
                 const double append_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ta).count();
                 const double win_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
-                if (arms) {
-                    const auto emitted = std::span<const std::uint32_t>(s.tokens).first(kept);
-                    arms->commit(emitted);
-                    arms->observe(choice, emitted, win_ms);
-                }
-                if (drafted && k > 0) controller.observe(d, k, a);
+                if (k > 0) controller.observe(d, k, a);
                 // costs: draft = every draft step run (also when it chose no draft); verify[R] = the window's full cycle (start
                 // to the next start: target, commit, append, vocabulary, controller, JSON) minus its draft step, set when the
                 // next window starts (credit); extra = 0, so the no-draft alternative carries the same per-window work
@@ -2483,7 +2457,7 @@ int main(int argc, char** argv) {
             }
             hinted_rows = 0;  // (no hint is left for a window that never runs: the bonus is hinted only if one follows)
             if (aborted) return next;  // a failed window is never credited (its gate fails)
-            if (drafter) {
+            {
                 DeviceScope ds(ddev);
                 STRIX_CUDA_CHECK(cudaStreamSynchronize(drafter->stream()));  // the last window's vocabulary gathers: inside its cycle
             }
@@ -3030,7 +3004,7 @@ int main(int argc, char** argv) {
                 // speculative chats: the prompt in windows of max_rows rows (all committed, drafter appended), then
                 // speculative decoding of chat_steps tokens (timing; one JSON line per window)
                 io.logits = chat_logits;
-                io.draft_hidden = drafter ? hidden_cap : nullptr;
+                io.draft_hidden = hidden_cap;
                 auto kb = ph.substr(6);
                 const std::uint32_t run_fixed = fixed_drafts;  // --window, restored after the phase
                 if (const auto fpos = kb.find('f'); fpos != std::string::npos) {  // f<N>: N fixed drafts in this phase (R = N + 1)
@@ -3047,7 +3021,7 @@ int main(int argc, char** argv) {
                     const std::string name = ph + "#" + std::to_string(occurrence) + "-" + c + "-" + (parts.size() > 1 ? parts[1] : std::string("x"));
                     census_phase = name;
                     const std::uint32_t P = std::min<std::uint32_t>(chat_prompt, static_cast<std::uint32_t>(sq.second.size()));
-                    if (drafter) {
+                    {
                         DeviceScope ds(ddev);
                         drafter->reset(p.position());
                         if (draft_vocab != "full") {
@@ -3070,7 +3044,7 @@ int main(int argc, char** argv) {
                         next = s.tokens.back();
                         p.commit_window(R, next);
                         if (census && census_used) census_records[census_used - 1].committed = R;
-                        if (drafter) append_committed(R);
+                        append_committed(R);
                         at += R;
                     }
                     prefetch_row0(next);
@@ -3088,16 +3062,7 @@ int main(int argc, char** argv) {
                     auto& outv = chat_spec[arm_key];
                     outv.assign(1, next);  // the prompt's greedy token, then one output per committed row
                     spec_out = &outv;
-                    std::optional<strix::spec::CohortDraftArms> arms;
-                    if (phases_arg == "auto") {
-                        constexpr auto capacity = strix::ds41::dspark::lookup_capacity;
-                        arms.emplace(drafter != nullptr, capacity);
-                        const auto history = std::span<const std::uint32_t>(imported.tokens);
-                        arms->commit(history.last(std::min<std::size_t>(history.size(), capacity)));
-                        arms->commit(std::span<const std::uint32_t>(sq.second).first(P));
-                        arms->commit(std::span(&next, 1U));
-                    }
-                    (void)speculate(next, chat_steps, name, false, tot, arms ? &*arms : nullptr);
+                    (void)speculate(next, chat_steps, name, false, tot);
                     spec_out = nullptr;
                     // fail fast: this speculative chat against its plain arm when that ran already
                     if (const auto* b = canonical_chat(c); b && !same_tokens(*b, outv)) {
@@ -3817,9 +3782,7 @@ int main(int argc, char** argv) {
                         if(!sc::explicit_request(args)) {
                             auto& r=*session_request;r.automatic=true;
                             r.session_command.id=sc::automatic_name(args);
-                            rs::check_request_args(args);parse_args(args);
-                            if (phases_arg == "auto") phases_arg = "chats0";
-                            prepare_request();note_plain(*name);
+                            rs::check_request_args(args);parse_args(args);prepare_request();note_plain(*name);
                             sc::require(phases.size()==1&&chats_arg.find(',')==std::string::npos,"named prompt requires one phase and chat");
                             auto& c=r.session_command;c.used=true;c.op="turn";c.steps=chat_steps;c.dump=qual_dump;
                             if(phases[0]=="chats0")c.dspark=false;
@@ -3860,7 +3823,7 @@ int main(int argc, char** argv) {
                                 usage("gsmoke / csmoke are not served (temporary capture destinations end up in graphs)");
                             const bool hooks = ph.rfind("pressure", 0) == 0 || ph.rfind("smokep", 0) == 0 || ph.rfind("wsmokep", 0) == 0 || ph.rfind("wforcep", 0) == 0;
                             if (hooks && !tier_test_hooks) usage(("phase " + ph + " needs a worker opened with --test-hooks").c_str());
-                            const bool drafts = ph.rfind("spec", 0) == 0 || (phases_arg != "auto" && ph.rfind("schats", 0) == 0);
+                            const bool drafts = ph.rfind("spec", 0) == 0 || ph.rfind("schats", 0) == 0;
                             if (drafts && !drafter) usage(("phase " + ph + " needs a worker loaded with --draft").c_str());
                         }
                         open_outputs();

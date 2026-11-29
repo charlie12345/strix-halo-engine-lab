@@ -582,17 +582,28 @@ int main() {
     }
     // A damaged message HEADER (length or layer) is a named protocol error before any payload is allocated or read.
     {
-        const auto relay_error = [](std::uint64_t layer, std::uint64_t length, bool exact) {
+        const auto relay_error = [](std::uint64_t layer, std::uint64_t length, bool exact,
+                                    std::uint64_t count = 3U, bool repeat = false, bool wrong_side = false) {
             Channel ch;
-            const std::uint64_t count = 4U, header[5] = {layers::state_magic, layer, length, 0U, 1U};
+            const std::uint64_t header[5] = {layers::state_magic, layer, length, 0U, 1U};
             ch.send(0, std::as_bytes(std::span(&count, 1)));
             ch.send(0, std::as_bytes(std::span(header)));
-            layers::Link from{[&](std::span<const std::byte> b) { ch.send(1, b); }, [&](std::span<std::byte> b) { ch.receive(0, b); }};
+            if (repeat) {
+                const std::array<std::byte, 64> payload{};
+                ch.send(0, payload);
+                ch.send(0, std::as_bytes(std::span(header)));
+            }
+            ch.close();
+            layers::Link from{[](std::span<const std::byte>) {}, [&](std::span<std::byte> b) { ch.receive(0, b); }};
+            layers::Link down{[](std::span<const std::byte>) {}, [](std::span<std::byte>) {}};
             layers::RelayOps ops;
             ops.load = [](std::uint32_t, std::span<const std::byte>) {};
             if (exact) ops.layer_bytes = [](std::uint32_t) { return std::uint64_t{64}; };
+            if (repeat) ops.checksum = [](std::span<const std::byte>) { return 0U; };
             try {
-                (void)layers::relay_state(layers::Placement{{0, 3, 7}, 1}, 1U, 0U, &from, nullptr, ops);
+                const layers::Placement place{wrong_side ? std::vector<std::uint32_t>{0, 3, 7, 9}
+                                                         : std::vector<std::uint32_t>{0, 3, 7}, 1};
+                (void)layers::relay_state(place, wrong_side ? 2U : 1U, 0U, &from, wrong_side ? &down : nullptr, ops);
             } catch (const std::exception& e) { return std::string(e.what()); }
             return std::string("no error");
         };
@@ -614,6 +625,15 @@ int main() {
         const auto layer = relay_error(9U, 64U, true);
         expect(layer.find("message names layer 9 of a 7-layer plan") != std::string::npos,
                "relay header naming a layer outside the plan refused: got '" + layer + "'");
+        const auto wrong_count = relay_error(0U, 64U, true, 4U);
+        expect(wrong_count.find("message count 4, expected 3") != std::string::npos,
+               "relay count checked before the first layer header: got '" + wrong_count + "'");
+        const auto repeat = relay_error(0U, 64U, true, 3U, true);
+        expect(repeat.find("unexpected or repeated layer 0") != std::string::npos,
+               "duplicate relay layer refused before its payload: got '" + repeat + "'");
+        const auto wrong_side = relay_error(7U, 64U, false, 3U, false, true);
+        expect(wrong_side.find("unexpected or repeated layer 7") != std::string::npos,
+               "forwarder refuses a layer from the opposite side before its payload: got '" + wrong_side + "'");
         Channel ch;
         const std::uint64_t header[5] = {layers::tail_magic, 0U, std::uint64_t{1} << 40, 0U, 4U};
         ch.send(0, std::as_bytes(std::span(header)));

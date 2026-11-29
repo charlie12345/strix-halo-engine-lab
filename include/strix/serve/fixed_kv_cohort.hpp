@@ -105,6 +105,10 @@ public:
     virtual void tune(spec::BlockConfig& /*config*/) const {}
     virtual void seed(spec::BlockDrafter& /*drafter*/) const {}
     [[nodiscard]] virtual bool ready(std::uint32_t lane) const = 0;
+    // A served drafter may also supply the ordinary verify planner's round proposals.
+    [[nodiscard]] virtual bool round_drafts() const { return false; }
+    virtual void propose_round(std::span<const CohortProposal>) {}
+    virtual void propose(std::uint32_t, std::uint32_t, std::vector<std::uint32_t>&, std::vector<double>&) {}
 };
 
 // A process may hold both weight images when the engine binds a request policy.
@@ -477,13 +481,17 @@ public:
     [[nodiscard]] bool device_drafts() const override {
         if constexpr (kProposes && requires(const Decoder& view) { { view.device_drafts() } -> std::convertible_to<bool>; })
             return decoder_->device_drafts();
-        else return kProposes;
+        else if constexpr (kProposes) return true;
+        else return lanes_binding_ && lanes_binding_->round_drafts();
     }
     void propose(std::uint32_t lane, std::uint32_t room, std::vector<std::uint32_t>& tokens,
                  std::vector<double>& probability) override {
         if constexpr (kProposes) {
             before_work();
             decoder_->propose_slot(lane, room, tokens, probability);
+        } else if (lanes_binding_ && lanes_binding_->round_drafts()) {
+            before_work();
+            lanes_binding_->propose(lane, room, tokens, probability);
         } else {
             CohortBackend::propose(lane, room, tokens, probability);
         }
@@ -499,6 +507,11 @@ public:
         if constexpr (kRoundProposes) {
             before_work();
             decoder_->propose_slots(lanes);
+        } else if constexpr (!kProposes) {
+            if (lanes_binding_ && lanes_binding_->round_drafts()) {
+                before_work();
+                lanes_binding_->propose_round(lanes);
+            }
         } else {
             CohortBackend::propose_round(lanes);
         }
@@ -766,7 +779,20 @@ private:
         if constexpr (kScoreReads) decoder_->decode_slots(window_, tokens, top, reads_scores);
         else decoder_->decode_slots(window_, tokens, top);
         if constexpr (requires { { decoder_->decode_slot_work() } -> std::same_as<CohortVerifyWork>; }) {
-            if (windows_.empty()) verify_work_ = decoder_->decode_slot_work();
+            const auto work = decoder_->decode_slot_work();
+            if (windows_.empty()) {
+                verify_work_ = work;
+            } else if (mixed_staged_) {
+                verify_work_.physical_rows += work.physical_rows;
+                verify_work_.passes += work.passes;
+                verify_work_.captures += work.captures;
+                verify_work_.replays += work.replays;
+                verify_work_.eager += work.eager;
+                verify_work_.max_pass_rows = std::max(verify_work_.max_pass_rows, work.max_pass_rows);
+                verify_work_.h2d_bytes += work.h2d_bytes;
+                verify_work_.d2h_bytes += work.d2h_bytes;
+                verify_work_.d2d_bytes += work.d2d_bytes;
+            }
         }
     }
 
@@ -831,6 +857,8 @@ private:
             mixed_top_.assign(staged_rows, 0U);
             decoder_->stage_slot_rows(std::span<const SlotRows>(mixed_lanes_),
                                       std::span<const std::uint32_t>(window_tokens_), std::span(mixed_top_));
+            if constexpr (requires { { decoder_->mixed_slot_work() } -> std::same_as<CohortVerifyWork>; })
+                verify_work_ = decoder_->mixed_slot_work();
             mixed_staged_ = true;  // resolved by commit(), else discarded before the next backend work
             staged_ = true;
             std::size_t at = 0;

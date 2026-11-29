@@ -130,6 +130,7 @@ inline MiniServeCohort make_mini_device_cohort(
     auto& drafter = drafters.dspark;
     const bool draft_taps = opt.speculation && !spec_blocked && envcfg::flag("STRIX_INKLING_SERVE_DRAFT_TAPS", true) &&
                             (drafter.enabled() || drafters.block.enabled());
+    unsigned mixed_dspark_rows = 0U;
     bool lanes_bound = false;
     std::string lanes_name = "lookup";  // the bound drafters (MiniServeLaneBinding::drafters_name)
     [[maybe_unused]] bool window_programs = false, window_programs_declined = false;
@@ -187,6 +188,10 @@ inline MiniServeCohort make_mini_device_cohort(
             // decoder declines windows on a calibrated low-bit target (mini_speculation_policy never requests both).
             windows = decoder->set_slot_windows(!spec_blocked && opt.speculation);
             windows_declined = "decoder declined verify windows";
+            mixed_dspark_rows = !kServeHip && windows && slot_cap > 1U && draft_taps && drafter.enabled() &&
+                serve::mixed_rounds_enabled() && envcfg::flag("STRIX_INKLING_MIXED_DSPARK", false)
+                ? std::min(opt.context, MiniDSparkCheckpoint::context_window) : 0U;
+            decoder->set_cohort_draft_taps(mixed_dspark_rows);
 #if !defined(__HIPCC__)
             // Verify window programs for the staged windows: the command line's rule (on by default,
             // STRIX_INKLING_WINDOW_PROGRAMS=0 turns them off) and its proven levers (identity fixture q52r: EXACT levers only), so a served window runs the command
@@ -207,16 +212,30 @@ inline MiniServeCohort make_mini_device_cohort(
                 binding = std::make_unique<MiniServeLaneBinding>(*decoder, opt.context, drafter.path, drafters.block.path,
                                                                  block_arm.wins_ties);
             if (spec_blocked && opt.speculation) windows_declined = "split round uses one row per lane";
-            slot_bytes = decoder->slot_bytes();
             const auto plane = decoder->screen_device_bytes();
-            // Keep the CUDA screened plane only when it costs no slot, then enforce the calibrated load's slot promise.
             auto memory = mini_gpu::memory_info();
+            if (mixed_dspark_rows != 0U) {
+                const auto slot_plan = [&] {
+                    return serve::resident_kv_slots_with_plane(memory.free, memory.total, budget.device_bytes,
+                        opt.kv_bytes, decoder->slot_bytes(), slot_cap, plane);
+                };
+                const auto with_taps = slot_plan();
+                decoder->set_cohort_draft_taps(0U);
+                const auto incumbent = slot_plan();
+                if (incumbent.slots != with_taps.slots || incumbent.keep_plane != with_taps.keep_plane)
+                    mixed_dspark_rows = 0U;
+                decoder->set_cohort_draft_taps(mixed_dspark_rows);
+            }
+            // Apply the screened-plane policy once, with the admitted slot size.
+            slot_bytes = decoder->slot_bytes();
             lanes = mini_serve_kv_slots(*decoder, memory.free, memory.total, budget.device_bytes, opt.kv_bytes, slot_cap);
             if (calibrated && expanded_residency && opt.speculation && (!windows || lanes < rows))
                 throw std::runtime_error("request weight residency cannot retain the speculative slot");
             if (windows && opt.slots != 0U && lanes < slot_cap) {
                 // The windows' tapes and scratch would cost a configured slot: the slots win, the lanes decode one row.
                 binding.reset();
+                mixed_dspark_rows = 0U;
+                decoder->set_cohort_draft_taps(0U);
                 windows = decoder->set_slot_windows(false);
                 windows_declined = "slot capacity";
 #if !defined(__HIPCC__)
@@ -368,6 +387,8 @@ inline MiniServeCohort make_mini_device_cohort(
     speculation.admitted = windows;
     std::cerr << mini_speculation_line(speculation, opt.verify_rows) << '\n';
     if (windows) {
+        if (mixed_dspark_rows != 0U)
+            std::cerr << "Inkling CUDA mixed DSpark tap_rows=" << mixed_dspark_rows << '\n';
         // Learned arms use slot 0's tap plane. Each other lane has its own lookup context.
         for (auto* found : {&drafter, &drafters.block})
             if (!lanes_bound && found->enabled()) *found = spec::decline_drafter(*found, "verify windows declined");

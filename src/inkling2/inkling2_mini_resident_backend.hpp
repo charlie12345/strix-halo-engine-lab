@@ -41,7 +41,7 @@ namespace strix::inkling2 {
 // Slot directory states of the cohort decode programs (strix/exec/step_lanes.hpp): every slot's K plane,
 // V plane, convolution histories and convolution tape (staged windows of a mixed step), in that order.
 inline constexpr std::uint32_t kMiniLaneKeys = 0U, kMiniLaneValues = 1U, kMiniLaneHistory = 2U, kMiniLaneTape = 3U,
-                               kMiniLaneStates = 4U;
+                               kMiniLaneDraftTaps = 4U, kMiniLaneStates = 5U;
 
 // The device lanes of a cohort decode program (step block + slot directory) and the host base addresses of
 // lane 0's slot for each directory state: a visit's pointers of lane 0 minus these bases are the plane
@@ -824,15 +824,43 @@ public:
     // `output` starts at the tap's column of the chunk's first position. During a one-row step capture it starts at
     // the tap's column of position 0 instead and the row comes from the step descriptor, so the replayed graph stores
     // every step at its own position (same bytes, same place as the eager store).
-    void store_draft_tap(MiniConstRows input, std::span<std::uint16_t> output) {
+    void store_draft_tap(MiniConstRows input, std::span<std::uint16_t> output, bool bounded = false) {
         namespace rows = core::row_transforms;
         if (const auto* position = capture_position()) {
-            check(rows::elements(input.size(), rows::StoreBf16SliceAtRow{
-                input.data(), output.data(), kHiddenWidth, MiniDSparkTapPlan::width, position}, stream_));
+            if (bounded) {
+                check(rows::elements(input.size(), rows::StoreBoundedBf16SliceAtRow{
+                    {input.data(), output.data(), kHiddenWidth, MiniDSparkTapPlan::width, position}, output.size()}, stream_));
+            } else {
+                check(rows::elements(input.size(), rows::StoreBf16SliceAtRow{
+                    input.data(), output.data(), kHiddenWidth, MiniDSparkTapPlan::width, position}, stream_));
+            }
             return;
         }
         check(rows::elements(input.size(), rows::StoreBf16Slice{
             input.data(), output.data(), kHiddenWidth, MiniDSparkTapPlan::width}, stream_));
+    }
+
+    template <class Groups, class ResolveTaps>
+    void store_group_draft_tap(MiniConstRows input, unsigned column, const Groups& groups, ResolveTaps resolve) {
+        namespace rows = core::row_transforms;
+        if (cohort_lanes_) {
+            check(rows::elements(input.size(), rows::StoreLaneBf16Slice{
+                input.data(), cohort_lanes_->lanes, kMiniLaneDraftTaps, kHiddenWidth,
+                MiniDSparkTapPlan::width, column}, stream_));
+            return;
+        }
+        std::size_t first = 0U;
+        for (const auto& group : groups) {
+            const auto taps = resolve(group.state);
+            const auto plane_rows = taps.size() / MiniDSparkTapPlan::width;
+            const auto position = group.chunk.first_position;
+            if (position < plane_rows) {
+                const auto count = std::min<std::size_t>(group.chunk.rows, plane_rows - position);
+                store_draft_tap(input.subspan(first, count * kHiddenWidth),
+                    taps.subspan(MiniDSparkTapPlan::elements(position) + column));
+            }
+            first += std::size_t{group.chunk.rows} * kHiddenWidth;
+        }
     }
 
     void attention(LayerVisit visit, MiniResidentChunk chunk, MiniConstRows query,

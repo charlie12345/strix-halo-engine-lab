@@ -230,8 +230,7 @@ bool conv_window_case(const char* name, bool dynamic, std::vector<ex::CohortWind
         row += w.rows;
     }
     ok = ok && same_bytes(expected, lane_tapes.download());
-    std::printf("step-lanes conv-window-%s %s
-", name, ok ? "PASS" : "FAIL");
+    std::printf("step-lanes conv-window-%s %s\n", name, ok ? "PASS" : "FAIL");
     return ok;
 }
 
@@ -451,6 +450,57 @@ bool graph_case(const char* name, cc::FlashPipe pipe, std::uint32_t width, const
     return ok;
 }
 
+// Two different ragged layouts replay the same store. The empty plane, padding and rows past a
+// slot's capacity leave their sentinel bytes intact, even when the backing allocation is longer.
+bool tap_graph_case() {
+    constexpr unsigned slots = 3U, width = 8U, channels = 8U, stride = 2U * channels, rows = 6U;
+    const std::vector<std::uint16_t> pristine(slots * rows * stride, 0xa55aU);
+    Device<std::uint16_t> output(pristine);
+    Directory directory(1U, slots);
+    directory.set(0U, 0U, output.data());
+    directory.host[0].capacity = 4U;
+    directory.set(0U, 2U, output.data() + 2U * rows * stride);
+    directory.host[2].capacity = 3U;
+    directory.publish();
+    Values values(73U);
+    const auto input = values.make<float>(width * channels, 3.0F);
+    const Device<float> device_input(input);
+    strix::device::native::StreamOwner owner;
+    const auto stream = owner.get();
+    ex::WidthStepGraphs graphs;
+    const auto view = ex::step_lane_view(graphs.block(), directory.device.data(), slots, width);
+    const auto store = [&] {
+        check(rt::elements(input.size(), rt::StoreLaneBf16Slice{
+            device_input.data(), view, 0U, channels, stride, channels}, stream), "tap store");
+    };
+    const auto run = [&](std::span<const ex::CohortWindow> windows, unsigned active) {
+        output.upload(pristine);
+        const std::vector<std::uint32_t> tokens(active, 1U);
+        const auto block = ex::make_cohort_window_step(windows, tokens, width, slots, rows);
+        const bool launched = graphs.try_launch(stream, true, true, block, store);
+        check(cudaStreamSynchronize(stream), "tap graph sync");
+        return launched;
+    };
+    auto expected = pristine;
+    const auto expect = [&](unsigned slot, unsigned position, unsigned lane) {
+        for (unsigned channel = 0; channel < channels; ++channel)
+            expected[(slot * rows + position) * stride + channels + channel] =
+                strix::attn::cache_rows::encode(input[lane * channels + channel]);
+    };
+    const ex::CohortWindow first[] = {{0U, 2U, 3U, false}, {1U, 0U, 1U, false}, {2U, 0U, 1U, false}};
+    expect(0U, 2U, 0U);
+    expect(0U, 3U, 1U);
+    expect(2U, 0U, 4U);
+    bool ok = run(first, 5U) && output.download() == expected;
+    expected = pristine;
+    const ex::CohortWindow second[] = {{2U, 2U, 2U, false}, {0U, 1U, 1U, false}};
+    expect(2U, 2U, 0U);
+    expect(0U, 1U, 2U);
+    ok = run(second, 3U) && output.download() == expected && graphs.instantiations() == 1U && ok;
+    std::printf("step-lanes tap graph %s\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 // The wide graph fixture exercises descriptor publication and the validity mask only.
 __global__ void table_fixture_rows(const ex::CohortTableRow* rows, std::uint64_t* output, std::uint32_t width) {
     const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -510,6 +560,7 @@ int main() {
     int cases = 0, failed = 0;
     const auto run = [&](bool ok) { ++cases; failed += ok ? 0 : 1; };
     run(table_graph_case());
+    run(tap_graph_case());
     // conv: R valid lanes in a width class, padded rows repeat lane 0 and commit nothing.
     run(conv_case<false, false>("static-3of4", false, {4, 1, 2}, 4, 21));
     run(conv_case<false, false>("dynamic-5of8", true, {0, 5, 3, 2, 1}, 8, 22));

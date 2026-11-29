@@ -39,6 +39,9 @@ struct MiniResidentForwardWorkspace {
     std::span<float> convolution_checkpoint;
     std::span<std::uint16_t> kv_checkpoint;
     std::span<std::uint16_t> draft_taps{};
+    bool bounded_taps = false;
+    void* tap_owner = nullptr;
+    std::span<std::uint16_t> (*resolve_taps)(void*, const MiniResidentSessionState*) = nullptr;
 };
 
 inline constexpr unsigned kMiniResidentImages = 16;
@@ -98,7 +101,9 @@ public:
         if (workspace_.draft_taps.empty()) return {};
         if (!session_) throw std::logic_error("Mini resident tap frontier needs a session");
         if (session_->poisoned()) throw std::logic_error("invalid Mini resident tap frontier");
-        return workspace_.draft_taps.first(MiniDSparkTapPlan::elements(session_->committed()));
+        const auto elements = MiniDSparkTapPlan::elements(session_->committed());
+        if (workspace_.bounded_taps && elements > workspace_.draft_taps.size()) return {};
+        return workspace_.draft_taps.first(elements);
     }
 
     // Inputs are already embed-normalized and BF16-rounded, widened to FP32.
@@ -123,9 +128,14 @@ public:
         if (!taps.empty()) {
             const auto offset = MiniDSparkTapPlan::elements(chunk.first_position);
             const auto length = MiniDSparkTapPlan::elements(chunk.rows);
-            if (offset > taps.size() || length > taps.size() - offset)
-                throw std::invalid_argument("incomplete Mini resident tap workspace");
-            taps = taps.subspan(offset, length);
+            if (workspace_.bounded_taps) {
+                taps = offset >= taps.size() ? std::span<std::uint16_t>{}
+                                            : taps.subspan(offset, std::min(length, taps.size() - offset));
+            } else {
+                if (offset > taps.size() || length > taps.size() - offset)
+                    throw std::invalid_argument("incomplete Mini resident tap workspace");
+                taps = taps.subspan(offset, length);
+            }
         }
         session_->append(backend_, chunk, workspace_.convolution_checkpoint, workspace_.kv_checkpoint, [&] {
             if constexpr (!std::is_same_v<Prepare, std::nullptr_t>) prepare();
@@ -188,7 +198,8 @@ private:
     public:
         ChunkForward(MiniResidentForward& owner, MiniResidentChunk chunk, std::size_t elements,
                      std::span<std::uint16_t> taps, std::span<const MiniResidentAppendGroup> groups = {})
-            : backend_(owner.backend_), session_(owner.session_), chunk_(chunk), taps_(taps), groups_(groups) {
+            : backend_(owner.backend_), session_(owner.session_), chunk_(chunk), taps_(taps), groups_(groups),
+              workspace_(owner.workspace_) {
             if constexpr (Batched) visit_groups_.reserve(groups.size());
             auto arena = owner.workspace_.activations;
             const auto take = [&] {
@@ -314,11 +325,26 @@ private:
         }
 
         void capture_draft_tap(unsigned visit, MiniConstRows source) {
-            if constexpr (requires { backend_.store_draft_tap(source, taps_); }) {
+            const auto tap = MiniDSparkTapPlan::index(visit);
+            if (tap == MiniDSparkTapPlan::count) return;
+            if constexpr (Batched) {
+                const auto resolve = [&](const MiniResidentSessionState* state) {
+                    return workspace_.resolve_taps(workspace_.tap_owner, state);
+                };
+                if constexpr (requires { backend_.store_group_draft_tap(source, 0U, groups_, resolve); }) {
+                    if (workspace_.resolve_taps)
+                        backend_.store_group_draft_tap(source, tap * kHiddenWidth, groups_, resolve);
+                }
+            } else if constexpr (requires { backend_.store_draft_tap(source, taps_); }) {
                 if (taps_.empty()) return;
-                const auto tap = MiniDSparkTapPlan::index(visit);
-                if (tap != MiniDSparkTapPlan::count)
-                    backend_.store_draft_tap(source, taps_.subspan(tap * kHiddenWidth));
+                const auto output = taps_.subspan(tap * kHiddenWidth);
+                if constexpr (requires { backend_.store_draft_tap(source, output, workspace_.bounded_taps); }) {
+                    if (workspace_.bounded_taps && backend_.capture_position() == nullptr)
+                        source = source.first(std::min(source.size(), taps_.size() / MiniDSparkTapPlan::width * kHiddenWidth));
+                    backend_.store_draft_tap(source, output, workspace_.bounded_taps);
+                } else {
+                    backend_.store_draft_tap(source, output);
+                }
             }
         }
 
@@ -373,6 +399,7 @@ private:
         MiniResidentChunk chunk_;
         std::span<std::uint16_t> taps_;
         std::span<const MiniResidentAppendGroup> groups_;
+        const MiniResidentForwardWorkspace& workspace_;
         std::vector<MiniResidentAttentionGroup> visit_groups_;
         MiniResidentVisitState visit_state_;
         MiniMutableRows hidden_, entry_hidden_, operator_output_, residual_;

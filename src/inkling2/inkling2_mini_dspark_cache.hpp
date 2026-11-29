@@ -3,6 +3,8 @@
 #include "inkling2_mini_dspark_checkpoint.hpp"
 #include "strix/session/kv_row_append.hpp"
 
+#include <algorithm>
+
 namespace strix::inkling2 {
 
 constexpr session::VisitCacheLayout<0> dspark_context_layout(unsigned layer, unsigned context,
@@ -26,5 +28,13 @@ struct MiniDSparkCacheTraits {
 };
 
 using MiniDSparkCachePlan = session::VisitCachePlan<MiniDSparkCacheTraits>;
+
+inline constexpr unsigned kMiniDSparkContextProjectionRows = 256U;
+
+inline std::uint64_t mini_dspark_context_bytes(unsigned positions) {
+    const MiniDSparkCachePlan cache(std::min(kMaxContext, positions + MiniDSparkCheckpoint::block - 1U), 1U);
+    return cache.kv_bytes() + sizeof(float) *
+        (kMiniDSparkContextProjectionRows * (kHiddenWidth + 2U * kKvWidth) + kHiddenWidth);
+}
 
 }  // namespace strix::inkling2

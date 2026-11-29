@@ -1,5 +1,7 @@
 #pragma once
 
+#include "inkling2_mini_dspark_cache.hpp"
+
 #include "core/resident_greedy.hpp"
 #include "core/weight_slice_loader.hpp"
 #include "inkling2_mini_resident_backend.hpp"
@@ -272,9 +274,12 @@ public:
     }
 
     // Independent serving lanes. Slot 0 is also the single-session slot used by
-    // prefill/decode/verify above and the only one that records DSpark taps.
+    // prefill/decode/verify above. The opt-in mixed route adds bounded tap planes to its other slots.
     [[nodiscard]] std::uint64_t slot_bytes() const {
-        return layout_.kv_bytes() + layout_.convolution_bytes() + slot_tape_elements() * sizeof(float);
+        const auto tap_bytes = MiniDSparkTapPlan::elements(cohort_tap_rows_) * sizeof(std::uint16_t);
+        const auto draft_bytes = cohort_tap_rows_ == 0U ? 0U :
+            mini_dspark_context_bytes(cohort_tap_rows_);
+        return layout_.kv_bytes() + layout_.convolution_bytes() + slot_tape_elements() * sizeof(float) + tap_bytes + draft_bytes;
     }
     // slot_bytes() of a decoder built for the held-back served route (no tail, no verify rows, so no slot tapes) at
     // `chunk` prefill rows and `decode_rows` lanes, before it is built (the served chunk ladder's host bound).
@@ -290,8 +295,27 @@ public:
         if (slots == 0U || slots > slot_capacity_) throw std::invalid_argument("invalid Mini slot count");
         slots_.reserve(slots);
         while (slots_.size() < slots) slots_.push_back(std::make_unique<Slot>(layout_));
+        while (cohort_tap_rows_ != 0U && slot_draft_taps_.size() + 1U < slots_.size())
+            slot_draft_taps_.push_back(std::make_unique<mini_gpu::Buffer<std::uint16_t>>(
+                MiniDSparkTapPlan::elements(cohort_tap_rows_)));
+        if (cohort_tap_rows_ != 0U) slot_sequences_.resize(slots_.size());
         bind_slot_tapes();
         if (!slot_directory_.span().empty()) publish_slot_directory();
+    }
+
+    void set_cohort_draft_taps(unsigned rows) {
+        if (slots_.size() > 1U) throw std::logic_error("set per-slot taps before allocating slots");
+        cohort_tap_rows_ = rows;
+    }
+
+    [[nodiscard]] unsigned cohort_draft_tap_rows() const noexcept { return cohort_tap_rows_; }
+
+    [[nodiscard]] bool cohort_draft_ready(unsigned slot, std::uint64_t position) const {
+        if (cohort_tap_rows_ == 0U || position == 0U || position > cohort_tap_rows_ || slot >= slots_.size())
+            return false;
+        const auto* state = slots_[slot]->active_state();
+        return state && !state->poisoned() && state->committed() == position &&
+               (slot != 0U || slot0_taps_complete());
     }
 
     // Served verify windows (serve::FixedKvCohort): set once after construction and configure_mini_decoder, before
@@ -381,6 +405,7 @@ public:
             std::fprintf(stderr, "Inkling mixed pass calls=%llu lanes=%llu rows=%llu passes=%llu\n",
                          static_cast<unsigned long long>(mixed_calls_), static_cast<unsigned long long>(mixed_lanes_),
                          static_cast<unsigned long long>(mixed_rows_), static_cast<unsigned long long>(mixed_passes_));
+        mixed_slot_work_ = {};
         std::size_t lane = 0, row = 0;
         while (lane < lanes.size()) {
             std::size_t end = lane, rows = 0;
@@ -879,6 +904,7 @@ public:
     [[nodiscard]] const exec::CohortProgramPolicy& cohort_programs() const noexcept { return cohort_policy_; }
     [[nodiscard]] const auto& cohort_graphs() const noexcept { return backend_.cohort_graphs(); }
     [[nodiscard]] serve::CohortVerifyWork decode_slot_work() const noexcept { return decode_slot_work_; }
+    [[nodiscard]] serve::CohortVerifyWork mixed_slot_work() const noexcept { return mixed_slot_work_; }
     // A cohort program of this width (padded or exact rows) has completed at least one replay (the stderr receipt's bit).
     [[nodiscard]] bool cohort_replay_completed(unsigned width) const noexcept {
         return width != 0U && width <= exec::kStepMaxRows &&
@@ -1146,15 +1172,18 @@ private:
         slot_directory_host_.assign(std::size_t{kMiniLaneStates} * slot_capacity_, state::SlotEntry{});
         for (std::size_t slot = 0; slot < slots_.size(); ++slot) {
             const auto planes = slots_[slot]->planes();
-            const auto entry = [&](std::uint32_t lane_state, const void* base) {
+            const auto entry = [&](std::uint32_t lane_state, const void* base, unsigned capacity) {
                 slot_directory_host_[std::size_t{lane_state} * slot_capacity_ + slot] = {
-                    reinterpret_cast<std::uint64_t>(base), 0U, 0U, cohort_context_, 0U};
+                    reinterpret_cast<std::uint64_t>(base), 0U, 0U, capacity, 0U};
             };
-            entry(kMiniLaneKeys, planes.keys.data());
-            entry(kMiniLaneValues, planes.values.data());
-            entry(kMiniLaneHistory, slots_[slot]->history().data());
+            entry(kMiniLaneKeys, planes.keys.data(), cohort_context_);
+            entry(kMiniLaneValues, planes.values.data(), cohort_context_);
+            entry(kMiniLaneHistory, slots_[slot]->history().data(), cohort_context_);
+            const auto taps = group_draft_taps(static_cast<unsigned>(slot));
+            if (!taps.empty())
+                entry(kMiniLaneDraftTaps, taps.data(), static_cast<unsigned>(taps.size() / MiniDSparkTapPlan::width));
             // The slot's convolution tape (staged windows of a mixed step record their inputs there); 0 = none bound.
-            if (const auto* tape = slots_[slot]->state().convolution_tape_data()) entry(kMiniLaneTape, tape);
+            if (const auto* tape = slots_[slot]->state().convolution_tape_data()) entry(kMiniLaneTape, tape, cohort_context_);
         }
         mini_gpu::copy(slot_directory_.data(), slot_directory_host_.data(),
                        slot_directory_host_.size() * sizeof(state::SlotEntry), mini_gpu::host_to_device, stream_.get());
@@ -1351,6 +1380,8 @@ private:
         if (slot == 0U) {  // a fresh sequence: its taps are written from row 0
             slot0_taps_stale_ = false;
             ++slot0_sequence_;
+        } else if (cohort_tap_rows_ != 0U) {
+            ++slot_sequences_.at(slot);
         }
         // KV visibility is determined by the fresh frontier. No old row is read.
         slots_.at(slot)->reset([&](std::span<float> history) {
@@ -1359,9 +1390,16 @@ private:
     }
 
     [[nodiscard]] MiniResidentForwardWorkspace workspace(const MiniResidentSessionState* state = nullptr) {
-        const bool taps = state && state == slots_.front()->active_state();
-        return {activations_.span(), history_backup_.span(), kv_backup_.span(),
-                taps ? draft_taps_.span() : std::span<std::uint16_t>{}};
+        const auto taps = state ? bound_draft_taps(state) : std::span<std::uint16_t>{};
+        MiniResidentForwardWorkspace work{activations_.span(), history_backup_.span(), kv_backup_.span(),
+            taps, !taps.empty() && taps.data() != draft_taps_.data()};
+        if (cohort_tap_rows_ != 0U) {
+            work.tap_owner = this;
+            work.resolve_taps = [](void* owner, const MiniResidentSessionState* member) {
+                return static_cast<MiniResidentDecoder*>(owner)->bound_draft_taps(member);
+            };
+        }
+        return work;
     }
 
     void select_lowbit_arithmetic(MiniAppendKind kind, std::uint64_t context, unsigned lanes, unsigned rows) {
@@ -2010,17 +2048,38 @@ private:
     } pending_scores_;
     std::optional<Screen> screen_;
     PlainRowRoute plain_row_;  // set_plain_row_route: the speculator's one-row steps (empty: this decoder's decode)
+    unsigned cohort_tap_rows_ = 0U;
+    std::vector<std::unique_ptr<mini_gpu::Buffer<std::uint16_t>>> slot_draft_taps_;
+    std::vector<std::uint64_t> slot_sequences_;
+
+    [[nodiscard]] std::span<std::uint16_t> bound_draft_taps(const MiniResidentSessionState* state) {
+        if (state == slots_.front()->active_state()) return draft_taps_.span();
+        for (std::size_t slot = 1U; slot <= slot_draft_taps_.size(); ++slot)
+            if (state == slots_[slot]->active_state()) return slot_draft_taps_[slot - 1U]->span();
+        return {};
+    }
+    [[nodiscard]] std::span<std::uint16_t> group_draft_taps(unsigned slot) {
+        if (cohort_tap_rows_ == 0U) return {};
+        return slot == 0U ? draft_taps_.span() : slot_draft_taps_.at(slot - 1U)->span();
+    }
+    [[nodiscard]] std::span<const std::uint16_t> cohort_committed_taps(unsigned slot, unsigned position) {
+        if (!cohort_draft_ready(slot, position)) return {};
+        return group_draft_taps(slot).first(MiniDSparkTapPlan::elements(position));
+    }
+    [[nodiscard]] std::uint64_t cohort_tap_sequence(unsigned slot) const {
+        return slot == 0U ? slot0_sequence_ : slot_sequences_.at(slot);
+    }
+
     bool slot0_taps_stale_{false};  // a slot-0 row ran in a grouped forward (no tap store) since the slot's reset
     std::uint64_t slot0_sequence_{0};  // reset_slot(0) calls (slot0_sequence)
-    // A grouped forward or cohort program over `slots` stores no DSpark taps: slot 0 inside it leaves its plane short.
 #if !defined(__HIPCC__)
     void mixed_pass(std::span<const ::strix::session::SlotRows> lanes, std::span<const std::uint32_t> ids,
                     std::span<std::uint32_t> top) {
         const auto rows = static_cast<unsigned>(ids.size());
         staged_groups_.clear();
         groups_.clear();
-        mixed_slots_.clear();
         std::size_t at = 0;
+        bool includes_slot0 = false;
         for (const auto& lane : lanes) {
             auto& state = slots_.at(lane.slot)->state();
             validate_inputs(state, ids.subspan(at, lane.rows), {});
@@ -2032,9 +2091,9 @@ private:
             const ::strix::session::KvAppendChunk chunk{state.committed(), lane.rows};
             staged_groups_.push_back({&state, chunk, history->span(), kv->span()});
             groups_.push_back({&state, chunk});
-            mixed_slots_.push_back(lane.slot);
+            includes_slot0 = includes_slot0 || lane.slot == 0U;
         }
-        taps_skip_group(mixed_slots_);
+        if (includes_slot0 && cohort_tap_rows_ == 0U && !draft_taps_.span().empty()) slot0_taps_stale_ = true;
         const auto embeddings = embeddings_.span().first(std::size_t{rows} * kHiddenWidth);
         const auto hidden = hidden_.span().first(embeddings.size());
         const auto logits = logits_.span().first(::strix::head::logit_rows_elements(rows, kOutputVocabulary, kLogitPitch));
@@ -2052,6 +2111,8 @@ private:
         const auto width = mixed_program_width(lanes, rows);
         if (width != 0U) backend_.prepare_route(width, kind_of_rows(width));
         bool graphed = false;
+        const auto captures_before = backend_.mixed_graphs().instantiations();
+        const bool failed_before = width != 0U && backend_.mixed_graphs().policy().failed(width);
         MiniResidentSessionState::stage_batch(backend_, std::span<const MiniResidentSessionState::StagedGroup>(staged_groups_), [&] {
             if (width != 0U) graphed = mixed_program(lanes, width, forward);
             if (!graphed) {
@@ -2082,6 +2143,14 @@ private:
             pending_scores_ = {hidden.data(), rows, logits.data()};  // a score read projects from hidden_ (materialize)
             ++mixed_screened_;
         }
+        const auto physical_rows = graphed ? width : rows;
+        mixed_slot_work_.physical_rows += physical_rows;
+        mixed_slot_work_.max_pass_rows = std::max(mixed_slot_work_.max_pass_rows, physical_rows);
+        ++mixed_slot_work_.passes;
+        if (!graphed) ++mixed_slot_work_.eager;
+        const bool capture_failed = width != 0U && !failed_before && backend_.mixed_graphs().policy().failed(width);
+        if (capture_failed || captures_before != backend_.mixed_graphs().instantiations()) ++mixed_slot_work_.captures;
+        else if (graphed) ++mixed_slot_work_.replays;
         ++mixed_passes_;
         if (graphed && mixed_graphed_++ == 0U)
             std::fprintf(stderr, "Inkling CUDA mixed program width=%u rows=%u lanes=%zu\n", width, rows, lanes.size());
@@ -2144,9 +2213,9 @@ private:
         return ran;
     }
     std::vector<exec::CohortWindow> mixed_windows_;
+    serve::CohortVerifyWork mixed_slot_work_{};
     std::uint64_t mixed_graphed_ = 0;
     std::vector<MiniResidentSessionState::StagedGroup> staged_groups_;
-    std::vector<unsigned> mixed_slots_;
     std::vector<std::unique_ptr<mini_gpu::Buffer<float>>> mixed_history_;
     std::vector<std::unique_ptr<mini_gpu::Buffer<std::uint16_t>>> mixed_kv_;
     std::uint64_t mixed_passes_ = 0, mixed_calls_ = 0, mixed_rows_ = 0, mixed_lanes_ = 0, mixed_screened_ = 0;
@@ -2160,7 +2229,8 @@ private:
     }
 #endif
     void taps_skip_group(std::span<const unsigned> slots) noexcept {
-        if (!draft_taps_.span().empty() && std::ranges::find(slots, 0U) != slots.end()) slot0_taps_stale_ = true;
+        if (cohort_tap_rows_ == 0U && !draft_taps_.span().empty() &&
+            std::ranges::find(slots, 0U) != slots.end()) slot0_taps_stale_ = true;
     }
 #if !defined(__HIPCC__)
     bool window_programs_{false};  // set_window_programs: the owner decides (the CUDA CLI: on for the EXACT levers)

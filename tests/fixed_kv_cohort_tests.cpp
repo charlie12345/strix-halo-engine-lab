@@ -538,6 +538,8 @@ struct LaneBinding final : strix::serve::FixedKvLaneBinding {
     std::vector<std::uint32_t> asked;  // lanes whose drafter was asked
     std::uint32_t ready_lane = 0;      // the lane whose drafter inputs are complete (the engine's slot-0 taps)
     bool tuned = false;
+    bool round_enabled = false;
+    std::vector<strix::serve::CohortProposal> proposals;
     explicit LaneBinding(WindowDecoder& d) : decoder(d) {}
     strix::spec::ChainDrafter* chain_drafter(std::uint32_t lane, std::uint32_t anchor, std::uint64_t position) override {
         asked.push_back(lane);
@@ -548,6 +550,18 @@ struct LaneBinding final : strix::serve::FixedKvLaneBinding {
     }
     void tune(strix::spec::BlockConfig&) const override { const_cast<LaneBinding*>(this)->tuned = true; }
     bool ready(std::uint32_t lane) const override { return lane == ready_lane; }
+    bool round_drafts() const override { return round_enabled; }
+    void propose_round(std::span<const strix::serve::CohortProposal> lanes) override {
+        proposals.assign(lanes.begin(), lanes.end());
+    }
+    void propose(std::uint32_t lane, std::uint32_t room, std::vector<std::uint32_t>& ids,
+                 std::vector<double>& probability) override {
+        for (const auto& entry : proposals) {
+            if (entry.lane != lane) continue;
+            ids.assign(room, entry.pending);
+            probability.assign(room, 1.0);
+        }
+    }
 };
 
 void test_lane_binding() {
@@ -577,6 +591,25 @@ void test_lane_binding() {
     config.prompt_slice = 16U;
     config.lane_speculation.enabled = true;
     config.lane_speculation.max_rows = 4U;
+    {
+        WindowDecoder* raw = nullptr;
+        LaneBinding* bound = nullptr;
+        auto cohort = make(raw, bound, true);
+        check(!cohort->device_drafts(), "lane binding: round proposals are opt-in");
+        bound->round_enabled = true;
+        const strix::serve::CohortProposal lanes[] = {{2U, 1U, 17U, 19U, 23U}, {1U, 2U, 27U, 29U, 31U}};
+        check(cohort->device_drafts(), "lane binding: enabled binding supplies round proposals");
+        cohort->propose_round(lanes);
+        check(bound->proposals.size() == 2U && bound->proposals[1].generation == 27U &&
+              bound->proposals[1].position == 29U, "lane binding: round preserves lane metadata");
+        std::vector<std::uint32_t> ids;
+        std::vector<double> probability;
+        cohort->propose(1U, 2U, ids, probability);
+        check(ids == std::vector<std::uint32_t>{31U, 31U} && probability == std::vector<double>{1.0, 1.0},
+              "lane binding: proposes the requested lane's rows");
+        cohort->propose(2U, 1U, ids, probability);
+        check(ids == std::vector<std::uint32_t>{23U}, "lane binding: adjacent lane uses its own proposal");
+    }
     {
         // No binding: the hooks' defaults (ready, no model drafter): a lone lane speculates from the copy source alone.
         WindowDecoder* raw = nullptr;

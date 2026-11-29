@@ -7,6 +7,7 @@
 //    GT 4 / 6 / 8) gives position = lane bit 16 and a fold lane / slot for every head;
 // 3. sensitivity control: the data makes a different summation order (lane-sequential) change bits in most dots, so (1)
 //    would catch a tree change.
+#include <array>
 #include <barrier>
 #include <cmath>
 #include <cstdint>
@@ -17,6 +18,7 @@
 #include <thread>
 #include <vector>
 
+#include "../src/attn_core/two_term_model.hpp"
 #include "strix/cuda_core/attention_score_reduce.hpp"
 
 namespace sr = strix::cuda_core::score_reduce;
@@ -143,9 +145,33 @@ void score_map() {
     std::printf("score map GT %d P %d: N %d, %d slots per lane, replica mask %u, fold sources ok\n", GT, P, M::N, M::C, sr::replica_mask(M::N));
 }
 
+void fp16_query_residual() {
+    namespace model = strix::attn_core::model;
+    constexpr auto format = model::Format::f16;
+    for (const unsigned width : {128U, 256U, 512U}) {
+        std::array<model::Terms, 512> q{}, k{};
+        double exact = 0.0;
+        for (unsigned i = 0; i < width; ++i) {
+            const auto x = 1.0F + static_cast<float>(i % 4U + 1U) * 0x1p-14F;
+            const auto sign = i % 2U == 0U ? 1.0F : -1.0F;
+            q[i] = model::split(sign * x, format, 2U);
+            k[i] = model::split(sign * 0.75F, format, 1U);
+            exact += double(sign * x) * k[i].hi;
+        }
+        const double one = model::dense_dot(q.data(), k.data(), width, 1U);
+        const double two = model::dense_dot(q.data(), k.data(), width, 2U);
+        check(two == exact && std::fabs(one - exact) > 0.0, "FP16 query residual recovers the dot", int(width), 0, 0);
+    }
+    const auto floor = model::split(0x1p-25F, format, 2U);
+    const auto overflow = model::split(65520.0F, format, 2U);
+    check(floor.hi == 0.0F && floor.lo == 0.0F, "FP16 query underflow tie", 0, 0, 0);
+    check(std::isinf(overflow.hi) && overflow.lo == 0.0F, "FP16 query overflow has no residual", 0, 0, 0);
+}
+
 }  // namespace
 
 int main() {
+    fp16_query_residual();
     run<1>(40);
     run<2>(40);
     run<3>(40);

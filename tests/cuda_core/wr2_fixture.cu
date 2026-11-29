@@ -3,7 +3,9 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
+#include <cuda_fp16.h>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
@@ -220,6 +222,43 @@ void state_fixture(const exec::StepBlock& step, const exec::StepBlock* device_st
             std::equal(original_ring.begin(), original_ring.end(), ring_v.data) &&
             std::memcmp(original_entries.data(), entries.data, entries.size * sizeof(state::SlotEntry)) == 0,
             "committed state was modified");
+
+    // Same FP16 K/V images and FP32 queries for both arms. The earlier
+    // BF16 branch uses its own cache encoding and keeps its byte oracle.
+    using Operands = attn_core::PreparedOperands;
+    auto fp16 = cache;
+    fp16.operands = Operands::fp16;
+    launch(bind_step(attn_core::PreparedStepKv{device_step, fp16, key.data, value.data, 1U, head}, rows), rows, stream);
+    Pair<float> fp16_attention(rows * qwidth, untouched_float);
+    attn_core::PreparedStepFlash fp16_args{device_step, fp16, query.data, nullptr, nullptr,
+                                            fp16_attention.serial.data, heads, 1U, 0U, window, 0.087F};
+    launch(bind_step(fp16_args, rows), rows, stream);
+    fp16_args.cache.operands = Operands::fp16_query_two;
+    fp16_args.output = fp16_attention.wide.data;
+    launch(bind_step(fp16_args, rows), rows, stream);
+    check(cudaStreamSynchronize(stream));
+    bool changed = false;
+    for (unsigned r = 0; r < rows; ++r) {
+        const bool active = exec::step_row_valid(step, r);
+        for (unsigned d = 0; d < head; ++d) {
+            const auto i = r * head + d;
+            const auto encode = [](float x) { return __half_as_ushort(__float2half_rn(x)); };
+            require(pending_k.wide.data[i] == (active ? encode(key.data[i]) : untouched_bf16) &&
+                    pending_v.wide.data[i] == (active ? encode(value.data[i]) : untouched_bf16), "FP16 append bytes");
+        }
+        for (unsigned d = 0; d < qwidth; ++d) {
+            const auto i = r * qwidth + d;
+            const auto one = fp16_attention.serial.data[i], two = fp16_attention.wide.data[i];
+            if (active) {
+                require(std::isfinite(one) && std::isfinite(two) && one != untouched_float && two != untouched_float,
+                        "FP16 attention did not produce a finite output");
+                changed |= one != two;
+            } else {
+                require(one == untouched_float && two == untouched_float, "FP16 padding was modified");
+            }
+        }
+    }
+    require(changed, "FP16 query residual did not reach the output");
 }
 
 constexpr unsigned experts = 32U, top = packed::kStepTopK;
@@ -320,6 +359,7 @@ int main() {
             }
         }
         std::cout << "wr2_state PASS widths=1,2,4,8,16 kv_append prepared_attention prepared_finite causal_convolution\n"
+                     "wr2_fp16 PASS q1/q2 same cache bytes\n"
                      "wr2_moe PASS widths=1,2,4,8,16 checked_wave_route packed_gate_up packed_down_combine NVFP4 MXFP8\n"
                      "wr2_exact PASS scalar_bitwise=all padding_untouched=all\n";
         return 0;

@@ -25,6 +25,9 @@ LITERAL = re.compile(r'"((?:[^"\\]|\\.)*)"')
 ANNOUNCES = re.compile(r"declin|unmeasured regime", re.IGNORECASE)
 # Counters and statistics ("declined=%llu", "declined=" followed by a value) report a count, not a lever decision.
 COUNTER = re.compile(r"declined\s*=\s*(%|$)", re.IGNORECASE)
+# The shared turn/checkpoint telemetry row predates the key=value counter convention.
+# Match its exact field names: arbitrary numeric labels can still describe a real decline.
+SPACE_COUNTER_ROW = re.compile(r"turns kept %llu refused %llu checkpoints %llu declined %llu capture failed %llu(?:\\n)?")
 STREAM = re.compile(r"\bstd::cerr\b|\bcerr\s*<<|\bstderr\b|\bstd::clog\b")
 RECORDED = re.compile(r"\brecord_decline\s*\(|[.>]decline\s*\(|\ball_on::engaged\s*\(|\bdeclined\.(push_back|emplace_back)\s*\("
                       r"|\bDecline\s*\{")
@@ -43,7 +46,8 @@ def scan_text(path, text):
     for index, line in enumerate(lines):
         for match in LITERAL.finditer(line):
             literal = match.group(1)
-            if not ANNOUNCES.search(literal) or COUNTER.search(literal):
+            if (not ANNOUNCES.search(literal) or COUNTER.search(literal)
+                    or SPACE_COUNTER_ROW.fullmatch(literal)):
                 continue
             statement = "\n".join(lines[max(0, index - STATEMENT):index + 1])
             if not STREAM.search(statement):

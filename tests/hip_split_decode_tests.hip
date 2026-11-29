@@ -13,6 +13,7 @@
 #include "attn_core/split_decode.hpp"
 #include "strix/attn/cache_shadow.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -163,9 +164,14 @@ int run(unsigned positions, unsigned rows, std::mt19937& rng, int& failures) {
     kv.shadow.mirrored = positions;
     kv.shadow.width = Width;
     kv.shadow.format = std::uint32_t(cs::Form::kv8);
-    for (const sd::Read read : {sd::Read::bf16, sd::Read::kv8}) {
-        const char* name = read == sd::Read::kv8 ? "kv8" : "bf16";
+    // Modes: bf16, kv8, kv8 with the BF16 sink / recent tile policy (head = tail = Tile).
+    for (unsigned mode = 0; mode < 3U; ++mode) {
+        const sd::Read read = mode == 0U ? sd::Read::bf16 : sd::Read::kv8;
+        const unsigned head = mode == 2U ? Tile : 0U, tail = mode == 2U ? Tile : 0U;
+        const char* name = mode == 0U ? "bf16" : mode == 1U ? "kv8" : "kv8 bf16 head/tail";
         sd::Args a{rows, Heads, KvHeads, pos0, scale, d.gate, Dim};
+        a.bf16_head = head;
+        a.bf16_tail = tail;
         sd::attend<Dim, Group, Tile>(a, d.q, kv, read, d.partials, d.ctx, nullptr);
         CHECK(hipDeviceSynchronize());
         std::vector<float> out(hq.size()), again(hq.size());
@@ -175,21 +181,35 @@ int run(unsigned positions, unsigned rows, std::mt19937& rng, int& failures) {
         CHECK(hipMemcpy(again.data(), d.ctx, again.size() * 4U, hipMemcpyDeviceToHost));
         const bool repeat = std::memcmp(out.data(), again.data(), out.size() * 4U) == 0;
         // 2. vs FP64 over the values this form reads.
-        const auto& vk = read == sd::Read::kv8 ? dk : fk;
-        const auto& vv = read == sd::Read::kv8 ? dv : fv;
         double worst = 0.0;
         std::vector<double> ref(Dim);
-        for (unsigned r = 0; r < rows; ++r)
+        std::vector<float> vk, vv;
+        for (unsigned r = 0; r < rows; ++r) {
+            // Values this row reads: a tile holding a key < head or one of the row's last `tail` keys is BF16.
+            const std::uint64_t last = pos0 + r;
+            vk = read == sd::Read::kv8 ? dk : fk;
+            vv = read == sd::Read::kv8 ? dv : fv;
+            for (std::uint64_t begin = 0; mode == 2U && begin <= last; begin += Tile) {
+                const std::uint64_t end = std::min<std::uint64_t>(begin + Tile, last + 1U);
+                if (begin < head || end + tail > last + 1U)
+                    for (std::size_t i = begin * Width; i < end * Width; ++i) {
+                        vk[i] = fk[i];
+                        vv[i] = fv[i];
+                    }
+            }
             for (unsigned h = 0; h < Heads; ++h) {
                 const std::size_t at = (std::size_t(r) * Heads + h) * Dim;
                 reference(vk, vv, hq.data() + at, hg.data() + at, h, pos0 + r, scale, ref.data());
                 for (unsigned e = 0; e < Dim; ++e)
                     worst = std::fmax(worst, std::fabs(double(out[at + e]) - ref[e]) / (std::fabs(ref[e]) + 1e-3));
             }
+        }
         // 3. row r == the one-row window at pos0 + r.
         bool rows_equal = true;
         for (unsigned r = 0; r < rows && rows > 1U; ++r) {
             sd::Args one{1U, Heads, KvHeads, pos0 + r, scale, d.gate + std::size_t(r) * Heads * Dim, Dim};
+            one.bf16_head = head;
+            one.bf16_tail = tail;
             sd::attend<Dim, Group, Tile>(one, d.q + std::size_t(r) * Heads * Dim, kv, read, d.partials, d.ctx, nullptr);
             CHECK(hipDeviceSynchronize());
             std::vector<float> single(std::size_t(Heads) * Dim);

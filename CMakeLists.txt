@@ -4399,6 +4399,9 @@ if(BUILD_TESTING)
         add_test(NAME strix-fast-gate-v2-tests
             COMMAND ${Python3_EXECUTABLE} -B -m unittest discover -s tools/strix-gate -p test_gate_v2.py
             WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+        add_test(NAME strix-paired-quality-tests
+            COMMAND ${Python3_EXECUTABLE} -B -m unittest discover -s tools/strix-gate -p test_paired_quality.py
+            WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
     endif()
     if(Python3_Interpreter_FOUND)
         add_test(NAME strix-profile-receipts-tests

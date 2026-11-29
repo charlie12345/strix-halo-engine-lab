@@ -681,3 +681,41 @@ window's Cand/Null-Rand route flip ratio must be at most 1.5.
 The JSON receipt is written to stdout. Exit codes are 0 PASS, 1 FAIL, 2 invalid
 evidence (including parity defects), 3 UNRESOLVED and 4 HOLD for reference or
 distribution issues. A PASS requires passing token checks and all four classes.
+
+## Paired quality against a stored BF16 capture
+
+Run the offline scorer from the repository root. It takes a JSON manifest and uses the
+qualification kit's full-vocabulary logit records. Store one capture per window, with
+the reference and both arms forced through the same token history. Use the same document
+identifier for every window of one conversation or source document. Paths are relative
+to the manifest. The reference digest is the SHA-256 of the original capture. Declare the
+reference dtype from the producer's execution receipt.
+
+```json
+{
+  "schema": "strix-paired-quality/v1",
+  "reference_dtype": "bf16",
+  "cases": [
+    {"name": "window-1", "document": "conversation-1", "ref": "ref-1.steps",
+     "ref_sha256": "<64 hex digits>", "a": "a-1.steps", "b": "b-1.steps"},
+    {"name": "window-2", "document": "conversation-2", "ref": "ref-2.steps",
+     "ref_sha256": "<64 hex digits>", "a": "a-2.steps", "b": "b-2.steps"}
+  ]
+}
+```
+
+```sh
+python3 tools/strix-gate/paired_quality.py manifest.json --resamples 2000 --seed 0
+```
+
+A case may set `"format": "spool"` for a spool capture. Supply scored rows only.
+The scorer checks the paired record positions, labels and vocabulary sizes and reports
+the digests of the bytes it consumed. For step captures, retain the forced prompt and
+tokenizer receipts alongside the manifest so the first scored row has the same prefix
+on all arms. Freeze the window and document list before comparing candidates.
+
+Perplexity is `exp(mean NLL)`. The ratio uses the same scored labels in the arm and
+the reference. The point estimates weight every scored row equally. Each bootstrap
+draw resamples whole documents with replacement and computes each arm and A minus B
+on that same draw. The JSON gives bootstrap standard errors and 95% percentile intervals.
+Use `gate_v2.py qual` for FAST or TURBO qualification.

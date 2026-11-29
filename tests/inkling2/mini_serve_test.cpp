@@ -1295,6 +1295,16 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
         strings.resize(strings.size() - 3U);
         require(rc == 0 && !created, "explicit decode form must win over the slot rule");
     }
+    for (const auto* value : {"0", "250.5", "250ms", "-1", "nan", "inf"}) {
+        std::ostringstream out, error;
+        strings.insert(strings.end(), {"--prefill-gap-ms", value, "--family-inspect"});
+        const auto rc = run({}, out, error);
+        strings.resize(strings.size() - 3U);
+        const auto text = std::string_view(value);
+        const bool valid = text == "0" || text == "250.5";
+        require(!created && (valid ? rc == 0 : rc == 2 && error.str().find("--prefill-gap-ms") != std::string::npos),
+                "prefill gap must parse as one finite nonnegative number before native load");
+    }
     // The block-candidate switch through the production start-up parser (the tier under test; EXACT refuses sampled
     // verification with its own reason, as in mini_block_drafter_test): an explicit OFF starts,
     // every other value is refused before native load with the same reason as the CLI.

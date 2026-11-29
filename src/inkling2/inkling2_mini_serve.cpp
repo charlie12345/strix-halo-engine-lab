@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cmath>
 #include <filesystem>
 #include <iostream>
 #include <optional>
@@ -24,6 +25,14 @@ std::uint64_t number(std::string_view name, std::string_view input, std::uint64_
     if (error != std::errc{} || end != input.data() + input.size() || parsed == 0 || parsed > max)
         throw std::invalid_argument("invalid " + std::string(name));
     return parsed;
+}
+
+double nonnegative(std::string_view name, std::string_view input) {
+    double value = 0.0;
+    const auto [end, error] = std::from_chars(input.data(), input.data() + input.size(), value);
+    if (error != std::errc{} || end != input.data() + input.size() || !std::isfinite(value) || value < 0.0)
+        throw std::invalid_argument("Inkling " + std::string(name) + " requires a finite nonnegative number");
+    return value;
 }
 
 struct ResolvedService {
@@ -71,7 +80,12 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
         else if (name == "--device-id") out.device_id = value;
         else if (name == "--device-profile") out.device_profile = value;
         else if (name == "--context") out.context = static_cast<unsigned>(number(name, value, kMaxContext));
-        else if (name == "--prefill-rows") explicit_rows = static_cast<unsigned>(number(name, value, 65535U));
+        else if (name == "--prefill-rows" || name == "--prefill-chunk")
+            explicit_rows = static_cast<unsigned>(number(name, value, 65535U));
+        else if (name == "--prefill-rows-decoding")
+            out.prefill_rows_decoding = static_cast<unsigned>(number(name, value, 65535U));
+        else if (name == "--prefill-gap-ms") out.prefill_gap_ms = nonnegative(name, value);
+        else if (name == "--prompt-share") out.prompt_share = nonnegative(name, value);
         else if (name == "--slots") out.slots = static_cast<unsigned>(number(name, value, 65535U));
         else if (name == "--queue-depth") out.queue_depth = static_cast<unsigned>(number(name, value, 65535U));
         else if (name == "--admission") {
@@ -154,7 +168,7 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     // Admission of the served route lever (kMiniServedCliRoute): a server of either backend runs the command line's
     // route (mini_served_prefill_emits_first; the receipt carries requested / admitted, mini_served_route_startup_field).
     const bool hip = resolved.backend == "hip";
-    out.served_route_requested = mini_served_route_request(resolution);
+    out.served_route_requested = resolution.selected(kMiniServedPrefillVariant) || mini_served_route_request(resolution);
     out.served_cli_route = mini_served_prefill_emits_first(hip, out.served_route_requested);
     (void)mini_served_packed_decode(hip, out.served_cli_route, out.packed_decode_flag, out.grouped_decode_flag);
     // The prompt chunk: --prefill-rows, else the route's from the command line's schedule resolver (the held-back
@@ -205,6 +219,17 @@ serve::CohortConfig scheduling(const MiniServeOptions& opt, const MiniServeCohor
     // The chunk the load admitted (the chunk ladder may keep a smaller one), never the requested one.
     auto config = mini_serve_scheduling(device.prefill_rows != 0U ? device.prefill_rows : opt.prefill_rows,
                                         backend.prompt_piece_rule(), device.mixed_service);
+    if (opt.prefill_rows_decoding != 0U) {
+        config.prompt_slice_decoding = opt.prefill_rows_decoding;
+        serve::validate_prompt_pieces(config, backend.prompt_piece_rule(), config.prompt_slice);
+    }
+    if (opt.prefill_gap_ms) {
+        if (*opt.prefill_gap_ms > 0.0 && config.prompt_slice_decoding == 0U)
+            std::cerr << "Inkling --prefill-gap-ms " << *opt.prefill_gap_ms << " cannot be honored at the admitted "
+                      << config.prompt_slice << "-row chunk\n";
+        else config.prompt_gap_ms = *opt.prefill_gap_ms;
+    }
+    if (opt.prompt_share) config.prompt_share = *opt.prompt_share;
     config.admission = opt.admission;
     config.admission_max_wait_ms = opt.admission_max_wait_ms;
     // Speculating lanes verify one after another: above the model's row for this backend the cohort's batched pass wins.

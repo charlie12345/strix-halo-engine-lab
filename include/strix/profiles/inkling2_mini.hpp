@@ -444,7 +444,11 @@ inline constexpr std::array<profile::LadderRow, 6> kMiniLadder{{
 // The lever table must stay bound here: an unbound row is never resolved, so its switch is silently ignored.
 inline constexpr std::string_view kMiniPackedVariant = "inkling2-mini-moe-packed";
 inline constexpr std::string_view kMiniScreenedVariant = "inkling2-mini-cuda-screened-head";
-inline constexpr std::array<profile::IdentityVariant, 2> kMiniVariants{{
+inline constexpr std::string_view kMiniServedPrefillVariant = "served-cli-prefill";
+inline constexpr std::array<profile::IdentityVariant, 3> kMiniVariants{{
+    {kMiniServedPrefillVariant, 1, "use the command-line prefill chunk and prompt-tail rule for serving",
+     "the command-line prefill route", "hip,cuda", {true, true, true, true}, true, {}, {},
+     "served and command-line prompt-route parity fixtures"},
     {kMiniPackedVariant, 1, "run served MoE decode through the packed row form",
      "each lane's lone packed decode", "hip", {true, true, true, true}, true, "--packed-decode", "packed_decode",
      "HIP BF16 packed-cohort fixture with C17 and C34"},

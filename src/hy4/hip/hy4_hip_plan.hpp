@@ -114,8 +114,11 @@ using PairWindowCost = strix::pair::layers::WindowCost;
 // varies between sessions: on a faster link (11-21, no stall) v = 5 was 1.1 % faster than v = 4 at 8K and tied at 32K.
 // These constants keep the slow state, so the pick (v = 4) does not lose to v = 3 in either (measured +0.6 % at 8K,
 // +1.2 % at 32K on the fast state; v = 4 keeps 2 x 172 < 388 ms of link slack on the slow one).
+// One node (the same pack, FAST, real text; hy4 tier receipts 11-19): 4K 587, 16K 560, 32K 554 tok/s, fitted as
+// 1.7043 + 3.411e-6 n ms per prompt row (residuals +0.9 / -1.4 / +0.6 %): the planner pipelines only where the pair
+// beats that wall by min_gain, and reports the comparison (model: 2K 2.4 vs 3.5 s, 8K 6.8 vs 14.2 s, 32K 25.8 vs 59.5 s).
 // Data for the shared planner (strix/pair/stage_map.hpp plan_stages). Widths: the measured ones (bitwise equal).
-inline constexpr strix::pair::LayerPipeCost kPairPipeCost{267.9, 1.3666, 2.344e-6, 32.0, 140.0 / 2048.0, true};
+inline constexpr strix::pair::LayerPipeCost kPairPipeCost{267.9, 1.3666, 2.344e-6, 32.0, 140.0 / 2048.0, true, 1.7043, 3.411e-6};
 inline constexpr std::uint32_t kPairWindowRows[] = {1024U, 2048U, 4096U};
 inline constexpr std::uint32_t kPairVirtualStages[] = {1U, 2U, 3U, 4U, 5U};
 // Rows per window and stage map of the pair for a prompt; `width` != 0 keeps that width (the planner picks v only).

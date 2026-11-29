@@ -299,6 +299,31 @@ int main() {
             for (const auto v : vs)
                 if (c < 8192U && 2U * v * 4U <= 42U)
                     expect(w_plan <= strix::pair::interleaved_wall_ms(8192U, c, v, cost.at(8192U)), "plan 8K: no candidate is faster");
+        // The 1-vs-N comparison (G19): undeclared one-node cost -> pipeline, reported unproven; a one-node wall the
+        // pipeline does not beat by min_gain -> the no-window shape, mode single; a declared slower one node -> proven.
+        expect(p8.choice.mode == strix::pair::Mode::pipeline && p8.choice.reason.find("unproven") != std::string::npos,
+               "plan: no one-node cost -> pipeline, unproven");
+        LayerPipeCost vs_one = cost;
+        vs_one.single_ms_per_row = 1.7;  // one node slower per row than the pair's two stages together
+        const auto proven = strix::pair::plan_stages(8192U, 42U, vs_one, chunks, any, vs);
+        expect(proven.choice.mode == strix::pair::Mode::pipeline && proven.choice.chunk == p8.choice.chunk &&
+                   proven.choice.virtual_stages == p8.choice.virtual_stages && proven.choice.reason.find("unproven") == std::string::npos &&
+                   proven.choice.alt_ms > proven.choice.pipeline_ms,
+               "plan: a slower one node keeps the same pipeline, proven");
+        vs_one.single_ms_per_row = 0.3;  // one node far faster than the pair: no pipeline
+        const auto single = strix::pair::plan_stages(8192U, 42U, vs_one, chunks, any, vs);
+        expect(single.choice.mode == strix::pair::Mode::single && single.choice.chunk == 0U && single.map.text() == "0,21,42" &&
+                   single.choice.reason.find("min_gain") != std::string::npos,
+               "plan: a faster one node -> no windows, mode single, reason min_gain");
+        strix::pair::LayoutDecl split;
+        split.weights = strix::pair::Residency::tensor_split;
+        split.node_free_bytes = 1e9;
+        split.whole_stage_extra_bytes = 8e9;
+        split.reason = "test";
+        vs_one.single_ms_per_row = 1.7;
+        const auto tensor = strix::pair::plan_stages(8192U, 42U, vs_one, chunks, any, vs, {}, 4U, split);
+        expect(tensor.choice.mode == strix::pair::Mode::tensor && tensor.choice.chunk == 0U,
+               "plan: a tensor_split pack without room for whole stages stays on its tensor route");
         LayerPipeCost slow_link = cost;
         slow_link.hop_latency_ms = 5000.0;  // a hop dearer than a stage: interleaving loses, two stages remain
         expect(strix::pair::plan_stages(8192U, 42U, slow_link, chunks, any, vs).choice.virtual_stages == 1U, "plan: slow link -> v = 1");

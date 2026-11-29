@@ -235,6 +235,12 @@ void check_stage_windows() {
         CHECK(v5 > v3 && v4 < v3);
     }
     CHECK(hb::pair_stage_plan(8192U, 42U, 1024U).choice.chunk == 1024U);
+    // G19: the picks above are proven against the declared one-node wall (2K..32K), not won by default.
+    for (const std::size_t n : {2048U, 4096U, 8192U, 32768U}) {
+        const auto plan = hb::pair_stage_plan(n, 42U);
+        CHECK(plan.choice.mode == strix::pair::Mode::pipeline && plan.choice.alt_ms > plan.choice.pipeline_ms &&
+              plan.choice.reason.find("unproven") == std::string::npos);
+    }
     CHECK(hb::pair_stage_plan(1000U, 42U).choice.chunk == 0U && hb::pair_stage_plan(1000U, 42U).map.text() == "0,21,42");
 }
 

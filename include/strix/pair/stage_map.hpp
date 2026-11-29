@@ -123,6 +123,9 @@ inline StageMap balance_map(std::span<const double> layer_ms, double tail_ms, st
 // and every stage boundary sends one frame of hop_latency_ms + hop_ms_per_row x u (copies out and in, fence, link), on
 // one link per direction or, with `one_link`, on one link that both directions share (regime.hpp interleaved_wall_ms).
 // Engines declare it as data from their receipts; `at(n)` is the regime.hpp cost of that prompt.
+// The one-node alternative (single_ms_per_row + single_ms_per_row_per_position x n per prompt row, the same pack on one
+// node from its own receipt) makes the 1-vs-N choice a verified comparison: the pipeline is planned only when it beats
+// that wall by min_gain. Without it (0) the plan still pipelines but reports the choice as unproven.
 struct LayerPipeCost {
     double fixed_ms = 0.0;
     double ms_per_row = 0.0;
@@ -130,6 +133,9 @@ struct LayerPipeCost {
     double hop_latency_ms = 0.0;
     double hop_ms_per_row = 0.0;
     bool one_link = false;
+    double single_ms_per_row = 0.0;
+    double single_ms_per_row_per_position = 0.0;
+    double min_gain = 0.03;
     [[nodiscard]] PipelineCost at(std::uint64_t rows) const {
         PipelineCost cost;
         cost.fixed_ms = fixed_ms;
@@ -137,6 +143,8 @@ struct LayerPipeCost {
         cost.hop_latency_ms = hop_latency_ms;
         cost.hop_ms_per_row = hop_ms_per_row;
         cost.one_link = one_link;
+        cost.single_ms_per_row = single_ms_per_row + single_ms_per_row_per_position * static_cast<double>(rows);
+        cost.min_gain = min_gain;
         return cost;
     }
 };
@@ -150,16 +158,20 @@ struct StagePlan {
 // `min_layers` whole layers. The map is balance_map over `layer_ms` (uniform when empty). Scheduling only: every layer
 // sees the same windows in prompt order, so the bits follow the window width alone (an engine whose width changes no
 // bit may hand any width; otherwise it passes its one legal width). No window shorter than the prompt: chunk 0, v = 1.
+// The choice is the layout-aware rule against the declared one-node wall (and `layout`: a tensor_split pack whose whole
+// stage layers do not fit next to its decode layout stays on its tensor route): when the pipeline does not win, the plan
+// is the no-window shape (chunk 0, v = 1) and choice.mode / choice.reason say why, for the caller to route one node.
 template <class Legal>
 [[nodiscard]] StagePlan plan_stages(std::uint64_t rows, std::uint32_t layers, const LayerPipeCost& cost,
     std::span<const std::uint32_t> chunks, Legal&& legal, std::span<const std::uint32_t> virtual_stages,
-    std::span<const double> layer_ms = {}, std::uint32_t min_layers = 4U) {
+    std::span<const double> layer_ms = {}, std::uint32_t min_layers = 4U, const LayoutDecl& layout = {}) {
     if (layers < 2U) throw std::invalid_argument("pair stage plan: a layer pipeline needs two layers");
     if (!layer_ms.empty() && layer_ms.size() != layers) throw std::invalid_argument("pair stage plan: one cost per layer");
     const auto legal_v = [&](std::uint32_t v) { return v >= 1U && 2U * v * std::max(min_layers, 1U) <= layers; };
     StagePlan plan;
-    plan.choice = choose_pipeline(rows, cost.at(rows), chunks, std::forward<Legal>(legal), virtual_stages, legal_v,
-        LayoutDecl{});
+    plan.choice = choose_pipeline(rows, cost.at(rows), chunks, std::forward<Legal>(legal), virtual_stages, legal_v, layout);
+    if (plan.choice.mode != Mode::pipeline) plan.choice.chunk = 0U;
+    else if (cost.single_ms_per_row <= 0.0) plan.choice.reason += " (one-node cost undeclared: unproven)";
     const std::uint32_t v = plan.choice.chunk == 0U ? 1U : plan.choice.virtual_stages;
     plan.choice.virtual_stages = v;
     const std::vector<double> uniform(layer_ms.empty() ? layers : 0U, 1.0);

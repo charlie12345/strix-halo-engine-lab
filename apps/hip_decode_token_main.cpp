@@ -2789,8 +2789,8 @@ static int run_decode_entry(
             for (const auto& tensor : manifest.tensors) {
                 if (tensor.residency != strix::ResidencyPolicy::file_backed_candidate) continue;
                 if (table || tensor.role != strix::TensorRole::ngram_table || tensor.dimensions.size() != 2 ||
-                    (tensor.ggml_type != 20 && tensor.ggml_type != 30) || (tensor.ggml_type == 20 && tensor.dimensions[0] % 32U))
-                    throw std::invalid_argument("STRIX_PLE_RECLAIMABLE=1 supports exactly one file-backed IQ4_NL/BF16 n-gram table");
+                    !strix::ple_stored_row_bytes(tensor.ggml_type, tensor.dimensions[0]))
+                    throw std::invalid_argument("STRIX_PLE_RECLAIMABLE=1 requires one BF16, IQ4_NL or Q5_1 file-backed n-gram table");
                 table = &tensor;
             }
             if (!table || !model_owner_inventory) throw std::invalid_argument("STRIX_PLE_RECLAIMABLE=1: no file-backed PLE table");
@@ -2815,8 +2815,9 @@ static int run_decode_entry(
             }
             config.table_offset = table->absolute_offset;
             config.table_rows = table->dimensions[1];
-            config.stored_row_bytes = table->ggml_type == 20 ? table->dimensions[0] / 32U * 18U : table->dimensions[0] * 2U;
-            if (config.stored_row_bytes * config.table_rows != table->byte_size)
+            config.stored_row_bytes = strix::ple_stored_row_bytes(table->ggml_type, table->dimensions[0]);
+            if (config.table_rows > UINT64_MAX / config.stored_row_bytes ||
+                config.stored_row_bytes * config.table_rows != table->byte_size)
                 throw std::invalid_argument("STRIX_PLE_RECLAIMABLE=1: n-gram table extent does not match its rows");
             config.reclaim = strix::ple_reclaim::reclaim_intervals(table->absolute_offset, table->byte_size, page, std::move(registered));
             config.rolling_positions = rolling_h;

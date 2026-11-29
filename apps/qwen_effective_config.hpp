@@ -1,6 +1,7 @@
 #pragma once
 #include <strix/weight/family.hpp>
 
+#include "strix/ple_table.hpp"
 #include "strix/deploy/device.hpp"
 #include "strix/deploy/footprint.hpp"
 #include "qwen_yarn_memory.hpp"
@@ -388,8 +389,7 @@ inline std::optional<ple_reclaim::Config> prefill_reclaim_config(const Options& 
         for (const auto& tensor : manifest.tensors) {
             if (tensor.residency == ResidencyPolicy::file_backed_candidate) {
                 if (table || tensor.role != TensorRole::ngram_table || tensor.dimensions.size() != 2U ||
-                    (tensor.ggml_type != 20U && tensor.ggml_type != 30U) ||
-                    (tensor.ggml_type == 20U && tensor.dimensions[0] % 32U)) return {};
+                    !ple_stored_row_bytes(tensor.ggml_type, tensor.dimensions[0])) return {};
                 table = &tensor;
             } else if (tensor.placement.kind == PlacementKind::local) {
                 registered.push_back({tensor.absolute_offset / *page * *page,
@@ -413,7 +413,7 @@ inline std::optional<ple_reclaim::Config> prefill_reclaim_config(const Options& 
         }
         config.table_offset = table->absolute_offset;
         config.table_rows = table->dimensions[1];
-        config.stored_row_bytes = table->ggml_type == 20U ? table->dimensions[0] / 32U * 18U : table->dimensions[0] * 2U;
+        config.stored_row_bytes = ple_stored_row_bytes(table->ggml_type, table->dimensions[0]);
         if (!config.stored_row_bytes || config.table_rows > UINT64_MAX / config.stored_row_bytes ||
             config.stored_row_bytes * config.table_rows != table->byte_size) return {};
         config.mapping_bytes = prefill_checked_add(config.table_offset, table->byte_size);

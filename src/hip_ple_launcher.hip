@@ -1632,18 +1632,12 @@ void preflight_ple(const ExecutionDispatchContext& context, void* user_data) {
     const auto& binding = *prepared.tensors.table.runtime;
     if (table.dimensions.size() != 2 || !table.dimensions[0] ||
         table.dimensions[1] < prepared.hash_contract.minimum_table_rows ||
-        (table.ggml_type != 30U && table.ggml_type != 20U) ||
         table.dimensions[0] > std::numeric_limits<std::uint64_t>::max() / 2U ||
         table.dimensions[0] * 2U != prepared.hash_contract.row_bytes ||
         binding.storage != RuntimeTensorStorage::file_mapped || !binding.address ||
         binding.bytes > std::numeric_limits<std::uintptr_t>::max() - binding.address)
         throw std::invalid_argument("known window PLE table metadata or mapping is incompatible");
-    auto stored_row_bytes = prepared.hash_contract.row_bytes;
-    if (table.ggml_type == 20U) {
-        if (table.dimensions[0] % iq4_nl::block_elements != 0U)
-            throw std::invalid_argument("known window PLE IQ4_NL rows require complete blocks");
-        stored_row_bytes = table.dimensions[0] / iq4_nl::block_elements * iq4_nl::block_bytes;
-    }
+    const auto stored_row_bytes = ple_stored_row_bytes(table.ggml_type, table.dimensions[0]);
     if (!stored_row_bytes || table.dimensions[1] > std::numeric_limits<std::uint64_t>::max() / stored_row_bytes ||
         table.byte_size < table.dimensions[1] * stored_row_bytes || binding.bytes < table.byte_size)
         throw std::invalid_argument("known window PLE declared table rows exceed the retained mapping");

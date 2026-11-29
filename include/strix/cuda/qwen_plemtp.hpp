@@ -50,6 +50,9 @@ void ple_gather_iq4nl_host(const std::uint8_t* table, std::uint64_t table_rows, 
     std::uint32_t rows, std::uint16_t* out, std::uint64_t out_stride, unsigned threads);
 // Device form: `table` is a device pointer (device memory or the device view of mapped pinned host memory).
 // status (device word, may be null) gets bit 0 for a non-finite scale, bit 1 for an out-of-range row id.
+void launch_ple_gather(std::uint32_t type, const std::uint8_t* table, std::uint64_t table_rows,
+    const std::uint64_t* row_ids, std::uint32_t rows, std::uint16_t* out, std::uint64_t out_stride,
+    std::uint32_t* status, cudaStream_t stream);
 void launch_ple_gather_iq4nl(const std::uint8_t* table, std::uint64_t table_rows, const std::uint64_t* row_ids,
     std::uint32_t rows, std::uint16_t* out, std::uint64_t out_stride, std::uint32_t* status, cudaStream_t stream);
 

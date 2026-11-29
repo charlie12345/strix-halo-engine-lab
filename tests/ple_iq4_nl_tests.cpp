@@ -74,6 +74,53 @@ template<class Exception, class Action> bool rejects(Action action) {
 
 int main() {
     {
+        // Distinct rows and blocks ensure storage addressing uses 24-byte blocks,
+        // while the destination continues to use the BF16 activation stride.
+        std::vector<std::byte> table(3U * 2U * 24U);
+        constexpr std::array<std::uint16_t, 6> scale{0x3800, 0x3801, 0x0001, 0xb800, 0x35bd, 0x7bff};
+        constexpr std::array<std::uint16_t, 6> minimum{0xbc00, 0xbc00, 0x8001, 0x3c00, 0xaac3, 0x3500};
+        for (unsigned block = 0; block < 6U; ++block) {
+            auto* packed = table.data() + block * 24U;
+            packed[0] = static_cast<std::byte>(scale[block] & 255U);
+            packed[1] = static_cast<std::byte>(scale[block] >> 8U);
+            packed[2] = static_cast<std::byte>(minimum[block] & 255U);
+            packed[3] = static_cast<std::byte>(minimum[block] >> 8U);
+            for (unsigned e = 0; e < 32U; ++e) {
+                const unsigned code = (e + block) % 32U;
+                packed[4U + e / 8U] |= static_cast<std::byte>((code >> 4U) << (e % 8U));
+                packed[8U + e % 16U] |= static_cast<std::byte>((code & 15U) << (e < 16U ? 0U : 4U));
+            }
+        }
+        auto tensor = manifest(64, 3, table.size());
+        tensor.ggml_type = 7;
+        auto runtime = mapping(table);
+        strix::FileMappedPleLookupBackend backend;
+        const std::array<std::uint64_t, 3> ids{2, 0, 2};
+        const strix::PleLookupRequest request{ids, 128, &tensor, &runtime};
+        std::array<std::uint16_t, 193> output{};
+        output.back() = 0xffffU;
+        backend.finish(backend.start(request), std::as_writable_bytes(std::span(output)));
+        bool equal = true;
+        for (std::size_t i = 0; i < ids.size(); ++i)
+            for (std::size_t e = 0; e < 64U; ++e) {
+                const auto block = ids[i] * 2U + e / 32U;
+                const auto code = ((e % 32U) + block) % 32U;
+                const auto value = static_cast<float>(static_cast<double>(code) * reference_scale(scale[block]) +
+                    reference_scale(minimum[block]));
+                equal = equal && output[i * 64U + e] == reference_bf16(value);
+            }
+        expect(equal && output.back() == 0xffffU, "Q5_1 row addressing, duplicate gathers and BF16 rounding");
+        tensor.dimensions[0] = 63U;
+        expect(rejects<std::invalid_argument>([&] { (void)backend.start(request); }), "Q5_1 rejects partial blocks");
+        tensor.dimensions[0] = 64U;
+        table[3] = std::byte{0x7c};
+        const auto invalid_handle = backend.start(request);
+        expect(rejects<std::invalid_argument>([&] {
+            backend.finish(invalid_handle, std::as_writable_bytes(std::span(output)));
+        }), "Q5_1 rejects a nonfinite minimum");
+        backend.cancel(invalid_handle);
+    }
+    {
         // Every finite binary16 scale, every codebook entry and both nibble
         // planes, including signed zero, subnormals and BF16 ties/carries.
         std::vector<std::byte> table(65536U * 18U);

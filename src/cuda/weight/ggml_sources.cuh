@@ -123,6 +123,18 @@ QQ_HD float fp16(std::uint16_t h) {
     std::memcpy(&f, &bits, 4);
     return f;
 }
+
+#ifdef __CUDACC__
+// One element of an affine Q5_1 block for row gathers. The two half
+// operands are widened exactly, with a separate multiply and add.
+__device__ __forceinline__ float q5_1_element(const std::uint8_t* block, unsigned element) {
+    const unsigned packed = block[8U + element % 16U];
+    const unsigned low = (packed >> (element < 16U ? 0U : 4U)) & 15U;
+    const unsigned high = (block[4U + element / 8U] >> (element % 8U)) & 1U;
+    return __fadd_rn(__fmul_rn(fp16(u16(block)), static_cast<float>(low | (high << 4U))), fp16(u16(block + 2)));
+}
+#endif
+
 QQ_HD float bf16(std::uint16_t h) {
     const std::uint32_t bits = static_cast<std::uint32_t>(h) << 16U;
     float f;

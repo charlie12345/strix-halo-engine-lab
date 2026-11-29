@@ -3,6 +3,7 @@
 #include "strix/minimax/model_assets.hpp"
 #include "strix/minimax/asset_input.hpp"
 #include "strix/model_content_hash.hpp"
+#include "strix/file_snapshot.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -99,13 +100,7 @@ std::string strict_file_sha(const std::filesystem::path &path) {
 #endif
   const auto digest = model_content_identity_hex(sha256_file_content(path));
 #if defined(__linux__)
-  require(::stat(path.c_str(), &after) == 0 && before.st_dev == after.st_dev &&
-              before.st_ino == after.st_ino &&
-              before.st_size == after.st_size &&
-              before.st_mtim.tv_sec == after.st_mtim.tv_sec &&
-              before.st_mtim.tv_nsec == after.st_mtim.tv_nsec &&
-              before.st_ctim.tv_sec == after.st_ctim.tv_sec &&
-              before.st_ctim.tv_nsec == after.st_ctim.tv_nsec,
+  require(::stat(path.c_str(), &after) == 0 && file_identity(before) == file_identity(after),
           "asset identity changed during SHA-256 lookup/hash");
 #endif
   return digest;

@@ -783,13 +783,16 @@ __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsign
     if (bad_half) atomicOr(P::failure(a), 4U);
 }
 // Occupancy target (waves per SIMD): the highest whose VGPR budget holds the key loop without spills
-// (dense_flash_budget.hpp; placement only, same bits).
-template <class P> constexpr unsigned waves_per_eu() {
+// (dense_flash_budget.hpp; placement only, same bits). A score-bias policy also carries its lane's bias[8] of the next
+// key tile across the loop (fetch_bias above). The far segment skips that image.
+template <class P, bool FarOnly = false> constexpr unsigned waves_per_eu() {
     if constexpr (requires { P::kWavesPerEu; }) return P::kWavesPerEu;
-    else return occupancy_target(P::Shape::frags, P::Shape::per_thread, terms_of<P>::value, P::Shape::waves);
+    else return occupancy_target(P::Shape::frags, P::Shape::per_thread, terms_of<P>::value, P::Shape::waves,
+                                 !FarOnly && DenseScoreBias<P> ? kScoreBiasVgprs : 0U);
 }
 template <class P, bool LongestFirst = false, bool FarOnly = false>
-__global__ __launch_bounds__(P::Shape::threads) __attribute__((amdgpu_waves_per_eu(waves_per_eu<P>()))) void flash_prefill(
+__global__ __launch_bounds__(P::Shape::threads)
+    __attribute__((amdgpu_waves_per_eu(waves_per_eu<P, FarOnly>()))) void flash_prefill(
     typename P::Args a, float* ws, unsigned splits, unsigned seg_tiles) {
     if constexpr (requires { P::bind_device_step(a); }) {
         splits = P::bind_device_step(a);

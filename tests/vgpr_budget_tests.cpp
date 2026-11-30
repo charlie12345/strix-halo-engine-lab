@@ -24,6 +24,7 @@ struct Shape {
     unsigned dim, group, split, positions, terms;
     unsigned target;     // expected occupancy target
     unsigned measured;   // VGPRs the compiler used at that target (gfx1151, release toolchain, bench build), 0 = not built
+    unsigned bias;       // score-bias registers (dn::kScoreBiasVgprs for a P::score_bias policy, else 0)
 };
 
 }  // namespace
@@ -41,18 +42,24 @@ int main() {
 
     // Engine shapes (Shape<D, Group, Split, Positions>: frags = D / Split / 16, per_thread = ceil(2 D / threads)).
     const Shape shapes[] = {
-        {"MHA sliding <256, 1, 2, 64> (Hy4-flash)", 256U, 1U, 2U, 64U, 1U, 6U, 232U},
-        {"D256 group 4 <256, 4, 2, 16> (gemma4 policy keeps 8)", 256U, 4U, 2U, 16U, 1U, 6U, 213U},
-        {"gemma4 global <512, 4, 4, 16> (16 waves)", 512U, 4U, 4U, 16U, 1U, 8U, 192U},
-        {"qwen35 wide window <256, 6, 2, 16>", 256U, 6U, 2U, 16U, 1U, 6U, 233U},
-        {"vision two-term <80, 1, 1, 64>", 80U, 1U, 1U, 64U, 2U, 5U, 229U},
-        {"vision two-term <64, 1, 1, 64>", 64U, 1U, 1U, 64U, 2U, 7U, 216U},
-        {"vision one-term <80, 1, 1, 64>", 80U, 1U, 1U, 64U, 1U, 8U, 0U},
+        {"MHA sliding <256, 1, 2, 64> (Hy4-flash)", 256U, 1U, 2U, 64U, 1U, 6U, 232U, 0U},
+        {"D256 group 4 <256, 4, 2, 16> (gemma4 policy keeps 8)", 256U, 4U, 2U, 16U, 1U, 6U, 213U, 0U},
+        {"gemma4 global <512, 4, 4, 16> (16 waves)", 512U, 4U, 4U, 16U, 1U, 8U, 192U, 0U},
+        {"qwen35 wide window <256, 6, 2, 16>", 256U, 6U, 2U, 16U, 1U, 6U, 233U, 0U},
+        {"vision two-term <80, 1, 1, 64>", 80U, 1U, 1U, 64U, 2U, 5U, 229U, 0U},
+        {"vision two-term <64, 1, 1, 64>", 64U, 1U, 1U, 64U, 2U, 7U, 216U, 0U},
+        {"vision one-term <80, 1, 1, 64>", 80U, 1U, 1U, 64U, 1U, 8U, 0U, 0U},
+        // Inkling decode (one row, prepared BF16 with the relative score bias): 6 waves without the bias registers
+        // spilled (240 VGPRs, scratch 20 B per lane); 5 waves give the compiler up to 256.
+        {"inkling decode <128, 3, 1, 16> + score bias", 128U, 3U, 1U, 16U, 1U, 5U, 0U, dn::kScoreBiasVgprs},
+        {"inkling decode <128, 3, 1, 16> (no bias)", 128U, 3U, 1U, 16U, 1U, 6U, 0U, 0U},
+        {"inkling prefill <128, 3, 1, 64> + score bias", 128U, 3U, 1U, 64U, 1U, 6U, 0U, dn::kScoreBiasVgprs},
     };
     for (const auto& s : shapes) {
         const unsigned waves = s.group * s.positions / 16U * s.split, threads = 32U * waves;
         const unsigned frags = s.dim / s.split / 16U, per_thread = (2U * s.dim + threads - 1U) / threads;
-        const unsigned live = dn::live_vgprs(frags, per_thread, s.terms), target = dn::occupancy_target(frags, per_thread, s.terms, waves);
+        const unsigned live = dn::live_vgprs(frags, per_thread, s.terms, s.bias);
+        const unsigned target = dn::occupancy_target(frags, per_thread, s.terms, waves, s.bias);
         check(target == s.target, s.name, target, s.target);
         check(target <= 8U && (vb::waves_for(live) >= target || waves == 16U), "target within the live budget", live, target);
         if (s.measured) check(vb::waves_for(s.measured) >= target, "measured VGPRs fit the target", s.measured, target);

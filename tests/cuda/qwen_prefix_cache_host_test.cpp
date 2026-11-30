@@ -389,7 +389,22 @@ void reply_end() {
 }
 }  // namespace
 
-int main() {
-    try { planner(); reply_end(); identity(); store_usage(); slab_pool(); batched_capture(); std::cout << "PASS qwen_prefix_cache_host_test\n"; return 0; }
-    catch (const std::exception& ex) { std::cerr << "FAIL " << ex.what() << '\n'; return 1; }
+int main(int argc, char** argv) {
+    try {
+        if (argc == 2 && std::string(argv[1]) == "--reply-end") {
+            reply_end();
+            return 0;
+        }
+        planner();
+        reply_end();
+        identity();
+        store_usage();
+        slab_pool();
+        batched_capture();
+        std::cout << "PASS qwen_prefix_cache_host_test\n";
+        return 0;
+    } catch (const std::exception& ex) {
+        std::cerr << "FAIL " << ex.what() << '\n';
+        return 1;
+    }
 }

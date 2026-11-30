@@ -176,9 +176,25 @@ void lossy_copies_hidden_from_exact_golden() {
     q6p::unregister_tensor(lossy_original, copy);
     q6p::unregister_tensor(exact_original, copy);
 }
+
+// The lossy copies run only in a lossy tier; an explicit request under EXACT / quality refuses (never silently changes
+// EXACT ids: t2 11-30 showed the unguarded switch converting under --profile exact).
+void tier_admission() {
+    using strix::OnflyQ6pAdmission;
+    for (unsigned mask = 0U; mask < 16U; ++mask) {
+        const bool requested = (mask & 1U) != 0U, lossy = (mask & 2U) != 0U, registry = (mask & 4U) != 0U,
+                   pack = (mask & 8U) != 0U;
+        const auto a = strix::admit_onfly_q6p(requested, lossy, registry, pack);
+        const auto want = !requested || !registry || pack ? OnflyQ6pAdmission::off
+            : lossy ? OnflyQ6pAdmission::on : OnflyQ6pAdmission::refused;
+        check(a == want, "decode Q6P32 tier admission table");
+        check(!(a == OnflyQ6pAdmission::on && !lossy), "EXACT / quality never run the lossy copies");
+    }
+}
 }  // namespace
 
 int main() {
+    tier_admission();
     lossy_copies_hidden_from_exact_golden();
     verbatim_blocks_are_identical();
     requantised_blocks();

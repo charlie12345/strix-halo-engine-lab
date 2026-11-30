@@ -208,6 +208,44 @@ bool compact_projection_pass(unsigned inputs, std::span<const unsigned> outputs,
     return pass;
 }
 
+bool verify_wide_dense(hipStream_t stream) {
+    constexpr unsigned live = strix::core::rows::kWideVerifyRows, inputs = 96U, outputs = 37U;
+    struct VerifyBuffers {
+        std::array<float, live * inputs> input;
+        std::array<std::uint16_t, inputs * outputs> weights;
+        std::array<float, (live + 1U) * outputs> actual, reference;
+    };
+    VerifyBuffers* data = nullptr;
+    require_hip(hipMallocManaged(&data, sizeof(VerifyBuffers)));
+    std::construct_at(data);
+    for (std::size_t i = 0; i < data->input.size(); ++i) data->input[i] = sample(i) + 0x1p-10F;
+    for (std::size_t i = 0; i < data->weights.size(); ++i)
+        data->weights[i] = bf16::bf16_encode(sample(i * 7U));
+    bool pass = true;
+    for (const bool round : {false, true}) {
+        for (unsigned r = 0; r < live; ++r) {
+            const std::array p{mini::MiniHipDenseProjection{
+                data->weights.data(), outputs, data->reference.data() + r * outputs, round}};
+            require_hip(mini::enqueue_mini_hip_dense_rows(data->input.data() + r * inputs, inputs, 1U, p, stream));
+        }
+        require_hip(hipStreamSynchronize(stream));
+        for (const unsigned count : {16U, 17U, 32U, live}) {
+            data->actual.fill(sentinel);
+            const std::array p{mini::MiniHipDenseProjection{data->weights.data(), outputs, data->actual.data(), round}};
+            require_hip(mini::enqueue_mini_hip_dense_rows(data->input.data(), inputs, count, p, stream, true));
+            require_hip(hipStreamSynchronize(stream));
+            const std::size_t n = std::size_t{count} * outputs;
+            pass &= std::memcmp(data->actual.data(), data->reference.data(), n * sizeof(float)) == 0 &&
+                std::all_of(data->actual.begin() + static_cast<std::ptrdiff_t>(n), data->actual.end(),
+                            [](float value) { return value == sentinel; });
+        }
+    }
+    std::destroy_at(data);
+    require_hip(hipFree(data));
+    if (pass) std::cout << "PASS HIP wide verify lane bits widths=16,17,32,64\n";
+    return pass;
+}
+
 bool projection_pass(std::span<const float> in, std::span<const std::uint16_t> weights, std::span<const float> out,
                      unsigned in_width) {
     const auto outputs = weights.size() / in_width;
@@ -307,7 +345,8 @@ int main() {
     const bool wide_pass = wide_projection_pass(2304U, qkv_outputs, false, stream) &&
         wide_projection_pass(3072U, down_outputs, false, stream) &&
         wide_projection_pass(48U, tail_outputs, true, stream);
-    const bool pass = wide_pass && compact_pass &&
+    const bool verify_pass = verify_wide_dense(stream);
+    const bool pass = verify_pass && wide_pass && compact_pass &&
         projection_pass(fixture->input, fixture->first_weight, fixture->first, width) &&
         projection_pass(fixture->input, fixture->second_weight, fixture->second, width) &&
         projection_pass(fixture->relative_input, fixture->relative_weight, fixture->relative, relative_width) &&

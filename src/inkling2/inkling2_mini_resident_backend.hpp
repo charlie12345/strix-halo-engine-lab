@@ -249,12 +249,15 @@ public:
                                              ? max_rows_ : std::min(max_rows_, verify_limit)) : 1U)) * kLogicalVisits),
           zero_padding_(kHeadWidth) {
 #if !defined(__HIPCC__)
-        if (const char* enable = strix::envcfg::text("STRIX_INKLING_K1BIND"); enable && std::string_view(enable) == "1") {
+        const bool split_rows = env_flag_default_off("STRIX_DENSE_ROWS_SPLIT_K");
+        if (const char* enable = strix::envcfg::text("STRIX_INKLING_K1BIND");
+            split_rows || (enable && std::string_view(enable) == "1")) {
             int units = 0;
             check(cudaDeviceGetAttribute(&units, cudaDevAttrMultiProcessorCount, mini_gpu::current_device()));
             if (units <= 0) throw std::runtime_error("Inkling 2 Mini: invalid CUDA SM count");
             rows_profile_.emplace();
             rows_profile_->units = static_cast<unsigned>(units);
+            if (split_rows) rows_split_scratch_.emplace(std::size_t{kVocabulary} * cuda_core::kBf16RowsSplitChains);
         }
         if (max_rows_ > cuda_core::kMaxRows) {
             big_context_.reset(cuda_core::dense_big_ctx_create());
@@ -289,7 +292,8 @@ public:
     // certificate declares, on this backend's stream and dense context. `planes_report` observes each dispatch.
     [[nodiscard]] detail::MiniPreparedCudaBackend attention_operand_backend(int* planes_report = nullptr) const {
         return detail::mini_attention_backend(stream_, dense_context(), weights_.attention_certificate(),
-                                              planes_report, nullptr, wide_short_rows());
+                                              planes_report, nullptr, wide_short_rows(),
+                                              wide_short_rows() ? step_projection_profile() : nullptr);
     }
 #endif
 #if !defined(__HIPCC__)
@@ -797,11 +801,20 @@ public:
 
     void dense(const float* input, unsigned width, unsigned rows, std::span<const Projection> projections) {
 #if defined(__HIPCC__)
-        check(enqueue_mini_hip_dense_rows(input, width, rows, projections, stream_));
+        const bool wide_verify = route_.packed_moe && rows > core::gemv_rows::max_rows &&
+                                 rows <= core::rows::kWideVerifyRows &&
+                                 env_flag_default_off("STRIX_DENSE_WIDE_VERIFY");
+        const auto purpose = core::fma_rows::Bf16RowsPurpose::verify;
+        const bool admitted = wide_verify && core::fma_rows::bf16_rows_input_aligned(input) &&
+            core::fma_rows::bf16_rows_path(width, rows, projections, kVocabulary, purpose) ==
+                core::fma_rows::Bf16RowsPath::tight_rows &&
+            core::image_routes_order_free(input, width, rows, projections, true);
+        check(enqueue_mini_hip_dense_rows(input, width, rows, projections, stream_, admitted));
 #else
         check(enqueue_mini_cuda_dense_rows(input, width, rows, projections, stream_,
                                           cuda_core::DenseArith::mma3, dense_context(),
-                                          core::Bf16Operand::fp32, nullptr, wide_short_rows()));
+                                          core::Bf16Operand::fp32, nullptr, wide_short_rows(),
+                                          wide_short_rows() ? step_projection_profile() : nullptr));
 #endif
     }
 
@@ -1169,7 +1182,8 @@ private:
         const auto prepare_with = [&](const auto& body) {
             if (rows_profile_ && rows == 1U && !weights_.compact()) {
                 const detail::MiniResidentGqaBackend<detail::MiniPreparedCudaProjectionBatch> batch{
-                    {native, rows, *rows_profile_}, adapter.null_applications};
+                    {native, rows, *rows_profile_,
+                     rows_split_scratch_ ? rows_split_scratch_->span() : std::span<float>{}}, adapter.null_applications};
                 return body(batch);
             }
             return body(adapter);
@@ -2034,6 +2048,7 @@ private:
     mini_gpu::Buffer<std::uint16_t> zero_padding_;
 #if !defined(__HIPCC__)
     std::optional<device::Profile> rows_profile_;
+    std::optional<mini_gpu::Buffer<float>> rows_split_scratch_;
     std::unique_ptr<cuda_core::BigCtx, decltype(&cuda_core::dense_big_ctx_destroy)>
         big_context_{nullptr, cuda_core::dense_big_ctx_destroy};
 #endif

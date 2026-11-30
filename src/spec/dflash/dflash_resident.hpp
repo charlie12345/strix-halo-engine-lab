@@ -21,6 +21,7 @@
 #include "ops/glu/swiglu_rows.hpp"
 #include "ops/rope/split_half_device.hpp"
 #include "strix/device/runtime.hpp"
+#include "strix/spec/draft/draft_runner.hpp"
 #include "strix/spec/block/block_parallel.hpp"
 #include "strix/spec/dflash/dflash_drafter.hpp"
 #include "strix/env_flags.hpp"
@@ -314,7 +315,15 @@ private:
 #if defined(__HIPCC__)
           w6_head_(selector_w6()), w6_activations_(w6_scratch_elements()),
 #endif
-          forward_binding_(*this), controller_(Drafter::policy(c_), forward_binding_),
+          draft_runner_({.id = "dflash", .kind = DraftKind::block, .graph = "dflash.block",
+                         .block = c_.block, .layers = c_.layers, .noise_token = c_.mask_token,
+                         .confidence = "selector_probability"},
+                         exec::DraftRunner::DeviceBinding{.key = {.graph_id = 1U},
+                            .submit = [this](const exec::ProgramKey&, const exec::StepBlock& step,
+                                             std::span<exec::RowOut> picks, std::span<float> confidence) {
+                                submit_draft(step, picks, confidence);
+                            }}),
+          controller_(Drafter::policy(c_), draft_runner_),
           x_(std::size_t{c_.block} * c_.hidden), n_(x_.span().size()), t_(x_.span().size()), branch_(x_.span().size()),
           q_(std::size_t{c_.block} * plan_.query_width), att_(q_.span().size()),
           k_(std::size_t{c_.block} * plan_.kv_width), v_(k_.span().size()),
@@ -488,6 +497,7 @@ public:
     void start(std::uint32_t anchor, std::uint32_t position) {
         if (target_.committed_taps().size() != std::size_t{position} * c_.tap_width())
             throw std::logic_error("invalid resident DFlash start frontier");
+        draft_runner_.start(anchor, position);
         controller_.start(anchor, position);
     }
     // A served slot reused by a new sequence: the next forward re-projects its context from the new taps.
@@ -510,17 +520,6 @@ public:
     }
 
 private:
-    class ForwardBinding final : public BlockForward {
-    public:
-        explicit ForwardBinding(Resident& owner) : owner_(owner) {}
-        void forward(const BlockRequest& request, std::vector<std::uint32_t>& proposals, std::vector<float>& confidence) override {
-            owner_.forward(request, proposals, confidence);
-        }
-        void accept(std::span<const std::uint32_t>) override {}
-    private:
-        Resident& owner_;
-    };
-
 #if defined(__HIPCC__)
     [[nodiscard]] q6p::Tensor selector_w6() {
         if constexpr (requires(Target& target) { { target.prepare_selector_w6() } -> std::same_as<q6p::Tensor>; }) {
@@ -771,25 +770,33 @@ private:
                               "DFlash selector path");
     }
 
-    void forward(const BlockRequest& request, std::vector<std::uint32_t>& proposals, std::vector<float>& confidence) {
-        if (request.ids.size() != c_.block || request.ids.empty() || request.prefix != 0U ||
-            request.ids.front() >= c_.vocab || request.k == 0U || request.k > max_drafts())
+    void submit_draft(const exec::StepBlock& step, std::span<exec::RowOut> picks, std::span<float> confidence) {
+        const auto& anchor = step.row[0];
+        const auto rows = std::span(step.row).first(step.h.rows);
+        const auto k = static_cast<std::uint32_t>(std::ranges::count_if(rows, [](const exec::StepRow& row) {
+            return (row.flags & exec::step_sample) != 0U;
+        }));
+        if (step.h.rows != c_.block || anchor.token >= c_.vocab || k == 0U || k > max_drafts())
             throw std::invalid_argument("invalid resident DFlash block");
-        const auto k = request.k;
-        prepare_context(request.anchor_pos);
-        forward_block(request.ids.front(), static_cast<unsigned>(request.anchor_pos), k);
+        prepare_context(anchor.position);
+        forward_block(anchor.token, anchor.position, k);
         enqueue_greedy_path(k);
-        proposals.resize(k);
-        confidence.resize(k);  // the selector's softmax of each pick over its K options (the shared row prior's input)
-        device_ops::gpu::copy(proposals.data(), picks_.data(), std::size_t{k} * sizeof(std::uint32_t),
+
+        std::array<std::uint32_t, exec::kStepMaxRows> tokens{};
+        const auto proposals = std::span(tokens).first(k);
+        device_ops::gpu::copy(proposals.data(), picks_.data(), proposals.size_bytes(),
                               device_ops::gpu::device_to_host, stream_);
-        device_ops::gpu::copy(confidence.data(), confidence_.data(), std::size_t{k} * sizeof(float),
+        // Proposal j is read from row j + 1. Confidence is the selector's per-pick softmax.
+        const auto scores = confidence.subspan(1U, k);
+        device_ops::gpu::copy(scores.data(), confidence_.data(), scores.size_bytes(),
                               device_ops::gpu::device_to_host, stream_);
         device_ops::gpu::copy(&completed_failure_, failure_.data(), sizeof(completed_failure_), device_ops::gpu::device_to_host,
                               stream_);
         device_ops::gpu::synchronize(stream_);
         if (completed_failure_ || std::ranges::any_of(proposals, [&](std::uint32_t id) { return id >= vocab_out_; }))
             throw std::runtime_error("DFlash rejected non-finite attention or proposal logits");
+        for (std::uint32_t i = 0; i < k; ++i)
+            picks[i + 1U] = {proposals[i], 0.0F, 0.0F, exec::RowStatus::picked};
     }
 
     Target target_;
@@ -803,7 +810,7 @@ private:
     const q6p::Tensor w6_head_;
     device_ops::gpu::Buffer<std::uint16_t> w6_activations_;
 #endif
-    ForwardBinding forward_binding_;
+    exec::DraftRunner draft_runner_;
     ParallelBlockDrafter controller_;
 #if !defined(__HIPCC__)
     std::vector<BoundRowWeight> row_weights_;

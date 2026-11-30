@@ -1,8 +1,7 @@
 #pragma once
 
 #include "inkling2_mini_config.hpp"
-#include "strix/exec/descriptor.hpp"
-#include "strix/session/linear_verify_step.hpp"
+#include "strix/exec/verify_program.hpp"
 #include "strix/spec/block_draft_policy.hpp"
 
 #include <cstdint>
@@ -29,8 +28,8 @@ public:
         if (ids.empty() || ids.size() > selection.block || positions > kMaxContext || first_position >= positions)
             throw std::invalid_argument("Inkling CUDA block candidate: invalid verify row count or position");
         const auto rows = static_cast<unsigned>(ids.size());
-        const auto width = session::padded_step_replay_width(rows);
-        if (width > positions - first_position)
+        const auto key = exec::verify_program_key({}, exec::verify_bucket(rows));
+        if (key.rows > positions - first_position)
             throw std::invalid_argument("Inkling CUDA block candidate: padded verify window exceeds session capacity");
 
         for (const auto id : ids) {
@@ -38,11 +37,11 @@ public:
                 throw std::invalid_argument("Inkling CUDA block candidate: verify token out of range");
         }
         // The CUDA attention consumer finds each forced row's own K/V through its inclusive ancestor mask.
-        const session::LinearVerifyWindow window{width, first_position, 0U, first_position,
-                                                 session::LinearVerifyRows::inclusive_valid};
-        return MiniCudaBlockCandidateStep(session::linear_verify_step(window, ids), positions);
+        return MiniCudaBlockCandidateStep(key, exec::verify_program_step(
+            key, ids, first_position, 0U, session::LinearVerifyRows::inclusive_valid, first_position), positions);
     }
 
+    [[nodiscard]] exec::ProgramKey key() const noexcept { return key_; }
     [[nodiscard]] const exec::StepBlock& descriptor() const noexcept { return descriptor_; }
 
     // The adapter supplies the tap index in checkpoint order. The device views
@@ -52,9 +51,10 @@ public:
                     unsigned tap_count, unsigned tap) const;
 
 private:
-    MiniCudaBlockCandidateStep(const exec::StepBlock& descriptor, unsigned positions)
-        : descriptor_(descriptor), positions_(positions) {}
+    MiniCudaBlockCandidateStep(exec::ProgramKey key, const exec::StepBlock& descriptor, unsigned positions)
+        : key_(key), descriptor_(descriptor), positions_(positions) {}
 
+    exec::ProgramKey key_;
     exec::StepBlock descriptor_;
     unsigned positions_;
 };

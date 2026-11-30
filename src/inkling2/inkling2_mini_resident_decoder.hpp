@@ -29,7 +29,7 @@
 #include "strix/serve/fixed_kv_cohort.hpp"
 #include "strix/serve/prefill_group.hpp"
 #include "strix/session/embed_splice_device.hpp"
-#include "strix/session/linear_verify_step.hpp"
+#include "strix/exec/verify_program.hpp"
 #include "strix/session/slot_rows.hpp"
 
 #if !defined(__HIPCC__)
@@ -1434,11 +1434,11 @@ private:
         std::uint32_t slot = 0;
         while (slot < slots_.size() && slots_[slot]->active_state() != &state) ++slot;
         if (slot >= slots_.size()) return std::nullopt;
-        // The shared linear verify descriptor: it also sets the header valid mask that exec::step_row_valid reads (a block
-        // with rows but no mask made every row invalid: ids read 0, no K/V store, picks 0; q52).
+        // The resident convolution and head are bound at the exact physical width.
+        const auto key = exec::verify_program_key({}, rows);
         MiniResidentBackend::WindowProgram program{};
-        program.block = session::linear_verify_step(
-            {rows, state.committed(), slot, 0U, session::LinearVerifyRows::inclusive_valid}, ids);
+        program.block = exec::verify_program_step(key, ids, state.committed(), slot,
+                                                session::LinearVerifyRows::inclusive_valid);
         auto& owner = *slots_[slot];
         program.binding = {owner.history().data(), state.convolution_tape_data(), workspace(&state).draft_taps.data(),
                            state.convolution_tape_rows(), pick_rows, lanes_screened, screened, false, false};

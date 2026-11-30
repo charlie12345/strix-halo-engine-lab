@@ -19,6 +19,7 @@
 // Weights: O_DIRECT reads through one pinned staging buffer (MiniMax DirectLoader pattern), rank slices per
 // tools/glm/split_plan.py (H128-aligned EXL3 slices, plain tensors by rows).
 #include "strix/glm/engine.hpp"
+#include "strix/pair/segmented_merge.hpp"
 #include "strix/pair/argmax_status.hpp"
 #include "strix/plan/rank_split.hpp"
 #include "strix/hip_stream_readback.hpp"
@@ -231,7 +232,7 @@ public:
                                 st.pooled + static_cast<std::size_t>(slot) * (st.cap / kKpool) * kIdxDim, static_cast<unsigned>(st.cap)};
             hip_ok(hipMemcpyAsync(s_->slot_d, &sl, sizeof(sl), hipMemcpyHostToDevice, c.stream), "slot");
             hip_ok(hipMemcpyAsync(s_->t_d, &t, sizeof(t), hipMemcpyHostToDevice, c.stream), "t");
-            D::dsa_append(s_->slot_d, s_->t_d, s_->lat, xr, iw, s_->key, s_->gate, c.flag, 1, c.stream);
+            D::dsa_append(s_->slot_d, s_->t_d, s_->lat, xr, iw, s_->key, s_->gate, c.flag + r * c.flag_stride, 1, c.stream);
             D::indexer_select(sl, t, s_->qI, xr, iw, s_->wh, s_->scores, s_->work, s_->tokens, s_->ntok, c.stream);
             D::mla_attention(sl, s_->tokens, s_->ntok, s_->q, w.kv_b, H, s_->qt, s_->o, c.stream);
             c.lin->run(w.o, s_->o, y + r * kHidden, 1, c.stream);
@@ -502,25 +503,25 @@ public:
         hip_ok(hipMemcpy(value, v.data(), rows * 4, hipMemcpyHostToDevice), "am v up");
         hip_ok(hipMemcpy(id, i.data(), rows * 4, hipMemcpyHostToDevice), "am i up");
     }
-    // design notes section 2: one exchange of [ctl][rows] per call; both ranks merge the same two halves in rank order.
+    // One exchange for the head results of all slots in this forward.
     void merge(MergeRow* rows, unsigned n, MergeCtl& ctl, hipStream_t s) override {
-        if (n > 8) throw std::invalid_argument("merge: at most eight rows");
-        const std::size_t bytes = sizeof(MergeCtl) + static_cast<std::size_t>(n) * sizeof(MergeRow);
-        std::vector<std::uint8_t> mine(bytes), peer(bytes);
-        std::memcpy(mine.data(), &ctl, sizeof(MergeCtl));
-        std::memcpy(mine.data() + sizeof(MergeCtl), rows, n * sizeof(MergeRow));
-        hip_ok(hipMemcpy(merge_l_, mine.data(), bytes, hipMemcpyHostToDevice), "merge up");
-        dist::Tag tag;
-        tag.kind = static_cast<std::uint32_t>(dist::TagKind::argmax);
-        tag.request = seq_++;
-        comm_.exchange(s, merge_l_, merge_r_, bytes, tag);
-        hip_ok(hipMemcpyAsync(peer.data(), merge_r_, bytes, hipMemcpyDeviceToHost, s), "merge down");
-        hip_ok(hipStreamSynchronize(s), "merge sync");
-        MergeCtl pc;
-        std::memcpy(&pc, peer.data(), sizeof(MergeCtl));
-        std::array<MergeRow, 8> peer_rows{};
-        std::memcpy(peer_rows.data(), peer.data() + sizeof(MergeCtl), n * sizeof(MergeRow));
-        spec::merge_rank_order({rows, n}, ctl, {peer_rows.data(), n}, pc, rank_);
+        merge_batch({rows, n}, {&ctl, 1}, {&n, 1}, s);
+    }
+    void merge_batch(std::span<MergeRow> rows, std::span<MergeCtl> controls,
+                     std::span<const unsigned> ends, hipStream_t s) override {
+        pair::exchange_segmented_merge<8>(rows, controls, ends,
+            [&](std::span<const std::byte> mine, std::span<std::byte> peer) {
+                hip_ok(hipMemcpy(merge_l_, mine.data(), mine.size(), hipMemcpyHostToDevice), "merge up");
+                dist::Tag tag;
+                tag.kind = static_cast<std::uint32_t>(dist::TagKind::argmax);
+                tag.request = seq_++;
+                comm_.exchange(s, merge_l_, merge_r_, mine.size(), tag);
+                hip_ok(hipMemcpyAsync(peer.data(), merge_r_, peer.size(), hipMemcpyDeviceToHost, s), "merge down");
+                hip_ok(hipStreamSynchronize(s), "merge sync");
+            },
+            [&](auto mine, auto& ctl, auto peer, const auto& pc) {
+                spec::merge_rank_order(mine, ctl, peer, pc, rank_);
+            });
     }
 
 private:
@@ -536,9 +537,7 @@ private:
     CommStaging staging_channel_;
     CommStaging::Ticket pending_ticket_{}, held_ticket_{};
     CommStaging::SourceFence source_fence_[2]{};
-    static_assert(sizeof(MergeRow) == 12);
-    static_assert(sizeof(MergeCtl) == 72);
-    static constexpr std::size_t kMergeBytes = sizeof(MergeCtl) + 8 * sizeof(MergeRow);
+    static constexpr std::size_t kMergeBytes = pair::segmented_merge_bytes<8, MergeRow, MergeCtl>;
     std::uint64_t *am_l_, *am_r_;
     std::uint8_t *merge_l_, *merge_r_;
     std::uint64_t seq_ = 0;
@@ -574,6 +573,17 @@ struct LayerW {
 void Exchange::merge(MergeRow*, unsigned, MergeCtl&, hipStream_t) {
     throw std::logic_error("this Exchange does not implement the speculative merge (design notes section 2)");
 }
+
+void Exchange::merge_batch(std::span<MergeRow> rows, std::span<MergeCtl> controls,
+                           std::span<const unsigned> ends, hipStream_t s) {
+    unsigned begin = 0;
+    for (std::size_t i = 0; i < ends.size(); ++i) {
+        auto slice = rows.subspan(begin, ends[i] - begin);
+        merge(slice.data(), static_cast<unsigned>(slice.size()), controls[i], s);
+        begin = ends[i];
+    }
+}
+
 
 std::shared_ptr<PrefillPath> reference_prefill() { return std::make_shared<ReferencePrefill>(); }
 std::shared_ptr<Exchange> local_exchange() { return std::make_shared<LocalExchange>(); }
@@ -1921,7 +1931,7 @@ struct Engine::Impl {
             cur.assign(opt.slots, 0);
         }
         if (opt.mtp) {
-            mtp_flag = lib.state<unsigned>(1);
+            mtp_flag = lib.state<unsigned>(8);
             trunk_logits = lib.buffer<float>(vocab_n);
             mtp_rows.reserve(RC);
             mtp_slots.reserve(RC);
@@ -3227,14 +3237,15 @@ struct Engine::Impl {
     }
 
     void mtp_cache_rows(const float* h, std::span<const std::uint32_t> tokens, bool pfc,
-                        const strix::session::EmbedSplice* embeds = nullptr) {
+                        const strix::session::EmbedSplice* embeds = nullptr, bool per_row_flags = false) {
         const auto R = static_cast<unsigned>(tokens.size());
         LayerW& w = layers.back();
-        hip_ok(hipMemsetAsync(mtp_flag, 0, 4, stream), "mtp flag");
+        hip_ok(hipMemsetAsync(mtp_flag, 0, (per_row_flags ? R : 1U) * sizeof(unsigned), stream), "mtp flag");
         hip_ok(hipMemcpyAsync(tok_d, tokens.data(), R * 4, hipMemcpyHostToDevice, stream), "mtp tokens");
         hip_ok(hipMemcpyAsync(slot_d, mtp_slots.data(), R * 4, hipMemcpyHostToDevice, stream), "mtp slots");
         hip_ok(hipMemcpyAsync(pos_d, mtp_positions.data(), R * 8, hipMemcpyHostToDevice, stream), "mtp pos");
-        const CallCtx c{&lib, mtp_rows, slot_d, pos_d, mtp_flag, stream, !pfc, nullptr};
+        CallCtx c{&lib, mtp_rows, slot_d, pos_d, mtp_flag, stream, !pfc, nullptr};
+        c.flag_stride = per_row_flags ? 1U : 0U;
         STRIX_HIP_LAUNCH(Rdna3Layout, core::bf16_embedding_device_rows_kernel<kHidden, 1><<<dim3(kHidden / 256, R), 256, 0, stream>>>(embed, tok_d, m_e));
         if (embeds != nullptr && !embeds->empty()) splice_embed_rows(*embeds, m_e, 1U, R, false);  // every rank holds all drafter rows
         D::GlmNorm::run(m_e, w.enorm, D::WType::BF16, kHidden, kEps, m_en, R, stream);
@@ -3357,9 +3368,9 @@ struct Engine::Impl {
             }
             begin = ends[i];
         }
-        mtp_cache_rows(m_h, std::span(tokens).first(R), false);
+        mtp_cache_rows(m_h, std::span(tokens).first(R), false, nullptr, true);
         lib.run(head, m_h, logits, R, stream);
-        D::argmax(logits, vocab_n, vocab0, amv, ami, mtp_flag, R, stream);
+        D::argmax(logits, vocab_n, vocab0, amv, ami, mtp_flag, R, stream, 1U);
         begin = 0;
         for (std::size_t i = 0; i < windows.size(); ++i) {
             const auto n = ends[i] - begin;
@@ -3372,29 +3383,29 @@ struct Engine::Impl {
             hip_ok(hipMemcpyAsync(mz[i].data(), m_mz, sizeof(mz[i]), hipMemcpyDeviceToHost, stream), "mtp batch mz");
             begin = ends[i];
         }
-        unsigned f = 0;
+        std::array<unsigned, max_rows> flags{};
         hip_ok(hipMemcpyAsync(v.data(), amv, R * 4, hipMemcpyDeviceToHost, stream), "mtp batch v");
         hip_ok(hipMemcpyAsync(id.data(), ami, R * 4, hipMemcpyDeviceToHost, stream), "mtp batch id");
-        hip_ok(hipMemcpyAsync(&f, mtp_flag, 4, hipMemcpyDeviceToHost, stream), "mtp batch flag");
+        hip_ok(hipMemcpyAsync(flags.data(), mtp_flag, R * sizeof(unsigned), hipMemcpyDeviceToHost, stream), "mtp batch flags");
         hip_ok(hipStreamSynchronize(stream), "mtp batch sync");
+        std::array<Exchange::MergeRow, max_rows> merged{};
+        for (unsigned r = 0; r < R; ++r) merged[r] = {v[r], id[r], flags[r]};
+        for (std::size_t i = 0; i < controls.size(); ++i) {
+            controls[i].replay_flag = 0;
+            controls[i].mtp_max = mz[i][0];
+            controls[i].mtp_sum = mz[i][1];
+        }
+        xch->merge_batch(std::span(merged).first(R), controls, std::span(ends).first(windows.size()), stream);
         std::vector<Engine::MtpOut> out(windows.size());
         begin = 0;
         for (std::size_t i = 0; i < windows.size(); ++i) {
-            std::array<Exchange::MergeRow, max_rows> m{};
-            const unsigned n = ends[i] - begin;
-            for (unsigned j = 0; j < n; ++j) m[j] = {v[begin + j], id[begin + j], f};
-            auto& ctl = controls[i];
-            ctl.replay_flag = 0;
-            ctl.mtp_max = mz[i][0];
-            ctl.mtp_sum = mz[i][1];
-            xch->merge(m.data(), n, ctl, stream);
-            for (unsigned j = 0; j < n; ++j) {
-                out[i].id.push_back(m[j].id);
-                // The drafter uses a batch-wide fault flag. Clear the offers
-                // for all its slots on either rank; the target is already verified.
-                out[i].flagged = out[i].flagged || m[j].flag != 0;
+            for (unsigned r = begin; r < ends[i]; ++r) {
+                out[i].id.push_back(merged[r].id);
+                // A drafter fault suppresses offers. Every emitted token still comes from target verification.
+                out[i].flagged = out[i].flagged || merged[r].flag != 0;
             }
-            out[i].confidence = ctl.mtp_sum > 0.0F ? 1.0F / ctl.mtp_sum : 0.0F;
+            const auto sum = controls[i].mtp_sum;
+            out[i].confidence = sum > 0.0F ? 1.0F / sum : 0.0F;
             begin = ends[i];
         }
         return out;

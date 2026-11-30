@@ -2,6 +2,7 @@
 #include "strix/pinned_host.hpp"
 // The GLM exchange module behind the engine's Exchange seam (see glm_xfer_exchange.hpp).
 #include "glm_xfer_exchange.hpp"
+#include "strix/pair/segmented_merge.hpp"
 #include "strix/pair/argmax_status.hpp"
 #include "glm_post_exchange.hpp"
 #include "glm_xfer_device.hpp"
@@ -375,19 +376,21 @@ void XferExchange::boundary_rows(const float* part, const float* X, const float*
 }
 
 void XferExchange::merge(MergeRow* rows, unsigned n, MergeCtl& ctl, hipStream_t s) {
-    if (n == 0 || n > 8 || n > max_rows_) throw std::invalid_argument("glm xfer exchange: merge rows");
-    const std::size_t bytes = sizeof(MergeCtl) + static_cast<std::size_t>(n) * sizeof(MergeRow);
-    std::memcpy(merge_tx_.data(), &ctl, sizeof(ctl));
-    std::memcpy(merge_tx_.data() + sizeof(ctl), rows, n * sizeof(MergeRow));
-    // Host control on the shared channel: same frame and checks (identity, size, CRC) as a device message, verified
-    // before it returns, without the upload / publish kernel / stream wait / download round trip.
-    ensure(s).exchange_host(merge_tx_.data(), merge_rx_.data(), bytes,
-                            Tag{Kind::control, static_cast<std::uint32_t>(layer_ / 2), step_});
-    MergeCtl pc{};
-    std::array<MergeRow, 8> peer_rows{};
-    std::memcpy(&pc, merge_rx_.data(), sizeof(pc));
-    std::memcpy(peer_rows.data(), merge_rx_.data() + sizeof(pc), n * sizeof(MergeRow));
-    spec::merge_rank_order({rows, n}, ctl, {peer_rows.data(), n}, pc, rank_);
+    merge_batch({rows, n}, {&ctl, 1}, {&n, 1}, s);
+}
+
+void XferExchange::merge_batch(std::span<MergeRow> rows, std::span<MergeCtl> controls,
+                               std::span<const unsigned> ends, hipStream_t s) {
+    if (rows.size() > max_rows_) throw std::invalid_argument("glm xfer exchange: merge rows");
+    pair::exchange_segmented_merge<8>(rows, controls, ends,
+        [&](std::span<const std::byte> mine, std::span<std::byte> peer) {
+            // Host control shares the channel and its integrity checks with the activation reductions.
+            ensure(s).exchange_host(mine.data(), peer.data(), mine.size(),
+                                    Tag{Kind::control, static_cast<std::uint32_t>(layer_ / 2), step_});
+        },
+        [&](auto mine, auto& ctl, auto peer, const auto& pc) {
+            spec::merge_rank_order(mine, ctl, peer, pc, rank_);
+        });
     ++step_;
     layer_ = 0;
 }

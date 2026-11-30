@@ -51,7 +51,9 @@ inline MiniServeCohort make_mini_device_cohort(
         wide_cohort ? row_limit : rows, slot_cap, split_spec_default);
     const auto extent = mini_serve_weight_extent(opt, slot_cap);
     const auto probe = mini_weight_scope(opt.checkpoint, opt.tier, opt.weight_options, extent);
-    const MiniPromptExecution decode_run{probe.cost_device, opt.context, opt.prefill_rows};
+    const auto promotion = kServeHip ? profile::PromotionScope{}
+        : profile::promotion_scope(!kMiniCudaSp4Bands.empty(), probe.cost_device, opt.checkpoint, "serve", 1U);
+    const MiniPromptExecution decode_run{probe.cost_device, opt.context, opt.prefill_rows, kMiniBuildBackend, &promotion};
     const auto weight_selection = mini_serve_decode_weights(opt, probe.device_class, extent, decode_run, kServeHip,
                                                            serve::request_weight_routing_enabled());
     const auto& weight_options = weight_selection.options;
@@ -60,8 +62,10 @@ inline MiniServeCohort make_mini_device_cohort(
         std::cerr << weight_selection.residency.reason << '\n';
     } else {
         if (!lowbit_head.ladder.empty()) std::cerr << lowbit_head.ladder << '\n';
-        if (auto decline = mini_lowbit_head_decline(opt.weight_options, lowbit_head, probe.device_class, extent, decode_run))
-            profile::record_decline(std::move(*decline), std::cerr);
+        if constexpr (kServeHip) {
+            if (auto decline = mini_lowbit_head_decline(opt.weight_options, lowbit_head, probe.device_class, extent, decode_run))
+                profile::record_decline(std::move(*decline), std::cerr);
+        }
     }
     // Any served route admits the calibrated row: its decoder serves prompts emits-first (mini_served_prompt_emits_first),
     // so the final prompt token stays a BF16 prefill row. Outside the row's measured regime the incumbent loads.
@@ -284,12 +288,14 @@ inline MiniServeCohort make_mini_device_cohort(
                                          std::max(forward_rows, lanes));
             const bool request_weights = weight_selection.per_request && calibrated;
             candidate->bind_request_weights(
-                [request_weights, governed_sp4 = weight_options.governed_sp4, calibrated, lanes, options = opt.weight_options,
+                [request_weights, governed_sp4 = weight_options.governed_sp4, calibrated, lanes,
+                 cuda_sp4 = !kServeHip && mini_cuda_sp4_qualification(weight_options), options = opt.weight_options,
                  device = scope.device_class,
                  product = scope.cost_device, chunk](MiniResidentDecoder& resident,
                                                       const serve::CohortPrefillScope& request) {
                     if (!request_weights) {
                         if (!calibrated) return "incumbent";
+                        if (cuda_sp4) return kMiniCudaSp4Identity.data();
                         if (governed_sp4) return "sp4t-attn";
                         return lanes == 1U ? "resident-pack" : "resident-pack-by-width";
                     }

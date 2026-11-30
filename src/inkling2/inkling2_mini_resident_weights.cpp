@@ -289,7 +289,7 @@ MiniAttentionCertificate certify_mini_attention(core::Bf16StagedScan& scan, cons
 }
 
 void MiniResidentWeights::certify_attention(core::Bf16StagedScan& scan, const MiniStagedRead& read) {
-    if (compact()) return;
+    if (compact() && !bf16_bound()) return;
     attention_certificate_ = certify_mini_attention(scan, [this](std::string_view name) { return bf16(name); }, read);
 }
 

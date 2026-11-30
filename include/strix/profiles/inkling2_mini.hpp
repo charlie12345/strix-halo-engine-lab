@@ -94,9 +94,13 @@ inline constexpr std::string_view kMiniLowBitPackFile = "inkling2-mini-q4.lowbit
 inline constexpr std::string_view kMiniLowBitHead = "inkling2-mini-lowbit-head@1";
 // The SP4 attention + head pack the FAST column was gated and timed with (strix-lowbit-calib-pack, technique both,
 // damp 0.1, 97 matrices: q/k/v/o x 24 + head), read beside the model unless STRIX_LOWBIT_PACK names another one.
-inline constexpr std::string_view kMiniSp4AttnPackFile = "inkling2-mini-sp4t-attn.lowbit-pack";
+inline constexpr std::string_view kMiniSp4AttnPackFile = model_data::inkling2_mini::weights::sp4_decode::file;
 inline constexpr weight::Digest256 kMiniSp4AttnPackIdentity =
-    weight::digest_from_hex("ede1ecc1ceb47a15013bb3b2364060a38311766a32c7a89f1f2b920ee44be5ef");
+    weight::digest_from_hex(model_data::inkling2_mini::weights::sp4_decode::identity);
+inline constexpr std::string_view kMiniCudaSp4 = "inkling2-mini-cuda-sp4@1";
+inline constexpr std::string_view kMiniCudaSp4Identity = model_data::inkling2_mini::weights::sp4_decode::cuda_arithmetic;
+// A sealed CUDA gate v2 and timing band goes here after qualification. The HIP receipt prices other arithmetic.
+inline constexpr std::array<profile::LadderRow, 0> kMiniCudaSp4Bands{};
 inline constexpr weight::WeightLoadPolicy kMiniSp4HeadPolicy = weight::kHeadSP4TPolicy;
 inline constexpr weight::WeightLoadPolicy kMiniTurboWeightPolicy = weight::kAttentionHeadQ4Policy;
 // The row covers decode steps only. The low-bit copies are resident beside the BF16 image used for
@@ -274,7 +278,7 @@ inline constexpr std::string_view kMiniExpertsSp3 = "moe.experts.sp3@1";
 inline constexpr std::string_view kMiniPromptFp8 = "inkling2-mini-prompt-fp8@1";
 // Packed decode and verify tail cap from the model's logical visit schedule.
 inline constexpr std::string_view kMiniRoutePrune = "inkling2-mini-route-prune@1";
-inline constexpr std::array<profile::Lever, 22> kMiniLevers{{
+inline constexpr std::array<profile::Lever, 23> kMiniLevers{{
     {kMiniMoeW4a4, "STRIX_INK_MOE_W4A4", "", {"", "r2", "", "iu4"}, "0", profile::Kind::bit_changing,
      {false, true, false, true}, {false, true, false, true}, "r2", "0",
      "FAST r2 (CUDA sm_120, prompt prefill) in the regimes of its sealed promotion band (kMiniLadder); elsewhere the tier "
@@ -401,7 +405,14 @@ inline constexpr std::array<profile::Lever, 22> kMiniLevers{{
      .value = {}, .builtin = "0", .kind = profile::Kind::bit_changing,
      .ready = {}, .runnable = {false, false, false, true}, .target = "1", .off = "0",
      .source = "pending a dedicated Gate v2 decode receipt and FAST-vs-TURBO timing in the packed decode/verify regime",
-     .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "v1"}}}},
+     .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "v1"}}}, .omit_builtin_ladder = true},
+    {.name = kMiniCudaSp4, .env = "STRIX_INK_CUDA_SP4", .option = "",
+     .value = {"", "mma1", "", ""}, .builtin = "0", .kind = profile::Kind::bit_changing,
+     .ready = {false, !kMiniCudaSp4Bands.empty(), false, !kMiniCudaSp4Bands.empty()},
+     .runnable = {false, true, false, true}, .target = "mma1", .off = "0",
+     .source = "awaits a sealed CUDA gate v2 and decode timing band for the SP4 attention and head image",
+     .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"mma1", kMiniCudaSp4Identity}}},
+     .omit_builtin_ladder = true},
 }};
 
 // TURBO prefill timing of the iu4 cell on gfx1151 (one node, one binary for the CLI and strix-serve, prompt prefill time
@@ -467,7 +478,8 @@ inline constexpr std::string_view kMiniSp4AttnGate =
 // 0.9940, dNLL +0.0015; free-running KL 0.0041, top-1 0.9732, dNLL -0.0035, route flips x1.08 of the null. ABBA on the
 // gate binary, prefill ms, W4A4 0 / r2: 8,217 tokens x1.160, 32,793 tokens x1.152. Shorter prompts (chunks below
 // 8,192 rows), longer ones, more lanes and the server keep the tier below.
-inline constexpr std::array<profile::LadderRow, 6> kMiniLadder{{
+inline constexpr auto kMiniLadder = [] {
+    constexpr std::array<profile::LadderRow, 6> rows{{
     {.lever = kMiniLowBitHead, .value = "sp4t-attn", .tier = profile::Name::fast, .phase = profile::Phase::decode,
      .device = "gfx1151", .min_context = 175, .max_context = 32832, .min_lanes = 1, .max_lanes = 1,
      .speedup = 1.04, .noise = 0.03, .receipt = kMiniSp4AttnDecodeReceipt, .identity = "sp4t-attention-head-v1",
@@ -486,7 +498,11 @@ inline constexpr std::array<profile::LadderRow, 6> kMiniLadder{{
      .band_evidence = {{8234, 8236, 35170, 35170}, {}, kMiniIu4Gate}},
     profile::promotion_band("inkling2-mini-cuda-w4a4-r2-prefill-fast"),
     profile::promotion_band("inkling2-mini-cuda-decode-split-fast"),
-}};
+    }};
+    std::array<profile::LadderRow, rows.size() + kMiniCudaSp4Bands.size()> ladder{};
+    std::ranges::copy(kMiniCudaSp4Bands, std::ranges::copy(rows, ladder.begin()).out);
+    return ladder;
+}();
 
 // The lever table must stay bound here: an unbound row is never resolved, so its switch is silently ignored.
 inline constexpr std::string_view kMiniPackedVariant = "inkling2-mini-moe-packed";

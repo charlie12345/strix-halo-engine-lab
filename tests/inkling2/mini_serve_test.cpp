@@ -599,7 +599,74 @@ void set_expert_env(const char* value) {
 
 // Run the native CLI parser and the real service factory up to its decoder
 // construction boundary. The factory needs neither a device nor a listener.
+void cuda_sp4_decode_band() {
+    using namespace strix;
+    using profile::Name;
+    auto table = mini::kMiniLevers;
+    for (auto& lever : table)
+        if (lever.name == mini::kMiniCudaSp4) lever.ready = {false, true, false, true};
+    // Fixture evidence only. Production still has no CUDA promotion.
+    constexpr std::array band{profile::LadderRow{
+        .lever = mini::kMiniCudaSp4, .value = "mma1", .tier = Name::fast, .phase = profile::Phase::decode,
+        .device = "sm_120", .min_context = 256U, .max_context = 1024U, .min_lanes = 1U, .max_lanes = 2U,
+        .speedup = 1.10, .noise = 0.01, .receipt = "test timing", .identity = mini::kMiniCudaSp4Identity,
+        .band_bound = true, .band_evidence = {{256U, 1024U}, {}, "test gate v2 PASS"}}};
+    auto engine = mini::kMiniProfile;
+    engine.table = table;
+    engine.ladder = band;
+    constexpr mini::MiniPromptExecution run{"fixture product", 1024U, 128U, "cuda"};
+    for (const auto tier : {Name::standard, Name::fast, Name::turbo}) {
+        for (const auto context : {255U, 256U, 1024U, 1025U}) {
+            for (const auto lanes : {0U, 1U, 2U, 3U}) {
+                for (const std::string_view device : {"sm_120", "gfx1151"}) {
+                    mini::MiniWeightOptions options;
+                    options.tier.profile = tier;
+                    options.tier.env = [](const char*) -> const char* { return nullptr; };
+                    const weight::WeightLoadExtent extent{context, lanes};
+                    const auto cell = mini::mini_decode_lowbit_head(options, device, extent, run, false, engine);
+                    const bool compact = options.governed_sp4;
+                    const bool expected = tier != Name::standard && device == "sm_120" &&
+                                          context >= 256U && context <= 1024U && lanes >= 1U && lanes <= 2U;
+                    require(compact == expected && (cell.value == "mma1") == expected,
+                            "CUDA SP4 requires a matching tier, device, extent and winning receipt");
+                    const auto plan = mini::resolve_mini_resident_weight_load(
+                        tier, options, {weight::Backend::cuda, device, "fixture compiler", weight::kDecodeRegime, {}, {}},
+                        extent);
+                    require((plan.head_storage == weight::kSP4TWeightStorage) == compact &&
+                            (plan.storage == weight::kSP4TWeightStorage) == compact,
+                            "the CUDA plan binds attention and head to one image");
+                    for (const auto rows : {1U, 2U, 8U, 17U, 32U}) {
+                        for (const auto kind : {mini::MiniAppendKind::prefill, mini::MiniAppendKind::decode,
+                                                mini::MiniAppendKind::verify}) {
+                            require(mini::mini_compact_weight_pass(compact, true, true, compact, kind, rows) ==
+                                    (compact && kind != mini::MiniAppendKind::prefill),
+                                    "serial and verify passes share the bound CUDA decode image");
+                            require(mini::mini_compact_weight_pass(compact, true, true, compact,
+                                                                  mini::MiniAppendKind::decode, rows, 32U) == compact,
+                                    "split or padded cohort passes keep the same CUDA image");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (const auto* setting : {static_cast<const char*>(nullptr), "0", "mma1"}) {
+        mini::MiniWeightOptions options;
+        options.tier.profile = Name::fast;
+        options.tier.env = [setting](std::string_view name) -> const char* {
+            return name == "STRIX_INK_CUDA_SP4" ? setting : nullptr;
+        };
+        auto unreceipted = options;
+        mini::mini_decode_lowbit_head(unreceipted, "sm_120", {512U, 1U}, run, false);
+        require(!unreceipted.governed_sp4, "production excludes unreceipted CUDA SP4");
+        mini::mini_decode_lowbit_head(options, "sm_120", {512U, 1U}, run, false, engine);
+        require(options.governed_sp4 == (setting == nullptr),
+                "CUDA SP4 honours the off switch and a force-on cannot bypass the ladder");
+    }
+}
+
 void profile_parity() {
+    cuda_sp4_decode_band();
     const sv::SerialGenerationFamily family{"mini", "Mini", "MODEL", 8U, 8U, 16U, 0U, nullptr, 8U,
         true, false, [](const std::string&) -> std::shared_ptr<const sv::BpeTokenizer> { return {}; },
         true, {}, true};
@@ -1057,6 +1124,11 @@ void profile_parity() {
                             (options.qualify == &strix::weight::kAttentionHeadSP4TPolicy) == expected &&
                             (options.qualify == nullptr) == !expected,
                         "the SP4 attention + head arm loads exactly in the measured decode band");
+                if (!c.hip) {
+                    require(entry.lever && entry.lever->name == mini::kMiniCudaSp4 && entry.value == "0",
+                            "CUDA has its own SP4 receipt and cannot take the HIP band");
+                    continue;
+                }
                 if (std::string_view(tier) != "exact")
                     require(entry.value == (c.band ? "sp4t-attn" : "0"),
                             ("the decode regime's cell is the one the band row decides: " + std::string(tier) + " ctx " +

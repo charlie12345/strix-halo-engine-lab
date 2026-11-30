@@ -4,6 +4,7 @@
 #if defined(STRIX_INKLING2_MEDIA)
 #include "inkling2_mini_media.hpp"
 #endif
+#include "strix/session/kv_form_matrix.hpp"
 
 #include "inkling2/inkling2_mini_prefill_rows.hpp"
 #include "inkling2/inkling2_mini_resident_decoder.hpp"
@@ -426,7 +427,8 @@ static_assert(kLatencyFormsMix == kMiniFormsMix && kLatencyFormsMoe == kMiniForm
 
 using MiniCudaProgramLoad = std::unique_ptr<serve::SerialGenerationDecoder> (*)(const serve::SerialGenerationLoad&,
                                                                                 moe_core::grouped_w4a4::Activations, bool, bool,
-                                                                                bool, bool);
+                                                                                bool, bool, weight::RoleStorage,
+                                                                                const MiniLowBitRows&);
 
 // The exact R1 latency forms are a template parameter of the loader; map the CLI mask to its instance.
 inline MiniCudaProgramLoad select_mini_cuda_program(bool fuse, unsigned forms) {
@@ -575,7 +577,7 @@ int main(int argc, char** argv) {
             cli::kMiniHipSchedule ? MiniPrefillBackend::hip : MiniPrefillBackend::cuda, options.tier.profile);
         family.prefill_chunk_intermediate = mini_prefill_chunk_intermediate(cli::kMiniHipSchedule, options.tier.profile);
         // The serial CLI resolves its one lane at load using prompt + generated positions. A gate knows its
-        // resident context from the manifest. CUDA step routing precedes serial loading and has no banded CUDA row.
+        // resident context from the manifest. The step program binds its decode image when it sees the request extent.
         struct ResolvedWeights {
             MiniWeightScope scope;
             strix::weight::WeightLoadPlan plan;
@@ -662,7 +664,8 @@ int main(int argc, char** argv) {
         if (step_program)
             family.load = [program_load = cli::select_mini_cuda_program(program_options.epilogue_fusion,
                                                                         program_options.latency_forms),
-                           &options, device = early.scope.device_class, product = early.scope.cost_device,
+                           &options, &weight_options, &resolve_weights, &loaded, parsed_weights = weight_options,
+                           device = early.scope.device_class, product = early.scope.cost_device,
                            controller_one_plane = mini_controller_one_plane(options.tier),
                            projected_bias = mini_attn_projected_bias(options.tier),
                            screened_head = mini_screened_head(options.tier)](const serve::SerialGenerationLoad& load) {
@@ -671,11 +674,24 @@ int main(int argc, char** argv) {
                 const auto promotion = strix::profile::promotion_scope(mini_promotion_key_wanted(), product,
                                                                        load.checkpoint, "cli", 1U);
                 const MiniPromptExecution run{product, load.positions, load.prefill_chunk, kMiniBuildBackend, &promotion};
-                // The decode split in this run's decode regime (prompt + generated positions, one lane).
-                const bool decode_split = mini_decode_split_in_regime(options.weights, device, {load.positions, 1U}, run);
-                return program_load(load, mini_prompt_moe(options.weights, device, load.prompt_tokens, false, &options.tier,
-                                                run),
-                                    controller_one_plane, projected_bias, screened_head, decode_split);
+                const strix::weight::WeightLoadExtent extent{load.positions, 1U};
+                weight_options = parsed_weights;
+                const auto selected = mini_request_lowbit_head(weight_options, device, run, load.prompt_tokens,
+                                                               load.positions, false);
+                if (!selected.ladder.empty()) std::cerr << selected.ladder << '\n';
+                const bool decode_split = mini_decode_split_in_regime(parsed_weights, device, extent, run);
+                loaded = resolve_weights(extent);
+                const auto moe = mini_prompt_moe(parsed_weights, device, load.prompt_tokens, false, &options.tier, run);
+                auto decoder = load_mini_weights(load.checkpoint, loaded->plan, options.tier.profile, weight_options,
+                                                loaded->scope.view(), extent, "cli", [&](const MiniLowBitRows& lowbit) {
+                    return program_load(load, moe, controller_one_plane, projected_bias, screened_head, decode_split,
+                                        loaded->plan.roles(), lowbit);
+                });
+                const bool pack_declined = weight_options.governed_sp4 &&
+                    loaded->plan.head_storage != strix::weight::kSP4TWeightStorage;
+                mini_record_decode_entry(options.tier, selected,
+                                         pack_declined ? std::string_view(loaded->plan.reason) : std::string_view{});
+                return decoder;
             };
         else
 #endif
@@ -699,16 +715,15 @@ int main(int argc, char** argv) {
             const strix::weight::WeightLoadExtent extent{load.positions, 1U};
             // The SP4 attention + head column in this request's decode regime (same scope as serving).
             weight_options = parsed_weights;
-            const auto lowbit_head = mini_request_lowbit_head(weight_options, device, {product, 0U, load.prefill_chunk},
-                load.prompt_tokens, load.positions,
-                kMiniWeightBackend == strix::weight::Backend::hip);
-            if (!lowbit_head.ladder.empty()) std::cerr << lowbit_head.ladder << '\n';
-            // The promotion key of the CUDA rows (the decode split, the prefill W4A4 class): as the program route.
+            // The promotion key of the CUDA rows uses the same request as the program route.
             const auto promotion = kMiniBuildBackend == "cuda"
                 ? strix::profile::promotion_scope(mini_promotion_key_wanted(), product, load.checkpoint, "cli", 1U)
                 : strix::profile::PromotionScope{};
-            const bool decode_split = mini_decode_split_in_regime(parsed_weights, device, extent,
-                MiniPromptExecution{product, load.positions, load.prefill_chunk, kMiniBuildBackend, &promotion});
+            const MiniPromptExecution run{product, load.positions, load.prefill_chunk, kMiniBuildBackend, &promotion};
+            const auto lowbit_head = mini_request_lowbit_head(weight_options, device, run, load.prompt_tokens,
+                load.positions, kMiniWeightBackend == strix::weight::Backend::hip);
+            if (!lowbit_head.ladder.empty()) std::cerr << lowbit_head.ladder << '\n';
+            const bool decode_split = mini_decode_split_in_regime(parsed_weights, device, extent, run);
             if (const auto decline = mini_lowbit_row_decline(options.tier.profile, weight_options, kMiniWeightBackend,
                                                              extent);
                 !decline.empty())

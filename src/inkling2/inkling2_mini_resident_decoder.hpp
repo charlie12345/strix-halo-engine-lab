@@ -1170,7 +1170,7 @@ public:
     // bind a plain-row route (set_plain_row_route: the CUDA step program over this decoder's own state, recording the
     // DSpark taps): it takes the step unless the low-bit rows apply to it.
     [[nodiscard]] unsigned decode_committed_row(unsigned token, std::span<float> logits) {
-        if (plain_row_ && !backend_.lowbit_applies(MiniAppendKind::decode, 1U)) return plain_row_(token, logits);
+        if (plain_row_ && (backend_.cuda_sp4_decode_bound() || !backend_.lowbit_applies(MiniAppendKind::decode, 1U))) return plain_row_(token, logits);
         return decode(token, logits);
     }
     using PlainRowRoute = std::function<unsigned(unsigned, std::span<float>)>;
@@ -1178,7 +1178,7 @@ public:
     [[nodiscard]] bool plain_row_route() const noexcept { return static_cast<bool>(plain_row_); }
     // decode_committed_row takes the plain-row route (not a calibrated low-bit decode row).
     [[nodiscard]] bool plain_row_applies() const noexcept {
-        return plain_row_ && !backend_.lowbit_applies(MiniAppendKind::decode, 1U);
+        return plain_row_ && (backend_.cuda_sp4_decode_bound() || !backend_.lowbit_applies(MiniAppendKind::decode, 1U));
     }
 
     void commit(unsigned rows) {
@@ -1517,7 +1517,7 @@ private:
         // read (materialize_scores), as after the one-row screened pick. A compact head keeps its own full head.
         const bool lanes_screened = mini_cohort_lanes_screened(
             reads_scores, screen_.has_value(), head_.reason, rows, screen_ ? screen_->max_lanes() : 0U,
-            weights_.compact_head_bound() && backend_.lowbit_chunk());
+            backend_.cuda_sp4_decode_bound() || (weights_.compact_head_bound() && backend_.lowbit_chunk()));
         cohort_lanes_.clear();
         for (unsigned row = 0; row < rows; ++row)
             cohort_lanes_.push_back({slots[row], groups_[row].state->committed(), ids[row]});

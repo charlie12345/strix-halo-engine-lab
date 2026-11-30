@@ -513,14 +513,18 @@ public:
         request_compact_weights_ = enabled;
     }
 
-    [[nodiscard]] bool lowbit_applies(MiniAppendKind kind, unsigned rows) const noexcept {
-        if (!request_compact_weights_ || (!weights_.compact() && !weights_.compact_head_bound())) return false;
-        if (!weights_.bf16_bound()) return true;
-        // A dual image decodes on the low-bit copies at the receipt widths and verifies every window on them too: the
-        // low-bit rows are bitwise per row across row counts, so a window's picks are the one-row decode's and a
-        // speculating run keeps the low-bit target. Prompt chunks keep the BF16 image.
+    // CUDA binds the SP4 image once for the instance, including verification and split cohort passes.
+    [[nodiscard]] bool cuda_sp4_decode_bound() const noexcept {
+        return !kBackendHip && weights_.compact() && weights_.bf16_bound() && weights_.compact_head_bound() &&
+               weights_.compact_head().storage == weight::kSP4TWeightStorage;
+    }
+
+    [[nodiscard]] bool lowbit_applies(MiniAppendKind kind, unsigned rows,
+                                      unsigned decode_cohort_width = 0U) const noexcept {
         static_assert(kMiniWideVerifyRows <= kMiniLowBitStepBand);
-        return (kind == MiniAppendKind::decode && mini_lowbit_receipt_width(rows)) || kind == MiniAppendKind::verify;
+        return mini_compact_weight_pass(weights_.compact() || weights_.compact_head_bound(), weights_.bf16_bound(),
+                                        request_compact_weights_, cuda_sp4_decode_bound(), kind, rows,
+                                        decode_cohort_width);
     }
     // The current chunk reads the compact roles (attention projections here, the head in the decoder).
     [[nodiscard]] bool lowbit_chunk() const noexcept { return lowbit_chunk_; }
@@ -1180,7 +1184,7 @@ private:
         // projection groups as one grouped rows call at the first round (the
         // incumbent CUDA prepare); resident Q8_0 weights keep the plain adapter.
         const auto prepare_with = [&](const auto& body) {
-            if (rows_profile_ && rows == 1U && !weights_.compact()) {
+            if (rows_profile_ && rows == 1U && !lowbit_chunk_) {
                 const detail::MiniResidentGqaBackend<detail::MiniPreparedCudaProjectionBatch> batch{
                     {native, rows, *rows_profile_,
                      rows_split_scratch_ ? rows_split_scratch_->span() : std::span<float>{}}, adapter.null_applications};
@@ -1753,9 +1757,7 @@ private:
         // Cohorts may schedule independent decode lanes with the verify kernel form. The receipt still names
         // the full decode cohort and the active width of this pass.
         const auto weight_kind = decode_cohort_width ? MiniAppendKind::decode : kind;
-        lowbit_chunk_ = lowbit_applies(weight_kind, rows) &&
-                        (!weights_.bf16_bound() || decode_cohort_width == 0U ||
-                         mini_lowbit_receipt_width(decode_cohort_width));
+        lowbit_chunk_ = lowbit_applies(weight_kind, rows, decode_cohort_width);
         bool grouped_low_bit = moe_w4a4_bound();
 #if !defined(__HIPCC__)
         if (moe_w4a4_class_ == moe_core::grouped_w4a4::Activations::mxfp8 && rows <= 1U) grouped_low_bit = false;

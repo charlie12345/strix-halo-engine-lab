@@ -160,6 +160,11 @@ inline constexpr std::string_view dense = "bf16";
 inline constexpr std::string_view experts[] = {"nvfp4", "mxfp8", "strix.sp3"};
 inline constexpr std::string_view head = "bf16";
 } // namespace role
+namespace sp4_decode {
+inline constexpr std::string_view cuda_arithmetic = "sp4t-bf16-mma1-v1";
+inline constexpr std::string_view file = "inkling2-mini-sp4t-attn.lowbit-pack";
+inline constexpr std::string_view identity = "ede1ecc1ceb47a15013bb3b2364060a38311766a32c7a89f1f2b920ee44be5ef";
+} // namespace sp4_decode
 } // namespace weights
 namespace weights { namespace format = role; }
 

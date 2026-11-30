@@ -314,7 +314,8 @@ inline CudaStepRoute resolve_cuda_step_route(const Options& options, const StepP
     if ((requested_mode == Mode::verify || requested_mode == Mode::lookup) && !can_verify)
         throw std::invalid_argument("CUDA step program has no verifier; choose resident replay "
                                     "with --step-graph or --no-step-graph for forced drafting");
-    if (storage != weight::kBf16WeightStorage)
+    if (storage != weight::kBf16WeightStorage &&
+        !(storage == weight::kSP4TWeightStorage && mini_cuda_sp4_qualification(options.weights)))
         throw std::invalid_argument("CUDA step program requires BF16 weights; choose resident replay "
                                     "with --step-graph or --no-step-graph for Q8_0");
     if (requested_mode == Mode::automatic && !can_verify)

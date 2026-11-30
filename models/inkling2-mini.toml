@@ -57,6 +57,11 @@ experts = ["nvfp4", "mxfp8", "strix.sp3"]
 # The CUDA FP8 arm is explicit in TURBO until gate v2 and a complete workload timing qualify its default.
 cuda_fp8_turbo_default = false
 
+[weights.sp4_decode]
+file = "inkling2-mini-sp4t-attn.lowbit-pack"
+identity = "ede1ecc1ceb47a15013bb3b2364060a38311766a32c7a89f1f2b920ee44be5ef"
+cuda_arithmetic = "sp4t-bf16-mma1-v1"
+
 [fusion]
 groups = ["qkv", "conv4.clip.kv_append"]
 

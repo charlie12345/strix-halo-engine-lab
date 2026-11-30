@@ -1,3 +1,4 @@
+#include "strix/lowprec/capability.hpp"
 #include "strix/qwen/prefill_allocation.hpp"
 
 #include "moe_core/grouped_iu4a4_contract.hpp"
@@ -42,7 +43,8 @@ int main() {
     static_assert(PrefillAllocation::eligible(Name::turbo));
     // An exact request never opens the experimental plan, even when the
     // runner supplied the environment used for its FAST/TURBO arms.
-    check(!PrefillAllocation::from_environment(PrefillAllocation::eligible(Name::standard)));
+    check(!from_environment(PrefillAllocation::eligible(Name::standard)));
+    check(strix::envcfg::registered().empty());
     static_assert(cuda_dense_rows(false, 64U) && !cuda_dense_rows(false, 63U));
     static_assert(!cuda_dense_rows(true, 512U));
     static_assert(cuda_expert_rows(512U) && !cuda_expert_rows(511U));

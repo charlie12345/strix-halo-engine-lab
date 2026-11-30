@@ -1,8 +1,17 @@
 #pragma once
 
+#include "strix/env_flags.hpp"
+#include "strix/lowprec/prefill_projection_selection.hpp"
 #include "strix/weight/prefill_allocation.hpp"
 
 namespace strix::qwen::prefill_lowbit {
+
+inline std::optional<weight::PrefillAllocation> from_environment(bool eligible) {
+    if (!eligible) return std::nullopt;
+    const char* path = envcfg::text("STRIX_QWEN_PREFILL_LOWBIT_PLAN");
+    if (path == nullptr || *path == '\0') return std::nullopt;
+    return weight::PrefillAllocation::read_file(path);
+}
 
 [[nodiscard]] constexpr bool cuda_dense_rows(bool window, unsigned rows) {
     return !window && rows >= 64U;
@@ -11,16 +20,10 @@ namespace strix::qwen::prefill_lowbit {
     return rows >= 512U;
 }
 
-struct Layer {
-    bool gdn_in = false, gdn_out = false;
-    bool attention_in = false, attention_out = false;
-    bool shared_expert = false, routed_experts = false;
-};
-
 // These groups match the input segments and the split GDN/attention epilogues
 // of the Flash prefill drivers. A routed bank is dispatched as a whole.
-inline Layer bind(const weight::PrefillAllocation& plan, unsigned l,
-                  std::optional<weight::PrefillAllocation::Width> dense_width = std::nullopt) {
+inline lowprec::PrefillProjectionSelection bind(const weight::PrefillAllocation& plan, unsigned l,
+                                                std::optional<weight::PrefillAllocation::Width> dense_width = std::nullopt) {
     const auto group = [&](std::string_view role, std::initializer_list<std::string_view> names,
                            std::optional<weight::PrefillAllocation::Width> width) {
         return plan.admits_class(l, role, width) || plan.admits(l, names, width);

@@ -1,4 +1,5 @@
-#include "strix/weight/prefill_allocation.hpp"
+#include "strix/lowprec/capability.hpp"
+#include "strix/qwen/prefill_allocation.hpp"
 #include "device/hip_cost_identity.hpp"
 #include "strix/numeric/logit_comparison.hpp"
 #include "strix/pair/link_flags.hpp"
@@ -2390,17 +2391,19 @@ static int run_decode_entry(
             const bool measure_lowbit = strix::weight::PrefillAllocation::eligible(options.product_profile.profile) &&
                 !options.baseline && !options.prefill_exact_fp16 && !options.http_serve && options.known_prefix_prefill_rows &&
                 prefill_dense_a8;
-            auto allocation = strix::weight::PrefillAllocation::from_environment(measure_lowbit);
+            auto allocation = strix::qwen::prefill_lowbit::from_environment(measure_lowbit);
             if (allocation) {
                 hipDeviceProp_t props{};
                 check_hip(hipGetDeviceProperties(&props, original_work_device->device_index()), "low-bit prefill device");
                 const auto caps = strix::lowprec::capabilities(strix::lowprec::device_for_gfx(props.gcnArchName));
                 if (caps.family == strix::lowprec::InstructionFamily::rdna_wmma && caps.supports(strix::lowprec::MatrixClass::iu8)) {
-                    prefill_binding_request.prefill_arithmetic_identity ^= allocation->identity();
-                    prefill_catalog_config.prefill_allocation =
-                        std::make_shared<const strix::weight::PrefillAllocation>(std::move(*allocation));
-                    gsq_moe_receipt += "  \"prefill_lowbit_allocation\": " +
-                        std::to_string(prefill_catalog_config.prefill_allocation->identity()) + ",\n";
+                    const auto allocation_id = allocation->identity();
+                    prefill_binding_request.prefill_arithmetic_identity ^= allocation_id;
+                    auto& projections = prefill_catalog_config.prefill_projections;
+                    projections.reserve(model.hidden_layers);
+                    for (unsigned l = 0; l < model.hidden_layers; ++l)
+                        projections.push_back(strix::qwen::prefill_lowbit::bind(*allocation, l));
+                    gsq_moe_receipt += "  \"prefill_lowbit_allocation\": " + std::to_string(allocation_id) + ",\n";
                 }
             }
         }

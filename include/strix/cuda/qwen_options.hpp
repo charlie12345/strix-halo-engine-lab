@@ -5,7 +5,7 @@
 #include "strix/cuda/qwen_prefill.hpp"
 #include "strix/cuda/qwen_turbo.hpp"
 #include "strix/profiles/qwen_cuda.hpp"
-#include "strix/weight/prefill_allocation.hpp"
+#include "strix/qwen/prefill_allocation.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/profile/all_on_engaged.hpp"
 #include "strix/lever.hpp"
@@ -248,7 +248,7 @@ inline Resolved resolve(const Request& r, Entry entry, std::string_view default_
         if (c.forms.qsa_mma)
             throw std::invalid_argument("--kv fp16 requires --qsa-mma off");
     }
-    auto allocation = weight::PrefillAllocation::from_environment(
+    auto allocation = ::strix::qwen::prefill_lowbit::from_environment(
         entry == Entry::cli && !r.print_effective_config && weight::PrefillAllocation::eligible(profile));
     if (allocation) c.prefill_allocation = std::make_shared<const weight::PrefillAllocation>(std::move(*allocation));
     if (r.no_mtp) {

@@ -1,12 +1,10 @@
 #pragma once
 
+#include "strix/engine_profile.hpp"
+
 #include <charconv>
 #include <cstdint>
-#include <cstdlib>
 #include <fstream>
-#include "strix/engine_profile.hpp"
-#include "strix/lowprec/capability.hpp"
-
 #include <initializer_list>
 #include <map>
 #include <optional>
@@ -23,7 +21,6 @@ namespace strix::weight {
 class PrefillAllocation {
 public:
     enum class Width : std::uint8_t { source, two, three, four, six };
-    static constexpr const char* environment = "STRIX_QWEN_PREFILL_LOWBIT_PLAN";
 
     [[nodiscard]] static constexpr bool eligible(profile::Name tier) {
         return tier == profile::Name::fast || tier == profile::Name::turbo;
@@ -67,10 +64,7 @@ public:
         return plan;
     }
 
-    static std::optional<PrefillAllocation> from_environment(bool eligible) {
-        if (!eligible) return std::nullopt;
-        const char* path = std::getenv(environment);
-        if (path == nullptr || *path == 0) return std::nullopt;
+    static PrefillAllocation read_file(const char* path) {
         std::ifstream input(path);
         if (!input) throw std::runtime_error("cannot open prefill allocation: " + std::string(path));
         return read(input);

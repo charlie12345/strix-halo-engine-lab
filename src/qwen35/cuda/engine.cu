@@ -4,7 +4,7 @@
 #include "strix/device/graph_inspection.hpp"
 #include "strix/qwen35/cuda_engine.hpp"
 #include "strix/session/slot_book.hpp"
-#include "strix/weight/prefill_allocation.hpp"
+#include "strix/qwen/prefill_allocation.hpp"
 
 #include <algorithm>
 #include <array>
@@ -2136,7 +2136,7 @@ std::unique_ptr<CudaEngine> CudaEngine::from_gguf(const std::string& path, const
     CK(cudaGetDevice(&P.device));
     if (opt.prefill_slots < 1 || opt.prefill_slots > 2) throw std::invalid_argument("prefill_slots expects 1..2");
     P.opt = opt;
-    P.allocation = weight::PrefillAllocation::from_environment(opt.prefill_allocation);
+    P.allocation = ::strix::qwen::prefill_lowbit::from_environment(opt.prefill_allocation);
     P.graphs_on = opt.use_graphs;
     if (!opt.max_positions) throw std::invalid_argument("max_positions must be positive");
     const auto info = gguf::read_file(path);
@@ -2290,7 +2290,7 @@ std::unique_ptr<CudaEngine> CudaEngine::synthetic(const Config& cfg, PackFormat 
     CK(cudaGetDevice(&P.device));
     if (opt.prefill_slots < 1 || opt.prefill_slots > 2) throw std::invalid_argument("prefill_slots expects 1..2");
     P.opt = opt;
-    P.allocation = weight::PrefillAllocation::from_environment(opt.prefill_allocation);
+    P.allocation = ::strix::qwen::prefill_lowbit::from_environment(opt.prefill_allocation);
     P.graphs_on = opt.use_graphs;
     P.c = cfg;
     validate_backend(P.c, opt.max_positions);

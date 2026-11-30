@@ -51,7 +51,8 @@
 #include "../../core/recurrent_slot_store_hip.hpp"
 #include "../../core/a4_tiles.hpp"
 #include "../../core/iu4a4_dense.hpp"
-#include "strix/weight/prefill_allocation.hpp"
+#include "strix/lowprec/capability.hpp"
+#include "strix/qwen/prefill_allocation.hpp"
 #include "../../core/layer_set.hpp"
 #include "../../core/null_perturb.hpp"
 #include "../../core/f16_dense_iu4.hpp"
@@ -932,7 +933,7 @@ struct HipEngine::Impl {
             alloc0(&wide.g, std::size_t(RS) * I * 4U);
             alloc0(&wide.u, std::size_t(RS) * I * 4U);
             alloc0(&wide.xt, core::f16_dense_tall::x16_bytes(RS, unsigned(maxin)));
-            const auto allocation = weight::PrefillAllocation::from_environment(opt.prefill_allocation);
+            const auto allocation = ::strix::qwen::prefill_lowbit::from_environment(opt.prefill_allocation);
             if (allocation) {
                 int device = 0;
                 hipDeviceProp_t props{};

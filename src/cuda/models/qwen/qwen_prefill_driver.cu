@@ -49,6 +49,7 @@
 #include "strix/cuda/vram_guard.hpp"
 #include "strix/qwen_weight_packs.hpp"
 #include "strix/qwen/qsa_output_weight_plan.hpp"
+#include "strix/lowprec/capability.hpp"
 #include "strix/qwen/prefill_allocation.hpp"
 #include "strix/rows_fit.hpp"
 
@@ -562,7 +563,7 @@ struct Prefill::Impl : BlockFields {
     };
     std::vector<std::unique_ptr<void, FreeOnfly>> onfly_allocations;
     dn::OnflyImages prefill_lowbit_images, decode_onfly_images;
-    std::array<::strix::qwen::prefill_lowbit::Layer, kLayers> allocated_prefill{};
+    std::array<lowprec::PrefillProjectionSelection, kLayers> allocated_prefill{};
     bool prefill_lowbit_int8 = false;
     std::string block_fit_note;  // "8192->6144 rows (reserve 512 MiB)" when the block fit reduced the capacity
     std::uint32_t transcoded = 0;              // tensors transcoded at load

@@ -12,11 +12,10 @@
 #include "strix/hip_runtime_launchers.hpp"
 #include "strix/launch_dispatch.hpp"
 #include "strix/model_contract.hpp"
+#include "strix/lowprec/prefill_projection_selection.hpp"
 #include "strix/decode_numerical_profile.hpp"
 #include <memory>
 #include <vector>
-
-namespace strix::weight { class PrefillAllocation; }
 
 namespace strix {
 namespace integer_projection { struct RuntimeConfig; class HipIntegerProjectionRuntimeBundle; }
@@ -77,7 +76,8 @@ struct HipLauncherCatalogConfig {
     // Fast prefill profile components (kFastPrefill* bits; zero for every other profile): the prefill
     // launchers' HC (hyper_mix), dense (GDN/QSA/shared expert) and routed MoE arithmetic.
     std::uint32_t fast_prefill_components = 0;
-    std::shared_ptr<const weight::PrefillAllocation> prefill_allocation;
+    // Empty keeps the incumbent; otherwise one entry per layer for known-prefix prefill.
+    std::vector<lowprec::PrefillProjectionSelection> prefill_projections;
     // HipIndexedAttentionLauncherConfig::decode_pool for the runtime's QSA launcher (plain append-only serial decode).
     bool qsa_decode_pool = false;
     bool qsa_decode_pool_bf16 = false;

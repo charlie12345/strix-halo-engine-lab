@@ -16,7 +16,6 @@
 #include "strix/dispatch_fuse.hpp"
 #include "strix/qpf2k_defaults.hpp"
 #include "strix/prefill_identity.hpp"
-#include "strix/qwen/prefill_allocation.hpp"
 #include "strix/hip_mtp_target_window.hpp"
 #include "strix/hip_ple_launcher.hpp"
 #if defined(STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME)
@@ -227,7 +226,6 @@ struct HipKnownPrefixWindow::Impl {
     HipGdnLauncherConfig gdn_config;
     HipIndexedAttentionLauncherConfig qsa_config, qsa_fallback;
     HipMoeExpertsLauncherConfig routed_config;
-    std::vector<qwen::prefill_lowbit::Layer> allocated_prefill;
     HipHyperMixLauncherConfig hyper_config, hyper_fallback;
     HipLmHeadLauncherConfig head_config;
     ExecutionBufferAddress greedy_partials{};
@@ -321,11 +319,6 @@ struct HipKnownPrefixWindow::Impl {
         scope.gsq_model = resources.model_manifest && qpf2k::has_gsq_gate(*resources.model_manifest);
         const qpf2k::ModelScope defaults_scope(scope.gsq_model);
         prefill=std::move(tiled);
-        if (prefill && config.prefill_allocation) {
-            allocated_prefill.reserve(u32(model.hidden_layers));
-            for (unsigned l = 0; l < u32(model.hidden_layers); ++l)
-                allocated_prefill.push_back(qwen::prefill_lowbit::bind(*config.prefill_allocation, l));
-        }
         resources.qsa_pool_speculative=resources.qsa_committed_pool && !prefill;
         if (!actual_owner) throw std::invalid_argument("known-window native owner requires retained actual owners");
         if (const auto error = model.validate(); !error.empty()) throw std::invalid_argument(error);
@@ -1124,19 +1117,21 @@ struct HipKnownPrefixWindow::Impl {
         if (!rows[0].kernel_id) throw std::invalid_argument("known-window QSA row has no serial kernel id");
         return rows[0].kernel_id->ends_with(qsa_input_prefetch::kernel_suffix) ? qsa_config : qsa_fallback;
     }
-    [[nodiscard]] const qwen::prefill_lowbit::Layer* allocated(std::span<const ExecutionDispatchContext> rows) const {
-        if (allocated_prefill.empty() || rows.empty() || !rows.front().layer || *rows.front().layer >= allocated_prefill.size()) return nullptr;
-        return &allocated_prefill[*rows.front().layer];
+    [[nodiscard]] const lowprec::PrefillProjectionSelection* prefill_projection(
+        std::span<const ExecutionDispatchContext> rows) const {
+        if (rows.empty() || !rows.front().layer || *rows.front().layer >= config.prefill_projections.size())
+            return nullptr;
+        return &config.prefill_projections[*rows.front().layer];
     }
     [[nodiscard]] HipSharedExpertLauncherConfig shared_for_prefill(std::span<const ExecutionDispatchContext> rows) const {
-        auto selected = shared_for(rows);
-        if (const auto* layer = allocated(rows))
+        auto selected = shared_for(rows.first(8U));
+        if (const auto* layer = prefill_projection(rows))
             selected.dense_g64_prefill = selected.dense_a8_projections && layer->shared_expert;
         return selected;
     }
     [[nodiscard]] HipGdnLauncherConfig gdn_for_prefill(std::span<const ExecutionDispatchContext> rows) const {
         auto selected = gdn_config;
-        if (const auto* layer = allocated(rows)) {
+        if (const auto* layer = prefill_projection(rows)) {
             selected.dense_g64_prefill = false;
             selected.prefill_g64_in = selected.dense_a8_projections && layer->gdn_in;
             selected.prefill_g64_out = selected.dense_a8_projections && layer->gdn_out;
@@ -1145,7 +1140,7 @@ struct HipKnownPrefixWindow::Impl {
     }
     [[nodiscard]] HipIndexedAttentionLauncherConfig qsa_for_prefill(std::span<const ExecutionDispatchContext> rows) const {
         auto selected = qsa_for(rows);
-        if (const auto* layer = allocated(rows)) {
+        if (const auto* layer = prefill_projection(rows)) {
             selected.dense_g64_prefill = false;
             selected.prefill_g64_in = selected.dense_a8_projections && layer->attention_in;
             selected.prefill_g64_out = selected.dense_a8_projections && layer->attention_out;
@@ -1154,7 +1149,7 @@ struct HipKnownPrefixWindow::Impl {
     }
     [[nodiscard]] HipMoeExpertsLauncherConfig routed_for_prefill(std::span<const ExecutionDispatchContext> rows) const {
         auto selected = routed_config;
-        if (const auto* layer = allocated(rows); layer && layer->routed_experts &&
+        if (const auto* layer = prefill_projection(rows); layer && layer->routed_experts &&
             !selected.prefill_moe_route_bf16 && !selected.prefill_moe_route_prune.active())
             selected.prefill_f16wmma = false;
         return selected;
@@ -2775,7 +2770,7 @@ struct HipKnownPrefixWindow::Impl {
             prefill->logical_rows, member.prefill->output_policy, member.prefill->logical_rows, rows, head) &&
             member.serial.execution_identity == serial.execution_identity && same_model(member.resources, resources) &&
             member.config.fast_prefill_components == config.fast_prefill_components && member.config.dense_a8 == config.dense_a8 &&
-            !config.prefill_allocation && !member.config.prefill_allocation;
+            config.prefill_projections.empty() && member.config.prefill_projections.empty();
     }
     std::vector<KnownWindowResult> execute_segments(std::span<const PrefillSegment> requests, bool stage_ple) {
         if (failed) throw std::logic_error("known-window native owner cannot be reused after an exception");

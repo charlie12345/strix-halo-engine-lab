@@ -535,9 +535,16 @@ public:
             return !staged_ && decoder_->propose_slot_local(lane, room);
         else return false;
     }
+    [[nodiscard]] bool proposal_round_is_local(std::span<const CohortProposal> lanes) const override {
+        if constexpr (kRoundProposes && requires(const Decoder& d) {
+                          { d.proposal_round_is_local(lanes) } -> std::convertible_to<bool>;
+                      })
+            return !staged_ && decoder_->proposal_round_is_local(lanes);
+        else return false;
+    }
     void propose_round(std::span<const CohortProposal> lanes) override {
         if constexpr (kRoundProposes) {
-            if (!proposes_in_round()) return;
+            if (!proposes_in_round() || proposal_round_is_local(lanes)) return;
             before_work();
             decoder_->propose_slots(lanes);
         } else if constexpr (!kProposes) {

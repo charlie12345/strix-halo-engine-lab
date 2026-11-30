@@ -228,6 +228,9 @@ public:
     // True when propose_round does work (a backend keeping the default no-op returns false): a replica sends the
     // round to its peer only when the peer has a round to run.
     [[nodiscard]] virtual bool proposes_in_round() const { return false; }
+    // A backend can skip the whole round hook when every proposal is already
+    // resolved and the hook would do no work or change either rank's state.
+    [[nodiscard]] virtual bool proposal_round_is_local(std::span<const CohortProposal>) const { return false; }
     // True when propose(lane, room) runs no engine work now (its drafts are already resident, or it declines): a pure
     // query, which a replica answers on rank 0 alone. Both ranks must hold the same drafter state when it is true.
     [[nodiscard]] virtual bool proposal_is_local(std::uint32_t /*lane*/, std::uint32_t /*room*/) const { return false; }

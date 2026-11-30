@@ -284,6 +284,11 @@ public:
         if (pick && visit_last_ != kLogicalVisits) throw std::logic_error("Inkling 2 Mini: only the last stage picks");
         return append(state, ids, pick, {});
     }
+    // One device running the next stage of the same window (self-cut identity): the frontier steps back over it.
+    void reopen_window(unsigned rows) {
+        if (visit_last_ == kLogicalVisits) throw std::logic_error("Inkling 2 Mini: the last stage ends the window");
+        slots_.front()->state().reopen_last(rows);
+    }
     // Device arena of the activation images (image i of a window of `rows` rows at i * rows * kHiddenWidth floats).
     [[nodiscard]] float* seam_arena() noexcept { return activations_.span().data(); }
     void synchronize() { mini_gpu::synchronize(stream_.get()); }

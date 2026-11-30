@@ -45,6 +45,7 @@
 #include "strix/pair/chain_topology.hpp"
 #include "strix/hip_check.hpp"
 #include "strix/pair/first_token.hpp"
+#include "strix/serve/serial_generation_cli.hpp"
 #include "xport/hip_pipe_staging.hpp"
 
 namespace {
@@ -162,6 +163,7 @@ Run run_cut(MiniResidentDecoder& d, const std::vector<unsigned>& prompt, unsigne
         if (k == 0U) { d.set_visit_range(0U, kLogicalVisits); token = d.prefill_window(ids, last); continue; }
         d.set_visit_range(0U, k);
         (void)d.prefill_window(ids, false);
+        d.reopen_window(ws[w].rows);   // stage 1 appends the same positions (one frontier advance per window)
         const auto seam = mini_seam_layout(k);
         const std::size_t image = std::size_t(ws[w].rows) * kHiddenWidth;
         std::vector<float> host(seam.count * image);
@@ -275,8 +277,14 @@ int main(int argc, char** argv) try {
                                     "[--topology FILE --node ID | --rank R] [--transport usb4auto|tcp] [--peer HOST] | --self-cut K1[,K2..]");
     const auto prompt = read_ids(a.ids);
     if (prompt.empty()) throw std::invalid_argument("empty prompt");
-    if (!a.tail_set) a.tail = mini_prefill_schedule_from_env(true, strix::profile::Name::standard).tail_divisor
-                                  ? a.width / mini_prefill_schedule_from_env(true, strix::profile::Name::standard).tail_divisor : 0U;
+    // The one-node command line's sizing (serial_generation_cli.cpp run): the chunk clamped to the prompt, the tail = the
+    // prompt's own remainder when it is at most chunk / divisor. A fixed chunk / divisor tail made the device chunk
+    // capacity (chunk + tail) exceed a short context (9116 + 16 positions at chunk 8192: VisitCachePlan refused it).
+    const auto prompt_rows = static_cast<std::uint32_t>(prompt.size());
+    a.width = std::min(a.width, prompt_rows);
+    if (!a.tail_set)
+        a.tail = strix::serve::prefill_tail_rows(prompt_rows, a.width,
+                                                 mini_prefill_schedule_from_env(true, strix::profile::Name::standard).tail_divisor);
     if (!a.positions) a.positions = static_cast<unsigned>(prompt.size()) + a.gen;
     if (a.positions < prompt.size() + a.gen) throw std::invalid_argument("--positions below prompt + generated tokens");
     const unsigned cut = a.cut ? a.cut : planned_cut();

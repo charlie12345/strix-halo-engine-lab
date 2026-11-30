@@ -168,7 +168,7 @@ inline MiniServeCohort make_mini_device_cohort(
                 ? mini_verify_limit(packed_decode) : 0U;
 #endif
             auto decoder = std::make_unique<MiniResidentDecoder>(opt.checkpoint, opt.context, chunk,
-                packed_decode, MiniResidentBackend::default_step_graphs,
+                packed_decode, MiniResidentBackend::resolve_step_graphs(),
                 weights.roles(), tape_rows, draft_taps, rows, route ? opt.prefill_tail : 0U,
                 opt.experts_nvfp4, opt.controller_one_plane, route, lowbit, slot_cap,
                 wants_windows && mini_verify_limit(packed_decode) == kMiniWideVerifyRows,

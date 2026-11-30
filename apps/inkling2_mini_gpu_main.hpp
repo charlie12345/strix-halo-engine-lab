@@ -316,7 +316,7 @@ inline void run_gate(const char* checkpoint, const Options& options, std::span<c
     auto resident = load_mini_weights(checkpoint, weights, options.tier.profile, options.weights, scope, extent, "cli",
                                      [&](MiniLowBitRows lowbit) {
         auto decoder = std::make_unique<MiniResidentDecoder>(checkpoint, positions, max_rows, options.generation.packed_decode,
-            options.step_graphs.value_or(MiniResidentBackend::default_step_graphs), weights.roles(),
+            options.step_graphs.value_or(MiniResidentBackend::resolve_step_graphs()), weights.roles(),
             0U, false, 1U, 0U, mini_experts_nvfp4(options.tier),
             mini_controller_one_plane(options.tier), false, lowbit);
         levers = configure_mini_decoder(*decoder, options.tier);
@@ -587,7 +587,7 @@ int main(int argc, char** argv) {
         auto early = resolve_weights(options.gate_manifest ? gate_extent : strix::weight::WeightLoadExtent{});
         std::optional<ResolvedWeights> loaded;
         auto& weights = early.plan;
-        const auto step_graphs = options.step_graphs.value_or(MiniResidentBackend::default_step_graphs);
+        const auto step_graphs = options.step_graphs.value_or(MiniResidentBackend::resolve_step_graphs());
         bool plain_program = false;  // the verifying route's one-row steps on the CUDA step program
 #if defined(STRIX_INKLING2_STEP_PROGRAM)
         const char* grouped_prepare = strix::envcfg::text("STRIX_INKLING_K1BIND");

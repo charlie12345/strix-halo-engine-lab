@@ -532,11 +532,17 @@ struct TapeBackend : RingBackend {
     std::size_t next_copy = 0;
     bool replaying = false;
     unsigned windows = 0;
+    bool replay_single_without_tape = false;
 
     // The fake kernels run the production walk to generate new inputs at each leaf. Keep the
     // D2D commands from the first capture, including both physical endpoints and their extent.
     template <class Work>
-    bool try_window_graph(MiniResidentChunk, Work& work, bool taped) {
+    bool try_window_graph(MiniResidentChunk chunk, Work& work, bool taped) {
+        if (!taped && replay_single_without_tape && chunk.rows == 1U) {
+            work();
+            ++windows;
+            return true;
+        }
         if (!taped || tape_range.empty()) return false;
         next_copy = 0;
         replaying = windows != 0U;
@@ -657,6 +663,26 @@ bool check_convolution_tape_commit() {
     replayed.append(1, false);
     return taped.backend.windows == 6U && replays == 0U && equal_rows(taped.histories, replayed.histories) &&
            equal_rows(std::span(taped.outputs).first(kHiddenWidth), std::span(replayed.outputs).first(kHiddenWidth));
+}
+
+bool check_single_row_window_without_tape() {
+    TapeLane graph(false), eager(false);
+    graph.backend.replay_single_without_tape = true;
+    graph.append(2, false);
+    eager.append(2, false);
+    for (const auto keep : {0U, 1U, 0U, 1U}) {
+        graph.append(1, true);
+        eager.append(1, true);
+        if (!graph.state.staged() || !eager.state.staged() ||
+            !equal_rows(std::span(graph.outputs).first(kHiddenWidth), std::span(eager.outputs).first(kHiddenWidth)))
+            return false;
+        graph.state.commit_staged(graph.backend, keep, [&](unsigned rows) { graph.append(rows, false); });
+        eager.state.commit_staged(eager.backend, keep, [&](unsigned rows) { eager.append(rows, false); });
+        if (graph.state.committed() != eager.state.committed() || !equal_rows(graph.histories, eager.histories) ||
+            graph.keys != eager.keys || graph.values != eager.values)
+            return false;
+    }
+    return graph.backend.windows == 4U;
 }
 
 bool check_draft_tap_frontier() {
@@ -819,6 +845,7 @@ int main() {
     if (!check_ring_append()) return 16;
     if (!check_discarded_capture()) return 19;
     if (!check_draft_tap_frontier()) return 20;
+    if (!check_single_row_window_without_tape()) return 29;
     if (!check_cohort_append()) return 23;
     if (!check_unreset_slot_tape()) return 26;
     if (!check_prepared_groups()) return 24;

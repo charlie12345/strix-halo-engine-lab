@@ -155,10 +155,10 @@ public:
 
     // Packed independent lanes reuse the exact same model stage walk and
     // row-wise projections. Only the stateful operator bindings split by lane.
-    template <class Start, class Finalize, class Validate>
+    template <class Start, class Finalize, class Validate, class Submit = std::nullptr_t>
     void append_batch(std::span<const MiniResidentAppendGroup> groups, unsigned rows,
                       MiniConstRows embeddings, MiniMutableRows output, Start start,
-                      Finalize finalize, Validate validate) {
+                      Finalize finalize, Validate validate, Submit submit = nullptr) {
         const auto activation_elements = mini_resident_activation_elements(rows);
         const auto image_elements = activation_elements / kMiniResidentImages;
         if (embeddings.size() != image_elements || output.size() != image_elements ||
@@ -171,7 +171,9 @@ public:
         }
         if (remaining) throw std::invalid_argument("incomplete Mini batch rows");
         MiniResidentSessionState::append_batch(groups, [&] { backend_.finish(); }, [&] {
-            run_batch(groups, rows, embeddings, output, start);
+            const auto work = [&] { run_batch(groups, rows, embeddings, output, start); };
+            if constexpr (std::is_same_v<Submit, std::nullptr_t>) work();
+            else submit(work);
             finalize(MiniConstRows(output));
         }, validate);
     }

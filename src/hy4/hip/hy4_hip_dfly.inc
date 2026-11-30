@@ -103,10 +103,10 @@ void allocate_dfly(const std::filesystem::path& shard, const std::string& format
     }
     df.logits_host = static_cast<float*>(df.logits_pin.get((R - 1U) * std::size_t{c.vocab} * sizeof(float), hipHostMallocDefault));
     if (df.device_chain) {
-        const auto ids = (R - 1U) * df.cand;
-        df.ids_device = alloc<std::uint32_t>(ids);
+        const auto id_count = (R - 1U) * df.cand;
+        df.ids_device = alloc<std::uint32_t>(id_count);
         df.picks_device = alloc<HipGreedyRowsReply>(R - 1U);
-        df.ids_host = static_cast<std::uint32_t*>(df.ids_pin.get(ids * sizeof(std::uint32_t), hipHostMallocDefault));
+        df.ids_host = static_cast<std::uint32_t*>(df.ids_pin.get(id_count * sizeof(std::uint32_t), hipHostMallocDefault));
         df.picks_host = static_cast<HipGreedyRowsReply*>(
             df.picks_pin.get((R - 1U) * sizeof(HipGreedyRowsReply), hipHostMallocDefault));
     } else {

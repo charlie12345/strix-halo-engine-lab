@@ -76,6 +76,9 @@ public:
     ~XferExchange() override;
     void reduce(float* p, unsigned rows, hipStream_t s) override;
     void argmax(float* value, std::uint32_t* id, const unsigned* nonfinite, unsigned rows, hipStream_t s) override;
+    bool prepare_run_ahead(hipStream_t s);
+    void enqueue_argmax(float* value, std::uint32_t* id, const unsigned* nonfinite, unsigned rows, hipStream_t s);
+    void retire_argmax();
     void merge(MergeRow* rows, unsigned n, MergeCtl& ctl, hipStream_t s) override;
     void merge_batch(std::span<MergeRow> rows, std::span<MergeCtl> controls,
                      std::span<const unsigned> ends, hipStream_t s) override;

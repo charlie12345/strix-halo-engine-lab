@@ -5,6 +5,7 @@
 #include <array>
 #include <exception>
 #include "xport/channel_hip.hpp"
+#include "exec/hip_run_ahead.hpp"
 #include "xport/split_frame.hpp"
 #include "xport/communicator_backend.hpp"
 #include "glm/xfer/glm_traits.hpp"
@@ -680,6 +681,14 @@ struct Engine::Impl {
     hipStream_t stream = nullptr;
     static constexpr unsigned decode_rows = 8U;
     using IdReply = std::array<std::uint32_t, decode_rows>;
+    struct DecodeInputs {
+        IdReply tokens, slots;
+        std::array<std::uint64_t, decode_rows> positions;
+    };
+    std::optional<exec::HipRunAhead> run_ahead;
+    std::optional<exec::HipPinnedObject<DecodeInputs>> run_ahead_inputs;
+    const bool run_ahead_requested = dist::hip_run_ahead_enabled();
+    bool native_step_paths = true;
     std::optional<device::HipStreamReadback<IdReply>> id_reply;
     Profile prof;
     bool profiling = false;
@@ -2464,7 +2473,7 @@ struct Engine::Impl {
     // [l0, l1) (prefill units): one layer range of a prefill piece; the residual X and the rows' slot / position
     // arrays stay in the piece's row buffers between ranges (embedding only at l0 == 0). Default: all n_layers.
     void layers_forward(std::span<const Row> rows, unsigned n_layers, ForwardKind kind, const SpecRows* sp = nullptr,
-                        unsigned l0 = 0, unsigned l1 = ~0U) {
+                        unsigned l0 = 0, unsigned l1 = ~0U, DecodeInputs* pinned = nullptr) {
         const bool pfc = kind == ForwardKind::Prefill;
         if (rows.empty()) throw std::invalid_argument("layers_forward: rows must be nonempty");
         if (!pfc && rows.size() > decode_rows)
@@ -2494,9 +2503,9 @@ struct Engine::Impl {
         std::array<std::uint64_t, decode_rows> small_ps;
         std::vector<std::uint32_t> large_tk, large_sl;
         std::vector<std::uint64_t> large_ps;
-        auto* tk = small_tk.data();
-        auto* sl = small_sl.data();
-        auto* ps = small_ps.data();
+        auto* tk = pinned ? pinned->tokens.data() : small_tk.data();
+        auto* sl = pinned ? pinned->slots.data() : small_sl.data();
+        auto* ps = pinned ? pinned->positions.data() : small_ps.data();
         if (R > decode_rows) {
             large_tk.resize(R);
             large_sl.resize(R);
@@ -2710,12 +2719,39 @@ struct Engine::Impl {
         if (opt.spec)  // mode change spec -> plain: apply the slots' pending KDA rows first (design notes section 1)
             for (const Row& r : rows)
                 if (pending.at(r.slot) > 0) flush(r.slot);
-        layers_forward(rows, opt.layers, ForwardKind::Plain);
-        D::hc_final(X, hfin, R, stream);
-        D::GlmNorm::run(hfin, final_norm, D::WType::BF16, kHidden, kEps, hidden, R, stream);
-        lib.run(head, hidden, logits, R, stream);
-        D::argmax(logits, vocab_n, vocab0, amv, ami, flag, R, stream);
-        xch->argmax(amv, ami, flag, R, stream);  // the sticky flag rides in the collective: both ranks fail together
+        xfer::XferExchange* ahead_xch = nullptr;
+        if (run_ahead_requested && decode_xch && native_step_paths && moe_fast && attn->publishes() && defer_layer_flag &&
+            !profiling && !kv_shard && !layer_dump && null_layer < 0 && !strix::moe_core::route_tap_active() &&
+            std::getenv("STRIX_GLM_KVSHARD_DUMP") == nullptr) {
+            select_exchange(ForwardKind::Plain, R);  // hand off the preceding transport at the boundary
+            auto& channel = static_cast<xfer::XferExchange&>(*decode_xch);
+            if (channel.prepare_run_ahead(stream)) ahead_xch = &channel;
+        }
+        auto enqueue_layers = [&] {
+            layers_forward(rows, opt.layers, ForwardKind::Plain, nullptr, 0U, ~0U,
+                           ahead_xch ? run_ahead_inputs->get() : nullptr);
+        };
+        auto enqueue_head = [&] {
+            D::hc_final(X, hfin, R, stream);
+            D::GlmNorm::run(hfin, final_norm, D::WType::BF16, kHidden, kEps, hidden, R, stream);
+            lib.run(head, hidden, logits, R, stream);
+            D::argmax(logits, vocab_n, vocab0, amv, ami, flag, R, stream);
+            if (ahead_xch) ahead_xch->enqueue_argmax(amv, ami, flag, R, stream);
+        };
+        if (ahead_xch) {
+            const bool first = !run_ahead;
+            if (first) {
+                run_ahead_inputs.emplace();
+                run_ahead.emplace();
+            }
+            run_ahead->submit_and_retire(enqueue_layers, enqueue_head);
+            ahead_xch->retire_argmax();
+            if (first) std::fprintf(stderr, "glm hip run-ahead active rank=%u\n", opt.rank);
+        } else {
+            enqueue_layers();
+            enqueue_head();
+            xch->argmax(amv, ami, flag, R, stream);  // the sticky flag travels with the head exchange
+        }
         check_flag(defer_layer_flag ? "layers / head" : "head");
         mark(segHead);
         std::vector<std::uint32_t> out(R);
@@ -3709,6 +3745,7 @@ void Engine::reset(std::uint32_t slot) { impl_->reset(slot); }
 void Engine::set_attn(std::shared_ptr<AttnPath> p) {
     if (impl_->kv_shard) throw std::logic_error("kvshard: replacing the attention seam is not admitted");
     impl_->attn = std::move(p);
+    impl_->native_step_paths = false;
 }
 void Engine::set_null_flip(int layer, std::uint64_t pos, unsigned elem) {
     if (layer >= 0 && (layer >= static_cast<int>(impl_->layers.size()) || elem >= kHidden)) throw std::invalid_argument("null flip: layer / elem");
@@ -3726,6 +3763,7 @@ void Engine::set_moe(std::shared_ptr<MoePath> p) {
     // With a prefill path installed, the new seam's tables are admitted and built first (a failure keeps the old seam).
     if (p && impl_->loaded && impl_->pf_installed && impl_->pf) impl_->warm_moe(*p, impl_->pf->admission_margin());
     impl_->moe = std::move(p);
+    impl_->native_step_paths = false;
 }
 void Engine::set_identity_mode(IdentityMode mode) {
     (void)identity_mode_name(mode);

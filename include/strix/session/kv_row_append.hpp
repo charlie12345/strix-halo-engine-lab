@@ -644,7 +644,13 @@ public:
             if constexpr (requires { backend.try_window_graph(chunk, work, tape); }) {
                 if (stage) graphed = backend.try_window_graph(chunk, work, tape);
             }
-            if (!graphed) work();
+            if (!graphed) {
+                if constexpr (requires { backend.submit_eager_step(chunk, work); }) {
+                    if (stage || !backend.submit_eager_step(chunk, work)) work();
+                } else {
+                    work();
+                }
+            }
             taping_ = 0U;
         } catch (...) {
             taping_ = 0U;

@@ -7,6 +7,7 @@
 #include "core/i4_shadow.hpp"
 #include "core/f16_dense_tall.hpp"
 #include "core/hip_range_weight_loader.hpp"
+#include "exec/hip_run_ahead.hpp"
 #include "minimax/engine/mm_fast_i4.hpp"
 // MiniMax M3.1 Flash engine, TP2 (see include/strix/minimax/engine.hpp and qualification notes).
 //
@@ -67,6 +68,7 @@
 #include <system_error>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <set>
 
 // Startup initializes the same cached governed order used by MoE dispatch.
@@ -663,6 +665,7 @@ struct Engine::Impl {
     mx::Exchanger* xf = nullptr;  // exchange module (decode steps), set by the app
     bool xfer_on = false;         // STRIX_MM_XFER (runtime switch once an exchanger is set)
     std::uint32_t* out_ids_d = nullptr;  // argmax_exchange output (one id per row)
+    std::optional<exec::HipRunAhead> run_ahead;
     bool use_xfer() const { return xf != nullptr && xfer_on && gemv; }
     bool index_conc = false;  // STRIX_MM_INDEX_CONC=1 (runtime): decode index projection on a side stream, concurrent with q/k/v
     bool attend_diet = false;  // STRIX_MM_ATTEND_DIET (default ON via mm_defaults): v3 at its 32 KB LDS on route::attend_n2_sparse grids
@@ -2856,12 +2859,12 @@ struct Engine::Impl {
                                         kHidden * sizeof(float), n, hipMemcpyDeviceToDevice, nullptr), "tap");
     }
 
-    void embed_rows(const std::uint32_t* toks, std::size_t n) {
+    void embed_rows(const std::uint32_t* toks, std::size_t n, bool staging_retired = false) {
         mark();
         // Pinned staging + async copy, in order on the null stream: the host goes on to enqueue the layers instead of
         // waiting for the copy (and for the step tables queued before it). The previous copy from tok_h has retired
         // before the rewrite (tok_free; immediate on the success path, which ends in a device sync).
-        hip_ok(hipEventSynchronize(tok_free), "token staging free");
+        if (!staging_retired) hip_ok(hipEventSynchronize(tok_free), "token staging free");
         std::memcpy(tok_h, toks, n * sizeof(std::uint32_t));
         hip_ok(hipMemcpyAsync(tok_d, tok_h, n * sizeof(std::uint32_t), hipMemcpyHostToDevice, nullptr), "tokens");
         hip_ok(hipEventRecord(tok_free, nullptr), "token staging event");
@@ -3896,14 +3899,30 @@ struct Engine::Impl {
                 hip_ok(hipMemcpyAsync(step_pos + r, d_pos + rows[r].pos, 8, hipMemcpyDeviceToDevice, nullptr), "pos");
             }
         }
-        embed_rows(toks.data(), n);
-        layers_forward(n, rows, 0, 0, kLayers);
-        std::vector<std::uint32_t> out;
-        if (use_xfer()) {  // head + GPU argmax candidates + pick through the module; the CPU waits once, here
+        const bool ahead = use_xfer() && xf->options().run_ahead_jobs != 0U && moe_opt && !pf_active &&
+                           !profiling && !tracing() && !mom_on && !strix::moe_core::route_tap_active();
+        auto enqueue_embed = [&] { embed_rows(toks.data(), n, ahead); };
+        auto enqueue_layers = [&] { layers_forward(n, rows, 0, 0, kLayers); };
+        auto enqueue_head = [&] {
             mark();
             head_decode(hn, n);
             mx::argmax_exchange(*xf, logits, static_cast<unsigned>(n), static_cast<unsigned>(vn), static_cast<unsigned>(vn),
                                 opt.rank == 0 ? 0U : static_cast<std::uint32_t>(kVocabPad), calls, out_ids_d);
+        };
+        if (ahead) {
+            // Retire host staging before handing the launch array to its worker.
+            hip_ok(hipEventSynchronize(tok_free), "token staging free");
+            const bool first = !run_ahead;
+            if (first) run_ahead.emplace();
+            run_ahead->submit_and_retire(enqueue_embed, enqueue_layers, enqueue_head);
+            if (first) std::fprintf(stderr, "minimax hip run-ahead active rank=%u\n", opt.rank);
+        } else {
+            enqueue_embed();
+            enqueue_layers();
+        }
+        std::vector<std::uint32_t> out;
+        if (use_xfer()) {  // head + GPU argmax candidates + pick through the module; retire the reply here
+            if (!ahead) enqueue_head();
             out.resize(n);
             tmark(tmark_at(kLayers, 0));
             hip_ok(hipMemcpy(out.data(), out_ids_d, n * 4, hipMemcpyDeviceToHost), "ids");

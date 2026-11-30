@@ -28,6 +28,8 @@
 #include "core/controller_block_rows.hpp"
 #include "core/short_convolution_residual_hip.hpp"
 #include "exec/hip_decode_small_ops.hpp"
+#include "exec/hip_run_ahead.hpp"
+#include "strix/dist/run_ahead.hpp"
 #include "inkling2_mini_attention_hip.hpp"
 #include "inkling2_mini_attention_prepare_hip.hpp"
 #include "inkling2_mini_moe_hip.hpp"
@@ -248,7 +250,9 @@ public:
           flags_((1U + (packed_decode ? (mini_packed_cohort_rows(kBackendHip, packed_decode, cohort_rows)
                                              ? max_rows_ : std::min(max_rows_, verify_limit)) : 1U)) * kLogicalVisits),
           zero_padding_(kHeadWidth) {
-#if !defined(__HIPCC__)
+#if defined(__HIPCC__)
+        if (dist::hip_run_ahead_enabled()) run_ahead_.emplace();
+#else
         const bool split_rows = env_flag_default_off("STRIX_DENSE_ROWS_SPLIT_K");
         if (const char* enable = strix::envcfg::text("STRIX_INKLING_K1BIND");
             split_rows || (enable && std::string_view(enable) == "1")) {
@@ -740,6 +744,19 @@ public:
         clear_flags();
         return false;
     }
+
+#if defined(__HIPCC__)
+    template <class Work>
+    bool submit_eager_step(MiniResidentChunk chunk, Work& work) {
+        if (!run_ahead_ || !step_token_ || chunk.rows != 1U || !host_taps_off()) return false;
+        run_ahead_->submit_and_retire(work);
+        if (!run_ahead_reported_) {
+            std::fprintf(stderr, "inkling2 hip run-ahead active\n");
+            run_ahead_reported_ = true;
+        }
+        return true;
+    }
+#endif
 
     bool abandon_capture() noexcept {
         graph_.invalidate();
@@ -2055,6 +2072,10 @@ private:
         big_context_{nullptr, cuda_core::dense_big_ctx_destroy};
 #endif
     mini_gpu::StepGraph graph_;
+#if defined(__HIPCC__)
+    std::optional<exec::HipRunAhead> run_ahead_;
+    bool run_ahead_reported_ = false;
+#endif
     bool step_replayed_{};
 };
 

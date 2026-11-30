@@ -395,7 +395,16 @@ void XferExchange::merge_batch(std::span<MergeRow> rows, std::span<MergeCtl> con
     layer_ = 0;
 }
 
+bool XferExchange::prepare_run_ahead(hipStream_t s) {
+    return !use_bracket_ && ensure(s).options().run_ahead_jobs != 0U;
+}
+
 void XferExchange::argmax(float* value, std::uint32_t* id, const unsigned* nonfinite, unsigned rows, hipStream_t s) {
+    enqueue_argmax(value, id, nonfinite, rows, s);
+    retire_argmax();
+}
+
+void XferExchange::enqueue_argmax(float* value, std::uint32_t* id, const unsigned* nonfinite, unsigned rows, hipStream_t s) {
     if (rows == 0 || rows > max_rows_) throw std::invalid_argument("glm xfer exchange: rows");
     Exchanger& x = ensure(s);
     auto* tx = static_cast<std::uint64_t*>(x.tx());
@@ -405,7 +414,10 @@ void XferExchange::argmax(float* value, std::uint32_t* id, const unsigned* nonfi
     const auto* peer = static_cast<const std::uint64_t*>(x.recv());
     merge_kernel<<<1, 64, 0, s>>>(value, id, peer, rows);
     ok(hipGetLastError(), "argmax merge");
-    x.drain();  // the step's CPU sync point: every exchange of the step checked (identity, size, CRC) before use
+}
+
+void XferExchange::retire_argmax() {
+    complete();  // every exchange of the step checked (identity, size, CRC) before use
     ++step_;
     layer_ = 0;
 }

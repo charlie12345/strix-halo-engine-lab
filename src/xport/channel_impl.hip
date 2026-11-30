@@ -184,6 +184,12 @@ private:
 
 template<class Traits>
 void ChannelOptions<Traits>::from_env() {
+    // Half-sum decode schedules drain at the result boundary. Allow two
+    // schedules for side exchanges and one additional job for a CRC seal.
+    if constexpr (requires { Traits::Schedule::kPerStep; }) {
+        if (dist::hip_run_ahead_enabled())
+            run_ahead_jobs = std::max(kChannelHostJobs, 2U * std::size_t{Traits::Schedule::kPerStep} + 1U);
+    }
     if (const char* v = envcfg::lookup_unrecorded("STRIX_XPORT_SMALL_SPIN"); v != nullptr && *v != '\0') {
         small_spin = SmallProgress::parse(v);
     }
@@ -240,6 +246,7 @@ Channel<Traits>::Channel(dist::Transport& borrowed, Options options) : transport
 template<class Traits>
 void Channel<Traits>::init() {
     if (transport_ == nullptr) throw std::invalid_argument("glmxfer: no transport");
+    run_ahead_jobs_.resize(options_.run_ahead_jobs);
     if (options_.rank > 1) throw std::invalid_argument("glmxfer: rank must be 0 or 1");
     // A deferred CRC releases the RX flag before the payload is checked: allowed only when the transport verified the
     // bytes already (USB4 integrity links, in-process). Over a raw stream every payload is checked before publication.
@@ -329,7 +336,9 @@ Channel<Traits>::~Channel() {
     if (done_.load() < posted_.load() && transport_ != nullptr) {
         try { fail("glmxfer: closing with exchanges in flight", pair::FailureReason::worker); } catch (...) {}
     }
-    {
+    if (!run_ahead_jobs_.empty()) {
+        run_ahead_wake_.signal();
+    } else {
         std::lock_guard<std::mutex> g(mutex_);
         wake_.notify_all();
     }
@@ -363,6 +372,7 @@ std::byte* Channel<Traits>::rx_slot(std::uint64_t sequence) const { return rx_ho
 
 template<class Traits>
 void* Channel<Traits>::tx() {
+    require_run_ahead_slot();
     const std::uint64_t s = next_ + 1;
     if (s > received_ + options_.depth) throw std::logic_error("glmxfer: tx() of a sequence whose slot is still in use (recv() of s - depth missing)");
     tx_taken_ = s;
@@ -382,6 +392,7 @@ ProducerTarget Channel<Traits>::head_target() {
 template<class Traits>
 void Channel<Traits>::split_head(std::size_t head, Publish how) {
     check();
+    require_run_ahead_slot();
     if (head == 0 || head >= options_.capacity) throw std::invalid_argument("glmxfer: split head outside 1..capacity-1");
     if (head_next_ != 0) throw std::logic_error("glmxfer: split_head() twice for one message");
     const std::uint64_t s = next_ + 1;
@@ -397,6 +408,7 @@ void Channel<Traits>::split_head(std::size_t head, Publish how) {
 template<class Traits>
 void Channel<Traits>::send(std::size_t bytes, const Tag& tag, Publish how) {
     check();
+    require_run_ahead_slot();
     if (bytes == 0 || bytes > options_.capacity) throw std::invalid_argument("glmxfer: message size outside 1..capacity");
     const std::uint64_t s = next_ + 1;
     if (s > received_ + options_.depth) throw std::logic_error("glmxfer: send() of a sequence whose slot is still in use");
@@ -434,17 +446,30 @@ void Channel<Traits>::send(std::size_t bytes, const Tag& tag, Publish how) {
 }
 
 template<class Traits>
+void Channel<Traits>::require_run_ahead_slot() {
+    if (!run_ahead_jobs_.empty() &&
+        !dist::run_ahead_slot_available(jobs_posted_, done_.load(std::memory_order_acquire), run_ahead_jobs_.size()))
+        fail("xport: decode exceeded its reserved run-ahead job count", pair::FailureReason::worker);
+}
+
+template<class Traits>
 void Channel<Traits>::post(const Job& job) {
-    const auto room = [&] { return jobs_posted_ - done_.load(std::memory_order_acquire) < kQueue; };
-    if (!room()) slot_wait_.measure(static_cast<std::uint32_t>(job.tag.kind), [&] {
-        if (!dist::wait_until(Clock::now() + options_.timeout, room, [&] { check(); return false; },
-                              [] { _mm_pause(); }))
-            fail("glmxfer: job queue timed out", pair::FailureReason::deadline);
-    });
-    jobs_[jobs_posted_ % kQueue] = job;
+    if (run_ahead_jobs_.empty()) {
+        const auto room = [&] { return jobs_posted_ - done_.load(std::memory_order_acquire) < kQueue; };
+        if (!room()) slot_wait_.measure(static_cast<std::uint32_t>(job.tag.kind), [&] {
+            if (!dist::wait_until(Clock::now() + options_.timeout, room, [&] { check(); return false; },
+                                  [] { _mm_pause(); }))
+                fail("glmxfer: job queue timed out", pair::FailureReason::deadline);
+        });
+    } else {
+        require_run_ahead_slot();
+    }
+    job_at(jobs_posted_) = job;
     ++jobs_posted_;
     posted_.store(jobs_posted_, std::memory_order_seq_cst);
-    if (sleeping_.load(std::memory_order_seq_cst)) {
+    if (!run_ahead_jobs_.empty()) {
+        run_ahead_wake_.signal();
+    } else if (sleeping_.load(std::memory_order_seq_cst)) {
         std::lock_guard<std::mutex> g(mutex_);
         wake_.notify_one();
     }
@@ -464,6 +489,7 @@ template<class Traits>
 void Channel<Traits>::exchange_host(const void* local, void* remote, std::size_t bytes, const Tag& tag,
                                     HostOrdering ordering) {
     check();
+    require_run_ahead_slot();
     if (!local || !remote || bytes == 0 || bytes > options_.capacity)
         throw std::invalid_argument("xport: host exchange payload outside 1..capacity");
     if (head_next_ != 0 || fold_next_ != RowFold::none)
@@ -580,7 +606,8 @@ std::string Channel<Traits>::name() const {
     const char* pub = options_.publish == Publish::kernel ? "kernel" : options_.publish == Publish::write_value ? "write_value" : "producer";
     return "glmxfer(" + transport_->name() + ", depth " + std::to_string(options_.depth) + ", publish " + pub +
            ", crc " + Traits::crc_description(options_.crc, options_.crc_deferred) +
-           (deferred_declined_ ? " (deferred declined: the transport does not verify delivery)" : "") + ")";
+           (deferred_declined_ ? " (deferred declined: the transport does not verify delivery)" : "") +
+           (run_ahead_jobs_.empty() ? "" : ", run-ahead") + ")";
 }
 
 template<class Traits>
@@ -716,7 +743,7 @@ void Channel<Traits>::run() {
         while (!stop_.load(std::memory_order_relaxed)) {
             const std::uint64_t d = done_.load(std::memory_order_relaxed);
             if (d < posted_.load(std::memory_order_acquire)) {
-                const auto& job = jobs_[d % kQueue];
+                const auto& job = job_at(d);
                 // Capture before publishing done_: the producer may then reuse this slot.
                 const bool small = options_.small_spin && !job.seal &&
                     SmallProgress::eligible(job.bytes + sizeof(typename Traits::Trailer));
@@ -734,6 +761,14 @@ void Channel<Traits>::run() {
             }
             if (Clock::now() - last < idle) {
                 _mm_pause();
+                continue;
+            }
+            if (!run_ahead_jobs_.empty()) {
+                const auto epoch = run_ahead_wake_.snapshot();
+                if (!stop_.load(std::memory_order_acquire) &&
+                    done_.load(std::memory_order_relaxed) >= posted_.load(std::memory_order_acquire))
+                    run_ahead_wake_.wait(epoch);
+                last = Clock::now();
                 continue;
             }
             std::unique_lock<std::mutex> lock(mutex_);

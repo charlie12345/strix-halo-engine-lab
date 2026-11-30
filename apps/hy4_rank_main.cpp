@@ -246,7 +246,8 @@ void agree_hy4_pair(strix::dist::Transport& transport, unsigned rank,
         hello.route = layout;
         hello.contract = {strix::pair::layers::fnv(14695981039346656037ULL, prompt),
             (std::uint64_t{gen} << 32U) | repeat, o.depth, o.verify_rows, static_cast<std::uint32_t>(o.nextn_head),
-            flags | (o.nextn ? 1ULL << 62U : 0U) | (o.head_q8 ? 1ULL << 63U : 0U),
+            flags | (o.prefill_expert_a8 ? 1ULL << 61U : 0U) |
+                (o.nextn ? 1ULL << 62U : 0U) | (o.head_q8 ? 1ULL << 63U : 0U),
             std::bit_cast<std::uint64_t>(trip_us),
             rates.empty() ? 0U : std::bit_cast<std::uint64_t>(rates[0]),
             rates.empty() ? 0U : std::bit_cast<std::uint64_t>(rates[1]),
@@ -898,11 +899,13 @@ int run(int argc, char** argv) {
                             promotion_execution};
     const auto resolved = hp::resolve(regime, inputs);
     const auto& profile = resolved->resolution;
+    o.prefill_expert_a8 = resolved->prefill_expert_a8;
     // A run that spells the promotion key prints its profile receipt (levers.LEVER.promotion_reference), the evidence a
     // promotion seal reads.
     if (!promotion_execution.empty()) std::cout << profile.json() << '\n';
     if (print_config) {
         auto config = strix::serve::parse_json(profile.json());
+        if (o.prefill_expert_a8) config.set("prefill_expert_a8", strix::serve::Json(true));
         if (placement_config) config.set("multi_device", std::move(*placement_config));
         std::cout << config.dump() << '\n';
         return 0;

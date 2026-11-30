@@ -1409,16 +1409,19 @@ int main(int argc, char** argv) {
                         std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count());
         }
         opt.host_budget = prefix_cache_bytes;  // the prefix snapshots are this process's RSS: not a watchdog breach
+        opt.prefill_iu4 = rd::prefill_iu4(eff, rd::process_env());
+        if (opt.prefill_iu4 && prefill_mode != "gemv")
+            throw std::invalid_argument("STRIX_GLM_PF_IU4=1 requires --prefill gemv with STRIX_GLM_PF_WMMA=1");
         ge::Engine eng(opt, comm.get());
         const auto pf_tier = prefill_mode == "gemv" ? strix::glm::pf::TierB::gemv : strix::glm::pf::TierB::wmma;
-        rd::PrefillLoad prefill_load{{opt.rank, opt.world, opt.capacity, opt.mtp, prefill_mode == "ref", pf_tier}};
+        rd::PrefillLoad prefill_load{{opt.rank, opt.world, opt.capacity, opt.mtp, prefill_mode == "ref", pf_tier, opt.prefill_iu4}};
         sv::PrefillAdmission prefill_admission;
         const auto lr = prefill_load.load(eng, opt, [&](const ge::mem::LoadAdmission& admission) {
             prefill_load.margin = std::max(strix::glm::pf::admission_margin_bytes(), admission.margins.ram);
             if (!opt.auto_rows) return opt.max_rows;
             // The CLI's margins: the 8 GiB OS/peer/runtime headroom at both checks.
             prefill_load.margin = std::max({strix::glm::pf::admission_margin_bytes(), admission.margins.ram, rd::kMaxRowsSafetyBytes});
-            const rd::AutoRowsPlan plan{opt.rank, opt.world, opt.capacity, opt.mtp, prefill_mode == "ref", pf_tier};
+            const rd::AutoRowsPlan plan{opt.rank, opt.world, opt.capacity, opt.mtp, prefill_mode == "ref", pf_tier, opt.prefill_iu4};
             opt.max_rows = rd::admit_auto_rows(eff, admission, plan, prefill_load.margin, [&](std::uint32_t fits) {
                 const sv::PrefillRowVote local{fits, admission.snapshot.mem_available};
                 auto peer = local;

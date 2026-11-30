@@ -519,6 +519,9 @@ int main(int argc, char** argv) {
             mtp_spec_on = false;
             std::printf("rank %u mtp-spec: unavailable (head or precondition); using plain decode\n", opt.rank);
         }
+        opt.prefill_iu4 = rd::prefill_iu4(eff, rd::process_env());
+        if (opt.prefill_iu4 && prefill_mode != "gemv")
+            throw std::invalid_argument("STRIX_GLM_PF_IU4=1 requires --prefill gemv with STRIX_GLM_PF_WMMA=1");
         ge::Engine eng(opt, comm.get());
         // Shared route receipt: the same lever keys as the server (apps/glm_route_levers.hpp).
         (void)strix::glm::record_route_levers("cli", opt.rank, prefill_requested, prefill_mode, ge::identity_mode_name(eng.identity_mode()),
@@ -535,7 +538,7 @@ int main(int argc, char** argv) {
                                         "STRIX_GLM_PF_WMMA=1; no --prefill ref, reference gates, --pf-gate or --idcheck; --tf scoring only)");
         if (xfer_exchange) eng.set_exchange(xfer_exchange);
         const auto pf_tier = prefill_mode == "gemv" ? strix::glm::pf::TierB::gemv : strix::glm::pf::TierB::wmma;
-        rd::PrefillLoad prefill_load{{opt.rank, opt.world, opt.capacity, opt.mtp, prefill_mode == "ref", pf_tier},
+        rd::PrefillLoad prefill_load{{opt.rank, opt.world, opt.capacity, opt.mtp, prefill_mode == "ref", pf_tier, opt.prefill_iu4},
                                     0, 0, pf_before_load, mem_plan};
         std::uint64_t admitted_device_free = 0, admitted_mem_available = 0;
         const auto lr = prefill_load.load(eng, opt, [&](const ge::mem::LoadAdmission& admission) {
@@ -547,7 +550,7 @@ int main(int argc, char** argv) {
             admitted_mem_available = admission.snapshot.mem_available;
             if (rd::max_rows_auto(eff)) prefill_load.margin = std::max(prefill_load.margin, rd::kMaxRowsSafetyBytes);
             if (rd::max_rows_auto(eff)) {
-                const rd::AutoRowsPlan plan{opt.rank, opt.world, opt.capacity, opt.mtp, prefill_mode == "ref", pf_tier};
+                const rd::AutoRowsPlan plan{opt.rank, opt.world, opt.capacity, opt.mtp, prefill_mode == "ref", pf_tier, opt.prefill_iu4};
                 opt.max_rows = rd::admit_auto_rows(eff, admission, plan, prefill_load.margin, [&](std::uint32_t fits) {
                     std::uint32_t peer_fits = fits;
                     if (comm)
@@ -1770,7 +1773,11 @@ int main(int argc, char** argv) {
             };
             auto install = [&](const std::string& m) {
                 eng.set_prefill(ge::reference_prefill());
-                if (m != "ref") eng.set_prefill(pf::make_prefill_path(heads, heads, opt.capacity, opt.max_rows, m == "gemv" ? pf::TierB::gemv : pf::TierB::wmma));
+                if (m != "ref") {
+                    const auto selected = m == "gemv" ? pf::TierB::gemv : pf::TierB::wmma;
+                    eng.set_prefill(pf::make_prefill_path(heads, heads, opt.capacity, opt.max_rows, selected,
+                                                         pf::admission_margin_bytes(), false, 0, opt.prefill_iu4 && m == "gemv"));
+                }
             };
             auto run = [&](const std::vector<std::uint32_t>& toks, bool keep_state) {
                 Run r;

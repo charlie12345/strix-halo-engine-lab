@@ -1,6 +1,10 @@
 #pragma once
 
 #include "strix/engine_profile.hpp"
+
+#include <charconv>
+#include <optional>
+#include <stdexcept>
 #include "strix/model_data/ernie_5_5_flash_preview.hpp"
 
 namespace strix::ernie {
@@ -38,6 +42,16 @@ inline constexpr profile::Lever kProfileRows[] = {
 };
 inline constexpr profile::Engine kProfileEngine{"ernie", "STRIX_ERNIE_PROFILE_ALLOW_PENDING", kProfileRows,
                                                  false, "ernie-turbo-v1"};
+
+// One checkpoint layer for the measurement arm. The default stores no duplicate images.
+[[nodiscard]] inline std::optional<unsigned> prefill_iu4_layer(profile::Name tier, std::string_view value) {
+    if ((tier != profile::Name::fast && tier != profile::Name::turbo) || value.empty() || value == "off") return {};
+    unsigned layer = 0;
+    const auto [end, err] = std::from_chars(value.data(), value.data() + value.size(), layer);
+    if (err != std::errc{} || end != value.data() + value.size())
+        throw std::invalid_argument("STRIX_ERNIE_PREFILL_IU4_LAYER must be off or a routed layer index");
+    return layer;
+}
 
 [[nodiscard]] constexpr bool permits_expert_sidecar(profile::Name tier) {
     namespace packs = model_data::ernie_5_5_flash_preview::weights::expert_pack;

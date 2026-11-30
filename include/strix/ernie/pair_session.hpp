@@ -109,6 +109,7 @@ struct Settings {
     bool greedy_id_only = false;
     bool window_given = false;
     std::string expert_pack;
+    std::optional<unsigned> prefill_iu4;     // STRIX_ERNIE_PREFILL_IU4_LAYER: one routed layer on the grouped IU4 prefill arm (explicit)
     profile::Resolution product;
     std::uint32_t window = kDefaultWindow;   // --prefill-window N: prompt window rows (the lead's choice, sent to rank 1)
     // --window-costs R:MS[,R:MS...]: measured half-window (one stage, one window) ms per window width on this deployment;

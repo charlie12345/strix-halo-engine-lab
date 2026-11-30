@@ -25,6 +25,7 @@
 #include <stdexcept>
 #include <utility>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -48,7 +49,8 @@ template <class T> T* device_alloc(std::size_t n) {
 class RankForward {
 public:
     // positions: the request context (--ctx); the attention caches, rope tables and selection buffers are sized by it.
-    RankForward(Weights& w, unsigned first, unsigned last, unsigned positions, unsigned slots = 1U)
+    RankForward(Weights& w, unsigned first, unsigned last, unsigned positions, unsigned slots = 1U,
+                std::optional<unsigned> prefill_iu4 = {})
         : first_(first), last_(last), site_scratch_(w, kMaxRows), ffn_scratch_(kMaxRows),
           attn_scratch_(std::min(kAttentionRows, kMaxRows), positions) {
         for (unsigned l = first; l < last; ++l) {
@@ -57,7 +59,7 @@ public:
                                                                  p + "input_layernorm.weight", site_scratch_));
             sites_.push_back(std::make_unique<ResidualSite>(w, p + "mlp_hyper_connection.",
                                                                  p + "post_attention_layernorm.weight", site_scratch_));
-            ffn_.push_back(std::make_unique<FfnLayer>(w, l, ffn_scratch_));
+            ffn_.push_back(std::make_unique<FfnLayer>(w, l, ffn_scratch_, 1.0F, prefill_iu4 == l));
         }
         for (unsigned l = first; l < last; ++l) attention_.push_back(std::make_unique<AttentionLayer>(w, l, positions, std::string{}, 0.0, &attn_scratch_,
             AttentionLayer::History::pooled, slots));
@@ -221,7 +223,7 @@ public:
                                    settings.decoded_tile, settings.expert_grouping),
           first_(rank_ == 0U ? 0U : kCut), last_(rank_ == 0U && !local ? kCut : kLayers),
           separate_ffn_(settings.expert_grouping && settings.decoded_tile),
-          forward_(w_, first_, last_, settings.context, slots), probe_(std::move(probe)), host_rows_(std::size_t{kMaxRows} * kFlat) {
+          forward_(w_, first_, last_, settings.context, slots, settings.prefill_iu4), probe_(std::move(probe)), host_rows_(std::size_t{kMaxRows} * kFlat) {
         // The head runs on the last row of a step (plain decode) or on a DSpark verify window (<= 128 rows), never on a
         // whole prompt step: its rows (logits rows x vocab FP32) are sized by those, not by kMaxRows.
         if (rank_ == 1U || local) head_ = std::make_unique<Head>(w_, AttentionLayer::kMaxRows);

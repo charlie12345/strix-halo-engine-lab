@@ -880,6 +880,15 @@ struct Engine::Impl {
         if (attn_env != nullptr && std::string(attn_env) == "ref") attn = std::make_shared<DefaultAttn>(scr);
         else attn = fast_attention(kda_heads, mla_heads, opt.capacity);
         moe = moe_fast ? fast_moe() : std::make_shared<DefaultMoe>(scr);
+        if (opt.prefill_iu4) {
+            if (!moe_fast || !pf::exact_moe::iu4::built() || opt.layers <= kPrefillIu4Layer ||
+                model_fast_i4 || kv_shard || kv_shard_auto || !pf::wmma_x::enabled())
+                throw std::invalid_argument("STRIX_GLM_PF_IU4=1 needs the HIP pair grouped IU4 build, the full EXL3 trunk, "
+                                            "replicated KV and STRIX_GLM_PF_WMMA=1");
+            const auto variant = pf::exact_moe::selected_variant(opt.max_rows);
+            if ((variant != 11U && variant != 14U) || !pf::exact_moe::device_plan(opt.max_rows))
+                throw std::invalid_argument("STRIX_GLM_PF_IU4=1 needs the V11/V14 device-planned routed prefill");
+        }
         if (model_fast_i4) {
             const char* why = nullptr;
             if (!moe_fast) why = "needs --world 2 and the MoE kernels (STRIX_GLM_MOE=ref refused)";
@@ -1106,18 +1115,19 @@ struct Engine::Impl {
         if (i4_layer) lib.i4_routed_end();
         w.moew.shared = mlp(m + "shared_experts.");
         if (i4_layer) install_i4(w, i4_hit);
+        else if (opt.prefill_iu4 && w.index == kPrefillIu4Layer) install_i4(w, false, true);
         auto* ed = static_cast<Mlp*>(lib.arena(sizeof(Mlp) * kExperts));
         if (!lib.planning()) hip_ok(hipMemcpy(ed, w.moew.experts.data(), sizeof(Mlp) * kExperts, hipMemcpyHostToDevice), "experts_d");
         w.moew.experts_d = ed;
     }
     // fast_i4: one dedicated allocation per MoE layer: per matrix the nibbles, the FP16 scales and the [288] svh table.
-    void install_i4(LayerW& w, bool hit) {
+    void install_i4(LayerW& w, bool hit, bool prefill_only = false) {
         namespace X = glm::pf::exact_moe::iu4;
         const std::uint64_t wb = X::weight_bytes(), sb = X::scale_bytes(0), tb = (kExperts * sizeof(void*) + 255) & ~std::size_t{255};
-        const unsigned nm = i4_matrices;
+        const unsigned nm = prefill_only ? 2U : i4_matrices;
         auto* blk = static_cast<std::uint8_t*>(lib.dedicated(nm * (wb + sb + tb), "fast_i4 layer pack"));
         if (lib.planning()) return;
-        auto& q = w.moew.i4;
+        auto& q = prefill_only ? w.moew.prefill_i4 : w.moew.i4;
         q.base = blk;
         q.bytes = nm * (wb + sb);
         X::Layer v;
@@ -1136,6 +1146,12 @@ struct Engine::Impl {
         for (unsigned e = 0; e < kExperts; ++e) {
             const Mlp& x = w.moew.experts[e];
             host[e] = {ex(x.gate), ex(x.up), ex(x.down)};
+        }
+        if (prefill_only) {
+            (void)X::convert_into(host.data(), v, stream, strix::core::iu4_scale_rule_legacy);
+            std::printf("glm rank %u prefill IU4 prepared: layer %u, gate/up, %llu bytes\n",
+                        opt.rank, w.index, static_cast<unsigned long long>(q.bytes));
+            return;
         }
         if (hit) {
             i4_pack_read(q, w.index, w.moew.experts);
@@ -1494,14 +1510,14 @@ struct Engine::Impl {
                 static_cast<std::uint32_t>(pf_policy.scratch), static_cast<std::uint32_t>(pf_policy.query_window + 1),
                 pf_seqpar ? 4U | (opt.pf_pipeline << 3U) | (pf_streams == 1 ? 1U << 5U : 0U) : 0U,
                 model_fast_i4 ? 0x46493400U ^ i4_policy.tag(static_cast<unsigned>(i4_scale_rule))
-                              : 0x45584c33U /* model format + layer mask + scope + scale rule */};
+                              : opt.prefill_iu4 ? 0x4934472cU : 0x45584c33U /* operand class and layer */};
             std::array<std::uint32_t, 5> peer_policy{};
             comm->exchange_host({reinterpret_cast<const std::byte*>(policy.data()), sizeof(policy)},
                                 {reinterpret_cast<std::byte*>(peer_policy.data()), sizeof(peer_policy)},
                                 {static_cast<std::uint32_t>(dist::TagKind::raw_slots), 0xFFFFFFFDU, 0});
             if (peer_policy != policy)
                 throw std::runtime_error(peer_policy[4] != policy[4]
-                                             ? "glm: rank policy mismatch: STRIX_GLM_MODEL_FORMAT differ between the ranks"
+                                             ? "glm: rank routed-weight or prefill IU4 policy mismatch"
                                              : "glm: rank policy mismatch (KV_SHARD/PF_SCRATCH/PF_ATTN_QWIN/PF_SEQPAR)");
             if (model_fast_i4) std::printf("rank %u model format agreed: fast_i4 on both ranks\n", opt.rank);
         }

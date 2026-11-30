@@ -29,6 +29,8 @@
 #include "ops/glu/softcapped_projection.hpp"
 #include "core/fma_bf16_rows.hpp"
 #include "moe_core/grouped_row_image.hpp"
+#include "moe_core/grouped_row_iu4.hpp"
+#include "moe_core/route_tap_hip.hpp"
 #include "moe_core/expert_rows_plan.hpp"
 #include "moe_core/route_wave_kernel.hpp"
 #include "moe_core/route_wave_split.hpp"
@@ -43,8 +45,11 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdint>
 #include <numeric>
+#include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -114,6 +119,10 @@ public:
         latent_image = take<std::uint16_t>(std::size_t{rows_} * kFfnLatent);
         slot_image = take<std::uint16_t>(std::size_t{rows_} * kFfnTopK * kFfnExpertWidth);
     }
+    void need_iu4() {
+        if (iu4_image == nullptr)
+            iu4_image = take<std::uint8_t>(moe_core::grouped_row_iu4::workspace_bytes(rows_ * kFfnTopK, kFfnExpertWidth));
+    }
     // Dense GLU rows [rows][width] (gate, up, activation); grows to the widest dense layer.
     void need_dense(unsigned width) {
         if (width <= dense_width_) return;
@@ -130,6 +139,7 @@ public:
     std::uint32_t* ids = nullptr;
     unsigned* plan = nullptr;
     std::uint16_t *latent_image = nullptr, *slot_image = nullptr;
+    std::uint8_t* iu4_image = nullptr;
 
 private:
     template <class T> T* take(std::size_t count) {
@@ -156,10 +166,14 @@ public:
                               kExpertWidth = kFfnExpertWidth;
 
     // `scratch` (shared by the layers of the owner, which run one at a time) must outlive the layer; its rows() is the chunk size.
-    FfnLayer(Weights& w, unsigned layer, FfnScratch& scratch, float route_scale = 1.0F)
-        : FfnLayer(w, target_layer_prefix(layer), layer_has_moe(layer), scratch, route_scale) {}
+    FfnLayer(Weights& w, unsigned layer, FfnScratch& scratch, float route_scale = 1.0F, bool prefill_iu4 = false)
+        : FfnLayer(w, target_layer_prefix(layer), layer_has_moe(layer), scratch, route_scale, prefill_iu4) {
+        layer_ = layer;
+        if (prefill_iu4)
+            std::fprintf(stderr, "ernie routed prefill prepared on layer %u: %s\n", layer, moe_core::grouped_row_iu4::kIdentity);
+    }
     // The same branch bound to the tensors under `prefix` ("model.layers.L." or the drafter's "model.mtp.I.").
-    FfnLayer(Weights& w, const std::string& prefix, bool moe, FfnScratch& scratch, float route_scale = 1.0F)
+    FfnLayer(Weights& w, const std::string& prefix, bool moe, FfnScratch& scratch, float route_scale = 1.0F, bool prefill_iu4 = false)
         : sc_(&scratch), moe_(moe), grouped_experts_(w.grouped_experts()) {
         const auto t0 = std::chrono::steady_clock::now();
         if (!moe_) {
@@ -219,6 +233,7 @@ public:
             policy_.scale = route_scale;
             sc_->need_moe();
             if (grouped_images()) sc_->need_images();
+            if (prefill_iu4) prepare_iu4(w, bases);
         }
         load_seconds_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     }
@@ -262,8 +277,7 @@ public:
             // keeps the 128-row chunks it is measured fastest at (8K EXACT: 2.6 ms per row over the rank's MoE layers at
             // 128 rows, 8.8 at 2048: its expert tiles loop over a capped grid). The sweep's per-row bits do not depend on
             // the chunk, so EXACT is unchanged by either size.
-            const bool grouped = grouped_images() && expert_tile_ == 0U &&
-                                 moe_core::grouped_row_image::use_grouped_tile(true, std::uint64_t{rows} * kTopK, kExperts);
+            const bool grouped = grouped_route(rows) != moe_core::grouped_row_iu4::Route::sweep;
             const unsigned step = grouped ? sc_->rows() : std::min(sc_->rows(), kSweepChunk);
             for (unsigned first = 0; first < rows; first += step) {
                 const unsigned n = std::min(step, rows - first);
@@ -283,6 +297,29 @@ private:
     static constexpr unsigned kTileMin = kFfnTileMin, kGroupedCap = 256U;  // kGroupedCap: rows per grouped expert tile
     static constexpr unsigned kSweepChunk = 128U;                           // rows per chunk of the row-sweep expert path
     bool grouped_images() const { return grouped_experts_ && expert_format_ == wd::Format::mxfp4_b32; }
+    moe_core::grouped_row_iu4::Route grouped_route(unsigned rows) const {
+        return moe_core::grouped_row_iu4::select(iu4_[0].codes != nullptr, grouped_images(), expert_tile_ != 0U,
+                                                std::uint64_t{rows} * kTopK, kExperts);
+    }
+
+    void prepare_iu4(Weights& w, const std::array<std::vector<const std::uint8_t*>, 3>& bases) {
+        namespace core_i4 = moe_core::grouped_row_iu4;
+        namespace contract = moe_core::grouped_iu4a4;
+        if (expert_format_ != wd::Format::mxfp4_b32 || !core_i4::device_supported() ||
+            !core_i4::supported(kLatent, kExpertWidth) || !core_i4::supported(kExpertWidth, kLatent))
+            throw std::runtime_error("ERNIE grouped IU4 requires checkpoint MXFP4 experts and HIP IU4 WMMA");
+        sc_->need_iu4();
+        for (unsigned m = 0; m < iu4_.size(); ++m) {
+            const bool down = m == 2U;
+            const unsigned inputs = down ? kExpertWidth : kLatent, outputs = down ? kLatent : kExpertWidth;
+            const auto cb = contract::image_code_bytes(inputs, outputs);
+            const auto sf = contract::image_step_floats(inputs, outputs);
+            auto* codes = static_cast<std::uint8_t*>(w.allocate(kExperts * (cb + sf * sizeof(float))));
+            iu4_[m] = {codes, reinterpret_cast<float*>(codes + kExperts * cb), cb, sf, kExperts};
+            check(core_i4::prepare_mxfp4(iu4_[m], bases[m], inputs, outputs, nullptr), "ERNIE grouped IU4 weights");
+        }
+        check(hipStreamSynchronize(nullptr), "ERNIE grouped IU4 weights ready");
+    }
     // FFN_EXPERT_TILE (fixtures) forces a tile (1 = slot path, 4 / 8 / 16); else the shared policy (expert_rows_plan.hpp).
     unsigned pick_tile(unsigned rows) const {
         if (expert_tile_ != 0U) return expert_tile_ == 1U ? 0U : expert_tile_;
@@ -384,14 +421,23 @@ private:
                     sc.logits_sel, sc.logits_mix, bias_dev_, gain_dev_, renorm_floor(), policy_.scale, sc.ids, sc.weights, n, s); });
         });
         if (route != hipSuccess) return route;
+        if (layer_ && moe_core::route_tap_active()) {
+            // Emit the same route record boundaries on the sweep and the grouped arm.
+            for (unsigned first = 0; first < n; first += kSweepChunk) {
+                const auto at = std::size_t{first} * kTopK;
+                moe_core::route_tap(*layer_, std::min(kSweepChunk, n - first), kTopK, kExperts, sc.ids + at, sc.weights + at, s);
+            }
+        }
         last_n_ = n;
         // Experts: one launch per projection kind over the n * 10 (row, expert) slots; slot = row * 10 + rank.
         const unsigned slots = n * kTopK;
         const auto row_bytes = expert_row_bytes_;
         // FAST (decoded_tile lever) with enough rows per expert: the grouped WMMA tile over the same row images; tiles of up to
         // kGroupedCap rows of one expert. A forced FFN_EXPERT_TILE keeps the sweep.
-        const bool grouped = grouped_images() && expert_tile_ == 0U &&
-                             moe_core::grouped_row_image::use_grouped_tile(true, slots, kExperts);
+        namespace gi4 = moe_core::grouped_row_iu4;
+        const auto expert_route = grouped_route(n);
+        const bool grouped = expert_route != gi4::Route::sweep;
+        const bool active_iu4 = expert_route == gi4::Route::iu4;
         const unsigned tile = grouped ? kGroupedCap : pick_tile(n);
         dl::ExpertTiles tiles{};
         moe_core::grouped_row_image::Plan gplan{};
@@ -407,7 +453,18 @@ private:
         step_end(clock_, s);  // ffn_pre: fc1, router, route, plan
         step_begin(clock_, Step::experts, s);
         const bool fuse_slot_activation = fuse && !grouped && tile == 0U;
-        if (fuse_slot_activation) {
+        const unsigned max_tile_rows = std::min(kGroupedCap, n);
+        if (active_iu4) {
+            static const bool witness = [] {
+                std::fprintf(stderr, "ernie routed prefill active: %s\n", gi4::kIdentity);
+                return true;
+            }();
+            (void)witness;
+            const std::array<gi4::Projection, 2> projections{{{iu4_[0], sc.eg}, {iu4_[1], sc.eu}}};
+            if (auto st = gi4::launch<gi4::Side::gather>(sc.latent, n, kLatent, kExpertWidth, gplan, kTopK,
+                    kGroupedCap, tile_bound, max_tile_rows, projections, sc.iu4_image, s); st != hipSuccess)
+                return st;
+        } else if (fuse_slot_activation) {
             const dl::SlotRows up{{table_[0], table_[1]}, {nullptr, nullptr}, kLatent, kExpertWidth, kTopK, row_bytes};
             if (auto st = dl::enqueue_slot_gate_up(expert_format_, up, slots, sc.ids, sc.latent, sc.ea, kActivation, s);
                 st != hipSuccess) return st;
@@ -428,7 +485,12 @@ private:
             if (auto st = activate(sc.eg, sc.eu, sc.ea, std::size_t{slots} * kExpertWidth, s); st != hipSuccess)
                 return st;
         }
-        if (grouped) {
+        if (active_iu4) {
+            const std::array<gi4::Projection, 1> projection{{{iu4_[2], sc.eo}}};
+            if (auto st = gi4::launch<gi4::Side::scatter>(sc.ea, slots, kExpertWidth, kLatent, gplan, kTopK,
+                    kGroupedCap, tile_bound, max_tile_rows, projection, sc.iu4_image, s); st != hipSuccess)
+                return st;
+        } else if (grouped) {
             // down on the image of the activated rows (plan order); rows land at their flat slot, as the sweep stores them
             if (auto st = core::fma_rows::enqueue_bf16_operand_image(sc.ea, kExpertWidth, slots, sc.slot_image, s); st != hipSuccess)
                 return st;
@@ -455,6 +517,8 @@ private:
         return hipGetLastError();
     }
 
+    std::optional<unsigned> layer_;
+    std::array<moe_core::grouped_iu4a4::ExpertImage, 3> iu4_{};
     FfnScratch* sc_;
     StepClock* clock_ = nullptr;
     bool moe_, grouped_experts_;

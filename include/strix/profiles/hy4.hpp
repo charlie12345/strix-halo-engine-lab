@@ -289,6 +289,7 @@ struct Resolved {
     std::vector<sp::LadderRow> ladder;
     sp::Engine engine;
     sp::Resolution resolution;
+    bool prefill_expert_a8 = false;
     Resolved() = default;
     Resolved(const Resolved&) = delete;
     Resolved& operator=(const Resolved&) = delete;
@@ -338,6 +339,11 @@ struct Resolved {
                      regime.device == Device::unknown ? std::string_view{} : device_name(regime.device), regime.execution};
     scoped.regime.promotion_execution = regime.promotion_execution;
     out->resolution = sp::resolve(out->engine, scoped);
+    const auto tier = out->resolution.profile;
+    if ((tier == sp::Name::fast || tier == sp::Name::turbo) && regime.device == Device::gfx1151) {
+        const char* a8 = sp::environment(inputs.env, "STRIX_HY4_PF_EXPERT_A8");
+        out->prefill_expert_a8 = a8 != nullptr && std::string_view(a8) == "1";
+    }
     // Export one width. The private schedule cell only replaces a profile-selected, qualified arithmetic width.
     const auto& window = out->resolution.entries.back();
     auto& width = out->resolution.entries.front();

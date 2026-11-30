@@ -305,6 +305,7 @@ struct Forward::Impl {
     bool store_epilogue = true;  // STRIX_HY4_Q8_STORE_EPILOGUE
     // Explicit candidate until the grouped attention projections pass the model identity check.
     bool attn_group = false;
+    bool pf_expert_a8 = false;
     bool pf_store_epilogue = true;  // STRIX_HY4_PF_STORE_EPILOGUE: prompt windows' bf16 epilogues in the producer's store (EXACT)
     bool q_image = false;           // pf_store_epilogue: K_b stores the bf16 query operand image in the GEMM (allocate_prompt)
     // STRIX_HY4_PF_MHA (FAST, default off until gate v2): the sliding layers' prompt attention in the expanded-MHA form
@@ -686,6 +687,7 @@ struct Forward::Impl {
         store_epilogue = strix::envcfg::flag("STRIX_HY4_Q8_STORE_EPILOGUE", true);
         attn_group = strix::envcfg::flag("STRIX_HY4_Q8_ATTN_GROUP", false);
         pf_store_epilogue = strix::envcfg::flag("STRIX_HY4_PF_STORE_EPILOGUE", true);
+        pf_expert_a8 = o.prefill_expert_a8;
         pf_mha = strix::envcfg::flag("STRIX_HY4_PF_MHA", false);
         pf_a8_producer = strix::envcfg::flag("STRIX_HY4_PF_A8_PRODUCER", true);
         const std::uint32_t launch_rows = rows::cache_rows(rmax, vr.max);  // rows a launch / verify pass may write (ring sizes)
@@ -1888,7 +1890,16 @@ struct Forward::Impl {
         const auto lay = strix::q51_known_rows::scratch_layout(R, c.experts, c.top_k, true);
         const auto ptr = [&](std::uint64_t at) { return reinterpret_cast<unsigned*>(pr.csr + at); };
         v.csr = {ptr(lay.header), ptr(lay.offsets), ptr(lay.touched), ptr(lay.rows), ptr(lay.slots), ptr(lay.batch_experts), ptr(lay.batch_begins)};
-        kr::enqueue_prefill(rq, v, R, c.latent, wg.p, wu.p, wd.type, wd.p, s, 3);
+        const bool use_a8 = pf_expert_a8 &&
+            a8::kquant_gate_a8_supported(c.latent, c.expert_ff, c.experts, c.top_k, R, wg.type, wu.type, wd.type);
+        if (use_a8) {
+            static const bool witness = [] {
+                std::fprintf(stderr, "hy4 routed prefill active: %s\n", a8::kquant_gate_a8_identity.data());
+                return true;
+            }();
+            (void)witness;
+        }
+        kr::enqueue_prefill(rq, v, R, c.latent, wg.p, wu.p, wd.type, wd.p, s, use_a8 ? a8::kquant_gate_a8_form : 3);
         check(hipGetLastError(), "grouped expert prefill launch");
         status_host.assign(std::size_t{R} * 64U, 0U);
         check(hipMemcpyAsync(status_host.data(), pr.status, status_host.size() * 4U, hipMemcpyDeviceToHost, s), "expert rows status read");

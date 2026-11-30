@@ -113,6 +113,7 @@ struct MoeLayerWeights {
     Mlp shared;                             // rank slice
     const std::uint16_t* router_packed = nullptr;  // optional R1b v5 copy
     I4Routed i4;                                   // fast_i4 only (else empty)
+    I4Routed prefill_i4;                           // prefill-only pilot; source EXL3 remains resident
 };
 
 // ---------------------------------------------------------------- per-slot state (device memory, owned by the engine)
@@ -341,6 +342,8 @@ inline const char* identity_mode_name(IdentityMode mode) {
     }
     throw std::invalid_argument("invalid GLM identity mode");
 }
+inline constexpr unsigned kPrefillIu4Layer = 44U;
+
 struct Options {
     std::string model_dir;
     std::uint32_t rank = 0, world = 2;   // world 1 = one node (all heads / full I / full vocab)
@@ -349,6 +352,7 @@ struct Options {
     bool auto_rows = false;             // recheck admission after communication growth, before weights
     unsigned exchange_rows = 0;         // 0 uses max_rows; startup may grow Comm buffers after selection
     std::uint32_t max_rows = 1024;       // rows per forward call (prefill chunk)
+    bool prefill_iu4 = false;             // Explicit FAST/TURBO pilot on kPrefillIu4Layer
     // Prefill units (serving under load): reserve 8 decode rows above max_rows in every row buffer a forward writes,
     // so a prefill piece can pause at a layer boundary while decode runs (prefill_mtp_begin / _advance); ~2.2 MiB.
     bool prefill_units = false;

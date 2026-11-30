@@ -159,6 +159,15 @@ PrefillPolicy prefill_policy(const Lookup& env) {
         for (unsigned l = kFirstIu4Layer; l < kMsaLayers; ++l) if (!exl3.test(l)) p.iu4_layers.set(l);
         p.fast_i4 = true;
     }
+    // The legacy environment-only format remains available for existing measurement scripts.
+    if (p.fast_i4) {
+        const char* tier = env(kProductProfileEnv);
+        if (tier != nullptr && profile::is_name(tier)) {
+            const auto name = profile::parse(tier);
+            if (name != profile::Name::fast && name != profile::Name::turbo)
+                throw std::invalid_argument("MiniMax IU4 expert prefill requires --profile fast or --profile turbo");
+        }
+    }
     // The MSA flash member runs on the exact EXL3 MoE base only (its gate fails on FAST_I4); an explicit value still wins.
     const bool i4 = p.fast_i4;
     // The bundle switch as the product profile selects it (fp::profile_switch): '--profile fast' expands the same

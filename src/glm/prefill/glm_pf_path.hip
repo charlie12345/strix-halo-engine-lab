@@ -124,11 +124,11 @@ bool stored_i4_format() {
 
 class GlmPfPath final : public PrefillPath {
 public:
-    GlmPfPath(unsigned kda_heads, unsigned mla_heads, std::uint64_t cap, unsigned max_rows, TierB tb)
+    GlmPfPath(unsigned kda_heads, unsigned mla_heads, std::uint64_t cap, unsigned max_rows, TierB tb, bool prefill_iu4)
         : Hk_(kda_heads), Hm_(mla_heads), I_(kExpertI * kda_heads / kKdaHeads), cap_(cap), Rmax_(max_rows),
           Qmax_(attention_scratch_rows(max_rows)), tb_(tb),
           moe_route_(prefill_moe_route(tb, I_ == kMoeInter, exact_moe_enabled(), capacity_layout().routed)),
-          path_bytes_(device_bytes(kda_heads, mla_heads, cap, max_rows, moe_route_, Qmax_)),
+          path_bytes_(device_bytes(kda_heads, mla_heads, cap, max_rows, moe_route_, Qmax_, prefill_iu4)),
           attention_window_(Qmax_ < max_rows ? Qmax_ : 0), xmoe_plan_(max_rows) {
         check_geometry(kda_heads, mla_heads, cap, max_rows);
         const std::size_t R = Rmax_, C = static_cast<std::size_t>(Hk_) * kKdaDim;
@@ -194,7 +194,9 @@ public:
             xmoe_wsb_ = exact_moe::workspace_bytes(Rmax_);
             xmoe_ws_ = own_.alloc<unsigned char>(xmoe_wsb_);
         }
-        if (stored_i4_format()) iu4_scratch_ = exact_moe::iu4::make_scratch(Rmax_);
+        if (prefill_iu4 && !moe_route_.exact)
+            throw std::runtime_error("STRIX_GLM_PF_IU4=1 requires the grouped routed prefill workspace");
+        if (stored_i4_format() || prefill_iu4) iu4_scratch_ = exact_moe::iu4::make_scratch(Rmax_);
         // gemv-mode per-row MoE scratch (DefaultMoe's)
         eo_ = own_.alloc<float>(static_cast<std::size_t>(kTopE) * kHidden);
         ge_ = own_.alloc<float>(kExpertI);
@@ -221,7 +223,7 @@ public:
     }
     // Exact bytes the constructor allocates, also used by both admission checks.
     static std::uint64_t device_bytes(unsigned Hk, unsigned Hm, std::uint64_t /*cap*/, unsigned Rmax, PrefillMoeRoute route,
-                                      unsigned attention_rows) {
+                                      unsigned attention_rows, bool prefill_iu4) {
         const std::uint64_t R = Rmax, C = std::uint64_t{Hk} * kKdaDim, I = std::uint64_t{kExpertI} * Hk / kKdaHeads;
         const std::uint64_t f = 3 * C + 3 * C + 2 * C + Hk + 2 * kKdaDim + std::uint64_t{Hk} * 4 * kKdaDim + Hk +
                                 std::max<std::uint64_t>(C, std::uint64_t{Hm} * kMlaDim) + C + 2 * kQLora + std::uint64_t{Hm} * kMlaDim +
@@ -236,7 +238,7 @@ public:
         // two matrix-specific H-wide FP16 input transforms and plan/table.
         // 792849408 bytes at R=2048; 1585660416 bytes at R=4096 (64-bit ABI).
         if (route.exact) b += exact_moe::workspace_bytes(Rmax);
-        if (stored_i4_format()) b += exact_moe::iu4::scratch_bytes(Rmax);
+        if (stored_i4_format() || prefill_iu4) b += exact_moe::iu4::scratch_bytes(Rmax);
         b += (std::uint64_t{kTopE} * kHidden + 3 * kExpertI + kHidden) * 4;
         b += 3 * R * std::max<std::uint64_t>(std::uint64_t{kDenseI} * Hk / kKdaHeads, I) * 4;
         if (I != kMoeInter) b += R * kTopE * (3 * kHidden * 4 + 2 * 4);
@@ -398,7 +400,8 @@ public:
             v.ids = ids;
             v.weights = wts;
             v.out = y;
-            if (w.i4.on()) {  // fast_i4 resident layer: the engine-owned pack
+            const auto& image = w.i4.on() ? w.i4 : w.prefill_i4;
+            if (image.on() && (w.i4.on() || (wmma_x::enabled() && R > 8U))) {
                 if (!wmma_x::enabled())
                     throw std::invalid_argument("STRIX_GLM_MODEL_FORMAT=fast_i4: the exact prefill identity is refused (STRIX_GLM_PF_WMMA=1)");
                 if (iu4_scratch_.max_rows == 0) throw std::logic_error("stored INT4 scratch was not planned at startup");
@@ -406,12 +409,12 @@ public:
                 if (it == i4_views_.end()) {
                     exact_moe::iu4::Layer q;
                     for (unsigned m = 0; m < 3; ++m) {
-                        q.wq[m] = w.i4.wq[m];
-                        q.ws[m] = w.i4.ws[m];
-                        q.svh[m] = w.i4.svh[m];
+                        q.wq[m] = image.wq[m];
+                        q.ws[m] = image.ws[m];
+                        q.svh[m] = image.svh[m];
                     }
-                    q.bytes = w.i4.bytes;
-                    q.replace = true;
+                    q.bytes = image.bytes;
+                    q.replace = w.i4.on();
                     it = i4_views_.emplace(&w, q).first;
                 }
                 v.iu4 = &it->second;
@@ -689,12 +692,12 @@ unsigned gemv_block() {
     return b;
 }
 
-PrefillBudget prefill_budget(unsigned kda_heads, unsigned mla_heads, std::uint64_t capacity, unsigned max_rows, bool mtp, TierB tierb, bool kv_shard) {
+PrefillBudget prefill_budget(unsigned kda_heads, unsigned mla_heads, std::uint64_t capacity, unsigned max_rows, bool mtp, TierB tierb, bool kv_shard, bool prefill_iu4) {
     check_geometry(kda_heads, mla_heads, capacity, max_rows);
     PrefillBudget b;
     b.moe_route = prefill_moe_route(tierb, kExpertI * kda_heads / kKdaHeads == kMoeInter, exact_moe_enabled(), capacity_layout().routed);
     b.attention_rows = attention_scratch_rows(max_rows);
-    b.path = GlmPfPath::device_bytes(kda_heads, mla_heads, capacity, max_rows, b.moe_route, b.attention_rows);
+    b.path = GlmPfPath::device_bytes(kda_heads, mla_heads, capacity, max_rows, b.moe_route, b.attention_rows, prefill_iu4);
     b.workspace = tierb == TierB::wmma ? GlmPfPath::workspace_bytes(kda_heads, mla_heads, max_rows) : 0;
     if (kv_shard) b.workspace += kKvShardPrefillTemporaryBytes;
     // Covers both explicit/default pipeline 2, including seqpar auto admission.
@@ -728,8 +731,9 @@ std::uint64_t admission_margin_bytes() {  // STRIX_GLM_PF_MARGIN_GIB: finite, 0 
 }
 
 std::shared_ptr<engine::PrefillPath> make_prefill_path(unsigned kda_heads, unsigned mla_heads, std::uint64_t capacity, unsigned max_rows,
-                                                       TierB tierb, std::uint64_t margin, bool kv_shard, std::uint64_t first_forward_reserve) {
-    const PrefillBudget b = prefill_budget(kda_heads, mla_heads, capacity, max_rows, true, tierb, kv_shard);  // validates the geometry
+                                                       TierB tierb, std::uint64_t margin, bool kv_shard, std::uint64_t first_forward_reserve,
+                                                       bool prefill_iu4) {
+    const PrefillBudget b = prefill_budget(kda_heads, mla_heads, capacity, max_rows, true, tierb, kv_shard, prefill_iu4);  // validates the geometry
     if (first_forward_reserve > std::numeric_limits<std::uint64_t>::max() - margin)
         throw std::runtime_error("glm pf path: admission margin overflow");
     margin += first_forward_reserve;
@@ -737,7 +741,7 @@ std::shared_ptr<engine::PrefillPath> make_prefill_path(unsigned kda_heads, unsig
     ok(hipMemGetInfo(&dev_free, &dev_total), "mem info");
     const std::uint64_t host_avail = mem_available_bytes();
     admit_prefill_bytes(b.path, b.workspace, margin, dev_free, host_avail);
-    auto path = std::make_shared<GlmPfPath>(kda_heads, mla_heads, capacity, max_rows, tierb);
+    auto path = std::make_shared<GlmPfPath>(kda_heads, mla_heads, capacity, max_rows, tierb, prefill_iu4);
     path->margin_ = margin;
     return path;
 }

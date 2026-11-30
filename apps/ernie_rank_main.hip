@@ -15,6 +15,7 @@
 #include "strix/session/kv_form_matrix.hpp"
 #include "ernie/hip/dspark/ernie_dspark_binding.hpp"
 #include "core/sha256.hpp"
+#include "strix/ernie/inventory.hpp"
 #include "strix/ernie/pair_speculation.hpp"
 #include "strix/pair/link.hpp"
 
@@ -506,7 +507,13 @@ int run(int argc, char** argv) {
     if (rank > 1U || settings.model.empty() || (rank == 0U && chats.empty() && replay_dir.empty() && step_lengths.empty() && decode_lengths.empty()) || generate == 0U)
         throw std::invalid_argument("usage: --rank 0|1 --model DIR [--profile exact|fast|turbo] [--expert-pack FILE]"
                                     " [--draft auto|off|lookup|dspark] [--generate N] [--chat P.u32[:E.u32]]...");
+
     pr::resolve_settings(settings);
+    const char* iu4 = std::getenv("STRIX_ERNIE_PREFILL_IU4_LAYER");
+    settings.prefill_iu4 = strix::ernie::prefill_iu4_layer(settings.product.profile, iu4 != nullptr ? iu4 : "");
+    if (settings.prefill_iu4 && (*settings.prefill_iu4 >= pr::kLayers || !strix::ernie::layer_has_moe(*settings.prefill_iu4) ||
+                                 !settings.expert_pack.empty()))
+        throw std::invalid_argument("STRIX_ERNIE_PREFILL_IU4_LAYER requires a routed checkpoint layer without a sidecar");
     for (const auto& c : chats)
         if (c.prompt.empty() || c.prompt.size() + generate > settings.context)
             throw std::invalid_argument("chat too long for --ctx " + std::to_string(settings.context));

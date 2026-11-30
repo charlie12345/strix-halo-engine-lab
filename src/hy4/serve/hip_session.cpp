@@ -341,6 +341,7 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
     native.prompt_rows = options.prompt_rows.value_or(load_profile.prompt_rows.value_or(native.prompt_rows));
     native.head_q8 = options.head_q8.value_or(load_profile.head_q8.value_or(native.head_q8));
     native.decode_iu4 = load_profile.decode_iu4;
+    native.prefill_expert_a8 = resolved->prefill_expert_a8;
     if (options.pair_cut != 0U) {
         ::strix::profile::apply(resolved->resolution);
         return load_pair_service(options, pack, std::move(native), resolved->resolution.fingerprint());

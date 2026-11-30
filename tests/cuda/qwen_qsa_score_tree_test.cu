@@ -121,7 +121,7 @@ static double run(const Case& c, bool timing, std::size_t& bad) {
             cudaEvent_t begin, end;
             CK(cudaEventCreate(&begin));
             CK(cudaEventCreate(&end));
-            float ms[2]{};
+            std::vector<float> ms[2];
             for (unsigned pair = 0; pair < 6U; ++pair) {
                 for (unsigned pass = 0; pass < 2U; ++pass) {
                     const unsigned arm = (pair + pass) & 1U;
@@ -134,11 +134,12 @@ static double run(const Case& c, bool timing, std::size_t& bad) {
                     CK(cudaEventSynchronize(end));
                     float elapsed = 0;
                     CK(cudaEventElapsedTime(&elapsed, begin, end));
-                    if (pair != 0U) ms[arm] += elapsed / 5.0F;
+                    if (pair != 0U) ms[arm].push_back(elapsed);
                 }
             }
+            for (auto& samples : ms) std::sort(samples.begin(), samples.end());
             std::printf("p0=%llu complete=%u score+pick tree %.3f ms screened %.3f ms\n",
-                static_cast<unsigned long long>(c.p0), groups, ms[0], ms[1]);
+                static_cast<unsigned long long>(c.p0), groups, ms[0][2], ms[1][2]);
             CK(cudaEventDestroy(begin));
             CK(cudaEventDestroy(end));
         }

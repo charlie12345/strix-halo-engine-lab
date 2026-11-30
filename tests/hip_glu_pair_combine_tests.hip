@@ -198,36 +198,37 @@ void run_group(const Geometry& g, unsigned copies, unsigned reps, hipStream_t s)
     for (float* p : {x, z0, z1, gb, ub, a0, a1}) CHECK(hipFree(p));
 }
 
-void run_combine(unsigned reps, hipStream_t s) {
+void run_combine(unsigned reps, hipStream_t s, unsigned rows) {
     constexpr unsigned K = 16U, L = 1536U;
-    std::vector<float> eo(std::size_t{K} * L), w(K);
+    const auto outputs = std::size_t{rows} * L;
+    std::vector<float> eo(outputs * K), w(std::size_t{rows} * K);
     for (auto& v : eo) v = uniform(-2.0F, 2.0F) * (next_u32() % 7U == 0U ? 1000.0F : 1.0F);
     const std::uint32_t specials[] = {0x7fc00001U, 0x7f800000U, 0xff800000U, 0x7f7fffffU, 0x00000001U, 0x80000000U, 0x3f808000U,
                                       0x3f818000U, 0xff7fffffU};
     for (unsigned i = 0; i < sizeof specials / sizeof specials[0]; ++i) eo[(i * 977U) % eo.size()] = from_bits(specials[i]);
     for (auto& v : w) v = uniform(0.0F, 0.2F);
-    float *e0 = to_device(eo), *e1 = to_device(eo), *wd = to_device(w), *y0 = zeros<float>(L), *y1 = zeros<float>(L);
-    glu::launch_epilogue<glu::Round::bf16>(e0, nullptr, L, std::size_t{K} * L, e0, s);
-    strix::moe_core::enqueue_combine<strix::moe::CombineForm::bf16_steps, K, L>(wd, e0, nullptr, y0, 1U, s);
-    strix::moe_core::enqueue_combine_rounded_eo<strix::moe::CombineForm::bf16_steps, K, L>(wd, e1, nullptr, y1, 1U, s);
+    float *e0 = to_device(eo), *e1 = to_device(eo), *wd = to_device(w), *y0 = zeros<float>(outputs), *y1 = zeros<float>(outputs);
+    glu::launch_epilogue<glu::Round::bf16>(e0, nullptr, L, outputs * K, e0, s);
+    strix::moe_core::enqueue_combine<strix::moe::CombineForm::bf16_steps, K, L>(wd, e0, nullptr, y0, rows, s);
+    strix::moe_core::enqueue_combine_rounded_eo<strix::moe::CombineForm::bf16_steps, K, L>(wd, e1, nullptr, y1, rows, s);
     CHECK(hipStreamSynchronize(s));
     CHECK(hipGetLastError());
-    const std::size_t bad = mismatches(to_host(y0, L), to_host(y1, L));
-    std::printf("identity combine 16x1536 rounded eo: %zu/%u mismatches -> %s\n", bad, L, bad == 0U ? "PASS" : "FAIL");
+    const std::size_t bad = mismatches(to_host(y0, outputs), to_host(y1, outputs));
+    std::printf("identity combine R%u 16x1536 rounded eo: %zu/%zu mismatches -> %s\n", rows, bad, outputs, bad == 0U ? "PASS" : "FAIL");
     expect(bad == 0U, "combine rounded eo");
     if (reps) {
         CHECK(hipMemcpy(e0, eo.data(), eo.size() * 4U, hipMemcpyHostToDevice));
         for (unsigned pair = 0; pair < 3U; ++pair) {
             const double ti = time_us(
                 [&](unsigned) {
-                    glu::launch_epilogue<glu::Round::bf16>(e1, nullptr, L, std::size_t{K} * L, e0, s);
-                    strix::moe_core::enqueue_combine<strix::moe::CombineForm::bf16_steps, K, L>(wd, e0, nullptr, y0, 1U, s);
+                    glu::launch_epilogue<glu::Round::bf16>(e1, nullptr, L, outputs * K, e0, s);
+                    strix::moe_core::enqueue_combine<strix::moe::CombineForm::bf16_steps, K, L>(wd, e0, nullptr, y0, rows, s);
                 },
                 reps, s);
             const double tf = time_us(
-                [&](unsigned) { strix::moe_core::enqueue_combine_rounded_eo<strix::moe::CombineForm::bf16_steps, K, L>(wd, e1, nullptr, y1, 1U, s); },
+                [&](unsigned) { strix::moe_core::enqueue_combine_rounded_eo<strix::moe::CombineForm::bf16_steps, K, L>(wd, e1, nullptr, y1, rows, s); },
                 reps, s);
-            std::printf("timing combine pair %u: incumbent %.2f us (2 launches) fused %.2f us (1 launch) delta %+.2f us\n", pair, ti, tf, tf - ti);
+            std::printf("timing combine R%u pair %u: incumbent %.2f us (2 launches) fused %.2f us (1 launch) delta %+.2f us\n", rows, pair, ti, tf, tf - ti);
         }
     }
     for (float* p : {e0, e1, wd, y0, y1}) CHECK(hipFree(p));
@@ -267,7 +268,7 @@ int main(int argc, char** argv) {
     run_group({96U, 4U, 5U, "edge plain 4 + pair 5"}, 1U, 0U, s);
     run_group({3072U, 1536U, 1536U, "hy4-moe latent+shared gate/up"}, bench ? 5U : 1U, bench ? 400U : 0U, s);
     run_group({3072U, 0U, 13824U, "hy4-dense gate/up"}, 1U, bench ? 60U : 0U, s);
-    run_combine(bench ? 2000U : 0U, s);
+    for (const unsigned rows : {1U, 2U, 4U, 8U}) run_combine(bench ? 2000U : 0U, s, rows);
     run_combine_f32_steps();
     bool threw = false;
     try {

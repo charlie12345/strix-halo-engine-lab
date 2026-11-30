@@ -119,6 +119,7 @@ public:
         std::uint32_t explore_every = 16;
     };
     void bind_row_prior(std::function<double(std::uint32_t rows)> verify_ms, RowPriorConfig config);
+    void bind_row_prior_curve(std::span<const double> verify_ms, RowPriorConfig config);
     [[nodiscard]] double row_prior(float confidence) const;  // calibrated acceptance; < 0: no evidence (or unbound)
     [[nodiscard]] std::uint64_t trimmed() const { return trimmed_; }
 
@@ -141,9 +142,10 @@ private:
     std::vector<float> confidence_;
 };
 
-// BlockConfig for a parallel drafter: chain depth = max_drafts, flat cost (flush = pass_ms, step = 0), hybrid only
-// when the policy accepts a prefix in the block.
-[[nodiscard]] BlockConfig parallel_block_config(const BlockPolicy& p, double pass_ms, BlockConfig base = {});
+// Price one block pass and optional sequential correction slots. Limit the
+// proposal depth by the drafter's block and the target's verify capacity.
+[[nodiscard]] BlockConfig parallel_block_config(const BlockPolicy& p, double pass_ms, BlockConfig base = {},
+                                               double correction_ms = 0.0);
 
 // Verify pricing for routed-MoE targets (bytes per verify pass, any backend; ms = bytes / effective bandwidth + the
 // backend's fixed per-pass time). Prior only: a measured window histogram (moe_plan.hpp mean_distinct_experts)

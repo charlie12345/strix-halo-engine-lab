@@ -146,6 +146,14 @@ void ParallelBlockDrafter::bind_row_prior(std::function<double(std::uint32_t row
     bins_.assign(config.bins, {0.0, 0.0});
 }
 
+void ParallelBlockDrafter::bind_row_prior_curve(std::span<const double> verify_ms, RowPriorConfig config) {
+    if (verify_ms.empty() || std::ranges::any_of(verify_ms, [](double ms) { return !(ms > 0.0) || !std::isfinite(ms); }))
+        throw std::invalid_argument("block_parallel: row prior requires positive finite verify prices");
+    bind_row_prior([curve = std::vector<double>(verify_ms.begin(), verify_ms.end())](std::uint32_t rows) {
+        return curve.at(rows - 1U);
+    }, config);
+}
+
 std::size_t ParallelBlockDrafter::bin_of(float confidence) const {
     if (!(confidence > 0.0f)) return 0;
     const auto b = static_cast<std::size_t>(double(confidence) * double(bins_.size()));
@@ -211,12 +219,13 @@ void ParallelBlockDrafter::accept(std::span<const std::uint32_t> emitted) {
     forward_.accept(emitted);
 }
 
-BlockConfig parallel_block_config(const BlockPolicy& p, double pass_ms, BlockConfig base) {
+BlockConfig parallel_block_config(const BlockPolicy& p, double pass_ms, BlockConfig base, double correction_ms) {
     validate(p);
     base.chain = true;
-    base.chain_max_k = max_drafts(p, 0U);
+    const auto verify_cap = base.max_block > 1U ? base.max_block - 1U : 1U;
+    base.chain_max_k = std::min(max_drafts(p, 0U), verify_cap);
     base.chain_seed_flush_ms = pass_ms;
-    base.chain_seed_step_ms = 0.0;
+    base.chain_seed_step_ms = correction_ms;
     base.hybrid = base.hybrid && p.prefix_in_block;
     return base;
 }

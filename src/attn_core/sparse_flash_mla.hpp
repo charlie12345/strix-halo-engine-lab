@@ -70,4 +70,19 @@ template <class S> struct LatentPolicy {
     }
 };
 
+// A block drafter shares the committed key list selected at its anchor's predecessor.
+// Its own causal rows form a contiguous suffix after those positions.
+template <class S> struct SharedPrefixPolicy : LatentPolicy<S> {
+    using Base = LatentPolicy<S>;
+    using Args = typename Base::Args;
+    static_assert(!Base::kWindow);
+
+    __device__ static unsigned count(const Args& a, unsigned r) {
+        return contract::shared_prefix_count(*a.list_n, Base::token(r));
+    }
+    __device__ static unsigned key(const Args& a, unsigned, unsigned j) {
+        return contract::shared_prefix_key(a.lists, *a.list_n, a.t0, j);
+    }
+};
+
 }  // namespace strix::attn_core::sparse::mla

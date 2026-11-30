@@ -46,9 +46,9 @@ void allocate_dfly(const std::filesystem::path& shard, const std::string& format
     df.ff = geo.ff;
     df.fill = policy.fill_token;
     df.budget = policy.share_budget;
-    df.sparse = strix::envcfg::flag("STRIX_HY4_DFLY_SPARSE", false);
-    df.device_chain = strix::envcfg::flag("STRIX_HY4_DFLY_DEVICE_CHAIN", false);
-    df.confidence = strix::envcfg::flag("STRIX_HY4_DFLY_CONFIDENCE", false);
+    df.sparse = strix::envcfg::flag("STRIX_HY4_DFLY_SPARSE", draft_data::block_sparse);
+    df.device_chain = strix::envcfg::flag("STRIX_HY4_DFLY_DEVICE_CHAIN", draft_data::block_device_chain);
+    df.confidence = strix::envcfg::flag("STRIX_HY4_DFLY_CONFIDENCE", draft_data::block_confidence);
     if (df.sparse && kIndexListStride > df.budget)
         throw std::invalid_argument("hy4 dfly: target selection exceeds the draft share budget");
     df.share = {};

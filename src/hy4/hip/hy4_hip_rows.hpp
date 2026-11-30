@@ -613,6 +613,22 @@ inline void seed_drafter(spec::BlockDrafter& d, const SpecOptions& o, std::span<
     if (!survival.empty()) d.seed_chain_survival(survival, o.survival_weight);
 }
 
+// Arm order of the MTP + DFly2 selector: from drafter.policy.block_first_min_context prompt tokens the DFly2 arm starts
+// (arm 0: the incumbent and the fast-exit base) and MTP is its challenger; below it MTP starts. A probe from MTP into
+// DFly2 measures its two cold first passes (one token each, fast exit) and never switches, though DFly2 leads that
+// regime (one node 8K prose: 25.44 vs 23.4-24.1 tok/s). Scheduling only: ids are the verify's. STRIX_HY4_DFLY_FIRST=0 off.
+[[nodiscard]] inline bool dfly_first(std::uint64_t prompt_tokens, bool pair) {
+    static const bool on = strix::envcfg::flag("STRIX_HY4_DFLY_FIRST", true);
+    return on && !pair && draft_data::block_first_min_context > 0 &&
+           prompt_tokens >= static_cast<std::uint64_t>(draft_data::block_first_min_context);
+}
+// The two-arm list in that order; the challenger keeps its own gate (DFly2: probe_min_tokens; MTP: none).
+inline std::array<spec::ChainArm, 2> ordered_arms(spec::ChainArm mtp, spec::ChainArm block, std::uint64_t prompt_tokens, bool pair) {
+    if (!dfly_first(prompt_tokens, pair) || (block.available && !block.available(prompt_tokens, 1U))) return {std::move(mtp), std::move(block)};
+    block.probe_min_tokens = 0.0;
+    return {std::move(block), std::move(mtp)};
+}
+
 // pair: the TP2 route, where a block pass costs more bundled-head tokens (kDflyProbeMinTokensPair).
 inline spec::ChainArm block_arm(spec::ChainDrafter& chain, const spec::BlockPolicy& policy,
                                const SpecOptions& options, spec::ArmSelector::Available room, bool with_mtp, bool pair = false) {
@@ -678,10 +694,12 @@ inline SpecResult spec_run(std::uint64_t position, std::span<const std::uint32_t
     result.ids = spec::execute_block_token_continuation(
         request, prompt, selector, target, options.max_rows, {}, {}, &result).generated_tokens;
     result.wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-    result.selector = arms.size() == 2U && arms[0].name == "mtp";
+    // Receipt slots by name (mtp first) whatever the start order (ordered_arms).
+    result.selector = arms.size() == 2U && (arms[0].name == "mtp" || arms[1].name == "mtp");
+    const bool swapped = result.selector && arms[0].name != "mtp";
     for (std::size_t i = 0; i < arms.size(); ++i) {
         const auto& st = selector.stats(i);
-        result.arms.at(i) = {st.passes, st.tokens, st.probes, st.probe_passes, st.wins, st.ms};
+        result.arms.at(swapped ? 1U - i : i) = {st.passes, st.tokens, st.probes, st.probe_passes, st.wins, st.ms};
     }
     result.switches = selector.switches();
     result.fallbacks = selector.fallbacks();
@@ -778,14 +796,15 @@ SpecResult spec_decode(Fwd& f, std::span<const std::uint32_t> prompt, std::uint3
     const auto blocks0 = f.dfly_blocks();
     const double dms0 = f.dfly_ms();
     SpecResult res;
-    spec::ChainArm arms[]{ {&mc, "mtp"},
+    auto arms = ordered_arms({&mc, "mtp"},
         block_arm(dc, dc.policy(), dfo, [&f](std::uint64_t p, std::uint32_t width) { return f.dfly_room(p, width); }, true,
-                  pair != nullptr) };
+                  pair != nullptr),
+        f.position(), pair != nullptr);
     if (pair == nullptr) res = detail::spec_run(f.position(), prompt, anchor, n, mto, target, arms, cfg);
     else {
         spec::pair_round::PairVerifyLeader lead(target, *pair, [&f] { return std::uint64_t{f.position()}; });
         const NextnTp tp(f, mto.draft_tp);
-        if (mto.draft_tp) arms[0].chain = &lead.chain(mc);
+        if (mto.draft_tp) arms[arms[0].name == "mtp" ? 0U : 1U].chain = &lead.chain(mc);
         res = detail::spec_run(f.position(), prompt, anchor, n, mto, lead, arms, cfg);
         lead.finish();
     }

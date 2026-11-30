@@ -16,10 +16,14 @@ namespace drafter {
 inline constexpr std::string_view kind = "model";
 namespace policy {
 inline constexpr bool block = true;
+inline constexpr bool block_confidence = false;
+inline constexpr bool block_device_chain = true;
+inline constexpr std::int64_t block_first_min_context = 8192;
 inline constexpr double block_flush_ms = 0x1p+3 /* 8 */;
 inline constexpr double block_probe_min_tokens = 0x1.4p+1 /* 2.5 */;
 inline constexpr double block_probe_min_tokens_pair = 0x1p+2 /* 4 */;
 inline constexpr std::string_view block_sidecar = "official/model-00148-of-00148.safetensors";
+inline constexpr bool block_sparse = true;
 inline constexpr double block_step_ms = 0x1p-1 /* 0.5 */;
 inline constexpr bool block_wins_ties = true;
 inline constexpr bool lookup = true;

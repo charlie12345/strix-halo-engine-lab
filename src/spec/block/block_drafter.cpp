@@ -133,19 +133,12 @@ static bool stops_at(std::uint32_t token, std::optional<std::uint32_t> eos,
     return token == eos || std::ranges::find(stop_tokens, token) != stop_tokens.end();
 }
 
-Block BlockDrafter::next(const StepParams& params, const PrelaunchFn* launch) {
-    // Every chain call of this block: the pre-launch form when the caller asked for it and the chain supports it.
-    const auto chain_draft = [&](std::span<const std::uint32_t> prefix, std::uint32_t k, std::vector<std::uint32_t>& out) {
-        if (sampled_) chain_->set_first_position(params.context + 1);
-        if (launch == nullptr || !chain_->draft_prelaunch(prefix, k, out, *launch)) {
-            chain_->price_verify(arbiter_, params.context, chain_ms(k));
-            chain_->draft(prefix, k, out);
-        }
-    };
-    Block b;
+BlockDrafter::Plan BlockDrafter::plan(const StepParams& params) {
+    Plan plan;
+    auto& b = plan.block;
     if (params.remaining == 0 || params.max_rows == 0) {
         b.decision = Decision{Source::serial, 0, 0, false, 0.0, 0.0, false};
-        return b;
+        return plan;
     }
     const std::uint32_t max_rows = std::min(params.max_rows, config_.max_block);
     if (proposer_) proposer_->propose(proposal_, {}, config_.max_block - 1);
@@ -170,7 +163,7 @@ Block BlockDrafter::next(const StepParams& params, const PrelaunchFn* launch) {
     b.source = d.source;
     if (d.source == Source::serial || d.k == 0) {
         b.source = Source::serial;
-        return b;
+        return plan;
     }
     if (d.source == Source::lookup) {
         b.drafts.assign(proposal_.tokens.begin(), proposal_.tokens.begin() + std::ptrdiff_t(d.k));
@@ -202,31 +195,33 @@ Block BlockDrafter::next(const StepParams& params, const PrelaunchFn* launch) {
                     pick = m;
                 }
             }
-            if (pick > 0) {
-                const double t0 = now_ms();
-                std::vector<std::uint32_t> ext;
-                chain_draft(std::span<const std::uint32_t>(b.drafts.data(), n), pick, ext);
-                b.draft_ms = now_ms() - t0;
-                learn_chain_ms(n + pick, b.draft_ms);
-                b.ext = std::uint32_t(std::min<std::size_t>(ext.size(), pick));
-                b.drafts.insert(b.drafts.end(), ext.begin(), ext.begin() + std::ptrdiff_t(b.ext));
-                take_runner_ups(b, n, b.ext);
-            }
+            plan.chain_depth = pick;
         }
     } else {
-        const double t0 = now_ms();
-        chain_draft({}, d.k, b.drafts);
-        b.draft_ms = now_ms() - t0;
-        learn_chain_ms(d.k, b.draft_ms);
-        if (b.drafts.size() > d.k) b.drafts.resize(d.k);
-        b.ext = std::uint32_t(b.drafts.size());
+        plan.chain_depth = d.k;
+    }
+    return plan;
+}
+
+ChainDrafter& BlockDrafter::prepare_chain(const Plan& plan, const StepParams& params) {
+    chain_->price_verify(arbiter_, params.context, chain_ms(plan.chain_depth));
+    return *chain_;
+}
+
+Block BlockDrafter::complete(Plan&& plan, const StepParams& params, bool trim_stop) {
+    auto& b = plan.block;
+    if (plan.chain_depth != 0U) {
+        b.draft_ms = plan.chain_wall_ms;
+        learn_chain_ms(b.copy + plan.chain_depth, b.draft_ms);
+        b.ext = static_cast<std::uint32_t>(std::min<std::size_t>(plan.chain_depth, plan.chain_ids.size()));
+        b.drafts.insert(b.drafts.end(), plan.chain_ids.begin(), plan.chain_ids.begin() + b.ext);
         if (b.drafts.empty()) b.source = Source::serial;
-        else take_runner_ups(b, 0, b.ext);
+        else take_runner_ups(b, b.copy, b.ext);
     }
     // If this linear proposal reaches a stop token, the target either
     // diverges earlier or stops at that token. It needs the row that selects
     // the stop, but never the rows that consume it or follow it.
-    if (launch == nullptr && params.tree_rows == 0 && (params.eos || !params.stop_tokens.empty())) {
+    if (trim_stop && params.tree_rows == 0 && (params.eos || !params.stop_tokens.empty())) {
         const auto stop = std::ranges::find_if(b.drafts, [&](auto token) {
             return stops_at(token, params.eos, params.stop_tokens);
         });
@@ -238,7 +233,29 @@ Block BlockDrafter::next(const StepParams& params, const PrelaunchFn* launch) {
         }
     }
     if (b.source != Source::serial) place_siblings(b, params);
-    return b;
+    return std::move(b);
+}
+
+Block BlockDrafter::next(const StepParams& params, const PrelaunchFn* launch) {
+    auto proposed = plan(params);
+    if (proposed.chain_depth != 0U) {
+        const double t0 = now_ms();
+        if (sampled_) chain_->set_first_position(params.context + 1U);
+        const auto prefix = std::span<const std::uint32_t>(proposed.block.drafts);
+        if (launch == nullptr || !chain_->draft_prelaunch(prefix, proposed.chain_depth, proposed.chain_ids, *launch))
+            prepare_chain(proposed, params).draft(prefix, proposed.chain_depth, proposed.chain_ids);
+        proposed.chain_wall_ms = now_ms() - t0;
+    }
+    return complete(std::move(proposed), params, launch == nullptr);
+}
+
+double BlockDrafter::survival(const Block& block, std::uint32_t depth) const {
+    if (depth <= block.copy) return arbiter_.survival(Source::lookup, block.bucket, depth);
+    const auto m = depth - block.copy;
+    const double prior = arbiter_.survival(Source::model, 0, m);
+    if (block.copy == 0U) return prior;
+    const auto& e = ext_.at(m - 1U);
+    return (e[0] + 2.0 * prior) / (e[0] + e[1] + 2.0);
 }
 
 void BlockDrafter::take_runner_ups(Block& b, std::uint32_t first, std::uint32_t n) const {
@@ -577,6 +594,49 @@ void BlockSpeculator::set_wide_copy(std::uint32_t rows, std::span<const std::uin
     wide_copy_->reset(prompt);
 }
 
+std::size_t BlockSpeculator::select(const StepParams& params) {
+    if (!arms_) return 0U;
+    const std::size_t arm = arms_->begin_pass(params.context, params.max_rows);
+    drafter_ = &arms_->drafter(arm);
+    return arm;
+}
+
+BlockSpeculator::Offer BlockSpeculator::offer(const StepParams& params) {
+    if (row_rule_.sampled() || params.tree_rows != 0U || params.remaining == 0U || params.max_rows == 0U)
+        throw std::logic_error("block speculator: a shared offer requires a greedy linear window");
+    const auto arm = select(params);
+    return {drafter_->plan(params), params, arm};
+}
+
+ChainDrafter& BlockSpeculator::prepare_chain(const Offer& offer) {
+    return drafter_->prepare_chain(offer.plan, offer.params);
+}
+
+Block BlockSpeculator::complete(Offer& offer) {
+    return drafter_->complete(std::move(offer.plan), offer.params);
+}
+
+double BlockSpeculator::survival(const Block& block, std::uint32_t depth) const {
+    return drafter_->survival(block, depth);
+}
+
+StepRecord BlockSpeculator::settle(const Offer& offer, Block&& block, std::span<const std::uint32_t> greedy,
+                                  std::uint32_t keep, double verify_ms) {
+    if (greedy.empty() || greedy.size() > block.rows() || keep == 0U || keep > greedy.size())
+        throw std::logic_error("block speculator: shared result outside the offered window");
+    if (greedy.size() < block.rows()) {
+        block.drafts.resize(greedy.size() - 1U);
+        block.copy = std::min(block.copy, static_cast<std::uint32_t>(block.drafts.size()));
+        block.ext = static_cast<std::uint32_t>(block.drafts.size()) - block.copy;
+        if (block.drafts.empty()) block.source = Source::serial;
+    }
+    const auto emitted = greedy.first(keep);
+    ++steps_;
+    drafter_->observe(block, keep - 1U, verify_ms, emitted, offer.params.context);
+    if (arms_) arms_->end_pass(offer.arm, emitted, block.draft_ms + verify_ms);
+    return record(block, offer.params.context, keep - 1U, verify_ms, greedy, emitted);
+}
+
 StepRecord BlockSpeculator::step(std::vector<std::uint32_t>& out, const StepParams& params) {
     StepRecord r;
     if (params.remaining == 0 || params.max_rows == 0) return r;
@@ -586,13 +646,8 @@ StepRecord BlockSpeculator::step(std::vector<std::uint32_t>& out, const StepPara
     StepParams p = params;
     p.tree_rows = serial_sampled ? 0 : target_.tree_rows();
     // Several arms: this pass's drafter and the start of its wall (draft + verify + commit + the idle arms' follow).
-    std::size_t arm = 0;
-    double pass_t0 = 0.0;
-    if (arms_) {
-        arm = arms_->begin_pass(p.context, p.max_rows);
-        drafter_ = &arms_->drafter(arm);
-        pass_t0 = arms_->now_ms();
-    }
+    const auto arm = select(p);
+    const double pass_t0 = arms_ ? arms_->now_ms() : 0.0;
     // Verify pre-launch: the target enqueues the verify of [anchor, host prefix, device drafts] inside the chain call,
     // before the drafted ids are read back (the host launch overlaps the GPU draft). launched_rows = its row count.
     // A tree target (p.tree_rows > 0) is not pre-launched: the drafter places sibling rows only after the chain ids are
@@ -684,10 +739,20 @@ StepRecord BlockSpeculator::step(std::vector<std::uint32_t>& out, const StepPara
         if (arms_) arms_->end_pass(arm, emitted, arms_->now_ms() - pass_t0, acc.path);
     }
     if (wide_copy_) wide_copy_->finish_cycle(emitted, wide ? block.copy : 0, wide ? accepted : 0);
+    r = record(block, params.context, accepted, verify_ms, greedy_, emitted, r.sibling_taken);
+    out.insert(out.end(), emitted.begin(), emitted.end());
+    return r;
+}
+
+StepRecord BlockSpeculator::record(const Block& block, std::uint64_t context, std::uint32_t accepted,
+                                  double verify_ms, std::span<const std::uint32_t> greedy,
+                                  std::span<const std::uint32_t> emitted, bool sibling_taken) {
+    StepRecord r;
+    r.sibling_taken = sibling_taken;
     r.siblings = block.siblings;
     if (sink_) {
         RoundRecord rec;
-        rec.context = params.context;
+        rec.context = context;
         rec.source = block.source;
         rec.anchor = anchor_;
         rec.k = std::uint32_t(block.drafts.size());
@@ -698,11 +763,10 @@ StepRecord BlockSpeculator::step(std::vector<std::uint32_t>& out, const StepPara
         rec.verify_ms = verify_ms;
         rec.draft_ms = block.draft_ms;
         rec.drafts = block.drafts;
-        rec.greedy = greedy_;
+        rec.greedy = greedy;
         rec.emitted = emitted;
         sink_->round(rec);
     }
-    out.insert(out.end(), emitted.begin(), emitted.end());
     anchor_ = emitted.back();
     r.source = block.source;
     r.rows = block.rows();

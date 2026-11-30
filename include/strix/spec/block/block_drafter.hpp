@@ -260,6 +260,18 @@ public:
     void seed_chain_survival(std::span<const double> conditional, double weight = 8.0) {
         arbiter_.seed_model_survival(conditional, weight);
     }
+    // The arbiter chooses a lookup prefix and, optionally, a model extension.
+    // A cohort can collect the model requests before running any of them.
+    struct Plan {
+        Block block;
+        std::uint32_t chain_depth = 0;
+        std::vector<std::uint32_t> chain_ids;
+        double chain_wall_ms = 0.0;
+    };
+    [[nodiscard]] Plan plan(const StepParams& params);
+    [[nodiscard]] ChainDrafter& prepare_chain(const Plan& plan, const StepParams& params);
+    [[nodiscard]] Block complete(Plan&& plan, const StepParams& params, bool trim_stop = true);
+    [[nodiscard]] double survival(const Block& block, std::uint32_t depth) const;
     // launch (optional): handed to ChainDrafter::draft_prelaunch for every chain call of this block.
     [[nodiscard]] Block next(const StepParams& params, const PrelaunchFn* launch = nullptr);
     // After the pass. verify_ms = wall of verify + commit (without drafting). emitted = accepted drafts + next token.
@@ -501,11 +513,29 @@ public:
     void report_all_on(std::ostream& out) const;
     // One step; appends the emitted ids to `out`. Returns the record (emitted == 0: nothing to do).
     StepRecord step(std::vector<std::uint32_t>& out, const StepParams& params);
+    // Greedy linear proposal for a shared verify. Settle after the caller
+    // commits the prefix, with greedy containing exactly the planned rows.
+    struct Offer {
+        BlockDrafter::Plan plan;
+        StepParams params;
+        std::size_t arm = 0;
+    };
+    [[nodiscard]] Offer offer(const StepParams& params);
+    [[nodiscard]] ChainDrafter& prepare_chain(const Offer& offer);
+    [[nodiscard]] Block complete(Offer& offer);
+    [[nodiscard]] double survival(const Block& block, std::uint32_t depth) const;
+    StepRecord settle(const Offer& offer, Block&& block, std::span<const std::uint32_t> greedy,
+                      std::uint32_t keep, double verify_ms);
     [[nodiscard]] std::uint32_t anchor() const { return anchor_; }
     // Optional round trace (nullptr = off, the default: one null check per step). Not owned.
     void set_round_sink(RoundSink* sink) { sink_ = sink; }
 
 private:
+    std::size_t select(const StepParams& params);
+    StepRecord record(const Block& block, std::uint64_t context, std::uint32_t accepted,
+                      double verify_ms, std::span<const std::uint32_t> greedy,
+                      std::span<const std::uint32_t> emitted, bool sibling_taken = false);
+
     BlockDrafter* drafter_;          // the drafter of the current pass (the selector's pick when arms_ is set)
     ArmSelector* arms_ = nullptr;
     VerifyTarget& target_;

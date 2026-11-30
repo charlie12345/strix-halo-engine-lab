@@ -97,6 +97,11 @@ public:
     void start(std::uint32_t anchor, std::span<const std::uint32_t> stream);
     // One speculator step (spec::BlockSpeculator::step): appends the emitted ids to `out`. Requires active().
     spec::StepRecord step(std::vector<std::uint32_t>& out, const spec::StepParams& params);
+    [[nodiscard]] spec::BlockSpeculator::Offer offer(const spec::StepParams& params);
+    [[nodiscard]] CohortChainDraft chain_job(spec::BlockSpeculator::Offer& offer);
+    [[nodiscard]] spec::Block complete(spec::BlockSpeculator::Offer& offer, std::vector<double>& survival);
+    spec::StepRecord settle(const spec::BlockSpeculator::Offer& offer, spec::Block&& block,
+                            std::span<const std::uint32_t> greedy, std::uint32_t keep, double verify_ms);
     // The lane takes the round from the next step boundary (the window of the last step is already committed).
     void suspend() noexcept { active_ = false; }
 

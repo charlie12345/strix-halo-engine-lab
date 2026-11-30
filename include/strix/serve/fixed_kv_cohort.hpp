@@ -127,11 +127,11 @@ inline bool request_weight_routing_enabled() { return envcfg::flag("STRIX_SERVE_
     return round_rows <= rows || envcfg::flag("STRIX_SERVE_SPLIT_SPEC", enabled_by_default);
 }
 
-// Drafted rounds over the mixed pass (a decoder with stage_slot_rows: the draft rows of every lane verified in packed
-// passes) for engines that otherwise keep plain rounds. Run-time
-// switch (scheduling only). Default OFF: measured on Inkling CUDA (11-29), the copy drafts of a mixed round never
-// bought rows at C8 and the per-lane context drafters cost C32 -9 % / C64 -18 %; STRIX_SERVE_MIXED_ROUNDS=1 opts in.
-[[nodiscard]] inline bool mixed_rounds_enabled() { return envcfg::flag("STRIX_SERVE_MIXED_ROUNDS", false); }
+// Drafted rounds over a shared verify pass. The model policy supplies the
+// startup default and bounds the live lanes that may use the mixed verifier.
+[[nodiscard]] inline bool mixed_rounds_enabled(bool enabled_by_default = false) {
+    return envcfg::flag("STRIX_SERVE_MIXED_ROUNDS", enabled_by_default);
+}
 // The mixed cohort program (one replayed step program per width for the packed mixed pass) and the mixed-row pricing of
 // the shared row planner are opt-in as well: STRIX_INKLING_MIXED_PROGRAM=1 / STRIX_SERVE_MIXED_ROW_COST=1. Off, the
 // eager packed pass and the plain-round pricing run unchanged.

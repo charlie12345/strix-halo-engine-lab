@@ -317,4 +317,31 @@ spec::StepRecord LaneSpeculator::step(std::vector<std::uint32_t>& out, const spe
     return record;
 }
 
+spec::BlockSpeculator::Offer LaneSpeculator::offer(const spec::StepParams& params) {
+    if (!active_ || target_.open()) throw std::logic_error("lane speculator: offer outside a step boundary");
+    return speculator_->offer(params);
+}
+
+CohortChainDraft LaneSpeculator::chain_job(spec::BlockSpeculator::Offer& offer) {
+    auto& plan = offer.plan;
+    auto& wrapper = static_cast<Chain&>(speculator_->prepare_chain(offer));
+    return {lane_, *wrapper.engine(), plan.block.drafts, plan.chain_depth, plan.chain_ids,
+            plan.chain_wall_ms, drafter()};
+}
+
+spec::Block LaneSpeculator::complete(spec::BlockSpeculator::Offer& offer, std::vector<double>& survival) {
+    auto block = speculator_->complete(offer);
+    survival.resize(block.drafts.size());
+    for (std::uint32_t k = 0; k < survival.size(); ++k)
+        survival[k] = speculator_->survival(block, k + 1U);
+    return block;
+}
+
+spec::StepRecord LaneSpeculator::settle(const spec::BlockSpeculator::Offer& offer, spec::Block&& block,
+                                       std::span<const std::uint32_t> greedy, std::uint32_t keep, double verify_ms) {
+    const auto record = speculator_->settle(offer, std::move(block), greedy, keep, verify_ms);
+    seen_ += record.emitted;
+    return record;
+}
+
 }  // namespace strix::serve

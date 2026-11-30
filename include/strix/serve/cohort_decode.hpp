@@ -148,6 +148,18 @@ struct CohortSample {
     return a;
 }
 
+// Model proposals selected by the lanes' arbiters. Each job has its own
+// speculative state and outputs. A backend may execute the jobs together.
+struct CohortChainDraft {
+    std::uint32_t lane;
+    spec::ChainDrafter& chain;
+    std::span<const std::uint32_t> prefix;
+    std::uint32_t depth;
+    std::vector<std::uint32_t>& ids;
+    double& wall_ms;
+    const spec::BlockDrafter& clock;
+};
+
 class CohortBackend {
 public:
     virtual ~CohortBackend() = default;
@@ -365,6 +377,8 @@ public:
                                                                       std::uint64_t /*position*/) {
         return {};
     }
+    // Execute all offered model jobs synchronously. The default runs each chain on its own.
+    virtual void draft_chains(std::span<const CohortChainDraft> jobs);
     // The engine's speculator data (arbiter windows, hybrid, chain seeds, clock) and cost seeds (verify walls, chain
     // survival). Never change emitted ids. Default: none.
     virtual void tune_lane_speculation(spec::BlockConfig& /*config*/) const {}
@@ -616,6 +630,9 @@ struct CohortConfig {
         // run the active arm and are not samples. Scheduling only: every emitted id is the target's greedy choice.
         bool select_by_live = false;
         spec::ArmSelectorConfig selector{};
+        // Put the lanes' greedy offers in one physical verify when the backend
+        // advertises mixed windows. The ordinary arm keeps one row per lane.
+        bool batch_verify = false;
     } lane_speculation;
     // Round drafting chosen per regime from measured cost (default on; enabled = false is the off switch). The verify
     // of a drafted round costs more than its plain step, and how much depends on the decoding lanes: a dense target

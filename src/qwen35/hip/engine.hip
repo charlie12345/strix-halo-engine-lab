@@ -7,6 +7,7 @@
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "strix/qwen35/hip_engine.hpp"
+#include "strix/qwen35/prefill_windows.hpp"
 #include "strix/pair/handshake_hip.hpp"
 
 #include <hip/hip_runtime.h>
@@ -632,6 +633,7 @@ struct HipEngine::Impl {
     float* mtp_hin = nullptr;
     unsigned own_begin = 0, own_end = 0;  // owned layer range (HipEngineOptions::layer_begin / layer_end)
     unsigned stage_begin = 0, stage_end = 0;  // prefill stage range inside the owned one (set_stage; default = owned)
+    std::uint64_t prefill_kv_windows = 0;
     unsigned win_vt_from = 0;             // vt_from of the current window (set by its first range)
     // Wide-window attention (rows > 16, FAST): shared flash over the BF16 cache (attn_core/dense_decode_flash.hpp).
     // vt_valid = positions whose V^T copy matches the cache (any other cache write lowers it).
@@ -1387,6 +1389,15 @@ struct HipEngine::Impl {
         if (decode_failed) throw std::logic_error("Qwen decode state requires reset");
         if (tp.on) return run_tp(tokens, n, want, defer);
         return run_range(0U, cfg.layers, tokens, n, want, defer);
+    }
+
+    HipRowsOut prefill(const std::uint32_t* tokens, unsigned n, LogitRows want,
+                       std::span<const std::uint32_t> taps) {
+        if (!opt.prefill_liveness || tp.on || lp.on || stage_begin != 0U || stage_end != cfg.layers)
+            return run(tokens, n, want, false);
+        const bool final_kv = gdn_index[cfg.layers - 1U] == ~0U;
+        const auto plan = plan_prefill_window(cfg.layers, final_kv, want, mtp.ok, taps);
+        return run_range(0U, cfg.layers, tokens, n, want, false, {}, 0U, nullptr, plan.ends_at_state());
     }
 
     // Layers [first, last) of one window (run == run_range(0, layers)). first > 0: the input rows are already in x
@@ -2231,7 +2242,7 @@ struct HipEngine::Impl {
 
     HipRowsOut run_range(unsigned first, unsigned last, const std::uint32_t* tokens, unsigned n, LogitRows want, bool defer,
                          std::span<const SlotGroup> packed = {}, unsigned eager = 0,
-                         const ResidentDecodeRow* resident = nullptr) {
+                         const ResidentDecodeRow* resident = nullptr, bool last_kv_only = false) {
         if (decode_failed) throw std::logic_error("Qwen decode state requires reset");
         if (tp.on) throw std::logic_error("tensor-parallel windows run the whole model (forward_rows / forward_commit)");
         if (lp.on) return run_looped(first, last, tokens, n, want, defer, !packed.empty());
@@ -2300,7 +2311,11 @@ struct HipEngine::Impl {
                 }
                 linear(y.out, core, proj, n, stream, wide, iu4);
             } else {
-                group_ready({{&y.q, q_in}, {&y.k, kk}, {&y.v, vv}}, xn, pre, n, stream, wide, iu4);
+                const bool cache_only = last_kv_only && l + 1U == last;
+                if (cache_only)
+                    group_ready({{&y.k, kk}, {&y.v, vv}}, xn, pre, n, stream, wide, iu4);
+                else
+                    group_ready({{&y.q, q_in}, {&y.k, kk}, {&y.v, vv}}, xn, pre, n, stream, wide, iu4);
                 attn_core::dense_decode::Params p{n, cfg.heads, cfg.kv_heads, 2U * D, cfg.rotary_dim, pos, cfg.rms_eps,
                                                   1.0F / std::sqrt(float(D)), cfg.rope_theta, true};
                 const auto* qg = reinterpret_cast<const float*>(y.qnorm.data);
@@ -2308,7 +2323,12 @@ struct HipEngine::Impl {
                 // Packed slots attend over their paged KV; the single-session cache, its shadow and the split walk are not touched.
                 const bool slots = !packed.empty();
                 const bool split = !slots && !flash && split_on();
-                if (slots)
+                if (cache_only && flash)
+                    attn_core::dense_decode_flash::launch_kv<256>(p, kk, vv, kg, y.k_cache, y.v_cache,
+                                                                  y.v_t, vt_stride, vt_from, fws, fws_floats, stream);
+                else if (cache_only)
+                    attn_core::dense_decode::launch_kv<256>(p, kk, vv, kg, y.k_cache, y.v_cache, stream);
+                else if (slots)
                     attention_slots(y, attn_layer++, packed);
                 else if (flash)
                     attn_core::dense_decode_flash::launch<256, 6>(p, q_in, kk, vv, qg, kg, qn, y.k_cache, y.v_cache,
@@ -2340,6 +2360,7 @@ struct HipEngine::Impl {
                         acs::mirror_i8g16_bf16(y.k_cache, y.v_cache, from, rows, KW, y.k8, y.v8, y.k8_scale, y.v8_scale,
                                                kv8_fail, stream);
                 }
+                if (cache_only) break;  // cache and any shadow are current through pos + n
                 if (split) {
                     namespace sd = attn_core::split_decode;
                     sd::Kv kv;
@@ -2404,6 +2425,7 @@ struct HipEngine::Impl {
         HK(hipGetLastError());
         if (defer) pending = n;
         else if (packed.empty() && last == stage_end) committed += n;
+        if (last_kv_only) ++prefill_kv_windows;
         return out;
     }
 
@@ -2820,6 +2842,11 @@ std::vector<std::uint32_t> HipEngine::decode_pipelined(std::uint32_t seed, std::
     return execute_resident_decode({seed, p_->committed, p_->cfg.vocab, p_->opt.max_positions,
                                     budget, 0U, false}, queue).generated_tokens;
 }
+HipRowsOut HipEngine::forward_prefill(const std::uint32_t* t, std::uint32_t rows, LogitRows want,
+                                       std::span<const std::uint32_t> taps) {
+    return p_->prefill(t, rows, want, taps);
+}
+std::uint64_t HipEngine::prefill_kv_only_windows() const { return p_->prefill_kv_windows; }
 HipRowsOut HipEngine::forward_range(std::uint32_t first, std::uint32_t last, const std::uint32_t* t, std::uint32_t rows, LogitRows want) {
     return p_->run_range(first, last, t, rows, want, false);
 }

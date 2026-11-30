@@ -7,6 +7,7 @@
 //   - engine options: untouched unless a width is given (engine defaults), 16 rows on the row path.
 #include "strix/qwen35/prefill_windows.hpp"
 
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <stdexcept>
@@ -35,6 +36,29 @@ std::size_t logit_windows(const q::PrefillPlan& p) {
     std::size_t n = 0;
     for (const auto& w : p.windows) n += w.tops() ? 1U : 0U;
     return n;
+}
+
+void test_window_liveness() {
+    constexpr unsigned layers = 64U;
+    constexpr std::array<std::uint32_t, 1> last_tap{layers - 1U};
+    constexpr std::array<std::uint32_t, 1> earlier_tap{layers - 2U};
+    const auto windows = q::plan_prefill({}, 65U, 32U, kMax);
+    for (const auto& w : windows.windows) {
+        const bool intermediate = w.at + w.rows < 65U;
+        const auto plan = q::plan_prefill_window(layers, true, w.want, false);
+        check(plan.full_layers == layers && plan.ends_at_state() == intermediate,
+              "only non-terminal prompt windows end at the last K/V write");
+        check(!q::plan_prefill_window(layers, true, w.want, true).narrows(),
+              "MTP reads every trunk hidden row, including non-terminal windows");
+        check(!q::plan_prefill_window(layers, true, w.want, false, last_tap).narrows(),
+              "an active last-layer tap restores the full forward");
+        check(q::plan_prefill_window(layers, true, w.want, false, earlier_tap).ends_at_state() == intermediate,
+              "an earlier tap stays live before the last K/V layer");
+    }
+    check(!q::plan_prefill_window(layers, true, q::LogitRows::all, false).narrows(),
+          "all-row diagnostics keep the full forward");
+    check(!q::plan_prefill_window(layers, false, q::LogitRows::none, false).narrows(),
+          "a recurrent final layer has no K/V-only form");
 }
 
 void test_default_and_width() {
@@ -153,6 +177,7 @@ void test_options() {
 }  // namespace
 
 int main() {
+    test_window_liveness();
     test_default_and_width();
     test_row_paths();
     test_dump_window_and_tail();

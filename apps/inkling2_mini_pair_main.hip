@@ -10,7 +10,7 @@
 // per-visit costs; transport and topology are the shared ones.
 // Modes: --placement pair (default with --rank), --placement single (one rank: the same decoder and windows, the
 // reference), --self-cut K1[,K2..] (one device: the uncut run, then for each K the prompt as [0,K) -> seam through host
-// with the rest of the activation arena poisoned -> [K,48), and every stage-0 visit state exported, cleared and
+// with the rest of the activation arena poisoned -> [K,48), and every stage-0 visit state exported, NaN-poisoned and
 // imported; ids and decode logits must be equal).
 // Home: specific = app glue (Inkling binding); the seam layout and visit range hooks live in src/inkling2; windows,
 // pipeline, hello, relay, planner, transport and topology are shared.
@@ -121,7 +121,7 @@ std::string checkpoint_identity(const std::string& dir) {
 struct Args {
     std::string checkpoint, ids, placement = "auto", transport = "usb4auto", peer, self_cut;
     unsigned gen = 32, width = kMiniCliPrefillRows, tail = 0, positions = 0, repeat = 1, port = 29670, cut = 0;
-    bool tail_set = false;
+    bool tail_set = false, pipe_profile = false;
     int legacy_rank = -1;
 };
 
@@ -148,8 +148,8 @@ void decode_alone(MiniResidentDecoder& d, unsigned first, unsigned gen, Run& r) 
 }
 
 // One-rank prefill through the visit-range hooks with cuts {0, k, 48} (k = 0: uncut). Between the stages the seam images
-// go through host memory while the whole activation arena is poisoned, and stage 0's visit states are exported, cleared
-// and imported, so a missing seam image or state region shows as a bit difference.
+// go through host memory while the whole activation arena is poisoned, and stage 0's visit states are exported
+// and imported over a NaN-poisoned visit (whole ring), so a missing seam image or state region shows as a bit difference.
 Run run_cut(MiniResidentDecoder& d, const std::vector<unsigned>& prompt, unsigned width, unsigned gen, unsigned k) {
     Run r;
     d.rewind();
@@ -181,9 +181,9 @@ Run run_cut(MiniResidentDecoder& d, const std::vector<unsigned>& prompt, unsigne
     d.synchronize();
     r.prefill_ms = ms_since(t0);
     for (unsigned v = 0; v < k; ++v) {   // relay round trip of stage 0's state (export, clear, import)
-        std::vector<std::byte> img(d.visit_state_bytes(v)), zero(img.size());
+        std::vector<std::byte> img(d.visit_state_bytes(v));
         d.export_visit_state(v, img);
-        d.import_visit_state(v, zero);
+        d.poison_visit_state(v);   // whole ring / cache and histories NaN: only the exported rows come back
         d.import_visit_state(v, img);
     }
     decode_alone(d, token, gen, r);
@@ -269,6 +269,7 @@ int main(int argc, char** argv) try {
         else if (s == "--port") a.port = parse_u32(next());
         else if (s == "--rank") a.legacy_rank = int(parse_u32(next()));
         else if (s == "--self-cut") a.self_cut = next();
+        else if (s == "--pipe-profile") a.pipe_profile = true;   // per-window seam transfer ms (stderr)
         else throw std::invalid_argument("unknown flag " + s);
     }
     if (a.checkpoint.empty() || a.ids.empty() || a.width == 0U)
@@ -373,13 +374,16 @@ int main(int argc, char** argv) try {
     relay.layer_bytes = [&](std::uint32_t v) { return d->visit_state_bytes(v); };
     relay.checksum = [](std::span<const std::byte> img) { return strix::dist::crc32c(img); };
     const std::size_t capacity = std::size_t(a.width + d->prefill_tail_rows()) * row_bytes;
+    strix::pair::PipeOptions pipe_options;
+    pipe_options.profile = a.pipe_profile;
+    pipe_options.profile_label = "inkling-pair-seam";
     Run decoded;
     for (unsigned pass = 0; pass < a.repeat; ++pass) {
         d->rewind();
         ClockSampler clk;
         const auto t0 = Clock::now();
         const auto r = layers::prefill_relay(place, rank, decoder_stage, std::span<const std::uint32_t>(prompt.data(), prompt.size()),
-            spec, d->prefill_tail_for(prompt.size()), assets, numerics, *link, ops, relay, strix::pair::PipeOptions{},
+            spec, d->prefill_tail_for(prompt.size()), assets, numerics, *link, ops, relay, pipe_options,
             [&] { return strix::pair::make_hip_pipe_staging(capacity, [stream] { return static_cast<hipStream_t>(stream); }); });
         const double wall = ms_since(t0);
         const long mhz = clk.stop();

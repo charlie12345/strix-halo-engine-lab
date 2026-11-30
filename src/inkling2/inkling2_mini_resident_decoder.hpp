@@ -302,6 +302,25 @@ public:
     void import_visit_state(unsigned visit, std::span<const std::byte> in) {
         move_visit_state(visit, const_cast<std::byte*>(in.data()), in.size(), false);
     }
+    // Self-cut identity: every KV slot of the visit (the whole ring / cache, not only the exported rows) and every
+    // history row become NaN bf16 / FP32 images, so a read of a slot the relay does not carry shows as a difference.
+    void poison_visit_state(unsigned visit) {
+        const auto& layout = layout_.visit(mini_schedule().at(visit));
+        auto& slot = *slots_.front();
+        const auto planes = slot.planes();
+        const auto history = slot.history();
+        const std::size_t kv = std::size_t(layout.kv_elements());
+        const std::vector<std::uint16_t> nan_kv(kv, std::uint16_t{0xffffU});
+        mini_gpu::copy(planes.keys.data() + layout.kv_offset, nan_kv.data(), kv * sizeof(std::uint16_t), mini_gpu::host_to_device, stream_.get());
+        mini_gpu::copy(planes.values.data() + layout.kv_offset, nan_kv.data(), kv * sizeof(std::uint16_t), mini_gpu::host_to_device, stream_.get());
+        for (std::size_t s = 0; s < layout.convolution_offsets.size(); ++s) {
+            const std::vector<float> nan_rows(std::size_t(layout.convolution_elements(s)), std::numeric_limits<float>::quiet_NaN());
+            mini_gpu::copy(history.data() + layout.convolution_offsets[s], nan_rows.data(), nan_rows.size() * sizeof(float),
+                           mini_gpu::host_to_device, stream_.get());
+            mini_gpu::synchronize(stream_.get());
+        }
+        mini_gpu::synchronize(stream_.get());
+    }
 
     // Prefill whose `splice` rows (e.g. the projected rows of an image) replace the looked-up rows. They pass
     // embed_norm like the token rows: the checkpoint keeps the table and proj_out rows unit-norm and puts the

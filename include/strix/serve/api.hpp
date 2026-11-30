@@ -129,6 +129,8 @@ struct ApiConfig {
     // says so in the response, "reject" answers 400.
     std::string sampling_policy = "greedy";
     std::optional<double> default_temperature, default_top_p, default_min_p;
+    // Serial-generation families infer sampling from non-neutral filters when temperature is omitted.
+    bool infer_filter_temperature = false;
     std::optional<std::uint32_t> default_top_k;
     bool capabilities = true;
     bool responses = true;

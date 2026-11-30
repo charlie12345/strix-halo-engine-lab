@@ -4,6 +4,7 @@
 // difference that no longer exists. `--print` prints both resolved configurations side by side (the report tools use it).
 #include "strix/serve_cli_parity.hpp"
 #include "strix/env_arms.hpp"
+#include "strix/qwen35/hip_spec_defaults.hpp"
 
 #include <array>
 #include <span>
@@ -19,6 +20,13 @@
 #include <string_view>
 #include <vector>
 
+#if defined(STRIX_PARITY_ERNIE)
+#include "ernie/serve/session_service.hpp"
+#endif
+#if defined(STRIX_PARITY_HY4)
+#include "hy4/serve/session_service.hpp"
+#include "strix/hy4/profile_options.hpp"
+#endif
 #if defined(STRIX_PARITY_GLM)
 #include "glm/load/glm_rank_defaults.hpp"
 #endif
@@ -38,6 +46,7 @@
 #endif
 #if defined(STRIX_PARITY_GEMMA4)
 #include "gemma4/engine/runtime.hpp"
+#include "gemma4/exl3/format.hpp"
 #include <chrono>
 #include <fstream>
 #endif
@@ -128,6 +137,98 @@ void helper_tests() {
     check(g.size() == 3U && g.at("arg:--rank") == "0" && g.at("arg:--tp").empty() && g.at("arg:--rows") == "8 16", "from_args");
     check(sp::text("f", sp::compare(a, b, {})).find("f UNEXPLAINED y cli=2 server=3") != std::string::npos, "report text");
 }
+
+void qwen27() {
+    namespace q = strix::qwen35;
+    const auto plan = [](std::string_view request, const char* env, bool has_layer) {
+        q::HipDenseSpecArgs args;
+        if (request == "--no-mtp")
+            check(q::parse_hip_dense_spec_arg("--no-mtp", [] { return "unused"; }, args), "Qwen 27B opt-out is parsed");
+        else if (!request.empty())
+            check(q::parse_hip_dense_spec_arg("--mtp", [request] { return std::string(request); }, args),
+                  "Qwen 27B MTP source is parsed");
+        return q::resolve_hip_dense_spec("target.gguf", args, false, [has_layer](const auto&) { return has_layer; }, env);
+    };
+    for (const bool complete : {false, true}) {
+        const auto automatic = plan("", nullptr, complete);
+        check(!automatic.speculation_off && automatic.mtp_source == (complete ? "target.gguf" : ""),
+              "Qwen 27B: embedded MTP when present, lookup-only otherwise");
+        const auto sidecar = plan("draft.gguf", nullptr, complete);
+        check(!sidecar.speculation_off && sidecar.mtp_source == "draft.gguf",
+              "Qwen 27B: named MTP source wins over auto");
+        const auto cli = plan("--no-mtp", nullptr, complete);
+        const auto server = plan("", "0", complete);
+        const auto values = [](const q::HipDenseSpecPlan& resolved) -> sp::Config {
+            return {{"mtp_source", resolved.mtp_source}, {"lookup", resolved.speculation_off ? "0" : "1"}};
+        };
+        gate("qwen27/hip/opt-out", values(cli), values(server), {});
+        check(cli.speculation_off && server.mtp_source.empty() &&
+              plan("draft.gguf", "0", complete).speculation_off && plan("none", nullptr, complete).speculation_off,
+              "Qwen 27B: an explicit or environment opt-out disables lookup and MTP");
+    }
+}
+
+#if defined(STRIX_PARITY_ERNIE)
+void ernie() {
+    namespace e = strix::ernie::serve_engine;
+    namespace ep = strix::ernie::pair;
+    for (const auto* tier : {"exact", "fast", "turbo"}) {
+        std::vector<std::string> args{"--model", "LOCAL", "--rank", "0", "--ctx", "8192",
+                                      "--window-costs", "2048:1,4096:1", "--draft", "auto", "--profile", tier};
+        if (std::string_view(tier) == "turbo") args.insert(args.end(), {"--expert-pack", "expert.pack"});
+        ep::Settings cli;
+        for (std::size_t i = 0; i < args.size(); ++i)
+            check(ep::take_pair_option(args, i, cli), "ERNIE rank accepts a shared launch option");
+        ep::resolve_settings(cli);
+        const auto srv = e::parse_options(args);
+        ep::resolve_settings(srv.pair);
+        for (const auto prompt : {2048U, 4096U, 8190U}) {
+            const auto values = [prompt](const ep::Settings& p) -> sp::Config {
+                return {{"profile", std::string(strix::profile::name(p.tier))}, {"context", std::to_string(p.context)},
+                        {"prefill_window", std::to_string(ep::prompt_window(p, prompt))},
+                        {"draft", p.draft}, {"expert_pack", p.expert_pack}};
+            };
+            gate(std::string("ernie/hip/pair/") + tier, values(cli), values(srv.pair), {});
+        }
+    }
+}
+#endif
+
+#if defined(STRIX_PARITY_HY4)
+void hy4() {
+    namespace h = strix::hy4;
+    namespace hp = h::profile;
+    for (const auto* tier : {"exact", "fast", "turbo"}) {
+        const std::vector<std::string> args{"--profile", tier, "--prompt-rows", "2048", "--head-q8=0"};
+        auto rank_args = args;
+        ::strix::profile::Inputs cli;
+        const auto rank_overrides = h::take_profile_options(rank_args, cli);
+        auto http = h::serve::parse_options(args);
+        check(rank_args.empty(), "Hy4's profile parser consumes the native flags");
+        for (const bool with_pack : {false, true}) {
+            const auto environment = [with_pack](const char* key) -> const char* {
+                return with_pack && std::string_view(key) == "STRIX_HY4_DECODE_IU4" ? "attn_gate" : nullptr;
+            };
+            cli.env = http.profile.env = environment;
+            const hp::Regime regime{hp::Device::gfx1151, hp::Topology::one_node, 2048U};
+            const auto rank = hp::resolve(regime, cli);
+            const auto server = hp::resolve(regime, http.profile);
+            const auto values = [](const hp::Resolved& r, const h::ProfileOverrides& overrides) -> sp::Config {
+                const auto load = h::forward_profile(r.resolution);
+                return {{"rows", std::to_string(overrides.prompt_rows.value_or(load.prompt_rows.value_or(0U)))},
+                        {"head_q8", overrides.head_q8.value_or(load.head_q8.value_or(false)) ? "1" : "0"},
+                        {"decode_iu4", load.decode_iu4}};
+            };
+            const auto native = values(*rank, rank_overrides);
+            const auto served = values(*server, {http.prompt_rows, http.head_q8});
+            gate(std::string("hy4/hip/one/") + tier, native, served, {});
+            check(served.at("rows") == "2048" && served.at("head_q8") == "0" &&
+                  served.at("decode_iu4") == (with_pack ? "attn_gate" : ""),
+                  "Hy4 keeps typed CLI settings and the same explicit IU4 override");
+        }
+    }
+}
+#endif
 
 #if defined(STRIX_PARITY_GLM)
 // GLM: strix-glm5-rank and strix-glm5-serve call rd::scan / rd::resolve; the server forwards its rank options through
@@ -1024,26 +1125,38 @@ void gemma() {
     const auto cli = isolated([&] { return config(e::parse_options(static_cast<int>(argv.size()), argv.data())); });
     const auto served = isolated([&] { return e::prepare_serve(static_cast<int>(argv.size()), argv.data()); });
     check(!served.exit_code, "gemma: prepare_serve accepts the CLI's request words");
-    static constexpr sp::Allowed allowed[] = {
-        // EXCEPTION for the user: the server sizes session-fixed choices (the EXL3 core identity) for the requests that
-        // can decode together (STRIX_G4_SERVE_SLOTS, default 8); the CLI runs one stream unless --streams N.
-        {"streams", "the server decodes up to STRIX_G4_SERVE_SLOTS requests together"},
-    };
-    if (!g_strict_gemma) gate("gemma", cli, config(served.options), allowed);
+    gate("gemma", cli, config(served.options), {});
+    check(served.deployment_slots == 0U, "gemma: automatic HTTP capacity stays with the scheduler");
 
-    // Explicitly match concurrency so the test compares only model/tier settings.
+    // M5 changes FP32 reduction order at eight streams. Exercise omitted and explicit widths.
+    for (const unsigned width : {0U, 1U, 8U}) {
+        auto pack_words = words;
+        pack_words.insert(pack_words.end(), {"--exl3-arm", "/m/M5", "--profile", "quality"});
+        if (width) pack_words.insert(pack_words.end(), {"--streams", std::to_string(width)});
+        std::vector<char*> pack_argv;
+        for (auto& word : pack_words) pack_argv.push_back(word.data());
+        const auto native = isolated([&] { return e::parse_options(static_cast<int>(pack_argv.size()), pack_argv.data()); });
+        const auto server = isolated([&] { return e::prepare_serve(static_cast<int>(pack_argv.size()), pack_argv.data()); });
+        const auto cli_core = strix::gemma4::exl3::auto_version("M5", native.streams);
+        const auto http_core = strix::gemma4::exl3::auto_version("M5", server.options.streams);
+        gate("gemma/M5", config(native), config(server.options), {});
+        check(cli_core == (width == 8U ? 3U : 1U) && http_core == cli_core && server.deployment_slots == width,
+              "gemma: M5 arithmetic follows CLI stream selection independently of automatic HTTP capacity");
+    }
+
     for (const std::string model_name : {"gemma-4-e4b-it", "nemotron-3.5-bolt-e4b"})
     for (const std::string tier : {"exact", "fast", "turbo"}) {
         std::vector<std::string> tier_words = words;
         tier_words[2] = "/m/" + model_name + ".gguf";
-        tier_words.insert(tier_words.end(), {"--profile", tier, "--streams", "1", "--draft", "off"});
+        tier_words.insert(tier_words.end(), {"--profile", tier, "--context", "8192", "--draft", "off"});
         std::vector<char*> tier_argv;
         for (auto& word : tier_words) tier_argv.push_back(word.data());
         const auto native = isolated([&] { return e::parse_options(static_cast<int>(tier_argv.size()), tier_argv.data()); });
         const auto server = isolated([&] { return e::prepare_serve(static_cast<int>(tier_argv.size()), tier_argv.data()); });
         check(!server.exit_code, "gemma: serve accepts " + tier);
-        check(server.deployment_slots == native.streams,
-              model_name + " " + tier + ": the HTTP scheduler receives the explicitly matched stream count");
+        check(server.deployment_slots == 0U && native.deployment_context == 8192U &&
+              server.options.deployment_context == native.deployment_context,
+              model_name + " " + tier + ": the HTTP scheduler owns capacity and both runtimes see the same context");
         check(native.profile.name == strix::profile::parse(tier), "gemma: native tier survives parsing");
         const auto* identity = native.profile.find("decode_identity");
         check(identity && identity->value == (tier == "exact" ? "g4-v1" : "g4-a8-v1"),
@@ -1102,6 +1215,19 @@ int main(int argc, char** argv) {
 #endif
             return g_failures ? 1 : 0;
         }
+        std::cout << "included: qwen27 (HIP drafter source and opt-out)\n";
+        qwen27();
+        expected.erase("qwen27");
+#if defined(STRIX_PARITY_ERNIE)
+        std::cout << "included: ernie (HIP pair)\n";
+        ernie();
+        expected.erase("ernie");
+#endif
+#if defined(STRIX_PARITY_HY4)
+        std::cout << "included: hy4 (HIP one-node)\n";
+        hy4();
+        expected.erase("hy4");
+#endif
 #if defined(STRIX_PARITY_GLM)
         std::cout << "included: glm (exact/fast/turbo/quality; complete/missing MTP assets, default/opt-out)\n";
         glm();

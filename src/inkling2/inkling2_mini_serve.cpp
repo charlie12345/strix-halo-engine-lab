@@ -301,6 +301,7 @@ private:
     serve::ApiConfig api_config(const std::string& model, const MiniServeOptions& opt, MiniChat chat) {
         serve::ApiConfig config;
         cohort_.configure_api(config);
+        config.infer_filter_temperature = true;
         config.capabilities_extra = [cohort = std::move(config.capabilities_extra), tier = opt.tier,
                                      requested = opt.served_route_requested, admitted = device_.served_route,
                                      weights = device_.weights,

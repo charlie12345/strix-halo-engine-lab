@@ -1,6 +1,6 @@
 #pragma once
 // Qwen dense (qwen35) HIP speculative decode: ONE resolver for every entry point that drives the HipEngine
-// (strix-hip-qwen35-decode, strix-hip-qwen35-spec; no server binds the qwen35 HipEngine).
+// (strix-hip-qwen35-decode, strix-hip-qwen35-spec, strix-hip-qwen35-serve).
 //   MTP source  "auto" (default) = the model's own next-token-prediction layer when the GGUF carries it (the IU4 pack keeps
 //               blk.<layers>.* as Q8_0: 0.45 GB per draft position instead of 0.86 GB for the bf16 side file), else none;
 //               a path = that side GGUF; "off" / "none" = plain greedy decode.

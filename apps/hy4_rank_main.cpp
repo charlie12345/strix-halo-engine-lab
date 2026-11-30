@@ -873,15 +873,10 @@ int run(int argc, char** argv) {
         std::cout << config.dump() << '\n';
         return 0;
     }
-    if (const auto* e = resolved->find("prompt_rows"); e != nullptr && !rows_explicit && strix::profile::applied(e->status))
-        o.prompt_rows = static_cast<std::uint32_t>(std::stoul(e->value));
-    if (const auto* e = resolved->find("head_q8"); e != nullptr && !head_explicit && strix::profile::applied(e->status)) o.head_q8 = e->value == "1";
-    // TURBO decode_iu4: the resolved classes; the forward reads the calibrated pack beside each part (refuses when absent).
-    if (const auto* e = resolved->find("decode_iu4");
-        e != nullptr && e->value != "off" &&
-        (strix::profile::applied(e->status) || e->status == strix::profile::Status::explicit_env ||
-         e->status == strix::profile::Status::explicit_cli))
-        o.decode_iu4 = e->value;
+    const auto load_profile = strix::hy4::forward_profile(profile);
+    if (!rows_explicit) o.prompt_rows = load_profile.prompt_rows.value_or(o.prompt_rows);
+    if (!head_explicit) o.head_q8 = load_profile.head_q8.value_or(o.head_q8);
+    o.decode_iu4 = load_profile.decode_iu4;
     strix::profile::apply(profile);  // environment levers the profile sets (pf_mha), before any forward reads them
     std::cout << profile.describe() << "regime " << hp::device_name(regime.device) << " / " << hp::topology_name(regime.topology)
               << " / prompt " << regime.prompt_tokens << "\n" << std::flush;

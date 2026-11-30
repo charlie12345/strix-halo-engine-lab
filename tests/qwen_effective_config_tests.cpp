@@ -1201,7 +1201,8 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
         }
     }
     for (const char* name : {"STRIX_SERVE_PREFILL","STRIX_KNOWN_PREFIX_WINDOW","STRIX_KNOWN_PREFIX_FULL_ROWS",
-            "STRIX_KNOWN_PREFIX_EXPERT_UNION","STRIX_KNOWN_WINDOW_ROUTER_ROWS","STRIX_KNOWN_PREFIX_PREFILL_ROWS"}) {
+            "STRIX_KNOWN_PREFIX_EXPERT_UNION","STRIX_KNOWN_WINDOW_ROUTER_ROWS","STRIX_KNOWN_PREFIX_PREFILL_ROWS",
+            "STRIX_QPF2K_DEFAULTS","STRIX_PREFILL_F16"}) {
         auto off=request; off.environment[name]="0";
         expect(!resolve(off,memory).options.known_prefix_prefill_rows,
             "serve_prefill_production_guards: every off switch wins");
@@ -4602,22 +4603,29 @@ int main(int argc, char** arguments) {
                     startup_only.serve_prefill_notice.find("prefill organization startup items only")!=std::string::npos,
                     "server organisation off switch keeps the startup items only");
                 expect(organised(legacy,false),"earlier server rule takes no organisation item");
-                off=http; off.environment["STRIX_QSA_NORM_GROUP"]="0"; off.environment["STRIX_PREFILL_PIPE"]="2";
+                off=http; off.environment["STRIX_QSA_NORM_GROUP"]="0";
+                off.environment["STRIX_PREFILL_PIPE"]="2";
                 const auto item_off=resolve(off,memory);
-                expect(item_off.environment.at("STRIX_QSA_NORM_GROUP")=="0" && item_off.environment.at("STRIX_PREFILL_PIPE")=="2" &&
-                    item_off.sources.at("STRIX_QSA_NORM_GROUP")==OptionSource::explicit_value &&
-                    item_off.sources.at("STRIX_PREFILL_PIPE")==OptionSource::explicit_value &&
-                    item_off.environment.at("STRIX_QSA_ATTEND_BATCH")=="1" &&
-                    item_off.serve_prefill_notice.find("(11 items automatic, row pipeline 2)")!=std::string::npos,
-                    "explicit item values survive the shared organisation");
+                expect(!item_off.options.known_prefix_prefill_rows &&
+                    item_off.environment.at("STRIX_QSA_NORM_GROUP")=="0" &&
+                    item_off.environment.at("STRIX_PREFILL_PIPE")=="2" &&
+                    item_off.serve_prefill_notice.find("off (STRIX_QSA_NORM_GROUP)")!=std::string::npos,
+                    "a required feature off declines automatic serving just like CLI and keeps explicit values");
+                off.environment.erase("STRIX_QSA_NORM_GROUP");
+                const auto configured=resolve(off,memory);
+                expect(configured.options.known_prefix_prefill_rows &&
+                    configured.environment.at("STRIX_PREFILL_PIPE")=="2" &&
+                    configured.sources.at("STRIX_PREFILL_PIPE")==OptionSource::explicit_value &&
+                    configured.environment.at("STRIX_QSA_ATTEND_BATCH")=="1",
+                    "a compatible explicit pipeline value survives the shared organisation");
                 off=http; off.environment["STRIX_QPF2K_DEFAULTS"]="0";
                 expect(organised(resolve(off,memory),false),"defaults off switch also suppresses the server organisation");
             }
             pinned=http; pinned.environment["STRIX_PREFILL_F16"]="0";
             const auto no_f16=resolve(pinned,memory);
-            expect(!no_f16.options.prefill_numerical_profile &&
-                no_f16.serve_prefill_notice.find("automatic fp16 declined: STRIX_PREFILL_F16=0")!=std::string::npos,
-                "server prints why the automatic arithmetic is declined");
+            expect(!no_f16.options.known_prefix_prefill_rows && !no_f16.options.prefill_numerical_profile &&
+                no_f16.serve_prefill_notice.find("off (STRIX_PREFILL_F16)")!=std::string::npos,
+                "server honours the CLI's automatic prefill opt-out and names it");
             auto slots=memory;
             slots.estimate=[&](const Options& o) {
                 auto r=memory.estimate(o); if(o.known_prefix_prefill_rows==16384) r.workspace=128*gib_bytes; return r;

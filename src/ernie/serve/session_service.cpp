@@ -150,6 +150,10 @@ sv::Json effective_config(const Options& options) {
     values.set("max_tokens", entry(sv::Json(std::uint64_t{options.max_tokens}), options.max_tokens_given ? "cli" : "builtin"));
     values.set("tokenizer", entry(sv::Json(tokenizer_path(options)), options.tokenizer.empty() ? "model dir" : "cli"));
 
+    values.set("profile", entry(sv::Json(std::string(profile::name(options.pair.product.profile))), "resolved"));
+    values.set("expert_pack", entry(sv::Json(options.pair.expert_pack),
+                                    options.pair.expert_pack.empty() ? "checkpoint" : "cli"));
+
     auto limits = sv::Json::object();
     limits.set("context_positions", sv::Json(std::uint64_t{options.pair.context}));
     limits.set("reason", sv::Json("--ctx (default " + std::to_string(pair::kContextLimit) + ", model maximum " +

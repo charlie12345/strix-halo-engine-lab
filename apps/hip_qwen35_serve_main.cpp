@@ -38,7 +38,8 @@ struct Options {
     std::uint32_t slots = 8, pair_cut = 0, prefix_cache_mb = 0;
     std::uint16_t pair_port = 29650;
     bool sessions = false;
-    bool draft = true, mtp = true, mixed = true, trace = false;
+    q::HipDenseSpecArgs spec;
+    bool draft = true, mixed = true, trace = false;
 };
 
 // Per-lane MTP drafts of the packed cohort: the model's MTP layer (in the GGUF) on each slot's own MTP cache, every
@@ -86,7 +87,9 @@ Options parse(int argc, char** argv) {
             if (port > 65535U) throw std::invalid_argument("--port exceeds 65535");
             o.http.port = static_cast<std::uint16_t>(port);
         } else if (flag == "--no-draft") o.draft = false;
-        else if (flag == "--no-mtp") o.mtp = false;
+        else if (flag == "--no-mtp" || flag == "--mtp") {
+            (void)q::parse_hip_dense_spec_arg(std::string(flag), [&] { return std::string(next()); }, o.spec);
+        }
         else if (flag == "--separate-prefill") o.mixed = false;
         else if (flag == "--linear-kv") o.engine.packed_paged_kv = false;
         else if (flag == "--group-rows") {
@@ -115,13 +118,13 @@ Options parse(int argc, char** argv) {
         o.engine.slot_group_rows = static_cast<std::uint32_t>(
             std::min<std::uint64_t>({o.prompt_groups.max_rows, group_rows, slot_rows}));
     }
-    if (strix::session::speculation_environment_requested_off()) o.draft = o.mtp = false;
+    if (strix::session::speculation_environment_requested_off()) o.draft = false;
     return o;
 }
 
 using Backend = sv::PackedSlotCohort<q::HipEngine, Drafts>;
 
-sv::CohortConfig schedule(Backend& backend, const q::HipEngine& engine, const Options& o) {
+sv::CohortConfig schedule(Backend& backend, const q::HipEngine& engine, const Options& o, const q::HipDenseSpecPlan& spec) {
     const auto solo = engine.slot_prompt_rows();
     const auto grouped = engine.slot_group_rows();
     const auto decode = o.engine.packed_rows;
@@ -137,8 +140,8 @@ sv::CohortConfig schedule(Backend& backend, const q::HipEngine& engine, const Op
     if (grouped == 0U) config.prompt_group.mode = sv::PrefillGroupPolicy::Mode::off;
     config.prompt_share = 0;
     config.forward_prompts = o.mixed;
-    config.context_draft = o.draft;
-    if (!o.draft) config.max_draft = 0;
+    config.context_draft = !spec.speculation_off;
+    if (spec.speculation_off) config.max_draft = 0;
     config.trace_steps = o.trace;
     return config;
 }
@@ -146,11 +149,12 @@ sv::CohortConfig schedule(Backend& backend, const q::HipEngine& engine, const Op
 class DenseService final : public sv::SessionService {
 public:
     explicit DenseService(const Options& o)
-        : tokenizer_(sv::BpeTokenizer::load_gguf(o.model)), engine_(load(o)),
+        : spec_(q::resolve_hip_dense_spec(o.model, o.spec, !o.draft)),
+          tokenizer_(sv::BpeTokenizer::load_gguf(o.model)), engine_(load(o, spec_)),
           backend_(*engine_, o.slots, o.engine.packed_rows, o.engine.max_positions,
                    Drafts::Declared{q::HipEngine::mtp_max_rows(), strix::model_data::qwen3_8_27b::drafter::arms}),
           queue_(64),
-          session_(queue_, backend_, schedule(backend_, *engine_, o), [vocab = engine_->vocab()](const sv::GenerationJob& job) {
+          session_(queue_, backend_, schedule(backend_, *engine_, o, spec_), [vocab = engine_->vocab()](const sv::GenerationJob& job) {
               if (job.copy_rows || job.window_rows)
                   throw std::invalid_argument("per-request copy_rows and window_rows are unavailable");
               if (job.prompt.empty() || std::ranges::any_of(job.prompt, [vocab](auto id) { return id >= vocab; }))
@@ -170,9 +174,9 @@ public:
 
 private:
     // The MTP layer rides in the IU4 pack (blk.<layers>.nextn.*): loaded before the slots are configured.
-    static std::unique_ptr<q::HipEngine> load(const Options& o) {
+    static std::unique_ptr<q::HipEngine> load(const Options& o, const q::HipDenseSpecPlan& spec) {
         auto engine = q::HipEngine::from_gguf(o.model, o.engine);
-        if (o.draft && o.mtp && q::HipEngine::has_mtp_layer(o.model)) engine->load_mtp(o.model);
+        if (!spec.mtp_source.empty()) engine->load_mtp(spec.mtp_source);
         return engine;
     }
 
@@ -184,7 +188,7 @@ private:
         config.default_temperature = 0.0;
         config.request_timings = true;
         config.stop_tokens = {tokenizer_->eos_token()};
-        config.capabilities_extra = [cohort = std::move(config.capabilities_extra), mixed = o.mixed, draft = o.draft,
+        config.capabilities_extra = [cohort = std::move(config.capabilities_extra), mixed = o.mixed, draft = !spec_.speculation_off,
                                      mtp = engine_->has_mtp(), paged = o.engine.packed_paged_kv,
                                      group_rows = engine_->slot_group_rows()](sv::Json& value) {
             cohort(value);
@@ -197,6 +201,7 @@ private:
         return config;
     }
 
+    const q::HipDenseSpecPlan spec_;
     std::shared_ptr<const sv::BpeTokenizer> tokenizer_;
     std::unique_ptr<q::HipEngine> engine_;
     Backend backend_;
@@ -295,7 +300,7 @@ int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--help") {
             std::cout << "strix-hip-qwen35-serve --model FILE [--slots N] [--packed-rows 16|32] [--context N] [--bind ADDRESS] [--port N]"
-                         " [--no-draft] [--no-mtp] [--separate-prefill] [--linear-kv] [--group-rows N] [--trace-steps]\n"
+                         " [--no-draft] [--no-mtp | --mtp auto|off|FILE] [--separate-prefill] [--linear-kv] [--group-rows N] [--trace-steps]\n"
                          "Pair: --pair-cut L --rank 0|1 [--transport usb4auto|tcp] [--peer HOST] [--pair-port N]"
                          " [--prefix-cache-mb N] [--sessions]\n";
             return 0;

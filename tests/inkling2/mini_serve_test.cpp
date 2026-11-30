@@ -481,17 +481,18 @@ void profile_parity() {
     constexpr std::string_view exact_error = "forbidden under --profile exact";
     constexpr std::string_view consumer_error = "requires native resident model execution";
     std::optional<mini::MiniServeOptions> loaded;
+    bool sample_capable = false;
     const auto create = [&](const mini::MiniServeOptions& options) {
         loaded = options;
         // The load admits the requested served route (no chunk ladder fallback in this fixture).
         return mini::MiniServeCohort{
-            std::make_unique<FixtureCohort>(std::make_unique<FixtureDecoder>(), 32U, 3U, 2U), {}, {}, 0U,
+            std::make_unique<FixtureCohort>(std::make_unique<FixtureDecoder>(sample_capable), 32U, 3U, 2U), {}, {}, 0U,
             sv::kMixedServiceShortPieces, options.served_cli_route};
     };
     sv::ServiceFactories factories;
     mini::install_mini_service(factories, {create, create},
         [](const std::string&) {
-            return sv::BpeTokenizer::from_parts({"a"}, {1}, {}, "o200k");
+            return sv::BpeTokenizer::from_parts({"a", "b", "c", "d"}, {1, 1, 1, 1}, {}, "o200k");
         }, {});
     const auto* factory = factories.find("inkling2");
     require(factory != nullptr, "Inkling service factory was not registered");
@@ -639,6 +640,55 @@ void profile_parity() {
                 set_env(live_switch, nullptr);
             }
         }
+    }
+    for (const auto* cap : {"auto", "128"}) {
+        selection.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", "hip", "--profile", "fast",
+                               "--context", "8192", "--speculation", "off"};
+        if (std::string_view(cap) != "auto") selection.arguments.insert(selection.arguments.end(), {"--slots", cap});
+        loaded.reset();
+        const auto service = factory->create(selection);
+        const auto native = parse_cli("fast", "hip", {"1", "--generate", "1", "--speculation", "off"});
+        require(service && loaded && loaded->served_cli_route &&
+                loaded->prefill_rows == mini::mini_prefill_schedule_from_env(true, native.tier.profile).chunk &&
+                mini::mini_serve_lane_rows(*loaded) == (std::string_view(cap) == "auto" ? 8U : 128U),
+                "FAST HIP offers the CLI chunk at the implicit eight-slot cap and preserves explicit capacity");
+    }
+    {
+        sample_capable = true;
+        auto service = factory->create(selection);
+        std::exception_ptr failure;
+        std::thread owner([&] {
+            try { service->runtime().run(); } catch (...) { failure = std::current_exception(); }
+        });
+        try {
+            for (const bool explicit_greedy : {false, true}) {
+                sv::HttpRequest req;
+                req.method = "POST";
+                req.target = req.path = "/v1/completions";
+                req.body = explicit_greedy
+                    ? R"({"prompt":[0,0],"max_tokens":1,"top_k":1,"temperature":0})"
+                    : R"({"prompt":[0,0],"max_tokens":1,"top_k":1})";
+                Writer writer;
+                service->handle(req, writer);
+                require(writer.status == 200, "Inkling filter-only fixture request failed");
+                const auto reply = sv::parse_json(writer.body);
+                const auto* receipt = reply.find("strix");
+                const auto native = explicit_greedy
+                    ? parse_cli("fast", "hip", {"1", "--generate", "1", "--top-k", "1", "--temperature", "0"})
+                    : parse_cli("fast", "hip", {"1", "--generate", "1", "--top-k", "1"});
+                require(receipt && receipt->find("filters") &&
+                        receipt->find("filters")->find("temperature")->find("value")->as_double() == native.generation.sampling.temperature,
+                        "Inkling HTTP and CLI resolve the same omitted or explicit temperature");
+            }
+        } catch (...) {
+            service->runtime().shutdown();
+            owner.join();
+            throw;
+        }
+        service->runtime().shutdown();
+        owner.join();
+        if (failure) std::rethrow_exception(failure);
+        sample_capable = false;
     }
     // Use the startup default and a larger server reservation than the actual request. The actual shared scheduler
     // and FixedKvCohort must issue the same passes and one final head as the full serial prefill.
@@ -1224,10 +1274,12 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
             // (clamped) --prefill-rows, else the served lane cap.
             const auto cli = mini::mini_prefill_schedule_from_env(hip_backend, options.tier);
             const unsigned chunk = std::min(shape.prefill_rows.value_or(cli.chunk), context);
+            const bool halo_fast_default = hip_backend && options.tier == strix::profile::Name::fast &&
+                                           context >= 4096U && context <= 8192U;
             const unsigned lanes = shape.slots.value_or(0U) != 0U ? *shape.slots
                                    : shape.prefill_rows                ? chunk
-                                                                       : hip_backend && options.tier == strix::profile::Name::fast &&
-                                         context >= 4096U && context <= 8192U ? 8U : mini::kMiniServeLaneRows;
+                                   : halo_fast_default                ? 8U
+                                                                      : mini::kMiniServeLaneRows;
             const auto rule = mini::mini_prefill_piece_rule(hip_backend, true);
             // The chunk ladder: an implicit chunk keeps the held-back ladder (HIP: the held-back 128 rows; CUDA: the
             // command line's fallback rows, then 128), whose smaller candidates run the held-back route (the lever runs

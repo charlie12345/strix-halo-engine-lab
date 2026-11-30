@@ -5,6 +5,7 @@
 #include "hy4/hip/hy4_hip_rows.hpp"
 #include "hy4/hy4_speculation.hpp"
 #include "strix/profiles/hy4.hpp"
+#include "strix/hy4/profile_options.hpp"
 #include "strix/pair/handshake_hip.hpp"
 #include "strix/pair/link.hpp"
 #include "strix/serve/packed_layer_stage.hpp"
@@ -336,12 +337,10 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
     native.context = static_cast<std::uint32_t>(context);
     native.verify_rows = rows::kMaxVerifyRows;
     for (const auto& part : weight_pack::gguf_parts(options.gguf)) native.parts.emplace_back(part);
-    if (const auto* value = resolved->find("prompt_rows"); value && ::strix::profile::applied(value->status))
-        native.prompt_rows = static_cast<std::uint32_t>(std::stoul(value->value));
-    if (const auto* value = resolved->find("head_q8"); value && ::strix::profile::applied(value->status))
-        native.head_q8 = value->value == "1";
-    native.prompt_rows = options.prompt_rows.value_or(native.prompt_rows);
-    native.head_q8 = options.head_q8.value_or(native.head_q8);
+    const auto load_profile = forward_profile(resolved->resolution);
+    native.prompt_rows = options.prompt_rows.value_or(load_profile.prompt_rows.value_or(native.prompt_rows));
+    native.head_q8 = options.head_q8.value_or(load_profile.head_q8.value_or(native.head_q8));
+    native.decode_iu4 = load_profile.decode_iu4;
     if (options.pair_cut != 0U) {
         ::strix::profile::apply(resolved->resolution);
         return load_pair_service(options, pack, std::move(native), resolved->resolution.fingerprint());

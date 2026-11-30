@@ -52,7 +52,8 @@ public:
                      bool combine_image = false, bool prepared_round_fold = false, bool narrow_experts = false,
                      bool controller_one_plane = false, bool attn_projected_bias = false, bool screened_head = false,
                      unsigned verify_rows = 0U, MiniLowBitRows lowbit = {}, bool plain_program = false,
-                     const char* dflash = nullptr, bool block_wins_ties = false, bool decode_split = false)
+                     const char* dflash = nullptr, bool block_wins_ties = false, bool decode_split = false,
+                     profile::Name tier = profile::Name::standard)
         : decoder_(load.checkpoint, load.positions, load.prefill_chunk, load.packed_decode, step_graphs, storage,
                    load.verify_rows, dspark != nullptr || dflash != nullptr || load.scl, 1U, load.prefill_tail, narrow_experts, controller_one_plane, false, lowbit, 0U,
                    load.verify_rows > kMiniMaxVerifyRows &&
@@ -72,7 +73,7 @@ public:
         if (dflash) {
             if (auto problem = mini_dflash_asset_problem(dflash); !problem.empty())
                 throw std::invalid_argument("--dflash " + std::string(dflash) + ": " + problem);
-            dflash_ = std::make_unique<MiniResidentDFlash>(MiniDFlashTarget{decoder_}, dflash);
+            dflash_ = std::make_unique<MiniResidentDFlash>(MiniDFlashTarget{decoder_}, dflash, tier);
             std::cerr << "inkling2 drafter dflash block " << dflash_->config().block << " layers "
                       << dflash_->config().layers << " window " << dflash_->config().window << " selector top-k "
                       << dflash_->config().selector_top_k << '\n';
@@ -707,7 +708,8 @@ int main(int argc, char** argv) {
                                               loaded->scope.view(), extent, "cli", [&](MiniLowBitRows lowbit) {
                 return std::make_unique<cli::DeviceCliDecoder>(load, step_graphs, loaded->plan.roles(), dspark,
                     moe_w4a4, combine_image, round_fold, narrow, controller_one_plane, projected_bias, screened_head,
-                    verify_rows, std::move(lowbit), plain_program, dflash, block_arm.wins_ties, decode_split);
+                    verify_rows, std::move(lowbit), plain_program, dflash, block_arm.wins_ties, decode_split,
+                    options.tier.profile);
             });
             const bool pack_declined = weight_options.governed_sp4 &&
                                        loaded->plan.head_storage != strix::weight::kSP4TWeightStorage;

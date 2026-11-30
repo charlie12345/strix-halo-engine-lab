@@ -26,6 +26,24 @@ public:
     void head(const float* rows, unsigned count, float* logits) {
         target_->project_head(rows, std::span(logits, std::size_t{count} * kOutputVocabulary), false, count);
     }
+#if defined(__HIPCC__)
+    [[nodiscard]] q6p::Tensor prepare_selector_w6() {
+        auto& packed = target_->selector_w6_head_;
+        if (!packed) {
+            using Image = lowprec::hip_backend::w6::ResidentImage;
+            const auto& weights = target_->weights_;
+            if (!weights.compact_head_bound() || weights.bf16_bound()) {
+                packed = Image::from_device_bf16(weights.bf16("unembed.weight"), kOutputVocabulary, kHiddenWidth, stream());
+            } else {
+                const auto& head = weights.compact_head();
+                if (head.storage == weight::kQ8WeightStorage && head.rows >= kOutputVocabulary &&
+                    head.columns == kHiddenWidth && head.row_bytes == weight::Q8Storage::row_bytes(kHiddenWidth))
+                    packed = Image::from_device_q8(head.bytes, kOutputVocabulary, kHiddenWidth, stream());
+            }
+        }
+        return packed ? packed->view() : q6p::Tensor{};
+    }
+#endif
     [[nodiscard]] static unsigned vocab_out() { return kOutputVocabulary; }
     [[nodiscard]] std::span<const std::uint16_t> committed_taps() const { return target_->committed_taps(); }
 

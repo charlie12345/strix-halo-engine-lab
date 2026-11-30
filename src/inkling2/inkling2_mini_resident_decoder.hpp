@@ -13,6 +13,7 @@
 #if defined(__HIPCC__)
 #include "core/gemv_rows.hpp"
 #include "core/hip_screened_head.hpp"
+#include "core/lowprec_hip/q6p32.hpp"
 #include "core/hip_weight_uploader.hpp"
 #else
 #include "cuda/core/head_argmax.cuh"
@@ -2253,6 +2254,10 @@ private:
     mini_gpu::Buffer<std::uint32_t> token_ids_;
 #endif
     MiniResidentWeights weights_;
+#if defined(__HIPCC__)
+    // One immutable target image for consumers of the raw proposal head.
+    std::unique_ptr<lowprec::hip_backend::w6::ResidentImage> selector_w6_head_;
+#endif
     MiniResidentBackend backend_;
     std::optional<MiniLowBitTiming> lowbit_timing_;
     std::vector<std::unique_ptr<Slot>> slots_;

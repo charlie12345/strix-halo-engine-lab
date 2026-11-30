@@ -190,7 +190,7 @@ inline MiniServeCohort make_mini_device_cohort(
             std::unique_ptr<MiniServeLaneBinding> binding;
             if (windows && draft_taps)
                 binding = std::make_unique<MiniServeLaneBinding>(*decoder, opt.context, drafter.path, drafters.block.path,
-                                                                 block_arm.wins_ties);
+                                                                 block_arm.wins_ties, opt.tier);
             if (spec_blocked && opt.speculation) windows_declined = "split round uses one row per lane";
             const auto plane = decoder->screen_device_bytes();
             auto memory = mini_gpu::memory_info();

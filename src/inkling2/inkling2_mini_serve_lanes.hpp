@@ -29,10 +29,10 @@ class MiniServeLaneBinding final : public serve::FixedKvLaneBinding {
 public:
     // dspark / dflash: the resolved sidecar file / block drafter directory (empty: not bound; at least one is set).
     MiniServeLaneBinding(MiniResidentDecoder& decoder, unsigned positions, const std::string& dspark,
-                         const std::string& dflash, bool block_wins_ties)
+                         const std::string& dflash, bool block_wins_ties, profile::Name tier = profile::Name::standard)
         : decoder_(decoder), block_wins_ties_(block_wins_ties) {
         if (!dspark.empty()) dspark_.emplace(decoder, positions, dspark);
-        if (!dflash.empty()) dflash_.emplace(MiniDFlashTarget{decoder}, dflash);
+        if (!dflash.empty()) dflash_.emplace(MiniDFlashTarget{decoder}, dflash, tier);
         if (!dspark_ && !dflash_) throw std::invalid_argument("served lane binding: no drafter");
     }
 

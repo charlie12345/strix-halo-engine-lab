@@ -125,15 +125,25 @@ __global__ void ring_update_kernel(
 }
 
 // Rows form: one thread per channel walks rows [row][channels] in order (bitwise the per-row launches).
-template <class Codec, class Load, class Epilogue = SiluRound<Codec>>
+template <class Codec, class Load, bool Stage = false, class Epilogue = SiluRound<Codec>>
 __global__ void ring_update_rows_kernel(float* qkv, typename Codec::Slot* conv_state, const void* conv_weights,
                                         typename Load::Kind kind, std::uint32_t channels, std::uint32_t kernel_size,
-                                        std::uint32_t rows) {
+                                        std::uint32_t rows, const typename Codec::Slot* base,
+                                        typename Codec::Slot* tape) {
     const auto channel = static_cast<std::uint32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (channel >= channels) return;
-    for (std::uint32_t r = 0; r < rows; ++r)
-        ring_update<Codec, Load, Epilogue>(qkv + static_cast<std::uint64_t>(r) * channels, conv_state, conv_weights, kind,
-                                           kernel_size, channel);
+    const auto offset = static_cast<std::uint64_t>(channel) * kernel_size;
+    if constexpr (Stage) {
+        for (std::uint32_t tap = 0; tap < kernel_size; ++tap)
+            conv_state[offset + tap] = base[offset + tap];
+    }
+    for (std::uint32_t r = 0; r < rows; ++r) {
+        const auto row = static_cast<std::uint64_t>(r) * channels;
+        ring_update<Codec, Load, Epilogue>(qkv + row, conv_state, conv_weights, kind, kernel_size, channel);
+        if constexpr (Stage) {
+            if (tape) tape[row + channel] = conv_state[offset + kernel_size - 1U];
+        }
+    }
 }
 
 // Slot form: grid.y = group of a multi-slot batch (Groups: group[g].row0 / rows / conv_state); group g's thread walks its
@@ -152,9 +162,10 @@ __global__ void ring_update_slots_kernel(float* qkv, Groups groups, const void* 
 // Register form of the rows kernel (Taps = the kernel size at compile time): the same operations on the same values in
 // the same order; history and taps live in registers, the inputs of Ahead rows are loaded together, the history is
 // written back after the last row. Same bits as ring_update_rows_kernel.
-template <class Codec, class Load, unsigned Taps, unsigned Ahead = 8U, class Epilogue = SiluRound<Codec>>
+template <class Codec, class Load, unsigned Taps, unsigned Ahead = 8U, bool Stage = false, class Epilogue = SiluRound<Codec>>
 __global__ void ring_update_rows_registers_kernel(float* qkv, typename Codec::Slot* conv_state, const void* conv_weights,
-                                                  typename Load::Kind kind, std::uint32_t channels, std::uint32_t rows) {
+                                                  typename Load::Kind kind, std::uint32_t channels, std::uint32_t rows,
+                                                  const typename Codec::Slot* base, typename Codec::Slot* tape) {
     const auto channel = static_cast<std::uint32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (channel >= channels) return;
     typename Codec::Slot* state = conv_state + static_cast<std::uint64_t>(channel) * Taps;
@@ -162,7 +173,8 @@ __global__ void ring_update_rows_registers_kernel(float* qkv, typename Codec::Sl
     float weight[Taps];
 #pragma unroll
     for (unsigned i = 0; i < Taps; ++i) {
-        ring[i] = state[i];
+        if constexpr (Stage) ring[i] = base[static_cast<std::uint64_t>(channel) * Taps + i];
+        else ring[i] = state[i];
         weight[i] = Load::load(conv_weights, kind, static_cast<std::uint64_t>(channel) * Taps + i);
     }
     for (std::uint32_t r0 = 0; r0 < rows; r0 += Ahead) {
@@ -176,6 +188,9 @@ __global__ void ring_update_rows_registers_kernel(float* qkv, typename Codec::Sl
 #pragma unroll
             for (unsigned i = 0; i + 1U < Taps; ++i) ring[i] = ring[i + 1U];
             ring[Taps - 1U] = Codec::encode(in[j]);
+            if constexpr (Stage) {
+                if (tape) tape[static_cast<std::uint64_t>(r0 + j) * channels + channel] = ring[Taps - 1U];
+            }
             float sum = 0.0F;
 #pragma unroll
             for (unsigned i = 0; i < Taps; ++i) sum += Codec::decode(ring[i]) * weight[i];

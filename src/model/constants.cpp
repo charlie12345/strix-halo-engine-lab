@@ -2,6 +2,7 @@
 
 #include "strix/core/loop_spec.hpp"
 #include "strix/engine_profile.hpp"
+#include "strix/session/ring_plan.hpp"
 #include "strix/weight/levers.hpp"
 
 #include <algorithm>
@@ -113,7 +114,11 @@ void validate_drafter(const Value::Table& table) {
             validate_format(value, field);
         } else if (key == "rollback") {
             const auto& mode = expect<std::string>(value, field, "a rollback mode");
-            if (!one_of(mode, {"position_rings", "replay"})) bad_field(field, "unknown rollback mode '" + mode + "'");
+            try {
+                (void)session::parse_rollback_mode(mode);
+            } catch (const std::invalid_argument&) {
+                bad_field(field, "unknown rollback mode '" + mode + "'");
+            }
         } else if (key == "head_screen") {
             if (expect<std::string>(value, field, "a head screen name").empty()) bad_field(field, "empty head screen name");
         }

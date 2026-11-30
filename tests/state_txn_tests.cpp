@@ -2,6 +2,10 @@
 
 #include "strix/attn/cache_rows.hpp"
 #include "strix/graph/model_decl.hpp"
+#include "strix/session/recurrent_round.hpp"
+
+#include "attn_core/recurrent_round.hpp"
+#include "ops/recur/gated_delta_policy.hpp"
 
 #include <algorithm>
 #include <array>
@@ -9,6 +13,7 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <random>
 #include <stdexcept>
 #include <string>
 
@@ -227,6 +232,117 @@ void rollback_equivalence() {
     check(state.entry(0, 0).pending == 0, "abandoned window retained ownership");
 }
 
+constexpr std::uint32_t head_dim = 4;
+constexpr std::uint32_t conv_channels = 4;
+constexpr std::uint32_t conv_taps = 4;
+
+struct RecurrentImage {
+    std::array<float, head_dim * head_dim> matrix{};
+    std::array<std::uint16_t, conv_channels * conv_taps> tail{};
+};
+
+struct RecurrentInput {
+    std::array<float, head_dim> q, k, v, gate;
+    float beta;
+    std::array<std::uint16_t, conv_channels> samples;
+};
+
+template <class Policy>
+void recurrent_tape_identity(const Policy& policy, std::uint32_t width) {
+    namespace session = strix::session;
+    constexpr auto image_words = static_cast<std::uint32_t>(sizeof(RecurrentImage) / sizeof(std::uint32_t));
+    constexpr Decl decls[] = {
+        {.id = "ring", .kind = Kind::cache_rows, .dtype = Dtype::u32, .dims = {image_words}, .window = 1},
+        {.id = "tape", .kind = Kind::recurrent, .dtype = Dtype::u32, .dims = {image_words}, .rollback = Rollback::tape},
+        {.id = "replay", .kind = Kind::recurrent, .dtype = Dtype::u32, .dims = {image_words}, .rollback = Rollback::replay,
+         .replay_input_bytes = sizeof(RecurrentInput)},
+    };
+    const auto apply = [&](RecurrentImage& state, const RecurrentInput& in) {
+        std::array<float, head_dim> out{};
+        strix::ops::recur::gated_delta_step_ref(policy, in.q.data(), in.k.data(), in.v.data(), in.beta,
+                                              in.gate.data(), 0, head_dim, state.matrix.data(), out.data());
+        for (std::uint32_t channel = 0; channel < conv_channels; ++channel) {
+            auto* tail = state.tail.data() + channel * conv_taps;
+            std::copy(tail + 1, tail + conv_taps, tail);
+            tail[conv_taps - 1] = in.samples[channel];
+        }
+    };
+    std::array<unsigned, 2> calls{};
+    std::array<Update, 3> updates{};
+    for (std::size_t i = 0; i < calls.size(); ++i) {
+        updates[i + 1U] = [&, i](std::uint32_t, Row previous, Row input, std::span<std::byte> next) {
+            ++calls[i];
+            auto value = load<RecurrentImage>(previous);
+            apply(value, load<RecurrentInput>(input));
+            std::ranges::copy(image(value), next.begin());
+        };
+    }
+    constexpr std::uint32_t rounds = 96;
+    const auto plan = layout(decls, strix::graph::ModelDecl{}, width * rounds, 1, {.max_pending = width});
+    check(plan.instances[0].ring && plan.instances[1].rows == width + 1U &&
+          plan.instances[1].replay_input_bytes == 0, "tape allocated replay operands or omitted checkpoints");
+    CpuState state(plan, updates);
+    Txn txn(state, 0);
+    RecurrentImage committed{};
+    std::uint32_t frontier = 0;
+    std::mt19937 rng(21633U + width);
+    std::uniform_int_distribution<std::uint32_t> accept(0, width);
+    const auto random_float = [&] {
+        const auto number = static_cast<std::int32_t>(rng() % 257U) - 128;
+        return static_cast<float>(number) * 0x1p-10F;
+    };
+    for (std::uint32_t round = 0; round < rounds; ++round) {
+        // Exercise every prefix at least once and repeatedly reuse the physical ring after wraps.
+        const auto keep = round <= width ? round : accept(rng);
+        const auto before = calls;
+        txn.begin(width);
+        std::array<RecurrentImage, 8> images{};
+        std::array<std::uint16_t, 8U * conv_channels> samples{};
+        auto expected = committed;
+        for (std::uint32_t row = 0; row < width; ++row) {
+            RecurrentInput in{};
+            for (auto* plane : {&in.q, &in.k, &in.v, &in.gate})
+                std::ranges::generate(*plane, random_float);
+            in.beta = 0.5F + random_float();
+            for (auto& value : in.samples) value = static_cast<std::uint16_t>(rng() & 0xffffU);
+            std::ranges::copy(in.samples, samples.begin() + row * conv_channels);
+            apply(expected, in);
+            images[row] = expected;
+            txn.append(std::array<Row, 3>{image(images[row]), image(in), image(in)});
+            check(std::ranges::equal(state.current(1, 0), image(committed)), "staging exposed a tape row");
+        }
+        const auto tape = session::plan_recurrent_commit(session::RollbackMode::tape, width, keep);
+        const auto replay = session::plan_recurrent_commit(session::RollbackMode::replay, width, keep);
+        using Source = session::RecurrentCommitSource;
+        if (keep == 0) {
+            check(tape.source == Source::base && replay.source == Source::base, "zero keep lost base");
+        } else if (keep == width) {
+            check(tape.source == Source::final && replay.source == Source::final, "all keep lost final image");
+        } else {
+            check(tape.source == Source::checkpoint && tape.checkpoint_row() == keep - 1U &&
+                  replay.source == Source::operands, "wrong partial commit selection");
+        }
+        auto fused_tail = committed.tail;
+        for (std::uint32_t channel = 0; channel < conv_channels; ++channel)
+            strix::attn_core::commit_conv_channel(committed.tail.data(), samples.data(), fused_tail.data(),
+                                                  conv_channels, conv_taps, channel, keep);
+        if (keep) committed = images[keep - 1U];
+        check(fused_tail == committed.tail, "fused conv-tail selection changed bits");
+
+        txn.commit(keep);
+        frontier += keep;
+        if (frontier)
+            check(std::ranges::equal(state.committed_row(0, 0, frontier - 1), image(committed)),
+                  "position ring differs from serial bytes");
+        for (std::uint32_t i : {1U, 2U})
+            check(std::ranges::equal(state.current(i, 0), image(committed)), "tape/replay differs from ring bytes");
+        check(state.entry(1, 0).frontier == frontier && state.entry(2, 0).frontier == frontier &&
+              state.entry(1, 0).pending == 0, "state transaction published the wrong frontier");
+        check(calls[0] - before[0] == width && calls[1] - before[1] == width + (keep < width ? keep : 0U),
+              "tape replayed recurrence or replay missed an accepted input");
+    }
+}
+
 void paged_and_failure() {
     strix::graph::ModelDecl model;
     model.schedule = {{1, 0, 0}, {0, 0, 1}};  // the alias precedes its producer
@@ -290,6 +406,11 @@ int main() {
     try {
         layout_data();
         rollback_equivalence();
+        for (std::uint32_t width : {1U, 2U, 4U, 8U}) {
+            recurrent_tape_identity(strix::ops::recur::ScalarGate{}, width);
+            recurrent_tape_identity(strix::ops::recur::PerKeyChannelGate<>{}, width);
+        }
+        std::cout << "recurrent tape identity PASS windows=1,2,4,8 cases=768\n";
         paged_and_failure();
         std::cout << "state_txn: ring = replay = recompute = serial (bitwise)\n"
                      "state_txn: page, window, carry, alias and slot checks passed\n";

@@ -57,8 +57,8 @@ public:
 
     void begin(std::uint32_t rows);
     // One token's epilogues, indexed by state instance. Append states take
-    // a row image, snapshot states take update input, replay states take
-    // their declared input image. Aliases and recompute take an empty span.
+    // a row image, snapshot and tape states take update input, and replay
+    // states take their declared input image. Aliases and recompute take an empty span.
     void append(std::span<const Row> inputs);
     void commit(std::uint32_t accepted);
     void abort() noexcept;

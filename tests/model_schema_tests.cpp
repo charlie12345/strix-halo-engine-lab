@@ -109,6 +109,8 @@ moe_route_prune = "rel0.02"
             "empty turbo cell without model fast defers to the catalogue");
     require(has(generate("[drafter]\nkind = \"chain\"\ntaps = [\"trunk.hidden\"]\nrollback = \"replay\"\n"),
                 "rollback = \"replay\";"), "drafter replay rollback");
+    require(has(generate("[drafter]\nkind = \"chain\"\ntaps = [\"trunk.hidden\"]\nrollback = \"tape\"\n"),
+                "rollback = \"tape\";"), "drafter tape rollback");
 
     refused("[drafter]\nkind = \"unregistered\"\n", "drafter.kind: unknown drafter kind 'unregistered'");
     refused("[drafter]\nkind = \"block\"\nblock = 0\n", "drafter.block: integer out of range");

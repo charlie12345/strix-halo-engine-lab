@@ -23,11 +23,11 @@
 #pragma unroll
     for (std::uint32_t column = 0; column < kStepValueTile; ++column)
         retained[column] = state[(static_cast<std::uint64_t>(value_head) * head_dim + lane) * head_dim + value_base + column];
+    constexpr bool emit_output = ::strix::ops::recur::emit_row_output<decltype(policy)>;
     for (std::uint32_t r = 0; r < rows; ++r) {
         const float* q = qkv + r * qkv_stride;
         const float* b = beta + static_cast<std::uint64_t>(r) * value_heads;
         const float* g = gate + static_cast<std::uint64_t>(r) * policy.gate_row_stride(value_heads, head_dim);
-        float* out = core + r * core_stride;
         const float decay = policy.decay(g, value_head, head_dim, lane);
 #pragma unroll
         for (std::uint32_t column = 0; column < kStepValueTile; ++column) {
@@ -54,23 +54,29 @@
         for (std::uint32_t column = 0; column < kStepValueTile; ++column) {
             retained[column] = policy.update(q[k_base + lane], deltas[column], retained[column]);
             policy.observe(retained[column]);
-            reduction[gdn_recurrent_lds::index(F, lane, column)] = policy.lane_term(retained[column], q[q_base + lane]);
+            if constexpr (emit_output)
+                reduction[gdn_recurrent_lds::index(F, lane, column)] = policy.lane_term(retained[column], q[q_base + lane]);
         }
-        __syncthreads();
-        for (std::uint32_t stride = kStepThreads / 2U; stride > 0; stride >>= 1U) {
-            if (lane < stride) {
+        if constexpr (emit_output) {
+            float* out = core + r * core_stride;
+            __syncthreads();
+            for (std::uint32_t stride = kStepThreads / 2U; stride > 0; stride >>= 1U) {
+                if (lane < stride) {
+#pragma unroll
+                    for (std::uint32_t column = 0; column < kStepValueTile; ++column)
+                        reduction[gdn_recurrent_lds::index(F, lane, column)] +=
+                            reduction[gdn_recurrent_lds::index(F, lane + stride, column)];
+                }
+                __syncthreads();
+            }
+            if (lane == 0) {
 #pragma unroll
                 for (std::uint32_t column = 0; column < kStepValueTile; ++column)
-                    reduction[gdn_recurrent_lds::index(F, lane, column)] +=
-                        reduction[gdn_recurrent_lds::index(F, lane + stride, column)];
+                    out[static_cast<std::uint64_t>(value_head) * head_dim + value_base + column] = reduction[gdn_recurrent_lds::index(F, 0U, column)];
             }
-            __syncthreads();
         }
-        if (lane == 0) {
-#pragma unroll
-            for (std::uint32_t column = 0; column < kStepValueTile; ++column)
-                out[static_cast<std::uint64_t>(value_head) * head_dim + value_base + column] = reduction[gdn_recurrent_lds::index(F, 0U, column)];
-        }
+        ::strix::ops::recur::record_row_checkpoint(policy, r, rows,
+            (std::uint64_t{value_head} * head_dim + lane) * head_dim + value_base, retained);
         __syncthreads();  // the next row rewrites reduction[] and deltas[]
     }
 #pragma unroll

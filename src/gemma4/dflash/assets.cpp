@@ -1,9 +1,14 @@
 #include "gemma4/dflash/dflash.hpp"
 #include "spec/dflash/host_checks.hpp"
 #include "strix/gguf_reader.hpp"
+#include <algorithm>
 #include <bit>
 #include <fstream>
 #include <set>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace strix::gemma4::dflash {
 

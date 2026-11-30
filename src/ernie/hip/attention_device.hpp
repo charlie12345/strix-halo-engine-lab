@@ -763,7 +763,8 @@ private:
         } else if (pos + n > idx::kDenseRows) {
             using Keys = dd::RowListKeys<idx::IdList>;
             dd::attend_sink_keys<kMlaDim, dd::DeclaredExpMath, Keys, kMlaCacheWidth>(
-                p, qk_, qk_, cache_, cache_, ctx_, sinks_, Keys{idx::IdList{idx_ids_, idx_counts_}, pos}, stream);
+                p, qk_, qk_, cache_, cache_, ctx_, sinks_, Keys{idx::IdList{idx_ids_, idx_counts_}, pos}, stream,
+                idx::kListMax);  // a row walks at most its list (the row-share table band)
         } else {
             dd::attend_sink<kMlaDim, dd::DeclaredExpMath, kMlaCacheWidth>(p, qk_, qk_, cache_, cache_, ctx_, sinks_, stream);
         }

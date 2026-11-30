@@ -39,6 +39,6 @@ STRIX_PACKED_ROW_FN void load8_raw(const std::uint16_t* row, unsigned column, st
         for (unsigned i = 0; i < 8U; ++i) out[i] = 0U;
         return;
     }
-    std::memcpy(out, __builtin_assume_aligned(row + column, 16), 8U * sizeof(std::uint16_t));
+    __builtin_memcpy(out, __builtin_assume_aligned(row + column, 16), 8U * sizeof(std::uint16_t));  // as load8
 }
 }  // namespace strix::attn_core::packed_row

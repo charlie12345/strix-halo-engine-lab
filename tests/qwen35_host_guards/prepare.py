@@ -28,7 +28,7 @@ def body(path, marker):
     body("src/cuda/core/dense/dense.cu", marker)
     for marker in ("cudaError_t dense_rows(", "cudaError_t dense_rows_multi(")
 ))
-(out / "mma_support.inc").write_text(extract("src/cuda/core/dense/dense_mma.cu", "bool dense_mma_supported(", "cudaError_t dense_mma_launch("))
+(out / "mma_support.inc").write_text(extract("src/cuda/core/dense/dense_mma.cu", "static bool dense_mma_supported_up_to(", "cudaError_t dense_mma_launch("))
 text = (root / "src/cuda/core/dense/nvfp4.cu").read_text()
 parts = []
 for begin, end in [("using WorkspaceKey", "template <"), ("cudaError_t ensure_ws(", "__global__ void amax_kernel_bf16"), ("cudaError_t nvfp4_reserve_workspace(", "namespace {")]:

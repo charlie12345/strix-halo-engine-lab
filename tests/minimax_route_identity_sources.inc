@@ -336,7 +336,7 @@
 {"src/spec/lookup/context_proposer.cpp", 0x6de57e68d89fab04ULL},
 {"src/spec/lookup/index.cpp", 0x9b8073e55becbbd4ULL},
 {"src/spec/selector/arm_selector.cpp", 0x14a76a790bfde5a7ULL},
-{"src/spec/selector/drafting.cpp", 0xd9217dbce378b178ULL},
+{"src/spec/selector/drafting.cpp", 0x19798c5a7e82d79bULL},
 {"src/weight/posix_read.hpp", 0x7e9cf971926f45d5ULL},
 {"src/weight/readers/pack_integrity.hpp", 0xebe12f1e1c577798ULL},
 {"src/weight/readers/pack_safetensors.hpp", 0xda1e0b2cfd3c2f61ULL},

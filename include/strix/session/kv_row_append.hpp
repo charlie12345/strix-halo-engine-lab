@@ -193,8 +193,10 @@ VisitKvRows slice_kv_visit(const Plan& plan, typename Plan::Visit visit, KvRowPl
 // pair's state relay to a single decoder, strix/pair/layer_pipeline.hpp relay_state). Backend-neutral: the binder
 // copies each range with its own device API, the sender and the receiver walk the same list (same plan, same
 // committed frontier), so the concatenated bytes are the message. KV: the committed rows of a full cache (slot =
-// position), the whole ring of a windowed one (its slots are position % ring); keys then values. Convolution: every
-// stream's history rows. Rows beyond the frontier are not state (the next append overwrites them before a read).
+// position); of a windowed ring only the last `window` committed positions (one or two slot spans, position % ring):
+// the windowed reader reads no older row (cache_rows window_ring), so the rest of the ring is not state. At 32K with an
+// 8192-row chunk a 2048-window ring has 16384 slots: 8x fewer bytes. Keys then values. Convolution: every stream's
+// history rows. Rows beyond the frontier are not state (the next append overwrites them before a read).
 enum class VisitStatePlane : std::uint8_t { keys, values, history };
 struct VisitStateRegion {
     VisitStatePlane plane{};
@@ -208,12 +210,15 @@ std::vector<VisitStateRegion> visit_state_regions(const Plan& plan, typename Pla
     if (!plan.valid(visit)) throw std::invalid_argument("visit state regions: invalid visit");
     const auto& layout = plan.visit(visit);
     std::vector<VisitStateRegion> out;
-    const std::uint64_t rows = layout.kv.ring != 0U ? layout.kv_rows : std::min<std::uint64_t>(committed, layout.kv_rows);
-    const std::uint64_t kv = rows * layout.kv.width;
-    if (kv != 0U) {
-        out.push_back({VisitStatePlane::keys, layout.kv_offset, kv, sizeof(std::uint16_t)});
-        out.push_back({VisitStatePlane::values, layout.kv_offset, kv, sizeof(std::uint16_t)});
-    }
+    const std::uint64_t width = layout.kv.width;
+    const std::uint64_t p1 = layout.kv.ring != 0U ? committed : std::min<std::uint64_t>(committed, layout.kv_rows);
+    const std::uint64_t p0 = layout.kv.ring != 0U && layout.window != 0U && p1 > layout.window ? p1 - layout.window : 0U;
+    const auto spans = attn::cache_rows::slot_spans(layout.kv, p0, p1);
+    for (const auto plane : {VisitStatePlane::keys, VisitStatePlane::values})
+        for (unsigned i = 0; i < spans.count; ++i)
+            if (spans.span[i].rows != 0U)
+                out.push_back({plane, layout.kv_offset + spans.span[i].slot * width, spans.span[i].rows * width,
+                               sizeof(std::uint16_t)});
     for (std::size_t stream = 0; stream < layout.convolution_offsets.size(); ++stream)
         if (const auto n = layout.convolution_elements(stream); n != 0U)
             out.push_back({VisitStatePlane::history, layout.convolution_offsets[stream], n, sizeof(float)});

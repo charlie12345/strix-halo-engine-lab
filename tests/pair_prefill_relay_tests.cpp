@@ -1,7 +1,7 @@
 // Shared pieces of the pair route "prefill on the pair, decode on one rank" (looped models included):
 // - layers::windows(prompt, width, tail) == the one-node chunks of session::prompt_windows::append_chunks;
 // - core::LoopedLayers::run(a, 0, k) + run(a, k, visits) issues the same hooks and visits as run(a) for every k;
-// - session::visit_state_regions: committed rows of a full cache, the whole ring of a windowed one, every history;
+// - session::visit_state_regions: committed rows of a full cache, the live window of a ring (wrapped too), every history;
 // - layers::prefill_relay on two in-process ranks: tail windows, seam bytes, every layer's state on the decoder once,
 //   the head's first token, and a hello mismatch stops both ranks before any forward.
 #include "core/looped_layers.hpp"
@@ -14,6 +14,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <algorithm>
 #include <cstring>
 #include <deque>
 #include <exception>
@@ -94,16 +95,33 @@ void visit_state_regions_cover_state() {
     const strix::session::VisitCachePlan<Traits> plan(64U, 4U);
     for (const auto v : Traits::schedule()) {
         const auto& layout = plan.visit(v);
-        for (const unsigned committed : {0U, 5U, 64U}) {
+        for (const unsigned committed : {0U, 3U, 5U, 7U, 10U, 64U}) {
             const auto regions = strix::session::visit_state_regions(plan, v, committed);
-            std::uint64_t kv_rows = layout.kv.ring != 0U ? layout.kv_rows : std::min<unsigned>(committed, layout.kv_rows);
+            // A ring exports its last `window` positions only, a full cache every committed row.
+            const unsigned first = layout.kv.ring != 0U && committed > layout.window ? committed - layout.window : 0U;
+            const unsigned last = std::min<unsigned>(committed, layout.kv.ring != 0U ? committed : layout.kv_rows);
+            const std::uint64_t kv_rows = last - first;
             std::uint64_t want = kv_rows * layout.kv.width * 2U * 2U + (layout.convolution_elements(0) +
                                                                        layout.convolution_elements(1)) * 4U;
             check(strix::session::visit_state_bytes(plan, v, committed) == want, "visit state bytes");
+            // Every exported KV element is the slot of a live position, each live position once per plane.
+            std::array<std::vector<unsigned>, 2> seen;
             for (const auto& r : regions) {
                 if (r.plane == strix::session::VisitStatePlane::history) continue;
-                check(r.offset == layout.kv_offset && r.elements == kv_rows * layout.kv.width, "kv region extent");
+                const auto plane = r.plane == strix::session::VisitStatePlane::keys ? 0U : 1U;
+                check(r.offset >= layout.kv_offset && (r.offset - layout.kv_offset) % layout.kv.width == 0U &&
+                      r.elements % layout.kv.width == 0U, "kv region rows");
+                for (std::uint64_t s = 0; s < r.elements / layout.kv.width; ++s)
+                    seen[plane].push_back(static_cast<unsigned>((r.offset - layout.kv_offset) / layout.kv.width + s));
             }
+            for (auto& slots : seen) {
+                std::vector<unsigned> live;
+                for (unsigned p = first; p < last; ++p) live.push_back(layout.kv.ring != 0U ? p % layout.kv.ring : p);
+                std::ranges::sort(slots);
+                std::ranges::sort(live);
+                check(slots == live, "kv regions == the slots of the live positions");
+            }
+            if (layout.kv.ring != 0U && committed == 10U) check(regions.size() == 2U * 2U + 2U, "wrapped ring: two spans");
         }
     }
 }

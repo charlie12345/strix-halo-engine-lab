@@ -61,9 +61,12 @@ public:
     static constexpr unsigned kRows = FfnTp::kRows;           // rows per layers() call (prompt pieces, verify windows)
     static constexpr std::size_t kWireFloats = 512U * 1024U;  // per-rank wire slot (largest join: 16 rows of MoE slots)
 
-    // stream: the caller's (the pair gather is bound to it); not owned.
-    TpRank(unsigned rank, const std::string& model, unsigned positions, ::strix::pair::GatherFn gather, hipStream_t stream)
-        : rank_(rank), stream_(stream), w_(model, CheckpointReadPolicy{}) {
+    // stream: the caller's (the pair gather is bound to it); not owned. whole_head: the lm_head whole on both ranks (the
+    // screened head; the drafter reads the whole lm_head), else by vocabulary halves unless STRIX_ERNIE_TP_HEAD_SPLIT=0.
+    TpRank(unsigned rank, const std::string& model, unsigned positions, ::strix::pair::GatherFn gather, hipStream_t stream,
+           bool whole_head = false)
+        : rank_(rank), stream_(stream), head_split_(!whole_head && envcfg::flag("STRIX_ERNIE_TP_HEAD_SPLIT", true)),
+          w_(model, CheckpointReadPolicy{}) {
         set_tp_windows(w_, rank, head_split_);  // before any layer loads: this node uploads only its halves
         const auto residency = ::strix::pair::experts::Residency::by_rates(kFfnExperts, std::array{1.0, 1.0});
         wire_ = device_alloc<float>(4U * kWireFloats);  // pair::WireRing: two [2][slot] buffers
@@ -102,6 +105,25 @@ public:
         forward_->reset();
         check(hipDeviceSynchronize(), "reset sync");
     }
+    // Speculative verify: drop the rows at and after `position` in every attention cache (both ranks, same position).
+    void rewind(unsigned position) { forward_->rewind(position); }
+    // The drafter's taps: called after every layer with the joined residual rows (both ranks hold the one-rank streams).
+    void observe_draft(RankForward::Observer observer) { observer_ = std::move(observer); }
+    // The whole head (the drafter's lm_head): nullptr when the head is split by vocabulary.
+    [[nodiscard]] Head* head() { return head_split_ ? nullptr : head_.get(); }
+    void read_embedding(std::uint32_t id, std::span<float> row) {
+        w_.host().read(draft_tensors::embedding, row, std::size_t{id} * kHidden);
+    }
+    // One verify window: rows `ids` at [position, position + ids.size()) as ONE piece (ids.size() <= kRows), the greedy id
+    // after every row in `top` (rows are batch invariant: each row has the bits of the one-row step).
+    void step_rows(std::span<const std::uint32_t> ids, unsigned position, std::span<std::uint32_t> top) {
+        if (ids.empty() || ids.size() > kRows || top.size() != ids.size())
+            throw std::logic_error("ERNIE TP: a verify window is 1.." + std::to_string(kRows) + " rows with one id per row");
+        const auto rows = static_cast<unsigned>(ids.size());
+        embed_upload(ids);
+        forward_->layers(rows, position, stream_, observer_);
+        pick(forward_->streams(), rows, top);
+    }
     // Rows `ids` at positions [position, position + ids.size()) in pieces of kRows; the greedy id of the last row (the
     // screened head when it proves the pick, else the full head + first maximum: the same id either way).
     std::uint32_t step(std::span<const std::uint32_t> ids, unsigned position) {
@@ -109,31 +131,46 @@ public:
         for (std::size_t at = 0; at < ids.size(); at += rows) {
             rows = static_cast<unsigned>(std::min<std::size_t>(kRows, ids.size() - at));
             embed_upload(ids.subspan(at, rows));
-            forward_->layers(rows, position + static_cast<unsigned>(at), stream_);
+            forward_->layers(rows, position + static_cast<unsigned>(at), stream_, observer_);
         }
-        const float* last = forward_->streams() + std::size_t{rows - 1U} * kFlat;
-        if (!head_split_) {  // replicated head: every rank picks the same id (screened head, else full head)
-            std::uint32_t id = 0;
-            if (head_->tokens(last, 1U, std::span(&id, 1), stream_)) return id;
-        }
-        check(head_->rows(last, 1U, stream_), "head");
-        const unsigned share = head_->vocab();  // this rank's vocabulary half
-        logits_.resize(share);
-        check(hipMemcpyAsync(logits_.data(), head_->logits(), logits_.size() * sizeof(float), hipMemcpyDeviceToHost, stream_),
-              "logits download");
-        check(hipStreamSynchronize(stream_), "head sync");
-        const std::uint32_t local = pair::first_argmax(logits_);  // strix::ernie::pair (pair_session.hpp)
-        if (!head_split_) return local;
-        // (value, id) of this rank through the same join; ids < 2^24 are exact in FP32
-        pick_[0] = logits_[local];
-        pick_[1] = static_cast<float>(rank_ * share + local);
-        check(hipMemcpyAsync(join_.begin(2U), pick_.data(), 2U * sizeof(float), hipMemcpyHostToDevice, stream_), "pick upload");
-        check(hipMemcpyAsync(picks_.data(), join_.swap(stream_), 4U * sizeof(float), hipMemcpyDeviceToHost, stream_), "pick download");
-        check(hipStreamSynchronize(stream_), "pick sync");
-        return static_cast<std::uint32_t>(picks_[0] >= picks_[2] ? picks_[1] : picks_[3]);  // first maximum
+        std::uint32_t id = 0;
+        pick(forward_->streams() + std::size_t{rows - 1U} * kFlat, 1U, std::span(&id, 1));
+        return id;
     }
 
 private:
+    // The greedy id after each of `rows` rows from `first`. Replicated head: the screened head (else the full head + first
+    // maximum) on every rank. Split head: each rank's first maximum of its vocabulary half, then per row the pick of the
+    // two (value, id) pairs through the join (the larger value; rank 0's on a tie = the lower id): the one-rank first maximum.
+    void pick(const float* first, unsigned rows, std::span<std::uint32_t> top) {
+        if (!head_split_ && head_->tokens(first, rows, top, stream_)) return;
+        check(head_->rows(first, rows, stream_), "head");
+        const unsigned share = head_->vocab();  // the whole vocabulary, or this rank's half
+        logits_.resize(std::size_t{rows} * share);
+        check(hipMemcpyAsync(logits_.data(), head_->logits(), logits_.size() * sizeof(float), hipMemcpyDeviceToHost, stream_),
+              "logits download");
+        check(hipStreamSynchronize(stream_), "head sync");
+        pick_.resize(2U * std::size_t{rows});
+        for (unsigned r = 0; r < rows; ++r) {
+            const auto row = std::span<const float>(logits_).subspan(std::size_t{r} * share, share);
+            const std::uint32_t local = pair::first_argmax(row);  // strix::ernie::pair (pair_session.hpp)
+            top[r] = local;
+            pick_[2U * r] = row[local];  // ids < 2^24 are exact in FP32
+            pick_[2U * r + 1U] = static_cast<float>(rank_ * share + local);
+        }
+        if (!head_split_) return;
+        picks_.resize(4U * std::size_t{rows});  // rank 0's (maximum, id) rows, then rank 1's
+        check(hipMemcpyAsync(join_.begin(2U * std::size_t{rows}), pick_.data(), pick_.size() * sizeof(float),
+                             hipMemcpyHostToDevice, stream_), "pick upload");
+        check(hipMemcpyAsync(picks_.data(), join_.swap(stream_), picks_.size() * sizeof(float), hipMemcpyDeviceToHost, stream_),
+              "pick download");
+        check(hipStreamSynchronize(stream_), "pick sync");
+        const std::size_t peer = 2U * std::size_t{rows};
+        for (unsigned r = 0; r < rows; ++r)
+            top[r] = static_cast<std::uint32_t>(picks_[2U * r] >= picks_[peer + 2U * r] ? picks_[2U * r + 1U]
+                                                                                         : picks_[peer + 2U * r + 1U]);
+    }
+
     void embed_upload(std::span<const std::uint32_t> ids) {
         const auto rows = static_cast<unsigned>(ids.size());
         for (unsigned r = 0; r < rows; ++r) {
@@ -148,8 +185,7 @@ private:
 
     unsigned rank_;
     hipStream_t stream_ = nullptr;
-    // STRIX_ERNIE_TP_HEAD_SPLIT=0: the head replicated on both ranks (default on: the vocabulary halves)
-    bool head_split_ = envcfg::flag("STRIX_ERNIE_TP_HEAD_SPLIT", true);
+    bool head_split_;  // the lm_head by vocabulary halves (see the constructor)
     Weights w_;
     float* wire_ = nullptr;
     xport::tp_rows_join::RowsJoin join_;
@@ -157,8 +193,9 @@ private:
     std::unique_ptr<RankForward> forward_;
     std::unique_ptr<Head> head_;
     std::vector<float> host_rows_, logits_;
-    std::array<float, 2> pick_{};   // this rank's (maximum, id)
-    std::array<float, 4> picks_{};  // rank 0's then rank 1's (maximum, id)
+    std::vector<float> pick_;   // this rank's (maximum, id) per row
+    std::vector<float> picks_;  // rank 0's rows then rank 1's (maximum, id)
+    RankForward::Observer observer_;  // the drafter's taps (empty: none)
 };
 
 }  // namespace strix::ernie::device

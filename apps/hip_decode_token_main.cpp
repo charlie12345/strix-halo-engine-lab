@@ -1,3 +1,4 @@
+#include "strix/weight/prefill_allocation.hpp"
 #include "device/hip_cost_identity.hpp"
 #include "strix/numeric/logit_comparison.hpp"
 #include "strix/pair/link_flags.hpp"
@@ -2386,6 +2387,22 @@ static int run_decode_entry(
             if (strix::qpf2k::has_gsq_gate(manifest) && (profile_pair.fast_components & strix::kFastPrefillMoe))
                 gsq_moe_receipt = "  \"prefill_gsq_moe_arithmetic\": \"" + std::string(strix::moe_q4k_a8::gsq_fast_prefill_moe_name()) + "\",\n";
             prefill_binding_request.prefill_arithmetic_identity = identity;
+            const bool measure_lowbit = strix::weight::PrefillAllocation::eligible(options.product_profile.profile) &&
+                !options.baseline && !options.prefill_exact_fp16 && !options.http_serve && options.known_prefix_prefill_rows &&
+                prefill_dense_a8;
+            auto allocation = strix::weight::PrefillAllocation::from_environment(measure_lowbit);
+            if (allocation) {
+                hipDeviceProp_t props{};
+                check_hip(hipGetDeviceProperties(&props, original_work_device->device_index()), "low-bit prefill device");
+                const auto caps = strix::lowprec::capabilities(strix::lowprec::device_for_gfx(props.gcnArchName));
+                if (caps.family == strix::lowprec::InstructionFamily::rdna_wmma && caps.supports(strix::lowprec::MatrixClass::iu8)) {
+                    prefill_binding_request.prefill_arithmetic_identity ^= allocation->identity();
+                    prefill_catalog_config.prefill_allocation =
+                        std::make_shared<const strix::weight::PrefillAllocation>(std::move(*allocation));
+                    gsq_moe_receipt += "  \"prefill_lowbit_allocation\": " +
+                        std::to_string(prefill_catalog_config.prefill_allocation->identity()) + ",\n";
+                }
+            }
         }
         prefill_catalog_config.numerical_profile = profile_pair.prefill;
         prefill_catalog_config.dense_a8 = prefill_dense_a8;

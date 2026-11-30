@@ -30,6 +30,8 @@
 #include <string>
 #include <vector>
 
+namespace strix::weight { class PrefillAllocation; }
+
 namespace strix::cuda::qwen_prefill {
 
 struct Config {
@@ -102,6 +104,7 @@ struct Config {
     // dense Q8_0 roles to NVFP4 once at load (onfly-nvfp4-rtn-g16, nvfp4-a8-v1) and read them in decode windows.
     // false (default, exact, FAST): nothing converted, every route and byte unchanged.
     bool turbo_onfly_nvfp4 = false;
+    std::shared_ptr<const weight::PrefillAllocation> prefill_allocation;  // explicit FAST/TURBO measurement
     // TURBO cache namespace (strix::profile::turbo::cache_namespace); empty outside turbo. Part of the prefix identity.
     std::string turbo_namespace;
     // Prefill arithmetic forms of the FAST profile (CUDA numerical identities, include/strix/profiles/qwen_cuda.hpp).

@@ -51,6 +51,7 @@
 #include "../../core/recurrent_slot_store_hip.hpp"
 #include "../../core/a4_tiles.hpp"
 #include "../../core/iu4a4_dense.hpp"
+#include "strix/weight/prefill_allocation.hpp"
 #include "../../core/layer_set.hpp"
 #include "../../core/null_perturb.hpp"
 #include "../../core/f16_dense_iu4.hpp"
@@ -458,7 +459,8 @@ void mlp(const Tensor& g, const Tensor& u, const Tensor& d, const float* x, floa
         return;
     }
     static const bool pair = strix::envcfg::flag("STRIX_DENSE_GLU_PAIR", true);
-    const bool wide_glu = rows > 16U && !wide_ok(g, wide) && wide_iu4_ok(g, wide, rows) && wide_iu4_ok(u, wide, rows) &&
+    const bool any_a4 = a4_ok(g, wide) || a4_ok(u, wide) || a4_ok(d, wide);
+    const bool wide_glu = rows > 16U && !any_a4 && !wide_ok(g, wide) && wide_iu4_ok(g, wide, rows) && wide_iu4_ok(u, wide, rows) &&
                           wide_iu4_ok(d, wide, rows) && g.outputs == u.outputs && g.inputs == u.inputs && d.inputs == g.outputs;
     if (fuse && pair && wide_glu && fast4_emu() == 0 && wide_iu4_x16(g, wide, rows) && wide_iu4_x16(d, wide, rows)) {
         namespace iu = core::f16_dense_tall::iu4a16;
@@ -472,7 +474,7 @@ void mlp(const Tensor& g, const Tensor& u, const Tensor& d, const float* x, floa
             return;
         }
     }
-    if (fuse && rows > 16U && !wide_ok(g, wide) && wide_iu4_ok(g, wide, rows) && wide_iu4_ok(u, wide, rows) && wide_iu4_ok(d, wide, rows) &&
+    if (fuse && !any_a4 && rows > 16U && !wide_ok(g, wide) && wide_iu4_ok(g, wide, rows) && wide_iu4_ok(u, wide, rows) && wide_iu4_ok(d, wide, rows) &&
         g.outputs == u.outputs && d.inputs == g.outputs && wide_iu4_x16(d, wide, rows)) {
         const bool x16 = wide_iu4_x16(g, wide, rows);
         if (x16) x16_tiles(x, wide.xt, rows, g.inputs, s);
@@ -491,6 +493,10 @@ void glu(const Tensor& g, const Tensor& u, const float* x, float* out, unsigned 
     if (rows > 16U && a4_ok(g, wide) && a4_ok(u, wide) && g.inputs == u.inputs && g.outputs == u.outputs) {
         a4_linear(g, x, wide.g, rows, s, wide);
         a4_linear(u, x, wide.u, rows, s, wide, false);  // gate and up share one quantised x
+        STRIX_HIP_LAUNCH(Rdna3Layout, ops::glu::swiglu_grid_kernel<<<1024, 256, 0, s>>>(wide.g, wide.u, out, std::size_t(rows) * g.outputs, ops::glu::NoPreparedStore{}));
+    } else if (rows > 16U && (a4_ok(g, wide) || a4_ok(u, wide))) {
+        linear(g, x, wide.g, rows, s, wide, iu4);
+        linear(u, x, wide.u, rows, s, wide, iu4);
         STRIX_HIP_LAUNCH(Rdna3Layout, ops::glu::swiglu_grid_kernel<<<1024, 256, 0, s>>>(wide.g, wide.u, out, std::size_t(rows) * g.outputs, ops::glu::NoPreparedStore{}));
     } else if (rows > 16U && wide_ok(g, wide) && wide_ok(u, wide) && g.outputs == u.outputs) {
         wide_quant(x, g.inputs, rows, s, wide);
@@ -751,7 +757,8 @@ struct HipEngine::Impl {
 
     // STRIX_DENSE_A4W4: activation operand of one window (rows x maxin) and the rotated copy of every wide-eligible IU4
     // layer projection (requantised on the device from the resident g64 pack; the pack stays for decode / exact paths).
-    void load_a4(unsigned rows, unsigned maxin) {
+    void load_a4(unsigned rows, unsigned maxin,
+                 const std::optional<weight::PrefillAllocation>& allocation) {
         namespace ad = core::iu4a4_dense;
         alloc0(&wide.a4.codes, ad::act_code_bytes(rows, maxin));
         alloc0(&wide.a4.u, ad::act_u_bytes(rows, maxin));
@@ -759,10 +766,19 @@ struct HipEngine::Impl {
         const auto t0 = std::chrono::steady_clock::now();
         std::size_t bytes = 0;
         unsigned count = 0;
-        const core::LayerSet on = a4w4_layers(cfg.layers);
+        const core::LayerSet on = allocation ? core::LayerSet{} : a4w4_layers(cfg.layers);
+        unsigned layers = 0;
         for (unsigned l = own_begin; l < own_end; ++l) {
-            if (!on.test(l)) continue;
-            for (Tensor* t : {&L[l].gate, &L[l].up, &L[l].down, &L[l].qkv, &L[l].z, &L[l].out, &L[l].q, &L[l].k, &L[l].v, &L[l].o}) {
+            if (!allocation && !on.test(l)) continue;
+            auto& y = L[l];
+            const std::pair<Tensor*, std::string_view> sites[] = {
+                {&y.gate, "ffn_gate.weight"}, {&y.up, "ffn_up.weight"}, {&y.down, "ffn_down.weight"},
+                {&y.qkv, "attn_qkv.weight"}, {&y.z, "attn_gate.weight"}, {&y.out, "ssm_out.weight"},
+                {&y.q, "attn_q.weight"}, {&y.k, "attn_k.weight"}, {&y.v, "attn_v.weight"}, {&y.o, "attn_output.weight"},
+            };
+            const unsigned before = count;
+            for (const auto& [t, name] : sites) {
+                if (allocation && !allocation->admits(l, {name}, weight::PrefillAllocation::Width::four)) continue;
                 if (!t->data || t->fmt != kIu4Fmt || !ad::supported(t->inputs, t->outputs)) continue;
                 HK(hipMalloc(&t->a4, ad::weight_code_bytes(t->inputs, t->outputs)));
                 HK(hipMalloc(&t->a4_step, ad::weight_step_bytes(t->inputs, t->outputs)));
@@ -772,10 +788,11 @@ struct HipEngine::Impl {
                 bytes += ad::weight_code_bytes(t->inputs, t->outputs) + ad::weight_step_bytes(t->inputs, t->outputs);
                 ++count;
             }
+            layers += count != before ? 1U : 0U;
         }
         HK(hipDeviceSynchronize());
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        std::fprintf(stderr, "qwen35-hip: A4W4 rotated weights: %u tensors in %u layers, %.2f GiB, %.0f ms\n", count, on.count(),
+        std::fprintf(stderr, "qwen35-hip: A4W4 rotated weights: %u tensors in %u layers, %.2f GiB, %.0f ms\n", count, layers,
                      double(bytes) / double(1ULL << 30), ms);
     }
 
@@ -914,7 +931,18 @@ struct HipEngine::Impl {
             alloc0(&wide.g, std::size_t(RS) * I * 4U);
             alloc0(&wide.u, std::size_t(RS) * I * 4U);
             alloc0(&wide.xt, core::f16_dense_tall::x16_bytes(RS, unsigned(maxin)));
-            if (a4w4_on()) load_a4(RS, unsigned(maxin));
+            const auto allocation = weight::PrefillAllocation::from_environment(opt.prefill_allocation);
+            if (allocation) {
+                int device = 0;
+                hipDeviceProp_t props{};
+                HK(hipGetDevice(&device));
+                HK(hipGetDeviceProperties(&props, device));
+                const auto caps = lowprec::capabilities(lowprec::device_for_gfx(props.gcnArchName));
+                if (caps.family == lowprec::InstructionFamily::rdna_wmma && caps.supports(lowprec::MatrixClass::iu4))
+                    load_a4(RS, unsigned(maxin), allocation);
+            } else if (a4w4_on()) {
+                load_a4(RS, unsigned(maxin), std::nullopt);
+            }
             // flash attention of the wide windows: geometry the shared adapter is instantiated for (Dim 256, GQA group 6)
             if (D == 256U && cfg.heads == 6U * cfg.kv_heads) {
                 vt_stride = (opt.max_positions + 15U) / 16U * 16U;

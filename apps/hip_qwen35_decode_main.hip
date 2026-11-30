@@ -5,6 +5,7 @@
 // shared resolver finds an MTP layer
 // (hip_spec_defaults.hpp: --mtp auto|off|FILE, --draft-rows on|off), else one row per step. --dump-logits keeps one row per step.
 // Home: specific = app glue; engine in include/strix/qwen35/hip_engine.hpp, kernels shared.
+#include "strix/weight/prefill_allocation.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include <algorithm>
@@ -266,6 +267,7 @@ int main(int argc, char** argv) try {
     }
 
     HipEngineOptions opt;
+    opt.prefill_allocation = strix::weight::PrefillAllocation::eligible(profile.profile);
     opt.max_positions = maxpos;
     opt.kv_bf16_tail = decode_kv.bf16_tail;
     opt.decode_kv = decode_kv.k8v4 ? strix::qwen35::DecodeKv::k8v4

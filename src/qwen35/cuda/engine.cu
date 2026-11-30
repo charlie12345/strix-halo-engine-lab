@@ -4,6 +4,7 @@
 #include "strix/device/graph_inspection.hpp"
 #include "strix/qwen35/cuda_engine.hpp"
 #include "strix/session/slot_book.hpp"
+#include "strix/weight/prefill_allocation.hpp"
 
 #include <algorithm>
 #include <array>
@@ -407,32 +408,54 @@ struct CudaEngine::Impl {
     }
     [[nodiscard]] std::string nm(std::uint32_t l, const char* suffix) const { return "blk." + std::to_string(l) + "." + suffix; }
 
-    LayerW resolve(std::uint32_t l, bool attn) const {
+    std::optional<weight::PrefillAllocation> allocation;
+    std::unordered_map<const void*, cc::DenseWeight> allocated_prefill;
+
+    LayerW resolve(std::uint32_t l, bool attn) {
         LayerW w;
         w.attn = attn;
+        const auto prefill_weight = [&](const char* suffix) {
+            const auto name = nm(l, suffix);
+            const auto dense = W.dense(name);
+            if (!allocation || l >= c.layers || !allocation->admits(name, weight::PrefillAllocation::Width::four) ||
+                !cc::dense_big_fast4_supported() || !cc::dense_big_supported(dense) || dense.in % 128U != 0U)
+                return dense;
+            auto compact = dense;
+            if (dense.format == cc::WeightFormat::bf16) {
+                // The native projection stays resident for decode and short
+                // prompt tails. This shadow is bound only by the wide GEMM.
+                auto* data = alloc<std::uint8_t>(cc::nvfp4_bytes(dense.out, dense.in));
+                CK(cc::nvfp4_quantize_bf16(dense.data, dense.out, dense.in, data, &compact.gscale, s));
+                compact.data = data;
+                compact.format = cc::WeightFormat::nvfp4;
+            }
+            if (compact.format == cc::WeightFormat::nvfp4)
+                allocated_prefill.emplace(dense.data, compact);
+            return dense;
+        };
         w.attn_norm = W.f32(nm(l, "attn_norm.weight"));
         w.post_norm = W.f32(nm(l, "post_attention_norm.weight"));
         if (!attn) {
-            w.qkv = W.dense(nm(l, "attn_qkv.weight"));
-            w.gate = W.dense(nm(l, "attn_gate.weight"));
+            w.qkv = prefill_weight("attn_qkv.weight");
+            w.gate = prefill_weight("attn_gate.weight");
             w.beta = W.dense(nm(l, "ssm_beta.weight"));
             w.alpha = W.dense(nm(l, "ssm_alpha.weight"));
-            w.out = W.dense(nm(l, "ssm_out.weight"));
+            w.out = prefill_weight("ssm_out.weight");
             w.conv = W.f32(nm(l, "ssm_conv1d.weight"));
             w.ssm_a = W.f32(nm(l, "ssm_a"));
             w.dt = W.f32(nm(l, "ssm_dt.bias"));
             w.ssm_norm = W.f32(nm(l, "ssm_norm.weight"));
         } else {
-            w.q = W.dense(nm(l, "attn_q.weight"));
-            w.k = W.dense(nm(l, "attn_k.weight"));
-            w.v = W.dense(nm(l, "attn_v.weight"));
-            w.o = W.dense(nm(l, "attn_output.weight"));
+            w.q = prefill_weight("attn_q.weight");
+            w.k = prefill_weight("attn_k.weight");
+            w.v = prefill_weight("attn_v.weight");
+            w.o = prefill_weight("attn_output.weight");
             w.qn = W.f32(nm(l, "attn_q_norm.weight"));
             w.kn = W.f32(nm(l, "attn_k_norm.weight"));
         }
-        w.ffn_gate = W.dense(nm(l, "ffn_gate.weight"));
-        w.ffn_up = W.dense(nm(l, "ffn_up.weight"));
-        w.ffn_down = W.dense(nm(l, "ffn_down.weight"));
+        w.ffn_gate = prefill_weight("ffn_gate.weight");
+        w.ffn_up = prefill_weight("ffn_up.weight");
+        w.ffn_down = prefill_weight("ffn_down.weight");
         return w;
     }
 
@@ -495,6 +518,9 @@ struct CudaEngine::Impl {
             if (layer_sum) CK(cc::nvfp4_reserve_workspace(std::min<std::size_t>(layer_sum, std::max<std::size_t>(need * 4, 64u << 20)), s));
         }
         for (std::uint32_t l = 0; l < c.layers; ++l) L.push_back(resolve(l, c.kind(l) == LayerKind::full_attention));
+        if (allocation)
+            std::fprintf(stderr, "qwen35-cuda: prefill allocation %llu, %zu NVFP4 projections\n",
+                         static_cast<unsigned long long>(allocation->identity()), allocated_prefill.size());
         head = W.has("output.weight") ? W.dense("output.weight") : W.dense("token_embd.weight");
         embd = W.dense("token_embd.weight");
         out_norm = W.f32("output_norm.weight");
@@ -1283,6 +1309,7 @@ struct CudaEngine::Impl {
         std::uint32_t act_in = 0, act_rows = 0;
         cc::BigAct act[2];
         bool have[2] = {false, false};
+        PrefillArith act_arith[2] = {PrefillArith::exact, PrefillArith::exact};
         // FAST4 norm fold: xn = rmsnorm(x, norm_gain) is PENDING (never written) while norm_gain != nullptr; pf_act quantises it
         // straight from x or materialises the f32 rows. A GEMM writing x drops a pending xn (xn_dead: reading it would be an error).
         const float* norm_gain = nullptr;
@@ -1301,7 +1328,6 @@ struct CudaEngine::Impl {
         std::unique_ptr<cc::BigOperandCache, CacheDel> cache;
         bool cache_tried = false;
         std::vector<std::unique_ptr<Slot>> sl;
-        int terms = 3;
         // e4m3 KV shadow (opt.prefill_attn8): per attention layer, allocated on first use; positions < sh_end mirror the BF16 cache.
         std::vector<cc::KvShadowE4m3> sh;
         std::uint32_t sh_end = 0, sh_from = 0, start = 0;
@@ -1462,6 +1488,15 @@ struct CudaEngine::Impl {
                : opt.prefill_arith == PrefillArith::fast8 ? cc::BigClass::fast8
                                                           : cc::BigClass::exact;
     }
+    [[nodiscard]] const cc::DenseWeight* compact_projection(const cc::DenseWeight& w, std::uint32_t rows) const {
+        if (!allocation || rows <= RM) return nullptr;
+        const auto found = allocated_prefill.find(w.data);
+        return found == allocated_prefill.end() ? nullptr : &found->second;
+    }
+    [[nodiscard]] PrefillArith projection_arith(const cc::DenseWeight& w, std::uint32_t rows) const {
+        if (!allocation) return opt.prefill_arith;
+        return compact_projection(w, rows) ? PrefillArith::fast4 : PrefillArith::exact;
+    }
     [[nodiscard]] int pf_terms() const {
         if (opt.prefill_arith == PrefillArith::fast || opt.prefill_arith == PrefillArith::fast8 || opt.prefill_arith == PrefillArith::fast4)
             return 1;
@@ -1471,7 +1506,7 @@ struct CudaEngine::Impl {
     }
 
     // the activation planes of x for weight w (split lazily, cached until x changes)
-    const cc::BigAct& pf_act(Slot& sl, const float* x, std::uint32_t rows, const cc::DenseWeight& w) {
+    const cc::BigAct& pf_act(Slot& sl, const float* x, std::uint32_t rows, const cc::DenseWeight& w, PrefillArith arith) {
         if (sl.act_x != x || sl.act_in != w.in || sl.act_rows != rows) {
             sl.have[0] = sl.have[1] = false;
             sl.act_x = x;
@@ -1479,9 +1514,13 @@ struct CudaEngine::Impl {
             sl.act_rows = rows;
         }
         const int cls = w.format == cc::WeightFormat::nvfp4 ? 1 : 0;
+        if (sl.act_arith[cls] != arith) {
+            sl.have[cls] = false;
+            sl.act_arith[cls] = arith;
+        }
         if (x == sl.xn && sl.xn_dead) throw std::logic_error("prefill: normalised rows read after their residual source was overwritten");
         if (x == sl.gout && sl.gout_gain != nullptr && !sl.have[cls]) {
-            if (cls == 1 && opt.prefill_arith == PrefillArith::fast4 && w.in == gd.v_width()) {
+            if (cls == 1 && arith == PrefillArith::fast4 && w.in == gd.v_width()) {
                 CK(cc::dense_big_gated_norm_split4(sl.gout, sl.z, sl.gout_gain, c.rms_eps, rows, w.in, &sl.act[1], sl.st, sl.bc));
                 sl.have[1] = true;
             } else {  // any other consumer: apply the norm in place first (the unfolded chunked path)
@@ -1490,18 +1529,20 @@ struct CudaEngine::Impl {
             }
         }
         if (x == sl.xn && sl.norm_gain != nullptr && !sl.have[cls]) {
-            if (cls == 1 && opt.prefill_arith == PrefillArith::fast4 && w.in == c.hidden) {
+            if (cls == 1 && arith == PrefillArith::fast4 && w.in == c.hidden) {
                 CK(cc::dense_big_norm_split4(sl.x, sl.norm_gain, c.rms_eps, rows, w.in, &sl.act[1], sl.st, sl.bc));
                 sl.have[1] = true;
             } else {
                 pf_norm_materialise(sl, rows);
             }
         }
-        if (!sl.have[cls] && cls == 1 && opt.prefill_arith == PrefillArith::fast4) {
+        if (!sl.have[cls] && cls == 1 && arith == PrefillArith::fast4) {
             CK(cc::dense_big_split4(x, rows, w.in, &sl.act[cls], sl.st, sl.bc));
             sl.have[cls] = true;
         } else if (!sl.have[cls]) {
-            CK(cc::dense_big_split(x, rows, w.in, w.format, pf.terms, &sl.act[cls], sl.st, sl.bc, opt.prefill_arith == PrefillArith::fast8));
+            const auto exact = opt.dense_arithmetic;
+            const auto terms = allocation ? (exact == cc::DenseArith::mma3 ? 3 : exact == cc::DenseArith::mma2 ? 2 : 1) : pf_terms();
+            CK(cc::dense_big_split(x, rows, w.in, w.format, terms, &sl.act[cls], sl.st, sl.bc, arith == PrefillArith::fast8));
             sl.have[cls] = true;
         }
         return sl.act[cls];
@@ -1517,7 +1558,7 @@ struct CudaEngine::Impl {
     void pf_norm(Slot& sl, const float* gain, std::uint32_t rows) {
         pf_dirty(sl);
         sl.xn_dead = false;
-        if (opt.prefill_norm_fold && opt.prefill_arith == PrefillArith::fast4 && cc::dense_big_norm_split4_fits(c.hidden)) {
+        if (!allocation && opt.prefill_norm_fold && opt.prefill_arith == PrefillArith::fast4 && cc::dense_big_norm_split4_fits(c.hidden)) {
             sl.norm_gain = gain;
             return;
         }
@@ -1532,34 +1573,40 @@ struct CudaEngine::Impl {
     }
 
     void pf_gemm(Slot& sl, const cc::DenseWeight& w, const float* x, std::uint32_t rows, float* y, const float* aux, cc::BigEpi epi) {
-        const cc::BigAct& a = pf_act(sl, x, rows, w);
+        const auto* compact = compact_projection(w, rows);
+        const auto& weight = compact ? *compact : w;
+        const auto arith = compact ? PrefillArith::fast4 : allocation ? PrefillArith::exact : opt.prefill_arith;
+        const cc::BigAct& a = pf_act(sl, x, rows, weight, arith);
         if (y == sl.x && sl.norm_gain != nullptr) {  // x is overwritten: a still pending xn can no longer be produced
             sl.norm_gain = nullptr;
             sl.xn_dead = true;
         }
-        CK(cc::dense_big_gemm(w, a, y, aux, epi, sl.st, sl.bc));
+        CK(cc::dense_big_gemm(weight, a, y, aux, epi, sl.st, sl.bc));
     }
 
     void pf_mlp(Slot& sl, const LayerW& w, std::uint32_t rows) {
         pf_norm(sl, w.post_norm, rows);
-        if (opt.prefill_arith == PrefillArith::fast4 && w.ffn_gate.format == cc::WeightFormat::nvfp4 && w.ffn_up.format == cc::WeightFormat::nvfp4) {
+        if (projection_arith(w.ffn_gate, rows) == PrefillArith::fast4 && projection_arith(w.ffn_up, rows) == PrefillArith::fast4 &&
+            w.ffn_gate.format == cc::WeightFormat::nvfp4 && w.ffn_up.format == cc::WeightFormat::nvfp4) {
             // FAST4: gate and up in ONE GEMM, SwiGLU in registers (no f32 gate round trip through hid)
-            if (opt.prefill_hid == PrefillHid::bf16 && w.ffn_down.format == cc::WeightFormat::nvfp4) {
+            if (opt.prefill_hid == PrefillHid::bf16 && projection_arith(w.ffn_down, rows) == PrefillArith::fast4 &&
+                w.ffn_down.format == cc::WeightFormat::nvfp4) {
                 // FAST nvfp4-tile-h16-v1: H stored as BF16 rows (first half of hid) and the down operand quantised from them: half
                 // the H bytes written by the epilogue and read by the quantiser. The f32 rows of hid are never formed.
                 auto* const h16 = reinterpret_cast<std::uint16_t*>(sl.hid);
-                CK(cc::dense_big_glu4(w.ffn_gate, w.ffn_up, pf_act(sl, sl.xn, rows, w.ffn_gate), h16, sl.st, sl.bc));
+                CK(cc::dense_big_glu4(w.ffn_gate, w.ffn_up, pf_act(sl, sl.xn, rows, w.ffn_gate, PrefillArith::fast4), h16, sl.st, sl.bc));
                 pf_dirty(sl);
                 sl.act_x = sl.hid;  // pf_act of the down GEMM finds this operand (keyed by hid, the rows' storage)
                 sl.act_in = w.ffn_down.in;
                 sl.act_rows = rows;
                 CK(cc::dense_big_split4(static_cast<const std::uint16_t*>(h16), rows, w.ffn_down.in, &sl.act[1], sl.st, sl.bc));
                 sl.have[1] = true;
+                sl.act_arith[1] = PrefillArith::fast4;
                 pf_gemm(sl, w.ffn_down, sl.hid, rows, sl.x, sl.x, cc::BigEpi::residual);
                 pf_dirty(sl);
                 return;
             }
-            CK(cc::dense_big_glu4(w.ffn_gate, w.ffn_up, pf_act(sl, sl.xn, rows, w.ffn_gate), sl.hid, sl.st, sl.bc));
+            CK(cc::dense_big_glu4(w.ffn_gate, w.ffn_up, pf_act(sl, sl.xn, rows, w.ffn_gate, PrefillArith::fast4), sl.hid, sl.st, sl.bc));
         } else {
             pf_gemm(sl, w.ffn_gate, sl.xn, rows, sl.hid, nullptr, cc::BigEpi::none);
             pf_gemm(sl, w.ffn_up, sl.xn, rows, sl.hid, sl.hid, cc::BigEpi::silu_mul);  // y = silu(gate) * up, in place
@@ -1626,7 +1673,7 @@ struct CudaEngine::Impl {
                 const auto& cl = commit_layers[gi++];
                 // FAST4 norm fold on the chunked path: the gated RMSNorm is left pending and folded into the ssm_out A operand (bitwise)
                 cc::GdnChunkWork gw = sl.gdn_ws;
-                gw.defer_norm = opt.prefill_norm_fold && opt.prefill_arith == PrefillArith::fast4 && gw.ws != nullptr &&
+                gw.defer_norm = opt.prefill_norm_fold && projection_arith(w.out, rows) == PrefillArith::fast4 && gw.ws != nullptr &&
                                 w.out.format == cc::WeightFormat::nvfp4 && cc::dense_big_norm_split4_fits(gd.v_width());
                 CK(cc::gdn_prefill_layer(gd, cl.layer, cl.state, cc::GdnWindow{sl.raw, sl.qkvc, sl.ar, sl.br}, sl.z, sl.gout, rows, c.rms_eps,
                                          sl.cpar, gw, sl.st));
@@ -1730,7 +1777,6 @@ struct CudaEngine::Impl {
         const auto plan = cc::plan_chunks(n, C, opt.prefill_ramp, 128);
         const std::uint32_t nchunks = static_cast<std::uint32_t>(plan.size());
         pf_init(std::min({std::max<std::uint32_t>(1, opt.prefill_slots), nchunks, pf.slot_cap}));
-        pf.terms = pf_terms();
         if (attn8_on()) {
             pf_shadow_init();
             pf.start = committed;
@@ -2088,6 +2134,7 @@ std::unique_ptr<CudaEngine> CudaEngine::from_gguf(const std::string& path, const
     CK(cudaGetDevice(&P.device));
     if (opt.prefill_slots < 1 || opt.prefill_slots > 2) throw std::invalid_argument("prefill_slots expects 1..2");
     P.opt = opt;
+    P.allocation = weight::PrefillAllocation::from_environment(opt.prefill_allocation);
     P.graphs_on = opt.use_graphs;
     if (!opt.max_positions) throw std::invalid_argument("max_positions must be positive");
     const auto info = gguf::read_file(path);
@@ -2241,6 +2288,7 @@ std::unique_ptr<CudaEngine> CudaEngine::synthetic(const Config& cfg, PackFormat 
     CK(cudaGetDevice(&P.device));
     if (opt.prefill_slots < 1 || opt.prefill_slots > 2) throw std::invalid_argument("prefill_slots expects 1..2");
     P.opt = opt;
+    P.allocation = weight::PrefillAllocation::from_environment(opt.prefill_allocation);
     P.graphs_on = opt.use_graphs;
     P.c = cfg;
     validate_backend(P.c, opt.max_positions);

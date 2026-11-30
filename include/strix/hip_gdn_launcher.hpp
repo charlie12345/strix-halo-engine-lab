@@ -42,6 +42,8 @@ struct HipGdnLauncherConfig {
     bool dense_f16_prefill = false;
     // fast-prefill component dense8: prompt launches of 64..256 rows run q8_rows::launch_dense_g64 (prefill only).
     bool dense_g64_prefill = false;
+    // Select either projection independently for a mixed allocation.
+    bool prefill_g64_in = false, prefill_g64_out = false;
     bool dense_trellis_projections = false;
 };
 

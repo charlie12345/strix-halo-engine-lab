@@ -49,6 +49,7 @@
 #include "strix/cuda/vram_guard.hpp"
 #include "strix/qwen_weight_packs.hpp"
 #include "strix/qwen/qsa_output_weight_plan.hpp"
+#include "strix/qwen/prefill_allocation.hpp"
 #include "strix/rows_fit.hpp"
 
 #include "strix/cuda/amd_math_tables.hpp"
@@ -556,6 +557,13 @@ struct Prefill::Impl : BlockFields {
     std::uint64_t onfly_source_bytes = 0, onfly_image_bytes = 0;
     double onfly_seconds = 0;
     void convert_onfly();
+    struct FreeOnfly {
+        void operator()(void* p) const { if (p) (void)cudaFree(p); }
+    };
+    std::vector<std::unique_ptr<void, FreeOnfly>> onfly_allocations;
+    dn::OnflyImages prefill_lowbit_images, decode_onfly_images;
+    std::array<::strix::qwen::prefill_lowbit::Layer, kLayers> allocated_prefill{};
+    bool prefill_lowbit_int8 = false;
     std::string block_fit_note;  // "8192->6144 rows (reserve 512 MiB)" when the block fit reduced the capacity
     std::uint32_t transcoded = 0;              // tensors transcoded at load
     StateCopyStream state_copy;
@@ -844,7 +852,19 @@ void Prefill::Impl::upload_model() {
     if (admission.pack->arithmetic == "exact" && native_experts)
         throw std::logic_error(std::string("Qwen weight pack ") + std::string(admission.pack->id) + " disagrees with the expert route");
     ck(cudaStreamSynchronize(stream), "hc pack");
-    if (cfg.turbo_onfly_nvfp4) convert_onfly();
+    if (cfg.prefill_allocation) {
+        cudaDeviceProp props{};
+        ck(cudaGetDeviceProperties(&props, cfg.device), "prefill low-bit device");
+        const auto dev = lowprec::device_for_sm(static_cast<unsigned>(props.major), static_cast<unsigned>(props.minor));
+        const auto caps = lowprec::capabilities(dev);
+        prefill_lowbit_int8 = caps.supports(lowprec::MatrixClass::int8);
+        for (std::uint32_t l = 0; l < kLayers; ++l)
+            allocated_prefill[l] = ::strix::qwen::prefill_lowbit::bind(*cfg.prefill_allocation, l,
+                                                                    weight::PrefillAllocation::Width::four);
+        if (cfg.turbo_onfly_nvfp4 || caps.supports(lowprec::MatrixClass::nvfp4)) convert_onfly();
+    } else if (cfg.turbo_onfly_nvfp4) {
+        convert_onfly();
+    }
 }
 #endif
 
@@ -860,10 +880,17 @@ void Prefill::Impl::convert_onfly() {
                                       k_ffn_up_shexp_weight, k_ffn_down_shexp_weight};
     constexpr std::uint32_t kQ8_0 = 8;
     const auto t0 = Clock::now();
-    float* scratch = dev_alloc<float>(1, "turbo onfly scratch");
+    const std::unique_ptr<float, FreeOnfly> scratch(dev_alloc<float>(1, "turbo onfly scratch"));
     for (std::uint32_t l = 0; l < kLayers; ++l) {
         const std::string blk = "blk." + std::to_string(l);
+        const auto& chosen = allocated_prefill[l];
         for (const LayerTensor role : kRoles) {
+            const bool prefill = role == k_attn_qkv_weight || role == k_attn_gate_weight ? chosen.gdn_in :
+                role == k_ssm_out_weight ? chosen.gdn_out :
+                role == k_attn_output_weight ? chosen.attention_out :
+                role == k_attn_q_weight || role == k_attn_k_weight || role == k_attn_v_weight ? chosen.attention_in :
+                chosen.shared_expert;
+            if (!prefill && !cfg.turbo_onfly_nvfp4) continue;
             void* q8 = lw[l].p[role];
             if (!q8) continue;   // GDN-only / QSA-only roles
             const std::string name = blk + kLayerTensorSuffix[role];
@@ -873,25 +900,31 @@ void Prefill::Impl::convert_onfly() {
             const auto k = static_cast<std::uint32_t>(t->dimensions[0]), n = static_cast<std::uint32_t>(t->dimensions[1]);
             if (k % 64U != 0U) continue;
             a8::Image image;
-            image.codes = dev_alloc<std::uint8_t>(std::uint64_t{n} * (k / 2U), "turbo onfly codes");
-            image.scales = dev_alloc<std::uint8_t>(std::uint64_t{n} * (k / 16U), "turbo onfly scales");
-            ck(a8::convert_q8_0(q8, n, k, image, scratch, stream), "turbo onfly convert");
+            auto codes = std::unique_ptr<std::uint8_t, FreeOnfly>(
+                dev_alloc<std::uint8_t>(std::uint64_t{n} * (k / 2U), "turbo onfly codes"));
+            auto scales = std::unique_ptr<std::uint8_t, FreeOnfly>(
+                dev_alloc<std::uint8_t>(std::uint64_t{n} * (k / 16U), "turbo onfly scales"));
+            image.codes = codes.get();
+            image.scales = scales.get();
+            ck(a8::convert_q8_0(q8, n, k, image, scratch.get(), stream), "turbo onfly convert");
+            onfly_allocations.emplace_back(std::move(codes));
+            onfly_allocations.emplace_back(std::move(scales));
             dn::OnflyImage reg;
             reg.codes = image.codes;
             reg.scales = image.scales;
             reg.tensor_scale = image.tensor_scale;
             reg.outputs = n;
             reg.width = k;
-            dn::onfly_register(q8, reg);
+            if (cfg.turbo_onfly_nvfp4) decode_onfly_images.emplace(q8, reg);
+            if (prefill) prefill_lowbit_images.emplace(q8, reg);
             ++onfly_tensors;
             onfly_source_bytes += t->byte_size;
             onfly_image_bytes += a8::image_bytes(n, k);
         }
     }
     ck(cudaStreamSynchronize(stream), "turbo onfly");
-    ck(cudaFree(scratch), "turbo onfly scratch");
     onfly_seconds = std::chrono::duration<double>(Clock::now() - t0).count();
-    if (onfly_tensors == 0) throw std::runtime_error("--turbo-weights onfly: no Q8_0 dense tensor to convert in this pack");
+    if (cfg.turbo_onfly_nvfp4 && onfly_tensors == 0) throw std::runtime_error("--turbo-weights onfly: no Q8_0 dense tensor to convert in this pack");
 }
 
 void Prefill::Impl::upload_ple() {
@@ -1561,6 +1594,11 @@ Prefill::Prefill(const Config& config) : impl_(std::make_unique<Impl>()) {
             ",\"rawdot_row_bytes\":" + std::to_string(qwen_route::row_bytes(true)) +
             ",\"rawdot_capacity_bytes\":" + std::to_string(qwen_route::layout(m.cap, true).bytes) + "}";
     }
+    if (config.prefill_allocation) {
+        m.describe.pop_back();
+        m.describe += ",\"prefill_lowbit_allocation\":" + std::to_string(config.prefill_allocation->identity()) +
+            ",\"prefill_lowbit_nvfp4_tensors\":" + std::to_string(m.prefill_lowbit_images.size()) + "}";
+    }
     if (config.turbo_onfly_nvfp4) {
         m.describe.pop_back();
         m.describe += ",\"turbo_weights\":\"onfly-nvfp4-rtn-g16\",\"turbo_arithmetic\":\"" +
@@ -1619,13 +1657,15 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
     NvtxScope nv;
     // TURBO onfly: decode windows (every row count, so a session's bits never depend on its cohort) read the NVFP4
     // images; prefill blocks keep Q8_0. No registration (exact / FAST): no route changes.
-    const dn::OnflyScope onfly(window && cfg.turbo_onfly_nvfp4);
     std::uint32_t rows = 0;  // all rows of the block
     for (std::uint32_t i = 0; i < count; ++i) {
         if (seg[i].s->target_identity != qwen_options::numerical_identity(cfg).hash)
             throw std::logic_error("Qwen session target identity mismatch");
         rows += seg[i].rows;
     }
+    const bool lowbit_prompt = cfg.prefill_allocation && ::strix::qwen::prefill_lowbit::cuda_dense_rows(window, rows);
+    const dn::OnflyScope onfly(window ? cfg.turbo_onfly_nvfp4 : lowbit_prompt,
+                               window ? &decode_onfly_images : &prefill_lowbit_images);
     if (trace_file && rows > trace_cap) {
         ck(cudaStreamSynchronize(stream), "expert trace grow");
         if (trace_host) ck(cudaFreeHost(trace_host), "expert trace free");
@@ -1883,6 +1923,9 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
         ew.gate = static_cast<const std::uint8_t*>(lw[l].p[k_ffn_gate_exps_weight]);
         ew.up = static_cast<const std::uint8_t*>(lw[l].p[k_ffn_up_exps_weight]);
         ew.down = static_cast<const std::uint8_t*>(lw[l].p[k_ffn_down_exps_weight]);
+        if (lowbit_prompt && ::strix::qwen::prefill_lowbit::cuda_expert_rows(rows) && prefill_lowbit_int8 && !tier && !route_policy.enabled &&
+            !cfg.forms.moe_mma && allocated_prefill[l].routed_experts && moe::gsq_types(ew))
+            ew.arithmetic = qwen_packs::ExpertArithmetic::gsq_i8_turbo;
         nv.push("moe_routed");
         if (!tier) {
             // FAST form: prefill blocks only; the receipt records what was dispatched (native experts fall back).

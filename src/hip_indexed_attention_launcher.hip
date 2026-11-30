@@ -6902,7 +6902,7 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
     }
     dispatch_weight_kind(tensors.out.manifest->ggml_type, [&](auto kind) {
         launch_qsa_rows_output<decltype(kind)::value, Rows>(config.wave8_q8_output, config.dense_a8_projections, out,
-            reinterpret_cast<const void*>(tensors.out.runtime->address), a.attention_width, a.hidden, stream, config.dense_f16_prefill, config.dense_g64_prefill);
+            reinterpret_cast<const void*>(tensors.out.runtime->address), a.attention_width, a.hidden, stream, config.dense_f16_prefill, config.dense_g64_prefill || config.prefill_g64_out);
     });
     check_hip(hipGetLastError(), "QSA known-window output projection launch");
 }
@@ -7091,22 +7091,27 @@ unsigned enqueue_qsa_prefill_dense_inputs(const std::vector<QsaKnownRows<8U>>& t
     const std::array<std::uint32_t, 5> outputs{a.index_q_width, a.index_dim, a.q_gate_width, a.kv_width, a.kv_width};
     const std::array<float* WorkspacePointers::*, 5> targets{&WorkspacePointers::index_query, &WorkspacePointers::current_index_key,
         &WorkspacePointers::q_gate, &WorkspacePointers::current_k, &WorkspacePointers::current_v};
-    auto site = std::make_unique<QsaInputRowsSite<W>>();
-    unsigned mask = 0U;
-    for (unsigned m = 0; m < 5U; ++m) {
-        if (matrices[m]->manifest->ggml_type != 8U) continue;
-        const auto g = site->segments.count++;
-        site->segments.weights[g] = reinterpret_cast<const unsigned char*>(matrices[m]->runtime->address);
-        site->segments.first[g + 1U] = site->segments.first[g] + outputs[m];
-        for (unsigned r = 0; r < W; ++r) site->output[g][r] = tiles[first + r / 8U].row[r % 8U].workspace.*targets[m];
-        mask |= 1U << m;
-    }
-    if (!mask) return 0U;
-    for (unsigned r = 0; r < W; ++r) site->input[r] = reinterpret_cast<const void*>(tiles[first + r / 8U].row[r % 8U].input.address);
-    site->width = a.hidden; site->outputs = site->segments.first[site->segments.count];
-    q8_rows::launch_prefill(*site, true, config.dense_f16_prefill, hip_execution_stream(), false, config.dense_g64_prefill);
-    check_hip(hipGetLastError(), "QSA prefill dense A8 input projection launch");
-    return mask;
+    const auto launch = [&](unsigned begin, unsigned end, bool g64) {
+        auto site = std::make_unique<QsaInputRowsSite<W>>();
+        unsigned mask = 0U;
+        for (unsigned m = begin; m < end; ++m) {
+            if (matrices[m]->manifest->ggml_type != 8U) continue;
+            const auto g = site->segments.count++;
+            site->segments.weights[g] = reinterpret_cast<const unsigned char*>(matrices[m]->runtime->address);
+            site->segments.first[g + 1U] = site->segments.first[g] + outputs[m];
+            for (unsigned r = 0; r < W; ++r) site->output[g][r] = tiles[first + r / 8U].row[r % 8U].workspace.*targets[m];
+            mask |= 1U << m;
+        }
+        if (!mask) return 0U;
+        for (unsigned r = 0; r < W; ++r) site->input[r] = reinterpret_cast<const void*>(tiles[first + r / 8U].row[r % 8U].input.address);
+        site->width = a.hidden; site->outputs = site->segments.first[site->segments.count];
+        q8_rows::launch_prefill(*site, true, config.dense_f16_prefill, hip_execution_stream(), false, g64);
+        check_hip(hipGetLastError(), "QSA prefill dense A8 input projection launch");
+        return mask;
+    };
+    if (!config.prefill_g64_in) return launch(0U, 5U, config.dense_g64_prefill);
+    const auto index = launch(0U, 2U, false);
+    return index | launch(2U, 5U, true);
 }
 template <unsigned W>
 void enqueue_qsa_prefill_projection(const std::vector<QsaKnownRows<8U>>& tiles, std::size_t first,
@@ -7134,7 +7139,7 @@ template <class View> bool qsa_prefill_uniform(const std::vector<QsaKnownRows<8U
 // (FP16 when dense_f16_prefill and not g64) in one tiled launch; then the 64-row groups of those rows run the other
 // (BF16 indexer) matrices with the Q8_0 ones skipped, as after the 256-row launches. Returns the rows done (0: not taken).
 std::uint32_t enqueue_qsa_prefill_tiled_inputs(const std::vector<QsaKnownRows<8U>>& tiles, const HipIndexedAttentionLauncherConfig& config) {
-    if (!q8_rows::tiled::site_enabled(4U) || !config.dense_a8_projections || !config.dense_f16_prefill || config.dense_g64_prefill) return 0U;
+    if (!q8_rows::tiled::site_enabled(4U) || !config.dense_a8_projections || !config.dense_f16_prefill || config.dense_g64_prefill || config.prefill_g64_in) return 0U;
     const auto n = static_cast<std::uint32_t>(tiles.size() * 8U);
     const std::uint32_t rows = n / 256U * 256U + (n % 256U >= 128U ? 128U : 0U);
     if (rows < q8_rows::tiled::min_rows() || rows < 128U) return 0U;
@@ -7177,7 +7182,7 @@ std::uint32_t enqueue_qsa_prefill_tiled_inputs(const std::vector<QsaKnownRows<8U
 template <class InputType>
 std::uint32_t enqueue_qsa_prefill_tiled_output_storage(const std::vector<QsaKnownRows<8U>>& tiles, const HipIndexedAttentionLauncherConfig& config) {
     if (!q8_rows::tiled::site_enabled(8U) || !(config.wave8_q8_output || config.dense_a8_projections) || !config.dense_f16_prefill ||
-        config.dense_g64_prefill)
+        (config.dense_g64_prefill || config.prefill_g64_out))
         return 0U;
     const auto& a = tiles[0].row[0];
     if (a.tensors.out.manifest->ggml_type != 8U) return 0U;

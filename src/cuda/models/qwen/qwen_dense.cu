@@ -294,19 +294,19 @@ template <Store S> cudaError_t launch_nvfp4(cudaStream_t stream, const K4Site& s
                      : launch_nvfp4_rw<S, 2>(stream, p, rw, rows, codes, deltas, pitch);
 }
 
-std::unordered_map<const void*, OnflyImage>& onfly_images() {
-    static std::unordered_map<const void*, OnflyImage> images;
+OnflyImages& onfly_images() {
+    static OnflyImages images;
     return images;
 }
-thread_local bool onfly_scope = false;
+thread_local const OnflyImages* onfly_scope = nullptr;
 
 // Every segment registered with the site's shape -> the NVFP4 operands; any miss keeps the whole site on Q8_0.
 bool onfly_site(const Site& site, const KSite& k, K4Site& out) {
-    if (!onfly_scope || onfly_images().empty() || site.width % 32U != 0U) return false;
+    if (!onfly_scope || onfly_scope->empty() || site.width % 32U != 0U) return false;
     out.k = k;
     for (std::uint32_t m = 0; m < site.segments; ++m) {
-        const auto it = onfly_images().find(site.segment[m].weight);
-        if (it == onfly_images().end() || it->second.width != site.width || it->second.outputs != site.segment[m].outputs)
+        const auto it = onfly_scope->find(site.segment[m].weight);
+        if (it == onfly_scope->end() || it->second.width != site.width || it->second.outputs != site.segment[m].outputs)
             return false;
         out.codes[m] = it->second.codes;
         out.scales[m] = it->second.scales;
@@ -324,7 +324,9 @@ void onfly_set_launch(std::uint32_t rows_per_warp, std::uint32_t outputs_per_war
     onfly_rw_hook = rows_per_warp;
     onfly_out_hook = outputs_per_warp;
 }
-OnflyScope::OnflyScope(bool on) : previous_(onfly_scope) { onfly_scope = on; }
+OnflyScope::OnflyScope(bool on, const OnflyImages* owner) : previous_(onfly_scope) {
+    onfly_scope = on ? (owner ? owner : &onfly_images()) : nullptr;
+}
 OnflyScope::~OnflyScope() { onfly_scope = previous_; }
 
 cudaError_t quantize(cudaStream_t stream, std::uint32_t rows, std::uint32_t width, Input type, const void* input,

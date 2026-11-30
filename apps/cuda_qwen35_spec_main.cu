@@ -1,3 +1,4 @@
+#include "strix/weight/prefill_allocation.hpp"
 #include "../src/core/dense_linear.hpp"
 // strix-cuda-qwen35-spec: exact block drafting (copy / native MTP chain / hybrid blocks, up to 32 verify rows) on the qwen35
 // CUDA engine. Verifies output == serial decode token for token, reports accepted tokens per step (mean/p50/p90), tok/s
@@ -300,6 +301,7 @@ int main(int argc, char** argv) {
             draft->status != strix::profile::Status::builtin && draft->status != strix::profile::Status::pending)
             chain_k = sp::parse_chain_depth(draft->value);
         qp::apply(opt, *resolved);
+        opt.prefill_allocation = strix::weight::PrefillAllocation::eligible(profile.value_or(strix::profile::Name::standard));
         qp::observe_kv(kv, *resolved);
         opt.decode_nvfp4 = qp::kv_nvfp4(kv);  // --kv nvfp4: NVFP4 K/V shadow read by decode / verify attention (FAST class kq4)
         opt.decode_int4 = qp::kv_int4(kv);    // --kv int4: Int4G16 trait of that shadow (TURBO class ki4)

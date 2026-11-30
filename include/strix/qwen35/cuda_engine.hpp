@@ -104,6 +104,7 @@ struct EngineOptions {
     // multi_gemv (above) is also the TURBO multi-launch lever.
     // Large-M prefill (CudaEngine::prefill). Default exact = bitwise equal to the windowed path.
     PrefillArith prefill_arith = PrefillArith::exact;
+    bool prefill_allocation = false;  // FAST/TURBO CLI opt-in to the packbits projection allowlist
     PrefillGdn prefill_gdn = PrefillGdn::serial;  // ignored (and not in the identity) under prefill_arith exact
     PrefillHid prefill_hid = PrefillHid::f32;     // FAST4 FFN hidden rows (see PrefillHid); ignored unless prefill_arith fast4
     // FAST4 only: the hidden RMSNorms (attn / post) and, on the chunked GDN path, the gated RMSNorm of the ssm_out input are folded

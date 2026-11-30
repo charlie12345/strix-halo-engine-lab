@@ -152,8 +152,12 @@ place. [Pair prefill and measured regime](../../engine/prefill/pair-prefill.md#l
 
 Before the first collective the two ranks exchange their placement decision (the form and a hash of the measured
 receipt reference) and both refuse at start-up when they differ, for example when only one rank was given the
-deployment receipt. The pair placement (layers or tensor) is a `strix-hy4-rank` feature: the HTTP server
-(`strix-serve --model hy4_flash`) serves on one node and never resolves a pair placement.
+deployment receipt. The HTTP server supports single-device and explicit layer-pair placement.
+`strix-serve --model hy4_flash --asset MODEL.gguf -- --ctx 4096 --slots 8` admits up to eight resident
+requests on one device. On a layer pair, pass the same `--pair-cut L --profile exact --prompt-rows 0`
+on both ranks, with `--rank 0|1 --transport usb4auto`. Rank 0 serves HTTP. An explicit
+`--prompt-u32 FILE --max-tokens N` on the leader runs one greedy request through that same route
+and prints the full generated IDs. Tensor-parallel placement is available in `strix-hy4-rank`.
 
 ## Measured
 

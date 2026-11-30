@@ -86,9 +86,14 @@ void option_tests() {
     check(refused({"--dfly", ""}), "--dfly with an empty value refused");
     check(o.slots == 1U && !o.slots_given, "one slot is the default");
     check(refused({"--slots", "0"}), "zero slots refused");
+    check(refused({"--slots", "9"}), "resident slots cannot exceed the physical forward width");
     check(refused({"--slots", "4", "--dfly", "beside"}), "DFly2 requires a serial slot");
     const auto multi = h::parse_options(std::vector<std::string>{"--slots", "4", "--dfly", "off"});
     check(multi.slots == 4U && multi.slots_given, "explicit slots with DFly2 off");
+    const auto pair = h::parse_options(std::vector<std::string>{
+        "--slots", "8", "--pair-cut", "21", "--rank", "0", "--prompt-u32", "prompt.u32", "--profile", "exact"});
+    check(pair.slots == 8U && pair.pair_rank == 0U && pair.prompt_u32 == "prompt.u32",
+          "raw CLI accepts the same packed pair plan as HTTP");
     check(refused({"--ctx", "12k"}), "malformed number refused");
 }
 

@@ -27,6 +27,7 @@ inline constexpr const char* kArchitecture = "hy_v4_flash";  // GGUF general.arc
 struct Options {
     ::strix::profile::Inputs profile;         // same profile and explicit lever inputs as the native rank
     std::string gguf;                       // --gguf PATH: first part of the pack (tokenizer, chat template, weights)
+    std::string prompt_u32;                 // one greedy request through the selected serving backend
     std::uint64_t ctx = 0;                  // --ctx N: context cap; 0 = the pack's context_length
     std::optional<std::uint32_t> prompt_rows;
     std::optional<bool> head_q8;

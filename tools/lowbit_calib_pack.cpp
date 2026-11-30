@@ -14,6 +14,7 @@
 #include "strix/weight/host_lowbit.hpp"
 #include "strix/weight/host_lowbit_gptq.hpp"
 #include "strix/weight/lowbit_pack.hpp"
+#include "strix/weight/pack_allocation.hpp"
 #include "strix/weight/pack_plan.hpp"
 #include "strix/weight/pack_source.hpp"
 #include "strix/weight/registry.hpp"
@@ -112,7 +113,9 @@ struct ExpertRule {
 
 struct Args {
     std::string model, out, report, dequant_out, plan, probe, checked_role;
-    std::string layer_map, sensitivity_plan;
+    std::string layer_map, sensitivity_plan, allocation_map;
+    std::vector<std::string> allocation_reports;
+    std::optional<std::uint64_t> allocation_budget;
     std::optional<double> sp_error_limit;
     unsigned sp_max_bits = 4U;
     std::vector<std::string> moments, eval, heldout;
@@ -170,6 +173,9 @@ Args parse(int argc, char** argv) {
             a.unrouted_rtn = true;
         }
         else if (arg == "--plan") a.plan = value();
+        else if (arg == "--allocate-map") a.allocation_map = value();
+        else if (arg == "--allocate-report") a.allocation_reports.push_back(value());
+        else if (arg == "--budget-bytes") a.allocation_budget = integer(value());
         else if (arg == "--sp-layer-map") a.layer_map = value();
         else if (arg == "--sp-plan-out") a.sensitivity_plan = value();
         else if (arg == "--sp-error-limit") {
@@ -214,6 +220,17 @@ Args parse(int argc, char** argv) {
     }
     if (!std::isfinite(a.damp) || a.damp < 0.0) throw std::invalid_argument("--damp must be finite and nonnegative");
     if (a.model.empty()) throw std::invalid_argument("need --model");
+    if (!a.allocation_map.empty() || !a.allocation_reports.empty() || a.allocation_budget) {
+        if (a.allocation_map.empty() || a.allocation_reports.empty() || !a.allocation_budget ||
+            !a.plan.empty() || !a.rules.empty() || !a.experts.empty() || !a.out.empty() ||
+            !a.report.empty() || !a.dequant_out.empty() || !a.probe.empty() || !a.checked_role.empty() ||
+            !a.moments.empty() || !a.eval.empty() || !a.heldout.empty() ||
+            !a.moments_peer.empty() || !a.eval_peer.empty() || !a.layer_map.empty() ||
+            !a.sensitivity_plan.empty() || a.sp_error_limit || a.sp_max_bits != 4U || a.compare || a.unrouted_rtn)
+            throw std::invalid_argument("allocation needs --allocate-map, --allocate-report and --budget-bytes; "
+                                        "use a separate invocation to write the pack");
+        return a;
+    }
     if (!a.layer_map.empty() || !a.sensitivity_plan.empty() || a.sp_error_limit || a.sp_max_bits != 4U) {
         if (a.layer_map.empty() || a.sensitivity_plan.empty() || !a.sp_error_limit || a.eval.empty() ||
             !a.out.empty() || !a.dequant_out.empty() || !a.checked_role.empty() || !a.probe.empty() || a.compare)
@@ -248,6 +265,17 @@ Args parse(int argc, char** argv) {
 }
 
 using ResolveSource = std::function<wei::PackMatrixSource(std::string_view)>;
+
+std::uint64_t matrix_bytes(Format format, const wei::PackMatrixSource& source) {
+    if (is_sp(format))
+        return wei::strixpack_matrix_bytes(storage_id(format, true), source.rows, source.columns);
+    if (source.columns % wei::Q4G64Storage::elements != 0U)
+        throw std::invalid_argument("matrix width is not a multiple of the low-bit block");
+    return source.rows * (format == Format::q4 ? wei::Q4G64Storage::row_bytes(source.columns)
+                                              : wei::Q6G64Storage::row_bytes(source.columns));
+}
+
+#include "lowbit_calib_allocation.inc"
 
 #if defined(STRIX_PACK_INKLING2_MINI)
 void require_shared_expert_input(const wei::calib::MomentSet& set, std::string_view gate, std::string_view up) {
@@ -313,10 +341,7 @@ std::map<std::string, Selection, std::less<>> select(const Args& args, const wei
             // A plan row names any storage of this tool: the group-scaled q4 / q6 rows (one technique per row, so a
             // mixed allocation picks rounding or error feedback per matrix) or a Strix pack format.
             const auto format = parse_format(name_format);
-            const std::uint64_t expected = format == Format::q4 ?
-                source.rows * wei::Q4G64Storage::row_bytes(source.columns) :
-                format == Format::q6 ? source.rows * wei::Q6G64Storage::row_bytes(source.columns) :
-                wei::strixpack_matrix_bytes(wei::strixpack_format(name_format), source.rows, source.columns);
+            const auto expected = matrix_bytes(format, source);
             if (bytes != expected) throw std::invalid_argument("pack plan bytes disagree with geometry of " + name);
             selected.emplace(name, Selection{name, format, technique});
         }
@@ -582,6 +607,8 @@ constexpr std::string_view kUsage =
     "  --sp-layer-map FILE --sp-error-limit X --sp-plan-out FILE [--sp-max-bits 2|3|4]\n"
     "                           score calibrated SP widths with separate --eval moments and write a layer plan\n"
     "  --dequant-out FILE       dequantised copy for diagnostics\n"
+    "  --allocate-map FILE --allocate-report FILE [...] --budget-bytes N [--table fixed|auto]\n"
+    "                           write a mixed-width plan to stdout from the evaluation scores\n"
     "  --probe-source FILE      read-only standalone probe\n"
     "See docs/engine/lowbit-calibration.md.\n";
 
@@ -632,6 +659,7 @@ int main(int argc, char** argv) {
             probe(checkpoint, args.probe, resolve);
             return 0;
         }
+        if (args.allocation_budget) return allocate_from_reports(args, resolve);
         auto selected = select(args, checkpoint, resolve);
         std::optional<LayerSensitivity> sensitivity;
         if (args.sp_error_limit) sensitivity.emplace(args, selected);

@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "strix/qwen35/hip_engine.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/qwen35/prefill_windows.hpp"
 #include "strix/profiles/qwen_dense_hip.hpp"
 #include "strix/qwen35/hip_spec_defaults.hpp"
@@ -336,6 +337,7 @@ int main(int argc, char** argv) try {
     if (pf_bench) opt.max_positions = std::max(opt.max_positions, pf_bench + 64U);
     opt.quiet = true;
     q::apply_prefill_flags(pfl, q::HipEngine::max_rows(), opt);
+    opt.prefill_liveness = strix::envcfg::flag("STRIX_QWEN35_PREFILL_LIVENESS", false);
     auto E = q::HipEngine::from_gguf(model, opt);
     std::printf("prefill windows: %u rows, %s\n", E->prefill_rows(),
                 E->prefill_rows() <= 16U ? "exact (16-row)" : opt.wide_exact ? "exact (wide, bitwise to 16-row)" : "FAST (dense wide class)");
@@ -346,6 +348,7 @@ int main(int argc, char** argv) try {
     std::optional<q::HipDenseCosts> costs;  // measured once per process (first spec run, after its prompt)
     if (E->has_mtp()) {
         chain_glue = std::make_unique<HipMtpChain>(*E, chain_hidden == "pre", q::HipEngine::mtp_max_rows());
+        chain_glue->set_kv_catchup(strix::envcfg::flag("STRIX_QWEN35_MTP_KV_CATCHUP", true));
         chain_glue->set_device_feed(plan.device_feed);  // --chain-feed (shared spec flags)
     }
     std::printf("loaded: weights %.2f GB/pass, state %.0f MB/pass, max_positions %u\n", double(E->weight_bytes()) / 1e9,
@@ -356,7 +359,7 @@ int main(int argc, char** argv) try {
         if (chain_glue) chain_glue->reset();
         for (const auto& w : q::plan_prefill(pfl, ids.size(), E->prefill_rows(), q::HipEngine::max_rows()).windows) {
             const bool last = w.at + w.rows == ids.size();  // the plan asks logits of the last window only
-            const auto o = E->forward_commit(ids.data() + w.at, w.rows, w.want);
+            const auto o = E->forward_prefill(ids.data() + w.at, w.rows, w.want);
             if (last) E->read_top(o, 1, &anchor);
             if (feed_chain && chain_glue) chain_glue->observe_prefill(o, w.rows, ids.data() + w.at, last ? anchor : ids[w.at + w.rows]);
         }

@@ -78,6 +78,7 @@ struct HipEngineOptions {
     // Fully committed multi-slot prefill rows. Zero disables the independent group window.
     std::uint32_t slot_group_rows = 0;
     std::uint32_t packed_rows = 16;  // opt in to 32 rows of shared cohort attention and dense projections
+    bool prefill_liveness = false;  // opt-in schedule pending native qualification
 };
 
 // Window rows the engine uses for a requested forward_commit width. EXACT wide windows (wide_exact, rows > 16) were
@@ -148,6 +149,13 @@ public:
     // by device-fed picks and leaves the final output pending.
     [[nodiscard]] bool supports_pipelined_decode() const noexcept;
     [[nodiscard]] std::vector<std::uint32_t> decode_pipelined(std::uint32_t seed, std::uint32_t budget);
+
+    // Prompt-only commit. Consumers name their per-layer taps. Loaded MTP
+    // automatically keeps all final hidden rows live. An unread window may
+    // leave the residual scratch at the last layer's input.
+    HipRowsOut forward_prefill(const std::uint32_t* tokens, std::uint32_t rows, LogitRows want,
+                               std::span<const std::uint32_t> taps = {});
+    [[nodiscard]] std::uint64_t prefill_kv_only_windows() const;
 
     // Multi-rank layer split (one rank runs a contiguous range; only the residual rows cross a cut: KV cache, GDN matrix and
     // conv state stay with the rank that owns the layer). forward_range(first, last, ...) is forward_commit restricted to

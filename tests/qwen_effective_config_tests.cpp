@@ -4453,15 +4453,36 @@ int main(int argc, char** arguments) {
                     automatic_owner.t16k_policy_source==automatic_prompt.t16k_policy_source,
                     "automatic T16384 threshold is one rule for both callers");
             }
-            constexpr std::pair<std::size_t, std::uint32_t> short_tiles[] = {
-                {128U, 64U}, {512U, 256U}, {1024U, 1024U}, {2048U, 2048U}, {4096U, 4096U}};
-            for (const auto& [rows, tile] : short_tiles) {
-                Options prompt = http.options, owner = http.options;
-                owner.numerical_profile = dense_a8_profile;
-                const auto single = resolve_prompt_route(prompt, {}, capabilities, PromptRouteShape{rows});
-                const auto server = resolve_prompt_route(owner, {}, capabilities, PromptRouteShape{rows, true});
-                expect(single.primary_rows == tile && server.primary_rows == tile && same_identity(prompt, owner),
-                    "short prompt tile and arithmetic agree for the same CLI and server shape");
+            // CLI sizes the primary tile for this prompt. A server sizes its owner for its capacity.
+            for (const auto& [rows, tile] : std::array<std::pair<std::uint32_t, std::uint32_t>, 5>{{
+                     {128U, 64U}, {512U, 256U}, {1024U, 1024U}, {2048U, 2048U}, {4096U, 4096U}}}) {
+                Options cli = request.options, matched = http.options, owner = http.options;
+                matched.numerical_profile = owner.numerical_profile = dense_a8_profile;
+                const auto single = resolve_prompt_route(cli, Environment{}, capabilities, PromptRouteShape{rows});
+                const auto same_shape = resolve_prompt_route(matched, Environment{}, capabilities, PromptRouteShape{rows, true});
+                const auto server = resolve_prompt_route(owner, Environment{}, capabilities, PromptRouteShape{8192U, true});
+                expect(single.primary_rows == tile && same_shape.primary_rows == tile && same_identity(cli, matched),
+                       "short prompt route agrees for matched CLI and HTTP owners");
+                expect(server.primary_rows == 8192U && same_identity(cli, owner),
+                       "short prompt route preserves arithmetic with a larger resident HTTP owner");
+                for (const bool http_plan : {false, true}) {
+                    QwenTiledPlanConfig plan;
+                    plan.rows = http_plan ? server.primary_rows : single.primary_rows;
+                    plan.block.rows = plan.rows;
+                    plan.schedule = qwen_bridge_plan_schedule("14");
+                    for (const auto tail : default_known_prefill_tail_rows)
+                        if (tail < plan.rows) plan.tails.push_back({tail});
+                    QwenPlanCursor cursor;
+                    std::vector<std::uint64_t> blocks;
+                    std::uint64_t position = 0;
+                    while (const auto unit = qwen_prompt_next(plan, cursor, position, rows)) {
+                        blocks.push_back(unit->end - unit->begin);
+                        position = unit->end;
+                    }
+                    const auto expected = http_plan && rows >= 512U ? std::vector<std::uint64_t>{rows} :
+                        std::vector<std::uint64_t>(rows / tile, tile);
+                    expect(blocks == expected, http_plan ? "short prompt HTTP blocks" : "short prompt CLI blocks");
+                }
             }
             // Pin the 32K record's route independently of the resolver constants.
             // At the boundary, the explicit switch restores the 8192-row owner.

@@ -455,8 +455,8 @@ private:
         const bool kv = kv_catchup();
         while (off < total) {
             const std::uint32_t n = std::min<std::uint32_t>(rows_max_, total - off);
-            const bool final_chunk = off + n == total;  // only the last row's draft is needed: earlier chunks skip lm_head
-            if (kv && !(final_chunk && outputs)) {
+            const bool produce_output = outputs && off + n == total;
+            if (kv && !produce_output) {
                 if constexpr (MtpKvEngine<Engine>) e_.mtp_kv(next_.data() + off, ring_ + std::size_t(off) * hid_, n, mtp_pos_);
                 ++kv_calls_;
                 rows_ += n;
@@ -464,12 +464,12 @@ private:
                 off += n;
                 continue;
             }
-            const auto m = forward_rows(next_.data() + off, ring_ + std::size_t(off) * hid_, n, mtp_pos_, final_chunk);
+            const auto m = forward_rows(next_.data() + off, ring_ + std::size_t(off) * hid_, n, mtp_pos_, produce_output);
             ++calls_;
             rows_ += n;
             mtp_pos_ += n;
             off += n;
-            if (final_chunk) {
+            if (produce_output) {
                 if constexpr (MtpFeedEngine<Engine>) {
                     if (fed) e_.mtp_feed_put(0, m.top + (n - 1));
                 }
@@ -484,10 +484,10 @@ private:
         }
         next_.clear();
     }
-    // A flush chunk: the final chunk's last row is the only output read (outputs 1), earlier chunks read none (outputs 0).
-    MtpOut forward_rows(const std::uint32_t* next, const float* hidden, std::uint32_t n, std::uint32_t pos0, bool final_chunk) {
-        if constexpr (MtpKvRowsEngine<Engine>) return e_.mtp_forward(next, hidden, n, pos0, final_chunk, final_chunk ? 1U : 0U);
-        else return e_.mtp_forward(next, hidden, n, pos0, final_chunk);
+    // A consuming flush reads its final chunk's last row. A ring-full flush only commits the rows.
+    MtpOut forward_rows(const std::uint32_t* next, const float* hidden, std::uint32_t n, std::uint32_t pos0, bool produce_output) {
+        if constexpr (MtpKvRowsEngine<Engine>) return e_.mtp_forward(next, hidden, n, pos0, produce_output, produce_output ? 1U : 0U);
+        else return e_.mtp_forward(next, hidden, n, pos0, produce_output);
     }
     std::uint32_t step(std::uint32_t input_token, std::uint32_t pos, bool want_top) {
         const auto m = e_.mtp_forward(&input_token, carry_, 1, pos, want_top);

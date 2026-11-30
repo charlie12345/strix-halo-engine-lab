@@ -297,7 +297,7 @@ void glm() {
     for (const std::uint64_t prompt : {1024ULL, 2048ULL, 2049ULL, 4096ULL, 8108ULL, 8192ULL})
         for (const std::uint64_t capacity : {16384ULL, 36864ULL})
             verify_profile("fast", {true, prompt, capacity, 8192, 1, 512}, none, true);
-    for (const std::uint64_t prompt : {1ULL, 1023ULL, 8193ULL, 31258ULL})  // 32K stays TURBO
+    for (const std::uint64_t prompt : {1ULL, 128ULL, 512ULL, 1023ULL, 8193ULL, 31258ULL})  // 32K stays TURBO
         verify_profile("fast", {true, prompt, 36864, 8192, 1, 64}, none, false);
     verify_profile("fast", {false, 8192, 36864, 8192, 1, 64}, none, false);  // pair not voted ready
     verify_profile("fast", {true, 8192, 36864, 4096, 1, 64}, none, false);   // unmeasured chunk
@@ -827,7 +827,7 @@ void ds41() {
                 {"profile.receipt", result->json()}};
     };
     for (const char* profile : {"exact", "fast", "turbo"})
-        for (const auto prompt : {2048U, 7994U, 8128U, 8192U, 32768U}) {
+        for (const auto prompt : {128U, 512U, 1024U, 2048U, 4096U, 7994U, 8128U, 8192U, 32768U}) {
             ds::PrefillOptions cli_o;  // the CLI defaults (row split, cone, head 1, window 8, chunk 1024, lanes 4)
             cli_o.world = 2;
             cli_o.max_positions = prompt;

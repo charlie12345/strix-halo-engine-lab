@@ -164,11 +164,6 @@ inline MiniServeCohort make_mini_device_cohort(
                                            moe_core::grouped_w4a4::Activations::iu4_rot,
                                            MiniPromptExecution{scope.cost_device, opt.context, chunk}))
                 decoder->set_moe_w4a4(moe_core::grouped_w4a4::Activations::iu4_rot);
-            // The same for the A4W4 dense projections (their rotated images).
-            if (const unsigned roles = mini_prompt_dense_may_select(weight_options, scope.device_class,
-                                                                    MiniPromptExecution{scope.cost_device, opt.context, chunk});
-                roles != 0U)
-                static_cast<void>(decoder->set_dense_a4w4(roles));
 #endif
             levers = configure_mini_decoder(*decoder, opt.moe_w4a4, opt.combine_image, opt.prepared_round_fold,
                                             opt.attn_projected_bias, opt.screened_head, opt.verify_rows, opt.dense_a4w4);
@@ -269,7 +264,7 @@ inline MiniServeCohort make_mini_device_cohort(
                                                                   tokens, positions);
                     return mini_prompt_moe(options, device, tokens, receipt, selected, run);
                 };
-                // The prompt-size cells of one request: the MoE arithmetic class and the A4W4 dense projections.
+                // Resolve the request's MoE arithmetic class and explicit A4W4 projection selection together.
                 policy = [select_prompt](MiniResidentDecoder& resident, const serve::CohortPrefillScope& request,
                                          bool first) {
                     profile::Resolution selected;

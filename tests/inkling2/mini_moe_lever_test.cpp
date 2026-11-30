@@ -444,8 +444,7 @@ struct FakeDecoder {
     bool set_dense_a4w4(unsigned roles) { dense = roles; return roles != 0U && runs; }
 };
 
-// The A4W4 dense lever: role letters; TURBO "all" only inside its ladder rows (gfx1151 prefill, prompts of
-// 4,309..32,760 tokens), FAST / EXACT never; an explicit value reaches the decoder; a load builds the images it may use.
+// The dense A4W4 measurement is explicit and can select a subset of the projections.
 void test_dense_a4w4() {
     require(mini::mini_dense_a4w4_roles("") == 0U && mini::mini_dense_a4w4_roles("0") == 0U, "dense off");
     require(mini::mini_dense_a4w4_roles("all") == mini::kMiniDenseAll, "dense all");
@@ -471,26 +470,27 @@ void test_dense_a4w4() {
         static_cast<void>(mini::mini_prompt_select(decoder, options, device, tokens, false, known));
         return decoder.dense;
     };
-    for (const std::uint64_t tokens : {4309ULL, 8236ULL, 8237ULL, 32760ULL})
-        require(prompt(profile::Name::turbo, "gfx1151", tokens) == mini::kMiniDenseAll, "TURBO prefill inside the rows");
-    for (const std::uint64_t tokens : {0ULL, 4308ULL, 32761ULL, 131072ULL})
-        require(prompt(profile::Name::turbo, "gfx1151", tokens) == 0U, "unmeasured prompt sizes keep BF16 projections");
-    require(prompt(profile::Name::turbo, "sm_120", 8236U) == 0U, "other devices keep BF16 projections");
-    require(prompt(profile::Name::fast, "gfx1151", 8236U) == 0U, "FAST keeps BF16 projections");
+    for (const std::uint64_t tokens : {0ULL, 4309ULL, 8236ULL, 8237ULL, 32760ULL, 131072ULL})
+        require(prompt(profile::Name::turbo, "gfx1151", tokens) == 0U, "TURBO defaults to BF16 at every prompt size");
+    require(prompt(profile::Name::fast, "gfx1151", 8236U) == 0U, "FAST defaults to BF16");
     require(prompt(profile::Name::standard, "gfx1151", 8236U) == 0U, "EXACT keeps BF16 projections");
-    require(prompt(profile::Name::turbo, "gfx1151", 8236U, "0") == 0U, "off switch wins in TURBO");
+    require(prompt(profile::Name::turbo, "gfx1151", 8236U, "0") == 0U, "explicit off keeps BF16");
+    require(prompt(profile::Name::turbo, "gfx1151", 8236U, "all") == mini::kMiniDenseAll, "TURBO explicit all");
     require(prompt(profile::Name::fast, "gfx1151", 2048U, "kq") == (mini::kMiniDenseKey | mini::kMiniDenseQuery),
-            "explicit roles run as set");
-    options.tier = inputs(profile::Name::turbo);
-    require(mini::mini_prompt_dense_may_select(options, "gfx1151", known) == mini::kMiniDenseAll,
-            "a TURBO gfx1151 load builds");
-    require(mini::mini_prompt_dense_may_select(options, "sm_120", known) == 0U, "a TURBO load elsewhere builds none");
-    require(mini::mini_prompt_dense_may_select(options, "gfx1151") == 0U, "an unknown execution builds none");
-    options.tier = inputs(profile::Name::fast);
-    require(mini::mini_prompt_dense_may_select(options, "gfx1151", known) == 0U, "a FAST load builds none");
+            "FAST explicit roles run as set");
+    bool exact_refused = false;
+    try {
+        static_cast<void>(prompt(profile::Name::standard, "gfx1151", 8236U, "all"));
+    } catch (const std::invalid_argument&) {
+        exact_refused = true;
+    }
+    require(exact_refused, "EXACT refuses the bit-changing measurement");
     options.tier = inputs(profile::Name::turbo, nullptr, nullptr, nullptr, nullptr, nullptr, "qgo");
     FakeDecoder decoder;
-    static_cast<void>(mini::configure_mini_decoder(decoder, mini::resolve_mini_profile(options, true)));
+    const auto resolved = mini::resolve_mini_profile(options, true);
+    require(resolved.qualification().find(mini::kMiniDenseA4w4) != std::string::npos,
+            "explicit dense roles are unqualified");
+    static_cast<void>(mini::configure_mini_decoder(decoder, resolved));
     require(decoder.dense == (mini::kMiniDenseQuery | mini::kMiniDenseGate | mini::kMiniDenseOutput),
             "the explicit dense value reaches the decoder");
 }

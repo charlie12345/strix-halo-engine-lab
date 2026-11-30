@@ -1385,7 +1385,8 @@ struct LadderArms {
     // order with its declared identity: the levers before `lever` at the value they run in `tier`, `lever` at its
     // resolved cell of the tier below, every later lever at its incumbent value in `tier` (incumbent grants, exact
     // schedules and explicit settings included, no timing receipt); then "candidate=" and the candidate with its
-    // identity. A timed change therefore extends the complete execution that runs under it, and a later timed change
+    // identity. Dormant additive levers are omitted, except for the candidate's own denominator entry.
+    // A timed change therefore extends the complete execution that runs under it, and a later timed change
     // extends that one in turn: the cells a tier exports are one measured chain from its incumbent execution. Empty
     // (no receipt matches) when the execution is not known, `lever` is not in the table these arms were built from, or
     // any spelled value has no declared identity. Ends with ";tier=<tier>": a key compares one pair of executions for
@@ -1412,7 +1413,7 @@ struct LadderArms {
         const auto first = out.size();
         for (std::size_t i = 0; i < levers.size(); ++i) {
             const auto& value = i < at ? upper[i] : i == at ? lower[i] : later[i];
-            if (omitted(i, value)) continue;
+            if (i != at && omitted(i, value)) continue;
             if (out.size() != first) out.append(",");
             if (!spell(out, i, value)) return {};
         }

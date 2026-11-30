@@ -616,7 +616,10 @@ inline unsigned mini_dense_a4w4_roles(std::string_view value) {
 }
 inline unsigned mini_dense_a4w4(const profile::Resolution& tier) {
     const auto* entry = tier.find(kMiniDenseA4w4);
-    return entry == nullptr ? 0U : mini_dense_a4w4_roles(entry->value);
+    const unsigned roles = entry == nullptr ? 0U : mini_dense_a4w4_roles(entry->value);
+    if (roles != 0U && tier.profile != profile::Name::fast && tier.profile != profile::Name::turbo)
+        throw std::invalid_argument("STRIX_INK_DENSE_A4W4 requires FAST or TURBO");
+    return roles;
 }
 
 // The one place a resident decoder takes its resolved profile levers; the serial CLI, the gate and the server all call
@@ -1023,8 +1026,7 @@ inline void mini_record_decode_entry(profile::Resolution& receipt, profile::Entr
     }
 }
 
-// The prompt-size cells of a decoder, resolved once per prompt (serial CLI load, gate window, served prompt): the MoE
-// arithmetic class and the A4W4 dense projections.
+// Resolve the prompt's MoE arithmetic class and the explicit A4W4 projection selection together.
 // `run`: as mini_prompt_moe. Returns the MoE class it bound.
 template <class Decoder>
 moe_core::grouped_w4a4::Activations mini_prompt_select(Decoder& decoder, const MiniWeightOptions& options,
@@ -1035,21 +1037,6 @@ moe_core::grouped_w4a4::Activations mini_prompt_select(Decoder& decoder, const M
     decoder.set_moe_w4a4(moe);
     static_cast<void>(decoder.set_dense_a4w4(mini_dense_a4w4(selected)));
     return moe;
-}
-
-// The dense projections some prompt of a load may select on `device` (the tier's own resolution, or a prompt size
-// inside one of the lever's ladder rows): the load builds their images once instead of inside the first such prompt.
-// `run`: as mini_prompt_moe.
-inline unsigned mini_prompt_dense_may_select(const MiniWeightOptions& options, std::string_view device,
-                                             const MiniPromptExecution& run = {}) {
-    unsigned roles = mini_dense_a4w4(profile::resolve(kMiniProfile, options.tier));
-    for (const auto& row : kMiniProfile.ladder)
-        if (row.lever == kMiniDenseA4w4 && !row.incumbent && row.device == device && row.phase == profile::Phase::prefill) {
-            profile::Resolution selected;
-            static_cast<void>(mini_prompt_moe(options, device, row.min_context, false, &selected, run));
-            roles |= mini_dense_a4w4(selected);
-        }
-    return roles;
 }
 
 inline const char* mini_profile_name(profile::Name tier) {

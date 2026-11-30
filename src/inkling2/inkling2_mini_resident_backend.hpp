@@ -492,8 +492,8 @@ public:
     }
     // A4W4 dense lever (kMiniDenseA4w4; roles = mini_dense_a4w4 bits, 0 = off): HIP builds a rotated image of every
     // covered attention call of every layer on the first selection of a role set (from the resident BF16 weights; a
-    // compact resident load has none and declines) and multi-row prefill chunks run those calls on it. Off (a prompt
-    // outside the ladder rows) keeps the images for the next prompt. CUDA declines. True when active.
+    // compact resident load has none and declines) and multi-row prefill chunks run those calls on it. Turning the
+    // lever off keeps the images available. CUDA declines. True when active.
     bool set_dense_a4w4(unsigned roles) {
 #if defined(__HIPCC__)
         if (roles != 0U && roles != a4w4_roles_) {

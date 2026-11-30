@@ -121,6 +121,10 @@ void dormant_measured_operand() {
     require(read(baseline, nullptr) == "a8" && read(extended, nullptr) == "a8" && read(extended, "0") == "a8",
             "dormant additive rows preserve the existing receipt");
     require(read(extended, "a8") == "off", "the active additive row changes the measured execution");
+    const auto arms = p::ladder_arms(extended.table, extended.ladder, inputs.regime,
+                                    [](const p::Lever&, unsigned) { return p::Status::set; });
+    require(arms.over(p::Name::fast, opt_in.name, "a8").find("new-operand=0{v1};candidate=") != std::string::npos,
+            "a receipt still identifies its own candidate's off value in the denominator");
 }
 
 void verdicts() {
@@ -1726,7 +1730,7 @@ void enumerate(const p::Engine& registered, EnumerationCount& count) {
             for (std::size_t j = 0; j < rows.size(); ++j) {
                 // The value lever j is spelled with in this key, and its declared identity entry.
                 const std::string spelled = j < i ? arms.values[t][j] : j == i ? arms.values[below][j] : arms.incumbent[t][j];
-                const bool omitted = arms.omitted(j, spelled);
+                const bool omitted = j != i && arms.omitted(j, spelled);
                 if (!omitted) {
                     auto renamed = arms;
                     for (auto& entry : renamed.identities[j])

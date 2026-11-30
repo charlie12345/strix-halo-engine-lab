@@ -230,7 +230,11 @@ __device__ __forceinline__ void flash_body(AttentionDims d, const float* q, Grou
         wn = tail_w;
     }
     const auto mapped = [&] {
-        if constexpr (LongestFirst) return attn_core::longest_first_tile(tile, nqb, d.heads);
+        // Windowless ranges only: a windowed range does not grow with the query position (per-lane in the paged form).
+        if constexpr (LongestFirst) {
+            if (prepared.window == 0U) return attn_core::longest_first_tile(tile, nqb, d.heads);
+            return attn_core::CausalPrefillTile{nqb - 1U - tile % nqb, tile / nqb};
+        }
         else return attn_core::CausalPrefillTile{nqb - 1U - tile % nqb, tile / nqb};
     }();
     const std::uint32_t qb = mapped.row_block, head = mapped.head;
@@ -634,7 +638,7 @@ __global__ void __launch_bounds__(256, 1)
         {}, projection);
 }
 
-template <class LY>
+template <class LY, bool LongestFirst>
 __global__ void __launch_bounds__(256, 1)
 flash_prepared_paged_kernel(AttentionDims dims, unsigned max_chunk, const lowprec::kv_q::Lane* lanes,
                             const std::uint64_t* generations, const unsigned* failure) {
@@ -654,7 +658,8 @@ flash_prepared_paged_kernel(AttentionDims dims, unsigned max_chunk, const lowpre
     auto* out = static_cast<float*>(a.output.data);
     const auto* keys = static_cast<const __nv_bfloat16*>(a.k.data);
     const auto* values = static_cast<const __nv_bfloat16*>(a.v.data);
-    flash_body<LY, true>(dims, q, {rows, dims.heads, LY::D}, nullptr, {}, keys, values,
+    flash_body<LY, true, false, false, PagedFlashKeys<LY::D>, false, false, false, false, false, LongestFirst>(
+                         dims, q, {rows, dims.heads, LY::D}, nullptr, {}, keys, values,
                          static_cast<unsigned>(a.query_position), rows, out, tiles, tiles * dims.heads, 8,
                          prepared, PagedFlashKeys<LY::D>{s, keys, values});
 }
@@ -912,16 +917,35 @@ cudaError_t PreparedPagedBf16Prefill::prepare(const AttentionDims& dims, unsigne
         lanes == 0U || lanes > 65535U || max_chunk == 0U || max_chunk > dims.max_positions ||
         dims.heads > static_cast<unsigned>(std::numeric_limits<int>::max()) / ((max_chunk + QB - 1U) / QB) ||
         (pipe != FlashPipe::pad2 && pipe != FlashPipe::swz3)) return cudaErrorInvalidValue;
-    const auto err = pipe == FlashPipe::swz3
-                         ? cudaFuncSetAttribute(flash_prepared_paged_kernel<SwzLayoutShape<128>>,
-                                               cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes<SwzLayoutShape<128>>())
-                         : cudaFuncSetAttribute(flash_prepared_paged_kernel<PadLayoutShape<128>>,
-                                               cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes<PadLayoutShape<128>>());
+    bool four_stage = false;
+    // The prepared-flash four-stage lever and eligibility rule (STRIX_CUDA_PREPARED_FLASH_SWZ4), shared with the contiguous form.
+    if (prepared_flash_swz4_eligible(envcfg::flag("STRIX_CUDA_PREPARED_FLASH_SWZ4", false, EnvFlagMatch::exact),
+                                     max_chunk, false, false)) {
+        int device = 0, optin_bytes = 0;
+        auto err = cudaGetDevice(&device);
+        if (err != cudaSuccess) return err;
+        err = cudaDeviceGetAttribute(&optin_bytes, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
+        if (err != cudaSuccess) return err;
+        four_stage = optin_bytes >= smem_bytes<SwzLayoutShape<128, 4>>();
+    }
+    const bool longest_first = max_chunk > QB && dims.heads > 1U && attn_core::longest_first_prefill();
+    const auto reserve = [longest_first]<class Layout> {
+        if (longest_first)
+            return cudaFuncSetAttribute(flash_prepared_paged_kernel<Layout, true>,
+                                        cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes<Layout>());
+        return cudaFuncSetAttribute(flash_prepared_paged_kernel<Layout, false>,
+                                    cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes<Layout>());
+    };
+    const auto err = four_stage ? reserve.template operator()<SwzLayoutShape<128, 4>>()
+                     : pipe == FlashPipe::swz3 ? reserve.template operator()<SwzLayoutShape<128>>()
+                                               : reserve.template operator()<PadLayoutShape<128>>();
     if (err != cudaSuccess) return err;
     result.dims_ = dims;
     result.lanes_ = lanes;
     result.max_chunk_ = max_chunk;
     result.pipe_ = pipe;
+    result.four_stage_ = four_stage;
+    result.longest_first_ = longest_first;
     return cudaSuccess;
 }
 
@@ -930,15 +954,17 @@ cudaError_t PreparedPagedBf16Prefill::enqueue(const lowprec::kv_q::Lane* device_
                                                const unsigned* failure) const {
     if (!device_lanes || !generations || !lanes_) return cudaErrorInvalidValue;
     const dim3 grid((max_chunk_ + QB - 1U) / QB * dims_.heads, lanes_);
-    if (pipe_ == FlashPipe::swz3) {
-        using Layout = SwzLayoutShape<128>;
-        flash_prepared_paged_kernel<Layout><<<grid, 256U, smem_bytes<Layout>(), stream>>>(
-            dims_, max_chunk_, device_lanes, generations, failure);
-    } else {
-        using Layout = PadLayoutShape<128>;
-        flash_prepared_paged_kernel<Layout><<<grid, 256U, smem_bytes<Layout>(), stream>>>(
-            dims_, max_chunk_, device_lanes, generations, failure);
-    }
+    const auto launch = [&]<class Layout> {
+        if (longest_first_)
+            flash_prepared_paged_kernel<Layout, true><<<grid, 256U, smem_bytes<Layout>(), stream>>>(
+                dims_, max_chunk_, device_lanes, generations, failure);
+        else
+            flash_prepared_paged_kernel<Layout, false><<<grid, 256U, smem_bytes<Layout>(), stream>>>(
+                dims_, max_chunk_, device_lanes, generations, failure);
+    };
+    if (four_stage_) launch.template operator()<SwzLayoutShape<128, 4>>();
+    else if (pipe_ == FlashPipe::swz3) launch.template operator()<SwzLayoutShape<128>>();
+    else launch.template operator()<PadLayoutShape<128>>();
     return cudaGetLastError();
 }
 

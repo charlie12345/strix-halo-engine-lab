@@ -39,10 +39,13 @@ public:
                                                FlashPipe, PreparedPagedBf16Prefill&);
     [[nodiscard]] cudaError_t enqueue(const lowprec::kv_q::Lane* device_lanes, const std::uint64_t* generations,
                                       cudaStream_t, const unsigned* failure = nullptr) const;
+    [[nodiscard]] bool four_stage() const noexcept { return four_stage_; }
+    [[nodiscard]] bool longest_first() const noexcept { return longest_first_; }
 private:
     AttentionDims dims_{};
     unsigned lanes_ = 0, max_chunk_ = 0;
     FlashPipe pipe_ = FlashPipe::pad2;
+    bool four_stage_ = false, longest_first_ = false;
 };
 
 // KV cache BF16, layout [kv_head][max_positions][head_dim] (one buffer each for K and V).

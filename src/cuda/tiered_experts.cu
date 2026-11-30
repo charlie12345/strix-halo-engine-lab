@@ -1,5 +1,8 @@
 // Tiered expert residency, CUDA side. See include/strix/cuda/tiered_experts.hpp for the protocol.
 #include "strix/cuda/tiered_experts.hpp"
+#include "strix/env_flags.hpp"
+
+#include <array>
 #include "strix/residency/expert_residency.hpp"
 
 #include <algorithm>
@@ -256,6 +259,7 @@ WorkerStats TierWorker::stats() const {
     WorkerStats s;
     s.jobs = jobs_.load(std::memory_order_relaxed);
     s.misses = misses_.load(std::memory_order_relaxed);
+    s.prefetched = prefetched_.load(std::memory_order_relaxed);
     s.cpu_ms = static_cast<double>(cpu_ns_.load(std::memory_order_relaxed)) * 1e-6;
     return s;
 }
@@ -266,6 +270,15 @@ void TierWorker::loop() {
     std::vector<strix::cpu::expert::RowA8> a8(lay.max_rows);
     std::vector<strix::cpu::expert::Assignment> work(static_cast<std::size_t>(lay.max_rows) * lay.top_k);
     const std::uint32_t groups = lay.hidden / 32U;
+    constexpr std::size_t max_hints = 4;
+    struct Hints {
+        std::array<std::uint32_t, max_hints> experts{};
+        std::size_t count = 0;
+    };
+    const bool prefetch = strix::env_flag_default_off("STRIX_CPU_EXPERT_READ_AHEAD");
+    std::vector<Hints> history(prefetch ? layers_.size() : 0U);
+    std::vector<std::uint32_t> counts(prefetch ? lay.experts : 0U);
+    std::size_t hint_layer = 0, hint_index = max_hints;
     auto idle_since = clock::now();
     std::uint64_t answered = 0;
     for (;;) {
@@ -275,6 +288,11 @@ void TierWorker::loop() {
         const std::uint64_t seq = ex_.published().load(std::memory_order_acquire);
         if (seq == answered) {
             if (stopping) break;
+            if (prefetch && hint_index < history[hint_layer].count) {
+                strix::cpu::expert::prefetch_gate_up(layers_[hint_layer], history[hint_layer].experts[hint_index++]);
+                prefetched_.fetch_add(1, std::memory_order_relaxed);
+                continue;  // check for actual work between hints
+            }
             if (clock::now() - idle_since > std::chrono::milliseconds(2)) std::this_thread::sleep_for(std::chrono::microseconds(50));
             else std::this_thread::yield();
             continue;
@@ -286,7 +304,11 @@ void TierWorker::loop() {
         if (!bad) {
             try {
                 const Miss* m = ex_.miss();
-                for (std::uint32_t i = 0; i < n; ++i) work[i] = {m[i].row, m[i].slot, m[i].expert};
+                for (std::uint32_t i = 0; i < n; ++i) {
+                    if (m[i].row >= rows || m[i].slot >= lay.top_k || m[i].expert >= lay.experts)
+                        throw std::invalid_argument("tiered worker: invalid miss assignment");
+                    work[i] = {m[i].row, m[i].slot, m[i].expert};
+                }
                 for (std::uint32_t r = 0; r < rows; ++r) {
                     a8[r].codes = ex_.codes() + std::uint64_t{r} * lay.hidden;
                     a8[r].deltas = ex_.deltas() + std::uint64_t{r} * groups;
@@ -302,11 +324,26 @@ void TierWorker::loop() {
                 job.rawdot_row_stride = std::uint64_t{lay.top_k} * lay.hidden;
                 job.status = ex_.status();
                 executor_.run(job);
+                if (prefetch) {
+                    std::fill(counts.begin(), counts.end(), 0U);
+                    for (std::uint32_t i = 0; i < n; ++i) ++counts[work[i].expert];
+                    auto& hints = history[layer];
+                    hints.count = 0U;
+                    while (hints.count < max_hints) {
+                        const auto it = std::max_element(counts.begin(), counts.end());
+                        if (it == counts.end() || *it == 0U) break;
+                        hints.experts[hints.count++] = static_cast<std::uint32_t>(it - counts.begin());
+                        *it = 0U;
+                    }
+                    hint_layer = (std::size_t{layer} + 1U) % layers_.size();
+                    hint_index = 0U;
+                }
             } catch (...) {
                 bad = true;
             }
         }
         if (bad) {
+            hint_index = max_hints;
             failed_.store(true, std::memory_order_relaxed);
             std::atomic_ref<std::uint32_t>(ex_.header()[3]).store(1U, std::memory_order_release);
         }

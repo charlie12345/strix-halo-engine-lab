@@ -240,7 +240,9 @@ public:
         auto json = residency::receipt_json(receipt());
         if (!json.empty() && json.back() == '}') json.pop_back();
         return json + ",\"cpu_jobs\":" + std::to_string(st.jobs) + ",\"cpu_misses\":" + std::to_string(st.misses) +
+               ",\"cpu_expert_prefetches\":" + std::to_string(st.prefetched) +
                ",\"cpu_isa\":\"" + executor_->isa() + "\",\"cpu_threads\":" + std::to_string(executor_->threads()) +
+               (executor_->atomic_doorbell() ? ",\"cpu_doorbell\":\"atomic\"" : "") +
                (row_weighted_refill_ ? ",\"refill_weight\":\"row-frequency\"" : "") +
                ",\"worker_failed\":" + (worker_->failed() ? "true" : "false") + "}";
     }

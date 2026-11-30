@@ -479,6 +479,8 @@ int main() {
             }
     if (synthetic) { std::error_code ec; std::filesystem::remove_all(dir, ec); }
     ex::Executor probe(1, exp);
+    expect(probe.atomic_doorbell() == strix::env_flag_default_off("STRIX_CPU_EXPERT_ATOMIC_DOORBELL"),
+           "CPU expert doorbell policy");
     const bool l3 = strix::env_flag_default_off("STRIX_CPU_EXPERT_L3");
     expect(l3 || g_l3_workers == 0U, "expert worker affinity is off by default");
     if (l3) std::printf("strix-cpu-routed-expert-tests: L3 workers %u\n", g_l3_workers);

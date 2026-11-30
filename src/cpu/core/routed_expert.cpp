@@ -362,6 +362,7 @@ struct Executor::Impl {
     std::mutex m;
     std::condition_variable cv_wake, cv_idle;
     std::atomic<std::uint64_t> gen{0};
+    const bool atomic_doorbell = strix::env_flag_default_off("STRIX_CPU_EXPERT_ATOMIC_DOORBELL");
     bool stop = false, job_active = false;
     unsigned inside = 0;
 
@@ -408,8 +409,10 @@ struct Executor::Impl {
         {
             std::lock_guard<std::mutex> lk(m);
             stop = true;
+            if (atomic_doorbell) gen.fetch_add(1, std::memory_order_release);
         }
-        cv_wake.notify_all();
+        if (atomic_doorbell) gen.notify_all();
+        else cv_wake.notify_all();
         for (auto& t : workers) t.join();
     }
 
@@ -421,8 +424,12 @@ struct Executor::Impl {
                 if (gen.load(std::memory_order_acquire) != seen) { woke = true; break; }
                 STRIX_PAUSE();
             }
+            // Only the pool's CPU publisher notifies this word. GPU-produced
+            // mapped doorbells still use the service thread's acquire polling.
+            if (!woke && atomic_doorbell) gen.wait(seen, std::memory_order_acquire);
             std::unique_lock<std::mutex> lk(m);
-            if (!woke) cv_wake.wait(lk, [&] { return stop || gen.load(std::memory_order_acquire) != seen; });
+            if (!woke && !atomic_doorbell)
+                cv_wake.wait(lk, [&] { return stop || gen.load(std::memory_order_acquire) != seen; });
             if (stop) return;
             seen = gen.load(std::memory_order_acquire);
             if (!job_active) continue;
@@ -540,7 +547,10 @@ struct Executor::Impl {
             job_active = true;
             gen.fetch_add(1, std::memory_order_release);
         }
-        if (!workers.empty()) cv_wake.notify_all();
+        if (!workers.empty()) {
+            if (atomic_doorbell) gen.notify_all();
+            else cv_wake.notify_all();
+        }
         participate();
         unsigned spins = 0;
         while (!bad.load(std::memory_order_relaxed) && done2.load(std::memory_order_acquire) < n2) {
@@ -556,6 +566,24 @@ struct Executor::Impl {
 Executor::Executor(unsigned threads, const Gfx1151Exp& exp, bool allow_simd) : impl_(std::make_unique<Impl>(threads, exp, allow_simd)) {}
 Executor::~Executor() = default;
 void Executor::run(const Job& job) { impl_->run(job); }
+void prefetch_gate_up(const LayerWeights& weights, std::uint32_t expert) noexcept {
+    if (!weights.gate || !weights.up) return;
+    // One cache line per output of the first tile. Touching a whole expert
+    // here can displace the current job and compete with its resident copies.
+    const auto lines = std::min(weights.shape.ffn, kGateItemOutputs);
+    for (std::uint32_t output = 0; output < lines; ++output) {
+        [[maybe_unused]] const auto offset = gate_row_offset(weights, expert, output);
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+        _mm_prefetch(reinterpret_cast<const char*>(weights.gate + offset), _MM_HINT_T1);
+        _mm_prefetch(reinterpret_cast<const char*>(weights.up + offset), _MM_HINT_T1);
+#elif defined(__GNUC__) || defined(__clang__)
+        __builtin_prefetch(weights.gate + offset, 0, 2);
+        __builtin_prefetch(weights.up + offset, 0, 2);
+#endif
+    }
+}
+
+bool Executor::atomic_doorbell() const noexcept { return impl_->atomic_doorbell; }
 unsigned Executor::l3_workers() const noexcept { return impl_->l3_workers; }
 unsigned Executor::threads() const noexcept { return impl_->nthreads; }
 const char* Executor::isa() const noexcept { return impl_->kern->name; }

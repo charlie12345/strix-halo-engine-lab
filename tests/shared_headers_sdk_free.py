@@ -53,6 +53,7 @@ NATIVE_HEADERS = {
     "src/attn_core/cache_shadow.hpp",
     "src/attn_core/chunk_decode.hpp",
     "src/attn_core/chunk_exact_combine.hpp",
+    "src/attn_core/decode_qkv_post_hip.hpp",  # HIP body of the fused decode QKV post kernels.
     "src/attn_core/compressor_pool.hpp",
     "src/attn_core/dense_decode.hpp",
     "src/attn_core/shadow_kv_read.hpp",
@@ -89,7 +90,9 @@ NATIVE_HEADERS = {
     "src/core/a4_tiles.hpp",
     "src/core/backend_hip.hpp",
     "src/core/controller_block_rows.hpp",  # HIP launch of the block-per-row residual controller.
+    "src/core/decode_readback_hip.hpp",  # HIP events and streams of the decode token readback.
     "src/core/decoded_f16_staging.hpp",  # HIP launch of the decoded FP16 row-image staging.
+    "src/core/dense_pair_rows_hip.hpp",  # HIP kernel and launch of the paired dense rows.
     "src/core/dense_linear.hpp",
     "src/core/dense_linear_iu4.hpp",
     "src/core/embedding_rows_hip.hpp",  # HIP embedding row gather kernel.
@@ -129,6 +132,7 @@ NATIVE_HEADERS = {
     "src/core/residual_transition_hip.hpp",  # Only the HIP kernel and launcher.
     "src/core/resident_greedy.hpp",  # Native HIP/CUDA buffers, pinned replies and selector binding.
     "src/core/short_convolution.hpp",
+    "src/core/short_convolution_residual_hip.hpp",  # HIP kernel and launch of the fused convolution residual.
     "src/core/tp_join.hpp",
     "src/core/trellis_codec.hpp",
     "src/core/token_sampling_device_body.inl",
@@ -136,6 +140,7 @@ NATIVE_HEADERS = {
     "src/core/weight_decode.hpp",
     "src/core/wmma_tiled.hpp",
     "src/moe_core/decode.hpp",
+    "src/moe_core/decode_schedule.hpp",  # Neutral schedule math; its __HIPCC__ block includes the HIP runtime.
     "src/moe_core/device_grouped_plan.hpp",
     "src/moe_core/device_plan.hpp",
     "src/moe_core/exl3_trellis.hpp",

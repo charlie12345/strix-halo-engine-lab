@@ -120,8 +120,6 @@ std::uint32_t pair_cut(const PairLimits& limits) {
     return plan.cuts[1];
 }
 
-namespace {
-
 std::vector<pair::split::Stage> decode_split_stages(const Inventory& inventory, std::uint32_t context) {
     namespace split = pair::split;
     namespace att = data::attention;
@@ -224,6 +222,8 @@ std::vector<pair::split::Stage> decode_split_stages(const Inventory& inventory, 
         split::Join::pick, 8.0);
     return out;
 }
+
+namespace {
 
 PairPlan build_pair_plan(const Inventory& inventory, const device::Topology& topology,
                           const PairLimits& limits, std::string transport,

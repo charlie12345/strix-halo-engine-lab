@@ -116,7 +116,8 @@ inline constexpr std::array<Row, 20> kRows{{
     {Engine::qwen_flash, Backend::hip, "qwen-hip", kvp::Precision::bf16, {}, 0U, detail::heads(2, 256), true,
      {detail::D(write | decode | prefill, Gate::none, "kv-int8-tok-v1 storage form (not the i8g16 shadow); turbo/fast default not gated"),
       detail::C, detail::C, detail::C, detail::C}},
-    {Engine::qwen_flash, Backend::cuda, "qwen-cuda", kvp::Precision::bf16, {}, 0U, detail::heads(2, 256), false,
+    // FP16 target K/V (qwen-cuda-kv-fp16-rne-v1, bas3a: CUDA QSA windows and replay) is a device path outside kForms.
+    {Engine::qwen_flash, Backend::cuda, "qwen-cuda", kvp::Precision::bf16, {}, kvp::bit(kvp::Precision::fp16), detail::heads(2, 256), false,
      detail::all_contract},
     // Qwen 27B dense: BF16 master + split-K shadow (kv4 / int4fast / nvfp4why receipts).
     {Engine::qwen27, Backend::hip, "qwen35-hip", kvp::Precision::bf16, {}, 0U, detail::heads(4, 256), true,

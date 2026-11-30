@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
 #define STRIX_PICK_HD __host__ __device__
@@ -27,6 +28,13 @@ inline constexpr unsigned kChunk = 1024U;
 STRIX_PICK_HD constexpr unsigned chunks(unsigned n, unsigned chunk = kChunk) { return chunk ? (n + chunk - 1U) / chunk : 0U; }
 
 STRIX_PICK_HD inline bool finite(float x) { return x == x && x - x == 0.0F; }
+// -inf from its bits: MSVC's INFINITY overflows a double constant, which nvcc rejects (#221-D) under -Werror.
+STRIX_PICK_HD inline float neg_inf() {
+    const std::uint32_t bits = 0xFF800000U;
+    float value;
+    ::memcpy(&value, &bits, sizeof value);
+    return value;
+}
 
 struct PickConfidencePartials {
     const float* scores;  // [n]
@@ -34,11 +42,11 @@ struct PickConfidencePartials {
     float* partials;      // [chunks(n, chunk)][2] = (max, centred sum)
     STRIX_PICK_HD void operator()(std::size_t c) const {
         const std::size_t first = c * chunk, end = first + chunk < n ? first + chunk : n;
-        float m = -INFINITY;
+        float m = neg_inf();
         for (std::size_t i = first; i < end; ++i)
             if (finite(scores[i]) && scores[i] > m) m = scores[i];
         float s = 0.0F;
-        if (m != -INFINITY)
+        if (m != neg_inf())
             for (std::size_t i = first; i < end; ++i)
                 if (finite(scores[i])) s += ::expf(scores[i] - m);
         partials[2U * c] = m;
@@ -53,13 +61,13 @@ struct PickConfidence {
     unsigned n, count;            // count = chunks(n, chunk)
     float* out;
     STRIX_PICK_HD void operator()(std::size_t) const {
-        float m = -INFINITY;
+        float m = neg_inf();
         for (unsigned c = 0; c < count; ++c)
             if (partials[2U * c] > m) m = partials[2U * c];
         float s = 0.0F;
-        if (m != -INFINITY)
+        if (m != neg_inf())
             for (unsigned c = 0; c < count; ++c)
-                if (partials[2U * c] != -INFINITY) s += partials[2U * c + 1U] * ::expf(partials[2U * c] - m);
+                if (partials[2U * c] != neg_inf()) s += partials[2U * c + 1U] * ::expf(partials[2U * c] - m);
         const std::uint32_t id = *pick;
         float p = 0.0F;
         if (id < n && s > 0.0F && finite(scores[id])) p = ::expf(scores[id] - m) / s;

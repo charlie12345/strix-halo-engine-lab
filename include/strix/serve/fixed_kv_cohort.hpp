@@ -317,9 +317,12 @@ public:
         if constexpr (kMixed) {
             // A lone window (one group) keeps the decoder's window path when it has one (its window programs); any
             // verify of several lanes with a window takes the mixed pass.
-            const bool lone_window = kWindows && groups.size() == 1U;
-            if (kStageWholeRound ||
-                (!lone_window && std::ranges::any_of(groups, [](const CohortGroup& g) { return g.rows != 1U; }))) {
+            bool mixed = kStageWholeRound;  // a variable, not a constant condition (MSVC C4127 under /WX)
+            if constexpr (!kStageWholeRound) {
+                const bool lone_window = kWindows && groups.size() == 1U;
+                mixed = !lone_window && std::ranges::any_of(groups, [](const CohortGroup& g) { return g.rows != 1U; });
+            }
+            if (mixed) {
                 verify_mixed(groups, tokens, top);
                 return;
             }

@@ -23,9 +23,10 @@ inline constexpr std::uint32_t pair_max_chunk_rows = 512;
 [[nodiscard]] bool deploy_pins_pair(int argc, char** argv);
 void select_pair_route() noexcept;
 [[nodiscard]] bool pair_route_selected();
-// The route's cut: STRIX_G4_PAIR_CUT in [1, layers), default pair_default_cut (chosen by measurement).
-inline constexpr std::uint32_t pair_default_cut = 21;
-[[nodiscard]] std::uint32_t pair_cut(std::uint32_t layers);
+// The route's cut: STRIX_G4_PAIR_CUT in [1, layers), default half of the live layers: a prompt chunk that is not the
+// last runs only up to the last K/V owner (LAST_KV, strix/prefill_row_liveness.hpp; both stages apply it), so the
+// two stages split layers [0, live) evenly. live = index of the last K/V-owning layer + 1 (24 for the E4B geometry).
+[[nodiscard]] std::uint32_t pair_cut(std::uint32_t layers, std::uint32_t live);
 // Seam bytes of one chunk of `rows` prompt rows at `cut`, the count of prefill::pair_seam_bytes over the accepted
 // geometry: residual + next input norm + five tap rows, plus the K/V rows of every producer below the cut.
 [[nodiscard]] std::uint64_t pair_seam_bytes(const DeploymentModel& m, std::uint32_t cut, std::uint32_t rows);

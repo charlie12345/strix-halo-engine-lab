@@ -636,10 +636,11 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
     // reader: the one-row tail runs on any linears and the canonical / flash attention (the flash tail is given the
     // row's own position below). Ids and K/V are unchanged; only the drafter's input row is computed in a one-row call.
     // Off: STRIX_G4_PREFILL_DRAFT_TAIL=0 (a drafter-read row keeps the full stack, as before).
-    // The pair stages ship every row through the seam (pair.hpp): not narrowed.
+    // PAIR: stage A ships every row through the seam (pair.hpp): not narrowed. Stage B applies the same plan as one
+    // node over its layers [cut, layers): the rows and kernels each layer runs are those of the single-node pass.
     namespace lv = strix::prefill_liveness;
     static const bool draft_tail = strix::env_flag_default_on("STRIX_G4_PREFILL_DRAFT_TAIL");
-    const auto liveness = !stage_a && !stage_b && lever_enabled(lever_last_kv)
+    const auto liveness = !stage_a && lever_enabled(lever_last_kv)
         ? lv::plan(c.layers, [&](unsigned l) { return c.layer[l].producer == l; },
                    {.taps = want_taps ? std::span<const std::uint32_t>(tap_layers) : std::span<const std::uint32_t>{},
                     .every_row = all_logits || hidden_every || (hidden_last && parts.size() > 1),

@@ -563,7 +563,7 @@ ServePreparation prepare_serve(int argc,char** argv) {
             const auto* identity = strix::envcfg::lookup_unrecorded("STRIX_G4_IDENTITY");
             const bool prepared_prefill = (prefill && std::string_view(prefill) != "exact") ||
                 (identity && std::string_view(identity) == "g4-a8-v1");
-            if (pair_route.chunk_rows) pair_route.cut = pair_cut(model.layers);
+            if (pair_route.chunk_rows) pair_route.cut = pair_cut(model.layers, model.sliding_producers + model.global_producers);
             auto plan = strix::deploy::resolve(spec,facts,FootprintProvider(model,facts.size()>1,prefix_bytes,prepared_prefill,pair_route));
             if (options.deploy_check) { report << plan.to_json() << '\n'; prepared.exit_code=plan.refused?2:0;prepared.output=report.str();return prepared; }
             strix::deploy::require_plan(plan);

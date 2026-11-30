@@ -37,6 +37,12 @@ void add_breakdown(Json& pair_json) {
     if (!strix::env_flag_default_off("STRIX_G4_PAIR_BREAKDOWN")) return;
     pair_json.set("linear_ms", ps.linear_ms); pair_json.set("attention_ms", ps.attention_ms); pair_json.set("other_ms", ps.other_ms);
 }
+// Layers a non-final prompt chunk runs (LAST_KV): up to the last layer that owns its K/V.
+std::uint32_t live_layers(const ModelConfig& c) {
+    std::uint32_t live = 0;
+    for (std::uint32_t l = 0; l < c.layers; ++l) if (c.layer[l].producer == l) live = l + 1;
+    return live;
+}
 // What both ranks hold for one process: backend, cut, chunk, model words, the link and the seam staging capacity.
 struct Session {
     Backend& backend;
@@ -46,7 +52,7 @@ struct Session {
     pair::DeviceLink link;
     Clock::time_point linked;
     Session(const Runtime& runtime, unsigned r)
-        : backend(*runtime.backend), rank(r), cut(pair_cut(runtime.backend->config().layers)),
+        : backend(*runtime.backend), rank(r), cut(pair_cut(runtime.backend->config().layers, live_layers(runtime.backend->config()))),
           chunk(runtime.backend->prefill_chunk_rows()),
           capacity(prefill::pair_seam_bytes(runtime.backend->config(), cut, unsigned(chunk))),
           model(pair::layers::fnv(14695981039346656037ULL, runtime.backend->identity().dump())),

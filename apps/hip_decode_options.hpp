@@ -651,33 +651,44 @@ inline bool cache_mtp_contract_qualified(const Options& o) {
         !std::getenv("STRIX_RTX_EXPORT_STATE");
 }
 
+// One T4096 tile is the measured boundary for resident PLE on the native MTP CLI.
+inline constexpr std::size_t kMtpCopyWideCliPromptMax = 4096U;
+[[nodiscard]] inline bool short_native_mtp_prompt(const Options& options) noexcept {
+    return !options.http_serve && options.mtp.enabled && options.mtp_native_bundle &&
+        !options.tokens.empty() && options.tokens.size() <= kMtpCopyWideCliPromptMax;
+}
+
 // Prefix-cache requests may restore or replace the original prompt in this process.
 // Keep their public prompt-wide PLE path until rolling owners are rebuilt per prompt.
 // CLI file import restores the prefix once; suffix rows use the same exact reader
 // as fresh prefill, with absolute positions and the restored prefix hash context.
 [[nodiscard]] inline bool ple_rolling_default_qualified(const Options& options) noexcept {
+    // Keep short native MTP prompts resident even if the optional wide verifier is unavailable.
+    if (short_native_mtp_prompt(options)) return false;
     return !options.mtp.enabled || options.rotary.mode()!=RotaryMode::yarn ||
         ((options.rotary.factor()==2U && options.context_tokens<=524288U) ||
          (options.rotary.factor()==4U && options.context_tokens<=1048576U));
 }
 [[nodiscard]] inline bool ple_rolling_prompt_supported(const Options& options) noexcept {
-    const char* explicit_on=std::getenv("STRIX_PLE_ROLLING");
-    if (!ple_rolling_default_qualified(options) && !options.ple_rolling_explicit_opt_in &&
-        !(explicit_on && std::string_view(explicit_on)=="1")) return false;
+    if (!ple_rolling_default_qualified(options) && !options.ple_rolling_explicit_opt_in) return false;
     return !options.prefix_cache_host_bytes && options.prefix_cache_dir.empty() &&
         options.prefix_cache_then_prompts.empty() &&
         (!options.rtx_state_import || (!options.http_serve && !options.rtx_state_import_file.empty()));
 }
 
 // Shared by runtime setup, pre-HIP admission and the inactive witness.
-[[nodiscard]] inline std::string_view ple_mtp_lease_inactive_reason() noexcept {
+template<class Get>
+[[nodiscard]] inline std::string_view ple_mtp_lease_inactive_reason(Get get) noexcept {
     const auto disabled = [](const char* value) { return value && value[0] == '0'; };
-    if (disabled(std::getenv("STRIX_PLE_ROLLING"))) return "rolling-disabled";
-    if (!ctx_exact_memory_enabled("STRIX_PLE_ROLLING")) return "exact-memory-disabled";
-    const char* controller = std::getenv("STRIX_MTP_CONTROLLER");
+    if (disabled(get("STRIX_PLE_ROLLING"))) return "rolling-disabled";
+    if (!ctx_exact_memory_enabled(get,"STRIX_PLE_ROLLING")) return "exact-memory-disabled";
+    const char* controller = get("STRIX_MTP_CONTROLLER");
     if (controller && std::string_view(controller) == "depth") return "mtp-depth-controller";
     if (controller && std::string_view(controller) == "survival") return "mtp-survival-controller";
     return {};
+}
+[[nodiscard]] inline std::string_view ple_mtp_lease_inactive_reason() noexcept {
+    return ple_mtp_lease_inactive_reason([](const char* name) { return std::getenv(name); });
 }
 
 [[nodiscard]] inline std::string_view ple_reclaim_inactive_reason(const Options& options,
@@ -701,7 +712,9 @@ inline bool cache_mtp_contract_qualified(const Options& o) {
         if (!options.mtp.copy_wide_rows.empty()) return "mtp-copy-wide-rows";
         if (options.prefix_cache_host_bytes || !options.prefix_cache_dir.empty()) return "prefix-cache-restore";
         if (options.rtx_state_import && (options.http_serve || options.rtx_state_import_file.empty())) return "rtx-state-import";
-        if (!ple_rolling_prompt_supported(options)) return "unqualified-route-requires-STRIX_PLE_ROLLING=1";
+        if (!ple_rolling_prompt_supported(options))
+            return short_native_mtp_prompt(options) ? "short-native-mtp-prompt" :
+                "unqualified-route-requires-STRIX_PLE_ROLLING=1";
         if (!options.raw_recording_path.empty()) return "raw-recording";
         if (!options.validation_final_state_path.empty()) return "validation-final-state";
         if (!leased_mtp) {
@@ -1495,9 +1508,10 @@ inline void apply_default_known_prefill_tail_rows(Options& options, const char* 
 inline void apply_mtp_copy_wide_default(Options& o,
     bool serve_switch = strix::envcfg::flag("STRIX_MTP_SERVE_WIDE", true));
 
-inline void apply_default_known_prefill_tails(Options& options, const char* schedule = nullptr) {
+inline void apply_default_known_prefill_tails(Options& options, const char* schedule = nullptr,
+    bool wide_switch = strix::envcfg::flag("STRIX_MTP_SERVE_WIDE", true)) {
     if (!options.http_serve && options.mtp_native_bundle && mtp_tiled_prompt(options))
-        apply_mtp_copy_wide_default(options);
+        apply_mtp_copy_wide_default(options, wide_switch);
     apply_default_known_prefill_tail_rows(options, schedule);
     settle_mtp_copy_wide_default(options);
 }
@@ -1763,8 +1777,6 @@ inline void validate_resolved_gdn_islands(const Options& options) {
 // owner 166.7 ms, 16-row 142 ms (one sample). The wide cycle is all-or-nothing (apps/hip_mtp_wide_copy.hpp: a rejected
 // row discards the pass); about 9 of 15 long copy-edit proposals were accepted to the last row (0.60). With these the rule
 // admits 32 (break-even 0.53) and refuses 16 (0.91). Re-measure after a verify-owner change or a keep_stride change.
-// Largest CLI prompt for which the wide copy default applies (one T4096 prefill tile; see apply_mtp_copy_wide_default).
-inline constexpr std::size_t kMtpCopyWideCliPromptMax = 4096U;
 [[nodiscard]] inline strix::spec::WideWindowTable hip_qwen_wide_copy_table() {
     strix::spec::WideWindowTable t;
     t.narrow_rows=8U;t.narrow_ms=78.2;t.wide={{32U,166.7},{16U,142.0}};t.keep_stride=0U;t.full_accept=0.60;
@@ -1787,6 +1799,10 @@ inline void apply_mtp_copy_wide_default(Options& o, bool serve_switch) {
     // CLI regime: wide copy owners are not rolling-PLE writers (ple_reclaim_inactive_reason), so above one T4096 tile
     // the default keeps the rolling PLE instead (its reclaimed pages admit the T8192 prefill tile; measured 8K FAST
     // 1,430 vs 1,142 tok/s with the wide default, decode -4.5 %). Explicit --mtp-copy-wide-rows still applies.
+    if (short_native_mtp_prompt(o) && o.ple_rolling_explicit_opt_in && ple_rolling_prompt_supported(o)) {
+        m.copy_wide_reason="explicit rolling PLE takes precedence over automatic wide copy";
+        return;
+    }
     if (!o.http_serve && o.tokens.size()>kMtpCopyWideCliPromptMax && ple_rolling_prompt_supported(o)) {
         m.copy_wide_reason="cli prompt above "+std::to_string(kMtpCopyWideCliPromptMax)+" rows keeps the rolling PLE";
         return;

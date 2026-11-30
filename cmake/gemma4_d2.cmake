@@ -2,6 +2,7 @@
 option(STRIX_GEMMA4_DEVICE_BACKEND "Build the Linux/HIP Gemma 4 device backend adapter" OFF)
 add_library(strix_gemma4_engine STATIC
     src/gemma4/engine/coordinator.cpp
+    src/gemma4/engine/cohort_decoder.cpp
     src/gemma4/engine/host_backend.cpp
     src/gemma4/engine/chat_runner.cpp
     src/gemma4/engine/session_engine.cpp

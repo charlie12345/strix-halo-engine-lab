@@ -8,6 +8,7 @@
 #include "strix/serve/prefill_group.hpp"
 #include "strix/serve/row_budget.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -112,6 +113,19 @@ inline unsigned mini_serve_lane_rows(const MiniServeOptions& opt) noexcept {
     if (opt.slots) return opt.slots;
     if (!opt.served_cli_route) return opt.lane_rows ? opt.lane_rows : opt.prefill_rows;
     return opt.lane_rows ? opt.lane_rows : kMiniServeLaneRows;
+}
+
+// A lane verify must have the round's row arithmetic before speculation can run in multi-lane rounds.
+inline std::uint32_t mini_serve_speculation_limit(const MiniServeOptions& opt, bool verify_matches_decode,
+                                                  std::uint32_t lanes) noexcept {
+    return verify_matches_decode ? std::min(lanes, opt.lane_max_live) : 1U;
+}
+
+// Under the HIP lone-lane policy, a prompt group has at least two live lanes and does not need drafter taps.
+// If it includes slot zero, the group marks that sequence's taps stale and a later lone tail uses lookup.
+inline bool mini_serve_group_refuses_draft_taps(std::uint32_t spec_limit) {
+    const bool refuse_by_default = serve::lane_speculation_max_live(spec_limit) > 1U;
+    return envcfg::flag("STRIX_INKLING_GROUP_TAPS_REFUSE", refuse_by_default);
 }
 
 // The served_route field of the startup and inspection lines: off, declined (requested, the backend does not run it)

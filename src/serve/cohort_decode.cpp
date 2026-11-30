@@ -316,6 +316,10 @@ struct CohortDecoder::StepScratch {
     std::vector<std::unique_ptr<MtpSelectionReceipt>> receipts;
 };
 
+std::uint32_t lane_speculation_max_live(std::uint32_t configured) {
+    return envcfg::number<std::uint32_t>("STRIX_SERVE_LANE_SPEC_MAX_LIVE", configured, 1U, 4096U);
+}
+
 CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config) : backend_(backend), config_(std::move(config)) {
     config_.prompt_group.route_lookahead = envcfg::number<std::uint32_t>("STRIX_SERVE_PREFILL_ROUTE_LOOKAHEAD",
         config_.prompt_group.route_lookahead, 0U, 64U);
@@ -330,8 +334,7 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config) : back
                            config_.prompt_slice_decoding != 0U ? backend_.prompt_call_chunk(config_.prompt_slice) : 0U);
     // STRIX_SERVE_LANE_SPEC_MAX_LIVE=<n>: lane speculation only while at most n lanes are live (unset keeps the
     // engine's value). The A/B switch of the measured regime; scheduling only, the ids stay the target's choice.
-    if (const auto live = env_number<std::uint32_t>("STRIX_SERVE_LANE_SPEC_MAX_LIVE", config_.lane_speculation.max_live,
-                                                    1U, 4096U);
+    if (const auto live = lane_speculation_max_live(config_.lane_speculation.max_live);
         live != config_.lane_speculation.max_live) {
         config_.lane_speculation.max_live = live;
         std::fprintf(stderr, "cohort decoder: lane speculation max_live %u (STRIX_SERVE_LANE_SPEC_MAX_LIVE)\n", live);

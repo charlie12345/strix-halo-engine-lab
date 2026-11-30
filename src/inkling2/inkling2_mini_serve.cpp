@@ -233,7 +233,7 @@ serve::CohortConfig scheduling(const MiniServeOptions& opt, const MiniServeCohor
     config.admission = opt.admission;
     config.admission_max_wait_ms = opt.admission_max_wait_ms;
     // Speculating lanes verify one after another: above the model's row for this backend the cohort's batched pass wins.
-    const auto spec_lanes = device.cohort_verify_matches_decode ? std::min(backend.lanes(), opt.lane_max_live) : 1U;
+    const auto spec_lanes = mini_serve_speculation_limit(opt, device.cohort_verify_matches_decode, backend.lanes());
     config.lane_speculation =
         mini_served_lane_speculation(opt.speculation && backend.max_window(0U) > 1U, opt.probe_loss, spec_lanes,
                                      backend.max_window(0U));

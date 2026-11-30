@@ -588,6 +588,49 @@ void profile_parity() {
         }
     }
     set_cli_route_env(nullptr);
+    {
+        // Exercise the measured single-slot cell and the multislot record geometry through the service factory.
+        constexpr auto group_switch = "STRIX_INKLING_GROUP_TAPS_REFUSE";
+        constexpr auto live_switch = "STRIX_SERVE_LANE_SPEC_MAX_LIVE";
+        set_env(group_switch, nullptr);
+        set_env(live_switch, nullptr);
+        for (const auto* tier : {"exact", "fast"}) {
+            for (const unsigned slots : {1U, 8U, 0U}) {
+                selection.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", "hip", "--profile", tier,
+                                       "--context", slots == 0U ? "8192" : "4096"};
+                if (slots != 0U)
+                    selection.arguments.insert(selection.arguments.end(), {"--slots", std::to_string(slots)});
+                const auto service = factory->create(selection);
+                require(service && loaded && loaded->slots == slots && loaded->served_cli_route && loaded->speculation,
+                        "HIP serve resolves the requested slot regime with the CLI route and automatic speculation");
+                const auto offered = mini::mini_serve_lane_rows(*loaded);
+                require(offered == (slots != 0U ? slots : 128U),
+                        "explicit slots are a hard cap and omitted slots offer the automatic cap");
+                const bool packed = mini::mini_served_packed_decode(true, loaded->served_cli_route,
+                                                                    loaded->packed_decode_flag,
+                                                                    loaded->grouped_decode_flag);
+                require(packed, "the qualified HIP served route uses packed rows in both slot regimes");
+                const auto limit = mini::mini_serve_speculation_limit(*loaded, packed, offered);
+                const auto spec = mini::mini_served_lane_speculation(true, loaded->probe_loss, limit);
+                require(spec.enabled && spec.max_live == 1U && !spec.select_by_live,
+                        "C1 can speculate and C2+ uses plain cohort decode");
+                mini::MiniGroupFacts group{.emits_first_route = loaded->served_cli_route, .decode_rows = offered,
+                                         .draft_taps = mini::mini_serve_group_refuses_draft_taps(limit)};
+                const auto* reason = mini::mini_group_refusal(group);
+                require(slots == 1U ? reason && std::string_view(reason) == "one-slot" : reason == nullptr,
+                        "HIP whole prompts can group with captured taps only when the slots allow a cohort");
+                set_env(group_switch, "1");
+                require(mini::mini_serve_group_refuses_draft_taps(limit), "explicit refusal restores the old tap guard");
+                set_env(group_switch, nullptr);
+                set_env(live_switch, "8");
+                require(mini::mini_serve_group_refuses_draft_taps(limit), "multi-lane speculation preserves its tap guard");
+                set_env(group_switch, "0");
+                require(!mini::mini_serve_group_refuses_draft_taps(limit), "explicit tap guard off wins");
+                set_env(group_switch, nullptr);
+                set_env(live_switch, nullptr);
+            }
+        }
+    }
     // Use the startup default and a larger server reservation than the actual request. The actual shared scheduler
     // and FixedKvCohort must issue the same passes and one final head as the full serial prefill.
     for (const auto* tier : {"exact", "fast", "turbo"}) {

@@ -639,6 +639,9 @@ struct CohortConfig {
     bool price_mixed_rows = false;
 };
 
+// Resolve the shared startup override for the largest live cohort that may speculate lane by lane.
+[[nodiscard]] std::uint32_t lane_speculation_max_live(std::uint32_t configured);
+
 // Binds a mixed-service policy (prompt_piece.hpp) to a cohort: pieces of the policy's rows beside decoding lanes where
 // the backend's rule cuts a `chunk`-row call, and, where it binds, the policy's prompt share. STRIX_SERVE_PROMPT_SHARE
 // (a number >= 0) replaces the share (the off switch of a policy's share), STRIX_SERVE_STEP_TRACE=1 sets trace_steps.

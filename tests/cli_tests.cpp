@@ -239,9 +239,9 @@ void model_presets(const fs::path& data, const ExecutableExists& exists) {
             require(implicit.requested == profile::parse_tier(*declared_name),
                     "implicit preset must agree with its declared tier");
             if (entry.family == "ernie") {
-                require(exact.levers == Name::standard && implicit.levers == Name::standard,
-                        "ERNIE inventory resolves EXACT");
-                // 3c0eef1101 binds ERNIE to the shared resolver: FAST and TURBO are declared presets, EXACT stays the default.
+                require(exact.levers == Name::standard && implicit.levers == Name::fast,
+                        "ERNIE inventory resolves EXACT on request and FAST by default");
+                // 3c0eef1101 binds ERNIE to the shared resolver: FAST and TURBO are declared presets; FAST is the default.
                 require(profile::resolve_model_preset(description, Name::fast, backend).levers == Name::fast &&
                             profile::resolve_model_preset(description, Name::turbo, backend).levers == Name::turbo,
                         "ERNIE declares FAST and TURBO presets");

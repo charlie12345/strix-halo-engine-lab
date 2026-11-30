@@ -410,7 +410,7 @@ void test_screened_head_lever() {
 
 void test_options() {
     using strix::profile::Name;
-    require(parse({"1"}).tier.profile == Name::standard, "expected exact default");
+    require(parse({"1"}).tier.profile == Name::fast, "expected FAST default");
     require(parse({"1", "--profile", "exact"}).tier.profile == Name::standard, "expected explicit exact");
     require(parse({"1", "--profile", "fast"}).tier.profile == Name::fast, "expected FAST");
     require(parse({"1", "--profile", "turbo"}).tier.profile == Name::turbo, "expected TURBO");

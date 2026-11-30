@@ -978,8 +978,9 @@ void options() {
           pr::draft_mode(parse({"--no-mtp"}), nullptr) == "off" && pr::draft_mode(d, nullptr) == "auto",
           "CLI and serve share the draft stop switch before loading");
     check(d.window == pr::kDefaultWindow, "default prompt window");
-    check(d.product.profile == strix::profile::Name::standard && !d.decoded_tile && !d.greedy_id_only &&
-          d.draft_depth == pr::kVerifyRows - 1U, "exact defaults");
+    check(d.product.profile == strix::profile::Name::fast && !d.decoded_tile && !d.greedy_id_only &&
+          d.draft_depth == pr::kVerifyRows - 1U, "FAST defaults");
+    check(parse({"--profile", "exact"}).product.profile == strix::profile::Name::standard, "explicit EXACT");
     const auto fast = parse({"--profile=fast"});
     check(!fast.decoded_tile && fast.product.find("decoded_tile")->status == strix::profile::Status::pending,
           "FAST leaves an unqualified candidate off");
@@ -1017,7 +1018,7 @@ void options() {
         check(refused, "refused: " + bad[0]);
     }
     for (const auto& bad : std::vector<std::vector<std::string>>{
-             {"--decoded-tile", "1"}, {"--expert-pack", "x.pack"}, {"--draft-depth", "8"},
+             {"--profile", "exact", "--decoded-tile", "1"}, {"--expert-pack", "x.pack"}, {"--draft-depth", "8"},
              {"--greedy-id-only", "yes"}, {"--profile", "fast", "--profile", "exact"}}) {
         bool bad_profile = false;
         try { (void)parse(bad); } catch (const std::invalid_argument&) { bad_profile = true; }

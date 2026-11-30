@@ -84,7 +84,7 @@ struct BatchSpeculator::Slots {
     }
 };
 
-BatchSpeculator::BatchSpeculator(BatchForward& target, ds::DeviceDrafter& drafter, std::uint32_t slots, BatchSpecOptions options)
+BatchSpeculator::BatchSpeculator(BatchForward& target, ds::DeviceDrafter* drafter, std::uint32_t slots, BatchSpecOptions options)
     : target_(target), drafter_(drafter), options_(std::move(options)), controller_(slots), slots_(std::make_unique<Slots>()) {
     if (options_.fixed_rows == 1U || options_.fixed_rows > ds::block_size + 1U)
         throw std::invalid_argument("deepseek41 batch dspark: a fixed window has 2..6 rows");
@@ -93,7 +93,7 @@ BatchSpeculator::BatchSpeculator(BatchForward& target, ds::DeviceDrafter& drafte
     if (options_.max_rows > target_.row_limit() || options_.prompt_rows == 0U || options_.prompt_rows > BatchForward::max_rows)
         throw std::invalid_argument("deepseek41 batch dspark: rows per step");
     if (slots == 0U || slots > ds::BatchWindowController::max_requests) throw std::invalid_argument("deepseek41 batch dspark: 1..8 slots");
-    if (options_.world == 0U || options_.world > 2U || options_.rank >= options_.world || (options_.world == 2U && !options_.exchange))
+    if (options_.world == 0U || options_.world > 2U || options_.rank >= options_.world || (options_.world == 2U && (!drafter_ || !options_.exchange)))
         throw std::invalid_argument("deepseek41 batch dspark: drafts on two ranks need rank, world 2 and an exchange");
     calib_ = options_.calib;
     if (const char* v = std::getenv("STRIX_DS41_DSPARK_CALIB"); v != nullptr) calib_ = std::strcmp(v, "0") != 0;
@@ -119,8 +119,10 @@ BatchSpeculator::BatchSpeculator(BatchForward& target, ds::DeviceDrafter& drafte
     coop_ = options_.world == 2U && options_.coop;
     in_step_.assign(slots, false);
     coop_pending_.assign(slots, false);
-    (void)target_.captured_streams();  // throws without capture_main_hidden
-    drafter_.set_sequences(slots);
+    if (drafter_) {
+        (void)target_.captured_streams();  // throws without capture_main_hidden
+        drafter_->set_sequences(slots);
+    }
     auto& S = *slots_;
     S.count = slots;
     S.staged.assign(slots, 0U);
@@ -136,14 +138,16 @@ BatchSpeculator::BatchSpeculator(BatchForward& target, ds::DeviceDrafter& drafte
         if (const char* v = std::getenv("STRIX_DS41_LOOKUP_LOG"); v != nullptr && v[0] == '1') lookup_log_ = true;
         if (const char* v = std::getenv("STRIX_DS41_LOOKUP_TOKENS"); v != nullptr && *v)
             lookup_capacity_ = static_cast<std::uint32_t>(std::clamp(std::atof(v), 64.0, 4194304.0));
-        // spec.copy_rows (6 = today, 8 = one request's maximum segment) and spec.arbiter.ds41 (shared source arbiter at
-        // one decoding request); registered for the effective config, the same for every entry point of this speculator
+        // spec.copy_rows (6 = today, 8 = one request's maximum segment) and spec.arbiter.ds41 (the shared per-request
+        // selector, opt-in); registered for the effective config, the same for every entry point of this speculator
         const auto settings = pair_defaults::resolve_dspark_settings();
         copy_drafts_ = settings.copy_rows8 ? max_copy_drafts : ds::block_size;
         arbiter_on_ = settings.arbiter;
     }
+    if (!drafter_ && !arbiter_on_)
+        throw std::invalid_argument("deepseek41 batch dspark: without a drafter the copy windows need STRIX_DS41_SPEC_ARBITER=1 and lookup");
     S.context.resize(slots);
-    check(hipMalloc(reinterpret_cast<void**>(&S.staging), std::size_t{slots} * stage_rows * ds::main_width * sizeof(float)), "staging");
+    if (drafter_) check(hipMalloc(reinterpret_cast<void**>(&S.staging), std::size_t{slots} * stage_rows * ds::main_width * sizeof(float)), "staging");
 }
 
 BatchSpeculator::~BatchSpeculator() = default;
@@ -159,11 +163,11 @@ float* BatchSpeculator::staging(std::uint32_t slot) const {
 void BatchSpeculator::flush(std::uint32_t slot) {
     auto& S = *slots_;
     if (S.staged[slot] == 0U && S.context[slot].empty()) return;
-    drafter_.select(slot);
+    drafter_->select(slot);
     if (S.staged[slot] != 0U)
-        drafter_.append_hidden_device(S.staging + std::size_t{slot} * stage_rows * ds::main_width, S.staged[slot], target_.stream());
+        drafter_->append_hidden_device(S.staging + std::size_t{slot} * stage_rows * ds::main_width, S.staged[slot], target_.stream());
     S.staged[slot] = 0;
-    if (!S.context[slot].empty()) (void)drafter_.add_vocabulary(S.context[slot]);
+    if (!S.context[slot].empty()) (void)drafter_->add_vocabulary(S.context[slot]);
     S.context[slot].clear();
 }
 
@@ -197,19 +201,16 @@ void BatchSpeculator::lookup_reset(std::uint32_t slot, std::span<const std::uint
     const auto t0 = clock_type::now();
     auto& L = lookup_slots_[slot];
     L = LookupSlot{};
+    if (arbiter_on_) {  // the shared selector owns the copy proposer: the prompt is committed at once
+        L.arms = std::make_unique<strix::spec::CohortDraftArms>(drafter_ != nullptr, lookup_capacity_);
+        L.arms->commit(prompt.last(std::min<std::size_t>(prompt.size(), lookup_capacity_)));
+        L.next_position = prompt.size();
+        stats_.lookup_seconds += since(t0);
+        return;
+    }
     strix::lookup::IndexConfig config;
     config.capacity = lookup_capacity_;
     L.index = strix::lookup::make_ngram_index(config);
-    if (arbiter_on_) {
-        strix::spec::ProposerConfig pc;
-        pc.index.capacity = lookup_capacity_;
-        pc.min_match = lookup_min_match;
-        L.proposer = std::make_unique<strix::spec::ContextProposer>(pc);
-        strix::spec::ArbiterConfig ac;
-        ac.windows.clear();
-        for (std::uint32_t w = 1; w <= copy_drafts_ + 1U; ++w) ac.windows.push_back(w);
-        L.arbiter = std::make_unique<strix::spec::Arbiter>(ac);
-    }
     const std::size_t keep = std::min<std::size_t>(prompt.size(), lookup_capacity_);
     L.backlog.assign(prompt.end() - static_cast<std::ptrdiff_t>(keep), prompt.end());
     L.next_position = prompt.size();
@@ -219,8 +220,6 @@ void BatchSpeculator::lookup_reset(std::uint32_t slot, std::span<const std::uint
 void BatchSpeculator::lookup_catch_up(std::uint32_t slot) {
     auto& L = lookup_slots_[slot];
     const std::size_t end = std::min(L.backlog.size(), L.backlog_at + lookup_chunk);
-    if (L.proposer && end > L.backlog_at)  // the proposer sees the stream in the index's order
-        L.proposer->commit(std::span<const std::uint32_t>(L.backlog.data() + L.backlog_at, end - L.backlog_at));
     for (; L.backlog_at < end; ++L.backlog_at) L.index->append(L.backlog[L.backlog_at]);
     if (L.backlog_at == L.backlog.size()) L.backlog.clear(), L.backlog_at = 0;
 }
@@ -231,7 +230,7 @@ void BatchSpeculator::lookup_catch_up(std::uint32_t slot) {
 void BatchSpeculator::lookup_commit(std::uint32_t slot, std::uint32_t token, std::uint64_t position) {
     if (!lookup_on_) return;
     auto& L = lookup_slots_[slot];
-    if (!L.index) return;
+    if (!L.index && !L.arms) return;
     const auto t0 = clock_type::now();
     if (position != L.next_position) {
         L = LookupSlot{};
@@ -239,6 +238,11 @@ void BatchSpeculator::lookup_commit(std::uint32_t slot, std::uint32_t token, std
         return;
     }
     ++L.next_position;
+    if (L.arms) {  // the shared selector's proposer sees the committed stream
+        L.arms->commit(std::span<const std::uint32_t>(&token, 1));
+        stats_.lookup_seconds += since(t0);
+        return;
+    }
     for (auto it = L.pending.begin(); it != L.pending.end();) {
         auto& c = *it;
         if (c.first + c.done != position) {
@@ -256,7 +260,6 @@ void BatchSpeculator::lookup_commit(std::uint32_t slot, std::uint32_t token, std
         L.backlog.push_back(token);
     } else {
         L.index->append(token);
-        if (L.proposer) L.proposer->commit(std::span<const std::uint32_t>(&token, 1));
     }
     stats_.lookup_seconds += since(t0);
 }
@@ -264,9 +267,11 @@ void BatchSpeculator::lookup_commit(std::uint32_t slot, std::uint32_t token, std
 void BatchSpeculator::start(std::uint32_t slot, std::span<const std::uint32_t> prompt) {
     auto& S = *slots_;
     if (slot >= S.count) throw std::invalid_argument("deepseek41 batch dspark: no such slot");
-    drafter_.select(slot);
-    drafter_.reset();
-    drafter_.set_vocabulary(ds::choose_vocabulary(options_.vocabulary, prompt).vocabulary);
+    if (drafter_) {
+        drafter_->select(slot);
+        drafter_->reset();
+        drafter_->set_vocabulary(ds::choose_vocabulary(options_.vocabulary, prompt).vocabulary);
+    }
     S.staged[slot] = 0;
     S.context[slot].clear();
     controller_.reset(slot);
@@ -290,11 +295,12 @@ void BatchSpeculator::imported(std::uint32_t slot, std::span<const std::uint32_t
     ctx.assign(prompt.begin(), prompt.end());
     ctx.push_back(first);
     lookup_commit(slot, first, position);
+    if (!drafter_) return;
     positions_[slot] = position;
     owners_[slot] = spec::pair_round::slot_drafter_rank(slot, options_.world == 2U ? 2U : 1U);
     in_step_[slot] = coop_;  // both ranks import it with the same seed rows
     rows = keeps(slot) && seed[0] != nullptr ? std::min({rows, position, stage_rows}) : 0U;
-    drafter_.skip_to(position - rows);  // the seed rows (if any) come first
+    drafter_->skip_to(position - rows);  // the seed rows (if any) come first
     if (rows != 0U) {
         stage_from(slot, seed, 0U, rows, stream);
         flush(slot);  // now, not at the first draft: a one-time append the per-draft costs must not carry
@@ -380,8 +386,8 @@ bool BatchSpeculator::follow_packet(std::span<const std::byte> packet, std::span
         const auto slot = round.slot[q];
         in_step_[slot] = false;  // drafted here alone
         flush(slot);
-        drafter_.select(slot);
-        const auto d = drafter_.draft(round.token[q], false);
+        drafter_->select(slot);
+        const auto d = drafter_->draft(round.token[q], false);
         reply.slot[q] = slot;
         for (std::uint32_t j = 0; j < ds::block_size; ++j) reply.tokens[q][j] = d.tokens[j + 1U], reply.confidence[q][j] = d.confidence[j];
     }
@@ -392,10 +398,10 @@ bool BatchSpeculator::follow_packet(std::span<const std::byte> packet, std::span
 
 ds::Draft BatchSpeculator::coop_draft(std::uint32_t slot, std::uint32_t token) {
     flush(slot);
-    drafter_.select(slot);
+    drafter_->select(slot);
     // each Markov step's candidate (value, id: 8 bytes) in one 512-byte host exchange; the candidate chain's payload
     // (STRIX_DS41_DSPARK_MARKOV=cand, once per draft) in exchanges of at most 64 KiB (the control channel's limit)
-    drafter_.set_rank(options_.rank, 2U, [this](void* stream, const void* local, void* remote, std::size_t bytes) {
+    drafter_->set_rank(options_.rank, 2U, [this](void* stream, const void* local, void* remote, std::size_t bytes) {
         constexpr std::size_t chunk = std::size_t{64} << 10U;
         auto& o = slots_->coop_out;
         auto& i = slots_->coop_in;
@@ -413,8 +419,8 @@ ds::Draft BatchSpeculator::coop_draft(std::uint32_t slot, std::uint32_t token) {
     struct OneRank {  // the drafter scans the whole head again however the draft ends
         ds41::dspark::DeviceDrafter& d;
         ~OneRank() { d.set_rank(0U, 1U, {}); }
-    } one{drafter_};
-    return drafter_.draft(token, false);
+    } one{*drafter_};
+    return drafter_->draft(token, false);
 }
 
 struct BatchSpeculator::ParkedPlan {
@@ -422,9 +428,8 @@ struct BatchSpeculator::ParkedPlan {
     std::vector<ds::Draft> drafts;
     std::vector<std::uint32_t> window_rows;
     std::vector<bool> drafted, lookup;
-    std::vector<bool> arbiter_used;
-    std::vector<strix::spec::Decision> arbiter_decision;
-    double planned_draft_ms = 0.0;
+    std::vector<strix::spec::CohortDraftArms::Choice> choices;
+    double draft_seconds = 0.0;
     std::vector<std::uint32_t> lookup_cap;
     std::uint32_t lookup_mask = 0;
     std::uint32_t planned_drafting = 0, planned_decoders = 0, planned_total = 0;
@@ -449,9 +454,8 @@ std::shared_ptr<BatchSpeculator::ParkedPlan> BatchSpeculator::park() {
     p->window_rows = std::move(window_rows_);
     p->drafted = std::move(drafted_);
     p->lookup = std::move(lookup_);
-    p->arbiter_used = std::move(arbiter_used_);
-    p->arbiter_decision = std::move(arbiter_decision_);
-    p->planned_draft_ms = planned_draft_ms_;
+    p->choices = std::move(choices_);
+    p->draft_seconds = planned_draft_seconds_;
     p->lookup_cap = std::move(lookup_cap_);
     p->lookup_mask = lookup_mask_;
     p->planned_drafting = planned_drafting_;
@@ -465,9 +469,8 @@ std::shared_ptr<BatchSpeculator::ParkedPlan> BatchSpeculator::park() {
     window_rows_.clear();
     drafted_.clear();
     lookup_.clear();
-    arbiter_used_.clear();
-    arbiter_decision_.clear();
-    planned_draft_ms_ = 0.0;
+    choices_.clear();
+    planned_draft_seconds_ = 0.0;
     lookup_cap_.clear();
     return p;
 }
@@ -479,9 +482,8 @@ void BatchSpeculator::resume(const std::shared_ptr<ParkedPlan>& p) {
     window_rows_ = p->window_rows;
     drafted_ = p->drafted;
     lookup_ = p->lookup;
-    arbiter_used_ = p->arbiter_used;
-    arbiter_decision_ = p->arbiter_decision;
-    planned_draft_ms_ = p->planned_draft_ms;
+    choices_ = p->choices;
+    planned_draft_seconds_ = p->draft_seconds;
     lookup_cap_ = p->lookup_cap;
     lookup_mask_ = p->lookup_mask;
     planned_drafting_ = p->planned_drafting;
@@ -507,9 +509,8 @@ const PlannedStep& BatchSpeculator::plan(std::span<BatchSequence* const> seqs, s
     lookup_mask_ = 0U;
     if (lookup_log_) lookup_trace_.assign(n, LookupTrace{});
     looked_tokens_.resize(n);
-    arbiter_used_.assign(n, false);
-    arbiter_decision_.resize(n);
-    planned_draft_ms_ = 0.0;
+    choices_.assign(n, {});
+    planned_draft_seconds_ = 0.0;
     // decoding requests: one row each at least
     std::vector<std::uint32_t> dec;
     for (std::uint32_t i = 0; i < n; ++i)
@@ -555,7 +556,7 @@ const PlannedStep& BatchSpeculator::plan(std::span<BatchSequence* const> seqs, s
     std::vector<std::vector<double>> given;
     std::uint32_t nlookup = 0, lookup_rows = 0;
     std::vector<std::uint32_t> limit1 = limit;
-    if (lookup_on_ && nd != 0U) {
+    if (lookup_on_ && !arbiter_on_ && nd != 0U) {
         const auto t_lookup = clock_type::now();
         const auto& c = controller_.costs();
         const double base = controller_.plain_cost(nd), row = c.row;
@@ -566,10 +567,8 @@ const PlannedStep& BatchSpeculator::plan(std::span<BatchSequence* const> seqs, s
             if (!L.index) continue;
             if (!L.backlog.empty()) lookup_catch_up(slot);
             const auto& s = *seqs[dec[k]];
-            if (!L.backlog.empty() || L.next_position != std::uint64_t{s.position} + 1U) {  // not current
-                if (L.arbiter) L.arbiter->reset_pending();
+            if (!L.backlog.empty() || L.next_position != std::uint64_t{s.position} + 1U)  // not current
                 continue;
-            }
             // copy windows: up to copy_drafts_ drafts (STRIX_DS41_COPY_ROWS), within the request's room, budget, alignment
             const std::uint32_t room = target_.capacity(slot) > s.position ? target_.capacity(slot) - s.position : 1U;
             std::uint32_t climit = std::max(1U, std::min({copy_drafts_ + 1U, remaining[dec[k]], room, budget - (nd - 1U)}));
@@ -611,51 +610,6 @@ const PlannedStep& BatchSpeculator::plan(std::span<BatchSequence* const> seqs, s
                 if (nd == 1U) draft = coop_route ? coop_price : plain_price;
                 else if (coop_route) draft = coop_price > 0.0 && plain_price > 0.0 ? std::min(coop_price, plain_price) : 0.0;
                 else draft = plain_price;
-            }
-            // spec.arbiter.ds41: one decoding request, no prompt rows -> the shared arbiter scores the copy proposal
-            // (cumulative survival bounded once, copy runs resumed by the cursor) against the request's measured DSpark
-            // rate as a black box (tokens per complete pass including its draft); its decision replaces the rate test below
-            // An unpriced model arm needs the legacy warm-up before source arbitration.
-            const bool use_arbiter = L.arbiter && nd == 1U && chunks.empty() && base > 0.0 && row > 0.0 &&
-                                     budget > nd + lookup_rows && (!dspark_may || draft > 0.0);
-            if (L.arbiter && !use_arbiter) L.arbiter->reset_pending();  // a pass it does not observe
-            if (use_arbiter) {
-                auto& A = *L.arbiter;
-                std::uint32_t lrows = std::min(climit, budget - nd - lookup_rows + 1U);
-                if (options_.fixed_rows != 0U) lrows = std::min(lrows, options_.fixed_rows);
-                L.proposer->propose(L.proposal, {}, copy_drafts_);
-                for (std::uint32_t r = 1; r <= copy_drafts_ + 1U; ++r) A.seed_cost(r, (base + row * (r - 1U)) * 1e3);  // shape
-                strix::spec::StepInput in;
-                in.lookup = &L.proposal;
-                if (dspark_may && draft > 0.0) {
-                    in.model_max_k = std::min(ds::block_size, limit[k] - 1U);
-                    in.model_pass_tokens = L.dspark.mean_tokens();
-                    in.model_pass_ms = (base + row * (L.dspark.n > 0.0 ? L.dspark.rows / L.dspark.n : 1.0) + draft) * 1e3;
-                }
-                in.remaining = remaining[dec[k]];
-                in.max_rows = std::max(1U, lrows);
-                in.context = s.position;
-                const auto d = A.decide(in);
-                arbiter_used_[dec[k]] = true;
-                arbiter_decision_[dec[k]] = d;
-                if (lookup_log_) {
-                    auto& tr = lookup_trace_[dec[k]];
-                    tr.rate = d.expected_ms > 0.0 ? d.expected_tokens / d.expected_ms * 1e3 : 0.0;
-                    tr.alternative = in.model_pass_ms > 0.0 ? in.model_pass_tokens / in.model_pass_ms * 1e3 : 0.0;
-                    tr.cap = d.source == strix::spec::Source::lookup ? d.k : 0U;
-                }
-                if (d.source != strix::spec::Source::lookup || d.k == 0U) continue;
-                const std::uint32_t cap = std::min<std::uint32_t>({d.k, static_cast<std::uint32_t>(L.proposal.tokens.size()), lrows - 1U});
-                if (cap == 0U) continue;
-                given[k].assign(cap, 1.0);
-                lookup_cap_[dec[k]] = cap;
-                auto& t = looked_tokens_[dec[k]];
-                t[0] = s.generated.back();
-                for (std::uint32_t j = 0; j < cap; ++j) t[j + 1U] = L.proposal.tokens[j];
-                limit1[k] = 1U;  // no DSpark draft for it
-                lookup_rows += cap;
-                ++nlookup;
-                continue;
             }
             if (!matched || !enough || budget <= nd + lookup_rows) continue;
             if (dspark_may && L.dspark.n < 3.0) continue;  // the alternative is measured first
@@ -700,18 +654,52 @@ const PlannedStep& BatchSpeculator::plan(std::span<BatchSequence* const> seqs, s
     }
     // stage 1: who drafts (the first decode step of every request count is plain: its cost is measured first)
     std::vector<bool> drafting(nd, false);
-    const std::uint32_t budget1 = budget - lookup_rows;
-    if (nd != 0U && budget1 > nd && allow_drafts_) {
+    std::uint32_t budget1 = budget - lookup_rows;
+    if (nd != 0U && budget1 > nd && allow_drafts_ && drafter_) {
         if (options_.fixed_rows != 0U) {
             for (std::uint32_t k = 0; k < nd; ++k) drafting[k] = limit1[k] > 1U;
         } else if ((calib_ ? measured_n_.at(nd) : plain_n_[nd] != 0U) || !chunks.empty()) {
             // (a step with prompt rows may draft before a measured decode step of nd: those steps are never cost samples)
             drafting = controller_.plan_drafts(slots, limit1, budget1);
         }
-        // The arbiter owns source admission; the controller only sizes an admitted model window below.
-        for (std::uint32_t k = 0; k < nd; ++k)
-            if (arbiter_used_[dec[k]])
-                drafting[k] = arbiter_decision_[dec[k]].source == strix::spec::Source::model && limit1[k] > 1U;
+    }
+    // STRIX_DS41_SPEC_ARBITER=1: the shared per-request selector (strix/spec/selector/cohort_arms.hpp) chooses each
+    // decoding request's source in its concurrent-decode regime (nd lanes): its model block (when the controller above
+    // admits one), a copy window from its own history, or a plain row. The controller only sizes an admitted model window.
+    if (arbiter_on_ && nd != 0U) {
+        const auto t_select = clock_type::now();
+        given.assign(nd, {});
+        std::uint32_t model_rows = 0;
+        for (std::uint32_t k = 0; k < nd; ++k) {
+            const auto i = dec[k];
+            const auto& s = *seqs[i];
+            auto& lane = lookup_slots_[s.slot];
+            if (!lane.arms || lane.next_position != std::uint64_t{s.position} + 1U) continue;  // not current: unchanged plan
+            const std::uint32_t room = target_.capacity(s.slot) > s.position ? target_.capacity(s.slot) - s.position : 1U;
+            const std::uint32_t spare = budget - nd > lookup_rows + model_rows ? budget - nd - lookup_rows - model_rows : 0U;
+            std::uint32_t cap = std::max(1U, std::min({copy_drafts_ + 1U, remaining[i], room, spare + 1U}));
+            if (options_.align != 0U) cap = std::max(1U, std::min(cap, options_.align - s.position % options_.align));
+            if (options_.fixed_rows != 0U) cap = std::min(cap, options_.fixed_rows);
+            choices_[i] = lane.arms->choose(nd, s.position, cap, drafting[k], copy_drafts_);
+            if (choices_[i].arm == spec::ArmSelector::kNone) continue;  // no spare row: the controller's plan stands
+            drafting[k] = choices_[i].source == spec::Source::model && limit1[k] > 1U;
+            if (drafting[k]) ++model_rows;
+            if (choices_[i].source != spec::Source::lookup) continue;
+            const auto copy = lane.arms->copy();
+            const std::uint32_t n_copy = std::min<std::uint32_t>(static_cast<std::uint32_t>(copy.size()), cap - 1U);
+            if (n_copy == 0U) continue;
+            given[k].assign(n_copy, 1.0);
+            lookup_cap_[i] = n_copy;
+            auto& t = looked_tokens_[i];
+            t[0] = s.generated.back();
+            std::copy_n(copy.begin(), n_copy, t.begin() + 1);
+            limit1[k] = 1U;  // no DSpark draft for it
+            lookup_rows += n_copy;
+            ++nlookup;
+        }
+        if (nlookup == 0U) given.clear();
+        budget1 = budget - lookup_rows;
+        stats_.lookup_seconds += since(t_select);
     }
     std::vector<ds::Draft> drafts(nd);
     std::uint32_t ndraft = 0;
@@ -776,8 +764,8 @@ const PlannedStep& BatchSpeculator::plan(std::span<BatchSequence* const> seqs, s
             continue;
         }
         flush(slots[k]);
-        drafter_.select(slots[k]);
-        drafts[k] = drafter_.draft(seqs[dec[k]]->generated.back(), false);
+        drafter_->select(slots[k]);
+        drafts[k] = drafter_->draft(seqs[dec[k]]->generated.back(), false);
         const double ds_ = since(td);
         stats_.draft_seconds += ds_;
         if (chunks.empty() && (!calib_ || seen_draft_)) accumulate(draft_mean_, draft_n_, ds_);  // calib: not the first call
@@ -811,7 +799,7 @@ const PlannedStep& BatchSpeculator::plan(std::span<BatchSequence* const> seqs, s
             if (slots[k] < 32U) lookup_mask_ |= 1U << slots[k];
         }
     const double draft_span = since(t_round);  // the drafts and the draft round (not per-step overhead)
-    if (nd == 1U && ndraft != 0U) planned_draft_ms_ = draft_span * 1e3;
+    planned_draft_seconds_ = ndraft != 0U ? draft_span : 0.0;
     // stage 2: rows per request
     std::vector<std::uint32_t> rows(nd, 1U);
     if (ndraft + nlookup != 0U) {
@@ -888,8 +876,8 @@ std::vector<std::pair<std::uint32_t, std::uint32_t>> BatchSpeculator::finish(std
     auto& S = *slots_;
     std::vector<std::pair<std::uint32_t, std::uint32_t>> commits;
     std::uint64_t emitted = 0;
-    struct Seen { std::uint32_t owner, r0, count, accepted, kept; std::uint64_t context; };
-    std::vector<Seen> arbitrated;  // windows the arbiter decided this plan: observed once the step's wall is known
+    struct Observed { std::uint32_t slot, row, kept; spec::CohortDraftArms::Choice choice; };
+    std::vector<Observed> observed;  // windows the shared selector chose this plan: observed once the step's wall is known
     for (std::uint32_t r0 = 0; r0 < plan_.rows.size();) {
         const auto i = plan_.owner[r0];
         std::uint32_t count = 1;
@@ -915,7 +903,7 @@ std::vector<std::pair<std::uint32_t, std::uint32_t>> BatchSpeculator::finish(std
                 lookup_commit(slot, tokens[r0 + j], std::uint64_t{s.position} + 1U + j);
                 if (keeps(slot)) S.context[slot].push_back(tokens[r0 + j]);
             }
-            if (i < arbiter_used_.size() && arbiter_used_[i]) arbitrated.push_back({i, r0, count, accepted, kept, s.position});
+            if (i < choices_.size() && choices_[i].arm != spec::ArmSelector::kNone) observed.push_back({slot, r0, kept, choices_[i]});
             s.position += kept;
             emitted += kept;
             ++stats_.window_rows[count];
@@ -961,7 +949,7 @@ std::vector<std::pair<std::uint32_t, std::uint32_t>> BatchSpeculator::finish(std
                 }
             }
         } else {  // prompt rows: every one is kept
-            const bool mine = owner(slot) == options_.rank;
+            const bool mine = drafter_ != nullptr && owner(slot) == options_.rank;
             if (mine) stage(slot, r0, count);
             s.position += count;
             s.fed += count;
@@ -976,19 +964,11 @@ std::vector<std::pair<std::uint32_t, std::uint32_t>> BatchSpeculator::finish(std
     }
     const double fs = since(t0);
     const double ss = options_.step_seconds ? options_.step_seconds() : target_.last_stats().seconds;
-    for (const auto& a : arbitrated) {  // spec.arbiter.ds41: what ran, its acceptance, the pass wall without the draft
-        auto& L = lookup_slots_[seqs[a.owner]->slot];
-        if (!L.arbiter) continue;
-        strix::spec::Outcome o;
-        o.source = lookup_[a.owner] ? strix::spec::Source::lookup : drafted_[a.owner] ? strix::spec::Source::model : strix::spec::Source::serial;
-        o.bucket = std::min(L.proposal.bucket(), strix::spec::lookup_buckets - 1U);
-        o.proposed = o.source == strix::spec::Source::serial ? 0U : a.count - 1U;
-        o.accepted = o.source == strix::spec::Source::serial ? 0U : a.accepted;
-        o.rows = a.count;
-        o.verify_ms = (ss + planned_overhead_ + fs) * 1e3;
-        o.draft_ms = o.source == strix::spec::Source::model ? planned_draft_ms_ : 0.0;
-        o.context = a.context;
-        L.arbiter->observe(o, std::span<const std::uint32_t>(tokens.data() + a.r0, a.kept));
+    for (const auto& lane : observed) {  // the pass wall with the model draft it ran, and the tokens it emitted
+        auto& arms = lookup_slots_[lane.slot].arms;
+        if (!arms) continue;
+        const double draft = lane.choice.source == spec::Source::model ? planned_draft_seconds_ : 0.0;
+        arms->observe(lane.choice, tokens.subspan(lane.row, lane.kept), (ss + planned_overhead_ + fs + draft) * 1e3);
     }
     stats_.finish_seconds += fs;
     stats_.step_seconds += ss;

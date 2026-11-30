@@ -3,9 +3,11 @@
 #include "strix/deepseek41_batch_forward.hpp"
 #include "strix/deepseek41_batch_schedule.hpp"
 #include "strix/deepseek41/dspark/ds41_dspark_driver.hpp"
+#include "strix/deepseek41/dspark/ds41_dspark_files.hpp"
 #include "strix/deepseek41/dspark/hip_ds41_dspark.hpp"
 #include "strix/lookup/index.hpp"
 #include "strix/model_data/deepseek_v4_1_flash.hpp"
+#include "strix/spec/cohort_arms.hpp"
 #include "strix/spec/drafting.hpp"
 
 #include <array>
@@ -89,7 +91,11 @@ class BatchSpeculator {
 public:
     // `target` must capture the main hidden rows (BatchForwardOptions::capture_main_hidden); `drafter` gets one
     // context per slot (set_sequences(slots)).
-    BatchSpeculator(BatchForward& target, ds41::dspark::DeviceDrafter& drafter, std::uint32_t slots, BatchSpecOptions options);
+    // A null `drafter` (copy-only) is allowed with STRIX_DS41_SPEC_ARBITER=1: the shared per-request selector then
+    // chooses between a copy window and a plain row and no drafting context or staging exists.
+    BatchSpeculator(BatchForward& target, ds41::dspark::DeviceDrafter* drafter, std::uint32_t slots, BatchSpecOptions options);
+    BatchSpeculator(BatchForward& target, ds41::dspark::DeviceDrafter& drafter, std::uint32_t slots, BatchSpecOptions options)
+        : BatchSpeculator(target, &drafter, slots, std::move(options)) {}
     ~BatchSpeculator();
     BatchSpeculator(const BatchSpeculator&) = delete;
     BatchSpeculator& operator=(const BatchSpeculator&) = delete;
@@ -170,12 +176,12 @@ private:
     // the owner stages a request's kept rows; with coop_ the other rank too while in_step_ (the same rows flushed at the
     // same steps). Both ranks end in_step_ on a step's group of rows longer than one that was not a cooperative draft
     // (the same rule on the same rows), rank 1 also when it drafts the request alone, rank 0 on any draft of one rank.
-    [[nodiscard]] bool keeps(std::uint32_t slot) const noexcept { return owners_[slot] == options_.rank || in_step_[slot]; }
+    [[nodiscard]] bool keeps(std::uint32_t slot) const noexcept { return drafter_ != nullptr && (owners_[slot] == options_.rank || in_step_[slot]); }
     // world 2: one draft on both ranks, each scanning half the head (DeviceDrafter::set_rank): the same tokens
     ds41::dspark::Draft coop_draft(std::uint32_t slot, std::uint32_t token);
 
     BatchForward& target_;
-    ds41::dspark::DeviceDrafter& drafter_;
+    ds41::dspark::DeviceDrafter* drafter_;
     BatchSpecOptions options_;
     ds41::dspark::BatchWindowController controller_;
     std::unique_ptr<Slots> slots_;
@@ -282,25 +288,23 @@ private:
         std::array<std::array<double, max_copy_drafts>, lookup_buckets> eligible{}, accepted{};
         std::array<double, lookup_buckets> evidence{};
         Moments dspark;  // the request's DSpark windows
-        // STRIX_DS41_SPEC_ARBITER=1, one decoding request: the shared source arbiter (src/spec/drafting.cpp) over a copy
-        // cursor proposer prices lookup against the request's measured DSpark rate instead of the per-depth rate above
-        std::unique_ptr<strix::spec::ContextProposer> proposer;
-        std::unique_ptr<strix::spec::Arbiter> arbiter;
-        strix::spec::Proposal proposal;  // this plan's proposal (token storage reused)
+        // STRIX_DS41_SPEC_ARBITER=1: the request's shared selector (strix/spec/selector/cohort_arms.hpp) owns its copy
+        // proposer and chooses per plan between its model block, its copy window and a plain row (the arrays above
+        // and the index are then unused)
+        std::unique_ptr<strix::spec::CohortDraftArms> arms;
     };
     bool lookup_on_ = false;
     double lookup_margin_ = 1.0;
-    std::uint32_t lookup_capacity_ = static_cast<std::uint32_t>(strix::model_data::deepseek_v4_1_flash::drafter::lookup_tokens);
+    std::uint32_t lookup_capacity_ = ds41::dspark::lookup_capacity;
     std::vector<LookupSlot> lookup_slots_;
     std::vector<bool> lookup_;  // per owner (index into seqs): its window came from prompt lookup
     std::vector<std::uint32_t> lookup_cap_;  // per owner: the drafts of its lookup window (executed as chosen)
     std::uint32_t lookup_mask_ = 0, lookup_mask_follow_ = 0;  // see lookup_window_slots()
     std::uint32_t copy_drafts_ = ds41::dspark::block_size;  // lookup drafts per window (STRIX_DS41_COPY_ROWS - 1)
-    bool arbiter_on_ = false;                               // STRIX_DS41_SPEC_ARBITER
-    // per owner: the arbiter's decision this plan (arbiter_used_: decided by the arbiter; observed in finish())
-    std::vector<bool> arbiter_used_;
-    std::vector<strix::spec::Decision> arbiter_decision_;
-    double planned_draft_ms_ = 0.0;  // a lone decoding request's draft wall this plan (ms)
+    bool arbiter_on_ = false;                               // STRIX_DS41_SPEC_ARBITER: the shared per-request selector
+    // per owner: the selector's choice this plan (arm kNone: not selected; observed in finish())
+    std::vector<strix::spec::CohortDraftArms::Choice> choices_;
+    double planned_draft_seconds_ = 0.0;  // the model drafts' wall this plan (s)
     std::vector<std::array<std::uint32_t, max_copy_drafts + 1U>> looked_tokens_;  // per owner: a lookup window's row tokens
     // STRIX_DS41_LOOKUP_LOG=1 (diagnostic, rank 0): per decoding request and step, the lookup candidate, its predicted
     // rate against the alternative and what ran (stderr "dspark lookup:" lines), for calibration and agreement studies

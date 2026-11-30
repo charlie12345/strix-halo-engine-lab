@@ -3249,6 +3249,8 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                                         iv.block_size = sv.block_size;
                                         sv.compact = true;
                                     }
+                                    static const bool tensor_index = strix::env_flag_default_off("STRIX_DS41_HIP_INDEX_BF16");
+                                    iv.tensor_scores = tensor_index && m.fast_attn_at(layer) && !r.candidate_user;
                                     attn::hip::enqueue_index_scores(iv, ls);
                                     attn::hip::enqueue_select(sv, ls);
                                 }

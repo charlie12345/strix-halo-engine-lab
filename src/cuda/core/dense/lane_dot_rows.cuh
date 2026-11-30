@@ -1,6 +1,8 @@
 #pragma once
 
 #include "../ptx.cuh"
+#include "../common.cuh"
+#include "strix/weight/formats/scalar_float.hpp"
 
 #include <cuda_fp16.h>
 #include <cstddef>
@@ -55,7 +57,7 @@ struct Shape {
     static_assert(N >= 32 && (N & (N - 1)) == 0, "tile values: a power of two >= 32 (reduce-scatter)");
 };
 
-template <class WT, int TM, int TN, int WM, int WN, int STAGES, class Epilogue, class Job>
+template <class WT, int TM, int TN, int WM, int WN, int STAGES, class Epilogue, class Job, bool Pdl>
 __global__ void __launch_bounds__(WM * WN * 32) lane_dot_kernel(const Launch<Job> L) {
     using S = Shape<WT, TM, TN, WM, WN, STAGES>;
     constexpr int BM = S::BM, BN = S::BN, NT = S::threads, N = S::N;
@@ -70,6 +72,16 @@ __global__ void __launch_bounds__(WM * WN * 32) lane_dot_kernel(const Launch<Job
     const std::uint32_t width = job.width, count = job.count, rows = L.rows;
     const std::uint32_t x_stride = job.x_stride ? job.x_stride : width;
     const WT* wbase = static_cast<const WT*>(job.weight);
+    // Weight storage is immutable for the complete chain. The token rows
+    // and destination belong to the preceding decode and following inject.
+    if constexpr (Pdl) {
+        const unsigned o = o0 + threadIdx.x / 2U;
+        if (o < count && threadIdx.x < 2U * BM)
+            ::strix::cuda_core::prefetch_l2(wbase + std::size_t{o} * width + (threadIdx.x % 2U) * (128U / sizeof(WT)));
+        ::strix::cuda_core::pdl_wait();
+        ::strix::cuda_core::pdl_trigger();
+    }
+
 
     const auto load = [&](int stage, std::uint32_t k0) {
         constexpr int WCH = lane_dot_stage * sizeof(WT) / 16;  // 16-byte chunks per weight row
@@ -140,7 +152,7 @@ __global__ void __launch_bounds__(WM * WN * 32) lane_dot_kernel(const Launch<Job
 }  // namespace
 
 // Tile shapes: TM outputs x TN rows per warp, WM x WN warps per block, 3 stages.
-template <class WT, class Epilogue, class Job>
+template <class WT, class Epilogue, bool Pdl = false, class Job>
 cudaError_t launch_lane_dot(const Job* jobs, std::uint32_t job_count, std::uint32_t rows, cudaStream_t stream) {
     constexpr int TM = 8, TN = 16, WM = 4, WN = 2, STAGES = 3;
     using S = Shape<WT, TM, TN, WM, WN, STAGES>;
@@ -154,7 +166,7 @@ cudaError_t launch_lane_dot(const Job* jobs, std::uint32_t job_count, std::uint3
     if (tiles > 65535U) return cudaErrorInvalidConfiguration;
     args.job_count = job_count;
     args.rows = rows;
-    auto* kernel = &lane_dot_kernel<WT, TM, TN, WM, WN, STAGES, Epilogue, Job>;
+    auto* kernel = &lane_dot_kernel<WT, TM, TN, WM, WN, STAGES, Epilogue, Job, Pdl>;
     static bool configured = false;  // first launch after binding the device
     if (!configured) {
         const auto status = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(S::smem));
@@ -162,7 +174,52 @@ cudaError_t launch_lane_dot(const Job* jobs, std::uint32_t job_count, std::uint3
         configured = true;
     }
     const dim3 grid((rows + S::BN - 1U) / S::BN, tiles);
-    kernel<<<grid, S::threads, S::smem, stream>>>(args);
+    if constexpr (Pdl) return ::strix::cuda_core::launch_pdl_smem(kernel, grid, S::threads, S::smem, stream, args);
+    else {
+        kernel<<<grid, S::threads, S::smem, stream>>>(args);
+        return cudaGetLastError();
+    }
+}
+
+// FAST tensor form for a single F16-weight matrix. Both operands narrow
+// to BF16, then one tiled GEMM writes the original FP32 result layout.
+template <class Job>
+__global__ __launch_bounds__(128) void lane_dot_bf16_tensor(Job job, unsigned rows) {
+    const unsigned lane = threadIdx.x % 32U, g = lane / 4U, t = lane % 4U;
+    const unsigned row = blockIdx.x * 16U + g, out = blockIdx.y * 32U + threadIdx.x / 32U * 8U;
+    const unsigned stride = job.x_stride ? job.x_stride : job.width;
+    const auto* w = static_cast<const std::uint16_t*>(job.weight);
+    const auto pair = [](float lo, float hi) {
+        return std::uint32_t{::strix::weight::scalar_float::bf16_encode(lo)} |
+               (std::uint32_t{::strix::weight::scalar_float::bf16_encode(hi)} << 16U);
+    };
+    const auto x = [&](unsigned r, unsigned k) {
+        if (r >= rows) return std::uint32_t{0};
+        const float* src = job.x + std::size_t{r} * stride + k;
+        return pair(src[0], src[1]);
+    };
+    const auto y = [&](unsigned k) {
+        if (out + g >= job.count) return std::uint32_t{0};
+        const auto* src = w + std::size_t{out + g} * job.width + k;
+        return pair(wvalue(src[0]), wvalue(src[1]));
+    };
+    float value[4] = {};
+    for (unsigned k = 2U * t; k < job.width; k += 16U)
+        ::strix::cuda::core::ptx::mma_bf16(value, x(row, k), x(row + 8U, k), x(row, k + 8U), x(row + 8U, k + 8U),
+                                          y(k), y(k + 8U));
+    const unsigned out_stride = job.out_stride ? job.out_stride : job.count;
+#pragma unroll
+    for (unsigned i = 0; i < 4U; ++i) {
+        const unsigned r = row + (i / 2U) * 8U, o = out + 2U * t + i % 2U;
+        if (r < rows && o < job.count) job.out[std::size_t{r} * out_stride + o] = value[i];
+    }
+}
+template <class Job>
+cudaError_t launch_lane_dot_bf16_tensor(const Job& job, unsigned rows, cudaStream_t stream) {
+    if (!rows || !job.count || !job.width || job.width % 16U != 0U || !job.weight || !job.x || !job.out)
+        return cudaErrorInvalidValue;
+    const dim3 grid(1U + (rows - 1U) / 16U, 1U + (job.count - 1U) / 32U);
+    lane_dot_bf16_tensor<<<grid, 128, 0, stream>>>(job, rows);
     return cudaGetLastError();
 }
 

@@ -238,6 +238,8 @@ struct EngramView {
     float* stream = nullptr;                  // [row][4][hidden], in place
     float* kv_out = nullptr;                  // optional [row][5 * hidden] (else in the workspace)
     void* workspace = nullptr;                // engram_workspace_bytes(rows, cols, hidden)
+    bool fast_tensor_projection = false;  // FAST prefill only
+
 };
 [[nodiscard]] std::size_t engram_workspace_bytes(std::uint32_t rows, std::uint32_t cols, std::uint32_t hidden);
 void enqueue_engram(const EngramView& view, cudaStream_t stream);

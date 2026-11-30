@@ -10,6 +10,8 @@
 #include "strix/hip_ds41_attention.hpp"
 #include "hip_ds41_attention_qk.inc"
 #include "attn_core/banded_flash_prefill.hpp"
+#include "attn_core/index_score_wmma.hpp"
+#include "strix/attn/index_fp4_operands.hpp"
 #include "attn_core/select_threshold.hpp"
 #include "attn_core/sparse_flash_wmma.hpp"
 
@@ -392,6 +394,67 @@ __device__ __forceinline__ std::uint32_t e2m1x4_to_i8(std::uint32_t x) {
 // (threads tid, tid^1) as packed int8 (2 x value), the block scale 2^e as float, and the head weight / 64.
 struct QPrep { int qv[kIdxHeads][32]; float qs[kIdxHeads][4]; float w[kIdxHeads]; };
 static_assert(sizeof(QPrep) == kIdxPrepBytes);
+
+namespace idx = ::strix::attn_core::idx;
+struct Bf16Index {
+    using Args = IndexView;
+    static constexpr auto kOp = idx::Operand::bf16;
+    struct Ctx { unsigned row, rows, keys; };
+    struct State {};
+    static_assert(kIdxHeads == idx::kFrags * 16U && kIdxDim == idx::kDim);
+
+    __device__ static unsigned keys(const Args& v, unsigned row) {
+        const auto n = (v.pos[row] + 1U) / v.ratio;
+        return n < v.max_count ? static_cast<unsigned>(n) : v.max_count;
+    }
+    __device__ static bool begin(const Args& v, Ctx& c) {
+        c.row = blockIdx.y * idx::kWaves;
+        c.rows = min(idx::kWaves, v.rows - c.row);
+        c.keys = 0;
+        for (unsigned r = 0; r < c.rows; ++r) c.keys = max(c.keys, keys(v, c.row + r));
+        return c.keys != 0U;
+    }
+    __device__ static void stage_queries(const Args& v, const Ctx& c, std::uint16_t* tile) {
+        for (unsigned i = threadIdx.x; i < idx::kQueries * kIdxDim; i += idx::kThreads) {
+            const unsigned q = i / kIdxDim, h = q % kIdxHeads, d = i % kIdxDim, r = q / kIdxHeads;
+            std::uint16_t x = 0;
+            if (r < c.rows) {
+                const QPrep& p = static_cast<const QPrep*>(v.qprep)[c.row + r];
+                x = ::strix::attn::index_query_bf16(p.qv[h][d / 4U], p.qs[h][d / 32U], d);
+            }
+            tile[idx::slot(q, d)] = x;
+        }
+    }
+    __device__ static void init(const Args&, const Ctx&, State&) {}
+    __device__ static unsigned tiles(const Args&, const Ctx& c) { return 1U + (c.keys - 1U) / idx::kKeys; }
+    __device__ static bool live(const Args&, const Ctx&, unsigned) { return true; }
+    __device__ static uint4 key_piece(const Args& v, const Ctx& c, unsigned kt, unsigned k, unsigned piece) {
+        const unsigned key = kt * idx::kKeys + k;
+        if (key >= c.keys) return make_uint4(0, 0, 0, 0);
+        const auto* src = v.idx_cache + std::size_t{key} * kIdxEntryBytes;
+        std::uint16_t b[8];
+#pragma unroll
+        for (unsigned i = 0; i < 8U; ++i) b[i] = ::strix::attn::index_key_bf16(src, piece * 8U + i);
+        return __builtin_bit_cast(uint4, b);
+    }
+    __device__ static void tile_begin(const Args&, const Ctx&, State&, unsigned) {}
+    __device__ static void fragment(const Args& v, const Ctx& c, State&, unsigned kt, unsigned kf, const idx::Acc (&dots)[2]) {
+        const unsigned lane = threadIdx.x % 32U, wave = threadIdx.x / 32U;
+        if (wave >= c.rows) return;
+        const unsigned r = c.row + wave, t = kt * idx::kKeys + kf * 16U + (lane % 16U);
+        const QPrep& q = static_cast<const QPrep*>(v.qprep)[r];
+        float score = 0.0F;
+#pragma unroll
+        for (unsigned f = 0; f < 2U; ++f)
+#pragma unroll
+            for (unsigned h = 0; h < 8U; ++h)
+                score = fmaf(fmaxf(dots[f][h], 0.0F), q.w[f * 16U + 2U * h + lane / 16U], score);
+        score += __shfl_xor(score, 16, 32);
+        if (lane < 16U && t < keys(v, r)) v.scores[std::size_t{r} * v.max_count + t] = score;
+    }
+    __device__ static void tile_end(const Args&, const Ctx&, State&, unsigned) {}
+};
+
 __device__ __forceinline__ void index_qprep_body(const IndexView& v, const uint3 bid) {
     DS41_TIMED(2U);
     const unsigned r = bid.x, tid = threadIdx.x, h = tid / 8U, part = tid % 8U;
@@ -1493,7 +1556,12 @@ void enqueue_index_scores(const IndexView& v, hipStream_t stream) {
     if (v.max_count == 0U) return;
     check_index(v);
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, index_qprep_kernel, dim3(v.rows), dim3(256), 0, stream, v);
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, index_scores_kernel, dim3((v.max_count + 255U) / 256U), dim3(256), 0, stream, v);
+    if (v.tensor_scores && v.candidates == nullptr) {
+        idx::launch<Bf16Index>(v, idx::wmma_split((v.max_count + idx::kKeys - 1U) / idx::kKeys),
+                               (v.rows + idx::kWaves - 1U) / idx::kWaves, stream);
+    } else {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, index_scores_kernel, dim3((v.max_count + 255U) / 256U), dim3(256), 0, stream, v);
+    }
     hip_check(hipGetLastError(), "ds41 index scores");
 }
 // slices of the two-level selection (0: one block per row)
@@ -1675,7 +1743,12 @@ static void launch_f16wmma(const AttentionView& v, hipStream_t stream) {
     const dim3 grid((attention_chunks(v) + Cpb - 1U) / Cpb, v.heads / H, v.rows);
     // policy ds41-decoder-replay-bounded-v1 never binds this form (256 VGPR with spills): flash or exact only
     if (v.key_floor != 0U) throw std::invalid_argument("ds41 f16wmma prefill attention: no window key floor form");
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_f16wmma_kernel<Cpb, H>), grid, dim3(256), 0, stream, v);
+    static const bool query_two = strix::env_flag_default_off("STRIX_DS41_HIP_ATTN_FP16_RESIDUAL");
+    if (query_two) {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_f16wmma_kernel<Cpb, H, true>), grid, dim3(256), 0, stream, v);
+    } else {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_f16wmma_kernel<Cpb, H, false>), grid, dim3(256), 0, stream, v);
+    }
     if (v.tickets == nullptr) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_f16wmma_combine_kernel<Cpb>), dim3(v.heads, v.rows), dim3(32), 0, stream, v);
 }
 template <unsigned H>

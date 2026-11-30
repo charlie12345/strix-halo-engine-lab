@@ -186,6 +186,12 @@ if(MSVC)
 endif()
 
 # Long-context prefill attention bench + pipe identity check (scripts: --check-only is the ctest form).
+add_executable(strix-cuda-f16-residual-decode-tests ${_cc_root}/tests/cuda_core/f16_residual_decode_tests.cu)
+target_link_libraries(strix-cuda-f16-residual-decode-tests PRIVATE strix_cuda_core_kernels)
+if(MSVC)
+    target_compile_options(strix-cuda-f16-residual-decode-tests PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/EHsc,/Zc:preprocessor,/utf-8>)
+endif()
+
 add_executable(cuda_core_flash_bench ${_cc_root}/tests/cuda_core/flash_bench.cu)
 target_link_libraries(cuda_core_flash_bench PRIVATE strix_cuda_core_kernels)
 if(MSVC)

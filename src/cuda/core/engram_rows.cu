@@ -1,4 +1,5 @@
 #include "engram_rows.cuh"
+#include "common.cuh"
 #include "dense/lane_dot.cuh"
 
 #include "strix/engram/spec.hpp"
@@ -25,8 +26,13 @@ __global__ void engram_gather_kernel(const std::uint8_t* __restrict__ table, con
 }
 
 // emb[r][k * 256 + j] = round_to_bf16(e4m3(code j) * e8m0(scale j / 32)) of row (r, k).
+template <bool Pdl>
 __global__ void engram_decode_kernel(const std::uint8_t* __restrict__ rows, std::uint32_t n_rows, float* __restrict__ emb) {
     const std::size_t idx = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
+    if constexpr (Pdl) {
+        ::strix::cuda_core::pdl_wait();
+        ::strix::cuda_core::pdl_trigger();
+    }
     if (idx >= std::size_t{n_rows} * kPackedElements) return;
     const std::size_t row = idx / kPackedElements, j = idx % kPackedElements;
     const std::uint8_t* p = rows + row * kPackedBytes;
@@ -37,6 +43,7 @@ constexpr std::uint32_t kInjectThreads = 256;
 
 // grid (rows, 4 copies): the three chunked dots of engram_gates for copy c (h.h, key.key, (h * (q * k)).key), the
 // gate, then h = h + gate * value in place.
+template <bool Pdl>
 __global__ void __launch_bounds__(kInjectThreads)
 engram_inject_kernel(float* stream, const float* __restrict__ kv, const float* __restrict__ qn, const float* __restrict__ kn,
                      std::uint32_t hidden, float eps, float inv_sqrt_hidden) {
@@ -48,6 +55,15 @@ engram_inject_kernel(float* stream, const float* __restrict__ kv, const float* _
     const float* value = kv + std::size_t{r} * 5U * hidden + 4U * std::size_t{hidden};
     const float* q = qn + std::size_t{c} * hidden;
     const float* k = kn + std::size_t{c} * hidden;
+    if constexpr (Pdl) {
+        // Only the immutable norm vectors may be loaded before projection
+        // completion. Residual and projected key/value are accessed below.
+        if (threadIdx.x * 32U < hidden) {
+            ::strix::cuda_core::prefetch_l2(q + threadIdx.x * 32U);
+            ::strix::cuda_core::prefetch_l2(k + threadIdx.x * 32U);
+        }
+        ::strix::cuda_core::pdl_wait();
+    }
     const std::uint32_t chunks = (hidden + inject_chunk - 1U) / inject_chunk;
     for (std::uint32_t ch = warp; ch < chunks; ch += warps) {
         const std::uint32_t c0 = ch * inject_chunk, len = hidden - c0 < inject_chunk ? hidden - c0 : inject_chunk;
@@ -78,6 +94,14 @@ engram_inject_kernel(float* stream, const float* __restrict__ kv, const float* _
 
 }  // namespace
 
+bool folded_pdl_supported() {
+    int device = 0, major = 0;
+    cudaFuncAttributes image{};
+    return ::strix::cuda_core::pdl_enabled() && cudaGetDevice(&device) == cudaSuccess &&
+           cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess &&
+           major >= 9 && cudaFuncGetAttributes(&image, engram_inject_kernel<true>) == cudaSuccess && image.ptxVersion >= 90;
+}
+
 cudaError_t gather_e4m3_e8m0_256(const std::uint8_t* table, const std::uint64_t* ids, std::uint32_t count,
                                 std::uint8_t* out, cudaStream_t stream) {
     engram_gather_kernel<<<(count + 7U) / 8U, 256, 0, stream>>>(table, ids, count, out);
@@ -85,16 +109,20 @@ cudaError_t gather_e4m3_e8m0_256(const std::uint8_t* table, const std::uint64_t*
 }
 
 cudaError_t decode_e4m3_e8m0_256_bf16(const std::uint8_t* rows, std::uint32_t count, std::size_t values, float* out,
-                                     cudaStream_t stream) {
-    engram_decode_kernel<<<static_cast<unsigned>((values + 255U) / 256U), 256, 0, stream>>>(rows, count, out);
+                                     cudaStream_t stream, bool pdl) {
+    const unsigned blocks = static_cast<unsigned>((values + 255U) / 256U);
+    if (pdl) return ::strix::cuda_core::launch_pdl(engram_decode_kernel<true>, blocks, 256, stream, rows, count, out);
+    engram_decode_kernel<false><<<blocks, 256, 0, stream>>>(rows, count, out);
     return cudaGetLastError();
 }
 
-cudaError_t inject_folded_four(const InjectView& v, cudaStream_t stream) {
+cudaError_t inject_folded_four(const InjectView& v, cudaStream_t stream, bool pdl) {
     if (v.form != InjectForm::folded || v.copies != 4U || v.gate_off != nullptr ||
         v.rows == 0U || v.hidden == 0U || (v.hidden + inject_chunk - 1U) / inject_chunk > folded_max_chunks)
         return cudaErrorInvalidValue;
-    engram_inject_kernel<<<dim3(v.rows, 4), kInjectThreads, 0, stream>>>(
+    if (pdl) return ::strix::cuda_core::launch_pdl(engram_inject_kernel<true>, dim3(v.rows, 4), kInjectThreads, stream,
+        v.stream, v.kv, v.w0, v.w1, v.hidden, v.eps, inv_sqrt_hidden_of(v.hidden));
+    engram_inject_kernel<false><<<dim3(v.rows, 4), kInjectThreads, 0, stream>>>(
         v.stream, v.kv, v.w0, v.w1, v.hidden, v.eps, inv_sqrt_hidden_of(v.hidden));
     return cudaGetLastError();
 }

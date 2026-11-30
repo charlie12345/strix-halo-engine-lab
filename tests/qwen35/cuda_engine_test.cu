@@ -3,6 +3,7 @@
 //  2. CUDA graph on == graph off
 //  3. MTP: rows in one call == rows one at a time
 //  --kv8fed: decode_attn8 verify fed (forward_rows_fed) == unfed (forward_rows) after a big prefill (bounded ticket)
+//  --kv8tree: tree / serial bitwise logits and hidden over one e4m3 KV reader (bounded ticket)
 // Home: specific (qwen35 engine test).
 #include <algorithm>
 #include <cmath>
@@ -128,7 +129,7 @@ static void run_tree(q::CudaEngine& E, const std::vector<std::uint32_t>& tok, co
             if (r > 0) on[r] = on[static_cast<std::size_t>(t.parent[r])] && t.tokens[r] == tok[pos + w.pos[r]];
             if (!on[r]) continue;
             const std::size_t p = pos + w.pos[r];
-            greedy[r] = tok[p + 1];
+            greedy[r] = p + 1 < tok.size() ? tok[p + 1] : sp::kNoToken;
             E.read_logits(o, r, lg.data());
             const bool ok = std::memcmp(lg.data(), &ser.logits[p * c.vocab], c.vocab * 4) == 0 &&
                             std::memcmp(&hd[static_cast<std::size_t>(r) * c.hidden], &ser.hidden[p * c.hidden], c.hidden * 4) == 0;
@@ -245,7 +246,29 @@ static int kv8fed() {
     return g_fail ? 1 : 0;
 }
 
+static int kv8tree() {
+    const auto cfg = small_cfg();
+    q::EngineOptions opt;
+    opt.max_positions = 1024;
+    opt.quiet = true;
+    opt.decode_attn8 = true;
+    auto engine = q::CudaEngine::synthetic(cfg, q::PackFormat::bf16, opt, 7);
+    CHECK(engine->supports_tree_kv(), "FP8 reader lacks indexed tree KV");
+    std::mt19937 rng(99);
+    std::vector<std::uint32_t> tokens(600);
+    for (auto& token : tokens) token = static_cast<std::uint32_t>(rng() % cfg.vocab);
+    Rec serial;
+    run_serial(*engine, tokens, serial);
+    for (const bool graphs : {false, true}) {
+        engine->set_graphs(graphs);
+        run_tree(*engine, tokens, serial, rng, true);
+    }
+    std::printf(g_fail ? "kv8tree: FAILED (%d)\n" : "kv8tree: PASS\n", g_fail);
+    return g_fail ? 1 : 0;
+}
+
 int main(int argc, char** argv) {
+    if (argc > 1 && std::strcmp(argv[1], "--kv8tree") == 0) return kv8tree();
     if (argc > 1 && std::strcmp(argv[1], "--kv8fed") == 0) return kv8fed();
     // variants: 0 bf16, 1 q8_0, 2 nvfp4 onfly (all 2-D incl. lm_head, ssm beta/alpha, multi launches), 3 nvfp4 onfly lm_head bf16
     for (int var = 0; var < 4; ++var) {

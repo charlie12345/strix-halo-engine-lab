@@ -64,6 +64,13 @@ __device__ __forceinline__ std::uint32_t v_read(std::uint32_t dim, int kk, int q
     return K_TILE + dim * 64 + ((kk ^ ((dim >> 1) & 1)) << 5) + 8 * q4;
 }
 
+// V is stored in MMA key order within each 32-key group.
+__device__ __forceinline__ std::uint32_t value_col(std::uint32_t pos) {
+    const std::uint32_t j = pos & 31u, w = j >> 4, jj = j & 15u;
+    const std::uint32_t q = (jj & 7u) >> 1, i = ((jj >> 3) << 1) | (jj & 1u);
+    return (pos & ~31u) + 8 * q + 4 * w + i;
+}
+
 struct Shadow {
     const std::uint8_t* k8;
     const float* ks;
@@ -351,8 +358,7 @@ __device__ __forceinline__ void shadow_one(const AttentionDims& d, const __nv_bf
     const std::uint32_t lo = pack4_e4m3(kv[0] * ik, kv[1] * ik, kv[2] * ik, kv[3] * ik), hi = pack4_e4m3(kv[4] * ik, kv[5] * ik, kv[6] * ik, kv[7] * ik);
     *reinterpret_cast<uint2*>(k8 + (static_cast<std::size_t>(kvh) * p8 + pos) * D + 8 * lane) = make_uint2(lo, hi);
     // V8T byte position of this key inside its 32-key group: j = pos & 31, w = j >> 4, jj = j & 15, b = 8 q + 4 w + i
-    const std::uint32_t j = pos & 31u, w = j >> 4, jj = j & 15u, qq = (jj & 7u) >> 1, ii = ((jj >> 3) << 1) | (jj & 1u);
-    const std::uint32_t col = (pos & ~31u) + 8 * qq + 4 * w + ii;
+    const std::uint32_t col = value_col(pos);
     const std::uint32_t vp[2] = {pack4_e4m3(vv[0] * iv, vv[1] * iv, vv[2] * iv, vv[3] * iv), pack4_e4m3(vv[4] * iv, vv[5] * iv, vv[6] * iv, vv[7] * iv)};
 #pragma unroll
     for (int i = 0; i < 8; ++i)
@@ -379,10 +385,11 @@ struct DecodeRows {
 __device__ __forceinline__ std::uint32_t row_pos(const DecodeRows& rp, std::uint32_t r) { return rp.pos != nullptr ? rp.pos[r] : *rp.pos0 + r; }
 
 __global__ void shadow_rows_kernel(AttentionDims d, const __nv_bfloat16* kc, const __nv_bfloat16* vc, std::uint8_t* k8, float* ks, std::uint8_t* v8t,
-                                   float* vs, std::uint32_t p8, DecodeRows rp, std::uint32_t rows) {
+                                   float* vs, std::uint32_t p8, DecodeRows rp, std::uint32_t rows, const std::uint32_t* self) {
     const std::uint32_t wid = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
     if (wid >= rows * d.kv_heads) return;
-    shadow_one(d, kc, vc, k8, ks, v8t, vs, p8, wid % d.kv_heads, row_pos(rp, wid / d.kv_heads), lane);
+    const auto row = wid / d.kv_heads;
+    shadow_one(d, kc, vc, k8, ks, v8t, vs, p8, wid % d.kv_heads, self ? self[row] : row_pos(rp, row), lane);
 }
 
 constexpr std::uint32_t MB = 128;           // (row, q head) pairs per M-block = 8 warps x 16 mma rows
@@ -395,11 +402,47 @@ static_assert(CH8 % KT == 0, "a chunk is whole key tiles");
 // that row (no rescale, mu kept), the P'' scale c_t is the max vs over the row's own unmasked keys, chunk boundaries are
 // absolute. So R verify rows give the same bits per row as R separate one-row calls (drafted == serial inside the class).
 // Writes per (chunk, kv head, pair): o = mu * O_acc [256] and (m, l) (log2 domain), only for pairs whose row reaches the chunk.
+// Replace the leaf's terminal logical key after its tile arrives. K/V
+// scales and transposed V bytes follow the same physical index as K.
+__device__ __forceinline__ void patch_leaf_key(unsigned char* tile, const Shadow& sh, std::uint32_t kvh,
+                                               std::uint32_t key0, std::uint32_t position, std::uint32_t self) {
+    const auto key = attn_core::mask::tree_key_index(position, position, self);
+    const auto local = position - key0;
+    const auto scale_base = static_cast<std::size_t>(kvh) * sh.p8;
+    const auto dim = threadIdx.x;
+    if (dim < 16) {
+        const auto* src = sh.k8 + (scale_base + key) * D + dim * 16;
+        *reinterpret_cast<uint4*>(tile + k_chunk(local, dim)) = *reinterpret_cast<const uint4*>(src);
+    }
+    const auto col = value_col(local);
+    tile[v_chunk(dim, col / 16) + col % 16] = sh.v8t[(static_cast<std::size_t>(kvh) * D + dim) * sh.p8 + value_col(key)];
+    if (dim == 0) {
+        auto* scales = reinterpret_cast<float*>(tile + K_TILE + V_TILE);
+        scales[local] = sh.ks[scale_base + key];
+        scales[KT + local] = sh.vs[scale_base + key];
+    }
+}
+
+// Chain rows share tiles up to the next leaf or M-block limit. A leaf
+// walks alone because its terminal key differs from the chain's.
+__device__ __forceinline__ std::uint32_t tree_row_end(const DecodeRows& rp, const std::uint32_t* self, std::uint32_t first, std::uint32_t rows,
+                                                      std::uint32_t limit) {
+    const auto leaf = [&](std::uint32_t r) { return self[r] != row_pos(rp, r); };
+    if (leaf(first)) return first + 1;
+    auto start = first;
+    while (start > 0 && !leaf(start - 1)) --start;
+    if ((first - start) % limit != 0) return first;
+    auto end = first + 1;
+    while (end < rows && end - first < limit && !leaf(end)) ++end;
+    return end;
+}
+
+template<bool TREE>
 __global__ void __launch_bounds__(256, 1)
     flash8_decode_kernel(AttentionDims d, const float* q, GroupedView qv, Shadow sh, DecodeRows rp, std::uint32_t rows, float* part_o,
-                         float2* part_ml, bool neutral_tail) {
+                         float2* part_ml, bool neutral_tail, const std::uint32_t* self) {
     extern __shared__ __align__(16) unsigned char smem[];
-    const std::uint32_t G = d.heads / d.kv_heads, pairs = rows * G, mblocks = (pairs + MB - 1) / MB;
+    const std::uint32_t G = d.heads / d.kv_heads, pairs = rows * G, mblocks = TREE ? rows : (pairs + MB - 1) / MB;
     const std::uint32_t nch = (row_pos(rp, rows - 1) + CH8) / CH8;  // chunks reached by the last (longest) row
     const std::uint32_t items = nch * d.kv_heads * mblocks;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, q4 = lane & 3;
@@ -408,7 +451,20 @@ __global__ void __launch_bounds__(256, 1)
 
     for (std::uint32_t item = blockIdx.x; item < items; item += gridDim.x) {
         const std::uint32_t mb = item % mblocks, kvh = (item / mblocks) % d.kv_heads, c = item / (mblocks * d.kv_heads);
-        const std::uint32_t pb = mb * MB, pe = min(pairs, pb + MB), k0 = c * CH8;
+        std::uint32_t pb = mb * MB, pe = min(pairs, pb + MB);
+        std::uint32_t leaf_pos = UINT32_MAX, leaf_self = UINT32_MAX;
+        if constexpr (TREE) {
+            const auto end = tree_row_end(rp, self, mb, rows, MB / G);
+            if (end == mb) continue;
+            pb = mb * G;
+            pe = end * G;
+            const auto pos = row_pos(rp, mb);
+            if (self[mb] != pos) {
+                leaf_pos = pos;
+                leaf_self = self[mb];
+            }
+        }
+        const std::uint32_t k0 = c * CH8;
         const std::uint32_t kend = min(k0 + CH8, row_pos(rp, (pe - 1) / G) + 1);  // longest row of the block
         if (kend <= k0) continue;                                                // CTA-uniform
         const std::uint32_t ntiles = (kend - k0 + KT - 1) / KT;
@@ -452,8 +508,14 @@ __global__ void __launch_bounds__(256, 1)
             }
             const std::uint32_t stage = stage_idx * STAGE;
             stage_idx = stage_idx + 1 == STAGES ? 0 : stage_idx + 1;
-            if (!act) continue;
             const std::uint32_t key0 = k0 + t * KT;
+            if constexpr (TREE) {
+                if (leaf_pos >= key0 && leaf_pos - key0 < KT) {
+                    patch_leaf_key(smem + stage, sh, kvh, key0, leaf_pos, leaf_self);
+                    __syncthreads();
+                }
+            }
+            if (!act) continue;
             const bool skip0 = key0 > kl0, skip1 = key0 > kl1;
             if (__all_sync(0xffffffffu, skip0 && skip1)) continue;  // warp-uniform: no row of the warp reaches this tile
             const unsigned char* sb = smem + stage;
@@ -636,11 +698,11 @@ cudaError_t kv_shadow_e4m3_rows(const AttentionDims& d, const __nv_bfloat16* k_c
                                 const std::uint32_t* pos0_dev, std::uint32_t rows, cudaStream_t stream, const RowMap& rm) {
     const auto plan = plan_for(d);
     if (!plan || rows > kMaxRows) return cudaErrorInvalidValue;
-    if (rm.slot || rm.self) return cudaErrorNotSupported;
+    if (rm.slot) return cudaErrorNotSupported;
     if (rows == 0) return cudaSuccess;
     const std::uint32_t warps = rows * d.kv_heads;
     shadow_rows_kernel<<<(warps + 7) / 8, 256, 0, stream>>>(d, k_cache, v_cache, sh.k8, sh.ks, sh.v8t, sh.vs, plan->padded_capacity,
-                                                             DecodeRows{pos0_dev, rm.pos}, rows);
+                                                             DecodeRows{pos0_dev, rm.pos}, rows, rm.self);
     return cudaGetLastError();
 }
 
@@ -649,12 +711,13 @@ cudaError_t attention_decode8(const AttentionDims& d, const float* q, const Grou
                               cudaStream_t stream, const RowMap& rm) {
     const auto plan = plan_for(d);
     if (!plan || rows == 0 || rows > kMaxRows || plan->scratch_floats(rows) == 0) return cudaErrorInvalidValue;
-    if (rm.slot || rm.self) return cudaErrorNotSupported;  // the shadow has no slot dimension (attention.hpp KvShadowE4m3)
-    if (auto e = cudaFuncSetAttribute(flash8_decode_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM); e != cudaSuccess) return e;
+    if (rm.slot) return cudaErrorNotSupported;  // the shadow has no slot dimension
+    const auto kernel = rm.self ? flash8_decode_kernel<true> : flash8_decode_kernel<false>;
+    if (auto e = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM); e != cudaSuccess) return e;
     int dev = 0, sms = 0;
     if (auto e = cudaGetDevice(&dev); e != cudaSuccess) return e;
     if (auto e = cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev); e != cudaSuccess) return e;
-    const std::uint32_t G = plan->group, mblocks = (rows * G + MB - 1) / MB;
+    const std::uint32_t G = plan->group, mblocks = rm.self ? rows : (rows * G + MB - 1) / MB;
     const std::size_t items_max = std::size_t{plan->splits} * d.kv_heads * mblocks;  // the grid is fixed per (capacity, rows): graph safe
     const std::uint32_t grid = static_cast<std::uint32_t>(std::min<std::size_t>(items_max, static_cast<std::size_t>(sms)));
     const std::size_t no = std::size_t{plan->splits} * d.kv_heads * static_cast<std::size_t>(rows) * G * D;
@@ -662,7 +725,7 @@ cudaError_t attention_decode8(const AttentionDims& d, const float* q, const Grou
     auto* part_ml = reinterpret_cast<float2*>(scratch + no);
     const Shadow s{sh.k8, sh.ks, sh.v8t, sh.vs, plan->padded_capacity};
     const DecodeRows rp{pos0_dev, rm.pos};
-    flash8_decode_kernel<<<grid, 256, SMEM, stream>>>(d, q, qv, s, rp, rows, part_o, part_ml, neutral_fp8_tail());
+    kernel<<<grid, 256, SMEM, stream>>>(d, q, qv, s, rp, rows, part_o, part_ml, neutral_fp8_tail(), rm.self);
     if (auto e = cudaGetLastError(); e != cudaSuccess) return e;
     flash8_combine_kernel<<<rows * d.heads, D, 0, stream>>>(d, rp, rows, part_o, part_ml, gate, gv, out);
     return cudaGetLastError();

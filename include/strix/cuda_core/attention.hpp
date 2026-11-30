@@ -465,6 +465,11 @@ cudaError_t attention_prefill_flash8(const AttentionDims& d, const float* q, con
 // rm.slot is not supported (the shadow has no slot dimension): returns cudaErrorNotSupported. Scratch: attention_decode8_scratch_floats.
 constexpr std::uint32_t kAttn8Chunk = attn::fp8::split_keys;
 [[nodiscard]] inline std::size_t attn8_max_chunks(const AttentionDims& d) { return (static_cast<std::size_t>(d.max_positions) + kAttn8Chunk - 1) / kAttn8Chunk; }
+// Capability of the selected reader for the supplied attention shape.
+[[nodiscard]] inline bool attention_decode_kv_supports_tree(const AttentionDims& d, bool e4m3, bool packed4) {
+    // The packed four-bit reader lacks an indexed-self operand.
+    return !packed4 && (!e4m3 || attn8_capacity(d) != 0);
+}
 [[nodiscard]] std::size_t attention_decode8_scratch_floats(const AttentionDims& d, std::uint32_t rows);
 // Quantises the shadow at the positions of `rows` decode rows (same bytes as kv_shadow_e4m3 for those positions); call after kv_store.
 cudaError_t kv_shadow_e4m3_rows(const AttentionDims& d, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache, const KvShadowE4m3& sh,

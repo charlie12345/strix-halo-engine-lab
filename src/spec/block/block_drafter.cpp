@@ -566,6 +566,17 @@ void BlockSpeculator::report_all_on(std::ostream& out) const {
     (void)once;
 }
 
+void BlockSpeculator::set_wide_copy(std::uint32_t rows, std::span<const std::uint32_t> prompt) {
+    if (rows == 1) throw std::invalid_argument("wide copy needs an anchor and at least one candidate");
+    wide_copy_rows_ = rows;
+    wide_copy_.reset();
+    if (rows == 0) return;
+    MtpContextDraftConfig config;
+    config.copy_edit = true;
+    wide_copy_.emplace(mtp_context_observe_config(config));
+    wide_copy_->reset(prompt);
+}
+
 StepRecord BlockSpeculator::step(std::vector<std::uint32_t>& out, const StepParams& params) {
     StepRecord r;
     if (params.remaining == 0 || params.max_rows == 0) return r;
@@ -594,7 +605,28 @@ StepRecord BlockSpeculator::step(std::vector<std::uint32_t>& out, const StepPara
         if (target_.verify_launch_fed(host_rows_, feed)) launched_rows = host_rows_.size() + feed.k;
     };
     // Pre-launch currently carries engine-owned argmax ids. Sampled verification uses the host row hook.
-    auto block = serial_sampled ? Block{} : drafter_->next(p, (prelaunch_ && !sampled && p.tree_rows == 0) ? &launch : nullptr);
+    Block block;
+    if (wide_copy_ && !sampled && p.live_lanes == 1 &&
+        wide_copy_rows_ <= std::min(p.remaining, p.max_rows)) {
+        block.drafts = wide_copy_->propose_wide(anchor_, wide_copy_rows_ - 1);
+    }
+    const bool wide = !block.drafts.empty();
+    if (wide) {
+        block.copy = wide_copy_rows_ - 1;
+        block.source = Source::lookup;
+        Proposal identity;
+        identity.match_length = wide_copy_->wide_match_length();
+        block.bucket = identity.bucket();
+        block.decision = Decision{Source::lookup, block.copy, wide_copy_rows_};
+    } else {
+        if (wide_copy_) {
+            std::vector<double> acceptance;
+            (void)wide_copy_->begin_cycle_view(anchor_, {}, 0, sampled ? 0 : MtpContextDraftConfig{}.max_rows, acceptance);
+            wide_copy_->discard_selection();
+        }
+        if (!serial_sampled)
+            block = drafter_->next(p, (prelaunch_ && !sampled && p.tree_rows == 0) ? &launch : nullptr);
+    }
     if (block.decision.rows == 0) {
         if (launched_rows != 0) throw std::logic_error("block speculator: verify pre-launched for an empty block");
         return r;
@@ -651,6 +683,7 @@ StepRecord BlockSpeculator::step(std::vector<std::uint32_t>& out, const StepPara
         drafter_->observe(block, accepted, verify_ms, emitted, params.context, acc.path);
         if (arms_) arms_->end_pass(arm, emitted, arms_->now_ms() - pass_t0, acc.path);
     }
+    if (wide_copy_) wide_copy_->finish_cycle(emitted, wide ? block.copy : 0, wide ? accepted : 0);
     r.siblings = block.siblings;
     if (sink_) {
         RoundRecord rec;

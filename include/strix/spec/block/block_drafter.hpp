@@ -54,6 +54,7 @@
 #include <utility>
 #include <vector>
 
+#include "strix/spec/lookup/mtp_context_draft.hpp"
 #include "strix/profile/all_on_engaged.hpp"
 #include "strix/spec/selector/drafting.hpp"
 #include "strix/spec/verify/row_rule.hpp"
@@ -486,6 +487,12 @@ public:
     // Verify pre-launch (see the top of this file). Bits unchanged; off by default until its timing receipt.
     void set_prelaunch(bool on) { prelaunch_ = on; }
     [[nodiscard]] bool prelaunch() const { return prelaunch_; }
+    // Opt-in greedy C1 override. A long unanimous edit-copy span uses one
+    // window and the ordinary prefix commit. The prompt excludes the pending anchor.
+    void set_wide_copy(std::uint32_t rows, std::span<const std::uint32_t> prompt);
+    [[nodiscard]] const MtpContextDraftStats* wide_copy_stats() const {
+        return wide_copy_ ? &wide_copy_->stats() : nullptr;
+    }
     [[nodiscard]] std::uint64_t prelaunched_steps() const { return prelaunched_; }
     // --all-on record (strix/profile/all_on_engaged.hpp), once per process: pre-launch was requested and no step ran it.
     void report_all_on(std::ostream& out) const;
@@ -505,6 +512,8 @@ private:
     std::vector<std::uint32_t> rows_, greedy_, host_rows_;
     bool prelaunch_ = false;
     std::uint64_t prelaunched_ = 0;
+    std::optional<MtpContextDraft> wide_copy_;
+    std::uint32_t wide_copy_rows_ = 0;
     std::uint64_t steps_ = 0, sampled_steps_ = 0, tree_steps_ = 0;  // verified blocks, and those sampled / tree (never pre-launched)
     TreeRows tree_;
 };

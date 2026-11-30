@@ -361,7 +361,6 @@ add_library(strix_core STATIC
     src/spec/mtp/mtp_draft_qualification.cpp
     src/spec/lookup/mtp_ngram_draft.cpp
     src/spec/lookup/mtp_frame_draft.cpp
-    src/spec/lookup/mtp_context_draft.cpp
     src/spec/mtp/mtp_draft_tensor_audit.cpp
     src/spec/mtp/mtp_draft_state_contract.cpp
     src/spec/mtp/mtp_draft_state_memory.cpp

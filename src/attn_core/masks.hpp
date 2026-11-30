@@ -25,6 +25,12 @@ STRIX_ATTN_MASK_HD constexpr unsigned window_count(Position p, unsigned window) 
     return visible < window ? static_cast<unsigned>(visible) : window;
 }
 STRIX_ATTN_MASK_HD inline bool causal_ok(unsigned key, unsigned pos, unsigned lo) { return key <= pos && key >= lo; }
+// A tree row sees its earlier chain ancestors in place and its own key
+// at a distinct physical index. Keep the self key at its logical position
+// in attention reductions.
+STRIX_ATTN_MASK_HD constexpr unsigned tree_key_index(unsigned key, unsigned position, unsigned self) {
+    return key == position ? self : key;
+}
 // Keys a run of consecutive query positions [first, last] can see: [begin, end) (block skip outside it).
 struct Range {
     unsigned begin, end;

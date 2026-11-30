@@ -56,7 +56,7 @@ struct MtpContextDraftStats {
     std::uint64_t extension_rows = 0;   // delivered inputs, excludes padding and serial bonus rows
     std::uint64_t accepted_rows = 0;    // delivered copy inputs accepted by the exact target
     std::uint64_t learning_rows = 0;    // primary plus pending-only shadow observations
-    // Wide copy verify (propose_wide): committed (fully accepted) wide cycles and their accepted proposal rows, and
+    // Wide copy verify (propose_wide): committed wide cycles and their accepted proposal rows, and
     // abandoned wide proposals (a row was rejected: the target restored its state and nothing was committed).
     std::uint64_t wide_cycles = 0, wide_rows_accepted = 0, wide_abandoned = 0;
     // copy/edit: proposals cut before an edited token, wide proposals refused because their span contains one.
@@ -99,6 +99,7 @@ public:
     // right, the rejected row wrong), so the acceptance cells learn the rejection; the context is unchanged (the
     // ordinary cycle that follows commits those tokens). No effect without an open wide proposal.
     void abandon_wide(std::span<const std::uint32_t> truth);
+    [[nodiscard]] std::uint32_t wide_match_length() const noexcept { return wide_ ? shadow_.suffix : 0; }
     // Observe-only use: the proposal begin_cycle just built is not delivered; its shadows still learn at
     // finish_cycle, and no delivery counters are kept for it.
     void discard_selection() noexcept { selected_rows_ = 0; }

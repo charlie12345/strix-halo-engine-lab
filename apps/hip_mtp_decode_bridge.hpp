@@ -30,7 +30,7 @@
 #include "mtp_window_memory_reservation.hpp"
 #include "strix/mtp_payload_geometry.hpp"
 #include "hip_prefix_state_cache.hpp"
-#include "hip_mtp_wide_copy.hpp"
+#include "../src/hip_mtp_wide_copy.hpp"
 #include "strix/moe_q4k_a8_runtime.hpp"
 #include "strix/dispatch_resources.hpp"
 #include "strix/hip_known_prefix_window.hpp"

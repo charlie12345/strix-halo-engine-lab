@@ -180,7 +180,7 @@ struct MtpCliOptions {
     // --mtp-copy-wide-rows N[,M] (0 = off; a descending list of distinct sizes from 32 and 16): with =copy or =wide on
     // the tiled MTP prompt, a cycle whose context span is long, unanimous and confident verifies N-1 copied tokens in
     // one N-row tiled known forward (the N-row tiled tail owner, all-rows heads) instead of the 8-row verify window,
-    // trying the largest size first (apps/hip_mtp_wide_copy.hpp). Empty = off. Absent: off on the CLI, the served
+    // trying the largest size first (src/spec/wide_copy_cycle.hpp). Empty = off. Absent: off on the CLI, the served
     // default on --http-serve (apply_mtp_copy_wide_default).
     std::vector<std::uint32_t> copy_wide_rows;
     // --mtp-copy-wide-rows auto: the sizes come from the shared wide-window rule (strix/spec/wide_window.hpp) over this
@@ -1793,7 +1793,7 @@ inline void validate_resolved_gdn_islands(const Options& options) {
 
 // Measured wide copy table of the Qwen HIP route (gfx1151, one served lone request, decode profile; same binary,
 // def / wide ABAB x 3, token ids equal in 24 of 24 run/prompt pairs): 8-row window 78.2 ms (code edit), 32-row tiled
-// owner 166.7 ms, 16-row 142 ms (one sample). The wide cycle is all-or-nothing (apps/hip_mtp_wide_copy.hpp: a rejected
+// owner 166.7 ms, 16-row 142 ms (one sample). The wide cycle is all-or-nothing (src/spec/wide_copy_cycle.hpp: a rejected
 // row discards the pass); about 9 of 15 long copy-edit proposals were accepted to the last row (0.60). With these the rule
 // admits 32 (break-even 0.53) and refuses 16 (0.91). Re-measure after a verify-owner change or a keep_stride change.
 [[nodiscard]] inline strix::spec::WideWindowTable hip_qwen_wide_copy_table() {

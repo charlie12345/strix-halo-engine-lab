@@ -108,6 +108,7 @@ int main(int argc, char** argv) {
         strix::profile::Pairs lever_cli;             // per-lever options: override the profile, recorded as explicit
         strix::session::kv_precision::Request kv_request;  // --kv native|bf16|fp8|nvfp4 (fp8 = the attn8 levers' e4m3 KV shadow, nvfp4 = the 4-bit decode shadow)
         std::uint32_t n_gen = 256, prompt_len = 64, layers_override = 0, max_pos = 0, max_block = 32;
+        std::uint32_t wide_copy_rows = 0;
         std::uint32_t chain_k = sp::BlockConfig{}.chain_max_k;
         double oracle = -1.0;
         std::uint32_t trace_n = 0, pairs = 1;
@@ -160,6 +161,7 @@ int main(int argc, char** argv) {
             else if (a == "--n-gen") n_gen = strix::core::parse_u32(next());
             else if (a == "--sources") sources = next();
             else if (a == "--max-block") max_block = strix::core::parse_u32(next());
+            else if (a == "--mtp-copy-wide-rows") wide_copy_rows = strix::core::parse_u32(next());
             else if (a == "--chain-k") lever_cli.emplace_back("drafter_window", next());
             else if (a == "--oracle") oracle = std::stod(next());
             else if (a == "--cost-table") cost_table = true;
@@ -245,7 +247,7 @@ int main(int argc, char** argv) {
         }
         if (model.empty() == synth.empty())
             throw std::runtime_error("usage: (--model F.gguf | --synthetic-full bf16|q8_0 [--layers N]) [--prompt-ids a,b | --prompt-file F | --prompt-len N] "
-                                     "[--n-gen N] [--sources copy,chain,hybrid|none] [--oracle ACC] [--cost-table] [--check 0|1] [--max-block 1..32] "
+                                     "[--n-gen N] [--sources copy,chain,hybrid|none] [--oracle ACC] [--cost-table] [--check 0|1] [--max-block 1..32] [--mtp-copy-wide-rows 0|9..32] "
                                      "[--frontier N | --arms 0,8,new,sub,new15,sub15 --pairs P] [--draft-core G] [--draft-fallback G] [--draft-pack F1,F2] [--idle-ms MS] [--ids-out DIR] [--spec-trace DIR] "
                                      "[--prefill-route windows|large [--prefill-chunk N] [--prefill-arith A] [--prefill-gdn G] [--prefill-attn8 on|off]] [--prelaunch 0|1] [--mtp-catchup full|kv] [--mtp-kv-dump DIR]  (--prompt-file accepts F1,F2,...: one engine load)");
         // (label, ids) per prompt; --prompt-file takes a comma list (label = file stem), each prompt runs serial + spec arms.
@@ -267,6 +269,10 @@ int main(int argc, char** argv) {
         std::size_t longest = 0;
         for (const auto& p : prompts) longest = std::max(longest, p.second.size());
         std::vector<std::uint32_t> prompt = prompts.empty() ? std::vector<std::uint32_t>{} : prompts.front().second;
+        if (wide_copy_rows != 0 &&
+            (wide_copy_rows <= 8 || wide_copy_rows > strix::cuda_core::kMaxRows ||
+             sources.find("copy") == std::string::npos))
+            throw std::invalid_argument("--mtp-copy-wide-rows expects 0 or 9..32 with a copy source");
         q::EngineOptions opt;
         opt.use_graphs = graphs;
         opt.turbo_weights = turbo;
@@ -304,8 +310,6 @@ int main(int argc, char** argv) {
         opt.decode_nvfp4 = qp::kv_nvfp4(kv);  // --kv nvfp4: NVFP4 K/V shadow read by decode / verify attention (FAST class kq4)
         opt.decode_int4 = qp::kv_int4(kv);    // --kv int4: Int4G16 trait of that shadow (TURBO class ki4)
         opt.nvfp4_rne = kv.precision == strix::session::kv_precision::Precision::nvfp4_rne;
-        if ((opt.decode_attn8 || opt.decode_nvfp4 || opt.decode_int4) && !regime.linear_session)
-            throw std::invalid_argument("--decode-attn8/--kv fp8/--kv int4/--kv nvfp4: token-tree verification needs the BF16 KV path");
         std::fputs((qp::describe(*resolved) + "  kv: " + kv.receipt() + "\n").c_str(), stderr);
         opt.max_positions = std::max<std::uint32_t>(max_pos, std::uint32_t(std::max<std::size_t>(longest, prompt_len) + n_gen + 128 +
                                                                           (cost_table ? 4096 : 0)));
@@ -542,6 +546,7 @@ int main(int argc, char** argv) {
                     round_trace = std::make_unique<sp::RoundTraceWriter>(spec_trace + "/" + file + ".srt", label);
                     spec.set_round_sink(round_trace.get());
                 }
+                spec.set_wide_copy(wide_copy_rows, prompt);
                 spec.set_prelaunch(prelaunch);
                 spec.start(anchor);
                 std::vector<double> tick_ms{0.0};  // wall at each step end (relative), tokens cumulative in cum
@@ -613,6 +618,11 @@ int main(int argc, char** argv) {
                             arm.tag.c_str(), sum_verify / steps_n, sum_draft / steps_n, (wall - sum_verify - sum_draft) / steps_n,
                             hist.empty() ? " none" : hist.c_str());
                 std::printf("stats %s\n", st.json().c_str());
+                if (const auto* wide = spec.wide_copy_stats())
+                    std::printf("wide-copy[%s]: rows=%u windows=%llu accepted=%llu blocked=%llu\n", tag.c_str(),
+                                wide_copy_rows, static_cast<unsigned long long>(wide->wide_cycles),
+                                static_cast<unsigned long long>(wide->wide_rows_accepted),
+                                static_cast<unsigned long long>(wide->wide_blocked));
                 if (arm.subset) std::printf("draft[%s]: %s\n", tag.c_str(), draft_rows->describe().c_str());
                 E->set_draft_rows(nullptr);
                 if (!ids_out.empty()) write_ids(tag.substr(0, tag.find('/')) + ".spec-" + arm.tag + "-p" + std::to_string(pair) + ".ids", out);

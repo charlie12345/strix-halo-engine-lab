@@ -778,7 +778,59 @@ void live_depth_tests() {
     BD_CHECK(wide.source == sp::Source::serial && wide.rows() == 1, "zero live-lane cap should disable drafting");
 }
 
+void wide_edit_copy_test() {
+    World world;
+    for (std::uint32_t i = 0; i < 256; ++i) world.prompt.push_back(1000 + i);
+    world.response.assign(world.prompt.begin(), world.prompt.begin() + 141);
+
+    struct Outcome {
+        std::vector<std::uint32_t> tokens;
+        std::size_t first_wide = 0;
+        std::uint64_t wide_windows = 0;
+        bool rejected = false;
+    };
+    auto generate = [&](std::uint32_t wide_rows) {
+        FakeTarget target(world);
+        sp::BlockConfig cfg;
+        cfg.chain = cfg.hybrid = false;
+        cfg.max_block = 8;
+        cfg.force_lookup = true;
+        sp::BlockDrafter drafter(cfg, nullptr);
+        drafter.commit(world.prompt);
+        Outcome out;
+        out.tokens = {world.response.front()};
+        drafter.commit(out.tokens);
+        sp::BlockSpeculator spec(drafter, target);
+        spec.set_wide_copy(wide_rows, world.prompt);
+        spec.start(out.tokens.front());
+        while (out.tokens.size() < world.response.size()) {
+            sp::StepParams params;
+            const auto start = out.tokens.size();
+            params.remaining = static_cast<std::uint32_t>(world.response.size() - start);
+            params.max_rows = 16;
+            const auto result = spec.step(out.tokens, params);
+            BD_CHECK(result.emitted > 0 && target.committed_rows + 1 == out.tokens.size(), "wide copy frontier");
+            if (result.rows == 16) {
+                if (out.first_wide == 0) out.first_wide = start;
+                out.rejected |= result.accepted < 15;
+            }
+        }
+        if (const auto* stats = spec.wide_copy_stats()) out.wide_windows = stats->wide_cycles;
+        return out;
+    };
+
+    const auto clean = generate(16);
+    BD_CHECK(clean.first_wide > 0 && clean.wide_windows > 0 && !clean.rejected, "full wide-copy window");
+    world.response[clean.first_wide + 4] = 777;
+    const auto off = generate(0);
+    const auto on = generate(16);
+    BD_CHECK(on.tokens == off.tokens && on.tokens == world.response, "wide copy changes greedy ids");
+    BD_CHECK(on.wide_windows > 0 && on.rejected, "wide copy never verified and rejected an edited token");
+    std::printf("wide edit-copy on/off greedy ids and partial commit: PASS\n");
+}
+
 int main() {
+    wide_edit_copy_test();
     live_depth_tests();
     plain_row_probe_tests();
     plain_row_price_tests();

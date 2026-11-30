@@ -100,6 +100,12 @@ public:
     void start(std::uint32_t anchor, std::uint64_t anchor_pos);
     void draft(std::span<const std::uint32_t> prefix, std::uint32_t k, std::vector<std::uint32_t>& out) override;
     void accept(std::span<const std::uint32_t> emitted) override;
+    // The verify price of the block about to draft (BlockDrafter calls it before every non-pre-launched chain draft).
+    // Where the forward emits confidence, the first call binds the confidence row prior below on the arbiter's verify
+    // walls (opt-in STRIX_DRAFT_ROW_PRIOR=1: a default-on candidate for the integrated device measurement; host replay
+    // 1node-reach golden ran 33.0 vs 35.3 tok/s best with it, so it stays off until a device receipt). One-shot: a draft without a price for that
+    // call is not trimmed. An explicit bind_row_prior keeps its own prices and ignores this.
+    void price_verify(const Arbiter& arbiter, std::uint64_t context, double draft_ms) override;
     [[nodiscard]] const BlockPolicy& policy() const { return policy_; }
     [[nodiscard]] std::uint64_t passes() const { return passes_; }
     [[nodiscard]] std::uint64_t anchor_pos() const { return anchor_pos_; }
@@ -131,6 +137,10 @@ private:
     BlockForward& forward_;
     std::function<double(std::uint32_t)> row_verify_ms_;
     RowPriorConfig row_cfg_{};
+    const Arbiter* price_ = nullptr;  // this draft's verify price (price_verify), cleared by draft()
+    std::uint64_t price_context_ = 0;
+    bool priced_binding_ = false;     // the row prior was bound by price_verify (needs a price per draft)
+    bool row_prior_on_ = false;       // STRIX_DRAFT_ROW_PRIOR
     std::vector<std::array<double, 2>> bins_;  // decayed (accepted, rejected) per confidence bin
     std::vector<std::uint32_t> pending_;       // verified proposals of the last model block (labelled on accept)
     std::vector<float> pending_conf_;

@@ -3,6 +3,7 @@
 // every policy / accuracy / source mix, ONE forward per draft, anchor position tracked through every step kind), the flat
 // cost config, and the MoE verify pricing used in the HY4 break-even table.
 #include "strix/spec/block_parallel.hpp"
+#include "strix/spec/draft/pick_confidence.hpp"
 #include "strix/spec/draft_reference.hpp"
 #include "strix/ernie/draft.hpp"
 #include "core/multimax_reference.hpp"
@@ -190,6 +191,67 @@ Stats run(const World& w, std::uint32_t n, const sp::BlockPolicy& p, double acc,
     s.proposals = f.proposals;
     BP_CHECK(pbd.passes() == f.forwards, "passes");
     return s;
+}
+
+// Pick confidence (strix/spec/draft/pick_confidence.hpp): the chunked device form equals a direct softmax, an invalid
+// pick or a non-finite score gives 0.
+void pick_confidence_tests() {
+    namespace pc = sp::pick_confidence;
+    std::vector<float> row(5000);
+    for (std::size_t i = 0; i < row.size(); ++i) row[i] = float(int(mix(i + 3) % 2000U) - 1000) / 97.0f;
+    row[17] = std::numeric_limits<float>::quiet_NaN();
+    row[4321] = 31.0f;  // the argmax
+    const unsigned n = unsigned(row.size()), chunk = 256U, count = pc::chunks(n, chunk);
+    std::vector<float> partials(2U * count);
+    for (unsigned c = 0; c < count; ++c) pc::PickConfidencePartials{row.data(), n, chunk, partials.data()}(c);
+    double m = -1e30, s = 0.0;
+    for (const float x : row) if (std::isfinite(x)) m = std::max(m, double(x));
+    for (const float x : row) if (std::isfinite(x)) s += std::exp(double(x) - m);
+    for (const std::uint32_t id : {4321U, 0U, 17U, 5000U}) {
+        float p = -1.0f;
+        pc::PickConfidence{row.data(), &id, partials.data(), n, count, &p}(0);
+        const double want = id < n && std::isfinite(row[id]) ? std::exp(double(row[id]) - m) / s : 0.0;
+        BP_CHECK(std::fabs(double(p) - want) <= 1e-5 * std::max(1.0, want), "pick %u: %g vs %g", id, double(p), want);
+    }
+    const float edges[4] = {1.0f, 3.0f, std::numeric_limits<float>::infinity(), 2.0f};
+    const double e = std::exp(1.0) + std::exp(3.0) + std::exp(2.0);
+    BP_CHECK(std::fabs(double(pc::candidate_confidence(edges, 4, 1)) - std::exp(3.0) / e) < 1e-6, "candidate softmax");
+    BP_CHECK(pc::candidate_confidence(edges, 4, 2) == 0.0f && pc::candidate_confidence(edges, 4, 4) == 0.0f,
+             "non-finite / out-of-range candidate");
+
+    // price_verify binds the confidence row prior on the arbiter's walls; one-shot: a draft without a price this call
+    // keeps its block whole. Every proposal is wrong at confidence 0, so the priced blocks trim once the bin has evidence.
+    const auto w = make_world(400, 5);
+    const auto policy = sp::hy4_dfly2();
+    Forward fwd(w, policy, 0.0);
+#if defined(_WIN32)
+    _putenv_s("STRIX_DRAFT_ROW_PRIOR", "1");
+#else
+    setenv("STRIX_DRAFT_ROW_PRIOR", "1", 1);
+#endif
+    sp::ParallelBlockDrafter ctl(policy, fwd);  // reads the switch at construction
+#if defined(_WIN32)
+    _putenv_s("STRIX_DRAFT_ROW_PRIOR", "");
+#else
+    unsetenv("STRIX_DRAFT_ROW_PRIOR");
+#endif
+    sp::BlockDrafter prices;
+    for (std::uint32_t r = 1; r <= 16; ++r) prices.seed_verify_ms(r, 10.0 + 8.0 * double(r));
+    ctl.start(w.response[0], w.prompt.size());
+    std::vector<std::uint32_t> out;
+    const std::uint32_t k = std::min<std::uint32_t>(4U, sp::max_drafts(policy, 0));
+    for (int round = 0; round < 40; ++round) {
+        ctl.price_verify(prices.arbiter(), w.prompt.size(), 2.0);
+        ctl.draft({}, k, out);
+        const std::uint64_t a = fwd.anchor_pos - w.prompt.size();
+        const std::vector<std::uint32_t> emitted{w.response[a + 1]};  // first row rejected: the correction only
+        ctl.accept(emitted);  // advances the anchor and the forward
+    }
+    BP_CHECK(ctl.trimmed() > 0U, "priced blocks of rejected confidence-0 rows must trim");
+    const auto before = ctl.trimmed();
+    ctl.draft({}, k, out);
+    BP_CHECK(out.size() == k && ctl.trimmed() == before, "an unpriced draft is never trimmed");
+    std::printf("pick confidence + priced row prior PASS (trimmed %llu of 40)\n", (unsigned long long)before);
 }
 
 void controller_tests() {
@@ -672,6 +734,7 @@ int main() {
     prefix_tests();
     pricing_tests();
     seed_tests();
+    pick_confidence_tests();
     controller_tests();
     moe_cost_tests();
     fit_tests();

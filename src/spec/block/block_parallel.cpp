@@ -1,4 +1,5 @@
 #include "strix/spec/block/block_parallel.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/spec/window_rate.hpp"
 
 #include <algorithm>
@@ -99,8 +100,20 @@ BlockPolicy g4_dflash() {
 }
 
 ParallelBlockDrafter::ParallelBlockDrafter(const BlockPolicy& policy, BlockForward& forward)
-    : policy_(policy), forward_(forward) {
+    : policy_(policy), forward_(forward), row_prior_on_(envcfg::flag("STRIX_DRAFT_ROW_PRIOR", false)) {
     validate(policy_);
+}
+
+void ParallelBlockDrafter::price_verify(const Arbiter& arbiter, std::uint64_t context, double draft_ms) {
+    if (!row_prior_on_) return;
+    if (!row_verify_ms_) {
+        bind_row_prior([this](std::uint32_t rows) { return price_ ? price_->verify_ms(rows, price_context_) : 0.0; }, {});
+        priced_binding_ = true;
+    }
+    if (!priced_binding_) return;  // an explicit binding keeps its own prices
+    price_ = &arbiter;
+    price_context_ = context;
+    row_cfg_.draft_ms = std::isfinite(draft_ms) && draft_ms > 0.0 ? draft_ms : 0.0;
 }
 
 void ParallelBlockDrafter::start(std::uint32_t anchor, std::uint64_t anchor_pos) {
@@ -110,6 +123,12 @@ void ParallelBlockDrafter::start(std::uint32_t anchor, std::uint64_t anchor_pos)
 
 void ParallelBlockDrafter::draft(std::span<const std::uint32_t> prefix, std::uint32_t k, std::vector<std::uint32_t>& out) {
     const auto n = static_cast<std::uint32_t>(prefix.size());
+    // A priced binding trims only the draft its price was given for (price_verify is one-shot).
+    struct Unprice {
+        const Arbiter*& price;
+        ~Unprice() { price = nullptr; }
+    } unprice{price_};
+    const bool priced = !priced_binding_ || price_ != nullptr;
     k = std::min(k, max_drafts(policy_, n));  // a block holds at most this many; the caller sees out.size()
     out.clear();
     confidence_.clear();
@@ -128,7 +147,7 @@ void ParallelBlockDrafter::draft(std::span<const std::uint32_t> prefix, std::uin
     out.assign(proposals_.begin(), proposals_.end());
     pending_.clear();
     pending_conf_.clear();
-    if (row_verify_ms_ && n == 0U && !confidence_.empty()) {
+    if (row_verify_ms_ && priced && n == 0U && !confidence_.empty()) {
         const std::uint32_t keep = trim(k);
         if (keep < k) {
             out.resize(keep);

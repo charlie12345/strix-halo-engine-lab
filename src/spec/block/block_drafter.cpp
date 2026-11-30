@@ -137,7 +137,10 @@ Block BlockDrafter::next(const StepParams& params, const PrelaunchFn* launch) {
     // Every chain call of this block: the pre-launch form when the caller asked for it and the chain supports it.
     const auto chain_draft = [&](std::span<const std::uint32_t> prefix, std::uint32_t k, std::vector<std::uint32_t>& out) {
         if (sampled_) chain_->set_first_position(params.context + 1);
-        if (launch == nullptr || !chain_->draft_prelaunch(prefix, k, out, *launch)) chain_->draft(prefix, k, out);
+        if (launch == nullptr || !chain_->draft_prelaunch(prefix, k, out, *launch)) {
+            chain_->price_verify(arbiter_, params.context, chain_ms(k));
+            chain_->draft(prefix, k, out);
+        }
     };
     Block b;
     if (params.remaining == 0 || params.max_rows == 0) {

@@ -1012,9 +1012,28 @@ private:
         const auto workspace = [&](unsigned splits) {
             return splits > 1U || step ? attention_partials_.span() : std::span<float>{};
         };
+        namespace dense = attn_core::dense;
+        const auto host_attention_positions = [&] {
+            return !step && !device_position && !window_lanes_ && !cohort_graphs_.capturing();
+        };
+        const auto share_kv = [&](const MiniResidentAttentionGroup& group) {
+            return share_decode_kv_ && host_attention_positions() && route_.attention_rows == 1U &&
+                   group.chunk.rows > 1U && group.chunk.rows <= dense::kMaxCohortDecodeRows;
+        };
         // Admit every lane before any preparation writes.
         const auto admit = [&](const MiniResidentAttentionGroup& group, std::size_t base) {
             const auto attention = image_of(group, base);
+            if (group.kv_pages) {
+                const auto& kv = group.state.kv;
+                const auto window = mini_prepared_gqa_window(visit);
+                if (!host_attention_positions() || route_.attention_rows != 1U ||
+                    !valid_mini_hip_attention_rows(visit, attention) || attention.count == 0U ||
+                    attention.count > dense::kMaxCohortDecodeRows ||
+                    kv.wrapped || !dense::valid_prepared_bf16_pages({kv.keys, kv.values, *group.kv_pages},
+                        attn_core::mask::window_lo(attention.first_position, window),
+                        attention.first_position + attention.count, kKvHeads, kHeadWidth))
+                    check(hipErrorInvalidValue);
+            }
             const auto splits = key_splits(attention);
             if (!can_enqueue_mini_hip_attention(visit, attention, cache_of(group), failure,
                                                 workspace(splits).size(), splits))
@@ -1026,6 +1045,14 @@ private:
         auto* operand_failure = failure;
         const auto launch_group = [&](const MiniResidentAttentionGroup& group, std::size_t base) {
             const auto cache = cache_of(group);
+            if (group.kv_pages)
+                return dense::append_prepared_bf16_cohort<detail::MiniHipAttentionPolicy, true, true>(
+                    kKvHeads, mini_prepared_gqa_window(visit), kRelativeExtent, image_of(group, base), cache,
+                    failure, stream_, attention_partials_.span(), {cache.keys, cache.values, *group.kv_pages});
+            if (share_kv(group))
+                return dense::append_prepared_bf16_cohort<detail::MiniHipAttentionPolicy, true>(
+                    kKvHeads, mini_prepared_gqa_window(visit), kRelativeExtent, image_of(group, base), cache,
+                    failure, stream_, attention_partials_.span());
             const auto launch = [&](const auto& window) {
                 const auto window_splits = key_splits(window);
                 return enqueue_mini_hip_attention<true>(visit, window, cache, failure, stream_,
@@ -1039,10 +1066,11 @@ private:
         // Keep the decode attention geometry for every query in a mixed
         // window. The shared lane launcher validates the ring for each slot.
         const bool decode_lanes = !single && !step && std::ranges::all_of(groups, [](const auto& group) {
-            return group.chunk.rows == 1U;
+            return group.chunk.rows == 1U && !group.kv_pages;
         });
         const bool verify_lanes = !step && route_.attention_rows == 1U &&
-            rows > 1U && rows <= attn_core::dense::kMaxPreparedBf16Lanes && (!single || verify_lanes_);
+            rows > 1U && rows <= attn_core::dense::kMaxPreparedBf16Lanes && (!single || verify_lanes_) &&
+            std::ranges::none_of(visits, [&](const auto& group) { return group.kv_pages || share_kv(group); });
         const auto launch_lanes = [&] {
             lanes_.clear();
             for (const auto& group : visits) {
@@ -1081,7 +1109,9 @@ private:
             }
         };
 #else
-        const auto admit = [](const MiniResidentAttentionGroup&, std::size_t) {};
+        const auto admit = [](const MiniResidentAttentionGroup& group, std::size_t) {
+            if (group.kv_pages) throw std::invalid_argument("Inkling 2 Mini: use the CUDA paged attention program");
+        };
         // Producer-backed operands: the attention inputs are rmsnorm_bf16 rows and the output projection reads the
         // BF16 gated product, so the linears declare bf16_exact (one plane, same bits) where the staged attention
         // weights are certified (finite, ranges kept finite); otherwise they keep FP32 operands (three planes).
@@ -1743,6 +1773,8 @@ private:
     std::vector<attn_core::PreparedGqaGroup> prep_groups_;
 #if defined(__HIPCC__)
     std::vector<attn_core::dense::PreparedBf16Lane> lanes_;
+    // Opt-in while native identity and workload qualification are pending.
+    bool share_decode_kv_ = envcfg::flag("STRIX_INKLING_HIP_COHORT_KV", false);
     bool verify_lanes_{false};  // verify rows lever (set_verify_lanes): verify windows attend in one lanes launch set
 #endif
 #if !defined(__HIPCC__)

@@ -1369,8 +1369,10 @@ private:
                                                   cohort_context_);
         const auto make_lanes = [&] { return cohort_lanes(slots.front(), rows); };
         backend_.prepare_route(rows, kind, cohort_width);
+        // A pass's physical width and the enclosing cohort width both enter route selection.
+        // The head and its output offsets are bound after this graph.
         const exec::CohortProgramKey key{.width = rows, .step = exec::CohortStepClass::decode,
-            .format = static_cast<std::uint64_t>(backend_.lowbit_chunk())};
+            .layout = cohort_width, .format = static_cast<std::uint64_t>(backend_.lowbit_chunk())};
         const auto captures = backend_.cohort_graphs().instantiations();
         if (!backend_.try_cohort_graph(hip_cohort_graphs_, block, make_lanes, work, key)) {
             backend_.run_eager_lanes(block, make_lanes(), work);
@@ -1927,16 +1929,14 @@ private:
 #endif
             screened_graph_ = screened;
         }
-        // A staged verify window whose picks nobody reads as scores replays its window program (one graph per window
-        // rows; MiniResidentBackend::try_window_graph). The program captures the head it ran: a change of head form drops
-        // it with the step graph (abandon_capture / reset_step_graph).
+        // The verify program binds its head form. A HIP window can export raw
+        // scores after replay, so the graph never binds the resizable host buffer.
         std::optional<MiniResidentBackend::WindowProgram> window;
-        if (kind == MiniAppendKind::verify && !verify_top.empty() && host_logits.empty() && !scores_read &&
-            backend_.step_graphs() &&
+        if (kind == MiniAppendKind::verify && !verify_top.empty() && backend_.step_graphs() &&
 #if defined(__HIPCC__)
             (rows == 1U || verify_rows_)
 #else
-            window_programs_ && multi_pick && !lowbit
+            host_logits.empty() && !scores_read && window_programs_ && multi_pick && !lowbit
 #endif
         ) {
             window = window_program(state, ids, static_cast<unsigned>(verify_top.size()), lanes_screened, screened);
@@ -2005,7 +2005,7 @@ private:
                             ::strix::head::logit_row_offset(multi_pick ? static_cast<unsigned>(row) : 0U, kLogitPitch), kOutputVocabulary);
                         if (!rows_head) project_head(input, row_scores, true);
                         if (pick_next && !multi_pick) greedy.enqueue(row_scores, stream_.get());
-                        if (!decode_step && !host_logits.empty())
+                        if (!decode_step && !window && !host_logits.empty())
                             mini_gpu::copy(staged_logits_.get() + row * kOutputVocabulary, row_scores.data(),
                                            row_scores.size_bytes(), mini_gpu::device_to_host, stream_.get());
                     }
@@ -2028,10 +2028,15 @@ private:
                     if (splice && !splice->empty()) splice_rows(*splice, embeddings);
                 }, [&] {
                     // The optional host reply buffer can grow between calls.
-                    if (decode_step && !host_logits.empty())
-                        mini_gpu::copy(staged_logits_.get(), logits_.data(),
+                    if (host_logits.empty() || (!window && !decode_step)) return;
+                    const auto scores = multi_pick ? verify_logits_->span() : logits_.span();
+                    const auto score_rows = host_logits.size() / kOutputVocabulary;
+                    for (std::size_t row = 0; row < score_rows; ++row) {
+                        const auto offset = ::strix::head::logit_row_offset(static_cast<unsigned>(row), kLogitPitch);
+                        mini_gpu::copy(staged_logits_.get() + row * kOutputVocabulary, scores.data() + offset,
                                        std::size_t{kOutputVocabulary} * sizeof(float),
                                        mini_gpu::device_to_host, stream_.get());
+                    }
                 }, !verify_top.empty());
         } catch (...) {
             backend_.abandon_capture();

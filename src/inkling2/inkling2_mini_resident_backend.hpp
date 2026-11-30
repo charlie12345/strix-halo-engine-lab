@@ -444,7 +444,7 @@ public:
     // word allocated here, zeroed once. Unselected, or on any other target, no word exists and the dispatch keeps the
     // FP32 down rows (null pointer). Returns whether the image route is active. CUDA ignores it.
     // Verify rows lever (MiniResidentDecoder::set_verify_rows): HIP verify windows attend their rows in one lanes launch
-    // set. Verify windows run eagerly, so no captured graph depends on it. CUDA ignores it.
+    // set. A change retires the verify graphs that were captured with the previous form. CUDA ignores it.
     void set_verify_lanes(bool enabled) noexcept {
 #if defined(__HIPCC__)
         if (verify_lanes_ != enabled) window_graphs_.invalidate();
@@ -460,6 +460,8 @@ public:
         mini_gpu::check(hipGetDeviceProperties(&properties, mini_gpu::current_device()), "read HIP device properties");
         const std::string_view target(properties.gcnArchName);
         if (!mini_combine_image_arch(target.substr(0, target.find(':')))) return false;
+        graph_.invalidate();
+        invalidate_width_graphs();
         moe_nan_seen_.emplace(1U);
         mini_gpu::clear(moe_nan_seen_->data(), moe_nan_seen_->span().size_bytes(), stream_);
         mini_gpu::synchronize(stream_);
@@ -637,7 +639,7 @@ public:
     // Window programs that ran so far (monotonic): window_replayed() is cleared with the program when the append ends,
     // so a reader after the append (the identity fixture) counts runs here.
     [[nodiscard]] std::uint64_t window_runs() const noexcept { return window_runs_; }
-    [[nodiscard]] const exec::BoundWidthStepGraphs<WindowBinding>& window_graphs() const noexcept { return window_graphs_; }
+    [[nodiscard]] const auto& window_graphs() const noexcept { return window_graphs_; }
 
     // session::RowAppendState::append offers a taped staged window here (after its eager checkpoints). False: nothing
     // ran (no program set, graphs off, a host tap, or this width declined); the work then runs eagerly.
@@ -1746,12 +1748,19 @@ private:
 #if !defined(__HIPCC__)
     std::vector<attn::lanes::PreparedBf16Lane> lane_scratch_;  // cohort attention lanes of one visit
 #endif
+#if defined(__HIPCC__)
+    exec::KeyedWidthStepGraphs<exec::CohortProgramKey, exec::kWidthGraphCacheEntries> cohort_graphs_;
+#else
     exec::BoundWidthStepGraphs<exec::CohortProgramKey> cohort_graphs_;
-#if !defined(__HIPCC__)
     exec::BoundWidthStepGraphs<exec::CohortProgramKey> mixed_graphs_;
 #endif
     std::optional<MiniCohortLanes> cohort_lanes_;  // set while a cohort is captured or submitted eagerly
+#if defined(__HIPCC__)
+    exec::KeyedWidthStepGraphs<WindowBinding, exec::kWidthGraphCacheEntries> window_graphs_{
+        exec::GraphRows::inclusive_window};
+#else
     exec::BoundWidthStepGraphs<WindowBinding> window_graphs_{exec::GraphRows::inclusive_window};
+#endif
     const WindowProgram* window_program_{};        // set by the decoder around a staged verify append
     const MiniCohortLanes* window_lanes_{};        // set while a verify window program is captured
     const std::uint32_t* window_position_{};       // device position of the window's first row

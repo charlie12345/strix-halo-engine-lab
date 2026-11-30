@@ -13,7 +13,7 @@ namespace contract = ::strix::moe_core::grouped_w4a4;
 namespace mx = ::strix::moe_core::grouped_mxfp8;
 namespace packed = ::strix::weight::microscaled;
 
-__device__ __forceinline__ unsigned quantize_four(const float* x, float inv) {
+[[maybe_unused]] __device__ __forceinline__ unsigned quantize_four(const float* x, float inv) {
     const auto code = [inv](float a) {
         return isfinite(a) ? static_cast<unsigned>(__nv_cvt_float_to_fp8(a * inv, __NV_SATFINITE, __NV_E4M3)) : 0x7FU;
     };
@@ -102,7 +102,7 @@ cudaError_t quantize_rows(const contract::QuantizeArgs<T>& args, cudaStream_t st
     return cudaGetLastError();
 }
 
-template <unsigned Terms, unsigned Outputs, unsigned Rows, unsigned Stages>
+template <unsigned Terms, unsigned Outputs, unsigned Rows, unsigned Stages, bool MxFp8 = false, bool Activate = false>
 cudaError_t launch_projection(const contract::Args& args, cudaStream_t stream) {
     using Layout = sm120::TileLayout<Outputs, Rows>;
     constexpr unsigned smem = sm120::tile_smem_bytes(Outputs, Rows, Stages, Terms);
@@ -112,10 +112,10 @@ cudaError_t launch_projection(const contract::Args& args, cudaStream_t stream) {
         const unsigned slices = ::strix::moe_core::grouped_microscaled::tile_row_slices(
             args.tiles.max_tile_rows, contract::kMaxTileRows, Rows);
         const dim3 grid(args.tiles.outputs / Outputs, slices, args.tiles.count);
-        const auto attr = cudaFuncSetAttribute(sm120::projection<Terms, Outputs, Rows, Stages>,
+        const auto attr = cudaFuncSetAttribute(sm120::projection<Terms, Outputs, Rows, Stages, MxFp8, Activate>,
                                                cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
         if (attr != cudaSuccess) return attr;
-        sm120::projection<Terms, Outputs, Rows, Stages><<<grid, Layout::threads, smem, stream>>>(args);
+        sm120::projection<Terms, Outputs, Rows, Stages, MxFp8, Activate><<<grid, Layout::threads, smem, stream>>>(args);
         return cudaGetLastError();
     }
 }
@@ -175,6 +175,24 @@ cudaError_t launch_mxfp8(const ::strix::moe_core::grouped_microscaled::Args& a, 
     if (slices > 65535U) return cudaErrorInvalidConfiguration;
     mxfp8_projection<<<dim3(a.outputs / mx::kOutputs, slices, a.count), 128, 0, stream>>>(a);
     return cudaGetLastError();
+}
+
+cudaError_t quantize_mxfp8(const contract::QuantizeArgs<float>& args, cudaStream_t stream) {
+    if (!args.source || args.rows == 0U || args.rows > 65535U || args.source_row < args.width || args.terms != 1U ||
+        !contract::fits_mxfp8_image(args.output, args.width))
+        return cudaErrorInvalidValue;
+    if (const auto e = arch::native_nvfp4_status(); e != cudaSuccess) return e;
+    const dim3 grid((args.width / contract::kMxGroup + 7U) / 8U, args.rows);
+    sm120::quantize_mxfp8<<<grid, 256, 0, stream>>>(args);
+    return cudaGetLastError();
+}
+
+cudaError_t launch_mxfp8_image(const contract::Args& args, cudaStream_t stream) {
+    if (!contract::fits_mxfp8(args)) return cudaErrorInvalidValue;
+    if (const auto e = arch::native_nvfp4_status(); e != cudaSuccess) return e;
+    if (args.activated.codes)
+        return launch_projection<1U, sm120::kOutputs, sm120::kRows, sm120::kStages, true, true>(args, stream);
+    return launch_projection<1U, sm120::kOutputs, sm120::kRows, sm120::kStages, true>(args, stream);
 }
 
 }  // namespace strix::cuda::core::grouped_w4a4

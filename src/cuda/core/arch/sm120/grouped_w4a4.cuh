@@ -4,6 +4,7 @@
 // stored canonically.
 #include <cuda_runtime.h>
 
+#include "moe_core/expert_activation.hpp"
 #include "moe_core/grouped_w4a4.hpp"
 #include "grouped_w4a4_layout.hpp"
 #include "strix/cuda/core/nvfp4_tile.hpp"
@@ -62,6 +63,96 @@ __global__ void __launch_bounds__(256) quantize_rows(const contract::QuantizeArg
     }
 }
 
+__device__ __forceinline__ std::uint16_t e4m3_pair(float lo, float hi) {
+    std::uint16_t bits;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(bits) : "f"(lo), "f"(hi));
+    return bits;
+}
+
+// One warp per contiguous E4M3 block. Store canonical row-major code and
+// scale planes. The gate-up input is shared by every assignment of a token.
+static __global__ void quantize_mxfp8(const contract::QuantizeArgs<float> a) {
+    if (a.failure && *a.failure != 0U) return;
+    namespace mx = ::strix::core::mxfp8_quant;
+    const unsigned lane = threadIdx.x & 31U;
+    const unsigned block = blockIdx.x * 8U + threadIdx.x / 32U;
+    const unsigned row = blockIdx.y;
+    if (block >= a.width / mx::kBlock) return;
+    const unsigned col = block * mx::kBlock + lane;
+    const unsigned input_row = a.index ? a.index[row] : row;
+    const float value = a.source[std::size_t{input_row} * a.source_row + col];
+    float amax = fabsf(value);
+#pragma unroll
+    for (unsigned d = 16U; d != 0U; d >>= 1U)
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffU, amax, d));
+    const auto scale = mx::block_scale(amax);
+    a.output.codes[std::size_t{row} * a.output.code_row + col] =
+        static_cast<std::uint8_t>(e4m3_pair(mx::normalize(value, scale), 0.F));
+    if (lane == 0U) a.output.scales[std::size_t{row} * a.output.scale_row + block] = scale;
+}
+
+__device__ __forceinline__ void mma_mxfp8(float (&c)[4], const unsigned (&a)[4],
+                                         const unsigned* b, unsigned sa, unsigned sb) {
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X"
+                 ".f32.e4m3.e4m3.f32.ue8m0 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {0,0}, %11, {0,0};"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "r"(sa), "r"(sb));
+#else
+    __trap();
+#endif
+}
+
+// One warp computes [gate 32 | up 32] for each of its 32 rows. For a
+// fixed token (lane % 4, z % 2), eight lanes own its 32 channels. Reduce
+// those lanes' maxima after applying the shared BF16 SwiGLU rule.
+template <unsigned Outputs, unsigned Rows, unsigned Fragments>
+__device__ __forceinline__ void store_mxfp8_activation(const contract::Args& a, const float (&acc)[4][Fragments][4],
+                                                       std::size_t first, unsigned rows, unsigned live,
+                                                       unsigned first_output, unsigned warp, unsigned lane) {
+    namespace mx = ::strix::core::mxfp8_quant;
+    namespace act = ::strix::moe_core::expert_activation::detail;
+    namespace scalars = ::strix::weight::scalar_float;
+    const ::strix::moe::SoftcappedSwiglu<act::DeviceMath> activation{a.tiles.gate_cap, a.tiles.up_cap};
+    const unsigned first_col = (first_output + warp_outputs<Outputs>(warp)) / 2U;
+#pragma unroll
+    for (unsigned nt = 0U; nt < Fragments; ++nt) {
+        if (nt >= live) continue;
+#pragma unroll
+        for (unsigned z = 0U; z < 2U; ++z) {
+            float v[2][2];
+            float amax = 0.F;
+#pragma unroll
+            for (unsigned mt = 0U; mt < 2U; ++mt) {
+#pragma unroll
+                for (unsigned half = 0U; half < 2U; ++half) {
+                    const unsigned j = z + 2U * half;
+                    const auto bits = act::activate_bf16(activation, acc[mt][nt][j], acc[mt + 2U][nt][j]);
+                    v[mt][half] = scalars::u2f(std::uint32_t{bits} << 16U);
+                    amax = fmaxf(amax, fabsf(v[mt][half]));
+                }
+            }
+#pragma unroll
+            for (unsigned d = 4U; d <= 16U; d <<= 1U)
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffU, amax, d));
+            const unsigned row = acc_row<Outputs, Rows>(warp, nt, lane, z);
+            if (row >= rows) continue;
+            const auto scale = mx::block_scale(amax);
+            const std::size_t assignment = first + row;
+            auto* dst = a.activated.codes + assignment * a.activated.code_row + first_col + lane / 4U;
+#pragma unroll
+            for (unsigned mt = 0U; mt < 2U; ++mt) {
+                const auto bits = e4m3_pair(mx::normalize(v[mt][0], scale), mx::normalize(v[mt][1], scale));
+                dst[16U * mt] = static_cast<std::uint8_t>(bits);
+                dst[16U * mt + 8U] = static_cast<std::uint8_t>(bits >> 8U);
+            }
+            if (lane < 4U)
+                a.activated.scales[assignment * a.activated.scale_row + first_col / mx::kBlock] = scale;
+        }
+    }
+}
+
 // Grid (outputs / 128, row slices, tile count); dynamic shared memory smem_bytes(Terms). Slice y takes tile rows 128 y .. 128 y +
 // 127 (one slice for every plan tile of <= 128 rows). Stage s (128 inputs) of weight row o: codes + 64 s, scales + 8 s of physical
 // row o; activation row r < slice rows, term t: image row first + r at codes + t K / 2 + 64 s, scales + t K / 16 + 8 s; rows in
@@ -71,9 +162,13 @@ __global__ void __launch_bounds__(256) quantize_rows(const contract::QuantizeArg
 // and both terms' activation blocks, and each weight fragment feeds the term 1 and then the term 2 MMA of its 64-input block
 // (one FP32 chain per accumulator: block 0 q1, block 0 q2, block 1 q1, ...); same epilogue.
 template <unsigned Terms = 1U, unsigned Outputs = kOutputs, unsigned Rows = kRows,
-          unsigned Stages = stage_count(Terms)>
+          unsigned Stages = stage_count(Terms), bool MxFp8 = false, bool Activate = false>
 __global__ void __launch_bounds__(Outputs * 2U, 1) projection(const contract::Args a) {
     static_assert(Terms == 1U || Terms == 2U, "one or two terms");
+    static_assert(!MxFp8 || Terms == 1U);
+    static_assert(!Activate || MxFp8);
+    constexpr auto kInputsPerStage = MxFp8 ? contract::kMxStageInputs : kStageInputs;
+    constexpr auto kScaleGroup = MxFp8 ? contract::kMxGroup : contract::kGroup;
     using Layout = TileLayout<Outputs, Rows>;
     constexpr unsigned kStageBytesT = Layout::stage_size(Terms), kStagesT = Stages;
     constexpr unsigned kStageRows = Outputs + Terms * Rows;
@@ -95,7 +190,13 @@ __global__ void __launch_bounds__(Outputs * 2U, 1) projection(const contract::Ar
     const unsigned thread = threadIdx.x, lane = thread & 31U, warp = thread >> 5U;
     const unsigned first_output = blockIdx.x * Outputs;
     const std::size_t first = static_cast<std::size_t>(tile.input - a.row_base) / tile.input_row;
-    const std::size_t w_code_row = args.inputs / 2U, w_scale_row = args.inputs / contract::kGroup;
+    const std::size_t w_code_row = MxFp8 ? args.inputs : args.inputs / 2U;
+    const std::size_t w_scale_row = args.inputs / kScaleGroup;
+    const auto weight_row = [&](unsigned row) {
+        unsigned logical = first_output + row;
+        if constexpr (Activate) logical = (logical / 64U) * 32U + logical % 32U + (row % 64U >= 32U ? args.outputs / 2U : 0U);
+        return packed::physical_row(tile.weights.row_order, tile.weights.rows, logical);
+    };
     // Image row of tile row r (Args::row_index: token image, read once per copy source and once per stored row).
     const auto image_row = [&](unsigned r) -> std::size_t { return a.row_index ? a.row_index[first + r] : first + r; };
 
@@ -113,7 +214,7 @@ __global__ void __launch_bounds__(Outputs * 2U, 1) projection(const contract::Ar
             code_issue[j] = r < rows16;
             code_src[j] = a.input.codes + image_row(code_ok[j] ? r : 0U) * a.input.code_row + term * w_code_row + 16U * c.part;
         } else {
-            const auto row = packed::physical_row(tile.weights.row_order, tile.weights.rows, first_output + c.row);
+            const auto row = weight_row(c.row);
             code_ok[j] = code_issue[j] = true;
             code_src[j] = tile.weights.codes + row * w_code_row + 16U * c.part;
         }
@@ -133,7 +234,7 @@ __global__ void __launch_bounds__(Outputs * 2U, 1) projection(const contract::Ar
             scale_issue[j] = scale_issue[j] && r < rows8;
             scale_src[j] = a.input.scales + image_row(r < rows ? r : 0U) * a.input.scale_row + term * w_scale_row;
         } else {
-            const auto row = packed::physical_row(tile.weights.row_order, tile.weights.rows, first_output + sc.row);
+            const auto row = weight_row(sc.row);
             scale_src[j] = tile.weights.block_scales + row * w_scale_row;
         }
         scale_dst[j] = base + stage_offset<Outputs>(sc.activation, sc.row, kScaleOffset);
@@ -144,9 +245,17 @@ __global__ void __launch_bounds__(Outputs * 2U, 1) projection(const contract::Ar
             if (code_issue[j])
                 ::strix::cuda::core::ptx::cp_async16_zfill(code_dst[j] + slot * kStageBytesT, code_src[j] + std::size_t{kCodeBytes} * stage, code_ok[j]);
 #pragma unroll
-        for (unsigned j = 0; j < kScaleChunksT; ++j)
-            if (scale_issue[j])
-                ::strix::cuda::core::ptx::cp_async8_zfill(scale_dst[j] + slot * kStageBytesT, scale_src[j] + std::size_t{kScaleBytes} * stage, scale_ok[j]);
+        for (unsigned j = 0; j < kScaleChunksT; ++j) {
+            if (!scale_issue[j]) continue;
+            const auto dst = scale_dst[j] + slot * kStageBytesT;
+            if constexpr (MxFp8) {
+                // Each pair of K64 stages reads the same aligned four UE8M0
+                // bytes. The MMA selects the two bytes for its own stage.
+                ::strix::cuda::core::ptx::cp_async4_zfill(dst, scale_src[j] + 4U * (stage / 2U), scale_ok[j]);
+            } else {
+                ::strix::cuda::core::ptx::cp_async8_zfill(dst, scale_src[j] + std::size_t{kScaleBytes} * stage, scale_ok[j]);
+            }
+        }
     };
 
     // Fragment offsets inside a stage (64-input block kb adds 32 B to codes, 4 B to scales; term t: stage rows + 128 t, t kXBytes).
@@ -164,7 +273,7 @@ __global__ void __launch_bounds__(Outputs * 2U, 1) projection(const contract::Ar
     for (unsigned nt = 0; nt < kN; ++nt)
         sb_off[nt] = stage_offset<Outputs>(true, b_scale_row<Outputs, Rows>(warp, nt, lane), scale_byte(0U));
 
-    const unsigned stages = args.inputs / kStageInputs;
+    const unsigned stages = args.inputs / kInputsPerStage;
     float acc[4][kN][4]{};
 #pragma unroll
     for (unsigned s = 0; s < kStagesT - 1U; ++s) {
@@ -181,10 +290,12 @@ __global__ void __launch_bounds__(Outputs * 2U, 1) projection(const contract::Ar
 #pragma unroll
         for (unsigned kb = 0; kb < 2U; ++kb) {
             unsigned af[4][4], sa[4];
+            const unsigned scale_off = MxFp8 ? 0U : 4U * kb;
+            const unsigned shift = MxFp8 ? 8U * (2U * (s & 1U) + kb) : 0U;
 #pragma unroll
             for (unsigned mt = 0; mt < 4U; ++mt) {
                 ::strix::cuda::core::ptx::ldsm_x4(af[mt], stage + a_off[mt] + 32U * kb);
-                sa[mt] = *reinterpret_cast<const unsigned*>(stage + sa_off[mt] + 4U * kb);
+                sa[mt] = *reinterpret_cast<const unsigned*>(stage + sa_off[mt] + scale_off) >> shift;
             }
 #pragma unroll
             for (unsigned t = 0; t < Terms; ++t) {  // the weight fragments af / sa feed every term
@@ -196,18 +307,24 @@ __global__ void __launch_bounds__(Outputs * 2U, 1) projection(const contract::Ar
 #pragma unroll
                 for (unsigned nt = 0; nt < kN; ++nt) {
                     if (nt >= live) continue;
-                    sb[nt] = *reinterpret_cast<const unsigned*>(xs + sb_off[nt] + 4U * kb);
+                    sb[nt] = *reinterpret_cast<const unsigned*>(xs + sb_off[nt] + scale_off) >> shift;
+                    const unsigned* bf = bq[nt >> 1U] + 2U * (nt & 1U);
 #pragma unroll
-                    for (unsigned mt = 0; mt < 4U; ++mt)
-                        ::strix::cuda::core::nvfp4::mma_detail::m16n8k64(acc[mt][nt], af[mt][0], af[mt][1], af[mt][2], af[mt][3],
-                                                                        bq[nt >> 1U][2U * (nt & 1U)], bq[nt >> 1U][2U * (nt & 1U) + 1U],
-                                                                        sa[mt], sb[nt]);
+                    for (unsigned mt = 0; mt < 4U; ++mt) {
+                        if constexpr (MxFp8) mma_mxfp8(acc[mt][nt], af[mt], bf, sa[mt], sb[nt]);
+                        else ::strix::cuda::core::nvfp4::mma_detail::m16n8k64(
+                            acc[mt][nt], af[mt][0], af[mt][1], af[mt][2], af[mt][3], bf[0], bf[1], sa[mt], sb[nt]);
+                    }
                 }
             }
         }
     }
     ::strix::cuda::core::ptx::cp_async_wait<0>();
 
+    if constexpr (Activate) {
+        store_mxfp8_activation<Outputs, Rows>(a, acc, first, rows, live, first_output, warp, lane);
+        return;
+    }
     const float outer = tile.weights.outer_scale;
 #pragma unroll
     for (unsigned nt = 0; nt < kN; ++nt) {
@@ -216,11 +333,11 @@ __global__ void __launch_bounds__(Outputs * 2U, 1) projection(const contract::Ar
         for (unsigned z = 0; z < 4U; ++z) {
             const unsigned row = acc_row<Outputs, Rows>(warp, nt, lane, z);
             if (row >= rows) continue;
-            const float rs = a.input.row_scale[image_row(row)];
+            const float rs = MxFp8 ? 1.0F : a.input.row_scale[image_row(row)];
 #pragma unroll
             for (unsigned mt = 0; mt < 4U; ++mt)
                 tile.output[std::size_t{row} * tile.output_row + first_output + acc_output<Outputs>(warp, mt, lane, z)] =
-                    __fmul_rn(acc[mt][nt][z], __fmul_rn(outer, rs));
+                    MxFp8 ? acc[mt][nt][z] : __fmul_rn(acc[mt][nt][z], __fmul_rn(outer, rs));
         }
     }
 }

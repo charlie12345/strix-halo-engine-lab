@@ -1,5 +1,6 @@
 #pragma once
 
+#include "attn_core/prompt_fp8_projection.hpp"
 #include "core/bf16_lm_head.hpp"
 #include "cuda/core/dense/bf16_prefill_projection.cuh"
 #include "inkling2_mini_attention_prepare_device.hpp"
@@ -18,9 +19,6 @@ namespace detail {
 // The load-time binder publishes only the tensors and row bands selected
 // by the shared policy. Activations belong to this stream and producer call.
 using MiniE4m3Prefill = cuda_core::Bf16E4m3Prefill;
-inline constexpr std::array kMiniE4m3Qkv{
-    MiniAttentionProjection::query, MiniAttentionProjection::key, MiniAttentionProjection::value};
-inline constexpr std::array kMiniE4m3Output{MiniAttentionProjection::output};
 
 struct MiniPreparedCudaBackend : attn_core::PreparedGqaRowsDevice<MiniPreparedGqaShape, cudaStream_t> {
     using Status = cudaError_t;

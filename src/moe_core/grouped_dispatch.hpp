@@ -109,6 +109,8 @@ struct CudaBackend {
     }
     static constexpr auto launch_mxfp8 = cuda::core::grouped_w4a4::launch_mxfp8;
     static constexpr auto native_mxfp8_supported = cuda::core::grouped_w4a4::native_mxfp8_supported;
+    static constexpr auto quantize_mxfp8 = cuda::core::grouped_w4a4::quantize_mxfp8;
+    static constexpr auto launch_mxfp8_image = cuda::core::grouped_w4a4::launch_mxfp8_image;
     static cudaError_t launch_w4a4(const grouped_w4a4::Args& a, cudaStream_t s) { return cuda::core::grouped_w4a4::launch(a, s); }
 #endif
 };
@@ -177,8 +179,11 @@ constexpr WorkspaceElements workspace_requirement(
         return {};
     }
     const auto count = static_cast<std::size_t>(assignments);
-    return {count * std::max(Config::hidden, Config::intermediate), count * fp32_width, count * Config::intermediate,
-            grouped_w4a4::image_bytes(activations, count, Config::hidden, Config::intermediate)};
+    const auto nvfp4_class = grouped_w4a4::for_weight_format(activations, weight::microscaled::MatrixFormat::nvfp4);
+    auto image = grouped_w4a4::image_bytes(nvfp4_class, count, Config::hidden, Config::intermediate);
+    if (grouped_w4a4::uses_mxfp8(activations))
+        image = std::max(image, grouped_w4a4::mxfp8_image_bytes(rows, count, Config::hidden, Config::intermediate));
+    return {count * std::max(Config::hidden, Config::intermediate), count * fp32_width, count * Config::intermediate, image};
 }
 
 template<class Config>
@@ -455,6 +460,19 @@ template<class Config, class Backend>
     return std::nullopt;
 }
 
+template<class Config>
+inline bool admit_mxfp8(unsigned layer, std::span<const ExpertWeights> matrices) {
+    using weight::microscaled::MatrixFormat;
+    if (layer >= Config::layers || Config::format(layer) != MatrixFormat::mxfp8 || matrices.size() != Config::experts ||
+        Config::intermediate % grouped_w4a4::kInputBlock != 0U)
+        return false;
+    for (const auto& m : matrices)
+        if (!grouped_w4a4::fits_mxfp8_matrix(m.gate_up, Config::hidden, 2U * Config::intermediate) ||
+            !grouped_w4a4::fits_mxfp8_matrix(m.down, Config::intermediate, Config::hidden))
+            return false;
+    return true;
+}
+
 // Load-time admission of the small form (grouped_microscaled::Form::small_f16) for one layer's experts: both banks
 // (gate-up and down) of every expert pass fits_small_matrix (shape, 16-byte codes, 4-byte aligned scale plane). A
 // caller that uploads its own descriptors (enqueue with DevicePlan::form = small_f16) admits them here or through
@@ -502,6 +520,7 @@ struct Visit {
     WorkspaceElements need;
     unsigned assignments;
     grouped_microscaled::Args gate_up, down;
+    grouped_w4a4::Args mx_gate_up{}, mx_down{};
 };
 
 // Admit the whole visit before any submission. The resident path also does this before routing and planning.
@@ -515,6 +534,7 @@ inline bool preflight_visit(
     const auto row_elements = std::size_t{plan.rows} * Config::hidden;
     if (plan.physical_layer >= Config::layers || input.size() < row_elements || output.size() < row_elements ||
         workspace.bf16.size() < need.bf16 || workspace.fp32.size() < need.fp32 ||
+        plan.activations == grouped_w4a4::Activations::mxfp8_r2 ||
         plan.assignment_rows.size() != assignments || plan.combine_rows.size() != assignments ||
         plan.assignment_weights.size() != assignments || plan.gate_up.size() != plan.down.size() ||
         plan.gate_up.empty() || plan.gate_up.size() > grouped_microscaled::kMaxTiles) return false;
@@ -540,6 +560,25 @@ inline bool preflight_visit(
     if constexpr (requires { Backend::token_rows; })
         if (reinterpret_cast<std::uintptr_t>(workspace.bf16.data()) % 16U != 0U) return false;
     visit = {need, assignments, gate_up, down};
+    if (plan.activations == grouped_w4a4::Activations::mxfp8) {
+        if constexpr (requires { Backend::quantize_mxfp8; Config::Activation::gate_cap; Config::Activation::up_cap; }) {
+            if (plan.rows < 2U || plan.rows > 65535U ||
+                Config::format(plan.physical_layer) != weight::microscaled::MatrixFormat::mxfp8 ||
+                !nvfp4_image_fits<Config>(workspace.nvfp4, plan.rows, plan.activations))
+                return false;
+            auto* base = workspace.nvfp4.data();
+            const auto tokens = grouped_w4a4::make_mxfp8_image(base, plan.rows, Config::hidden);
+            const auto down_offset = grouped_w4a4::mxfp8_layout(plan.rows, Config::hidden).bytes;
+            const auto activated = grouped_w4a4::make_mxfp8_image(base + down_offset, assignments, Config::intermediate);
+            gate_up.gate_cap = Config::Activation::gate_cap;
+            gate_up.up_cap = Config::Activation::up_cap;
+            visit.mx_gate_up = {gate_up, workspace.bf16.data(), tokens, plan.assignment_rows.data(), 1U, {}, activated};
+            visit.mx_down = {down, workspace.bf16.data(), activated};
+            return grouped_w4a4::fits_mxfp8(visit.mx_gate_up) && grouped_w4a4::fits_mxfp8(visit.mx_down);
+        } else {
+            return false;
+        }
+    }
     return true;
 }
 
@@ -547,7 +586,7 @@ template<class Config, class Backend>
 inline typename Backend::Status enqueue_visit(
     const DevicePlan& plan, std::span<const float> input, std::span<float> output,
     Workspace workspace, const Visit& visit, typename Backend::Stream stream) {
-    const auto& [need, assignments, gate_up, down] = visit;
+    const auto& [need, assignments, gate_up, down, mx_gate_up, mx_down] = visit;
     constexpr unsigned gate_width = 2U * Config::intermediate;
     // A backend whose gate-up reads token rows in place writes the rows x hidden BF16 image of the token rows at
     // workspace.bf16 (the base the plan's gathered addresses are relative to) instead of top_k gathered copies; each
@@ -572,6 +611,20 @@ inline typename Backend::Status enqueue_visit(
                                             // down rows in assignment order: the combine's input rows
                                             workspace.fp32.data()},
                                            stream);
+            if (status != Backend::success) return status;
+            return Config::Combine::launch(
+                {workspace.fp32.data(), Config::hidden, plan.combine_rows.data(), plan.assignment_weights.data(),
+                 plan.rows, Config::top_k, Config::hidden, output.data(), Config::hidden, plan.failure}, stream);
+        }
+    }
+    if constexpr (requires { Backend::quantize_mxfp8; }) {
+        if (plan.activations == grouped_w4a4::Activations::mxfp8) {
+            status = Backend::quantize_mxfp8({input.data(), Config::hidden, nullptr, plan.rows, Config::hidden,
+                                            mx_gate_up.input, plan.failure}, stream);
+            if (status != Backend::success) return status;
+            status = Backend::launch_mxfp8_image(mx_gate_up, stream);
+            if (status != Backend::success) return status;
+            status = Backend::launch_mxfp8_image(mx_down, stream);
             if (status != Backend::success) return status;
             return Config::Combine::launch(
                 {workspace.fp32.data(), Config::hidden, plan.combine_rows.data(), plan.assignment_weights.data(),
@@ -760,7 +813,8 @@ inline typename Backend::Status enqueue_resident(
     grouped_iu4a4::Selection iu4 = {},
     grouped_microscaled::Form form = grouped_microscaled::Form::bf16_tile, bool native_mxfp8 = false) {
     using Planner = typename Backend::template Planner<Config::experts, Config::top_k>;
-    if (form == grouped_microscaled::Form::small_f16 && !admit_small<Config>(layer, matrices))
+    if ((form == grouped_microscaled::Form::small_f16 && !admit_small<Config>(layer, matrices)) ||
+        (activations == grouped_w4a4::Activations::mxfp8 && !admit_mxfp8<Config>(layer, matrices)))
         return Backend::invalid_value;  // before routing or planning is queued
     device_grouped::Args args{};
     if (!prepare_resident<Config, Backend>(layer, rows, route, matrices, csr, out, workspace, args)) {

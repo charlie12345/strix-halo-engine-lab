@@ -594,6 +594,12 @@ cudaError_t dense_big_pack_e4m3_rows(const void* source, std::size_t source_stri
     const auto dst = e4m3_ranges(image.view(), image.failure, rows, padded_k);
     if (!input || !valid_ranges(dst) || std::ranges::any_of(dst, [&](auto r) { return overlaps(r, input); }))
         return cudaErrorInvalidValue;
+    if (image.sticky_failure) {
+        const auto sticky = e4m3_range(image.sticky_failure, 1U, sizeof(unsigned), sizeof(unsigned), alignof(unsigned));
+        if (!sticky || overlaps(sticky, input) ||
+            std::ranges::any_of(dst, [&](auto r) { return overlaps(r, sticky); }))
+            return cudaErrorInvalidValue;
+    }
     if (!dense_big_fast8_supported()) return cudaErrorNotSupported;
     if (auto status = cudaMemsetAsync(image.failure, 0, sizeof(unsigned), stream); status != cudaSuccess) return status;
     const auto grid = static_cast<unsigned>(rows);

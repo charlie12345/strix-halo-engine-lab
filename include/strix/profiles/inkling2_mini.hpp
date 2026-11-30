@@ -271,7 +271,8 @@ inline constexpr std::string_view kMiniVisionRecipe = "inkling2-vision-recipe";
 // Switch: STRIX_INKLING_DECODE_SPLIT=0/1.
 inline constexpr std::string_view kMiniDecodeSplit = "attn.decode.split@1";
 inline constexpr std::string_view kMiniExpertsSp3 = "moe.experts.sp3@1";
-inline constexpr std::array<profile::Lever, 20> kMiniLevers{{
+inline constexpr std::string_view kMiniPromptFp8 = "inkling2-mini-prompt-fp8@1";
+inline constexpr std::array<profile::Lever, 21> kMiniLevers{{
     {kMiniMoeW4a4, "STRIX_INK_MOE_W4A4", "", {"", "r2", "", "iu4"}, "0", profile::Kind::bit_changing,
      {false, true, false, true}, {false, true, false, true}, "r2", "0",
      "FAST r2 (CUDA sm_120, prompt prefill) in the regimes of its sealed promotion band (kMiniLadder); elsewhere the tier "
@@ -389,6 +390,11 @@ inline constexpr std::array<profile::Lever, 20> kMiniLevers{{
                "on re-run (16 / 16)",
      .omit_builtin_fingerprint = true,
      .identity = {{{"0", "v1"}, {"1", "cuda-sm120-prepared-flash-decode-split-d128-v1"}}}},
+    {.name = kMiniPromptFp8, .env = "STRIX_INK_PREFILL_FP8", .option = "", .value = {}, .builtin = "0",
+     .kind = profile::Kind::bit_changing, .ready = {}, .runnable = {false, true, false, true}, .target = "1", .off = "0",
+     .source = "SM120 multi-row prompt: MXFP8 W8A8 with fused SwiGLU quantization and row-scaled FP8 Q/K/V/out. "
+               "Automatic selection requires prefill gate v2 and a workload receipt.",
+     .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "v1"}}}, .omit_builtin_ladder = true},
 }};
 
 // TURBO prefill timing of the iu4 cell on gfx1151 (one node, one binary for the CLI and strix-serve, prompt prefill time

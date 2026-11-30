@@ -110,9 +110,9 @@ void test_controller_planes() {
 // The engine resolves the W4A4 row: an unbound table would ignore STRIX_INK_MOE_W4A4 at every prompt length.
 void test_row() {
     require(mini::kMiniProfile.table.size() == mini::kMiniLevers.size(), "Inkling lever table bound to the engine");
-    require(mini::kMiniProfile.table.size() == 20U,
+    require(mini::kMiniProfile.table.size() == 21U,
             "W4A4, down image, prepared round fold, narrow experts, controller planes, projected-bias, served route, "
-            "screened head, calibrated low-bit, verify rows, speculation, image recipe, block-candidate, three StrixPack rows, folded scale, rows-select, the SP4 fixed-table head and the CUDA decode split");
+            "screened head, calibrated low-bit, verify rows, speculation, image recipe, block-candidate, three StrixPack rows, folded scale, rows-select, the SP4 fixed-table head and the CUDA decode split and FP8 prompt candidate");
     require(mini::kMiniLevers[11].name == mini::kMiniVisionRecipe, "image recipe sits before the block-candidate row");
     require(mini::kMiniLevers[12].name == strix::spec::kBlockDraftLever.name &&
                 mini::kMiniLevers[13].name == strix::weight::kAttentionHeadSP4Lever.name &&
@@ -125,7 +125,7 @@ void test_row() {
     const auto& split = mini::kMiniLevers[19];
     require(split.name == mini::kMiniDecodeSplit && split.kind == profile::Kind::bit_changing &&
                 !split.ready[0] && split.ready[1] && !split.ready[2] && split.ready[3] && split.builtin == "0",
-            "the CUDA decode split row closes the table: bit-changing, ready in FAST and TURBO only, builtin off");
+            "the CUDA decode split row: bit-changing, ready in FAST and TURBO only, builtin off");
     // The speculation row: exact, builtin auto (the default of every tier, legacy identity), off explicit.
     const auto speculation = std::ranges::find_if(mini::kMiniLevers, [](const profile::Lever& lever) {
         return lever.name == mini::kMiniSpeculation;
@@ -160,6 +160,50 @@ void test_row() {
             "the FAST cell is identified by its activation class");
     require(profile::ladder_defect(mini::kMiniProfile).empty(), "Inkling ladder rows are well formed");
     require(lever.runnable[1] && lever.runnable[3] && !lever.runnable[0], "fast/turbo columns runnable");
+}
+
+void test_prompt_fp8_resolution() {
+    using A = strix::moe_core::grouped_w4a4::Activations;
+    const auto& lever = mini::kMiniLevers.back();
+    require(lever.name == mini::kMiniPromptFp8 && lever.builtin == "0" &&
+                std::ranges::none_of(lever.ready, [](bool ready) { return ready; }),
+            "FP8 prompt candidate defaults off until a gate and receipt qualify it");
+    for (const auto tier : {profile::Name::standard, profile::Name::fast, profile::Name::turbo}) {
+        auto in = inputs(tier);
+        const auto incumbent = profile::resolve(mini::kMiniProfile, in);
+        in.env = [](const char* key) -> const char* {
+            return std::strcmp(key, "STRIX_INK_PREFILL_FP8") == 0 ? "0" : nullptr;
+        };
+        require(profile::resolve(mini::kMiniProfile, in).fingerprint() == incumbent.fingerprint(),
+                "explicit off preserves the incumbent profile fingerprint");
+        in.env = [](const char* key) -> const char* {
+            return std::strcmp(key, "STRIX_INK_PREFILL_FP8") == 0 ? "1" : nullptr;
+        };
+        bool refused = false;
+        try {
+            const auto candidate = profile::resolve(mini::kMiniProfile, in);
+            require(mini::admit_mini_moe_w4a4(candidate, "cuda") == A::mxfp8, "FP8 selects the grouped W8A8 trait");
+            require(candidate.qualification() == "unqualified: " + std::string(mini::kMiniPromptFp8) &&
+                        candidate.fingerprint() != incumbent.fingerprint(),
+                    "explicit FP8 selection carries an unqualified numerical identity");
+            bool hip_refused = false;
+            try {
+                static_cast<void>(mini::admit_mini_moe_w4a4(candidate, "hip"));
+            } catch (const std::invalid_argument&) {
+                hip_refused = true;
+            }
+            require(hip_refused, "HIP declines the sm120 prompt FP8 candidate");
+            in.env = [](const char* key) -> const char* {
+                if (std::strcmp(key, "STRIX_INK_PREFILL_FP8") == 0) return "1";
+                return std::strcmp(key, "STRIX_INK_MOE_W4A4") == 0 ? "r2" : nullptr;
+            };
+            require(mini::mini_moe_w4a4_class(profile::resolve(mini::kMiniProfile, in)) == A::mxfp8_r2,
+                    "FP8 preserves the r2 class on NVFP4 layers");
+        } catch (const std::invalid_argument&) {
+            refused = true;
+        }
+        require(refused == (tier == profile::Name::standard), "EXACT refuses the FP8 prompt candidate");
+    }
 }
 
 // Exact and default fast/turbo keep the BF16 tile; an explicit STRIX_INK_MOE_W4A4=1 opts in (receipt unqualified);
@@ -1046,6 +1090,7 @@ void test_served_route() {
 int main() {
     try {
         test_row();
+        test_prompt_fp8_resolution();
         test_exact_decode_launch_switches();
         test_vision_recipe_row();
         test_served_route();

@@ -310,6 +310,14 @@ bool parse_mini_weight_option(MiniWeightOptions& options, std::string_view argum
 inline moe_core::grouped_w4a4::Activations mini_moe_w4a4_class(const profile::Resolution& tier) {
     using A = moe_core::grouped_w4a4::Activations;
     const auto* entry = tier.find(kMiniMoeW4a4);
+    if (const auto* fp8 = tier.find(kMiniPromptFp8); fp8 && fp8->value != "0") {
+        if (fp8->value != "1") throw std::invalid_argument("STRIX_INK_PREFILL_FP8 must be 0 or 1");
+        if (tier.profile != profile::Name::fast && tier.profile != profile::Name::turbo)
+            throw std::invalid_argument("STRIX_INK_PREFILL_FP8=1 requires FAST or TURBO");
+        if (!entry || entry->value == "0") return A::mxfp8;
+        if (entry->value == "r2") return A::mxfp8_r2;
+        throw std::invalid_argument("STRIX_INK_PREFILL_FP8=1 requires STRIX_INK_MOE_W4A4=0 or r2");
+    }
     if (entry == nullptr || entry->value == "0") return A::bf16;
     if (entry->value == "1") return A::nvfp4;
     if (entry->value == "mse") return A::nvfp4_mse;
@@ -649,6 +657,8 @@ inline moe_core::grouped_w4a4::Activations admit_mini_moe_w4a4(moe_core::grouped
                                                                 std::string_view backend) {
     using A = moe_core::grouped_w4a4::Activations;
     if (activations == A::bf16) return activations;
+    if (moe_core::grouped_w4a4::uses_mxfp8(activations) && backend != "cuda")
+        throw std::invalid_argument("STRIX_INK_PREFILL_FP8=1 requires CUDA sm120");
     const bool rotated = activations == A::iu4_rot;
     if (rotated ? backend != "hip" : backend != "cuda")
         throw std::invalid_argument(std::string("STRIX_INK_MOE_W4A4 selects ") +

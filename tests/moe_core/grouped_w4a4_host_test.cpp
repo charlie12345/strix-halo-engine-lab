@@ -6,10 +6,14 @@
 //    a scale word = inputs 16 b ..), give every live (row, output) exactly once, equal (double, same k order) to the scalar
 //    product of the canonical operands; padding rows are zero and never stored.
 #include "moe_core/grouped_w4a4.hpp"
+#include "strix/core/dense_prefill.hpp"
 #include "moe_core/grouped_mxfp8.hpp"
 #include "cuda/core/arch/sm120/grouped_w4a4_layout.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
+#include <limits>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -346,7 +350,101 @@ void measured_tile_policy() {
     check(gw::resolve_tile(incompatible, 100U, receipts, images) == gw::Tile{}, "K tails retain incumbent selection");
 }
 
+namespace {
+
+namespace mx = strix::core::mxfp8_quant;
+
+std::uint8_t reference_scale(float amax) {
+    if (amax == 0.F) return 127U;
+    for (int code = 0; code < 255; ++code)
+        if (std::ldexp(448.0, code - 127) >= static_cast<double>(amax))
+            return static_cast<std::uint8_t>(code);
+    return 254U;
+}
+
+double reference_fp8(unsigned code) {
+    const unsigned exponent = (code / 8U) % 16U, fraction = code % 8U;
+    const double magnitude = exponent == 0U ? std::ldexp(static_cast<double>(fraction), -9)
+                           : std::ldexp(1.0 + static_cast<double>(fraction) / 8.0, static_cast<int>(exponent) - 7);
+    return code < 128U ? magnitude : -magnitude;
+}
+
+std::uint8_t reference_code(float value, std::uint8_t scale) {
+    const double normalized = std::ldexp(static_cast<double>(std::fabs(value)), 127 - static_cast<int>(scale));
+    unsigned best = 0U;
+    for (unsigned code = 1U; code <= 126U; ++code) {
+        const double distance = std::abs(reference_fp8(code) - normalized);
+        const double incumbent = std::abs(reference_fp8(best) - normalized);
+        if (distance < incumbent || (distance == incumbent && code % 2U == 0U)) best = code;
+    }
+    return static_cast<std::uint8_t>(best + (std::signbit(value) ? 128U : 0U));
+}
+
+void mxfp8_vectors() {
+    const auto check_block = [](float amax) {
+        const auto scale = mx::block_scale(amax);
+        check(scale == reference_scale(amax), "UE8M0 scale agrees with exhaustive search");
+        for (unsigned i = 0U; i < 32U; ++i) {
+            const float magnitude = amax * (static_cast<float>(i) / 31.F);
+            const float value = i % 2U == 0U ? -magnitude : magnitude;
+            check(mx::encode(value, scale) == reference_code(value, scale), "E4M3 code agrees with exhaustive search");
+        }
+    };
+    check_block(0.F);
+    check_block(std::numeric_limits<float>::denorm_min());
+    check_block(std::numeric_limits<float>::max());
+    for (int exponent = -135; exponent < 120; ++exponent) {
+        const float boundary = std::ldexp(448.F, exponent);
+        check_block(std::nextafter(boundary, 0.F));
+        check_block(boundary);
+        check_block(std::nextafter(boundary, std::numeric_limits<float>::infinity()));
+    }
+    check(mx::encode(1.0625F, 127U) == 0x38U && mx::encode(1.1875F, 127U) == 0x3aU, "E4M3 half ties round to even");
+    check(mx::encode(-0.F, 127U) == 0x80U, "E4M3 negative zero preserves its sign");
+}
+
+void mxfp8_layout_round_trip() {
+    constexpr unsigned tokens = 3U, assignments = 11U, hidden = 384U, intermediate = 128U;
+    constexpr auto offset = gw::mxfp8_layout(tokens, hidden).bytes;
+    constexpr auto bytes = gw::mxfp8_image_bytes(tokens, assignments, hidden, intermediate);
+    alignas(256) std::array<std::uint8_t, bytes> storage{}, serialized{};
+    const auto test_image = [&](std::size_t start, unsigned rows, unsigned width) {
+        const auto image = gw::make_mxfp8_image(storage.data() + start, rows, width);
+        check(gw::fits_mxfp8_image(image, width) && image.code_row == width && image.scale_row == width / 32U,
+              "MXFP8 image has canonical aligned strides");
+        const auto scale_offset = start + gw::mxfp8_layout(rows, width).scales;
+        for (unsigned row = 0U; row < rows; ++row) {
+            for (unsigned col = 0U; col < width; ++col) {
+                const auto scale = static_cast<std::uint8_t>(124U + (row + col / 32U) % 7U);
+                const auto code = static_cast<std::uint8_t>((row * 67U + col * 3U) % 127U);
+                image.scales[row * image.scale_row + col / 32U] = scale;
+                image.codes[row * image.code_row + col] = code;
+                serialized[scale_offset + row * (width / 32U) + col / 32U] = scale;
+                serialized[start + row * width + col] = code;
+            }
+        }
+    };
+    test_image(0U, tokens, hidden);
+    test_image(offset, assignments, intermediate);
+    check(storage == serialized, "MXFP8 token and assignment images round trip with stable byte offsets");
+
+    std::array<bool, 128U> seen{};
+    for (unsigned byte = 0U; byte < 128U; byte += 4U) {
+        const unsigned src = strix::core::dense_prefill::row_e4m3_logical_column(byte);
+        for (const auto col : {src, src + 1U, src + 8U, src + 9U}) {
+            check(col < seen.size() && !seen[col], "FP8 dense fragment permutation is one-to-one");
+            seen[col] = true;
+        }
+    }
+    check(std::ranges::all_of(seen, [](bool bit) { return bit; }), "FP8 dense fragment permutation covers K128");
+    if (failures == 0) std::puts("MXFP8_HOST scale_vectors and byte_layout PASS");
+}
+
+}  // namespace
+
 int main() {
+    mxfp8_vectors();
+    mxfp8_layout_round_trip();
     admission();
     using strix::moe_core::grouped_mxfp8::activation_exponent;
     check(activation_exponent(0.0F) == -126 && activation_exponent(448.0F) == 0 &&

@@ -413,20 +413,41 @@ public:
         if (iu4 && !moe_iu4_) build_iu4_images();
         iu4_on_ = iu4 && moe_iu4_;
 #else
-        moe_w4a4_ = moe_core::grouped_w4a4::w4a4_gate_up(activations);
+        namespace grouped = moe_core::grouped_w4a4;
+        const bool mx = grouped::uses_mxfp8(activations);
+        if (mx && (!cuda_core::dense_big_fast8_supported() || weights_.narrow_experts() || weights_.compact() ||
+                   weights_.attention_certificate().route(core::Bf16Operand::bf16_exact) != core::Bf16Operand::bf16_exact))
+            throw std::invalid_argument("STRIX_INK_PREFILL_FP8=1 requires sm120, checkpoint experts and BF16 attention weights");
+        const bool enabled = mx || moe_core::grouped_w4a4::w4a4_gate_up(activations);
+        if (enabled) {
+            std::array<bool, kPhysicalLayers> admitted{};
+            for (unsigned layer = 0; layer < kPhysicalLayers; ++layer) {
+                const auto experts = weights_.experts(layer);
+                const auto kind = grouped::for_weight_format(activations, weights_.expert_format(layer));
+                const bool mx_layer = kind == grouped::Activations::mxfp8;
+                admitted[layer] = mx_layer ? mini_grouped::admit_mxfp8<MiniMoeConfig>(layer, experts)
+                    : grouped::w4a4_gate_up(kind) && mini_grouped::admit_w4a4<MiniMoeConfig>(layer, experts);
+                if (mx_layer && !admitted[layer])
+                    throw std::invalid_argument("Inkling 2 Mini: MXFP8 expert bank does not fit the prefill tile");
+            }
+            const auto bytes = mini_moe_nvfp4_image_bytes(max_rows_, activations);
+            std::unique_ptr<mini_gpu::Buffer<std::uint8_t>> image;
+            if (!moe_nvfp4_ || moe_nvfp4_->span().size() < bytes)
+                image = std::make_unique<mini_gpu::Buffer<std::uint8_t>>(bytes);
+            if (mx && !prompt_fp8_) build_prompt_fp8();
+            if (image) moe_nvfp4_ = std::move(image);
+            moe_w4a4_layer_ = admitted;
+        }
+        moe_w4a4_ = enabled;
         moe_w4a4_class_ = activations;
-        if (!moe_w4a4_) return;
-        for (unsigned layer = 0; layer < kPhysicalLayers; ++layer)
-            moe_w4a4_layer_[layer] = mini_grouped::admit_w4a4<MiniMoeConfig>(layer, weights_.experts(layer));
-        // The shared dispatch refuses an image too small for the selected class.
-        const auto bytes = mini_moe_nvfp4_image_bytes(max_rows_, activations);
-        if (!moe_nvfp4_ || moe_nvfp4_->span().size() < bytes) moe_nvfp4_.emplace(bytes);
 #endif
     }
 
 #if !defined(__HIPCC__)
     [[nodiscard]] moe_core::grouped_w4a4::Activations moe_w4a4_class(unsigned layer) const noexcept {
-        return moe_w4a4_ && moe_w4a4_layer_[layer] ? moe_w4a4_class_ : moe_core::grouped_w4a4::Activations::bf16;
+        namespace grouped = moe_core::grouped_w4a4;
+        return moe_w4a4_ && moe_w4a4_layer_[layer]
+            ? grouped::for_weight_format(moe_w4a4_class_, weights_.expert_format(layer)) : grouped::Activations::bf16;
     }
 #endif
 
@@ -744,7 +765,16 @@ public:
         if (active > storage.size() && host_flags_.size() < active) host_flags_.resize(active);
         const auto flags = active > storage.size() ? std::span(host_flags_).first(active) : std::span(storage).first(active);
         mini_gpu::copy(flags.data(), flags_.data(), flags.size_bytes(), mini_gpu::device_to_host, stream_);
+#if !defined(__HIPCC__)
+        unsigned fp8_failure = 0U;
+        if (prompt_fp8_chunk())
+            mini_gpu::copy(&fp8_failure, prompt_fp8_->activation.sticky_failure, sizeof(fp8_failure),
+                           mini_gpu::device_to_host, stream_);
+#endif
         mini_gpu::synchronize(stream_);
+#if !defined(__HIPCC__)
+        if (fp8_failure != 0U) throw std::runtime_error("Inkling 2 Mini: nonfinite FP8 attention activation");
+#endif
         if (std::ranges::any_of(flags, [](unsigned flag) { return flag != 0U; }))
             throw std::runtime_error("Inkling 2 Mini: device rejected a route or an attention row");
     }
@@ -1115,7 +1145,14 @@ private:
         // Producer-backed operands: the attention inputs are rmsnorm_bf16 rows and the output projection reads the
         // BF16 gated product, so the linears declare bf16_exact (one plane, same bits) where the staged attention
         // weights are certified (finite, ranges kept finite); otherwise they keep FP32 operands (three planes).
-        const detail::MiniPreparedCudaBackend native = attention_operand_backend();
+        auto native = attention_operand_backend();
+        std::optional<detail::MiniE4m3Prefill> fp8_plan;
+        if (prompt_fp8_chunk()) {
+            fp8_plan.emplace(detail::MiniE4m3Prefill{
+                attn_core::kPromptFp8Qualification, prompt_fp8_->bindings[visit.physical_layer], prompt_fp8_->activation,
+                2U, max_rows_, prompt_fp8_->max_width});
+            native.e4m3 = &*fp8_plan;
+        }
         const detail::MiniResidentGqaBackend<> adapter{native, gate_order_null_ ? &null_applications_ : nullptr};
         // One-row decode over native BF16 weights with a rows profile issues the
         // projection groups as one grouped rows call at the first round (the
@@ -1519,7 +1556,8 @@ private:
                                          moe_nan_seen_ ? moe_nan_seen_->data() : nullptr};
 #else
         using A = moe_core::grouped_w4a4::Activations;
-        const auto activations = chunk_w4a4_ ? moe_w4a4_class(layer) : A::bf16;
+        const auto selected = chunk_w4a4_ ? moe_w4a4_class(layer) : A::bf16;
+        const auto activations = selected == A::mxfp8 && rows <= 1U ? A::bf16 : selected;
         const MiniMoeWorkspace workspace{moe_bf16_.span(), moe_fp32_.span(), {},
                                          activations != A::bf16 ? moe_nvfp4_->span() : std::span<std::uint8_t>{}};
 #endif
@@ -1559,6 +1597,76 @@ private:
     }
 
 private:
+#if !defined(__HIPCC__)
+    [[nodiscard]] bool prompt_fp8_chunk() const noexcept {
+        return chunk_rows_ > 1U && chunk_w4a4_ && moe_core::grouped_w4a4::uses_mxfp8(moe_w4a4_class_);
+    }
+
+    struct PromptFp8Weights {
+        using Binding = core::PreparedBf16Projection<cuda_core::DenseE4m3Image>;
+        static constexpr auto kRoles = attn_core::kPromptFp8Roles.size();
+        static constexpr auto kWeightFlags = kPhysicalLayers * kRoles;
+
+        PromptFp8Weights(std::size_t code_count, std::size_t scale_count, unsigned rows, unsigned width)
+            : weight_codes(code_count), weight_scales(scale_count), weight_failures(kWeightFlags),
+              activation_codes(std::size_t{rows} * width), activation_scales(rows), activation_failures(2U),
+              activation{activation_codes.data(), activation_scales.data(), activation_failures.data(), width, sizeof(float),
+                         activation_failures.data() + 1U}, max_width(width) {}
+
+        mini_gpu::Buffer<std::uint8_t> weight_codes;
+        mini_gpu::Buffer<float> weight_scales;
+        mini_gpu::Buffer<unsigned> weight_failures;
+        mini_gpu::Buffer<std::uint8_t> activation_codes;
+        mini_gpu::Buffer<float> activation_scales;
+        mini_gpu::Buffer<unsigned> activation_failures;
+        cuda_core::DenseE4m3Image activation;
+        unsigned max_width;
+        std::array<std::array<Binding, kRoles>, kPhysicalLayers> bindings{};
+    };
+
+    void build_prompt_fp8() {
+        namespace fp8 = core::dense_prefill;
+        std::size_t code_count = 0U, scale_count = 0U;
+        unsigned widest = 0U;
+        for (const auto role : attn_core::kPromptFp8Roles) {
+            const auto spec = mini_attention_projection_spec(role);
+            const auto pitch = fp8::row_e4m3_padded_k(spec.input_width);
+            code_count += pitch * spec.output_width;
+            scale_count += spec.output_width;
+            widest = std::max(widest, static_cast<unsigned>(pitch));
+        }
+        auto packed = std::make_unique<PromptFp8Weights>(code_count * kPhysicalLayers, scale_count * kPhysicalLayers,
+                                                         max_rows_, widest);
+        auto* codes = packed->weight_codes.data();
+        auto* scales = packed->weight_scales.data();
+        auto* weight_failure = packed->weight_failures.data();
+        for (unsigned layer = 0; layer < kPhysicalLayers; ++layer) {
+            const auto prefix = "layers." + std::to_string(layer) + ".";
+            auto& bindings = packed->bindings[layer];
+            for (std::size_t i = 0; i < bindings.size(); ++i) {
+                const auto spec = mini_attention_projection_spec(attn_core::kPromptFp8Roles[i]);
+                const auto matrix = weights_.bf16(prefix + std::string(spec.tensor_suffix));
+                if (matrix.size() != std::size_t{spec.input_width} * spec.output_width)
+                    throw std::invalid_argument("Inkling 2 Mini: invalid FP8 attention source extent");
+                const auto pitch = fp8::row_e4m3_padded_k(spec.input_width);
+                const cuda_core::DenseE4m3Image image{codes, scales, weight_failure++, pitch, sizeof(float)};
+                check(cuda_core::dense_big_pack_e4m3_rows(matrix.data(), std::size_t{spec.input_width} * sizeof(std::uint16_t),
+                    lowprec::Format::bf16, spec.output_width, spec.input_width, image, stream_));
+                bindings[i] = {matrix.data(), spec.output_width, spec.input_width, image};
+                codes += pitch * spec.output_width;
+                scales += spec.output_width;
+            }
+        }
+        std::array<unsigned, PromptFp8Weights::kWeightFlags> failures{};
+        mini_gpu::copy(failures.data(), packed->weight_failures.data(), sizeof(failures), mini_gpu::device_to_host, stream_);
+        mini_gpu::synchronize(stream_);
+        if (std::ranges::any_of(failures, [](unsigned flag) { return flag != 0U; }))
+            throw std::invalid_argument("Inkling 2 Mini: nonfinite FP8 attention weights");
+        prompt_fp8_ = std::move(packed);
+    }
+
+    std::unique_ptr<PromptFp8Weights> prompt_fp8_;
+#endif
 #if defined(__HIPCC__)
     // Rotated images of both expert projections of every admitted layer (gate/up in the paired column order), built once
     // from the resident matrices; a layer whose matrices do not sit at one code stride keeps the BF16 tile.
@@ -1621,11 +1729,15 @@ private:
         lowbit_chunk_ = lowbit_applies(weight_kind, rows) &&
                         (!weights_.bf16_bound() || decode_cohort_width == 0U ||
                          mini_lowbit_receipt_width(decode_cohort_width));
-        route_ = mini_resident_chunk_route(kind, rows, packed_decode_, moe_w4a4_bound(), cohort_rows_, grouped_prefill_);
+        bool grouped_low_bit = moe_w4a4_bound();
+#if !defined(__HIPCC__)
+        if (moe_w4a4_class_ == moe_core::grouped_w4a4::Activations::mxfp8 && rows <= 1U) grouped_low_bit = false;
+#endif
+        route_ = mini_resident_chunk_route(kind, rows, packed_decode_, grouped_low_bit, cohort_rows_, grouped_prefill_);
 #if defined(__HIPCC__)
         chunk_iu4_ = iu4_on_ && kind == MiniAppendKind::prefill && rows > 1U;
 #else
-        chunk_w4a4_ = mini_w4a4_rows(moe_w4a4_, kind);
+        chunk_w4a4_ = mini_w4a4_rows(grouped_low_bit, kind);
 #endif
         route_flag_rows_ = route_.packed_moe ? rows : 1U;
         chunk_rows_ = rows;
@@ -1633,6 +1745,10 @@ private:
 
     void clear_flags() {
         mini_gpu::clear(flags_.data(), active_flags().size_bytes(), stream_);
+#if !defined(__HIPCC__)
+        if (prompt_fp8_chunk())
+            mini_gpu::clear(prompt_fp8_->activation.sticky_failure, sizeof(unsigned), stream_);
+#endif
     }
 
     [[nodiscard]] std::span<unsigned> active_flags() {
@@ -1819,7 +1935,7 @@ private:
     std::uint64_t projected_dispatches_ = 0;  // projected-bias appends submitted (projected_attention_dispatches)
     moe_core::grouped_w4a4::Activations moe_w4a4_class_ = moe_core::grouped_w4a4::Activations::nvfp4;
     std::array<bool, kPhysicalLayers> moe_w4a4_layer_{};
-    std::optional<mini_gpu::Buffer<std::uint8_t>> moe_nvfp4_;
+    std::unique_ptr<mini_gpu::Buffer<std::uint8_t>> moe_nvfp4_;
 #else
     bool moe_iu4_ = false, iu4_on_ = false, chunk_iu4_ = false;  // images built, class selected, this chunk
     std::array<moe_core::grouped_iu4a4::LayerImages, kPhysicalLayers> iu4_images_{};

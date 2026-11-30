@@ -1726,12 +1726,15 @@ void enumerate(const p::Engine& registered, EnumerationCount& count) {
             for (std::size_t j = 0; j < rows.size(); ++j) {
                 // The value lever j is spelled with in this key, and its declared identity entry.
                 const std::string spelled = j < i ? arms.values[t][j] : j == i ? arms.values[below][j] : arms.incumbent[t][j];
-                auto renamed = arms;
-                for (auto& entry : renamed.identities[j])
-                    if (entry.value == spelled) entry.identity = keep(std::string(entry.identity) + "-other");
-                r = receipt;
-                r.over = keep(renamed.over(tier, lever.name, wanted));
-                inert(r, "lever " + std::string(rows[j].name) + " at another identity");
+                const bool omitted = arms.omitted(j, spelled);
+                if (!omitted) {
+                    auto renamed = arms;
+                    for (auto& entry : renamed.identities[j])
+                        if (entry.value == spelled) entry.identity = keep(std::string(entry.identity) + "-other");
+                    r = receipt;
+                    r.over = keep(renamed.over(tier, lever.name, wanted));
+                    inert(r, "lever " + std::string(rows[j].name) + " at another identity");
+                }
                 auto revalued = arms;
                 for (auto& entry : revalued.identities[j])
                     if (entry.value == spelled) entry.value = "zz-other";
@@ -1740,6 +1743,8 @@ void enumerate(const p::Engine& registered, EnumerationCount& count) {
                 r = receipt;
                 r.over = keep(revalued.over(tier, lever.name, wanted));
                 inert(r, "lever " + std::string(rows[j].name) + " at another value");
+                // Omitted off values do not have an identity in this key.
+                if (omitted) continue;
                 // Run side: the table declares another identity for that spelled value (a new implementation).
                 auto table = rows;
                 for (auto& entry : table[j].identity)

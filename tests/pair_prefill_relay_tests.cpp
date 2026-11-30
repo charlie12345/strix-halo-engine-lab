@@ -104,6 +104,11 @@ void visit_state_regions_cover_state() {
             std::uint64_t want = kv_rows * layout.kv.width * 2U * 2U + (layout.convolution_elements(0) +
                                                                        layout.convolution_elements(1)) * 4U;
             check(strix::session::visit_state_bytes(plan, v, committed) == want, "visit state bytes");
+            const auto full_rows = layout.kv.ring != 0U ? layout.kv_rows : last;
+            const auto histories = (layout.convolution_elements(0) + layout.convolution_elements(1)) * 4U;
+            check(strix::session::visit_state_bytes(plan, v, committed, false) ==
+                      std::uint64_t{full_rows} * layout.kv.width * 4U + histories,
+                  "relay off switch restores the full ring image");
             // Every exported KV element is the slot of a live position, each live position once per plane.
             std::array<std::vector<unsigned>, 2> seen;
             for (const auto& r : regions) {

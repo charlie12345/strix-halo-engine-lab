@@ -305,12 +305,14 @@ public:
     [[nodiscard]] auto stream() { return stream_.get(); }
     [[nodiscard]] unsigned committed() { return slots_.front()->state().committed(); }
     // One visit's persistent state (session::visit_state_regions at the committed frontier) to / from host bytes.
-    [[nodiscard]] std::uint64_t visit_state_bytes(unsigned visit) {
-        return session::visit_state_bytes(layout_, mini_schedule().at(visit), committed());
+    [[nodiscard]] std::uint64_t visit_state_bytes(unsigned visit, bool live_ring_only = true) {
+        return session::visit_state_bytes(layout_, mini_schedule().at(visit), committed(), live_ring_only);
     }
-    void export_visit_state(unsigned visit, std::span<std::byte> out) { move_visit_state(visit, out.data(), out.size(), true); }
-    void import_visit_state(unsigned visit, std::span<const std::byte> in) {
-        move_visit_state(visit, const_cast<std::byte*>(in.data()), in.size(), false);
+    void export_visit_state(unsigned visit, std::span<std::byte> out, bool live_ring_only = true) {
+        move_visit_state(visit, out.data(), out.size(), true, live_ring_only);
+    }
+    void import_visit_state(unsigned visit, std::span<const std::byte> in, bool live_ring_only = true) {
+        move_visit_state(visit, const_cast<std::byte*>(in.data()), in.size(), false, live_ring_only);
     }
     // Self-cut identity: every KV slot of the visit (the whole ring / cache, not only the exported rows) and every
     // history row become NaN bf16 / FP32 images, so a read of a slot the relay does not carry shows as a difference.
@@ -2247,8 +2249,8 @@ private:
         return mini_group_refusal(facts);
     }
 
-    void move_visit_state(unsigned visit, std::byte* host, std::size_t bytes, bool save) {
-        const auto regions = session::visit_state_regions(layout_, mini_schedule().at(visit), committed());
+    void move_visit_state(unsigned visit, std::byte* host, std::size_t bytes, bool save, bool live_ring_only) {
+        const auto regions = session::visit_state_regions(layout_, mini_schedule().at(visit), committed(), live_ring_only);
         auto& slot = *slots_.front();
         const auto planes = slot.planes();
         const auto history = slot.history();

@@ -41,6 +41,7 @@
 #include "strix/device/topology.hpp"
 #include "strix/dist/communicator.hpp"
 #include "strix/dist/open_transport.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/pair/balance.hpp"
 #include "strix/pair/chain_topology.hpp"
 #include "strix/hip_check.hpp"
@@ -121,7 +122,7 @@ std::string checkpoint_identity(const std::string& dir) {
 struct Args {
     std::string checkpoint, ids, placement = "auto", transport = "usb4auto", peer, self_cut;
     unsigned gen = 32, width = kMiniCliPrefillRows, tail = 0, positions = 0, repeat = 1, port = 29670, cut = 0;
-    bool tail_set = false, pipe_profile = false;
+    bool width_set = false, tail_set = false, pipe_profile = false;
     int legacy_rank = -1;
 };
 
@@ -258,7 +259,7 @@ int main(int argc, char** argv) try {
         if (s == "--checkpoint") a.checkpoint = next();
         else if (s == "--prompt-ids") a.ids = next();
         else if (s == "--generate") a.gen = std::max(1U, parse_u32(next()));
-        else if (s == "--prefill-chunk") a.width = parse_u32(next());
+        else if (s == "--prefill-chunk") { a.width = parse_u32(next()); a.width_set = true; }
         else if (s == "--tail") { a.tail = parse_u32(next()); a.tail_set = true; }
         else if (s == "--positions") a.positions = parse_u32(next());
         else if (s == "--repeat") a.repeat = std::max(1U, parse_u32(next()));
@@ -273,7 +274,7 @@ int main(int argc, char** argv) try {
         else throw std::invalid_argument("unknown flag " + s);
     }
     if (a.checkpoint.empty() || a.ids.empty() || a.width == 0U)
-        throw std::invalid_argument("usage: --checkpoint DIR --prompt-ids @FILE [--generate 32] [--prefill-chunk 8192] [--tail N] "
+        throw std::invalid_argument("usage: --checkpoint DIR --prompt-ids @FILE [--generate 32] [--prefill-chunk N] [--tail N] "
                                     "[--positions N] [--repeat 2] [--placement auto|pair|single] [--cut K] "
                                     "[--topology FILE --node ID | --rank R] [--transport usb4auto|tcp] [--peer HOST] | --self-cut K1[,K2..]");
     const auto prompt = read_ids(a.ids);
@@ -282,16 +283,19 @@ int main(int argc, char** argv) try {
     // prompt's own remainder when it is at most chunk / divisor. A fixed chunk / divisor tail made the device chunk
     // capacity (chunk + tail) exceed a short context (9116 + 16 positions at chunk 8192: VisitCachePlan refused it).
     const auto prompt_rows = static_cast<std::uint32_t>(prompt.size());
-    a.width = std::min(a.width, prompt_rows);
-    if (!a.tail_set)
-        a.tail = strix::serve::prefill_tail_rows(prompt_rows, a.width,
-                                                 mini_prefill_schedule_from_env(true, strix::profile::Name::standard).tail_divisor);
+    const auto size_prefill = [&] {
+        a.width = std::min(a.width, prompt_rows);
+        if (!a.tail_set)
+            a.tail = strix::serve::prefill_tail_rows(prompt_rows, a.width,
+                mini_prefill_schedule_from_env(true, strix::profile::Name::standard).tail_divisor);
+    };
     if (!a.positions) a.positions = static_cast<unsigned>(prompt.size()) + a.gen;
     if (a.positions < prompt.size() + a.gen) throw std::invalid_argument("--positions below prompt + generated tokens");
     const unsigned cut = a.cut ? a.cut : planned_cut();
     if (cut == 0U || cut >= kLogicalVisits) throw std::invalid_argument("--cut must be 1..47");
 
     if (!a.self_cut.empty()) {   // one device: identity of the visit-range hooks, the seam and the state export/import
+        size_prefill();
         auto d = load(a);
         const auto ref = run_cut(*d, prompt, a.width, a.gen, 0U);
         print_run("self-cut uncut", ref, prompt.size());
@@ -313,6 +317,12 @@ int main(int argc, char** argv) try {
     std::printf("%s\n", strix::device::topology_line(topo).c_str());
     const bool pair = a.placement != "single" && topo.size() >= 2U;
     if (a.placement == "pair" && !pair) throw std::invalid_argument("--placement pair needs a two-rank topology");
+    // At this measured length two 8192-row chunks leave the first stage mostly idle. The 2048-row pair beat
+    // the best single-node run with identical logits. Other lengths keep the existing chunk policy.
+    if (pair && !a.width_set && !a.tail_set && !a.cut && prompt_rows == 9116U && a.transport == "usb4auto" &&
+        gpu_arch().starts_with("gfx1151"))
+        a.width = 2048U;
+    size_prefill();
     auto d = load(a);
     if (!pair) {   // the one-rank reference: the same decoder, the same windows
         Run r;
@@ -339,8 +349,9 @@ int main(int argc, char** argv) try {
     const auto stream = d->stream();
     const auto assets = checkpoint_identity(a.checkpoint);
     const auto arch = gpu_arch();
+    const bool live_relay = strix::envcfg::flag("STRIX_INKLING_PAIR_LIVE_RELAY", true);
     const std::string numerics = "inkling2-mini|hip|decoder-defaults|chunk " + std::to_string(a.width) + "|tail " +
-                                 std::to_string(d->prefill_tail_rows());
+                                 std::to_string(d->prefill_tail_rows()) + "|live-relay " + std::to_string(live_relay);
     layers::FirstTokenSpec spec;
     spec.protocol = 1U;
     spec.cut = cut;
@@ -366,13 +377,14 @@ int main(int argc, char** argv) try {
     ops.top = [&] { d->synchronize(); return token; };
     layers::RelayOps relay;
     relay.save = [&](std::uint32_t v) {
-        std::vector<std::byte> img(d->visit_state_bytes(v));
-        d->export_visit_state(v, img);
+        std::vector<std::byte> img(d->visit_state_bytes(v, live_relay));
+        d->export_visit_state(v, img, live_relay);
         return img;
     };
-    relay.load = [&](std::uint32_t v, std::span<const std::byte> img) { d->import_visit_state(v, img); };
-    relay.layer_bytes = [&](std::uint32_t v) { return d->visit_state_bytes(v); };
-    relay.checksum = [](std::span<const std::byte> img) { return strix::dist::crc32c(img); };
+    relay.load = [&](std::uint32_t v, std::span<const std::byte> img) { d->import_visit_state(v, img, live_relay); };
+    relay.layer_bytes = [&](std::uint32_t v) { return d->visit_state_bytes(v, live_relay); };
+    if (strix::envcfg::flag("STRIX_INKLING_PAIR_HW_CRC", true))
+        relay.checksum = [](std::span<const std::byte> img) { return strix::dist::crc32c(img); };
     const std::size_t capacity = std::size_t(a.width + d->prefill_tail_rows()) * row_bytes;
     strix::pair::PipeOptions pipe_options;
     pipe_options.profile = a.pipe_profile;

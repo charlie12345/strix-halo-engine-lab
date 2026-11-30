@@ -246,13 +246,16 @@ struct VisitStateRegion {
     constexpr std::uint64_t bytes() const { return elements * element_bytes; }
 };
 template <class Plan>
-std::vector<VisitStateRegion> visit_state_regions(const Plan& plan, typename Plan::Visit visit, unsigned committed) {
+std::vector<VisitStateRegion> visit_state_regions(const Plan& plan, typename Plan::Visit visit, unsigned committed,
+                                                 bool live_ring_only = true) {
     if (!plan.valid(visit)) throw std::invalid_argument("visit state regions: invalid visit");
     const auto& layout = plan.visit(visit);
     std::vector<VisitStateRegion> out;
     const std::uint64_t width = layout.kv.width;
-    const std::uint64_t p1 = layout.kv.ring != 0U ? committed : std::min<std::uint64_t>(committed, layout.kv_rows);
-    const std::uint64_t p0 = layout.kv.ring != 0U && layout.window != 0U && p1 > layout.window ? p1 - layout.window : 0U;
+    const bool ring = layout.kv.ring != 0U;
+    const std::uint64_t p1 = ring ? (live_ring_only ? committed : layout.kv_rows)
+                                  : std::min<std::uint64_t>(committed, layout.kv_rows);
+    const std::uint64_t p0 = ring && live_ring_only && layout.window != 0U && p1 > layout.window ? p1 - layout.window : 0U;
     const auto spans = attn::cache_rows::slot_spans(layout.kv, p0, p1);
     for (const auto plane : {VisitStatePlane::keys, VisitStatePlane::values})
         for (unsigned i = 0; i < spans.count; ++i)
@@ -265,9 +268,9 @@ std::vector<VisitStateRegion> visit_state_regions(const Plan& plan, typename Pla
     return out;
 }
 template <class Plan>
-std::uint64_t visit_state_bytes(const Plan& plan, typename Plan::Visit visit, unsigned committed) {
+std::uint64_t visit_state_bytes(const Plan& plan, typename Plan::Visit visit, unsigned committed, bool live_ring_only = true) {
     std::uint64_t total = 0;
-    for (const auto& r : visit_state_regions(plan, visit, committed)) total += r.bytes();
+    for (const auto& r : visit_state_regions(plan, visit, committed, live_ring_only)) total += r.bytes();
     return total;
 }
 

@@ -127,7 +127,8 @@ inline MiniServeCohort make_mini_device_cohort(
         // only (the command line's chunk); a smaller candidate runs the held-back route (whose bits do not depend on
         // the chunk), so the command line's chunk never costs a session slot.
         std::uint64_t incumbent_free = 0, incumbent_slot_bytes = 0, incumbent_plane = 0;
-        const auto ladder = mini_served_chunk_ladder(opt.prefill_rows, opt.prefill_fallback_rows);
+        const auto ladder = mini_served_chunk_ladder(opt.prefill_rows, opt.prefill_fallback_rows,
+                                                      mini_prefill_chunk_intermediate(kServeHip, opt.tier));
         const auto load = [&](std::uint32_t chunk, bool last) {
             const bool route = opt.served_cli_route && chunk == ladder.rows[0];
             const bool wants_windows = opt.speculation && !spec_blocked;

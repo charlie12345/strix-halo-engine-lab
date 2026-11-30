@@ -558,6 +558,7 @@ int main(int argc, char** argv) {
         // The implicit chunk's pressure fallback of this backend and profile (shared load; never an explicit chunk).
         family.prefill_chunk_fallback = mini_cli_prefill_fallback_rows(
             cli::kMiniHipSchedule ? MiniPrefillBackend::hip : MiniPrefillBackend::cuda, options.tier.profile);
+        family.prefill_chunk_intermediate = mini_prefill_chunk_intermediate(cli::kMiniHipSchedule, options.tier.profile);
         // The serial CLI resolves its one lane at load using prompt + generated positions. A gate knows its
         // resident context from the manifest. CUDA step routing precedes serial loading and has no banded CUDA row.
         struct ResolvedWeights {

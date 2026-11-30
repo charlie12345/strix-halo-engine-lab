@@ -115,6 +115,13 @@ tolerant reader (`head_row_tolerant`): the one-row tail also runs on the WMMA / 
 attention, at the row's own position. Committed KV, packs and emitted ids are unchanged; the drafter's input row
 is computed in a one-row call. `STRIX_G4_PREFILL_DRAFT_TAIL=0` keeps the full stack for such a pass.
 
+On the single-device `g4-wmma-pf-v1` plus flash route, the coordinator defers
+the MTP hidden row while more than the anchor remains in the prompt. Those
+chunks stop at K/V or the deepest tap. The last evaluated prompt rows supply
+the drafter's state before it proposes. Set `STRIX_G4_PREFILL_DEFER_DRAFT_HIDDEN=0`
+at startup to request the hidden row per chunk. Backend identity reports
+`prefill_defer_draft_hidden`; request receipts count `defer_draft_hidden` chunks.
+
 Canonical attention evaluates the whole chunk with the kernels in
 `canonical.hip`, byte-identical to the target's `gpu::attention` called row by
 row (`STRIX_G4_PREFILL_CANON_KERNEL=0` restores the per-eight-row loop over that

@@ -46,6 +46,7 @@ public:
     LinearView resident_head(LinearView source) const override { return backend_->resident_head(source); }
     std::size_t prefill_chunk_rows() const override { return backend_->prefill_chunk_rows(); }
     bool prefill_matches_decode() const override { return backend_->prefill_matches_decode(); }
+    bool defer_prefill_draft_hidden() const override { return backend_->defer_prefill_draft_hidden(); }
     PrefillRows prefill_rows(KvTxn& transaction, std::span<const std::uint32_t> tokens, HiddenDemand hidden, bool taps) override {
         return backend_->prefill_rows(transaction,tokens,hidden,taps);
     }

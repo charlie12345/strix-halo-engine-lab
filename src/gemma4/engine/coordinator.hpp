@@ -99,6 +99,8 @@ public:
     // for a prefill whose arithmetic differs from decode (an int8-activation decode beside an FP32 prefill, a WMMA
     // prefill identity): the coordinator keeps prompt chunk boundaries independent of scheduling.
     [[nodiscard]] virtual bool prefill_matches_decode() const { return false; }
+    // A qualified many-row route can defer a drafter's replaceable hidden row until later prompt rows.
+    [[nodiscard]] virtual bool defer_prefill_draft_hidden() const { return false; }
     virtual PrefillRows prefill_rows(KvTxn& transaction, std::span<const std::uint32_t> tokens, HiddenDemand hidden, bool taps) {
         (void)transaction; (void)tokens; (void)hidden; (void)taps;
         throw std::logic_error("backend has no many-row prefill");

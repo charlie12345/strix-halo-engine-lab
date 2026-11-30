@@ -577,6 +577,8 @@ std::shared_ptr<PrefixSnapshot> Coordinator::snapshot(std::size_t slot) const {
     const auto& s = *slots_.at(slot);
     const auto F = s.state->frontier();
     if (!F || s.out.status == Status::failed) return nullptr;
+    const bool needs_hidden = demand(s) != HiddenDemand::none;
+    if (needs_hidden && s.last_hidden.empty()) return nullptr;
     auto state = s.state->fork(std::uint32_t(F));
     if (!state) return nullptr;
     auto out = std::make_shared<PrefixSnapshot>();
@@ -586,7 +588,7 @@ std::shared_ptr<PrefixSnapshot> Coordinator::snapshot(std::size_t slot) const {
     for (std::size_t i = 0; out->tokens.size() < F; ++i) out->tokens.push_back(s.out.ids.at(i));
     out->state = std::move(state);
     out->prefill_written = s.out.prefill_frontier == F;
-    if (s.draft && s.draft->hidden_demand() != HiddenDemand::none) out->hidden = s.last_hidden;
+    if (needs_hidden) out->hidden = s.last_hidden;
     return out;
 }
 std::shared_ptr<PrefixSnapshot> Coordinator::turn_snapshot(std::size_t slot) const {
@@ -698,12 +700,19 @@ bool Coordinator::advance(std::span<const LaneAdvance> lanes, bool subset) {
             // other prompt streams sit this step out (scheduling only: rows and their order per stream are unchanged).
             // PREFILL_BATCH: streams whose chunks fit join one call (one weight pass for all of them); without it each
             // stream's chunk is its own call.
-            struct Chunk { std::size_t slot = 0; std::unique_ptr<KvTxn> tx; std::uint64_t position = 0; std::size_t rows = 0; };
+            struct Chunk {
+                std::size_t slot;
+                std::unique_ptr<KvTxn> tx;
+                std::uint64_t position;
+                std::size_t rows;
+                HiddenDemand hidden;
+            };
             std::vector<std::vector<Chunk>> calls;
             std::size_t cursor = prefill_cursor_, decoding = 0;
             for (const auto& p : slots_)
                 if (p->out.status == Status::running && p->prompt_processed+1 >= p->request.prompt.size()) ++decoding;
             const bool batching = prefill_batch_enabled() && backend_.prefill_batch_supported();
+            const bool defer_hidden = backend_.defer_prefill_draft_hidden();
             // A pass's rows share the linears; where prefill and decode arithmetic differ, a segment of <= 8 rows
             // would take another kernel than alone, so only longer segments share a call there.
             const auto joinable = [&](std::size_t n) { return backend_.prefill_matches_decode() || n > 8; };
@@ -726,7 +735,9 @@ bool Coordinator::advance(std::span<const LaneAdvance> lanes, bool subset) {
                 if (!join) calls.emplace_back();
                 auto tx = s.state->begin();
                 require(tx->frontier() == position, "prefill transaction frontier");
-                calls.back().push_back({i,std::move(tx),position,n});
+                const auto hidden = prefill_liveness::prompt_chunk_hidden_demand(
+                    demand(s),s.request.prompt.size()-s.prompt_processed-n,defer_hidden);
+                calls.back().push_back({i,std::move(tx),position,n,hidden});
                 cursor = i+1;
             }
             for (auto& call : calls) {
@@ -746,7 +757,7 @@ bool Coordinator::advance(std::span<const LaneAdvance> lanes, bool subset) {
                 bool any_taps = false;
                 for (const auto& c : call) {
                     const auto& s = *slots_[c.slot];
-                    any_hidden = merge(any_hidden,demand(s)); any_taps |= s.draft && s.draft->wants_taps();
+                    any_hidden = merge(any_hidden,c.hidden); any_taps |= s.draft && s.draft->wants_taps();
                 }
                 const auto call_start = Clock::now();
                 if (call.size() > 1) {
@@ -760,13 +771,13 @@ bool Coordinator::advance(std::span<const LaneAdvance> lanes, bool subset) {
                         for (const auto& c : call) {
                             const auto& s = *slots_[c.slot];
                             results.push_back(backend_.prefill_rows(*c.tx,{s.request.prompt.data()+s.prompt_processed,c.rows},
-                                demand(s),s.draft && s.draft->wants_taps()));
+                                c.hidden,s.draft && s.draft->wants_taps()));
                         }
                     require(results.size() == call.size(), "backend batched prefill returned another segment count");
                 } else {
                     const auto& s = *slots_[call.front().slot];
                     results.push_back(backend_.prefill_rows(*call.front().tx,{s.request.prompt.data()+s.prompt_processed,call.front().rows},
-                        demand(s),s.draft && s.draft->wants_taps()));
+                        call.front().hidden,s.draft && s.draft->wants_taps()));
                 }
                 const auto call_ms = elapsed(call_start);
                 for (std::size_t k = 0; k < call.size(); ++k) {
@@ -776,8 +787,9 @@ bool Coordinator::advance(std::span<const LaneAdvance> lanes, bool subset) {
                 auto tx = std::move(c.tx);
                 const auto position = c.position;
                 const auto n = c.rows;
-                const auto wanted = demand(s);
+                const auto wanted = c.hidden;
                 const bool hidden = wanted != HiddenDemand::none, taps = s.draft && s.draft->wants_taps();
+                const bool deferred = defer_hidden && !hidden && demand(s) == HiddenDemand::last_committed;
                 const auto& rows = results[k];
                 const auto width = std::size_t(backend_.config().hidden);
                 const auto tap_rows = rows.tap_rows();
@@ -792,6 +804,7 @@ bool Coordinator::advance(std::span<const LaneAdvance> lanes, bool subset) {
                 if (!(rows.levers & prefill::lever_device_finite))
                     for (const auto x : tap_rows) require(std::isfinite(x), "nonfinite backend taps");
                 for (const auto& lever : prefill::lever_names) if (rows.levers & lever.bit) ++s.out.prefill_levers[lever.name];
+                if (deferred) ++s.out.prefill_levers["defer_draft_hidden"];
                 if (rows.levers & prefill::lever_pinned_taps) s.out.prefill_taps = tap_rows.empty() ? "skipped (no consumer)" : "pinned-async";
                 if (call.size() > 1) { ++s.out.prefill_batched_calls; s.out.prefill_batch_streams = std::max<std::uint64_t>(s.out.prefill_batch_streams,call.size()); }
                 std::size_t staged = 0;
@@ -822,6 +835,8 @@ bool Coordinator::advance(std::span<const LaneAdvance> lanes, bool subset) {
                     s.draft->publish();
                     while (staged < n) { stage(); s.draft->publish(); }
                     if (hidden) s.last_hidden.assign(hidden_rows.end()-std::ptrdiff_t(width),hidden_rows.end());
+                    // A cached frontier must carry the hidden row of its own last position.
+                    else if (deferred) s.last_hidden.clear();
                     context_ms += elapsed(t);
                 }
                 s.out.context_ms += context_ms;

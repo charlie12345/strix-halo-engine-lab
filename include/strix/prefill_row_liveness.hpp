@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <span>
 
@@ -23,6 +24,19 @@
 // steers proposals but is never a cache, a recurrent state or an emitted token). The rows below the cut and every state
 // write are the same either way; only the tolerant reader's row is computed in a one-row call.
 namespace strix::prefill_liveness {
+
+// Final-norm hidden rows a drafter consumes from a target pass.
+enum class HiddenDemand : unsigned char { none, last_committed, all_rows };
+[[nodiscard]] constexpr HiddenDemand merge(HiddenDemand a, HiddenDemand b) { return a < b ? b : a; }
+
+// A last-committed reader whose state is replaced by later prompt rows need not
+// read the current hidden row. Preserve the boundary where only the anchor remains.
+[[nodiscard]] constexpr HiddenDemand prompt_chunk_hidden_demand(
+    HiddenDemand demand, std::size_t remaining_prompt_rows, bool defer_last_committed) {
+    if (defer_last_committed && remaining_prompt_rows > 1 && demand == HiddenDemand::last_committed)
+        return HiddenDemand::none;
+    return demand;
+}
 
 // Who reads the rows of the pass once the layers have run.
 struct Readers {

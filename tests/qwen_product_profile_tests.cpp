@@ -257,6 +257,81 @@ void provisional_resolution() {
     check(pr::resolve(pr::Name::fast, inputs, rows, measured).find("provisional")->status == pr::Status::pending,
         "provisional still requires runnable code");
 }
+void q6p_promotion() {
+    namespace p = strix::profile;
+    const Env empty;
+    pr::Inputs in;
+    in.env = lookup(empty);
+    in.preset = true;
+    in.regime = {p::Phase::prefill, 2048U, 1U, "gfx1151", "fixture-prefill"};
+    in.regimes = pr::fast_regimes;
+    in.max_prompt_tokens = 2048U;
+    const std::string pack(64, 'a');
+    const auto execution = [&](std::uint64_t prompt, std::string_view scope_pack) {
+        return p::ladder_promotion_execution(
+            {"hip", "gfx1151|fixture|cu40|mem128|clk1000|hip1|drv1",
+             {prompt, 8192U, 1U, 1U, 0U, 1U, 0U, 256U}, "kv=bf16|mtp=0",
+             {scope_pack, "cli", 1U}});
+    };
+    const auto low = execution(2048U, pack);
+    in.decode_regime = p::Regime{p::Phase::decode, 2048U, 1U, "gfx1151"};
+    in.decode_regime->promotion_execution = low;
+    const auto baseline = pr::resolve(p::Name::turbo, in);
+    const auto* off = baseline.find("decode_q6p");
+    check(off && off->value == "0" && off->ladder_lowered, "a known execution alone does not promote Q6P32");
+    check(off->promotion_reference.starts_with("ladder-arm/v4;exec/v1 backend=hip") &&
+          off->promotion_reference.ends_with(";candidate=decode_q6p=1{q6p32-wsq-v1};tier=turbo") &&
+          baseline.json().find(off->promotion_reference) != std::string::npos, "Qwen emits the native promotion key");
+    const std::array sealed{p::LadderRow{.lever = "decode_q6p", .value = "1", .tier = p::Name::turbo,
+        .phase = p::Phase::decode, .device = "gfx1151", .min_context = 2048U, .max_context = 4095U,
+        .min_lanes = 1U, .max_lanes = 1U, .speedup = 1.10, .noise = 0.02, .receipt = "fixture",
+        .over = off->promotion_reference, .identity = "q6p32-wsq-v1", .band_bound = true,
+        .band_evidence = {{2048U, 4095U}, {2048U, 4095U}, "fixture"}, .promotion = "fixture"}};
+    in.ladder = sealed;
+    const auto on = pr::resolve(p::Name::turbo, in);
+    check(on.find("decode_q6p")->value == "1" && on.find("decode_q6p")->status == p::Status::set,
+          "TURBO preset applies the matching sealed Q6P32 row without an override");
+    check(on.find("prefill_f16wmma")->value == baseline.find("prefill_f16wmma")->value,
+          "decode promotion preserves the prefill regime");
+    const auto high = execution(4095U, pack);
+    in.decode_regime->context = 4095U;
+    in.decode_regime->promotion_execution = high;
+    check(pr::resolve(p::Name::turbo, in).find("decode_q6p")->value == "1", "the upper band edge qualifies");
+    const auto next = execution(4096U, pack);
+    in.decode_regime->context = 4096U;
+    in.decode_regime->promotion_execution = next;
+    check(pr::resolve(p::Name::turbo, in).find("decode_q6p")->value == "0", "outside the band leaves Q6P32 off");
+    const auto other = execution(2048U, std::string(64, 'b'));
+    in.decode_regime->context = 2048U;
+    in.decode_regime->promotion_execution = other;
+    check(pr::resolve(p::Name::turbo, in).find("decode_q6p")->value == "0", "another pack leaves Q6P32 off");
+    in.decode_regime->promotion_execution = low;
+    for (const auto tier : {p::Name::standard, p::Name::fast, p::Name::quality})
+        check(!pr::resolve(tier, in).find("decode_q6p"), "other tiers do not inherit TURBO Q6P32");
+
+    // Once a node seal is present, exercise its actual reference at both band ends.
+    in.ladder = {};
+    for (const auto& row : pr::ladder_rows) {
+        if (row.lever != "decode_q6p" || row.promotion.empty()) continue;
+        const auto recorded = p::ladder_reference_execution(row.over);
+        const auto start = recorded.find(" prompt=") + 8U;
+        const auto end = recorded.find(" context=", start);
+        check(end != recorded.npos && end > start, "sealed Q6P32 reference has a prompt coordinate");
+        for (const auto prompt : {row.min_context, row.max_context}) {
+            auto key = std::string(recorded);
+            key.replace(start, end - start, std::to_string(prompt));
+            in.regime.context = in.max_prompt_tokens = prompt;
+            in.decode_regime->context = prompt;
+            in.decode_regime->promotion_execution = key;
+            const auto admitted = pr::resolve(p::Name::turbo, in);
+            const auto* cell = admitted.find("decode_q6p");
+            check(cell && cell->value == "1" && cell->status == p::Status::set &&
+                  cell->ladder.find(row.promotion) != std::string::npos,
+                  "shipped Q6P32 seal decides its native key at both band edges");
+        }
+    }
+}
+
 void cli_and_receipts() {
     const auto plain = parse({"decoder","model.gguf","1"});
     // No --profile is the FAST preset: the cells `strix run` resolves (--profile fast with the preset marker).
@@ -480,7 +555,7 @@ int main(int argc, char** argv) try {
 #else
     (void)argc; (void)argv;
 #endif
-    product(); resolver(); provisional_resolution(); cli_and_receipts(); native_switch_and_yarn(); declined_provenance(); identity();
+    product(); resolver(); provisional_resolution(); cli_and_receipts(); q6p_promotion(); native_switch_and_yarn(); declined_provenance(); identity();
     std::cout << checks << " profile checks passed\n";
     return 0;
 } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

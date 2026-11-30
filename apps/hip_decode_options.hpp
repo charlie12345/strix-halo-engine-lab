@@ -2274,10 +2274,46 @@ inline std::string qwen_promotion_execution(const Options& o, std::uint64_t prom
         o.promotion.scope()});
 }
 // Whether this run spells the promotion key: a sealed promotion row of the Qwen ladder, or STRIX_PROMOTION_KEY=1.
-inline bool qwen_promotion_key_wanted() {
+inline bool qwen_promotion_key_wanted(strix::profile::Name tier) {
     const char* request = strix::profile::promotion_key_request();
-    return strix::profile::promotion_key_wanted(strix::qwen::profile::ladder_rows, request != nullptr ? request : "");
+    return (request && std::string_view(request) == "1") ||
+        std::any_of(std::begin(strix::qwen::profile::ladder_rows), std::end(strix::qwen::profile::ladder_rows),
+            [tier](const auto& row) {
+                using strix::profile::Name;
+                return !row.promotion.empty() && (row.tier == tier || (tier == Name::turbo && row.tier == Name::fast));
+            });
 }
+// Price plain C1 decode with the preset's native KV and calibrated weight overlay.
+// The prefill tile is outside this timing segment. Decode reads one row per step.
+inline std::string qwen_decode_promotion_execution(const Options& o, std::uint64_t prompt_tokens,
+    const strix::profile::turbo::Weights& weights) {
+    namespace p = strix::profile;
+    if (!o.promotion.known() || !p::full_device_product("hip", o.profile_device_product) ||
+        o.promotion.route != "cli" || !p::model_preset() ||
+        weights.effective != p::turbo::Source::converted || o.mtp.enabled || !o.mtp.cohort.empty() ||
+        o.http_serve || o.deployment_spec || o.generate_tokens != 256U || prompt_tokens == 0 ||
+        prompt_tokens > 8192U - 256U || (o.context_explicit && o.context_tokens != 8192U) ||
+        o.baseline || o.optimization_profile != OptimizationProfile::automatic || o.any_low_level_flag ||
+        o.route_owned || o.prompt_lookup || o.teacher_forced_score || o.prefill_exact_fp16 || o.prefill_disabled ||
+        o.prefill_numerical_profile ||
+        (o.kv_request.value && *o.kv_request.value != session::kv_precision::Precision::bf16) ||
+        o.numerical_profile_explicit || !o.dense_q6p_pack_path.empty() ||
+        !o.dense_trellis_pack_path.empty() || o.rotary.mode() != RotaryMode::native ||
+        o.execution.mode != DecodeExecutionMode::eager)
+        return {};
+    const auto overlay = onfly_i4::resolve(o.turbo_request,
+        [&](const char* key) { return p::environment(o.product_profile_inputs.env, key); },
+        onfly_i4::Source::converted, weights.pack);
+    const auto overlay_sha = model_content_identity_hex(pack_content_identity(overlay.pack));
+    const std::string settings = "kv=bf16|mtp=0|overlay=" + overlay_sha + "|groups=" +
+        std::to_string(overlay.groups) + "|keep=" + overlay.keep_hex() + "|iu4-reduction=" +
+        std::string(core::iu4_rows::row_reduction_contract(overlay.row_reduction.effective)) + "|iu4-decode=" +
+        std::string(core::iu4_rows::single_decode_policy_name(overlay.row_decode.effective));
+    return p::ladder_promotion_execution({"hip", o.profile_device_product,
+        {prompt_tokens, 8192U, 1U, 1U, 0U, 1U, 0U, static_cast<std::uint32_t>(o.generate_tokens)},
+        settings, o.promotion.scope()});
+}
+
 // The profile of one prefill of `prompt_tokens`: the CLI prompt, or one HTTP request's prompt (same code, same
 // regime: phase, prompt length as context, one lane, device class, execution key).
 inline strix::qwen::profile::Resolution resolve_request_product_profile(const Options& o, std::uint64_t prompt_tokens) {
@@ -2287,6 +2323,12 @@ inline strix::qwen::profile::Resolution resolve_request_product_profile(const Op
     const std::string promotion_execution = qwen_promotion_execution(o, prompt_tokens);
     inputs.regime = strix::profile::Regime{strix::profile::Phase::prefill, prompt_tokens, 1, o.profile_device_class, execution};
     inputs.regime.promotion_execution = promotion_execution;
+    auto resolution = strix::qwen::profile::resolve_requested(o.product_profile_requested, inputs);
+    if (!resolution.is_turbo()) return resolution;
+    const auto decode_execution = qwen_decode_promotion_execution(o, prompt_tokens, resolution.weights);
+    if (decode_execution.empty()) return resolution;
+    inputs.decode_regime = strix::profile::Regime{strix::profile::Phase::decode, prompt_tokens, 1, o.profile_device_class};
+    inputs.decode_regime->promotion_execution = decode_execution;
     return strix::qwen::profile::resolve_requested(o.product_profile_requested, inputs);
 }
 
@@ -4130,7 +4172,9 @@ inline Options parse_options(
         !mtp_sampling(options.mtp), evaluate_mtp_policy);
     if (!strix::envcfg::flag("STRIX_MTP_FLASH_CONFIDENCE", true)) options.mtp.decode_policy.confidence_cut.reset();
     if (!strix::envcfg::flag("STRIX_MTP_FLASH_VOCAB", true)) options.mtp.decode_policy.proposal_vocabulary_rows = 0U;
-    options.promotion = strix::profile::promotion_scope(qwen_promotion_key_wanted(), std::string(device_product),
+    const auto promotion_tier = options.product_profile_requested.value_or(strix::qwen::profile::kImplicit);
+    options.promotion = strix::profile::promotion_scope(
+        !device_product.empty() && qwen_promotion_key_wanted(promotion_tier), std::string(device_product),
         options.model_path, options.http_serve ? "serve" : "cli", 1U);
     // A serving capacity is not a request's actual prompt length: HTTP keeps the startup regime (no execution key), so
     // the band rows (for example TURBO cap9 on 4,096-32,768 prompt tokens) are CLI-only. The server's levers are process

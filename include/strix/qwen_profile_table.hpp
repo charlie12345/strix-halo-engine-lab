@@ -30,15 +30,14 @@ inline constexpr Lever table[] = {
      .target = "qwen-gdn-fp16-chunk rev 2 (=1), rev 3 (=3)", .off = "0",
      .source = "chunked GDN prefill on FP16 WMMA (FP64 fixture screen relL2 ~4e-4); selected for fast ahead of its qualification receipt; qualification in progress; changes logits",
      .provisional = {false, true, false}, .identity = {{{"0", "v1"}, {"1", "v1"}, {"3", "qwen-gdn-fp16-chunk-v3"}}}},
-    // FAST decode dense weights: load-time Q6P32 copies (src/core/q6p_onfly.hpp, the 6-bit trait of the onfly family) of the
-    // Q8_0 dense decode projections and the LM head, read by the existing Q6P32 rows <= 8 kernels; prefill keeps Q8_0.
-    // Runnable as an explicit opt-in; the fast cell stays empty until gate v2 and a timing receipt (then "1", ready).
+    // Q6P32 copies cover the Q8_0 dense decode projections and the LM head. The
+    // TURBO column needs a sealed receipt for the active plain decode execution.
     {.name = "decode_q6p", .env = "STRIX_QWEN_DECODE_Q6P", .option = "",
-     .value = {"", "", ""}, .builtin = "0",
-     .kind = Kind::bit_changing, .ready = {true, false, true}, .runnable = {false, true, false},
+     .value = {"", "", "", "1"}, .builtin = "0",
+     .kind = Kind::bit_changing, .ready = {true, false, true, true}, .runnable = {false, true, false, true},
      .target = "q6p32-wsq-v1 decode dense copies", .off = "0",
-     .source = "FAST decode: dense decode weights and LM head as load-time Q6P32 copies (6.5 bpw); explicit opt-in; "
-               "gate v2 and timing pending; changes logits", .identity = {{{"0", "v1"}, {"1", "q6p32-wsq-v1"}}}},
+     .source = "load-time Q6P32 copies of dense decode weights and LM head, scoped by the TURBO promotion ladder",
+     .identity = {{{"0", "v1"}, {"1", "q6p32-wsq-v1"}}}},
     // TURBO prefill candidates (include/strix/prefill_identity.hpp). Explicit switches remain available while timing is pending.
     {.name = "index_proj_wmma", .env = "STRIX_PREFILL_INDEX_PROJ_WMMA", .option = "",
      .value = {"", "", "", "1"}, .builtin = "0",
@@ -161,6 +160,7 @@ inline constexpr std::string_view kCap9Receipt32k =
 // incumbent grants of the cells the resolver ran before the ladder rule (inside fast_regimes they are qualified, outside
 // provisional, as before). Quality gates above also apply.
 inline constexpr ::strix::profile::LadderRow ladder_rows[] = {
+    // Sealed Q6P32 decode rows are bound here by promotion ID.
     ::strix::profile::incumbent_cell("qsa_budget", "1536", Name::fast,
         "FAST bundle: 8K gate per window PASS (fast_regimes, prompts <= 8,192); provisional above", "v1"),
     ::strix::profile::incumbent_cell("moe_route_bf16", "1", Name::fast,

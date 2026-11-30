@@ -108,6 +108,8 @@ struct Resolution {
             row.set("kind", serve::Json(kind_name(lever.kind)));
             row.set("source", serve::Json(std::string(lever.source)));
             if (!entry.ladder.empty()) row.set("ladder", serve::Json(entry.ladder));
+            if (!entry.promotion_reference.empty())
+                row.set("promotion_reference", serve::Json(entry.promotion_reference));
             if (!entry.reason.empty()) row.set("reason", serve::Json(entry.reason));
             rows.set(std::string(lever.name), std::move(row));
             if (entry.status == Status::pending) {
@@ -162,6 +164,8 @@ struct Inputs {
     std::span<const ::strix::profile::LadderRow> ladder{};
     // Model preset admission (as under `strix run`): set for a run that names no --profile (resolve_requested).
     bool preset = false;
+    // Load-time decode copies are selected against the plain decode workload.
+    std::optional<::strix::profile::Regime> decode_regime{};
 };
 // CUDA engine (sm_120): onfly 4-bit = NVFP4 images of the dense Q8_0 roles (src/cuda/qwen_prefill_driver.cu
 // convert_onfly, shared core strix/cuda/core/nvfp4_a8.hpp); converted packs need the owner's OK (pending).
@@ -205,6 +209,8 @@ inline Resolution resolve(Name profile, const Inputs& inputs = {}, std::span<con
     };
     const auto regime = ::strix::profile::measured_receipt_regime(inputs.regime, inputs.env);
     namespace shared = ::strix::profile;
+    const auto decode = inputs.decode_regime ? shared::measured_receipt_regime(*inputs.decode_regime, inputs.env)
+                                            : shared::Regime{};
     out.entries = shared::resolve_switches(rows, profile, regime, allow_pending, inputs.ladder, registered,
         admit_of, [&](const Lever& lever) -> std::optional<shared::SwitchSetting> {
             if (const auto* cli = shared::last_setting(inputs.cli, lever.name))
@@ -213,7 +219,10 @@ inline Resolution resolve(Name profile, const Inputs& inputs = {}, std::span<con
             if (env && !inherited_env(lever, env)) return shared::SwitchSetting{env, env};
             return std::nullopt;
         }, {.omit_unselected = true, .keep_cli_provenance = true, .refuse_unrunnable_explicit = true,
-            .admit_builtin_column = true});
+            .admit_builtin_column = true},
+        [&](const Lever& lever, const shared::Regime& fallback) -> const shared::Regime& {
+            return inputs.decode_regime && lever.name == "decode_q6p" ? decode : fallback;
+        });
     return out;
 }
 // The one reading of the requested tier (the CLI prompt route, the HTTP server and the YaRN route): a named --profile

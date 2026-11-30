@@ -3,13 +3,16 @@
 // Checks: the drafted decode emits the ids of the plain greedy rounds (drafts with a rejected tail included), both ranks
 // end every request at the same committed position after the same verify passes, rank 1 rewinds exactly like rank 0, and
 // a second request on the same devices starts from a reset.
+#include "strix/ernie/checkpoint.hpp"
 #include "strix/ernie/tp_speculation.hpp"
 
+#include <array>
 #include <condition_variable>
 #include <deque>
 #include <exception>
 #include <iostream>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -24,6 +27,33 @@ void check(bool ok, const std::string& what) {
         ++failures;
         std::cerr << "FAIL: " << what << '\n';
     }
+}
+
+void checkpoint_consumer_coverage() {
+    namespace ernie = strix::ernie;
+    auto inventory = ernie::checkpoint_schema_inventory();
+    const auto lead = ernie::tp_checkpoint_read_policy(0U, true);
+    const auto follower = ernie::tp_checkpoint_read_policy(1U, true);
+    const auto plain = ernie::tp_checkpoint_read_policy(0U, false);
+    std::size_t drafter_tensors = 0;
+    for (const auto& [name, tensor] : inventory.tensors) {
+        const bool drafter = name.starts_with(ernie::dspark_declaration.tensors);
+        drafter_tensors += drafter;
+        if (!lead.has_consumer(tensor)) throw std::runtime_error("TP with drafter: no consumer for " + name);
+        if (follower.has_consumer(tensor) != !drafter || plain.has_consumer(tensor) != !drafter)
+            check(false, "TP target-only consumer disagrees for " + name);
+    }
+    check(drafter_tensors != 0 && drafter_tensors < inventory.tensors.size(), "schema includes target and drafter");
+    std::cout << "TP checkpoint consumers: tensors=" << inventory.tensors.size() << " drafter=" << drafter_tensors << '\n';
+
+    // Exercise the real read that failed on device, with one BF16 element from the schema's norm tensor.
+    constexpr auto feature_norm = "model.mtp.feature_norm.weight";
+    constexpr std::array bits{std::byte{0x00}, std::byte{0x3f}};  // 0.5 in little-endian BF16
+    inventory.tensors.at(feature_norm).payload = {strix::weight::memory_source(bits, "tp-norm"), {0, bits.size()}};
+    const ernie::CheckpointWeights weights(std::move(inventory), lead);
+    float gain = 0.0F;
+    weights.read(feature_norm, std::span(&gain, 1));
+    check(gain == 0.5F, "TP drafter reads feature_norm");
 }
 
 constexpr std::uint32_t kPeriod = 8U;
@@ -151,6 +181,7 @@ void drafted_equals_plain() {
 
 int main() {
     try {
+        checkpoint_consumer_coverage();
         drafted_equals_plain();
     } catch (const std::exception& e) {
         std::cerr << "FAIL: exception " << e.what() << '\n';

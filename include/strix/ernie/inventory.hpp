@@ -66,6 +66,9 @@ struct Inventory {
 
 // Accumulate one already indexed shard. On failure, tensors is unchanged.
 [[nodiscard]] weight::Status add_shard(const weight::TensorIndex& shard, Inventory& inventory);
+
+// The same tensor metadata used to validate checkpoint headers, without payload sources.
+[[nodiscard]] Inventory checkpoint_schema_inventory();
 [[nodiscard]] std::size_t count_missing_known_tensors(const Inventory& inventory);
 [[nodiscard]] std::vector<std::string> missing_known_tensor_names(const Inventory& inventory);
 // Layer of a target tensor name; empty for global and drafter names.

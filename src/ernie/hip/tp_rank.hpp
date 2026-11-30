@@ -61,12 +61,12 @@ public:
     static constexpr unsigned kRows = FfnTp::kRows;           // rows per layers() call (prompt pieces, verify windows)
     static constexpr std::size_t kWireFloats = 512U * 1024U;  // per-rank wire slot (largest join: 16 rows of MoE slots)
 
-    // stream: the caller's (the pair gather is bound to it); not owned. whole_head: the lm_head whole on both ranks (the
-    // screened head; the drafter reads the whole lm_head), else by vocabulary halves unless STRIX_ERNIE_TP_HEAD_SPLIT=0.
+    // Speculation keeps the full lm_head on both ranks and binds the DSpark tensors on the drafter rank.
+    // Plain decode can split the head by vocabulary. The caller owns the stream used by the pair gather.
     TpRank(unsigned rank, const std::string& model, unsigned positions, ::strix::pair::GatherFn gather, hipStream_t stream,
-           bool whole_head = false)
-        : rank_(rank), stream_(stream), head_split_(!whole_head && envcfg::flag("STRIX_ERNIE_TP_HEAD_SPLIT", true)),
-          w_(model, CheckpointReadPolicy{}) {
+           bool speculate = false)
+        : rank_(rank), stream_(stream), head_split_(!speculate && envcfg::flag("STRIX_ERNIE_TP_HEAD_SPLIT", true)),
+          w_(model, tp_checkpoint_read_policy(rank, speculate)) {
         set_tp_windows(w_, rank, head_split_);  // before any layer loads: this node uploads only its halves
         const auto residency = ::strix::pair::experts::Residency::by_rates(kFfnExperts, std::array{1.0, 1.0});
         wire_ = device_alloc<float>(4U * kWireFloats);  // pair::WireRing: two [2][slot] buffers

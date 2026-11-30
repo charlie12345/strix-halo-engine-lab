@@ -485,7 +485,7 @@ int tp_run(const pr::Settings& settings, const std::vector<Chat>& chats, unsigne
     const auto t_load = clock_type::now();
     dev::TpRank device(rank, settings.model, settings.context, strix::pair::GatherFn{&late, &LateGather::fn}, stream, speculate);
     std::optional<dev::RankDsparkBinding<dev::TpRank>> draft;
-    if (speculate && rank == 0U) draft.emplace(device, draft_mode);
+    if (speculate && rank == strix::ernie::kTpDrafterRank) draft.emplace(device, draft_mode);
     std::printf("rank%u tp load_s=%.1f device_GiB=%.2f experts=[%u,%u)\n", rank, ms_since(t_load) / 1000.0,
                 static_cast<double>(device.weights().device_bytes()) / 1073741824.0, device.kept_first(), device.kept_end());
     std::fflush(stdout);

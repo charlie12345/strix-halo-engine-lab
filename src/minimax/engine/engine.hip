@@ -813,10 +813,10 @@ struct Engine::Impl {
             // Both sides must reject an image when one side's finite FP32 partial
             // became an infinity. At this point PFX is drained.
             const std::byte local{static_cast<unsigned char>(failed)};
-            std::byte remote{};
+            std::byte peer_failed{};
             const dist::Tag tag{static_cast<std::uint32_t>(dist::TagKind::control), 0x42313646U, controls++};
-            comm.exchange_host({&local, 1U}, {&remote, 1U}, tag);
-            failed = failed || remote != std::byte{};
+            comm.exchange_host({&local, 1U}, {&peer_failed, 1U}, tag);
+            failed = failed || peer_failed != std::byte{};
         }
         if (failed) throw std::runtime_error(std::string("STRIX_TP2_EXCHANGE_FMT=") +
             strix::xport::exchange_format_name(pf_fmt) + ": a finite partial rounded to infinity");

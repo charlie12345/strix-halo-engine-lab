@@ -25,7 +25,7 @@ STRIX_PACKED_ROW_FN void load8(const std::uint16_t* row, unsigned column, float*
         return;
     }
     std::uint32_t w[4];
-    std::memcpy(w, __builtin_assume_aligned(row + column, 16), sizeof w);
+    __builtin_memcpy(w, __builtin_assume_aligned(row + column, 16), sizeof w);  // host and device (std::memcpy is host-only under HIP)
     for (unsigned i = 0; i < 4U; ++i)
         attn::decode_kv::unpack16<attn::decode_kv::Word16::bf16>(w[i], out + 2U * i);
 }

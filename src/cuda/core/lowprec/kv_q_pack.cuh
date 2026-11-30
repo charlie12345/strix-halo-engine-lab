@@ -41,6 +41,23 @@ __device__ void pack_head(const auto& source, unsigned width, std::uint8_t* code
             for (unsigned i = lane; i < width; i += 32U)
                 if (!codec::finite(codec::magnitude(source[i]))) atomicOr(failure, 1U);
         }
+    } else if constexpr (F == kv::Form::int8_token) {
+        namespace i8 = strix::attn::kv_int8_token;
+        unsigned maximum = 0;
+        for (unsigned i = lane; i < width; i += 32U)
+            maximum = max(maximum, codec::magnitude(source[i]));
+        maximum = warp_max(maximum);
+        if (!codec::finite(maximum)) {
+            if (lane == 0U) atomicOr(failure, 1U);
+            return;
+        }
+        if constexpr (Write) {
+            const float scale = i8::scale(codec::sf::u2f(maximum << 16U));
+            if (lane == 0U) *reinterpret_cast<float*>(scales) = scale;
+            for (unsigned i = lane; i < width; i += 32U)
+                reinterpret_cast<std::int8_t*>(codes)[i] = static_cast<std::int8_t>(
+                    i8::code(codec::sf::u2f(static_cast<unsigned>(source[i]) << 16U), scale));
+        }
     } else {
         int outer_e = 0;
         if constexpr (!fp8) {
@@ -182,7 +199,8 @@ public:
                                                                slab.page_rows, slab.pages);
         if (!canonical || canonical->bytes != slab.bytes || lanes == 0U || lanes > 32767U || rows == 0U ||
             rows > 65535U || slab.plane.shape.head_dim > 256U ||
-            (slab.plane.form != kv::Form::bf16 && slab.plane.form != kv::Form::e4m3_e8m0_g32 &&
+            (slab.plane.form != kv::Form::bf16 && slab.plane.form != kv::Form::int8_token &&
+             slab.plane.form != kv::Form::e4m3_e8m0_g32 &&
              slab.plane.form != kv::Form::nvfp4_g16_row)) return false;
         result.shape_ = {*canonical, lanes, rows};
         return true;
@@ -198,6 +216,7 @@ public:
         if (const auto err = cudaMemsetAsync(failure, 0, sizeof(*failure), stream); err != cudaSuccess) return err;
         switch (shape_.slab.plane.form) {
             case kv::Form::bf16: return launch<kv::Form::bf16>(lanes, generations, allocation, failure, stream);
+            case kv::Form::int8_token: return launch<kv::Form::int8_token>(lanes, generations, allocation, failure, stream);
             case kv::Form::e4m3_e8m0_g32:
                 return launch<kv::Form::e4m3_e8m0_g32>(lanes, generations, allocation, failure, stream);
             case kv::Form::nvfp4_g16_row:

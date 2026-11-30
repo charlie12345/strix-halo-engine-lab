@@ -14,6 +14,8 @@
 // and clamped its code to -127 with a finite scale, and an infinite maximum gave s = +Inf, rebuilding -127 * Inf = -Inf
 // (sign flipped) or 0 * Inf = NaN from the row's codes. A writer that owns a status word raises status_nonfinite for
 // such a row (encode_row_ref returns it).
+#include "strix/msvc_math_builtins.hpp"
+
 #include <cstdint>
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
@@ -41,12 +43,12 @@ STRIX_KV8T_HD inline float round_bf16(float x) {
 // Magnitude of one feature for the maximum: |x| of the rounded value, NaN when the source or its rounding is not finite.
 STRIX_KV8T_HD inline float magnitude(float source, float rounded) {
     const float a = __builtin_bit_cast(float, __builtin_bit_cast(std::uint32_t, rounded) & 0x7fffffffU);
-    return finite(source) && finite(rounded) ? a : __builtin_nanf("");
+    return finite(source) && finite(rounded) ? a : __builtin_bit_cast(float, 0x7fc00000U);
 }
 // One step of the maximum (also the combine of two partial maxima): a NaN wins over any number, so the result does not
 // depend on the order; on numbers it equals fmaxf.
 STRIX_KV8T_HD inline float max_step(float amax, float a) { return (a > amax || a != a) ? a : amax; }
-STRIX_KV8T_HD inline float scale(float amax) { return finite(amax) ? amax / code_limit : __builtin_nanf(""); }
+STRIX_KV8T_HD inline float scale(float amax) { return finite(amax) ? amax / code_limit : __builtin_bit_cast(float, 0x7fc00000U); }
 STRIX_KV8T_HD inline float code(float x, float s) {
     if (!(s > 0.0F))
         return 0.0F;

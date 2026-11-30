@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/kv_storage.hpp"
+#include "strix/attn/kv_int8_token.hpp"
 #include "strix/weight/formats/scalar_float.hpp"
 
 #include <algorithm>
@@ -106,6 +107,17 @@ inline bool pack_head(std::span<const std::uint16_t> source, std::uint8_t* codes
     unsigned maximum = 0U;
     for (const auto bits : source) maximum = std::max(maximum, magnitude(bits));
     if (!finite(maximum)) return false;
+    if constexpr (F == Form::int8_token) {
+        namespace i8 = attn::kv_int8_token;
+        if constexpr (Write) {
+            const float scale = i8::scale(sf::u2f(maximum << 16U));
+            *reinterpret_cast<float*>(scales) = scale;
+            for (std::size_t i = 0; i < source.size(); ++i)
+                reinterpret_cast<std::int8_t*>(codes)[i] =
+                    static_cast<std::int8_t>(i8::code(sf::u2f(std::uint32_t{source[i]} << 16U), scale));
+        }
+        return true;
+    }
     const int outer_e = outer_exponent<F>(maximum);
     if constexpr (Write && F == Form::nvfp4_g16_row) *outer = sf::pow2f(outer_e);
     for (std::size_t first = 0; first < source.size(); first += group) {
@@ -165,10 +177,10 @@ inline bool pack_rows(const PlaneLayout& layout, void* base, std::span<const std
 [[nodiscard]] inline bool pack_rows(Form form, Shape shape, std::uint32_t physical_rows,
                                     std::span<std::byte> slab, std::span<const std::uint16_t> source,
                                     std::span<const std::uint32_t> destinations) {
-    if (form != Form::e4m3_e8m0_g32 && form != Form::nvfp4_g16_row) return false;
+    if (form != Form::int8_token && form != Form::e4m3_e8m0_g32 && form != Form::nvfp4_g16_row) return false;
     const auto layout = plane_layout(form, shape, physical_rows);
     if (!layout || slab.size() < layout->bytes ||
-        (form == Form::nvfp4_g16_row && reinterpret_cast<std::uintptr_t>(slab.data()) % alignof(float) != 0U))
+        (form != Form::e4m3_e8m0_g32 && reinterpret_cast<std::uintptr_t>(slab.data()) % alignof(float) != 0U))
         return false;
     const auto width = std::uint64_t{shape.kv_heads} * shape.head_dim;
     if (destinations.size() > source.size() / width || destinations.size() * width != source.size()) return false;
@@ -179,7 +191,9 @@ inline bool pack_rows(const PlaneLayout& layout, void* base, std::span<const std
     }
     const int rounding = std::fegetround();
     if (rounding == -1 || (rounding != FE_TONEAREST && std::fesetround(FE_TONEAREST) != 0)) return false;
-    const bool ok = form == Form::e4m3_e8m0_g32
+    const bool ok = form == Form::int8_token
+                        ? detail::pack_rows<Form::int8_token>(*layout, slab.data(), source, destinations)
+                    : form == Form::e4m3_e8m0_g32
                         ? detail::pack_rows<Form::e4m3_e8m0_g32>(*layout, slab.data(), source, destinations)
                         : detail::pack_rows<Form::nvfp4_g16_row>(*layout, slab.data(), source, destinations);
     if (rounding != FE_TONEAREST) std::fesetround(rounding);

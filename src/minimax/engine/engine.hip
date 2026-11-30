@@ -774,6 +774,7 @@ struct Engine::Impl {
     bool pf_on = false, pf_active = false, pf_interleave = true;  // interleave ON by default (measurement: exact, 8K -11.5 %)
     bool pf_force_comm = false;                // STRIX_MM_PF_INTERLEAVE=comm: the communicator backend even with the module on
     bool pf_router_batch = true;               // STRIX_MM_PF_ROUTER_BATCH: prefill only, default ON (prefill measurement exact); =0 off
+    unsigned pf_slabs = 0;                     // STRIX_MM_PFX_SLABS=2..8: consumer-side row slabs of the FP32 prefill exchange; 0/1 = off (default)
     unsigned pf_router_rows = 32;               // STRIX_MM_PF_ROUTER_ROWS: 32 (default: tiled scores, weights read once per 16 rows), 4 or 8; same bits
     float* router_scratch = nullptr;           // tiled router scores [2][128][rows] (STRIX_MM_PF_ROUTER_ROWS=32)
     // STRIX_MM_PF_ROUTER_WMMA=1 (FAST mm-pf-router-wmma-v1, opt-in; defaults::prefill_policy): the tiled router's product
@@ -1040,6 +1041,7 @@ struct Engine::Impl {
             pf_force_comm = mode == "comm";
         }
         pf_router_batch = env_flag("STRIX_MM_PF_ROUTER_BATCH", true);
+        pf_slabs = strix::env_number<unsigned>("STRIX_MM_PFX_SLABS", 0U, 0U, strix::xport::kMaxRowSlabs);
         if (const char* rr = std::getenv("STRIX_MM_PF_ROUTER_ROWS"); rr != nullptr && *rr != '\0') {
             const std::string mode(rr);
             if (mode != "4" && mode != "8" && mode != "32") throw std::invalid_argument("STRIX_MM_PF_ROUTER_ROWS must be 4, 8 or 32");
@@ -1682,7 +1684,7 @@ struct Engine::Impl {
                          per_window * pf_msa_windows, pf_msa_windows, wanted);
         }
         if (env_flag("STRIX_MM_PF_TIMELINE", false))
-            timeline = std::make_unique<PrefillTimeline>(opt.capacity, opt.max_rows, kLayers, pf_msa_windows);
+            timeline = std::make_unique<PrefillTimeline>(opt.capacity, opt.max_rows, kLayers, pf_msa_windows, pf_slabs);
         logits = dalloc<float>(std::max<std::size_t>(kGatherRows, kMaxStepRows) * kVocabPad);
         rows_d = dalloc<std::uint32_t>(T);
         tok_d = dalloc<std::uint32_t>(T);
@@ -1850,10 +1852,13 @@ struct Engine::Impl {
         return nullptr;
     }
     // Every post-exchange launch of the engine (STRIX_MM_XB_POSTILP selects the loads-first form, same bits).
-    void enqueue_post(moe::hip::PostExchangeView view, hipStream_t stream) {
+    // full_rows: the rows of the whole message when `view` is one consumer slab of it (the router form is chosen by the
+    // message, not the slab; 0 = view is the message).
+    void enqueue_post(moe::hip::PostExchangeView view, hipStream_t stream, std::size_t full_rows = 0) {
+        const std::size_t router_rows = full_rows != 0 ? full_rows : view.rows;
         view.ilp = xb_postilp ? xb_postilp_mode : 0U;
         if (xb_postilp) ++xb_count[5];
-        if (pf_router_batch && view.rows > 8 && view.router_w != nullptr) {
+        if (pf_router_batch && router_rows > 8 && view.router_w != nullptr) {
             const float* router_w = view.router_w;
             view.router_w = nullptr;
             moe::hip::enqueue_post_exchange(view, stream);
@@ -1863,7 +1868,7 @@ struct Engine::Impl {
                 moe::hip::enqueue_router_wmma(view.rows, view.y, router_w, w16, view.bias, view.ids, view.weights, router_scratch,
                                               router_flags.get(), stream);
                 strix::route::launched(strix::route::Product::router, strix::route::Family::f16_wmma, view.rows);
-            } else if (pf_router_rows == 32 && router_scratch != nullptr && view.rows >= 1024 && view.rows <= 4096)
+            } else if (pf_router_rows == 32 && router_scratch != nullptr && router_rows >= 1024 && router_rows <= 4096)
                 moe::hip::enqueue_router_tiled(view.rows, view.y, router_w, view.bias, view.ids, view.weights, router_scratch, stream);
             else
                 moe::hip::enqueue_router_batch(view.rows, view.y, router_w, view.bias, view.ids, view.weights, pf_router_rows == 4 ? 4U : 8U, stream);
@@ -1872,12 +1877,44 @@ struct Engine::Impl {
         }
     }
 
+    // Consumer slab bytes of an n-row FP32 prefill message (STRIX_MM_PFX_SLABS); 0 = whole message (always for the f16
+    // exchange form, whose rows are not kHidden floats wide).
+    std::size_t pf_slab_bytes(std::size_t n) const {
+        return pf_active && !pf_half() ? strix::xport::row_slab_bytes(n, pf_slabs, kHidden * sizeof(float)) : 0;
+    }
+
     // The post-exchange kernel on a prefill module view: rank 0's / rank 1's partials read in place from the TX / RX slots.
     void post_view(std::size_t n, const strix::minimax::pfx::Exchanger::View& x, const float* norm_w, const float* router_w,
                    const float* bias) {
         const auto* local = static_cast<const float*>(x.local);
         const auto* peer = static_cast<const float*>(x.peer);
         wts4_d = reinterpret_cast<float*>(route_d + n * kTopE);
+        if (pf_active && x.slab_flags != nullptr && pf_slab_bytes(n) != 0) {
+            // One post-exchange launch per slab, each behind that slab's flag wait (slab 0's wait was enqueued by the
+            // receive, ahead of the post span). Rows are independent in the post kernel: the bits are the whole-message ones.
+            // The FAST WMMA router's flag/scratch state is per message: with it the router runs once after the last slab.
+            const std::size_t slab_rows = pf_slab_bytes(n) / (kHidden * sizeof(float));
+            const std::uint16_t* const w16 = router_w != nullptr ? router_f16(router_w) : nullptr;
+            const bool defer_router = pf_router_batch && n > 8 && w16 != nullptr && router_scratch != nullptr && router_flags != nullptr;
+            const unsigned slab_count = pf->slabs();
+            for (unsigned slab = 0; slab < slab_count; ++slab) {
+                const std::size_t first = slab * slab_rows;
+                const std::size_t count = std::min(slab_rows, n - first), offset = first * kHidden;
+                if (slab != 0) pf->wait_slab(slab);
+                if (tl) tl->slab_post(x.timing, slab);
+                enqueue_post({static_cast<std::uint32_t>(count), h + offset,
+                              (opt.rank == 0 ? local : peer) + offset, (opt.rank == 0 ? peer : local) + offset,
+                              norm_w, hn + offset, defer_router ? nullptr : router_w, bias, ids_d + first * kTopE, wts4_d + first * kTopE},
+                             nullptr, n);
+            }
+            if (defer_router) {
+                moe::hip::enqueue_router_wmma(static_cast<std::uint32_t>(n), hn, router_w, w16, bias, ids_d, wts4_d, router_scratch,
+                                              router_flags.get(), nullptr);
+                strix::route::launched(strix::route::Product::router, strix::route::Family::f16_wmma, n);
+            }
+            pf->retire();  // the only consumer of both slots is enqueued
+            return;
+        }
         moe::hip::PostExchangeView pv{static_cast<std::uint32_t>(n), h, opt.rank == 0 ? local : peer, opt.rank == 0 ? peer : local,
                                       norm_w, hn, router_w, bias, ids_d, wts4_d};
         pv.half_parts = pf_half();
@@ -1895,8 +1932,11 @@ struct Engine::Impl {
             // span is this message's exposed exchange wait (producer done -> RX flag), reported per message.
             if (tl) tl->mark("exchange-send", true);
             strix::minimax::pfx::Route<strix::minimax::pfx::Exchanger, strix::minimax::pfx::Tag> pf_route(*pf);
-            const auto pf_post_ticket = pf_half() ? pf_route.post_pack_f16(local, n * kHidden, {which + 1, layer, calls})
-                                                  : pf_route.post(local, bytes, {which + 1, layer, calls});
+            strix::minimax::pfx::Tag pf_tag{which + 1, layer, calls, pf_slab_bytes(n)};
+            if (tl) pf_tag.timing = tl->slab_message(pf->sent() + 1, bytes, pf_tag.slab_bytes);
+            // A slab tag makes Route::wait() take recv_slabs() + wait_slab(0); post_view() waits for the later slabs.
+            const auto pf_post_ticket = pf_half() ? pf_route.post_pack_f16(local, n * kHidden, pf_tag)
+                                                  : pf_route.post(local, bytes, pf_tag);
             if (tl) tl->mark("exchange-send", false);
             const auto x = pf_route.wait(pf_post_ticket);
             lap(prof.exchange);
@@ -3411,9 +3451,11 @@ struct Engine::Impl {
             if (!via_comm) {
                 if (tl) tl->mark("exchange-send", true);
                 const auto ht = tl ? tl->host_begin("send") : 0;
-                if (half) pf->send_pack_f16(produced, N[c] * kHidden, px::Tag{which + 1, L, calls + c});
-                else if (produced == pf->tx()) pf->send(bytes, px::Tag{which + 1, L, calls + c});
-                else pf->send_copy(produced, bytes, px::Tag{which + 1, L, calls + c});
+                px::Tag tag{which + 1, L, calls + c, pf_slab_bytes(N[c])};
+                if (tl) tag.timing = tl->slab_message(pf->sent() + 1, bytes, tag.slab_bytes);
+                if (half) pf->send_pack_f16(produced, N[c] * kHidden, tag);
+                else if (produced == pf->tx()) pf->send(bytes, tag);
+                else pf->send_copy(produced, bytes, tag);
                 if (tl) tl->host_end(ht, false);
                 if (tl) tl->mark("exchange-send", false);
                 return;
@@ -3439,7 +3481,9 @@ struct Engine::Impl {
         const auto recv = [&](std::size_t c) {
             if (!via_comm) {
                 const auto ht = tl ? tl->host_begin("recv") : 0;
-                const auto view = pf->recv();
+                const bool slabbed = pf_slab_bytes(N[c]) != 0;
+                const auto view = slabbed ? pf->recv_slabs() : pf->recv();
+                if (slabbed) pf->wait_slab(0);
                 if (tl) tl->host_end(ht, true);
                 return view;
             }
@@ -4091,7 +4135,7 @@ bool Engine::reserve_nested(bool taps) {
             m.nest_bank.h = dalloc<float>(physical * kHidden);
             m.nest_bank.hn = dalloc<float>(physical * kHidden);
             if (taps) m.nest_bank.taps = dalloc<float>(physical * 5 * kHidden);
-            if (m.timeline) m.child_timeline = std::make_unique<PrefillTimeline>(rows, rows, kLayers, m.pf_msa_windows);
+            if (m.timeline) m.child_timeline = std::make_unique<PrefillTimeline>(rows, rows, kLayers, m.pf_msa_windows, m.pf_slabs);
             // Query the actual aligned child inputs before READY; scratch/output shapes stay unchanged.
             float* original = m.hn;
             m.hn = m.nest_bank.hn;

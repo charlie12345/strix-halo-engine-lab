@@ -1,6 +1,7 @@
 #include "minimax/pfx/pf_wire.hpp"
 #include "minimax/pfx/pf_route.hpp"
 #include "xport/framed_exchange.hpp"
+#include "xport/row_slabs.hpp"
 #include <algorithm>
 #include <array>
 #include <span>
@@ -79,12 +80,20 @@ struct FakeExchanger {
     strix::xport::FrameResult<px::Header> last;
     std::vector<std::size_t> landed_chunks;
     unsigned crc_waits = 0;
+    unsigned slab_published = 0;
+    std::vector<std::pair<std::size_t, unsigned>> slab_log;  // (chunks landed, non-final slabs published)
     void send_wire(std::size_t bytes, const px::Tag& tag) {
         const auto identity = px::PrefillTraits::header(settings, ++sequence, bytes, tag);
         const auto wire = [&](std::span<const std::byte> out, std::span<std::byte> in) { transport.exchange(out, in); };
-        const auto landed = [&](std::size_t chunks) { landed_chunks.push_back(chunks); };
+        const auto landed = [&](std::size_t chunks) {
+            landed_chunks.push_back(chunks);
+            // Exchanger::process(): the non-final slabs published as the payload lands.
+            const unsigned upto = strix::xport::row_slabs_landed(bytes, tag.slab_bytes, std::min(chunks * settings.chunk, bytes), slab_published);
+            if (upto != slab_published) slab_log.emplace_back(chunks, upto);
+            slab_published = upto;
+        };
         const auto tx_crcs = [&] { ++crc_waits; return static_cast<const std::uint32_t*>(crcs.data()); };
-        landed_chunks.clear(); crc_waits = 0;
+        landed_chunks.clear(); crc_waits = 0; slab_published = 0; slab_log.clear();
         if (joined) last = frame.joined(wire, identity, px::kTrailerMagic, tx_slot.data(), rx_slot.data(), bytes, settings.chunk,
             settings.crc, landed, tx_crcs);
         else last = frame.rendezvous(wire, identity, px::kTrailerMagic, tx_slot.data(), rx_slot.data(), bytes, settings.chunk,
@@ -93,6 +102,8 @@ struct FakeExchanger {
         require(last.first.magic == last.first_magic && last.first.sequence == identity.sequence && last.first.bytes == bytes);
     }
     View recv() { operations.push_back('w'); return {tx_slot.data(), rx_slot.data()}; }
+    View recv_slabs() { operations.push_back('s'); return {tx_slot.data(), rx_slot.data()}; }
+    void wait_slab(unsigned k) { operations.push_back(static_cast<char>('0' + k)); }
     void retire() { operations.push_back('r'); }
     void drain() { operations.push_back('d'); }
 };
@@ -125,6 +136,103 @@ void check(std::size_t rows, std::size_t width, bool crc, std::uint32_t rank, bo
         route.release(ticket);
         require(runtime.operations == std::vector<char>({inplace ? 'p' : 'c', 'w', 'k', 'r'}));
     }
+}
+void check_slab_bytes() {
+    namespace xp = strix::xport;
+    constexpr std::size_t row = px::kRowBytes;
+    require(row == 6144 * sizeof(float));
+    require(xp::row_slab_bytes(1024, 0, row) == 0 && xp::row_slab_bytes(1024, 1, row) == 0);   // off
+    require(xp::row_slab_bytes(1024, 2, row) == 512 * row);
+    require(xp::row_slab_bytes(1024, 8, row) == 128 * row);                                      // S=8, 1K
+    require(xp::row_slab_bytes(4096, 8, row) == 512 * row);                                      // S=8, 4K
+    require(xp::row_slab_bytes(4000, 8, row) == 512 * row && xp::row_slab_count(4000 * row, 512 * row) == 8);  // remainder slab
+    require(xp::row_slab_bytes(1000, 3, row) == 336 * row && xp::row_slab_count(1000 * row, 336 * row) == 3);  // tile-rounded, short last
+    require(xp::row_slab_bytes(31, 2, row) == 0 && xp::row_slab_bytes(32, 2, row) == 16 * row);  // n < 2R: whole message
+    require(xp::row_slab_bytes(48, 4, row) == 16 * row && xp::row_slab_count(48 * row, 16 * row) == 3);
+    for (std::size_t n = 1; n <= 5000; ++n)
+        for (unsigned s = 0; s <= 8; ++s) {
+            const auto b = xp::row_slab_bytes(n, s, row);
+            if (b == 0) continue;
+            require(b % (16 * row) == 0 && xp::row_slab_count(n * row, b) >= 2 && xp::row_slab_count(n * row, b) <= std::max(2U, s));
+        }
+    require(xp::row_slab_count(7, 0) == 1);
+}
+void check_slab_identity() {
+    Options options;
+    const px::Tag whole{1, 2, 3}, slab{1, 2, 3, 128 * px::kRowBytes};
+    options.rank = 0;
+    const auto a_whole = px::PrefillTraits::header(options, 5, 1000, whole);
+    const auto a_slab = px::PrefillTraits::header(options, 5, 1000, slab);
+    options.rank = 1;
+    const auto b_whole = px::PrefillTraits::header(options, 5, 1000, whole);
+    const auto b_slab = px::PrefillTraits::header(options, 5, 1000, slab);
+    require(a_whole.rank == 0 && b_whole.rank == 1);              // slabs off: the original bytes
+    require(a_slab.rank == (128U << 16U) && b_slab.rank == ((128U << 16U) | 1U));
+    require(px::same_identity(a_whole, b_whole) && px::same_identity(a_slab, b_slab));
+    require(!px::same_identity(a_whole, b_slab) && !px::same_identity(a_slab, b_whole));  // slab rows must agree
+    auto other = b_slab;
+    other.rank = (64U << 16U) | 1U;
+    require(!px::same_identity(a_slab, other));
+    require(!px::same_identity(a_slab, a_slab) && !px::same_identity(a_whole, a_whole));  // same rank
+    auto odd = b_slab;
+    odd.rank |= 2U;
+    require(!px::same_identity(a_slab, odd));
+}
+// Slabs change nothing on the wire except the slab rows in the identity; the engine's receive goes through recv_slabs and
+// wait_slab(0), and the non-final slab flags follow the landed chunks (the final slab waits for the trailer gate).
+void check_slab_route(bool joined, bool crc) {
+    constexpr std::size_t rows = 100, slab_rows = 32;
+    const auto bytes = rows * px::kRowBytes;
+    FakeExchanger runtime;
+    runtime.joined = joined;
+    runtime.settings.crc = crc;
+    runtime.settings.chunk = 65536;
+    const auto chunk = runtime.settings.chunk;
+    const auto count = (bytes + chunk - 1) / chunk;
+    Message payload(bytes);
+    for (std::size_t i = 0; i < bytes; ++i) payload[i] = static_cast<std::byte>((i * 5U + 1U) % 249);
+    runtime.tx_slot = payload;
+    runtime.rx_slot.assign(bytes, std::byte{0});
+    if (joined) {
+        runtime.tx_slot.resize(bytes + strix::xport::FramedExchange<px::Header>::tail_bytes(count));
+        runtime.rx_slot.resize(runtime.tx_slot.size());
+    }
+    for (std::size_t i = 0; i < count; ++i) runtime.crcs.push_back(static_cast<std::uint32_t>(i) ^ 0x1badcafeU);
+    const px::Tag tag{2, 9, 77, slab_rows * px::kRowBytes};
+    px::Route<FakeExchanger, px::Tag> route(runtime);
+    const auto ticket = route.post(payload.data(), bytes, tag);
+    const auto view = route.wait(ticket);
+    require(view.peer == runtime.rx_slot.data());
+    require(std::equal(payload.begin(), payload.end(), runtime.rx_slot.begin()));
+    // 'c' copy post, 's' recv_slabs, '0' wait_slab(0) (no whole-message 'w' wait).
+    require(runtime.operations == std::vector<char>({'c', 's', '0'}));
+    if (!joined) {
+        auto settings = runtime.settings;
+        settings.rank = static_cast<std::uint32_t>(slab_rows << 16U);
+        const auto expected = parent_messages(settings, runtime.sent(), tag, payload, runtime.crcs);
+        require(runtime.transport.messages == expected);  // chunks and CRC list unchanged, identity carries the slab rows
+    }
+    // Slabs 0..2 (of 4) are published at the first landing that covers them, in order; the final slab never.
+    const unsigned total = strix::xport::row_slab_count(bytes, tag.slab_bytes);
+    require(total == 4 && runtime.slab_published == 3);
+    unsigned previous = 0;
+    for (const auto& [chunks, upto] : runtime.slab_log) {
+        require(upto > previous && upto <= 3 && upto * tag.slab_bytes <= chunks * chunk);
+        require((previous + 1) * tag.slab_bytes > (chunks - 1) * chunk);  // not published a landing late
+        previous = upto;
+    }
+    runtime.retire();
+    route.release(ticket);
+    // A whole-message tag keeps the original wait and logs no slab.
+    FakeExchanger plain;
+    plain.settings.crc = crc;
+    plain.tx_slot = payload;
+    plain.rx_slot.assign(bytes, std::byte{0});
+    for (std::size_t i = 0; i < count; ++i) plain.crcs.push_back(static_cast<std::uint32_t>(i));
+    px::Route<FakeExchanger, px::Tag> plain_route(plain);
+    const auto plain_ticket = plain_route.post(payload.data(), bytes, px::Tag{2, 9, 77});
+    static_cast<void>(plain_route.wait(plain_ticket));
+    require(plain.operations == std::vector<char>({'c', 'w'}) && plain.slab_log.empty());
 }
 // The joined form against a loopback wire: fewer exchanges, the same payload bytes, the identity and (with CRC and
 // two or more chunks) the CRC list behind the last chunk; with one chunk the CRC list keeps its own exchange.
@@ -213,4 +321,8 @@ int main() {
              std::size_t{3 * 65536}, std::size_t{3 * 65536 + 100}, std::size_t{16 * 65536}})
         for (const bool crc : {false, true}) check_joined(bytes, crc);
     check_hello();
+    check_slab_bytes();
+    check_slab_identity();
+    for (const bool joined : {false, true})
+        for (const bool crc : {false, true}) check_slab_route(joined, crc);
 }

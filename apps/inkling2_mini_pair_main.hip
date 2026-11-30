@@ -122,7 +122,7 @@ std::string checkpoint_identity(const std::string& dir) {
 struct Args {
     std::string checkpoint, ids, placement = "auto", transport = "usb4auto", peer, self_cut;
     unsigned gen = 32, width = kMiniCliPrefillRows, tail = 0, positions = 0, repeat = 1, port = 29670, cut = 0;
-    bool width_set = false, tail_set = false, pipe_profile = false;
+    bool tail_set = false, pipe_profile = false;
     int legacy_rank = -1;
 };
 
@@ -259,7 +259,7 @@ int main(int argc, char** argv) try {
         if (s == "--checkpoint") a.checkpoint = next();
         else if (s == "--prompt-ids") a.ids = next();
         else if (s == "--generate") a.gen = std::max(1U, parse_u32(next()));
-        else if (s == "--prefill-chunk") { a.width = parse_u32(next()); a.width_set = true; }
+        else if (s == "--prefill-chunk") a.width = parse_u32(next());
         else if (s == "--tail") { a.tail = parse_u32(next()); a.tail_set = true; }
         else if (s == "--positions") a.positions = parse_u32(next());
         else if (s == "--repeat") a.repeat = std::max(1U, parse_u32(next()));
@@ -317,11 +317,6 @@ int main(int argc, char** argv) try {
     std::printf("%s\n", strix::device::topology_line(topo).c_str());
     const bool pair = a.placement != "single" && topo.size() >= 2U;
     if (a.placement == "pair" && !pair) throw std::invalid_argument("--placement pair needs a two-rank topology");
-    // At this measured length two 8192-row chunks leave the first stage mostly idle. The 2048-row pair beat
-    // the best single-node run with identical logits. Other lengths keep the existing chunk policy.
-    if (pair && !a.width_set && !a.tail_set && !a.cut && prompt_rows == 9116U && a.transport == "usb4auto" &&
-        gpu_arch().starts_with("gfx1151"))
-        a.width = 2048U;
     size_prefill();
     auto d = load(a);
     if (!pair) {   // the one-rank reference: the same decoder, the same windows

@@ -1,6 +1,7 @@
 #include "strix/exec/dry_capture.hpp"
 #include "strix/exec/graph_runner.hpp"
 #include "strix/exec/step_lanes.hpp"
+#include "strix/exec/width_graph_lru.hpp"
 #include "strix/session/linear_verify_step.hpp"
 
 #include <algorithm>
@@ -199,6 +200,56 @@ void replay_stream_programs() {
     check(invalid_table, "table accepted a physical width the descriptor cannot hold");
 }
 
+void keyed_widths() {
+    using Kind = ex::WidthGraphKind;
+    struct Key {
+        ex::WidthGraphShape shape;
+        unsigned generation;
+        bool operator==(const Key&) const = default;
+    };
+    struct Programs {
+        const ex::StepBlock* scratch = nullptr;
+        unsigned tag = 0;
+    };
+    ex::WidthGraphLru<Key, Programs, ex::kWidthGraphCacheEntries> cache;
+    ex::StepBlock device{}, staging{};
+    constexpr auto descriptor_bytes = ex::width_graph_descriptor_bytes<ex::StepBlock>();
+    const auto submit = [&](Key key, unsigned tag) {
+        // The descriptor for R=1 is the same allocation used by every capture.
+        staging.h.rows = key.shape.rows;
+        device = staging;
+        auto& programs = cache.touch(key);
+        if (!programs.scratch) programs = {&device, tag};
+        check(programs.scratch == &device && programs.scratch->h.rows == key.shape.rows &&
+              sizeof(device) + sizeof(staging) == 2U * descriptor_bytes, "width cache grew descriptor scratch");
+        return programs.tag;
+    };
+    const Key decode{{Kind::decode, 1U, 1U}, 0U};
+    check(submit(decode, 1U) == 1U, "R=1 missed the cache");
+    for (unsigned width = 2U; width <= 8U; ++width) {
+        const Key verify{{Kind::verify, width, 1U}, 0U};
+        check(submit(verify, width) == width, "verify width aliased another key");
+    }
+    check(cache.size() == ex::kWidthGraphCacheEntries, "verify widths did not fill the cache");
+    const auto resident = [&](const Key& key) {
+        return cache.most_recent_if([&](const Key& candidate) { return candidate == key; }) != nullptr;
+    };
+    check(submit(decode, 99U) == 1U, "R=1 hit did not preserve executable");
+    const Key cohort{{Kind::cohort, 8U, 8U}, 0U};
+    check(submit(cohort, 10U) == 10U && resident(decode) && !resident({{Kind::verify, 2U, 1U}, 0U}),
+          "first eviction did not retire the least recently used shape");
+    const Key wider_tiles{{Kind::cohort, 8U, 8U, 2U}, 0U};
+    check(submit(wider_tiles, 11U) == 11U && resident(cohort) && !resident({{Kind::verify, 3U, 1U}, 0U}),
+          "same rows and lanes with different tiles aliased or evicted the wrong shape");
+    const Key fewer_lanes{{Kind::cohort, 8U, 4U, 2U}, 0U};
+    check(submit(fewer_lanes, 12U) == 12U && resident(wider_tiles), "same rows and tiles with different lanes aliased");
+    const Key rebound{fewer_lanes.shape, 1U};
+    check(submit(rebound, 13U) == 13U && submit(fewer_lanes, 99U) == 12U, "binding generation aliased");
+    check(cache.size() == ex::kWidthGraphCacheEntries, "cache capacity grew on eviction");
+    cache.clear();
+    check(cache.size() == 0U && submit(decode, 99U) == 99U, "clear retained an executable");
+}
+
 void dry_arguments() {
     ex::StepBlock descriptor{};
     Runtime::Tape tape{};
@@ -239,6 +290,7 @@ int main() try {
     count_submissions();
     replay_windows();
     replay_stream_programs();
+    keyed_widths();
     dry_arguments();
     return 0;
 } catch (const std::exception& error) {

@@ -516,11 +516,11 @@ void test_router() {
         expect(a.route_text() == "65536:host,1048576:gpu:2,4194304:host,inf:mix:4:35" && a.route_text() == b.route_text(),
                "default route table with host streams (" + a.route_text() + ")");
         bad = 0;
-        std::exception_ptr e2;
-        std::thread t([&] { try { run(b, 1); } catch (...) { e2 = std::current_exception(); } });
+        std::exception_ptr e_default;
+        std::thread t([&] { try { run(b, 1); } catch (...) { e_default = std::current_exception(); } });
         run(a, 0);
         t.join();
-        if (e2) std::rethrow_exception(e2);
+        if (e_default) std::rethrow_exception(e_default);
         expect(bad == 0U, "default-route exchanges byte-exact (" + std::to_string(bad.load()) + " differ)");
         // The host tail follows the host capacity.
         a.resize_bytes(8U << 20U);

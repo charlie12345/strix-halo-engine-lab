@@ -159,11 +159,14 @@ inline constexpr unsigned kWindowPromptRows = 658U;  // the q51 code prompt leng
 inline constexpr unsigned kWindowContext = 2048U;
 inline constexpr unsigned kWindowChunk = 512U;
 
-inline std::unique_ptr<MiniResidentDecoder> window_decoder(const char* checkpoint, bool programs, bool screened) {
-    // The command line's single-session drafting decoder: packed decode, step graphs, verify windows up to 8 rows,
-    // the DSpark taps captured; the EXACT profile's levers (projected bias, screened head) as configure_mini_decoder.
+inline std::unique_ptr<MiniResidentDecoder> window_decoder(const char* checkpoint, bool programs, bool screened,
+                                                          bool wide) {
+    // The command line's single-session drafting decoder: packed decode, step graphs, verify windows with taps.
+    // Enable the EXACT profile's projected bias and screened head as configure_mini_decoder does.
+    const unsigned max_rows = mini_verify_window_limit(wide, true, false);
     auto decoder = std::make_unique<MiniResidentDecoder>(checkpoint, kWindowContext, kWindowChunk, true,
-        MiniResidentBackend::default_step_graphs, weight::RoleStorage{}, MiniResidentDecoder::kMaxVerifyRows, true);
+        MiniResidentBackend::default_step_graphs, weight::RoleStorage{}, max_rows, true, 1U, 0U, false, false,
+        false, MiniLowBitRows{}, 0U, wide);
     decoder->set_attention_projected_bias(true);
     (void)decoder->set_screened_head(screened);
     decoder->set_window_programs(programs);
@@ -207,8 +210,9 @@ inline std::string window_ids(const std::vector<std::uint32_t>& ids) {
 
 inline int window_program_identity(const char* checkpoint, bool screened, std::string_view dspark = {},
                                    bool hybrid = false) {
-    auto eager_owner = window_decoder(checkpoint, false, screened);
-    auto program_owner = window_decoder(checkpoint, true, screened);
+    const bool wide = mini_wide_verify_requested();
+    auto eager_owner = window_decoder(checkpoint, false, screened, wide);
+    auto program_owner = window_decoder(checkpoint, true, screened, wide);
     auto& eager = *eager_owner;
     auto& program = *program_owner;
 #if defined(STRIX_INKLING2_STEP_PROGRAM)
@@ -236,7 +240,8 @@ inline int window_program_identity(const char* checkpoint, bool screened, std::s
     std::cout << "WINFIX drafter " << (drafter_file.path.empty() ? std::string("none") : drafter_file.path) << '\n';
     unsigned drafts_compared = 0U, drafts_differing = 0U;
     std::vector<std::uint32_t> proposals_eager, proposals_program;
-    std::vector<unsigned> prompt(kWindowPromptRows);
+    const unsigned prompt_rows = wide ? 1023U : kWindowPromptRows;
+    std::vector<unsigned> prompt(prompt_rows);
     for (unsigned i = 0; i < prompt.size(); ++i) prompt[i] = window_token(0U, i);
     unsigned token = eager.prefill(prompt);
     if (program.prefill(prompt) != token) {
@@ -259,19 +264,24 @@ inline int window_program_identity(const char* checkpoint, bool screened, std::s
     };
     compare_drafters(token, "after prefill");
     auto& graphs = program.step_program_backend().window_graphs();
-    std::array<unsigned, MiniResidentDecoder::kMaxVerifyRows + 1U> replays{};
-    unsigned position = kWindowPromptRows;
+    const auto max_rows = program.max_verify_rows();
+    std::vector<WindowTrial> trials(kWindowTrials.begin(), kWindowTrials.end());
+    if (wide) {
+        for (unsigned width = kMiniMaxVerifyRows + 1U; width < max_rows; ++width) trials.push_back({width, width - 1U});
+        for (unsigned keep = 0U; keep <= max_rows; ++keep) trials.push_back({max_rows, keep});
+    }
+    std::vector<unsigned> replays(max_rows + 1U);
+    unsigned position = prompt_rows;
     std::vector<unsigned> ids;
-    for (std::size_t trial = 0; trial < kWindowTrials.size(); ++trial) {
-        const unsigned width = kWindowTrials[trial].width;
-        const unsigned keep = kWindowTrials[trial].keep;
+    for (std::size_t trial = 0; trial < trials.size(); ++trial) {
+        const auto [width, keep] = trials[trial];
         ids.assign(width, 0U);
         ids[0] = token;
         for (unsigned row = 1; row < width; ++row) ids[row] = window_token(static_cast<unsigned>(trial) + 1U, row);
         const auto tag = "trial " + std::to_string(trial) + " K=" + std::to_string(width) + " pos=" +
                          std::to_string(position);
-        std::array<unsigned, MiniResidentDecoder::kMaxVerifyRows> top_eager{}, top_program{};
-        const auto run = [&](MiniResidentDecoder& decoder, std::array<unsigned, MiniResidentDecoder::kMaxVerifyRows>& top) {
+        std::array<unsigned, MiniResidentDecoder::kMaxSupportedVerifyRows> top_eager{}, top_program{};
+        const auto run = [&](MiniResidentDecoder& decoder, std::span<unsigned> top) {
             const auto rows = decoder.forward_rows(ids.data(), width, MiniResidentDecoder::LogitRows::all);
             decoder.read_top(rows, width, top.data());
             return window_state(decoder, position, width, std::span<const unsigned>(top.data(), width), true);
@@ -334,6 +344,10 @@ inline int window_program_identity(const char* checkpoint, bool screened, std::s
         std::cout << "WINFIX width " << width << " program runs " << replays[width] << " nodes " << graphs.nodes(width)
                   << '\n';
         programs_ran += replays[width];
+        if (wide && width > kMiniMaxVerifyRows && replays[width] == 0U) {
+            std::cout << "WINFIX RESULT INVALID: wide window program declined at width " << width << '\n';
+            return 2;
+        }
     }
     std::cout << "WINFIX instantiations " << graphs.instantiations() << " compared items " << result.items
               << " differing " << result.differing << '\n';

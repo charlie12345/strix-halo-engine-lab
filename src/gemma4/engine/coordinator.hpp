@@ -107,8 +107,13 @@ public:
     }
     // Whether this backend's prefill route has a byte record for batched passes; false keeps one call per stream.
     virtual bool prefill_batch_supported() const { return false; }
+    // Distinguish chunks that need their own arithmetic from chunks that can share the pass.
+    // Zero is a solo pass. Other values only group with the same route class.
+    virtual std::uint32_t prefill_batch_class(std::size_t rows, HiddenDemand) const {
+        return prefill_batch_supported() && (prefill_matches_decode() || rows > 8U) ? 1U : 0U;
+    }
     // Several streams' fresh transactions in one many-row pass, at most prefill_chunk_rows() rows in total: one
-    // PrefillRows per item, each equal to prefill_rows on that item alone. Empty = unsupported (one call per stream).
+    // PrefillRows per item, each equal to prefill_rows on that item alone. Called only for admitted batch classes.
     virtual std::vector<PrefillRows> prefill_rows_batch(std::span<const PrefillItem> items, HiddenDemand hidden, bool taps) {
         (void)items; (void)hidden; (void)taps;
         return {};

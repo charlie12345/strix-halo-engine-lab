@@ -1399,7 +1399,7 @@ inline void validate_http_serve(const Options& o, bool defer_prefill = false) {
             "drafted rows by coupled acceptance so that a seed gives one token stream");
     const char* pair = std::getenv("STRIX_QWEN_PF_PIPE");
     if ((pair && std::string_view(pair) == "1") ||
-        (o.deployment_spec && o.deployment_spec->topology == "pipeline"))
+        (o.deployment_spec && deploy::staged_topology(o.deployment_spec->topology)))
         throw std::invalid_argument("Qwen pipeline is a CLI prefill/handoff route; HTTP pipeline is unavailable");
     if ((!defer_prefill && !mtp_tiled_prompt(o)) || !o.mtp.enabled || !o.mtp.golden_dump.empty() || o.mtp.metadata_only)
         throw std::invalid_argument("--http-serve requires the tiled MTP route (--mtp with a calibration golden, "
@@ -2588,7 +2588,8 @@ inline Options parse_options(
             using Req = strix::onfly_i4::Request;
             bool turbo_flag = false;
             for (const auto& [flag, field] : {std::pair<std::string_view, std::string Req::*>{"--turbo-onfly-groups", &Req::groups},
-                                              {"--turbo-onfly-scale-rule", &Req::scale_rule}}) {
+                                              {"--turbo-onfly-scale-rule", &Req::scale_rule},
+                                              {"--turbo-onfly-keep-layers", &Req::keep_layers}}) {
                 if (argument != flag && !(argument.starts_with(flag) && argument.size() > flag.size() && argument[flag.size()] == '=')) continue;
                 const auto value = argument == flag ? (index + 1 < argc ? std::string_view(argv[++index]) : std::string_view{})
                                                     : argument.substr(flag.size() + 1U);
@@ -4011,10 +4012,15 @@ inline Options parse_options(
             "context must be non-zero");
     }
     options.mtp_native_bundle = !options.mtp_bundle_path.empty() && options.rotary.mode()!=strix::RotaryMode::yarn;
-    // The served form has no known prompt for the resolver to size the context from: an explicit capacity other than
-    // the qualified 8192 is the same automatic unqualified-context decision the CLI resolver makes beyond 8192
-    // (docs/models/qwen3.8/README.md), not a reason to drop the qualified profile or to refuse the server.
-    if (served_context_implies_unqualified(options)) options.unqualified_context = true;
+    // The deploy context pin reserves capacity for the tiled handoff. Keep the
+    // same long-context admission the CLI applies when deriving its own capacity.
+    const char* pipe = strix::envcfg::text("STRIX_QWEN_PF_PIPE");
+    const bool deploy_pair = options.deployment_spec &&
+        (deploy::staged_topology(options.deployment_spec->topology) ||
+         (options.deployment_spec->topology == "auto" && pipe && std::string_view(pipe) == "1"));
+    if (served_context_implies_unqualified(options) ||
+        (deploy_pair && options.context_explicit && options.context_tokens != 8192U))
+        options.unqualified_context = true;
     if (options.unqualified_context && !options.context_explicit)
         throw std::invalid_argument("--unqualified-context requires --context");
     if (!options.raw_recording_path.empty()) {

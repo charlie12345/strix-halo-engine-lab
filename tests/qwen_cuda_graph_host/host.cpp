@@ -52,6 +52,7 @@ struct MultiShape {
     dim3 tree_grid{0U, 0U, 0U};
     bool head_all = false;
     bool tree_aligned = true;
+    bool kv_fp16 = false;
 };
 namespace qsa {
 struct LayerState { void *kv, *index, *pooled; std::uint32_t* valid; };
@@ -101,7 +102,7 @@ void capture_test() {
 void pool_test() {
     const std::uint32_t rows[kMaxSegments]{1};
     MultiShape shape;
-    require(graph_shape(rows, 1, m.qws, shape), "one-row graph declined");
+    require(graph_shape(rows, 1, m.qws, shape, false), "one-row graph declined");
     require(shape.pool_grid >= 80 && shape.pool_grid <= 160, "cold pool serialized instead of sized for device");
     for (const unsigned blocks : {0U, 1U, 513U, 65536U}) {
         unsigned visits = 0, busy = 0, longest = 0;

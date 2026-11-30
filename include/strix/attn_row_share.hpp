@@ -157,4 +157,16 @@ constexpr Plan plan_device(unsigned rows, unsigned group, unsigned len, const De
         return Plan{1U, blocks_for(rows, group, 1U), 1U};
     return plan_table(rows, group, len, table->bands, table->n_bands, enabled);
 }
+// The pairs of a block lie in one row when the pair count divides the group (block b holds j = b*P .. b*P+P-1 and a row
+// is the run of `group` consecutive pairs). A walk whose rows see different positions (a key list per row) shares a
+// block's loads only across the q heads of one row.
+constexpr bool pairs_share_row(unsigned group, unsigned pairs) {
+    return pairs != 0U && group != 0U && group % pairs == 0U;
+}
+// Plan of a key-list walk: a choice whose blocks would span rows keeps its walk with one pair per block.
+constexpr Plan per_row_keys(Plan plan, unsigned rows, unsigned group) {
+    if (pairs_share_row(group, plan.pairs))
+        return plan;
+    return Plan{1U, blocks_for(rows, group, 1U), plan.walk};
+}
 }  // namespace strix::attn_row_share

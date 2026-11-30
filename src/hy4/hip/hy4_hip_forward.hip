@@ -2624,8 +2624,8 @@ struct Forward::Impl {
         std::uint16_t* base;
         std::size_t elements;
     };
-    [[nodiscard]] std::array<CachePiece, 3> cache_pieces(std::uint32_t l, std::uint32_t positions) const {
-        if (first != 0U || last != c.layers || l >= c.layers) throw std::logic_error("hy4 hip forward: cache pieces on a whole-model rank");
+    [[nodiscard]] std::array<CachePiece, 3> cache_pieces(std::uint32_t l, std::uint32_t positions, bool sealed = false) const {
+        if (l < first || l >= last) throw std::logic_error("hy4 hip forward: cache pieces outside the layer stage");
         if (positions > context) throw std::invalid_argument("hy4 hip forward: cache positions beyond the context");
         const auto lc = layer_caches(c, l, context, rows::cache_rows(rmax, vr.max));
         const auto rows_of = [positions](std::uint64_t n) { return static_cast<std::size_t>(std::min<std::uint64_t>(positions, n)); };
@@ -2633,11 +2633,20 @@ struct Forward::Impl {
         pieces[0] = {latent[l], rows_of(lc.latent_rows) * lc.latent.width};
         if (c.indexed[l] != 0U) {
             pieces[1] = {tkeys[l], rows_of(lc.token_rows) * lc.token_keys.width};
-            const std::uint64_t groups = (std::uint64_t{positions} + c.index_ratio - 1U) / c.index_ratio;
+            const std::uint64_t groups = (std::uint64_t{positions} + (sealed ? 0U : c.index_ratio - 1U)) / c.index_ratio;
             pieces[2] = {gkeys[l], static_cast<std::size_t>(std::min<std::uint64_t>(groups, lc.group_rows)) * lc.group_keys.width};
         }
         return pieces;
     }
+    template <class Copy>
+    void slot_state_pieces(std::uint32_t positions, Copy&& copy) const {
+        if (positions > context || nx.on || df.on)
+            throw std::invalid_argument("hy4 slot state requires a target-only frontier within context");
+        for (std::uint32_t l = first; l < last; ++l)
+            for (const auto& region : cache_pieces(l, positions, true))
+                if (region.elements != 0U) copy(region.base, region.elements * sizeof(std::uint16_t));
+    }
+
     void cache_copy(std::uint32_t l, std::uint32_t positions, std::byte* host, std::size_t bytes, bool out) {
         std::size_t at = 0;
         for (const auto& piece : cache_pieces(l, positions)) {
@@ -2699,9 +2708,62 @@ void Forward::bind_slot(std::uint32_t slot) {
     if (impl_->seqs.empty()) throw std::logic_error("hy4 hip forward: configure_slots first");
     impl_->bind_slot(slot);
 }
-const float* Forward::forward_slots(const session::SlotRows* groups, std::uint32_t n, const std::uint32_t* tokens, bool auto_commit) {
-    return impl_->forward_slots(groups, n, tokens, auto_commit);
+const float* Forward::forward_slots(const session::SlotRows* groups, std::uint32_t n, const std::uint32_t* tokens,
+                                    std::uint32_t eager) {
+    return impl_->forward_slots(groups, n, tokens, eager);
 }
+void Forward::export_slot_hidden(float* host, std::uint32_t rows) const {
+    const auto& m = *impl_;
+    if (m.last == m.c.layers || rows == 0U || rows > m.vr.max) throw std::invalid_argument("invalid Hy4 slot seam export");
+    check(hipMemcpy(host, m.vr.x0, rows * seam_row_bytes(), hipMemcpyDeviceToHost), "Hy4 slot seam export");
+}
+void Forward::import_slot_hidden(const float* host, std::uint32_t rows) const {
+    const auto& m = *impl_;
+    if (m.first == 0U || rows == 0U || rows > m.vr.max) throw std::invalid_argument("invalid Hy4 slot seam import");
+    check(hipMemcpyAsync(m.vr.x0, host, rows * seam_row_bytes(), hipMemcpyHostToDevice, m.s), "Hy4 slot seam import");
+}
+std::size_t Forward::slot_state_bytes(std::uint32_t rows) const {
+    std::size_t bytes = std::size_t{rows} * sizeof(std::uint32_t);
+    impl_->slot_state_pieces(rows, [&](const void*, std::size_t n) { bytes += n; });
+    return bytes;
+}
+void Forward::export_slot_state(std::uint32_t lane, std::uint32_t rows, std::span<std::byte> state) {
+    auto& m = *impl_;
+    if (state.size() != slot_state_bytes(rows) || m.book.committed(lane) != rows ||
+        std::ranges::any_of(m.book.pending(), [lane](const auto& group) { return group.slot == lane; }))
+        throw std::invalid_argument("Hy4 capture requires the slot's committed frontier");
+    m.bind_slot(lane);
+    const auto ids = std::as_bytes(std::span(m.tokens));
+    std::ranges::copy(ids, state.begin());
+    auto* out = state.data() + ids.size();
+    m.slot_state_pieces(rows, [&](const void* src, std::size_t bytes) {
+        check(hipMemcpyAsync(out, src, bytes, hipMemcpyDeviceToHost, m.s), "Hy4 slot state export");
+        out += bytes;
+    });
+    sync();
+}
+void Forward::import_slot_state(std::uint32_t lane, std::uint32_t rows, std::span<const std::byte> state) {
+    auto& m = *impl_;
+    if (state.size() != slot_state_bytes(rows) || !m.book.pending().empty())
+        throw std::invalid_argument("invalid Hy4 slot restore");
+    const auto id_bytes = std::size_t{rows} * sizeof(std::uint32_t);
+    std::vector<std::uint32_t> ids(rows);
+    if (rows != 0U) std::memcpy(ids.data(), state.data(), id_bytes);
+    if (std::ranges::any_of(ids, [&](auto id) { return id >= m.c.vocab; }))
+        throw std::invalid_argument("invalid token ID in Hy4 slot state");
+    m.reset_slot(lane);
+    const auto* in = state.data() + id_bytes;
+    m.slot_state_pieces(rows, [&](void* dst, std::size_t bytes) {
+        check(hipMemcpyAsync(dst, in, bytes, hipMemcpyHostToDevice, m.s), "Hy4 slot state restore");
+        in += bytes;
+    });
+    sync();
+    m.tokens = std::move(ids);
+    m.pos = rows;
+    m.book.set_committed(lane, rows);
+}
+
+bool Forward::slot_prefill_uses_verify_rows() const noexcept { return impl_->rmax == 0U; }
 void Forward::commit_slots(const std::uint32_t* accept) { impl_->commit_slots(accept); }
 const std::vector<float>& Forward::slot_prompt_logits() const noexcept { return impl_->slot_last; }
 std::span<const std::uint32_t> Forward::rows_greedy() const noexcept { return impl_->vr.greedy; }

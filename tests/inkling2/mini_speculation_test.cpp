@@ -56,6 +56,9 @@ public:
     void verify(std::span<const std::uint32_t> inputs, std::vector<std::uint32_t>& greedy) override {
         const auto drafts = inputs.subspan(1U);
         saw_eos_draft_ |= std::ranges::find(drafts, eos) != drafts.end();
+        // The window's last row selects the next truth token: a stop token there ends the window before it.
+        const auto next = static_cast<std::size_t>(position_) + inputs.size();
+        saw_eos_window_ |= next < truth_.size() && truth_[next] == eos;
         window_.verify(plan_, storage_, position_, inputs, greedy, [this](auto token) { return step(token); });
     }
 
@@ -71,6 +74,7 @@ public:
     }
 
     bool saw_eos_draft() const { return saw_eos_draft_; }
+    bool saw_eos_window() const { return saw_eos_window_; }
 
 private:
     Window::Plan plan_;
@@ -79,6 +83,7 @@ private:
     Window window_;
     unsigned position_{};
     bool saw_eos_draft_{};
+    bool saw_eos_window_{};
 };
 
 class FixtureChain final : public spec::ChainDrafter {
@@ -351,7 +356,12 @@ void check_continuation(std::span<const std::uint32_t> truth, std::uint32_t prom
         require(drafter.stats().source_accepted[arm] > 0U, "expected drafter accepted no drafts");
         require(drafter.stats().passes < plain_result.steps_executed, "expected drafter saved no passes");
     }
-    if (expect_eos_draft) require(staged.saw_eos_draft(), "EOS was never drafted");
+    // BlockDrafter trims a linear proposal at its first stop token (7162180b88): the window still reaches the row
+    // that selects the stop, but never carries the stop token as a draft.
+    if (expect_eos_draft) {
+        require(!staged.saw_eos_draft(), "a stop token was drafted into a window");
+        require(staged.saw_eos_window(), "no window ended at the stop token");
+    }
 }
 
 }  // namespace

@@ -35,6 +35,7 @@ struct ReplicaProxyConfig {
     int idle_timeout_ms = 0;
     std::size_t affinity_entries = 4096;
     std::size_t block_bytes = 1024;
+    bool work_aware = false;
 };
 
 class ReplicaProxy {

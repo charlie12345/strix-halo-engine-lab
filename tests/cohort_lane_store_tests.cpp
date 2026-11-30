@@ -229,6 +229,37 @@ void test_prompt_checkpoint(bool reusable) {
     check(home.stats().entries == entries && home.stats().checkpoints == checkpoints, name + ": retain off keeps nothing");
 }
 
+void test_prefixes_with_named_turns() {
+    LaneBackend backend(2);
+    backend.reusable = true;
+    auto policy = retention(true);
+    policy.prefixes_with_turns = true;
+    CohortLaneStore home(backend, policy);
+    CohortDecoder decoder(backend, config(&home));
+    auto turn = std::make_shared<CohortTurn>();
+    turn->metadata = {"c1", "chat-v1", "pair", ""};
+    turn->max_state_bytes = 1U << 16;
+    const auto prompt = prompt_of(18, 3);
+    auto named = request(1, prompt, 6);
+    named.turn = turn;
+    const auto first = run_one(decoder, named);
+    auto follow = prompt;
+    follow.insert(follow.end(), first.ids.begin(), first.ids.end());
+    follow.push_back(5U);
+    const auto plain = run_one(decoder, request(2, follow, 5));
+    check(plain.restored == 0 && plain.ids == solo(follow, 5), "named snapshots stay private");
+    follow.push_back(6U);
+    named = request(3, follow, 5);
+    named.turn = turn;
+    const auto next = run_one(decoder, named);
+    check(next.restored > 0 && next.ids == solo(follow, 5) && home.stats().turn_hits == 1,
+          "named continuation reuses its own turn");
+    auto ordinary = follow;
+    ordinary.push_back(7U);
+    const auto reused = run_one(decoder, request(4, ordinary, 5));
+    check(reused.restored > 0 && reused.ids == solo(ordinary, 5), "ordinary prefixes share the bounded turn store");
+}
+
 void test_named_turns() {
     LaneBackend be(2);
     be.reusable = true;
@@ -575,6 +606,7 @@ int main() {
         test_prompt_checkpoint(false);
         test_prompt_checkpoint(true);
         test_named_turns();
+    test_prefixes_with_named_turns();
         test_restore_declined_and_failed();
         test_home_refuses_backend_without_state();
         test_session_named();

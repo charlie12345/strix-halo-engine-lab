@@ -55,6 +55,15 @@ Measured on a served pair, three-turn conversation, 48 generated tokens per turn
 
 Reply text is identical with the cache on and off in every turn of these runs (one and four conversations).
 
+## Qwen (RTX)
+
+`strix-cuda-qwen-serve --reply-cache on` keeps the whole lane at the end of a finished reply (rows of the prompt and
+every emitted token but the last, plus the recurrent and conv state) as a `reply_end` entry keyed by prompt + reply.
+The prompt-end checkpoints stay in the block-aligned prefix state cache; a request first looks for a reply end, then
+for a block checkpoint. The key includes the last emitted token, so under MTP the restored boundary pair always
+belongs to the follow-up. Off until `qwen_reply_end_e2e` passes on the bound device (decoded state and follow-up
+ids/logits equal to a cold prefill), see `docs/models/qwen3.8/rtx-serve.md`.
+
 ## MiniMax
 
 `STRIX_MM_SERVE_PREFIX=1` reuses group-aligned prefill rows of a resident slot (8192 tokens by default), which

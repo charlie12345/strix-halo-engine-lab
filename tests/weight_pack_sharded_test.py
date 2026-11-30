@@ -173,6 +173,15 @@ def run(packer, planner, work):
     assert "no permitted SP width" in cli(
         packer, *selection, *study, "--sp-error-limit", "0", "--sp-plan-out", "refused.tsv", exit_code=1).stderr
     assert not (work / "refused.tsv").exists()
+    allocation_map = work / "sp-allocation.tsv"
+    allocation_map.write_text(f"tensor\tlayer\tclass\tformats\n{a}\t1\texperts\tsp3\n"
+                              f"{b}\t1\texperts\tsp3\n", encoding="ascii")
+    allocation = ["--model", ".", "--allocate-map", "sp-allocation.tsv", "--allocate-report", "sensitivity.tsv",
+                  "--budget-bytes", "208"]
+    sp_plan = cli(packer, *allocation, "--table", "auto")
+    assert "bytes=208 native_bytes=648" in sp_plan.stderr
+    assert sp_plan.stdout.splitlines()[1:] == [f"{a}\tsp3\t104\tboth", f"{b}\tsp3\t104\timportance"]
+    assert not cli(packer, *allocation, "--table", "fixed", exit_code=2).stdout
     overlap = selection.copy()
     overlap[overlap.index("0.eval")] = "full.moments"
     assert "calibration and evaluation statistics share" in cli(
@@ -189,6 +198,86 @@ def run(packer, planner, work):
     manifest["weight_map"][a] = "1.safetensors"
     (work / "model.safetensors.index.json").write_text(json.dumps(manifest), encoding="utf-8")
     assert "shard mapping" in cli(packer, "--model", ".", "--probe-source", a, exit_code=1).stderr
+
+
+def budget_q8(packer, work):
+    # A layer-class pair must remain whole. Include a second class in layer 0
+    # and let layer 1 stay at its original Q8_0 size.
+    names = ["blk.0.attn_gate.weight", "blk.0.attn_qkv.weight",
+             "blk.0.ssm_out.weight", "blk.1.attn_qkv.weight"]
+
+    def gguf_string(value):
+        value = value.encode("ascii")
+        return struct.pack("<Q", len(value)) + value
+
+    payload = (struct.pack("<H", 0x3C00) + bytes(range(32))) * 4
+    stride = (len(payload) + 31) // 32 * 32
+    gguf = b"GGUF" + struct.pack("<IQQ", 3, len(names), 1)
+    gguf += gguf_string("general.architecture") + struct.pack("<I", 8) + gguf_string("fixture")
+    for i, name in enumerate(names):
+        gguf += gguf_string(name) + struct.pack("<IQQIQ", 2, 128, 1, 8, i * stride)
+    gguf += bytes(-len(gguf) % 32) + payload.ljust(stride, b"\0") * len(names)
+    model = work / "allocation.gguf"
+    model.write_bytes(gguf)
+
+    mapping = work / "allocation-map.tsv"
+    labels = [("0", "in", "q4"), ("0", "in", "q4"), ("0", "out", "q4,q6"), ("1", "in", "q4")]
+    mapping.write_text("tensor\tlayer\tclass\tformats\n" +
+                       "".join("\t".join([name, *label]) + "\n" for name, label in zip(names, labels)),
+                       encoding="ascii")
+
+    scores = work / "allocation-scores.tsv"
+    header = "tensor\tinput\tcal_rows\teval_rows\tformat\ttechnique\trel_error\tselected\n"
+    records = [(0, "q4", "rtn", .05), (1, "q4", "rtn", .20), (1, "q4", "importance", .10),
+               (2, "q6", "rtn", .01), (2, "q4", "rtn", .30), (3, "q4", "rtn", .80)]
+    score_rows = [f"{names[i]}\tx\t1\t1\t{fmt}\t{coder}\t{error}\t0\n" for i, fmt, coder, error in records]
+    scores.write_text(header + "".join(score_rows), encoding="ascii")
+
+    def cli(*args, code=0):
+        result = subprocess.run([packer, "--model", model, *args], cwd=work,
+                                capture_output=True, text=True)
+        assert result.returncode == code, (result.returncode, result.stdout, result.stderr)
+        return result
+
+    allocate = ["--allocate-map", mapping, "--allocate-report", scores, "--budget-bytes"]
+    expected = [
+        "tensor\tformat\tbytes\tcoder",
+        f"{names[0]}\tq4\t68\trtn",
+        f"{names[1]}\tq4\t68\timportance",
+        f"{names[2]}\tq6\t100\trtn",
+        f"{names[3]}\tkeep\t136\t",
+    ]
+    result = cli(*allocate, "372")
+    assert result.stdout.splitlines() == expected
+    assert "native_bytes=544 budget_bytes=372" in result.stderr
+    assert "0\tin\tq4\t136\t0.1\t1" in result.stderr
+    scores.write_text(header + "".join(reversed(score_rows)), encoding="ascii")
+    assert cli(*allocate, "372").stdout == result.stdout
+    assert "\tq6\t" in cli(*allocate, "508").stdout
+    assert cli(*allocate, "271", code=2).stdout == ""
+
+    plan = work / "allocation.plan"
+    plan.write_text(result.stdout, encoding="ascii")
+    write_moments(work / "allocation-fit.moments", names[1], 128)
+    write_moments(work / "allocation-eval.moments", names[1], 128, token=43)
+    cli("--plan", plan, "--out", "allocation.lp", "--moments", "allocation-fit.moments",
+        "--eval", "allocation-eval.moments", "--heldout", "gate.txt", "--threads", "1")
+    packed = (work / "allocation.lp").read_bytes().split(b"\nend\n", 1)[0].decode().splitlines()
+    rows = [line.split() for line in packed[2:]]
+    assert sorted((row[1], row[2], int(row[7])) for row in rows) == [
+        (names[0], "strix.q4_g64", 68), (names[1], "strix.q4_g64", 68), (names[2], "strix.q6_g64", 100)]
+    assert model.read_bytes() == gguf
+
+    # Missing scores for just one member pin its entire group.
+    scores.write_text(header + "".join(score_rows[1:]), encoding="ascii")
+    kept = cli(*allocate, "430").stdout
+    assert all(f"{name}\tkeep\t136\t" in kept for name in names[:2])
+    # An explicit keep pins a group even when all scores exist.
+    scores.write_text(header + "".join(score_rows), encoding="ascii")
+    mapping.write_text(mapping.read_text(encoding="ascii").replace(f"{names[1]}\t0\tin\tq4",
+                                                                   f"{names[1]}\t0\tin\tkeep"),
+                       encoding="ascii")
+    assert cli(*allocate, "430").stdout == kept
 
 
 def ernie(planner, description, work):
@@ -212,4 +301,5 @@ if __name__ == "__main__":
         work = Path(directory)
         packer, planner, description = [Path(arg).resolve() for arg in sys.argv[1:]]
         run(packer, planner, work)
+        budget_q8(packer, work)
         ernie(planner, description, work)

@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <chrono>
+#include <cstring>
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
@@ -69,6 +71,10 @@ struct Image {
                         code = sf::e2m1_encode(static_cast<float>(x));
                         value = sf::e2m1(static_cast<std::uint8_t>(code)) * sf::e4m3(fp4_scales[scale_idx]) * outer[0];
                         break;
+                    case lp::Format::fp16:
+                        value = static_cast<float>(x) * float_scales[scale_idx];
+                        code = strix::numeric::f16_bits::f32_to_f16_bits(value);
+                        break;
                     default:
                         value = static_cast<float>(x) * float_scales[scale_idx];
                         code = sf::bf16_encode(value);
@@ -95,7 +101,7 @@ struct Image {
             view.scales = fp4_scales.get();
             view.scale_row_stride_bytes = scale_stride;
             view.outer_scales = outer.get();
-        } else if (format != lp::Format::bf16) {
+        } else if (format != lp::Format::bf16 && format != lp::Format::fp16) {
             view.scales = float_scales.get();
             view.scale_row_stride_bytes = scale_stride * sizeof(float);
         }
@@ -153,7 +159,8 @@ bool exercise(lp::Operand operand, lp::MatrixClass matrix, bool native) {
     const bool integer = operand.format == lp::Format::int8 || operand.format == lp::Format::int4;
     const lp::KvQReadContract contract{lp::Operand{lp::Format::fp32}, operand, operand,
                                       integer ? lp::Accumulate::i32_then_fp32 : lp::Accumulate::fp32,
-                                      lp::Rounding::nearest_even_saturate};
+                                      operand.format == lp::Format::fp16 ? lp::Rounding::nearest_even :
+                                          lp::Rounding::nearest_even_saturate};
     const lp::Candidate<lp::KvQReadContract> candidate{contract, "kv-q-fixture", matrix, lp::Tier::fast,
                                                        true, true, false, 0U, "kv-q-fixture-fallback", false};
     args.selection = {map.get(), physical_rows, limits.get()};
@@ -223,6 +230,68 @@ bool exercise(lp::Operand operand, lp::MatrixClass matrix, bool native) {
             if (!compare(out[r * out_stride + d], d < v_width ? 0.0F : poison, 0.0F, r / q_rows, r % q_rows, d))
                 return false;
     return true;
+}
+
+// Both launch arms use identical resident INT8 codes and token scales.
+template <class Runtime>
+void benchmark_token_int8(lp::MatrixClass matrix) {
+    constexpr unsigned width = 128U, heads = 8U, kv_heads = 2U;
+    constexpr auto op = lp::kv_q::int8_token;
+    constexpr lp::KvQReadContract contract{{lp::Format::fp32}, op, op,
+        lp::Accumulate::i32_then_fp32, lp::Rounding::nearest_even_saturate};
+    const lp::Candidate<lp::KvQReadContract> candidate{contract, "kv-int8-token-fixture", matrix, lp::Tier::fast};
+    for (const unsigned keys : {8192U, 32767U, 32768U, 65536U, 131072U}) {
+        Buffer<Runtime, std::int8_t> k(std::size_t{keys} * kv_heads * width), v(std::size_t{keys} * kv_heads * width);
+        Buffer<Runtime, float> ks(std::size_t{keys} * kv_heads), vs(std::size_t{keys} * kv_heads);
+        for (unsigned i = 0; i < keys * kv_heads; ++i) {
+            ks[i] = 0.0078125F * static_cast<float>(1U + i % 7U);
+            vs[i] = 0.0078125F * static_cast<float>(1U + i % 5U);
+            for (unsigned d = 0; d < width; ++d) {
+                k[std::size_t{i} * width + d] = static_cast<std::int8_t>(static_cast<int>((i * 11U + d * 7U) % 255U) - 127);
+                v[std::size_t{i} * width + d] = static_cast<std::int8_t>(static_cast<int>((i * 19U + d * 17U) % 255U) - 127);
+            }
+        }
+        for (const unsigned rows : {1U, 8U}) {
+            Buffer<Runtime, float> q(rows * heads * width), output(rows * heads * width);
+            for (unsigned i = 0; i < rows * heads * width; ++i)
+                q[i] = static_cast<float>(static_cast<int>((i * 41U) % 113U) - 56) / 64.0F;
+            lp::KvQReadArgs args{};
+            constexpr auto row_bytes = width * sizeof(float);
+            args.q = {q.get(), nullptr, nullptr, nullptr, row_bytes, rows * row_bytes};
+            args.output = {output.get(), row_bytes, rows * row_bytes};
+            args.k = {k.get(), ks.get(), nullptr, nullptr, width, std::size_t{keys} * width, sizeof(float),
+                      std::size_t{keys} * sizeof(float)};
+            args.v = {v.get(), vs.get(), nullptr, nullptr, width, std::size_t{keys} * width, sizeof(float),
+                      std::size_t{keys} * sizeof(float)};
+            args.query_rows = rows;
+            args.kv_rows = keys;
+            args.query_heads = heads;
+            args.kv_heads = kv_heads;
+            args.head_dim = args.value_dim = width;
+            args.query_position = keys - rows;
+            args.softmax_scale = 0.0883883476F;
+            double ms[2][5]{}, maximum_error = 0.0;
+            std::vector<float> control(rows * heads * width);
+            for (unsigned pair = 0; pair < 6U; ++pair)
+                for (unsigned pass = 0; pass < 2U; ++pass) {
+                    const unsigned arm = (pair + pass) & 1U;
+                    const auto start = std::chrono::steady_clock::now();
+                    Runtime::enqueue(args, {candidate, arm == 0U ? lp::Body::dequant_bf16 : lp::Body::native});
+                    Runtime::synchronize();
+                    if (pair != 0U)
+                        ms[arm][pair - 1U] = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - start).count();
+                    else if (arm == 0U)
+                        std::copy_n(output.get(), control.size(), control.begin());
+                    else
+                        for (std::size_t i = 0; i < control.size(); ++i)
+                            maximum_error = std::max(maximum_error, std::fabs(double{output[i]} - control[i]));
+                }
+            for (auto& samples : ms) std::sort(std::begin(samples), std::end(samples));
+            std::printf("keys=%u rows=%u dequant_bf16=%.3fms native_i8=%.3fms max_delta=%.6f\n",
+                        keys, rows, ms[0][2], ms[1][2], maximum_error);
+        }
+    }
 }
 
 } // namespace kv_q_cases

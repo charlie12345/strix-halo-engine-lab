@@ -4,6 +4,8 @@
 // refusal of a prompt at the context limit, the prompt windows of the shared layer pipeline, and the single option parser /
 // resolver.
 #include "strix/ernie/pair_speculation.hpp"
+#include "strix/ernie/serve_slots.hpp"
+#include "strix/pair/lane_overlap.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -15,6 +17,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 namespace pr = strix::ernie::pair;
@@ -280,7 +283,9 @@ std::vector<std::uint32_t> expected(std::vector<std::uint32_t> prompt, unsigned 
     return ids;
 }
 
-void interleaved_cohort() {
+// overlap: the serve binding's form (strix/pair/lane_overlap.hpp): lane i+1 is issued before lane i's id is read when
+// lane i is overlappable (greedy; the odd lanes here), the follower serves the commands in arrival order.
+void interleaved_cohort(bool overlap) {
     constexpr std::uint32_t lanes = 8U, period = 31U;
     using Slot = pr::PairSlot<LeadDevice, MemLink>;
     Pair p({}, period, lanes);
@@ -298,11 +303,21 @@ void interleaved_cohort() {
         last[lane] = slots[lane]->prefill_slot_first(lane, prompt, true);
         check(last[lane] == lane + 2U, "cohort prefill returns each lane's first id");
     }
+    std::size_t overlapped = 0;
     for (std::uint32_t round = 0; round < 4U; ++round) {
+        std::array<std::uint32_t, lanes> tops{}, ids{};
+        overlapped += strix::pair::overlap_two_stage_lanes(
+            lanes,
+            [&](std::size_t lane) {
+                ids[lane] = last[lane];
+                slots[lane]->issue_decode(std::span(ids).subspan(lane, 1U));
+            },
+            [&](std::size_t lane) {
+                slots[lane]->finish_decode(std::span(ids).subspan(lane, 1U), std::span(tops).subspan(lane, 1U));
+            },
+            [&](std::size_t lane) { return slots[lane]->decode_overlappable(); }, overlap);
         for (std::uint32_t lane = 0; lane < lanes; ++lane) {
-            std::uint32_t top = 0U;
-            const std::array ids{last[lane]};
-            slots[lane]->decode_slots(std::span(&lane, 1U), ids, std::span(&top, 1U));
+            const std::uint32_t top = tops[lane];
             check(top == lane + round + 3U, "interleaved verify uses the lane's position and id");
             if (requests[lane].final_logits) {
                 std::vector<float> logits(kVocab);
@@ -312,6 +327,8 @@ void interleaved_cohort() {
             last[lane] = top;
         }
     }
+    // Odd lanes are greedy (overlappable); lanes 1, 3 and 5 are followed by another lane: 3 per round.
+    check(overlapped == (overlap ? 3U * 4U : 0U), "greedy lanes overlap, sampled lanes run serially");
     for (std::uint32_t lane = 0; lane < lanes; ++lane) slots[lane]->release_slot(lane);
     // Reuse one lane after all previous requests have ended, with a different prompt length.
     const std::vector<std::uint32_t> fresh{28U};
@@ -578,6 +595,30 @@ void verify_scores_and_live() {
     check(p.follow_device.id_steps == 0U, "sampled verify keeps every row's scores (follow_rows)");
 }
 
+void greedy_verify_wire_identity() {
+    // The served resident slot opens the same verify wire with or without final scores.
+    const std::vector<std::uint32_t> prompt{0, 1, 2, 3};
+    const auto run = [&](bool scores) {
+        Pair p({}, 5U);
+        pr::LeadRequest request;
+        request.max_tokens = 12U;
+        request.final_logits = scores;
+        pr::PairSlot slot(p.lead_device, p.lead, request, false);
+        std::vector ids{slot.prefill_slot_first(0U, prompt, true)};
+        while (ids.size() < request.max_tokens) {
+            std::uint32_t next = 0;
+            slot.decode_slots({}, std::span(ids).last(1), std::span(&next, 1));
+            ids.push_back(next);
+        }
+        check(scores ? slot.logit_width() == kVocab : slot.logit_width() == 0U, "only the score arm receives logits");
+        slot.release_slot(0U);
+        p.finish();
+        check(p.follow_device.id_steps == (scores ? 0U : request.max_tokens - 1U), "wire selects score or id head");
+        return std::tuple{ids, p.follow_device.last_state, p.follow_device.last_hashes};
+    };
+    check(run(false) == run(true), "ID-only and full-score verify preserve every id, state row and logit hash");
+}
+
 void missing_model_arm() {
     Pair p;
     const std::vector<std::uint32_t> prompt{11, 22, 33};
@@ -687,9 +728,183 @@ void draft_frontier() {
     }
 }
 
+struct CohortDevice {
+    using Group = strix::session::SlotBook::Group;
+    std::vector<std::vector<std::uint32_t>> history;
+    std::uint32_t active = 0U, max_group = 0U, widest_verify = 0U;
+    explicit CohortDevice(std::uint32_t slots) : history(slots) {}
+    void select_slot(std::uint32_t lane) { active = lane; }
+    void reset() { history.at(active).clear(); }
+    void rewind(std::uint32_t rows) { history.at(active).resize(rows); }
+    void read_embedding(std::uint32_t id, std::span<float> row) { row.front() = static_cast<float>(id); }
+    std::size_t image_bytes(std::uint32_t rows) const { return std::size_t{rows} * sizeof(std::uint32_t); }
+    std::vector<std::byte> capture_image(std::uint32_t lane, std::uint32_t rows) {
+        const auto bytes = std::as_bytes(std::span(history.at(lane)).first(rows));
+        return {bytes.begin(), bytes.end()};
+    }
+    void restore_image(std::uint32_t lane, std::uint32_t, std::uint32_t rows, std::span<const std::byte> bytes) {
+        auto& target = history.at(lane);
+        target.resize(rows);
+        std::memcpy(target.data(), bytes.data(), rows * sizeof(target.front()));
+    }
+    void local_groups(std::span<const Group> plan, std::span<const pr::ServeGroup> groups,
+                      std::span<const std::uint32_t> ids, bool prompt, bool final, pr::ServeReply& reply) {
+        std::vector<std::uint32_t> tops;
+        for (const auto& g : plan)
+            for (std::uint32_t row = 0; row < g.rows; ++row)
+                tops.push_back(append(g, row, ids[g.row0 + row]));
+        head(plan, groups, tops, prompt, final, reply);
+    }
+private:
+    std::uint32_t append(const Group& g, std::uint32_t row, std::uint32_t id) {
+        auto& lane = history.at(g.slot);
+        const auto pos = g.pos0 + row;
+        if (lane.size() != pos) throw std::logic_error("leader slot position mismatch");
+        const auto value = ((lane.empty() ? 0U : lane.back()) + id + 5U * pos + 7U) % 97U;
+        lane.push_back(value);
+        return value;
+    }
+    void head(std::span<const Group> plan, std::span<const pr::ServeGroup> groups,
+              const std::vector<std::uint32_t>& tops, bool prompt, bool final, pr::ServeReply& reply) {
+        const auto width = static_cast<std::uint32_t>(plan.size());
+        if (prompt) max_group = std::max(max_group, width);
+        else widest_verify = std::max(widest_verify, width);
+        reply.ids.clear();
+        reply.scores.resize(plan.size());
+        if (!final) return;
+        if (!prompt) reply.ids = tops;
+        for (std::size_t i = 0; i < plan.size(); ++i) {
+            const auto top = tops[plan[i].row0 + plan[i].rows - 1U];
+            if (prompt) reply.ids.push_back(top);
+            if (groups[i].scores) {
+                reply.scores[i].assign(strix::ernie::draft_data::dims::vocab, -100.0F);
+                reply.scores[i][top] = 0.5F;
+                reply.scores[i][(top + 1U) % 97U] = -0.25F;
+            }
+        }
+    }
+};
+
+void served_local_groups() {
+    namespace sv = strix::serve;
+    using Slots = pr::LocalSlots<CohortDevice>;
+    constexpr std::uint32_t slots = 3U, context = 384U;
+    CohortDevice front(slots), reference(1U);
+    {
+        pr::Settings settings;
+        settings.context = context;
+        settings.draft = "off";
+        auto adapter = std::make_unique<Slots>(front, settings, slots);
+        auto* const bound = adapter.get();
+        sv::FixedKvCohort<Slots> batch(std::move(adapter), context, pr::kServeRows, slots);
+        sv::FixedKvCohort<Slots> solo(std::make_unique<Slots>(reference, settings, 1U), context, pr::kServeRows, 1U);
+        const std::vector<std::uint32_t> left(pr::kPoolRows + 3U, 31U);
+        const std::array right{61U, 16U, 4U, 42U, 60U}, third{5U, 9U, 7U, 4U, 12U};
+        const std::array prompts{sv::CohortPrompt{0U, left, true}, sv::CohortPrompt{1U, right, true},
+                                 sv::CohortPrompt{2U, third, true}};
+        batch.prefill_group(prompts);
+        const std::array groups{sv::CohortGroup{0U, 3U, false}, sv::CohortGroup{1U, 1U, true},
+                                sv::CohortGroup{2U, 2U, false}};
+        const std::array tokens{14U, 22U, 28U, 24U, 35U, 63U};
+        const std::array keep{1U, 1U, 0U};
+        std::array<std::uint32_t, tokens.size()> batch_top{}, solo_top{};
+        std::array<std::uint32_t, prompts.size()> first{};
+        for (const auto& p : prompts) first[p.lane] = batch.prefill_top(p.lane);
+        batch.verify(groups, tokens, batch_top);
+        const auto logits = batch.read_final_logits(1U);
+        const std::vector<float> batch_logits(logits.begin(), logits.end());
+        check(batch.verify_work().passes == 1U && batch.verify_work().physical_rows == tokens.size(), "one batched verify");
+        batch.commit_or_abort(keep);
+        const auto image = batch.capture_lane(0U, left.size() + 1U, sv::CohortBackend::LaneStatePurpose::prompt);
+        auto encoded = bound->encode_slot_state(image);
+        const auto decoded = bound->decode_slot_state(std::move(encoded));
+        batch.release(2U);
+        check(batch.restore_lane(2U, decoded, pr::kPoolRows), "restore immutable state in another slot");
+        batch.prefill(2U, std::span(left).subspan(pr::kPoolRows), false);
+
+        std::size_t offset = 0U;
+        for (std::size_t i = 0; i < groups.size(); ++i) {
+            solo.prefill(0U, prompts[i].tokens, true);
+            check(first[i] == solo.prefill_top(0U), "batch first id equals solo");
+            if (i == 0U) check(batch.prefill_top(2U) == solo.prefill_top(0U), "imported state equals cold first id");
+            const sv::CohortGroup solo_group{0U, groups[i].rows, groups[i].reads_scores};
+            solo.verify(std::span(&solo_group, 1U), std::span(tokens).subspan(offset, groups[i].rows),
+                        std::span(solo_top).subspan(offset, groups[i].rows));
+            if (i == 1U) {
+                const auto expected = solo.read_final_logits(0U);
+                check(expected.size() == batch_logits.size() &&
+                      std::memcmp(expected.data(), batch_logits.data(), expected.size_bytes()) == 0, "sampled logits bitwise solo");
+            }
+            solo.commit_or_abort(std::span(keep).subspan(i, 1U));
+            const auto lane = static_cast<std::uint32_t>(i);
+            if (lane != 2U) check(front.history[lane] == reference.history[0U], "committed history matches solo");
+            offset += groups[i].rows;
+        }
+        check(batch_top == solo_top, "all verify ids match solo");
+        std::vector<std::uint32_t> extended = left;
+        extended.insert(extended.end(), {14U, 91U});
+        batch.capture(0U, std::span(extended).first(extended.size() - 1U));
+        check(batch.restore(0U, extended) == pr::kPoolRows, "resident prefix leaves a prompt tail");
+        batch.prefill(0U, std::span(extended).subspan(pr::kPoolRows), false);
+        solo.prefill(0U, extended, true);
+        check(batch.prefill_top(0U) == solo.prefill_top(0U) && front.history[0U] == reference.history[0U],
+              "resident state equals cold");
+        check(front.max_group == 3U && front.widest_verify == 3U, "three lanes share a physical group");
+        bound->close();
+    }
+}
+
+void served_concurrency() {
+    namespace sv = strix::serve;
+    using Slots = pr::LocalSlots<CohortDevice>;
+    constexpr std::uint32_t context = 128U;
+    pr::Settings settings;
+    settings.context = context;
+    settings.draft = "off";
+    const auto run = [&](std::uint32_t concurrency, std::uint32_t first, std::uint32_t count) {
+        CohortDevice device(concurrency);
+        sv::FixedKvCohort<Slots> backend(std::make_unique<Slots>(device, settings, concurrency),
+                                        context, pr::kServeRows, concurrency);
+        sv::CohortConfig config;
+        config.context_draft = false;
+        config.prompt_group.max_members = concurrency;
+        sv::CohortDecoder decoder(backend, config);
+        for (std::uint32_t id = first; id < first + count; ++id) {
+            sv::CohortRequest request;
+            request.id = id;
+            request.prompt = {3U + id, 19U + id, 5U, 7U + id};
+            request.max_tokens = 11U;
+            request.reuse = request.retain = false;
+            request.traits = {id % 2U};
+            if (id % 2U) {
+                request.sampling.temperature = 0.75;
+                request.sampling.seed = 155U + id;
+            }
+            decoder.submit(std::move(request));
+        }
+        decoder.run();
+        auto results = decoder.take_finished();
+        std::ranges::sort(results, {}, &sv::CohortResult::id);
+        check(results.size() == count, "scheduler completes the requested concurrency");
+        if (concurrency > 1U)
+            check(device.max_group == concurrency && device.widest_verify == concurrency,
+                  "scheduler groups prompts and target verify to the configured concurrency");
+        return results;
+    };
+    for (const auto concurrency : {1U, 2U, 4U, 8U, 16U}) {
+        const auto grouped = run(concurrency, 1U, concurrency);
+        for (const auto& result : grouped) {
+            const auto solo = run(1U, static_cast<std::uint32_t>(result.id), 1U);
+            check(result.error.empty() && result.ids == solo.at(0U).ids && result.ids.size() == 11U,
+                  "scheduler output matches every solo request including seeded sampling");
+        }
+    }
+}
+
 void options() {
     const auto parse = [](std::vector<std::string> args) {
         pr::Settings s;
+        pr::resolve_profile(args, s, [](const char*) -> const char* { return nullptr; });
         for (std::size_t i = 0; i < args.size(); ++i)
             if (!pr::take_pair_option(args, i, s)) throw std::invalid_argument("unknown " + args[i]);
         return s;
@@ -701,6 +916,27 @@ void options() {
           pr::draft_mode(parse({"--no-mtp"}), nullptr) == "off" && pr::draft_mode(d, nullptr) == "auto",
           "CLI and serve share the draft stop switch before loading");
     check(d.window == pr::kDefaultWindow, "default prompt window");
+    check(d.product.profile == strix::profile::Name::standard && !d.decoded_tile && !d.greedy_id_only &&
+          d.draft_depth == pr::kVerifyRows - 1U, "exact defaults");
+    const auto fast = parse({"--profile=fast"});
+    check(!fast.decoded_tile && fast.product.find("decoded_tile")->status == strix::profile::Status::pending,
+          "FAST leaves an unqualified candidate off");
+    const auto sweep = parse({"--profile", "fast", "--decoded-tile", "1", "--expert-grouping", "0"});
+    check(sweep.decoded_tile && !sweep.expert_grouping, "explicit FAST candidate with grouped experts off");
+    const auto turbo = parse({"--profile", "turbo", "--expert-pack", "x.pack", "--draft-depth=2", "--greedy-id-only", "1"});
+    check(turbo.expert_pack == "x.pack" && turbo.draft_depth == 2U && turbo.greedy_id_only && !turbo.decoded_tile,
+          "TURBO keeps the exact path with explicit verified draft depth and checked pack path");
+    {
+        const auto env = [](const char* key) -> const char* {
+            if (std::string_view(key) == "STRIX_ERNIE_DRAFT_DEPTH") return "3";
+            if (std::string_view(key) == "STRIX_DECODED_TILE") return "1";
+            return nullptr;
+        };
+        std::vector<std::string> args{"--profile", "fast", "--decoded-tile", "0"};
+        pr::Settings from_env;
+        pr::resolve_profile(args, from_env, env);
+        check(!from_env.decoded_tile && from_env.draft_depth == 3U, "CLI overrides environment, unset CLI honours environment");
+    }
     check(d.draft == "auto" && !d.draft_given && parse({"--draft", "off"}).draft_given, "shared draft mode parser");
     check(parse({"--prefill-window", "1024"}).window == 1024U, "prefill window parsed");
     // --window-costs: measured half-window ms per width -> the shared two-stage selector per prompt; none -> the fixed width
@@ -718,6 +954,13 @@ void options() {
         try { (void)parse(bad); } catch (const std::invalid_argument&) { refused = true; }
         check(refused, "refused: " + bad[0]);
     }
+    for (const auto& bad : std::vector<std::vector<std::string>>{
+             {"--decoded-tile", "1"}, {"--expert-pack", "x.pack"}, {"--draft-depth", "8"},
+             {"--greedy-id-only", "yes"}, {"--profile", "fast", "--profile", "exact"}}) {
+        bool bad_profile = false;
+        try { (void)parse(bad); } catch (const std::invalid_argument&) { bad_profile = true; }
+        check(bad_profile, "refused: " + bad[0]);
+    }
     bool refused = false;
     try { pr::resolve_settings(parse({"--rank", "0"})); } catch (const std::invalid_argument&) { refused = true; }
     check(refused, "resolve: model required");
@@ -732,17 +975,21 @@ void options() {
 int main() {
     try {
         greedy_and_reset();
-        interleaved_cohort();
+        interleaved_cohort(false);
+        interleaved_cohort(true);
         stop_context_cancel();
         windowed_prompt();
         windows_and_identity();
         sampled();
         verify_rollback();
-    verify_scores_and_live();
+        verify_scores_and_live();
+        greedy_verify_wire_identity();
         missing_model_arm();
         default_arms_identity();
         draft_frontier();
         options();
+        served_local_groups();
+        served_concurrency();
     } catch (const std::exception& e) {
         std::cerr << "FAIL: exception " << e.what() << '\n';
         return 1;

@@ -59,6 +59,29 @@ std::uint32_t select_greedy_token(
 
 namespace {
 
+void validate_token_continuation(const SerialTokenContinuationRequest& request) {
+    if (!request.vocab_size || request.vocab_size > std::uint64_t{UINT32_MAX} + 1U ||
+        request.initial_token >= request.vocab_size ||
+        (request.stop_on_eos && request.eos_token_id >= request.vocab_size) ||
+        !request.context_capacity || request.start_position > request.context_capacity)
+        throw std::invalid_argument("invalid serial token continuation");
+}
+
+std::uint64_t continuation_steps(const SerialTokenContinuationRequest& request) {
+    return std::min(request.max_new_tokens - 1U, request.context_capacity - request.start_position);
+}
+
+void reserve_continuation(SerialGreedyRequestResult& result, std::uint64_t steps) {
+    if (steps >= result.generated_tokens.max_size())
+        throw std::length_error("greedy continuation response exceeds host vector capacity");
+    result.generated_tokens.reserve(static_cast<std::size_t>(steps) + 1U);
+}
+
+void mark_first_token() {
+    startup::first_token();
+    power::mark_first_token();
+}
+
 // Both logit-backed and preselected continuations leave the last output pending.
 template <class Select, class Consume>
 SerialGreedyRequestResult continue_serial(const SerialTokenContinuationRequest& request,
@@ -68,22 +91,16 @@ SerialGreedyRequestResult continue_serial(const SerialTokenContinuationRequest& 
     position = request.start_position;
     if (!request.max_new_tokens) return result;
 
-    const auto remaining = request.context_capacity - position;
-    const auto emissions = remaining == std::numeric_limits<std::uint64_t>::max()
-        ? request.max_new_tokens : std::min(request.max_new_tokens, remaining + 1U);
-    if (emissions > result.generated_tokens.max_size())
-        throw std::length_error("greedy continuation response exceeds host vector capacity");
-    result.generated_tokens.reserve(static_cast<std::size_t>(emissions));
+    reserve_continuation(result, continuation_steps(request));
 
     for (;;) {
         const auto next = select(result.generated_tokens.size(), position);
         if (next >= request.vocab_size)
             throw std::invalid_argument("greedy emission token is outside vocabulary");
-        startup::first_token();
-        power::mark_first_token();
+        if (result.generated_tokens.empty()) mark_first_token();
         result.generated_tokens.push_back(next);
         if (emit) emit(next);
-        if (next == request.eos_token_id) {
+        if (request.stop_on_eos && next == request.eos_token_id) {
             result.stop_reason = SerialRequestStopReason::eos;
             return result;
         }
@@ -104,14 +121,80 @@ SerialGreedyRequestResult execute_serial_token_continuation(
     const SerialTokenContinuationRequest& request,
     const std::function<std::uint32_t(std::uint32_t, std::uint64_t)>& decode,
     const std::function<void(std::uint32_t)>& emit) {
-    if (!request.vocab_size || request.vocab_size > std::uint64_t{UINT32_MAX} + 1U ||
-        request.initial_token >= request.vocab_size || request.eos_token_id >= request.vocab_size ||
-        !request.context_capacity || request.start_position > request.context_capacity || !decode)
-        throw std::invalid_argument("invalid serial token continuation");
+    validate_token_continuation(request);
+    if (!decode) throw std::invalid_argument("serial token continuation requires a decoder");
 
     auto pending = request.initial_token;
     return continue_serial(request, [&](std::uint64_t, std::uint64_t) { return pending; },
         [&](std::uint32_t input, std::uint64_t position) { pending = decode(input, position); }, emit);
+}
+
+SerialGreedyRequestResult execute_resident_decode(
+    const SerialTokenContinuationRequest& request, ResidentDecodeQueue& queue,
+    const std::function<void(std::span<const std::uint32_t>)>& emit) {
+    validate_token_continuation(request);
+    SerialGreedyRequestResult result;
+    result.final_position = request.start_position;
+    if (!request.max_new_tokens) return result;
+
+    const auto steps = continuation_steps(request);
+    reserve_continuation(result, steps);
+    const auto publish = [&](std::span<const std::uint32_t> ids) {
+        result.generated_tokens.insert(result.generated_tokens.end(), ids.begin(), ids.end());
+        if (emit) emit(ids);
+    };
+    mark_first_token();
+    publish(std::span(&request.initial_token, 1U));
+    if (request.stop_on_eos && request.initial_token == request.eos_token_id) {
+        result.stop_reason = SerialRequestStopReason::eos;
+        return result;
+    }
+    if (steps) {
+        const auto width = queue.window_size();
+        if (width == 0U) throw std::invalid_argument("resident decode requires a positive window size");
+        std::uint64_t remaining = steps;
+        const auto enqueue = [&](std::uint32_t slot) {
+            const auto count = static_cast<std::uint32_t>(std::min<std::uint64_t>(remaining, width));
+            if (count) queue.enqueue(slot, count);
+            remaining -= count;
+            return count;
+        };
+        try {
+            queue.begin(request);
+            std::uint32_t current = 0;
+            auto count = enqueue(current);
+            while (count) {
+                const auto next = (current + 1U) % ResidentDecodeQueue::slots;
+                const auto ahead = enqueue(next);
+                const auto reply = queue.wait(current);
+                if (reply.empty() || reply.size() > count)
+                    throw std::runtime_error("invalid resident decode reply");
+                const auto is_eos = [&](std::uint32_t id) { return request.stop_on_eos && id == request.eos_token_id; };
+                const bool stopped = is_eos(reply.back());
+                if (reply.back() >= request.vocab_size || (reply.size() < count && !stopped) ||
+                    std::ranges::any_of(reply.first(reply.size() - 1U),
+                        [&](auto id) { return id >= request.vocab_size || is_eos(id); }))
+                    throw std::runtime_error("invalid resident decode reply");
+                if (stopped && ahead && !queue.wait(next).empty())
+                    throw std::runtime_error("resident decode advanced after EOS");
+                result.steps_executed += reply.size();
+                publish(reply);
+                if (stopped) {
+                    result.stop_reason = SerialRequestStopReason::eos;
+                    break;
+                }
+                current = next;
+                count = ahead;
+            }
+        } catch (...) {
+            queue.abort();
+            throw;
+        }
+    }
+    result.final_position += result.steps_executed;
+    if (result.stop_reason != SerialRequestStopReason::eos && result.final_position == request.context_capacity)
+        result.stop_reason = SerialRequestStopReason::context_capacity;
+    return result;
 }
 
 SerialGreedyRequestResult execute_serial_greedy_continuation(
@@ -316,8 +399,7 @@ SerialGreedyTokenCursor::SerialGreedyTokenCursor(SerialGreedyRequest request) : 
 
 void SerialGreedyTokenCursor::emit_pending() {
     if (result_.generated_tokens.size() >= request_.max_new_tokens) { done_ = true; return; }
-    startup::first_token();
-    power::mark_first_token();
+    if (result_.generated_tokens.empty()) mark_first_token();
     result_.generated_tokens.push_back(pending_);
     if (pending_ == request_.eos_token_id) {
         result_.stop_reason = SerialRequestStopReason::eos;

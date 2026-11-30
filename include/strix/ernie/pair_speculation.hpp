@@ -43,7 +43,29 @@ public:
     }
 
     void stage_slot_window(std::uint32_t, std::span<const std::uint32_t> ids, std::span<std::uint32_t> top) {
-        if (ids.empty() || ids.size() != top.size() || ids.size() > verify_room(position_))
+        if (ids.size() != top.size()) throw std::logic_error("ernie pair: verify ids and top differ");
+        issue_window(ids);
+        receive_window(top);
+    }
+    // One-row decode split for strix/pair/lane_overlap.hpp: issue_decode runs stage 0 and sends the row, finish_decode
+    // takes the last stage's id and commits the row. decode_slots = issue_decode + finish_decode.
+    void issue_decode(std::span<const std::uint32_t> ids) {
+        if (ids.size() != 1U) throw std::logic_error("ernie pair: a decode step is one row");
+        issue_window(ids);
+    }
+    void finish_decode(std::span<const std::uint32_t> ids, std::span<std::uint32_t> top) {
+        if (ids.size() != 1U || top.size() != 1U) throw std::logic_error("ernie pair: a decode step is one row");
+        receive_window(top);
+        commit_slot_window(0U, ids, 1U);
+    }
+    // Another lane may run between this lane's issue_decode and finish_decode: the commit of a whole one-row window is
+    // host bookkeeping on both ranks, and the reply is one id. Not for a sampled lane (the reply carries the scores)
+    // nor a lane that feeds the model drafter (the follower's draft.keep reads the last forward's rows).
+    [[nodiscard]] bool decode_overlappable() const { return !scores_ && !live_; }
+
+private:
+    void issue_window(std::span<const std::uint32_t> ids) {
+        if (ids.empty() || ids.size() > verify_room(position_))
             throw std::logic_error("ernie pair: verify outside compressor group");
         send_window(WindowCommand{WindowOp::verify, static_cast<std::uint32_t>(ids.size())});
         // The window in ONE forward of k rows (shared verify window): the rank's rows are batch invariant (bits of every
@@ -52,9 +74,13 @@ public:
         const auto seam = device_.lead_rows(ids, StepInfo{request_.chat, position_, rows, false});
         if (seam.size() != std::size_t{rows} * kFlatFloats) throw std::logic_error("ernie pair: wrong verify seam size");
         link_.send(std::as_bytes(seam));
+    }
+    void receive_window(std::span<std::uint32_t> top) {
         link_.receive(std::as_writable_bytes(top));
         if (scores_) receive_scores(link_, final_);
     }
+
+public:
     // Sampled lanes (LeadRequest::final_logits / sample): the scores of the last window's last row (or the prompt's).
     [[nodiscard]] bool final_logits_supported() const { return scores_; }
     [[nodiscard]] std::uint32_t logit_width() const { return static_cast<std::uint32_t>(final_.size()); }
@@ -74,8 +100,8 @@ public:
         position_ += keep;
     }
     void decode_slots(std::span<const std::uint32_t>, std::span<const std::uint32_t> ids, std::span<std::uint32_t> top) {
-        stage_slot_window(0U, ids, top);
-        commit_slot_window(0U, ids, 1U);
+        issue_decode(ids);
+        finish_decode(ids, top);
     }
     void release_slot(std::uint32_t) {
         if (!opened_) return;
@@ -185,18 +211,20 @@ private:
 
 // The one scheduling resolver of the pair cohort: the command line (generate) and the server (src/ernie/serve) read it.
 // The whole prompt is one layer-pipeline call (prompt_slice = context); drafts come from the lone-lane speculator only.
-[[nodiscard]] inline serve::CohortConfig cohort_config(std::uint32_t context, std::string_view mode) {
+[[nodiscard]] inline serve::CohortConfig cohort_config(std::uint32_t context, std::string_view mode,
+                                                        std::uint32_t depth = kVerifyRows - 1U) {
     serve::CohortConfig config;
     config.prompt_slice = context;
     config.context_draft = false;
-    config.lane_speculation = {.enabled = mode != "off", .max_rows = kVerifyRows, .log = true};
+    config.lane_speculation = {.enabled = mode != "off" && depth != 0U, .max_rows = depth + 1U, .log = true};
     return config;
 }
 
 template <class Device, class Link>
-LeadResult generate(Device& device, Link& link, const LeadRequest& request, std::string_view mode = draft_data::drafter::policy::default_arm) {
+LeadResult generate(Device& device, Link& link, const LeadRequest& request,
+                    std::string_view mode = draft_data::drafter::policy::default_arm, std::uint32_t depth = kVerifyRows - 1U) {
     const auto context = std::min(request.context, kContextMax);
-    if (mode == "off" || request.sample || request.prompt.empty() ||
+    if (mode == "off" || depth == 0U || request.sample || request.prompt.empty() ||
         request.prompt.size() >= context || request.max_tokens <= 1U)
         return lead_generate(device, link, request);
     check_window(request.window);
@@ -208,7 +236,7 @@ LeadResult generate(Device& device, Link& link, const LeadRequest& request, std:
     auto* const resident = slot.get();
     serve::FixedKvCohort<PairSlot<Device, Link>> backend(std::move(slot), context, kVerifyRows, 1U);
     backend.bind_lanes(std::make_unique<PairDraft<PairSlot<Device, Link>>>(*resident, mode));
-    serve::CohortDecoder decoder(backend, cohort_config(context, mode));
+    serve::CohortDecoder decoder(backend, cohort_config(context, mode, depth));
     serve::CohortRequest run;
     run.prompt.assign(request.prompt.begin(), request.prompt.end());
     run.max_tokens = request.max_tokens;

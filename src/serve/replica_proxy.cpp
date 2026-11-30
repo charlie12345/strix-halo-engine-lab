@@ -113,7 +113,7 @@ void require_distinct_replicas(const std::vector<ReplicaEndpoint>& replicas) {
 
 ReplicaProxy::ReplicaProxy(ReplicaProxyConfig config)
     : config_(std::move(config)),
-      router_(config_.replicas.size(), config_.affinity_entries, config_.block_bytes),
+      router_(config_.replicas.size(), config_.affinity_entries, config_.block_bytes, config_.work_aware),
       states_(config_.replicas.size()), generations_(config_.replicas.size()), counters_(config_.replicas.size()) {}
 
 ReplicaState ReplicaProxy::probe(std::size_t replica, const std::string& connect_host) const {
@@ -220,6 +220,7 @@ Json ReplicaProxy::status() const {
     Json out = Json::object();
     out.set("replicas", std::move(replicas));
     out.set("retried_before_send", Json(retried_.load()));
+    if (config_.work_aware) out.set("work_aware", Json(true));
     out.set("unplaced", Json(unplaced_.load()));
     return out;
 }
@@ -268,6 +269,17 @@ void ReplicaProxy::forward(const HttpRequest& request, HttpResponseWriter& respo
                 {{"Retry-After", "1"}});
             return;
         }
+        struct Placement {
+            ReplicaRouter& router;
+            std::size_t replica;
+            const RouteRequest& request;
+            bool active = true;
+            void release() noexcept {
+                if (active) router.finished(replica, request);
+                active = false;
+            }
+            ~Placement() { release(); }
+        } placement{router_, replica, route};
         HttpClientRequest out;
         out.host = config_.replicas[replica].host;
         out.port = config_.replicas[replica].port;
@@ -311,7 +323,7 @@ void ReplicaProxy::forward(const HttpRequest& request, HttpResponseWriter& respo
             return true;
         };
         const auto result = http_exchange(out, sink);
-        router_.finished(replica, route);
+        placement.release();
 
         if (!result.ok && !result.cancelled) {
 #ifdef STRIX_REPLICA_PROXY_TEST_PAUSE

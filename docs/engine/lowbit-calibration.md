@@ -96,6 +96,55 @@ and repeat the table mode, damping and moments. The plan carries each matrix's w
 The error limit is a selection proxy. Qualification of the resulting pack and its runtime regime
 uses the independent device quality and throughput gates.
 
+### Allocation to a byte budget
+
+Use the packer's per-matrix TSV reports made with independent `--eval` moments.
+Keep the checkpoint, moment sets, proxy stride, damping and table mode paired
+with those reports. The allocator reads the reported errors without re-encoding
+the matrices. It uses the smallest scored error for each allowed tensor and
+format. The resulting plan records that row's coder.
+
+The allocation map has four tab-separated columns:
+
+```text
+tensor	layer	class	formats
+blk.0.attn_qkv.weight	0	gdn_in	q4
+blk.0.attn_gate.weight	0	gdn_in	q4
+blk.0.ssm_out.weight	0	gdn_out	keep
+blk.1.attn_qkv.weight	1	gdn_in	q4
+```
+
+List each matrix once. Within a `(layer, class)` pair, every matrix takes the same
+storage. The `formats` column accepts a comma-separated list of `q4`, `q6`,
+`sp2`, `sp3` and `sp4`. Supply only formats bound by the intended runtime.
+Every matrix in a pair must have a score for a format to be eligible. A `keep`
+cell or absent scores for all common formats keeps the pair in its source
+storage, including Q8_0 when the source is Q8_0. For Inkling's logical expert
+names, pass `--inkling2-mini` in both invocations.
+
+```sh
+strix-lowbit-calib-pack --model MODEL --allocate-map layers.tsv \
+  --allocate-report eval.tsv --budget-bytes 1203240960 > plan.tsv
+strix-lowbit-calib-pack --model MODEL --plan plan.tsv --moments fit.moments \
+  --eval eval.moments --heldout heldout.txt --out mixed.lowbit-pack
+```
+
+The first command starts at native storage. It repeatedly picks the smallest
+increase in maximum relative output error within a pair per byte saved and
+stops at the budget. Pass more `--allocate-report` flags for additional scored
+formats. Use the same `--table fixed|auto` on the study, allocation and
+conversion invocations for SP formats. The allocation writes all scored options
+and their costs to stderr. If the budget is infeasible, it exits 2 and
+emits no plan. The budget covers only the mapped matrices' active weight
+payloads. Account for tensors outside the map separately. Container padding,
+runtime copies of the source weights, activations and cache bytes are outside
+this budget.
+
+The second command encodes the selected rows with the existing checkpoint-bound
+sidecar writer. Kept rows use the checkpoint directly. A plan with only keep
+rows needs no sidecar. The byte budget and the error ranking guide selection.
+Use gate v2 and the matching device A/B to qualify the resulting allocation.
+
 ### Layer moments and memory
 
 A capture binding can register the calibration windows once, declare the inputs for its current layer, and

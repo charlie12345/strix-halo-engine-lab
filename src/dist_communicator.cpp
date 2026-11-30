@@ -498,6 +498,10 @@ public:
     // With the integrity links every path (eager, striped, threaded) hands over only units whose sequence and CRC32C
     // matched; a unit that cannot be repaired ends the call with an error instead of reaching the caller.
     [[nodiscard]] bool verifies_delivery() const noexcept override { return integrity_; }
+    link::Link& integrity_diagnostic_link() {
+        if (links_.empty()) throw std::invalid_argument("USB4 fault injection needs host-stream integrity");
+        return *links_.front();
+    }
     // "usb4 integrity: clean (N pieces out, M in)" or the counters of every stream that saw damage.
     [[nodiscard]] std::string integrity_line() const {
         if (!integrity_) return "usb4 integrity: off";
@@ -1737,6 +1741,18 @@ private:
 
 } // namespace
 
+void arm_usb4_integrity_fault(Transport& transport, Usb4IntegrityFault fault) {
+    auto* const usb = dynamic_cast<Usb4HostTransport*>(&transport);
+    if (usb == nullptr) throw std::invalid_argument("USB4 fault injection needs the native host transport");
+    usb->integrity_diagnostic_link().arm_integrity_fault(fault);
+}
+
+bool usb4_integrity_fault_pending(Transport& transport) {
+    auto* const usb = dynamic_cast<Usb4HostTransport*>(&transport);
+    if (usb == nullptr) throw std::invalid_argument("USB4 fault injection needs the native host transport");
+    return usb->integrity_diagnostic_link().integrity_fault_pending();
+}
+
 std::uint32_t crc32c(std::span<const std::byte> bytes) noexcept {
 #if defined(__x86_64__)
     static const bool hardware = __builtin_cpu_supports("sse4.2");
@@ -2369,6 +2385,7 @@ Communicator::Communicator(Group group, std::unique_ptr<Transport> transport, st
 Communicator::Communicator(Group group, std::unique_ptr<Transport> transport, std::unique_ptr<DeviceExchange> direct, std::size_t max_bytes)
     : Communicator(group, std::move(transport), max_bytes) {
     direct_ = std::move(direct);
+    if (direct_) direct_chunk_overlap_ = strix::envcfg::flag("STRIX_DIST_GPU_CHUNK_OVERLAP", true);
     if (direct_) configure_routes();
     if (direct_ && trace_) direct_->set_trace(trace_);
 }
@@ -2451,11 +2468,17 @@ void Communicator::configure_routes() {
     const bool host_allowed = transport_->name().rfind("tcp", 0) != 0;
     if (mode == "table") {
         // The measured defaults (2026-10-21, poll kernel). With host streams (mixed layout, e.g. data0 host + data1
-        // gpu_direct): small messages on the host path, two rings up to 1 MB, above that 35 % over the host path and
-        // the rest over the rings at once. Without (every stream gpu_direct): one ring up to 32 KB, two up to 256 KB,
-        // every ring above.
+        // gpu_direct): small messages on the host path, two rings up to 1 MB, above that the host path up to the host
+        // capacity (the host route follows grow()), the mixed route only beyond it. Without (every stream
+        // gpu_direct): one ring up to 32 KB, two up to 256 KB, every ring above.
+        // Why not the mixed route above 1 MB (2026-11-30, 2bq pair): idle it is the fastest (64 MB 3.39 GB/s against
+        // 2.67), but the large messages are prefill exchanges that overlap compute, and under GPU load the rings' DMA
+        // falls to ~1 GB/s while the host path keeps 1.92 GB/s (mix 35 %: 1.42). DS41 8K EXACT pair: 1062.7 tok/s
+        // with the mixed tail, 1153.5 / 1147.9 with the host tail (host transport 1146.5), same logits.
         const auto all = std::to_string(direct_->rings());
-        if (host_allowed && max_bytes_ >= 65536U)
+        if (host_allowed && max_bytes_ > 1048576U)
+            routes_ = parse_routes("65536:host,1048576:gpu:2," + std::to_string(max_bytes_) + ":host,inf:mix:" + all + ":35");
+        else if (host_allowed && max_bytes_ >= 65536U)
             routes_ = parse_routes("65536:host,1048576:gpu:2,inf:mix:" + all + ":35");
         else
             routes_ = parse_routes("32768:gpu:1,262144:gpu:2,inf:gpu:" + all);
@@ -2731,8 +2754,14 @@ void Communicator::start_staged(hipStream_t stream, std::size_t bytes, const Tag
     if (send_staging(bytes) == nullptr) throw std::logic_error("dist exchange: start_staged() without a host-path staging buffer");
     if (trace_pending_) flush_trace();
     tag_ = tag;
-    start_host(stream, nullptr, bytes);
+    // Set before start_host(): a fused view defers its CRC like a ready view (the consumer reads the receive view).
     staged_ = true;
+    try {
+        start_host(stream, nullptr, bytes);
+    } catch (...) {
+        staged_ = false;
+        throw;
+    }
 }
 const void* Communicator::finish_staged(hipStream_t stream) {
     if (!staged_ || !started_) throw std::logic_error("dist exchange: finish_staged() without start_staged()");
@@ -2760,6 +2789,17 @@ void Communicator::exchange(hipStream_t stream, const void* local, void* remote,
 void Communicator::direct_hint(std::size_t bytes, unsigned rings) {
     if (direction_ == ExchangeDirection::both) direct_->expect_next(bytes, rings);
     else if (!direct_->use_direction(direction_)) throw std::logic_error("dist transfer: the device exchange has no one-way form");
+}
+
+void Communicator::start_direct_chunk(hipStream_t stream, std::size_t offset, std::size_t chunk) {
+    const auto n = std::min(chunk, direct_bytes_ - offset);
+    // After the final chunk, predict the first chunk of another message of this size.
+    const auto remaining = direct_bytes_ - offset - n;
+    const auto after = remaining ? std::min(chunk, remaining) : chunk;
+    direct_->use_rings(direct_offset_ ? mix_rings_ : route(n).rings);
+    direct_hint(after, direct_offset_ ? mix_rings_ : route(after).rings);
+    direct_->start(stream, direct_local_ ? static_cast<const std::byte*>(direct_local_) + offset : nullptr, n,
+                   ExchangeIdentity{group_.plan, tag_.request, tag_.kind, tag_.layer + static_cast<std::uint32_t>(offset / chunk)});
 }
 
 bool Communicator::transfer(hipStream_t stream, bool sending, void* device, std::size_t bytes, const Tag& tag) {
@@ -2793,7 +2833,7 @@ void Communicator::start(hipStream_t stream, const void* local, std::size_t byte
     if (direct_ && bytes > 0U && route(bytes).direct) {
         // Device to device. The kernel checks each operation's framing (epoch, sequence, size, slot); the identity
         // of the collective (plan, request, tag, layer) and a checksum of the payload travel in-band and are checked
-        // by the receiver's GPU. Messages above the capacity are exchanged in chunks in finish().
+        // by the receiver's GPU. Above capacity, start() can launch the first chunk and finish() drains the rest.
         if (!local && direction_ != ExchangeDirection::receive) throw std::invalid_argument("dist exchange size or buffers");
         const Route& r = route(bytes);
         stats_.last_entry = std::chrono::steady_clock::now();
@@ -2804,18 +2844,16 @@ void Communicator::start(hipStream_t stream, const void* local, std::size_t byte
         direct_bytes_ = bytes - host;
         direct_local_ = local ? static_cast<const std::byte*>(local) + host : nullptr;
         mix_rings_ = r.rings;
+        const auto capacity = direct_->capacity();
+        const auto chunk = capacity & ~std::size_t{63};
+        if (direct_bytes_ > capacity && !chunk) throw std::runtime_error("dist direct capacity below chunk alignment");
         if (host) start_host(stream, local, host);
-        if (direct_bytes_ <= direct_->capacity()) {
+        if (direct_bytes_ <= capacity) {
             direct_->use_rings(r.rings);
             direct_hint(direct_bytes_, r.rings); // the next message on the rings is likely this size again
             direct_->start(stream, direct_local_, direct_bytes_, ExchangeIdentity{group_.plan, tag.request, tag.kind, tag.layer});
         } else if (direct_chunk_overlap_) {
-            const std::size_t chunk = direct_->capacity() & ~std::size_t{63};
-            if (!chunk) throw std::runtime_error("dist direct capacity below chunk alignment");
-            const auto after = std::min(chunk, direct_bytes_ - chunk);
-            direct_->use_rings(direct_offset_ ? mix_rings_ : route(chunk).rings);
-            direct_hint(after, direct_offset_ ? mix_rings_ : route(after).rings);
-            direct_->start(stream, direct_local_, chunk, ExchangeIdentity{group_.plan, tag.request, tag.kind, tag.layer});
+            start_direct_chunk(stream, 0, chunk);
         }
         direct_started_ = true;
         return;
@@ -3088,7 +3126,11 @@ void Communicator::wait_receive_reuse(std::chrono::steady_clock::time_point dead
 
 void Communicator::start_host(hipStream_t stream, const void* local, std::size_t bytes) {
     drain_tail();
-    deferring_ = crc_defer_ && staged_started_ && !check_on_caller();
+    // Views (ready: staged_started_, fused: staged_) hand the receive buffer itself to the consumer, so their CRCs are
+    // deferred: the TX CRC runs while the bytes are on the wire and travels in the next trailer, the RX CRC runs after
+    // delivery. Inline, both sat on the exchange's critical path (DS41 8K pair, rank 0 per run: 185 ms of 7.1 s, e.g.
+    // 3.5 ms before and 2.3 ms after each 84 MB MoE half sum). Both ranks take the same path (the same message).
+    deferring_ = crc_defer_ && (staged_started_ || staged_) && !check_on_caller();
     latency::context().sequence = sequence_;
     latency::mark("host_entry", bytes);
     const auto entry = std::chrono::steady_clock::now();
@@ -3261,19 +3303,10 @@ void Communicator::finish(hipStream_t stream, void* remote) {
         if (direct_bytes_ <= direct_->capacity()) {
             direct_->finish(stream, direct_remote);
         } else {
-            // Chunks in order. The optional first-chunk policy already started
-            // offset 0 before caller work; all remaining chunks start here.
+            // The first chunk can already be running during the caller's independent work.
             const std::size_t chunk = direct_->capacity() & ~std::size_t{63};
             for (std::size_t offset = 0; offset < direct_bytes_; offset += chunk) {
-                const std::size_t n = std::min(chunk, direct_bytes_ - offset);
-                // The next chunk exactly, after the last one the first chunk of a message of this size.
-                const std::size_t after = offset + n < direct_bytes_ ? std::min(chunk, direct_bytes_ - offset - n) : std::min(chunk, direct_bytes_);
-                if (offset != 0 || !direct_chunk_overlap_) {
-                    direct_->use_rings(direct_offset_ ? mix_rings_ : route(n).rings);
-                    direct_hint(after, direct_offset_ ? mix_rings_ : route(after).rings);
-                    direct_->start(stream, direct_local_ ? static_cast<const std::byte*>(direct_local_) + offset : nullptr, n,
-                                   ExchangeIdentity{group_.plan, tag_.request, tag_.kind, tag_.layer + static_cast<std::uint32_t>(offset / chunk)});
-                }
+                if (offset != 0 || !direct_chunk_overlap_) start_direct_chunk(stream, offset, chunk);
                 direct_->finish(stream, direct_remote ? direct_remote + offset : nullptr);
             }
         }

@@ -428,7 +428,32 @@ void tree_unit_tests() {
     BD_CHECK(u.depth == (std::vector<std::uint32_t>{0, 1, 1, 2, 3, 3}) && b.rows() == 6, "layout depths / rows");
 }
 
+void terminal_window_tests() {
+    World world;
+    world.response = {100, 11, 42, 33, 44};
+    FakeChain chain(world, 1.0);
+    chain.stream_len = 1;
+    FakeTarget target(world);
+    sp::BlockConfig config;
+    config.copy = false;
+    config.max_block = 5;
+    config.chain_max_k = 4;
+    config.arbiter.min_model_passes = 1;
+    config.arbiter.charge_probe = false;
+    config.clock_ms = [] { return g_clock; };
+    sp::BlockDrafter drafter(config, &chain);
+    drafter.seed_verify_ms(1, 10.0);
+    sp::BlockSpeculator speculator(drafter, target);
+    speculator.start(100);
+    std::vector<std::uint32_t> emitted;
+    const auto step = speculator.step(emitted, {.remaining = 5, .eos = 42});
+    BD_CHECK(emitted == (std::vector<std::uint32_t>{11, 42}), "terminal window preserves serial output");
+    BD_CHECK(step.rows == 2 && target.verifies == 1 && target.committed_rows == 2,
+             "only the two rows needed to select the stop run and commit");
+}
+
 int tree_tests() {
+    terminal_window_tests();
     tree_unit_tests();
     {  // --all-on record of a requested pre-launch that no step ran (report_prelaunch_all_on)
 #if defined(_WIN32)

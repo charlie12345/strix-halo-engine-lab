@@ -149,6 +149,14 @@ constexpr bool mini_served_prefill_emits_first(bool /*hip*/, bool cli_route) noe
 // served route keeps 128 rows.
 constexpr bool mini_prefill_chunk_invariant(bool hip) noexcept { return !hip; }
 
+// Opt-in CUDA EXACT allocation policy. The CLI keeps its existing fallback for tails. The served
+// candidates below the primary use the held-back grouped route.
+inline unsigned mini_prefill_chunk_intermediate(bool hip, profile::Name tier) {
+    constexpr unsigned kIntermediateRows = 4096U;
+    return mini_prefill_chunk_invariant(hip) && tier == profile::Name::standard &&
+           env_flag_default_off("STRIX_PREFILL_INTERMEDIATE_FALLBACK") ? kIntermediateRows : 0U;
+}
+
 constexpr MiniPrefillSchedule mini_served_held_back_schedule(bool hip, profile::Name tier) noexcept {
     return {mini_prefill_chunk_invariant(hip) ? mini_prefill_schedule(hip, tier).chunk : kMiniServedHeldBackChunk, 0U};
 }
@@ -170,12 +178,13 @@ constexpr unsigned mini_served_prefill_fallback_rows(bool hip, profile::Name tie
 }
 
 // Candidate chunks of the served load (serve::load_with_chunk_ladder), largest first, the incumbent last: the resolved
-// chunk, then (an implicit chunk with fallback rows) the fallback rows and the incumbent held-back 128 rows, each only
-// when smaller than the one before. The server keeps the largest candidate whose whole load keeps the incumbent's slot
-// capacity, so the tall chunk never costs a session slot. One candidate: an explicit --prefill-rows, HIP. With the
-// served route lever the first candidate runs the command line's route, the smaller ones the held-back route.
-constexpr serve::PrefillChunkLadder mini_served_chunk_ladder(unsigned chunk, unsigned fallback_rows) noexcept {
-    return serve::prefill_chunk_ladder(chunk, fallback_rows, kMiniServedHeldBackChunk);
+// chunk, then (an implicit chunk with fallback rows) an optional intermediate, the fallback rows and the incumbent
+// held-back 128 rows, each smaller than the one before. The server keeps the largest candidate whose whole load keeps
+// the incumbent's slot capacity. An explicit --prefill-rows uses a single candidate. With the served route lever, the
+// first candidate runs the command line's route and the smaller ones take the held-back route.
+constexpr serve::PrefillChunkLadder mini_served_chunk_ladder(unsigned chunk, unsigned fallback_rows,
+                                                            unsigned intermediate = 0U) noexcept {
+    return serve::prefill_chunk_ladder(chunk, fallback_rows, kMiniServedHeldBackChunk, intermediate);
 }
 
 // Tail rows a chunk may absorb (before the decoder's own admission, mini_admitted_tail_capacity). None when the

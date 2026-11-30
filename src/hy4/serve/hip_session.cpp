@@ -5,6 +5,11 @@
 #include "hy4/hip/hy4_hip_rows.hpp"
 #include "hy4/hy4_speculation.hpp"
 #include "strix/profiles/hy4.hpp"
+#include "strix/hy4/profile_options.hpp"
+#include "strix/pair/handshake_hip.hpp"
+#include "strix/pair/link.hpp"
+#include "strix/serve/packed_layer_stage.hpp"
+#include "strix/serve/pair_cohort_service.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/tokenizer.hpp"
 #include "strix/weight_pack.hpp"
@@ -186,9 +191,133 @@ struct SlotService {
     hb::ForwardOptions options;
     hb::Forward forward;
     hb::HipCohortBackend backend;
-    SlotService(hb::ForwardOptions o, std::uint32_t lanes, std::uint32_t prefill_rows)
-        : options(std::move(o)), forward(options), backend(forward, lanes, prefill_rows) {}
+    SlotService(hb::ForwardOptions o, std::uint32_t lanes, std::uint32_t prefill_rows, bool group_prompts)
+        : options(std::move(o)), forward(options), backend(forward, lanes, prefill_rows, group_prompts) {}
 };
+class PairStage {
+public:
+    explicit PairStage(hb::Forward& forward) : forward_(forward) {}
+
+    std::uint32_t vocab() const { return forward_.config().vocab; }
+    void configure_slots(std::uint32_t n) { forward_.configure_slots(n, rows::kMaxVerifyRows); }
+    void reset_slot(std::uint32_t lane) { forward_.reset_slot(lane); }
+    void release_slot(std::uint32_t) {}  // the next first prompt or restore seats the lane
+    void commit_slots(std::span<const std::uint32_t> keep) { forward_.commit_slots(keep.data()); }
+
+    void forward_slots(std::span<const session::SlotRows> groups, std::span<const std::uint32_t> ids,
+                       std::uint32_t eager, std::span<std::uint32_t> picks) {
+        (void)forward_.forward_slots(groups.data(), static_cast<std::uint32_t>(groups.size()), ids.data(), eager);
+        if (forward_.has_head()) std::ranges::copy(forward_.rows_greedy(), picks.begin());
+    }
+    std::size_t hidden_row_bytes() const { return forward_.seam_row_bytes(); }
+    void export_hidden(float* out, std::uint32_t rows) { forward_.export_slot_hidden(out, rows); }
+    void import_hidden(const float* in, std::uint32_t rows) { forward_.import_slot_hidden(in, rows); }
+    void read_slot_logits(std::uint32_t row, std::span<float> out) {
+        forward_.read_f32(forward_.rows_logits_device() + std::size_t{row} * vocab(), out.size(), out.data());
+    }
+    std::size_t packed_slot_state_bytes(std::uint32_t rows) const { return forward_.slot_state_bytes(rows); }
+    void export_packed_slot(std::uint32_t lane, std::uint32_t rows, std::span<std::byte> state) {
+        forward_.export_slot_state(lane, rows, state);
+    }
+    void import_packed_slot(std::uint32_t lane, std::uint32_t rows, std::span<const std::byte> state) {
+        forward_.import_slot_state(lane, rows, state);
+    }
+
+private:
+    hb::Forward& forward_;
+};
+
+struct PairAssets {
+    std::shared_ptr<dist::Transport> link;
+    hb::Forward forward;
+    PairStage stage;
+    sv::PackedLayerStage<PairStage> layer;
+    sv::PackedSlotCohort<sv::PackedLayerStage<PairStage>> backend;
+
+    PairAssets(std::shared_ptr<dist::Transport> transport, const hb::ForwardOptions& options, std::uint32_t slots)
+        : link(std::move(transport)), forward(options), stage(forward), layer(stage, *link, forward.has_head()),
+          backend(layer, slots, rows::kMaxVerifyRows, options.context) {}
+};
+
+SessionAssets load_pair_service(const Options& options, const PackFacts& pack, hb::ForwardOptions native,
+                                std::uint64_t profile) {
+    const auto rank = options.pair_rank.value();
+    const auto layers = Config::from_gguf(native.parts.front()).layers;
+    if (options.pair_cut >= layers) throw std::invalid_argument("--pair-cut must leave Hy4 layers on both ranks");
+    native.first = rank == 0U ? 0U : options.pair_cut;
+    native.last = rank == 0U ? options.pair_cut : layers;
+    native.prompt_rows = 0U;
+    native.head_q8 = false;
+    std::vector<ModelContentFile> files;
+    for (std::size_t i = 0; i < native.parts.size(); ++i)
+        files.push_back({std::to_string(i), native.parts[i]});
+    const auto model = build_model_content_identity(files);
+    if (!options.peer.empty()) pair::set_env("HY4_SERVE_PEER", options.peer.c_str());
+    if (!options.transport.empty()) pair::set_env("HY4_SERVE_TRANSPORT", options.transport.c_str());
+    std::shared_ptr<dist::Transport> link = pair::open_link(rank, "HY4_SERVE", options.pair_port);
+    const dist::PairAbortOnUnwind abort(link.get(), rank);
+    auto local = std::make_shared<PairAssets>(link, native, options.slots);
+    auto hello = pair::native_hello(0x48345331U, rank);
+    hello.model_sha256 = model.bytes;
+    hello.profile = profile;
+    hello.placement = options.pair_cut;
+    hello.contract[0] = layers;
+    hello.contract[1] = local->forward.seam_row_bytes();
+    (void)sv::agree_pair_cohort(local->backend, *link, hello);
+    const auto grouping = sv::PrefillGroupPolicy::from_env([](const char* name) {
+        const auto* value = envcfg::text(name);
+        return std::string(value ? value : "");
+    }, sv::PrefillGroupPolicy::Mode::automatic);
+    local->backend.set_prompt_passes({.rows = rows::kMaxVerifyRows, .members = grouping.groups() ? 0U : 1U,
+                                     .group_rows = grouping.groups() ? rows::kMaxVerifyRows : 0U,
+                                     .pieces = {1U, 0U}});
+    sv::ReplicaOptions replica;
+    replica.collective_reads = true;
+    SessionAssets assets;
+    if (rank == 1U) {
+        assets.pair = std::make_unique<sv::PairCohortFollower>(local->backend, *link, replica, local);
+        return assets;
+    }
+    sv::CohortConfig schedule;
+    schedule.prompt_slice = rows::kMaxVerifyRows;
+    schedule.prompt_slice_decoding = rows::kMaxVerifyRows;
+    schedule.prompt_share = 0;
+    schedule.prompt_group = grouping;
+    schedule.burst_admission = grouping.groups();
+    schedule.forward_prompts = true;
+    schedule.context_draft = false;
+    schedule.max_draft = 0;
+    schedule.trace_steps = envcfg::flag("STRIX_COHORT_TRACE_STEPS", false);
+    sv::CohortSessionHooks hooks;
+    hooks.validate = [vocab = local->stage.vocab()](const sv::GenerationJob& job) {
+        if (job.copy_rows || job.window_rows || job.prompt.size() < 2U ||
+            std::ranges::any_of(job.prompt, [vocab](auto id) { return id >= vocab; }))
+            throw std::invalid_argument("invalid Hy4 pair prompt or per-request row override");
+    };
+    if (grouping.groups()) hooks.arrival_gather = std::chrono::milliseconds(2);
+    sv::ApiConfig api;
+    bind_api(api, options, pack);
+    api.engine_description = "HIP Hy4 verify-row layer pair";
+    api.status_slots = options.slots;
+    api.request_timings = true;
+    api.strict_context_limit = true;
+    api.capabilities_extra = [cut = options.pair_cut, groups = grouping.groups()](sv::Json& out) {
+        out.set("layer_cut", sv::Json(std::uint64_t{cut}));
+        out.set("prefill_group_rows", sv::Json(std::uint64_t{groups ? rows::kMaxVerifyRows : 0U}));
+    };
+    if (options.prefix_cache_mb != 0U) {
+        const auto topology = "layers:" + std::to_string(options.pair_cut);
+        hooks.retention.identity = {model_content_identity_hex(model), std::to_string(profile), "hy4-slots-v1-" + topology, 1};
+        hooks.retention.policy.max_entries = 64U;
+        hooks.retention.policy.max_bytes = std::uint64_t{options.prefix_cache_mb} << 20U;
+        if (options.sessions)
+            sv::bind_pair_turns(hooks, api, topology, "hy4-chat", local->forward.slot_state_bytes(native.context));
+    }
+    auto tokenizer = std::make_shared<sv::BpeApiTokenizer>(sv::BpeTokenizer::load_gguf(options.gguf));
+    assets.pair = std::make_unique<sv::PairCohortService>(local->backend, *link, schedule, std::move(hooks), replica,
+                        std::move(api), sv::ApiTokenizerBinding(std::move(tokenizer)), 64U, std::function<bool()>{}, local);
+    return assets;
+}
 } // namespace
 
 SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
@@ -202,17 +331,20 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
         throw std::runtime_error("hy4_flash serve could not query the selected HIP device");
     namespace hp = ::strix::hy4::profile;
     // Price the largest admitted prompt when sizing a persistent forward.
-    const auto resolved = hp::resolve({hp::device_of(prop.gcnArchName), hp::Topology::one_node, context - 1U}, options.profile);
+    const auto topology = options.pair_cut ? hp::Topology::pair : hp::Topology::one_node;
+    const auto resolved = hp::resolve({hp::device_of(prop.gcnArchName), topology, context - 1U}, options.profile);
     hb::ForwardOptions native;
     native.context = static_cast<std::uint32_t>(context);
     native.verify_rows = rows::kMaxVerifyRows;
     for (const auto& part : weight_pack::gguf_parts(options.gguf)) native.parts.emplace_back(part);
-    if (const auto* value = resolved->find("prompt_rows"); value && ::strix::profile::applied(value->status))
-        native.prompt_rows = static_cast<std::uint32_t>(std::stoul(value->value));
-    if (const auto* value = resolved->find("head_q8"); value && ::strix::profile::applied(value->status))
-        native.head_q8 = value->value == "1";
-    native.prompt_rows = options.prompt_rows.value_or(native.prompt_rows);
-    native.head_q8 = options.head_q8.value_or(native.head_q8);
+    const auto load_profile = forward_profile(resolved->resolution);
+    native.prompt_rows = options.prompt_rows.value_or(load_profile.prompt_rows.value_or(native.prompt_rows));
+    native.head_q8 = options.head_q8.value_or(load_profile.head_q8.value_or(native.head_q8));
+    native.decode_iu4 = load_profile.decode_iu4;
+    if (options.pair_cut != 0U) {
+        ::strix::profile::apply(resolved->resolution);
+        return load_pair_service(options, pack, std::move(native), resolved->resolution.fingerprint());
+    }
     SpeculationRun run;
     run.block_in_pack = pack.next_token_block;
     run.no_mtp = options.no_mtp;
@@ -231,7 +363,11 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
     if (options.slots > 1U) {  // DFly2's rows alias one sequence's caches: the slots draft with the MTP chain per lane
         // a whole prompt is one piece (the lone serve's Forward::prefill over the same windows: ids equal per lane)
         const std::uint32_t prefill_rows = native.context;
-        auto slots = std::make_shared<SlotService>(std::move(native), options.slots, prefill_rows);
+        const auto grouping = sv::PrefillGroupPolicy::from_env([](const char* name) {
+            const auto* value = envcfg::text(name);
+            return std::string(value ? value : "");
+        }, sv::PrefillGroupPolicy::Mode::off);
+        auto slots = std::make_shared<SlotService>(std::move(native), options.slots, prefill_rows, grouping.groups());
         slots->backend.set_drafting(enabled);
         SessionAssets assets;
         assets.tokenizer = std::move(tokenizer);
@@ -241,6 +377,9 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
         // round (one rows pass for every lane) or lanes (each lane's own speculator step) per live count, measured
         assets.cohort_config.lane_speculation.select_by_live = enabled && slots->backend.select_by_live();
         assets.cohort_config.prompt_slice = prefill_rows;
+        assets.cohort_config.prompt_group = grouping;
+        assets.cohort_config.burst_admission = assets.cohort->prompt_group_capacity().members > 1U;
+        assets.cohort_config.trace_steps = envcfg::flag("STRIX_COHORT_TRACE_STEPS", false);
         assets.context_tokens = slots->options.context;
         assets.vocab = slots->forward.config().vocab;
         assets.owner = std::move(slots);

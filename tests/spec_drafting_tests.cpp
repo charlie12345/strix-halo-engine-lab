@@ -337,6 +337,38 @@ void arbiter_tests() {
     st.lookup_time(500.0);
     SP_CHECK(st.lookup_us_quantile(0.5) <= 4.0 && st.lookup_us_quantile(0.999) >= 256.0, "lookup quantiles");
     SP_CHECK(st.json().find("\"lookup_us\":{\"count\":100") != std::string::npos, "lookup_us json");
+
+    // Stats: accepted drafts per verify pass. A serial pass (nothing proposed) is not a verify pass; a verify pass
+    // emits its accepted drafts plus the target's id (correction or bonus).
+    {
+        sp::SpecStats vs;
+        sp::Outcome serial;
+        serial.source = sp::Source::serial;
+        serial.rows = 1;
+        vs.record(serial, 1U);
+        sp::Outcome full;  // 4 drafts, all accepted: 4 + bonus
+        full.source = sp::Source::model;
+        full.proposed = 4;
+        full.accepted = 4;
+        full.rows = 5;
+        vs.record(full, 5U);
+        sp::Outcome miss = full;  // first draft rejected: the correction only
+        miss.accepted = 0;
+        vs.record(miss, 1U);
+        sp::Outcome part = full;  // two accepted: 2 + correction
+        part.accepted = 2;
+        vs.record(part, 3U);
+        SP_CHECK(vs.passes == 4U && vs.verify_passes == 3U && vs.verify_emitted == 9U, "verify pass counts");
+        SP_CHECK(vs.accepted_per_verify[0] == 1U && vs.accepted_per_verify[2] == 1U && vs.accepted_per_verify[4] == 1U,
+                 "accepted per verify histogram");
+        const auto j = vs.json();
+        SP_CHECK(j.find("\"verify_passes\":3,\"tokens_per_verify\":3,\"accepted_per_verify\":[1,0,1,0,1]") !=
+                     std::string::npos, "verify receipt: %s", j.c_str());
+        SP_CHECK(j.find("\"tokens_per_pass\":2.5") != std::string::npos, "tokens_per_pass keeps serial passes: %s",
+                 j.c_str());
+        SP_CHECK(sp::SpecStats{}.json().find("\"verify_passes\":0,\"tokens_per_verify\":0,\"accepted_per_verify\":[0]") !=
+                     std::string::npos, "empty verify receipt");
+    }
 }
 // One chat copying its prompt, priced like the DeepSeek pair (verify 28.6 ms + 5.5 ms per extra row) against a black-box
 // learned drafter with the same committed tokens per pass as a perfect copy window of `model_rows` and a 9.6 ms draft:
@@ -1608,7 +1640,92 @@ void live_depth_tests() {
     SP_CHECK(arbiter.decide(input).rows == 0, "no work when the output budget is exhausted");
 }
 
+void prefix_stats_tests() {
+    sp::SpecStats stats;
+    sp::Arbiter arbiter;
+    const std::array<std::uint32_t, 2> emitted{44, 45};
+    const sp::Outcome stop{sp::Source::model, 0, 4, 1, 5, 1.0, 0.2, 64, true};
+    stats.record(stop, 2);
+    arbiter.observe(stop, emitted);
+    SP_CHECK(stats.depth_proposed[3] == 1 && stats.depth_offered[0] == 1 &&
+             stats.depth_offered[1] == 0 && stats.depth_accepted[0] == 1,
+             "terminal window records every offered proposal but labels only the accepted prefix");
+    SP_CHECK(arbiter.survival(sp::Source::model, 0, 2) == 0.5,
+             "an uncommitted terminal draft must not train the model's rejection rate");
+    auto mismatch = stop;
+    mismatch.prefix_censored = false;
+    stats.record(mismatch, 2);
+    arbiter.observe(mismatch, emitted);
+    SP_CHECK(stats.depth_proposed[3] == 2 && stats.depth_offered[1] == 1 &&
+             stats.depth_offered[2] == 0 && stats.depth_accepted[1] == 0,
+             "a mismatch labels one additional position and censors all deeper positions");
+    SP_CHECK(arbiter.survival(sp::Source::model, 0, 2) < 0.5, "a comparable mismatch trains its depth");
+    const auto json = stats.json();
+    SP_CHECK(json.find("\"depth_proposed\":[2,2,2,2]") != std::string::npos &&
+             json.find("\"depth_offered\":[2,1]") != std::string::npos,
+             "receipt keeps the existing comparable-position field and adds all proposals");
+}
+
+void regime_acceptance_tests() {
+    sp::ArbiterConfig config;
+    config.regime_acceptance = true;
+    config.windows = {1, 2, 4};
+    config.learn_costs = false;
+    config.min_model_passes = 0;
+    config.frontier_every = 0;
+    config.probe_every = 10000;
+    sp::Arbiter arbiter(config);
+    arbiter.seed_cost(1, 10.0);
+    arbiter.seed_cost(2, 12.0);
+    arbiter.seed_cost(4, 18.0);
+    const std::array draft_ms{0.2, 0.4, 0.6};
+    sp::StepInput input;
+    input.model_max_k = 3;
+    input.model_draft_ms = draft_ms;
+    const std::array<std::uint32_t, 4> emitted{11, 22, 33, 44};
+    const auto train = [&](sp::DraftContent content, std::uint32_t accepted) {
+        input.content = content;
+        for (unsigned i = 0; i < 64; ++i) {
+            (void)arbiter.decide(input);
+            arbiter.observe({sp::Source::model, 0, 3, accepted, 4, 18.0, 0.6, 0},
+                            std::span(emitted).first(accepted + 1));
+        }
+    };
+    train(sp::DraftContent::code, 3);
+    train(sp::DraftContent::prose, 0);
+    SP_CHECK(arbiter.decide(input).k == 0, "prose rejection retires the model window");
+    input.content = sp::DraftContent::code;
+    SP_CHECK(arbiter.decide(input).k == 3, "code retains its trained deep window");
+    input.live_lanes = 2;
+    (void)arbiter.decide(input);
+    SP_CHECK(arbiter.survival(sp::Source::model, 0, 1) == 0.5, "cohorts start from their own model prior");
+    input.live_lanes = 1;
+    input.context = 32768;
+    (void)arbiter.decide(input);
+    SP_CHECK(arbiter.survival(sp::Source::model, 0, 1) == 0.5, "long context starts from its own model prior");
+    input.context = 0;
+    SP_CHECK(arbiter.decide(input).k == 3, "the original regime still retains its observations");
+}
+
+void linear_wall_stats_tests() {
+    sp::SpecStats stats;
+    sp::Outcome linear{sp::Source::model, 0, 3, 2, 4, 80.0, 2.0, 64};
+    auto tree = linear;
+    tree.tree = true;
+    tree.verify_ms = 60.0;
+    stats.record(tree, 3);
+    stats.record(linear, 3);
+    linear.verify_ms = 20.0;
+    stats.record(linear, 3);
+    stats.record(tree, 3);
+    SP_CHECK(stats.rows_passes[4] == 4 && stats.warm_passes[4] == 2 && stats.warm_ms(4) == 20.0,
+             "only warm linear verify walls seed the linear price");
+}
+
 int main() {
+    linear_wall_stats_tests();
+    regime_acceptance_tests();
+    prefix_stats_tests();
     live_depth_tests();
     probe_policy_tests();
     cold_wall_tests();

@@ -14,9 +14,10 @@ inline constexpr std::uint32_t folded_max_chunks = 32;
 cudaError_t gather_e4m3_e8m0_256(const std::uint8_t* table, const std::uint64_t* ids, std::uint32_t count,
                                 std::uint8_t* out, cudaStream_t stream);
 cudaError_t decode_e4m3_e8m0_256_bf16(const std::uint8_t* rows, std::uint32_t count, std::size_t values, float* out,
-                                     cudaStream_t stream);
+                                     cudaStream_t stream, bool pdl = false);
 
 // Folded injection with four residual copies and an unmasked row. Each block owns one copy.
-cudaError_t inject_folded_four(const InjectView& view, cudaStream_t stream);
+bool folded_pdl_supported();
+cudaError_t inject_folded_four(const InjectView& view, cudaStream_t stream, bool pdl = false);
 
 }  // namespace strix::engram::cuda

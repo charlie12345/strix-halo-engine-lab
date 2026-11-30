@@ -4,8 +4,8 @@ ERNIE 5.5 Flash Preview runs on the two Strix Halo nodes as a layer pair: rank 0
 owns the embedding and layers [0,22), rank 1 owns layers [22,43) and the head
 (final hyper-connection, final RMS, MultiMax, BF16 vocabulary projection). The
 seam is four FP32 residual streams per row (65,536 B) over the shared pair link.
-The tier is EXACT: every operator is a shared family binding and the ids are
-compared with the host reference in declared order.
+The default tier is EXACT. The native rank and server use the same profile resolver.
+FAST and TURBO leave the decoded-tile candidate off unless it is explicitly enabled.
 
 ## Pair session protocol
 
@@ -51,8 +51,43 @@ the same `--ctx` and `--slots` values and run the same build.
 
 Each slot has its own attention history. The two ranks interleave passes across
 slots using shared weights and scratch. A forward uses rows from one request.
+When several requests decode one row each, rank 0 runs the next request's
+layers while rank 1 runs the previous one (shared lane overlap,
+`include/strix/pair/lane_overlap.hpp`). Each request still runs the same rows
+on its own state, so its tokens do not change. Requests that sample or feed the
+model drafter run one at a time. Set `STRIX_PAIR_LANE_OVERLAP=0` on rank 0 to
+run every request one at a time.
 The model drafter uses slot 0 when it is the only live request. Set
 `STRIX_MTP=0` on both ranks for target-only decoding or pass `--no-mtp`.
+
+Use `--greedy-id-only 1` in the family arguments to try the native ID-only
+wire for greedy HTTP requests. Sampled requests still receive scores. The
+default is `0` pending the device A/B. `--draft-depth N` caps draft proposals
+to 0–7 tokens, with 0 disabling drafting. `--window-costs` supplies measured
+half-window costs to the shared pipeline selector. With no costs, the solver
+uses `--prefill-window`.
+
+The provisional `--decoded-tile 1` arm requires FAST or TURBO. When the
+MXFP4 layout and row count qualify for grouping, `--expert-grouping 0`
+keeps that arm on the routed sweep for comparison.
+
+## One node (`--world 1`)
+
+```sh
+strix-serve --model ernie-5.5-flash-preview -- --world 1 --model FULL_CHECKPOINT --ctx 4096 --slots 8
+```
+
+`--world 1` loads the full checkpoint on one node (rank 0, no follower, no link) and serves the same shared
+`CohortSession` / `FixedKvCohort` through `pair::LocalSlots` (`include/strix/ernie/serve_slots.hpp`). The resident rank
+runs all 43 layers and the head; one cohort round is one grouped device pass: the attention of each slot runs on its own
+KV history and positions, the FFN and the head share the packed rows. Prompts that fit one native window share a pass
+(`STRIX_SERVE_PREFILL_GROUP=auto|0`). The pair keeps the per-lane protocol above; it is not changed by this mode.
+
+`--prefix-cache on|off` (default on) keeps aligned resident prompt and committed reply prefixes. `--session-cache-mb N`
+enables bounded RAM snapshots for requests with a `session` ID, and the shared session CLI moves a snapshot to disk
+(`--session-prompt PROMPT.u32 --session-save DIR`, then `--session-load DIR --session-suffix SUFFIX.u32 --session-output
+OUT`). Reuse restarts at a 128-row compressor boundary and replays the tail; the DSpark taps of slot zero are not restored.
+Both options, and the exact-KV requirement (no `--decoded-tile`), apply to `--world 1` only.
 
 ## Limits (labelled)
 
@@ -68,7 +103,7 @@ so neither cache bounds the context any more.
 
 ## Routed experts in SP2
 
-The standalone rank accepts a complete checked expert sidecar with `--profile turbo --expert-pack FILE`.
+The native rank and server accept a complete checked expert sidecar with `--profile turbo --expert-pack FILE`.
 Both ranks need the same sidecar and the full checkpoint named by `--model`.
 The sidecar replaces the three routed projections of each target expert. The shared expert and drafter
 use their checkpoint weights. EXACT and FAST select the checkpoint expert format. FAST qualification

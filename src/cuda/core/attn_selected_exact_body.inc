@@ -1,5 +1,6 @@
 // Selected-key attention CUDA stages for the declared FP32 score, softmax and value order.
 
+template <bool Fp16 = false>
 __global__ __launch_bounds__(256) void attention_score_kernel(const float* __restrict__ q_gate, std::uint32_t rows,
     std::uint64_t first_position, const std::uint32_t* __restrict__ all_selected, const std::uint16_t* __restrict__ kv,
     float* __restrict__ all_scores, std::uint32_t slots) {
@@ -38,7 +39,7 @@ __global__ __launch_bounds__(256) void attention_score_kernel(const float* __res
     for (auto slot = first; slot < last; ++slot) {
         float kf[8];
 #pragma unroll
-        for (unsigned j = 0; j < 8U; ++j) kf[j] = bf16f(raw[j]);
+        for (unsigned j = 0; j < 8U; ++j) kf[j] = core::decode_kv16<Fp16>(raw[j]);
         if (slot + 1U < last) load(slot + 1U - first);
         float partial[P];
 #pragma unroll
@@ -108,6 +109,7 @@ __device__ __forceinline__ float score6_slot(const float (&qv)[kHalfHeads][16], 
 __device__ __forceinline__ unsigned score6_head(unsigned l) {
     return ((l & 8U) ? 4U : 0U) + ((l & 4U) ? 2U : 0U) + ((l & 2U) ? 1U : 0U);
 }
+template <bool Fp16 = false>
 __device__ __forceinline__ void attention_score_half_kernel_body(const float* __restrict__ q_gate, std::uint64_t first_position,
     const std::uint32_t* __restrict__ all_selected, const std::uint16_t* __restrict__ kv, float* __restrict__ all_scores) {
     const unsigned lane = threadIdx.x & 31U, warp = threadIdx.x >> 5U, l = lane & 15U, half = lane >> 4U;
@@ -144,7 +146,7 @@ __device__ __forceinline__ void attention_score_half_kernel_body(const float* __
         if (first + 4U * i >= count) break;  // uniform per block
         float kf[16];
 #pragma unroll
-        for (unsigned j = 0; j < 16U; ++j) kf[j] = bf16f(raw[j]);
+        for (unsigned j = 0; j < 16U; ++j) kf[j] = core::decode_kv16<Fp16>(raw[j]);
         if (i + 1U < kRun / 4U) load(i + 1U);
         const float partial = score6_slot(qv, kf, lane);
         const unsigned h = score6_head(l);
@@ -153,9 +155,10 @@ __device__ __forceinline__ void attention_score_half_kernel_body(const float* __
             scores[static_cast<std::uint64_t>(head0 + h) * kMaxSelected + slot] = __fdiv_rn(partial, scale);
     }
 }
+template <bool Fp16 = false>
 __global__ __launch_bounds__(128) void attention_score_half_kernel(const float* __restrict__ q_gate, std::uint64_t first_position,
     const std::uint32_t* __restrict__ all_selected, const std::uint16_t* __restrict__ kv, float* __restrict__ all_scores) {
-    attention_score_half_kernel_body(q_gate, first_position, all_selected, kv, all_scores);
+    attention_score_half_kernel_body<Fp16>(q_gate, first_position, all_selected, kv, all_scores);
 }
 
 // attention_softmax_rows_kernel<64> -> attention_softmax_body (H:1680-1786; S:408329-408725). Grid (24 heads, rows),
@@ -211,6 +214,7 @@ __device__ __forceinline__ float qsa_gated(float sum, float g, const am::Tables&
     const float gate = round_bf16(__fdiv_rn(1.0F, __fadd_rn(1.0F, am::amd_expf(tables, -g))));
     return round_bf16(__fmul_rn(attn, gate));
 }
+template <bool Fp16 = false>
 __device__ __forceinline__ void attention_output_kernel_body(const float* __restrict__ q_gate,
     std::uint64_t first_position, const std::uint32_t* __restrict__ all_selected, const std::uint16_t* __restrict__ kv,
     const float* __restrict__ all_scores, float* __restrict__ output, am::Tables tables) {
@@ -243,7 +247,7 @@ __device__ __forceinline__ void attention_output_kernel_body(const float* __rest
                 raw[b] = *reinterpret_cast<const std::uint32_t*>(vbase + static_cast<std::uint64_t>(tok[i + b]) * (kKvWidth * 2ULL));
 #pragma unroll
             for (unsigned b = 0; b < B; ++b) {
-                const float v0 = __uint_as_float(raw[b] << 16U), v1 = __uint_as_float(raw[b] & 0xffff0000U);
+                const float v0 = core::decode_kv16_pair<Fp16, false>(raw[b]), v1 = core::decode_kv16_pair<Fp16, true>(raw[b]);
                 const float4* wp = reinterpret_cast<const float4*>(ws + (i + b) * kG);
                 const float4 a = wp[0], bq = wp[1], cq = wp[2];
                 const float w[kG] = {a.x, a.y, a.z, a.w, bq.x, bq.y, bq.z, bq.w, cq.x, cq.y, cq.z, cq.w};
@@ -253,7 +257,7 @@ __device__ __forceinline__ void attention_output_kernel_body(const float* __rest
         }
         for (; i < n; ++i) {
             const auto raw = *reinterpret_cast<const std::uint32_t*>(vbase + static_cast<std::uint64_t>(tok[i]) * (kKvWidth * 2ULL));
-            const float v0 = __uint_as_float(raw << 16U), v1 = __uint_as_float(raw & 0xffff0000U);
+            const float v0 = core::decode_kv16_pair<Fp16, false>(raw), v1 = core::decode_kv16_pair<Fp16, true>(raw);
 #pragma unroll
             for (unsigned h = 0; h < kG; ++h) {
                 const float w = ws[i * kG + h];
@@ -274,10 +278,11 @@ __device__ __forceinline__ void attention_output_kernel_body(const float* __rest
         }
     }
 }
+template <bool Fp16 = false>
 __global__ __launch_bounds__(kOutThreads) void attention_output_kernel(const float* __restrict__ q_gate,
     std::uint64_t first_position, const std::uint32_t* __restrict__ all_selected, const std::uint16_t* __restrict__ kv,
     const float* __restrict__ all_scores, float* __restrict__ output, am::Tables tables) {
-    attention_output_kernel_body(q_gate, first_position, all_selected, kv, all_scores, output, tables);
+    attention_output_kernel_body<Fp16>(q_gate, first_position, all_selected, kv, all_scores, output, tables);
 }
 
 // Decode shape (few rows): one block per (query head, row), so a row runs 24 blocks instead of 2. Each thread keeps the
@@ -287,6 +292,7 @@ bool decode_rows_enabled() {
     static const bool on = strix::envcfg::flag("STRIX_QRTX_DECODE_KERNELS", true);
     return on;
 }
+template <bool Fp16 = false>
 __device__ __forceinline__ void attention_output_head_kernel_body(const float* __restrict__ q_gate,
     std::uint64_t first_position, const std::uint32_t* __restrict__ all_selected, const std::uint16_t* __restrict__ kv,
     const float* __restrict__ all_scores, float* __restrict__ output, am::Tables tables) {
@@ -313,14 +319,14 @@ __device__ __forceinline__ void attention_output_head_kernel_body(const float* _
 #pragma unroll
             for (unsigned b = 0; b < B; ++b) {
                 const float w = ws[i + b];
-                s0 = __fmaf_rn(w, __uint_as_float(raw[b] << 16U), s0);
-                s1 = __fmaf_rn(w, __uint_as_float(raw[b] & 0xffff0000U), s1);
+                s0 = __fmaf_rn(w, core::decode_kv16_pair<Fp16, false>(raw[b]), s0);
+                s1 = __fmaf_rn(w, core::decode_kv16_pair<Fp16, true>(raw[b]), s1);
             }
         }
         for (; i < n; ++i) {
             const auto raw = *reinterpret_cast<const std::uint32_t*>(vbase + static_cast<std::uint64_t>(tok[i]) * (kKvWidth * 2ULL));
-            s0 = __fmaf_rn(ws[i], __uint_as_float(raw << 16U), s0);
-            s1 = __fmaf_rn(ws[i], __uint_as_float(raw & 0xffff0000U), s1);
+            s0 = __fmaf_rn(ws[i], core::decode_kv16_pair<Fp16, false>(raw), s0);
+            s1 = __fmaf_rn(ws[i], core::decode_kv16_pair<Fp16, true>(raw), s1);
         }
     }
     const float* qg = q_gate + static_cast<std::uint64_t>(r) * kQGateWidth;
@@ -334,10 +340,11 @@ __device__ __forceinline__ void attention_output_head_kernel_body(const float* _
         out[static_cast<std::uint64_t>(head) * kHeadDim + f] = round_bf16(__fmul_rn(attn, gate));
     }
 }
+template <bool Fp16 = false>
 __global__ __launch_bounds__(kOutThreads) void attention_output_head_kernel(const float* __restrict__ q_gate,
     std::uint64_t first_position, const std::uint32_t* __restrict__ all_selected, const std::uint16_t* __restrict__ kv,
     const float* __restrict__ all_scores, float* __restrict__ output, am::Tables tables) {
-    attention_output_head_kernel_body(q_gate, first_position, all_selected, kv, all_scores, output, tables);
+    attention_output_head_kernel_body<Fp16>(q_gate, first_position, all_selected, kv, all_scores, output, tables);
 }
 
 // STRIX_QRTX_QSA_HEAD (default 1): same per-thread chains (s0/s1 = fma(w[slot], v, s), slots ascending from 0) and epilogue as the
@@ -352,6 +359,7 @@ __device__ __forceinline__ void qsa_cp16(void* dst, const void* src) {
 __device__ __forceinline__ void qsa_cp_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
 template <int N>
 __device__ __forceinline__ void qsa_cp_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory"); }
+template <bool Fp16 = false>
 __device__ __forceinline__ void attention_output_head_pipe_body(const float* __restrict__ q_gate,
     std::uint64_t first_position, const std::uint32_t* __restrict__ all_selected, const std::uint16_t* __restrict__ kv,
     const float* __restrict__ all_scores, float* __restrict__ output, am::Tables tables) {
@@ -390,15 +398,15 @@ __device__ __forceinline__ void attention_output_head_pipe_body(const float* __r
             for (unsigned b = 0; b < kPipeKeys; ++b) {
                 const auto raw = *reinterpret_cast<const std::uint32_t*>(slot + b * kVRowBytes);
                 const float w = ws[st * kPipeKeys + b];
-                s0 = __fmaf_rn(w, __uint_as_float(raw << 16U), s0);
-                s1 = __fmaf_rn(w, __uint_as_float(raw & 0xffff0000U), s1);
+                s0 = __fmaf_rn(w, core::decode_kv16_pair<Fp16, false>(raw), s0);
+                s1 = __fmaf_rn(w, core::decode_kv16_pair<Fp16, true>(raw), s1);
             }
         } else {
             for (unsigned b = 0; b < n; ++b) {
                 const auto raw = *reinterpret_cast<const std::uint32_t*>(slot + b * kVRowBytes);
                 const float w = ws[st * kPipeKeys + b];
-                s0 = __fmaf_rn(w, __uint_as_float(raw << 16U), s0);
-                s1 = __fmaf_rn(w, __uint_as_float(raw & 0xffff0000U), s1);
+                s0 = __fmaf_rn(w, core::decode_kv16_pair<Fp16, false>(raw), s0);
+                s1 = __fmaf_rn(w, core::decode_kv16_pair<Fp16, true>(raw), s1);
             }
         }
     }
@@ -413,10 +421,11 @@ __device__ __forceinline__ void attention_output_head_pipe_body(const float* __r
         out[static_cast<std::uint64_t>(head) * kHeadDim + f] = round_bf16(__fmul_rn(attn, gate));
     }
 }
+template <bool Fp16 = false>
 __global__ __launch_bounds__(kOutThreads) void attention_output_head_pipe_kernel(const float* __restrict__ q_gate,
     std::uint64_t first_position, const std::uint32_t* __restrict__ all_selected, const std::uint16_t* __restrict__ kv,
     const float* __restrict__ all_scores, float* __restrict__ output, am::Tables tables) {
-    attention_output_head_pipe_body(q_gate, first_position, all_selected, kv, all_scores, output, tables);
+    attention_output_head_pipe_body<Fp16>(q_gate, first_position, all_selected, kv, all_scores, output, tables);
 }
 bool head_pipe_enabled() {
     static const bool on = strix::envcfg::flag("STRIX_QRTX_QSA_HEAD", true);
@@ -443,6 +452,7 @@ static_assert(kG == kFusedWarps && kG == 2U * kHalfHeads, "fused softmax: warp w
 static_assert(kFusedThreads == (kG / kFusedGroup) * (kHeadDim / 2U), "fused output: one (4-head group, feature pair) per thread");
 constexpr std::size_t fused_smem_bytes(std::uint32_t slots) { return std::size_t{slots} * kG * sizeof(float); }
 static_assert(fused_smem_bytes(kMaxSelected) <= 99U * 1024U, "qsa fused: one (row, KV head) of scores in shared memory");
+template <bool Fp16 = false>
 __device__ __forceinline__ void attention_fused_body(const float* __restrict__ q_gate, std::uint64_t first_position,
     const std::uint32_t* __restrict__ all_selected, const std::uint16_t* __restrict__ kv, float* __restrict__ output,
     const am::Tables& tables) {
@@ -479,7 +489,7 @@ __device__ __forceinline__ void attention_fused_body(const float* __restrict__ q
         for (unsigned i = 0; i < iters; ++i) {
             float kf[16];
 #pragma unroll
-            for (unsigned j = 0; j < 16U; ++j) kf[j] = bf16f(raw[j]);
+            for (unsigned j = 0; j < 16U; ++j) kf[j] = core::decode_kv16<Fp16>(raw[j]);
             if (i + 1U < iters) load(i + 1U);
             const float partial = score6_slot(qv, kf, lane);
             const unsigned h = score6_head(l);
@@ -518,7 +528,7 @@ __device__ __forceinline__ void attention_fused_body(const float* __restrict__ q
             return *reinterpret_cast<const std::uint32_t*>(vbase + static_cast<std::uint64_t>(selected[slot]) * (kKvWidth * 2ULL));
         };
         const auto step = [&](std::uint32_t raw, unsigned slot) {
-            const float v0 = __uint_as_float(raw << 16U), v1 = __uint_as_float(raw & 0xffff0000U);
+            const float v0 = core::decode_kv16_pair<Fp16, false>(raw), v1 = core::decode_kv16_pair<Fp16, true>(raw);
             const float4 w = *reinterpret_cast<const float4*>(sc + slot * kG + hq);
             const float wv[kFusedGroup] = {w.x, w.y, w.z, w.w};
 #pragma unroll
@@ -557,10 +567,11 @@ __device__ __forceinline__ void attention_fused_body(const float* __restrict__ q
         }
     }
 }
+template <bool Fp16 = false>
 __global__ __launch_bounds__(kFusedThreads, 1) void attention_fused_kernel(const float* __restrict__ q_gate,
     std::uint64_t first_position, const std::uint32_t* __restrict__ all_selected, const std::uint16_t* __restrict__ kv,
     float* __restrict__ output, am::Tables tables) {
-    attention_fused_body(q_gate, first_position, all_selected, kv, output, tables);
+    attention_fused_body<Fp16>(q_gate, first_position, all_selected, kv, output, tables);
 }
 bool fused_enabled() {
     static const bool on = strix::envcfg::flag("STRIX_QRTX_QSA_FUSED", false);

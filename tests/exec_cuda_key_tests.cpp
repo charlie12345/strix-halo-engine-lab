@@ -5,13 +5,30 @@
 
 namespace {
 namespace tma = strix::device::dense_tma;
-static_assert(tma::compatible(2304, 16, 32));
-static_assert(!tma::compatible(128, 16, 32));
-static_assert(!tma::compatible(256, 8, 32));
+using tma::Decline;
+static_assert(tma::validate(6144, 130, 2560, 16, 32) == Decline::none);  // First failing fixture.
+static_assert(tma::validate(2304, 129, 2305, 16, 32) == Decline::none);  // Both M and N have partial tiles.
+static_assert(tma::validate(256, tma::max_rows, 128, 16, 32) == Decline::none);
+static_assert(tma::validate(256, tma::max_rows + 1U, 128, 16, 32) == Decline::coordinate_range);
+static_assert(tma::validate(256, 128, 0x80000000U, 16, 32) == Decline::coordinate_range);
+static_assert(tma::validate(0x80000000U, 128, 128, 16, 32) == Decline::coordinate_range);
+static_assert(tma::validate(256, 127, 128, 16, 32) == Decline::small_tile);
+static_assert(tma::validate(256, 128, 127, 16, 32) == Decline::small_tile);
+static_assert(tma::validate(0, 128, 128, 16, 32) == Decline::k_tail);
+static_assert(tma::validate(320, 128, 128, 16, 32) == Decline::k_tail);
+static_assert(tma::validate(128, 128, 128, 16, 32) == Decline::row_stride);  // 136-byte Q8_0 stride.
+static_assert(tma::validate(256, 128, 128, 8, 32) == Decline::weight_base);
+static_assert(tma::validate(256, 128, 128, 0, 32) == Decline::weight_base);
+static_assert(tma::validate(256, 128, 128, 16, 24) == Decline::activation_base);
+static_assert(tma::validate(256, 128, 128, 16, 0) == Decline::activation_base);
+static_assert(tma::valid_box(144, 128) && tma::valid_box(256, 256));
+static_assert(!tma::valid_box(136, 128) && !tma::valid_box(144, 0) && !tma::valid_box(144, 257));
 static_assert(tma::weight_coordinate(0) == 0 && tma::weight_shift(0) == 0);
 static_assert(tma::weight_coordinate(1) == 128 && tma::weight_shift(1) == 8);
 static_assert(tma::weight_coordinate(2) == 272 && tma::weight_shift(2) == 0);
 static_assert(tma::weight_shift(3) + tma::packed_q8_stage_bytes == tma::shared_row_bytes);
+static_assert(tma::weight_coordinate(1) + tma::shared_row_bytes == tma::weight_row_bytes(256));
+static_assert(tma::weight_coordinate(17) + tma::shared_row_bytes == tma::weight_row_bytes(2304));
 using PromptRing = strix::device::decode_geometry::SwizzledFlashStorage<128, 4>;
 static_assert(PromptRing::STAGES * PromptRing::STAGE == 64 * 1024);
 using strix::cuda_core::prepared_flash_swz4_eligible;

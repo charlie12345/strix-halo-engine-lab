@@ -35,7 +35,8 @@ __global__ __launch_bounds__(PreparedGqaGluePlan<Shape>::kThreads) void prepared
     const auto block = Plan::block(blockIdx.x);
     const unsigned head = block.head;
     const ops::norm::LogPositionScale scale = Full
-        ? ops::norm::LogPositionScale{args.position, Shape::kPositionFloor, Shape::kPositionAlpha}
+        ? ops::norm::LogPositionScale{args.device_position ? *args.device_position : args.position,
+                                     Shape::kPositionFloor, Shape::kPositionAlpha}
         : ops::norm::LogPositionScale{};
     const core::ShortConvolution conv_plan{Shape::kKvWidth, Shape::kConvTaps, Full ? Shape::kKvHeads : 0U, 1.0F,
                                            Full ? Shape::kFullConvDivisor : Shape::kLocalConvDivisor};

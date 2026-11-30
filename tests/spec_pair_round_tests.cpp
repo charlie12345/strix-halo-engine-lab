@@ -240,6 +240,33 @@ void test_position_mismatch() {
     expect(follow_error.find("position") != std::string::npos, "follower refuses a position mismatch");
 }
 
+void test_slot_owner() {
+    const std::array<pr::SlotDraft, 3> lanes{{{1U, 19U, 131U}, {6U, 29U, 8U}, {0U, 41U, 51U}}};
+    using Drafts = std::array<std::array<std::uint32_t, 2>, lanes.size()>;
+    const Drafts expected{{{19U, 131U}, {29U, 8U}, {41U, 51U}}};
+    std::array<Drafts, 2> results;
+    std::array<unsigned, 2> draft_calls{}, swaps{};
+    Wire wire;
+    const auto run = [&](unsigned rank) {
+        pr::draft_from_slot_owners<2>(rank, lanes, results[rank], [&](const auto& lane) {
+            ++draft_calls[rank];
+            return std::array{lane.anchor, static_cast<std::uint32_t>(lane.position)};
+        }, [&](auto out, auto in) {
+            ++swaps[rank];
+            std::array<std::uint8_t, pr::kMessageBytes> tx{}, rx{};
+            std::memcpy(tx.data(), out.data(), out.size());
+            wire.swap(rank, tx.data(), rx.data());
+            std::memcpy(in.data(), rx.data(), in.size());
+        });
+    };
+    std::thread peer([&] { run(1U); });
+    run(0U);
+    peer.join();
+    expect(results[0] == expected && results[1] == expected, "both ranks get drafts in target order");
+    expect(draft_calls == std::array{2U, 1U} && swaps == std::array{1U, 1U},
+           "each owner drafts only its lanes, with one exchange per rank");
+}
+
 void test_wire_and_lockstep() {
     pr::Message m;
     m.header = {5, 4, 0};
@@ -284,6 +311,7 @@ static_assert(strix::spec::pair_round::slot_drafter_rank(7, 3) == 1);
 
 int main() {
     test_wire_and_lockstep();
+    test_slot_owner();
     test_replay();
     test_chain_replay();
     test_position_mismatch();

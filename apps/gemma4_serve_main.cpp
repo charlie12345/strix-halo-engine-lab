@@ -18,7 +18,11 @@ int main(int argc, char** argv) {
         auto& options=prepared.options;
         auto& deployment=prepared.deployment;
         e::Runtime runtime(options);
-        if (options.inspect) { std::cout << e::effective_config(*runtime.backend,options.request,bool(runtime.drafts),options.streams).dump() << '\n'; return 0; }
+        if (options.inspect) {
+            const auto slots = e::serve_slots(prepared.deployment_slots);
+            std::cout << e::effective_config(*runtime.backend, options.request, bool(runtime.drafts), slots).dump() << '\n';
+            return 0;
+        }
         if (!runtime.tokenizer) throw std::invalid_argument("serve requires --tokenizer");
         // Explicit --streams and deployment placement reach the API's slot count.
         e::Api api(*runtime.backend,runtime.tokenizer,runtime.drafts,options.request.dflash,"nemotron-bolt-e4b",options.request,deployment,

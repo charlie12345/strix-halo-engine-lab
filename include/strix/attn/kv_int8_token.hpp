@@ -14,6 +14,8 @@
 // and clamped its code to -127 with a finite scale, and an infinite maximum gave s = +Inf, rebuilding -127 * Inf = -Inf
 // (sign flipped) or 0 * Inf = NaN from the row's codes. A writer that owns a status word raises status_nonfinite for
 // such a row (encode_row_ref returns it).
+#include "strix/msvc_math_builtins.hpp"
+
 #include <cstdint>
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
@@ -41,12 +43,12 @@ STRIX_KV8T_HD inline float round_bf16(float x) {
 // Magnitude of one feature for the maximum: |x| of the rounded value, NaN when the source or its rounding is not finite.
 STRIX_KV8T_HD inline float magnitude(float source, float rounded) {
     const float a = __builtin_bit_cast(float, __builtin_bit_cast(std::uint32_t, rounded) & 0x7fffffffU);
-    return finite(source) && finite(rounded) ? a : __builtin_nanf("");
+    return finite(source) && finite(rounded) ? a : __builtin_bit_cast(float, 0x7fc00000U);
 }
 // One step of the maximum (also the combine of two partial maxima): a NaN wins over any number, so the result does not
 // depend on the order; on numbers it equals fmaxf.
 STRIX_KV8T_HD inline float max_step(float amax, float a) { return (a > amax || a != a) ? a : amax; }
-STRIX_KV8T_HD inline float scale(float amax) { return finite(amax) ? amax / code_limit : __builtin_nanf(""); }
+STRIX_KV8T_HD inline float scale(float amax) { return finite(amax) ? amax / code_limit : __builtin_bit_cast(float, 0x7fc00000U); }
 STRIX_KV8T_HD inline float code(float x, float s) {
     if (!(s > 0.0F))
         return 0.0F;
@@ -54,6 +56,32 @@ STRIX_KV8T_HD inline float code(float x, float s) {
     return c > code_limit ? code_limit : (c < -code_limit ? -code_limit : c);
 }
 STRIX_KV8T_HD inline float decode(int code_value, float s) { return static_cast<float>(code_value) * s; }
+
+// Token image [K codes | V codes | FP32 scales for each K head, then V head].
+STRIX_KV8T_HD constexpr std::uint64_t row_bytes(std::uint32_t kv_width, std::uint32_t kv_heads) {
+    return 2ULL * kv_width + 8ULL * kv_heads;
+}
+
+struct Operand {
+    std::int8_t code;
+    float scale;
+    STRIX_KV8T_HD float value() const { return decode(code, scale); }
+};
+
+STRIX_KV8T_HD inline Operand fetch(const void* state, std::uint64_t token, std::uint32_t kv_width,
+                                    std::uint32_t kv_heads, std::uint32_t half, std::uint32_t kv_head,
+                                    std::uint32_t head_dim, std::uint32_t feature) {
+    const auto* row = static_cast<const std::uint8_t*>(state) + token * row_bytes(kv_width, kv_heads);
+    const auto code_value = reinterpret_cast<const std::int8_t*>(row)[half * kv_width + kv_head * head_dim + feature];
+    const auto delta = reinterpret_cast<const float*>(row + 2ULL * kv_width)[half * kv_heads + kv_head];
+    return {code_value, delta};
+}
+
+STRIX_KV8T_HD inline float load(const void* state, std::uint64_t token, std::uint32_t kv_width,
+                               std::uint32_t kv_heads, std::uint32_t half, std::uint32_t kv_head,
+                               std::uint32_t head_dim, std::uint32_t feature) {
+    return fetch(state, token, kv_width, kv_heads, half, kv_head, head_dim, feature).value();
+}
 
 // Host reference of one row: codes and scale for n FP32 source features; returns status_nonfinite or 0.
 inline unsigned encode_row_ref(const float* source, unsigned n, std::int8_t* codes, float& s) {

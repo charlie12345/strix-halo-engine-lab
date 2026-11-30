@@ -15,6 +15,7 @@
 #include "strix/exec/graph_runner.hpp"
 
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstring>
 #include <type_traits>
@@ -98,10 +99,13 @@ public:
                     Work&& work, const Binding& binding = {}) {
         if constexpr (Table) {
             if (input.header.width > capacity_) return false;
-            return runner_.run_table(*this, stream, enabled, stable_layout, input, binding, work);
+            if (!runner_.run_table(*this, stream, enabled, stable_layout, input, binding, work)) return false;
+            submissions_.submitted(nodes_for_key(binding.width), input.header.active_rows);
         } else {
-            return runner_.run(*this, stream, enabled, stable_layout, input, binding, work);
+            if (!runner_.run(*this, stream, enabled, stable_layout, input, binding, work)) return false;
+            submissions_.submitted(nodes_for_key(input.h.rows), static_cast<unsigned>(std::popcount(input.h.valid_mask)));
         }
+        return true;
     }
 
     // Uses the immutable stream program table passed at construction. A nonrectangular
@@ -109,11 +113,15 @@ public:
     template <class Work>
     bool try_launch_for_streams(Stream stream, bool enabled, bool stable_layout, const StepBlock& input,
                                 std::uint32_t active_streams, Work&& work, const Binding& binding = {}) requires (!Table) {
-        return runner_.run_for_streams(*this, stream, enabled, stable_layout, input, binding, work, active_streams);
+        if (!runner_.run_for_streams(*this, stream, enabled, stable_layout, input, binding, work, active_streams))
+            return false;
+        submissions_.submitted(nodes_for_key(active_streams), static_cast<unsigned>(std::popcount(input.h.valid_mask)));
+        return true;
     }
 
     [[nodiscard]] bool capturing() const noexcept { return capturing_; }
     [[nodiscard]] unsigned instantiations() const noexcept { return instantiations_; }
+    [[nodiscard]] const StepGraphSubmissions& submissions() const noexcept { return submissions_; }
     // Kernel/copy/memset nodes of the installed program of `width`; 0 when none is installed.
     [[nodiscard]] std::size_t nodes(std::uint32_t width) const noexcept {
         return runner_.uses_stream_programs() ? 0U : nodes_for_key(width);
@@ -184,6 +192,7 @@ private:
     std::uint32_t capacity_ = 1U;
     bool capturing_{};
     unsigned instantiations_{};
+    StepGraphSubmissions submissions_;
 };
 
 using WidthStepGraphs = BoundWidthStepGraphs<IndirectGraphBinding>;

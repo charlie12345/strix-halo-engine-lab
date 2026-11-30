@@ -3,6 +3,8 @@
 // 16-byte load, columns at or past Width read +0. The same values the scalar per-column read returns, with one load
 // instead of eight (the scalar form carried a per-element bound test and could not use the wide load).
 // Needs: Width % 8 == 0 and 16-byte aligned row starts (row pitch in bytes % 16 == 0, 16-byte aligned base).
+#include "strix/attn/decode_kv.hpp"
+
 #include <cstdint>
 #include <cstring>
 
@@ -23,12 +25,20 @@ STRIX_PACKED_ROW_FN void load8(const std::uint16_t* row, unsigned column, float*
         return;
     }
     std::uint32_t w[4];
-    std::memcpy(w, __builtin_assume_aligned(row + column, 16), sizeof w);
-    for (unsigned i = 0; i < 4U; ++i) {
-        const std::uint32_t lo = w[i] << 16U, hi = w[i] & 0xffff0000U;  // little-endian: low half = even column
-        std::memcpy(&out[2U * i], &lo, 4U);
-        std::memcpy(&out[2U * i + 1U], &hi, 4U);
-    }
+    __builtin_memcpy(w, __builtin_assume_aligned(row + column, 16), sizeof w);  // host and device (std::memcpy is host-only under HIP)
+    for (unsigned i = 0; i < 4U; ++i)
+        attn::decode_kv::unpack16<attn::decode_kv::Word16::bf16>(w[i], out + 2U * i);
 }
 
+// The same eight columns kept as raw BF16 bits (0 = +0.0 past the width): widening them later (bits << 16) gives
+// load8's floats exactly.
+template <unsigned Width>
+STRIX_PACKED_ROW_FN void load8_raw(const std::uint16_t* row, unsigned column, std::uint16_t* out) {
+    static_assert(Width % 8U == 0U);
+    if (column >= Width) {
+        for (unsigned i = 0; i < 8U; ++i) out[i] = 0U;
+        return;
+    }
+    std::memcpy(out, __builtin_assume_aligned(row + column, 16), 8U * sizeof(std::uint16_t));
+}
 }  // namespace strix::attn_core::packed_row

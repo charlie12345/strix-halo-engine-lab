@@ -481,16 +481,11 @@ using numeric::bf16_bits::round_bf16;
 // with s = max|x| / 127 (s = 0 and codes 0 for an all-zero head). Every reader uses
 // float(code) * s exactly where the BF16 cache uses the BF16 value, so each product, tree and
 // chain keeps its order and all score/value kernel forms stay equal to one another.
-__host__ __device__ constexpr std::uint64_t kv_int8_row_bytes(std::uint32_t kv_width, std::uint32_t kv_heads) {
-    return 2ULL * kv_width + 8ULL * kv_heads;
-}
+using strix::attn::kv_int8_token::row_bytes;
 
 __device__ __forceinline__ float kv_int8_load(const void* state, std::uint64_t token, std::uint32_t kv_width,
     std::uint32_t kv_heads, std::uint32_t half, std::uint32_t kv_head, std::uint32_t head_dim, std::uint32_t feature) {
-    const auto* row = static_cast<const std::uint8_t*>(state) + token * kv_int8_row_bytes(kv_width, kv_heads);
-    const auto code = reinterpret_cast<const std::int8_t*>(row)[half * kv_width + kv_head * head_dim + feature];
-    const auto scale = reinterpret_cast<const float*>(row + 2ULL * kv_width)[half * kv_heads + kv_head];
-    return static_cast<float>(code) * scale;
+    return strix::attn::kv_int8_token::load(state, token, kv_width, kv_heads, half, kv_head, head_dim, feature);
 }
 
 // One block of kThreads threads (thread = feature, head_dim <= kThreads) quantizes one KV
@@ -513,7 +508,7 @@ __device__ __forceinline__ void kv_int8_store_head(const float* source, void* st
         __syncthreads();
     }
     const float scale = k8::scale(maximum[0]);
-    auto* row = static_cast<std::uint8_t*>(state) + token * kv_int8_row_bytes(kv_width, kv_heads);
+    auto* row = static_cast<std::uint8_t*>(state) + token * row_bytes(kv_width, kv_heads);
     if (feature < head_dim)
         reinterpret_cast<std::int8_t*>(row)[half * kv_width + kv_head * head_dim + feature] =
             static_cast<std::int8_t>(k8::code(x, scale));
@@ -1796,6 +1791,16 @@ using EagerGeometry = strix::attn_core::eager_selected::Geometry;
 
 // Operand layout of the shared eager selected forms: q_gate [head][query head_dim | gate head_dim] FP32; the KV row of a
 // token is [K kv_width | V kv_width], BF16 or kv-int8-tok-v1 (codes, then FP32 scales).
+struct QsaTokenValue {
+    const void* state;
+    std::uint32_t width, heads, head, dim, feature;
+
+    __device__ __forceinline__ auto raw(std::uint32_t token) const {
+        return strix::attn::kv_int8_token::fetch(state, token, width, heads, 1U, head, dim, feature);
+    }
+    __device__ __forceinline__ float operator()(std::uint32_t token) const { return raw(token).value(); }
+};
+
 template <bool Int8>
 struct QsaEagerOperands {
     const float* q_gate;
@@ -1819,12 +1824,15 @@ struct QsaEagerOperands {
     __device__ __forceinline__ auto value_reader(const EagerGeometry& g, std::uint32_t kv_width, std::uint32_t kv_head,
                                                  std::uint32_t feature) const {
         const auto kv_heads = g.kv_heads, head_dim = g.head_dim;
-        const auto offset = static_cast<std::uint64_t>(kv_width) + static_cast<std::uint64_t>(kv_head) * head_dim + feature;
-        const auto* kv = kv_state;
-        return [=](std::uint32_t token) {
-            if constexpr (Int8) return kv_int8_load(kv, token, kv_width, kv_heads, 1U, kv_head, head_dim, feature);
-            else return bf16_to_float(kv[static_cast<std::uint64_t>(token) * kv_width * 2ULL + offset]);
-        };
+        if constexpr (Int8) {
+            return QsaTokenValue{kv_state, kv_width, kv_heads, kv_head, head_dim, feature};
+        } else {
+            const auto offset = static_cast<std::uint64_t>(kv_width) + static_cast<std::uint64_t>(kv_head) * head_dim + feature;
+            const auto* kv = kv_state;
+            return [=](std::uint32_t token) {
+                return bf16_to_float(kv[static_cast<std::uint64_t>(token) * kv_width * 2ULL + offset]);
+            };
+        }
     }
 };
 
@@ -1872,14 +1880,14 @@ __global__ void attention_softmax_kernel(float* scores, std::uint32_t selected_c
     attention_softmax_body(scores, selected_count, maximum_selected, dynamic);
 }
 
-template <bool Int8 = false>
+template <bool Int8 = false, bool PrefetchRaw = false>
 __device__ __forceinline__ void attention_output_body(const float* q_gate, const std::uint16_t* kv_state,
     const std::uint32_t* selected, const float* scores, std::uint32_t selected_count, std::uint32_t maximum_selected,
     std::uint32_t attention_heads, std::uint32_t kv_heads, std::uint32_t head_dim, RoundedStageImage output,
     GraphSelectionArguments dynamic) {
     // The model's BF16 attention output and BF16 sigmoid gate before the final output projection.
     const QsaEagerOperands<Int8> operands{q_gate, kv_state};
-    strix::attn_core::eager_selected::value_chain(selected, scores, selected_count, maximum_selected,
+    strix::attn_core::eager_selected::value_chain<PrefetchRaw>(selected, scores, selected_count, maximum_selected,
         EagerGeometry{attention_heads, kv_heads, head_dim}, operands,
         strix::attn_core::eager_selected::GatedRoundedOutput<RoundedStageImage, QsaEagerOperands<Int8>>{operands, output},
         QsaSoftmaxControl{dynamic});
@@ -1921,11 +1929,17 @@ __global__ void attention_tail_kernel(const float* q_gate, const std::uint16_t* 
         attention_heads, kv_heads, head_dim, output, dynamic);
 }
 
+template <bool PrefetchRaw>
 __global__ void attention_output_int8_kernel(const float* q_gate, const std::uint16_t* kv_state,
     const std::uint32_t* selected, const float* scores, std::uint32_t selected_count,
     std::uint32_t maximum_selected, std::uint32_t attention_heads, std::uint32_t kv_heads,
     std::uint32_t head_dim, float* output, GraphSelectionArguments dynamic) {
-    attention_output_body<true>(q_gate, kv_state, selected, scores, selected_count, maximum_selected,
+#if defined(__gfx1151__)
+    attention_output_body<true, PrefetchRaw>(
+#else
+    attention_output_body<true>(
+#endif
+        q_gate, kv_state, selected, scores, selected_count, maximum_selected,
         attention_heads, kv_heads, head_dim, output, dynamic);
 }
 
@@ -3567,11 +3581,19 @@ void launch_indexed_attention(const ExecutionDispatchContext& context, void* use
         hipGetLastError(),
         "HIP indexed-attention softmax launch");
 
-    if (kv_int8) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, attention_output_int8_kernel, dim3(attention_heads), dim3(head_dim), 0, hip_execution_stream(),
-        workspace.q_gate, reinterpret_cast<const std::uint16_t*>(kv_state.address), workspace.selected_indices,
-        workspace.attention_scores, selected_count, checked_u32(workspace_layout.maximum_selected_tokens, "maximum_selected_tokens"),
-        attention_heads, kv_heads, head_dim, workspace.attention_output, dynamic_selection);
-    else if (!launch_decode_r1_value_v2(workspace.q_gate, reinterpret_cast<const std::uint16_t*>(kv_state.address),
+    if (kv_int8) {
+        static const bool c1 = strix::envcfg::flag("STRIX_DECODE_KV_C1", true);
+        const auto enqueue = [&]<bool PrefetchRaw>() {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (attention_output_int8_kernel<PrefetchRaw>), dim3(attention_heads), dim3(head_dim), 0, hip_execution_stream(),
+                workspace.q_gate, reinterpret_cast<const std::uint16_t*>(kv_state.address), workspace.selected_indices,
+                workspace.attention_scores, selected_count, checked_u32(workspace_layout.maximum_selected_tokens, "maximum_selected_tokens"),
+                attention_heads, kv_heads, head_dim, workspace.attention_output, dynamic_selection);
+        };
+        if (c1 && selected_count >= 512U)
+            enqueue.template operator()<true>();
+        else
+            enqueue.template operator()<false>();
+    } else if (!launch_decode_r1_value_v2(workspace.q_gate, reinterpret_cast<const std::uint16_t*>(kv_state.address),
             workspace.selected_indices, workspace.attention_scores, selected_count,
             checked_u32(workspace_layout.maximum_selected_tokens, "maximum_selected_tokens"), attention_heads, kv_heads, head_dim,
             workspace.attention_output, dynamic_selection, device_graph, hip_execution_stream())) STRIX_HIP_LAUNCH_GGL(Rdna3Layout,
@@ -8499,7 +8521,7 @@ void launch_hip_attention_kv_int8_probe(const HipKvInt8Probe& p, void* stream) {
         p.selected, p.count, p.maximum_selected, p.attention_heads, p.kv_heads, p.head_dim, p.scores_decode, selection);
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, attention_softmax_kernel, dim3(p.attention_heads), dim3(kThreads), 0, owned, p.scores_decode, p.count,
         p.maximum_selected, selection);
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, attention_output_int8_kernel, dim3(p.attention_heads), dim3(p.head_dim), 0, owned, p.q_gate, kv, p.selected,
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (attention_output_int8_kernel<true>), dim3(p.attention_heads), dim3(p.head_dim), 0, owned, p.q_gate, kv, p.selected,
         p.scores_decode, p.count, p.maximum_selected, p.attention_heads, p.kv_heads, p.head_dim, p.out_decode, selection);
     // Every row of the window (8, wave score with 4 slots per wave) and prefill group (16 rows,
     // 12 heads per score wave / output block, 16 slots per wave, prefetching forms) attends the

@@ -9,13 +9,17 @@
 //   (group_indexer::token_ring_slots), pooled group keys [128] by group (one row per closed group of 4).
 #include "hy4/ref/hy4_host_ref.hpp"
 #include "strix/attn/cache_rows.hpp"
+#include "strix/deploy/layer_pair.hpp"
 #include "strix/attn/group_indexer.hpp"
 #include "strix/hy4/presets.hpp"
+#include "strix/hy4/tp_layout.hpp"
 #include "strix/pair/layer_pipeline.hpp"
 #include "strix/pair/stage_map.hpp"
 #include "strix/session/prompt_windows.hpp"
 
+#include <algorithm>
 #include <cstdint>
+#include <string>
 #include <span>
 #include <stdexcept>
 #include <string_view>
@@ -232,6 +236,49 @@ struct Step {
             {Stage::norm, "output_norm", "ops/norm/norm.hpp rmsnorm_kernel<Traits>"},
             {Stage::head, "output BF16 120832 x 3072", "hip_lm_head_launcher launch_hip_dense_rows"},
             {Stage::argmax, "greedy", "hip_generation_output.hpp enqueue_hip_greedy_rows"}};
+}
+
+// Deployment binding on the shared pair provider (strix/deploy/layer_pair.hpp): the tensor census the asymmetric cut
+// already reads (blk.<l>.* per layer, token_embd on rank 0, output* on the last rank, blk.<layers>.* = the next-token
+// block, kept only by a whole-model rank) and this plan's per-layer caches. Executors in strix-hy4-rank: the layer
+// pipeline (pipeline) and --tp-rank (tp2, whole model on both ranks); there is no one-node continuation after a pair
+// prefill, so disaggregated is not advertised.
+struct TensorSize { std::string_view name; std::uint64_t bytes = 0; };
+[[nodiscard]] inline deploy::LayerInventory deploy_inventory(const Config& c, std::span<const TensorSize> tensors,
+                                                             std::uint32_t prompt_rows, std::uint32_t verify_rows,
+                                                             std::uint32_t cut = 0, std::string link = "usb4auto") {
+    deploy::LayerInventory inv;
+    inv.model = "hy4-flash";
+    inv.link = std::move(link);
+    inv.topologies = {"pipeline", "tp2"};
+    inv.layer_weights.assign(c.layers, 0);
+    for (const auto& t : tensors) {
+        if (t.name.rfind("blk.", 0) == 0) {
+            const auto dot = t.name.find('.', 4);
+            std::uint32_t layer = 0;
+            for (auto i = std::size_t{4}; i < dot && i < t.name.size(); ++i) layer = layer * 10U + std::uint32_t(t.name[i] - '0');
+            if (layer < c.layers) inv.layer_weights[layer] = deploy::checked_add(inv.layer_weights[layer], t.bytes);
+            else inv.whole_model_weights = deploy::checked_add(inv.whole_model_weights, t.bytes);
+        } else if (t.name == "token_embd.weight") inv.embed_weights = deploy::checked_add(inv.embed_weights, t.bytes);
+        else if (t.name.rfind("output", 0) == 0) inv.head_weights = deploy::checked_add(inv.head_weights, t.bytes);
+    }
+    const auto rows = std::max({1U, prompt_rows, verify_rows}); // hy4_hip_rows.hpp cache_rows
+    inv.layer_state = [c, rows](std::uint32_t layer, std::uint32_t context) {
+        return layer_caches(c, layer, context, rows).bytes();
+    };
+    inv.seam_row_bytes = 16ULL * c.hidden; // Forward::seam_row_bytes: 4 x hidden x FP32
+    inv.prefill_rows = prompt_rows;
+    // tp2: Forward::allocate_tp (MoE slot pair, verify-pass rows and ids, bf16 wire) + the gather's two slots of its
+    // capacity (strix-hy4-rank: 2 MiB with speculation).
+    const std::uint64_t m = strix::hy4::tp::moe(0U, c.top_k, c.latent, c.shared_ff).slot;
+    const std::uint64_t rows_slot = std::uint64_t{verify_rows} * std::max({std::uint64_t{32U} * c.v_head,
+        std::uint64_t{c.hidden} / 2U, std::uint64_t{c.dense_ff} / 2U, m});
+    const std::uint64_t wire_slot = std::max({rows_slot, std::uint64_t{32U} * c.v_head, std::uint64_t{c.hidden} / 2U,
+                                              std::uint64_t{c.dense_ff} / 2U, m});
+    inv.tp_gather_bytes = 4U * (2U * m + 4U * rows_slot) + 4U * std::uint64_t{verify_rows} * c.top_k + 2U * 4U * wire_slot +
+                          2U * (std::uint64_t{2} << 20);
+    inv.cut = cut;
+    return inv;
 }
 
 }  // namespace strix::hy4::hipbind

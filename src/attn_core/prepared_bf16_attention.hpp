@@ -6,6 +6,7 @@
 #include "prepared_bf16_lanes_plan.hpp"
 #include "prepared_gqa_attention.hpp"
 #include "relative_bias.hpp"
+#include "strix/state/lane_view.hpp"
 
 #include <climits>
 #include <cstddef>
@@ -230,25 +231,55 @@ hipError_t append_prepared_bf16(unsigned kv_heads, unsigned window, unsigned rel
 // flash body with row block 0 and its own split count; work-groups above that count exit, as the step replay does.
 struct PreparedBf16LaneTable {
     PreparedBf16Lane lane[kMaxPreparedBf16Lanes];
+    __device__ const PreparedBf16Lane& operator[](unsigned l) const { return lane[l]; }
 };
 
-template <class Policy>
+// Captured K/V planes are offsets in a stable slot directory. The descriptor
+// supplies both the slot and the position on every execution.
+struct PreparedBf16StepLanes {
+    state::LaneView view;
+    state::LanePlane keys, values;
+    unsigned cache_slots;
+    bool wrapped;
+    unsigned first_lane = 0U;
+
+    __device__ bool writes(unsigned l) const { return state::lane_writes(view, l + first_lane); }
+    __device__ PreparedBf16Lane operator[](unsigned l) const {
+        l += first_lane;
+        return {state::lane_plane<std::uint16_t>(view, keys, l),
+                state::lane_plane<std::uint16_t>(view, values, l),
+                state::lane_position(view, l), cache_slots, wrapped ? 1U : 0U};
+    }
+};
+
+struct PreparedBf16StepStores {
+    PreparedBf16StepLanes lanes;
+    unsigned width;
+
+    __device__ bool writes(unsigned l) const { return lanes.writes(l); }
+    __device__ cache_rows::LaneStore operator[](unsigned l) const {
+        const auto lane = lanes[l];
+        return {lane.keys, lane.values, lane.first_position, {width, lane.wrapped ? lane.cache_slots : 0U}};
+    }
+};
+
+template <class Policy, class Lanes = PreparedBf16LaneTable>
 __global__ __launch_bounds__(Policy::Shape::threads) __attribute__((amdgpu_waves_per_eu(waves_per_eu<Policy>())))
-void flash_lanes(PreparedBf16Args base, PreparedBf16LaneTable table, float* ws, std::size_t lane_ws) {
+void flash_lanes(PreparedBf16Args base, Lanes table, float* ws, std::size_t lane_ws) {
     using Shape = typename Policy::Shape;
     const unsigned index = blockIdx.x;
-    const auto a = prepared_bf16_lane_args(base, table.lane[index], index, base.kv_heads * Shape::group, Shape::dim);
+    const auto a = prepared_bf16_lane_args(base, table[index], index, base.kv_heads * Shape::group, Shape::dim);
     const unsigned splits = lane_key_splits(a.first_position, a.window);
     if (blockIdx.z >= splits) return;
     flash_body<Policy>(a, splits > 1U ? ws + index * lane_ws : nullptr, splits, 0U, 0U);
 }
 
-template <class Policy>
+template <class Policy, class Lanes = PreparedBf16LaneTable>
 __global__ __launch_bounds__(Policy::Shape::dim / 4U)
-void combine_lanes(PreparedBf16Args base, PreparedBf16LaneTable table, const float* ws, std::size_t lane_ws) {
+void combine_lanes(PreparedBf16Args base, Lanes table, const float* ws, std::size_t lane_ws) {
     using Shape = typename Policy::Shape;
     const unsigned index = blockIdx.x;
-    const auto a = prepared_bf16_lane_args(base, table.lane[index], index, base.kv_heads * Shape::group, Shape::dim);
+    const auto a = prepared_bf16_lane_args(base, table[index], index, base.kv_heads * Shape::group, Shape::dim);
     const unsigned splits = lane_key_splits(a.first_position, a.window);
     if (splits <= 1U) return;
     combine_body<Policy>(a, ws + index * lane_ws, splits, 0U, blockIdx.y, gridDim.y);
@@ -319,6 +350,53 @@ hipError_t append_prepared_bf16_lanes(unsigned kv_heads, unsigned window, unsign
         if (splits > 1U) {
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, combine_lanes<Policy>, dim3(count, heads), dim3(dim / 4U), 0, stream,
                                  base, table, static_cast<const float*>(ws), lane_ws);
+            if ((status = hipGetLastError()) != hipSuccess) return status;
+        }
+    }
+    return hipSuccess;
+}
+
+// Stable dispatch geometry over the largest visible key span. Active splits
+// still use each lane's eager partition and ascending merge at its current position.
+// The caller admits the per-slot geometry and all concurrent K/V writes.
+template <class Policy>
+hipError_t append_prepared_bf16_step_lanes(unsigned kv_heads, unsigned window, unsigned relative_extent,
+                                          const PreparedGqaAttentionRows& image, PreparedBf16StepLanes lanes,
+                                          const std::uint16_t* zero_padding, unsigned* failure, hipStream_t stream,
+                                          std::span<float> workspace) {
+    using Shape = typename Policy::Shape;
+    constexpr unsigned dim = Shape::dim;
+    const unsigned heads = kv_heads * Shape::group;
+    const unsigned width = kv_heads * dim;
+    if (image.count == 0U || image.count != lanes.view.lanes || lanes.cache_slots == 0U ||
+        !image.queries || !image.output || !image.keys || !image.values || !zero_padding || !failure)
+        return hipErrorInvalidValue;
+    const unsigned visible = window == 0U ? lanes.cache_slots : std::min(window, lanes.cache_slots);
+    const unsigned splits = lane_key_splits(visible - 1U, window);
+    const auto lane_ws = lane_workspace_floats(heads, dim);
+    const unsigned per_launch = splits > 1U ? lanes_per_launch(workspace.size(), heads, dim) : kMaxPreparedBf16Lanes;
+    if (per_launch == 0U) return hipErrorInvalidValue;
+    for (unsigned begin = 0; begin < image.count; begin += per_launch) {
+        const unsigned count = std::min(per_launch, image.count - begin);
+        lanes.first_lane = begin;
+        const auto row = std::size_t{begin};
+        const PreparedBf16Args base{image.queries + row * heads * dim, image.output + row * heads * dim,
+            nullptr, nullptr, zero_padding, failure, 1U, kv_heads, 0U, window, lanes.cache_slots, lanes.wrapped,
+            {image.relative_logits ? image.relative_logits + row * heads * relative_extent : nullptr, heads, relative_extent},
+            {image.sinks ? image.sinks + row * heads : nullptr, heads}};
+        constexpr unsigned kBlock = 128U;
+        cache_rows::store_lanes_kernel<kBlock><<<dim3(count, 2U), dim3(kBlock), 0, stream>>>(
+            image.keys + row * width, image.values + row * width, width, PreparedBf16StepStores{lanes, width}, failure);
+        auto status = hipGetLastError();
+        if (status != hipSuccess) return status;
+        auto* ws = splits > 1U ? workspace.data() : nullptr;
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (flash_lanes<Policy, PreparedBf16StepLanes>),
+                             dim3(count, kv_heads, splits), dim3(Shape::threads), 0, stream, base, lanes, ws, lane_ws);
+        if ((status = hipGetLastError()) != hipSuccess) return status;
+        if (splits > 1U) {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (combine_lanes<Policy, PreparedBf16StepLanes>),
+                                 dim3(count, heads), dim3(dim / 4U), 0, stream, base, lanes,
+                                 static_cast<const float*>(ws), lane_ws);
             if ((status = hipGetLastError()) != hipSuccess) return status;
         }
     }

@@ -7,9 +7,9 @@
 // of the shared shell (pair::follow, the wire of the command line).
 // Request-level values (sampling, stop, reasoning) are resolved per request by the shared HTTP layer (src/serve/api.cpp);
 // nothing here is a second defaults branch. EXACT: greedy (the verify protocol returns the follower's ids).
-#include "strix/ernie/pair_session.hpp"
+#include "strix/ernie/serve_slots.hpp"
 #include "strix/serve/api.hpp"
-#include "strix/serve/cohort_session.hpp"
+#include "strix/serve/cohort_session_cli.hpp"
 #include "strix/serve/ernie_chat.hpp"
 #include "strix/serve/json.hpp"
 #include "strix/serve/run.hpp"
@@ -30,6 +30,10 @@ inline constexpr const char* kFamily = "ernie";   // registry family and Service
 inline constexpr std::uint32_t kCohortSlots = 8U;
 
 struct Options {
+    std::uint32_t world = 2U;                // --world 1|2: one node (the whole model) or the layer pair
+    bool prefix_reuse = true;                // --prefix-cache on|off (--world 1 only)
+    std::uint32_t session_cache_mb = 0U;
+    std::optional<sv::CohortCliOptions> session_cli;
     pair::Settings pair;                    // --rank / --model / --port / --ctx (the native rank's parser)
     std::string tokenizer;                  // --tokenizer PATH: default MODEL/tokenizer.json
     std::uint32_t max_tokens = pair::kDefaultMaxTokens;  // --max-tokens N: default reply cap (shared ApiConfig)
@@ -59,6 +63,10 @@ struct LeaderAssets {
     std::shared_ptr<const sv::BpeTokenizer> tokenizer;
     std::unique_ptr<sv::CohortBackend> backend;
     sv::CohortConfig config;
+    sv::CohortRetention retention;
+    std::function<std::shared_ptr<const sv::CohortTurn>(const sv::GenerationJob&)> turn;
+    std::chrono::microseconds arrival_gather{};
+    bool greedy_id_only = false;
     std::function<void()> abort;   // a failed request leaves the pair link out of step: stop it (optional)
 };
 struct SessionAssets {

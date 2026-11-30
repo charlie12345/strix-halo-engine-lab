@@ -206,7 +206,7 @@ int main() {
     // Sub-switch resolver: native default, onfly (decided by the profile weights) via CLI or environment gives the same value.
     const auto no_env = [](const char*) -> const char* { return nullptr; };
     expect(!onfly_i4::resolve({}, no_env, false).active() && onfly_i4::resolve({}, no_env, false).identity().empty(), "native default has no identity");
-    const auto via_cli = onfly_i4::resolve({"gdn_in,qsa_io", "legacy"}, no_env, true);
+    const auto via_cli = onfly_i4::resolve({"gdn_in,qsa_io", "legacy", ""}, no_env, true);
     const auto via_env = onfly_i4::resolve({}, [](const char* n) -> const char* {
         const std::string name = n;
         if (name == "STRIX_TURBO_ONFLY_GROUPS") return "gdn_in,qsa_io";
@@ -215,7 +215,7 @@ int main() {
     }, true);
     expect(via_cli.identity() == via_env.identity() && via_cli.active() && via_cli.groups == 5U, "CLI and environment resolve to the same value");
     expect(via_cli.identity() != onfly_i4::resolve({}, no_env, true).identity(), "groups and rule enter the identity");
-    for (const auto& bad : {onfly_i4::Request{"nope", ""}, onfly_i4::Request{"", "fast"}}) {
+    for (const auto& bad : {onfly_i4::Request{"nope", "", ""}, onfly_i4::Request{"", "fast", ""}}) {
         bool refused = false;
         try { (void)onfly_i4::resolve(bad, no_env, true); } catch (const std::invalid_argument&) { refused = true; }
         expect(refused, "unsupported request refused with a reason");
@@ -260,6 +260,41 @@ int main() {
     expect(copy_manifest.tensors.size() == 300U && copied_tensors == 252U, "only consumed projection tensors get copies");
     expect(loader_copy_bytes == 1504051200ULL && qwen_onfly_i4_reservation(copy_manifest, all_copies) == loader_copy_bytes,
            "reservation matches loader-selected images without unused shared-down copies");
+
+    // Per-layer allocation: kept blocks keep every candidate tensor at Q8_0; the other blocks are unchanged; the
+    // reservation follows the loader selection; the keep list enters the identity; CLI == environment.
+    expect(onfly_i4::parse_keep_layers("") == 0U && onfly_i4::parse_keep_layers("none") == 0U &&
+           onfly_i4::parse_keep_layers("0,5,20-22,63") == ((1ULL << 0) | (1ULL << 5) | (7ULL << 20) | (1ULL << 63)), "keep-layer list parse");
+    expect(onfly_i4::block_of("blk.12.attn_qkv.weight") == 12 && onfly_i4::block_of("blk.0.ssm_out.weight") == 0 &&
+           onfly_i4::block_of("token_embd.weight") == -1 && onfly_i4::block_of("blk..x") == -1 && onfly_i4::block_of("blk.7") == -1,
+           "block index of a tensor name");
+    for (const char* bad : {"64", "a", "3-1", "1,,2", "-2", "100"}) {
+        bool refused = false;
+        try { (void)onfly_i4::parse_keep_layers(bad); } catch (const std::invalid_argument&) { refused = true; }
+        expect(refused, "bad keep-layer list refused with a reason");
+    }
+    const auto keep_cli = onfly_i4::resolve({"gdn_in", "", "1,4-5"}, no_env, true);
+    const auto keep_env = onfly_i4::resolve({}, [](const char* n) -> const char* {
+        const std::string name = n;
+        if (name == "STRIX_TURBO_ONFLY_GROUPS") return "gdn_in";
+        if (name == "STRIX_TURBO_ONFLY_KEEP_LAYERS") return "1,4-5";
+        return nullptr;
+    }, true);
+    const auto keep_none = onfly_i4::resolve({"gdn_in", "", ""}, no_env, true);
+    expect(keep_cli.keep_layers == 0x32U && keep_cli.identity() == keep_env.identity() && keep_cli.identity() != keep_none.identity() &&
+           keep_none.identity().find("-k") == std::string::npos, "keep list enters the identity, CLI == environment, empty list = old identity");
+    std::size_t kept = 0, moved = 0;
+    std::uint64_t keep_bytes = 0;
+    for (const auto& t : copy_manifest.tensors) {
+        const bool before = qwen_onfly_i4_candidate(t, keep_none), after = qwen_onfly_i4_candidate(t, keep_cli);
+        const int block = onfly_i4::block_of(t.name);
+        if (before && !after) ++kept;
+        if (!before && after) ++moved;
+        if (before && after != (block != 1 && block != 4 && block != 5)) ++moved;
+        if (after) keep_bytes += core::onfly::copy_bytes(t.dimensions[1], t.dimensions[0]);
+    }
+    expect(kept == 6U && moved == 0U && qwen_onfly_i4_reservation(copy_manifest, keep_cli) == keep_bytes,
+           "kept blocks keep Q8_0 (gdn_in: 2 tensors x 3 blocks), others unchanged, reservation follows");
     expect(qwen_onfly_i4_reservation(copy_manifest, onfly_i4::resolve({}, no_env, false)) == 0U,
            "native reserves no INT4 images");
 

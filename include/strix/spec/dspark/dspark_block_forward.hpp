@@ -10,7 +10,7 @@
 //     enters the draft rings only at the next pass (deferred: a decode on another arm pays the tap mean, never the
 //     projection), in position order;
 //   - the block pass order (anchor + fill rows, one pass, Markov readout row by row, prev = the previous pick).
-// A Device supplies the arithmetic (src/dspark_common/ernie_dspark_device.hpp):
+// A Device supplies the arithmetic:
 //   void append_context(unsigned first_position, unsigned rows);   // project its tap slots [first, first+rows) into the rings
 //   void run_block(std::span<const std::uint32_t> ids, unsigned anchor_position);   // one pass over the block
 //   std::uint32_t select(unsigned row, std::uint32_t prev);   // Markov bias of prev + base logits of `row`, device argmax

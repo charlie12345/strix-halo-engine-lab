@@ -367,6 +367,21 @@ STRIX_R1_HD constexpr unsigned union_stage_bytes(unsigned hidden) {
     const unsigned bytes = Inputs * union_stage_slot(hidden, chunk) * static_cast<unsigned>(sizeof(std::uint16_t));
     return bytes <= kUnionStageMaxBytes ? bytes : 0U;
 }
+
+// Paired down waves share the underfilled final K span. Stage at most one 128-bit BF16
+// vector per lane and keep the full spans on the existing global vector path.
+inline constexpr unsigned kPairedDownVectorValues = 8U;
+inline constexpr unsigned kPairedDownMaxTopK = kWavesPerBlock;
+template <packed::MatrixFormat Format>
+STRIX_R1_HD constexpr unsigned paired_down_tail_values(unsigned width) {
+    constexpr unsigned chunk = staged_input_chunk(Format);
+    const unsigned tail = width % (32U * chunk);
+    return width % chunk == 0U && tail <= 32U * kPairedDownVectorValues ? tail : 0U;
+}
+template <packed::MatrixFormat Format>
+STRIX_R1_HD constexpr unsigned paired_down_stage_stride(unsigned width) {
+    return union_stage_slot(paired_down_tail_values<Format>(width), staged_input_chunk(Format));
+}
 // Start order of the HIP gate_up rows kernel (gate_up_rows; one-dimensional grid of units x blocks CTAs, unit =
 // routed assignment). CTAs start in linear order. The column blocks are cut into tiles of `tile` blocks; a tile runs
 // every unit in turn, each unit's blocks of the tile consecutive. tile = blocks is the (block, unit) grid order of the
@@ -524,16 +539,20 @@ __device__ __forceinline__ float input_bf16(float value) { return activation::ro
 using CodeChunk = std::uint32_t __attribute__((ext_vector_type(4), may_alias));
 using InputQuad = float __attribute__((ext_vector_type(4), may_alias));
 using Bf16Quad = std::uint32_t __attribute__((ext_vector_type(2), may_alias));
+using LocalBf16Quad = const Bf16Quad __attribute__((address_space(3)));
 
 __device__ __forceinline__ InputQuad load_inputs(const float* input) {
     const auto x = *reinterpret_cast<const InputQuad*>(input);
     return {input_bf16(x[0]), input_bf16(x[1]), input_bf16(x[2]), input_bf16(x[3])};
 }
 
-__device__ __forceinline__ InputQuad load_inputs(const std::uint16_t* input) {
-    const auto x = *reinterpret_cast<const Bf16Quad*>(input);
+__device__ __forceinline__ InputQuad unpack_inputs(Bf16Quad x) {
     return {widen(static_cast<std::uint16_t>(x[0])), scalar::u2f(x[0] & 0xffff0000U),
             widen(static_cast<std::uint16_t>(x[1])), scalar::u2f(x[1] & 0xffff0000U)};
+}
+
+__device__ __forceinline__ InputQuad load_inputs(const std::uint16_t* input) {
+    return unpack_inputs(*reinterpret_cast<const Bf16Quad*>(input));
 }
 
 // Input views of the streamed body: a global row (FP32, rounded per read, or BF16) or the CTA's staged row in LDS
@@ -562,6 +581,22 @@ struct StagedUnionInput {
 template <unsigned Chunk>
 __device__ __forceinline__ InputQuad load_inputs(StagedUnionInput<Chunk> input, unsigned at) {
     return load_inputs(input.codes + union_stage_slot(at, Chunk));
+}
+
+template <unsigned Chunk>
+struct DownTailInput {
+    const std::uint16_t* global;
+    const std::uint16_t* staged;
+    unsigned start;
+};
+
+template <unsigned Chunk>
+__device__ __forceinline__ InputQuad load_inputs(DownTailInput<Chunk> input, unsigned at) {
+    if (input.staged != nullptr) {
+        const auto* values = input.staged + union_stage_slot(at - input.start, Chunk);
+        return unpack_inputs(*(LocalBf16Quad*)values);
+    }
+    return load_inputs(input.global, at);
 }
 
 // One lane chunk of each row: the 16 code bytes and the chunk's block scale codes, loaded together before any decode.
@@ -702,10 +737,12 @@ __device__ __forceinline__ void load_tail_chunk(const WaveRows<Operand, Columns>
 // Each full chunk is loaded one iteration ahead (before the previous chunk is decoded), so a wave keeps its next
 // weight loads in flight during its decode instead of waiting one memory latency per iteration; the chunks are still
 // decoded in the same order into the same accumulators.
-template <bool TailAhead, class Operand, unsigned Columns, unsigned Outputs, class Input>
+template <bool TailAhead, class Operand, unsigned Columns, unsigned Outputs, class Input,
+          class TailInput = std::nullptr_t>
 __device__ __forceinline__ void stream_rows(const Operand& weights, const WaveRows<Operand, Columns>& row_of,
                                            const typename Operand::Tile16Address (&rows)[Outputs],
-                                           Input input, unsigned width, unsigned lane, float (&out)[Outputs]) {
+                                           Input input, unsigned width, unsigned lane, float (&out)[Outputs],
+                                           TailInput tail_input = nullptr) {
     constexpr unsigned chunk_values = Operand::kLaneValues;
     constexpr unsigned span = chunk_values * kWarp;
     const unsigned full = width / span * span;
@@ -744,7 +781,11 @@ __device__ __forceinline__ void stream_rows(const Operand& weights, const WaveRo
         if (sub < rows_per_pass && row < Outputs) {
             if (!TailAhead || first != 0U) load_tail_chunk<Operand>(row_of, row, tail_k, tail);
             float one[1] = {acc};
-            decode_chunk(weights, tail, input, tail_k, one);
+            if constexpr (std::is_same_v<TailInput, std::nullptr_t>) {
+                decode_chunk(weights, tail, input, tail_k, one);
+            } else {
+                decode_chunk(weights, tail, tail_input, tail_k, one);
+            }
             acc = one[0];
         }
 #pragma unroll
@@ -939,10 +980,12 @@ __device__ __forceinline__ const float* stage_input(const packed::PackedMatrix& 
 // each output separately. CUDA and unaligned operands keep pair-sized chunks.
 // `staged` (HIP gate_up, stage_input) replaces the global input reads of the streamed body by the CTA's staged row;
 // TailAhead: stream_rows comment.
-template <packed::MatrixFormat Format, unsigned Columns, bool TailAhead, unsigned Outputs, class Input>
+template <packed::MatrixFormat Format, unsigned Columns, bool TailAhead, unsigned Outputs, class Input,
+          class TailInput = std::nullptr_t>
 __device__ __forceinline__ void dot_rows_with(const packed::PackedMatrix& matrix, unsigned col, unsigned stride,
                                               unsigned live, const Input* input, unsigned width, unsigned lane,
-                                              float (&out)[Outputs], [[maybe_unused]] const float* staged) {
+                                              float (&out)[Outputs], [[maybe_unused]] const float* staged,
+                                              [[maybe_unused]] TailInput tail_input = nullptr) {
 #if defined(STRIX_MOE_R1_CUDA_PACKED_DOT)
     cuda_body::dot_rows<Format, Columns>(matrix, col, stride, live, input, width, lane, out);
 #else
@@ -963,7 +1006,7 @@ __device__ __forceinline__ void dot_rows_with(const packed::PackedMatrix& matrix
         stream_rows<TailAhead>(weights, row_of, rows, StagedInput<Operand::kLaneValues>{staged}, width, lane,
                                out);
     } else if (streams<Operand>(matrix, input, width)) {
-        stream_rows<TailAhead>(weights, row_of, rows, input, width, lane, out);
+        stream_rows<TailAhead>(weights, row_of, rows, input, width, lane, out, tail_input);
     } else
 #endif
     {
@@ -1205,28 +1248,76 @@ struct StableExpertRank {
     }
 };
 
-template <packed::MatrixFormat Format, unsigned TopK, unsigned DownColumns, bool TailAhead, class Rank, class... Tail>
-__device__ __forceinline__ void down_combine_ranked(Args args, Rank rank_of, Tail... tail) {
+#if defined(__HIPCC__)
+template <packed::MatrixFormat Format>
+__device__ __forceinline__ DownTailInput<staged_input_chunk(Format)> stage_down_tail(
+    const std::uint16_t* input, unsigned width, unsigned slot, unsigned group, unsigned lane, unsigned stride,
+    bool valid) {
+    extern __shared__ CodeChunk down_stage_vectors[];
+    if (stride == 0U) return {input, nullptr, 0U};
+    auto* stage = reinterpret_cast<std::uint16_t*>(down_stage_vectors) + slot * stride;
+    constexpr unsigned chunk = staged_input_chunk(Format);
+    const unsigned values = paired_down_tail_values<Format>(width);
+    const unsigned start = width - values;
+    const unsigned offset = lane * kPairedDownVectorValues;
+    if (group == 0U && offset < values && valid) {
+        const auto packed_values = *reinterpret_cast<const CodeChunk*>(input + start + offset);
+        auto* out = reinterpret_cast<Bf16Quad*>(stage + union_stage_slot(offset, chunk));
+        out[0] = {packed_values[0], packed_values[1]};
+        out[1] = {packed_values[2], packed_values[3]};
+    }
+    __syncthreads();
+    return {input, stage, start};
+}
+#endif
+
+template <packed::MatrixFormat Format, unsigned TopK, unsigned DownColumns, bool TailAhead, bool Paired,
+          class Rank, class... Tail>
+__device__ __forceinline__ void down_combine_ranked(Args args, Rank rank_of, [[maybe_unused]] unsigned stage_stride,
+                                                   Tail... tail) {
     static_assert(sizeof...(Tail) <= 1U);
+    static_assert(!Paired || TopK <= kPairedDownMaxTopK);
     constexpr bool kTail = sizeof...(Tail) == 1U;
+    constexpr unsigned kColumns = DownColumns * (Paired ? kPairedDownGroups : 1U);
     if (args.failure && args.failure[blockIdx.y] != 0U) return;
     const auto at = row_offsets<TopK>(blockIdx.y, args.hidden, args.intermediate);
     args.ids += at.route;
     args.weights += at.route;
     args.activation += at.activation;
     args.output += at.output;
-    __shared__ float terms[DownColumns][TopK];
-    const unsigned col = blockIdx.x * DownColumns;
+    __shared__ float terms[kColumns][TopK];
+    const unsigned col = blockIdx.x * kColumns;
     const unsigned live = args.hidden - col;
     const unsigned lane = threadIdx.x % kWarp;
-    for (unsigned slot = threadIdx.x / kWarp; slot < TopK; slot += kWarps) {
+    const unsigned wave = threadIdx.x / kWarp;
+    const unsigned group = Paired ? paired_down_group(wave) : 0U;
+    const unsigned offset = group * DownColumns;
+#if defined(__HIPCC__)
+    DownTailInput<staged_input_chunk(Format)> staged_input{};
+    if constexpr (Paired) {
+        const unsigned slot = paired_down_slot(wave);
+        const auto* input = args.activation + std::size_t{slot} * args.intermediate;
+        staged_input = stage_down_tail<Format>(input, args.intermediate, slot, group, lane, stage_stride,
+                                               args.ids[slot] < args.experts);
+    }
+#endif
+    for (unsigned slot = Paired ? paired_down_slot(wave) : wave; slot < TopK; slot += kWarps) {
+        if constexpr (Paired) {
+            if (offset >= live) break;
+        }
         const unsigned expert = args.ids[slot];
         if (expert >= args.experts) continue;
         const auto* input = args.activation + std::size_t{slot} * args.intermediate;
         float projected[DownColumns];
 #if defined(__HIPCC__)
-        dot_rows_with<Format, DownColumns, TailAhead>(args.matrices[expert].down, col, 0U, live,
-                                                      input, args.intermediate, lane, projected, nullptr);
+        if constexpr (Paired) {
+            dot_rows_with<Format, DownColumns, TailAhead>(args.matrices[expert].down, col + offset, 0U, live - offset,
+                                                          input, args.intermediate, lane, projected, nullptr,
+                                                          staged_input);
+        } else {
+            dot_rows_with<Format, DownColumns, TailAhead>(args.matrices[expert].down, col, 0U, live,
+                                                          input, args.intermediate, lane, projected, nullptr);
+        }
 #else
         dot_rows<Format, DownColumns>(args.matrices[expert].down, col, 0U, live,
                                       input, args.intermediate, lane, projected);
@@ -1235,15 +1326,17 @@ __device__ __forceinline__ void down_combine_ranked(Args args, Rank rank_of, Tai
             const unsigned rank = rank_of.template position<TopK>(args, slot, expert);
 #pragma unroll
             for (unsigned i = 0; i < DownColumns; ++i) {
-                terms[i][rank] = combine::weighted_bf16<false>(args.weights[slot], projected[i]);
+                terms[offset + i][rank] = combine::weighted_bf16<false>(args.weights[slot], projected[i]);
             }
         }
     }
-    if constexpr (kTail) {
+    if constexpr (kTail || Paired) {
         const unsigned i = threadIdx.x;
-        const bool owner = i < DownColumns && i < live;
+        const bool owner = i < kColumns && i < live;
         r1_tail::StagedOf<Tail...> staged{};
-        if (owner) staged = (tail.stage(blockIdx.y, col + i), ...);
+        if constexpr (kTail) {
+            if (owner) staged = (tail.stage(blockIdx.y, col + i), ...);
+        }
         __syncthreads();
         if (!owner) return;
         bool routed = true;
@@ -1255,7 +1348,7 @@ __device__ __forceinline__ void down_combine_ranked(Args args, Rank rank_of, Tai
         for (unsigned slot = 0; slot < TopK; ++slot) result = __fadd_rn(result, terms[i][slot]);
         const float combined = combine::rounded_bf16<false>(result);
         args.output[col + i] = combined;
-        (tail.finish(staged, blockIdx.y, col + i, combined), ...);
+        if constexpr (kTail) (tail.finish(staged, blockIdx.y, col + i, combined), ...);
         return;
     }
     __syncthreads();
@@ -1279,7 +1372,7 @@ __device__ __forceinline__ void down_combine_ranked(Args args, Rank rank_of, Tai
 
 template <packed::MatrixFormat Format, unsigned TopK, unsigned DownColumns, bool TailAhead = false, class... Tail>
 __device__ __forceinline__ void down_combine_row(Args args, Tail... tail) {
-    down_combine_ranked<Format, TopK, DownColumns, TailAhead>(args, StableExpertRank{}, tail...);
+    down_combine_ranked<Format, TopK, DownColumns, TailAhead, false>(args, StableExpertRank{}, 0U, tail...);
 }
 
 
@@ -1659,23 +1752,24 @@ __global__ __launch_bounds__(kThreads, kMinWavesPerEu) void down_combine_rows(Ar
     down_combine_row<Format, TopK, DownColumns, true>(args);
 }
 
-// The measured tile budget (strix/r1_rows_tiles.hpp gate_up_cache_bytes over the tables the HIP binder published for
-// the calling thread's current device from its binding's declaration) for a launch's format, bank and row count, or 0
-// (incumbent order: no declared entry, or a device nothing bound). The device key (architecture name, multiprocessor
-// count as the runtime reports it) is read once per device.
-inline std::uint64_t current_rows_cache_bytes(packed::MatrixFormat format, const Args& args, unsigned top_k,
-                                              unsigned rows) {
-    constexpr int kDevices = r1_rows_tiles::ordinals;
-    int device = 0;
-    if (hipGetDevice(&device) != hipSuccess || device < 0 || device >= kDevices) return 0U;
-    const auto tables = r1_rows_tiles::binding_tables({r1_rows_tiles::Runtime::hip, device});
-    if (tables.empty()) return 0U;
-    struct Key {
-        std::array<char, sizeof(hipDeviceProp_t::gcnArchName)> arch{};
-        unsigned multiprocessors = 0U;
-    };
-    static std::array<std::once_flag, kDevices> once;
-    static std::array<Key, kDevices> keys{};
+template <unsigned TopK>
+inline constexpr unsigned kPairedDownThreads = kPairedDownGroups * TopK * kWarp;
+
+// The larger workgroup uses the general wave bound to leave registers for staging.
+template <packed::MatrixFormat Format, unsigned TopK, class... Tail>
+__global__ __launch_bounds__(kPairedDownThreads<TopK>, kMinWavesPerEu)
+void down_combine_paired(Args args, unsigned stage_stride, Tail... tail) {
+    down_combine_ranked<Format, TopK, kDownColumns, false, true>(args, StableExpertRank{}, stage_stride, tail...);
+}
+
+struct HipRowsDeviceKey {
+    std::array<char, sizeof(hipDeviceProp_t::gcnArchName)> arch{};
+    unsigned multiprocessors = 0U;
+};
+
+inline const HipRowsDeviceKey& rows_device_key(int device) {
+    static std::array<std::once_flag, r1_rows_tiles::ordinals> once;
+    static std::array<HipRowsDeviceKey, r1_rows_tiles::ordinals> keys{};
     const auto index = static_cast<std::size_t>(device);
     std::call_once(once[index], [device, index] {
         hipDeviceProp_t properties{};
@@ -1685,9 +1779,58 @@ inline std::uint64_t current_rows_cache_bytes(packed::MatrixFormat format, const
         }
         keys[index].multiprocessors = static_cast<unsigned>(properties.multiProcessorCount);
     });
-    const Key& key = keys[index];
+    return keys[index];
+}
+
+// The measured tile budget for a launch's format, bank and row count. The device key
+// (architecture and multiprocessor count) is read once per device.
+inline std::uint64_t current_rows_cache_bytes(packed::MatrixFormat format, const Args& args, unsigned top_k,
+                                              unsigned rows) {
+    int device = 0;
+    if (hipGetDevice(&device) != hipSuccess || device < 0 || device >= r1_rows_tiles::ordinals) return 0U;
+    const auto tables = r1_rows_tiles::binding_tables({r1_rows_tiles::Runtime::hip, device});
+    if (tables.empty()) return 0U;
+    const auto& key = rows_device_key(device);
     return r1_rows_tiles::gate_up_cache_bytes(tables, std::string_view{key.arch.data()}, key.multiprocessors, format,
                                               args.experts, args.hidden, args.intermediate, top_k, rows);
+}
+
+inline bool paired_down_selected() {
+    // Default-on candidate for the integrated decode measurement.
+    static const bool on = strix::envcfg::flag("STRIX_MOE_R1_DOWN_PAIR", true, strix::EnvFlagMatch::exact);
+    if (!on) return false;
+    int device = 0;
+    if (hipGetDevice(&device) != hipSuccess || device < 0 || device >= r1_rows_tiles::ordinals) return false;
+    const std::string_view arch{rows_device_key(device).arch.data()};
+    return arch == "gfx1151" || arch.starts_with("gfx1151:");
+}
+
+// The single-row candidate keeps each expert's K order and the stable combine, while
+// doubling the weight rows in flight per expert and sharing its last activation span.
+template <packed::MatrixFormat Format, unsigned TopK, class... Tail>
+inline hipError_t enqueue_down_combine(const Args& args, hipStream_t stream, unsigned rows, Tail... tail) {
+    constexpr bool kTail = sizeof...(Tail) != 0U;
+    if constexpr (TopK <= kPairedDownMaxTopK) {
+        const unsigned blocks = down_blocks(args.hidden, kPairedDownColumns);
+        constexpr auto threads = kPairedDownThreads<TopK>;
+        if (rows == 1U && grid_launchable(blocks, 1U, threads, kHipGridLimits) && paired_down_selected()) {
+            const auto address = reinterpret_cast<std::uintptr_t>(args.activation);
+            const unsigned stride =
+                address % alignof(CodeChunk) == 0U ? paired_down_stage_stride<Format>(args.intermediate) : 0U;
+            const auto bytes = std::size_t{stride} * TopK * sizeof(std::uint16_t);
+            down_combine_paired<Format, TopK, Tail...><<<blocks, threads, bytes, stream>>>(args, stride, tail...);
+            return hipGetLastError();
+        }
+    }
+    const auto grid = dim3(down_blocks(args.hidden, kDownColumns), rows);
+    if constexpr (kTail) {
+        down_combine<Format, TopK, kDownColumns, EntryComplete, Tail...><<<grid, kThreads, 0, stream>>>(args, tail...);
+    } else if (rows == 1U) {
+        down_combine<Format, TopK><<<grid, kThreads, 0, stream>>>(args);
+    } else {
+        down_combine_rows<Format, TopK><<<grid, kThreads, 0, stream>>>(args);
+    }
+    return hipGetLastError();
 }
 
 // The HIP gate-up launch of launch() and launch_tail(): every HIP gate_up / gate_up_rows launch passes
@@ -1934,23 +2077,16 @@ inline cudaError_t launch(const Args& args, cudaStream_t stream, unsigned rows =
     (void)expert_union;
     (void)success;
 #endif
-    constexpr auto threads = detail::kThreads;
-    const auto columns = gate_blocks(args.intermediate, detail::kGateColumns);
-    const auto down_grid = down_blocks(args.hidden, detail::kDownColumns);
 #if defined(__HIPCC__)
-    // One row: the plain kernels (fewer VGPRs); several rows: the tail-ahead kernels. Same bits either way.
-    (void)columns;
     if (!union_gate) {
         if (const auto status = detail::enqueue_gate_up<Format, TopK>(args, stream, rows); status != hipSuccess)
             return status;
     }
-    if (rows == 1U) {
-        detail::down_combine<Format, TopK><<<dim3(down_grid, 1U), threads, 0, stream>>>(args);
-    } else {
-        detail::down_combine_rows<Format, TopK><<<dim3(down_grid, rows), threads, 0, stream>>>(args);
-    }
-    return hipGetLastError();
+    return detail::enqueue_down_combine<Format, TopK>(args, stream, rows);
 #else
+    constexpr auto threads = detail::kThreads;
+    const auto columns = gate_blocks(args.intermediate, detail::kGateColumns);
+    const auto down_grid = down_blocks(args.hidden, detail::kDownColumns);
     if (!union_gate) {
         detail::gate_up<Format, TopK><<<dim3(columns, rows * TopK), threads, 0, stream>>>(args);
         if (const auto status = cudaGetLastError(); status != cudaSuccess) return status;
@@ -1971,20 +2107,16 @@ inline cudaError_t launch_tail(const Args& args, const Tail& tail, cudaStream_t 
     if (!fits_rows<Format, TopK>(args, rows, kBackendGridLimits) || !admits_tail(args, tail, rows, TopK))
         return cudaErrorInvalidValue;
 #endif
+#if defined(__HIPCC__)
+    if (const auto status = detail::enqueue_gate_up<Format, TopK>(args, stream, rows); status != hipSuccess) return status;
+    return detail::enqueue_down_combine<Format, TopK>(args, stream, rows, tail);
+#else
     constexpr auto threads = detail::kThreads;
     const auto columns = gate_blocks(args.intermediate, detail::kGateColumns);
     const auto down_grid = down_blocks(args.hidden, detail::kDownColumns);
-#if defined(__HIPCC__)
-    (void)columns;
-    if (const auto status = detail::enqueue_gate_up<Format, TopK>(args, stream, rows); status != hipSuccess) return status;
-#else
     detail::gate_up<Format, TopK><<<dim3(columns, rows * TopK), threads, 0, stream>>>(args);
     if (const auto status = cudaGetLastError(); status != cudaSuccess) return status;
-#endif
     detail::down_combine<Format, TopK, detail::kDownColumns, EntryComplete, Tail><<<dim3(down_grid, rows), threads, 0, stream>>>(args, tail);
-#if defined(__HIPCC__)
-    return hipGetLastError();
-#else
     return cudaGetLastError();
 #endif
 }

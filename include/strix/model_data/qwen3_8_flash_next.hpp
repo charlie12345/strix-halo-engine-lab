@@ -129,6 +129,8 @@ inline constexpr std::string_view hip[] = {"implicit", "exact"};
 namespace turbo {
 namespace hip {
 inline constexpr std::string_view levers = "turbo";
+inline constexpr std::string_view weights_groups = "gdn_in";
+inline constexpr std::string_view weights_keep_layers = "0-15,32-39";
 inline constexpr std::string_view weights_pack = "Qwen3.8-Flash-Next-UD-Q4_K_XL-merged.turbo-q4g64-v1.lowbit-pack";
 } // namespace hip
 inline constexpr std::string_view levers = "fast";

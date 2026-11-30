@@ -3,7 +3,9 @@
 // in-memory transport. Invariants: rank 1 makes exactly rank 0's backend calls (same arguments, same order) and ends
 // with the same per-lane state; every request's ids equal its solo run; one control message per forward when commit
 // and release are rank-local; a dropped / altered control message stops rank 1 before its backend sees it.
+#include "strix/pair/cohort_layers.hpp"
 #include "strix/pair/lockstep.hpp"
+#include "strix/serve/packed_slot_cohort.hpp"
 #include "strix/dist/exchange_transport.hpp"
 #include "strix/serve/replicated_cohort.hpp"
 #ifdef STRIX_TEST_LANE_HOME
@@ -392,7 +394,7 @@ struct Follower {
     std::uint64_t rounds = 0;
     std::string error;
     bool protocol_error = false;
-    void start(FakeBackend& be, strix::dist::Transport& link, ReplicaOptions options) {
+    void start(CohortBackend& be, strix::dist::Transport& link, ReplicaOptions options) {
         thread = std::thread([this, &be, &link, options] {
             try {
                 rounds = follow_cohort(be, link, options);
@@ -405,6 +407,132 @@ struct Follower {
         });
     }
 };
+
+// The first stage owns the token recurrence, the final stage owns a
+// different recurrence and its score row. Neither stage can run a request
+// alone. A solo reference below evaluates those recurrences independently.
+class LayerSlots {
+public:
+    LayerSlots(strix::dist::Transport& transport, bool head) : seam_(transport), head_(head) {}
+    std::uint32_t vocab() const { return 17; }
+    void configure_slots(std::uint32_t count) { state_.resize(count); }
+    void reset_slot(std::uint32_t lane) { state_.at(lane) = 0; }
+    void release_slot(std::uint32_t lane) { reset_slot(lane); }
+
+    void forward_slots(std::span<const strix::session::SlotRows> groups, std::span<const std::uint32_t> ids,
+                       std::uint32_t eager, std::span<std::uint32_t> picks) {
+        hidden_.resize(ids.size());
+        scores_.resize(ids.size() * vocab());
+        pending_.clear();
+        const auto pass = [&] {
+            std::size_t row = 0;
+            for (std::size_t g = 0; g < groups.size(); ++g) {
+                const auto [lane, rows] = groups[g];
+                std::vector<std::uint32_t> frontiers;
+                auto value = state_.at(lane);
+                for (std::uint32_t i = 0; i < rows; ++i, ++row) {
+                    if (head_) {
+                        value = (value * 3U + static_cast<std::uint32_t>(hidden_[row])) % vocab();
+                        picks[row] = value;
+                        for (std::uint32_t token = 0; token < vocab(); ++token)
+                            scores_[row * vocab() + token] = token == value ? 4.0F : -1.0F;
+                    } else {
+                        value = (value + ids[row] + 1U) % vocab();
+                        hidden_[row] = static_cast<float>(value);
+                    }
+                    frontiers.push_back(value);
+                }
+                if (g < eager) state_[lane] = value;
+                else pending_.emplace_back(lane, std::move(frontiers));
+            }
+        };
+        seam_.forward(head_, hidden_, picks, pass, [](float*) {}, [](const float*) {});
+        if (eager > 1U) ++prompt_groups;
+        if (groups.size() - eager > 1U) ++decode_rounds;
+    }
+    void read_slot_logits(std::uint32_t row, std::span<float> output) {
+        seam_.read_scores(head_, output, [&] {
+            std::ranges::copy(std::span(scores_).subspan(std::size_t(row) * vocab(), vocab()), output.begin());
+        });
+    }
+    void commit_slots(std::span<const std::uint32_t> keep) {
+        if (keep.size() != pending_.size()) throw std::logic_error("wrong number of commits");
+        for (std::size_t g = 0; g < keep.size(); ++g)
+            if (keep[g] != 0U) state_[pending_[g].first] = pending_[g].second.at(keep[g] - 1U);
+        if (std::ranges::all_of(keep, [](auto n) { return n == 0U; })) ++discards;
+        pending_.clear();
+    }
+
+    unsigned prompt_groups = 0, decode_rounds = 0, discards = 0;
+
+private:
+    strix::pair::layers::CohortLayers seam_;
+    bool head_;
+    std::vector<std::uint32_t> state_;
+    std::vector<float> hidden_, scores_;
+    std::vector<std::pair<std::uint32_t, std::vector<std::uint32_t>>> pending_;
+};
+
+void run_layer_slots() {
+    Pair link;
+    LayerSlots stage0(link.t0, false), stage1(link.t1, true);
+    PackedSlotCohort backend0(stage0, 16U, 32U, 64U), backend1(stage1, 16U, 32U, 64U);
+    ReplicaOptions options;
+    options.collective_reads = true;
+    Follower follower;
+    follower.start(backend1, link.t1, options);
+    try {
+        ReplicatedCohort pair(backend0, link.t0, options);
+        for (const auto width : {1U, 2U, 4U, 8U, 16U}) {
+            std::vector<std::array<std::uint32_t, 2>> tokens(width);
+            std::vector<CohortPrompt> prompts;
+            std::vector<CohortGroup> groups;
+            std::vector<std::uint32_t> next(width), picks(width);
+            std::vector<std::uint32_t> stage_a(width), stage_b(width);
+            for (std::uint32_t lane = 0; lane < width; ++lane) {
+                tokens[lane] = {lane, (lane * 2U) % stage0.vocab()};
+                prompts.push_back({lane, tokens[lane], true});
+                groups.push_back({lane, 1U, true});
+            }
+            const auto solo_step = [&](std::uint32_t lane, std::uint32_t token) {
+                stage_a[lane] = (stage_a[lane] + token + 1U) % stage0.vocab();
+                stage_b[lane] = (stage_b[lane] * 3U + stage_a[lane]) % stage0.vocab();
+            };
+            pair.prefill_group(prompts);
+            for (std::uint32_t lane = 0; lane < width; ++lane) {
+                for (const auto token : tokens[lane]) solo_step(lane, token);
+                next[lane] = stage_b[lane];
+                check(pair.prefill_top(lane) == next[lane], "split layer prefill pick equals solo");
+            }
+            pair.verify(groups, next, picks);
+            pair.discard_verify();
+            for (unsigned step = 0; step < 5U; ++step) {
+                pair.verify(groups, next, picks);
+                for (std::uint32_t lane = 0; lane < width; ++lane) {
+                    solo_step(lane, next[lane]);
+                    check(picks[lane] == stage_b[lane], "split layer decode pick equals solo");
+                    const auto scores = pair.read_final_logits(lane);
+                    for (std::uint32_t token = 0; token < stage0.vocab(); ++token)
+                        check(std::bit_cast<std::uint32_t>(scores[token]) ==
+                                  std::bit_cast<std::uint32_t>(token == stage_b[lane] ? 4.0F : -1.0F),
+                              "split layer logits are bit-exact");
+                }
+                pair.commit(std::vector<std::uint32_t>(width, 1U));
+                next = picks;
+            }
+            for (std::uint32_t lane = 0; lane < width; ++lane) pair.release(lane);
+        }
+        pair.close();
+    } catch (...) {
+        follower.thread.join();
+        throw;
+    }
+    follower.thread.join();
+    check(follower.error.empty(), "split layer follower closed normally");
+    check(stage0.prompt_groups == 4U && stage0.prompt_groups == stage1.prompt_groups, "split layer grouped admission");
+    check(stage0.decode_rounds == 24U && stage0.decode_rounds == stage1.decode_rounds, "split layer batched decode");
+    check(stage0.discards == 5U && stage0.discards == stage1.discards, "failed window rolled back on both stages");
+}
 
 void run_identity(bool local_ops, const char* name) {
     const std::uint32_t vocab = 23, lanes = 4, rows = 8;
@@ -1384,6 +1512,7 @@ void run_tamper() {
 }  // namespace
 
 int main() {
+    run_layer_slots();
     run_identity(true, "local ops");
     run_identity(false, "collective ops");
     run_frames();

@@ -1284,10 +1284,11 @@ static int run_decode_entry(
                                  bound ? std::string_view(bound->visible.arch) : std::string_view{},
                                  bound ? std::string_view(device_product) : std::string_view{});
     QwenDeployment deployment;
-    if (options.deployment_spec && options.deployment_spec->topology == "pipeline") {
+    if (options.deployment_spec && strix::deploy::staged_topology(options.deployment_spec->topology)) {
         const char* r = std::getenv("STRIX_QWEN_PF_PIPE_RANK");
-        if (!r || (std::string_view(r) != "0" && std::string_view(r) != "1"))
-            throw std::invalid_argument("deployment pipeline requires --rank 0|1");
+        if ((r && std::string_view(r) != "0" && std::string_view(r) != "1") ||
+            (!r && !options.print_effective_config))
+            throw std::invalid_argument("deployment pair requires --rank 0|1");
         (void)::setenv("STRIX_QWEN_PF_PIPE", "1", 1);
         (void)::setenv("STRIX_QWEN_PF_PIPE_DECODE", "1", 1);
     }
@@ -1785,8 +1786,11 @@ static int run_decode_entry(
 
     model.attention_kv_storage = options.attention_kv_storage;
     std::cerr << effective.serve_prefill_notice << strix::decode_cli::effective_config_notice(effective);
+    const auto deployment_owners = [&](const auto& candidate) {
+        return strix::decode_cli::compile_prompt_requirements(candidate, model, manifest, mapped.bytes(), nullptr, true);
+    };
     if (options.print_effective_config && options.deployment_spec) {
-        deployment.resolve(effective, model, manifest, mapped.bytes(), prompt_memory);
+        deployment.resolve(effective, model, manifest, prompt_memory, deployment_owners);
         const auto config = deployment.json();
         std::cout << (pair_policy ? strix::qwen_pp::inspect_pair_policy(config, *pair_policy) : config) << '\n';
         return deployment.plan->refused ? 2 : 0;
@@ -1800,7 +1804,7 @@ static int run_decode_entry(
         return 0;
     }
     if (options.deployment_spec) {
-        deployment.resolve(effective, model, manifest, mapped.bytes(), prompt_memory);
+        deployment.resolve(effective, model, manifest, prompt_memory, deployment_owners);
         strix::deploy::require_plan(*deployment.plan);
         // Apply only what the plan admitted (session RAM, HTTP slot count). Copying the whole
         // effective options replaced the deferred serve-prefill/UMA settings that the plain launch
@@ -4218,7 +4222,7 @@ static int run_decode_entry(
             tiled.ladder_tail_rows = options.known_prefix_ladder_tail_rows;
             if (options.rtx_state_import)
                 tiled.rtx_import = std::make_shared<strix::RtxStateImportRegistry>(strix::decode_cli::hip_pinned_prefix_buffer, 2,
-                    options.rtx_state_import_decode_threads);
+                    options.rtx_state_import_decode_threads, strix::env_number<unsigned>("STRIX_RTX_IMPORT_PARKED", 1U, 1U, 8U));
             tiled.reset_state = [&] {
                 check_hip(hipDeviceSynchronize(), "tiled MTP prompt reset fence");
                 if(prefix_state) prefix_state->before_target_reset();

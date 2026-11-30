@@ -681,6 +681,22 @@ inline bool plain_mtp_command(const Options& o) noexcept {
         !o.session_live_control && !o.session_mtp_fixed &&
         !o.prefix_cache_host_bytes && o.prefix_cache_dir.empty() && o.prefix_cache_then_prompts.empty();
 }
+// The automatic route needs the same features in both entry points. An explicit tiled
+// plan is handled before automatic admission and remains available with its own controls.
+inline std::string_view automatic_prompt_route_disabled(const Options& options, const Environment& requested) {
+    if (!options.disabled_prefill_features.empty()) return "disabled-prefill-features";
+    for (const auto& entry : qpf2k::defaults)
+        if (!(qpf2k::exact_prefill_items & qpf2k::bit(entry.item)) && env_is(requested, entry.name, "0"))
+            return entry.name;
+    if (const auto defaults = requested.find("STRIX_QPF2K_DEFAULTS"); defaults != requested.end() &&
+        defaults->second.starts_with('0'))
+        return "STRIX_QPF2K_DEFAULTS";
+    for (const char* name : {"STRIX_PREFILL_F16", "STRIX_KNOWN_PREFIX_WINDOW", "STRIX_KNOWN_PREFIX_FULL_ROWS",
+             "STRIX_KNOWN_PREFIX_EXPERT_UNION", "STRIX_KNOWN_WINDOW_ROUTER_ROWS", "STRIX_KNOWN_PREFIX_PREFILL_ROWS"})
+        if (env_is(requested, name, "0")) return name;
+    return {};
+}
+
 // The one prompt-prefill route rule. The single-request CLI and HTTP serving both take the tiled known-prefix
 // organization, the primary tile and the prefill arithmetic from here, so the two cannot drift. The CLI passes its
 // prompt. A server creates its owners before prompts arrive: it passes the largest request its context admits and
@@ -880,17 +896,7 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
         !o.mtp.cohort.empty() || o.teacher_forced_score ||
         !o.raw_recording_path.empty() || !o.validation_final_state_path.empty()) return decline("explicit-route");
     if (explicit_execution_control(request.environment)) return decline("explicit-diagnostic-or-execution-control");
-    for (const auto& entry : qpf2k::defaults)
-        if (!(qpf2k::exact_prefill_items & qpf2k::bit(entry.item)) &&
-            env_is(request.environment, entry.name, "0")) return decline("feature-disabled");
-    const auto defaults = request.environment.find("STRIX_QPF2K_DEFAULTS");
-    if (defaults != request.environment.end() && !defaults->second.empty() && defaults->second[0] == '0')
-        return decline("feature-disabled");
-    if (env_is(request.environment, "STRIX_PREFILL_F16", "0")) return decline("feature-disabled");
-    if (!o.disabled_prefill_features.empty()) return decline("feature-disabled");
-    for (const char* name : {"STRIX_KNOWN_PREFIX_WINDOW", "STRIX_KNOWN_PREFIX_FULL_ROWS",
-            "STRIX_KNOWN_PREFIX_EXPERT_UNION", "STRIX_KNOWN_WINDOW_ROUTER_ROWS", "STRIX_KNOWN_PREFIX_PREFILL_ROWS"})
-        if (env_is(request.environment, name, "0")) return decline("feature-disabled");
+    if (!automatic_prompt_route_disabled(o, request.environment).empty()) return decline("feature-disabled");
     if (o.tokens.size() < 16U || !o.generate_tokens) return decline("prompt-not-eligible");
     if (!qualified_checkpoint_content(manifest, verified_content)) return decline("checkpoint-content-not-qualified");
     if (!capabilities.target_qualified) return decline("target-not-qualified");
@@ -1272,11 +1278,10 @@ inline void resolve_serve_prefill(EffectiveConfig& result, const ModelContract& 
         result.serve_prefill_notice = "Qwen serve-prefill: " + std::move(reason) + "\n";
     };
     if (o.known_prefix_prefill_explicit || o.known_prefix_prefill_rows) return notice("explicit T" + std::to_string(o.known_prefix_prefill_rows));
-    if (o.baseline || env_is(result.environment,"STRIX_SERVE_PREFILL","0") ||
-        !o.disabled_prefill_features.empty()) return notice("off; explicit tiled configuration required");
-    for (const char* name : {"STRIX_KNOWN_PREFIX_WINDOW", "STRIX_KNOWN_PREFIX_FULL_ROWS",
-            "STRIX_KNOWN_PREFIX_EXPERT_UNION", "STRIX_KNOWN_WINDOW_ROUTER_ROWS", "STRIX_KNOWN_PREFIX_PREFILL_ROWS"})
-        if (env_is(result.environment,name,"0")) return notice("off; explicit tiled configuration required");
+    if (o.baseline || env_is(result.environment,"STRIX_SERVE_PREFILL","0"))
+        return notice("off; explicit tiled configuration required");
+    if (const auto disabled = automatic_prompt_route_disabled(o, requested); !disabled.empty())
+        return notice("off (" + std::string(disabled) + "); explicit tiled configuration required");
     if (!capabilities.a8_runtime)
         return notice("route not admitted: this build lacks the Q4K A8 runtime: configure with "
             "-DSTRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME=ON");

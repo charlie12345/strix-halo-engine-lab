@@ -186,6 +186,12 @@ if(MSVC)
 endif()
 
 # Long-context prefill attention bench + pipe identity check (scripts: --check-only is the ctest form).
+add_executable(strix-cuda-f16-residual-decode-tests ${_cc_root}/tests/cuda_core/f16_residual_decode_tests.cu)
+target_link_libraries(strix-cuda-f16-residual-decode-tests PRIVATE strix_cuda_core_kernels)
+if(MSVC)
+    target_compile_options(strix-cuda-f16-residual-decode-tests PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/EHsc,/Zc:preprocessor,/utf-8>)
+endif()
+
 add_executable(cuda_core_flash_bench ${_cc_root}/tests/cuda_core/flash_bench.cu)
 target_link_libraries(cuda_core_flash_bench PRIVATE strix_cuda_core_kernels)
 if(MSVC)
@@ -295,6 +301,10 @@ if(BUILD_TESTING)
             target_compile_options(strix_lowprec_ref PRIVATE -fno-fast-math -ffp-contract=off)
         endif()
     endif()
+    add_executable(strix-cuda-q4-kv-prelude-test ${_cc_root}/tests/attn_core/q4_kv_prelude_cuda.cu)
+    target_include_directories(strix-cuda-q4-kv-prelude-test PRIVATE ${_cc_root}/include ${_cc_root}/src)
+    target_compile_options(strix-cuda-q4-kv-prelude-test PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;--prec-div=true;--prec-sqrt=true;--ftz=false>)
     foreach(_lp_case lowprec-gemm kv-q-read kv-q-resident row-weight kv-nvfp4-decode)
         if(_lp_case STREQUAL "lowprec-gemm")
             set(_lp_src ${_cc_root}/tests/cuda_lowprec_tests.cu)

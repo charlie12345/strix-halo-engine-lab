@@ -51,6 +51,9 @@ public:
         return backend_->prefill_rows(transaction,tokens,hidden,taps);
     }
     bool prefill_batch_supported() const override { return backend_->prefill_batch_supported(); }
+    std::uint32_t prefill_batch_class(std::size_t rows, HiddenDemand hidden) const override {
+        return backend_->prefill_batch_class(rows, hidden);
+    }
     std::vector<PrefillRows> prefill_rows_batch(std::span<const PrefillItem> items, HiddenDemand hidden, bool taps) override {
         return backend_->prefill_rows_batch(items,hidden,taps);
     }
@@ -483,8 +486,8 @@ ServePreparation prepare_serve(int argc,char** argv) {
             prepared.notices.push_back(std::move(line));
         }
         std::ostringstream report;
-        // Up to serve_slots() requests decode together: session-fixed choices (the EXL3 core identity) see that
-        // stream count unless --streams sets it.
+        // Automatic HTTP capacity belongs to the scheduler. The shared runtime keeps the CLI stream
+        // setting for arithmetic selection (EXL3), including its default of one stream.
         bool streams_given = false;
         for (int i = 1; i < argc; ++i) streams_given |= std::string_view(argv[i]) == "--streams" || std::string_view(argv[i]) == "--slots";
         for (int i = 1; i < argc; ++i) {
@@ -492,7 +495,6 @@ ServePreparation prepare_serve(int argc,char** argv) {
             prepared.port_given |= std::string_view(argv[i]) == "--port";
         }
         if (streams_given) prepared.deployment_slots = options.streams;
-        else options.streams = std::uint32_t(serve_slots());
         if (options.help) {
             report << "strix-gemma4-serve MODEL --rope-tables TABLE_DIR --tokenizer tokenizer.json [--backend host|device|intel] [--bind 127.0.0.1 --port 8080] [--dflash on|off|auto] [--draft-mtp DIR | --draft DRAFT.gguf --draft-rope TABLE.g4dr | --draft-eagle FILE] [--threads 1..16]\n"
                 "drafters: --draft-mtp DIR (Gemma-4-E4B-it MTP assistant: a drafter-mtp/ package or a model dir containing one; recommended),\n"
@@ -545,8 +547,8 @@ ServePreparation prepare_serve(int argc,char** argv) {
             auto plan = strix::deploy::resolve(spec,facts,FootprintProvider(model,facts.size()>1,prefix_bytes,prepared_prefill));
             if (options.deploy_check) { report << plan.to_json() << '\n'; prepared.exit_code=plan.refused?2:0;prepared.output=report.str();return prepared; }
             strix::deploy::require_plan(plan);
-            options.deployment_context = plan.chosen.context; options.streams = plan.chosen.slots;
-            prepared.deployment_slots = options.streams;
+            options.deployment_context = plan.chosen.context;
+            prepared.deployment_slots = plan.chosen.slots;
             deployment_plan = std::make_shared<const strix::deploy::Plan>(std::move(plan));
             deployment.deployment_json = [deployment_plan] { return deployment_plan->to_json(); };
             deployment.deployment_id = [deployment_plan] { return deployment_plan->hash(); };

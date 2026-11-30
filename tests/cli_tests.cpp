@@ -241,8 +241,10 @@ void model_presets(const fs::path& data, const ExecutableExists& exists) {
             if (entry.family == "ernie") {
                 require(exact.levers == Name::standard && implicit.levers == Name::standard,
                         "ERNIE inventory resolves EXACT");
-                refuses([&] { (void)profile::resolve_model_preset(description, Name::fast, backend); }, "missing presets.fast");
-                refuses([&] { (void)profile::resolve_model_preset(description, Name::turbo, backend); }, "missing presets.turbo");
+                // 3c0eef1101 binds ERNIE to the shared resolver: FAST and TURBO are declared presets, EXACT stays the default.
+                require(profile::resolve_model_preset(description, Name::fast, backend).levers == Name::fast &&
+                            profile::resolve_model_preset(description, Name::turbo, backend).levers == Name::turbo,
+                        "ERNIE declares FAST and TURBO presets");
                 continue;
             }
             const auto fast = profile::resolve_model_preset(description, Name::fast, backend);
@@ -296,13 +298,23 @@ void model_presets(const fs::path& data, const ExecutableExists& exists) {
     const auto qwen_turbo = profile::resolve_model_preset(qwen, Name::turbo, "hip");
     std::vector<std::string> qwen_args;
     qwen_turbo.append_options(qwen_args);
-    require(!qwen_turbo.weights_pack.empty() &&
-                qwen_args == std::vector<std::string>{"--profile", "turbo", "--turbo-weights-profile-pack", qwen_turbo.weights_pack},
-            "Qwen HIP TURBO projects its resident calibrated pack as a default");
+    require(!qwen_turbo.weights_pack.empty() && qwen_turbo.weights_groups == "gdn_in" &&
+                qwen_turbo.weights_keep_layers == "0-15,32-39" &&
+                qwen_args == std::vector<std::string>{"--profile", "turbo", "--turbo-weights-profile-pack", qwen_turbo.weights_pack,
+                                                      "--turbo-onfly-groups", "gdn_in", "--turbo-onfly-keep-layers", "0-15,32-39"},
+            "Qwen HIP TURBO projects its resident calibrated pack and the pack's qualified selection as a default");
+    require(qwen_turbo.config.find("weights_keep_layers") && qwen_turbo.config.find("weights_groups"),
+            "the receipt configuration states the pack selection");
+    std::vector<std::string> qwen_own_groups{"--turbo-onfly-groups=all"};
+    qwen_turbo.append_options(qwen_own_groups);
+    require(std::ranges::count(qwen_own_groups, std::string("--turbo-onfly-groups")) == 0 &&
+                std::ranges::count(qwen_own_groups, std::string("--turbo-onfly-keep-layers")) == 1,
+            "a selection switch the request sets wins over the preset's");
     std::vector<std::string> qwen_explicit{"--turbo-weights", "native"};
     qwen_turbo.append_options(qwen_explicit);
-    require(std::ranges::count(qwen_explicit, std::string("--turbo-weights-profile-pack")) == 0,
-            "an explicit weight source keeps the preset pack out");
+    require(std::ranges::count(qwen_explicit, std::string("--turbo-weights-profile-pack")) == 0 &&
+                std::ranges::count(qwen_explicit, std::string("--turbo-onfly-keep-layers")) == 0,
+            "an explicit weight source keeps the preset pack and its selection out");
     for (const auto& [tier, backend] : {std::pair{Name::fast, "hip"}, std::pair{Name::turbo, "cuda"}}) {
         std::vector<std::string> args;
         profile::resolve_model_preset(qwen, tier, backend).append_options(args);

@@ -11,7 +11,7 @@ namespace strix::minimax::serve {
 
 inline std::array<std::uint32_t, dspark::block> draft_block(
     engine::Engine& eng, dspark::DeviceDrafter& drafter, std::uint32_t slot,
-    std::uint32_t anchor, std::uint64_t pos, std::uint32_t count) {
+    std::uint32_t anchor, std::uint64_t pos, std::uint32_t count, bool merge_peer = true) {
     drafter.forward_block(slot, eng.embed_row(anchor), eng.embed_row(dspark::noise_token), pos, nullptr);
     const auto [base, width] = eng.vocab_range();
     const float* logits = eng.head_logits(drafter.y(), dspark::block);
@@ -19,8 +19,11 @@ inline std::array<std::uint32_t, dspark::block> draft_block(
     for (std::uint32_t i = 0; i < count; ++i) {
         const auto mine = drafter.markov_step_host(anchor, logits + static_cast<std::size_t>(i) * width,
                                                    base, base + width, nullptr);
-        const auto peer = eng.peer2(std::bit_cast<std::uint32_t>(mine.value), mine.id);
-        anchor = dspark::combine(mine, {std::bit_cast<float>(peer[0]), peer[1]}).id;
+        anchor = mine.id;
+        if (merge_peer) {
+            const auto peer = eng.peer2(std::bit_cast<std::uint32_t>(mine.value), mine.id);
+            anchor = dspark::combine(mine, {std::bit_cast<float>(peer[0]), peer[1]}).id;
+        }
         tokens[i] = anchor;
     }
     return tokens;

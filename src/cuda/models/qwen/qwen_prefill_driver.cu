@@ -585,6 +585,8 @@ struct Prefill::Impl : BlockFields {
     cudaEvent_t pre_start = nullptr, pre_end = nullptr;
     SessionState* pre_session = nullptr;       // the session whose chunk is in flight (prefill_wait)
     std::uint64_t pre_length = 0;
+    void prefill_reset(SessionState& S, std::uint64_t position);
+    void prefill_draft(const Segment& seg, std::span<const std::uint32_t> tokens, std::uint64_t position, bool defer_mtp);
     std::uint32_t prefill_enqueue(SessionState& S, const std::vector<std::uint32_t>& tokens, std::uint64_t position,
                                   std::uint64_t from, std::uint32_t max_rows, bool defer_mtp = false);
     // Config::defer_prompt_mtp: the MTP rows of the engine set's last prompt block, not yet launched. The call reads the
@@ -1384,6 +1386,8 @@ ResidencyPlan plan_residency(const Config& config) {
 Prefill::Prefill(const Config& config) : impl_(std::make_unique<Impl>()) {
     auto& m = *impl_;
     m.cfg = qwen_options::resolve_route(config);
+    if (m.cfg.qsa_kv_fp16 && (!m.cfg.decode || m.cfg.export_state || m.cfg.forms.qsa_mma))
+        throw std::invalid_argument("FP16 QSA K/V requires resident decode and FP32 attention");
     m.route_policy = *m.cfg.route_policy; // frozen before device work; no second environment lookup
     m.state_type = recurrent_state_policy().type;
     // Typed prefill currently rounds at call boundaries. Reject before device or
@@ -1947,7 +1951,7 @@ void Prefill::Impl::qsa_core(std::uint32_t l, const Segment& seg) {
     const auto qw = qsa_weights(l);
     const auto o = qsa_ordinal(l);
     SessionState& ss = *seg.s;
-    const qsa::LayerState st{ss.kv[o], ss.raw_index[o], ss.pooled[o], &ss.pooled_valid[o]};
+    const qsa::LayerState st{ss.kv[o], ss.raw_index[o], ss.pooled[o], &ss.pooled_valid[o], cfg.qsa_kv_fp16};
     qsa::layer_core_prepared(rb, seg.rows, seg.p0, qw, st, rope, tables, qws, stream, cfg.forms.qsa_mma && !window);
     executed_forms.qsa_mma |= cfg.forms.qsa_mma && !window && seg.rows != 0;
 }
@@ -1964,7 +1968,7 @@ void Prefill::Impl::qsa_layer(std::uint32_t l, const Segment* seg, std::uint32_t
     for (std::uint32_t i = 0; i < count; ++i) {
         if (i > 0 && seg[i].offset != seg[i - 1].offset + seg[i - 1].rows) throw std::logic_error("qsa_layer: segments not contiguous");
         SessionState& ss = *seg[i].s;
-        st[i] = qsa::SegmentState{seg[i].rows, seg[i].p0, qsa::LayerState{ss.kv[o], ss.raw_index[o], ss.pooled[o], &ss.pooled_valid[o]}};
+        st[i] = qsa::SegmentState{seg[i].rows, seg[i].p0, qsa::LayerState{ss.kv[o], ss.raw_index[o], ss.pooled[o], &ss.pooled_valid[o], cfg.qsa_kv_fp16}};
     }
     if (seg[0].offset != 0) throw std::logic_error("qsa_layer: segments must start at row 0");
     qsa::layer_core_multi(rb, st, count, qw, rope, tables, qws, stream);
@@ -1991,7 +1995,7 @@ void Prefill::Impl::qsa_replay_maps(const Segment* seg, std::uint32_t count) {
         qsa::SegmentState st[kMaxStepRows];
         for (std::uint32_t i = 0; i < count; ++i) {
             SessionState& ss = *seg[i].s;
-            st[i] = qsa::SegmentState{seg[i].rows, seg[i].p0, qsa::LayerState{ss.kv[o], ss.raw_index[o], ss.pooled[o], &ss.pooled_valid[o]}};
+            st[i] = qsa::SegmentState{seg[i].rows, seg[i].p0, qsa::LayerState{ss.kv[o], ss.raw_index[o], ss.pooled[o], &ss.pooled_valid[o], cfg.qsa_kv_fp16}};
         }
         qsa::prepare_replay(st, count, qws, qsa_maps_pinned[o]);
     }
@@ -2576,7 +2580,7 @@ std::vector<StepResult> Prefill::verify_cohort(const std::vector<CohortRows>& co
                 std::uint32_t seg_rows[kMaxStepRows] = {};
                 bool own_pools = true;  // every session keeps its pooled keys (else each window re-pools from block 0)
                 for (std::uint32_t i = 0; i < n; ++i) { seg_rows[i] = segs[i].rows; own_pools = own_pools && segs[i].s->pooled[0]; }
-                const bool dev_qsa = m.qsa_graph && own_pools && (m.multiseg || n == 1) && qsa::graph_shape(seg_rows, n, m.qws, dev_shape);
+                const bool dev_qsa = m.qsa_graph && own_pools && (m.multiseg || n == 1) && qsa::graph_shape(seg_rows, n, m.qws, dev_shape, m.cfg.qsa_kv_fp16);
                 const auto close = [&] {
                     cudaGraph_t graph = nullptr;
                     ck(cudaStreamEndCapture(m.stream, &graph), "end capture");
@@ -2816,10 +2820,13 @@ void Prefill::export_segments(SessionId session, const std::vector<RowSegment>& 
     catch (...) { cudaStreamSynchronize(stream); throw; }
 }
 
-void Prefill::import_state(SessionId session, std::uint64_t length, const std::vector<RowSegment>& segments, const void* fixed) {
+void Prefill::import_state(SessionId session, std::uint64_t length, const std::vector<RowSegment>& segments, const void* fixed,
+                           std::uint64_t source_target) {
     auto& m = *impl_;
     auto& s = m.session(session);
     qwen_route::require_composition(m.route_policy.enabled, qwen_route::Composition::untagged_state_import);
+    if ((source_target != 0 || m.cfg.qsa_kv_fp16) && source_target != s.target_identity)
+        throw std::invalid_argument("prefix import target identity mismatch");
     if (!fixed || length == 0 || length >= s.capacity) throw std::invalid_argument("prefix import length/fixed");
     m.mtp_on(qmd::Use::replace_rows, s);  // the import replaces the rows
     std::uint64_t end = 0;
@@ -3001,33 +3008,44 @@ std::string Prefill::graph_stats() const {
 // Returns the rows of the block.
 std::uint32_t Prefill::Impl::prefill_enqueue(SessionState& S, const std::vector<std::uint32_t>& tokens, std::uint64_t position,
                                              std::uint64_t from, std::uint32_t max_rows, bool defer_mtp) {
-    if (from == 0) {  // fresh state, as run()
-        for (std::uint32_t o = 0; o < 12; ++o) {
-            ck(cudaMemsetAsync(S.kv[o], 0, position * 2048, stream), "kv clear");
-            ck(cudaMemsetAsync(S.raw_index[o], 0, position * 256, stream), "index clear");
-        }
-        ck(cudaMemsetAsync(S.gdn_state, 0, state_bytes(36), stream), "gdn clear");
-        for (auto& v : S.pooled_valid) v = 0;
-        S.mtp_pooled_valid = 0;
-        ck(cudaMemsetAsync(S.gdn_conv, 0, 36 * gdn::kConvStateHalfs * 2, stream), "conv clear");
-        ck(cudaMemsetAsync(S.ple_conv, 0, 10240 * 9 * 2, stream), "ple conv clear");
-        S.ngram[0] = S.ngram[1] = 0;
-        S.length = 0;
-    }
+    if (from == 0) prefill_reset(S, position);
     const auto rows = static_cast<std::uint32_t>(
         std::min<std::uint64_t>({std::uint64_t{std::max<std::uint32_t>(max_rows, 1U)}, position - from, std::uint64_t{cap}}));
     const std::uint64_t p0 = from;
     std::memcpy(tok_pinned, tokens.data() + p0, std::uint64_t{rows} * 4);
     const Segment seg{&S, tok_pinned, p0, rows, 0};
     run_block(&seg, 1, std::max<std::uint32_t>(16U, round_up(rows, 8U)));
+    prefill_draft(seg, tokens, position, defer_mtp);
+    return rows;
+}
+
+void Prefill::Impl::prefill_reset(SessionState& S, std::uint64_t position) {
+    for (std::uint32_t o = 0; o < 12; ++o) {
+        ck(cudaMemsetAsync(S.kv[o], 0, position * 2048, stream), "kv clear");
+        ck(cudaMemsetAsync(S.raw_index[o], 0, position * 256, stream), "index clear");
+    }
+    ck(cudaMemsetAsync(S.gdn_state, 0, state_bytes(36), stream), "gdn clear");
+    for (auto& v : S.pooled_valid) v = 0;
+    S.mtp_pooled_valid = 0;
+    ck(cudaMemsetAsync(S.gdn_conv, 0, 36 * gdn::kConvStateHalfs * 2, stream), "conv clear");
+    ck(cudaMemsetAsync(S.ple_conv, 0, 10240 * 9 * 2, stream), "ple conv clear");
+    S.ngram[0] = S.ngram[1] = 0;
+    S.length = 0;
+}
+
+void Prefill::Impl::prefill_draft(const Segment& seg, std::span<const std::uint32_t> tokens, std::uint64_t position,
+                                  bool defer_mtp) {
+    auto& S = *seg.s;
+    const auto p0 = seg.p0;
+    const auto rows = seg.rows;
     if (S.held && p0 + rows == position)
-        ck(cudaMemcpyAsync(S.held, block_tap() + std::uint64_t{rows - 1} * kWide, kWide * 2, cudaMemcpyDeviceToDevice, stream), "held");
+        ck(cudaMemcpyAsync(S.held, block_tap() + std::uint64_t{seg.offset + rows - 1U} * kWide, kWide * 2, cudaMemcpyDeviceToDevice, stream), "held");
     if (mtp) {
         const std::uint64_t last = std::min<std::uint64_t>(p0 + rows, position - 1);  // pairs i in [p0, last)
         if (last > p0) {
             const auto cnt = static_cast<std::uint32_t>(last - p0);
-            for (std::uint32_t r = 0; r < cnt; ++r) next_pinned[r] = tokens[p0 + r + 1];
-            ck(cudaMemcpyAsync(mtp_next, next_pinned, std::uint64_t{cnt} * 4, cudaMemcpyHostToDevice, stream), "mtp next");
+            for (std::uint32_t r = 0; r < cnt; ++r) next_pinned[seg.offset + r] = tokens[p0 + r + 1];
+            ck(cudaMemcpyAsync(mtp_next + seg.offset, next_pinned + seg.offset, std::uint64_t{cnt} * 4, cudaMemcpyHostToDevice, stream), "mtp next");
             // these rows only feed draft chains, so the first verify window need not wait for them: the prompt's last block
             // records its call in place; an earlier block copies its inputs to the stash (the next block rewrites the block
             // buffers) when it fits, else the stash settles first and the block launches inline (call order unchanged)
@@ -3051,12 +3069,12 @@ std::uint32_t Prefill::Impl::prefill_enqueue(SessionState& S, const std::vector<
                 mtp_defer.stashed.push_back({p0, cnt, stashed, cfg.forms.mtp_mma});
             } else {
                 if (defer_mtp && !mtp_defer.stashed.empty()) mtp_settle();
-                pm::launch_mtp_cache_rows(mtp_weights(), pm::MtpRounding{.mma = cfg.forms.mtp_mma}, block_tap(), mtp_next, cnt, p0, S.mtp_kv,
+                pm::launch_mtp_cache_rows(mtp_weights(), pm::MtpRounding{.mma = cfg.forms.mtp_mma},
+                                          block_tap() + std::uint64_t{seg.offset} * kWide, mtp_next + seg.offset, cnt, p0, S.mtp_kv,
                                           S.mtp_index, mtp_ws, mtp_status, tables, stream);
             }
         }
     }
-    return rows;
 }
 
 bool Prefill::Impl::mtp_stash_reserve(std::uint64_t rows) {
@@ -3128,6 +3146,60 @@ std::uint64_t Prefill::prefill_chunk(SessionId session, const std::vector<std::u
     if (m.tier) m.tier_step_end(from + rows);
     S.length = from + rows;
     return S.length;
+}
+
+std::uint32_t Prefill::prefill_group_rows(std::uint32_t member_rows) const noexcept {
+    const auto& m = *impl_;
+    if (!m.cfg.decode || m.cfg.export_state || m.tier || m.route_policy.enabled || m.cap < 16U) return 0U;
+    if (member_rows <= 16U) return 16U;  // the solo and shared pass both use exactly 16 padded rows
+    const auto& forms = m.cfg.forms;
+    if (m.cfg.expert_narrow || m.cfg.expert_arithmetic != qwen_packs::ExpertArithmetic::incumbent ||
+        forms.hc_mma || forms.qsa_mma || forms.moe_mma || forms.ple_a8) return 0U;
+    // Above the decode-shaped forms, the incumbent prefill kernels use a single row-independent arithmetic.
+    return m.cap;
+}
+
+void Prefill::prefill_group(std::span<const PrefillMember> members) {
+    auto& m = *impl_;
+    if (members.size() < 2U || members.size() > kMaxStepRows ||
+        prefill_group_rows(members.front().rows) == 0U ||
+        m.cohort_open || m.pre_session || m.window || m.table_mode || m.qsa_cut || m.after_layer)
+        throw std::logic_error("prefill_group: incompatible engine or window");
+    const auto limit = prefill_group_rows(members.front().rows);
+    const bool short_form = members.front().rows <= 16U;
+    std::array<Segment, kMaxStepRows> segments{};
+    std::uint32_t rows = 0, count = 0;
+    for (const auto& member : members) {
+        auto& state = m.session(member.session);
+        if (state.window_open || state.prefilling || member.end > member.tokens.size() || member.end > state.capacity ||
+            member.from >= member.end || (member.from != 0 && member.from != state.length) ||
+            member.rows == 0 || member.rows > member.end - member.from || member.rows > limit - rows ||
+            (member.rows <= 16U) != short_form ||
+            std::any_of(segments.begin(), segments.begin() + count, [&](const auto& seg) { return seg.s == &state; }))
+            throw std::invalid_argument("prefill_group: invalid prompt member");
+        segments[count++] = {&state, m.tok_pinned + rows, member.from, member.rows, rows};
+        rows += member.rows;
+    }
+    try {
+        // Settle any predictor work that still reads the old block before rewriting its inputs.
+        m.mtp_settle();
+        for (std::size_t i = 0; i < members.size(); ++i) {
+            const auto& member = members[i];
+            const auto& seg = segments[i];
+            if (seg.p0 == 0) m.prefill_reset(*seg.s, member.end);
+            std::memcpy(m.tok_pinned + seg.offset, member.tokens.data() + seg.p0,
+                        std::size_t{seg.rows} * sizeof(std::uint32_t));
+        }
+        m.run_block(segments.data(), count, std::max<std::uint32_t>(16U, round_up(rows, 8U)));
+        for (std::size_t i = 0; i < members.size(); ++i)
+            m.prefill_draft(segments[i], members[i].tokens, members[i].end, false);
+        ck(cudaStreamSynchronize(m.stream), "grouped prefill chunk");
+        for (const auto& seg : std::span(segments).first(count)) seg.s->length = seg.p0 + seg.rows;
+    } catch (...) {
+        (void)cudaStreamSynchronize(m.stream);
+        for (const auto& seg : std::span(segments).first(count)) m.poison(*seg.s);
+        throw;
+    }
 }
 
 // Frees every buffer, staging block and the stream of a BlockFields set (null members are skipped).

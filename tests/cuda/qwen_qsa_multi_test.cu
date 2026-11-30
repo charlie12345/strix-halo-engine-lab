@@ -5,6 +5,7 @@
 // windows on one captured graph (the second refreshes the descriptor and reuses the pooled caches).
 //   qwen_qsa_multi_test <tables dir>
 #include "strix/cuda/qwen_qsa.hpp"
+#include "strix/numeric/f16_bits.hpp"
 #include "../../src/cuda/models/qwen/qwen_qsa_segments.hpp"
 #include "strix/env_flags.hpp"
 #include "../cuda_core/select_qwen_baseline.cuh"
@@ -14,6 +15,8 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <bit>
+#include <string_view>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -166,7 +169,8 @@ void free_rows(const Rows& rows) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 2) { std::fprintf(stderr, "usage: qwen_qsa_multi_test <tables dir>\n"); return 1; }
+    if (argc < 2) { std::fprintf(stderr, "usage: qwen_qsa_multi_test <tables dir> [--fp16]\n"); return 1; }
+    const bool fp16 = argc > 2 && std::string_view(argv[2]) == "--fp16";
     const auto tables = am::load_tables(argv[1]);
     cudaStream_t stream;
     ck(cudaStreamCreate(&stream), "stream");
@@ -205,8 +209,14 @@ int main(int argc, char** argv) {
         auto segs = cases[c];
         const auto n = static_cast<std::uint32_t>(segs.size());
         std::vector<State> a, b, g;
-        for (const auto& sg : segs) {
+        for (std::size_t i = 0; i < segs.size(); ++i) {
             auto kv = bf16_random(P * 1024, 1.0F), raw = bf16_random(P * 128, 1.0F);
+            if (fp16) {
+                for (auto& word : kv) {
+                    const float value = std::bit_cast<float>(std::uint32_t{word} << 16U);
+                    word = strix::numeric::f16_bits::f32_to_f16_bits(value);
+                }
+            }
             a.push_back(make_state(kv, raw));
             b.push_back(make_state(kv, raw));
             g.push_back(make_state(kv, raw));
@@ -218,7 +228,7 @@ int main(int argc, char** argv) {
             seg_rows.push_back(sg.second);
         }
         qsa::MultiShape gshape{};
-        const bool graph_ok = qsa::graph_shape(seg_rows.data(), n, ws_g, gshape);
+        const bool graph_ok = qsa::graph_shape(seg_rows.data(), n, ws_g, gshape, fp16);
         if (graph_ok != expect_graph) {
             std::fprintf(stderr, "unexpected graph admission for case %zu\n", c);
             return 3;
@@ -243,21 +253,31 @@ int main(int argc, char** argv) {
             // per segment
             std::uint32_t off = 0;
             for (std::uint32_t i = 0; i < n; ++i) {
-                const qsa::LayerState st{a[i].kv, a[i].raw, a[i].pooled, &a[i].valid};
+                const qsa::LayerState st{a[i].kv, a[i].raw, a[i].pooled, &a[i].valid, fp16};
                 qsa::layer_core(ra.view(off), segs[i].second, segs[i].first, w, st, rope, tables, ws_a, stream);
+                if (fp16) {
+                    ck(cudaStreamSynchronize(stream), "FP16 K/V writer sync");
+                    const auto token_base = std::size_t{segs[i].first} * qsa::kKvWidth * 2U;
+                    const auto stored = download(a[i].kv + token_base, std::size_t{segs[i].second} * qsa::kKvWidth * 2U);
+                    std::size_t sample = std::size_t{off} * qsa::kKvWidth;
+                    for (std::size_t j = 0; j < stored.size(); j += qsa::kKvWidth * 2U)
+                        for (unsigned d = 0; d < qsa::kKvWidth; ++d)
+                            if (stored[j + qsa::kKvWidth + d] != strix::numeric::f16_bits::f32_to_f16_bits(v[sample++]))
+                                ++failures;
+                }
                 off += segs[i].second;
             }
             // multi
             std::vector<qsa::SegmentState> ms;
             for (std::uint32_t i = 0; i < n; ++i)
-                ms.push_back(qsa::SegmentState{segs[i].second, segs[i].first, qsa::LayerState{b[i].kv, b[i].raw, b[i].pooled, &b[i].valid}});
+                ms.push_back(qsa::SegmentState{segs[i].second, segs[i].first, qsa::LayerState{b[i].kv, b[i].raw, b[i].pooled, &b[i].valid, fp16}});
             sentinel(ws_b, workspace_rows, stream);
             sentinel(ws_g, workspace_rows, stream);
             qsa::layer_core_multi(rb.view(0), ms.data(), n, w, rope, tables, ws_b, stream);
             // graph step: fixed graph shape + device map (else the eager multi core keeps the sessions in step)
             std::vector<qsa::SegmentState> gs;
             for (std::uint32_t i = 0; i < n; ++i)
-                gs.push_back(qsa::SegmentState{segs[i].second, segs[i].first, qsa::LayerState{g[i].kv, g[i].raw, g[i].pooled, &g[i].valid}});
+                gs.push_back(qsa::SegmentState{segs[i].second, segs[i].first, qsa::LayerState{g[i].kv, g[i].raw, g[i].pooled, &g[i].valid, fp16}});
             const auto replay = [&](auto* host_map, auto* device_map) {
                 qsa::prepare_replay(gs.data(), n, ws_g, *host_map);
                 if (window == 0) {

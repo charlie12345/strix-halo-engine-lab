@@ -96,6 +96,17 @@ namespace {
 
 using namespace detail;
 namespace D = strix::glm::dev;
+
+// Runs of one slot in a call's rows (rows of one slot are consecutive in a prefill call): f(first, count) per run.
+template <class F>
+void for_slot_runs(std::span<const Row> rows, F&& f) {
+    for (unsigned r0 = 0; r0 < rows.size();) {
+        unsigned n = 1;
+        while (r0 + n < rows.size() && rows[r0 + n].slot == rows[r0].slot) ++n;
+        f(r0, n);
+        r0 += n;
+    }
+}
 using Clock = std::chrono::steady_clock;
 
 const std::string kP = "model.language_model.";
@@ -588,6 +599,9 @@ struct Engine::Impl {
     std::shared_ptr<Exchange> decode_xch;   // borrowed transport; only automatic plain decode uses this
     std::shared_ptr<PrefillPath> pf;
     bool pf_seqpar = false;  // ordinary decode/verify never use it
+    // Set only inside prefill_mtp_group's second forward: rows a solo prefill runs as legacy pieces (odd tails, 1-row
+    // prompts) keep the legacy path even when their summed rows are even.
+    bool pf_force_legacy = false;
     unsigned pf_streams = 2;  // single-stream experiment is explicit until device qualification
     bool pf_seqpar_auto_eligible = false;
     std::unique_ptr<xfer::SeqparExchange> seqpar_xch;
@@ -2286,8 +2300,14 @@ struct Engine::Impl {
                 const auto off = std::size_t{first} * kHidden;
                 const float* x = sp_xn + off;
                 if (!ffn) {
-                    if (w.kda) pf->kda(w.kdaw, w.kst, c, x, part + off);
-                    else pf->dsa(w.dsaw, w.dst, c, x, part + off);
+                    // Attention per slot run (a grouped prompt pass): each run is its member's own call (rows, origin,
+                    // R) as in its solo prefill; one run (every solo piece) is the unchanged single call.
+                    for_slot_runs(c.rows, [&](unsigned r0, unsigned n) {
+                        const CallCtx cs = n == count ? c : CallCtx{&lib, c.rows.subspan(r0, n), c.slot_d + r0, c.pos_d + r0, flag, half_stream, false, nullptr};
+                        const auto o = off + std::size_t{r0} * kHidden;
+                        if (w.kda) pf->kda(w.kdaw, w.kst, cs, x + std::size_t{r0} * kHidden, part + o);
+                        else pf->dsa(w.dsaw, w.dst, cs, x + std::size_t{r0} * kHidden, part + o);
+                    });
                 } else if (w.moe) {
                     auto* id = ids + std::size_t{first} * kTopE;
                     auto* wt = wts + std::size_t{first} * kTopE;
@@ -2442,7 +2462,7 @@ struct Engine::Impl {
         if (rows.size() > std::max(decode_rows, opt.max_rows))
             throw std::invalid_argument("layers_forward: rows > max_rows");
         const auto R = static_cast<unsigned>(rows.size());
-        const bool seqpar = pfc && pf_seqpar && xfer::seqpar_admits(R);
+        const bool seqpar = pfc && pf_seqpar && !pf_force_legacy && xfer::seqpar_admits(R);
         l1 = std::min(l1, n_layers);
         if (l0 != 0 || l1 != n_layers) {
             if (!pfc || !unit_pausable(R) || sp != nullptr || layer_dump != nullptr || null_layer >= 0 || l0 >= l1)
@@ -2543,9 +2563,14 @@ struct Engine::Impl {
             }
             mark(segHc);
             if (pfc) {
-                if (w.kda) pf->kda(w.kdaw, w.kst, c, xn, part);
-                else if (kv_shard) kv_shard->prefill(*pf, w.dsaw, w.dst, c, xn, part);
-                else pf->dsa(w.dsaw, w.dst, c, xn, part);
+                for_slot_runs(c.rows, [&](unsigned r0, unsigned n) {  // per slot run, as in the seqpar column calls
+                    const CallCtx cs = n == R ? c : CallCtx{&lib, c.rows.subspan(r0, n), slot_d + r0, pos_d + r0, flag, stream, false, nullptr};
+                    const float* xs = xn + std::size_t{r0} * kHidden;
+                    float* ys = part + std::size_t{r0} * kHidden;
+                    if (w.kda) pf->kda(w.kdaw, w.kst, cs, xs, ys);
+                    else if (kv_shard) kv_shard->prefill(*pf, w.dsaw, w.dst, cs, xs, ys);
+                    else pf->dsa(w.dsaw, w.dst, cs, xs, ys);
+                });
             } else {
                 CallCtx ca = c;
                 float* out = part;
@@ -2930,6 +2955,7 @@ struct Engine::Impl {
                 units.layer = l1;
                 budget = l1 - l0 >= budget ? 0U : budget - (l1 - l0);
                 if (units.layer < opt.layers) break;  // paused inside the piece
+                const float* mtp_hidden = hidden;
                 if (pf_seqpar && xfer::seqpar_admits(R)) {
                     if (!seqpar_xch) throw std::logic_error("glm seqpar: channel must be admitted before final gather");
                     // MTP teacher forcing consumes all trunk hidden rows. Residual
@@ -2946,11 +2972,17 @@ struct Engine::Impl {
                     }
                     for (unsigned i = 0; i < tiles; ++i) seqpar_xch->finish(i, stream);
                     seqpar_xch->complete();
-                    // One chunk-boundary handoff into the existing MTP buffer;
-                    // per-sublayer AG has no staging/copy kernel.
-                    hip_ok(hipMemcpyAsync(hidden, gathered, xfer::GlmSchedule::row_bytes(R), hipMemcpyDeviceToDevice, stream),
-                           "seqpar MTP hidden copy");
-                    hip_ok(hipStreamSynchronize(stream), "seqpar MTP hidden handoff");
+                    static const bool direct = strix::envcfg::flag("STRIX_GLM_MTP_DIRECT_HANDOFF", false, strix::EnvFlagMatch::exact);
+                    if (direct) {
+                        // finish() orders the coherent gather on this stream, and complete()
+                        // checks the transport before the rows are consumed. The MTP cache
+                        // reads the same full row span, before the next chunk can reuse it.
+                        mtp_hidden = gathered;
+                    } else {
+                        hip_ok(hipMemcpyAsync(hidden, gathered, xfer::GlmSchedule::row_bytes(R),
+                                              hipMemcpyDeviceToDevice, stream), "seqpar MTP hidden copy");
+                        hip_ok(hipStreamSynchronize(stream), "seqpar MTP hidden handoff");
+                    }
                 } else {
                     D::hc_final(X, hfin, R, stream);
                     D::GlmNorm::run(hfin, final_norm, D::WType::BF16, kHidden, kEps, hidden, R, stream);
@@ -2964,13 +2996,20 @@ struct Engine::Impl {
                 if (pairs != 0) {
                     // The drafter embeds the NEXT prompt row: its provided rows are the run's, one row later.
                     const strix::session::EmbedSplice next_rows = mtp_pair_splice(units.embeds, c0, pairs);
-                    mtp_cache(slot, hidden, tokens.subspan(c0 + 1, pairs), pos0 + c0, true, &next_rows);
+                    mtp_cache(slot, mtp_hidden, tokens.subspan(c0 + 1, pairs), pos0 + c0, true, &next_rows);
                     unsigned f = 0;
                     hip_ok(hipGetLastError(), "MTP prefill kernels");
                     hip_ok(hipMemcpyAsync(&f, mtp_flag, 4, hipMemcpyDeviceToHost, stream), "MTP prefill flag");
                     hip_ok(hipStreamSynchronize(stream), "MTP prefill sync");
                     xch->complete(stream);
                     interior_flag |= f;  // propagated through the final seed merge on both ranks
+                }
+                if (mtp_hidden != hidden && c0 + R == tokens.size()) {
+                    // last_hidden() and the bootstrap still own a device-local copy
+                    // of the last row. No earlier row is read after teacher forcing.
+                    hip_ok(hipMemcpyAsync(hidden + std::size_t{R - 1} * kHidden,
+                                          mtp_hidden + std::size_t{R - 1} * kHidden, kHidden * sizeof(float),
+                                          hipMemcpyDeviceToDevice, stream), "seqpar MTP final hidden row");
                 }
                 units.last = R - 1;
                 units.c0 += R;
@@ -3013,6 +3052,132 @@ struct Engine::Impl {
         prefill_mtp_begin(slot, tokens, pos0);
         Engine::MtpPrefillOut out;
         if (!prefill_mtp_advance(~0U, ctl, out)) throw std::logic_error("prefill_mtp: the whole call stopped early");
+        return out;
+    }
+
+    bool prefill_mtp_group_supported() const {
+        return opt.mtp && !layers.empty() && layers.back().mtp && opt.layers == kLayers && final_norm != nullptr &&
+               pf != nullptr && pf->exact_linears() && !reference_prefill_installed() && opt.pf_pipeline == 1 &&
+               !kv_shard && !load_test;
+    }
+    // Final normalized hidden of every row of the last forward into `hidden` [R] (as prefill_mtp_advance after a piece).
+    void final_hidden_rows(unsigned R, bool seqpar_forward) {
+        if (seqpar_forward) {
+            if (!seqpar_xch) throw std::logic_error("glm seqpar: channel must be admitted before final gather");
+            float* const gathered = seqpar_xch->normalized();
+            const unsigned tiles = xfer::seqpar_tiles(R, opt.pf_pipeline);
+            for (unsigned i = 0; i < tiles; ++i) {
+                const auto tile = xfer::seqpar_tile(R, opt.pf_pipeline, i);
+                const auto own = xfer::seqpar_owner(tile, opt.rank);
+                D::hc_final(X + own.elements(kHc * kHidden), hfin + own.elements(), own.count, stream);
+                D::GlmNorm::run(hfin + own.elements(), final_norm, D::WType::BF16, kHidden, kEps,
+                               gathered + own.elements(), own.count, stream);
+                seqpar_xch->start_gather(gathered, tile, i, stream);
+            }
+            for (unsigned i = 0; i < tiles; ++i) seqpar_xch->finish(i, stream);
+            seqpar_xch->complete();
+            hip_ok(hipMemcpyAsync(hidden, gathered, xfer::GlmSchedule::row_bytes(R), hipMemcpyDeviceToDevice, stream),
+                   "group MTP hidden copy");
+            hip_ok(hipStreamSynchronize(stream), "group MTP hidden handoff");
+        } else {
+            D::hc_final(X, hfin, R, stream);
+            D::GlmNorm::run(hfin, final_norm, D::WType::BF16, kHidden, kEps, hidden, R, stream);
+        }
+    }
+    std::vector<Engine::MtpPrefillOut> prefill_mtp_group(std::span<const Engine::GroupPrompt> members, Exchange::MergeCtl& ctl) {
+        if (members.empty()) throw std::invalid_argument("prefill_mtp_group: no members");
+        if (!embed_next.empty()) throw std::logic_error("prefill_mtp_group: embedding rows run alone");
+        if (units.active) throw std::logic_error("prefill_mtp_group: another prompt's prefill units are in progress");
+        if (!prefill_mtp_group_supported())
+            throw std::logic_error("prefill_mtp_group needs the exact chunked MTP prefill, pipeline 1, no KV sharding");
+        const auto C = static_cast<unsigned>(std::max<std::size_t>(1, opt.max_rows));
+        std::vector<std::uint32_t> lens(members.size());
+        std::uint64_t seen = 0;  // opt.slots is at most the decode rows
+        for (std::size_t i = 0; i < members.size(); ++i) {
+            const auto& m = members[i];
+            if (m.slot >= opt.slots || m.slot >= 64U || m.tokens.empty() || m.tokens.size() > opt.capacity)
+                throw std::out_of_range("prefill_mtp_group: slot / capacity");
+            if (((seen >> m.slot) & 1U) != 0U) throw std::invalid_argument("prefill_mtp_group: a slot appears twice");
+            seen |= std::uint64_t{1} << m.slot;
+            for (auto t : m.tokens)
+                if (t >= kVocab) throw std::out_of_range("token id");
+            lens[i] = static_cast<std::uint32_t>(m.tokens.size());
+        }
+        const xfer::GroupPieces g = xfer::group_pieces(lens, C, pf_seqpar);
+        for (const auto& m : members) {
+            if (opt.spec && pending.at(m.slot) > 0) flush(m.slot);
+            no_mtp.at(m.slot) = 1;  // stays poisoned until the member's seed succeeds
+        }
+        const Exchange::MergeCtl fresh = ctl;
+        std::vector<unsigned> interior(members.size(), 0U);
+        std::vector<Engine::MtpPrefillOut> out(members.size());
+        std::vector<Row> rows;
+        const auto forward = [&](const std::vector<xfer::GroupRun>& runs, bool legacy) {
+            if (runs.empty()) return;
+            rows.clear();
+            for (const auto& r : runs)
+                for (unsigned j = 0; j < r.count; ++j)
+                    rows.push_back(Row{members[r.member].slot, members[r.member].tokens[r.first + j], std::uint64_t{r.first} + j});
+            const auto R = static_cast<unsigned>(rows.size());
+            pf_force_legacy = legacy;
+            try {
+                layers_forward(rows, opt.layers, ForwardKind::Prefill);
+            } catch (...) {
+                pf_force_legacy = false;
+                throw;
+            }
+            pf_force_legacy = false;
+            final_hidden_rows(R, !legacy && pf_seqpar && xfer::seqpar_admits(R));
+            // MTP teacher forcing of each run, as prefill_mtp_advance after the member's solo piece.
+            unsigned o = 0;
+            for (const auto& r : runs) {
+                const auto& m = members[r.member];
+                const auto pairs = static_cast<unsigned>(std::min<std::size_t>(r.count, m.tokens.size() - r.first - 1U));
+                if (pairs != 0) {
+                    mtp_cache(m.slot, hidden + std::size_t{o} * kHidden, m.tokens.subspan(r.first + 1U, pairs), r.first, true);
+                    unsigned f = 0;
+                    hip_ok(hipGetLastError(), "MTP group kernels");
+                    hip_ok(hipMemcpyAsync(&f, mtp_flag, 4, hipMemcpyDeviceToHost, stream), "MTP group flag");
+                    hip_ok(hipStreamSynchronize(stream), "MTP group sync");
+                    xch->complete(stream);
+                    interior[r.member] |= f;
+                }
+                o += r.count;
+            }
+            // Members whose final row is in this forward: the head and the drafter seed of prefill_mtp_advance. Row 0 of
+            // `hidden` takes the final row; later members' rows sit above row 0, and no seed writes `hidden`.
+            o = 0;
+            for (const auto& r : runs) {
+                const auto& m = members[r.member];
+                const unsigned last = o + r.count - 1U;
+                o += r.count;
+                if (r.first + r.count != m.tokens.size()) continue;
+                Engine::MtpPrefillOut& b = out[r.member];
+                if (last != 0)
+                    hip_ok(hipMemcpyAsync(hidden, hidden + static_cast<std::size_t>(last) * kHidden, kHidden * 4,
+                                          hipMemcpyDeviceToDevice, stream), "MTP group last hidden");
+                lib.run(head, hidden, logits, 1, stream);
+                D::argmax(logits, vocab_n, vocab0, amv, ami, flag, 1, stream);
+                xch->argmax(amv, ami, flag, 1, stream);
+                check_flag("head");
+                hip_ok(hipMemcpyAsync(&b.y0, ami, 4, hipMemcpyDeviceToHost, stream), "MTP group y0");
+                hip_ok(hipStreamSynchronize(stream), "MTP group head sync");
+                check_peer_finite({&b.y0, 1U}, "MTP group head");
+                hip_ok(hipMemcpyAsync(trunk_logits, logits, std::size_t{vocab_n} * sizeof(float),
+                                      hipMemcpyDeviceToDevice, stream), "save trunk logits");
+                Exchange::MergeCtl c = fresh;
+                b.mtp = mtp(m.slot, hidden, {&b.y0, 1}, m.tokens.size() - 1U, c, true, interior[r.member]);
+                ctl = c;
+                hip_ok(hipMemcpyAsync(logits, trunk_logits, std::size_t{vocab_n} * sizeof(float),
+                                      hipMemcpyDeviceToDevice, stream), "restore trunk logits");
+                hip_ok(hipStreamSynchronize(stream), "trunk logits sync");
+                b.hp = m_h;
+                no_mtp.at(m.slot) = 0;
+                ++prof.calls;
+            }
+        };
+        forward(g.a, false);
+        forward(g.b, true);
         return out;
     }
 
@@ -3492,6 +3657,11 @@ Engine::MtpPrefillOut Engine::prefill_mtp(std::uint32_t slot, std::span<const st
                                         std::uint64_t pos0, Exchange::MergeCtl& ctl) {
     return with_r1_prompt(*impl_, [&] { return impl_->prefill_mtp(slot, tokens, pos0, ctl); });
 }
+std::vector<Engine::MtpPrefillOut> Engine::prefill_mtp_group(std::span<const GroupPrompt> members, Exchange::MergeCtl& ctl) {
+    return with_r1_prompt(*impl_, [&] { return impl_->prefill_mtp_group(members, ctl); });
+}
+bool Engine::prefill_mtp_group_supported() const { return impl_->prefill_mtp_group_supported(); }
+std::uint32_t Engine::prefill_max_rows() const { return static_cast<std::uint32_t>(std::max<std::size_t>(1, impl_->opt.max_rows)); }
 void Engine::prefill_mtp_begin(std::uint32_t slot, std::span<const std::uint32_t> tokens, std::uint64_t pos0) {
     if (impl_->identity == IdentityMode::kR1bAll) throw std::logic_error("prefill_mtp requires R1 prompts (r1 or r1b)");
     impl_->prefill_mtp_begin(slot, tokens, pos0);

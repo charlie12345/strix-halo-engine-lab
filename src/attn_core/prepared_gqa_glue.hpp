@@ -43,6 +43,7 @@ struct PreparedGqaGlueArgs {
     float* sinks{};                       // [QueryHeads], rounded in place
     unsigned* failure{};                  // non-null: the checked logits and sinks rounds
     float value_rms_epsilon{};            // the engine's RMS epsilon of the value heads
+    const std::uint32_t* device_position{}; // stream-ordered decode descriptor, when replaying
 };
 
 // One block per (role, head); blocks of a role are consecutive in this order.

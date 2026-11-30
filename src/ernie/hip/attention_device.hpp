@@ -1,4 +1,6 @@
 #pragma once
+
+#include "strix/env_flags.hpp"
 // ERNIE 5.5 Flash Preview device AttentionLayer (model adapter, header-only, binds shared families only):
 // == ernie::attention_reference (src/ernie/attention.cpp) for the checkpoint contract set of the host chats
 // (checkpoint-attention, kv-no-head-norm, vha-swap, checkpoint-stores; see device_layer.hpp), row by row in position order.
@@ -43,6 +45,7 @@
 #include "strix/hip/legacy_intrinsics.hpp"  // the WMMA spellings attn_core/wmma_types.hpp (via cache_rows) expects of its includer
 #include "strix/hip/legacy_launch.hpp"
 
+#include "attn_core/decode_qkv_post_hip.hpp"
 #include "attn_core/cache_rows.hpp"
 #include "attn_core/compressor_pool.hpp"
 #include "attn_core/dense_decode.hpp"
@@ -253,6 +256,23 @@ public:
         idx_keys_ = history.index_keys;
         position_ = history.position;
     }
+    [[nodiscard]] std::size_t snapshot_bytes(unsigned rows) const {
+        if (rows > max_positions_ || rows % kRatio != 0U) throw std::invalid_argument("ERNIE KV snapshot extent");
+        const auto words = mla_ ? std::size_t{rows} * kMlaCacheWidth
+                                : (std::size_t{rows} + rows / kRatio) * 512U;
+        return words * sizeof(std::uint16_t) + (mla_ ? std::size_t{rows} * idx::kDim * sizeof(float) : 0U);
+    }
+    void capture_prefix(unsigned rows, std::span<std::byte> bytes, hipStream_t stream) {
+        if (rows > position_ || bytes.size() != snapshot_bytes(rows))
+            throw std::logic_error("ERNIE KV capture outside the live prefix");
+        snapshot_copy(rows, rows, bytes.data(), nullptr, stream);
+    }
+    void restore_prefix(unsigned source_rows, unsigned rows, std::span<const std::byte> bytes, hipStream_t stream) {
+        if (rows > source_rows || bytes.size() != snapshot_bytes(source_rows))
+            throw std::invalid_argument("ERNIE KV restore image size");
+        snapshot_copy(source_rows, rows, nullptr, bytes.data(), stream);
+        position_ = rows;
+    }
     // Fixture diagnostics: after each projection the rows' output is copied to a snapshot buffer (name = the tensor role,
     // e.g. "linear_q_up_proj.weight"); off by default (no copies).
     void enable_debug() { debug_ = true; }
@@ -366,6 +386,20 @@ private:
         float* p = scratch(std::size_t{rows_cap_} * per_row);
         check(hipMemset(p, 0, std::size_t{rows_cap_} * per_row * sizeof(float)), "zero q");
         return p;
+    }
+    // A compressor-aligned frontier starts the next carry group from empty.
+    // Only completed pooled rows, raw KV and MLA index keys enter the image.
+    void snapshot_copy(unsigned source_rows, unsigned rows, std::byte* output, const std::byte* input, hipStream_t stream) {
+        std::size_t at = 0;
+        const auto copy = [&](void* device, std::size_t size) {
+            if (output) check(hipMemcpyAsync(output + at, device, size, hipMemcpyDeviceToHost, stream), "KV capture");
+            else check(hipMemcpyAsync(device, input + at, size, hipMemcpyHostToDevice, stream), "KV restore");
+        };
+        const auto kv_row = (mla_ ? kMlaCacheWidth : 512U) * sizeof(std::uint16_t);
+        copy(cache_, rows * kv_row);
+        at = source_rows * kv_row;
+        if (mla_) copy(idx_keys_, std::size_t{rows} * idx::kDim * sizeof(float));
+        else copy(cache_ + std::size_t{pool_base_} * 512U, std::size_t{rows / kRatio} * 512U * sizeof(std::uint16_t));
     }
     hipError_t store_cache(const float* input, unsigned rows, unsigned first, unsigned width, hipStream_t stream) {
         return attn_core::cache_rows::store_rows({input, width, nullptr, first, rows, {width, 0U}, cache_, nullptr}, stream);
@@ -534,6 +568,38 @@ private:
         return hipSuccess;
     }
 
+    hipError_t qkv_post(unsigned rows, unsigned pos, const attn_core::decode_qkv_post::Plane& query,
+                        const attn_core::decode_qkv_post::Plane& kv, const char* kv_label, hipStream_t stream) {
+        namespace post = attn_core::decode_qkv_post;
+        using QueryNorm = ops::norm::Bf16DeclaredSqrtPlainTraits;
+        using KvNorm = ops::norm::Bf16DeclaredSqrtTraits;
+        const post::Args args{query, kv, 32U, cos_, sin_, positions_ + pos, eps_,
+                              cache_ + attn::cache_rows::row_offset({kv.width, 0U}, pos)};
+        const bool fuse = !debug_ && exec::hip_decode::fuse_small_ops(exec::hip_decode::small_ops_enabled(), rows);
+        const unsigned query_stride = query.heads * query.width;
+        return post::submit(args, fuse, hipSuccess,
+            [&] { return post::enqueue<QueryNorm, KvNorm>(args, stream); }, [&](post::Leaf leaf) -> hipError_t {
+                switch (leaf) {
+                case post::Leaf::query_norm:
+                    return rms(query.data, query.gain, query.data, rows * query.heads, query.norm_width,
+                               query.width, query.width, stream, true);
+                case post::Leaf::query_rope:
+                    return rope(query.data, rows, pos, query.heads, query_stride, query.width, query.rotary_offset,
+                                false, stream);
+                case post::Leaf::query_round:
+                    return elements(std::size_t{rows} * query_stride, core::row_transforms::Bf16Round{query.data}, stream);
+                case post::Leaf::kv_norm:
+                    STRIX_ERNIE_ATT(snap(kv_label, kv.data, std::size_t{rows} * kv.width, stream));
+                    return rms(kv.data, kv.gain, kv.data, rows, kv.norm_width, kv.width, kv.width, stream);
+                case post::Leaf::kv_rope:
+                    return rope(kv.data, rows, pos, 1U, kv.width, 0U, kv.rotary_offset, false, stream);
+                case post::Leaf::kv_cache:
+                    return store_cache(kv.data, rows, pos, kv.width, stream);
+                }
+                return hipErrorInvalidValue;
+            });
+    }
+
     // The compressor of rows [pos, pos + n): projections, the pool of every group that closes in them, the carry ring.
     hipError_t compress(const float* x, unsigned n, unsigned pos, hipStream_t stream) {
         namespace cp = attn_core::compressor_pool;
@@ -557,14 +623,9 @@ private:
         STRIX_ERNIE_ATT(snap("in:q_up", qlora_, std::size_t{n} * kQRank, stream));
         STRIX_ERNIE_ATT(project(std::array{Projection{q_up_, qlora_, q_}, Projection{gate_proj_, qlora_, gate_}}, n, stream));
         STRIX_ERNIE_ATT(snap("linear_q_up_proj.weight", q_, std::size_t{n} * kQ, stream));
-        STRIX_ERNIE_ATT(rms(q_, nullptr, q_, n * 64U, kWidth, kWidth, kWidth, stream, true));  // per-head, unweighted, FP32
-        STRIX_ERNIE_ATT(rope(q_, n, pos, 64U, kQ, kWidth, 448U, false, stream));
-        // checkpoint stores: the host rounds the whole rotated query to BF16 (the rope rounds only its rotated columns)
-        STRIX_ERNIE_ATT(elements(std::size_t{n} * kQ, core::row_transforms::Bf16Round{q_}, stream));
-        STRIX_ERNIE_ATT(snap("linear_kv_proj.weight", kv_buf_, std::size_t{n} * kWidth, stream));
-        STRIX_ERNIE_ATT(rms(kv_buf_, kv_norm_, kv_buf_, n, kWidth, kWidth, kWidth, stream));
-        STRIX_ERNIE_ATT(rope(kv_buf_, n, pos, 1U, kWidth, 0U, 448U, false, stream));
-        STRIX_ERNIE_ATT(store_cache(kv_buf_, n, pos, kWidth, stream));
+        STRIX_ERNIE_ATT(qkv_post(n, pos, {q_, 64U, kWidth, kWidth, nullptr, 448U, true},
+                                {kv_buf_, 1U, kWidth, kWidth, kv_norm_, 448U, false},
+                                "linear_kv_proj.weight", stream));
         if (keep_compressor_) STRIX_ERNIE_ATT(compress(x, n, pos, stream));
         STRIX_ERNIE_ATT(snap("q_attn", q_, std::size_t{n} * kQ, stream));
         if (!block) step_next(clock_, Step::hca_attend, stream);
@@ -656,8 +717,9 @@ private:
         const float scale = 1.0F / std::sqrt(static_cast<float>(i::kDim * i::kHeads));
         i::weights_kernel<i::Shape><<<n, i::kHeads, 0, stream>>>(x, idx_wraw_, idx_gate_t_, idx_gate_bias_, scale, index_prefill_, idx_w_);
         STRIX_ERNIE_ATT(hipGetLastError());
+        static const bool tensor_scores = strix::env_flag_default_off("STRIX_ERNIE_HIP_INDEX_BF16");
         return i::select_rows(idx_keys_, idx_q_, idx_w_, pos, n, max_positions_, idx_scores_, idx_hist_, idx_ids_, idx_counts_,
-                              stream);
+                              stream, tensor_scores && index_prefill_ && flash(n));
     }
 
     hipError_t mla(const float* x, unsigned n, unsigned pos, float* out, hipStream_t stream) {
@@ -669,11 +731,9 @@ private:
         STRIX_ERNIE_ATT(snap("in:q_up", qlora_, std::size_t{n} * kQRank, stream));
         STRIX_ERNIE_ATT(project(std::array{Projection{q_up_, qlora_, q_}, Projection{gate_proj_, qlora_, gate_}}, n, stream));
         STRIX_ERNIE_ATT(snap("q_b_proj.weight", q_, std::size_t{n} * kQAll, stream));
-        STRIX_ERNIE_ATT(snap("kv_a_proj_with_mqa.weight", kv_buf_, std::size_t{n} * kComb, stream));
-        STRIX_ERNIE_ATT(rms(kv_buf_, kv_norm_, kv_buf_, n, kLatent, kComb, kComb, stream));
-        STRIX_ERNIE_ATT(rope(q_, n, pos, 64U, kQAll, kQk, 192U, false, stream));
-        STRIX_ERNIE_ATT(rope(kv_buf_, n, pos, 1U, kComb, 0U, kLatent, false, stream));
-        STRIX_ERNIE_ATT(store_cache(kv_buf_, n, pos, kComb, stream));
+        STRIX_ERNIE_ATT(qkv_post(n, pos, {q_, 64U, kQk, 0U, nullptr, 192U, false},
+                                {kv_buf_, 1U, kComb, kLatent, kv_norm_, kLatent, false},
+                                "kv_a_proj_with_mqa.weight", stream));
         step_next(clock_, Step::mla_index, stream);
         STRIX_ERNIE_ATT(index_rows(x, n, pos, stream));
         step_next(clock_, Step::mla_qkv, stream);
@@ -703,7 +763,8 @@ private:
         } else if (pos + n > idx::kDenseRows) {
             using Keys = dd::RowListKeys<idx::IdList>;
             dd::attend_sink_keys<kMlaDim, dd::DeclaredExpMath, Keys, kMlaCacheWidth>(
-                p, qk_, qk_, cache_, cache_, ctx_, sinks_, Keys{idx::IdList{idx_ids_, idx_counts_}, pos}, stream);
+                p, qk_, qk_, cache_, cache_, ctx_, sinks_, Keys{idx::IdList{idx_ids_, idx_counts_}, pos}, stream,
+                idx::kListMax);  // a row walks at most its list (the row-share table band)
         } else {
             dd::attend_sink<kMlaDim, dd::DeclaredExpMath, kMlaCacheWidth>(p, qk_, qk_, cache_, cache_, ctx_, sinks_, stream);
         }

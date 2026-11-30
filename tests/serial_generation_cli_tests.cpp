@@ -468,6 +468,13 @@ static void chunk_fallback_cases() {
         host_failure_escaped = true;
     }
     check(host_failure_escaped && tried.size() == 1U, "a host bad_alloc is not retried at fewer device rows");
+    tried.clear();
+    log.str({});
+    check(sv::load_with_chunk_fallback(8192U, false, 2048U, log, loader(2048U), 4096U) == 2048U &&
+          tried == std::vector<unsigned>{8192U, 4096U, 2048U} &&
+          log.str() == "strix-prefill-chunk 8192 -> 4096 (device memory)\n"
+                       "strix-prefill-chunk 4096 -> 2048 (device memory)\n",
+          "an intermediate device allocation refusal keeps the final fallback");
 }
 
 // The shared CLI entry point: the implicit chunk (family default 6 rows, fallback 2) retries once after a typed
@@ -489,12 +496,22 @@ static void chunk_fallback_cli_cases() {
     const auto implicit = run({"8", "4", "1", "2", "3", "5"}, pressure);
     check(implicit.code == 0 && loaded_rows == std::vector<std::uint32_t>{6U, 2U}, "implicit chunk retries once");
     loaded_rows.clear();
+    pressure.prefill_chunk_intermediate = 3U;
+    const auto intermediate = run({"8", "4", "1", "2", "3", "5"}, pressure);
+    check(intermediate.code == 0 && loaded_rows == std::vector<std::uint32_t>{6U, 3U},
+          "implicit chunk uses the intermediate pressure candidate");
+    loaded_rows.clear();
+    const auto with_tail = run({"8", "4", "1", "2", "3"}, pressure);
+    check(with_tail.code == 0 && loaded_rows == std::vector<std::uint32_t>{5U, 2U},
+          "a prompt with a tail uses the existing fallback");
+    loaded_rows.clear();
     const auto fits = run({"8", "4", "1", "2", "3", "5", "--prefill-chunk", "3"}, pressure);
     check(fits.code == 0 && loaded_rows == std::vector<std::uint32_t>{3U}, "explicit chunk is used as given");
     loaded_rows.clear();
     const auto refused = run({"8", "4", "1", "2", "3", "5", "--prefill-chunk", "6"}, pressure);
     check(refused.code != 0 && loaded_rows == std::vector<std::uint32_t>{6U}, "explicit chunk is never retried");
     loaded_rows.clear();
+    pressure.prefill_chunk_intermediate = 0U;
     // A backend without a qualified fallback (family data zero): the implicit default has one attempt only.
     pressure.prefill_chunk_fallback = 0U;
     const auto unqualified = run({"8", "4", "1", "2", "3", "5"}, pressure);

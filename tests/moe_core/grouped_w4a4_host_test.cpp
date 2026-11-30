@@ -6,6 +6,7 @@
 //    a scale word = inputs 16 b ..), give every live (row, output) exactly once, equal (double, same k order) to the scalar
 //    product of the canonical operands; padding rows are zero and never stored.
 #include "moe_core/grouped_w4a4.hpp"
+#include "moe_core/grouped_mxfp8.hpp"
 #include "cuda/core/arch/sm120/grouped_w4a4_layout.hpp"
 
 #include <cmath>
@@ -347,6 +348,9 @@ void measured_tile_policy() {
 
 int main() {
     admission();
+    using strix::moe_core::grouped_mxfp8::activation_exponent;
+    check(activation_exponent(0.0F) == -126 && activation_exponent(448.0F) == 0 &&
+          activation_exponent(449.0F) == 1 && activation_exponent(224.0F) == -1, "MXFP8 activation scale boundaries");
     copy_plan_terms();
     copy_extents();
     measured_tile_policy();

@@ -22,6 +22,7 @@
 #include "strix/qwen35/engine_types.hpp"
 #include "strix/session/slot_rows.hpp"
 
+namespace strix::pair { struct PairHello; }
 namespace strix::spec { class DraftRows; }
 namespace strix::core { struct LoopPlan; struct LoopAdapterPack; struct ThinkingRows; }
 
@@ -116,6 +117,7 @@ public:
 
     [[nodiscard]] const Config& config() const;
     [[nodiscard]] std::uint32_t vocab() const;
+    [[nodiscard]] pair::PairHello pair_hello(std::uint32_t protocol, std::uint32_t rank) const;
     [[nodiscard]] static constexpr std::uint32_t max_rows() { return 16U; }
     [[nodiscard]] std::uint32_t prefill_rows() const;  // widest forward_commit window (options)
     [[nodiscard]] std::uint32_t committed() const;
@@ -141,6 +143,11 @@ public:
     void commit(std::uint32_t k);  // accepts the first k rows of the last forward_rows window (0 <= k <= rows)
     // Same arithmetic, every row accepted immediately: no snapshot, no replay inputs (prefill chunks, serial decode).
     HipRowsOut forward_commit(const std::uint32_t* tokens, std::uint32_t rows, LogitRows want = LogitRows::all);
+
+    // Fixed-budget, one-rank greedy continuation. Returns the seed followed
+    // by device-fed picks and leaves the final output pending.
+    [[nodiscard]] bool supports_pipelined_decode() const noexcept;
+    [[nodiscard]] std::vector<std::uint32_t> decode_pipelined(std::uint32_t seed, std::uint32_t budget);
 
     // Multi-rank layer split (one rank runs a contiguous range; only the residual rows cross a cut: KV cache, GDN matrix and
     // conv state stay with the rank that owns the layer). forward_range(first, last, ...) is forward_commit restricted to
@@ -180,7 +187,13 @@ public:
 
     // One full-model forward over independent, contiguous groups of rows. Leading eager groups
     // append prompt rows immediately. The rest stage a window whose prefix is kept by commit_slots.
+    // A split stage uses the same packed slot forward as the whole model.
+    // A non-embedding stage imports the residual before the call; only the
+    // final stage writes picks/logits. The split uses paged exact KV.
     void configure_slots(std::uint32_t slots);
+    [[nodiscard]] std::size_t packed_slot_state_bytes(std::uint32_t rows) const;
+    void export_packed_slot(std::uint32_t slot, std::uint32_t rows, std::span<std::byte> state) const;
+    void import_packed_slot(std::uint32_t slot, std::uint32_t rows, std::span<const std::byte> state);
     void reset_slot(std::uint32_t slot);
     void release_slot(std::uint32_t slot);
     void forward_slots(std::span<const session::SlotRows> groups, std::span<const std::uint32_t> tokens,

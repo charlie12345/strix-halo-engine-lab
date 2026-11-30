@@ -28,13 +28,14 @@ struct RdnaWmma {
                                    [[maybe_unused]] float* out) {
 #if !defined(__HIP_DEVICE_COMPILE__) || STRIX_HIP_ARCH_RDNA3_LAYOUT
         const unsigned column = lane % kv::tile_rows;
-        if constexpr (F == lp::Format::bf16) {
+        if constexpr (F == lp::Format::bf16 || F == lp::Format::fp16) {
             tile::Frag fa{}, fb{};
             for (unsigned k = 0; k < kv::tile_rows; ++k) {
                 fa[k] = static_cast<unsigned short>(a(column, k));
                 fb[k] = static_cast<unsigned short>(b(column, k));
             }
-            const auto acc = tile::mma<tile::Operand::bf16>(fa, fb, tile::acc_zero());
+            constexpr auto type = F == lp::Format::bf16 ? tile::Operand::bf16 : tile::Operand::f16;
+            const auto acc = tile::mma<type>(fa, fb, tile::acc_zero());
             for (unsigned i = 0; i < 8U; ++i) out[tile::acc_row(i, lane) * kv::tile_rows + column] = acc[i];
         } else {
             constexpr int bits = F == lp::Format::int4 ? 4 : 8;
@@ -72,7 +73,7 @@ __global__ void read_kernel(lp::KvQReadContract contract, lp::KvQReadArgs args) 
 
 inline constexpr bool supports_native(lp::DeviceCaps caps, lp::MatrixClass matrix) {
     return (caps.device == lp::Device::rdna3 || caps.device == lp::Device::rdna35) && caps.supports(matrix) &&
-           (matrix == lp::MatrixClass::bf16 || matrix == lp::MatrixClass::iu8 || matrix == lp::MatrixClass::iu4);
+           (matrix == lp::MatrixClass::bf16 || matrix == lp::MatrixClass::fp16 || matrix == lp::MatrixClass::iu8 || matrix == lp::MatrixClass::iu4);
 }
 
 inline hipError_t enqueue(const lp::KvQReadArgs& args, const lp::Resolution<lp::KvQReadContract>& resolution,
@@ -82,11 +83,13 @@ inline hipError_t enqueue(const lp::KvQReadArgs& args, const lp::Resolution<lp::
     if (!kv::bind_read(contract, bound)) return hipErrorInvalidValue;
     const auto matrix = resolution.candidate.matrix;
     const bool fallback = resolution.body == lp::Body::dequant_bf16;
-    if (resolution.candidate.minimum_tier == lp::Tier::exact && (fallback || !lp::exact_storage(contract)))
+    if (resolution.candidate.minimum_tier == lp::Tier::exact && (fallback || contract.k.format == lp::Format::fp16 || contract.v.format == lp::Format::fp16 ||
+        !lp::exact_storage(contract)))
         return hipErrorNotSupported;
     const lp::Format format = fallback ? lp::Format::bf16 : contract.k.format;
     if (!fallback && (resolution.body != lp::Body::native || !kv::native_contract(contract, format) ||
         !((format == lp::Format::bf16 && matrix == lp::MatrixClass::bf16) ||
+          (format == lp::Format::fp16 && matrix == lp::MatrixClass::fp16) ||
           (format == lp::Format::int8 && matrix == lp::MatrixClass::iu8) ||
           (format == lp::Format::int4 && matrix == lp::MatrixClass::iu4)))) return hipErrorNotSupported;
     if (args.query_rows == 0U) return hipSuccess;
@@ -105,6 +108,9 @@ inline hipError_t enqueue(const lp::KvQReadArgs& args, const lp::Resolution<lp::
     const auto bytes = kv::detail::shared_bytes(values) - sizeof(kv::detail::Scratch);
     const dim3 blocks(kv::tiles(static_cast<unsigned>(args.query_rows)), static_cast<unsigned>(args.query_heads));
     switch (format) {
+        case lp::Format::fp16:
+            detail::read_kernel<lp::Format::fp16><<<blocks, 32U, bytes, stream>>>(contract, bound);
+            break;
         case lp::Format::int8:
             detail::read_kernel<lp::Format::int8><<<blocks, 32U, bytes, stream>>>(contract, bound);
             break;

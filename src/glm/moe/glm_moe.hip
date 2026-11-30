@@ -66,6 +66,7 @@ struct Args {
     float* dbg_gu;  // MoeView::debug_gate_up
     I4Experts i4;   // MoeView::i4 (fast_i4: routed slots on the W4A16 core; read only by the I4 kernel instantiations)
     strix::pair::ProducerPublish pub;  // MoeView::publish (down_kernel; the core path publishes with one more launch)
+    bool wide_down_stage = false;
     __device__ _Float16* at(unsigned pair) const {
         return reinterpret_cast<_Float16*>(ws + kOffAt) + static_cast<std::size_t>(pair) * kInter;
     }
@@ -515,7 +516,7 @@ template <int MaxR, unsigned SG, bool Pipe> constexpr std::size_t kGuSmem = std:
 // grid (kGuGroups x 32 / SG, slots, 2 matrices); FirstSlot 0 (shared included) or 1 (routed only).
 template <int MaxR, unsigned SG, unsigned FirstSlot, bool Pipe, bool I4 = false>
 __global__ __launch_bounds__(128) void gate_up_kernel(Args a) {
-    __shared__ alignas(16) unsigned char smem[kGuSmem<MaxR, SG, Pipe>];
+    alignas(16) __shared__ unsigned char smem[kGuSmem<MaxR, SG, Pipe>];
     __shared__ SlotInfo si;
     __shared__ std::uint32_t ids[kMaxRows * kTopE], mask[kMaskWords];
     const unsigned slot = blockIdx.y + FirstSlot;
@@ -666,7 +667,7 @@ constexpr std::size_t kRsSmem = kGuSmem<MaxR, SG, Pipe> > kRouterSmem ? kGuSmem<
 // grid kRouterCtas + kGuGroups x 32 / SG x 2 (the shared expert's gate/up, slot 0).
 template <int MaxR, unsigned SG, bool Pipe>
 __global__ __launch_bounds__(128) void router_shared_kernel(Args a) {
-    __shared__ alignas(16) unsigned char smem[kRsSmem<MaxR, SG, Pipe>];
+    alignas(16) __shared__ unsigned char smem[kRsSmem<MaxR, SG, Pipe>];
     __shared__ SlotInfo si;
     if (blockIdx.x < kRouterCtas) {
         router_cta(a, smem);
@@ -687,7 +688,7 @@ __global__ __launch_bounds__(128) void router_shared_kernel(Args a) {
 // row stride 2048 each) and publishes with kDnGroups / 2 arrivals. Every element's sum order is that of Part 0.
 template <int MaxR, bool Pipe, bool I4 = false, unsigned Part = 0>
 __global__ __launch_bounds__(128) void down_kernel(Args a) {
-    __shared__ _Float16 xs[MaxR * kInter];
+    alignas(16) __shared__ _Float16 xs[MaxR * kInter];
     __shared__ WideV4 rowbuf[4 * kRowbufStride<Pipe>];
     __shared__ float fin[MaxR * 256];
     __shared__ SlotInfo si;
@@ -707,7 +708,8 @@ Args make_args(const MoeView& v, bool router) {
         throw std::invalid_argument("glm moe: shared expert must be 4096 -> 1024 -> 4096 at K4 or K6");
     auto* ws = static_cast<unsigned char*>(v.ws.base);
     float* logits = v.logits != nullptr ? v.logits : reinterpret_cast<float*>(ws + kOffLogits);
-    return {v.rows, v.y, v.router_w, v.bias, v.ids, v.weights, logits, v.experts, v.shared, v.out, ws, v.debug_gate_up, v.i4, v.publish};
+    return {v.rows, v.y, v.router_w, v.bias, v.ids, v.weights, logits, v.experts, v.shared, v.out, ws, v.debug_gate_up,
+            v.i4, v.publish, strix::moe_core::decode_wide_down_stage(v.rows)};
 }
 
 // SG (library splits per gate_up CTA; bitwise at every value). Default = the measurement (node 0, cold synthetic

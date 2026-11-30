@@ -424,7 +424,7 @@ void effective_config() {
     check(text.find("\"reason\"") != std::string::npos && text.find("pending") != std::string::npos, "effective config carries reasons and pending rows");
     const auto cli = qo::effective_config_json(one({}, qo::Entry::cli));
     check(at(strix::serve::parse_json(cli), "serve_differences").as_array().empty(), "cli names no serve differences");
-    // Shared --kv toggle: BF16 is the only KV path here; every entry prints it, fp8 is refused by name.
+    // Shared --kv toggle: native BF16 and an explicit resident FP16 candidate.
     check(at(at(j, "kv"), "precision").as_string() == "bf16" && at(at(j, "kv"), "source").as_string() == "native",
           "effective config: native BF16 KV");
     check(at(at(strix::serve::parse_json(qo::effective_config_json(one({"--kv", "bf16"}, qo::Entry::cli))), "kv"), "source")
@@ -432,6 +432,17 @@ void effective_config() {
     std::string refused;
     try { (void)one({"--kv", "fp8"}, qo::Entry::serve); } catch (const std::invalid_argument& e) { refused = e.what(); }
     check(refused.starts_with("qwen-cuda: --kv fp8 refused: this engine has no fp8 KV path"), "--kv fp8 refused: " + refused);
+    const auto bf16 = one({"--profile", "fast", "--qsa-mma", "off"}, qo::Entry::serve);
+    const auto fp16 = one({"--profile", "fast", "--qsa-mma", "off", "--kv", "fp16"}, qo::Entry::serve);
+    check(fp16.config.qsa_kv_fp16 && fp16.kv.word() == "fp16" &&
+          fp16.contract.ends_with(";kv=qwen-cuda-kv-fp16-rne-v1"), "FP16 resident storage receipt");
+    check(qo::numerical_identity(fp16.config).hash != qo::numerical_identity(bf16.config).hash,
+          "FP16 resident storage uses a separate snapshot target");
+    for (const Args& args : {Args{"--profile", "exact", "--kv", "fp16"}, Args{"--profile", "fast", "--kv", "fp16"}}) {
+        bool rejected = false;
+        try { (void)one(args, qo::Entry::serve); } catch (const std::invalid_argument&) { rejected = true; }
+        check(rejected, "FP16 resident storage rejects EXACT and BF16 MMA composition");
+    }
 }
 
 void route_governors() {

@@ -245,6 +245,9 @@ struct CohortDecoder::Lane {
     [[nodiscard]] std::uint64_t prompt_left() const {
         return request.prompt.size() - (whole ? 0U : 1U) - prompt_read;
     }
+    [[nodiscard]] bool needs_prefix_checkpoint() const {
+        return !share_done && prompt_read < share_at;
+    }
 };
 
 // One regime of CohortConfig::round_arms: the selector of rounds with the same decoding lane count.
@@ -937,7 +940,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
             const auto& l = lanes_[i];
             if (!l || l->prompt_left() == 0) continue;
             const auto rows = l->prompt_left();
-            const bool fresh = l->prompt_read == l->prompt_start && rows <= fwd.prompt_rows;
+            const bool fresh = l->prompt_read == l->prompt_start && rows <= fwd.prompt_rows && !l->needs_prefix_checkpoint();
             const bool group_candidate = group_before_ride && fresh && l->prompt_start == 0 &&
                 rows <= capacity.burst_rows && rows <= capacity.member_rows && rows < config_.prompt_group.short_rows;
             ride[i] = l->riding || (decoder_live && fresh && !group_candidate) ? 1 : 0;
@@ -1042,7 +1045,10 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         const std::uint64_t want = group_window != 0U ? group_window : burst_follow && wide
             ? std::uint64_t{full_slice} * passes : std::min<std::uint64_t>(units[0] * passes, gap_room);
         const bool head_first = wide || group_window != 0U;
-        if (capacity.members >= 2U && h.prompt_start == 0 && h.prompt_read == 0 && h.prompt_left() <= head_rows) {
+        // A whole-prompt group cannot capture a state at an intermediate boundary. Let the ordinary slice stop there
+        // so requests already waiting for the checkpoint can restore it in the next admission round.
+        if (capacity.members >= 2U && !h.needs_prefix_checkpoint() && h.prompt_start == 0 && h.prompt_read == 0 &&
+            h.prompt_left() <= head_rows) {
             auto& others = round.others;
             others.clear();
             for (std::size_t i = 0; i < lanes_.size(); ++i) {
@@ -1068,7 +1074,10 @@ void CohortDecoder::step(std::uint64_t external_queued) {
                 candidates.push_back(c);
             };
             offer(head);
-            for (const auto i : others) offer(i);
+            for (const auto i : others) {
+                if (lanes_[i]->needs_prefix_checkpoint()) break;
+                offer(i);
+            }
             PrefillGroupPolicy policy = config_.prompt_group;
             policy.max_rows = static_cast<std::uint32_t>(std::min<std::uint64_t>(policy.max_rows, want));
             plan_prefill_group(candidates, policy, PrefillGroupCost{}, std::numeric_limits<double>::infinity(),
@@ -1397,11 +1406,11 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         for (const auto& s : step_lanes) waiting += s.prompt ? 1U : 0U;
         std::fprintf(stderr,
                      "cohort-trace step %llu start_ms %.3f idle_ms %.3f prompt_rows %llu prompt_ms %.3f decode_lanes %zu "
-                     "decode_ms %.3f step_ms %.3f prompts_waiting %zu debt_ms %.3f mixed_prompt_rows %u\n",
+                     "decode_ms %.3f step_ms %.3f prompts_waiting %zu debt_ms %.3f mixed_prompt_rows %u grouped_members %zu\n",
                      static_cast<unsigned long long>(steps_), step_start_ms,
                      last_step_end_ms_ > 0.0 ? step_start_ms - last_step_end_ms_ : 0.0,
                      static_cast<unsigned long long>(prompt_rows), prompt_ms, decode_lanes, decode_ms,
-                     end - step_start_ms, waiting, planner_.debt_ms(), rider_rows);
+                     end - step_start_ms, waiting, planner_.debt_ms(), rider_rows, group.size() > 1U ? group.size() : 0U);
         last_step_end_ms_ = end;
     };
     if (run.empty() && !riders.empty()) {  // no decode round this step (lone-lane speculation): the riders alone

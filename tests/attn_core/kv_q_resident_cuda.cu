@@ -75,9 +75,12 @@ void fixture(kv::Form form, unsigned dims, unsigned heads, bool native, cudaStre
     requests.data[1].read.output.data = o.data + std::size_t{heads} * dims;
 
     const auto op = kv::operand(form);
-    const lp::KvQReadContract contract{{lp::Format::fp32}, op, op, lp::Accumulate::fp32,
+    const bool int8 = form == kv::Form::int8_token;
+    const auto accumulation = int8 ? lp::Accumulate::i32_then_fp32 : lp::Accumulate::fp32;
+    const lp::KvQReadContract contract{{lp::Format::fp32}, op, op, accumulation,
                                       lp::Rounding::nearest_even_saturate, lp::Format::fp32};
-    const auto matrix = form == kv::Form::nvfp4_g16_row ? lp::MatrixClass::nvfp4 : lp::MatrixClass::fp8_e4m3;
+    const auto matrix = int8 ? lp::MatrixClass::int8 :
+        form == kv::Form::nvfp4_g16_row ? lp::MatrixClass::nvfp4 : lp::MatrixClass::fp8_e4m3;
     lp::Candidate<lp::KvQReadContract> candidate{};
     candidate.contract = contract;
     candidate.matrix = matrix;
@@ -248,6 +251,7 @@ int main() {
     cudaStream_t stream{};
     check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     for (const bool native : {false, true}) {
+        fixture(kv::Form::int8_token, 128U, 3U, native, stream);
         fixture(kv::Form::e4m3_e8m0_g32, 128U, 3U, native, stream);
         fixture(kv::Form::nvfp4_g16_row, 256U, 6U, native, stream);
     }

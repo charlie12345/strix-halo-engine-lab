@@ -48,7 +48,7 @@ enum class RouteReason : std::uint8_t { none, session, prefix, load };
 class ReplicaRouter {
 public:
     static constexpr std::size_t kMaxReplicas = 64;
-    explicit ReplicaRouter(std::size_t replicas, std::size_t affinity_entries = 4096, std::size_t block_bytes = 1024);
+    explicit ReplicaRouter(std::size_t replicas, std::size_t affinity_entries = 4096, std::size_t block_bytes = 1024, bool work_aware = false);
 
     // Returns the replica index, or kNoReplica. states.size() must equal replicas().
     std::size_t place(const RouteRequest& request, std::span<const ReplicaState> states);
@@ -73,6 +73,7 @@ private:
     mutable std::mutex mutex_;
     std::size_t block_bytes_;
     std::vector<std::uint64_t> inflight_;
+    std::vector<std::uint64_t> inflight_tokens_;  // allocated only for work-aware placement
     std::vector<Session> sessions_;
     std::vector<Chain> chains_;
     RouteReason last_reason_ = RouteReason::none;

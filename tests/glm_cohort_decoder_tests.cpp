@@ -192,6 +192,32 @@ struct Engine : FakeGlm {
     }
 };
 
+// The grouped prompt pass (EngineOps::prefill_mtp_group): one call for several whole prompts; each member's state and
+// seed are those of its prefill_mtp(slot, prompt, 0, last) (the engine contract), so ids must still equal solo runs.
+struct GroupEngine : Engine {
+    using Engine::Engine;
+    std::uint64_t group_calls = 0, grouped_members = 0, group_rows = 0, max_rows = 64;
+    bool supported = true, member_ok = true;
+    [[nodiscard]] bool prefill_group_supported() const { return supported; }
+    [[nodiscard]] std::uint64_t prefill_group_rows() const { return max_rows; }
+    void prefill_mtp_group(std::span<const std::uint32_t> slots, std::span<const std::span<const std::uint32_t>> prompts,
+                           std::span<std::uint32_t> firsts) {
+        std::string s = "group";
+        std::uint64_t rows = 0;
+        for (std::size_t i = 0; i < slots.size(); ++i) {
+            s += " " + std::to_string(slots[i]) + ":" + std::to_string(prompts[i].size());
+            if (!ctx.at(slots[i]).empty() || (chunk_rows != 0U && prompts[i].size() > chunk_rows)) member_ok = false;
+            rows += prompts[i].size();
+        }
+        note(s);
+        if (rows > max_rows) member_ok = false;
+        ++group_calls;
+        grouped_members += slots.size();
+        group_rows += rows;
+        for (std::size_t i = 0; i < slots.size(); ++i) firsts[i] = Engine::prefill_mtp(slots[i], prompts[i], 0U, true);
+    }
+};
+
 std::vector<std::uint32_t> solo(const sv::CohortRequest& r) {
     std::vector<std::uint32_t> c = r.prompt, out;
     while (out.size() < r.max_tokens) {
@@ -355,6 +381,79 @@ std::uint64_t run_pair(std::uint32_t n, std::uint32_t kmax, bool local = true, b
     return messages;
 }
 
+// Grouped prompt admission: requests that are ready together share one prefill_mtp_group call (STRIX_SERVE_PREFILL_GROUP
+// on); ids equal solo runs; every member is a whole prompt of at most one chunk; off (the GLM default) = no group call;
+// an engine without the grouped MTP bootstrap reports one member (no grouping).
+void run_group(std::uint32_t n, std::uint32_t chunk, bool on, bool supported = true) {
+    const std::string name = "group n=" + std::to_string(n) + " chunk=" + std::to_string(chunk) + (on ? " on" : " off") +
+                             (supported ? "" : " unsupported");
+    std::cerr << name << '\n';
+    GroupEngine eng(8, chunk);
+    eng.supported = supported;
+    const auto cc = config(3U, chunk);
+    auto backend = gs::make_glm_cohort(eng, cc);
+    auto sched = gs::glm_cohort_scheduling(cc);
+    check(!sched.prompt_group.groups(), name + ": grouping is off by default for GLM");
+    check(sched.prompt_group.short_rows == gs::kGroupShortRows, name + ": the GLM short-prompt limit");
+    if (on) sched.prompt_group.mode = sv::PrefillGroupPolicy::Mode::automatic;
+    sv::CohortDecoder dec(*backend, std::move(sched));
+    const auto reqs = requests(n);
+    for (const auto& r : reqs) dec.submit(r);
+    dec.run();
+    check_results(dec.take_finished(), reqs, name);
+    check(eng.chunk_ok, name + ": solo prefill calls start at multiples of the chunk");
+    check(eng.member_ok, name + ": a group member is a fresh whole prompt of one chunk within the pass rows");
+    check(eng.last_flags == n, name + ": one seeded bootstrap per prompt");
+    const bool expect = on && supported && n >= 2U;
+    if (expect) check(eng.group_calls != 0U && eng.grouped_members >= 2U * eng.group_calls, name + ": prompts ran grouped");
+    else check(eng.group_calls == 0U, name + ": no group call");
+    std::cerr << "  group calls " << eng.group_calls << ", members " << eng.grouped_members << ", prefill calls "
+              << eng.prefill_calls << std::endl;
+}
+
+// The grouped pass on the pair: rank 1 replays the same group call (ReplicatedCohort / follow_cohort).
+void run_group_pair(std::uint32_t n) {
+    const std::string name = "group pair n=" + std::to_string(n);
+    std::cerr << name << '\n';
+    auto wire = std::make_shared<Wire>();
+    QueueTransport t0(wire, 0), t1(wire, 1);
+    GroupEngine e0(8, 16), e1(8, 16);
+    const auto cc = config(3U, 16U);
+    auto b0 = gs::make_glm_cohort(e0, cc);
+    auto b1 = gs::make_glm_cohort(e1, cc);
+    sv::ReplicaOptions options;
+    options.local_ops = true;
+    options.collective_reads = true;
+    std::string follower_error;
+    std::thread follower([&] {
+        try {
+            (void)sv::follow_cohort(*b1, t1, options);
+        } catch (const std::exception& e) {
+            follower_error = e.what();
+        }
+    });
+    std::vector<sv::CohortResult> res;
+    const auto reqs = requests(n);
+    try {
+        sv::ReplicatedCohort rep(*b0, t0, options);
+        auto sched = gs::glm_cohort_scheduling(cc);
+        sched.prompt_group.mode = sv::PrefillGroupPolicy::Mode::automatic;
+        sv::CohortDecoder dec(rep, std::move(sched));
+        for (const auto& r : reqs) dec.submit(r);
+        dec.run();
+        res = dec.take_finished();
+        rep.close();
+    } catch (const std::exception& e) {
+        check(false, name + ": rank 0 threw " + e.what());
+        t0.abort("rank 0 failed");
+    }
+    follower.join();
+    check(follower_error.empty(), name + ": rank 1 finished cleanly (" + follower_error + ")");
+    check_results(res, reqs, name);
+    check(e0.group_calls != 0U, name + ": prompts ran grouped on the pair");
+    check(e0.log == e1.log, name + ": both ranks made the same calls (group calls included)");
+}
+
 }  // namespace
 
 // Prompt pacing (glm_cohort_scheduling): the lead's PrefillInterleave base owes ONE decode round per prompt chunk, so
@@ -398,6 +497,13 @@ int main() {
             run_single(n, 0U, 4U);
             run_single(n, 3U, 4U, false);
         }
+        for (const std::uint32_t n : {1U, 2U, 4U, 8U}) {
+            run_group(n, 16U, true);
+            run_group(n, 0U, true);
+            run_group(n, 16U, false);
+            run_group(n, 16U, true, false);
+        }
+        for (const std::uint32_t n : {2U, 8U}) run_group_pair(n);
         for (const std::uint32_t n : {1U, 4U, 8U}) {
             const auto local = run_pair(n, 3U);
             const auto flush = run_pair(n, 3U, false);

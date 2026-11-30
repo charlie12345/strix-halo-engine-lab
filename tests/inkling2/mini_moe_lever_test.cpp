@@ -78,7 +78,8 @@ void test_exact_decode_launch_switches() {
         strix::env_arms::set_env(key, saved);
         require(on && off, key);
     };
-    check("STRIX_MOE_TAIL", [] { return mini::mini_moe_tail_switch(true); });
+    static_assert(mini::kMiniMoeTailDefault, "the MoE tail is on by default on every backend");
+    check("STRIX_MOE_TAIL", [] { return mini::mini_moe_tail_switch(); });
     check("STRIX_RESIDUAL_BANK_BATCH", mini::mini_residual_bank_batch_switch);
 }
 

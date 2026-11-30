@@ -97,6 +97,7 @@ public:
     std::uint32_t sample_row(std::uint32_t lane, std::uint32_t row, TokenSampler& sampler,
                              std::uint64_t position) override;
     void commit(std::span<const std::uint32_t> accept) override;
+    void discard_verify() override;
     void release(std::uint32_t lane) override;
     // Optional hooks. Device drafts and the group capacity / route class are rank 0 queries (drafts reach rank 1 as
     // verify rows; a pair engine reports the capacity both ranks agreed, serve::agree_prefill_group); with

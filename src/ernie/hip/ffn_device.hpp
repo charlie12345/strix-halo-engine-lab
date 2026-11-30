@@ -24,7 +24,9 @@
 #include "ernie/hip/device_layer.hpp"
 #include "ernie/hip/step_clock.hpp"
 
-#include "core/dense_linear.hpp"
+#include "core/dense_pair_rows_hip.hpp"
+#include "exec/hip_decode_small_ops.hpp"
+#include "ops/glu/softcapped_projection.hpp"
 #include "core/fma_bf16_rows.hpp"
 #include "moe_core/grouped_row_image.hpp"
 #include "moe_core/expert_rows_plan.hpp"
@@ -158,7 +160,7 @@ public:
         : FfnLayer(w, target_layer_prefix(layer), layer_has_moe(layer), scratch, route_scale) {}
     // The same branch bound to the tensors under `prefix` ("model.layers.L." or the drafter's "model.mtp.I.").
     FfnLayer(Weights& w, const std::string& prefix, bool moe, FfnScratch& scratch, float route_scale = 1.0F)
-        : sc_(&scratch), moe_(moe), fast_tile_(w.decoded_tile()) {
+        : sc_(&scratch), moe_(moe), grouped_experts_(w.grouped_experts()) {
         const auto t0 = std::chrono::steady_clock::now();
         if (!moe_) {
             dense_ = Triple{&w.matrix(prefix + "mlp.gate_proj.weight"), &w.matrix(prefix + "mlp.up_proj.weight"),
@@ -280,7 +282,7 @@ private:
     };
     static constexpr unsigned kTileMin = kFfnTileMin, kGroupedCap = 256U;  // kGroupedCap: rows per grouped expert tile
     static constexpr unsigned kSweepChunk = 128U;                           // rows per chunk of the row-sweep expert path
-    bool grouped_images() const { return fast_tile_ && expert_format_ == wd::Format::mxfp4_b32; }
+    bool grouped_images() const { return grouped_experts_ && expert_format_ == wd::Format::mxfp4_b32; }
     // FFN_EXPERT_TILE (fixtures) forces a tile (1 = slot path, 4 / 8 / 16); else the shared policy (expert_rows_plan.hpp).
     unsigned pick_tile(unsigned rows) const {
         if (expert_tile_ != 0U) return expert_tile_ == 1U ? 0U : expert_tile_;
@@ -299,15 +301,30 @@ private:
         return p;
     }
 
-    // gate / up projections, SiTU, down: the host `glu` lambda (every projection stored BF16, activation stored BF16).
-    hipError_t glu(const Triple& t, const float* in, unsigned n, float* g, float* u, float* a, float* out, hipStream_t s) {
-        const std::size_t width = t.w1->view.outputs;
-        if (auto st = linear<true>(*t.w1, in, g, n, s); st != hipSuccess) return st;
-        if (auto st = linear<true>(*t.w3, in, u, n, s); st != hipSuccess) return st;
+    using Activation = ops::glu::SoftcappedProjection<moe::declared_math::DeclaredGluMath>;
+    static constexpr Activation kActivation{model::nearest_float(data::moe::activation_situ_beta),
+                                            model::nearest_float(data::moe::activation_situ_linear_beta)};
+
+    static hipError_t activate(const float* gate, const float* up, float* output, std::size_t n, hipStream_t stream) {
         ops::glu::launch_softcapped_swiglu<moe::declared_math::DeclaredGluMath, ops::glu::Round::bf16>(
-            g, u, std::size_t{n} * width, model::nearest_float(data::moe::activation_situ_beta),
-            model::nearest_float(data::moe::activation_situ_linear_beta), a, s);
-        if (auto st = hipGetLastError(); st != hipSuccess) return st;
+            gate, up, n, kActivation.gate_cap, kActivation.up_cap, output, stream);
+        return hipGetLastError();
+    }
+
+    // Gate / up projections, SiTU, down. The two dot stores and the activation retain their BF16 boundaries.
+    hipError_t glu(const Triple& t, const float* in, unsigned n, float* g, float* u, float* a, float* out, hipStream_t s) {
+        const auto& gate = *t.w1;
+        const auto& up = *t.w3;
+        const bool fuse = exec::hip_decode::fuse_small_ops(exec::hip_decode::small_ops_enabled(), n) &&
+                          gate.format == up.format && gate.view.inputs == up.view.inputs &&
+                          gate.view.outputs == up.view.outputs && gate.view.row_bytes == up.view.row_bytes;
+        const auto status = exec::hip_decode::dispatch_small_ops(fuse,
+            [&] { return dl::enqueue_pair_rows(gate.format, gate.view, up.view, in, a, kActivation, s); },
+            [&] { return exec::hip_decode::submit_leaves(hipSuccess,
+                [&] { return linear<true>(gate, in, g, n, s); },
+                [&] { return linear<true>(up, in, u, n, s); },
+                [&] { return activate(g, u, a, std::size_t{n} * gate.view.outputs, s); }); });
+        if (status != hipSuccess) return status;
         return linear<true>(*t.w2, a, out, n, s);
     }
 
@@ -347,12 +364,26 @@ private:
         }
         step_begin(clock_, Step::ffn_pre, s);
         if (auto st = linear<true>(*fc1_, x, sc.latent, n, s); st != hipSuccess) return st;
-        if (auto st = linear<false>(*gate_sel_, x, sc.logits_sel, n, s); st != hipSuccess) return st;
-        if (auto st = linear<false>(*gate_mix_, x, sc.logits_mix, n, s); st != hipSuccess) return st;
-        // Route on the device: ids ascending per row, weights of that order (the host route's bits).
-        if (auto st = moe_core::enqueue_route_wave_split_summed<kFfnRoute, RouteMath, true>(
-                sc.logits_sel, sc.logits_mix, bias_dev_, gain_dev_, renorm_floor(), policy_.scale, sc.ids, sc.weights, n, s);
-            st != hipSuccess) return st;
+        const bool fuse = exec::hip_decode::fuse_small_ops(exec::hip_decode::small_ops_enabled(), n);
+        namespace hip_decode = exec::hip_decode;
+        const auto& select = *gate_sel_;
+        const auto& mix = *gate_mix_;
+        const bool fuse_router = fuse && select.format == mix.format && select.view.inputs == mix.view.inputs &&
+                                 select.view.outputs == mix.view.outputs && select.view.row_bytes == mix.view.row_bytes;
+        const auto route = hip_decode::dispatch_small_ops(fuse_router, [&] {
+            return hip_decode::submit_leaves(hipSuccess,
+                [&] { return dl::enqueue_pair_rows(select.format, select.view, mix.view, x, sc.logits_sel,
+                                                   moe_core::SplitSummedScoreStore<RouteMath>{}, s); },
+                [&] { return moe_core::enqueue_route_wave_summed_scores<kFfnRoute, RouteMath, true>(
+                    sc.logits_sel, bias_dev_, gain_dev_, renorm_floor(), policy_.scale, sc.ids, sc.weights, s); });
+        }, [&] {
+            return hip_decode::submit_leaves(hipSuccess,
+                [&] { return linear<false>(select, x, sc.logits_sel, n, s); },
+                [&] { return linear<false>(mix, x, sc.logits_mix, n, s); },
+                [&] { return moe_core::enqueue_route_wave_split_summed<kFfnRoute, RouteMath, true>(
+                    sc.logits_sel, sc.logits_mix, bias_dev_, gain_dev_, renorm_floor(), policy_.scale, sc.ids, sc.weights, n, s); });
+        });
+        if (route != hipSuccess) return route;
         last_n_ = n;
         // Experts: one launch per projection kind over the n * 10 (row, expert) slots; slot = row * 10 + rank.
         const unsigned slots = n * kTopK;
@@ -375,7 +406,12 @@ private:
         }
         step_end(clock_, s);  // ffn_pre: fc1, router, route, plan
         step_begin(clock_, Step::experts, s);
-        if (grouped) {
+        const bool fuse_slot_activation = fuse && !grouped && tile == 0U;
+        if (fuse_slot_activation) {
+            const dl::SlotRows up{{table_[0], table_[1]}, {nullptr, nullptr}, kLatent, kExpertWidth, kTopK, row_bytes};
+            if (auto st = dl::enqueue_slot_gate_up(expert_format_, up, slots, sc.ids, sc.latent, sc.ea, kActivation, s);
+                st != hipSuccess) return st;
+        } else if (grouped) {
             // gate / up on the BF16 image of the latent rows (exact: the latent is stored BF16-rounded); rows land in plan order
             if (auto st = core::fma_rows::enqueue_bf16_operand_image(sc.latent, kLatent, n, sc.latent_image, s); st != hipSuccess)
                 return st;
@@ -388,10 +424,10 @@ private:
                 st != hipSuccess)
                 return st;
         }
-        ops::glu::launch_softcapped_swiglu<moe::declared_math::DeclaredGluMath, ops::glu::Round::bf16>(
-            sc.eg, sc.eu, std::size_t{slots} * kExpertWidth, model::nearest_float(data::moe::activation_situ_beta),
-            model::nearest_float(data::moe::activation_situ_linear_beta), sc.ea, s);
-        if (auto st = hipGetLastError(); st != hipSuccess) return st;
+        if (!fuse_slot_activation) {
+            if (auto st = activate(sc.eg, sc.eu, sc.ea, std::size_t{slots} * kExpertWidth, s); st != hipSuccess)
+                return st;
+        }
         if (grouped) {
             // down on the image of the activated rows (plan order); rows land at their flat slot, as the sweep stores them
             if (auto st = core::fma_rows::enqueue_bf16_operand_image(sc.ea, kExpertWidth, slots, sc.slot_image, s); st != hipSuccess)
@@ -421,7 +457,7 @@ private:
 
     FfnScratch* sc_;
     StepClock* clock_ = nullptr;
-    bool moe_, fast_tile_;  // fast_tile_: the decoded_tile lever of the weights (FAST / TURBO; never set in EXACT)
+    bool moe_, grouped_experts_;
     double load_seconds_ = 0.0;
     Triple dense_{}, shared_{};
     wd::Format expert_format_ = wd::Format::mxfp4_b32;

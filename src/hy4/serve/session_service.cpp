@@ -130,11 +130,40 @@ Options parse_options(std::span<const std::string> arguments) {
             o.slots = number<std::uint32_t>(a, value());
             if (o.slots == 0U) throw std::invalid_argument("--slots must be >= 1");
             o.slots_given = true;
-        } else if (a == "--help" || a == "-h") o.help = true;
+        } else if (a == "--pair-cut") {
+            o.pair_cut = number<std::uint32_t>(a, value());
+            if (o.pair_cut == 0U) throw std::invalid_argument("--pair-cut must be positive");
+        } else if (a == "--rank") {
+            o.pair_rank = number<unsigned>(a, value());
+            if (*o.pair_rank > 1U) throw std::invalid_argument("--rank expects 0 or 1");
+        } else if (a == "--pair-port") {
+            o.pair_port = number<std::uint16_t>(a, value());
+            if (o.pair_port == 0U) throw std::invalid_argument("--pair-port must be positive");
+        } else if (a == "--peer") o.peer = value();
+        else if (a == "--transport") {
+            o.transport = value();
+            if (o.transport != "tcp" && o.transport != "usb4auto")
+                throw std::invalid_argument("--transport expects tcp or usb4auto");
+        } else if (a == "--prefix-cache-mb") o.prefix_cache_mb = number<std::uint32_t>(a, value());
+        else if (a == "--sessions") o.sessions = true;
+        else if (a == "--help" || a == "-h") o.help = true;
         else throw std::invalid_argument("unknown hy4_flash option: " + a + " (see --help)");
     }
     if (o.slots > 1U && !o.dfly.empty() && o.dfly != "off")
         throw std::invalid_argument("--dfly FILE or beside requires --slots 1");
+    if (o.pair_cut != 0U) {
+        if (!o.pair_rank || o.slots < 2U || o.slots > 8U || o.prompt_rows.value_or(0U) != 0U)
+            throw std::invalid_argument("Hy4 pair requires --rank 0|1, --slots 2..8 and verify-row prefill");
+        if (o.profile.profile.value_or(::strix::profile::Name::standard) != ::strix::profile::Name::standard ||
+            o.head_q8.value_or(false))
+            throw std::invalid_argument("Hy4 pair requires the exact profile and head");
+        if (o.transport == "tcp" && *o.pair_rank == 1U && o.peer.empty())
+            throw std::invalid_argument("TCP rank 1 needs --peer HOST");
+        if (o.sessions && o.prefix_cache_mb == 0U)
+            throw std::invalid_argument("--sessions requires --prefix-cache-mb");
+    } else if (o.pair_rank || !o.peer.empty() || !o.transport.empty() || o.prefix_cache_mb != 0U || o.sessions) {
+        throw std::invalid_argument("pair flags require --pair-cut");
+    }
     return o;
 }
 
@@ -181,6 +210,12 @@ sv::Json effective_config(const Options& options, const PackFacts& pack) {
     values.set("max_tokens", entry(sv::Json(std::uint64_t{options.max_tokens}), origin(options.max_tokens_given, "builtin")));
     values.set("model_id", entry(sv::Json(options.model_id), origin(options.model_id_given, "builtin")));
     values.set("slots", entry(sv::Json(std::uint64_t{options.slots}), origin(options.slots_given, "builtin")));
+    if (options.pair_cut != 0U) {
+        values.set("pair_cut", entry(sv::Json(std::uint64_t{options.pair_cut}), "cli"));
+        values.set("rank", entry(sv::Json(std::uint64_t{options.pair_rank.value()}), "cli"));
+        values.set("prefix_cache_mb", entry(sv::Json(std::uint64_t{options.prefix_cache_mb}), "pair"));
+        values.set("sessions", entry(sv::Json(options.sessions), "pair"));
+    }
     auto dialect = sv::Json::object();
     dialect.set("suffix", sv::Json(pack.dialect.suffix));
     dialect.set("efforts", strings(pack.dialect.efforts));
@@ -196,14 +231,16 @@ sv::Json effective_config(const Options& options, const PackFacts& pack) {
     auto sampling = sv::Json::object();
     sampling.set("default", sv::Json("greedy (exact)"));
     sampling.set("policy", sv::Json("greedy"));
-    sampling.set("engine_samples", sv::Json(false));
+    sampling.set("engine_samples", sv::Json(options.pair_cut != 0U));
     auto card = sv::Json::object();
     card.set("temperature", sv::Json(pack.card_temperature));
     card.set("top_p", sv::Json(pack.card_top_p));
     card.set("top_k", sv::Json(pack.card_top_k));
     sampling.set("card", entry(std::move(card), pack.card_from_pack ? "pack general.sampling" : "builtin generation_config.json"));
-    sampling.set("rule", sv::Json("the card values are the model's generation_config; they apply only when the client sends them and the engine "
-                                  "samples; until then a request with temperature > 0 runs greedy and the response says so (shared api.cpp)"));
+    sampling.set("rule", sv::Json(options.pair_cut != 0U
+        ? "the shared HTTP sampler uses the layer pair's final logits"
+        : "the card values are the model's generation_config; they apply only when the client sends them and the engine "
+          "samples; until then a request with temperature > 0 runs greedy and the response says so (shared api.cpp)"));
     request.set("sampling", std::move(sampling));
 
     auto serve_only = sv::Json::array();
@@ -223,12 +260,13 @@ sv::Json effective_config(const Options& options, const PackFacts& pack) {
     out.set("values", std::move(values));
     out.set("request", std::move(request));
     out.set("serve_only", std::move(serve_only));
-    const auto resolved = profile::resolve({profile::Device::unknown, profile::Topology::one_node, ctx}, options.profile);
+    const auto topology = options.pair_cut ? profile::Topology::pair : profile::Topology::one_node;
+    const auto resolved = profile::resolve({profile::Device::unknown, topology, ctx}, options.profile);
     out.set("profile", sv::parse_json(resolved->resolution.json()));
     // The decode route the native rank resolves for a whole-model request (one node): the same shared decision.
     ::strix::hy4::SpeculationRun run;
     run.block_in_pack = pack.next_token_block;
-    run.no_mtp = options.no_mtp;
+    run.no_mtp = options.no_mtp || options.pair_cut != 0U;
     run.environment = ::strix::envcfg::text(::strix::session::speculation_environment);
     const auto decision = ::strix::hy4::speculation(run);
     auto speculation = sv::Json::object();
@@ -275,6 +313,9 @@ const char* usage() {
            "  --no-mtp                  plain decode instead of the exact speculative default (also STRIX_MTP=0)\n"
            "  --dfly FILE|beside|off    override automatic DFly2 discovery beside the pack\n"
            "  --slots N                 concurrent requests on one forward (default 1; N > 1: MTP chain per lane, no DFly2)\n"
+           "  --pair-cut L --rank 0|1   exact layer pair with 2..8 slots and verify-row prefill\n"
+           "  --transport usb4auto|tcp --peer HOST --pair-port N\n"
+           "  --prefix-cache-mb N [--sessions]  pair lane retention budget\n"
            "  --print-effective-config  print the effective values and the serve-only levers, then exit\n";
 }
 
@@ -320,6 +361,7 @@ void install_session_service(sv::ServiceFactories& factories, SessionAssetLoader
         q.phase = md::Phase::decode;
         md::admit(resolve_pair_placement(s.description, q), md::Executor::engine);
         auto assets = loader(p.options, p.pack);
+        if (assets.pair) return std::move(assets.pair);
         if ((!assets.engine && !assets.cohort) || !assets.tokenizer)
             throw std::logic_error("incomplete Hy4 serve assets");
         if (assets.cohort) return std::make_unique<CohortService>(p, std::move(assets));

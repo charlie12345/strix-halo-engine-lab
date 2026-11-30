@@ -1,12 +1,17 @@
 // Host check of the microscaled R1 decode geometry: for every backend geometry, the gate_up and down_combine grids
 // store each output column exactly once, from its own weight row(s), and never read past the matrix. The per-row
-// arithmetic does not depend on the column count (dot_rows keeps one accumulator per row), so this coverage is the
-// whole invariant that a change of rows per wave can break.
+// arithmetic keeps one accumulator per weight row. The paired down reference also checks the staged BF16 tail and
+// stable expert combination bitwise.
 #include "moe_core/microscaled_r1.hpp"
 
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
 namespace {
@@ -142,6 +147,112 @@ bool check_union_stage_format(unsigned chunk) {
     return r1::union_stage_bytes<F, 4U>(chunk + 1U) == 0U && r1::union_stage_bytes<F, 4U>(0U) == 0U;
 }
 
+float widen(std::uint16_t bits) {
+    return std::bit_cast<float>(std::uint32_t{bits} << 16U);
+}
+
+// The incumbent lane chains and butterfly. A staged tail changes only the activation address.
+template <MatrixFormat F>
+float project(const r1::packed::PackedOperand<F>& weights, unsigned column, const std::uint16_t* input,
+              const std::uint16_t* staged, unsigned start, unsigned width) {
+    using Operand = r1::packed::PackedOperand<F>;
+    constexpr unsigned chunk = Operand::kLaneValues;
+    std::array<float, 32> lanes{};
+    const auto address = weights.tile16_address(column, 0U);
+    for (unsigned lane = 0; lane < lanes.size(); ++lane) {
+        for (unsigned k = lane * chunk; k < width; k += 32U * chunk) {
+            for (unsigned j = k; j < k + chunk; j += 2U) {
+                const auto pair = weights.decode_pair(address.codes + j / Operand::kValuesPerCodeByte,
+                    Operand::decode_scale(address.scale_code[j / Operand::kBlockColumns]));
+                const auto* act = staged && j >= start ? staged + r1::union_stage_slot(j - start, chunk) : input + j;
+                lanes[lane] = std::fma(widen(static_cast<std::uint16_t>(pair)), widen(act[0]), lanes[lane]);
+                lanes[lane] = std::fma(widen(static_cast<std::uint16_t>(pair >> 16U)), widen(act[1]), lanes[lane]);
+            }
+        }
+    }
+    for (unsigned mask = 16U; mask != 0U; mask /= 2U) {
+        const auto prior = lanes;
+        for (unsigned lane = 0; lane < lanes.size(); ++lane) lanes[lane] = prior[lane] + prior[lane ^ mask];
+    }
+    return lanes[0];
+}
+
+template <MatrixFormat F>
+bool check_paired_down(unsigned width) {
+    using Operand = r1::packed::PackedOperand<F>;
+    constexpr unsigned chunk = Operand::kLaneValues;
+    // Partial final tile and scrambled, duplicate experts with distinct activations.
+    constexpr unsigned columns = 21U, top_k = 8U;
+    constexpr std::array<unsigned, top_k> ids{6U, 4U, 1U, 4U, 7U, 3U, 0U, 2U};
+    constexpr std::array<float, top_k> route_weights{0.01F, 0.03F, -0.13F, 0.31F, 0.19F, 0.07F, 0.13F, 0.05F};
+    const auto codes_per_row = width / Operand::kValuesPerCodeByte;
+    const auto scales_per_row = width / Operand::kBlockColumns;
+    std::vector<std::uint8_t> codes(top_k * columns * codes_per_row);
+    std::vector<std::uint8_t> scales(top_k * columns * scales_per_row);
+    std::vector<std::uint16_t> activation(top_k * width);
+    std::uint32_t state = 0x4bba41c9U;
+    const auto next = [&] { state = 1664525U * state + 1013904223U; return state >> 16U; };
+    for (auto& code : codes) {
+        code = static_cast<std::uint8_t>(next());
+        if constexpr (!Operand::kNvfp4) if ((code & 0x7fU) == 0x7fU) code ^= 1U;
+    }
+    for (auto& scale : scales) scale = static_cast<std::uint8_t>((Operand::kNvfp4 ? 0x38U : 0x7bU) + next() % 7U);
+    for (auto& value : activation) value = static_cast<std::uint16_t>(0x3900U + next() % 0x640U + (next() & 0x8000U));
+    activation[0] = 0x8000U;
+    activation[width - 1U] = 0x0001U;
+    const unsigned tail = r1::paired_down_tail_values<F>(width);
+    const unsigned stride = r1::paired_down_stage_stride<F>(width);
+    const unsigned start = width - tail;
+    std::vector<std::uint16_t> staged(top_k * stride);
+    for (unsigned slot = 0; slot < top_k; ++slot) {
+        for (unsigned k = 0; k < tail; k += r1::kPairedDownVectorValues) {
+            const unsigned at = r1::union_stage_slot(k, chunk);
+            if (at + r1::kPairedDownVectorValues > stride) return false;
+            std::memcpy(staged.data() + slot * stride + at, activation.data() + slot * width + start + k,
+                        r1::kPairedDownVectorValues * sizeof(std::uint16_t));
+        }
+    }
+    const auto term = [&](unsigned slot, unsigned column, const std::uint16_t* stage) {
+        const auto expert = ids[slot];
+        const r1::packed::PackedMatrix matrix{codes.data() + expert * columns * codes_per_row,
+            scales.data() + expert * columns * scales_per_row, columns, width, 1.0F};
+        const float dot = project<F>(Operand{matrix}, column, activation.data() + slot * width, stage, start, width);
+        return route_weights[slot] * widen(strix::weight::scalar_float::bf16_encode(dot));
+    };
+    std::array<unsigned, top_k> order{0U, 1U, 2U, 3U, 4U, 5U, 6U, 7U};
+    std::stable_sort(order.begin(), order.end(), [&](unsigned a, unsigned b) { return ids[a] < ids[b]; });
+    std::array<std::array<float, top_k>, columns> terms{};
+    std::array<std::array<unsigned, top_k>, columns> stores{};
+    for (unsigned block = 0; block < r1::down_blocks(columns, r1::kPairedDownColumns); ++block) {
+        for (unsigned wave = 0; wave < top_k * r1::kPairedDownGroups; ++wave) {
+            const unsigned slot = r1::paired_down_slot(wave);
+            const unsigned first = block * r1::kPairedDownColumns +
+                                   r1::paired_down_group(wave) * r1::kHipGeometry.down_columns;
+            unsigned rank = 0;
+            for (unsigned i = 0; i < top_k; ++i) rank += ids[i] < ids[slot] || (ids[i] == ids[slot] && i < slot);
+            for (unsigned i = 0; i < r1::kHipGeometry.down_columns && first + i < columns; ++i) {
+                const unsigned col = first + i;
+                ++stores[col][rank];
+                terms[col][rank] = term(slot, col, tail ? staged.data() + slot * stride : nullptr);
+                if (std::bit_cast<std::uint32_t>(terms[col][rank]) !=
+                    std::bit_cast<std::uint32_t>(term(slot, col, nullptr))) return false;
+            }
+        }
+    }
+    for (unsigned col = 0; col < columns; ++col) {
+        float reference = 0.0F, paired = 0.0F;
+        for (unsigned i = 0; i < top_k; ++i) {
+            if (stores[col][i] != 1U) return false;
+            reference += term(order[i], col, nullptr);
+            paired += terms[col][i];
+        }
+        if (std::bit_cast<std::uint32_t>(reference) != std::bit_cast<std::uint32_t>(paired) ||
+            strix::weight::scalar_float::bf16_encode(reference) != strix::weight::scalar_float::bf16_encode(paired))
+            return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -212,8 +323,18 @@ int main() {
         std::printf("FAIL rows admission\n");
         ++failures;
     }
+    static_assert(r1::paired_down_stage_stride<MatrixFormat::nvfp4>(1152U) == 144U);
+    static_assert(r1::paired_down_stage_stride<MatrixFormat::mxfp8>(1152U) == 160U);
+    static_assert(r1::paired_down_stage_stride<MatrixFormat::nvfp4>(1040U) == 0U);
+    static_assert(r1::paired_down_stage_stride<MatrixFormat::nvfp4>(1312U) == 0U);
+    for (unsigned width : {32U, 256U, 512U, 1024U, 1152U, 1312U}) {
+        if (!check_paired_down<MatrixFormat::nvfp4>(width) || !check_paired_down<MatrixFormat::mxfp8>(width)) {
+            std::printf("FAIL paired down bitwise width %u\n", width);
+            ++failures;
+        }
+    }
     if (failures) return 1;
-    std::printf("microscaled R1 geometry: every column stored once from its own rows (4 geometries x 7 widths); "
-                "rows 1..%u layout and admission\n", r1::kMaxRows);
+    std::printf("microscaled R1 geometry: every column stored once from its own rows (4 geometries x 7 widths), "
+                "rows 1..%u layout and admission, paired NVFP4/MXFP8 down matches bitwise\n", r1::kMaxRows);
     return 0;
 }

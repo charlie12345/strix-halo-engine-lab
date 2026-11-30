@@ -30,6 +30,7 @@
 #include "strix/dist/communicator.hpp"
 
 #include <hip/hip_runtime.h>
+#include "xport/exchange_format.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -94,9 +95,9 @@ public:
     void send(std::size_t bytes, const Tag& tag);
     // STRIX_TP2_EXCHANGE_FMT=f16: rounds `elems` (multiple of 8) FP32 values of device memory `local` to binary16 into
     // the next TX slot (one kernel; its last block publishes) and sends elems * 2 bytes. Never blocks the CPU.
-    void send_pack_f16(const float* local, std::size_t elems, const Tag& tag);
-    // Finite FP32 inputs of send_pack_f16 that rounded to an infinity since construction (nonzero: fail closed).
-    [[nodiscard]] std::uint64_t f16_overflows() const;
+    void send_pack_half(const float* local, std::size_t elems, const Tag& tag, strix::xport::ExchangeFormat format);
+    // Finite FP32 inputs of send_pack_half that rounded to an infinity since construction (nonzero: fail closed).
+    [[nodiscard]] std::uint64_t pack_overflows() const;
     // The stream waits for the oldest exchange not yet received; returns {local TX slot, peer RX slot} (device).
     struct View {
         const void* local = nullptr;

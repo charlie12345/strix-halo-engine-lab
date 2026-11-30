@@ -2,9 +2,12 @@
 // the launch capacity, chunks are kUnit multiples, and the split + ascending merge (sink first) of the decode contract
 // reproduces a serial softmax on random rows (CPU emulation of the CUDA schedule in FP32 against double).
 #include "strix/attention_split_plan.hpp"
+#include "strix/attn/query_residual.hpp"
+#include "strix/device/decode_geometry.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -12,6 +15,10 @@
 #include <vector>
 
 namespace sp = strix::attn_split;
+
+using ResidualD512 = strix::device::decode_geometry::F16ResidualFlashStorage<512>;
+static_assert(ResidualD512::keys == 16 && ResidualD512::value_width == 256);
+static_assert(ResidualD512::shared_bytes == 99840 && ResidualD512::shared_bytes <= 99 * 1024);
 
 namespace {
 
@@ -270,6 +277,10 @@ void lanes_invariant(std::mt19937& rng) {
 }  // namespace
 
 int main() {
+    using strix::attn::query_residual;
+    const float midpoint = 1.00048828125F;
+    const float inf = std::numeric_limits<float>::infinity();
+    if (query_residual(midpoint, 1.0F) != 0.00048828125F || query_residual(inf, inf) != 0.0F) return 1;
     static_assert(sp::decode_split_plan(0, 0).splits == 1 && sp::decode_split_plan(0, 0).keys == 1);
     static_assert(sp::decode_split_plan(255, 0).splits == 1 && sp::decode_split_plan(256, 0).splits == 2);
     static_assert(sp::decode_split_plan(2520, 1024).splits == 5 && sp::decode_split_plan(2520, 1024).first == 1497);

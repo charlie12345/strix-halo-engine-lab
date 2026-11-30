@@ -177,6 +177,8 @@ struct SerialGenerationFamily {
     // Chunk the implicit default falls back to when the decoder fails to allocate it (never an explicit --prefill-chunk);
     // zero: no fallback. See prefill_chunk_fallback.hpp.
     std::uint32_t prefill_chunk_fallback = 0;
+    // Optional intermediate pressure candidate. Both fallback schedules must consist of full chunks.
+    std::uint32_t prefill_chunk_intermediate = 0;
     // The model TOML's [speculation.probe_loss] value for this build's backend (spec::resolve_probe_loss). Default:
     // the fixed re-probe interval unless STRIX_SPEC_PROBE_LOSS is set.
     double speculation_probe_loss = 0.0;

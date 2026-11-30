@@ -4,10 +4,14 @@
 #include "imma_tile.cuh"
 #include "strix/device/dense_tma_plan.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/profile/decline.hpp"
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <algorithm>
+#include <cstddef>
+#include <cstdio>
 #include <cstdint>
+#include <iostream>
 #include <mutex>
 namespace strix::cuda::core::dense_a8 {
 constexpr int kBM = 128, kBN = 128, kKB = 4, kThreads = 256, kRowWords = 36;
@@ -409,9 +413,18 @@ constexpr int kT4Rw = 36;
 constexpr int kT4A = kBM * kT4Rw * 4, kT4B = kBN * kT4Rw * 4, kT4D = 4 * kBM * 4, kT4S = 4 * kBN * 4;
 constexpr int kT4Stage = kT4A + kT4B + kT4D + kT4S;
 constexpr int kT4Smem = 2 * kT4Stage;
+namespace tma_plan = device::dense_tma;
+static_assert(kT4Rw * sizeof(std::uint32_t) == tma_plan::shared_row_bytes);
+static_assert(kBM == tma_plan::box_rows && kBN == tma_plan::box_rows);
+static_assert(tma_plan::valid_box(tma_plan::shared_row_bytes, tma_plan::box_rows));
+static_assert(kT4A % tma_plan::shared_alignment == 0 && kT4Stage % tma_plan::shared_alignment == 0);
 
 #if CUDART_VERSION >= 12050
-struct TmaOperands { CUtensorMap activations, weights; };
+// alignas: MSVC keeps __cplusplus at 199711L without /Zc:__cplusplus, so cuda.h drops CUtensorMap's alignas(128) in the host
+// pass. 64 (what the TMA unit needs) is the most MSVC accepts on a by-value kernel parameter (C2719 at 128); the device
+// pass lays out the kernel parameters, the host stub only passes their addresses.
+struct alignas(64) TmaOperands { CUtensorMap activations, weights; };
+static_assert(alignof(TmaOperands) >= 64 && offsetof(TmaOperands, weights) % 64 == 0);
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 __device__ __forceinline__ void tma_stage_copy(unsigned char* dst, const CUtensorMap* map,
@@ -427,12 +440,9 @@ struct TmaOperands {};
 
 template <auto S, class Source, class Numeric, class Capture, bool Tma = false>
 __device__ __forceinline__ void project_tile4_body(typename Numeric::Site site, std::uint32_t rows, const std::int8_t* codes,
-                                                   const float* deltas, std::uint32_t pitch, const TmaOperands* maps) {
+                                                   const float* deltas, std::uint32_t pitch, unsigned char* smem,
+                                                   const TmaOperands* maps) {
     static_assert(Source::kBlockBytes == 34U, "tile4 loader is laid out for 34-byte Q8_0 blocks");
-    static_assert(kT4Rw * sizeof(std::uint32_t) == device::dense_tma::shared_row_bytes);
-    static_assert(kBM == kBN);
-    static_assert(kT4A % 128 == 0 && kT4Stage % 128 == 0);
-    extern __shared__ __align__(128) unsigned char smem[];
     (void)maps;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12050
     __shared__ __align__(8) unsigned long long stage_barriers[2];
@@ -479,8 +489,8 @@ __device__ __forceinline__ void project_tile4_body(typename Numeric::Site site, 
                 const auto bar = bars + static_cast<std::uint32_t>(buf) * 8U;
                 asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
                              :: "r"(bar), "r"(kT4A + kT4B) : "memory");
-                tma_stage_copy(base, &maps->activations, s * device::dense_tma::stage_columns, m0, bar);
-                tma_stage_copy(base + kT4A, &maps->weights, device::dense_tma::weight_coordinate(s), n0, bar);
+                tma_stage_copy(base, &maps->activations, s * tma_plan::stage_columns, m0, bar);
+                tma_stage_copy(base + kT4A, &maps->weights, tma_plan::weight_coordinate(s), n0, bar);
             }
         } else
 #endif
@@ -538,7 +548,7 @@ __device__ __forceinline__ void project_tile4_body(typename Numeric::Site site, 
         }
 #endif
         const unsigned char* base = smem + (s & 1U) * kT4Stage;
-        const auto word_shift = Tma ? device::dense_tma::weight_shift(s) / sizeof(std::uint32_t) : 0U;
+        const auto word_shift = Tma ? tma_plan::weight_shift(s) / sizeof(std::uint32_t) : 0U;
         const auto* B = reinterpret_cast<const std::uint32_t*>(base + kT4A) + word_shift;
         const auto* D = reinterpret_cast<const float*>(base + kT4A + kT4B);
         const auto* SC = reinterpret_cast<const std::uint32_t*>(base + kT4A + kT4B + kT4D);
@@ -609,26 +619,31 @@ __device__ __forceinline__ void project_tile4_body(typename Numeric::Site site, 
 template <auto S, class Source, class Numeric, class Capture = NoCapture>
 __global__ __launch_bounds__(kThreads, 1) void project_tile4_kernel(typename Numeric::Site site, std::uint32_t rows,
                                                                     const std::int8_t* codes, const float* deltas, std::uint32_t pitch) {
-    project_tile4_body<S, Source, Numeric, Capture>(site, rows, codes, deltas, pitch, nullptr);
+    extern __shared__ __align__(16) unsigned char smem[];
+    project_tile4_body<S, Source, Numeric, Capture>(site, rows, codes, deltas, pitch, smem, nullptr);
 }
 
 #if CUDART_VERSION >= 12050
 template <auto S, class Source, class Numeric, class Capture>
 __global__ __launch_bounds__(kThreads, 1) void project_tile4_tma_kernel(typename Numeric::Site site, std::uint32_t rows,
         const std::int8_t* codes, const float* deltas, std::uint32_t pitch, const __grid_constant__ TmaOperands maps) {
+    // nvcc coalesces same-name extern shared declarations across kernels. The ordinary
+    // smem symbol has 16-byte alignment, so TMA needs its own symbol.
+    extern __shared__ __align__(tma_plan::shared_alignment) unsigned char tma_smem[];
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    project_tile4_body<S, Source, Numeric, Capture, true>(site, rows, codes, deltas, pitch, &maps);
+    project_tile4_body<S, Source, Numeric, Capture, true>(site, rows, codes, deltas, pitch, tma_smem, &maps);
 #else
-    project_tile4_body<S, Source, Numeric, Capture>(site, rows, codes, deltas, pitch, nullptr);
+    project_tile4_body<S, Source, Numeric, Capture>(site, rows, codes, deltas, pitch, tma_smem, nullptr);
 #endif
 }
 
-inline bool make_tma_operands(TmaOperands& maps, const void* activations, const void* weights,
-                               std::uint32_t width, std::uint32_t rows, std::uint32_t outputs) {
+inline tma_plan::Decline make_tma_operands(TmaOperands& maps, const void* activations, const void* weights,
+                                          std::uint32_t width, std::uint32_t rows, std::uint32_t outputs) {
+    using tma_plan::Decline;
     int device = 0, major = 0;
     if (cudaGetDevice(&device) != cudaSuccess ||
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess || major < 9)
-        return false;
+        return Decline::architecture;
     static const auto encode = []() -> decltype(&cuTensorMapEncodeTiled) {
         void* entry = nullptr;
         cudaDriverEntryPointQueryResult query = cudaDriverEntryPointSymbolNotFound;
@@ -637,18 +652,42 @@ inline bool make_tma_operands(TmaOperands& maps, const void* activations, const 
             return nullptr;
         return reinterpret_cast<decltype(&cuTensorMapEncodeTiled)>(entry);
     }();
-    if (!encode) return false;
+    if (!encode) return Decline::encoder;
     const auto map = [&](CUtensorMap& out, const void* address, cuuint64_t row_bytes, cuuint64_t count) {
+        // Encode the actual allocation extents. TMA zero-fills a partial M/N tile
+        // and the unused 16 bytes after the final 128-byte activation stage.
         const cuuint64_t size[] = {row_bytes, count}, stride[] = {row_bytes};
-        const cuuint32_t box[] = {device::dense_tma::shared_row_bytes, kBM}, unit[] = {1, 1};
+        const cuuint32_t box[] = {tma_plan::shared_row_bytes, tma_plan::box_rows}, unit[] = {1, 1};
         return encode(&out, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<void*>(address), size, stride, box, unit,
                       CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_NONE, CU_TENSOR_MAP_L2_PROMOTION_NONE,
                       CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
     };
-    return map(maps.activations, activations, width, rows) &&
-           map(maps.weights, weights, static_cast<cuuint64_t>(width / 32U) * 34U, outputs);
+    if (!map(maps.activations, activations, width, rows)) return Decline::activation_map;
+    if (!map(maps.weights, weights, tma_plan::weight_row_bytes(width), outputs)) return Decline::weight_map;
+    return Decline::none;
 }
 #endif
+
+inline void report_tma_decline(tma_plan::Decline decline) {
+    using tma_plan::Decline;
+    static std::once_flag reported[static_cast<unsigned>(Decline::count)];
+    static constexpr const char* reasons[] = {
+        "", "weights are segmented", "M or N is smaller than 128", "tensor extent exceeds the launch or coordinate range",
+        "K must contain whole 128-column stages", "activation base must be non-null and 16-byte aligned",
+        "weight base must be non-null and 16-byte aligned", "operand row strides must be multiples of 16 bytes",
+        "CUDA toolkit lacks the TMA launch path", "compute capability 9.0 or higher required", "tensor map encoder unavailable",
+        "activation tensor map rejected", "weight tensor map rejected",
+    };
+    static_assert(sizeof(reasons) / sizeof(reasons[0]) == static_cast<unsigned>(Decline::count));
+    const auto index = static_cast<unsigned>(decline);
+    // The backend declines the requested TMA path once per reason; the process decline log states it.
+    std::call_once(reported[index], [index] {
+        strix::profile::record_decline({.lever = "STRIX_CUDA_Q8_TMA", .requested = "1", .effective = "0",
+                                        .origin = strix::profile::DeclineOrigin::backend, .regime = {},
+                                        .reason = reasons[index]},
+                                       std::cerr);
+    });
+}
 
 // Decode projection (rows <= 8): the same per-(row, output) chain acc = fma(dw * delta, float(dot_b), acc) over blocks
 // b ascending, laid out for few rows. A quad of lanes owns one output: lane q takes codes 8q..8q+7 of each block and
@@ -1088,23 +1127,32 @@ template <auto S, class Source, class Numeric, class Capture = NoCapture> cudaEr
                                                                                 : launch_rows_ks<S, Source, Numeric, Capture>(stream, k, rows, codes, deltas, pitch))
                    : launch_rows<S, Source, Numeric, Capture>(stream, k, rows, codes, deltas, pitch);
     const dim3 grid((k.outputs + kBN - 1U) / kBN, (rows + kBM - 1U) / kBM);
-#if CUDART_VERSION >= 12050
     if constexpr (Source::kBlockBytes == 34U) {
         static const bool tma = envcfg::flag("STRIX_CUDA_Q8_TMA", false, EnvFlagMatch::exact);
-        if (tma && rows >= kBM && k.outputs >= kBN && k.nseg == 1U && k.seg[0].begin == 0U &&
-            k.seg[0].end == k.outputs && device::dense_tma::compatible(k.width,
-                reinterpret_cast<std::uintptr_t>(k.seg[0].w), reinterpret_cast<std::uintptr_t>(codes))) {
-            TmaOperands maps{};
-            if (make_tma_operands(maps, codes, k.seg[0].w, k.width, rows, k.outputs)) {
-                const auto kernel = project_tile4_tma_kernel<S, Source, Numeric, Capture>;
-                if (auto status = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kT4Smem);
-                    status != cudaSuccess) return status;
-                kernel<<<grid, kThreads, kT4Smem, stream>>>(k, rows, codes, deltas, pitch, maps);
-                return cudaGetLastError();
+        if (tma) {
+#if CUDART_VERSION >= 12050
+            using tma_plan::Decline;
+            auto decline = k.nseg == 1U && k.seg[0].begin == 0U && k.seg[0].end == k.outputs
+                ? tma_plan::validate(k.width, rows, k.outputs, reinterpret_cast<std::uintptr_t>(k.seg[0].w),
+                                     reinterpret_cast<std::uintptr_t>(codes))
+                : Decline::segments;
+            if (decline == Decline::none) {
+                TmaOperands maps{};
+                decline = make_tma_operands(maps, codes, k.seg[0].w, k.width, rows, k.outputs);
+                if (decline == Decline::none) {
+                    const auto kernel = project_tile4_tma_kernel<S, Source, Numeric, Capture>;
+                    if (auto status = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kT4Smem);
+                        status != cudaSuccess) return status;
+                    kernel<<<grid, kThreads, kT4Smem, stream>>>(k, rows, codes, deltas, pitch, maps);
+                    return cudaGetLastError();
+                }
             }
+            report_tma_decline(decline);
+#else
+            report_tma_decline(tma_plan::Decline::toolkit);
+#endif
         }
     }
-#endif
     if (Numeric::dense_tile2_enabled() && (k.width / 32U) % 2U == 0U && segments_tile_aligned(k)) {
         bool w8 = (k.width / 32U) % 4U == 0U;   // tile4: 8-byte weight copies need row_bytes % 8 == 0 and 8-aligned segments
         for (std::uint32_t m = 0; m < k.nseg; ++m) w8 = w8 && (reinterpret_cast<std::uintptr_t>(k.seg[m].w) & 7U) == 0U;

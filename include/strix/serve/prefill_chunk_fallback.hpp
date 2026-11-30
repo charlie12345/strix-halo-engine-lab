@@ -17,7 +17,7 @@
 namespace strix::serve {
 
 struct PrefillChunkLadder {
-    std::array<std::uint32_t, 3> rows{};
+    std::array<std::uint32_t, 4> rows{};
     std::size_t count = 0;
 
     [[nodiscard]] constexpr std::span<const std::uint32_t> view() const noexcept {
@@ -25,13 +25,15 @@ struct PrefillChunkLadder {
     }
 };
 
-// A zero fallback fixes the primary chunk. Otherwise, try the fallback and
-// then the incumbent wherever they strictly lower the preceding candidate.
+// A zero fallback fixes the primary chunk. An optional intermediate candidate
+// can fill the gap between the primary and fallback without replacing either.
 [[nodiscard]] constexpr PrefillChunkLadder prefill_chunk_ladder(
-    std::uint32_t primary, std::uint32_t fallback, std::uint32_t incumbent) noexcept {
+    std::uint32_t primary, std::uint32_t fallback, std::uint32_t incumbent,
+    std::uint32_t intermediate = 0U) noexcept {
     PrefillChunkLadder ladder;
     ladder.rows[ladder.count++] = primary;
     if (fallback == 0U) return ladder;
+    if (fallback < intermediate && intermediate < primary) ladder.rows[ladder.count++] = intermediate;
     if (fallback < primary) ladder.rows[ladder.count++] = fallback;
     if (incumbent < ladder.rows[ladder.count - 1U]) ladder.rows[ladder.count++] = incumbent;
     return ladder;
@@ -41,20 +43,23 @@ struct PrefillChunkLadder {
 // Loads a decoder at `chunk` rows. When the chunk is the family's implicit default (not set by the user) and the load
 // fails with a typed device allocation failure (strix::DeviceAllocationError, thrown only for an out-of-memory status of
 // a device-memory allocation, device::native::check_device_allocation: the row-dependent device buffers; a pinned host
-// staging buffer refused for lack of memory is a generic runtime error), the load is retried once at
-// `fallback` rows and one line says so. Nothing else is retried: not a message that merely contains "out of memory",
+// staging buffer refused for lack of memory is a generic runtime error), the load retries the eligible smaller
+// candidates and logs each transition. Nothing else is retried: not a message that merely contains "out of memory",
 // and not std::bad_alloc, a host allocation failure that fewer device rows do not address.
 // An explicit chunk, or a chunk already at or below the fallback, is never changed: the error propagates.
 template <class Load>
 auto load_with_chunk_fallback(std::uint32_t chunk, bool explicit_chunk, std::uint32_t fallback, std::ostream& log,
-                              Load&& load) {
-    if (explicit_chunk || fallback == 0U || chunk <= fallback) return load(chunk);
-    try {
-        return load(chunk);
-    } catch (const DeviceAllocationError&) {
-        log << "strix-prefill-chunk " << chunk << " -> " << fallback << " (device memory)\n";
+                              Load&& load, std::uint32_t intermediate = 0U) {
+    const auto ladder = prefill_chunk_ladder(chunk, explicit_chunk ? 0U : fallback, fallback, intermediate);
+    const auto candidates = ladder.view();
+    for (std::size_t i = 0; i + 1U < candidates.size(); ++i) {
+        try {
+            return load(candidates[i]);
+        } catch (const DeviceAllocationError&) {
+            log << "strix-prefill-chunk " << candidates[i] << " -> " << candidates[i + 1U] << " (device memory)\n";
+        }
     }
-    return load(fallback);
+    return load(candidates.back());
 }
 
 // A service loaded at one candidate prefill chunk with the session slots it admitted (what load_with_chunk_ladder's

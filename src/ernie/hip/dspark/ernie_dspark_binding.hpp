@@ -24,7 +24,7 @@ class DsparkBinding {
 
 public:
     DsparkBinding(HipRank& rank, std::string_view mode) : rank_(rank) {
-        if (rank.rank() != 1U || (mode != "auto" && mode != dspark_declaration.id)) return;
+        if (rank.head() == nullptr || (mode != "auto" && mode != dspark_declaration.id)) return;
         const auto& missing = rank.weights().inventory().missing_known;
         if (!rank.weights().has(std::string(dspark_declaration.tensors) + "feature_projection.weight") ||
             std::ranges::any_of(missing, [](std::string_view name) {

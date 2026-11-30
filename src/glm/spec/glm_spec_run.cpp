@@ -1,5 +1,6 @@
 #include "glm/spec/glm_spec_run.hpp"
 #include "strix/model_data/glm_5_3_flash.hpp"
+#include "strix/spec/verify/prefix_acceptance.hpp"
 #include <algorithm>
 #include <chrono>
 #include <stdexcept>
@@ -211,10 +212,11 @@ bool GreedyDecoder::cycle() {
         acc = accept_greedy(drafts, v.id, first_flag, Terminal{kNoFlag, remaining});
     }
     if (acc.abort) throw std::runtime_error("non-finite required row: request aborted (as plain greedy)");
+    const auto prefix = ss::prefix_acceptance(rec.k, acc.m, !acc.has_bonus);
     for (unsigned d = 1; d <= rec.k; ++d) {
         auto& depth = out.depths[d];
         ++depth.offered;
-        if (d <= acc.m + 1 && d <= remaining) {
+        if (d <= prefix.tested) {
             ++depth.reached;
             // MTP confidence calibration learns from MTP drafts only
             if (!lookup_cycle) control.calibration.observe(d, confidences[d - 1], d <= acc.m);
@@ -264,7 +266,7 @@ bool GreedyDecoder::cycle() {
             const double price = table.verify_ms[rec.k + 1] + extend_price + table.catchup_ms;
             selector_->end_pass(arm, emitted, price);
             const auto actual = rec.k == 0 ? ss::Source::serial : source;
-            stats_.record({actual, proposal.bucket(), rec.k, acc.m, rec.k + 1, rec.verify, rec.extend, p}, rec.emitted);
+            stats_.record({actual, proposal.bucket(), rec.k, acc.m, rec.k + 1, rec.verify, rec.extend, p, !acc.has_bonus}, rec.emitted);
         }
         proposer_->commit(emitted);
     }

@@ -1018,6 +1018,9 @@ std::vector<MtpDepthWindowController::CostStats> HipMtpWindowVerifier::depth_cos
 std::vector<MtpDepthWindowController::CostStats> HipMtpWindowVerifier::draft_depth_stats() const {
     return impl_->depth?impl_->depth->draft_stats():std::vector<MtpDepthWindowController::CostStats>{};
 }
+MtpDepthWindowController::AcceptanceStats HipMtpWindowVerifier::depth_acceptance(std::size_t depth_index) const {
+    return impl_->depth ? impl_->depth->depth_acceptance(depth_index) : MtpDepthWindowController::AcceptanceStats{};
+}
 void HipMtpWindowVerifier::prepare_cycle(const SerialSessionContext& session) {impl_->prepare_costs(session);}
 void HipMtpWindowVerifier::note_draft(std::uint32_t steps,double ms) noexcept {
     impl_->chain_steps=steps;impl_->chain_ms=ms;

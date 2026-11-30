@@ -90,12 +90,17 @@ public:
     Executor& operator=(const Executor&) = delete;
     void run(const Job& job);
     unsigned threads() const noexcept;
+    bool atomic_doorbell() const noexcept;
     unsigned l3_workers() const noexcept;  // successful worker affinity calls with STRIX_CPU_EXPERT_L3=1
     const char* isa() const noexcept;  // "scalar", "avx2", ...
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
+
+// Hint the first gate/up tile for a valid expert in a mapped layer. The
+// service may call this between jobs while device work is still in flight.
+void prefetch_gate_up(const LayerWeights& weights, std::uint32_t expert) noexcept;
 
 // Single-threaded scalar reference of the whole contract (the bitwise oracle of the tests).
 void reference_run(const Job& job, const Gfx1151Exp& exp);

@@ -356,6 +356,23 @@ void test_repaired(const char* what, Fault fault) {
     std::printf("  %-34s %5lld ms  %s\n", what, static_cast<long long>(ms), state.substr(state.find("usb4 integrity")).substr(0, 160).c_str());
 }
 
+void test_native_injection(dist::Usb4IntegrityFault fault) {
+    std::string state;
+    const auto errors = run_pair(2, {}, [&](dist::Transport& transport, int rank) {
+        const auto mine = pattern(1U << 20, static_cast<unsigned>(rank));
+        const auto expected = pattern(mine.size(), static_cast<unsigned>(1 - rank));
+        std::vector<std::byte> peer(mine.size());
+        if (rank == 0) dist::arm_usb4_integrity_fault(transport, fault);
+        transport.exchange(mine, peer);
+        if (peer != expected || (rank == 0 && dist::usb4_integrity_fault_pending(transport)))
+            throw std::runtime_error("native injection must repair the original bytes");
+        transport.exchange(mine, peer);
+        if (peer != expected) throw std::runtime_error("native injection must leave the next exchange clean");
+    }, &state);
+    require(errors[0].empty() && errors[1].empty(), "native injection: " + errors[0] + " / " + errors[1]);
+    require(state.find("REPAIRED") != std::string::npos, "native injection: the repair is counted: " + state);
+}
+
 // Both ranks send before either receives (each part larger than the eager limit, within what the streams buffer, as
 // the raw transport needs too): no deadlock, the acknowledgement wait lingers and keeps a copy.
 void test_symmetric_sends() {
@@ -497,6 +514,8 @@ int main() {
     test_repaired("damage header byte", {Fault::damage, (4u << 20) + 3, 1, 0});
     test_repaired("duplicate frame", {Fault::duplicate, (2u << 20) + 7, 0, 1});
     test_repaired("drop late (tail region)", {Fault::drop, 6600000, 0, 0});
+    test_native_injection(dist::Usb4IntegrityFault::bad_crc);
+    test_native_injection(dist::Usb4IntegrityFault::lost_piece);
     test_symmetric_sends();
     test_dead_direction();
     test_small_damage();

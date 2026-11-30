@@ -2840,7 +2840,9 @@ std::vector<CudaPrefillResult> CudaPrefill::run_contexts(std::span<const CudaBat
                 e.k_norm = lw.engram_k_norm;
                 e.stream = stream + std::size_t{r0} * SR;
                 e.workspace = m.ws.get();
-                if (pk_rows(n)) pk::enqueue_engram(e, st);
+                static const bool tensor_engram = ::strix::env_flag_default_off("STRIX_CUDA_ENGRAM_BF16");
+                e.fast_tensor_projection = fa && tensor_engram && n >= 16U;
+                if (pk_rows(n) || e.fast_tensor_projection) pk::enqueue_engram(e, st);
                 else enqueue_engram(e, st);
             });
         }
@@ -3007,7 +3009,9 @@ std::vector<CudaPrefillResult> CudaPrefill::run_contexts(std::span<const CudaBat
             if (fa) {
                 // chunk-wide index scores and selection, then one attention call writing the A8 rows of o
                 op("index");
-                if (r.owns_index && m.fast_index) {
+                static const bool bf16_index = ::strix::env_flag_default_off("STRIX_DS41_CUDA_INDEX_BF16");
+                const bool tensor_index = bf16_index && !r.candidate_user;
+                if (r.owns_index && m.fast_index && !tensor_index) {
                     const std::uint32_t IC = o.pass_rows ? std::min<std::uint32_t>(256U, C) : C;
                     for (std::uint32_t ir = 0; ir < n; ir += IC) {
                     const std::uint32_t nr = std::min(IC, n - ir), row = r0 + ir;
@@ -3050,7 +3054,7 @@ std::vector<CudaPrefillResult> CudaPrefill::run_contexts(std::span<const CudaBat
                         at::enqueue_select(sv, st);
                     }
                     }  // index query tiles
-                } else if (r.owns_index) {  // no FP8 tensor cores: the exact indexer per window
+                } else if (r.owns_index) {  // BF16 candidate or the exact indexer per window
                     const auto& src = m.plan[static_cast<std::size_t>(r.kv_source)];
                     const auto& sc = Q->attn->caches(static_cast<std::uint32_t>(r.kv_source));
                     for (std::uint32_t w0 = r0; w0 < r0 + n; w0 += W) {
@@ -3061,7 +3065,8 @@ std::vector<CudaPrefillResult> CudaPrefill::run_contexts(std::span<const CudaBat
                         }
                         at::IndexView iv{wn, src.ratio, max_count, m.iq.get() + std::size_t{w0 - r0} * at::kIdxHeads * at::kIdxDim,
                                          m.iw.get() + std::size_t{w0 - r0} * at::kIdxHeads, rope, pos + w0, sc.idx_cache, m.scores.get(), m.qprep.get()};
-                        at::enqueue_index_scores(iv, st);
+                        if (tensor_index) at::enqueue_index_scores_bf16(iv, st);
+                        else at::enqueue_index_scores(iv, st);
                         at::SelectView sv{};
                         sv.long_context = o.pass_rows != 0U;
                         sv.rows = wn;

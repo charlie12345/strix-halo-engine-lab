@@ -12,6 +12,8 @@ namespace strix {
 inline bool qwen_onfly_i4_candidate(const ManifestTensor& t, const onfly_i4::Resolved& r) {
     const unsigned group = onfly_i4::classify(t.name);
     if (!group || !(r.groups & group) || t.ggml_type != 8U || t.dimensions.size() != 2U) return false;
+    // Per-layer allocation: a kept block's tensors stay Q8_0 (never copied, never looked up in a converted pack).
+    if (const int block = onfly_i4::block_of(t.name); block >= 0 && r.keeps_layer(static_cast<std::uint32_t>(block))) return false;
     const auto k = t.dimensions[0], n = t.dimensions[1];
     return onfly_i4::dispatch_width(k) && n && n <= UINT32_MAX && t.byte_size == n * (k / 32U) * 34U;
 }

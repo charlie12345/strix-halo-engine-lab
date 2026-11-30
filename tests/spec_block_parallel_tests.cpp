@@ -3,6 +3,7 @@
 // every policy / accuracy / source mix, ONE forward per draft, anchor position tracked through every step kind), the flat
 // cost config, and the MoE verify pricing used in the HY4 break-even table.
 #include "strix/spec/block_parallel.hpp"
+#include "strix/spec/draft/pick_confidence.hpp"
 #include "strix/spec/draft_reference.hpp"
 #include "strix/ernie/draft.hpp"
 #include "core/multimax_reference.hpp"
@@ -190,6 +191,67 @@ Stats run(const World& w, std::uint32_t n, const sp::BlockPolicy& p, double acc,
     s.proposals = f.proposals;
     BP_CHECK(pbd.passes() == f.forwards, "passes");
     return s;
+}
+
+// Pick confidence (strix/spec/draft/pick_confidence.hpp): the chunked device form equals a direct softmax, an invalid
+// pick or a non-finite score gives 0.
+void pick_confidence_tests() {
+    namespace pc = sp::pick_confidence;
+    std::vector<float> row(5000);
+    for (std::size_t i = 0; i < row.size(); ++i) row[i] = float(int(mix(i + 3) % 2000U) - 1000) / 97.0f;
+    row[17] = std::numeric_limits<float>::quiet_NaN();
+    row[4321] = 31.0f;  // the argmax
+    const unsigned n = unsigned(row.size()), chunk = 256U, count = pc::chunks(n, chunk);
+    std::vector<float> partials(2U * count);
+    for (unsigned c = 0; c < count; ++c) pc::PickConfidencePartials{row.data(), n, chunk, partials.data()}(c);
+    double m = -1e30, s = 0.0;
+    for (const float x : row) if (std::isfinite(x)) m = std::max(m, double(x));
+    for (const float x : row) if (std::isfinite(x)) s += std::exp(double(x) - m);
+    for (const std::uint32_t id : {4321U, 0U, 17U, 5000U}) {
+        float p = -1.0f;
+        pc::PickConfidence{row.data(), &id, partials.data(), n, count, &p}(0);
+        const double want = id < n && std::isfinite(row[id]) ? std::exp(double(row[id]) - m) / s : 0.0;
+        BP_CHECK(std::fabs(double(p) - want) <= 1e-5 * std::max(1.0, want), "pick %u: %g vs %g", id, double(p), want);
+    }
+    const float edges[4] = {1.0f, 3.0f, std::numeric_limits<float>::infinity(), 2.0f};
+    const double e = std::exp(1.0) + std::exp(3.0) + std::exp(2.0);
+    BP_CHECK(std::fabs(double(pc::candidate_confidence(edges, 4, 1)) - std::exp(3.0) / e) < 1e-6, "candidate softmax");
+    BP_CHECK(pc::candidate_confidence(edges, 4, 2) == 0.0f && pc::candidate_confidence(edges, 4, 4) == 0.0f,
+             "non-finite / out-of-range candidate");
+
+    // price_verify binds the confidence row prior on the arbiter's walls; one-shot: a draft without a price this call
+    // keeps its block whole. Every proposal is wrong at confidence 0, so the priced blocks trim once the bin has evidence.
+    const auto w = make_world(400, 5);
+    const auto policy = sp::hy4_dfly2();
+    Forward fwd(w, policy, 0.0);
+#if defined(_WIN32)
+    _putenv_s("STRIX_DRAFT_ROW_PRIOR", "1");
+#else
+    setenv("STRIX_DRAFT_ROW_PRIOR", "1", 1);
+#endif
+    sp::ParallelBlockDrafter ctl(policy, fwd);  // reads the switch at construction
+#if defined(_WIN32)
+    _putenv_s("STRIX_DRAFT_ROW_PRIOR", "");
+#else
+    unsetenv("STRIX_DRAFT_ROW_PRIOR");
+#endif
+    sp::BlockDrafter prices;
+    for (std::uint32_t r = 1; r <= 16; ++r) prices.seed_verify_ms(r, 10.0 + 8.0 * double(r));
+    ctl.start(w.response[0], w.prompt.size());
+    std::vector<std::uint32_t> out;
+    const std::uint32_t k = std::min<std::uint32_t>(4U, sp::max_drafts(policy, 0));
+    for (int round = 0; round < 40; ++round) {
+        ctl.price_verify(prices.arbiter(), w.prompt.size(), 2.0);
+        ctl.draft({}, k, out);
+        const std::uint64_t a = fwd.anchor_pos - w.prompt.size();
+        const std::vector<std::uint32_t> emitted{w.response[a + 1]};  // first row rejected: the correction only
+        ctl.accept(emitted);  // advances the anchor and the forward
+    }
+    BP_CHECK(ctl.trimmed() > 0U, "priced blocks of rejected confidence-0 rows must trim");
+    const auto before = ctl.trimmed();
+    ctl.draft({}, k, out);
+    BP_CHECK(out.size() == k && ctl.trimmed() == before, "an unpriced draft is never trimmed");
+    std::printf("pick confidence + priced row prior PASS (trimmed %llu of 40)\n", (unsigned long long)before);
 }
 
 void controller_tests() {
@@ -546,7 +608,8 @@ struct Replay {
 
 // learn: the controller's prices follow MoeVerifyFit on the device walls (else the seeds stay); prior: the confidence
 // trim is bound.
-Replay replay(const Topology& t, const Content& c, bool learn, bool prior, double sep, std::uint32_t n = 800U) {
+Replay replay(const Topology& t, const Content& c, bool learn, bool prior, double sep, std::uint32_t n = 800U,
+              double prior_weight = sp::ParallelBlockDrafter::RowPriorConfig{}.prior_weight) {
     const auto w = make_world(n, 5);
     g_clock = 0.0;
     ReplayForward f(w, c, sep, t.draft_ms);
@@ -565,6 +628,7 @@ Replay replay(const Topology& t, const Content& c, bool learn, bool prior, doubl
     if (prior) {
         sp::ParallelBlockDrafter::RowPriorConfig rc;
         rc.draft_ms = t.draft_ms;
+        rc.prior_weight = prior_weight;
         if (learn) pbd.bind_row_prior([&fit](std::uint32_t r) { return fit.verify_ms(r); }, rc);
         else pbd.bind_row_prior_curve(fit.table(32), rc);
     }
@@ -660,6 +724,47 @@ void replay_tests() {
             BP_CHECK(on.tok_s >= (sep > 0.0 ? 1.0 : 0.99) * off.tok_s, "prior %s sep %.0f: %.2f vs %.2f", c->name, sep,
                      on.tok_s, off.tok_s);
         }
+    {  // the row price before any label: evidence-only refuses, the midpoint prior reads the bin midpoint
+        const auto w0 = make_world(16U, 5);
+        ReplayForward f0(w0, prose_run, 0.0, 1.0);
+        sp::ParallelBlockDrafter p0(sp::hy4_dfly2(), f0);
+        BP_CHECK(p0.row_prior(0.3f) < 0.0, "unbound row prior must not price");
+        const std::vector<double> curve{10.0, 20.0, 30.0};
+        sp::ParallelBlockDrafter::RowPriorConfig rc0;
+        rc0.prior_weight = 0.0;
+        p0.bind_row_prior_curve(curve, rc0);
+        BP_CHECK(p0.row_prior(0.3f) < 0.0, "evidence-only bin without labels must not price");
+        rc0.prior_weight = 2.0;
+        p0.bind_row_prior_curve(curve, rc0);
+        BP_CHECK(std::fabs(p0.row_prior(0.3f) - 0.3125) < 1e-12 && std::fabs(p0.row_prior(1.0f) - 0.9375) < 1e-12 &&
+                     std::fabs(p0.row_prior(0.0f) - 0.0625) < 1e-12,
+                 "midpoint prior must price the bin midpoint before labels");
+        rc0.prior_weight = -1.0;
+        bool threw = false;
+        try {
+            p0.bind_row_prior_curve(curve, rc0);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        BP_CHECK(threw, "negative prior_weight must throw");
+    }
+    // Cold start (a 128-token request, the bench length): with prior_weight 0 every bin needs min_evidence labels before
+    // it prices a row and one unpriced row keeps the whole block, so most of a short request verifies whole blocks; the
+    // midpoint prior prices rows from the first block. Informative confidence: never slower, trims more blocks.
+    for (const Content* c : {&prose_run, &golden_run})
+        for (const double sep : {0.0, 1.0}) {
+            const Replay off = replay(tops[0], *c, true, false, sep, 128U);
+            const Replay legacy = replay(tops[0], *c, true, true, sep, 128U, 0.0);
+            const Replay mid = replay(tops[0], *c, true, true, sep, 128U, 2.0);
+            std::printf("  cold %-6s sep %.0f: off %.2f | evidence-only %.2f (trimmed %llu) | midpoint prior %.2f (trimmed %llu)\n",
+                        c->name, sep, off.tok_s, legacy.tok_s, (unsigned long long)legacy.trimmed, mid.tok_s,
+                        (unsigned long long)mid.trimmed);
+            if (sep > 0.0) {
+                BP_CHECK(mid.tok_s >= legacy.tok_s, "cold %s: midpoint prior %.2f below evidence-only %.2f", c->name, mid.tok_s,
+                         legacy.tok_s);
+                BP_CHECK(mid.trimmed >= legacy.trimmed, "cold %s: midpoint prior trims less", c->name);
+            }
+        }
     std::printf("controller replay: emitted == greedy on every run, prose R 2, determinism, confidence prior PASS\n");
 }
 
@@ -672,10 +777,23 @@ int main() {
     prefix_tests();
     pricing_tests();
     seed_tests();
+    pick_confidence_tests();
     controller_tests();
     moe_cost_tests();
     fit_tests();
+    // The replay goldens score the unpriced row fit; the confidence row prior (default on since integ17) is measured
+    // on the device. With it on, this host replay predicts 1node-reach golden 33.0 vs best 35.3 tok/s (drf_dspark).
+#if defined(_WIN32)
+    _putenv_s("STRIX_DRAFT_ROW_PRIOR", "0");
+#else
+    setenv("STRIX_DRAFT_ROW_PRIOR", "0", 1);
+#endif
     replay_tests();
+#if defined(_WIN32)
+    _putenv_s("STRIX_DRAFT_ROW_PRIOR", "");
+#else
+    unsetenv("STRIX_DRAFT_ROW_PRIOR");
+#endif
     std::printf("spec block_parallel tests PASS\n");
     return 0;
 }

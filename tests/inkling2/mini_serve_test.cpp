@@ -481,17 +481,18 @@ void profile_parity() {
     constexpr std::string_view exact_error = "forbidden under --profile exact";
     constexpr std::string_view consumer_error = "requires native resident model execution";
     std::optional<mini::MiniServeOptions> loaded;
+    bool sample_capable = false;
     const auto create = [&](const mini::MiniServeOptions& options) {
         loaded = options;
         // The load admits the requested served route (no chunk ladder fallback in this fixture).
         return mini::MiniServeCohort{
-            std::make_unique<FixtureCohort>(std::make_unique<FixtureDecoder>(), 32U, 3U, 2U), {}, {}, 0U,
+            std::make_unique<FixtureCohort>(std::make_unique<FixtureDecoder>(sample_capable), 32U, 3U, 2U), {}, {}, 0U,
             sv::kMixedServiceShortPieces, options.served_cli_route};
     };
     sv::ServiceFactories factories;
     mini::install_mini_service(factories, {create, create},
         [](const std::string&) {
-            return sv::BpeTokenizer::from_parts({"a"}, {1}, {}, "o200k");
+            return sv::BpeTokenizer::from_parts({"a", "b", "c", "d"}, {1, 1, 1, 1}, {}, "o200k");
         }, {});
     const auto* factory = factories.find("inkling2");
     require(factory != nullptr, "Inkling service factory was not registered");
@@ -639,6 +640,55 @@ void profile_parity() {
                 set_env(live_switch, nullptr);
             }
         }
+    }
+    for (const auto* cap : {"auto", "128"}) {
+        selection.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", "hip", "--profile", "fast",
+                               "--context", "8192", "--speculation", "off"};
+        if (std::string_view(cap) != "auto") selection.arguments.insert(selection.arguments.end(), {"--slots", cap});
+        loaded.reset();
+        const auto service = factory->create(selection);
+        const auto native = parse_cli("fast", "hip", {"1", "--generate", "1", "--speculation", "off"});
+        require(service && loaded && loaded->served_cli_route &&
+                loaded->prefill_rows == mini::mini_prefill_schedule_from_env(true, native.tier.profile).chunk &&
+                mini::mini_serve_lane_rows(*loaded) == (std::string_view(cap) == "auto" ? 8U : 128U),
+                "FAST HIP offers the CLI chunk at the implicit eight-slot cap and preserves explicit capacity");
+    }
+    {
+        sample_capable = true;
+        auto service = factory->create(selection);
+        std::exception_ptr failure;
+        std::thread owner([&] {
+            try { service->runtime().run(); } catch (...) { failure = std::current_exception(); }
+        });
+        try {
+            for (const bool explicit_greedy : {false, true}) {
+                sv::HttpRequest req;
+                req.method = "POST";
+                req.target = req.path = "/v1/completions";
+                req.body = explicit_greedy
+                    ? R"({"prompt":[0,0],"max_tokens":1,"top_k":1,"temperature":0})"
+                    : R"({"prompt":[0,0],"max_tokens":1,"top_k":1})";
+                Writer writer;
+                service->handle(req, writer);
+                require(writer.status == 200, "Inkling filter-only fixture request failed");
+                const auto reply = sv::parse_json(writer.body);
+                const auto* receipt = reply.find("strix");
+                const auto native = explicit_greedy
+                    ? parse_cli("fast", "hip", {"1", "--generate", "1", "--top-k", "1", "--temperature", "0"})
+                    : parse_cli("fast", "hip", {"1", "--generate", "1", "--top-k", "1"});
+                require(receipt && receipt->find("filters") &&
+                        receipt->find("filters")->find("temperature")->find("value")->as_double() == native.generation.sampling.temperature,
+                        "Inkling HTTP and CLI resolve the same omitted or explicit temperature");
+            }
+        } catch (...) {
+            service->runtime().shutdown();
+            owner.join();
+            throw;
+        }
+        service->runtime().shutdown();
+        owner.join();
+        if (failure) std::rethrow_exception(failure);
+        sample_capable = false;
     }
     // Use the startup default and a larger server reservation than the actual request. The actual shared scheduler
     // and FixedKvCohort must issue the same passes and one final head as the full serial prefill.
@@ -831,7 +881,9 @@ void profile_parity() {
             {{175U, 1U}, "gfx1151", true, true},   {{32832U, 1U}, "gfx1151", true, true},
             {{1500U, 1U}, "gfx1151", true, true},  {{174U, 1U}, "gfx1151", true, false},
             {{32833U, 1U}, "gfx1151", true, false}, {{16384U, 16U}, "gfx1151", true, false},
-            {{915U, 1U}, "gfx1151", true, true},   {{8320U, 1U}, "gfx1151", true, true},
+            {{915U, 1U}, "gfx1151", true, true},   {{916U, 1U}, "gfx1151", true, true},
+            {{2141U, 1U}, "gfx1151", true, true},  {{2142U, 1U}, "gfx1151", true, true},
+            {{8320U, 1U}, "gfx1151", true, true},
             {{1500U, 8U}, "gfx1151", true, false}, {{1500U, 0U}, "gfx1151", true, false},
             {{1500U, 1U}, "sm_120", true, false},  {{1500U, 1U}, "", true, false},
             {{1500U, 1U}, "gfx1151", false, true},
@@ -896,6 +948,69 @@ void profile_parity() {
         require(off.qualify == nullptr, "STRIX_INK_LOWBIT_HEAD=0 is the off switch in the band too");
         set_env("STRIX_INK_LOWBIT_HEAD", nullptr);
     }
+    // Exercise both public parsers and the native server's load decision. The same request extends beyond the
+    // original timing band even when the server reserves more context than the entire measured interval.
+    for (const char* tier : {"exact", "fast", "turbo"}) {
+        for (const auto* setting : {static_cast<const char*>(nullptr), "0", "sp4t-attn"}) {
+            set_env("STRIX_INK_LOWBIT_HEAD", setting);
+            for (const auto* capacity : {"8192", "65536"}) {
+                selection.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", "hip", "--profile", tier,
+                                       "--context", capacity, "--slots", "1"};
+                loaded.reset();
+                require(factory->create(selection) && loaded, "create Inkling server for SP4 request parity");
+                const mini::MiniPromptExecution run{"gfx1151 test product", loaded->context, 128U, "hip"};
+                const auto extent = mini::mini_serve_weight_extent(*loaded, 1U);
+                const auto admitted = mini::mini_serve_decode_weights(*loaded, "gfx1151", extent, run, true, true);
+                const bool fast = std::string_view(tier) != "exact";
+                const bool automatic = setting == nullptr && fast;
+                require(admitted.per_request == automatic && admitted.options.governed_sp4 == automatic,
+                        "only automatic FAST and inherited TURBO select the governed pack per request");
+                if (setting == nullptr) {
+                    std::ostringstream receipt;
+                    factory->inspect(selection, receipt);
+                    require((receipt.str().find("weight_status pending-device") != std::string::npos) == automatic,
+                            "inspection leaves automatic FAST pack admission pending on the device");
+                }
+                for (const unsigned positions : {174U, 175U, 915U, 916U, 2141U, 2142U, 8320U, 32832U, 32833U}) {
+                    if (positions > extent.context) continue;
+                    auto cli = parse_cli(tier, "hip").weights;
+                    const auto request = mini::mini_request_lowbit_head(cli, "gfx1151", run, positions - 64U, positions, true);
+                    auto server = admitted.options;
+                    if (admitted.per_request) {
+                        server = loaded->weight_options;
+                        const auto served = mini::mini_request_lowbit_head(server, "gfx1151", run, positions - 64U,
+                                                                          positions, true);
+                        require(served.value == request.value && served.status == request.status,
+                                "request receipts use the same resolver status in serving and CLI");
+                    }
+                    require(server.qualify == cli.qualify && server.governed_sp4 == cli.governed_sp4,
+                            "serving and CLI use the same effective image across both candidate edges");
+                    if (!fast) {
+                        const auto& scope = mini::kMiniLowBitDecisions.front().scope;
+                        const auto exact = mini::resolve_mini_resident_weight_load(strix::profile::Name::standard,
+                                                                                  {}, scope, {positions, 1U});
+                        const auto served = mini::resolve_mini_resident_weight_load(strix::profile::Name::standard,
+                                                                                   server, scope, {positions, 1U});
+                        require(exact.storage == served.storage && exact.head_storage == served.head_storage &&
+                                    exact.gate_storage == served.gate_storage,
+                                "an installed or explicitly named FAST arm leaves the EXACT weight roles identical");
+                    }
+                }
+            }
+        }
+    }
+    set_env("STRIX_INK_LOWBIT_HEAD", nullptr);
+    selection.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", "hip", "--profile", "fast",
+                           "--context", "65536", "--prefill-rows", "1"};
+    loaded.reset();
+    require(factory->create(selection) && loaded && loaded->slots == 0U, "create an implicit one-lane server");
+    const auto implicit_extent = mini::mini_serve_weight_extent(*loaded, mini::mini_serve_lane_rows(*loaded));
+    const mini::MiniPromptExecution implicit_run{"gfx1151 test product", 65536U, 1U, "hip"};
+    require(implicit_extent.lanes == 1U &&
+                mini::mini_serve_decode_weights(*loaded, "gfx1151", implicit_extent, implicit_run, true, true).per_request &&
+                !mini::mini_serve_decode_weights(*loaded, "gfx1151", implicit_extent, implicit_run, true, false).per_request,
+            "an effective one-lane cap can route per request without --slots, subject to the request-routing switch");
+    selection.arguments = previous_arguments;
     // The CUDA decode split runs in the decode regime of its sealed promotion row only (sm_120, one lane, the band of
     // resident positions, the request-sized command-line key on the sealed device product and pack): FAST and TURBO
     // (inherited) inside it, the tier below elsewhere and without the key, EXACT never; the off switch stands in the band.
@@ -1159,10 +1274,12 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
             // (clamped) --prefill-rows, else the served lane cap.
             const auto cli = mini::mini_prefill_schedule_from_env(hip_backend, options.tier);
             const unsigned chunk = std::min(shape.prefill_rows.value_or(cli.chunk), context);
+            const bool halo_fast_default = hip_backend && options.tier == strix::profile::Name::fast &&
+                                           context >= 4096U && context <= 8192U;
             const unsigned lanes = shape.slots.value_or(0U) != 0U ? *shape.slots
                                    : shape.prefill_rows                ? chunk
-                                                                       : hip_backend && options.tier == strix::profile::Name::fast &&
-                                         context >= 4096U && context <= 8192U ? 8U : mini::kMiniServeLaneRows;
+                                   : halo_fast_default                ? 8U
+                                                                      : mini::kMiniServeLaneRows;
             const auto rule = mini::mini_prefill_piece_rule(hip_backend, true);
             // The chunk ladder: an implicit chunk keeps the held-back ladder (HIP: the held-back 128 rows; CUDA: the
             // command line's fallback rows, then 128), whose smaller candidates run the held-back route (the lever runs
@@ -1263,25 +1380,29 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
         strings.pop_back();
         if (rc != 0) throw std::runtime_error(error.str());
         require(!created, "Inkling profile inspection should run without device work");
+        const bool hip = std::string_view(backend) == "hip";
         const auto expected = qualify_q8 ? "weight_storage gguf.q8_0@1 weight_status unqualified" :
-                                           "weight_storage plain.bf16@1 weight_status pending";
+            hip && shape.slots == 1U ? "weight_status pending-device" : "weight_storage plain.bf16@1 weight_status pending";
         // The weight plan line is the FAST plan; the other tiers run the same wiring with their own plan.
         if (tier_name != "fast") return;
         require(out.str().find(expected) != std::string::npos, "inspection weight plan differs from CLI plan");
         // The route line names the committed rows per regime (why the image stays BF16 on this backend).
-        const bool hip = std::string_view(backend) == "hip";
         require(hip ? out.str().find(" weight_rows prefill=gate-only@gfx1151,decode=none") !=
                           std::string::npos
                     : out.str().find("weight_rows") == std::string::npos,
                 "inspection does not name the committed per-regime rows");
         if (!hip || qualify_q8) return;
-        // Even an explicit one-slot server can confirm the BF16 default without a device.
         std::ostringstream one, one_error;
         strings.insert(strings.end(), {"--slots", "1", "--family-inspect"});
         const auto one_rc = run({}, one, one_error);
         strings.resize(strings.size() - 3U);
-        require(one_rc == 0 && !created && one.str().find(expected) != std::string::npos,
-                "a one-slot server must report the same BF16 default as an automatic-slot server");
+        // A one-slot instance whose whole extent lies below the SP4 decode bands (175 positions, kMiniLadder) can
+        // never select the governed pack: nothing is deferred and the BF16 default is reported.
+        const bool below_bands = shape.context && *shape.context < 175U;
+        require(one_rc == 0 && !created &&
+                    one.str().find(below_bands ? "weight_storage plain.bf16@1 weight_status pending"
+                                               : "weight_status pending-device") != std::string::npos,
+                "one-slot FAST inspection defers governed pack admission to the native load");
     };
     inspect();
 

@@ -337,6 +337,32 @@ void test_weighted_histogram() {
     if (!released.empty()) REQUIRE(released[0].expert == 5 && released[0].evict == 3);
 }
 
+void test_multirow_copy_order() {
+    const auto m = small_model();
+    PlannerConfig cfg;
+    cfg.promotion_budget_bytes = m.expert_bytes[0];
+    Planner control(m, 1U, cfg);
+    cfg.multirow_first = true;
+    Planner prioritized(m, 1U, cfg);
+    std::uint32_t counts[16]{};
+    counts[0] = 1U;
+    counts[5] = 4U;
+    for (auto* p : {&control, &prioritized}) {
+        p->observe_counts(0U, counts, false);
+        p->end_step();
+    }
+    const auto a = control.plan(), b = prioritized.plan();
+    REQUIRE(a.size() == 1U && b.size() == 1U);
+    if (a.empty() || b.empty()) return;
+    REQUIRE(a.front().expert == 0U && b.front().expert == 5U);
+    REQUIRE(prioritized.plan().front().expert == 5U);  // pure, before commit
+    prioritized.commit(b.front());
+    counts[0] = 4U; counts[5] = 1U;
+    prioritized.observe_counts(0U, counts, false);
+    prioritized.end_step();
+    REQUIRE(prioritized.plan().empty());  // a routed resident is protected
+}
+
 void test_planner() {
     PlannerConfig cfg;
     cfg.upload_bytes_per_step = 1ull << 30;
@@ -487,6 +513,7 @@ int main() try {
     test_flags();
     test_planner();
     test_weighted_histogram();
+    test_multirow_copy_order();
     test_explicit_promotion_budget();
     if (failures) {
         std::cerr << failures << " residency check(s) failed\n";

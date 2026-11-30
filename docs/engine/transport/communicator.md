@@ -174,8 +174,11 @@ than the GPU-direct capacity).
   a device's last one.
 - **Size router.** `STRIX_DIST_ROUTE` unset (or `table`) is the measured default:
   - with host streams (a mixed layout such as data0 host + data1 gpu_direct): up to 64 KB on the host path, two
-    rings up to 1 MB, and above that the mixed route with 35 % of the bytes on the host path
-    (`65536:host,1048576:gpu:2,inf:mix:RINGS:35`);
+    rings up to 1 MB, above that the host path up to the host capacity (the entry follows `resize_bytes`), and
+    only beyond it the mixed route with 35 % of the bytes on the host path
+    (`65536:host,1048576:gpu:2,MAX:host,inf:mix:RINGS:35`). Large messages are prefill exchanges that overlap
+    compute: idle the mixed route is the fastest (64 MB 3.39 GB/s against 2.67 on the host path), but under GPU load
+    the rings' DMA falls to about 1 GB/s while the host path keeps 1.92 GB/s (the mixed route 1.42);
   - without host streams (every stream gpu_direct): one ring up to 32 KB, two rings up to 256 KB, every ring above.
 
   Other values:

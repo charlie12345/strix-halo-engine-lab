@@ -99,7 +99,7 @@ void identities_and_census() {
     const auto no_env = [](const char*) -> const char* { return nullptr; };
     std::string previous;
     for (const char* rule : {"legacy", "full", "mse"}) {
-        const auto resolved = onfly_i4::resolve({"gdn_in,gdn_out", rule}, no_env, true);
+        const auto resolved = onfly_i4::resolve({"gdn_in,gdn_out", rule, ""}, no_env, true);
         const auto receipt = serve::parse_json(resolved.json());
         check(receipt.find("identity")->as_string() == resolved.identity(), "receipt identity");
         check(receipt.find("group_mask")->as_int() == 3, "receipt group mask");

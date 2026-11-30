@@ -136,6 +136,8 @@ struct FixtureBackend {
 
 struct RingBackend : FixtureBackend {
     MiniResidentChunk active{};
+    bool fuse_tails = false;
+    unsigned fused_tails = 0;
     bool trace_banks = false;
     std::array<std::vector<float>, 4> banks;
     unsigned bank_index = 0;
@@ -193,6 +195,17 @@ struct RingBackend : FixtureBackend {
                               / 131072.0F;
         }
     }
+    bool try_convolve_add(LayerVisit visit, MiniConvolutionStream stream, MiniConstRows input,
+                          MiniMutableRows history, MiniMutableRows convolution, MiniConstRows residual,
+                          MiniMutableRows sum, bool convolution_first, bool round_sum) {
+        if (!fuse_tails || active.rows != 1U) return false;
+        ++fused_tails;
+        convolve(visit, stream, input, history, convolution);
+        if (convolution_first) add(MiniConstRows(convolution), residual, sum, round_sum);
+        else add(residual, MiniConstRows(convolution), sum, round_sum);
+        return true;
+    }
+
 };
 
 constexpr unsigned kRingEnd = 2U * kSlidingWindow + 2U;
@@ -260,6 +273,7 @@ bool equal_committed_state(RingLane& lhs, RingLane& rhs) {
 bool check_ring_append() {
     RingLane multi(2);
     RingLane single(1);
+    single.backend.fuse_tails = true;
     const auto visit = mini_schedule().front();
     const auto cache = strix::session::slice_kv_visit(single.plan, visit, {single.keys, single.values});
     if (!cache.wrapped || cache.slots != kSlidingWindow || multi.plan.visit(visit).kv.ring != 2U * kSlidingWindow)
@@ -274,11 +288,16 @@ bool check_ring_append() {
     }
 
     multi.backend.trace_banks = single.backend.trace_banks = true;
+    const auto schedule = mini_schedule();
+    const auto fused_per_token = kLogicalVisits + static_cast<unsigned>(std::ranges::count_if(
+        schedule, [](LayerVisit layer) { return !starts_residual_block(layer); }));
+    const auto fused_before = single.backend.fused_tails;
     multi.append(2, multi_out);
     single.append(1, first_out);
     single.append(1, std::span(single_out).last(kHiddenWidth));
     if (multi.state.committed() != boundary + 2U || !equal_rows(multi_out, single_out) ||
-        !equal_committed_state(multi, single)) return false;
+        !equal_committed_state(multi, single) || multi.backend.fused_tails != 0U ||
+        single.backend.fused_tails - fused_before != 2U * fused_per_token) return false;
     for (std::size_t i = 0; i < multi.backend.banks.size(); ++i) {
         const auto& bank = multi.backend.banks[i];
         if (bank.size() != multi_out.size() || !equal_rows(bank, single.backend.banks[i])) return false;
@@ -532,11 +551,17 @@ struct TapeBackend : RingBackend {
     std::size_t next_copy = 0;
     bool replaying = false;
     unsigned windows = 0;
+    bool replay_single_without_tape = false;
 
     // The fake kernels run the production walk to generate new inputs at each leaf. Keep the
     // D2D commands from the first capture, including both physical endpoints and their extent.
     template <class Work>
-    bool try_window_graph(MiniResidentChunk, Work& work, bool taped) {
+    bool try_window_graph(MiniResidentChunk chunk, Work& work, bool taped) {
+        if (!taped && replay_single_without_tape && chunk.rows == 1U) {
+            work();
+            ++windows;
+            return true;
+        }
         if (!taped || tape_range.empty()) return false;
         next_copy = 0;
         replaying = windows != 0U;
@@ -657,6 +682,26 @@ bool check_convolution_tape_commit() {
     replayed.append(1, false);
     return taped.backend.windows == 6U && replays == 0U && equal_rows(taped.histories, replayed.histories) &&
            equal_rows(std::span(taped.outputs).first(kHiddenWidth), std::span(replayed.outputs).first(kHiddenWidth));
+}
+
+bool check_single_row_window_without_tape() {
+    TapeLane graph(false), eager(false);
+    graph.backend.replay_single_without_tape = true;
+    graph.append(2, false);
+    eager.append(2, false);
+    for (const auto keep : {0U, 1U, 0U, 1U}) {
+        graph.append(1, true);
+        eager.append(1, true);
+        if (!graph.state.staged() || !eager.state.staged() ||
+            !equal_rows(std::span(graph.outputs).first(kHiddenWidth), std::span(eager.outputs).first(kHiddenWidth)))
+            return false;
+        graph.state.commit_staged(graph.backend, keep, [&](unsigned rows) { graph.append(rows, false); });
+        eager.state.commit_staged(eager.backend, keep, [&](unsigned rows) { eager.append(rows, false); });
+        if (graph.state.committed() != eager.state.committed() || !equal_rows(graph.histories, eager.histories) ||
+            graph.keys != eager.keys || graph.values != eager.values)
+            return false;
+    }
+    return graph.backend.windows == 4U;
 }
 
 bool check_draft_tap_frontier() {
@@ -819,6 +864,7 @@ int main() {
     if (!check_ring_append()) return 16;
     if (!check_discarded_capture()) return 19;
     if (!check_draft_tap_frontier()) return 20;
+    if (!check_single_row_window_without_tape()) return 29;
     if (!check_cohort_append()) return 23;
     if (!check_unreset_slot_tape()) return 26;
     if (!check_prepared_groups()) return 24;

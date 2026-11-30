@@ -9,6 +9,7 @@
 
 #include "strix/cuda/ds41_prefill_kernels.hpp"
 #include "strix/ds41_moe.hpp"
+#include "strix/env_flags.hpp"
 
 namespace strix::ds41::cuda::pk {
 namespace {
@@ -25,7 +26,9 @@ std::size_t align256(std::size_t n) { return (n + 255U) / 256U * 256U; }
 
 }  // namespace
 
-void enqueue_lane_dot(const LaneDotView& v, cudaStream_t stream) {
+namespace {
+
+void enqueue_lane_dot_impl(const LaneDotView& v, cudaStream_t stream, bool pdl) {
     require(v.job_count > 0 && v.job_count <= 4U && v.rows > 0, "lane dot: 1..4 jobs, rows > 0");
     for (std::uint32_t j = 0; j < v.job_count; ++j) {
         const LaneDotJob& job = v.jobs[j];
@@ -40,11 +43,18 @@ void enqueue_lane_dot(const LaneDotView& v, cudaStream_t stream) {
     const bool rs = v.epilogue == Epilogue::router_score;
     if (v.type == WeightType::f16) {
         if (rs) STRIX_CUDA_CHECK((dense::launch_lane_dot<std::uint16_t, RouterScore>(v.jobs, v.job_count, v.rows, stream)));
+        else if (pdl) STRIX_CUDA_CHECK((dense::launch_lane_dot<std::uint16_t, dense::LaneDotIdentity, true>(v.jobs, v.job_count, v.rows, stream)));
         else STRIX_CUDA_CHECK((dense::launch_lane_dot<std::uint16_t, dense::LaneDotIdentity>(v.jobs, v.job_count, v.rows, stream)));
     } else {
         if (rs) STRIX_CUDA_CHECK((dense::launch_lane_dot<float, RouterScore>(v.jobs, v.job_count, v.rows, stream)));
         else STRIX_CUDA_CHECK((dense::launch_lane_dot<float, dense::LaneDotIdentity>(v.jobs, v.job_count, v.rows, stream)));
     }
+}
+
+}  // namespace
+
+void enqueue_lane_dot(const LaneDotView& v, cudaStream_t stream) {
+    enqueue_lane_dot_impl(v, stream, false);
 }
 
 void enqueue_engram(const EngramView& v, cudaStream_t stream) {
@@ -56,14 +66,19 @@ void enqueue_engram(const EngramView& v, cudaStream_t stream) {
     float* emb = reinterpret_cast<float*>(base);
     float* kv = v.kv_out ? v.kv_out : reinterpret_cast<float*>(base + align256(std::size_t{v.rows} * width * 4U));
     const std::size_t n = std::size_t{v.rows} * width;
-    STRIX_CUDA_CHECK(::strix::engram::cuda::decode_e4m3_e8m0_256_bf16(v.row_bytes, v.rows * v.cols, n, emb, stream));
+    static const bool requested = ::strix::env_flag_default_off("STRIX_CUDA_ENGRAM_PDL");
+    const bool pdl = requested && !v.fast_tensor_projection && ::strix::engram::cuda::folded_pdl_supported();
+    STRIX_CUDA_CHECK(::strix::engram::cuda::decode_e4m3_e8m0_256_bf16(v.row_bytes, v.rows * v.cols, n, emb, stream, pdl));
     LaneDotView f;
     f.jobs[0] = LaneDotJob{v.kv.data, width, v.kv.rows, emb, width, kv, v.kv.rows};
     f.job_count = 1;
     f.rows = v.rows;
-    enqueue_lane_dot(f, stream);
+    if (v.fast_tensor_projection)
+        STRIX_CUDA_CHECK(dense::launch_lane_dot_bf16_tensor(f.jobs[0], f.rows, stream));
+    else
+        enqueue_lane_dot_impl(f, stream, pdl);
     STRIX_CUDA_CHECK(::strix::engram::cuda::inject_folded_four(
-        {::strix::engram::InjectForm::folded, v.stream, kv, v.q_norm, v.k_norm, nullptr, v.rows, v.hidden, 4, v.eps}, stream));
+        {::strix::engram::InjectForm::folded, v.stream, kv, v.q_norm, v.k_norm, nullptr, v.rows, v.hidden, 4, v.eps}, stream, pdl));
 }
 
 void enqueue_router(const RouterView& v, cudaStream_t stream) {

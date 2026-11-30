@@ -13,7 +13,7 @@
 #include "ernie/hip/block_device.hpp"
 #include "ernie/hip/device_weights.hpp"
 #include "ernie/hip/ffn_device.hpp"
-#include "strix/ernie/pair_session.hpp"
+#include "strix/ernie/serve_slots.hpp"
 #include "xport/hip_pipe_staging.hpp"
 
 #include <hip/hip_runtime.h>
@@ -77,8 +77,37 @@ public:
     void reset() {  // a new chat: fresh attention caches from position 0
         for (auto& a : attention_) a->reset();
     }
-    void select_slot(unsigned lane) {
-        for (auto& a : attention_) a->select_slot(lane);
+    void select_slot(unsigned slot) {
+        for (auto& attention : attention_) attention->select_slot(slot);
+    }
+    std::size_t image_bytes(unsigned rows) const {
+        std::size_t bytes = 0;
+        for (const auto& layer : attention_) bytes += layer->snapshot_bytes(rows);
+        return bytes;
+    }
+    std::vector<std::byte> capture_image(unsigned lane, unsigned rows, hipStream_t stream) {
+        select_slot(lane);
+        std::vector<std::byte> image(image_bytes(rows));
+        std::size_t offset = 0;
+        for (const auto& layer : attention_) {
+            const auto size = layer->snapshot_bytes(rows);
+            layer->capture_prefix(rows, std::span(image).subspan(offset, size), stream);
+            offset += size;
+        }
+        check(hipStreamSynchronize(stream), "KV capture sync");
+        return image;
+    }
+    void restore_image(unsigned lane, unsigned source_rows, unsigned rows,
+                       std::span<const std::byte> image, hipStream_t stream) {
+        if (rows > source_rows || image.size() != image_bytes(source_rows))
+            throw std::invalid_argument("ERNIE KV rank image extent");
+        select_slot(lane);
+        std::size_t offset = 0;
+        for (const auto& layer : attention_) {
+            layer->restore_prefix(source_rows, rows, image.subspan(offset, layer->snapshot_bytes(source_rows)), stream);
+            offset += layer->snapshot_bytes(source_rows);
+        }
+        check(hipStreamSynchronize(stream), "KV restore sync");
     }
     float* streams() { return streams_; }
     // Opt-in per-step clock (nullptr = none, the unchanged path): site steps, attention sub-steps, FFN inner steps.
@@ -104,11 +133,14 @@ public:
     // The step's rows run through the attention in pieces of AttentionLayer::kMaxRows rows from the step start, ascending
     // (collapse -> attention -> expand per piece): the attention sees the pieces it always saw, in the same order.
     void attention_site(unsigned i, unsigned rows, unsigned position, hipStream_t s) {
+        attention_slice(i, 0U, rows, position, s);
+    }
+    void attention_slice(unsigned i, unsigned first_row, unsigned rows, unsigned position, hipStream_t s) {
         const auto& att = *sites_[2U * i];
         const unsigned piece = attention_[i]->piece_rows();
         for (unsigned at = 0; at < rows; at += piece) {
             const unsigned n = std::min(piece, rows - at);
-            const std::size_t flat = std::size_t{at} * kFlat, hidden = std::size_t{at} * kHidden;
+            const std::size_t flat = std::size_t{first_row + at} * kFlat, hidden = std::size_t{first_row + at} * kHidden;
             step_begin(clock_, Step::attn_collapse, s);
             check(att.collapse(streams_ + flat, n, x_ + hidden, s), "attention collapse");
             step_end(clock_, s);
@@ -119,14 +151,38 @@ public:
         }
     }
     void ffn_site(unsigned i, unsigned rows, hipStream_t s) {
+        ffn_slice(i, 0U, rows, s);
+    }
+    void ffn_slice(unsigned i, unsigned first_row, unsigned rows, hipStream_t s) {
         const auto& mlp = *sites_[2U * i + 1U];
+        const auto flat = std::size_t{first_row} * kFlat;
+        const auto hidden = std::size_t{first_row} * kHidden;
         step_begin(clock_, Step::ffn_collapse, s);
-        check(mlp.collapse(next_, rows, x_, s), "ffn collapse");
+        check(mlp.collapse(next_ + flat, rows, x_ + hidden, s), "ffn collapse");
         step_end(clock_, s);
-        check(ffn_[i]->rows(x_, rows, branch_, s), "ffn");  // marks ffn_pre / experts / ffn_post when a clock is set
+        check(ffn_[i]->rows(x_ + hidden, rows, branch_ + hidden, s), "ffn");  // marks ffn_pre / experts / ffn_post when a clock is set
         step_begin(clock_, Step::ffn_expand, s);
-        check(mlp.expand(branch_, next_, rows, streams_, s), "ffn expand");
+        check(mlp.expand(branch_ + hidden, next_ + flat, rows, streams_ + flat, s), "ffn expand");
         step_end(clock_, s);
+    }
+    void grouped_layers(std::span<const session::SlotBook::Group> groups, unsigned rows, bool separate_ffn,
+                        hipStream_t stream, const Observer& draft) {
+        const auto tapped = std::ranges::find(groups, 0U, &session::SlotBook::Group::slot);
+        for (unsigned i = 0; i < last_ - first_; ++i) {
+            for (const auto& group : groups) {
+                attention_[i]->select_slot(group.slot);
+                attention_slice(i, group.row0, group.rows, group.pos0, stream);
+            }
+            if (separate_ffn) {
+                for (const auto& group : groups) ffn_slice(i, group.row0, group.rows, stream);
+            } else {
+                ffn_site(i, rows, stream);
+            }
+            if (draft && tapped != groups.end()) {
+                const auto offset = std::size_t{tapped->row0} * kFlat;
+                draft(first_ + i, next_ + offset, streams_ + offset, tapped->rows);
+            }
+        }
     }
     [[nodiscard]] unsigned first() const { return first_; }
     [[nodiscard]] unsigned last() const { return last_; }
@@ -160,19 +216,38 @@ struct Probe {
 // The Device of the pair session protocol on this rank's layers.
 class HipRank {
 public:
-    HipRank(unsigned rank, const std::string& model, unsigned positions, Probe probe = {}, const std::string& expert_pack = {},
-            unsigned slots = 1U)
-        : rank_(rank), w_(model, CheckpointReadPolicy{.drafter = rank == 1U}, expert_pack), first_(rank == 0U ? 0U : kCut), last_(rank == 0U ? kCut : kLayers),
-          forward_(w_, first_, last_, positions, slots), probe_(std::move(probe)), host_rows_(std::size_t{kMaxRows} * kFlat) {
+    explicit HipRank(const pair::Settings& settings, Probe probe = {}, unsigned slots = 1U, bool local = false)
+        : rank_(settings.rank), w_(settings.model, CheckpointReadPolicy{.drafter = rank_ == 1U || local}, settings.expert_pack,
+                                   settings.decoded_tile, settings.expert_grouping),
+          first_(rank_ == 0U ? 0U : kCut), last_(rank_ == 0U && !local ? kCut : kLayers),
+          separate_ffn_(settings.expert_grouping && settings.decoded_tile),
+          forward_(w_, first_, last_, settings.context, slots), probe_(std::move(probe)), host_rows_(std::size_t{kMaxRows} * kFlat) {
         // The head runs on the last row of a step (plain decode) or on a DSpark verify window (<= 128 rows), never on a
         // whole prompt step: its rows (logits rows x vocab FP32) are sized by those, not by kMaxRows.
-        if (rank == 1U) head_ = std::make_unique<Head>(w_, AttentionLayer::kMaxRows);
+        if (rank_ == 1U || local) head_ = std::make_unique<Head>(w_, AttentionLayer::kMaxRows);
         check(hipStreamCreateWithFlags(&stream_, hipStreamNonBlocking), "stream");
         check(hipDeviceSynchronize(), "load sync");
     }
     HipRank(const HipRank&) = delete;
     HipRank& operator=(const HipRank&) = delete;
-    ~HipRank() { if (stream_) (void)hipStreamDestroy(stream_); }
+    ~HipRank() {
+        if (head_input_) (void)hipFree(head_input_);
+        if (stream_) (void)hipStreamDestroy(stream_);
+    }
+
+    void local_groups(std::span<const session::SlotBook::Group> plan, std::span<const pair::ServeGroup> groups,
+                      std::span<const std::uint32_t> ids, bool prompt, bool final, pair::ServeReply& reply) {
+        embed_upload(ids);
+        forward_.grouped_layers(plan, static_cast<unsigned>(ids.size()), separate_ffn_, stream_, draft_observer_);
+        serve_head(plan, groups, prompt, final, reply);
+    }
+    std::size_t image_bytes(unsigned rows) const { return forward_.image_bytes(rows); }
+    std::vector<std::byte> capture_image(unsigned lane, unsigned rows) {
+        return forward_.capture_image(lane, rows, stream_);
+    }
+    void restore_image(unsigned lane, unsigned source_rows, unsigned rows, std::span<const std::byte> image) {
+        forward_.restore_image(lane, source_rows, rows, image, stream_);
+    }
 
     [[nodiscard]] Weights& weights() { return w_; }
     [[nodiscard]] RankForward& forward() { return forward_; }
@@ -275,6 +350,44 @@ public:
     }
 
 private:
+    void serve_head(std::span<const session::SlotBook::Group> plan, std::span<const pair::ServeGroup> groups,
+                    bool prompt, bool final, pair::ServeReply& reply) {
+        reply.scores.resize(groups.size());
+        reply.ids.clear();
+        if (prompt && !final) {
+            check(hipStreamSynchronize(stream_), "prompt piece sync");
+            return;
+        }
+        const auto rows = prompt ? static_cast<unsigned>(plan.size()) : plan.back().row0 + plan.back().rows;
+        float* head_rows = forward_.streams();
+        if (prompt) {
+            if (!head_input_) head_input_ = device_alloc<float>(std::size_t{pair::kServeSlots} * kFlat);
+            head_rows = head_input_;
+            for (std::size_t i = 0; i < plan.size(); ++i) {
+                const auto last = plan[i].row0 + plan[i].rows - 1U;
+                check(hipMemcpyAsync(head_rows + i * kFlat, forward_.streams() + std::size_t{last} * kFlat,
+                                     seam_bytes(1U), hipMemcpyDeviceToDevice, stream_), "prompt head rows");
+            }
+        }
+        reply.ids.resize(rows);
+        const bool scores = std::ranges::any_of(groups, [](const auto& group) { return group.scores != 0U; });
+        if (!scores && head_->tokens(head_rows, rows, reply.ids, stream_)) return;
+
+        check(head_->rows(head_rows, rows, stream_), "group head");
+        const std::size_t vocab = head_->vocab();
+        id_logits_.resize(std::size_t{rows} * vocab);
+        check(hipMemcpyAsync(id_logits_.data(), head_->logits(), id_logits_.size() * sizeof(float),
+                             hipMemcpyDeviceToHost, stream_), "group logits download");
+        check(hipStreamSynchronize(stream_), "group head sync");
+        for (unsigned row = 0; row < rows; ++row)
+            reply.ids[row] = pair::first_argmax(std::span<const float>(id_logits_).subspan(std::size_t{row} * vocab, vocab));
+        for (std::size_t i = 0; i < groups.size(); ++i) {
+            if (groups[i].scores == 0U) continue;
+            const auto row = prompt ? i : plan[i].row0 + plan[i].rows - 1U;
+            const auto logits = std::span<const float>(id_logits_).subspan(row * vocab, vocab);
+            reply.scores[i].assign(logits.begin(), logits.end());
+        }
+    }
     static std::size_t seam_bytes(unsigned rows) { return std::size_t{rows} * kFlat * sizeof(float); }
     // Host decode of the embedding rows (BF16 -> FP32, copied to the four streams) and upload to streams().
     void embed_upload(std::span<const std::uint32_t> ids) {
@@ -320,11 +433,13 @@ private:
     unsigned active_slot_ = 0U;
     Weights w_;
     unsigned first_, last_;
+    bool separate_ffn_;
     RankForward forward_;
     Probe probe_;
     RankForward::Observer draft_observer_;
     std::unique_ptr<Head> head_;
     hipStream_t stream_ = nullptr;
+    float* head_input_ = nullptr;
     std::vector<float> host_rows_, prompt_logits_, id_logits_;
 };
 

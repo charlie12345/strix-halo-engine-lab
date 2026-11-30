@@ -22,6 +22,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "attn_core/index_score_wmma.hpp"
+
 namespace strix::attn_core::fp4_index {
 
 __device__ __forceinline__ float bf16r(float x) { return weight::scalar_float::bf16_round(x); }
@@ -155,6 +157,75 @@ template <class S, class G> struct Scan {
     __device__ __forceinline__ static std::uint32_t key_of(float s) { return __float_as_uint(s); }  // read back as float
 };
 
+// FAST scan over the same dequantized key/query images as the exact scan.
+// Each work-group scores one request row, retaining the caller's score and
+// radix selection storage. All waves participate in every key-tile epilogue.
+template <class S, class G> struct Bf16Scan {
+    static_assert(S::kDim == idx::kDim && S::kHeads <= idx::kQueries);
+    static constexpr auto kOp = idx::Operand::bf16;
+    struct Args {
+        const float* keys;
+        const float* queries;
+        const float* weights;
+        unsigned first, stride;
+        float* scores;
+    };
+    struct Ctx { unsigned row, history; };
+    struct State {};
+    __device__ static bool begin(const Args& a, Ctx& c) {
+        c.row = blockIdx.y;
+        c.history = G::history(a.first + c.row);
+        return c.history != 0U;
+    }
+    __device__ static void stage_queries(const Args& a, const Ctx& c, std::uint16_t* tile) {
+        const float* src = a.queries + std::size_t{c.row} * S::kHeads * S::kDim;
+        for (unsigned i = threadIdx.x; i < idx::kQueries * S::kDim; i += idx::kThreads) {
+            const unsigned h = i / S::kDim, d = i % S::kDim;
+            tile[idx::slot(h, d)] = h < S::kHeads ? idx::to_bf16(src[i]) : std::uint16_t{0};
+        }
+    }
+    __device__ static void init(const Args&, const Ctx&, State&) {}
+    __device__ static unsigned tiles(const Args&, const Ctx& c) { return 1U + (c.history - 1U) / idx::kKeys; }
+    __device__ static bool live(const Args&, const Ctx&, unsigned) { return true; }
+    __device__ static uint4 key_piece(const Args& a, const Ctx& c, unsigned kt, unsigned k, unsigned piece) {
+        const unsigned pos = kt * idx::kKeys + k;
+        if (pos >= c.history) return make_uint4(0, 0, 0, 0);
+        const float* v = a.keys + std::size_t{pos} * S::kDim + piece * 8U;
+        const auto* vec = reinterpret_cast<const float4*>(v);
+        return idx::pack8<kOp>(vec[0], vec[1]);
+    }
+    __device__ static void tile_begin(const Args&, const Ctx&, State&, unsigned) {}
+    __device__ static void fragment(const Args& a, const Ctx& c, State&, unsigned kt, unsigned kf,
+                                    const idx::Acc (&dot)[idx::kFrags]) {
+        constexpr unsigned per_wave = idx::kFrags * 16U;
+        __shared__ float sum[idx::kWaves][16];
+        const unsigned wave = threadIdx.x / 32U, lane = threadIdx.x % 32U, key = lane % 16U;
+        const float* weights = a.weights + std::size_t{c.row} * S::kHeads;
+        float v = 0.0F;
+#pragma unroll
+        for (unsigned f = 0; f < idx::kFrags; ++f) {
+#pragma unroll
+            for (unsigned j = 0; j < 8U; ++j) {
+                const unsigned head = wave * per_wave + f * 16U + 2U * j + lane / 16U;
+                const float w = head < S::kHeads ? weights[head] : 0.0F;
+                if (w != 0.0F) v = fmaf(fmaxf(dot[f][j], 0.0F), w, v);
+            }
+        }
+        v += __shfl_xor(v, 16, 32);
+        if (lane < 16U) sum[wave][key] = v;
+        __syncthreads();
+        const unsigned pos = kt * idx::kKeys + kf * 16U + key;
+        if (threadIdx.x < 16U && pos < c.history) {
+            float out = 0.0F;
+#pragma unroll
+            for (unsigned w = 0; w < idx::kWaves; ++w) out += sum[w][key];
+            a.scores[std::size_t{c.row} * a.stride + pos] = out;
+        }
+        __syncthreads();
+    }
+    __device__ static void tile_end(const Args&, const Ctx&, State&, unsigned) {}
+};
+
 // ---- the list: radix select (shared select_blocks, ratio 1) + the window. grid rows, block 1024 ----------------------
 struct ListRows {
     unsigned first, stride;  // first position, score row stride
@@ -185,13 +256,18 @@ template <class G> struct IdList {
 template <class S, class G>
 inline hipError_t select_rows(const float* keys, const float* queries, const float* weights, unsigned first, unsigned rows,
                               unsigned stride, float* scores, std::uint32_t* hist0, std::uint32_t* ids,
-                              std::uint32_t* counts, hipStream_t stream) {
+                              std::uint32_t* counts, hipStream_t stream, bool tensor_scores = false) {
     const unsigned widest = G::history(first + rows - 1U);
     if (widest > 0U) {
-        const ScanRows d{rows, first, keys};
-        group_scan::score_kernel<Scan<S, G>><<<dim3((widest + group_scan::kThreads - 1U) / group_scan::kThreads, rows),
-                                               group_scan::kThreads, 0, stream>>>(
-            d, queries, weights, reinterpret_cast<std::uint32_t*>(scores), stride, hist0);
+        if (tensor_scores) {
+            const unsigned tiles = 1U + (widest - 1U) / idx::kKeys;
+            idx::launch<Bf16Scan<S, G>>({keys, queries, weights, first, stride, scores}, idx::wmma_split(tiles), rows, stream);
+        } else {
+            const ScanRows d{rows, first, keys};
+            group_scan::score_kernel<Scan<S, G>><<<dim3((widest + group_scan::kThreads - 1U) / group_scan::kThreads, rows),
+                                                   group_scan::kThreads, 0, stream>>>(
+                d, queries, weights, reinterpret_cast<std::uint32_t*>(scores), stride, hist0);
+        }
         if (const hipError_t e = hipGetLastError(); e != hipSuccess) return e;
     }
     list_kernel<G><<<rows, 1024, 0, stream>>>(ListRows{first, stride, scores, ids, counts});

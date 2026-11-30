@@ -44,6 +44,7 @@
 #include <deque>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <sstream>
 #include <stdexcept>
@@ -146,6 +147,16 @@ public:
     }
     Link(const Link&) = delete;
     Link& operator=(const Link&) = delete;
+
+    void arm_integrity_fault(Usb4IntegrityFault fault) {
+        std::lock_guard lock(tx_mutex_);
+        if (integrity_fault_) throw std::logic_error("USB4 link already has an armed diagnostic fault");
+        integrity_fault_ = fault;
+    }
+    bool integrity_fault_pending() {
+        std::lock_guard lock(tx_mutex_);
+        return integrity_fault_.has_value();
+    }
 
     void set_abort(const std::atomic<bool>* abort) noexcept { abort_ = abort; }
     [[nodiscard]] const std::string& name() const noexcept { return name_; }
@@ -446,6 +457,16 @@ private:
         return nullptr;
     }
     // Writes what it can (one unit at a time, whole units only). Returns whether bytes moved.
+    std::optional<Usb4IntegrityFault> integrity_fault_;  // protected by tx_mutex_
+
+    void advance_written(std::uint64_t seq) {
+        written_through_ = std::max(written_through_, seq + 1U);
+        if (written_through_ >= next_seq_) {
+            std::lock_guard c(ctl_mutex_);
+            last_ack_change_ = clock::now();
+        }
+    }
+
     bool step_tx() {
         std::lock_guard lock(tx_mutex_);
         bool moved = false;
@@ -480,11 +501,7 @@ private:
                 if (cur_.data) {
                     counters_.pieces_out.fetch_add(1, std::memory_order_relaxed);
                     counters_.bytes_out.fetch_add(cur_.payload.size(), std::memory_order_relaxed);
-                    written_through_ = std::max(written_through_, cur_.seq + 1U);
-                    if (written_through_ >= next_seq_) {
-                        std::lock_guard c(ctl_mutex_);
-                        last_ack_change_ = clock::now();  // the acknowledgement clock starts with the last piece
-                    }
+                    advance_written(cur_.seq);
                 }
                 release_acked();
                 continue;
@@ -573,6 +590,19 @@ private:
                 u.payload_crc = crc32c(payload);
                 const auto it = attempts_.find(send_seq_);
                 u.attempt = it == attempts_.end() ? 0U : it->second;
+                if (integrity_fault_ && m->ack) {
+                    const auto fault = *integrity_fault_;
+                    integrity_fault_.reset();
+                    if (fault == Usb4IntegrityFault::lost_piece) {
+                        // Leave the original bytes queued for normal retransmission.
+                        // As with a driver losing a write, advance only the sender's write cursor.
+                        advance_written(send_seq_++);
+                        bump();
+                        moved = true;
+                        continue;
+                    }
+                    u.payload_crc ^= 1U;
+                }
                 start_unit(sealed(u), payload, true, send_seq_);
                 if (ctl_lazy_ack_.load(std::memory_order_acquire)) {  // a pending lazy ACK rides in front, same writev
                     std::lock_guard c(ctl_mutex_);

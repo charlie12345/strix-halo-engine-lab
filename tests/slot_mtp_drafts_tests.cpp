@@ -343,15 +343,19 @@ void grouped_wide_prompt_window() {
     const sv::CohortPrompt prompts[] = {{1, first, true}, {0, second, true}};
     cohort.prefill_group(prompts);
     SB_CHECK(engine.book.planned_rows() == 64U && engine.book.pending().empty(), "one committed wide forward");
+    const sv::CohortProposal round[] = {
+        {.lane = 1, .room = 4, .position = first.size(), .pending = cohort.prefill_top(1)},
+        {.lane = 0, .room = 4, .position = second.size(), .pending = 0}};  // a sampled first id may differ from the greedy score
+    cohort.propose_round(round);
+    SB_CHECK(engine.round_passes > 0, "fresh grouped lanes share the first draft round");
     for (const auto& prompt : prompts) {
         const auto count = static_cast<std::uint32_t>(prompt.tokens.size());
         const auto anchor = cohort.prefill_top(prompt.lane);
         SB_CHECK(anchor == trunk_pick(prompt.tokens.back(), count - 1U), "each group's last score");
-        auto* draft = cohort.lane_chain_drafter(prompt.lane, anchor, count);
-        SB_CHECK(draft != nullptr, "grouped lane has its own drafter");
         std::vector<std::uint32_t> got;
-        draft->draft({}, 4, got);
-        const Lane lane{{prompt.tokens.begin(), prompt.tokens.end()}, anchor};
+        std::vector<double> probability;
+        cohort.propose(prompt.lane, 4, got, probability);
+        const Lane lane{{prompt.tokens.begin(), prompt.tokens.end()}, prompt.lane == 1U ? anchor : 0U};
         SB_CHECK(!got.empty() && got == lone_drafts(prompt.lane, lane, 4), "grouped hidden rows == lone chain");
     }
 }

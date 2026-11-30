@@ -52,4 +52,25 @@ inline ProfileOverrides take_profile_options(std::vector<std::string>& args, ::s
     return out;
 }
 
+// Typed load choices consumed by both native HIP entry points after resolving the profile.
+struct ForwardProfile {
+    std::optional<std::uint32_t> prompt_rows;
+    std::optional<bool> head_q8;
+    std::string decode_iu4;
+};
+
+inline ForwardProfile forward_profile(const ::strix::profile::Resolution& resolved) {
+    namespace sp = ::strix::profile;
+    ForwardProfile out;
+    if (const auto* e = resolved.find("prompt_rows"); e && sp::applied(e->status))
+        out.prompt_rows = static_cast<std::uint32_t>(std::stoul(e->value));
+    if (const auto* e = resolved.find("head_q8"); e && sp::applied(e->status))
+        out.head_q8 = e->value == "1";
+    if (const auto* e = resolved.find("decode_iu4");
+        e && e->value != "off" &&
+        (sp::applied(e->status) || e->status == sp::Status::explicit_env || e->status == sp::Status::explicit_cli))
+        out.decode_iu4 = e->value;
+    return out;
+}
+
 }  // namespace strix::hy4

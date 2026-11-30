@@ -327,6 +327,19 @@ int main(int argc, char** argv) {
                 CHECK(E->slot_committed(i) == pre[i], "slot prefill length");
             }
             std::vector<float> lg(c.vocab), hd(c.hidden);
+            const q::SlotRows mixed[]{{0, 3}, {1, 3}, {2, 2}};
+            const std::uint32_t mixed_ids[]{T[0][0], T[0][1], T[0][2], T[1][5], T[1][6], T[1][7],
+                                           T[2][13], T[2][14]};
+            const auto mixed_out = E->forward_slots(mixed, 3, mixed_ids, q::LogitRows::all, false, 1);
+            CHECK(E->slot_committed(0) == 3 && E->slot_committed(1) == 5 && E->slot_committed(2) == 13,
+                  "prompt rows commit eagerly; the decode windows remain staged");
+            E->read_logits(mixed_out, 5, lg.data());
+            CHECK(std::memcmp(lg.data(), &ref[1].logits[7U * c.vocab], c.vocab * sizeof(float)) == 0,
+                  "mixed prompt/decode logits equal the solo reference");
+            const std::uint32_t mixed_keep[]{1, 0};
+            E->commit_slots(mixed_keep);
+            CHECK(E->slot_committed(0) == 3 && E->slot_committed(1) == 6 && E->slot_committed(2) == 13,
+                  "mixed commit preserves prompt, accepts a decode prefix and discards the other window");
             bool all_same = true;
             std::uint32_t rows_checked = 0;
             for (std::uint32_t step = 0; step < 400; ++step) {

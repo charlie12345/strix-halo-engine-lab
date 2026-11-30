@@ -246,6 +246,64 @@ PairPlan make_pair_plan(const Inventory& inventory, const device::Topology& topo
     }
 }
 
+namespace {
+
+class PairDeploymentProvider final : public deploy::FootprintProvider {
+public:
+    explicit PairDeploymentProvider(const PairPlan& pair) : pair_(pair) {}
+
+    std::string model() const override { return "ernie-5.5-flash-preview"; }
+    std::vector<std::string> topologies() const override { return {"pipeline"}; }
+    std::vector<deploy::Format> formats(const std::string&) const override { return {{"native", "native"}}; }
+
+    deploy::Footprint footprint(const deploy::Spec& spec, const deploy::Candidate& candidate,
+                                std::uint32_t rank) const override {
+        if (candidate.ranks != pair_.ranks.size() || pair_.local)
+            throw std::invalid_argument("ERNIE deployment requires a complete two-rank checkpoint plan");
+        if (candidate.context != pair_.limits.context)
+            throw std::invalid_argument("deployment context differs from the ERNIE pair plan");
+        if (spec.profile != "auto" && spec.profile != "exact")
+            throw std::invalid_argument("ERNIE target-only pair planning requires the exact profile");
+        if (spec.link != pair_.transport && !(spec.link == "usb4-auto" && pair_.transport == "usb4auto"))
+            throw std::invalid_argument("deployment link differs from the ERNIE pair plan");
+
+        const auto& memory = pair_.ranks.at(rank).memory;
+        deploy::Footprint result;
+        result.weights = memory.weight_resident;
+        result.kv_total = deploy::checked_add(memory.kv_resident, memory.carry);
+        result.workspace = deploy::checked_add(memory.scratch, memory.logits);
+        result.staging = deploy::checked_add(memory.exchange, memory.load_staging);
+        result.extra.emplace_back("pair_reserve", memory.reserve);
+        return result;
+    }
+
+private:
+    const PairPlan& pair_;
+};
+
+} // namespace
+
+deploy::Plan resolve_pair_deployment(deploy::Spec spec, const PairPlan& pair) {
+    if (!deploy::pinned(spec, "context")) spec.context = pair.limits.context;
+    if (!spec.nodes) spec.nodes = static_cast<std::uint32_t>(pair.ranks.size());
+    if (spec.link == "auto") spec.link = pair.transport;
+    auto devices = spec.devices;
+    if (devices.size() == pair.ranks.size()) {
+        for (std::size_t rank = 0; rank < devices.size(); ++rank) {
+            auto& device = devices[rank];
+            if (device.mem_free_bytes <= device.mem_total_bytes)
+                deploy::apply_budget(device, pair.ranks[rank].memory.usable);
+        }
+    }
+    auto plan = deploy::resolve(spec, devices, PairDeploymentProvider(pair));
+    if (!plan.refused) {
+        plan.route_json = "{\"scope\":\"target-only-pair-bring-up\",\"cut\":" +
+            std::to_string(pair.ranks[0].placement.last()) + ",\"prefill_rows\":" +
+            std::to_string(pair.limits.prefill_rows) + "}";
+    }
+    return plan;
+}
+
 void stream_pair_weights(const PairRank& rank, std::span<std::byte> staging, const PairWeightWrite& write) {
     if (!rank.memory.admitted()) throw std::invalid_argument("ERNIE pair: rank exceeds usable memory");
     if (staging.size() > rank.memory.load_staging)

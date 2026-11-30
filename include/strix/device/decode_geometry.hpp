@@ -82,10 +82,20 @@ constexpr std::uint64_t gdn_convolution_heads(unsigned key_heads, unsigned value
 constexpr LaunchGeometry gdn(unsigned heads, unsigned groups = 1) { return row_groups(heads, groups, 128); }
 
 // Strides, tile size and stages used by the native padded BF16 attention layout.
-template <int Width>
+template <int Width, int Keys = 32>
 struct PaddedFlashStorage {
     static constexpr int D = Width, KB = 2 * D + 32, VB = 2 * D + 16;
-    static constexpr int keys = 32, STAGES = 2, K_TILE = keys * KB, STAGE = K_TILE + keys * VB;
+    static constexpr int keys = Keys, STAGES = 2, K_TILE = keys * KB, STAGE = K_TILE + keys * VB;
+};
+
+// D512 stages half as many key positions. The query fragments are shared
+// by the two warps that own disjoint 256-column PV slices.
+template <int Width>
+struct F16ResidualFlashStorage : PaddedFlashStorage<Width, Width == 512 ? 16 : 32> {
+    using Base = PaddedFlashStorage<Width, Width == 512 ? 16 : 32>;
+    static constexpr int query_bytes = Width >= 256 ? (Width / 16) * 8 * 32 * 4 : 0;
+    static constexpr int shared_bytes = Base::STAGES * Base::STAGE + query_bytes;
+    static constexpr int value_width = Width == 512 ? 256 : Width;
 };
 
 // The unpadded XOR-swizzled K/V image used by the native CUDA prompt flash.

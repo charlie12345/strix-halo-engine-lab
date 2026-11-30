@@ -62,6 +62,25 @@ void least_load() {
     router.finished(1, request("d"));
 }
 
+void work_aware_placement() {
+    ReplicaRouter router(2, 256, 64, true);
+    std::vector<ReplicaState> states{replica(0), replica(0)};
+    const std::string common = prompt('p', 2, 'a', 2);
+    const RouteRequest long_job{"session", common, 8192}, short_job{{}, common, 16};
+    require(router.place(long_job, states) == 0, "initial work tie");
+    require(router.place(short_job, states) == 1, "short request avoids the long request despite prefix affinity");
+    require(router.place(short_job, states) == 1, "outstanding work separates equal request counts");
+    require(router.place(long_job, states) == 0, "work-aware routing preserves named session affinity");
+    router.finished(0, long_job);
+    router.finished(0, long_job);
+    require(router.place(short_job, states, 1U) == 1, "work-aware routing honors connection exclusion");
+    require(router.place(short_job, states) == 0 && router.last_reason() == RouteReason::prefix,
+            "releasing requests returns capacity and the hot prefix");
+    router.finished(0, short_job);
+    states[0] = replica(0, 10);
+    require(router.place(short_job, states) == 1, "externally queued work is included");
+}
+
 void session_stickiness() {
     ReplicaRouter router(2, 256, 64);
     std::vector<ReplicaState> states{replica(5), replica(0)};
@@ -186,6 +205,8 @@ void status_and_request_parsing() {
     require(rb.prompt_bytes.substr(0, ra.prompt_bytes.size() - 1) == ra.prompt_bytes.substr(0, ra.prompt_bytes.size() - 1),
         "conversation prefix is a byte prefix");
     require(ra.estimated_tokens == ra.prompt_bytes.size() / 4, "token estimate");
+    auto bounded = route_request_from_http("/v1/responses", "", R"({"input":"ABCD","max_output_tokens":512})", c);
+    require(bounded.estimated_tokens == bounded.prompt_bytes.size() / 4 + 512, "estimate includes explicit generation budget");
 
     auto rc = route_request_from_http("/v1/sessions/alpha/generate", "hdr", R"({"prompt":"p"})", c);
     require(rc.session_key == "alpha", "session id from the path");
@@ -209,6 +230,7 @@ int main() {
 #endif
     try {
         least_load();
+        work_aware_placement();
         session_stickiness();
         prefix_affinity();
         unhealthy_and_excluded();

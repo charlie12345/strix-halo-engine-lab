@@ -1,4 +1,5 @@
 #include "strix/serve/cohort_session.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/serve/job_sampling.hpp"
 
 #include <algorithm>
@@ -55,6 +56,11 @@ CohortSession::CohortSession(GenerationQueue& queue, CohortBackend& backend, Coh
           };
           return hooks;
       }()), requested_gap_ms_(cohort_.prompt_gap_ms()), applied_gap_ms_(requested_gap_ms_) {
+    // the shared arrival gather (CohortSessionHooks::kArrivalGather or the engine's value), or the A/B switch in ms
+    if (const long ms = env_number<long>("STRIX_SERVE_ARRIVAL_GATHER_MS", -1L, 0L, 1000L); ms >= 0L)
+        owner_.arrival_gather = std::chrono::milliseconds(ms);
+    if (owner_.arrival_gather < std::chrono::microseconds::zero())
+        throw std::invalid_argument("cohort session arrival gather must not be negative");
     if (owner_.idle && owner_.idle_interval <= std::chrono::milliseconds::zero())
         throw std::invalid_argument("cohort session idle interval must be positive");
 }

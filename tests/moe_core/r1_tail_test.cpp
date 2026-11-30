@@ -312,7 +312,61 @@ void shared_conv_helpers() {
 
 }  // namespace
 
+// Attention store tail (core::dense_linear::tail_kernel + ConvResidualTail, Inkling attention_tail): the incumbent
+// chain is projection sum -> separate Bf16Round pass (scalar_float::bf16_round) -> post convolution (rounded output)
+// -> add(conv, addend) unrounded, or no add at a residual block start. The fused store rounds the sum with the same
+// function and hands it to the tail with conv_output = null, residual = addend, sum = the incumbent add's output
+// (addend + conv: IEEE addition commutes, signed zeros and one-sided NaN included).
+template <unsigned Taps>
+void attention_tail_case(std::size_t channels, bool block_start, unsigned seed) {
+    std::mt19937 rng(seed);
+    const strix::core::ShortConvolution plan{channels, Taps, 0U, 1.0F, 2.2360679774997898F};
+    const auto weights = bf16_values(rng, Taps * channels, 0.5F);
+    std::normal_distribution<float> dist(0.0F, 3.0F);
+    std::vector<float> history_ref((Taps - 1) * channels, 0.0F), history_fused = history_ref;
+    for (unsigned step = 0; step < 6; ++step) {
+        std::vector<float> sums(channels);  // FP32 projection sums (not BF16 values)
+        for (auto& s : sums) s = dist(rng);
+        auto addend = bf16_values(rng, channels, 2.0F);
+        if (step == 3) {
+            sums[0] = -0.0F;
+            addend[0] = 0.0F;
+            sums[1] = from_bits(0x7fa00001U);    // signalling NaN payload through the round
+            addend[2] = from_bits(0x7fc00123U);  // one-sided NaN on the addend
+            sums[channels - 1] = 3.0e38F;
+        }
+        // Incumbent: round pass, convolution node, add node.
+        std::vector<float> rounded(channels), conv_ref(channels), sum_ref(channels);
+        for (std::size_t c = 0; c < channels; ++c) rounded[c] = bf16_round(sums[c]);
+        strix::core::causal_short_convolution(plan, rounded, weights, {}, history_ref, conv_ref);
+        for (std::size_t c = 0; c < channels; ++c) {
+            conv_ref[c] = bf16_round(conv_ref[c]);
+            sum_ref[c] = conv_ref[c] + addend[c];  // add(residual_ = conv, hidden_, round false)
+        }
+        // Fused: the store tail sees bf16_round(sum) per output.
+        std::vector<float> stored(channels), out_fused(channels, -1.0F);
+        for (std::size_t c = 0; c < channels; ++c) stored[c] = bf16_round(sums[c]);
+        const tail::ConvResidualTail<Taps> t{plan,
+                                             weights.data(),
+                                             history_fused.data(),
+                                             block_start ? out_fused.data() : nullptr,
+                                             block_start ? nullptr : addend.data(),
+                                             block_start ? nullptr : out_fused.data(),
+                                             true,
+                                             false};
+        check(tail::admits(t, 1U, static_cast<unsigned>(channels)), "attention tail admitted");
+        run_tail<1>(t, 0U, stored, channels);
+        check(same_bits(stored, rounded), "attention tail stored row = separate round");
+        check(same_bits(history_fused, history_ref), "attention tail history bits");
+        check(same_bits(out_fused, block_start ? conv_ref : sum_ref),
+              block_start ? "attention tail conv bits (block start)" : "attention tail sum bits");
+    }
+}
+
 int main() {
+    attention_tail_case<4>(2304, false, 11U);
+    attention_tail_case<4>(2304, true, 12U);
+    attention_tail_case<4>(66, false, 13U);
     // Inkling shape class: 4 taps, divisor sqrt(5), rounded conv and sum; live < Columns on the last CTA (66 % 4).
     conv_residual_case<4, 4>(66, 4, 0.0F, true, true, true, 1U);
     conv_residual_case<2, 4>(2304, 4, 0.0F, true, true, true, 2U);

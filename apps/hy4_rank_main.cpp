@@ -13,6 +13,7 @@
 #include "hy4/hip/hy4_hip_forward.hpp"
 #include "hy4/hip/hy4_hip_plan.hpp"
 #include "hy4/hip/hy4_hip_prime.hpp"
+#include "strix/session/kv_form_matrix.hpp"
 #include "hy4/hip/hy4_hip_rows.hpp"
 #include "hy4/hy4_speculation.hpp"
 #include "device/hip_cost_identity.hpp"
@@ -660,6 +661,8 @@ int run(int argc, char** argv) {
     std::vector<double> tp_rates;
     double tp_trip_us = 0.0;
     bool tp_force = false, measured_tp = false, pair_expected = false;
+    std::string deploy_file;  // --deploy FILE|auto: shared pair admission before any device owner; --deploy-check prints it only
+    bool deploy_check = false;
     std::string prefill_route = "auto";
     std::string pair_receipt = strix::envcfg::text("STRIX_PLACEMENT_RECEIPT") ?
         strix::envcfg::text("STRIX_PLACEMENT_RECEIPT") : "";
@@ -738,6 +741,8 @@ int run(int argc, char** argv) {
         else if (a == "--tp-transport" && more) tp_spec = args[++i];
         else if (a == "--tp-trip-us" && more) tp_trip_us = std::stod(args[++i]);
         else if (a == "--tp-force") tp_force = true;
+        else if (a == "--deploy" && more) deploy_file = args[++i];
+        else if (a == "--deploy-check") deploy_check = true;
         else if (a == "--prefill-route" && more) {
             prefill_route = args[++i];
             if (!strix::hy4::hipbind::prime::valid_route(prefill_route)) throw std::invalid_argument("--prefill-route auto|one|stages|ring");
@@ -757,6 +762,35 @@ int run(int argc, char** argv) {
     if (o.parts.size() == 1U) {
         const auto parts = strix::weight_pack::gguf_parts(o.parts.front().string());
         o.parts.assign(parts.begin(), parts.end());
+    }
+    if (deploy_check && deploy_file.empty()) throw std::invalid_argument("--deploy-check needs --deploy FILE|auto");
+    if (!deploy_file.empty()) {
+        // Host-only admission on the shared planner before any device owner: the pack's tensor census and this plan's
+        // caches (strix/deploy/layer_pair.hpp). The Engram table stays in host pages and is not a device owner.
+        const auto cfg = strix::hy4::Config::from_gguf(o.parts.front());
+        std::vector<strix::gguf::FileInfo> infos;
+        for (const auto& part : o.parts) infos.push_back(strix::gguf::read_file(part));
+        std::vector<strix::hy4::hipbind::TensorSize> sizes;
+        for (const auto& info : infos)
+            for (const auto& tensor : info.tensors) sizes.push_back({tensor.name, tensor.byte_size});
+        auto dspec = strix::deploy::load_spec(deploy_file);
+        if (!strix::deploy::pinned(dspec, "context")) dspec.context = o.context;
+        if (dspec.topology == "auto") dspec.topology = tp_rank >= 0 ? "tp2" : "pipeline";
+        const auto* env_rank = strix::envcfg::text("HY4_RANK");
+        const unsigned rank = tp_rank >= 0 ? static_cast<unsigned>(tp_rank) : (env_rank && std::string_view(env_rank) == "1" ? 1U : 0U);
+        const auto* transport = strix::envcfg::text("HY4_TRANSPORT");
+        // Widest prompt window the pair picker uses when --prompt-rows is not given (receipts 1024..4096).
+        auto inv = strix::hy4::hipbind::deploy_inventory(cfg, sizes, o.prompt_rows ? o.prompt_rows : 4096U,
+            std::max(o.verify_rows, strix::hy4::hipbind::rows::kMaxVerifyRows), cut, transport ? transport : "usb4auto");
+        // The census covers the EXACT and FAST pack owners; the TURBO iu4 decode images are extra device owners.
+        for (int k = 1; k + 1 < argc; ++k)
+            if (std::string_view(argv[k]) == "--profile") inv.profile = argv[k + 1];
+        if (inv.profile == "turbo") throw std::invalid_argument("--deploy: Hy4 TURBO iu4 images are not in the pair census");
+        const auto plan = strix::deploy::resolve_layer_pair(dspec,
+            strix::deploy::inspection_devices(dspec, rank, strix::deploy::probe_device()), inv);
+        std::cout << plan.to_json() << '\n';
+        if (deploy_check) return plan.refused ? 1 : 0;
+        strix::deploy::require_plan(plan);
     }
     bool layer_pair = std::getenv("HY4_RANK") != nullptr;
     namespace hp = strix::hy4::profile;
@@ -873,15 +907,10 @@ int run(int argc, char** argv) {
         std::cout << config.dump() << '\n';
         return 0;
     }
-    if (const auto* e = resolved->find("prompt_rows"); e != nullptr && !rows_explicit && strix::profile::applied(e->status))
-        o.prompt_rows = static_cast<std::uint32_t>(std::stoul(e->value));
-    if (const auto* e = resolved->find("head_q8"); e != nullptr && !head_explicit && strix::profile::applied(e->status)) o.head_q8 = e->value == "1";
-    // TURBO decode_iu4: the resolved classes; the forward reads the calibrated pack beside each part (refuses when absent).
-    if (const auto* e = resolved->find("decode_iu4");
-        e != nullptr && e->value != "off" &&
-        (strix::profile::applied(e->status) || e->status == strix::profile::Status::explicit_env ||
-         e->status == strix::profile::Status::explicit_cli))
-        o.decode_iu4 = e->value;
+    const auto load_profile = strix::hy4::forward_profile(profile);
+    if (!rows_explicit) o.prompt_rows = load_profile.prompt_rows.value_or(o.prompt_rows);
+    if (!head_explicit) o.head_q8 = load_profile.head_q8.value_or(o.head_q8);
+    o.decode_iu4 = load_profile.decode_iu4;
     strix::profile::apply(profile);  // environment levers the profile sets (pf_mha), before any forward reads them
     std::cout << profile.describe() << "regime " << hp::device_name(regime.device) << " / " << hp::topology_name(regime.topology)
               << " / prompt " << regime.prompt_tokens << "\n" << std::flush;
@@ -892,7 +921,7 @@ int run(int argc, char** argv) {
     if (o.parts.empty() || prompt.empty())
         throw std::invalid_argument("usage: strix-hy4-rank PART1.gguf [PART2.gguf] --ids-file F [--gen N] [--teacher F] [--layers D] "
                                     "[--context C] [--top K] [--timing] [--prompt-rows R] [--dump-logits F] [--profile exact|fast|turbo] [--dfly-arm sel|only [--dfly FILE|off]] "
-                                    "[--rank 0|1 --cut K | --stage-map C0,C1,..,L|off --repeat K --port P --pipe-guess copy|off --window-costs ROWS:MS,...]");
+                                    "[--rank 0|1 --cut K | --stage-map C0,C1,..,L|off --repeat K --port P --pipe-guess copy|off --window-costs ROWS:MS,...] [--deploy FILE|auto [--deploy-check]]");
     // The whole-model route can verify drafts on one node or both tensor ranks.
     // The layer split instead uses the shared pipeline's copy hook.
     spec_run.whole_model = !layer_pair && spec_run.whole_model;
@@ -911,7 +940,10 @@ int run(int argc, char** argv) {
                              dump_path.empty() && !timing;
     if ((spec_on || rows_prompt) && o.verify_rows == 0U) o.verify_rows = hr::kMaxVerifyRows;
     if (rows_prompt) prompt_vrows = std::min(prompt_vrows, o.verify_rows);
-    o.nextn = o.nextn || (spec_on && strix::hy4::draft_data::mtp && spec_run.block_in_pack && dfly_arm != "only");
+    // The next-token workspace also holds the prompt hidden rows (Forward::set_prompt_hidden) that the DFly2 source reads, so
+    // `--dfly-arm only` keeps it (without it the prompt pass throws "prompt hidden rows need ForwardOptions::nextn"); only
+    // the MTP source itself is skipped for that arm.
+    o.nextn = o.nextn || (spec_on && strix::hy4::draft_data::mtp && spec_run.block_in_pack);
     std::cout << "decode " << (spec_on ? "speculative (verify rows emit the greedy ids)" : "plain steps")
               << " [" << spec_decision.source
               << (spec_decision.enabled && !spec_on ? (gen <= 1U ? ", one id" : ", context holds no verify pass") : "") << "]"
@@ -1266,6 +1298,8 @@ int run(int argc, char** argv) {
 
 int main(int argc, char** argv) {
     try {
+        // --kv through the shared KV form registry (bf16 latent native; other forms refused with their table state).
+        (void)strix::session::kv_forms::bind_main(argc, argv, strix::session::kv_forms::Engine::hy4, strix::session::kv_forms::Backend::hip);
         return run(argc, argv);
     } catch (const std::exception& error) {
         std::cerr << "strix-hy4-rank: " << error.what() << "\n";

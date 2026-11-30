@@ -26,6 +26,7 @@
 #include "strix/serve/json.hpp"
 #include "strix/serve/secure_equal.hpp"
 #include "strix/handoff_policy.hpp"
+#include "strix/handoff_split.hpp"
 
 #include "qwen_handoff.hpp"
 #include "strix/serve/http_client.hpp"
@@ -45,6 +46,7 @@
 #include <memory>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -113,8 +115,10 @@ struct Job : qreq::PrefillRequest {
 
 class Service {
 public:
-    Service(qp::Prefill& p, const qp::Config& config, std::string handoff_key, qh::Options handoff)
-        : p_(p), config_(config), max_positions_(config.max_positions), handoff_key_(std::move(handoff_key)), handoff_(std::move(handoff)) {
+    Service(qp::Prefill& p, const qp::Config& config, std::string handoff_key, qh::Options handoff,
+            std::optional<strix::handoff::SplitModel> coop = std::nullopt)
+        : p_(p), config_(config), max_positions_(config.max_positions), handoff_key_(std::move(handoff_key)), handoff_(std::move(handoff)),
+          coop_(std::move(coop)) {
         worker_ = std::thread([this] { loop(); });
     }
     ~Service() {
@@ -191,6 +195,22 @@ private:
             if (layout.max_context && job.tokens.size() + 1 > layout.max_context)
                 return {413, R"({"error":"prompt does not fit the node context"})"};
             const std::vector<std::uint32_t> prefix(job.tokens.begin(), job.tokens.begin() + static_cast<std::ptrdiff_t>(position));
+            // "local_rows":"auto": the cut from the node's published state bytes, the link and the node's measured
+            // prefill curve (strix/handoff_split.hpp). Placement only: the imported state is the same bits for any cut.
+            std::optional<strix::handoff::SplitPlan> coop_plan;
+            if (job.local_auto) {
+                if (!coop_) return {400, R"({"error":"local_rows auto needs the service started with --coop-local-rate"})"};
+                auto m = *coop_;
+                m.row_bytes = static_cast<double>(layout.row_bytes);
+                m.fixed_bytes = static_cast<double>(layout.fixed_bytes);
+                const bool encoded = options.codec == "bp-v1" &&
+                                     std::find(layout.codecs.begin(), layout.codecs.end(), "bp-v1") != layout.codecs.end();
+                const strix::handoff::CodecModel codec;
+                m.ratio_rows = encoded ? codec.ratio_bf16 : 1.0;
+                m.ratio_fixed = encoded ? codec.ratio_fp32 : 1.0;
+                coop_plan = strix::handoff::choose_split(m, position, false);
+                job.local_rows = coop_plan->local_rows;
+            }
             if (job.local_rows >= position) return {400, R"({"error":"local_rows must be below the prompt length - 1"})"};
             sender.begin(prefix, position, qo::handoff_numerical_id_config(kNumericalName, config_), kReduction, kStateUpdate, job.local_rows);
             // Cooperative: the node prefills prompt[0, q] itself meanwhile (its prefix cache keeps the checkpoint at q).
@@ -261,6 +281,16 @@ private:
             reply.set("wire_bytes", Json(sender.timing().wire_bytes));
             reply.set("encoding", Json(sender.timing().encoding));
             if (job.local_rows) reply.set("local_rows", Json(job.local_rows));
+            if (coop_plan) {  // the cost model's prediction for this request (not a measurement)
+                Json c = Json::object();
+                c.set("kind", Json(std::string(strix::handoff::split_kind_name(coop_plan->kind))));
+                c.set("local_rows", Json(coop_plan->local_rows));
+                c.set("predicted_s", Json(coop_plan->predicted_s));
+                c.set("predicted_local_s", Json(coop_plan->local_s));
+                c.set("predicted_remote_s", Json(coop_plan->remote_s));
+                c.set("predicted_remote_only_s", Json(coop_plan->remote_only_s));
+                reply.set("coop", c);
+            }
             try { reply.set("import", strix::serve::parse_json(node)); } catch (...) { reply.set("import", Json(node)); }
             return {200, reply.dump()};
         } catch (const std::exception& e) {
@@ -284,6 +314,7 @@ private:
     std::uint32_t max_positions_;
     std::string handoff_key_;
     qh::Options handoff_;
+    std::optional<strix::handoff::SplitModel> coop_;  // set by --coop-local-rate; enables "local_rows":"auto"
     std::mutex m_;
     std::condition_variable cv_;
     std::deque<std::unique_ptr<Job>> q_;
@@ -363,6 +394,10 @@ int main(int argc, char** argv) {
     // family defaults; --handoff-link CLASS|MB/s declares the link so `auto` can choose codec and encode threads.
     const strix::handoff::Choice handoff_family{strix::handoff::Codec::bp_v1, 2, 4, 1};
     strix::handoff::Request handoff_req;
+    std::vector<strix::handoff::RatePoint> coop_local;
+    std::uint64_t coop_unit = 4096;
+    double coop_remote_rate = 0.0, coop_remote_fixed_s = 0.0;
+    std::optional<strix::handoff::SplitModel> coop;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string { if (i + 1 >= argc) { std::fprintf(stderr, "%s needs a value\n", a.c_str()); std::exit(1); } return argv[++i]; };
@@ -379,6 +414,17 @@ int main(int argc, char** argv) {
         else if (a == "--handoff-connections") handoff_req.streams = next();
         else if (a == "--handoff-link") handoff_req.link = next();
         else if (a == "--handoff-chunk-mib") handoff.chunk_bytes = static_cast<std::uint64_t>(std::max(1, std::atoi(next().c_str()))) << 20;
+        // Cooperative cut ("local_rows":"auto", strix/handoff_split.hpp): the node's measured one-node prefill curve,
+        // its checkpoint interval (--prefix-cache-every, node default 4096), optional producer rate / fixed seconds.
+        else if (a == "--coop-local-rate" || a == "--coop-unit" || a == "--coop-remote-rate" || a == "--coop-remote-fixed-s") {
+            const std::string v = next();
+            try {
+                if (a == "--coop-local-rate") coop_local = strix::handoff::parse_rate_points(v, a);
+                else if (a == "--coop-unit") coop_unit = std::stoull(v);
+                else if (a == "--coop-remote-rate") coop_remote_rate = std::stod(v);
+                else coop_remote_fixed_s = std::stod(v);
+            } catch (const std::exception& e) { std::fprintf(stderr, "%s %s: %s\n", a.c_str(), v.c_str(), e.what()); return 1; }
+        }
         else { std::fprintf(stderr, "unknown flag %s\n", a.c_str()); return 1; }
     }
     qo::Resolved resolved;
@@ -402,6 +448,22 @@ int main(int argc, char** argv) {
         handoff.encode_threads = r.choice.encode_threads;
         for (const auto& line : r.lines)
             if (line.rfind("handoff encode_batch", 0) != 0) std::fprintf(stderr, "qwen prefill service: %s\n", line.c_str());
+        if (!coop_local.empty()) {
+            // The link prices the cut: the declared one, else the measured PC -> node 1 GbE row (stated, never silent).
+            const auto link = r.link ? *r.link : *strix::handoff::find_link("1gbe");
+            strix::handoff::SplitModel m;
+            m.local = coop_local;
+            m.unit = coop_unit;
+            m.rate_remote_tok_s = coop_remote_rate;
+            m.remote_fixed_s = coop_remote_fixed_s;
+            m.goodput_MBps = link.goodput_MBps;
+            m.row_bytes = 1.0;  // replaced per request by the node layout
+            strix::handoff::validate(m);
+            coop = m;
+            std::fprintf(stderr, "qwen prefill service: coop local_rows auto: link %s %.1f MB/s%s, unit %llu, %zu local rate points\n",
+                         std::string(link.name).c_str(), link.goodput_MBps, r.link ? "" : " (undeclared: measured 1gbe)",
+                         static_cast<unsigned long long>(coop_unit), coop_local.size());
+        }
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());
         return 1;
@@ -435,7 +497,7 @@ int main(int argc, char** argv) {
     catch (const std::exception& e) { std::fprintf(stderr, "invalid configuration: %s\n", e.what()); return 1; }
     qp::Prefill& p = *loaded;
     std::printf("{\"event\":\"loaded\",\"describe\":%s}\n", p.describe().c_str());
-    Service svc(p, c, handoff_key, handoff);
+    Service svc(p, c, handoff_key, handoff, coop);
     std::printf("{\"event\":\"READY\",\"bind\":\"%s\",\"port\":%s}\n", bind.c_str(), port.c_str());
     std::fflush(stdout);
     // At most kMaxLiveConnections handlers run at once (a handler closes its own socket); a refused connection, or

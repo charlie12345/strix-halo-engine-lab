@@ -511,9 +511,23 @@ void test_router() {
         ::unsetenv("STRIX_DIST_ROUTE");
         strix::dist::Communicator a({0, 2, 1, 1}, std::move(m0), std::move(x0), 4U << 20U), b({1, 2, 1, 1}, std::move(m1), std::move(x1), 4U << 20U);
         ::setenv("STRIX_DIST_ROUTE", "gpu", 1);
-        expect(a.route_text() == "65536:host,1048576:gpu:2,inf:mix:4:35" && a.route_text() == b.route_text(),
+        // Above 1 MB the host path up to the host capacity (large messages overlap compute; the rings' DMA loses under
+        // GPU load), the mixed route only beyond it.
+        expect(a.route_text() == "65536:host,1048576:gpu:2,4194304:host,inf:mix:4:35" && a.route_text() == b.route_text(),
                "default route table with host streams (" + a.route_text() + ")");
-        std::cout << "router default (host streams available): " << a.route_text() << std::endl;
+        bad = 0;
+        std::exception_ptr e_default;
+        std::thread t([&] { try { run(b, 1); } catch (...) { e_default = std::current_exception(); } });
+        run(a, 0);
+        t.join();
+        if (e_default) std::rethrow_exception(e_default);
+        expect(bad == 0U, "default-route exchanges byte-exact (" + std::to_string(bad.load()) + " differ)");
+        // The host tail follows the host capacity.
+        a.resize_bytes(8U << 20U);
+        b.resize_bytes(8U << 20U);
+        expect(a.route_text() == "65536:host,1048576:gpu:2,8388608:host,inf:mix:4:35" && a.route_text() == b.route_text(),
+               "default host tail follows resize_bytes (" + a.route_text() + ")");
+        std::cout << "router default (host streams available): " << a.route_text() << "; exchanges of 3 B .. 3 MB byte-exact" << std::endl;
     }
     // Mixed route: large messages split between the host path (head) and two rings (tail), at the same time.
     {

@@ -98,6 +98,12 @@ public:
     // The last verify pass emitted `emitted` (accepted drafts + next token): emitted[i] follows verify row i
     // (row 0 = the anchor). Rows 0..emitted.size()-1 are now committed target positions.
     virtual void accept(std::span<const std::uint32_t> emitted) = 0;
+    // Optional: the verify price of the draft() call that follows (the block's arbiter, the context in positions and the
+    // drafter's own expected wall for this draft). A drafter that keeps fewer rows by its own confidence prices them
+    // with it; emitted ids never change. Called only before draft(), never before draft_prelaunch().
+    virtual void price_verify(const Arbiter& arbiter, std::uint64_t context, double draft_ms) {
+        (void)arbiter, (void)context, (void)draft_ms;
+    }
     // Optional: runner-up id (second most likely) of each position written by the last draft(), aligned with its `out`;
     // kNoToken where none. Empty span: the drafter has no runner-ups (no siblings, no probe).
     [[nodiscard]] virtual std::span<const std::uint32_t> runner_ups() const { return {}; }
@@ -173,6 +179,7 @@ struct StepParams {
     std::optional<std::uint32_t> eos{};  // emit this selection without consuming its draft row
     std::uint32_t live_lanes = 1;  // depth-policy index; the target still sets the physical row limit
     std::span<const std::uint32_t> stop_tokens{};  // additional terminal selections (the lane's stop set)
+    DraftContent content = DraftContent::unspecified;
 };
 
 // Rows of a block as the target sees them: tokens[0] = anchor; parent[r] = parent row (-1 for the anchor, < r);

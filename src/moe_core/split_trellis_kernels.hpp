@@ -1,5 +1,6 @@
 #pragma once
 
+#include "moe_core/decode_schedule.hpp"
 #include "moe_core/exl3_trellis.hpp"
 #include "strix/moe/declared_exp.hpp"
 #include <hip/hip_runtime.h>
@@ -74,15 +75,17 @@ __global__ __launch_bounds__(32) void finish_gate_up_kernel(Layer L, const std::
 
 // grid (H / 16 / Waves, down_end - down_first, entries), block 32 * Waves.
 template <class Layer, int Bits, int Waves, int Depth, unsigned StageHalves>
-__global__ __launch_bounds__(32 * Waves) void down_kernel(Layer L, const std::int32_t* ids, const _Float16* h, float* down_part) {
-    __shared__ _Float16 xs[StageHalves];
+__global__ __launch_bounds__(32 * Waves) void down_kernel(Layer L, const std::int32_t* ids, const _Float16* h,
+                                                          float* down_part, bool wide_stage) {
+    alignas(16) __shared__ _Float16 xs[StageHalves];
     const unsigned wave = threadIdx.x >> 5U, lane = threadIdx.x & 31U;
     const unsigned entry = blockIdx.z, split = L.plan.down_first + blockIdx.y;
     const unsigned splits = L.plan.down_splits, inter = L.inter;
     const unsigned split_ch = inter / splits, local0 = split * split_ch - L.plan.down_k_tile0 * 16U;
     const unsigned e = static_cast<unsigned>(ids[entry]) - L.expert_first;
     const _Float16* src = h + static_cast<std::size_t>(entry) * L.local + local0;
-    for (unsigned i = threadIdx.x; i < split_ch; i += 32U * Waves) xs[i] = src[i];
+    if (!stage_decode_down_wide<32U * Waves>(xs, src, split_ch, wide_stage))
+        for (unsigned i = threadIdx.x; i < split_ch; i += 32U * Waves) xs[i] = src[i];
     __syncthreads();
     const unsigned col = blockIdx.x * Waves + wave;
     const std::uint64_t back = static_cast<std::uint64_t>(L.plan.down_k_tile0) * (L.hidden / 16U) * Bits * 32U;

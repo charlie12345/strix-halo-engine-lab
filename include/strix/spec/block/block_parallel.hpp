@@ -100,20 +100,30 @@ public:
     void start(std::uint32_t anchor, std::uint64_t anchor_pos);
     void draft(std::span<const std::uint32_t> prefix, std::uint32_t k, std::vector<std::uint32_t>& out) override;
     void accept(std::span<const std::uint32_t> emitted) override;
+    // The verify price of the block about to draft (BlockDrafter calls it before every non-pre-launched chain draft).
+    // Where the forward emits confidence, the first call binds the confidence row prior below on the arbiter's verify
+    // walls (STRIX_DRAFT_ROW_PRIOR, default on for the integrated device measurement, =0 off; host replay
+    // 1node-reach golden ran 33.0 vs 35.3 tok/s best with it, the device receipt decides). One-shot: a draft without a price for that
+    // call is not trimmed. An explicit bind_row_prior keeps its own prices and ignores this.
+    void price_verify(const Arbiter& arbiter, std::uint64_t context, double draft_ms) override;
     [[nodiscard]] const BlockPolicy& policy() const { return policy_; }
     [[nodiscard]] std::uint64_t passes() const { return passes_; }
     [[nodiscard]] std::uint64_t anchor_pos() const { return anchor_pos_; }
     [[nodiscard]] std::span<const float> last_confidence() const { return confidence_; }
 
-    // The drafter's confidence as a per-row prior (opt-in; unbound = the previous behaviour bit for bit). After the block
+    // The drafter's confidence as a per-row prior (opt-in; unbound = no trim). After the block
     // pass (its cost is flat in k, so it is already paid) a model block without a prefix keeps the k' <= k proposals that
     // maximise (1 + sum_j prod_{i<=j} p_i) / (verify_ms(k' + 1) + draft_ms), p_i = calibrated acceptance of row i given
-    // its prefix accepted, learned per confidence bin from the verified rows. A block whose rows' bins lack evidence is
-    // not trimmed. k' = 0 (a plain step) keeps one row every explore_every times so the first-row bins keep learning.
-    // Only the rows verified change; emitted tokens never do.
+    // its prefix accepted, learned per confidence bin from the verified rows. prior_weight = 0: a block whose rows' bins
+    // lack evidence is not trimmed. prior_weight > 0: every bin starts with that many pseudo-labels at its midpoint (the
+    // drafter's confidence read as its acceptance), so the trim prices rows from the first block and the verified labels
+    // take over as they arrive (a short request never pays whole blocks while the bins fill). k' = 0 (a plain step) keeps
+    // one row every explore_every times so the first-row bins keep learning. Only the rows verified change; emitted
+    // tokens never do.
     struct RowPriorConfig {
         std::uint32_t bins = 8;           // confidence bins over [0, 1]
-        double min_evidence = 8.0;        // decayed labels a bin needs before it prices a row
+        double min_evidence = 8.0;        // decayed labels a bin needs before it prices a row (prior_weight == 0 only)
+        double prior_weight = 2.0;        // pseudo-labels per bin at the bin midpoint (0: evidence only, min_evidence)
         double half_life = 256.0;         // labels
         double draft_ms = 0.0;            // the block pass (part of the pass the rate divides by)
         std::uint32_t explore_every = 16;
@@ -131,6 +141,10 @@ private:
     BlockForward& forward_;
     std::function<double(std::uint32_t)> row_verify_ms_;
     RowPriorConfig row_cfg_{};
+    const Arbiter* price_ = nullptr;  // this draft's verify price (price_verify), cleared by draft()
+    std::uint64_t price_context_ = 0;
+    bool priced_binding_ = false;     // the row prior was bound by price_verify (needs a price per draft)
+    bool row_prior_on_ = false;       // STRIX_DRAFT_ROW_PRIOR
     std::vector<std::array<double, 2>> bins_;  // decayed (accepted, rejected) per confidence bin
     std::vector<std::uint32_t> pending_;       // verified proposals of the last model block (labelled on accept)
     std::vector<float> pending_conf_;

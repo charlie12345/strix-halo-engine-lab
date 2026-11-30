@@ -13,6 +13,7 @@
 #include <string_view>
 #include <vector>
 
+#include "strix/deploy/layer_pair.hpp"
 #include "strix/pair/chain_topology.hpp"
 #include "strix/pair/placement_inputs.hpp"
 #include "strix/qwen35/config.hpp"
@@ -110,6 +111,28 @@ inline chain::Request request(std::uint64_t rows, std::uint32_t prefill_rows, st
     q.decode_tokens = decode_tokens;
     apply_override(override_text, q);
     return q;
+}
+
+// Deployment binding: the same layer table and state layout the chain planner admits, on the shared pair provider.
+// Executors: hip_qwen35_pair_main (pipeline = layer-owned decode, disaggregated = relay to rank 0) and
+// hip_qwen35_decode_main --tp-rank (tp2: whole model on both ranks, step gathers of the residual row).
+inline deploy::LayerInventory deploy_inventory(const Config& c, const LayerTable& t, std::uint32_t prefill_rows,
+                                               std::vector<std::string> topologies, std::string link = "usb4auto") {
+    const auto m = shape(c, t, 0);
+    deploy::LayerInventory inv;
+    inv.model = "qwen3.8-27b";
+    inv.link = std::move(link);
+    inv.topologies = std::move(topologies);
+    for (const auto w : t.weight_bytes) inv.layer_weights.push_back(static_cast<std::uint64_t>(w));
+    inv.embed_weights = static_cast<std::uint64_t>(t.embed_bytes);
+    inv.head_weights = static_cast<std::uint64_t>(t.head_bytes);
+    inv.layer_state = [fixed = m.state_fixed_bytes, per_row = m.state_bytes_per_row](std::uint32_t l, std::uint32_t context) {
+        return static_cast<std::uint64_t>(fixed.at(l)) + static_cast<std::uint64_t>(per_row.at(l)) * context;
+    };
+    inv.seam_row_bytes = static_cast<std::uint64_t>(seam_bytes_per_row(c));
+    inv.prefill_rows = prefill_rows;
+    inv.tp_gather_bytes = deploy::checked_mul(2, inv.seam_row_bytes);
+    return inv;
 }
 
 } // namespace strix::qwen35::pair_plan

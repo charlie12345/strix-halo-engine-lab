@@ -109,6 +109,7 @@ struct PlannerConfig {
     double margin_reuses = 1.5;
     std::uint64_t upload_bytes_per_step = 64ull << 20;
     std::optional<std::uint64_t> promotion_budget_bytes;
+    bool multirow_first = false;  // eligible promotions used by multiple live rows go first
 };
 
 struct Move {
@@ -157,6 +158,7 @@ private:
     std::vector<std::vector<std::int32_t>> slot_expert_;  // slot -> expert or -1
     void begin_observation();
     std::vector<std::vector<double>> used_;                 // use rates in the current (or just ended) step
+    std::vector<std::vector<std::uint32_t>> current_counts_; // allocated only for multirow_first
     bool ended_ = true;
     Receipt rc_;
 };

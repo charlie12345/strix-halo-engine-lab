@@ -55,7 +55,7 @@ enum Record : std::uint32_t {
     kRecCommit = 1, kRecRelease = 2, kRecCapture = 3, kRecRestore = 4, kRecBind = 5, kRecControl = 6,
     kRecLaneCapture = 7, kRecLaneRestore = 8, kRecLaneDrop = 9,
     // lane state files: handle lo, handle hi, path bytes, path packed 4 bytes per word (little-endian)
-    kRecLaneSave = 10, kRecLaneLoad = 11
+    kRecLaneSave = 10, kRecLaneLoad = 11, kRecDiscardVerify = 12
 };
 constexpr std::uint32_t kLaneCaptureWords = 6U, kLaneRestoreWords = 5U, kLaneDropWords = 2U;
 
@@ -362,6 +362,19 @@ void ReplicatedCohort::commit(std::span<const std::uint32_t> accept) {
     }
 }
 
+void ReplicatedCohort::discard_verify() {
+    if (aborted_ || closed_) {
+        local_.discard_verify();
+        return;
+    }
+    if (options_.local_ops) local_.discard_verify();
+    defer(kRecDiscardVerify, {}, {});
+    if (!options_.local_ops) {
+        send(kOpFlush, 0U, 0U, {});
+        local_.discard_verify();
+    }
+}
+
 void ReplicatedCohort::defer(std::uint32_t kind, std::span<const std::uint32_t> head, std::span<const std::uint32_t> body) {
     deferred_.push_back(kind);
     deferred_.push_back(words_of(head.size() + body.size(), "record"));
@@ -618,6 +631,10 @@ std::uint64_t follow_cohort(CohortBackend& local, dist::Transport& link, Replica
                 const std::uint32_t kind = records[at];
                 if (kind == kRecCommit) at += 2U + std::size_t{records[at + 1U]};
                 else if (kind == kRecRelease) at += 2U;
+                else if (kind == kRecDiscardVerify) {
+                    if (records[at + 1U] != 0U) throw pair::ProtocolError("cohort replica: bad discard record");
+                    at += 2U;
+                }
                 else if (kind == kRecCapture || kind == kRecRestore) {
                     const std::size_t n = records[at + 1U];
                     if (n < (kind == kRecCapture ? 1U : 3U)) throw pair::ProtocolError("cohort replica: short record");
@@ -714,6 +731,9 @@ std::uint64_t follow_cohort(CohortBackend& local, dist::Transport& link, Replica
                     const std::size_t n = records[at + 1U];
                     local.commit(records.subspan(at + 2U, n));
                     at += 2U + n;
+                } else if (records[at] == kRecDiscardVerify) {
+                    local.discard_verify();
+                    at += 2U;
                 } else if (records[at] == kRecCapture) {
                     const std::size_t n = records[at + 1U];
                     local.capture(records[at + 2U], records.subspan(at + 3U, n - 1U));

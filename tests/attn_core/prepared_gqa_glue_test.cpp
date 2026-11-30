@@ -1,7 +1,7 @@
 // The grouped decode glue of the shared prepared GQA stage (attn_core::detail::PreparedGqaGroupedGlue): a one-row
 // decode visit of a folding backend that admits the glue receives ONE decode_glue call carrying every buffer of the
-// stages it replaces, and none of their launches; every other visit shape (rows > 1, group tapes, a device position,
-// step lanes, the fold off, the backend declining) sees exactly the stage-by-stage sequence. The plan covers every
+// stages it replaces, and none of their launches (a stream-ordered device position is carried to the call); every
+// other visit shape (rows > 1, group tapes, step lanes, the fold off, the backend declining) sees exactly the stage-by-stage sequence. The plan covers every
 // (role, head) block once.
 #include "attn_core/prepared_gqa.hpp"
 
@@ -92,7 +92,7 @@ void run(bool full, Variant variant, bool projected_bias = false) {
     const ac::PreparedGqaGroup group{5U, rows, b.a[21], b.a[22], b.work.key_tape, nullptr};
     check(ac::enqueue_prepared_gqa<Shape>(probe, full, 5U, rows, b.in, b.weights, b.work, b.out, &failure,
               device_position, std::span<const ac::PreparedGqaGroup>(&group, 1U)), "enqueue failed");
-    if (variant != Variant::glue) {
+    if (variant != Variant::glue && variant != Variant::position) {
         check(probe.glue.empty(), "the glue is grouped only for a one-row folding visit that admits it");
         check(probe.stage_launches > 1U, "the stage-by-stage sequence runs");
         return;
@@ -100,6 +100,7 @@ void run(bool full, Variant variant, bool projected_bias = false) {
     check(probe.glue.size() == 1U, "one grouped call");
     const auto& g = probe.glue[0];
     check(g.full == full && g.position == 5U && g.relative_image == !projected_bias, "visit flags");
+    check(g.device_position == device_position, "the stream-ordered decode position is carried to the glue");
     check(g.query == b.out.query && g.key == b.out.key && g.value == b.out.value && g.sinks == b.out.sinks &&
           g.relative_logits == b.out.relative_logits, "outputs");
     check(g.raw_keys == b.work.raw_keys && g.raw_values == b.work.raw_values &&
@@ -150,7 +151,8 @@ int main() {
         for (const bool full : {false, true}) {
             run(full, Variant::glue);
             run(full, Variant::glue, true);
-            for (const auto v : {Variant::rows, Variant::tape, Variant::position, Variant::fold_off, Variant::declined})
+            run(full, Variant::position);
+            for (const auto v : {Variant::rows, Variant::tape, Variant::fold_off, Variant::declined})
                 run(full, v);
         }
     } catch (const std::exception& e) {

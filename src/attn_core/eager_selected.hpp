@@ -26,6 +26,8 @@
 //   Control: the eager_softmax.hpp Control (count, checks, fail, round) plus bool padded() const.
 // LDS: the caller owns `scratch` (Threads floats), so each kernel keeps its LDS layout.
 // Home: shared (attn_core): no model names, no layout constants; Threads is a template parameter.
+#include "strix/attn/decode_kv.hpp"
+
 #include <cstdint>
 
 #include <hip/hip_runtime.h>
@@ -77,7 +79,7 @@ __device__ __forceinline__ void score_slot(float* scratch, const std::uint32_t* 
     }
 }
 
-template <class Ops, class Epilogue, class Control>
+template <bool PrefetchRaw = false, class Ops, class Epilogue, class Control>
 __device__ __forceinline__ void value_chain(const std::uint32_t* selected, const float* scores,
                                             std::uint32_t selected_count, std::uint32_t maximum_selected,
                                             const Geometry& g, const Ops& ops, const Epilogue& epilogue,
@@ -96,20 +98,35 @@ __device__ __forceinline__ void value_chain(const std::uint32_t* selected, const
     const auto* head_scores = scores + static_cast<std::uint64_t>(head) * maximum_selected;
     const auto value_at = ops.value_reader(g, kv_width, kv_head, feature);
     float sum = 0.0F;
-    std::uint32_t slot = 0;
-    for (; slot + 8U <= selected_count; slot += 8U) {
-        std::uint32_t token[8];
+    if constexpr (PrefetchRaw) {
+        // Request raw codes, scales and probabilities ahead of the chain.
+        // Decode each operand just before its FMA.
+        struct Term {
+            decltype(value_at.raw(0U)) operand;
+            float probability;
+        };
+        namespace dk = strix::attn::decode_kv;
+        dk::ordered_batches<8U>(0U, 1U, selected_count,
+            [&](unsigned slot) { return Term{value_at.raw(selected[slot]), head_scores[slot]}; },
+            [&](unsigned, const Term& term) {
+                sum = __builtin_fmaf(term.probability, term.operand.value(), sum);
+            });
+    } else {
+        std::uint32_t slot = 0;
+        for (; slot + 8U <= selected_count; slot += 8U) {
+            std::uint32_t token[8];
 #pragma unroll
-        for (unsigned i = 0; i < 8U; ++i) token[i] = selected[slot + i];
-        float value[8], score[8];
+            for (unsigned i = 0; i < 8U; ++i) token[i] = selected[slot + i];
+            float value[8], score[8];
 #pragma unroll
-        for (unsigned i = 0; i < 8U; ++i) { value[i] = value_at(token[i]); score[i] = head_scores[slot + i]; }
+            for (unsigned i = 0; i < 8U; ++i) { value[i] = value_at(token[i]); score[i] = head_scores[slot + i]; }
 #pragma unroll
-        for (unsigned i = 0; i < 8U; ++i) sum += score[i] * value[i];
-    }
-    for (; slot < selected_count; ++slot) {
-        const float value = value_at(selected[slot]);
-        sum += head_scores[slot] * value;
+            for (unsigned i = 0; i < 8U; ++i) sum += score[i] * value[i];
+        }
+        for (; slot < selected_count; ++slot) {
+            const float value = value_at(selected[slot]);
+            sum += head_scores[slot] * value;
+        }
     }
     epilogue.store(g, head, feature, sum, control);
 }

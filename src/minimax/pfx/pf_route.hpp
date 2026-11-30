@@ -1,4 +1,5 @@
 #pragma once
+#include "xport/exchange_format.hpp"
 #include "xport/transport_backend.hpp"
 
 namespace strix::minimax::pfx {
@@ -39,9 +40,9 @@ public:
             : backend_.post_copy(tag, source, bytes);
     }
     // STRIX_TP2_EXCHANGE_FMT=f16: the copy route's pack form (FP32 device source rounded to binary16 in the TX slot).
-    Ticket post_pack_f16(const float* source, std::size_t elems, const TagType& tag) {
+    Ticket post_pack_half(const float* source, std::size_t elems, const TagType& tag, strix::xport::ExchangeFormat format) {
         runtime_.slabbed = false;
-        runtime_.exchanger.send_pack_f16(source, elems, tag);
+        runtime_.exchanger.send_pack_half(source, elems, tag, format);
         return Ticket{runtime_.exchanger.sent()};
     }
     auto wait(Ticket ticket) {

@@ -2,7 +2,9 @@
 
 #include "strix/serve/serial_session_owner.hpp"
 
+#include <algorithm>
 #include <charconv>
+#include <cstdio>
 #include <stdexcept>
 #include <utility>
 
@@ -37,18 +39,34 @@ class LeaderService final : public sv::SessionService {
     LeaderAssets assets_;
     CohortOwner owner_;
     sv::ApiService api_;
+    std::optional<int> startup_;
 
     static sv::ApiConfig api_config(const Options& options, const LeaderAssets& assets, const sv::CohortSession& session) {
         sv::ApiConfig config;
         session.configure_api(config);
         bind_api(config, options, assets.tokenizer);
+        config.sessions_enabled = static_cast<bool>(assets.turn);
         return config;
     }
 public:
     LeaderService(const Options& options, LeaderAssets assets)
         : assets_(std::move(assets)), owner_(assets_),
           api_(api_config(options, assets_, owner_.session()), assets_.tokenizer, owner_.queue(),
-               assets_.backend->max_positions(), assets_.backend->supports_final_logits()) {}
+               assets_.backend->max_positions(), assets_.backend->supports_final_logits()) {
+        if (options.session_cli) {
+            const auto result = sv::run_cohort_cli(owner_.session(), owner_.queue(), *options.session_cli,
+                [this](const std::string& id) {
+                    sv::GenerationJob job;
+                    job.session_id = id;
+                    return assets_.turn ? assets_.turn(job) : nullptr;
+                });
+            const bool equal = options.session_cli->control_output.empty() || result.control_ids == result.suffix_ids;
+            std::printf("ernie session restored %llu rows, identity %s\n",
+                        static_cast<unsigned long long>(result.restored), equal ? "pass" : "fail");
+            startup_ = equal ? 0 : 1;
+        }
+    }
+    std::optional<int> startup() override { return startup_; }
     sv::SessionRuntime& runtime() override { return owner_.session().runtime(); }
     void handle(const sv::HttpRequest& r, sv::HttpResponseWriter& w) override { api_.handle(r, w); }
 };
@@ -70,11 +88,21 @@ public:
 
 sv::CohortSessionHooks CohortOwner::hooks(LeaderAssets& assets) {
     sv::CohortSessionHooks h;
+    h.retention = assets.retention;
+    h.turn = assets.turn;
+    h.arrival_gather = assets.arrival_gather;
     h.validate = [](const sv::GenerationJob& job) {
         if (job.prompt.empty()) throw std::invalid_argument("ERNIE: empty prompt");
+        if (std::ranges::any_of(job.prompt, [](std::uint32_t id) { return id >= draft_data::dims::vocab; }))
+            throw std::invalid_argument("ERNIE: prompt token outside the vocabulary");
         if (job.copy_rows) throw std::invalid_argument("ERNIE serving does not support copy_rows");
         if (job.window_rows) throw std::invalid_argument("ERNIE serving does not support window_rows");
     };
+    if (assets.greedy_id_only) {
+        h.prepare = [](const sv::GenerationJob&, sv::CohortRequest& request) {
+            request.traits = {static_cast<std::uint32_t>(token_sampling_enabled(request.sampling))};
+        };
+    }
     if (assets.abort)
         h.finished = [abort = assets.abort](const sv::GenerationJob&, const sv::CohortResult& result) {
             if (result.finish == "error") abort();
@@ -85,8 +113,10 @@ sv::CohortSessionHooks CohortOwner::hooks(LeaderAssets& assets) {
 CohortOwner::CohortOwner(LeaderAssets& assets)
     : session_(queue_, *assets.backend, assets.config, hooks(assets)) {}
 
-Options parse_options(std::span<const std::string> args) {
+Options parse_options(std::span<const std::string> arguments) {
     Options o;
+    std::vector<std::string> args(arguments.begin(), arguments.end());
+    pair::resolve_profile(args, o.pair);
     for (std::size_t i = 0; i < args.size(); ++i) {
         if (pair::take_pair_option(args, i, o.pair)) continue;
         const auto& a = args[i];
@@ -94,7 +124,36 @@ Options parse_options(std::span<const std::string> args) {
             if (i + 1 >= args.size()) throw std::invalid_argument(a + " needs a value");
             return args[++i];
         };
-        if (a == "--tokenizer") o.tokenizer = value();
+        if (a == "--world" || a == "--session-cache-mb") {
+            const auto& text = value();
+            std::uint32_t n = 0;
+            const auto* end = text.data() + text.size();
+            const auto [ptr, ec] = std::from_chars(text.data(), end, n);
+            if (a == "--session-cache-mb") {
+                if (ec != std::errc{} || ptr != end) throw std::invalid_argument(a + " needs a nonnegative integer");
+                o.session_cache_mb = n;
+            } else {
+                if (ec != std::errc{} || ptr != end || n == 0U || n > 2U)
+                    throw std::invalid_argument(a + " needs an integer in 1..2");
+                o.world = n;
+            }
+        } else if (a == "--prefix-cache") {
+            const auto& mode = value();
+            if (mode != "on" && mode != "off") throw std::invalid_argument("--prefix-cache needs on or off");
+            o.prefix_reuse = mode == "on";
+        } else if (a == "--session-prompt" || a == "--session-suffix" || a == "--session-save" ||
+                   a == "--session-load" || a == "--session-output" || a == "--session-control-output") {
+            if (!o.session_cli) o.session_cli.emplace();
+            auto& cli = *o.session_cli;
+            const auto& path = value();
+            if (path.empty()) throw std::invalid_argument(a + " needs a path");
+            if (a == "--session-prompt") cli.prompt = path;
+            else if (a == "--session-suffix") cli.suffix = path;
+            else if (a == "--session-save") cli.save = path;
+            else if (a == "--session-load") cli.load = path;
+            else if (a == "--session-output") cli.output = path;
+            else cli.control_output = path;
+        } else if (a == "--tokenizer") o.tokenizer = value();
         else if (a == "--max-tokens" || a == "--slots") {
             const auto& text = value();
             std::uint32_t n = 0;
@@ -118,6 +177,21 @@ Options parse_options(std::span<const std::string> args) {
         else throw std::invalid_argument("unknown ernie option: " + a + " (see --help)");
     }
     if (!o.slots_given && o.pair.context > pair::kContextLimit) o.slots = 1U;
+    if (o.world == 1U) {
+        if (o.pair.rank == 1U) throw std::invalid_argument("--world 1 needs rank 0");
+        o.pair.rank = 0U;
+    }
+    if (o.world != 1U && (o.session_cache_mb != 0U || o.session_cli))
+        throw std::invalid_argument("--session-cache-mb and the session CLI need --world 1");
+    if (o.session_cache_mb != 0U && o.pair.decoded_tile)
+        throw std::invalid_argument("--session-cache-mb requires exact KV rows");
+    if (o.session_cli) {
+        const auto& cli = *o.session_cli;
+        if (o.session_cache_mb == 0U || cli.prompt.empty() == cli.load.empty())
+            throw std::invalid_argument("session CLI needs --session-cache-mb and exactly one of --session-prompt or --session-load");
+        o.session_cli->generate = o.max_tokens;
+        o.session_cli->suffix_generate = o.max_tokens;
+    }
     return o;
 }
 
@@ -128,6 +202,9 @@ std::string tokenizer_path(const Options& options) {
 
 sv::Json effective_config(const Options& options) {
     auto values = sv::Json::object();
+    values.set("world", sv::Json(std::uint64_t{options.world}));
+    values.set("session_cache_mb", sv::Json(std::uint64_t{options.session_cache_mb}));
+    values.set("prefix_cache", sv::Json(options.world == 1U && options.prefix_reuse && !options.pair.decoded_tile));
     values.set("rank", entry(options.pair.rank > 1U ? sv::Json() : sv::Json(std::uint64_t{options.pair.rank}),
                              options.pair.rank > 1U ? "unset" : "cli"));
     values.set("model", entry(options.pair.model.empty() ? sv::Json() : sv::Json(options.pair.model),
@@ -135,13 +212,17 @@ sv::Json effective_config(const Options& options) {
     values.set("port", entry(sv::Json(std::uint64_t{options.pair.port}), options.pair.port == pair::kDefaultPort ? "builtin" : "cli"));
     values.set("ctx", entry(sv::Json(std::uint64_t{options.pair.context}), options.pair.context_given ? "cli" : "builtin"));
     values.set("prefill_window", entry(sv::Json(std::uint64_t{options.pair.window}),
-                                       options.pair.window == pair::kDefaultWindow ? "builtin" : "cli"));
+                                       options.pair.window_given ? "cli" : "builtin"));
     const auto draft = pair::draft_decision(options.pair, envcfg::lookup_unrecorded(session::speculation_environment));
     values.set("draft", entry(sv::Json(draft.enabled ? options.pair.draft : "off"),
                               draft.enabled ? (options.pair.draft_given ? "cli" : "model") : draft.source.data()));
     values.set("http_slots", entry(sv::Json(std::uint64_t{options.slots}), options.slots_given ? "cli" : "builtin"));
     values.set("max_tokens", entry(sv::Json(std::uint64_t{options.max_tokens}), options.max_tokens_given ? "cli" : "builtin"));
     values.set("tokenizer", entry(sv::Json(tokenizer_path(options)), options.tokenizer.empty() ? "model dir" : "cli"));
+
+    values.set("profile", entry(sv::Json(std::string(profile::name(options.pair.product.profile))), "resolved"));
+    values.set("expert_pack", entry(sv::Json(options.pair.expert_pack),
+                                    options.pair.expert_pack.empty() ? "checkpoint" : "cli"));
 
     auto limits = sv::Json::object();
     limits.set("context_positions", sv::Json(std::uint64_t{options.pair.context}));
@@ -157,6 +238,7 @@ sv::Json effective_config(const Options& options) {
     sampling.set("rule", sv::Json("temperature 0 is the follower id (first maximum, device argmax); temperature > 0: the "
                                   "follower returns the last row's scores and the lead samples them with the shared sampler"));
     request.set("sampling", std::move(sampling));
+    request.set("greedy_scores", sv::Json(options.pair.greedy_id_only ? "ids only" : "full scores"));
     request.set("prompt", sv::Json("chat template, or /v1/completions with a token-id prompt and return_token_ids"));
 
     auto serve_only = sv::Json::array();
@@ -167,13 +249,19 @@ sv::Json effective_config(const Options& options) {
         serve_only.push(std::move(l));
     };
     lever("bind/port/api_key", "strix-serve shell options (before --): listener and authentication only, no effect on tokens");
-    lever("http_slots", "shared CohortSession over resident pair lanes, one physical decode row per pass");
-    lever("per-request reset", "attention caches restart at position 0 for every request; nothing is carried between requests");
-    lever("schedule", "pair::cohort_config: the command line's cohort values (whole prompt in one pipeline call, lone-lane "
-                      "speculation unless --draft off)");
+    if (options.world == 1U) {
+        lever("http_slots", "shared CohortSession on one resident rank with independent KV histories and grouped forward rounds");
+        lever("prefix_cache", "the shared lane home can retain aligned prompt and reply inputs in their resident slots");
+        lever("schedule", "pair::cohort_config: model draft on slot zero with the same draft limit as the native rank");
+    } else {
+        lever("http_slots", "shared CohortSession over resident pair lanes, one physical decode row per pass");
+        lever("per-request reset", "attention caches restart at position 0 for every request; nothing is carried between requests");
+        lever("schedule", "pair::cohort_config: whole prompt in one pipeline call and the same draft limit as the native rank");
+    }
 
     auto out = sv::Json::object();
     out.set("family", sv::Json(kFamily));
+    out.set("product_profile", sv::parse_json(pair::profile_json(options.pair)));
     out.set("values", std::move(values));
     out.set("limits", std::move(limits));
     out.set("request", std::move(request));
@@ -196,6 +284,14 @@ void bind_api(sv::ApiConfig& config, const Options& options, std::shared_ptr<con
 
 const char* usage() {
     return "ernie family options (strix-serve --model ernie-5.5-flash-preview --asset RANK_DIR -- OPTIONS):\n"
+           "  --world 1|2               one node with the whole model, or the layer pair (default 2)\n"
+           "  --prefix-cache on|off     aligned resident prompt and reply reuse, --world 1 (default on)\n"
+           "  --session-cache-mb N      bounded host RAM for named sessions, --world 1 (default 0)\n"
+           "  --session-prompt FILE | --session-load DIR  run a named-session CLI test and exit\n"
+           "  --session-save DIR       save the first turn of the session CLI\n"
+           "  --session-suffix FILE    run a follow-up from raw u32 tokens\n"
+           "  --session-output PATH    write the CLI follow-up IDs and digest\n"
+           "  --session-control-output PATH  compare CLI follow-up against a cold run\n"
            "  --rank 0|1                rank 0 = HTTP leader (layers 0-21), rank 1 = follower (layers 22-42 + head)\n"
            "  --model DIR               this rank's checkpoint copy (set by --asset)\n"
            "  --tokenizer PATH          tokenizer.json (default MODEL/tokenizer.json; leader)\n"
@@ -203,7 +299,14 @@ const char* usage() {
            "  --ctx N                   positions per request = cache size of both ranks (default 16384, at most 1048576)\n"
            "  --max-tokens N            default reply cap (default 64)\n"
            "  --slots N                 resident pair lanes (1..8, auto: 8 through 16K context, else 1); match both ranks\n"
+           "  --profile exact|fast|turbo exact is the default\n"
+           "  --prefill-window ROWS     fixed width fallback, 2048 by default\n"
            "  --draft MODE              auto (default), lookup, dspark or off; greedy requests only (also --no-mtp or STRIX_MTP=0)\n"
+           "  --draft-depth N           maximum draft tokens (0 disables drafting; default 7)\n"
+           "  --greedy-id-only 0|1      send IDs alone for greedy requests (default 0)\n"
+           "  --decoded-tile 0|1        candidate shared kernels under FAST/TURBO (default 0)\n"
+           "  --expert-grouping 0|1    group MXFP4 experts when the decoded tile is eligible (default 1)\n"
+           "  --expert-pack FILE        checked SP2 sidecar under TURBO\n"
            "  --model-id NAME           model id reported by the API\n"
            "  --print-effective-config  print the effective values and the limits, then exit\n"
            "Start both ranks together; transport: ERNIE_TRANSPORT=usb4auto|tcp (ERNIE_PEER on rank 1 for tcp).\n";
@@ -245,6 +348,7 @@ void install_session_service(sv::ServiceFactories& factories, SessionAssetLoader
             return std::make_unique<FollowerService>(std::move(assets));
         }
         if (!assets.leader.backend || !assets.leader.tokenizer) throw std::logic_error("incomplete ERNIE serve assets");
+        assets.leader.greedy_id_only = p.options.pair.greedy_id_only;
         return std::make_unique<LeaderService>(p.options, std::move(assets.leader));
     };
     factories.install(kFamily, std::move(f));

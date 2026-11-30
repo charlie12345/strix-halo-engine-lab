@@ -3,6 +3,7 @@
 #include "strix/attention_split_plan.hpp"
 #include "strix/kv_storage.hpp"
 #include "strix/lowprec/contract.hpp"
+#include "strix/numeric/f16_bits.hpp"
 #include "strix/weight/formats/scalar_float.hpp"
 #include "attn_core/relative_bias.hpp"
 
@@ -32,16 +33,18 @@ namespace strix::lowprec::kv_q {
 inline constexpr unsigned tile_rows = 16U;
 inline constexpr unsigned group_size = format_info(Format::nvfp4).default_scale.group_size;
 
+inline constexpr Operand int8_token = kv::operand(kv::Form::int8_token);
 inline constexpr Operand int8_g16{Format::int8, {ScaleGranularity::group, ScaleEncoding::fp32, group_size}};
 inline constexpr Operand int4_g16{Format::int4, {ScaleGranularity::group, ScaleEncoding::fp32, group_size}};
 inline constexpr Operand fp8_token{Format::fp8_e4m3, {ScaleGranularity::token_head, ScaleEncoding::fp32}};
 inline constexpr Operand nvfp4{Format::nvfp4};
 inline constexpr Operand bf16{Format::bf16};
+inline constexpr Operand fp16{Format::fp16};
 inline constexpr Operand fp8_g32 = kv::operand(kv::Form::e4m3_e8m0_g32);
 inline constexpr Operand nvfp4_row = kv::operand(kv::Form::nvfp4_g16_row);
 
 inline constexpr bool supported(Operand op) {
-    return op == bf16 || op == int8_g16 || op == int4_g16 || op == nvfp4 || op == fp8_token ||
+    return op == bf16 || op == fp16 || op == int8_token || op == int8_g16 || op == int4_g16 || op == nvfp4 || op == fp8_token ||
            op == fp8_g32 || op == nvfp4_row ||
            op == Operand{Format::fp8_e4m3, {ScaleGranularity::row, ScaleEncoding::fp32}};
 }
@@ -89,7 +92,7 @@ inline bool bind_plane(OperandView& view, Operand op, std::size_t rows, std::siz
 inline bool bind_read(const KvQReadContract& contract, KvQReadArgs& args) {
     const auto& selection = args.selection;
     constexpr auto limit = std::numeric_limits<unsigned>::max() - 63U;
-    const bool q_supported = contract.q == Operand{Format::fp32} || contract.q == bf16;
+    const bool q_supported = contract.q == Operand{Format::fp32} || contract.q == bf16 || contract.q == fp16;
     if (!q_supported || contract.output != Format::fp32 || !supported(contract.k) || !supported(contract.v) ||
         !valid(contract) || !std::isfinite(args.softmax_scale) || args.head_dim == 0U || args.head_dim > limit ||
         args.value_dim == 0U || args.value_dim > limit || args.query_rows > limit || args.kv_rows > limit ||
@@ -123,6 +126,9 @@ inline constexpr bool native_contract(const KvQReadContract& contract, Format fo
     if (contract.k.format != format || contract.v.format != format) return false;
     if (format == Format::bf16)
         return contract.q == bf16 && contract.accumulate == Accumulate::fp32 &&
+               contract.rounding == Rounding::nearest_even;
+    if (format == Format::fp16)
+        return contract.q == Operand{Format::fp32} && contract.accumulate == Accumulate::fp32 &&
                contract.rounding == Rounding::nearest_even;
     const bool integer = format == Format::int4 || format == Format::int8;
     return contract.accumulate == (integer ? Accumulate::i32_then_fp32 : Accumulate::fp32) &&
@@ -297,7 +303,7 @@ inline constexpr std::size_t shared_bytes(unsigned value_width) {
 
 template <Format F>
 STRIX_KV_Q_DEVICE constexpr unsigned code_word_bits() {
-    if constexpr (F == Format::bf16) return 16U;
+    if constexpr (F == Format::bf16 || F == Format::fp16) return 16U;
     if constexpr (F == Format::int4 || F == Format::nvfp4) return 4U;
     return 8U;
 }
@@ -306,6 +312,8 @@ template <Format F>
 STRIX_KV_Q_DEVICE unsigned pack_code(float x, float s) {
     if constexpr (F == Format::bf16) {
         return sf::bf16_encode(x);
+    } else if constexpr (F == Format::fp16) {
+        return numeric::f16_bits::f32_to_f16_bits(x);
     } else {
         const float u = s == 0.0F ? 0.0F : x / s;
         if constexpr (F == Format::fp8_e4m3) return sf::e4m3_encode(u);
@@ -319,7 +327,7 @@ STRIX_KV_Q_DEVICE unsigned pack_code(float x, float s) {
 
 template <Format F>
 STRIX_KV_Q_DEVICE float amplitude_scale(float amax) {
-    if constexpr (F == Format::bf16) return 1.0F;
+    if constexpr (F == Format::bf16 || F == Format::fp16) return 1.0F;
     if constexpr (F == Format::int4) return amax / 7.0F;
     if constexpr (F == Format::fp8_e4m3) return amax / 448.0F;
     if constexpr (F == Format::nvfp4) return amax / 6.0F;
@@ -366,7 +374,7 @@ struct Partial {
 template <class Backend, Format F, bool Grouped = false>
 STRIX_KV_Q_DEVICE void run_tile(const Read& args, unsigned first_query, unsigned lane, Scratch& s, float* accum,
                                Partial partial = {}, unsigned rows_in_group = 1U) {
-    constexpr bool fallback = F == Format::bf16;
+    constexpr bool unscaled = F == Format::bf16 || F == Format::fp16;
     constexpr unsigned key_step = Backend::template key_step<F>();
     const float negative_infinity = sf::u2f(0xff800000U);
     const unsigned live_queries = args.query_rows - first_query;
@@ -386,7 +394,7 @@ STRIX_KV_Q_DEVICE void run_tile(const Read& args, unsigned first_query, unsigned
 
     if (lane < tile_rows) {
         float amax = 0.0F;
-        if constexpr (!fallback)
+        if constexpr (!unscaled)
             for (unsigned d = 0; d < args.key_width; ++d) amax = maximum(amax, fabsf(query(lane, d)));
         s.query_scale[lane] = amplitude_scale<F>(amax);
         const auto sink = partial.record || !query_live(lane) || !args.options.sinks.logits ? negative_infinity
@@ -423,7 +431,7 @@ STRIX_KV_Q_DEVICE void run_tile(const Read& args, unsigned first_query, unsigned
             };
             const auto kb = [&](unsigned key, unsigned d) {
                 if (!s.live[key] || feature + d >= args.key_width) return 0U;
-                if constexpr (fallback)
+                if constexpr (F == Format::bf16)
                     return static_cast<unsigned>(sf::bf16_encode(operand::value(args.k, s.physical[key], feature + d)));
                 else return operand::raw_code(args.k, s.physical[key], feature + d);
             };
@@ -435,7 +443,7 @@ STRIX_KV_Q_DEVICE void run_tile(const Read& args, unsigned first_query, unsigned
             Backend::sync();
             for (unsigned i = lane; i < tile_rows * tile_rows; i += 32U) {
                 const unsigned row = i / tile_rows, key = i % tile_rows;
-                if constexpr (fallback) {
+                if constexpr (unscaled) {
                     s.scores[i] += s.product[i];
                 } else if (s.live[key]) {
                     const float scale = F == Format::nvfp4 ? operand::outer_scale(args.k, s.physical[key])
@@ -476,7 +484,7 @@ STRIX_KV_Q_DEVICE void run_tile(const Read& args, unsigned first_query, unsigned
 
         for (unsigned output_tile = 0; output_tile < tiles(args.value_width); ++output_tile) {
             const unsigned feature = output_tile * tile_rows;
-            if constexpr (!fallback) {
+            if constexpr (!unscaled) {
                 // A V scale depends on token and feature group. Multiply it into
                 // P before quantizing; factoring one scale out of V's dot would
                 // change the answer. The softmax denominator is always FP32 P.
@@ -496,13 +504,13 @@ STRIX_KV_Q_DEVICE void run_tile(const Read& args, unsigned first_query, unsigned
             const auto pa = [&](unsigned row, unsigned key) {
                 if (key >= tile_rows) return 0U;
                 const unsigned i = kv_index(row, key);
-                if constexpr (fallback) return pack_code<F>(s.scores[i], 1.0F);
+                if constexpr (unscaled) return pack_code<F>(s.scores[i], 1.0F);
                 else return pack_code<F>(s.folded[i], s.probability_scale[row]);
             };
             const auto vb = [&](unsigned column, unsigned key) {
                 const unsigned d = feature + column;
                 if (key >= tile_rows || !s.live[key] || d >= args.value_width) return 0U;
-                if constexpr (fallback)
+                if constexpr (F == Format::bf16)
                     return static_cast<unsigned>(sf::bf16_encode(operand::value(args.v, s.physical[key], d)));
                 else return operand::raw_code(args.v, s.physical[key], d);
             };
@@ -512,7 +520,7 @@ STRIX_KV_Q_DEVICE void run_tile(const Read& args, unsigned first_query, unsigned
                 const unsigned row = i / tile_rows, column = feature + i % tile_rows;
                 if (column >= args.value_width) continue;
                 auto& out = accum[std::size_t(row) * args.value_width + column];
-                const float scale = fallback ? 1.0F : s.probability_scale[row];
+                const float scale = unscaled ? 1.0F : s.probability_scale[row];
                 out = fmaf(s.product[i], scale, s.alpha[row] * out);
             }
             Backend::sync();

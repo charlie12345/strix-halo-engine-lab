@@ -1,11 +1,49 @@
 #pragma once
 #include <cstddef>
+#if defined(__HIPCC__)
+#include <cstdint>
+#include <hip/hip_runtime.h>
+#include "strix/env_flags.hpp"
+#endif
+
 namespace strix::moe_core {
 // Cross-slot unions bind at least two decode windows. The backend supplies
 // the capacity of its row table.
 [[nodiscard]] constexpr bool decode_cohort_union_rows(std::size_t rows, std::size_t capacity) {
     return rows >= 4U && rows <= capacity;
 }
+
+inline constexpr unsigned kDecodeDownVectorHalves = 8U;
+
+#if defined(__HIPCC__)
+inline bool decode_wide_down_stage(unsigned rows) {
+    // Single-row default-on candidate for the integrated gfx1151 measurement.
+    static const bool on = strix::envcfg::flag("STRIX_MOE_EXL3_DOWN_V128", true, strix::EnvFlagMatch::exact);
+    return on && rows == 1U;
+}
+
+// Copy the materialized FP16 bytes verbatim, to the same LDS offsets as the
+// scalar copy. Every thread calls this before the projection's existing barrier.
+template <unsigned Threads>
+__device__ __forceinline__ bool stage_decode_down_wide([[maybe_unused]] _Float16* stage,
+                                                        [[maybe_unused]] const _Float16* input,
+                                                        [[maybe_unused]] unsigned width,
+                                                        [[maybe_unused]] bool selected) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1151__)
+    using Quad = std::uint32_t __attribute__((ext_vector_type(4), may_alias));
+    using GlobalQuad = const Quad __attribute__((address_space(1)));
+    using LocalQuad = Quad __attribute__((address_space(3)));
+    if (selected && width % kDecodeDownVectorHalves == 0U &&
+        reinterpret_cast<std::uintptr_t>(input) % alignof(Quad) == 0U) {
+        const auto* from = (GlobalQuad*)input;
+        auto* to = (LocalQuad*)stage;
+        for (unsigned q = threadIdx.x; q < width / kDecodeDownVectorHalves; q += Threads) to[q] = from[q];
+        return true;
+    }
+#endif
+    return false;
+}
+#endif
 
 // A schedule describes arithmetic partitions, not a performance qualification.
 template <unsigned GateSplits, unsigned DownSplits, unsigned SplitChannels, unsigned Waves>

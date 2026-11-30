@@ -50,6 +50,25 @@ struct MiniPreparedHipBackend : attn_core::PreparedGqaRowsDevice<MiniPreparedGqa
         return enabled;
     }
     bool decode_glue_admitted() const { return glue_enabled(); }
+
+    // One decode row of the output projection with a store tail (attn_core::enqueue_prepared_gqa_output_tail): the
+    // single tight-rows launch linear() makes for it, the separate round and the tail as one launch
+    // (core::fma_rows::try_enqueue_bf16_row_tail). Any other call keeps linear() + round().
+    bool linear_tail_admits(const float* input, unsigned width, unsigned rows,
+                            std::span<const MiniAttentionLinear> views) const {
+        return rows == 1U && views.size() == 1U && !views.front().round_bf16 &&
+               core::fma_rows::bf16_rows_input_aligned(input) &&
+               core::fma_rows::bf16_rows_path(width, rows, views, kVocabulary) ==
+                   core::fma_rows::Bf16RowsPath::tight_rows;
+    }
+    template <class Tail>
+    Status linear_tail(const float* input, unsigned width, unsigned rows, std::span<const MiniAttentionLinear> views,
+                       const Tail& tail) const {
+        if (!linear_tail_admits(input, width, rows, views)) return invalid;
+        const auto launched = core::fma_rows::try_enqueue_bf16_row_tail(input, width, views.front(), kVocabulary,
+                                                                        tail, stream);
+        return launched ? *launched : invalid;
+    }
     static float value_rms_epsilon() { return kMiniHipRmsEpsilon; }
     Status decode_glue(const attn_core::PreparedGqaGlueArgs& glue) const {
         return attn_core::enqueue_prepared_gqa_glue<MiniPreparedGqaShape>(glue, stream);
@@ -76,9 +95,11 @@ struct MiniPreparedHipBackend : attn_core::PreparedGqaRowsDevice<MiniPreparedGqa
         return core::for_each_bf16_projection_group<core::fma_rows::kGroupMax>(views, success, launch);
     }
 
+    // Default on: EXACT plain decode ids equal in 3/3 ABAB pairs and +0.7 % (32.27 -> 32.50 tok/s, 1,093 -> 1,037
+    // dispatches per token; gfx1151 one node). STRIX_INK_HIP_GROUP_QKV=0 keeps the separate launches.
     static bool grouped_linear_enabled() {
         static const bool enabled = strix::envcfg::flag(
-            "STRIX_INK_HIP_GROUP_QKV", false, strix::EnvFlagMatch::exact);
+            "STRIX_INK_HIP_GROUP_QKV", true, strix::EnvFlagMatch::exact);
         return enabled;
     }
     std::optional<Status> try_grouped_linear(

@@ -39,6 +39,18 @@ block_probe_min_tokens = 2.5
 # pass (record route receipt: one 6-pass probe at 3.0 lost ~150 ms of 6.6 s, -1.6 %).
 block_probe_min_tokens_pair = 4.0
 block_wins_ties = true
+# DFly2 device forms (hy4dec; env STRIX_HY4_DFLY_SPARSE / _DEVICE_CHAIN / _CONFIDENCE override): sparse = the
+# draft MLA reads the target's selected key list plus its causal block suffix (admits the arm past 2048 keys);
+# device_chain = proposals chained by resident ids (2 syncs per block); confidence = the shard's confidence head
+# trims the window. Defaults follow the one-node A/B (wave4 dec_hy4).
+block_confidence = false
+block_device_chain = true
+# From this prompt length the DFly2 block arm starts as the selector's incumbent (arm 0) and MTP is the challenger;
+# below it MTP starts. One node k15 prose, ids equal: 8192 DFly2 25.44 vs MTP 23.4-24.1 tok/s (the probe from MTP
+# loses its two cold first passes and never switches); 2048 DFly2 23.1-23.4 vs MTP 25.1. 0 = never. Off switch:
+# STRIX_HY4_DFLY_FIRST=0.
+block_first_min_context = 8192
+block_sparse = true
 block_step_ms = 0.5
 block_flush_ms = 8.0
 

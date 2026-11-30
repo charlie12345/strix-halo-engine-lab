@@ -26,7 +26,7 @@ struct Runtime {
 };
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     int count = 0;
     if (hipGetDeviceCount(&count) != hipSuccess || count == 0) return 77;
     hipDeviceProp_t props{};
@@ -34,7 +34,14 @@ int main() {
     const auto caps = lp::capabilities(lp::device_for_gfx(props.gcnArchName));
     const bool native = strix::attn_core::kv_q_read::supports_native(caps, lp::MatrixClass::iu8) &&
                         props.warpSize == 32;
+    if (argc == 2 && std::strcmp(argv[1], "--bench-int8") == 0) {
+        if (!native) return 77;
+        kv_q_cases::benchmark_token_int8<Runtime>(lp::MatrixClass::iu8);
+        return 0;
+    }
     const bool pass =
+        kv_q_cases::exercise<Runtime>(lp::kv_q::fp16, lp::MatrixClass::fp16, native) &&
+        kv_q_cases::exercise<Runtime>(lp::kv_q::int8_token, lp::MatrixClass::iu8, native) &&
         kv_q_cases::exercise<Runtime>(lp::kv_q::int8_g16, lp::MatrixClass::iu8, native) &&
         kv_q_cases::exercise<Runtime>(lp::kv_q::int4_g16, lp::MatrixClass::iu4, native) &&
         kv_q_cases::exercise<Runtime>(lp::kv_q::fp8_token, lp::MatrixClass::fp8_e4m3, false) &&

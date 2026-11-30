@@ -8,8 +8,8 @@ struct QwenDeployment {
         return r && std::string_view(r) == "1" ? 1U : 0U;
     }
     void resolve(strix::decode_cli::EffectiveConfig& effective, const strix::ModelContract& model,
-                 const strix::ModelManifest& manifest, std::uint64_t model_bytes,
-                 const strix::decode_cli::PrefillMemory& memory) {
+                 const strix::ModelManifest& manifest, const strix::decode_cli::PrefillMemory& memory,
+                 const auto& compile_owners) {
         namespace dp = strix::deploy;
         namespace dc = strix::decode_cli;
         auto& o = effective.options;
@@ -18,8 +18,17 @@ struct QwenDeployment {
             if (o.context_tokens > UINT32_MAX) throw std::invalid_argument("deployment context exceeds u32");
             spec.context = static_cast<std::uint32_t>(o.context_tokens);
         }
+        if (spec.topology == "tp2") {
+            dp::Plan refused;
+            refused.devices = spec.devices;
+            refused.requested = std::move(spec);
+            refused.refusal = "Qwen Flash has no TP2 executor";
+            plan = std::make_shared<const dp::Plan>(std::move(refused));
+            effective_json = dc::effective_config_json(effective);
+            return;
+        }
         const bool pipeline = strix::qwen_pp::pipe_enabled();
-        const auto topology = pipeline ? std::string("pipeline") :
+        const std::string topology = pipeline ? (spec.topology == "disaggregated" ? "disaggregated" : "pipeline") :
             (spec.topology == "single" ? "single" :
              ((spec.nodes == 2 || spec.devices.size() == 2 || spec.topology == "replica" || spec.topology == "replicas") ? "replica" : "single"));
         if (!spec.nodes) spec.nodes = spec.devices.empty() ? (topology == "single" ? 1 : 2) : static_cast<std::uint32_t>(spec.devices.size());
@@ -30,14 +39,15 @@ struct QwenDeployment {
             o.execution.mode != strix::DecodeExecutionMode::eager)
             refusal = "Qwen deployment: rotary/copy/graph owner envelope not bound; use native registered eager route";
         if (pipeline && o.http_serve) refusal = "Qwen pipeline is a CLI prefill/handoff route; HTTP pipeline is unavailable";
-        if (refusal.empty() && !o.known_prefix_prefill_rows) refusal = "Qwen deployment requires the existing tiled prefill owner calculator";
+        if (refusal.empty() && !o.known_prefix_prefill_rows)
+            refusal = "Qwen deployment requires tiled prefill; route declined: " + effective.reason;
         dp::Footprint f;
         std::uint64_t slot_retained = 0, slot_peak = 0, slot_state = 0;
         if (refusal.empty()) try {
             // Reuse the compiler's owner registry (also used by effective-config
             // admission), including the closed retained/staging census. This is
             // an upper bound across phases, not another parameter-size estimate.
-            const auto req = dc::compile_prompt_requirements(o, model, manifest, model_bytes, nullptr, true);
+            const auto req = compile_owners(o);
             if (!req.owner_error.empty()) refusal = req.owner_error;
             for (const auto& [name, bytes] : req.owners) {
                 // HTTP owns a different bridge envelope, already sized by its

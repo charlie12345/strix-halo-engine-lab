@@ -137,6 +137,30 @@ int main() {
             check(prefix, "a pair's causal range is a prefix of its block's walk, same kv head");
             check(order, "masked shared walk == one-pair walk per wave residue");
         }
+    // Key-list walks (a position list per row): every pair of a block must lie in the block's first row.
+    {
+        bool share_ok = true;
+        for (const unsigned group : {1U, 6U, 64U})
+            for (const unsigned pairs : rs::candidates)
+                for (unsigned rows = 1U; rows <= 16U; ++rows) {
+                    const rs::Plan keyed =
+                        rs::per_row_keys(rs::Plan{pairs, rs::blocks_for(rows, group, pairs), 2U}, rows, group);
+                    share_ok = share_ok && keyed.walk == 2U && keyed.blocks == rs::blocks_for(rows, group, keyed.pairs);
+                    for (unsigned b = 0; b < keyed.blocks; ++b)
+                        for (unsigned i = 0; i < keyed.pairs; ++i) {
+                            const unsigned j = b * keyed.pairs + i;
+                            if (j < rows * group)
+                                share_ok = share_ok && rs::pair_row(j, group) == rs::pair_row(b * keyed.pairs, group);
+                        }
+                }
+        check(share_ok, "per_row_keys: one row per block, walk kept");
+        check(rs::per_row_keys(rs::Plan{3U, rs::blocks_for(4U, 64U, 3U), 1U}, 4U, 64U).pairs == 1U,
+              "group 64: 3 pairs would span rows -> one pair");
+        check(rs::per_row_keys(rs::Plan{2U, rs::blocks_for(4U, 64U, 2U), 1U}, 4U, 64U).pairs == 2U,
+              "group 64: 2 pairs stay in one row");
+        check(rs::find_table("gfx1151", 20U, 64U, 1U, 768U) == nullptr,
+              "group 64 x 1 kv, Dim 768: no table until measured (main schedule)");
+    }
     std::printf("%s: attn_row_share plan (%d failure(s))\n", failures ? "FAIL" : "PASS", failures);
     return failures ? 1 : 0;
 }

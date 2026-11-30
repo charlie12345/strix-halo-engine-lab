@@ -13,6 +13,7 @@
 #include "cuda/core/grouped_w4a4.hpp"
 #include "cuda/core/arch/sm120/grouped_w4a4_layout.hpp"
 #include "cuda/core/mma_tile.cuh"
+#include "moe_core/expert_activation.hpp"
 
 #include <cuda_runtime.h>
 
@@ -298,6 +299,24 @@ void correctness(std::mt19937& rng) {
         CK(strix::cuda::core::grouped_w4a4::launch(args, nullptr));
         CK(cudaMemcpy(again.data(), dout, out_bytes, cudaMemcpyDeviceToHost));
         check(std::memcmp(got.data(), again.data(), out_bytes) == 0, "two launches bitwise equal");
+        {
+            // Exercise the shared GELU epilogue on both schedules of the same
+            // NVFP4 projection, including ragged and interleaved expert tiles.
+            namespace act = strix::moe_core::expert_activation;
+            const std::size_t values = std::size_t{assignments} * kOut / 2U;
+            std::vector<std::uint16_t> gelu(values), candidate(values);
+            std::uint16_t* dgelu = upload(gelu);
+            const act::Args epilogue{dout, dgelu, assignments, kOut / 2U, kOut, kOut / 2U, nullptr, act::Form::gelu_tanh};
+            CK(act::launch(epilogue, 0.0F, 0.0F, nullptr));
+            CK(cudaMemcpy(gelu.data(), dgelu, values * sizeof(std::uint16_t), cudaMemcpyDeviceToHost));
+            auto small = args;
+            small.tile = {64U, kOut >= 128U ? 128U : 64U, 0U};
+            CK(strix::cuda::core::grouped_w4a4::launch(small, nullptr));
+            CK(act::launch(epilogue, 0.0F, 0.0F, nullptr));
+            CK(cudaMemcpy(candidate.data(), dgelu, values * sizeof(std::uint16_t), cudaMemcpyDeviceToHost));
+            check(gelu == candidate, "NVFP4 + GELU, 128- versus 64-row schedules");
+            CK(cudaFree(dgelu));
+        }
         {  // 128-row plan: expert 0's two tiles (64 + 17 rows) as one 81-row tile, run as row slices: bitwise the 64-row plan.
             std::vector<view::TileRows> merged(tiles.begin() + 1, tiles.end());
             merged.front() = tiles[0];
@@ -770,17 +789,76 @@ void ragged_bench() {
     }
 }
 
+void mxfp8_correctness(bool time) {
+    constexpr unsigned rows = 37U, outputs = 32U, width = 64U, pitch = outputs + 4U;
+    constexpr auto order = packed::RowOrder::interleaved_halves;
+    std::vector<std::uint8_t> codes(outputs * width), scales(outputs * (width / 32U));
+    std::vector<std::uint16_t> x(rows * width);
+    std::vector<float> out(rows * pitch, -10000.0F);
+    for (unsigned o = 0; o < outputs; ++o) {
+        const auto p = packed::physical_row(order, outputs, o);
+        for (unsigned k = 0; k < width; ++k)
+            codes[p * width + k] = (o + k / 4U) % 3U == 0U ? 0xb8U : 0x38U;
+        for (unsigned g = 0; g < width / 32U; ++g)
+            scales[p * (width / 32U) + g] = static_cast<std::uint8_t>(125U + (o + g) % 5U);
+    }
+    const auto input = [](unsigned r, unsigned k) {
+        const float sign = (r + k) % 3U == 0U ? -1.0F : 1.0F;
+        return std::ldexp(sign, static_cast<int>((r + k / 32U) % 5U) - 2);
+    };
+    for (unsigned r = 0; r < rows; ++r)
+        for (unsigned k = 0; k < width; ++k) x[r * width + k] = bf16_bits(input(r, k));
+    auto* dc = upload(codes);
+    auto* ds = upload(scales);
+    auto* dx = upload(x);
+    auto* dy = upload(out);
+    const packed::PackedMatrix w{dc, ds, outputs, width, 1.0F, order};
+    auto* dt = upload(std::vector<view::TileRows>{{w, dx, dy, width, pitch, rows}});
+    const view::Args args{dt, 1U, width, outputs, nullptr, nullptr, rows};
+    CK(strix::cuda::core::grouped_w4a4::launch_mxfp8(args, nullptr));
+    CK(cudaMemcpy(out.data(), dy, out.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    bool equal = true;
+    for (unsigned r = 0; r < rows; ++r) {
+        for (unsigned o = 0; o < outputs; ++o) {
+            const auto p = packed::physical_row(order, outputs, o);
+            double sum = 0.0;
+            for (unsigned k = 0; k < width; ++k) {
+                const float sign = codes[p * width + k] == 0xb8U ? -1.0F : 1.0F;
+                sum += std::ldexp(sign, static_cast<int>(scales[p * (width / 32U) + k / 32U]) - 127) * input(r, k);
+            }
+            equal &= out[r * pitch + o] == static_cast<float>(sum);
+        }
+        for (unsigned o = outputs; o < pitch; ++o) equal &= out[r * pitch + o] == -10000.0F;
+    }
+    check(equal, "MXFP8 native, two K32 groups, interleaved rows and distinct scales");
+    if (time) {
+        const float a = median_ms([&] {
+            CK(strix::cuda::core::mma::microscaled::launch<packed::MatrixFormat::mxfp8>(args, nullptr));
+        });
+        const float b = median_ms([&] { CK(strix::cuda::core::grouped_w4a4::launch_mxfp8(args, nullptr)); });
+        std::printf("MXFP8 R%u K%u N%u BF16 %.6f ms native %.6f ms\n",
+                    rows, width, outputs, static_cast<double>(a), static_cast<double>(b));
+    }
+    CK(cudaFree(dt));
+    CK(cudaFree(dy));
+    CK(cudaFree(dx));
+    CK(cudaFree(ds));
+    CK(cudaFree(dc));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     std::mt19937 rng(20261122U);
+    const bool time = argc > 1 && std::strcmp(argv[1], "--bench") == 0;
     correctness(rng);
+    mxfp8_correctness(time);
     if (failures != 0) {
         std::printf("grouped_w4a4_cuda: FAIL (%d)\n", failures);
         return 1;
     }
     std::printf("grouped_w4a4_cuda: PASS (quantiser bitwise FP32+BF16, projection ragged tiles K 2304/1152, deterministic)\n");
-    if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) {
+    if (time) {
         bench();
         ragged_bench();
     }

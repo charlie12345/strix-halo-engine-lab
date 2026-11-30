@@ -19,13 +19,13 @@ namespace strix::inkling2::test {
 // (a one-row decode takes the same route at every level), so level 1 with the fold checks that a partial commit
 // restores from the convolution tape the same BF16-rounded K/V history the replayed rows would leave.
 inline void verify_rows(const char* checkpoint, weight::FormatId storage, bool packed, unsigned level = 0U,
-                        bool round_fold = false, bool wide = false) {
+                        bool round_fold = false, bool wide = false, bool served_window = false) {
     // Cross a local KV ring wrap and global attention key tile boundaries.
     constexpr unsigned prefix_rows = 2047U;
     constexpr unsigned prefill_chunk = 128U;
     if (wide && !packed) throw std::invalid_argument("--wide requires packed decode");
     const unsigned max_width = mini_verify_limit(wide, packed);
-    const unsigned decode_rows = max_width * (max_width + 1U) / 2U;
+    const unsigned decode_rows = max_width * (max_width + 1U) / 2U + (wide ? 3U * max_width : 0U);
     // Include full commits, one- and multi-row prefix replay, and discard.
     constexpr std::array<unsigned, kMiniMaxVerifyRows - 1U> kept_rows{2U, 1U, 4U, 3U, 6U, 0U, 8U};
     std::vector<unsigned> tokens(prefix_rows + decode_rows);
@@ -33,7 +33,7 @@ inline void verify_rows(const char* checkpoint, weight::FormatId storage, bool p
         tokens[i] = 1000U + static_cast<unsigned>((i * 173U + i / 13U) % 20000U);
     const auto ids = std::span(tokens);
     MiniResidentDecoder decoder(checkpoint, static_cast<unsigned>(ids.size()), prefill_chunk,
-                                 packed, MiniResidentBackend::default_step_graphs, storage, max_width,
+                                 packed, MiniResidentBackend::resolve_step_graphs(), storage, max_width,
                                  false, 1U, 0U, false, false, false, {}, 0U, wide);
     if (decoder.max_verify_rows() != max_width) throw std::logic_error("verify width was declined");
     const bool folded = round_fold && decoder.set_prepared_round_fold(true);
@@ -54,6 +54,8 @@ inline void verify_rows(const char* checkpoint, weight::FormatId storage, bool p
         throw std::logic_error("verify rows admission mismatch: selected " + std::to_string(level) +
                                ", admitted " + std::to_string(admitted));
     if ((admitted == 2U) != (capacity >= 2U)) throw std::logic_error("verify rows level 2 without its lanes capacity");
+    if (served_window && (!decoder.set_slot_windows(true) || decoder.max_slot_window() != max_width))
+        throw std::logic_error("served verify window admission mismatch");
     const auto prompt = ids.first(prefix_rows);
     (void)decoder.prefill(prompt);
 
@@ -73,12 +75,24 @@ inline void verify_rows(const char* checkpoint, weight::FormatId storage, bool p
     const auto moe = std::string(packed ? "packed" : "grouped") +
                      (admitted == 2U ? " lanes-pick" : admitted != 0U ? " verify-rows" : "") + (folded ? " round-fold" : "");
     unsigned lanes_windows = 0U, declined_windows = 0U;
-    for (unsigned width = 2U; width <= max_width; ++width) {
+    const auto test_window = [&](unsigned width, unsigned keep) {
+        if (served_window) {
+            const auto window = ids.subspan(prefix_rows + cursor, width);
+            std::array<unsigned, kMiniWideVerifyRows> top{};
+            decoder.stage_slot_window(0U, window, std::span(top).first(width));
+            for (unsigned row = 0; row < width; ++row)
+                if (top[row] != next[cursor + row])
+                    throw std::runtime_error("served verify mismatch at width " + std::to_string(width));
+            decoder.commit_slot_window(0U, window, keep);
+            cursor += keep;
+            std::cout << "PASS Inkling Mini served window width=" << width << " keep=" << keep << '\n';
+            return;
+        }
         const auto window = ids.subspan(prefix_rows + cursor, width);
         // Level 2: windows 5 and 6 announce their scores (full head, bits against the serial rows); the others ask for
         // picks only (the lanes pick up to the capacity, the full head beyond it); the narrow ones commit none (2), some
         // (3) or all (4) of their rows (all three through the lanes pick on a device that screens four lanes).
-        const bool picks_only = admitted == 2U && width != 5U && width != 6U;
+        const bool picks_only = admitted == 2U && width != 5U && width != 6U && (!wide || width != max_width);
         const auto scores =
             picks_only ? std::span<float>{} : std::span(verified).first(std::size_t{width} * kOutputVocabulary);
         const auto lanes_before = decoder.lanes_picks();
@@ -102,12 +116,19 @@ inline void verify_rows(const char* checkpoint, weight::FormatId storage, bool p
                                          ", row " + std::to_string(row) + ", position " +
                                          std::to_string(prefix_rows + cursor + row));
         }
-        const auto keep = width > kMiniMaxVerifyRows ? (width == max_width ? width - 1U : width % 3U)
-                        : admitted == 2U && width == 2U ? 0U : kept_rows[width - 2U];
         decoder.commit(keep);
         cursor += keep;
         std::cout << "PASS Inkling Mini verify rows " << storage_name << ' ' << moe << " width=" << width
                   << (expect_lanes ? " lanes" : picks_only ? " picks-full-head" : "") << " keep=" << keep << '\n';
+    };
+    for (unsigned width = 2U; width <= max_width; ++width) {
+        const auto keep = width > kMiniMaxVerifyRows ? (width == max_width ? width - 1U : width % 3U)
+                        : admitted == 2U && width == 2U ? 0U : kept_rows[width - 2U];
+        test_window(width, keep);
+    }
+    if (wide) {
+        for (const unsigned keep : {0U, max_width / 2U, max_width})
+            test_window(max_width, keep);
     }
     const auto actual = std::span(verified).first(kOutputVocabulary);
     if (decoder.decode(ids[prefix_rows + cursor], actual) != next[cursor] ||
@@ -125,9 +146,9 @@ int main(int argc, char** argv) {
     try {
         if (argc < 2)
             throw std::invalid_argument(
-                "expected MODEL.safetensors [--qualify-q8] [--grouped-decode] [--verify-rows] [--lanes-pick] [--round-fold] [--wide]");
+                "expected MODEL.safetensors [--qualify-q8] [--grouped-decode] [--verify-rows] [--lanes-pick] [--round-fold] [--wide] [--served-window]");
         auto storage = weight::kBf16WeightStorage;
-        bool packed = true, round_fold = false, wide = false;
+        bool packed = true, round_fold = false, wide = false, served_window = false;
         unsigned level = 0U;
         for (int i = 2; i < argc; ++i) {
             const std::string_view option{argv[i]};
@@ -137,9 +158,10 @@ int main(int argc, char** argv) {
             else if (option == "--lanes-pick") level = 2U;
             else if (option == "--round-fold") round_fold = true;
             else if (option == "--wide") wide = true;
+            else if (option == "--served-window") served_window = true;
             else throw std::invalid_argument("unknown option: " + std::string(option));
         }
-        inkling2::test::verify_rows(argv[1], storage, packed, level, round_fold, wide);
+        inkling2::test::verify_rows(argv[1], storage, packed, level, round_fold, wide, served_window);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "FAIL Inkling Mini verify rows: " << error.what() << '\n';

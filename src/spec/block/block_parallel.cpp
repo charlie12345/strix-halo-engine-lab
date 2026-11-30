@@ -1,4 +1,6 @@
 #include "strix/spec/block/block_parallel.hpp"
+#include "strix/env_flags.hpp"
+#include "strix/spec/window_rate.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -98,8 +100,20 @@ BlockPolicy g4_dflash() {
 }
 
 ParallelBlockDrafter::ParallelBlockDrafter(const BlockPolicy& policy, BlockForward& forward)
-    : policy_(policy), forward_(forward) {
+    : policy_(policy), forward_(forward), row_prior_on_(envcfg::flag("STRIX_DRAFT_ROW_PRIOR", true)) {
     validate(policy_);
+}
+
+void ParallelBlockDrafter::price_verify(const Arbiter& arbiter, std::uint64_t context, double draft_ms) {
+    if (!row_prior_on_) return;
+    if (!row_verify_ms_) {
+        bind_row_prior([this](std::uint32_t rows) { return price_ ? price_->verify_ms(rows, price_context_) : 0.0; }, {});
+        priced_binding_ = true;
+    }
+    if (!priced_binding_) return;  // an explicit binding keeps its own prices
+    price_ = &arbiter;
+    price_context_ = context;
+    row_cfg_.draft_ms = std::isfinite(draft_ms) && draft_ms > 0.0 ? draft_ms : 0.0;
 }
 
 void ParallelBlockDrafter::start(std::uint32_t anchor, std::uint64_t anchor_pos) {
@@ -109,6 +123,12 @@ void ParallelBlockDrafter::start(std::uint32_t anchor, std::uint64_t anchor_pos)
 
 void ParallelBlockDrafter::draft(std::span<const std::uint32_t> prefix, std::uint32_t k, std::vector<std::uint32_t>& out) {
     const auto n = static_cast<std::uint32_t>(prefix.size());
+    // A priced binding trims only the draft its price was given for (price_verify is one-shot).
+    struct Unprice {
+        const Arbiter*& price;
+        ~Unprice() { price = nullptr; }
+    } unprice{price_};
+    const bool priced = !priced_binding_ || price_ != nullptr;
     k = std::min(k, max_drafts(policy_, n));  // a block holds at most this many; the caller sees out.size()
     out.clear();
     confidence_.clear();
@@ -127,7 +147,7 @@ void ParallelBlockDrafter::draft(std::span<const std::uint32_t> prefix, std::uin
     out.assign(proposals_.begin(), proposals_.end());
     pending_.clear();
     pending_conf_.clear();
-    if (row_verify_ms_ && n == 0U && !confidence_.empty()) {
+    if (row_verify_ms_ && priced && n == 0U && !confidence_.empty()) {
         const std::uint32_t keep = trim(k);
         if (keep < k) {
             out.resize(keep);
@@ -139,8 +159,10 @@ void ParallelBlockDrafter::draft(std::span<const std::uint32_t> prefix, std::uin
 }
 
 void ParallelBlockDrafter::bind_row_prior(std::function<double(std::uint32_t rows)> verify_ms, RowPriorConfig config) {
-    if (!verify_ms || config.bins == 0U || !(config.half_life > 0.0) || !(config.draft_ms >= 0.0))
-        throw std::invalid_argument("block_parallel: row prior needs a verify cost, bins > 0, half_life > 0, draft_ms >= 0");
+    if (!verify_ms || config.bins == 0U || !(config.half_life > 0.0) || !(config.draft_ms >= 0.0) ||
+        !(config.prior_weight >= 0.0) || !std::isfinite(config.prior_weight))
+        throw std::invalid_argument(
+            "block_parallel: row prior needs a verify cost, bins > 0, half_life > 0, draft_ms >= 0, finite prior_weight >= 0");
     row_verify_ms_ = std::move(verify_ms);
     row_cfg_ = config;
     bins_.assign(config.bins, {0.0, 0.0});
@@ -162,8 +184,13 @@ std::size_t ParallelBlockDrafter::bin_of(float confidence) const {
 
 double ParallelBlockDrafter::row_prior(float confidence) const {
     if (bins_.empty()) return -1.0;
-    const auto& b = bins_[bin_of(confidence)];
+    const std::size_t i = bin_of(confidence);
+    const auto& b = bins_[i];
     const double evidence = b[0] + b[1];
+    if (row_cfg_.prior_weight > 0.0) {
+        const double mid = (double(i) + 0.5) / double(bins_.size());
+        return (b[0] + row_cfg_.prior_weight * mid) / (evidence + row_cfg_.prior_weight);
+    }
     if (evidence < row_cfg_.min_evidence) return -1.0;
     return (b[0] + 1.0) / (evidence + 2.0);
 }
@@ -173,14 +200,12 @@ double ParallelBlockDrafter::row_prior(float confidence) const {
 std::uint32_t ParallelBlockDrafter::trim(std::uint32_t k) {
     for (std::uint32_t j = 0; j < k; ++j)
         if (row_prior(confidence_[j]) < 0.0) return k;
-    double best = -1.0, emitted = 1.0, survive = 1.0;
+    double best = -1.0;
+    WindowExpectation<double> expected;
     std::uint32_t pick = k;
     for (std::uint32_t kk = 0; kk <= k; ++kk) {
-        if (kk > 0U) {
-            survive *= row_prior(confidence_[kk - 1U]);
-            emitted += survive;
-        }
-        const double score = emitted / std::max(row_verify_ms_(kk + 1U) + row_cfg_.draft_ms, 1e-9);
+        if (kk > 0U) expected.extend(row_prior(confidence_[kk - 1U]));
+        const double score = expected.tokens / std::max(row_verify_ms_(kk + 1U) + row_cfg_.draft_ms, 1e-9);
         if (score >= best) {
             best = score;
             pick = kk;

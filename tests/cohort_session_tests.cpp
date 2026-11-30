@@ -597,11 +597,30 @@ void exercise_compatibility() {
 }
 } // namespace
 
+void set_env(const char* name, const char* value) {
+#ifdef _WIN32
+    _putenv_s(name, value);
+#else
+    if (*value) setenv(name, value, 1);
+    else unsetenv(name);
+#endif
+}
+
 // Arrival gather (CohortSessionHooks::arrival_gather): a request that reaches an idle cohort a few ms after another is
 // admitted in the same turn (one prompt group); off (0), the first turn starts the first request alone; with every
-// slot taken the turn never waits; the ids of both requests are their solo ids either way.
+// slot taken the turn never waits; the ids of both requests are their solo ids either way. The shared default is on
+// (kArrivalGather, every engine on the session); STRIX_SERVE_ARRIVAL_GATHER_MS replaces the engine's value (0 = off).
+// Arms: 0 = engine 400 ms, 1 = engine 0, 2 = default hooks + env 400, 3 = engine 400 + env 0.
 void exercise_arrival_gather() {
-    for (const bool on : {true, false}) {
+    {
+        const sv::CohortSessionHooks defaults;
+        check(defaults.arrival_gather == sv::CohortSessionHooks::kArrivalGather &&
+                  sv::CohortSessionHooks::kArrivalGather == std::chrono::milliseconds(15),
+              "the shared arrival gather default is not 15 ms");
+    }
+    for (const int arm : {0, 1, 2, 3}) {
+        const bool on = arm == 0 || arm == 2;
+        set_env("STRIX_SERVE_ARRIVAL_GATHER_MS", arm == 2 ? "400" : arm == 3 ? "0" : "");
         Backend backend;
         sv::GenerationQueue queue;
         sv::CohortConfig config;
@@ -609,8 +628,10 @@ void exercise_arrival_gather() {
         config.context_draft = false;
         config.prompt_slice = 32;
         sv::CohortSessionHooks hooks;
-        if (on) hooks.arrival_gather = std::chrono::milliseconds(400);
+        if (arm == 0 || arm == 3) hooks.arrival_gather = std::chrono::milliseconds(400);
+        if (arm == 1) hooks.arrival_gather = std::chrono::microseconds::zero();
         sv::CohortSession session(queue, backend, config, hooks);
+        set_env("STRIX_SERVE_ARRIVAL_GATHER_MS", "");
         const auto a_job = job({11, 12, 13}, 6), b_job = job({21, 22}, 5);
         const auto a = queue.submit(a_job);
         std::shared_ptr<sv::GenerationTicket> b;

@@ -14,9 +14,10 @@
 
 namespace strix::qwen::cuda_profile {
 namespace pr = ::strix::qwen::profile;
-// KV precision (--kv, strix/session/kv_precision.hpp): BF16 K/V is the only KV path of this engine (no fp8 KV reader yet).
-inline constexpr ::strix::session::kv_precision::Caps kKvCaps{"qwen-cuda", ::strix::session::kv_precision::Precision::bf16, 0U,
-                                                              {}, {}, {}};
+// The resident FP16 candidate is explicit in a non-EXACT profile.
+namespace kvp = ::strix::session::kv_precision;
+inline constexpr kvp::Caps kKvCaps{"qwen-cuda", kvp::Precision::bf16, kvp::bit(kvp::Precision::fp16)};
+inline constexpr std::string_view kFp16KvIdentity = "qwen-cuda-kv-fp16-rne-v1";
 using pr::Lever;
 using pr::Kind;
 

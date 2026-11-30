@@ -1,6 +1,24 @@
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
+
 namespace strix::exec {
+
+// Count native graph launch calls and the logical device work they submitted.
+// A capture records nodes but submits none. The first launch after capture is
+// included, as are later replays. Copies outside the graph are counted separately.
+struct StepGraphSubmissions {
+    std::uint64_t launches{};
+    std::uint64_t nodes{};
+    std::uint64_t rows{};
+
+    void submitted(std::size_t node_count, unsigned row_count) noexcept {
+        ++launches;
+        nodes += node_count;
+        rows += row_count;
+    }
+};
 
 // The scalar ABI and the multi-row ABI publish different descriptors. They
 // share the submission protocol: record without executing, publish on every

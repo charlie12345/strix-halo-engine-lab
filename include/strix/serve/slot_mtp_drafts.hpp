@@ -102,23 +102,25 @@ public:
         auto* const draft = lane < drafts_.size() ? drafts_[lane].get() : nullptr;
         if (draft && draft->ready()) draft->draft({}, room, tokens);
     }
-    // CohortBackend::propose_round: every asked lane's chain in one round (Chain::draft_round). A lane whose chain is
-    // not ready keeps the per-lane answer (none).
+    // The first proposal carries the prompt's actual successor (which may be sampled). Queue the saved hidden row
+    // before drafting so fresh lanes can share the very first catch-up pass.
     void propose_round(std::span<const CohortProposal> lanes) {
+        if (!on()) return;
         round_.resize(lanes_);
         for (auto& h : round_) h.held = false;
-        if (!round_drafts_ || lanes.size() < 2U) return;
         chains_.clear();
         slots_round_.clear();
         depth_.clear();
         for (const auto& p : lanes) {
             auto* const draft = p.lane < drafts_.size() ? drafts_[p.lane].get() : nullptr;
-            if (!draft || !draft->ready() || p.room == 0U) continue;
+            if (!draft || p.room == 0U) continue;
+            if (!draft->ready() && p.position == draft->chain().mtp_position() + 1U) draft->finish_prompt(p.pending);
+            if (!draft->ready()) continue;
             chains_.push_back(&draft->chain());
             slots_round_.push_back(p.lane);
             depth_.push_back(p.room);
         }
-        if (chains_.size() < 2U) return;
+        if (!round_drafts_ || chains_.size() < 2U) return;
         out_.resize(chains_.size());
         if (!Chain::draft_round(e_, chains_, slots_round_, depth_, out_)) return;
         for (std::size_t i = 0; i < chains_.size(); ++i) {

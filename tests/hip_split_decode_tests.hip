@@ -85,6 +85,79 @@ struct Device {
     unsigned* failure = nullptr;
 };
 
+// Compare the new C1 schedule and a physically reordered page pool against the
+// original value schedule on the same KV bytes. The final page is only partial.
+int check_paged_c1(Device& d, unsigned positions, float scale, const std::vector<std::uint16_t>& hk,
+                   const std::vector<std::uint16_t>& hv, const std::vector<std::int8_t>& ck,
+                   const std::vector<std::int8_t>& cv, const std::vector<std::uint16_t>& sk,
+                   const std::vector<std::uint16_t>& sv, int& failures) {
+    namespace dk = strix::attn::decode_kv;
+    constexpr unsigned shift = 6U, page_rows = 1U << shift;
+    const unsigned full_pages = positions / page_rows;
+    std::vector<std::uint32_t> page_ids((positions + page_rows - 1U) / page_rows);
+    for (unsigned p = 0; p < page_ids.size(); ++p)
+        page_ids[p] = p < full_pages ? full_pages - 1U - p : p;
+    const dk::PageMap host_map{page_ids.data(), shift};
+    std::uint32_t* device_ids = nullptr;
+    CHECK(hipMalloc(&device_ids, page_ids.size() * sizeof(std::uint32_t)));
+    CHECK(hipMemcpy(device_ids, page_ids.data(), page_ids.size() * sizeof(std::uint32_t), hipMemcpyHostToDevice));
+    sd::Kv kv{d.k, d.v, {d.ck, d.cv, d.sk, d.sv, positions, Width, std::uint32_t(cs::Form::kv8)}};
+    sd::Args a{1U, Heads, KvHeads, positions - 1U, scale, d.gate, Dim};
+    a.bf16_head = Tile - 5U;
+    a.bf16_tail = Tile + 9U;
+    const unsigned tiles = sd::tiles<Tile>(a);
+    const auto read = [&]<bool Custom, unsigned Batch>() {
+        sd::split_kernel<Dim, Group, Tile, sd::Read::kv8, Custom, Batch>
+            <<<dim3(KvHeads, tiles), sd::threads>>>(a, d.q, kv, d.partials);
+        sd::merge_kernel<Dim, Group, Tile><<<dim3(Heads, Dim / 32U), sd::threads>>>(a, tiles, d.partials, d.ctx);
+        return hipGetLastError();
+    };
+    const auto upload = [&]<class T>(T* dest, const std::vector<T>& src, bool paged) {
+        if (!paged)
+            return hipMemcpy(dest, src.data(), src.size() * sizeof(T), hipMemcpyHostToDevice);
+        const std::size_t width = src.size() / positions;
+        std::vector<T> order(src.size());
+        for (unsigned p = 0; p < positions; ++p)
+            std::memcpy(order.data() + host_map.row(p) * width, src.data() + std::size_t(p) * width, width * sizeof(T));
+        return hipMemcpy(dest, order.data(), order.size() * sizeof(T), hipMemcpyHostToDevice);
+    };
+    std::vector<float> ref(Heads * Dim), out(ref.size());
+    const auto out_bytes = out.size() * sizeof(float);
+    auto half_k = hk, half_v = hv;
+    for (std::size_t i = 0; i < hk.size(); ++i) {
+        half_k[i] = cs::F16::encode(widen(hk[i]) + 0.00048828125F);
+        half_v[i] = cs::F16::encode(widen(hv[i]) - 0.00048828125F);
+    }
+    for (const auto format : {dk::Word16::bf16, dk::Word16::fp16}) {
+        const auto& keys = format == dk::Word16::bf16 ? hk : half_k;
+        const auto& values = format == dk::Word16::bf16 ? hv : half_v;
+        kv.edge_format = format;
+        for (const bool paged : {false, true}) {
+            CHECK(upload(d.k, keys, paged));
+            CHECK(upload(d.v, values, paged));
+            CHECK(upload(d.ck, ck, paged));
+            CHECK(upload(d.cv, cv, paged));
+            CHECK(upload(d.sk, sk, paged));
+            CHECK(upload(d.sv, sv, paged));
+            kv.pages = paged ? dk::PageMap{device_ids, shift} : dk::PageMap{};
+            const bool custom = paged || format == dk::Word16::fp16;
+            CHECK((custom ? read.template operator()<true, 2U>() : read.template operator()<false, 2U>()));
+            CHECK(hipMemcpy(out.data(), d.ctx, out_bytes, hipMemcpyDeviceToHost));
+            if (!paged)
+                ref = out;
+            const bool mapping_equal = std::memcmp(ref.data(), out.data(), out_bytes) == 0;
+            CHECK((custom ? read.template operator()<true, 4U>() : read.template operator()<false, 4U>()));
+            CHECK(hipMemcpy(out.data(), d.ctx, out_bytes, hipMemcpyDeviceToHost));
+            const bool schedule_equal = std::memcmp(ref.data(), out.data(), out_bytes) == 0;
+            failures += mapping_equal && schedule_equal ? 0 : 1;
+            std::printf("C1 kv8 %s edges, page map %u: %s\n", format == dk::Word16::bf16 ? "bf16" : "fp16",
+                        unsigned(paged), mapping_equal && schedule_equal ? "EQUAL" : "DIFFER");
+        }
+    }
+    CHECK(hipFree(device_ids));
+    return 0;
+}
+
 int run(unsigned positions, unsigned rows, std::mt19937& rng, int& failures) {
     std::normal_distribution<float> n01(0.0F, 1.0F);
     std::vector<std::uint16_t> hk(std::size_t(positions) * Width), hv(hk.size());
@@ -223,6 +296,9 @@ int run(unsigned positions, unsigned rows, std::mt19937& rng, int& failures) {
                     worst, repeat ? "EQUAL" : "DIFFER", rows_equal ? "EQUAL" : "DIFFER", ok ? "PASS" : "FAIL");
         failures += ok ? 0 : 1;
     }
+    if (positions == 9000U && rows == 1U &&
+        check_paged_c1(d, positions, scale, hk, hv, gck, gcv, gsk, gsv, failures) != 0)
+        return 1;
     for (void* p : {static_cast<void*>(d.k), static_cast<void*>(d.v), static_cast<void*>(d.ck), static_cast<void*>(d.cv),
                     static_cast<void*>(d.sk), static_cast<void*>(d.sv), static_cast<void*>(d.q), static_cast<void*>(d.gate),
                     static_cast<void*>(d.partials), static_cast<void*>(d.ctx), static_cast<void*>(d.failure)})

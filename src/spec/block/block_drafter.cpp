@@ -86,9 +86,10 @@ double BlockDrafter::chain_ms(std::uint32_t steps) const {
 
 void BlockDrafter::learn_chain_ms(std::uint32_t steps, double ms) {
     steps = std::clamp<std::uint32_t>(steps, 1, chain_steps_cap);
-    if (!(ms > 0.0)) return;
-    if (wall_n_[steps]++ > 0U) warm_sum_[steps] += ms;  // measured_chain_ms: the first wall of a depth is cold
-    if (!config_.fixed_costs) fold_chain_ms(steps, ms);  // fixed_costs: walls never price (seeds do)
+    if (!(ms > 0.0) || !std::isfinite(ms)) return;
+    const bool warm = wall_n_[steps]++ > 0U;
+    if (warm) warm_sum_[steps] += ms;
+    if (!config_.fixed_costs && (warm || !arbiter_.config().regime_acceptance)) fold_chain_ms(steps, ms);
 }
 
 void BlockDrafter::seed_chain_ms(std::uint32_t steps, double ms) {
@@ -113,8 +114,9 @@ void BlockDrafter::fold_chain_ms(std::uint32_t steps, double ms) {
         else if (hi <= chain_steps_cap && chain_w_[hi] > 0.0) o = hi;
         if (o) {
             const double s = (ms - chain_ms_[o]) / (double(steps) - double(o));
-            if (s > 0.01) {
-                step_ms_ = step_learned_ ? 0.5 * step_ms_ + 0.5 * s : s;
+            if (s > 0.01 || arbiter_.config().regime_acceptance) {
+                const double slope = std::max(s, 0.0);
+                step_ms_ = step_learned_ ? 0.5 * step_ms_ + 0.5 * slope : slope;
                 step_learned_ = true;
             }
             break;
@@ -126,11 +128,19 @@ void BlockDrafter::fold_chain_ms(std::uint32_t steps, double ms) {
     w = std::min(w + 1.0, 8.0);
 }
 
+static bool stops_at(std::uint32_t token, std::optional<std::uint32_t> eos,
+                     std::span<const std::uint32_t> stop_tokens) {
+    return token == eos || std::ranges::find(stop_tokens, token) != stop_tokens.end();
+}
+
 Block BlockDrafter::next(const StepParams& params, const PrelaunchFn* launch) {
     // Every chain call of this block: the pre-launch form when the caller asked for it and the chain supports it.
     const auto chain_draft = [&](std::span<const std::uint32_t> prefix, std::uint32_t k, std::vector<std::uint32_t>& out) {
         if (sampled_) chain_->set_first_position(params.context + 1);
-        if (launch == nullptr || !chain_->draft_prelaunch(prefix, k, out, *launch)) chain_->draft(prefix, k, out);
+        if (launch == nullptr || !chain_->draft_prelaunch(prefix, k, out, *launch)) {
+            chain_->price_verify(arbiter_, params.context, chain_ms(k));
+            chain_->draft(prefix, k, out);
+        }
     };
     Block b;
     if (params.remaining == 0 || params.max_rows == 0) {
@@ -154,6 +164,7 @@ Block BlockDrafter::next(const StepParams& params, const PrelaunchFn* launch) {
     in.context = params.context;
     in.force_lookup = config_.force_lookup;
     in.live_lanes = params.live_lanes;
+    in.content = params.content;
     b.decision = arbiter_.decide(in);
     const auto& d = b.decision;
     b.source = d.source;
@@ -211,6 +222,20 @@ Block BlockDrafter::next(const StepParams& params, const PrelaunchFn* launch) {
         b.ext = std::uint32_t(b.drafts.size());
         if (b.drafts.empty()) b.source = Source::serial;
         else take_runner_ups(b, 0, b.ext);
+    }
+    // If this linear proposal reaches a stop token, the target either
+    // diverges earlier or stops at that token. It needs the row that selects
+    // the stop, but never the rows that consume it or follow it.
+    if (launch == nullptr && params.tree_rows == 0 && (params.eos || !params.stop_tokens.empty())) {
+        const auto stop = std::ranges::find_if(b.drafts, [&](auto token) {
+            return stops_at(token, params.eos, params.stop_tokens);
+        });
+        const auto kept = static_cast<std::uint32_t>(stop - b.drafts.begin());
+        if (stop != b.drafts.end()) {
+            b.drafts.resize(kept);
+            b.copy = std::min(b.copy, kept);
+            b.ext = kept - b.copy;
+        }
     }
     if (b.source != Source::serial) place_siblings(b, params);
     return b;
@@ -359,11 +384,6 @@ void Block::tree_rows(std::uint32_t anchor, TreeRows& out) const {
     }
 }
 
-static bool stops_at(std::uint32_t token, std::optional<std::uint32_t> eos,
-                     std::span<const std::uint32_t> stop_tokens) {
-    return token == eos || std::ranges::find(stop_tokens, token) != stop_tokens.end();
-}
-
 static TreeAccept accept_tree_stops(const TreeRows& rows, std::span<const std::uint32_t> greedy,
                                     std::optional<std::uint32_t> eos, std::span<const std::uint32_t> stop_tokens) {
     if (greedy.size() != rows.tokens.size()) throw std::runtime_error("accept_tree: greedy rows != tree rows");
@@ -399,9 +419,15 @@ void BlockDrafter::observe(const Block& b, std::uint32_t accepted, double verify
     o.bucket = b.bucket;
     o.proposed = b.source == Source::lookup ? b.copy : std::uint32_t(b.drafts.size());
     o.accepted = std::min(accepted, o.proposed);
+    // The verifier can emit a matching stop token without committing its row.
+    // It is not a rejected proposal for acceptance calibration.
+    const bool censored = accepted < b.drafts.size() && accepted < emitted.size() &&
+                          b.drafts[accepted] == emitted[accepted];
+    o.prefix_censored = censored && accepted < o.proposed;
     o.rows = b.rows();
     o.verify_ms = verify_ms;
-    o.draft_ms = b.source == Source::model ? b.draft_ms : 0.0;
+    o.draft_ms = b.draft_ms;
+    o.tree = b.siblings != 0;
     o.context = context;
     if (b.hybrid()) {
         ++hybrid_blocks;
@@ -412,7 +438,7 @@ void BlockDrafter::observe(const Block& b, std::uint32_t accepted, double verify
                     ext_[j - 1][0] += 1.0;
                     ++hybrid_ext_accepted;
                 } else {
-                    ext_[j - 1][1] += 1.0;
+                    if (!censored) ext_[j - 1][1] += 1.0;
                     break;
                 }
             }
@@ -420,7 +446,7 @@ void BlockDrafter::observe(const Block& b, std::uint32_t accepted, double verify
     // Runner-up probe: at a rejection of main depth a + 1, emitted[a] is the target's token there (the correction, or the
     // sibling the tree took). Learned whether or not the sibling row was placed.
     const auto main_k = std::uint32_t(b.drafts.size());
-    if (b.alts.size() == main_k && accepted < main_k && b.alts[accepted] != kNoToken && accepted < emitted.size()) {
+    if (!censored && b.alts.size() == main_k && accepted < main_k && b.alts[accepted] != kNoToken && accepted < emitted.size()) {
         const bool hit = emitted[accepted] == b.alts[accepted];
         if (accepted < sib_q_.size()) {
             sib_q_[accepted][hit ? 0 : 1] += 1.0;
@@ -577,7 +603,8 @@ StepRecord BlockSpeculator::step(std::vector<std::uint32_t>& out, const StepPara
     if (sampled) ++sampled_steps_;
     if (p.tree_rows != 0) ++tree_steps_;
     std::uint32_t accepted = 0;
-    std::vector<std::uint32_t> emitted;
+    std::vector<std::uint32_t> tree_emitted;
+    std::span<const std::uint32_t> emitted;
     double verify_ms = 0.0;
     if (block.siblings == 0) {  // linear block: the original rows and commit, bitwise
         rows_.assign(1, anchor_);
@@ -604,8 +631,8 @@ StepRecord BlockSpeculator::step(std::vector<std::uint32_t>& out, const StepPara
         accepted = static_cast<std::uint32_t>(matches);
         target_.commit(accepted + 1);
         verify_ms = drafter_->now_ms() - t0;
-        emitted.assign(block.drafts.begin(), block.drafts.begin() + accepted);
-        emitted.push_back(greedy_[accepted]);
+        // The accepted drafts are equal to the target picks by construction.
+        emitted = std::span(greedy_).first(accepted + 1U);
         drafter_->observe(block, accepted, verify_ms, emitted, params.context);
         if (arms_) arms_->end_pass(arm, emitted, arms_->now_ms() - pass_t0);
     } else {
@@ -618,7 +645,8 @@ StepRecord BlockSpeculator::step(std::vector<std::uint32_t>& out, const StepPara
         target_.commit_path(acc.path);
         verify_ms = drafter_->now_ms() - t0;
         accepted = acc.main;
-        emitted = std::move(acc.emitted);
+        tree_emitted = std::move(acc.emitted);
+        emitted = tree_emitted;
         r.sibling_taken = acc.sibling;
         drafter_->observe(block, accepted, verify_ms, emitted, params.context, acc.path);
         if (arms_) arms_->end_pass(arm, emitted, arms_->now_ms() - pass_t0, acc.path);

@@ -2309,7 +2309,7 @@ int main(int argc, char** argv) try {
         qd::hip_profile::engine(qd::hip_profile::App::spec),
         strix::hy4::profile::engine(),
         strix::inkling2::kMiniProfile,
-        strix::ernie::kProfileEngine,  // inspection only: no lever table yet
+        strix::ernie::kProfileEngine,
     };
     for (const auto& registered : strix::model_registry::load(argv[1])) {
         const auto tag = registered.profile_tag;

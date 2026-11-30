@@ -2,7 +2,8 @@
 // in-process transport pair and an in-process device exchange). Checks:
 //  - exchange_host() and exchange() are interchangeable on the wire, also after ready-view exchanges whose CRC is
 //    deferred: the deferred CRC is carried and checked by both calls, in both mixed orders (host/device, device/host),
-//    host/host, host/host/device/device and staged/host/staged/device; a corrupted deferred payload fails the next
+//    host/host, host/host/device/device and staged/host/staged/device, and after fused-staging views (start_staged,
+//    deferred like ready views); a corrupted deferred payload fails the next
 //    exchange_host() on the receiving rank (before: it was never checked by exchange_host()); the damage is injected
 //    above a transport that verifies delivery (a host-memory fault after delivery);
 //  - over a transport that does not verify delivery (raw stream) the CRC is never deferred: a damaged payload fails
@@ -89,13 +90,15 @@ class FakeDirect final : public DeviceExchange {
     std::shared_ptr<DeviceWire> wire_;
     unsigned rank_;
     bool one_way_form_;
+    std::size_t capacity_;
     ExchangeDirection next_ = ExchangeDirection::both, current_ = ExchangeDirection::both;
     std::size_t bytes_ = 0;
     DeviceExchangeStats stats_;
 public:
     std::atomic<unsigned> hints{0};
-    FakeDirect(std::shared_ptr<DeviceWire> wire, unsigned rank, bool one_way_form) : wire_(std::move(wire)), rank_(rank), one_way_form_(one_way_form) {}
-    std::size_t capacity() const noexcept override { return std::size_t{32} << 20U; }
+    FakeDirect(std::shared_ptr<DeviceWire> wire, unsigned rank, bool one_way_form, std::size_t capacity)
+        : wire_(std::move(wire)), rank_(rank), one_way_form_(one_way_form), capacity_(capacity) {}
+    std::size_t capacity() const noexcept override { return capacity_; }
     unsigned rings() const noexcept override { return 2U; }
     bool use_direction(ExchangeDirection d) override {
         if (!one_way_form_) return false;
@@ -104,6 +107,7 @@ public:
     }
     void expect_next(std::size_t bytes, unsigned) override { if (bytes) ++hints; }
     void start(hipStream_t, const void* local, std::size_t bytes, const ExchangeIdentity&) override {
+        if (!bytes || bytes > capacity_) throw std::invalid_argument("fake direct: invalid chunk size");
         current_ = next_;
         next_ = ExchangeDirection::both;
         bytes_ = bytes;
@@ -145,6 +149,7 @@ struct PairOptions {
     long corrupt_rank1_at = -1;
     bool raw_host = false;  // the host transport does not verify delivery (a raw USB4 stream)
     std::size_t max_bytes = std::size_t{1} << 20U;
+    std::size_t direct_capacity = std::size_t{32} << 20U;
 };
 std::array<Rank, 2> make_pair(const PairOptions& o) {
     auto p = memory_pair();
@@ -156,7 +161,7 @@ std::array<Rank, 2> make_pair(const PairOptions& o) {
         ranks[r].host = host.get();
         const Group group{r, 2U, 1U, 0x7465737400000001ULL};
         if (o.direct) {
-            auto direct = std::make_unique<FakeDirect>(wire, r, o.one_way_form);
+            auto direct = std::make_unique<FakeDirect>(wire, r, o.one_way_form, o.direct_capacity);
             ranks[r].direct = direct.get();
             ranks[r].comm = std::make_unique<Communicator>(group, std::move(host), std::move(direct), o.max_bytes);
         } else {
@@ -193,6 +198,18 @@ void staged(Communicator& c, unsigned rank, std::size_t n, unsigned salt, bool c
     __atomic_store_n(&consumer.flag->done, consumer.token, __ATOMIC_RELEASE);
     c.release_staged_ready(nullptr);
 }
+// One fused-staging view exchange of n bytes (send_staging / start_staged / finish_staged): the CRC is deferred
+// like a ready view's (over a transport that verifies delivery).
+void fused(Communicator& c, unsigned rank, std::size_t n, unsigned salt, bool compare = true) {
+    auto* data = static_cast<std::byte*>(c.send_staging(n));
+    if (!data) throw std::runtime_error("no fused staging for this size");
+    for (std::size_t i = 0; i < n; ++i) data[i] = pattern(rank, i, salt);
+    c.start_staged(nullptr, n, Tag{static_cast<std::uint32_t>(TagKind::half_sum), 0U, salt});
+    const auto* got = static_cast<const std::byte*>(c.finish_staged(nullptr));
+    for (std::size_t i = 0; compare && i < n; ++i)
+        if (got[i] != pattern(1U - rank, i, salt)) throw std::runtime_error("fused view payload differs");
+    c.release_staged(nullptr);
+}
 void host_control(Communicator& c, unsigned rank, unsigned salt) {
     std::array<std::byte, 512> out{}, in{};
     for (std::size_t i = 0; i < out.size(); ++i) out[i] = pattern(rank, i, salt);
@@ -223,6 +240,7 @@ bool one_way(Communicator& c, unsigned rank, unsigned from, std::size_t n, unsig
 void carry_interop() {
     using Step = std::function<void(Communicator&, unsigned)>;
     const Step staged_step = [](Communicator& c, unsigned r) { staged(c, r, 4096U, 1U); };
+    const Step fused_step = [](Communicator& c, unsigned r) { fused(c, r, 300000U, 3U); };
     const Step host = [](Communicator& c, unsigned r) { host_control(c, r, 2U); };
     const Step device = [](Communicator& c, unsigned r) { device_control(c, r, 2U); }; // the same collective as `host`
     struct Case { const char* name; std::vector<Step> rank0, rank1; };
@@ -233,6 +251,9 @@ void carry_interop() {
         {"hhdd", {staged_step, host, host, device, device}, {staged_step, host, host, device, device}},
         {"staged-host-staged-device", {staged_step, host, staged_step, device}, {staged_step, host, staged_step, device}},
         {"staged-host-staged-mixed", {staged_step, host, staged_step, device}, {staged_step, device, staged_step, host}},
+        {"fused-host", {fused_step, host}, {fused_step, host}},
+        {"fused-device-mixed", {fused_step, device}, {fused_step, host}},
+        {"fused-fused-staged-host", {fused_step, fused_step, staged_step, host}, {fused_step, fused_step, staged_step, host}},
     };
     for (const auto& k : cases) {
         std::fprintf(stderr, "[dist-contract] carry_interop case=%s\n", k.name);
@@ -274,16 +295,46 @@ void carry_interop() {
                "raw host stream: the damaged ready view fails its own exchange, got '" + errs[1] + "'");
         expect(!viewed, "raw host stream: rank 1 never gets past the damaged ready view");
     }
+    // Fused views defer like ready views: a damaged fused payload (verified transport) is delivered and fails the next
+    // exchange on rank 1 with the deferred CRC; over a raw host stream it fails its own exchange before the view.
+    for (const bool raw : {false, true}) {
+        std::fprintf(stderr, "[dist-contract] carry_interop corrupted fused raw=%d\n", raw ? 1 : 0);
+        auto fresh = make_pair({.corrupt_rank1_at = 0, .raw_host = raw});
+        bool viewed = false;
+        const auto errs = run(fresh, [&](unsigned r, Rank& rank) {
+            auto& c = *rank.comm;
+            fused(c, r, 300000U, 3U, false);
+            if (r == 1U) viewed = true;
+            host_control(c, r, 2U);
+        });
+        if (!raw) {
+            expect(errs[1].find("payload CRC mismatch (deferred, exchange 0") != std::string::npos,
+                   "corrupted fused view: rank 1 must fail on the deferred CRC at the next exchange, got '" + errs[1] + "'");
+            expect(viewed, "corrupted fused view: the view is handed over before its deferred CRC is known");
+            expect(errs[0].empty(), "corrupted fused view: rank 0 (sound data) passes, got '" + errs[0] + "'");
+        } else {
+            expect(errs[1].find("payload CRC mismatch [exchange 0") != std::string::npos && errs[1].find("(deferred") == std::string::npos,
+                   "raw host stream: the damaged fused view fails its own exchange, got '" + errs[1] + "'");
+            expect(!viewed, "raw host stream: rank 1 never gets past the damaged fused view");
+        }
+    }
 }
 
 void one_way_routes() {
     const std::size_t sizes[] = {std::size_t{64} << 10U, std::size_t{1} << 20U, (std::size_t{1} << 20U) + 64U,
                                  std::size_t{16} << 20U, (std::size_t{5} << 20U) + 192U};
+    // The default table (above 1 MB the host path up to the host capacity) and an explicit mixed tail.
+    const std::string mixed_table = "65536:host,1048576:gpu:2,inf:mix:2:35";
+    for (const bool mixed : {false, true})
     for (const std::size_t n : sizes) {
         for (const unsigned from : {0U, 1U}) {
-            std::fprintf(stderr, "[dist-contract] one_way_routes bytes=%zu from=%u\n", n, from);
-            auto ranks = make_pair({.direct = true, .max_bytes = std::size_t{16} << 20U});
+            std::fprintf(stderr, "[dist-contract] one_way_routes bytes=%zu from=%u mixed=%d\n", n, from, mixed ? 1 : 0);
+            auto ranks = make_pair({.direct = true, .max_bytes = std::size_t{16} << 20U,
+                                    .direct_capacity = std::size_t{512} << 10U});
+            if (mixed)
+                for (auto& rank : ranks) rank.comm->set_routes(mixed_table);
             const std::string route = ranks[0].comm->route_text();
+            if (!mixed) expect(route == "65536:host,1048576:gpu:2,16777216:host,inf:mix:2:35", "default table with host streams: " + route);
             std::array<bool, 2> moved{};
             std::array<unsigned, 2> records{};
             const auto errors = run(ranks, [&](unsigned r, Rank& rank) {
@@ -303,23 +354,66 @@ void one_way_routes() {
             expect(ranks[0].direct->hints.load() == 0U && ranks[1].direct->hints.load() == 0U, label + ": an early receive was posted");
             const std::uint64_t host = ranks[from].host->sent.load();
             const bool device_only = n > (std::size_t{64} << 10U) && n <= (std::size_t{1} << 20U);
-            const bool host_only = n <= (std::size_t{64} << 10U);
+            const bool host_only = n <= (std::size_t{64} << 10U) || (!mixed && n > (std::size_t{1} << 20U));
             if (host_only) expect(host == n + sizeof(Trailer) && tx.bytes_tx == 0U, label + ": host route");
             else if (device_only) expect(host == 0U && tx.bytes_tx == n, label + ": device route");
             else expect(host > sizeof(Trailer) && tx.bytes_tx > 0U && host - sizeof(Trailer) + tx.bytes_tx == n, label + ": mixed route split");
         }
     }
     // An engine without a one-way form: device and mixed routes refuse (nothing sent), the host route still goes one way.
+    for (const bool mixed : {false, true})
     for (const std::size_t n : {std::size_t{1} << 20U, std::size_t{16} << 20U, std::size_t{64} << 10U}) {
-        std::fprintf(stderr, "[dist-contract] one_way_routes unsupported bytes=%zu\n", n);
+        std::fprintf(stderr, "[dist-contract] one_way_routes unsupported bytes=%zu mixed=%d\n", n, mixed ? 1 : 0);
         auto ranks = make_pair({.direct = true, .one_way_form = false, .max_bytes = std::size_t{16} << 20U});
+        if (mixed)
+            for (auto& rank : ranks) rank.comm->set_routes(mixed_table);
         std::array<bool, 2> moved{};
         const auto errors = run(ranks, [&](unsigned r, Rank& rank) { moved[r] = one_way(*rank.comm, r, 0U, n, 6U); });
-        const bool host_route = n <= (std::size_t{64} << 10U);
+        const bool host_route = n <= (std::size_t{64} << 10U) || (!mixed && n > (std::size_t{1} << 20U));
         expect(errors[0].empty() && errors[1].empty(), "no one-way form " + std::to_string(n) + ": " + errors[0] + " | " + errors[1]);
         expect(moved[0] == host_route && moved[1] == host_route, "no one-way form " + std::to_string(n) + ": transfer() answer");
         if (!host_route) expect(ranks[0].host->sent.load() == 0U && ranks[1].host->sent.load() == 0U, "no one-way form: nothing sent");
     }
+}
+
+void direct_chunk_overlap() {
+    constexpr std::size_t capacity = std::size_t{256} << 10U;
+    constexpr std::size_t bytes = 3U * capacity + 65U;
+    for (const bool overlap : {true, false}) {
+        if (overlap) unsetenv("STRIX_DIST_GPU_CHUNK_OVERLAP");
+        else setenv("STRIX_DIST_GPU_CHUNK_OVERLAP", "0", 1);
+        for (const bool mixed : {false, true}) {
+            auto ranks = make_pair({.direct = true, .direct_capacity = capacity});
+            for (auto& rank : ranks) rank.comm->set_routes(mixed ? "inf:mix:2:35" : "inf:gpu:2");
+            const auto host_bytes = mixed ? (bytes * 35U / 100U) & ~std::size_t{63} : 0U;
+            const auto device_bytes = bytes - host_bytes;
+            const std::size_t chunks = 1U + (device_bytes - 1U) / capacity;
+            const auto errors = run(ranks, [&](unsigned r, Rank& rank) {
+                auto& c = *rank.comm;
+                std::vector<std::byte> out(bytes), in(bytes + 1U, std::byte{0x5a});
+                for (std::size_t i = 0; i < bytes; ++i) out[i] = pattern(r, i, 14U);
+
+                c.start(nullptr, out.data(), bytes, Tag{static_cast<std::uint32_t>(TagKind::raw_slots), 0U, 14U});
+                const auto early = rank.direct->stats();
+                c.finish(nullptr, in.data());
+
+                if (early.exchanges != (overlap ? 1U : 0U) || early.bytes_tx != (overlap ? capacity : 0U))
+                    throw std::runtime_error("first chunk start differs");
+                const auto final = rank.direct->stats();
+                if (final.exchanges != chunks || final.bytes_tx != device_bytes || final.bytes_rx != device_bytes)
+                    throw std::runtime_error("device chunk count or size differs");
+                if (rank.host->sent != (mixed ? host_bytes + sizeof(Trailer) : 0U))
+                    throw std::runtime_error("host head size differs");
+                for (std::size_t i = 0; i < bytes; ++i)
+                    if (in[i] != pattern(1U - r, i, 14U)) throw std::runtime_error("chunked payload differs");
+                if (in.back() != std::byte{0x5a}) throw std::runtime_error("final chunk overwrote its tail");
+            });
+            const std::string label = std::string(mixed ? "mixed" : "device-only") +
+                (overlap ? " default overlap" : " late start override");
+            expect(errors[0].empty() && errors[1].empty(), label + ": " + errors[0] + " | " + errors[1]);
+        }
+    }
+    unsetenv("STRIX_DIST_GPU_CHUNK_OVERLAP");
 }
 
 void one_way_carry() {
@@ -406,6 +500,7 @@ int main() {
     std::fputs("[dist-contract] starting one_way_carry\n", stderr);
     one_way_carry();
     host_control_routing();
+    direct_chunk_overlap();
     if (failures) {
         std::fprintf(stderr, "dist exchange contract: %d failure(s)\n", failures);
         return 1;

@@ -11,6 +11,7 @@ name = "ernie-5.5-flash-preview"
 description = "models/ernie-5.5-flash-preview.toml"
 family = "ernie"
 profile_tag = "ernie"
+allow_pending_env = "STRIX_ERNIE_PROFILE_ALLOW_PENDING"
 defaults = ["include/strix/profiles/ernie.hpp"]
 apps = ["apps/ernie_inventory_main.cpp", "apps/strix_serve_main.cpp", "apps/ernie_rank_main.hip"]
 adapter = ["include/strix/ernie/inventory.hpp", "src/ernie/inventory.cpp", "include/strix/ernie/pair_session.hpp",

@@ -1,9 +1,11 @@
 #pragma once
 
 #include "strix/serve/cohort_decode.hpp"
+#include "strix/session/kv.hpp"
 #include "strix/session/slot_rows.hpp"
 
 #include <algorithm>
+#include <concepts>
 #include <cstddef>
 #include <limits>
 #include <stdexcept>
@@ -25,6 +27,7 @@ struct PackedPromptPasses {
     // Zero uses rows for both lone and grouped calls.
     std::uint32_t group_rows = 0;
     PromptPieceRule pieces{};  // optional bit-safe cuts of a lone prompt chunk
+    bool emits_first = true;   // false holds back the prompt's last token for decode
 };
 
 // No device drafter (the default Drafts of PackedSlotCohort).
@@ -45,6 +48,12 @@ struct NoSlotDrafts {
 template <class Engine, class Drafts = NoSlotDrafts>
 class PackedSlotCohort final : public CohortBackend {
     static constexpr bool kDrafts = !std::is_same_v<Drafts, NoSlotDrafts>;
+    // The state hook is for a target-only engine. Device drafts need their
+    // own captured state and cannot use a target-only snapshot.
+    static constexpr bool kLaneState = !kDrafts && requires(Engine& engine, const session::RankState& state) {
+        { engine.capture_slot(std::uint32_t{}, std::uint32_t{}) } -> std::same_as<session::RankState>;
+        { engine.restore_slot(std::uint32_t{}, state, std::uint32_t{}) } -> std::same_as<bool>;
+    };
 
 public:
     template <class... DraftArgs>
@@ -58,6 +67,7 @@ public:
         groups_.reserve(slots);
         ids_.reserve(row_limit);
         staged_.reserve(slots);
+        discard_counts_.reserve(slots);
         engine_.configure_slots(slots);
     }
 
@@ -74,6 +84,7 @@ public:
         group_rows_ = passes.group_rows;
         ride_ = passes.ride;
         pieces_ = passes.pieces;
+        emits_first_ = passes.emits_first;
         const auto rows = std::max(prompt_rows_, group_rows_);
         if (picks_.size() < rows) picks_.resize(rows);
     }
@@ -82,7 +93,7 @@ public:
     [[nodiscard]] std::uint32_t rows_per_forward() const override { return row_limit_; }
     [[nodiscard]] std::uint32_t max_batch_verify_rows() const override { return row_limit_; }
     [[nodiscard]] std::uint32_t max_positions() const override { return context_; }
-    [[nodiscard]] bool prefill_emits_first() const override { return true; }
+    [[nodiscard]] bool prefill_emits_first() const override { return emits_first_; }
     [[nodiscard]] bool supports_final_logits() const override { return true; }
     [[nodiscard]] bool reads_window_rows() const override { return true; }
     [[nodiscard]] ForwardPromptRows forward_prompt_rows() const override {
@@ -113,6 +124,7 @@ public:
 
     void verify_with_prompts(std::span<const CohortPrompt> prompts, std::span<const CohortGroup> groups,
                              std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top) override {
+        if (pending_groups_ != 0U) throw std::logic_error("packed cohort: unresolved verify window");
         groups_.clear();
         ids_.clear();
         packed_rows_ = 0;
@@ -139,8 +151,13 @@ public:
         ids_.insert(ids_.end(), tokens.begin(), tokens.end());
         for (const auto& prompt : prompts)
             if (prompt.first) engine_.reset_slot(prompt.lane);
-        engine_.forward_slots(groups_, ids_, static_cast<std::uint32_t>(prompts.size()),
-                              std::span(picks_).first(ids_.size()));
+        const auto eager = static_cast<std::uint32_t>(prompts.size());
+        const auto picks = std::span(picks_).first(ids_.size());
+        if constexpr (requires { engine_.forward_slots(groups_, ids_, eager, picks, true); })
+            engine_.forward_slots(groups_, ids_, eager, picks, emits_first_ || !groups.empty());
+        else
+            engine_.forward_slots(groups_, ids_, eager, picks);
+        pending_groups_ = groups.size();
         std::ranges::copy(std::span(picks_).subspan(prompt_rows, decode_rows), top.begin());
         if constexpr (kDrafts) {
             if (drafts_.on()) {
@@ -167,7 +184,17 @@ public:
 
     void commit(std::span<const std::uint32_t> keep) override {
         engine_.commit_slots(keep);
+        pending_groups_ = 0U;
         if constexpr (kDrafts) drafts_.commit(keep);
+    }
+    [[nodiscard]] bool aborts_verify_lanes() const override {
+        if constexpr (requires { engine_.aborts_slot_windows(); }) return engine_.aborts_slot_windows();
+        return false;
+    }
+    void discard_verify() override {
+        if (pending_groups_ == 0U) return;
+        discard_counts_.assign(pending_groups_, 0U);
+        commit(discard_counts_);
     }
 
     [[nodiscard]] bool device_drafts() const override {
@@ -179,6 +206,7 @@ public:
         if constexpr (kDrafts) drafts_.propose(lane, room, tokens, probability);
         else CohortBackend::propose(lane, room, tokens, probability);
     }
+    [[nodiscard]] bool proposes_in_round() const override { return kDrafts; }
     void propose_round(std::span<const CohortProposal> lanes) override {
         if constexpr (kDrafts) drafts_.propose_round(lanes);
     }
@@ -192,6 +220,24 @@ public:
         if constexpr (kDrafts) return drafts_.lane_chain_arms(lane, anchor);
         else return CohortBackend::lane_chain_arms(lane, anchor, position);
     }
+    [[nodiscard]] bool lane_state_supported() const override { return kLaneState; }
+    [[nodiscard]] bool decode_rows_reusable() const override { return kLaneState; }
+    session::RankState capture_lane(std::uint32_t lane, std::uint64_t rows, LaneStatePurpose purpose) override {
+        if constexpr (kLaneState) {
+            if (rows == 0U || rows > context_) throw std::invalid_argument("invalid packed cohort capture frontier");
+            return engine_.capture_slot(lane, static_cast<std::uint32_t>(rows));
+        } else {
+            return CohortBackend::capture_lane(lane, rows, purpose);
+        }
+    }
+    bool restore_lane(std::uint32_t lane, const session::RankState& state, std::uint64_t rows) override {
+        if constexpr (kLaneState) {
+            return rows != 0U && rows <= context_ && engine_.restore_slot(lane, state, static_cast<std::uint32_t>(rows));
+        } else {
+            return CohortBackend::restore_lane(lane, state, rows);
+        }
+    }
+
     void release(std::uint32_t lane) override {
         starts_.at(lane) = kAbsent;
         engine_.release_slot(lane);
@@ -202,12 +248,14 @@ private:
     Engine& engine_;
     std::uint32_t slots_, row_limit_, context_;
     std::uint32_t prompt_rows_ = row_limit_, prompt_members_ = slots_, group_rows_ = 0;
-    bool ride_ = true;
+    bool ride_ = true, emits_first_ = true;
     PromptPieceRule pieces_{};
     std::vector<std::uint32_t> starts_, widths_, picks_, ids_;
     std::vector<float> logits_;
     std::vector<session::SlotRows> groups_;
     std::uint32_t packed_rows_ = 0;
+    std::size_t pending_groups_ = 0;
+    std::vector<std::uint32_t> discard_counts_;
     Drafts drafts_;
     std::vector<typename Drafts::Staged> staged_;
 

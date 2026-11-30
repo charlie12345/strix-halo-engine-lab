@@ -536,7 +536,7 @@ typename Backend::Status enqueue_prepared_gqa(
 
     // One decode row of one request on a folding backend that groups the glue: the stages below become one launch.
     if constexpr (detail::PreparedGqaGroupedGlue<Backend>) {
-        if (rows == 1U && groups.size() == 1U && !step_lanes && !device_position && !groups[0].key_tape &&
+        if (rows == 1U && groups.size() == 1U && !step_lanes && !groups[0].key_tape &&
             !groups[0].value_tape && detail::folds_rounds(backend) && backend.decode_glue_admitted()) {
             bool image = true;
             if constexpr (requires { { backend.relative_bias_in_attention(rows) } -> std::convertible_to<bool>; })
@@ -545,6 +545,7 @@ typename Backend::Status enqueue_prepared_gqa(
             glue.full = full;
             glue.relative_image = image;
             glue.position = groups[0].first_position;
+            glue.device_position = device_position;
             glue.query = output.query;
             glue.query_gain = weights.query_gain;
             glue.raw_keys = work.raw_keys;
@@ -703,6 +704,44 @@ typename Backend::Status enqueue_prepared_gqa_output(
     if (auto status = backend.linear(gated, Shape::kQueryWidth, rows, projection); status != Backend::success) return status;
     if (rounded) return Backend::success;
     return backend.round(output, std::size_t{rows} * Shape::kHiddenWidth);
+}
+
+// The same output stage for one decode row with a per-channel consumer of the rounded output (Tail: the
+// moe_core::r1_tail stage / finish contract, e.g. the post convolution and the residual add): where the stage above
+// would run gate + linear + round (no gated linear, no gate image, no folded store round) and the backend has a
+// linear_tail for this projection, it runs gate + linear_tail: the projection, the separate round's store and the
+// tail in one launch (same output bits). nullopt: not admitted, nothing enqueued (the caller runs the stage above and
+// its own consumers).
+template <class Shape, class Backend, class Matrix, class Tail>
+std::optional<typename Backend::Status> enqueue_prepared_gqa_output_tail(
+    const Backend& backend, unsigned rows, const Matrix& output_weight, const float* attended,
+    const float* gate_logits, float* gated, float* output, std::size_t output_row_bytes, const Tail& tail) {
+    if (rows != 1U || !attended || !gate_logits || !prepared_gqa_aligned(gated) ||
+        !detail::projection_aligned(output_weight) || !prepared_gqa_aligned(output) || gated == output)
+        return std::nullopt;
+    auto linear = detail::bind_projection(output_weight, Shape::kHiddenWidth, output);
+    if constexpr (requires { linear.row_bytes; }) linear.row_bytes = output_row_bytes;
+    else if (output_row_bytes != 0U) return std::nullopt;
+    if constexpr (detail::PreparedGqaFoldsRounds<Backend> && requires { linear.round_bf16; }) {
+        if (detail::folds_rounds(backend) && backend.store_round(rows)) return std::nullopt;
+    }
+    const std::array projection{linear};
+    const std::span<const decltype(linear)> call(projection);
+    if constexpr (!requires { backend.linear_tail(gated, Shape::kQueryWidth, rows, call, tail); }) {
+        return std::nullopt;
+    } else {
+        if constexpr (detail::PreparedGqaGatedLinear<Backend, decltype(linear)>) {
+            if (backend.gated_linear_admits(Shape::kQueryWidth, rows, call)) return std::nullopt;
+        }
+        if constexpr (detail::PreparedGqaGateImage<Backend, decltype(linear)>) {
+            if (backend.output_image_plan(Shape::kQueryWidth, rows, call, attended, gate_logits).admitted())
+                return std::nullopt;
+        }
+        if (!backend.linear_tail_admits(gated, Shape::kQueryWidth, rows, call)) return std::nullopt;
+        if (auto status = backend.gate(attended, gate_logits, gated, std::size_t{rows} * Shape::kQueryWidth);
+            status != Backend::success) return status;
+        return backend.linear_tail(gated, Shape::kQueryWidth, rows, call, tail);
+    }
 }
 
 // The post-convolution plan and its BF16 output rounding, shared with fused consumers that fold it into a producer.

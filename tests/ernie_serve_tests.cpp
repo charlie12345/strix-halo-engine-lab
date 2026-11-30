@@ -92,19 +92,31 @@ void shell_tests(const std::filesystem::path& root) {
     const auto nodevice = invoke({"serve", "--registry-root", r, "--model", model, "--", "--rank", "0", "--model", "/rank0"}, host);
     check(nodevice.code == 2 && contains(nodevice.error, "device binding"), "serve without device binding: " + nodevice.error);
 
+    const auto local = invoke({"serve", "--registry-root", r, "--model", model, "--",
+                               "--world", "1", "--slots", "8", "--prefix-cache", "off", "--print-effective-config"}, host);
+    check(local.code == 0 && contains(local.out, "\"world\":1") && contains(local.out, "\"http_slots\":{\"value\":8") &&
+          contains(local.out, "\"prefix_cache\":false") && contains(local.out, "\"rank\":{\"value\":0"),
+          "local HTTP route resolves rank and slots: " + local.out + local.error);
+    const auto badlocal = invoke({"serve", "--registry-root", r, "--model", model, "--", "--world", "1", "--rank", "1"}, host);
+    check(badlocal.code == 2 && contains(badlocal.error, "--world 1 needs rank 0"), "one node refuses a follower rank");
+
     // ONE RESOLVER: the native rank's parse and the service's family arguments end with the same Settings and bytes.
     for (const auto& args : std::vector<std::vector<std::string>>{
              {}, {"--rank", "1", "--model", "/m", "--port", "5000", "--ctx", "100", "--max-tokens", "8"},
              {"--max-tokens", "8", "--ctx", "100", "--port", "5000", "--model", "/m", "--rank", "1", "--draft", "off"},
-             {"--draft", "auto"}}) {
+             {"--draft", "auto"}, {"--profile=fast", "--prefill-window", "1024", "--draft-depth", "2",
+                                  "--greedy-id-only", "1"}, {"--profile", "turbo", "--expert-pack", "x.pack"}}) {
         const auto o = e::parse_options(args);
         pr::Settings native;
+        auto native_args = args;
+        pr::resolve_profile(native_args, native);
         std::vector<std::string> rest;
-        for (std::size_t i = 0; i < args.size(); ++i)
-            if (!pr::take_pair_option(args, i, native)) { rest.push_back(args[i]); ++i; }  // --max-tokens N: serve-only
+        for (std::size_t i = 0; i < native_args.size(); ++i)
+            if (!pr::take_pair_option(native_args, i, native)) { rest.push_back(native_args[i]); ++i; }  // --max-tokens N: serve-only
         check(native.rank == o.pair.rank && native.model == o.pair.model && native.port == o.pair.port &&
                   native.context == o.pair.context && native.draft == o.pair.draft &&
-                  native.draft_given == o.pair.draft_given, "native rank parser = service parser (Settings)");
+                  native.draft_given == o.pair.draft_given && native.expert_pack == o.pair.expert_pack &&
+                  native.product.json() == o.pair.product.json(), "native rank parser = service parser (Settings)");
         const auto cli = e::effective_config(o).dump() + "\n";
         std::vector<std::string> argv{"serve", "--registry-root", r, "--model", model, "--"};
         argv.insert(argv.end(), args.begin(), args.end());
@@ -146,11 +158,24 @@ public:
     [[nodiscard]] std::uint32_t max_slot_window() const { return pr::kVerifyRows; }
     [[nodiscard]] std::uint32_t max_slot_window(std::uint32_t) const { return pr::kVerifyRows; }
     [[nodiscard]] bool model_ready() const { return false; }
+    [[nodiscard]] bool final_logits_supported() const { return true; }
+    [[nodiscard]] std::uint32_t logit_width() const { return 11U; }
+    void read_slot_logits(std::uint32_t, std::span<float> out) const {
+        if (!scores) throw std::logic_error("read without scores");
+        std::ranges::fill(out, -1.0F);
+        out[score_id] = 100.0F;
+    }
+    void bind_slot(std::uint32_t, std::uint64_t, std::span<const std::uint32_t> traits) {
+        check(traits.size() == 1U, "resident request score trait");
+        scores = traits.front() != 0U;
+        score_bindings.push_back(scores);
+    }
     std::uint32_t prefill_slot_first(std::uint32_t, std::span<const std::uint32_t> prompt, bool first) {
         if (!first) throw std::logic_error("prompt in one call");
         context.assign(prompt.begin(), prompt.end());
         ++prefills;
-        return next(context);
+        score_id = next(context);
+        return score_id;
     }
     void stage_slot_window(std::uint32_t, std::span<const std::uint32_t> ids, std::span<std::uint32_t> top) {
         auto c = context;
@@ -158,6 +183,7 @@ public:
             c.push_back(ids[r]);
             top[r] = next(c);
         }
+        score_id = top.back();
         if (ids.size() > 1U) ++windows;
     }
     void commit_slot_window(std::uint32_t, std::span<const std::uint32_t> ids, std::uint32_t keep) {
@@ -170,6 +196,9 @@ public:
     void release_slot(std::uint32_t) { context.clear(); }
     void propose(std::uint32_t, std::uint32_t, std::vector<std::uint32_t>& out) { out.clear(); }
     std::vector<std::uint32_t> context;
+    std::vector<bool> score_bindings;
+    bool scores = false;
+    std::uint32_t score_id = 0;
     unsigned prefills = 0, windows = 0;
 };
 
@@ -200,17 +229,20 @@ std::vector<std::uint32_t> cli_ids(const std::vector<std::uint32_t>& prompt, std
 }
 
 std::vector<std::uint32_t> served_ids(const std::vector<std::uint32_t>& prompt, std::uint32_t max_tokens, const std::string& mode,
-                                      std::uint32_t context, unsigned& windows) {
+                                      std::uint32_t context, unsigned& windows, std::uint32_t depth) {
     FakeSlot* slot = nullptr;
     e::LeaderAssets assets;
     assets.backend = fake_backend(slot, mode, context);
-    assets.config = pr::cohort_config(context, mode);
+    assets.config = pr::cohort_config(context, mode, depth);
+    assets.greedy_id_only = true;
     e::CohortOwner owner(assets);
     std::vector<std::vector<std::uint32_t>> all;
-    for (int request = 0; request < 2; ++request) {  // two requests on the resident lane: the second equals the first
+    // The same resident lane must select scores for a sampled request and return to ID-only for the next greedy one.
+    for (int request = 0; request < 3; ++request) {
         sv::GenerationJob job;
         job.prompt = prompt;
         job.max_tokens = max_tokens;
+        if (request == 1) job.sampling.temperature = 1.0;
         auto ticket = owner.queue().submit(job);
         check(bool(ticket), "queue admits the request");
         if (!ticket) return {};
@@ -224,7 +256,8 @@ std::vector<std::uint32_t> served_ids(const std::vector<std::uint32_t>& prompt, 
         check(done && ticket->error().empty(), "served request finished: " + ticket->error());
         all.push_back(std::move(ids));
     }
-    check(all.size() == 2U && all[0] == all[1], "resident lane: a second request repeats the first");
+    check(all.size() == 3U && all[0] == all[1] && all[0] == all[2], "resident lane preserves all ids across score policies");
+    check(slot->score_bindings == std::vector<bool>{false, true, false}, "greedy, sampled, greedy score requests");
     windows = slot->windows;
     return all.empty() ? std::vector<std::uint32_t>{} : all[0];
 }
@@ -234,9 +267,11 @@ void parity_tests() {
     for (const std::string mode : {"off", "lookup", "auto"}) {
         unsigned windows = 0;
         const auto cli = cli_ids(prompt, 48U, mode, 4096U);
-        const auto served = served_ids(prompt, 48U, mode, 4096U, windows);
-        check(cli.size() == 48U && served == cli, "served ids equal the command line ids, draft " + mode);
-        if (mode == "off") check(windows == 0U, "draft off: no verify windows");
+        for (const auto depth : {0U, 1U, pr::kVerifyRows - 1U}) {
+            const auto served = served_ids(prompt, 48U, mode, 4096U, windows, depth);
+            check(cli.size() == 48U && served == cli, "served ids equal the command line ids, draft " + mode);
+            if (mode == "off" || depth == 0U) check(windows == 0U, "draft off: no verify windows");
+        }
     }
 }
 }  // namespace

@@ -26,6 +26,7 @@
 #include <memory>
 #include <string_view>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -76,6 +77,7 @@ struct Config {
     strix::residency::Options residency;
     // false: run() keeps the state on the device only (no D2H staging, no pieces): a decode session that never hands off.
     bool export_state = true;
+    bool qsa_kv_fp16 = false;  // resident target K/V; raw index rows and draft K/V retain their encoding
     // prefill_chunk (decode sessions): the MTP predictor rows of the block that completes the prompt are not computed
     // before the chunk returns but later, as the identical single call on the engine stream (see mtp_deferred()), so
     // the first verify window does not wait for draft-only work. Same bits in every row; off = computed in the chunk.
@@ -182,6 +184,16 @@ struct StepResult {
     std::string error;
     std::uint32_t moe_status = 0;       // MoE row status bits of this entry's rows (diagnostics)
 };
+using SessionId = std::uint32_t;
+
+struct PrefillMember {
+    SessionId session;
+    std::span<const std::uint32_t> tokens;
+    std::uint64_t end;  // exclusive prompt boundary (decode holds back the next token)
+    std::uint64_t from;
+    std::uint32_t rows;
+};
+
 struct PrefillChunk {
     std::uint64_t length = 0;           // the session length after the chunk
     double gpu_ms = 0;                  // the chunk's time on its stream (events)
@@ -223,7 +235,6 @@ struct MoeRowsPolicy {
 // double buffer and conv histories, PLE conv + n-gram word, the MTP predictor cache and held row, the length and the
 // window bookkeeping. Weights and the activation scratch are shared. Session 0 is the implicit session of the
 // single-session API (run/step/verify/commit/draft without an id), created with the engine.
-using SessionId = std::uint32_t;
 struct RowSegment {
     std::uint64_t first = 0, count = 0;
     const void* data = nullptr;
@@ -315,7 +326,8 @@ public:
     void export_segments(SessionId session, const std::vector<RowSegment>& segments, void* fixed_dst);
     // Segments must cover [0,length) in order. Resume prefill with at least one row;
     // the caller must ensure the MTP boundary pair belongs to the resumed prompt.
-    void import_state(SessionId session, std::uint64_t length, const std::vector<RowSegment>& segments, const void* fixed);
+    void import_state(SessionId session, std::uint64_t length, const std::vector<RowSegment>& segments, const void* fixed,
+                      std::uint64_t source_target = 0);
     // run() into a session (the same computation; the implicit-session run() is run(0, ...)).
     Timing run(SessionId session, const std::vector<std::uint32_t>& tokens, std::uint64_t position, const Sink& sink,
                const RunOptions& options = {});
@@ -326,6 +338,9 @@ public:
     // Returns the new length.
     std::uint64_t prefill_chunk(SessionId session, const std::vector<std::uint32_t>& tokens, std::uint64_t position,
                                 std::uint64_t from, std::uint32_t max_rows);
+    // Independent prompt chunks using the same prefill kernel form as their solo calls.
+    [[nodiscard]] std::uint32_t prefill_group_rows(std::uint32_t member_rows = 1U) const noexcept;
+    void prefill_group(std::span<const PrefillMember> members);
     // Prefill overlap (decode-first serving): a second set of block buffers and its own stream, so a prefill chunk of a
     // session that is in no window computes concurrently with the decode windows of the others (nothing is shared:
     // exactness holds). max_rows: the largest overlapped chunk. prefill_chunk_async enqueues one chunk (as

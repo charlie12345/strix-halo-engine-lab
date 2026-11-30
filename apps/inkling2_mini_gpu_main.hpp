@@ -3,6 +3,7 @@
 #include "inkling2_mini_cli.hpp"
 #if defined(STRIX_INKLING2_MEDIA)
 #include "inkling2_mini_media.hpp"
+#include "strix/session/kv_form_matrix.hpp"
 #endif
 
 #include "inkling2/inkling2_mini_prefill_rows.hpp"
@@ -316,7 +317,7 @@ inline void run_gate(const char* checkpoint, const Options& options, std::span<c
     auto resident = load_mini_weights(checkpoint, weights, options.tier.profile, options.weights, scope, extent, "cli",
                                      [&](MiniLowBitRows lowbit) {
         auto decoder = std::make_unique<MiniResidentDecoder>(checkpoint, positions, max_rows, options.generation.packed_decode,
-            options.step_graphs.value_or(MiniResidentBackend::default_step_graphs), weights.roles(),
+            options.step_graphs.value_or(MiniResidentBackend::resolve_step_graphs()), weights.roles(),
             0U, false, 1U, 0U, mini_experts_nvfp4(options.tier),
             mini_controller_one_plane(options.tier), false, lowbit);
         levers = configure_mini_decoder(*decoder, options.tier);
@@ -506,6 +507,12 @@ int main(int argc, char** argv) {
         return 2;
     }
     try {
+        // --kv through the shared KV form registry (bf16 native; other forms refused with their table state).
+#if defined(__HIPCC__)
+        (void)strix::session::kv_forms::bind_main(argc, argv, strix::session::kv_forms::Engine::inkling, strix::session::kv_forms::Backend::hip);
+#else
+        (void)strix::session::kv_forms::bind_main(argc, argv, strix::session::kv_forms::Engine::inkling, strix::session::kv_forms::Backend::cuda);
+#endif
         serve::SerialGenerationFamily family{
             executable, "Inkling 2 Mini", "MODEL.safetensors",
             kVocabulary, kOutputVocabulary, kMaxContext, kMiniEosToken,
@@ -551,6 +558,7 @@ int main(int argc, char** argv) {
         // The implicit chunk's pressure fallback of this backend and profile (shared load; never an explicit chunk).
         family.prefill_chunk_fallback = mini_cli_prefill_fallback_rows(
             cli::kMiniHipSchedule ? MiniPrefillBackend::hip : MiniPrefillBackend::cuda, options.tier.profile);
+        family.prefill_chunk_intermediate = mini_prefill_chunk_intermediate(cli::kMiniHipSchedule, options.tier.profile);
         // The serial CLI resolves its one lane at load using prompt + generated positions. A gate knows its
         // resident context from the manifest. CUDA step routing precedes serial loading and has no banded CUDA row.
         struct ResolvedWeights {
@@ -587,7 +595,7 @@ int main(int argc, char** argv) {
         auto early = resolve_weights(options.gate_manifest ? gate_extent : strix::weight::WeightLoadExtent{});
         std::optional<ResolvedWeights> loaded;
         auto& weights = early.plan;
-        const auto step_graphs = options.step_graphs.value_or(MiniResidentBackend::default_step_graphs);
+        const auto step_graphs = options.step_graphs.value_or(MiniResidentBackend::resolve_step_graphs());
         bool plain_program = false;  // the verifying route's one-row steps on the CUDA step program
 #if defined(STRIX_INKLING2_STEP_PROGRAM)
         const char* grouped_prepare = strix::envcfg::text("STRIX_INKLING_K1BIND");
@@ -672,10 +680,10 @@ int main(int argc, char** argv) {
             const char* dflash = block_drafter.enabled() && load.speculation == serve::CliSpeculation::automatic
                                      ? block_drafter.path.c_str() : nullptr;
             const strix::weight::WeightLoadExtent extent{load.positions, 1U};
-            // The SP4 attention + head column in this run's decode regime (the server's rule with its own extent).
+            // The SP4 attention + head column in this request's decode regime (same scope as serving).
             weight_options = parsed_weights;
-            const auto lowbit_head = mini_decode_lowbit_head(weight_options, device, extent,
-                mini_request_prompt_execution({product, 0U, load.prefill_chunk}, load.prompt_tokens, load.positions),
+            const auto lowbit_head = mini_request_lowbit_head(weight_options, device, {product, 0U, load.prefill_chunk},
+                load.prompt_tokens, load.positions,
                 kMiniWeightBackend == strix::weight::Backend::hip);
             if (!lowbit_head.ladder.empty()) std::cerr << lowbit_head.ladder << '\n';
             // The promotion key of the CUDA rows (the decode split, the prefill W4A4 class): as the program route.
@@ -695,13 +703,17 @@ int main(int argc, char** argv) {
                                                      {loaded->scope.cost_device, 0U, load.prefill_chunk,
                                                       kMiniBuildBackend, &promotion},
                                                      load.prompt_tokens, load.positions));
-            mini_record_decode_entry(options.tier, lowbit_head);
-            return load_mini_weights(load.checkpoint, loaded->plan, options.tier.profile, weight_options, loaded->scope.view(),
-                                     extent, "cli", [&](MiniLowBitRows lowbit) {
+            auto decoder = load_mini_weights(load.checkpoint, loaded->plan, options.tier.profile, weight_options,
+                                              loaded->scope.view(), extent, "cli", [&](MiniLowBitRows lowbit) {
                 return std::make_unique<cli::DeviceCliDecoder>(load, step_graphs, loaded->plan.roles(), dspark,
                     moe_w4a4, combine_image, round_fold, narrow, controller_one_plane, projected_bias, screened_head,
                     verify_rows, std::move(lowbit), plain_program, dflash, block_arm.wins_ties, decode_split);
             });
+            const bool pack_declined = weight_options.governed_sp4 &&
+                                       loaded->plan.head_storage != strix::weight::kSP4TWeightStorage;
+            mini_record_decode_entry(options.tier, lowbit_head,
+                                     pack_declined ? std::string_view(loaded->plan.reason) : std::string_view{});
+            return decoder;
         };
         // The rows the decoder was loaded with once the shared load fell back (strix-prefill-chunk line): a second load
         // happens only then, and the prefill route receipt names the chunk that ran.

@@ -7,6 +7,7 @@
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "strix/qwen35/hip_engine.hpp"
+#include "strix/pair/handshake_hip.hpp"
 
 #include <hip/hip_runtime.h>
 
@@ -56,6 +57,7 @@
 #include "../../core/f16_dense_q8a8.hpp"
 #include "../../core/embedding_rows_hip.hpp"
 #include "../../core/head_argmax_mapped_hip.hpp"
+#include "../../core/decode_readback_hip.hpp"
 #include "../../core/pointwise.hpp"
 #include "../../core/row_copy_device.hpp"
 #include "../../core/loop_adapter_device.hpp"
@@ -578,6 +580,7 @@ struct HipEngine::Impl {
         ~PickStatus() { if (host) (void)hipHostFree(host); }
     } pick;
     unsigned committed = 0, pending = 0;
+    bool decode_failed = false;
     struct SlotAllocation {
         void operator()(std::byte* ptr) const noexcept { (void)hipFree(ptr); }
     };
@@ -1351,6 +1354,7 @@ struct HipEngine::Impl {
     }
 
     HipRowsOut run(const std::uint32_t* tokens, unsigned n, LogitRows want, bool defer) {
+        if (decode_failed) throw std::logic_error("Qwen decode state requires reset");
         if (tp.on) return run_tp(tokens, n, want, defer);
         return run_range(0U, cfg.layers, tokens, n, want, defer);
     }
@@ -1367,10 +1371,10 @@ struct HipEngine::Impl {
         HK(hipStreamSynchronize(stream));
     }
     void configure_slots(unsigned count) {
-        if (count == 0 || count > opt.packed_rows || !slots.empty() || tp.on
-            || own_begin != 0 || own_end != cfg.layers || !opt.wide_exact
-            || dense_null_site(cfg.layers, H))
-            throw std::invalid_argument("packed slots require one exact full-model engine");
+        const bool split = own_begin != 0U || own_end != cfg.layers;
+        if (count == 0 || count > opt.packed_rows || !slots.empty() || tp.on || !opt.wide_exact
+            || dense_null_site(cfg.layers, H) || (split && (!opt.packed_paged_kv || opt.decode_kv != DecodeKv::exact)))
+            throw std::invalid_argument("packed slots require an exact engine with paged exact KV on split stages");
         if (opt.packed_paged_kv) slot_kv.set_capacity(std::size_t(count) * count_kv_blocks(opt.max_positions));
         book.configure(count, opt.max_positions, opt.packed_rows);
         slots.resize(count);
@@ -1397,6 +1401,7 @@ struct HipEngine::Impl {
     }
 
     void extend_slot(Slot& slot, unsigned length) {
+        if (kv_pos_bytes == 0U) return;
         const auto count = count_kv_blocks(length);
         const auto before = slot.blocks.size();
         while (slot.blocks.size() < count) {
@@ -1422,7 +1427,8 @@ struct HipEngine::Impl {
     // A staged group back to its committed state: conv history from the backup, KV pages past the length released.
     void restore_staged(const SlotGroup& work) {
         auto& slot = slots[work.slot];
-        HK(hipMemcpyAsync(slot.conv, slot.conv_backup, cb * n_gdn, hipMemcpyDeviceToDevice, stream));
+        if (n_gdn != 0U)
+            HK(hipMemcpyAsync(slot.conv, slot.conv_backup, cb * n_gdn, hipMemcpyDeviceToDevice, stream));
         trim_slot(slot, book.committed(work.slot));
     }
 
@@ -1462,8 +1468,8 @@ struct HipEngine::Impl {
             HK(hipMalloc(&memory, 2U * std::size_t(opt.max_positions) * KW * 2U));
             slot.mtp_kv.reset(memory);
         }
-        HK(hipMemsetAsync(slot.matrix, 0, matrix_bytes, stream));
-        HK(hipMemsetAsync(slot.conv, 0, conv_bytes, stream));
+        if (matrix_bytes != 0U) HK(hipMemsetAsync(slot.matrix, 0, matrix_bytes, stream));
+        if (conv_bytes != 0U) HK(hipMemsetAsync(slot.conv, 0, conv_bytes, stream));
     }
 
     // Rows of a lone committed prompt window on one slot: wider than a packed forward on linear slot K/V (the session
@@ -1527,6 +1533,7 @@ struct HipEngine::Impl {
 
     void forward_slots(std::span<const session::SlotRows> groups, std::span<const std::uint32_t> tokens,
                        unsigned eager, std::span<std::uint32_t> top) {
+        const bool scores = own_end == cfg.layers;
         const bool wide = tokens.size() > opt.packed_rows && eager == groups.size();
         const bool lone = wide && groups.size() == 1U;
         const bool grouped = wide && groups.size() > 1U;
@@ -1554,11 +1561,13 @@ struct HipEngine::Impl {
             try {
                 stage_slots(packed, in_place);
                 backed = true;
-                slot_out = run_range(0, cfg.layers, tokens.data(), rows, LogitRows::all, false, packed, eager);
-                HK(hipMemcpyAsync(grouped ? group_top.data() : top.data(), slot_out.top,
-                                  (grouped ? packed.size() : rows) * sizeof(std::uint32_t), hipMemcpyDeviceToHost, stream));
+                slot_out = run_range(own_begin, own_end, tokens.data(), rows,
+                                     scores ? LogitRows::all : LogitRows::none, false, packed, eager);
+                if (scores)
+                    HK(hipMemcpyAsync(grouped ? group_top.data() : top.data(), slot_out.top,
+                                      (grouped ? packed.size() : rows) * sizeof(std::uint32_t), hipMemcpyDeviceToHost, stream));
                 HK(hipStreamSynchronize(stream));
-                pick.check("Qwen packed head");
+                if (scores) pick.check("Qwen packed head");
             } catch (...) {
                 (void)hipStreamSynchronize(stream);
                 if (backed) {
@@ -1575,7 +1584,7 @@ struct HipEngine::Impl {
                     std::swap(slot.matrix, slot.spare);
                     const auto row = item.row0 + item.rows - 1U;
                     score_prompt_ends[i] = row;
-                    top[row] = group_top[i];
+                    if (scores) top[row] = group_top[i];
                 }
             }
         }
@@ -1589,9 +1598,11 @@ struct HipEngine::Impl {
         if (opt.packed_paged_kv) {
             for (const auto& item : packed) extend_slot(slots[item.slot], item.pos0 + item.rows);
         }
-        for (const auto& item : packed.subspan(eager)) {
-            auto& slot = slots[item.slot];
-            HK(hipMemcpyAsync(slot.conv_backup, slot.conv, cb * n_gdn, hipMemcpyDeviceToDevice, stream));
+        if (n_gdn != 0U) {
+            for (const auto& item : packed.subspan(eager)) {
+                auto& slot = slots[item.slot];
+                HK(hipMemcpyAsync(slot.conv_backup, slot.conv, cb * n_gdn, hipMemcpyDeviceToDevice, stream));
+            }
         }
     }
 
@@ -1605,7 +1616,8 @@ struct HipEngine::Impl {
             if (kept == item.rows) {
                 std::swap(slot.matrix, slot.spare);
             } else {
-                HK(hipMemcpyAsync(slot.conv, slot.conv_backup, cb * n_gdn, hipMemcpyDeviceToDevice, stream));
+                if (n_gdn != 0U)
+                    HK(hipMemcpyAsync(slot.conv, slot.conv_backup, cb * n_gdn, hipMemcpyDeviceToDevice, stream));
                 if (kept != 0) {
                     for (unsigned l = 0; l < cfg.layers; ++l) {
                         if (gdn_index[l] == ~0U) continue;
@@ -1627,6 +1639,30 @@ struct HipEngine::Impl {
         }
         book.commit(keep);
         score_rows = 0;
+    }
+
+    std::size_t packed_slot_state_bytes(unsigned rows) const {
+        if (!opt.packed_paged_kv || opt.decode_kv != DecodeKv::exact || mtp.ok || rows > opt.max_positions)
+            throw std::invalid_argument("packed Qwen state requires exact paged KV without MTP");
+        return n_gdn * (sb + cb) + std::size_t(rows) * kv_pos_bytes;
+    }
+
+    // Copy only committed rows of each K/V plane. The unwritten part of the
+    // final page and the spare recurrent buffers are not part of the image.
+    template <class Copy>
+    void packed_slot_image(const Slot& slot, unsigned rows, Copy&& copy) const {
+        if (n_gdn != 0U) {
+            copy(slot.matrix, n_gdn * sb);
+            copy(slot.conv, n_gdn * cb);
+        }
+        const auto plane_stride = std::size_t(kKvBlockRows) * KW;
+        const auto planes = kv_pos_bytes / (std::size_t(KW) * sizeof(std::uint16_t));
+        for (std::size_t block = 0; planes != 0U && rows != 0U; ++block) {
+            const auto in_page = std::min(rows, kKvBlockRows);
+            for (std::size_t plane = 0; plane < planes; ++plane)
+                copy(slot.block_ptrs.at(block) + plane * plane_stride, std::size_t(in_page) * KW * sizeof(std::uint16_t));
+            rows -= in_page;
+        }
     }
 
     // ---- MTP on packed slots (load_mtp before configure_slots): each slot owns its MTP K/V; the shared MtpChain of a lane
@@ -2157,8 +2193,16 @@ struct HipEngine::Impl {
         return out;
     }
 
+    struct ResidentDecodeRow {
+        const std::uint32_t* input = nullptr;
+        std::uint32_t* output = nullptr;
+        unsigned* status = nullptr;
+    };
+
     HipRowsOut run_range(unsigned first, unsigned last, const std::uint32_t* tokens, unsigned n, LogitRows want, bool defer,
-                         std::span<const SlotGroup> packed = {}, unsigned eager = 0) {
+                         std::span<const SlotGroup> packed = {}, unsigned eager = 0,
+                         const ResidentDecodeRow* resident = nullptr) {
+        if (decode_failed) throw std::logic_error("Qwen decode state requires reset");
         if (tp.on) throw std::logic_error("tensor-parallel windows run the whole model (forward_rows / forward_commit)");
         if (lp.on) return run_looped(first, last, tokens, n, want, defer, !packed.empty());
         if (first >= last || first < own_begin || last > own_end)
@@ -2174,14 +2218,15 @@ struct HipEngine::Impl {
         if (packed.empty()) {
             if (pending) { rollback(0U); pending = 0; }  // an uncommitted window is discarded
             core::require_capacity(committed, n, opt.max_positions);
-            if (first == 0U) core::validate_token_ids(tokens, n, cfg.vocab);
+            if (first == 0U && !resident) core::validate_token_ids(tokens, n, cfg.vocab);
         }
         const unsigned pos = committed;
         // GDN matrices: a deferred window reads the committed buffer and writes the spare (gdn_buf), no snapshot copy.
         if (defer) HK(hipMemcpyAsync(bak_conv, conv_all, cb * n_gdn, hipMemcpyDeviceToDevice, stream));
         if (first == 0U) {
-            HK(hipMemcpyAsync(d_ids, tokens, n * 4U, hipMemcpyHostToDevice, stream));
-            STRIX_HIP_LAUNCH(Rdna3Layout, core::embedding::embedding_rows_kernel<<<n, 256, 0, stream>>>(embd.data, embd.fmt, embd.row_bytes, H, d_ids, x));
+            if (!resident) HK(hipMemcpyAsync(d_ids, tokens, n * 4U, hipMemcpyHostToDevice, stream));
+            const auto* ids = resident ? reinterpret_cast<const int*>(resident->input) : d_ids;
+            STRIX_HIP_LAUNCH(Rdna3Layout, core::embedding::embedding_rows_kernel<<<n, 256, 0, stream>>>(embd.data, embd.fmt, embd.row_bytes, H, ids, x));
         }
         const unsigned nb = (n * H + 255U) / 256U;
         const bool flash = packed.empty() && wide_flash(n);
@@ -2319,10 +2364,12 @@ struct HipEngine::Impl {
             }
             for (unsigned r = 0; r < m; r += kMaxRows)
                 linear(head, xn + std::size_t(r) * H, lg + std::size_t(r) * V, std::min(kMaxRows, m - r), stream, wide, iu4);
-            if (wide_diagnostic) STRIX_HIP_LAUNCH(Rdna3Layout, argmax::mapped_status_kernel<<<1, 1024, 0, stream>>>(lg + std::size_t(m - 1U) * V, V, d_arg, pick.dev));
-            else STRIX_HIP_LAUNCH(Rdna3Layout, argmax::mapped_status_kernel<<<m, 1024, 0, stream>>>(lg, V, d_arg, pick.dev));
+            auto* output = resident ? reinterpret_cast<int*>(resident->output) : d_arg;
+            auto* status = resident ? resident->status : pick.dev;
+            if (wide_diagnostic) STRIX_HIP_LAUNCH(Rdna3Layout, argmax::mapped_status_kernel<<<1, 1024, 0, stream>>>(lg + std::size_t(m - 1U) * V, V, output, status));
+            else STRIX_HIP_LAUNCH(Rdna3Layout, argmax::mapped_status_kernel<<<m, 1024, 0, stream>>>(lg, V, output, status));
             out.logits = lg;
-            out.top = reinterpret_cast<const std::uint32_t*>(d_arg);
+            out.top = reinterpret_cast<const std::uint32_t*>(output);
         }
         HK(hipGetLastError());
         if (defer) pending = n;
@@ -2637,12 +2684,47 @@ std::uint64_t HipEngine::head_weight_bytes() const { return p_->head.bytes; }
 std::uint64_t HipEngine::mtp_weight_bytes() const { return p_->mtp_bytes; }
 std::uint64_t HipEngine::state_bytes_per_pass() const { return 2ULL * p_->sb * p_->n_gdn; }
 std::uint32_t HipEngine::kv_bytes_per_position() const { return std::uint32_t(p_->kv_pos_bytes); }
-void HipEngine::reset() { p_->reset_state(); }
+void HipEngine::reset() {
+    p_->reset_state();
+    p_->decode_failed = false;
+}
 std::string HipEngine::load_loop_adapter(const core::LoopPlan& plan, const core::LoopAdapterPack& pack,
                                          const core::ThinkingRows& thinking) {
     return p_->load_loop_adapter(plan, pack, thinking);
 }
 bool HipEngine::looped() const { return p_->lp.on; }
+pair::PairHello HipEngine::pair_hello(std::uint32_t protocol, std::uint32_t rank) const {
+    return pair::native_hello(protocol, rank);
+}
+std::size_t HipEngine::packed_slot_state_bytes(std::uint32_t rows) const { return p_->packed_slot_state_bytes(rows); }
+void HipEngine::export_packed_slot(std::uint32_t lane, std::uint32_t rows, std::span<std::byte> state) const {
+    auto& p = *p_;
+    if (state.size() != p.packed_slot_state_bytes(rows) || p.book.committed(lane) != rows ||
+        std::ranges::any_of(p.book.pending(), [lane](const auto& group) { return group.slot == lane; }))
+        throw std::invalid_argument("packed Qwen capture requires the committed frontier");
+    auto* output = state.data();
+    p.packed_slot_image(p.slots.at(lane), rows, [&](const void* device, std::size_t bytes) {
+        HK(hipMemcpyAsync(output, device, bytes, hipMemcpyDeviceToHost, p.stream));
+        output += bytes;
+    });
+    HK(hipStreamSynchronize(p.stream));
+}
+void HipEngine::import_packed_slot(std::uint32_t lane, std::uint32_t rows, std::span<const std::byte> state) {
+    auto& p = *p_;
+    if (state.size() != p.packed_slot_state_bytes(rows) || !p.book.pending().empty())
+        throw std::invalid_argument("invalid packed Qwen restore");
+    p.reset_slot(lane);
+    auto& slot = p.slots.at(lane);
+    p.extend_slot(slot, rows);
+    auto* input = state.data();
+    p.packed_slot_image(slot, rows, [&](void* device, std::size_t bytes) {
+        HK(hipMemcpyAsync(device, input, bytes, hipMemcpyHostToDevice, p.stream));
+        input += bytes;
+    });
+    HK(hipStreamSynchronize(p.stream));
+    p.book.set_committed(lane, rows);
+}
+
 void HipEngine::configure_slots(std::uint32_t slots) { p_->configure_slots(slots); }
 void HipEngine::reset_slot(std::uint32_t slot) { p_->reset_slot(slot); }
 void HipEngine::release_slot(std::uint32_t slot) { p_->release_slot(slot); }
@@ -2674,6 +2756,40 @@ std::uint32_t* HipEngine::mtp_round_feed() { return p_->mtp_round_feed(); }
 void HipEngine::mtp_round_read(std::uint32_t n, std::uint32_t* host) { p_->mtp_round_read(n, host); }
 HipRowsOut HipEngine::forward_rows(const std::uint32_t* t, std::uint32_t rows, LogitRows want) { return p_->run(t, rows, want, true); }
 HipRowsOut HipEngine::forward_commit(const std::uint32_t* t, std::uint32_t rows, LogitRows want) { return p_->run(t, rows, want, false); }
+bool HipEngine::supports_pipelined_decode() const noexcept {
+    return !p_->tp.on && !p_->lp.on && !p_->mtp.ok && !p_->pending && !p_->decode_failed &&
+        p_->stage_begin == 0U && p_->stage_end == p_->cfg.layers;
+}
+std::vector<std::uint32_t> HipEngine::decode_pipelined(std::uint32_t seed, std::uint32_t budget) {
+    if (!supports_pipelined_decode())
+        throw std::logic_error("Qwen pipelined decode requires a committed, one-rank full-model prefix");
+    struct Queue final : ResidentDecodeQueue {
+        explicit Queue(Impl& engine) : engine_(engine), readback_(engine.stream) {}
+        std::uint32_t window_size() const noexcept override { return core::HipDecodeReadback::width; }
+        void begin(const SerialTokenContinuationRequest& request) override {
+            input_ = readback_.seed(request.initial_token);
+        }
+        void enqueue(std::uint32_t slot, std::uint32_t steps) override {
+            readback_.clear(slot);
+            for (std::uint32_t step = 0; step < steps; ++step) {
+                const Impl::ResidentDecodeRow row{input_, readback_.id(slot, step), readback_.status(slot)};
+                engine_.run_range(0U, engine_.cfg.layers, nullptr, 1U, LogitRows::last, false, {}, 0U, &row);
+                input_ = row.output;
+            }
+            readback_.enqueue(slot, steps);
+        }
+        std::span<const std::uint32_t> wait(std::uint32_t slot) override { return readback_.wait(slot); }
+        void abort() noexcept override {
+            readback_.drain();
+            engine_.decode_failed = true;
+        }
+        Impl& engine_;
+        core::HipDecodeReadback readback_;
+        const std::uint32_t* input_{};
+    } queue(*p_);
+    return execute_resident_decode({seed, p_->committed, p_->cfg.vocab, p_->opt.max_positions,
+                                    budget, 0U, false}, queue).generated_tokens;
+}
 HipRowsOut HipEngine::forward_range(std::uint32_t first, std::uint32_t last, const std::uint32_t* t, std::uint32_t rows, LogitRows want) {
     return p_->run_range(first, last, t, rows, want, false);
 }
@@ -2682,12 +2798,12 @@ std::uint32_t HipEngine::layer_end() const { return p_->own_end; }
 float* HipEngine::hidden_rows() const { return p_->x; }
 std::size_t HipEngine::hidden_row_bytes() const { return std::size_t(p_->H) * sizeof(float); }
 void HipEngine::export_hidden(float* host, std::uint32_t rows) const {
-    if (rows < 1U || rows > prefill_rows()) throw std::invalid_argument("export_hidden: rows outside the window");
+    if (rows < 1U || rows > p_->scratch_rows()) throw std::invalid_argument("export_hidden: rows outside the window");
     HK(hipMemcpyAsync(host, p_->x, std::size_t(rows) * hidden_row_bytes(), hipMemcpyDeviceToHost, p_->stream));
     HK(hipStreamSynchronize(p_->stream));
 }
 void HipEngine::import_hidden(const float* host, std::uint32_t rows) const {
-    if (rows < 1U || rows > prefill_rows()) throw std::invalid_argument("import_hidden: rows outside the window");
+    if (rows < 1U || rows > p_->scratch_rows()) throw std::invalid_argument("import_hidden: rows outside the window");
     HK(hipMemcpyAsync(p_->x, host, std::size_t(rows) * hidden_row_bytes(), hipMemcpyHostToDevice, p_->stream));
 }
 void* HipEngine::stream_handle() const { return static_cast<void*>(p_->stream); }

@@ -178,7 +178,7 @@ add_executable(qwen_session_reservation_test tests/session_reservation_tests.cpp
 target_include_directories(qwen_session_reservation_test PRIVATE include)
 add_test(NAME qwen_session_reservation COMMAND qwen_session_reservation_test)
 add_executable(qwen_cohort_e2e tests/cuda/qwen_cohort_e2e.cu)
-target_link_libraries(qwen_cohort_e2e PRIVATE strix_qwen_cuda strix_qwen_handoff strix_mtp_depth)
+target_link_libraries(qwen_cohort_e2e PRIVATE strix_qwen_cuda strix_serve_win strix_mtp_depth)
 # Multi-segment QSA core == per-segment layer_core on random data (device, no model): qwen_qsa_multi_test <tables dir>
 add_executable(qwen_qsa_multi_test tests/cuda/qwen_qsa_multi_test.cu)
 target_link_libraries(qwen_qsa_multi_test PRIVATE strix_qwen_cuda)
@@ -221,13 +221,19 @@ target_include_directories(strix_qwen_prefix PUBLIC include src)
 target_link_libraries(strix_qwen_prefix PUBLIC strix_qwen_handoff)
 target_link_libraries(strix-cuda-qwen-serve PRIVATE strix_qwen_prefix)
 add_executable(qwen_prefix_cache_host_test tests/cuda/qwen_prefix_cache_host_test.cpp)
-target_link_libraries(qwen_prefix_cache_host_test PRIVATE strix_qwen_prefix)
+target_link_libraries(qwen_prefix_cache_host_test PRIVATE strix_qwen_prefix strix_serve_win)
 target_compile_definitions(qwen_prefix_cache_host_test PRIVATE STRIX_PREFIX_TEST_SOURCE="${CMAKE_SOURCE_DIR}")
 add_test(NAME qwen_prefix_cache_host COMMAND qwen_prefix_cache_host_test)
 add_executable(qwen_prefix_cache_e2e tests/cuda/qwen_prefix_cache_e2e.cu)
 target_link_libraries(qwen_prefix_cache_e2e PRIVATE strix_qwen_cuda strix_qwen_prefix)
 if(MSVC)
     target_compile_options(qwen_prefix_cache_e2e PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/EHsc,/Zc:preprocessor,/utf-8>)
+endif()
+# Reply-end keep identity fixture (--reply-cache): the server's adapter over serve::ConversationSnapshotCache.
+add_executable(qwen_reply_end_e2e tests/cuda/qwen_reply_end_e2e.cu)
+target_link_libraries(qwen_reply_end_e2e PRIVATE strix_qwen_cuda strix_qwen_prefix strix_serve_win)
+if(MSVC)
+    target_compile_options(qwen_reply_end_e2e PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/EHsc,/Zc:preprocessor,/utf-8>)
 endif()
 
 # Explicit unqualified same-pack storage candidate. The operator target uses
@@ -298,7 +304,7 @@ add_test(NAME qwen_gdn_state16 COMMAND qwen_gdn_state16_test)
 set_tests_properties(qwen_gdn_state16 PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=0")
 
 # Profile resolution of the CUDA Qwen apps: one resolver, one engine-option parser, named serve/CLI differences (host-only).
-add_executable(qwen_cuda_profile_host_test tests/cuda/qwen_cuda_profile_host_test.cpp)
+add_executable(qwen_cuda_profile_host_test tests/cuda/qwen_cuda_profile_host_test.cpp src/gguf_reader.cpp)
 target_link_libraries(qwen_cuda_profile_host_test PRIVATE strix_qwen_prefix)
 add_test(NAME qwen_cuda_profile_host COMMAND qwen_cuda_profile_host_test)
 # FAST hc_mma model admission: the FP16 range bound on HC norm / inject weights (host-only).

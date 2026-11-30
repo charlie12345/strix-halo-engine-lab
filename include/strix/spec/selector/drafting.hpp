@@ -39,6 +39,7 @@ inline constexpr std::size_t context_bins = 5;
 [[nodiscard]] std::size_t context_bin(std::uint64_t positions);
 
 enum class ArbiterMode : std::uint8_t { Adaptive, ChanceWindow };
+enum class DraftContent : std::uint8_t { unspecified, general, code, prose, math, copy };
 
 struct ChanceWindowTables {
     struct Bin {
@@ -196,6 +197,10 @@ struct ArbiterConfig {
     ArbiterMode mode = ArbiterMode::Adaptive;
     ChanceWindowTables chance_window{};
     std::vector<std::uint32_t> max_draft_by_live{};
+    // Opt-in while device A/B is pending. Separate model acceptance by content,
+    // context bin and solo/cohort execution. Verify costs still use the measured curve.
+    bool regime_acceptance = false;
+    DraftContent default_content = DraftContent::general;
 };
 
 struct StepInput {
@@ -216,6 +221,7 @@ struct StepInput {
     // This replaces the pre-draft model inputs. Proposal work is sunk, so decisions price verification only.
     std::span<const float> model_confidence{};
     std::uint32_t live_lanes = 1;
+    DraftContent content = DraftContent::unspecified;
 };
 
 struct Decision {
@@ -237,6 +243,8 @@ struct Outcome {
     double verify_ms = 0.0;       // complete host wall of the pass minus draft: verify + commit + exchange
     double draft_ms = 0.0;        // model draft wall (0 for lookup/serial)
     std::uint64_t context = 0;    // positions in the context when the pass started
+    bool prefix_censored = false;  // no comparable first uncommitted draft
+    bool tree = false;             // tree walls must not seed linear verify prices
 };
 
 class Arbiter {
@@ -297,8 +305,9 @@ private:
     void fit_fold(const FitPass& pass);
     void fit_cost(const Outcome& outcome);
     void decay(double tokens);
-    void learn(Table& table, std::uint32_t proposed, std::uint32_t accepted, double weight);
-    [[nodiscard]] double expected(Source source, std::uint32_t bucket, std::uint32_t k) const;
+    void learn(Table& table, const Outcome& outcome);
+    [[nodiscard]] double expected(Source source, std::uint32_t bucket, std::uint32_t k,
+                                  std::span<double> prefix = {}) const;
     [[nodiscard]] std::uint32_t track_lookup(const Proposal& lookup);
     [[nodiscard]] Decision decide_chance_window(const StepInput& input);
     [[nodiscard]] std::uint32_t physical(std::uint32_t rows) const;
@@ -308,6 +317,15 @@ private:
     std::array<Table, lookup_buckets> lookup_{};
     std::array<double, lookup_buckets> lookup_evidence_{};
     Table model_{};
+    struct ModelRegime {
+        Table table{};
+        std::uint64_t passes = 0, last_pass = 0, last_frontier = 0;
+    };
+    std::vector<ModelRegime> regime_models_;  // allocated only when regime acceptance is enabled
+    std::size_t model_regime_ = 0;
+    [[nodiscard]] Table& model_table() { return regime_models_.empty() ? model_ : regime_models_[model_regime_].table; }
+    [[nodiscard]] const Table& model_table() const { return regime_models_.empty() ? model_ : regime_models_[model_regime_].table; }
+    void select_model_regime(const StepInput& input);
     std::vector<Pending> pending_;  // unresolved lookup proposals, oldest first (at most max_proposal)
     std::array<Costs, context_bins> cost_{};
     std::vector<std::uint32_t> width_walls_;  // [rows] walls seen per width (ArbiterConfig::cold_walls), all context bins
@@ -350,7 +368,13 @@ struct SpecStats {
     bool has_cost_fit = false;
     std::uint64_t passes = 0, emitted = 0;
     std::array<std::uint64_t, source_count> source_passes{}, source_proposed{}, source_accepted{};
-    std::array<std::uint64_t, max_proposal> depth_offered{}, depth_accepted{};  // [d-1]
+    // depth_offered is the historical name for comparable positions (accepted + first mismatch).
+    std::array<std::uint64_t, max_proposal> depth_proposed{}, depth_offered{}, depth_accepted{};  // [d-1]
+    // Verify passes (passes that proposed at least one draft, any source), their emitted ids (accepted drafts + the
+    // correction / bonus id) and the histogram of accepted drafts per verify pass ([a], a = 0 .. max_proposal). The
+    // receipt's tokens_per_verify = verify_emitted / verify_passes excludes serial passes (tokens_per_pass counts them).
+    std::uint64_t verify_passes = 0, verify_emitted = 0;
+    std::array<std::uint64_t, max_proposal + 1> accepted_per_verify{};
     std::vector<std::uint64_t> rows_passes;   // [rows]
     std::vector<double> rows_ms;              // [rows] summed verify wall
     std::vector<double> rows_first_ms;        // [rows] wall of the first pass of the width (may carry one-time work)

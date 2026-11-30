@@ -20,6 +20,7 @@ struct PrefillRequest {
     std::uint32_t final_rows = 0;
     bool has_final_rows = false;
     std::uint64_t local_rows = 0;
+    bool local_auto = false;  // "local_rows":"auto"
     std::string node_completions;
     serve::Json session;
 };
@@ -42,9 +43,15 @@ inline void parse_prefill_request(const serve::Json& j, std::uint32_t max_block_
     if (const auto* x = j.find("handoff_api_key")) r.api_key = x->as_string();
     if (const auto* x = j.find("handoff_codec")) { r.codec = x->as_string(); r.has_codec = true; }
     if (const auto* x = j.find("local_rows")) {
-        const std::int64_t rows = x->as_int();
-        if (rows < 0) throw std::invalid_argument("local_rows");
-        r.local_rows = static_cast<std::uint64_t>(rows);
+        // "auto": the service picks the cut from its cooperative cost model (strix/handoff_split.hpp).
+        if (x->is_string()) {
+            if (x->as_string() != "auto") throw std::invalid_argument("local_rows");
+            r.local_auto = true;
+        } else {
+            const std::int64_t rows = x->as_int();
+            if (rows < 0) throw std::invalid_argument("local_rows");
+            r.local_rows = static_cast<std::uint64_t>(rows);
+        }
     }
     if (const auto* x = j.find("trace")) r.trace = x->as_bool();
     if (const auto* x = j.find("block_schedule")) {

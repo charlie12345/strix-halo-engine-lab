@@ -3,6 +3,9 @@
 // GLM bf16 pool channel (shared since the pool lift) on the host; masking of the own / later / incomplete groups; declared tie rule and the set it
 // can differ from a torch.topk reference by; expansion vs the reference's clamp + causal mask; dense below 2048.
 #include "strix/attn/group_indexer.hpp"
+#include "strix/attn/index_fp4_operands.hpp"
+
+#include <array>
 
 #include "strix/ds41_msvc_builtins.hpp"  // GLM math uses GCC builtins; no-op outside MSVC
 #include "glm/common/glm_math.hpp"
@@ -230,6 +233,15 @@ void test_ties(std::mt19937& rng) {
 int main() {
     std::mt19937 rng(20261118U);
     test_shape_rules();
+    std::array<std::uint8_t, 68> codes{};
+    codes[0] = 0x72;  // +1 and +6
+    codes[16] = 0xA0; // +0 and -1
+    codes[64] = 127;  // 1
+    codes[65] = 129;  // 4
+    CHECK(strix::attn::index_key_bf16(codes.data(), 0U) == bf16_bits(1.0F));
+    CHECK(strix::attn::index_key_bf16(codes.data(), 1U) == bf16_bits(6.0F));
+    CHECK(strix::attn::index_key_bf16(codes.data(), 33U) == bf16_bits(-4.0F));
+    CHECK(strix::attn::index_query_bf16(0x00F40200, 0.5F, 2U) == bf16_bits(-3.0F));
     test_pool_gated_ape(rng);
     test_glm_pool_identity(rng);
     test_score(rng);

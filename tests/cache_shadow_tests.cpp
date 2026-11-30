@@ -4,6 +4,8 @@
 // master (Int4G16, Fp4G16) are checked against FP64: nearest code on their grid, the NVFP4 row codec's values bit for bit,
 // flags, and the element error of the read on outlier-bearing rows.
 #include "strix/attn/cache_shadow.hpp"
+#include "strix/attn/decode_kv.hpp"
+#include "strix/attn/kv_int8_token.hpp"
 #include "strix/attn/kv_bf16_window.hpp"
 #include "strix/numeric/f16_bits.hpp"
 #include "strix/session/kv_row_codec.hpp"
@@ -12,6 +14,7 @@
 #include <bit>
 #include <array>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -482,6 +485,118 @@ void mixed_bf16() {
     }
 }
 
+namespace dk = strix::attn::decode_kv;
+
+void vector_read_tests() {
+    for (unsigned i = 0; i < 65536U; ++i) {
+        const unsigned high = i ^ 0x8155U;
+        const auto packed = i | (high << 16U);
+        float actual[2];
+        dk::unpack16<dk::Word16::bf16>(packed, actual);
+        expect(f_bits(actual[0]) == (i << 16U) && f_bits(actual[1]) == (high << 16U), "packed BF16", i);
+        dk::unpack16<dk::Word16::fp16>(packed, actual);
+        expect(f_bits(actual[0]) == f_bits(kv8_scale_value(static_cast<std::uint16_t>(i))) &&
+                   f_bits(actual[1]) == f_bits(kv8_scale_value(static_cast<std::uint16_t>(high))), "packed FP16", i);
+    }
+    for (unsigned i = 0; i < 256U; ++i) {
+        const unsigned bytes[] = {i, i ^ 0x80U, i ^ 0xffU, i ^ 0x51U};
+        const auto packed = bytes[0] | (bytes[1] << 8U) | (bytes[2] << 16U) | (bytes[3] << 24U);
+        for (const std::uint16_t scale_bits : std::array<std::uint16_t, 5>{0, 1, 0x8000, 0x3456, 0x7bff}) {
+            const float scale = kv8_scale_value(scale_bits);
+            float actual[4];
+            dk::unpack_int8(packed, scale, actual);
+            for (unsigned f = 0; f < 4U; ++f) {
+                const int code = int(bytes[f]) - (bytes[f] & 128U ? 256 : 0);
+                expect(f_bits(actual[f]) == f_bits(scale * float(code)), "packed signed Int8G16", i);
+            }
+        }
+    }
+}
+
+void paged_read_tests() {
+    constexpr unsigned page_rows = 8U, width = 32U;
+    constexpr std::uint32_t pages[] = {3, 0, 2, 4, 1};
+    constexpr unsigned rows = std::size(pages) * page_rows;
+    const dk::PageMap map{pages, 3U};
+    std::uint16_t physical[rows * width]{};
+    const std::uint16_t* slots[std::size(pages)];
+    for (unsigned j = 0; j < std::size(pages); ++j)
+        slots[j] = physical + pages[j] * page_rows * width;
+    for (unsigned logical = 0; logical < rows; ++logical) {
+        const std::uint64_t expected = pages[logical / page_rows] * page_rows + logical % page_rows;
+        expect(map.row(logical) == expected && dk::PageMap{}.row(logical) == logical, "pool row map", logical);
+        expect(dk::pointer_page_row<page_rows>(slots, 16U, logical, width) == physical + expected * width + 16U,
+               "pointer page with plane offset", logical);
+    }
+
+    // The per-token format keeps two FP32 scale arrays after the bytes of both planes.
+    // Use separately initialized scales and mixed signs to catch wrong token/head/plane addresses.
+    namespace tok = strix::attn::kv_int8_token;
+    constexpr unsigned heads = 2U, dim = width / heads, plane_codes = 2U * width;
+    struct TokenRow {
+        std::int8_t codes[plane_codes];
+        float scales[2U * heads];
+    };
+    static_assert(sizeof(TokenRow) == tok::row_bytes(width, heads));
+    TokenRow input[rows]{};
+    for (unsigned r = 0; r < rows; ++r) {
+        for (unsigned f = 0; f < plane_codes; ++f)
+            input[r].codes[f] = static_cast<std::int8_t>(int((r * 37U + f * 11U) % 255U) - 127);
+        for (unsigned h = 0; h < 2U * heads; ++h)
+            input[r].scales[h] = r == 0U ? 0.0F : float(r + 1U) / float(h + 3U);
+    }
+    for (unsigned p = 0; p < rows; ++p) {
+        const auto r = map.row(p);
+        for (unsigned plane = 0; plane < 2U; ++plane)
+            for (unsigned head = 0; head < heads; ++head)
+                for (unsigned f = 0; f < dim; ++f) {
+                    const float want = float(input[r].codes[plane * width + head * dim + f]) *
+                                       input[r].scales[plane * heads + head];
+                    expect(f_bits(tok::load(input, r, width, heads, plane, head, dim, f)) == f_bits(want),
+                           "paged per-token int8", p);
+                }
+    }
+}
+
+void ordered_read_tests() {
+    // Each work-group writes one partial per split; its eight value lanes
+    // apply keys lane, lane+8, ... in order, independent of the prefetch batch.
+    constexpr unsigned tile_size = 256U, lanes = 8U;
+    for (const unsigned context : {1U, 7U, 9U, 31U, 127U, 256U, 257U, 2047U, 2048U, 2049U}) {
+        std::vector<float> baseline, pipelined;
+        for (unsigned begin = 0; begin < context; begin += tile_size) {
+            const unsigned count = std::min(tile_size, context - begin);
+            for (unsigned lane = 0; lane < lanes; ++lane) {
+                float before = 0.0F, after = 0.0F;
+                const auto load = [begin, count](unsigned j) {
+                    expect(j < count, "causal read bound", begin + j);
+                    const auto key = begin + j;
+                    return std::ldexp(float(int(key % 41U) - 20), int(key % 31U) - 20);
+                };
+                const auto weight = [begin](unsigned j) { return 1.0F / float(3U + (begin + j) % 19U); };
+                for (unsigned j = lane; j < count; j += lanes)
+                    before = std::fma(weight(j), load(j), before);
+                unsigned next = lane;
+                dk::ordered_batches<4U>(lane, lanes, count, load, [&](unsigned j, float value) {
+                    expect(j == next, "incumbent value order", begin + j);
+                    next += lanes;
+                    after = std::fma(weight(j), value, after);
+                });
+                expect(f_bits(before) == f_bits(after), "split value partial", begin + lane);
+                baseline.push_back(before);
+                pipelined.push_back(after);
+            }
+        }
+        float ref = 0.0F, actual = 0.0F;
+        for (std::size_t j = 0; j < baseline.size(); ++j) {
+            const float scale = 1.0F / float(j + 1U);
+            ref = std::fma(baseline[j], scale, ref);
+            actual = std::fma(pipelined[j], scale, actual);
+        }
+        expect(f_bits(actual) == f_bits(ref), "ordered merge", context);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -505,6 +620,9 @@ int main() {
     for (unsigned t = 0; t < 40U; ++t)
         run(20U, t % 2U ? 512U : 256U, t % 5U, 8U + t % 8U, false, t % 7U == 3U, rng, "random");
     reader_tests(rng);
+    vector_read_tests();
+    paged_read_tests();
+    ordered_read_tests();
     q4_tests(rng);
     nvfp4_rne_is_opt_in();
     portable_half_tests(rng);

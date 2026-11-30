@@ -55,6 +55,80 @@ strix::device::Topology fake_devices() {
     return topology;
 }
 
+// Model-sized metadata without reading or materializing checkpoint payloads.
+class MetadataSource final : public strix::weight::Source {
+public:
+    explicit MetadataSource(std::uint64_t bytes) : bytes_(bytes) {}
+    strix::weight::Status read(strix::weight::ByteRange, std::span<std::byte>) const override {
+        throw std::runtime_error("a host deployment check must not read weight payloads");
+    }
+    std::uint64_t size() const noexcept override { return bytes_; }
+    strix::weight::Digest256 identity() const override { return {}; }
+private:
+    std::uint64_t bytes_;
+};
+
+void deployment(Inventory inventory, strix::device::Topology topology) {
+    namespace deploy = strix::deploy;
+    constexpr auto gib = std::uint64_t{1} << 30;
+    constexpr auto observed_bytes = 120000U * (std::uint64_t{1} << 20);
+    // Match the rank-scale residency in the documented target-only plan.
+    const auto simulate_rank_weights = [&](const char* name, std::uint64_t bytes) {
+        inventory.tensors.at(name).payload = {std::make_shared<MetadataSource>(bytes), {0U, bytes}};
+    };
+    simulate_rank_weights("model.embed_tokens.weight", 77578974208ULL - 22U * 256U);
+    simulate_rank_weights("lm_head.weight", 77275846912ULL - 21U * 256U);
+    for (auto& node : topology.nodes) node.memory_bytes = observed_bytes;
+    const auto device = "{gfx_target = \"gfx1151\", cu_count = 40, unified = true, mem_total_bytes = " +
+        std::to_string(observed_bytes) + ", mem_free_bytes = " + std::to_string(observed_bytes) +
+        ", source = \"host fixture\"}";
+    for (const auto context : {8192U, 32768U, 131072U}) {
+        const PairLimits limits{context, 2048U, 256U, 16U << 20, {2U * gib, 2U * gib}, {0U, gib}};
+        const auto pair = make_pair_plan(inventory, topology, limits, "usb4auto");
+        const auto spec = deploy::parse_spec("schema = \"strix-deploy-v1\"\ndevices = [" + device + ", " +
+            device + "]\nprofile = \"exact\"\n[hardware]\nnodes = 2\nlink = \"usb4-auto\"\n"
+            "[topology]\nmode = \"pipeline\"\n[memory]\nslots = 1\ncontext = " + std::to_string(context));
+        const auto plan = resolve_pair_deployment(spec, pair);
+        deploy::require_plan(plan);
+        check(plan.chosen.topology == "pipeline" && plan.chosen.ranks == 2U &&
+              plan.chosen.context == context && plan.chosen.slots == 1U, "deploy must admit the target-only pair");
+        for (std::size_t rank = 0; rank < pair.ranks.size(); ++rank) {
+            check(plan.ranks.at(rank).required_bytes == pair.ranks[rank].memory.required,
+                  "deploy must charge the complete pair rank inventory");
+            check(plan.ranks.at(rank).footprint.weights > 70U * gib, "fixture must charge model-sized weights");
+            check(plan.ranks.at(rank).budget_bytes == observed_bytes - 8U * gib,
+                  "deploy must preserve the margin on each observed rank");
+        }
+        auto tight = spec;
+        tight.devices[1].mem_free_bytes = pair.ranks[1].memory.required + 8U * gib - 1U;
+        const auto rejected = resolve_pair_deployment(tight, pair);
+        check(rejected.refused && rejected.ranks.at(0).fits && !rejected.ranks.at(1).fits,
+              "one byte short on rank 1 must refuse the pair");
+        ++tight.devices[1].mem_free_bytes;
+        check(!resolve_pair_deployment(tight, pair).refused, "exact shared-budget boundary must fit");
+        auto capped_pair = pair;
+        capped_pair.ranks[1].memory.usable = pair.ranks[1].memory.required + 8U * gib - 1U;
+        check(resolve_pair_deployment(spec, capped_pair).refused, "deploy must honor the topology's memory cap");
+
+        auto other = spec;
+        for (const auto* mode : {"tp2", "disaggregated"}) {
+            other.topology = mode;
+            check(resolve_pair_deployment(other, pair).refused, "deploy must preserve unsupported placement pins");
+        }
+        other = spec;
+        other.devices.pop_back();
+        check(resolve_pair_deployment(other, pair).refused, "deploy must have an independent observation per rank");
+        other = spec;
+        ++other.context;
+        check(resolve_pair_deployment(other, pair).refused, "deploy must preserve the context pin");
+        other = spec;
+        other.link = "tcp";
+        check(resolve_pair_deployment(other, pair).refused, "deploy must preserve the transport pin");
+        const auto local = make_pair_plan(inventory, topology, limits, "usb4auto", 0U);
+        check(resolve_pair_deployment(spec, local).refused, "deploy must refuse a rank-local inventory");
+    }
+}
+
 void offsets(const PairRank& rank) {
     std::vector<std::byte> image(static_cast<std::size_t>(rank.memory.weight_resident), std::byte{255});
     std::array<std::byte, 1> staging{};
@@ -183,6 +257,7 @@ void first_token(const PairPlan& plan, bool mismatch) {
 int main() try {
     auto inventory = fake_checkpoint();
     auto topology = fake_devices();
+    deployment(inventory, topology);
     const PairLimits limits{4096U, 2U, 256U, 65536U, {0U, 1024U}, {0U, 2048U}};
     const auto plan = make_pair_plan(inventory, topology, limits, "usb4-auto");
     const auto& a = plan.ranks[0];

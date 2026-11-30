@@ -245,16 +245,17 @@ serve::CohortConfig scheduling(const MiniServeOptions& opt, const MiniServeCohor
     if (opt.prompt_share) config.prompt_share = *opt.prompt_share;
     config.admission = opt.admission;
     config.admission_max_wait_ms = opt.admission_max_wait_ms;
-    // Speculating lanes verify one after another: above the model's row for this backend the cohort's batched pass wins.
-    const auto spec_lanes = mini_serve_speculation_limit(opt, device.cohort_verify_matches_decode, backend.lanes());
+    const bool mixed_rounds = opt.speculation && backend.max_batch_verify_rows() > 1U &&
+                              backend.max_window(0U) > 1U && serve::mixed_rounds_enabled();
+    // Keep the lone-request speculator; multiple live lanes use the shared round when mixed verify is admitted.
+    // Otherwise speculating lanes verify one after another: above the model's row for this backend the batched pass wins.
+    const auto spec_lanes = mixed_rounds ? 1U
+        : mini_serve_speculation_limit(opt, device.cohort_verify_matches_decode, backend.lanes());
     config.lane_speculation =
         mini_served_lane_speculation(opt.speculation && backend.max_window(0U) > 1U, opt.probe_loss, spec_lanes,
                                      backend.max_window(0U));
-    // Drafted rounds where the decoder verifies every lane's window in packed passes (the mixed pass, CUDA): each lane
-    // drafts by copy (lookup) within the model's per-live-lanes table; the shared row planner buys draft rows only when
-    // the measured row cost pays for them, and the per-regime round arms keep plain rounds where drafts lose.
-    if (opt.speculation && backend.max_batch_verify_rows() > 1U && backend.max_window(0U) > 1U &&
-        serve::mixed_rounds_enabled()) {
+    // The shared planner fits draft rows from lookup and any bound round drafter into the physical verify budget.
+    if (mixed_rounds) {
         config.context_draft = true;
         config.price_mixed_rows = serve::mixed_row_cost_enabled();
         config.max_draft_by_live = mini_served_draft_by_live();
@@ -300,6 +301,7 @@ private:
     serve::ApiConfig api_config(const std::string& model, const MiniServeOptions& opt, MiniChat chat) {
         serve::ApiConfig config;
         cohort_.configure_api(config);
+        config.infer_filter_temperature = true;
         config.capabilities_extra = [cohort = std::move(config.capabilities_extra), tier = opt.tier,
                                      requested = opt.served_route_requested, admitted = device_.served_route,
                                      weights = device_.weights,
@@ -397,8 +399,17 @@ void install_mini_service(serve::ServiceFactories& factories, MiniServeBackends 
             const auto of_backend = [backend](const weight::WeightLoadDecision& row) { return row.scope.backend == backend; };
             const auto slots = resolved.backend == "cuda" ? std::min(opt.slots, serve::kCohortServingSlots) : opt.slots;
             const weight::WeightLoadExtent extent{opt.context, slots};
+            const bool sp4_pending = backend == weight::Backend::hip && std::ranges::any_of(kMiniLadder, [&](const auto& row) {
+                if (row.lever != kMiniLowBitHead) return false;
+                const auto sp4_extent = mini_serve_weight_extent(opt, mini_serve_lane_rows(opt));
+                // A hypothetical listed device can make inspection pending. The native load checks the actual product
+                // and pack before it reports an applied image.
+                return mini_serve_decode_weights(opt, row.device, sp4_extent,
+                           {row.device, opt.context, opt.prefill_rows, "hip"}, true,
+                           serve::request_weight_routing_enabled()).options.governed_sp4;
+            });
             const bool device_dependent = opt.tier != profile::Name::standard && !opt.weight_options.disable_q8 &&
-                ((opt.weight_options.qualify != nullptr && !opt.weight_options.qualify_q8) ||
+                (sp4_pending || (opt.weight_options.qualify != nullptr && !opt.weight_options.qualify_q8) ||
                  mini_may_load_lowbit_row(opt.tier, opt.weight_options, backend, extent) ||
                  std::ranges::any_of(kMiniWeightLoadDecisions, [&](const weight::WeightLoadDecision& row) {
                      return of_backend(row) && weight::weight_load_gain_selects(row, extent);

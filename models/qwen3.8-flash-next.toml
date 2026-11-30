@@ -125,6 +125,11 @@ levers = "fast"
 # FAST where their timing receipt covers the regime.
 [presets.turbo.hip]
 levers = "turbo"
+# Qualified selection inside the pack (TURBO gate v2 PASS 16/16 windows + pooled, 11-30): only the GDN in projections
+# of blocks 16-31 and 40-47 take the 4-bit rows; every other tensor keeps Q8_0. The whole pack (gdn_in + gdn_out +
+# shared expert, all blocks) fails TURBO on en8-b.L6144 (free KL 0.136, dNLL +0.057).
+weights_groups = "gdn_in"
+weights_keep_layers = "0-15,32-39"
 # Calibrated low-bit decode rows (q4_g64, technique per matrix chosen on calibration statistics) for the GDN in / out
 # projections and the shared expert; attention projections stay Q8_0. Resident beside the model file; absent: native.
 weights_pack = "Qwen3.8-Flash-Next-UD-Q4_K_XL-merged.turbo-q4g64-v1.lowbit-pack"

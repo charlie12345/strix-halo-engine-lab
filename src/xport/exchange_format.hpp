@@ -9,7 +9,9 @@
 //        (h + (f32(p0h) + f32(p1h))). The two ranks therefore keep bitwise identical hidden states; the logits change
 //        (bit-changing, named FAST policy, quality gate). Wire, TX / RX slot and consumer read bytes are halved.
 //
-// Only an explicit FAST opt-in may select f16 (resolve() refuses it where the engine forbids FAST: fail closed); no
+//   bf16 (FAST only): the same rank-order sum using bfloat16 RNE operands.
+//
+// Only an explicit FAST opt-in may select a 16-bit format (resolve() refuses it where the engine forbids FAST: fail closed); no
 // profile selects it by default. Both ranks must
 // resolve the same value: the value is a bit-changing row of the engine's product profile (exchange_format_lever()),
 // so the existing rank agreement of the profile fingerprint compares it at load, and the exchange headers carry the
@@ -17,6 +19,7 @@
 // Engines bind it with exchange_format_lever() (profile row), resolve() (one resolver) and the device helpers of
 // xport/exchange_format_hip.hpp (pack kernel body, widening loads).
 #include "strix/engine_profile.hpp"
+#include "strix/numeric/bf16_bits.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -27,23 +30,24 @@
 
 namespace strix::xport {
 
-enum class ExchangeFormat : std::uint32_t { f32 = 0, f16 = 1 };
+enum class ExchangeFormat : std::uint32_t { f32 = 0, f16 = 1, bf16 = 2 };
 
 inline constexpr const char* kExchangeFormatEnv = "STRIX_TP2_EXCHANGE_FMT";
 
-inline constexpr const char* exchange_format_name(ExchangeFormat f) { return f == ExchangeFormat::f16 ? "f16" : "f32"; }
-inline constexpr std::size_t exchange_elem_bytes(ExchangeFormat f) { return f == ExchangeFormat::f16 ? 2 : 4; }
+inline constexpr const char* exchange_format_name(ExchangeFormat f) { return f == ExchangeFormat::f32 ? "f32" : f == ExchangeFormat::f16 ? "f16" : "bf16"; }
+inline constexpr std::size_t exchange_elem_bytes(ExchangeFormat f) { return f == ExchangeFormat::f32 ? 4 : 2; }
 inline constexpr std::size_t exchange_payload_bytes(ExchangeFormat f, std::size_t rows, std::size_t width) {
     return rows * width * exchange_elem_bytes(f);
 }
 
-// "f32" | "f16" (null / empty: f32). Anything else throws (bf16 is not offered: not measured).
+// "f32" | "f16" | "bf16" (null / empty: f32).
 inline ExchangeFormat parse_exchange_format(const char* raw) {
     if (raw == nullptr || *raw == 0) return ExchangeFormat::f32;
     const std::string_view v(raw);
     if (v == "f32") return ExchangeFormat::f32;
     if (v == "f16") return ExchangeFormat::f16;
-    throw std::invalid_argument(std::string(kExchangeFormatEnv) + " must be f32 or f16 (got '" + std::string(v) + "')");
+    if (v == "bf16") return ExchangeFormat::bf16;
+    throw std::invalid_argument(std::string(kExchangeFormatEnv) + " must be f32, f16 or bf16 (got '" + std::string(v) + "')");
 }
 
 struct ExchangeFormatChoice {
@@ -52,15 +56,16 @@ struct ExchangeFormatChoice {
 };
 
 // The one resolution of an engine: `raw` = the engine's lookup of kExchangeFormatEnv, `fast_policy` = the engine's
-// named FAST prefill policy is effective, `policy` = its name (reason text). f16 without the FAST policy throws.
+// named FAST prefill policy is effective, `policy` = its name (reason text). A 16-bit format without the FAST policy throws.
 inline ExchangeFormatChoice resolve_exchange_format(const char* raw, bool fast_policy, std::string_view policy) {
     ExchangeFormatChoice c;
     c.format = parse_exchange_format(raw);
-    if (c.format == ExchangeFormat::f16 && !fast_policy)
-        throw std::invalid_argument(std::string(kExchangeFormatEnv) + "=f16 changes logits: it needs the FAST prefill policy (" +
+    if (c.format != ExchangeFormat::f32 && !fast_policy)
+        throw std::invalid_argument(std::string(kExchangeFormatEnv) + "=" + exchange_format_name(c.format) +
+                                    " changes logits: it needs the FAST prefill policy (" +
                                     std::string(policy) + ")");
     c.reason = c.format == ExchangeFormat::f32 ? (raw == nullptr || *raw == 0 ? "default (exact FP32 partials)" : "explicit f32")
-                                               : "explicit f16 under " + std::string(policy) + " (bit-changing, gate required)";
+                                               : std::string("explicit ") + exchange_format_name(c.format) + " under " + std::string(policy) + " (bit-changing, gate required)";
     return c;
 }
 
@@ -69,8 +74,25 @@ inline ExchangeFormatChoice resolve_exchange_format(const char* raw, bool fast_p
 inline constexpr profile::Lever exchange_format_lever() {
     return {"tp2_exchange_fmt", kExchangeFormatEnv, "", {"", "", "", ""}, "f32", profile::Kind::bit_changing,
             {true, false, true, false}, {true, true, true, false}, "", "f32",
-            "TP2 prefill exchange element format: f32 exact; f16 FAST only (rounded partials, fixed rank-order sum)", false, {}, true,
-            {}, {{{"f32", "v1"}, {"f16", "v1"}}}};
+            "TP2 prefill exchange element format: f32 exact; f16 and bf16 FAST only (rounded partials, fixed rank-order sum)", false, {}, true,
+            {}, {{{"f32", "v1"}, {"f16", "v1"}, {"bf16", "rne-v1"}}}};
+}
+
+// Operate on words so host fixtures and the HIP packer use identical rounding.
+#if defined(__HIPCC__)
+__host__ __device__
+#endif
+inline constexpr std::uint16_t round_exchange_bf16(std::uint32_t word) noexcept {
+    const auto top = static_cast<std::uint16_t>(word >> 16U);
+    if ((word & 0x7fffffffU) > 0x7f800000U) return static_cast<std::uint16_t>(top | 0x0040U);
+    return numeric::bf16_bits::rne(word);
+}
+#if defined(__HIPCC__)
+__host__ __device__
+#endif
+inline constexpr bool exchange_bf16_overflow(std::uint32_t word) noexcept {
+    const auto magnitude = word & 0x7fffffffU;
+    return magnitude >= 0x7f7f8000U && magnitude < 0x7f800000U;
 }
 
 // One receipt line per prefill: format, messages, bytes per message, and the mean wire ms per message of the

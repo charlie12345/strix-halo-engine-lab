@@ -5,6 +5,7 @@
 #include "inkling2_mini_dspark_context.hpp"
 #include "inkling2_mini_resident_decoder.hpp"
 #include "ops/glu/swiglu_rows.hpp"
+#include "strix/spec/draft/pick_confidence.hpp"
 
 #include <memory>
 
@@ -134,6 +135,9 @@ public:
     }
 
     void accept(std::span<const std::uint32_t> emitted) override { controller_.accept(emitted); }
+    void price_verify(const spec::Arbiter& arbiter, std::uint64_t context, double draft_ms) override {
+        controller_.price_verify(arbiter, context, draft_ms);
+    }
 
 private:
     // Context is caught up lazily from the target, including lookup-only and
@@ -260,6 +264,11 @@ private:
             project(latent_.data(), rank, 1U, folded_.data(), kOutputVocabulary, correction_.data(), false);
             transform(kOutputVocabulary, ComposeHead{scores, correction_.data(), bias_.data(), kLogitSoftcap});
             pick(scores, next);
+            // The pick's probability over its softcapped row: the confidence of the shared row prior.
+            transform(kConfidenceChunks, spec::pick_confidence::PickConfidencePartials{
+                scores, kOutputVocabulary, spec::pick_confidence::kChunk, pick_partials_.data()});
+            transform(1U, spec::pick_confidence::PickConfidence{scores, next, pick_partials_.data(), kOutputVocabulary,
+                                                                kConfidenceChunks, pick_confidence_.data() + j});
         }
     }
 
@@ -286,8 +295,9 @@ private:
         for (unsigned layer = 0; layer < D::layers; ++layer) run_layer(layer, anchor);
         enqueue_proposals(request.k, token);
         proposals.resize(request.k);
-        confidence.clear();
+        confidence.resize(request.k);
         mini_gpu::copy(proposals.data(), picks_.data(), request.k * sizeof(std::uint32_t), mini_gpu::device_to_host, stream_);
+        mini_gpu::copy(confidence.data(), pick_confidence_.data(), request.k * sizeof(float), mini_gpu::device_to_host, stream_);
         mini_gpu::copy(&completed_failure_, failure_.data(), sizeof(completed_failure_), mini_gpu::device_to_host, stream_);
         mini_gpu::synchronize(stream_);
         if (completed_failure_ || std::ranges::any_of(proposals, [](unsigned id) { return id >= kOutputVocabulary; }))
@@ -321,6 +331,8 @@ private:
     mini_gpu::Buffer<head_argmax::Pick> pick_scratch_;
 #endif
     mini_gpu::Buffer<std::uint32_t> picks_;
+    static constexpr unsigned kConfidenceChunks = spec::pick_confidence::chunks(kOutputVocabulary);
+    mini_gpu::Buffer<float> pick_partials_{std::size_t{2U} * kConfidenceChunks}, pick_confidence_{std::size_t{max_drafts}};
     unsigned completed_failure_{};
     bool failed_{};
 };

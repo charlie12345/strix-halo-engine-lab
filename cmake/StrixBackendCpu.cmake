@@ -57,6 +57,11 @@ if(BUILD_TESTING)
     endif()
     strix_target_warnings(strix-cpu-routed-expert-tests)
     add_test(NAME strix-cpu-routed-expert-tests COMMAND strix-cpu-routed-expert-tests)
+    add_test(NAME strix-cpu-routed-expert-doorbell-tests COMMAND strix-cpu-routed-expert-tests)
+    set_tests_properties(strix-cpu-routed-expert-doorbell-tests PROPERTIES
+                         ENVIRONMENT "STRIX_CPU_EXPERT_ATOMIC_DOORBELL=1")
+    set_tests_properties(strix-cpu-routed-expert-tests strix-cpu-routed-expert-doorbell-tests
+                         PROPERTIES RESOURCE_LOCK cpu-expert-synthetic-tables)
 endif()
 
 # Microbench of the executor (not a test): scripts/bench/residency/cpu_expert_bench.cpp

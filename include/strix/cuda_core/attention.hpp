@@ -211,6 +211,14 @@ cudaError_t attention_decode_prepared_f16x2(const AttentionDims& d, const Prepar
                                              const float* q, const __half* k, const __half* v,
                                              std::uint32_t pos, float* out, cudaStream_t stream,
                                              const std::uint32_t* device_position = nullptr);
+// Same input contract with position-canonical split-K. Supply disjoint,
+// 16-byte aligned FP32 workspace of decode_split_capacity(max_positions,
+// window) * heads * (head_dim + 2) floats. The merge introduces a FAST identity.
+cudaError_t attention_decode_prepared_split_f16x2(const AttentionDims& d, const PreparedBf16Flash& prepared,
+                                                   const float* q, const __half* k, const __half* v,
+                                                   std::uint32_t pos, float* out, float* partial, std::size_t partial_floats,
+                                                   cudaStream_t stream, const std::uint32_t* device_position = nullptr);
+
 
 // DECODE schedule of the prepared D128 GQA binding (FAST class, NOT bitwise equal to attention_prefill_prepared_bf16):
 // one row at the DEVICE position *device_position, same operands, mask, relative bias and sink as the prepared flash.

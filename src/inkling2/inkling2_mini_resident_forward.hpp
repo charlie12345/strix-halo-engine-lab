@@ -1,5 +1,7 @@
 #pragma once
 
+#include "exec/hip_decode_small_ops.hpp"
+
 #include "inkling2_mini_calibration.hpp"
 #include "inkling2_mini_dspark_taps.hpp"
 #include "inkling2_mini_messages.hpp"
@@ -155,10 +157,10 @@ public:
 
     // Packed independent lanes reuse the exact same model stage walk and
     // row-wise projections. Only the stateful operator bindings split by lane.
-    template <class Start, class Finalize, class Validate>
+    template <class Start, class Finalize, class Validate, class Submit = std::nullptr_t>
     void append_batch(std::span<const MiniResidentAppendGroup> groups, unsigned rows,
                       MiniConstRows embeddings, MiniMutableRows output, Start start,
-                      Finalize finalize, Validate validate) {
+                      Finalize finalize, Validate validate, Submit submit = nullptr) {
         const auto activation_elements = mini_resident_activation_elements(rows);
         const auto image_elements = activation_elements / kMiniResidentImages;
         if (embeddings.size() != image_elements || output.size() != image_elements ||
@@ -171,7 +173,9 @@ public:
         }
         if (remaining) throw std::invalid_argument("incomplete Mini batch rows");
         MiniResidentSessionState::append_batch(groups, [&] { backend_.finish(); }, [&] {
-            run_batch(groups, rows, embeddings, output, start);
+            const auto work = [&] { run_batch(groups, rows, embeddings, output, start); };
+            if constexpr (std::is_same_v<Submit, std::nullptr_t>) work();
+            else submit(work);
             finalize(MiniConstRows(output));
         }, validate);
     }
@@ -276,15 +280,31 @@ private:
             } else {
                 capture_calibration(MiniCalibrationInput::query, physical, query, true);
             }
-            if constexpr (Batched) backend_.attention_batch(visit, visit_groups_, query, key, value, operator_output_);
-            else backend_.attention(visit, chunk_, query, key, value, visit_state_, operator_output_);
-            convolve(visit, MiniConvolutionStream::attention, operator_output_, residual_);
-            if (starts_residual_block(visit)) {
+            const bool block_start = starts_residual_block(visit);
+            // One decode row with no convolution tape: the backend may run the output projection, its round, the
+            // attention post convolution and the residual add as one launch (attention_tail, the mirror of moe_tail).
+            bool tailed = false, attended = false;
+            if constexpr (!Batched && requires { backend_.attention_tail_enabled(); }) {
+                const auto path = static_cast<unsigned>(MiniConvolutionStream::attention);
+                if (chunk_.rows == 1U && visit_state_.tape[path].empty() && backend_.attention_tail_enabled()) {
+                    tailed = backend_.attention_tail(visit, chunk_, query, key, value, visit_state_, operator_output_,
+                                                     visit_state_.history[path], residual_,
+                                                     block_start ? MiniConstRows{} : MiniConstRows(hidden_));
+                    attended = true;
+                }
+            }
+            if (!attended) {
+                if constexpr (Batched) backend_.attention_batch(visit, visit_groups_, query, key, value, operator_output_);
+                else backend_.attention(visit, chunk_, query, key, value, visit_state_, operator_output_);
+            }
+            if (block_start) {
+                if (!tailed) convolve(visit, MiniConvolutionStream::attention, operator_output_, residual_);
                 const auto block = block_storage_[block_count_];
                 backend_.copy(MiniConstRows(hidden_), block);
                 blocks_[block_count_++] = block;
-            } else {
-                backend_.add(MiniConstRows(residual_), MiniConstRows(hidden_), residual_, false);
+            } else if (!tailed) {
+                convolve_add(visit, MiniConvolutionStream::attention, operator_output_, residual_, hidden_,
+                             residual_, true, false);
             }
 
             residual_read(residual_, "attn_res.mlp_queries." + std::to_string(physical), 1);
@@ -299,8 +319,8 @@ private:
                 }
             }
             backend_.moe(visit, MiniConstRows(attention_input_[0]), operator_output_);
-            convolve(visit, MiniConvolutionStream::moe, operator_output_, readout_[0]);
-            backend_.add(MiniConstRows(residual_), MiniConstRows(readout_[0]), hidden_, true);
+            convolve_add(visit, MiniConvolutionStream::moe, operator_output_, readout_[0], residual_, hidden_,
+                         false, true);
         }
 
     private:
@@ -379,6 +399,27 @@ private:
                 record_tape(input, visit_state_.tape[path]);
                 backend_.convolve(visit, stream, input, visit_state_.history[path], output);
             }
+        }
+
+        void convolve_add(LayerVisit visit, MiniConvolutionStream stream, MiniConstRows input,
+                          MiniMutableRows convolution, MiniConstRows residual, MiniMutableRows sum,
+                          bool convolution_first, bool round_sum) {
+            const auto try_fused = [&] {
+                if constexpr (!Batched && requires {
+                    backend_.try_convolve_add(visit, stream, input, visit_state_.history[0], convolution, residual, sum,
+                                              convolution_first, round_sum);
+                }) {
+                    const auto path = static_cast<unsigned>(stream);
+                    return visit_state_.tape[path].empty() &&
+                           backend_.try_convolve_add(visit, stream, input, visit_state_.history[path], convolution,
+                                                     residual, sum, convolution_first, round_sum);
+                }
+                return false;
+            };
+            exec::hip_decode::submit_convolve_add(try_fused, [&] { convolve(visit, stream, input, convolution); }, [&] {
+                if (convolution_first) backend_.add(MiniConstRows(convolution), residual, sum, round_sum);
+                else backend_.add(residual, MiniConstRows(convolution), sum, round_sum);
+            });
         }
 
         // Convolution tape of a staged append (bound only for verify windows): row r of the stream input goes to

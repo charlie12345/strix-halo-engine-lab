@@ -3,7 +3,7 @@ if(TARGET strix_cohort_session AND TARGET strix_qwen35_hip_engine)
     set_target_properties(strix-hip-qwen35-serve PROPERTIES
         LINKER_LANGUAGE HIP HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
     target_compile_features(strix-hip-qwen35-serve PRIVATE cxx_std_20)
-    target_link_libraries(strix-hip-qwen35-serve PRIVATE strix_qwen35_hip_engine strix_cohort_session)
+    target_link_libraries(strix-hip-qwen35-serve PRIVATE strix_qwen35_hip_engine strix_cohort_session strix_device strix_dist)
     strix_target_warnings(strix-hip-qwen35-serve)
 
     # Concurrency A/B and solo-token parity of the same packed cohort (token-id workloads, no tokenizer, no HTTP).

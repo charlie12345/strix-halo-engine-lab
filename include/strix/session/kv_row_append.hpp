@@ -497,7 +497,7 @@ public:
         if constexpr (requires { backend.try_step_graph(chunk, work); }) {
             // A discarded capture never wrote state. Once graph submission is
             // attempted, failure retires the session just like eager completion.
-            // A staged (speculative) append keeps its checkpoints: eager only.
+            // A staged append keeps its checkpoints and uses the separate window hook below.
             try {
                 if (!stage && backend.try_step_graph(chunk, work)) {
                     complete();
@@ -532,13 +532,11 @@ public:
                           !spans_overlap(tape_, histories) && !spans_overlap(tape_, kv_checkpoint);
         try {
             taping_ = tape ? chunk.rows : 0U;
-            // A taped staged window may replay a captured window program: the checkpoints above stay eager (their
-            // addresses depend on the position), the work is position-independent once the backend reads the window's
-            // positions and ids from its device descriptor. `tape` is passed so a program captured with its tape
-            // copies replays only for a window that records them too. Declined: the work runs eagerly.
+            // Window replay starts after the checkpoints. The binding receives the tape mode so its program
+            // writes exactly the state required by this append and the subsequent commit or rollback.
             bool graphed = false;
             if constexpr (requires { backend.try_window_graph(chunk, work, tape); }) {
-                if (tape) graphed = backend.try_window_graph(chunk, work, tape);
+                if (stage) graphed = backend.try_window_graph(chunk, work, tape);
             }
             if (!graphed) work();
             taping_ = 0U;

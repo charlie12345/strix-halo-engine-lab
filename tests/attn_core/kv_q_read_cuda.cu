@@ -26,7 +26,7 @@ struct Runtime {
 };
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) return 77;
     cudaDeviceProp prop{};
@@ -38,7 +38,14 @@ int main() {
     const bool fp8 = supports_native(caps, lp::MatrixClass::fp8_e4m3);
     const bool fp4 = supports_native(caps, lp::MatrixClass::nvfp4) &&
                      strix::cuda::arch::native_nvfp4_status() == cudaSuccess;
+    if (argc == 2 && std::strcmp(argv[1], "--bench-int8") == 0) {
+        if (!int8) return 77;
+        kv_q_cases::benchmark_token_int8<Runtime>(lp::MatrixClass::int8);
+        return 0;
+    }
     const bool pass =
+        kv_q_cases::exercise<Runtime>(lp::kv_q::fp16, lp::MatrixClass::fp16, supports_native(caps, lp::MatrixClass::fp16)) &&
+        kv_q_cases::exercise<Runtime>(lp::kv_q::int8_token, lp::MatrixClass::int8, int8) &&
         kv_q_cases::exercise<Runtime>(lp::kv_q::int8_g16, lp::MatrixClass::int8, int8) &&
         kv_q_cases::exercise<Runtime>(lp::kv_q::int4_g16, lp::MatrixClass::iu4, false) &&
         kv_q_cases::exercise<Runtime>(lp::kv_q::fp8_token, lp::MatrixClass::fp8_e4m3, fp8) &&

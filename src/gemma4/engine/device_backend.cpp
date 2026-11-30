@@ -180,6 +180,11 @@ public:
         // g4-wmma-pf-v2. Every other route (a8, EXL3 wmma or exact core order, any later identity) keeps one call per stream.
         prefill_batch_ = prefill_ && !exl3_pack && !exl3_wmma &&
                          (wmma_route ? route == "v1" || route == "v2" : linears == prefill::Linears::exact);
+        // Experimental grouping for the canonical a8 and EXL3 exact-core paths. A group keeps each
+        // segment on its own attention geometry and every grouped linear on its many-row form.
+        const char* groups = strix::envcfg::lookup_unrecorded("STRIX_SERVE_PREFILL_GROUP");
+        const bool wide_candidate = (a8_route && !exl3_pack) || (exl3_pack && linears == prefill::Linears::exact);
+        wide_prefill_batch_ = prefill_ && wide_candidate && groups && std::string_view(groups) == "auto";
         // Verify the executor's actual resolved arithmetic before exposing support.
         input_continuation_ = continuation == NativeInputContinuation::exact_g4_v1 && target_ &&
             target_->stats().identity == arithmetic_id && !target_->stats().a8 && prefill_matches_decode_;
@@ -190,8 +195,8 @@ public:
             policy.set("reason",inspect ? "inspection-only; executor not created" : "exact route; eager rollback copies");
             metadata_.set("native_input_continuation",policy);
         }
-        metadata_.set("prefill_batch",prefill_batch_);
-        if (prefill_ && !prefill_batch_) std::cerr << "gemma4 prefill batching off on this route (one call per stream)\n";
+        metadata_.set("prefill_batch",prefill_batch_supported());
+        if (prefill_ && !prefill_batch_supported()) std::cerr << "gemma4 prefill batching off on this route (one call per stream)\n";
     }
     bool input_continuation_supported() const override { return input_continuation_; }
     std::optional<memory::Payload> native_buffer_payload() const override {
@@ -233,7 +238,15 @@ public:
             return n;
         } catch(const std::overflow_error&) {return {};}
     }
-    bool prefill_batch_supported() const override { return prefill_batch_; }
+    bool prefill_batch_supported() const override { return prefill_batch_ || wide_prefill_batch_; }
+    std::uint32_t prefill_batch_class(std::size_t rows, HiddenDemand hidden) const override {
+        if (wide_prefill_batch_) {
+            // A lone last-committed read may narrow the draft tail and use the one-row linears.
+            // Keep the identical hidden bytes by leaving such a chunk on its own pass.
+            return rows > 8U && hidden == HiddenDemand::none ? 1U : 0U;
+        }
+        return Backend::prefill_batch_class(rows, hidden);
+    }
     // STRIX_G4_PREFILL_CHUNK (64..512, a multiple of 64; default 512): prompt rows per prefill chunk. Linears are
     // row-independent and canonical attention reads committed keys exactly as the overlay, so chunk ends do not
     // change bytes (checked by state/logits digests); shorter chunks fill the two-node pipeline sooner.
@@ -340,7 +353,7 @@ private:
     strix::serve::Json metadata_;
     std::unique_ptr<gpu::DeviceTarget> target_;
     std::unique_ptr<prefill::DevicePrefill> prefill_;
-    bool prefill_matches_decode_ = false, prefill_batch_ = false, input_continuation_ = false;
+    bool prefill_matches_decode_ = false, prefill_batch_ = false, wide_prefill_batch_ = false, input_continuation_ = false;
     bool defer_prefill_draft_hidden_ = false;
     gpu::Buffer head_input_, head_output_, head_failure_, head_scratch_;
 };

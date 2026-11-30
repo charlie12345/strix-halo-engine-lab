@@ -43,6 +43,8 @@ struct NvMma {
             float acc[4]{};
             if constexpr (F == lp::Format::bf16) {
                 ptx::mma_bf16(acc, af[0], af[1], af[2], af[3], bf[0], bf[1]);
+            } else if constexpr (F == lp::Format::fp16) {
+                ptx::mma_f16(acc, af[0], af[1], af[2], af[3], bf[0], bf[1]);
             } else if constexpr (F == lp::Format::int8) {
                 int dots[4];
                 ptx::mma_s8_seeded(dots, af[0], af[1], af[2], af[3], bf[0], bf[1], 0);
@@ -175,7 +177,7 @@ inline constexpr bool supports_native(lp::DeviceCaps caps, lp::MatrixClass matri
 #if defined(STRIX_CUDA_NATIVE_NVFP4)
     if (matrix == lp::MatrixClass::nvfp4) return caps.device == lp::Device::sm_120;
 #endif
-    return matrix == lp::MatrixClass::bf16 || matrix == lp::MatrixClass::int8 || matrix == lp::MatrixClass::fp8_e4m3;
+    return matrix == lp::MatrixClass::bf16 || matrix == lp::MatrixClass::fp16 || matrix == lp::MatrixClass::int8 || matrix == lp::MatrixClass::fp8_e4m3;
 }
 
 namespace detail {
@@ -185,11 +187,13 @@ inline cudaError_t admit(const lp::Resolution<lp::KvQReadContract>& resolution, 
     const auto& contract = resolution.candidate.contract;
     const auto matrix = resolution.candidate.matrix;
     const bool fallback = resolution.body == lp::Body::dequant_bf16;
-    if (resolution.candidate.minimum_tier == lp::Tier::exact && (fallback || !lp::exact_storage(contract)))
+    if (resolution.candidate.minimum_tier == lp::Tier::exact && (fallback || contract.k.format == lp::Format::fp16 || contract.v.format == lp::Format::fp16 ||
+        !lp::exact_storage(contract)))
         return cudaErrorNotSupported;
     format = fallback ? lp::Format::bf16 : contract.k.format;
     if (!fallback && (resolution.body != lp::Body::native || !kv::native_contract(contract, format) ||
         !((format == lp::Format::bf16 && matrix == lp::MatrixClass::bf16) ||
+          (format == lp::Format::fp16 && matrix == lp::MatrixClass::fp16) ||
           (format == lp::Format::int8 && matrix == lp::MatrixClass::int8) ||
           (format == lp::Format::fp8_e4m3 && matrix == lp::MatrixClass::fp8_e4m3) ||
           (format == lp::Format::nvfp4 && matrix == lp::MatrixClass::nvfp4)))) return cudaErrorNotSupported;
@@ -207,7 +211,7 @@ inline cudaError_t admit_kernel(auto kernel, lp::Format format, const cudaDevice
     if (const auto err = cudaFuncGetAttributes(&attributes, kernel); err != cudaSuccess) return err;
     if ((format == lp::Format::fp8_e4m3 && attributes.binaryVersion < 89) ||
         (format == lp::Format::nvfp4 && attributes.binaryVersion < 120) ||
-        (format == lp::Format::int8 && attributes.binaryVersion < 80)) return cudaErrorNotSupported;
+        ((format == lp::Format::int8 || format == lp::Format::fp16) && attributes.binaryVersion < 80)) return cudaErrorNotSupported;
     if (attributes.sharedSizeBytes > prop.sharedMemPerBlock ||
         bytes > prop.sharedMemPerBlock - attributes.sharedSizeBytes) {
         if (attributes.sharedSizeBytes > prop.sharedMemPerBlockOptin ||
@@ -235,6 +239,7 @@ inline cudaError_t enqueue(const lp::KvQReadArgs& args, const lp::Resolution<lp:
     const auto kernel = format == lp::Format::nvfp4 ? detail::read_kernel<lp::Format::nvfp4> :
                         format == lp::Format::fp8_e4m3 ? detail::read_kernel<lp::Format::fp8_e4m3> :
                         format == lp::Format::int8 ? detail::read_kernel<lp::Format::int8> :
+                        format == lp::Format::fp16 ? detail::read_kernel<lp::Format::fp16> :
                                                      detail::read_kernel<lp::Format::bf16>;
     if (const auto err = detail::admit_kernel(kernel, format, prop, bytes); err != cudaSuccess) return err;
     const dim3 blocks(kv::tiles(static_cast<unsigned>(args.query_rows)), static_cast<unsigned>(args.query_heads));
@@ -272,6 +277,7 @@ public:
         const auto kernel = format == lp::Format::nvfp4 ? detail::tiled_lanes_kernel<lp::Format::nvfp4> :
                             format == lp::Format::fp8_e4m3 ? detail::tiled_lanes_kernel<lp::Format::fp8_e4m3> :
                             format == lp::Format::int8 ? detail::tiled_lanes_kernel<lp::Format::int8> :
+                        format == lp::Format::fp16 ? detail::tiled_lanes_kernel<lp::Format::fp16> :
                                                          detail::tiled_lanes_kernel<lp::Format::bf16>;
         const auto shared = kv::detail::shared_bytes(shape.value_dim) - sizeof(kv::detail::Scratch);
         if (const auto err = detail::admit_kernel(kernel, format, prop, shared); err != cudaSuccess) return err;

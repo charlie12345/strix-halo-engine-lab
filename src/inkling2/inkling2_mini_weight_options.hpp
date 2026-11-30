@@ -39,6 +39,7 @@ struct MiniWeightOptions {
     const weight::WeightLoadPolicy* qualify{};
     bool qualify_decode_only{};
     bool require_decode_pack{};  // explicit --qualify-decode-weights, never a profile default
+    bool governed_sp4{};  // automatic SP4 arm, whose gate applies to one pack identity
     bool lowbit_turbo{};  // resolved from the shared profile lever
 };
 
@@ -198,11 +199,13 @@ inline void apply_mini_lowbit_head(MiniWeightOptions& options, const profile::Re
                                            hip ? "FAST and TURBO only" : "HIP gfx1151 only", std::cerr);
         return;
     }
+    const bool explicit_arm = mini_lowbit_head_explicit(*tier.find(kMiniLowBitHead));
     const bool other_arm = options.qualify != nullptr || options.qualify_q8 || options.lowbit_turbo || options.disable_q8;
-    if (other_arm && !mini_lowbit_head_explicit(*tier.find(kMiniLowBitHead))) return;
+    if (other_arm && !explicit_arm) return;
     if (other_arm) throw std::invalid_argument("STRIX_INK_LOWBIT_HEAD combines with no other weight arm");
     options.qualify = policy;
     options.qualify_decode_only = true;
+    options.governed_sp4 = !explicit_arm && policy == &weight::kAttentionHeadSP4TPolicy;
 }
 
 inline bool mini_may_load_lowbit_row(profile::Name tier, const MiniWeightOptions& options,
@@ -272,11 +275,13 @@ bool parse_mini_weight_option(MiniWeightOptions& options, std::string_view argum
     } else if (native && argument == "--qualify-q8") {
         options.qualify_decode_only = false;
         options.require_decode_pack = false;
+        options.governed_sp4 = false;
         options.qualify_q8 = true;
         options.qualify = &weight::kAttentionHeadQ8Policy;
     } else if (native && (argument == "--qualify-weights" || argument == "--qualify-decode-weights")) {
         options.qualify_decode_only = argument == "--qualify-decode-weights";
         options.require_decode_pack = options.qualify_decode_only;
+        options.governed_sp4 = false;
         const std::string_view key(value());
         options.qualify = weight::find_weight_load_policy(key, kMiniQualifiablePolicies);
         const bool strixpack = options.qualify && weight::is_strixpack_storage(options.qualify->target);
@@ -698,10 +703,10 @@ struct MiniArmOrder {
     return mini_block_arm(tier).by_default && (hip || mini_arm_order(hip).block_first);
 }
 
-// STRIX_MOE_TAIL, the R1 MoE tail of the packed one-row route: one read for both backends, its default per backend as
-// data. HIP: on (EXACT receipt, docs/optimizations.md#inkling2-hip-bank-tail; "0" turns it off). CUDA: off, an opt-in of
-// the step program without a receipt (a leading '1' turns it on, as before).
-inline constexpr bool kMiniMoeTailDefault = kMiniBuildBackend == "hip";
+// STRIX_MOE_TAIL, the R1 MoE tail of the packed one-row route: one read for both backends, on by default on both ("0"
+// turns it off). HIP: EXACT receipt, docs/optimizations.md#inkling2-hip-bank-tail. CUDA: RTX PRO receipt 11-30 (EXACT
+// ids equal, decode +1..2 % plain and with the default drafter).
+inline constexpr bool kMiniMoeTailDefault = true;
 inline bool mini_moe_tail_switch(bool hip_default = kMiniMoeTailDefault) {
     return strix::envcfg::flag("STRIX_MOE_TAIL", hip_default,
                                hip_default ? strix::EnvFlagMatch::exact : strix::EnvFlagMatch::first_character);
@@ -911,6 +916,14 @@ inline profile::Entry mini_decode_lowbit_head(MiniWeightOptions& options, std::s
     return *entry;
 }
 
+// Both entry points price the request's prompt plus its generation budget, as one logical lane.
+inline profile::Entry mini_request_lowbit_head(MiniWeightOptions& options, std::string_view device,
+                                              const MiniPromptExecution& run, std::uint64_t prompt,
+                                              std::uint32_t positions, bool hip) {
+    return mini_decode_lowbit_head(options, device, {positions, 1U},
+                                   mini_request_prompt_execution(run, prompt, positions), hip);
+}
+
 // The CUDA decode attention split (kMiniDecodeSplit) in the instance's decode regime, the rule of the SP4 column above:
 // the command line and the gate resolve it over their weight extent (prompt + generated positions, one lane); the column
 // runs only where a decode row of kMiniLadder measured a gain on the device, elsewhere the tier below (builtin "0"), the
@@ -957,10 +970,21 @@ inline std::optional<profile::Decline> mini_lowbit_head_decline(const MiniWeight
 }
 
 // The run's resolution (receipt, fingerprint) states the decode-regime cell that loaded, not the prompt regime's.
-inline void mini_record_decode_entry(profile::Resolution& receipt, const profile::Entry& decoded) {
+inline void mini_record_decode_entry(profile::Resolution& receipt, profile::Entry decoded,
+                                     std::string_view pack_decline = {}) {
     if (decoded.lever == nullptr) return;
-    for (auto& recorded : receipt.entries)
-        if (recorded.lever == decoded.lever) recorded = decoded;
+    if (!pack_decline.empty()) {
+        decoded.requested = decoded.value;
+        decoded.value = decoded.lever->builtin;
+        decoded.status = profile::Status::off;
+        decoded.reason = pack_decline;
+        decoded.ladder.clear();
+    }
+    for (auto& recorded : receipt.entries) {
+        if (recorded.lever != decoded.lever) continue;
+        recorded = std::move(decoded);
+        return;
+    }
 }
 
 inline const char* mini_profile_name(profile::Name tier) {
@@ -1024,6 +1048,27 @@ inline MiniLowBitRows open_mini_weight_pack(const std::string& file, const weigh
     return rows;
 }
 
+struct MiniLowBitPackSource {
+    std::string path;
+    const weight::Digest256* identity{};
+};
+
+inline MiniLowBitPackSource mini_lowbit_pack_source(const std::string& model, const MiniWeightOptions& options,
+                                                   const char* supplied) {
+    const bool measured = !options.qualify && !options.qualify_q8;
+    if (supplied && *supplied) {
+        const auto* identity = measured ? &kMiniLowBitPackIdentity :
+                               options.governed_sp4 ? &kMiniSp4AttnPackIdentity : nullptr;
+        return {supplied, identity};
+    }
+    const auto dir = std::filesystem::path(model).parent_path();
+    if (measured) return {(dir / kMiniLowBitPackFile).string(), &kMiniLowBitPackIdentity};
+    if (options.qualify_decode_only && options.qualify != nullptr &&
+        weight::same_id(options.qualify->id, weight::kAttentionHeadSP4TPolicy.id))
+        return {(dir / kMiniSp4AttnPackFile).string(), &kMiniSp4AttnPackIdentity};
+    return {};
+}
+
 inline weight::WeightLoadPlan mini_plain_weight_fallback(profile::Name tier, const MiniWeightOptions& options,
                                                         const weight::WeightLoadScope& scope,
                                                         weight::WeightLoadExtent extent, std::string_view reason) {
@@ -1032,6 +1077,7 @@ inline weight::WeightLoadPlan mini_plain_weight_fallback(profile::Name tier, con
     incumbent.qualify_q8 = false;
     incumbent.qualify_decode_only = false;
     incumbent.require_decode_pack = false;
+    incumbent.governed_sp4 = false;
     incumbent.lowbit_turbo = false;
     auto plan = resolve_mini_resident_weight_load(tier, incumbent, scope, extent);
     plan.reason = reason;

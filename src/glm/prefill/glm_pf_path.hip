@@ -370,7 +370,7 @@ public:
     }
 
     void moe(const MoeLayerWeights& w, const CallCtx& c, const float* x, const std::uint32_t* ids, const float* wts, float* y) override {
-        const unsigned R = rows(c), I = I_;
+        const unsigned R = rows_any(c), I = I_;
         if (tb_ == TierB::gemv && xmoe_ws_ != nullptr && c.flag != nullptr && exact_moe::device_plan(R)) {
             // Device plan: no route download, host grouping or plan upload. The layer's expert table is kept in
             // pinned host memory and copied in stream order into the workspace table slot.
@@ -481,7 +481,7 @@ public:
     }
 
     void dense(const Mlp& m, const CallCtx& c, const float* x, unsigned I, float* y) override {
-        const unsigned R = rows(c);
+        const unsigned R = rows_any(c);
         linear(c, m.gate, x, ta_big(R, I), R, kHidden, I);
         linear(c, m.up, x, tb_big(R, I), R, kHidden, I);
         D::swiglu(ta_big(R, I), tb_big(R, I), tc_big(R, I), static_cast<std::size_t>(R) * I, c.stream);
@@ -492,17 +492,24 @@ public:
     void linear_exact(const Linear& l, const CallCtx& c, const float* x, float* y,
                       unsigned K, unsigned N) const override {
         if (!exact_linears()) throw std::logic_error("MTP prefill requires the exact gemv identity");
-        linear(c, l, x, y, rows(c), K, N);
+        linear(c, l, x, y, rows_any(c), K, N);
     }
 
 private:
+    // Attention (kda / dsa): a call is consecutive positions of ONE slot (the engine calls it per slot run of a
+    // grouped prompt pass). Row-local work (moe / dense / linears) takes the rows of several slots: a row's bits do not
+    // depend on the other rows of the call (exact MoE / exact linears / gemv blocks, the contracts above).
     unsigned rows(const CallCtx& c) const {
-        const auto R = static_cast<unsigned>(c.rows.size());
-        if (R == 0 || R > Rmax_) throw std::invalid_argument("glm pf path: rows per chunk");
-        if (c.spec) throw std::logic_error("glm pf path: prefill chunks are plain rows");
+        const auto R = rows_any(c);
         for (unsigned r = 1; r < R; ++r)
             if (c.rows[r].slot != c.rows[0].slot || c.rows[r].pos != c.rows[0].pos + r)
                 throw std::invalid_argument("glm pf path: a chunk is consecutive positions of one slot");
+        return R;
+    }
+    unsigned rows_any(const CallCtx& c) const {
+        const auto R = static_cast<unsigned>(c.rows.size());
+        if (R == 0 || R > Rmax_) throw std::invalid_argument("glm pf path: rows per chunk");
+        if (c.spec) throw std::logic_error("glm pf path: prefill chunks are plain rows");
         return R;
     }
     // Tier B by identity: pinned WMMA over the chunk, or strix_gemv R = 1 per row.

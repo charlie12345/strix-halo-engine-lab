@@ -963,6 +963,7 @@ struct CudaEngine::Impl {
         std::uint32_t* parity = nullptr;     // [slot]
         SlotDev dev{};
         std::uint32_t *accept = nullptr;
+        std::uint32_t eager_groups = 0;
         strix::session::SlotBook book;  // lengths, batch layout, per-group commit (shared: strix/session/slot_book.hpp)
         std::vector<cc::GdnCommitLayer> cl;
         std::unordered_map<std::uint32_t, Graph> graphs;
@@ -1155,9 +1156,12 @@ struct CudaEngine::Impl {
         if (auto_commit) CK(cc::gdn_commit_slots(gd, ss.cl.data(), static_cast<std::uint32_t>(ss.cl.size()), groups, tab, nullptr, false, s));
     }
 
-    RowsOut forward_slots(const SlotRows* g, std::uint32_t n, const std::uint32_t* tokens, LogitRows want, bool auto_commit) {
+    RowsOut forward_slots(const SlotRows* g, std::uint32_t n, const std::uint32_t* tokens, LogitRows want,
+                          bool auto_commit, std::uint32_t eager_groups) {
         if (ss.n == 0) throw std::runtime_error("forward_slots: configure_slots first");
         if (n == 0 || n > RM) throw std::runtime_error("forward_slots: 1..32 groups");
+        if (eager_groups > n || (auto_commit && eager_groups != 0U))
+            throw std::invalid_argument("forward_slots: invalid eager groups");
         StepUpload in{};
         in.groups = {};
         std::vector<strix::session::SlotRows> want_groups(n);
@@ -1211,7 +1215,13 @@ struct CudaEngine::Impl {
             trunk_slots(rows, n, want, auto_commit);
             last_nodes = 0;
         }
-        ss.book.finish(auto_commit);
+        if (eager_groups != 0U) {
+            std::array<std::uint32_t, RM> keep{};
+            for (std::uint32_t i = 0; i < eager_groups; ++i) keep[i] = plan[i].rows;
+            commit_slot_state(std::span(keep).first(n), false);
+        }
+        ss.eager_groups = eager_groups;
+        ss.book.finish_eager(auto_commit ? n : eager_groups);
         RowsOut o;
         o.logits = want == LogitRows::none ? nullptr : logits;
         o.top = want == LogitRows::none ? nullptr : d_top;
@@ -1220,23 +1230,27 @@ struct CudaEngine::Impl {
         return o;
     }
 
+    void commit_slot_state(std::span<const std::uint32_t> keep, bool partial) {
+        const auto groups = static_cast<std::uint32_t>(keep.size());
+        CK(cudaMemcpyAsync(ss.accept, keep.data(), keep.size_bytes(), cudaMemcpyHostToDevice, s));
+        CK(cc::gdn_commit_slots(gd, ss.cl.data(), static_cast<std::uint32_t>(ss.cl.size()), groups, slot_table(), ss.accept,
+                                partial, s));
+        CK(cudaStreamSynchronize(s));
+    }
+
     void commit_slots(const std::uint32_t* accept) {
         ss.book.check_accept(accept);
         const auto& last = ss.book.pending();
-        const auto last_groups = static_cast<std::uint32_t>(last.size());
-        bool partial = false;
-        std::uint32_t any = 0;
-        for (std::uint32_t i = 0; i < last_groups; ++i) {
+        bool partial = false, any = false;
+        std::array<std::uint32_t, RM> keep{};
+        for (std::size_t i = 0; i < last.size(); ++i) {
             partial = partial || (accept[i] > 0 && accept[i] < last[i].rows);
-            any += accept[i];
+            any = any || accept[i] != 0U;
+            keep[ss.eager_groups + i] = accept[i];
         }
-        if (any) {
-            CK(cudaMemcpyAsync(ss.accept, accept, last_groups * 4, cudaMemcpyHostToDevice, s));
-            CK(cc::gdn_commit_slots(gd, ss.cl.data(), static_cast<std::uint32_t>(ss.cl.size()), last_groups, slot_table(), ss.accept,
-                                    partial, s));
-            CK(cudaStreamSynchronize(s));  // `accept` is pageable host memory
-        }
+        if (any) commit_slot_state(std::span(keep).first(ss.eager_groups + last.size()), partial);
         ss.book.commit(accept);
+        ss.eager_groups = 0;
     }
 
     // ============================================================ large-M prefill (see cuda_engine.hpp prefill())
@@ -2468,8 +2482,9 @@ std::uint32_t CudaEngine::slot_committed(std::uint32_t slot) const {
 }
 void CudaEngine::reset_slot(std::uint32_t slot) { p_->reset_slot(slot); }
 void CudaEngine::copy_slot(std::uint32_t dst, std::uint32_t src) { p_->copy_slot(dst, src); }
-RowsOut CudaEngine::forward_slots(const SlotRows* groups, std::uint32_t n, const std::uint32_t* tokens, LogitRows want, bool auto_commit) {
-    return p_->forward_slots(groups, n, tokens, want, auto_commit);
+RowsOut CudaEngine::forward_slots(const SlotRows* groups, std::uint32_t n, const std::uint32_t* tokens, LogitRows want,
+                                bool auto_commit, std::uint32_t eager_groups) {
+    return p_->forward_slots(groups, n, tokens, want, auto_commit, eager_groups);
 }
 void CudaEngine::commit_slots(const std::uint32_t* accept) { p_->commit_slots(accept); }
 void CudaEngine::sync() const { CK(cudaStreamSynchronize(p_->s)); }

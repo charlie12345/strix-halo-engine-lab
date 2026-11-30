@@ -78,7 +78,9 @@ class Weights {
 public:
     using Fp8 = weight::BlockScaledE4M3<128, 128, float>;
 
-    explicit Weights(const std::string& dir, CheckpointReadPolicy policy = {}, const std::string& expert_pack = {}) {
+    explicit Weights(const std::string& dir, CheckpointReadPolicy policy = {}, const std::string& expert_pack = {},
+                     bool decoded_tile = env_flag_default_off("STRIX_DECODED_TILE"), bool expert_grouping = true)
+        : decoded_tile_(decoded_tile), expert_grouping_(expert_grouping) {
         Inventory inventory;
         if (const auto status = inspect_weights(dir, inventory); !status)
             throw std::runtime_error("ERNIE device inventory: " + status.detail);
@@ -209,7 +211,8 @@ public:
             throw std::runtime_error("ERNIE device: read " + name);
     }
 
-    [[nodiscard]] bool decoded_tile() const { return decoded_tile_; }  // the FAST / TURBO lever decoded_tile
+    [[nodiscard]] bool decoded_tile() const { return decoded_tile_; }
+    [[nodiscard]] bool grouped_experts() const { return decoded_tile_ && expert_grouping_; }
 
     void* allocate(std::size_t bytes) {
         void* p = nullptr;
@@ -227,7 +230,7 @@ private:
     std::unique_ptr<CheckpointWeights> host_;
     std::unique_ptr<moe_core::PackedExpertRows> expert_pack_;
     std::map<std::string, Matrix> matrices_;
-    bool decoded_tile_ = env_flag_default_off("STRIX_DECODED_TILE");  // FAST / TURBO lever decoded_tile (see linear)
+    bool decoded_tile_, expert_grouping_;
     std::map<std::string, const float*> vectors_;
     std::vector<void*> owned_;
     std::size_t bytes_ = 0;

@@ -58,25 +58,29 @@ EXACT keeps the route's reference arithmetic. FAST (the model preset) adds the
 admitted 512-row single-node HIP prefill window on the IU4 pack. HIP TURBO inherits
 that row. The A4W4 layer candidate remains pending. See [HIP prefill bands](#fast-prefill-window-hip-decode-and-speculative-apps).
 
-| HIP decode and speculative CLI | EXACT | FAST | TURBO |
+| Single-node HIP decode and speculative CLI | EXACT | FAST | TURBO |
 | --- | --- | --- | --- |
-| Integration base | BF16 exact walk | BF16 split-K | INT8 split-K |
-| Incoming INT8 promotion | BF16 exact walk | Int8G16 split-K with BF16 sink and recent tiles | INT8 remains the tier default and uses the shared head/tail policy |
+| Main | BF16 exact walk | Int8G16 split-K with BF16 sink and recent tiles | Int8G16 split-K |
+| READY INT4 binding | BF16 exact walk | Int8G16 split-K with BF16 sink and recent tiles | Int4G16 split-K |
 
-The incoming FAST row passed gate v2 on eight held-out teacher-forced decode
-windows. In a same-binary one-request comparison after warm-up, it reduced decode
-time per token by about 1% at 8K and 5% at 32K versus BF16 split-K, with identical
-generated IDs. The gate covers plain decode. The speculative CLI inherits the
-preset and its verify windows still need a separate gate. Use `--kv bf16` to keep
-the BF16 split-K walk or `--decode-attn exact` to return to the exact walk.
-[The BF16 head/tail policy](../../architecture/07-state-kv-and-recurrence.md#shared-kv-and-tier-policy)
-describes the runtime overrides.
+The FAST Int8G16 policy passed gate v2 on eight held-out teacher-forced plain-decode windows
+(2,032 scored rows, pooled KL 0.00004, top-1 agreement 0.9995 and dNLL −0.00072).
+The speculative CLI resolves the same preset. Its verify-window quality check is pending.
+Set `--kv bf16` for BF16 split-K or `--decode-attn exact` without a conflicting KV request for
+the exact walk. [BF16 sink and recent tile controls](../../architecture/07-state-kv-and-recurrence.md#shared-kv-and-tier-policy).
 
-On CUDA, FAST admits FAST4 prefill arithmetic, the chunked GDN, prefill attention and
-the speculative split-K schedule in their compatible routes and pack regimes. NVFP4
-native, on-load conversion and converted packs follow weight-source admission. A tier
-alone supplies no pack. TURBO inherits FAST and can add paired FP8 KV and decode attention
-where the joint row covers the execution. The resolver reports pending candidates separately.
+The incoming HIP Int4G16 identity (`kv-shadow-i4g16-v1`) passed TURBO on that 8K window
+set (pooled KL 0.00927, top-1 0.9887, dNLL +0.00176). Two windows exceeded the FAST
+KL limit. Qualification at 32K and 131K remains open. In TURBO, `--kv int8` restores the
+eight-bit shadow and `--kv bf16` restores the native storage. EXACT refuses a shadow request.
+
+On CUDA, FAST admits FAST4 prefill arithmetic, chunked GDN, prefill attention and the
+speculative split-K schedule in compatible routes and pack regimes. TURBO can add paired
+E4M3 KV and decode attention when the joint row admits the route. The integration candidate
+also accepts explicit `--kv nvfp4` on the linear dense decode path. The separate READY CUDA
+Int4G16 binding adds `--kv int4` on that path, with the `-ki4` identity. CUDA INT4 device
+parity, timing and quality qualification are pending. Both four-bit CUDA choices are
+explicit experiments with the BF16 master retained.
 
 The HIP TP pair defaults to layer-split prefill when admitted and relays the prompt
 state before TP decode. [Pair prefill and measured regime](../../engine/prefill/pair-prefill.md#layer-split-prefill-before-tensor-parallel-decode).

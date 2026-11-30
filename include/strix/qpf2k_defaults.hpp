@@ -138,6 +138,27 @@ inline bool index_batch_enabled(Get get, bool base, bool gsq) {
 inline bool index_batch_enabled() {
     return index_batch_enabled([](const char* name) { return std::getenv(name); }, baseline, gsq_model);
 }
+// Once-read launch policy for verify scoring, PLE warming and HC norm storage.
+inline bool window_attn_v2_switch(const char* setting, const char* master, bool base) {
+    const auto off = [](const char* v) {
+        return v && (std::string_view(v) == "0" || std::string_view(v) == "off" || std::string_view(v) == "false");
+    };
+    return !base && !off(setting) && !(master && master[0] == '0');
+}
+
+inline bool ple_window_warm_switch(const char* setting, const char* master, const char* base) {
+    if (setting != nullptr) return std::string_view(setting) != "0";
+    return !(master && master[0] == '0') && !(base && std::string_view(base) == "1");
+}
+
+constexpr unsigned hc_recompute_norm_mode(const char* setting) noexcept {
+    return !setting || !setting[0] ? 2U : setting[0] != '0' ? 1U : 0U;
+}
+
+constexpr bool hc_recompute_norm_enabled(unsigned mode, bool wmma_output) noexcept {
+    return mode == 1U || (mode == 2U && wmma_output);
+}
+
 class ModelScope {
 public:
     explicit ModelScope(bool gsq) noexcept : previous_(gsq_model) { gsq_model = gsq; }

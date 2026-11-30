@@ -106,7 +106,7 @@ int main(int argc, char** argv) {
         std::string model, synth, ids_arg, ids_file, sources = "copy,chain,hybrid", chain_hidden = "post", label = "run";
         std::optional<strix::profile::Name> profile;  // --profile exact|default|fast|quality|turbo (strix/profiles/qwen_dense_cuda.hpp)
         strix::profile::Pairs lever_cli;             // per-lever options: override the profile, recorded as explicit
-        strix::session::kv_precision::Request kv_request;  // --kv native|bf16|fp8 (fp8 = the attn8 levers' e4m3 KV shadow)
+        strix::session::kv_precision::Request kv_request;  // --kv native|bf16|fp8|nvfp4 (fp8 = the attn8 levers' e4m3 KV shadow, nvfp4 = the 4-bit decode shadow)
         std::uint32_t n_gen = 256, prompt_len = 64, layers_override = 0, max_pos = 0, max_block = 32;
         std::uint32_t chain_k = sp::BlockConfig{}.chain_max_k;
         double oracle = -1.0;
@@ -301,8 +301,11 @@ int main(int argc, char** argv) {
             chain_k = sp::parse_chain_depth(draft->value);
         qp::apply(opt, *resolved);
         qp::observe_kv(kv, *resolved);
-        if (opt.decode_attn8 && !regime.linear_session)
-            throw std::invalid_argument("--decode-attn8/--kv fp8: token-tree verification needs the BF16 KV path");
+        opt.decode_nvfp4 = qp::kv_nvfp4(kv);  // --kv nvfp4: NVFP4 K/V shadow read by decode / verify attention (FAST class kq4)
+        opt.decode_int4 = qp::kv_int4(kv);    // --kv int4: Int4G16 trait of that shadow (TURBO class ki4)
+        opt.nvfp4_rne = kv.precision == strix::session::kv_precision::Precision::nvfp4_rne;
+        if ((opt.decode_attn8 || opt.decode_nvfp4 || opt.decode_int4) && !regime.linear_session)
+            throw std::invalid_argument("--decode-attn8/--kv fp8/--kv int4/--kv nvfp4: token-tree verification needs the BF16 KV path");
         std::fputs((qp::describe(*resolved) + "  kv: " + kv.receipt() + "\n").c_str(), stderr);
         opt.max_positions = std::max<std::uint32_t>(max_pos, std::uint32_t(std::max<std::size_t>(longest, prompt_len) + n_gen + 128 +
                                                                           (cost_table ? 4096 : 0)));

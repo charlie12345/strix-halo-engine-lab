@@ -28,6 +28,7 @@ enum StepRowFlag : std::uint32_t {
     step_group_close = 1U << 3U,
     step_prefix_select = 1U << 4U,
     step_emit_topn = 1U << 5U,
+    step_tape = 1U << 6U,  // the row's window records its convolution inputs (state::kLaneTape)
 };
 
 struct StepRow {

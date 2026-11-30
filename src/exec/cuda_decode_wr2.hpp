@@ -101,14 +101,24 @@ cudaError_t route(const StepCheckedWaveRoute& a, cudaStream_t stream) {
 
 inline BoundStepLeaf bind_step(const attn_core::PreparedStepKv& a, unsigned rows) {
     return wr2_detail::by_width(rows, [&]<unsigned R>() {
-        return wr2_detail::bind<R, cuda_core::prepared_step_kv<R>>(a, "cuda-sm120-kv-append-bf16",
+        const auto form = a.cache.operands == attn_core::PreparedOperands::bf16
+            ? "cuda-sm120-kv-append-bf16" : "cuda-sm120-kv-append-fp16";
+        return wr2_detail::bind<R, cuda_core::prepared_step_kv<R>>(a, form,
             wr2_geometry::prepared_kv(a.kv_heads, R, a.width));
     });
 }
 
 inline BoundStepLeaf bind_step(const attn_core::PreparedStepFlash& a, unsigned rows) {
     return wr2_detail::by_width(rows, [&]<unsigned R>() {
-        return wr2_detail::bind<R, cuda_core::prepared_step_flash<R>>(a, "cuda-sm120-prepared-attention-bf16-pad2",
+        using Operands = attn_core::PreparedOperands;
+        const char* form = nullptr;
+        switch (a.cache.operands) {
+        case Operands::bf16: form = "cuda-sm120-prepared-attention-bf16-pad2"; break;
+        case Operands::fp16: form = "cuda-sm120-prepared-attention-fp16-pad2"; break;
+        case Operands::fp16_query_two: form = "cuda-sm120-prepared-attention-fp16-q2-pad2"; break;
+        }
+        if (!form) throw std::invalid_argument("invalid prepared attention operands");
+        return wr2_detail::bind<R, cuda_core::prepared_step_flash<R>>(a, form,
             wr2_geometry::prepared_flash128(a.heads, R));
     });
 }

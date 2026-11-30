@@ -26,7 +26,8 @@ namespace strix::exec {
 
 // 32-bit words between consecutive rows: the stride of a StepRow column.
 inline constexpr std::uint32_t kStepRowWords = static_cast<std::uint32_t>(sizeof(StepRow) / sizeof(std::uint32_t));
-static_assert(sizeof(StepRow) % sizeof(std::uint32_t) == 0 && (step_valid & state::kLaneWrites) != 0U);
+static_assert(sizeof(StepRow) % sizeof(std::uint32_t) == 0 && (step_valid & state::kLaneWrites) != 0U &&
+              step_tape == state::kLaneTape);
 
 // The lane view of a device step block (address arithmetic only: the block is device memory). A row's
 // write flag is StepRow::flags & step_valid; make_cohort_step sets it exactly on the requests.
@@ -108,6 +109,56 @@ struct CohortLane {
     return block;
 }
 
+// One slot's causal window inside a mixed cohort step: `rows` consecutive rows at positions position.. of `slot`
+// (row 0 = the slot's committed frontier). `tape`: the rows record their convolution inputs (a staged window whose
+// partial commit rebuilds the histories by copies, session::RowAppendState).
+struct CohortWindow {
+    std::uint32_t slot, position, rows;
+    bool tape;
+};
+
+// The step block of a mixed cohort step: the windows' rows in caller order (window w's rows consecutive, row i of
+// window w at position + i, every row valid and sampled), rows past the windows repeat row 0 with every flag clear.
+// The lane kernels read the windows from the rows (state::lane_continues_window): consecutive writing rows of one slot
+// at consecutive positions are one causal window. Refuses an empty set, a window of no rows, rows past `width`, a slot
+// outside the directory, a window that runs past the context, and two windows of one slot. A set of one-row windows
+// is make_cohort_step's block.
+[[nodiscard]] inline StepBlock make_cohort_window_step(std::span<const CohortWindow> windows,
+                                                       std::span<const std::uint32_t> tokens, std::uint32_t width,
+                                                       std::uint32_t slots, std::uint32_t context,
+                                                       std::uint32_t step = 0U) {
+    if (windows.empty() || width == 0U || width > kStepMaxRows) throw std::invalid_argument("invalid cohort window step width");
+    std::size_t total = 0;
+    for (std::size_t w = 0; w < windows.size(); ++w) {
+        const auto& window = windows[w];
+        if (window.rows == 0U) throw std::invalid_argument("empty cohort step window");
+        if (window.slot >= slots || window.position >= context || window.rows > context - window.position)
+            throw std::out_of_range("cohort step window outside the slot directory or the context");
+        for (std::size_t j = 0; j < w; ++j) {
+            if (windows[j].slot == window.slot) throw std::invalid_argument("two cohort step windows share a slot");
+        }
+        total += window.rows;
+    }
+    if (total > width || tokens.size() != total) throw std::invalid_argument("invalid cohort window step rows");
+    StepBlock block{};
+    block.h.rows = width;
+    block.h.step = step;
+    std::size_t row = 0;
+    for (const auto& window : windows) {
+        for (std::uint32_t i = 0; i < window.rows; ++i, ++row) {
+            const auto parent = i == 0U ? kStepNoParent : static_cast<std::uint32_t>(row - 1U);
+            const auto flags = step_valid | step_sample | (window.tape ? step_tape : 0U);
+            block.row[row] = {tokens[row], window.position + i, window.slot, parent, 0U, flags, 0U, 0U};
+            block.h.valid_mask |= std::uint32_t{1} << row;
+        }
+    }
+    for (std::size_t i = total; i < width; ++i) {
+        block.row[i] = block.row[0];
+        block.row[i].parent = kStepNoParent;
+        block.row[i].flags = 0U;
+    }
+    return block;
+}
 
 // The table descriptor has its own layout version. It leaves StepBlock and its 32-row mask intact.
 inline constexpr std::uint32_t kCohortTableVersion = 1U;

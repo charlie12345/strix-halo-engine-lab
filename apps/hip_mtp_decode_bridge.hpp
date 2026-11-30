@@ -1411,6 +1411,8 @@ public:
     std::function<bool()> growth_memory_ok;
     // STRIX_HTTP_SPARE_SLOTS (default 1; 0 = grow only for queued work): keep one built slot free while capacity remains.
     bool spare_slot_=strix::envcfg::flag("STRIX_HTTP_SPARE_SLOTS", true);
+    bool external_scheduler_ = false;  // use_external_scheduler
+    bool lane_prompting_ = false;      // lane_prompt_group runs (complete_prompt keeps the state, emits nothing)
     std::size_t slots_capacity = 0;
     // Called only by the engine loop, between steps and outside service callbacks.
     bool add_slot(bool queued) {
@@ -1520,6 +1522,99 @@ public:
             catch (...) { fail_http_slot(s, std::current_exception()); }
         }
         return index;
+    }
+    // Cohort lane API (--serve-route cohort, apps/hip_mtp_cohort_backend.hpp): the shared multi-request decoder
+    // schedules and decides the accepted rows; each call runs one slot's engine work as this runner's own admission,
+    // prompt and finish do. lane_prompt: a fresh request state (prepare_slot), the whole tiled prompt and the prompt's
+    // end without emission (complete_prompt_state): the slot then holds the pending row (its predicted token is the
+    // request's first id) and the request's greedy runtime. lane_release: the slot's request ends (finish).
+    // sampler (a sampled request; null = first-max): the request's sampler as the batched route's own admission sets
+    // it (prepare_slot: the final prompt row draws through it, the predictor drafts with distributions, every later
+    // verify window samples on the device through it with the coupled rule). constraint (a constrained request; null =
+    // none): the request's row selection as that admission sets it (the prompt's final row selects through it and is
+    // committed with the prompt; the caller runs its window transactions).
+    [[nodiscard]] Slot& lane(std::size_t index) { return *slots_.at(index); }
+    // The lanes are scheduled by the caller (the shared decoder): a prompt's service points never run this runner's
+    // own decode rounds or nested prompts on the other slots.
+    void use_external_scheduler() noexcept { external_scheduler_ = true; }
+    void lane_prompt(std::size_t index, std::span<const std::uint32_t> prompt, std::shared_ptr<TokenSampler> sampler = {},
+                     std::shared_ptr<MtpConstraintRow> constraint = {}) {
+        EngineCall call(engine_call_);
+        auto& s = *slots_.at(index);
+        if (s.retired) throw std::runtime_error("cohort lane " + std::to_string(index) + " is retired");
+        if (prompt.empty() || prompt.size() >= options_.context_tokens)
+            throw std::invalid_argument("cohort lane prompt must be shorter than the context");
+        for (const auto t : prompt) if (t >= model_.vocab_size) throw std::invalid_argument("cohort lane prompt token outside the vocabulary");
+        if (s.active) finish(s);
+        s.request = {};
+        s.request.prompt.assign(prompt.begin(), prompt.end());
+        s.request.sampler = std::move(sampler);
+        s.request.constraint = std::move(constraint);
+        MtpServeResult fresh_result;
+        fresh_result.service.nest_rows_limit = nest_rows_;
+        s.result = std::move(fresh_result);
+        try {
+            prepare_slot(s, static_cast<std::ptrdiff_t>(index));
+            if (s.waits_for) throw std::logic_error("cohort lane prompt waits for another slot's prompt");
+            while (!s.prefill->done()) s.prefill->step();
+            complete_prompt_state(s);
+        } catch (...) {
+            s.prefill.reset();s.prefilling = false;s.active = false;
+            s.greedy.reset();s.pending = {};
+            end_prefix_entries(s);
+            if (s.session->health == SerialSessionHealth::poisoned || (s.window && s.window->failed())) s.retired = true;
+            throw;
+        }
+    }
+    // lane_prompt_group: several lanes' whole prompts at once. Each lane is prepared as lane_prompt does; then the
+    // prompts run as this runner's own prompt units (run_prompt_group: one segmented prefill over the members' next
+    // tiled blocks; run_prompt_windows: their serial-suffix windows in one stream of steps; else one unit alone),
+    // oldest lane first. Each prompt's units, rows and bits are its own whatever shares a pass (the grouped prefill
+    // invariant), so every lane's state equals its lane_prompt. A lane that failed is retired; the call throws then.
+    void lane_prompt_group(std::span<const std::size_t> indices, std::span<const std::span<const std::uint32_t>> prompts,
+                           std::span<const std::shared_ptr<TokenSampler>> samplers = {},
+                           std::span<const std::shared_ptr<MtpConstraintRow>> constraints = {}) {
+        if (indices.size() != prompts.size() || indices.empty() || (!samplers.empty() && samplers.size() != indices.size()) ||
+            (!constraints.empty() && constraints.size() != indices.size()))
+            throw std::invalid_argument("cohort lane group");
+        EngineCall call(engine_call_);
+        struct Mode { bool& flag; ~Mode() { flag = false; } } mode{lane_prompting_};
+        lane_prompting_ = true;
+        std::vector<Slot*> members;
+        for (std::size_t k = 0; k < indices.size(); ++k) {
+            auto& s = *slots_.at(indices[k]);
+            const auto prompt = prompts[k];
+            if (s.retired) throw std::runtime_error("cohort lane " + std::to_string(indices[k]) + " is retired");
+            if (prompt.empty() || prompt.size() >= options_.context_tokens)
+                throw std::invalid_argument("cohort lane prompt must be shorter than the context");
+            for (const auto t : prompt) if (t >= model_.vocab_size) throw std::invalid_argument("cohort lane prompt token outside the vocabulary");
+            if (s.active) finish(s);
+            s.request = {};
+            s.request.prompt.assign(prompt.begin(), prompt.end());
+            if (!samplers.empty()) s.request.sampler = samplers[k];
+            if (!constraints.empty()) s.request.constraint = constraints[k];
+            MtpServeResult fresh_result;
+            fresh_result.service.nest_rows_limit = nest_rows_;
+            s.result = std::move(fresh_result);
+            prepare_slot(s, static_cast<std::ptrdiff_t>(indices[k]));
+            if (s.waits_for) throw std::logic_error("cohort lane prompt waits for another slot's prompt");
+            members.push_back(&s);
+        }
+        for (;;) {
+            Slot* prompt = nullptr;
+            for (auto* s : members)
+                if (s->prefilling && !s->retired && (!prompt || s->order < prompt->order)) prompt = s;
+            if (!prompt) break;
+            if (!run_prompt_group(*prompt) && !run_prompt_windows(*prompt)) step_single_prompt(*prompt);
+        }
+        for (auto* s : members)
+            if (s->retired || !s->greedy || !s->pending.valid())
+                throw std::runtime_error("cohort lane group: a member's prompt failed");
+    }
+    void lane_release(std::size_t index) {
+        EngineCall call(engine_call_);
+        auto& s = *slots_.at(index);
+        if (s.active) finish(s);
     }
 private:
     [[nodiscard]] auto free_slot() const noexcept -> std::vector<std::unique_ptr<Slot>>::const_iterator {
@@ -2216,7 +2311,7 @@ private:
             const bool nest_due=nest_rows_ && slot &&
                 (std::any_of(slots_.begin(),slots_.end(),[&](const auto& s){return s.get()!=slot && s->prefilling && !nested_decline(*s) && !joins_group(*s);}) ||
                  (has_free_slot() && has_queued_work_ && has_queued_work_() != 0U));
-            if(!decode_due && !nest_due) return;
+            if(external_scheduler_ || (!decode_due && !nest_due)) return;
             prepare();retire(boundary);
             metrics.service_overshoot_ms_max=std::max(metrics.service_overshoot_ms_max,completed_ms-service_ms_);
             const auto start=std::chrono::steady_clock::now();
@@ -2448,6 +2543,21 @@ private:
     }
     // The end of a request's prompt: its pending row, its greedy runtime and its first token.
     void complete_prompt(Slot& s) {
+        complete_prompt_state(s);
+        if (lane_prompting_) return;  // lane_prompt_group: the shared decoder emits the first id
+        const std::array<std::uint32_t, 1> first{s.pending.predicted_token()};
+        s.draft_rows_begin=s.runtime->execution_stats().full_forward_rows;
+        s.pending.begin_step_logits_digest();
+        s.result.generated_tokens = 1;
+        if(prefix_batch_cert_execution_mode(options_) && !s.request.constraint && prompt_terminal_digest_enabled()) {
+            s.output_chain.append(s.pending.terminal_logits_digest());
+            if(diagnostic_failed(s)) return;
+        }
+        emitted(s, first);
+    }
+    // The prompt's end without its emission (complete_prompt and the cohort lane API): the pending row and the
+    // request's greedy runtime with its draft sources.
+    void complete_prompt_state(Slot& s) {
         const auto& m = options_.mtp;
         s.pending = s.prefill->finish(s.prompt_receipt);
         static const bool state_digest=strix::envcfg::flag("STRIX_PREFIX_CACHE_DIGEST", false);
@@ -2488,15 +2598,6 @@ private:
                 s.greedy->enable_frame_draft(s.request.prompt, frame);
             }
         }
-        const std::array<std::uint32_t, 1> first{s.pending.predicted_token()};
-        s.draft_rows_begin=s.runtime->execution_stats().full_forward_rows;
-        s.pending.begin_step_logits_digest();
-        s.result.generated_tokens = 1;
-        if(prefix_batch_cert_execution_mode(options_) && !s.request.constraint && prompt_terminal_digest_enabled()) {
-            s.output_chain.append(s.pending.terminal_logits_digest());
-            if(diagnostic_failed(s)) return;
-        }
-        emitted(s, first);
     }
     void apply(Slot& s, HipMtpGreedyCycleResult result, bool wide = false) {
         if (result.emitted_tokens.empty() && !result.selection_failure) throw std::runtime_error("batched MTP generation made no completed target progress");
@@ -2896,6 +2997,11 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
         // execution, and the session moves to the decode execution only after the replay.
         if(serial_split)hand_off_serial_session(session,{&compiled,&r},{parents->prompt.compiled,&parents->prompt.resources});
         const auto prompt_rows=tiled_prompt ? calibration_rows+1U : options.tokens.size();
+        // Rolling PLE: issue the prompt pipeline's first-block reads now, behind the calibration GPU work; the
+        // turn->phase(true) below adopts the pipeline (shared page ledger; bytes and order unchanged).
+        if(tiled_prompt)
+            if(auto* lookup=dynamic_cast<FileMappedPleLookupBackend*>(parents->ple.get()))
+                if(auto turn=lookup->residency()) (void)turn->prestart_prompt();
         const auto calibration_start=std::chrono::steady_clock::now();
         for(std::size_t i=0;i<prompt_rows;++i) {
             check_yarn_memory();

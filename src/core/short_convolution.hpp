@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <concepts>
 #include <cstddef>
 #include <span>
 #include <stdexcept>
@@ -466,12 +467,33 @@ struct LaneArgs {
 
 namespace detail {
 
+template <class History>
+concept WindowLanes = requires(const History& history, unsigned lane) {
+    { history.window_head(lane) } -> std::convertible_to<bool>;
+    { history.window_rows(lane) } -> std::convertible_to<unsigned>;
+    { history.tapes(lane) } -> std::convertible_to<bool>;
+    { history.tape_of(lane) } -> std::convertible_to<float*>;
+};
+
 template <bool Dynamic, bool RoundOutput, bool RoundInput, class Ops, class History>
 __global__ void convolve_lanes(const ShortConvolution plan, const LaneArgs<History> args, const std::size_t group_width) {
 #if defined(__clang__)
 #pragma clang fp contract(off) reassociate(off)
 #endif
     const unsigned lane = blockIdx.y;
+    // A window (several consecutive rows of one slot, state::lane_continues_window) is convolved by its head lane, row
+    // by row, as the multi-row decode of launch_with_store convolves it: row j reads rows j - lag of the window and
+    // the committed history beyond them, and the history commits once after the window. A one-row window is the
+    // one-row decode, so a step of one row per slot keeps its bits.
+    unsigned rows = 1U;
+    bool tapes = false;
+    float* tape = nullptr;
+    if constexpr (WindowLanes<History>) {
+        if (!args.history.window_head(lane)) return;  // block-uniform: the head lane's block convolves these rows
+        rows = args.history.window_rows(lane);
+        tapes = args.history.tapes(lane);
+        if (tapes) tape = args.history.tape_of(lane);
+    }
     const bool writes = args.history.writes(lane);
     float* history = args.history(lane);
     const std::size_t first_channel = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -480,25 +502,34 @@ __global__ void convolve_lanes(const ShortConvolution plan, const LaneArgs<Histo
     for (std::size_t channel = first_channel; channel < plan.channels; channel += channel_stride) {
         std::size_t group = 0;
         if constexpr (Dynamic) group = channel / group_width;
-        const float* projected_taps = nullptr;
-        if constexpr (Dynamic) projected_taps = args.dynamic_weights + (std::size_t{lane} * plan.dynamic_groups + group) * plan.taps;
-        // The one-row decode (row 0): lag 0 reads the input row, every other lag the committed history.
-        const auto sample = [&](std::size_t lag) {
-            if (lag == 0) return input_value<RoundInput>(input[channel]);
-            return writes ? history[(plan.taps - 1 - lag) * plan.channels + channel] : 0.0F;
-        };
-        const auto weight = [&](std::size_t lag) {
-            const float value = args.static_weights[lag * plan.channels + channel];
-            if constexpr (Dynamic) return Ops::add(value, input_value<RoundInput>(projected_taps[lag]));
-            return value;
-        };
-        const float sum = weighted_taps<true, false, Ops>(plan.taps, sample, weight);
-        const float residual = Ops::mul(plan.residual_weight, input_value<RoundInput>(input[channel]));
-        const float result = __fdiv_rn(Ops::add(sum, residual), plan.output_divisor);
-        const auto index = std::size_t{lane} * plan.channels + channel;
-        if constexpr (RoundOutput) args.output[index] = weight::scalar_float::bf16_round(result);
-        else args.output[index] = result;
-        if (writes) commit_channel<RoundInput>(plan, Args{1U, input, args.static_weights, nullptr, history, nullptr}, channel);
+        for (unsigned row = 0; row < rows; ++row) {
+            const float* projected_taps = nullptr;
+            if constexpr (Dynamic)
+                projected_taps = args.dynamic_weights +
+                                 ((std::size_t{lane} + row) * plan.dynamic_groups + group) * plan.taps;
+            // Lags up to `row` read the window's own input rows, the others the committed history (row 0: lag 0 is
+            // the input row, every other lag the history, the one-row decode).
+            const auto sample = [&](std::size_t lag) {
+                if (lag <= row) return input_value<RoundInput>(input[(row - lag) * plan.channels + channel]);
+                return writes ? history[(plan.taps - 1 - (lag - row)) * plan.channels + channel] : 0.0F;
+            };
+            const auto weight = [&](std::size_t lag) {
+                const float value = args.static_weights[lag * plan.channels + channel];
+                if constexpr (Dynamic) return Ops::add(value, input_value<RoundInput>(projected_taps[lag]));
+                return value;
+            };
+            const float current = input_value<RoundInput>(input[std::size_t{row} * plan.channels + channel]);
+            const float sum = weighted_taps<true, false, Ops>(plan.taps, sample, weight);
+            const float residual = Ops::mul(plan.residual_weight, current);
+            const float result = __fdiv_rn(Ops::add(sum, residual), plan.output_divisor);
+            const auto index = (std::size_t{lane} + row) * plan.channels + channel;
+            if constexpr (RoundOutput) args.output[index] = weight::scalar_float::bf16_round(result);
+            else args.output[index] = result;
+            // The tape row is the history row this input becomes (the commit's RoundedRows value).
+            if (tapes) tape[std::size_t{row} * plan.channels + channel] = current;
+        }
+        if (writes)
+            commit_channel<RoundInput>(plan, Args{rows, input, args.static_weights, nullptr, history, nullptr}, channel);
     }
 }
 

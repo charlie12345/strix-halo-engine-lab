@@ -1,11 +1,14 @@
 #pragma once
-// MiniMax served decode on the shared multi-request decoder (default route; STRIX_MM_SERVE_COHORT=0 on a rank keeps the private lead).
+// MiniMax served decode on the shared multi-request decoder (default route with two or more slots, default_route; STRIX_MM_SERVE_COHORT=0 / =1 on a rank forces the private lead / this route).
 //
 // Adapter only: the scheduling is serve::CohortDecoder, the slot contract serve::FixedKvCohort and the pair
 // replication serve::ReplicatedCohort (rank 0 schedules, rank 1 makes the same backend calls in the same order). This
 // file binds the engine's calls to the FixedKvCohort decoder traits and assembles the two rank sides:
 //  - prefill_slot_first: one request's WHOLE prompt in one engine prefill (the prompt slice covers the context), the
 //    first id is the prefill's greedy pick (the emits-first route, as the private lead's prefill units).
+//  - prefill_group_first: whole cold prompts of several lanes in the engine's multi-slot prefill (Engine::prefill_slots:
+//    units of the interleaved prefill group width, one head call; each member == its prefill_slot_first run), offered
+//    through prefill_group_capacity / prefill_route_class to the shared scheduler's plan_prefill_group.
 //  - decode_slots: ONE engine step of <= 8 rows {slot, token, frontier} for the lanes of a round.
 //  - stage_slot_rows / commit_slot_rows: the draft windows of several lanes (the shared context drafts, the private
 //    lead's prompt lookup, and the device drafter's) in ONE engine step; the KV is positional, so a commit only moves
@@ -26,15 +29,21 @@
 // Native is the engine's call surface (the production binding wraps the runner; tests bind a host fake):
 //   std::uint32_t slots() const;  bool drafter() const;  void set_taps(bool on);  void retire(std::uint32_t mask);
 //   std::uint32_t prefill(std::uint32_t slot, std::span<const std::uint32_t> tokens, std::uint64_t pos0, bool context);
+//   unsigned group_width() const;  std::uint64_t group_member_rows() const;  bool int4_regime(std::uint64_t rows) const;
+//   void prefill_group(std::span<const std::uint32_t> slots, std::span<const std::span<const std::uint32_t>> prompts,
+//                      std::span<std::uint32_t> firsts);
 //   std::vector<std::uint32_t> step(std::span<const engine::Row> rows, std::uint32_t append);
 //   void draft(std::uint32_t slot, std::uint32_t anchor, std::uint64_t pos, std::vector<std::uint32_t>& tokens,
 //              std::vector<double>& probability);
 //   void sample_outputs(std::size_t rows, std::uint32_t mask, std::span<const serve::PairSamplingRow> choices,
 //                       std::span<std::uint32_t> out);
+// Optional lane state (the shared KV home): std::vector<std::uint8_t> export_state(slot, rows),
+//   void import_state(slot, rows, captured_rows, bytes), std::size_t state_row_bytes() const.
 // The link side (control_link) needs exchange_bytes(out, in, bytes) and abort(why) of the engine.
 #include "minimax/dspark/minimax_auto.hpp"
 #include "minimax/dspark/minimax_dspark.hpp"
 #include "strix/dist/exchange_transport.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/minimax/prefill_types.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/cohort_session.hpp"
@@ -59,6 +68,13 @@
 namespace strix::minimax::serve::cohort {
 
 inline constexpr std::uint32_t kStepRows = 8;  // Engine::step: at most 8 rows per call (one per slot plus drafts)
+// Prompt route classes of the grouped prefill (bits: PrefillGroupCapacity::rejected_class_mask): a prompt of one engine
+// chunk on the EXL3 route groups; a longer prompt or one in the INT4 regime runs alone.
+inline constexpr std::uint32_t kRouteGroup = 1U, kRouteSolo = 2U;
+// The family's short-prompt limit for grouping (PrefillGroupPolicy::short_rows: prompts below it group). A pair pass
+// has a large fixed part (198-row prompt 830 ms, 8K 1.49 ms/row: fit ~550 ms + ~1.4 ms/row): grouping saves one fixed
+// part per member and holds the first member's first id for the unit; at 1024 rows the fixed part is still ~28 %.
+inline constexpr std::uint32_t kGroupShortRows = 1025U;
 
 // Both ranks build the decoder with the same options (pair-agreed data: capacity, drafter mode and in-flight cap).
 struct Options {
@@ -67,6 +83,8 @@ struct Options {
     std::uint32_t drafter_inflight = 0;  // live lanes that may hold drafter contexts (0 = no device drafts)
     bool taps_always = false;            // DSpark mode on: the draft taps stay on
     std::uint64_t reuse_rows = 0;        // retained prefixes: the engine's prefill reuse alignment (0 = no reuse)
+    bool keep_turns = false;             // named turns kept: decode rows are reusable state (restores stay aligned,
+                                         // restore_alignment)
 };
 
 template <class Native>
@@ -85,6 +103,7 @@ public:
         retained_.assign(lanes, {});
         prefilled_.assign(lanes, 0U);
         restored_.assign(lanes, 0U);
+        written_.assign(lanes, 0U);
     }
 
     // Retained prefixes (FixedKvCohort restore_slot / capture_slot; the slot's own KV, positional). A slot keeps the
@@ -149,6 +168,7 @@ public:
         frontier_[slot] = pos0;
         const std::uint32_t next = native_.prefill(slot, tokens, pos0, context);
         frontier_[slot] = pos0 + tokens.size();
+        written_[slot] = frontier_[slot];
         prefilled_[slot] = options_.reuse_rows == 0U ? 0U : frontier_[slot] - frontier_[slot] % options_.reuse_rows;
         pending_[slot] = next;
         live_[slot] = true;
@@ -157,17 +177,76 @@ public:
         return next;
     }
 
+    // Grouped whole prompts (FixedKvCohort's emits-first group route): the engine's multi-slot prefill. Each member's
+    // state and first id are those of prefill_slot_first(slot, prompt, true): cold prompts only (a restored prefix
+    // restarts one lane's prefill, the scheduler never groups it), and no member keeps a drafter context: a group
+    // admits >= 2 lanes, so with drafter_inflight <= 1 the solo calls would have retired every context before any
+    // decode (the admission rule of prefill_slot_first). A drafter allowing more live contexts offers no groups.
+    // Score rows: member i is row i (sample_slot_rows reads them like a step's rows).
+    [[nodiscard]] strix::serve::PrefillGroupCapacity prefill_group_capacity() const {
+        strix::serve::PrefillGroupCapacity c;
+        const unsigned width = native_.group_width();
+        if (width < 2U || (drafter_enabled() && options_.drafter_inflight >= 2U)) {
+            c.members = 0U;
+            c.reason = width < 2U ? "minimax: no interleaved multi-slot prefill unit" : "minimax: drafter contexts on >= 2 lanes";
+            return c;
+        }
+        const std::uint64_t lanes = std::min<std::uint64_t>(frontier_.size(), kStepRows);  // one head call's rows
+        c.members = lanes;
+        c.member_rows = native_.group_member_rows();
+        c.rows = lanes * c.member_rows;
+        c.passes = static_cast<std::uint32_t>((lanes + width - 1U) / width);  // engine units of `width` members
+        c.rejected_class_mask = kRouteSolo;
+        c.reason = "minimax multi-slot prefill (one engine chunk per member, EXL3)";
+        return c;
+    }
+    [[nodiscard]] std::uint32_t prefill_route_class(std::uint64_t rows) const {
+        return rows == 0U || rows > native_.group_member_rows() || native_.int4_regime(rows) ? kRouteSolo : kRouteGroup;
+    }
+    void prefill_group_first(std::span<const std::uint32_t> slots, std::span<const std::span<const std::uint32_t>> prompts,
+                             std::span<std::uint32_t> firsts) {
+        if (slots.size() < 2U || slots.size() > kStepRows || prompts.size() != slots.size() || firsts.size() != slots.size())
+            throw std::logic_error("minimax cohort: a prompt group holds 2 .. 8 members");
+        for (std::size_t i = 0; i < slots.size(); ++i) {
+            check_slot(slots[i]);
+            if (restored_[slots[i]] != 0U) throw std::logic_error("minimax cohort: a grouped prompt starts cold");
+            if (prompts[i].empty() || prefill_route_class(prompts[i].size()) != kRouteGroup)
+                throw std::invalid_argument("minimax cohort: a grouped prompt outside the group route");
+            for (std::size_t j = 0; j < i; ++j)
+                if (slots[j] == slots[i]) throw std::logic_error("minimax cohort: a slot twice in one group");
+        }
+        if (prefill_group_capacity().members < 2U) throw std::logic_error("minimax cohort: no grouped prefill offered");
+        resolve_stage();
+        if (drafter_enabled()) {  // the outcome of the solo admissions: every context retired (live lanes and members)
+            std::uint32_t mask = 0;
+            for (std::size_t s = 0; s < context_.size(); ++s)
+                if (context_[s]) mask |= 1U << s;
+            if (mask != 0U) retire(mask);
+        }
+        for (const auto slot : slots) {
+            retained_[slot].clear();
+            wants_[slot] = false;
+        }
+        sync_taps(false);
+        native_.prefill_group(slots, prompts, firsts);
+        for (std::size_t i = 0; i < slots.size(); ++i) {
+            const auto slot = slots[i];
+            frontier_[slot] = prompts[i].size();
+            prefilled_[slot] = options_.reuse_rows == 0U ? 0U : frontier_[slot] - frontier_[slot] % options_.reuse_rows;
+            pending_[slot] = firsts[i];
+            live_[slot] = true;
+            context_[slot] = false;
+        }
+        last_rows_ = static_cast<std::uint32_t>(slots.size());
+    }
+
     void decode_slots(const std::vector<std::uint32_t>& slots, std::span<const std::uint32_t> tokens,
                       std::span<std::uint32_t> top) {
-        if (slots.empty() || slots.size() > kStepRows || slots.size() != tokens.size() || top.size() != tokens.size())
-            throw std::invalid_argument("minimax cohort: one decode row per lane, at most 8");
+        strix::serve::check_slot_decode(kWho, slots, tokens.size(), top.size(), limits());
         resolve_stage();
         rows_.clear();
         std::uint32_t append = 0;
         for (std::size_t i = 0; i < slots.size(); ++i) {
-            check_slot(slots[i]);
-            for (std::size_t j = 0; j < i; ++j)
-                if (slots[j] == slots[i]) throw std::logic_error("minimax cohort: a slot twice in one decode step");
             rows_.push_back({slots[i], tokens[i], frontier_[slots[i]]});
             if (context_[slots[i]]) append |= 1U << slots[i];
         }
@@ -183,23 +262,15 @@ public:
     void stage_slot_rows(std::span<const strix::serve::SlotRows> lanes, std::span<const std::uint32_t> tokens,
                          std::span<std::uint32_t> top) {
         resolve_stage();
+        strix::serve::check_slot_windows(kWho, lanes, tokens.size(), top.size(), limits());
         rows_.clear();
         std::uint32_t append = 0;
         std::size_t at = 0;
-        for (std::size_t i = 0; i < lanes.size(); ++i) {
-            const auto& lane = lanes[i];
-            check_slot(lane.slot);
-            if (lane.rows == 0U) throw std::logic_error("minimax cohort: a staged lane holds at least one row");
-            for (std::size_t j = 0; j < i; ++j)
-                if (lanes[j].slot == lane.slot) throw std::logic_error("minimax cohort: a slot twice in one stage");
-            for (std::uint32_t r = 0; r < lane.rows; ++r, ++at) {
-                if (at >= tokens.size()) throw std::invalid_argument("minimax cohort: staged rows exceed the tokens");
+        for (const auto& lane : lanes) {
+            for (std::uint32_t r = 0; r < lane.rows; ++r, ++at)
                 rows_.push_back({lane.slot, tokens[at], frontier_[lane.slot] + r});
-            }
             if (context_[lane.slot]) append |= 1U << lane.slot;
         }
-        if (at == 0U || at != tokens.size() || top.size() != tokens.size() || at > kStepRows)
-            throw std::invalid_argument("minimax cohort: staged rows must match the tokens, at most 8");
         run(top, append);
         staged_.assign(lanes.begin(), lanes.end());
         staged_top_.assign(top.begin(), top.end());
@@ -209,12 +280,13 @@ public:
     void commit_slot_rows(std::span<const strix::serve::SlotRows> lanes, std::span<const std::uint32_t> /*tokens*/,
                           std::span<const std::uint32_t> keep) {
         if (staged_.empty()) throw std::logic_error("minimax cohort: commit without a staged pass");
-        if (lanes.size() != staged_.size() || keep.size() != lanes.size())
+        if (lanes.size() != staged_.size())
             throw std::logic_error("minimax cohort: commit lanes differ from the staged pass");
         for (std::size_t i = 0; i < lanes.size(); ++i) {
-            if (lanes[i].slot != staged_[i].slot || lanes[i].rows != staged_[i].rows || keep[i] > lanes[i].rows)
+            if (lanes[i].slot != staged_[i].slot || lanes[i].rows != staged_[i].rows)
                 throw std::logic_error("minimax cohort: commit lanes differ from the staged pass");
         }
+        strix::serve::check_slot_keeps(kWho, lanes, keep);
         // Positional KV: the kept rows advance the frontier; rows past it are overwritten before they are read.
         std::size_t at = 0;
         for (std::size_t i = 0; i < lanes.size(); ++i) {
@@ -272,6 +344,93 @@ public:
         for (auto& s : samples) s.token = out[s.lane];
     }
 
+    // Lane state of the shared KV home (CohortLaneStore through FixedKvCohort capture_lane / restore_lane): each rank
+    // keeps its own share, the slot's K / V / index rows (Engine::export_rows layout), read and installed rank-locally
+    // in the replicated call order. Offered when the native exports rows and prefix reuse is agreed (the runner's
+    // resident frontier is what lets a prefill restart past row 0). A restore covers whole reuse-aligned prefixes
+    // only, so the continuation prefill tiles like the cold one and every id equals the cold run; any other row count
+    // is refused (the lane prefills cold). Decode rows are not prefill bits: decode_rows_reusable is false.
+    [[nodiscard]] bool slot_state_supported() const {
+        if constexpr (requires { native_.export_state(0U, std::uint64_t{}); }) return options_.reuse_rows != 0U;
+        else return false;
+    }
+    [[nodiscard]] bool decode_rows_reusable() const { return options_.keep_turns; }
+    // a restore ends at a multiple of the engine's prefill reuse rows, so the follow-up prefill tiles like the cold one
+    [[nodiscard]] std::uint64_t restore_alignment() const { return std::max<std::uint64_t>(options_.reuse_rows, 1U); }
+    [[nodiscard]] strix::session::RankState capture_slot_state(std::uint32_t slot, std::uint64_t rows,
+                                                               strix::serve::CohortBackend::LaneStatePurpose /*purpose*/) {
+        check_slot(slot);
+        if constexpr (requires { native_.export_state(0U, std::uint64_t{}); }) {
+            if (rows == 0U || rows > frontier_[slot])
+                throw std::invalid_argument("minimax cohort: a slot state is captured inside the slot's frontier");
+            resolve_stage();
+            auto image = std::make_shared<SlotImage>();
+            image->bytes = native_.export_state(slot, rows);
+            image->prefill_rows = std::min<std::uint64_t>(rows, written_[slot]);
+            strix::session::RankState state;
+            state.bytes = image->bytes.size();
+            state.owner = std::move(image);
+            return state;
+        } else {
+            throw std::logic_error("minimax cohort: no slot state on this native");
+        }
+    }
+    // Lane state files (the shared KV home's disk tier): this rank's SlotImage as [prefill rows u64][bytes].
+    [[nodiscard]] std::string slot_state_layout() const {
+        if constexpr (requires { native_.state_layout(); }) return native_.state_layout();
+        else return "minimax-slot-rows-v1";
+    }
+    [[nodiscard]] std::vector<std::uint8_t> encode_slot_state(const strix::session::RankState& state) const {
+        const auto* image = static_cast<const SlotImage*>(state.owner.get());
+        if (image == nullptr) throw std::invalid_argument("minimax cohort: an empty slot state");
+        std::vector<std::uint8_t> out(8U + image->bytes.size());
+        for (unsigned b = 0; b < 8U; ++b) out[b] = static_cast<std::uint8_t>(image->prefill_rows >> (8U * b));
+        std::copy(image->bytes.begin(), image->bytes.end(), out.begin() + 8);
+        return out;
+    }
+    [[nodiscard]] strix::session::RankState decode_slot_state(std::vector<std::uint8_t> bytes) const {
+        if (bytes.size() < 8U) throw std::runtime_error("minimax cohort: a short slot state file");
+        auto image = std::make_shared<SlotImage>();
+        for (unsigned b = 0; b < 8U; ++b) image->prefill_rows |= std::uint64_t{bytes[b]} << (8U * b);
+        image->bytes.assign(bytes.begin() + 8, bytes.end());
+        if constexpr (requires { native_.state_row_bytes(); }) {
+            if (image->bytes.size() % native_.state_row_bytes() != 0U ||
+                image->prefill_rows > image->bytes.size() / native_.state_row_bytes())
+                throw std::runtime_error("minimax cohort: a slot state file of another row size");
+        }
+        strix::session::RankState state;
+        state.bytes = image->bytes.size();
+        state.owner = std::move(image);
+        return state;
+    }
+    [[nodiscard]] bool restore_slot_state(std::uint32_t slot, const strix::session::RankState& state, std::uint64_t rows) {
+        check_slot(slot);
+        if constexpr (requires { native_.import_state(0U, std::uint64_t{}, std::uint64_t{}, std::span<const std::uint8_t>{}); }) {
+            restored_[slot] = 0U;
+            if (options_.reuse_rows == 0U || rows == 0U || rows % options_.reuse_rows != 0U ||
+                rows + 1U >= options_.capacity || (wants_[slot] && drafter_enabled()) || !state.owner)
+                return false;
+            const auto* image = static_cast<const SlotImage*>(state.owner.get());
+            // only rows a prefill wrote: decode rows are not the cold prefill's bits, so ids would not equal the cold run
+            if (rows > image->prefill_rows) return false;
+            const auto* bytes = &image->bytes;
+            const std::size_t row_bytes = native_.state_row_bytes();
+            if (bytes->size() % row_bytes != 0U || bytes->size() / row_bytes < rows) return false;
+            resolve_stage();
+            if (context_[slot]) retire(1U << slot);
+            // all captured rows are installed (positional KV: rows past `rows` are rewritten by the next prefill
+            // before any row reads them); the slot's frontier is `rows`
+            native_.import_state(slot, rows, bytes->size() / row_bytes, std::span<const std::uint8_t>(*bytes));
+            retained_[slot].clear();
+            restored_[slot] = rows;
+            frontier_[slot] = rows;
+            written_[slot] = rows;
+            return true;
+        } else {
+            return false;
+        }
+    }
+
     void release_slot(std::uint32_t slot) {
         check_slot(slot);
         frontier_[slot] = 0U;
@@ -288,8 +447,12 @@ public:
     [[nodiscard]] bool taps() const noexcept { return taps_; }
 
 private:
+    static constexpr const char* kWho = "minimax cohort";
+    [[nodiscard]] strix::serve::SlotWindowLimits limits() const {
+        return {static_cast<std::uint32_t>(frontier_.size()), kStepRows, kStepRows};
+    }
     void check_slot(std::uint32_t slot) const {
-        if (slot >= frontier_.size()) throw std::out_of_range("minimax cohort: slot outside the allocated lanes");
+        strix::serve::check_slot_index(kWho, slot, static_cast<std::uint32_t>(frontier_.size()));
     }
     // FixedKvCohort resolves every staged pass (commit or discard) before other work; a stage left open is a bug.
     void resolve_stage() const {
@@ -322,6 +485,11 @@ private:
     std::vector<bool> live_, context_, wants_;     // lane holds a request / a drafter context / asked for one
     std::vector<std::vector<std::uint32_t>> retained_;  // the slot's committed inputs at its last capture
     std::vector<std::uint64_t> prefilled_;         // rows the slot's last prefill wrote, cut to the reuse alignment
+    std::vector<std::uint64_t> written_;           // rows of the slot a prefill wrote (from 0, through its last prefill)
+    struct SlotImage {                             // one rank's share of a slot state (the shared KV home's payload)
+        std::vector<std::uint8_t> bytes;           // Engine::export_rows layout
+        std::uint64_t prefill_rows = 0;            // leading rows a prefill wrote
+    };
     std::vector<std::uint64_t> restored_;          // rows restored for the slot's next prefill (0 = cold prefill)
     std::vector<engine::Row> rows_;                // the rows of the current engine step
     std::vector<strix::serve::SlotRows> staged_;   // the unresolved staged pass (empty = none)
@@ -358,11 +526,28 @@ std::unique_ptr<Backend<Native>> make_backend(Native& native, std::uint32_t lane
 // Draft windows while at most two lanes are live (same-turn pair arms, one binary, lookup on vs off): one lane decoded
 // 95 tokens in 3.43 vs 4.13 s, two lanes 29.7 vs 29.2 tok/s, four lanes 37.7 vs 39.2 tok/s (a window step costs about
 // two plain steps there); eight lanes leave no spare rows. The private lead opened no window at four lanes either.
+// The route's default by the server's slots (STRIX_MM_SERVE_COHORT unset; =1 / =0 force it on / off). One slot keeps
+// the private lead: its lone lane runs the shared lane speculator (DSpark 7-row block and prompt lookup under one
+// spec::ArmSelector, minimax_speculation.hpp), while this route's single lane only gets the round's context drafts
+// (the adapter binds no lane_chain_drafter yet). Same node and command (cluster1, served B=1 greedy, 128 tokens):
+// this route 27.75 tok/s with 2..4-row lookup windows and 158 of 334 traced steps carrying no draft row; the private
+// lead 30.3 tok/s with 7-row DSpark blocks (48 cycles, 79 of 131 drafts kept). Two or more slots take this route.
+[[nodiscard]] constexpr bool default_route(std::uint32_t slots) noexcept { return slots >= 2U; }
+
 [[nodiscard]] inline strix::serve::CohortConfig config(std::uint64_t capacity, bool windows = true) {
     strix::serve::CohortConfig c;
     c.prompt_slice = context_positions(capacity);
     c.prompt_share = 0.0;
     c.burst_admission = true;
+    // Grouped whole prompts (Decoder::prefill_group_first): default on; STRIX_SERVE_PREFILL_GROUP=0 keeps one prefill per
+    // prompt (STRIX_SERVE_PREFILL_GROUP_MEMBERS / _ROWS narrow it). A group stays within the engine's capacity.
+    const auto env = [](const char* name) {
+        const char* v = strix::envcfg::text(name);
+        return std::string(v == nullptr ? "" : v);
+    };
+    c.prompt_group = strix::serve::PrefillGroupPolicy::from_env(env, strix::serve::PrefillGroupPolicy::Mode::automatic,
+                                                                kGroupShortRows);
+    if (env("STRIX_SERVE_PREFILL_GROUP_ROWS").empty()) c.prompt_group.max_rows = kStepRows * (kGroupShortRows - 1U);
     c.max_draft_by_live = {c.max_draft, c.max_draft, 0U};
     if (!windows) {
         c.context_draft = false;
@@ -464,8 +649,6 @@ struct DrafterPolicy {
                                                                     std::function<void()> idle) {
     strix::serve::CohortSessionHooks hooks;
     hooks.validate = [capacity, sampling](const strix::serve::GenerationJob& job) {
-        if (!job.session.empty() || !job.session_id.empty())
-            throw std::invalid_argument("MiniMax cohort route: named sessions are served by the default route");
         if (job.copy_rows != 0U || job.window_rows != 0U)
             throw std::invalid_argument("MiniMax cohort route: copy_rows / window_rows are not supported");
         if (job.prompt.empty() || job.prompt.size() + 1U >= capacity)
@@ -478,7 +661,9 @@ struct DrafterPolicy {
                                                                              strix::serve::CohortRequest& request) {
         request.sampler_options = sampler_options;
         request.context_tokens = static_cast<std::uint32_t>(capacity - job.prompt.size());
-        request.traits = {drafter_trait(drafter, job, capacity) ? 1U : 0U};
+        // named requests decode without the device drafter (as the private session cache: restores keep the lane)
+        const bool named = !job.session.empty() || !job.session_id.empty();
+        request.traits = {!named && drafter_trait(drafter, job, capacity) ? 1U : 0U};
     };
     hooks.idle = std::move(idle);
     hooks.idle_interval = std::chrono::milliseconds(1000);  // the private lead's idle heartbeat

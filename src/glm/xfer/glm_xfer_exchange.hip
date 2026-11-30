@@ -2,6 +2,7 @@
 #include "strix/pinned_host.hpp"
 // The GLM exchange module behind the engine's Exchange seam (see glm_xfer_exchange.hpp).
 #include "glm_xfer_exchange.hpp"
+#include "strix/pair/argmax_status.hpp"
 #include "glm_post_exchange.hpp"
 #include "glm_xfer_device.hpp"
 
@@ -31,18 +32,24 @@ __global__ void reduce_kernel(float* p, const float* peer, unsigned rank, std::s
 }
 
 // (value bits | id << 32) per row into the TX slot; the single block publishes it.
-__global__ void pack_kernel(const float* value, const std::uint32_t* id, std::uint64_t* tx, unsigned rows, ProducerTarget t) {
-    for (unsigned r = threadIdx.x; r < rows; r += blockDim.x)
-        tx[r] = (static_cast<std::uint64_t>(id[r]) << 32U) | __builtin_bit_cast(std::uint32_t, value[r]);
+// A set sticky non-finite flag makes this rank's candidates the shared sentinel (local id too), so both ranks see it.
+__global__ void pack_kernel(const float* value, std::uint32_t* id, const unsigned* nonfinite, std::uint64_t* tx, unsigned rows,
+                            ProducerTarget t) {
+    const bool bad = nonfinite != nullptr && *nonfinite != 0U;
+    for (unsigned r = threadIdx.x; r < rows; r += blockDim.x) {
+        tx[r] = strix::pair::argmax_pack(__builtin_bit_cast(std::uint32_t, value[r]), id[r], bad);
+        if (bad) id[r] = strix::pair::kNonFiniteId;
+    }
     glmx_publish(t, gridDim.x);
 }
 
-// R18 merge on both ranks, the engine's rule verbatim: take the peer's when pv > v || (pv == v && pi < i).
+// R18 merge on both ranks, the engine's rule verbatim (shared): take the peer's when pv > v || (pv == v && pi < i);
+// the non-finite sentinel is sticky.
 __global__ void merge_kernel(float* value, std::uint32_t* id, const std::uint64_t* peer, unsigned rows) {
     for (unsigned r = threadIdx.x; r < rows; r += blockDim.x) {
         const float pv = __builtin_bit_cast(float, static_cast<std::uint32_t>(peer[r]));
         const auto pi = static_cast<std::uint32_t>(peer[r] >> 32U);
-        if (pv > value[r] || (pv == value[r] && pi < id[r])) {
+        if (strix::pair::argmax_take_peer(value[r], id[r], pv, pi)) {
             value[r] = pv;
             id[r] = pi;
         }
@@ -385,11 +392,11 @@ void XferExchange::merge(MergeRow* rows, unsigned n, MergeCtl& ctl, hipStream_t 
     layer_ = 0;
 }
 
-void XferExchange::argmax(float* value, std::uint32_t* id, unsigned rows, hipStream_t s) {
+void XferExchange::argmax(float* value, std::uint32_t* id, const unsigned* nonfinite, unsigned rows, hipStream_t s) {
     if (rows == 0 || rows > max_rows_) throw std::invalid_argument("glm xfer exchange: rows");
     Exchanger& x = ensure(s);
     auto* tx = static_cast<std::uint64_t*>(x.tx());
-    pack_kernel<<<1, 64, 0, s>>>(value, id, tx, rows, x.producer_target());
+    pack_kernel<<<1, 64, 0, s>>>(value, id, nonfinite, tx, rows, x.producer_target());
     ok(hipGetLastError(), "argmax pack");
     x.send(std::size_t{rows} * 8, Tag{Kind::argmax, GlmSchedule::kLayers, step_}, Publish::producer);
     const auto* peer = static_cast<const std::uint64_t*>(x.recv());

@@ -63,11 +63,20 @@ void test_resolution() {
     // them off (their builtins) to compare with the legacy identity.
     plain.tier.env = [](const char* key) -> const char* {
         return std::strcmp(key, "STRIX_INK_ATTN_PROJECTED_BIAS") == 0 || std::strcmp(key, "STRIX_INK_SCREENED_HEAD") == 0 ||
-                       std::strcmp(key, "STRIX_INK_PREPARED_ROUND_FOLD") == 0
+                       std::strcmp(key, "STRIX_INK_PREPARED_ROUND_FOLD") == 0 ||
+                       std::strcmp(key, "STRIX_INK_VERIFY_ROWS") == 0
                    ? "0" : nullptr;
     };
+    // The served CLI route is an enabled bit-changing builtin, which the fingerprint always mixes: the reference is the
+    // legacy engine carrying that one row at its builtin.
+    const profile::Lever* route = nullptr;
+    for (const auto& row : mini::kMiniProfile.table)
+        if (row.name == mini::kMiniServedCliRoute) route = &row;
+    require(route != nullptr, "served route row");
+    const profile::Engine legacy{"inkling2-mini", "", std::span<const profile::Lever>(route, 1), false,
+                                 "inkling2-mini-turbo-v1"};
     require(mini::resolve_mini_profile(plain, true).fingerprint() ==
-                profile::resolve(bare, inputs(profile::Name::standard)).fingerprint(),
+                profile::resolve(legacy, inputs(profile::Name::standard)).fingerprint(),
             "EXACT fingerprint equals the legacy one with the EXACT defaults switched off");
     // The off switch, and an explicit on, in every column.
     for (const auto tier : {profile::Name::standard, profile::Name::fast, profile::Name::turbo, profile::Name::quality}) {

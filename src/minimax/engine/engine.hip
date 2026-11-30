@@ -753,7 +753,9 @@ struct Engine::Impl {
         pf_msa_rework = mode;
     }
     bool pf_attend4 = true;  // STRIX_MM_PF_ATTEND4 (default ON, exact measurement): prefill windows use v4, two heads per wave
-    std::uint16_t** pf_tab_h = nullptr;  // prefill: [layer][3] cache pointers of the call's slot
+    std::uint16_t** pf_tab_h = nullptr;  // prefill: [member][layer][3] cache pointers of the call's slot(s)
+    std::size_t pf_tab_member = 0;       // the multi-slot unit member whose table the attention reads (0 otherwise)
+    float* pf_heads_d = nullptr;         // multi-slot prefill: the members' last final-normed rows (one head call)
     std::uint16_t** pf_tab_d = nullptr;
     std::uint32_t pf_tab_slot = ~0U;  // immutable cache allocation/layout; decode has its own table
     bool linears_loaded = true;  // STRIX_MM_LINEARS (load time; default on; =off: no raw copies, =load: loaded but off)
@@ -778,6 +780,16 @@ struct Engine::Impl {
     strix::core::LayerSet pf_router_wmma_layers;
     core::f16_dense_tall::DeviceStorage<std::uint32_t> router_flags;
     bool pf_tx_uncached = false;              // STRIX_MM_PF_TX_UNCACHED: prefill producers write uncached TX
+    // Multi-slot prefill units (prefill_slots): the routed experts of a unit's members in ONE group-wide call. A short
+    // member (198 rows: ~6 rows per local expert) reads every local expert's weights (~77 GiB per rank) per call, so a
+    // unit of 4 reads them once instead of four times (the long-prompt automatic MoE width, half the chunks of >= 8, is 1
+    // for a unit of 4). The workspace is sized at start-up for pf_slots_rows rows per member of the group width
+    // (STRIX_MM_PF_SLOTS_ROWS, default 512: a unit of 4 x 512 rows, 2.10 GiB measured; 0 = one MoE call per member); a unit with
+    // more summed rows calls per member (same bits either way).
+    std::uint32_t pf_slots_rows = 512;
+    void* pf_sws = nullptr;
+    std::size_t pf_sws_bytes = 0;
+    std::uint32_t pf_sws_rows = 0;
     bool pf_inplace = false;                   // STRIX_MM_PFX_INPLACE: o_proj / FFN outputs written straight into the TX slot
     // STRIX_TP2_EXCHANGE_FMT (shared trait xport/exchange_format.hpp, one resolver mm_defaults prefill_policy): f16 =
     // FAST only. The producers then write FP32 into device buffers (part / grp_part), the module's pack kernel rounds
@@ -1507,8 +1519,10 @@ struct Engine::Impl {
             cache_tab_d = dalloc<std::uint16_t*>(tab);
             ticket = dalloc<std::uint32_t>(16 * 2 * 4);
             hip_ok(hipMemset(ticket, 0, 16 * 2 * 4 * 4), "ticket");
-            hip_ok(hipHostMalloc(reinterpret_cast<void**>(&pf_tab_h), std::size_t{kLayers} * 3 * sizeof(void*), hipHostMallocDefault), "prefill table");
-            pf_tab_d = dalloc<std::uint16_t*>(std::size_t{kLayers} * 3);
+            // one [layer][3] table per member of a multi-slot prefill unit (member 0: the single-slot table)
+            hip_ok(hipHostMalloc(reinterpret_cast<void**>(&pf_tab_h), std::size_t{kPfGroupMax} * kLayers * 3 * sizeof(void*), hipHostMallocDefault), "prefill table");
+            pf_tab_d = dalloc<std::uint16_t*>(std::size_t{kPfGroupMax} * kLayers * 3);
+            pf_heads_d = dalloc<float>(std::size_t{kMaxStepRows} * kHidden);
             step_rope = dalloc<msa::RopeRow>(kMaxStepRows);
             out_ids_d = dalloc<std::uint32_t>(kMaxStepRows);
             step_pos = dalloc<std::uint64_t>(kMaxStepRows);
@@ -1592,8 +1606,23 @@ struct Engine::Impl {
                 std::fprintf(stderr, "mm rank %u: prefill MoE sub-group width up to %u (workspace %.2f GiB)\n",
                              static_cast<unsigned>(opt.rank), pf_moe_cap, static_cast<double>(pf_gws_bytes) / 1073741824.0);
             }
+            pf_slots_rows = strix::envcfg::number<std::uint32_t>("STRIX_MM_PF_SLOTS_ROWS", pf_slots_rows);
+            const bool slots_moe = moe_opt && pf_group >= 2 && pf_slots_rows != 0;
+            if (slots_moe) {
+                pf_sws_rows = static_cast<std::uint32_t>(std::min<std::size_t>(std::size_t{pf_group} * pf_slots_rows,
+                                                                              std::size_t{pf_group} * T));
+                pf_sws_bytes = mmoe::prefill_moe_group_workspace_bound(pf_sws_rows);
+                if (pf_gws != nullptr && pf_gws_bytes >= pf_sws_bytes) {
+                    pf_sws = pf_gws;  // the long-prompt workspace already covers it (same stream, never concurrent)
+                    pf_sws_bytes = pf_gws_bytes;
+                } else {
+                    hip_ok(hipMalloc(&pf_sws, pf_sws_bytes), "prefill multi-slot moe workspace");
+                }
+                std::fprintf(stderr, "mm rank %u: multi-slot prefill MoE group up to %u rows (workspace %.2f GiB)\n",
+                             static_cast<unsigned>(opt.rank), pf_sws_rows, static_cast<double>(pf_sws_bytes) / 1073741824.0);
+            }
             for (unsigned g = 1; g < pf_group; ++g) {
-                if (pf_moe_cap > 1) grp_route.push_back(dalloc<std::uint32_t>(2 * T * kTopE));
+                if (pf_moe_cap > 1 || slots_moe) grp_route.push_back(dalloc<std::uint32_t>(2 * T * kTopE));
                 grp_h.push_back(dalloc<float>(T * kHidden));
                 grp_hn.push_back(dalloc<float>(T * kHidden));
                 if (pf_comm_interleave) {
@@ -2070,6 +2099,21 @@ struct Engine::Impl {
         pf_tab_slot = slot;
     }
 
+    // The tables of a multi-slot prefill unit: member c's [layer][3] cache pointers at entry c (entry 0 = member 0's
+    // single-slot table, so the single-slot cache stays valid for that slot).
+    void prefill_tables(std::span<const std::uint32_t> slots) {
+        for (std::size_t c = 0; c < slots.size(); ++c)
+            for (unsigned L = 0; L < kLayers; ++L) {
+                std::uint16_t** e = pf_tab_h + (c * kLayers + L) * 3;
+                e[0] = cache_rows(kv::key, slots[c], L);
+                e[1] = cache_rows(kv::value, slots[c], L);
+                e[2] = cache_rows(kv::index_key, slots[c], L);
+            }
+        hip_ok(hipMemcpyAsync(pf_tab_d, pf_tab_h, slots.size() * kLayers * 3 * sizeof(void*), hipMemcpyHostToDevice, nullptr), "prefill tables");
+        hip_ok(hipStreamSynchronize(nullptr), "prefill tables");
+        pf_tab_slot = slots.front();
+    }
+
     void layers_forward(std::size_t n, std::span<const Row> rows, std::uint32_t slot, std::uint64_t pos0, unsigned n_layers) {
         layers_range(n, rows, slot, pos0, 0, n_layers);
     }
@@ -2321,7 +2365,7 @@ struct Engine::Impl {
                 (pf_msa_batch || (pf_idx_tile && n > 8) || (pf_msa_rework != 0 && n > 8));
             if (tl && !traced_batch) tl->mark("msa", true);
             if (rows.empty() && attn_prefill_fused) {  // one sequence, windows of <= 16 consecutive rows (causal)
-                std::uint16_t* const* tab = pf_tab_d + std::size_t{L} * 3;
+                std::uint16_t* const* tab = pf_tab_d + (pf_tab_member * kLayers + L) * 3;
                 for (std::size_t r0 = 0; r0 < n; r0 += 16) {
                     const auto m = static_cast<std::uint32_t>(std::min<std::size_t>(16, n - r0));
                     mfused::DecodeView dv{};
@@ -2517,8 +2561,18 @@ struct Engine::Impl {
             return 1;
         return std::min<std::size_t>(pf_moe_cap, strix::pair::prefill_group::moe_width(pf_moe_group, static_cast<unsigned>(m)));
     }
+    // Members per group-wide MoE call of a multi-slot unit: all of them when their summed rows fit the multi-slot
+    // workspace (the eligibility of pf_moe_width otherwise), else one call per member.
+    std::size_t pf_slots_moe_width(unsigned L, bool i4_layer, std::span<const std::size_t> rows) const {
+        if (pf_sws == nullptr || i4_layer || !layers[L].moe || !moe_opt || gemv || fp32_prefill || pf_table_stats ||
+            profiling || !mmoe::prefill_moe_device_plan(opt.max_rows) || grp_route.size() + 1U < rows.size())
+            return 1;
+        std::size_t total = 0;
+        for (const auto n : rows) total += n;
+        return total <= pf_sws_rows ? std::min<std::size_t>(rows.size(), mmoe::kPrefillMoeSegments) : 1U;
+    }
     // One group-wide MoE call (gv: the chunks' normed rows, router tables and outputs).
-    void stage_ffn_group(unsigned L, mmoe::PrefillMoeGroupView& gv) {
+    void stage_ffn_group(unsigned L, mmoe::PrefillMoeGroupView& gv, bool slots = false) {
         const Layer& y = layers[L];
         gv.experts = y.experts_raw_d;
         gv.shared = y.shared_raw;
@@ -2527,7 +2581,8 @@ struct Engine::Impl {
             ~TimelineMoe() { if (on) mmoe::set_prefill_marker(nullptr, nullptr); }
         } timeline_moe{tl != nullptr};
         if (tl) mmoe::set_prefill_marker(PrefillTimeline::moe_mark, tl);
-        mmoe::enqueue_prefill_moe_group(gv, pf_gws, pf_gws_bytes, nullptr);
+        if (slots) mmoe::enqueue_prefill_moe_group(gv, pf_sws, pf_sws_bytes, nullptr);
+        else mmoe::enqueue_prefill_moe_group(gv, pf_gws, pf_gws_bytes, nullptr);
     }
 
     void stage_ffn_impl(unsigned L, std::size_t n, float* out, const mmoe::I4Layer* prefill_i4,
@@ -2755,19 +2810,24 @@ struct Engine::Impl {
     // exchange as a decode step (shared strix::xport::argmax_exchange: no full-logits download, no CPU scan), else
     // head_argmax. Same rule on both paths (first max, rank 0 wins ties, non-finite fails both ranks). The prefill
     // module has been drained by the caller; the routed communicator gives the transport back as before a decode step.
-    std::uint32_t head_pick_last(const float* row) {
-        if (xf == nullptr || !xfer_on) return head_argmax(row, 1)[0];
+    std::uint32_t head_pick_last(const float* row) { return head_pick_rows(row, 1)[0]; }
+    // The same pick over n <= kMaxStepRows contiguous rows (the decode step's head form): the members of a multi-slot
+    // prefill; `logits` then holds their score rows in order (sampling reads them like a step's rows).
+    std::vector<std::uint32_t> head_pick_rows(const float* rows_in, std::size_t n) {
+        if (n == 0 || n > kMaxStepRows) throw std::invalid_argument("head pick: 1..8 rows");
+        if (xf == nullptr || !xfer_on) return head_argmax(rows_in, n);
         if (comm.device_exchange()) comm.release_transport(nullptr);
         mark();
-        lib.mm(head, row, logits, 1, true);
-        mx::argmax_exchange(*xf, logits, 1U, static_cast<unsigned>(vn), static_cast<unsigned>(vn),
+        lib.mm(head, rows_in, logits, n, true);
+        mx::argmax_exchange(*xf, logits, static_cast<unsigned>(n), static_cast<unsigned>(vn), static_cast<unsigned>(vn),
                             opt.rank == 0 ? 0U : static_cast<std::uint32_t>(kVocabPad), calls, out_ids_d);
-        std::uint32_t id = 0;
-        hip_ok(hipMemcpy(&id, out_ids_d, sizeof(id), hipMemcpyDeviceToHost), "id");
+        std::vector<std::uint32_t> ids(n);
+        hip_ok(hipMemcpy(ids.data(), out_ids_d, n * sizeof(std::uint32_t), hipMemcpyDeviceToHost), "id");
         xf->drain();
-        if (id == mx::kNonFinite) throw std::runtime_error("non-finite logits");
+        for (const auto id : ids)
+            if (id == mx::kNonFinite) throw std::runtime_error("non-finite logits");
         lap(prof.head);
-        return id;
+        return ids;
     }
 
     // Resumable prefill (serve scheduler, qualification notes): prefill()'s walk over the chunks / groups as a
@@ -3093,6 +3153,120 @@ struct Engine::Impl {
         return next;
     }
 
+    // Multi-slot prompt prefill (Engine::prefill_slots): the interleaved unit of prefill_group with whole prompts of
+    // different slots as its members. Usable where a long prompt's chunks interleave (the same exchanges, buffers and
+    // group-wide MoE call); 0 where they would not (prefill_resume's task.grouped conditions plus FP32 prefill and the
+    // prompt-output digest, which are per prompt).
+    unsigned prefill_slots_width() const {
+        const bool module = pf != nullptr && pf_on && !pf_force_comm;
+        if (!pf_interleave || !(module || pf_comm_interleave) || profiling || fp32_prefill || check_prompt_outputs ||
+            opt.unit_chunks == 1)
+            return 0U;
+        const std::size_t width = std::min<std::size_t>({unit_width(), grp_h.size() + 1U, std::size_t{kPfGroupMax}});
+        return width >= 2U ? static_cast<unsigned>(width) : 0U;
+    }
+    std::vector<std::uint32_t> prefill_slots(std::span<const Engine::PrefillMember> members) {
+        no_task("prefill_slots");
+        const std::size_t count = members.size();
+        const std::size_t width = prefill_slots_width();
+        if (width < 2U || count < 2U || count > kMaxStepRows) throw std::logic_error("prefill_slots: no multi-slot unit / 2..8 members");
+        std::vector<bool> seen(opt.slots, false);
+        for (const auto& mb : members) {
+            const std::uint64_t end = mb.pos0 + mb.tokens.size();
+            if (mb.slot >= opt.slots || seen[mb.slot] || mb.tokens.empty() || mb.tokens.size() > opt.max_rows ||
+                end > opt.capacity || (model_fast_i4 && end >= i4_min_rows && mmoe::prefill_iu4()))
+                throw std::invalid_argument("prefill_slots: member slot / rows / INT4 regime");
+            seen[mb.slot] = true;
+        }
+        // The per-prompt state prefill_begin sets, identical for every member (EXL3 regime, one chunk each).
+        const bool chain = mmoe::prefill_i4_chain(members[0].tokens.size());
+        for (const auto& mb : members)
+            if (mmoe::prefill_i4_chain(mb.tokens.size()) != chain) throw std::invalid_argument("prefill_slots: member chain");
+        jit_settle(false);
+        task = PfTask{};
+        task.slot = members[0].slot;
+        task.pos0 = members[0].pos0;
+        task.i4.begin(members[0].pos0 + members[0].tokens.size(), i4_min_rows);
+        task.chunks = count;
+        task.open = true;
+        pf_i4_chain = chain;
+        last_out = {};
+        last_result = {};
+        tap_sink = {};
+        if (pf != nullptr) {
+            pf_stats0 = pf->stats();
+            pf_f16_overflow0 = pf->f16_overflows();
+        }
+        gemv = false;
+        tl = timeline.get();
+        if (tl) tl->begin();
+        struct Active {
+            Impl& m;
+            ~Active() {
+                if (m.pf_active) {
+                    m.pf_active = false;
+                    try {
+                        m.pf->drain();
+                    } catch (...) {
+                    }
+                }
+            }
+        } active{*this};
+        pf_active = pf != nullptr && pf_on && !pf_force_comm;
+        if (pf_active && comm.device_exchange()) comm.release_transport(nullptr);
+        try {
+            for (std::size_t u0 = 0; u0 < count; u0 += width) {
+                const std::size_t m = std::min(width, count - u0);
+                std::array<UnitMember, kPfGroupMax> unit{};
+                for (std::size_t c = 0; c < m; ++c) {
+                    const auto& mb = members[u0 + c];
+                    unit[c] = {mb.slot, mb.pos0, mb.tokens.data(), mb.tokens.size()};
+                }
+                (void)run_unit(std::span<const UnitMember>(unit.data(), m), true, 0, kLayers);
+                // Each member's last final-normed row (member 0 in hn, member c in grp_hn[c - 1]) to the head rows,
+                // in order on the stream, before the next unit reuses the member buffers.
+                for (std::size_t c = 0; c < m; ++c) {
+                    const float* src = (c == 0 ? hn : grp_hn[c - 1]) + (unit[c].rows - 1) * kHidden;
+                    hip_ok(hipMemcpyAsync(pf_heads_d + (u0 + c) * kHidden, src, kHidden * sizeof(float),
+                                          hipMemcpyDeviceToDevice, nullptr), "prefill head rows");
+                }
+                calls += m;  // one call per member, as the chunk-serial order counts each prompt's call
+                task.c += m;
+            }
+            if (pf_active) pf->drain();
+            auto next = head_pick_rows(pf_heads_d, count);
+            ++calls;
+            const bool half = pf_half();
+            pf_active = false;
+            if (pf != nullptr) {
+                const auto st = pf->stats();
+                if (st.exchanges > pf_stats0.exchanges)
+                    strix::xport::print_exchange_receipt(opt.rank, half ? pf_fmt : strix::xport::ExchangeFormat::f32,
+                                                         st.exchanges - pf_stats0.exchanges, st.bytes - pf_stats0.bytes,
+                                                         st.wire - pf_stats0.wire);
+                if (const auto ov = pf->f16_overflows() - pf_f16_overflow0; ov != 0)
+                    throw std::runtime_error("STRIX_TP2_EXCHANGE_FMT=f16: " + std::to_string(ov) +
+                                             " pack threads saw a partial beyond the binary16 range (use f32)");
+            }
+            hip_ok(hipDeviceSynchronize(), "prefill slots");
+            if (model_fast_i4) jit_collect(true);
+            mmoe::prefill_moe_device_check();
+            if (tl) tl->report(opt.rank);
+            tl = nullptr;
+            ++prof.calls;
+            task.open = false;
+            return next;
+        } catch (...) {
+            comm.cancel_pending("prefill failure");
+            pf_comm_inflight = false;
+            (void)hipDeviceSynchronize();
+            tl = nullptr;
+            task.open = false;
+            task.saved = false;
+            throw;
+        }
+    }
+
     // m = ceil(rows / max_rows) consecutive chunks of one prompt, layer-interleaved on the one stream (design notes):
     // per layer S1 (post of layer L-1, attention, o_proj, send) for every chunk in order, then S2 (post, FFN, send) for
     // every chunk in order. Each chunk's kernels get exactly the arguments of the chunk-serial order; the exchanges of
@@ -3102,8 +3276,27 @@ struct Engine::Impl {
     // layer L1 (independent kernels on per-member buffers, the same arguments); the resumed unit skips them.
     const float* prefill_group(std::uint32_t slot, std::span<const std::uint32_t> toks, std::uint64_t pos0, unsigned L0 = 0,
                                unsigned L1 = kLayers) {
-        namespace px = strix::minimax::pfx;
         const std::size_t m = (toks.size() + opt.max_rows - 1) / opt.max_rows;
+        if (m > kPfGroupMax) throw std::logic_error("prefill_group: unit wider than kPfGroupMax");
+        std::array<UnitMember, kPfGroupMax> members{};
+        for (std::size_t c = 0; c < m; ++c) {
+            const std::size_t r0 = c * opt.max_rows;
+            members[c] = {slot, pos0 + r0, toks.data() + r0, std::min<std::size_t>(opt.max_rows, toks.size() - r0)};
+        }
+        return run_unit(std::span<const UnitMember>(members.data(), m), false, L0, L1);
+    }
+    // One member of an interleaved prefill unit: a chunk of one prompt, or (multi-slot unit) a whole prompt of its own
+    // slot. Each member's kernels get the arguments of its own chunk-serial call (rows, slot, positions, tables).
+    struct UnitMember {
+        std::uint32_t slot = 0;
+        std::uint64_t pos0 = 0;
+        const std::uint32_t* toks = nullptr;
+        std::size_t rows = 0;
+    };
+    // slots: a multi-slot unit (every member's last row is needed: no headless chunks; one attention table per member).
+    const float* run_unit(std::span<const UnitMember> unit, bool slots, unsigned L0, unsigned L1) {
+        namespace px = strix::minimax::pfx;
+        const std::size_t m = unit.size();
         float* const h0 = h;
         float* const hn0 = hn;
         std::array<float*, kPfGroupMax> H{}, HN{}, P{}, R{};
@@ -3120,7 +3313,7 @@ struct Engine::Impl {
             RT[c] = c == 0 || grp_route.empty() ? route0 : grp_route[c - 1];
             P[c] = !via_comm ? part : c == 0 ? part : grp_part[c - 1];  // the module copies `part` into its TX slot at once
             R[c] = !via_comm ? nullptr : c == 0 ? remote : grp_remote[c - 1];
-            N[c] = std::min<std::size_t>(opt.max_rows, toks.size() - c * opt.max_rows);
+            N[c] = unit[c].rows;
         }
         // One deterministic decision for the whole unit, identical on both ranks.
         // Rejected groups take exactly the ordinary off-switch scheduling path.
@@ -3138,6 +3331,7 @@ struct Engine::Impl {
             hn = HN[c];
             route_d = ids_d = RT[c];
             pf_idx_member = c;
+            pf_tab_member = slots ? c : 0U;
             if (tl) tl->context(task.c + c, tl->layer);
         };
         struct Restore {
@@ -3149,6 +3343,7 @@ struct Engine::Impl {
                 e.hn = saved_hn;
                 e.route_d = e.ids_d = saved_route;
                 e.pf_idx_member = 0;
+                e.pf_tab_member = 0;
             }
         } restore{*this, h0, hn0, route0};
         // Communicator backend: one exchange in flight (its start() / finish() contract). Sends are finished in FIFO
@@ -3230,14 +3425,20 @@ struct Engine::Impl {
             ++f_head;
             return px::Exchanger::View{P[c], R[c]};
         };
-        if (attn_prefill_fused) prefill_table(slot);
+        if (attn_prefill_fused && slots) {
+            std::array<std::uint32_t, kPfGroupMax> member_slots{};
+            for (std::size_t c = 0; c < m; ++c) member_slots[c] = unit[c].slot;
+            prefill_tables(std::span<const std::uint32_t>(member_slots.data(), m));
+        } else if (attn_prefill_fused) {
+            prefill_table(unit[0].slot);
+        }
         for (std::size_t c = 0; task.layer == 0 && task.first_layer > 0 && c < m; ++c) {
             use(c);
-            fetch_cut(pos0 + c * opt.max_rows, N[c]);
+            fetch_cut(unit[c].pos0, N[c]);
         }
         for (std::size_t c = 0; L0 == 0 && c < m; ++c) {
             use(c);
-            embed_rows(toks.data() + c * opt.max_rows, N[c]);
+            embed_rows(unit[c].toks, N[c]);
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, rmsnorm_gemma_kernel, dim3(static_cast<unsigned>(N[c])), dim3(256), 0, nullptr, h, w_in0, hn, kHidden);
         }
         const bool i4_on = model_fast_i4 && task.i4.on && mmoe::prefill_iu4();
@@ -3251,7 +3452,7 @@ struct Engine::Impl {
             // Headless chunks (strix/prefill_headless.hpp): at the last layer every chunk but the last runs cache-only;
             // skip0 = the leading chunks that did, whose exchanges, post, router, FFN and final post are not run (both
             // ranks decide from the same inputs). Rows of other chunks are observed with taps or output digests.
-            const unsigned headless = pf_headless ? strix::prefill_headless::headless_chunks(L, kLayers, static_cast<unsigned>(m),
+            const unsigned headless = pf_headless && !slots ? strix::prefill_headless::headless_chunks(L, kLayers, static_cast<unsigned>(m),
                                                                                               L1 == kLayers, taps_on || check_prompt_outputs)
                                                   : 0U;
             std::size_t skip0 = 0;
@@ -3265,7 +3466,7 @@ struct Engine::Impl {
                     if (tl) tl->mark("ffn-post", false);
                 }  // L0 > 0: done at the pause
                 float* o = out_of(c);
-                if (stage_attn(L, N[c], {}, slot, pos0 + c * opt.max_rows, o, c < headless)) {
+                if (stage_attn(L, N[c], {}, unit[c].slot, unit[c].pos0, o, c < headless)) {
                     if (skip0 != c) throw std::logic_error("prefill_group: headless chunks must lead the unit");
                     skip0 = c + 1;
                     ++pf_headless_chunks;
@@ -3289,16 +3490,18 @@ struct Engine::Impl {
                 last_read(c);
                 if (tl) tl->mark("attention-post-router", false);
             };
-            const std::size_t moe_w = pf_moe_width(L, i4 != nullptr, m);
+            const std::size_t moe_w = slots ? pf_slots_moe_width(L, i4 != nullptr, std::span<const std::size_t>(N.data(), m))
+                                            : pf_moe_width(L, i4 != nullptr, m);
             if (i4 == nullptr && pf_stats && y.moe) jit_moe_begin(L);  // EXL3 timing does not depend on the row gate
             for (std::size_t c0 = skip0; c0 < m;) {
                 // A sub-group runs as one group-wide MoE call when every member writes its own output buffer (the
                 // module's TX slots in place, or the communicator's per-member partials) and has the rows the
-                // group-wide plan needs; any other span keeps one call per chunk.
+                // group-wide plan needs (any member length: the view carries each member's first row); any other span
+                // keeps one call per chunk.
                 const std::size_t span = std::min<std::size_t>(moe_w, m - c0);
                 bool grouped = span >= 2;
                 for (std::size_t c = c0; grouped && c < c0 + span; ++c)
-                    grouped = N[c] >= mmoe::prefill_moe_group_min_rows() && (c + 1 == c0 + span || N[c] == opt.max_rows) &&
+                    grouped = N[c] >= mmoe::prefill_moe_group_min_rows() &&
                               (via_comm || (half ? pf_fmt_f16_ready : pf_inplace || (pf_tx_uncached && N[c] > kMaxStepRows)));
                 if (!grouped) {
                     for (std::size_t c = c0; c < c0 + span; ++c) {
@@ -3313,12 +3516,12 @@ struct Engine::Impl {
                 }
                 mmoe::PrefillMoeGroupView gv;
                 gv.segments = static_cast<std::uint32_t>(span);
-                gv.seg_rows = static_cast<std::uint32_t>(opt.max_rows);
                 std::array<float*, kPfGroupMax> O{};
                 for (std::size_t sm = 0; sm < span; ++sm) {
                     const std::size_t c = c0 + sm;
                     post_router(c);
                     gv.rows += static_cast<std::uint32_t>(N[c]);
+                    gv.row0[sm + 1] = gv.rows;
                     gv.y[sm] = HN[c];
                     gv.routes[sm] = RT[c];
                 }
@@ -3330,7 +3533,7 @@ struct Engine::Impl {
                     gv.out[sm] = O[sm];
                 }
                 use(c0);
-                stage_ffn_group(L, gv);
+                stage_ffn_group(L, gv, slots);
                 jit_count(L, false);
                 for (std::size_t sm = 0; sm < span; ++sm) {
                     use(c0 + sm);
@@ -3956,6 +4159,11 @@ std::uint64_t Engine::prefill_reuse_rows() const {
     // is already narrower, so the group width does not enter the alignment (kReuseChunks bounds it at one chunk).
     return std::uint64_t{impl_->opt.max_rows} * std::min(impl_->pf_group, strix::pair::prefill_group::kReuseChunks);
 }
+std::vector<std::uint32_t> Engine::prefill_slots(std::span<const PrefillMember> members) {
+    return impl_->prefill_slots(members);
+}
+unsigned Engine::prefill_slots_width() const { return impl_->prefill_slots_width(); }
+std::uint64_t Engine::prefill_slots_member_rows() const { return impl_->opt.max_rows; }
 bool Engine::prefill_int4_regime(std::uint64_t prompt_rows) const {
     return impl_->model_fast_i4 && prompt_rows >= impl_->i4_min_rows && mmoe::prefill_iu4();
 }

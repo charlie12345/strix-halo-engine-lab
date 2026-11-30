@@ -54,9 +54,10 @@ inline constexpr unsigned union_groups(unsigned rows, unsigned top_k, unsigned e
 }
 
 // Largest expert count the device union keeps as a presence bitmask in shared memory, and the widest union launch
-// (the verify / replay widths: 2, 4, 8, 16 rows).
+// of the resident rows kernels. The descriptor-bound replay widths are independent.
 inline constexpr unsigned kMaxUnionExperts = 1024U;
 inline constexpr unsigned kMaxUnionRows = 16U;
+inline constexpr unsigned kWideUnionRows = 32U;
 
 // Host statement of the expert union of a routed rows launch. Assignment a = row * top_k + slot participates when its
 // row is valid (row_valid empty or row_valid[row] != 0), its status word is zero (status empty = all routed) and

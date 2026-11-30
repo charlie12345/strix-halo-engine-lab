@@ -7,11 +7,13 @@
 #include "core/f16_tile_gemm.hpp"
 #include "core/fma_rows.hpp"
 #include "strix/hip/legacy_launch.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/weight/formats/scalar_float.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <limits>
+#include <optional>
 #include <string_view>
 #include <type_traits>
 
@@ -54,6 +56,11 @@ inline decltype(auto) with_round_store(const Bf16RowProjection& first, Body&& bo
     return body(std::integral_constant<RoundStore, RoundStore::incumbent>{});
 }
 
+inline bool bf16_rows_gfx1151() {
+    namespace arch = ::strix::hip::arch;
+    return arch::target_from_name(arch::detail::current_device_caps().arch) == arch::Target::Gfx1151;
+}
+
 // store_used (optional) receives the round store the WMMA tile or the FMA rows were launched with (incumbent when the
 // call does not round or runs the tight rows).
 template <Bf16RowsSchedule Schedule = Bf16RowsSchedule::legacy>
@@ -83,6 +90,10 @@ inline hipError_t enqueue_bf16_rows(const float* input, unsigned input_width, un
                         projections[p].outputs, effective_pitch(projections[p])};
             outputs[p] = projections[p].output;
         }
+        if (env_flag_default_off("STRIX_DENSE_FMA_ROWS_SPLIT") &&
+            bf16_fma_rows_split(input, input_width, rows, projections) && bf16_rows_gfx1151())
+            return dense_linear::launch_bf16_tight_rows_group<1U, false, true>(views, outputs, group.count, input,
+                                                                             rows, stream);
         if (group.count == 1U)
             return round_bf16 ? dense_linear::enqueue_bf16_tight_rows<true>(views[0], input, outputs[0], rows, stream)
                               : dense_linear::enqueue_bf16_tight_rows(views[0], input, outputs[0], rows, stream);
@@ -112,6 +123,10 @@ inline hipError_t enqueue_bf16_rows(const float* input, unsigned input_width, un
                     if (wmma_group.count == 0U) return hipSuccess;
                 }
             }
+            if (env_flag_default_on("STRIX_HIP_BF16_FEW_ROWS") &&
+                bf16_wmma_few_rows(input, input_width, rows, projections) && bf16_rows_gfx1151())
+                return f16_tile_gemm::gemm_bf16_few_rows_projections<round>(input, rows, input_width,
+                                                                         pitch / sizeof(std::uint16_t), wmma_group, stream);
             if (pitch == natural_row_bytes)
                 f16_tile_gemm::gemm_bf16_projections<round>(input, rows, input_width, wmma_group, stream);
             else
@@ -329,6 +344,24 @@ inline bool image_routes_device_qualified(hipStream_t stream) {
     if (const auto* injected = image_device_class_override())
         return image_routes_measured_device(injected->arch, injected->wave_size, injected->compute_units);
     return image_routes_device_qualified_ordinal(image_routes_current_device());
+}
+
+// Empty means the ordered per-input calls are still required. A returned HIP status
+// belongs to a submitted group and must be propagated by the caller.
+inline std::optional<hipError_t> try_enqueue_bf16_wide_row(
+    unsigned width, std::span<const InputRowProjection<Bf16RowProjection>> members,
+    unsigned max_outputs, hipStream_t stream) {
+    if (!bf16_wide_row_admitted(width, members, max_outputs)) return std::nullopt;
+    dense_linear::WideTightGroup group{};
+    for (std::size_t i = 0; i < members.size(); ++i) {
+        const auto& [input, projection] = members[i];
+        const auto pitch = projection.row_bytes == 0U ? std::size_t{width} * sizeof(std::uint16_t) : projection.row_bytes;
+        group.in[i] = input;
+        group.out[i] = projection.output;
+        group.w[i] = {reinterpret_cast<const std::uint8_t*>(projection.weights), width, projection.outputs, pitch};
+    }
+    return dense_linear::enqueue_wide_tight_rows_group<weight_decode::Format::bf16, false>(
+        group, static_cast<unsigned>(members.size()), 1U, stream);
 }
 
 // The same for the current device (the default stream).

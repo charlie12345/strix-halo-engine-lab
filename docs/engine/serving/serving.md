@@ -352,6 +352,28 @@ golden with the matching numerical profile pair and the same calibration rows. T
 [engine reference](../../getting-started/engine-reference.md#command-line) lists the full v5
 organization for an explicit dense-A8 command.
 
+### Explicit dense-A8 calibration and batched serving
+
+Use a HIP build with `STRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME=ON`. In the two
+commands above, replace `"${ORG[@]}"` with the same `"${DENSE_A8[@]}"` array.
+Regenerate the golden and use its new SHA. Keep the explicit T8192 flags on
+the dump only. The serving command can use `--http-batch 4` to admit up to
+four concurrent requests, subject to the available KV and workspace budget.
+
+```bash
+DENSE_A8=(--unqualified-context --optimization-profile auto
+  --numerical-profile hc-splitk-f32+q51-q80-a8-down+q5k-a8-gateup+dense-a8-v1
+  --q51-slot-parallel-down --batched-moe-activation
+  --wave8-q8-gdn-input --wave8-q8-gdn-output --wave8-q8-qsa-output
+  --prefetch-q8-lm-head --wave8-q8-lm-head)
+```
+
+Inspect the serving command with `--print-effective-config`. When T8192 fits,
+`serve_prefill_notice` shows its automatic admission and FP16 arithmetic.
+`STRIX_SERVE_FP16_MTP=0` retains the T8192 schedule and the dense-A8 arithmetic
+used for decode. Device throughput and admitted slot counts depend on memory
+and the workload.
+
 ### Automatic T8192 scheduling measurements
 
 The following measurements are for the scheduling comparison. The published check for the

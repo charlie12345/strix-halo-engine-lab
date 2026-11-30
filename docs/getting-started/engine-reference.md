@@ -114,25 +114,21 @@ per-phase timing session is now `--timing-profile NAME:PROMPT.u32:STEPS` (the
 old `--profile NAME:PROMPT.u32:STEPS` still works, with a notice). Quality bar:
 `tools/strix-gate/fast_logit_gate.py compare --mode turbo` (see its README).
 
-KV precision is one shared option for every engine
-([session/kv_precision.hpp](../../include/strix/session/kv_precision.hpp)):
-`--kv native|fp32|fp16|bf16|fp8|int8` on the command line, `kv = "..."` in a
-`--serve-config` file. EXACT and FAST run the model's native KV; TURBO defaults
-to fp8 where the engine has an fp8 KV path and otherwise keeps the native KV
-with a note. An explicit `--kv` wins over non-EXACT tier defaults. EXACT
-requires native KV, including when a legacy spelling requests a different
-precision. The error includes the effective tier and native KV receipt. Nothing else selects it
-(no slot count, memory or context input), and every run prints it (`"kv"` in
-the receipt and effective config, or one `strix-kv: {...}` line on stderr).
-A precision an engine has no path for is refused by name with what it supports:
+KV precision uses the shared `--kv PRECISION` resolver on routes that expose it.
+The serving configuration key is `kv`. EXACT requires the route's native precision.
+An explicit supported value wins over FAST and TURBO tier defaults. The resolver
+names its supported values when it refuses a request. Inspect `kv` in the receipt
+or effective configuration, or the `strix-kv` startup line.
 
-| Engine | Native | Other paths | `--kv fp8` |
-|---|---|---|---|
-| Qwen HIP | bf16 | int8 (`kv-int8-tok-v1`; legacy `--attention-kv-storage`) | refused (no FP8 on gfx1151) |
-| Qwen CUDA (MoE) | bf16 | none | refused |
-| Qwen CUDA dense | bf16 | fp8 (e4m3 shadow: `--kv fp8` = the attn8 levers) | accepted outside EXACT |
-| DeepSeek pair / RTX | fp8 (model-defined ring + FP4 compressed) | none | native |
-| GLM pair, MiniMax pair | bf16 | none | refused |
+| Route | Native | Other formats |
+|---|---|---|
+| Qwen Flash Next HIP | bf16 | Explicit token-scaled INT8 (`kv-int8-tok-v1`) via `--attention-kv-storage` on admitted serial routes |
+| Qwen3.8-27B HIP decode and speculative CLI | bf16 | Int8G16 by default in FAST and TURBO on main. READY adds `--kv int4` and selects it in TURBO |
+| Qwen3.8-27B CUDA | bf16 | E4M3 shadow on admitted routes. READY adds explicit `--kv nvfp4`. The separate READY CUDA change adds explicit `--kv int4` |
+| DeepSeek pair / RTX | model-defined FP8 and FP4 | Native storage in every tier |
+| GLM and MiniMax pair | bf16 | Native storage |
+
+[KV policy and runtime overrides](../architecture/07-state-kv-and-recurrence.md#shared-kv-and-tier-policy).
 
 Qwen on CUDA (sm_120, `strix-cuda-qwen-serve` and the other entries through the shared option resolver
 [cuda/qwen_options.hpp](../../include/strix/cuda/qwen_options.hpp), which binds

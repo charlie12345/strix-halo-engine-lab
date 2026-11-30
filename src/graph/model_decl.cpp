@@ -1,5 +1,6 @@
 #include "strix/graph/model_decl.hpp"
 
+#include "strix/core/loop_spec.hpp"
 #include "strix/weight/admission.hpp"
 
 #include <algorithm>
@@ -1020,7 +1021,22 @@ void ModelDeclLoader::validate_schema(const T& fields) {
         {"expert_ff", Sym::expert_ff}, {"latent", Sym::latent}};
     for (const auto& [key, sym] : legacy_dims)
         if (get(dims_, key)) out_.symbols.value[static_cast<std::size_t>(sym)] = dimension(key, "dims");
-    out_.schedule = schedule(word(table(fields, "schedule"), "order"), count);
+    // [loop] (strix/core/loop_plan.hpp) builds the schedule at its native depth; with an explicit schedule.order
+    // both must name the same visits.
+    if (const auto& loop = table(fields, "loop"); !loop.empty()) {
+        try {
+            out_.loop = core::parse_loop_spec(loop, count);
+        } catch (const std::invalid_argument& error) {
+            fail("loop", error.what());
+        }
+        const auto order = word(table(fields, "schedule"), "order");
+        const auto native = out_.loop.native().order();
+        out_.schedule = schedule(order.empty() ? V(native) : order, count);
+        if (!order.empty() && out_.schedule != schedule(native, count)) fail("loop", "disagrees with schedule.order");
+    } else {
+        out_.loop.layers = count;
+        out_.schedule = schedule(word(table(fields, "schedule"), "order"), count);
+    }
     read_classes(fields, count);
     read_formats(fields, count);
     out_.states = rows(fields, "state");

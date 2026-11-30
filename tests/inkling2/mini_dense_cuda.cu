@@ -13,6 +13,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace {
 
@@ -41,9 +42,9 @@ bool check_norm_and_embedding() {
 bool check_attention_prepare_and_output() {
     using namespace mini;
     constexpr auto visits = mini_schedule();
-    constexpr std::size_t role_count = static_cast<unsigned>(Role::output) + 1U;
+    constexpr auto role_count = static_cast<unsigned>(Role::output) + 1U;
     constexpr auto mode = cc::DenseArith::mma1;
-    std::array<std::unique_ptr<Buffer<std::uint16_t>>, role_count> matrices;
+    std::vector<std::unique_ptr<Buffer<std::uint16_t>>> matrices(role_count);
     MiniCudaProjectionWeights weights;
     for (unsigned i = 0; i < role_count; ++i) {
         const auto spec = mini_attention_projection_spec(static_cast<Role>(i));
@@ -119,7 +120,7 @@ bool check_attention_prepare_and_output() {
     return out.data[0] == 1.046875F && out.data[kHiddenWidth - 1U] == 0.0F;
 }
 
-bool check_tall_attention_projection_bits(unsigned rows) {
+bool check_tall_attention_projection_bits(unsigned rows, bool wide_short = false) {
     constexpr unsigned width = mini::kHiddenWidth;
     constexpr std::array projections{
         std::pair{Role::query, false}, std::pair{Role::relative, false}, std::pair{Role::sink, false},
@@ -151,7 +152,10 @@ bool check_tall_attention_projection_bits(unsigned rows) {
         Buffer<float> expected(output_elements);
         Buffer<float> actual(output_elements + 4U, -1234.5F);
         const cc::DenseWeight matrix{weight.data, cc::WeightFormat::bf16, out, width};
-        if (cc::dense_big_supported(matrix)) {
+        if (wide_short) {
+            const std::array reference{mini::MiniCudaDenseProjection{weight.data, out, expected.data, round_bf16}};
+            require(mini::enqueue_mini_cuda_dense_rows(input.data, width, rows, reference, nullptr));
+        } else if (cc::dense_big_supported(matrix)) {
             cc::BigAct act{};
             require(cc::dense_big_split(input.data, rows, width, cc::WeightFormat::bf16, 3, &act, nullptr, ctx.get()));
             require(cc::dense_big_gemm(matrix, act, expected.data, nullptr,
@@ -164,7 +168,9 @@ bool check_tall_attention_projection_bits(unsigned rows) {
                 }));
         }
         const std::array project{mini::MiniCudaDenseProjection{weight.data, out, actual.data, round_bf16}};
-        require(mini::enqueue_mini_cuda_dense_rows(input.data, width, rows, project, nullptr, cc::DenseArith::mma3, ctx.get()));
+        require(mini::enqueue_mini_cuda_dense_rows(input.data, width, rows, project, nullptr, cc::DenseArith::mma3,
+                                                   wide_short ? nullptr : ctx.get(), strix::core::Bf16Operand::fp32,
+                                                   nullptr, wide_short));
         require(cudaDeviceSynchronize());
         if (std::memcmp(expected.data, actual.data, output_elements * sizeof(float)) ||
             !std::all_of(actual.data + output_elements, actual.data + output_elements + 4U,
@@ -398,6 +404,8 @@ int main() {
     const std::pair<const char*, bool (*)()> checks[] = {
         {"norm and embedding", check_norm_and_embedding},
         {"attention prepare and output", check_attention_prepare_and_output},
+        {"wide short projection bits, 33 rows", [] { return check_tall_attention_projection_bits(33U, true); }},
+        {"wide short projection bits, 64 rows", [] { return check_tall_attention_projection_bits(64U, true); }},
         {"tall projection bits, 33 rows", [] { return check_tall_attention_projection_bits(33U); }},
         {"tall projection bits, 2048 rows", [] { return check_tall_attention_projection_bits(2048U); }},
         {"declared operand, 2048 rows", [] { return check_declared_operand(2048U); }},

@@ -58,7 +58,7 @@ void words() {
     check(kvp::default_form(Precision::fp8) == "kv-e4m3-tok-v1" && kvp::default_form(Precision::int8) == "kv-int8-tok-v1" &&
               kvp::default_form(Precision::bf16) == "bf16",
           "default forms are strix/kv_storage.hpp's identities");
-    check(kHip.supported_text() == "bf16|int8" && kBf16Only.supported_text() == "bf16" && kCuda.supported_text() == "bf16|fp8",
+    check(kHip.supported_text() == "bf16|int8" && kBf16Only.supported_text() == "bf16" && kCuda.supported_text() == "bf16|fp8|int4|nvfp4|nvfp4-rne",
           "supported list");
 }
 
@@ -230,6 +230,53 @@ void cuda_adapter() {
     check(refusal([&] { (void)qp::resolve_kv(Name::fast, request("fp8"), qp::Route::large_prefill, cli); }) ==
               "qwen35-cuda-dense: --kv sets decode_attn8; drop the --decode-attn8 option",
           "a lever option together with --kv is refused");
+    // --kv nvfp4: the NVFP4 decode shadow, explicit only; both e4m3 levers are forced off (it is not a lever of the table).
+    cli.clear();
+    const auto q4 = qp::resolve_kv(Name::fast, request("nvfp4"), qp::Route::large_prefill, cli);
+    check(qp::kv_nvfp4(q4) && q4.source == kvp::Source::explicit_option && q4.form == "kv-nvfp4-g16-row-pow2-v1" && q4.changes_output() &&
+              cli.size() == 2 && cli[0] == std::pair<std::string, std::string>{"decode_attn8", "off"} &&
+              cli[1] == std::pair<std::string, std::string>{"prefill_attn8", "off"},
+          "--kv nvfp4 = NVFP4 shadow, explicit, e4m3 levers off");
+    cli.clear();
+    cli.clear();
+    const auto rne = qp::resolve_kv(Name::fast, request("nvfp4-rne"), qp::Route::windows, cli);
+    check(qp::kv_nvfp4(rne) && rne.form == "kv-nvfp4-g16-row-e4m3-rne-v1" &&
+              rne.source == kvp::Source::explicit_option, "--kv nvfp4-rne has distinct explicit identity");
+    check(refusal([&] { (void)qp::resolve_kv(Name::standard, request("nvfp4-rne"), qp::Route::windows, cli); })
+              .find("--kv nvfp4-rne refused: exact requires native KV") != std::string::npos, "exact refuses RNE shadow");
+    cli.clear();
+    check(!qp::kv_nvfp4(qp::resolve_kv(Name::fast, request("fp8"), qp::Route::windows, cli)) &&
+              !qp::kv_nvfp4(qp::resolve_kv(Name::fast, {}, qp::Route::windows, cli)),
+          "fp8 and the absent word never select the NVFP4 shadow");
+    cli.clear();
+    for (const auto tier : {Name::standard}) {
+        check(refusal([&] { (void)qp::resolve_kv(tier, request("nvfp4"), qp::Route::windows, cli); })
+                  .find("--kv nvfp4 refused: exact requires native KV; strix-kv: ") != std::string::npos,
+              "exact refuses --kv nvfp4");
+    }
+    // --kv int4: the Int4G16 trait of the same shadow (portable half scale), explicit only, e4m3 levers off, exact refuses it.
+    cli.clear();
+    const auto i4 = qp::resolve_kv(Name::fast, request("int4"), qp::Route::large_prefill, cli);
+    check(qp::kv_int4(i4) && !qp::kv_nvfp4(i4) && i4.source == kvp::Source::explicit_option && i4.form == "kv-shadow-i4g16-v1" &&
+              i4.changes_output() && cli.size() == 2 && cli[0] == std::pair<std::string, std::string>{"decode_attn8", "off"} &&
+              cli[1] == std::pair<std::string, std::string>{"prefill_attn8", "off"},
+          "--kv int4 = Int4G16 shadow trait, explicit, e4m3 levers off");
+    cli.clear();
+    check(!qp::kv_int4(qp::resolve_kv(Name::fast, request("nvfp4"), qp::Route::windows, cli)) &&
+              !qp::kv_int4(qp::resolve_kv(Name::turbo, {}, qp::Route::windows, cli)),
+          "nvfp4 and the absent word (turbo too) never select the Int4G16 trait");
+    cli.clear();
+    check(refusal([&] { (void)qp::resolve_kv(Name::standard, request("int4"), qp::Route::windows, cli); })
+              .find("--kv int4 refused: exact requires native KV; strix-kv: ") != std::string::npos,
+          "exact refuses --kv int4");
+    cli.clear();
+    cli = {{"decode_attn8", "on"}};
+    check(refusal([&] { (void)qp::resolve_kv(Name::fast, request("nvfp4"), qp::Route::windows, cli); }) ==
+              "qwen35-cuda-dense: --kv sets decode_attn8; drop the --decode-attn8 option",
+          "a lever option together with --kv nvfp4 is refused");
+    const auto turbo4 = [&] { cli.clear(); return qp::resolve_kv(Name::turbo, request("nvfp4"), qp::Route::windows, cli); }();
+    check(qp::kv_nvfp4(turbo4) && turbo4.tier == Name::turbo && !cli.empty() && cli.back().first == "kv_fp8" && cli.back().second == "native",
+          "turbo + --kv nvfp4: the fp8 cell is set native, the NVFP4 shadow is explicit");
     // observe_kv(): the receipt reports what the resolved levers do.
     cli = {{"decode_attn8", "on"}};
     const auto exact = qp::resolve(Name::standard, qp::Regime{qp::Weights::nvfp4_rtn, qp::Route::windows, 64}, cli);

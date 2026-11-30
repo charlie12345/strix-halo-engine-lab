@@ -8,6 +8,7 @@
 #include <map>
 #include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace strix::session {
@@ -116,6 +117,13 @@ public:
       std::span<const std::uint32_t>, const Identity&) const;
   [[nodiscard]] std::shared_ptr<const PrefixSnapshot> lookup_turn(
       std::span<const std::uint32_t>, const Identity&, const TurnMetadata&) const;
+  // The completed turn of this conversation sharing the longest leading run of tokens with `prompt` (a follow-up
+  // whose chat template re-renders the previous reply differently still shares the previous prompt), and that run's
+  // length, cut to leave one token when the policy says so. {null, 0} = none shares a token.
+  [[nodiscard]] std::pair<std::shared_ptr<const PrefixSnapshot>, std::uint64_t> lookup_turn_prefix(
+      std::span<const std::uint32_t>, const Identity&, const TurnMetadata&) const;
+  // The kept completed turn of this conversation holding the most tokens (null = none).
+  [[nodiscard]] std::shared_ptr<const PrefixSnapshot> latest_turn(const Identity&, const TurnMetadata&) const;
   [[nodiscard]] bool turns_enabled() const noexcept;
   // Conservative declared payload bound, checked before consuming an anchor.
   [[nodiscard]] bool can_admit_turn(const Identity&, const TurnMetadata&,

@@ -13,8 +13,10 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
@@ -246,6 +248,10 @@ struct PreparedGqaStepLanes {
     state::LaneView lanes;
     state::LanePlane key_history;    // float [ConvTaps - 1][KvWidth] of this visit inside a slot
     state::LanePlane value_history;
+    // Tapes of the raw K / V rows of this visit inside a slot ([window row][KvWidth]; state::kNoLanePlane = none):
+    // rows flagged state::kLaneTape record them (a staged window's partial commit, session::RowAppendState).
+    state::LanePlane key_tape{state::kNoLanePlane, 0U};
+    state::LanePlane value_tape{state::kNoLanePlane, 0U};
 };
 
 struct PreparedGqaRows {
@@ -449,9 +455,9 @@ typename Backend::Status enqueue_prepared_gqa(
         if constexpr (!detail::PreparedGqaStepLaneBackend<Backend>) {
             return Backend::invalid;
         } else {
-            if (device_position || step_lanes->lanes.lanes != rows ||
-                std::ranges::any_of(groups, [](const PreparedGqaGroup& group) { return group.rows != 1U; }))
-                return Backend::invalid;
+            // Groups are the lanes' windows (one row each in a decode cohort; several rows of one slot in a mixed
+            // step, state::lane_continues_window); the device reads the windows from the lane columns.
+            if (device_position || step_lanes->lanes.lanes != rows) return Backend::invalid;
         }
     }
     unsigned remaining = rows;
@@ -492,16 +498,34 @@ typename Backend::Status enqueue_prepared_gqa(
                              k_projections[0], v_projections[0]};
         if (auto status = linear(inputs.query, all); status != Backend::success) return status;
     } else {
-        if (auto status = linear(inputs.query, q_projections); status != Backend::success) return status;
-        if (!full && inputs.key == inputs.value) {
-            const std::array kv{ k_projections[0], v_projections[0] };
-            if (auto status = linear(inputs.key, kv); status != Backend::success) return status;
+        using Member = core::InputRowProjection<std::remove_cvref_t<decltype(q_projections[0])>>;
+        std::optional<typename Backend::Status> grouped;
+        if constexpr (requires(std::span<const Member> members) { backend.try_grouped_linear(Shape::kHiddenWidth, members); }) {
+            if (rows == 1U) {
+                const std::array members{
+                    Member{inputs.query, q_projections[0]}, Member{inputs.query, q_projections[1]},
+                    Member{inputs.query, q_projections[2]}, Member{inputs.query, q_projections[3]},
+                    Member{inputs.key, k_projections[0]}, Member{inputs.value, v_projections[0]},
+                    Member{inputs.key, k_projections[1]}, Member{inputs.value, v_projections[1]},
+                };
+                const auto count = full ? members.size() : members.size() - 2U;
+                grouped = backend.try_grouped_linear(Shape::kHiddenWidth, std::span(members).first(count));
+            }
+        }
+        if (grouped) {
+            if (*grouped != Backend::success) return *grouped;
         } else {
-            const std::size_t count = full ? 2U : 1U;
-            if (auto status = linear(inputs.key, std::span(k_projections).first(count)); status != Backend::success)
-                return status;
-            if (auto status = linear(inputs.value, std::span(v_projections).first(count)); status != Backend::success)
-                return status;
+            if (auto status = linear(inputs.query, q_projections); status != Backend::success) return status;
+            if (!full && inputs.key == inputs.value) {
+                const std::array kv{ k_projections[0], v_projections[0] };
+                if (auto status = linear(inputs.key, kv); status != Backend::success) return status;
+            } else {
+                const std::size_t count = full ? 2U : 1U;
+                if (auto status = linear(inputs.key, std::span(k_projections).first(count)); status != Backend::success)
+                    return status;
+                if (auto status = linear(inputs.value, std::span(v_projections).first(count)); status != Backend::success)
+                    return status;
+            }
         }
     }
 
@@ -573,11 +597,12 @@ typename Backend::Status enqueue_prepared_gqa(
         if constexpr (detail::PreparedGqaStepLaneBackend<Backend>) {
             if (auto status = detail::prepared_gqa_kv_convolution_lanes<Shape>(backend, full, rows, weights.key_convolution,
                     work.raw_keys, full ? work.dynamic_keys : nullptr,
-                    state::LaneState<float>{step_lanes->lanes, step_lanes->key_history}, output.key);
+                    state::LaneState<float>{step_lanes->lanes, step_lanes->key_history, step_lanes->key_tape}, output.key);
                 status != Backend::success) return status;
             if (auto status = detail::prepared_gqa_kv_convolution_lanes<Shape>(backend, full, rows, weights.value_convolution,
                     work.raw_values, full ? work.dynamic_values : nullptr,
-                    state::LaneState<float>{step_lanes->lanes, step_lanes->value_history}, output.value,
+                    state::LaneState<float>{step_lanes->lanes, step_lanes->value_history, step_lanes->value_tape},
+                    output.value,
                     detail::folds_rounds(backend));
                 status != Backend::success) return status;
             if (auto status = clip_lanes(output.query, weights.query_gain, Shape::kHeadWidth, Shape::kQkClip);

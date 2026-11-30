@@ -99,6 +99,8 @@ struct ServeShell {
         std::string backend, asset, bind, port;
         bool print = false, native_profile = false, all_on = false;
         std::string all_on_band;
+        std::string loop;                          // --loop off|N|auto (strix/profile/loop.hpp, same as the launcher)
+        std::string loop_exit;                     // --loop-exit off|on (strix/profile/loop.hpp, same as the launcher)
         profile::multi_device::Query placement;   // --device-count N / --placement FORM (tier set by the resolver)
     };
     std::string registry_root = ".";

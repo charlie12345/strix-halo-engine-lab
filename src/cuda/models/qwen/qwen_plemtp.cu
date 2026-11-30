@@ -10,6 +10,7 @@
 #include "strix/env_flags.hpp"
 #include "strix/ggml_dequant.hpp"
 #include "strix/iq4_nl.hpp"
+#include "../../core/lookup_ple.cuh"
 
 #include <cuda_fp16.h>
 
@@ -103,10 +104,6 @@ void ple_hash_rows(const PleHashContract& c, const std::uint32_t* tokens, std::u
     history[0] = prev[0]; history[1] = prev[1];
 }
 
-namespace {
-__constant__ std::int8_t d_iq4_codebook[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
-}  // namespace
-
 void ple_gather_iq4nl_host(const std::uint8_t* table, std::uint64_t table_rows, const std::uint64_t* row_ids,
     std::uint32_t rows, std::uint16_t* out, std::uint64_t out_stride, unsigned threads) {
     threads = std::max(1U, std::min(threads, 64U));
@@ -142,39 +139,16 @@ void ple_gather_iq4nl_host(const std::uint8_t* table, std::uint64_t table_rows, 
     for (auto& e : errors) if (e) std::rethrow_exception(e);
 }
 
-namespace {
-// One thread per output element: row r, head h, element e (0..159).
-__global__ void ple_gather_iq4nl_kernel(const std::uint8_t* __restrict__ table, std::uint64_t table_rows,
-    const std::uint64_t* __restrict__ row_ids, std::uint32_t rows, std::uint16_t* __restrict__ out, std::uint64_t out_stride,
-    std::uint32_t* status) {
-    const std::uint64_t t = static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (t >= static_cast<std::uint64_t>(rows) * kPleWidth) return;
-    const std::uint64_t r = t / kPleWidth;
-    const std::uint32_t c = static_cast<std::uint32_t>(t % kPleWidth), h = c / kPleHeadDim, e = c % kPleHeadDim;
-    const std::uint64_t id = row_ids[r * kPleHeads + h];
-    std::uint16_t value = 0;
-    if (id >= table_rows) { if (status) atomicOr(status, 2U); }
-    else {
-        const std::uint8_t* blk = table + id * kIq4RowBytes + (e / 32U) * 18U;
-        const std::uint32_t w = e % 32U;
-        const auto scale = static_cast<unsigned short>(blk[0] | (blk[1] << 8U));
-        const float d = __half2float(__ushort_as_half(scale));   // exact widening
-        if ((scale & 0x7c00U) == 0x7c00U && status) atomicOr(status, 1U);
-        const std::uint8_t p = blk[2U + w % 16U];
-        const std::uint8_t code = w < 16U ? (p & 0x0fU) : (p >> 4U);
-        value = f2bf(__fmul_rn(d, static_cast<float>(d_iq4_codebook[code])));
-    }
-    out[r * out_stride + c] = value;
+void launch_ple_gather(std::uint32_t type, const std::uint8_t* table, std::uint64_t table_rows,
+    const std::uint64_t* row_ids, std::uint32_t rows, std::uint16_t* out, std::uint64_t out_stride,
+    std::uint32_t* status, cudaStream_t stream) {
+    check(core::lookup::enqueue_ple_heads<kPleHeads, kPleHeadDim>(type, table, table_rows, row_ids, rows, out,
+        out_stride, status, stream), "PLE gather launch");
 }
-}  // namespace
 
 void launch_ple_gather_iq4nl(const std::uint8_t* table, std::uint64_t table_rows, const std::uint64_t* row_ids,
     std::uint32_t rows, std::uint16_t* out, std::uint64_t out_stride, std::uint32_t* status, cudaStream_t stream) {
-    if (!rows) return;
-    const std::uint64_t n = static_cast<std::uint64_t>(rows) * kPleWidth;
-    ple_gather_iq4nl_kernel<<<static_cast<unsigned>((n + 255U) / 256U), 256, 0, stream>>>(table, table_rows, row_ids, rows, out,
-        out_stride, status);
-    check(cudaGetLastError(), "PLE gather launch");
+    launch_ple_gather(quant::t_iq4_nl, table, table_rows, row_ids, rows, out, out_stride, status, stream);
 }
 
 // ---------------------------------------------------------------------------------------------------------------

@@ -36,14 +36,54 @@ inline constexpr std::int64_t vocab = 201024;
 inline constexpr std::int64_t vocab_out = 200058;
 inline constexpr std::int64_t window = 1024;
 } // namespace dims
+namespace drafter {
+inline constexpr std::string_view kind = "model";
+namespace policy {
+namespace block_by_default {
+inline constexpr bool exact = true;
+inline constexpr bool fast = true;
+inline constexpr bool turbo = true;
+} // namespace block_by_default
+inline constexpr std::string_view block_drafter = "dflash2";
+namespace block_lead {
+inline constexpr double cuda = 0x1p+1 /* 2 */;
+} // namespace block_lead
+namespace block_wins_ties {
+inline constexpr bool exact = true;
+inline constexpr bool fast = true;
+inline constexpr bool turbo = true;
+} // namespace block_wins_ties
+inline constexpr std::string_view drafter = "mtp.safetensors";
+namespace lane_max_live {
+inline constexpr std::int64_t cuda = 1;
+inline constexpr std::int64_t hip = 1;
+} // namespace lane_max_live
+inline constexpr bool lookup = true;
+inline constexpr std::int64_t max_draft_by_live[] = {7, 2};
+namespace probe_loss {
+inline constexpr double cuda = 0x1.eb851eb851eb8p-7 /* 0.015 */;
+} // namespace probe_loss
+} // namespace policy
+} // namespace drafter
 namespace fusion {
 inline constexpr std::string_view groups[] = {"qkv", "conv4.clip.kv_append"};
 } // namespace fusion
 namespace head {
 inline constexpr double softcap = 0x1.ep+4 /* 30 */;
 } // namespace head
+namespace loop {
+inline constexpr std::string_view exit_rule = "fixed";
+inline constexpr std::int64_t first = 6;
+inline constexpr std::string_view gdn_state = "per_pass";
+inline constexpr std::string_view kv = "per_pass";
+inline constexpr std::int64_t last = 17;
+inline constexpr std::int64_t passes_default = 3;
+inline constexpr std::int64_t passes_max = 3;
+inline constexpr std::int64_t passes_native = 3;
+} // namespace loop
 namespace moe {
 inline constexpr double gate_softcap = 0x1p+2 /* 4 */;
+inline constexpr std::int64_t grouped_decode_min_slots = 16;
 inline constexpr std::int64_t mxfp8_first = 20;
 inline constexpr double route_scale = 0x1p+3 /* 8 */;
 inline constexpr double up_softcap = 0x1.9p+4 /* 25 */;
@@ -57,6 +97,13 @@ inline constexpr std::string_view objective = "throughput";
 inline constexpr std::int64_t ranks = 2;
 } // namespace replica
 } // namespace forms
+namespace regimes {
+namespace concurrent {
+inline constexpr std::int64_t min_ready_requests = 2;
+inline constexpr std::string_view phase = "request";
+inline constexpr std::string_view prefer[] = {"replica"};
+} // namespace concurrent
+} // namespace regimes
 inline constexpr std::int64_t version = 1;
 } // namespace multi_device
 inline constexpr std::string_view name = "inkling2-mini";
@@ -75,38 +122,21 @@ inline constexpr std::string_view levers = "turbo";
 inline constexpr std::string_view levers = "fast";
 } // namespace turbo
 } // namespace presets
+namespace quality {
+namespace adaptive {
+inline constexpr double alpha = 0x1p-1 /* 0.5 */;
+inline constexpr std::int64_t branches = 2;
+inline constexpr std::int64_t depth = 4;
+inline constexpr double plausible = 0x1.999999999999ap-4 /* 0.1 */;
+inline constexpr std::int64_t tap = 5;
+inline constexpr double tau = 0x1p+0 /* 1 */;
+inline constexpr double tau_branch = 0x1p-2 /* 0.25 */;
+} // namespace adaptive
+} // namespace quality
 namespace schedule {
-inline constexpr std::int64_t core_first = 6;
-inline constexpr std::int64_t core_last = 18;
-inline constexpr std::int64_t core_passes = 3;
 inline constexpr std::int64_t residual_block_layers = 6;
 } // namespace schedule
 inline constexpr std::string_view schema = "strix-model/v1";
-namespace speculation {
-namespace block_by_default {
-inline constexpr bool exact = true;
-inline constexpr bool fast = true;
-inline constexpr bool turbo = true;
-} // namespace block_by_default
-inline constexpr std::string_view block_drafter = "dflash2";
-namespace block_lead {
-inline constexpr double cuda = 0x1p+1 /* 2 */;
-} // namespace block_lead
-namespace block_wins_ties {
-inline constexpr bool exact = true;
-inline constexpr bool fast = true;
-inline constexpr bool turbo = true;
-} // namespace block_wins_ties
-inline constexpr std::string_view drafter = "mtp.safetensors";
-namespace lane_max_live {
-inline constexpr std::int64_t cuda = 1;
-} // namespace lane_max_live
-inline constexpr bool lookup = true;
-inline constexpr std::int64_t max_draft_by_live[] = {7, 2};
-namespace probe_loss {
-inline constexpr double cuda = 0x1.eb851eb851eb8p-7 /* 0.015 */;
-} // namespace probe_loss
-} // namespace speculation
 namespace weights {
 namespace format {
 inline constexpr std::string_view attention = "bf16";

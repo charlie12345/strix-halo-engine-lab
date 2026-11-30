@@ -266,6 +266,49 @@ void test_home() {
     ops.refuse = false;
 }
 
+// A burst of requests with the same long prompt (edit C8): the first lane reads it and hands the home a checkpoint at
+// the last shared block boundary; the others wait at admission, then restore that checkpoint and read only the rest.
+void test_burst_prefix(bool on) {
+    const std::string name = std::string("burst prefix sharing ") + (on ? "on" : "off");
+    FakeOps ops(4);
+    auto cfg = config(4, 7);
+    cfg.prefix_block = on ? 64U : 0U;
+    auto backend = ds::make_ds41_cohort(ops, cfg);
+    CohortLaneStore home(*backend, retention());
+    auto sched = ds::ds41_cohort_scheduling(cfg);
+    sched.lane_home = &home;
+    CohortDecoder dec(*backend, sched);
+    const auto doc = prompt_of(300, 5);
+    std::vector<CohortRequest> reqs;
+    for (std::uint32_t i = 0; i < 4; ++i) {
+        Rows p = doc;
+        if (i == 3U) p.push_back(9U);  // one prompt longer by a row: it shares the same boundary
+        reqs.push_back(request(70U + i, p, 12U + i));
+    }
+    for (const auto& r : reqs) dec.submit(r);
+    dec.run();
+    const auto res = dec.take_finished();
+    check(res.size() == reqs.size(), name + ": every request finished");
+    std::uint64_t restored = 0;
+    for (const auto& r : res)
+        for (const auto& q : reqs)
+            if (q.id == r.id) {
+                check(r.error.empty() && r.ids == solo(q.prompt, static_cast<std::uint32_t>(q.max_tokens)),
+                      name + ": ids == solo for " + std::to_string(r.id) + (r.error.empty() ? "" : " (" + r.error + ")"));
+                restored += r.restored;
+            }
+    if (on) {
+        check(restored == 3U * 256U, name + ": three lanes restored the 256-row boundary (" + std::to_string(restored) + ")");
+        check(dec.burst_prefix_waits() >= 1U && dec.burst_prefix_checkpoints() == 1U,
+              name + ": waits, one boundary checkpoint (" + std::to_string(dec.burst_prefix_waits()) + ", " +
+                  std::to_string(dec.burst_prefix_checkpoints()) + ")");
+        check(ops.prefill_rows == 300U + 3U * 44U + 1U, name + ": the shared rows were read once (" +
+              std::to_string(ops.prefill_rows) + ")");
+    } else {
+        check(restored == 0U && dec.burst_prefix_waits() == 0U, name + ": every lane reads its whole prompt");
+    }
+}
+
 void test_capture_position() {
     FakeOps ops(1);
     const auto cfg = config(1, 0);
@@ -297,6 +340,8 @@ int main() {
     test_group();
     test_concurrent(7);
     test_home();
+    test_burst_prefix(true);
+    test_burst_prefix(false);
     test_capture_position();
     if (failures != 0) {
         std::cerr << failures << " failure(s)\n";

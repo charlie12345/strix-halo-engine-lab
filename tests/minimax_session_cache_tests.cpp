@@ -544,6 +544,8 @@ int main() {
         data[8 + header.size() + at + 1] = 0x3c; // F16 one
       }
       atomic_write(model / "model.safetensors", data);
+      const std::string index = R"({"weight_map":{"layer.trellis":"model.safetensors","layer.suh":"model.safetensors","layer.svh":"model.safetensors"}})";
+      atomic_write(model / "model.safetensors.index.json", Bytes(index.begin(), index.end()));
       { strix::minimax::engine::detail::PackReader valid(model.string());
         check(valid.weight_map().size() == 1, "finite transform fixture admitted"); }
       data[8 + header.size() + 4097] = 0x7c; // F16 infinity
@@ -672,8 +674,13 @@ int main() {
       std::filesystem::create_directory_symlink(external / "sub", model / "link");
       atomic_write(model / "weights", shard(1, "local"));
       atomic_write(external / "weights", shard(1, "external"));
-      const std::string index = R"({"weight_map":{"external":"link/../weights","local":"weights","alias":"./weights"}})";
-      atomic_write(model / "model.safetensors.index.json", Bytes(index.begin(), index.end()));
+      const auto declare_external = [&](const Bytes& data) {
+        const std::string index = R"({"weight_map":{"external":"link/../weights","local":"weights","alias":"./weights"},)"
+          R"("shard_integrity":{"link/../weights":{"bytes":)" + std::to_string(data.size()) +
+          R"(,"sha256":")" + sha(data) + R"("}}})";
+        atomic_write(model / "model.safetensors.index.json", Bytes(index.begin(), index.end()));
+      };
+      declare_external(shard(1, "external"));
       const auto before_collision = compatibility({}, model, dir / "exe");
       std::map<std::string, std::string> expected_roots;
       for (const auto& paths : std::vector<std::vector<std::filesystem::path>>{
@@ -711,6 +718,8 @@ int main() {
         if (had_setting) check(::setenv("STRIX_MM_LOAD_DIRECT", previous.c_str(), 1) == 0, "restore direct setting");
       }
       atomic_write(external / "weights", shard(2, "external"));
+      refuses([&] { strix::minimax::engine::detail::PackReader pack(model.string()); });
+      declare_external(shard(2, "external"));
       { strix::minimax::engine::detail::PackReader pack(model.string());
         check(pack.floats("external").at(0) == 2, "directory symlink parent mutation load"); }
       check(before_collision != compatibility({}, model, dir / "exe"),
@@ -724,12 +733,19 @@ int main() {
       const auto target = dir / "symlink-target";
       atomic_write(target, shard(1));
       std::filesystem::create_symlink(target, dir / "model/linked.safetensors");
-      const std::string index = R"({"weight_map":{"tensor":"linked.safetensors"}})";
-      atomic_write(dir / "model/model.safetensors.index.json", Bytes(index.begin(), index.end()));
+      const auto declare_link = [&](const Bytes& data) {
+        const std::string index = R"({"weight_map":{"tensor":"linked.safetensors"},)"
+          R"("shard_integrity":{"linked.safetensors":{"bytes":)" + std::to_string(data.size()) +
+          R"(,"sha256":")" + sha(data) + R"("}}})";
+        atomic_write(dir / "model/model.safetensors.index.json", Bytes(index.begin(), index.end()));
+      };
+      declare_link(shard(1));
       stable = compatibility({{"flag", "a"}}, dir / "model", dir / "exe");
       { strix::minimax::engine::detail::PackReader pack((dir / "model").string());
         check(pack.floats("tensor").at(0) == 1, "symlink shard load"); }
       atomic_write(target, shard(2));
+      refuses([&] { strix::minimax::engine::detail::PackReader pack((dir / "model").string()); });
+      declare_link(shard(2));
       { strix::minimax::engine::detail::PackReader pack((dir / "model").string());
         check(pack.floats("tensor").at(0) == 2, "symlink target load after change"); }
       const auto changed = compatibility({{"flag", "a"}}, dir / "model", dir / "exe");

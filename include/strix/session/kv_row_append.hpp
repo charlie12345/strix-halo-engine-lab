@@ -437,6 +437,8 @@ public:
         tape_rows_ = rows;
     }
     unsigned convolution_tape_rows() const { return tape_rows_; }
+    // Rows of the chunk being staged whose work records the tape (0 = none); read by a work that tapes on the device.
+    unsigned taping_rows() const noexcept { return taping_; }
     const float* convolution_tape_data() const noexcept { return tape_.data(); }
 
     void require_append(KvAppendChunk chunk) const {
@@ -795,6 +797,11 @@ public:
         if (!state_) throw std::logic_error("resident slot has no active state");
         return *state_;
     }
+    // The active state or nullptr (a slot never reset holds none): for identity tests that must not throw.
+    [[nodiscard]] KvStore::RowAppendState<Plan>* active_state() noexcept { return state_ ? &*state_ : nullptr; }
+    // The bound convolution tape or nullptr, with or without an active state (reset hands this tape to the state):
+    // a slot directory published right after allocation (before the slot's first reset) reads it here.
+    [[nodiscard]] const float* convolution_tape_data() const noexcept { return tape_rows_ != 0U ? tape_.data() : nullptr; }
 
 private:
     Plan plan_;

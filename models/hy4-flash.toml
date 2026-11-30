@@ -25,7 +25,10 @@ levers = "turbo"
 
 # Exact arms for the whole-model rank (CLI and served lanes). Copy is available
 # with either model drafter and supplies proposals when neither asset is present.
-[speculation]
+[drafter]
+kind = "model"
+
+[drafter.policy]
 lookup = true
 mtp = true
 block = true
@@ -41,7 +44,7 @@ block_flush_ms = 8.0
 
 [multi_device]
 version = 1
-order = ["measured_decode", "pair_prefill", "pair_decode"]
+order = ["concurrent", "measured_decode", "pair_prefill", "pair_decode_fast", "pair_decode"]
 
 [multi_device.forms.layers]
 ranks = 2
@@ -56,10 +59,17 @@ expert_shares = [0.5, 0.5]
 draft_placement = "split"
 
 # The whole model also fits one node (the served one-node launch, speculation on): two such nodes serve independent
-# requests as replicas behind strix-router (--placement replica). No regime selects it, so a pair launch is unchanged.
+# requests as replicas behind strix-router. One ready request keeps the pair forms below (the regime is first because
+# the pair regimes carry no concurrency bound); two or more (strix-serve --concurrency N, the router's endpoints) give
+# each request one whole node.
 [multi_device.forms.replica]
 ranks = 2
 objective = "throughput"
+
+[multi_device.regimes.concurrent]
+phase = "request"
+min_ready_requests = 2
+prefer = ["replica"]
 
 [multi_device.regimes.measured_decode]
 phase = "decode"
@@ -71,6 +81,13 @@ measured = true
 [multi_device.regimes.pair_prefill]
 phase = "prefill"
 prefer = ["layers"]
+
+# FAST / TURBO pair decode: whole-model TP (same ids as one node; d@2k 30.7 tok/s with the drafters vs 17.7 on the
+# layer split, plain 21.9 vs 22.6 record, one binary). EXACT keeps the layer split below.
+[multi_device.regimes.pair_decode_fast]
+phase = "decode"
+min_tier = "fast"
+prefer = ["tensor"]
 
 [multi_device.regimes.pair_decode]
 phase = "decode"

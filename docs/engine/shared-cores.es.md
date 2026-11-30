@@ -149,7 +149,7 @@ Preprocesado, un codificador ViT guiado por datos, el puente con la capa de medi
 imagen proyectadas (`EmbedCache`). Una familia aporta un `VisionAdapter` ([adaptadores de visión](vision-adapters.md),
 en inglés).
 
-**Borradores especulativos** ([`include/strix/spec/drafting.hpp`](../../include/strix/spec/drafting.hpp)).
+**Borradores especulativos** ([`include/strix/spec/selector/drafting.hpp`](../../include/strix/spec/selector/drafting.hpp)).
 Propuestas de contexto, un árbitro y una línea de estadísticas para todo motor; las fuentes son `serial`, `lookup` y
 `model`.
 

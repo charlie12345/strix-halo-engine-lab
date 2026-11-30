@@ -87,6 +87,7 @@ public:
         switches.set("STRIX_G4_HOST_PARALLEL","not used by device target or device drafter");
         const auto* depth = strix::envcfg::lookup_unrecorded("STRIX_G4_EXL3_COOP_DEPTH");
         switches.set("STRIX_G4_EXL3_COOP_DEPTH",std::string(depth && *depth ? depth : "auto"));
+        switches.set("STRIX_G4_KV_COMPACT_CHECKPOINT",gpu::compact_checkpoint_enabled());
         metadata_.set("off_switches",switches);
         // Prompt prefill: exact or a8 many-row chunks match their decode linears;
         // EXL3 packs keep their identity's core order.

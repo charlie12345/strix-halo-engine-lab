@@ -11,6 +11,7 @@
 #include "strix/deepseek41_plan.hpp"
 #include "strix/dist/communicator_hip.hpp"
 #include "hip_ds41_staged_ready.hpp"
+#include "hip_ds41_carry_restore.hpp"
 #include "xport/ds41_adapter.hpp"
 #include "hip_deepseek41_prefill_xport.hpp"
 #include "strix/ds41_decode_xport.hpp"
@@ -158,19 +159,6 @@ struct DirectLoader : strix::core::HipRangeWeightLoader {
     }
 };
 
-// Engram output-row TP (ds41::engram_tp()): rows [first, first + half) of every token row of ekv ([rows][n]) packed
-// contiguous for the exchange, and the peer's half scattered back into its rows: plain copies, the same bits.
-__global__ void engram_pack(const float* __restrict__ ekv, float* __restrict__ tx, std::uint32_t rows, std::uint32_t n, std::uint32_t half,
-                            std::uint32_t first) {
-    const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < rows * half) tx[i] = ekv[std::size_t{i / half} * n + first + i % half];
-}
-__global__ void engram_scatter(const float* __restrict__ rx, float* __restrict__ ekv, std::uint32_t rows, std::uint32_t n, std::uint32_t half,
-                               std::uint32_t first) {
-    const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < rows * half) ekv[std::size_t{i / half} * n + first + i % half] = rx[i];
-}
-
 // STRIX_DS41_OB_SPLIT=K: the tensor-parallel o_b half in K column chunks, each one's exchange overlapping the next one's
 // product (every output's product and add unchanged, so the same bits). 1 / unset: one product, one exchange.
 std::uint32_t ob_split(std::uint32_t hidden) {
@@ -185,43 +173,10 @@ std::uint32_t ob_split(std::uint32_t hidden) {
 // STRIX_DS41_LATE_HC_LAYERS=all (default since P17.5) | none | <comma-separated layers>: see late_mix in the forward.
 bool late_hc_layer(std::uint32_t layer) {
     static const std::vector<bool> on = [] {
-        std::vector<bool> r(1024, false);
-        const char* v = std::getenv("STRIX_DS41_LATE_HC_LAYERS");
-        if (!v || !*v) return std::vector<bool>(1024, true);
-        const std::string s(v);
-        if (s == "all") return std::vector<bool>(1024, true);
-        if (s == "none" || s == "off") return r;
-        std::size_t i = 0;
-        while (i < s.size()) {
-            const std::size_t j = s.find(',', i);
-            const auto l = std::stoul(s.substr(i, j == std::string::npos ? std::string::npos : j - i));
-            if (l >= r.size()) throw std::invalid_argument("STRIX_DS41_LATE_HC_LAYERS: layer out of range");
-            r[l] = true;
-            if (j == std::string::npos) break;
-            i = j + 1U;
-        }
-        return r;
+        constexpr const char* key = "STRIX_DS41_LATE_HC_LAYERS";
+        return strix::ds41::exact_layer_switch(key, std::getenv(key));
     }();
     return layer < on.size() && on[layer];
-}
-
-// STRIX_DS41_COMPRESS_RING: the ratio-2 carries of a rolled-back request, every layer in one launch (block b: layer b),
-// exactly the copies and memsets of commit: open, the kept last row's (kv, score) and valid 1; else zeros.
-struct CarryRestore {
-    std::uint32_t* state;  // 2 x kHeadDim words: kv, score
-    std::uint32_t* valid;
-    const std::uint32_t* kv;
-    const std::uint32_t* score;
-};
-constexpr std::uint32_t max_carry_restores = 64;  // per launch: 2 KiB of kernel arguments
-struct CarryRestores {
-    CarryRestore layer[max_carry_restores];
-};
-__global__ void restore_carries(CarryRestores a, std::uint32_t open) {
-    const CarryRestore& c = a.layer[blockIdx.x];
-    constexpr std::uint32_t D = ds41::attn::kHeadDim;
-    for (std::uint32_t i = threadIdx.x; i < 2U * D; i += blockDim.x) c.state[i] = open != 0U ? (i < D ? c.kv[i] : c.score[i - D]) : 0U;
-    if (threadIdx.x == 0U) *c.valid = open;
 }
 
 // Reads `n` 16-byte words and keeps nothing (the cache lines stay in the MALL for the kernels that follow).
@@ -1225,7 +1180,7 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
         // Production defaults: BATCH_PREFETCH 24 MB with PREFETCH_SIDE on (=0 turns each off; SIDE=0 is the slower main-stream form)
         {
             const char* pf = std::getenv("STRIX_DS41_BATCH_PREFETCH");
-            m.prefetch_bytes = (pf && *pf ? std::strtoull(pf, nullptr, 10) : 24U) << 20U;
+            m.prefetch_bytes = strix::ds41::prefetch_bytes(pf, strix::ds41::PrefetchPath::batch);
         }
         if (const char* side = std::getenv("STRIX_DS41_PREFETCH_SIDE"); m.prefetch_bytes && !(side && *side == '0')) {
             int least = 0, greatest = 0;
@@ -1279,7 +1234,7 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
         throw std::logic_error("deepseek41 batch forward: footprint() disagrees with the allocations");
     m.control = Dev<std::uint8_t>(2U * control_bytes);
     if (m.distributed()) {
-        const bool requested = strix::envcfg::flag("STRIX_DS41_ENGRAM_FROM_LEAD", true);
+        const bool requested = strix::ds41::engram_from_lead_default();
         // Use the maximum admitted step, independent of projection TP admission.
         // No new workspace: if either scratch/transport is too small, both read locally.
         m.engram_from_lead = options.communicator->agree_exchange(
@@ -2105,7 +2060,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
     // in one launch per kernel (enqueue_*_segments), each segment's blocks unchanged, same bits. The segment views below
     // hold one view per request of the configured step limit (8, or 16 with STRIX_DS41_BATCH_ROWS16=1); the device side
     // flushes a launch every attn::hip::kMaxSegments views, so 16 requests are two launches per kernel instead of 16.
-    static const bool batch_segments = strix::envcfg::flag("STRIX_DS41_BATCH_SEGMENTS", true);
+    static const bool batch_segments = strix::ds41::batch_segments_default();
     // sub_low/sub_high (both or neither): the sublayer input is the canonical rank sum (sub + sub_low) + sub_high, read in
     // place by the expansion (HcSiteView::sub_low); the three buffers stay unwritten until the expansion is enqueued.
     struct PendingPost {
@@ -2370,7 +2325,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                 // STRIX_DS41_ENGRAM_READY (default on, =0 off): the halves through the ready views, in chunks of token rows that
                 // fit one view. Each chunk's product runs while the chunk before it is on the wire; no device copies or events.
                 // Same per-row products, plain copies: the same bits.
-                static const bool engram_views = strix::envcfg::flag("STRIX_DS41_ENGRAM_READY", true);
+                static const bool engram_views = strix::ds41::engram_ready_default();
                 const std::uint32_t chunk = engram_views ? wire.staged_ready_chunk_rows(R, std::size_t{half} * 4U) : 0U;
                 bool exchanged = false;
                 if (chunk != 0U) {
@@ -2411,12 +2366,15 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                     break;
                 }
                 const std::uint32_t total = R * half, blocks = (total + 255U) / 256U;
-                engram_pack<<<blocks, 256, 0, st>>>(m.ekv.p, m.ekv_tx.p, R, n, half, v.first);
+                // Engram output-row TP: this rank's rows [first, first + half) of every token row packed for the
+                // exchange, the peer's half placed back (shared pack / place copies, the same bits).
+                core::tp_join::tp_pack_kernel<<<blocks, 256, 0, st>>>(m.ekv.p, m.ekv_tx.p, core::tp_join::Columns{R, half, v.first, n});
                 check(hipGetLastError(), "engram_pack");
                 xport::ds41_exchange_raw_slots(
                     wire, st, m.ekv_tx.p, m.ekv_rx.p, std::size_t{total} * 4U,
                     dist::Tag{static_cast<std::uint32_t>(dist::TagKind::raw_slots), 0x10000U | static_cast<std::uint32_t>(layer), 0U}, [] {});
-                engram_scatter<<<blocks, 256, 0, st>>>(m.ekv_rx.p, m.ekv.p, R, n, half, (1U - m.options.rank) * half);
+                core::tp_join::tp_place_kernel<<<blocks, 256, 0, st>>>(m.ekv_rx.p, m.ekv.p,
+                                                                        core::tp_join::Columns{R, half, (1U - m.options.rank) * half, n});
                 check(hipGetLastError(), "engram_scatter");
             } else {
                 ds41::enqueue_f16_rows(v, st);

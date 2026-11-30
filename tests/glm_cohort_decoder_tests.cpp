@@ -216,8 +216,9 @@ void check_results(const std::vector<sv::CohortResult>& res, const std::vector<s
     }
 }
 
-gs::CohortDecoderConfig config(std::uint32_t kmax, std::uint32_t chunk) {
+gs::CohortDecoderConfig config(std::uint32_t kmax, std::uint32_t chunk, bool eager = true) {
     gs::CohortDecoderConfig c;
+    c.eager_drafts = eager;
     c.slots = 8;
     c.capacity = 4096;
     c.mtp = kmax != 0U;
@@ -226,12 +227,12 @@ gs::CohortDecoderConfig config(std::uint32_t kmax, std::uint32_t chunk) {
     return c;
 }
 
-void run_single(std::uint32_t n, std::uint32_t kmax, std::uint32_t chunk) {
+void run_single(std::uint32_t n, std::uint32_t kmax, std::uint32_t chunk, bool eager = true) {
     const std::string name = "single n=" + std::to_string(n) + " kmax=" + std::to_string(kmax) + " chunk=" +
-                             std::to_string(chunk);
+                             std::to_string(chunk) + (eager ? " eager" : " lazy");
     std::cerr << name << '\n';
     Engine eng(8, chunk);
-    const auto cc = config(kmax, chunk);
+    const auto cc = config(kmax, chunk, eager);
     auto backend = gs::make_glm_cohort(eng, cc);
     sv::CohortDecoder dec(*backend, gs::glm_cohort_scheduling(cc));
     const auto reqs = requests(n);
@@ -292,13 +293,14 @@ private:
 };
 
 // Returns the messages rank 1 handled. local = the served options (commit / release ride in the next call's frame).
-std::uint64_t run_pair(std::uint32_t n, std::uint32_t kmax, bool local = true) {
-    const std::string name = "pair n=" + std::to_string(n) + " kmax=" + std::to_string(kmax) + (local ? " local" : " flush");
+std::uint64_t run_pair(std::uint32_t n, std::uint32_t kmax, bool local = true, bool eager = true) {
+    const std::string name = "pair n=" + std::to_string(n) + " kmax=" + std::to_string(kmax) + (local ? " local" : " flush") +
+                             (eager ? " eager" : " lazy");
     std::cerr << name << '\n';
     auto wire = std::make_shared<Wire>();
     QueueTransport t0(wire, 0), t1(wire, 1);
     Engine e0(8, 4), e1(8, 4);
-    const auto cc = config(kmax, 4);
+    const auto cc = config(kmax, 4, eager);
     auto b0 = gs::make_glm_cohort(e0, cc);
     auto b1 = gs::make_glm_cohort(e1, cc);
     sv::ReplicaOptions options;
@@ -372,6 +374,7 @@ int main() {
             run_single(n, 3U, 0U);
             run_single(n, 3U, 4U);
             run_single(n, 0U, 4U);
+            run_single(n, 3U, 4U, false);
         }
         for (const std::uint32_t n : {1U, 4U, 8U}) {
             const auto local = run_pair(n, 3U);
@@ -379,6 +382,12 @@ int main() {
             // the commit's engine work rides in the next call: no commit message per drafted step
             check(local < flush, "pair n=" + std::to_string(n) + ": local commits send fewer messages (" +
                                      std::to_string(local) + " vs " + std::to_string(flush) + ")");
+            // eager drafts: the stage call keeps the greedy rows and drafts the next step on both ranks, so a drafted
+            // step sends one message (no propose, no empty round); ids equal either way
+            const auto lazy = run_pair(n, 3U, true, false);
+            check(local < lazy, "pair n=" + std::to_string(n) + ": eager drafts send fewer messages (" +
+                                    std::to_string(local) + " vs " + std::to_string(lazy) + ")");
+            std::cerr << "  messages: eager " << local << ", lazy " << lazy << ", flush " << flush << std::endl;
             (void)run_pair(n, 0U);
         }
     } catch (const std::exception& e) {

@@ -6,6 +6,8 @@
 #include "inkling2_mini_resident_decoder.hpp"
 #include "ops/glu/swiglu_rows.hpp"
 
+#include <memory>
+
 namespace strix::inkling2 {
 
 namespace mini_dspark_device {
@@ -51,7 +53,7 @@ class MiniResidentDSpark final : public spec::ChainDrafter {
 
 public:
     MiniResidentDSpark(MiniResidentDecoder& target, unsigned positions, const std::string& path)
-        : target_(target), stream_(target.stream_.get()), weights_(path, stream_), context_(positions, weights_),
+        : target_(target), stream_(target.stream_.get()), weights_(path, stream_), context_(positions, weights_), active_context_(&context_),
           forward_binding_(*this), controller_(D::policy(), forward_binding_), hidden_(D::block * kHiddenWidth),
           normalized_(hidden_.span().size()),
           branch_(hidden_.span().size()), query_(D::block * kQueryWidth), attended_(query_.span().size()),
@@ -83,16 +85,37 @@ public:
     }
 
     void start(std::uint32_t anchor, std::uint32_t position) {
-        if (target_.committed_taps().size() != MiniDSparkTapPlan::elements(position))
+        const auto taps = target_.committed_taps();
+        if (taps.size() != MiniDSparkTapPlan::elements(position))
             throw std::logic_error("invalid resident DSpark start frontier");
+        const auto sequence = target_.slot0_sequence();
+        if (sequence != slot0_sequence_) context_.reset();
+        slot0_sequence_ = sequence;
+        active_context_ = &context_;
+        active_taps_ = {};
         controller_.start(anchor, position);
     }
 
-    // A served drafter outlives its requests: a new sequence on the target's slot 0 restarts the projected context (its
-    // rows are re-read from the new sequence's taps at the next forward). A failed session is not restarted.
-    void restart_sequence() noexcept {
-        context_.reset();
+    bool start_slot(unsigned slot, std::uint32_t anchor, std::uint32_t position) {
+        const auto taps = target_.cohort_committed_taps(slot, position);
+        if (taps.empty()) return false;
+        if (slot == 0U) {
+            start(anchor, position);
+            return true;
+        }
+        const auto sequence = target_.cohort_tap_sequence(slot);
+        if (slot_contexts_.size() < slot) slot_contexts_.resize(slot);
+        auto& context = slot_contexts_[slot - 1U];
+        if (!context.state)
+            context.state = std::make_unique<MiniDSparkDeviceContext>(target_.cohort_draft_tap_rows(), weights_);
+        if (context.sequence != sequence) context.state->reset();
+        context.sequence = sequence;
+        active_context_ = context.state.get();
+        active_taps_ = taps;
+        controller_.start(anchor, position);
+        return true;
     }
+
     [[nodiscard]] bool failed() const noexcept { return failed_; }
 
     void draft(std::span<const std::uint32_t> prefix, std::uint32_t count, std::vector<std::uint32_t>& out) override {
@@ -154,7 +177,7 @@ private:
         target_.backend_.dense(normalized_.data(), kHiddenWidth, D::block, qkv);
         mini_dspark_device::norm_rotary(query_.data(), get("self_attn.q_norm.weight"), D::block, kQueryHeads, anchor, stream_);
         mini_dspark_device::norm_rotary(key_.data(), get("self_attn.k_norm.weight"), D::block, kKvHeads, anchor, stream_);
-        mini_dspark_device::attend(D::window(layer), anchor, context_.cache(layer), query_.data(), key_.data(),
+        mini_dspark_device::attend(D::window(layer), anchor, active_context_->cache(layer), query_.data(), key_.data(),
                                   value_.data(), attended_.data(), zero_.data(), failure_.data(), stream_);
         transform(attended_.span().size(), core::row_transforms::Bf16Round{attended_.data()});
         project(attended_.data(), kQueryWidth, D::block, get("self_attn.o_proj.weight"), kHiddenWidth, branch_.data());
@@ -216,7 +239,7 @@ private:
             auto* feature_row = features_.data() + j * context_width;
             mini_gpu::copy(feature_row, normalized_.data() + (j + 1U) * kHiddenWidth,
                            hidden_bytes, mini_gpu::device_to_device, stream_);
-            mini_gpu::copy(feature_row + kHiddenWidth, context_.markov(), hidden_bytes, mini_gpu::device_to_device, stream_);
+            mini_gpu::copy(feature_row + kHiddenWidth, active_context_->markov(), hidden_bytes, mini_gpu::device_to_device, stream_);
         }
         project(features_.data(), context_width, count, context_matrix_.data(), affine_outputs, context_affine_.data(), false);
         // The target head reads only the draft rows, not the picks: one multi-row pass reads the head once for all
@@ -242,14 +265,14 @@ private:
 
     void forward(const spec::BlockRequest& request, std::vector<std::uint32_t>& proposals,
                  std::vector<float>& confidence) {
-        const auto taps = target_.committed_taps();
+        const auto taps = active_taps_.empty() ? target_.committed_taps() : active_taps_;
         if (request.anchor_pos == 0U || request.anchor_pos != taps.size() / MiniDSparkTapPlan::width ||
             request.anchor_pos > kMaxContext - D::block || request.ids.size() != D::block || request.prefix != 0U ||
             request.k == 0U || request.k > max_drafts || request.ids.front() >= kVocabulary)
             throw std::invalid_argument("invalid resident DSpark block");
         const auto anchor = static_cast<unsigned>(request.anchor_pos);
         mini_gpu::clear(failure_.data(), sizeof(unsigned), stream_);
-        context_.refresh(taps, target_.backend_, target_.max_rows_, failure_.data(), stream_);
+        active_context_->refresh(taps, target_.backend_, target_.max_rows_, failure_.data(), stream_);
         const auto token = request.ids.front();
         const auto embed = target_.weights_.bf16("embed.weight");
         transform(kHiddenWidth, core::row_transforms::WidenRepeatedBf16Row{
@@ -275,6 +298,14 @@ private:
     mini_gpu::Stream stream_;
     MiniDSparkDeviceWeights weights_;
     MiniDSparkDeviceContext context_;
+    MiniDSparkDeviceContext* active_context_;
+    std::span<const std::uint16_t> active_taps_;
+    struct SlotContext {
+        std::unique_ptr<MiniDSparkDeviceContext> state;
+        std::uint64_t sequence = 0U;
+    };
+    std::vector<SlotContext> slot_contexts_;
+    std::uint64_t slot0_sequence_ = 0U;
     ForwardBinding forward_binding_;
     spec::ParallelBlockDrafter controller_;
     mini_gpu::Buffer<float> hidden_, normalized_, branch_, query_, attended_, key_, value_, gate_, up_;

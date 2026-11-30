@@ -4,6 +4,7 @@
 #include "ops/norm/norm_device.hpp"
 #include "strix/attn/cache_rows.hpp"
 #include "strix/numeric/declared.hpp"
+#include "strix/state/lane_view.hpp"
 #include "strix/weight/formats/scalar_float.hpp"
 
 #include <cmath>
@@ -74,6 +75,36 @@ struct StoreBf16SliceAtRow {
 
     __device__ void operator()(std::size_t i) const {
         output[(std::size_t{*first_row} + i / width) * stride + i % width] = attn::cache_rows::encode(input[i]);
+    }
+};
+
+struct StoreBoundedBf16SliceAtRow {
+    StoreBf16SliceAtRow store;
+    std::size_t capacity;
+
+    __device__ void operator()(std::size_t i) const {
+        const auto at = (std::size_t{*store.first_row} + i / store.width) * store.stride + i % store.width;
+        if (at < capacity) store(i);
+    }
+};
+
+// The destination is a bounded [position][channel] plane of the lane's slot.
+struct StoreLaneBf16Slice {
+    const float* input;
+    state::LaneView lanes;
+    unsigned plane;
+    unsigned width;
+    unsigned stride;
+    unsigned column;
+
+    __device__ void operator()(std::size_t i) const {
+        const auto lane = static_cast<unsigned>(i / width);
+        if (!state::lane_writes(lanes, lane)) return;
+        const auto position = state::lane_position(lanes, lane);
+        const auto& entry = lanes.entries[std::size_t{plane} * lanes.slots + state::lane_slot(lanes, lane)];
+        if (entry.base == 0U || position >= entry.capacity) return;
+        auto* output = reinterpret_cast<std::uint16_t*>(static_cast<std::uintptr_t>(entry.base));
+        output[std::size_t{position} * stride + column + i % width] = attn::cache_rows::encode(input[i]);
     }
 };
 

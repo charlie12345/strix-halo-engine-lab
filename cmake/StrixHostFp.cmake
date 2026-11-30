@@ -10,9 +10,9 @@ function(strix_host_reference_fp)
         "${root}/src/iq4_nl.cpp"
         "${root}/src/iq4_xs.cpp"
         "${root}/src/token_sampling.cpp"
-        "${root}/src/speculation_sampling.cpp"
+        "${root}/src/spec/verify/speculation_sampling.cpp"
         "${root}/src/serial_decode_reference.cpp"
-        "${root}/src/mtp_forward_semantics.cpp"
+        "${root}/src/spec/mtp/mtp_forward_semantics.cpp"
         "${root}/src/oracles.cpp"
         "${root}/src/cuda/core/nvfp4_reference.cpp")
     if(MSVC)

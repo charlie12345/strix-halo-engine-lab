@@ -105,6 +105,47 @@ LoopResult run_loop(const std::vector<std::uint32_t>& prompt, const std::vector<
     return res;
 }
 
+void edit_copy_tests() {
+    const std::vector<std::uint32_t> history{1, 2, 10, 7, 10, 8, 9, 1, 2, 11, 7, 11, 8, 6, 1, 2, 12};
+    sp::ProposerConfig config{{64, 16}, 2, 0};
+    sp::ContextProposer plain(config);
+    plain.commit(history);
+    SP_CHECK(plain.propose({}, 8).tokens.empty(), "unconfigured edit copy is off");
+
+    config.edit_copy_scan = 32;
+    sp::ContextProposer edit(config);
+    edit.commit(history);
+    const auto proposal = edit.propose({}, 8);
+    SP_CHECK(proposal.tokens == (std::vector<std::uint32_t>{7, 12, 8}), "copy literals and substitute the varied field");
+    SP_CHECK(!proposal.resumed && proposal.distance == 7U, "a pattern must not advance the literal cursor");
+    SP_CHECK(edit.propose({}, 2).tokens.size() == 2U, "remaining rows cap a pattern proposal");
+    SP_CHECK(edit.propose({}, 1).tokens.empty(), "one row cannot establish a pattern continuation");
+
+    // The target rejects the first substituted field. Only verified text enters the index.
+    const std::vector<std::uint32_t> truth{7, 42, 8};
+    std::vector<std::uint32_t> emitted;
+    for (const auto token : proposal.tokens) {
+        const auto next = truth[emitted.size()];
+        emitted.push_back(next);
+        if (token != next) break;
+    }
+    edit.commit(emitted);
+    SP_CHECK(emitted == (std::vector<std::uint32_t>{7, 42}) && edit.tokens() == history.size() + 2U,
+             "reject a substituted field and commit only the verified prefix and correction");
+
+    config.min_match = 3;
+    sp::ContextProposer strict(config);
+    strict.commit(history);
+    SP_CHECK(strict.propose({}, 8).tokens.empty(), "two literal anchors cannot meet a longer minimum match");
+    config.min_match = 2;
+    config.edit_copy_scan = 64;
+    auto long_history = history;
+    long_history.insert(long_history.begin() + 7, 48U, 99U);
+    sp::ContextProposer wrapped(config);
+    wrapped.commit(long_history);
+    SP_CHECK(wrapped.propose({}, 8).tokens.empty(), "the evicted header cannot provide evidence");
+}
+
 void copy_tests() {
     Rng r{5};
     std::vector<std::uint32_t> file(3000);
@@ -1499,9 +1540,9 @@ void probe_policy_tests() {
     SP_CHECK(sp::ArbiterConfig{}.probe_loss == 0.0, "the arbiter default is the fixed re-probe interval");
     SP_CHECK(sp::BlockConfig{}.arbiter.probe_loss == 0.0, "the block drafter default is the fixed re-probe interval");
     // The one measured row is model data (models/inkling2-mini.toml, generated into strix/model_data).
-    static_assert(strix::model_data::inkling2_mini::speculation::probe_loss::cuda == 0.015,
+    static_assert(strix::model_data::inkling2_mini::drafter::policy::probe_loss::cuda == 0.015,
                   "Inkling 2 Mini CUDA carries the measured probe_loss row");
-    const double rows[] = {strix::model_data::inkling2_mini::speculation::probe_loss::cuda, sp::kFixedReprobeInterval};
+    const double rows[] = {strix::model_data::inkling2_mini::drafter::policy::probe_loss::cuda, sp::kFixedReprobeInterval};
     set_probe_switch(nullptr);
     for (const double row : rows) {
         sp::ArbiterConfig config;
@@ -1576,6 +1617,7 @@ int main() {
     measured_ladder_tests();
     wide_window_tests();
     index_tests();
+    edit_copy_tests();
     copy_tests();
     arbiter_tests();
     retreat_horizon_tests();

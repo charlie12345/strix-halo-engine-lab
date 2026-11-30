@@ -1,4 +1,5 @@
 #include "device/hip_cost_identity.hpp"
+#include "strix/profile/decline.hpp"
 #include "strix/profile/promotion_scope.hpp"
 #include "strix/token_sampling.hpp"
 #include "strix/ds41_dense_plan.hpp"
@@ -151,6 +152,7 @@
 #include "strix/vision/gguf_weights.hpp"
 #include "deepseek41/vision_adapter.hpp"
 #include "strix/serve/api.hpp"
+#include "strix/serve/prefill_admission.hpp"
 #include "strix/serve/bpe_tokenizer.hpp"
 #include "strix/serve/cycle_receipt.hpp"
 #include "strix/env_flags.hpp"
@@ -228,6 +230,7 @@ struct Args : strix::deepseek41::ServeCachePolicy {
     bool device_prefill = true;                      // --prefill-path device (default since P15; rows = the batch steps)
     std::uint32_t prefill_rows = 4096, prefill_min = 0;
     std::string vision;  // --vision FILE: image input on the HTTP front door (rank 0 only; needs the device prefill path). Empty: off
+    serve::PrefillAdmission prefill_admission;
     bool prefill_rows_auto = false;  // --prefill-rows auto: resolved after the weights load (auto_prefill_rows)
     // the default plan's piece size (0: prefill_rows). auto: the measured pieces (sched::auto_piece_rows) while
     // prefill_rows is the capacity, wider when the tier's whole-prompt band asks for one piece (served_piece_rows)
@@ -599,6 +602,9 @@ struct PrefillOutcome {
     std::uint64_t state_fnv = 0;  // STRIX_DS41_SERVE_PREFILL_LOG=1 only: FNV-1a of the exported state's serialized bytes
     std::uint32_t group_k = 0, group_n = 0;  // member k (1-based) of a group pass of n members; 0/0 = a solo prefill
     std::uint32_t group_class = 0;           // the members' route class (DevicePrefill::route_class: split / joint / dense routes)
+    // the tier band's route of this request (PrefillResult::profile_route, or why it never reached the whole-prompt
+    // admission: pair_defaults::served_route_decline); empty outside the band
+    std::string route;
 };
 
 // STRIX_DS41_SERVE_PREFILL_LOG=1 (both ranks): the prefill lines carry state_fnv and the group position.
@@ -1013,6 +1019,12 @@ public:
                 throw std::runtime_error("prefill task: bad unit end " + std::to_string(end));
             const auto t1 = Clock::now();
             const std::uint32_t from = at_;
+            // the first unit of a request in the tier's band names why it skips the whole-prompt admission (never silent)
+            if (!ptask_ && out_.route.empty())
+                if (const char* why = strix::deepseek41::pair_defaults::served_route_decline(at_, end, N,
+                        strix::deepseek41::pair_defaults::whole_prompt_band(strix::deepseek41::pair_defaults::profile_resolution()),
+                        embeds_ != nullptr, !sp_.a_.prefix_dir.empty() || !sp_.a_.session_dir.empty(), budget != 0U))
+                    out_.route = std::string("previous: ") + why;
             // in-run snapshot points of this run (both ranks: they widen the cone, so the ranks must agree)
             if (!ptask_) {
                 std::vector<std::uint32_t> inside;
@@ -1050,7 +1062,10 @@ public:
                 const auto run_piece = embeds_ ? resolve_piece(piece) : piece;
                 const bool whole = strix::deepseek41::pair_defaults::served_full_prompt(at_, end, N, embeds_ != nullptr,
                     !sp_.a_.prefix_dir.empty() || !sp_.a_.session_dir.empty());
-                if (whole) r_ = sp_.prefill_->run_full_prompt(run_piece);
+                if (whole) {
+                    r_ = sp_.prefill_->run_full_prompt(run_piece);
+                    if (!r_.profile_route.empty()) out_.route = r_.profile_route;
+                }
                 else r_ = at_ == 0U ? sp_.prefill_->run(run_piece) : sp_.prefill_->extend(run_piece);
             } else {
                 if (!ptask_) {
@@ -2380,7 +2395,9 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
     config.sessions_enabled = a.session_ram_bytes != 0;
     config.engine_description = "deepseek41 engine group (2 ranks, EP experts" + std::string(a.tp ? " + TP attention" : "") + "), " +
                                 std::to_string(a.slots) + (engine_samples ? " slots, greedy or seeded sampling" : " slots, greedy, exact per request");
-    config.capabilities_extra = [sched, group_policy, group_capacity, group_mode, group_reason](serve::Json& out) {
+    config.capabilities_extra = [sched, group_policy, group_capacity, group_mode, group_reason,
+                                 admission = a.prefill_admission](serve::Json& out) {
+        admission.record_decline(out, "whole_prompt_prefill");
         serve::Json policy = serve::Json::object();
         policy.set("effective", serve::Json(strix::deepseek41::sched::mode_name(sched.mode)));
         policy.set("service_target_ms", serve::Json(sched.service_ms));
@@ -3121,6 +3138,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
             std::fprintf(stderr, " disk read %.1f MB in %.3f s (%.2f GB/s)", static_cast<double>(prefill->disk_bytes()) / 1e6, prefill->disk_seconds(),
                          prefill->disk_seconds() > 0.0 ? static_cast<double>(prefill->disk_bytes()) / prefill->disk_seconds() / 1e9 : 0.0);
         if (disk_failed) std::fprintf(stderr, " DISK READ FAILED on a rank: path forgotten, ran as a miss");
+        if (!o.route.empty()) std::fprintf(stderr, " route %s", o.route.c_str());
         if (prefill_log_enabled()) std::fprintf(stderr, " state_fnv %016llx", static_cast<unsigned long long>(o.state_fnv));
         if (o.group_n != 0U) std::fprintf(stderr, " group %u/%u contract %u class %#x", o.group_k, o.group_n, strix::ds41::kGroupContractVersion, o.group_class);
         std::fprintf(stderr, "\n");
@@ -4209,7 +4227,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
 // READY with the numbers (an explicit --prefill-rows N skips the check). Emulation (both ranks in one process, one device) keeps 2048. OFF: an
 // explicit --prefill-rows N. Pair, context 49152, fresh prompts: 16384 vs 2048 rows, 8,399 tokens 14.57 -> 10.34 s,
 // 32,499 tokens 60.8 -> 39.1 s, the same logits and tokens.
-std::uint32_t auto_prefill_rows(const Args& a, BatchForward& fwd, strix::dist::Communicator& comm, std::uint32_t rank) {
+std::uint32_t auto_prefill_rows(Args& a, BatchForward& fwd, strix::dist::Communicator& comm, std::uint32_t rank) {
     namespace sc = strix::deepseek41::sched;
     std::uint32_t rows = std::max<std::uint32_t>(32U, std::min(sc::kAutoPrefillFallback, a.context / 8U * 8U));
     sc::AutoPrefillRoom room;
@@ -4227,12 +4245,18 @@ std::uint32_t auto_prefill_rows(const Args& a, BatchForward& fwd, strix::dist::C
             return v ? std::string(v) : std::string();
         });
         // the tier's whole-prompt band (FAST / TURBO: D1 up to 32,768 rows; TURBO R256 up to 8,192) asks for that capacity first
-        rows = sc::auto_prefill_rows(a.context, room, strix::deepseek41::pair_defaults::whole_prompt_capacity(
-            strix::deepseek41::pair_defaults::whole_prompt_band(strix::deepseek41::pair_defaults::profile_resolution()), a.context));
+        const auto requested = strix::deepseek41::pair_defaults::whole_prompt_capacity(
+            strix::deepseek41::pair_defaults::whole_prompt_band(strix::deepseek41::pair_defaults::profile_resolution()), a.context);
+        rows = sc::auto_prefill_rows(a.context, room, requested);
+        a.prefill_admission.requested = requested;
     }
-    std::array<std::uint32_t, 1> mine{rows}, peer{};
-    fwd.exchange_host(std::as_bytes(std::span(mine)), std::as_writable_bytes(std::span(peer)));
-    const std::uint32_t agreed = std::min(rows, peer[0]);
+    const serve::PrefillRowVote mine{rows, room.mem_available};
+    serve::PrefillRowVote peer{};
+    fwd.exchange_host(std::as_bytes(std::span{&mine, 1}), std::as_writable_bytes(std::span{&peer, 1}));
+    const auto agreed = static_cast<std::uint32_t>(std::min(mine.value, peer.value));
+    a.prefill_admission.admitted = agreed;
+    a.prefill_admission.ranks[rank] = mine;
+    a.prefill_admission.ranks[1U - rank] = peer;
     const double g = 1073741824.0;
     std::fprintf(stderr, "rank %u: --prefill-rows auto -> %u (this rank %u: device free %.1f, MemAvailable %.1f GiB; reserved own weights %.2f, "
                  "drafter %.1f, margin %.1f GiB)%s\n", rank, agreed, rows, static_cast<double>(room.device_free) / g,
@@ -4392,6 +4416,7 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
     cc.row_limit = fwd.row_limit();
     cc.window_rows = BatchForward::max_rows;
     cc.max_draft = a.no_spec ? 0U : BatchForward::max_rows - 1U;
+    if (a.prefix_cache_mb != 0U && a.prefix_block % BatchForward::max_rows == 0U) cc.prefix_block = a.prefix_block;
     if (group_pair.policy.groups()) {
         cc.group = group_pair.capacity;
         cc.group_policy = group_pair.policy;
@@ -4468,6 +4493,11 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
         config.api_key = key;
     }
     cohort.configure_api(config);
+    config.capabilities_extra = [existing = std::move(config.capabilities_extra),
+                                 admission = a.prefill_admission](serve::Json& out) {
+        if (existing) existing(out);
+        admission.record_decline(out, "whole_prompt_prefill");
+    };
     serve::ApiService api(config, tokenizer, queue, a.context, false);
     serve::HttpServerConfig http;
     http.bind_address = a.http_bind;
@@ -4568,6 +4598,26 @@ void run_rank(Args a, std::uint32_t rank, std::unique_ptr<strix::dist::Transport
                      static_cast<double>(strix::deepseek41::sched::prefill_piece_bytes(a.prefill_rows, a.context)) / 1073741824.0,
                      static_cast<double>(prefill->weight_bytes()) / 1073741824.0);
         prefill->set_moe_chunk_rows(strix::deepseek41::sched::options_from_env(true).moe_chunk_rows);  // phase B tasks (both ranks)
+        // The tier's band against the served geometry (startup facts; each request still decides and its prefill line
+        // carries "route"): a decline is printed here, never silent.
+        if (const auto band = strix::deepseek41::pair_defaults::whole_prompt_band(strix::deepseek41::pair_defaults::profile_resolution());
+            band.max != 0U) {
+            auto o = slot_prefill_options(a, fwd, comm, rank);
+            o.max_rows = a.prefill_rows;
+            const std::uint32_t top = std::min(band.max, a.context);
+            std::string why = strix::deepseek41::pair_defaults::prefill_profile_decline(
+                strix::deepseek41::pair_defaults::profile_resolution(), o, top, strix::device::hip_cost_device_identity(), true);
+            if (why.empty() && a.prefill_rows < top)
+                why = "capacity " + std::to_string(a.prefill_rows) + " rows below the band's " + std::to_string(top) + ": longer prompts are cut";
+            if (why.empty() && (!a.prefix_dir.empty() || !a.session_dir.empty())) why = "disk tier: band prompts keep the previous route";
+            std::fprintf(stderr, "rank %u: served prefill band %u..%u tokens: %s%s\n", rank, band.min, top,
+                         why.empty() ? "geometry admitted" : "DECLINED: ", why.c_str());
+            if (!why.empty())
+                strix::profile::record_decline({"served-prefill-band", std::to_string(band.min) + ".." + std::to_string(top),
+                                                "previous prefill route", strix::profile::DeclineOrigin::load,
+                                                strix::profile::decline_regime("prefill", top, 1U), why},
+                                               std::cerr);
+        }
         dog.pause(false);
         rows = a.prefill_rows;
         return prefill;

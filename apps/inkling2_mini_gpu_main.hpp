@@ -17,6 +17,7 @@
 #include "strix/env_flags.hpp"
 #include "strix/profile/decline.hpp"
 #include "strix/serve/inkling2_chat.hpp"
+#include "strix/serve/scl_quality_lever.hpp"
 #include "strix/session/cli_output.hpp"
 #include "strix/session/embed_splice.hpp"
 #include "strix/spec/drafter_source.hpp"
@@ -25,6 +26,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -51,7 +53,9 @@ public:
                      unsigned verify_rows = 0U, MiniLowBitRows lowbit = {}, bool plain_program = false,
                      const char* dflash = nullptr, bool block_wins_ties = false, bool decode_split = false)
         : decoder_(load.checkpoint, load.positions, load.prefill_chunk, load.packed_decode, step_graphs, storage,
-                   load.verify_rows, dspark != nullptr || dflash != nullptr, 1U, load.prefill_tail, narrow_experts, controller_one_plane, false, lowbit),
+                   load.verify_rows, dspark != nullptr || dflash != nullptr || load.scl, 1U, load.prefill_tail, narrow_experts, controller_one_plane, false, lowbit, 0U,
+                   load.verify_rows > kMiniMaxVerifyRows &&
+                       mini_verify_limit(load.packed_decode) == kMiniWideVerifyRows),
           projected_bias_(attn_projected_bias), block_wins_ties_(block_wins_ties) {
         const auto levers = configure_mini_decoder(decoder_, moe_w4a4, combine_image, prepared_round_fold,
                                                    attn_projected_bias, screened_head, verify_rows);
@@ -59,7 +63,9 @@ public:
         std::cerr << "Inkling down_image " << mini_down_image_name(levers.down_image, combine_image) << '\n';
         std::cerr << "Inkling prepared_round_fold " << mini_round_fold_name(levers.prepared_round_fold, prepared_round_fold)
                   << '\n';
-        std::cerr << "Inkling verify_rows " << mini_verify_rows_name(levers.verify_rows, verify_rows) << '\n';
+        std::cerr << "Inkling verify_rows " << mini_verify_rows_name(levers.verify_rows, verify_rows);
+        if (load.verify_rows > 1U) std::cerr << " window_rows " << decoder_.max_verify_rows();
+        std::cerr << '\n';
         if (dspark) drafter_.emplace(decoder_, load.positions, dspark);
         // The block-diffusion drafter (--dflash DIR): the shared device forward over the same tap plane.
         if (dflash) {
@@ -183,12 +189,32 @@ public:
 
     spec::VerifyTarget* verify_target() override { return &target_; }
 
+    // A new request in the same load (the Q-gate runner): slot 0 and the step graph start fresh (the decoder's
+    // rewind, a new slot-0 sequence), and the drafters' context restarts with the new sequence's taps: DSpark on its
+    // own when start() sees the new sequence, DFlash here.
+    bool rewind() override {
+        decoder_.rewind();
+        if (dflash_) dflash_->restart_sequence();
+        prompt_ids_.clear();
+        return true;
+    }
+    // MoE route tap of the resident decoder (the Q-gate runner's route probes run on its verify windows).
+    bool set_route_tap(moe::RouteTap* tap) override {
+        decoder_.set_gate_route_tap(tap);
+        return true;
+    }
+
+    // SCL contrast tap: the draft tap plane's row (recorded when the load asked for SCL) early-exited through the head.
+    bool scl_tap_scores(std::uint32_t layer, std::span<float> scores) override {
+        return decoder_.tap_scores(layer, scores);
+    }
+
     std::uint32_t max_verify_rows(serve::CliSpeculation) const override {
         return decoder_.max_verify_rows();
     }
 
     // Both drafters bound under the shared per-regime selector, in the backend's order (mini_arm_order, model data
-    // [speculation.block_lead]): the MTP sidecar first (the fallback; the block arm probes without a gate, its pass
+    // [drafter.policy.block_lead]): the MTP sidecar first (the fallback; the block arm probes without a gate, its pass
     // costs ~1 ms more), or the block arm first with the sidecar probed only while the block arm's drafts are rejected
     // (its tokens per pass at most the row's ceiling). The block arm declares wins_ties from its tier's device receipts
     // (mini_block_arm).
@@ -404,6 +430,39 @@ inline MiniCudaProgramLoad select_mini_cuda_program(bool fuse, unsigned forms) {
 }
 #endif
 
+#if !defined(__HIPCC__)
+inline void run_forced_verify(const char* checkpoint, const Options& options) {
+    const auto& generation = options.generation;
+    const auto rows = *options.forced_verify_rows;
+    const std::span<const unsigned> ids(generation.prompt);
+    if (ids.size() > kMaxContext || std::filesystem::exists(generation.logits) ||
+        moe::route_tap_config_from_env().active())
+        throw std::invalid_argument("--verify-rows requires a valid context, new logits path and no route tap");
+    const auto prefix = ids.first(ids.size() - rows);
+    const auto forced = ids.last(rows);
+    MiniResidentDecoder decoder(checkpoint, static_cast<unsigned>(ids.size()),
+        std::min(generation.prefill_chunk, static_cast<unsigned>(prefix.size())), true, false, {}, rows);
+    (void)decoder.prefill(prefix);
+    std::vector<float> logits(std::size_t{rows} * kOutputVocabulary);
+    const auto staged = decoder.forward_rows(forced.data(), rows, MiniResidentDecoder::LogitRows::all, logits);
+    if (options.verify_compare) {
+        std::vector<unsigned> top(rows);
+        decoder.read_top(staged, rows, top.data());
+        decoder.reset_gate_session();
+        (void)decoder.prefill(prefix);
+        std::vector<float> serial(kOutputVocabulary);
+        for (unsigned row = 0; row < rows; ++row) {
+            const auto pick = decoder.decode(forced[row], serial);
+            const auto actual = logits.data() + std::size_t{row} * kOutputVocabulary;
+            if (pick != top[row] || std::memcmp(actual, serial.data(), serial.size() * sizeof(float)) != 0)
+                throw std::runtime_error("Inkling forced verify differs from serial at row " + std::to_string(row));
+        }
+        std::cout << "Inkling forced verify: " << rows << " rows match serial logits and token picks bitwise\n";
+    }
+    session::write_logits(generation.logits, logits);
+}
+#endif
+
 }  // namespace strix::inkling2::cli
 
 int main(int argc, char** argv) {
@@ -458,9 +517,12 @@ int main(int argc, char** argv) {
             },
             packed_decode_default, serve::render_inkling2_chat_request, true};
         // The served schedule's resolver (STRIX_INKLING_PREFILL_TAIL=0 restores greedy chunks on both entry points).
-        family.speculation_probe_loss = kMiniProbeLoss;  // models/inkling2-mini.toml [speculation.probe_loss]
-        family.prefill_tail_divisor =
-            mini_prefill_schedule_from_env(strix::inkling2::cli::kMiniHipSchedule, strix::profile::Name::standard).tail_divisor;
+        family.speculation_probe_loss = kMiniProbeLoss;  // models/inkling2-mini.toml [drafter.policy.probe_loss]
+        // SCL (off unless --scl / STRIX_SCL): models/inkling2-mini.toml [quality.adaptive], the server's same defaults.
+        family.scl_defaults = mini_scl_defaults();
+        family.scl_bound = true;
+        // The Q-gate runner's lever (--qgate): the shared SCL lever over the same model row.
+        serve::bind_scl_quality_lever(family);
 #if defined(STRIX_INKLING2_MEDIA)
         family.render_media_messages = serve::render_inkling2_chat_media_request;
 #endif
@@ -474,10 +536,18 @@ int main(int argc, char** argv) {
 #if defined(STRIX_INKLING2_MEDIA)
         family.media = cli::mini_media_opener(options.tier, std::cerr);  // image recipe: this run's resolution
 #endif
-        if (!options.generation.prefill_chunk_explicit) {  // the declared chunk of this backend and profile
-            family.default_prefill_chunk = mini_prefill_schedule(cli::kMiniHipSchedule, options.tier.profile).chunk;
-            options.generation.prefill_chunk = family.default_prefill_chunk;
+        const auto schedule = mini_prefill_schedule_from_env(cli::kMiniHipSchedule, options.tier.profile);
+        family.prefill_tail_divisor = schedule.tail_divisor;
+        if (!options.generation.prefill_chunk_explicit) {
+            family.default_prefill_chunk = schedule.chunk;
+            options.generation.prefill_chunk = schedule.chunk;
         }
+#if !defined(__HIPCC__)
+        if (options.forced_verify_rows) {
+            cli::run_forced_verify(argv[1], options);
+            return 0;
+        }
+#endif
         // The implicit chunk's pressure fallback of this backend and profile (shared load; never an explicit chunk).
         family.prefill_chunk_fallback = mini_cli_prefill_fallback_rows(
             cli::kMiniHipSchedule ? MiniPrefillBackend::hip : MiniPrefillBackend::cuda, options.tier.profile);
@@ -534,13 +604,13 @@ int main(int argc, char** argv) {
         // reason and the run keeps its context drafts (source absent / rejected = context drafts only); an explicit
         // --dspark file is never declined (its loader error stands).
         // The block-diffusion drafter first (--dflash DIR|off, else the registry's directory beside the checkpoint,
-        // models/inkling2-mini.toml [speculation].block_drafter, validated against this target before anything is
+        // models/inkling2-mini.toml [drafter.policy].block_drafter, validated against this target before anything is
         // reserved for it; a directory it refuses is declined with its reason). When both bind, both run under the
         // shared per-regime selector (DeviceCliDecoder::chain_arms). An explicit --dspark FILE / off excludes the
         // registry's block drafter; --dflash off keeps the MTP sidecar alone, --dflash DIR --dspark off the block alone.
         // The block drafter beside the checkpoint binds by default in the tiers of the model data, each with its own
-        // tie declaration (mini_block_arm, models/inkling2-mini.toml [speculation.block_by_default] / block_wins_ties):
-        // on HIP, and on CUDA through its [speculation.block_lead] row (the block arm leads there; mini_block_by_default).
+        // tie declaration (mini_block_arm, models/inkling2-mini.toml [drafter.policy.block_by_default] / block_wins_ties):
+        // on HIP, and on CUDA through its [drafter.policy.block_lead] row (the block arm leads there; mini_block_by_default).
         // A backend without either binds the block drafter only when named, and --dflash DIR alone runs it alone.
         const auto block_arm = mini_block_arm(options.tier.profile);
         const bool block_by_default = mini_block_by_default(options.tier.profile, kMiniBuildBackend == "hip");
@@ -595,8 +665,9 @@ int main(int argc, char** argv) {
                        screened_head = mini_screened_head(options.tier),
                        verify_rows = mini_speculation_verify_rows(mini_verify_rows(options.tier), speculating)](
                           const serve::SerialGenerationLoad& load) {
-            // The drafter loads only when this request may draft (the shared CLI's resolved mode).
-            const char* dspark = drafter.enabled() && load.speculation == serve::CliSpeculation::automatic
+            // The drafter loads only when this request may draft (the shared CLI's resolved mode, or SCL's lookahead
+            // branches).
+            const char* dspark = drafter.enabled() && (load.speculation == serve::CliSpeculation::automatic || load.scl)
                                      ? drafter.path.c_str() : nullptr;
             const char* dflash = block_drafter.enabled() && load.speculation == serve::CliSpeculation::automatic
                                      ? block_drafter.path.c_str() : nullptr;
@@ -604,7 +675,7 @@ int main(int argc, char** argv) {
             // The SP4 attention + head column in this run's decode regime (the server's rule with its own extent).
             weight_options = parsed_weights;
             const auto lowbit_head = mini_decode_lowbit_head(weight_options, device, extent,
-                MiniPromptExecution{product, load.positions, load.prefill_chunk},
+                mini_request_prompt_execution({product, 0U, load.prefill_chunk}, load.prompt_tokens, load.positions),
                 kMiniWeightBackend == strix::weight::Backend::hip);
             if (!lowbit_head.ladder.empty()) std::cerr << lowbit_head.ladder << '\n';
             // The promotion key of the CUDA rows (the decode split, the prefill W4A4 class): as the program route.
@@ -620,9 +691,10 @@ int main(int argc, char** argv) {
             loaded = resolve_weights(extent);
             const auto moe_w4a4 = mini_prompt_moe(weight_options, loaded->scope.device_class,
                                                  load.prompt_tokens, false, &options.tier,
-                                                 MiniPromptExecution{loaded->scope.cost_device, load.positions,
-                                                                     load.prefill_chunk, kMiniBuildBackend,
-                                                                     &promotion});
+                                                 mini_request_prompt_execution(
+                                                     {loaded->scope.cost_device, 0U, load.prefill_chunk,
+                                                      kMiniBuildBackend, &promotion},
+                                                     load.prompt_tokens, load.positions));
             mini_record_decode_entry(options.tier, lowbit_head);
             return load_mini_weights(load.checkpoint, loaded->plan, options.tier.profile, weight_options, loaded->scope.view(),
                                      extent, "cli", [&](MiniLowBitRows lowbit) {

@@ -154,9 +154,11 @@ void dfly_block(std::uint32_t anchor, std::uint32_t p, std::uint32_t k, std::uin
         attention_vrows(l, R);                                                    // vr.xn -> vr.f (post_proj_norm)
         glu::launch_epilogue<glu::Round::bf16>(df.x, vr.f, nh, nh, df.x, s);     // x = bf(x + attn)
         norm_rows(df.x, t(blk(l, "ffn_norm.weight")).f(), h, R, vr.xn);
-        linear_vrows(blk(l, "ffn_gate.weight"), vr.xn, h, df.ff, R, df.g);
-        linear_vrows(blk(l, "ffn_up.weight"), vr.xn, h, df.ff, R, df.up);
-        glu::launch_swiglu<glu::DeclaredExp, glu::Round::bf16>(df.g, df.up, std::size_t{R} * df.ff, glu::no_clamp, df.act, s);
+        if (!q8_vrows_glu(l, "ffn_gate.weight", "ffn_up.weight", df.ff, 0U, df.ff, R, df.act)) {
+            linear_vrows(blk(l, "ffn_gate.weight"), vr.xn, h, df.ff, R, df.g);
+            linear_vrows(blk(l, "ffn_up.weight"), vr.xn, h, df.ff, R, df.up);
+            glu::launch_swiglu<glu::DeclaredExp, glu::Round::bf16>(df.g, df.up, std::size_t{R} * df.ff, glu::no_clamp, df.act, s);
+        }
         linear_vrows(blk(l, "ffn_down.weight"), df.act, df.ff, h, R, vr.f);     // dense SwiGLU, no post-FFN norm
         glu::launch_epilogue<glu::Round::bf16>(df.x, vr.f, nh, nh, df.x, s);     // x = bf(x + ffn)
     }

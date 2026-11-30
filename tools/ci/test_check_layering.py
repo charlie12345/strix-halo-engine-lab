@@ -41,7 +41,7 @@ class Layering(unittest.TestCase):
         self.assertEqual(cl.model_of("include/strix/qwen35/config.hpp"), "qwen")
         self.assertEqual(cl.model_of("src/minimax/moe/x.hip"), "minimax")
         self.assertIsNone(cl.model_of("src/moe_core/grouped.hip"))
-        self.assertIsNone(cl.model_of("src/hip_mtp_draft_head.hip"))
+        self.assertIsNone(cl.model_of("src/core/mtp/hip_mtp_draft_head.hip"))
 
     def test_legacy_and_new_model_paths_are_ratchet_checked(self):
         model_paths = {

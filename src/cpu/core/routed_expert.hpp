@@ -90,6 +90,7 @@ public:
     Executor& operator=(const Executor&) = delete;
     void run(const Job& job);
     unsigned threads() const noexcept;
+    unsigned l3_workers() const noexcept;  // successful worker affinity calls with STRIX_CPU_EXPERT_L3=1
     const char* isa() const noexcept;  // "scalar", "avx2", ...
 private:
     struct Impl;

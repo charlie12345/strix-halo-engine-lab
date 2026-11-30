@@ -191,7 +191,7 @@ Engine matrix: inkling2-mini=unaffected, qwen3.8-flash-next=unaffected, qwen3.8-
 <a id="ds41-cooperative-draft-staging-reuse"></a>
 ### DeepSeek cooperative draft staging reuse
 
-Cooperative two-rank DSpark candidate exchange. The payload, zero padding and transfer order are preserved. Reuses two host allocations after warm-up. Device timing pending. The host code lives in `src/hip_deepseek41_batch_dspark.hip`.
+Cooperative two-rank DSpark candidate exchange. The payload, zero padding and transfer order are preserved. Reuses two host allocations after warm-up. Device timing pending. The host code lives in `src/deepseek41/dspark/hip_deepseek41_batch_dspark.hip`.
 
 Engine matrix: inkling2-mini=unaffected, qwen3.8-flash-next=unaffected, qwen3.8-27b=unaffected, deepseek-v4.1-flash=affected, glm-5.3-flash=unaffected, minimax-m3.1-flash=unaffected, hy4-flash=unaffected, nemotron-3.5-bolt-e4b=unaffected.
 
@@ -377,13 +377,24 @@ and [qualification](engine/serving/ds41-prefix-cache-qualification.md).
 **Engine:** shared. **Control:** `--scl` / `STRIX_SCL`. **Default:** off.
 
 A training-free quality option outside the tiers: on a narrow logit margin it contrasts with an intermediate layer
-or scores a few drafted branches in one multi-row verify pass with rollback. Off runs the same programs.
+or scores a few drafted branches in scored verify windows that are discarded whole (keep 0). Off runs the same
+programs. Bound on the Inkling 2 Mini command line; its server resolves the value and declines it.
 See [SCL](optimizations/scl.md) and [adaptive depth](quality/adaptive-depth.md).
 
 - **Evidence:** Host tests cover the trigger, contrast, lookahead plan and LoopCD. No engine binds it yet; an unbound
   engine prints a decline line. No quality or speed claim.
 
 ## Baselines, inspection and exactness
+
+<a id="run-time-loop-depth-and-the-quality-profile"></a>
+### Run-time loop depth and the quality profile
+
+**Engine:** shared. **Control:** `--loop off|N|auto` / `STRIX_LOOP`, `--profile quality`. **Default:** off.
+
+A model declares a `[loop]` section, and `strix/core/loop_plan.hpp` builds its layer schedule. `off` and the
+native depth run the same program as before; Inkling 2 Mini keeps its trained 3 passes. `--profile quality` is a
+base tier (exact or fast) plus `loop = auto`, and no model selects it by default. A launch at a non-native depth is
+refused until an engine executes run-time depth. See [loop depth and the quality profile](engine/loop-and-quality.md).
 
 ### Native profile resolution through the product launchers
 
@@ -1944,7 +1955,7 @@ Inside a tool-call frame, the MTP draft chain proposes the continuation of an ea
 - **Exactness evidence:** Drafts only: the target verifies every row, so committed tokens are unchanged; 9 tool-call cases 54/54 exact, 24/24 on repeated waves, and 18/18 default against off in one process.
 - **Off switch:** `STRIX_BATCH_TOOL_DRAFT=0` (or `"tool_draft":false` per request); `STRIX_TOOL_DRAFT_PREFIX_GATE=0` restores the ungated drafter
 - **Measured gain:** Tool-call traces: one case +3.3 to +3.5 %, all others within -0.08 to +0.9 %.
-- **Implementation / evidence:** [frame drafts](../include/strix/mtp_frame_draft.hpp)
+- **Implementation / evidence:** [frame drafts](../include/strix/spec/lookup/mtp_frame_draft.hpp)
 
 <a id="qwen-ple-warm-parallel"></a>
 
@@ -2733,7 +2744,7 @@ change acceptance, not committed target-greedy tokens. Compare within one load w
 ### Qwen 27B CUDA spec: K/V-only MTP catch-up
 
 **Engine:** `qwen-rtx` (27B dense, CUDA: `strix-cuda-qwen35-spec`). **Control:** `--mtp-catchup kv|full`. **Default:**
-`kv` where the engine has the hook. **Home:** shared (host spec layer `include/strix/spec/mtp_chain.hpp`: the
+`kv` where the engine has the hook. **Home:** shared (host spec layer `include/strix/spec/mtp/mtp_chain.hpp`: the
 `MtpKvEngine` concept and the catch-up policy); the CUDA Qwen adapter supplies `mtp_kv` (`src/qwen35/cuda/engine.cu`).
 
 - The MTP chain catches up on committed positions lazily. A catch-up chunk whose block output and draft are never read
@@ -3248,7 +3259,7 @@ Form 2 runs the shared expert's down first (its inputs come from the previous la
 
 **Engine:** `minimax`. **Control:** `STRIX_MM_LOOKUP` (startup), `/admin/sched {"lookup": bool}` (runtime). **Default:** on.
 
-Rank 0 keeps a prompt-lookup index (`include/strix/lookup/index.hpp`) per request over its prompt and committed tokens.
+Rank 0 keeps a prompt-lookup index (`include/strix/spec/lookup/index.hpp`) per request over its prompt and committed tokens.
 Each cycle's longest earlier match is scored against what the request then commits (per match length and depth). A
 request drafts its window from the match where the expected tokens per second of the whole cycle beat its alternative
 (its measured DSpark windows while DSpark may draft, else a plain row); DSpark plans the other requests in the rows left.
@@ -5279,15 +5290,15 @@ The q_b epilogue applies the flash prologue's own RoPE (`rope_pair`, dims 448..5
 
 ### DS41 prefill: D1 composition (FAST) and bounded decoder replay R=512 (FAST, 8K) by band receipt
 
-**Engine:** `deepseek41` (shared `bind_band_receipts` in `include/strix/engine_profile.hpp`). **Control:** profile rows `d1_prefill` and `decoder_replay` (`--profile fast|turbo`; the implicit model preset is FAST). **Default:** D1 in FAST and TURBO, per request, for prompts of 4,096-8,192 and 8,193-32,768 tokens on gfx1151; R=512 in FAST and TURBO, 4,096-8,192 (no replay row above 8,192 until its gate completes; R=256: explicit `STRIX_DS41_DECODER_REPLAY=256` only).
+**Engine:** `deepseek41` (shared `bind_band_receipts` in `include/strix/engine_profile.hpp`). **Control:** profile rows `d1_prefill` and `decoder_replay` (`--profile fast|turbo`; the implicit model preset is FAST). **Default:** D1 in FAST and TURBO, per request, for prompts of 4,096-8,192 and 8,193-32,768 tokens on gfx1151; R=512 in FAST and TURBO, 8,128-8,192. `STRIX_DS41_DECODER_REPLAY` remains the explicit replay control.
 
-Startup exports the previous prefill route. Each request resolves the profile again with its own execution key (backend, device product, priced workload, row split, cone, head rows, window, lanes, MoE chunk). The two band rows of each lever bind to that run's own reference, so the D1 composition (BF16 flash attention, FP16 dense, relaxed MoE with FP16 down, FP16 Engram and shared expert) and, on top of it up to 8,192 tokens, the bounded decoder replay R=512 run only inside their measured bands. Both ranks exchange the request fingerprint; either rank declining keeps the previous route on both.
+Startup exports the previous prefill route. Each request resolves the profile again with its own execution key (backend, device product, priced workload, row split, cone, head rows, window, lanes, MoE chunk). The two band rows of each lever bind to that run's own reference, so the D1 composition (BF16 flash attention, FP16 dense, relaxed MoE with FP16 down, FP16 Engram and shared expert) and, on top of it from 8,128 through 8,192 tokens, the bounded decoder replay R=512 run only inside their measured bands. Both ranks exchange the request fingerprint; either rank declining keeps the previous route on both.
 
 - **Exactness evidence:** Bit-changing. Held-out gate v2 re-score (window set `tools/strix-gate/heldout/v1`: prose en / es, code, chat; reference-only pre-filter dropped 2 of 15 windows at 8,128 and 2 at 32,768; no null floor; 13 windows / 819 rows per class): D1 final PASS at 8,128 (KL 0.0105, top-1 0.961, dNLL +0.0003 se 0.0064, route flips 1.07 x null) and 32,768 (KL 0.0142, top-1 0.965, dNLL -0.0024 se 0.0090, flips 1.06 x null); pooled 1,638 rows PASS. R=256 (explicit only): FAST FAIL at 8,128 (KL 0.0122, top-1 0.961, dNLL +0.0122 se 0.0080 > +0.01) and 32,768 (KL 0.0200, top-1 0.961, dNLL +0.0225 se 0.0111; windows en32-a +0.117 and chat32-b +0.126 fail); TURBO tier PASS at 8,128, FAIL at 32,768 (the same two windows). The former 28-window receipt (D1 KL 0.0093, D1R KL 0.0101, both PASS) is superseded: 7 of its windows were greedy (rule R3). D1 + R=512 (ds_replay 2026-11-27, same windows, binary and gate; exact / null hashes equal to gate_r's): FAST PASS at 8,128 (KL 0.0104, top-1 0.970, dNLL +0.0010 se 0.0067, flips 0.42 x null); 32,768 not yet scored (11 of 13 windows: mean dNLL +0.0104, null +0.0026), so no replay row there. R=256 fails by design, not by a bug: the key floor truncates the window of the first 127 rows above the cut in each of the 20 decoder layers and the error grows layer by layer (pieces, pair seam, drafter seed and the tail start were checked; bad windows en32-a / chat32-b: R256 +0.117 / +0.126, R512 +0.067 / +0.043, R1024 +0.0085 / +0.032, damage on rows the null also moves: not detectable before the pass). R=1,024 passes at 8,128 (dNLL -0.0043) but its speed over D1 is within the ladder noise (20,480 flat decoder row-layers against the 24,150-row exact cone); R=2,048 flat is slower than D1. The bounded run computes every decoder row from the cut: the exact cone clamped to the cut is not bit-equal under the FAST set (last head rows differ, KL 5e-5). Deferred serve pieces, snapshot points and group passes take the exact plan.
 - **Off switch:** `--profile exact`, or any explicit `STRIX_DS41_FAST_PREFILL` / `STRIX_DS41_DECODER_REPLAY` value.
 - **Measured gain:** Pair CLI, 8,192 tokens: EXACT 1,128.5, D1 1,614 / 1,647, D1 + R512 (FAST) 1,773.4 tok/s (warm run; D1 + R256 the same hour 1,832.9, earlier 1,855). 32,768 tokens: EXACT 1,257.2, D1 (FAST, TURBO) 1,808.6, D1 + R256 (explicit only) 1,981 tok/s. FAST keeps x1.077 over D1 at 8K and gives up 4.4 % against R256's receipt (8.7 % at 32K until a replay row binds there). Measured before integration; the integrated build needs its device check.
 - **Served scope:** the HTTP server and `strix run` (the same binary) enter the same admission (`DevicePrefill::run_full_prompt`) for a fresh whole text prompt run as one piece, at any slot count (`served_full_prompt`), and resolve the CLI's cells: the idle group-pass storage of a multi-slot server is not a lane, a DSpark seed of at most R rows rides on the replay (`plan_bounded_replay` computes the same rows for any seed <= R; without the replay the seed declines, so a seeded request above 8,192, where no replay row binds, keeps the previous prefill route while the CLI runs D1), and in FAST / TURBO `--prefill-rows auto` holds the band's 32,768 rows when they fit under the same memory rule (`whole_prompt_band`, `served_piece_rows`; the default pieces stay 16,384, EXACT is unchanged). Serving-only routes keep the previous route and the decline line names the condition: in-run prefix-cache capture (the default `--cache-profile agent`; the bounded replay cannot write mid-run states), continuations, image rows, phase-B units while another request decodes, and servers with a disk tier. The receipts are pair-CLI runs; timed points are 8,128 / 8,192 and 32,768 tokens, the lower band edges (4,096, 8,193) are covered by the gate classes but untimed.
-- **Band edges:** the receipts are pair-CLI runs; timed points are 8,128 / 8,192 and 32,768 tokens. D1 alone at the lower edges (quality runner, no row split, no cone, head 64, two runs with equal hashes): 4,096 EXACT 9.84 / 9.01 s, D1 7.55 / 7.56 s (x1.19-1.30); 8,193 EXACT 17.81 / 17.68 s, D1 14.61 / 14.58 s (x1.21); D1 + R=256 at 4,096: 4.24 / 4.23 s. D1 + R=512: timed at 8,128 (quality runner) and 8,192 (pair CLI); its 4,096 edge is untimed (EDGE-TIMING PENDING, nominal band kept). The nominal edges stay. Earlier pair-CLI ABBA of D1 + R=256 vs EXACT: 4,096 x1.60 (4,089 -> 2,557 ms), 6,000 x1.57, 8,193 x1.58 (7,172 -> 4,537 ms), 16,384 x1.55.
+- **Band edges:** the receipts are pair-CLI runs; timed points are 8,128 / 8,192 and 32,768 tokens. D1 alone at the lower edges (quality runner, no row split, no cone, head 64, two runs with equal hashes): 4,096 EXACT 9.84 / 9.01 s, D1 7.55 / 7.56 s (x1.19-1.30); 8,193 EXACT 17.81 / 17.68 s, D1 14.61 / 14.58 s (x1.21); D1 + R=256 at 4,096: 4.24 / 4.23 s. D1 + R=512 was timed at 8,128 (quality runner) and 8,192 (pair CLI). Its nominal 4,096 edge is untimed (EDGE-TIMING PENDING), so the default starts at 8,128. Earlier pair-CLI ABBA of D1 + R=256 vs EXACT: 4,096 x1.60 (4,089 -> 2,557 ms), 6,000 x1.57, 8,193 x1.58 (7,172 -> 4,537 ms), 16,384 x1.55.
 - **Engines:** DeepSeek V4.1 Flash bound. Qwen3.8 Flash Next, Qwen3.8-27B and Hy4 Flash use the same band mechanism for their own rows. Inkling 2 Mini, GLM-5.3 Flash, MiniMax M3.1 Flash and Nemotron 3.5 Bolt E4B have no DeepSeek prefill composition. Same class of serve-vs-CLI gap (a serve-only option or piece plan that leaves the CLI's measured route), to check per engine: Qwen HIP serve (1024-row cache checkpoints and T8192 pieces against the CLI's whole-prompt FAST rows), Hy4 Flash (served `prompt_rows` against the FAST row qualified at <= 4K), GLM-5.3 Flash pair (band rows that need MemAvailable for auto max-rows 8192; a server holding more memory can fall out of them), MiniMax M3.1 Flash pair (serve default transport usb4gpu vs CLI usb4-auto, a parity exception never measured on the same transport), Gemma 4 (server sizes the EXL3 core for 8 streams, CLI for 1). Inkling 2 Mini served chunks were aligned with the CLI earlier (shared served chunk ladder).
 - **Implementation / evidence:** [rows](../include/strix/deepseek41_pair_profile_table.hpp), [execution key](../src/deepseek41_pair_defaults.cpp), [paired admission](../src/hip_deepseek41_prefill.hip), [tests](../tests/deepseek41_pair_defaults_tests.cpp)
 
@@ -5720,7 +5731,7 @@ queues behind it, the next verify window synchronises first, and the host does i
 - **Exactness evidence:** Scheduling only: the same launches in the same order on one stream, host synchronisations removed; the commit tail reads no pinned host input, and every reader that rewrites pinned inputs synchronises first (host test of the shared protocol). Emitted ids, logits and state bits unchanged by construction. A device fault in the tail surfaces at the next synchronisation and fails that step.
 - **Off switch:** `STRIX_QRTX_COMMIT_ASYNC=0` (the default).
 - **Measured gain:** Not yet measured.
-- **Implementation / evidence:** [shared protocol](../include/strix/spec/commit_tail.hpp), [CUDA binding](../src/cuda/models/qwen/qwen_prefill_driver.cu), [backend notes](engine/cuda-backend.md)
+- **Implementation / evidence:** [shared protocol](../include/strix/spec/verify/commit_tail.hpp), [CUDA binding](../src/cuda/models/qwen/qwen_prefill_driver.cu), [backend notes](engine/cuda-backend.md)
 
 <a id="qwen-dense-cuda-splitk-fast"></a>
 
@@ -5756,7 +5767,7 @@ host wait for the ids. The host no longer stands between the last draft kernel a
 - **Exactness evidence:** Scheduling only: the verify runs the same graph on the same position and id contents in the same stream order; emitted ids equal the serial greedy ids in every block (host tests: same MTP calls and proposals, feed slots resolve to the drafted ids, identical emitted ids and block traces with the controller on and off).
 - **Off switch:** `--prelaunch 0` (the default).
 - **Measured gain:** Not yet measured.
-- **Implementation / evidence:** [contract](../include/strix/spec/block_drafter.hpp), [MTP chain](../include/strix/spec/mtp_chain.hpp), [CUDA binding](../src/qwen35/cuda/engine.cu)
+- **Implementation / evidence:** [contract](../include/strix/spec/block/block_drafter.hpp), [MTP chain](../include/strix/spec/mtp/mtp_chain.hpp), [CUDA binding](../src/qwen35/cuda/engine.cu)
 
 <a id="qwen-dense-cuda-fast4-tile-bulk-feed"></a>
 ### Qwen dense 27B CUDA FAST4 tile GEMM: bulk stage feed
@@ -6785,14 +6796,14 @@ The CUDA prompt flash projects the relative attention bias itself (cuda_core::Pr
 ### Shared prompt band edge timing
 
 **Engine:** shared (`include/strix/engine_profile.hpp`: `BandEvidence`, `ladder_min_context`). **Control:** data in each
-band row: `lower_edge_unproven` marks a lower edge with no timing within 3 tokens; `narrow_to_floor` (true only in the Qwen3.8 27B 1-2,048 row)
+band row: `lower_edge_unproven` marks a lower edge with no timing within 3 tokens; `narrow_to_floor` (true in the Qwen3.8 27B 1-2,048 and DeepSeek R512 rows)
 starts such a band at its first winning in-band timing. **Default:** every other band row keeps its nominal band; the
-27B first window band starts at 64 tokens (timed ties at 4 and 16 tokens, wins from 64). **Inventory:** `strix-band-inventory json|markdown` generates [band-edges.json](band-edges.json) and
+27B first window band starts at 64 tokens (timed ties at 4 and 16 tokens, wins from 64) and the DeepSeek R512 band starts at 8,128. **Inventory:** `strix-band-inventory json|markdown` generates [band-edges.json](band-edges.json) and
 [band-edges.md](band-edges.md); the `strix-band-inventory-current` test keeps them current and reports pending edges
 without failing. **Device plan:** `bash scripts/bench/bench.sh campaign band-edges plan` (ABBA timings at the lower,
 middle and upper edge of each band); a row's edge is set from those timings, never before.
 
-One band row has an untimed lower edge: DeepSeek V4.1 Flash pair FAST decoder replay R=512 4,096-8,192 (timed 8,128 / 8,192; nominal band kept). Timed lower edges (timed points in brackets): DeepSeek V4.1 Flash pair D1
+One band row has an untimed lower edge: DeepSeek V4.1 Flash pair FAST decoder replay R=512 4,096-8,192 (timed 8,128 / 8,192; effective band starts at 8,128). Timed lower edges (timed points in brackets): DeepSeek V4.1 Flash pair D1
 prefill 4,096-8,192 (4,096, 8,128, 8,192) and 8,193-32,768 (8,193, 32,768), D1 alone against EXACT x1.19-1.30 / x1.21
 at 4,096 / 8,193 (quality runner), nominal edges kept; GLM-5.3 Flash pair FAST WMMA prefill bundle
 2,049-8,192 (2,049, 4,096, 8,192): x1.37 / x1.47 at 2,049 / 4,096, edge kept and the row states the lower ratio x1.37;
@@ -6961,11 +6972,11 @@ model pending a matched timing comparison.
 
 ## Shared speculation arbiter: measured probe episodes
 
-**Engine:** `shared`. **Control:** `STRIX_SPEC_PROBE_LOSS` (a value in [0, 1); 0 = the previous fixed re-probe interval, bit-identical), one resolver for command line and server (`spec::resolve_probe_loss`). **Default:** per model and backend as data in the model TOML (`[speculation.probe_loss]`): 0.015 only for Inkling 2 Mini CUDA (`models/inkling2-mini.toml`, receipt below); every other engine keeps the fixed interval until its off-vs-on device arms exist.
+**Engine:** `shared`. **Control:** `STRIX_SPEC_PROBE_LOSS` (a value in [0, 1); 0 = the previous fixed re-probe interval, bit-identical), one resolver for command line and server (`spec::resolve_probe_loss`). **Default:** per model and backend as data in the model TOML (`[drafter.policy.probe_loss]`): 0.015 only for Inkling 2 Mini CUDA (`models/inkling2-mini.toml`, receipt below); every other engine keeps the fixed interval until its off-vs-on device arms exist.
 
 A probe of a learned per-depth drafter runs the deepest legal window and opens an episode whose realized ledger (every model pass at the plain row's ms per token; allowance half a priced excess, credit capped at three probe walls) keeps the drafter while it is not losing; the closed episode's realized loss paces the next probe. Bound: exploration loses at most probe_loss of decode time plus one episode and the first measurements.
 
-- **Shared home:** include/strix/spec/drafting.hpp + src/spec/drafting.cpp (spec::Arbiter); include/strix/spec/probe_policy.hpp (resolver, switch); the per-model value is `[speculation.probe_loss]` in the model TOML.
+- **Shared home:** include/strix/spec/selector/drafting.hpp + src/spec/selector/drafting.cpp (spec::Arbiter); include/strix/spec/selector/probe_policy.hpp (resolver, switch); the per-model value is `[drafter.policy.probe_loss]` in the model TOML.
 - **Tier and regime:** EXACT, FAST, QUALITY, TURBO; speculative decode at one request.
 - **Exactness evidence:** Drafts never change emitted tokens (greedy verify). RTX q47: ids equal on code and prose (new auto == off == q46 resident).
 - **Off switch:** `STRIX_SPEC_PROBE_LOSS=0`.
@@ -7224,7 +7235,7 @@ conversion changes the source weights and requires explicit opt-in. See [the use
 ## Speculation arbiter: cold passes are left out of the probe episode
 **Engine:** `shared`. **Control:** none (ArbiterConfig::cold_walls > 0 with probe_loss > 0). **Default:** on wherever both are set (today: the serial generation CLI with learned walls).
 A probe episode's realized net leaves out the first wall of every window width (a capture or first-touch wall is neither a price nor the drafter's loss): before, the capture walls of an unlucky opening closed the episode and paced the next probe beyond the request.
-- **Shared home:** src/spec/drafting.cpp, include/strix/spec/drafting.hpp
+- **Shared home:** src/spec/selector/drafting.cpp, include/strix/spec/selector/drafting.hpp
 - **Tier and regime:** EXACT, FAST, QUALITY, TURBO; speculative decode
 - **Exactness evidence:** EXACT: the arbiter only chooses windows; emitted ids are the target's picks. q62 ids equal in all 7 arms. Host: strix-spec-drafting-tests cold_episode_tests (4 seeds, measured q53 opening and cold walls: >= 90 % model passes after the cold opening).
 - **Off switch:** cold_walls = 0 (every wall counts) or STRIX_SPEC_PROBE_LOSS=0 (fixed re-probe interval)
@@ -7275,7 +7286,7 @@ A sampled CLI row is drawn on the device by the shared sampler (one 4-byte reply
 
 While one lane is live, the HIP and CUDA servers run the command line's speculator step for it (same drafter setup, arbiter and verify windows as the CLI's auto); two or more live lanes take the cohort round. One strix-lane-spec line per finished request carries the lane's receipt.
 
-- **Shared home:** src/serve/cohort_decode.cpp (LaneSpeculator, strix-lane-spec receipt), src/spec/drafting.cpp; src/inkling2/inkling2_mini_serve.cpp binding
+- **Shared home:** src/serve/cohort_decode.cpp (LaneSpeculator, strix-lane-spec receipt), src/spec/selector/drafting.cpp; src/inkling2/inkling2_mini_serve.cpp binding
 - **Tier and regime:** EXACT, FAST, QUALITY, TURBO; HIP and CUDA served decode, one live lane
 - **Exactness evidence:** EXACT: the lone lane verifies every window on the target (LaneSpeculator: the command line's drafter setup, arbiter and verify windows; DSpark drafter on slot 0); sampled lanes draft nothing (max_draft 0). q65: served code C1 ids == CLI Ac 2/2; served C1 == q45 8/8; C8 == C1 8/8 x3. HIP (gfx1151, one node, 11-27, build 229647315f): served ids == CLI auto == CLI --speculation off, 256/256, code and prose, EXACT / FAST / TURBO; 8-slot server C1 / C2 / C4 / C8 ids equal with speculation on and off (t2). Host: strix-cohort-lane-speculation-tests, strix-fixed-kv-cohort-tests, inkling2-mini-serve (both backends bind the lone-lane speculator).
 - **Off switch:** --speculation off (every lane on the one-row route)
@@ -7553,10 +7564,10 @@ grid dimension, so the groups read each plane row together; the screen is now si
 
 With both drafters beside the checkpoint (the MTP sidecar and the `dflash2` block-diffusion directory), the HIP EXACT CLI
 binds both and runs them under the shared per-regime selector, in every tier the model data names
-(models/inkling2-mini.toml [speculation.block_by_default] / [speculation.block_wins_ties]; the block arm wins ties in all
-three). CUDA (models/inkling2-mini.toml [speculation.block_lead] cuda = 2): the block arm leads and the MTP sidecar is probed only while the block arm emits at most 2 tokens per pass; the block drafter binds by default in the same tiers. RTX PRO CLI, one request, 256 tokens, ids equal, vs the sidecar alone on the same binary: EXACT code 177.0 vs 177.2 (0.999x), prose 98.2 vs 98.4 (0.999x), reasoning 153.8 vs 144.7 (1.063x); FAST code 180.8 vs 177.3 (1.020x, 2 pairs), prose 99.2 vs 98.9 (1.003x); TURBO code 182.6 vs 178.8 (1.021x).
+(models/inkling2-mini.toml [drafter.policy.block_by_default] / [drafter.policy.block_wins_ties]; the block arm wins ties in all
+three). CUDA (models/inkling2-mini.toml [drafter.policy.block_lead] cuda = 2): the block arm leads and the MTP sidecar is probed only while the block arm emits at most 2 tokens per pass; the block drafter binds by default in the same tiers. RTX PRO CLI, one request, 256 tokens, ids equal, vs the sidecar alone on the same binary: EXACT code 177.0 vs 177.2 (0.999x), prose 98.2 vs 98.4 (0.999x), reasoning 153.8 vs 144.7 (1.063x); FAST code 180.8 vs 177.3 (1.020x, 2 pairs), prose 99.2 vs 98.9 (1.003x); TURBO code 182.6 vs 178.8 (1.021x).
 
-- **Shared home:** include/strix/spec/arm_selector.hpp, src/serve/serial_generation_cli.cpp (chain_arms), include/strix/spec/drafter_source.hpp; binding in apps/inkling2_mini_gpu_main.hpp
+- **Shared home:** include/strix/spec/selector/arm_selector.hpp, src/serve/serial_generation_cli.cpp (chain_arms), include/strix/spec/draft/drafter_source.hpp; binding in apps/inkling2_mini_gpu_main.hpp
 - **Tier and regime:** EXACT, FAST, TURBO; one-request CLI decode with speculation
 - **Exactness evidence:** drafters only propose; ids equal with and without the selector (code and prose)
 - **Off switch:** `--dflash off` or `--dspark off`

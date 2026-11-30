@@ -49,7 +49,7 @@ inline constexpr std::uint32_t kRequestProtocol = 0x32524345U;
 static_assert(sizeof(RequestHeader) == 24);
 inline constexpr std::uint32_t kSample = 1U, kSpeculate = 2U, kModel = 4U;
 inline constexpr auto kVerifyRows = dspark_declaration.max_k + 1U;
-static_assert(std::size(draft_data::speculation::verify_prior_ms) == kVerifyRows);
+static_assert(std::size(draft_data::drafter::policy::verify_prior_ms) == kVerifyRows);
 inline constexpr auto kPoolRows = model::narrow<std::uint32_t>(draft_data::attention::compress_ratios[0]);
 
 // HCA compressor carries rows in a position-modulo ring. Within one pool group a rejected
@@ -87,7 +87,7 @@ struct Settings {
     std::uint16_t port = kDefaultPort;       // --port P (tcp transport)
     std::uint32_t context = kContextLimit;   // --ctx N: positions per request (cache size), at most kContextMax
     bool context_given = false;
-    std::string draft{draft_data::speculation::default_arm};
+    std::string draft{draft_data::drafter::policy::default_arm};
     bool draft_given = false;
     std::uint32_t window = kDefaultWindow;   // --prefill-window N: prompt window rows (the lead's choice, sent to rank 1)
     // --window-costs R:MS[,R:MS...]: measured half-window (one stage, one window) ms per window width on this deployment;
@@ -135,7 +135,7 @@ struct Settings {
     } else if (a == "--draft") {
         settings.draft = value();
         if (settings.draft != "off" && settings.draft != "auto" &&
-            std::ranges::find(draft_data::speculation::arms, settings.draft) == std::end(draft_data::speculation::arms))
+            std::ranges::find(draft_data::drafter::arms, settings.draft) == std::end(draft_data::drafter::arms))
             throw std::invalid_argument("--draft expects off, auto, lookup or dspark");
         settings.draft_given = true;
     } else if (a == "--prefill-window") {
@@ -369,7 +369,7 @@ std::uint64_t follow_windows(Device& device, Link& link, const RequestHeader& re
             break;
         case WindowOp::propose: {
             if (staged || !model || !live || rows == 0U || rows > dspark_declaration.max_k ||
-                position + dspark_declaration.block > draft_data::speculation::context_positions)
+                position + dspark_declaration.block > draft_data::drafter::policy::context_positions)
                 throw std::runtime_error("ernie pair: invalid draft request");
             const auto hidden = static_cast<std::size_t>(draft_data::dims::hidden);
             std::vector<float> embedding(hidden * (need_noise ? 2U : 1U));

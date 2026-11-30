@@ -53,7 +53,9 @@ enum Op : std::uint32_t {
 // hi; restore = lane, rows lo, rows hi, handle lo, handle hi; drop = handle lo, handle hi.
 enum Record : std::uint32_t {
     kRecCommit = 1, kRecRelease = 2, kRecCapture = 3, kRecRestore = 4, kRecBind = 5, kRecControl = 6,
-    kRecLaneCapture = 7, kRecLaneRestore = 8, kRecLaneDrop = 9
+    kRecLaneCapture = 7, kRecLaneRestore = 8, kRecLaneDrop = 9,
+    // lane state files: handle lo, handle hi, path bytes, path packed 4 bytes per word (little-endian)
+    kRecLaneSave = 10, kRecLaneLoad = 11
 };
 constexpr std::uint32_t kLaneCaptureWords = 6U, kLaneRestoreWords = 5U, kLaneDropWords = 2U;
 
@@ -381,6 +383,48 @@ void ReplicatedCohort::defer_drops() {
 }
 
 bool ReplicatedCohort::lane_state_supported() const { return local_.lane_state_supported(); }
+
+namespace {
+std::vector<std::uint32_t> path_words(std::uint64_t handle, const std::string& path) {
+    std::vector<std::uint32_t> w{lo(handle), hi(handle), static_cast<std::uint32_t>(path.size())};
+    if (path.size() > 4096U) throw std::invalid_argument("cohort replica: lane state path longer than 4096 bytes");
+    for (std::size_t i = 0; i < path.size(); i += 4U) {
+        std::uint32_t v = 0;
+        for (std::size_t b = 0; b < 4U && i + b < path.size(); ++b)
+            v |= static_cast<std::uint32_t>(static_cast<unsigned char>(path[i + b])) << (8U * b);
+        w.push_back(v);
+    }
+    return w;
+}
+std::string words_path(std::span<const std::uint32_t> r) {  // r = the record's words after [kind, n]
+    std::string path(r[2], ' ');
+    for (std::size_t i = 0; i < path.size(); ++i)
+        path[i] = static_cast<char>((r[3U + i / 4U] >> (8U * (i % 4U))) & 0xFFU);
+    return path;
+}
+} // namespace
+
+bool ReplicatedCohort::lane_state_files() const { return local_.lane_state_files(); }
+
+void ReplicatedCohort::save_lane_state(const session::RankState& state, const std::string& file) {
+    check_open();
+    const auto* share = static_cast<const LaneShare*>(state.owner.get());
+    if (share == nullptr || share->drops != lane_drops_)
+        throw std::logic_error("cohort replica: save_lane_state of a state this cohort did not capture");
+    local_.save_lane_state(share->local, file + ".r0");
+    const auto words = path_words(share->handle, file);
+    defer(kRecLaneSave, words, {});
+}
+
+session::RankState ReplicatedCohort::load_lane_state(const std::string& file) {
+    check_open();
+    auto mine = local_.load_lane_state(file + ".r0");
+    const std::uint64_t handle = ++next_lane_handle_;
+    const auto words = path_words(handle, file);
+    defer(kRecLaneLoad, words, {});
+    const std::uint64_t bytes = mine.bytes;
+    return {std::make_shared<const LaneShare>(std::move(mine), handle, lane_drops_), bytes};
+}
 bool ReplicatedCohort::decode_rows_reusable() const { return local_.decode_rows_reusable(); }
 
 session::RankState ReplicatedCohort::capture_lane(std::uint32_t lane, std::uint64_t rows, LaneStatePurpose purpose) {
@@ -470,13 +514,21 @@ bool ReplicatedCohort::device_drafts() const { return local_.device_drafts(); }
 void ReplicatedCohort::propose(std::uint32_t lane, std::uint32_t room, std::vector<std::uint32_t>& tokens,
                                std::vector<double>& probability) {
     // drafts reach rank 1 as verify rows; a two-rank drafter also needs rank 1 inside the proposal itself
-    if (options_.collective_reads) send(kOpPropose, lane, room, {});
+    // (a proposal that runs no engine work now is a rank 0 query: both ranks already hold its drafts)
+    if (options_.collective_reads && !local_.proposal_is_local(lane, room)) send(kOpPropose, lane, room, {});
     local_.propose(lane, room, tokens, probability);
 }
 
+bool ReplicatedCohort::proposes_in_round() const { return local_.proposes_in_round(); }
+
+bool ReplicatedCohort::proposal_is_local(std::uint32_t lane, std::uint32_t room) const {
+    return local_.proposal_is_local(lane, room);
+}
+
 void ReplicatedCohort::propose_round(std::span<const CohortProposal> lanes) {
-    // a two-rank drafter runs the round's pass on both ranks; a rank 0 drafter is a query like propose
-    if (options_.collective_reads) {
+    // a two-rank drafter runs the round's pass on both ranks; a rank 0 drafter is a query like propose; a backend
+    // without a round (the default no-op) sends nothing
+    if (options_.collective_reads && local_.proposes_in_round()) {
         body_.clear();
         for (const auto& p : lanes) body_.insert(body_.end(), {p.lane, p.room});
         send(kOpProposeRound, words_of(lanes.size(), "proposals"), 0U, body_);
@@ -589,6 +641,12 @@ std::uint64_t follow_cohort(CohortBackend& local, dist::Transport& link, Replica
                         records[at + 5U] > static_cast<std::uint32_t>(CohortBackend::LaneStatePurpose::prompt))
                         throw pair::ProtocolError("cohort replica: bad lane state purpose");
                     at += 2U + n;
+                } else if (kind == kRecLaneSave || kind == kRecLaneLoad) {
+                    const std::size_t n = records[at + 1U];
+                    if (n < 3U || at + 5U > records.size() || records[at + 4U] > 4096U ||
+                        n != 3U + (std::size_t{records[at + 4U]} + 3U) / 4U)
+                        throw pair::ProtocolError("cohort replica: bad lane state file record");
+                    at += 2U + n;
                 } else throw pair::ProtocolError("cohort replica: unknown record");
                 if (at > records.size()) throw pair::ProtocolError("cohort replica: truncated commit record");
             }
@@ -687,6 +745,26 @@ std::uint64_t follow_cohort(CohortBackend& local, dist::Transport& link, Replica
                     if (!local.restore_lane(r[0], it->second, join(r[1], r[2])))
                         throw pair::ProtocolError("cohort replica: rank 1 refused a lane state rank 0 installed");
                     at += 2U + kLaneRestoreWords;
+                } else if (records[at] == kRecLaneSave || records[at] == kRecLaneLoad) {
+                    const std::size_t n = records[at + 1U];
+                    const auto r = records.subspan(at + 2U, n);
+                    const std::uint64_t handle = join(r[0], r[1]);
+                    const std::string file = words_path(r) + ".r1";
+                    if (records[at] == kRecLaneSave) {
+                        const auto it = lane_states.find(handle);
+                        if (it == lane_states.end()) throw pair::ProtocolError("cohort replica: save of an unknown lane state");
+                        local.save_lane_state(it->second, file);
+                    } else {
+                        if (lane_states.count(handle) != 0U) throw pair::ProtocolError("cohort replica: lane state handle reused");
+                        session::RankState loaded;
+                        try {
+                            loaded = local.load_lane_state(file);
+                        } catch (const std::exception& ex) {
+                            throw pair::ProtocolError(std::string("cohort replica: rank 1 cannot read its lane state share: ") + ex.what());
+                        }
+                        lane_states.emplace(handle, std::move(loaded));
+                    }
+                    at += 2U + n;
                 } else if (records[at] == kRecLaneDrop) {
                     if (lane_states.erase(join(records[at + 2U], records[at + 3U])) == 0U)
                         throw pair::ProtocolError("cohort replica: drop of an unknown lane state");

@@ -5,7 +5,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     get_filename_component(REPO_ROOT "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
     add_subdirectory("${REPO_ROOT}/tests/session_runtime" shared)
     include("${REPO_ROOT}/cmake/StrixDevice.cmake")
-    add_library(strix_lookup STATIC "${REPO_ROOT}/src/lookup/index.cpp")
+    add_library(strix_lookup STATIC "${REPO_ROOT}/src/spec/lookup/index.cpp")
     target_include_directories(strix_lookup PUBLIC "${REPO_ROOT}/include")
     target_compile_features(strix_lookup PUBLIC cxx_std_20)
     add_library(minimax_service_host STATIC

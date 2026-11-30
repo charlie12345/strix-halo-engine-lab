@@ -68,7 +68,7 @@ struct Solver {
     double cycle_ms(std::size_t lanes, std::uint32_t rows) const {
         // Every running lane holds at least one row, so rows >= lanes.
         return cost.fixed_ms + cost.row_ms * rows + cost.lane_ms * static_cast<double>(lanes) +
-               cost.draft_row_ms * static_cast<double>(rows - lanes);
+               cost.draft_row_ms * static_cast<double>(rows - lanes) + (rows > lanes ? cost.draft_fixed_ms : 0.0);
     }
 
     // Plans the admitted lanes. `relaxed` ignores the latency guard and accepts an unqualified
@@ -223,7 +223,8 @@ const RowPlan& RowPlanner::plan(std::span<const LaneDemand> demands, const Cycle
     if (admitted_.empty()) return result_;
 
     const Solver solver{demands,
-                        {clean(cost.fixed_ms), clean(cost.row_ms), clean(cost.lane_ms), clean(cost.draft_row_ms)},
+                        {clean(cost.fixed_ms), clean(cost.row_ms), clean(cost.lane_ms), clean(cost.draft_row_ms),
+                         clean(cost.draft_fixed_ms)},
                         limits, prior};
     while (!solver.solve(admitted_, false, result_, growth_)) {
         if (admitted_.size() == 1) {

@@ -3,6 +3,7 @@
 #include "../head_argmax.cuh"
 #include "strix/cuda_core/dense.hpp"
 #include "strix/cuda_core/nvfp4.hpp"
+#include "strix/env_flags.hpp"
 
 #include "../common.cuh"
 #include "../step_rows.cuh"
@@ -293,6 +294,14 @@ bool valid(const DenseWeight& w, std::uint32_t rows) {
 template <bool FUSED>
 cudaError_t dispatch(MultiArgs ma, const DenseWeight& a, const void* w1, const float* x, const float* resid,
                      std::uint32_t rows, cudaStream_t s) {
+    // Few outputs: one row per CTA row (decode_geometry::dense_fma_rows_split). dot_bf16 keeps every (output, row) on
+    // its one-row chain, so the R = 1, ORO = 1 form stores the same bits as the R / ORO bucket it replaces.
+    static const bool rows_split = envcfg::flag("STRIX_DENSE_FMA_ROWS_SPLIT", false, EnvFlagMatch::exact);
+    if constexpr (!FUSED) {
+        if (rows_split && a.format == WeightFormat::bf16 && resid == nullptr &&
+            device::decode_geometry::dense_fma_rows_split(ma.row_end[kMaxMulti - 1], rows))
+            return launch<WeightFormat::bf16, 1, false, 1, true>(ma, nullptr, x, nullptr, a.in, rows, s);
+    }
     std::uint32_t oro = 1;
     if (a.format == WeightFormat::bf16 && rows >= 4) {
         const bool small = rows <= 8;  // row bucket 4 / 8 -> 4 outputs per warp; bucket 16 / 32 -> 2 (32 only unfused)

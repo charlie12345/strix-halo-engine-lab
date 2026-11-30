@@ -2,9 +2,12 @@
 
 #include "strix/spec/chain_arm.hpp"
 #include "strix/quality/scl.hpp"
+#include "strix/serve/qgate_runner.hpp"
 #include "strix/token_sampling.hpp"
 
 #include <functional>
+
+namespace strix::moe { class RouteTap; }
 #include <vector>
 
 #include <cstdint>
@@ -77,6 +80,21 @@ public:
     // measured verify walls per (executable, device, model, policy) through the shared cost table and seed the next
     // run from them (strix/spec/verify_cost_table.hpp; off: STRIX_COST_TABLE=0). Empty (default): nothing persists.
     [[nodiscard]] virtual std::string verify_cost_device() const { return {}; }
+    // SCL contrast tap (strix/quality/scl_decode.hpp, a decoder loaded with SerialGenerationLoad::scl): writes the head
+    // scores of the declared tap row (`layer`, the family's tap_layer) of the last decoded row; false: no tap row.
+    virtual bool scl_tap_scores(std::uint32_t layer, std::span<float> scores) {
+        (void)layer;
+        (void)scores;
+        return false;
+    }
+    // Optional: return to an empty context for a new request in the same load (positions and chunk capacity
+    // unchanged), with the bits of a fresh load. false (default): unsupported; the Q-gate runner then reloads.
+    virtual bool rewind() { return false; }
+    // Optional: record every MoE router call into `tap` from now on (nullptr: stop). false: no route tap here.
+    virtual bool set_route_tap(moe::RouteTap* tap) {
+        (void)tap;
+        return false;
+    }
 };
 
 struct SerialGenerationLoad {
@@ -94,6 +112,11 @@ struct SerialGenerationLoad {
     // chunk capacity is prefill_chunk + prefill_tail. Zero unless the family opts in (prefill_tail_divisor).
     std::uint32_t prefill_tail = 0;
     std::uint32_t prompt_tokens = 0;
+    // SCL drives the decode (options.scl on, the family binds it, greedy): the decoder loads its drafter for the
+    // lookahead branches, records its tap row and admits verify_rows scored window rows. False: nothing changes.
+    bool scl = false;
+    // The SCL parameters of a Q-gate load (scl on): the quality lever's arms (strix/serve/scl_quality_lever.hpp).
+    quality::scl::Params scl_params{};
 };
 
 // Image input of --messages: owns the family's media adapter (e.g. vision::ApiMediaBridge over its VisionAdapter,
@@ -161,6 +184,8 @@ struct SerialGenerationFamily {
     // this engine binds the SCL epilogue. An unbound engine reports the request as declined and decodes as with off.
     quality::scl::Params scl_defaults{};
     bool scl_bound = false;
+    // Optional quality lever of the Q-gate runner (qgate_runner.hpp), built per loaded decoder. Unbound: --qgate refuses.
+    std::function<std::unique_ptr<QualityLever>(SerialGenerationDecoder&, const SerialGenerationLoad&)> quality_lever = {};
 };
 
 // Tail rows for a prompt of prompt_size rows in chunks of `chunk` (already clamped to the prompt): the remainder after
@@ -188,7 +213,12 @@ struct SerialGenerationOptions {
     TokenSamplerOptions sampler_options;
     CliSpeculation speculation = CliSpeculation::off;
     quality::scl::Params scl{};  // resolved --scl / STRIX_SCL (off by default)
+    QgateOptions qgate{};        // resolved --qgate* / STRIX_QGATE* (off unless a prompts file is named)
 };
+
+// The Q-gate multi-prompt mode of run_serial_generation (qgate_runner.hpp); out receives the receipt line.
+void run_qgate(const std::string& checkpoint, const SerialGenerationOptions&, const SerialGenerationFamily&,
+               std::ostream& out);
 
 using SerialCliOption = std::function<bool(std::string_view, const std::function<const char*()>&)>;
 

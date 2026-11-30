@@ -6,6 +6,8 @@
 //      shadow), gate included, within FP32 rounding;
 //   3. row r of an R-row window == the one-row window at pos0 + r, bit for bit (bits never depend on the row count);
 //   4. two launches give the same bits.
+//   5. the 4-bit shadows (Int4G16, Fp4G16 = NVFP4 row values; mirror_q4_bf16): device bytes == mirror_q4_bf16_ref, and the
+//      i4 / fp4 reads (plain and with the BF16 sink / recent tiles) pass 2-4 over their decoded values.
 // Shapes: Dim 256, group 6, 4 kv heads (the 27B dense geometry), tile 256; contexts crossing tile edges.
 #include <hip/hip_runtime.h>
 
@@ -228,6 +230,153 @@ int run(unsigned positions, unsigned rows, std::mt19937& rng, int& failures) {
     return 0;
 }
 
+// 5. The 4-bit shadows: writer bytes and reads, the steps of run() over the form's decoded values.
+template <cs::Form F>
+int run_q4(unsigned positions, unsigned rows, std::mt19937& rng, int& failures) {
+    constexpr sd::Read Read = F == cs::Form::i4 ? sd::Read::i4 : (F == cs::Form::fp4 || F == cs::Form::fp4_rne) ? sd::Read::fp4 : sd::Read::k8v4;
+    const char* form = F == cs::Form::i4 ? "i4" : F == cs::Form::fp4 ? "fp4" : F == cs::Form::fp4_rne ? "fp4-rne" : "k8v4";
+    std::normal_distribution<float> n01(0.0F, 1.0F);
+    std::vector<std::uint16_t> hk(std::size_t(positions) * Width), hv(hk.size());
+    for (std::size_t i = 0; i < hk.size(); ++i) {
+        hk[i] = bf16_bits(n01(rng) * 2.0F);
+        hv[i] = bf16_bits(n01(rng));
+    }
+    hk[std::size_t(positions / 3U) * Width + 17U] = bf16_bits(300.0F);
+    for (unsigned j = 0; j < 16U; ++j)
+        hv[std::size_t(positions / 2U) * Width + 32U + j] = 0;
+    std::vector<float> fk(hk.size()), fv(hv.size());
+    for (std::size_t i = 0; i < hk.size(); ++i) {
+        fk[i] = widen(hk[i]);
+        fv[i] = widen(hv[i]);
+    }
+    const unsigned groups = Width / cs::group;
+    constexpr auto k_stride = cs::code_bytes(cs::plane_form(F, false), Width);
+    constexpr auto v_stride = cs::code_bytes(cs::plane_form(F, true), Width);
+    std::vector<std::uint8_t> rck(std::size_t(positions) * k_stride), rcv(std::size_t(positions) * v_stride);
+    std::vector<std::uint16_t> rsk(std::size_t(positions) * groups), rsv(rsk.size());
+    const unsigned ref_failure = cs::mirror_q4_bf16_ref<F>(hk.data(), hv.data(), nullptr, 0, positions, Width, Dim, rck.data(),
+                                                           rcv.data(), rsk.data(), rsv.data());
+    std::vector<float> dk(hk.size()), dv(hk.size());
+    for (std::size_t i = 0; i < hk.size(); ++i) {
+        const std::size_t p = i / Width;
+        const unsigned e = unsigned(i % Width);
+        dk[i] = cs::plane_value<F, false>(rck.data() + p * k_stride, rsk.data() + p * groups, e);
+        dv[i] = cs::plane_value<F, true>(rcv.data() + p * v_stride, rsv.data() + p * groups, e);
+    }
+    std::vector<float> hq(std::size_t(rows) * Heads * Dim), hg(std::size_t(rows) * Heads * Dim);
+    for (auto& x : hq)
+        x = n01(rng);
+    for (auto& x : hg)
+        x = n01(rng);
+    const unsigned pos0 = positions - rows;
+    const float scale = 1.0F / std::sqrt(float(Dim));
+
+    std::uint16_t *k = nullptr, *v = nullptr, *sk = nullptr, *sv = nullptr;
+    std::uint8_t *ck = nullptr, *cv = nullptr;
+    float *q = nullptr, *gate = nullptr, *partials = nullptr, *ctx = nullptr;
+    unsigned* failure = nullptr;
+    const std::size_t scratch = sd::scratch_floats<Dim, Group, Tile>(rows, KvHeads, positions);
+    CHECK(hipMalloc(&k, hk.size() * 2U));
+    CHECK(hipMalloc(&v, hk.size() * 2U));
+    CHECK(hipMalloc(&ck, rck.size()));
+    CHECK(hipMalloc(&cv, rcv.size()));
+    CHECK(hipMalloc(&sk, rsk.size() * 2U));
+    CHECK(hipMalloc(&sv, rsk.size() * 2U));
+    CHECK(hipMalloc(&q, hq.size() * 4U));
+    CHECK(hipMalloc(&gate, hg.size() * 4U));
+    CHECK(hipMalloc(&partials, scratch * 4U));
+    CHECK(hipMalloc(&ctx, hq.size() * 4U));
+    CHECK(hipMalloc(&failure, 4U));
+    CHECK(hipMemcpy(k, hk.data(), hk.size() * 2U, hipMemcpyHostToDevice));
+    CHECK(hipMemcpy(v, hv.data(), hv.size() * 2U, hipMemcpyHostToDevice));
+    CHECK(hipMemcpy(q, hq.data(), hq.size() * 4U, hipMemcpyHostToDevice));
+    CHECK(hipMemcpy(gate, hg.data(), hg.size() * 4U, hipMemcpyHostToDevice));
+    CHECK(hipMemset(failure, 0, 4U));
+    namespace acs = strix::attn_core::cache_shadow;
+    acs::mirror_q4_bf16<F, Dim>(k, v, 0, pos0, Width, ck, cv, sk, sv, failure, nullptr);
+    acs::mirror_q4_bf16<F, Dim>(k, v, pos0, rows, Width, ck, cv, sk, sv, failure, nullptr);
+    CHECK(hipDeviceSynchronize());
+    std::vector<std::uint8_t> gck(rck.size()), gcv(rcv.size());
+    std::vector<std::uint16_t> gsk(rsk.size()), gsv(rsk.size());
+    unsigned dev_failure = 0;
+    CHECK(hipMemcpy(gck.data(), ck, gck.size(), hipMemcpyDeviceToHost));
+    CHECK(hipMemcpy(gcv.data(), cv, gcv.size(), hipMemcpyDeviceToHost));
+    CHECK(hipMemcpy(gsk.data(), sk, gsk.size() * 2U, hipMemcpyDeviceToHost));
+    CHECK(hipMemcpy(gsv.data(), sv, gsv.size() * 2U, hipMemcpyDeviceToHost));
+    CHECK(hipMemcpy(&dev_failure, failure, 4U, hipMemcpyDeviceToHost));
+    const bool bytes = gck == rck && gcv == rcv && gsk == rsk && gsv == rsv && dev_failure == ref_failure;
+    std::printf("L=%u rows=%u %s writer bytes %s (failure %u / %u)\n", positions, rows, form, bytes ? "EQUAL" : "DIFFER",
+                dev_failure, ref_failure);
+    failures += bytes ? 0 : 1;
+
+    sd::Kv kv;
+    kv.k = k;
+    kv.v = v;
+    kv.shadow = {ck, cv, sk, sv, positions, Width, std::uint32_t(F)};
+    for (const unsigned tail : {0U, Tile, 4U * Tile}) {
+        const unsigned head = tail == 0U ? 0U : Tile;
+        sd::Args a{rows, Heads, KvHeads, pos0, scale, gate, Dim};
+        a.bf16_head = head;
+        a.bf16_tail = tail;
+        sd::attend<Dim, Group, Tile>(a, q, kv, Read, partials, ctx, nullptr);
+        CHECK(hipDeviceSynchronize());
+        std::vector<float> out(hq.size()), again(hq.size());
+        CHECK(hipMemcpy(out.data(), ctx, out.size() * 4U, hipMemcpyDeviceToHost));
+        sd::attend<Dim, Group, Tile>(a, q, kv, Read, partials, ctx, nullptr);
+        CHECK(hipDeviceSynchronize());
+        CHECK(hipMemcpy(again.data(), ctx, again.size() * 4U, hipMemcpyDeviceToHost));
+        const bool repeat = std::memcmp(out.data(), again.data(), out.size() * 4U) == 0;
+        double worst = 0.0, err2 = 0.0, ref2 = 0.0;
+        std::vector<double> ref(Dim), exact(Dim);
+        std::vector<float> vk, vv;
+        for (unsigned r = 0; r < rows; ++r) {
+            const std::uint64_t last = pos0 + r;
+            vk = dk;
+            vv = dv;
+            for (std::uint64_t begin = 0; tail != 0U && begin <= last; begin += Tile) {
+                const std::uint64_t end = std::min<std::uint64_t>(begin + Tile, last + 1U);
+                if (begin < head || end + tail > last + 1U)
+                    for (std::size_t i = begin * Width; i < end * Width; ++i) {
+                        vk[i] = fk[i];
+                        vv[i] = fv[i];
+                    }
+            }
+            for (unsigned h = 0; h < Heads; ++h) {
+                const std::size_t at = (std::size_t(r) * Heads + h) * Dim;
+                reference(vk, vv, hq.data() + at, hg.data() + at, h, pos0 + r, scale, ref.data());
+                reference(fk, fv, hq.data() + at, hg.data() + at, h, pos0 + r, scale, exact.data());
+                for (unsigned e = 0; e < Dim; ++e) {
+                    worst = std::fmax(worst, std::fabs(double(out[at + e]) - ref[e]) / (std::fabs(ref[e]) + 1e-3));
+                    err2 += (double(out[at + e]) - exact[e]) * (double(out[at + e]) - exact[e]);
+                    ref2 += exact[e] * exact[e];
+                }
+            }
+        }
+        bool rows_equal = true;
+        for (unsigned r = 0; r < rows && rows > 1U; ++r) {
+            sd::Args one{1U, Heads, KvHeads, pos0 + r, scale, gate + std::size_t(r) * Heads * Dim, Dim};
+            one.bf16_head = head;
+            one.bf16_tail = tail;
+            sd::attend<Dim, Group, Tile>(one, q + std::size_t(r) * Heads * Dim, kv, Read, partials, ctx, nullptr);
+            CHECK(hipDeviceSynchronize());
+            std::vector<float> single(std::size_t(Heads) * Dim);
+            CHECK(hipMemcpy(single.data(), ctx, single.size() * 4U, hipMemcpyDeviceToHost));
+            rows_equal &= std::memcmp(single.data(), out.data() + std::size_t(r) * Heads * Dim, single.size() * 4U) == 0;
+        }
+        const bool ok = repeat && rows_equal && worst < 2e-4;
+        std::printf("L=%u rows=%u %s BF16 head/tail %u/%u: max rel err %.3g vs FP64 over its values (output rel-L2 %.4f "
+                    "vs the BF16 cache), repeat %s, rows==one-row %s -> %s\n",
+                    positions, rows, form, head, tail, worst, std::sqrt(err2 / ref2),
+                    repeat ? "EQUAL" : "DIFFER", rows_equal ? "EQUAL" : "DIFFER", ok ? "PASS" : "FAIL");
+        failures += ok ? 0 : 1;
+    }
+    for (void* ptr : {static_cast<void*>(k), static_cast<void*>(v), static_cast<void*>(ck), static_cast<void*>(cv),
+                      static_cast<void*>(sk), static_cast<void*>(sv), static_cast<void*>(q), static_cast<void*>(gate),
+                      static_cast<void*>(partials), static_cast<void*>(ctx), static_cast<void*>(failure)})
+        CHECK(hipFree(ptr));
+    return 0;
+}
+
 // Non-finite source: the writer raises flag_nonfinite like the shared reference.
 int nonfinite(int& failures) {
     std::vector<std::uint16_t> hk(Width * 2U, bf16_bits(0.5F)), hv(hk.size(), bf16_bits(-0.25F));
@@ -282,6 +431,13 @@ int main() {
             return 1;
     if (nonfinite(failures) != 0)
         return 1;
+    for (const auto& c : cases)
+        if (run_q4<cs::Form::i4>(c[0], c[1], rng, failures) != 0 || run_q4<cs::Form::fp4>(c[0], c[1], rng, failures) != 0 ||
+            run_q4<cs::Form::fp4_rne>(c[0], c[1], rng, failures) != 0)
+            return 1;
+    for (const auto& c : cases)
+        if (run_q4<cs::Form::k8v4>(c[0], c[1], rng, failures) != 0)
+            return 1;
     std::printf("%s (%d failures)\n", failures == 0 ? "ALL PASS" : "FAILED", failures);
     return failures == 0 ? 0 : 1;
 }

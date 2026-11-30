@@ -142,6 +142,18 @@ int main() try {
     if (strix::staged_router_logits_eligible(2559,512,0,0x1000U) ||
         strix::staged_router_logits_eligible(2560,511,0,0x1000U))
         throw std::runtime_error("staged router accepted fallback geometry");
+    // One-row staged rows form: 2560 features, any expert count, both addresses 16-byte aligned.
+    for (const auto experts : {std::uint64_t{128},std::uint64_t{256},std::uint64_t{512}})
+        if (!strix::staged_router_one_row_eligible(2560,experts,0x2000U,0x1000U))
+            throw std::runtime_error("one-row staged router refused its canonical geometry");
+    if (strix::staged_router_one_row_eligible(2560,0,0x2000U,0x1000U) ||
+        strix::staged_router_one_row_eligible(2048,512,0x2000U,0x1000U) ||
+        strix::staged_router_one_row_eligible(2688,512,0x2000U,0x1000U))
+        throw std::runtime_error("one-row staged router accepted a foreign geometry");
+    for (const auto address : {std::uintptr_t{0},std::uintptr_t{0x1004},std::uintptr_t{0x1008}})
+        if (strix::staged_router_one_row_eligible(2560,512,address,0x1000U) ||
+            strix::staged_router_one_row_eligible(2560,512,0x2000U,address))
+            throw std::runtime_error("one-row staged router accepted a missing or misaligned address");
     strix::validate_wave_router_selection_contract(512,32,true,false);
     rejects([]{strix::validate_wave_router_selection_contract(512,33,true,false);});
     rejects([]{strix::validate_wave_router_selection_contract(512,10,false,false);});

@@ -310,9 +310,10 @@ int main(int argc, char** argv) try {
     profile_inputs.regime = prefill_run.regime(pf_tokens);
     const auto profile = q::hip_profile::resolve_prefill(q::hip_profile::App::spec, profile_inputs, pfl, q::HipEngine::max_rows(),
                                                          {true, !inspect && q::hip_profile::iu4_pack(model)});
-    if (q::hip_profile::finish(q::hip_profile::App::spec, profile, inspect)) return 0;
-    q::hip_profile::apply_window(q::hip_profile::App::spec, profile, pfl);  // the window the profile applied runs
     const auto decode_kv = q::hip_profile::resolve_decode_kv(profile.profile, kv_flags);
+    const bool inspect_kv = kv_flags.kv.given() || kv_flags.bf16_tail || kv_flags.walk != q::hip_profile::DecodeWalk::tier;
+    if (q::hip_profile::finish(q::hip_profile::App::spec, profile, inspect, inspect_kv ? &decode_kv.kv : nullptr)) return 0;
+    q::hip_profile::apply_window(q::hip_profile::App::spec, profile, pfl);  // the window the profile applied runs
     strix::session::kv_precision::emit_receipt(decode_kv.kv, stdout);
     const auto plan = q::resolve_hip_dense_spec(model, spec_args);  // ONE resolver (hip_spec_defaults.hpp)
     mtp_file = plan.mtp_source;
@@ -323,9 +324,14 @@ int main(int argc, char** argv) try {
     if (model.empty() || (ids_file.empty() && !cost_table && !pf_bench))
         throw std::invalid_argument("usage: --model F.gguf (--prompt-file ids | --cost-table | --prefill-bench N [--pf-sample]) [--n-gen N] "
                                     "[--sources copy,chain,hybrid|none] [--mtp F.gguf] [--chain-hidden post|pre] [--chain-feed device|host] [--chain-k N] [--mtp-ref] [--dump-ref F] [--dump-out F] "
-                                    "[--max-block 1..16] [--check 0|1] [--max-pos N] [--label S]");
+                                    "[--max-block 1..16] [--check 0|1] [--max-pos N] [--label S] "
+                                    "[--kv native|bf16|int8|int4|nvfp4|k8v4] [--kv-bf16-tail N]");
     q::HipEngineOptions opt;
-    opt.decode_kv = decode_kv.kv8 ? q::DecodeKv::kv8 : decode_kv.split ? q::DecodeKv::split : q::DecodeKv::exact;
+    opt.kv_bf16_tail = decode_kv.bf16_tail;
+    opt.decode_kv = decode_kv.k8v4 ? q::DecodeKv::k8v4
+                    : decode_kv.kv8 ? q::DecodeKv::kv8 : decode_kv.kv4 ? q::DecodeKv::kv4 : decode_kv.fp4 ? (decode_kv.kv.precision == strix::session::kv_precision::Precision::nvfp4_rne
+                            ? q::DecodeKv::fp4_rne : q::DecodeKv::fp4)
+                    : decode_kv.split ? q::DecodeKv::split : q::DecodeKv::exact;
     opt.max_positions = std::max<std::uint32_t>(max_pos, std::uint32_t(prompt.size()) + n_gen + 128U + (cost_table ? 512U : 0U));
     if (pf_bench) opt.max_positions = std::max(opt.max_positions, pf_bench + 64U);
     opt.quiet = true;

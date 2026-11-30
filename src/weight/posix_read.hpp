@@ -46,13 +46,13 @@ struct OpenFile {
 
 inline OpenFile open(const std::string& path, const OpenPolicy& policy, bool want_direct) {
     if (want_direct) {
-        const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
+        const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_DIRECT);
         if (fd >= 0) return {fd, true};
         if (!policy.buffered_fallback)
             throw std::runtime_error("pack: O_DIRECT open failed for " + path + " (" + std::strerror(errno) +
                                      "); refusing buffered reads (" + policy.direct_switch + "=0 allows them with DONTNEED per read)");
     }
-    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) throw std::runtime_error("open " + path);
     if (policy.drop_buffered_cache) advise(fd, 0, 0, POSIX_FADV_RANDOM, "RANDOM");
     return {fd, false};

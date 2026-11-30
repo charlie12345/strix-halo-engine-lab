@@ -156,6 +156,34 @@ void regimes() {
             "effective JSON states the form and the declared forms: " + json);
 }
 
+void context_bands() {
+    const auto p = policy(R"(
+[multi_device]
+version = 1
+[multi_device.forms.hybrid_ep_tp]
+ranks = 2
+components = ["attention", "moe"]
+expert_partition = "expert_ids"
+[multi_device.regimes.long_decode]
+phase = "decode"
+min_context_tokens = 8192
+max_context_tokens = 32768
+prefer = ["hybrid_ep_tp"]
+)");
+    auto q = query(Name::standard, 2, md::Phase::decode, 100);
+    for (const auto ctx : {0U, 8191U, 32769U}) {
+        q.execution.context = ctx;
+        require(md::select(p, q).form == md::Form::single, "unknown/out-of-band context skips the regime");
+    }
+    for (const auto ctx : {8192U, 32768U}) {
+        q.execution.context = ctx;
+        const auto d = md::select(p, q);
+        require(d.form == md::Form::hybrid_ep_tp && d.ranks == 2 && d.wire == "reference",
+                "both limits admit the declared hybrid placement");
+        refuses([&] { md::admit(d, md::Executor::engine); }, "not executed");
+    }
+}
+
 void wire_tiers() {
     const auto p = policy(R"(
 [multi_device]
@@ -366,35 +394,56 @@ void registered_models(const std::filesystem::path& root) {
             const auto d = md::select(p, query(tier, 1, md::Phase::prefill, 65536, 16));
             require(d.form == md::Form::single, entry.name + ": one device resolves single");
         }
+        // Concurrency never invents a form: a model without a declared replica form keeps its pair / single choice.
+        if (p.forms.count(md::Form::replica) == 0)
+            for (std::uint64_t ready : {2U, 8U})
+                require(md::select(p, query(Name::standard, 2, md::Phase::request, 4096, ready)).form != md::Form::replica,
+                        entry.name + ": no replica form, no replicas");
         // The preset resolver states the placement in every effective config.
         const auto preset = strix::profile::resolve_model_preset(description, {}, "hip");
         const auto* member = preset.config.find("multi_device");
         require(member && member->find("form") && member->find("form")->as_string() == "single",
                 entry.name + ": effective config states multi_device.form = single on one device");
         if (entry.name == "hy4-flash") {
-            // The pair forms keep their regimes; the replica form sits beside them and is selected only explicitly.
+            // One ready request keeps the pair forms; two or more give each request one whole node (G21).
             require(p.forms.count(md::Form::replica) == 1 && p.forms.at(md::Form::replica).ranks == 2,
                     "hy4-flash: declares two replicas");
-            for (auto phase : {md::Phase::prefill, md::Phase::decode}) {
-                auto selected = query(Name::standard, 2, phase, 4096, 1);
-                require(md::select(p, selected).form != md::Form::replica, "hy4-flash: a pair launch never picks replicas");
-                selected.placement = md::Form::replica;
-                require(md::select(p, selected).form == md::Form::replica, "hy4-flash: explicit replicas resolve");
-            }
+            for (Name tier : {Name::standard, Name::fast, Name::turbo})
+                for (auto phase : {md::Phase::prefill, md::Phase::decode}) {
+                    auto selected = query(tier, 2, phase, 4096, 1);
+                    require(md::select(p, selected).form != md::Form::replica, "hy4-flash: one ready request keeps the pair");
+                    for (std::uint64_t ready : {2U, 4U, 8U}) {
+                        selected.ready_requests = ready;
+                        const auto d = md::select(p, selected);
+                        require(d.form == md::Form::replica && d.ranks == 2 && d.rule == "regime:concurrent",
+                                "hy4-flash: concurrent requests resolve replicas");
+                    }
+                    selected.ready_requests = 1;
+                    selected.placement = md::Form::replica;
+                    require(md::select(p, selected).form == md::Form::replica, "hy4-flash: explicit replicas resolve");
+                }
             require(strix::profile::resolve_replica_router(description, {}, 2, true).placement.form == md::Form::replica,
                     "hy4-flash: the router admits explicit replicas");
-            refuses([&] { (void)strix::profile::resolve_replica_router(description, {}, 2); },
-                    "does not resolve the replica form for 2 replicas");
+            require(strix::profile::resolve_replica_router(description, {}, 2).placement.rule == "regime:concurrent",
+                    "hy4-flash: the router's endpoints are concurrent requests");
         }
         // Whole-model engines that fit one node and declare only single + replica.
         if (entry.name == "inkling2-mini" || entry.name == "qwen3.8-flash-next" || entry.name == "nemotron-3.5-bolt-e4b") {
             const std::string name = entry.name;
-            // Two whole-model devices: explicit replicas for every tier and phase, with single as the default.
-            require(p.regimes.empty() && p.forms.size() == 2, name + ": single + replica, no parked regime");
+            // Two whole-model devices: single for one ready request, replicas for two or more (G21), explicit replicas
+            // for every tier and phase.
+            require(p.regimes.size() == 1 && p.regimes[0].name == "concurrent" && p.forms.size() == 2,
+                    name + ": single + replica, one concurrency regime");
             for (Name tier : {Name::standard, Name::fast, Name::turbo})
                 for (auto phase : {md::Phase::request, md::Phase::prefill, md::Phase::decode}) {
                     auto selected = query(tier, 2, phase, 32768, 1);
                     require(md::select(p, selected).form == md::Form::single, name + ": single is the default");
+                    selected.ready_requests = 2;
+                    require(md::select(p, selected).form == md::Form::replica, name + ": two ready requests -> replicas");
+                    selected.devices = 1;
+                    require(md::select(p, selected).form == md::Form::single, name + ": one device stays single");
+                    selected.devices = 2;
+                    selected.ready_requests = 1;
                     selected.placement = md::Form::replica;
                     const auto d = md::select(p, selected);
                     require(d.form == md::Form::replica && d.ranks == 2 && d.wire == "reference",
@@ -470,6 +519,7 @@ int main(int argc, char** argv) {
     defaults_are_single();
     regimes();
     wire_tiers();
+    context_bands();
     validation();
     legacy_environment(argv[1]);
     effective_wire_report();

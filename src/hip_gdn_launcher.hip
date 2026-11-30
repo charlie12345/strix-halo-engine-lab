@@ -6826,4 +6826,50 @@ void hip_gdn_decode_step_dims(const HipGdnDimsStep& v, void* stream_ptr) {
     check_hip(hipGetLastError(), "HIP GDN dims decode step launch");
 }
 
+void hip_gdn_decode_step_slots(const HipGdnDimsStep& v, const HipGdnSlotGroups& groups, void* stream_ptr) {
+    const auto stream = static_cast<hipStream_t>(stream_ptr);
+    constexpr unsigned d = kRecurrentThreads;
+    if (v.head_dim != d || v.key_heads == 0U || v.value_heads == 0U ||
+        v.value_heads % v.key_heads != 0U || v.kernel == 0U)
+        throw std::invalid_argument("hip_gdn_decode_step_slots: head_dim must be 128 and value_heads a multiple of key_heads");
+    if (groups.count == 0U || groups.count > kHipGdnSlotGroups)
+        throw std::invalid_argument("hip_gdn_decode_step_slots: 1..16 groups");
+    std::uint32_t next = 0;
+    for (std::uint32_t g = 0; g < groups.count; ++g) {
+        const HipGdnSlotGroup& x = groups.group[g];
+        if (x.rows == 0U || x.row0 != next || x.rows > v.rows - next || !x.conv_state || !x.matrix)
+            throw std::invalid_argument("hip_gdn_decode_step_slots: groups must be consecutive, non-empty, with state");
+        next += x.rows;
+    }
+    if (next != v.rows) throw std::invalid_argument("hip_gdn_decode_step_slots: group rows must add up to step.rows");
+    const auto kind = small_weight_kind(v.small_type);
+    const unsigned channels = (2U * v.key_heads + v.value_heads) * d;
+    // The window forms of hip_gdn_decode_step_dims, one launch each over every group: conv per group on its own history
+    // (rows in order), the stateless transform / normalize / gated norm over all rows, the recurrence per group on its state.
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(core::causal_conv::ring_update_slots_kernel<GdnBf16, GdnSmallLoad, HipGdnSlotGroups>),
+        dim3((channels + kProjectionThreads - 1U) / kProjectionThreads, groups.count), dim3(kProjectionThreads), 0, stream,
+        v.qkv, groups, v.conv, kind, channels, v.kernel);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, transform_beta_gate_rows_kernel, dim3((v.value_heads + kProjectionThreads - 1U) / kProjectionThreads, v.rows),
+        dim3(kProjectionThreads), 0, stream, v.beta, v.gate, v.dt, kind, v.a, kind, v.value_heads);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, normalize_qk_rows_kernel, dim3(v.key_heads * 2U, v.rows), dim3(d), 0, stream,
+        v.qkv, v.key_heads, d, v.qk_epsilon, static_cast<std::uint64_t>(channels));
+    using ops::recur::ScalarGate;
+    using ops::recur::gated_delta_slot_rows_kernel;
+    using gdn_recurrent_lds::Form;
+    const auto slots_kernel = gdn_rows_lds_lane_major()
+        ? gated_delta_slot_rows_kernel<Form::lane_major, HipGdnSlotGroups, ScalarGate>
+        : gated_delta_slot_rows_kernel<Form::column_major, HipGdnSlotGroups, ScalarGate>;
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, slots_kernel, dim3(v.value_heads * (d / kValueTile), groups.count), dim3(d), 0, stream,
+        v.qkv, v.beta, v.gate, v.core, groups, v.key_heads, v.value_heads, d,
+        static_cast<std::uint64_t>(channels), static_cast<std::uint64_t>(v.value_heads) * d, ScalarGate{});
+    if (v.norm_kind == HipGdnGatedNorm::swish)
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, gated_rms_norm_swish_kernel, dim3(v.value_heads, v.rows), dim3(d), 0, stream,
+            v.core, v.z, v.norm, kind, v.value_heads, d, v.rms_epsilon);
+    for (unsigned r = 0; v.norm_kind != HipGdnGatedNorm::swish && r < v.rows; ++r)
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, gated_rms_norm_kernel, dim3(v.value_heads), dim3(d), 0, stream,
+            v.core + std::size_t(r) * v.value_heads * d, v.z + std::size_t(r) * v.value_heads * d, v.norm, kind, v.value_heads, d,
+            v.rms_epsilon, static_cast<std::uint32_t*>(nullptr));
+    check_hip(hipGetLastError(), "HIP GDN slots decode step launch");
+}
+
 }  // namespace strix

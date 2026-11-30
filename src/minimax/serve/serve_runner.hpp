@@ -33,6 +33,14 @@ struct Runner {
     struct ResidentFrontier { std::uint64_t rows = 0, generation = 0, total = 0; };
     std::vector<ResidentFrontier> resident_frontiers;
     void invalidate_residents() noexcept { for (auto& f : resident_frontiers) f.rows = 0; }
+    // Rows installed into a slot from a captured state (the shared KV home): a resident frontier the slot's next prefill
+    // may restart at, as if its last prefill had written them (callers restore reuse-aligned prefixes only).
+    void install_resident(std::uint32_t slot, std::uint64_t rows) {
+        if (!prefix_reuse) throw std::runtime_error("MiniMax resident vote OFF");
+        if (resident_frontiers.empty()) resident_frontiers.resize(eng.slots());
+        auto& f = resident_frontiers.at(slot);
+        f.rows = rows; f.total = rows;
+    }
     std::uint64_t local_id = 0, control_round = 0;
     std::uint32_t last_next = 0, contexts = 0;
     std::size_t sampling_vocab = 0;
@@ -114,6 +122,31 @@ struct Runner {
         if (id == 0) throw std::runtime_error("prefill begin: missing task ID");
         eng.prefill_begin_task(id, parent, generation, slot, prompt, resident, std::move(sink));
     }
+    // Whole prompts of several slots in grouped units (Engine::prefill_slots): cold prompts (pos0 0), no drafter
+    // context, no paired state endpoint; each member's slot bookkeeping is that of prefill_begin + a completed
+    // prefill_unit (generation0 + i: the member's task generation). Returns each member's greedy first id.
+    std::vector<std::uint32_t> prefill_slots(std::span<const mm::Engine::PrefillMember> members, std::uint64_t generation0) try {
+        if (state_endpoint) throw strix::session::UnsupportedOperation("MiniMax state: one prompt per prefill");
+        if (prefix_reuse && resident_frontiers.empty()) resident_frontiers.resize(eng.slots());
+        for (std::size_t i = 0; i < members.size(); ++i) {
+            const auto& m = members[i];
+            if (m.pos0 != 0) throw std::runtime_error("MiniMax grouped prefill: a member restarts a resident prefix");
+            if (prefix_reuse) {
+                auto& f = resident_frontiers.at(m.slot);
+                f.rows = 0; f.generation = generation0 + i; f.total = m.tokens.size();
+            }
+            contexts &= ~(1U << m.slot);
+            if (dd != nullptr) dd->drop_staged(m.slot);  // a new sequence: the previous one's staged rows are never read
+        }
+        auto next = eng.prefill_slots(members);
+        if (prefix_reuse)
+            for (const auto& m : members) {
+                auto& f = resident_frontiers.at(m.slot);
+                f.rows = conversation ? f.total : f.total - f.total % eng.prefill_reuse_rows();
+            }
+        last_next = next.back();
+        return next;
+    } catch (...) { invalidate_residents(); throw; }
     void prefill_check(std::uint64_t id, std::uint32_t next) const {
         const auto p = eng.prefill_progress();
         const auto result = eng.prefill_result();

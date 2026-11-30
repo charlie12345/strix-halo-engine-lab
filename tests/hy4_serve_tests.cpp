@@ -84,6 +84,11 @@ void option_tests() {
     check(h::parse_options(std::vector<std::string>{"--dfly", "off"}).dfly == "off", "--dfly off parsed");
     check(refused({"--dfly"}), "--dfly without a value refused");
     check(refused({"--dfly", ""}), "--dfly with an empty value refused");
+    check(o.slots == 1U && !o.slots_given, "one slot is the default");
+    check(refused({"--slots", "0"}), "zero slots refused");
+    check(refused({"--slots", "4", "--dfly", "beside"}), "DFly2 requires a serial slot");
+    const auto multi = h::parse_options(std::vector<std::string>{"--slots", "4", "--dfly", "off"});
+    check(multi.slots == 4U && multi.slots_given, "explicit slots with DFly2 off");
     check(refused({"--ctx", "12k"}), "malformed number refused");
 }
 
@@ -339,34 +344,35 @@ void placement_tests(const std::filesystem::path& root) {
     changed.tier = strix::profile::Name::turbo;
     verify(changed, md::Form::tensor);
     changed = query;
+    // FAST / TURBO decode without a winning receipt: the pair_decode_fast regime (whole-model TP, measured on the pair).
     changed.execution.receipt = nullptr;
-    verify(changed, md::Form::layers);
+    verify(changed, md::Form::tensor);
     changed = query;
     changed.execution.pair = "different-pair";
-    verify(changed, md::Form::layers);
+    verify(changed, md::Form::tensor);
     changed = query;
     changed.execution.link = "usb4auto/staged";
-    verify(changed, md::Form::layers);
+    verify(changed, md::Form::tensor);
     changed = query;
     changed.execution.layout = "different-layout";
-    verify(changed, md::Form::layers);
+    verify(changed, md::Form::tensor);
     changed = query;
     changed.execution.context = 4096;
-    verify(changed, md::Form::layers);
+    verify(changed, md::Form::tensor);
     changed = query;
     changed.prompt_rows = 513;
-    verify(changed, md::Form::layers);
+    verify(changed, md::Form::tensor);
     changed = query;
     changed.execution.decode_tokens = 16;
-    verify(changed, md::Form::layers);
+    verify(changed, md::Form::tensor);
     changed = query;
     changed.devices = 1;
     verify(changed, md::Form::single);
     receipt.speedup = 1.01;
-    verify(query, md::Form::layers);
+    verify(query, md::Form::tensor);
     receipt.speedup = 1.5;
     receipt.single_speedup = 0.95;
-    verify(query, md::Form::layers);
+    verify(query, md::Form::tensor);
 }
 
 void admission_tests() {

@@ -30,10 +30,15 @@
 #define STRIX_RECUR_HD
 #endif
 
+#include "strix/gdn_recurrent_lds_index.hpp"
+
 namespace strix::ops::recur {
 
 inline constexpr std::uint32_t kStepThreads = 128;  // lanes per block = keys per head (D)
 inline constexpr std::uint32_t kStepValueTile = 32;  // value columns per block
+// Physical LDS placement of the step's reduction buffer (gdn_recurrent_lds_index.hpp): column_major puts the lanes of a wave on
+// distinct banks; same elements, pairs, order and barriers as lane_major, so the same bits.
+inline constexpr ::strix::gdn_recurrent_lds::Form kStepReductionForm = ::strix::gdn_recurrent_lds::Form::column_major;
 
 // Default: today's GDN step (scalar gate per value head).
 struct ScalarGate {

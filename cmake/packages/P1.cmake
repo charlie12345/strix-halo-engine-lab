@@ -1,4 +1,4 @@
-add_library(strix_draft_runner STATIC src/exec/draft_runner.cpp)
+add_library(strix_draft_runner STATIC src/spec/draft/draft_runner.cpp)
 target_link_libraries(strix_draft_runner PUBLIC strix_exec strix_state strix_spec PRIVATE strix_exec_cpu)
 strix_target_warnings(strix_draft_runner)
 

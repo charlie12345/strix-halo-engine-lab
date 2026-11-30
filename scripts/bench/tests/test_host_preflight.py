@@ -2,6 +2,7 @@
 """Offline tests of the run-admission preflight (scripts/bench/common/host_preflight.py) and its runner hooks:
 build / GPU exclusion, temperatures, gap since the previous turn, locale, link policy, own-scratch TTL cleanup,
 peer forwarding of the limits and the durable receipt copy. CPU only, standard library only."""
+import json
 import os
 from pathlib import Path
 import shutil
@@ -47,6 +48,40 @@ class Collect(unittest.TestCase):
         self.assertEqual(data["nvme_temp_c"], 48.85)  # the composite sensor only
         self.assertIsNone(data["own_shm_bytes"])
         self.assertEqual(data["numeric_locale"], "C")
+
+    def test_stream_layout_and_start_clock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write(root, "sys/class/hwmon/hwmon4/name", "amdgpu")
+            write(root, "sys/class/hwmon/hwmon4/freq1_input", "1600000000")
+            stream = "sys/kernel/config/thunderbolt/stream"
+            write(root, f"{stream}/link-1/data0/gpu_direct", "0")
+            write(root, f"{stream}/link-1/data1/gpu_direct", "1")
+            write(root, f"{stream}/link-1/data1/gpu_poll", "1")
+            write(root, f"{stream}/link-2/data1/gpu_direct", "0")
+            data = host_preflight.collect(root, env={}, self_pid=1, uid=-1, now=0)
+        self.assertEqual(data["gpu_sclk_hz"], [1600000000])
+        env = {"KIT_REQUIRE_USB4_LAYOUT": '{"link-1/data1":{"gpu_direct":"1","gpu_poll":"1"}}'}
+        self.assertEqual(host_preflight.assess(data, env), [])
+        env = {"KIT_REQUIRE_USB4_LAYOUT": '{"*/data1":{"gpu_direct":"1","gpu_poll":"1"}}'}
+        failures = host_preflight.assess(data, env)
+        self.assertEqual(len(failures), 2)
+        self.assertIn("link-2/data1/gpu_direct is 0", failures[0])
+        self.assertIn("link-2/data1/gpu_poll is None", failures[1])
+        self.assertIn("no readable stream", host_preflight.assess(base_data(), env)[0])
+        self.assertIn("must map", host_preflight.assess(data, {"KIT_REQUIRE_USB4_LAYOUT": "[]"})[0])
+
+    def test_tmpfs_occupancy_counts_each_tmpfs_once(self):
+        mounts = "1 0 0:1 / / rw - ext4 root rw\n2 1 0:2 / /dev/shm rw - tmpfs tmpfs rw\n"
+        usage = {"tmp": {"used_bytes": 1024}, "dev/shm": {"used_bytes": 1024}}
+        self.assertEqual(host_preflight.scratch_tmpfs_used(mounts, usage), 1024)
+        self.assertEqual(host_preflight.scratch_tmpfs_used(
+            mounts + "3 1 0:2 /sub /tmp rw - tmpfs tmpfs rw\n", usage), 1024)
+        self.assertEqual(host_preflight.scratch_tmpfs_used(
+            mounts + "3 1 0:3 / /tmp rw - tmpfs tmpfs rw\n", usage), 2048)
+        self.assertEqual(len(host_preflight.assess(base_data(tmpfs_used_bytes=2**30),
+                                                   {"KIT_MAX_TMPFS_USED_GIB": "1"})), 1)
+        self.assertEqual(host_preflight.assess(base_data(tmpfs_used_bytes=2**29), {"KIT_MAX_TMPFS_USED_GIB": "1"}), [])
 
     def test_compilers_and_kfd_holders_exclude_this_process(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -160,6 +195,25 @@ class RunnerHooks(unittest.TestCase):
         return subprocess.run(["bash", "-c", f"source {lib!r}; {script}"], env=full, capture_output=True,
                               text=True, timeout=30, check=False)
 
+    @unittest.skipUnless(shutil.which("flock"), "needs flock")
+    def test_node_lease_excludes_build_and_allows_nested_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lock = Path(tmp) / "node.lock"
+            env = {"KIT_NODE_LOCK": str(lock), "KIT_NODE_LEASE_HELD": ""}
+            r = self.bash("""
+                exec 9>>"$KIT_NODE_LOCK"
+                flock -x 9 || exit 90
+                (kit_take_node_lease)
+                [ "$?" = 75 ] || exit 91
+                flock -u 9
+                kit_take_node_lease || exit 92
+                (kit_take_node_lease) || exit 93
+                (unset KIT_NODE_LEASE_HELD; kit_take_node_lease)
+                [ "$?" = 75 ]
+            """, env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("node lease unavailable", r.stderr)
+
     def test_every_declared_limit_reaches_the_peer(self):
         r = self.bash("kit_host_guard_env; echo; kit_host_guarded && echo guarded",
                       {"KIT_GPU_EXCLUSIVE": "1", "KIT_MIN_GAP_S": "240"})
@@ -170,6 +224,47 @@ class RunnerHooks(unittest.TestCase):
         clean_env = {key: "" for key in ("KIT_MAX_TCTL_C", "KIT_MIN_MEM_GIB", "KIT_MAX_SHM_USED_GIB", "KIT_BUILD_LOCK",
                                          "KIT_GPU_EXCLUSIVE", "KIT_BUILD_EXCLUSIVE", "KIT_MIN_GAP_S")}
         self.assertNotIn("guarded", self.bash("kit_host_guarded && echo guarded", clean_env).stdout)
+
+    def test_dead_peer_refuses_before_local_launch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = """
+                kit_host_guarded() { return 1; }
+                kit_peer() { return 255; }
+                bash() { touch "$KIT_OUT/local-launched"; }
+                p0=(local)
+                p1=(peer)
+                kit_pair_arm "$KIT_OUT/arm" 20 READY p1 p0
+            """
+            result = self.bash(script, {"KIT_OUT": tmp, "KIT_PEER_WAIT": "2"})
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("ABORT peer exited or never became ready", result.stderr)
+            self.assertFalse((Path(tmp) / "local-launched").exists())
+            for rank in (0, 1):
+                receipt_path = Path(tmp) / f"arm-r{rank}" / "receipt.json"
+                receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+                self.assertFalse(receipt["valid"])
+                self.assertIn("peer exited or never became ready within the pair budget", receipt["invalid_reasons"])
+
+    def test_cleanup_runs_only_after_receipts_are_archived(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out, dest = Path(tmp) / "trial", Path(tmp) / "archive"
+            write(out, "arm/receipt.json", "{}")
+            env = {"KIT_RECEIPT_COPY_DIR": str(dest), "KIT_CLEANUP_PREFIX": "kit-", "KIT_CLEANUP_TTL_S": "3600"}
+            r = self.bash(f"""
+                stat() {{ printf 'ext2/ext3\\n'; }}
+                kit_py() {{
+                    if [[ $1 == abab.py ]]; then
+                        echo summary
+                    elif [[ $1 == host_preflight.py && $2 == clean ]]; then
+                        [[ -f {str(dest / "trial/arm/receipt.json")!r} ]] || return 2
+                        echo 'cleanup after archive'
+                    fi
+                }}
+                kit_summary_done {str(out)!r}
+            """, env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("cleanup after archive", r.stderr)
+            self.assertTrue((out / ".done").is_file())
 
     def test_receipts_are_copied_to_the_durable_directory(self):
         with tempfile.TemporaryDirectory() as tmp:

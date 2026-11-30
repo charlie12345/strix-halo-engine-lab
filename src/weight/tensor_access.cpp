@@ -10,10 +10,17 @@ namespace strix::weight {
 namespace {
 
 bool ignored(const RawTensor& tensor, const TensorSchema& schema) {
-    return !schema.ignored_prefix.empty() && tensor.name.starts_with(schema.ignored_prefix);
+    return (!schema.ignored_prefix.empty() && tensor.name.starts_with(schema.ignored_prefix)) ||
+           (!schema.auxiliary_prefix.empty() && tensor.name.starts_with(schema.auxiliary_prefix));
 }
 
 }  // namespace
+
+const std::string* tensor_metadata(const TensorIndex& index, std::string_view key) {
+    for (const auto& [name, value] : index.metadata)
+        if (name == key) return &value;
+    return nullptr;
+}
 
 Status validate_tensor_schema(const TensorIndex& index, const TensorSchema& schema, TensorSchemaSummary& out) {
     if (index.container != schema.container || index.schema != schema.version)

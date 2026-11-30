@@ -2,6 +2,7 @@
 #include "strix/device/decode_geometry.hpp"
 #include "strix/attn/fp8_plan.hpp"
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -38,10 +39,13 @@ public:
                                                FlashPipe, PreparedPagedBf16Prefill&);
     [[nodiscard]] cudaError_t enqueue(const lowprec::kv_q::Lane* device_lanes, const std::uint64_t* generations,
                                       cudaStream_t, const unsigned* failure = nullptr) const;
+    [[nodiscard]] bool four_stage() const noexcept { return four_stage_; }
+    [[nodiscard]] bool longest_first() const noexcept { return longest_first_; }
 private:
     AttentionDims dims_{};
     unsigned lanes_ = 0, max_chunk_ = 0;
     FlashPipe pipe_ = FlashPipe::pad2;
+    bool four_stage_ = false, longest_first_ = false;
 };
 
 // KV cache BF16, layout [kv_head][max_positions][head_dim] (one buffer each for K and V).
@@ -197,6 +201,16 @@ cudaError_t attention_prefill_prepared_bf16(const AttentionDims& d, const Prepar
                                             FlashPipe pipe = FlashPipe::pad2,
                                             const std::uint32_t* device_position = nullptr);
 
+// Experimental FP16-cache decode flash, one row at a time, D128 or D256. Q and output are contiguous FP32.
+// K/V are FP16 [slot][kv_head][dim]; the caller provides finite FP16 K/V and FP32 Q in the finite FP16 range.
+// QK uses RNE(Q) and its FP16 residual, P V uses one FP16 probability and FP32 accumulation.
+// With a device position, pos is its inclusive upper bound. A row beyond that bound leaves output untouched.
+// Select explicitly under a bit-changing policy. Cache bytes and the result's numerical identity are caller-owned.
+cudaError_t attention_decode_prepared_f16x2(const AttentionDims& d, const PreparedBf16Flash& prepared,
+                                             const float* q, const __half* k, const __half* v,
+                                             std::uint32_t pos, float* out, cudaStream_t stream,
+                                             const std::uint32_t* device_position = nullptr);
+
 // DECODE schedule of the prepared D128 GQA binding (FAST class, NOT bitwise equal to attention_prefill_prepared_bf16):
 // one row at the DEVICE position *device_position, same operands, mask, relative bias and sink as the prepared flash.
 // Keys are cut by strix/attention_split_plan.hpp (chunks counted from the first visible key; the plan depends only on
@@ -289,7 +303,9 @@ private:
                                                        PreparedProjectedLaunch&, bool&);
     friend cudaError_t launch_prepared_bf16_projected(const PreparedProjectedLaunch&, cudaStream_t);
     FlashPipe pipe_ = FlashPipe::pad2;
-    int smem_bytes_ = 0;  // 0: not prepared
+    int smem_bytes_ = 0;
+    bool four_stages_ = false;
+    bool longest_first_ = false;  // 0: not prepared
     AttentionDims dims_{};
     PreparedBf16Flash prepared_{};
     PreparedBf16Projection projection_{};
@@ -459,6 +475,42 @@ inline cudaError_t attention_decode_kv(const AttentionDims& d, const float* q, c
     if (rm.self != nullptr) return cudaErrorNotSupported;  // the e4m3 shadow is indexed by position: no token-tree leaf K/V index
     if (const cudaError_t e = kv_shadow_e4m3_rows(d, k_cache, v_cache, *kv8, pos0_dev, rows, stream, rm); e != cudaSuccess) return e;
     return attention_decode8(d, q, qv, gate, gv, *kv8, pos0_dev, rows, out, scratch, stream, rm);
+}
+// NVFP4 SHADOW of the BF16 cache (--kv nvfp4; FAST class, bit-changing, own identity; contract strix/attn/kv_nvfp4_decode.hpp):
+// two planes (K, V) of kv::plane_layout(Form::nvfp4_g16_row, {kv_heads, head_dim}, max_positions) = the row-codec values of
+// kv-nvfp4-g16-row-pow2-v1, [head][position] arrays of E2M1 codes, E4M3 group multipliers and an outer power of two. The BF16 cache
+// stays the source of truth; a tile holding a sink key or a recent key is read from it (policy in the contract header).
+struct KvShadowNvfp4 {
+    std::uint8_t* k = nullptr;    // K plane, kv_shadow_nvfp4_plane_bytes bytes
+    std::uint8_t* v = nullptr;    // V plane
+    unsigned* failure = nullptr;  // device word, zero-initialised by the owner: bit 0 = a non-finite BF16 master row was encoded
+                                  // (Int4G16 also bit 2 = a group scale overflowed half)
+    bool int4 = false;            // Int4G16 trait (--kv int4, kv-shadow-i4g16-v1 values, kn::int4_layout): same writer and read body
+    bool rne = false;  // full E4M3 group scale, same plane strides and reader
+};
+[[nodiscard]] std::size_t kv_shadow_nvfp4_plane_bytes(const AttentionDims& d, bool int4 = false);  // 0: geometry not supported
+// Encodes cache positions pos_begin .. pos_begin + count - 1 (all kv heads) into the shadow (the shared row codec body).
+cudaError_t kv_shadow_nvfp4(const AttentionDims& d, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache, const KvShadowNvfp4& sh,
+                            std::uint32_t pos_begin, std::uint32_t count, cudaStream_t stream);
+// Same bytes for the positions of `rows` decode rows (device positions *pos0_dev + r or rm.pos[r]); call after kv_store.
+cudaError_t kv_shadow_nvfp4_rows(const AttentionDims& d, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache, const KvShadowNvfp4& sh,
+                                 const std::uint32_t* pos0_dev, std::uint32_t rows, cudaStream_t stream, const RowMap& rm = {});
+[[nodiscard]] std::size_t attention_decode_nvfp4_scratch_floats(const AttentionDims& d, std::uint32_t rows);
+// Same contract as attention_decode (rows at device positions, ascending, gated output [rows][heads][head_dim]) with the K/V read
+// of the NVFP4 shadow (keys 0 .. last row position must be in it). rm.slot / rm.self are not supported (cudaErrorNotSupported).
+cudaError_t attention_decode_nvfp4(const AttentionDims& d, const float* q, const GroupedView& qv, const float* gate, const GroupedView& gv,
+                                   const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache, const KvShadowNvfp4& sh,
+                                   const std::uint32_t* pos0_dev, std::uint32_t rows, float* out, float* scratch, cudaStream_t stream,
+                                   const RowMap& rm = {});
+// attention_decode_kv with the NVFP4 shadow as the read-form trait (the step rows are encoded into the shadow, then read).
+inline cudaError_t attention_decode_kv(const AttentionDims& d, const float* q, const GroupedView& qv, const float* gate,
+                                       const GroupedView& gv, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
+                                       const KvShadowNvfp4* kv4, const std::uint32_t* pos0_dev, std::uint32_t rows, float* out,
+                                       float* scratch, cudaStream_t stream, const RowMap& rm = {}) {
+    if (kv4 == nullptr) return attention_decode(d, q, qv, gate, gv, k_cache, v_cache, pos0_dev, rows, out, scratch, stream, rm);
+    if (rm.slot != nullptr || rm.self != nullptr) return cudaErrorNotSupported;
+    if (const cudaError_t e = kv_shadow_nvfp4_rows(d, k_cache, v_cache, *kv4, pos0_dev, rows, stream, rm); e != cudaSuccess) return e;
+    return attention_decode_nvfp4(d, q, qv, gate, gv, k_cache, v_cache, *kv4, pos0_dev, rows, out, scratch, stream, rm);
 }
 // p[i] = base + step * i for i < n (small device helper used to address attention windows).
 cudaError_t iota_u32(std::uint32_t* p, std::uint32_t n, std::uint32_t base, std::uint32_t step, cudaStream_t stream);

@@ -1,5 +1,6 @@
 #include "strix/env_flags.hpp"
 #include "strix/dist/gpu_direct.hpp"
+#include "strix/dist/deadline.hpp"
 #include "strix/hip_check.hpp"
 #include "strix/dist/gpu_direct_copy.hpp"
 
@@ -53,7 +54,7 @@ void spin_event(hipEvent_t event, const char* what, std::chrono::steady_clock::t
 // How long an idle progress thread spins before it sleeps (STRIX_DIST_GPU_SPIN_US, default 300).
 std::chrono::microseconds spin_window() {
     static const std::chrono::microseconds us{[] {
-        const char* v = std::getenv("STRIX_DIST_GPU_SPIN_US");
+        const char* v = envcfg::lookup_unrecorded("STRIX_DIST_GPU_SPIN_US");
         return v && *v ? std::stoll(v) : 300LL;
     }()};
     return us;
@@ -61,12 +62,12 @@ std::chrono::microseconds spin_window() {
 // TX completions off the critical path (STRIX_DIST_GPU_LAZY_TX, default 1): an exchange's job ends when every RX has
 // landed; its TX completions are consumed by a later job, by start() before that TX slot is reused, or at drain.
 // STRIX_DIST_GPU_BLOCK_WAIT=N bytes (default 65536; 0 off; 1 every size): before the next exchange, the caller's
-// thread waits (hipEventSynchronize) for the previous exchange's gather instead of spinning on the progress thread,
+// thread waits for the previous exchange's gather instead of spinning on the progress thread,
 // when the previous exchange was at most N bytes. On the hardware this made small-message decode faster (16.9 ->
 // 20.2 tok/s with polled completion) but halved prefill when applied to its large chunks.
 std::size_t block_wait_bytes() {
     static const std::size_t n = [] {
-        const char* v = std::getenv("STRIX_DIST_GPU_BLOCK_WAIT");
+        const char* v = envcfg::lookup_unrecorded("STRIX_DIST_GPU_BLOCK_WAIT");
         if (!v || !*v) return std::size_t{65536};
         if (v[0] == '0') return std::size_t{0};
         const auto x = std::stoull(v);
@@ -78,7 +79,7 @@ std::size_t block_wait_bytes() {
 // that the peer's RX is posted before this side's frames reach it.
 long long rx_lead_us() {
     static const long long v = [] {
-        const char* e = std::getenv("STRIX_DIST_GPU_RX_LEAD_US");
+        const char* e = envcfg::lookup_unrecorded("STRIX_DIST_GPU_RX_LEAD_US");
         return e && *e ? std::stoll(e) : 0LL;
     }();
     return v;
@@ -104,7 +105,7 @@ bool lazy_tx() {
 class KeepAwake {
 public:
     KeepAwake() {
-        const char* v = std::getenv("STRIX_DIST_GPU_AWAKE_CPUS");
+        const char* v = envcfg::lookup_unrecorded("STRIX_DIST_GPU_AWAKE_CPUS");
         if (!v || !*v) return;
         std::stringstream in(v);
         for (std::string cpu; std::getline(in, cpu, ',');) {
@@ -146,18 +147,20 @@ public:
         if (thread_.joinable()) thread_.join();
     }
     void post(std::function<void()> job) {
-        wait_quiet();
+        if (finished_.load(std::memory_order_acquire) != posted_)
+            throw std::logic_error("gpu-direct: previous job still running");
         { std::lock_guard lock(mutex_); job_ = std::move(job); ++posted_; }
         wake_.notify_one();
     }
-    // Waits for the posted job; rethrows its exception once.
-    void wait() {
-        while (finished_.load(std::memory_order_acquire) != posted_) relax();
+    // On expiry the caller cancels the job. It must join before releasing the buffers.
+    bool wait_until(std::chrono::steady_clock::time_point deadline) {
+        if (!dist::wait_until(deadline, [&] { return finished_.load(std::memory_order_acquire) == posted_; },
+                              [] { return false; }, [] { relax(); })) return false;
         if (error_) { auto e = error_; error_ = nullptr; std::rethrow_exception(e); }
+        return true;
     }
 
 private:
-    void wait_quiet() { while (finished_.load(std::memory_order_acquire) != posted_) relax(); }
     void run() {
         std::uint64_t seen = 0;
         while (true) {
@@ -251,7 +254,7 @@ public:
         check(hipHostGetDevicePointer(reinterpret_cast<void**>(&produced_device_), produced_, 0), "producer record");
         check(hipMalloc(reinterpret_cast<void**>(&scratch_), 2 * sizeof(GpuDirectScratch)), "checksum scratch");
         check(hipMemset(scratch_, 0, 2 * sizeof(GpuDirectScratch)), "checksum scratch");
-        if (const char* t = std::getenv("STRIX_DIST_GPU_TIMING"); t && t[0] == '1') {
+        if (const char* t = envcfg::lookup_unrecorded("STRIX_DIST_GPU_TIMING"); t && t[0] == '1') {
             timing_ = true;
             for (auto* e : {&t_scatter0_, &t_scatter1_, &t_gather0_, &t_gather1_}) check(hipEventCreate(e), "timing event");
         }
@@ -262,16 +265,32 @@ public:
     }
     ~GpuDirectExchange() override {
         // Drain unconditionally: an exchange whose finish() was called may still have its TX in flight.
-        try { progress_.wait(); } catch (...) {}
+        const auto deadline = std::chrono::steady_clock::now() + options_.timeout;
+        try {
+            if (!progress_.wait_until(deadline)) cancel("shutdown deadline for progress worker");
+        } catch (...) {}
         progress_.stop_and_join();
-        if (trace_ && trace_pending_) { trace_pending_ = false; write_trace(); }
+        if (cancelled_.load(std::memory_order_acquire)) {
+            poisoned_ = true;
+            for (auto& link : links_) (void)link.queue->stop();
+        }
+        if (!poisoned_ && trace_ && trace_pending_) { trace_pending_ = false; write_trace(); }
         // TX operations still in flight (lazy TX completion) finish before the arenas go away.
         if (!poisoned_) try { drain_tx(std::nullopt, std::chrono::steady_clock::now() + options_.timeout); } catch (...) {}
         // Every stream that copied into or out of the arenas has finished when its events have.
         bool retired = true;
         for (std::uint32_t s = 0; s < depth_; ++s) {
-            retired &= hipEventSynchronize(send_ready_[s]) == hipSuccess;
-            retired &= hipEventSynchronize(recv_done_[s]) == hipSuccess;
+            const auto complete = [deadline](hipEvent_t event) {
+                auto status = hipEventQuery(event);
+                return dist::wait_until(deadline, [&] { return status == hipSuccess; },
+                    [&] { return status != hipSuccess && status != hipErrorNotReady; },
+                    [&] {
+                        std::this_thread::sleep_for(std::chrono::microseconds(50));
+                        status = hipEventQuery(event);
+                    });
+            };
+            retired &= complete(send_ready_[s]);
+            retired &= complete(recv_done_[s]);
         }
         if (!retired) {
             for (auto& link : links_) {
@@ -733,17 +752,24 @@ private:
     // A failed exchange: say why, stop every queue (the peer's pending operations fail instead of waiting for
     // their deadline) and release the stream waiting on the flag with the failure value, which makes the gather
     // kernel trap before any later work can consume the data.
-    void abort_links(const std::string& why) noexcept {
-        std::fprintf(stderr, "gpu-direct: exchange failed: %s\n", why.c_str());
+    void cancel(const std::string& why) noexcept {
         {
             std::lock_guard lock(failure_mutex_);
             if (host_failure_.empty()) host_failure_ = why;
         }
+        __atomic_store_n(flag_, failed_flag, __ATOMIC_RELEASE);
+        cancelled_.store(true, std::memory_order_release);
+    }
+    void abort_links(const std::string& why) noexcept {
+        std::fprintf(stderr, "gpu-direct: exchange failed: %s\n", why.c_str());
+        cancel(why);
         for (auto& link : links_) {
             link.queue->invalidate();
             (void)link.queue->stop();
         }
-        __atomic_store_n(flag_, failed_flag, __ATOMIC_RELEASE);
+    }
+    void check_cancelled() const {
+        if (cancelled_.load(std::memory_order_acquire)) throw std::runtime_error("gpu-direct: exchange cancelled");
     }
     // Publishes `sequence` unless the flag already holds the failure value.
     void publish(std::uint64_t sequence) noexcept {
@@ -758,28 +784,37 @@ private:
     }
     // Waits for the previous exchange's job and surfaces its error.
     void collect() {
-        if (timed_pending_) {
-            timed_pending_ = false;
-            float a = 0, b = 0, c = 0;
-            if (hipEventSynchronize(t_gather1_) == hipSuccess && hipEventElapsedTime(&a, t_scatter0_, t_scatter1_) == hipSuccess &&
-                hipEventElapsedTime(&b, t_scatter1_, t_gather0_) == hipSuccess && hipEventElapsedTime(&c, t_gather0_, t_gather1_) == hipSuccess) {
-                stats_.scatter_gpu += a * 1e-3;
-                stats_.wait_gpu += b * 1e-3;
-                stats_.gather_gpu += c * 1e-3;
-                ++stats_.timed;
+        const auto deadline = std::chrono::steady_clock::now() + options_.timeout;
+        try {
+            if (timed_pending_) {
+                timed_pending_ = false;
+                spin_event(t_gather1_, "timed gather", deadline);
+                float a = 0, b = 0, c = 0;
+                if (hipEventElapsedTime(&a, t_scatter0_, t_scatter1_) == hipSuccess &&
+                    hipEventElapsedTime(&b, t_scatter1_, t_gather0_) == hipSuccess &&
+                    hipEventElapsedTime(&c, t_gather0_, t_gather1_) == hipSuccess) {
+                    stats_.scatter_gpu += a * 1e-3;
+                    stats_.wait_gpu += b * 1e-3;
+                    stats_.gather_gpu += c * 1e-3;
+                    ++stats_.timed;
+                }
             }
-        }
-        if (!pending_job_) return;
-        pending_job_ = false;
-        if (current_.bytes <= block_wait_bytes() && recv_pending_[current_.slot])
-            check(hipEventSynchronize(recv_done_[current_.slot]), "previous gather");
-        try { progress_.wait(); } catch (const std::exception& e) {
+            if (!pending_job_) return;
+            if (current_.bytes <= block_wait_bytes() && recv_pending_[current_.slot])
+                spin_event(recv_done_[current_.slot], "previous gather", deadline);
+            if (!progress_.wait_until(deadline))
+                throw std::runtime_error("gpu-direct: progress worker did not complete in time");
+            pending_job_ = false;
+            check_failure();
+            if (trace_ && trace_pending_) { trace_pending_ = false; write_trace(); }
+        } catch (const std::exception& e) {
+            // The worker owns the queues while a job is running. It observes
+            // cancellation and stops them itself before retirement.
+            cancel(e.what());
             poisoned_ = true;
             poison_ = e.what();
             throw;
         }
-        check_failure();
-        if (trace_ && trace_pending_) { trace_pending_ = false; write_trace(); }
     }
     // One line for the exchange in current_ (its job has finished; its gather may still run: wait for it).
     // consumer = the gather's end on the GPU timeline, placed on the wall clock from the scatter's end, which the
@@ -788,7 +823,7 @@ private:
         const auto& x = current_;
         float ms = 0.0F;
         std::uint64_t consumer = 0;
-        if (hipEventSynchronize(recv_done_[x.slot]) == hipSuccess &&
+        if (hipEventQuery(recv_done_[x.slot]) == hipSuccess &&
             hipEventElapsedTime(&ms, send_ready_[x.slot], recv_done_[x.slot]) == hipSuccess && times_.produced)
             consumer = times_.produced + static_cast<std::uint64_t>(static_cast<double>(ms) * 1e6);
         std::fprintf(trace_, "G %llu %zu %u %u %zu %llu %llu %llu %llu %llu %llu\n", static_cast<unsigned long long>(x.sequence),
@@ -801,7 +836,9 @@ private:
         return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
     }
     template <class F> void retry(F&& submit, Link& link, const char* what, std::chrono::steady_clock::time_point deadline) {
+        check_cancelled();
         while (!submit()) {
+            check_cancelled();
             stats_.eagain_retries += 1.0;
             if (std::chrono::steady_clock::now() > deadline) throw std::runtime_error("gpu-direct: " + link.name + ": " + what + " kept returning EAGAIN");
             relax();
@@ -842,6 +879,7 @@ private:
         // Poll the scatter's host-mapped record (no HIP call), then confirm with the producer event (C-1 witness).
         if (x.tx) {
             while (__atomic_load_n(produced_, __ATOMIC_ACQUIRE) < x.sequence) {
+                check_cancelled();
                 if (std::chrono::steady_clock::now() > deadline) throw std::runtime_error("gpu-direct: the producer copy did not complete in time");
                 relax();
             }
@@ -891,6 +929,7 @@ private:
         std::chrono::steady_clock::time_point t_flag{};
         bool flagged = false;
         while (true) {
+            check_cancelled();
             bool all_rx = true, all_tx = true;
             for (std::size_t j = 0; j < x.used; ++j) {
                 auto& link = links_[j];
@@ -969,12 +1008,13 @@ private:
     bool started_ = false, pending_job_ = false, poisoned_ = false;
     std::string poison_;
     DeviceExchangeStats stats_;
-    // STRIX_DIST_TRACE: wall-clock ns of the exchange in flight (written by its job, read after progress_.wait()).
+    // STRIX_DIST_TRACE: wall-clock ns of the exchange in flight (written by its job, read after it has finished).
     struct TraceTimes { std::uint64_t entry = 0, produced = 0, submitted = 0, rx_done = 0, tx_done = 0; };
     std::FILE* trace_ = nullptr;
     TraceTimes times_;
     bool trace_pending_ = false;
     KeepAwake awake_;
+    std::atomic<bool> cancelled_{false};
     Progress progress_;
 };
 

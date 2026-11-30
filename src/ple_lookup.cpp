@@ -1,5 +1,6 @@
 #include "strix/ple_lookup.hpp"
 #include "strix/iq4_nl.hpp"
+#include "strix/ggml_dequant.hpp"
 #include "strix/ple_reclaim.hpp"
 
 #include <algorithm>
@@ -541,29 +542,11 @@ FileMappedPleLookupBackend::start(
         throw std::invalid_argument(
             "PLE lookup table manifest has invalid geometry");
     }
-    if (manifest.ggml_type != 30 && manifest.ggml_type != 20) {
-        throw std::invalid_argument(
-            "file-mapped PLE lookup supports BF16 or IQ4_NL table rows");
-    }
-    const auto expected_row_bytes =
-        checked_mul_lookup(
-            manifest.dimensions[0],
-            2ULL);
-    if (request.row_bytes !=
-        expected_row_bytes) {
-        throw std::invalid_argument(
-            "PLE lookup output row size does not match BF16 activation geometry");
-    }
-    std::uint64_t stored_row_bytes = expected_row_bytes;
-    if (manifest.ggml_type == 20) {
-        if (manifest.dimensions[0] % iq4_nl::block_elements != 0) {
-            throw std::invalid_argument(
-                "IQ4_NL PLE rows require complete 32-element blocks");
-        }
-        stored_row_bytes = checked_mul_lookup(
-            manifest.dimensions[0] / iq4_nl::block_elements,
-            iq4_nl::block_bytes);
-    }
+    const auto stored_row_bytes = ple_stored_row_bytes(manifest.ggml_type, manifest.dimensions[0]);
+    if (!stored_row_bytes)
+        throw std::invalid_argument("PLE lookup requires complete BF16, IQ4_NL or Q5_1 table rows");
+    if (request.row_bytes != checked_mul_lookup(manifest.dimensions[0], 2ULL))
+        throw std::invalid_argument("PLE lookup output row size does not match BF16 activation geometry");
     if (runtime.storage !=
             RuntimeTensorStorage::file_mapped ||
         runtime.address == 0 ||
@@ -695,6 +678,21 @@ void FileMappedPleLookupBackend::finish(
         }
         if (pending_.ggml_type == 30) {
             std::memcpy(output, input, static_cast<std::size_t>(pending_.row_bytes));
+            continue;
+        }
+        if (pending_.ggml_type == 7U) {
+            thread_local std::vector<std::uint16_t> decoded_row;
+            decoded_row.resize(static_cast<std::size_t>(pending_.row_bytes / 2U));
+            thread_local std::vector<float> values;
+            values.resize(decoded_row.size());
+            ggml_dequant::dequantize_row(7U, {input, static_cast<std::size_t>(pending_.stored_row_bytes)}, values);
+            for (std::size_t i = 0; i < values.size(); ++i) {
+                if (!std::isfinite(values[i]))
+                    throw std::invalid_argument("Q5_1 PLE scale and minimum must be finite");
+                const auto bits = std::bit_cast<std::uint32_t>(values[i]);
+                decoded_row[i] = static_cast<std::uint16_t>((bits + 0x7fffU + ((bits >> 16U) & 1U)) >> 16U);
+            }
+            std::memcpy(output, decoded_row.data(), static_cast<std::size_t>(pending_.row_bytes));
             continue;
         }
         // Only selected IQ4_NL rows are decoded. Storage remains quantized;

@@ -1,5 +1,7 @@
 // Shared KV home of a cohort (strix/serve/cohort_lane_store.hpp).
 #include "strix/serve/cohort_lane_store.hpp"
+#include "strix/session/checkpoint_io.hpp"
+#include "strix/session/state_image.hpp"
 
 #include <algorithm>
 #include <stdexcept>
@@ -150,6 +152,32 @@ std::uint64_t CohortLaneStore::admit(std::uint32_t lane, const CohortRequest& re
     if (request.turn && turn_mode() && request.turn->metadata.known()) {
         hit = cache_.lookup_turn(prompt, retention_.identity, request.turn->metadata);
         turn = static_cast<bool>(hit);
+        const std::uint64_t align = std::max<std::uint64_t>(backend_.lane_restore_alignment(), 1U);
+        if (hit && hit->state.tokens.size() % align != 0U) hit = {};  // an unaligned end: the shared-rows path cuts it
+        if (!hit && backend_.decode_rows_reusable()) {
+            // the follow-up does not extend the whole turn (its template re-rendered the reply), or the turn ends off
+            // the backend's restore alignment: restore the rows it shares with the turn, cut to that alignment
+            // (positional lane state: a leading part of the captured rows; ids equal the cold run)
+            auto [partial, shared] = cache_.lookup_turn_prefix(prompt, retention_.identity, request.turn->metadata);
+            shared -= shared % align;
+            if (partial && shared != 0U) {
+                restore_rows_ = shared;
+                bool restored = false;
+                try {
+                    restored = store_.restore_prompt_prefix(handle, partial->state, shared);
+                } catch (const std::exception& ex) {
+                    ++stats_.restore_failed;
+                    throw std::runtime_error(std::string("cohort lane restore failed: ") + ex.what());
+                }
+                if (restored) {
+                    ++stats_.hits;
+                    ++stats_.turn_hits;
+                    stats_.restored_rows += shared;
+                    return shared;
+                }
+                ++stats_.restore_declined;
+            }
+        }
     } else if (prompt_mode()) {
         hit = cache_.lookup(prompt, retention_.identity);
     } else {
@@ -261,6 +289,62 @@ std::shared_ptr<const session::PrefixSnapshot> CohortLaneStore::named(std::span<
                                                                       const CohortTurn& turn) const {
     if (!turn_mode() || !turn.metadata.known()) return {};
     return cache_.lookup_turn(prompt, retention_.identity, turn.metadata);
+}
+
+namespace {
+std::string turn_layout(const session::Identity& id, const session::TurnMetadata& turn) {
+    // every field that decides whether a saved turn may be restored here (identity, then the turn's own metadata)
+    return "cohort-lane-store-turn/v1|" + id.model + "|" + id.profile + "|" + id.state_format + "|" +
+           std::to_string(id.ranks) + "|" + turn.conversation + "|" + turn.template_id + "|" + turn.topology;
+}
+} // namespace
+
+bool CohortLaneStore::save_turn(const CohortTurn& turn, const std::string& directory) {
+    if (!turn_mode() || !turn.metadata.known() || !backend_.lane_state_files()) return false;
+    const auto snap = cache_.latest_turn(retention_.identity, turn.metadata);
+    if (!snap || snap->state.ranks.size() != 1U) return false;
+    session::checkpoint_io::create_directories(directory, true);
+    backend_.save_lane_state(snap->state.ranks.front(), directory + "/lane");
+    session::state_image::Image image;
+    image.layout = turn_layout(retention_.identity, turn.metadata);
+    image.position = snap->state.consumed;
+    image.tokens = snap->state.tokens;
+    const auto encoded = session::state_image::encode(image);
+    session::checkpoint_io::atomic_write(directory + "/turn", encoded);  // last: a turn file names a complete lane file
+    return true;
+}
+
+bool CohortLaneStore::load_turn(const CohortTurn& turn, const std::string& directory) {
+    if (!turn_mode() || !turn.metadata.known() || !backend_.lane_state_files()) return false;
+    std::vector<std::uint8_t> raw;
+    session::checkpoint_io::read(directory + "/turn", raw, session::checkpoint_io::DirectIo::buffered, false);
+    auto image = session::state_image::decode(std::as_bytes(std::span(raw)), turn_layout(retention_.identity, turn.metadata));
+    if (image.position != image.tokens.size() || image.tokens.empty() || !image.regions.empty())
+        throw std::runtime_error("cohort lane store: saved turn frontier and tokens disagree");
+    if (turn.max_state_bytes == 0U ||
+        !cache_.can_admit_turn(retention_.identity, turn.metadata, image.tokens.size(), turn.max_state_bytes)) {
+        ++stats_.turn_refused;
+        return false;
+    }
+    auto credit = cache_.reserve_turn(retention_.identity, turn.metadata, image.tokens.size(), turn.max_state_bytes);
+    if (!credit) {
+        ++stats_.turn_refused;
+        return false;
+    }
+    std::vector<session::RankState> ranks;
+    ranks.push_back(backend_.load_lane_state(directory + "/lane"));
+    if (ranks.front().bytes > turn.max_state_bytes) throw std::runtime_error("cohort lane store: saved turn exceeds its bound");
+    auto snap = std::make_shared<session::PrefixSnapshot>();
+    snap->identity = retention_.identity;
+    snap->state = store_.adopt_prompt(std::move(image.tokens), std::move(ranks));
+    snap->attention_frontier = snap->recurrent_frontier = snap->state.consumed;
+    snap->turn = turn.metadata;
+    if (!cache_.admit(std::move(snap), &credit)) {
+        ++stats_.turn_refused;
+        return false;
+    }
+    ++stats_.turn_admitted;
+    return true;
 }
 
 bool CohortLaneStore::unpin(const std::string& keep) { return cache_.unpin(keep); }

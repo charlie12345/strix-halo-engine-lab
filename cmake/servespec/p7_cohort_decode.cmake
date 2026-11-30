@@ -1,9 +1,13 @@
 # Shared multi-request decoder (join / leave at step boundaries, plan_rows + StepPlanner, context drafts) and its
 # host test over a fake engine (each request's ids == its solo run).
-strix_servespec_serve_sources(src/serve/cohort_decode.cpp src/serve/lane_speculation.cpp)
+strix_servespec_serve_sources(src/serve/cohort_decode.cpp src/spec/lane/lane_speculation.cpp)
 if(TARGET strix_session_runtime)
-    add_library(strix_cohort_session STATIC src/serve/cohort_session.cpp src/serve/cohort_lane_store.cpp)
+    add_library(strix_cohort_session STATIC src/serve/cohort_session.cpp src/serve/cohort_lane_store.cpp
+        src/serve/cohort_session_cli.cpp)
     target_link_libraries(strix_cohort_session PUBLIC strix_session_runtime)
+    if(TARGET strix_state_cache)  # session/checkpoint_io (the home's disk tier)
+        target_link_libraries(strix_cohort_session PUBLIC strix_state_cache)
+    endif()
     strix_target_warnings(strix_cohort_session)
     strix_servespec_host_test(NAME strix-cohort-session-tests
         SOURCES tests/cohort_session_tests.cpp
@@ -26,6 +30,9 @@ strix_servespec_host_test(NAME strix-cohort-passes-tests
 strix_servespec_host_test(NAME strix-fixed-kv-cohort-tests
     SOURCES tests/fixed_kv_cohort_tests.cpp
     LIBS strix_serve)
+# Shared slot-window contract of the FixedKvCohort decoders (DeepSeek, GLM, MiniMax): one copy of the checks.
+strix_servespec_host_test(NAME strix-slot-windows-tests
+    SOURCES tests/slot_windows_tests.cpp)
 # Optional CohortBackend hooks (device drafts, retained prefixes, grouped prompts, per-lane selection) over a fake
 # engine: every request's ids == its solo run under its selection policy.
 strix_servespec_host_test(NAME strix-cohort-lane-hooks-tests

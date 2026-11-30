@@ -1,3 +1,4 @@
+#include "strix/ds41_exact_flags.hpp"
 #include <cassert>
 #include "strix/ds41_dense_geometry.hpp"
 #include "strix/env_flags.hpp"
@@ -306,8 +307,7 @@ __global__ void final_entries_kernel(FinalEntries f) {
 }
 // STRIX_DS41_PREFILL_O_A8_FUSED (read per call; default on, =0 off): the attention combine writes o's A8 operands
 bool prefill_o_a8_fused() {
-    const char* v = std::getenv("STRIX_DS41_PREFILL_O_A8_FUSED");
-    return !(v && v[0] == '0');
+    return strix::ds41::prefill_o_a8_fused_default();
 }
 // STRIX_DS41_PREFILL_O_LOW_A8_FUSED (read per call; default on, =0 off): o_a's dense calls write o_low's A8 operands for
 // o_b (quantize_a8's bits) when their form owns whole 32-output groups; else the separate quantize_a8 as before
@@ -361,28 +361,13 @@ bool prefill_hc_fuse() {
 // next site's collapsed rows (the collapse uses the expansion's own pre), so the site's RMSNorm reads x instead of the
 // 4-copy stream; same bits
 bool prefill_hc_collapse() {
-    const char* v = std::getenv("STRIX_DS41_PREFILL_HC_COLLAPSE");
-    return !(v && v[0] == '0');
+    return strix::ds41::prefill_hc_collapse_default();
 }
 // STRIX_DS41_PREFILL_FINAL_KV=all (default since P17.5: 8K prefill +1.8 %, bitwise) | none | <comma-separated layers>
 bool prefill_final_kv(std::uint32_t layer) {
     static strix::lever_cache<std::vector<bool>> on_cache{[] {
-        std::vector<bool> r(1024, false);
-        const char* v = std::getenv("STRIX_DS41_PREFILL_FINAL_KV");
-        if (!v || !*v) return std::vector<bool>(1024, true);
-        const std::string s(v);
-        if (s == "all") return std::vector<bool>(1024, true);
-        if (s == "none" || s == "off") return r;
-        std::size_t i = 0;
-        while (i < s.size()) {
-            const std::size_t j = s.find(',', i);
-            const auto l = std::stoul(s.substr(i, j == std::string::npos ? std::string::npos : j - i));
-            if (l >= r.size()) throw std::invalid_argument("STRIX_DS41_PREFILL_FINAL_KV: layer out of range");
-            r[l] = true;
-            if (j == std::string::npos) break;
-            i = j + 1U;
-        }
-        return r;
+        constexpr const char* key = "STRIX_DS41_PREFILL_FINAL_KV";
+        return strix::ds41::exact_layer_switch(key, std::getenv(key));
     }};
     const std::vector<bool> on = on_cache.get();
     return layer < on.size() && on[layer];
@@ -1695,8 +1680,12 @@ PrefillResult DevicePrefill::run(std::span<const std::uint32_t> tokens) {
 PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> tokens) {
     auto& m = *impl_;
     const auto& startup = pair_defaults::profile_resolution();
-    if (!m.distributed() || (startup.profile != strix::profile::Name::fast && !startup.is_turbo()))
-        return run(tokens);
+    if (startup.profile != strix::profile::Name::fast && !startup.is_turbo()) return run(tokens);
+    if (!m.distributed()) {
+        auto single = run(tokens);
+        single.profile_route = "previous: one rank (the band rows bind the pair)";
+        return single;
+    }
 
     const auto& o = m.options;
     const char* baseline = strix::envcfg::text("STRIX_DS41_BASELINE");
@@ -1710,8 +1699,10 @@ PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> toke
         !baseline_on;
     // One sequence per forward: a multi-slot server keeps idle group-pass storage (group_members, run_group only), which
     // neither runs here nor changes this pass's arithmetic, so it is not a live lane.
-    const auto resolution = pair_defaults::resolve_prefill_profile(
-        startup, o, tokens.size(), 1U, scope ? strix::device::hip_cost_device_identity() : std::string{}, scope);
+    const std::string device_product = scope ? strix::device::hip_cost_device_identity() : std::string{};
+    const auto resolution = pair_defaults::resolve_prefill_profile(startup, o, tokens.size(), 1U, device_product, scope);
+    const std::string option_decline =
+        scope && !resolution ? pair_defaults::prefill_profile_decline(startup, o, tokens.size(), device_product, scope) : std::string{};
     // With a known promotion scope the prompt's profile receipt goes to stderr ("profile {json}"): the line the promotion
     // draft reads levers.LEVER.promotion_reference from. Nothing is printed without the scope.
     if (resolution && o.promotion.known())
@@ -1738,6 +1729,8 @@ PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> toke
             {m.snap_next.empty(), "snapshots"}, {m.embed_next.empty(), "embeds"}, {!baseline_on, "baseline"}};
         for (const auto& [ok, name] : terms)
             if (!ok) missing += std::string(" ") + name;
+    } else if (!option_decline.empty()) {
+        missing = " " + option_decline;  // the first term of the measured composition the options miss
     }
 
     // Either rank may decline before any arithmetic changes. The startup profile handshake
@@ -1758,7 +1751,9 @@ PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> toke
     if (!pair_defaults::paired_d1(mine[1], peer[1])) {
         std::fprintf(stderr, "deepseek41 D1: %zu prompt tokens, no paired D1 admission (this rank: %s%s; peer: %s); previous prefill route\n",
                      tokens.size(), local ? "admitted" : why, missing.c_str(), peer[1] != 0U ? "admitted" : "declined");
-        return run(tokens);
+        auto previous = run(tokens);
+        previous.profile_route = std::string("previous: ") + (local ? "peer not admitted" : std::string(why) + missing);
+        return previous;
     }
     std::fprintf(stderr, "%s\n", d1->ladder.c_str());
 
@@ -1769,11 +1764,17 @@ PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> toke
         ~RestoreOptions() { active = std::move(previous); }
     } restore{m.options, m.options};
     apply_d1_prefill(m.options);
+    std::string route = "d1";
     if (const auto bound = pair_defaults::resolved_replay_rows(*resolution); replay && bound != 0U) {
         std::fprintf(stderr, "%s\n", replay->ladder.c_str());
         m.options.decoder_replay_rows = bound;
+        route += "+r" + std::to_string(bound);
+    } else if (replay && replay->ladder_lowered) {
+        route += " (replay declined: " + replay->ladder + ")";
     }
-    return run(tokens);
+    auto result = run(tokens);
+    result.profile_route = std::move(route);
+    return result;
 }
 
 PrefillResult DevicePrefill::extend(std::span<const std::uint32_t> tokens) {
@@ -1897,7 +1898,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
     result.decoder_replay_oracle = bounded_oracle;
     bool defer = false;
     {
-        static strix::lever_cache<bool> defer_on_cache{[] { const char* v = std::getenv("STRIX_DS41_DEFER_DECODER"); return !(v && std::strcmp(v, "0") == 0); }};
+        static strix::lever_cache<bool> defer_on_cache{strix::ds41::defer_decoder_default};
         const bool defer_on = defer_on_cache.get();
         if (deferral_rows != 0U && defer_on && m.options.cone && m.options.layers == c.num_hidden_layers && m.options.layers > first_decoder &&
             m.snap_points.empty() && (P0 + T) % W == 0U && grp == nullptr) {
@@ -2419,8 +2420,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
             engram_data = m.engram_pinned;
             if (!requests.empty())
             {
-                const char* split_env = std::getenv("STRIX_DS41_ENGRAM_SPLIT_READ");
-                engram_split_read = !(split_env && std::strcmp(split_env, "0") == 0);
+                engram_split_read = strix::ds41::engram_split_read_default();
                 engram_layer_blocks = structure_enabled("STRIX_DS41_ENGRAM_DEVICE_READY");
                 // OFF retains the qualified first/rest read order. ON generalises
                 // the same shared read-ahead loop to independently ready layers.
@@ -4485,7 +4485,7 @@ std::vector<PrefillResult> DevicePrefill::run_group(std::span<const PrefillSegme
 }
 
 void DevicePrefill::set_engram_lookahead(std::span<const std::uint32_t> next) {
-    static strix::lever_cache<bool> on_cache{[] { const char* v = std::getenv("STRIX_DS41_ENGRAM_LOOKAHEAD"); return !(v && std::strcmp(v, "0") == 0); }};
+    static strix::lever_cache<bool> on_cache{strix::ds41::engram_lookahead_default};
     const bool on = on_cache.get();
     impl_->engram_next.assign(next.begin(), next.end());
     if (!on) impl_->engram_next.clear();

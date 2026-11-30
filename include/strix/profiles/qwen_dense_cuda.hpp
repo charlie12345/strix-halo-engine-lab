@@ -665,8 +665,16 @@ inline std::string describe(const Resolved& r) {
 // option given together with --kv is refused (two spellings of one setting). Without --kv the levers keep their own
 // options and profile cells, and observe_kv() reports what they actually turned on.
 namespace kvp = ::strix::session::kv_precision;
-inline constexpr kvp::Caps kKvCaps{"qwen35-cuda-dense", kvp::Precision::bf16, kvp::bit(kvp::Precision::fp8), {},
-                                   "kv-e4m3-tok-v1 (e4m3 shadow, attn8)", {}};
+// nvfp4: the NVFP4 K/V shadow of the BF16 cache (kv-nvfp4-g16-row-pow2-v1 values, cuda_core attention_decode_nvfp4 through
+// attention_decode_kv, decode / verify attention of the main session; engine option decode_nvfp4, identity -kq4). Explicit only:
+// no tier default names it until its gate verdict, and exact refuses it. It is not a lever of the table: --kv nvfp4 turns both
+// e4m3 levers off and the app binds kv_nvfp4(). int4: the Int4G16 trait of the same shadow writer / reader (values of
+// kv-shadow-i4g16-v1 = the HIP Form::i4 shadow; engine option decode_int4, identity -ki4), explicit only on CUDA as well (the
+// HIP TURBO verdict is a different engine; no CUDA gate yet), exact refuses it, the e4m3 levers go off as for nvfp4.
+inline constexpr kvp::Caps kKvCaps{"qwen35-cuda-dense", kvp::Precision::bf16,
+                                   kvp::bit(kvp::Precision::fp8) | kvp::bit(kvp::Precision::int4) | kvp::bit(kvp::Precision::nvfp4) |
+                                       kvp::bit(kvp::Precision::nvfp4_rne),
+                                   {}, "kv-e4m3-tok-v1 (e4m3 shadow, attn8)", "use --kv int4 / nvfp4 (4-bit) or --kv fp8"};
 inline constexpr std::string_view kKvLevers[] = {"decode_attn8", "prefill_attn8"};
 
 inline kvp::Resolution resolve_kv(std::optional<Name> profile, const kvp::Request& request, Route route, sp::Pairs& cli) {
@@ -684,6 +692,13 @@ inline kvp::Resolution resolve_kv(std::optional<Name> profile, const kvp::Reques
         cli.emplace_back("kv_fp8", kv.precision == kvp::Precision::fp8 ? "fp8" : "native");
     return kv;
 }
+
+// Whether the resolved --kv selects the NVFP4 decode shadow (engine option decode_nvfp4).
+[[nodiscard]] inline bool kv_nvfp4(const kvp::Resolution& kv) noexcept {
+    return kv.precision == kvp::Precision::nvfp4 || kv.precision == kvp::Precision::nvfp4_rne;
+}
+// Whether the resolved --kv selects the Int4G16 trait of that shadow (engine option decode_int4).
+[[nodiscard]] inline bool kv_int4(const kvp::Resolution& kv) noexcept { return kv.precision == kvp::Precision::int4; }
 
 // Records the attention's KV read precision as the resolved levers left it (profile cells or per-lever options).
 inline void observe_kv(kvp::Resolution& kv, const Resolved& r) {

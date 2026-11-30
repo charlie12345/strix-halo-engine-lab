@@ -47,6 +47,8 @@
 #include <hip/hip_runtime.h>
 #endif
 
+#include "strix/device/decode_geometry.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
@@ -55,15 +57,18 @@ namespace strix::core::f16_tile_gemm {
 inline constexpr unsigned kBM = 128, kBN = 128, kBK = 32, kThreads = 256;
 inline constexpr unsigned kPitch = kBK / 2U + 4U;  // dwords per LDS row: 16 data + 4 pad (80 bytes)
 
-// Plain BF16 projection geometry. Both shapes keep the same lane layout within each 16x16 fragment.
-template <bool Compact = false>
+// Plain BF16 projection geometry. All shapes keep the same lane layout within each 16x16 fragment.
+template <bool Compact = false, bool FewRows = false>
 struct Bf16TileShape {
-    static constexpr unsigned row_tiles = Compact ? 1U : 2U;
+    static_assert(!(Compact && FewRows));
+    static constexpr unsigned row_tiles = Compact || FewRows ? 1U : 2U;
     static constexpr unsigned col_tiles = Compact ? 2U : 4U;
-    static constexpr unsigned rows = Compact ? 32U : kBM;
+    static constexpr unsigned rows = Compact ? 32U : FewRows ? device::decode_geometry::dense_few_rows_tile : kBM;
     static constexpr unsigned panel = 16U * col_tiles;
-    static constexpr unsigned threads = Compact ? 64U : kThreads;
+    static constexpr unsigned threads = Compact || FewRows ? 2U * rows : kThreads;
+    static_assert(threads / 2U >= panel);
 };
+using Bf16FewRowsShape = Bf16TileShape<false, true>;
 
 enum class Layout { NK, KN };  // weight element (n, k) at w[n * ldw + k] (NK) or w[k * ldw + n] (KN)
 
@@ -267,6 +272,13 @@ struct alignas(16) Bf16CompactStorage {
 };
 static_assert(sizeof(Bf16CompactStorage) == 5120U);
 
+// Four row waves share one staged 64-column weight panel for all live rows.
+struct alignas(16) Bf16FewRowsStorage {
+    std::uint32_t a[Bf16FewRowsShape::rows][kPitch];
+    std::uint32_t b[Bf16FewRowsShape::panel][kPitch];
+};
+static_assert(sizeof(Bf16FewRowsStorage) == 10240U);
+
 #define STRIX_F16_TILE_PLAIN_BF16
 #include "f16_tile_gemm_core.inc"
 #undef STRIX_F16_TILE_PLAIN_BF16
@@ -294,6 +306,15 @@ void bf16_compact_projection_kernel(const float* a, unsigned rows, unsigned K, B
     const Args p{a, nullptr, K, 0U, nullptr, K, 0U, nullptr, 0U, 0U, rows, K, 0U, 1U};
     __shared__ Bf16CompactStorage lds;
     core<kHalfTail, Capacity, false, false, Round, AccumulatorTap, true>(p, lds, group);
+}
+
+template <bool kHalfTail, RoundStore Round, unsigned Capacity>
+__global__ __launch_bounds__(Bf16FewRowsShape::threads)
+void bf16_few_rows_projection_kernel(const float* a, unsigned rows, unsigned K, std::size_t w_ld,
+                                     Bf16ProjectionGroup<Capacity> group) {
+    const Args p{a, nullptr, K, 0U, nullptr, w_ld, 0U, nullptr, 0U, 0U, rows, K, 0U, 1U};
+    __shared__ Bf16FewRowsStorage lds;
+    core<kHalfTail, Capacity, false, false, Round, AccumulatorTap, false, true>(p, lds, group);
 }
 
 // The projections on a BF16 operand image a16 ([rows][K] u16, K % kBK == 0, 16-byte aligned rows): every output has
@@ -337,6 +358,21 @@ inline void gemm_bf16_projections(const float* a, unsigned rows, unsigned K,
         STRIX_HIP_LAUNCH(Rdna3Layout, bf16_projection_kernel<false, Round><<<grid, kThreads, 0, stream>>>(a, rows, K, group, pitch...));
     else
         STRIX_HIP_LAUNCH(Rdna3Layout, bf16_projection_kernel<true, Round><<<grid, kThreads, 0, stream>>>(a, rows, K, group, pitch...));
+}
+
+template <RoundStore Round, unsigned Capacity>
+inline hipError_t gemm_bf16_few_rows_projections(const float* a, unsigned rows, unsigned K, std::size_t w_ld,
+                                               const Bf16ProjectionGroup<Capacity>& group, hipStream_t stream) {
+    // The shared BF16 op admits the shape and pitch. This grid has one row tile and one CTA per weight panel.
+    const dim3 grid(group.first_panel[group.count]);
+    constexpr unsigned threads = Bf16FewRowsShape::threads;
+    if (K % kBK == 0U)
+        STRIX_HIP_LAUNCH(Rdna3Layout, bf16_few_rows_projection_kernel<false, Round>
+                                     <<<grid, threads, 0, stream>>>(a, rows, K, w_ld, group));
+    else
+        STRIX_HIP_LAUNCH(Rdna3Layout, bf16_few_rows_projection_kernel<true, Round>
+                                     <<<grid, threads, 0, stream>>>(a, rows, K, w_ld, group));
+    return hipGetLastError();
 }
 
 template <RoundStore Round, unsigned Capacity>
@@ -411,12 +447,11 @@ __global__ __launch_bounds__(kThreads) void gemm_kernel(Args p, Store store) {
 // The binding may decline a descriptor before any LDS barrier is reached.
 // Grid y = row slices of Sched::kRows rows: a descriptor tile taller than the CTA is covered by several CTAs (each a
 // 16-aligned row range of the same tile, so the bits do not change); a slice past the tile's rows leaves before any barrier.
-template <class Binding, class Sched = IncumbentSchedule>
-__global__ __launch_bounds__(Sched::kThreads) void gemm_kernel(typename Binding::Args descriptors) {
-    if (!Binding::active(descriptors, blockIdx.z)) return;
-    const auto tile = Binding::bind(descriptors, blockIdx.z);
+template <class Binding, class Sched>
+__device__ __forceinline__ void run_packed_tile(const typename Binding::Args& descriptors, unsigned index,
+                                                typename Sched::Storage& lds) {
+    const auto tile = Binding::bind(descriptors, index);
     if (blockIdx.y != 0U && blockIdx.y * Sched::kRows >= tile.shape.rows) return;
-    __shared__ typename Sched::Storage lds;
     if constexpr (requires { tile.rows; }) {  // the binding maps its A rows (MappedRows)
         if constexpr (requires { tile.pair; })
             core<Layout::NK, typename Binding::Store, true, decltype(tile.weights), decltype(tile.pair), MappedRows,
@@ -433,14 +468,42 @@ __global__ __launch_bounds__(Sched::kThreads) void gemm_kernel(typename Binding:
     }
 }
 
+template <class Binding, class Sched = IncumbentSchedule>
+__global__ __launch_bounds__(Sched::kThreads) void gemm_kernel(typename Binding::Args descriptors) {
+    if (!Binding::active(descriptors, blockIdx.z)) return;
+    __shared__ typename Sched::Storage lds;
+    run_packed_tile<Binding, Sched>(descriptors, blockIdx.z, lds);
+}
+
+// The device count comes from a stream-ordered producer. Each CTA owns the
+// same column panel and row slice for every tile assigned to its z lane.
+template <class Binding, class Sched>
+__global__ __launch_bounds__(Sched::kThreads) void gemm_bounded_kernel(typename Binding::Args descriptors, unsigned bound) {
+    __shared__ typename Sched::Storage lds;
+    for (unsigned tile = blockIdx.z; tile < bound && Binding::active(descriptors, tile); tile += gridDim.z) {
+        run_packed_tile<Binding, Sched>(descriptors, tile, lds);
+        __syncthreads();  // all waves have finished reading LDS before the next tile reuses it
+    }
+}
+
 // inputs / outputs: K and N of every descriptor; a shape the schedule does not take (Sched::admits, e.g. K = 96 under a
 // K64 stage) is refused before the grid. row_slices: grid y (grouped_microscaled::tile_row_slices of the largest tile
-// rows and Sched::kRows); 1 when every tile fits one CTA.
-template <class Binding, class Sched = IncumbentSchedule>
+// rows and Sched::kRows); 1 when every tile fits one CTA. DeviceTiles binds stream-produced descriptors with
+// descriptor-local inputs and outputs (zero batch strides), so a physical z lane may compute multiple logical tiles.
+template <class Binding, class Sched = IncumbentSchedule, bool DeviceTiles = false>
 inline hipError_t gemm_packed_bf16(const typename Binding::Args& descriptors, unsigned inputs, unsigned outputs,
-                                  unsigned count, hipStream_t stream, unsigned row_slices = 1U) {
+                                  unsigned count, hipStream_t stream, unsigned row_slices = 1U,
+                                  unsigned grid_tiles = 0U) {
     if (!Sched::admits(inputs, outputs) || count == 0U || count > 65535U || row_slices == 0U || row_slices > 65535U)
         return hipErrorInvalidValue;
+    if constexpr (DeviceTiles) {
+        if (grid_tiles != 0U && grid_tiles < count) {
+            const dim3 grid(outputs / kBN, row_slices, grid_tiles);
+            STRIX_HIP_LAUNCH(Rdna3Layout, gemm_bounded_kernel<Binding, Sched>
+                <<<grid, Sched::kThreads, 0, stream>>>(descriptors, count));
+            return hipGetLastError();
+        }
+    }
     const dim3 grid(outputs / kBN, row_slices, count);
     STRIX_HIP_LAUNCH(Rdna3Layout, gemm_kernel<Binding, Sched><<<grid, Sched::kThreads, 0, stream>>>(descriptors));
     return hipGetLastError();

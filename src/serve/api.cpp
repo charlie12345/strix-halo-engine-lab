@@ -36,6 +36,13 @@ namespace {
 
 using Headers = std::vector<std::pair<std::string, std::string>>;
 
+void set_declined_levers(Json& output, const std::vector<profile::Decline>& declined) {
+    if (declined.empty()) return;
+    auto rows = parse_json(profile::declines_json(declined));
+    output.set("declined_levers", rows);
+    output.set("declined", std::move(rows));
+}
+
 class ApiError : public std::runtime_error {
 public:
     ApiError(int status, std::string type, const std::string& message, std::string param = {}, std::string code = {}, std::string keyword = {})
@@ -765,8 +772,7 @@ struct ApiService::Impl {
             out.set(entry.adapter->receipt_name(), std::move(m));
         }
         // The instance's load-time declines (strix/profile/decline.hpp): absent when nothing was declined.
-        if (const auto declined = profile::process_declines().snapshot(); !declined.empty())
-            out.set("declined", parse_json(profile::declines_json(declined)));
+        set_declined_levers(out, profile::process_declines().snapshot());
         if (config.capabilities_extra) {
             config.capabilities_extra(out);
             Json canonical = Json::object();
@@ -1720,6 +1726,7 @@ struct ApiService::Impl {
         t.set("predicted_per_second", Json(st.decode_ms > 0 ? 1000.0 * static_cast<double>(o.output_tokens) / st.decode_ms : 0.0));
         return t;
     }
+    static void request_declines_json(Json& out, const GenerationStats& stats) { set_declined_levers(out, stats.declined); }
     Json engine_json(const Outcome& o, const std::string& note, const Json& body) const { return with_media(engine_json_text(o, note, body)); }
     Json engine_json_text(const Outcome& o, const std::string& note, const Json& body) const {
         Json e = Json::object();
@@ -1760,7 +1767,7 @@ struct ApiService::Impl {
             e.set("draft_sources", std::move(d)); // [shadow, scored, right rows, frame cycles, frame shadows]
         }
         for (const auto& [name, value] : o.stats.engine_extra) e.set(name, parse_json(value));
-        if (!o.stats.declined.empty()) e.set("declined", parse_json(profile::declines_json(o.stats.declined)));
+        set_declined_levers(e, o.stats.declined);
         if (o.constraint && o.stats.constraint) selection_json(e, *o.constraint, *o.stats.constraint, o.stats.sampling == "sampling-v1");
         return e;
     }
@@ -1772,16 +1779,17 @@ struct ApiService::Impl {
         if (spec && !config.stream_receipts) {
             Json out = Json::object();
             selection_json(out, *spec, o && o->stats.constraint ? *o->stats.constraint : initial_verdict(*spec), resolved.temperature > 0.0);
+            if (o) request_declines_json(out, o->stats);
             if (!note.empty()) out.set("note", Json(note));
             return out;
         }
         if (o && o->family && !o->family->receipt.is_null()) {
             // A family that states its own receipt keeps every member of it; the members every server answers the same
-            // way (requested token IDs, the queue / prompt / decode timings) come from the shared schema, never twice.
+            // way (requested token IDs, timings and declines) come from the shared schema, never twice.
             if (!o->family->receipt.is_object()) return o->family->receipt;
             Json out(o->family->receipt.as_object());  // a copy: Json containers share storage
             const auto shared = engine_json_text(*o, note, body);
-            for (const char* key : {"token_ids", "queue_ms", "prefill_ms", "decode_ms", "decode_tokens_per_second"})
+            for (const char* key : {"token_ids", "queue_ms", "prefill_ms", "decode_ms", "decode_tokens_per_second", "declined"})
                 if (const auto* value = shared.find(key); value && !out.find(key)) out.set(key, *value);
             return out;
         }

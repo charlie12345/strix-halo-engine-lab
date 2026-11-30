@@ -84,6 +84,13 @@ struct CohortPrompt {
     std::uint32_t lane = 0;
     std::span<const std::uint32_t> tokens = {};
     bool first = true;
+    std::uint64_t positions = 0;  // prompt plus generation budget
+};
+
+struct CohortPrefillScope {
+    std::uint64_t prompt_rows = 0;
+    std::uint64_t positions = 0;
+    bool final = true;  // this piece contains the prompt's final row
 };
 
 // Prompt rows a backend's decode forward carries beside its verify rows (CohortBackend::forward_prompt_rows): the
@@ -125,6 +132,22 @@ struct CohortSample {
 
 // Engine side of the contract. Lanes are independent sessions held by the backend.
 // The greedy id and final logits of each row depend only on that lane's committed state and the row's inputs.
+// The greedy acceptance of one verify window (rows = the pending row then its drafts, top = the target's pick per row):
+// the pending row is always kept, and each draft row equal to the target's pick before it, while that pick is not a
+// stop id. The decoder's rule for greedy lanes; a replica rank that must know the kept rows of a window without a
+// message calls the same rule (with no stop ids it keeps at least as many rows as the decoder).
+[[nodiscard]] inline std::uint32_t greedy_window_keep(std::span<const std::uint32_t> rows, std::span<const std::uint32_t> top,
+                                                      std::span<const std::uint32_t> stop = {}) {
+    std::uint32_t a = 1;
+    while (a < rows.size() && a <= top.size() && rows[a] == top[a - 1U]) {
+        bool stopped = false;
+        for (const auto s : stop) stopped = stopped || s == top[a - 1U];
+        if (stopped) break;
+        ++a;
+    }
+    return a;
+}
+
 class CohortBackend {
 public:
     virtual ~CohortBackend() = default;
@@ -143,6 +166,10 @@ public:
     virtual void prefill_scoped(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first,
                                 std::uint64_t /*prompt_tokens*/) {
         prefill(lane, tokens, first);
+    }
+    virtual void prefill_request(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first,
+                                 const CohortPrefillScope& scope) {
+        prefill_scoped(lane, tokens, first, scope.prompt_rows);
     }
     // One forward over `groups` (tokens in group order). top[i] = greedy id after row i. The rows stay a pending
     // window until commit(). A greedy-only backend may already commit the
@@ -179,6 +206,9 @@ public:
     // positions includes the prompt and the maximum output allowed by the request.
     // A non-null result names the effective route in the request's completion receipt.
     virtual const char* request_weight_route(std::uint32_t /*lane*/, std::uint64_t /*positions*/) { return nullptr; }
+    virtual const char* request_weight_route_scoped(std::uint32_t lane, const CohortPrefillScope& scope) {
+        return request_weight_route(lane, scope.positions);
+    }
 
     // Device drafter (MTP head, EAGLE, ...): the proposal the backend's last forward made for the lane's next window,
     // at most `room` draft rows after the pending token; probability[r] = the drafter's chance of row r given the rows
@@ -195,6 +225,12 @@ public:
     // what the round left for the lane. The ids are the same as without the round: propose's answer must not depend
     // on whether propose_round ran. Default: no-op (each propose drafts on its own).
     virtual void propose_round(std::span<const CohortProposal> /*lanes*/) {}
+    // True when propose_round does work (a backend keeping the default no-op returns false): a replica sends the
+    // round to its peer only when the peer has a round to run.
+    [[nodiscard]] virtual bool proposes_in_round() const { return false; }
+    // True when propose(lane, room) runs no engine work now (its drafts are already resident, or it declines): a pure
+    // query, which a replica answers on rank 0 alone. Both ranks must hold the same drafter state when it is true.
+    [[nodiscard]] virtual bool proposal_is_local(std::uint32_t /*lane*/, std::uint32_t /*room*/) const { return false; }
     // Round sampling (device sampling): when samples_on_device() and samples_in_round() are both true, the decoder
     // decides a step's sampled lanes with ONE sample_round call after verify and before any read_final_logits of the
     // step, lanes in group order; each entry's token must be the id sample_final(lane, *sampler, position) returns,
@@ -227,6 +263,9 @@ public:
     // prefill_group: one pass over the members; each member's state and bits equal prefill(lane, tokens, first).
     [[nodiscard]] virtual PrefillGroupCapacity prompt_group_capacity() const;
     [[nodiscard]] virtual std::uint32_t prompt_route_class(std::uint64_t rows) const;
+    [[nodiscard]] virtual std::uint32_t prompt_route_class_scoped(std::uint64_t rows, std::uint64_t) const {
+        return prompt_route_class(rows);
+    }
     virtual void prefill_group(std::span<const CohortPrompt> members);
     // Prompt rows inside the decode forward. forward_prompt_rows: the limits (default: none, prompts run in passes of
     // their own). verify_with_prompts: ONE forward that appends each member's tokens to its lane as
@@ -268,6 +307,31 @@ public:
     // length, pool reservation, ...); it is the only per-request data a follower rank receives, so a backend whose
     // prefill depends on the request reads it from here. Default: no-op.
     virtual void bind_lane(std::uint32_t lane, std::uint64_t request_id, std::span<const std::uint32_t> traits);
+    // The lane's sampler (sampled requests only). At admission, after bind_lane and before restore / prefill, the
+    // decoder hands the backend the TokenSampler it owns for the request; the object lives until release(lane). A
+    // backend that samples inside its own forwards (the engine's device sampler on the prompt's final row and on each
+    // verify window, as its single-request route does) draws and counts on THIS object, then answers sample_final /
+    // sample_row with the ids it decided and does not count them again: the decision is recorded exactly once and the
+    // sampler's stats and receipt stay the decoder's. Default: no-op (sampling stays sample_final / read logits).
+    virtual void bind_sampler(std::uint32_t lane, const std::shared_ptr<TokenSampler>& sampler);
+    // The lane's output selection (requests with a selection that does not read logits). At admission, after
+    // bind_sampler and before restore / prefill. Returning true: the backend selects inside its own forwards, as its
+    // single-request route does (the prompt's final row through the engine's row selector, each verify window through
+    // `selection`: reset, expect the window's drafts, select row by row on the device's logits, seal at commit and
+    // publish once the rows are committed). The decoder then neither resets, selects nor seals that selection: the
+    // first id is prefill_top, a window's kept rows are the first pass_selection(lane).rows ids of the group's top, and
+    // a window that decided no row ends the request with pass_selection(lane).refusal. Default false: the decoder
+    // selects (select_greedy_window over the rows' greedy ids).
+    virtual bool bind_selection(std::uint32_t lane, std::uint64_t request_id,
+                                const std::shared_ptr<MtpSelectionTransaction>& selection);
+    // Between verify and commit, for a lane whose selection the backend runs (bind_selection true): the rows its
+    // selection decided (a prefix of the group; rows after a corrected draft are not decided) and, when it stopped on
+    // a policy refusal, the refusal's text.
+    struct PassSelection {
+        std::uint32_t rows = 0;
+        std::string refusal;
+    };
+    [[nodiscard]] virtual PassSelection pass_selection(std::uint32_t lane);
     // An engine control message (sessions, drafter taps, imports): an engine-defined word list the engine's own owner
     // passes through CohortDecoder::control. Under ReplicatedCohort every rank receives the same message at the same
     // point between backend calls. Default: no-op.
@@ -318,6 +382,16 @@ public:
                                                           LaneStatePurpose purpose);
     [[nodiscard]] virtual bool restore_lane(std::uint32_t lane, const session::RankState& state, std::uint64_t rows);
     [[nodiscard]] virtual bool decode_rows_reusable() const { return false; }
+    // Rows a lane-state restore may end at so the lane's next prefill tiles like the cold one (ids equal the cold
+    // run): the home cuts a restored prefix to a multiple of it. 1 = any row.
+    [[nodiscard]] virtual std::uint64_t lane_restore_alignment() const { return 1U; }
+    // Lane state files (the shared KV home's disk tier, CohortLaneStore::save_turn / load_turn): save_lane_state writes
+    // THIS backend's share of a state capture_lane returned to `file` (serve/lane_state_file.hpp: the backend's layout
+    // key and an integrity trailer); load_lane_state reads one back as a state restore_lane accepts. A pair backend
+    // writes / reads each rank's share on its own rank (file + ".r<rank>"). false / throw = not offered.
+    [[nodiscard]] virtual bool lane_state_files() const { return false; }
+    virtual void save_lane_state(const session::RankState& state, const std::string& file);
+    [[nodiscard]] virtual session::RankState load_lane_state(const std::string& file);
     // Read-only score for a free physical lane. Report only rows restore() can safely reuse for these traits.
     // Zero opts out. The query must neither bind the lane nor trigger a backend operation.
     [[nodiscard]] virtual std::uint64_t resident_prefix_rows(std::uint32_t, std::span<const std::uint32_t>,
@@ -474,6 +548,15 @@ struct CohortConfig {
     // them runs no thin passes during the admission and no staggered tail. Once any lane has run a decode pass the
     // plan is the planner's. Scheduling only: every lane's ids are those of its solo run.
     bool burst_admission = false;
+    // Prefix sharing inside a burst (the engine's data; needs a shared KV home in prompt mode and the unbounded
+    // prompt schedule; STRIX_SERVE_BURST_PREFIX_ROWS=0 is the off switch): a waiting request whose prompt shares at
+    // least burst_prefix_rows rows (cut down to a multiple of burst_prefix_align, leaving each prompt its last token)
+    // with a live lane that has not read that far waits at admission. That lane's prompt piece ends at the shared
+    // boundary, the home keeps a checkpoint there (CohortLaneHome::prompt_read), and the waiting request is then
+    // admitted and restores it instead of reading the same rows again. Scheduling only: a restored lane's ids are
+    // those of its solo run when the backend continues a state bitwise at an aligned boundary (the alignment's job).
+    std::uint32_t burst_prefix_rows = 0;
+    std::uint32_t burst_prefix_align = 0;
     std::uint64_t short_first_rows = 2048;
     // Grouped prompts: whole short prompts ready together share one backend pass when the backend's capacity admits
     // it. A group never carries more rows than one prompt slice, so it never widens the decode gap of a slice.
@@ -552,6 +635,8 @@ struct CohortConfig {
     CohortLaneHome* lane_home = nullptr;
     // Owner-thread diagnostic sink. The callback receives no token IDs and failures in it are isolated.
     std::function<void(const CohortTimelineEvent&)> timeline = {};
+    // For a backend whose packed draft rounds use a distinct forward path.
+    bool price_mixed_rows = false;
 };
 
 // Binds a mixed-service policy (prompt_piece.hpp) to a cohort: pieces of the policy's rows beside decoding lanes where
@@ -612,6 +697,10 @@ public:
     // Grouped prompt passes run and the prompts they served.
     [[nodiscard]] std::uint64_t prompt_groups() const noexcept { return prompt_groups_; }
     [[nodiscard]] std::uint64_t grouped_prompts() const noexcept { return grouped_prompts_; }
+    // Prefix sharing inside a burst (CohortConfig::burst_prefix_rows): admissions that waited for a live lane's shared
+    // boundary, and the boundary checkpoints those lanes handed to the KV home.
+    [[nodiscard]] std::uint64_t burst_prefix_waits() const noexcept { return burst_prefix_waits_; }
+    [[nodiscard]] std::uint64_t burst_prefix_checkpoints() const noexcept { return burst_prefix_checkpoints_; }
     // Prompt rows served inside decode forwards (CohortConfig::forward_prompts), and the forwards that carried them.
     [[nodiscard]] std::uint64_t forward_prompt_rows() const noexcept { return forward_prompt_rows_; }
     [[nodiscard]] std::uint64_t forward_prompt_passes() const noexcept { return forward_prompt_passes_; }
@@ -634,6 +723,8 @@ public:
     [[nodiscard]] std::string lane_select_receipt(std::uint32_t live) const;
     // Round arms (CohortConfig::round_arms): rounds run per arm ("drafts", "context", "off"; index order) over every
     // regime, and the receipt of the regime of `lanes` decoding lanes (empty when that regime never chose).
+    // Rounds whose draft rows did not pay for the measured drafted-round premium (RoundRegime draft premium gate).
+    [[nodiscard]] std::uint64_t premium_stripped_rounds() const noexcept { return premium_stripped_rounds_; }
     [[nodiscard]] std::uint64_t round_arm_rounds(std::size_t arm) const noexcept { return arm < 3 ? round_arm_rounds_[arm] : 0U; }
     [[nodiscard]] std::string round_arms_receipt(std::uint32_t lanes) const;
     // Decode time (ms) still owed to decoding lanes for prompt time (CohortConfig::prompt_share).
@@ -656,7 +747,11 @@ private:
         double submit_ms = 0;
         unsigned skips = 0;
         std::uint64_t order = 0, bytes = 0;
+        bool share_wait = false;  // counted once in burst_prefix_waits
     };
+    // CohortConfig::burst_prefix_rows: true = the waiting request waits for a live lane's shared boundary checkpoint
+    // (that lane's share_at is set here).
+    [[nodiscard]] bool burst_prefix_wait(const CohortRequest& request);
     double now_ms();
     void admit();
     void timeline(std::string_view kind, const Lane&, std::uint64_t rows, double start_ms,
@@ -684,6 +779,7 @@ private:
     std::unique_ptr<StepScratch> step_scratch_;
     std::uint64_t order_ = 0, steps_ = 0, rows_ = 0, used_bytes_ = 0;
     std::uint64_t admission_blocked_ = 0;
+    std::uint64_t burst_prefix_waits_ = 0, burst_prefix_checkpoints_ = 0;
     std::uint64_t prompt_groups_ = 0, grouped_prompts_ = 0, gap_overshoots_ = 0;
     std::uint64_t forward_prompt_rows_ = 0, forward_prompt_passes_ = 0;
     std::uint64_t prefill_passes_ = 0, prefill_rows_ = 0, decode_passes_ = 0, timeline_sequence_ = 0;
@@ -700,6 +796,7 @@ private:
     std::vector<std::unique_ptr<LaneRegime>> lane_regimes_;  // index = live lanes of the step
     std::uint64_t lane_select_steps_[2] = {0, 0};
     std::vector<std::unique_ptr<RoundRegime>> round_regimes_;  // index = decoding lanes of the round
+    std::uint64_t premium_stripped_rounds_ = 0;  // rounds whose draft rows the draft premium gate dropped
     std::uint64_t round_arm_rounds_[3] = {};
     CycleLedger::FitSums sums_{};  // observed decode steps: y = ms, r = physical rows, l = lanes (CycleLedger::fit)
 };

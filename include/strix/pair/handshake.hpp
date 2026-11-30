@@ -77,4 +77,10 @@ template<class Exchange>
     return peer;
 }
 
+// The rank with the larger deficit sets the reclaim target for a replicated store.
+template<class Exchange>
+[[nodiscard]] std::uint64_t agree_reclaim_bytes(std::uint64_t mine, Exchange&& exchange) {
+    return std::max(mine, exchange(mine));
+}
+
 }  // namespace strix::pair

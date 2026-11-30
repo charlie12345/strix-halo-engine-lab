@@ -6,9 +6,9 @@
 #include "strix/env_flags.hpp"
 #include "strix/model/bind.hpp"
 #include "strix/model_data/inkling2_mini.hpp"
+#include "strix/serve/prefill_chunk_fallback.hpp"
 #include "strix/serve/prompt_piece.hpp"
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -17,10 +17,11 @@ namespace strix::inkling2 {
 
 using core::LayerVisit;
 namespace mini_layer_schedule = model_data::inkling2_mini::schedule;
+namespace mini_loop = model_data::inkling2_mini::loop;  // [loop] of models/inkling2-mini.toml (inclusive last)
 inline constexpr auto kPhysicalLayers = model::narrow<unsigned>(model_data::inkling2_mini::dims::layers);
-inline constexpr auto kCoreFirst = model::narrow<unsigned>(mini_layer_schedule::core_first);
-inline constexpr auto kCoreLast = model::narrow<unsigned>(mini_layer_schedule::core_last);
-inline constexpr auto kCorePasses = model::narrow<unsigned>(mini_layer_schedule::core_passes);
+inline constexpr auto kCoreFirst = model::narrow<unsigned>(mini_loop::first);
+inline constexpr auto kCoreLast = model::narrow<unsigned>(mini_loop::last + 1);
+inline constexpr auto kCorePasses = model::narrow<unsigned>(mini_loop::passes_native);
 inline constexpr auto kResidualBlockLayers = model::narrow<unsigned>(mini_layer_schedule::residual_block_layers);
 using MiniLayers = core::LoopedLayers<kPhysicalLayers, kCoreFirst, kCoreLast, kCorePasses>;
 inline constexpr unsigned kLogicalVisits = MiniLayers::visits;
@@ -173,20 +174,8 @@ constexpr unsigned mini_served_prefill_fallback_rows(bool hip, profile::Name tie
 // when smaller than the one before. The server keeps the largest candidate whose whole load keeps the incumbent's slot
 // capacity, so the tall chunk never costs a session slot. One candidate: an explicit --prefill-rows, HIP. With the
 // served route lever the first candidate runs the command line's route, the smaller ones the held-back route.
-struct MiniChunkLadder {
-    std::array<std::uint32_t, 3> rows{};
-    std::size_t count = 0;
-    [[nodiscard]] constexpr std::span<const std::uint32_t> view() const noexcept { return {rows.data(), count}; }
-};
-
-constexpr MiniChunkLadder mini_served_chunk_ladder(unsigned chunk, unsigned fallback_rows) noexcept {
-    MiniChunkLadder ladder;
-    ladder.rows[ladder.count++] = chunk;
-    if (fallback_rows == 0U) return ladder;
-    if (fallback_rows < chunk) ladder.rows[ladder.count++] = fallback_rows;
-    if (kMiniServedHeldBackChunk < ladder.rows[ladder.count - 1U])
-        ladder.rows[ladder.count++] = kMiniServedHeldBackChunk;
-    return ladder;
+constexpr serve::PrefillChunkLadder mini_served_chunk_ladder(unsigned chunk, unsigned fallback_rows) noexcept {
+    return serve::prefill_chunk_ladder(chunk, fallback_rows, kMiniServedHeldBackChunk);
 }
 
 // Tail rows a chunk may absorb (before the decoder's own admission, mini_admitted_tail_capacity). None when the

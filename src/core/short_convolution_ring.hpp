@@ -136,6 +136,19 @@ __global__ void ring_update_rows_kernel(float* qkv, typename Codec::Slot* conv_s
                                            kernel_size, channel);
 }
 
+// Slot form: grid.y = group of a multi-slot batch (Groups: group[g].row0 / rows / conv_state); group g's thread walks its
+// rows in order on its own history. Per row the ring_update of the rows form: the same bits as that group's lone window.
+template <class Codec, class Load, class Groups, class Epilogue = SiluRound<Codec>>
+__global__ void ring_update_slots_kernel(float* qkv, Groups groups, const void* conv_weights, typename Load::Kind kind,
+                                         std::uint32_t channels, std::uint32_t kernel_size) {
+    const auto channel = static_cast<std::uint32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (channel >= channels) return;
+    const auto& g = groups.group[blockIdx.y];
+    for (std::uint32_t r = 0; r < g.rows; ++r)
+        ring_update<Codec, Load, Epilogue>(qkv + static_cast<std::uint64_t>(g.row0 + r) * channels, g.conv_state, conv_weights,
+                                           kind, kernel_size, channel);
+}
+
 // Register form of the rows kernel (Taps = the kernel size at compile time): the same operations on the same values in
 // the same order; history and taps live in registers, the inputs of Ahead rows are loaded together, the history is
 // written back after the last row. Same bits as ring_update_rows_kernel.

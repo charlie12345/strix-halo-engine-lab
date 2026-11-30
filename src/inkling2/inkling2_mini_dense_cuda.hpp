@@ -11,9 +11,9 @@ inline cudaError_t enqueue_mini_cuda_dense_rows(
     const float* input, unsigned input_width, unsigned rows, std::span<const MiniCudaDenseProjection> projections,
     cudaStream_t stream, cuda_core::DenseArith arithmetic = cuda_core::DenseArith::mma3,
     cuda_core::BigCtx* context = nullptr, core::Bf16Operand operand = core::Bf16Operand::fp32,
-    int* planes_report = nullptr) {
+    int* planes_report = nullptr, bool wide_short_rows = false) {
     return cuda_core::enqueue_bf16_dense_rows(input, input_width, rows, projections, stream, arithmetic, context,
-                                              nullptr, operand, planes_report);
+                                              nullptr, operand, planes_report, wide_short_rows);
 }
 
 inline cudaError_t enqueue_mini_cuda_rmsnorm(const float* input, const std::uint16_t* gain, float* output,

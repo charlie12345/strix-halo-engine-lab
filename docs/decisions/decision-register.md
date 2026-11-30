@@ -969,7 +969,7 @@ the decode window (a later phase). Status: opt-in.
 
 ## D-055: decode defaults from the final campaign (draft profiles, min-p by draft, n-gram auto)
 
-`include/strix/mtp_draft_profiles.hpp` registers the qualified MTP draft sidecars (`base`, `distill-d`,
+`include/strix/qwen35/mtp/mtp_draft_profiles.hpp` registers the qualified MTP draft sidecars (`base`, `distill-d`,
 `distill-g`) by SHA-256 with their identity and provenance pins and their best draft early-stop probability.
 `--mtp-draft-profile NAME` fills those pins (only the local path stays explicit; a disagreeing pin is an
 error). Without `--mtp-spec-min-p`, a run with a window row set takes the profiled draft's min-p: 0.85 for the
@@ -1166,7 +1166,7 @@ path stays the reference and the default.
 ## D-065: context copy/n-gram drafter (`--mtp-ngram-draft=ctx|copy`, opt-in; the D-055 default is unchanged)
 
 The D-047 extension stays the default (`auto`, same code and gate). `ctx` and `copy` select a separate drafter
-(strix/mtp_context_draft.hpp) with different criteria: the 2-16 token exact suffix votes for the continuation
+(strix/spec/lookup/mtp_context_draft.hpp) with different criteria: the 2-16 token exact suffix votes for the continuation
 (recency only breaks ties); a 0.75/weight-1 prior lets it propose on a cold request; each selected row must meet
 both the 0.7 floor and the active window threshold; it proposes after any confident prefix, also none; shadows
 from the pending token alone learn even when the MTP prefix is rejected. `copy` also lets a context span of four

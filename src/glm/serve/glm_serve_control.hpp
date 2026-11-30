@@ -30,12 +30,13 @@
 #include "glm/serve/glm_serve_import.hpp"
 #include "glm/serve/glm_serve_prefix_cache.hpp"
 #include "strix/pair/embed_frame.hpp"
+#include "strix/pair/handshake.hpp"
 #include "strix/pair/lockstep.hpp"
 
 namespace strix::glm::serve {
 
 inline constexpr std::uint32_t kControlMagic = 0x434D4C47U;  // "GLMC" (little-endian bytes)
-inline constexpr std::uint32_t kControlVersion = 15;  // v15: the idle heartbeat can retire posted GPU-direct receives
+inline constexpr std::uint32_t kControlVersion = 16;  // v16: bilateral prefix-cache pressure probe
 inline constexpr std::uint32_t kPrefillMtp = 1U;   // prefill pflags: exact chunked MTP bootstrap (prefill_mtp)
 inline constexpr std::uint32_t kPrefillLast = 2U;  // prefill pflags: the prompt's last chunk (MTP: its seed is kept)
 // prefill pflags (with kPrefillMtp): a prefill_mtp session of layer units; `budget` = units to run (0: cancel it).
@@ -84,7 +85,7 @@ using strix::pair::kNoRound;
 // spec_draft: one more draft for slot pslot (an MTP extension step of its drafter chain).
 enum class Cmd : std::uint32_t { reply = 0, hello = 1, prefill = 2, step = 3, heartbeat = 4, shutdown = 5,
                                  mtp_enter = 6, mtp_run = 7, mtp_leave = 8, spec_verify = 9, spec_draft = 10,
-                                 import_state = 11, import_expect = 12, state_digest = 13, import_drop = 14, prefix_prepare = 15, prefix_commit = 16, prefix_restore = 17, prefix_clear = 18, prefix_evict = 19 };
+                                 import_state = 11, import_expect = 12, state_digest = 13, import_drop = 14, prefix_prepare = 15, prefix_commit = 16, prefix_restore = 17, prefix_clear = 18, prefix_evict = 19, prefix_pressure = 20 };
 // state_digest (import gate): both ranks digest slot pslot's state up to frontier ppos (Engine::state_bytes_upto, per
 // component: fnv64 + size, as u32 words); rank 1 sends its digests to rank 0. No engine state changes.
 // import_expect: every rank starts receiving the RTX hand-off for import_id (plen prompt tokens follow); its replies then
@@ -103,6 +104,7 @@ inline const char* cmd_name(Cmd c) {
         case Cmd::prefix_restore: return "prefix_restore";
         case Cmd::prefix_clear: return "prefix_clear";
         case Cmd::prefix_evict: return "prefix_evict";
+        case Cmd::prefix_pressure: return "prefix_pressure";
         case Cmd::reply: return "reply";
         case Cmd::hello: return "hello";
         case Cmd::import_state: return "import_state";
@@ -234,7 +236,7 @@ inline Control decode(const Block& b) {
     if (c.version != kControlVersion)
         throw ProtocolError("control channel: protocol version " + std::to_string(c.version) + " from the peer, expected " +
                             std::to_string(kControlVersion));
-    if (c.cmd > static_cast<std::uint32_t>(Cmd::prefix_evict)) throw ProtocolError("control channel: unknown command");
+    if (c.cmd > static_cast<std::uint32_t>(Cmd::prefix_pressure)) throw ProtocolError("control channel: unknown command");
     if (c.cycles > kMaxMtpCycles) throw ProtocolError("control channel: too many MTP cycles");
     if (c.nrows > kMaxRows) throw ProtocolError("control channel: more than 8 rows");
     if (c.pslot >= 32) throw ProtocolError("control channel: prefill slot out of range");
@@ -396,6 +398,15 @@ public:
         if (!m.empty()) throw ProtocolError("hello mismatch between the ranks: " + m);
         if (turbo_prefill) *turbo_prefill = (c.pflags & peer.pflags & kHelloTurboPrefillVote) != 0;
         return (c.pflags & peer.pflags & kHelloSamplingVote) != 0;
+    }
+
+    [[nodiscard]] std::uint64_t agree_prefix_pressure(std::uint64_t mine) {
+        if (!paired()) return mine;
+        return strix::pair::agree_reclaim_bytes(mine, [&](std::uint64_t bytes) {
+            Control vote;
+            vote.prefix_bytes = bytes;
+            return exchange(vote).prefix_bytes;
+        });
     }
 
     void exchange_sampling_logits(std::span<const float> out, std::span<float> in, std::uint64_t chunk) {
@@ -584,7 +595,8 @@ void embed_frame_round(Eng& eng, Channel& ch, std::vector<std::uint32_t>& prompt
 template<class Eng>
 std::vector<std::uint32_t> replay(Eng& eng, Channel& ch, const Control& c, std::vector<std::uint32_t>& prompt, bool sender,
                                   std::uint32_t slots, std::uint64_t capacity, PrefixCache* cache = nullptr,
-                                  std::span<const strix::serve::PairSamplingRow> choices = {}) {
+                                  std::span<const strix::serve::PairSamplingRow> choices = {},
+                                  std::uint64_t* paired_pressure = nullptr) {
     const auto cmd = static_cast<Cmd>(c.cmd);
     const std::uint32_t sample_mask = cmd == Cmd::step && (c.pflags & kStepSample) != 0U ? c.pflags & ~kStepSample :
         (cmd == Cmd::prefill && (c.pflags & kPrefillSample) != 0U ? 1U : 0U);
@@ -593,6 +605,17 @@ std::vector<std::uint32_t> replay(Eng& eng, Channel& ch, const Control& c, std::
         if ((c.resets >> s) & 1U) eng.reset(s);
     std::vector<std::uint32_t> out;
     switch (cmd) {
+        case Cmd::prefix_pressure: {
+            if (!cache) throw ProtocolError("prefix cache unavailable");
+            auto local = c.prefix_bytes;
+            if (!sender) {
+                if constexpr (requires { eng.prefix_pressure_bytes(); }) local = eng.prefix_pressure_bytes();
+                else local = prefix_pressure_shortfall(prefix_memory_bytes(), kPrefixMemoryMargin);
+            }
+            const auto pressure = ch.agree_prefix_pressure(local);
+            if (paired_pressure) *paired_pressure = pressure;
+            return out;
+        }
         case Cmd::prefix_evict:
             if (!cache || !cache->erase(c.prefix_id, (c.pflags & kPrefixPressure) != 0)) throw ProtocolError("prefix cache: eviction key missing");
             return out;

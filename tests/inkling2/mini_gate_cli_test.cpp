@@ -440,6 +440,14 @@ void test_options() {
                 &strix::weight::kAttentionHeadQ4Policy, "expected low-bit TURBO qualification arm");
     expect_invalid([] { (void)parse({"1", "--qualify-weights", "weights.attention_head.q4_g64@1"}); });
     expect_invalid([] { (void)parse({"1", "--profile", "fast", "--qualify-weights", "weights.unknown@1"}); });
+    require(parse({"1", "2", "3", "--verify-rows", "2", "--logits", "probe.bin"}).forced_verify_rows == 2U,
+            "CUDA forced verify must use the native CLI parser");
+    expect_invalid([] { (void)parse({"1", "2", "--verify-rows", "2", "--logits", "probe.bin"}); });
+    expect_invalid([] { (void)parse({"1", "2", "3", "--verify-rows", "3", "--logits", "probe.bin"}); });
+    expect_invalid([] { (void)parse({"1", "2", "--verify-rows", "1", "--logits", "probe.bin"}, "hip"); });
+    require(parse({"1", "2", "--verify-rows", "1", "--verify-compare", "--logits", "probe.bin"}).verify_compare,
+            "CUDA forced verify comparison must use the native CLI parser");
+    expect_invalid([] { (void)parse({"1", "--verify-compare"}); });
     require(parse({"1"}).generation.packed_decode, "expected packed default");
     require(!parse({"1", "--grouped-decode"}).generation.packed_decode, "expected grouped override");
     expect_invalid([] { (void)parse({"1", "--packed-decode", "--grouped-decode"}); });
@@ -495,11 +503,11 @@ void test_options() {
             "expected evaluation-order null arm");
     std::ostringstream profile_line;
     cli::write_profile(gate.tier, profile_line, true);
-    // The speculation row's builtin (auto) reports no lever; the EXACT defaults (round fold, the two CUDA ones) are the
-    // only levers off their builtin, named in table order.
+    // The speculation row's builtin (auto) reports no lever; the EXACT defaults (round fold, the two CUDA ones, verify
+    // rows level 2) are the only levers off their builtin, named in table order.
     require(profile_line.str() == "profile exact levers inkling2-mini-prepared-round-fold@1=1 "
                                   "inkling2-mini-attn-projected-bias@1=1 "
-                                  "inkling2-mini-screened-head@1=1 reference BASE\n",
+                                  "inkling2-mini-screened-head@1=1 inkling2-mini-verify-rows@1=2 reference BASE\n",
             "device profile receipt differs");
 }
 

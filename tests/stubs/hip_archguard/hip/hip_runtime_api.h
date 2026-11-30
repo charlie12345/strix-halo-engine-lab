@@ -15,6 +15,7 @@ using hipGraphExec_t = void*;
 struct hipDeviceProp_t {
     char gcnArchName[32];
     int warpSize;
+    int multiProcessorCount = 0;
 };
 
 namespace hip_archguard_test {

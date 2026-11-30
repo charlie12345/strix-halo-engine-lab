@@ -1,6 +1,12 @@
 #pragma once
 #include <cstddef>
 namespace strix::moe_core {
+// Cross-slot unions bind at least two decode windows. The backend supplies
+// the capacity of its row table.
+[[nodiscard]] constexpr bool decode_cohort_union_rows(std::size_t rows, std::size_t capacity) {
+    return rows >= 4U && rows <= capacity;
+}
+
 // A schedule describes arithmetic partitions, not a performance qualification.
 template <unsigned GateSplits, unsigned DownSplits, unsigned SplitChannels, unsigned Waves>
 struct DecodeSchedule {

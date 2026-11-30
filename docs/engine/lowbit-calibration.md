@@ -250,3 +250,14 @@ Quality is measured with the gate (`tools/strix-gate/gate_v2.py` through the eng
 never inferred from the offline table. `STRIX_INKLING_GATE_ROUTE=decode-arm` scores the two-image route via
 `--qualify-decode-weights`, including when collecting evidence for a new receipt. Use `=row` to score the admitted
 TURBO row within its caps, or `=arm` to score one compact image for the entire run.
+
+Rank-split activation moments use names of the form `NAME@r0of2` and `NAME@r1of2`.
+Supply a rank-1 file with `--moments-peer` for each rank-0 `--moments` file, and
+use `--eval-peer` for separate evaluation files. A join requires identical
+windows and per-window row counts for each split input. It concatenates
+diagonals and forms block-diagonal full moments. Cross-rank products are
+unavailable.
+
+Use `--unrouted rtn` when an input receives no fit or evaluation rows. The
+packer uses round-to-nearest for that input and omits its proxy score.
+`--pack-identity PACK` prints the identity to pin for a calibrated pack.

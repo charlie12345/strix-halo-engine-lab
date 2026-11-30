@@ -25,6 +25,7 @@
 #include <string>
 #include <vector>
 
+#include "strix/lever.hpp"
 #include "strix/pair/pipe.hpp"
 #include "strix/pair/stage_map.hpp"
 #include "strix/plan/rank_split.hpp"
@@ -127,6 +128,25 @@ struct StageOps {
     std::function<void(std::span<const std::uint32_t> tokens, const Window& window, std::uint32_t first, std::uint32_t last,
                        bool head)> range;
 };
+inline constexpr lever::Decl stage_warmup_lever{
+    .name = "pair-prefill-warmup", .env = "STRIX_PAIR_PREFILL_WARMUP", .exactness = lever::Exactness::bitwise,
+    .default_on = false, .source = "warm a full local prefill window before starting the split pipeline"};
+
+// On a fresh stage, warm the same full-window kernels used by the real
+// pipeline. A downstream stage supplies a zero seam locally. The reset must
+// discard committed rows and recurrence and fence before returning.
+template <class ClearInput, class Reset>
+std::uint32_t warm_prefill_stage(bool enabled, const Placement& placement,
+                                std::span<const std::uint32_t> prompt, std::uint32_t width,
+                                const StageOps& ops, ClearInput&& clear_input, Reset&& reset) {
+    if (!enabled || placement.stages() < 2U || !width || prompt.size() <= width) return 0;
+    placement.check();
+    if (!placement.embeds()) clear_input(width);
+    ops.forward(prompt.first(width), Window{0, width}, placement.head());
+    reset();
+    return width;
+}
+
 struct PrefillStats {
     double wait_ms = 0, seal_ms = 0, total_ms = 0;
     std::vector<double> window_ms;   // forward enqueue + its seam work, per window
@@ -510,23 +530,29 @@ inline RelayStats relay_state(const Placement& p, std::uint32_t decoder, std::ui
     // carries a count first; a forwarding stage passes each message on as it arrives, then appends its own layers.
     struct Message { std::uint64_t words[5]{}; std::vector<std::byte> bytes; };
     const std::uint64_t layers_total = p.cuts.back();
-    const auto admit = [&](const std::uint64_t (&w)[5]) {
-        if (w[1] >= layers_total)
-            throw std::runtime_error("state relay: message names layer " + std::to_string(w[1]) + " of a " +
-                                     std::to_string(layers_total) + "-layer plan (protocol error)");
-        if (w[1] >= p.first() && w[1] < p.last())
-            throw std::runtime_error("state relay: message names layer " + std::to_string(w[1]) +
-                                     " of the receiving stage itself (protocol error)");
-        const std::uint64_t expected = ops.layer_bytes ? ops.layer_bytes(static_cast<std::uint32_t>(w[1])) : 0U;
-        if ((ops.layer_bytes && w[2] != expected) || w[2] > ops.max_message_bytes)
-            throw std::runtime_error("state relay: message length " + std::to_string(w[2]) + " bytes for layer " +
-                                     std::to_string(w[1]) + (ops.layer_bytes ? ", expected " + std::to_string(expected)
-                                                                             : ", bound " + std::to_string(ops.max_message_bytes)) +
-                                     " (protocol error)");
-    };
+    std::vector<bool> seen(static_cast<std::size_t>(layers_total));
     const auto get_msg = [&](const Link* from) {
+        const bool from_up = from == up;
+        const auto admit = [&](const std::uint64_t (&w)[5]) {
+            if (w[1] >= layers_total)
+                throw std::runtime_error("state relay: message names layer " + std::to_string(w[1]) + " of a " +
+                                         std::to_string(layers_total) + "-layer plan (protocol error)");
+            if (w[1] >= p.first() && w[1] < p.last())
+                throw std::runtime_error("state relay: message names layer " + std::to_string(w[1]) +
+                                         " of the receiving stage itself (protocol error)");
+            if (from_up != (w[1] < p.first()) || seen[static_cast<std::size_t>(w[1])])
+                throw std::runtime_error("state relay: unexpected or repeated layer " + std::to_string(w[1]) +
+                                         " (protocol error)");
+            const std::uint64_t expected = ops.layer_bytes ? ops.layer_bytes(static_cast<std::uint32_t>(w[1])) : 0U;
+            if ((ops.layer_bytes && w[2] != expected) || w[2] > ops.max_message_bytes)
+                throw std::runtime_error("state relay: message length " + std::to_string(w[2]) + " bytes for layer " +
+                                         std::to_string(w[1]) + (ops.layer_bytes ? ", expected " + std::to_string(expected)
+                                                                                 : ", bound " + std::to_string(ops.max_message_bytes)) +
+                                         " (protocol error)");
+        };
         Message m;
         out.resends += receive_verified(*from, m.words, m.bytes, state_magic, check_sum, ops.chunk_bytes, "state relay", admit);
+        seen[static_cast<std::size_t>(m.words[1])] = true;
         return m;
     };
     const auto put_msg = [&](const Link* to, const Message& m) { out.resends += send_verified(*to, m.words, m.bytes, ops.chunk_bytes); };
@@ -539,7 +565,12 @@ inline RelayStats relay_state(const Placement& p, std::uint32_t decoder, std::ui
     };
     const auto count_from = [&](const Link* from) {
         std::uint64_t count = 0;
-        if (from) from->receive(std::as_writable_bytes(std::span(&count, 1)));
+        if (!from) return count;
+        from->receive(std::as_writable_bytes(std::span(&count, 1)));
+        const std::uint64_t expected = from == up ? p.first() : layers_total - p.last();
+        if (count != expected)
+            throw std::runtime_error("state relay: message count " + std::to_string(count) + ", expected " +
+                                     std::to_string(expected) + " (protocol error)");
         return count;
     };
     const std::uint64_t mine = p.last() - p.first();
@@ -561,7 +592,6 @@ inline RelayStats relay_state(const Placement& p, std::uint32_t decoder, std::ui
             const auto count = count_from(from);
             for (std::uint64_t i = 0; i < count; ++i) {
                 const auto m = get_msg(from);
-                if (m.words[1] >= p.first() && m.words[1] < p.last()) throw std::runtime_error("state relay: a layer of the decoder's own stage");
                 ops.load(static_cast<std::uint32_t>(m.words[1]), m.bytes);
                 out.bytes += m.bytes.size();
                 if (m.words[4]) { out.token = static_cast<std::uint32_t>(m.words[4] - 1U); token = true; }

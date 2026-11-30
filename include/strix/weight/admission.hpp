@@ -38,6 +38,7 @@ struct SafetensorsIndexLimits {
   std::size_t max_json_values = std::numeric_limits<std::size_t>::max();
   std::size_t max_tensors = std::numeric_limits<std::size_t>::max();
   std::size_t max_metadata_entries = std::numeric_limits<std::size_t>::max();
+  bool allow_legacy_float_dtype_names = false; // older checkpoints used long-form names
 };
 Status index_safetensors(std::shared_ptr<const Source>, TensorIndex&, const SafetensorsIndexLimits&);
 struct SafetensorsManifestEntry {
@@ -54,6 +55,7 @@ Status index_pack(std::shared_ptr<const Source>, TensorIndex&);
 Status admit(const Registry&, const AdmissionRequest&, WeightMap&);
 Status validate_binding(const Registry&, const WeightMapEntry&);
 std::string describe_admission(const WeightMap&);
+std::uint64_t safetensors_dtype_bytes(std::string_view) noexcept;
 FormatId safetensors_format(std::string_view) noexcept;
 Status bind_qwen(const TensorIndex&, WeightMap&);
 Status bind_ds41(const TensorIndex&, WeightMap&);

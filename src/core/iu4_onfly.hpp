@@ -5,6 +5,7 @@
 // [K/16][N/16][column within tile][K within tile / 2], FP16 scale per column and K64 group at [n][K/64]); N is padded
 // to a multiple of 64 (one wave of the W4A16 core covers 64 columns); pad columns hold zero nibbles and scale 0.
 #include "core/iu4.hpp"
+#include "strix/numeric/f16_bits.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -28,43 +29,9 @@ constexpr std::size_t copy_bytes(std::size_t n, std::size_t k) { return packed_b
 // Q8_0 source: rows of K/32 blocks of 34 bytes (f16 d, 32 int8).
 constexpr std::size_t q8_row_bytes(std::size_t k) { return k / 32U * 34U; }
 
-// Software IEEE binary16 (round to nearest even), identical on host and device.
-STRIX_ONFLY_HD inline std::uint16_t f32_to_f16_bits(float f) {
-    std::uint32_t x;
-    std::memcpy(&x, &f, 4);
-    const std::uint32_t sign = (x >> 16U) & 0x8000U, e = (x >> 23U) & 0xffU, m = x & 0x7fffffU;
-    if (e == 0xffU) return static_cast<std::uint16_t>(sign | 0x7c00U | (m ? 0x200U : 0U));
-    const int exp = static_cast<int>(e) - 112;
-    if (exp >= 31) return static_cast<std::uint16_t>(sign | 0x7c00U);
-    if (exp <= 0) {
-        if (exp < -10) return static_cast<std::uint16_t>(sign);
-        const std::uint32_t full = m | 0x800000U, shift = static_cast<std::uint32_t>(14 - exp);
-        std::uint32_t half = full >> shift;
-        const std::uint32_t rem = full & ((1U << shift) - 1U), mid = 1U << (shift - 1U);
-        if (rem > mid || (rem == mid && (half & 1U))) ++half;
-        return static_cast<std::uint16_t>(sign | half);
-    }
-    std::uint32_t half = (static_cast<std::uint32_t>(exp) << 10U) | (m >> 13U);
-    const std::uint32_t rem = m & 0x1fffU;
-    if (rem > 0x1000U || (rem == 0x1000U && (half & 1U))) ++half;
-    return static_cast<std::uint16_t>(sign | half);
-}
-STRIX_ONFLY_HD inline float f16_bits_to_f32(std::uint16_t h) {
-    const std::uint32_t sign = (static_cast<std::uint32_t>(h) & 0x8000U) << 16U, e = (h >> 10U) & 0x1fU, m = h & 0x3ffU;
-    std::uint32_t x;
-    if (e == 0U) {
-        if (m == 0U) x = sign;
-        else {  // subnormal: m * 2^-24, exact in F32
-            float v = static_cast<float>(m) * 0x1p-24f;
-            std::memcpy(&x, &v, 4);
-            x |= sign;
-        }
-    } else if (e == 31U) x = sign | 0x7f800000U | (m << 13U);
-    else x = sign | ((e + 112U) << 23U) | (m << 13U);
-    float f;
-    std::memcpy(&f, &x, 4);
-    return f;
-}
+// Software IEEE binary16 (round to nearest even), identical on host and device: the shared strix/numeric/f16_bits.hpp.
+using ::strix::numeric::f16_bits::f16_bits_to_f32;
+using ::strix::numeric::f16_bits::f32_to_f16_bits;
 
 // 64 dequantised weights of one column / group -> nibbles q[0..63] (RNE, [-7,7] legacy or [-8,7] fast full range)
 // and the FP16 scale bits; the stored (FP16) scale is the one used for quantisation.

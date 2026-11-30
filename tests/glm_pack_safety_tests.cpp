@@ -1,6 +1,7 @@
 // GLM PackReader input validation (host-only, Linux), including declared external shards and bounded reads.
 // Optional: GLM_PACK_DIR=<real pack> also checks every tensor of a real pack against a plain header walk.
 #include "glm/engine/glm_pack.hpp"
+#include "core/sha256.hpp"
 #include "strix/weight/resolve.hpp"
 #include "strix/weight/source.hpp"
 #include "weight/posix_read.hpp"
@@ -50,8 +51,9 @@ void write_shard(const fs::path& p, const std::string& header, const std::string
     write_bytes(p, out + header + payload);
 }
 
-void write_index(const fs::path& dir, const std::string& weight_map) {
-    write_bytes(dir / "model.safetensors.index.json", "{\"metadata\":{},\"weight_map\":{" + weight_map + "}}");
+void write_index(const fs::path& dir, const std::string& weight_map, const std::string& integrity = "{}") {
+    write_bytes(dir / "model.safetensors.index.json",
+                "{\"metadata\":{},\"weight_map\":{" + weight_map + "},\"shard_integrity\":" + integrity + "}");
 }
 
 std::string f32_bytes(const std::vector<float>& v) {
@@ -162,7 +164,20 @@ std::vector<Case> cases() {
              std::string payload(8201, '\0');
              for (std::size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<char>(i % 127);
              write_shard(shard, R"({"w":{"dtype":"U8","shape":[8201],"data_offsets":[0,8201]}})", payload);
-             write_index(d, R"("w":"../external.safetensors")");
+             constexpr auto weights = R"("w":"../external.safetensors")";
+             write_index(d, weights);
+             CHECK(refused(d));
+             const auto size = fs::file_size(shard);
+             const auto hash = strix::core::sha256_file_hex(shard.string());
+             const auto declare = [&](std::uintmax_t bytes, const std::string& digest) {
+                 write_index(d, weights, R"({"../external.safetensors":{"bytes":)" + std::to_string(bytes) +
+                                            R"(,"sha256":")" + digest + R"("}})");
+             };
+             declare(size + 1, hash);
+             CHECK(refused(d));
+             declare(size, std::string(64, '0'));
+             CHECK(refused(d));
+             declare(size, hash);
 
              PackReader buffered(d.string());
              CHECK(buffered.direct_files() == 0 && buffered.files() == 1);

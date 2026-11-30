@@ -6,6 +6,9 @@
 
 namespace strix::weight {
 
+inline constexpr std::string_view dflash_config_metadata = "strix.dflash.config";
+inline constexpr std::string_view dflash_tensor_namespace = "strix.dflash.";
+
 // Exact wire schema, in file dimension order. Other tensors are rejected
 // unless they are in the explicitly ignored namespace.
 struct TensorSpec {
@@ -22,6 +25,7 @@ struct TensorSchema {
     std::string_view version;
     std::span<const TensorSpec> tensors;
     std::string_view ignored_prefix;
+    std::string_view auxiliary_prefix{};
 };
 
 struct TensorSchemaSummary {
@@ -31,6 +35,7 @@ struct TensorSchemaSummary {
 };
 
 // Header-only validation. Summary and bound lookup are published on success.
+[[nodiscard]] const std::string* tensor_metadata(const TensorIndex&, std::string_view key);
 Status validate_tensor_schema(const TensorIndex&, const TensorSchema&, TensorSchemaSummary&);
 
 class TensorLookup {

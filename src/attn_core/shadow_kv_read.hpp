@@ -1,7 +1,8 @@
 #pragma once
 // Shared HIP KV-format trait of shadow readers (contract include/strix/attn/cache_shadow.hpp: Form, ShadowRead; writer
 // src/attn_core/cache_shadow.hpp). A decode attention that reads K / V through a reduced shadow calls these steps; the
-// form is a template trait (Form::f16 | Form::kv8), never a model-local copy. Values are those of the shared encode:
+// form is a template trait (Form::f16 | Form::kv8 | Form::i4 | Form::fp4), never a model-local copy. The 4-bit forms are
+// read only through fetch_raw / decode_raw / load_shadow (their writer runs before the read: no convert_master). Values are those of the shared encode:
 //   load_shadow     Count consecutive elements [at, at + Count) of the K (or V) row p of a shadow row (p < mirrored).
 //   convert_master  the same Count elements converted in registers from the FP32 master row (rows the shadow does not
 //                   hold yet), raising the writer's failure flags; equal to the values the writer stores for that row.
@@ -25,9 +26,18 @@ using ShadowRead = cs::ShadowRead;
 __device__ inline float half_value(unsigned bits16) { return cs::F16::decode((unsigned short)bits16); }
 
 template <unsigned Count, Form Format>
+struct RawKv;
+template <unsigned Count, Form Format>
+__device__ inline RawKv<Count, Format> fetch_raw(const ShadowRead& m, std::uint64_t p, bool value, unsigned at);
+template <unsigned Count, Form Format>
+__device__ inline void decode_raw(const RawKv<Count, Format>& raw, float (&out)[Count]);
+
+template <unsigned Count, Form Format>
 __device__ inline void load_shadow(const ShadowRead& m, std::uint64_t p, bool value, unsigned at, float (&out)[Count]) {
     static_assert(Count == 8U || Count == 16U);
-    if constexpr (Format == Form::f16) {
+    if constexpr (cs::four_bit(Format)) {
+        decode_raw<Count, Format>(fetch_raw<Count, Format>(m, p, value, at), out);
+    } else if constexpr (Format == Form::f16) {
         const auto* src = static_cast<const std::uint16_t*>(value ? m.v : m.k) + std::size_t(p) * m.width + at;
         if constexpr (Count == 16U) {
 #pragma unroll
@@ -73,6 +83,7 @@ __device__ inline void load_shadow(const ShadowRead& m, std::uint64_t p, bool va
 template <unsigned Count, Form Format>
 __device__ inline void convert_master(const float* row, float (&out)[Count], unsigned* failure) {
     static_assert(Count == 8U || Count == 16U);
+    static_assert(Format == Form::f16 || Format == Form::kv8, "4-bit shadows are written before they are read");
 #pragma unroll
     for (unsigned c = 0; c < Count / 4U; ++c) {
         const float4 f = *reinterpret_cast<const float4*>(row + 4U * c);
@@ -103,8 +114,8 @@ __device__ inline void convert_master(const float* row, float (&out)[Count], uns
     }
 }
 
-// Raw shadow operands of one lane: Count 16 = 32 B of halves or 16 B of codes + scale, Count 8 = 16 B of halves or
-// 8 B of codes + scale.
+// Raw shadow operands of one lane: Count 16 = 32 B of halves, 16 B of int8 codes or 8 B of 4-bit codes + scale; Count 8
+// = 16 B of halves, 8 B of int8 codes or 4 B of 4-bit codes + scale (in a.x, a.y).
 template <unsigned Count, Form Format>
 struct RawKv {
     uint4 a, b;
@@ -118,6 +129,16 @@ __device__ inline RawKv<Count, Format> fetch_raw(const ShadowRead& m, std::uint6
         raw.a = *reinterpret_cast<const uint4*>(src);
         if constexpr (Count == 16U)
             raw.b = *reinterpret_cast<const uint4*>(src + 8U);
+    } else if constexpr (cs::four_bit(Format)) {
+        const auto* codes = static_cast<const std::uint8_t*>(value ? m.v : m.k) + (std::size_t(p) * m.width + at) / 2U;
+        if constexpr (Count == 16U) {
+            const uint2 u = *reinterpret_cast<const uint2*>(codes);
+            raw.a.x = u.x;
+            raw.a.y = u.y;
+        } else {
+            raw.a.x = *reinterpret_cast<const unsigned*>(codes);
+        }
+        raw.scale = (value ? m.v_scale : m.k_scale)[std::size_t(p) * (m.width / cs::group) + at / cs::group];
     } else {
         const auto* codes = static_cast<const std::int8_t*>(value ? m.v : m.k) + std::size_t(p) * m.width + at;
         if constexpr (Count == 16U)
@@ -140,6 +161,18 @@ __device__ inline void decode_raw(const RawKv<Count, Format>& raw, float (&out)[
             out[2U * i] = half_value(w[i] & 0xffffU);
             out[2U * i + 1U] = half_value(w[i] >> 16U);
         }
+    } else if constexpr (Format == Form::i4) {
+        const float d = cs::F16::decode(raw.scale);
+        const unsigned w[2] = {raw.a.x, raw.a.y};
+#pragma unroll
+        for (unsigned i = 0; i < Count; ++i)  // sign-extending bit-field extract of nibble i
+            out[i] = cs::Int4G16::decode(int(w[i / 8U] << (28U - 4U * (i % 8U))) >> 28, d);
+    } else if constexpr (Format == Form::fp4) {
+        const float half_scale = cs::bf16_value(raw.scale);
+        const unsigned w[2] = {raw.a.x, raw.a.y};
+#pragma unroll
+        for (unsigned i = 0; i < Count; ++i)
+            out[i] = cs::Fp4G16::decode((w[i / 8U] >> (4U * (i % 8U))) & 15U, half_scale);
     } else {
         const float d = cs::Int8G16::scale_value(raw.scale);
         const unsigned w[4] = {raw.a.x, raw.a.y, raw.a.z, raw.a.w};

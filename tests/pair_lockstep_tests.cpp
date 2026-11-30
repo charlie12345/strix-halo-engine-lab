@@ -1,5 +1,9 @@
 #include "strix/pair/lockstep.hpp"
 #include "strix/pair/handshake.hpp"
+#include "strix/pair/argmax_status.hpp"
+
+#include <cstdint>
+#include <limits>
 
 #include <cstdio>
 #include <cstdlib>
@@ -112,6 +116,48 @@ void test_startup_hello() {
            "bindings can name a wire or split mismatch");
 }
 
+
+// G12: the head argmax collective carries the non-finite status. Healthy rows merge exactly as the R18 rule
+// (larger value, ties -> lower id); a flagged rank's sentinel dominates on both ranks after the same exchange.
+struct Cand { float v; std::uint32_t id; bool bad; };
+
+std::uint32_t merged(const Cand& mine, const Cand& peer) {
+    using namespace strix::pair;
+    // what each rank packs, sends and unpacks (the local id is replaced by the sentinel when flagged)
+    const std::uint64_t wm = argmax_pack(0, mine.id, mine.bad), wp = argmax_pack(0, peer.id, peer.bad);
+    const auto im = static_cast<std::uint32_t>(wm >> 32U), ip = static_cast<std::uint32_t>(wp >> 32U);
+    return argmax_take_peer(mine.v, im, peer.v, ip) ? ip : im;
+}
+
+void test_argmax_nonfinite_status() {
+    using namespace strix::pair;
+    std::uint64_t x = 0x9E3779B97F4A7C15ULL;
+    auto next = [&] { x ^= x << 13U; x ^= x >> 7U; x ^= x << 17U; return x; };
+    for (int k = 0; k < 20000; ++k) {  // healthy pairs: identical to the incumbent rule, symmetric on both ranks
+        const float v0 = static_cast<float>(next() % 64U) * 0.25F, v1 = static_cast<float>(next() % 64U) * 0.25F;
+        const auto i0 = static_cast<std::uint32_t>(next() % 151552U), i1 = static_cast<std::uint32_t>(151552U + next() % 151552U);
+        const std::uint32_t old0 = (v1 > v0 || (v1 == v0 && i1 < i0)) ? i1 : i0;
+        const std::uint32_t old1 = (v0 > v1 || (v0 == v1 && i0 < i1)) ? i0 : i1;
+        const Cand c0{v0, i0, false}, c1{v1, i1, false};
+        if (merged(c0, c1) != old0 || merged(c1, c0) != old1 || old0 != old1) {
+            expect(false, "healthy merge differs from the R18 rule");
+            break;
+        }
+    }
+    const float inf = std::numeric_limits<float>::infinity(), nan = std::numeric_limits<float>::quiet_NaN();
+    const Cand good{1.0F, 7U, false}, big{inf, 3U, false};
+    const Cand flagged[] = {{nan, 5U, true}, {inf, 9U, true}, {-inf, 1U, true}, {0.0F, 0U, true}};
+    for (const Cand& b : flagged) {
+        expect(merged(good, b) == kNonFiniteId && merged(b, good) == kNonFiniteId, "one flagged rank reaches both ranks");
+        expect(merged(big, b) == kNonFiniteId && merged(b, big) == kNonFiniteId, "sentinel beats +inf candidates");
+        expect(merged(b, b) == kNonFiniteId, "both ranks flagged");
+    }
+    const std::uint32_t ok_ids[] = {1U, 2U, 3U}, bad_ids[] = {1U, kNonFiniteId, 3U};
+    expect(!argmax_any_nonfinite(ok_ids, 3), "healthy rows");
+    expect(argmax_any_nonfinite(bad_ids, 3), "one sentinel row");
+    expect(argmax_pack(0x3F800000U, 42U, false) == ((std::uint64_t{42} << 32U) | 0x3F800000U), "healthy word layout unchanged");
+}
+
 }  // namespace
 
 int main() {
@@ -120,6 +166,7 @@ int main() {
     test_ack_mismatch();
     test_same_rank_and_range();
     test_startup_hello();
+    test_argmax_nonfinite_status();
     if (failures) return EXIT_FAILURE;
     std::printf("PASS pair lockstep\n");
     return EXIT_SUCCESS;

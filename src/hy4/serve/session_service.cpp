@@ -5,11 +5,13 @@
 #include "strix/env_flags.hpp"
 #include "strix/gguf_reader.hpp"
 #include "strix/model_family_registry.hpp"
-#include "strix/serve/serial_session_owner.hpp"
+#include "strix/serve/cohort_session.hpp"
+#include "strix/serve/serial_session_service.hpp"
 #include "strix/weight/tensor_map.hpp"
 #include <algorithm>
 #include <charconv>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -59,26 +61,40 @@ const Prepared& prepared(const sv::ServiceSelection& selection) {
     return *p;
 }
 
-class Service final : public sv::SessionService {
-    static sv::ApiConfig api_config(const Prepared& p) {
-        sv::ApiConfig config;
-        bind_api(config, p.options, p.pack);
-        config.status_slots = 1;
-        config.strict_context_limit = true;
-        return config;
-    }
+sv::ApiConfig api_config(const Prepared& p) {
+    sv::ApiConfig config;
+    bind_api(config, p.options, p.pack);
+    config.status_slots = p.options.slots;
+    config.strict_context_limit = true;
+    return config;
+}
 
+class CohortService final : public sv::SessionService {
     SessionAssets assets_;
     sv::GenerationQueue queue_;
-    sv::SerialSessionOwner owner_;
+    sv::CohortSession cohort_;
     sv::ApiService api_;
-public:
-    Service(const Prepared& p, SessionAssets assets)
-        : assets_(std::move(assets)), owner_(queue_, *assets_.engine),
-          api_(api_config(p), sv::ApiTokenizerBinding(assets_.tokenizer), queue_, assets_.engine->context_tokens(), false) {}
 
-    sv::SessionRuntime& runtime() override { return owner_.runtime(); }
-    void handle(const sv::HttpRequest& r, sv::HttpResponseWriter& w) override { api_.handle(r, w); }
+public:
+    CohortService(const Prepared& p, SessionAssets assets)
+        : assets_(std::move(assets)), queue_(std::max(64U, p.options.slots)),
+          cohort_(queue_, *assets_.cohort, assets_.cohort_config, [vocab = assets_.vocab](const sv::GenerationJob& job) {
+              if (job.copy_rows) throw std::invalid_argument("hy4_flash slots do not support copy_rows");
+              if (job.window_rows) throw std::invalid_argument("hy4_flash slots do not support window_rows");
+              if (job.prompt.size() < 2U ||
+                  (vocab != 0U && std::ranges::any_of(job.prompt, [vocab](auto id) { return id >= vocab; })))
+                  throw std::invalid_argument("invalid hy4_flash prompt");
+          }),
+          api_(api_config(p), sv::ApiTokenizerBinding(assets_.tokenizer), queue_, assets_.context_tokens,
+               assets_.cohort->supports_final_logits()) {}
+
+    sv::SessionRuntime& runtime() override { return cohort_.runtime(); }
+    void configure_listener(sv::HttpServerConfig& config) const override {
+        config.max_connections = std::max(config.max_connections, 2U * assets_.cohort->lanes());
+    }
+    void handle(const sv::HttpRequest& request, sv::HttpResponseWriter& response) override {
+        api_.handle(request, response);
+    }
 };
 
 }  // namespace
@@ -110,9 +126,15 @@ Options parse_options(std::span<const std::string> arguments) {
         else if (a == "--dfly") {
             o.dfly = value();
             if (o.dfly.empty()) throw std::invalid_argument("--dfly takes FILE, beside or off");
+        } else if (a == "--slots") {
+            o.slots = number<std::uint32_t>(a, value());
+            if (o.slots == 0U) throw std::invalid_argument("--slots must be >= 1");
+            o.slots_given = true;
         } else if (a == "--help" || a == "-h") o.help = true;
         else throw std::invalid_argument("unknown hy4_flash option: " + a + " (see --help)");
     }
+    if (o.slots > 1U && !o.dfly.empty() && o.dfly != "off")
+        throw std::invalid_argument("--dfly FILE or beside requires --slots 1");
     return o;
 }
 
@@ -158,6 +180,7 @@ sv::Json effective_config(const Options& options, const PackFacts& pack) {
     values.set("ctx", entry(sv::Json(ctx), options.ctx_given && options.ctx ? "cli" : pack.context_length ? "pack" : "unresolved"));
     values.set("max_tokens", entry(sv::Json(std::uint64_t{options.max_tokens}), origin(options.max_tokens_given, "builtin")));
     values.set("model_id", entry(sv::Json(options.model_id), origin(options.model_id_given, "builtin")));
+    values.set("slots", entry(sv::Json(std::uint64_t{options.slots}), origin(options.slots_given, "builtin")));
     auto dialect = sv::Json::object();
     dialect.set("suffix", sv::Json(pack.dialect.suffix));
     dialect.set("efforts", strings(pack.dialect.efforts));
@@ -191,7 +214,8 @@ sv::Json effective_config(const Options& options, const PackFacts& pack) {
         serve_only.push(std::move(l));
     };
     lever("bind/port/api_key", "strix-serve shell options (before --): listener and authentication only, no effect on tokens");
-    lever("http_slots", "one shared session owner serializes generation requests");
+    lever("http_slots", options.slots > 1U ? "requests share the packed slot cohort"
+                                            : "one shared session owner serializes generation requests");
 
     auto out = sv::Json::object();
     out.set("family", sv::Json(kFamily));
@@ -211,7 +235,8 @@ sv::Json effective_config(const Options& options, const PackFacts& pack) {
     speculation.set("enabled", sv::Json(decision.enabled));
     speculation.set("source", sv::Json(std::string(decision.source)));
     speculation.set("exact", sv::Json(true));
-    const auto block = ::strix::hy4::resolve_block_drafter(options.dfly, options.gguf, decision.enabled);
+    const auto block = ::strix::hy4::resolve_block_drafter(
+        options.slots > 1U ? "off" : options.dfly, options.gguf, decision.enabled);
     speculation.set("mtp", sv::Json(decision.enabled && pack.next_token_block && draft_data::mtp));
     speculation.set("lookup", sv::Json(decision.enabled && draft_data::lookup));
     speculation.set("block_source", sv::Json(std::string(::strix::spec::drafter_source_name(block.source))));
@@ -249,6 +274,7 @@ const char* usage() {
            "  --prompt-rows N --head-q8 0|1  explicit profile overrides\n"
            "  --no-mtp                  plain decode instead of the exact speculative default (also STRIX_MTP=0)\n"
            "  --dfly FILE|beside|off    override automatic DFly2 discovery beside the pack\n"
+           "  --slots N                 concurrent requests on one forward (default 1; N > 1: MTP chain per lane, no DFly2)\n"
            "  --print-effective-config  print the effective values and the serve-only levers, then exit\n";
 }
 
@@ -294,8 +320,11 @@ void install_session_service(sv::ServiceFactories& factories, SessionAssetLoader
         q.phase = md::Phase::decode;
         md::admit(resolve_pair_placement(s.description, q), md::Executor::engine);
         auto assets = loader(p.options, p.pack);
-        if (!assets.engine || !assets.tokenizer) throw std::logic_error("incomplete Hy4 serve assets");
-        return std::make_unique<Service>(p, std::move(assets));
+        if ((!assets.engine && !assets.cohort) || !assets.tokenizer)
+            throw std::logic_error("incomplete Hy4 serve assets");
+        if (assets.cohort) return std::make_unique<CohortService>(p, std::move(assets));
+        return std::make_unique<sv::SerialSessionService>(api_config(p), std::move(assets.tokenizer),
+                                                          std::move(assets.engine));
     };
     factories.install(kFamily, std::move(f));
     register_family();  // a program serving hy4_flash admits its packs

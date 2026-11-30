@@ -263,6 +263,9 @@ void half_cut_checks() {
     for (int layer = 0; layer < 48; ++layer) json += (layer ? ",\"" : "\"") + std::to_string(layer) + "\":0.5";
     const auto parsed = parse_costs(json + "}}]}", 32768);
     require(parsed.has_attention && parsed.attention[47] == 0.5 && choose_cut(parsed, legal, legal_half).half);
+    require(parsed.causal_ms_per_pair == 0.0);
+    const auto causal = parse_costs(json + "},\"causal_ms_per_pair\":0.0001}]}", 32768);
+    require(causal.causal_ms_per_pair == 0.0001);
     bool rejected = false;
     try { (void)parse_costs(json + ",\"48\":1}}]}", 32768); } catch (const std::invalid_argument&) { rejected = true; }
     require(rejected);
@@ -325,6 +328,15 @@ void route_checks() {
     costs.has_transfer = false;
     const auto layer_only = resolve_pair_route(8192, 8192, nullptr, &costs, cut, true, true);
     require(std::string_view(layer_only.policy) == "length" && layer_only.route.prefix == 8192U);
+    costs.causal_ms_per_pair = 0.0001;
+    const auto base_long = length(43008, 16384);
+    const auto causal_long = resolve_pair_route(43008, 16384, nullptr, &costs, cut, true, true);
+    require(std::string_view(causal_long.policy) == "length-causal" && causal_long.chunk.rows < base_long.chunk.rows);
+    require(causal_long.route.prefix == 43008U && causal_long.model.pipeline_ms > base_long.model.pipeline_ms);
+    const auto causal_fixed = resolve_pair_route(43008, 16384, "4096", &costs, cut, true, true);
+    require(causal_fixed.chunk.rows == 4096U && std::string_view(causal_fixed.chunk.reason) == "explicit");
+    const auto causal_off = resolve_pair_route(43008, 16384, nullptr, &costs, cut, false, true);
+    require(std::string_view(causal_off.policy) == "fixed");
     // Defaults: the length policy from 8,192 context tokens, single-route tiles always; "0"/"1" override.
     namespace lv = strix::lever;
     require(!lv::select(chunk_policy_lever, {0U, 4096U, 0U}, nullptr).on);

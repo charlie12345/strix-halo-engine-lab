@@ -6,7 +6,8 @@
 #include <stdexcept>
 
 namespace strix::minimax::assets {
-std::map<std::string, std::filesystem::path> pack_weight_map(const std::filesystem::path& dir, LoaderSnapshot* snapshot) {
+namespace {
+weight::SafetensorsManifest manifest(const std::filesystem::path& dir, LoaderSnapshot* snapshot) {
     // Optional deployment contract; legacy correct packs need no new file.
     const auto contract = dir / "minimax-m3.1-flash.toml";
     if (description::check_enabled() && std::filesystem::exists(contract)) {
@@ -19,9 +20,13 @@ std::map<std::string, std::filesystem::path> pack_weight_map(const std::filesyst
     }
     const auto index = dir / "model.safetensors.index.json";
     Input in(index, snapshot);
+    return weight::read_safetensors_manifest(in, index.string());
+}
+}  // namespace
+
+std::map<std::string, std::filesystem::path> pack_weight_map(const std::filesystem::path& dir, LoaderSnapshot* snapshot) {
     std::map<std::string, std::filesystem::path> out;
-    for (const auto& [name, shard] : weight::read_safetensors_weight_map(in, index.string()))
-        out.emplace(name, dir / shard);
+    for (const auto& [name, shard] : manifest(dir, snapshot).weights) out.emplace(name, dir / shard);
     return out;
 }
 std::vector<std::filesystem::path> pack_files(const std::filesystem::path& dir, LoaderSnapshot* snapshot) {
@@ -30,6 +35,16 @@ std::vector<std::filesystem::path> pack_files(const std::filesystem::path& dir, 
     for (const auto& [name, path] : pack_weight_map(dir, snapshot)) {
         (void)name;
         if (seen.insert(path).second) out.push_back(path);
+    }
+    return out;
+}
+std::vector<weight::PackShard> pack_shards(const std::filesystem::path& dir, LoaderSnapshot* snapshot) {
+    const auto spec = manifest(dir, snapshot);
+    std::vector<weight::PackShard> out;
+    std::set<std::string> seen;
+    for (const auto& [tensor, name] : spec.weights) {
+        (void)tensor;
+        if (seen.insert(name).second) out.push_back(spec.shard(dir, name));
     }
     return out;
 }

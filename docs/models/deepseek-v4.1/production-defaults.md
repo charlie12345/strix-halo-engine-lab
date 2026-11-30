@@ -9,7 +9,7 @@ deployment's environment (pack paths), listed below.
 | setting | default | off | effect (P17.1 campaign) |
 |---|---|---|---|
 | `STRIX_DS41_PREPARED_LOAD` | discover exact matching per-node pack ([layout and preparation](prepared-load.md)) | `=0`; explicit directory overrides discovery | R1 tokens identical; default discovery vs `=0` whole-run wall -22.1 s mean (66.0 -> 43.8 s; explicit directory -20.6 s), fresh-process ABBA x2, two Strix Halo nodes, production identity, TP packed accepted on both ranks (72 GiB/node) |
-| step rows (`[speculation] default_rows` in the model TOML) | 8 rows per `BatchForward` step over every request (one request's segment, a DSpark window included, stays at 8); `forward_rows = 16` is the widest step | `STRIX_DS41_BATCH_ROWS16=1` (16 rows) | 16 rows: bit-exact, served C8 FAST about 3 % slower (the drafter runs for all eight requests, few windows bought); B=1 equal |
+| step rows (`[drafter.policy] default_rows` in the model TOML) | 8 rows per `BatchForward` step over every request (one request's segment, a DSpark window included, stays at 8); `forward_rows = 16` is the widest step | `STRIX_DS41_BATCH_ROWS16=1` (16 rows) | 16 rows: bit-exact, served C8 FAST about 3 % slower (the drafter runs for all eight requests, few windows bought); B=1 equal |
 | `STRIX_DS41_BATCH_SEGMENTS` | on (any step row count) | `=0` | batch N=8 +9 % |
 | `STRIX_DS41_TP_DOWN` | on (the expert-TP down, width 1152 only) | `=0` | R6 window -3 %, batch N=8 +1.6 % |
 | `STRIX_DS41_EXPERT_ROWS` | on: routed IQ2_XXS gate/up and Q2_K down hold every weight group of a wave in registers across the staged-row parts | `=0` | same bits (rank in-process ABA, both ranks: R1 tokens + logits slice, window tokens, attention state). EP decode (the serve identity): R1 -0.16 % [-0.060, -0.031 ms], R6 -1.43 % [-1.001, -0.524 ms], 4/4 faster; expert-TP decode: R1 +0.03 % (neutral), R6 -0.39 % (3/3 faster) |
@@ -199,7 +199,7 @@ arithmetic identity is separate from the import protocol and requires its own qu
 Use the same `--profile exact|fast|turbo` on both ranks. `exact` (also `default`)
 keeps the production arithmetic above. FAST (the implicit model preset) selects the D1
 prefill composition, per request, for prompts of 4,096-8,192 and 8,193-32,768 tokens on
-the gfx1151 pair with one lane, and, on top of an admitted D1 request of 4,096-8,192
+the gfx1151 pair with one lane, and, on top of an admitted D1 request of 8,128-8,192
 tokens, the bounded decoder replay R=512. Held-out gate v2 passed for D1 in the 8K and
 32K classes and for D1 + R512 in the 8K class (R=256 failed FAST and stays explicit
 only; the 32K replay row waits for its gate); the timing receipts are pair prefill CLI runs at 8,128 / 8,192 and 32,768 tokens

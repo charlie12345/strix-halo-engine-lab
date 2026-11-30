@@ -76,6 +76,17 @@ struct MiniPreparedHipBackend : attn_core::PreparedGqaRowsDevice<MiniPreparedGqa
         return core::for_each_bf16_projection_group<core::fma_rows::kGroupMax>(views, success, launch);
     }
 
+    static bool grouped_linear_enabled() {
+        static const bool enabled = strix::envcfg::flag(
+            "STRIX_INK_HIP_GROUP_QKV", false, strix::EnvFlagMatch::exact);
+        return enabled;
+    }
+    std::optional<Status> try_grouped_linear(
+        unsigned width, std::span<const core::InputRowProjection<MiniAttentionLinear>> members) const {
+        if (!grouped_linear_enabled() || !core::fma_rows::image_routes_device_qualified(stream)) return std::nullopt;
+        return core::fma_rows::try_enqueue_bf16_wide_row(width, members, kVocabulary, stream);
+    }
+
     Status rms_values(float* value, unsigned rows) const {
         // Ordered operands: the bits of the grouped glue's value norm, NaN payloads included (prepared_gqa.hpp).
         return enqueue_mini_hip_rms<ops::norm::Bf16OrderedOperandsTraits>(

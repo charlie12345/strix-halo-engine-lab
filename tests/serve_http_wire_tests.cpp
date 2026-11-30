@@ -3,6 +3,7 @@
 // error, a slow peer is cut off by one total deadline, and the body buffer follows the bytes received. The Qwen
 // service's request body reader (qwen_prefill_request.hpp) refuses malformed bodies with an exception.
 #include "strix/serve/http_wire.hpp"
+#include "strix/serve/prefill_admission.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -14,10 +15,13 @@
 #include <vector>
 
 #ifndef _WIN32
+#include <cerrno>
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <utility>
 #include "qwen_prefill_request.hpp"
 #endif
 #include "qwen_prefill_request.hpp"
@@ -206,7 +210,7 @@ void test_high_descriptor() {
     const int high = ::fcntl(pair.a, F_DUPFD, 1200);
     CHECK(high >= 1200);
     CHECK(!strix::serve::wire_wait_readable(high, 10));
-    CHECK(::send(pair.b, "x", 1, 0) == 1);
+    CHECK(::write(pair.b, "x", 1) == 1);
     CHECK(strix::serve::wire_wait_readable(high, 1000));
     char c = 0;
     CHECK(strix::serve::wire_recv(high, &c, 1, 100) == 1 && c == 'x');
@@ -214,25 +218,32 @@ void test_high_descriptor() {
     ::close(high);
 }
 
-// Qwen service reader over a real socket pair. 
-std::string qwen_read(const std::string& wire, std::size_t max_body, strix::serve::HttpWireMessage& m, bool close_after = true,
-                      int deadline_ms = 60000) {
+// Qwen service reader over a real socket pair. The fixture owns the writer
+// endpoint, so closing it delivers EOF without needing socket shutdown.
+std::string qwen_read(const std::string& wire, std::size_t max_body, strix::serve::HttpWireMessage& m) {
     Pair pair;
-    std::thread writer([&] {
+    if (pair.b < 0) throw std::runtime_error("test socketpair failed");
+    const int flags = ::fcntl(pair.b, F_GETFL);
+    if (flags < 0 || ::fcntl(pair.b, F_SETFL, flags | O_NONBLOCK) < 0)
+        throw std::runtime_error("set HTTP test writer nonblocking");
+    std::jthread writer([&](std::stop_token stop) {
+        const int peer = std::exchange(pair.b, -1);
         std::size_t off = 0;
-        while (off < wire.size()) {
-            const auto k = ::send(pair.b, wire.data() + off, std::min<std::size_t>(wire.size() - off, 1U << 16U), MSG_NOSIGNAL);
+        while (off < wire.size() && !stop.stop_requested()) {
+            const auto k = ::write(peer, wire.data() + off, std::min<std::size_t>(wire.size() - off, 1U << 16U));
+            if (k < 0 && errno == EINTR) continue;
+            if (k < 0 && errno == EAGAIN) {
+                pollfd ready{peer, POLLOUT, 0};
+                (void)::poll(&ready, 1, 10);
+                continue;
+            }
             if (k <= 0) break;
             off += static_cast<std::size_t>(k);
         }
-        if (close_after) ::shutdown(pair.b, SHUT_WR);
+        ::close(peer);
     });
     std::string carry;
-    const std::string err = strix::serve::wire_read_message(pair.a, m, max_body, false, carry, deadline_ms);
-    ::shutdown(pair.a, SHUT_RDWR);
-    ::shutdown(pair.b, SHUT_RDWR);
-    writer.join();
-    return err;
+    return strix::serve::wire_read_message(pair.a, m, max_body, false, carry, 60000);
 }
 
 void test_qwen_reader() {
@@ -284,14 +295,13 @@ void test_qwen_reader() {
         Pair pair;
         std::atomic<bool> stop{false};
         std::thread writer([&] {
-            for (const char ch : trickle) if (::send(pair.b, &ch, 1, MSG_NOSIGNAL) != 1) return;
-            while (!stop.load()) { if (::send(pair.b, "a", 1, MSG_NOSIGNAL) != 1) return; std::this_thread::sleep_for(20ms); }
+            for (const char ch : trickle) if (::write(pair.b, &ch, 1) != 1) return;
+            while (!stop.load()) { if (::write(pair.b, "a", 1) != 1) return; std::this_thread::sleep_for(20ms); }
         });
         std::string carry;
         const std::string err = strix::serve::wire_read_message(pair.a, m, cap, false, carry, 300);
         const auto took = std::chrono::steady_clock::now() - begin;
         stop = true;
-        ::shutdown(pair.a, SHUT_RDWR);
         writer.join();
         CHECK(err == "request timed out");
         CHECK(took < 2000ms);
@@ -340,6 +350,27 @@ void test_qwen_prefill_request() {
 }
 
 // A slow request is answered 408, an oversized body 413 and an oversized header 431; every other error 400.
+void test_pair_prefill_decline() {
+    using strix::serve::Json;
+    using strix::serve::PrefillAdmission;
+    PrefillAdmission admission;
+    admission.requested = 8192;
+    admission.admitted = 4096;
+    admission.ranks[0] = {8192, 118ULL << 30U};
+    admission.ranks[1] = {4096, 102ULL << 30U};
+    auto reply = strix::serve::parse_json(R"({"declined_levers":[{"lever":"previous"}]})");
+    admission.record_decline(reply, "pf_wmma");
+    const auto* declines = reply.find("declined_levers");
+    CHECK(declines && declines->size() == 2U);
+    if (!declines || declines->size() != 2U) return;
+    const auto& reason = declines->as_array()[1];
+    CHECK(reason.dump() == R"({"lever":"pf_wmma","reason":"pair-prefill-row-capacity","requested_rows":8192,"admitted_rows":4096,"limiting_ranks":[{"rank":1,"admitted_rows":4096,"mem_available_gib":102}]})");
+    admission.admitted = 8192;
+    reply = Json::object();
+    admission.record_decline(reply, "pf_wmma");
+    CHECK(!reply.find("declined_levers"));
+}
+
 void test_error_status() {
     using strix::serve::http_wire_error_status;
     CHECK(http_wire_error_status("request timed out") == 408);
@@ -360,6 +391,7 @@ void test_error_status() {
 
 int main() {
     test_qwen_prefill_request();
+    test_pair_prefill_decline();
     test_error_status();
     test_head_table();
     test_close_response_head();

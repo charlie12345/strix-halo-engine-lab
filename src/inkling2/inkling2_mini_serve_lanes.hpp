@@ -6,6 +6,8 @@
 #include "inkling2_mini_drafters.hpp"
 #include "strix/serve/fixed_kv_cohort.hpp"
 
+#include <algorithm>
+#include <cstdio>
 #include <cstdint>
 #include <limits>
 #include <optional>
@@ -59,6 +61,44 @@ public:
     [[nodiscard]] bool ready(std::uint32_t lane) const override {
         return lane == 0U && decoder_.slot0_taps_complete();
     }
+    [[nodiscard]] bool round_drafts() const override {
+        return decoder_.cohort_draft_tap_rows() != 0U && dspark_ && !dspark_->failed() && !round_declined_;
+    }
+
+    void propose_round(std::span<const serve::CohortProposal> lanes) override {
+        for (auto& ids : round_proposals_) ids.clear();
+        if (!round_drafts()) return;
+        for (const auto& lane : lanes) {
+            if (lane.output != serve::CohortOutput::greedy ||
+                !decoder_.cohort_draft_ready(lane.lane, lane.position)) continue;
+            if (round_proposals_.size() <= lane.lane) round_proposals_.resize(std::size_t{lane.lane} + 1U);
+            auto& ids = round_proposals_[lane.lane];
+            try {
+                if (dspark_->start_slot(lane.lane, lane.pending, static_cast<std::uint32_t>(lane.position)))
+                    dspark_->draft({}, lane.room, ids);
+                if (!ids.empty() && lane.lane != 0U && !reported_round_drafts_) {
+                    reported_round_drafts_ = true;
+                    std::fprintf(stderr, "Inkling CUDA mixed DSpark slot=%u position=%llu offered=%zu\n",
+                                 lane.lane, static_cast<unsigned long long>(lane.position), ids.size());
+                }
+            } catch (const std::runtime_error& error) {
+                round_declined_ = true;
+                std::fprintf(stderr, "Inkling CUDA mixed DSpark stopped: %s\n", error.what());
+                break;
+            }
+        }
+    }
+
+    void propose(std::uint32_t lane, std::uint32_t room, std::vector<std::uint32_t>& ids,
+                 std::vector<double>& probability) override {
+        ids.clear();
+        probability.clear();
+        if (lane >= round_proposals_.size()) return;
+        const auto& offered = round_proposals_[lane];
+        const auto take = static_cast<std::ptrdiff_t>(std::min<std::size_t>(room, offered.size()));
+        ids.assign(offered.begin(), offered.begin() + take);
+    }
+
     [[nodiscard]] const char* drafters_name() const noexcept {
         return dspark_ && dflash_ ? "dspark+dflash2 (selector)" : dflash_ ? "dflash2" : "dspark";
     }
@@ -69,7 +109,6 @@ private:
         if (!ready(lane) || position > std::numeric_limits<std::uint32_t>::max())
             return false;
         if (decoder_.slot0_sequence() != sequence_) {
-            if (dspark_) dspark_->restart_sequence();
             if (dflash_) dflash_->restart_sequence();
             sequence_ = decoder_.slot0_sequence();
         }
@@ -79,7 +118,10 @@ private:
     MiniResidentDecoder& decoder_;
     std::optional<MiniResidentDSpark> dspark_;
     std::optional<MiniResidentDFlash> dflash_;
+    std::vector<std::vector<std::uint32_t>> round_proposals_;
     bool block_wins_ties_;
+    bool round_declined_ = false;
+    bool reported_round_drafts_ = false;
     std::uint64_t sequence_ = 0;  // the slot-0 sequence the drafters' context was projected for (0: none yet)
 };
 

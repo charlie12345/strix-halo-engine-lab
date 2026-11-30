@@ -41,10 +41,12 @@ struct MiniServeOptions {
     // Held-back route: rows the decoder load retries at when the implicit chunk's device workspaces are refused
     // (mini_served_prefill_fallback_rows, serve::load_with_chunk_ladder); 0 = no retry.
     unsigned prefill_fallback_rows = 0;
-    // Decode form flags of a CUDA server (--packed-decode / --grouped-decode, mini_served_packed_decode); a HIP server
-    // refuses them.
+    // Admitted explicit decode form, resolved before native loading.
     bool packed_decode_flag = false;
     bool grouped_decode_flag = false;
+    unsigned prefill_rows_decoding = 0;
+    std::optional<double> prefill_gap_ms;
+    std::optional<double> prompt_share;
     std::uint64_t kv_bytes = 0;
     MiniWeightOptions weight_options;
     profile::Name tier = profile::Name::standard;
@@ -70,14 +72,18 @@ struct MiniServeOptions {
     // Speculation (kMiniSpeculation, or an explicit --speculation off|auto): requested, and admitted. An admitted
     // speculation runs the shared lone-lane speculator on either backend (mini_served_lane_speculation: the command
     // line's speculator step while one lane is live, the model's DSpark sidecar on slot 0's taps).
+    // An explicit --dflash DIR selects only that block drafter for the served lane.
+    std::string dflash;
     bool speculation_requested = false;
     bool speculation = false;
-    // The resolved backend's [speculation.probe_loss] row (mini_probe_loss), the command line's value for that backend.
+    // The resolved backend's [drafter.policy.probe_loss] row (mini_probe_loss), the command line's value for that backend.
     double probe_loss = 0.0;
-    // The resolved backend's [speculation.lane_max_live] row (mini_served_lane_max_live): live lanes up to which a lane
+    // The resolved backend's [drafter.policy.lane_max_live] row (mini_served_lane_max_live): live lanes up to which a lane
     // speculates; the cohort's lanes cap it.
     std::uint32_t lane_max_live = UINT32_MAX;
     MiniSpeculationPolicy speculation_policy{};  // the resolved rule (mini_speculation_line)
+    // SCL as the command line resolves it (quality::scl::resolve over mini_scl_defaults); the served cohort declines it.
+    quality::scl::Params scl{};
 };
 
 // The served speculation field of the startup and model lines: off, auto, or declined (requested, not admitted).
@@ -165,6 +171,12 @@ constexpr bool mini_served_tall_chunk_admitted(bool hip, profile::Name tier, boo
            !decode_only_image && context > kMiniServedHeldBackChunk;
 }
 
+// On the HIP CLI route a server reservation only sizes the resident workspaces.
+inline MiniPromptExecution mini_served_prompt_execution(MiniPromptExecution resident, bool hip_cli_route,
+                                                        std::uint64_t tokens, std::uint64_t positions) {
+    return hip_cli_route && positions != 0U ? mini_request_prompt_execution(resident, tokens, positions) : resident;
+}
+
 // Grouped prompt service policy: waiting whole prompts of up to one admitted chunk share a group work of at most
 // kMiniGroupPasses chunks of rows (the decoder's capacity decides where it may run: the EXACT BF16 tile rows of the served
 // route, serve::PrefillGroupCapacity). On by default; STRIX_SERVE_PREFILL_GROUP=0 serves every prompt alone again,
@@ -199,9 +211,13 @@ inline serve::CohortConfig mini_serve_scheduling(unsigned chunk, serve::PromptPi
 
 // A request can use the shared lane speculator at every admitted cohort size, with the model's per-regime row cap.
 inline serve::CohortConfig::LaneSpeculation mini_served_lane_speculation(bool windows, double probe_loss,
-                                                                      std::uint32_t lanes) {
+                                                                      std::uint32_t lanes,
+                                                                      std::uint32_t window_rows = kMiniMaxVerifyRows) {
     if (!windows) return {};
-    serve::CohortConfig::LaneSpeculation out{true, lanes, kMiniMaxVerifyRows, probe_loss, true, mini_served_draft_by_live()};
+    auto draft_by_live = mini_served_draft_by_live();
+    if (window_rows > kMiniMaxVerifyRows && !draft_by_live.empty())
+        draft_by_live.front() = window_rows - 1U;
+    serve::CohortConfig::LaneSpeculation out{true, lanes, window_rows, probe_loss, true, std::move(draft_by_live)};
     // Each speculating lane is a forward of its own (one staged window at a time): the shared decoder measures, per
     // live lane count, whether the lanes' windows or the cohort round emit more ids per ms.
     out.select_by_live = lanes > 1U;

@@ -793,7 +793,7 @@ int run(int argc, char** argv) {
             strix::hy4::speculation(spec_run).enabled && rows != 0U && (o.verify_rows == 0U || o.verify_rows == hr::kMaxVerifyRows) &&
             tp_trip_us == 0.0 && !tp_force && verify_seeds.empty() && tp_rates.empty() &&
             strix::envcfg::flag("STRIX_TP_CHANNEL", true) && strix::envcfg::flag("STRIX_HY4_TP_JOIN_BF16", true) &&
-            strix::envcfg::flag("STRIX_HY4_TP_DRAFT", true) && strix::envcfg::flag("STRIX_HY4_ROWS_EXPERT_UNION", true);
+            strix::envcfg::flag("STRIX_HY4_TP_DRAFT", true) && hr::expert_union_enabled();
         std::optional<md::BandReceipt> receipt;
         if (!pair_receipt.empty()) receipt = md::load_band_receipt(pair_receipt);
         const auto layout = compatible ? strix::hy4::tensor_layout(native->resolution, rows) : std::string{};
@@ -812,6 +812,8 @@ int run(int argc, char** argv) {
             if (!stage_route || o.depth != 0 || rows == 0U)
                 throw std::invalid_argument("tensor placement needs a whole model, windows and no stage overrides");
             if (tp_rates.empty()) for (const auto& node : topology.nodes) tp_rates.push_back(node.memory_gbytes_ps);
+            // A topology without read rates (the default two-node declaration): the form's equal expert shares.
+            if (std::any_of(tp_rates.begin(), tp_rates.end(), [](double g) { return !(g > 0.0); })) tp_rates.assign(2U, 1.0);
             (void)strix::pair::tp::rank_rates({}, tp_rates, 2U);
             layer_pair = false;
             tp_rank = static_cast<int>(rank);
@@ -970,7 +972,7 @@ int run(int argc, char** argv) {
         const std::uint64_t flags = (spec_on ? 4U : 0U) | (channel ? 8U : 0U) |
             (strix::envcfg::flag("STRIX_HY4_TP_JOIN_BF16", true) ? 16U : 0U) |
             (strix::envcfg::flag("STRIX_HY4_TP_DRAFT", true) ? 32U : 0U) |
-            (strix::envcfg::flag("STRIX_HY4_ROWS_EXPERT_UNION", true) ? 64U : 0U) |
+            (hr::expert_union_enabled() ? 64U : 0U) |
             (tp_force ? 128U : 0U) | (opened.direct ? 256U : 0U);
         agree_hy4_pair(*opened.host, static_cast<std::uint32_t>(tp_rank), pair_vote, profile.fingerprint(), pair_model_identity, o, prompt,
                        gen, repeat, 0U, flags, tp_trip_us, tp_rates, teacher);

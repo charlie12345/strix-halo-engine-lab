@@ -1,6 +1,6 @@
 // Host harness for verbatim production scheduling/lifecycle blocks. Device work is
 // represented by recorded admissions/outcomes; this does not qualify GPU numerics.
-#include "strix/spec/drafting.hpp"
+#include "strix/spec/selector/drafting.hpp"
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>

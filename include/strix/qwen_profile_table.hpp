@@ -21,7 +21,9 @@ inline constexpr Lever table[] = {
      .kind = Kind::bit_changing, .ready = {true, false, true, true}, .runnable = {false, true, false, true},
      .target = "rel<f>[n] | topp<f>[n] | cap<k>[n]", .off = "off",
      .source = "RoutePrune: cap9 keeps the 9 heaviest routes of each row; changes logits. "
-               "TURBO applies it only where a workload speed receipt over FAST covers the regime (ladder_rows: gfx1151 prefill bands); quality: composite at 8K KL 0.00528, top-1 0.9707, dNLL +0.0050 vs EXACT", .identity = {{{"off", "v1"}, {"rel0.02", "route-prune-v1"}, {"cap9", "route-prune-v1"}}}},
+               "TURBO applies it only in regimes with a speed receipt over FAST. "
+               "Qwen Flash gfx1151: paired timings with MTP off at 8193 and 32768 tokens did not establish a speedup; "
+               "the earlier 8K quality receipt does not qualify this band.", .identity = {{{"off", "v1"}, {"rel0.02", "route-prune-v1"}, {"cap9", "route-prune-v1"}}}},
     {.name = "gdn_fp16_chunk", .env = "STRIX_QPF2K_GDN_FP16_CHUNK", .option = "--gdn-fp16-chunk",
      .value = {"", "1", ""}, .builtin = "0",
      .kind = Kind::bit_changing, .ready = {true, false, true}, .runnable = {false, true, false},

@@ -69,11 +69,8 @@ std::shared_ptr<const HipQwenRouterBf16> load_hip_qwen_router_bf16(const MappedM
         owner->copies.push_back({original, device, bytes, next_uma_owner_view_identity()});
         for (std::uint64_t offset = 0; offset < bytes; ) {
             const auto count = std::min<std::uint64_t>(staging.size(), (bytes - offset) / 2U);
-            for (std::uint64_t j = 0; j < count; ++j) {
-                std::uint32_t bits;
-                std::memcpy(&bits, source + offset * 2U + j * 4U, 4U);
-                staging[j] = static_cast<std::uint16_t>(bits >> 16U);
-            }
+            weight::copy_bf16_storage({source + offset * 2U, static_cast<std::size_t>(count * 4U)},
+                                      std::span(staging).first(static_cast<std::size_t>(count)));
             hip_check(hipMemcpy(static_cast<unsigned char*>(device) + offset, staging.data(), count * 2U,
                 hipMemcpyHostToDevice), "router BF16 upload");
             offset += count * 2U;

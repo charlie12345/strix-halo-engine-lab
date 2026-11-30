@@ -87,6 +87,23 @@ public:
     // Positions [pos0, pos0 + n) of `slot` (prefill, chunked by max_rows); returns the greedy next token after the last
     // row (identical on both ranks).
     std::uint32_t prefill(std::uint32_t slot, std::span<const std::uint32_t> tokens, std::uint64_t pos0);
+    // Whole prompts of several slots as grouped prefill units (serve multi-slot prompt prefill): units of at most
+    // prefill_slots_width() members run layer-interleaved like the chunks of one long prompt (each member's kernels get
+    // the arguments of its own prefill(): rows, slot, positions; the routed experts of a unit in one group-wide call that
+    // keeps every member's split classes), then ONE head call over the members' last rows (the decode step's head form;
+    // its score rows are the members in order, read like a step's rows). Each member's caches and greedy id are those of
+    // prefill(slot, tokens, pos0). Members: 2..8, distinct slots, 1..max_rows rows each, outside the INT4 regime; a
+    // collective call (both ranks, same members). No open resumable prefill.
+    struct PrefillMember {
+        std::uint32_t slot = 0;
+        std::span<const std::uint32_t> tokens;
+        std::uint64_t pos0 = 0;
+    };
+    std::vector<std::uint32_t> prefill_slots(std::span<const PrefillMember> members);
+    // Members of one multi-slot unit (the interleaved prefill group width; 0 = no multi-slot unit under this
+    // configuration: no interleaved exchange, profiling, FP32 prefill, prompt-output checks) and the rows of a member.
+    [[nodiscard]] unsigned prefill_slots_width() const;
+    [[nodiscard]] std::uint64_t prefill_slots_member_rows() const;
     // One decode step of up to 8 rows; rows of one slot must have consecutive ascending positions (a verify window:
     // each row sees the rows before it, exactly as if they had been decoded one by one). Returns each row's greedy token.
     std::vector<std::uint32_t> step(std::span<const Row> rows);

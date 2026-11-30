@@ -1,6 +1,7 @@
 #include "strix/cli/cli.hpp"
 #include "strix/build_info.hpp"
 #include "strix/profile/all_on.hpp"
+#include "strix/profile/loop.hpp"
 #include "detail.hpp"
 
 #include <algorithm>
@@ -16,8 +17,8 @@ constexpr std::string_view usage =
     "       strix support [--family F] [--backend B] [--state S] [--json]\n"
     "       strix models list [--json] | inspect MODEL [--json]\n"
     "       strix plan MODEL --context N [--devices FILE] --json\n"
-    "       strix run|serve [--model] MODEL [--profile exact|fast|turbo] [--backend hip|cuda]\n"
-    "             [--asset PATH] [--device-count N] [--placement single|replica|layers|tensor|speculation]\n"
+    "       strix run|serve [--model] MODEL [--profile exact|fast|quality|turbo] [--loop off|N|auto] [--loop-exit off|on] [--backend hip|cuda]\n"
+    "             [--asset PATH] [--device-count N] [--concurrency N] [--placement single|replica|layers|tensor|speculation]\n"
     "             [--native-profile] [--print-effective-config] [--dry-run] [-- ENGINE_ARGS]\n"
     "             (serve also takes --host H and --port P)\n"
     "       strix update | rollback\n";
@@ -56,6 +57,9 @@ constexpr Route routes[] = {
     {"qwen35", "apps/cuda_qwen35_decode_main.cu", "strix-cuda-qwen35-decode", "cuda", "cli-generate", false, "--model"},
     {"hy4_flash", "apps/hy4_rank_main.cpp", "strix-hy4-rank", "hip", "cli-generate", false},
     {"hy4_flash", "apps/strix_serve_main.cpp", "strix-serve", "hip", "serve", true, "--asset", "", "--bind", "--port"},
+    // Inkling Mini native CLI (support/matrix.toml inkling2 cli-generate rows): MODEL.safetensors first; presets project --profile.
+    {"inkling2", "apps/inkling2_mini_hip.hip", "strix-inkling2-mini-hip", "hip", "cli-generate", false},
+    {"inkling2", "apps/inkling2_mini_cuda.cu", "strix-inkling2-mini-cuda", "cuda", "cli-generate", false},
 };
 
 [[noreturn]] void invalid(std::string reason) { throw std::invalid_argument(std::move(reason)); }
@@ -66,6 +70,7 @@ bool value_token(std::string_view value) { return !value.empty() && value.front(
 profile::multi_device::Query placement_query(const Request& req) {
     profile::multi_device::Query query;
     if (req.device_count) query.devices = req.device_count;
+    if (req.concurrency) query.ready_requests = req.concurrency;
     if (!req.placement.empty()) query.placement = profile::multi_device::parse_form(req.placement);
     return query;
 }
@@ -196,6 +201,14 @@ Request parse(const std::vector<std::string>& args) {
         else if (launch && arg == "--native-profile" && !r.native_profile) r.native_profile = true;
         else if (launch && arg == "--all-on" && !r.all_on) r.all_on = true;
         else if (launch && arg == "--all-on-band" && r.all_on_band.empty()) r.all_on_band = value();
+        else if (launch && arg == "--loop" && r.loop.empty()) {
+            r.loop = value();
+            (void)profile::loop::parse_value_text(r.loop);
+        }
+        else if (launch && arg == "--loop-exit" && r.loop_exit.empty()) {
+            r.loop_exit = value();
+            (void)profile::loop::parse_exit_text(r.loop_exit);
+        }
         else if (launch && (arg == "--profile" || arg.starts_with("--profile=")) && !r.profile)
             r.profile = profile::parse_tier(arg == "--profile" ? std::string_view(value()) : std::string_view(arg).substr(10));
         else if (launch && arg == "--asset" && r.asset.empty()) r.asset = value();
@@ -209,6 +222,8 @@ Request parse(const std::vector<std::string>& args) {
             (void)number(r.port, "--port", 1, 65535);
         } else if (launch && arg == "--device-count" && !r.device_count)
             r.device_count = number(value(), "--device-count", 1, 64);
+        else if (launch && arg == "--concurrency" && !r.concurrency)
+            r.concurrency = number(value(), "--concurrency", 1, 4096);
         else if (launch && arg == "--placement" && r.placement.empty()) {
             r.placement = value();
             if (!profile::multi_device::parse_form(r.placement))
@@ -310,6 +325,7 @@ Command resolve(const Request& req, const std::vector<model_registry::Entry>& en
             if (req.profile) cmd.args.insert(cmd.args.end(), {"--profile", std::string(profile::tier_word(*req.profile))});
             if (req.native_profile) cmd.args.emplace_back("--native-profile");
             if (req.device_count) cmd.args.insert(cmd.args.end(), {"--device-count", std::to_string(req.device_count)});
+            if (req.concurrency) cmd.args.insert(cmd.args.end(), {"--concurrency", std::to_string(req.concurrency)});
             if (!req.placement.empty()) cmd.args.insert(cmd.args.end(), {"--placement", req.placement});
             if (req.print_effective_config) cmd.args.emplace_back("--print-effective-config");
             cmd.args.emplace_back("--");
@@ -358,11 +374,18 @@ int launch(const Request& request, const std::vector<model_registry::Entry>& ent
     if (req.print_effective_config && !req.dry_run && description && req.asset.empty() &&
         req.args.empty() && alias(entry, req.model)) {
         if (req.native_profile) invalid("--native-profile inspection requires an engine asset");
-        out << profile::resolve_model_preset(*description, req.profile, req.backend.empty() ? "hip" : req.backend,
-                                             placement_query(req)).config.dump() << '\n';
+        auto config = profile::resolve_model_preset(*description, req.profile, req.backend.empty() ? "hip" : req.backend,
+                                                    placement_query(req)).config;
+        if (const auto loop = profile::loop::launch(description, req.profile, req.loop, req.loop_exit); loop.reported())
+            config.set("loop", loop.json());
+        out << config.dump() << '\n';
         return 0;
     }
+    // --loop / STRIX_LOOP: one decision with strix-serve (strix/profile/loop.hpp); printed with the effective config.
+    const auto loop = profile::loop::launch(description, req.profile, req.loop, req.loop_exit);
+    if (!req.print_effective_config && !req.dry_run) profile::loop::admit(loop);
     auto command = resolve(req, entries, support::load(data / "support/matrix.toml"), probes, bin, exists, description);
+    if (command.preset && loop.reported()) command.preset->config.set("loop", loop.json());
     if (entry.family == "hy4_flash") {
         if (req.verb == Verb::serve) command.args.insert(command.args.begin(), {"--registry-root", data.string()});
         else command.args.insert(command.args.end(), {"--pair-model", (data / entry.description).string()});

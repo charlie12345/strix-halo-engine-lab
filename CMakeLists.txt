@@ -213,14 +213,14 @@ include(cmake/StrixStateCache.cmake)
 # Prompt-lookup (n-gram) index shared by the engines' drafting (it only proposes draft tokens: verification decides).
 include(cmake/StrixSpec.cmake)
 # Shared block-diffusion drafter (DFlash family) host reference: the drafter's config.json as data, its safetensors
-# file, the forward over the target's committed taps (include/strix/spec/dflash_drafter.hpp).
-add_library(strix_spec_dflash STATIC src/spec/dflash_drafter.cpp)
+# file, the forward over the target's committed taps (include/strix/spec/dflash/dflash_drafter.hpp).
+add_library(strix_spec_dflash STATIC src/spec/dflash/dflash_drafter.cpp)
 target_include_directories(strix_spec_dflash PRIVATE src)
 target_link_libraries(strix_spec_dflash PUBLIC strix_spec strix-weight strix_serve_json Threads::Threads)
 strix_target_warnings(strix_spec_dflash)
 
 # Host mathematical oracle and candidate adapter; production device paths stay unbound.
-add_library(strix_block_candidate STATIC src/core/block_draft_reference.cpp src/spec/block_candidate.cpp)
+add_library(strix_block_candidate STATIC src/spec/block/block_draft_reference.cpp src/spec/block/block_candidate.cpp)
 target_link_libraries(strix_block_candidate PUBLIC strix_spec strix-weight)
 strix_target_warnings(strix_block_candidate)
 if(MSVC)
@@ -248,10 +248,10 @@ add_library(strix_core STATIC
     src/gguf_reader.cpp
     src/model_manifest.cpp
     src/model_family_registry.cpp
-    src/cost_table_cache.cpp
+    src/spec/cost/cost_table_cache.cpp
     src/logprob_partials.cpp
     src/token_sampling.cpp  # shared sampler: sampled replica requests
-    src/speculation_rng.cpp
+    src/spec/verify/speculation_rng.cpp
 )
 else()
 add_library(strix_core STATIC
@@ -303,10 +303,10 @@ add_library(strix_core STATIC
     src/linux_direct_transport_driver.cpp
     src/direct_gpu_stream_commissioning.cpp
     src/raw_baseline_recording.cpp
-    src/compiled_mtp_draft_plan.cpp
-    src/compiled_speculative_verify.cpp
-    src/compiled_speculation_backend.cpp
-    src/compiled_sampled_speculation_backend.cpp
+    src/spec/mtp/compiled_mtp_draft_plan.cpp
+    src/spec/verify/compiled_speculative_verify.cpp
+    src/spec/verify/compiled_speculation_backend.cpp
+    src/spec/verify/compiled_sampled_speculation_backend.cpp
     src/dispatch_resources.cpp
     src/distributed_flow.cpp
     src/distributed_placement.cpp
@@ -331,7 +331,7 @@ add_library(strix_core STATIC
     src/direct_transport_pool_memory.cpp
     src/dual_link_runtime.cpp
     src/dual_link_telemetry.cpp
-    src/draft_proposal_state.cpp
+    src/spec/draft/draft_proposal_state.cpp
     src/execution_arena.cpp
     src/execution_binding.cpp
     src/execution_buffers.cpp
@@ -356,36 +356,36 @@ add_library(strix_core STATIC
     src/low_precision.cpp
     src/memory_plan.cpp
     src/model_contract.cpp
-    src/mtp_draft_binding.cpp
-    src/mtp_draft_contract.cpp
-    src/mtp_draft_qualification.cpp
-    src/mtp_ngram_draft.cpp
-    src/mtp_frame_draft.cpp
-    src/mtp_context_draft.cpp
-    src/mtp_draft_tensor_audit.cpp
-    src/mtp_draft_state_contract.cpp
-    src/mtp_draft_state_memory.cpp
-    src/mtp_draft_readiness.cpp
-    src/mtp_draft_activation.cpp
-    src/mtp_draft_cycle_input.cpp
-    src/mtp_forward_replay.cpp
-    src/mtp_forward_contract.cpp
-    src/mtp_forward_golden_file.cpp
-    src/mtp_target_window_policy.cpp
-    src/mtp_selection_transaction.cpp
-    src/mtp_window_controller.cpp
-    src/cost_table_cache.cpp
-    src/mtp_cost_table_session.cpp
-    src/mtp_depth_window_controller.cpp
-    src/mtp_sidecar_binding.cpp
-    src/mtp_forward_semantics.cpp
-    src/mtp_forward_runtime.cpp
-    src/mtp_input_fusion.cpp
-    src/mtp_output_contract.cpp
-    src/mtp_attention_contract.cpp
+    src/spec/mtp/mtp_draft_binding.cpp
+    src/spec/mtp/mtp_draft_contract.cpp
+    src/spec/mtp/mtp_draft_qualification.cpp
+    src/spec/lookup/mtp_ngram_draft.cpp
+    src/spec/lookup/mtp_frame_draft.cpp
+    src/spec/lookup/mtp_context_draft.cpp
+    src/spec/mtp/mtp_draft_tensor_audit.cpp
+    src/spec/mtp/mtp_draft_state_contract.cpp
+    src/spec/mtp/mtp_draft_state_memory.cpp
+    src/spec/mtp/mtp_draft_readiness.cpp
+    src/spec/mtp/mtp_draft_activation.cpp
+    src/spec/mtp/mtp_draft_cycle_input.cpp
+    src/spec/mtp/mtp_forward_replay.cpp
+    src/spec/mtp/mtp_forward_contract.cpp
+    src/spec/mtp/mtp_forward_golden_file.cpp
+    src/spec/verify/mtp_target_window_policy.cpp
+    src/spec/verify/mtp_selection_transaction.cpp
+    src/spec/mtp/mtp_window_controller.cpp
+    src/spec/cost/cost_table_cache.cpp
+    src/spec/mtp/mtp_cost_table_session.cpp
+    src/spec/mtp/mtp_depth_window_controller.cpp
+    src/qwen35/mtp/mtp_sidecar_binding.cpp
+    src/spec/mtp/mtp_forward_semantics.cpp
+    src/spec/mtp/mtp_forward_runtime.cpp
+    src/spec/mtp/mtp_input_fusion.cpp
+    src/spec/mtp/mtp_output_contract.cpp
+    src/spec/mtp/mtp_attention_contract.cpp
     src/qsa_selection_plan.cpp
-    src/qualified_mtp_draft_backend.cpp
-    src/qualified_mtp_forward_runtime.cpp
+    src/spec/mtp/qualified_mtp_draft_backend.cpp
+    src/spec/mtp/qualified_mtp_forward_runtime.cpp
     src/model_manifest.cpp
     src/model_tensor_index.cpp
     src/moe_plan.cpp
@@ -408,25 +408,25 @@ add_library(strix_core STATIC
     src/session_snapshot.cpp
     src/session_snapshot_memory.cpp
     src/session_snapshot_transfer.cpp
-    src/mtp_target_checkpoint_plan.cpp
-    src/mtp_draft_vocabulary.cpp
+    src/spec/verify/mtp_target_checkpoint_plan.cpp
+    src/spec/mtp/mtp_draft_vocabulary.cpp
     src/session_restore.cpp
     src/sparse_lookup.cpp
     src/sparse_lookup_executor.cpp
-    src/speculation.cpp
-    src/speculation_controller.cpp
-    src/speculation_measurement.cpp
-    src/speculation_multi_draft.cpp
-    src/speculation_sampling.cpp
-    src/speculation_sampling_cycle.cpp
-    src/speculation_sampling_executor.cpp
-    src/speculation_cycle.cpp
-    src/speculation_executor.cpp
-    src/speculative_verify_plan.cpp
-    src/speculative_verify_runtime.cpp
-    src/speculative_verify_binding.cpp
+    src/spec/verify/speculation.cpp
+    src/spec/verify/speculation_controller.cpp
+    src/spec/verify/speculation_measurement.cpp
+    src/spec/selector/speculation_multi_draft.cpp
+    src/spec/verify/speculation_sampling.cpp
+    src/spec/verify/speculation_sampling_cycle.cpp
+    src/spec/verify/speculation_sampling_executor.cpp
+    src/spec/verify/speculation_cycle.cpp
+    src/spec/verify/speculation_executor.cpp
+    src/spec/verify/speculative_verify_plan.cpp
+    src/spec/verify/speculative_verify_runtime.cpp
+    src/spec/verify/speculative_verify_binding.cpp
     src/platform_probe.cpp
-    src/prompt_lookup_draft.cpp
+    src/spec/lookup/prompt_lookup_draft.cpp
     src/projection_reduction.cpp
     src/ple_lookup.cpp
     src/ple_reclaim.cpp
@@ -452,6 +452,17 @@ endif()
 strix_target_warnings(strix_core)
 
 include(CTest)
+if(BUILD_TESTING)
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME strix-token-sampling-launch-schedule
+            COMMAND "${Python3_EXECUTABLE}" -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/token_sampling_launch_schedule_test.py"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/core/token_sampling_device_body.inl")
+        set_tests_properties(strix-token-sampling-launch-schedule PROPERTIES
+            LABELS "cpu;sampling;contracts" TIMEOUT 30)
+    endif()
+endif()
 if(BUILD_TESTING AND CMAKE_EXPORT_COMPILE_COMMANDS AND CMAKE_GENERATOR MATCHES "Ninja|Makefiles"
         AND NOT STRIX_CUDA_DS41_ONLY)
     find_package(Python3 COMPONENTS Interpreter QUIET)
@@ -663,7 +674,7 @@ if(NOT STRIX_CUDA_DS41_ONLY)
     strix_target_warnings(strix-inkling2-mini-cpu)
     # Offline drafter acceptance (teacher-forced on dumped target taps): DFlash 2 vs the bundled DSpark, same taps.
     add_executable(strix-inkling2-mini-dflash-accept
-        apps/inkling2_mini_dflash_accept.cpp
+        tests/inkling2/inkling2_mini_dflash_accept.cpp
         src/inkling2/inkling2_mini_dspark_reference.cpp)
     target_link_libraries(strix-inkling2-mini-dflash-accept PRIVATE strix_inkling2_mini_checkpoint strix_serve strix_spec_dflash)
     strix_target_warnings(strix-inkling2-mini-dflash-accept)
@@ -686,6 +697,13 @@ if(BUILD_TESTING)
         COMMAND "${CMAKE_COMMAND}" "-DSTRIX_REPO_ROOT=${CMAKE_SOURCE_DIR}"
                 -P "${CMAKE_SOURCE_DIR}/tests/cmake/hip_toolkit_paths_tests.cmake")
     set_tests_properties(strix-hip-toolkit-lookup-tests PROPERTIES LABELS "cpu;build")
+    add_executable(strix-hip-hw-contract-tests tests/core/hip_hw_contract_test.cpp)
+    target_include_directories(strix-hip-hw-contract-tests PRIVATE include src)
+    target_compile_features(strix-hip-hw-contract-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-hip-hw-contract-tests)
+    add_test(NAME strix-hip-hw-contract-tests COMMAND strix-hip-hw-contract-tests)
+    set_tests_properties(strix-hip-hw-contract-tests PROPERTIES LABELS "cpu;weight;moe")
+
     add_executable(strix-exact-reduce-contract-tests tests/exact_reduce_contract_tests.cpp)
     target_compile_features(strix-exact-reduce-contract-tests PRIVATE cxx_std_20)
     strix_target_warnings(strix-exact-reduce-contract-tests)
@@ -763,6 +781,11 @@ if(BUILD_TESTING)
     target_compile_features(strix-scl-host-tests PRIVATE cxx_std_20)
     strix_target_warnings(strix-scl-host-tests)
     add_test(NAME strix-scl-host-tests COMMAND strix-scl-host-tests)
+    add_executable(strix-scl-decode-host-tests tests/scl_decode_host_tests.cpp)
+    target_include_directories(strix-scl-decode-host-tests PRIVATE include)
+    target_compile_features(strix-scl-decode-host-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-scl-decode-host-tests)
+    add_test(NAME strix-scl-decode-host-tests COMMAND strix-scl-decode-host-tests)
     add_executable(strix-qwen35-dense-profile-host-tests tests/qwen35_dense_profile_host_tests.cpp)
     target_include_directories(strix-qwen35-dense-profile-host-tests PRIVATE include)
     target_compile_features(strix-qwen35-dense-profile-host-tests PRIVATE cxx_std_20)
@@ -800,6 +823,21 @@ if(BUILD_TESTING)
     target_compile_features(strix-attn-tagged-block-plan-tests PRIVATE cxx_std_20)
     strix_target_warnings(strix-attn-tagged-block-plan-tests)
     add_test(NAME strix-attn-tagged-block-plan-tests COMMAND strix-attn-tagged-block-plan-tests)
+    add_executable(strix-parked-models-tests tests/parked_models_tests.cpp)
+    target_include_directories(strix-parked-models-tests PRIVATE include)
+    target_compile_features(strix-parked-models-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-parked-models-tests)
+    add_test(NAME strix-parked-models-tests COMMAND strix-parked-models-tests)
+    add_executable(strix-attn-f16-query-host-tests tests/attn_f16_query_host_tests.cpp)
+    target_include_directories(strix-attn-f16-query-host-tests PRIVATE include src)
+    target_compile_features(strix-attn-f16-query-host-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-attn-f16-query-host-tests)
+    add_test(NAME strix-attn-f16-query-host-tests COMMAND strix-attn-f16-query-host-tests)
+    add_executable(strix-prepared-flash-pipeline-host-tests tests/prepared_flash_pipeline_host_tests.cpp)
+    target_include_directories(strix-prepared-flash-pipeline-host-tests PRIVATE include)
+    target_compile_features(strix-prepared-flash-pipeline-host-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-prepared-flash-pipeline-host-tests)
+    add_test(NAME strix-prepared-flash-pipeline-host-tests COMMAND strix-prepared-flash-pipeline-host-tests)
     add_executable(strix-attn-chunk-decode-tests tests/attn_chunk_decode_tests.cpp)
     target_include_directories(strix-attn-chunk-decode-tests PRIVATE src)
     target_compile_features(strix-attn-chunk-decode-tests PRIVATE cxx_std_20)
@@ -894,6 +932,14 @@ if(BUILD_TESTING)
     target_compile_features(strix-kv-storage-tests PRIVATE cxx_std_20)
     strix_target_warnings(strix-kv-storage-tests)
     add_test(NAME strix-kv-storage-tests COMMAND strix-kv-storage-tests)
+    # NVFP4 K/V shadow decode contract (strix/attn/kv_nvfp4_decode.hpp): layout, BF16 sink / recent tile policy, dequantisation ==
+    # the row codec, bytes per step, tile-split merge.
+    add_executable(strix-kv-nvfp4-decode-tests tests/kv_nvfp4_decode_tests.cpp)
+    target_include_directories(strix-kv-nvfp4-decode-tests PRIVATE include)
+    target_compile_features(strix-kv-nvfp4-decode-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-kv-nvfp4-decode-tests)
+    add_test(NAME strix-kv-nvfp4-decode-tests COMMAND strix-kv-nvfp4-decode-tests)
+    set_tests_properties(strix-kv-nvfp4-decode-tests PROPERTIES LABELS "cpu;attn")
     # Shared row-weight images (strix/lowprec/row_weight.hpp): bytes, ties, staging, allocation sums, resolver fallback.
     add_executable(strix-lowprec-row-weight-tests tests/lowprec_row_weight_tests.cpp)
     target_link_libraries(strix-lowprec-row-weight-tests PRIVATE strix-weight)
@@ -931,7 +977,7 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-expert-stream-epoch-tests)
     add_test(NAME strix-expert-stream-epoch-tests COMMAND strix-expert-stream-epoch-tests)
     add_executable(strix-iu4a4-rot-host-tests tests/iu4a4_rot_host_tests.cpp)
-    target_include_directories(strix-iu4a4-rot-host-tests PRIVATE src)
+    target_include_directories(strix-iu4a4-rot-host-tests PRIVATE include src)
     target_compile_features(strix-iu4a4-rot-host-tests PRIVATE cxx_std_20)
     strix_target_warnings(strix-iu4a4-rot-host-tests)
     add_test(NAME strix-iu4a4-rot-host-tests COMMAND strix-iu4a4-rot-host-tests)
@@ -1003,6 +1049,8 @@ if(BUILD_TESTING)
         # Bench kit receipts: request / prefill / decode windows and the shared rejection gates.
         add_test(NAME strix-bench-receipt-window-tests COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover
             -s "${CMAKE_CURRENT_SOURCE_DIR}/scripts/bench/tests" -p test_request_window.py)
+        add_test(NAME strix-bench-host-preflight-tests COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover
+            -s "${CMAKE_CURRENT_SOURCE_DIR}/scripts/bench/tests" -p test_host_preflight.py)
     endif()
 endif()
 add_library(strix_xport INTERFACE)
@@ -1171,6 +1219,19 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME strix-chunk-exact-combine-tests COMMAND strix-chunk-exact-combine-tests)
     set_tests_properties(strix-chunk-exact-combine-tests PROPERTIES LABELS "cpu;attn;oracle")
+    # Staged selected-slot value chain (HIP body attention_value_draft_kernel): the block schedule's bits equal the
+    # ascending fma chain for every count, depth and head group.
+    add_executable(strix-staged-value-chain-tests tests/staged_value_chain_tests.cpp)
+    target_include_directories(strix-staged-value-chain-tests PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    target_compile_features(strix-staged-value-chain-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-staged-value-chain-tests)
+    if(MSVC)
+        target_compile_options(strix-staged-value-chain-tests PRIVATE /fp:strict)
+    else()
+        target_compile_options(strix-staged-value-chain-tests PRIVATE -ffp-contract=off -fno-fast-math)
+    endif()
+    add_test(NAME strix-staged-value-chain-tests COMMAND strix-staged-value-chain-tests)
+    set_tests_properties(strix-staged-value-chain-tests PROPERTIES LABELS "cpu;attn;oracle")
     # Shared attention cache-row contract (MLA latent rows, SWA ring, indexer token keys; GLM cache stores bind it).
     # Dense site geometry and selection thresholds derived from the model constants (host, equal to the previous literals).
     add_executable(strix-dense-site-policy-tests tests/dense_site_policy_tests.cpp)
@@ -2004,6 +2065,8 @@ add_library(strix_serve STATIC
     src/serve/inkling2_chat.cpp
     src/serve/ernie_chat.cpp
     src/serve/serial_generation_cli.cpp
+    src/serve/qgate_runner.cpp
+    src/core/sha256.cpp
     src/serve/file_key.cpp
     src/serve/http_server.cpp
     src/serve/engine.cpp
@@ -2590,6 +2653,11 @@ if(BUILD_TESTING)
     target_link_libraries(strix-hy4-rows-tests PRIVATE strix_hy4_ref strix_spec strix_core)
     strix_target_warnings(strix-hy4-rows-tests)
     add_test(NAME strix-hy4-rows-tests COMMAND strix-hy4-rows-tests ${STRIX_HY4_GGUF})
+    # Hy4 slot binding (host): rows::SlotEngine + the shared packed slot cohort (prompt passes, MTP drafts) + decoder, ids == greedy reference at C1/C4/C8.
+    add_executable(strix-hy4-slot-engine-tests tests/hy4_slot_engine_tests.cpp)
+    target_link_libraries(strix-hy4-slot-engine-tests PRIVATE strix_hy4_ref strix_spec strix_serve)
+    strix_target_warnings(strix-hy4-slot-engine-tests)
+    add_test(NAME strix-hy4-slot-engine-tests COMMAND strix-hy4-slot-engine-tests)
     # Rows tile of the head-family dense kernel: tile map and tree map (bits of the single-row reduction).
     add_executable(strix-dense-rows-tile-tests tests/dense_rows_tile_tests.cpp)
     target_include_directories(strix-dense-rows-tile-tests PRIVATE include)
@@ -2782,6 +2850,8 @@ if(BUILD_TESTING)
     target_link_libraries(strix-session-state-cache-tests PRIVATE strix_core)
     strix_target_warnings(strix-session-state-cache-tests)
     add_test(NAME strix-session-state-cache-tests COMMAND strix-session-state-cache-tests)
+    # The Linux mincore assertions measure the page-cache effect of this save.
+    set_tests_properties(strix-session-state-cache-tests PROPERTIES RUN_SERIAL TRUE)
 
     add_executable(strix-qwen-tiled-prompt-plan-tests tests/qwen_tiled_prompt_plan_tests.cpp)
     target_link_libraries(strix-qwen-tiled-prompt-plan-tests PRIVATE strix_core)
@@ -3039,7 +3109,8 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/recipes/qwen-distill-g-yarn.mtp-bundle.json)
     set_tests_properties(strix-qwen-mtp-bundle-tests PROPERTIES LABELS "cpu")
     target_compile_definitions(strix-qwen-effective-config-tests PRIVATE STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME=1
-        STRIX_QWEN_CACHE_REFERENCE="${CMAKE_CURRENT_SOURCE_DIR}/tests/qwen_cache_public_main_reference.txt")
+        STRIX_QWEN_CACHE_REFERENCE="${CMAKE_CURRENT_SOURCE_DIR}/tests/qwen_cache_public_main_reference.txt"
+        STRIX_QWEN_MTP_RECIPE="${CMAKE_CURRENT_SOURCE_DIR}/recipes/qwen-distill-g-yarn.mtp-bundle.json")
     target_link_libraries(strix-qwen-effective-config-tests PRIVATE strix_core strix_serve)
     strix_target_warnings(strix-qwen-effective-config-tests)
     if(MSVC)
@@ -3627,7 +3698,8 @@ if(BUILD_TESTING)
     target_link_libraries(strix-ple-rolling-tests PRIVATE strix_core)
     strix_target_warnings(strix-ple-rolling-tests)
     add_test(NAME strix-ple-rolling-tests COMMAND strix-ple-rolling-tests)
-    set_tests_properties(strix-ple-rolling-tests PROPERTIES TIMEOUT 120)
+    # Keep the full 200K-row I/O fixture clear of other page-cache and I/O load.
+    set_tests_properties(strix-ple-rolling-tests PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
 
     add_executable(strix-ple-discard-safety-tests tests/ple_discard_safety_tests.cpp)
     target_include_directories(strix-ple-discard-safety-tests PRIVATE include)
@@ -3895,6 +3967,11 @@ if(BUILD_TESTING)
     target_include_directories(strix-serial-generation-cli-tests BEFORE PRIVATE tests/stubs/cuda_status)
     strix_target_warnings(strix-serial-generation-cli-tests)
     add_test(NAME strix-serial-generation-cli-tests COMMAND strix-serial-generation-cli-tests)
+
+    add_executable(strix-qgate-runner-tests tests/qgate_runner_tests.cpp)
+    target_link_libraries(strix-qgate-runner-tests PRIVATE strix_serve)
+    strix_target_warnings(strix-qgate-runner-tests)
+    add_test(NAME strix-qgate-runner-tests COMMAND strix-qgate-runner-tests)
 
     add_executable(strix-serial-request-tests tests/serial_request_tests.cpp)
     target_link_libraries(strix-serial-request-tests PRIVATE strix_core)
@@ -4348,6 +4425,9 @@ if(BUILD_TESTING)
         # FAST gate v2 statistics (per-window null-relative KL, held-out dNLL + se, route replay bookkeeping).
         add_test(NAME strix-fast-gate-v2-tests
             COMMAND ${Python3_EXECUTABLE} -B -m unittest discover -s tools/strix-gate -p test_gate_v2.py
+            WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+        add_test(NAME strix-paired-quality-tests
+            COMMAND ${Python3_EXECUTABLE} -B -m unittest discover -s tools/strix-gate -p test_paired_quality.py
             WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
     endif()
     if(Python3_Interpreter_FOUND)
@@ -5020,24 +5100,24 @@ int main() { return 0; }"
         src/hip_moe_route_launcher.hip
         src/hip_moe_experts_launcher.hip
         src/hip_ple_launcher.hip
-        src/hip_mtp_resources.hip
+        src/qwen35/hip/mtp/hip_mtp_resources.hip
         src/core/cycle_pack.hip
-        src/hip_mtp_runtime.hip
-        src/hip_mtp_draft_head.hip
-        src/hip_mtp_fast_draft.hip
-        src/hip_mtp_target_window.hip
-        src/hip_mtp_target_checkpoint.hip
-        src/hip_mtp_window_verifier.hip
-        src/hip_mtp_target_hidden.hip
-        src/hip_mtp_greedy_runtime.hip
-        src/hip_mtp_asset_loader.hip
-        src/hip_mtp_input_fusion.hip
-        src/hip_mtp_forward_replay.hip
+        src/qwen35/hip/mtp/hip_mtp_runtime.hip
+        src/core/mtp/hip_mtp_draft_head.hip
+        src/core/mtp/hip_mtp_fast_draft.hip
+        src/qwen35/hip/mtp/hip_mtp_target_window.hip
+        src/qwen35/hip/mtp/hip_mtp_target_checkpoint.hip
+        src/qwen35/hip/mtp/hip_mtp_window_verifier.hip
+        src/qwen35/hip/mtp/hip_mtp_target_hidden.hip
+        src/qwen35/hip/mtp/hip_mtp_greedy_runtime.hip
+        src/qwen35/hip/mtp/hip_mtp_asset_loader.hip
+        src/core/mtp/hip_mtp_input_fusion.hip
+        src/qwen35/hip/mtp/hip_mtp_forward_replay.hip
         src/hip_embedding_launcher.hip
         src/hip_gdn_launcher.hip
         src/hip_known_prefix_window.hip
         src/hip_known_prompt_backend.cpp
-        src/hip_prompt_lookup_runtime.hip
+        src/qwen35/hip/lookup/hip_prompt_lookup_runtime.hip
         src/hip_serving_greedy_backend.hip
         src/hip_serving_cohort.hip
         src/hip_serving_prefix_cache.hip
@@ -5122,7 +5202,7 @@ int main() { return 0; }"
     # logprob partials: the nonfinite test and the contract's FP32 lane order hold as written
     set_source_files_properties(src/hip_logprob_partials.hip tests/hip_logprob_partials_tests.hip
         PROPERTIES COMPILE_OPTIONS "${STRIX_HIP_WAVE32_FLAG};-fno-fast-math;-ffp-contract=off;-fdenormal-fp-math=ieee")
-    set_source_files_properties(src/hip_mtp_input_fusion.hip
+    set_source_files_properties(src/core/mtp/hip_mtp_input_fusion.hip
         PROPERTIES COMPILE_OPTIONS "${STRIX_HIP_WAVE32_FLAG};-fno-fast-math;-ffp-contract=off;-fhip-fp32-correctly-rounded-divide-sqrt;-fdenormal-fp-math=ieee")
     strix_target_warnings(strix_hip_runtime)
     if(BUILD_TESTING)
@@ -5230,6 +5310,12 @@ int main() { return 0; }"
         add_executable(strix-hip-qwen35-decode apps/hip_qwen35_decode_main.hip)
         set_target_properties(strix-hip-qwen35-decode PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
         target_link_libraries(strix-hip-qwen35-decode PRIVATE strix_qwen35_hip_engine strix_spec strix_dist strix_device strix_tp_xport)  # --tp-rank: pair link, topology rates
+        target_link_libraries(strix-hip-qwen35-decode PRIVATE strix_model_preset strix_weight_archive)  # --loop: [loop] spec, adapter sidecar
+        # Manual GPU check of the loop adapter device bodies against the host reference (prints max error; no ctest).
+        add_executable(strix-loop-adapter-device-check tests/loop_adapter_device_check.hip)
+        set_target_properties(strix-loop-adapter-device-check PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        target_include_directories(strix-loop-adapter-device-check PRIVATE include src)
+        target_link_libraries(strix-loop-adapter-device-check PRIVATE strix_hip_runtime)
         # N-rank layer split over the topology declaration + shared planner + shared layer pipeline (one rank = the
         # decode app's path); --self-cut runs the one-process cut test of the engine's range hooks.
         add_executable(strix-hip-qwen35-pair apps/hip_qwen35_pair_main.hip)
@@ -5890,8 +5976,8 @@ int main() { return 0; }"
                         COMMAND strix-hip-moe-known-rows-tests ${rows} 1 ${profile})
                 endforeach()
             endforeach()
-            # Cohort unions of several sessions' 8-row windows (A8 profile).
-            foreach(rows 12 16 24 32)
+            # Cross-slot A8 unions, including a 4+2 fragmented round.
+            foreach(rows 6 12 16 24 32)
                 foreach(profile a8q51 a8q80 a8q5k)
                     add_test(NAME strix-hip-moe-known-rows-${rows}-${profile}
                         COMMAND strix-hip-moe-known-rows-tests ${rows} 1 ${profile})
@@ -7257,7 +7343,7 @@ endif()
 if(NOT STRIX_CUDA_DS41_ONLY)
 # deepseek41 heterogeneous pipeline (portable): the strix/ds41-pipeline-v1 wire between pipeline stages (messages, the
 # cut's side sections, TCP) and the tensormeld/engine-describe-v1 description generated from the model file header.
-add_library(strix_ds41_pipeline STATIC src/ds41_pipeline_wire.cpp src/ds41_pipeline_multi.cpp src/ds41_pipeline_dspark.cpp src/deepseek41_describe.cpp)
+add_library(strix_ds41_pipeline STATIC src/ds41_pipeline_wire.cpp src/ds41_pipeline_multi.cpp src/deepseek41/dspark/ds41_pipeline_dspark.cpp src/deepseek41_describe.cpp)
 target_link_libraries(strix_ds41_pipeline PUBLIC strix_family_deepseek41 strix_ds41_prefill strix_serve_json strix_dist_stream)
 strix_target_warnings(strix_ds41_pipeline)
 # the engine revision --describe-json reports: -DSTRIX_SOURCE_REVISION=..., else the tree's .source-revision file
@@ -7382,7 +7468,7 @@ if(STRIX_ENABLE_HIP_RUNTIME)
 endif()
 
 # deepseek41 DSpark drafter: host reference (declared arithmetic) and device kernels.
-add_library(strix_ds41_dspark STATIC src/ds41_dspark.cpp src/ds41_dspark_files.cpp src/ds41_dspark_driver.cpp src/ds41_dspark_vocab.cpp)
+add_library(strix_ds41_dspark STATIC src/deepseek41/dspark/ds41_dspark.cpp src/deepseek41/dspark/ds41_dspark_files.cpp src/deepseek41/dspark/ds41_dspark_driver.cpp src/deepseek41/dspark/ds41_dspark_vocab.cpp)
 target_link_libraries(strix_ds41_dspark PUBLIC strix_ds41_formats strix_core)
 find_package(Threads REQUIRED)
 target_link_libraries(strix_ds41_dspark PUBLIC Threads::Threads)
@@ -7407,7 +7493,7 @@ add_executable(strix-deepseek41-dspark apps/deepseek41_dspark_main.cpp)
 target_link_libraries(strix-deepseek41-dspark PRIVATE strix_ds41_runtime strix_ds41_dspark)
 strix_target_warnings(strix-deepseek41-dspark)
 if(STRIX_ENABLE_HIP_RUNTIME)
-    add_library(strix_ds41_dspark_hip STATIC src/hip_ds41_dspark.hip)
+    add_library(strix_ds41_dspark_hip STATIC src/deepseek41/dspark/hip_ds41_dspark.hip)
     target_link_libraries(strix_ds41_dspark_hip PUBLIC strix_ds41_dspark strix_ds41_hip)
     set(strix_ds41_dspark_hip_targets strix_ds41_dspark_hip)
     if(BUILD_TESTING)
@@ -7416,17 +7502,17 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         add_test(NAME strix-hip-ds41-dspark-tests COMMAND strix-hip-ds41-dspark-tests)
         list(APPEND strix_ds41_dspark_hip_targets strix-hip-ds41-dspark-tests)
     endif()
-    add_executable(strix-ds41-dspark-rank apps/ds41_dspark_rank_main.hip)
+    add_executable(strix-ds41-dspark-rank tests/deepseek41/dspark/ds41_dspark_rank_main.hip)
     target_link_libraries(strix-ds41-dspark-rank PRIVATE strix_ds41_dspark_hip strix_dist)
     list(APPEND strix_ds41_dspark_hip_targets strix-ds41-dspark-rank)
     # DSpark windows inside BatchForward (several requests per step): drafting contexts per request, the planner
-    add_library(strix_ds41_batch_dspark STATIC src/hip_deepseek41_batch_dspark.hip)
+    add_library(strix_ds41_batch_dspark STATIC src/deepseek41/dspark/hip_deepseek41_batch_dspark.hip)
     target_link_libraries(strix_ds41_batch_dspark PUBLIC strix_ds41_dspark_hip strix_ds41_batch_forward strix_lookup strix_spec)
     list(APPEND strix_ds41_dspark_hip_targets strix_ds41_batch_dspark)
     add_executable(strix-deepseek41-dspark-rank apps/deepseek41_dspark_rank_main.hip)
     target_link_libraries(strix-deepseek41-dspark-rank PRIVATE strix_ds41_dspark_hip strix_ds41_device_forward strix_dist)
     list(APPEND strix_ds41_dspark_hip_targets strix-deepseek41-dspark-rank)
-    add_executable(strix-ds41-dspark-replay apps/ds41_dspark_replay_main.hip)
+    add_executable(strix-ds41-dspark-replay tests/deepseek41/dspark/ds41_dspark_replay_main.hip)
     target_link_libraries(strix-ds41-dspark-replay PRIVATE strix_ds41_dspark_hip)
     list(APPEND strix_ds41_dspark_hip_targets strix-ds41-dspark-replay)
     # the drafter of a pipeline TAIL (speculative extension of strix/ds41-pipeline-v1)
@@ -7624,7 +7710,7 @@ if(STRIX_ENABLE_CUDA_DS41)
     # pipeline FRONT on the CUDA decode step: the strix/ds41-pipeline-v1 messages (the portable part of the wire) and its
     # own client socket
     if(STRIX_CUDA_DS41_ONLY)
-        add_library(strix_ds41_pipeline_messages STATIC src/ds41_pipeline_wire.cpp src/ds41_pipeline_multi.cpp src/ds41_pipeline_dspark.cpp)
+        add_library(strix_ds41_pipeline_messages STATIC src/ds41_pipeline_wire.cpp src/ds41_pipeline_multi.cpp src/deepseek41/dspark/ds41_pipeline_dspark.cpp)
         target_link_libraries(strix_ds41_pipeline_messages PUBLIC strix_family_deepseek41 strix_dist_stream)
         set(strix_ds41_pipeline_for_front strix_ds41_pipeline_messages)
     else()
@@ -7750,7 +7836,7 @@ if(STRIX_ENABLE_CUDA_DS41)
     # DSpark drafter on CUDA (design notes): the host reference library (built here in the CUDA-only tree) and
     # the device drafter, bitwise against the host reference on the real weights
     if(STRIX_CUDA_DS41_ONLY)
-        add_library(strix_ds41_dspark STATIC src/ds41_dspark.cpp src/ds41_dspark_files.cpp src/ds41_dspark_driver.cpp src/ds41_dspark_vocab.cpp)
+        add_library(strix_ds41_dspark STATIC src/deepseek41/dspark/ds41_dspark.cpp src/deepseek41/dspark/ds41_dspark_files.cpp src/deepseek41/dspark/ds41_dspark_driver.cpp src/deepseek41/dspark/ds41_dspark_vocab.cpp)
         target_link_libraries(strix_ds41_dspark PUBLIC strix_ds41_formats strix_core Threads::Threads)
         list(APPEND strix_ds41_cuda_targets strix_ds41_dspark)
         # the window controller's survival table + token identity under any table (CPU only)
@@ -8112,25 +8198,26 @@ if(STRIX_FAMILY_MINIMAX)
             endif()
             # DSpark speculative draft (src/minimax/dspark): host reference + gfx1151 kernels.
             add_library(strix_minimax_dspark STATIC src/minimax/dspark/hip_minimax_dspark.hip src/minimax/dspark/markov_cand.hip src/minimax/dspark/minimax_dspark_host.cpp
-                src/minimax/dspark/minimax_dspark_files.cpp src/minimax/dspark/minimax_ngram.cpp)
+                src/minimax/dspark/minimax_dspark_files.cpp)
             target_include_directories(strix_minimax_dspark PUBLIC src/minimax/dspark "${STRIX_HIP_INCLUDE_DIR}")
             target_link_libraries(strix_minimax_dspark PUBLIC strix_minimax_assets "${STRIX_HIP_RUNTIME_LIBRARY}" Threads::Threads)
             set_target_properties(strix_minimax_dspark PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
             target_compile_features(strix_minimax_dspark PUBLIC cxx_std_20)
             target_compile_options(strix_minimax_dspark PRIVATE -fno-fast-math -ffp-contract=off $<$<COMPILE_LANGUAGE:HIP>:${STRIX_HIP_WAVE32_FLAG}
                 -fhip-fp32-correctly-rounded-divide-sqrt -fdenormal-fp-math=ieee>)
-            strix_target_warnings(strix_minimax_dspark)
+            target_link_libraries(strix_minimax_dspark PUBLIC strix_lookup)
+    strix_target_warnings(strix_minimax_dspark)
             if(BUILD_TESTING)
-                add_executable(strix-mm-dspark-tests src/minimax/dspark/tests/minimax_dspark_tests.cpp)
+                add_executable(strix-mm-dspark-tests tests/minimax/dspark/minimax_dspark_tests.cpp)
                 target_link_libraries(strix-mm-dspark-tests PRIVATE strix_minimax_dspark)
                 target_compile_options(strix-mm-dspark-tests PRIVATE -ffp-contract=off)
                 add_test(NAME strix-mm-dspark-tests COMMAND strix-mm-dspark-tests)
-                add_executable(strix-hip-mm-markov-cand-tests src/minimax/dspark/tests/hip_markov_cand_tests.hip)
+                add_executable(strix-hip-mm-markov-cand-tests tests/minimax/dspark/hip_markov_cand_tests.hip)
                 target_link_libraries(strix-hip-mm-markov-cand-tests PRIVATE strix_minimax_dspark Threads::Threads)
                 set_target_properties(strix-hip-mm-markov-cand-tests PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
                 target_compile_options(strix-hip-mm-markov-cand-tests PRIVATE ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off
                     -fhip-fp32-correctly-rounded-divide-sqrt -fdenormal-fp-math=ieee)
-                add_executable(strix-hip-mm-dspark-tests src/minimax/dspark/tests/hip_minimax_dspark_tests.hip)
+                add_executable(strix-hip-mm-dspark-tests tests/minimax/dspark/hip_minimax_dspark_tests.hip)
                 target_link_libraries(strix-hip-mm-dspark-tests PRIVATE strix_minimax_dspark)
                 set_target_properties(strix-hip-mm-dspark-tests PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
                 target_compile_options(strix-hip-mm-dspark-tests PRIVATE ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off
@@ -8918,6 +9005,15 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME strix-route-lane-dot-test COMMAND strix-route-lane-dot-test)
     set_tests_properties(strix-route-lane-dot-test PROPERTIES LABELS "cpu;moe;exactness")
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        add_executable(strix-route-unfused-contract-test tests/moe_core/route_unfused_contract_test.cpp)
+        target_include_directories(strix-route-unfused-contract-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+        strix_target_warnings(strix-route-unfused-contract-test)
+        target_compile_features(strix-route-unfused-contract-test PRIVATE cxx_std_20)
+        target_compile_options(strix-route-unfused-contract-test PRIVATE -O3 -ffp-contract=fast)
+        add_test(NAME strix-route-unfused-contract-test COMMAND strix-route-unfused-contract-test)
+        set_tests_properties(strix-route-unfused-contract-test PROPERTIES LABELS "cpu;moe;exactness")
+    endif()
     # The unfused step must not depend on the host contraction flags: this TU keeps the compiler's default contraction
     # (GCC gnu++20: contract across expressions; Clang: within an expression, the literal acc + w * x) and enables FMA
     # where it can. No explicit contraction flag: nothing in the build asks for the mode that ignores the
@@ -8959,6 +9055,10 @@ if(STRIX_FAMILY_HY4)
     add_executable(strix-hy4-rows apps/hy4_rows_main.cpp)  # verify rows bench + speculative decode (hy4_hip_rows)
     target_link_libraries(strix-hy4-rows PRIVATE strix_hy4_hip strix_spec strix_dist strix_tp_xport strix_core)
     strix_target_warnings(strix-hy4-rows)
+    # N concurrent requests through the shared slot cohort (strix/serve/packed_slot_cohort.hpp): ids vs solo, tok/s.
+    add_executable(strix-hip-hy4-cohort apps/hip_hy4_cohort_main.cpp)
+    target_link_libraries(strix-hip-hy4-cohort PRIVATE strix_hy4_hip strix_spec strix_serve)
+    strix_target_warnings(strix-hip-hy4-cohort)
 endif()
 
 # --- core packages (CORE-SPEC 17.4) ---

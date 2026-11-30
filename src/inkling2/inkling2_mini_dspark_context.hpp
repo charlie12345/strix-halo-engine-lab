@@ -136,7 +136,7 @@ inline void store_context(session::VisitKvRows cache, const float* k, const floa
 
 class MiniDSparkDeviceContext {
     using D = MiniDSparkCheckpoint;
-    static constexpr unsigned kChunk = 256U;
+    static constexpr unsigned kChunk = kMiniDSparkContextProjectionRows;
 
 public:
     MiniDSparkDeviceContext(unsigned positions, const MiniDSparkDeviceWeights& weights)

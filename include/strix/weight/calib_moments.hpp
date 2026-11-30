@@ -46,6 +46,12 @@ inline constexpr std::string_view kMomentFileTag = "strix-calib-moments/v4";
 inline constexpr std::string_view kDiagonalMomentFileTag = "strix-calib-moments/diagonal-v1";
 enum class MomentLayout { full, diagonal };
 
+// Rank-part input names (MomentSet::join_rank_parts): NAME@rRofW.
+inline constexpr std::string_view kRankPartSeparator = "@r";
+[[nodiscard]] inline std::string rank_part_name(std::string_view name, unsigned rank, unsigned world) {
+    return std::string(name) + std::string(kRankPartSeparator) + std::to_string(rank) + "of" + std::to_string(world);
+}
+
 struct InputMoments {
     std::string name;
     std::vector<std::string> consumers;
@@ -196,6 +202,62 @@ public:
                 throw std::runtime_error("calibration input " + e.name + " has " + std::to_string(e.rows) + " rows, " +
                                          std::to_string(attributed) + " attributed to registered windows: " + where);
         }
+    }
+    // Rank parts of one input (a tensor whose input columns are split by rank, each rank tapping its own columns):
+    // "NAME@rRofW" in each rank's file. join_rank_parts(a, b) returns a's set with b's inputs added, every pair
+    // NAME@r0of2 (a) + NAME@r1of2 (b) replaced by one input NAME whose columns are rank 0's then rank 1's. A diagonal
+    // joins exactly; a full join is block-diagonal (the cross-rank products were never formed), which is what each
+    // rank's own column block sees. Both sets must hold the same windows and the parts the same row counts.
+    [[nodiscard]] static MomentSet join_rank_parts(
+        const MomentSet& a, const MomentSet& b, std::size_t max_bytes = std::numeric_limits<std::size_t>::max()) {
+        if (a.layout_ != b.layout_) throw std::invalid_argument("rank join: moment layouts differ");
+        if (a.window_ids_ != b.window_ids_) throw std::invalid_argument("rank join: the ranks tapped different windows");
+        MomentSet out(a.threads_, a.layout_, max_bytes);
+        for (const auto& ids : a.window_ids_) out.add_window(ids);
+        const auto copy = [&out](const InputMoments& e, std::string_view name, std::uint32_t width) -> InputMoments& {
+            if (out.find(name)) throw std::invalid_argument("rank join: duplicate input " + std::string(name));
+            auto& d = out.declare(name, width, e.consumers);
+            d.rows = e.rows;
+            d.window_rows = e.window_rows;
+            return d;
+        };
+        const auto part = [](std::string_view name, unsigned rank) {
+            const auto at = name.rfind(kRankPartSeparator);
+            const std::string tail = std::string(kRankPartSeparator) + std::to_string(rank) + "of2";
+            return at != std::string_view::npos && name.substr(at) == tail ? name.substr(0, at) : std::string_view{};
+        };
+        std::vector<const InputMoments*> joined_b;
+        for (const auto& e : a.inputs_) {
+            const auto base = part(e.name, 0);
+            if (base.empty()) {
+                copy(e, e.name, e.width).h = e.h;
+                continue;
+            }
+            const auto* peer = b.find(rank_part_name(base, 1, 2));
+            if (!peer) throw std::invalid_argument("rank join: rank 1 lacks " + std::string(base));
+            if (peer->consumers != e.consumers || peer->rows != e.rows || peer->window_rows != e.window_rows)
+                throw std::invalid_argument("rank join: rank parts of " + std::string(base) + " disagree");
+            joined_b.push_back(peer);
+            const std::size_t w0 = e.width, w1 = peer->width, w = w0 + w1;
+            auto& d = copy(e, base, static_cast<std::uint32_t>(w));
+            if (a.layout_ == MomentLayout::diagonal) {
+                std::ranges::copy(e.h, d.h.begin());
+                std::ranges::copy(peer->h, d.h.begin() + static_cast<std::ptrdiff_t>(w0));
+            } else {
+                for (std::size_t i = 0; i < w0; ++i)
+                    std::copy_n(e.h.begin() + static_cast<std::ptrdiff_t>(i * w0), i + 1U, d.h.begin() + static_cast<std::ptrdiff_t>(i * w));
+                for (std::size_t i = 0; i < w1; ++i)
+                    std::copy_n(peer->h.begin() + static_cast<std::ptrdiff_t>(i * w1), i + 1U,
+                                d.h.begin() + static_cast<std::ptrdiff_t>((w0 + i) * w + w0));
+            }
+        }
+        for (const auto& e : b.inputs_) {
+            if (std::ranges::find(joined_b, &e) != joined_b.end()) continue;
+            if (!part(e.name, 1).empty()) throw std::invalid_argument("rank join: rank 0 lacks the part of " + e.name);
+            copy(e, e.name, e.width).h = e.h;
+        }
+        out.check_attribution("rank join");
+        return out;
     }
     [[nodiscard]] const Provenance& provenance() const noexcept { return provenance_; }
 

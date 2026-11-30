@@ -6,6 +6,8 @@
 #include "stage_bridge.hpp"
 
 #include <algorithm>
+#include <fstream>
+#include <iterator>
 #include <iostream>
 #include <stdexcept>
 
@@ -352,6 +354,31 @@ stage = [{id = "embed", op = "copy", out = "v", table = "before"}]
           "compiled legacy layer predicate");
     check(inspect_model_decl(md::ModelDescription{multi.fields}, options).identity == decl.identity, "stable identity");
 }
+
+// A [loop] section builds the same visits as the equivalent schedule.order, and a disagreeing pair is refused.
+void loop_section(const std::filesystem::path& fixture, const ModelDeclOptions& options) {
+    std::ifstream file(fixture, std::ios::binary);
+    std::string text{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+    constexpr V order = "[schedule]\norder = \"0..5, (6..17)*3, 18..23\"\n";
+    const auto at = text.find(order);
+    check(at != std::string::npos, "Inkling fixture schedule order");
+    const auto with = [&](V replacement) {
+        auto copy = text;
+        copy.replace(at, order.size(), replacement);
+        return inspect_model_decl(md::parse(copy, md::TableSyntax::root_array_tables), options);
+    };
+    const auto reference = inspect_model_decl(md::parse(text, md::TableSyntax::root_array_tables), options);
+    constexpr V loop = "[loop]\nfirst = 6\nlast = 17\npasses_native = 3\npasses_max = 3\n";
+    const auto looped = with(loop);
+    check(looped.schedule == reference.schedule, "[loop] schedule equals schedule.order");
+    check(looped.loop.declared && looped.loop.native().visits() == 48, "[loop] spec recorded");
+    check(with(std::string(order) + std::string(loop)).schedule == reference.schedule, "[loop] agrees with order");
+    refuses("disagrees with schedule.order", [&] {
+        (void)with(std::string(order) + "[loop]\nfirst = 6\nlast = 17\npasses_native = 2\npasses_max = 3\n");
+    });
+    refuses("loop.passes_max: required", [&] { (void)with("[loop]\nfirst = 6\nlast = 17\n"); });
+    std::cout << "D1 PASS [loop] schedule parity\n";
+}
 } // namespace
 
 int main(int argc, char** argv) try {
@@ -363,6 +390,7 @@ int main(int argc, char** argv) try {
     };
     qwen(load("qwen-27b.toml"));
     inkling(load("inkling2-mini.toml"));
+    loop_section(fixtures / "inkling2-mini.toml", options);
     invalid();
     tensors();
     templates_and_graphs(options);

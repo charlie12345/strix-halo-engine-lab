@@ -10,9 +10,9 @@ Additional routes cover Qwen3.8-27B, Hy4-flash, Inkling 2 Mini, ERNIE 5.5 Flash 
 Nemotron 3.5 Bolt E4B, MiniMax H3 (audio + video) and MiniMax-H3-Image (text to image).
 Models declare their forward pass, tensor roles, state and drafters as specifications on the shared core.
 Each generation path binds its model's drafter by default. Compatible assets and target verification
-determine whether a request can draft. The shared cohort decoder schedules served requests with
-independent state and can select proposal arms by live concurrency on supported bindings.
-[Model specifications](docs/model-specification.md) · [Serving](docs/engine/serving/serving.md#drafter-selection-in-serving) ·
+determine whether a request can draft. The shared cohort decoder schedules independent request
+lanes and selects among the proposal arms a route binds.
+[Model specifications](docs/model-specification.md) · [Cohort serving](docs/engine/scheduling/multi-request-cohort.md#shared-serving-decoder) ·
 [KV state](docs/architecture/07-state-kv-and-recurrence.md#shared-kv-and-tier-policy).
 
 Qwen3.8-27B and Hy4-flash can split pair prefill by layer while keeping tensor-parallel decode. The shared
@@ -22,6 +22,11 @@ The same build selects the tier and individual levers at runtime.
 [Pair prefill](docs/engine/prefill/pair-prefill.md#layer-split-prefill-before-tensor-parallel-decode) ·
 [Low-precision operations](docs/architecture/06-quantization-and-numerics.md#shared-low-precision-operations) ·
 [Tiers and gate v2](docs/methodology.md#tiers-and-gate-v2).
+
+The [adaptive depth and SCL options](docs/quality/adaptive-depth.md) default to off.
+They use shared plans and model-declared settings. The default preserves each model's
+native depth, including Inkling 2 Mini's trained loop.
+[Q-gate](docs/quality/q-gate.md) evaluates explicit quality modes against paired controls.
 
 ## Results
 
@@ -113,6 +118,11 @@ The FAST prose output digest matched across plain, MTP and MTP + wide.
 | 8K (8,192) | 1,359 | 6,030 | 1.392 |
 | 32K (32,768) | 5,358 | 6,116 | 5.394 |
 
+The [performance ledger](docs/records/best_on_record.md) records measurements by model, route,
+hardware and profile. For the latest route-specific qualification and rollout status, see
+[cohort serving](docs/engine/scheduling/multi-request-cohort.md#shared-serving-decoder) and
+[KV precision](docs/architecture/07-state-kv-and-recurrence.md#shared-kv-and-tier-policy).
+
 <a id="hardware"></a>
 
 ## Different hardware
@@ -126,10 +136,14 @@ orchestrator APIs and current integration limits, including pending INT4 runtime
 
 `strix-serve --model NAME --profile fast` starts the configured server. Use
 `strix run --model NAME --profile fast` for CLI generation. Replace `fast` with
-`exact` or `turbo` to select another column in the model TOML. The default
-is `fast`. FAST admits the native resolver's qualified levers for the active regime.
-TURBO inherits that set. The optional E4M3 KV shadow is selected by TURBO on
-CUDA Qwen3.8-27B. DeepSeek keeps its model-defined KV format in every tier.
+`exact` or `turbo` to select another column in the model TOML. When omitted,
+the model's recorded preset selects the tier. FAST admits qualified levers for
+the active regime.
+TURBO inherits that set. Qwen3.8-27B HIP decode CLIs select Int8G16 KV in FAST.
+The incoming HIP TURBO option selects Int4G16 and can be overridden with `--kv int8`
+or `--kv bf16`. Dense Qwen CUDA selects E4M3 KV in admitted TURBO regimes and has
+separate READY four-bit options. DeepSeek keeps its model-defined KV in every tier.
+[KV defaults and qualification](docs/architecture/07-state-kv-and-recurrence.md#shared-kv-and-tier-policy).
 
 For the short commands, put the local asset and launch arguments in
 `launch/NAME.toml` in your working directory. Use one file per model on each node.
@@ -221,9 +235,9 @@ Every engine's build and launch command: [getting started](docs/getting-started/
 | Qwen3.8-Flash-Next (UD-Q4_K_XL) | single, two replicas behind a router or opt-in pair prefill | MTP with drafter bundle; automatic prefill; `fast` | 111 GB weights on a 128 GB node | [UD-Q4_K_XL GGUF](https://huggingface.co/hyukudan/Qwen3.8-Flash-Next-GGUF-mirror) (mirror of `unsloth`, read as published); [distilled Q8_0 MTP draft head](https://huggingface.co/hyukudan/Qwen3.8-Flash-Next-MTP-distillG-Q8_0) |
 | Qwen3.8-27B (IU4 GGUF) | single or TP pair, opt-in HIP build | FAST model preset, EXACT reference, route-specific TURBO | 128 GB per node | [GGUF contract](docs/models/qwen3.8-27b/README.md) |
 | Hy4-flash (Q4_K_M GGUF) | single or USB4 pair, experimental HIP build | FAST default; BASE reference | 128 GB per node | [two-part GGUF](docs/models/hy4-flash/README.md#pack) |
-| DeepSeek V4.1 Flash (2-bit experts, 6.5-bit trellis dense) | pair over USB4 | exact default; `fast` | 2 x 128 GB | [expert GGUF](https://huggingface.co/hyukudan/deepseek-v4.1-flash-gguf-mirror), [dense overlay](https://huggingface.co/hyukudan/DeepSeek-V4.1-Flash-1017-strix-dense-U6), [trellis packs](https://huggingface.co/hyukudan/DeepSeek-V4.1-Flash-1017-strix-trellis-EXL3) |
-| MiniMax M3.1 Flash (EXL3 3.06 bpw) | pair TP2 | exact | 2 x 128 GB | [EXL3 3.06 bpw](https://huggingface.co/hyukudan/MiniMax-M3.1-Flash-EXL3-EAQ-v1-3.06-bpw-mirror) (mirror of `Mia-AiLab`, with our EXL3 draft); [draft source](https://huggingface.co/hyukudan/MiniMax-M3.1-Flash-DFlash2-mirror) |
-| GLM-5.3 Flash (EXL3 4.05 bpw) | pair TP2 | exact; opt-in WMMA prefill | 2 x 128 GB | [EXL3 4.05 bpw](https://huggingface.co/hyukudan/GLM-5.3-Flash-exl3-mirror) (mirror of `turboderp`) |
+| DeepSeek V4.1 Flash (2-bit experts, 6.5-bit trellis dense) | pair over USB4 | FAST model preset, EXACT reference | 2 x 128 GB | [expert GGUF](https://huggingface.co/hyukudan/deepseek-v4.1-flash-gguf-mirror), [dense overlay](https://huggingface.co/hyukudan/DeepSeek-V4.1-Flash-1017-strix-dense-U6), [trellis packs](https://huggingface.co/hyukudan/DeepSeek-V4.1-Flash-1017-strix-trellis-EXL3) |
+| MiniMax M3.1 Flash (EXL3 3.06 bpw) | pair TP2 | FAST model preset, EXACT reference | 2 x 128 GB | [EXL3 3.06 bpw](https://huggingface.co/hyukudan/MiniMax-M3.1-Flash-EXL3-EAQ-v1-3.06-bpw-mirror) (mirror of `Mia-AiLab`, with our EXL3 draft); [draft source](https://huggingface.co/hyukudan/MiniMax-M3.1-Flash-DFlash2-mirror) |
+| GLM-5.3 Flash (EXL3 4.05 bpw) | pair TP2 | FAST model preset, EXACT reference, TURBO with admitted WMMA prefill | 2 x 128 GB | [EXL3 4.05 bpw](https://huggingface.co/hyukudan/GLM-5.3-Flash-exl3-mirror) (mirror of `turboderp`) |
 | Inkling 2 Mini | single HIP or CUDA, or served replicas | EXACT model preset, FAST and TURBO by regime | Budget at load | [Checkpoint and route details](docs/models/inkling2-mini/README.md) |
 | ERNIE 5.5 Flash Preview | HIP pair | EXACT model preset, automatic admitted drafting | Budget per rank | [Pair and assets](docs/models/ernie-5.5-flash-preview/device-pair.md) |
 | Nemotron 3.5 Bolt E4B (Q4_K_M; EXL3 for `quality`) | single, opt-in build; opt-in pair prefill (`STRIX_G4_PAIR=1`) | exact default; `fast`; `quality` | 128 GB per node | official Q4_K_M GGUF (not mirrored by us); [EXL3 pack](https://huggingface.co/hyukudan/Nemotron-3.5-Bolt-E4B-EXL3); [MTP drafter](https://huggingface.co/hyukudan/Nemotron-3.5-Bolt-E4B-MTP-Drafter) |

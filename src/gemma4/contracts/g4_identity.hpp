@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "strix/head_argmax.hpp"
 #include "strix/model/bind.hpp"
 #include "strix/model_data/nemotron_3_5_bolt_e4b.hpp"
 
@@ -150,7 +151,7 @@ STRIX_G4_HD inline float gelu_tanh(float x) {
 }
 STRIX_G4_HD inline float softcap(float x) { return declared_tanh(x / logit_cap) * logit_cap; }
 STRIX_G4_HD inline bool better(float x, std::uint32_t id, float best, std::uint32_t best_id) {
-    return x > best || (x == best && id < best_id);
+    return head_argmax::ordered_better(x, id, best, best_id);
 }
 STRIX_G4_HD inline float embedding_value(float decoded, float scale = embedding_scale) {
     return bf16_value(bf16_bits(bf16_value(bf16_bits(decoded)) * scale));

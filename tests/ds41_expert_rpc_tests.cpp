@@ -186,6 +186,13 @@ void test_header() {
     h.bytes = 5000;
     h.flags = 3;
     auto b = x::encode_header(h);
+    constexpr std::array<std::uint8_t, 32> original_wire{
+        0x44, 0x53, 0x34, 0x58, 0x01, 0x00, 0x03, 0x00,
+        0x4d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x88, 0x13, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x03, 0x00, 0x00, 0x00, 0x5d, 0x0c, 0xbf, 0xc1,
+    };
+    expect(b == original_wire, "header matches the original wire bytes");
     const auto d = x::decode_header(b);
     expect(d.type == x::MsgType::experts && d.request == 77 && d.bytes == 5000 && d.flags == 3, "header round trip");
     b[9] ^= 1U;

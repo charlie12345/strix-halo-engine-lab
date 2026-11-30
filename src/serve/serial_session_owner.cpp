@@ -1,37 +1,6 @@
 #include "strix/serve/serial_session_owner.hpp"
 
 namespace strix::serve {
-namespace {
-[[noreturn]] void unsupported() {
-    throw std::invalid_argument("serial native-control owner has no generic state execution");
-}
-session::Policy no_retention() {
-    session::Policy p;
-    p.enabled = false; p.store = false; p.completed_turns = false;
-    return p;
-}
-}
-
-void SerialSessionOwner::ControlEngine::prefill(std::span<const std::uint32_t>, session::KvHandle&) { unsupported(); }
-session::StepResult SerialSessionOwner::ControlEngine::decode(session::KvHandle&, const session::SamplerState&) { unsupported(); }
-session::Capabilities SerialSessionOwner::ControlEngine::caps() const {
-    session::Capabilities c;
-    c.max_context = context_; c.max_slots = 1; c.max_batch = 1; c.owner_control = true;
-    // A native engine that samples takes the float filters itself (as the cohort owner declares them).
-    c.temperature = c.top_k = c.top_p = c.min_p = c.seed = samples_;
-    return c;
-}
-session::Hooks SerialSessionOwner::logical_hooks() {
-    session::Hooks h;
-    h.initialize = [](session::KvHandle) {};
-    h.release = [](session::KvHandle) {};
-    h.reset = [](session::KvHandle) { unsupported(); };
-    h.view = [](session::KvHandle, std::uint32_t) -> session::RankState { unsupported(); };
-    h.capture = h.view;
-    h.restore = [](session::KvHandle, std::uint32_t, const session::RankState&) { unsupported(); };
-    h.truncate = [](session::KvHandle, std::uint32_t, std::uint64_t) { unsupported(); };
-    return h;
-}
 SessionHooks SerialSessionOwner::owner_hooks(std::function<void(const GenerationStats&)> observe) {
     SessionHooks h;
     h.control_turn = [this](SessionRuntime& owner) { turn(owner); };
@@ -45,8 +14,11 @@ SessionHooks SerialSessionOwner::owner_hooks(std::function<void(const Generation
 }
 SerialSessionOwner::SerialSessionOwner(GenerationQueue& queue, GenerationEngine& native,
     std::function<void(const GenerationStats&)> observe)
-    : native_(native), engine_(native.context_tokens(), native.supports_sampling()), leases_(1, 1, logical_hooks()),
-      runtime_(queue, engine_, leases_, no_retention(), owner_hooks(std::move(observe))) {}
+    : native_(native),
+      engine_(native.context_tokens(), 1, "serial native-control owner has no generic state execution",
+              native.supports_sampling()),
+      leases_(1, 1, engine_.logical_hooks()),
+      runtime_(queue, engine_, leases_, NativeControlEngine::retention_disabled(), owner_hooks(std::move(observe))) {}
 
 void SerialSessionOwner::turn(SessionRuntime& owner) {
     if (!owner.reserve_serial(true)) return;

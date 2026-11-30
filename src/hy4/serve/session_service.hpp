@@ -7,6 +7,7 @@
 // (src/serve/api.cpp) from the ApiConfig that bind_api fills; nothing here is a second defaults branch.
 #include "strix/hy4/placement_policy.hpp"
 #include "strix/serve/api.hpp"
+#include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/hy4_chat.hpp"
 #include "strix/serve/json.hpp"
 #include "strix/serve/run.hpp"
@@ -36,6 +37,10 @@ struct Options {
     bool help = false;                      // --help
     bool no_mtp = false;                    // --no-mtp: the shared speculation opt-out (as the native rank)
     std::string dfly;                       // --dfly FILE|beside|off (empty: discover beside the pack)
+    // --slots N: concurrent requests on one forward (shared slot cohort, every row bitwise its slot alone). 1 = one lane,
+    // requests queue (the drafter selector with DFly2); N > 1 = N lanes, MTP chain per lane (DFly2 is one sequence's).
+    std::uint32_t slots = 1;
+    bool slots_given = false;
 };
 
 // The family argument parser (argument 0 is NOT a program name). Throws std::invalid_argument on an unknown option,
@@ -66,7 +71,13 @@ void bind_api(sv::ApiConfig& config, const Options& options, const PackFacts& pa
 
 struct SessionAssets {
     std::shared_ptr<const sv::ApiTokenizer> tokenizer;
-    std::unique_ptr<sv::GenerationEngine> engine;
+    std::unique_ptr<sv::GenerationEngine> engine;  // one lane (--slots 1)
+    // --slots N > 1: the shared cohort backend over the slots of one forward (owned by `owner`) and its scheduling.
+    std::shared_ptr<void> owner;
+    sv::CohortBackend* cohort = nullptr;
+    sv::CohortConfig cohort_config{};
+    std::uint64_t context_tokens = 0;
+    std::uint32_t vocab = 0;  // prompt ids below it (the cohort validates jobs before they reach a slot)
 };
 using SessionAssetLoader = std::function<SessionAssets(const Options&, const PackFacts&)>;
 [[nodiscard]] sv::Json placement_config(const model_description::ModelDescription&, const md::Query&);

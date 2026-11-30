@@ -372,6 +372,24 @@ int main(int argc, char** argv) try {
         o = E->forward_range(place.first(), place.last(), tok.data(), w.rows, head ? LogitRows::last : LogitRows::none); };
     ops.seam = [&](strix::pair::PipeFrame& f, bool save, std::size_t bytes) { f.staging->copy(save, 0, E->hidden_rows(), bytes); };
     ops.fence = [&] { E->sync(); };
+    const auto warmup_begin = Clock::now();
+    const bool warmup = strix::lever::select(layers::stage_warmup_lever, {}).on;
+    std::uint32_t warmup_rows = 0;
+    try {
+        warmup_rows = layers::warm_prefill_stage(warmup, place, prompt, a.wide, ops,
+            [&](std::uint32_t rows) {
+                const auto status = hipMemsetAsync(E->hidden_rows(), 0, std::size_t(rows) * row_bytes, stream);
+                if (status != hipSuccess)
+                    throw std::runtime_error(std::string("pair prefill warm-up seam: ") + hipGetErrorString(status));
+            },
+            [&] { E->reset(); });
+    } catch (...) {
+        if (up) up->abort("pair prefill warm-up failed");
+        if (down) down->abort("pair prefill warm-up failed");
+        throw;
+    }
+    std::printf("pair prefill warm-up: requested=%d rows=%u stage=%u ms=%.1f\n",
+                int(warmup), warmup_rows, place.stage, warmup_rows ? ms_since(warmup_begin) : 0.0);
     std::uint32_t first_token = 0;
     std::vector<float> dumped;
     for (unsigned pass = 0; pass < a.repeat; ++pass) {

@@ -69,6 +69,7 @@ struct PipelineCost {
     bool one_link = false;           // both directions' frames share one link rate (false: one link per direction)
     double tp_ms_per_row = 0.0;      // resident tensor-parallel route of a split-weight pair (0: none)
     double min_gain = 0.03;          // run noise: the layout-aware rule pipelines only if it wins by this fraction
+    double causal_ms_per_pair = 0.0; // measured incremental cost per query/key pair, both stages together
 };
 struct PipelineChoice {
     Mode mode = Mode::single;
@@ -80,12 +81,32 @@ struct PipelineChoice {
     double alt_ms = 0.0;             // predicted wall of the alternative (tensor route or one node)
     std::string reason;              // printed in the effective config
 };
+// Query/key pairs seen by a causal chunk starting after `past` rows, including self attention.
+[[nodiscard]] inline double causal_pairs(std::uint64_t past, std::uint64_t rows) {
+    const auto n = static_cast<double>(rows);
+    return n * (static_cast<double>(past) + (n + 1.0) / 2.0);
+}
+
 [[nodiscard]] inline double pipeline_wall_ms(std::uint64_t rows, std::uint32_t chunk, const PipelineCost& cost) {
     if (rows == 0U || chunk == 0U) return 0.0;
-    const auto chunks = static_cast<double>((rows + chunk - 1U) / chunk);
+    const std::uint64_t full = rows / chunk;
+    const std::uint64_t tail = rows % chunk;
+    const auto chunks = static_cast<double>(full + (tail != 0U));
     const auto n = static_cast<double>(rows);
-    return (chunks + 1.0) / 2.0 * (cost.fixed_ms + cost.ms_per_row * n / chunks) + cost.seam_ms +
-        cost.handoff_fixed_ms + cost.handoff_ms_per_row * n;
+    const auto overhead = cost.seam_ms + cost.handoff_fixed_ms + cost.handoff_ms_per_row * n;
+    if (cost.causal_ms_per_pair == 0.0)
+        return (chunks + 1.0) / 2.0 * (cost.fixed_ms + cost.ms_per_row * n / chunks) + cost.seam_ms +
+            cost.handoff_fixed_ms + cost.handoff_ms_per_row * n;
+
+    const auto work = [&](std::uint64_t past, std::uint64_t count) {
+        return cost.ms_per_row * static_cast<double>(count) + cost.causal_ms_per_pair * causal_pairs(past, count);
+    };
+    // Identical stage times per chunk give a wall of sum(stage work) + max(stage work).
+    // Full chunks grow monotonically with the causal history. Check the last full chunk and the true tail.
+    const double last_full = full == 0U ? 0.0 : work((full - 1U) * chunk, chunk);
+    const double last_tail = tail == 0U ? 0.0 : work(rows - tail, tail);
+    const double total = cost.fixed_ms * chunks + work(0U, rows);
+    return (total + cost.fixed_ms + std::max(last_full, last_tail)) / 2.0 + overhead;
 }
 // `candidates` in ascending order (ties keep the smaller chunk); `legal(chunk)` is the engine's tile rule.
 // A chunk covering the whole prompt has nothing to overlap and is never a pipeline.
@@ -93,13 +114,14 @@ template <class Legal>
 [[nodiscard]] PipelineChoice choose_pipeline(std::uint64_t rows, const PipelineCost& cost,
     std::span<const std::uint32_t> candidates, Legal&& legal) {
     PipelineChoice best;
-    best.single_ms = cost.single_ms_per_row * static_cast<double>(rows);
+    best.single_ms = cost.single_ms_per_row * static_cast<double>(rows) +
+        cost.causal_ms_per_pair * causal_pairs(0U, rows);
     for (const auto chunk : candidates) {
         if (chunk == 0U || chunk >= rows || !legal(chunk)) continue;
         const auto wall = pipeline_wall_ms(rows, chunk, cost);
         if (best.chunk == 0U || wall < best.pipeline_ms) {
             best.chunk = chunk;
-            best.chunks = (rows + chunk - 1U) / chunk;
+            best.chunks = rows / chunk + (rows % chunk != 0U);
             best.pipeline_ms = wall;
         }
     }

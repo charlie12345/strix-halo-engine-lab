@@ -7,6 +7,8 @@
 #endif
 #include "moe_core/expert_activation.hpp"
 #include "moe_core/grouped_microscaled_rows.hpp"
+#include "core/work_submission.hpp"
+#include "strix/env_flags.hpp"
 
 namespace strix::moe_core::grouped_microscaled {
 
@@ -105,6 +107,13 @@ struct ImageTileBinding {
 // Gate-up with the expert activation as the tile epilogue: the CTA owns gate columns [64 x, 64 x + 64) and the matching
 // up columns (+ outputs / 2), and stores activate_bf16(gate sum, up sum) -- the bits the FP32 [gate | up] image plus
 // expert_activation::launch would store -- at row r, column c of the tile's activation rows.
+inline bool fits_activated_form(const Args& args) {
+    return args.activation == expert_activation::Form::gelu_tanh ||
+           (args.activation == expert_activation::Form::softcapped_swiglu &&
+            args.gate_cap > 0.0F && args.up_cap > 0.0F);
+}
+
+template <expert_activation::Form Activation>
 struct ActivationPair {
     static constexpr bool kPaired = true;
     unsigned half;
@@ -115,12 +124,12 @@ struct ActivationPair {
 #if defined(__clang__)
 #pragma clang fp contract(off) reassociate(off)
 #endif
-        const moe::SoftcappedSwiglu<expert_activation::detail::DeviceMath> swiglu{gate_cap, up_cap};
-        output[std::size_t{row} * output_row + column] = expert_activation::detail::activate_bf16(swiglu, gate, up);
+        output[std::size_t{row} * output_row + column] =
+            expert_activation::encode<Activation, expert_activation::detail::DeviceMath>(gate, up, gate_cap, up_cap);
     }
 };
 
-template <packed::MatrixFormat Format>
+template <packed::MatrixFormat Format, expert_activation::Form Activation>
 struct ActivatedTileBinding {
     using Args = grouped_microscaled::Args;
     using Store = gemm::RawStore;
@@ -128,7 +137,7 @@ struct ActivatedTileBinding {
         gemm::Args shape;
         Store store;
         packed::PackedOperand<Format> weights;
-        ActivationPair pair;
+        ActivationPair<Activation> pair;
     };
 
     __device__ static __forceinline__ bool active(const Args& args, unsigned tile) {
@@ -295,21 +304,35 @@ inline hipError_t launch_small(const Args& args, const std::uint32_t* gather_row
 // where the inputs are a multiple of their K64 stage (both refused when explicitly requested otherwise; narrow covers
 // taller tiles with ceil(max tile rows / 32) row slices); Schedule::staged or a narrower K: the incumbent over
 // ceil(max tile rows / 128) row slices.
+inline unsigned bounded_grid_tiles(const Args& args, unsigned slices) {
+    if (!args.tile_count) return 0U;
+    static const bool requested = envcfg::flag("STRIX_HIP_MOE_BOUNDED_GRID", false);
+    if (!requested) return 0U;
+    const auto& device = hip::arch::detail::current_device_caps();
+    if (hip::arch::target_from_name(device.arch) != hip::arch::Target::Gfx1151) return 0U;
+    // Four CTAs per CU is an admission budget, not an occupancy estimate.
+    return core::bounded_tile_grid(args.count, args.outputs / gemm::kBN, slices, 4U * device.compute_units);
+}
+
+template <class Binding, class Sched = gemm::IncumbentSchedule, class A>
+inline hipError_t launch_tile_schedule(const A& args, hipStream_t stream) {
+    const unsigned slices = tile_row_slices(args.max_tile_rows, kRowsPerTile, Sched::kRows);
+    return gemm::gemm_packed_bf16<Binding, Sched, true>(
+        args, args.inputs, args.outputs, args.count, stream, slices, bounded_grid_tiles(args, slices));
+}
+
 template <class Binding, class A>
 inline hipError_t launch_tiles(const A& args, hipStream_t stream) {
     const bool k64 = args.inputs % TallSchedule::kStageK == 0U;
     switch (resolve_schedule(args.schedule, args.max_tile_rows, NarrowSchedule::kRows, k64, args.mean_tile_rows)) {
     case Schedule::tall:
         if (!k64) return hipErrorInvalidValue;
-        return gemm::gemm_packed_bf16<Binding, TallSchedule>(args, args.inputs, args.outputs, args.count, stream);
+        return launch_tile_schedule<Binding, TallSchedule>(args, stream);
     case Schedule::narrow:
         if (!k64) return hipErrorInvalidValue;
-        return gemm::gemm_packed_bf16<Binding, NarrowSchedule>(
-            args, args.inputs, args.outputs, args.count, stream,
-            tile_row_slices(args.max_tile_rows, kRowsPerTile, NarrowSchedule::kRows));
+        return launch_tile_schedule<Binding, NarrowSchedule>(args, stream);
     default:
-        return gemm::gemm_packed_bf16<Binding>(args, args.inputs, args.outputs, args.count, stream,
-                                               tile_row_slices(args.max_tile_rows, kRowsPerTile, gemm::kBM));
+        return launch_tile_schedule<Binding>(args, stream);
     }
 }
 
@@ -336,9 +359,11 @@ inline hipError_t launch_image(const DownImageArgs& args, hipStream_t stream) {
 template <packed::MatrixFormat Format>
 inline hipError_t launch_activated(const Args& args, hipStream_t stream) {
     if (!fits(args) || !args.pair_rows || !args.rebase_from || !args.rebase_to || (args.outputs / 2U) % 64U != 0U ||
-        !(args.gate_cap > 0.0F) || !(args.up_cap > 0.0F) || args.form != Form::bf16_tile)
+        !fits_activated_form(args) || args.form != Form::bf16_tile)
         return hipErrorInvalidValue;
-    return launch_tiles<ActivatedTileBinding<Format>>(args, stream);
+    if (args.activation == expert_activation::Form::gelu_tanh)
+        return launch_tiles<ActivatedTileBinding<Format, expert_activation::Form::gelu_tanh>>(args, stream);
+    return launch_tiles<ActivatedTileBinding<Format, expert_activation::Form::softcapped_swiglu>>(args, stream);
 }
 
 // launch / launch_activated with the input rows read in place (IndirectArgs): the same bits as on the gathered copy.
@@ -352,9 +377,11 @@ inline hipError_t launch_indirect(const IndirectArgs& args, hipStream_t stream) 
 template <packed::MatrixFormat Format>
 inline hipError_t launch_activated_indirect(const IndirectArgs& args, hipStream_t stream) {
     if (!fits_indirect(args) || !args.pair_rows || !args.rebase_from || !args.rebase_to || (args.outputs / 2U) % 64U != 0U ||
-        !(args.gate_cap > 0.0F) || !(args.up_cap > 0.0F) || args.form != Form::bf16_tile)
+        !fits_activated_form(args) || args.form != Form::bf16_tile)
         return hipErrorInvalidValue;
-    return launch_tiles<IndirectRows<ActivatedTileBinding<Format>>>(args, stream);
+    if (args.activation == expert_activation::Form::gelu_tanh)
+        return launch_tiles<IndirectRows<ActivatedTileBinding<Format, expert_activation::Form::gelu_tanh>>>(args, stream);
+    return launch_tiles<IndirectRows<ActivatedTileBinding<Format, expert_activation::Form::softcapped_swiglu>>>(args, stream);
 }
 
 #endif

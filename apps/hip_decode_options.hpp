@@ -573,6 +573,10 @@ struct Options {
     std::uint32_t http_batch = 0; // resolved route: zero selects the single adapter
     bool http_batch_explicit = false;
     std::uint32_t http_batch_cap = 0;
+    // Batched HTTP scheduler (--serve-route auto|private|cohort): "private" = MtpBatchRunner's own cycle; "cohort" = the
+    // shared multi-request decoder (serve::CohortDecoder through serve::CohortSession, apps/hip_mtp_cohort_backend.hpp);
+    // "auto" (the default) = serve_route_cohort(): the cohort where it serves what the private route serves.
+    std::string_view serve_route = "auto";
     bool http_build_slots_at_admission = false;
     std::string http_slot_reason;
     std::uint32_t http_default_max_tokens = 4096;
@@ -1344,10 +1348,24 @@ inline void resolve_http_route(Options& o) {
     return serve::make_job_sampler(s, error, o.mtp.sampler_options);
 }
 
+// --serve-route auto (the default): batched HTTP serving runs the cohort route (same ids as the private route for
+// greedy, sampled - coupled acceptance, per seed - and selection requests; qflash_fix4 t21c/t22/t23 on Qwen Flash) unless
+// the deployment needs what only the private route serves: live session control or session management routes,
+// slots built at admission. Per-request copy_rows / window_rows are refused on the cohort route (--serve-route private
+// keeps them). --serve-route private|cohort pins the route.
+[[nodiscard]] inline bool serve_route_cohort(const Options& o) noexcept {
+    if (o.serve_route == "cohort") return true;
+    if (o.serve_route != "auto") return false;
+    return o.http_serve && o.http_batch && !o.session_live_control && !o.session_management_requested &&
+           !o.http_build_slots_at_admission;
+}
+
 // HTTP serving runs the tiled MTP route after one calibration replay.
 inline void validate_http_serve(const Options& o, bool defer_prefill = false) {
     if (o.http_build_slots_at_admission && (!o.http_serve || !o.http_batch))
         throw std::invalid_argument("--http-slot-build admission requires batched HTTP serving");
+    if (o.serve_route == "cohort" && (!o.http_serve || !o.http_batch || o.session_live_control))
+        throw std::invalid_argument("--serve-route cohort requires batched HTTP serving without live session control");
     if (o.rtx_state_import && o.rtx_state_import_file.empty() && (!o.http_serve || o.http_batch))
         throw std::invalid_argument("--rtx-state-import requires --http-serve (the tiled MTP prompt) without --http-batch");
     if (!o.rtx_state_import_file.empty()) {
@@ -1491,6 +1509,15 @@ inline void apply_default_known_prefill_tails(Options& options, const char* sche
 [[nodiscard]] inline bool known_prefix_tail_tiles_prompts(const Options& options, std::uint32_t rows, bool split_prefill_profile) {
     const auto& w = options.known_prefix_wide_only_tail_rows;
     return !split_prefill_profile || std::find(w.begin(), w.end(), rows) == w.end();
+}
+
+inline void settle_known_prefill_prompt_ladder(Options& options) {
+    // A configured ladder may include pruned owners that are needed to prove the row classes.
+    if (!options.known_prefix_ladder_tail_rows.empty()) return;
+    const bool split = numerical_profile_pair(options).split();
+    for (const auto rows : options.known_prefix_tail_rows)
+        if (known_prefix_tail_tiles_prompts(options, rows, split))
+            options.known_prefix_ladder_tail_rows.push_back(rows);
 }
 
 inline void validate_known_prefill_options(const Options& options) {
@@ -2220,8 +2247,9 @@ inline strix::qwen::profile::Resolution resolve_request_product_profile(const Op
     const std::string execution = qwen_ladder_execution(o, prompt_tokens);
     auto inputs = o.product_profile_inputs;
     if (prompt_tokens != 0) inputs.max_prompt_tokens = prompt_tokens;
+    const std::string promotion_execution = qwen_promotion_execution(o, prompt_tokens);
     inputs.regime = strix::profile::Regime{strix::profile::Phase::prefill, prompt_tokens, 1, o.profile_device_class, execution};
-    inputs.regime.promotion_execution = qwen_promotion_execution(o, prompt_tokens);
+    inputs.regime.promotion_execution = promotion_execution;
     return strix::qwen::profile::resolve_requested(o.product_profile_requested, inputs);
 }
 
@@ -3029,7 +3057,7 @@ inline Options parse_options(
             argument == "--http-default-temperature" || argument == "--http-default-top-k" ||
             argument == "--http-default-top-p" || argument == "--http-default-min-p" ||
             argument == "--http-max-queue" || argument == "--http-max-connections" || argument == "--http-batch" ||
-            argument == "--http-slot-build" || argument == "--rtx-state-import-decode-threads") {
+            argument == "--http-slot-build" || argument == "--serve-route" || argument == "--rtx-state-import-decode-threads") {
             if (index + 1 >= argc || std::string_view(argv[index + 1]).starts_with("--"))
                 throw std::invalid_argument(std::string(argument) + " requires a value");
             const std::string_view value = argv[++index];
@@ -3077,6 +3105,11 @@ inline Options parse_options(
             else if (argument == "--http-batch") {
                 options.http_batch = options.http_batch_cap = u32("HTTP batch");
                 options.http_batch_explicit = true;
+            }
+            else if (argument == "--serve-route") {
+                if (value != "private" && value != "cohort" && value != "auto")
+                    throw std::invalid_argument("--serve-route requires auto|private|cohort");
+                options.serve_route = value == "cohort" ? "cohort" : value == "auto" ? "auto" : "private";
             }
             else if (argument == "--http-slot-build") {
                 if (value != "admission" && value != "on-demand")

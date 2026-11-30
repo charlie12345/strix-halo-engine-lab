@@ -35,6 +35,32 @@ double useful(std::uint32_t rows, double a) {
     return sum;
 }
 
+void large_cohort_confidence_test() {
+    auto demand = lanes(64, 1, 8);
+    const std::array<float, 8> high{1, 1, 1, 1, 1, 1, 1, 1};
+    const std::array<float, 8> low{1, 0.5f, 0, 0, 0, 0, 0, 0};
+    for (auto& lane : demand) lane.accept = lane.lane % 2U == 0U ? high : low;
+    const CycleCost cost{1000.0, 1.0, 0.0, 0.0};
+    RowLimits limits;
+    limits.rows_per_forward = 320;
+    RowPlanner planner;
+    const auto first = planner.plan(demand, cost, limits).rows;
+    check(first.size() == 64 && std::accumulate(first.begin(), first.end(), 0U) == 320,
+          "C64 allocates 320 offered rows");
+    for (std::size_t i = 0; i < first.size(); ++i)
+        check(first[i] == (i % 2U == 0U ? 8U : 2U), "C64 grows the higher-confidence prefixes first");
+
+    std::reverse(demand.begin(), demand.end());
+    const auto& reversed = planner.plan(demand, cost, limits).rows;
+    check(std::equal(first.rbegin(), first.rend(), reversed.begin(), reversed.end()),
+          "C64 plan follows lane IDs across input permutations");
+
+    limits.max_cycle_ms = 1064.0;
+    const auto& limited = planner.plan(demand, cost, limits);
+    check(total(limited) == 64 && near(limited.expected_tokens, 64),
+          "C64 latency bound keeps all anchors before drafts");
+}
+
 void cost_model_tests() {
     // The priors with a = 0.9: four lanes hold four rows each and eight lanes fill 32 rows.
     const std::array<std::uint32_t, 4> totals{4, 8, 16, 32};
@@ -55,6 +81,15 @@ void cost_model_tests() {
     plan = plan_rows(two, cost, fixed);
     check(plan.rows == std::vector<std::uint32_t>{3, 3}, "single qualified total is used");
     check(near(plan.expected_ms, 10 + 2 * 6 + 3 * 2 + 1 * 4), "lane and draft cost terms");
+
+    // A fixed draft charge is paid once. The solver can take two profitable rows even when one would lose.
+    const auto offers = lanes(2, 1, 2);
+    CycleCost mixed{10.0, 0.0, 0.0, 1.0, 3.0};
+    plan = plan_rows(offers, mixed, RowLimits{}, 0.75);
+    check(total(plan) == 4U && near(plan.expected_ms, 15.0), "two rows can amortize the proposal charge");
+    mixed.draft_fixed_ms = 6.0;
+    plan = plan_rows(offers, mixed, RowLimits{}, 0.75);
+    check(total(plan) == 2U && near(plan.expected_ms, 10.0), "unprofitable proposals keep the plain round");
 
     // Nothing to run.
     plan = plan_rows({}, CycleCost{}, RowLimits{});
@@ -342,7 +377,9 @@ void plane_slot_tests() {
 }  // namespace
 
 int main() {
-    cost_model_tests(); monotone_tests(); limit_tests(); table_tests(); starvation_tests(); snap_tests(); drain_tests();
+    cost_model_tests();
+    large_cohort_confidence_test();
+    monotone_tests(); limit_tests(); table_tests(); starvation_tests(); snap_tests(); drain_tests();
     plane_slot_tests(); drafting_lane_tests();
     std::cout << "row budget failures: " << failures << '\n';
     return failures ? 1 : 0;

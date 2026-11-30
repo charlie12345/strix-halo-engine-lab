@@ -126,7 +126,7 @@ inline const std::vector<EnvItem>& env_items() {
          "Measurement: prefill dense rows v4 runs the exact projections on the shared FMA-rows core, same ascending fmaf chain, bitwise == v3; exact two-node prefill 12.68 / 12.69 s vs 12.81 s at 8,192 tokens, logits / state / token hashes equal (=3 restores v3). Dense rows v3 groups the projections of one input (KDA f_a / g_a / b, DSA wk / gate / weights_proj) in one 128 x 64 launch, same ascending fmaf chain, bitwise == v2; grouped calls 6.77 vs 9.33 ms (KDA) and 6.62 vs 8.98 ms (DSA) at 8192 rows; TTFT 14.34 -> 14.29 s at 8,192 tokens (=2 restores v2, =1 v1)", false, true},
         {"pf-dense-form-auto", "STRIX_GLM_PF_DENSE_FORM", "0", "0",
          "Guard: physical form of dense rows v4 (shared FMA-rows core), read only with STRIX_GLM_PF_DENSE_ROWS=4: 0 selects the form per shape, 1..7 force one form where the shape admits it (diagnostic; every form gives the same bytes)", false, true},
-        {"spec-arbiter", "STRIX_SPEC_ARBITER", model_data::glm_5_3_flash::speculation::hip::lookup ? "1" : "0", "0",
+        {"spec-arbiter", "STRIX_SPEC_ARBITER", model_data::glm_5_3_flash::drafter::policy::hip::lookup ? "1" : "0", "0",
          "The shared arm selector compares MTP, one-row verify and context lookup using the replicated cost table (=0 keeps the MTP chain alone)", false, true},
         {"max-rows-auto", "STRIX_GLM_MAX_ROWS_AUTO", "1", "0",
          "Measurement: exact 8192 vs 4096 rows, 8K TTFT -4 %, 32K 116.3 -> 109.9 s (-5.5 %); +7.3 GiB per rank", false, true},
@@ -355,6 +355,7 @@ struct PrefillWork {
     // the full device product and the pack / route / rank scope of the promotion key. Empty: no promotion row decides.
     std::string_view product{};
     strix::profile::LadderScope scope{};
+    bool promotion_only = false;
 };
 
 // Whether a GLM run spells the promotion key: a sealed pf_wmma promotion row, or STRIX_PROMOTION_KEY=1 (the captures
@@ -377,14 +378,18 @@ inline PrefillWork single_lane_prefill(bool ready, std::uint64_t prompt, std::ui
     return {ready, prompt, capacity, rows, 1U, generated, routed_scratch, link};
 }
 
-// Only the FAST band receipt applies to serve, including when TURBO inherits it: a fresh whole prompt (one call; with
-// no decoding cohort the scheduler sends the rest of the prompt at once and the engine cuts it into max_rows pieces,
-// as the CLI does) asks the ladder up to the band's own upper edge (kPrefillBandMaxPrompt, data of the band row).
+// Serve uses the same unscoped bands for a fresh whole prompt. Beyond them it can capture or match a scoped
+// receipt for this served execution, while the ordinary CLI literal remains unavailable.
 inline PrefillWork serve_prefill_work(bool pair_ready, bool fresh, std::uint64_t prompt, std::uint64_t capacity,
                                       unsigned rows, unsigned generated, bool routed_scratch,
-                                      std::string_view link = kMeasuredPrefillLayouts[0]) {
-    return single_lane_prefill(pair_ready && fresh && prompt <= kPrefillBandMaxPrompt,
-                               prompt, capacity, rows, generated, routed_scratch, link);
+                                      std::string_view link = kMeasuredPrefillLayouts[0],
+                                      const strix::profile::PromotionScope& promotion = {}) {
+    const bool promotion_only = prompt > kPrefillBandMaxPrompt;
+    auto work = single_lane_prefill(pair_ready && fresh && (!promotion_only || promotion.known()),
+                                    prompt, capacity, rows, generated, routed_scratch, link);
+    apply_promotion_scope(work, promotion);
+    work.promotion_only = promotion_only;
+    return work;
 }
 
 inline std::optional<strix::profile::Resolution> resolve_product(const Request& r, const EnvGet& env, bool baseline,
@@ -401,13 +406,13 @@ inline std::optional<strix::profile::Resolution> resolve_product(const Request& 
     auto inputs = r.product;
     inputs.env = profile_env;
     const auto settings = prefill_settings(work.link, work.routed_scratch);
-    const auto execution = work.pair_ready ? p::ladder_execution({"hip", kTurboPrefillDevice,
-            {work.prompt, work.capacity, work.lanes, work.rows, work.rows, 1, 0, work.generated}, settings})
-                                           : std::string{};
+    const p::JointWorkload workload{work.prompt, work.capacity, work.lanes, work.rows, work.rows, 1, 0, work.generated};
+    const auto execution = work.pair_ready && !work.promotion_only
+        ? p::ladder_execution({"hip", kTurboPrefillDevice, workload, settings}) : std::string{};
+    const auto promotion = work.pair_ready
+        ? p::ladder_promotion_execution({"hip", work.product, workload, settings, work.scope}) : std::string{};
     inputs.regime = {p::Phase::prefill, work.prompt, work.lanes,
-                     execution.empty() ? std::string_view{} : kTurboPrefillDevice, execution};
-    const auto promotion = execution.empty() ? std::string{} : p::ladder_promotion_execution({"hip", work.product,
-            {work.prompt, work.capacity, work.lanes, work.rows, work.rows, 1, 0, work.generated}, settings, work.scope});
+                     execution.empty() && promotion.empty() ? std::string_view{} : kTurboPrefillDevice, execution};
     inputs.regime.promotion_execution = promotion;
     auto product = p::resolve(product_profile_engine, inputs);
     // Baseline vetoes profile additions; explicit environment values still win.
@@ -537,7 +542,7 @@ inline Effective resolve(const Request& r, const EnvGet& env, const ModelFacts& 
     const bool eligible = !env_is(env, "STRIX_GLM_SMOKE_HEAD", "1") && e.identity.value != "r1b-all" &&
                           r.xch == "comm" && requested_prefill != "wmma" && (r.world == 1 || r.world == 2);
     e.mtp_spec_candidate = normal_decode &&
-        requested.value_or(!e.baseline && model_data::glm_5_3_flash::speculation::hip::mtp) &&
+        requested.value_or(!e.baseline && model_data::glm_5_3_flash::drafter::policy::hip::mtp) &&
         r.mtp.value_or(true) && r.xch == "comm";
     const bool enabled = e.mtp_spec_candidate && eligible && facts.mtp_complete;
     e.mtp_spec = {enabled ? "1" : "0", requested ? "explicit" : src_b};
@@ -586,15 +591,14 @@ inline Effective resolve(const Request& r, const EnvGet& env, const ModelFacts& 
     else if (r.xch == "xfer") e.max_rows = {"4096", "auto-4096-xfer"};
     else if (e.prefill == "ref") e.max_rows = {"4096", "auto-4096-ref"};
     else e.max_rows = {"8192", "auto-8192"};
-    for (const auto& it : env_items()) {
-        const auto v = strix::profile::resolve_default(it, e.baseline, env);
+    strix::profile::for_each_default(env_items(), e.baseline, env, [&](const EnvItem& it, const auto& v) {
         using Source = strix::profile::DefaultSource;
         e.env[it.env] = {v.value, v.source == Source::env || v.source == Source::cli ? "explicit" :
                                 v.source == Source::baseline ? "baseline" : "default"};
         // Prefill variant selectors: an unknown value fails here, at startup, instead of
         // silently selecting the default inside the engine.
         if (const auto* p = strix::glm::pf::pf_variant_find(it.env)) (void)strix::glm::pf::pf_variant_parse(*p, v.value.c_str());
-    }
+    });
     // Split frames are cut by the publishing producers on the fused boundary (engine split_on gate): with either one
     // resolved off the engine never splits, so the effective policy is off and the receipt says so.
     if (e.split_policy.mode != strix::xport::SplitFramePolicy::Mode::off &&

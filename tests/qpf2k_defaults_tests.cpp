@@ -1,4 +1,5 @@
 #include "strix/qpf2k_defaults.hpp"
+#include "strix/qsa_prefill_stage_plan.hpp"
 #include "strix/dispatch_fuse.hpp"
 #include "strix/known_prompt_chunks.hpp"
 #include "strix/q51_known_rows.hpp"
@@ -121,6 +122,59 @@ void policy_tests() {
     manifest.tensors.insert(manifest.tensors.begin(), gate);
     expect(qpf2k::has_gsq_gate(manifest), "a mixed manifest excludes defaults for the entire GSQ owner");
     qpf2k::defaulted_items = all;
+}
+
+// The exact 32K tiled-prefill configuration is common to fresh CLI and
+// resident server owners. Exercise the startup and admission phases in order.
+void record_tiled_prefill_switches() {
+    struct Control { const char* key; const char* value; };
+    static constexpr Control controls[] = {
+        {"STRIX_QPF2K_QSA", "1"},
+        {"STRIX_QPF2K_QSA_MASK", "0x2257"},
+        {"STRIX_QPF2K_HC", "1"},
+        {"STRIX_QPF2K_HC_MASK", "14"},
+        {"STRIX_QPF2K_HC_OUTPUT3", "1"},
+        {"STRIX_QPF2K_HC_OUTPUT3_BAND", "16"},
+        {"STRIX_QPF2K_SCORE_ROWS", "auto"},
+        {"STRIX_PREFILL_PLE_BATCH", "1"},
+        {"STRIX_QPF2K_SHARED_PRE", "1"},
+        {"STRIX_QPF2K_MOE_MC", "1"},
+        {"STRIX_QPF2K_MOE_HDR", "1"},
+    };
+    for (const auto owner : {qpf2k::PrefillOwner::single_request, qpf2k::PrefillOwner::resident_server}) {
+        for (const auto& control : controls) {
+            for (const auto* override_value : {static_cast<const char*>(nullptr), "0"}) {
+                Environment env;
+                if (override_value) env.emplace(control.key, override_value);
+                const auto get = [&](const char* name) -> const char* {
+                    const auto it = env.find(name);
+                    return it == env.end() ? nullptr : it->second.c_str();
+                };
+                const auto put = [&](const char* name, const char* value) { return env.emplace(name, value).second; };
+                qpf2k::initialize(get, put, qpf2k::startup_items);
+                qpf2k::apply_organization(qpf2k::admitted_organization(owner), get, put);
+                const auto* value = get(control.key);
+                if (std::string_view(control.key) == "STRIX_QPF2K_SCORE_ROWS") {
+                    const unsigned mode = qsa_score_rows_mode(value);
+                    for (const unsigned blocks : {4096U, 4097U}) {
+                        const auto effective = mode == qsa_score_rows_auto ? qsa_auto_score_rows(blocks, false) : mode;
+                        expect(effective == (!override_value && blocks > 4096U ? 32U : 16U),
+                               "record QSA score row width follows its block-count band and off switch");
+                    }
+                }
+                const std::string message = std::string("tiled prefill ") + control.key +
+                    (override_value ? " override" : " record default");
+                expect(value && std::string_view(value) == (override_value ? override_value : control.value),
+                       message.c_str());
+            }
+        }
+    }
+    Environment decode;
+    initialize(decode);
+    expect(decode.at("STRIX_DISPATCH_FUSE") == "1", "Qwen decode dispatch fuse record default");
+    decode = {{"STRIX_DISPATCH_FUSE", "0"}};
+    initialize(decode);
+    expect(decode.at("STRIX_DISPATCH_FUSE") == "0", "Qwen decode dispatch fuse explicit off");
 }
 
 class Rows final : public KnownPromptWindowBackend, public SerialGreedyStepBackend {
@@ -423,6 +477,37 @@ private:
     std::optional<std::string> previous_;
 };
 
+void record_launch_switches() {
+    expect(qpf2k::window_attn_v2_switch(nullptr, nullptr, false), "verify window grouped score is the default");
+    for (const auto* value : {"0", "off", "false"})
+        expect(!qpf2k::window_attn_v2_switch(value, nullptr, false), "verify window grouped score switches off");
+    expect(!qpf2k::window_attn_v2_switch(nullptr, "0", false) &&
+           !qpf2k::window_attn_v2_switch(nullptr, nullptr, true), "master switches turn off grouped scoring");
+    expect(qpf2k::ple_window_warm_switch(nullptr, nullptr, nullptr), "MTP PLE warming is the default");
+    expect(!qpf2k::ple_window_warm_switch("0", nullptr, nullptr) &&
+           !qpf2k::ple_window_warm_switch(nullptr, "0", nullptr) &&
+           !qpf2k::ple_window_warm_switch(nullptr, nullptr, "1"), "PLE warming off switches");
+    for (const bool wmma_output : {false, true}) {
+        const auto recompute = [&](const char* value) {
+            return qpf2k::hc_recompute_norm_enabled(qpf2k::hc_recompute_norm_mode(value), wmma_output);
+        };
+        expect(recompute(nullptr) == wmma_output && !recompute("0") && recompute("1"),
+               "HC norm storage defaults to recompute with WMMA output and respects both overrides");
+    }
+    const EnvSetting master("STRIX_QPF2K_DEFAULTS");
+    master.set(nullptr);
+    for (const auto* key : {"STRIX_PREFILL_MOE_MERGE_VEC", "STRIX_PREFILL_FINAL_CONE",
+                            "STRIX_QSA_DECODE_ATTN_V2", "STRIX_QSA_DECODE_VALUE_V2",
+                            "STRIX_QSA_DECODE_FUSED_MAXIMA", "STRIX_MOE_R1_GLUE_FUSE",
+                            "STRIX_MOE_R1_TAIL_FOLD"}) {
+        const EnvSetting control(key);
+        control.set(nullptr);
+        expect(qpf2k::long_context_item_enabled(key, false), key);
+        control.set("0");
+        expect(!qpf2k::long_context_item_enabled(key, false), key);
+    }
+}
+
 void ple_reclaim_tests() {
     using ple_reclaim::Mode;
     const EnvSetting flag("STRIX_PLE_RECLAIMABLE"), defaults("STRIX_QPF2K_DEFAULTS");
@@ -609,10 +694,12 @@ int main(int argc, char** argv) {
     for (const auto& entry : qpf2k::defaults)
         expect(qpf2k::suppressed(entry.item, false), "baseline suppresses cached controlled settings for ordinary owners too");
     qpf2k::baseline = false;
-    try { policy_tests(); schedule_tests(); sched_defer_tests(); reexec_handoff_tests();
+    try { policy_tests();
+          record_tiled_prefill_switches(); schedule_tests(); sched_defer_tests(); reexec_handoff_tests();
 #if defined(__linux__)
           real_restart_tests(argv[0]);
 #endif
+          record_launch_switches();
           ple_reclaim_tests(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     std::cout << "qpf2k default qualification tests passed\n";

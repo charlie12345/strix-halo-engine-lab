@@ -69,10 +69,52 @@ void pressure() {
     require(retired_experts == retired_pages, "PLE and expert adapters agree on the protected LRU order");
     turn->finish();
 }
+
+void shared_rows() {
+    using strix::residency::ExpertRefill;
+    using strix::residency::RefillLayer;
+    constexpr std::array<std::uint8_t, 7> bytes{0, 1, 2, 3, 4, 5, 6};
+    const std::array<const std::uint8_t*, 7> sources{&bytes[0], &bytes[1], &bytes[2], &bytes[3], nullptr, &bytes[5], &bytes[6]};
+    std::array<std::int32_t, 7> slot_of{-1, -1, -1, -1, -1, 0, -1};
+    std::array<std::int32_t, 3> occupants{5, -1, -1};
+    std::array<std::uint64_t, 3> last_used{};
+    const RefillLayer layer{0, slot_of, occupants, last_used, sources, 16};
+    const std::array<std::uint32_t, 12> routes{0, 0, 2, 6, 2, 4, 1, 6, 4, 5, 2, 4};
+    ExpertRefill refill;
+    refill.begin_token(2U);
+    std::vector<unsigned> copied;
+    unsigned waits = 0;
+    const auto wait = [&] { ++waits; };
+    const auto copy = [&](std::size_t, const std::uint8_t* source) { copied.push_back(*source); };
+    require(refill.apply(layer, routes, wait, copy, 3U), "copy budget used by most shared experts");
+    require(copied == std::vector<unsigned>{2U, 6U}, "distinct rows, first-occurrence tie and missing source");
+    require(occupants == std::array<std::int32_t, 3>{5, 2, 6} && waits == 1, "late row hit protected");
+    const auto st = refill.stats();
+    require(st.remote == 11U && st.dynamic_hits == 1U && st.not_in_source == 1U &&
+            st.copies == 2U && st.over_budget == 2U && st.copied_bytes == 32U, "per-route and per-copy accounting");
+    bool rejected = false;
+    try {
+        (void)refill.apply(layer, std::span(routes).first(11U), wait, copy, 3U);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    require(rejected && refill.stats().remote == st.remote, "partial row rejected before accounting");
+
+    // With one slot, a repeated id in one row ties with an expert used by
+    // one row, and loses to an expert shared by two rows.
+    slot_of.fill(-1);
+    occupants.fill(-1);
+    refill.begin_token(1U);
+    copied.clear();
+    const std::array<std::uint32_t, 4> repeated{1, 1, 2, 2};
+    require(refill.apply(layer, repeated, wait, copy, 2U) && copied == std::vector<unsigned>{1U},
+            "equal row counts preserve first occurrence");
+}
 }  // namespace
 
 int main() try {
     pressure();
+    shared_rows();
     return 0;
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

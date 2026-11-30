@@ -377,7 +377,7 @@ public:
     }
     void stopped() override { std::printf("rank 0: STOPPED\n"); }
     void handle(const sv::HttpRequest& r, sv::HttpResponseWriter& w) override {
-        if(assets_->session_enabled && (r.path.starts_with("/v1/sessions") || r.path=="/v1/cache/stats")) {
+        if(assets_->session_admin && (r.path.starts_with("/v1/sessions") || r.path=="/v1/cache/stats")) {
             try {
                 const auto command=sv::session_command(r.method,r.path,r.body);
                 auto reply=assets_->sessions.tasks.submit(command);

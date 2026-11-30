@@ -2,7 +2,7 @@
 
 #include "strix/lowprec/kv_q.hpp"
 #include "strix/session/kv_row_append.hpp"
-#include "strix/session/kv_row_codec.hpp"
+#include "strix/attn/kv_nvfp4_decode.hpp"
 #include "strix/session/resident_kv_pages.hpp"
 
 #include <cuda_runtime.h>
@@ -25,9 +25,11 @@ __device__ inline unsigned warp_max(unsigned value) {
     return value;
 }
 
-template <kv::Form F, bool Write>
+template <kv::Form F, bool Write, bool Rne = false>
 __device__ void pack_head(const auto& source, unsigned width, std::uint8_t* codes,
                           std::uint8_t* scales, float* outer, unsigned* failure) {
+    namespace kn = strix::attn::kv_nvfp4;
+    static_assert(!Rne || (F == kv::Form::nvfp4_g16_row && Write));
     constexpr bool fp8 = F == kv::Form::e4m3_e8m0_g32;
     constexpr unsigned group = fp8 ? codec::fp8_group : codec::fp4_group;
     const unsigned lane = threadIdx.x;
@@ -49,7 +51,7 @@ __device__ void pack_head(const auto& source, unsigned width, std::uint8_t* code
                 if (lane == 0U) atomicOr(failure, 1U);
                 return;
             }
-            outer_e = codec::outer_exponent<F>(row_max);
+            outer_e = Rne ? kn::rne_outer_exponent(row_max) : codec::outer_exponent<F>(row_max);
             if constexpr (Write) {
                 if (lane == 0U) *outer = codec::sf::pow2f(outer_e);
             }
@@ -71,8 +73,10 @@ __device__ void pack_head(const auto& source, unsigned width, std::uint8_t* code
                     if (!codec::finite_value<F>(largest, exponent + outer_e)) atomicOr(failure, 1U);
                 }
             } else {
-                if (lane == 0U) scales[start / group] = codec::scale_code<F>(exponent);
-                const unsigned code = codec::code<F>(bits, exponent + outer_e, group_max == 0U);
+                const auto scale = Rne ? kn::rne_scale_code(group_max, outer_e) : codec::scale_code<F>(exponent);
+                if (lane == 0U) scales[start / group] = scale;
+                const unsigned code = Rne ? kn::rne_code(bits, outer_e, kn::sf::e4m3(scale))
+                                         : codec::code<F>(bits, exponent + outer_e, group_max == 0U);
                 if constexpr (fp8) {
                     auto* dst = codes + start;
                     if (live == group && reinterpret_cast<std::uintptr_t>(dst) % alignof(std::uint32_t) == 0U) {

@@ -58,6 +58,13 @@ struct Bf16RowProjection {
     }
 };
 
+// One projection of a call whose members can read different activation rows.
+template <class Projection>
+struct InputRowProjection {
+    const float* input;
+    Projection projection;
+};
+
 // Value class of a dense activation operand, declared by the caller that produced it.
 // bf16_exact: every element is a finite FP32 value exactly representable in BF16 (the
 // producer stored RN_bf16 of its result, or widened a BF16 tensor).

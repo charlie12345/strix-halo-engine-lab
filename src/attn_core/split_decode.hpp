@@ -12,6 +12,10 @@
 //   Read::bf16  the BF16 cache [position][kv_head][Dim] itself (differs from the exact walk only by summation order).
 //   Read::kv8   the Int8G16 shadow of that cache at the same element index (scales per 16 features), written from the
 //               BF16 rows by attn_core/cache_shadow.hpp mirror_i8g16_bf16 (the same writer after prefill and decode).
+//   Read::i4    the Int4G16 shadow (kv-shadow-i4g16-v1, 0.625 B per element), writer mirror_q4_bf16<Form::i4>.
+//   Read::fp4   the Fp4G16 shadow (values of kv-nvfp4-g16-row-pow2-v1, 0.625 B per element), mirror_q4_bf16<Form::fp4>;
+//   Read::k8v4  Int8G16 keys and Int4G16 values (0.875 B per element on average), mirror_q4_bf16<Form::k8v4>.
+//               gfx1151 has no FP4 unit: codes are decoded in registers (nibble table, exact power-of-two scale).
 // Contract (FAST: bits depend on Tile and on this order, never on the row count, the window or the launch):
 //   split  per (row, kv head, tile): wave w scores keys w, w + 8, ... of the tile; lane l holds features
 //          [Dim/32 l, +Dim/32) of the key and of each of the Group query heads; score = FP32 fma chain over the lane's
@@ -30,6 +34,7 @@
 #include "attn_core/shadow_kv_read.hpp"
 #include "core/wave_uniform.hpp"
 #include "strix/attn/cache_shadow.hpp"
+#include "strix/attn/kv_bf16_window.hpp"
 
 #include <cmath>
 #include <cstddef>
@@ -38,14 +43,19 @@
 namespace strix::attn_core::split_decode {
 namespace cs = strix::attn::cache_shadow;
 
-enum class Read : std::uint32_t { bf16 = 0, kv8 = 1 };
+enum class Read : std::uint32_t { bf16 = 0, kv8 = 1, i4 = 2, fp4 = 3, k8v4 = 4 };
+// Shadow form a read takes (Form::none for the BF16 cache).
+constexpr cs::Form shadow_form(Read r) {
+    return r == Read::kv8 ? cs::Form::kv8 : r == Read::i4 ? cs::Form::i4 : r == Read::fp4 ? cs::Form::fp4
+           : r == Read::k8v4 ? cs::Form::k8v4 : cs::Form::none;
+}
 inline constexpr unsigned threads = 256U, waves = threads / 32U;
 
 // K / V of one attention layer. `width` = kv_heads * Dim (row stride of the cache and of the shadow) for both forms.
 struct Kv {
     const std::uint16_t* k = nullptr;  // BF16 cache [position][kv_head][Dim]
     const std::uint16_t* v = nullptr;
-    cs::ShadowRead shadow{};           // Read::kv8: codes and scales at the same element index; shadow.width = width
+    cs::ShadowRead shadow{};           // shadow reads: codes and scales at the same element index; shadow.width = width
 };
 
 struct Args {
@@ -53,9 +63,9 @@ struct Args {
     float scale = 0.0F;                                    // score scale
     const float* gate = nullptr;                           // optional sigmoid gate[(row * heads + head) * gate_stride + d]
     unsigned gate_stride = 0;
-    // Read::kv8 precision policy (shared, tile-granular, depends only on the row's position): a tile that holds a key
-    // below bf16_head (sink rows) or one of the row's last bf16_tail keys (recent rows) is read from the BF16 cache;
-    // the other tiles read the Int8G16 shadow. 0 / 0 = every tile from the shadow. Ignored by Read::bf16.
+    // Shadow read precision policy (every shadow form; shared, tile-granular, depends only on the row's position): a tile
+    // that holds a key below bf16_head (sink rows) or one of the row's last bf16_tail keys (recent rows) is read from the
+    // BF16 cache; the other tiles read the shadow. 0 / 0 = every tile from the shadow. Ignored by Read::bf16.
     unsigned bf16_head = 0, bf16_tail = 0;
 };
 
@@ -78,24 +88,24 @@ struct Raw {
     uint4 a, b;
     unsigned short scale;
 };
-template <unsigned Count, Read R>
-__device__ inline Raw<Count, R> fetch(const Kv& kv, std::uint64_t p, bool value, unsigned at) {
+template <unsigned Count, Read R, bool Value>
+__device__ inline Raw<Count, R> fetch(const Kv& kv, std::uint64_t p, unsigned at) {
     static_assert(Count == 8U || Count == 16U);
     Raw<Count, R> raw{};
     if constexpr (R == Read::bf16) {
-        const std::uint16_t* src = (value ? kv.v : kv.k) + std::size_t(p) * kv.shadow.width + at;
+        const std::uint16_t* src = (Value ? kv.v : kv.k) + std::size_t(p) * kv.shadow.width + at;
         raw.a = *reinterpret_cast<const uint4*>(src);
         if constexpr (Count == 16U)
             raw.b = *reinterpret_cast<const uint4*>(src + 8U);
     } else {
-        const auto s = shadow_kv::fetch_raw<Count, cs::Form::kv8>(kv.shadow, p, value, at);
+        const auto s = shadow_kv::fetch_raw<Count, cs::plane_form(shadow_form(R), Value)>(kv.shadow, p, Value, at);
         raw.a = s.a;
         raw.b = s.b;
         raw.scale = s.scale;
     }
     return raw;
 }
-template <unsigned Count, Read R>
+template <unsigned Count, Read R, bool Value>
 __device__ inline void decode(const Raw<Count, R>& raw, float (&out)[Count]) {
     if constexpr (R == Read::bf16) {
         const unsigned w[8] = {raw.a.x, raw.a.y, raw.a.z, raw.a.w, raw.b.x, raw.b.y, raw.b.z, raw.b.w};
@@ -105,11 +115,12 @@ __device__ inline void decode(const Raw<Count, R>& raw, float (&out)[Count]) {
             out[2U * i + 1U] = __builtin_bit_cast(float, w[i] & 0xffff0000U);
         }
     } else {
-        shadow_kv::RawKv<Count, cs::Form::kv8> s{};
+        constexpr auto format = cs::plane_form(shadow_form(R), Value);
+        shadow_kv::RawKv<Count, format> s{};
         s.a = raw.a;
         s.b = raw.b;
         s.scale = raw.scale;
-        shadow_kv::decode_raw<Count, cs::Form::kv8>(s, out);
+        shadow_kv::decode_raw<Count, format>(s, out);
     }
 }
 
@@ -143,14 +154,14 @@ __device__ inline void split_body(const Args& a, const float* q, const Kv& kv, f
 #pragma unroll
             for (unsigned b = 0; b < batch; ++b)
                 if (j0 + b * waves < count)
-                    raw[b] = fetch<per_lane, R>(kv, begin + j0 + b * waves, false, at);
+                    raw[b] = fetch<per_lane, R, false>(kv, begin + j0 + b * waves, at);
 #pragma unroll
             for (unsigned b = 0; b < batch; ++b) {
                 const unsigned j = j0 + b * waves;
                 if (j >= count)
                     continue;  // wave-uniform
                 float key[per_lane];
-                decode<per_lane, R>(raw[b], key);
+                decode<per_lane, R, false>(raw[b], key);
                 float s[Group];
 #pragma unroll
                 for (unsigned h = 0; h < Group; ++h) {
@@ -210,14 +221,14 @@ __device__ inline void split_body(const Args& a, const float* q, const Kv& kv, f
 #pragma unroll
             for (unsigned b = 0; b < batch; ++b)
                 if (j0 + 8U * b < count)
-                    raw[b] = fetch<per_lane, R>(kv, begin + j0 + 8U * b, true, at);
+                    raw[b] = fetch<per_lane, R, true>(kv, begin + j0 + 8U * b, at);
 #pragma unroll
             for (unsigned b = 0; b < batch; ++b) {
                 const unsigned j = j0 + 8U * b;
                 if (j >= count)
                     continue;
                 float v[per_lane];
-                decode<per_lane, R>(raw[b], v);
+                decode<per_lane, R, true>(raw[b], v);
 #pragma unroll
                 for (unsigned h = 0; h < Group; ++h) {
                     const float w = prob[h][j];
@@ -246,11 +257,9 @@ __device__ inline void split_body(const Args& a, const float* q, const Kv& kv, f
 template <unsigned Dim, unsigned Group, unsigned Tile, Read R>
 __global__ void __launch_bounds__(threads) split_kernel(Args a, const float* q, Kv kv, float* partials) {
     __shared__ float prob[Group][Tile];
-    if constexpr (R == Read::kv8) {
+    if constexpr (R != Read::bf16) {
         const std::uint64_t begin = std::uint64_t(blockIdx.y) * Tile, last = std::uint64_t(a.pos0) + blockIdx.x / a.kv_heads;
-        const std::uint64_t end = last + 1U - begin < Tile ? last + 1U : begin + Tile;  // block-uniform
-        const bool bf16 = begin < a.bf16_head || (a.bf16_tail != 0U && begin <= last && end + a.bf16_tail > last + 1U);
-        if (bf16) {
+        if (strix::attn::KvBf16Window{a.bf16_head, a.bf16_tail}.reads_bf16(begin, last, Tile)) {
             split_body<Dim, Group, Tile, Read::bf16>(a, q, kv, partials, prob);
             return;
         }
@@ -317,13 +326,19 @@ __global__ void __launch_bounds__(threads) merge_kernel(Args a, unsigned tiles_s
 }
 
 // One decode / verify window: q [rows][heads][Dim] prepared, the cache rows [0, pos0 + rows) written (and, for kv8,
-// mirrored), partials >= scratch_floats(rows, kv_heads, pos0 + rows) floats.
+// mirrored for a shadow read), partials >= scratch_floats(rows, kv_heads, pos0 + rows) floats.
 template <unsigned Dim, unsigned Group, unsigned Tile>
 inline void attend(const Args& a, const float* q, const Kv& kv, Read read, float* partials, float* ctx, hipStream_t stream) {
     const unsigned t = tiles<Tile>(a);
     const dim3 split_grid(a.rows * a.kv_heads, t), merge_grid(a.rows * a.heads, Dim / 32U);
     if (read == Read::kv8)
         split_kernel<Dim, Group, Tile, Read::kv8><<<split_grid, threads, 0, stream>>>(a, q, kv, partials);
+    else if (read == Read::i4)
+        split_kernel<Dim, Group, Tile, Read::i4><<<split_grid, threads, 0, stream>>>(a, q, kv, partials);
+    else if (read == Read::fp4)
+        split_kernel<Dim, Group, Tile, Read::fp4><<<split_grid, threads, 0, stream>>>(a, q, kv, partials);
+    else if (read == Read::k8v4)
+        split_kernel<Dim, Group, Tile, Read::k8v4><<<split_grid, threads, 0, stream>>>(a, q, kv, partials);
     else
         split_kernel<Dim, Group, Tile, Read::bf16><<<split_grid, threads, 0, stream>>>(a, q, kv, partials);
     merge_kernel<Dim, Group, Tile><<<merge_grid, threads, 0, stream>>>(a, t, partials, ctx);

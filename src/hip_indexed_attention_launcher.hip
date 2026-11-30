@@ -4,6 +4,7 @@
 #include "core/gemv_tree.hpp"
 #include "strix/hip_mtp_prime_rows.hpp"
 #include "strix/attn/kv_int8_token.hpp"
+#include "strix/attn/staged_value_chain.hpp"
 #include <type_traits>
 #include "strix/env_flags.hpp"
 #include "attn_core/index_score_wmma.hpp"
@@ -4601,9 +4602,11 @@ __global__ __launch_bounds__(kThreads) void attention_tail_draft_kernel(const fl
 // softmax, unchanged) has published the BF16-rounded probabilities in the workspace; this launch
 // only reads them (no workspace write, no in-place race). One workgroup = G query heads of one KV
 // head x one feature slice of head_dim / F; thread = feature, one chain per head: the same
-// ascending-slot fma per slot as attention_output_body (each value load feeds the G chains), the
-// next Depth slots' tokens, values and probabilities requested into a second register buffer
-// before the current block joins the chains, and attention_output_body's epilogue per head.
+// ascending-slot fma per slot as attention_output_body (each value load feeds the G chains), and
+// attention_output_body's epilogue per head. Schedule (include/strix/attn/staged_value_chain.hpp):
+// blocks of Depth slots; a block's selected indices and probabilities are staged into LDS one block
+// ahead of its value loads, which are issued one block ahead of its accumulation (one memory round
+// trip per block instead of the dependent index-then-value pair).
 // The caller admits head_dim == kThreads, (heads / kv_heads) % G == 0 and selected_count >= 1.
 template <unsigned G, unsigned F, unsigned Depth>
 __global__ __launch_bounds__(kThreads / F) void attention_value_draft_kernel(const float* __restrict__ q_gate,
@@ -4611,65 +4614,101 @@ __global__ __launch_bounds__(kThreads / F) void attention_value_draft_kernel(con
     const float* __restrict__ scores, std::uint32_t selected_count, std::uint32_t maximum_selected,
     std::uint32_t attention_heads, std::uint32_t kv_heads, std::uint32_t head_dim, float* __restrict__ output,
     GraphSelectionArguments dynamic) {
+    namespace sv = ::strix::attn::staged_value;
     if (!graph_selected_count(dynamic, selected_count)) return;
     constexpr unsigned Threads = kThreads / F;
     const auto head0 = static_cast<std::uint32_t>(blockIdx.x) / F * G;
-    const auto feature = static_cast<std::uint32_t>(blockIdx.x) % F * Threads + static_cast<std::uint32_t>(threadIdx.x);
-    if (head0 >= attention_heads || feature >= head_dim) return;
+    const auto lane = static_cast<std::uint32_t>(threadIdx.x);
+    const auto feature = static_cast<std::uint32_t>(blockIdx.x) % F * Threads + lane;
+    // Uniform per workgroup (the staging below synchronizes the whole workgroup); the caller admits head_dim == kThreads,
+    // so every lane has a feature.
+    if (head0 >= attention_heads || static_cast<std::uint32_t>(blockIdx.x) % F * Threads >= head_dim) return;
+    const bool has_feature = feature < head_dim;
     const auto kv_head = head0 / (attention_heads / kv_heads);
     const auto kv_width = kv_heads * head_dim;
-    const auto* values = kv_state + static_cast<std::uint64_t>(kv_width) + static_cast<std::uint64_t>(kv_head) * head_dim + feature;
+    const auto* values = kv_state + static_cast<std::uint64_t>(kv_width) + static_cast<std::uint64_t>(kv_head) * head_dim +
+        (has_feature ? feature : 0U);
     const auto row_elements = static_cast<std::uint64_t>(kv_width) * 2ULL;
     const float* head_scores = scores + static_cast<std::uint64_t>(head0) * maximum_selected;
-    std::uint32_t raw[2][Depth];
-    float probability[2][G][Depth];
-    // Block [first, first + Depth) into buffer b; slots past the count reload slot `first`.
-    const auto fetch = [&](unsigned b, std::uint32_t first) {
+    // Staged schedule (include/strix/attn/staged_value_chain.hpp): block b's indices and probabilities sit in LDS
+    // buffer b % 2 one block ahead of its value loads; its value loads are issued one block ahead of its accumulation.
+    constexpr unsigned Items = sv::stage_items(G, Depth);
+    constexpr unsigned PerLane = (Items + Threads - 1U) / Threads;
+    __shared__ std::uint32_t staged_index[2][Depth];
+    __shared__ float staged_probability[2][G][Depth];
+    std::uint32_t pending[PerLane];
+    const auto load_stage = [&](std::uint32_t first) {
 #pragma unroll
-        for (unsigned i = 0; i < Depth; ++i) {
-            const auto slot = first + i < selected_count ? first + i : first;
-            raw[b][i] = values[static_cast<std::uint64_t>(selected[slot]) * row_elements];
-#pragma unroll
-            for (unsigned h = 0; h < G; ++h) probability[b][h][i] = head_scores[static_cast<std::uint64_t>(h) * maximum_selected + slot];
+        for (unsigned k = 0; k < PerLane; ++k) {
+            const auto item = lane + k * Threads;
+            if (Items % Threads != 0U && item >= Items) continue;
+            const auto at = sv::stage_item(item, Depth);
+            const auto slot = sv::read_slot(first, at.offset, selected_count);
+            pending[k] = at.row == 0U ? selected[slot]
+                : __float_as_uint(head_scores[static_cast<std::uint64_t>(at.row - 1U) * maximum_selected + slot]);
         }
+    };
+    const auto store_stage = [&](unsigned b) {
+#pragma unroll
+        for (unsigned k = 0; k < PerLane; ++k) {
+            const auto item = lane + k * Threads;
+            if (Items % Threads != 0U && item >= Items) continue;
+            const auto at = sv::stage_item(item, Depth);
+            if (at.row == 0U) staged_index[b][at.offset] = pending[k];
+            else staged_probability[b][at.row - 1U][at.offset] = __uint_as_float(pending[k]);
+        }
+    };
+    std::uint32_t raw[2][Depth];
+    const auto load_values = [&](unsigned r, unsigned b) {
+#pragma unroll
+        for (unsigned i = 0; i < Depth; ++i) raw[r][i] = values[static_cast<std::uint64_t>(staged_index[b][i]) * row_elements];
     };
     float sum[G];
 #pragma unroll
     for (unsigned h = 0; h < G; ++h) sum[h] = 0.0F;
-    const auto full = selected_count / Depth * Depth;
-    const auto block = [&](unsigned b, std::uint32_t slot) {
-        float value[Depth], weight[G][Depth];
+    // The chain: one fma per selected slot in ascending order (slots past the count leave the sums unchanged).
+    const auto accumulate = [&](unsigned r, unsigned b, std::uint32_t first) {
 #pragma unroll
         for (unsigned i = 0; i < Depth; ++i) {
-            value[i] = __uint_as_float(raw[b][i] << 16U);
-#pragma unroll
-            for (unsigned h = 0; h < G; ++h) weight[h][i] = probability[b][h][i];
-        }
-        fetch(b ^ 1U, slot + Depth < selected_count ? slot + Depth : slot); // unconditional, as in the tail kernel
-        __builtin_amdgcn_sched_barrier(0);
-#pragma unroll
-        for (unsigned i = 0; i < Depth; ++i)
-#pragma unroll
-            for (unsigned h = 0; h < G; ++h) sum[h] = __builtin_fmaf(weight[h][i], value[i], sum[h]);
-    };
-    const auto rest = [&](unsigned b) {
-        if (full == selected_count) return;
-        const auto count = selected_count - full;
-#pragma unroll
-        for (unsigned i = 0; i < Depth; ++i)
+            const float value = __uint_as_float(raw[r][i] << 16U);
+            const bool on = sv::active(first, i, selected_count);
 #pragma unroll
             for (unsigned h = 0; h < G; ++h) {
-                const float product_sum = __builtin_fmaf(probability[b][h][i], __uint_as_float(raw[b][i] << 16U), sum[h]);
-                sum[h] = i < count ? product_sum : sum[h];
+                const float product_sum = __builtin_fmaf(staged_probability[b][h][i], value, sum[h]);
+                sum[h] = on ? product_sum : sum[h];
             }
+            // Bound the probabilities read ahead from LDS to 8 slots (keeps the value buffers in registers).
+            if (i % 8U == 7U) __builtin_amdgcn_sched_barrier(0);
+        }
     };
-    fetch(0U, 0U);
-    for (std::uint32_t slot = 0;; slot += 2U * Depth) {
-        if (slot >= full) { rest(0U); break; }
-        block(0U, slot);
-        if (slot + Depth >= full) { rest(1U); break; }
-        block(1U, slot + Depth);
+    const auto block_count = sv::blocks(selected_count, Depth);
+    // Block `block` (parity R): issue block + 1's value loads and block + 2's staging loads, then accumulate block.
+    const auto step = [&](auto parity, std::uint32_t block) {
+        constexpr unsigned R = decltype(parity)::value;
+        if (block + 1U < block_count) load_values(R ^ 1U, R ^ 1U);
+        const bool stage_next = block + 2U < block_count;
+        if (stage_next) load_stage((block + 2U) * Depth);
+        __builtin_amdgcn_sched_barrier(0); // the loads above are issued before this block's chain
+        accumulate(R, R, block * Depth);
+        __syncthreads();
+        if (stage_next) store_stage(R);
+        __syncthreads();
+    };
+    load_stage(0U);
+    store_stage(0U);
+    if (block_count > 1U) {
+        load_stage(Depth);
+        store_stage(1U);
     }
+    __syncthreads();
+    load_values(0U, 0U);
+    for (std::uint32_t block = 0;; block += 2U) {
+        step(std::integral_constant<unsigned, 0U>{}, block);
+        if (block + 1U >= block_count) break;
+        step(std::integral_constant<unsigned, 1U>{}, block + 1U);
+        if (block + 2U >= block_count) break;
+    }
+    if (!has_feature) return;
 #pragma unroll
     for (unsigned h = 0; h < G; ++h) {
         const auto head = head0 + h;
@@ -4816,7 +4855,7 @@ __global__ __launch_bounds__(256) void attention_score_rows_pinned_kernel(QsaRow
 // each K row, S slots per wave). Tail: incumbent = attention_tail_kernel, gD = no staging with
 // depth D, sD = staged with depth D, p32 = s32 with probabilities published to LDS by the softmax,
 // v2 = attention_softmax_kernel + attention_value_draft_kernel<1, 2, 32> (48 workgroups),
-// v4 = attention_softmax_kernel + attention_value_draft_kernel<4, 8, 16> (4 heads per value load).
+// v4 = attention_softmax_kernel + attention_value_draft_kernel<4, 8, 32> (4 heads per value load).
 enum class DraftScoreVariant : std::uint32_t { w4, w8, w16, g2s8, g4s8, g4s16 };
 enum class DraftTailVariant : std::uint32_t { incumbent, g32, s8, s16, s32, s64, p32, v2, v4 };
 constexpr std::array<std::string_view, 6> kDraftScoreNames{"w4", "w8", "w16", "g2s8", "g4s8", "g4s16"};
@@ -4900,7 +4939,7 @@ void launch_draft_attention_value(DraftTailVariant variant, const float* q_gate,
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_value_draft_kernel<1U, 2U, 32U>), dim3(heads * 2U), dim3(kThreads / 2U),
             0, stream, q_gate, kv, selected, scores, count, maximum, heads, kv_heads, dim, output, dynamic);
     else if (variant == DraftTailVariant::v4)
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_value_draft_kernel<4U, 8U, 16U>), dim3(heads / 4U * 8U), dim3(kThreads / 8U),
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_value_draft_kernel<4U, 8U, 32U>), dim3(heads / 4U * 8U), dim3(kThreads / 8U),
             0, stream, q_gate, kv, selected, scores, count, maximum, heads, kv_heads, dim, output, dynamic);
     else throw std::invalid_argument("draft attention value launch needs a two-launch tail variant");
     check_hip(hipGetLastError(), "MTP draft attention value enqueue");
@@ -4952,14 +4991,8 @@ void launch_draft_attention_tail(DraftTailVariant variant, const float* q_gate, 
 // tail. Prefill tiles, multi-session cohort windows, int8 KV and other shapes keep their kernels, and so do windows
 // with an explicit STRIX_QSA_WINDOW_GROUPED=1 or STRIX_QSA_SCORE_SLOTS other than 4 (the explicit selection wins).
 // Off with STRIX_QSA_WINDOW_ATTN_V2=0|off|false, under the baseline and under STRIX_QPF2K_DEFAULTS=0.
-bool window_attn_v2_switch(const char* setting, const char* defaults, bool baseline) {
-    const auto off = [](const char* v) {
-        return v && (std::string_view(v) == "0" || std::string_view(v) == "off" || std::string_view(v) == "false");
-    };
-    return !baseline && !off(setting) && !(defaults && defaults[0] == '0');
-}
 bool qsa_window_attn_v2_enabled() {
-    static const bool on = window_attn_v2_switch(std::getenv("STRIX_QSA_WINDOW_ATTN_V2"), std::getenv("STRIX_QPF2K_DEFAULTS"), false);
+    static const bool on = qpf2k::window_attn_v2_switch(std::getenv("STRIX_QSA_WINDOW_ATTN_V2"), std::getenv("STRIX_QPF2K_DEFAULTS"), false);
     return on && !qpf2k::baseline;
 }
 // STRIX_QSA_WINDOW_GROUPED=1 (opt-in KV-head-grouped window score) and STRIX_QSA_SCORE_SLOTS=1|2|4|8 (default 4).
@@ -5035,8 +5068,8 @@ bool decode_r1_attn_v2_route(bool enabled, bool device_graph, const GraphSelecti
         window_attn_v2_admitted(kDraftV2Group, heads, kv_heads, dim);
 }
 // STRIX_QSA_DECODE_VALUE_V2 (default on): after attention_softmax_kernel the plain one-row step forms value/gate with the
-// draft step's attention_value_draft_kernel<4, 8, 16> (four query heads of one KV head per value load, eight feature slices,
-// 16 slots per register block) in place of attention_output_kernel: per (head, feature) the same ascending-slot fma chain
+// draft step's attention_value_draft_kernel<4, 8, 32> (four query heads of one KV head per value load, eight feature slices,
+// 32-slot blocks staged one block ahead) in place of attention_output_kernel: per (head, feature) the same ascending-slot fma chain
 // over the published probabilities and attention_output_body's BF16 epilogue, so the bytes are equal. Same admission as the
 // v2 score (eager, no graph position or status) plus the draft value bounds. Off with STRIX_QSA_DECODE_VALUE_V2=0, under
 // the baseline, STRIX_QPF2K_DEFAULTS=0 and GSQ checkpoints.
@@ -10330,7 +10363,7 @@ void enqueue_draft_one_block(const DraftAttention& a, bool v2, bool tail, hipStr
     check_hip(hipGetLastError(), "qpersist diagnostic draft one-block tail");
 }
 bool window_v2_switch(const char* setting, const char* defaults, bool baseline) {
-    return window_attn_v2_switch(setting, defaults, baseline);
+    return qpf2k::window_attn_v2_switch(setting, defaults, baseline);
 }
 bool window_v2_routed(const WindowV2Route& r) {
     return window_attn_v2_route(r.enabled, r.verify_window, r.rows, r.int8, r.fast, r.window_grouped, r.score_slots, r.heads,

@@ -5,8 +5,10 @@
 #include "strix/serve_cli_parity.hpp"
 #include "strix/env_arms.hpp"
 
+#include <array>
 #include <span>
 
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <iostream>
@@ -23,11 +25,15 @@
 #if defined(STRIX_PARITY_MINIMAX)
 #include "minimax/engine/mm_defaults.hpp"
 #include "minimax/engine/mm_profile_table.hpp"
+#include "moe_core/grouped_policy.hpp"
 #endif
 #if defined(STRIX_PARITY_DS41)
 #include "strix/deepseek41_pair_defaults.hpp"
 #include "strix/deepseek41_prefill.hpp"
 #include "strix/ds41_prefill.hpp"
+#include "strix/ds41_engram_tp.hpp"
+#include "strix/ds41_exact_flags.hpp"
+#include "strix/ds41_touch_batch.hpp"
 #include "strix/deepseek41_prefix_cache.hpp"
 #endif
 #if defined(STRIX_PARITY_GEMMA4)
@@ -64,6 +70,33 @@ void gate(const std::string& family, const sp::Config& cli, const sp::Config& se
     }
     if (!report.ok() || g_print) std::cerr << sp::text(family, report);
     check(report.ok(), family + ": server and CLI resolve the same request to different values");
+}
+
+struct RecordSwitch {
+    const char* name;
+    std::string_view default_value;
+    const char* alternative;
+};
+
+// Compare with literal expected values from the qualified configuration. A
+// parity comparison alone would pass if both entry points regressed together.
+template <class Resolve>
+void record_switches(std::string_view family, std::span<const RecordSwitch> switches, Resolve&& resolve) {
+    const auto unset = [](const char*) -> const char* { return nullptr; };
+    for (const auto& control : switches) {
+        const auto overridden = [&](const char* name) -> const char* {
+            return std::string_view(name) == control.name ? control.alternative : nullptr;
+        };
+        for (const bool explicit_value : {false, true}) {
+            const auto [cli, server] = explicit_value
+                ? resolve(control.name, overridden)
+                : resolve(control.name, unset);
+            const auto expected = explicit_value ? std::string_view(control.alternative) : control.default_value;
+            check(cli == expected && server == expected,
+                  std::string(family) + " " + control.name + (explicit_value ? " override" : " default") +
+                  ": expected " + std::string(expected) + ", CLI=" + cli + ", server=" + server);
+        }
+    }
 }
 
 void helper_tests() {
@@ -143,6 +176,63 @@ void glm() {
     // bound to the run's own execution). TURBO nests FAST inside the band. EXACT never selects the bundle.
     rd::ModelFacts complete;
     complete.mtp_present = complete.mtp_complete = true;
+    // Exact pair decode and prefill share these startup settings. The dense-row
+    // default is v4 on this tree, which supersedes the v3 receipt's old default.
+    static constexpr RecordSwitch exact_pair[] = {
+        {"STRIX_GLM_PF_IN_TOKEN", "1", "0"},
+        {"STRIX_DIST_CRC_PARALLEL", "1", "0"},
+        {"STRIX_DIST_HOST_CRC_OVERLAP", "1", "0"},
+        {"STRIX_DIST_HOST_CHUNK_BYTES", "1048576", "0"},
+        {"STRIX_GLM_R1B_DENSE", "7", "2"},
+        {"STRIX_GLM_R1B_HC", "4", "1"},
+        {"STRIX_GLM_TIERB", "fused", "lib"},
+        {"STRIX_GLM_BOUNDARY", "1", "0"},
+        {"STRIX_GLM_XB_PUBLISH", "1", "0"},
+        {"STRIX_GLM_MAX_ROWS_AUTO", "1", "0"},
+        {"STRIX_GLM_PF_EXACTMOE_PLAN", "device", "host"},
+        {"STRIX_GLM_PF_EXACTMOE_V", "auto", "7"},
+        {"STRIX_GLM_PF_EXACTMOE_V", "auto", "11"},
+        {"STRIX_GLM_PF_EXACTMOE_V", "auto", "10"},
+        {"STRIX_GLM_PF_EXACTMOE_V", "auto", "3"},
+        {"STRIX_GLM_PF_EXACTMOE_V", "auto", "1"},
+        {"STRIX_GLM_PF_EXACT_X", "auto", "2"},
+        {"STRIX_GLM_PF_EXACT_X", "auto", "0"},
+        {"STRIX_GLM_PF_MLA_GEMM", "3", "2"},
+        {"STRIX_GLM_PF_MLA_GEMM", "3", "1"},
+        {"STRIX_GLM_PF_DENSE_ROWS", "4", "1"},
+        {"STRIX_GLM_PF_DENSE_ROWS", "4", "3"},
+        {"STRIX_DIST_ASYNC_START", "1", "0"},
+        {"STRIX_GLM_PF_PIPELINE", "2", "1"},
+        {"STRIX_GLM_SPEC_KDA_TREE", "2", "1"},
+        {"STRIX_GLM_SPEC_XCH", "xfer", "comm"},
+        {"STRIX_SPEC_ARBITER", "1", "0"},
+        {"STRIX_GLM_PF_HC_FUSE", "1", "0"},
+        {"STRIX_GLM_PF_MIXNORM", "1", "0"},
+        {"STRIX_GLM_PF_STAGED", "1", "0"},
+        {"STRIX_GLM_HC_NORM", "1", "0"},
+        {"STRIX_GLM_HC_SITE", "1", "0"},
+        {"STRIX_GLM_STEP_FLAG", "1", "0"},
+    };
+    const std::vector<std::string> exact_args{"--world", "2", "--profile", "exact"};
+    record_switches("GLM exact pair", exact_pair, [&](const char* key, const rd::EnvGet& env) {
+        const auto rank = rd::resolve(rd::scan(rd::serve_request_args(exact_args, true)), env, complete);
+        const auto serve = rd::resolve_serve(exact_args, true, env, complete);
+        return std::pair{rank.env.at(key).value, serve.env.at(key).value};
+    });
+    const auto verify_args = [&](const std::vector<std::string>& args, std::string_view identity,
+                                 std::string_view prefill, std::string_view mtp) {
+        auto rank_args = args;
+        rank_args.insert(rank_args.end(), {"--decode", "64"});
+        const auto rank = rd::resolve(rd::scan(rank_args), none, complete);
+        const auto serve = rd::resolve_serve(args, true, none, complete);
+        for (const auto* resolved : {&rank, &serve})
+            check(resolved->identity.value == identity && resolved->prefill == prefill &&
+                  resolved->mtp_spec.value == mtp, "GLM exact pair identity, prefill and MTP switches");
+    };
+    verify_args(exact_args, "r1b", "gemv", "1");
+    verify_args({"--world", "2", "--profile", "exact", "--identity", "r1"}, "r1", "gemv", "1");
+    verify_args({"--world", "2", "--profile", "exact", "--prefill", "ref"}, "r1b", "ref", "1");
+    verify_args({"--world", "2", "--profile", "exact", "--no-mtp"}, "r1b", "gemv", "0");
     const auto verify_profile = [&](const char* profile, const rd::PrefillWork& work, const rd::EnvGet& env, bool on) {
         const std::vector<std::string> args{"--world", "2", "--profile", profile};
         const auto cli = rd::resolve(rd::scan(rd::serve_request_args(args, true)), env, complete, work);
@@ -185,6 +275,18 @@ void glm() {
     verify({true, 8108, 36864, 8192, 1, 64}, [](const char* key) -> const char* {
         return std::string_view(key) == "STRIX_GLM_PF_ATTN_WMMA_T" ? "32" : nullptr;
     }, false);
+    // The record's FAST lower edge is 2,049 tokens. Each arithmetic
+    // override invalidates the qualified bundle, on both entry points.
+    for (const auto* key : {"STRIX_GLM_PF_WMMA", "STRIX_GLM_PF_MLA_WMMA",
+                            "STRIX_GLM_PF_KDA_WMMA", "STRIX_GLM_PF_ATTN_WMMA",
+                            "STRIX_GLM_PF_WMMA_SHARED128", "STRIX_GLM_PF_MLA_GEMM_HEADS",
+                            "STRIX_GLM_PF_MLA_QT16"}) {
+        const rd::EnvGet off = [key](const char* name) -> const char* {
+            return std::string_view(name) == key ? "0" : nullptr;
+        };
+        for (const auto prompt : {2049ULL, 8192ULL})
+            verify_profile("fast", {true, prompt, 36864, 8192, 1, 64}, off, false);
+    }
     // FAST: the band row alone decides the prompt (capacity and generated are not keys of a band receipt).
     for (const std::uint64_t prompt : {1024ULL, 2048ULL, 2049ULL, 4096ULL, 8108ULL, 8192ULL})
         for (const std::uint64_t capacity : {16384ULL, 36864ULL})
@@ -229,7 +331,43 @@ void glm() {
     static_assert(rd::kPrefillBandMaxPrompt == 8192, "GLM FAST pf_wmma band edge (gate v2 windows of 8,192 tokens)");
     check(rd::serve_prefill_work(true, true, rd::kPrefillBandMaxPrompt, 36864, 8192, 64, true).pair_ready &&
               !rd::serve_prefill_work(true, true, rd::kPrefillBandMaxPrompt + 1, 36864, 8192, 64, true).pair_ready,
-          "GLM serve asks the ladder up to the FAST band edge and not beyond");
+          "GLM serve without a promotion scope uses the measured FAST band edge");
+    const strix::profile::PromotionScope long_scope{
+        "gfx1151|AMD Radeon 8060S Graphics|cu40|mem137438953472|clk2900000|hip70000000|drv70000000",
+        std::string(64, 'a'), "serve", 2};
+    const auto long_prompt = rd::serve_prefill_work(true, true, 31258, 36864, 8192, 64, true,
+                                                    rd::kMeasuredPrefillLayouts[0], long_scope);
+    const auto scoped_product = rd::resolve_product(c1_turbo, none, false, long_prompt);
+    const auto* scoped_cell = scoped_product->find("pf_wmma");
+    check(long_prompt.pair_ready && scoped_cell->ladder_reference.empty() &&
+          scoped_cell->promotion_reference.find("|route=serve|ranks=2") != std::string::npos &&
+          !rd::select_prefill_wmma(c1_turbo, c1_turbo_config, none, long_prompt),
+          "GLM served 32K captures its own promotion key without admitting the old CLI literal");
+    const auto promoted_rows = [&] {
+        auto row = rd::product_ladder_rows[0];
+        row.promotion = "fixture-serve-32k";
+        row.receipt = row.promotion;
+        row.band_evidence = {{31258}, {31258}, "fixture quality evidence"};
+        row.identity = "v1";
+        row.band_bound = true;
+        row.over = scoped_cell->promotion_reference;
+        return std::array{rd::product_ladder_rows[1], rd::product_ladder_rows[2], row};
+    }();
+    namespace p = strix::profile;
+    auto promoted_engine = rd::product_profile_engine;
+    promoted_engine.ladder = promoted_rows;
+    auto promoted_inputs = c1_turbo.product;
+    promoted_inputs.env = none;
+    const auto promoted_execution = p::ladder_promotion_execution({"hip", long_prompt.product,
+        {31258, 36864, 1, 8192, 8192, 1, 0, 64}, rd::kTurboPrefillSettings, long_prompt.scope});
+    promoted_inputs.regime = {p::Phase::prefill, 31258, 1, rd::kTurboPrefillDevice};
+    promoted_inputs.regime.promotion_execution = promoted_execution;
+    check(p::resolve(promoted_engine, promoted_inputs).find("pf_wmma")->value == "1",
+          "GLM served key admits a matching sealed row through the shared ladder");
+    const auto continuation = rd::serve_prefill_work(true, false, 31258, 36864, 8192, 64, true,
+                                                     rd::kMeasuredPrefillLayouts[0], long_scope);
+    check(!continuation.pair_ready && !rd::select_prefill_wmma(c1_turbo, c1_turbo_config, none, continuation),
+          "GLM served scope does not make a continuation eligible for whole-prompt prefill");
     // Scratch storage (full arena vs routed) is spelled in the execution key: the band row binds either (the gate and
     // the FAST timing ran on the full arena), the TURBO literal key names routed scratch only.
     verify_profile("fast", {true, 8192, 8448, 8192, 1, 64, false}, none, true);
@@ -293,6 +431,101 @@ void minimax() {
         {"host.STRIX_MM_PF_TABLE_RING.serving_reason", "the reason line exists on the server only"},
     };
     gate("minimax", cli, server, allowed);
+    // MSA mode 10 is the current qualified exact default. The earlier
+    // receipt modes are still individually selectable.
+    static constexpr RecordSwitch exact_pair[] = {
+        {"STRIX_MM_INDEX_CONC", "1", "0"},
+        {"STRIX_MMX_CRC", "deferred", "1"},
+        {"STRIX_MM_XB_WAIT", "1", "0"},
+        {"STRIX_MM_XB_INPLACE", "1", "0"},
+        {"STRIX_MM_XB_PUBLISH", "1", "0"},
+        {"STRIX_MM_XB_POSTILP", "2", "0"},
+        {"STRIX_MM_XB_WARM", "8", "0"},
+        {"STRIX_MM_XB_WARM_O", "8", "0"},
+        {"STRIX_MMX_MOE_TIGHT_GRID", "1", "0"},
+        {"STRIX_MMX_MOE_PIPE", "2", "0"},
+        {"STRIX_MMX_LINEAR_V11", "1", "0"},
+        {"STRIX_MM_MARKOV", "cand", "full"},
+        {"STRIX_MM_MARKOV_C", "4096", "1024"},
+        {"STRIX_MM_MARKOV_H", "8192", "2048"},
+        {"STRIX_MM_MARKOV_TOPC", "v2", "v1"},
+        {"STRIX_MM_PF_MSA_BATCH", "1", "0"},
+        {"STRIX_MM_PF_ATTEND4", "1", "0"},
+        {"STRIX_MM_PF_ROUTER_BATCH", "1", "0"},
+        {"STRIX_MMX_PREFILL_MTFIT", "1", "0"},
+        {"STRIX_MM_PF_MSA_REWORK", "10", "8"},
+        {"STRIX_MM_PF_MSA_REWORK", "10", "7"},
+        {"STRIX_MM_PF_MSA_REWORK", "10", "6"},
+        {"STRIX_MM_PF_MSA_REWORK", "10", "5"},
+        {"STRIX_MM_PF_MSA_REWORK", "10", "3"},
+        {"STRIX_MM_PF_MSA_REWORK", "10", "0"},
+        {"STRIX_MMX_PREFILL_PIPE_TAIL", "1", "0"},
+        {"STRIX_MMX_PREFILL_GATHER_TOK", "1", "0"},
+        {"STRIX_MM_PF_DENSE_QKV", "1", "0"},
+        {"STRIX_MM_PF_ROUTER_ROWS", "32", "8"},
+        {"STRIX_MM_PF_ROUTER_ROWS", "32", "4"},
+        {"STRIX_MM_PF_MSA_SCRATCH_MB", "1152", "512"},
+        {"STRIX_MM_PF_DENSE_O", "1", "0"},
+        {"STRIX_MMX_MOE_GU_INTERLEAVE", "1", "0"},
+        {"STRIX_MMX_MOE_SINGLE", "1", "0"},
+        {"STRIX_MM_PF_IDX_TILE", "1", "0"},
+        {"STRIX_MM_PF_IDX_ROWS", "64", "32"},
+        {"STRIX_MM_PF_TX_UNCACHED", "1", "0"},
+        {"STRIX_DIST_CRC_PARALLEL", "1", "0"},
+        {"STRIX_DIST_HOST_CRC_OVERLAP", "1", "0"},
+        {"STRIX_DIST_HOST_CHUNK_BYTES", "1048576", "0"},
+        {"STRIX_MM_PF_ASYNC_START", "1", "0"},
+        {"STRIX_MM_PF_LATE_SRC_FENCE", "1", "0"},
+    };
+    for (const auto* tier : {"exact", "fast", "turbo"}) {
+        const auto rank_args = md::parse_cli("rank", {});
+        const auto serve_args = md::parse_cli("serve", {});
+        record_switches(std::string("MiniMax pair ") + tier, exact_pair,
+            [&](const char* key, const md::Lookup& input) {
+                const md::Lookup env = [&](const char* name) -> const char* {
+                    return std::string_view(name) == md::kProductProfileEnv ? tier : input(name);
+                };
+                const auto rank = sp::from_lines(md::effective_config(rank_args, env));
+                const auto serve = sp::from_lines(md::effective_config(serve_args, env));
+                return std::pair{rank.at(key), serve.at(key)};
+            });
+    }
+    const auto packed = strix::moe_core::packed_decode_enabled;
+    check(packed(nullptr) && packed("0x1") && !packed("0") && !packed("4"),
+          "MiniMax pair packed MoE defaults on and bit 0 alone controls it");
+    static constexpr RecordSwitch exchange[] = {{"STRIX_MM_XFER", "on", "load"},
+                                                   {"STRIX_MM_XFER", "on", "off"}};
+    record_switches("MiniMax pair decode exchange", exchange, [&](const char*, const md::Lookup& env) {
+        const auto rank = sp::from_lines(md::effective_config(md::parse_cli("rank", {}), env));
+        const auto serve = sp::from_lines(md::effective_config(md::parse_cli("serve", {}), env));
+        return std::pair{rank.at("decode_exchange"), serve.at("decode_exchange")};
+    });
+    check(cli.at("transport") == "usb4-auto" && server.at("transport") == "usb4-auto",
+          "MiniMax pair defaults to the recorded USB4 host route");
+    const md::Lookup ring_off = [](const char* name) -> const char* {
+        return std::string_view(name) == "STRIX_MM_PF_TABLE_RING" ? "0" : nullptr;
+    };
+    check(cli.at("host.STRIX_MM_PF_TABLE_RING") == "1" && server.at("host.STRIX_MM_PF_TABLE_RING") == "unset" &&
+          sp::from_lines(md::effective_config(md::parse_cli("rank", {}), ring_off)).at("host.STRIX_MM_PF_TABLE_RING") == "0",
+          "MiniMax pair uses the qualified table ring only in rank and its switch disables it");
+
+    static constexpr RecordSwitch serving[] = {
+        {"STRIX_MM_LOOKUP", "1", "0"},
+        {"STRIX_MM_SERVE_DSPARK", "auto", "0"},
+        {"STRIX_MM_SERVE_SCHED", "interleave", "off"},
+        {"STRIX_MM_SERVE_SERVICE_MS", "250", "0"},
+        {"STRIX_MM_SERVE_SHORT_FIRST", "1", "0"},
+        {"STRIX_MM_SERVE_NEST", "1", "0"},
+    };
+    for (const auto& control : serving) {
+        const md::Lookup env = [&](const char* name) -> const char* {
+            return std::string_view(name) == control.name ? control.alternative : nullptr;
+        };
+        const auto overridden = sp::from_lines(md::effective_config(md::parse_cli("serve", {}), env));
+        check(server.at(control.name) == control.default_value && overridden.at(control.name) == control.alternative,
+              std::string("MiniMax serving-only switch ") + control.name);
+    }
+
     check(cli.at("transport_capabilities") == "0" && server.at("transport_capabilities") == "0",
           "MiniMax's unqualified transport capabilities stay off by default for both entry points");
     const md::Lookup caps = [](const char* key) -> const char* {
@@ -390,6 +623,70 @@ void ds41() {
     probe.file = [&](const std::string& f) { return files.count(f) != 0; };
     probe.dir = [&](const std::string& d) { return dirs.count(d) != 0; };
     probe.list = [](const std::string&) { return std::vector<std::string>{}; };
+    // These launch selections are read by both DeepSeek decode forwards.
+    // Bump the same environment generation used for resident run switches.
+    namespace decode = strix::ds41;
+    const auto check_reader = [](const char* key, auto&& arm) {
+        const char* raw = std::getenv(key);
+        const auto saved = raw ? std::optional<std::string>(raw) : std::nullopt;
+        const auto set = [key](const std::optional<std::string>& value) {
+            strix::env_arms::set_env(key, value);
+            strix::lever_environment_changed();
+        };
+        set(std::nullopt);
+        arm(set);
+        set(saved);
+    };
+    for (const auto& [key, enabled] : std::initializer_list<std::pair<const char*, bool (*)()>>{
+             {"STRIX_DS41_TOUCH_BATCH", decode::touch_batch},
+             {"STRIX_DS41_TRELLIS_ROW_VIEWS", decode::trellis_row_views},
+             {"STRIX_DS41_NORM_ILP", decode::norm_ilp},
+             {"STRIX_DS41_R1FUSE_ROUTES", decode::r1fuse_routes},
+             {"STRIX_DS41_COMPRESS_FAST", decode::compress_fast_default},
+             {"STRIX_DS41_IDX_CAND_FILTER", decode::idx_cand_filter_default},
+             {"STRIX_DS41_IDX_DIRECT", decode::idx_direct_default},
+             {"STRIX_DS41_ATTN_SEG_HPW", decode::attn_seg_hpw_default},
+             {"STRIX_DS41_ATTN_LDS_SWIZZLE", decode::attn_lds_swizzle_default},
+             {"STRIX_DS41_F16_PAIR", decode::f16_pair_default},
+             {"STRIX_DS41_ROUTES_FAST", decode::routes_fast_default},
+             {"STRIX_DS41_ENGRAM_FROM_LEAD", decode::engram_from_lead_default},
+             {"STRIX_DS41_ENGRAM_READY", decode::engram_ready_default},
+             {"STRIX_DS41_BATCH_SEGMENTS", decode::batch_segments_default},
+             {"STRIX_DS41_PREFILL_O_A8_FUSED", decode::prefill_o_a8_fused_default},
+             {"STRIX_DS41_PREFILL_HC_COLLAPSE", decode::prefill_hc_collapse_default},
+             {"STRIX_DS41_DEFER_DECODER", decode::defer_decoder_default},
+             {"STRIX_DS41_ENGRAM_SPLIT_READ", decode::engram_split_read_default},
+             {"STRIX_DS41_ENGRAM_LOOKAHEAD", decode::engram_lookahead_default},
+             {"STRIX_DS41_FAST_MOE_ORDER", decode::fast_moe_order_default},
+             {"STRIX_DS41_TRELLIS_QAKV_PAIR", decode::trellis_qakv_pair_default},
+             {"STRIX_DS41_ENGRAM_PAYLOAD_CACHE", decode::engram_payload_cache_default}}) {
+        check_reader(key, [&](const auto& set) {
+            check(enabled(), std::string(key) + " record default");
+            set("0");
+            check(!enabled(), std::string(key) + " explicit off");
+        });
+    }
+    check_reader("STRIX_DS41_ENGRAM_TP", [&](const auto& set) {
+        check(decode::engram_tp(1U) && decode::engram_tp(8U) && !decode::engram_tp(9U),
+              "DeepSeek Engram TP record covers decode and short verify windows");
+        set("r1");
+        check(decode::engram_tp(1U) && !decode::engram_tp(2U), "DeepSeek Engram TP r1 restricts the route");
+        set("0");
+        check(!decode::engram_tp(1U) && !decode::engram_tp(8U), "DeepSeek Engram TP explicit off");
+    });
+    check(decode::prefetch_bytes(nullptr, decode::PrefetchPath::decode) == (2U << 20U) && decode::prefetch_bytes("0", decode::PrefetchPath::decode) == 0U,
+          "DeepSeek single-row decode prefetch uses its recorded 2 MiB or explicit off");
+    check(decode::prefetch_bytes(nullptr, decode::PrefetchPath::batch) == (24U << 20U) && decode::prefetch_bytes("0", decode::PrefetchPath::batch) == 0U,
+          "DeepSeek batch decode prefetch uses its recorded 24 MiB or explicit off");
+    check(decode::decode_attention_lean(nullptr) == 3U && decode::decode_attention_lean("0") == 0U,
+          "DeepSeek exact attention selects lean mode 3 or explicit mode 0");
+    for (const char* key : {"STRIX_DS41_LATE_HC_LAYERS", "STRIX_DS41_PREFILL_FINAL_KV"}) {
+        const auto defaults = decode::exact_layer_switch(key, nullptr);
+        const auto off = decode::exact_layer_switch(key, "none");
+        const auto selected = decode::exact_layer_switch(key, "0,39");
+        check(defaults[0] && defaults[39] && !off[0] && !off[39] &&
+              selected[0] && selected[39] && !selected[1], std::string("DeepSeek layer switch ") + key);
+    }
     const auto config = [&](pd::App app, const char* profile) {
         const auto r = pd::resolve(app, {model, "--rank", "0", "--transport", "usb4auto", "--profile", profile},
                                    [](const char*) -> const char* { return nullptr; }, probe, pd::Build{true});
@@ -482,9 +779,9 @@ void ds41() {
         const auto cli = request(pd::App::prefill, "0", prompt);
         const auto server = request(pd::App::serve, "1", prompt);
         gate("ds41+prompt+" + std::to_string(prompt), cli, server, {});
-        const bool banded = prompt >= 4096U && prompt <= 32768U, replay = banded && prompt <= 8192U;
+        const bool banded = prompt >= 4096U && prompt <= 32768U, replay = prompt >= 8128U && prompt <= 8192U;
         check(cli.at("d1_prefill") == (banded ? "1" : "0") && cli.at("decoder_replay") == (replay ? "512" : "0"),
-              "ds41: both ranks use D1 inside the measured bands, R512 only up to 8,192");
+              "ds41: both ranks use D1 inside the measured bands, R512 only in 8,128..8,192");
     }
     // The default server (eight slots, session RAM, no disk tier) sends a fresh whole text prompt to the same device
     // admission as the CLI; the slot count is not a scope. Pieces, image rows and disk tiers keep the previous route.
@@ -506,9 +803,8 @@ void ds41() {
     // The options each entry really builds. The pair CLI (apps/deepseek41_prefill_main.cpp options()): positions =
     // the prompt, no row cap, no drafter seed. The default server (slot_prefill_options): positions = --context, rows =
     // the auto capacity, and DSpark's 128-row seed. Same request -> same D1 / replay cells (the seed rides on the
-    // replay: plan_bounded_replay computes the same rows for any seed <= R). R=512 is a FAST row up to 8,192 (held-out
-    // gate v2), so FAST and TURBO seeded server requests there resolve the CLI cells; above 8,192 (no replay
-    // row yet) the seeded server declines D1 and keeps the previous prefill route while the CLI runs D1.
+    // replay: plan_bounded_replay computes the same rows for any seed <= R). The FAST R512 row applies in
+    // 8,128..8,192. Seeded server requests outside that range still use D1 with the seed in the exact cone.
     const auto cells = [&](const ds::PrefillOptions& o, const char* rank, std::uint64_t prompt, pd::App app,
                            const char* profile) -> sp::Config {
         const auto startup = pd::resolve(app, {model, "--rank", rank,
@@ -525,7 +821,7 @@ void ds41() {
                 {"profile.receipt", result->json()}};
     };
     for (const char* profile : {"exact", "fast", "turbo"})
-        for (const auto prompt : {2048U, 8192U, 32768U}) {
+        for (const auto prompt : {2048U, 7994U, 8128U, 8192U, 32768U}) {
             ds::PrefillOptions cli_o;  // the CLI defaults (row split, cone, head 1, window 8, chunk 1024, lanes 4)
             cli_o.world = 2;
             cli_o.max_positions = prompt;
@@ -537,11 +833,11 @@ void ds41() {
             const auto cli = cells(cli_o, "0", prompt, pd::App::prefill, profile);
             const auto server = cells(serve_o, "1", prompt, pd::App::serve, profile);
             const bool fast = std::string_view(profile) != "exact", banded = fast && prompt >= 4096U;
-            const bool replay = banded && prompt <= 8192U;
+            const bool replay = banded && prompt >= 8128U && prompt <= 8192U;
             // Without a replay row (8,193..32,768) the seed widens the cone and the seeded server keeps the CLI's D1.
             gate(std::string("ds41+request+") + profile + "+" + std::to_string(prompt), cli, server, {});
             check(server.at("d1_prefill") == (banded ? "1" : "0") && server.at("decoder_replay") == (replay ? "512" : "0"),
-                  std::string("ds41: the seeded server request resolves the CLI cells (") + profile + ")");
+                  std::string("ds41: the seeded server request resolves the CLI cells (") + profile + ", " + std::to_string(prompt) + ")");
         }
     {
         ds::PrefillOptions seeded;
@@ -593,6 +889,36 @@ void ds41() {
             for (std::size_t i = 0; same && i < a.layers.size(); ++i)
                 same = a.layers[i].out_begin == b.layers[i].out_begin && a.layers[i].kv_begin == b.layers[i].kv_begin;
             check(same, "ds41: the bounded replay computes the same rows with and without the 128-row seed");
+        }
+    }
+    // D1 and replay have separate runtime switches. Explicit requests use
+    // the startup cells even at the measured 8K and 32K prompt sizes.
+    for (const auto* tier : {"fast", "turbo"}) {
+        for (const auto prompt : {8192U, 32768U}) {
+            for (const auto& [key, value, d1, replay] : {
+                     std::array<const char*, 4>{"STRIX_DS41_FAST_PREFILL", "0", "0", "0"},
+                     std::array<const char*, 4>{"STRIX_DS41_DECODER_REPLAY", "0", "0", "0"},
+                     std::array<const char*, 4>{"STRIX_DS41_DECODER_REPLAY", "256", "0", "256"}}) {
+                const auto env = [&](const char* name) -> const char* {
+                    return std::string_view(name) == key ? value : nullptr;
+                };
+                const auto resolve = [&](pd::App app, const char* rank) {
+                    const auto startup = pd::resolve(app, {model, "--rank", rank, "--transport",
+                        app == pd::App::prefill ? "usb4-auto" : "usb4auto", "--profile", tier},
+                        env, probe, pd::Build{true});
+                    const auto admitted = pd::resolve_prefill_profile(*startup.profile, measured, prompt, 1U,
+                                                                     "gfx1151|AMD Radeon 8060S Graphics|fixture", true);
+                    check(!admitted, std::string("DeepSeek explicit switch bypasses auto admission: ") + key);
+                    const auto& profile = startup.profile.value();
+                    return sp::Config{{"d1_prefill", profile.find("d1_prefill")->value},
+                                      {"decoder_replay", profile.find("decoder_replay")->value}};
+                };
+                const auto cli = resolve(pd::App::prefill, "0");
+                const auto server = resolve(pd::App::serve, "1");
+                gate(std::string("DeepSeek ") + tier + " " + key + "=" + value, cli, server, {});
+                check(cli.at("d1_prefill") == d1 && cli.at("decoder_replay") == replay,
+                      std::string("DeepSeek explicit record arm: ") + key + "=" + value);
+            }
         }
     }
     // The served piece plan: a fresh prompt in the tier's band runs as one piece when the prefill holds it; everything

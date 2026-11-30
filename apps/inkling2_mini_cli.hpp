@@ -27,12 +27,14 @@ struct Options {
     const char* host_pack{};
     const char* host_pack_hot{};
     bool dspark_off{};  // --dspark off: no drafter, not even the model's sidecar under auto
-    const char* dflash{};  // --dflash DIR: the block-diffusion drafter directory (config.json + model.safetensors)
+    const char* dflash{};  // --dflash PATH: drafter directory or checkpoint with an embedded drafter
     bool dflash_off{};     // --dflash off: no block drafter, not even the registry's directory beside the model
     const char* gate_manifest{};
     const char* gate_out{};
     const char* gate_arm{};
     unsigned gate_rows{};
+    std::optional<unsigned> forced_verify_rows;
+    bool verify_compare{};
     std::optional<session::HeadGateMode> gate_mode;
     std::optional<bool> step_graphs;
     MiniWeightOptions weights;
@@ -73,7 +75,13 @@ inline Options parse(int argc, char** argv, const serve::SerialGenerationFamily&
             else if (argument == "--gate-out") options.gate_out = value();
             else if (argument == "--gate-arm") options.gate_arm = value();
             else if (argument == "--gate-order-null") options.gate_order_null = true;
-            else if (argument == "--gate-rows") {
+            else if (argument == "--verify-rows" && backend == "cuda") {
+                if (options.forced_verify_rows) throw std::invalid_argument("duplicate --verify-rows");
+                options.forced_verify_rows = core::parse_u32(value());
+            } else if (argument == "--verify-compare" && backend == "cuda") {
+                if (options.verify_compare) throw std::invalid_argument("duplicate --verify-compare");
+                options.verify_compare = true;
+            } else if (argument == "--gate-rows") {
                 options.gate_rows = core::parse_u32(value());
                 if (options.gate_rows < 2U) throw std::invalid_argument("--gate-rows must be at least 2");
             } else if (argument == "--gate-mode") {
@@ -99,6 +107,20 @@ inline Options parse(int argc, char** argv, const serve::SerialGenerationFamily&
                  generation.sampling_requested))
         throw std::invalid_argument("gate mode takes no prompt, --tokenize, --generate, --logits or sampling options");
     options.tier = resolve_mini_profile(options.weights, native && !generation.tokenize_file);
+    if (options.verify_compare && !options.forced_verify_rows)
+        throw std::invalid_argument("--verify-compare requires --verify-rows");
+    if (options.forced_verify_rows) {
+        const auto rows = *options.forced_verify_rows;
+        if (rows == 0U || rows > kMiniMaxVerifyRows || (rows & (rows - 1U)) != 0U)
+            throw std::invalid_argument("--verify-rows requires a supported power-of-two width");
+        if (gate || options.step_graphs.value_or(false) || options.tier.profile != profile::Name::standard ||
+            !generation.packed_decode || generation.generate_requested || generation.sampling_requested ||
+            generation.speculation_requested || options.dspark || options.dflash || generation.tokenize_file ||
+            generation.text || generation.messages)
+            throw std::invalid_argument("--verify-rows requires exact packed decode with forced token IDs");
+        if (!generation.logits || generation.prompt.size() <= rows)
+            throw std::invalid_argument("--verify-rows needs prefix IDs, forced IDs and --logits FILE");
+    }
     if (options.host_pack_hot && !options.host_pack)
         throw std::invalid_argument("--host-pack-hot requires --host-pack");
     if (options.host_pack) {
@@ -163,7 +185,7 @@ inline StepProgramOptions extract_step_program(std::vector<char*>& args) {
     constexpr std::string_view value_options[]{
         "--generate", "--logits", "--temperature", "--top-k", "--top-p", "--min-p", "--seed", "--prompt", "--messages",
         "--tokenize", "--tokenizer", "--prefill-chunk", "--profile", "--gate-manifest", "--gate-out",
-        "--gate-arm", "--gate-rows", "--gate-mode", "--dspark", "--dflash", "--speculation",
+        "--gate-arm", "--gate-rows", "--gate-mode", "--dspark", "--dflash", "--speculation", "--scl",
     };
     StepProgramOptions options;
     auto output = args.begin() + 2;

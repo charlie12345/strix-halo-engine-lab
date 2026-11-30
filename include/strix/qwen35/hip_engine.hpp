@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -22,6 +23,7 @@
 #include "strix/session/slot_rows.hpp"
 
 namespace strix::spec { class DraftRows; }
+namespace strix::core { struct LoopPlan; struct LoopAdapterPack; struct ThinkingRows; }
 
 namespace strix::qwen35 {
 
@@ -32,9 +34,18 @@ namespace strix::qwen35 {
 //   kv8    the split-K walk over the cache's Int8G16 shadow (kv-shadow-i8g16-v1, strix/attn/cache_shadow.hpp; +36 KiB
 //          per position for the shadow, written after every cache write of prefill and decode by one shared writer):
 //          `--kv int8` through strix/session/kv_precision.hpp, a FAST / TURBO lever behind gate v2.
-enum class DecodeKv : std::uint8_t { exact = 0, split = 1, kv8 = 2 };
+//   kv4    the same walk over the Int4G16 shadow (kv-shadow-i4g16-v1, +20 KiB per position): `--kv int4`.
+//   fp4    the same walk over the Fp4G16 shadow (values of kv-nvfp4-g16-row-pow2-v1, +20 KiB per position): `--kv nvfp4`.
+//   k8v4   Int8G16 keys / Int4G16 values (+28 KiB per position): `--kv k8v4`.
+// Every shadow read takes the same BF16 sink / recent tile policy (split_decode Args::bf16_head / bf16_tail).
+enum class DecodeKv : std::uint8_t { exact = 0, split = 1, kv8 = 2, kv4 = 3, fp4 = 4, k8v4 = 5, fp4_rne = 6 };
 [[nodiscard]] constexpr const char* decode_kv_name(DecodeKv k) noexcept {
-    return k == DecodeKv::kv8 ? "kv8" : k == DecodeKv::split ? "split" : "exact";
+    return k == DecodeKv::kv8 ? "kv8" : k == DecodeKv::kv4 ? "kv4" : k == DecodeKv::fp4 ? "fp4"
+           : k == DecodeKv::k8v4 ? "k8v4" : k == DecodeKv::fp4_rne ? "fp4-rne" : k == DecodeKv::split ? "split" : "exact";
+}
+// Whether the decode walk reads a shadow of the BF16 cache.
+[[nodiscard]] constexpr bool decode_kv_shadow(DecodeKv k) noexcept {
+    return k == DecodeKv::kv8 || k == DecodeKv::kv4 || k == DecodeKv::fp4 || k == DecodeKv::fp4_rne || k == DecodeKv::k8v4;
 }
 
 struct HipEngineOptions {
@@ -62,6 +73,10 @@ struct HipEngineOptions {
     std::uint32_t layer_end = 0;
     bool packed_paged_kv = true;  // independent of the single-session cache
     DecodeKv decode_kv = DecodeKv::exact;
+    std::optional<unsigned> kv_bf16_tail{};  // unset follows the recorded policy and its legacy environment override
+    // Fully committed multi-slot prefill rows. Zero disables the independent group window.
+    std::uint32_t slot_group_rows = 0;
+    std::uint32_t packed_rows = 16;  // opt in to 32 rows of shared cohort attention and dense projections
 };
 
 // Window rows the engine uses for a requested forward_commit width. EXACT wide windows (wide_exact, rows > 16) were
@@ -110,6 +125,16 @@ public:
     [[nodiscard]] std::uint64_t state_bytes_per_pass() const;  // GDN state read + write per pass
     [[nodiscard]] std::uint32_t kv_bytes_per_position() const;
     void reset();  // committed length 0, recurrent state zero, window discarded
+
+    // Looped depth (strix/core/loop_plan.hpp, adapter strix/core/loop_adapter.hpp): after from_gguf, on a one-rank
+    // whole-model engine with exact decode KV, before load_mtp / enable_tp. Passes 1..T-1 of [plan.first, plan.end) get
+    // their own KV and GDN state; every forward_commit then runs the plan (pass 0 stock, entry + mixer + conditioned LoRA
+    // on later passes, extrapolation after the last pass on thinking rows, coda LoRA). forward_rows (speculation),
+    // slots, layer ranges and tensor parallel refuse while it is on. Returns one receipt line. Without this call the
+    // engine is unchanged (the off path never reads the adapter).
+    std::string load_loop_adapter(const core::LoopPlan& plan, const core::LoopAdapterPack& pack,
+                                  const core::ThinkingRows& thinking);
+    [[nodiscard]] bool looped() const;
 
     // rows 1..max_rows(). tokens: host array. Async on the stream; read outputs after read_top / sync.
     HipRowsOut forward_rows(const std::uint32_t* tokens, std::uint32_t rows, LogitRows want = LogitRows::all);
@@ -162,6 +187,34 @@ public:
                        std::uint32_t eager, std::span<std::uint32_t> top);
     void commit_slots(std::span<const std::uint32_t> keep);
     void read_slot_logits(std::uint32_t row, std::span<float> logits) const;
+    // Device rows of the last forward_slots in packed row order (hidden_pre / hidden_post with load_mtp; valid until the
+    // next forward or MTP call).
+    [[nodiscard]] HipRowsOut slot_rows() const;
+    // Rows of a lone prompt window on one slot (forward_slots with ONE eager group): up to max(max_rows(), prefill_rows)
+    // on linear slot K/V (the session's wide prefill kernels on the slot's state; only the last row is scored: its pick
+    // and read_slot_logits(rows - 1)), max_rows() on paged slot K/V.
+    [[nodiscard]] std::uint32_t slot_prompt_rows() const;
+    // A fully eager wide pass of multiple slots scores only the last packed row of each group.
+    // Zero when the model or precision does not admit the wide grouped route.
+    [[nodiscard]] std::uint32_t slot_group_rows() const;
+    // MTP on packed slots (load_mtp before configure_slots; a slot's MTP cache exists after its first reset_slot): the
+    // shared MtpChain of one lane runs on the cache select_mtp_slot names. MTP round (strix/spec/mtp_chain.hpp
+    // MtpRoundEngine): rows of several slots in ONE MTP pass, row r at slot / pos with input id host_id or *dev_id
+    // (device), hidden input `hidden`; top_out (device, optional) receives the row's draft id, hidden_out (optional) its
+    // hidden (post = after shared_head_norm, else the block output). Inputs are read before outputs are written.
+    // mtp_round_feed(): kMtpRoundFeed device ids; mtp_round_read(n, host) copies the first n (synchronizes).
+    void select_mtp_slot(std::uint32_t slot);
+    struct MtpSlotRow {
+        std::uint32_t slot = 0, pos = 0, host_id = 0;
+        const std::uint32_t* dev_id = nullptr;
+        const float* hidden = nullptr;
+        float* hidden_out = nullptr;
+        std::uint32_t* top_out = nullptr;
+    };
+    static constexpr std::uint32_t kMtpRoundFeed = 32 * 17;
+    void mtp_slot_rows(const MtpSlotRow* rows, std::uint32_t n, bool post);
+    [[nodiscard]] std::uint32_t* mtp_round_feed();
+    void mtp_round_read(std::uint32_t n, std::uint32_t* host);
 
     // MTP layer (blk.<layers>.* of a side GGUF: attn_norm, post_attention_norm, ffn_*, attn_q/k/v/output, q/k norms, nextn.enorm /
     // hnorm / eh_proj / shared_head_norm; bf16 or q8_0 matrices, F32 norms). The embedding and lm_head are the trunk's.

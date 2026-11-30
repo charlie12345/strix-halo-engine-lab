@@ -1,5 +1,7 @@
 #include "strix/ds41_pipeline_wire.hpp"
 
+#include "strix/dist/frame_checksum.hpp"
+
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
@@ -93,11 +95,6 @@ private:
     const char* what_;
 };
 
-std::uint32_t header_check(std::span<const std::uint8_t> first28) {
-    std::uint32_t h = 2166136261U;
-    for (const auto b : first28) h = (h ^ b) * 16777619U;
-    return h;
-}
 
 }  // namespace
 
@@ -148,7 +145,7 @@ std::array<std::uint8_t, kHeaderBytes> encode_header(const Header& h) {
     w.put(h.bytes);
     w.put(h.flags);
     auto v = w.take();
-    const auto check = header_check(v);
+    const auto check = dist::frame_checksum(v);
     for (int i = 0; i < 4; ++i) v.push_back(static_cast<std::uint8_t>((check >> (8U * static_cast<unsigned>(i))) & 0xffU));
     std::array<std::uint8_t, kHeaderBytes> out{};
     std::copy(v.begin(), v.end(), out.begin());
@@ -169,7 +166,7 @@ Header decode_header(std::span<const std::uint8_t> bytes, std::uint64_t max_byte
     h.request = r.get<std::uint64_t>();
     h.bytes = r.get<std::uint64_t>();
     h.flags = r.get<std::uint32_t>();
-    if (r.get<std::uint32_t>() != header_check(bytes.first(28))) throw WireError("header: check mismatch");
+    if (r.get<std::uint32_t>() != dist::frame_checksum(bytes.first(28))) throw WireError("header: check mismatch");
     if (h.bytes > max_bytes) throw WireError("header: payload of " + std::to_string(h.bytes) + " bytes above the bound");
     return h;
 }

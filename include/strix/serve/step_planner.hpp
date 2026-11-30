@@ -1,5 +1,9 @@
 #pragma once
 
+#include <algorithm>
+#include <cmath>
+#include <limits>
+
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -48,6 +52,30 @@ struct StepLimits {
     PromptOrder prompt_order = PromptOrder::short_class;
     double prompt_row_ms = 0.0;                     // prior cost of one prompt row; the observed cost replaces it
 };
+
+// Remaining decode deadline before choosing whole prefill or a layer unit.
+// A caller may reserve time for control and an uninterruptible host tail.
+inline double remaining_ms(double gap, double cycle, double waited, double margin = 0) {
+    if (!std::isfinite(gap) || !std::isfinite(cycle) || !std::isfinite(waited) || !std::isfinite(margin)) return 0;
+    return std::max(0.0, gap - std::max(0.0, cycle) - std::max(0.0, waited) - std::max(0.0, margin));
+}
+inline bool runs_whole(bool fresh, double predicted, double service, bool decoding, double gap, double cycle,
+                       double waited, double margin = 0) {
+    if (!std::isfinite(predicted) || predicted < 0) return false;
+    if (!decoding && service <= 0) return true;
+    const double budget = decoding ? remaining_ms(gap, cycle, waited, margin) : service;
+    return fresh && predicted <= budget;
+}
+inline unsigned unit_layers(double service, bool decoding, double gap, double cycle,
+                            double fixed, double layer, double waited = 0, double margin = 0) {
+    const double budget = decoding ? remaining_ms(gap, cycle, waited, margin) :
+                          service > 0 ? service : std::numeric_limits<double>::infinity();
+    if (!std::isfinite(budget)) return ~0U;
+    // Zero means decode first. Only the caller may force one indivisible layer AFTER a decode
+    // when even a fresh deadline cannot fit it (a documented unavoidable target overrun).
+    const double n = std::floor(std::max(0.0, budget - fixed) / std::max(0.001, layer));
+    return static_cast<unsigned>(std::clamp(n, 0.0, static_cast<double>(std::numeric_limits<unsigned>::max())));
+}
 
 // Rows of one prompt unit under a decode gap bound, the ONE gap calculation of the serving schedulers (StepPlanner's
 // max_decode_gap_ms selector, CohortConfig::prompt_gap_ms): the most rows r with fixed_ms + row_ms * r + decode_ms <=

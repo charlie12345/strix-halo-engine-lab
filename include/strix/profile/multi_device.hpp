@@ -26,9 +26,11 @@
 //   [multi_device.forms.layers]     ranks, axis, cut, components, window_rows, state, wire
 //   [multi_device.forms.tensor]     ranks, stages, components, expert_partition, expert_shares, wire,
 //                                   rows_per_message, draft_placement, draft_rank
+//   [multi_device.forms.hybrid_ep_tp] same fields as tensor, expert_partition = "expert_ids"
 //   [multi_device.forms.speculation] ranks, draft_placement, draft_rank, wire, rows_per_message
 //
-//   [multi_device.regimes.NAME]     phase, min/max_prompt_rows, min/max_ready_requests, min_tier, prefer,
+//   [multi_device.regimes.NAME]     phase, min/max_prompt_rows, min/max_context_tokens,
+//                                   min/max_ready_requests, min_tier, prefer,
 //                                   wire, lever, enabled
 //
 // A model without the section resolves `single`: nothing a launcher passes to an engine changes. Forms that are not
@@ -37,7 +39,7 @@
 // whose `enabled = false` is kept as data (awaiting its receipt) and never selected.
 namespace strix::profile::multi_device {
 
-enum class Form { single, replica, layers, tensor, speculation };
+enum class Form { single, replica, layers, tensor, speculation, hybrid_ep_tp };
 enum class Phase { request, prefill, decode };
 
 [[nodiscard]] std::string_view form_name(Form) noexcept;
@@ -59,6 +61,7 @@ struct Regime {
     std::string name;
     Phase phase = Phase::request;
     std::optional<std::uint64_t> min_prompt_rows, max_prompt_rows, min_ready_requests, max_ready_requests;
+    std::optional<std::uint64_t> min_context_tokens, max_context_tokens;
     Name min_tier = Name::standard;
     std::vector<Form> prefer;
     std::string wire;                     // "" = the form's wire
@@ -95,7 +98,7 @@ struct BandReceipt {
 
 struct Execution {
     std::string model, pair, link, layout, device;
-    std::uint64_t context = 0, decode_tokens = 0;
+    std::uint64_t context = 0, decode_tokens = 0;  // context 0: unknown for a bounded regime
     const BandReceipt* receipt = nullptr;
 };
 
@@ -177,7 +180,7 @@ void agree_placement(const PlacementVote& mine, Exchange&& exchange) {
         throw std::runtime_error("pair placement agreement: the peer sent no placement vote (different build or route)");
     if (peer.form == mine.form && peer.reference == mine.reference) return;
     const auto name = [](std::uint32_t f) {
-        return f <= static_cast<std::uint32_t>(Form::speculation) ? std::string(form_name(static_cast<Form>(f)))
+        return f <= static_cast<std::uint32_t>(Form::hybrid_ep_tp) ? std::string(form_name(static_cast<Form>(f)))
                                                                   : "form#" + std::to_string(f);
     };
     throw std::runtime_error("pair placement agreement: this rank decided " + name(mine.form) + " (reference fnv " +

@@ -275,20 +275,11 @@ enum class Admit : std::uint32_t { defer = 0, idle = 1, starved = 2, cost = 3, d
     return static_cast<double>(most) * step_seconds;
 }
 
-// interleave: the end of the next unit of a prefill at row `at` (rows so far), given the default piece ends of the
-// prompt (plan_prefill_pieces: they stay piece ends, so the prefix cache inserts at the same boundaries) and a row
-// budget (0: up to the next default end). A unit ends on a multiple of 8 (extend() continues from there) and leaves
-// at least min_rows rows to the next default end; its own rows are at least min_rows too.
-[[nodiscard]] inline std::uint32_t next_unit_end(std::uint32_t at, std::span<const std::uint32_t> default_ends, std::uint32_t budget_rows,
-                                                 std::uint32_t min_rows) {
-    const auto it = std::upper_bound(default_ends.begin(), default_ends.end(), at);
-    if (it == default_ends.end()) throw std::invalid_argument("next_unit_end: the prefill is complete");
-    const std::uint32_t d = *it;
-    if (budget_rows == 0U || d - at <= budget_rows) return d;
-    std::uint32_t end = at + budget_rows / 8U * 8U;
-    if (d - end < min_rows) end = d >= min_rows ? (d - min_rows) / 8U * 8U : at;
-    if (end <= at || end - at < min_rows) return d;
-    return end;
+// The pair resumes on eight-row boundaries. Preserve the configured default
+// piece ends for prefix-cache capture, even when service subdivides a piece.
+[[nodiscard]] inline std::uint32_t next_unit_end(std::uint32_t at, std::span<const std::uint32_t> default_ends,
+                                                 std::uint32_t budget_rows, std::uint32_t min_rows) {
+    return session::aligned_prefill_unit_end<8U>(at, default_ends, budget_rows, min_rows);
 }
 
 struct UnitCompletion {

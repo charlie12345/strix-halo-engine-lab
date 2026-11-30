@@ -8,12 +8,18 @@
 
 #include "dist_stream_link.hpp"
 
+#include <fcntl.h>
+#include <poll.h>
+#include <pty.h>
 #include <sys/socket.h>
+#include <termios.h>
 #include <unistd.h>
 
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -59,18 +65,36 @@ struct RelayStream {
     std::thread pump[2];
     std::atomic<bool> stop{false};
     std::atomic<int> faults_done{0};
+
+    ~RelayStream() {
+        for (const int fd : rank_fd) if (fd >= 0) ::close(fd);
+        for (const int fd : relay_fd) if (fd >= 0) ::close(fd);
+    }
 };
 
 class Relay {
 public:
-    Relay(std::size_t streams, std::vector<Fault> faults) : faults_(std::move(faults)) {
+    Relay(std::size_t streams, std::vector<Fault> faults, bool character_stream) : faults_(std::move(faults)) {
         for (std::size_t s = 0; s < streams; ++s) {
             auto rs = std::make_unique<RelayStream>();
             for (int r = 0; r < 2; ++r) {
-                int sv[2];
-                if (::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) throw std::runtime_error("socketpair");
-                rs->rank_fd[r] = sv[0];
-                rs->relay_fd[r] = sv[1];
+                if (character_stream) {
+                    if (::openpty(&rs->relay_fd[r], &rs->rank_fd[r], nullptr, nullptr, nullptr) < 0)
+                        throw std::runtime_error("openpty");
+                    termios raw{};
+                    if (::tcgetattr(rs->rank_fd[r], &raw) < 0) throw std::runtime_error("read PTY settings");
+                    ::cfmakeraw(&raw);
+                    if (::tcsetattr(rs->rank_fd[r], TCSANOW, &raw) < 0) throw std::runtime_error("set raw PTY settings");
+                } else {
+                    int sv[2];
+                    if (::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) throw std::runtime_error("socketpair");
+                    rs->rank_fd[r] = sv[0];
+                    rs->relay_fd[r] = sv[1];
+                }
+                const int fd = rs->relay_fd[r];
+                const int flags = ::fcntl(fd, F_GETFL);
+                if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0)
+                    throw std::runtime_error("set relay descriptor nonblocking");
             }
             streams_.push_back(std::move(rs));
         }
@@ -78,15 +102,10 @@ public:
             for (int dir = 0; dir < 2; ++dir) streams_[s]->pump[dir] = std::thread([this, s, dir] { run(s, dir); });
     }
     ~Relay() {
-        for (auto& rs : streams_) {
-            rs->stop = true;
-            for (int r = 0; r < 2; ++r) ::shutdown(rs->relay_fd[r], SHUT_RDWR);
-        }
+        for (auto& rs : streams_) rs->stop = true;
         for (auto& rs : streams_)
             for (auto& t : rs->pump)
                 if (t.joinable()) t.join();
-        for (auto& rs : streams_)
-            for (int r = 0; r < 2; ++r) ::close(rs->relay_fd[r]);
     }
     std::vector<int> fds(int rank) const {
         std::vector<int> out;
@@ -100,14 +119,26 @@ public:
     }
 
 private:
+    static bool wait_ready(const RelayStream& stream, int fd, short events) {
+        // The test owns the stop flag. A peer close or a denied shutdown must not strand a pump.
+        while (!stream.stop) {
+            pollfd p{fd, events, 0};
+            const int ready = ::poll(&p, 1, 10);
+            if (ready > 0) return true;
+            if (ready < 0 && errno != EINTR) return false;
+        }
+        return false;
+    }
+
     void run(std::size_t s, int dir) {
         auto& rs = *streams_[s];
         const int from = rs.relay_fd[dir], to = rs.relay_fd[1 - dir];
         std::vector<char> frame(4096);
         std::uint64_t at = 0;
         bool dropping = false;
-        while (!rs.stop) {
+        while (wait_ready(rs, from, POLLIN)) {
             const auto n = ::read(from, frame.data(), frame.size());
+            if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
             if (n <= 0) break;
             const auto len = static_cast<std::uint64_t>(n);
             bool drop = dropping, twice = false;
@@ -124,7 +155,9 @@ private:
             for (int copy = 0; copy < (twice ? 2 : 1); ++copy) {
                 std::size_t done = 0;
                 while (done < len) {
+                    if (!wait_ready(rs, to, POLLOUT)) return;
                     const auto w = ::write(to, frame.data() + done, static_cast<std::size_t>(len) - done);
+                    if (w < 0 && (errno == EINTR || errno == EAGAIN)) continue;
                     if (w <= 0) return;
                     done += static_cast<std::size_t>(w);
                 }
@@ -151,8 +184,9 @@ using Step = std::function<void(dist::Transport&, int rank)>;
 
 // Runs both ranks over a relay; returns the error text of each rank ("" when it finished).
 std::array<std::string, 2> run_pair(std::size_t streams, std::vector<Fault> faults, const Step& step, std::string* state0 = nullptr,
-                                    std::chrono::milliseconds timeout = std::chrono::milliseconds(8000)) {
-    Relay relay(streams, std::move(faults));
+                                    std::chrono::milliseconds timeout = std::chrono::milliseconds(8000),
+                                    bool character_stream = false) {
+    Relay relay(streams, std::move(faults), character_stream);
     std::array<std::string, 2> errors;
     std::array<std::unique_ptr<dist::Transport>, 2> t;
     std::vector<std::string> names;
@@ -236,6 +270,8 @@ void test_unit_format() {
 }
 
 void test_pair_abort() {
+    // The USB4 driver exposes character devices. A raw PTY exercises that
+    // notice path while preserving the real descriptors, relay and frame checks.
     constexpr pair::Failure failure{1U, pair::FailureReason::worker};
     std::array<std::optional<pair::Failure>, 2> seen;
     const auto errors = run_pair(1, {}, [&](dist::Transport& t, int rank) {
@@ -251,10 +287,50 @@ void test_pair_abort() {
             seen[0] = t.pair_failure();
             throw;
         }
-    });
+    }, nullptr, std::chrono::seconds(8), true);
     require(seen[0] == failure && seen[1] == failure, "both ranks keep the same failure reason");
     require(errors[0].find("peer rank 1 aborted: worker") != std::string::npos && errors[1].empty(),
             "the failed collective surfaces the notice: " + errors[0] + " / " + errors[1]);
+}
+
+void test_exchange_callback_failure() {
+    // The socketpair stands in for the USB4 device descriptors, whose writes never raise SIGPIPE: a write after the
+    // peer closed must fail with EPIPE here as well, not end the process.
+    std::signal(SIGPIPE, SIG_IGN);
+    for (const std::size_t size : {1024U, 512U << 10U}) {
+        // Give the transports ownership of the sockets. The relay fixture retains
+        // duplicate descriptors and cannot model the peer observing close here.
+        int sockets[2];
+        if (::socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) != 0) throw std::runtime_error("socketpair");
+        auto local = dist::usb4_host_descriptors({sockets[0]}, {"local"}, {1U}, 0, std::chrono::milliseconds(1000));
+        auto peer = dist::usb4_host_descriptors({sockets[1]}, {"peer"}, {1U}, 0, std::chrono::milliseconds(1000));
+        std::string peer_error;
+        std::jthread receiver([&] {
+            try {
+                const std::vector<std::byte> out(size);
+                std::vector<std::byte> in(size);
+                peer->exchange(out, in);
+                // The first exchange may arrive before the local callback fails.
+                std::array<std::byte, 1> next{};
+                peer->receive(next);
+            } catch (const std::exception& error) {
+                peer_error = error.what();
+            }
+        });
+        std::string local_error;
+        try {
+            const std::vector<std::byte> out(size);
+            std::vector<std::byte> in(size);
+            local->exchange_overlapped(out, in,
+                [](void*) { throw std::runtime_error("fixture callback failed"); }, nullptr);
+        } catch (const std::exception& error) {
+            local_error = error.what();
+        }
+        receiver.join();
+        require(local_error.find("exchange") != std::string::npos && !peer_error.empty() &&
+                peer_error.find("timed out") == std::string::npos,
+                "callback failure cancels both ranks: " + local_error + " / " + peer_error);
+    }
 }
 
 void test_clean() {
@@ -403,11 +479,14 @@ void cost(const char* label) {
 }  // namespace
 
 int main() {
+    // Socket pairs stand in for device streams. Report peer close as EPIPE.
+    if (std::signal(SIGPIPE, SIG_IGN) == SIG_ERR) return 1;
     ::setenv("STRIX_DIST_USB4_LOSS_MS", "100", 1);
     ::setenv("STRIX_DIST_USB4_ACK_MS", "300", 1);
     ::setenv("STRIX_DIST_USB4_RESENDS", "3", 1);
     test_unit_format();
     test_pair_abort();
+    test_exchange_callback_failure();
     test_clean();
     std::printf("repairs:\n");
     test_repaired("drop mid message 0->1", {Fault::drop, 3u << 20, 0, 0});

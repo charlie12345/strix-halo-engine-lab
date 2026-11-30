@@ -37,7 +37,8 @@ struct OwnedFd {
 }  // namespace
 
 PackReader::PackReader(std::string dir) : dir_(std::move(dir)) {
-    const auto files = assets::pack_files(dir_, &snapshot_);
+    const auto files = assets::pack_shards(dir_, &snapshot_);
+    const auto root = std::filesystem::canonical(dir_);
     const bool want_direct = io::wants_direct(kLoadPolicy);
     const bool check_description = description::check_enabled();
     std::set<std::pair<std::uint64_t,std::uint64_t>> indexed_files;
@@ -45,13 +46,16 @@ PackReader::PackReader(std::string dir) : dir_(std::move(dir)) {
     std::vector<OwnedFd> opened;
     opened.reserve(files.size());
     for (std::uint32_t f = 0; f < files.size(); ++f) {
-        const std::string path = files[f].string();
+        const auto& entry = files[f];
+        const auto path = entry.path.string();
         const auto file = io::open(path, kLoadPolicy, want_direct);
         opened.emplace_back(file.fd);
         const int fd = file.fd;
         direct_.push_back(file.direct ? 1 : 0);
         fds_.push_back(fd);
         auto capture = loaded_file(path, fd, true);
+        const auto identity = weight::verify_open_shard(file, entry, root, kLoadPolicy);
+        if (identity != capture.identity) throw std::runtime_error("shard changed during admission: " + entry.name);
         snapshot_.push_back(capture);
         // Preserve path-based verification as well as the retained descriptor.
         capture.fd = -1;
@@ -59,8 +63,8 @@ PackReader::PackReader(std::string dir) : dir_(std::move(dir)) {
         // Aliases retain their receipts and contribute a single tensor table.
         if (!indexed_files.emplace(capture.identity.dev, capture.identity.ino).second) continue;
         const auto shard = weight::index_open_safetensors(
-            fd, path, std::filesystem::absolute(files[f]).lexically_relative(
-                          std::filesystem::absolute(dir_)).generic_string());
+            fd, path, std::filesystem::absolute(entry.path).lexically_relative(
+                          std::filesystem::absolute(dir_)).generic_string(), identity);
         description::validate_index(shard, check_description);
         common.tensors.insert(common.tensors.end(), shard.tensors.begin(), shard.tensors.end());
         for (const auto& raw : shard.tensors) {

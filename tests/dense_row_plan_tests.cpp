@@ -87,6 +87,38 @@ bool check_cuda_bf16_paths() {
            plan(input, 3072U, 2048U, false) == Bf16RowPath::short_rows;
 }
 
+bool check_hip_few_rows_schedule() {
+    using namespace strix::core;
+    using namespace strix::core::fma_rows;
+    using Shape = f16_tile_gemm::Bf16FewRowsShape;
+    static_assert(Shape::rows == 64U && Shape::panel == 64U && Shape::threads == 128U);
+    static_assert(Shape::row_tiles == 1U && Shape::col_tiles == 4U);
+    constexpr unsigned width = 48U;
+    alignas(16) static float input[65U * width], out_a[65U * 256U], out_b[65U * 256U];
+    alignas(16) static std::uint16_t weights_a[256U * width], weights_b[256U * width];
+    const Bf16RowProjection fp32[] = {{weights_a, 24U, out_a, false}, {weights_b, 255U, out_b, false}};
+    const Bf16RowProjection wide[] = {{weights_a, 256U, out_a, false}};
+    const Bf16RowProjection rounded[] = {{weights_a, 24U, out_a, true}};
+    const Bf16RowProjection aliased[] = {{weights_a, 24U, out_a, false}, {weights_b, 128U, out_a, false}};
+    const Bf16RowProjection inplace[] = {{weights_a, 24U, input, false}};
+    const Bf16RowProjection pitched[] = {{weights_a, 24U, out_a, true, 112U}};
+    for (const unsigned rows : {0U, 1U, 2U, 8U, 16U, 17U, 31U, 32U, 33U, 64U, 65U}) {
+        const bool split = rows >= 2U && rows <= 16U;
+        const bool wmma = rows >= 17U && rows <= 64U;
+        if (bf16_fma_rows_split(input, width, rows, fp32) != split ||
+            bf16_wmma_few_rows(input, width, rows, fp32) != wmma ||
+            bf16_wmma_few_rows(input, width, rows, pitched) != wmma ||
+            bf16_fma_rows_split(input, width, rows, wide) || bf16_fma_rows_split(input, width, rows, rounded) ||
+            bf16_fma_rows_split(input, width, rows, aliased) || bf16_wmma_few_rows(input, width, rows, aliased) ||
+            bf16_fma_rows_split(input, width, rows, inplace) || bf16_wmma_few_rows(input, width, rows, inplace))
+            return false;
+        if (rows && bf16_rows_path(width, rows, fp32, 256U) !=
+                        (rows <= 16U ? Bf16RowsPath::tight_rows : Bf16RowsPath::wmma))
+            return false;
+    }
+    return !bf16_fma_rows_split(input, width, 8U, {}) && !bf16_wmma_few_rows(input, width, 32U, {});
+}
+
 // The compact narrow schedule splits a call only with a narrow projection and no ordered alias between projections.
 bool check_compact_call_split() {
     using namespace strix::core;
@@ -106,6 +138,38 @@ bool check_compact_call_split() {
            !bf16_compact_narrow_present(width, gemv_rows::max_rows, both) &&
            bf16_compact_call_split(input, width, rows, both) && !bf16_compact_call_split(input, width, rows, only_wide) &&
            bf16_compact_narrow_present(width, rows, aliased) && !bf16_compact_call_split(input, width, rows, aliased);
+}
+
+bool check_hip_wide_row_admission() {
+    using namespace strix::core;
+    constexpr unsigned width = 32U;
+    alignas(16) std::array<float, width> q{}, k{};
+    std::array<float, 12U> output{};
+    std::array<std::uint16_t, 4U * (width + 8U)> weights{};
+    const std::array<InputRowProjection<Bf16RowProjection>, 3> members{{
+        {q.data(), {weights.data(), 4U, output.data()}},
+        {k.data(), {weights.data(), 4U, output.data() + 4U, false, (width + 8U) * sizeof(std::uint16_t)}},
+        {k.data(), {weights.data(), 4U, output.data() + 8U}},
+    }};
+    const auto admitted = [](auto projections) {
+        return fma_rows::bf16_wide_row_admitted(width, projections, 4U);
+    };
+    if (!admitted(std::span(members)) || admitted(std::span(members).first(1U))) return false;
+    auto bad = members;
+    bad[0].projection.output = k.data() + width - 1U;
+    if (admitted(std::span(bad))) return false;
+    bad = members;
+    bad[1].projection.output = output.data() + 3U;
+    if (admitted(std::span(bad))) return false;
+    bad = members;
+    bad[1].projection.output = reinterpret_cast<float*>(weights.data() + width);
+    if (admitted(std::span(bad))) return false;
+    bad = members;
+    bad[0].input = q.data() + 1U;
+    if (admitted(std::span(bad))) return false;
+    bad = members;
+    bad[0].projection.round_bf16 = true;
+    return !admitted(std::span(bad));
 }
 
 bool check_hip_compact_bf16() {
@@ -719,11 +783,15 @@ static bool check_image_route_order() {
 }
 
 int main() {
-    if (!check_row_chunks() || !check_projection_groups() || !check_cuda_bf16_paths() ||
+    if (!check_row_chunks() || !check_projection_groups() || !check_cuda_bf16_paths() || !check_hip_few_rows_schedule() ||
         !check_cuda_bf16_fast_terms() || !check_reported_planes() || !check_exact_operand_planes() || !check_image_routes() ||
         !check_image_route_order() || !check_dense_declared() || !check_low_rank_bound() ||
         !check_staged_scan() || !check_hip_compact_bf16() || !check_compact_call_split()) {
         std::cerr << "Dense row or projection chunk policy failed\n";
+        return 1;
+    }
+    if (!check_hip_wide_row_admission()) {
+        std::cerr << "Independent BF16 projection admission failed\n";
         return 1;
     }
     return 0;

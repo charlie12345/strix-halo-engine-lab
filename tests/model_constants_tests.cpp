@@ -48,6 +48,10 @@ void drift() {
     check(entries.size() >= 7, "registry lists the declared models");
     for (const auto& entry : entries) {
         const auto description = strix::model_description::load(root + "/" + entry.description);
+        const auto* drafter = description.find("drafter.kind");
+        check(drafter && std::holds_alternative<std::string>(drafter->data),
+              entry.name + " declares a drafter kind");
+        check(!description.find("speculation"), entry.name + " puts drafter policy in the drafter table");
         const auto header = root + "/include/strix/model_data/" + strix::model::identifier(entry.name) + ".hpp";
         const auto levers = strix::model::profile_lever_names(entry.name);
         check(read_file(header) == strix::model::emit_constants(description, entry.description, levers),

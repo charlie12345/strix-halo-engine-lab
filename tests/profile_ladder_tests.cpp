@@ -224,10 +224,28 @@ void band_max_edge() {
     constexpr std::array wider{row("pf", p::Name::fast, p::Phase::prefill, "dev", 2049, 8192, true),
                                row("pf", p::Name::fast, p::Phase::prefill, "dev", 8193, 32768, true)};
     static_assert(p::band_max_context(wider, "pf", p::Phase::prefill, "dev") == 32768, "a wider band row moves the edge");
+    constexpr auto promoted = [wider] {
+        auto result = wider;
+        result[1].promotion = "fixture-scoped-receipt";
+        return result;
+    }();
+    static_assert(p::band_max_context(promoted, "pf", p::Phase::prefill, "dev") == 32768,
+                  "promotion rows count by default");
+    static_assert(p::band_max_context(promoted, "pf", p::Phase::prefill, "dev", false) == 8192,
+                  "a route can exclude promotions from its unscoped limit");
     require(p::band_max_context(rows, "pf", p::Phase::decode, "dev") == 65536, "phase selects the rows");
 }
 
 void defects() {
+    p::Lever hidden = kRows.front();
+    hidden.kind = p::Kind::bit_changing;
+    hidden.builtin = "1";
+    hidden.omit_builtin_fingerprint = true;
+    const std::array hidden_rows{hidden};
+    const p::Engine hidden_engine{"fixture", "", hidden_rows};
+    require(p::ladder_defect(hidden_engine).find("enabled bit-changing builtin") != std::string::npos,
+            "an enabled bit-changing builtin cannot opt out of fingerprinting, even without timing rows");
+
     const auto defect = [](p::LadderRow row) {
         const std::array rows{row};
         const p::Engine engine{"fixture", "", kRows, false, "fixture-turbo-v1", {}, {}, rows};
@@ -2162,7 +2180,7 @@ void decline_record() {
     p::process_declines().clear();
     p::record_decline(row, sink);
     p::record_decline(row, sink);
-    require(p::process_declines().snapshot().size() == 1U && sink.str().rfind("strix-decline/v1 ", 0) == 0U,
+    require(p::process_declines().snapshot().size() == 1U && sink.str() == p::decline_line(row) + "\n",
             "the process log collapses a repeated decision and every record prints its line");
     p::process_declines().clear();
     // An adapter's post-resolver decline joins the resolution's receipt in all three forms, with its regime.
@@ -2172,7 +2190,10 @@ void decline_record() {
     require(!declines.empty() && declines.back().regime == "phase=decode context=4096 lanes=2 device=gfx1151" &&
                 declines.back().origin == p::DeclineOrigin::memory,
             "an adapter decline takes the resolution's regime");
-    require(resolution.json().find("\"declined\":[") != std::string::npos &&
+    const auto receipt_json = resolution.json();
+    const auto list = p::declines_json(declines);
+    require(receipt_json.find("\"declined_levers\":" + list) != std::string::npos &&
+                receipt_json.find("\"declined\":" + list) != std::string::npos &&
                 resolution.describe().find(p::decline_line(declines.back())) != std::string::npos,
             "the adapter decline is in the JSON receipt and the effective-config text");
     p::process_declines().clear();
@@ -2232,14 +2253,14 @@ void residency_split() {
     require(own.resident && own.reason.find("extent's own regime") != std::string::npos,
             "inside the band the extent's own regime selects it: " + own.reason);
     for (const std::uint32_t lanes : {0U, 1U, 16U}) {
-        const auto wide = p::may_select(engine, lever, "sp4t-attn", p::Phase::decode, "gfx1151", 16384U, lanes, at);
-        require(wide.resident && wide.reason.find("requests in 916..2141 x 1..1") != std::string::npos,
-                "a 16K instance keeps the image resident for the requests its row decides: " + wide.reason);
+        const auto wide = p::may_select(engine, lever, "sp4t-attn", p::Phase::decode, "gfx1151", 65536U, lanes, at);
+        require(wide.resident && wide.reason.find("requests in 175..32832 x 1..1") != std::string::npos,
+                "a 64K instance keeps the image resident for the requests its row decides: " + wide.reason);
     }
-    const auto short_extent = p::may_select(engine, lever, "sp4t-attn", p::Phase::decode, "gfx1151", 800U, 1U, at);
-    require(!short_extent.resident && short_extent.reason.find("(rows: 916..2141 x 1..1)") != std::string::npos,
+    const auto short_extent = p::may_select(engine, lever, "sp4t-attn", p::Phase::decode, "gfx1151", 160U, 1U, at);
+    require(!short_extent.resident && short_extent.reason.find("(rows: 175..32832 x 1..1)") != std::string::npos,
             "no row meets an extent below the band: " + short_extent.reason);
-    const auto other = p::may_select(engine, lever, "sp4t-attn", p::Phase::decode, "sm_120", 16384U, 1U, at);
+    const auto other = p::may_select(engine, lever, "sp4t-attn", p::Phase::decode, "sm_120", 65536U, 1U, at);
     require(!other.resident && other.reason.find("(no row)") != std::string::npos,
             "a device without rows keeps nothing resident: " + other.reason);
 }

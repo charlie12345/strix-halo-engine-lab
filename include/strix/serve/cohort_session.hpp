@@ -47,6 +47,18 @@ struct CohortSessionHooks {
     // Bind the authenticated scheduler route and shared request/Prometheus metrics when selected by the server.
     bool scheduler_admin = false;
     bool scheduler_metrics = false;
+    // Arrival gather (0 = off, the default): when requests reach an idle cohort, the owner keeps admitting arrivals
+    // until none came for this long (at most one extension per free slot) before the first step, so a burst whose
+    // requests land a few ms apart starts as one prompt group instead of a lone whole prompt the others wait behind.
+    // Costs at most this wait per idle start; no effect while the cohort runs (arrivals join at step boundaries).
+    std::chrono::microseconds arrival_gather{0};
+    // Output selections the owner builds in prepare (CohortRequest::selection): response_format programs, thinking
+    // budgets, logprobs, logit transforms. The session advertises them to the shared admission (session::Capabilities)
+    // only when set; default false: such jobs are refused before prepare, as before.
+    bool constraints = false;
+    bool thinking_budget = false;
+    bool logprobs = false;
+    bool logit_transforms = false;
 };
 
 [[nodiscard]] Json cohort_timeline_json(const CohortTimelineEvent&);

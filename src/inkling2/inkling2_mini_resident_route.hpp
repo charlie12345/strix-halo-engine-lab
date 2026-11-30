@@ -1,6 +1,10 @@
 #pragma once
 
+#include "strix/env_flags.hpp"
+#include "strix/model_data/inkling2_mini.hpp"
+
 #include "strix/exec/descriptor.hpp"
+#include "strix/graph/rows_plan.hpp"
 #include "strix/serve/decode_form.hpp"
 
 #include <cstddef>
@@ -12,11 +16,20 @@
 namespace strix::inkling2 {
 
 inline constexpr unsigned kMiniMaxVerifyRows = 8U;
+inline constexpr unsigned kMiniWideVerifyRows = graph::kVerifyRowsMax;
+
+constexpr unsigned mini_verify_limit(bool requested, bool packed) noexcept {
+    return requested && packed ? kMiniWideVerifyRows : kMiniMaxVerifyRows;
+}
+
+inline unsigned mini_verify_limit(bool packed) {
+    return mini_verify_limit(envcfg::flag("STRIX_INKLING_VERIFY16", false), packed);
+}
 
 // Decode expert form default of the command line (and of a server running its route through the served route lever,
 // kMiniServedCliRoute): the packed one-row form (moe_core::microscaled_r1), whose row bits equal a one-row launch at any
 // cohort width. --grouped-decode selects the grouped tile kernel on the command line and on a CUDA server
-// (mini_served_packed_decode); a HIP server without the lever keeps its incumbent grouped decode and takes no form flag.
+// (mini_served_packed_decode); a HIP server without the lever or an explicit form keeps its incumbent grouped decode.
 inline constexpr bool kMiniPackedDecodeDefault = true;
 
 // The same value from the two flags, through the resolver the command line also calls (serve::resolve_decode_form).
@@ -32,9 +45,16 @@ constexpr const char* mini_decode_form_name(bool packed_decode) noexcept { retur
 // decode row runs the packed one-row body at any cohort width (mini_packed_cohort_rows), so every lane's bits equal its
 // lone packed run (cohort-lanes fixture, widths 2..17), and prefill rows keep the grouped tile (mini_resident_chunk_route
 // with grouped_prefill). The CUDA server takes the command line's flags through the same resolver (--grouped-decode = the grouped form for a lone
-// lane too; naming both is refused); a HIP server refuses them (its form follows the lever row, resolve).
+// lane too; naming both is refused). HIP admits an explicit form through the server resolver.
 constexpr bool mini_served_packed_decode(bool hip, bool cli_route, bool packed_flag = false, bool grouped_flag = false) {
-    return hip ? cli_route && kMiniPackedDecodeDefault : mini_packed_decode(packed_flag, grouped_flag);
+    return ::strix::serve::resolve_decode_form(packed_flag, grouped_flag, !hip || cli_route);
+}
+
+inline constexpr auto kMiniGroupedDecodeMinSlots =
+    static_cast<unsigned>(model_data::inkling2_mini::moe::grouped_decode_min_slots);
+
+constexpr bool mini_packed_decode_for_slots(bool hip, unsigned slots) noexcept {
+    return hip && slots < kMiniGroupedDecodeMinSlots;
 }
 
 enum class MiniAppendKind { prefill, decode, verify };

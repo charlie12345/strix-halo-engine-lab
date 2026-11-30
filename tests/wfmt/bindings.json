@@ -2298,8 +2298,8 @@
       ]
     },
     {
-      "id": "hip-gsq:src/compiled_speculative_verify.cpp",
-      "source": "src/compiled_speculative_verify.cpp",
+      "id": "hip-gsq:src/spec/verify/compiled_speculative_verify.cpp",
+      "source": "src/spec/verify/compiled_speculative_verify.cpp",
       "backend": "hip",
       "formats": [
         "IQ4_NL",
@@ -2885,8 +2885,8 @@
       ]
     },
     {
-      "id": "hip-other:include/strix/ds41_dspark.hpp",
-      "source": "include/strix/ds41_dspark.hpp",
+      "id": "hip-other:include/strix/deepseek41/dspark/ds41_dspark.hpp",
+      "source": "include/strix/deepseek41/dspark/ds41_dspark.hpp",
       "backend": "hip",
       "formats": [
         "IQ2_XXS",
@@ -5298,13 +5298,13 @@
     "include/strix/cuda/core/nvfp4.hpp",
     "include/strix/deepseek41_device_forward.hpp",
     "include/strix/device_profile.hpp",
-    "include/strix/ds41_dspark.hpp",
+    "include/strix/deepseek41/dspark/ds41_dspark.hpp",
     "include/strix/ds41_formats.hpp",
     "include/strix/ds41_native_fp8.hpp",
     "include/strix/ds41_trellis.hpp",
     "include/strix/gsq_a8_groups.hpp",
     "include/strix/hip_ggml_weight_formats.hpp",
-    "src/compiled_speculative_verify.cpp",
+    "src/spec/verify/compiled_speculative_verify.cpp",
     "src/core/f16_dense_q8a8.hpp",
     "src/core/f16_dense_tall.hpp",
     "src/core/linear_plan.hpp",

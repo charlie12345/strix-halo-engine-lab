@@ -2,6 +2,7 @@
 
 #include "strix/model_contract.hpp"
 #include "strix/ple_rolling.hpp"
+#include "strix/ple_table.hpp"
 #include "strix/ple_direct.hpp"
 #include "strix/model_manifest.hpp"
 #include "strix/model_runtime_binding.hpp"

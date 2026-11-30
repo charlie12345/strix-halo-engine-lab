@@ -39,10 +39,15 @@ inline MiniServeCohort make_mini_device_cohort(
     const bool packed_decode =
         mini_served_packed_decode(kServeHip, opt.served_cli_route, opt.packed_decode_flag, opt.grouped_decode_flag);
     const auto requested = mini_serve_lane_rows(opt);
-    const auto rows = std::min(requested, row_limit);
+    const bool wide_cohort = !kServeHip && packed_decode && opt.tier == profile::Name::standard &&
+        opt.slots > row_limit && envcfg::flag("STRIX_INKLING_CUDA_COHORT64", false);
+    const auto rows = std::min(requested, wide_cohort ? serve::kCohortServingSlots : row_limit);
     // An explicit larger CUDA slot count uses more fixed slots and the same physical pass bodies.
     const auto slot_cap = !kServeHip && packed_decode && opt.slots > rows ? std::min(opt.slots, serve::kCohortServingSlots) : rows;
-    const bool split_round = slot_cap > rows;
+    // A split round keeps lone-lane speculation by the shared rule (serve::windows_in_split_round).
+    const bool split_spec_default = !kServeHip && opt.tier != profile::Name::standard;
+    const bool spec_blocked = !serve::windows_in_split_round(
+        wide_cohort ? row_limit : rows, slot_cap, split_spec_default);
     // The instance's extent for the weight rows: its configured context and its slot cap (0 = left to the memory
     // budget: lane-banded gains do not select).
     const weight::WeightLoadExtent extent{opt.context, opt.slots ? slot_cap : 0U};
@@ -106,20 +111,29 @@ inline MiniServeCohort make_mini_device_cohort(
 #endif
     // Lone-lane speculation (either backend): the command line's drafters for this tier (mini_resolve_drafters, the
     // command line's resolver with nothing named: the DSpark sidecar beside the checkpoint, and the block drafter beside
-    // it in the tiers of [speculation.block_by_default] where the command line binds it by default: HIP, and CUDA
-    // through its [speculation.block_lead] row, mini_block_by_default), validated like the command line's (absent or
+    // it in the tiers of [drafter.policy.block_by_default] where the command line binds it by default: HIP, and CUDA
+    // through its [drafter.policy.block_lead] row, mini_block_by_default), validated like the command line's (absent or
     // declined: the lone lane drafts lookup-only). Found, the decoder captures slot 0's taps and the cohort binds the
     // drafters (MiniServeLaneBinding: both under the shared selector, in the backend's order) before the slots are
     // budgeted.
     const auto block_arm = mini_block_arm(opt.tier);
     MiniDrafters drafters{{{}, spec::DrafterSource::context, {}}, {{}, spec::DrafterSource::context, {}}};
-    if (opt.speculation && !split_round)
+    if (opt.speculation && !spec_blocked) {
+        const auto block_problem = [](const std::filesystem::path& dir) { return MiniDFlashTarget::problem(dir); };
+        const bool named_block = !opt.dflash.empty();
+        if (named_block) {
+            if (auto problem = block_problem(opt.dflash); !problem.empty())
+                throw std::invalid_argument("--dflash " + opt.dflash + ": " + problem);
+        }
         drafters = mini_resolve_drafters(
-            {.speculating = true, .block_by_default = mini_block_by_default(opt.tier, kServeHip)}, opt.checkpoint,
-            [](const std::filesystem::path& dir) { return MiniDFlashTarget::problem(dir); },
+            {.dflash = opt.dflash, .dspark_off = named_block, .speculating = true,
+             .block_by_default = mini_block_by_default(opt.tier, kServeHip)}, opt.checkpoint, block_problem,
             [](const std::filesystem::path& file) { return MiniDSparkDeviceWeights::sidecar_problem(file.string()); });
+    }
     auto& drafter = drafters.dspark;
-    const bool draft_taps = opt.speculation && !split_round && (drafter.enabled() || drafters.block.enabled());
+    const bool draft_taps = opt.speculation && !spec_blocked && envcfg::flag("STRIX_INKLING_SERVE_DRAFT_TAPS", true) &&
+                            (drafter.enabled() || drafters.block.enabled());
+    unsigned mixed_dspark_rows = 0U;
     bool lanes_bound = false;
     std::string lanes_name = "lookup";  // the bound drafters (MiniServeLaneBinding::drafters_name)
     [[maybe_unused]] bool window_programs = false, window_programs_declined = false;
@@ -142,6 +156,7 @@ inline MiniServeCohort make_mini_device_cohort(
         const auto ladder = mini_served_chunk_ladder(opt.prefill_rows, opt.prefill_fallback_rows);
         const auto load = [&](std::uint32_t chunk, bool last) {
             const bool route = opt.served_cli_route && chunk == ladder.rows[0];
+            const bool wants_windows = opt.speculation && !spec_blocked;
             // CUDA: slot 0 binds the command line's verify window tape (the constructor's verify rows, as the command
             // line's load.verify_rows) when windows may be served: a staged window is then taped, so it replays its
             // window program and a partial commit rebuilds by copies. Without it (q63) every served window ran eagerly
@@ -149,12 +164,15 @@ inline MiniServeCohort make_mini_device_cohort(
 #if defined(__HIPCC__)
             const unsigned tape_rows = 0U;  // HIP served windows: unchanged
 #else
-            const unsigned tape_rows = opt.speculation && !split_round ? kMiniMaxVerifyRows : 0U;
+            const unsigned tape_rows = wants_windows && envcfg::flag("STRIX_INKLING_SERVE_TAPES", true)
+                ? mini_verify_limit(packed_decode) : 0U;
 #endif
             auto decoder = std::make_unique<MiniResidentDecoder>(opt.checkpoint, opt.context, chunk,
                 packed_decode, MiniResidentBackend::default_step_graphs,
                 weights.roles(), tape_rows, draft_taps, rows, route ? opt.prefill_tail : 0U,
-                opt.experts_nvfp4, opt.controller_one_plane, route, lowbit, slot_cap);
+                opt.experts_nvfp4, opt.controller_one_plane, route, lowbit, slot_cap,
+                wants_windows && mini_verify_limit(packed_decode) == kMiniWideVerifyRows,
+                kServeHip && opt.packed_decode_flag);
             if (!mini_decode_only_pack_route_ok(calibrated, decode_only_pack, decoder->prefill_emits_first())) {
                 if (expanded_residency)
                     throw std::runtime_error("request weight residency requires the admitted emits-first route");
@@ -174,8 +192,12 @@ inline MiniServeCohort make_mini_device_cohort(
                                             opt.attn_projected_bias, opt.screened_head, opt.verify_rows);
             // Admitted speculation: one-lane verify windows on any slot (per-slot tapes count in the slot's bytes). The
             // decoder declines windows on a calibrated low-bit target (mini_speculation_policy never requests both).
-            windows = decoder->set_slot_windows(!split_round && opt.speculation);
+            windows = decoder->set_slot_windows(wants_windows);
             windows_declined = "decoder declined verify windows";
+            mixed_dspark_rows = !kServeHip && windows && slot_cap > 1U && draft_taps && drafter.enabled() &&
+                serve::mixed_rounds_enabled() && envcfg::flag("STRIX_INKLING_MIXED_DSPARK", false)
+                ? std::min(opt.context, MiniDSparkCheckpoint::context_window) : 0U;
+            decoder->set_cohort_draft_taps(mixed_dspark_rows);
 #if !defined(__HIPCC__)
             // Verify window programs for the staged windows: the command line's rule (on by default,
             // STRIX_INKLING_WINDOW_PROGRAMS=0 turns them off) and its proven levers (identity fixture q52r: EXACT levers only), so a served window runs the command
@@ -195,17 +217,31 @@ inline MiniServeCohort make_mini_device_cohort(
             if (windows && draft_taps)
                 binding = std::make_unique<MiniServeLaneBinding>(*decoder, opt.context, drafter.path, drafters.block.path,
                                                                  block_arm.wins_ties);
-            if (split_round && opt.speculation) windows_declined = "split round uses one row per lane";
-            slot_bytes = decoder->slot_bytes();
+            if (spec_blocked && opt.speculation) windows_declined = "split round uses one row per lane";
             const auto plane = decoder->screen_device_bytes();
-            // Keep the CUDA screened plane only when it costs no slot, then enforce the calibrated load's slot promise.
             auto memory = mini_gpu::memory_info();
+            if (mixed_dspark_rows != 0U) {
+                const auto slot_plan = [&] {
+                    return serve::resident_kv_slots_with_plane(memory.free, memory.total, budget.device_bytes,
+                        opt.kv_bytes, decoder->slot_bytes(), slot_cap, plane);
+                };
+                const auto with_taps = slot_plan();
+                decoder->set_cohort_draft_taps(0U);
+                const auto incumbent = slot_plan();
+                if (incumbent.slots != with_taps.slots || incumbent.keep_plane != with_taps.keep_plane)
+                    mixed_dspark_rows = 0U;
+                decoder->set_cohort_draft_taps(mixed_dspark_rows);
+            }
+            // Apply the screened-plane policy once, with the admitted slot size.
+            slot_bytes = decoder->slot_bytes();
             lanes = mini_serve_kv_slots(*decoder, memory.free, memory.total, budget.device_bytes, opt.kv_bytes, slot_cap);
             if (calibrated && expanded_residency && opt.speculation && (!windows || lanes < rows))
                 throw std::runtime_error("request weight residency cannot retain the speculative slot");
             if (windows && opt.slots != 0U && lanes < slot_cap) {
                 // The windows' tapes and scratch would cost a configured slot: the slots win, the lanes decode one row.
                 binding.reset();
+                mixed_dspark_rows = 0U;
+                decoder->set_cohort_draft_taps(0U);
                 windows = decoder->set_slot_windows(false);
                 windows_declined = "slot capacity";
 #if !defined(__HIPCC__)
@@ -238,19 +274,20 @@ inline MiniServeCohort make_mini_device_cohort(
             auto* observed = decoder.get();
             Cohort::PrefillPolicy policy;
             if (!kMiniProfile.ladder.empty()) {
-                policy = [options = weight_options, device = scope.device_class, product = scope.cost_device,
-                          context = std::uint64_t{opt.context}, chunk](MiniResidentDecoder& resident,
-                                                                      std::uint64_t tokens, bool first) {
-                    resident.set_moe_w4a4(mini_prompt_moe(options, device, tokens, first, nullptr,
-                                                          MiniPromptExecution{product, context, chunk}));
+                const auto select_prompt = [options = weight_options, device = scope.device_class,
+                                            product = scope.cost_device, context = opt.context, chunk, route](
+                                               std::uint64_t tokens, std::uint64_t positions, bool receipt) {
+                    const auto run = mini_served_prompt_execution({product, context, chunk}, kServeHip && route,
+                                                                  tokens, positions);
+                    return mini_prompt_moe(options, device, tokens, receipt, nullptr, run);
                 };
-                // The same rule for a whole waiting prompt: one the policy would run in the integer class stays alone.
-                decoder->set_prompt_integer_rows([options = weight_options, device = scope.device_class,
-                                                  product = scope.cost_device, context = std::uint64_t{opt.context},
-                                                  chunk](std::uint64_t prompt_rows) {
-                    return mini_prompt_moe(options, device, prompt_rows, true, nullptr,
-                                           MiniPromptExecution{product, context, chunk}) ==
-                           moe_core::grouped_w4a4::Activations::iu4_rot;
+                policy = [select_prompt](MiniResidentDecoder& resident, const serve::CohortPrefillScope& request,
+                                         bool first) {
+                    resident.set_moe_w4a4(select_prompt(request.prompt_rows, request.positions, first));
+                };
+                // Route classification and execution resolve the same request. Integer prompts keep their solo pass.
+                decoder->set_prompt_integer_rows([select_prompt](std::uint64_t tokens, std::uint64_t positions) {
+                    return select_prompt(tokens, positions, false) == moe_core::grouped_w4a4::Activations::iu4_rot;
                 });
             }
             // A forward's row budget holds a lone lane's whole window even under --slots 1 (the verify width is not the
@@ -264,8 +301,8 @@ inline MiniServeCohort make_mini_device_cohort(
             candidate->bind_request_weights(
                 [request_weights, profiled_dual_image, calibrated, lanes, options = opt.weight_options,
                  device = scope.device_class,
-                 product = scope.cost_device, chunk](MiniResidentDecoder& resident, std::uint32_t,
-                                                      std::uint64_t positions) {
+                 product = scope.cost_device, chunk](MiniResidentDecoder& resident,
+                                                      const serve::CohortPrefillScope& request) {
                     if (!request_weights) {
                         if (!calibrated) return "incumbent";
                         if (profiled_dual_image && lanes == 1U) return "sp4t-attn";
@@ -273,10 +310,11 @@ inline MiniServeCohort make_mini_device_cohort(
                     }
                     // The request extent includes its final output token even when that token never occupies KV.
                     const auto context = static_cast<std::uint32_t>(
-                        std::min<std::uint64_t>(positions, std::numeric_limits<std::uint32_t>::max()));
+                        std::min<std::uint64_t>(request.positions, std::numeric_limits<std::uint32_t>::max()));
                     auto selected = options;
                     mini_decode_lowbit_head(selected, device, {context, 1U},
-                                            MiniPromptExecution{product, positions, chunk}, kServeHip);
+                        mini_request_prompt_execution({product, 0U, chunk}, request.prompt_rows, request.positions),
+                        kServeHip);
                     const bool compact = selected.qualify != nullptr;
                     resident.set_request_compact_weights(compact);
                     return compact ? "sp4t-attn" : "incumbent";
@@ -312,7 +350,7 @@ inline MiniServeCohort make_mini_device_cohort(
     });
     // The served route lever as admitted: at the command line's chunk only (a smaller candidate runs held-back).
     const bool served_route = opt.served_cli_route && chunk_rows == opt.prefill_rows;
-    const bool cohort_verify_matches_decode = packed_decode && (!kServeHip || served_route);
+    const bool cohort_verify_matches_decode = packed_decode && (!kServeHip || served_route || opt.packed_decode_flag);
     auto shown = opt;
     shown.served_cli_route = served_route;
     if (opt.served_cli_route && !served_route)
@@ -322,6 +360,7 @@ inline MiniServeCohort make_mini_device_cohort(
     std::cerr << "Inkling " << backend << " slots " << lanes << " context " << opt.context
               << " slots_requested " << requested << " slot_cap " << slot_cap
               << " physical_rows " << cohort->rows_per_forward() << " round_rows " << cohort->rows_per_round()
+              << " wide_cohort " << (wide_cohort ? "on" : "off")
               << " slot_limit " << (lanes < slot_cap ? "resident-memory" : slot_cap < requested ? "geometry" : "requested")
               << " prefill_chunk " << chunk_rows
               << " moe_decode " << mini_decode_form_name(packed_decode)
@@ -339,6 +378,7 @@ inline MiniServeCohort make_mini_device_cohort(
               << " head " << mini_head_field(levers.head)
               << " experts " << (opt.experts_nvfp4 ? "nvfp4" : "checkpoint")
               << " speculation " << (windows ? "auto" : opt.speculation_requested ? "declined" : "off")
+              << " verify_window_rows " << cohort->max_window(0U)
               << " prefill_route " << (cohort->prefill_emits_first() ? "emits-first" : "plain")
               << " weight_storage " << weights.storage.name << '@' << weights.storage.revision
               << (weights.head_storage != weights.storage ? " weight_head_storage " : "")
@@ -362,6 +402,8 @@ inline MiniServeCohort make_mini_device_cohort(
             if (!lanes_bound && found->enabled()) *found = spec::decline_drafter(*found, "verify windows declined");
         std::cerr << spec::drafter_receipt("served", drafter) << '\n';
         std::cerr << spec::drafter_receipt("served-block", drafters.block) << '\n';
+        if (mixed_dspark_rows != 0U)
+            std::cerr << "Inkling CUDA mixed DSpark tap_rows=" << mixed_dspark_rows << '\n';
         std::cerr << "Inkling lane_speculation on max_live "
                   << (cohort_verify_matches_decode ? std::min(lanes, opt.lane_max_live) : 1U)
                   << " drafter " << lanes_name << '\n';

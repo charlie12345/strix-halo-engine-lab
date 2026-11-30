@@ -8,6 +8,7 @@
 #include "strix/profile/all_on_engaged.hpp"
 #include "strix/profile/promotion_scope.hpp"
 #include "strix/profiles/inkling2_mini.hpp"
+#include "strix/quality/scl.hpp"
 #include "strix/serve/row_budget.hpp"
 #include "strix/spec/probe_policy.hpp"
 #include "strix/weight/lowbit_pack.hpp"
@@ -471,7 +472,7 @@ inline constexpr MiniSpeculationPolicy mini_speculation_policy(bool requested, b
 }
 
 // The block drafter's arm of a tier under the shared per-regime selector (spec::ArmSelector), from the model data
-// (models/inkling2-mini.toml [speculation.block_by_default] / [speculation.block_wins_ties]): by_default = the block
+// (models/inkling2-mini.toml [drafter.policy.block_by_default] / [drafter.policy.block_wins_ties]): by_default = the block
 // drafter beside the checkpoint binds beside the MTP sidecar without being named; wins_ties = its inconclusive probe
 // episodes hand it the decode. A tier without a row binds it only when named and never takes ties.
 struct MiniBlockArm {
@@ -480,7 +481,7 @@ struct MiniBlockArm {
 };
 
 inline constexpr MiniBlockArm mini_block_arm(profile::Name tier) noexcept {
-    namespace spec_data = strix::model_data::inkling2_mini::speculation;
+    namespace spec_data = strix::model_data::inkling2_mini::drafter::policy;
     switch (tier) {
     case profile::Name::standard: return {spec_data::block_by_default::exact, spec_data::block_wins_ties::exact};
     case profile::Name::fast: return {spec_data::block_by_default::fast, spec_data::block_wins_ties::fast};
@@ -505,10 +506,10 @@ inline std::string mini_speculation_line(const MiniSpeculationPolicy& policy, un
     return line;
 }
 
-// Draft rows per lane by live lanes of the served cohort (models/inkling2-mini.toml [speculation]).
+// Draft rows per lane by live lanes of the served cohort (models/inkling2-mini.toml [drafter.policy]).
 inline std::vector<std::uint32_t> mini_served_draft_by_live() {
     std::vector<std::uint32_t> rows;
-    for (const auto value : model_data::inkling2_mini::speculation::max_draft_by_live)
+    for (const auto value : model_data::inkling2_mini::drafter::policy::max_draft_by_live)
         rows.push_back(static_cast<std::uint32_t>(value));
     return rows;
 }
@@ -648,23 +649,38 @@ inline constexpr std::string_view kMiniBuildBackend = "hip";
 #else
 inline constexpr std::string_view kMiniBuildBackend = "cuda";
 #endif
-// The charged re-probe episodes this backend's build runs: the model TOML's [speculation.probe_loss] row for it
+// The charged re-probe episodes this backend's build runs: the model TOML's [drafter.policy.probe_loss] row for it
 // (spec::resolve_probe_loss), the fixed interval where the TOML has none. mini_probe_loss: the same row for a backend
 // chosen at run time (the server, compiled once for both backends).
 [[nodiscard]] constexpr double mini_probe_loss(bool hip) noexcept {
-    return hip ? strix::spec::kFixedReprobeInterval : model_data::inkling2_mini::speculation::probe_loss::cuda;
+    return hip ? strix::spec::kFixedReprobeInterval : model_data::inkling2_mini::drafter::policy::probe_loss::cuda;
 }
 inline constexpr double kMiniProbeLoss = mini_probe_loss(kMiniBuildBackend == "hip");
 
-// Live lanes up to which a served lane speculates (models/inkling2-mini.toml [speculation.lane_max_live]), capped by the
-// cohort's lanes; a backend without a row speculates at every admitted lane count.
+// The backend's measured live-lane limit (models/inkling2-mini.toml [drafter.policy.lane_max_live]), capped by the cohort.
 [[nodiscard]] constexpr std::uint32_t mini_served_lane_max_live(bool hip, std::uint32_t lanes) noexcept {
-    if (hip) return lanes;
-    const auto cap = static_cast<std::uint32_t>(model_data::inkling2_mini::speculation::lane_max_live::cuda);
+    namespace row = model_data::inkling2_mini::drafter::policy::lane_max_live;
+    const auto cap = static_cast<std::uint32_t>(hip ? row::hip : row::cuda);
     return lanes < cap ? lanes : cap;
 }
 
-// The two drafters' order under the shared selector on a backend (models/inkling2-mini.toml [speculation.block_lead]):
+// SCL defaults (off; --scl / STRIX_SCL turn it on): the model TOML's [quality.adaptive] row, one value for the command
+// line and the server resolvers (quality::scl::resolve over it on both).
+[[nodiscard]] inline quality::scl::Params mini_scl_defaults() {
+    namespace row = model_data::inkling2_mini::quality::adaptive;
+    quality::scl::Params p;
+    p.tau = static_cast<float>(row::tau);
+    p.tau_branch = static_cast<float>(row::tau_branch);
+    p.alpha = static_cast<float>(row::alpha);
+    p.plausible = static_cast<float>(row::plausible);
+    p.tap_layer = static_cast<std::uint32_t>(row::tap);
+    p.branches = static_cast<std::uint32_t>(row::branches);
+    p.depth = static_cast<std::uint32_t>(row::depth);
+    quality::scl::validate(p);
+    return p;
+}
+
+// The two drafters' order under the shared selector on a backend (models/inkling2-mini.toml [drafter.policy.block_lead]):
 // a backend with a row puts the block arm first (the incumbent and the fallback) and probes the MTP sidecar only while
 // the block arm emits at most that many tokens per pass (spec::ArmSelector probe_max_tokens); without a row the sidecar
 // is arm 0 and the block arm probes without a ceiling (HIP).
@@ -674,10 +690,10 @@ struct MiniArmOrder {
 };
 [[nodiscard]] constexpr MiniArmOrder mini_arm_order(bool hip) noexcept {
     if (hip) return {};
-    return {true, model_data::inkling2_mini::speculation::block_lead::cuda};
+    return {true, model_data::inkling2_mini::drafter::policy::block_lead::cuda};
 }
-// The block drafter beside the checkpoint binds by default in the tiers of [speculation.block_by_default]: on HIP, and
-// on a backend whose [speculation.block_lead] row orders the arms (CUDA); elsewhere only when named.
+// The block drafter beside the checkpoint binds by default in the tiers of [drafter.policy.block_by_default]: on HIP, and
+// on a backend whose [drafter.policy.block_lead] row orders the arms (CUDA); elsewhere only when named.
 [[nodiscard]] constexpr bool mini_block_by_default(profile::Name tier, bool hip) noexcept {
     return mini_block_arm(tier).by_default && (hip || mini_arm_order(hip).block_first);
 }
@@ -686,9 +702,13 @@ struct MiniArmOrder {
 // data. HIP: on (EXACT receipt, docs/optimizations.md#inkling2-hip-bank-tail; "0" turns it off). CUDA: off, an opt-in of
 // the step program without a receipt (a leading '1' turns it on, as before).
 inline constexpr bool kMiniMoeTailDefault = kMiniBuildBackend == "hip";
-inline bool mini_moe_tail_switch() {
-    return strix::envcfg::flag("STRIX_MOE_TAIL", kMiniMoeTailDefault,
-                               kMiniMoeTailDefault ? strix::EnvFlagMatch::exact : strix::EnvFlagMatch::first_character);
+inline bool mini_moe_tail_switch(bool hip_default = kMiniMoeTailDefault) {
+    return strix::envcfg::flag("STRIX_MOE_TAIL", hip_default,
+                               hip_default ? strix::EnvFlagMatch::exact : strix::EnvFlagMatch::first_character);
+}
+
+inline bool mini_residual_bank_batch_switch() {
+    return strix::env_flag_default_on("STRIX_RESIDUAL_BANK_BATCH");
 }
 
 inline profile::Resolution resolve_mini_weight_profile(const MiniWeightOptions& options, profile::Inputs inputs) {
@@ -770,6 +790,15 @@ struct MiniPromptExecution {
     const profile::PromotionScope* promotion = nullptr;
 };
 
+// Match the serial loader: the request owns its positions and a prompt shorter than the nominal chunk has one
+// prompt-sized pass. A server's reservation and its workspace size are admission inputs, outside this decision.
+[[nodiscard]] inline MiniPromptExecution mini_request_prompt_execution(MiniPromptExecution run, std::uint64_t tokens,
+                                                                       std::uint64_t positions) {
+    run.context = positions;
+    if (tokens != 0U) run.chunk = static_cast<std::uint32_t>(std::min<std::uint64_t>(run.chunk, tokens));
+    return run;
+}
+
 [[nodiscard]] inline profile::JointWorkload mini_prompt_workload(const MiniPromptExecution& run, std::uint64_t tokens) {
     return {tokens, std::max(run.context, tokens), 1U, run.chunk, run.chunk, 0U, 0U, 0U};
 }
@@ -839,7 +868,11 @@ inline bool mini_prompt_moe_may_select(const MiniWeightOptions& options, std::st
         if (row.lever != kMiniMoeW4a4 || row.incumbent || row.device != device || row.phase != profile::Phase::prefill)
             continue;
         const auto edge = profile::ladder_min_context(row);
-        if (edge != 0U && mini_prompt_moe(options, device, edge, false, nullptr, run) == wanted) return true;
+        if (edge == 0U || (run.context != 0U && edge >= run.context)) continue;
+        if (mini_prompt_moe(options, device, edge, false, nullptr, run) == wanted ||
+            mini_prompt_moe(options, device, edge, false, nullptr,
+                            mini_request_prompt_execution(run, edge, edge + 1U)) == wanted)
+            return true;
     }
     return false;
 }

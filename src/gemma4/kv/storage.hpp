@@ -63,6 +63,7 @@ bool fused_attention_enabled();
 // kv_shared -1 follows the switch, 0..3 force a mode (tests).
 bool attention_kv_shared_enabled();
 int attention_kv_shared_mode();
+[[nodiscard]] bool compact_checkpoint_enabled();
 
 class DeviceStream {
   public:
@@ -75,7 +76,8 @@ class DeviceStream {
     [[nodiscard]] std::uint64_t frontier() const;
     [[nodiscard]] std::string digest() const; // matches HostStream canonical logical digest
     // A new stream admitting `admitted` >= frontier() positions whose committed state is a byte copy of this one
-    // (global slots [0, frontier), the whole sliding rings and their position tags): same digest, same next passes.
+    // (global slots [0, frontier), live sliding rows and their tags): same digest, same next passes.
+    // The default also copies unused sliding slots. STRIX_G4_KV_COMPACT_CHECKPOINT=1 skips those slots.
     // Eager allocation, not page COW. Full rollback callers pass the ORIGINAL
     // admitted capacity, never just frontier(). A completed copy borrows no queue.
     [[nodiscard]] std::unique_ptr<DeviceStream> fork(std::uint32_t admitted) const;

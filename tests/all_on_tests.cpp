@@ -320,13 +320,13 @@ void needs_slower_tests() {
             "every precondition entry must hold: got\n" + no_model);
     const auto short_prompt = plan(ao::Tier::exact, "prefill:2048", {}, {}, bf16);
     require(short_prompt.find("lever s_pre source=all-on\n") != std::string::npos &&
-                short_prompt.find("lever s_dec source=all-on\n") != std::string::npos,
-            "a band outside every losing regime applies the lever: got\n" + short_prompt);
+                short_prompt.find("lever s_dec source=refused reason=measured slower in decode (loo dec)\n") != std::string::npos,
+            "a short prompt admits the prefill-only lever and respects the whole-run decode loss: got\n" + short_prompt);
     const auto long_prompt = plan(ao::Tier::exact, "prefill:8192", {}, {}, bf16);
     require(long_prompt.find("lever s_pre source=refused reason=measured slower in prefill 8192..32768 tokens (loo 8K)\n") !=
                     std::string::npos &&
-                long_prompt.find("lever s_dec source=all-on\n") != std::string::npos,
-            "a band inside a losing regime refuses only that lever: got\n" + long_prompt);
+                long_prompt.find("lever s_dec source=refused reason=measured slower in decode (loo dec)\n") != std::string::npos,
+            "a long prompt can encounter both measured losses: got\n" + long_prompt);
     const auto decode = plan(ao::Tier::exact, "decode:4096", only("X_S_DEC", "1"), {}, bf16);
     require(decode.find("lever s_dec source=explicit reason=explicit setting kept\n") != std::string::npos,
             "an explicit setting wins over a losing regime: got\n" + decode);
@@ -401,8 +401,8 @@ void explicit_catalogue_tests(const std::filesystem::path& root) {
             "the measured losers are refused for a launch of every phase: got\n" + qwen_any);
     const auto qwen_short = run("qwen3.8-flash-next", ao::Tier::turbo, {}, "prefill:2048");
     require(qwen_short.find("lever qwen_moe_direct_b source=all-on") != std::string::npos &&
-                qwen_short.find("lever qwen_router_bf16 source=all-on") != std::string::npos,
-            "outside their losing regimes the levers stay all-on: got\n" + qwen_short);
+                qwen_short.find("lever qwen_router_bf16 source=refused reason=measured slower in decode") != std::string::npos,
+            "short prefill can use direct B while preserving the faster decode router: got\n" + qwen_short);
     // A4: direct B is not bitwise at 32.5K: never an EXACT all-on lever.
     const auto qwen_exact = run("qwen3.8-flash-next", ao::Tier::exact, {}, "prefill:2048");
     require(qwen_exact.find("qwen_moe_direct_b") == std::string::npos, "EXACT all-on has no lossy direct B: got\n" + qwen_exact);

@@ -5,6 +5,12 @@
 
 namespace strix::attn_core {
 
+enum class PreparedOperands : std::uint8_t { bf16, fp16, fp16_query_two };
+
+[[nodiscard]] constexpr bool valid_prepared_operands(PreparedOperands form) {
+    return form == PreparedOperands::bf16 || form == PreparedOperands::fp16 || form == PreparedOperands::fp16_query_two;
+}
+
 struct PreparedStepCache {
     core::decode_state::PositionView keys, values;
     // Pending images are dense [step row][KV head][column]. S1 publication
@@ -12,6 +18,9 @@ struct PreparedStepCache {
     // two images and committed storage are disjoint and 16-byte aligned.
     std::uint16_t* pending_keys;
     std::uint16_t* pending_values;
+    // Committed and pending K/V use the same encoding. Explicitly opt in
+    // with a fresh cache, since resident BF16 rows have different bits.
+    PreparedOperands operands = PreparedOperands::bf16;
 };
 
 struct PreparedStepKv {
@@ -36,7 +45,8 @@ struct PreparedStepFlash {
 inline bool valid_prepared_cache(const PreparedStepCache& cache, unsigned heads, unsigned width) {
     const auto bytes = std::uint64_t{heads} * width * sizeof(std::uint16_t);
     return cache.pending_keys && cache.pending_values && cache.pending_keys != cache.pending_values &&
-        cache.keys.valid(bytes) && cache.values.valid(bytes);
+        cache.keys.valid(bytes) && cache.values.valid(bytes) &&
+        valid_prepared_operands(cache.operands);
 }
 
 }  // namespace strix::attn_core

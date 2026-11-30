@@ -65,6 +65,44 @@ bool small_scale_range() {
     return true;
 }
 
+bool expert_activation_epilogues() {
+    namespace act = moe::expert_activation;
+    namespace sf = strix::weight::scalar_float;
+    struct Math {
+        static float exp(float x) { return std::exp(x); }
+        static float tanh(float x) { return std::tanh(x); }
+    };
+    const float gate_up[2] = {0.0F, 0.0F};
+    std::uint16_t output{};
+    act::Args args{gate_up, &output, 1, 1, 2, 1, nullptr};
+    if (args.form != act::Form::softcapped_swiglu || !act::fits(args, 1.0F, 2.0F) ||
+        act::fits(args, 0.0F, 0.0F)) return false;
+    args.form = act::Form::gelu_tanh;
+    if (!act::fits(args, 0.0F, 0.0F)) return false;
+    args.form = static_cast<act::Form>(255);
+    if (act::fits(args, 1.0F, 2.0F)) return false;
+
+    bool differs_from_prerounded = false;
+    for (int i = -512; i <= 512; ++i) {
+        const float gate = static_cast<float>(i) / 131.0F;
+        const float up = -1.56789F;
+        const double g = gate;
+        const float ref = static_cast<float>(0.5 * g * (1.0 + std::tanh(0.7978845608028654 *
+                           (g + 0.044715 * g * g * g))) * up);
+        const auto gelu = act::encode<act::Form::gelu_tanh, Math>(gate, up, 0.0F, 0.0F);
+        const auto rounded = act::encode<act::Form::gelu_tanh, Math>(sf::bf16_round(gate), sf::bf16_round(up), 0.0F, 0.0F);
+        const float actual = sf::u2f(std::uint32_t{gelu} << 16U);
+        differs_from_prerounded |= gelu != rounded;
+        if (std::fabs(actual - ref) > 0.004F * std::fabs(ref) + 1e-7F) return false;
+
+        const float gb = sf::bf16_round(gate), ub = sf::bf16_round(up);
+        const float sigmoid = 1.0F / (1.0F + std::exp(-gb));
+        const auto swiglu = act::encode<act::Form::softcapped_swiglu, Math>(gate, up, 1.0F, 2.0F);
+        if (swiglu != sf::bf16_encode((std::tanh(gb) * sigmoid) * (2.0F * std::tanh(ub / 2.0F)))) return false;
+    }
+    return differs_from_prerounded;
+}
+
 bool small_activation_range() {
     namespace gm = moe::grouped_microscaled;
     for (unsigned i = 0; i <= 0xFFFFU; ++i) {
@@ -465,7 +503,7 @@ bool small_scale_admission() {
 int main() {
     const bool weight_codes = small_mxfp8_weight_codes();
     const bool scale_range = small_scale_range(), activation_range = small_activation_range();
-    if (!weight_codes || !scale_range || !activation_range) return 1;
+    if (!weight_codes || !scale_range || !activation_range || !expert_activation_epilogues()) return 1;
     std::cout << "small-form MXFP8 weight codes: PASS\n";
     std::cout << "small-form MXFP8 scale range and BF16 activation range: PASS\n";
     const bool panel = small_panel_admission(), resident = resident_visit_admission();

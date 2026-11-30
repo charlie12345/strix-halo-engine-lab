@@ -19,6 +19,13 @@ namespace {
 
 namespace recur = strix::ops::recur;
 using strix::moe::declared_math::declared_exp;
+// The step kernel's reduction buffer is the conflict-free column-major form over the step's own tile (the 32 lanes of a wave
+// on 32 distinct banks for every column); tests/gdn_recurrent_lds_index_tests.cpp proves that form bijective and bitwise equal.
+namespace lds = strix::gdn_recurrent_lds;
+static_assert(recur::kStepReductionForm == lds::Form::column_major);
+static_assert(recur::kStepThreads == lds::kLanes && recur::kStepValueTile == lds::kColumns);
+static_assert(lds::extent(recur::kStepReductionForm) == recur::kStepThreads * recur::kStepValueTile);
+static_assert(lds::index(recur::kStepReductionForm, 1U, 0U) == lds::index(recur::kStepReductionForm, 0U, 0U) + 1U);
 
 constexpr std::uint32_t kD = 128;
 

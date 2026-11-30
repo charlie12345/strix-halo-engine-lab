@@ -115,7 +115,7 @@ class PairDraft final : public serve::FixedKvLaneBinding, private spec::ChainDra
 public:
     PairDraft(Slot& slot, std::string_view mode) : slot_(slot), mode_(mode) {}
 
-    bool ready(std::uint32_t) const override { return mode_ == draft_data::speculation::lookup_arm || slot_.model_ready(); }
+    bool ready(std::uint32_t) const override { return mode_ == draft_data::drafter::policy::lookup_arm || slot_.model_ready(); }
 
     spec::ChainDrafter* chain_drafter(std::uint32_t, std::uint32_t anchor, std::uint64_t position) override {
         if (!slot_.model_ready()) return nullptr;
@@ -127,10 +127,10 @@ public:
     std::vector<spec::ChainArm> chain_arms(std::uint32_t lane, std::uint32_t anchor, std::uint64_t position) override {
         if (mode_ != "auto" || !ready(lane)) return {};
         std::vector<spec::ChainArm> arms;  // the model's preference order (speculation.arms): arm 0 starts
-        for (const auto name : draft_data::speculation::arms) {
-            if (name == draft_data::speculation::lookup_arm)  // the cheap base: fast exits return to it
+        for (const auto name : draft_data::drafter::arms) {
+            if (name == draft_data::drafter::policy::lookup_arm)  // the cheap base: fast exits return to it
                 arms.push_back({.name = std::string(name),
-                                .probe_max_tokens = draft_data::speculation::lookup_probe_max_tokens, .base = true});
+                                .probe_max_tokens = draft_data::drafter::policy::lookup_probe_max_tokens, .base = true});
             else if (name == dspark_declaration.id)
                 arms.push_back({.chain = chain_drafter(lane, anchor, position), .name = std::string(name),
                                 .available = [](std::uint64_t at, std::uint32_t rows) { return rows > 1U && fits(at); },
@@ -146,18 +146,17 @@ public:
     }
     void tune(spec::BlockConfig& config) const override {
         if (!slot_.model_ready()) return;
-        config = spec::parallel_block_config(dspark_block_policy, draft_data::speculation::pass_prior_ms, config);
+        config = spec::parallel_block_config(dspark_block_policy, draft_data::drafter::policy::pass_prior_ms, config);
         config.copy = mode_ != dspark_declaration.id;
         config.hybrid = false;
     }
     void seed(spec::BlockDrafter& drafter) const override {
-        for (std::uint32_t row = 1; row <= kVerifyRows; ++row)
-            drafter.seed_verify_ms(row, static_cast<double>(draft_data::speculation::verify_prior_ms[row - 1U]));
+        drafter.seed_verify_curve(std::span(draft_data::drafter::policy::verify_prior_ms), kVerifyRows);
     }
 
 private:
     static bool fits(std::uint64_t position) {
-        return position <= model::narrow<std::uint64_t>(draft_data::speculation::context_positions) -
+        return position <= model::narrow<std::uint64_t>(draft_data::drafter::policy::context_positions) -
                            dspark_declaration.block;
     }
 
@@ -186,7 +185,7 @@ private:
 }
 
 template <class Device, class Link>
-LeadResult generate(Device& device, Link& link, const LeadRequest& request, std::string_view mode = draft_data::speculation::default_arm) {
+LeadResult generate(Device& device, Link& link, const LeadRequest& request, std::string_view mode = draft_data::drafter::policy::default_arm) {
     const auto context = std::min(request.context, kContextMax);
     if (mode == "off" || request.sample || request.prompt.empty() ||
         request.prompt.size() >= context || request.max_tokens <= 1U)

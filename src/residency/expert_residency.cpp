@@ -312,7 +312,7 @@ Planner::Planner(const ModelBytes& m, std::uint32_t slots_per_layer, PlannerConf
     score_.assign(layers_, std::vector<double>(experts_, 0.0));
     table_.assign(layers_, std::vector<std::int32_t>(experts_, -1));
     slot_expert_.assign(layers_, std::vector<std::int32_t>(slots_, -1));
-    used_.assign(layers_, std::vector<std::uint8_t>(experts_, 0));
+    used_.assign(layers_, std::vector<double>(experts_, 0.0));
 }
 
 void Planner::seed(std::uint32_t layer, const std::uint32_t* counts) {
@@ -325,20 +325,38 @@ void Planner::seed(std::uint32_t layer, const std::uint32_t* counts) {
     for (std::uint32_t e = 0; e < experts_; ++e) score_[layer][e] = std::min(1.0, counts[e] / total * k) * scale;
 }
 
+void Planner::begin_observation() {
+    if (!ended_) return;
+    for (auto& u : used_) std::fill(u.begin(), u.end(), 0.0);
+    ended_ = false;
+}
+
 void Planner::observe(std::uint32_t layer, const std::uint32_t* ids, std::uint32_t n) {
-    if (ended_) {
-        for (auto& u : used_) std::fill(u.begin(), u.end(), std::uint8_t{0});
-        ended_ = false;
-    }
+    begin_observation();
     for (std::uint32_t i = 0; i < n; ++i)
-        if (ids[i] < experts_) used_[layer][ids[i]] = 1;
+        if (ids[i] < experts_) used_[layer][ids[i]] = 1.0;
+}
+
+void Planner::observe_counts(std::uint32_t layer, std::span<const std::uint32_t> counts, bool weighted) {
+    if (layer >= layers_ || counts.size() != experts_) throw std::invalid_argument("Planner: invalid expert histogram");
+    begin_observation();
+    double total = 0.0;
+    if (weighted)
+        for (const auto count : counts) total += count;
+    const double rows = total / std::max(1U, top_k_);
+    auto& use = used_[layer];
+    for (std::uint32_t e = 0; e < experts_; ++e) {
+        if (counts[e] == 0U) continue;
+        const double rate = weighted ? std::min(1.0, counts[e] / rows) : 1.0;
+        use[e] = std::max(use[e], rate);
+    }
 }
 
 void Planner::end_step() {
     for (std::uint32_t l = 0; l < layers_; ++l)
         for (std::uint32_t e = 0; e < experts_; ++e) {
-            score_[l][e] = score_[l][e] * cfg_.decay + (used_[l][e] ? 1.0 : 0.0);
-            if (used_[l][e]) {
+            score_[l][e] = score_[l][e] * cfg_.decay + used_[l][e];
+            if (used_[l][e] != 0.0) {
                 rc_.active_bytes += bytes_[l];
                 if (table_[l][e] >= 0) rc_.hit_bytes += bytes_[l];
             }
@@ -363,7 +381,7 @@ std::vector<Move> Planner::plan() const {
         for (std::uint32_t s = 0; s < slots_; ++s) {
             const std::int32_t e = slot_expert_[l][s];
             if (e < 0) free_slots.push_back(s);
-            else if (!used_[l][std::uint32_t(e)]) victims.push_back(std::uint32_t(e));
+            else if (used_[l][std::uint32_t(e)] == 0.0) victims.push_back(std::uint32_t(e));
         }
         std::sort(cands.begin(), cands.end(), [&](std::uint32_t a, std::uint32_t b) {
             return score_[l][a] != score_[l][b] ? score_[l][a] > score_[l][b] : a < b;
@@ -453,19 +471,41 @@ void ExpertRefill::begin_token(std::uint32_t copy_budget) noexcept {
 
 bool ExpertRefill::apply(RefillLayer layer, std::span<const std::uint32_t> ids,
                          const std::function<void()>& wait,
-                         const std::function<void(std::size_t, const std::uint8_t*)>& copy) {
+                         const std::function<void(std::size_t, const std::uint8_t*)>& copy, std::uint32_t top_k) {
+    if (top_k != 0U && (ids.size() % top_k != 0U ||
+        std::ranges::any_of(ids, [&](auto expert) { return expert >= layer.slot_of.size(); })))
+        throw std::invalid_argument("expert refill: invalid routes");
+
+    struct Use {
+        std::size_t rows = 0U;
+        std::size_t last_row = 0U;
+    };
     std::vector<std::uint32_t> misses;
-    for (const auto expert : ids) {
+    std::vector<Use> uses;
+    if (top_k != 0U) uses.resize(layer.slot_of.size());
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        const auto expert = ids[i];
         const auto slot = layer.slot_of[expert];
         if (slot >= static_cast<std::int32_t>(layer.static_slots)) {
             ++stats_.dynamic_hits;
             layer.last_used[static_cast<std::size_t>(slot) - layer.static_slots] = token_;
         } else if (slot < 0) {
             ++stats_.remote;
-            misses.push_back(expert);
+            if (top_k == 0U) {
+                misses.push_back(expert);
+                continue;
+            }
+            const auto row = i / top_k;
+            auto& use = uses[expert];
+            if (use.rows == 0U) misses.push_back(expert);
+            else if (use.last_row == row) continue;
+            ++use.rows;
+            use.last_row = row;
         }
     }
     if (misses.empty() || layer.occupants.empty()) return false;
+    if (top_k != 0U)
+        std::stable_sort(misses.begin(), misses.end(), [&](auto a, auto b) { return uses[a].rows > uses[b].rows; });
 
     using Rank = std::pair<bool, std::uint64_t>; // empty before occupied; then oldest
     constexpr Rank empty{false, 0};

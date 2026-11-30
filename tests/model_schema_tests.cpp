@@ -127,6 +127,17 @@ moe_route_prune = "rel0.02"
     refused("[fusion]\ngroups = [\"qkv\", \"qkv\"]\n", "fusion.groups: duplicate fusion group 'qkv'");
     refused("[dims]\nlayers = 24\n[schedule]\ncore_first = 6\ncore_last = 25\ncore_passes = 3\n",
             "schedule.core_last: invalid exclusive loop bound");
+    require(has(generate("[dims]\nlayers = 24\n[loop]\nfirst = 6\nlast = 17\npasses_native = 3\npasses_max = 3\n"),
+                "namespace loop {\ninline constexpr std::int64_t first = 6;"), "loop section constants");
+    refused("[dims]\nlayers = 24\n[loop]\nfirst = 6\nlast = 24\npasses_max = 3\n",
+            "loop.last: range must satisfy first <= last < dims.layers");
+    refused("[dims]\nlayers = 24\n[loop]\nfirst = 6\nlast = 17\npasses_max = 2\npasses_native = 3\n",
+            "loop.passes_native: exceeds passes_max");
+    refused("[dims]\nlayers = 24\n[loop]\nfirst = 6\nlast = 17\npasses_max = 3\nkv = \"shared_last\"\n",
+            "loop.kv: must be per_pass or shared_first");
+    refused("[dims]\nlayers = 24\n[schedule]\ncore_first = 6\ncore_last = 18\ncore_passes = 3\n"
+            "[loop]\nfirst = 6\nlast = 17\npasses_max = 3\n",
+            "schedule.core_first: legacy loop keys conflict with [loop]");
     refused("[profile.fast]\nbad = \"1\"\n", "profile.fast.bad: unknown profile lever");
     refused("[profile.turbo]\nbad = \"\"\n", "profile.turbo.bad: unknown profile lever");
     refused("[profile.fast]\nmsa_flash = \"1\"\n", "profile.fast.msa_flash: unknown profile lever");
@@ -170,9 +181,10 @@ static_assert(generated::dims::ffn == ink::kExpertWidth);
 static_assert(generated::dims::rank == ink::kControllerRank);
 static_assert(generated::moe::mxfp8_first == ink::kMxFp8First);
 static_assert(generated::dims::layers == ink::kPhysicalLayers);
-static_assert(generated::schedule::core_first == ink::kCoreFirst);
-static_assert(generated::schedule::core_last == ink::kCoreLast);
-static_assert(generated::schedule::core_passes == ink::kCorePasses);
+static_assert(generated::loop::first == ink::kCoreFirst);
+static_assert(generated::loop::last + 1 == ink::kCoreLast);
+static_assert(generated::loop::passes_native == ink::kCorePasses);
+static_assert(ink::MiniLayers::visits == 48 && ink::MiniLayers::plan.kv == strix::core::LoopKv::per_pass);
 static_assert(generated::schedule::residual_block_layers == ink::kResidualBlockLayers);
 
 constexpr bool same_bits(double data, float engine) {

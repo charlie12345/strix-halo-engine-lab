@@ -110,6 +110,8 @@ public:
     // The round's drafter pass follows propose: with collective_reads ONE call carrying every (lane, room), else a rank
     // 0 query.
     void propose_round(std::span<const CohortProposal> lanes) override;
+    [[nodiscard]] bool proposes_in_round() const override;
+    [[nodiscard]] bool proposal_is_local(std::uint32_t lane, std::uint32_t room) const override;
     [[nodiscard]] std::uint64_t restore(std::uint32_t lane, std::span<const std::uint32_t> prompt) override;
     // Rank 0 scores free lanes. The selected lane and the actual restore still follow the replicated protocol.
     [[nodiscard]] std::uint64_t resident_prefix_rows(std::uint32_t lane, std::span<const std::uint32_t> prompt,
@@ -130,6 +132,13 @@ public:
                                                   LaneStatePurpose purpose) override;
     [[nodiscard]] bool restore_lane(std::uint32_t lane, const session::RankState& state, std::uint64_t rows) override;
     [[nodiscard]] bool decode_rows_reusable() const override;
+    [[nodiscard]] std::uint64_t lane_restore_alignment() const override { return local_.lane_restore_alignment(); }
+    // Lane state files: rank 0 writes / reads its share at file + ".r0" now; the same record makes rank 1 write / read
+    // its share of the same handle at file + ".r1" (on its own disk) before the next call. A rank 1 file that cannot be
+    // read is a ProtocolError on rank 1 (the pair stops: rank 0 has already installed its share's handle).
+    [[nodiscard]] bool lane_state_files() const override;
+    void save_lane_state(const session::RankState& state, const std::string& file) override;
+    [[nodiscard]] session::RankState load_lane_state(const std::string& file) override;
     [[nodiscard]] PrefillGroupCapacity prompt_group_capacity() const override;
     [[nodiscard]] std::uint32_t prompt_route_class(std::uint64_t rows) const override;
     void prefill_group(std::span<const CohortPrompt> members) override;

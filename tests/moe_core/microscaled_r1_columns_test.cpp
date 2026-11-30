@@ -157,9 +157,11 @@ int main() {
     static_assert(r1::cuda_union_stage_bytes<MatrixFormat::mxfp8>(2304U, 2U) == 38016U);
     static_assert(r1::cuda_union_stage_bytes<MatrixFormat::mxfp8>(1152U, 2U) == 19008U);
     static_assert(r1::cuda_union_stage_bytes<MatrixFormat::mxfp8>(4096U, 2U) == 0U);
-    for (unsigned rows = 0; rows <= r1::kMaxLaunchRows + 1U; ++rows) {
+    for (unsigned rows = 0; rows <= r1::kWideLaunchRows + 1U; ++rows) {
         const unsigned expected = rows == 8U ? 8U : (rows >= 9U && rows <= 16U ? 16U : 0U);
-        if (r1::decode_union_capacity(false, rows) != 0U || r1::decode_union_capacity(true, rows) != expected) {
+        const auto wide = rows > r1::kMaxLaunchRows && rows <= r1::kWideLaunchRows ? r1::kWideLaunchRows : expected;
+        if (r1::decode_union_capacity(false, rows, true) != 0U || r1::decode_union_capacity(true, rows) != expected ||
+            r1::decode_union_capacity(true, rows, true) != wide) {
             std::printf("FAIL union decode capacity %u\n", rows);
             return 1;
         }

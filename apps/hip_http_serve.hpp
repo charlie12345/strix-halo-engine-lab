@@ -6,6 +6,7 @@
 #include "http_session_completion.hpp"
 #include "qwen_effective_config.hpp"
 #include "hip_mtp_decode_bridge.hpp"
+#include "hip_mtp_cohort_backend.hpp"
 #include "rtx_state_import_routes.hpp"
 #include "strix/serve/api.hpp"
 #include "strix/serve/session_api.hpp"
@@ -16,6 +17,7 @@
 #include "qwen_rotary_capabilities.hpp"
 #include "qwen_moe_route_bf16.hpp"
 #include "strix/serve/bpe_tokenizer.hpp"
+#include "strix/serve/cohort_session.hpp"
 #include "strix/serve/engine.hpp"
 #include "strix/serve/job_sampling.hpp"
 #include "strix/serve/serial_session_owner.hpp"
@@ -31,10 +33,12 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <exception>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace strix::decode_cli {
@@ -418,6 +422,121 @@ inline void warm_up_batch_runner(MtpBatchRunner& runner, const Options& options)
         run(serve::plan_startup_cohort_warmup(serve::startup_cohort_warmup_enabled(), runner.slots(), options.context_tokens));
 }
 
+// --serve-route cohort: the batched slots served by the shared multi-request decoder (serve::CohortSession over
+// HipMtpCohortBackend). The decoder schedules, admits and accepts; the runner's slots run the engine work. Sampled
+// requests draw on the device as on the private route (the decoder's sampler bound to the slot, coupled acceptance,
+// the engine's sampler options). Constrained greedy requests select as there too: the prompt's final row through the
+// request's MtpConstraintRow, each window through the decoder's transaction over the same ConstraintSelection, run
+// inside the cohort pass (HipMtpCohortBackend::bind_selection). copy_rows and window_rows belong to the private route.
+inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
+    const std::shared_ptr<const serve::BpeTokenizer>& tokenizer, serve::GenerationQueue& queue, serve::ApiConfig config,
+    bool samples, std::atomic<bool>& failed, const std::function<void()>& before_listen,
+    const serve::ServiceFactory::ServeScoped* scoped, HttpConstraintRequests& constraints) {
+    // The startup sampling policy is the private route's: "sample" serves a temperature through the engine's device
+    // sampler (HipMtpCohortBackend::bind_sampler), any other policy refuses it in the API as there.
+    config.sampling_policy = options.http_sampling_policy;
+    if (options.context_tokens > UINT32_MAX) throw std::invalid_argument("--serve-route cohort context exceeds uint32");
+    // The decoder's lanes are the runner's slots: build the lazily grown ones up to the batch capacity first.
+    if (!runner.prepare_admission_slots(runner.slots_capacity))
+        std::fprintf(stderr, "http serve route cohort: %zu of %zu slots built\n", runner.slots(), runner.slots_capacity);
+    // A constrained request's row selection by request id: filled by prepare, read by the backend at admission
+    // (bind_selection), dropped when the request's stats are annotated with its verdict.
+    struct ConstraintTable {
+        std::mutex mutex;
+        std::unordered_map<std::uint64_t, std::shared_ptr<MtpConstraintRow>> rows;
+        std::shared_ptr<MtpConstraintRow> find(std::uint64_t id) {
+            std::lock_guard<std::mutex> lock(mutex);
+            const auto it = rows.find(id);
+            return it == rows.end() ? nullptr : it->second;
+        }
+    };
+    auto table = std::make_shared<ConstraintTable>();
+    HipMtpCohortBackend backend(runner, static_cast<std::uint32_t>(options.context_tokens),
+                                [table](std::uint64_t id) { return table->find(id); });
+    serve::CohortConfig cohort;
+    cohort.context_draft = false;                  // the lanes draft on the device (MTP), never the host n-gram drafter
+    cohort.max_draft = HipMtpCohortBackend::kOwnerRows - 1U;
+    cohort.max_draft_by_live = HipMtpCohortBackend::draft_rows_by_live(static_cast<std::uint32_t>(runner.slots_capacity));
+    cohort.prompt_slice = static_cast<std::uint32_t>(options.context_tokens);  // one tiled prompt run per request
+    cohort.prompt_share = 0;
+    cohort.forward_prompts = false;
+    // Whole prompts ready together run as the runner's prompt groups (prefill_group): the family's short limit is
+    // the context (the runner bounds each segmented pass by its block owner). STRIX_SERVE_PREFILL_GROUP=0 runs alone.
+    cohort.prompt_group = serve::PrefillGroupPolicy::from_env(
+        [](const char* name) { const char* v = strix::envcfg::text(name); return std::string(v ? v : ""); },
+        serve::PrefillGroupPolicy::Mode::automatic, static_cast<std::uint32_t>(options.context_tokens));
+    if (!strix::envcfg::text("STRIX_SERVE_PREFILL_GROUP_ROWS"))
+        cohort.prompt_group.max_rows = static_cast<std::uint32_t>(options.context_tokens);
+    cohort.trace_steps = strix::envcfg::flag("STRIX_COHORT_TRACE_STEPS", false);  // diagnostic: one line per step
+    serve::CohortSessionHooks hooks;
+    // A burst reaching the idle cohort starts as one prompt group (qflash_fix t12: requests land a few ms apart, and a
+    // lone 416-row prompt pass costs ~1.1 s that the next request waited behind; 15 ms is <= 0.4 % of a C1 request).
+    hooks.arrival_gather = std::chrono::milliseconds(15);
+    hooks.validate = [vocab = runner.vocabulary()](const serve::GenerationJob& job) {
+        if (job.copy_rows || job.window_rows)
+            throw std::invalid_argument("--serve-route cohort: copy_rows and window_rows are unavailable");
+        if (job.prompt.empty() || std::any_of(job.prompt.begin(), job.prompt.end(), [vocab](std::uint32_t id) { return id >= vocab; }))
+            throw std::invalid_argument("invalid prompt token IDs");
+    };
+    // A sampled request's sampler has the options the private route's job sampler has (make_http_mtp_sampler: the
+    // startup acceptance, coupled by default, and request identity), so a seed draws the same ids on both routes.
+    hooks.prepare = [samples, &options, &constraints, table](const serve::GenerationJob& job, serve::CohortRequest& request) {
+        if (job.constraint) {
+            // greedy selections (response_format, thinking budget, logprobs, logit transforms) on the MTP window route
+            if (job.sampling.temperature != 0.0)
+                throw std::invalid_argument("--serve-route cohort: a constraint with a temperature is unavailable");
+            auto row = constraints.make(job.constraint);
+            request.selection = std::shared_ptr<MtpSelectionTransaction>(row->window_transaction());
+            request.selection_reads_logits = false;
+            std::lock_guard<std::mutex> lock(table->mutex);
+            table->rows[request.id] = std::move(row);
+            return;
+        }
+        if (job.sampling.temperature == 0.0) return;
+        if (!samples) throw std::invalid_argument("temperature must be 0 when Qwen HTTP sampling is disabled");
+        std::string error;
+        if (!make_http_mtp_sampler(job.sampling, error, options)) throw std::invalid_argument(error);
+        request.sampler_options = options.mtp.sampler_options;
+    };
+    hooks.annotate = [table](const serve::GenerationJob&, const serve::CohortResult& result, serve::GenerationStats& stats) {
+        std::shared_ptr<MtpConstraintRow> row;
+        {
+            std::lock_guard<std::mutex> lock(table->mutex);
+            const auto it = table->rows.find(result.id);
+            if (it == table->rows.end()) return;
+            row = std::move(it->second);
+            table->rows.erase(it);
+        }
+        stats.constraint = row->verdict(stats.finish);
+    };
+    hooks.constraints = config.engine_constraints;  // built in prepare, run in the cohort pass (bind_selection)
+    hooks.thinking_budget = config.engine_thinking_budget;
+    hooks.logprobs = config.engine_logprobs;
+    hooks.logit_transforms = config.engine_logit_transforms;
+    serve::CohortSession session(queue, backend, std::move(cohort), std::move(hooks));
+    // The session's generic API fields (configure_api) are the engine's here: the startup sampling policy, and the
+    // selections as the private route advertises them (computed by the caller). No session routes on this route.
+    const bool constraints_on = config.engine_constraints, thinking_on = config.engine_thinking_budget,
+               logprobs_on = config.engine_logprobs, transforms_on = config.engine_logit_transforms;
+    session.configure_api(config);
+    config.sampling_policy = options.http_sampling_policy;
+    config.engine_constraints = constraints_on;
+    config.engine_thinking_budget = thinking_on;
+    config.engine_logprobs = logprobs_on;
+    config.engine_logit_transforms = transforms_on;
+    config.engine_routes = {};
+    const auto extra = config.capabilities_extra;
+    config.capabilities_extra = [extra](serve::Json& out) {
+        if (extra) extra(out);
+        out.set("scheduler", "cohort");
+    };
+    serve::ApiService api(config, tokenizer, queue, options.context_tokens, samples);
+    QwenHttpService service(options, api, session.runtime(), false, runner.slots(), [&] { return failed.load(); });
+    std::fprintf(stderr, "http serve route: cohort (shared multi-request decoder; --serve-route %s)\n",
+                 std::string(options.serve_route).c_str());
+    run_http_service(options, service, before_listen, scoped);
+}
+
 inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::string engine_description,
     std::optional<StartupPreflight> startup = {}, serve::Json assets = {},
     std::shared_ptr<const serve::BpeTokenizer> supplied_tokenizer = {}, std::function<void()> before_listen = {},
@@ -498,6 +617,11 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
             return serve::ServeCapacity{runner.slots(), q.running, std::nullopt, q.queued};
         };
         std::atomic<bool> failed{false};
+        if (serve_route_cohort(options)) {
+            serve_http_cohort(options, runner, tokenizer, queue, std::move(config), samples, failed, before_listen, scoped,
+                              constraints);
+            return;
+        }
         // Qwen native-control binding begin.
         serve::NativeBatchOwner::Native native;
         native.family = "Qwen";

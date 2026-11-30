@@ -244,7 +244,7 @@ void visit(unsigned arm, const Plan& p, const Device& d) {
     with_arm<F>(
         arm,
         [&]<class S>() {
-            run<grouped::ActivatedTileBinding<F>, S>(activated_args(p, d));
+            run<grouped::ActivatedTileBinding<F, strix::moe_core::expert_activation::Form::softcapped_swiglu>, S>(activated_args(p, d));
             run<grouped::TileBinding<F>, S>(down_args(p, d));
         },
         [&]() {

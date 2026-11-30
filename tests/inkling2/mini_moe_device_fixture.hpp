@@ -328,7 +328,9 @@ bool run_r1_rows(typename Device::Stream stream) {
                         top_k, kHiddenWidth, kExpertWidth, model::kMlpGateSoftcap, model::kMlpUpSoftcap};
     if (r1::launch<format, top_k>(args, stream, 0U) == Device::MoeBackend::success ||
         r1::launch<format, top_k>(args, stream, r1::kMaxLaunchRows + 1U) == Device::MoeBackend::success) return false;
-    Device::require(r1::launch<format, top_k>(args, stream, rows));
+    constexpr bool wide = rows > r1::kMaxLaunchRows;
+    Device::require(r1::launch_rows<format, top_k>(args, stream, rows, rows,
+                                                  wide || r1::expert_union_selected(), wide));
     Device::sync(stream);
     for (unsigned row = 0; row < rows; ++row) {
         r1::Args one = args;
@@ -484,6 +486,7 @@ int verify() {
                         run_resident<Device>(stream) && run_r1<Device, true>(stream) && run_r1<Device, false>(stream) &&
                         run_r1_rows<Device, true>(stream) && run_r1_rows<Device, false>(stream) &&
                         run_r1_rows<Device, true, 8U>(stream) && run_r1_rows<Device, false, 8U>(stream) &&
+                        run_r1_rows<Device, false, 32U>(stream) &&
                         run_r1_dot<Device, MatrixFormat::nvfp4, float, r1::kGateColumns, 2U>(stream, kHiddenWidth) &&
                         run_r1_dot<Device, MatrixFormat::mxfp8, float, r1::kGateColumns, 2U>(stream, kHiddenWidth) &&
                         run_r1_dot<Device, MatrixFormat::nvfp4, std::uint16_t, r1::kDownColumns, 1U>(stream, kExpertWidth) &&

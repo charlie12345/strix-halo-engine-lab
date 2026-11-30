@@ -1,6 +1,7 @@
 #include "strix/route_receipt.hpp"
 #include "strix/prefill_headless.hpp"
 #include "strix/device/hip_gate.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/dist/open_transport.hpp"
 // strix-minimax-rank: one rank of the MiniMax M3.1 Flash TP2 engine (both ranks run the same command line).
 // The DS bench roles in one binary: teacher-forced gates, single-user sessions (TTFT, prefill tok/s, decode tok/s) and
@@ -50,6 +51,8 @@
 //                                                    STRIX_MM_DRAFT_HEAD_AB: per prompt the spec runs rotate target,
 //                                                    head 0, head 1, ...; otherwise the last one attached)
 //   --decode-check PROMPT.u32:K                      decode steps (true tokens) vs teacher-forced logits, last K rows
+//   --decode-dump PROMPT.u32:K                       K true-token decode steps, raw FP32 logits per rank
+//                                                     STRIX_MM_QUALITY_OUT selects the output prefix
 //   --deadline SECONDS                               skip later parts once rank 0 has run this long
 //   --slots S --capacity C --max-rows R              engine sizes (defaults 8 / 8256 / 4096)
 //   --unit-chunks N                                  prefill unit cap in chunks (0 = STRIX_MM_PF_GROUP, 1 = chunk-serial)
@@ -1618,6 +1621,46 @@ void decode_check(mm::Engine& eng, const std::string& name, const std::vector<st
     std::fflush(stdout);
 }
 
+// The quality gate reads the raw vocabulary slice of each true-token decode step.
+void decode_dump(mm::Engine& eng, const std::string& spec) {
+    const auto split = spec.rfind(':');
+    std::size_t count = 0;
+    if (split == std::string::npos || split == 0U) throw std::invalid_argument("--decode-dump expects PROMPT.u32:K");
+    const auto end = spec.data() + spec.size();
+    const auto parsed = std::from_chars(spec.data() + split + 1U, end, count);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || count == 0U)
+        throw std::invalid_argument("--decode-dump expects a positive K");
+
+    const auto path = spec.substr(0, split);
+    const auto name = path.substr(path.find_last_of("/\\") + 1U);
+    const auto prompt = read_u32(path);
+    if (count >= prompt.size()) throw std::invalid_argument("--decode-dump: K must be smaller than the prompt length");
+    const char* prefix = strix::envcfg::text("STRIX_MM_QUALITY_OUT");
+    const bool has_prefix = prefix != nullptr && *prefix != '\0';
+    const std::string output = has_prefix ? std::string(prefix) + "-" + name + "-tf-r" +
+        std::to_string(eng.rank()) + ".f32" : std::string{};
+    std::ofstream dump;
+    if (has_prefix) dump.open(output, std::ios::binary);
+    const bool ready = has_prefix && dump.is_open();
+    const auto peer_ready = eng.peer(ready ? 1U : 0U);
+    if (!ready || peer_ready == 0U)
+        throw std::runtime_error("--decode-dump: both ranks need a writable STRIX_MM_QUALITY_OUT prefix");
+
+    const auto prefill_rows = prompt.size() - count;
+    (void)eng.prefill(0, std::span(prompt).first(prefill_rows), 0);
+    for (std::size_t pos = prefill_rows; pos < prompt.size(); ++pos) {
+        const mm::Row row{0, prompt[pos], pos};
+        (void)eng.step({&row, 1});
+        const auto logits = eng.last_logits(1);
+        dump.write(reinterpret_cast<const char*>(logits.data()),
+                   static_cast<std::streamsize>(logits.size() * sizeof(float)));
+    }
+    dump.close();
+    const auto peer_written = eng.peer(dump ? 1U : 0U);
+    if (!dump || peer_written == 0U) throw std::runtime_error("--decode-dump: output write failed on at least one rank");
+    std::printf("rank %u decode-dump %s: %zu rows -> %s\n", eng.rank(), name.c_str(), count, output.c_str());
+}
+
 // Split-producer chunk frames A/B in one process (--split-ab PROMPT.u32:STEPS:R1,R2,...): per R, R slots (copies of the prompt's
 // prefill, one row each) and 7 blocks A B A B A B A (A = Engine::set_split_frame(0), B = 1) of STEPS R-row decode steps.
 // Block 0 decodes greedily; blocks 1..6 re-decode the SAME positions teacher-forced with block 0's tokens and must
@@ -2037,7 +2080,7 @@ int main(int argc, char** argv) {
         bool tf_write = false, session_hash_only = false;
         bool speculate = !strix::session::speculation_environment_requested_off();
         double deadline = 1e9;
-        std::vector<std::string> sessions, batches, split_abs, ab_runs, specs, dchecks, vtraces, offloads, offload_imports, offload_listens, xbchecks, selchecks;
+        std::vector<std::string> sessions, batches, split_abs, ab_runs, specs, dchecks, ddumps, vtraces, offloads, offload_imports, offload_listens, xbchecks, selchecks;
         const auto& cut_cfg = cut_args.config;
         const auto& layercut_listens = cut_args.listens;
         const auto& cut_relay = cut_args.relay;
@@ -2077,6 +2120,7 @@ int main(int argc, char** argv) {
             else if (a == "--ab") ab_runs.push_back(next());
             else if (a == "--dspark-prior") (void)next();
             else if (a == "--decode-check") dchecks.push_back(next());
+            else if (a == "--decode-dump") ddumps.push_back(next());
             else if (a == "--xb-check") xbchecks.push_back(next());
             else if (a == "--sel-check") selchecks.push_back(next());
             else if (a == "--spec") specs.push_back(next());
@@ -2143,8 +2187,9 @@ int main(int argc, char** argv) {
         group.plan = 0x4d4d4531ULL;  // "MME1"
         const std::size_t max_bytes = std::max<std::size_t>(std::size_t{opt.max_rows} * kHidden, 256 * 782 * 128) * sizeof(float);
         // STRIX_MM_XFER=load|on: exchange module for decode steps (shares the host transport)
-        const char* xfer_env = std::getenv("STRIX_MM_XFER");
-        const bool xfer_load = (xfer_env == nullptr || std::string(xfer_env) != "off");  // default on (measurement: bitwise, never slower); =off; =load
+        namespace md = strix::minimax::defaults;
+        const auto xfer_mode = md::decode_exchange([](const char* key) { return std::getenv(key); });
+        const bool xfer_load = xfer_mode != md::DecodeExchange::off;
         std::unique_ptr<strix::minimax::xfer::Exchanger> exchanger;
         if (xfer_load) {
             strix::minimax::xfer::Options xo;
@@ -2189,7 +2234,7 @@ int main(int argc, char** argv) {
                     comm.route_text().c_str(), secs(t_start, Clock::now()));
         std::fflush(stdout);
         mm::Engine eng(opt, comm);
-        if (exchanger) eng.set_exchanger(exchanger.get(), xfer_env == nullptr || std::string(xfer_env) == "on");
+        if (exchanger) eng.set_exchanger(exchanger.get(), xfer_mode == md::DecodeExchange::active);
         if (pfx) eng.set_prefill_exchanger(pfx.get(), pfx_on);
         const auto lr = eng.load();
         const bool shared_tail = speculate && (!sessions.empty() || !offloads.empty() || !offload_imports.empty() ||
@@ -2477,6 +2522,9 @@ int main(int argc, char** argv) {
             const auto c = d.rfind(':');
             const std::string path = d.substr(0, c);
             decode_check(eng, path.substr(path.rfind('/') + 1), read_u32(path), std::stoul(d.substr(c + 1)));
+        }
+        for (const auto& d : ddumps) {
+            if (in_time()) decode_dump(eng, d);
         }
         for (const auto& x : xbchecks) {  // PROMPT.u32:K:N[:v]
             if (!in_time()) {

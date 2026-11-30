@@ -2,6 +2,9 @@
 // Exact A8 dense scheduling shared by backend sources. This is the incumbent
 // IMMA body, moved once; the FAST F16 mma::Tile retains its distinct arithmetic.
 #include "imma_tile.cuh"
+#include "strix/device/dense_tma_plan.hpp"
+#include "strix/env_flags.hpp"
+#include <cuda.h>
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <cstdint>
@@ -407,11 +410,42 @@ constexpr int kT4A = kBM * kT4Rw * 4, kT4B = kBN * kT4Rw * 4, kT4D = 4 * kBM * 4
 constexpr int kT4Stage = kT4A + kT4B + kT4D + kT4S;
 constexpr int kT4Smem = 2 * kT4Stage;
 
-template <auto S, class Source, class Numeric, class Capture = NoCapture>
-__global__ __launch_bounds__(kThreads, 1) void project_tile4_kernel(typename Numeric::Site site, std::uint32_t rows, const std::int8_t* codes,
-                                                                    const float* deltas, std::uint32_t pitch) {
+#if CUDART_VERSION >= 12050
+struct TmaOperands { CUtensorMap activations, weights; };
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+__device__ __forceinline__ void tma_stage_copy(unsigned char* dst, const CUtensorMap* map,
+                                               std::uint32_t x, std::uint32_t y, std::uint32_t bar) {
+    const auto shared = static_cast<std::uint32_t>(__cvta_generic_to_shared(dst));
+    asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];"
+                 :: "r"(shared), "l"(map), "r"(x), "r"(y), "r"(bar) : "memory");
+}
+#endif
+#else
+struct TmaOperands {};
+#endif
+
+template <auto S, class Source, class Numeric, class Capture, bool Tma = false>
+__device__ __forceinline__ void project_tile4_body(typename Numeric::Site site, std::uint32_t rows, const std::int8_t* codes,
+                                                   const float* deltas, std::uint32_t pitch, const TmaOperands* maps) {
     static_assert(Source::kBlockBytes == 34U, "tile4 loader is laid out for 34-byte Q8_0 blocks");
-    extern __shared__ __align__(16) unsigned char smem[];
+    static_assert(kT4Rw * sizeof(std::uint32_t) == device::dense_tma::shared_row_bytes);
+    static_assert(kBM == kBN);
+    static_assert(kT4A % 128 == 0 && kT4Stage % 128 == 0);
+    extern __shared__ __align__(128) unsigned char smem[];
+    (void)maps;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12050
+    __shared__ __align__(8) unsigned long long stage_barriers[2];
+    const auto bars = Tma ? static_cast<std::uint32_t>(__cvta_generic_to_shared(stage_barriers)) : 0U;
+    if constexpr (Tma) {
+        if (threadIdx.x == 0) {
+            asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;\n"
+                         "mbarrier.init.shared::cta.b64 [%1], 1;\n"
+                         "fence.proxy.async.shared::cta;\n" :: "r"(bars), "r"(bars + 8U) : "memory");
+        }
+        __syncthreads();
+    }
+#endif
     const int tid = static_cast<int>(threadIdx.x), lane = tid & 31, warp = tid >> 5, gid = lane >> 2, tig = lane & 3;
     const int wm = warp & 1, wn = warp >> 1;
     const std::uint32_t m0 = blockIdx.y * kBM, n0 = blockIdx.x * kBN;
@@ -439,22 +473,38 @@ __global__ __launch_bounds__(kThreads, 1) void project_tile4_kernel(typename Num
         auto* D = reinterpret_cast<float*>(base + kT4A + kT4B);
         auto* SC = reinterpret_cast<std::uint32_t*>(base + kT4A + kT4B + kT4D);
         const std::uint32_t kb0 = s * 4U;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12050
+        if constexpr (Tma) {
+            if (tid == 0) {
+                const auto bar = bars + static_cast<std::uint32_t>(buf) * 8U;
+                asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
+                             :: "r"(bar), "r"(kT4A + kT4B) : "memory");
+                tma_stage_copy(base, &maps->activations, s * device::dense_tma::stage_columns, m0, bar);
+                tma_stage_copy(base + kT4A, &maps->weights, device::dense_tma::weight_coordinate(s), n0, bar);
+            }
+        } else
+#endif
+        {
 #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            const std::uint32_t i = static_cast<std::uint32_t>(tid + k * kThreads), r = i >> 3, c = i & 7U, gr = m0 + r;
-            const bool ok = gr < rows;
-            cp_async16(A + r * kT4Rw + c * 4U, ok ? codes + static_cast<std::uint64_t>(gr) * width + kb0 * 32U + c * 16U : codes, ok);
-        }
-        const unsigned char* g = wbase + static_cast<std::uint64_t>(kb0) * Source::kBlockBytes + static_cast<std::uint64_t>(r0) * row_bytes + w * 8U;
-        std::uint32_t* sb = B + r0 * kT4Rw + w * 2U;
+            for (int k = 0; k < 4; ++k) {
+                const std::uint32_t i = static_cast<std::uint32_t>(tid + k * kThreads), r = i >> 3, c = i & 7U, gr = m0 + r;
+                const bool ok = gr < rows;
+                cp_async16(A + r * kT4Rw + c * 4U, ok ? codes + static_cast<std::uint64_t>(gr) * width + kb0 * 32U + c * 16U : codes, ok);
+            }
+            const unsigned char* g = wbase + static_cast<std::uint64_t>(kb0) * Source::kBlockBytes + static_cast<std::uint64_t>(r0) * row_bytes + w * 8U;
+            std::uint32_t* sb = B + r0 * kT4Rw + w * 2U;
 #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            const bool ok = r0 + 16U * k < nrows;
-            cp_async8(sb + 16 * kT4Rw * k, ok ? static_cast<const void*>(g + step * k) : static_cast<const void*>(site.seg[0].w), ok);
+            for (int k = 0; k < 8; ++k) {
+                const bool ok = r0 + 16U * k < nrows;
+                cp_async8(sb + 16 * kT4Rw * k, ok ? static_cast<const void*>(g + step * k) : static_cast<const void*>(site.seg[0].w), ok);
+            }
+            if (tid < 128) {
+                const unsigned char* tail = svalid ? srow + static_cast<std::uint64_t>(kb0) * Source::kBlockBytes + 128
+                                                   : site.seg[0].w;
+                cp_async8(B + sn * kT4Rw + 32, tail, svalid);
+            }
         }
-        const unsigned char* sstage = srow + static_cast<std::uint64_t>(kb0) * Source::kBlockBytes;
-        if (tid < 128)
-            cp_async8(B + sn * kT4Rw + 32, svalid ? static_cast<const void*>(sstage + 128) : static_cast<const void*>(site.seg[0].w), svalid);
+        const unsigned char* sstage = svalid ? srow + static_cast<std::uint64_t>(kb0) * Source::kBlockBytes : site.seg[0].w;
 #pragma unroll
         for (int jj = 0; jj < 2; ++jj) {
             const int j = sj + 2 * jj;   // scale of block kb0 + j: low half of word 0 / 17 (even j), high half of word 8 / 25 (odd j)
@@ -479,8 +529,17 @@ __global__ __launch_bounds__(kThreads, 1) void project_tile4_kernel(typename Num
         cp_async_commit();
         cp_async_wait1();
         __syncthreads();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12050
+        if constexpr (Tma) {
+            const auto bar = bars + (s & 1U) * 8U, phase = (s >> 1U) & 1U;
+            asm volatile("{ .reg .pred ready;\n"
+                         "strix_tma_wait: mbarrier.try_wait.parity.shared::cta.b64 ready, [%0], %1;\n"
+                         "@!ready bra strix_tma_wait; }" :: "r"(bar), "r"(phase) : "memory");
+        }
+#endif
         const unsigned char* base = smem + (s & 1U) * kT4Stage;
-        const auto* B = reinterpret_cast<const std::uint32_t*>(base + kT4A);
+        const auto word_shift = Tma ? device::dense_tma::weight_shift(s) / sizeof(std::uint32_t) : 0U;
+        const auto* B = reinterpret_cast<const std::uint32_t*>(base + kT4A) + word_shift;
         const auto* D = reinterpret_cast<const float*>(base + kT4A + kT4B);
         const auto* SC = reinterpret_cast<const std::uint32_t*>(base + kT4A + kT4B + kT4D);
 #ifdef T4_ROLL
@@ -547,6 +606,50 @@ __global__ __launch_bounds__(kThreads, 1) void project_tile4_kernel(typename Num
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
+template <auto S, class Source, class Numeric, class Capture = NoCapture>
+__global__ __launch_bounds__(kThreads, 1) void project_tile4_kernel(typename Numeric::Site site, std::uint32_t rows,
+                                                                    const std::int8_t* codes, const float* deltas, std::uint32_t pitch) {
+    project_tile4_body<S, Source, Numeric, Capture>(site, rows, codes, deltas, pitch, nullptr);
+}
+
+#if CUDART_VERSION >= 12050
+template <auto S, class Source, class Numeric, class Capture>
+__global__ __launch_bounds__(kThreads, 1) void project_tile4_tma_kernel(typename Numeric::Site site, std::uint32_t rows,
+        const std::int8_t* codes, const float* deltas, std::uint32_t pitch, const __grid_constant__ TmaOperands maps) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    project_tile4_body<S, Source, Numeric, Capture, true>(site, rows, codes, deltas, pitch, &maps);
+#else
+    project_tile4_body<S, Source, Numeric, Capture>(site, rows, codes, deltas, pitch, nullptr);
+#endif
+}
+
+inline bool make_tma_operands(TmaOperands& maps, const void* activations, const void* weights,
+                               std::uint32_t width, std::uint32_t rows, std::uint32_t outputs) {
+    int device = 0, major = 0;
+    if (cudaGetDevice(&device) != cudaSuccess ||
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess || major < 9)
+        return false;
+    static const auto encode = []() -> decltype(&cuTensorMapEncodeTiled) {
+        void* entry = nullptr;
+        cudaDriverEntryPointQueryResult query = cudaDriverEntryPointSymbolNotFound;
+        if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &entry, 12000, cudaEnableDefault, &query) != cudaSuccess ||
+            query != cudaDriverEntryPointSuccess)
+            return nullptr;
+        return reinterpret_cast<decltype(&cuTensorMapEncodeTiled)>(entry);
+    }();
+    if (!encode) return false;
+    const auto map = [&](CUtensorMap& out, const void* address, cuuint64_t row_bytes, cuuint64_t count) {
+        const cuuint64_t size[] = {row_bytes, count}, stride[] = {row_bytes};
+        const cuuint32_t box[] = {device::dense_tma::shared_row_bytes, kBM}, unit[] = {1, 1};
+        return encode(&out, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<void*>(address), size, stride, box, unit,
+                      CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_NONE, CU_TENSOR_MAP_L2_PROMOTION_NONE,
+                      CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
+    };
+    return map(maps.activations, activations, width, rows) &&
+           map(maps.weights, weights, static_cast<cuuint64_t>(width / 32U) * 34U, outputs);
+}
+#endif
+
 // Decode projection (rows <= 8): the same per-(row, output) chain acc = fma(dw * delta, float(dot_b), acc) over blocks
 // b ascending, laid out for few rows. A quad of lanes owns one output: lane q takes codes 8q..8q+7 of each block and
 // holds partial integer dots for all RP rows (RP = rows padded to 1, 2, 4 or 8). The exact group dots are completed by
@@ -985,6 +1088,23 @@ template <auto S, class Source, class Numeric, class Capture = NoCapture> cudaEr
                                                                                 : launch_rows_ks<S, Source, Numeric, Capture>(stream, k, rows, codes, deltas, pitch))
                    : launch_rows<S, Source, Numeric, Capture>(stream, k, rows, codes, deltas, pitch);
     const dim3 grid((k.outputs + kBN - 1U) / kBN, (rows + kBM - 1U) / kBM);
+#if CUDART_VERSION >= 12050
+    if constexpr (Source::kBlockBytes == 34U) {
+        static const bool tma = envcfg::flag("STRIX_CUDA_Q8_TMA", false, EnvFlagMatch::exact);
+        if (tma && rows >= kBM && k.outputs >= kBN && k.nseg == 1U && k.seg[0].begin == 0U &&
+            k.seg[0].end == k.outputs && device::dense_tma::compatible(k.width,
+                reinterpret_cast<std::uintptr_t>(k.seg[0].w), reinterpret_cast<std::uintptr_t>(codes))) {
+            TmaOperands maps{};
+            if (make_tma_operands(maps, codes, k.seg[0].w, k.width, rows, k.outputs)) {
+                const auto kernel = project_tile4_tma_kernel<S, Source, Numeric, Capture>;
+                if (auto status = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kT4Smem);
+                    status != cudaSuccess) return status;
+                kernel<<<grid, kThreads, kT4Smem, stream>>>(k, rows, codes, deltas, pitch, maps);
+                return cudaGetLastError();
+            }
+        }
+    }
+#endif
     if (Numeric::dense_tile2_enabled() && (k.width / 32U) % 2U == 0U && segments_tile_aligned(k)) {
         bool w8 = (k.width / 32U) % 4U == 0U;   // tile4: 8-byte weight copies need row_bytes % 8 == 0 and 8-aligned segments
         for (std::uint32_t m = 0; m < k.nseg; ++m) w8 = w8 && (reinterpret_cast<std::uintptr_t>(k.seg[m].w) & 7U) == 0U;

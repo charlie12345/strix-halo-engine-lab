@@ -2,6 +2,8 @@
 
 #include "strix/env_flags.hpp"
 #include "strix/serve/cohort_decode.hpp"
+#include "strix/serve/lane_state_file.hpp"
+#include "strix/serve/slot_windows.hpp"
 #include "strix/session/kv.hpp"
 #include "strix/session/slot_rows.hpp"
 
@@ -11,6 +13,7 @@
 #include <memory>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -102,17 +105,39 @@ public:
     virtual void tune(spec::BlockConfig& /*config*/) const {}
     virtual void seed(spec::BlockDrafter& /*drafter*/) const {}
     [[nodiscard]] virtual bool ready(std::uint32_t lane) const = 0;
+    // A served drafter may also supply the ordinary verify planner's round proposals.
+    [[nodiscard]] virtual bool round_drafts() const { return false; }
+    virtual void propose_round(std::span<const CohortProposal>) {}
+    virtual void propose(std::uint32_t, std::uint32_t, std::vector<std::uint32_t>&, std::vector<double>&) {}
 };
 
 // A process may hold both weight images when the engine binds a request policy.
 inline bool request_weight_routing_enabled() { return envcfg::flag("STRIX_SERVE_REQUEST_WEIGHTS", true); }
 
+// A lone verification window runs within one physical pass even when the
+// logical cohort spans several passes.
+[[nodiscard]] inline bool windows_in_split_round(std::uint32_t rows, std::uint32_t round_rows,
+                                                  bool enabled_by_default) {
+    return round_rows <= rows || envcfg::flag("STRIX_SERVE_SPLIT_SPEC", enabled_by_default);
+}
+
+// Drafted rounds over the mixed pass (a decoder with stage_slot_rows: the draft rows of every lane verified in packed
+// passes) for engines that otherwise keep plain rounds. Run-time
+// switch (scheduling only). Default OFF: measured on Inkling CUDA (11-29), the copy drafts of a mixed round never
+// bought rows at C8 and the per-lane context drafters cost C32 -9 % / C64 -18 %; STRIX_SERVE_MIXED_ROUNDS=1 opts in.
+[[nodiscard]] inline bool mixed_rounds_enabled() { return envcfg::flag("STRIX_SERVE_MIXED_ROUNDS", false); }
+// The mixed cohort program (one replayed step program per width for the packed mixed pass) and the mixed-row pricing of
+// the shared row planner are opt-in as well: STRIX_INKLING_MIXED_PROGRAM=1 / STRIX_SERVE_MIXED_ROW_COST=1. Off, the
+// eager packed pass and the plain-round pricing run unchanged.
+[[nodiscard]] inline bool mixed_program_enabled() { return envcfg::flag("STRIX_INKLING_MIXED_PROGRAM", false); }
+[[nodiscard]] inline bool mixed_row_cost_enabled() { return envcfg::flag("STRIX_SERVE_MIXED_ROW_COST", false); }
+
 template <class Decoder>
 
 class FixedKvCohort final : public CohortBackend {
 public:
-    using PrefillPolicy = std::function<void(Decoder&, std::uint64_t, bool)>;
-    using RequestWeightPolicy = std::function<const char*(Decoder&, std::uint32_t, std::uint64_t)>;
+    using PrefillPolicy = std::function<void(Decoder&, const CohortPrefillScope&, bool)>;
+    using RequestWeightPolicy = std::function<const char*(Decoder&, const CohortPrefillScope&)>;
 
     FixedKvCohort(std::unique_ptr<Decoder> decoder, std::uint32_t context,
                   std::uint32_t rows, std::uint32_t lanes, PrefillPolicy policy = {}, std::uint32_t round_rows = 0U)
@@ -136,9 +161,12 @@ public:
 
     void bind_request_weights(RequestWeightPolicy policy) { request_weight_policy_ = std::move(policy); }
     const char* request_weight_route(std::uint32_t lane, std::uint64_t positions) override {
+        return request_weight_route_scoped(lane, {0U, positions});
+    }
+    const char* request_weight_route_scoped(std::uint32_t, const CohortPrefillScope& scope) override {
         if (!request_weight_policy_) return nullptr;
         discard_staged();
-        return request_weight_policy_(*decoder_, lane, positions);
+        return request_weight_policy_(*decoder_, scope);
     }
 
     void prefill(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first) override {
@@ -147,13 +175,26 @@ public:
 
     void prefill_scoped(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first,
                         std::uint64_t prompt_tokens) override {
+        prefill_request(lane, tokens, first, {prompt_tokens});
+    }
+
+    void prefill_request(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first,
+                         const CohortPrefillScope& scope) override {
         discard_staged();  // before any backend work: a staged window's rollback state must not be overwritten
-        if (prefill_policy_) prefill_policy_(*decoder_, prompt_tokens, first);
+        // A new sequence on the slot starts its generation record afresh: generations order the windows of ONE
+        // sequence, and a scheduler (a new decoder over the same backend) may number its sequences from 1 again.
+        if (first && lane < generations_.size()) generations_[lane] = {};
+        if (prefill_policy_) prefill_policy_(*decoder_, scope, first);
         withdraw();  // a prefill call replaces the decoder's score rows: no verify window stays readable
         if constexpr (kEmitsFirst) {
             if (emits_first_) {
                 // The window is now this lane's prefill at row 0.
-                prefill_top_ = decoder_->prefill_slot_first(lane, tokens, first);
+                if constexpr (requires { decoder_->prefill_slot_piece(lane, tokens, first, scope.final); }) {
+                    prefill_top_ = decoder_->prefill_slot_piece(lane, tokens, first, scope.final);
+                    if (!scope.final) return;
+                } else {
+                    prefill_top_ = decoder_->prefill_slot_first(lane, tokens, first);
+                }
                 prefill_lane_ = lane;
                 return;
             }
@@ -185,6 +226,12 @@ public:
         }
         return CohortBackend::prompt_route_class(rows);
     }
+    [[nodiscard]] std::uint32_t prompt_route_class_scoped(std::uint64_t rows, std::uint64_t positions) const override {
+        if constexpr (requires { decoder_->prefill_route_class(rows, positions); }) {
+            if (emits_first_) return decoder_->prefill_route_class(rows, positions);
+        }
+        return prompt_route_class(rows);
+    }
     void prefill_group(std::span<const CohortPrompt> members) override {
         if constexpr (kGroups) {
             if (emits_first_) {
@@ -194,7 +241,8 @@ public:
                 group_prompts_.clear();
                 for (const auto& member : members) {
                     if (!member.first) throw std::logic_error("fixed KV cohort: a group member must start its prompt");
-                    if (prefill_policy_) prefill_policy_(*decoder_, member.tokens.size(), true);
+                    if (prefill_policy_) prefill_policy_(*decoder_, {member.tokens.size(), member.positions}, true);
+                    if (member.lane < generations_.size()) generations_[member.lane] = {};
                     group_slots_.push_back(member.lane);
                     group_prompts_.push_back(member.tokens);
                 }
@@ -207,6 +255,8 @@ public:
         if constexpr (kSlotGroups) {
             if (emits_first_) throw std::logic_error("fixed KV cohort: no grouped prompt pass on the emits-first route");
             before_work();
+            for (const auto& member : members)
+                if (member.first && member.lane < generations_.size()) generations_[member.lane] = {};
             decoder_->prefill_slots(members);
         } else {
             CohortBackend::prefill_group(members);
@@ -265,7 +315,10 @@ public:
         for (const auto& group : groups)
             if (group.generation != 0U) generations_[group.lane] = {group.generation, true};
         if constexpr (kMixed) {
-            if (std::ranges::any_of(groups, [](const CohortGroup& g) { return g.rows != 1U; })) {
+            // A lone window (one group) keeps the decoder's window path when it has one (its window programs); any
+            // verify of several lanes with a window takes the mixed pass.
+            const bool lone_window = kWindows && groups.size() == 1U;
+            if (!lone_window && std::ranges::any_of(groups, [](const CohortGroup& g) { return g.rows != 1U; })) {
                 verify_mixed(groups, tokens, top);
                 return;
             }
@@ -452,21 +505,37 @@ public:
     [[nodiscard]] bool device_drafts() const override {
         if constexpr (kProposes && requires(const Decoder& view) { { view.device_drafts() } -> std::convertible_to<bool>; })
             return decoder_->device_drafts();
-        else return kProposes;
+        else if constexpr (kProposes) return true;
+        else return lanes_binding_ && lanes_binding_->round_drafts();
     }
     void propose(std::uint32_t lane, std::uint32_t room, std::vector<std::uint32_t>& tokens,
                  std::vector<double>& probability) override {
         if constexpr (kProposes) {
             before_work();
             decoder_->propose_slot(lane, room, tokens, probability);
+        } else if (lanes_binding_ && lanes_binding_->round_drafts()) {
+            before_work();
+            lanes_binding_->propose(lane, room, tokens, probability);
         } else {
             CohortBackend::propose(lane, room, tokens, probability);
         }
+    }
+    [[nodiscard]] bool proposes_in_round() const override { return kRoundProposes; }
+    // A decoder may name the proposals that run no engine work (propose_slot_local(slot, room) const -> bool).
+    [[nodiscard]] bool proposal_is_local(std::uint32_t lane, std::uint32_t room) const override {
+        if constexpr (kProposes && requires(const Decoder& view) { { view.propose_slot_local(lane, room) } -> std::convertible_to<bool>; })
+            return !staged_ && decoder_->propose_slot_local(lane, room);
+        else return false;
     }
     void propose_round(std::span<const CohortProposal> lanes) override {
         if constexpr (kRoundProposes) {
             before_work();
             decoder_->propose_slots(lanes);
+        } else if constexpr (!kProposes) {
+            if (lanes_binding_ && lanes_binding_->round_drafts()) {
+                before_work();
+                lanes_binding_->propose_round(lanes);
+            }
         } else {
             CohortBackend::propose_round(lanes);
         }
@@ -526,6 +595,27 @@ public:
         } else {
             return CohortBackend::restore_lane(lane, state, rows);
         }
+    }
+    [[nodiscard]] bool lane_state_files() const override {
+        if constexpr (kLaneFiles) return decoder_->slot_state_supported();
+        else return false;
+    }
+    void save_lane_state(const session::RankState& state, const std::string& file) override {
+        if constexpr (kLaneFiles) {
+            const auto bytes = decoder_->encode_slot_state(state);
+            lane_state_file::write(file, decoder_->slot_state_layout(), bytes);
+        } else {
+            CohortBackend::save_lane_state(state, file);
+        }
+    }
+    [[nodiscard]] session::RankState load_lane_state(const std::string& file) override {
+        if constexpr (kLaneFiles) return decoder_->decode_slot_state(lane_state_file::read(file, decoder_->slot_state_layout()));
+        else return CohortBackend::load_lane_state(file);
+    }
+    [[nodiscard]] std::uint64_t lane_restore_alignment() const override {
+        if constexpr (requires(const Decoder& d) { { d.restore_alignment() } -> std::convertible_to<std::uint64_t>; })
+            return decoder_->restore_alignment();
+        else return CohortBackend::lane_restore_alignment();
     }
     [[nodiscard]] bool decode_rows_reusable() const override {
         if constexpr (kLaneState) return decoder_->decode_rows_reusable();
@@ -647,6 +737,14 @@ private:
         { decoder.capture_slot_state(std::uint32_t{}, std::uint64_t{}, LaneStatePurpose{}) } -> std::same_as<session::RankState>;
         { decoder.restore_slot_state(std::uint32_t{}, state, std::uint64_t{}) } -> std::convertible_to<bool>;
     };
+    // Lane state files: slot_state_layout() names the share's format (model, rank range, capacity ...),
+    // encode_slot_state(state) -> bytes and decode_slot_state(bytes) -> state (the shared file body is lane_state_file).
+    static constexpr bool kLaneFiles = kLaneState && requires(Decoder& decoder, const Decoder& view,
+                                                              const session::RankState& state, std::vector<std::uint8_t> bytes) {
+        { view.slot_state_layout() } -> std::convertible_to<std::string>;
+        { view.encode_slot_state(state) } -> std::same_as<std::vector<std::uint8_t>>;
+        { decoder.decode_slot_state(std::move(bytes)) } -> std::same_as<session::RankState>;
+    };
     static constexpr bool kSlotGroups = requires(Decoder& decoder, const Decoder& view,
                                                  std::span<const CohortPrompt> members) {
         { view.prefill_group_capacity() } -> std::convertible_to<PrefillGroupCapacity>;
@@ -705,7 +803,20 @@ private:
         if constexpr (kScoreReads) decoder_->decode_slots(window_, tokens, top, reads_scores);
         else decoder_->decode_slots(window_, tokens, top);
         if constexpr (requires { { decoder_->decode_slot_work() } -> std::same_as<CohortVerifyWork>; }) {
-            if (windows_.empty()) verify_work_ = decoder_->decode_slot_work();
+            const auto work = decoder_->decode_slot_work();
+            if (windows_.empty()) {
+                verify_work_ = work;
+            } else if (mixed_staged_) {
+                verify_work_.physical_rows += work.physical_rows;
+                verify_work_.passes += work.passes;
+                verify_work_.captures += work.captures;
+                verify_work_.replays += work.replays;
+                verify_work_.eager += work.eager;
+                verify_work_.max_pass_rows = std::max(verify_work_.max_pass_rows, work.max_pass_rows);
+                verify_work_.h2d_bytes += work.h2d_bytes;
+                verify_work_.d2h_bytes += work.d2h_bytes;
+                verify_work_.d2d_bytes += work.d2d_bytes;
+            }
         }
     }
 
@@ -770,6 +881,8 @@ private:
             mixed_top_.assign(staged_rows, 0U);
             decoder_->stage_slot_rows(std::span<const SlotRows>(mixed_lanes_),
                                       std::span<const std::uint32_t>(window_tokens_), std::span(mixed_top_));
+            if constexpr (requires { { decoder_->mixed_slot_work() } -> std::same_as<CohortVerifyWork>; })
+                verify_work_ = decoder_->mixed_slot_work();
             mixed_staged_ = true;  // resolved by commit(), else discarded before the next backend work
             staged_ = true;
             std::size_t at = 0;

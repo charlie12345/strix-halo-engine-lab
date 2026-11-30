@@ -72,10 +72,10 @@ def telemetry_reasons(rows, min_avail_gb, evictions, klog=(), sampler_error=""):
     return reasons
 
 
-def pair_receipts(paths, expected=0):
+def pair_receipts(paths, expected=0, failure=None):
     """Fail both ranks closed, preserving ordered, full-width evidence and peer validity."""
     recs = [json.loads(read_text(p) or "{}") for p in paths]
-    reasons = []
+    reasons = [failure] if failure else []
     if not all(r.get("valid") for r in recs):
         reasons.append("pair rank invalid or missing receipt")
     if expected:
@@ -142,7 +142,10 @@ def samples(path):
         part = line.split()
         if len(part) >= 9:
             try:
-                rows.append([float(x) for x in part[:9]])
+                row = [float(x) for x in part[:9]]
+                if len(part) >= 10 and re.fullmatch(r"-?[0-9]+", part[9]):
+                    row.append(float(part[9]))
+                rows.append(row)
             except ValueError:
                 pass
     return rows
@@ -318,6 +321,7 @@ def cmd_summarize(args):
     window, covered = window_rows(rows, t0w, anchor) if pf else (rows, True)
     evw = [r[8] for r in window]
     avail = [r[6] for r in rows]
+    tctl = max((r[9] / 1000 for r in rows if len(r) > 9), default=None)
     klog = [l for l in read_text(os.path.join(d, "klog.txt")).splitlines() if l.strip()]
     metrics = {}
     if "generation_request_elapsed_ms" in out_json:
@@ -341,7 +345,7 @@ def cmd_summarize(args):
         tok_s_cold=(cold_tokens / (cold / 1e3) if cold_tokens and cold else 0.0),
         tok_s_warm=(tokens / (warm / 1e3) if tokens and warm else 0.0),
         window_s=round(span, 3), joules=round(joules, 1), watts=round(joules / sp, 1),
-        sclk_mhz=round(cyc / sp / 1e6, 0), busy_pct=round(busy / sp, 1), temp_max_c=round(temp, 0),
+        sclk_mhz=round(cyc / sp / 1e6, 0), busy_pct=round(busy / sp, 1), temp_max_c=round(temp, 0), tctl_max_c=tctl,
         gpu_clocks_per_token=(round(active_cycles / tokens, 1) if tokens and span else None),
         logits_sha=sha_file(os.path.join(d, "logits.f32")),
         gen_sha=(hashlib.sha256(json.dumps(gen).encode()).hexdigest()[:12] if gen is not None else "-"),
@@ -439,6 +443,7 @@ def main(argv=None):
     pair = sub.add_parser("pair")
     pair.add_argument("paths", nargs=2)
     pair.add_argument("--expected", type=int, default=0)
+    pair.add_argument("--failure", help="pair failure independent of either rank's receipt")
     s = sub.add_parser("summarize")
     s.add_argument("dir")
     s.add_argument("--tag", required=True)
@@ -463,7 +468,7 @@ def main(argv=None):
     s.add_argument("--strict-klog", action="store_true", help="kernel-log events invalidate instead of warning")
     args = p.parse_args(argv)
     if args.cmd == "pair":
-        reasons = pair_receipts(args.paths, args.expected)
+        reasons = pair_receipts(args.paths, args.expected, args.failure)
         # The per-rank '== tag VALID' lines are printed before this fold; this line is the pair arm's verdict.
         print(pair_verdict_line(args.paths))
         return bool(reasons)

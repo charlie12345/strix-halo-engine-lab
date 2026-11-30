@@ -6,6 +6,7 @@
 // NOLINTBEGIN
     using ::strix::ops::recur::kStepThreads;
     using ::strix::ops::recur::kStepValueTile;
+    using ::strix::ops::recur::kStepReductionForm;
     auto* state = reinterpret_cast<typename rstate::Codec<S>::Elem*>(state_raw);
     __shared__ unsigned graph_reject;
     if (graph_status != nullptr) {
@@ -59,9 +60,7 @@
             value_head) *
             head_dim;
 
-    __shared__ float reduction[
-        kStepThreads *
-        kStepValueTile];
+    __shared__ float reduction[::strix::gdn_recurrent_lds::extent(kStepReductionForm)];
     // The first reduction's broadcast must remain immutable while every wave
     // reads it. Reusing reduction[column] for the next tree lets lane zero
     // overwrite a delta before another wave has consumed it.
@@ -96,10 +95,7 @@
             stored *
             policy.decay(gate, value_head, head_dim, lane);
         reduction[
-            static_cast<std::size_t>(
-                lane) *
-                kStepValueTile +
-            column] =
+            ::strix::gdn_recurrent_lds::index(kStepReductionForm, lane, column)] =
             policy.lane_term(retained[column], qkv[k_base + lane]);
     }
     __syncthreads();
@@ -114,15 +110,9 @@
                  column < kStepValueTile;
                  ++column) {
                 reduction[
-                    static_cast<std::size_t>(
-                        lane) *
-                        kStepValueTile +
-                    column] +=
+                    ::strix::gdn_recurrent_lds::index(kStepReductionForm, lane, column)] +=
                     reduction[
-                        static_cast<std::size_t>(
-                            lane + stride) *
-                            kStepValueTile +
-                        column];
+                        ::strix::gdn_recurrent_lds::index(kStepReductionForm, lane + stride, column)];
             }
         }
         __syncthreads();
@@ -140,7 +130,7 @@
                 (qkv[
                      v_base +
                      value_index] -
-                 reduction[column]) *
+                 reduction[::strix::gdn_recurrent_lds::index(kStepReductionForm, 0U, column)]) *
                 beta[value_head];
         }
     }
@@ -155,10 +145,7 @@
         retained[column] = policy.update(qkv[k_base + lane], delta, retained[column]);
         policy.observe(retained[column]);
         reduction[
-            static_cast<std::size_t>(
-                lane) *
-                kStepValueTile +
-            column] =
+            ::strix::gdn_recurrent_lds::index(kStepReductionForm, lane, column)] =
             policy.lane_term(retained[column], qkv[q_base + lane]);
     }
     __syncthreads();
@@ -173,15 +160,9 @@
                  column < kStepValueTile;
                  ++column) {
                 reduction[
-                    static_cast<std::size_t>(
-                        lane) *
-                        kStepValueTile +
-                    column] +=
+                    ::strix::gdn_recurrent_lds::index(kStepReductionForm, lane, column)] +=
                     reduction[
-                        static_cast<std::size_t>(
-                            lane + stride) *
-                            kStepValueTile +
-                        column];
+                        ::strix::gdn_recurrent_lds::index(kStepReductionForm, lane + stride, column)];
             }
         }
         __syncthreads();
@@ -198,7 +179,7 @@
                     head_dim +
                 value_base +
                 column] =
-                reduction[column];
+                reduction[::strix::gdn_recurrent_lds::index(kStepReductionForm, 0U, column)];
         }
     }
 

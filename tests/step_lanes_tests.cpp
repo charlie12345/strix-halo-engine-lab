@@ -13,6 +13,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <span>
 #include <stdexcept>
 #include <vector>
 
@@ -208,6 +210,49 @@ void width_policy() {
     CHECK(!policy.failed(8) && policy.select(true, 8, true) == ex::WidthReplayAction::capture);
 }
 
+// Mixed step windows: the block of make_cohort_window_step and the window structure the lane kernels read from it.
+void window_step() {
+    const std::array windows{ex::CohortWindow{3U, 10U, 3U, true}, ex::CohortWindow{1U, 4U, 1U, false},
+                             ex::CohortWindow{5U, 20U, 2U, false}};
+    const std::array<std::uint32_t, 6> ids{11U, 12U, 13U, 14U, 15U, 16U};
+    const auto block = ex::make_cohort_window_step(windows, ids, 8U, 6U, 64U);
+    CHECK(block.h.rows == 8U && block.h.valid_mask == 0x3fU);
+    CHECK(block.row[0].slot == 3U && block.row[2].position == 12U && block.row[2].token == 13U);
+    CHECK((block.row[0].flags & ex::step_tape) != 0U && (block.row[3].flags & ex::step_tape) == 0U);
+    CHECK(block.row[1].parent == 0U && block.row[3].parent == ex::kStepNoParent && block.row[5].parent == 4U);
+    CHECK(block.row[6].flags == 0U && block.row[6].slot == 3U);
+    std::vector<st::SlotEntry> directory(6U);
+    const auto view = ex::step_lane_view(&block, directory.data(), 6U, 8U);
+    // The host evaluates the device view on a host block: rows are read through the same strided columns.
+    CHECK(!st::lane_continues_window(view, 0U) && st::lane_continues_window(view, 1U) && st::lane_continues_window(view, 2U));
+    CHECK(!st::lane_continues_window(view, 3U) && !st::lane_continues_window(view, 4U) && st::lane_continues_window(view, 5U));
+    CHECK(!st::lane_continues_window(view, 6U) && !st::lane_continues_window(view, 7U));
+    CHECK(st::lane_window_rows(view, 0U) == 3U && st::lane_window_rows(view, 3U) == 1U && st::lane_window_rows(view, 4U) == 2U);
+    CHECK(st::lane_window_rows(view, 6U) == 1U && st::lane_window_rows(view, 7U) == 1U);
+    const st::LaneState<float> taped{view, {0U, 0U}, {1U, 0U}};
+    CHECK(taped.tapes(0U) && !taped.tapes(3U) && !taped.tapes(6U) && taped.window_head(4U) && !taped.window_head(5U));
+    const st::LaneState<float> untaped{view, {0U, 0U}};
+    CHECK(!untaped.tapes(0U));
+    // A set of one-row windows is the decode cohort block.
+    const std::array ones{ex::CohortWindow{2U, 7U, 1U, false}, ex::CohortWindow{0U, 9U, 1U, false}};
+    const std::array lanes{ex::CohortLane{2U, 7U, 11U}, ex::CohortLane{0U, 9U, 12U}};
+    const auto a = ex::make_cohort_window_step(ones, std::span<const std::uint32_t>(ids).first(2U), 4U, 6U, 64U);
+    const auto b = ex::make_cohort_step(lanes, 4U, 6U, 64U);
+    CHECK(std::memcmp(&a, &b, sizeof(a)) == 0);
+    // Refusals: two windows of one slot, an empty window, rows past the width or the context, a slot outside.
+    CHECK(throws([&] {
+        const std::array w{ex::CohortWindow{1U, 0U, 1U, false}, ex::CohortWindow{1U, 1U, 1U, false}};
+        (void)ex::make_cohort_window_step(w, std::span<const std::uint32_t>(ids).first(2U), 4U, 6U, 64U);
+    }));
+    CHECK(throws([&] {
+        const std::array w{ex::CohortWindow{1U, 0U, 0U, false}};
+        (void)ex::make_cohort_window_step(w, std::span<const std::uint32_t>{}, 4U, 6U, 64U);
+    }));
+    CHECK(throws([&] { (void)ex::make_cohort_window_step(windows, ids, 4U, 6U, 64U); }));
+    CHECK(throws([&] { (void)ex::make_cohort_window_step(windows, ids, 8U, 6U, 21U); }));
+    CHECK(throws([&] { (void)ex::make_cohort_window_step(windows, ids, 8U, 4U, 64U); }));
+}
+
 }  // namespace
 
 int main() {
@@ -216,6 +261,7 @@ int main() {
     lane_resolution();
     width_policy();
     wide_table();
+    window_step();
     if (failures != 0) {
         std::fprintf(stderr, "step-lanes-tests: %d failure(s)\n", failures);
         return 1;

@@ -4,6 +4,10 @@
 // floor and the off switch; and a CPU model of the kernel's per-pair masked walk visits, per pair and per wave
 // residue, exactly the positions of the one-pair walk in the same order (the order the bits depend on).
 #include "strix/attn_row_share.hpp"
+#include "strix/env_arms.hpp"
+#include <cstdlib>
+#include <optional>
+#include <string>
 
 #include <cstdio>
 #include <vector>
@@ -46,6 +50,16 @@ int main() {
             const auto none = rs::plan_device(rows, G, len, nullptr);
             check(none.pairs == 1U && none.walk == 1U && none.blocks == rows * G, "unknown device -> (1, 1)");
         }
+    const char* key = "STRIX_DECODE_ATTN_ROW_SHARE";
+    const char* raw = std::getenv(key);
+    const auto saved = raw ? std::optional<std::string>(raw) : std::nullopt;
+    strix::env_arms::set_env(key, std::nullopt);
+    const auto active = rs::plan_device(64U, G, 2048U, rs::switch_enabled() ? dt : nullptr);
+    strix::env_arms::set_env(key, "0");
+    const auto disabled = rs::plan_device(64U, G, 2048U, rs::switch_enabled() ? dt : nullptr);
+    strix::env_arms::set_env(key, saved);
+    check(active.pairs == 3U && active.walk == 1U && disabled.pairs == 1U && disabled.walk == 1U,
+          "Qwen 27B exact 2K: the measured row-share form and the switch's main schedule");
     const auto* tb = dt->bands;
     const unsigned nb = dt->n_bands;
     check(nb >= 1U && tb[nb - 1U].max_len == ~0U, "the last band takes every length");

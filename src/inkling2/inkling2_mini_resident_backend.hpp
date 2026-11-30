@@ -39,8 +39,9 @@
 namespace strix::inkling2 {
 
 // Slot directory states of the cohort decode programs (strix/exec/step_lanes.hpp): every slot's K plane,
-// V plane and convolution histories, in that order.
-inline constexpr std::uint32_t kMiniLaneKeys = 0U, kMiniLaneValues = 1U, kMiniLaneHistory = 2U, kMiniLaneStates = 3U;
+// V plane, convolution histories and convolution tape (staged windows of a mixed step), in that order.
+inline constexpr std::uint32_t kMiniLaneKeys = 0U, kMiniLaneValues = 1U, kMiniLaneHistory = 2U, kMiniLaneTape = 3U,
+                               kMiniLaneDraftTaps = 4U, kMiniLaneStates = 5U;
 
 // The device lanes of a cohort decode program (step block + slot directory) and the host base addresses of
 // lane 0's slot for each directory state: a visit's pointers of lane 0 minus these bases are the plane
@@ -48,6 +49,23 @@ inline constexpr std::uint32_t kMiniLaneKeys = 0U, kMiniLaneValues = 1U, kMiniLa
 struct MiniCohortLanes {
     state::LaneView lanes;
     std::array<std::uintptr_t, kMiniLaneStates> base;
+    // Mixed steps: the tape base of each append group's slot (group order = window order of the step block), so a
+    // visit's tape pointer of a taped group gives the tape plane offset (uniform per slot, like the other planes).
+    std::array<std::uintptr_t, exec::kStepMaxRows> tape_base{};
+    std::uint32_t tape_groups = 0U;
+
+    // The tape plane of one stream of a visit: from the first group whose tape is bound; none when no group tapes.
+    template <class Groups>
+    [[nodiscard]] state::LanePlane tape_plane(const Groups& groups, unsigned stream) const {
+        for (std::size_t i = 0; i < groups.size() && i < tape_groups; ++i) {
+            const auto tape = groups[i].state.tape[stream];
+            if (tape.empty() || tape_base[i] == 0U) continue;
+            const auto at = reinterpret_cast<std::uintptr_t>(tape.data());
+            if (at < tape_base[i]) throw std::logic_error("Inkling 2 Mini: lane tape outside its slot");
+            return {kMiniLaneTape, static_cast<std::uint64_t>(at - tape_base[i])};
+        }
+        return {state::kNoLanePlane, 0U};
+    }
 
     [[nodiscard]] state::LanePlane plane(std::uint32_t which, const void* address) const {
         const auto at = reinterpret_cast<std::uintptr_t>(address);
@@ -99,6 +117,25 @@ struct MiniResidentGqaBackend : Base {
                     input, width, rows, group, lowbit_arithmetic);
             });
     }
+
+#if defined(__HIPCC__)
+    using Base::try_grouped_linear;
+
+    std::optional<Status> try_grouped_linear(
+        unsigned width, std::span<const core::InputRowProjection<core::ResidentRowProjection>> members) const {
+        if (!Base::grouped_linear_enabled()) return std::nullopt;
+        std::array<core::InputRowProjection<MiniAttentionLinear>, core::dense_linear::kWideTightGroupMax> bf16{};
+        if (members.size() > bf16.size()) return std::nullopt;
+        for (std::size_t i = 0; i < members.size(); ++i) {
+            const auto& [input, projection] = members[i];
+            const auto* weights = std::get_if<const std::uint16_t*>(&projection.weights);
+            if (!weights) return std::nullopt;
+            bf16[i] = {input, {*weights, projection.outputs, projection.output}};
+        }
+        return Base::try_grouped_linear(width, std::span(bf16).first(members.size()));
+    }
+
+#endif
 
     // The grouped glue computes the logits in the forward order only: the null-order count keeps the separate stages.
     bool decode_glue_admitted() const requires requires(const Base& base) { base.decode_glue_admitted(); } {
@@ -174,7 +211,8 @@ public:
 
     MiniResidentBackend(const MiniResidentWeights& weights, unsigned max_rows, mini_gpu::Stream stream,
                         bool packed_decode = false, bool step_graphs = default_step_graphs, bool cohort_rows = false,
-                        core::LowBitArithmetic lowbit_arithmetic = kMiniLowBitArithmetic)
+                        core::LowBitArithmetic lowbit_arithmetic = kMiniLowBitArithmetic,
+                        unsigned verify_limit = kMiniMaxVerifyRows)
         : weights_(weights), stream_(stream), max_rows_(checked_chunk_rows(max_rows)), packed_decode_(packed_decode),
           cohort_rows_(mini_packed_cohort_rows(kBackendHip, packed_decode, cohort_rows)),
           lowbit_arithmetic_(lowbit_arithmetic), step_graphs_(step_graphs),
@@ -192,10 +230,10 @@ public:
 #if defined(__HIPCC__)
           moe_activation_(mini_moe_activation_elements(max_rows_)),
 #endif
-          // Packed decode keeps one route status per routed row: up to kMiniMaxVerifyRows verify rows, or, with packed
+          // Packed decode keeps one route status per routed row: up to verify_limit verify rows, or, with packed
           // cohort rows (the served route lever; every packed CUDA decoder), a cohort decode pass of up to max_rows_ lanes.
           flags_((1U + (packed_decode ? (mini_packed_cohort_rows(kBackendHip, packed_decode, cohort_rows)
-                                             ? max_rows_ : std::min(max_rows_, kMiniMaxVerifyRows)) : 1U)) * kLogicalVisits),
+                                             ? max_rows_ : std::min(max_rows_, verify_limit)) : 1U)) * kLogicalVisits),
           zero_padding_(kHeadWidth) {
 #if !defined(__HIPCC__)
         if (const char* enable = strix::envcfg::text("STRIX_INKLING_K1BIND"); enable && std::string_view(enable) == "1") {
@@ -237,7 +275,8 @@ public:
     // The attention linears' backend (what attention() prepares with): the operand class the staged attention weights'
     // certificate declares, on this backend's stream and dense context. `planes_report` observes each dispatch.
     [[nodiscard]] detail::MiniPreparedCudaBackend attention_operand_backend(int* planes_report = nullptr) const {
-        return detail::mini_attention_backend(stream_, big_context_.get(), weights_.attention_certificate(), planes_report);
+        return detail::mini_attention_backend(stream_, dense_context(), weights_.attention_certificate(),
+                                              planes_report, nullptr, wide_short_rows());
     }
 #endif
 #if !defined(__HIPCC__)
@@ -433,7 +472,7 @@ public:
         // A dual image decodes on the low-bit copies at the receipt widths and verifies every window on them too: the
         // low-bit rows are bitwise per row across row counts, so a window's picks are the one-row decode's and a
         // speculating run keeps the low-bit target. Prompt chunks keep the BF16 image.
-        static_assert(kMiniMaxVerifyRows <= kMiniLowBitStepBand);
+        static_assert(kMiniWideVerifyRows <= kMiniLowBitStepBand);
         return (kind == MiniAppendKind::decode && mini_lowbit_receipt_width(rows)) || kind == MiniAppendKind::verify;
     }
     // The current chunk reads the compact roles (attention projections here, the head in the decoder).
@@ -457,6 +496,7 @@ public:
         graph_.reset();
 #if !defined(__HIPCC__)
         cohort_graphs_.reset();
+        mixed_graphs_.reset();
         window_graphs_.reset();
 #endif
     }
@@ -464,6 +504,7 @@ public:
     void invalidate_width_graphs() noexcept {
 #if !defined(__HIPCC__)
         cohort_graphs_.invalidate();
+        mixed_graphs_.invalidate();
         window_graphs_.invalidate();
 #endif
     }
@@ -501,6 +542,27 @@ public:
     bool try_cohort_graph(bool enabled, const exec::StepBlock& block, MakeLanes make_lanes, Work& work,
                           const exec::CohortProgramKey& key) {
         return cohort_graphs_.try_launch(stream_, enabled && step_graphs_, host_taps_off(), block,
+            [&] {
+                struct Leave {
+                    std::optional<MiniCohortLanes>& active;
+                    ~Leave() { active.reset(); }
+                } leave{cohort_lanes_};
+                cohort_lanes_ = make_lanes();
+                clear_flags();
+                work();
+            }, key);
+    }
+
+    // Mixed cohort programs (several rows of one slot: the staged windows of a mixed verify step, exec::
+    // make_cohort_window_step): one captured graph per program width over their own device step block, so the decode
+    // cohort programs of the same width stay installed. Lane mode as above; the lane kernels read the windows from
+    // the block (state::lane_continues_window) and the staged windows' tapes through the slot directory.
+    [[nodiscard]] exec::StepBlock* mixed_block() { return mixed_graphs_.block(); }
+    [[nodiscard]] const auto& mixed_graphs() const noexcept { return mixed_graphs_; }
+    template <class MakeLanes, class Work>
+    bool try_mixed_graph(bool enabled, const exec::StepBlock& block, MakeLanes make_lanes, Work& work,
+                         const exec::CohortProgramKey& key) {
+        return mixed_graphs_.try_launch(stream_, enabled && step_graphs_, host_taps_off(), block,
             [&] {
                 struct Leave {
                     std::optional<MiniCohortLanes>& active;
@@ -669,7 +731,8 @@ public:
         check(enqueue_mini_hip_dense_rows(input, width, rows, projections, stream_));
 #else
         check(enqueue_mini_cuda_dense_rows(input, width, rows, projections, stream_,
-                                          cuda_core::DenseArith::mma3, big_context_.get()));
+                                          cuda_core::DenseArith::mma3, dense_context(),
+                                          core::Bf16Operand::fp32, nullptr, wide_short_rows()));
 #endif
     }
 
@@ -678,7 +741,7 @@ public:
     void dense(const float* input, unsigned width, unsigned rows, std::span<const Projection> projections,
                core::Bf16Operand operand) {
         check(enqueue_controller_dense(weights_.controller_certificate(), input, width, rows, projections, stream_,
-                                       big_context_.get(), operand).status);
+                                       dense_context(), operand, wide_short_rows()).status);
     }
 #endif
 
@@ -783,15 +846,43 @@ public:
     // `output` starts at the tap's column of the chunk's first position. During a one-row step capture it starts at
     // the tap's column of position 0 instead and the row comes from the step descriptor, so the replayed graph stores
     // every step at its own position (same bytes, same place as the eager store).
-    void store_draft_tap(MiniConstRows input, std::span<std::uint16_t> output) {
+    void store_draft_tap(MiniConstRows input, std::span<std::uint16_t> output, bool bounded = false) {
         namespace rows = core::row_transforms;
         if (const auto* position = capture_position()) {
-            check(rows::elements(input.size(), rows::StoreBf16SliceAtRow{
-                input.data(), output.data(), kHiddenWidth, MiniDSparkTapPlan::width, position}, stream_));
+            if (bounded) {
+                check(rows::elements(input.size(), rows::StoreBoundedBf16SliceAtRow{
+                    {input.data(), output.data(), kHiddenWidth, MiniDSparkTapPlan::width, position}, output.size()}, stream_));
+            } else {
+                check(rows::elements(input.size(), rows::StoreBf16SliceAtRow{
+                    input.data(), output.data(), kHiddenWidth, MiniDSparkTapPlan::width, position}, stream_));
+            }
             return;
         }
         check(rows::elements(input.size(), rows::StoreBf16Slice{
             input.data(), output.data(), kHiddenWidth, MiniDSparkTapPlan::width}, stream_));
+    }
+
+    template <class Groups, class ResolveTaps>
+    void store_group_draft_tap(MiniConstRows input, unsigned column, const Groups& groups, ResolveTaps resolve) {
+        namespace rows = core::row_transforms;
+        if (cohort_lanes_) {
+            check(rows::elements(input.size(), rows::StoreLaneBf16Slice{
+                input.data(), cohort_lanes_->lanes, kMiniLaneDraftTaps, kHiddenWidth,
+                MiniDSparkTapPlan::width, column}, stream_));
+            return;
+        }
+        std::size_t first = 0U;
+        for (const auto& group : groups) {
+            const auto taps = resolve(group.state);
+            const auto plane_rows = taps.size() / MiniDSparkTapPlan::width;
+            const auto position = group.chunk.first_position;
+            if (position < plane_rows) {
+                const auto count = std::min<std::size_t>(group.chunk.rows, plane_rows - position);
+                store_draft_tap(input.subspan(first, count * kHiddenWidth),
+                    taps.subspan(MiniDSparkTapPlan::elements(position) + column));
+            }
+            first += std::size_t{group.chunk.rows} * kHiddenWidth;
+        }
     }
 
     void attention(LayerVisit visit, MiniResidentChunk chunk, MiniConstRows query,
@@ -805,7 +896,8 @@ public:
         if (groups.empty()) throw std::invalid_argument("Inkling 2 Mini: empty attention batch");
         if (groups.size() == 1U) {
             attention_grouped(visit, &groups.front(), {}, query, key, value, output);
-        } else if (std::ranges::all_of(groups, [](const auto& group) { return group.chunk.rows > kMiniGroupSoloRows; })) {
+        } else if (!cohort_lanes_ &&
+                   std::ranges::all_of(groups, [](const auto& group) { return group.chunk.rows > kMiniGroupSoloRows; })) {
             // Grouped prompt members: each runs the attention stage of its own solo chunk (the same single-chunk route,
             // flash geometry and projected-bias form), on its rows of the packed images.
             std::size_t base = 0;
@@ -1062,7 +1154,9 @@ private:
             const auto& front = visits.front().state;
             prep_step = attn_core::PreparedGqaStepLanes{cohort->lanes,
                 cohort->plane(kMiniLaneHistory, front.history[static_cast<unsigned>(MiniConvolutionStream::key)].data()),
-                cohort->plane(kMiniLaneHistory, front.history[static_cast<unsigned>(MiniConvolutionStream::value)].data())};
+                cohort->plane(kMiniLaneHistory, front.history[static_cast<unsigned>(MiniConvolutionStream::value)].data()),
+                cohort->tape_plane(visits, static_cast<unsigned>(MiniConvolutionStream::key)),
+                cohort->tape_plane(visits, static_cast<unsigned>(MiniConvolutionStream::value))};
         }
         const attn_core::PreparedGqaStepLanes* prep_lanes = prep_step ? &*prep_step : nullptr;
         const auto enqueue = [&](const auto& weights) {
@@ -1188,14 +1282,20 @@ public:
 
     // Lane mode: one post convolution launch over every lane; `history` is lane 0's visit history of this
     // stream (its plane offset), each lane's own history is resolved on the device.
+    // `groups`: the visit's append groups (the windows of a mixed step), whose bound tapes give the tape plane.
+    template <class Groups>
     void convolve_lanes(LayerVisit visit, MiniConvolutionStream path, MiniConstRows input,
-                        MiniMutableRows history, MiniMutableRows output) {
+                        const Groups& groups, MiniMutableRows output) {
+        if (groups.empty()) throw std::invalid_argument("Inkling 2 Mini: lane convolution without groups");
+        const auto stream = static_cast<unsigned>(path);
+        const auto history = groups.front().state.history[stream];
         if (!cohort_lanes_ || (path != MiniConvolutionStream::attention && path != MiniConvolutionStream::moe) ||
             output.size() != input.size() || history.size() != (kConvTaps - 1U) * kHiddenWidth ||
             rows_of(input) != cohort_lanes_->lanes.lanes)
             throw std::invalid_argument("Inkling 2 Mini: incompatible lane convolution rows");
         const auto* weights = mini_post_convolution_weights(lag_weights_.data(), visit, path == MiniConvolutionStream::moe);
-        const state::LaneState<float> lanes{cohort_lanes_->lanes, cohort_lanes_->plane(kMiniLaneHistory, history.data())};
+        const state::LaneState<float> lanes{cohort_lanes_->lanes, cohort_lanes_->plane(kMiniLaneHistory, history.data()),
+                                            cohort_lanes_->tape_plane(groups, stream)};
 #if defined(__HIPCC__)
         check(attn_core::enqueue_prepared_gqa_post_convolution_lanes<MiniPreparedGqaShape>(
             detail::MiniPreparedHipBackend{{stream_}}, rows_of(input), weights, input.data(), lanes, output.data()));
@@ -1441,13 +1541,13 @@ private:
         }
 #endif
         // Packed cohort rows (the HIP served route lever; every packed CUDA decoder, mini_packed_cohort_rows):
-        // launch_rows runs chunks of at most rows_chunk_cap(scratch rows) rows, so a pass of up to kMaxLaunchRows (16)
-        // rows is ONE launch when the activation scratch holds that many rows; row r keeps the bits of a one-row launch
+        // launch_rows limits each group to the activation scratch and the shared row policy. Each row keeps its one-row bits
         // (HIP and CUDA rows fixtures, mini_moe_device_fixture run_r1_rows; CUDA served lanes: cohort-lanes fixture).
         const auto scratch_rows = static_cast<unsigned>(
             std::min<std::size_t>(moe_bf16_.span().size() / (std::size_t{kExpertsPerToken} * kExpertWidth),
-                                  decode::kMaxLaunchRows));
-        if (cohort_rows_ && rows > 1U && scratch_rows != 0U) {
+                                  decode::kWideLaunchRows));
+        if ((cohort_rows_ || (route_.attention_rows == 1U && rows > decode::kMaxRows)) &&
+            rows > 1U && scratch_rows != 0U) {
             const decode::Args args{
                 matrices.data(), route.ids.data(), route.weights.data(), failure, input.data(), moe_bf16_.data(),
                 output.data(), kExperts, kHiddenWidth, kExpertWidth, kMlpGateSoftcap, kMlpUpSoftcap,
@@ -1522,6 +1622,15 @@ private:
             );
     }
 
+#if !defined(__HIPCC__)
+    // A packed decode pass keeps the short-row reduction even when the prefill workspace has a tall context.
+    [[nodiscard]] bool wide_short_rows() const noexcept {
+        return route_.packed_moe && chunk_rows_ > cuda_core::kMaxRows;
+    }
+    [[nodiscard]] cuda_core::BigCtx* dense_context() const noexcept {
+        return wide_short_rows() ? nullptr : big_context_.get();
+    }
+#endif
     static constexpr std::size_t route_elements(unsigned rows, unsigned tiles) {
         return std::size_t{rows} * (4U * kExpertsPerToken + 1U) + 2U * kExperts + 2U * tiles + 3U;
     }
@@ -1538,6 +1647,7 @@ private:
     exec::WidthStepGraphs cohort_graphs_;
 #else
     exec::BoundWidthStepGraphs<exec::CohortProgramKey> cohort_graphs_;
+    exec::BoundWidthStepGraphs<exec::CohortProgramKey> mixed_graphs_;
 #endif
     std::optional<MiniCohortLanes> cohort_lanes_;  // set while a cohort is captured or submitted eagerly
 #if !defined(__HIPCC__)
@@ -1578,7 +1688,7 @@ private:
 #if defined(__HIPCC__)
     // Fused decode transitions (HIP), read once: the residual bank batch of each pass's controller messages
     // (STRIX_RESIDUAL_BANK_BATCH=0 keeps one readout per controller) and the MoE tail (STRIX_MOE_TAIL=0).
-    bool bank_batch_ = env_flag_default_on("STRIX_RESIDUAL_BANK_BATCH");
+    bool bank_batch_ = mini_residual_bank_batch_switch();
     // The shared fused controller (STRIX_RESIDUAL_CONTROLLER_FUSED=0 keeps the launches).
     bool controller_fused_ = env_flag_default_on("STRIX_RESIDUAL_CONTROLLER_FUSED");
     bool moe_tail_ = mini_moe_tail_switch();

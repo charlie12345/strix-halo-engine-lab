@@ -43,13 +43,14 @@ struct PreparedBf16Cache {
 // All rows visible to the chunk must be resident before launch. Align Q, K, V,
 // zero padding and any Split-K workspace to 16 bytes.
 template <unsigned Dim, unsigned Group, bool WithBias, bool WithSink, unsigned Split = 1, unsigned Positions = 16,
-          bool Bidirectional = false>
+          bool Bidirectional = false, bool Fp16QueryTwo = false>
 struct PreparedBf16Policy {
     static_assert(Dim > 0 && Group > 0 && Positions > 0);
     static_assert(!Bidirectional || (!WithBias && !WithSink));
     using Args = PreparedBf16Args;
     using Shape = dense::Shape<Dim, Group, Split, Positions>;
-    static constexpr auto kOp = tile::Operand::bf16;
+    static constexpr auto kOp = Fp16QueryTwo ? tile::Operand::f16 : tile::Operand::bf16;
+    static constexpr bool kQueryTwo = Fp16QueryTwo;
     static constexpr bool kValueRows = true;
     static constexpr bool kRebaseSink = WithSink;
 

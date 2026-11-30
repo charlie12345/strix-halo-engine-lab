@@ -9,6 +9,7 @@
 #include "strix/gguf_reader.hpp"
 #include "strix/residency/expert_residency.hpp"
 
+#include <iostream>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -109,6 +110,8 @@ public:
         const unsigned hw = std::max(1U, std::thread::hardware_concurrency());
         const int want = strix::envcfg::integer("STRIX_TIER_CPU_THREADS", static_cast<int>(std::min(16U, hw)));
         executor_ = std::make_unique<cpu::expert::Executor>(static_cast<unsigned>(std::max(1, want)), *exp_);
+        if (strix::env_flag_default_off("STRIX_CPU_EXPERT_L3"))
+            std::cerr << "strix cpu expert L3 workers " << executor_->l3_workers() << '\n';
         exchange_ = std::make_unique<tiered::Exchange>(L);
         worker_ = std::make_unique<tiered::TierWorker>(*exchange_, std::move(host), *executor_);
         residency::PlannerConfig config;
@@ -193,7 +196,6 @@ public:
         ck(cudaStreamSynchronize(stream), "counts sync");
         const std::lock_guard<std::mutex> lock(mu_);  // /api/status reads the receipt from another thread
         const auto t0 = Clock::now();
-        std::vector<std::uint32_t> ids;
         if (!seeded_) {
             bool any = false;
             for (std::uint64_t i = 0; i < words && !any; ++i) any = h_counts_[i] != 0U;
@@ -210,10 +212,7 @@ public:
             move_batch(fill, stream, false);
         } else {
             for (std::uint32_t l = 0; l < n; ++l) {
-                ids.clear();
-                for (std::uint32_t e = 0; e < L.experts; ++e)
-                    if (h_counts_[std::uint64_t{l} * L.experts + e]) ids.push_back(e);
-                planner_->observe(l, ids.data(), static_cast<std::uint32_t>(ids.size()));
+                planner_->observe_counts(l, {h_counts_ + std::uint64_t{l} * L.experts, L.experts}, row_weighted_refill_);
             }
             planner_->end_step();
             const auto moves = planner_->plan();
@@ -242,6 +241,7 @@ public:
         if (!json.empty() && json.back() == '}') json.pop_back();
         return json + ",\"cpu_jobs\":" + std::to_string(st.jobs) + ",\"cpu_misses\":" + std::to_string(st.misses) +
                ",\"cpu_isa\":\"" + executor_->isa() + "\",\"cpu_threads\":" + std::to_string(executor_->threads()) +
+               (row_weighted_refill_ ? ",\"refill_weight\":\"row-frequency\"" : "") +
                ",\"worker_failed\":" + (worker_->failed() ? "true" : "false") + "}";
     }
 
@@ -306,6 +306,7 @@ private:
     cudaStream_t stream_ = nullptr;
     cudaEvent_t event_ = nullptr;
     bool seeded_ = false;
+    const bool row_weighted_refill_ = strix::env_flag_default_off("STRIX_EXPERT_ROW_WEIGHTED_REFILL");
     double upload_ms_ = 0;
     std::uint64_t context_filled_ = 0;
     mutable std::mutex mu_;

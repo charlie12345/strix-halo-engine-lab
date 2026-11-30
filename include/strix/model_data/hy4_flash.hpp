@@ -12,6 +12,20 @@ namespace strix::model_data::hy4_flash {
 namespace catalogue {
 inline constexpr std::string_view engines[] = {"hy4", "hy4-flash"};
 } // namespace catalogue
+namespace drafter {
+inline constexpr std::string_view kind = "model";
+namespace policy {
+inline constexpr bool block = true;
+inline constexpr double block_flush_ms = 0x1p+3 /* 8 */;
+inline constexpr double block_probe_min_tokens = 0x1.4p+1 /* 2.5 */;
+inline constexpr double block_probe_min_tokens_pair = 0x1p+2 /* 4 */;
+inline constexpr std::string_view block_sidecar = "official/model-00148-of-00148.safetensors";
+inline constexpr double block_step_ms = 0x1p-1 /* 0.5 */;
+inline constexpr bool block_wins_ties = true;
+inline constexpr bool lookup = true;
+inline constexpr bool mtp = true;
+} // namespace policy
+} // namespace drafter
 namespace multi_device {
 namespace forms {
 namespace layers {
@@ -35,8 +49,14 @@ namespace legacy_env {
 inline constexpr std::string_view STRIX_HY4_TP_DRAFT = "forms.tensor.draft_placement";
 inline constexpr std::string_view STRIX_HY4_TP_JOIN_BF16 = "forms.tensor.wire";
 } // namespace legacy_env
-inline constexpr std::string_view order[] = {"measured_decode", "pair_prefill", "pair_decode"};
+inline constexpr std::string_view order[] = {"concurrent", "measured_decode", "pair_prefill", "pair_decode_fast",
+    "pair_decode"};
 namespace regimes {
+namespace concurrent {
+inline constexpr std::int64_t min_ready_requests = 2;
+inline constexpr std::string_view phase = "request";
+inline constexpr std::string_view prefer[] = {"replica"};
+} // namespace concurrent
 namespace measured_decode {
 inline constexpr std::string_view lever = "hy4_tp_mtp_decode";
 inline constexpr bool measured = true;
@@ -48,6 +68,11 @@ namespace pair_decode {
 inline constexpr std::string_view phase = "decode";
 inline constexpr std::string_view prefer[] = {"layers"};
 } // namespace pair_decode
+namespace pair_decode_fast {
+inline constexpr std::string_view min_tier = "fast";
+inline constexpr std::string_view phase = "decode";
+inline constexpr std::string_view prefer[] = {"tensor"};
+} // namespace pair_decode_fast
 namespace pair_prefill {
 inline constexpr std::string_view phase = "prefill";
 inline constexpr std::string_view prefer[] = {"layers"};
@@ -71,17 +96,6 @@ inline constexpr std::string_view levers = "turbo";
 } // namespace turbo
 } // namespace presets
 inline constexpr std::string_view schema = "strix-model/v1";
-namespace speculation {
-inline constexpr bool block = true;
-inline constexpr double block_flush_ms = 0x1p+3 /* 8 */;
-inline constexpr double block_probe_min_tokens = 0x1.4p+1 /* 2.5 */;
-inline constexpr double block_probe_min_tokens_pair = 0x1p+2 /* 4 */;
-inline constexpr std::string_view block_sidecar = "official/model-00148-of-00148.safetensors";
-inline constexpr double block_step_ms = 0x1p-1 /* 0.5 */;
-inline constexpr bool block_wins_ties = true;
-inline constexpr bool lookup = true;
-inline constexpr bool mtp = true;
-} // namespace speculation
 namespace weights {
 namespace format {
 inline constexpr std::string_view experts = "q4_k";

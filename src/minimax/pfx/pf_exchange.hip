@@ -1,5 +1,7 @@
 // MiniMax M3.1 TP2 prefill exchange module: the engine (see pf_exchange.hpp).
 #include "pf_exchange.hpp"
+#include "strix/dist/deadline.hpp"
+#include "xport/stream_retirement.hpp"
 #include "minimax/xfer/minimax_xfer_device.hpp"
 #include "xport/exchange_format_hip.hpp"
 #include "strix/env_flags.hpp"
@@ -137,8 +139,10 @@ Exchanger::Exchanger(dist::Transport& borrowed, Options options)
 }
 
 Exchanger::~Exchanger() {
-    if (done_.load() < posted_.load() && !failed_.load()) transport_->abort("mmpfx: closing with exchanges in flight");
     stop_ = true;
+    if (done_.load() < posted_.load() && !failed_.load()) {
+        try { fail("mmpfx: closing with exchanges in flight", pair::FailureReason::worker); } catch (...) {}
+    }
     {
         std::lock_guard<std::mutex> g(mutex_);
         wake_.notify_all();
@@ -155,7 +159,7 @@ Exchanger::~Exchanger() {
     }
     if (flags_host_ != nullptr) {
         __atomic_store_n(&flags_host_[kRxFlag], ~std::uint64_t{0}, __ATOMIC_RELEASE);  // release any waiting stream
-        if (hipStreamSynchronize(options_.stream) != hipSuccess) {
+        if (!xport::stream_retired(options_.stream, Clock::now() + options_.timeout)) {
             std::fprintf(stderr, "xport rank %u: prefill storage quarantined after stream retirement failed\n", options_.rank);
             return;
         }
@@ -221,19 +225,7 @@ void Exchanger::send(std::size_t bytes, const Tag& tag) {
     if (s > retired_ + options_.depth) throw std::logic_error("mmpfx: send() of a sequence whose slot is still in use");
     hipLaunchKernelGGL(publish_kernel, dim3(1), dim3(32), 0, options_.stream, flags_dev_ + kTxFlag, s);
     hip_check(hipGetLastError(), "publish kernel");
-    slot_wait_.block_while(static_cast<std::uint32_t>(tag.kind), [&] {
-        return posted_.load(std::memory_order_relaxed) - done_.load(std::memory_order_acquire) >= kQueue;
-    }, [&] {
-        check();
-        _mm_pause();
-    });
-    jobs_[(s - 1) % kQueue] = Job{s, bytes, tag};
-    next_ = s;
-    posted_.store(s, std::memory_order_seq_cst);
-    if (sleeping_.load(std::memory_order_seq_cst)) {
-        std::lock_guard<std::mutex> g(mutex_);
-        wake_.notify_one();
-    }
+    post_job(s, bytes, tag);
 }
 
 void Exchanger::send_copy(const void* local, std::size_t bytes, const Tag& tag) {
@@ -269,11 +261,11 @@ std::uint64_t Exchanger::f16_overflows() const {
 }
 
 void Exchanger::post_job(std::uint64_t s, std::size_t bytes, const Tag& tag) {
-    slot_wait_.block_while(static_cast<std::uint32_t>(tag.kind), [&] {
-        return posted_.load(std::memory_order_relaxed) - done_.load(std::memory_order_acquire) >= kQueue;
-    }, [&] {
-        check();
-        _mm_pause();
+    const auto room = [&] { return posted_.load(std::memory_order_relaxed) - done_.load(std::memory_order_acquire) < kQueue; };
+    if (!room()) slot_wait_.measure(static_cast<std::uint32_t>(tag.kind), [&] {
+        if (!dist::wait_until(Clock::now() + options_.timeout, room, [&] { check(); return false; },
+                              [] { _mm_pause(); }))
+            fail("mmpfx: job queue timed out", pair::FailureReason::deadline);
     });
     jobs_[(s - 1) % kQueue] = Job{s, bytes, tag};
     next_ = s;
@@ -300,20 +292,10 @@ void Exchanger::retire() {
 
 void Exchanger::drain() {
     const auto deadline = Clock::now() + options_.timeout;
-    while (done_.load(std::memory_order_acquire) < posted_.load(std::memory_order_acquire) && !failed_.load()) {
-        if (Clock::now() > deadline) {
-            const std::string why = "mmpfx: drain: exchanges still in flight after the deadline";
-            {
-                std::lock_guard<std::mutex> g(failure_mutex_);
-                if (failure_.empty()) failure_ = why;
-            }
-            failed_.store(true, std::memory_order_release);
-            __atomic_store_n(&flags_host_[kRxFlag], ~std::uint64_t{0}, __ATOMIC_RELEASE);
-            transport_->abort_pair({options_.rank, pair::FailureReason::deadline}, why);
-            throw std::runtime_error(why);
-        }
-        _mm_pause();
-    }
+    const auto done = [&] { return done_.load(std::memory_order_acquire) >= posted_.load(std::memory_order_acquire); };
+    const auto failed = [&] { return failed_.load(std::memory_order_acquire); };
+    if (!dist::wait_until(deadline, done, failed, [] { _mm_pause(); }) && !failed())
+        fail("mmpfx: drain: exchanges still in flight after the deadline", pair::FailureReason::deadline);
     check();
 }
 
@@ -342,14 +324,18 @@ std::string Exchanger::debug_state() const {
            std::to_string(rx_lane_.count) + " failed " + (failed_.load() ? "yes" : "no") + " sleeping " + (sleeping_.load() ? "yes" : "no");
 }
 
-void Exchanger::fail(const std::string& why) {
+void Exchanger::fail(const std::string& why, pair::FailureReason reason) {
+    bool first = false;
     {
         std::lock_guard<std::mutex> g(failure_mutex_);
-        if (failure_.empty()) failure_ = why;
+        first = failure_.empty();
+        if (first) failure_ = why;
     }
-    failed_.store(true, std::memory_order_release);
-    __atomic_store_n(&flags_host_[kRxFlag], ~std::uint64_t{0}, __ATOMIC_RELEASE);
-    transport_->abort_pair({options_.rank, pair::FailureReason::protocol}, why);
+    if (first) {
+        failed_.store(true, std::memory_order_release);
+        __atomic_store_n(&flags_host_[kRxFlag], ~std::uint64_t{0}, __ATOMIC_RELEASE);
+        try { transport_->abort_pair({options_.rank, reason}, why); } catch (...) {}
+    }
     throw std::runtime_error(why);
 }
 
@@ -382,12 +368,16 @@ void Exchanger::lane_run(Lane& lane, int cpu) {
         const std::byte* const data = lane.data;
         const std::size_t bytes = lane.bytes, chunk = lane.chunk, count = lane.count;
         std::uint32_t* const crcs = lane.crcs.data();
+        const auto deadline = lane.deadline;
+        const auto stopped = [&] { return failed_.load(std::memory_order_acquire) || lane.stop.load(std::memory_order_relaxed); };
         for (std::size_t k = 0; k < count; ++k) {
-            while (lane.ready.load(std::memory_order_acquire) <= k) {
-                if (failed_.load(std::memory_order_relaxed) || lane.stop.load(std::memory_order_relaxed)) break;
-                _mm_pause();
+            const auto ready = [&] { return lane.ready.load(std::memory_order_acquire) > k; };
+            if (!dist::wait_until(deadline, ready, stopped, [] { _mm_pause(); })) {
+                if (!stopped()) {
+                    try { fail("mmpfx: CRC input timed out", pair::FailureReason::deadline); } catch (...) {}
+                }
+                break;
             }
-            if (lane.ready.load(std::memory_order_acquire) <= k) break;  // failed / stopped: abandon the job
             const std::size_t off = k * chunk, n = std::min(chunk, bytes - off);
             crcs[k] = crc32c(data + off, n);
             lane.done.store(k + 1, std::memory_order_release);
@@ -395,8 +385,9 @@ void Exchanger::lane_run(Lane& lane, int cpu) {
     }
 }
 
-void Exchanger::post_lane(Lane& lane, const std::byte* data, std::size_t bytes, std::size_t ready) {
+void Exchanger::post_lane(Lane& lane, const std::byte* data, std::size_t bytes, std::size_t ready, Clock::time_point deadline) {
     lane.data = data;
+    lane.deadline = deadline;
     lane.bytes = bytes;
     lane.chunk = options_.chunk;
     lane.count = (bytes + options_.chunk - 1) / options_.chunk;
@@ -410,28 +401,25 @@ void Exchanger::post_lane(Lane& lane, const std::byte* data, std::size_t bytes, 
 }
 
 void Exchanger::wait_lane(Lane& lane, Clock::time_point deadline) {
-    unsigned n = 0;
-    while (lane.done.load(std::memory_order_acquire) < lane.count) {
-        if ((++n & 1023U) == 0 && Clock::now() > deadline) fail("mmpfx: CRC lane did not finish within the timeout");
-        _mm_pause();
-    }
+    const auto done = [&] { return lane.done.load(std::memory_order_acquire) >= lane.count; };
+    const auto stop = [&] { return stop_.load(std::memory_order_relaxed) || failed_.load(std::memory_order_acquire); };
+    if (!dist::wait_until(deadline, done, stop, [] { _mm_pause(); }))
+        fail("mmpfx: CRC completion cancelled or timed out", pair::FailureReason::deadline);
 }
 
 void Exchanger::process(const Job& job) {
     const auto t0 = Clock::now();
     const auto deadline = t0 + options_.timeout;
-    unsigned spins = 0;
-    while (__atomic_load_n(&flags_host_[kTxFlag], __ATOMIC_ACQUIRE) < job.sequence) {
-        if (stop_.load(std::memory_order_relaxed)) fail("mmpfx: stopped while waiting for a producer");
-        if ((++spins & 1023U) == 0 && Clock::now() > deadline)
-            fail("mmpfx: producer of sequence " + std::to_string(job.sequence) + " not published within the timeout");
-        _mm_pause();
-    }
+    const auto ready = [&] { return __atomic_load_n(&flags_host_[kTxFlag], __ATOMIC_ACQUIRE) >= job.sequence; };
+    const auto stop = [&] { return stop_.load(std::memory_order_relaxed) || failed_.load(std::memory_order_acquire); };
+    if (!dist::wait_until(deadline, ready, stop, [] { _mm_pause(); }))
+        fail("mmpfx: producer of sequence " + std::to_string(job.sequence) + " cancelled or timed out",
+             pair::FailureReason::deadline);
     const auto t1 = Clock::now();
     std::byte* tx = tx_slot(job.sequence);
     std::byte* rx = rx_slot(job.sequence);
     const std::size_t count = (job.bytes + options_.chunk - 1) / options_.chunk;
-    if (options_.crc) post_lane(tx_lane_, tx, job.bytes, count);  // the TX slot is complete: every chunk is ready
+    if (options_.crc) post_lane(tx_lane_, tx, job.bytes, count, deadline);  // the TX slot is complete: every chunk is ready
     const Header mine = PrefillTraits::header(options_, job.sequence, job.bytes, job.tag);
     const auto kind = static_cast<std::uint32_t>(job.tag.kind);
     const auto wire = [&](std::span<const std::byte> out, std::span<std::byte> in) {
@@ -454,7 +442,7 @@ void Exchanger::process(const Job& job) {
             negotiated_ = true;
         }
         if ((forms_ & xport::frame_joined) != 0) {
-            if (options_.crc) post_lane(rx_lane_, rx, job.bytes, 0);
+            if (options_.crc) post_lane(rx_lane_, rx, job.bytes, 0, deadline);
             peer = frame_.joined(wire, mine, kTrailerMagic, tx, rx, job.bytes, options_.chunk, options_.crc, landed, tx_crcs);
         } else {
             // The ranks agree on the identity and the size before any payload moves (a mismatch cannot desynchronise
@@ -462,7 +450,7 @@ void Exchanger::process(const Job& job) {
             peer = frame_.rendezvous(wire, mine, kTrailerMagic, tx, rx, job.bytes, options_.chunk, options_.crc,
                 [&](const Header& theirs) {
                     if (theirs.magic != kHeaderMagic || !same_identity(mine, theirs)) differs(theirs);
-                    if (options_.crc) post_lane(rx_lane_, rx, job.bytes, 0);
+                    if (options_.crc) post_lane(rx_lane_, rx, job.bytes, 0, deadline);
                 }, landed, tx_crcs);
         }
     } catch (const std::exception& e) {
@@ -483,7 +471,10 @@ void Exchanger::process(const Job& job) {
                  std::to_string(count));
         }
     }
-    __atomic_store_n(&flags_host_[kRxFlag], job.sequence, __ATOMIC_RELEASE);
+    auto previous = __atomic_load_n(&flags_host_[kRxFlag], __ATOMIC_RELAXED);
+    if (previous == ~std::uint64_t{0} ||
+        !__atomic_compare_exchange_n(&flags_host_[kRxFlag], &previous, job.sequence, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+        return;
     const auto t3 = Clock::now();
     std::lock_guard<std::mutex> g(stats_mutex_);
     stats_.exchanges += 1;
@@ -516,12 +507,7 @@ void Exchanger::run() {
             last = Clock::now();
         }
     } catch (const std::exception& e) {
-        if (!failed_.load()) {
-            std::lock_guard<std::mutex> g(failure_mutex_);
-            if (failure_.empty()) failure_ = e.what();
-            failed_.store(true);
-        }
-        __atomic_store_n(&flags_host_[kRxFlag], ~std::uint64_t{0}, __ATOMIC_RELEASE);
+        try { fail(e.what(), pair::FailureReason::worker); } catch (...) {}
     }
 }
 

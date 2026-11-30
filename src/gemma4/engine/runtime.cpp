@@ -22,7 +22,7 @@
 
 namespace strix::gemma4::engine {
 namespace {
-namespace draft_data = model_data::nemotron_3_5_bolt_e4b::speculation;
+namespace draft_data = model_data::nemotron_3_5_bolt_e4b::drafter::policy;
 std::uint64_t unsigned_number(const std::string& value) {
     std::uint64_t n = 0;
     const auto [end,error] = std::from_chars(value.data(),value.data()+value.size(),n);

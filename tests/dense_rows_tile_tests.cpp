@@ -75,9 +75,54 @@ bool tree_map(std::uint32_t seed, bool reversed_items) {
     return true;
 }
 
+// Banded launch order: every block of the grid takes a distinct tile (all tiles covered), band 1 is the plain order
+// (bx, by) = (block % gx, block / gx), and within a band the row tile runs fastest.
+bool band_order(std::uint32_t rows, std::uint32_t outputs, std::uint32_t band) {
+    const auto g = drt::grid(rows, outputs);
+    std::vector<std::uint32_t> seen(std::size_t{g.x} * g.y, 0U);
+    for (std::uint32_t block = 0; block < g.x * g.y; ++block) {
+        const auto t = drt::tile_of(block, g, band);
+        if (t.x >= g.x || t.y >= g.y) return false;
+        ++seen[std::size_t{t.y} * g.x + t.x];
+        if (band == 1U && (t.x != block % g.x || t.y != block / g.x)) return false;
+        if (t.y % band != 0U && t.y + 1U <= g.y) {  // not a band's first row tile: the predecessor is the row tile above
+            const auto p = drt::tile_of(block - 1U, g, band);
+            if (p.x != t.x || p.y + 1U != t.y) return false;
+        }
+    }
+    for (const auto n : seen)
+        if (n != 1U) return false;
+    return true;
+}
+// Weight passes of a launch: the number of times a block starts an output tile other than its predecessor's.
+std::uint64_t weight_passes(std::uint32_t rows, std::uint32_t outputs, std::uint32_t band) {
+    const auto g = drt::grid(rows, outputs);
+    std::uint64_t n = 0;
+    std::uint32_t last = ~0U;
+    for (std::uint32_t block = 0; block < g.x * g.y; ++block) {
+        const auto t = drt::tile_of(block, g, band);
+        if (t.x != last) ++n;
+        last = t.x;
+    }
+    return n;
+}
+
 }  // namespace
 
 int main() {
+    check(band_order(2048, 512, 1U), "band order 1 = plain order, rows 2048 x outputs 512");
+    check(band_order(4096, 3072, drt::band_tiles(512U, 6144U * 4U)), "band order rows 4096 x outputs 3072 (Hy4 MTP eh_proj, 21 tiles)");
+    check(band_order(37, 1003, 3U), "band order ragged rows 37 x outputs 1003, band 3 (last band partial)");
+    check(band_order(13, 16, 7U), "band order rows 13 x outputs 16, band above the row tiles' count clamps");
+    check(drt::band_tiles(512U, 6144U * 4U) == 21U, "band tiles: 4 MiB / (8 x 24 KiB rows) = 21");
+    check(drt::band_tiles(1U, 6144U * 4U) == 1U && drt::band_tiles(512U, 1U << 30U) == 1U, "band tiles clamp to [1, row tiles]");
+    {
+        const std::uint32_t band = drt::band_tiles(512U, 6144U * 4U);
+        const auto plain = weight_passes(4096, 3072, 1U), banded = weight_passes(4096, 3072, band);
+        std::printf("     eh_proj 4096 rows: weight-tile starts plain %llu banded %llu (matrix passes %u -> %u)\n",
+                    static_cast<unsigned long long>(plain), static_cast<unsigned long long>(banded), 512U, (512U + band - 1U) / band);
+        check(plain == 512ULL * 384U && banded == ((512U + band - 1U) / band) * 384ULL, "banded order reads each weight tile once per band");
+    }
     check(tile_map(2048, 512), "tile map rows 2048 x outputs 512 (router): each value stored once, loads in range");
     check(tile_map(37, 16), "tile map rows 37 x outputs 16 (indexer proj, ragged rows)");
     check(tile_map(13, 1003), "tile map rows 13 x outputs 1003 (ragged both)");

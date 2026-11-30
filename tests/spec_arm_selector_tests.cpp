@@ -284,6 +284,33 @@ void test_speculator_two_arms() {
                 (unsigned long long)sel.switches());
 }
 
+void test_retired_follow() {
+    const World world;
+    const std::uint32_t token = 11;
+    const std::span<const std::uint32_t> ids(&token, 1U);
+    for (const bool quiesce : {false, true}) {
+        Chain chain(world, 0.5, 0.5, 1U, 0.0, 1.0);
+        const sp::BlockConfig block;
+        sp::BlockDrafter base(block), idle(block, &chain);
+        sp::ArmSelectorConfig config;
+        config.quiesce_retired = quiesce;
+        sp::ArmSelector selector(config);
+        selector.add(base, "base");
+        selector.add(idle, "idle");
+        selector.end_pass(selector.begin_pass(), ids, 1.0);
+        AS_CHECK(chain.accepts == 1U, "a live idle arm must remain synchronized");
+        selector.retire(1);
+        selector.commit(ids);
+        const auto active = selector.begin_pass();
+        AS_CHECK(active == 0U, "the retired arm must stay unavailable");
+        selector.end_pass(active, ids, 1.0);
+        const auto calls = quiesce ? 1U : 2U;
+        AS_CHECK(chain.accepts == calls,
+                 "a permanently retired arm follows text only with the incumbent policy");
+        AS_CHECK(selector.stats(0).tokens == 2U, "base emissions are unchanged");
+    }
+}
+
 void test_qwen_declared_arms() {
     World world;
     world.prompt = {2U, 3U, 4U, 5U, 6U, 7U};
@@ -350,6 +377,43 @@ PolicyRun run_constant(double ratio, std::uint32_t passes) {
     r.passes1 = sel.stats(1).passes;
     r.final_active = sel.active();
     return r;
+}
+
+void test_cold_probe_warmup() {
+    sp::ArmSelectorConfig cfg;
+    cfg.warmup_passes = 2U;
+    cfg.first_probe = cfg.probe_passes = cfg.probe_passes_max = 1U;
+    const std::vector<std::uint32_t> emitted(3U, 5U);
+    sp::ArmSelector selector(cfg);
+    selector.add("incumbent");
+    selector.add("candidate");
+    for (unsigned pass = 0; pass < 3U; ++pass) {
+        const auto arm = selector.begin_pass();
+        AS_CHECK(arm == 0U, "incumbent establishes its warm rate first");
+        selector.end_pass(arm, emitted, 10.0);
+    }
+    for (unsigned pass = 0; pass < 2U; ++pass) {
+        const auto arm = selector.begin_pass();
+        AS_CHECK(arm == 1U, "probe continues through affordable cold passes");
+        selector.end_pass(arm, emitted, 12.0);
+        AS_CHECK(selector.active() == 0U && selector.rate(1U) == 0.0, "cold samples do not decide a probe");
+    }
+    const auto warm = selector.begin_pass();
+    AS_CHECK(warm == 1U, "candidate needs a warm measurement");
+    selector.end_pass(warm, emitted, 6.0);
+    AS_CHECK(selector.active() == 1U && selector.rate(1U) == 0.5 && selector.probe_ledger_ms() > 3.9,
+             "warm rate decides while cold wall consumes probe credit");
+
+    sp::ArmSelector expensive(cfg);
+    expensive.add("incumbent");
+    expensive.add("candidate");
+    for (unsigned pass = 0; pass < 3U; ++pass)
+        expensive.end_pass(expensive.begin_pass(), emitted, 10.0);
+    const auto cold = expensive.begin_pass();
+    AS_CHECK(cold == 1U, "first probe opens");
+    expensive.end_pass(cold, emitted, 40.0);
+    AS_CHECK(expensive.probing() == sp::ArmSelector::kNone && expensive.active() == 0U &&
+             expensive.rate(1U) == 0.0 && expensive.begin_pass() == 0U, "over-budget cold probe stops and backs off");
 }
 
 void test_wins_ties_lower_edge() {
@@ -657,6 +721,7 @@ int main() {
     test_code_switch();
     test_regime_change();
     test_equal_arms_bounded();
+    test_cold_probe_warmup();
     test_wins_ties_lower_edge();
     test_context_limit();
     test_speculator_two_arms();
@@ -666,6 +731,7 @@ int main() {
     test_batched_arms();
     test_fast_exit();
     test_retirement();
+    test_retired_follow();
     std::printf("strix-spec-arm-selector-tests PASS\n");
     return 0;
 }

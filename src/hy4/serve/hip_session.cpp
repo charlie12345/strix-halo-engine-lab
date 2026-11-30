@@ -1,5 +1,6 @@
 #include "hy4/serve/session_service.hpp"
 
+#include "hy4/hip/cohort_backend.hpp"
 #include "hy4/hip/hy4_hip_forward.hpp"
 #include "hy4/hip/hy4_hip_rows.hpp"
 #include "hy4/hy4_speculation.hpp"
@@ -178,6 +179,14 @@ public:
         return stats;
     }
 };
+// --slots N > 1: one forward with N slots behind the shared slot cohort (hy4/hip/cohort_backend.hpp).
+struct SlotService {
+    hb::ForwardOptions options;
+    hb::Forward forward;
+    hb::HipCohortBackend backend;
+    SlotService(hb::ForwardOptions o, std::uint32_t lanes, std::uint32_t prefill_rows)
+        : options(std::move(o)), forward(options), backend(forward, lanes, prefill_rows) {}
+};
 } // namespace
 
 SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
@@ -208,7 +217,8 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
     run.environment = envcfg::text(::strix::session::speculation_environment);
     const bool enabled = speculation(run).enabled;
     native.nextn = enabled && draft_data::mtp && pack.next_token_block;
-    const auto drafter = resolve_block_drafter(options.dfly, native.parts.front(), enabled);
+    const auto drafter = resolve_block_drafter(
+        options.slots > 1U ? "off" : options.dfly, native.parts.front(), enabled);
     if (options.dfly == "beside" && !drafter.enabled())
         throw std::invalid_argument("--dfly beside needs speculation and a DFly2 shard beside the pack");
     if (!enabled && !options.dfly.empty() && options.dfly != "off")
@@ -216,7 +226,27 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
     native.dfly = drafter.path;
     ::strix::profile::apply(resolved->resolution);
     auto tokenizer = std::make_shared<sv::BpeApiTokenizer>(sv::BpeTokenizer::load_gguf(options.gguf));
-    return {std::move(tokenizer), std::make_unique<Engine>(std::move(native), enabled,
-        std::string(spec::drafter_source_name(drafter.source)))};
+    if (options.slots > 1U) {  // DFly2's rows alias one sequence's caches: the slots draft with the MTP chain per lane
+        // a whole prompt is one piece (the lone serve's Forward::prefill over the same windows: ids equal per lane)
+        const std::uint32_t prefill_rows = native.context;
+        auto slots = std::make_shared<SlotService>(std::move(native), options.slots, prefill_rows);
+        slots->backend.set_drafting(enabled);
+        SessionAssets assets;
+        assets.tokenizer = std::move(tokenizer);
+        assets.cohort = &slots->backend.cohort();
+        assets.cohort_config.context_draft = enabled && draft_data::lookup;
+        assets.cohort_config.lane_speculation.enabled = enabled;
+        // round (one rows pass for every lane) or lanes (each lane's own speculator step) per live count, measured
+        assets.cohort_config.lane_speculation.select_by_live = enabled && slots->backend.select_by_live();
+        assets.cohort_config.prompt_slice = prefill_rows;
+        assets.context_tokens = slots->options.context;
+        assets.vocab = slots->forward.config().vocab;
+        assets.owner = std::move(slots);
+        return assets;
+    }
+    SessionAssets assets;
+    assets.tokenizer = std::move(tokenizer);
+    assets.engine = std::make_unique<Engine>(std::move(native), enabled, std::string(spec::drafter_source_name(drafter.source)));
+    return assets;
 }
 } // namespace strix::hy4::serve

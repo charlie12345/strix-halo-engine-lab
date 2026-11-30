@@ -19,6 +19,7 @@
 // Weights: O_DIRECT reads through one pinned staging buffer (MiniMax DirectLoader pattern), rank slices per
 // tools/glm/split_plan.py (H128-aligned EXL3 slices, plain tensors by rows).
 #include "strix/glm/engine.hpp"
+#include "strix/pair/argmax_status.hpp"
 #include "strix/plan/rank_split.hpp"
 #include "strix/hip_stream_readback.hpp"
 #include <iostream>
@@ -33,6 +34,8 @@
 #include "core/hip_bf16_embedding_rows.hpp"
 #include "core/pointwise.hpp"
 #include "strix/host_memory.hpp"
+#include "strix/env_flags.hpp"
+#include "strix/host_phase_timing.hpp"
 #include "core/iu4.hpp"
 #include "core/null_perturb.hpp"
 #include "moe_core/int4_layer_policy.hpp"
@@ -267,13 +270,13 @@ public:
 class MissingExchange final : public Exchange {
 public:
     void reduce(float*, unsigned, hipStream_t) override { throw std::logic_error("external exchange not installed (set_exchange)"); }
-    void argmax(float*, std::uint32_t*, unsigned, hipStream_t) override { throw std::logic_error("external exchange not installed (set_exchange)"); }
+    void argmax(float*, std::uint32_t*, const unsigned*, unsigned, hipStream_t) override { throw std::logic_error("external exchange not installed (set_exchange)"); }
 };
 
 class LocalExchange final : public Exchange {
 public:
     void reduce(float*, unsigned, hipStream_t) override {}
-    void argmax(float*, std::uint32_t*, unsigned, hipStream_t) override {}
+    void argmax(float*, std::uint32_t*, const unsigned*, unsigned, hipStream_t) override {}  // the caller checks its own flag
     void merge(MergeRow*, unsigned, MergeCtl&, hipStream_t) override {}  // one rank: already merged
 };
 
@@ -448,17 +451,20 @@ public:
         if (held_) release_pair(s);
         if (pending_part_ != nullptr) finish_reduce(s);
     }
-    void argmax(float* value, std::uint32_t* id, unsigned rows, hipStream_t s) override {
+    void argmax(float* value, std::uint32_t* id, const unsigned* nonfinite, unsigned rows, hipStream_t s) override {
         std::vector<float> v(rows);
         std::vector<std::uint32_t> i(rows);
         std::vector<std::uint64_t> packed(rows), peer(rows);
+        unsigned bad = 0;
         hip_ok(hipMemcpyAsync(v.data(), value, rows * 4, hipMemcpyDeviceToHost, s), "am v");
         hip_ok(hipMemcpyAsync(i.data(), id, rows * 4, hipMemcpyDeviceToHost, s), "am i");
+        if (nonfinite != nullptr) hip_ok(hipMemcpyAsync(&bad, nonfinite, 4, hipMemcpyDeviceToHost, s), "am flag");
         hip_ok(hipStreamSynchronize(s), "am sync");
         for (unsigned r = 0; r < rows; ++r) {
             std::uint32_t vb;
             std::memcpy(&vb, &v[r], 4);
-            packed[r] = (static_cast<std::uint64_t>(i[r]) << 32U) | vb;
+            if (bad != 0) i[r] = strix::pair::kNonFiniteId;  // the status rides in the collective (both ranks fail together)
+            packed[r] = strix::pair::argmax_pack(vb, i[r], bad != 0);
         }
         hip_ok(hipMemcpy(am_l_, packed.data(), rows * 8, hipMemcpyHostToDevice), "am up");
         dist::Tag tag;
@@ -472,7 +478,7 @@ public:
             const auto pb = static_cast<std::uint32_t>(peer[r]);
             std::memcpy(&pv, &pb, 4);
             const auto pi = static_cast<std::uint32_t>(peer[r] >> 32U);
-            if (pv > v[r] || (pv == v[r] && pi < i[r])) {  // R18: larger value, ties -> lower id
+            if (strix::pair::argmax_take_peer(v[r], i[r], pv, pi)) {  // R18: larger value, ties -> lower id; non-finite sticky
                 v[r] = pv;
                 i[r] = pi;
             }
@@ -1871,6 +1877,15 @@ struct Engine::Impl {
         throw std::runtime_error(error);
     }
 
+    // After the head collective (G12): this rank's flag is clear (check_flag ran) but a merged row carries the shared
+    // non-finite sentinel, so the peer flagged in the same step. Fail here, before the ids are consumed or committed.
+    void check_peer_finite(std::span<const std::uint32_t> peer_ids, const char* where) {
+        if (!strix::pair::argmax_any_nonfinite(peer_ids.data(), peer_ids.size())) return;
+        const std::string error = std::string("non-finite value on the peer rank (checkpoints C1-C5) at ") + where;
+        if (comm != nullptr) comm->cancel_pending(error);
+        throw std::runtime_error(error);
+    }
+
     void read_decisions(std::span<std::uint32_t> out, const std::uint32_t* source, const char* operation, const char* fence) {
         if (id_reply) {
             const auto reply = id_reply->receive(stream, [&](auto& staging, auto copy) {
@@ -2529,8 +2544,8 @@ struct Engine::Impl {
                     }
         }
         // Plain steps check the layers' checkpoints together with the head's (step), without a host round trip mid-step:
-        // the flag is sticky, so a layer checkpoint still throws before the argmax exchange and before any token is
-        // returned. Cross-rank symmetry is as before (each rank throws on its own flag).
+        // the flag is sticky and travels inside the head's argmax exchange, so a layer checkpoint on either rank throws on
+        // both ranks after that one exchange and before any token is returned.
         if (sp == nullptr && !(kind == ForwardKind::Plain && defer_layer_flag)) check_flag("layers");
     }
 
@@ -2549,11 +2564,12 @@ struct Engine::Impl {
         D::GlmNorm::run(hfin, final_norm, D::WType::BF16, kHidden, kEps, hidden, R, stream);
         lib.run(head, hidden, logits, R, stream);
         D::argmax(logits, vocab_n, vocab0, amv, ami, flag, R, stream);
+        xch->argmax(amv, ami, flag, R, stream);  // the sticky flag rides in the collective: both ranks fail together
         check_flag(defer_layer_flag ? "layers / head" : "head");
-        xch->argmax(amv, ami, R, stream);
         mark(segHead);
         std::vector<std::uint32_t> out(R);
         read_decisions(out, ami, "tokens out", "step sync");
+        check_peer_finite(out, "head");
         collect();
         ++prof.calls;
         return out;
@@ -2592,6 +2608,7 @@ struct Engine::Impl {
     bool reference_prefill_installed() const { return dynamic_cast<const ReferencePrefill*>(pf.get()) != nullptr; }
     // Chunked prefill through the PrefillPath (prefill): chunks of max_rows rows; head on the last row only.
     unsigned score_calls_ = 0;  // prefill calls of this process (score dump file index)
+    const bool piece_log = strix::envcfg::flag("STRIX_GLM_PF_PIECE_LOG", false, strix::EnvFlagMatch::exact);
     std::uint32_t prefill_chunked(std::uint32_t slot, std::span<const std::uint32_t> tokens, std::uint64_t pos0,
                                   const strix::session::EmbedSplice& embeds = {}) {
         if (tokens.empty()) throw std::invalid_argument("prefill: no tokens");
@@ -2612,17 +2629,20 @@ struct Engine::Impl {
             rows.resize(n);
             for (std::size_t i = 0; i < n; ++i) rows[i] = Row{slot, tokens[c0 + i], pos0 + c0 + i};
             embed_chunk = embeds.empty() ? strix::session::EmbedSplice{} : embeds.slice(c0, c0 + n);
-            layers_forward(rows, opt.layers, ForwardKind::Prefill);
+            strix::trace_prefill_piece(piece_log, "glm", opt.rank, score_calls_, n, pos0 + c0,
+                [&] { layers_forward(rows, opt.layers, ForwardKind::Prefill); },
+                [&] { hip_ok(hipStreamSynchronize(stream), "piece log sync"); });
         }
         const unsigned last = static_cast<unsigned>(rows.size() - 1);
         D::hc_final(X + static_cast<std::size_t>(last) * kHc * kHidden, hfin, 1, stream);
         D::GlmNorm::run(hfin, final_norm, D::WType::BF16, kHidden, kEps, hidden, 1, stream);
         lib.run(head, hidden, logits, 1, stream);
         D::argmax(logits, vocab_n, vocab0, amv, ami, flag, 1, stream);
+        xch->argmax(amv, ami, flag, 1, stream);
         check_flag("head");
-        xch->argmax(amv, ami, 1, stream);
         std::uint32_t out = 0;
         read_decisions({&out, 1U}, ami, "token out", "prefill sync");
+        check_peer_finite({&out, 1U}, "prefill head");
         // Quality harness (any identity): STRIX_GLM_PF_SCORE_LAST=N STRIX_GLM_PF_SCORE_OUT=PREFIX writes the head logits of the
         // last N rows of the final chunk (real-text teacher forcing through the prefill path) to PREFIX-r<rank>.f32 [N][slice].
         // Row i is prompt position T-N+i (T = prompt length): it predicts token T-N+i+1 (the last row: the first new token).
@@ -2851,10 +2871,11 @@ struct Engine::Impl {
                                       hipMemcpyDeviceToDevice, stream), "MTP prefill last hidden");
             lib.run(head, hidden, logits, 1, stream);
             D::argmax(logits, vocab_n, vocab0, amv, ami, flag, 1, stream);
+            xch->argmax(amv, ami, flag, 1, stream);
             check_flag("head");
-            xch->argmax(amv, ami, 1, stream);
             hip_ok(hipMemcpyAsync(&out.y0, ami, 4, hipMemcpyDeviceToHost, stream), "MTP prefill y0");
             hip_ok(hipStreamSynchronize(stream), "MTP prefill head sync");
+            check_peer_finite({&out.y0, 1U}, "MTP prefill head");
             hip_ok(hipMemcpyAsync(trunk_logits, logits, std::size_t{vocab_n} * sizeof(float),
                                   hipMemcpyDeviceToDevice, stream), "save trunk logits");
             out.mtp = mtp(slot, hidden, {&out.y0, 1}, pos0 + tokens.size() - 1, ctl, true, interior_flag);

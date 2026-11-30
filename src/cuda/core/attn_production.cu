@@ -2,6 +2,8 @@
 // Three kernels (scores, values, combine) parallel over position chunks; the reduction order is defined per 256-position chunk.
 #include "strix/device/decode_geometry.hpp"
 #include "attn_decode.cuh"
+#include <cuda_fp16.h>
+#include <type_traits>
 #include "attn_core/prepared_step.hpp"
 #include "attn_lanes.cuh"
 
@@ -50,9 +52,9 @@ constexpr std::uint32_t kValueWalk = value_walk_rows(static_cast<std::uint32_t>(
 
 // Cache placement is a store policy. The append entry points retain their
 // stream dependencies and row-walk schedules.
-template <bool SlotMajor, bool SELF = false>
-__device__ __forceinline__ void store_kv_head(AttentionDims d, const float* k, const float* v, __nv_bfloat16* kc,
-                                             __nv_bfloat16* vc, std::uint32_t r, std::uint32_t h,
+template <bool SlotMajor, bool SELF = false, class Operand = __nv_bfloat16>
+__device__ __forceinline__ void store_kv_head(AttentionDims d, const float* k, const float* v, Operand* kc,
+                                             Operand* vc, std::uint32_t r, std::uint32_t h,
                                              std::uint32_t pos, const RowMap& rm, bool wrapped) {
     const std::size_t src = (static_cast<std::size_t>(r) * d.kv_heads + h) * d.head_dim;
     std::size_t dst;
@@ -65,8 +67,13 @@ __device__ __forceinline__ void store_kv_head(AttentionDims d, const float* k, c
         dst = so + (static_cast<std::size_t>(h) * d.max_positions + at) * d.head_dim;
     }
     for (std::uint32_t i = threadIdx.x; i < d.head_dim; i += blockDim.x) {
-        kc[dst + i] = __float2bfloat16_rn(k[src + i]);
-        vc[dst + i] = __float2bfloat16_rn(v[src + i]);
+        if constexpr (std::is_same_v<Operand, __half>) {
+            kc[dst + i] = __float2half_rn(k[src + i]);
+            vc[dst + i] = __float2half_rn(v[src + i]);
+        } else {
+            kc[dst + i] = __float2bfloat16_rn(k[src + i]);
+            vc[dst + i] = __float2bfloat16_rn(v[src + i]);
+        }
     }
 }
 
@@ -113,7 +120,7 @@ __global__ void kv_store_prepared_block_kernel(AttentionDims d, const float* k, 
         store_kv_head<true>(d, k, v, kc, vc, row, blockIdx.x, first + row, {}, wrapped);
 }
 
-template <unsigned Rows>
+template <unsigned Rows, class Operand>
 __global__ void kv_store_prepared_step_rows(const attn_core::PreparedStepKv args) {
     const unsigned row = blockIdx.y;
     if (row >= Rows || !exec::step_row_valid(*args.step, row)) return;
@@ -125,8 +132,8 @@ __global__ void kv_store_prepared_step_rows(const attn_core::PreparedStepKv args
 
     const AttentionDims dims{args.kv_heads, args.kv_heads, args.width, 0.0F, Rows};
     store_kv_head<true>(dims, args.keys, args.values,
-        reinterpret_cast<__nv_bfloat16*>(args.cache.pending_keys),
-        reinterpret_cast<__nv_bfloat16*>(args.cache.pending_values), row, blockIdx.x, row, {}, false);
+        reinterpret_cast<Operand*>(args.cache.pending_keys),
+        reinterpret_cast<Operand*>(args.cache.pending_values), row, blockIdx.x, row, {}, false);
 }
 
 struct Scratch {
@@ -823,7 +830,11 @@ cudaError_t prepared_step_kv(const attn_core::PreparedStepKv& a, cudaStream_t st
     if (!a.step || !a.keys || !a.values || a.kv_heads == 0U || a.width == 0U ||
         a.width > 256U || !attn_core::valid_prepared_cache(a.cache, a.kv_heads, a.width)) return cudaErrorInvalidValue;
     const device::LaunchGeometry geometry = device::decode_geometry::prepared_kv(a.kv_heads, Rows, a.width);
-    kv_store_prepared_step_rows<Rows><<<geometry.grid<dim3>(), geometry.block<dim3>(), 0, stream>>>(a);
+    const auto grid = geometry.grid<dim3>(), block = geometry.block<dim3>();
+    if (a.cache.operands != attn_core::PreparedOperands::bf16)
+        kv_store_prepared_step_rows<Rows, __half><<<grid, block, 0, stream>>>(a);
+    else
+        kv_store_prepared_step_rows<Rows, __nv_bfloat16><<<grid, block, 0, stream>>>(a);
     return cudaGetLastError();
 }
 

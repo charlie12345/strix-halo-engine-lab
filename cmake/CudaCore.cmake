@@ -54,6 +54,7 @@ add_library(strix_cuda_core_kernels STATIC
     ${_cc_root}/src/cuda/core/attn_flash.cu
     ${_cc_root}/src/cuda/core/attn_flash_decode_split.cu  # FAST decode key split of the prepared D128 flash
     ${_cc_root}/src/cuda/core/attn_flash8.cu
+    ${_cc_root}/src/cuda/core/attn_decode_nvfp4.cu
     ${_cc_root}/src/cuda/core/recur_parity.cu
     ${_cc_root}/src/cuda/core/recur_chunk.cu  # FAST chunked GDN prefill (gdn-chunk16-f32-v1)
     ${_cc_root}/src/cuda/core/attn_decode.cu  # decode_position_split (attn_core/position_split.hpp) and the decode kernels
@@ -62,6 +63,10 @@ add_library(strix_cuda_core_kernels STATIC
     ${_cc_root}/src/cuda/core/step_inputs.cu  # X3 step-input scatter (plain / tree / fed rows / slots)
     ${_cc_root}/src/cuda/core/lookup_cuda.cu  # K10c token lookup family
     ${_cc_root}/src/cuda/core/embed_splice.cu)  # provided embedding rows (session/embed_splice_device.hpp)
+option(STRIX_CUDA_EXPERIMENTAL_MMA_PDL_PREFETCH "Prefetch dense MMA weights before the PDL wait" OFF)
+if(STRIX_CUDA_EXPERIMENTAL_MMA_PDL_PREFETCH)
+    target_compile_definitions(strix_cuda_core_kernels PRIVATE STRIX_CUDA_EXPERIMENTAL_MMA_PDL_PREFETCH=1)
+endif()
 target_link_libraries(strix_cuda_core_kernels PUBLIC strix_cuda_token_sampling strix_core_rows_plan)
 target_include_directories(strix_cuda_core_kernels PUBLIC ${_cc_root}/include PRIVATE ${_cc_root}/src)
 # Identity: no FMA contraction, IEEE division and sqrt, no flush-to-zero (as the existing Qwen CUDA build).
@@ -90,9 +95,9 @@ endif()
 
 # Shared multi-request decoder (serve/cohort_decode) bound to the qwen35 slots: N requests per forward, ids == solo.
 add_executable(strix-cuda-qwen35-cohort ${_cc_root}/apps/cuda_qwen35_cohort_main.cu ${_cc_root}/src/serve/cohort_decode.cpp
-    ${_cc_root}/src/serve/lane_speculation.cpp ${_cc_root}/src/serve/row_budget.cpp ${_cc_root}/src/serve/step_planner.cpp ${_cc_root}/src/mtp_context_draft.cpp
-    ${_cc_root}/src/token_sampling.cpp ${_cc_root}/src/speculation_rng.cpp
-    ${_cc_root}/src/mtp_selection_transaction.cpp)  # shared window selection (sampled/constrained lanes)
+    ${_cc_root}/src/spec/lane/lane_speculation.cpp ${_cc_root}/src/serve/row_budget.cpp ${_cc_root}/src/serve/step_planner.cpp ${_cc_root}/src/spec/lookup/mtp_context_draft.cpp
+    ${_cc_root}/src/token_sampling.cpp ${_cc_root}/src/spec/verify/speculation_rng.cpp
+    ${_cc_root}/src/spec/verify/mtp_selection_transaction.cpp)  # shared window selection (sampled/constrained lanes)
 target_link_libraries(strix-cuda-qwen35-cohort PRIVATE strix_qwen35_cuda strix_spec)  # strix_spec: lane speculation
 if(MSVC)
     target_compile_options(strix-cuda-qwen35-cohort PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/EHsc,/Zc:preprocessor,/utf-8>)
@@ -290,19 +295,21 @@ if(BUILD_TESTING)
             target_compile_options(strix_lowprec_ref PRIVATE -fno-fast-math -ffp-contract=off)
         endif()
     endif()
-    foreach(_lp_case lowprec-gemm kv-q-read kv-q-resident row-weight)
+    foreach(_lp_case lowprec-gemm kv-q-read kv-q-resident row-weight kv-nvfp4-decode)
         if(_lp_case STREQUAL "lowprec-gemm")
             set(_lp_src ${_cc_root}/tests/cuda_lowprec_tests.cu)
         elseif(_lp_case STREQUAL "kv-q-read")
             set(_lp_src ${_cc_root}/tests/attn_core/kv_q_read_cuda.cu)
         elseif(_lp_case STREQUAL "kv-q-resident")
             set(_lp_src ${_cc_root}/tests/attn_core/kv_q_resident_cuda.cu)
+        elseif(_lp_case STREQUAL "kv-nvfp4-decode")
+            set(_lp_src ${_cc_root}/tests/cuda_core/kv_nvfp4_decode_cuda.cu)
         else()
             set(_lp_src ${_cc_root}/tests/cuda_core/row_weight_cuda.cu)
         endif()
         add_executable(strix-cuda-${_lp_case}-test ${_lp_src})
         target_link_libraries(strix-cuda-${_lp_case}-test PRIVATE strix_lowprec_ref)
-        if(_lp_case STREQUAL "kv-q-resident")
+        if(_lp_case STREQUAL "kv-q-resident" OR _lp_case STREQUAL "kv-nvfp4-decode")
             # The resident page fixture compares the paged reads with the incumbent prepared BF16 attention bodies.
             target_link_libraries(strix-cuda-${_lp_case}-test PRIVATE strix_cuda_core_kernels)
         endif()

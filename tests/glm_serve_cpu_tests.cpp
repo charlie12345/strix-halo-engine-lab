@@ -247,6 +247,8 @@ struct FakeEng {
     bool refuse_prefix = false, fail_prefix_restore = false;
     std::uint64_t snapshot_bound = sizeof(std::uint64_t), snapshot_copies = 0;
     std::uint64_t prefix_state_bound(std::uint64_t) const { return snapshot_bound; }
+    std::uint64_t prefix_pressure = 0;
+    std::uint64_t prefix_pressure_bytes() const { return prefix_pressure; }
     bool prefix_store_allowed(std::uint64_t) const { return !refuse_prefix; }
     std::vector<std::uint8_t> state_bytes_upto(std::uint32_t s, std::uint64_t p) {
         ++snapshot_copies;
@@ -1253,7 +1255,7 @@ void test_sampled_mtp_replay() {
         const bool threw = throws_with([&] { first = gs::replay(units, solo, pf, prompt, true, 2, 64, nullptr, choice); }, "");
         CHECK(!threw && first.size() == 1 && first[0] == gs::kPrefillPending);
     }
-    static_assert(gs::kControlVersion == 15);
+    static_assert(gs::kControlVersion == 16);
     std::printf("sampled MTP replay: flags and the lead's sampler reach the engine; unknown flags and engines refused\n");
 }
 
@@ -1870,6 +1872,27 @@ int main(int argc, char** argv) {
         CHECK(reply.lead_error.empty() && reply.follow_error.empty() && reply.driver_error.empty());
         CHECK(reply.stats.imports > 0 && reply.stats.prefix_hits == 0 && reply.stats.prefix_stores == 0 &&
               reply.stats.prefix_stores_reply == 0 && reply.stats.prefix_reply_skipped > 0);
+    }
+    {
+        Loopback lb;
+        gs::Channel c0(lb.side(0), 0), c1(lb.side(1), 1);
+        FakeEng e0(1), e1(1);
+        gs::PrefixCache k0(4096), k1(4096);
+        e1.prefix_pressure = 5ULL << 30;
+        gs::Control probe;
+        probe.cmd = static_cast<std::uint32_t>(gs::Cmd::prefix_pressure);
+        std::uint64_t lead_pressure = 0, follower_pressure = 0;
+        std::thread follower([&] {
+            const auto c = c1.exchange(gs::Control{});
+            std::vector<std::uint32_t> tokens;
+            (void)gs::replay(e1, c1, c, tokens, false, 1, 4096, &k1, {}, &follower_pressure);
+        });
+        (void)c0.exchange(probe);
+        std::vector<std::uint32_t> tokens;
+        (void)gs::replay(e0, c0, probe, tokens, true, 1, 4096, &k0, {}, &lead_pressure);
+        follower.join();
+        CHECK(lead_pressure == e1.prefix_pressure && follower_pressure == lead_pressure);
+        CHECK(c0.round() == 2 && c1.round() == 2);
     }
     // Missing peer key and a local restore exception must be observed on BOTH ranks before suffix collectives.
     for (const bool missing : {false, true}) {

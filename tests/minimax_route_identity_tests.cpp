@@ -51,6 +51,8 @@ std::uint64_t fingerprint(const fs::path& path) {
 // libraries remain under their own gates. Recursive rules fail closed on adds.
 struct ScopeRule { const char* dir; const char* prefix; bool recursive; const char* why; };
 constexpr ScopeRule scope_rules[] = {
+    {"tests/minimax/dspark", "", true, "MiniMax DSpark qualification"},
+    {"tools/minimax/dspark/ref", "", true, "MiniMax DSpark reference tools"},
     {"src/minimax", "", true, "strix_minimax_{engine,assets,defaults,session,serve,pfx,dspark,moe_opt_hip,model_description}"},
     {"src/moe_core", "", true, "shared MoE device core included by the MiniMax engine kernels"},
     {"src/cuda/models/minimax", "", true, "MiniMax RTX prefill (CUDA backend, was src/minimax/rtxpf/cuda)"},
@@ -59,6 +61,8 @@ constexpr ScopeRule scope_rules[] = {
     {"include/strix/minimax", "", true, "public headers of the strix_minimax_* libraries"},
     {"include/strix/session", "", true, "shared contracts and storage APIs consumed by MiniMax"},
     {"include/strix/serve", "session_runtime", false, "shared SessionRuntime API consumed by MiniMax"},
+    {"include/strix/serve", "cohort_", false, "shared cohort scheduler and request state APIs"},
+    {"src/serve", "cohort_", false, "shared cohort scheduler and request state"},
     {"src/session", "", true, "shared queue, storage, backend and prefix owners used by MiniMax"},
     {"apps", "minimax_", false, "strix-minimax-rank / strix-minimax-serve mains"},
     {"src", "minimax_", false, "strix_minimax_msa (minimax_msa.cpp, minimax_moe.cpp)"},
@@ -69,6 +73,26 @@ constexpr ScopeRule scope_rules[] = {
     {"include/strix", "bp_codec.", false, "header of bp_codec.cpp"},
 };
 constexpr const char* exact_scope_files[] = {
+    "src/spec/dspark/device/markov_cand_kernels.hpp",
+    "include/strix/qwen35/mtp/mtp_draft_discovery.hpp",
+    "include/strix/spec/draft/drafter_discovery.hpp",
+    "include/strix/spec/draft/speculation_default.hpp",
+    "include/strix/spec/verify/draft_verify_runner.hpp",
+    "include/strix/spec/verify/linear_verify_step.hpp",
+    "src/ernie/hip/dspark/ernie_dspark_binding.hpp",
+    "src/ernie/hip/dspark/ernie_dspark_device.hpp",
+    "src/spec/dspark/device/tap_mean_device.hpp",
+    "include/strix/spec/lookup/consensus_copy.hpp",
+    "src/spec/lookup/consensus_copy.cpp",
+    "include/strix/spec/lookup/context_proposer.hpp",
+    "src/spec/lookup/context_proposer.cpp",
+    "include/strix/spec/lookup/index.hpp",
+    "src/spec/lookup/index.cpp",
+    "include/strix/spec/selector/drafting.hpp",
+    "src/spec/selector/drafting.cpp",
+    "include/strix/spec/lane/propose_round.hpp",
+    "src/serve/cohort_decode.cpp",
+
     "src/core/cycle_pack.hip", "src/core/embed_splice.hip",
     "include/strix/prefill_headless.hpp",
     "include/strix/pinned_host.hpp", "include/strix/lever.hpp", "src/dist_communicator.cpp",
@@ -77,11 +101,15 @@ constexpr const char* exact_scope_files[] = {
     "src/core/fma_rows_chunked.hpp", "src/core/fma_rows_chunked_view.hpp", "src/core/pointwise.hpp",
     "cmake/StrixSession.cmake", "include/strix/serve/engine.hpp",
     "src/serve/engine.cpp", "src/serve/session_runtime.cpp",
+    "include/strix/serve/replicated_cohort.hpp", "src/serve/replicated_cohort.cpp",
+    "include/strix/dist/deadline.hpp", "include/strix/weight/shard_integrity.hpp",
+    "src/weight/posix_read.hpp", "src/weight/readers/pack_integrity.hpp",
+    "src/weight/readers/pack_safetensors.hpp", "src/weight/readers/posix_safetensors.hpp",
     "include/strix/model_data/minimax_m3_1_flash.hpp", "models/minimax-m3.1-flash.toml",
-    "include/strix/serve/lane_speculation.hpp", "src/serve/lane_speculation.cpp",
-    "include/strix/spec/arm_selector.hpp", "include/strix/spec/block_drafter.hpp",
-    "include/strix/spec/block_setup.hpp", "include/strix/spec/greedy_prefix.hpp",
-    "include/strix/spec/pair_round.hpp", "src/spec/arm_selector.cpp", "src/spec/block_drafter.cpp"};
+    "include/strix/spec/lane/lane_speculation.hpp", "src/spec/lane/lane_speculation.cpp",
+    "include/strix/spec/selector/arm_selector.hpp", "include/strix/spec/block/block_drafter.hpp",
+    "include/strix/spec/selector/block_setup.hpp", "include/strix/spec/verify/greedy_prefix.hpp",
+    "include/strix/spec/verify/pair_round.hpp", "src/spec/selector/arm_selector.cpp", "src/spec/block/block_drafter.cpp"};
 void source_coverage(const fs::path& source_root = fs::path(STRIX_ROUTE_SOURCE_DIR)) {
     const fs::path root = source_root;
     std::set<std::string> found, expected;
@@ -472,6 +500,12 @@ void refreshed_selector_proofs() {
         {"prefill-pipe-tail", "src/minimax/moe/mmx_prefill.hip", "v == 1U ? 0x7FU : v >> 1U"},
         {"serve-conversation", "src/minimax/serve/minimax_lead.hpp", R"(flag("STRIX_MM_SERVE_CONVERSATION", false, strix::EnvFlagMatch::exact))"},
         {"serve-conversation", "src/minimax/serve/serve_runtime.cpp", "eng.set_unaligned_resume(conversation_agreed)"},
+        // Default by slot count: one slot keeps the private lead (its lane speculator), two or more take the shared route.
+        {"serve-cohort", "src/minimax/serve/serve_runtime.cpp", R"(flag("STRIX_MM_SERVE_COHORT", cohort::default_route(slots), strix::EnvFlagMatch::exact))"},
+        {"serve-cohort", "src/minimax/serve/minimax_cohort.hpp", "default_route(std::uint32_t slots) noexcept { return slots >= 2U; }"},
+        {"serve-cohort", "src/minimax/serve/minimax_control.hpp", "(hello.pflags & peer.pflags & kHelloCohortVote) != 0"},
+        {"serve-cohort", "src/minimax/serve/serve_runtime.cpp", "cohort_route = refused == nullptr;"},
+        {"serve-cohort-prefix", "src/minimax/serve/serve_runtime.cpp", "cohort_route && prefix_agreed ? eng.prefill_reuse_rows() : 0U"},
         {"serve-token-memo", "src/minimax/serve/minimax_api.cpp", "TokenMemo::enabled_by_default()"},
         {"serve-token-memo", "src/minimax/serve/minimax_api.cpp", "tokenizer->encode_marked(tail,true,marks)"},
         // Both pair entry points agree through the shared pair hello, which carries the route and profile fingerprints.
@@ -555,7 +589,7 @@ int main(int argc, char** argv) {
         require(argc == 1 || (argc == 2 && (mode == "--require-identity" || mode == "--audit-sources")) ||
                 (argc == 3 && mode == "--audit-sources"),
                 "usage: [--require-identity | --audit-sources [source-root]]");
-        // Source fingerprints are an audit aid, not a CI gate: any edit to a MiniMax source would fail them.
+        // The source gate also runs independently of native identity qualification.
         if (argc >= 2) source_coverage(argc == 3 ? fs::path(argv[2]) : fs::path(STRIX_ROUTE_SOURCE_DIR));
         selector_boundary_proofs();
         refreshed_selector_proofs();

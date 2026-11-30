@@ -162,20 +162,22 @@ void fixture(kv::Form form, unsigned dims, unsigned heads, bool native, cudaStre
     check(cudaGraphDestroy(graph));
 }
 
-void bf16_position_parity(cudaStream_t stream) {
+void bf16_position_parity(cudaStream_t stream, bool wide) {
     namespace core = strix::cuda_core;
-    constexpr core::AttentionDims dims{3U, 1U, 128U, 0.125F, 384U};
-    constexpr unsigned rows = 258U, start = 256U, chunk = rows - start, window = 64U;
-    const auto slab = *strix::session::resident_kv_slab_layout(kv::Form::bf16, {dims.kv_heads, dims.head_dim}, 128U, 3U);
+    constexpr core::AttentionDims dims{3U, 1U, 128U, 0.125F, 768U};
+    constexpr unsigned start = 256U, pages_count = dims.max_positions / 128U;
+    const unsigned rows = wide ? 641U : 258U, chunk = rows - start, window = wide ? 0U : 64U;
+    const auto slab = *strix::session::resident_kv_slab_layout(kv::Form::bf16, {dims.kv_heads, dims.head_dim},
+                                                             128U, pages_count);
     Managed<std::byte> physical(static_cast<std::size_t>(slab.bytes));
-    Managed<std::uint32_t> pages(3U), position(1U);
+    Managed<std::uint32_t> pages(pages_count), position(1U);
     Managed<std::uint64_t> generation(1U);
     Managed<pack::Lane> append(1U);
     Managed<lp::kv_q::Lane> request(1U);
     Managed<unsigned> failure(1U);
     Managed<float> keys(rows * dims.head_dim), values(rows * dims.head_dim);
     Managed<__nv_bfloat16> legacy_k(dims.max_positions * dims.head_dim), legacy_v(dims.max_positions * dims.head_dim);
-    constexpr auto outputs = chunk * dims.heads * dims.head_dim;
+    const auto outputs = chunk * dims.heads * dims.head_dim;
     Managed<float> q(outputs), old_output(outputs), paged_output(outputs), sinks(chunk * dims.heads);
     for (unsigned i = 0; i < rows * dims.head_dim; ++i) {
         keys.data[i] = static_cast<float>(static_cast<int>(i % 97U) - 48) * 0.004F;
@@ -184,9 +186,7 @@ void bf16_position_parity(cudaStream_t stream) {
     for (unsigned i = 0; i < outputs; ++i)
         q.data[i] = static_cast<float>(static_cast<int>(i % 47U) - 22) * 0.016F;
     std::fill_n(sinks.data, chunk * dims.heads, -0.5F);
-    pages.data[0] = 2U;
-    pages.data[1] = 0U;
-    pages.data[2] = 1U;
+    for (unsigned i = 0; i < pages_count; ++i) pages.data[i] = (i + 2U) % pages_count;
     *generation.data = 1U;
     *position.data = start;
     lp::KvQReadArgs args{};
@@ -196,11 +196,11 @@ void bf16_position_parity(cudaStream_t stream) {
     args.query_heads = dims.heads;
     args.query_rows = chunk;
     args.query_position = start;
-    args.kv_position = start - window + 1U;
+    args.kv_position = window == 0U ? 0U : start - window + 1U;
     args.kv_rows = rows - args.kv_position;
     args.window = window;
     args.softmax_scale = dims.scale;
-    slab.bind_read(args, physical.data, pages.data, 0U, 3U);
+    slab.bind_read(args, physical.data, pages.data, 0U, pages_count);
     *request.data = {args, {{}, {sinks.data, dims.heads}}, 1U};
     *append.data = {keys.data, values.data, args.selection, 0U, 1U, rows, true};
     pack::PackProgram writer;
@@ -218,6 +218,11 @@ void bf16_position_parity(cudaStream_t stream) {
     require(*failure.data == 0U && std::memcmp(paged_output.data, old_output.data, outputs * sizeof(float)) == 0,
             "BF16 paged prefill changed output bits");
 
+    if (wide) {
+        std::printf("BF16 paged prefill four-stage %d longest-first %d\n",
+                    static_cast<int>(prefill.four_stage()), static_cast<int>(prefill.longest_first()));
+        return;
+    }
     request.data->read.query_rows = 1U;
     const auto split_bytes = core::paged_bf16_split_workspace_bytes(dims, 1U);
     const auto old_bytes = core::decode_split_workspace_bytes(dims, window);
@@ -246,6 +251,7 @@ int main() {
         fixture(kv::Form::e4m3_e8m0_g32, 128U, 3U, native, stream);
         fixture(kv::Form::nvfp4_g16_row, 256U, 6U, native, stream);
     }
-    bf16_position_parity(stream);
+    bf16_position_parity(stream, false);
+    bf16_position_parity(stream, true);
     check(cudaStreamDestroy(stream));
 }

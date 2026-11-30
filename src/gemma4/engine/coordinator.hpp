@@ -1,5 +1,7 @@
 #pragma once
 
+#include "strix/session/prompt_windows.hpp"
+
 #include "gemma4/contracts/g4_types.hpp"
 #include "gemma4/dflash/dflash.hpp"
 #include "auto_policy.hpp"
@@ -31,8 +33,7 @@ namespace strix::gemma4::engine {
 // prefill_rows. 0 = none left. The two-node route (pair.hpp) schedules its stage A with the same rule.
 [[nodiscard]] inline std::size_t prompt_chunk_rows(std::size_t prompt, std::size_t processed, std::uint64_t position,
                                                   std::size_t chunk) {
-    if (!chunk || processed+1+8 >= prompt) return 0;
-    return std::min<std::size_t>(prompt-1-processed, chunk-position%chunk);
+    return session::prompt_windows::next_aligned_chunk(prompt, processed, position, chunk, 8, 1);
 }
 class StreamState {
 public:

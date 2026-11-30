@@ -293,6 +293,43 @@ std::size_t apply(Planner& p) {
     return mv.size();
 }
 
+void test_weighted_histogram() {
+    ModelBytes m = small_model();
+    m.top_k = 2;
+    PlannerConfig cfg;
+    cfg.promotion_budget_bytes = m.expert_bytes[0];
+    std::uint32_t counts[16]{};
+    counts[0] = 1;
+    counts[3] = 4;
+    counts[5] = 3;
+    Planner legacy(m, 1, cfg), binary(m, 1, cfg), weighted(m, 1, cfg);
+    const std::uint32_t ids[]{0, 3, 5};
+    legacy.observe(0, ids, 3U);
+    binary.observe_counts(0, counts, false);
+    weighted.observe_counts(0, counts, true);
+    legacy.end_step();
+    binary.end_step();
+    weighted.end_step();
+    REQUIRE(legacy.plan().size() == 1 && binary.plan().size() == 1 && weighted.plan().size() == 1);
+    if (legacy.plan().empty() || binary.plan().empty() || weighted.plan().empty()) return;
+    REQUIRE(legacy.plan()[0].expert == binary.plan()[0].expert && binary.plan()[0].expert == 0);
+    REQUIRE(weighted.plan()[0].expert == 3);
+    REQUIRE(receipt_json(legacy.receipt()) == receipt_json(binary.receipt()));
+    REQUIRE(weighted.receipt().active_bytes == binary.receipt().active_bytes);
+    weighted.commit(weighted.plan()[0]);
+    // One rare hit is enough to protect the resident even after a stronger competing demand.
+    counts[0] = 16;
+    counts[3] = 1;
+    counts[5] = 15;
+    weighted.observe_counts(0, counts, true);
+    weighted.end_step();
+    REQUIRE(weighted.plan().empty() && weighted.receipt().hit_bytes == m.expert_bytes[0]);
+    const std::uint32_t zero[16]{};
+    weighted.observe_counts(0, zero, true);
+    weighted.end_step();
+    REQUIRE(weighted.receipt().hit_bytes == m.expert_bytes[0]);
+}
+
 void test_planner() {
     PlannerConfig cfg;
     cfg.upload_bytes_per_step = 1ull << 30;
@@ -442,6 +479,7 @@ int main() try {
     test_resolve();
     test_flags();
     test_planner();
+    test_weighted_histogram();
     test_explicit_promotion_budget();
     if (failures) {
         std::cerr << failures << " residency check(s) failed\n";

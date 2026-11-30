@@ -37,7 +37,9 @@ public:
     // drafter binds (hidden width, embedding vocabulary, tap visits in the tap plane's order), else the reason.
     [[nodiscard]] static std::string problem(const std::filesystem::path& dir) {
         try {
-            const auto c = spec::dflash::load_config(dir);
+            std::error_code error;
+            const auto c = std::filesystem::is_regular_file(dir, error)
+                ? spec::dflash::open_asset(dir).config : spec::dflash::load_config(dir);
             if (c.hidden != kHiddenWidth) return "hidden width differs from the target";
             if (c.mask_token >= kVocabulary || c.vocab < kOutputVocabulary) return "vocabulary differs from the target";
             if (!std::ranges::equal(c.target_layers, MiniDSparkTapPlan::visits)) return "tap visits differ from the tap plan";

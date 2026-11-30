@@ -196,11 +196,13 @@ inline constexpr std::string_view kMiniScreenedHead = "inkling2-mini-screened-he
 // one pitched rows head (project_head_rows: the head read once, every row on its one-row body), attends its rows in one
 // lanes launch set (each row at its own position with its one-row decode geometry), and records its convolution inputs
 // (the shared session tape), so a partial commit rebuilds the histories by copies instead of replaying the kept rows.
-// Off in every tier (builtin 0: per-row head launches, per-row attention launches, replayed partial commits); CUDA
-// declines it. Select it with STRIX_INK_VERIFY_ROWS=1 (any profile), through the one resolver the CLI, the gate and the
-// server share; a distinct identity until device identity (scores, picks and continuation after a partial commit
-// bitwise the incumbent) makes it a default. Value 2 adds the lanes pick: greedy picks whose scores nobody reads (verify
-// windows, served cohorts whose groups declare no score read) take the lanes form of the EXACT screened head (BF16).
+// Builtin 0 (per-row head launches, per-row attention launches, replayed partial commits); a speculating run takes level
+// 1 regardless (mini_speculation_verify_rows). CUDA declines it. Value 2 adds the lanes pick: greedy picks whose scores
+// nobody reads (verify windows, served cohorts whose groups declare no score read) take the lanes form of the EXACT
+// screened head (BF16). Level 2 is the EXACT default since the gfx1151 identity + timing receipt in the row;
+// STRIX_INK_VERIFY_ROWS=0 / 1 restores the incumbent, through the one resolver the CLI, the gate and the server share.
+// FAST / TURBO keep builtin 0 until the two sealed CUDA promotions (data/profile/promotion-receipts.json) are re-captured:
+// their keys spell every lever of this table at its FAST value (inkling2-mini-verify-rows@1=0{v1}).
 inline constexpr std::string_view kMiniVerifyRows = "inkling2-mini-verify-rows@1";
 // Exact lever, builtin auto: the default of every tier, and the legacy identity (omit_builtin_fingerprint: only an explicit
 // off is fingerprinted; receipts in its source). Greedy speculation, exact by construction (a drafted row is committed
@@ -280,7 +282,7 @@ inline constexpr std::array<profile::Lever, 20> kMiniLevers{{
                "to the held-back route; HIP: ink_fix2 t1 server ids == CLI 128/128; gfx1151 served EXACT prefill, 1 slot, "
                "held-back -> this route (served receipts S1/S2): 1K 582 -> 1,590, 8K 580 -> 2,203, 32K 543 -> 1,942, 58K 515 -> "
                "1,661 tok/s, ids equal at the five lengths",
-     .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "v1"}}}},
+     .identity = {{{"0", "v1"}, {"1", "v1"}}}},
     {.name = kMiniScreenedHead, .env = "STRIX_INK_SCREENED_HEAD", .option = "",
      .value = {"1", "1", "1", ""}, .builtin = "0",
      .kind = profile::Kind::exact, .ready = {true, true, true, true},
@@ -296,11 +298,15 @@ inline constexpr std::array<profile::Lever, 20> kMiniLevers{{
                "slower than FAST at B=1 with the screened BF16 head, within noise at C8 / C16",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "v1"}}}},
     {.name = kMiniVerifyRows, .env = "STRIX_INK_VERIFY_ROWS", .option = "",
-     .value = {"", "", "", ""}, .builtin = "0",
-     .kind = profile::Kind::exact, .ready = {}, .runnable = {true, true, true, true}, .target = "1", .off = "0",
-     .source = "awaits device identity on the landing head (verify score rows, picks and the continuation after a "
-               "partial commit bitwise the per-row incumbent, BF16 and Q8_0 heads); HIP only",
-     .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "v1"}}}},
+     .value = {"2", "", "", ""}, .builtin = "0",
+     .kind = profile::Kind::exact, .ready = {true, false, false, false}, .runnable = {true, true, true, true},
+     .target = "2", .off = "0",
+     .source = "gfx1151 EXACT CLI identity + timing (ink_hip t2/t3, 2026-11-29, integ build 99e3f969): greedy ids of "
+               "levels 0 / 1 / 2 / 2 + DFlash 2 equal to --speculation off on prose 128 + 128, code chat 47 + 128 and "
+               "prose 8,192 + 64 (15 arms); decode tok/s level 0 -> 2: prose 42.4 -> 44.4, code 32.4 -> 34.2, 8K "
+               "49.0 -> 49.2 (fewer multi-row windows); the lanes pick reads the 474 MiB screen plane once per window "
+               "instead of the 0.93 GB BF16 head per row group (4.1 ms each); HIP only (CUDA declines)",
+     .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "v1"}, {"2", "v1"}}}},
     {.name = kMiniSpeculation, .env = "STRIX_INK_SPECULATION", .option = "",
      .value = {"", "", "", ""}, .builtin = "auto",
      .kind = profile::Kind::exact, .ready = {}, .runnable = {true, true, true, true},
@@ -324,7 +330,7 @@ inline constexpr std::array<profile::Lever, 20> kMiniLevers{{
     {.name = kMiniLowBitHead, .env = "STRIX_INK_LOWBIT_HEAD", .option = "",
      .value = {"", "sp4t-attn", "", ""}, .builtin = "0", .kind = profile::Kind::bit_changing,
      .ready = {false, true, false, true}, .runnable = {false, true, false, true}, .target = "sp4t-attn", .off = "0",
-     .source = "FAST (TURBO inherits) in the decode regimes of its kMiniLadder rows (one lane, 916..2141 resident positions; elsewhere the tier below), HIP gfx1151 only: SP4 fixed-table attention projections + head, decode-only "
+     .source = "FAST (TURBO inherits) in the decode regimes of its kMiniLadder rows (one lane, 175..32,832 resident positions; elsewhere the tier below), HIP gfx1151 only: SP4 fixed-table attention projections + head, decode-only "
                "(BF16 image prefills), governed pack beside the model (kMiniSp4AttnPackFile, pinned identity). Device "
                "gate v2 decode 2026-11-26, 39 held-out windows / 2457 rows, 8K / 32K / 64K: FAST PASS (KL 0.00207, "
                "top-1 0.981, dNLL -0.00014; 0 windows FAIL). CLI B=1 FAST with speculation, same binary, 6 prompts "
@@ -383,17 +389,21 @@ inline constexpr std::string_view kMiniIu4GateLow =
 // FAST decode timing of the SP4 attention + head arm (sp4t-attn) on gfx1151: serial CLI, one lane, 256 generated tokens,
 // FAST with speculation, same binary, ABBA, the arm against the FAST builtin (BF16 attention + head). Regime context = the
 // instance's resident positions (WeightLoadExtent: prompt + generated), the value the command line and the server resolve
-// with (mini_decode_lowbit_head). Measured ends: 916 / 922 positions (prompts of 660 / 666 tokens: code 0.95x, two prose
-// 1.20x / 1.13x, geometric mean 1.088x) and 2,135 / 2,141 (prompts of 1,879 / 1,885: 1.37x / 1.28x / 1.27x, 1.306x);
-// plain decode (no speculation) 1.18x at both ends. The band takes the lower end, rounded down, with a 3 % noise margin
-// (largest arm spread). Contexts outside 916..2141 positions and more than one lane (served 8 / 16 slots: one sample,
+// with (mini_decode_lowbit_head). First receipt (2026-11-27, 256 tokens): 916 / 922 positions (prompts of 660 / 666
+// tokens: code 0.95x, two prose 1.20x / 1.13x, geometric mean 1.088x) and 2,135 / 2,141 (prompts of 1,879 / 1,885:
+// 1.37x / 1.28x / 1.27x, 1.306x); plain decode (no speculation) 1.18x at both ends. Extension (ink_hip t4/t5,
+// 2026-11-29, integ build 99e3f969, 128 / 64 tokens, speculation ABBA, plain AB): 175 positions (code chat 47 + 128):
+// 1.20x / plain 1.18x; 256 (prose 128 + 128): 1.04x / 1.18x; 8,320 (prose 8,192 + 128): 1.157x / 1.167x; 32,832
+// (that prose four times + 64): 1.084x / 1.144x. The row states the lowest arm (1.04x) with a 3 % noise margin (largest
+// arm spread). Fewer than 175 or more than 32,832 positions and more than one lane (served 8 / 16 slots: one sample,
 // 1.05x / 1.04x) are unmeasured and keep the tier below.
 inline constexpr std::string_view kMiniSp4AttnDecodeReceipt =
     "sp4t-attention-head-v1 decode timing, gfx1151, CLI one lane, FAST + speculation ABBA vs FAST builtin, 256 tokens, "
-    "prompts of 660 / 666 / 1,879 / 1,885 tokens (resident positions 916..2,141)";
+    "prompts of 660 / 666 / 1,879 / 1,885 tokens (resident positions 916..2,141); extension ink_hip t4/t5 (175 / 256 / "
+    "8,320 / 32,832 positions, speculation ABBA + plain AB, lowest arm 1.04x)";
 inline constexpr std::string_view kMiniSp4AttnGate =
     "Gate v2 decode 2026-11-26, 39 held-out windows / 2,457 rows at 8K / 32K / 64K contexts: FAST PASS (KL 0.00207, "
-    "top-1 0.981, dNLL -0.00014, 0 windows FAIL). The 916..2,141-position band reuses this gate: the arm's per-row "
+    "top-1 0.981, dNLL -0.00014, 0 windows FAIL). The band's positions below 8K reuse this gate: the arm's per-row "
     "weight error does not depend on the context; no window of that length was scored.";
 // FAST decode band of the CUDA decode attention split (kMiniDecodeSplit) on sm_120 (RTX PRO 6000): the sealed promotion
 // inkling2-mini-cuda-decode-split-fast (data/profile/promotion-receipts.json, tools/strix-gate/promote.py). Serial CLI,
@@ -412,9 +422,9 @@ inline constexpr std::string_view kMiniSp4AttnGate =
 // 8,192 rows), longer ones, more lanes and the server keep the tier below.
 inline constexpr std::array<profile::LadderRow, 6> kMiniLadder{{
     {.lever = kMiniLowBitHead, .value = "sp4t-attn", .tier = profile::Name::fast, .phase = profile::Phase::decode,
-     .device = "gfx1151", .min_context = 916, .max_context = 2141, .min_lanes = 1, .max_lanes = 1,
-     .speedup = 1.08, .noise = 0.03, .receipt = kMiniSp4AttnDecodeReceipt, .identity = "sp4t-attention-head-v1",
-     .band_bound = true, .band_evidence = {{916, 922, 2135, 2141}, {}, kMiniSp4AttnGate}},
+     .device = "gfx1151", .min_context = 175, .max_context = 32832, .min_lanes = 1, .max_lanes = 1,
+     .speedup = 1.04, .noise = 0.03, .receipt = kMiniSp4AttnDecodeReceipt, .identity = "sp4t-attention-head-v1",
+     .band_bound = true, .band_evidence = {{175, 256, 8320, 32832}, {}, kMiniSp4AttnGate}},
     {.lever = kMiniMoeW4a4, .value = "iu4", .tier = profile::Name::turbo, .phase = profile::Phase::prefill,
      .device = "gfx1151", .min_context = 1143, .max_context = 4306, .min_lanes = 1, .max_lanes = 1,
      .speedup = 1.117, .noise = 0.01, .receipt = kMiniIu4PrefillLowReceipt, .identity = "v1", .band_bound = true,
@@ -432,8 +442,24 @@ inline constexpr std::array<profile::LadderRow, 6> kMiniLadder{{
 }};
 
 // The lever table must stay bound here: an unbound row is never resolved, so its switch is silently ignored.
+inline constexpr std::string_view kMiniPackedVariant = "inkling2-mini-moe-packed";
+inline constexpr std::string_view kMiniScreenedVariant = "inkling2-mini-cuda-screened-head";
+inline constexpr std::string_view kMiniServedPrefillVariant = "served-cli-prefill";
+inline constexpr std::array<profile::IdentityVariant, 3> kMiniVariants{{
+    {kMiniServedPrefillVariant, 1, "use the command-line prefill chunk and prompt-tail rule for serving",
+     "the command-line prefill route", "hip,cuda", {true, true, true, true}, true, {}, {},
+     "served and command-line prompt-route parity fixtures"},
+    {kMiniPackedVariant, 1, "run served MoE decode through the packed row form",
+     "each lane's lone packed decode", "hip", {true, true, true, true}, true, "--packed-decode", "packed_decode",
+     "HIP BF16 packed-cohort fixture with C17 and C34"},
+    {kMiniScreenedVariant, 1, "use the screened head for greedy picks without full score reads",
+     "full-head argmax and score rows", "cuda", {true, true, true, true}, true, "--screened-head", "screened_head",
+     "CUDA screened-score decoder fixture"},
+}};
+static_assert(profile::valid_variants(kMiniVariants, kMiniLevers));
+
 inline constexpr profile::Engine kMiniProfile{
-    "inkling2-mini", "", kMiniLevers, false, "inkling2-mini-turbo-v1", {}, {}, kMiniLadder,
+    "inkling2-mini", "", kMiniLevers, false, "inkling2-mini-turbo-v1", {}, kMiniVariants, kMiniLadder,
 };
 
 // The image recipe applies only to a request with image input. The text resolution (resolve_mini_profile, shared by

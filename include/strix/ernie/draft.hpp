@@ -19,7 +19,7 @@ inline constexpr std::array<std::string_view, 2> dspark_target_weights{
     draft_tensors::embedding, draft_tensors::head};
 
 inline constexpr spec::DraftDecl dspark_declaration{
-    .id = draft_data::speculation::block_arm,
+    .id = draft_data::drafter::policy::block_arm,
     .kind = spec::DraftKind::block,
     .tensors = draft_tensors::drafter_prefix,
     .feed = "post_mhc_stream_mean",

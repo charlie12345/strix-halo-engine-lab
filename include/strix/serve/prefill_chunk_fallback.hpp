@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -14,6 +15,28 @@
 #include "strix/device_allocation_error.hpp"
 
 namespace strix::serve {
+
+struct PrefillChunkLadder {
+    std::array<std::uint32_t, 3> rows{};
+    std::size_t count = 0;
+
+    [[nodiscard]] constexpr std::span<const std::uint32_t> view() const noexcept {
+        return {rows.data(), count};
+    }
+};
+
+// A zero fallback fixes the primary chunk. Otherwise, try the fallback and
+// then the incumbent wherever they strictly lower the preceding candidate.
+[[nodiscard]] constexpr PrefillChunkLadder prefill_chunk_ladder(
+    std::uint32_t primary, std::uint32_t fallback, std::uint32_t incumbent) noexcept {
+    PrefillChunkLadder ladder;
+    ladder.rows[ladder.count++] = primary;
+    if (fallback == 0U) return ladder;
+    if (fallback < primary) ladder.rows[ladder.count++] = fallback;
+    if (incumbent < ladder.rows[ladder.count - 1U]) ladder.rows[ladder.count++] = incumbent;
+    return ladder;
+}
+
 
 // Loads a decoder at `chunk` rows. When the chunk is the family's implicit default (not set by the user) and the load
 // fails with a typed device allocation failure (strix::DeviceAllocationError, thrown only for an out-of-memory status of

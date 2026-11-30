@@ -258,6 +258,18 @@ __global__ void __launch_bounds__(128) grouped_kernel(Group g, const float* x, u
     body<Rows, T, Format, Ep>(g.w[projection], g.w[projection], x, g.out[projection], nrows, block);
 }
 
+// Grid y assigns each activation row its own copy of the incumbent one-row body.
+template <Epilogue Ep>
+__global__ __launch_bounds__(128) void bf16_row_grid_kernel(TightGroup g, const float* x) {
+    unsigned projection = 0U;
+    std::uint32_t block = 0U;
+    decode::locate(g.blocks.first, g.blocks.count, blockIdx.x, projection, block);
+    const auto w = g.w[projection];
+    const auto row = static_cast<std::size_t>(blockIdx.y);
+    body<1U, 1U, weight_decode::Format::bf16, Ep>(
+        w, w, x + row * w.inputs, g.out[projection] + row * w.outputs, 1U, block);
+}
+
 // Slot rows (MoE experts selected on the device): launch (slot, projection) pairs, one decode row per slot, each with
 // the incumbent Rows 1 tight-row body, so every stored value has the bits of its own enqueue_tight_rows call (and of any
 // row-bucket launch: per-row results are bucket-independent). Slot s runs the matrix table[p][experts[s]] (a device table
@@ -394,7 +406,7 @@ inline void launch_bf16_tight_rows(View w, const float* input, float* output, un
     launch_tight_rows<Rows, weight_decode::Format::bf16, RoundBf16>(w, input, output, rows, stream);
 }
 
-template <unsigned Rows, bool RoundBf16 = false>
+template <unsigned Rows, bool RoundBf16 = false, bool RowGrid = false>
 inline hipError_t launch_bf16_tight_rows_group(const View* w, float* const* output, unsigned count,
                                                const float* input, unsigned rows, hipStream_t stream) {
     constexpr unsigned tile = kTightTile<Rows>;
@@ -408,8 +420,13 @@ inline hipError_t launch_bf16_tight_rows_group(const View* w, float* const* outp
         outputs[p] = w[p].outputs;
     }
     if (!plan_tight_blocks(outputs, count, 4U * tile, group.blocks)) return hipErrorInvalidValue;
-    grouped_kernel<Rows, tile, weight_decode::Format::bf16, epilogue, TightGroup>
-        <<<group.blocks.first[count], 128, 0, stream>>>(group, input, rows);
+    if constexpr (RowGrid) {
+        static_assert(Rows == 1U && !RoundBf16);
+        bf16_row_grid_kernel<epilogue><<<dim3(group.blocks.first[count], rows), 128, 0, stream>>>(group, input);
+    } else {
+        grouped_kernel<Rows, tile, weight_decode::Format::bf16, epilogue, TightGroup>
+            <<<group.blocks.first[count], 128, 0, stream>>>(group, input, rows);
+    }
     return hipGetLastError();
 }
 

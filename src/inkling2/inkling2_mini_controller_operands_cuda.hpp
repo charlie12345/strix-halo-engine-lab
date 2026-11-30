@@ -15,9 +15,9 @@ inline MiniControllerDenseLaunch enqueue_controller_dense(const MiniControllerCe
                                                          unsigned width, unsigned rows,
                                                          std::span<const core::Bf16RowProjection> projections,
                                                          cudaStream_t stream, cuda_core::BigCtx* context,
-                                                         core::Bf16Operand declared) {
+                                                         core::Bf16Operand declared, bool wide_short_rows = false) {
     const auto operand = certificate.route(declared);
     return {cuda_core::enqueue_bf16_dense_rows(input, width, rows, projections, stream, cuda_core::DenseArith::mma3,
-                                              context, nullptr, operand), operand};
+                                              context, nullptr, operand, nullptr, wide_short_rows), operand};
 }
 }  // namespace strix::inkling2

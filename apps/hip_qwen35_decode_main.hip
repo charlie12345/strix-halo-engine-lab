@@ -36,10 +36,12 @@
 #include "strix/pair/split_plan.hpp"
 #include "strix/pair/tp_inputs.hpp"
 #include "strix/qwen35/hip_engine.hpp"
+#include "strix/core/loop_adapter_file.hpp"
+#include "strix/core/loop_spec.hpp"
+#include "strix/profile/loop.hpp"
 #include "strix/qwen35/prefill_windows.hpp"
 #include "strix/profiles/qwen_dense_hip.hpp"
 #include "strix/qwen35/hip_spec_defaults.hpp"
-#include "strix/session/checkpoint_io.hpp"
 #include "strix/session/state_image.hpp"
 #include "strix/spec/engine_target.hpp"
 #include "strix/spec/declared_arms.hpp"
@@ -103,6 +105,10 @@ int main(int argc, char** argv) try {
     double tp_gap_us = -1.0;       // --tp-gap-us: measured host gap per join of the staged route (a receipt value); < 0 = unknown
     bool tp_force = false;
     std::string state_in, state_out;  // --state-in / --state-out: prompt state image (strix/session/state_image.hpp)
+    // Looped depth: --loop off|N|auto (env STRIX_LOOP) over the [loop] section of --loop-spec MODEL.toml, the adapter
+    // sidecar --loop-adapter FILE (default: the [loop.adapter] file beside the GGUF), --loop-think OPEN,CLOSE token ids
+    // of the thinking block (the extrapolation runs on its rows; none without them).
+    std::string loop_text, loop_spec_path, loop_adapter_path, loop_think;
     hip_profile::KvFlags kv_flags;  // --kv / --decode-attn (hip_profile::resolve_decode_kv)
     for (std::size_t i = 0; i < args.size(); ++i) {
         const auto& a = args[i];
@@ -151,6 +157,10 @@ int main(int argc, char** argv) try {
         // windows are batch-invariant in EXACT, so the continued run is the uninterrupted one. One rank, no MTP, one pass.
         else if (a == "--state-in") state_in = next();
         else if (a == "--state-out") state_out = next();
+        else if (a == "--loop") { loop_text = next(); (void)strix::profile::loop::parse_value_text(loop_text); }
+        else if (a == "--loop-spec") loop_spec_path = next();
+        else if (a == "--loop-adapter") loop_adapter_path = next();
+        else if (a == "--loop-think") loop_think = next();
         else throw std::invalid_argument("unknown flag " + a);
     }
     // The profile resolves for this run (before load): prompt length, device class and product, the IU4 pack, one rank.
@@ -177,10 +187,31 @@ int main(int argc, char** argv) try {
     // --tp-rank splits only the decode: every rank prefills the whole prompt alone first (enable_tp after the prompt).
     const auto profile = hip_profile::resolve_prefill(hip_profile::App::decode, profile_inputs, pf, HipEngine::max_rows(),
                                                       {true, iu4_pack});
-    if (hip_profile::finish(hip_profile::App::decode, profile, inspect)) return 0;
-    hip_profile::apply_window(hip_profile::App::decode, profile, pf);  // the window the profile applied runs
+    if (tp_rank >= 0 && (kv_flags.bf16_tail || kv_flags.kv.value == strix::session::kv_precision::Precision::k8v4))
+        throw std::invalid_argument("--kv-bf16-tail and --kv k8v4 require single-device split-K decode");
     const auto decode_kv = hip_profile::resolve_decode_kv(profile.profile, kv_flags);
+    const bool inspect_kv = kv_flags.kv.given() || kv_flags.bf16_tail || kv_flags.walk != hip_profile::DecodeWalk::tier;
+    if (hip_profile::finish(hip_profile::App::decode, profile, inspect, inspect_kv ? &decode_kv.kv : nullptr)) return 0;
+    hip_profile::apply_window(hip_profile::App::decode, profile, pf);  // the window the profile applied runs
     strix::session::kv_precision::emit_receipt(decode_kv.kv, stdout);
+    // Looped depth: one resolver with the launchers (strix/profile/loop.hpp); this engine executes a depth != native
+    // only with the adapter loaded (HipEngine::load_loop_adapter below), one rank, no MTP, no state image.
+    std::optional<strix::profile::loop::Decision> loop;
+    strix::core::LoopSpec loop_spec;
+    if (!loop_spec_path.empty()) {
+        loop_spec = strix::core::loop_spec(strix::model_description::load(loop_spec_path));
+        loop = loop_text.empty() ? strix::profile::loop::from_environment(loop_spec, profile.profile)
+                                 : strix::profile::loop::resolve(loop_spec, profile.profile, loop_text.c_str(), nullptr);
+    } else if (!loop_text.empty() && loop_text != "off" && loop_text != "1") {
+        throw std::invalid_argument("--loop " + loop_text + " needs --loop-spec MODEL.toml (its [loop] section)");
+    }
+    const bool looped = loop && loop->changes_schedule();
+    if (looped) {
+        if (tp_rank >= 0 || !state_in.empty() || !state_out.empty())
+            throw std::invalid_argument("--loop: one rank, no --state-in / --state-out (the state image holds the stock layers)");
+        if (loop_spec.adapter.empty()) throw std::invalid_argument("--loop: the [loop] section declares no adapter");
+        spec_args.mtp = "off";  // the drafter is calibrated per depth; the spec line below reports it
+    }
     if (tp_rank > 1) throw std::invalid_argument("--tp-rank 0|1");
     // Tensor-parallel decode: every rank must pick the same verify windows, so the speculation costs are the compiled
     // table (identical bits on every rank; calibrated or learned walls are per rank and could differ). An explicit
@@ -203,7 +234,7 @@ int main(int argc, char** argv) try {
         std::printf("tp rates: %.1f, %.1f GB/s (%s)\n", tp_rates[0], tp_rates[1], rr.source.c_str());
     }
     if (model.empty() || pf.rows > HipEngine::max_rows())
-        throw std::invalid_argument("usage: --model GGUF [--prompt-ids 1,2,3] [--gen N] [--rows 1..16 (row-path diagnostic)] [--dump-logits FILE] [--iu4-reference] [--mtp auto|off|F] [--draft-rows on|off] [--draft-pack F1,F2] [--spec-costs calibrated|table|learned] [--wide N | --wide-exact N] [--tf-rows N] [--dump-window] [--max-pos N] [--repeat N]; --prompt-ids @FILE reads the list from FILE");
+        throw std::invalid_argument("usage: --model GGUF [--prompt-ids 1,2,3] [--gen N] [--rows 1..16 (row-path diagnostic)] [--dump-logits FILE] [--iu4-reference] [--mtp auto|off|F] [--draft-rows on|off] [--draft-pack F1,F2] [--spec-costs calibrated|table|learned] [--wide N | --wide-exact N] [--tf-rows N] [--dump-window] [--kv native|bf16|int8|int4|nvfp4|k8v4] [--kv-bf16-tail N] [--max-pos N] [--repeat N]; --prompt-ids @FILE reads the list from FILE");
     if (prompt.empty()) throw std::invalid_argument("empty prompt");
     strix::core::require_capacity(prompt.size(), gen, 0xFFFFFFFFULL);
     const auto required = prompt.size() + gen;
@@ -212,13 +243,40 @@ int main(int argc, char** argv) try {
 
     HipEngineOptions opt;
     opt.max_positions = maxpos;
-    opt.decode_kv = decode_kv.kv8 ? strix::qwen35::DecodeKv::kv8 : decode_kv.split ? strix::qwen35::DecodeKv::split
-                                                                                  : strix::qwen35::DecodeKv::exact;
+    opt.kv_bf16_tail = decode_kv.bf16_tail;
+    opt.decode_kv = decode_kv.k8v4 ? strix::qwen35::DecodeKv::k8v4
+                    : decode_kv.kv8 ? strix::qwen35::DecodeKv::kv8 : decode_kv.kv4 ? strix::qwen35::DecodeKv::kv4
+                    : decode_kv.fp4 ? (decode_kv.kv.precision == strix::session::kv_precision::Precision::nvfp4_rne
+                            ? strix::qwen35::DecodeKv::fp4_rne : strix::qwen35::DecodeKv::fp4) : decode_kv.split ? strix::qwen35::DecodeKv::split
+                                                                     : strix::qwen35::DecodeKv::exact;
     apply_prefill_flags(pf, HipEngine::max_rows(), opt);
     const auto t_load0 = std::chrono::steady_clock::now();
     auto E = HipEngine::from_gguf(model, opt);
     const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
     std::printf("load time %.1f s\n", load_s);
+    if (looped) {
+        const auto& lc = E->config();
+        // The engine's GDN kernels read value heads in tiled order (value head j -> key head j % key heads).
+        const strix::core::ValueHeadOrder order{lc.gdn_key_heads, lc.gdn_value_heads, lc.gdn_key_dim, lc.gdn_value_dim, true};
+        const std::string adapter = !loop_adapter_path.empty()
+                                        ? loop_adapter_path
+                                        : (std::filesystem::path(model).parent_path() / loop_spec.adapter).string();
+        strix::core::ThinkingRows think;
+        if (!loop_think.empty()) {
+            const auto ids = parse_ids(loop_think);
+            if (ids.size() != 2U) throw std::invalid_argument("--loop-think OPEN,CLOSE (two token ids)");
+            think.open = std::uint32_t(ids[0]);
+            think.close = std::uint32_t(ids[1]);
+        }
+        const auto t_ad0 = std::chrono::steady_clock::now();
+        const auto pack = strix::core::load_loop_adapter_pack(adapter, loop->plan, loop_spec, lc.hidden, order);
+        std::printf("%s\n", E->load_loop_adapter(loop->plan, pack, think).c_str());
+        std::printf("loop: --loop %s -> %u passes (%s), schedule %s, adapter %s (%.1f s)\n", loop->value.word.c_str(),
+                    loop->passes, loop->reason.c_str(), loop->plan.order().c_str(), adapter.c_str(),
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t_ad0).count());
+    } else if (loop) {
+        std::printf("loop: --loop %s -> native depth %u (%s)\n", loop->value.word.c_str(), loop->passes, loop->reason.c_str());
+    }
     std::unique_ptr<strix::xport::tp_gather::HipPairGather> tpg;
     // The pair link opens after the load (the peer may load slower; open_pair waits up to its timeout). The gather owns
     // it from make_tpg() on; before that the host transport is free for the layer-split prefill below (one reader).
@@ -270,7 +328,6 @@ int main(int argc, char** argv) try {
     // session/checkpoint_io.hpp), one region "layers" = HipEngine::export_state of every layer; the layout key binds the
     // model file, geometry and the resolved prompt windows, the token history binds the prompt prefix.
     namespace si = strix::session::state_image;
-    namespace ckio = strix::session::checkpoint_io;
     std::size_t resumed = 0;  // prompt positions imported from --state-in (the windows below start there)
     const auto& state_cf = E->config();
     const std::string state_layout = "qwen35-hip-state v1 model_bytes=" + std::to_string(std::filesystem::file_size(model)) +
@@ -281,10 +338,7 @@ int main(int argc, char** argv) try {
             throw std::invalid_argument("--state-in / --state-out: one rank, --no-mtp, one pass, window path");
     }
     if (!state_in.empty()) {
-        std::vector<std::uint8_t> raw;
-        ckio::read(state_in, raw, ckio::DirectIo::buffered, false);
-        auto image = si::decode(std::as_bytes(std::span<const std::uint8_t>(raw)), state_layout);
-        raw = {};
+        const auto image = si::load(state_in, state_layout);
         if (image.tokens.size() != image.position || image.position == 0 || image.position >= uprompt.size() ||
             !std::equal(image.tokens.begin(), image.tokens.end(), uprompt.begin()))
             throw std::invalid_argument("--state-in: the image's tokens are not a strict prefix of the prompt");
@@ -463,7 +517,7 @@ int main(int argc, char** argv) try {
         image.tokens = uprompt;
         image.regions.push_back({"layers", std::vector<std::byte>(E->state_bytes(0, state_cf.layers))});
         E->export_state(0, state_cf.layers, image.regions[0].bytes.data());
-        ckio::atomic_write(state_out, si::encode(image));
+        si::save(state_out, image);
         std::printf("state out: %s, %zu positions, %zu bytes\n", state_out.c_str(), prompt.size(), image.regions[0].bytes.size());
     }
     std::vector<int> generated{int(first_top)};
@@ -549,6 +603,16 @@ int main(int argc, char** argv) try {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
     });
+    // A failed exchange (peer rank lost) throws out of the decode below: the sampler must be stopped and joined while
+    // unwinding, or ~thread on a joinable thread calls std::terminate before main's catch prints the published reason.
+    struct SamplerJoin {
+        std::atomic<bool>& run;
+        std::thread& thread;
+        ~SamplerJoin() {
+            run = false;
+            if (thread.joinable()) thread.join();
+        }
+    } sampler_join{run, sampler};
     std::uint64_t steps = 0, accepted = 0;
     std::string spec_lines;  // k histogram + strix-spec-stats (per-depth offered / accepted, verify walls per rows)
     const auto t0 = std::chrono::steady_clock::now();

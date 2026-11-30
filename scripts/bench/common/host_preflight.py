@@ -8,15 +8,19 @@ Every limit is opt-in through the environment, so a kit states exactly what its 
     KIT_MAX_TCTL_C, KIT_MAX_GPU_C, KIT_MAX_NVME_C   temperatures (CPU Tctl, GPU hwmon, NVMe composite)
     KIT_MIN_MEM_GIB                                 MemAvailable floor
     KIT_MAX_SHM_USED_GIB, KIT_MAX_OWN_SHM_GIB       shared memory in use (all users / this user)
+    KIT_MAX_TMPFS_USED_GIB                          combined tmpfs occupancy behind /tmp and /dev/shm
     KIT_BUILD_LOCK                                  a held build lock refuses the run
     KIT_BUILD_EXCLUSIVE=1                           any running compiler process refuses the run
     KIT_GPU_EXCLUSIVE=1                             any other readable process holding /dev/kfd refuses the run
     KIT_LAST_TURN_FILE + KIT_MIN_GAP_S              seconds since the marker's mtime (the previous GPU turn)
     KIT_REQUIRE_LOCALE_C=1                          numeric locale must be C / POSIX (decimal point is '.')
     KIT_REQUIRE_IOMMU_PERFOPT, KIT_REQUIRE_USB4_CLX expected amdgpu iommu_perfopt / thunderbolt clx values
+    KIT_REQUIRE_USB4_LAYOUT                        JSON object of service/stream glob patterns to configfs attributes
+      Example: {"*/data0":{"gpu_direct":"0"},"*/data1":{"gpu_direct":"1","gpu_poll":"1"}}
 Each failure names the observed value and the knob that refused it, so a refusal says what to change.
 """
 
+from fnmatch import fnmatchcase
 import json
 import math
 import os
@@ -30,6 +34,7 @@ COMPILERS = frozenset(("cc1", "cc1plus", "clang", "clang++", "clang-offload-bu",
                        "nvcc", "cicc", "ptxas", "ninja", "make"))
 SCRATCH = ("tmp", "dev/shm")
 OWN_SCAN_LIMIT = 20000
+USB4_STREAM_ATTRIBUTES = ("gpu_direct", "gpu_poll", "latency_qos_us")
 
 
 def read(path):
@@ -104,6 +109,30 @@ def own_bytes(path, uid):
     return total
 
 
+def scratch_tmpfs_used(mountinfo, filesystems):
+    """Bytes used by the tmpfs mounts behind the scratch paths, each tmpfs counted once (same device)."""
+    if mountinfo is None:
+        return None
+    mounts = []
+    for line in mountinfo.splitlines():
+        mount, sep, filesystem = line.partition(" - ")
+        fields = mount.split()
+        if sep and len(fields) >= 5 and filesystem.split():
+            mounts.append((fields[4].rstrip("/"), fields[2], filesystem.split()[0]))
+    used = {}
+    for name in SCRATCH:
+        path = "/" + name
+        matches = [m for m in mounts if path == m[0] or path.startswith(m[0] + "/")]
+        if not matches:
+            return None
+        _, device, kind = max(matches, key=lambda m: len(m[0]))
+        if kind == "tmpfs":
+            if name not in filesystems:
+                return None
+            used[device] = filesystems[name]["used_bytes"]
+    return sum(used.values())
+
+
 def numeric_locale(env):
     for key in ("LC_ALL", "LC_NUMERIC", "LANG"):
         if env.get(key):
@@ -156,6 +185,20 @@ def collect(root, env=None, self_pid=None, uid=None, now=None):
         if any(value is not None for value in values.values()):
             links[link.name] = values
 
+    layout = {}
+    stream_root = root / "sys/kernel/config/thunderbolt/stream"
+    for stream in sorted(stream_root.glob("*/*")):
+        fields = {name: read(stream / name) for name in USB4_STREAM_ATTRIBUTES}
+        if any(value is not None for value in fields.values()):
+            layout[stream.relative_to(stream_root).as_posix()] = fields
+
+    gpu_clocks = []
+    for hwmon in sorted(root.glob("sys/class/hwmon/hwmon*")):
+        if read(hwmon / "name") == "amdgpu":
+            value = read(hwmon / "freq1_input")
+            if value is not None and value.isdecimal():
+                gpu_clocks.append(int(value))
+
     compilers = sorted(f"{pid}:{comm}" for pid, comm, _ in processes(root) if comm in COMPILERS and pid != self_pid)
 
     since_turn = None
@@ -170,8 +213,10 @@ def collect(root, env=None, self_pid=None, uid=None, now=None):
             "gpu_temp_c": max(hwmon_temps(root, "amdgpu"), default=None),
             "nvme_temp_c": max(hwmon_temps(root, "nvme", "Composite"), default=None),
             "mem_available_bytes": available, "filesystems": filesystems,
+            "tmpfs_used_bytes": scratch_tmpfs_used(read(root / "proc/self/mountinfo"), filesystems),
             "own_shm_bytes": own_bytes(root / "dev/shm", uid) if uid >= 0 else None,
-            "iommu_perfopt": perfopt, "usb4_links": links, "usb4_clx_policy": read(params / "thunderbolt/parameters/clx"),
+            "gpu_sclk_hz": gpu_clocks, "iommu_perfopt": perfopt, "usb4_links": links,
+            "usb4_clx_policy": read(params / "thunderbolt/parameters/clx"), "usb4_layout": layout,
             "compile_procs": compilers, "kfd_holders": kfd_holders(root, self_pid),
             "since_last_turn_s": since_turn, "numeric_locale": numeric_locale(env)}
 
@@ -192,6 +237,32 @@ def enabled(env, key):
     return value == "1"
 
 
+def layout_failures(layout, declared):
+    try:
+        expected = json.loads(declared)
+        if not isinstance(expected, dict) or not expected or any(
+            pattern.count("/") != 1 or not isinstance(attributes, dict) or not attributes
+            or any(name not in USB4_STREAM_ATTRIBUTES or not isinstance(value, str)
+                   for name, value in attributes.items())
+            for pattern, attributes in expected.items()
+        ):
+            raise ValueError
+    except ValueError:
+        return ["KIT_REQUIRE_USB4_LAYOUT must map service/stream patterns to supported configfs string values"]
+
+    failures = []
+    for pattern, attributes in expected.items():
+        matches = [name for name in layout if fnmatchcase(name, pattern)]
+        if not matches:
+            failures.append(f"USB4 layout has no readable stream matching {pattern} (KIT_REQUIRE_USB4_LAYOUT)")
+        for stream in matches:
+            for name, value in attributes.items():
+                observed = layout[stream].get(name)
+                if observed != value:
+                    failures.append(f"USB4 layout {stream}/{name} is {observed}, expected {value} (KIT_REQUIRE_USB4_LAYOUT)")
+    return failures
+
+
 def assess(data, env):
     failures = []
     try:
@@ -200,6 +271,7 @@ def assess(data, env):
         max_nvme = limit(env, "KIT_MAX_NVME_C")
         min_memory = limit(env, "KIT_MIN_MEM_GIB")
         max_shm = limit(env, "KIT_MAX_SHM_USED_GIB")
+        max_tmpfs = limit(env, "KIT_MAX_TMPFS_USED_GIB")
         max_own_shm = limit(env, "KIT_MAX_OWN_SHM_GIB")
         min_gap = limit(env, "KIT_MIN_GAP_S")
         build_exclusive = enabled(env, "KIT_BUILD_EXCLUSIVE")
@@ -219,6 +291,9 @@ def assess(data, env):
     shm = data["filesystems"].get("dev/shm", {}).get("used_bytes")
     if max_shm is not None and (shm is None or shm > max_shm * 2**30):
         failures.append(f"Shared memory usage {shm} bytes exceeds {max_shm} GiB or is unavailable")
+    tmpfs = data.get("tmpfs_used_bytes")
+    if max_tmpfs is not None and (tmpfs is None or tmpfs >= max_tmpfs * 2**30):
+        failures.append(f"Combined /tmp and /dev/shm tmpfs usage {tmpfs} bytes is not below {max_tmpfs} GiB or is unavailable")
     own_shm = data.get("own_shm_bytes")
     if max_own_shm is not None and (own_shm is None or own_shm > max_own_shm * 2**30):
         failures.append(f"Own shared memory {own_shm} bytes exceeds {max_own_shm} GiB or is unavailable "
@@ -251,6 +326,8 @@ def assess(data, env):
                              ("KIT_REQUIRE_USB4_CLX", "usb4_clx_policy", "thunderbolt clx")):
         if env.get(key) and data.get(field) != env[key]:
             failures.append(f"{name} is {data.get(field)}, the kit requires {env[key]} ({key})")
+    if env.get("KIT_REQUIRE_USB4_LAYOUT"):
+        failures.extend(layout_failures(data.get("usb4_layout", {}), env["KIT_REQUIRE_USB4_LAYOUT"]))
     return failures
 
 

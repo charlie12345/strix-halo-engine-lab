@@ -32,6 +32,32 @@ STRIX_DRT_HD constexpr Grid grid(std::uint32_t rows, std::uint32_t outputs) {
     return {(outputs + kOut - 1U) / kOut, (rows + kRows - 1U) / kRows};
 }
 
+// Launch order of the tiles (bits unchanged: the order only decides which block computes a tile). The hardware starts
+// blocks x-fastest; with the tile (bx, by) = (block x, block y) every row tile streams the whole weight matrix, so a
+// launch of many rows reads the matrix rows / kRows times (Hy4 MTP eh_proj, BF16 6144 x 3072 = 37.7 MB > the 32 MB
+// MALL, in a 4096-row prompt window: 512 passes, ~19 GB). The banded order walks `band` row tiles per output tile
+// (row tile fastest inside a band): the band's activation rows stay cached while each output tile's kOut weight rows
+// are read once per band (gy / band passes over the matrix). band 1 (or one row tile) is the plain order.
+inline constexpr std::uint64_t kBandBytes = std::uint64_t{4} << 20U;  // activation bytes of one band's row tiles
+// Row tiles per band for activation rows of `row_bytes` bytes and `bytes` of band budget (0: the plain order).
+STRIX_DRT_HD constexpr std::uint32_t band_tiles(std::uint32_t row_tiles, std::uint64_t row_bytes, std::uint64_t bytes = kBandBytes) {
+    const std::uint64_t tile = std::uint64_t{kRows} * (row_bytes != 0U ? row_bytes : 1U);
+    std::uint64_t b = bytes / tile;
+    if (b < 1U) b = 1U;
+    if (b > row_tiles) b = row_tiles;
+    return b < 1U ? 1U : static_cast<std::uint32_t>(b);
+}
+struct Tile {
+    std::uint32_t x = 0, y = 0;  // output tile, row tile
+};
+// Tile of the block with linear index `block` (block y * grid x + block x) in a grid g; 1 <= band <= g.y.
+STRIX_DRT_HD constexpr Tile tile_of(std::uint32_t block, Grid g, std::uint32_t band) {
+    const std::uint32_t per_band = band * g.x;
+    const std::uint32_t first = block / per_band * band, in = block % per_band;
+    const std::uint32_t size = g.y - first < band ? g.y - first : band;
+    return {in / size, first + in % size};
+}
+
 // Tile value v = o * kRows + r of block (bx, by).
 STRIX_DRT_HD constexpr std::uint32_t value_output(std::uint32_t bx, std::uint32_t v) { return bx * kOut + v / kRows; }
 STRIX_DRT_HD constexpr std::uint32_t value_row(std::uint32_t by, std::uint32_t v) { return by * kRows + v % kRows; }

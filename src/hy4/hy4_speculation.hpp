@@ -20,7 +20,7 @@ namespace strix::hy4 {
 // (strix/session/speculation_default.hpp: --no-mtp / STRIX_MTP=0 opt out). Measured faster on the record route
 // (strix-hy4-rows --mtp, 11-21, ids == plain): one node code 32.2 / prose 22.93 tok/s vs plain 17.9; TP pair code 47.24.
 // The layer split holds no whole model (no block on either stage): unavailable there.
-namespace draft_data = ::strix::model_data::hy4_flash::speculation;
+namespace draft_data = ::strix::model_data::hy4_flash::drafter::policy;
 
 [[nodiscard]] inline ::strix::spec::ResolvedDrafter resolve_block_drafter(std::string_view option,
     const std::filesystem::path& pack, bool enabled) {

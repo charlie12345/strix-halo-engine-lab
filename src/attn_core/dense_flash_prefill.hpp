@@ -1,5 +1,6 @@
 #pragma once
 
+#include "causal_prefill_order.hpp"
 #include "masks.hpp"
 // Shared FAST dense causal GQA flash-attention prefill core (f16/bf16 WMMA 16x16x16 -> FP32, FP32 online softmax).
 // Tile helpers (operand rounding, fragments, WMMA call) come from flash_tile.hpp (namespace tile, canonical).
@@ -52,6 +53,8 @@
 // chain adds about 2^-24 x sum |a_i b_i| per WMMA step, so cancellation is not covered. Bounds and a host model of
 // these products in this order: two_term_model.hpp.
 // The denominator sums hi + lo of p. LDS adds 16 x (D + 8) x 2 + D x 32 B; Q lo stays in registers.
+// Optional kQueryTwo on a FP16 policy keeps K, V and P at one term.
+// Only Q gains a residual fragment, with one extra MMA per score step.
 // Optional occupancy override: static constexpr unsigned kWavesPerEu (waves per SIMD of flash_prefill<P>; absent = the
 // VGPR budget rule of dense_flash_budget.hpp). For a policy whose launch measured slower at the rule's target.
 // Optional score_bias(const Args&, row, head, query_pos, key_pos) supplies an additive logit in natural units.
@@ -161,14 +164,19 @@ struct SinkRebase {
 };
 
 // block_x is the work-group's row-block index: blockIdx.x for flash_prefill; a lanes grid (prepared_bf16_attention.hpp)
-// binds one single-block lane per blockIdx.x and passes 0. The split is always blockIdx.z, the KV head blockIdx.y.
-template <class P>
+// binds one single-block lane per blockIdx.x and passes 0. The split is always blockIdx.z.
+template <class P, bool LongestFirst = false>
 __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsigned splits, unsigned seg_tiles,
                                            unsigned block_x) {
     using S = typename P::Shape;
     constexpr unsigned D = S::dim, KP = S::kpitch, SP = S::spitch, F = S::frags, T = S::threads;
     constexpr auto O = P::kOp;
     constexpr bool Two = terms_of<P>::value == 2U;
+    constexpr bool QueryTwo = [] {
+        if constexpr (requires { P::kQueryTwo; }) return P::kQueryTwo;
+        return false;
+    }();
+    static_assert(!QueryTwo || (!Two && O == tile::Operand::f16));
     static_assert(terms_of<P>::value == 1U || Two, "kTerms is 1 or 2");
     static_assert(S::lds_bytes + (Two ? 16 * KP * 2 + D * 16 * 2 : 0) <= 65536, "LDS budget (two-term)");
     constexpr bool VRows = DenseValueRows<P>;
@@ -189,8 +197,12 @@ __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsign
         return;
     }
     const unsigned rows = P::rows(a), blocks = (rows + S::positions - 1U) / S::positions;
-    const unsigned block = blocks - 1U - block_x, kvh = blockIdx.y, row_base = block * S::positions;
     const unsigned p0 = P::position(a), window = P::window(a);
+    CausalPrefillTile tile_pos{blocks - 1U - block_x, blockIdx.y};
+    if constexpr (LongestFirst && !requires { P::key_range(a); }) {
+        if (window == 0U) tile_pos = longest_first_tile(blockIdx.y * blocks + block_x, blocks, gridDim.y);
+    }
+    const unsigned kvh = tile_pos.head, row_base = tile_pos.row_block * S::positions;
     const unsigned block_rows = min(S::positions, rows - row_base);
     const unsigned pos_first = p0 + row_base, pos_last = pos_first + block_rows - 1U;
     const auto key_range = [&] {
@@ -221,14 +233,14 @@ __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsign
     const unsigned d0 = piece * S::slice;
     bool bad_half = false;
     Frag qf[F];
-    [[maybe_unused]] Frag qf_lo[Two ? F : 1];
+    [[maybe_unused]] Frag qf_lo[Two || QueryTwo ? F : 1];
     {
         const float* q = live ? P::query(a, my_row, head) + d0 : nullptr;
         constexpr unsigned short exponent = O == tile::Operand::f16 ? 0x7c00U : 0x7f80U;
 #pragma unroll
         for (unsigned f = 0; f < F; ++f) {
             qf[f] = live ? tile::frag_from_f32<O>(q + 16U * f) : Frag{};
-            if constexpr (Two) qf_lo[f] = live ? tile::frag_lo_from_f32<O>(q + 16U * f) : Frag{};
+            if constexpr (Two || QueryTwo) qf_lo[f] = live ? tile::frag_lo_from_f32<O>(q + 16U * f) : Frag{};
 #pragma unroll
             for (unsigned i = 0; i < 16; ++i) bad_half |= (qf[f][i] & exponent) == exponent;
         }
@@ -406,11 +418,23 @@ __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsign
                 } else if constexpr (kLaneScores) {
                     // K as the A operand and Q as B: the same products in the same k order per score, with the
                     // accumulator holding query rr in this lane and keys 2 e + hw in its 8 registers.
-                    s = tile::mma<O>(tile::frag32(&ks[rr * KP + d0 + 16U * f]), qf[f], s);
-                    if (f + 1 < F) s1 = tile::mma<O>(tile::frag32(&ks[rr * KP + d0 + 16U * f + 16U]), qf[f + 1], s1);
+                    const Frag k = tile::frag32(&ks[rr * KP + d0 + 16U * f]);
+                    if constexpr (QueryTwo) s = tile::mma<O>(k, qf_lo[f], s);
+                    s = tile::mma<O>(k, qf[f], s);
+                    if (f + 1 < F) {
+                        const Frag k1 = tile::frag32(&ks[rr * KP + d0 + 16U * f + 16U]);
+                        if constexpr (QueryTwo) s1 = tile::mma<O>(k1, qf_lo[f + 1], s1);
+                        s1 = tile::mma<O>(k1, qf[f + 1], s1);
+                    }
                 } else {
-                    s = tile::mma<O>(qf[f], tile::frag32(&ks[rr * KP + d0 + 16U * f]), s);
-                    if (f + 1 < F) s1 = tile::mma<O>(qf[f + 1], tile::frag32(&ks[rr * KP + d0 + 16U * f + 16U]), s1);
+                    const Frag k = tile::frag32(&ks[rr * KP + d0 + 16U * f]);
+                    if constexpr (QueryTwo) s = tile::mma<O>(qf_lo[f], k, s);
+                    s = tile::mma<O>(qf[f], k, s);
+                    if (f + 1 < F) {
+                        const Frag k1 = tile::frag32(&ks[rr * KP + d0 + 16U * f + 16U]);
+                        if constexpr (QueryTwo) s1 = tile::mma<O>(qf_lo[f + 1], k1, s1);
+                        s1 = tile::mma<O>(qf[f + 1], k1, s1);
+                    }
                 }
             }
             s += s1;
@@ -620,14 +644,14 @@ template <class P> constexpr unsigned waves_per_eu() {
     if constexpr (requires { P::kWavesPerEu; }) return P::kWavesPerEu;
     else return occupancy_target(P::Shape::frags, P::Shape::per_thread, terms_of<P>::value, P::Shape::waves);
 }
-template <class P>
+template <class P, bool LongestFirst = false>
 __global__ __launch_bounds__(P::Shape::threads) __attribute__((amdgpu_waves_per_eu(waves_per_eu<P>()))) void flash_prefill(
     typename P::Args a, float* ws, unsigned splits, unsigned seg_tiles) {
     if constexpr (requires { P::bind_device_step(a); }) {
         splits = P::bind_device_step(a);
         if (blockIdx.z >= splits) return;
     }
-    flash_body<P>(a, ws, splits, seg_tiles, blockIdx.x);
+    flash_body<P, LongestFirst>(a, ws, splits, seg_tiles, blockIdx.x);
 }
 
 // Split-K merge of one (row, head): D / 4 threads x 4 components, splits ascending.
@@ -696,6 +720,14 @@ inline std::conditional_t<CheckLaunch, hipError_t, void> launch(
     if (!ws) splits = 1;
     if (splits == 1U) seg_tiles = 0; // one segment: the direct path is bitwise the one-segment combine
     const dim3 grid((rows + S::positions - 1U) / S::positions, heads / S::group, splits);
+    if constexpr (!requires(typename P::Args args) { P::bind_device_step(args); } &&
+                  !requires(typename P::Args args) { P::key_range(args); }) {
+        if (grid.x > 1U && grid.y > 1U && splits == 1U && longest_first_prefill()) {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (flash_prefill<P, true>), grid, dim3(S::threads), 0, stream, a, ws, splits, seg_tiles);
+            if constexpr (CheckLaunch) return hipGetLastError();
+            else return;
+        }
+    }
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, flash_prefill<P>, grid, dim3(S::threads), 0, stream, a, ws, splits, seg_tiles);
     if constexpr (CheckLaunch) {
         if (const auto status = hipGetLastError(); status != hipSuccess) return status;

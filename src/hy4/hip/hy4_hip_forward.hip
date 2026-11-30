@@ -49,7 +49,6 @@
 #include "xport/tp_join_bf16_hip.hpp"
 #include "../../hip_q8_rows_sites.hpp"
 #include "strix/env_flags.hpp"
-#include "strix/session/checkpoint_io.hpp"
 #include "strix/session/state_image.hpp"
 #include "strix/hip_moe_a8_down.hpp"
 #include "strix/hip_moe_q4k_a8_known_rows.hpp"
@@ -58,13 +57,17 @@
 #include "strix/hip_moe_q4k_a8_probe.hpp"
 #include "strix/moe/route_policy.hpp"
 #include "strix/moe_a8_down_contract.hpp"
+#include "strix/weight/bf16_storage.hpp"
 
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <iostream>
 #include <cstring>
+#include <exception>
+#include <functional>
 #include <initializer_list>
 #include <map>
 #include <numeric>
@@ -285,6 +288,7 @@ struct Forward::Impl {
     // STRIX_HY4_VERIFY_WINDOW: Engram and indexer token keys of a verify window as one launch set per stage (rows bitwise ==
     // the per-row path, ROWS_BITWISE 15/15; R8 verify -1.6 ms on gfx1151); 0 = the per-row launches.
     bool verify_window = strix::envcfg::flag("STRIX_HY4_VERIFY_WINDOW", true);
+    bool pf_trace = strix::envcfg::flag("STRIX_HY4_PF_TRACE", false);
 
     std::vector<DevMem> mem;  // every allocation (weights, caches, workspace)
     std::map<std::string, Tensor> w;
@@ -340,6 +344,37 @@ struct Forward::Impl {
     std::vector<StateRegion> state_regions;
     std::uint32_t state_launch_rows = 0;
     std::array<std::uint32_t, 4> hpos{};    // uploaded to dpos: {position, rope slot 4g, closing group g, 0}
+    // ---- slots (Forward::configure_slots): the per-sequence state is {latent, tkeys, gkeys, pos, tokens}; the members
+    // above hold the BOUND slot's, seqs[s] holds every other slot's (seqs[bound] is empty). bind_slot swaps host pointers.
+    struct SlotSeq {
+        std::vector<std::uint16_t*> latent, tkeys, gkeys;
+        std::uint32_t pos = 0;
+        std::vector<std::uint32_t> tokens;
+    };
+    std::map<const void*, std::size_t> seq_bytes;  // bytes of every per-sequence cache allocation (text layers + next-token block)
+    std::vector<SlotSeq> seqs;
+    std::uint32_t bound = 0;
+    strix::session::SlotBook book;
+    float* slot_hidden = nullptr;        // [verify_rows][hidden]: output_norm rows of the last rows pass (stable copy)
+    float* slot_ph = nullptr;            // [prefill_cap][hidden]: output_norm rows of the last prompt piece (next-token block on)
+    std::uint32_t slot_prefill_cap = 0;
+    std::uint64_t slot_cache_bytes = 0;        // device bytes of the caches of slots 1 .. n-1
+    std::vector<std::uint32_t> slot_row_slot;  // slot of every row of the current multi-group pass
+    std::vector<float> slot_last;              // host logits of the last prompt piece's last row (slot_prompt)
+    void bind_slot(std::uint32_t slot) {
+        if (slot == bound) return;
+        if (slot >= seqs.size()) throw std::out_of_range("hy4 hip forward: slot out of range");
+        auto swap_into = [this](SlotSeq& q) {
+            std::swap(latent, q.latent);
+            std::swap(tkeys, q.tkeys);
+            std::swap(gkeys, q.gkeys);
+            std::swap(pos, q.pos);
+            std::swap(tokens, q.tokens);
+        };
+        swap_into(seqs[bound]);  // the members -> the bound slot's storage
+        swap_into(seqs[slot]);   // slot's storage -> the members
+        bound = slot;
+    }
 
     // workspace
     float *x0 = nullptr, *x1 = nullptr, *u = nullptr, *xn = nullptr, *f = nullptr, *partial = nullptr;
@@ -430,14 +465,17 @@ struct Forward::Impl {
     };
     A8Slot a8_xn, a8_qa, a8_pre;
     std::vector<const std::uint8_t*> kb_pad;
-    // Prompt-window Engram read-ahead (engram_submit): tickets per Engram ordinal of the window starting at the key.
+    // Prompt-window Engram read-ahead, indexed by the window's start position.
     struct EngramWindow {
         std::uint32_t rows = 0;
-        std::vector<std::uint64_t> tickets;
+        strix::engram::WindowReadAhead reads;
+        EngramWindow(std::uint32_t count, strix::engram::ReadAhead& reader, std::span<const std::uint32_t> layers,
+                     std::uint32_t first_layer, std::uint32_t last_layer, bool stagger)
+            : rows(count), reads(reader, layers, first_layer, last_layer, stagger) {}
     };
-    static constexpr std::uint64_t kNoEngramTicket = ~std::uint64_t{0};
+    std::unique_ptr<strix::engram::ReadAhead> engram_ahead;  // outlives its windows, dies before engram_reader
     std::map<std::uint32_t, EngramWindow> engram_windows;
-    std::unique_ptr<strix::engram::ReadAhead> engram_ahead;  // after engram_reader: destroyed (joined) before it
+    const bool engram_stagger = strix::envcfg::flag("STRIX_ENGRAM_STAGGER", false, strix::EnvFlagMatch::exact);
     std::vector<std::uint32_t> status_host;
 
     // next-token (MTP) block, block id c.layers (ForwardOptions::nextn): output rows, its workspace, the prompt sink
@@ -463,6 +501,9 @@ struct Forward::Impl {
         hcc::MixRow<kHead>* mixh = nullptr;        // [rmax]
         float* partial = nullptr;
         std::function<void(const float*, std::uint32_t, std::uint32_t)> sink;
+        bool prompt_kv = false;                    // set_prompt_kv: the windows write the block's prompt K/V (wide)
+        std::uint32_t kv_written = 0;              // rows of the current sink call whose block K/V the window wrote
+        float *we = nullptr, *wcat = nullptr;      // [rmax][hidden] e / x rows, [rmax][2 hidden] eh_proj input rows
     } nx;
 
     template <class T> T* alloc(std::size_t count) {
@@ -496,10 +537,14 @@ struct Forward::Impl {
         const auto t0 = std::chrono::steady_clock::now();
         for (const auto l : c.engram_layers)
             if (l >= first && l < last) engram_w1[l] = alloc<float>(5U * std::size_t{c.hidden});
+        const bool compact_router = strix::envcfg::flag("STRIX_HY4_ROUTER_BF16", false, strix::EnvFlagMatch::exact);
+        std::size_t compacted = 0, declined = 0;
+        std::uint64_t saved_bytes = 0;
         std::vector<std::unique_ptr<strix::core::HipRangeWeightLoader>> loaders;
         for (const auto& part : parts) {
             const auto info = gguf::read_file(part);
             auto loader = std::make_unique<strix::core::HipRangeWeightLoader>(part.string());
+            std::optional<strix::core::FileWeightSource> router_source;
             for (const auto& ti : info.tensors) {
                 if (ti.name == "per_layer_token_embd.weight") {  // the Engram table stays in host pages: read by row
                     engram_reader = std::make_unique<strix::engram::RowReader>(
@@ -508,6 +553,34 @@ struct Forward::Impl {
                     continue;
                 }
                 if (!wanted(ti.name)) continue;
+                if (compact_router && !loader->options().hash && ti.ggml_type == 0U &&
+                    ti.name.ends_with(".ffn_gate_inp.weight") && ti.dimensions.size() == 2U &&
+                    ti.dimensions[0] == c.hidden && ti.dimensions[1] == c.experts &&
+                    ti.byte_size / 4U == std::uint64_t{c.hidden} * c.experts && ti.byte_size % 4U == 0U) {
+                    if (!router_source) router_source.emplace(part.string(), false);
+                    std::vector<std::uint8_t> source(static_cast<std::size_t>(ti.byte_size));
+                    std::uint64_t done = 0;
+                    while (done < ti.byte_size) {
+                        const auto n = router_source->read(ti.absolute_offset + done, ti.byte_size - done, source.data() + done);
+                        if (n == 0U) throw std::runtime_error("hy4 hip forward: short read of " + ti.name);
+                        done += n;
+                    }
+                    const auto bytes = std::as_bytes(std::span(source));
+                    if (strix::weight::bf16_storage_exact(bytes)) {
+                        std::vector<std::uint16_t> image(source.size() / 4U);
+                        strix::weight::copy_bf16_storage(bytes, image);
+                        const auto storage_bytes = std::as_bytes(std::span(image)).size();
+                        auto* device = alloc<std::uint8_t>(storage_bytes);
+                        check(hipMemcpy(device, image.data(), storage_bytes, hipMemcpyHostToDevice), "compact router upload");
+                        w[ti.name] = Tensor{device, 30U, ti.dimensions, storage_bytes};
+                        report.bytes += ti.byte_size;
+                        ++report.tensors;
+                        ++compacted;
+                        saved_bytes += ti.byte_size - storage_bytes;
+                        continue;
+                    }
+                    ++declined;
+                }
                 std::uint8_t* dst = nullptr;
                 const auto dot = ti.name.find(".engram_");
                 if (dot != std::string::npos && (ti.name.ends_with("engram_hc_scale.weight") || ti.name.ends_with("engram_pre_gamma.weight"))) {
@@ -529,6 +602,10 @@ struct Forward::Impl {
             report.queue_line += strix::core::weight_load_line(l->stats(), l->peak_pinned_bytes(), l->options()) + "\n";
         }
         report.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        if (compact_router) {
+            report.queue_line += "router bf16 compacted=" + std::to_string(compacted) + " declined=" + std::to_string(declined) +
+                                 " saved_device_bytes=" + std::to_string(saved_bytes) + "\n";
+        }
         bool engram_here = false;
         for (const auto l : c.engram_layers) engram_here = engram_here || (l >= first && l < last);
         if (engram_here && !engram_reader) throw std::runtime_error("hy4 hip forward: the pack has no Engram table");
@@ -614,6 +691,7 @@ struct Forward::Impl {
             state_regions.push_back({"gkeys." + std::to_string(l), gkeys[l], std::size_t{group_cap} * kIdxDim * 2U});
             any_indexed = true;
         }
+        for (const auto& r : state_regions) seq_bytes[r.p] = r.bytes;  // the per-sequence caches a slot repeats
         if (any_indexed) {
             ik = alloc<float>(kIdxDim); pooled = alloc<float>(kIdxDim);
             iq = alloc<float>(std::size_t{kIdxHeads} * kIdxDim); hwraw = alloc<float>(kIdxHeads);
@@ -1440,30 +1518,25 @@ struct Forward::Impl {
     template <class Tok> void engram_submit(std::uint32_t p0, std::uint32_t R, Tok&& tok) {
         if (!engram_reader || engram_windows.count(p0) != 0U) return;
         if (!engram_ahead) engram_ahead = std::make_unique<strix::engram::ReadAhead>(*engram_reader);
-        EngramWindow queued{R, std::vector<std::uint64_t>(c.engram_layers.size(), kNoEngramTicket)};
-        bool here = false;
-        for (std::uint32_t ord = 0; ord < c.engram_layers.size(); ++ord)
-            if (c.engram_layers[ord] >= first && c.engram_layers[ord] < last) {
-                queued.tickets[ord] = engram_ahead->submit(engram_window_requests(ord, p0, R, tok));
-                here = true;
-            }
-        if (here) engram_windows.emplace(p0, std::move(queued));
+        auto it = engram_windows.try_emplace(p0, R, *engram_ahead, c.engram_layers, first, last, engram_stagger).first;
+        auto& reads = it->second.reads;
+        if (!reads.pending()) {
+            engram_windows.erase(it);
+            return;
+        }
+        const auto requests = [&](std::size_t ord) {
+            return engram_window_requests(static_cast<std::uint32_t>(ord), p0, R, tok);
+        };
+        try {
+            do { reads.submit_next(requests); } while (!engram_stagger && reads.pending());
+        } catch (...) {
+            engram_windows.erase(it);
+            throw;
+        }
     }
 
-    // Frees a window's read-ahead buffers (after the window sync: the uploads have consumed them).
-    void engram_release(std::uint32_t p0) noexcept {
-        const auto it = engram_windows.find(p0);
-        if (it == engram_windows.end()) return;
-        try {
-            for (const auto ticket : it->second.tickets)
-                if (ticket != kNoEngramTicket) engram_ahead->release(ticket);
-        } catch (...) {  // release only waits on the worker; nothing to recover
-        }
-        engram_windows.erase(it);
-    }
-    void engram_release_all() noexcept {
-        while (!engram_windows.empty()) engram_release(engram_windows.begin()->first);
-    }
+    // The uploads have consumed the window's buffers by the time it is erased.
+    void engram_release_all() noexcept { engram_windows.clear(); }
 
     void engram_rows_stage(std::uint32_t l, std::uint32_t ordinal, std::uint32_t p0, std::uint32_t R) {
         const std::uint32_t heads = c.engram_heads();
@@ -1472,12 +1545,12 @@ struct Forward::Impl {
         for (std::uint32_t r = 0; r < R; ++r)
             if (tokens[p0 + r] == c.pad_token) { off[r] = 1U; any_off = true; }  // masked position: no Engram output
         const auto win = engram_windows.find(p0);
-        if (win == engram_windows.end() || win->second.rows != R || win->second.tickets.at(ordinal) == kNoEngramTicket)
+        if (win == engram_windows.end() || win->second.rows != R)
             throw std::logic_error("hy4 hip forward: Engram rows of the window were not queued");
-        const auto host = engram_ahead->wait(win->second.tickets[ordinal]);
+        const auto host = win->second.reads.wait(ordinal);
         const std::size_t row_count = std::size_t{R} * heads;
         if (host.size() != row_count * c.engram_dim) throw std::logic_error("hy4 hip forward: Engram read-ahead block size");
-        // the block stays allocated until engram_release after the window sync
+        // the block stays allocated until this window is erased after stream synchronization
         check(hipMemcpyAsync(pr.erows, host.data(), host.size(), hipMemcpyHostToDevice, s), "engram rows upload");
         strix::engram::RowPrepView pv;
         pv.form = strix::engram::RowPrepForm::head_rms_bf16;
@@ -1517,12 +1590,25 @@ struct Forward::Impl {
         check(dcr::store_rows({pr.ik, kIdxDim, iota + p0, 0U, R, tk_rows[l], tkeys[l], flag}, s), "token key rows store");
         const std::uint32_t g0 = p0 / kIdxRatio, ng = R / kIdxRatio;
         constexpr std::uint64_t q8_square = std::uint64_t{kIdxDim} * (kIdxDim / 32U) * 34U;
-        const auto& wv = tensor_of(l, "indexer_compressor_value.weight", strix::hip_ggml::type_q8_0, q8_square);
-        const auto& wg = tensor_of(l, "indexer_compressor_gate.weight", strix::hip_ggml::type_q8_0, q8_square);
         const auto& ape = tensor_of(l, "indexer_compressor_ape.weight", 0U, std::uint64_t{kIdxRatio} * kIdxDim * 4U);
         const auto& nw = tensor_of(l, "indexer_compressor_norm.weight", 0U, std::uint64_t{kIdxDim} * 4U);
-        const PoolView v{tkeys[l], tk_rows[l].ring, iota + g0, Q8Ape{wv.p, wg.p, ape.f(), nw.f(), c.rms_eps}, pr.pooled};
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(strix::attn_core::group_pool::pool_groups_kernel<PoolView>), dim3(ng), dim3(kIdxDim), 0, s, v);
+        if (ng != 0U && t(blk(l, "indexer_compressor_value.weight")).type == kTypeBf16) {  // the next-token block's (index_group)
+            constexpr std::uint64_t bf16_square = std::uint64_t{kIdxDim} * kIdxDim * 2U;
+            const auto& wv = tensor_of(l, "indexer_compressor_value.weight", kTypeBf16, bf16_square);
+            const auto& wg = tensor_of(l, "indexer_compressor_gate.weight", kTypeBf16, bf16_square);
+            const PoolViewOf<Bf16Ape> v{tkeys[l], tk_rows[l].ring, iota + g0,
+                                        Bf16Ape{reinterpret_cast<const std::uint16_t*>(wv.p), reinterpret_cast<const std::uint16_t*>(wg.p),
+                                                ape.f(), nw.f(), c.rms_eps},
+                                        pr.pooled};
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(strix::attn_core::group_pool::pool_groups_kernel<PoolViewOf<Bf16Ape>>), dim3(ng),
+                                 dim3(kIdxDim), 0, s, v);
+        } else if (ng != 0U) {
+            const auto& wv = tensor_of(l, "indexer_compressor_value.weight", strix::hip_ggml::type_q8_0, q8_square);
+            const auto& wg = tensor_of(l, "indexer_compressor_gate.weight", strix::hip_ggml::type_q8_0, q8_square);
+            const PoolView v{tkeys[l], tk_rows[l].ring, iota + g0, Q8Ape{wv.p, wg.p, ape.f(), nw.f(), c.rms_eps}, pr.pooled};
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(strix::attn_core::group_pool::pool_groups_kernel<PoolView>), dim3(ng), dim3(kIdxDim), 0, s, v);
+        }
+        if (ng == 0U) return;
         check(hipGetLastError(), "group pool rows launch");
         rp::launch<rp::Round::bf16>({pr.pooled, ng, 1U, kIdxDim, kIdxDim, kIdxDim / 2U, kIdxDim / 4U, cos_idx, sin_idx, pr.iota4 + g0, false}, s);
         check(dcr::store_rows({pr.pooled, kIdxDim, iota + g0, 0U, ng, {kIdxDim, 0U}, gkeys[l], flag}, s), "group key rows store");
@@ -1741,16 +1827,22 @@ struct Forward::Impl {
     // One window [p0, p0 + R) whose tokens are already in `tokens`; head = the last row's logits.
     // resident: X rows stay in pr.x0 across consecutive layer ranges of one window (no seam copies); keep_engram: the
     // window's Engram rows stay queued for its later ranges (released by the last range or engram_release_all).
-    void prefill_window(std::uint32_t p0, std::uint32_t R, bool head, bool resident = false, bool keep_engram = false) {
+    void prefill_window(std::uint32_t p0, std::uint32_t R, bool head, bool resident = false, bool keep_engram = false,
+                        const std::function<void()>& prefetch_next = {}) {
         engram_submit(p0, R, [this](std::uint32_t q) { return tokens[q]; });  // no-op when prefill() queued it ahead
         struct EngramRelease {  // after the window sync below (or on a throw): the uploads have consumed the rows
             Impl& m;
             std::uint32_t at;
             bool keep;
+            int exceptions = std::uncaught_exceptions();
             ~EngramRelease() {
-                if (!keep) m.engram_release(at);
+                const bool failed = std::uncaught_exceptions() > exceptions;
+                if (failed && m.engram_windows.contains(at)) (void)hipStreamSynchronize(m.s);
+                if (failed || !keep) m.engram_windows.erase(at);
             }
         } engram_release_guard{*this, p0, keep_engram};
+        const auto window = engram_windows.find(p0);
+        if (prefetch_next && window == engram_windows.end()) prefetch_next();
         auto mark = std::chrono::steady_clock::now();
         const std::size_t n = 4U * std::size_t{c.hidden};
         if (first == 0U) {
@@ -1766,7 +1858,14 @@ struct Forward::Impl {
         for (std::uint32_t l = first; l < last; ++l) {
             const auto found = std::find(c.engram_layers.begin(), c.engram_layers.end(), l);
             if (found != c.engram_layers.end()) {
-                engram_rows_stage(l, static_cast<std::uint32_t>(found - c.engram_layers.begin()), p0, R);
+                const auto ordinal = static_cast<std::uint32_t>(found - c.engram_layers.begin());
+                engram_rows_stage(l, ordinal, p0, R);
+                auto& reads = window->second.reads;
+                reads.submit_next([&](std::size_t next) {
+                    return engram_window_requests(static_cast<std::uint32_t>(next), p0, R,
+                                                  [this](std::uint32_t q) { return tokens[q]; });
+                });
+                if (prefetch_next && reads.final_layer(ordinal)) prefetch_next();
                 sync_time(times.engram, mark);
             }
             site_rows(l, "hc_attn", "attn_norm.weight", R, [&] { attention_rows(l, p0, R); });
@@ -1819,23 +1918,36 @@ struct Forward::Impl {
                 tokens.push_back(prompt[i++]);
             }
             if (tokens.size() != std::size_t{win.p0} + win.rows) throw std::logic_error("hy4 hip forward: prompt history position");
-            // Engram read-ahead: this window's rows first, then the next window's (its ids are in the prompt), so the
-            // next window's reads run while this window computes.
             engram_submit(win.p0, win.rows, [this](std::uint32_t q) { return tokens[q]; });
+            std::function<void()> next_engram;
             if (wi + 1U < plan.windows.size()) {
                 const auto next_win = plan.windows[wi + 1U];
                 const std::size_t have = tokens.size();
                 bool ids_ok = next_win.p0 == win.p0 + win.rows && i + next_win.rows <= prompt.size();
                 for (std::uint32_t r = 0; ids_ok && r < next_win.rows; ++r) ids_ok = prompt[i + r] < c.vocab;
-                if (ids_ok)  // else the window's own checks throw when it is reached
-                    engram_submit(next_win.p0, next_win.rows, [this, &prompt, have, i](std::uint32_t q) {
-                        return q < have ? tokens[q] : prompt[i + (q - have)];
-                    });
+                if (ids_ok) {
+                    auto submit = [this, &prompt, next_win, have, i] {
+                        engram_submit(next_win.p0, next_win.rows, [this, &prompt, have, i](std::uint32_t q) {
+                            return q < have ? tokens[q] : prompt[i + (q - have)];
+                        });
+                    };
+                    if (engram_stagger) next_engram = submit;
+                    else submit();
+                }
             }
             times = {};
             const bool head = wi + 1U == plan.windows.size() && plan.tail == 0U;
-            prefill_window(win.p0, win.rows, head);
-            prompt_hidden_rows(win.p0, win.rows);
+            const auto tw0 = std::chrono::steady_clock::now();
+            prefill_window(win.p0, win.rows, head, false, false, next_engram);
+            const auto tw1 = std::chrono::steady_clock::now();
+            prompt_hidden_rows(win.p0, win.rows, true, i < prompt.size() ? &prompt[i] : nullptr);
+            if (pf_trace) {  // STRIX_HY4_PF_TRACE: window and drafter-feed walls (the feed synchronised)
+                check(hipStreamSynchronize(s), "trace sync");
+                const auto tw2 = std::chrono::steady_clock::now();
+                std::cerr << "pf trace window p0=" << win.p0 << " rows=" << win.rows << " window_ms="
+                          << std::chrono::duration<double, std::milli>(tw1 - tw0).count() << " feed_ms="
+                          << std::chrono::duration<double, std::milli>(tw2 - tw1).count() << " sink=" << (nx.sink ? 1 : 0) << '\n';
+            }
             pos += win.rows;
             sum.embed += times.embed; sum.engram += times.engram; sum.attention += times.attention; sum.ffn += times.ffn; sum.head += times.head;
             if (head) out = &logits;
@@ -1983,7 +2095,10 @@ struct Forward::Impl {
             if (!ik) throw std::runtime_error("hy4 hip forward: indexed next-token block without an indexed text layer (select scratch)");
             tkeys[L] = alloc<std::uint16_t>(std::size_t{k.token_rows} * k.token_keys.width);
             gkeys[L] = alloc<std::uint16_t>(std::size_t{group_cap} * kIdxDim);
+            seq_bytes[tkeys[L]] = std::size_t{k.token_rows} * k.token_keys.width * 2U;
+            seq_bytes[gkeys[L]] = std::size_t{group_cap} * kIdxDim * 2U;
         }
+        seq_bytes[latent[L]] = std::size_t{k.latent_rows} * k.latent.width * 2U;
         nx.pre = alloc<float>(kNextnRows * h);
         nx.post = alloc<float>(kNextnRows * h);
         nx.x = alloc<float>(h);
@@ -2008,6 +2123,8 @@ struct Forward::Impl {
             nx.pu = alloc<float>(std::size_t{rmax} * h);
             nx.mixh = alloc<hcc::MixRow<kHead>>(rmax);
             nx.partial = alloc<float>(hcc::mix_partial_floats<kHead>(rmax, c.hidden));
+            nx.we = alloc<float>(std::size_t{rmax} * h);
+            nx.wcat = alloc<float>(std::size_t{rmax} * 2U * h);
         }
     }
 
@@ -2186,7 +2303,10 @@ struct Forward::Impl {
     void prompt_hidden_step() {  // after a whole-model step(): xn holds the head's input
         if (nx.sink) nx.sink(xn, pos - 1U, 1U);
     }
-    void prompt_hidden_rows(std::uint32_t p0, std::uint32_t R) {  // after prefill_window: pr.x0 holds the window's X rows
+    // after prefill_window: pr.x0 holds the window's X rows. wide (the one-node prefill only): the window may write the
+    // block's prompt K/V (set_prompt_kv); next = the id after the window's last row when the prompt holds it (the next
+    // window's first id or a tail step's), else nullptr (the anchor, known after the prompt).
+    void prompt_hidden_rows(std::uint32_t p0, std::uint32_t R, bool wide = false, const std::uint32_t* next = nullptr) {
         if (!nx.sink) return;
         if (!nx.ph) throw std::logic_error("hy4 hip forward: prompt hidden rows without the next-token workspace");
         check(hcc::enqueue_mixes<kHead>(pr.x0, t("output_hc_fn.weight").f(), t("output_hc_base.weight").f(), t("output_hc_scale.weight").f(), R,
@@ -2194,7 +2314,50 @@ struct Forward::Impl {
               "prompt head mixes");
         check(hcc::enqueue_collapse<kHead>(pr.x0, nx.mixh, R, c.hidden, nx.pu, s), "prompt head collapse");
         norm_rows(nx.pu, t("output_norm.weight").f(), c.hidden, R, nx.ph);
+        nx.kv_written = 0;
+        if (wide && nx.prompt_kv && nx.we && tp.world != 2U && !nx.tp) {
+            const std::uint32_t n = next ? R : R - 1U;
+            // whole index groups only, except the prompt's last window (its open group closes on the anchor's row)
+            if (n != 0U && p0 % kIdxRatio == 0U && (n % kIdxRatio == 0U || next == nullptr)) {
+                nextn_prompt_kv(p0, n, next ? *next : 0U);
+                nx.kv_written = n;
+            }
+        }
+        struct Clear {
+            std::uint32_t& v;
+            ~Clear() { v = 0; }
+        } clear{nx.kv_written};
         nx.sink(nx.ph, p0, R);
+    }
+    // The next-token block's K/V of prompt rows p0 .. p0 + n - 1 (input: nx.ph rows, successor ids from the prompt) in
+    // the window's row GEMMs: the kv-only part of nextn_chunk_rows (e, h norms, eh_proj, attn_norm, latent row, indexer
+    // token keys and the groups the rows close) over all n rows at once instead of verify-row chunks.
+    void nextn_prompt_kv(std::uint32_t p0, std::uint32_t n, std::uint32_t next_id) {
+        namespace dcr = strix::attn_core::cache_rows;
+        namespace rp = strix::ops::rope;
+        const std::uint32_t L = c.layers, kl = c.kv_lora, rope = c.qk_rope, row = kl + rope;
+        const std::size_t h = c.hidden, nh = std::size_t{n} * h;
+        const bool idx = indexed_of(L);
+        std::vector<std::uint32_t> succ(n);
+        for (std::uint32_t r = 0; r < n; ++r) {
+            const std::size_t q = std::size_t{p0} + r + 1U;
+            succ[r] = q < tokens.size() ? tokens[q] : next_id;
+            if (succ[r] >= c.vocab) throw std::invalid_argument("hy4 hip forward: token outside the vocabulary");
+        }
+        const auto& te = t("token_embd.weight");
+        launch_hip_embedding_rows({te.p, te.type, c.hidden, c.vocab}, HipActivationStorage::fp32, succ, nx.we, c.hidden, s);
+        glu::launch_epilogue<glu::Round::bf16>(nx.we, nullptr, nh, nh, nx.we, s);  // e: BF16 values
+        norm_rows(nx.we, t(blk(L, "nextn.enorm.weight")).f(), c.hidden, n, nx.we);
+        norm_rows(nx.ph, t(blk(L, "nextn.hnorm.weight")).f(), c.hidden, n, nx.pu);
+        check(hipMemcpy2DAsync(nx.wcat, 2U * h * 4U, nx.we, h * 4U, h * 4U, n, hipMemcpyDeviceToDevice, s), "next-token prompt e rows");
+        check(hipMemcpy2DAsync(nx.wcat + h, 2U * h * 4U, nx.pu, h * 4U, h * 4U, n, hipMemcpyDeviceToDevice, s), "next-token prompt h rows");
+        linear_rows(blk(L, "nextn.eh_proj.weight"), nx.wcat, 2U * c.hidden, c.hidden, n, nx.we);
+        norm_rows(nx.we, t(blk(L, "attn_norm.weight")).f(), c.hidden, n, pr.xn);
+        linear_rows(blk(L, "attn_kv_a_mqa.weight"), pr.xn, c.hidden, row, n, pr.ckv);
+        norm_rows_strided(pr.ckv, row, t(blk(L, "attn_kv_a_norm.weight")).f(), kl, n);
+        rp::launch<rp::Round::bf16>({pr.ckv, n, 1U, row, row, kl, rope / 2U, idx ? cos_idx : cos_swa, idx ? sin_idx : sin_swa, iota + p0, false}, s);
+        check(dcr::store_rows({pr.ckv, row, iota + p0, 0U, n, latent_rows[L], latent[L], flag}, s), "next-token prompt latent rows store");
+        if (idx) index_keys_rows(L, p0, n);
     }
 
     // ---- pair prime on a whole-model rank: layer-stage windows, then the state re-laid out (strix/pair/relayout.hpp) ----
@@ -2396,6 +2559,22 @@ Forward::Forward(const ForwardOptions& o) : impl_(std::make_unique<Impl>()) {
     if (!o.dfly.empty()) impl_->allocate_dfly(o.dfly, o.dfly_format);
 }
 void Forward::forward_rows(std::span<const std::uint32_t> tokens, bool logits) { impl_->forward_rows(tokens, logits); }
+const float* Forward::rows_logits_device() const noexcept { return impl_->vr.logits; }
+std::uint32_t Forward::max_positions() const noexcept { return impl_->context; }
+void Forward::configure_slots(std::uint32_t n, std::uint32_t prefill_cap) { impl_->configure_slots(n, prefill_cap); }
+std::uint32_t Forward::slot_count() const noexcept { return static_cast<std::uint32_t>(impl_->seqs.size()); }
+std::uint64_t Forward::slot_bytes() const noexcept { return impl_->slot_cache_bytes; }
+std::uint32_t Forward::slot_committed(std::uint32_t slot) const { return impl_->book.committed(slot); }
+void Forward::reset_slot(std::uint32_t slot) { impl_->reset_slot(slot); }
+void Forward::bind_slot(std::uint32_t slot) {
+    if (impl_->seqs.empty()) throw std::logic_error("hy4 hip forward: configure_slots first");
+    impl_->bind_slot(slot);
+}
+const float* Forward::forward_slots(const session::SlotRows* groups, std::uint32_t n, const std::uint32_t* tokens, bool auto_commit) {
+    return impl_->forward_slots(groups, n, tokens, auto_commit);
+}
+void Forward::commit_slots(const std::uint32_t* accept) { impl_->commit_slots(accept); }
+const std::vector<float>& Forward::slot_prompt_logits() const noexcept { return impl_->slot_last; }
 std::span<const std::uint32_t> Forward::rows_greedy() const noexcept { return impl_->vr.greedy; }
 const std::vector<float>& Forward::rows_logits() const noexcept { return impl_->vr.logits_host; }
 void Forward::commit_rows(std::uint32_t k) { impl_->commit_rows(k); }
@@ -2484,8 +2663,11 @@ const std::vector<float>& Forward::nextn_logits() {
 }
 void Forward::set_prompt_hidden(std::function<void(const float*, std::uint32_t, std::uint32_t)> sink) {
     if (sink && impl_->rmax && !impl_->nx.ph) throw std::logic_error("hy4 hip forward: prompt hidden rows need ForwardOptions::nextn");
+    if (!sink) impl_->nx.prompt_kv = false;
     impl_->nx.sink = std::move(sink);
 }
+void Forward::set_prompt_kv(bool on) { impl_->nx.prompt_kv = on && strix::envcfg::flag("STRIX_HY4_PROMPT_KV_WIDE", true); }
+std::uint32_t Forward::prompt_kv_rows() const noexcept { return impl_->nx.kv_written; }
 float* Forward::alloc_f32(std::size_t floats) {
     void* p = nullptr;
     check(hipMalloc(&p, std::max<std::size_t>(1U, floats) * sizeof(float)), "hipMalloc f32");
@@ -2598,6 +2780,7 @@ std::string Forward::state_layout() const {
 void Forward::save_state(const std::filesystem::path& file) const {
     auto& m = *impl_;
     if (m.nx.on) throw std::logic_error("hy4 state image: the next-token block's caches are not in the image (nextn off)");
+    if (m.seqs.size() > 1U) throw std::logic_error("hy4 state image: one sequence only (slots configured)");
     if (m.vr.rows != 0U) throw std::logic_error("hy4 state image: save between a verify pass and its commit_rows");
     namespace si = strix::session::state_image;
     si::Image im;
@@ -2610,18 +2793,15 @@ void Forward::save_state(const std::filesystem::path& file) const {
         check(hipMemcpy(reg.bytes.data(), r.p, r.bytes, hipMemcpyDeviceToHost), "state image read");
         im.regions.push_back(std::move(reg));
     }
-    const auto bytes = si::encode(im);
-    strix::session::checkpoint_io::atomic_write(file, bytes);
+    si::save(file, im);
 }
 void Forward::load_state(const std::filesystem::path& file) {
     auto& m = *impl_;
     if (m.nx.on) throw std::logic_error("hy4 state image: the next-token block's caches are not in the image (nextn off)");
+    if (m.seqs.size() > 1U) throw std::logic_error("hy4 state image: one sequence only (slots configured)");
     if (m.vr.rows != 0U) throw std::logic_error("hy4 state image: load between a verify pass and its commit_rows");
     namespace si = strix::session::state_image;
-    std::vector<std::uint8_t> raw;
-    strix::session::checkpoint_io::read(file, raw, strix::session::checkpoint_io::DirectIo::buffered, false);
-    auto im = si::decode(std::as_bytes(std::span<const std::uint8_t>(raw)), state_layout());
-    raw = {};
+    const auto im = si::load(file, state_layout());
     if (im.tokens.size() != im.position || im.position > m.context)
         throw std::runtime_error("hy4 state image: position " + std::to_string(im.position) + " with " + std::to_string(im.tokens.size()) +
                                  " tokens (context " + std::to_string(m.context) + ")");

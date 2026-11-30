@@ -1,5 +1,6 @@
 // DS41 adapter of the shared Engram component (strix/engram/*): the Spec of an admitted contract, the reader levers
 // and the table locations. Hash, reader and row decode live in src/engram.
+#include "strix/ds41_exact_flags.hpp"
 #include "strix/ds41_engram.hpp"
 
 #include "strix/ds41_formats.hpp"
@@ -35,8 +36,7 @@ engram::ReaderOptions reader_options(unsigned threads, bool direct_io, std::uint
 } // namespace
 
 std::uint64_t engram_payload_cache_budget() {
-    const char* flag = std::getenv("STRIX_DS41_ENGRAM_PAYLOAD_CACHE");
-    if (flag != nullptr && std::strcmp(flag, "0") == 0) return 0;  // default on; =0: off
+    if (!engram_payload_cache_default()) return 0;
     std::ifstream info("/proc/meminfo");
     std::string key, unit;
     std::uint64_t kib = 0, available = 0;

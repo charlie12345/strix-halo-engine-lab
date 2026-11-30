@@ -28,6 +28,7 @@
 
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
@@ -158,8 +159,12 @@ public:
         u.kind = kind_abort;
         u.flags = pair::encode_failure(failure);
         u = sealed(u);
-        if (::send(fd_, &u, sizeof u, MSG_DONTWAIT | MSG_NOSIGNAL) < 0 && errno == ENOTSOCK) {
-            // Best effort: a notice that cannot be written leaves the plain close as the signal.
+        struct stat descriptor{};
+        if (::fstat(fd_, &descriptor) < 0) return;
+        // Device streams use write(). Sockets need MSG_NOSIGNAL if the peer
+        // already closed. A failed notice leaves the descriptor close as the signal.
+        if (S_ISSOCK(descriptor.st_mode)) (void)::send(fd_, &u, sizeof u, MSG_DONTWAIT | MSG_NOSIGNAL);
+        else {
             [[maybe_unused]] const ssize_t written = ::write(fd_, &u, sizeof u);
         }
     }
@@ -223,6 +228,13 @@ public:
             if (lock.owns_lock() && !polling_.load()) moved |= pump_rx();
         }
         moved |= step_tx();
+        return moved;
+    }
+    // The eager caller holds the link out of the service thread. When progress
+    // stops, it must also check for a completely lost unit or acknowledgement.
+    bool progress_eager(bool need_rx) {
+        const bool moved = progress(need_rx);
+        if (!moved) check_ack_timeout();
         return moved;
     }
     // Events worth polling for: POLLIN always (acknowledgements, data), POLLOUT while a unit waits for the driver.
@@ -442,15 +454,16 @@ private:
                 const std::size_t head = cur_.nheads * sizeof(Unit);
                 const std::size_t total = head + cur_.payload.size();
                 std::array<iovec, 2> iov{};
-                int count = 0;
+                int count = 1;
                 if (cur_.done < head) {
                     iov[0] = iovec{reinterpret_cast<std::byte*>(cur_.heads.data()) + cur_.done, head - cur_.done};
-                    count = 1;
-                    if (!cur_.payload.empty()) iov[count++] = iovec{const_cast<std::byte*>(cur_.payload.data()), cur_.payload.size()};
+                    if (!cur_.payload.empty()) {
+                        iov[1] = iovec{const_cast<std::byte*>(cur_.payload.data()), cur_.payload.size()};
+                        count = 2;
+                    }
                 } else {
                     const auto off = cur_.done - head;
                     iov[0] = iovec{const_cast<std::byte*>(cur_.payload.data() + off), cur_.payload.size() - off};
-                    count = 1;
                 }
                 const auto n = ::writev(fd_, iov.data(), count);
                 if (n < 0) {

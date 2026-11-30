@@ -13,6 +13,7 @@
 // list (shared pool / score scan / G6 select / sparse flash List). Below 2048 the list is the causal prefix.
 #include "hy4/ref/hy4_host_ref.hpp"
 #include "strix/pair/gather_fn.hpp"
+#include "strix/session/slot_book.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -165,6 +166,34 @@ public:
     // Device [R][hidden] rows of output_norm(hidden) (the head's input) of the last forward_rows pass; valid until the next
     // pass or the next nextn_rows call (its rows form uses the verify workspace). The MTP teacher input of the committed rows.
     [[nodiscard]] const float* rows_hidden() const noexcept;
+    [[nodiscard]] const float* rows_logits_device() const noexcept;  // device [R][vocab] logits rows of the last pass
+    [[nodiscard]] std::uint32_t max_positions() const noexcept;      // options.context
+
+    // ---- slots (shared bookkeeping strix/session/slot_book.hpp; serve binding strix/serve/packed_slot_cohort.hpp) ----
+    // configure_slots(n, prefill_cap): n sequences on this whole-model forward (verify_rows > 0). Slot 0 is the forward's own
+    // sequence; slots 1 .. n-1 get their own cross-position caches (latent rows, indexer token / group keys, the next-token
+    // block's), position and token history. The lone-sequence API (step, prefill, forward_rows, nextn_rows, ...) acts on the
+    // BOUND slot: slot 0 until bind_slot / a slot call binds another (binding swaps host pointers only). Refused under TP,
+    // with the DFly2 drafter (its rows alias slot 0's caches) and with STRIX_HY4_PF_MHA (its halo is one sequence's).
+    // forward_slots: groups (slot, rows) in order, tokens host [sum rows]; group g row i at position slot_committed + i.
+    //   A lone group with auto_commit is a prompt piece (<= prefill_cap rows): prefill() on the slot (prompt_rows windows;
+    //   rows passes without them). Else one rows pass of <= verify_rows rows: a lone group is forward_rows on its slot;
+    //   several groups run every projection, norm, expert and the head once over all rows, the cache stores, indexer and
+    //   flash per group on its slot's caches and Engram per row from its slot's history, so every row is bitwise its slot
+    //   alone (forward_rows' per-row invariant: no reduction depends on the row count or on another row).
+    //   Returns device [rows][hidden] output_norm rows (the MTP teacher input; stable until the next forward_slots), greedy
+    //   ids of a rows pass in rows_greedy(). auto_commit false keeps the window until commit_slots(accept[g]). Synchronises.
+    void configure_slots(std::uint32_t n, std::uint32_t prefill_cap);
+    [[nodiscard]] std::uint32_t slot_count() const noexcept;  // 0 before configure_slots
+    [[nodiscard]] std::uint64_t slot_bytes() const noexcept;  // device bytes of the caches of slots 1 .. n-1 (receipt)
+    [[nodiscard]] std::uint32_t slot_committed(std::uint32_t slot) const;
+    void reset_slot(std::uint32_t slot);
+    void bind_slot(std::uint32_t slot);
+    const float* forward_slots(const session::SlotRows* groups, std::uint32_t n, const std::uint32_t* tokens, bool auto_commit);
+    void commit_slots(const std::uint32_t* accept);
+    // Host [vocab] logits of the last row of the last prompt piece (forward_slots with one auto-committed group): prefill()'s
+    // last-row logits (prompt_rows windows) or the last rows pass's logits row; the piece's next id = their first max.
+    [[nodiscard]] const std::vector<float>& slot_prompt_logits() const noexcept;
 
     // ---- next-token (MTP) block (options.nextn, whole-model rank; GGUF block config().layers), host oracle
     // HostRef::nextn_step. Rows r = 0 .. R-1 at block positions pos0 + r, its own K/V (positions < pos0 cached by earlier
@@ -219,6 +248,12 @@ public:
     // prefill() reports every prompt row's output_norm(hidden) (device rows, valid during the call) with its first position:
     // the MTP teacher input of the prompt. Empty function = off (the default; no extra work).
     void set_prompt_hidden(std::function<void(const float* rows, std::uint32_t p0, std::uint32_t n)> sink);
+    // Wide teacher K/V (FAST prompt windows, one node): with set_prompt_kv(true) the prompt window itself writes the
+    // next-token block's K/V (latent row, indexer keys) of every window row whose successor id is known, with the
+    // window's row GEMMs, before the sink runs; prompt_kv_rows() = how many leading rows of the sink call it wrote (0:
+    // none, the caller feeds them as before). Drafts only: the target's rows and ids are untouched. Cleared with the sink.
+    void set_prompt_kv(bool on);
+    [[nodiscard]] std::uint32_t prompt_kv_rows() const noexcept;
     // Device glue of the shared MTP chain (strix/spec/mtp_chain.hpp EngineChainDev) and a synchronising id read.
     float* alloc_f32(std::size_t floats);
     void free_f32(float* p) noexcept;

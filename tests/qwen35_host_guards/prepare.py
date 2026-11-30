@@ -28,7 +28,7 @@ def body(path, marker):
     body("src/cuda/core/dense/dense.cu", marker)
     for marker in ("cudaError_t dense_rows(", "cudaError_t dense_rows_multi(")
 ))
-(out / "mma_support.inc").write_text(extract("src/cuda/core/dense/dense_mma.cu", "bool dense_mma_supported(", "cudaError_t dense_mma_launch("))
+(out / "mma_support.inc").write_text(extract("src/cuda/core/dense/dense_mma.cu", "static bool dense_mma_supported_up_to(", "cudaError_t dense_mma_launch("))
 text = (root / "src/cuda/core/dense/nvfp4.cu").read_text()
 parts = []
 for begin, end in [("using WorkspaceKey", "template <"), ("cudaError_t ensure_ws(", "__global__ void amax_kernel_bf16"), ("cudaError_t nvfp4_reserve_workspace(", "namespace {")]:
@@ -117,7 +117,7 @@ b = text.index(";", a) + 1
 # The host window guard records scratch writes with its existing CPU mocks.
 # Project the shared scatter views into the mocks' by-value inputs.
 (out / "window_types.inc").write_text(f'#include "{(root / "src/core/step_inputs_plan.hpp").as_posix()}"\n' + r'''
-#include "strix/session/linear_verify_step.hpp"
+#include "strix/spec/verify/linear_verify_step.hpp"
 #include <array>
 #include <bit>
 #include <cstring>
@@ -132,7 +132,8 @@ struct TreePack { std::uint32_t leaf, pos[si::kRows], idx[si::kRows]; };
 ''' + "\n".join([body(eng, "struct StepUpload {") + ";", body(eng, "exec::StepBlock linear_inputs(")]))
 parts = [body(eng, "void reset() {"), body(eng, "void window_prologue("), body(eng, "RowsOut forward("),
          body(eng, "RowsOut forward_fed("), body(eng, "RowsOut run_rows("), body(eng, "void commit_rows("),
-         body(eng, "[[nodiscard]] bool decode8_on()"), body(eng, "void decode8_catch_up()")]
+         body(eng, "[[nodiscard]] bool decode8_on()"), body(eng, "[[nodiscard]] bool q4_on()"),
+         body(eng, "[[nodiscard]] bool shadow_on()"), body(eng, "void decode8_catch_up()")]
 code = "\n".join(parts)
 for view in ("Linear", "Tree", "FedRows"):
     launch = f"si::enqueue(&d_step->step, si::{view}"

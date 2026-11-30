@@ -3,6 +3,7 @@
 // GLM-5 glm_host.hpp swiglu). gate is clamped from above, up on both sides; NaN inputs pass through.
 // A limit of +infinity is NONE (every comparison is false), e.g. an unclamped shared expert. The silu expression and its exp
 // stay the family's math (they differ in bits between families); only the clamp is the shared trait.
+#include <cstdint>
 #include <limits>
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
@@ -12,6 +13,8 @@
 #endif
 
 namespace strix::moe {
+
+enum class ExpertActivation : std::uint8_t { softcapped_swiglu, gelu_tanh };
 
 inline constexpr float kSwigluNoClamp = std::numeric_limits<float>::infinity();
 
@@ -31,6 +34,17 @@ template <class Math>
 STRIX_MOE_ACT_HD inline float swiglu_sigmoid_product(float gate, float up) {
     return (gate * (1.0F / (1.0F + Math::exp(-gate)))) * up;
 }
+
+// The gate/up sums stay in FP32 through this epilogue. The caller
+// chooses the down projection's operand encoding.
+template <class Math>
+struct GeluTanh {
+    STRIX_MOE_ACT_HD float operator()(float gate, float up) const {
+        const float cube = (gate * gate) * gate;
+        const float transformed = 0.79788456080286535588F * (gate + 0.044715F * cube);
+        return ((0.5F * gate) * (1.0F + Math::tanh(transformed))) * up;
+    }
+};
 
 // The sigmoid operates on the raw gate. Only the linear gate factor
 // and the up projection are softcapped.

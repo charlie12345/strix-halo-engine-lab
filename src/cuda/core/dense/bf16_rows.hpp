@@ -107,7 +107,8 @@ inline cudaError_t enqueue_bf16_dense_rows(const float* input, unsigned input_wi
                                            cudaStream_t stream, DenseArith arithmetic, BigCtx* context,
                                            const device::Profile* profile = nullptr,
                                            core::Bf16Operand operand = core::Bf16Operand::fp32,
-                                           int* planes_report = nullptr) {
+                                           int* planes_report = nullptr,
+                                           bool wide_short_rows = false) {
     if (planes_report) *planes_report = 0;
     const Bf16DenseRowGroup group{input, input_width, projections};
     if (profile && arithmetic == DenseArith::mma3 && rows <= kMaxRows)
@@ -146,6 +147,11 @@ inline cudaError_t enqueue_bf16_dense_rows(const float* input, unsigned input_wi
         }
     }
     cudaError_t status = cudaSuccess;
+    if (wide_short_rows && !context && rows > kMaxRows && rows <= kMaxWideBf16Rows &&
+        arithmetic == DenseArith::mma3 && short_count == projections.size() &&
+        std::ranges::all_of(projections, [&](const auto& p) { return detail::bf16_mma3_tile(input_width, p.outputs); }))
+        return dense_bf16_mma3_rows_wide(short_weights.data(), short_outputs.data(), static_cast<int>(short_count),
+                                         input, rows, round_bf16, stream);
     // One row of one rounded narrow projection: the output split of the incumbent rounded MMA3 rows kernel (bitwise
     // against it: tests/cuda_core/mixlat_cuda_fixture.cu). Its 16-byte weight and input loads keep the incumbent on
     // any other alignment. The operand class does not reach this path: the rows kernel always splits three terms.

@@ -1,9 +1,9 @@
 # Sixteen-row BatchForward steps
 
 One `BatchForward::step()` can hold up to sixteen real rows over every request: the
-model data `[speculation] forward_rows = 16` in `models/deepseek-v4.1-flash.toml`
+model data `[drafter.policy] forward_rows = 16` in `models/deepseek-v4.1-flash.toml`
 (generated into `strix/model_data/deepseek_v4_1_flash.hpp`). The default step width is
-`[speculation] default_rows = 8`; `STRIX_DS41_BATCH_ROWS16=1` selects sixteen rows and
+`[drafter.policy] default_rows = 8`; `STRIX_DS41_BATCH_ROWS16=1` selects sixteen rows and
 `=0` eight; both ranks must use the same value (the serve hello checks it). Sixteen-row
 steps are bit-exact per request (pair gate: 12 and 16 requests and DSpark at eight, 0
 rows differ) but slower served: decode B=1 + C8 8x128 FAST, three A/B pairs, C8
@@ -13,7 +13,7 @@ almost no window.
 
 `BatchForward::row_limit()` reports the limit captured by a forward.
 `BatchForward::configured_row_limit()` reports the setting for planning before
-construction. `BatchForward::max_rows` (`[speculation] window_rows = 8`) is the
+construction. `BatchForward::max_rows` (`[drafter.policy] window_rows = 8`) is the
 maximum consecutive segment of one request, including a speculative window.
 For example, sixteen requests can each contribute one row, or two requests can
 each contribute eight rows. Longer segments are rejected before state changes.

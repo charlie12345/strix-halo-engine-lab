@@ -81,6 +81,8 @@ struct LayerCosts {
     double transfer_ms_per_row = 0;
     double fixed_ms = 0;
     bool has_transfer = false;
+    // Optional increment to the balanced length model, in ms per causal query/key pair.
+    double causal_ms_per_pair = 0.0;
 };
 inline const serve::Json& cost_field(const serve::Json& object, std::string_view key) {
     const auto* value = object.find(key);
@@ -107,6 +109,8 @@ inline LayerCosts parse_costs(std::string_view text, std::uint64_t context) {
         if (bucket_context <= 0) throw std::invalid_argument("pair prefill cost context must be positive");
         LayerCosts candidate;
         candidate.context = static_cast<std::uint64_t>(bucket_context);
+        if (const auto* causal = bucket.find("causal_ms_per_pair"))
+            candidate.causal_ms_per_pair = cost_number(*causal);
         const auto* transfer = bucket.find("transfer_ms_per_row");
         const auto* fixed = bucket.find("fixed_ms");
         if ((transfer == nullptr) != (fixed == nullptr))
@@ -358,7 +362,9 @@ inline PairRoute resolve_pair_route(std::uint64_t prompt, std::uint32_t legacy, 
     PairRoute out;
     out.chunk = choose_chunk(chunk_value, legacy, prompt, costs, prediction);
     if (length_policy && !(costs && costs->has_transfer)) {
-        out.policy = "length";
+        auto model = pipeline_cost;
+        if (costs) model.causal_ms_per_pair = costs->causal_ms_per_pair;
+        out.policy = model.causal_ms_per_pair > 0.0 ? "length-causal" : "length";
         const std::array<std::uint32_t, 1> explicit_rows{out.chunk.rows};
         const bool fixed_rows = chunk_value != nullptr;
         const auto candidates = fixed_rows ? std::span<const std::uint32_t>(explicit_rows)
@@ -366,7 +372,7 @@ inline PairRoute resolve_pair_route(std::uint64_t prompt, std::uint32_t legacy, 
         // Prefill-only runs the entire prompt (below), so its candidates must hold for the full prompt;
         // trimming to a legal prefix is only sound when the suffix is handed off.
         const bool full_prompt = execution == PairExecution::prefill_only;
-        out.model = pair::choose_pipeline(prompt - prompt % 8U, pipeline_cost, candidates, [&](std::uint32_t rows) {
+        out.model = pair::choose_pipeline(prompt - prompt % 8U, model, candidates, [&](std::uint32_t rows) {
             if (full_prompt) return rows <= legacy && rows < prompt && valid_chunk(rows, prompt);
             const auto prefix = legal_prefix(prompt, rows);
             return rows <= legacy && rows < prefix && valid_chunk(rows, prefix);

@@ -52,7 +52,14 @@ inline constexpr std::int64_t vocab = 129280;
 } // namespace dims
 namespace drafter {
 inline constexpr std::int64_t block = 5;
+inline constexpr std::string_view file_suffix = "-DSpark-MXFP4.gguf";
 inline constexpr std::string_view kind = "block";
+inline constexpr std::int64_t lookup_tokens = 65536;
+namespace policy {
+inline constexpr std::int64_t default_rows = 8;
+inline constexpr std::int64_t forward_rows = 16;
+inline constexpr std::int64_t window_rows = 8;
+} // namespace policy
 } // namespace drafter
 namespace extras {
 inline constexpr std::int64_t dspark_block_size = 5;
@@ -110,11 +117,6 @@ inline constexpr std::string_view levers = "turbo";
 } // namespace turbo
 } // namespace presets
 inline constexpr std::string_view schema = "strix-model/v1";
-namespace speculation {
-inline constexpr std::int64_t default_rows = 8;
-inline constexpr std::int64_t forward_rows = 16;
-inline constexpr std::int64_t window_rows = 8;
-} // namespace speculation
 namespace tokens {
 inline constexpr std::int64_t bos_token_id = 0;
 inline constexpr std::int64_t eos_token_id = 1;

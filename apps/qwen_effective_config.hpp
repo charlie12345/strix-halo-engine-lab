@@ -1,6 +1,7 @@
 #pragma once
 #include <strix/weight/family.hpp>
 
+#include "strix/ple_table.hpp"
 #include "strix/deploy/device.hpp"
 #include "strix/deploy/footprint.hpp"
 #include "qwen_yarn_memory.hpp"
@@ -388,8 +389,7 @@ inline std::optional<ple_reclaim::Config> prefill_reclaim_config(const Options& 
         for (const auto& tensor : manifest.tensors) {
             if (tensor.residency == ResidencyPolicy::file_backed_candidate) {
                 if (table || tensor.role != TensorRole::ngram_table || tensor.dimensions.size() != 2U ||
-                    (tensor.ggml_type != 20U && tensor.ggml_type != 30U) ||
-                    (tensor.ggml_type == 20U && tensor.dimensions[0] % 32U)) return {};
+                    !ple_stored_row_bytes(tensor.ggml_type, tensor.dimensions[0])) return {};
                 table = &tensor;
             } else if (tensor.placement.kind == PlacementKind::local) {
                 registered.push_back({tensor.absolute_offset / *page * *page,
@@ -413,7 +413,7 @@ inline std::optional<ple_reclaim::Config> prefill_reclaim_config(const Options& 
         }
         config.table_offset = table->absolute_offset;
         config.table_rows = table->dimensions[1];
-        config.stored_row_bytes = table->ggml_type == 20U ? table->dimensions[0] / 32U * 18U : table->dimensions[0] * 2U;
+        config.stored_row_bytes = ple_stored_row_bytes(table->ggml_type, table->dimensions[0]);
         if (!config.stored_row_bytes || config.table_rows > UINT64_MAX / config.stored_row_bytes ||
             config.stored_row_bytes * config.table_rows != table->byte_size) return {};
         config.mapping_bytes = prefill_checked_add(config.table_offset, table->byte_size);
@@ -554,7 +554,7 @@ inline bool decline_profile_lowbit_on_batching(Options& o, Env& environment) {
     w.method.clear();
     if (o.product_profile.is_turbo())
         environment[std::string(strix::profile::turbo::kCacheNamespaceEnv)] = o.product_profile.cache_namespace();
-    std::cerr << "turbo weights: " << w.note << '\n';
+    std::cerr << "turbo weights: TIER DOWNGRADE weights=native (" << w.note << ")" << '\n';
     return true;
 }
 inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request) {
@@ -940,8 +940,6 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
             try {
                 apply_default_known_prefill_tails(candidate, result.environment.contains("STRIX_QPF2K_SCHED") ?
                     result.environment.at("STRIX_QPF2K_SCHED").c_str() : "14");
-                if (candidate.known_prefix_ladder_tail_rows.empty())
-                    candidate.known_prefix_ladder_tail_rows = candidate.known_prefix_tail_rows;
                 if (rows == 16384U) {
                     // Compile under the UMA ceiling, then replace these sizing
                     // bounds with the actual main+tail requirements below.
@@ -971,6 +969,7 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
                     validate_prefill_numerical_profile_cli(candidate);
                     required = memory.estimate(candidate);
                 }
+                settle_known_prefill_prompt_ladder(candidate);
                 const auto add = prefill_checked_add;
                 std::uint64_t native_gtt = 0;
                 if (rows == 16384U) {

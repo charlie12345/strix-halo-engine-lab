@@ -1,11 +1,22 @@
 #include "strix/cohort_step_plan.hpp"
+#include <algorithm>
 #include <array>
+#include <cstdlib>
+#include <functional>
+#include <map>
+#include <memory>
+#include <random>
+#include <source_location>
+#include <string>
+#include <vector>
 #include <iostream>
 #include <stdexcept>
 #include <utility>
 
 namespace {
-void require(bool pass) { if (!pass) throw std::runtime_error("cohort step plan mismatch"); }
+void require(bool pass, std::source_location at = std::source_location::current()) {
+    if (!pass) throw std::runtime_error("cohort step plan mismatch at line " + std::to_string(at.line()));
+}
 static_assert(strix::cohort_row_split(24U)[1].offset == 16U);
 static_assert(strix::cohort_row_split(15U)[0].rows == 16U);
 static_assert(strix::cohort_row_split(31U)[0].rows == 32U);
@@ -119,8 +130,146 @@ void check(std::span<const std::uint32_t> rows, std::size_t old_steps, std::size
         require(actual == reference);
     }
 }
+
+// The joint cycle's pass plan (cohort_budget_groups + cohort_step_chunks) equals the batch runner's former inline plan
+// (budget_cohorts before the move to the shared header): same groups, chunks, primaries and owner queries in the same
+// order, so the private route's passes are unchanged and the serve cohort route plans the same passes.
+struct FakeOwner { std::size_t member; std::uint32_t rows; };
+struct OwnerBook {
+    std::map<std::pair<std::size_t, std::uint32_t>, std::shared_ptr<FakeOwner>> owners;
+    std::vector<std::pair<std::size_t, std::uint32_t>> calls;
+    std::uint32_t largest = 8;  // owners of more rows do not exist
+    std::shared_ptr<FakeOwner> get(std::size_t member, std::uint32_t rows) {
+        calls.emplace_back(member, rows);
+        if (rows > largest) return nullptr;
+        auto& o = owners[{member, rows}];
+        if (!o) o = std::make_shared<FakeOwner>(FakeOwner{member, rows});
+        return o;
+    }
+};
+struct PlannedChunk { std::vector<std::size_t> members; const FakeOwner* primary; };
+using JointPlan = std::vector<std::vector<PlannedChunk>>;  // per budget group, members = input indices
+JointPlan reference_plan(const std::vector<std::uint32_t>& rows, std::uint32_t budget, OwnerBook& book) {
+    std::vector<std::vector<std::size_t>> groups;
+    const auto sum_of = [&](const std::vector<std::size_t>& g) { std::uint32_t s = 0; for (auto i : g) s += rows[i]; return s; };
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        if (!rows[i]) continue;
+        bool placed = false;
+        for (auto& g : groups) if (sum_of(g) + rows[i] <= budget) { g.push_back(i); placed = true; break; }
+        if (!placed) groups.push_back({i});
+    }
+    JointPlan plan;
+    for (const auto& g : groups) {
+        auto& out = plan.emplace_back();
+        std::vector<std::uint32_t> counts;
+        for (auto i : g) counts.push_back(rows[i]);
+        std::vector<const FakeOwner*> used;
+        for (auto i : g) used.push_back(book.get(i, rows[i]).get());
+        for (const auto& indices : strix::cohort_step_plan(counts, 16U)) {
+            PlannedChunk c{{}, nullptr};
+            for (auto j : indices) c.members.push_back(g[j]);
+            if (c.members.size() >= 2U) {
+                const auto total = sum_of(c.members);
+                for (auto i : g) {
+                    auto o = book.get(i, std::min(total, 8U));
+                    if (o && std::find(used.begin(), used.end(), o.get()) == used.end()) { c.primary = o.get(); used.push_back(o.get()); break; }
+                }
+            }
+            out.push_back(std::move(c));
+        }
+    }
+    return plan;
+}
+JointPlan shared_plan(const std::vector<std::uint32_t>& rows, std::uint32_t budget, OwnerBook& book) {
+    JointPlan plan;
+    for (const auto& g : strix::cohort_budget_groups(rows, budget)) {
+        auto& out = plan.emplace_back();
+        std::vector<std::uint32_t> counts;
+        for (auto i : g) counts.push_back(rows[i]);
+        const auto steps = strix::cohort_step_chunks<FakeOwner>(counts, 16U, 8U,
+            [&](std::size_t k, std::uint32_t n) { return book.get(g[k], n); });
+        for (const auto& step : steps) {
+            PlannedChunk c{{}, step.primary.get()};
+            for (auto j : step.members) c.members.push_back(g[j]);
+            out.push_back(std::move(c));
+        }
+    }
+    return plan;
+}
+void check_joint_plan() {
+    std::mt19937 rng(1129U);
+    const std::array<std::uint32_t, 4> choices{0U, 2U, 4U, 8U};
+    std::size_t cases = 0, shared_steps = 0;
+    for (std::uint32_t largest : {8U, 4U}) for (std::uint32_t budget : {16U, 32U}) for (int trial = 0; trial < 4000; ++trial) {
+        std::vector<std::uint32_t> rows(1U + rng() % 16U);
+        for (auto& r : rows) r = choices[rng() % choices.size()];
+        std::stable_sort(rows.begin(), rows.end(), std::greater<>());
+        OwnerBook a, b;
+        a.largest = b.largest = largest;
+        const auto expected = reference_plan(rows, budget, a);
+        const auto actual = shared_plan(rows, budget, b);
+        require(expected.size() == actual.size() && a.calls == b.calls);
+        for (std::size_t g = 0; g < expected.size(); ++g) {
+            require(expected[g].size() == actual[g].size());
+            for (std::size_t c = 0; c < expected[g].size(); ++c) {
+                require(expected[g][c].members == actual[g][c].members);
+                const auto* e = expected[g][c].primary;
+                const auto* x = actual[g][c].primary;
+                require(!e == !x && (!e || (e->member == x->member && e->rows == x->rows)));
+                // A shared step's owner is idle: nobody verifies with it in this cycle.
+                if (const auto* p = actual[g][c].primary) {
+                    ++shared_steps;
+                    for (auto i : actual[g][c].members) require(!(p->member == i && p->rows == rows[i]));
+                }
+            }
+        }
+        ++cases;
+    }
+    // C8 at 2 rows per lane: ONE 16-row step on an idle 8-row owner (the small plan needs two 8-row passes).
+    OwnerBook book;
+    const std::vector<std::uint32_t> c8(8U, 2U);
+    const auto plan = shared_plan(c8, 32U, book);
+    require(plan.size() == 1U && plan[0].size() == 1U && plan[0][0].members.size() == 8U && plan[0][0].primary &&
+            plan[0][0].primary->rows == 8U);
+    // C8 at 4 rows: two 16-row steps, each on its own idle 8-row owner.
+    const auto c8w = shared_plan(std::vector<std::uint32_t>(8U, 4U), 32U, book);
+    require(c8w.size() == 1U && c8w[0].size() == 2U && c8w[0][0].primary && c8w[0][1].primary &&
+            c8w[0][0].primary != c8w[0][1].primary);
+    // C4 at 8 rows: every 8-row owner is busy, so no lane shares (why a sharing lane holds at most 4 rows).
+    const auto c4 = shared_plan(std::vector<std::uint32_t>(4U, 8U), 32U, book);
+    for (const auto& c : c4[0]) require(!c.primary);
+    // Draft caps by live lanes = the joint cycle's capacity; budget 8 is the former one-owner table {7, 3, 1}.
+    require((strix::cohort_draft_rows_by_live(32U, 8U, 8U) == std::vector<std::uint32_t>{7, 3, 3, 3, 3, 3, 3, 3}));
+    require((strix::cohort_draft_rows_by_live(16U, 8U, 8U) == std::vector<std::uint32_t>{7, 3, 3, 3, 1, 1, 1, 1}));
+    require((strix::cohort_draft_rows_by_live(8U, 8U, 4U) == std::vector<std::uint32_t>{7, 3, 1, 1}));
+    require(strix::cohort_draft_rows_by_live(32U, 8U, 16U).back() == 1U);
+    // The priced decoder's draft budget (serve cohort route): one widest cohort step unless STRIX_COHORT_ROWS is set.
+    // Its table equals the joint table up to 4 live lanes; from 5 lanes a full round holds at most one step of rows.
+    {
+        const auto priced = strix::cohort_priced_rows();
+        if (std::getenv("STRIX_COHORT_ROWS") == nullptr) require(priced == strix::cohort_step_rows());
+        else require(priced == strix::cohort_joint_rows());
+        const auto table = strix::cohort_draft_rows_by_live(std::max(priced, 16U), 8U, 8U);
+        const auto joint = strix::cohort_draft_rows_by_live(32U, 8U, 8U);
+        if (priced == 16U) {
+            require(std::equal(table.begin(), table.begin() + 4, joint.begin()));
+            for (std::uint32_t live = 5; live <= 8; ++live) {
+                const std::vector<std::uint32_t> full(live, table[live - 1U] + 1U);
+                require(table[live - 1U] + 1U == 2U);
+                const auto p = shared_plan(full, std::max(priced, 2U * live), book);
+                // one budget group of at most one step of rows (16); at 8 lanes exactly one shared step
+                require(p.size() == 1U && 2U * live <= 16U);
+                if (live == 8U) require(p[0].size() == 1U && p[0][0].members.size() == live);
+            }
+        }
+    }
+    require(strix::cohort_budget_groups(std::vector<std::uint32_t>{8, 8, 8, 8, 4, 2, 0}, 32U) ==
+            (std::vector<std::vector<std::size_t>>{{0, 1, 2, 3}, {4, 5}}));
+    std::cout << "joint plan: " << cases << " cases equal the former inline plan, " << shared_steps << " shared steps\n";
+}
 }
 int main(int argc, char* argv[]) {
+    check_joint_plan();
     check_row_splits();
     check_combine_joins();
     if (argc > 1) require(strix::cohort_step_rows() == (std::string_view(argv[1]) == "16" ? 16U : 8U));

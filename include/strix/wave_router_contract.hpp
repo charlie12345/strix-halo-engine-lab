@@ -15,6 +15,14 @@ inline constexpr bool staged_router_logits_eligible(std::uint64_t hidden, std::u
         weight_address != 0 && weight_address % 16U == 0;
 }
 inline constexpr std::uint32_t staged_router_logits_lds_bytes = 30720;
+// One-row logits on the staged rows form (20 chunks of 128 features; float4 F32 loaders or uint2 loaders of the
+// registered BF16 copy of BF16-exact F32 weights): every expert keeps the ascending fused chain from feature zero,
+// the order of the one-row parallel form, so the logits are bit-identical. Dispatch eligibility only.
+inline constexpr bool staged_router_one_row_eligible(std::uint64_t hidden, std::uint64_t experts,
+    std::uintptr_t hidden_address, std::uintptr_t weight_address) noexcept {
+    return hidden == 2560 && experts != 0 && hidden_address != 0 && hidden_address % 16U == 0 &&
+        weight_address != 0 && weight_address % 16U == 0;
+}
 
 
 inline void validate_wave_router_selection_contract(

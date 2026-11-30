@@ -138,7 +138,9 @@ struct RouteRequest {
     Objective objective = Objective::ttft;
     std::vector<std::string> decode;  // unit that decodes afterwards; empty = where the route ends
     std::string pin;                  // option label to force; refused (with the reason) when it is not selectable
-    std::optional<std::vector<RouteGain>> multi_device_gain = std::nullopt; // explicit strict admission, empty evidence refuses multi
+    // Automatic multi-device routes require matching evidence. Native capacity placement and explicit
+    // pins can run without it. When supplied, the comparison governs these placements too.
+    std::optional<std::vector<RouteGain>> multi_device_gain = std::nullopt;
 };
 
 // ---- Result -------------------------------------------------------------------------------------------------------

@@ -14,11 +14,15 @@ namespace {
 
 using strix::inkling2::MiniAppendKind;
 using strix::inkling2::mini_resident_route;
+using strix::inkling2::mini_verify_limit;
+static_assert(mini_verify_limit(false, true) == 8U);
+static_assert(mini_verify_limit(true, false) == 8U);
+static_assert(mini_verify_limit(true, true) == 16U);
 
 constexpr bool check_routes() {
     for (bool packed : {false, true}) {
         for (bool graph : {false, true}) {
-            for (unsigned rows = 1; rows <= strix::inkling2::kMiniMaxVerifyRows; ++rows) {
+            for (unsigned rows = 1; rows <= strix::inkling2::kMiniWideVerifyRows; ++rows) {
                 const auto decode = mini_resident_route(MiniAppendKind::decode, 1U, packed, graph);
                 const auto verify = mini_resident_route(MiniAppendKind::verify, rows, packed, graph);
                 const auto prefill = mini_resident_route(MiniAppendKind::prefill, rows, packed, graph);
@@ -36,6 +40,9 @@ constexpr bool check_routes() {
 }
 
 static_assert(check_routes());
+static_assert(strix::inkling2::mini_verify_limit(false, true) == 8U);
+static_assert(strix::inkling2::mini_verify_limit(true, false) == 8U);
+static_assert(strix::inkling2::mini_verify_limit(true, true) == 16U);
 
 // CUDA (grouped_prefill): every prefill row keeps the grouped tile, a one-row chunk included, while decode and verify
 // rows keep their routes; a packed CUDA decoder packs cohort rows at every width, HIP only with the served route lever.
@@ -265,7 +272,7 @@ struct Shape {
 };
 
 bool check_windows() {
-    constexpr unsigned count = strix::inkling2::kMiniMaxVerifyRows;
+    constexpr unsigned count = strix::inkling2::kMiniWideVerifyRows;
     constexpr unsigned position = 1023U;
     std::array<float, count * Shape::kQueryWidth> query{}, output{};
     std::array<float, count * Shape::kKvWidth> keys{}, values{};

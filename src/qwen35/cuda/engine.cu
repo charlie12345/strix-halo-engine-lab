@@ -1,7 +1,9 @@
 // Qwen3.8-27B dense family (`qwen35`) CUDA engine over the shared cuda_core. See include/strix/qwen35/cuda_engine.hpp.
 // Home: specific (model layer composition); all arithmetic is in src/cuda_core (shared).
+#include "strix/attn/kv_nvfp4_decode.hpp"
 #include "strix/device/graph_inspection.hpp"
 #include "strix/qwen35/cuda_engine.hpp"
+#include "strix/session/slot_book.hpp"
 
 #include <algorithm>
 #include <array>
@@ -28,6 +30,7 @@
 #include "strix/gguf_reader.hpp"
 #include "strix/gguf_writer.hpp"
 #include "strix/session/linear_verify_step.hpp"
+#include "strix/session/recurrent_slot_state.hpp"
 #include "strix/spec/draft_rows.hpp"
 #include "strix/wave_fit.hpp"
 #include "../../core/dense_linear.hpp"
@@ -515,7 +518,13 @@ struct CudaEngine::Impl {
         ao = alloc<float>(static_cast<std::size_t>(RM) * c.heads * c.head_dim);
         hid = alloc<float>(static_cast<std::size_t>(RM) * c.intermediate);
         logits = alloc<float>(static_cast<std::size_t>(RM) * c.vocab);
-        scratch = alloc<float>(std::max(cc::attention_scratch_floats(ad, RM), cc::attention_decode8_scratch_floats(ad, RM)));
+        if (int(opt.decode_attn8) + int(opt.decode_nvfp4) + int(opt.decode_int4) > 1)
+            throw std::invalid_argument("decode_attn8, decode_nvfp4 and decode_int4 are three KV read forms: pick one");
+        const bool q4 = opt.decode_nvfp4 || opt.decode_int4;
+        scratch = alloc<float>(std::max({cc::attention_scratch_floats(ad, RM), cc::attention_decode8_scratch_floats(ad, RM),
+                                         q4 ? cc::attention_decode_nvfp4_scratch_floats(ad, RM) : std::size_t{0}}));
+        if (q4 && cc::kv_shadow_nvfp4_plane_bytes(ad, opt.decode_int4) == 0)
+            throw std::invalid_argument("decode_nvfp4 / decode_int4: the 4-bit K/V shadow does not support this attention geometry");
         d_ids = alloc<std::uint32_t>(RM);
         d_pos = alloc<std::uint32_t>(1);
         d_tree = alloc<std::uint32_t>(si::kTreeWords, true);
@@ -610,6 +619,7 @@ struct CudaEngine::Impl {
         cc::RowMap rm{};
         const cc::KvShadowE4m3* sh8 = nullptr;  // decode_attn8: the layer's e4m3 shadow (FAST8 decode attention), else BF16 attention
         bool trunk_projection = false;
+        const cc::KvShadowNvfp4* sh4 = nullptr;  // decode_nvfp4: the layer's NVFP4 shadow (split-K decode over the 4-bit planes)
     };
 
     // GEMVs that share x: one launch when format and in agree (bitwise equal either way), else separate launches.
@@ -651,7 +661,8 @@ struct CudaEngine::Impl {
         CK(cc::rope_apply(q, qdst, c.rotary_dim, cos_t, sin_t, b.pos, s, b.rm));
         CK(cc::rope_apply(k, kvv, c.rotary_dim, cos_t, sin_t, b.pos, s, b.rm));
         CK(cc::kv_store(ad, k, v, b.kc, b.vc, b.pos, rows, s, b.rm));
-        CK(cc::attention_decode_kv(ad, q, qdst, qg + D, qsrc, b.kc, b.vc, b.sh8, b.pos, rows, ao, scratch, s, b.rm));
+        if (b.sh4) CK(cc::attention_decode_kv(ad, q, qdst, qg + D, qsrc, b.kc, b.vc, b.sh4, b.pos, rows, ao, scratch, s, b.rm));
+        else CK(cc::attention_decode_kv(ad, q, qdst, qg + D, qsrc, b.kc, b.vc, b.sh8, b.pos, rows, ao, scratch, s, b.rm));
         window_project(w.o, attn_output_activation, b.trunk_projection, ao, b.x, rows, b.x);
     }
 
@@ -687,6 +698,7 @@ struct CudaEngine::Impl {
                 window_project(w.out, recur_output_activation, true, gout, x, rows, x);
             } else {
                 Bufs ab{x, xn, d_pos, kc[l], vc[l], {}, decode8_on() ? &pf.sh[l] : nullptr, true};
+                if (q4_on()) ab.sh4 = &q4[l];
                 if (tree_mode) ab.rm = cc::RowMap{d_tree + 1, nullptr, 0, d_tree + 1 + cc::kMaxRows};
                 attn_mixer(w, ab, rows);
             }
@@ -708,7 +720,7 @@ struct CudaEngine::Impl {
     // shadow is allocated on first use. run_rows refuses a window whose entry skipped this.
     void window_prologue(std::uint32_t rows) {
         core::require_capacity(committed, rows, opt.max_positions);
-        if (decode8_on()) decode8_catch_up();
+        if (shadow_on()) decode8_catch_up();
     }
 
     RowsOut forward(const std::uint32_t* tokens, std::uint32_t rows, LogitRows want, const strix::spec::TreeWindow* tree = nullptr) {
@@ -716,7 +728,7 @@ struct CudaEngine::Impl {
         if (tree && tree->rows != rows) throw std::runtime_error("forward_tree: descriptor rows != rows");
         // decode_attn8 reads keys from the e4m3 shadow by position (attention.hpp attention_decode8: no own-K/V index), so a
         // leaf row could not read its own key there: tree windows run on the exact BF16 attention only.
-        if (tree && decode8_on()) throw std::runtime_error("forward_tree: not with decode_attn8 (the e4m3 shadow has no leaf K/V index)");
+        if (tree && shadow_on()) throw std::runtime_error("forward_tree: not with decode_attn8 / decode_nvfp4 (the shadow has no leaf K/V index)");
         core::validate_token_ids(tokens, rows, c.vocab);
         window_prologue(rows);
         StepUpload in{};
@@ -789,7 +801,7 @@ struct CudaEngine::Impl {
 #ifdef STRIX_QWEN27_STEP_PROGRAM
     void prepare_step_program() {
         if (step_program) return;
-        if (!graphs_on || !opt.multi_gemv || opt.pdl || decode8_on() || opt.dense_activation || opt.qual_null_order ||
+        if (!graphs_on || !opt.multi_gemv || opt.pdl || shadow_on() || opt.dense_activation || opt.qual_null_order ||
             opt.dense_arithmetic != cc::DenseArith::mma3 || opt.turbo_weights != TurboWeights::off)
             throw std::invalid_argument("--step-program requires graphs, grouped MMA3, BF16 KV, and PDL off");
 
@@ -874,7 +886,7 @@ struct CudaEngine::Impl {
 
     // The window after its inputs are on the device (d_pos, d_ids): replay (or capture) the trunk graph of (rows, want).
     RowsOut run_rows(std::uint32_t rows, LogitRows want) {
-        if (decode8_on() && d8_end != committed) throw std::logic_error("forward_rows: decode_attn8 shadow behind the committed prefix (window_prologue not run)");
+        if (shadow_on() && d8_end != committed) throw std::logic_error("forward_rows: decode shadow (decode_attn8 / decode_nvfp4) behind the committed prefix (window_prologue not run)");
         const std::uint32_t key = rows * 4 + static_cast<std::uint32_t>(want) + (tree_mode ? 1u << 16 : 0u);  // tree graphs keyed apart
         if (graphs_on) {
             auto it = graphs.find(key);
@@ -921,7 +933,7 @@ struct CudaEngine::Impl {
         }
         // decode_attn8: the window's rows were quantised into the shadow right after kv_store (attn_mixer), so the committed
         // prefix stays mirrored when the shadow was current at the window start (window_prologue catches up first).
-        if (decode8_on() && d8_end == committed) d8_end += kk;
+        if (shadow_on() && d8_end == committed) d8_end += kk;
         committed += kk;
         last_rows = 0;
     }
@@ -951,11 +963,9 @@ struct CudaEngine::Impl {
         std::uint32_t* parity = nullptr;     // [slot]
         SlotDev dev{};
         std::uint32_t *accept = nullptr;
-        std::vector<std::uint32_t> len;
+        strix::session::SlotBook book;  // lengths, batch layout, per-group commit (shared: strix/session/slot_book.hpp)
         std::vector<cc::GdnCommitLayer> cl;
         std::unordered_map<std::uint32_t, Graph> graphs;
-        std::uint32_t last_groups = 0, last_rows = 0;
-        std::vector<SlotRows> last;
         __nv_bfloat16 *mtp_k = nullptr, *mtp_v = nullptr;
         std::size_t kv_stride = 0, conv_stride = 0, delta_stride = 0;
     } ss;
@@ -996,7 +1006,7 @@ struct CudaEngine::Impl {
     }
 
     void configure_slots(std::uint32_t n, bool mtp) {
-        if (opt.dense_activation || opt.decode_attn8 || opt.qual_null_order)
+        if (opt.dense_activation || opt.decode_attn8 || opt.decode_nvfp4 || opt.decode_int4 || opt.qual_null_order)
             throw std::invalid_argument("configure_slots: narrow activations, FP8 decode and the qualification null require a single session");
         if (n == 0) throw std::runtime_error("configure_slots: n must be >= 1");
         if (ss.n != 0) throw std::runtime_error("configure_slots: already configured");
@@ -1008,8 +1018,23 @@ struct CudaEngine::Impl {
             ss.mtp_k = alloc<__nv_bfloat16>(core::checked_product({ss.kv_stride, n}), true);
             ss.mtp_v = alloc<__nv_bfloat16>(core::checked_product({ss.kv_stride, n}), true);
         }
-        ss.conv_stride = static_cast<std::size_t>(gd.conv_channels()) * 3;
-        ss.delta_stride = 2 * static_cast<std::size_t>(gd.value_heads) * gd.key_dim * gd.value_dim;
+        std::uint32_t recurrent_layers = 0;
+        for (std::uint32_t l = 0; l < c.layers; ++l) recurrent_layers += L[l].attn ? 0U : 1U;
+        const session::RecurrentStateShape shape{recurrent_layers,
+            static_cast<std::uint64_t>(gd.value_heads) * gd.key_dim * gd.value_dim,
+            gd.conv_channels(), gd.conv_kernel, gd.value_heads};
+        const session::RecurrentStateFormat format{.matrix_copies = 2U,
+            .conv_history = session::ConvHistory::kernel_minus_one};
+        const session::RecurrentSlotLayout layout(shape, format, n, session::SlotPlacement::layer_major);
+        constexpr auto conv = session::RecurrentPiece::conv;
+        constexpr auto matrix = session::RecurrentPiece::matrix;
+        ss.conv_stride = layout.slot_stride_elems(conv);
+        ss.delta_stride = layout.slot_stride_elems(matrix);
+        if (recurrent_layers != 0U && ss.conv_stride != static_cast<std::size_t>(gd.conv_channels()) * 3U)
+            throw std::runtime_error("configure_slots: the GDN slot kernels hold 3 conv taps");
+        float* conv_base = recurrent_layers != 0U ? alloc<float>(layout.bytes(conv) / sizeof(float), true) : nullptr;
+        float* delta_base = recurrent_layers != 0U ? alloc<float>(layout.bytes(matrix) / sizeof(float), true) : nullptr;
+        std::uint32_t recurrent_layer = 0;
         for (std::uint32_t l = 0; l < c.layers; ++l) {
             if (L[l].attn) {
                 ss.kc.push_back(alloc<__nv_bfloat16>(core::checked_product({ss.kv_stride, n}), true));
@@ -1019,8 +1044,9 @@ struct CudaEngine::Impl {
             } else {
                 ss.kc.push_back(nullptr);
                 ss.vc.push_back(nullptr);
-                ss.conv.push_back(alloc<float>(core::checked_product({ss.conv_stride, n}), true));
-                ss.delta.push_back(alloc<float>(core::checked_product({ss.delta_stride, n}), true));
+                ss.conv.push_back(layout.element(conv_base, conv, 0U, recurrent_layer));
+                ss.delta.push_back(layout.element(delta_base, matrix, 0U, recurrent_layer));
+                ++recurrent_layer;
             }
         }
         std::uint32_t gi = 0;
@@ -1038,7 +1064,7 @@ struct CudaEngine::Impl {
         ss.dev.g_row0 = alloc<std::uint32_t>(RM, true);
         ss.dev.g_rows = alloc<std::uint32_t>(RM, true);
         ss.dev.g_slot = alloc<std::uint32_t>(RM, true);
-        ss.len.assign(n, 0);
+        ss.book.configure(n, opt.max_positions, RM);
         CK(cudaDeviceSynchronize());
         } catch (...) {
             (void)cudaStreamSynchronize(s);
@@ -1068,7 +1094,7 @@ struct CudaEngine::Impl {
         }
         CK(cudaMemsetAsync(ss.parity + slot, 0, 4, s));
         CK(cudaStreamSynchronize(s));
-        ss.len[slot] = 0;
+        ss.book.reset(slot);
     }
 
     void copy_slot(std::uint32_t dst, std::uint32_t src) {
@@ -1076,7 +1102,7 @@ struct CudaEngine::Impl {
         check_slot(src);
         if (dst == src) return;
         const std::size_t pitch = static_cast<std::size_t>(opt.max_positions) * c.head_dim * sizeof(__nv_bfloat16);
-        const std::size_t width = static_cast<std::size_t>(ss.len[src]) * c.head_dim * sizeof(__nv_bfloat16);
+        const std::size_t width = static_cast<std::size_t>(ss.book.committed(src)) * c.head_dim * sizeof(__nv_bfloat16);
         for (std::uint32_t l = 0; l < c.layers; ++l) {
             if (L[l].attn) {
                 if (width) {
@@ -1094,7 +1120,7 @@ struct CudaEngine::Impl {
         }
         CK(cudaMemcpyAsync(ss.parity + dst, ss.parity + src, 4, cudaMemcpyDeviceToDevice, s));
         CK(cudaStreamSynchronize(s));
-        ss.len[dst] = ss.len[src];
+        ss.book.set_committed(dst, ss.book.committed(src));
     }
 
     void trunk_slots(std::uint32_t rows, std::uint32_t groups, LogitRows want, bool auto_commit) {
@@ -1134,22 +1160,19 @@ struct CudaEngine::Impl {
         if (n == 0 || n > RM) throw std::runtime_error("forward_slots: 1..32 groups");
         StepUpload in{};
         in.groups = {};
+        std::vector<strix::session::SlotRows> want_groups(n);
+        for (std::uint32_t i = 0; i < n; ++i) want_groups[i] = {g[i].slot, g[i].rows};
+        const auto& plan = ss.book.plan(want_groups.data(), n);  // slot range, one group per slot, <= 32 rows, capacity
         std::uint32_t rows = 0;
-        std::vector<bool> seen(ss.n, false);
         for (std::uint32_t i = 0; i < n; ++i) {
-            check_slot(g[i].slot);
-            if (g[i].rows == 0 || g[i].rows > RM - rows) throw std::runtime_error("forward_slots: rows must total 1..32");
-            if (seen[g[i].slot]) throw std::runtime_error("forward_slots: a slot may appear once per batch");
-            seen[g[i].slot] = true;
-            core::require_capacity(ss.len[g[i].slot], g[i].rows, opt.max_positions);
-            core::validate_token_ids(tokens ? tokens + rows : nullptr, g[i].rows, c.vocab);
-            in.groups.row0[i] = rows;
-            in.groups.rows[i] = g[i].rows;
-            in.groups.slot[i] = g[i].slot;
+            core::validate_token_ids(tokens ? tokens + rows : nullptr, plan[i].rows, c.vocab);
+            in.groups.row0[i] = plan[i].row0;
+            in.groups.rows[i] = plan[i].rows;
+            in.groups.slot[i] = plan[i].slot;
             std::uint32_t ancestors = 0;
-            for (std::uint32_t r = 0; r < g[i].rows; ++r, ++rows) {
+            for (std::uint32_t r = 0; r < plan[i].rows; ++r, ++rows) {
                 ancestors |= 1U << rows;
-                in.step.row[rows] = {tokens[rows], ss.len[g[i].slot] + r, g[i].slot,
+                in.step.row[rows] = {tokens[rows], plan[i].pos0 + r, plan[i].slot,
                                      r == 0 ? exec::kStepNoParent : rows - 1, ancestors, exec::step_valid, 0U, 0U};
             }
         }
@@ -1188,14 +1211,7 @@ struct CudaEngine::Impl {
             trunk_slots(rows, n, want, auto_commit);
             last_nodes = 0;
         }
-        if (auto_commit) {
-            for (std::uint32_t i = 0; i < n; ++i) ss.len[g[i].slot] += g[i].rows;
-            ss.last_groups = 0;
-        } else {
-            ss.last.assign(g, g + n);
-            ss.last_groups = n;
-            ss.last_rows = rows;
-        }
+        ss.book.finish(auto_commit);
         RowsOut o;
         o.logits = want == LogitRows::none ? nullptr : logits;
         o.top = want == LogitRows::none ? nullptr : d_top;
@@ -1205,22 +1221,22 @@ struct CudaEngine::Impl {
     }
 
     void commit_slots(const std::uint32_t* accept) {
-        if (ss.last_groups == 0) throw std::runtime_error("commit_slots: no pending window");
+        ss.book.check_accept(accept);
+        const auto& last = ss.book.pending();
+        const auto last_groups = static_cast<std::uint32_t>(last.size());
         bool partial = false;
         std::uint32_t any = 0;
-        for (std::uint32_t i = 0; i < ss.last_groups; ++i) {
-            if (accept[i] > ss.last[i].rows) throw std::runtime_error("commit_slots: accept exceeds the window");
-            partial = partial || (accept[i] > 0 && accept[i] < ss.last[i].rows);
+        for (std::uint32_t i = 0; i < last_groups; ++i) {
+            partial = partial || (accept[i] > 0 && accept[i] < last[i].rows);
             any += accept[i];
         }
         if (any) {
-            CK(cudaMemcpyAsync(ss.accept, accept, ss.last_groups * 4, cudaMemcpyHostToDevice, s));
-            CK(cc::gdn_commit_slots(gd, ss.cl.data(), static_cast<std::uint32_t>(ss.cl.size()), ss.last_groups, slot_table(), ss.accept,
+            CK(cudaMemcpyAsync(ss.accept, accept, last_groups * 4, cudaMemcpyHostToDevice, s));
+            CK(cc::gdn_commit_slots(gd, ss.cl.data(), static_cast<std::uint32_t>(ss.cl.size()), last_groups, slot_table(), ss.accept,
                                     partial, s));
             CK(cudaStreamSynchronize(s));  // `accept` is pageable host memory
         }
-        for (std::uint32_t i = 0; i < ss.last_groups; ++i) ss.len[ss.last[i].slot] += accept[i];
-        ss.last_groups = 0;
+        ss.book.commit(accept);
     }
 
     // ============================================================ large-M prefill (see cuda_engine.hpp prefill())
@@ -1284,11 +1300,30 @@ struct CudaEngine::Impl {
     // BF16 cache for decode. Main-session trunk only: slot batches (rm.slot) and the MTP block keep BF16 attention_decode.
     std::uint32_t d8_end = 0;
     [[nodiscard]] bool decode8_on() const { return opt.decode_attn8; }
+    // decode_nvfp4 (--kv nvfp4) / decode_int4 (--kv int4): the same bookkeeping over the 4-bit K/V shadow (NVFP4 or the Int4G16
+    // trait of the same writer / reader; d8_end counts the mirrored prefix of either shadow).
+    [[nodiscard]] bool q4_on() const { return opt.decode_nvfp4 || opt.decode_int4; }
+    [[nodiscard]] bool shadow_on() const { return decode8_on() || q4_on(); }
+    std::vector<cc::KvShadowNvfp4> q4;
+    void q4_init() {
+        if (!q4.empty()) return;
+        const std::size_t bytes = cc::kv_shadow_nvfp4_plane_bytes(ad, opt.decode_int4);
+        auto* failure = alloc<unsigned>(1, true);
+        for (std::uint32_t l = 0; l < c.layers; ++l) {
+            cc::KvShadowNvfp4 sh;
+            if (L[l].attn) sh = {alloc<std::uint8_t>(bytes, true), alloc<std::uint8_t>(bytes, true), failure, opt.decode_int4, opt.nvfp4_rne};
+            q4.push_back(sh);
+        }
+    }
     void decode8_catch_up() {
-        pf_shadow_init();
+        if (q4_on()) q4_init();
+        else pf_shadow_init();
         if (d8_end >= committed) return;
-        for (std::uint32_t l = 0; l < c.layers; ++l)
-            if (L[l].attn) CK(cc::kv_shadow_e4m3(ad, kc[l], vc[l], pf.sh[l], d8_end, committed - d8_end, s));
+        for (std::uint32_t l = 0; l < c.layers; ++l) {
+            if (!L[l].attn) continue;
+            if (q4_on()) CK(cc::kv_shadow_nvfp4(ad, kc[l], vc[l], q4[l], d8_end, committed - d8_end, s));
+            else CK(cc::kv_shadow_e4m3(ad, kc[l], vc[l], pf.sh[l], d8_end, committed - d8_end, s));
+        }
         d8_end = committed;
     }
     void pf_shadow_init() {
@@ -2305,6 +2340,14 @@ void print_effective_config(const EngineOptions& o, const char* arith, std::FILE
         std::fprintf(f, "  dense activation: attention output %s, recurrent output %s, FFN down %s (NVFP4 trunk windows)\n",
                      narrow::attention_output.data(), narrow::recurrent_output.data(), narrow::ffn_down.data());
     }
+    std::fprintf(f, "  decode-kv: %s\n",
+                 o.decode_int4  ? "int4 (TURBO class ki4: split-K decode / verify over the Int4G16 K/V shadow of the BF16 cache, values of "
+                                  "kv-shadow-i4g16-v1, first/last 256 keys from BF16, identity -ki4; slot batches and the MTP block keep BF16 attention)"
+                 : o.decode_nvfp4 ? (o.nvfp4_rne ? "nvfp4-rne (FAST class kq4-rne: split-K decode / verify over the NVFP4 K/V shadow of the BF16 cache, values of "
+                                  "kv-nvfp4-g16-row-e4m3-rne-v1, first/last 256 keys from BF16, identity -kq4-rne; slot batches and the MTP block keep BF16 attention)"
+                                : "nvfp4 (FAST class kq4: split-K decode / verify over the NVFP4 K/V shadow of the BF16 cache, values of "
+                                  "kv-nvfp4-g16-row-pow2-v1, first/last 256 keys from BF16, identity -kq4; slot batches and the MTP block keep BF16 attention)")
+                                : "bf16 cache (no 4-bit shadow)");
     std::fprintf(f, "  decode-attn8: %s\n",
                  o.decode_attn8 ? "on (FAST class d8: decode/verify attention on e4m3 tensor cores over the e4m3 shadow, identity -d8; "
                                   "verify rows == serial rows inside the class; slot batches and the MTP block keep BF16 attention)"
@@ -2421,7 +2464,7 @@ void CudaEngine::select_mtp_slot(std::uint32_t slot) { p_->select_mtp_slot(slot)
 std::uint32_t CudaEngine::slot_count() const { return p_->ss.n; }
 std::uint32_t CudaEngine::slot_committed(std::uint32_t slot) const {
     p_->check_slot(slot);
-    return p_->ss.len[slot];
+    return p_->ss.book.committed(slot);
 }
 void CudaEngine::reset_slot(std::uint32_t slot) { p_->reset_slot(slot); }
 void CudaEngine::copy_slot(std::uint32_t dst, std::uint32_t src) { p_->copy_slot(dst, src); }

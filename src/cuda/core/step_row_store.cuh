@@ -62,7 +62,7 @@ inline device::LaunchGeometry step_row_store_geometry(unsigned width, unsigned r
 template <unsigned Rows>
 cudaError_t enqueue_step_row_store_bf16(const StepRowStoreBf16& a, cudaStream_t stream) {
     if (!valid_step_row_store(a)) return cudaErrorInvalidValue;
-    const auto geometry = step_row_store_geometry(a.width, Rows);
+    const device::LaunchGeometry geometry = step_row_store_geometry(a.width, Rows);
     step_row_store_detail::store_rows<Rows><<<geometry.grid<dim3>(), geometry.block<dim3>(), 0, stream>>>(a);
     return cudaGetLastError();
 }

@@ -155,11 +155,12 @@ enum class Level : std::uint8_t { keep, contrast, lookahead };
 }
 
 // Layer contrast over the plausible set of the final logits. Returns the final greedy pick when alpha = 0.
+// The score is logp_final - alpha * logp_tap; both log-normalisers are constant over the set and do not move the
+// argmax, so only the raw logits are compared (no full-vocabulary log-sum-exp per contrast token).
 [[nodiscard]] inline std::uint32_t contrast_pick(std::span<const float> final_logits, std::span<const float> tap_logits,
                                                  const Params& p) {
     if (final_logits.size() != tap_logits.size() || final_logits.empty())
         throw std::invalid_argument("scl: contrast needs equal non-empty logit rows");
-    const double lf = log_sum_exp(final_logits), lt = log_sum_exp(tap_logits);
     const double zmax = static_cast<double>(top2(final_logits).z1);
     const double cut = zmax + std::log(static_cast<double>(p.plausible));
     std::uint32_t best = 0;
@@ -167,7 +168,7 @@ enum class Level : std::uint8_t { keep, contrast, lookahead };
     for (std::size_t i = 0; i < final_logits.size(); ++i) {
         const double zf = final_logits[i];
         if (zf < cut) continue;
-        const double score = (zf - lf) - static_cast<double>(p.alpha) * (static_cast<double>(tap_logits[i]) - lt);
+        const double score = zf - static_cast<double>(p.alpha) * static_cast<double>(tap_logits[i]);
         if (score > best_score) {
             best_score = score;
             best = static_cast<std::uint32_t>(i);

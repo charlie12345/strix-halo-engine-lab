@@ -10,6 +10,7 @@ HEADER_SUFFIXES = {".h", ".hpp", ".cuh", ".hh", ".hxx", ".inl"}
 NATIVE_PREFIXES = ("include/strix/cuda/", "include/strix/hip_", "src/core/lowprec_hip/")  # HIP low-precision bodies
 # Native bindings and kernel bodies sharing directories with neutral contracts.
 NATIVE_HEADERS = {
+    "src/hip_ds41_carry_restore.hpp",  # HIP-only carry restoration kernel.
     "include/strix/cuda_core/attention.hpp",
     "include/strix/cuda_core/attention_step_lanes.hpp",
     "include/strix/cuda_core/dense.hpp",
@@ -45,6 +46,9 @@ NATIVE_HEADERS = {
     "include/strix/pinned_host.hpp",
     "include/strix/qwen35/cuda_engine.hpp",
     "include/strix/qwen35/cuda_spec.hpp",
+    "include/strix/qwen35/mtp/hip_mtp_native_validation.hpp",
+    "include/strix/qwen35/mtp/hip_mtp_prime_rows.hpp",
+    "include/strix/qwen35/mtp/hip_mtp_target_checkpoint.hpp",
     "src/attn_core/cache_rows.hpp",
     "src/attn_core/cache_shadow.hpp",
     "src/attn_core/chunk_decode.hpp",
@@ -111,12 +115,14 @@ NATIVE_HEADERS = {
     "src/core/i4_shadow.hpp",
     "src/core/iu4a4_dense.hpp",
     "src/core/iu4a4_projections.hpp",
+    "src/core/loop_adapter_device.hpp",  # HIP / CUDA device bodies of the loop adapter.
     "src/core/lowbit_f16_staging.hpp",  # HIP FP16 staging and packed-code operands.
     "src/core/moe_i4_chain.hpp",
     "src/core/null_ulp.hpp",  # host / device one-ulp null; its HIP launch is the device half.
     "src/core/ordered_reduce.hpp",
     "src/core/pointwise.hpp",
     "src/core/q8_f16_staging.hpp",
+    "src/core/recurrent_slot_store_hip.hpp",  # HIP allocation for the SDK-free recurrent slot layout.
     "src/core/residual_mix.hpp",
     "src/core/residual_transition_hip.hpp",  # Only the HIP kernel and launcher.
     "src/core/resident_greedy.hpp",  # Native HIP/CUDA buffers, pinned replies and selector binding.
@@ -159,6 +165,7 @@ NATIVE_HEADERS = {
     "src/xport/hip_state_staging.hpp",
     "src/xport/kvshard_channel_hip.hpp",
     "src/xport/pair_device_link.hpp",
+    "src/xport/stream_retirement.hpp",  # HIP stream query of the channel retirement.
     "src/xport/tp_gather_hip.hpp",
     "src/xport/tp_join_bf16_hip.hpp",
     "src/xport/tp_join_exec_hip.hpp",

@@ -360,6 +360,11 @@ void model_presets(const fs::path& data, const ExecutableExists& exists) {
         refuses([&] { (void)resolve(placed, entries, matrix, probes, "bin", exists, &dense); }, "replica is not declared");
         refuses([] { (void)parse({"run", "qwen3.8-27b", "--placement", "mirror"}); }, "--placement requires");
         refuses([] { (void)parse({"run", "qwen3.8-27b", "--device-count", "0"}); }, "--device-count");
+        // --concurrency is the resolver's ready-request count (G21): parsed and bounded like --device-count.
+        auto concurrent = parse({"run", "--model", "qwen3.8-27b", "--backend", "cuda", "--asset", "model.gguf",
+                                 "--device-count", "2", "--concurrency", "4", "--", "--n-gen", "32"});
+        require(concurrent.concurrency == 4 && concurrent.device_count == 2, "run parses --concurrency");
+        refuses([] { (void)parse({"run", "qwen3.8-27b", "--concurrency", "0"}); }, "--concurrency");
         // Inspection vs execution: with a model whose two-device default is replica, --dry-run reports the command,
         // while a real launch is refused before anything executes (one engine process cannot run replicas).
         std::stringstream text;
@@ -453,7 +458,11 @@ void model_presets(const fs::path& data, const ExecutableExists& exists) {
             "launcher forwards an explicit native attention selection under EXACT");
     req.args = {"--profile", "exact"};
     refuses([&] { (void)resolve(req, entries, matrix, probes, "bin", exists, &dense); }, "before engine arguments");
-    refuses([] { (void)parse({"run", "qwen3.8-27b", "--profile", "quality"}); }, "requires exact, fast or turbo");
+    refuses([] { (void)parse({"run", "qwen3.8-27b", "--profile", "best"}); }, "requires exact, fast, quality or turbo");
+    // quality parses (a base tier + the loop depth) but a model without [presets.quality] refuses it.
+    require(parse({"run", "qwen3.8-27b", "--profile", "quality"}).profile == profile::Name::quality, "quality tier parses");
+    refuses([&] { (void)profile::resolve_model_preset(dense, profile::Name::quality, "hip"); }, "declares no quality profile");
+    refuses([] { (void)parse({"run", "qwen3.8-27b", "--loop", "fast"}); }, "--loop=fast: expected off|auto|1..64");
 
     const auto invalid = strix::model_description::parse(
         "[presets]\ndefault = 'fast'\n[presets.fast]\nkv = 'fp8'\n");
@@ -715,6 +724,20 @@ std::vector<std::string> dry_run_after_asset(const fs::path& data, const std::ve
     return {at + 1, args.end()};
 }
 
+// strix run inkling2-mini reaches the native HIP CLI in every tier with the tier word and the caller's arguments.
+void inkling_launcher_routes_native_cli(const fs::path& data) {
+    for (const std::string tier : {"exact", "fast", "turbo"}) {
+        const std::vector<std::string> command{"run", "inkling2-mini", "--backend", "hip", "--profile", tier, "--asset",
+                                               "MODEL.safetensors", "--dry-run", "--", "--prompt", "hi", "--generate", "8"};
+        const auto args = dry_run_after_asset(data, command, "MODEL.safetensors");
+        const auto at = std::find(args.begin(), args.end(), "--profile");
+        require(tier == "exact" ? at == args.end() || (at + 1 != args.end() && *(at + 1) == tier)
+                                : at != args.end() && at + 1 != args.end() && *(at + 1) == tier,
+                "the tier reaches the Inkling CLI");
+        require(std::find(args.begin(), args.end(), "--generate") != args.end(), "the engine arguments follow the asset");
+    }
+}
+
 // strix run hy4-flash resolves the documented drafter: the launcher adds only route-neutral options to the production
 // command, so the engine's own argument classification and the shared speculation rule enable the next-token drafter.
 void hy4_launcher_resolves_documented_drafter(const fs::path& data) {
@@ -795,6 +818,7 @@ int main() {
         model_presets(STRIX_CLI_BUILD_DATA, [](const auto&) { return true; });
         qwen_launcher_keeps_speculation_default(STRIX_CLI_BUILD_DATA);
         hy4_launcher_resolves_documented_drafter(STRIX_CLI_BUILD_DATA);
+        inkling_launcher_routes_native_cli(STRIX_CLI_BUILD_DATA);
         registry_root_fallback();
         readme_commands_resolve(STRIX_CLI_README, STRIX_CLI_BUILD_DATA);
         return 0;

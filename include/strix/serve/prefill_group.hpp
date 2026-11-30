@@ -22,7 +22,7 @@
 //   - the oldest waiting candidate is always in (a lone prompt runs exactly as today);
 //   - the next candidates in arrival order join while the group stays within max_members, max_rows, the decode-gap
 //     budget (a + b x summed rows <= gap_budget_ms) and the first member's route class; the first candidate that
-//     does not fit ends the group (no skipping, so arrival order is kept);
+//     does not fit ends the group (unless the cohort opts into bounded route lookahead);
 //   - only short prompts (rows < short_rows) group; a longer first candidate runs alone.
 // Exactness (R1): route_class is what the engine would select for that prompt ALONE (every row-count threshold
 // evaluated on the member's own rows). The group pass runs with that class forced, never re-selected from the
@@ -38,6 +38,7 @@ struct GroupCandidate {
     // provided embedding rows (an image prompt): a group pass carries only token ids today (no per-member embedding
     // frame nor resolution), so such a prompt runs alone and ends the company (kGroupImageDecline)
     bool image_rows = false;
+    unsigned overtakes = 0;
 };
 inline constexpr const char* kGroupImageDecline = "image rows not supported in groups";
 
@@ -65,6 +66,9 @@ struct PrefillGroupCapacity {
     // together); beside a decoding lane the group stays within one slice unit (and the priced gap). The owner splits the
     // members into its sub-passes; `rows` still bounds the whole group.
     std::uint32_t passes = 1;
+    // An independent group window can exceed the solo slice during burst admission.
+    // Once a lane has run decode, the ordinary decode-side prompt budget applies.
+    std::uint32_t burst_rows = 0;
 
     [[nodiscard]] bool accepts(std::uint32_t route) const noexcept {
         return members >= 2U && window_rows != 0U && (route & rejected_class_mask) == 0U;
@@ -90,6 +94,7 @@ struct PrefillGroupPolicy {
     std::uint32_t max_rows = kDefaultMaxRows;      // summed rows of one group pass
     std::uint32_t short_rows = kDefaultShortRows;  // the family's short limit: only rows < short_rows group
     bool explicit_mode = false;                    // STRIX_SERVE_PREFILL_GROUP was set (auto or 0)
+    std::uint32_t route_lookahead = 0;              // how many differently routed followers may be bypassed
 
     [[nodiscard]] constexpr bool groups() const noexcept { return mode == Mode::automatic && max_members > 1U && short_rows > 1U; }
     [[nodiscard]] constexpr const char* name() const noexcept { return mode == Mode::off ? "off" : "auto"; }
@@ -163,11 +168,16 @@ inline void plan_prefill_group(std::span<const GroupCandidate> candidates, const
     std::uint64_t rows = first.rows;
     std::uint64_t windows = capacity.window_count(first.rows);
     std::uint64_t local_rows = capacity.local_count(first.rows, first.route_class);
+    std::uint32_t bypassed = 0;
     for (std::size_t i = 1; i < candidates.size(); ++i) {
         const GroupCandidate& c = candidates[i];
         if (ids.size() >= std::min<std::uint64_t>(policy.max_members, capacity.members)) break;
         if (c.image_rows || c.rows == 0U || c.rows >= policy.short_rows || c.rows > capacity.member_rows) break;
-        if (c.route_class != first.route_class) break;
+        if (c.route_class != first.route_class) {
+            if (bypassed == policy.route_lookahead || c.overtakes >= kMaxQueueOvertakes) break;
+            ++bypassed;
+            continue;
+        }
         const std::uint64_t next = rows + c.rows;
         if (next > std::min<std::uint64_t>(policy.max_rows, capacity.rows)) break;
         const auto next_windows = windows + capacity.window_count(c.rows);

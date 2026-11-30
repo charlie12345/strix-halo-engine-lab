@@ -136,7 +136,7 @@ template<unsigned H,unsigned E> struct Fixture {
         const auto layout=moe_q4k_a8::build_runtime_workspace(H,I,E,K,true,profile.a8);
         alloc(uses.reads[0],H*2U);alloc(uses.reads[1],K*4U);alloc(uses.reads[2],K*4U);
         alloc(uses.writes[0],H*2U);alloc(uses.temporaries[0],layout.total_bytes);
-        const unsigned per=std::min(count,8U),arenas=(count+per-1U)/per;
+        const unsigned per=count==6U?4U:std::min(count,8U),arenas=(count+per-1U)/per;
         serial.naive_nonaliased_bytes=serial.total_bytes;window=build_known_window_arena(serial,256U,per);
         const auto arena_bytes=(window.physical.total_bytes+255U)/256U*256U;
         scratch=owner->allocate(arena_bytes*arenas);memory={0x4d4f45524f575301ULL,scratch.address,window.physical.total_bytes,31U};
@@ -176,7 +176,7 @@ template<unsigned H,unsigned E> struct Fixture {
             if(arenas>1U){resources[r].session_state_memory=&sessions[a];c.session_state_memory=&sessions[a];}
             c.execution_identity=memory.execution_identity;c.step_id=step.id;c.op=step.op;c.layer=step.layer;c.kernel_id=id;
             c.reads=uses.reads;c.writes=uses.writes;c.temporaries=uses.temporaries;c.arena=&window.row_view[r%per];c.memory=&memories[a];
-            c.resources=&resources[r];c.position=29U+r;
+            c.resources=&resources[r];c.position=29U+r+a*23U;
             hidden[r]=resolve_dispatch_read(c,0);routes[r]=resolve_dispatch_read(c,1);mix[r]=resolve_dispatch_read(c,2);
             output[r]=resolve_dispatch_write(c,0);temp[r]=resolve_dispatch_temporary(c,0);
         }
@@ -221,7 +221,7 @@ template<unsigned H,unsigned E> struct Fixture {
     std::vector<std::byte> run(bool candidate) {
         reset();const auto s=scope();
         {HipLaunchScope active(s);
-         std::optional<KnownWindowCohortScope> cohort;if(rows.size()>8U)cohort.emplace();
+         std::optional<KnownWindowCohortScope> cohort;if(sessions.size()>1U)cohort.emplace();
          if(candidate) {moe_experts_known_window_rows_preflight(rows,config,workspace);moe_experts_known_window_rows_launch(rows,config,workspace,active_rows);}
          else for(const auto& c:rows) incumbent.function(c,incumbent.user_data);}
         owner->drain();const auto error=read(record);require(std::all_of(error.begin(),error.end(),[](auto b){return b==std::byte{0};}),"valid known routed D1 nonzero");
@@ -403,6 +403,7 @@ template<unsigned H,unsigned E> void bench(unsigned count,unsigned mode,Profile 
         const bool candidate=i%2U!=0U;
         f.reset();const auto s=f.scope();
         {HipLaunchScope active(s);
+         std::optional<KnownWindowCohortScope> cohort;if(f.sessions.size()>1U)cohort.emplace();
          hipLaunchKernelGGL(flush_kernel,dim3(2048),dim3(256),0,f.owner->stream,static_cast<const uint4*>(flush),
              static_cast<std::size_t>(16U<<20U),reinterpret_cast<unsigned*>(static_cast<char*>(flush)+(256U<<20U)));
          hipLaunchKernelGGL(spin_kernel,dim3(1),dim3(1),0,f.owner->stream,200000LL);
@@ -449,9 +450,9 @@ Profile parse_profile(std::string_view name) {
 // A8 launcher per routing pattern, CSR, and the device failure paths.
 void a8_fixture(unsigned count,Profile profile) {
     Fixture<2560U,512U> f(count,true,profile);
-    if(count>8U) {
-        // Cohort union of 16 / 32 rows (several sessions' 8-row windows): every routing pattern, including
-        // experts shared by up to all rows (down batches of 8), against the serial A8 rows.
+    if(f.sessions.size()>1U) {
+        // Cross-slot A8 union, including a four-row and a two-row window
+        // at different positions. Compare every route pattern to serial A8.
         for(unsigned mode=0;mode<6U;++mode) {
             f.prepare(mode);const auto expected=f.run(false);
             for(unsigned repeat=0;repeat<2U;++repeat)require(f.run(true)==expected,"A8 cohort union whole arena differs from serial A8 rows");
@@ -477,7 +478,7 @@ int main(int argc,char** argv) try {
     }
     if(argc>3&&std::string(argv[3])!="f32") {
         const unsigned rows=static_cast<unsigned>(std::stoul(argv[1]));
-        require(rows==2U||rows==4U||rows==8U||(rows>=9U&&rows<=32U),"known routed A8 fixture rows must be 2/4/8 or 9..32");
+        require(rows==2U||rows==4U||rows==6U||(rows>=8U&&rows<=32U),"known routed A8 fixture rows must be 2/4/6 or 8..32");
         a8_fixture(rows,parse_profile(argv[3]));
         std::cout<<"known routed rows "<<rows<<' '<<argv[3]<<" A8 fixture completed\n";return 0;
     }

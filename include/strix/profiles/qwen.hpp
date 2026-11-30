@@ -131,6 +131,11 @@ struct Resolution {
             if (onfly.active()) t.set("onfly", serve::parse_json(onfly.json()));
             t.set("weights_origin", serve::Json(weights.origin));
             t.set("weights_reason", serve::Json(weights.reason));
+            // Record the route fallback without changing ordinary TURBO receipts.
+            if (weights.origin == "profile" && weights.requested != weights.effective && weights.honoured()) {
+                t.set("weights_note", serve::Json(weights.note));
+                t.set("weights_downgraded", serve::Json(true));
+            }
             t.set("cache_namespace", serve::Json(cache_namespace()));
             out.set("turbo", std::move(t));
         }

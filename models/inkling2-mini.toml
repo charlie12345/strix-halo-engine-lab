@@ -26,6 +26,7 @@ rank = 64
 softcap = 30.0
 
 [moe]
+grouped_decode_min_slots = 16
 mxfp8_first = 20
 route_scale = 8.0
 gate_softcap = 4.0
@@ -41,59 +42,72 @@ experts = ["nvfp4", "mxfp8"]
 groups = ["qkv", "conv4.clip.kv_append"]
 
 [schedule]
-# The core repeats over [core_first, core_last), with distinct state per visit.
-core_first = 6
-core_last = 18
-core_passes = 3
 residual_block_layers = 6
 
-# Speculation: the MTP block drafter's sidecar beside the checkpoint (strix/spec/drafter_source.hpp), and the draft
+# Native recurrent depth (strix/core/loop_plan.hpp): layers 6..17 run three passes, with distinct KV and recurrent
+# state per visit. The checkpoint is trained at this depth only, so --loop selects nothing else.
+[loop]
+first = 6
+last = 17
+passes_native = 3
+passes_max = 3
+passes_default = 3
+kv = "per_pass"
+gdn_state = "per_pass"
+exit_rule = "fixed"
+
+# Speculation: the MTP block drafter's sidecar beside the checkpoint (strix/spec/draft/drafter_source.hpp), and the draft
 # rows per lane by live lanes of the served cohort (serve::CohortConfig::LaneSpeculation).
-[speculation]
+[drafter]
+kind = "model"
+
+[drafter.policy]
 drafter = "mtp.safetensors"
-# The block-diffusion drafter (DFlash 2, src/spec/dflash_resident.hpp): a directory beside the checkpoint (config.json +
+# The block-diffusion drafter (DFlash 2, src/spec/dflash/dflash_resident.hpp): a directory beside the checkpoint (config.json +
 # model.safetensors). The HIP CLI resident route binds it when present and valid, beside the MTP sidecar, both under the
-# shared per-regime selector, in the tiers of [speculation.block_by_default]; CUDA binds it so where
-# [speculation.block_lead] has its row, else only when named (--dflash DIR).
+# shared per-regime selector, in the tiers of [drafter.policy.block_by_default]; CUDA binds it so where
+# [drafter.policy.block_lead] has its row, else only when named (--dflash DIR).
 # Never fetched by the engine.
 block_drafter = "dflash2"
 max_draft_by_live = [7, 2]
 lookup = true
 
-# Charged re-probe episodes of the shared arbiter (include/strix/spec/probe_policy.hpp), per backend with a receipt.
+# Charged re-probe episodes of the shared arbiter (include/strix/spec/selector/probe_policy.hpp), per backend with a receipt.
 # cuda: RTX CLI EXACT, 256 tokens, ids equal: code 130.2 / 131.4 tok/s vs 116.0 with the fixed interval (90.8 with
 # speculation off); prose 91.3 / 91.2 vs 94.8 with speculation off (0.963). hip / cpu: no row, the fixed interval.
-[speculation.probe_loss]
+[drafter.policy.probe_loss]
 cuda = 0.015
 
 # Served lane speculation (include/strix/serve/cohort_decode.hpp, CohortConfig::lane_speculation) runs one verify window
 # per live lane, one lane after another; above this many live lanes the cohort takes its one batched decode pass instead.
-# Per backend with a receipt; no row = every admitted lane (the cohort's slot count). Scheduling only: replies are the
-# same ids. STRIX_SERVE_LANE_SPEC_MAX_LIVE overrides it at server start.
+# Per backend, from served throughput receipts. STRIX_SERVE_LANE_SPEC_MAX_LIVE overrides it at server start.
 # cuda: RTX PRO, served FAST, --slots 8, greedy 256 tokens, replies equal, aggregate tok/s with 1 vs 8: C2 144.8 vs 114.3,
 # C4 206.6 vs 102.0, C8 268.2 vs 94.9; C1 156.8 vs 155.7 (one live lane speculates either way).
-[speculation.lane_max_live]
+# hip: gfx1151, served FAST, --slots 8, context 4096, aggregate tok/s with speculation off vs per-lane speculation:
+# C2 45.0 vs 30.5, C4 62.7 vs 31.2, C8 89.5 vs 31.5. Keep speculation for one live lane and batch the wider rounds.
+[drafter.policy.lane_max_live]
 cuda = 1
+hip = 1
 
-# The block drafter's arm under the shared per-regime selector (include/strix/spec/arm_selector.hpp), per tier, HIP.
+# The block drafter's arm under the shared per-regime selector (include/strix/spec/selector/arm_selector.hpp), per tier, HIP.
 # by_default: the selector over both drafters is the run's default when the directory is beside the checkpoint.
 # wins_ties: the block arm takes an inconclusive probe episode; declared from the tier's own device receipts (gfx1151
 # CLI, one request, 255 tokens, ids equal between arms). EXACT, selector vs the MTP sidecar alone: code 53.1 -> 61.0
 # tok/s, prose 29.3 -> 30.8 / 32.1. FAST (SP4 attention + head image; TURBO decodes the same image), 7 prompts (5 code, 2
 # prose) x 2 repetitions: selector vs the sidecar alone geomean 1.089x with ties to the block arm (min 0.978x), 1.081x
 # with ties kept by the sidecar (min 0.956x); the two declarations differ by 0.7 %, the block arm's no worse anywhere.
-[speculation.block_by_default]
+[drafter.policy.block_by_default]
 exact = true
 fast = true
 turbo = true
 
-[speculation.block_wins_ties]
+[drafter.policy.block_wins_ties]
 exact = true
 fast = true
 turbo = true
 
 # The block arm leads the selector (arm 0: the incumbent and the fallback) on a backend with a row, and the selector over
-# both drafters is that backend's default in the tiers of [speculation.block_by_default]. The value is the most tokens
+# both drafters is that backend's default in the tiers of [drafter.policy.block_by_default]. The value is the most tokens
 # per pass of the active block arm at which the MTP sidecar is probed (spec::ArmSelector probe_max_tokens). Without a
 # row: HIP keeps the sidecar first (rows above); CUDA binds the block drafter only when named.
 # cuda: RTX CLI, one request, 256 tokens, ids equal, sidecar alone vs block alone on the same binary: tokens per pass
@@ -102,8 +116,20 @@ turbo = true
 # 2.4 % (FAST code) under the sidecar alone: its block probe met a cold arbiter and lost.
 # Device receipt of this row (RTX CLI, same binary, ids equal, selector block-first vs sidecar alone): EXACT code 0.999x,
 # prose 0.999x, reasoning 153.8 / 144.7 (1.063x); FAST code 180.8 / 177.3 (1.020x), prose 1.003x; TURBO code 1.021x.
-[speculation.block_lead]
+[drafter.policy.block_lead]
 cuda = 2.0
+
+# SCL, selective contrastive lookahead (include/strix/quality/scl.hpp): an optional quality lever, OFF unless --scl /
+# STRIX_SCL turns it on, one row for the command line and the server. Margins are softcapped logit units; tap is the
+# logical visit whose residual row the contrast early-exits (a visit of the draft tap plane: 5, 23 or 41).
+[quality.adaptive]
+tau = 1.0
+tau_branch = 0.25
+alpha = 0.5
+plausible = 0.1
+tap = 5
+branches = 2
+depth = 4
 
 # Chat: the reasoning effort of a request that names none, one default for the command line (--messages) and the
 # server (serve::inkling2_reasoning_effort); a request's own reasoning_effort overrides it. "none" = the served effort.
@@ -143,6 +169,13 @@ fallback = "single"
 [multi_device.forms.replica]
 ranks = 2
 objective = "throughput"
+
+# Two or more requests ready at once (strix-serve --concurrency N, strix-router with N endpoints): each request runs on
+# one node with the single-node identity, so both nodes work instead of one. A single request keeps the default.
+[multi_device.regimes.concurrent]
+phase = "request"
+min_ready_requests = 2
+prefer = ["replica"]
 
 # Catalogue engines whose levers --all-on may turn on for this model (docs/optimizations.json "all_on" rows).
 [catalogue]

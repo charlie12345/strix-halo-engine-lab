@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strix/core/loop_plan.hpp"
 #include "strix/graph/stage_graph.hpp"
 #include "strix/model_description.hpp"
 #include "strix/weight/tensor_map.hpp"
@@ -48,6 +49,7 @@ struct ModelDecl {
     std::vector<TensorRequirement> requirements;
     StageGraph stages;
     std::vector<LayerVisit> schedule;
+    core::LoopSpec loop;   // [loop] section; undeclared when absent (the schedule is then schedule.order)
     DeclFields fields;
     std::vector<DeclFields> states, drafts;
     std::string chat, tokenizer;

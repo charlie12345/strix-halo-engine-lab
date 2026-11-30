@@ -11,7 +11,7 @@ namespace strix::glm::rtxpf::profile {
 namespace {
 constexpr unsigned service = unsigned(App::decode_service);
 constexpr std::array<bool, 3> all{true, true, true}, none{false, false, false};
-namespace draft = model_data::glm_5_3_flash::speculation::rtx;
+namespace draft = model_data::glm_5_3_flash::drafter::policy::rtx;
 // Profile columns: default, fast, quality. One row per lever; a qualification (PRO window, qualification band, maintainer decision)
 // flips its own row's `ready` (and `runnable` once the implementation is merged into this build).
 // Every exact row below is ON in all three profiles: they are the service's defaults today, so `default` (and no

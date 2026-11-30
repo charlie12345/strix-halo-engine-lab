@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <thread>
 #include <cmath>
 #include <cstdint>
 #include <deque>
@@ -309,7 +311,7 @@ struct DrainRun {
     std::uint64_t forwards = 0, rows = 0, drafted = 0, prose_drafted = 0;
 };
 
-DrainRun run_drain(bool draft, std::uint32_t copy_lanes, std::uint32_t prose_lanes) {
+DrainRun run_drain(bool draft, std::uint32_t copy_lanes, std::uint32_t prose_lanes, bool outside = false) {
     const std::uint32_t vocab = 23, lanes = copy_lanes + prose_lanes;
     FakeBackend be(lanes, 32, vocab);
     CohortConfig cfg;
@@ -329,7 +331,8 @@ DrainRun run_drain(bool draft, std::uint32_t copy_lanes, std::uint32_t prose_lan
         reqs.push_back(r);
         dec.submit(r);
     }
-    dec.run();
+    // outside: one request waits in the owner's queue at every step (step's external_queued)
+    while (!dec.idle()) dec.step(outside ? 1U : 0U);
     DrainRun out;
     for (const auto& r : dec.take_finished()) {
         const auto& q = reqs.at(r.id - 200);
@@ -344,6 +347,11 @@ DrainRun run_drain(bool draft, std::uint32_t copy_lanes, std::uint32_t prose_lan
 
 void test_mixed_drain() {
     const DrainRun off = run_drain(false, 2, 2), on = run_drain(true, 2, 2);
+    // A request waiting outside the decoder (the session's queue, every lane taken): a lane that ends early frees a
+    // lane for it, so the copy lanes keep buying their drafts (no drain pacing); ids stay solo.
+    const DrainRun outside = run_drain(true, 2, 2, true);
+    check(outside.drafted - outside.prose_drafted > on.drafted - on.prose_drafted,
+          "outside waiting: the copy lanes keep their drafts (no drain pacing)");
     std::cout << "mixed drain: off forwards " << off.forwards << " rows " << off.rows << "; on forwards " << on.forwards
               << " rows " << on.rows << " drafted " << on.drafted << " (prose " << on.prose_drafted << ")\n";
     check(on.forwards <= off.forwards, "mixed drain: draft=on never takes more steps");
@@ -1796,7 +1804,70 @@ void test_verify_cancellation() {
     }
 }
 
+
+// mixed_why: a backend whose drafted rounds run a slow route (an eager multi-row pass beside a graph-replayed plain
+// round). The draft premium gate must stop buying the draft rows; ids stay solo. Width bands share one regime.
+class SlowDraftBackend : public FakeBackend {
+public:
+    using FakeBackend::FakeBackend;
+    void verify(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
+                std::span<std::uint32_t> top) override {
+        bool drafted = false;
+        for (const auto& g : groups) drafted = drafted || g.rows > 1U;
+        clock->advance_fake_clock(drafted ? 40.0 : 2.0);
+        drafted_rounds += drafted ? 1U : 0U;
+        FakeBackend::verify(groups, tokens, top);
+    }
+    CohortDecoder* clock = nullptr;
+    std::uint64_t drafted_rounds = 0;
+};
+
+void test_draft_premium_gate(bool price_mixed) {
+    const std::uint32_t vocab = 23, lanes = 4;
+    SlowDraftBackend be(lanes, 32, vocab);
+    CohortConfig cfg;
+    cfg.context_draft = true;
+    cfg.prompt_slice = 64;
+    cfg.prior = {13.3, 0.113, 0.13, 0.0};
+    cfg.price_mixed_rows = price_mixed;
+    cfg.learn_cost = price_mixed;
+    // Exercise the row pricing independently of the round selector switching to its off arm.
+    cfg.round_arms.min_round_ms = 1000.0;
+    CohortDecoder dec(be, cfg);
+    be.clock = &dec;
+    dec.set_fake_clock(1e-6);
+    std::vector<CohortRequest> reqs;
+    for (std::uint32_t i = 0; i < lanes; ++i) {
+        CohortRequest r;
+        r.id = 300 + i;
+        for (std::uint32_t k = 0; k < 20; ++k) r.prompt.push_back((i * 13U + k * 5U) % vocab);
+        r.max_tokens = 120;
+        reqs.push_back(r);
+        dec.submit(r);
+    }
+    dec.run();
+    for (const auto& r : dec.take_finished())
+        check(r.error.empty() && r.ids == solo(reqs.at(r.id - 300), vocab), "premium: ids == solo " + std::to_string(r.id));
+    if (price_mixed)
+        check(be.drafted_rounds != 0U, "mixed price: a drafted round was measured");
+    else
+        check(dec.premium_stripped_rounds() > 0U, "premium: drafted rounds that do not pay are stripped");
+    check(be.drafted_rounds < be.forwards / 2U, "premium: most rounds run plain");
+    check(dec.round_arms_receipt(4) == dec.round_arms_receipt(5), "bands: 4 and 5 lanes share one regime");
+    std::cout << "draft premium: forwards " << be.forwards << " drafted " << be.drafted_rounds << " stripped "
+              << dec.premium_stripped_rounds() << '\n';
+}
+
+// mixed_why: prose lanes whose lookups are barren go cold (observe only); ids stay solo and the copy lanes still draft.
+void test_cold_lookup() {
+    const auto prose = run_drain(true, 2, 4);
+    check(prose.drafted > 0, "cold lookup: copy lanes keep drafting");
+}
+
 int main() {
+    test_draft_premium_gate(false);
+    test_draft_premium_gate(true);
+    test_cold_lookup();
     test_long_queue_and_credits();
     test_verify_cancellation();
     test_backend_faults();

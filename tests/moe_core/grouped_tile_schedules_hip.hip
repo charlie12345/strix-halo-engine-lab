@@ -159,7 +159,7 @@ hipError_t gate_up(const Plan& p, const Buffers& b, std::uint16_t* act_out, hipS
         return gm::launch_activated_indirect<F>(a, s);  // the production selection
     } else {
         const unsigned slices = gm::tile_row_slices(p.rows_per_tile, p.rows_per_tile, Sched::kRows);
-        return gemm::gemm_packed_bf16<gm::IndirectRows<gm::ActivatedTileBinding<F>>, Sched>(a, a.inputs, a.outputs, a.count, s,
+        return gemm::gemm_packed_bf16<gm::IndirectRows<gm::ActivatedTileBinding<F, strix::moe_core::expert_activation::Form::softcapped_swiglu>>, Sched>(a, a.inputs, a.outputs, a.count, s,
                                                                                             slices);
     }
 }

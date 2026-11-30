@@ -198,6 +198,9 @@ struct PrefillResult {
     std::uint32_t next_token = 0;
     std::uint32_t decoder_replay_rows = 0;  // resolved bound of this run; continuations report 0
     bool decoder_replay_oracle = false;
+    // run_full_prompt only: the band route this request took ("d1", "d1+r<R>") or "previous: <first failing term>";
+    // empty for run / extend (no band admission was asked). The served receipt prints it.
+    std::string profile_route;
     bool decoder_deferred = false;     // set_decoder_deferral admitted: no logits / next token / seed, decode state completed by the next run
     std::vector<std::uint64_t> stream_hashes;  // last row, after each layer (stream_hashes)
     std::uint64_t null_nudged = 0;             // null_ulp_layer: stream elements enqueued for the one-ulp null by this run on this rank

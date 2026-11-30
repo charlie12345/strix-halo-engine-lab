@@ -1,7 +1,7 @@
 #pragma once
 
 #include "strix/serve/queued_prefix_protection.hpp"
-#include "strix/serve/session_runtime.hpp"
+#include "strix/serve/native_control_engine.hpp"
 
 #include <string>
 
@@ -60,17 +60,6 @@ public:
     [[nodiscard]] const QueuedPrefixProtection::Stats& queue_protection_stats() const noexcept { return protection_.stats(); }
 
 private:
-    class ControlEngine final : public session::Engine {
-    public:
-        ControlEngine(std::uint64_t, std::uint32_t);
-        void prefill(std::span<const std::uint32_t>, session::KvHandle&) override;
-        session::StepResult decode(session::KvHandle&, const session::SamplerState&) override;
-        session::Capabilities caps() const override;
-        ::strix::profile::ExecutionReceipt receipt() const override;
-    private:
-        session::Capabilities caps_;
-    };
-    static session::Hooks logical_hooks();
     SessionHooks owner_hooks();
     void turn();
     void pump(const Submit&, const std::function<bool()>&);
@@ -80,7 +69,7 @@ private:
     GenerationQueue& queue_; // read-only queue hints; all takes/finishes are in runtime_
     const std::uint64_t context_;
     Native native_;
-    ControlEngine engine_;
+    NativeControlEngine engine_;
     session::KvStore leases_; // logical generations only, no model state or native reset hook
     std::unique_lock<std::mutex> batch_lock_;
     std::string failure_;

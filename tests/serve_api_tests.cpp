@@ -266,6 +266,9 @@ private:
         ConstraintSelection selector(job.constraint, trie_, tokenizer_);
         GenerationStats stats; stats.prompt_tokens = job.prompt.size();
         const auto prompt = tokenizer_->decode(job.prompt);
+        if (prompt.find("DECLINE_FIXTURE") != std::string::npos)
+            stats.declined.push_back({"draft-fixture", "on", "off", strix::profile::DeclineOrigin::request,
+                                      "decode", "verify window unavailable"});
         std::vector<std::uint32_t> desired;
         if (job.constraint->starts_in_reasoning) {
             desired = tokenizer_->encode("why", false);
@@ -1262,6 +1265,26 @@ void test_sampled_api(const std::shared_ptr<const BpeTokenizer>& tokenizer) {
                   at(*t, "prompt_n").as_int() == at(*usage, "prompt_tokens").as_int() &&
                   at(*t, "predicted_n").as_int() == at(*usage, "completion_tokens").as_int() && !without.find("timings"),
               "request_timings adds prompt_n/prompt_ms/predicted_n/predicted_ms, off by default");
+    }
+    {
+        auto quiet_config = config;
+        quiet_config.stream_receipts = false;
+        ApiService quiet(quiet_config, tokenizer, queue, engine.context_tokens(), false);
+        constexpr auto path = "/v1/chat/completions";
+        auto body = parse_json(R"({"messages":[{"role":"user","content":"DECLINE_FIXTURE"}],"enable_thinking":false,"max_tokens":256,"response_format":{"type":"json_object"}})");
+        const auto plain = parse_json(post(path, body, quiet).body);
+        const auto& declined = at(at(plain, "strix"), "declined");
+        check(declined.size() == 1 && at(declined.as_array().front(), "reason").as_string() == "verify window unavailable",
+              "compact constraint receipt preserves the request's decline");
+        body.set("stream", Json(true));
+        const auto events = sse_data(post(path, body, quiet).body);
+        check(!events.empty() && !at(events.front(), "strix").find("declined") &&
+              at(at(events.back(), "strix"), "declined").dump() == declined.dump(),
+              "terminal SSE receipt carries the same request decline");
+        body.set("stream", Json(false));
+        body.set("messages", parse_json(R"([{"role":"user","content":"JSON"}])"));
+        const auto next = parse_json(post(path, body, quiet).body);
+        check(!at(next, "strix").find("declined"), "a decline does not leak into the next request");
     }
     const auto base = parse_json(R"({"messages":[{"role":"user","content":"Hi"}],"max_tokens":8,"temperature":1,"seed":37,"return_token_ids":true})");
     for (const auto& [field, capability, feature] : std::vector<std::tuple<const char*, const char*, const char*>>{

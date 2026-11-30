@@ -1,3 +1,4 @@
+#include "strix/ds41_exact_flags.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "strix/env_flags.hpp"
@@ -703,8 +704,7 @@ void set_fast_moe(int mode) { fast_moe_mode = mode; }
 // STRIX_DS41_FAST_MOE_ORDER (read per call; default on, =0 off): the relaxed kernels walk output blocks fastest (same bits;
 // calls of more than 65535 batches keep the batch-fastest order, the grid y limit)
 static bool fast_moe_order() {
-    const char* e = std::getenv("STRIX_DS41_FAST_MOE_ORDER");
-    return !(e && e[0] == '0');
+    return strix::ds41::fast_moe_order_default();
 }
 bool ds41_f16_moe_weights_fit(WeightFormat format, const void* data, std::uint64_t bytes) {
     if (format != WeightFormat::iq2_xxs && format != WeightFormat::q2_k) return false;

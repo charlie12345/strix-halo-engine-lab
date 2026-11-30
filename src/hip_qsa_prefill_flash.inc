@@ -29,19 +29,13 @@ constexpr unsigned kScoreRows = 16U, kScoreWaves = 8U; // engine geometry: rows 
 // outgrow the cache), 16 below (measured: 32 rows lose 5-10 % on calls of <= 4096 blocks); 64 rows from
 // 65536 (beyond the native context; tests/qsa_score_rows.hip, T8192: 65536 blocks -7 % vs 32 rows,
 // 129024 / 262144 blocks -6 % / -8 %), unless STRIX_QSA_SCORE_ROWS64=0.
-constexpr unsigned kScoreRowsAuto = 1U;
 inline unsigned score_rows_mode() {
-    static const unsigned rows = [] {
-        const char* v = std::getenv("STRIX_QPF2K_SCORE_ROWS");
-        if (v && std::strcmp(v, "auto") == 0) return kScoreRowsAuto;
-        const int n = v ? std::atoi(v) : 16;
-        return n == 32 || n == 64 ? static_cast<unsigned>(n) : kScoreRows;
-    }();
+    static const unsigned rows = qsa_score_rows_mode(std::getenv("STRIX_QPF2K_SCORE_ROWS"));
     return qpf2k::suppressed(qpf2k::Item::score_rows) ? kScoreRows : rows;
 }
 inline unsigned score_rows(std::uint32_t max_blocks) {
     const unsigned mode = score_rows_mode();
-    if (mode != kScoreRowsAuto) return mode;
+    if (mode != qsa_score_rows_auto) return mode;
     return qsa_auto_score_rows(max_blocks, qpf2k::long_context_item_enabled("STRIX_QSA_SCORE_ROWS64"));
 }
 // STRIX_QSA_SCORE_SPLIT_LOADS (default on; 0 = the previous merged-load form): score_kernel's SplitLoads (see

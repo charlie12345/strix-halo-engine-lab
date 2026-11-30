@@ -373,7 +373,84 @@ It changes what they are measured on:
 | R3 held-out dNLL | dNLL is scored on token ids that neither arm generated: the recorded continuation of the text. The gate refuses a window of at least 32 rows, or a pooled set of at least 32 scored rows, if all of its labels equal an arm's own top-1. At least 800 scored rows are needed pooled, and the standard error is printed. |
 
 | R2b three states per window | Top-1 and dNLL pass at the limit (disagreement <= L = max(0.07, 1.5 x the null's disagreement); dNLL <= 0.01), fail above the limit plus 2 standard errors of the window's rows (dNLL se at most 1.5 x the null's se on that window) and are UNRESOLVED in between. An unresolved window is cleared only by its content class (`--classes C.json`, declared before scoring; default the prompt-length band with a manifest, else one class): the class rows are pooled and judged by the same rule, final on >= 800 rows. |
-| R4 reference check | A window where the lever beats the exact reference by more than 3 se, while the paired lever-minus-null difference is also below -3 se, is "reference suspect" (the window test uses the raw row se, not the capped se of the pooled bars: a window whose gap lies between 3 x the capped se and 3 x the raw se passes the window check, and the final-class HOLD covers it). A window whose reference NLL is above max(3 x median, median + 2 nats) of the set (>= 3 windows) is "off-distribution": control or chat-template ids, or a timing prompt used as a gate window. Either holds the verdict. |
+| R4 reference check | A window is "reference suspect" when the lever beats the exact reference by more than 3 se and the paired lever-minus-null difference is also below -3 se. A window is "off-distribution" when its reference NLL exceeds max(3 x median, median + 2 nats). Either condition holds the verdict. The ordinary gate uses the median of the judged set when it has at least three windows. [Frozen R4 qualification](#frozen-r4-qualification) uses the original windows of each preregistered content class and judges replacements against the same fixed bar. A sparse class is provisional and the pooled bar is diagnostic. |
+
+### Frozen R4 qualification
+
+Keep the plan, record, approvals and receipts private. Intake independently pins the plan before capture, then the final
+record and intake approval before candidate scoring. The trusted executor attests the runs, and intake supplies the
+receipt pins from that evidence. The gate verifies the supplied pins, chronology, identities and bytes. Intake establishes
+who ran and approved the work, that execution IDs are unique, and that text remains held out. Use pins obtained from that
+authority. Hashing files supplied by the scorer does not establish provenance.
+
+The `strix-gate-r4-plan/v2` JSON has the following fields.
+
+| Field | Value |
+|---|---|
+| `schema`, `set_id`, `registered_at_ns` | Schema, unique set identifier, and UTC registration time in Unix nanoseconds |
+| `reference` | `model`, `checkpoint_sha256`, `tokenizer_sha256`, `tier` (`exact` or `base`), `profile`, `build_sha256`, `device_class`, `regime` |
+| `format`, `vocab`, `partition` | `head`, `steps` or `spool`, exact output vocabulary width, and the primary R2 grouping (`content` or `band`). The verdict covers both groupings. R4 uses content classes. |
+| `routes` | `mode`, sorted router `layers`, and `top_k`. Use `none` with empty layers and zero top-k for dense models and `replay` for MoE qualification. `trace` is diagnostic-only. |
+| `originals`, `reserves` | Original name to slot, and original name to ordered same-class/band reserves of the form `{"case": "...", "slot": {...}}` |
+| `extensions` | Original name to longer head selection with `rows`, `labels_sha256` and the fixed `reason`. Select it before scoring. |
+
+A slot has `class`, `band`, `tokens`, `ids_sha256` (the full prompt/forced history), `rows` (scored rows), and
+`labels_sha256`. Hash ordered token IDs as signed little-endian 64-bit integers. Head scores the last `rows` IDs
+with one extra, unscored logit row. Spool scores IDs at indices `[1, rows + 1)` and must embed the complete IDs.
+Steps scores the last `rows` IDs and requires the slot's `first_position` and consecutive steps from zero. The
+executor attests the full inputs used for head and steps. Replay slots declare `route_calls`, the ordered list of
+`[layer, rows]` pairs for every router call in the window, including repeat visits to a layer.
+
+Freeze reads REF and REF2, verifies bitwise-equal logits and routes from separately attested runs, and publishes a
+`strix-gate-r4-frozen/v3` record. A reserve must be the first listed for its slot and the original must exceed its
+frozen class bar. An extension must preserve the original prompt, labels and byte-identical tail including the final
+unscored row. The ledger pins the tail and qualification rechecks it. The reference-only selection requires independent
+approval. Each new version records the full ledger and is published exclusively. At most 10% of originals, rounded down,
+and one case per class/band cell may change, counting both reserves and extensions.
+
+All document pins use SHA-256 of JSON with sorted keys, ASCII escapes and compact separators (`,` and `:`).
+For the record use its printed payload digest. Supply the reference identity in a separate JSON file.
+
+- Reference bundle `strix-gate-r4-ref-runs/v1` has `schema`, `plan_sha256`, `previous_sha256` (null at freeze,
+  parent record digest at substitution) and `arms` keyed by the names supplied to the CLI.
+- Pre-score approval `strix-gate-r4-intake/v1` has `schema`, `qualification_id`, `plan_sha256`, `record_sha256`,
+  `approval`, `approved_at_ns`, `reuse_approval` (null for a qualification identified by the plan's `set_id`,
+  otherwise a separate held-out reuse approval), `candidate` (`lever`, `profile`, `build_sha256`), `tier`,
+  `allow_null_floor`, `null_order` (ordered CLI null arm names), and `null_controls` (arm name to the applied control
+  identity). Use the receipt's evaluation-order tag, or `route-nudge/<layer>/<seed>` for an applied route nudge.
+- Scored bundle `strix-gate-r4-runs/v1` has `schema`, `intake_sha256`, `record_sha256`, `null_order` and `arms`.
+  Each arm entry in either bundle has `role`, `identity`, `run_id`, `started_at_ns`, `finished_at_ns`, and `windows`.
+  Roles are `reference`, `reference-repeat`, `candidate`, `null`, and for replay also `candidate-free` and `null-free`
+  (the first scored null's control). Identity is the plan's reference for REF and repeat, the intake candidate for
+  candidate roles, and `{"reference": <plan.reference>, "control": <approved order identity>}` for null roles.
+- Each window in a receipt has `slot`, `vocab`, `logits_sha256`, `routes_sha256`, `stderr_sha256`, and `replay_sha256`.
+  Supply null for unused hashes. Replay binds `routes/<case>.<arm>.rte` for REF, REF2 and the two free arms, the replay
+  input SHA for scored CAND and NULL, and `log/<case>.<arm>.stderr` for every arm. Each route file must match the
+  preregistered call sequence, row counts and top-k, with distinct expert IDs within each row. Each replay receipt
+  must show complete consumption of the pinned REF routes. Dense mode requires no route files.
+
+```sh
+G=tools/strix-gate/gate_v2.py
+python "$G" r4-plan-digest plan.json
+python "$G" r4-freeze original.r4.json --r4-plan plan.json --r4-plan-sha256 "$PLAN_PIN" \
+  --out REF_OUT --manifest original.tsv --reference-identity REF-identity.json --ref REF --ref-repeat REF2 \
+  --r4-runs original-runs.json --r4-runs-sha256 "$REF_RUNS_PIN"
+python "$G" r4-substitute original.r4.json next.r4.json --r4-sha256 "$PREVIOUS_PIN" \
+  --replaced ORIGINAL --by RESERVE --reason "$REASON" --approval "$APPROVAL_ID" \
+  --out RESERVE_OUT --manifest reserve.tsv --reference-identity REF-identity.json --ref REF --ref-repeat REF2 \
+  --r4-runs change-runs.json --r4-runs-sha256 "$CHANGE_RUNS_PIN"
+python "$G" qual OUT --format head --manifest effective.tsv --ref REF --cand CAND --null NULL \
+  --cand-free CANDF --null-free NULLF --reference-identity REF-identity.json \
+  --r4-frozen approved.r4.json --r4-sha256 "$RECORD_PIN" --r4-intake intake.json --r4-intake-sha256 "$INTAKE_PIN" \
+  --r4-runs scored-runs.json --r4-runs-sha256 "$SCORED_RUNS_PIN" --json gate.json
+```
+
+Omit the free-arm flags for dense models. The manifest and every live arm must match the effective inventory, even
+with `--cases`. Each content class and prompt band needs at least 800 scored rows. A content class also needs three
+originals for R4 calibration. JSON reports the other grouping in `pooled.secondary_classes`.
+A retrospective freeze uses `--retrospective`. Use `--r4-diagnostic` for retrospective or legacy records and for
+trace mode, with `--trace-diag LOG` for trace counts. Diagnostic runs exit 2. Engine diagnostic counts do not attest
+matched rows, top-k or the identity of the reference comparator.
 
 ### Null floor for the pooled bars
 
@@ -535,7 +612,7 @@ Its “would be” assessment has no qualification authority. The ordinary gate 
 before diagnostic I/O. The diagnostic reads a regular file and emits at most 4 KiB to stderr on a best-effort basis.
 If stderr aliases a gate input or output, the diagnostic is refused and a one-line notice goes to a separate terminal
 when available.
-Identity-bound frozen qualification is deferred to Part 2, pending evidence validation and independent review.
+The independent frozen R4 ledger uses the [pinned plan and run receipts](#frozen-r4-qualification).
 
 ### TURBO tier: `qual --tier turbo`
 
@@ -584,3 +661,138 @@ The GLM rank captures the last N prompt rows' logits with `STRIX_GLM_PF_SCORE_LA
 --prompt P.u32 --vocab-size V [--rows 256] [--json OUT]` (V is the model's full vocabulary size) prints NLL ref/test, dNLL (offset-1 target = the scored rule), mean KL and
 top-1 agreement. The prompt must be the length being gated: a `.u32` file holds 4 bytes per token (a 32,768-byte file
 is an 8K prompt). Tests: `python -m unittest test_glm_score_nll` in this directory.
+
+## Optional quality levers
+
+Run the same host-side evaluator for selective contrastive lookahead and looped depth on
+any engine. The capture harness runs and grades the arms. Freeze the qualification plan
+and record its SHA-256 before running the held-out captures.
+
+    python tools/strix-gate/q_gate.py --plan plan.json --plan-sha256 PLAN_SHA256 \
+        --classes classes.json --tasks tasks.jsonl --manifest tokens.tsv --tokens tokens.jsonl
+
+The plan is a JSON object with these fields.
+
+| Field | Contents |
+| --- | --- |
+| schema | strix-q-gate-plan/v1 |
+| moe | Boolean. Use --routes DIR for MoE. |
+| seed | Unsigned 32-bit seed for the random control and bootstrap. |
+| setup_sha256 | Digest of the shared evaluation setup, including model, tokenizer, template, decoding policy and seed policy, scorer and warm timing protocol. |
+| config_sha256 | Object mapping Ref, Cand, Null-Rand and Null-Pass0 to digests of the resolved arm configurations. |
+| dev_sha256 | Nonempty array of development input digests, using the same encoding as the corresponding held-out inputs. |
+| items | Object mapping held-out task IDs to objects with prompt_sha256. Math items also carry a predeclared Boolean hard. |
+| windows | Object mapping held-out token window names to token-ID digests. Window names use ASCII letters, digits, underscores or hyphens. |
+| classes_sha256 | SHA-256 of the bytes of classes.json. |
+
+All digests use lowercase hex SHA-256. Use one unique held-out input per item or
+window. A token-ID digest hashes the consecutive little-endian unsigned 32-bit IDs.
+The classes file uses the gate_v2 mapping from case ID to class. Assign every task
+one of factual, math, code_edit or long_reason before seeing its outcomes.
+
+Both JSONL inputs contain one object per case. The fields case, input_sha256 and
+setup_sha256 identify the frozen input and setup. The arms object has exactly the four
+named arms, each with its config_sha256. Use the same prompts, template and deterministic
+decoding or paired seeds in each task block. Ref disables the lever. Null-Pass0 runs
+the structural pass with no extra depth, contrast or lookahead. Null-Rand uses the
+candidate lever with the confidence selection replaced by the randomized control.
+
+### Task scoring and timing
+
+A task row has warm set to true and order listing the observed measurement order of
+the four arms. Run the arms interleaved under the same warm conditions and rotate
+the order as the protocol permits. Each arm reports Boolean correct, generated
+tokens through the final answer (including reasoning), and wall_ms_to_answer from
+request start through the completed answer. An arm may include think_end_token, the
+generated token position of its reasoning close, when the template exposes that
+event. The receipt reports each arm's median and p90 time and paired Cand/Ref time
+ratios per class. Timing is a measured endpoint without a pass threshold.
+
+Each class needs at least 800 complete task pairs and all planned items. The
+receipt reports wins, losses, ties, the accuracy delta, a seeded paired 95%
+bootstrap interval and the exact two-sided sign test for Cand against each other
+arm. A class can veto the overall result.
+
+| Class | Accuracy decision |
+| --- | --- |
+| factual | Delta at least -1 percentage point and bootstrap lower bound at least zero. |
+| math | Delta at least -1 percentage point and a positive net gain on predeclared hard items. The hard-item bootstrap lower bound must be positive to settle the gain. |
+| code_edit | Delta at least -0.5 percentage points. |
+| long_reason | Cand must beat Ref and both null arms, with positive net wins and Bonferroni-adjusted p below 0.05 for all three comparisons. |
+
+Within each class, the ratio of total generated tokens must be at most 1.00 and the
+ratios of medians and p90s at most 1.02. At most 1% of all paired items may be a
+correct Ref answer turned incorrect by Cand with under 60% of Ref's output tokens
+or with the reasoning close before 60% of the Ref close position.
+
+### Aligned held-out token capture
+
+Use the gate_v2 manifest format for token windows. The manifest contains the
+scored next-token labels from independent text. Capture all arms on the same
+teacher-forced prefixes. Each arm reports four arrays:
+
+- triggered contains the sorted, unique, zero-based scored positions where the
+  optional lever ran. It is empty for Ref and Null-Pass0.
+- logits_sha256 contains one digest per scored position of the complete emitted
+  logit vector in its original precision, serialized in canonical little-endian
+  order. Use the same precision and vocabulary order in all four captures.
+- top1 contains the corresponding top-1 IDs.
+- nll contains the corresponding per-position negative log-likelihoods of the
+  manifest labels, calculated in the same way for all arms.
+
+Capture Cand first for the token trace. For a window with N scored positions and
+K Cand triggers, use q_gate.random_positions(case, N, K, seed) to construct
+Null-Rand's selection before capturing that arm. This selects K positions
+without replacement by ordering the SHA-256 bytes of the UTF-8 string
+seed:case:position, with ascending position as the tie break. Exact activation
+fractions are checked on these fixed-length paired windows. Free-running task
+outputs can have different lengths.
+
+A Cand or Null-Rand bypass must match Ref's raw logit digest, top-1 ID and NLL for
+the same prefix. The receipt includes triggered-token dNLL and the existing
+held-out label and R4 reference checks. For MoE, capture free-running expert routes
+on the same Cand-triggered prefixes in the v1 route format, with matched calls for
+Ref, Cand and Null-Rand. Write CASE.ARM.routes in the routes directory. Each
+window's Cand/Null-Rand route flip ratio must be at most 1.5.
+
+The JSON receipt is written to stdout. Exit codes are 0 PASS, 1 FAIL, 2 invalid
+evidence (including parity defects), 3 UNRESOLVED and 4 HOLD for reference or
+distribution issues. A PASS requires passing token checks and all four classes.
+
+## Paired quality against a stored BF16 capture
+
+Run the offline scorer from the repository root. It takes a JSON manifest and uses the
+qualification kit's full-vocabulary logit records. Store one capture per window, with
+the reference and both arms forced through the same token history. Use the same document
+identifier for every window of one conversation or source document. Paths are relative
+to the manifest. The reference digest is the SHA-256 of the original capture. Declare the
+reference dtype from the producer's execution receipt.
+
+```json
+{
+  "schema": "strix-paired-quality/v1",
+  "reference_dtype": "bf16",
+  "cases": [
+    {"name": "window-1", "document": "conversation-1", "ref": "ref-1.steps",
+     "ref_sha256": "<64 hex digits>", "a": "a-1.steps", "b": "b-1.steps"},
+    {"name": "window-2", "document": "conversation-2", "ref": "ref-2.steps",
+     "ref_sha256": "<64 hex digits>", "a": "a-2.steps", "b": "b-2.steps"}
+  ]
+}
+```
+
+```sh
+python3 tools/strix-gate/paired_quality.py manifest.json --resamples 2000 --seed 0
+```
+
+A case may set `"format": "spool"` for a spool capture. Supply scored rows only.
+The scorer checks the paired record positions, labels and vocabulary sizes and reports
+the digests of the bytes it consumed. For step captures, retain the forced prompt and
+tokenizer receipts alongside the manifest so the first scored row has the same prefix
+on all arms. Freeze the window and document list before comparing candidates.
+
+Perplexity is `exp(mean NLL)`. The ratio uses the same scored labels in the arm and
+the reference. The point estimates weight every scored row equally. Each bootstrap
+draw resamples whole documents with replacement and computes each arm and A minus B
+on that same draw. The JSON gives bootstrap standard errors and 95% percentile intervals.
+Use `gate_v2.py qual` for FAST or TURBO qualification.

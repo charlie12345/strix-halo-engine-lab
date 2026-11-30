@@ -1,0 +1,80 @@
+#pragma once
+
+#include "strix/serve/conversation_keep.hpp"
+
+#include <utility>
+
+namespace strix::serve {
+
+// Couples serialized lane snapshots to the conversation ledger. The caller owns
+// the snapshot format and coordinates the vote before exposing a staged entry.
+class ConversationSnapshotCache {
+public:
+    explicit ConversationSnapshotCache(std::uint64_t budget = 0, PrefixBlockHash hash = nullptr)
+        : keep_(budget, hash) {}
+
+    const KeepEntry* find(const KeepIdentity& identity, std::span<const std::uint32_t> prompt) const {
+        return keep_.find(identity, prompt);
+    }
+    const KeepEntry* lookup(const KeepIdentity& identity, std::span<const std::uint32_t> prompt) {
+        return keep_.lookup(identity, prompt);
+    }
+    const KeepEntry* get(std::uint64_t id) const { return keep_.get(id); }
+    const std::vector<std::uint8_t>* state(std::uint64_t id) const {
+        for (const auto& p : payload_) if (p.first == id) return &p.second;
+        return nullptr;
+    }
+    std::uint64_t replacement_id() const { return keep_.replacement_id(); }
+    std::uint64_t oldest() const { return keep_.oldest(); }
+    bool erase(std::uint64_t id, KeepEvict reason = KeepEvict::lru) {
+        if (!keep_.erase(id, reason)) return false;
+        payload_.remove_if([id](const auto& p) { return p.first == id; });
+        return true;
+    }
+    void touch(std::uint64_t id) { keep_.touch(id); }
+    bool acquire(std::uint64_t id) { return keep_.acquire(id); }
+    void release(std::uint64_t id) { keep_.release(id); }
+    bool prepare(KeepCandidate c, std::vector<std::uint8_t> state) {
+        commit(false);
+        c.payload_bytes = state.size();
+        if (!keep_.can_stage(c.payload_bytes, c.ids.size())) return false;
+        try {
+            pending_payload_.emplace_back(c.id, std::move(state));
+            if (!keep_.prepare(std::move(c))) { commit(false); return false; }
+        } catch (...) { commit(false); return false; }
+        return true;
+    }
+    // Ordered eviction list that makes room for the prepared entry (lead only; the follower replays the erasures).
+    bool victims(std::vector<std::uint64_t>& out) const { return keep_.victims(out); }
+    bool pending_fits() const { return keep_.pending_fits(); }
+    void commit(bool accept) noexcept {
+        if (keep_.commit(accept)) payload_.splice(payload_.end(), pending_payload_);
+        pending_payload_.clear(); // destroy the owner, including vector capacity
+    }
+    bool can_stage(std::uint64_t bytes, std::size_t tokens) const { return keep_.can_stage(bytes, tokens); }
+    std::vector<std::uint64_t> reclaim_plan(std::uint64_t target) const { return keep_.reclaim_plan(target); }
+    std::vector<std::uint64_t> shrink_plan() const { return keep_.shrink_plan(); }
+    void set_budget(std::uint64_t b) { keep_.set_budget(b); }
+    void clear() { commit(false); keep_.clear(); payload_.clear(); }
+    std::uint64_t bytes() const { return keep_.bytes(); }
+    std::uint64_t pending_bytes() const { return keep_.pending_bytes(); }
+    std::uint64_t budget() const { return keep_.budget(); }
+    std::size_t size() const { return keep_.size(); }
+    // Refusals detected by the caller before staging are included in the ledger receipt.
+    void note_refused() { ++refused_; }
+    KeepStats stats() const {
+        auto k = keep_.stats();
+        k.refused += refused_;
+        return k;
+    }
+    ConversationKeep& keep() { return keep_; }
+    const ConversationKeep& keep() const { return keep_; }
+
+private:
+    ConversationKeep keep_;
+    std::uint64_t refused_ = 0;
+    std::list<std::pair<std::uint64_t, std::vector<std::uint8_t>>> payload_, pending_payload_;
+};
+
+
+}  // namespace strix::serve

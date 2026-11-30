@@ -75,6 +75,8 @@ reason why the specification and shared components cannot express the model's re
    copied.
 2. The model directory holds only what no other model can use: the tensor naming map (as data the
    shared loader consumes), numerics the model requires, its family adapter and `models/<model>.toml`.
+   Declare the drafter contract in `[drafter]` and its route defaults in `[drafter.policy]`.
+   Retain the runtime controls for choosing assets and turning drafting off.
    Tokenizer, chat template, quant decoders, loaders, caches, speculation, serving, placement and
    every kernel come from shared code.
 3. A stage with no shared implementation is built in the shared home as a trait or policy of an
@@ -100,6 +102,10 @@ reason why the specification and shared components cannot express the model's re
   turbo set contains the fast set, each turbo lever is enabled only in regimes where a receipt
   shows it faster than FAST, so TURBO is never slower than FAST. Explicit opt-in, never a default.
   A lever that passes the FAST gate belongs in FAST.
+- **quality** (`--profile quality`): a base tier (EXACT or FAST) plus extra depth (`--loop`, the model's
+  `[loop]` section, `strix/core/loop_plan.hpp`). It may be slower per token, so the speed ladder does not
+  apply; a quality gate judges it. Opt-in, never a default; `--loop off` keeps every model's native schedule
+  ([loop depth](docs/engine/loop-and-quality.md)).
 - Levers are data (name, versioned identity, receipts, regime, default per tier, off switch). The
   server and CLI resolve through the same code and a parity test covers it. Record a qualified
   value as the default in its measured regime, with an individual runtime switch to restore the
@@ -176,9 +182,11 @@ laboratory paths. Publish README performance numbers from merged main receipts o
 
 # Production defaults for humans and coding agents
 
-The model preset selects the production tier. Start with the plain command and let the
-resolver select qualified production settings for the route. Do not pass legacy opt-in organization flags that
-are already defaults: they can force an explicit route and decline the automatic one.
+Start with the model's recorded preset and let the shared resolver select qualified settings for
+the route and regime. Keep runtime overrides for controlled comparisons. When a READY binding
+changes the implementation, retain the recorded serving default until the same-build device
+check establishes bitwise EXACT identity and confirms the winning regime. Record resolved
+route, capacity and policy. [Cohort serving defaults and readiness](docs/engine/scheduling/multi-request-cohort.md#shared-serving-decoder).
 
 | Engine | Recommended command / contract | Inspect | Baseline |
 |---|---|---|---|
@@ -259,6 +267,31 @@ on the same kernel.
 Keep deployment endpoints, machine/account identifiers, private paths, prompts, receipts and unpublished
 benchmark/review material out of public changes. Use relative asset placeholders in commands and public
 implementation or qualification contracts for links.
+
+## Optional quality controls
+
+Default `--loop`, `--loop-exit` and `--scl` to off. Off runs the native schedule
+and preserves the EXACT reference bits. Keep schedule planning and verification in
+shared code and model-specific ranges, sidecar roles and thresholds in the model
+specification. Inspect the resolved plan and require each binding to state how it
+maintains KV and recurrent state for a skipped pass.
+[Adaptive depth and SCL](docs/quality/adaptive-depth.md).
+
+Require [Q-gate evidence](docs/quality/q-gate.md) for optional quality claims.
+Freeze tasks, aligned windows and arm identities before capture. Record the
+reference and both null arms, bitwise bypass parity, per-class correctness,
+token budgets, answer latency and applicable MoE routes. A pilot receipt
+establishes only the checks it exercised.
+
+## KV precision defaults
+
+Resolve precision through the shared KV policy. EXACT keeps native reference storage.
+Qwen3.8-27B HIP decode and speculative CLI FAST defaults to Int8G16 with BF16 sink and
+recent tiles. The READY HIP Int4G16 row is TURBO, with `--kv int8` and `--kv bf16`
+as runtime overrides. Keep CUDA four-bit KV explicit pending its own device checks and
+gate. Verify the format and source in effective configuration and keep separate cache
+identities for each numerical policy.
+[KV precision and route qualification](docs/architecture/07-state-kv-and-recurrence.md#shared-kv-and-tier-policy).
 
 ## Bit-changing Qwen prefill options
 

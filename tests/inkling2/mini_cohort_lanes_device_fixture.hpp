@@ -449,7 +449,7 @@ inline int served_prefill(const char* checkpoint, weight::FormatId storage, std:
             for (std::size_t at = 0; at < rows;) {
                 const auto region = static_cast<std::size_t>(
                     serve::prompt_slice_rows(schedule.chunk, schedule.chunk, rows - at, capacity));
-                arms[a].first = decoder.prefill_slot_first(0U, ids.subspan(at, region), first_call);
+                arms[a].first = decoder.prefill_slot_piece(0U, ids.subspan(at, region), first_call, at + region == rows);
                 first_call = false;
                 at += region;
             }
@@ -468,7 +468,8 @@ inline int served_prefill(const char* checkpoint, weight::FormatId storage, std:
                     for (std::uint64_t left = part; left != 0U;) {
                         const auto piece = static_cast<std::size_t>(
                             serve::prompt_piece_rows(left, kMiniServeDecodingRows, schedule.chunk, rule));
-                        arms[2].first = decoder.prefill_slot_first(0U, ids.subspan(at, piece), first_call);
+                        arms[2].first =
+                            decoder.prefill_slot_piece(0U, ids.subspan(at, piece), first_call, at + piece == rows);
                         first_call = false;
                         at += piece;
                         left -= piece;
@@ -787,8 +788,9 @@ inline int w4a4_prompt_parity(const char* checkpoint, weight::FormatId storage,
 #endif
 
 #if !defined(__HIPCC__)
-inline int split_slot_lanes(const char* checkpoint, weight::FormatId storage) {
-    constexpr unsigned context = 32U, physical = 32U, slots = 64U, steps = 2U;
+inline int split_slot_lanes(const char* checkpoint, weight::FormatId storage, bool wide) {
+    constexpr unsigned context = 32U, slots = 64U, steps = 2U;
+    const unsigned physical = wide ? slots : cuda_core::kMaxRows;
     auto owned = std::make_unique<MiniResidentDecoder>(checkpoint, context, 8U, true,
         MiniResidentBackend::default_step_graphs, storage, 0U, false, physical, 0U, false, false, false,
         MiniLowBitRows{}, slots);
@@ -832,8 +834,8 @@ inline int split_slot_lanes(const char* checkpoint, weight::FormatId storage) {
         }
         cohort.verify(groups, tokens, picks);
         const auto work = cohort.verify_work();
-        if (work.passes != 2U || work.physical_rows != slots || work.max_pass_rows != physical)
-            throw std::logic_error("split cohort expected two physical passes");
+        if (work.passes != slots / physical || work.physical_rows != slots || work.max_pass_rows != physical)
+            throw std::logic_error("cohort ran an unexpected physical pass plan");
         for (unsigned i = 0; i < slots; ++i) {
             const auto slot = groups[i].lane;
             LaneStep got;
@@ -842,7 +844,7 @@ inline int split_slot_lanes(const char* checkpoint, weight::FormatId storage) {
         }
         cohort.commit(keep);
     }
-    std::cout << "PASS split serve cohort slots=64 physical_rows=32\n";
+    std::cout << "PASS serve cohort slots=64 physical_rows=" << physical << '\n';
     return 0;
 }
 #endif
@@ -859,7 +861,7 @@ int main(int argc, char** argv) {
         bool served_route = false;  // the served route lever (off: the incumbent served decoder)
         bool served_prefill = false;
 #if !defined(__HIPCC__)
-        bool split_slots = false;
+        bool split_slots = false, wide_slots = false;
 #endif
         unsigned held_back = 0;  // --served-held-back CHUNK
         bool held_back_levers = false, held_back_incumbent = false;
@@ -871,6 +873,7 @@ int main(int argc, char** argv) {
             else if (option == "--served-prefill") served_prefill = true;
 #if !defined(__HIPCC__)
             else if (option == "--split-slots") split_slots = true;
+            else if (option == "--wide-slots") wide_slots = true;
 #endif
             else if (option == "--served-held-back" && i + 1 < argc)
                 held_back = static_cast<unsigned>(std::stoul(argv[++i]));
@@ -886,7 +889,8 @@ int main(int argc, char** argv) {
             return inkling2::test::served_held_back(argv[1], storage, prompt_lengths, held_back, held_back_levers,
                                                     held_back_incumbent);
 #if !defined(__HIPCC__)
-        if (split_slots) return inkling2::test::split_slot_lanes(argv[1], storage);
+        if (split_slots && wide_slots) throw std::invalid_argument("choose one slot pass plan");
+        if (split_slots || wide_slots) return inkling2::test::split_slot_lanes(argv[1], storage, wide_slots);
         inkling2::MiniWeightOptions options;
         options.tier.profile = profile::Name::fast;
         const auto activations = inkling2::admit_mini_moe_w4a4(inkling2::resolve_mini_profile(options, true), "cuda");

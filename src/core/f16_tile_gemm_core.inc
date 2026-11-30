@@ -25,12 +25,15 @@ struct AccumulatorTap {
 // kA16: A arrives as BF16 bits (Args::a16), loaded as is: the operand bits the FP32 staging (pack2<bf16>, RNE) makes of
 // the values the image was encoded from. No K16 tail form.
 template <bool kHalfTail, unsigned Capacity, bool kGated = false, bool kA16 = false,
-          RoundStore Round = RoundStore::incumbent, class Tap = AccumulatorTap, bool Compact = false>
-__device__ __forceinline__ void core(const Args& p, std::conditional_t<Compact, Bf16CompactStorage, Storage>& lds,
+          RoundStore Round = RoundStore::incumbent, class Tap = AccumulatorTap, bool Compact = false,
+          bool FewRows = false>
+__device__ __forceinline__ void core(const Args& p,
+                                     std::conditional_t<FewRows, Bf16FewRowsStorage,
+                                                        std::conditional_t<Compact, Bf16CompactStorage, Storage>>& lds,
                                      const Bf16ProjectionGroup<Capacity>& group,
                                      const ControllerRows& gate = {}) {
     static_assert(!(kA16 && (kHalfTail || kGated)));
-    static_assert(!Compact || (!kA16 && !kGated));
+    static_assert(!(Compact || FewRows) || (!kA16 && !kGated));
     constexpr Layout L = Layout::NK;
 #elif defined(STRIX_F16_TILE_Q8)
 // Staging: the Q8_0 block decoder, or a low-bit storage decoder of the same interface (core/lowbit_f16_staging.hpp,
@@ -50,19 +53,19 @@ __device__ __forceinline__ void core(const Args& p, Storage& lds, const Store& s
     const unsigned tid = threadIdx.x, lane = tid & 31U, wave = tid >> 5U, wm = wave % kWM, wn = wave / kWM;
 #else
 #if !defined(STRIX_F16_TILE_PLAIN_BF16)
-    constexpr bool Compact = false;
+    constexpr bool Compact = false, FewRows = false;
 #endif
-    using Shape = Bf16TileShape<Compact>;
+    using Shape = Bf16TileShape<Compact, FewRows>;
     constexpr unsigned row_tiles = Shape::row_tiles, col_tiles = Shape::col_tiles;
     const unsigned tid = threadIdx.x, lane = tid & 31U, wave = tid >> 5U;
-    const unsigned wm = Compact ? wave : wave & 3U, wn = Compact ? 0U : wave >> 2U;
+    const unsigned wm = Compact || FewRows ? wave : wave & 3U, wn = Compact || FewRows ? 0U : wave >> 2U;
 #endif
 #if defined(STRIX_F16_TILE_PROJECTIONS)
     constexpr unsigned b = 0U;
     const unsigned r0 = blockIdx.y * Shape::rows;
     // The incumbent (non-compact) statement order: the projection reference before col0 keeps its machine code.
     [[maybe_unused]] const unsigned panel =
-        Compact ? 0U : group.count == 1U ? 2U * blockIdx.x + wn : blockIdx.x + wn * gridDim.x;
+        Compact ? 0U : FewRows ? blockIdx.x : group.count == 1U ? 2U * blockIdx.x + wn : blockIdx.x + wn * gridDim.x;
     unsigned index = Compact ? blockIdx.x : 0U;
     if constexpr (!Compact)
         while (index + 1U < group.count && panel >= group.first_panel[index + 1U]) ++index;

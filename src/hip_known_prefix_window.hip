@@ -1,5 +1,6 @@
 #include "strix/hip_check.hpp"
 #include "core/row_layout.hpp"
+#include "moe_core/decode_schedule.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/cohort_step_plan.hpp"
 #include "strix/qwen_prefill_pair.hpp"
@@ -1924,10 +1925,16 @@ struct HipKnownPrefixWindow::Impl {
         static const bool on = strix::envcfg::flag("STRIX_COHORT_SHARED_EXPERT", true);
         return on;
     }
+    // The OFF arm runs the routed experts for each slot on the same round stream.
+    static bool cohort_grouped_moe_enabled() {
+        static const bool on = strix::envcfg::flag("STRIX_MOE_COHORT_GROUPED", true);
+        return on;
+    }
     // Step i of a cohort runs once for every member's rows on the primary.
     bool cohort_step_shared(std::size_t i, std::span<CohortMember> members) const {
         if (!cohort_shared_enabled()) return false;
         const auto mode = window.mode[i];
+        if (mode == KnownWindowStepMode::routed_expert_union && !cohort_grouped_moe_enabled()) return false;
         if (mode == KnownWindowStepMode::shared_rows) {
             if (!cohort_shared_expert_enabled()) return false;
             for (const auto& m : members) {
@@ -1971,7 +1978,7 @@ struct HipKnownPrefixWindow::Impl {
         for (std::size_t f = 0; f < families.size(); ++f) if (family == families[f]) return (listed >> f & 1U) != 0U;
         return false;
     }
-    static bool cohort_wide_step(std::size_t i, std::span<CohortMember> members, bool all_chunked) {
+    static bool cohort_wide_step(std::size_t i, std::span<CohortMember> members, bool all_chunked, bool round_union) {
         const auto mode = members[0].impl->window.mode[i];
         const bool shared=mode==KnownWindowStepMode::shared_rows || mode==KnownWindowStepMode::r2_shared_q8;
         std::uint32_t total = 0;
@@ -1982,6 +1989,7 @@ struct HipKnownPrefixWindow::Impl {
             } else if (!m.run->wide_step(i) || own != mode) return false;
             total += m.run->rows();
         }
+        if (mode == KnownWindowStepMode::routed_expert_union) return round_union;
         // Sessions above the launchers' segment tables would throw mid-cohort (the 9-session stall): such a step
         // runs per chunk instead.
         if (total < 9U || total > 32U || members.size() > kCohortWideMaxSessions) return false;
@@ -2012,7 +2020,6 @@ struct HipKnownPrefixWindow::Impl {
         case KnownWindowStepMode::inject_rows: return cohort_wide_enabled("inject");
         case KnownWindowStepMode::moe_combine_rows:
             return all_chunked && cohort_wide_enabled("combine");
-        case KnownWindowStepMode::routed_expert_union: return cohort_wide_union(members);
         case KnownWindowStepMode::qsa_rows:
             // 16 / 32 rows: dense A8 only (the launcher also requires a Q8_0 output projection).
             if (!cohort_wide_enabled("qsa")) return false;
@@ -2023,16 +2030,17 @@ struct HipKnownPrefixWindow::Impl {
         default: return false;
         }
     }
-    // The routed union of every member's rows on the lead member (A8 profile, 16 or 32 rows).
-    static bool cohort_wide_union(std::span<CohortMember> members) {
-        if (!cohort_wide_enabled("moe") || members.size() > kCohortWideMaxSessions) return false;
+    // Expert rows from all chunks share one CSR, including small rounds split
+    // by window shape or by the availability of an idle primary.
+    static bool cohort_round_union(std::span<CohortMember> members, std::size_t chunks) {
+        if (!cohort_grouped_moe_enabled() || !cohort_wide_enabled("moe") || members.size() > kCohortWideMaxSessions) return false;
         std::uint32_t total = 0;
         for (const auto& m : members) {
             const auto& c = m.impl->routed_config;
             if (!m.impl->window.routed_expert_union_steps || !(c.a8_down_q51 || c.a8_down_q80) || m.impl->active_rows) return false;
             total += m.impl->logical_rows();
         }
-        return total >= 9U && total <= 32U;
+        return moe_core::decode_cohort_union_rows(total, 32U) && (total > 8U || chunks > 1U);
     }
     // Only these segment launches are identical for wide and shared cohorts. The
     // head config belongs to the lead owner for wide, and the primary for shared.
@@ -2195,8 +2203,9 @@ struct HipKnownPrefixWindow::Impl {
     static bool& cohort_last_wide() { thread_local bool wide = false; return wide; }
     static std::vector<HipMtpTargetWindowExecution> execute_cohort_chunks(std::span<Impl* const> primaries,
         std::span<const std::size_t> sizes, std::span<CohortMember> members) {
-        if (primaries.empty() || primaries.size() != sizes.size() || members.size() < 2U)
-            throw std::invalid_argument("known-window cohort requires two or more sessions in one or more chunks");
+        // A lone session is admitted (a chunk of one runs its own window, as a solo chunk beside others does).
+        if (primaries.empty() || primaries.size() != sizes.size() || members.empty())
+            throw std::invalid_argument("known-window cohort requires one or more sessions in one or more chunks");
         struct Chunk { Impl* primary; std::span<CohortMember> members; };
         std::vector<Chunk> chunks;
         std::size_t offset = 0;
@@ -2257,11 +2266,9 @@ struct HipKnownPrefixWindow::Impl {
         std::vector<char> primary_launched(chunks.size(), 0), union_ran(chunks.size(), 0);
         try {
             for (auto& chunk : chunks) if (chunk.primary) chunk.primary->validate_metadata();
-            // A lone member runs its routed union itself, unless the cohort's union runs wide for all rows.
-            const bool wide_union = (chunks.size() > 1U || cohort_step_rows()==16U) && cohort_wide_union(members);
+            const bool round_union = cohort_round_union(members, chunks.size());
             for (auto& chunk : chunks) for (auto& m : chunk.members) {
                 auto& self = *m.impl;
-                self.cohort_member = chunk.primary != nullptr || wide_union;
                 self.validate_metadata();
                 m.observed = &self.prepared_capture(m.capture);
                 m.capture->begin(&self, *m.session, m.tokens);
@@ -2317,7 +2324,7 @@ struct HipKnownPrefixWindow::Impl {
                     return rows[row];
                 });
             };
-            std::uint32_t wide_count = 0, shared_count = 0, own_count = 0;
+            std::uint32_t wide_count = 0, wide_moe_count = 0, shared_count = 0, own_count = 0;
             std::uint32_t wide_union_rows = 0; // rows of the last wide union (set per union step, all equal)
             bool all_chunked = true;
             for (const auto& chunk : chunks) all_chunked = all_chunked && chunk.primary != nullptr;
@@ -2329,15 +2336,19 @@ struct HipKnownPrefixWindow::Impl {
                         [](CohortMember& member) -> Impl& { return *member.impl; },
                         [](Impl& owner, std::uint32_t layer) { owner.join_shared(layer); });
                 }
-                if ((chunks.size() > 1U || cohort_step_rows()==16U) && cohort_wide_step(i, members, all_chunked)) {
+                if ((chunks.size() > 1U || cohort_step_rows()==16U) && cohort_wide_step(i, members, all_chunked, round_union)) {
                     ++wide_count;
                     {
                         const HipLaunchScope active(lead.scope);
                         launch_cohort_wide(i, members);
                     }
                     if (lead.window.mode[i] == KnownWindowStepMode::routed_expert_union) {
+                        ++wide_moe_count;
                         wide_union_rows = 0;
-                        for (const auto& m : members) wide_union_rows += m.run->rows();
+                        for (const auto& m : members) {
+                            m.impl->cohort_member = true;
+                            wide_union_rows += m.run->rows();
+                        }
                     }
                     for (auto& m : members) {m.run->record_external_step(i);observe(m,i);}
                     continue;
@@ -2353,7 +2364,10 @@ struct HipKnownPrefixWindow::Impl {
                         {
                             const HipLaunchScope active(primary->scope);
                             primary_launched[c] = 1;
-                            if (primary->window.mode[i] == KnownWindowStepMode::routed_expert_union) union_ran[c] = 1;
+                            if (primary->window.mode[i] == KnownWindowStepMode::routed_expert_union) {
+                                union_ran[c] = 1;
+                                for (const auto& m : chunk.members) m.impl->cohort_member = true;
+                            }
                             primary->launch_cohort_shared(i, chunk.members);
                         }
                         for (auto& m : chunk.members) {m.run->record_external_step(i);observe(m,i);}
@@ -2364,6 +2378,8 @@ struct HipKnownPrefixWindow::Impl {
                     if (log_call) ++own_modes[static_cast<int>(chunk.members[0].impl->window.mode[i])];
                     for (auto& m : chunk.members) {
                         const HipLaunchScope active(m.impl->scope);
+                        if (m.impl->window.mode[i] == KnownWindowStepMode::routed_expert_union)
+                            m.impl->cohort_member = false;
                         m.run->launch_step(i);
                     }
                 }
@@ -2375,7 +2391,7 @@ struct HipKnownPrefixWindow::Impl {
                 std::fprintf(stderr, "cohort call %llu: %zu chunks, %zu sessions, %u rows, %zu steps: wide %u, chunk-shared %u, own %u (modes",
                     static_cast<unsigned long long>(call), chunks.size(), members.size(), total, steps, wide_count, shared_count, own_count);
                 for (const auto& [mode, n] : own_modes) std::fprintf(stderr, " %d:%u", mode, n);
-                std::fprintf(stderr, ")\n");
+                std::fprintf(stderr, "), wide-moe %u\n", wide_moe_count);
             }
             // STRIX_SERVE_CYCLE_PACK: every owner of the cycle runs on the lead stream (checked at launch), so the
             // records each owner's complete() reads with its own copy and fence are gathered by one kernel and

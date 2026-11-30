@@ -2,12 +2,15 @@
 #include "strix/weight/calib_moments.hpp"
 #include "strix/weight/pack_source.hpp"
 #include "core/iu4_onfly.hpp"
+#include "weight/readers/pack_integrity.hpp"
+#include "weight/readers/pack_safetensors.hpp"
 
 #include <array>
 #include <bit>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -30,6 +33,37 @@ void refused(F&& invoke) {
         return;
     }
     throw std::runtime_error("memory limit should have rejected request");
+}
+
+void shard_integrity_contract() {
+    const std::string digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    const auto manifest = [&](const std::string& name, const std::string& size, const std::string& hash) {
+        std::istringstream text(R"({"weight_map":{"tensor":"../shard.safetensors"},"shard_integrity":{")" + name +
+            R"(":{"bytes":)" + size + R"(,"sha256":")" + hash + R"("}}})");
+        return wei::read_safetensors_manifest(text, "fixture");
+    };
+    const std::string name = "../shard.safetensors";
+    const auto entry = manifest(name, "3", digest).shard("pack", name);
+    require(entry.name == name && entry.integrity && entry.integrity->bytes == 3, "declared shard identity");
+    auto payload = std::array<std::uint8_t, 3>{'a', 'b', 'c'};
+    std::array<std::uint8_t, 2> buffer{};
+    unsigned reads = 0;
+    const auto reader = [&](std::uint64_t offset, std::span<std::uint8_t> bytes) {
+        ++reads;
+        std::copy_n(payload.data() + static_cast<std::size_t>(offset), bytes.size(), bytes.data());
+    };
+    wei::verify_shard_content(*entry.integrity, name, payload.size(), buffer, reader);
+    require(reads == 2, "shard verification covers the final partial block");
+    refused([&] { wei::verify_shard_content(*entry.integrity, name, payload.size() - 1, buffer, reader); });
+    require(reads == 2, "size rejection must precede content reads");
+    payload.back() = 'd';
+    refused([&] { wei::verify_shard_content(*entry.integrity, name, payload.size(), buffer, reader); });
+    require(manifest(name, "9007199254740993", digest).integrity.at(name).bytes == 9007199254740993ULL,
+            "manifest retains integer precision");
+    for (const char* size : {"0", "-1", "1.0", "1e2", "9223372036854775808"})
+        refused([&] { (void)manifest(name, size, digest); });
+    refused([&] { (void)manifest(name, "3", "invalid"); });
+    refused([&] { (void)manifest("unlisted.safetensors", "3", digest); });
 }
 
 void moment_layers() {
@@ -261,6 +295,7 @@ void gguf_q8_0_source() {
 
 int main() {
     try {
+        shard_integrity_contract();
         moment_layers();
         mixed_group();
         gguf_q8_0_source();

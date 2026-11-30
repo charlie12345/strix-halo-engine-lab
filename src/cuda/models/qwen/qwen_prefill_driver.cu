@@ -34,6 +34,7 @@
 #include "strix/lever.hpp"
 #include "strix/cuda/qwen_mtp_draft.hpp"
 #include "strix/cuda/qwen_plemtp.hpp"
+#include "strix/ple_table.hpp"
 #include "strix/cuda/qwen_qsa.hpp"
 #include "qwen_qsa_rowgroup.hpp"
 #include "qwen_qsa_segments.hpp"
@@ -532,10 +533,11 @@ struct Prefill::Impl : BlockFields {
     std::vector<void*> hc_storage;
     std::uint64_t gdn_stride = 0;
 
-    // ---- PLE (one-based layer 2): IQ4_NL table in mapped pinned host memory, gathered on the device
+    // ---- PLE (one-based layer 2): table in mapped pinned host memory, gathered on the device
     std::uint8_t* ple_table_host = nullptr;
     const std::uint8_t* ple_table_dev = nullptr;
     std::uint64_t ple_table_rows = 0;
+    std::uint32_t ple_table_type = 0;
     pm::PleHashContract ple_contract{};
 
     // ---- MTP predictor cache rows (sidecar)
@@ -894,7 +896,13 @@ void Prefill::Impl::upload_ple() {
     const gguf::TensorInfo* t = nullptr;
     for (const auto& x : info.tensors) if (x.name == "per_layer_token_embd.weight") t = &x;
     if (!t) throw std::runtime_error("per_layer_token_embd.weight not in the model");
-    ple_table_rows = t->byte_size / pm::kIq4RowBytes;
+    const auto row_bytes = ple_stored_row_bytes(t->ggml_type, pm::kPleHeadDim);
+    if (!row_bytes || t->dimensions.size() != 2U || t->dimensions[0] != pm::kPleHeadDim ||
+        t->byte_size % row_bytes != 0U || t->dimensions[1] != t->byte_size / row_bytes ||
+        t->dimensions[1] < pm::kPleTableRows)
+        throw std::runtime_error("PLE table must contain complete BF16, IQ4_NL or Q5_1 head rows");
+    ple_table_type = t->ggml_type;
+    ple_table_rows = t->dimensions[1];
     ck(cudaHostAlloc(&ple_table_host, t->byte_size, cudaHostAllocMapped | cudaHostAllocPortable), "pinned PLE table");
     std::FILE* f = std::fopen(ple_part.c_str(), "rb");
     if (!f) throw std::runtime_error("cannot open " + ple_part);
@@ -1664,7 +1672,7 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
                                   ple_ids_host + std::uint64_t{seg[i].offset} * pm::kPleHeads);
             ck(cudaMemcpyAsync(ple_ids, ple_ids_host, std::uint64_t{rows} * pm::kPleHeads * 8, cudaMemcpyHostToDevice, stream),
                "ple ids");
-            pm::launch_ple_gather_iq4nl(ple_table_dev, ple_table_rows, ple_ids, rows, ple_rows, pm::kPleWidth, ple_status, stream);
+            pm::launch_ple_gather(ple_table_type, ple_table_dev, ple_table_rows, ple_ids, rows, ple_rows, pm::kPleWidth, ple_status, stream);
             if (cfg.forms.ple_a8 && !window) {
                 // FAST ple_a8 (qwen-cuda-ple-a8-v1): both projections read the same gathered rows, so they are two
                 // segments of ONE shared dense A8 projection (one quantize, one launch); verify/step windows stay exact.

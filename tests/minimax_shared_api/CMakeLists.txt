@@ -14,7 +14,7 @@ foreach(test runtime http_replay registry turn_cache)
     set_tests_properties(session_${test} PROPERTIES TIMEOUT 120)
 endforeach()
 set(_strix_session_root "${REPO_ROOT}")
-    add_library(strix_lookup STATIC "${REPO_ROOT}/src/lookup/index.cpp")
+    add_library(strix_lookup STATIC "${REPO_ROOT}/src/spec/lookup/index.cpp")
     target_include_directories(strix_lookup PUBLIC "${REPO_ROOT}/include")
     target_compile_features(strix_lookup PUBLIC cxx_std_20)
     add_library(minimax_service_host STATIC

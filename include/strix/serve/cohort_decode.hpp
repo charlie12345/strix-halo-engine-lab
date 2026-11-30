@@ -649,7 +649,8 @@ struct CohortConfig {
     CohortLaneHome* lane_home = nullptr;
     // Owner-thread diagnostic sink. The callback receives no token IDs and failures in it are isolated.
     std::function<void(const CohortTimelineEvent&)> timeline = {};
-    // For a backend whose packed draft rounds use a distinct forward path.
+    // Price no-rider packed draft rounds by physical rows and context. Those rounds use the full
+    // admitted draft room instead of max_draft_by_live. Other rounds keep their ordinary budget.
     bool price_mixed_rows = false;
 };
 

@@ -1,4 +1,5 @@
 #include "strix/serve/row_budget.hpp"
+#include "strix/spec/arm_selector.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -67,8 +68,11 @@ struct Solver {
 
     double cycle_ms(std::size_t lanes, std::uint32_t rows) const {
         // Every running lane holds at least one row, so rows >= lanes.
-        return cost.fixed_ms + cost.row_ms * rows + cost.lane_ms * static_cast<double>(lanes) +
-               cost.draft_row_ms * static_cast<double>(rows - lanes) + (rows > lanes ? cost.draft_fixed_ms : 0.0);
+        const double measured = rows <= cost.measured_verify_ms.size() ? clean(cost.measured_verify_ms[rows - 1U]) : 0.0;
+        const double verify_ms = measured > 0.0 ? measured :
+            cost.fixed_ms + cost.row_ms * rows + cost.lane_ms * static_cast<double>(lanes) +
+            cost.draft_row_ms * static_cast<double>(rows - lanes);
+        return verify_ms + (rows > lanes ? cost.draft_fixed_ms : 0.0);
     }
 
     // Plans the admitted lanes. `relaxed` ignores the latency guard and accepts an unqualified
@@ -113,9 +117,8 @@ struct Solver {
         });
 
         const double floor_ms = 1e-9;
-        bool found = false;
-        std::size_t best = 0;
-        double best_tokens = 0, best_ms = 0, tokens = min_tokens;
+        spec::PricedDepth best;
+        double tokens = min_tokens;
         for (std::size_t extra = 0; extra <= growth.size(); ++extra) {
             if (extra != 0) tokens += growth[extra - 1].value;
             if (uniform && extra % lanes.size() != 0) continue;
@@ -124,23 +127,21 @@ struct Solver {
             const double ms = std::max(cycle_ms(lanes.size(), total), floor_ms);
             if (relaxed) {
                 // Smallest qualified total wins; the bare minimum stands when none is reachable.
-                if (qualified(total, limits)) { found = true; best = extra; best_tokens = tokens; best_ms = ms; break; }
-                if (extra == 0) { found = true; best = 0; best_tokens = tokens; best_ms = ms; }
+                if (qualified(total, limits)) { best = {extra, tokens, ms}; break; }
+                if (extra == 0) best = {0, tokens, ms};
                 continue;
             }
             if (!qualified(total, limits)) continue;
             if (limits.max_cycle_ms > 0 && ms > limits.max_cycle_ms) continue;
-            if (!found || tokens * best_ms > best_tokens * ms) {
-                found = true; best = extra; best_tokens = tokens; best_ms = ms;
-            }
+            best.consider(extra, tokens, ms);
         }
-        if (!found) return false;
+        if (best.ms == 0.0) return false;
 
         std::fill(plan.rows.begin(), plan.rows.end(), 0u);
         for (const Lane& lane : lanes) plan.rows[lane.index] = lane.min_rows;
-        for (std::size_t extra = 0; extra < best; ++extra) ++plan.rows[lanes[growth[extra].lane].index];
-        plan.expected_tokens = best_tokens;
-        plan.expected_ms = cycle_ms(lanes.size(), min_total + static_cast<std::uint32_t>(best));
+        for (std::size_t extra = 0; extra < best.depth; ++extra) ++plan.rows[lanes[growth[extra].lane].index];
+        plan.expected_tokens = best.tokens;
+        plan.expected_ms = cycle_ms(lanes.size(), min_total + static_cast<std::uint32_t>(best.depth));
         return true;
     }
 };
@@ -224,7 +225,7 @@ const RowPlan& RowPlanner::plan(std::span<const LaneDemand> demands, const Cycle
 
     const Solver solver{demands,
                         {clean(cost.fixed_ms), clean(cost.row_ms), clean(cost.lane_ms), clean(cost.draft_row_ms),
-                         clean(cost.draft_fixed_ms)},
+                         clean(cost.draft_fixed_ms), cost.measured_verify_ms},
                         limits, prior};
     while (!solver.solve(admitted_, false, result_, growth_)) {
         if (admitted_.size() == 1) {

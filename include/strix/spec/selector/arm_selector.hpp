@@ -42,6 +42,7 @@
 #include "strix/spec/block/block_drafter.hpp"
 #include "strix/spec/selector/chain_arm.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -52,6 +53,38 @@
 #include <vector>
 
 namespace strix::spec {
+
+// Per stream, remember actual decisions to verify only the anchor after a priced offer.
+// A deferred offer does not count as a new decision. A bought draft ends the streak.
+class PlainDraftSkip {
+public:
+    void observe(bool plain) noexcept {
+        streak_ = plain ? std::min(streak_ + 1U, 3U) : 0U;
+        remaining_ = streak_;
+    }
+    [[nodiscard]] bool defer() noexcept {
+        if (remaining_ == 0U) return false;
+        --remaining_;
+        return true;
+    }
+
+private:
+    std::uint32_t streak_ = 0;
+    std::uint32_t remaining_ = 0;
+};
+
+// Compare admissible prefixes in increasing depth. At equal rates the incumbent
+// wins, so callers can retain the shallowest total and their lane tie order.
+struct PricedDepth {
+    std::size_t depth = 0;
+    double tokens = 0.0;
+    double ms = 0.0;
+
+    void consider(std::size_t candidate, double expected, double price) noexcept {
+        if (ms == 0.0 || expected * ms > tokens * price)
+            *this = {candidate, expected, price};
+    }
+};
 
 struct ArmSelectorConfig {
     double decay = 0.94;             // per own pass: tokens / ms / passes of an arm (memory ~16 passes)

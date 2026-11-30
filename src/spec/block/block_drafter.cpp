@@ -152,7 +152,7 @@ Block BlockDrafter::next(const StepParams& params, const PrelaunchFn* launch) {
     else proposal_.tokens.clear();
     StepInput in;
     in.lookup = config_.copy ? &proposal_ : nullptr;
-    const bool use_chain = chain_ && config_.chain;
+    const bool use_chain = chain_ && config_.chain && !chain_->defer_draft();
     in.model_max_k = use_chain ? std::min(config_.chain_max_k, config_.max_block - 1) : 0;
     if (in.model_max_k > 0) {
         model_ms_.resize(in.model_max_k);

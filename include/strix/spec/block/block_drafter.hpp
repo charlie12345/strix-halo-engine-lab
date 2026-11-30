@@ -99,6 +99,8 @@ public:
     // The last verify pass emitted `emitted` (accepted drafts + next token): emitted[i] follows verify row i
     // (row 0 = the anchor). Rows 0..emitted.size()-1 are now committed target positions.
     virtual void accept(std::span<const std::uint32_t> emitted) = 0;
+    // A priced drafter may defer this pass before the arbiter offers it or times it.
+    [[nodiscard]] virtual bool defer_draft() noexcept { return false; }
     // Optional: the verify price of the draft() call that follows (the block's arbiter, the context in positions and the
     // drafter's own expected wall for this draft). A drafter that keeps fewer rows by its own confidence prices them
     // with it; emitted ids never change. Called only before draft(), never before draft_prelaunch().
@@ -244,6 +246,7 @@ public:
     void commit(std::span<const std::uint32_t> tokens) { if (proposer_) proposer_->commit(tokens); }
     // Engine's tabled verify wall at `rows` (shape of the cost curve; measured walls rescale it).
     void seed_verify_ms(std::uint32_t rows, double ms) { arbiter_.seed_cost(rows, ms); }
+    void seed_verify_shape(std::vector<double> shape) { arbiter_.seed_verify_shape(std::move(shape)); }
     // A dense declared prior starts at one verify row, with entries ordered by row count.
     template <class Cost, std::size_t Extent>
     void seed_verify_curve(std::span<const Cost, Extent> milliseconds, std::uint32_t max_rows) {

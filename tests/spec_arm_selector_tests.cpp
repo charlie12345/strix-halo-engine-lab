@@ -711,7 +711,23 @@ void test_retirement() {
     AS_CHECK(threw, "base arm retired");
 }
 
+void test_plain_skip_schedule() {
+    sp::PlainDraftSkip skip;
+    AS_CHECK(!skip.defer(), "initial offer is allowed");
+    for (const auto steps : {1U, 2U, 3U, 3U}) {
+        skip.observe(true);
+        for (std::uint32_t k = 0U; k < steps; ++k)
+            AS_CHECK(skip.defer(), "defer the step after a priced plain decision");
+        AS_CHECK(!skip.defer(), "deferred steps do not extend the streak");
+    }
+    skip.observe(false);
+    AS_CHECK(!skip.defer(), "a bought draft ends the streak");
+    skip.observe(true);
+    AS_CHECK(skip.defer() && !skip.defer(), "the next plain decision starts over");
+}
+
 int main() {
+    test_plain_skip_schedule();
     test_config_refused();
     test_external_window_selection();
     test_resident_width_prices();

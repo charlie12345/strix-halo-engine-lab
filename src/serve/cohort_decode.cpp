@@ -17,6 +17,7 @@
 #include <exception>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -252,6 +253,22 @@ struct CohortDecoder::Lane {
 
 // One regime of CohortConfig::round_arms: the selector of rounds with the same decoding lane count.
 struct CohortDecoder::RoundRegime {
+    struct MixedCosts {
+        std::vector<double> verify_ms;
+        double row_ms = -1.0;
+
+        void observe(std::uint32_t rows, std::uint32_t lanes, double ms) {
+            if (!(ms > 0.0) || !std::isfinite(ms)) return;
+            if (verify_ms.size() < rows) verify_ms.resize(rows);
+            auto& wall = verify_ms[rows - 1U];
+            wall = wall > 0.0 ? wall + 0.25 * (ms - wall) : ms;
+            const double plain = verify_ms[lanes - 1U];
+            if (rows > lanes && plain > 0.0) {
+                const double extra_ms = std::max(0.0, ms - plain) / static_cast<double>(rows - lanes);
+                row_ms = row_ms >= 0.0 ? row_ms + 0.25 * (extra_ms - row_ms) : extra_ms;
+            }
+        }
+    };
     explicit RoundRegime(const spec::ArmSelectorConfig& config) : selector(config) {}
     spec::ArmSelector selector;
     std::size_t kind[3] = {spec::ArmSelector::kNone, spec::ArmSelector::kNone, spec::ArmSelector::kNone};
@@ -261,8 +278,9 @@ struct CohortDecoder::RoundRegime {
     // priced at the plain round's ms per token, pay for the premium (drafted - plain); every reprobe-th stripped round
     // runs drafted anyway so the premium follows the backend. Scheduling only: ids stay the target's (EXACT holds).
     double plain_ms = 0.0, drafted_ms = 0.0;
-    double mixed_row_ms = 0.0;
-    bool mixed_row_observed = false;
+    // The arm selector shares neighbouring occupancies; the physical width
+    // prices are specific to the exact lane count and context band.
+    std::map<std::pair<std::size_t, std::size_t>, MixedCosts> mixed_costs;
     std::uint32_t plain_n = 0, drafted_n = 0, stripped_run = 0;
 };
 
@@ -1468,7 +1486,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     const auto batch_rows = config_.uniform_verify_windows
         ? std::min(backend_rows, backend_.max_batch_verify_rows()) : 0U;
     const bool uniform = batch_rows >= n;
-    auto draft_cap = max_draft_for_live(config_, live());
+    auto draft_cap = price_mixed ? config_.max_draft : max_draft_for_live(config_, live());
     if (uniform) draft_cap = std::min(draft_cap, batch_rows / static_cast<std::uint32_t>(n) - 1U);
     // Round arms (CohortConfig::round_arms): 0 = drafts (device + context), 1 = context only, 2 = off.
     const bool device_on = backend_.device_drafts();
@@ -1476,6 +1494,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     for (const Lane* l : run) any_context = any_context || l->drafter != nullptr;
     std::size_t round_kind = 0, round_arm = spec::ArmSelector::kNone;
     RoundRegime* regime = nullptr;
+    RoundRegime::MixedCosts* mixed_costs = nullptr;
     const bool select_arm = config_.round_arms.enabled && n >= std::max(config_.round_arms.min_lanes, 2U);
     if ((price_mixed || select_arm) && draft_cap != 0U && (device_on || any_context)) {
         const auto regime_index = round_regime_index(n);
@@ -1488,6 +1507,11 @@ void CohortDecoder::step(std::uint64_t external_queued) {
             slot->kind[2] = slot->selector.add("off");
         }
         regime = slot.get();
+        if (price_mixed && config_.learn_cost) {
+            std::uint64_t context = 0;
+            for (const Lane* l : run) context = std::max(context, l->position);
+            mixed_costs = &regime->mixed_costs[{n, spec::context_bin(context)}];
+        }
         // a round of host-scale cost (below min_round_ms) is noise, not a measured rate: the active arm runs it
         if (select_arm && riders.empty() && last_decode_ms_ >= config_.round_arms.min_round_ms)
             round_arm = regime->selector.begin_pass(0, ~0U);
@@ -1630,12 +1654,15 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     auto row_cost = fitted_cost(sums_, config_, static_cast<std::uint32_t>(n));
     if (price_mixed) {
         // Price the selected prefix against a plain round. Proposal work is charged once, even if the chosen
-        // prefix uses proposals from only one lane. A warm row estimate comes from drafted passes only.
-        const double plain_ms = config_.learn_cost && regime && regime->plain_n != 0U ? regime->plain_ms * static_cast<double>(n)
-            : row_cost.fixed_ms + (row_cost.row_ms + row_cost.lane_ms) * static_cast<double>(n);
-        const double mixed_row_ms = regime && regime->mixed_row_observed ? regime->mixed_row_ms
+        // prefix uses proposals from only one lane. Unknown widths use the
+        // observed marginal row cost, or the configured prior on a cold band.
+        const auto verify_prices = mixed_costs ? std::span<const double>(mixed_costs->verify_ms)
+                                              : std::span<const double>{};
+        const double plain_ms = n <= verify_prices.size() && verify_prices[n - 1U] > 0.0
+            ? verify_prices[n - 1U] : row_cost.fixed_ms + (row_cost.row_ms + row_cost.lane_ms) * static_cast<double>(n);
+        const double mixed_row_ms = mixed_costs && mixed_costs->row_ms >= 0.0 ? mixed_costs->row_ms
             : config_.prior.row_ms + config_.prior.draft_row_ms;
-        row_cost = {plain_ms, 0.0, 0.0, mixed_row_ms, proposal_ms + config_.prior.draft_fixed_ms};
+        row_cost = {plain_ms, 0.0, 0.0, mixed_row_ms, proposal_ms + config_.prior.draft_fixed_ms, verify_prices};
     }
     const RowPlan& rp = round.row_planner.plan(demands, row_cost, row_limits, config_.accept_prior);
 
@@ -1840,15 +1867,8 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         observe_cost(total_rows, static_cast<std::uint32_t>(n), target_ms);
     if (regime != nullptr && riders.empty() && !captured) {
         const double per_lane = target_ms / static_cast<double>(n);
-        if (price_mixed && drafted) {
-            if (regime->plain_n != 0U && config_.learn_cost) {
-                const double extra_rows = static_cast<double>(total_rows) - static_cast<double>(n);
-                const double observed = std::max(0.0, target_ms - regime->plain_ms * static_cast<double>(n)) / extra_rows;
-                auto& ema = regime->mixed_row_ms;
-                ema = regime->mixed_row_observed ? ema + 0.25 * (observed - ema) : observed;
-                regime->mixed_row_observed = true;
-            }
-        } else {
+        if (mixed_costs) mixed_costs->observe(total_rows, static_cast<std::uint32_t>(n), target_ms);
+        if (!price_mixed) {
             double& ema = drafted ? regime->drafted_ms : regime->plain_ms;
             std::uint32_t& count = drafted ? regime->drafted_n : regime->plain_n;
             ema = count == 0U ? per_lane : ema + 0.25 * (per_lane - ema);

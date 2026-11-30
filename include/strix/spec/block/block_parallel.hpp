@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "strix/spec/block/block_drafter.hpp"
+#include "strix/spec/selector/arm_selector.hpp"
 
 namespace strix::spec {
 
@@ -105,6 +106,7 @@ public:
     // walls (STRIX_DRAFT_ROW_PRIOR, default on for the integrated device measurement, =0 off; host replay
     // 1node-reach golden ran 33.0 vs 35.3 tok/s best with it, the device receipt decides). One-shot: a draft without a price for that
     // call is not trimmed. An explicit bind_row_prior keeps its own prices and ignores this.
+    [[nodiscard]] bool defer_draft() noexcept override { return row_cfg_.plain_skip && plain_skip_.defer(); }
     void price_verify(const Arbiter& arbiter, std::uint64_t context, double draft_ms) override;
     [[nodiscard]] const BlockPolicy& policy() const { return policy_; }
     [[nodiscard]] std::uint64_t passes() const { return passes_; }
@@ -127,6 +129,7 @@ public:
         double half_life = 256.0;         // labels
         double draft_ms = 0.0;            // the block pass (part of the pass the rate divides by)
         std::uint32_t explore_every = 16;
+        bool plain_skip = false;          // skip 1, 2, 3, 3, ... offers after successive plain decisions
     };
     void bind_row_prior(std::function<double(std::uint32_t rows)> verify_ms, RowPriorConfig config);
     void bind_row_prior_curve(std::span<const double> verify_ms, RowPriorConfig config);
@@ -145,6 +148,7 @@ private:
     std::uint64_t price_context_ = 0;
     bool priced_binding_ = false;     // the row prior was bound by price_verify (needs a price per draft)
     bool row_prior_on_ = false;       // STRIX_DRAFT_ROW_PRIOR
+    PlainDraftSkip plain_skip_;
     std::vector<std::array<double, 2>> bins_;  // decayed (accepted, rejected) per confidence bin
     std::vector<std::uint32_t> pending_;       // verified proposals of the last model block (labelled on accept)
     std::vector<float> pending_conf_;
@@ -188,6 +192,8 @@ struct MoeVerifyBytes {
 // one row exceed the plain wall at gbps.
 [[nodiscard]] std::vector<double> moe_verify_seed_ms(const MoeVerifyBytes& m, double plain_ms, double gbps,
                                                     std::uint32_t max_rows);
+// Relative cold shape. The Arbiter anchors it to a measured window in the current context band.
+[[nodiscard]] std::vector<double> moe_verify_seed_shape(const MoeVerifyBytes& m, std::uint32_t max_rows);
 // HY4-flash target, one node (pack geometry + decode kernel trace): non-expert bytes read once per pass (Q8_0 Linears,
 // absorbed K_b / V_b, BF16 head, F32 router), selected K/V per row, one routed expert of one layer (Q4_K gate + up
 // 1536 x 1536 each, Q6_K down 1536 x 1536 = 4.59 MB), 512 experts top 16 on 41 MoE layers.

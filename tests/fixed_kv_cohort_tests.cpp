@@ -1162,7 +1162,8 @@ void test_mixed_scores() {
     check(throws([&] { (void)cohort.read_final_logits(2U); }), "mixed scores: commit withdraws scores");
 }
 
-MixedRun run_mixed(std::uint32_t lanes, std::uint32_t rows, std::uint32_t max_draft, std::vector<std::uint32_t> by_live) {
+MixedRun run_mixed(std::uint32_t lanes, std::uint32_t rows, std::uint32_t max_draft,
+                   std::vector<std::uint32_t> by_live, bool priced = false) {
     using strix::serve::CohortConfig;
     using strix::serve::CohortDecoder;
     using strix::serve::CohortRequest;
@@ -1176,9 +1177,11 @@ MixedRun run_mixed(std::uint32_t lanes, std::uint32_t rows, std::uint32_t max_dr
     config.max_draft = max_draft;
     config.max_draft_by_live = std::move(by_live);
     config.prompt_slice = 16U;
+    config.price_mixed_rows = priced;
     config.prior = {40.0, 1.0, 1.0, 0.0};  // a draft row is cheap against the pass: the planner drafts every lane
     config.learn_cost = false;
     CohortDecoder scheduler(cohort, config);
+    if (priced) scheduler.set_fake_clock(0.001);
     std::vector<CohortRequest> requests;
     for (std::uint32_t i = 0; i < lanes; ++i) {
         CohortRequest r;
@@ -1301,6 +1304,9 @@ void test_mixed_pass() {
     // The live-lane table still caps drafts: {3, 0} keeps the incumbent one-drafting-lane rule.
     const auto capped = run_mixed(4U, 16U, 3U, {3U, 0U});
     check(capped.max_windows_in_pass <= 1U, "mixed: the by-live table caps drafting lanes");
+    const auto priced = run_mixed(4U, 16U, 3U, {3U, 0U}, true);
+    check(priced.ids == capped.ids && priced.max_windows_in_pass >= 2U,
+          "mixed priced: drafts across lanes beyond the static cap with identical IDs");
 }
 
 

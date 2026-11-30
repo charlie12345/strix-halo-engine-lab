@@ -3992,6 +3992,7 @@ Choose the supported KV tile implementation.
 - **Fallback notice:** Absent trellis lab tile hook prints `STRIX_MM_PF_KV_TILE: trellis lab tile override absent; switch is a no-op`; keep the normal KV path.
 - **Exactness evidence:** Published same-identity qualification: Prefill measurement: exact, 8K B/A 0.960 / 0.949 / 1.017; needs the Trellis tile hook, else a logged no-op; repeat golden-logit/token/state and relevant exchange gates for the chosen workload.
 - **Off switch:** STRIX_MM_PF_KV_TILE=off
+- The `--ab pfkvtile:PROMPT.u32:BLOCK` gate accepts `STRIX_MM_AB_KVTILE=auto,7` to compare auto with fixed configuration 7. A single value keeps `off` as arm A. Both ranks must verify the tile used for each requested K/V pair as well as matching state and final rows. Choose GEMM pieces above eight rows and use `STRIX_MM_PF_DENSE_QKV=0` for the library route. The invariant schedule still takes the native core when the library split differs from the fixed split.
 - **Measured gain:** Prefill measurement: exact, 8K B/A 0.960 / 0.949 / 1.017; needs the Trellis tile hook, else a logged no-op
 - **Implementation / evidence:** [38-item resolver](../src/minimax/engine/mm_defaults.cpp), [rank gates](../apps/minimax_rank_main.cpp)
 

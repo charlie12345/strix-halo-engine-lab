@@ -3,6 +3,7 @@
 // source fingerprints, which force a re-audit after any MiniMax source edit, even
 // for new selectors that do not use the shared pure policy header.
 #include "minimax/engine/route_identity.hpp"
+#include "core/trellis_tile_policy.hpp"
 #include "strix/sparse_select_policy.hpp"
 #include "minimax/engine/mm_defaults.hpp"
 #include "minimax/rtxpf/fp32_identity.hpp"
@@ -94,6 +95,7 @@ constexpr const char* exact_scope_files[] = {
     "src/serve/cohort_decode.cpp",
 
     "src/core/cycle_pack.hip", "src/core/embed_splice.hip",
+    "src/core/trellis_tile_policy.hpp",
     "include/strix/prefill_headless.hpp",
     "include/strix/pinned_host.hpp", "include/strix/lever.hpp", "src/dist_communicator.cpp",
     // The MoE input transforms and their local helpers moved out of moe_core.
@@ -314,8 +316,27 @@ void prefill_cuts() {
                 "split divergence changed; re-audit first operation");
         gated_difference(id, "L3 gate/up WMMA k-tile24: split1 reset vs split0 continuation (group rows1->9, S16->8)");
     }
-    require(route::kv_tile_config(2047, -2) == 7 && route::kv_tile_config(2048, -2) == 1 &&
-            route::kv_tile_config(2049, -2) == 1, "K/V auto boundary");
+    namespace tile = strix::core::trellis_tile;
+    require(tile::select(2047, tile::kAuto) == 7 && tile::select(2048, tile::kAuto) == 1 &&
+            tile::select(2049, tile::kAuto) == 1, "K/V auto boundary");
+    require(tile::select(4096, 7) == 7 && tile::select(4096, tile::kOff) == tile::kOff, "explicit K/V tiles win");
+    constexpr auto tile_control = "STRIX_MM_AB_KVTILE";
+    const auto arms = tile::parse_arms("auto,7", tile_control);
+    const auto legacy_arms = tile::parse_arms("1", tile_control);
+    require(arms.a == tile::kAuto && arms.b == 7 && legacy_arms.a == tile::kOff && legacy_arms.b == 1,
+            "K/V A/B arm parsing");
+    for (const char* invalid : {"", "-1", "auto,", "auto,auto", "off,off", "1,7,8", "2147483648"}) {
+        bool tile_rejected = false;
+        try { (void)tile::parse_arms(invalid, tile_control); } catch (const std::invalid_argument&) { tile_rejected = true; }
+        require(tile_rejected, std::string("invalid K/V A/B mode accepted: ") + invalid);
+    }
+    const tile::Witness before{3, 3};
+    auto after = before;
+    require(before.verifies(tile::kOff, after) && !before.verifies(tile::kAuto, after), "K/V no-op arm");
+    after.observe(7, 7, 7);
+    require(before.verifies(7, after) && !before.verifies(tile::kOff, after), "K/V observed pair");
+    after.observe(7, 7, 1);
+    require(!before.verifies(7, after), "K/V partial tile activation");
     for (unsigned rows : {15U, 16U, 17U}) {
         const unsigned nw = (rows + 15) / 16;
         const auto dense = route::dense_windows(2040, rows, nw, 16, 2048);

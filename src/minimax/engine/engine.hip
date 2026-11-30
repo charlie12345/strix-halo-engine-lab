@@ -2,6 +2,7 @@
 #include "strix/hip/legacy_launch.hpp"
 #include "minimax/engine/route_identity.hpp"
 #include "core/layer_set.hpp"
+#include "core/trellis_tile_policy.hpp"
 #include "core/i4_shadow.hpp"
 #include "core/f16_dense_tall.hpp"
 #include "core/hip_range_weight_loader.hpp"
@@ -55,7 +56,6 @@
 
 #include <algorithm>
 #include <array>
-#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -140,18 +140,6 @@ std::vector<float> transpose_f(const std::vector<float>& w, std::size_t n, std::
 bool env_flag(const char* name, bool def) {
     const char* v = std::getenv(name);
     return v == nullptr ? def : std::atoi(v) != 0;
-}
-
-int kv_tile_mode(const char* value) {
-    if (!value) return -2;  // default auto (measurement: exact, 8K B/A 0.960/0.949/1.017); needs the Trellis tile hook
-    if (std::strcmp(value, "off") == 0) return -1;
-    if (std::strcmp(value, "auto") == 0) return -2;
-    int cfg = -1;
-    const char* end = value + std::strlen(value);
-    const auto result = std::from_chars(value, end, cfg);
-    if (result.ec != std::errc{} || result.ptr != end || cfg < 0)
-        throw std::invalid_argument("STRIX_MM_PF_KV_TILE must be off, auto or a nonnegative config index");
-    return cfg;
 }
 
 bool kv_tile_available() {
@@ -651,6 +639,7 @@ struct Engine::Impl {
     int pf_idx_conc = 0;  // 0 off, 1 original events, 2 device-only event fences
     int pf_kv_tile = -2;  // STRIX_MM_PF_KV_TILE: -1 off, -2 auto (default), otherwise config index
     std::set<std::pair<std::size_t, int>> pf_kv_receipts;
+    core::trellis_tile::Witness pf_kv_witness;
     std::size_t pf_idx_member = 0;
     hipEvent_t routes_ready = nullptr;
     float* xs = nullptr;  // shared expert output
@@ -1023,7 +1012,8 @@ struct Engine::Impl {
                 throw std::invalid_argument("STRIX_MM_PF_IDX_CONC must be 0, 1 or 2");
             pf_idx_conc = mode == "2" ? 2 : mode == "1" ? 1 : 0;
         }
-        pf_kv_tile = kv_tile_mode(std::getenv("STRIX_MM_PF_KV_TILE"));
+        if (const char* value = std::getenv("STRIX_MM_PF_KV_TILE"))
+            pf_kv_tile = core::trellis_tile::parse(value, "STRIX_MM_PF_KV_TILE");
         if (pf_kv_tile != -1) (void)kv_tile_available();
         pf_idx_tile = env_flag("STRIX_MM_PF_IDX_TILE", false);
         pf_dense_qkv = env_flag("STRIX_MM_PF_DENSE_QKV", true);
@@ -2379,7 +2369,7 @@ struct Engine::Impl {
                 if (tl) tl->mark("q-projection", false);
                 if (tl) tl->mark("k-projection", true);
                 const bool tile_override = !gemv && n > 8 && pf_kv_tile != -1 && kv_tile_available();
-                const int cfg = route::kv_tile_config(n, pf_kv_tile);
+                const int cfg = core::trellis_tile::select(n, pf_kv_tile);
                 const bool receipt = tile_override && pf_kv_receipts.emplace(n, cfg).second;
                 int kt = -1, vt = -1;
                 // Each process-wide override covers only one K/V submission, including
@@ -2391,15 +2381,16 @@ struct Engine::Impl {
                     } reset{tile_override};
                     if (tile_override) strix_trellis_lab_set_tile_override(cfg);
                     lib.mm(weights, hn, dst, n, gemv);
-                    if (receipt && strix_trellis_lab_last_tile) used = strix_trellis_lab_last_tile();
+                    if (tile_override && strix_trellis_lab_last_tile) used = strix_trellis_lab_last_tile();
                 };
                 kv_mm(y.k, k, kt);
                 if (tl) tl->mark("k-projection", false);
                 if (tl) tl->mark("v-projection", true);
                 kv_mm(y.v, v, vt);
                 if (tl) tl->mark("v-projection", false);
-                if (receipt) std::printf("rank %u pfkvtile rows=%zu requested=%d used K=%d V=%d%s\n",
-                    opt.rank, n, cfg, kt, vt, strix_trellis_lab_last_tile ? "" : " (receipt symbol absent)");
+                if (tile_override) pf_kv_witness.observe(cfg, kt, vt);
+                if (receipt) std::printf("rank %u pfkvtile rows=%zu requested=%d used K=%d V=%d\n",
+                    opt.rank, n, cfg, kt, vt);
             }
             if (tl && lin_opt) tl->mark("qkv-projections", false);
             if (tl) tl->mark(conc ? "index-join" : "index-projection", true);
@@ -4586,6 +4577,9 @@ void Engine::set_prefill_kv_tile(int cfg) {
     if (cfg != -1) (void)kv_tile_available();
 }
 int Engine::prefill_kv_tile() const { return impl_->pf_kv_tile; }
+std::array<std::uint64_t, 2> Engine::prefill_kv_tile_counts() const {
+    return {impl_->pf_kv_witness.requested, impl_->pf_kv_witness.applied};
+}
 void Engine::set_index_concurrent(bool on) { impl_->index_conc = on; }  // decode only: no prefill task state
 void Engine::set_attend_diet(bool on) { impl_->attend_diet = on; }  // decode only
 bool Engine::attend_diet() const { return impl_->attend_diet; }

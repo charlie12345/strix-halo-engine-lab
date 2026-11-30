@@ -177,14 +177,16 @@ void ernie() {
                                       "--window-costs", "2048:1,4096:1", "--draft", "auto", "--profile", tier};
         if (std::string_view(tier) == "turbo") args.insert(args.end(), {"--expert-pack", "expert.pack"});
         ep::Settings cli;
-        for (std::size_t i = 0; i < args.size(); ++i)
-            check(ep::take_pair_option(args, i, cli), "ERNIE rank accepts a shared launch option");
+        auto rank_args = args;
+        ep::resolve_profile(rank_args, cli);  // the rank's order: the shared profile resolver, then the rank options
+        for (std::size_t i = 0; i < rank_args.size(); ++i)
+            check(ep::take_pair_option(rank_args, i, cli), "ERNIE rank accepts a shared launch option");
         ep::resolve_settings(cli);
         const auto srv = e::parse_options(args);
         ep::resolve_settings(srv.pair);
         for (const auto prompt : {2048U, 4096U, 8190U}) {
             const auto values = [prompt](const ep::Settings& p) -> sp::Config {
-                return {{"profile", std::string(strix::profile::name(p.tier))}, {"context", std::to_string(p.context)},
+                return {{"profile", std::string(strix::profile::name(p.product.profile))}, {"context", std::to_string(p.context)},
                         {"prefill_window", std::to_string(ep::prompt_window(p, prompt))},
                         {"draft", p.draft}, {"expert_pack", p.expert_pack}};
             };

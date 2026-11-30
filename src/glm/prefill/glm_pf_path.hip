@@ -6,6 +6,9 @@
 #include "glm/prefill/glm_pf_path.hpp"
 
 #include "attn_core/flash_pf_policy.hpp"
+#include "core/trellis_tile_policy.hpp"
+#include "core/trellis_wmma_tile_scope.hpp"
+#include "strix/env_flags.hpp"
 #include "glm/kernels/glm_dsa.hpp"
 #include "glm/kernels/glm_tier_a.hpp"
 #include "glm/prefill/glm_pf_moe.hpp"
@@ -22,11 +25,13 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <map>
 #include <limits>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -37,6 +42,7 @@ namespace strix::glm::pf {
 namespace {
 
 namespace D = strix::glm::dev;
+namespace tile = strix::core::trellis_tile;
 using namespace strix::glm::engine;
 
 void ok(hipError_t e, const char* what) {
@@ -174,6 +180,12 @@ public:
         kda_wmma_ = kda_wmma::enabled();  // FAST identity glm-pf-kda-wmma-v1 (f_a / g_a / b / f_b / g_b on WMMA): default with STRIX_GLM_PF_WMMA=1
         idxproj_wmma_ = idxproj_wmma::enabled();
         x16_ = kda_wmma::x16_enabled();  // x16 tiles for the WMMA groups of x (same bits); STRIX_GLM_PF_X16=0: direct form  // FAST identity glm-pf-idxproj-wmma-v1 (indexer wk / gate / weights_proj on WMMA)
+        if (const char* kv_tile = strix::envcfg::text("STRIX_GLM_PF_KV_TILE"))
+            kv_tile_mode_ = tile::parse(kv_tile, "STRIX_GLM_PF_KV_TILE");
+        if (kv_tile_mode_ != tile::kOff && (tb_ != TierB::wmma || !tile::wmma_override_available())) {
+            std::fprintf(stderr, "STRIX_GLM_PF_KV_TILE: pinned Trellis WMMA tile override unavailable\n");
+            kv_tile_mode_ = tile::kOff;
+        }
         (void)exact::tile_rows();
         route_ids_.resize(R * kTopE);
         route_weights_.resize(R * kTopE);
@@ -313,7 +325,13 @@ public:
         linear(c, w.q_a, x, qa_, R, kHidden, kQLora);
         D::rmsnorm(qa_, w.q_a_norm, D::WType::BF16, kQLora, kEps, qr_, R, c.stream);
         linear(c, w.q_b, qr_, q_, R, kQLora, H * kMlaDim);
-        linear(c, w.kv_a, x, kva_, R, kHidden, kKvLora);
+        {
+            const int config = R > 8 ? tile::select(R, kv_tile_mode_) : tile::kOff;
+            const tile::WmmaTileScope scope(config);
+            linear(c, w.kv_a, x, kva_, R, kHidden, kKvLora);
+            if (config >= 0 && kv_tile_receipts_.insert(R).second)
+                std::printf("glm pfkvtile rows=%u requested=%d used=%d\n", R, config, scope.applied());
+        }
         const bool fused_latent = !st.shard && w.kv_a_norm && aux::enabled("STRIX_GLM_PF_AUX_NORM");
         if (!fused_latent) D::rmsnorm(kva_, w.kv_a_norm, D::WType::BF16, kKvLora, kEps, lat_, R, c.stream);
         linear(c, w.wq_b, qr_, qI_, R, kQLora, kIdxHeads * kIdxDim);
@@ -601,6 +619,8 @@ private:
     unsigned Rmax_;
     const unsigned Qmax_;
     TierB tb_;
+    int kv_tile_mode_ = tile::kOff;
+    std::set<unsigned> kv_tile_receipts_;
     const PrefillMoeRoute moe_route_;
     const std::uint64_t path_bytes_;
     const unsigned attention_window_;

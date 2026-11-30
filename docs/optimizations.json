@@ -2508,9 +2508,9 @@
     "name": "Automatic KV tile",
     "flag_or_env": "STRIX_MM_PF_KV_TILE",
     "default": "auto",
-    "exact": "Published same-identity qualification: Prefill measurement: exact, 8K B/A 0.960 / 0.949 / 1.017; needs the Trellis tile hook, else a logged no-op; repeat golden-logit/token/state and relevant exchange gates for the chosen workload.",
-    "gain": "Prefill measurement: exact, 8K B/A 0.960 / 0.949 / 1.017; needs the Trellis tile hook, else a logged no-op",
-    "preconditions": "Linked trellis tile override hook and supported KV shape.",
+    "exact": "Physical GEMM tile with the original split and reduction order. Require tile activation and the same tokens, state and final rows in both gate arms.",
+    "gain": "Pending A/B on the linked extension",
+    "preconditions": "Trellis WMMA extension, eligible library GEMM path and supported tile geometry.",
     "off_switch": "STRIX_MM_PF_KV_TILE=off",
     "doc_anchor": "docs/optimizations.md#mm-pf-kv-tile"
   },

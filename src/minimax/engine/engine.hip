@@ -3,6 +3,7 @@
 #include "minimax/engine/route_identity.hpp"
 #include "core/layer_set.hpp"
 #include "core/trellis_tile_policy.hpp"
+#include "core/trellis_wmma_tile_scope.hpp"
 #include "core/i4_shadow.hpp"
 #include "core/f16_dense_tall.hpp"
 #include "core/hip_range_weight_loader.hpp"
@@ -67,9 +68,6 @@
 #include <fstream>
 #include <memory>
 #include <set>
-
-extern "C" void strix_trellis_lab_set_tile_override(int cfg) __attribute__((weak));
-extern "C" int strix_trellis_lab_last_tile() __attribute__((weak));
 
 // Startup initializes the same cached governed order used by MoE dispatch.
 namespace strix::minimax::moe::opt {
@@ -143,9 +141,9 @@ bool env_flag(const char* name, bool def) {
 }
 
 bool kv_tile_available() {
-    if (strix_trellis_lab_set_tile_override) return true;
+    if (core::trellis_tile::wmma_override_available()) return true;
     static const bool reported = [] {
-        std::printf("STRIX_MM_PF_KV_TILE: trellis lab tile override absent; switch is a no-op\n");
+        std::printf("STRIX_MM_PF_KV_TILE: linked Trellis WMMA tile override unavailable\n");
         return true;
     }();
     (void)reported;
@@ -2372,16 +2370,10 @@ struct Engine::Impl {
                 const int cfg = core::trellis_tile::select(n, pf_kv_tile);
                 const bool receipt = tile_override && pf_kv_receipts.emplace(n, cfg).second;
                 int kt = -1, vt = -1;
-                // Each process-wide override covers only one K/V submission, including
-                // exception paths. All other projections retain library policy.
                 auto kv_mm = [&](const Lin& weights, float* dst, int& used) {
-                    struct ResetTile {
-                        bool active;
-                        ~ResetTile() { if (active) strix_trellis_lab_set_tile_override(-1); }
-                    } reset{tile_override};
-                    if (tile_override) strix_trellis_lab_set_tile_override(cfg);
+                    const core::trellis_tile::WmmaTileScope tile(tile_override ? cfg : core::trellis_tile::kOff);
                     lib.mm(weights, hn, dst, n, gemv);
-                    if (tile_override && strix_trellis_lab_last_tile) used = strix_trellis_lab_last_tile();
+                    used = tile.applied();
                 };
                 kv_mm(y.k, k, kt);
                 if (tl) tl->mark("k-projection", false);

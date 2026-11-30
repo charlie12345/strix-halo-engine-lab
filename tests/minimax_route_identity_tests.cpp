@@ -4,6 +4,8 @@
 // for new selectors that do not use the shared pure policy header.
 #include "minimax/engine/route_identity.hpp"
 #include "core/trellis_tile_policy.hpp"
+#include "core/trellis_wmma_tile.hpp"
+#include "core/trellis_wmma_tile_scope.hpp"
 #include "strix/sparse_select_policy.hpp"
 #include "minimax/engine/mm_defaults.hpp"
 #include "minimax/rtxpf/fp32_identity.hpp"
@@ -21,6 +23,13 @@
 #include <string>
 #include <string_view>
 #include <vector>
+
+extern "C" int strix_trellis_set_wmma_tile(int config) noexcept {
+    return strix::core::trellis_tile::wmma_tile_override.set(config);
+}
+extern "C" int strix_trellis_last_wmma_tile() noexcept {
+    return strix::core::trellis_tile::wmma_tile_override.applied;
+}
 
 namespace {
 namespace route = strix::minimax::route;
@@ -96,6 +105,7 @@ constexpr const char* exact_scope_files[] = {
 
     "src/core/cycle_pack.hip", "src/core/embed_splice.hip",
     "src/core/trellis_tile_policy.hpp",
+    "src/core/trellis_wmma_tile.hpp", "src/core/trellis_wmma_tile_scope.hpp",
     "include/strix/prefill_headless.hpp",
     "include/strix/pinned_host.hpp", "include/strix/lever.hpp", "src/dist_communicator.cpp",
     // The MoE input transforms and their local helpers moved out of moe_core.
@@ -329,6 +339,31 @@ void prefill_cuts() {
         bool tile_rejected = false;
         try { (void)tile::parse_arms(invalid, tile_control); } catch (const std::invalid_argument&) { tile_rejected = true; }
         require(tile_rejected, std::string("invalid K/V A/B mode accepted: ") + invalid);
+    }
+    struct Config { int bn; };
+    constexpr Config configs[] = {{128}, {128}, {64}, {64}, {128}, {128}, {256}, {128}};
+    auto& override = tile::wmma_tile_override;
+    require(override.requested == tile::kOff, "Wmma override initially off");
+    {
+        const tile::WmmaTileScope outer(1);
+        require(override.compatible(2048, 256, configs) == 1 && outer.applied() == -1, "Wmma override starts unobserved");
+        override.applied = 1;
+        require(outer.applied() == 1, "Wmma launch receipt");
+        try {
+            const tile::WmmaTileScope inner(6);
+            require(inner.applied() == -1 && override.compatible(2048, 384, configs) == -1 &&
+                    override.compatible(2048, 512, configs) == 6, "Wmma tile column admission");
+            require(override.compatible(8, 512, configs) == -1, "Wmma override excludes GEMV rows");
+            throw std::runtime_error("unwind");
+        } catch (const std::runtime_error& e) {
+            require(std::string_view(e.what()) == "unwind", e.what());
+        }
+        require(override.requested == 1 && outer.applied() == -1, "Nested Wmma override restored on unwind");
+    }
+    require(override.requested == tile::kOff && override.compatible(4096, 256, configs) == -1, "Wmma override restored off");
+    {
+        const tile::WmmaTileScope unsupported(8);
+        require(unsupported.applied() == -1 && override.compatible(4096, 256, configs) == -1, "Unsupported Wmma tile");
     }
     const tile::Witness before{3, 3};
     auto after = before;

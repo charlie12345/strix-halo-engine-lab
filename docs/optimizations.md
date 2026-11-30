@@ -3985,16 +3985,36 @@ Pipeline compatible expert prefill work.
 
 **Engine:** `minimax`. **Control:** `STRIX_MM_PF_KV_TILE`. **Default:** auto.
 
-Choose the supported KV tile implementation.
+On the library GEMM route, `off` uses Trellis policy and an integer in
+`0..7` requests a fixed configuration. `auto` requests configuration 7
+(32 × 128) below 2,048 submitted rows and configuration 1 (64 × 128) from
+2,048 rows. The override applies only to the K and V submissions above
+eight rows. Trellis checks geometry and retains its standard policy when a
+configuration does not fit. The requested tile changes the output grid.
+The split count, K16 accumulation order, and reduction order follow the
+original GEMM contract.
 
-- **Preconditions:** Linked trellis tile override hook and supported KV shape.
-- **Automatic selection:** Resolver supplies auto only when unset; explicit values win. Shape/core dispatch determines actual use.
-- **Fallback notice:** Absent trellis lab tile hook prints `STRIX_MM_PF_KV_TILE: trellis lab tile override absent; switch is a no-op`; keep the normal KV path.
-- **Exactness evidence:** Published same-identity qualification: Prefill measurement: exact, 8K B/A 0.960 / 0.949 / 1.017; needs the Trellis tile hook, else a logged no-op; repeat golden-logit/token/state and relevant exchange gates for the chosen workload.
-- **Off switch:** STRIX_MM_PF_KV_TILE=off
-- The `--ab pfkvtile:PROMPT.u32:BLOCK` gate accepts `STRIX_MM_AB_KVTILE=auto,7` to compare auto with fixed configuration 7. A single value keeps `off` as arm A. Both ranks must verify the tile used for each requested K/V pair as well as matching state and final rows. Choose GEMM pieces above eight rows and use `STRIX_MM_PF_DENSE_QKV=0` for the library route. The invariant schedule still takes the native core when the library split differs from the fixed split.
-- **Measured gain:** Prefill measurement: exact, 8K B/A 0.960 / 0.949 / 1.017; needs the Trellis tile hook, else a logged no-op
-- **Implementation / evidence:** [38-item resolver](../src/minimax/engine/mm_defaults.cpp), [rank gates](../apps/minimax_rank_main.cpp)
+The [Trellis WMMA extension](../support/trellis/README.md) provides the
+thread-local override and reports the configuration on a successful
+submission. An older linked archive prints that the extension is unavailable
+and executes its standard GEMM policy.
+
+Run `--ab pfkvtile:PROMPT.u32:BLOCK` with `STRIX_MM_AB_KVTILE=auto,7` for a
+direct comparison. A single value keeps `off` as arm A. Both ranks must
+verify the tile used for each requested K/V pair as well as matching state
+and final rows. Choose GEMM pieces above eight rows and use
+`STRIX_MM_PF_DENSE_QKV=0` for the library route. The invariant schedule takes
+the native core when the library split differs from the fixed split.
+
+<a id="glm-pf-kv-tile"></a>
+
+### Pinned GLM latent KV tile
+
+`STRIX_GLM_PF_KV_TILE=off|auto|0..7` uses the same selection and receipt for
+the MLA `kv_a` projection on the opt-in `STRIX_GLM_PF_TIERB=wmma` path. It
+defaults to `off`. Compare against the same pinned WMMA identity and split
+count. The GLM exact GEMV route and DS41 `dense_r1` and GEMV plans submit
+up to eight rows and use their own kernels.
 
 <a id="mm-pf-tx-uncached"></a>
 

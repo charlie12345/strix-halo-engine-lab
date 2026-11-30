@@ -3,10 +3,14 @@
 #include <cstddef>
 #include <cstdlib>
 
-enum hipError_t { hipSuccess = 0, hipErrorInvalidValue = 1, hipErrorOutOfMemory = 2, hipErrorInvalidDevice = 101 };
+enum hipError_t {
+    hipSuccess = 0, hipErrorInvalidValue = 1, hipErrorOutOfMemory = 2, hipErrorInvalidDevice = 101,
+    hipErrorStreamCaptureInvalidated = 901
+};
 
 enum hipMemcpyKind { hipMemcpyHostToDevice = 1, hipMemcpyDeviceToHost = 2, hipMemcpyDeviceToDevice = 3 };
 enum hipStreamCaptureMode { hipStreamCaptureModeThreadLocal = 1 };
+enum hipStreamCaptureStatus { hipStreamCaptureStatusNone = 0, hipStreamCaptureStatusActive = 1 };
 constexpr unsigned hipStreamNonBlocking = 1U;
 using hipStream_t = void*;
 using hipGraph_t = void*;
@@ -80,6 +84,10 @@ inline hipError_t hipStreamCreateWithFlags(hipStream_t* stream, unsigned) {
 inline hipError_t hipStreamDestroy(hipStream_t) { return hipSuccess; }
 inline hipError_t hipStreamSynchronize(hipStream_t) { return hipSuccess; }
 inline hipError_t hipStreamBeginCapture(hipStream_t, hipStreamCaptureMode) { return hipSuccess; }
+inline hipError_t hipStreamIsCapturing(hipStream_t, hipStreamCaptureStatus* status) {
+    *status = hipStreamCaptureStatusNone;
+    return hipSuccess;
+}
 inline hipError_t hipStreamEndCapture(hipStream_t, hipGraph_t* graph) {
     *graph = nullptr;
     return hipSuccess;

@@ -4,6 +4,7 @@
 #include <iostream>
 #include <optional>
 #include <string>
+#include <utility>
 
 namespace {
 
@@ -53,19 +54,25 @@ void print_ranges(const PairPlan& plan) {
 } // namespace
 
 int main(int argc, char** argv) try {
-    if (argc < 11 || argc > 14) {
+    if (argc < 11) {
         std::cerr << "usage: strix-ernie-pair-plan CHECKPOINT_DIR TOPOLOGY_TOML CONTEXT PREFILL_ROWS "
-                     "ALIGNMENT LOAD_CHUNK_BYTES SCRATCH0 SCRATCH1 RESERVE0 RESERVE1 [--ranges] [--rank R]\n";
+                     "ALIGNMENT LOAD_CHUNK_BYTES SCRATCH0 SCRATCH1 RESERVE0 RESERVE1 "
+                     "[--ranges] [--rank R] | [--deploy SPEC]\n";
         return 2;
     }
     bool ranges = false;
     std::optional<std::uint32_t> local_rank;
+    std::optional<strix::deploy::Spec> deployment;
     for (int arg = 11; arg < argc; ++arg) {
         const std::string_view flag(argv[arg]);
         if (flag == "--ranges" && !ranges) ranges = true;
         else if (flag == "--rank" && !local_rank && arg + 1 < argc) local_rank = number<std::uint32_t>(argv[++arg]);
+        else if (flag == "--deploy" && !deployment && arg + 1 < argc)
+            deployment = strix::deploy::load_spec(argv[++arg]);
         else throw std::invalid_argument("Unknown ERNIE pair argument");
     }
+    if (deployment && (ranges || local_rank))
+        throw std::invalid_argument("--deploy requires a full pair plan and emits deployment JSON");
     PairLimits limits;
     limits.context = number<std::uint32_t>(argv[3]);
     limits.prefill_rows = number<std::uint32_t>(argv[4]);
@@ -79,6 +86,11 @@ int main(int argc, char** argv) try {
     if (const auto status = inspect_weights(argv[1], inventory); !status)
         throw std::runtime_error(status.detail);
     const auto plan = make_pair_plan(inventory, topology, limits, "usb4auto", local_rank);
+    if (deployment) {
+        const auto resolved = resolve_pair_deployment(std::move(*deployment), plan);
+        std::cout << resolved.to_json() << '\n';
+        return resolved.refused ? 1 : 0;
+    }
     std::cout << "scope=" << (local_rank ? "rank-" + std::to_string(*local_rank) : std::string("host-planning"))
               << " missing_shards=" << inventory.missing_shards.size() << " transport=" << plan.transport << " context=" << limits.context
               << " prefill_rows=" << limits.prefill_rows << " seam_row_bytes=" << kPairRowBytes

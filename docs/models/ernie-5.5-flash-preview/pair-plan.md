@@ -59,6 +59,14 @@ inputs and calculated memory requirements. Obtain usable memory and scratch
 from both live allocators before qualifying the device session. The plan
 defers 11,031,006,620 bytes of draft-only weights.
 
+Pass `--deploy SPEC` to emit a `strix-deployment-v1` JSON receipt and use the
+shared per-rank budget check. Supply the complete checkpoint and the same
+topology used for the cut. Put both observed devices in `devices`, in rank
+order. The supported mode is `pipeline` with one slot and the `exact` profile.
+A context pin must match the positional `CONTEXT`. The spec's memory margin
+is additional to the per-rank reserves supplied on the command line.
+The receipt covers the target-only bring-up layout described above.
+
 ## Kernel binding matrix
 
 The unchanged-body column refers to shape and storage interfaces. Qualify

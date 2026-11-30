@@ -18,6 +18,15 @@ struct QwenDeployment {
             if (o.context_tokens > UINT32_MAX) throw std::invalid_argument("deployment context exceeds u32");
             spec.context = static_cast<std::uint32_t>(o.context_tokens);
         }
+        if (spec.topology == "tp2") {
+            dp::Plan refused;
+            refused.devices = spec.devices;
+            refused.requested = std::move(spec);
+            refused.refusal = "Qwen Flash has no TP2 executor";
+            plan = std::make_shared<const dp::Plan>(std::move(refused));
+            effective_json = dc::effective_config_json(effective);
+            return;
+        }
         const bool pipeline = strix::qwen_pp::pipe_enabled();
         const std::string topology = pipeline ? (spec.topology == "disaggregated" ? "disaggregated" : "pipeline") :
             (spec.topology == "single" ? "single" :

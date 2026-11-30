@@ -3987,6 +3987,17 @@ void pair_deploy_context_tests(const ModelContract& model, const gguf::FileInfo&
                 deployment.resolve(config, model, manifest, memory, compiler);
                 expect(deployment.plan->refused,
                     "the peer must independently fit the complete handoff envelope");
+                if (std::string_view(mode) == "pipeline" && context == 8192U && std::string_view(tier) == "exact") {
+                    auto tp = *options.deployment_spec;
+                    tp.topology = "tp2";
+                    config.options.deployment_spec = std::make_shared<const deploy::Spec>(std::move(tp));
+                    const auto before_tp = compilations;
+                    deployment.resolve(config, model, manifest, memory, compiler);
+                    expect(deployment.plan->refused && deployment.plan->requested.topology == "tp2" &&
+                        deployment.plan->refusal.find("no TP2 executor") != std::string::npos &&
+                        compilations == before_tp && !deployment.pair_link,
+                        "Flash TP2 is refused before sizing an unrelated prefill route");
+                }
             }
         }
     }

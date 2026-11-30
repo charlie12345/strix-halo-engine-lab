@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strix/deploy/plan.hpp"
 #include "strix/device/topology.hpp"
 #include "strix/dist/transport.hpp"
 #include "strix/ernie/inventory.hpp"
@@ -98,6 +99,9 @@ struct PairChainInput {
 [[nodiscard]] PairPlan make_pair_plan(const Inventory& inventory, const device::Topology& topology,
                                       const PairLimits& limits, std::string transport,
                                       std::optional<std::uint32_t> local_rank = std::nullopt);
+
+// Admit the existing target-only bring-up layout against both observed devices.
+[[nodiscard]] deploy::Plan resolve_pair_deployment(deploy::Spec spec, const PairPlan& pair);
 // Rank owning a target tensor in the fixed cut; empty for drafter tensors.
 
 using PairWeightWrite = std::function<void(std::uint64_t resident_offset, std::span<const std::byte>)>;

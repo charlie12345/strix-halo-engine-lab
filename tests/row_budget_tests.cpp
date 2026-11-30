@@ -35,6 +35,32 @@ double useful(std::uint32_t rows, double a) {
     return sum;
 }
 
+void large_cohort_confidence_test() {
+    auto demand = lanes(64, 1, 8);
+    const std::array<float, 8> high{1, 1, 1, 1, 1, 1, 1, 1};
+    const std::array<float, 8> low{1, 0.5f, 0, 0, 0, 0, 0, 0};
+    for (auto& lane : demand) lane.accept = lane.lane % 2U == 0U ? high : low;
+    const CycleCost cost{1000.0, 1.0, 0.0, 0.0};
+    RowLimits limits;
+    limits.rows_per_forward = 320;
+    RowPlanner planner;
+    const auto first = planner.plan(demand, cost, limits).rows;
+    check(first.size() == 64 && std::accumulate(first.begin(), first.end(), 0U) == 320,
+          "C64 allocates 320 offered rows");
+    for (std::size_t i = 0; i < first.size(); ++i)
+        check(first[i] == (i % 2U == 0U ? 8U : 2U), "C64 grows the higher-confidence prefixes first");
+
+    std::reverse(demand.begin(), demand.end());
+    const auto& reversed = planner.plan(demand, cost, limits).rows;
+    check(std::equal(first.rbegin(), first.rend(), reversed.begin(), reversed.end()),
+          "C64 plan follows lane IDs across input permutations");
+
+    limits.max_cycle_ms = 1064.0;
+    const auto& limited = planner.plan(demand, cost, limits);
+    check(total(limited) == 64 && near(limited.expected_tokens, 64),
+          "C64 latency bound keeps all anchors before drafts");
+}
+
 void cost_model_tests() {
     // The priors with a = 0.9: four lanes hold four rows each and eight lanes fill 32 rows.
     const std::array<std::uint32_t, 4> totals{4, 8, 16, 32};
@@ -351,7 +377,9 @@ void plane_slot_tests() {
 }  // namespace
 
 int main() {
-    cost_model_tests(); monotone_tests(); limit_tests(); table_tests(); starvation_tests(); snap_tests(); drain_tests();
+    cost_model_tests();
+    large_cohort_confidence_test();
+    monotone_tests(); limit_tests(); table_tests(); starvation_tests(); snap_tests(); drain_tests();
     plane_slot_tests(); drafting_lane_tests();
     std::cout << "row budget failures: " << failures << '\n';
     return failures ? 1 : 0;

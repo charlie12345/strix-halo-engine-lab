@@ -14,6 +14,10 @@ namespace {
 
 using strix::inkling2::MiniAppendKind;
 using strix::inkling2::mini_resident_route;
+using strix::inkling2::mini_verify_limit;
+static_assert(mini_verify_limit(false, true) == 8U);
+static_assert(mini_verify_limit(true, false) == 8U);
+static_assert(mini_verify_limit(true, true) == 16U);
 
 constexpr bool check_routes() {
     for (bool packed : {false, true}) {
@@ -268,7 +272,7 @@ struct Shape {
 };
 
 bool check_windows() {
-    constexpr unsigned count = strix::inkling2::kMiniMaxVerifyRows;
+    constexpr unsigned count = strix::inkling2::kMiniWideVerifyRows;
     constexpr unsigned position = 1023U;
     std::array<float, count * Shape::kQueryWidth> query{}, output{};
     std::array<float, count * Shape::kKvWidth> keys{}, values{};

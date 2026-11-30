@@ -230,7 +230,7 @@ public:
 #if defined(__HIPCC__)
           moe_activation_(mini_moe_activation_elements(max_rows_)),
 #endif
-          // Packed decode keeps one route status per routed row: up to kMiniMaxVerifyRows verify rows, or, with packed
+          // Packed decode keeps one route status per routed row: up to verify_limit verify rows, or, with packed
           // cohort rows (the served route lever; every packed CUDA decoder), a cohort decode pass of up to max_rows_ lanes.
           flags_((1U + (packed_decode ? (mini_packed_cohort_rows(kBackendHip, packed_decode, cohort_rows)
                                              ? max_rows_ : std::min(max_rows_, verify_limit)) : 1U)) * kLogicalVisits),

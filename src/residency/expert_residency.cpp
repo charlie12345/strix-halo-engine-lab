@@ -312,7 +312,7 @@ Planner::Planner(const ModelBytes& m, std::uint32_t slots_per_layer, PlannerConf
     score_.assign(layers_, std::vector<double>(experts_, 0.0));
     table_.assign(layers_, std::vector<std::int32_t>(experts_, -1));
     slot_expert_.assign(layers_, std::vector<std::int32_t>(slots_, -1));
-    used_.assign(layers_, std::vector<std::uint8_t>(experts_, 0));
+    used_.assign(layers_, std::vector<double>(experts_, 0.0));
 }
 
 void Planner::seed(std::uint32_t layer, const std::uint32_t* counts) {
@@ -325,19 +325,37 @@ void Planner::seed(std::uint32_t layer, const std::uint32_t* counts) {
     for (std::uint32_t e = 0; e < experts_; ++e) score_[layer][e] = std::min(1.0, counts[e] / total * k) * scale;
 }
 
+void Planner::begin_observation() {
+    if (!ended_) return;
+    for (auto& u : used_) std::fill(u.begin(), u.end(), 0.0);
+    ended_ = false;
+}
+
 void Planner::observe(std::uint32_t layer, const std::uint32_t* ids, std::uint32_t n) {
-    if (ended_) {
-        for (auto& u : used_) std::fill(u.begin(), u.end(), std::uint8_t{0});
-        ended_ = false;
-    }
+    begin_observation();
     for (std::uint32_t i = 0; i < n; ++i)
-        if (ids[i] < experts_) used_[layer][ids[i]] = 1;
+        if (ids[i] < experts_) used_[layer][ids[i]] = 1.0;
+}
+
+void Planner::observe_counts(std::uint32_t layer, std::span<const std::uint32_t> counts, bool weighted) {
+    if (layer >= layers_ || counts.size() != experts_) throw std::invalid_argument("Planner: invalid expert histogram");
+    begin_observation();
+    double total = 0.0;
+    if (weighted)
+        for (const auto count : counts) total += count;
+    const double rows = total / std::max(1U, top_k_);
+    auto& use = used_[layer];
+    for (std::uint32_t e = 0; e < experts_; ++e) {
+        if (counts[e] == 0U) continue;
+        const double rate = weighted ? std::min(1.0, counts[e] / rows) : 1.0;
+        use[e] = std::max(use[e], rate);
+    }
 }
 
 void Planner::end_step() {
     for (std::uint32_t l = 0; l < layers_; ++l)
         for (std::uint32_t e = 0; e < experts_; ++e) {
-            score_[l][e] = score_[l][e] * cfg_.decay + (used_[l][e] ? 1.0 : 0.0);
+            score_[l][e] = score_[l][e] * cfg_.decay + used_[l][e];
             if (used_[l][e]) {
                 rc_.active_bytes += bytes_[l];
                 if (table_[l][e] >= 0) rc_.hit_bytes += bytes_[l];

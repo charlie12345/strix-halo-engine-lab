@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "cpu/core/routed_expert.hpp"
+#include "strix/env_flags.hpp"
 
 namespace ex = strix::cpu::expert;
 using u8 = std::uint8_t;
@@ -28,7 +29,7 @@ using i8 = std::int8_t;
 using i32 = std::int32_t;
 
 static int g_fail = 0;
-static unsigned g_cases = 0;
+static unsigned g_cases = 0, g_l3_workers = 0;
 static void expect(bool ok, const std::string& what) {
     if (!ok) { ++g_fail; std::printf("FAIL %s\n", what.c_str()); }
 }
@@ -432,6 +433,8 @@ int main() {
                     for (unsigned t : thread_counts)
                         for (int simd = 0; simd < 2; ++simd) {
                             ex::Executor E(t, exp, simd != 0);
+                            expect(E.l3_workers() < E.threads(), "only background workers can be pinned");
+                            g_l3_workers = std::max(g_l3_workers, E.l3_workers());
                             Out got = blank(rows, sz.sh.hidden);
                             ex::Job j = make_job(L, c, got);
                             E.run(j);
@@ -465,6 +468,8 @@ int main() {
                     for (unsigned t : thread_counts)
                         for (int simd = 0; simd < 2; ++simd) {
                             ex::Executor E(t, exp, simd != 0);
+                            expect(E.l3_workers() < E.threads(), "only background workers can be pinned");
+                            g_l3_workers = std::max(g_l3_workers, E.l3_workers());
                             Out got = blank(rows, sz.sh.hidden);
                             ex::Job j = make_job(L, c, got); E.run(j);
                             expect(same(bref, got), "non-finite executor " + std::string(E.isa()) + " threads=" + std::to_string(t));
@@ -474,6 +479,9 @@ int main() {
             }
     if (synthetic) { std::error_code ec; std::filesystem::remove_all(dir, ec); }
     ex::Executor probe(1, exp);
+    const bool l3 = strix::env_flag_default_off("STRIX_CPU_EXPERT_L3");
+    expect(l3 || g_l3_workers == 0U, "expert worker affinity is off by default");
+    if (l3) std::printf("strix-cpu-routed-expert-tests: L3 workers %u\n", g_l3_workers);
     std::printf("strix-cpu-routed-expert-tests: %s (%u cases, tables %s, simd isa %s)\n", g_fail ? "FAILED" : "PASS", g_cases,
                 synthetic ? "synthetic" : "real", probe.isa());
     return g_fail ? 1 : 0;

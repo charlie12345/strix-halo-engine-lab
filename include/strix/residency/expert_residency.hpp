@@ -126,7 +126,7 @@ struct Receipt {
 };
 std::string receipt_json(const Receipt&);
 
-// Score = decayed count of steps that used the expert. Promote candidate c over victim v iff
+// Score = decayed count of steps that used the expert, or of per-row use rates. Promote candidate c over victim v iff
 // score_c - score_v * bytes_v / bytes_c > margin_reuses (saved time per resident byte = reuse rate / CPU bandwidth,
 // so scores compare directly in reuses). Free slots fill first; promoted bytes per plan() <= upload_bytes_per_step
 // (a single expert larger than the budget is allowed alone). An explicit promotion_budget_bytes overrides this
@@ -138,6 +138,9 @@ public:
     Planner(const ModelBytes&, std::uint32_t slots_per_layer, PlannerConfig = {});
     void seed(std::uint32_t layer, const std::uint32_t* counts);  // prior, counts[experts]; normalised to a rate
     void observe(std::uint32_t layer, const std::uint32_t* ids, std::uint32_t n);  // one step, all rows, dups ok
+    // A complete layer histogram for this step. A weighted observation contributes the fraction of routed rows
+    // that used an expert (one occurrence per expert per row). Either way every hit is protected from eviction.
+    void observe_counts(std::uint32_t layer, std::span<const std::uint32_t> counts, bool weighted);
     void end_step();                                                                // decay + hit/active bytes
     std::vector<Move> plan() const;
     void commit(const Move&);  // the copy is in: table updated, receipt counters advanced
@@ -152,7 +155,8 @@ private:
     std::vector<std::vector<double>> score_;
     std::vector<std::vector<std::int32_t>> table_;       // expert -> slot or -1
     std::vector<std::vector<std::int32_t>> slot_expert_;  // slot -> expert or -1
-    std::vector<std::vector<std::uint8_t>> used_;         // observed in the current (or just ended) step
+    void begin_observation();
+    std::vector<std::vector<double>> used_;                 // use rates in the current (or just ended) step
     bool ended_ = true;
     Receipt rc_;
 };

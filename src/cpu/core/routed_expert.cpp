@@ -17,6 +17,12 @@
 #include <vector>
 
 #include "cpu/arch/avx2/routed_expert_avx2.hpp"
+#include "core/host_lane.hpp"
+#include "strix/env_flags.hpp"
+#if defined(__linux__)
+#include <filesystem>
+#include <fstream>
+#endif
 #include "cpu/core/backend.hpp"
 #include "cpu/core/routed_expert_kernels.hpp"
 
@@ -280,12 +286,75 @@ void reference_run(const Job& job, const Gfx1151Exp& exp) {
     }
 }
 
+#if defined(__linux__)
+namespace {
+
+std::vector<std::vector<int>> expert_l3_domains() {
+    cpu_set_t allowed;
+    if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) return {};
+
+    std::vector<std::vector<int>> domains;
+    cpu_set_t seen;
+    CPU_ZERO(&seen);
+    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+        if (CPU_ISSET(cpu, &seen) || !CPU_ISSET(cpu, &allowed)) continue;
+        const auto directory = std::filesystem::path{"/sys/devices/system/cpu"} /
+                               ("cpu" + std::to_string(cpu)) / "cache";
+        std::error_code error;
+        auto entry = std::filesystem::directory_iterator(directory, error);
+        for (const auto end = std::filesystem::directory_iterator{}; !error && entry != end; entry.increment(error)) {
+            unsigned level = 0;
+            if (!(std::ifstream(entry->path() / "level") >> level) || level != 3U) continue;
+            std::string list;
+            if (!(std::ifstream(entry->path() / "shared_cpu_list") >> list)) continue;
+            std::vector<int> domain;
+            try {
+                domain = core::parse_core_list(list);
+            } catch (const std::invalid_argument&) {
+                continue;
+            }
+            std::erase_if(domain, [&](int member) {
+                return member >= CPU_SETSIZE || !CPU_ISSET(member, &allowed) || CPU_ISSET(member, &seen);
+            });
+            if (std::find(domain.begin(), domain.end(), cpu) == domain.end()) continue;
+            for (const int member : domain) CPU_SET(member, &seen);
+            domains.push_back(std::move(domain));
+            break;
+        }
+    }
+    // Topology may be missing or incomplete in containers. Inherit affinity in that case.
+    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu)
+        if (CPU_ISSET(cpu, &allowed) && !CPU_ISSET(cpu, &seen)) return {};
+    return domains;
+}
+
+std::vector<std::vector<int>> requested_expert_l3_domains(unsigned threads) {
+    if (threads <= 1U || !strix::env_flag_default_off("STRIX_CPU_EXPERT_L3")) return {};
+    return expert_l3_domains();
+}
+
+unsigned pin_expert_workers(std::vector<std::thread>& workers, const std::vector<std::vector<int>>& domains) {
+    if (domains.size() < 2U) return 0U;
+    unsigned pinned = 0U;
+    for (std::size_t i = 0; i < workers.size(); ++i) {
+        const auto& domain = domains[i % domains.size()];
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        for (const int member : domain) CPU_SET(member, &set);
+        if (pthread_setaffinity_np(workers[i].native_handle(), sizeof(set), &set) == 0) ++pinned;
+    }
+    return pinned;
+}
+
+}  // namespace
+#endif
+
 // ---- Executor --------------------------------------------------------------------------------------------------------
 #if defined(_MSC_VER)
 #pragma warning(disable : 4324)  // cache-line aligned counters pad the struct on purpose
 #endif
 struct Executor::Impl {
-    unsigned nthreads = 1;
+    unsigned nthreads = 1, l3_workers = 0;
     const Gfx1151Exp& exp;
     const detail::Kernels* kern = nullptr;
     std::vector<std::thread> workers;
@@ -319,9 +388,23 @@ struct Executor::Impl {
         if (select_isa(usable, {simd && usable.f16c, false}) == Isa::avx2) {
             if (const detail::Kernels* k = arch::avx2::expert_kernels()) kern = k;
         }
-        for (unsigned i = 1; i < nthreads; ++i) workers.emplace_back([this] { worker(); });
+        // Read topology before starting joinable threads. A failure here can then unwind normally.
+#if defined(__linux__)
+        const auto domains = requested_expert_l3_domains(nthreads);
+#endif
+        try {
+            for (unsigned i = 1; i < nthreads; ++i) workers.emplace_back([this] { worker(); });
+        } catch (...) {
+            stop_workers();
+            throw;
+        }
+#if defined(__linux__)
+        l3_workers = pin_expert_workers(workers, domains);
+#endif
     }
-    ~Impl() {
+    ~Impl() { stop_workers(); }
+
+    void stop_workers() {
         {
             std::lock_guard<std::mutex> lk(m);
             stop = true;
@@ -473,6 +556,7 @@ struct Executor::Impl {
 Executor::Executor(unsigned threads, const Gfx1151Exp& exp, bool allow_simd) : impl_(std::make_unique<Impl>(threads, exp, allow_simd)) {}
 Executor::~Executor() = default;
 void Executor::run(const Job& job) { impl_->run(job); }
+unsigned Executor::l3_workers() const noexcept { return impl_->l3_workers; }
 unsigned Executor::threads() const noexcept { return impl_->nthreads; }
 const char* Executor::isa() const noexcept { return impl_->kern->name; }
 

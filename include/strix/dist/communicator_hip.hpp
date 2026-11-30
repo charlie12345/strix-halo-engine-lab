@@ -120,7 +120,9 @@ public:
     // of `bytes` would take the host path (nullptr otherwise: use start / finish). The caller's kernel writes the message
     // there on `stream`, then start_staged(stream, bytes, tag) sends it (no device-to-host copy); finish_staged(stream)
     // returns the peer's message in the pinned receive buffer (no host-to-device copy, checked as in finish), valid for
-    // kernels enqueued on `stream` before release_staged(stream), which must follow before the next start.
+    // kernels enqueued on `stream` before release_staged(stream), which must follow before the next start. Over a
+    // transport that verifies delivery the payload CRC is deferred as for ready views (computed while on the wire and
+    // after delivery, checked by the next exchange); both ranks must use the same form (fused or copy) per message.
     [[nodiscard]] void* send_staging(std::size_t bytes) const;
     void start_staged(hipStream_t stream, std::size_t bytes, const Tag& tag);
     [[nodiscard]] const void* finish_staged(hipStream_t stream);

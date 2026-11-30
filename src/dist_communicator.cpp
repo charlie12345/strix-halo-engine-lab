@@ -2754,8 +2754,14 @@ void Communicator::start_staged(hipStream_t stream, std::size_t bytes, const Tag
     if (send_staging(bytes) == nullptr) throw std::logic_error("dist exchange: start_staged() without a host-path staging buffer");
     if (trace_pending_) flush_trace();
     tag_ = tag;
-    start_host(stream, nullptr, bytes);
+    // Set before start_host(): a fused view defers its CRC like a ready view (the consumer reads the receive view).
     staged_ = true;
+    try {
+        start_host(stream, nullptr, bytes);
+    } catch (...) {
+        staged_ = false;
+        throw;
+    }
 }
 const void* Communicator::finish_staged(hipStream_t stream) {
     if (!staged_ || !started_) throw std::logic_error("dist exchange: finish_staged() without start_staged()");
@@ -3120,7 +3126,11 @@ void Communicator::wait_receive_reuse(std::chrono::steady_clock::time_point dead
 
 void Communicator::start_host(hipStream_t stream, const void* local, std::size_t bytes) {
     drain_tail();
-    deferring_ = crc_defer_ && staged_started_ && !check_on_caller();
+    // Views (ready: staged_started_, fused: staged_) hand the receive buffer itself to the consumer, so their CRCs are
+    // deferred: the TX CRC runs while the bytes are on the wire and travels in the next trailer, the RX CRC runs after
+    // delivery. Inline, both sat on the exchange's critical path (DS41 8K pair, rank 0 per run: 185 ms of 7.1 s, e.g.
+    // 3.5 ms before and 2.3 ms after each 84 MB MoE half sum). Both ranks take the same path (the same message).
+    deferring_ = crc_defer_ && (staged_started_ || staged_) && !check_on_caller();
     latency::context().sequence = sequence_;
     latency::mark("host_entry", bytes);
     const auto entry = std::chrono::steady_clock::now();

@@ -2,7 +2,8 @@
 // in-process transport pair and an in-process device exchange). Checks:
 //  - exchange_host() and exchange() are interchangeable on the wire, also after ready-view exchanges whose CRC is
 //    deferred: the deferred CRC is carried and checked by both calls, in both mixed orders (host/device, device/host),
-//    host/host, host/host/device/device and staged/host/staged/device; a corrupted deferred payload fails the next
+//    host/host, host/host/device/device and staged/host/staged/device, and after fused-staging views (start_staged,
+//    deferred like ready views); a corrupted deferred payload fails the next
 //    exchange_host() on the receiving rank (before: it was never checked by exchange_host()); the damage is injected
 //    above a transport that verifies delivery (a host-memory fault after delivery);
 //  - over a transport that does not verify delivery (raw stream) the CRC is never deferred: a damaged payload fails
@@ -197,6 +198,18 @@ void staged(Communicator& c, unsigned rank, std::size_t n, unsigned salt, bool c
     __atomic_store_n(&consumer.flag->done, consumer.token, __ATOMIC_RELEASE);
     c.release_staged_ready(nullptr);
 }
+// One fused-staging view exchange of n bytes (send_staging / start_staged / finish_staged): the CRC is deferred
+// like a ready view's (over a transport that verifies delivery).
+void fused(Communicator& c, unsigned rank, std::size_t n, unsigned salt, bool compare = true) {
+    auto* data = static_cast<std::byte*>(c.send_staging(n));
+    if (!data) throw std::runtime_error("no fused staging for this size");
+    for (std::size_t i = 0; i < n; ++i) data[i] = pattern(rank, i, salt);
+    c.start_staged(nullptr, n, Tag{static_cast<std::uint32_t>(TagKind::half_sum), 0U, salt});
+    const auto* got = static_cast<const std::byte*>(c.finish_staged(nullptr));
+    for (std::size_t i = 0; compare && i < n; ++i)
+        if (got[i] != pattern(1U - rank, i, salt)) throw std::runtime_error("fused view payload differs");
+    c.release_staged(nullptr);
+}
 void host_control(Communicator& c, unsigned rank, unsigned salt) {
     std::array<std::byte, 512> out{}, in{};
     for (std::size_t i = 0; i < out.size(); ++i) out[i] = pattern(rank, i, salt);
@@ -227,6 +240,7 @@ bool one_way(Communicator& c, unsigned rank, unsigned from, std::size_t n, unsig
 void carry_interop() {
     using Step = std::function<void(Communicator&, unsigned)>;
     const Step staged_step = [](Communicator& c, unsigned r) { staged(c, r, 4096U, 1U); };
+    const Step fused_step = [](Communicator& c, unsigned r) { fused(c, r, 300000U, 3U); };
     const Step host = [](Communicator& c, unsigned r) { host_control(c, r, 2U); };
     const Step device = [](Communicator& c, unsigned r) { device_control(c, r, 2U); }; // the same collective as `host`
     struct Case { const char* name; std::vector<Step> rank0, rank1; };
@@ -237,6 +251,9 @@ void carry_interop() {
         {"hhdd", {staged_step, host, host, device, device}, {staged_step, host, host, device, device}},
         {"staged-host-staged-device", {staged_step, host, staged_step, device}, {staged_step, host, staged_step, device}},
         {"staged-host-staged-mixed", {staged_step, host, staged_step, device}, {staged_step, device, staged_step, host}},
+        {"fused-host", {fused_step, host}, {fused_step, host}},
+        {"fused-device-mixed", {fused_step, device}, {fused_step, host}},
+        {"fused-fused-staged-host", {fused_step, fused_step, staged_step, host}, {fused_step, fused_step, staged_step, host}},
     };
     for (const auto& k : cases) {
         std::fprintf(stderr, "[dist-contract] carry_interop case=%s\n", k.name);
@@ -277,6 +294,29 @@ void carry_interop() {
         expect(errs[1].find("payload CRC mismatch [exchange 0") != std::string::npos && errs[1].find("(deferred") == std::string::npos,
                "raw host stream: the damaged ready view fails its own exchange, got '" + errs[1] + "'");
         expect(!viewed, "raw host stream: rank 1 never gets past the damaged ready view");
+    }
+    // Fused views defer like ready views: a damaged fused payload (verified transport) is delivered and fails the next
+    // exchange on rank 1 with the deferred CRC; over a raw host stream it fails its own exchange before the view.
+    for (const bool raw : {false, true}) {
+        std::fprintf(stderr, "[dist-contract] carry_interop corrupted fused raw=%d\n", raw ? 1 : 0);
+        auto fresh = make_pair({.corrupt_rank1_at = 0, .raw_host = raw});
+        bool viewed = false;
+        const auto errs = run(fresh, [&](unsigned r, Rank& rank) {
+            auto& c = *rank.comm;
+            fused(c, r, 300000U, 3U, false);
+            if (r == 1U) viewed = true;
+            host_control(c, r, 2U);
+        });
+        if (!raw) {
+            expect(errs[1].find("payload CRC mismatch (deferred, exchange 0") != std::string::npos,
+                   "corrupted fused view: rank 1 must fail on the deferred CRC at the next exchange, got '" + errs[1] + "'");
+            expect(viewed, "corrupted fused view: the view is handed over before its deferred CRC is known");
+            expect(errs[0].empty(), "corrupted fused view: rank 0 (sound data) passes, got '" + errs[0] + "'");
+        } else {
+            expect(errs[1].find("payload CRC mismatch [exchange 0") != std::string::npos && errs[1].find("(deferred") == std::string::npos,
+                   "raw host stream: the damaged fused view fails its own exchange, got '" + errs[1] + "'");
+            expect(!viewed, "raw host stream: rank 1 never gets past the damaged fused view");
+        }
     }
 }
 

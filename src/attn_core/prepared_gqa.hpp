@@ -536,7 +536,7 @@ typename Backend::Status enqueue_prepared_gqa(
 
     // One decode row of one request on a folding backend that groups the glue: the stages below become one launch.
     if constexpr (detail::PreparedGqaGroupedGlue<Backend>) {
-        if (rows == 1U && groups.size() == 1U && !step_lanes && !device_position && !groups[0].key_tape &&
+        if (rows == 1U && groups.size() == 1U && !step_lanes && !groups[0].key_tape &&
             !groups[0].value_tape && detail::folds_rounds(backend) && backend.decode_glue_admitted()) {
             bool image = true;
             if constexpr (requires { { backend.relative_bias_in_attention(rows) } -> std::convertible_to<bool>; })
@@ -545,6 +545,7 @@ typename Backend::Status enqueue_prepared_gqa(
             glue.full = full;
             glue.relative_image = image;
             glue.position = groups[0].first_position;
+            glue.device_position = device_position;
             glue.query = output.query;
             glue.query_gain = weights.query_gain;
             glue.raw_keys = work.raw_keys;

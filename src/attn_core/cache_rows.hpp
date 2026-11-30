@@ -118,13 +118,16 @@ inline constexpr unsigned kMaxStoreLanes = 16U;
 
 struct LaneStores {
     LaneStore lane[kMaxStoreLanes];
+    __device__ const LaneStore& operator[](unsigned l) const { return lane[l]; }
 };
 
-template <unsigned kBlock>
+template <unsigned kBlock, class Lanes>
 __global__ __launch_bounds__(kBlock) void store_lanes_kernel(const float* keys, const float* values,
-                                                             std::size_t src_stride, LaneStores lanes, unsigned* flag) {
+                                                             std::size_t src_stride, Lanes lanes, unsigned* flag) {
     const unsigned l = blockIdx.x;
-    const LaneStore& lane = lanes.lane[l];
+    if constexpr (requires { lanes.writes(l); })
+        if (!lanes.writes(l)) return;
+    const auto& lane = lanes[l];
     const bool second = blockIdx.y != 0U;
     std::uint16_t* dst = (second ? lane.values : lane.keys) + cr::row_offset(lane.layout, lane.position);
     const float* src = (second ? values : keys) + static_cast<std::size_t>(l) * src_stride;

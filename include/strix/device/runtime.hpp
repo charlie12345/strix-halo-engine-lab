@@ -146,6 +146,11 @@ STRIX_DEVICE_RT(Graph_t) record_step_graph(Stream stream, bool& capturing, Work&
     capturing = false;
     if (enqueued && end == STRIX_DEVICE_RT(Success)) return graph;
     if (graph) (void)STRIX_DEVICE_RT(GraphDestroy)(graph);
+    if (end != STRIX_DEVICE_RT(Success) && end != STRIX_DEVICE_RT(ErrorStreamCaptureInvalidated)) {
+        STRIX_DEVICE_RT(StreamCaptureStatus) state{};
+        check(STRIX_DEVICE_RT(StreamIsCapturing)(stream, &state), "query failed step capture");
+        if (state != STRIX_DEVICE_RT(StreamCaptureStatusNone)) check(end, "end step capture");
+    }
     return nullptr;
 }
 
@@ -202,11 +207,15 @@ public:
                 *staging_ = input;
                 return STRIX_DEVICE_RT(MemcpyAsync)(device_, staging_, sizeof(input), host_to_device, stream) ==
                        STRIX_DEVICE_RT(Success);
-            }, [&] { check(STRIX_DEVICE_RT(GraphLaunch)(exec_, stream), "launch step graph"); },
+            }, [&] {
+                check(STRIX_DEVICE_RT(GraphLaunch)(exec_, stream), "launch step graph");
+                submissions_.submitted(nodes_, rows);
+            },
             [&] { fail(); });
     }
 
     [[nodiscard]] unsigned instantiations() const noexcept { return instantiations_; }
+    [[nodiscard]] const exec::StepGraphSubmissions& submissions() const noexcept { return submissions_; }
 
 #if defined(__CUDACC__) && !defined(__HIPCC__)
     // Program replay supplies a stable device block and stages its transfers
@@ -273,6 +282,7 @@ private:
         std::size_t count{};
         const bool instantiated = inspect_raw_step_graph(graph, count) && instantiate(graph);
         (void)STRIX_DEVICE_RT(GraphDestroy)(graph);
+        if (instantiated) nodes_ = count;
         return instantiated;
     }
 
@@ -286,6 +296,7 @@ private:
     void discard_exec() noexcept {
         if (exec_) (void)STRIX_DEVICE_RT(GraphExecDestroy)(exec_);
         exec_ = nullptr;
+        nodes_ = 0;
     }
 
     session::StepReplayPolicy policy_;
@@ -294,6 +305,8 @@ private:
     STRIX_DEVICE_RT(GraphExec_t) exec_{};
     bool capturing_{};
     unsigned instantiations_{};
+    std::size_t nodes_{};
+    exec::StepGraphSubmissions submissions_;
 };
 
 template <class T>

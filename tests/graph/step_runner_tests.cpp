@@ -37,6 +37,33 @@ void native_inventory() {
     check(!native::inspect_raw_step_graph(nullptr, count), "empty capture was accepted");
 }
 
+void count_submissions() {
+    ex::StepGraphSubmissions stats;
+    bool refused = false;
+    bool fail_launch = false;
+    unsigned records = 0;
+    unsigned retirements = 0;
+    const auto run = [&](bool capture, unsigned rows) {
+        return ex::submit_graph(capture, [&] { ++records; return !refused; }, [] { return true; }, [&] {
+            if (fail_launch) throw std::runtime_error("uncertain submission");
+            stats.submitted(901U, rows);
+        }, [&] { ++retirements; });
+    };
+    refused = true;
+    check(!run(true, 1U) && stats.launches == 0 && retirements == 1U, "declined capture submitted work");
+    refused = false;
+    check(run(true, 1U) && run(false, 2U), "capture and subsequent replay refused");
+    check(records == 2U && stats.launches == 2U && stats.nodes == 1802U && stats.rows == 3U,
+          "graph submissions and graph nodes reported as the same quantity");
+    fail_launch = true;
+    try {
+        (void)run(false, 3U);
+        check(false, "launch error must propagate");
+    } catch (const std::runtime_error&) {
+        check(stats.launches == 2U && stats.rows == 3U && retirements == 2U, "uncertain launch counted as success");
+    }
+}
+
 // Single-stream fake driver. Capture records addresses and commands only. The work at each
 // launch reads a fresh input and copies the resulting rows into its captured tape destination.
 struct Runtime {
@@ -209,6 +236,7 @@ void dry_arguments() {
 
 int main() try {
     native_inventory();
+    count_submissions();
     replay_windows();
     replay_stream_programs();
     dry_arguments();

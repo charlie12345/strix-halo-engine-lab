@@ -2955,6 +2955,7 @@ struct Engine::Impl {
                 units.layer = l1;
                 budget = l1 - l0 >= budget ? 0U : budget - (l1 - l0);
                 if (units.layer < opt.layers) break;  // paused inside the piece
+                const float* mtp_hidden = hidden;
                 if (pf_seqpar && xfer::seqpar_admits(R)) {
                     if (!seqpar_xch) throw std::logic_error("glm seqpar: channel must be admitted before final gather");
                     // MTP teacher forcing consumes all trunk hidden rows. Residual
@@ -2971,11 +2972,17 @@ struct Engine::Impl {
                     }
                     for (unsigned i = 0; i < tiles; ++i) seqpar_xch->finish(i, stream);
                     seqpar_xch->complete();
-                    // One chunk-boundary handoff into the existing MTP buffer;
-                    // per-sublayer AG has no staging/copy kernel.
-                    hip_ok(hipMemcpyAsync(hidden, gathered, xfer::GlmSchedule::row_bytes(R), hipMemcpyDeviceToDevice, stream),
-                           "seqpar MTP hidden copy");
-                    hip_ok(hipStreamSynchronize(stream), "seqpar MTP hidden handoff");
+                    static const bool direct = strix::envcfg::flag("STRIX_GLM_MTP_DIRECT_HANDOFF", false, strix::EnvFlagMatch::exact);
+                    if (direct) {
+                        // finish() orders the coherent gather on this stream, and complete()
+                        // checks the transport before the rows are consumed. The MTP cache
+                        // reads the same full row span, before the next chunk can reuse it.
+                        mtp_hidden = gathered;
+                    } else {
+                        hip_ok(hipMemcpyAsync(hidden, gathered, xfer::GlmSchedule::row_bytes(R),
+                                              hipMemcpyDeviceToDevice, stream), "seqpar MTP hidden copy");
+                        hip_ok(hipStreamSynchronize(stream), "seqpar MTP hidden handoff");
+                    }
                 } else {
                     D::hc_final(X, hfin, R, stream);
                     D::GlmNorm::run(hfin, final_norm, D::WType::BF16, kHidden, kEps, hidden, R, stream);
@@ -2989,13 +2996,20 @@ struct Engine::Impl {
                 if (pairs != 0) {
                     // The drafter embeds the NEXT prompt row: its provided rows are the run's, one row later.
                     const strix::session::EmbedSplice next_rows = mtp_pair_splice(units.embeds, c0, pairs);
-                    mtp_cache(slot, hidden, tokens.subspan(c0 + 1, pairs), pos0 + c0, true, &next_rows);
+                    mtp_cache(slot, mtp_hidden, tokens.subspan(c0 + 1, pairs), pos0 + c0, true, &next_rows);
                     unsigned f = 0;
                     hip_ok(hipGetLastError(), "MTP prefill kernels");
                     hip_ok(hipMemcpyAsync(&f, mtp_flag, 4, hipMemcpyDeviceToHost, stream), "MTP prefill flag");
                     hip_ok(hipStreamSynchronize(stream), "MTP prefill sync");
                     xch->complete(stream);
                     interior_flag |= f;  // propagated through the final seed merge on both ranks
+                }
+                if (mtp_hidden != hidden && c0 + R == tokens.size()) {
+                    // last_hidden() and the bootstrap still own a device-local copy
+                    // of the last row. No earlier row is read after teacher forcing.
+                    hip_ok(hipMemcpyAsync(hidden + std::size_t{R - 1} * kHidden,
+                                          mtp_hidden + std::size_t{R - 1} * kHidden, kHidden * sizeof(float),
+                                          hipMemcpyDeviceToDevice, stream), "seqpar MTP final hidden row");
                 }
                 units.last = R - 1;
                 units.c0 += R;

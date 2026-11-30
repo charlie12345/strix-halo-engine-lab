@@ -418,7 +418,10 @@ static_assert(tma_plan::valid_box(tma_plan::shared_row_bytes, tma_plan::box_rows
 static_assert(kT4A % tma_plan::shared_alignment == 0 && kT4Stage % tma_plan::shared_alignment == 0);
 
 #if CUDART_VERSION >= 12050
-struct TmaOperands { CUtensorMap activations, weights; };
+// alignas: MSVC keeps __cplusplus at 199711L without /Zc:__cplusplus, so cuda.h drops CUtensorMap's alignas(128) in the host
+// pass. 64 (what the TMA unit needs) is the most MSVC accepts on a by-value kernel parameter (C2719 at 128); the device
+// pass lays out the kernel parameters, the host stub only passes their addresses.
+struct alignas(64) TmaOperands { CUtensorMap activations, weights; };
 static_assert(alignof(TmaOperands) >= 64 && offsetof(TmaOperands, weights) % 64 == 0);
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900

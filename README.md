@@ -17,8 +17,9 @@ lanes and selects among the proposal arms a route binds.
 
 Qwen3.8-27B and Hy4-flash can split pair prefill by layer while keeping tensor-parallel decode. The shared
 low-precision contract binds storage formats and device capabilities to backend kernels. EXACT preserves the
-declared reference bits, FAST enables gains that pass gate v2, and TURBO adds measured gains by explicit opt-in.
-The same build selects the tier and individual levers at runtime.
+declared reference bits. FAST is the default production profile and enables gains that pass gate v2.
+Select `--profile turbo` to add the qualified TURBO gains. Each profile enables its levers automatically
+when their runtime guards pass. Individual lever switches only turn levers off.
 [Pair prefill](docs/engine/prefill/pair-prefill.md#layer-split-prefill-before-tensor-parallel-decode) ·
 [Low-precision operations](docs/architecture/06-quantization-and-numerics.md#shared-low-precision-operations) ·
 [Tiers and gate v2](docs/methodology.md#tiers-and-gate-v2).
@@ -125,6 +126,21 @@ ERNIE used synthetic repeated-token prompts.
 
 The Qwen Flash CLI row lists repeat values within each prompt length. At 2,048 tokens the rate varied
 with page-cache residency. Pair prefill requires a measurement on the admitted deployment.
+
+#### Additional HIP results
+
+Measured 2026-11-30 on HIP with the Strix Halo hardware and factory power limits above.
+[Workloads and validation details](docs/performance.md#hip-results-from-2026-11-30).
+
+| Model or path | Result | Revision |
+| --- | --- | --- |
+| Nemotron 3.5 Bolt E4B (Gemma 4 engine), FAST prefill | 1.33× / 1.64× / 1.70× pair versus one node at 2,048 / 8,192 / 32,500 tokens. All output token IDs matched. | `32002058e6` |
+| Inkling 2 Mini, EXACT prefill | 1.53× / 1.54× pair versus one node at 9,116 / 35,170 tokens with the same chunk size. Token IDs and logits matched. | `50bac8809f` |
+| GLM-5.3 Flash, KDA verify on a pair | +3.3% MTP decode throughput, 40.24 → 41.59 tok/s at 2,048 prompt tokens in FAST. The KDA change preserves EXACT reduction order. | `a069b7a8ec` |
+| ERNIE 5.5 Flash Preview, EXACT pair decode | 72.1 → 65.4 ms/token at 2K with opt-in `--tp` and drafting off. Prefill at 2K took 29.8 s with the layer split and 46.3 s with `--tp`. | `d05c49dba7` |
+| Paged long-context KV, HIP | Identity PASS for paged reads and decode split widths through position 131,071. | `c53a627c10` |
+| Qwen3.8-27B, K/V-only prefill | Identity PASS for the tested wide, narrow, flash attention and MTP paths. | `2995761a3b` |
+| USB4 GPU-direct, size routing | `usb4gpu` selects host staging through 64 KiB, two GPU rings through 1 MiB, host staging through its capacity, and mixed beyond. Applies when host staging exceeds 1 MiB. | `ce629ec233` (default), `42fd3c3f7e` (A/B) |
 
 #### Strix Halo HTTP cohorts
 
@@ -282,12 +298,9 @@ orchestrator APIs and current integration limits, including pending INT4 runtime
 
 ## Quick start
 
-`strix-serve --model NAME --profile fast` starts the configured server. Use
-`strix run --model NAME --profile fast` for CLI generation. Replace `fast` with
-`exact` or `turbo` to select another column in the model TOML. When omitted,
-the model's recorded preset selects the tier. FAST admits qualified levers for
-the active regime.
-TURBO inherits that set. Qwen3.8-27B HIP decode CLIs select Int8G16 KV in FAST.
+`strix-serve --model NAME` starts the configured server. Use `strix run --model NAME` for CLI
+generation. Use `--profile exact` for the bitwise reference or `--profile turbo` for the TURBO set.
+TURBO inherits the FAST levers. Qwen3.8-27B HIP decode CLIs select Int8G16 KV in FAST.
 The incoming HIP TURBO option selects Int4G16 and can be overridden with `--kv int8`
 or `--kv bf16`. Dense Qwen CUDA selects E4M3 KV in admitted TURBO regimes and has
 separate READY four-bit options. DeepSeek keeps its model-defined KV in every tier.

@@ -112,9 +112,8 @@ several requests together, reading each weight once for all of them.
 
 CLI and serving resolve `--profile exact|fast|turbo` through the same profile rules. Each lever
 declares a versioned identity, its admitted device and workload regime, receipts, tier default
-and off switch. Model presets choose the default tier. Use the same binary for every tier
-and every lever arm. Set the profile and per-lever overrides at runtime, with a process
-restart when the route reads the switch at load.
+and off switch. Use the same binary for every tier and every lever arm. Select the profile and
+apply off switches at runtime, with a process restart when the route reads the switch at load.
 
 | Tier | Admission |
 | --- | --- |
@@ -185,10 +184,12 @@ Methodology: [docs/engine/prefill/teacher-forced-tiled-prefill.md](engine/prefil
 
 ## Defaults and off switches
 
-Start with the plain command for the selected engine. Production optimizations are **ON by default**
-when their model, shape, resource and reference guards pass. Legacy opt-in organization flags can take
-over route selection and decline the automatic path. Required assets, rank arguments and explicit
-numerical policies remain part of the launch contract.
+Start with the plain command for the selected engine. FAST is the default production profile. Selecting
+`--profile turbo` inherits FAST and automatically enables the eligible TURBO levers. The same
+rule applies to each tier in CLI, server and deployment presets. A lever runs automatically
+when its assigned tier and its model, shape, resource and reference guards admit it. Individual
+lever switches only disable a lever for controls such as A/B runs. Explicit topology options,
+required assets and rank arguments are part of the launch contract.
 
 | Engine | Inspect before device work | Master baseline |
 |---|---|---|

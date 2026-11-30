@@ -142,10 +142,13 @@ Metodología: [docs/engine/prefill/teacher-forced-tiled-prefill.md](engine/prefi
 
 ## Valores predeterminados e interruptores de desactivación
 
-Empiece con el comando simple del motor seleccionado. Las optimizaciones de producción están **ACTIVADAS por defecto**
-cuando se superan sus protecciones de modelo, forma, recursos y referencia. Los flags de organización opt-in heredados pueden asumir
-la selección de ruta y rechazar la ruta automática. Los assets obligatorios, los argumentos de rank y las políticas
-numéricas explícitas siguen formando parte del contrato de lanzamiento.
+Empiece con el comando normal del motor. FAST es el perfil predeterminado en producción. `--profile turbo`
+hereda FAST y activa automáticamente las mejoras TURBO aplicables. La misma regla rige cada
+perfil en la CLI, el servidor y las configuraciones de despliegue. Una mejora se activa
+automáticamente cuando su perfil y sus condiciones de modelo, forma, recursos y referencia
+lo permiten. Los controles individuales solo sirven para desactivar una mejora, por ejemplo
+en una prueba A/B. La topología explícita, los archivos del modelo y los argumentos de rango
+forman parte del comando de ejecución.
 
 | Motor | Inspeccionar antes del trabajo en el dispositivo | Línea base maestra |
 |---|---|---|

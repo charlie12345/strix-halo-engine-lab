@@ -18,7 +18,9 @@ estado independiente y precisión KV resuelta según el perfil.
 Qwen3.8-27B y Hy4-flash pueden repartir el prefill por capas en el par y mantener la decodificación con
 paralelismo tensorial. El contrato de baja precisión conecta los formatos y las capacidades del dispositivo
 con los kernels. EXACT conserva los bits de la referencia declarada. FAST activa las mejoras que superan la
-validación v2. TURBO se solicita explícitamente y añade mejoras medidas.
+validación v2. FAST es el perfil predeterminado en producción. `--profile turbo` selecciona TURBO y añade sus mejoras
+medidas. Cada perfil activa automáticamente las mejoras que cumplen sus condiciones de ejecución.
+Los controles individuales solo sirven para desactivarlas.
 [Prefill en par](docs/engine/prefill/pair-prefill.md#layer-split-prefill-before-tensor-parallel-decode) ·
 [Baja precisión](docs/architecture/06-quantization-and-numerics.md#shared-low-precision-operations) ·
 [Perfiles y validación v2](docs/methodology.es.md#perfiles-y-validación-v2).
@@ -120,6 +122,21 @@ ERNIE usó prompts sintéticos de tokens repetidos.
 
 La fila CLI de Qwen Flash muestra las repeticiones por longitud de prompt. A 2,048 tokens, la tasa varió
 según el estado de la caché de páginas. Para el par se requiere una medición con el despliegue admitido.
+
+#### Resultados HIP adicionales
+
+Mediciones del 2026-11-30 con HIP en los nodos Strix Halo y con los límites de potencia de fábrica indicados arriba.
+[Cargas y detalles de validación](docs/performance.md#hip-results-from-2026-11-30).
+
+| Modelo o ruta | Resultado | Revisión |
+| --- | --- | --- |
+| Nemotron 3.5 Bolt E4B (motor Gemma 4), prefill FAST | 1,33× / 1,64× / 1,70× en par frente a un nodo con 2.048 / 8.192 / 32.500 tokens. Coincidieron todos los IDs de salida. | `32002058e6` |
+| Inkling 2 Mini, prefill EXACT | 1,53× / 1,54× en par frente a un nodo con 9.116 / 35.170 tokens y el mismo tamaño de bloque. Coincidieron los IDs y los logits. | `50bac8809f` |
+| GLM-5.3 Flash, verificación KDA en par | +3,3 % de rendimiento de decode MTP, de 40,24 a 41,59 tok/s con 2.048 tokens de entrada en FAST. KDA conserva el orden de reducción EXACT. | `a069b7a8ec` |
+| ERNIE 5.5 Flash Preview, decode EXACT en par | De 72,1 a 65,4 ms/token a 2K con `--tp` explícito y sin borrador. El prefill a 2K tardó 29,8 s con reparto por capas y 46,3 s con `--tp`. | `d05c49dba7` |
+| KV paginada de contexto largo, HIP | Identidad PASS para lecturas paginadas y anchos de partición del decode hasta la posición 131.071. | `c53a627c10` |
+| Qwen3.8-27B, prefill solo K/V | Identidad PASS en las rutas ancha, estrecha, flash attention y MTP probadas. | `2995761a3b` |
+| USB4 GPU-direct, ruta por tamaño | `usb4gpu` selecciona el host hasta 64 KiB, dos anillos de GPU hasta 1 MiB, el host hasta su capacidad y después ambas rutas. Se aplica si el host ofrece más de 1 MiB. | `ce629ec233` (valor predeterminado), `42fd3c3f7e` (A/B) |
 
 #### Cohortes HTTP en Strix Halo
 

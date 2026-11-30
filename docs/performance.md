@@ -18,6 +18,58 @@ Hardware names used below:
 
 See the [2026-11-30 results](../README.md#results) for single-request decode, prefill, and served cohorts.
 
+### HIP results from 2026-11-30
+
+The HIP measurements use Ryzen AI Max+ 395 with Radeon 8060S graphics, 128 GB per node and
+factory power limits. Pair measurements use two nodes connected by USB4.
+
+#### Pair prefill
+
+| Model and profile | Prompt tokens | Chunk rows | One node (ms) | Pair (ms) | Pair / one-node throughput | Measured revision |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| Nemotron 3.5 Bolt E4B (Gemma 4 engine), FAST | 2,048 | 512 | 404.9 | 304.1 | 1.33× | `32002058e6` |
+| Nemotron 3.5 Bolt E4B (Gemma 4 engine), FAST | 8,192 | 512 | 1,682.7 | 1,025.6 | 1.64× | `32002058e6` |
+| Nemotron 3.5 Bolt E4B (Gemma 4 engine), FAST | 32,500 | 512 | 7,460.9 | 4,380.3 | 1.70× | `32002058e6` |
+| Inkling 2 Mini, EXACT | 9,116 | 2,048 | 5,359.4 | 3,503.6 | 1.53× | `50bac8809f` |
+| Inkling 2 Mini, EXACT | 35,170 | 8,192 | 18,502.5 | 11,980.5 | 1.54× | `50bac8809f` |
+
+The cold Nemotron CLI run used the Q4_K_M checkpoint, a 12-layer cut and 64 greedy output tokens.
+The pair emitted the same IDs at all three lengths. The 8,192-token one-node arm ran in the
+same turn as the pair. The other two one-node measurements reuse the original baseline.
+
+The warm Inkling CLI runs matched token IDs and logit hashes. Pair prefill timing stops before
+the state relay. At 9,116 prompt tokens a one-node run with 8,192-row chunks took
+4,148.1 ms, giving 1.18× pair throughput against that baseline.
+
+#### CLI decode
+
+| Model and workload | Baseline | Candidate | Measured revision |
+| --- | --- | --- | --- |
+| GLM-5.3 Flash, FAST pair, 2,048 prompt tokens, 128 output tokens, MTP | 24.84 / 24.86 ms/token (40.24 tok/s) | 24.05 / 24.04 ms/token (41.59 tok/s, +3.3%) | `a069b7a8ec` |
+| ERNIE 5.5 Flash Preview, EXACT pair, 2K prompt, plain greedy | Layer split, 72.1 ms/token (13.87 tok/s) | Opt-in `--tp`, 65.4 ms/token (15.29 tok/s) | `d05c49dba7` |
+
+GLM used fresh processes in A/B/A/B order. All four token hashes matched and the device
+KDA checks passed. Both arms ran on the same pair.
+
+ERNIE matched all 128 output IDs across the short and 2K prompts. Layer-split prefill reached
+the first token in 29.8 s at 2K, versus 46.3 s with `--tp`. Both arms ran on the same pair.
+
+#### Identity checks
+
+| Schedule | Device check | Verdict | Measured revision |
+| --- | --- | --- | --- |
+| Paged KV and decode split widths, HIP kernel bench | Positions 255, 8,191, 32,767 and 131,071 | PASS, bitwise equality for paged reads and tested split widths | `c53a627c10` |
+| Qwen3.8-27B HIP K/V-only prefill | 2,048-token prompt with the tested wide, narrow, flash attention (FAST INT8 KV) and MTP paths | PASS, token IDs equal in all arms and logits and state equal in the wide check | `2995761a3b` |
+
+#### GPU-direct routing
+
+The `usb4gpu` default routes up to 64 KiB through host staging and then through two GPU-direct
+rings up to 1 MiB. Above 1 MiB, messages use host staging up to its configured capacity and
+a mixed route beyond it. These defaults apply when host streams are available and their
+capacity exceeds 1 MiB. The default comes from `ce629ec233`. An EXACT DeepSeek V4.1 Flash
+8K pair test on `42fd3c3f7e` used the equivalent explicit size table and matched the
+host-only logit hash. [Communicator size routing](engine/transport/communicator.md).
+
 ### Earlier workload measurements
 
 The build column identifies the tested revision or pull request. Profiles describe the settings of

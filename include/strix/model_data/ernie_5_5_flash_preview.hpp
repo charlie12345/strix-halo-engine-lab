@@ -137,7 +137,7 @@ inline constexpr std::string_view topk_method = "noaux_tc";
 } // namespace moe
 inline constexpr std::string_view name = "ernie-5.5-flash-preview";
 namespace presets {
-inline constexpr std::string_view default_ = "exact";
+inline constexpr std::string_view default_ = "fast";
 namespace exact {
 inline constexpr std::string_view levers = "exact";
 } // namespace exact

@@ -138,8 +138,7 @@ reasoning_effort = "none"
 
 # Launchers project these columns into the engine's native, gated registry.
 [presets]
-# The unqualified native Inkling Mini CLI runs EXACT; FAST is explicitly opt-in.
-default = "exact"
+default = "fast"
 
 [presets.exact]
 levers = "exact"

@@ -108,7 +108,7 @@ inline constexpr std::int64_t version = 1;
 } // namespace multi_device
 inline constexpr std::string_view name = "inkling2-mini";
 namespace presets {
-inline constexpr std::string_view default_ = "exact";
+inline constexpr std::string_view default_ = "fast";
 namespace exact {
 inline constexpr std::string_view levers = "exact";
 } // namespace exact

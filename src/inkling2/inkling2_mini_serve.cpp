@@ -124,6 +124,8 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
         profile::request_variant(kMiniProfile, out.weight_options.tier, kMiniPackedVariant, profile::VariantOrigin::serve);
     }
     out.weight_options.tier.backend = resolved.backend;
+    if (!out.weight_options.tier.profile)
+        out.weight_options.tier.profile = profile::parse(model_data::inkling2_mini::presets::default_);
     const auto resolution = resolve_mini_profile(out.weight_options, true);
     out.packed_decode_flag = out.packed_decode_flag || resolution.selected(kMiniPackedVariant);
     out.tier = resolution.profile;

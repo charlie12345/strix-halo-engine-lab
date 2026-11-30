@@ -74,10 +74,10 @@ void check_description(const char* file) {
     require(std::get<std::int64_t>(field("moe.n_routed_experts")) == kExpertCount, "expert count");
     require(std::get<std::int64_t>(field("weights.checkpoint.shards")) == kMainShardCount, "shard count");
     require(std::get<std::string>(field("attention.indexer.sidecar")) == kFlashIndexerShard, "indexer path");
-    require(std::get<std::string>(field("presets.default")) == "exact" &&
+    require(std::get<std::string>(field("presets.default")) == "fast" &&
             std::get<std::string>(field("presets.fast.levers")) == "fast" &&
             std::get<std::string>(field("presets.turbo.levers")) == "turbo", "unexpected preset");
-    require(kDefaultProfile == profile::parse("exact") && kProfileEngine.table.size() == 6U &&
+    require(kDefaultProfile == profile::parse("fast") && kProfileEngine.table.size() == 6U &&
             kProfileEngine.turbo_version == "ernie-turbo-v1", "unexpected profile declaration");
 }
 

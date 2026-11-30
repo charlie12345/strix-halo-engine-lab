@@ -9,7 +9,7 @@
 
 namespace strix::ernie {
 
-inline constexpr profile::Name kDefaultProfile = profile::Name::standard;
+inline const profile::Name kDefaultProfile = profile::parse(model_data::ernie_5_5_flash_preview::presets::default_);
 inline constexpr profile::Lever kProfileRows[] = {
     {.name = "decoded_tile", .env = "STRIX_DECODED_TILE", .option = "--decoded-tile",
      .value = {"", "1", "", ""}, .builtin = "0", .kind = profile::Kind::bit_changing,

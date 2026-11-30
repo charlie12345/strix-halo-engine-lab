@@ -106,6 +106,8 @@ inline Options parse(int argc, char** argv, const serve::SerialGenerationFamily&
                  generation.tokenize_file || generation.generate_requested || generation.logits ||
                  generation.sampling_requested))
         throw std::invalid_argument("gate mode takes no prompt, --tokenize, --generate, --logits or sampling options");
+    if (native && !gate && !options.forced_verify_rows && !generation.tokenize_file && !options.weights.tier.profile)
+        options.weights.tier.profile = profile::parse(model_data::inkling2_mini::presets::default_);
     options.tier = resolve_mini_profile(options.weights, native && !generation.tokenize_file);
     if (options.verify_compare && !options.forced_verify_rows)
         throw std::invalid_argument("--verify-compare requires --verify-rows");

@@ -13,6 +13,7 @@
 #endif
 #include "inkling2_mini_weight_options.hpp"
 #include "moe_core/microscaled_r1.hpp"
+#include "moe_core/route_prune.hpp"
 
 #include <algorithm>
 #include <array>
@@ -399,6 +400,12 @@ public:
     // nvfp4_mse_r2_gate_up / nvfp4_mse_r2 = two-term activations on gate-up / on both projections, nvfp4_r2 = two nearest@1
     // terms on both projections).
     // bf16 = lever off. Every entry point (gate, generation CLI, step program, server) passes the resolved class.
+    // Bound before any step or window program is captured.
+    void set_route_prune(bool selected) {
+        require_mini_route_prune_decode(selected, packed_decode_);
+        route_prune_ = selected;
+    }
+
     // HIP: the rotated integer class (Activations::iu4_rot, moe_core/grouped_iu4a4.hpp, grouped-iu4a4-rot-v1): every layer
     // whose experts pass admission gets a rotated image of both projections here (load time; ~13 GB at Inkling 2 Mini
     // shapes) and multi-row prefill chunks run it; the NVFP4 classes are CUDA values (ignored). CUDA declines iu4_rot.
@@ -1565,7 +1572,10 @@ private:
                                                   route_scratch_.span(), route_weights};
         const auto matrices = matrices_.span().subspan(std::size_t{layer} * kExperts, kExperts);
         if (route_.packed_moe) {
-            enqueue_packed_decode(layer, rows, input, logits, bias, output, buffers, matrices, planned.failure, tail);
+            const auto prune = mini_route_prune_for_visit(route_prune_, chunk_kind_, visit.logical_layer);
+            // These grouped-plan arrays are idle on the packed path and disjoint from the full router output.
+            enqueue_packed_decode(layer, rows, input, logits, bias, output, buffers, matrices, planned.failure,
+                                  prune, planned.combine_rows, planned.assignment_weights, tail);
             return;
         }
         if constexpr (Tail::enabled) throw std::logic_error("Inkling 2 Mini: MoE tail without the packed route");
@@ -1734,6 +1744,7 @@ private:
         if (moe_w4a4_class_ == moe_core::grouped_w4a4::Activations::mxfp8 && rows <= 1U) grouped_low_bit = false;
 #endif
         route_ = mini_resident_chunk_route(kind, rows, packed_decode_, grouped_low_bit, cohort_rows_, grouped_prefill_);
+        chunk_kind_ = kind;
 #if defined(__HIPCC__)
         chunk_iu4_ = iu4_on_ && kind == MiniAppendKind::prefill && rows > 1U;
 #else
@@ -1758,8 +1769,8 @@ private:
     template <class Tail>
     void enqueue_packed_decode(unsigned layer, unsigned rows, MiniConstRows input, MiniConstRows logits, MiniConstRows bias,
                                MiniMutableRows output, MiniMoeResidentRouteBuffers route,
-                               std::span<const MiniMoeExpert> matrices, unsigned* failure, [[maybe_unused]] const Tail& tail) {
-        namespace decode = moe_core::microscaled_r1;
+                               std::span<const MiniMoeExpert> matrices, unsigned* failure, moe_core::RoutePrune prune,
+                               unsigned* packed_ids, float* packed_weights, const Tail& tail) {
 #if defined(__HIPCC__)
         check(moe_core::enqueue_route_wave<MiniRoutePolicy, detail::MiniMoeMath, moe::RouteWaveTraits<true, true>>(
             logits.data(), bias.data(), route.ids.data(), route.weights.data(), failure, rows, stream_));
@@ -1771,6 +1782,24 @@ private:
         cuda::core::route_tap(layer, rows, kExpertsPerToken, kExperts, route.ids.data(),
                               route.weights.data(), stream_, gate_route_tap_);
 #endif
+        // Capture/replay the original top-k first. The same cap then runs for replayed and free routes.
+        if (prune.active()) {
+            check(moe_core::enqueue_route_prune_cap(route.ids.data(), route.weights.data(), failure, rows,
+                                                    kExpertsPerToken, kMiniRoutePruneKeep, prune,
+                                                    packed_ids, packed_weights, stream_));
+            enqueue_packed_experts<kMiniRoutePruneKeep>(layer, rows, input, output, packed_ids, packed_weights,
+                                                       matrices, failure, tail);
+        } else {
+            enqueue_packed_experts<kExpertsPerToken>(layer, rows, input, output, route.ids.data(), route.weights.data(),
+                                                    matrices, failure, tail);
+        }
+    }
+
+    template <unsigned TopK, class Tail>
+    void enqueue_packed_experts(unsigned layer, unsigned rows, MiniConstRows input, MiniMutableRows output,
+                                const unsigned* ids, const float* route_weights, std::span<const MiniMoeExpert> matrices,
+                                unsigned* failure, [[maybe_unused]] const Tail& tail) {
+        namespace decode = moe_core::microscaled_r1;
         using weight::microscaled::MatrixFormat;
         const auto format = weights_.expert_format(layer);
         const auto launch = [&]<class Fn>(const Fn& run) {
@@ -1784,23 +1813,23 @@ private:
         if constexpr (Tail::enabled) {
             // One routed row: gate-up + the down-combine with the tail (moe_tail()).
             const decode::Args args{
-                matrices.data(), route.ids.data(), route.weights.data(), failure, input.data(), moe_bf16_.data(),
+                matrices.data(), ids, route_weights, failure, input.data(), moe_bf16_.data(),
                 output.data(), kExperts, kHiddenWidth, kExpertWidth, kMlpGateSoftcap, kMlpUpSoftcap,
             };
-            if (rows != 1U || !decode::admits_tail(args, tail, 1U, kExpertsPerToken))
+            if (rows != 1U || !decode::admits_tail(args, tail, 1U, TopK))
                 throw std::invalid_argument("Inkling 2 Mini: MoE tail not admitted");
-            check(launch([&]<MatrixFormat F>() { return decode::launch_tail<F, kExpertsPerToken>(args, tail, stream_); }));
+            check(launch([&]<MatrixFormat F>() { return decode::launch_tail<F, TopK>(args, tail, stream_); }));
             return;
         }
         // HIP: one microscaled_r1 rows launch serves the routed rows (row r's bits are those of a one-row launch,
         // ink_hip_dec); the route status words stay one per row, contiguous from failure.
         if (!cohort_rows_ && rows > 1U && rows <= decode::kMaxRows &&
-            moe_bf16_.span().size() >= std::size_t{rows} * kExpertsPerToken * kExpertWidth) {
+            moe_bf16_.span().size() >= std::size_t{rows} * TopK * kExpertWidth) {
             const decode::Args args{
-                matrices.data(), route.ids.data(), route.weights.data(), failure, input.data(), moe_bf16_.data(),
+                matrices.data(), ids, route_weights, failure, input.data(), moe_bf16_.data(),
                 output.data(), kExperts, kHiddenWidth, kExpertWidth, kMlpGateSoftcap, kMlpUpSoftcap,
             };
-            check(launch([&]<MatrixFormat F>() { return decode::launch<F, kExpertsPerToken>(args, stream_, rows); }));
+            check(launch([&]<MatrixFormat F>() { return decode::launch<F, TopK>(args, stream_, rows); }));
             return;
         }
 #endif
@@ -1808,28 +1837,28 @@ private:
         // launch_rows limits each group to the activation scratch and the shared row policy. Each row keeps its one-row bits
         // (HIP and CUDA rows fixtures, mini_moe_device_fixture run_r1_rows; CUDA served lanes: cohort-lanes fixture).
         const auto scratch_rows = static_cast<unsigned>(
-            std::min<std::size_t>(moe_bf16_.span().size() / (std::size_t{kExpertsPerToken} * kExpertWidth),
+            std::min<std::size_t>(moe_bf16_.span().size() / (std::size_t{TopK} * kExpertWidth),
                                   decode::kWideLaunchRows));
         if ((cohort_rows_ || (route_.attention_rows == 1U && rows > decode::kMaxRows)) &&
             rows > 1U && scratch_rows != 0U) {
             const decode::Args args{
-                matrices.data(), route.ids.data(), route.weights.data(), failure, input.data(), moe_bf16_.data(),
+                matrices.data(), ids, route_weights, failure, input.data(), moe_bf16_.data(),
                 output.data(), kExperts, kHiddenWidth, kExpertWidth, kMlpGateSoftcap, kMlpUpSoftcap,
             };
-            check(launch([&]<MatrixFormat F>() { return decode::launch_rows<F, kExpertsPerToken>(args, stream_, rows, scratch_rows); }));
+            check(launch([&]<MatrixFormat F>() { return decode::launch_rows<F, TopK>(args, stream_, rows, scratch_rows); }));
             return;
         }
         // One route status per token remains live until finish(). Expert scratch
         // is reused in stream order after each decode form has consumed it.
         for (unsigned row = 0; row < rows; ++row) {
-            const auto route_offset = std::size_t{row} * kExpertsPerToken;
+            const auto route_offset = std::size_t{row} * TopK;
             const auto hidden_offset = std::size_t{row} * kHiddenWidth;
             const decode::Args args{
-                matrices.data(), route.ids.data() + route_offset, route.weights.data() + route_offset,
+                matrices.data(), ids + route_offset, route_weights + route_offset,
                 failure + row, input.data() + hidden_offset, moe_bf16_.data(), output.data() + hidden_offset,
                 kExperts, kHiddenWidth, kExpertWidth, kMlpGateSoftcap, kMlpUpSoftcap,
             };
-            check(launch([&]<MatrixFormat F>() { return decode::launch<F, kExpertsPerToken>(args, stream_); }));
+            check(launch([&]<MatrixFormat F>() { return decode::launch<F, TopK>(args, stream_); }));
         }
     }
 
@@ -1965,6 +1994,8 @@ private:
     std::array<const float*, 2> batched_bank_{};
 #endif
     MiniResidentRoute route_{};
+    MiniAppendKind chunk_kind_ = MiniAppendKind::prefill;
+    bool route_prune_ = false;
     bool gate_order_null_{};
     bool prepared_round_fold_{};
     std::uint64_t null_applications_{};

@@ -53,6 +53,7 @@ struct MiniServeOptions {
     std::optional<double> prompt_share;
     std::uint64_t kv_bytes = 0;
     MiniWeightOptions weight_options;
+    bool route_prune = false;
     profile::Name tier = profile::Name::standard;
     session::kv_precision::Resolution kv;
     unsigned kv_host_tail_rows = 0U;

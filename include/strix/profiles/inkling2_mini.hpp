@@ -272,7 +272,9 @@ inline constexpr std::string_view kMiniVisionRecipe = "inkling2-vision-recipe";
 inline constexpr std::string_view kMiniDecodeSplit = "attn.decode.split@1";
 inline constexpr std::string_view kMiniExpertsSp3 = "moe.experts.sp3@1";
 inline constexpr std::string_view kMiniPromptFp8 = "inkling2-mini-prompt-fp8@1";
-inline constexpr std::array<profile::Lever, 21> kMiniLevers{{
+// Packed decode and verify tail cap from the model's logical visit schedule.
+inline constexpr std::string_view kMiniRoutePrune = "inkling2-mini-route-prune@1";
+inline constexpr std::array<profile::Lever, 22> kMiniLevers{{
     {kMiniMoeW4a4, "STRIX_INK_MOE_W4A4", "", {"", "r2", "", "iu4"}, "0", profile::Kind::bit_changing,
      {false, true, false, true}, {false, true, false, true}, "r2", "0",
      "FAST r2 (CUDA sm_120, prompt prefill) in the regimes of its sealed promotion band (kMiniLadder); elsewhere the tier "
@@ -395,6 +397,11 @@ inline constexpr std::array<profile::Lever, 21> kMiniLevers{{
      .source = "SM120 multi-row prompt: MXFP8 W8A8 with fused SwiGLU quantization and row-scaled FP8 Q/K/V/out. "
                "Automatic selection requires prefill gate v2 and a workload receipt.",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "v1"}}}, .omit_builtin_ladder = true},
+    {.name = kMiniRoutePrune, .env = "STRIX_INK_ROUTE_PRUNE", .option = "",
+     .value = {}, .builtin = "0", .kind = profile::Kind::bit_changing,
+     .ready = {}, .runnable = {false, false, false, true}, .target = "1", .off = "0",
+     .source = "pending a dedicated Gate v2 decode receipt and FAST-vs-TURBO timing in the packed decode/verify regime",
+     .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "v1"}}}},
 }};
 
 // TURBO prefill timing of the iu4 cell on gfx1151 (one node, one binary for the CLI and strix-serve, prompt prefill time
@@ -520,6 +527,16 @@ inline constexpr auto kMiniSp3Profile = [] {
     return engine;
 }();
 
+
+inline bool mini_route_prune(const profile::Resolution& tier) {
+    const auto* entry = tier.find(kMiniRoutePrune);
+    if (entry == nullptr || entry->value == "0") return false;
+    if (entry->value != "1")
+        throw std::invalid_argument("STRIX_INK_ROUTE_PRUNE must be 0 or 1");
+    if (tier.profile != profile::Name::turbo)
+        throw std::invalid_argument("STRIX_INK_ROUTE_PRUNE=1 requires --profile turbo");
+    return true;
+}
 
 // The image recipe applies only to a request with image input. The text resolution (resolve_mini_profile, shared by
 // the CLI and the server) holds an explicit setting of the row as `requested`, effective builtin, status off, so a

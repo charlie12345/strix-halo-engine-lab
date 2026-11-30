@@ -163,7 +163,8 @@ inline MiniServeCohort make_mini_device_cohort(
                 decoder->set_moe_w4a4(moe_core::grouped_w4a4::Activations::iu4_rot);
 #endif
             levers = configure_mini_decoder(*decoder, opt.moe_w4a4, opt.combine_image, opt.prepared_round_fold,
-                                            opt.attn_projected_bias, opt.screened_head, opt.verify_rows);
+                                            opt.attn_projected_bias, opt.screened_head, opt.verify_rows,
+                                            opt.route_prune);
             // Admitted speculation: one-lane verify windows on any slot (per-slot tapes count in the slot's bytes). The
             // decoder declines windows on a calibrated low-bit target (mini_speculation_policy never requests both).
             windows = decoder->set_slot_windows(wants_windows);
@@ -362,6 +363,7 @@ inline MiniServeCohort make_mini_device_cohort(
               << " resident_slot_bytes " << slot_bytes * lanes
               << " profile " << mini_profile_name(opt.tier)
               << " moe_prefill " << moe_core::grouped_w4a4::identity(opt.moe_w4a4)
+              << (opt.route_prune ? " route_prune " : "") << (opt.route_prune ? kMiniRoutePrune : std::string_view{})
               << " served_route " << mini_served_route_startup_field(shown, cohort->prompt_tail_rows())
               << " prepared_round_fold " << mini_round_fold_startup_field(opt, levers)
               << " verify_rows "

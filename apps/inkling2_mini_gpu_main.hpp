@@ -55,7 +55,7 @@ public:
                      unsigned verify_rows = 0U, MiniLowBitRows lowbit = {}, bool plain_program = false,
                      const char* dflash = nullptr, bool block_wins_ties = false, bool decode_split = false,
                      profile::Name tier = profile::Name::standard,
-                     kv::Form kv_form = kv::Form::bf16, unsigned kv_host_tail_rows = 0U, bool sp3_experts = false)
+                     kv::Form kv_form = kv::Form::bf16, unsigned kv_host_tail_rows = 0U, bool sp3_experts = false, bool route_prune = false)
         : decoder_(load.checkpoint, load.positions, load.prefill_chunk, load.packed_decode, step_graphs, storage,
                    load.verify_rows, dspark != nullptr || dflash != nullptr || load.scl, 1U, load.prefill_tail, narrow_experts, controller_one_plane, false, lowbit, 0U,
                    load.verify_rows > kMiniMaxVerifyRows &&
@@ -63,7 +63,8 @@ public:
                    kv_host_tail_rows, sp3_experts),
           projected_bias_(attn_projected_bias), block_wins_ties_(block_wins_ties) {
         const auto levers = configure_mini_decoder(decoder_, moe_w4a4, combine_image, prepared_round_fold,
-                                                   attn_projected_bias, screened_head, verify_rows);
+                                                   attn_projected_bias, screened_head, verify_rows, route_prune);
+        if (route_prune) std::cerr << "Inkling route_prune " << kMiniRoutePrune << '\n';
         require_mini_calibrated_cli_slot(lowbit, decoder_.slot_bytes());
         if (kv_host_tail_rows != 0U)
             std::cerr << "kv_placement=device+mapped-host host_tail_rows=" << kv_host_tail_rows
@@ -338,6 +339,7 @@ inline void run_gate(const char* checkpoint, const Options& options, std::span<c
         return decoder;
     });
     auto& decoder = *resident;
+    if (mini_route_prune(options.tier)) std::cerr << "Inkling route_prune " << kMiniRoutePrune << '\n';
     std::cerr << "Inkling down_image " << mini_down_image_name(levers.down_image, mini_combine_image(options.tier)) << '\n';
     std::cerr << "Inkling prepared_round_fold "
               << mini_round_fold_name(levers.prepared_round_fold, mini_prepared_round_fold(options.tier)) << '\n';
@@ -609,6 +611,8 @@ int main(int argc, char** argv) {
         std::optional<ResolvedWeights> loaded;
         auto& weights = early.plan;
         const auto step_graphs = options.step_graphs.value_or(MiniResidentBackend::resolve_step_graphs());
+        const bool route_prune = mini_route_prune(options.tier);
+        require_mini_route_prune_decode(route_prune, options.generation.packed_decode);
         bool plain_program = false;  // the verifying route's one-row steps on the CUDA step program
 #if defined(STRIX_INKLING2_STEP_PROGRAM)
         const char* grouped_prepare = strix::envcfg::text("STRIX_INKLING_K1BIND");
@@ -684,7 +688,7 @@ int main(int argc, char** argv) {
                        controller_one_plane = mini_controller_one_plane(options.tier),
                        projected_bias = mini_attn_projected_bias(options.tier),
                        screened_head = mini_screened_head(options.tier),
-                       verify_rows = mini_speculation_verify_rows(mini_verify_rows(options.tier), speculating)](
+                       route_prune, verify_rows = mini_speculation_verify_rows(mini_verify_rows(options.tier), speculating)](
                           const serve::SerialGenerationLoad& load) {
             // The drafter loads only when this request may draft (the shared CLI's resolved mode, or SCL's lookahead
             // branches).
@@ -721,7 +725,7 @@ int main(int argc, char** argv) {
                 return std::make_unique<cli::DeviceCliDecoder>(load, step_graphs, loaded->plan.roles(), dspark,
                     moe_w4a4, combine_image, round_fold, narrow, controller_one_plane, projected_bias, screened_head,
                     verify_rows, std::move(lowbit), plain_program, dflash, block_arm.wins_ties, decode_split,
-                    options.tier.profile, mini_kv_form(options.kv), options.kv_host_tail_rows, sp3);
+                    options.tier.profile, mini_kv_form(options.kv), options.kv_host_tail_rows, sp3, route_prune);
             });
             const bool pack_declined = weight_options.governed_sp4 &&
                                        loaded->plan.head_storage != strix::weight::kSP4TWeightStorage;

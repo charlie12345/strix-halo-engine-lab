@@ -1,8 +1,13 @@
 #include "inkling2/inkling2_mini_resident_route.hpp"
+#include "inkling2/inkling2_mini_schedule.hpp"
 #include "inkling2/inkling2_mini_weight_options.hpp"
 #include "strix/env_arms.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cmath>
+#include <limits>
+#include <numeric>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -110,9 +115,9 @@ void test_controller_planes() {
 // The engine resolves the W4A4 row: an unbound table would ignore STRIX_INK_MOE_W4A4 at every prompt length.
 void test_row() {
     require(mini::kMiniProfile.table.size() == mini::kMiniLevers.size(), "Inkling lever table bound to the engine");
-    require(mini::kMiniProfile.table.size() == 21U,
+    require(mini::kMiniProfile.table.size() == 22U,
             "W4A4, down image, prepared round fold, narrow experts, controller planes, projected-bias, served route, "
-            "screened head, calibrated low-bit, verify rows, speculation, image recipe, block-candidate, three StrixPack rows, folded scale, rows-select, the SP4 fixed-table head and the CUDA decode split and FP8 prompt candidate");
+            "screened head, calibrated low-bit, verify rows, speculation, image recipe, block-candidate, three StrixPack rows, folded scale, rows-select, the SP4 fixed-table head, the CUDA decode split and the FP8 prompt and route-prune candidates");
     require(mini::kMiniLevers[11].name == mini::kMiniVisionRecipe, "image recipe sits before the block-candidate row");
     require(mini::kMiniLevers[12].name == strix::spec::kBlockDraftLever.name &&
                 mini::kMiniLevers[13].name == strix::weight::kAttentionHeadSP4Lever.name &&
@@ -126,6 +131,8 @@ void test_row() {
     require(split.name == mini::kMiniDecodeSplit && split.kind == profile::Kind::bit_changing &&
                 !split.ready[0] && split.ready[1] && !split.ready[2] && split.ready[3] && split.builtin == "0",
             "the CUDA decode split row: bit-changing, ready in FAST and TURBO only, builtin off");
+    require(std::ranges::any_of(mini::kMiniLevers, [](const auto& lever) { return lever.name == mini::kMiniRoutePrune; }),
+            "the route-prune candidate is bound to the engine");
     // The speculation row: exact, builtin auto (the default of every tier, legacy identity), off explicit.
     const auto speculation = std::ranges::find_if(mini::kMiniLevers, [](const profile::Lever& lever) {
         return lever.name == mini::kMiniSpeculation;
@@ -477,6 +484,8 @@ struct FakeDecoder {
     int image_calls = 0, screen_builds = 0;
     bool image = false, runs = true, fold = false, folds = true, projected = false, builds = true;
     unsigned verify = 0U, verifies = 2U;  // selected verify rows level; highest level this backend admits (0: declines)
+    bool prune = false;
+    void set_route_prune(bool selected) { prune = selected; }
     void set_attention_projected_bias(bool enabled) { projected = enabled; }
     bool set_prepared_round_fold(bool selected) { fold = selected; return selected && folds; }
     void set_moe_w4a4(strix::moe_core::grouped_w4a4::Activations a) { w4a4 = a; }
@@ -486,6 +495,91 @@ struct FakeDecoder {
     }
     unsigned set_verify_rows(unsigned selected) { verify = selected; return selected < verifies ? selected : verifies; }
 };
+
+void test_route_prune() {
+    namespace moe = strix::moe_core;
+    constexpr std::array<unsigned, 8> ids{26, 112, 3, 18, 91, 77, 8, 12};
+    constexpr std::array<float, 8> weights{0.03125F, 0.25F, 0.0625F, 0.125F, 0.03125F, 0.25F, 0.125F, 0.125F};
+    constexpr unsigned top_k = static_cast<unsigned>(ids.size());
+    float sum = 0.0F, kept = 0.0F;
+    require(moe::route_prune_keep(weights.data(), top_k, moe::parse_route_prune("topp0.625n"), sum, kept) == 0x2aU &&
+                sum == 1.0F && kept == 0.625F,
+            "top-p keeps the crossing slot and breaks ties by original slot");
+    require(moe::route_prune_keep(weights.data(), top_k, moe::parse_route_prune("cap6n"), sum, kept) == 0xeeU &&
+                sum == 1.0F && kept == 0.9375F,
+            "cap keeps the six largest weights");
+    require(moe::route_prune_keep(weights.data(), top_k, {}, sum, kept) == 0xffU && sum == kept,
+            "off keeps every original slot");
+    const auto resolve = [](profile::Name tier, const char* value, bool native = true) {
+        mini::MiniWeightOptions options;
+        options.tier = inputs(tier);
+        options.tier.env = [value](const char* key) -> const char* {
+            return std::strcmp(key, "STRIX_INK_ROUTE_PRUNE") == 0 ? value : nullptr;
+        };
+        return mini::resolve_mini_profile(options, native);
+    };
+    for (const auto tier : {profile::Name::standard, profile::Name::fast, profile::Name::turbo}) {
+        using Kind = mini::MiniAppendKind;
+        const auto incumbent = resolve(tier, nullptr);
+        const auto disabled = resolve(tier, "0");
+        require(!mini::mini_route_prune(incumbent) && !mini::mini_route_prune(disabled) &&
+                    incumbent.fingerprint() == disabled.fingerprint(),
+                "route prune is off by default and explicit off retains the identity");
+        bool selected = false;
+        try {
+            const auto candidate = resolve(tier, "1");
+            FakeDecoder decoder;
+            (void)mini::configure_mini_decoder(decoder, candidate);
+            selected = decoder.prune;
+            require(selected && candidate.fingerprint() != incumbent.fingerprint(),
+                    "an explicit route-prune candidate reaches the decoder with a distinct identity");
+        } catch (const std::invalid_argument&) {
+            require(tier != profile::Name::turbo, "TURBO admits the explicit route-prune candidate");
+        }
+        require(selected == (tier == profile::Name::turbo), "EXACT and FAST cannot enable route pruning");
+        for (const auto kind : {Kind::prefill, Kind::decode, Kind::verify}) {
+            unsigned pruned_visits = 0U;
+            for (const auto visit : mini::mini_schedule()) {
+                auto actual_ids = ids;
+                auto actual_weights = weights;
+                const auto prune = mini::mini_route_prune_for_visit(selected, kind, visit.logical_layer);
+                const bool expect_prune = selected && kind != Kind::prefill && mini::is_core(visit.physical_layer) &&
+                                          visit.pass + 1U == mini::kCorePasses;
+                require(prune.active() == expect_prune, "only decode and verify visits of the final core pass prune");
+                if (!prune.active()) {
+                    require(std::memcmp(actual_weights.data(), weights.data(), sizeof(weights)) == 0 &&
+                                std::memcmp(actual_ids.data(), ids.data(), sizeof(ids)) == 0,
+                            "unpruned visits keep IDs and weights bitwise");
+                    continue;
+                }
+                ++pruned_visits;
+                const auto cap = mini::kMiniRoutePruneKeep;
+                require(moe::route_prune_pack_cap(ids.data(), weights.data(), top_k, cap, prune,
+                                                 actual_ids.data(), actual_weights.data()),
+                        "pack the cap into disjoint arrays");
+                constexpr std::array<unsigned, 6> expected{112, 3, 18, 77, 8, 12};
+                require(cap == expected.size() && std::equal(expected.begin(), expected.end(), actual_ids.begin()),
+                        "packed IDs preserve original slot order");
+                require(std::abs(std::accumulate(actual_weights.begin(), actual_weights.begin() + cap, 0.0F) - sum) <
+                            1.0e-6F && actual_weights[0] == weights[1] * (sum / 0.9375F),
+                        "renorm restores the pre-prune weight mass");
+            }
+            require(pruned_visits == (selected && kind != Kind::prefill ? mini::MiniLayers::core_width : 0U),
+                    "visit-range coverage");
+        }
+    }
+    bool host_refused = false;
+    try { (void)resolve(profile::Name::turbo, "1", false); } catch (const std::invalid_argument&) { host_refused = true; }
+    require(host_refused, "the host model cannot advertise the device route-prune identity");
+
+    auto invalid = weights;
+    invalid.back() = std::numeric_limits<float>::infinity();
+    auto packed_ids = ids;
+    auto packed_weights = weights;
+    require(!moe::route_prune_pack_cap(ids.data(), invalid.data(), top_k, mini::kMiniRoutePruneKeep,
+                                      moe::parse_route_prune("cap6n"), packed_ids.data(), packed_weights.data()),
+            "packing fails for an invalid weight sum");
+}
 
 void test_configure() {
     mini::MiniWeightOptions options;
@@ -1100,6 +1194,7 @@ int main() {
         test_combine_image();
         test_controller_planes();
         test_configure();
+        test_route_prune();
         test_round_fold_admission();
         test_projected_bias();
         test_verify_rows();

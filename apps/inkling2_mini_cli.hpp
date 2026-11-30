@@ -285,10 +285,13 @@ inline CudaStepRoute resolve_cuda_step_route(const Options& options, const StepP
               {.verifier = true, .taps = true, .sampling = sampled, .sampled_verifier = sampled})
         : std::nullopt;
     const bool verifying = verifying_route == CudaDecoder::resident;
+    const bool route_prune = mini_route_prune(options.tier);
+    if (route_prune && program_options.requested)
+        throw std::invalid_argument("STRIX_INK_ROUTE_PRUNE=1 requires the CUDA resident decoder");
     // E1 handles both packed and grouped decode. Its backend resolves the
     // K1 projection batch and the eager fallback for tapped recipes.
-    const bool program = verifying_route ? *verifying_route == CudaDecoder::program :
-                         program_options.requested || (has_decode && !options.step_graphs);
+    const bool program = !route_prune && (verifying_route ? *verifying_route == CudaDecoder::program :
+                         program_options.requested || (has_decode && !options.step_graphs));
     if (!program) {
         if (!program_options.epilogue_fusion)
             throw std::invalid_argument("--no-epilogue-fusion requires the CUDA step program");
@@ -297,7 +300,8 @@ inline CudaStepRoute resolve_cuda_step_route(const Options& options, const StepP
         // q52c (RTX, 11-26): plain prose rows ran 101.5 tok/s on the step program vs 91.7 on the resident auto route; the
         // step program needs BF16 weights and no route tap, like its own route.
         return {false, requested_mode, {},
-                verifying && storage == weight::kBf16WeightStorage && !resident_k1 && !options.gate_order_null};
+                verifying && storage == weight::kBf16WeightStorage && !resident_k1 && !options.gate_order_null &&
+                    !route_prune};
     }
     require_mini_expert_consumer(options.tier, false);
     if (options.gate_order_null)

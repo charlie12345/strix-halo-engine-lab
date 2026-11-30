@@ -38,6 +38,14 @@ route_scale = 8.0
 gate_softcap = 4.0
 up_softcap = 25.0
 
+# Explicit TURBO decode/verify candidate, pending its own gate v2 and timing.
+# Zero-based logical visits in the last pass through the repeated core.
+[moe.route_prune]
+first_visit = 30
+end_visit = 42
+keep = 6
+renorm = true
+
 [weights.role]
 attention = "bf16"
 head = "bf16"
@@ -167,13 +175,9 @@ levers = "exact"
 [presets.fast]
 levers = "fast"
 
-# Under a preset the TURBO column of the shared engine is not forwarded off HIP (CUDA keeps the FAST levers).
+# Both backends resolve the native TURBO column. Its automatic rows still require a
+# quality and timing receipt for the selected device and regime.
 [presets.turbo]
-levers = "fast"
-
-# The HIP engine resolves its TURBO column (include/strix/profiles/inkling2_mini.hpp): the FAST levers plus the
-# prefill ladder rows with a measured gain (the CLI and the server select the same class per prompt).
-[presets.turbo.hip]
 levers = "turbo"
 
 # Multi-device placement, resolved by the shared profile resolver (strix-serve --model inkling2-mini --device-count N, strix-router

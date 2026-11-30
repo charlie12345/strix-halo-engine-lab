@@ -627,7 +627,8 @@ struct MiniDecoderLevers {
 template <class Decoder>
 MiniDecoderLevers configure_mini_decoder(Decoder& decoder, moe_core::grouped_w4a4::Activations moe_w4a4,
                                          bool combine_image, bool prepared_round_fold, bool attn_projected_bias,
-                                         bool screened_head, unsigned verify_rows) {
+                                         bool screened_head, unsigned verify_rows, bool route_prune) {
+    decoder.set_route_prune(route_prune);
     decoder.set_moe_w4a4(moe_w4a4);
     decoder.set_attention_projected_bias(attn_projected_bias);
     MiniDecoderLevers levers;
@@ -646,7 +647,7 @@ template <class Decoder>
 MiniDecoderLevers configure_mini_decoder(Decoder& decoder, const profile::Resolution& tier) {
     return configure_mini_decoder(decoder, mini_moe_w4a4_class(tier), mini_combine_image(tier),
                                   mini_prepared_round_fold(tier), mini_attn_projected_bias(tier),
-                                  mini_screened_head(tier), mini_verify_rows(tier));
+                                  mini_screened_head(tier), mini_verify_rows(tier), mini_route_prune(tier));
 }
 
 // The expert operand class a run on `backend` ("hip", "cuda") executes. The NVFP4 W4A4 classes run on the CUDA backend only
@@ -785,6 +786,8 @@ inline profile::Resolution resolve_mini_profile(const MiniWeightOptions& options
     static_cast<void>(mini_attn_projected_bias(tier));
     static_cast<void>(mini_screened_head(tier));
     static_cast<void>(mini_verify_rows(tier));
+    if (mini_route_prune(tier) && !native_execution)
+        throw std::invalid_argument("STRIX_INK_ROUTE_PRUNE=1 requires native Inkling execution");
     mini_defer_vision_recipe(tier);  // image input only: re-admitted and checked by the image opener
     require_mini_expert_consumer(tier, native_execution);
     static_cast<void>(mini_controller_one_plane(tier));

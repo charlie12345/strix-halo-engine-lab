@@ -95,6 +95,12 @@ inline constexpr std::int64_t expert_tile_capacities[] = {16, 32, 48};
 inline constexpr double gate_softcap = 0x1p+2 /* 4 */;
 inline constexpr std::int64_t grouped_decode_min_slots = 16;
 inline constexpr std::int64_t mxfp8_first = 20;
+namespace route_prune {
+inline constexpr std::int64_t end_visit = 42;
+inline constexpr std::int64_t first_visit = 30;
+inline constexpr std::int64_t keep = 6;
+inline constexpr bool renorm = true;
+} // namespace route_prune
 inline constexpr double route_scale = 0x1p+3 /* 8 */;
 inline constexpr double up_softcap = 0x1.9p+4 /* 25 */;
 } // namespace moe
@@ -126,10 +132,7 @@ namespace fast {
 inline constexpr std::string_view levers = "fast";
 } // namespace fast
 namespace turbo {
-namespace hip {
 inline constexpr std::string_view levers = "turbo";
-} // namespace hip
-inline constexpr std::string_view levers = "fast";
 } // namespace turbo
 } // namespace presets
 namespace quality {

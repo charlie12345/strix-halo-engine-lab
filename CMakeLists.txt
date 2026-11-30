@@ -968,6 +968,15 @@ if(BUILD_TESTING)
     target_link_libraries(strix-kv-precision-tests PRIVATE strix_serve_config)
     strix_target_warnings(strix-kv-precision-tests)
     add_test(NAME strix-kv-precision-tests COMMAND strix-kv-precision-tests)
+    # KV form registry of every engine x backend (strix/session/kv_form_matrix.hpp) and the shared row codec
+    # (strix/attn/kv_row_forms.hpp): round trip, read == reference within bound, EXACT unchanged, kKvCaps drift guard.
+    add_executable(strix-kv-form-matrix-tests tests/kv_form_matrix_tests.cpp)
+    target_include_directories(strix-kv-form-matrix-tests PRIVATE include src)
+    target_compile_features(strix-kv-form-matrix-tests PRIVATE cxx_std_20)
+    target_link_libraries(strix-kv-form-matrix-tests PRIVATE strix_serve_config strix_model_description)
+    strix_target_warnings(strix-kv-form-matrix-tests)
+    add_test(NAME strix-kv-form-matrix-tests COMMAND strix-kv-form-matrix-tests)
+    set_tests_properties(strix-kv-form-matrix-tests PROPERTIES LABELS "cpu;attn")
 
     # Streamed-expert run epochs (both CUDA DS41 expert providers): run counters frozen at end_run, idle preload apart.
     add_executable(strix-expert-stream-epoch-tests tests/expert_stream_epoch_tests.cpp)

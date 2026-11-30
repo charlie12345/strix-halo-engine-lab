@@ -11,7 +11,7 @@
 // src/prompt_terminal_diagnostics.cpp; include/strix/session/checkpoint_io.hpp;
 // src/session/checkpoint_io.cpp. The recursive session scope detects the last
 // two additions; extending the audit's other exact scopes is separate work.
-{"CMakeLists.txt", 0x245b4a2c7c1526feULL},
+{"CMakeLists.txt", 0x19fc031cec0cf925ULL},
 {"apps/minimax_layercut.inc", 0x4c020cb719cb69b5ULL},
 {"apps/minimax_rank_main.cpp", 0xb37789e2c2fc3d5fULL},
 {"apps/minimax_serve_main.cpp", 0x4b49e8a471a0156cULL},
@@ -91,7 +91,7 @@
 {"include/strix/session/stream_readback.hpp", 0x5b1b9d766584296bULL},
 {"include/strix/spec/block/block_drafter.hpp", 0x5bed451c91c38cf9ULL},
 {"include/strix/spec/draft/drafter_discovery.hpp", 0xf68692918248568eULL},
-{"include/strix/spec/draft/speculation_default.hpp", 0x894bf501d768775fULL},
+{"include/strix/spec/draft/speculation_default.hpp", 0x54810babf4ae3092ULL},
 {"include/strix/spec/lane/lane_speculation.hpp", 0x44049132cc74ece9ULL},
 {"include/strix/spec/lane/propose_round.hpp", 0x2f6e297664cbfc4dULL},
 {"include/strix/spec/lookup/consensus_copy.hpp", 0x291d8a5b42c5d8bdULL},
@@ -136,7 +136,7 @@
 {"src/cuda/models/minimax/mm_rtx_weights.cpp", 0x6b3d0433e41315e9ULL},
 {"src/cuda/models/minimax/mm_rtx_weights.hpp", 0x443da877ca24bdecULL},
 {"src/cuda/models/minimax/ptxas.bat", 0x1bed18cc1bcf4a37ULL},
-{"src/dist_communicator.cpp", 0xe3942d21046e645bULL},
+{"src/dist_communicator.cpp", 0x6a7ccc2774712061ULL},
 {"src/dspark_common/markov_cand_kernels.hpp", 0xd186ac15adad6c98ULL},
 {"src/dspark_common/tap_mean_device.hpp", 0x18d17fdbcf126b0cULL},
 {"src/ernie/hip/dspark/ernie_dspark_binding.hpp", 0x5c3a06a57e1349efULL},

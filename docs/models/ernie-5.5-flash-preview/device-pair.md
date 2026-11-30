@@ -51,6 +51,12 @@ the same `--ctx` and `--slots` values and run the same build.
 
 Each slot has its own attention history. The two ranks interleave passes across
 slots using shared weights and scratch. A forward uses rows from one request.
+When several requests decode one row each, rank 0 runs the next request's
+layers while rank 1 runs the previous one (shared lane overlap,
+`include/strix/pair/lane_overlap.hpp`). Each request still runs the same rows
+on its own state, so its tokens do not change. Requests that sample or feed the
+model drafter run one at a time. Set `STRIX_PAIR_LANE_OVERLAP=0` on rank 0 to
+run every request one at a time.
 The model drafter uses slot 0 when it is the only live request. Set
 `STRIX_MTP=0` on both ranks for target-only decoding or pass `--no-mtp`.
 

@@ -3,6 +3,8 @@
 #include "dspark_common/ernie_dspark_binding.hpp"
 #include "ernie/serve/session_service.hpp"
 #include "strix/ernie/pair_speculation.hpp"
+#include "strix/env_flags.hpp"
+#include "strix/pair/lane_overlap.hpp"
 #include "strix/pair/link.hpp"
 
 #include <algorithm>
@@ -82,11 +84,16 @@ public:
                       std::span<std::uint32_t> top) {
         if (failed_) throw std::runtime_error("ernie serve: pair link aborted");
         score_lanes_.assign(lanes.begin(), lanes.end());
-        for (std::size_t row = 0; row < lanes.size(); ++row) {
-            const auto lane = lanes[row];
-            rank_.select_slot(lane);
-            lanes_.at(lane).slot.value().decode_slots(lanes.subspan(row, 1U), ids.subspan(row, 1U), top.subspan(row, 1U));
-        }
+        // Shared two-stage lane overlap: rank 0 runs lane row+1 while rank 1 runs lane row (same rows and lane state
+        // as one lane alone, so the ids are unchanged). STRIX_PAIR_LANE_OVERLAP=0 keeps the serial loop.
+        const auto slot = [&](std::size_t row) -> Slot& {
+            rank_.select_slot(lanes[row]);
+            return lanes_.at(lanes[row]).slot.value();
+        };
+        (void)::strix::pair::overlap_two_stage_lanes(
+            lanes.size(), [&](std::size_t row) { slot(row).issue_decode(ids.subspan(row, 1U)); },
+            [&](std::size_t row) { slot(row).finish_decode(ids.subspan(row, 1U), top.subspan(row, 1U)); },
+            [&](std::size_t row) { return lanes_.at(lanes[row]).slot.value().decode_overlappable(); }, lane_overlap_);
     }
     void release_slot(std::uint32_t lane) {
         auto& slot = lanes_.at(lane).slot;
@@ -117,6 +124,7 @@ private:
     std::string mode_;
     std::vector<Lane> lanes_;
     std::vector<std::uint32_t> score_lanes_;
+    bool lane_overlap_ = envcfg::flag("STRIX_PAIR_LANE_OVERLAP", true);
     unsigned chats_ = 0;
     bool failed_ = false;
 };

@@ -4,6 +4,7 @@
 // refusal of a prompt at the context limit, the prompt windows of the shared layer pipeline, and the single option parser /
 // resolver.
 #include "strix/ernie/pair_speculation.hpp"
+#include "strix/pair/lane_overlap.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -280,7 +281,9 @@ std::vector<std::uint32_t> expected(std::vector<std::uint32_t> prompt, unsigned 
     return ids;
 }
 
-void interleaved_cohort() {
+// overlap: the serve binding's form (strix/pair/lane_overlap.hpp): lane i+1 is issued before lane i's id is read when
+// lane i is overlappable (greedy; the odd lanes here), the follower serves the commands in arrival order.
+void interleaved_cohort(bool overlap) {
     constexpr std::uint32_t lanes = 8U, period = 31U;
     using Slot = pr::PairSlot<LeadDevice, MemLink>;
     Pair p({}, period, lanes);
@@ -298,11 +301,21 @@ void interleaved_cohort() {
         last[lane] = slots[lane]->prefill_slot_first(lane, prompt, true);
         check(last[lane] == lane + 2U, "cohort prefill returns each lane's first id");
     }
+    std::size_t overlapped = 0;
     for (std::uint32_t round = 0; round < 4U; ++round) {
+        std::array<std::uint32_t, lanes> tops{}, ids{};
+        overlapped += strix::pair::overlap_two_stage_lanes(
+            lanes,
+            [&](std::size_t lane) {
+                ids[lane] = last[lane];
+                slots[lane]->issue_decode(std::span(ids).subspan(lane, 1U));
+            },
+            [&](std::size_t lane) {
+                slots[lane]->finish_decode(std::span(ids).subspan(lane, 1U), std::span(tops).subspan(lane, 1U));
+            },
+            [&](std::size_t lane) { return slots[lane]->decode_overlappable(); }, overlap);
         for (std::uint32_t lane = 0; lane < lanes; ++lane) {
-            std::uint32_t top = 0U;
-            const std::array ids{last[lane]};
-            slots[lane]->decode_slots(std::span(&lane, 1U), ids, std::span(&top, 1U));
+            const std::uint32_t top = tops[lane];
             check(top == lane + round + 3U, "interleaved verify uses the lane's position and id");
             if (requests[lane].final_logits) {
                 std::vector<float> logits(kVocab);
@@ -312,6 +325,8 @@ void interleaved_cohort() {
             last[lane] = top;
         }
     }
+    // Odd lanes are greedy (overlappable); lanes 1, 3 and 5 are followed by another lane: 3 per round.
+    check(overlapped == (overlap ? 3U * 4U : 0U), "greedy lanes overlap, sampled lanes run serially");
     for (std::uint32_t lane = 0; lane < lanes; ++lane) slots[lane]->release_slot(lane);
     // Reuse one lane after all previous requests have ended, with a different prompt length.
     const std::vector<std::uint32_t> fresh{28U};
@@ -732,7 +747,8 @@ void options() {
 int main() {
     try {
         greedy_and_reset();
-        interleaved_cohort();
+        interleaved_cohort(false);
+        interleaved_cohort(true);
         stop_context_cancel();
         windowed_prompt();
         windows_and_identity();

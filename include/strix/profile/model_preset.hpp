@@ -19,6 +19,10 @@ struct ModelPreset {
     multi_device::Decision placement;   // also config["multi_device"]
     std::string weights_pack{};         // presets.turbo[.backend].weights_pack: resident pack beside the model
     std::string loop{};                 // presets.quality.loop: the quality profile's --loop cell (empty: auto)
+    // presets.turbo[.backend].weights_groups / weights_keep_layers: the qualified selection inside weights_pack (tensor
+    // groups converted, blocks kept at the source width). Projected only beside the preset pack (empty: the pack as is).
+    std::string weights_groups{};
+    std::string weights_keep_layers{};
 
     void append_options(std::vector<std::string>& args) const;
 };

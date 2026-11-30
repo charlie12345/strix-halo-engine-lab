@@ -2,7 +2,10 @@
 #include "strix/turbo.hpp"
 
 #include <algorithm>
+#include <cstdlib>
+#include <tuple>
 #include <type_traits>
+#include <utility>
 
 namespace strix::profile {
 namespace {
@@ -100,6 +103,7 @@ ModelPreset resolve_model_preset(const model_description::ModelDescription& desc
     auto column = requested;
     std::string kv = "resolver";
     std::string weights_pack;  // a calibrated pack resident beside the model (TURBO only)
+    std::string weights_groups, weights_keep_layers;  // the qualified selection inside that pack
     std::string loop;          // presets.quality.loop: the depth cell of the quality profile
     if (requested == Name::quality && (!presets || !description.find(path)))
         throw std::invalid_argument("the model declares no quality profile (" + path + ")");
@@ -113,6 +117,9 @@ ModelPreset resolve_model_preset(const model_description::ModelDescription& desc
                 if (key == "levers") column = parse_tier(setting(item, std::string(field) + ".levers"));
                 else if (key == "kv") kv = setting(item, std::string(field) + ".kv");
                 else if (key == "weights_pack") weights_pack = setting(item, std::string(field) + ".weights_pack");
+                else if (key == "weights_groups") weights_groups = setting(item, std::string(field) + ".weights_groups");
+                else if (key == "weights_keep_layers")
+                    weights_keep_layers = setting(item, std::string(field) + ".weights_keep_layers");
                 else if (key == "loop" && requested == Name::quality) loop = setting(item, std::string(field) + ".loop");
                 else if (base && (key == "hip" || key == "cuda")) (void)table(item, key);
                 else throw std::invalid_argument("unknown preset field: " + std::string(field) + "." + key);
@@ -134,6 +141,14 @@ ModelPreset resolve_model_preset(const model_description::ModelDescription& desc
         throw std::invalid_argument(path + ".kv must be resolver, native or fp8");
     if (!weights_pack.empty() && (requested != Name::turbo || weights_pack.find_first_of("/\\") != std::string::npos))
         throw std::invalid_argument(path + ".weights_pack is a file name beside the model, in the turbo preset only");
+    for (const auto& [name, value] : {std::pair<std::string_view, const std::string&>{"weights_groups", weights_groups},
+                                      {"weights_keep_layers", weights_keep_layers}}) {
+        if (value.empty()) continue;
+        if (weights_pack.empty())
+            throw std::invalid_argument(path + "." + std::string(name) + " selects inside weights_pack and needs one");
+        if (value.find_first_not_of("abcdefghijklmnopqrstuvwxyz_0123456789,-") != std::string::npos)
+            throw std::invalid_argument(path + "." + std::string(name) + " must be a comma list (got '" + value + "')");
+    }
 
     Json storage_policy = Json::Object{{"policy", kv}};
     if (const auto* storage = description.find("presets.native_kv"))
@@ -155,9 +170,11 @@ ModelPreset resolve_model_preset(const model_description::ModelDescription& desc
     decision.legacy = multi_device::legacy_overrides(policy);
     config.set("multi_device", decision.json(policy, query));
     if (!weights_pack.empty()) config.set("weights_pack", weights_pack);
+    if (!weights_groups.empty()) config.set("weights_groups", weights_groups);
+    if (!weights_keep_layers.empty()) config.set("weights_keep_layers", weights_keep_layers);
     if (requested == Name::quality) config.set("loop", loop.empty() ? "auto" : loop);
     return {requested, column, std::move(kv), std::move(config), std::move(decision), std::move(weights_pack),
-            std::move(loop)};
+            std::move(loop), std::move(weights_groups), std::move(weights_keep_layers)};
 }
 
 ModelPreset resolve_replica_router(const model_description::ModelDescription& description, std::optional<Name> tier,
@@ -233,6 +250,17 @@ void ModelPreset::append_options(std::vector<std::string>& args) const {
         !has(turbo::kBitsOption) && !has(turbo::kPackOption) && !has(turbo::kProfilePackOption)) {
         args.emplace_back(turbo::kProfilePackOption);
         args.push_back(weights_pack);
+        // The pack's qualified selection travels with it (the engine's onfly sub-switches, strix/onfly_i4.hpp); a
+        // switch the request already sets (option or environment) wins, as for the pack itself.
+        for (const auto& [option, env, value] :
+             {std::tuple<std::string_view, const char*, const std::string&>{"--turbo-onfly-groups",
+                                                                             "STRIX_TURBO_ONFLY_GROUPS", weights_groups},
+              {"--turbo-onfly-keep-layers", "STRIX_TURBO_ONFLY_KEEP_LAYERS", weights_keep_layers}}) {
+            const char* set = std::getenv(env);
+            if (value.empty() || has(option) || (set && *set)) continue;
+            args.emplace_back(option);
+            args.push_back(value);
+        }
     }
 }
 

@@ -779,18 +779,25 @@ template <class Site, unsigned Outs, unsigned Per> struct CoefProducer {
 // Producer of the 4-output VOPD kernels with Waves = 4, 2 or 1 waves per block: lane L
 // of wave w decodes features 8L..8L+7 of outputs w * G .. w * G + G - 1 (G = 4 / Waves),
 // so every weight row pointer stays wave-uniform; same slots as CoefProducer.
-template <class Site, unsigned Waves> struct VopdProducer {
+// Q6: the segments hold Q6P32 copies (q6_site): the 8 codes and the scale of the same
+// features come from the copy's group (q6p::load_group / codes8), so the coefficients,
+// the FMAs and the tree are those of the Q8_0 form over the copy's values.
+template <class Site, unsigned Waves, bool Q6 = false> struct VopdProducer {
     static constexpr unsigned G = 4U / Waves;
     struct Fetch { unsigned scale[G]; std::uint64_t codes[G]; };
-    const unsigned char* pw[G];
+    std::conditional_t<Q6, q6p::Row, const unsigned char*> pw[G];
     unsigned po, pf;
     std::uint32_t width;
     __device__ __forceinline__ void init(const Site& site, std::uint32_t g, unsigned wave, unsigned lane) {
         po = wave * G; pf = 8U * lane; width = site.width;
 #pragma unroll
         for (unsigned j = 0; j < G; ++j) {
-            unsigned m; std::uint32_t row;
-            pw[j] = segment_row(site.segments, min(g * 4U + po + j, site.outputs - 1U), width, m, row);
+            const std::uint32_t out = min(g * 4U + po + j, site.outputs - 1U);
+            if constexpr (Q6) pw[j] = q6p::uniform(segment_row_q6(site.segments, out, width));
+            else {
+                unsigned m; std::uint32_t row;
+                pw[j] = segment_row(site.segments, out, width, m, row);
+            }
         }
     }
     __device__ __forceinline__ Fetch fetch(std::uint32_t k) const {
@@ -798,7 +805,11 @@ template <class Site, unsigned Waves> struct VopdProducer {
         Fetch result;
 #pragma unroll
         for (unsigned j = 0; j < G; ++j) {
-            ::strix::weight::hip::Q8RowsSource::load(pw[j],f,result.scale[j],result.codes[j]);
+            if constexpr (Q6) {
+                const auto group = q6p::load_group(pw[j], f);
+                result.scale[j] = group.scale;
+                result.codes[j] = q6p::codes8(group.qs, group.qh, q6p::shift_of(f));
+            } else ::strix::weight::hip::Q8RowsSource::load(pw[j],f,result.scale[j],result.codes[j]);
         }
         return result;
     }
@@ -814,7 +825,7 @@ template <class Site, unsigned Waves> struct VopdProducer {
         }
     }
 };
-template <class Site, unsigned Outs, unsigned Sub, unsigned W, bool Vopd>
+template <class Site, unsigned Outs, unsigned Sub, unsigned W, bool Vopd, bool Q6 = false>
 __global__ __launch_bounds__((32U * coef_waves<Site, Sub, W>())) void project_wide_rows_coef_kernel(Site site) {
     using Input = typename Site::Input;
     constexpr unsigned Rows = Site::rows, Batches = Rows / Sub, Waves = coef_waves<Site, Sub, W>(), Threads = 32U * Waves;
@@ -822,7 +833,8 @@ __global__ __launch_bounds__((32U * coef_waves<Site, Sub, W>())) void project_wi
     static_assert((Rows > 8U || Vopd) && Rows % Sub == 0U && Batches % Waves == 0U && Pairs <= 32U);
     static_assert(Vopd || Per == 2U || Per == 4U || Per == 8U, "each thread decodes 2, 4 or 8 coefficients per chunk");
     static_assert(!Vopd || (Outs == 4U && Sub == 4U && fused_fma_of<Site>()));
-    using Producer = std::conditional_t<Vopd, VopdProducer<Site, Waves>, CoefProducer<Site, Outs, (Per < 2U ? 2U : Per > 8U ? 8U : Per)>>;
+    static_assert(!Q6 || Vopd, "Q6P32 copies: VOPD producer only");
+    using Producer = std::conditional_t<Vopd, VopdProducer<Site, Waves, Q6>, CoefProducer<Site, Outs, (Per < 2U ? 2U : Per > 8U ? 8U : Per)>>;
     __shared__ float4 coef[2][Outs * 64U];
     const unsigned lane = threadIdx.x & 31U, wave = uniform(threadIdx.x / 32U);
     const std::uint32_t width = site.width, chunks = (width + 255U) / 256U, full = width / 256U;
@@ -1912,9 +1924,11 @@ template <class Site> void launch(const Site& site, bool a8, hipStream_t stream,
     const auto groups_for = [&](unsigned outs, unsigned waves) { return ((site.outputs + outs - 1U) / outs + waves - 1U) / waves; };
     // Q6P32 copies are looked up only on the project_rows_kernel paths (the VOPD and wide
     // kernels keep the Q8_0 tensors; the bits are the same either way for an exact copy).
-    // A lossy copy replaces the tensor at <= 8 rows: the VOPD windows below are then not taken
-    // (q6_lossy_site), so every row count of the decode regime reads the copy.
+    // A lossy copy replaces the tensor at <= 8 rows (q6_lossy_site): the FP32 VOPD windows below
+    // then read the copy (VopdProducer Q6), the others take project_rows_kernel over it, so every
+    // row count of the decode regime reads the copy.
     Site q6;
+    [[maybe_unused]] const bool lossy = Site::rows <= 8U && q6_lossy_site(site) && q6_site(site, q6);
     // Verify windows of 4 and 8 rows: the 4-output x 4-row VOPD kernels with 1 or 2 waves per
     // block. Default: FP32 inputs of width >= 1024 (GDN and QSA output projections), which are
     // compute-bound at T = 4/8. BF16 inputs are at DRAM bandwidth there and the staged
@@ -1922,18 +1936,18 @@ template <class Site> void launch(const Site& site, bool a8, hipStream_t stream,
     // they take VOPD only with STRIX_Q8_ROWS_VOPD=2. STRIX_Q8_ROWS_VOPD=0 disables both; the
     // A8 path is unaffected.
     if constexpr (fused_fma_of<Site>() && (Site::rows == 4U || Site::rows == 8U)) {
-        if (!a8 && narrow_vopd() != 0U && !q6_lossy_site(site)) {
+        if (!a8 && narrow_vopd() != 0U) {
             constexpr unsigned waves = Site::rows / 4U;
             const unsigned blocks = (site.outputs + 3U) / 4U;
             if constexpr (sizeof(typename Site::Input) == 2U) {
-                if (narrow_vopd() == 2U) {
+                if (narrow_vopd() == 2U && !lossy) {
                     constexpr auto kernel = project_wide_rows_vopd_bf16_kernel<Site>;
                     start(kernel, blocks, 32U * waves, 0U, site);
                     return;
                 }
             } else if (site.width >= narrow_fp32_min_width()) {
-                constexpr auto kernel = project_wide_rows_coef_kernel<Site, 4U, 4U, 4U, true>;
-                start(kernel, blocks, 32U * waves, 0U, site);
+                if (lossy) start(project_wide_rows_coef_kernel<Site, 4U, 4U, 4U, true, true>, blocks, 32U * waves, 0U, q6);
+                else start(project_wide_rows_coef_kernel<Site, 4U, 4U, 4U, true>, blocks, 32U * waves, 0U, site);
                 return;
             }
         }
@@ -1942,11 +1956,11 @@ template <class Site> void launch(const Site& site, bool a8, hipStream_t stream,
     // last row read again for the missing rows, never stored); it also replaces the stepped kernel there.
     // STRIX_Q8_ROWS_VOPD=0 disables this with the 4/8-row path.
     if constexpr (fused_fma_of<Site>() && sizeof(typename Site::Input) == 4U && (Site::rows == 6U || Site::rows == 7U)) {
-        if (!a8 && narrow_vopd() != 0U && site.width >= std::max(kPaddedMinWidth, narrow_fp32_min_width()) &&
-            !q6_lossy_site(site)) {
+        if (!a8 && narrow_vopd() != 0U && site.width >= std::max(kPaddedMinWidth, narrow_fp32_min_width())) {
             PaddedRows<Site, 8U> padded{};
-            static_cast<Site&>(padded) = site;
-            start(project_wide_rows_coef_kernel<PaddedRows<Site, 8U>, 4U, 4U, 4U, true>, (site.outputs + 3U) / 4U, 64U, 0U, padded);
+            static_cast<Site&>(padded) = lossy ? q6 : site;
+            if (lossy) start(project_wide_rows_coef_kernel<PaddedRows<Site, 8U>, 4U, 4U, 4U, true, true>, (site.outputs + 3U) / 4U, 64U, 0U, padded);
+            else start(project_wide_rows_coef_kernel<PaddedRows<Site, 8U>, 4U, 4U, 4U, true>, (site.outputs + 3U) / 4U, 64U, 0U, padded);
             return;
         }
     }

@@ -11,7 +11,7 @@
 // src/prompt_terminal_diagnostics.cpp; include/strix/session/checkpoint_io.hpp;
 // src/session/checkpoint_io.cpp. The recursive session scope detects the last
 // two additions; extending the audit's other exact scopes is separate work.
-{"CMakeLists.txt", 0x671cd4606c052087ULL},
+{"CMakeLists.txt", 0x6253211bbdf4d4d4ULL},
 {"apps/minimax_layercut.inc", 0x4c020cb719cb69b5ULL},
 {"apps/minimax_rank_main.cpp", 0xe90a60fa9b32f4a7ULL},
 {"apps/minimax_serve_main.cpp", 0x4b49e8a471a0156cULL},
@@ -258,7 +258,7 @@
 {"src/moe_core/grouped_core.hpp", 0xf5947683f07877daULL},
 {"src/moe_core/grouped_dispatch.hpp", 0x78a2a5e4a75c73c4ULL},
 {"src/moe_core/grouped_f16.hpp", 0xa544f9e95b00a5f1ULL},
-{"src/moe_core/grouped_f16_skew.hpp", 0x40a6b02bce264159ULL},
+{"src/moe_core/grouped_f16_skew.hpp", 0x865d85440b4c04adULL},
 {"src/moe_core/grouped_integer_decode.hpp", 0xc99bf303c5820a48ULL},
 {"src/moe_core/grouped_iu4a4.hpp", 0x34a6fa65b7b6bb2fULL},
 {"src/moe_core/grouped_iu4a4_contract.hpp", 0x80b5cfedaaa32887ULL},
@@ -376,6 +376,7 @@
 {"src/xport/pair_device_link.hpp", 0xfaa72dcf8f342cb1ULL},
 {"src/xport/row_fold.hpp", 0x98aa973c89eb0872ULL},
 {"src/xport/row_slabs.hpp", 0x08e45a62635209f3ULL},
+{"src/xport/run_ahead.cpp", 0x5b347f8347ee56e7ULL},
 {"src/xport/small_progress.hpp", 0x93e3cbdff5892db8ULL},
 {"src/xport/split_frame.hpp", 0xa159917541eb2a64ULL},
 {"src/xport/staging.hpp", 0x8d7ac900d9b462ebULL},

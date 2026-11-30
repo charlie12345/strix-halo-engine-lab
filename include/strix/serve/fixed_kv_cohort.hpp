@@ -714,6 +714,14 @@ private:
         { decoder.max_mixed_rows() } -> std::convertible_to<std::uint32_t>;
         { decoder.max_slot_window() } -> std::convertible_to<std::uint32_t>;
     };
+    // A mixed pass may keep its full packed score rows for one-row consumers.
+    // This also leaves the plain decode and the dedicated lone window in place.
+    static constexpr bool kMixedScoreReads = kMixed && kReadsLogits &&
+        requires(Decoder& decoder, const Decoder& view, std::span<const SlotRows> lanes,
+                 std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top) {
+            { view.mixed_slot_scores_supported() } -> std::convertible_to<bool>;
+            decoder.stage_slot_rows(lanes, tokens, top, bool{});
+        };
     // Backends with readable final rows in their staged pass can commit every
     // lane together, including one-row sampled and plain lanes.
     static constexpr bool kStageWholeRound = kMixed && requires(const Decoder& decoder) {
@@ -812,6 +820,11 @@ private:
                 for (std::size_t group = 0; group < windows_.size(); ++group)
                     if (windows_[group].lane == lane) return static_cast<std::uint32_t>(group);
             } else {
+                if constexpr (kMixedScoreReads) {
+                    if (mixed_scores_ready_)
+                        for (const auto& w : windows_)
+                            if (w.lane == lane && w.rows == 1U) return w.offset;
+                }
                 for (std::size_t row = 0; row < window_.size(); ++row)
                     if (window_[row] == lane) return static_cast<std::uint32_t>(row);
             }
@@ -875,25 +888,30 @@ private:
         }
     }
 
-    // The mixed pass (kMixed, at least one window): every window and every one-row lane without a score consumer staged
-    // in ONE decoder pass; the one-row lanes that read scores run after it (decode_slots), their rows readable.
+    // The mixed pass stages all windows and any one-row lanes the decoder can serve.
+    // Score consumers use their packed row when it is readable, else a companion decode pass.
     void verify_mixed(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
                       std::span<std::uint32_t> top) {
         mixed_lanes_.clear();
         window_tokens_.clear();
+        bool packed_scores = false;
+        if constexpr (kMixedScoreReads) packed_scores = decoder_->mixed_slot_scores_supported();
+        const bool stage_scores = whole_round_staged() || packed_scores;
+        bool reads_scores = false;
         std::size_t offset = 0, staged_rows = 0;
         for (const auto& group : groups) {
             if (group.rows == 0U || group.rows > max_window(group.lane))
                 throw std::logic_error("fixed KV cohort: a verify window of 1..max_slot_window() rows");
             if (offset + group.rows > tokens.size())
                 throw std::invalid_argument("fixed KV cohort: verify tokens do not match the groups");
-            if (!whole_round_staged() && group.rows == 1U && group.reads_scores) {
+            if (!stage_scores && group.rows == 1U && group.reads_scores) {
                 window_.push_back(group.lane);
                 window_rows_.push_back(offset);
                 groups_.push_back(kOneRow);
             } else {
-                if (group.reads_scores && (!whole_round_staged() || group.rows != 1U))
+                if (group.reads_scores && (!stage_scores || group.rows != 1U))
                     throw std::logic_error("fixed KV cohort: a verify window is greedy-only (no readable scores)");
+                reads_scores = reads_scores || group.reads_scores;
                 groups_.push_back(static_cast<std::uint32_t>(windows_.size()));
                 windows_.push_back({group.lane, group.lane, static_cast<std::uint32_t>(offset), group.rows});
                 mixed_lanes_.push_back({group.lane, group.rows});
@@ -909,12 +927,17 @@ private:
             throw std::logic_error("fixed KV cohort: a mixed verify of more than max_mixed_rows() rows");
         try {
             mixed_top_.assign(staged_rows, 0U);
-            decoder_->stage_slot_rows(std::span<const SlotRows>(mixed_lanes_),
-                                      std::span<const std::uint32_t>(window_tokens_), std::span(mixed_top_));
+            if constexpr (kMixedScoreReads)
+                decoder_->stage_slot_rows(std::span<const SlotRows>(mixed_lanes_),
+                    std::span<const std::uint32_t>(window_tokens_), std::span(mixed_top_), reads_scores);
+            else
+                decoder_->stage_slot_rows(std::span<const SlotRows>(mixed_lanes_),
+                    std::span<const std::uint32_t>(window_tokens_), std::span(mixed_top_));
             if constexpr (requires { { decoder_->mixed_slot_work() } -> std::same_as<CohortVerifyWork>; })
                 verify_work_ = decoder_->mixed_slot_work();
             mixed_staged_ = true;  // resolved by commit(), else discarded before the next backend work
             staged_ = true;
+            mixed_scores_ready_ = packed_scores && reads_scores;
             std::size_t at = 0;
             for (const auto& w : windows_) {
                 std::copy_n(mixed_top_.begin() + static_cast<std::ptrdiff_t>(at), w.rows,
@@ -941,6 +964,7 @@ private:
 
     void withdraw() noexcept {
         verify_work_ = {};
+        mixed_scores_ready_ = false;
         window_.clear();
         window_rows_.clear();
         windows_.clear();
@@ -994,6 +1018,7 @@ private:
     std::vector<SlotRows> mixed_lanes_;
     std::vector<std::uint32_t> mixed_top_, mixed_keep_;
     bool mixed_staged_ = false;
+    bool mixed_scores_ready_ = false;
     std::vector<std::uint32_t> pending_releases_;  // kReleases: lanes released while a window was staged
     std::vector<CohortSample> round_samples_;      // kRoundSamples: the round's entries with score rows for lanes
     std::vector<float> logits_;

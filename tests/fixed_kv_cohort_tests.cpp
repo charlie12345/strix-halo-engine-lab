@@ -997,6 +997,50 @@ struct MixedRun {
     std::uint32_t passes = 0, decode_passes = 0, max_windows_in_pass = 0, max_rows_in_pass = 0, decode_beside_stage = 0;
 };
 
+struct MixedScoreDecoder : MixedDecoder {
+    [[nodiscard]] bool mixed_slot_scores_supported() const { return true; }
+    [[nodiscard]] bool final_logits_supported() const { return true; }
+    [[nodiscard]] std::uint32_t logit_width() const { return 1U; }
+    void read_slot_logits(std::uint32_t row, std::span<float> output) const {
+        output.front() = static_cast<float>(scores.at(row));
+    }
+    void stage_slot_rows(std::span<const strix::serve::SlotRows> lanes, std::span<const std::uint32_t> tokens,
+                         std::span<std::uint32_t> top, bool reads_scores = false) {
+        MixedDecoder::stage_slot_rows(lanes, tokens, top);
+        scores.clear();
+        if (reads_scores) scores.assign(top.begin(), top.end());
+    }
+    std::vector<std::uint32_t> scores;
+};
+
+void test_mixed_scores() {
+    auto decoder = std::make_unique<MixedScoreDecoder>();
+    auto* raw = decoder.get();
+    FixedKvCohort<MixedScoreDecoder> cohort(std::move(decoder), 64U, 12U, 4U);
+    for (std::uint32_t lane = 0; lane < 4U; ++lane) {
+        const std::uint32_t prompt[] = {31U + lane, 32U, 33U};
+        cohort.prefill(lane, prompt, true);
+    }
+    const auto before = raw->history;
+    const CohortGroup groups[] = {{3U, 3U, false}, {2U, 1U, true}, {1U, 2U, false}, {0U, 1U, true}};
+    const std::uint32_t tokens[] = {30U, 35U, 34U, 41U, 31U, 32U, 53U};
+    std::uint32_t top[7] = {};
+    cohort.verify(groups, tokens, top);
+    check(raw->passes == 1U && raw->decode_passes == 0U && raw->max_rows_in_pass == 7U,
+          "mixed scores: every active lane in one pass");
+    check(cohort.read_final_logits(2U).front() == static_cast<float>(top[3]) &&
+          cohort.read_final_logits(0U).front() == static_cast<float>(top[6]),
+          "mixed scores: a sampled lane reads its physical row after ragged windows");
+    check(throws([&] { (void)cohort.read_final_logits(3U); }), "mixed scores: draft windows have no score consumer");
+    cohort.release(1U);
+    const std::uint32_t keep[] = {2U, 1U, 2U, 1U};
+    cohort.commit(keep);
+    check(raw->history[3].size() == before[3].size() + 2U && raw->history[2].back() == 41U &&
+          raw->history[1] == before[1] && raw->history[0].back() == 53U,
+          "mixed scores: keep or discard each slot independently");
+    check(throws([&] { (void)cohort.read_final_logits(2U); }), "mixed scores: commit withdraws scores");
+}
+
 MixedRun run_mixed(std::uint32_t lanes, std::uint32_t rows, std::uint32_t max_draft, std::vector<std::uint32_t> by_live) {
     using strix::serve::CohortConfig;
     using strix::serve::CohortDecoder;
@@ -1401,6 +1445,7 @@ int main() {
     test_lane_binding();
     test_mixed_switches_default_off();
     test_mixed_pass();
+    test_mixed_scores();
     if (failures != 0) {
         std::fprintf(stderr, "fixed-kv-cohort: %d failures\n", failures);
         return EXIT_FAILURE;

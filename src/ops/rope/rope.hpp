@@ -30,6 +30,20 @@ struct View {
 
 enum class Round : std::uint32_t { none, bf16 };
 
+// BF16 rotation retains the separate FP32 products and sums in both the
+// stand-alone HIP leaf and fused consumers.
+#if defined(__HIPCC__)
+__host__ __device__
+#endif
+inline void rotate_bf16_pair(float& a, float& b, float c, float s) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    const float ac = a * c, bs = b * s, as = a * s, bc = b * c;
+    a = ::strix::numeric::round_to_bf16(ac - bs);
+    b = ::strix::numeric::round_to_bf16(as + bc);
+}
+
 inline void require_view(const View& v) {
     if (!v.x || !v.cos || !v.sin || !v.positions || !v.rows || !v.vectors || !v.pairs)
         throw std::invalid_argument("RoPE view");

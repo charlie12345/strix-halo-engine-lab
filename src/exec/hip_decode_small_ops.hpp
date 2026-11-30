@@ -1,0 +1,42 @@
+#pragma once
+
+#include "strix/env_flags.hpp"
+
+namespace strix::exec::hip_decode {
+
+// Launch fusions under evaluation in the integrated decode measurement. Resolve
+// once per process so eager execution and graph capture select the same schedule.
+inline bool small_ops_enabled() {
+    static const bool enabled = envcfg::flag("STRIX_HIP_DECODE_SMALL_OPS", true, EnvFlagMatch::exact);
+    return enabled;
+}
+
+constexpr bool fuse_small_ops(bool enabled, unsigned rows) {
+    return enabled && rows == 1U;
+}
+
+template <class Fused, class Split>
+decltype(auto) dispatch_small_ops(bool admitted, const Fused& fused, const Split& split) {
+    // A launch failure is returned directly. A split retry could repeat a state write.
+    if (admitted) return fused();
+    return split();
+}
+
+// All leaves use one stream. An enqueue failure stops submission at that leaf.
+template <class Status, class... Launch>
+Status submit_leaves(Status success, const Launch&... launch) {
+    auto status = success;
+    (void)(((status = launch()) == success) && ...);
+    return status;
+}
+
+// Both operations are one-row and channel-owned, so they may be submitted
+// together when their ranges are compatible and no verify tape is in use.
+template <class TryFused, class Convolve, class Add>
+void submit_convolve_add(const TryFused& try_fused, const Convolve& convolve, const Add& add) {
+    if (try_fused()) return;
+    convolve();
+    add();
+}
+
+}  // namespace strix::exec::hip_decode

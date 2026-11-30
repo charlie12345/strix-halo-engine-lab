@@ -6,13 +6,33 @@
 // max(sum, renorm_floor), w = ((s / den) * scale) * gain_e. The outputs are the same ids and bits as the host row;
 // with AscendingOut the slots are ordered by ascending id (the order of the shared FP32-step combine), else by pick.
 // The policy is the checkpoint's RoutePolicy (sigmoid, selection bias, selection order, renormalised).
-#include "moe_core/route.hpp"
-#include "moe_core/route_wave_kernel.hpp"
+#include "strix/moe/route_policy.hpp"
+#include "strix/numeric/declared.hpp"
+
+#include <cstddef>
 
 #if defined(__HIPCC__)
+#include "moe_core/route_wave_kernel.hpp"
+#endif
+
 namespace strix::moe_core {
 
-template <const moe::RoutePolicy& P, class Math, bool AscendingOut>
+template <class Math>
+STRIX_NUMERIC_HD float split_summed_score(float select, float mix) {
+    return moe::sigmoid_score<Math>(select) + moe::sigmoid_score<Math>(mix);
+}
+
+// Store policy for a paired router projection. Each dot is an FP32 logit.
+// The score of the pair is the input of the same selection and weight pass.
+template <class Math>
+struct SplitSummedScoreStore {
+    STRIX_NUMERIC_HD void operator()(float* output, std::size_t column, float select, float mix) const {
+        output[column] = split_summed_score<Math>(select, mix);
+    }
+};
+
+#if defined(__HIPCC__)
+template <const moe::RoutePolicy& P, class Math, bool AscendingOut, bool PreparedScores = false>
 __global__ void route_wave_split_summed_kernel(const float* plane_select, const float* plane_mix, const float* bias,
                                                const float* gain, float renorm_floor, float scale, std::uint32_t* ids,
                                                float* w) {
@@ -27,12 +47,12 @@ __global__ void route_wave_split_summed_kernel(const float* plane_select, const 
     __shared__ std::uint32_t pick_s[top_k];
     const unsigned r = blockIdx.x, lane = threadIdx.x;
     const float* l1 = plane_select + static_cast<std::size_t>(r) * experts;
-    const float* l2 = plane_mix + static_cast<std::size_t>(r) * experts;
+    const float* l2 = PreparedScores ? nullptr : plane_mix + static_cast<std::size_t>(r) * experts;
     float key[Pol::candidates];
 #pragma unroll
     for (unsigned i = 0; i < Pol::candidates; ++i) {
         const unsigned e = lane + 32U * i;
-        const float v = moe::sigmoid_score<Math>(l1[e]) + moe::sigmoid_score<Math>(l2[e]);
+        const float v = PreparedScores ? l1[e] : split_summed_score<Math>(l1[e], l2[e]);
         sg[e] = v;
         key[i] = __builtin_bit_cast(float, moe::route_ordered_key(v + bias[e]));
     }
@@ -67,5 +87,17 @@ hipError_t enqueue_route_wave_split_summed(const float* plane_select, const floa
     return hipGetLastError();
 }
 
-}  // namespace strix::moe_core
+// Same selection kernel when the paired projection already stored the scores.
+template <const moe::RoutePolicy& P, class Math, bool AscendingOut>
+hipError_t enqueue_route_wave_summed_scores(const float* scores, const float* bias, const float* gain,
+                                          float renorm_floor, float scale, std::uint32_t* ids, float* w,
+                                          hipStream_t stream) {
+    if (!scores || !bias || !ids || !w) return hipErrorInvalidValue;
+    hipLaunchKernelGGL((route_wave_split_summed_kernel<P, Math, AscendingOut, true>), dim3(1U), dim3(32U), 0, stream,
+                       scores, nullptr, bias, gain, renorm_floor, scale, ids, w);
+    return hipGetLastError();
+}
+
 #endif
+
+}  // namespace strix::moe_core

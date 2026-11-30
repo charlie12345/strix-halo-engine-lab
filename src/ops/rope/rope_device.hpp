@@ -21,10 +21,8 @@ __global__ __launch_bounds__(256) void rope_kernel(View v) {
         y.x = ab.x * c - ab.y * s;
         y.y = ab.x * s + ab.y * c;
     } else {
-#pragma clang fp contract(off)
-        const float ac = ab.x * c, bs = ab.y * s, as = ab.x * s, bc = ab.y * c;
-        y.x = ::strix::numeric::round_to_bf16(ac - bs);
-        y.y = ::strix::numeric::round_to_bf16(as + bc);
+        y = ab;
+        rotate_bf16_pair(y.x, y.y, c, s);
     }
     *reinterpret_cast<float2*>(x + 2 * p) = y;
 }

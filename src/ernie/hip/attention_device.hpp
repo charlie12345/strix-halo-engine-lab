@@ -45,6 +45,7 @@
 #include "strix/hip/legacy_intrinsics.hpp"  // the WMMA spellings attn_core/wmma_types.hpp (via cache_rows) expects of its includer
 #include "strix/hip/legacy_launch.hpp"
 
+#include "attn_core/decode_qkv_post_hip.hpp"
 #include "attn_core/cache_rows.hpp"
 #include "attn_core/compressor_pool.hpp"
 #include "attn_core/dense_decode.hpp"
@@ -536,6 +537,38 @@ private:
         return hipSuccess;
     }
 
+    hipError_t qkv_post(unsigned rows, unsigned pos, const attn_core::decode_qkv_post::Plane& query,
+                        const attn_core::decode_qkv_post::Plane& kv, const char* kv_label, hipStream_t stream) {
+        namespace post = attn_core::decode_qkv_post;
+        using QueryNorm = ops::norm::Bf16DeclaredSqrtPlainTraits;
+        using KvNorm = ops::norm::Bf16DeclaredSqrtTraits;
+        const post::Args args{query, kv, 32U, cos_, sin_, positions_ + pos, eps_,
+                              cache_ + attn::cache_rows::row_offset({kv.width, 0U}, pos)};
+        const bool fuse = !debug_ && exec::hip_decode::fuse_small_ops(exec::hip_decode::small_ops_enabled(), rows);
+        const unsigned query_stride = query.heads * query.width;
+        return post::submit(args, fuse, hipSuccess,
+            [&] { return post::enqueue<QueryNorm, KvNorm>(args, stream); }, [&](post::Leaf leaf) -> hipError_t {
+                switch (leaf) {
+                case post::Leaf::query_norm:
+                    return rms(query.data, query.gain, query.data, rows * query.heads, query.norm_width,
+                               query.width, query.width, stream, true);
+                case post::Leaf::query_rope:
+                    return rope(query.data, rows, pos, query.heads, query_stride, query.width, query.rotary_offset,
+                                false, stream);
+                case post::Leaf::query_round:
+                    return elements(std::size_t{rows} * query_stride, core::row_transforms::Bf16Round{query.data}, stream);
+                case post::Leaf::kv_norm:
+                    STRIX_ERNIE_ATT(snap(kv_label, kv.data, std::size_t{rows} * kv.width, stream));
+                    return rms(kv.data, kv.gain, kv.data, rows, kv.norm_width, kv.width, kv.width, stream);
+                case post::Leaf::kv_rope:
+                    return rope(kv.data, rows, pos, 1U, kv.width, 0U, kv.rotary_offset, false, stream);
+                case post::Leaf::kv_cache:
+                    return store_cache(kv.data, rows, pos, kv.width, stream);
+                }
+                return hipErrorInvalidValue;
+            });
+    }
+
     // The compressor of rows [pos, pos + n): projections, the pool of every group that closes in them, the carry ring.
     hipError_t compress(const float* x, unsigned n, unsigned pos, hipStream_t stream) {
         namespace cp = attn_core::compressor_pool;
@@ -559,14 +592,9 @@ private:
         STRIX_ERNIE_ATT(snap("in:q_up", qlora_, std::size_t{n} * kQRank, stream));
         STRIX_ERNIE_ATT(project(std::array{Projection{q_up_, qlora_, q_}, Projection{gate_proj_, qlora_, gate_}}, n, stream));
         STRIX_ERNIE_ATT(snap("linear_q_up_proj.weight", q_, std::size_t{n} * kQ, stream));
-        STRIX_ERNIE_ATT(rms(q_, nullptr, q_, n * 64U, kWidth, kWidth, kWidth, stream, true));  // per-head, unweighted, FP32
-        STRIX_ERNIE_ATT(rope(q_, n, pos, 64U, kQ, kWidth, 448U, false, stream));
-        // checkpoint stores: the host rounds the whole rotated query to BF16 (the rope rounds only its rotated columns)
-        STRIX_ERNIE_ATT(elements(std::size_t{n} * kQ, core::row_transforms::Bf16Round{q_}, stream));
-        STRIX_ERNIE_ATT(snap("linear_kv_proj.weight", kv_buf_, std::size_t{n} * kWidth, stream));
-        STRIX_ERNIE_ATT(rms(kv_buf_, kv_norm_, kv_buf_, n, kWidth, kWidth, kWidth, stream));
-        STRIX_ERNIE_ATT(rope(kv_buf_, n, pos, 1U, kWidth, 0U, 448U, false, stream));
-        STRIX_ERNIE_ATT(store_cache(kv_buf_, n, pos, kWidth, stream));
+        STRIX_ERNIE_ATT(qkv_post(n, pos, {q_, 64U, kWidth, kWidth, nullptr, 448U, true},
+                                {kv_buf_, 1U, kWidth, kWidth, kv_norm_, 448U, false},
+                                "linear_kv_proj.weight", stream));
         if (keep_compressor_) STRIX_ERNIE_ATT(compress(x, n, pos, stream));
         STRIX_ERNIE_ATT(snap("q_attn", q_, std::size_t{n} * kQ, stream));
         if (!block) step_next(clock_, Step::hca_attend, stream);
@@ -672,11 +700,9 @@ private:
         STRIX_ERNIE_ATT(snap("in:q_up", qlora_, std::size_t{n} * kQRank, stream));
         STRIX_ERNIE_ATT(project(std::array{Projection{q_up_, qlora_, q_}, Projection{gate_proj_, qlora_, gate_}}, n, stream));
         STRIX_ERNIE_ATT(snap("q_b_proj.weight", q_, std::size_t{n} * kQAll, stream));
-        STRIX_ERNIE_ATT(snap("kv_a_proj_with_mqa.weight", kv_buf_, std::size_t{n} * kComb, stream));
-        STRIX_ERNIE_ATT(rms(kv_buf_, kv_norm_, kv_buf_, n, kLatent, kComb, kComb, stream));
-        STRIX_ERNIE_ATT(rope(q_, n, pos, 64U, kQAll, kQk, 192U, false, stream));
-        STRIX_ERNIE_ATT(rope(kv_buf_, n, pos, 1U, kComb, 0U, kLatent, false, stream));
-        STRIX_ERNIE_ATT(store_cache(kv_buf_, n, pos, kComb, stream));
+        STRIX_ERNIE_ATT(qkv_post(n, pos, {q_, 64U, kQk, 0U, nullptr, 192U, false},
+                                {kv_buf_, 1U, kComb, kLatent, kv_norm_, kLatent, false},
+                                "kv_a_proj_with_mqa.weight", stream));
         step_next(clock_, Step::mla_index, stream);
         STRIX_ERNIE_ATT(index_rows(x, n, pos, stream));
         step_next(clock_, Step::mla_qkv, stream);

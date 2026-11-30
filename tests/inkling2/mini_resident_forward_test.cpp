@@ -136,6 +136,8 @@ struct FixtureBackend {
 
 struct RingBackend : FixtureBackend {
     MiniResidentChunk active{};
+    bool fuse_tails = false;
+    unsigned fused_tails = 0;
     bool trace_banks = false;
     std::array<std::vector<float>, 4> banks;
     unsigned bank_index = 0;
@@ -193,6 +195,17 @@ struct RingBackend : FixtureBackend {
                               / 131072.0F;
         }
     }
+    bool try_convolve_add(LayerVisit visit, MiniConvolutionStream stream, MiniConstRows input,
+                          MiniMutableRows history, MiniMutableRows convolution, MiniConstRows residual,
+                          MiniMutableRows sum, bool convolution_first, bool round_sum) {
+        if (!fuse_tails || active.rows != 1U) return false;
+        ++fused_tails;
+        convolve(visit, stream, input, history, convolution);
+        if (convolution_first) add(MiniConstRows(convolution), residual, sum, round_sum);
+        else add(residual, MiniConstRows(convolution), sum, round_sum);
+        return true;
+    }
+
 };
 
 constexpr unsigned kRingEnd = 2U * kSlidingWindow + 2U;
@@ -260,6 +273,7 @@ bool equal_committed_state(RingLane& lhs, RingLane& rhs) {
 bool check_ring_append() {
     RingLane multi(2);
     RingLane single(1);
+    single.backend.fuse_tails = true;
     const auto visit = mini_schedule().front();
     const auto cache = strix::session::slice_kv_visit(single.plan, visit, {single.keys, single.values});
     if (!cache.wrapped || cache.slots != kSlidingWindow || multi.plan.visit(visit).kv.ring != 2U * kSlidingWindow)
@@ -274,11 +288,16 @@ bool check_ring_append() {
     }
 
     multi.backend.trace_banks = single.backend.trace_banks = true;
+    const auto schedule = mini_schedule();
+    const auto fused_per_token = kLogicalVisits + static_cast<unsigned>(std::ranges::count_if(
+        schedule, [](LayerVisit layer) { return !starts_residual_block(layer); }));
+    const auto fused_before = single.backend.fused_tails;
     multi.append(2, multi_out);
     single.append(1, first_out);
     single.append(1, std::span(single_out).last(kHiddenWidth));
     if (multi.state.committed() != boundary + 2U || !equal_rows(multi_out, single_out) ||
-        !equal_committed_state(multi, single)) return false;
+        !equal_committed_state(multi, single) || multi.backend.fused_tails != 0U ||
+        single.backend.fused_tails - fused_before != 2U * fused_per_token) return false;
     for (std::size_t i = 0; i < multi.backend.banks.size(); ++i) {
         const auto& bank = multi.backend.banks[i];
         if (bank.size() != multi_out.size() || !equal_rows(bank, single.backend.banks[i])) return false;

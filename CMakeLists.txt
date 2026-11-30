@@ -2269,6 +2269,23 @@ if(BUILD_TESTING)
         target_compile_options(strix-ops-rope-glu-host-tests PRIVATE -fno-fast-math -ffp-contract=off)
     endif()
     add_test(NAME strix-ops-rope-glu-host-tests COMMAND strix-ops-rope-glu-host-tests)
+
+    add_executable(strix-hip-decode-small-ops-tests tests/exec/hip_decode_small_ops_tests.cpp)
+    target_compile_features(strix-hip-decode-small-ops-tests PRIVATE cxx_std_20)
+    target_include_directories(strix-hip-decode-small-ops-tests PRIVATE include src)
+    strix_target_warnings(strix-hip-decode-small-ops-tests)
+    if(MSVC)
+        target_compile_options(strix-hip-decode-small-ops-tests PRIVATE /fp:strict)
+    else()
+        target_compile_options(strix-hip-decode-small-ops-tests PRIVATE -fno-fast-math -ffp-contract=off)
+    endif()
+    add_test(NAME strix-hip-decode-small-ops-tests COMMAND strix-hip-decode-small-ops-tests)
+    add_test(NAME strix-hip-decode-small-ops-default
+             COMMAND ${CMAKE_COMMAND} -E env --unset=STRIX_HIP_DECODE_SMALL_OPS
+                     $<TARGET_FILE:strix-hip-decode-small-ops-tests> on)
+    add_test(NAME strix-hip-decode-small-ops-off
+             COMMAND ${CMAKE_COMMAND} -E env STRIX_HIP_DECODE_SMALL_OPS=0
+                     $<TARGET_FILE:strix-hip-decode-small-ops-tests> off)
     # Shared F9 recurrence (src/ops/recur): gated delta step policies, KDA per-key-channel gate vs its transcription.
     add_executable(strix-recur-gated-delta-tests tests/recur_gated_delta_tests.cpp)
     target_compile_features(strix-recur-gated-delta-tests PRIVATE cxx_std_20)

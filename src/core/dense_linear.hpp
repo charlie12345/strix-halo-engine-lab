@@ -10,6 +10,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string_view>
+#include <type_traits>
 
 namespace strix::core {
 // Row sweeps of a dense projection. rows <= 16 (decode / verify / draft windows): ONE call of the real count; the bound
@@ -159,14 +160,18 @@ inline constexpr bool kLongDecode = Format == weight_decode::Format::e4m3_b128 |
 template <weight_decode::Format Format, unsigned Rows, unsigned Streams>
 inline constexpr unsigned kRowGroup = kLongDecode<Format> && Rows > 4U ? 4U : Rows > 8U ? (Streams == 2U ? 4U : 8U) : Rows;
 
-template <unsigned Rows, unsigned T, weight_decode::Format Format, Epilogue Ep>
+struct NoPairStore {};
+
+template <unsigned Rows, unsigned T, weight_decode::Format Format, Epilogue Ep, class PairStore = NoPairStore>
 __device__ __forceinline__ void body(View w, View up, const float* x, float* out, unsigned nrows, unsigned block,
                                      const std::uint32_t* ids = nullptr, const std::uint32_t* in_rows = nullptr,
-                                     const std::uint32_t* out_rows = nullptr) {
+                                     const std::uint32_t* out_rows = nullptr, PairStore pair_store = {}) {
+    constexpr bool paired_store = !std::is_same_v<PairStore, NoPairStore>;
+    static_assert(!paired_store || (Rows == 1U && Ep == Epilogue::store_tight_rows));
     const unsigned first = (block * 4U + threadIdx.x / 32U) * T, lane = threadIdx.x % 32U;
     constexpr bool tight = Ep == Epilogue::store_tight_rows || Ep == Epilogue::store_tight_rows_bf16;
     constexpr bool gather = Ep == Epilogue::store_gathered || Ep == Epilogue::store_gathered_bf16;
-    constexpr unsigned Streams = Ep == Epilogue::silu_mul ? 2U : 1U;
+    constexpr unsigned Streams = Ep == Epilogue::silu_mul || paired_store ? 2U : 1U;
     const auto inputs = w.inputs, outputs = w.outputs;
 #define GEMV_ROWS_WEIGHT_ROW(stream, o)                                                                              \
     (Ep == Epilogue::store_mapped ? w.data + std::size_t(ids ? ids[o] : (o)) * w.row_bytes                          \
@@ -177,10 +182,14 @@ __device__ __forceinline__ void body(View w, View up, const float* x, float* out
 #define GEMV_ROWS_LANE_SUM(partial) wave_sum32(partial)
 #define GEMV_ROWS_ROW_GROUP (kRowGroup<Format, Rows, Streams>)
 #define GEMV_ROWS_INPUT_ROW(row) (gather ? in_rows[(row)] : (tight && (row) != 0U && (row) >= nrows ? 0U : (row)))
-#define GEMV_ROWS_STORE(row, o, sa, sb)                                                                              \
-    if (lane == 0 && (o) < outputs && (row) < nrows)                                                               \
-    out[std::size_t(gather ? out_rows[(row)] : (row)) * outputs + (o)] = (Ep == Epilogue::silu_mul ? silu(sa) * (sb) : \
-        (Ep == Epilogue::store_tight_rows_bf16 || Ep == Epilogue::store_gathered_bf16) ? attn::group_indexer::bf16_round(sa) : (sa))
+#define GEMV_ROWS_STORE(row, o, sa, sb)                                                                             \
+    if (lane == 0 && (o) < outputs && (row) < nrows) {                                                              \
+        if constexpr (paired_store) pair_store(out, o, sa, sb);                                                     \
+        else out[std::size_t(gather ? out_rows[(row)] : (row)) * outputs + (o)] =                                   \
+            Ep == Epilogue::silu_mul ? silu(sa) * (sb) :                                                            \
+            (Ep == Epilogue::store_tight_rows_bf16 || Ep == Epilogue::store_gathered_bf16)                          \
+                ? attn::group_indexer::bf16_round(sa) : (sa);                                                       \
+    }
     if constexpr (Rows == 1U && T == 1U) {
         // One row, one output per wave: two chunk loads in flight per lane (cold K3072 x 2304 BF16: 84 -> 73 us).
 #define GEMV_ROWS_K_UNROLL 2

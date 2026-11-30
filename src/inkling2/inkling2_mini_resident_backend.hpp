@@ -25,6 +25,8 @@
 
 #if defined(__HIPCC__)
 #include "core/controller_block_rows.hpp"
+#include "core/short_convolution_residual_hip.hpp"
+#include "exec/hip_decode_small_ops.hpp"
 #include "inkling2_mini_attention_hip.hpp"
 #include "inkling2_mini_attention_prepare_hip.hpp"
 #include "inkling2_mini_moe_hip.hpp"
@@ -1317,6 +1319,25 @@ public:
                                                  history.data(), output.data(), stream_));
 #endif
     }
+
+#if defined(__HIPCC__)
+    bool try_convolve_add(LayerVisit visit, MiniConvolutionStream path, MiniConstRows input,
+                          MiniMutableRows history, MiniMutableRows convolution, MiniConstRows residual,
+                          MiniMutableRows sum, bool convolution_first, bool round_sum) {
+        const unsigned rows = rows_of(input);
+        if (!exec::hip_decode::fuse_small_ops(exec::hip_decode::small_ops_enabled(), rows)) return false;
+        constexpr auto plan = attn_core::prepared_gqa_post_convolution_plan<MiniPreparedGqaShape>();
+        if ((path != MiniConvolutionStream::attention && path != MiniConvolutionStream::moe) ||
+            history.size() != (kConvTaps - 1U) * kHiddenWidth || convolution.size() != kHiddenWidth ||
+            residual.size() != kHiddenWidth || sum.size() != kHiddenWidth)
+            throw std::invalid_argument("Inkling 2 Mini: incompatible convolution residual rows");
+        const auto* weights = mini_post_convolution_weights(lag_weights_.data(), visit, path == MiniConvolutionStream::moe);
+        check(core::causal_conv::launch_with_residual<attn_core::kPreparedGqaPostConvolutionRound, core::causal_conv::OrderedOps>(
+            plan, {rows, input.data(), weights, nullptr, history.data(), convolution.data()}, residual.data(), sum.data(),
+            convolution_first, round_sum, stream_));
+        return true;
+    }
+#endif
 
     // Lane mode: one post convolution launch over every lane; `history` is lane 0's visit history of this
     // stream (its plane offset), each lane's own history is resolved on the device.

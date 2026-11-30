@@ -77,6 +77,9 @@ inline constexpr std::string_view groups[] = {"qkv", "conv4.clip.kv_append"};
 namespace head {
 inline constexpr double softcap = 0x1.ep+4 /* 30 */;
 } // namespace head
+namespace kv {
+inline constexpr bool cuda_fp8_turbo_default = false;
+} // namespace kv
 namespace loop {
 inline constexpr std::string_view exit_rule = "fixed";
 inline constexpr std::int64_t first = 6;

@@ -1167,6 +1167,14 @@ private:
                 check(enqueue_mini_cuda_attention_step_lanes(visit, packed, step_lanes, stream_, failure));
                 return;
             }
+            if (lanes.front().state.kv.form != kv::Form::bf16 || lanes.front().state.kv.host_keys) {
+                std::size_t base = 0;
+                for (const auto& group : lanes) {
+                    check(launch_group(group, base));
+                    base += group.chunk.rows;
+                }
+                return;
+            }
             lane_scratch_.clear();
             bool one_row = device_position == nullptr;
             std::size_t base = 0;

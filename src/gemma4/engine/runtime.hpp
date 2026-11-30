@@ -27,6 +27,7 @@ struct Options {
     std::uint32_t deploy_node = 0;
     std::uint16_t port = 8080;
     Request request;
+    session::kv_precision::Resolution kv;
     profile::Resolution profile; // --profile exact|fast|turbo|quality, resolved and exported by parse_options
     profile::Inputs profile_inputs; // the explicit settings that resolution used (no decode regime): per-request re-resolution
     // Server only (prepare_serve): the decode attention (g4-dattn-f2) is resolved per request with the CLI's regime

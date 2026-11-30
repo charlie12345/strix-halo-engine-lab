@@ -1,6 +1,8 @@
 #pragma once
 
 #include "strix/engine_profile.hpp"
+#include "strix/model_data/inkling2_mini.hpp"
+#include "strix/session/kv_form_matrix.hpp"
 #include "strix/spec/block_draft_policy.hpp"
 #include "strix/weight/levers.hpp"
 #include "strix/weight/lowbit_folded_scale_profile.hpp"
@@ -14,6 +16,37 @@
 #include <string_view>
 
 namespace strix::inkling2 {
+
+[[nodiscard]] inline session::kv_precision::Resolution resolve_mini_kv(
+    profile::Name tier, const session::kv_precision::Request& request, std::string_view backend) {
+    namespace forms = session::kv_forms;
+    namespace kvp = session::kv_precision;
+    const auto caps = backend.empty() ? kvp::Caps{"inkling2-cpu", kvp::Precision::bf16} :
+        forms::caps(forms::row(forms::Engine::inkling,
+            backend == "cuda" ? forms::Backend::cuda : forms::Backend::hip));
+    if (!caps.supports(kvp::Precision::fp8)) {
+        if (backend == "hip") return forms::resolve(forms::Engine::inkling, forms::Backend::hip, tier, request);
+        return kvp::resolve(tier, request, caps);
+    }
+    constexpr auto qualified = model_data::inkling2_mini::kv::cuda_fp8_turbo_default;
+    auto result = kvp::resolve(tier, request, caps, qualified
+        ? kvp::TierDefault::fp8_if_supported : kvp::TierDefault::resolved_by_levers);
+    if (result.precision == kvp::Precision::fp8 && tier != profile::Name::turbo)
+        throw kvp::RequestError("--kv fp8 requires the turbo profile");
+    if (tier == profile::Name::turbo && !qualified && !request.given())
+        result.note = "FP8 default pending gate v2 and timing; use --kv fp8 for qualification";
+    return result;
+}
+
+inline void require_mini_kv_host_tail(unsigned rows, std::string_view backend) {
+    if (rows != 0U && backend != "cuda")
+        throw std::invalid_argument("Inkling --kv-host-tail requires CUDA mapped host memory");
+}
+
+[[nodiscard]] inline kv::Form mini_kv_form(const session::kv_precision::Resolution& resolution) {
+    return resolution.precision == session::kv_precision::Precision::fp8
+        ? attn::kv_grouped_rows::Fp8::form : kv::Form::bf16;
+}
 
 // The resident binding supplies its consumer formats and complete-model receipts. The lever is the shared
 // generic policy weights.attention_head.q8_0@1; records under its former model-named id still resolve to it.

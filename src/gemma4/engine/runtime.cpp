@@ -201,11 +201,13 @@ DecodeAttentionBands server_decode_bands(const Options& o, DecodeRegimeProvider 
 Options parse_options(int argc, char** argv) {
     Options o;
     auto selected = profile::Name::standard;
+    session::kv_precision::Request kv_request;
     bool dflash_given = false, draft_off = false, allow_pending = false, no_mtp = false;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         const auto value = [&]() -> std::string { if (++i == argc) throw std::invalid_argument("missing value for "+arg); return argv[i]; };
         const auto number = [&](std::uint64_t maximum) { const auto n = unsigned_number(value()); if (n > maximum) throw std::invalid_argument("option outside range: "+arg); return n; };
+        if (session::kv_precision::take(argc, argv, i, kv_request)) continue;
         if (arg == "--model") o.model = value();
         else if (arg == "--deploy") o.deploy = value();
         else if (arg == "--deploy-check") o.deploy_check = true;
@@ -254,6 +256,8 @@ Options parse_options(int argc, char** argv) {
         else throw std::invalid_argument("unknown option: "+arg);
     }
     if (o.help) return o;
+    const bool device_kv = o.backend == "device" && std::string_view(Options::default_backend) == "device";
+    o.kv = profile::resolve_kv(selected, kv_request, device_kv);
     validate_sampling_startup_environment();
     o.request.sampling.validate();
     if (!o.threads || !o.streams || !o.request.max_tokens || o.model.empty() || (o.rope.empty() && !o.deploy_check)) throw std::invalid_argument("model, --rope-tables and positive limits required; use --help");
@@ -292,6 +296,8 @@ Options parse_options(int argc, char** argv) {
     // Explicit options win over the profile; `--draft off` wins over every drafter path.
     profile::Inputs inputs;
     inputs.allow_pending = allow_pending;
+    if (kv_request.given())
+        inputs.cli.emplace_back("decode_attention", profile::kv_decode_form(o.kv.precision));
     if (!o.exl3_arm.empty()) inputs.cli.emplace_back("exl3_route",o.exl3_arm.generic_string());
     for (const auto* path : {&o.draft, &o.draft_eagle, &o.draft_mtp}) if (!path->empty()) inputs.cli.emplace_back("draft",path->generic_string());
     if (draft_off) inputs.cli.emplace_back("draft","off");
@@ -319,6 +325,7 @@ Options parse_options(int argc, char** argv) {
     if (regime) inputs.regime.promotion_execution = regime->promotion_execution;
     o.profile_inputs = inputs;
     o.profile = profile::resolve(selected,profile::App::engine,inputs);
+    if (device_kv) profile::observe_kv(o.kv, o.profile);
     profile::apply(o.profile);
     if (const auto* draft = o.profile.find("draft")) {
         if (draft->status == profile::Status::off) { o.draft.clear(); o.draft_eagle.clear(); o.draft_mtp.clear(); }
@@ -521,6 +528,10 @@ Runtime::Runtime(const Options& o) {
         else
             std::cerr << "gemma4 decode: plain\n";
     }
+    if (!o.kv.engine.empty()) {
+        session::kv_precision::emit_receipt(o.kv);
+        metadata.set("kv", strix::serve::parse_json_unique(o.kv.json()));
+    }
     metadata.set("profile",strix::serve::parse_json_unique(o.profile.json()));
     metadata.set("qualification",intel_selected ? "PENDING-HARDWARE" : o.profile.qualification());
     metadata.set("feature_identity",features::freeze(manifest,
@@ -532,6 +543,7 @@ ServePreparation prepare_serve(int argc,char** argv) {
         auto& options=prepared.options; options=parse_options(argc,argv);
         options.decode_bands=server_decode_bands(options);
         if (options.decode_bands) {
+            options.kv.note += "; global decode mirror resolved per request";
             auto line=std::string("g4-dattn-f2: resolved per request with the CLI band rows (")+std::string(profile::dattn_band_text)+")";
             std::cerr<<line<<'\n';
             prepared.notices.push_back(std::move(line));

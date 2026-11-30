@@ -40,15 +40,19 @@ struct Options {
     MiniWeightOptions weights;
     bool gate_order_null{};
     profile::Resolution tier;
+    session::kv_precision::Resolution kv;
+    unsigned kv_host_tail_rows = 0U;
     moe_core::grouped_w4a4::Activations moe_w4a4 = moe_core::grouped_w4a4::Activations::bf16;
 };
 
 inline Options parse(int argc, char** argv, const serve::SerialGenerationFamily& family, std::string_view backend = {}) {
     const bool native = !backend.empty();
     Options options;
+    session::kv_precision::Request kv_request;
     options.generation = serve::parse_serial_generation_cli(argc, argv, family,
         [&](std::string_view argument, const auto& value) {
-            if (parse_mini_weight_option(options.weights, argument, value, native))
+            if (session::kv_precision::take(argument, value, kv_request) ||
+                parse_mini_weight_option(options.weights, argument, value, native))
                 return true;
             if (argument == "--dspark") {
                 const char* file = value();
@@ -60,6 +64,10 @@ inline Options parse(int argc, char** argv, const serve::SerialGenerationFamily&
                 const char* dir = value();
                 options.dflash_off = std::string_view(dir) == "off";
                 options.dflash = options.dflash_off ? nullptr : dir;
+                return true;
+            }
+            if (argument == "--kv-host-tail") {
+                options.kv_host_tail_rows = core::parse_u32(value());
                 return true;
             }
             if (!native) {
@@ -107,6 +115,11 @@ inline Options parse(int argc, char** argv, const serve::SerialGenerationFamily&
                  generation.sampling_requested))
         throw std::invalid_argument("gate mode takes no prompt, --tokenize, --generate, --logits or sampling options");
     options.tier = resolve_mini_profile(options.weights, native && !generation.tokenize_file);
+    options.kv = resolve_mini_kv(options.tier.profile, kv_request, backend);
+    require_mini_kv_host_tail(options.kv_host_tail_rows, backend);
+    if ((options.kv.changes_output() || options.kv_host_tail_rows != 0U) &&
+        (options.step_graphs.value_or(false) || generation.tokenize_file || options.forced_verify_rows))
+        throw std::invalid_argument("Inkling selected KV configuration requires eager generation");
     if (options.verify_compare && !options.forced_verify_rows)
         throw std::invalid_argument("--verify-compare requires --verify-rows");
     if (options.forced_verify_rows) {
@@ -185,7 +198,7 @@ inline StepProgramOptions extract_step_program(std::vector<char*>& args) {
     constexpr std::string_view value_options[]{
         "--generate", "--logits", "--temperature", "--top-k", "--top-p", "--min-p", "--seed", "--prompt", "--messages",
         "--tokenize", "--tokenizer", "--prefill-chunk", "--profile", "--gate-manifest", "--gate-out",
-        "--gate-arm", "--gate-rows", "--gate-mode", "--dspark", "--dflash", "--speculation", "--scl",
+        "--gate-arm", "--gate-rows", "--gate-mode", "--dspark", "--dflash", "--speculation", "--scl", "--kv", "--kv-host-tail",
     };
     StepProgramOptions options;
     auto output = args.begin() + 2;
@@ -241,6 +254,11 @@ inline CudaStepRoute resolve_cuda_step_route(const Options& options, const StepP
                                              weight::FormatId storage, bool resident_k1) {
     using Mode = serve::CliSpeculation;
     const auto requested_mode = options.generation.speculation;
+    if (options.kv.changes_output() || options.kv_host_tail_rows != 0U) {
+        if (program_options.requested || program_options.latency_forms_set || !program_options.epilogue_fusion)
+            throw std::invalid_argument("Inkling selected KV configuration requires the eager resident decoder");
+        return {false, requested_mode, {}};
+    }
     const bool has_decode = options.gate_manifest ? options.gate_mode == session::HeadGateMode::decode
                                                   : options.generation.generate >= 2U;
     if (program_options.requested) {

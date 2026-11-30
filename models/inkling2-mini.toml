@@ -42,6 +42,10 @@ head = "bf16"
 dense = "bf16"
 experts = ["nvfp4", "mxfp8"]
 
+[kv]
+# The CUDA FP8 arm is explicit in TURBO until gate v2 and a complete workload timing qualify its default.
+cuda_fp8_turbo_default = false
+
 [fusion]
 groups = ["qkv", "conv4.clip.kv_append"]
 

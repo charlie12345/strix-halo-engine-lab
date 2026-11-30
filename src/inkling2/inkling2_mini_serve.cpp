@@ -48,6 +48,7 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     ResolvedService resolved;
     auto& out = resolved.options;
     const auto& args = selection.arguments;
+    session::kv_precision::Request kv_request;
     std::optional<unsigned> explicit_rows;  // --prefill-rows
     std::optional<bool> explicit_speculation;  // --speculation off|auto
     bool no_mtp = false;
@@ -60,6 +61,7 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
             if (++i == args.size()) throw std::invalid_argument("missing value for " + std::string(name));
             return args[i];
         };
+        if (session::kv_precision::take(name, next, kv_request)) continue;
         if (parse_mini_weight_option(out.weight_options, name, next, true)) continue;
         if (session::speculation_opt_out_argument(name)) {
             no_mtp = true;
@@ -108,6 +110,8 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
         } else if (name == "--admission-max-wait-ms") {
             out.admission_max_wait_ms = static_cast<double>(number(name, value, UINT32_MAX));
         } else if (name == "--kv-bytes") out.kv_bytes = number(name, value, UINT64_MAX);
+        else if (name == "--kv-host-tail")
+            out.kv_host_tail_rows = value == "0" ? 0U : static_cast<unsigned>(number(name, value, kMaxContext));
         else if (name == "--dflash") {
             if (value.empty()) throw std::invalid_argument("Inkling --dflash requires a directory");
             out.dflash = value;
@@ -135,6 +139,10 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     out.tier = resolution.profile;
     if (out.conversation_cache_bytes != 0U && out.tier != profile::Name::standard)
         throw std::invalid_argument("Inkling conversation cache requires --profile exact");
+    out.kv = resolve_mini_kv(out.tier, kv_request, resolved.backend);
+    require_mini_kv_host_tail(out.kv_host_tail_rows, resolved.backend);
+    if (out.kv_host_tail_rows >= out.context)
+        throw std::invalid_argument("Inkling --kv-host-tail must be smaller than --context");
     out.weight_options.lowbit_turbo = mini_lowbit_turbo(resolution);
     // STRIX_INK_LOWBIT_HEAD=sp4t|sp4t-attn (FAST / TURBO, explicit): the SP4 head or attention + head decode arm through the same
     // resolver and weight load as the command line (BF16 image prefills, the SP4 copies decode; needs
@@ -406,6 +414,9 @@ void install_mini_service(serve::ServiceFactories& factories, MiniServeBackends 
         [backends](const auto& selection, std::ostream& out) {
             const auto resolved = resolve(selection, backends);
             const auto& opt = resolved.options;
+            out << opt.kv.receipt() << '\n';
+            if (opt.kv_host_tail_rows != 0U)
+                out << "kv_placement=device+mapped-host host_tail_rows=" << opt.kv_host_tail_rows << '\n';
             out << "backend " << resolved.backend << " context " << opt.context << " prefill_rows " << opt.prefill_rows
                 << " served_route " << mini_served_route_startup_field(opt)
                 << " slot_cap " << mini_serve_lane_rows(opt) << " slot_target " << opt.lane_target
@@ -453,6 +464,7 @@ void install_mini_service(serve::ServiceFactories& factories, MiniServeBackends 
             (const auto& selection) {
             const auto resolved = resolve(selection, backends);
             const auto& backend = resolved.backend == "hip" ? backends.hip : backends.cuda;
+            session::kv_precision::emit_receipt(resolved.options.kv);
             return std::make_unique<MiniService>(selection, resolved.options, backend, tokenizer, chat);
         }
     };

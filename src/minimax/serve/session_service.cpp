@@ -191,12 +191,16 @@ ServePreparation prepare_serve(const std::vector<std::string>& arguments) {
     args.insert(args.end(), arguments.begin(), arguments.end());
     std::vector<char*> argv;
     for (auto& arg : args) argv.push_back(arg.data());
-    const auto argc = static_cast<int>(argv.size());
+    auto argc = static_cast<int>(argv.size());
+    namespace kvp = strix::session::kv_precision;
+    const auto kv_request = kvp::extract(argc, argv.data());
     // Preserve resolver precedence and its pre-device effective-config exit.
-    if (defaults::print_or_apply("serve", argc, argv.data())) { p.exit_code = 0; return p; }
-    if (arguments.empty() || arguments[0] == "--help" || arguments[0] == "-h") {
+    const bool print_config = defaults::print_or_apply("serve", argc, argv.data());
+    p.kv = defaults::rank_kv_resolution(kv_request, strix::envcfg::text);
+    if (print_config) { p.exit_code = 0; return p; }
+    if (argc == 1 || std::string_view(argv[1]) == "--help" || std::string_view(argv[1]) == "-h") {
         p.output = "usage: strix-minimax-serve MODEL_DIR --rank R --transport T [--port P] [--bind ADDR] [--slots S] [--capacity C] [--max-rows R] [--model-id ID] [--max-tokens N] [--dspark-mode off|auto|on] [--dspark DIR] [--admin] [--resume-check P.u32] [--print-model-graph] [--print-plan] [--deploy FILE|auto] [--deploy-check]\n";
-        p.exit_code = arguments.empty() ? 2 : 0; return p;
+        p.exit_code = argc == 1 ? 2 : 0; return p;
     }
     SessionInputs session_options;
     auto& opt = p.opt;
@@ -406,15 +410,23 @@ void install_session_service(sv::ServiceFactories& factories, SessionAssetLoader
         s.preparation=std::make_shared<ServePreparation>(prepare_serve(s.arguments));
     };
     f.early_exit=[](const sv::ServiceSelection& s,std::ostream& out)->std::optional<int> {
-        const auto& p=prepared(s); if(p.exit_code) {out<<p.output;return p.exit_code;}return {};
+        const auto& p=prepared(s);
+        if (p.exit_code) {
+            if (*p.exit_code == 0 && p.output.empty()) out << p.kv.receipt() << '\n';
+            out << p.output;
+            return p.exit_code;
+        }
+        return {};
     };
     f.inspect=[](const sv::ServiceSelection& s,std::ostream& out) {
         const auto& p=prepared(s);
         defaults::Cli cli;cli.app="serve";cli.transport=p.transport_spec;cli.slots=p.opt.slots;cli.capacity=p.opt.capacity;cli.max_rows=p.opt.max_rows;
+        out << p.kv.receipt() << '\n';
         out<<defaults::effective_config(cli,[](const char* k){return std::getenv(k);});
     };
     f.create=[loader](const sv::ServiceSelection& s) {
         const auto& p=prepared(s);
+        strix::session::kv_precision::emit_receipt(p.kv);
         auto assets=loader(p);
         if (assets) assets->shared.sampler_options=s.sampler_options;
         return std::make_unique<Service>(p,std::move(assets));

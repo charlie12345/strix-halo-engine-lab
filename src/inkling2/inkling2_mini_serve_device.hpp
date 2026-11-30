@@ -76,6 +76,7 @@ inline MiniServeCohort make_mini_device_cohort(
     auto weights = resolve_mini_resident_weight_load(opt.tier, weight_options, scope.view(), extent);
     if (!(scope.checkpoint == weight::Digest256{})) std::cerr << weight::weight_load_scope_receipt(scope.view()) << '\n';
     std::uint64_t slot_bytes = 0;
+    std::uint64_t slot_host_kv_bytes = 0;
     unsigned lanes = 0;
     MiniDecoderLevers levers;
     bool windows = false;
@@ -145,7 +146,7 @@ inline MiniServeCohort make_mini_device_cohort(
                 weights.roles(), tape_rows, draft_taps, rows, route ? opt.prefill_tail : 0U,
                 opt.experts_nvfp4, opt.controller_one_plane, route, lowbit, slot_cap,
                 wants_windows && mini_verify_limit(packed_decode) == kMiniWideVerifyRows,
-                kServeHip && packed_decode);
+                kServeHip && packed_decode, mini_kv_form(opt.kv), opt.kv_host_tail_rows);
             if (!mini_decode_only_pack_route_ok(calibrated, decode_only_pack, decoder->prefill_emits_first())) {
                 if (weight_selection.per_request)
                     throw std::runtime_error("request weight residency requires the admitted emits-first route");
@@ -179,7 +180,8 @@ inline MiniServeCohort make_mini_device_cohort(
             // Verify window programs for the staged windows: the command line's rule (on by default,
             // STRIX_INKLING_WINDOW_PROGRAMS=0 turns them off) and its proven levers (identity fixture q52r: EXACT levers only), so a served window runs the command
             // line's window arithmetic and wall.
-            window_programs = windows && mini_window_programs_requested();
+            window_programs = windows && !opt.kv.changes_output() && opt.kv_host_tail_rows == 0U &&
+                              mini_window_programs_requested();
             // The fold the backend runs (levers), not the request: CUDA declines the default-on fold.
             if (window_programs && !mini_window_programs_proven(opt.combine_image, levers.prepared_round_fold,
                                                                 opt.experts_nvfp4, opt.controller_one_plane,
@@ -211,6 +213,7 @@ inline MiniServeCohort make_mini_device_cohort(
             }
             // Apply the screened-plane policy once, with the admitted slot size.
             slot_bytes = decoder->slot_bytes();
+            slot_host_kv_bytes = decoder->slot_host_kv_bytes();
             lanes = mini_serve_kv_slots(*decoder, memory.free, memory.total, budget.device_bytes, opt.kv_bytes, slot_cap);
             if (calibrated && weight_selection.per_request && opt.speculation && (!windows || lanes < slot_cap))
                 throw std::runtime_error("request weight residency cannot retain the speculative slot");
@@ -317,7 +320,8 @@ inline MiniServeCohort make_mini_device_cohort(
         // implicit CUDA chunk (and the explicit HIP tall-chunk option) has more than one candidate; the bound leaves
         // verify tapes out, so it can only over-estimate and the candidate's own load decides.
         const auto bound = [&](std::uint32_t chunk) -> std::uint32_t {
-            const auto bytes = MiniResidentDecoder::held_back_slot_bytes(opt.context, chunk, rows);
+            const auto bytes = MiniResidentDecoder::held_back_slot_bytes(opt.context, chunk, rows, mini_kv_form(opt.kv),
+                                                                      opt.kv_host_tail_rows);
             const std::uint64_t returned = incumbent_free + incumbent_slot_bytes;
             const std::uint64_t room = returned > bytes ? returned - bytes : 0U;
             const auto memory = mini_gpu::memory_info();
@@ -337,6 +341,12 @@ inline MiniServeCohort make_mini_device_cohort(
     if (opt.served_cli_route && !served_route)
         std::cerr << "Inkling served_route declined: the command line's chunk " << opt.prefill_rows
                   << " rows could not keep the slot target; held-back route at chunk " << chunk_rows << " rows\n";
+    if (opt.kv.changes_output() || opt.kv_host_tail_rows != 0U)
+        std::cerr << "Inkling KV schedule=eager-resident\n";
+    if (opt.kv_host_tail_rows != 0U)
+        std::cerr << "kv_placement=device+mapped-host host_tail_rows=" << opt.kv_host_tail_rows
+                  << " host_kv_bytes_per_slot=" << slot_host_kv_bytes
+                  << " total_host_kv_bytes=" << slot_host_kv_bytes * lanes << '\n';
     const auto ready_memory = mini_gpu::memory_info();
     std::cerr << "Inkling " << backend << " slots " << lanes << " context " << opt.context
               << " slots_requested " << requested << " slot_cap " << slot_cap << " slot_target " << slot_target
@@ -345,6 +355,7 @@ inline MiniServeCohort make_mini_device_cohort(
               << " slot_limit " << (lanes < slot_cap ? "resident-memory" : slot_cap < requested ? "geometry" : "requested")
               << " prefill_chunk " << chunk_rows
               << " moe_decode " << mini_decode_form_name(packed_decode)
+              << " " << opt.kv.identity()
               << " KV and history bytes per slot " << slot_bytes
               << " slot budget free bytes " << admission_free
               << " resident_ready_bytes " << ready_memory.total - ready_memory.free

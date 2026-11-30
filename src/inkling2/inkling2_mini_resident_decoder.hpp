@@ -139,7 +139,8 @@ public:
                         bool capture_draft_taps = false, unsigned decode_rows = 1U, unsigned tail_rows = 0U,
                         bool narrow_experts = false, bool controller_one_plane = false, bool served_route = false,
                         MiniLowBitRows lowbit = {}, unsigned slot_capacity = 0U,
-                        bool wide_verify = false, bool explicit_packed_cohort = false)
+                        bool wide_verify = false, bool explicit_packed_cohort = false,
+                        kv::Form kv_form = kv::Form::bf16, unsigned kv_host_tail_rows = 0U)
         : prefill_rows_(MiniResidentBackend::checked_chunk_rows(max_chunk_rows)),
           tail_rows_((admits_served_route(served_route) ? admitted_tail_capacity : admitted_tail_rows)(
               prefill_rows_, tail_rows <= std::numeric_limits<unsigned>::max() - prefill_rows_
@@ -149,7 +150,8 @@ public:
           verify_limit_(mini_verify_limit(wide_verify, packed_decode)),
           max_rows_(std::max({MiniResidentBackend::checked_chunk_rows(prefill_rows_ + tail_rows_),
                               wide_verify ? verify_limit_ : std::min(verify_limit_, verify_rows), decode_rows_})),
-          layout_(max_positions, max_rows_), weight_plan_(read_plan(checkpoint, storage, lowbit, narrow_experts)),
+          layout_(max_positions, max_rows_, resident_kv_form(kv_form, kv_host_tail_rows), kv_host_tail_rows),
+          weight_plan_(read_plan(checkpoint, storage, lowbit, narrow_experts)),
           weight_storage_(weight_plan_.bytes()), narrow_storage_(weight_plan_.narrow_bytes()),
           activations_(mini_resident_activation_elements(max_rows_)),
           history_backup_(session::cache_buffer_elements<float>(layout_.convolution_elements())),
@@ -161,7 +163,8 @@ public:
 #if !defined(__HIPCC__)
           token_ids_(max_rows_),
 #endif
-          weights_(upload_weights(controller_one_plane, lowbit)), backend_(weights_, max_rows_, stream_.get(), packed_decode, step_graphs,
+          weights_(upload_weights(controller_one_plane, lowbit)), backend_(weights_, max_rows_, stream_.get(),
+                                                     packed_decode, step_graphs && !eager_kv(),
                                                      admits_served_route(served_route) || explicit_packed_cohort,
                                                      lowbit.arithmetic, verify_limit_),
           lowbit_timing_(std::move(lowbit.timing)), served_cli_route_(admits_served_route(served_route)),
@@ -174,6 +177,7 @@ public:
             emplace_screen(1U);
         head_ = {screen_.has_value(), MiniHeadReason::hip_binding};
 #endif
+        if (eager_kv()) cohort_policy_.enabled = false;
         cohort_context_ = max_positions;
         allocate_slots(1U);
         // A staged verify window records the input rows of every convolution stream, so a partial commit rebuilds
@@ -360,16 +364,20 @@ public:
         const auto tap_bytes = MiniDSparkTapPlan::elements(cohort_tap_rows_) * sizeof(std::uint16_t);
         const auto draft_bytes = cohort_tap_rows_ == 0U ? 0U :
             mini_dspark_context_bytes(cohort_tap_rows_);
-        return layout_.kv_bytes() + layout_.convolution_bytes() + slot_tape_elements() * sizeof(float) + tap_bytes + draft_bytes;
+        return layout_.device_kv_bytes() + layout_.convolution_bytes() +
+               slot_tape_elements() * sizeof(float) + tap_bytes + draft_bytes;
     }
+    [[nodiscard]] std::uint64_t slot_host_kv_bytes() const { return layout_.host_kv_bytes(); }
     // slot_bytes() of a decoder built for the held-back served route (no tail, no verify rows, so no slot tapes) at
     // `chunk` prefill rows and `decode_rows` lanes, before it is built (the served chunk ladder's host bound).
     [[nodiscard]] static std::uint64_t held_back_slot_bytes(unsigned max_positions, unsigned chunk,
-                                                           unsigned decode_rows) {
+                                                           unsigned decode_rows, kv::Form form = kv::Form::bf16,
+                                                           unsigned kv_host_tail_rows = 0U) {
         const auto rows = std::max(MiniResidentBackend::checked_chunk_rows(chunk),
                                    MiniResidentBackend::checked_chunk_rows(decode_rows));
-        const MiniSessionStatePlan layout(max_positions, rows);
-        return layout.kv_bytes() + layout.convolution_bytes();
+        const MiniSessionStatePlan layout(max_positions, rows, resident_kv_form(form, kv_host_tail_rows),
+                                          kv_host_tail_rows);
+        return layout.device_kv_bytes() + layout.convolution_bytes();
     }
 
     void allocate_slots(unsigned slots) {
@@ -793,7 +801,7 @@ public:
     // (tests/inkling2/mini_window_program_device_fixture.hpp, q52r) proves every stage of the captured window equal to
     // the eager verify pass for the EXACT levers; the owner (the CUDA CLI) turns them on for that profile. Off, every
     // staged verify window runs eagerly.
-    void set_window_programs(bool enabled) noexcept { window_programs_ = enabled; }
+    void set_window_programs(bool enabled) noexcept { window_programs_ = enabled && !eager_kv(); }
     [[nodiscard]] bool window_programs() const noexcept { return window_programs_; }
     // Capture the verify window program of every width 2..max_verify_rows() before the first request (load time, slot 0
     // empty): the first window of a width otherwise captures inside the timed decode (+18..+28 ms per width on the RTX
@@ -1255,7 +1263,9 @@ public:
     // active (HIP, qualified target); every entry point that resolves the profile passes the resolved state.
     bool set_combine_image(bool selected) { return backend_.set_combine_image(selected); }
     // Resolved projected-bias attention lever (mini_attn_projected_bias); set once after construction.
-    void set_attention_projected_bias(bool enabled) { backend_.set_attention_projected_bias(enabled); }
+    void set_attention_projected_bias(bool enabled) {
+        backend_.set_attention_projected_bias(enabled && !eager_kv());
+    }
     // Resolved verify rows lever (mini_verify_rows, kMiniVerifyRows); set once after construction, before any append.
     // Admitted on HIP when verify windows of two or more rows exist: a window's score rows take the pitched rows head
     // (project_head_rows), its attention one lanes launch set, and slot 0 records the convolution inputs of a staged
@@ -1317,7 +1327,23 @@ public:
 private:
     friend class MiniResidentDSpark;
     friend class MiniDFlashTarget;
+    [[nodiscard]] bool eager_kv() const {
+        return layout_.kv_form() != kv::Form::bf16 || layout_.host_kv_elements_per_plane() != 0U;
+    }
+
+    static kv::Form resident_kv_form(kv::Form form, [[maybe_unused]] unsigned kv_host_tail_rows) {
+#if defined(__HIPCC__)
+        require_mini_kv_host_tail(kv_host_tail_rows, "hip");
+        if (form != kv::Form::bf16) throw std::invalid_argument("Inkling HIP requires BF16 KV");
+#endif
+        return form;
+    }
+
+#if defined(__HIPCC__)
     using Slot = session::ResidentRowSlot<MiniSessionStatePlan, mini_gpu::Buffer>;
+#else
+    using Slot = session::ResidentRowSlot<MiniSessionStatePlan, mini_gpu::Buffer, mini_gpu::MappedHostBuffer>;
+#endif
 
     // Directory entry of every allocated slot (K plane, V plane, histories): the state::StateTable layout the
     // cohort programs read. Slots never move, so programs stay valid when slots are added.

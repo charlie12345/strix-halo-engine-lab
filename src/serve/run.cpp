@@ -4,6 +4,7 @@
 #include "strix/serve/run.hpp"
 #include "strix/serve/prefix_mark_options.hpp"
 #include "strix/serve/serve_config.hpp"
+#include "strix/session/kv_precision.hpp"
 
 #include <charconv>
 #include <filesystem>
@@ -54,7 +55,8 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
             {"placement", "--placement", Kind::value},
             {"prefix_cache_intermediate_limit", "--prefix-cache-intermediate-limit", Kind::value},
             {"all_on", "--all-on", Kind::flag}, {"all_on_band", "--all-on-band", Kind::value},
-            {"loop", "--loop", Kind::value}, {"loop_exit", "--loop-exit", Kind::value}};
+            {"loop", "--loop", Kind::value}, {"loop_exit", "--loop-exit", Kind::value},
+            session::kv_precision::kServeConfigOption};
         auto file = config_file::expand(argc, argv, shell_options);
         if (file.print) { out << file.effective; return 0; }
         std::vector<char*> expanded;

@@ -179,6 +179,23 @@ steps keep their existing attention forms. Use `STRIX_INKLING_DECODE_SPLIT=0`
 and `STRIX_INK_MOE_W4A4=0` to disable the individual levers.
 [Decode band and gate](../../optimizations.md#inkling-2-mini-cuda-decode-one-row-attention-through-the-shared-split-kv-decode-fast--turbo-default).
 
+## KV precision and placement
+
+The native cache is BF16. CUDA accepts `--profile turbo --kv fp8` for
+qualification of compact E4M3 KV with one E8M0 scale per 32 values. EXACT and
+FAST use BF16. TURBO also defaults to BF16 while the CUDA FP8 arm awaits gate
+v2 and workload timing. HIP keeps BF16 and reports that FP8 is unavailable.
+`--kv native` explicitly selects BF16. For `strix-serve`, the same setting is
+available as `kv = "fp8"` in the serve config. CLI and serve receipts name
+the selected precision and storage form.
+
+On CUDA, `--kv-host-tail ROWS` places the last `ROWS` positions of each global
+attention visit in mapped host memory. The context capacity includes the
+device prefix and host tail. Sliding attention and convolution history stay
+on the device. Placement applies to either cache precision and keeps the
+selected representation across the cutoff. The receipt reports the mapped
+rows and bytes. FP8 and mapped host KV currently use eager resident launches.
+
 ## Two nodes: replicas
 
 The model fits one node, so two nodes serve independent requests as

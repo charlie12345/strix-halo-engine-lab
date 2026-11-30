@@ -418,11 +418,9 @@ Resolution resolve(Name profile, App app, const Inputs& inputs, std::span<const 
             if (lever.name == "decode_attention" && profile == Name::standard &&
                 (entry.value == "g4-dattn-f1" || entry.value == dattn_form_value)) {
                 namespace kvp = strix::session::kv_precision;
-                constexpr kvp::Caps caps{"gemma4", kvp::Precision::fp32,
-                    kvp::bit(kvp::Precision::fp16) | kvp::bit(kvp::Precision::int8)};
                 kvp::Request request;
                 kvp::set(request, entry.value == dattn_form_value ? "int8" : "fp16", lever.env);
-                (void)kvp::resolve(profile, request, caps);
+                (void)resolve_kv(profile, request, true);
             }
             if ((entry.status == Status::explicit_env || entry.status == Status::explicit_cli) && !lever.asset &&
                 entry.value != lever.builtin) {
@@ -439,6 +437,30 @@ Resolution resolve(Name profile, App app, const Inputs& inputs, std::span<const 
             out.entries.push_back(std::move(entry));
     });
     return out;
+}
+
+session::kv_precision::Resolution resolve_kv(Name tier, const session::kv_precision::Request& request, bool device) {
+    auto caps = kKvCaps;
+    if (!device) caps.supported = 0U;
+    return session::kv_precision::resolve(tier, request, caps);
+}
+
+std::string_view kv_decode_form(session::kv_precision::Precision precision) {
+    using session::kv_precision::Precision;
+    if (precision == Precision::int8) return dattn_form_value;
+    if (precision == Precision::fp16) return "g4-dattn-f1";
+    return "exact";
+}
+
+void observe_kv(session::kv_precision::Resolution& kv, const Resolution& profile) {
+    namespace kvp = session::kv_precision;
+    const auto* entry = profile.find("decode_attention");
+    if (!entry || (entry->value != "g4-dattn-f1" && entry->value != dattn_form_value)) return;
+    const auto precision = entry->value == dattn_form_value ? kvp::Precision::int8 : kvp::Precision::fp16;
+    if (kv.precision != precision) kv.source = kvp::Source::lever;
+    kv.precision = precision;
+    kv.form = kKvCaps.form(precision);
+    kv.note = "global decode mirror; native FP32 master";
 }
 
 std::vector<std::string> Resolution::notices() const {

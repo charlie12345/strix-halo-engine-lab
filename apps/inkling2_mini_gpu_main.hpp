@@ -54,15 +54,20 @@ public:
                      bool controller_one_plane = false, bool attn_projected_bias = false, bool screened_head = false,
                      unsigned verify_rows = 0U, MiniLowBitRows lowbit = {}, bool plain_program = false,
                      const char* dflash = nullptr, bool block_wins_ties = false, bool decode_split = false,
-                     profile::Name tier = profile::Name::standard)
+                     profile::Name tier = profile::Name::standard,
+                     kv::Form kv_form = kv::Form::bf16, unsigned kv_host_tail_rows = 0U)
         : decoder_(load.checkpoint, load.positions, load.prefill_chunk, load.packed_decode, step_graphs, storage,
                    load.verify_rows, dspark != nullptr || dflash != nullptr || load.scl, 1U, load.prefill_tail, narrow_experts, controller_one_plane, false, lowbit, 0U,
                    load.verify_rows > kMiniMaxVerifyRows &&
-                       mini_verify_limit(load.packed_decode) == kMiniWideVerifyRows),
+                       mini_verify_limit(load.packed_decode) == kMiniWideVerifyRows, false, kv_form,
+                   kv_host_tail_rows),
           projected_bias_(attn_projected_bias), block_wins_ties_(block_wins_ties) {
         const auto levers = configure_mini_decoder(decoder_, moe_w4a4, combine_image, prepared_round_fold,
                                                    attn_projected_bias, screened_head, verify_rows);
         require_mini_calibrated_cli_slot(lowbit, decoder_.slot_bytes());
+        if (kv_host_tail_rows != 0U)
+            std::cerr << "kv_placement=device+mapped-host host_tail_rows=" << kv_host_tail_rows
+                      << " host_kv_bytes=" << decoder_.slot_host_kv_bytes() << '\n';
         std::cerr << "Inkling down_image " << mini_down_image_name(levers.down_image, combine_image) << '\n';
         std::cerr << "Inkling prepared_round_fold " << mini_round_fold_name(levers.prepared_round_fold, prepared_round_fold)
                   << '\n';
@@ -120,7 +125,8 @@ public:
         // Off switch STRIX_INKLING_WINDOW_PROGRAMS=0. With a drafter every width is captured here, at load, so no capture
         // wall enters a timed decode (prewarm_window_programs; the line counts them, and the end line counts any later).
         const bool asked = mini_window_programs_requested();  // the server's rule too (inkling2_mini_weight_options.hpp)
-        const bool proven = mini_window_programs_proven(combine_image, levers.prepared_round_fold, narrow_experts,
+        const bool proven = kv_form == kv::Form::bf16 && kv_host_tail_rows == 0U &&
+                            mini_window_programs_proven(combine_image, levers.prepared_round_fold, narrow_experts,
                                                         controller_one_plane, moe_w4a4, attn_projected_bias, storage);
         if (asked && proven) decoder_.set_window_programs(true);
         else if (asked) std::cerr << "inkling2 verify window programs declined (unproven for this profile: the identity "
@@ -325,7 +331,8 @@ inline void run_gate(const char* checkpoint, const Options& options, std::span<c
         auto decoder = std::make_unique<MiniResidentDecoder>(checkpoint, positions, max_rows, options.generation.packed_decode,
             options.step_graphs.value_or(MiniResidentBackend::resolve_step_graphs()), weights.roles(),
             0U, false, 1U, 0U, mini_experts_nvfp4(options.tier),
-            mini_controller_one_plane(options.tier), false, lowbit);
+            mini_controller_one_plane(options.tier), false, lowbit, 0U, false, false, mini_kv_form(options.kv),
+            options.kv_host_tail_rows);
         levers = configure_mini_decoder(*decoder, options.tier);
         require_mini_calibrated_cli_slot(lowbit, decoder->slot_bytes());
         return decoder;
@@ -508,17 +515,12 @@ int main(int argc, char** argv) {
 #endif
                      "\n"
                      "       MODEL.safetensors --tokenize FILE [--tokenizer FILE]\n"
-                     "       --profile exact|fast|turbo (default exact) [--qualify-q8 | --no-weight-q8]\n"
+                     "       --profile exact|fast|turbo (default exact) [--kv native|bf16|fp8]"
+                     " [--kv-host-tail ROWS] [--qualify-q8 | --no-weight-q8]\n"
                      "       --controller-planes 3|1 (default 3; 1 is a CUDA FAST/TURBO candidate)\n";
         return 2;
     }
     try {
-        // --kv through the shared KV form registry (bf16 native; other forms refused with their table state).
-#if defined(__HIPCC__)
-        (void)strix::session::kv_forms::bind_main(argc, argv, strix::session::kv_forms::Engine::inkling, strix::session::kv_forms::Backend::hip);
-#else
-        (void)strix::session::kv_forms::bind_main(argc, argv, strix::session::kv_forms::Engine::inkling, strix::session::kv_forms::Backend::cuda);
-#endif
         serve::SerialGenerationFamily family{
             executable, "Inkling 2 Mini", "MODEL.safetensors",
             kVocabulary, kOutputVocabulary, kMaxContext, kMiniEosToken,
@@ -546,6 +548,9 @@ int main(int argc, char** argv) {
 #else
         auto options = cli::parse(argc, argv, family, kMiniBuildBackend);
 #endif
+        strix::session::kv_precision::emit_receipt(options.kv);
+        if (options.kv.changes_output() || options.kv_host_tail_rows != 0U)
+            std::cerr << "Inkling KV schedule=eager-resident\n";
 #if defined(STRIX_INKLING2_MEDIA)
         family.media = cli::mini_media_opener(options.tier, std::cerr);  // image recipe: this run's resolution
 #endif
@@ -714,7 +719,7 @@ int main(int argc, char** argv) {
                 return std::make_unique<cli::DeviceCliDecoder>(load, step_graphs, loaded->plan.roles(), dspark,
                     moe_w4a4, combine_image, round_fold, narrow, controller_one_plane, projected_bias, screened_head,
                     verify_rows, std::move(lowbit), plain_program, dflash, block_arm.wins_ties, decode_split,
-                    options.tier.profile);
+                    options.tier.profile, mini_kv_form(options.kv), options.kv_host_tail_rows);
             });
             const bool pack_declined = weight_options.governed_sp4 &&
                                        loaded->plan.head_storage != strix::weight::kSP4TWeightStorage;

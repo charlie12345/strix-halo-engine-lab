@@ -102,8 +102,8 @@ public:
     void accept(std::span<const std::uint32_t> emitted) override;
     // The verify price of the block about to draft (BlockDrafter calls it before every non-pre-launched chain draft).
     // Where the forward emits confidence, the first call binds the confidence row prior below on the arbiter's verify
-    // walls (opt-in STRIX_DRAFT_ROW_PRIOR=1: a default-on candidate for the integrated device measurement; host replay
-    // 1node-reach golden ran 33.0 vs 35.3 tok/s best with it, so it stays off until a device receipt). One-shot: a draft without a price for that
+    // walls (STRIX_DRAFT_ROW_PRIOR, default on for the integrated device measurement, =0 off; host replay
+    // 1node-reach golden ran 33.0 vs 35.3 tok/s best with it, the device receipt decides). One-shot: a draft without a price for that
     // call is not trimmed. An explicit bind_row_prior keeps its own prices and ignores this.
     void price_verify(const Arbiter& arbiter, std::uint64_t context, double draft_ms) override;
     [[nodiscard]] const BlockPolicy& policy() const { return policy_; }

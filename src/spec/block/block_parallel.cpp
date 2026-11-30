@@ -100,7 +100,7 @@ BlockPolicy g4_dflash() {
 }
 
 ParallelBlockDrafter::ParallelBlockDrafter(const BlockPolicy& policy, BlockForward& forward)
-    : policy_(policy), forward_(forward), row_prior_on_(envcfg::flag("STRIX_DRAFT_ROW_PRIOR", false)) {
+    : policy_(policy), forward_(forward), row_prior_on_(envcfg::flag("STRIX_DRAFT_ROW_PRIOR", true)) {
     validate(policy_);
 }
 

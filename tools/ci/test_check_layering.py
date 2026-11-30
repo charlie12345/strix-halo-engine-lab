@@ -124,6 +124,19 @@ class Layering(unittest.TestCase):
             with self.assertRaises(ValueError):
                 cl.read_allowlist(p)
 
+    def test_rewriting_cannot_bless_growth(self):
+        older = {("model-kernel", "src/glm/a.hip"): 2}
+        smaller = {("model-kernel", "src/glm/a.hip"): 1}
+        grown = {**older, ("model-kernel", "src/minimax/new.hip"): 1}
+        self.assertEqual(cl.growth(smaller, older), [])
+        self.assertEqual(len(cl.growth(grown, older)), 1)
+        self.assertEqual(len(cl.growth(grown, smaller)), 2)
+        self.assertEqual(cl.compare(grown, grown), [])  # a hand-edited list cannot hide the prior growth
+        report = list(cl.report_families(grown))
+        self.assertTrue(report[0].startswith("glm: "))
+        self.assertEqual(report[1], "  model-kernel src/glm/a.hip 2")
+        self.assertTrue(report[2].startswith("minimax: "))
+
 
 if __name__ == "__main__":
     unittest.main()

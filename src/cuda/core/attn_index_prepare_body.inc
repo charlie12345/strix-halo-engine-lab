@@ -129,6 +129,13 @@ __global__ void norm_rope_kernel(float* __restrict__ values, std::uint64_t row_s
 
 // ------------------------------------------------------------------------------------------------------------------
 // store_rows_kernel<Rows> (H:3647-3671): raw index key, K, V -> BF16 (exact for BF16-valued inputs).
+template <bool Fp16>
+__device__ __forceinline__ std::uint16_t encode_kv16(float value) {
+    if constexpr (Fp16) return __half_as_ushort(__float2half_rn(value));
+    return to_bf16(value);
+}
+
+template <bool Fp16 = false>
 __device__ __forceinline__ void store_kernel_body(const float* __restrict__ ik, const float* __restrict__ k, const float* __restrict__ v,
     std::uint64_t first_position, std::uint16_t* __restrict__ raw, std::uint16_t* __restrict__ kv) {
     const auto r = blockIdx.y;
@@ -137,13 +144,14 @@ __device__ __forceinline__ void store_kernel_body(const float* __restrict__ ik, 
     if (f < kIndexDim) raw[position * kIndexDim + f] = to_bf16(ik[static_cast<std::uint64_t>(r) * kIndexDim + f]);
     if (f < kKvWidth) {
         const auto base = position * kKvWidth * 2ULL;
-        kv[base + f] = to_bf16(k[static_cast<std::uint64_t>(r) * kKvWidth + f]);
-        kv[base + kKvWidth + f] = to_bf16(v[static_cast<std::uint64_t>(r) * kKvWidth + f]);
+        kv[base + f] = encode_kv16<Fp16>(k[static_cast<std::uint64_t>(r) * kKvWidth + f]);
+        kv[base + kKvWidth + f] = encode_kv16<Fp16>(v[static_cast<std::uint64_t>(r) * kKvWidth + f]);
     }
 }
+template <bool Fp16 = false>
 __global__ void store_kernel(const float* __restrict__ ik, const float* __restrict__ k, const float* __restrict__ v,
     std::uint64_t first_position, std::uint16_t* __restrict__ raw, std::uint16_t* __restrict__ kv) {
-    store_kernel_body(ik, k, v, first_position, raw, kv);
+    store_kernel_body<Fp16>(ik, k, v, first_position, raw, kv);
 }
 
 // ------------------------------------------------------------------------------------------------------------------

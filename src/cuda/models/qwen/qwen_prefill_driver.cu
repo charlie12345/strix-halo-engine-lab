@@ -1386,6 +1386,8 @@ ResidencyPlan plan_residency(const Config& config) {
 Prefill::Prefill(const Config& config) : impl_(std::make_unique<Impl>()) {
     auto& m = *impl_;
     m.cfg = qwen_options::resolve_route(config);
+    if (m.cfg.qsa_kv_fp16 && (!m.cfg.decode || m.cfg.export_state || m.cfg.forms.qsa_mma))
+        throw std::invalid_argument("FP16 QSA K/V requires resident decode and FP32 attention");
     m.route_policy = *m.cfg.route_policy; // frozen before device work; no second environment lookup
     m.state_type = recurrent_state_policy().type;
     // Typed prefill currently rounds at call boundaries. Reject before device or
@@ -1949,7 +1951,7 @@ void Prefill::Impl::qsa_core(std::uint32_t l, const Segment& seg) {
     const auto qw = qsa_weights(l);
     const auto o = qsa_ordinal(l);
     SessionState& ss = *seg.s;
-    const qsa::LayerState st{ss.kv[o], ss.raw_index[o], ss.pooled[o], &ss.pooled_valid[o]};
+    const qsa::LayerState st{ss.kv[o], ss.raw_index[o], ss.pooled[o], &ss.pooled_valid[o], cfg.qsa_kv_fp16};
     qsa::layer_core_prepared(rb, seg.rows, seg.p0, qw, st, rope, tables, qws, stream, cfg.forms.qsa_mma && !window);
     executed_forms.qsa_mma |= cfg.forms.qsa_mma && !window && seg.rows != 0;
 }
@@ -1966,7 +1968,7 @@ void Prefill::Impl::qsa_layer(std::uint32_t l, const Segment* seg, std::uint32_t
     for (std::uint32_t i = 0; i < count; ++i) {
         if (i > 0 && seg[i].offset != seg[i - 1].offset + seg[i - 1].rows) throw std::logic_error("qsa_layer: segments not contiguous");
         SessionState& ss = *seg[i].s;
-        st[i] = qsa::SegmentState{seg[i].rows, seg[i].p0, qsa::LayerState{ss.kv[o], ss.raw_index[o], ss.pooled[o], &ss.pooled_valid[o]}};
+        st[i] = qsa::SegmentState{seg[i].rows, seg[i].p0, qsa::LayerState{ss.kv[o], ss.raw_index[o], ss.pooled[o], &ss.pooled_valid[o], cfg.qsa_kv_fp16}};
     }
     if (seg[0].offset != 0) throw std::logic_error("qsa_layer: segments must start at row 0");
     qsa::layer_core_multi(rb, st, count, qw, rope, tables, qws, stream);
@@ -1993,7 +1995,7 @@ void Prefill::Impl::qsa_replay_maps(const Segment* seg, std::uint32_t count) {
         qsa::SegmentState st[kMaxStepRows];
         for (std::uint32_t i = 0; i < count; ++i) {
             SessionState& ss = *seg[i].s;
-            st[i] = qsa::SegmentState{seg[i].rows, seg[i].p0, qsa::LayerState{ss.kv[o], ss.raw_index[o], ss.pooled[o], &ss.pooled_valid[o]}};
+            st[i] = qsa::SegmentState{seg[i].rows, seg[i].p0, qsa::LayerState{ss.kv[o], ss.raw_index[o], ss.pooled[o], &ss.pooled_valid[o], cfg.qsa_kv_fp16}};
         }
         qsa::prepare_replay(st, count, qws, qsa_maps_pinned[o]);
     }
@@ -2578,7 +2580,7 @@ std::vector<StepResult> Prefill::verify_cohort(const std::vector<CohortRows>& co
                 std::uint32_t seg_rows[kMaxStepRows] = {};
                 bool own_pools = true;  // every session keeps its pooled keys (else each window re-pools from block 0)
                 for (std::uint32_t i = 0; i < n; ++i) { seg_rows[i] = segs[i].rows; own_pools = own_pools && segs[i].s->pooled[0]; }
-                const bool dev_qsa = m.qsa_graph && own_pools && (m.multiseg || n == 1) && qsa::graph_shape(seg_rows, n, m.qws, dev_shape);
+                const bool dev_qsa = m.qsa_graph && own_pools && (m.multiseg || n == 1) && qsa::graph_shape(seg_rows, n, m.qws, dev_shape, m.cfg.qsa_kv_fp16);
                 const auto close = [&] {
                     cudaGraph_t graph = nullptr;
                     ck(cudaStreamEndCapture(m.stream, &graph), "end capture");
@@ -2818,10 +2820,13 @@ void Prefill::export_segments(SessionId session, const std::vector<RowSegment>& 
     catch (...) { cudaStreamSynchronize(stream); throw; }
 }
 
-void Prefill::import_state(SessionId session, std::uint64_t length, const std::vector<RowSegment>& segments, const void* fixed) {
+void Prefill::import_state(SessionId session, std::uint64_t length, const std::vector<RowSegment>& segments, const void* fixed,
+                           std::uint64_t source_target) {
     auto& m = *impl_;
     auto& s = m.session(session);
     qwen_route::require_composition(m.route_policy.enabled, qwen_route::Composition::untagged_state_import);
+    if ((source_target != 0 || m.cfg.qsa_kv_fp16) && source_target != s.target_identity)
+        throw std::invalid_argument("prefix import target identity mismatch");
     if (!fixed || length == 0 || length >= s.capacity) throw std::invalid_argument("prefix import length/fixed");
     m.mtp_on(qmd::Use::replace_rows, s);  // the import replaces the rows
     std::uint64_t end = 0;

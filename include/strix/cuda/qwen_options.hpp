@@ -240,6 +240,13 @@ inline Resolved resolve(const Request& r, Entry entry, std::string_view default_
         out.choice = cp::choose(out.resolution);
     }
     apply(out.choice, c);
+    c.qsa_kv_fp16 = out.kv.precision == cp::kvp::Precision::fp16;
+    if (c.qsa_kv_fp16) {
+        if (entry != Entry::serve)
+            throw std::invalid_argument("--kv fp16 requires the CUDA resident serve entry");
+        if (c.forms.qsa_mma)
+            throw std::invalid_argument("--kv fp16 requires --qsa-mma off");
+    }
     if (r.no_mtp) {
         c.mtp_sidecar_gguf.clear();
         c.draft_vocab.clear();
@@ -261,6 +268,7 @@ inline Resolved resolve(const Request& r, Entry entry, std::string_view default_
         if(c.route_policy->enabled) throw std::invalid_argument(name+": native IQ RouteBF16 composition unqualified");
     }
     out.contract = with_expert_arithmetic(cp::arithmetic_contract(out.choice), c);
+    if (c.qsa_kv_fp16) out.contract += ";kv=" + std::string(cp::kFp16KvIdentity);
     {  // once per process: the first resolution is the run's
         static const bool all_on_record = (report_all_on(out.choice, c, std::cerr), true);
         (void)all_on_record;
@@ -456,7 +464,9 @@ inline cp::Choice choice_of(const qp::Config& c) {
 }
 // Resolved::contract recomputed from a resolved Config (a running service holds only the Config).
 inline std::string config_arithmetic_contract(const qp::Config& c) {
-    return with_expert_arithmetic(cp::arithmetic_contract(choice_of(c)), c);
+    auto contract = with_expert_arithmetic(cp::arithmetic_contract(choice_of(c)), c);
+    if (c.qsa_kv_fp16) contract += ";kv=" + std::string(cp::kFp16KvIdentity);
+    return contract;
 }
 // Routed-expert arithmetic classes the loaded engine MAY dispatch (qwen_moe enqueue_routed), from load-time facts only.
 // native_experts (Prefill::native_experts) is true when ANY layer has native expert types: it proves the native IQ FP32
@@ -542,6 +552,7 @@ inline ::strix::cuda::qwen_route::Identity numerical_identity(const qp::Config& 
         id.prefill="cuda-qwen-gsq-expert-regime-prefill-v1";
         id.hash=route::hash_part(id.hash,expert_regime(c));
     }
+    if (c.qsa_kv_fp16) id.hash = route::hash_part(id.hash, cp::kFp16KvIdentity);
     return id;
 }
 // Hand-off producer id: the exact CUDA path keeps its historical id bytes; a FAST arithmetic folds its contract in, so an

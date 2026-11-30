@@ -55,6 +55,7 @@ struct LayerState {
     // rows, so the values are the same); blocks touching rows >= first_position are recomputed.
     float* pooled = nullptr;
     std::uint32_t* pooled_valid = nullptr;
+    bool kv_fp16 = false;
 };
 
 // Row buffers of `rows` consecutive positions first_position .. first_position + rows - 1 (row-major, dense).
@@ -176,6 +177,7 @@ struct MultiShape {
     std::uint32_t rows = 0, pool_grid = 0, score_grid = 0, slot_runs = 0;
     dim3 tree_grid{0U, 0U, 0U};  // tree scorer: (row tiles, block tiles, segments) covering the largest segment
     bool head_all = false;
+    bool kv_fp16 = false;
     bool tree_aligned = true;  // every segment's pooled keys 16-B aligned (tree scorer admission, else the shuffle scorer)
 };
 // host: validates, fills the map, this window's eager shape and the pooled-valid counts after it (valid_after[count]);
@@ -183,7 +185,7 @@ struct MultiShape {
 bool prepare_multi(const SegmentState* segments, std::uint32_t count, const Workspace& ws, SegmentMap& map, MultiShape& shape,
     std::uint32_t* valid_after);
 // the fixed graph shape for these segment rows; false = this layout cannot be captured (keep the eager core)
-bool graph_shape(const std::uint32_t* segment_rows, std::uint32_t count, const Workspace& ws, MultiShape& shape);
+bool graph_shape(const std::uint32_t* segment_rows, std::uint32_t count, const Workspace& ws, MultiShape& shape, bool kv_fp16 = false);
 // capture: launches that read the map from device_map (copied before each replay). Replay: prepare_replay fills the host
 // map for that copy and advances the pooled-valid counts exactly as layer_core_multi does around its launches.
 void layer_core_device(const RowBuffers& rows_buf, const SegmentMap* device_map, const MultiShape& shape, const LayerWeights& w,

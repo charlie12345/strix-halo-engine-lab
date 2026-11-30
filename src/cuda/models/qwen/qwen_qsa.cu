@@ -3,6 +3,7 @@
 // the gfx1151 disassembly of hip_indexed_attention_launcher (S: line numbers).
 // Every FP operation is an explicit IEEE intrinsic (__fadd_rn, __fmul_rn, __fmaf_rn, __fdiv_rn) in the HIP order.
 #include "../../core/attn_rowgroup_launch.cuh"
+#include "cuda/core/kv_scalar16.cuh"
 #include "../../core/select_rows.cuh"
 #include "../../core/select_relu_screen.cuh"
 #include "qsa_fused_order.hpp"
@@ -218,7 +219,11 @@ void norm_rope(float* values, std::uint32_t rows, std::uint64_t row_stride, std:
 void store_rows(const float* index_key, const float* k, const float* v, std::uint32_t rows, std::uint64_t first_position,
     const LayerState& state, cudaStream_t stream) {
     if (!rows) return;
-    store_kernel<<<dim3(kKvWidth / 256U, rows), 256, 0, stream>>>(index_key, k, v, first_position, state.raw_index, state.kv);
+    const dim3 grid(kKvWidth / 256U, rows);
+    if (state.kv_fp16)
+        store_kernel<true><<<grid, 256, 0, stream>>>(index_key, k, v, first_position, state.raw_index, state.kv);
+    else
+        store_kernel<false><<<grid, 256, 0, stream>>>(index_key, k, v, first_position, state.raw_index, state.kv);
     check(cudaGetLastError(), "store launch");
 }
 
@@ -282,70 +287,98 @@ void select_rows(float* scores, std::uint32_t max_blocks, std::uint32_t rows, st
     check(selection::enqueue_pick(affine, rows, kBlockPickSpec, stream), "select launch");
 }
 
-void attention_scores(const float* q_gate, std::uint32_t rows, std::uint64_t first_position, const std::uint32_t* selected,
+template <bool Fp16>
+void attention_scores_storage(const float* q_gate, std::uint32_t rows, std::uint64_t first_position, const std::uint32_t* selected,
     const std::uint16_t* kv, float* scores, cudaStream_t stream) {
     if (!rows) return;
     const auto slots = max_selected_count(first_position, rows);
     static const bool wave = strix::envcfg::flag("STRIX_QSA_SCORE_WAVE", false);
     if (wave) {
         const auto waves = static_cast<std::uint64_t>(rows) * (kHeads / kG) * ((slots + kSlots - 1U) / kSlots);
-        attention_score_kernel<<<static_cast<std::uint32_t>((waves + 7U) / 8U), 256, 0, stream>>>(q_gate, rows, first_position,
+        attention_score_kernel<Fp16><<<static_cast<std::uint32_t>((waves + 7U) / 8U), 256, 0, stream>>>(q_gate, rows, first_position,
             selected, kv, scores, slots);
     } else {
-        attention_score_half_kernel<<<dim3((slots + kRun - 1U) / kRun, kKvHeads, rows), 128, 0, stream>>>(q_gate, first_position,
+        attention_score_half_kernel<Fp16><<<dim3((slots + kRun - 1U) / kRun, kKvHeads, rows), 128, 0, stream>>>(q_gate, first_position,
             selected, kv, scores);
     }
     check(cudaGetLastError(), "score launch");
+}
+void attention_scores(const float* q_gate, std::uint32_t rows, std::uint64_t first_position, const std::uint32_t* selected,
+    const std::uint16_t* kv, float* scores, cudaStream_t stream) {
+    attention_scores_storage<false>(q_gate, rows, first_position, selected, kv, scores, stream);
 }
 void attention_softmax(std::uint32_t rows, std::uint64_t first_position, float* scores, const amdmath::Tables& tables, cudaStream_t stream) {
     if (!rows) return;
     softmax_kernel<<<dim3(kHeads, rows), 256, 0, stream>>>(scores, first_position, tables);
     check(cudaGetLastError(), "softmax launch");
 }
-void attention_values(const float* q_gate, std::uint32_t rows, std::uint64_t first_position, const std::uint32_t* selected,
+template <bool Fp16>
+void attention_values_storage(const float* q_gate, std::uint32_t rows, std::uint64_t first_position, const std::uint32_t* selected,
     const std::uint16_t* kv, const float* scores, float* attention_output, const amdmath::Tables& tables, cudaStream_t stream) {
     if (!rows) return;
     if (rows <= core::decode_rows_max() && decode_rows_enabled() && head_pipe_enabled())   // per-(head, row) blocks: any row count
-        attention_output_head_pipe_kernel<<<dim3(kHeads, rows), kOutThreads, 0, stream>>>(q_gate, first_position, selected, kv, scores,
+        attention_output_head_pipe_kernel<Fp16><<<dim3(kHeads, rows), kOutThreads, 0, stream>>>(q_gate, first_position, selected, kv, scores,
             attention_output, tables);
     else if (rows <= core::decode_rows_max() && decode_rows_enabled())
-        attention_output_head_kernel<<<dim3(kHeads, rows), kOutThreads, 0, stream>>>(q_gate, first_position, selected, kv, scores,
+        attention_output_head_kernel<Fp16><<<dim3(kHeads, rows), kOutThreads, 0, stream>>>(q_gate, first_position, selected, kv, scores,
             attention_output, tables);
     else
-        attention_output_kernel<<<dim3(kKvHeads, rows), kOutThreads, 0, stream>>>(q_gate, first_position, selected, kv, scores,
+        attention_output_kernel<Fp16><<<dim3(kKvHeads, rows), kOutThreads, 0, stream>>>(q_gate, first_position, selected, kv, scores,
             attention_output, tables);
     check(cudaGetLastError(), "output launch");
 }
-void attention(const float* q_gate, std::uint32_t rows, std::uint64_t first_position, const std::uint32_t* selected,
-    const std::uint16_t* kv, float* scores, float* attention_output, const amdmath::Tables& tables, cudaStream_t stream, bool mma) {
-    if (mma) { attention_mma(q_gate, rows, first_position, selected, kv, scores, attention_output, stream); return; }
+void attention_values(const float* q_gate, std::uint32_t rows, std::uint64_t first_position, const std::uint32_t* selected,
+    const std::uint16_t* kv, const float* scores, float* attention_output, const amdmath::Tables& tables, cudaStream_t stream) {
+    attention_values_storage<false>(q_gate, rows, first_position, selected, kv, scores, attention_output, tables, stream);
+}
+template <bool Fp16>
+void attention_fused_storage(const float* q_gate, std::uint32_t rows, std::uint64_t first_position,
+    const std::uint32_t* selected, const std::uint16_t* kv, float* attention_output, const amdmath::Tables& tables,
+    cudaStream_t stream);
+
+template <bool Fp16>
+void attention_storage(const float* q_gate, std::uint32_t rows, std::uint64_t first_position, const std::uint32_t* selected,
+    const std::uint16_t* kv, float* scores, float* attention_output, const amdmath::Tables& tables, cudaStream_t stream) {
     // the decode shape keeps the per-head output kernels (attention_values); the fused form serves the prefill shape
     if (fused_enabled() && !(rows <= core::decode_rows_max() && decode_rows_enabled())) {
-        attention_fused(q_gate, rows, first_position, selected, kv, attention_output, tables, stream);
+        attention_fused_storage<Fp16>(q_gate, rows, first_position, selected, kv, attention_output, tables, stream);
         return;
     }
-    attention_scores(q_gate, rows, first_position, selected, kv, scores, stream);
+    attention_scores_storage<Fp16>(q_gate, rows, first_position, selected, kv, scores, stream);
     attention_softmax(rows, first_position, scores, tables, stream);
-    attention_values(q_gate, rows, first_position, selected, kv, scores, attention_output, tables, stream);
+    attention_values_storage<Fp16>(q_gate, rows, first_position, selected, kv, scores, attention_output, tables, stream);
 }
 namespace {
+template <bool Fp16 = false>
 void fused_smem_attr() {
     static const bool attr = [] {
-        check(cudaFuncSetAttribute(attention_fused_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+        check(cudaFuncSetAttribute(attention_fused_kernel<Fp16>, cudaFuncAttributeMaxDynamicSharedMemorySize,
             static_cast<int>(fused_smem_bytes(kMaxSelected))), "fused smem attr");
         return true;
     }();
     (void)attr;
 }
 }  // namespace
-void attention_fused(const float* q_gate, std::uint32_t rows, std::uint64_t first_position, const std::uint32_t* selected,
+template <bool Fp16>
+void attention_fused_storage(const float* q_gate, std::uint32_t rows, std::uint64_t first_position, const std::uint32_t* selected,
     const std::uint16_t* kv, float* attention_output, const amdmath::Tables& tables, cudaStream_t stream) {
     if (!rows) return;
-    fused_smem_attr();
-    attention_fused_kernel<<<dim3(kKvHeads, rows), kFusedThreads, fused_smem_bytes(max_selected_count(first_position, rows)), stream>>>(
+    fused_smem_attr<Fp16>();
+    attention_fused_kernel<Fp16><<<dim3(kKvHeads, rows), kFusedThreads, fused_smem_bytes(max_selected_count(first_position, rows)), stream>>>(
         q_gate, first_position, selected, kv, attention_output, tables);
     check(cudaGetLastError(), "fused attention launch");
 }
+void attention(const float* q_gate, std::uint32_t rows, std::uint64_t first_position, const std::uint32_t* selected,
+    const std::uint16_t* kv, float* scores, float* attention_output, const amdmath::Tables& tables, cudaStream_t stream, bool mma) {
+    if (mma) { attention_mma(q_gate, rows, first_position, selected, kv, scores, attention_output, stream); return; }
+    attention_storage<false>(q_gate, rows, first_position, selected, kv, scores, attention_output, tables, stream);
+}
+
+void attention_fused(const float* q_gate, std::uint32_t rows, std::uint64_t first_position, const std::uint32_t* selected,
+    const std::uint16_t* kv, float* attention_output, const amdmath::Tables& tables, cudaStream_t stream) {
+    attention_fused_storage<false>(q_gate, rows, first_position, selected, kv, attention_output, tables, stream);
+}
+
 std::size_t attention_mma_workspace_bytes(std::uint32_t rows) {
     const auto tiles = rows ? 1U + (rows - 1U) / QsaRowgroup::Rows : 0U;
     return rg::workspace_bytes<QsaRowgroup>(tiles);
@@ -382,6 +415,8 @@ void layer_core_prepared(const RowBuffers& b, std::uint32_t rows, std::uint64_t 
     if (!rows) return;
     if (first_position + rows > static_cast<std::uint64_t>(ws.max_blocks) * kRatio + kRatio)
         throw std::invalid_argument("qwen_qsa layer_core: workspace too small for the positions");
+    if (state.kv_fp16 && mma_attention)
+        throw std::invalid_argument("QSA FP16 K/V requires the FP32 attention body");
     indexer_projection(b.hidden, rows, w, b.index_query, b.index_key, stream);
     // H:4588-4599: index_q, q, k norms (each row only touches its own values; launch order irrelevant).
     norm_rope(b.index_query, rows, kIndexQWidth, kIndexHeads, kIndexDim, kIndexDim, w.index_q_norm, first_position, cs, tables, stream);
@@ -414,7 +449,8 @@ void layer_core_prepared(const RowBuffers& b, std::uint32_t rows, std::uint64_t 
         const auto* q_gate = b.q_gate + static_cast<std::uint64_t>(c) * kQGateWidth;
         auto* out = b.attention_output + static_cast<std::uint64_t>(c) * kAttnWidth;
         if (mma_attention) enqueue_attention_mma(q_gate, n, p0, ws.selected, state.kv, ws.scores, out, stream);
-        else attention(q_gate, n, p0, ws.selected, state.kv, ws.scores, out, tables, stream);
+        else if (state.kv_fp16) attention_storage<true>(q_gate, n, p0, ws.selected, state.kv, ws.scores, out, tables, stream);
+        else attention_storage<false>(q_gate, n, p0, ws.selected, state.kv, ws.scores, out, tables, stream);
     }
 }
 
@@ -435,6 +471,8 @@ bool prepare_multi(const SegmentState* segs, std::uint32_t n, const Workspace& w
     std::uint32_t rows = 0, max_rows = 0, min_rows = 0xffffffffU;
     for (std::uint32_t i = 0; i < n; ++i) {
         const auto& g = segs[i];
+        if (g.state.kv_fp16 != segs[0].state.kv_fp16)
+            throw std::invalid_argument("QSA window has mixed K/V storage");
         if (g.rows == 0) throw std::invalid_argument("qwen_qsa layer_core_multi: empty segment");
         if (g.first_position > std::numeric_limits<std::uint32_t>::max() - g.rows ||
             g.first_position + g.rows > static_cast<std::uint64_t>(ws.max_blocks) * kRatio + kRatio)
@@ -487,6 +525,7 @@ bool prepare_multi(const SegmentState* segs, std::uint32_t n, const Workspace& w
     map.score_begin[n] = waves;
     shape.rows = rows;
     shape.head_all = head_all;
+    shape.kv_fp16 = segs[0].state.kv_fp16;
     shape.pool_grid = pool;
     shape.score_grid = (waves + 7U) / 8U;
     shape.tree_grid = dim3(tree_x, tree_y, n);
@@ -547,7 +586,7 @@ struct StateMapScoreView {
     } segments;
 };
 
-template <class MapArg, class ScoreArg>
+template <bool Fp16, class MapArg, class ScoreArg>
 void launch_multi(const RowBuffers& b, MapArg map, ScoreArg score_map, const MultiShape& shape, const LayerWeights& w,
     const RopeTable* cs, const amdmath::Tables& tables, Workspace& ws, cudaStream_t stream) {
     const auto rows = shape.rows;
@@ -559,7 +598,7 @@ void launch_multi(const RowBuffers& b, MapArg map, ScoreArg score_map, const Mul
     norm_rope_multi_kernel<<<dim3(kKvHeads, rows), kHeadDim, 2U * kHeadDim * sizeof(float), stream>>>(b.k, kKvWidth, kHeadDim, kHeadDim,
         w.k_norm, map, cs, tables);
     check(cudaGetLastError(), "norm_rope multi launch");
-    store_multi_kernel<<<dim3(kKvWidth / 256U, rows), 256, 0, stream>>>(b.index_key, b.k, b.v, map);
+    store_multi_kernel<Fp16><<<dim3(kKvWidth / 256U, rows), 256, 0, stream>>>(b.index_key, b.k, b.v, map);
     check(cudaGetLastError(), "store multi launch");
     if (shape.pool_grid) {
         block_pool_multi_kernel<<<shape.pool_grid, kIndexDim, 0, stream>>>(map, w.index_k_norm, cs, tables);
@@ -572,26 +611,26 @@ void launch_multi(const RowBuffers& b, MapArg map, ScoreArg score_map, const Mul
             score_tree_enabled() && shape.tree_aligned && tree_aligned(b.index_query), stream, shape.score_grid);
     check(selection::enqueue_pick(input, rows, kBlockPickSpec, stream), "select multi launch");
     if (!shape.head_all && fused_enabled()) {   // a prefill-shaped segment: the exact fused form (same bits as below)
-        fused_smem_attr();
+        fused_smem_attr<Fp16>();
         const auto slots = std::min<std::uint32_t>(shape.slot_runs * kRun, kMaxSelected);
-        attention_fused_multi_kernel<<<dim3(kKvHeads, rows), kFusedThreads, fused_smem_bytes(slots), stream>>>(b.q_gate, map,
+        attention_fused_multi_kernel<Fp16><<<dim3(kKvHeads, rows), kFusedThreads, fused_smem_bytes(slots), stream>>>(b.q_gate, map,
             ws.selected, b.attention_output, tables);
         check(cudaGetLastError(), "fused attention multi launch");
         return;
     }
-    attention_score_half_multi_kernel<<<dim3(shape.slot_runs, kKvHeads, rows), 128, 0, stream>>>(b.q_gate, map, ws.selected, ws.scores);
+    attention_score_half_multi_kernel<Fp16><<<dim3(shape.slot_runs, kKvHeads, rows), 128, 0, stream>>>(b.q_gate, map, ws.selected, ws.scores);
     check(cudaGetLastError(), "score multi launch");
     softmax_multi_kernel<<<dim3(kHeads, rows), 256, 0, stream>>>(ws.scores, map, tables);
     check(cudaGetLastError(), "softmax multi launch");
     // keyed on the segment rows (as per-segment layer_core), not on the window total
     if (shape.head_all && head_pipe_enabled())
-        attention_output_head_multi_pipe_kernel<<<dim3(kHeads, rows), kOutThreads, 0, stream>>>(b.q_gate, map, ws.selected, ws.scores,
+        attention_output_head_multi_pipe_kernel<Fp16><<<dim3(kHeads, rows), kOutThreads, 0, stream>>>(b.q_gate, map, ws.selected, ws.scores,
             b.attention_output, tables);
     else if (shape.head_all)
-        attention_output_head_multi_kernel<<<dim3(kHeads, rows), kOutThreads, 0, stream>>>(b.q_gate, map, ws.selected, ws.scores,
+        attention_output_head_multi_kernel<Fp16><<<dim3(kHeads, rows), kOutThreads, 0, stream>>>(b.q_gate, map, ws.selected, ws.scores,
             b.attention_output, tables);
     else
-        attention_output_multi_kernel<<<dim3(kKvHeads, rows), kOutThreads, 0, stream>>>(b.q_gate, map, ws.selected, ws.scores,
+        attention_output_multi_kernel<Fp16><<<dim3(kKvHeads, rows), kOutThreads, 0, stream>>>(b.q_gate, map, ws.selected, ws.scores,
             b.attention_output, tables);
     check(cudaGetLastError(), "output multi launch");
 }
@@ -611,12 +650,14 @@ void layer_core_multi(const RowBuffers& b, const SegmentState* segs, std::uint32
         }
         return;
     }
-    launch_multi(b, map, pack_scores(map, ws, shape.rows), shape, w, cs, tables, ws, stream);
+    const auto scores = pack_scores(map, ws, shape.rows);
+    if (shape.kv_fp16) launch_multi<true>(b, map, scores, shape, w, cs, tables, ws, stream);
+    else launch_multi<false>(b, map, scores, shape, w, cs, tables, ws, stream);
     for (std::uint32_t i = 0; i < n; ++i)
         if (segs[i].state.pooled) *segs[i].state.pooled_valid = valid_after[i];
 }
 
-bool graph_shape(const std::uint32_t* seg_rows, std::uint32_t n, const Workspace& ws, MultiShape& shape) {
+bool graph_shape(const std::uint32_t* seg_rows, std::uint32_t n, const Workspace& ws, MultiShape& shape, bool kv_fp16) {
     if (n == 0 || n > kMaxSegments) return false;
     static const bool score_wave = strix::envcfg::flag("STRIX_QSA_SCORE_WAVE", false);
     std::uint32_t rows = 0, max_rows = 0, min_rows = 0xffffffffU, waves = 0;
@@ -637,6 +678,7 @@ bool graph_shape(const std::uint32_t* seg_rows, std::uint32_t n, const Workspace
     }();
     shape.rows = rows;
     shape.head_all = head_all;
+    shape.kv_fp16 = kv_fp16;
     // Replay may start with a cold pool, regardless of the window's row count. Empty CTAs exit in the existing kernel.
     shape.pool_grid = 2U * sms;
     shape.score_grid = std::max(1U, std::min((waves + 7U) / 8U, 2U * sms));   // grid-stride beyond
@@ -647,13 +689,15 @@ bool graph_shape(const std::uint32_t* seg_rows, std::uint32_t n, const Workspace
 
 void layer_core_device(const RowBuffers& b, const ReplaySegmentMap* device_map, const MultiShape& shape, const LayerWeights& w,
     const RopeTable* cs, const amdmath::Tables& tables, Workspace& ws, cudaStream_t stream) {
-    launch_multi(b, &device_map->state, &device_map->score, shape, w, cs, tables, ws, stream);
+    if (shape.kv_fp16) launch_multi<true>(b, &device_map->state, &device_map->score, shape, w, cs, tables, ws, stream);
+    else launch_multi<false>(b, &device_map->state, &device_map->score, shape, w, cs, tables, ws, stream);
 }
 
 void layer_core_device(const RowBuffers& b, const SegmentMap* device_map, const MultiShape& shape, const LayerWeights& w,
     const RopeTable* cs, const amdmath::Tables& tables, Workspace& ws, cudaStream_t stream) {
     const StateMapScoreView scores{{device_map, shape.tree_grid.z}, {device_map}};
-    launch_multi(b, device_map, scores, shape, w, cs, tables, ws, stream);
+    if (shape.kv_fp16) launch_multi<true>(b, device_map, scores, shape, w, cs, tables, ws, stream);
+    else launch_multi<false>(b, device_map, scores, shape, w, cs, tables, ws, stream);
 }
 
 void prepare_replay(const SegmentState* segs, std::uint32_t n, const Workspace& ws, ReplaySegmentMap& map) {

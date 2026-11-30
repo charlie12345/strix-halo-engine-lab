@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/cuda/qwen_prefix_identity.hpp"
+#include "strix/cuda/qwen_options.hpp"
 #include "strix/cuda/qwen_prefix_store.hpp"
 #include "strix/cuda/qwen_prefix_pool.hpp"
 #include "strix/cuda/vram_guard.hpp"
@@ -27,6 +28,7 @@ class Cache {
     struct Usage { std::atomic<std::uint64_t> vram{0}; };
     Settings settings_;
     bool mtp_;
+    std::uint64_t target_;
     std::shared_ptr<Usage> usage_ = std::make_shared<Usage>();
     std::shared_ptr<SlabPool> host_pool_;
     ModelContentIdentity identity_;
@@ -35,7 +37,8 @@ class Cache {
     std::atomic<double> capture_ms_{0}, capture_alloc_ms_{0}, capture_copy_ms_{0};
 
 public:
-    Cache(const qwen_prefill::Config& config, const Settings& settings) : settings_(settings), mtp_(!config.mtp_sidecar_gguf.empty()) {
+    Cache(const qwen_prefill::Config& config, const Settings& settings)
+        : settings_(settings), mtp_(!config.mtp_sidecar_gguf.empty()), target_(qwen_options::numerical_identity(config).hash) {
         if (settings_.enabled) {
             qwen_route::require_composition(qwen_route::environment(config.moe_route_bf16).enabled,
                 qwen_route::Composition::prefix_cache);
@@ -93,7 +96,7 @@ public:
             for (const auto& seg : cp->segments)
                 segments.push_back({seg->block_index * seg->block_rows, seg->block_rows, seg->payload.data.get()});
             const auto begin = std::chrono::steady_clock::now();
-            engine.import_state(session, cp->position, segments, cp->fixed.data.get());
+            engine.import_state(session, cp->position, segments, cp->fixed.data.get(), target_);
             ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
             return cp->position;
         } catch (const std::exception& ex) {

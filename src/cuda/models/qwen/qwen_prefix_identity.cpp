@@ -49,6 +49,7 @@ IdentityFields identity_fields(const qwen_prefill::Config& c, std::uint32_t bloc
         }
     };
     put("layout", "qwen-rtx-prefix-v1");
+    if (c.qsa_kv_fp16) put("kv.storage", std::string(qwen::cuda_profile::kFp16KvIdentity));
     // Preserve every OFF key byte. Experimental identities have their own pair
     // even while candidate cache admission is refused.
     if (qwen_options::resolve_route(c).route_policy->enabled) {

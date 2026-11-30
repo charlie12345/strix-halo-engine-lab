@@ -1,6 +1,7 @@
 #include "strix/model_input.hpp"
 #include "strix/deepseek41/dspark/ds41_dspark_driver.hpp"
 #include "strix/deepseek41/dspark/ds41_dspark_vocab.hpp"
+#include "strix/spec/verify/prefix_acceptance.hpp"
 #include "strix/spec/window_rate.hpp"
 
 #include <algorithm>
@@ -48,7 +49,8 @@ std::uint32_t SurvivalController::choose(const Draft& d) {
         [&](std::uint32_t depth) { return probability(depth, d.confidence[depth]); });
 }
 void SurvivalController::observe(const Draft& d, std::uint32_t verified, std::uint32_t accepted) {
-    for (std::uint32_t j = 0; j < verified && j <= accepted; ++j) {
+    const auto prefix = spec::prefix_acceptance(std::min(verified, block_size), accepted);
+    for (std::size_t j = 0; j < prefix.tested; ++j) {
         const auto b = bin(d.confidence[j]);
         ++seen_[j][b];
         if (j < accepted) ++hits_[j][b];
@@ -131,7 +133,8 @@ std::uint32_t WindowController::choose(const Draft& d) {
 }
 
 void WindowController::observe(const Draft& d, std::uint32_t verified, std::uint32_t accepted) {
-    for (std::uint32_t j = 0; j < verified && j <= accepted && j < block_size; ++j) {
+    const auto prefix = spec::prefix_acceptance(std::min(verified, block_size), accepted);
+    for (std::size_t j = 0; j < prefix.tested; ++j) {
         const auto b = SurvivalController::bin(d.confidence[j]);
         ++seen_[j][b];
         if (j < accepted) ++hits_[j][b];
@@ -333,7 +336,8 @@ std::vector<std::uint32_t> BatchWindowController::choose_rows(std::span<const st
 }
 
 void BatchWindowController::observe(std::uint32_t slot, const Draft& d, std::uint32_t verified, std::uint32_t accepted) {
-    for (std::uint32_t j = 0; j < verified && j <= accepted && j < block_size; ++j) {
+    const auto prefix = spec::prefix_acceptance(std::min(verified, block_size), accepted);
+    for (std::size_t j = 0; j < prefix.tested; ++j) {
         const auto b = SurvivalController::bin(d.confidence[j]);
         ++seen_[j][b];
         ++slot_seen_.at(slot)[j];
@@ -532,8 +536,9 @@ std::vector<std::uint32_t> generate_speculative(SpeculativeTarget& target, Draft
         }
         st.target_seconds += since(t0);
         st.accepted += accepted;
-        for (std::uint32_t j = 0; j < k && j <= accepted; ++j) ++st.reached_at_depth[j];
-        policy.observe(d, k, accepted);
+        const auto prefix = spec::prefix_acceptance(k, accepted, out.size() >= count);
+        for (std::size_t j = 0; j < prefix.tested; ++j) ++st.reached_at_depth[j];
+        policy.observe(d, static_cast<std::uint32_t>(prefix.tested), accepted);
         if (out.size() >= count) break;
         out.push_back(g);
         t0 = clock::now();

@@ -399,6 +399,11 @@ void BlockDrafter::observe(const Block& b, std::uint32_t accepted, double verify
     o.bucket = b.bucket;
     o.proposed = b.source == Source::lookup ? b.copy : std::uint32_t(b.drafts.size());
     o.accepted = std::min(accepted, o.proposed);
+    // The verifier can emit a matching stop token without committing its row.
+    // It is not a rejected proposal for acceptance calibration.
+    const bool censored = accepted < b.drafts.size() && accepted < emitted.size() &&
+                          b.drafts[accepted] == emitted[accepted];
+    o.prefix_censored = censored && accepted < o.proposed;
     o.rows = b.rows();
     o.verify_ms = verify_ms;
     o.draft_ms = b.source == Source::model ? b.draft_ms : 0.0;
@@ -412,7 +417,7 @@ void BlockDrafter::observe(const Block& b, std::uint32_t accepted, double verify
                     ext_[j - 1][0] += 1.0;
                     ++hybrid_ext_accepted;
                 } else {
-                    ext_[j - 1][1] += 1.0;
+                    if (!censored) ext_[j - 1][1] += 1.0;
                     break;
                 }
             }
@@ -420,7 +425,7 @@ void BlockDrafter::observe(const Block& b, std::uint32_t accepted, double verify
     // Runner-up probe: at a rejection of main depth a + 1, emitted[a] is the target's token there (the correction, or the
     // sibling the tree took). Learned whether or not the sibling row was placed.
     const auto main_k = std::uint32_t(b.drafts.size());
-    if (b.alts.size() == main_k && accepted < main_k && b.alts[accepted] != kNoToken && accepted < emitted.size()) {
+    if (!censored && b.alts.size() == main_k && accepted < main_k && b.alts[accepted] != kNoToken && accepted < emitted.size()) {
         const bool hit = emitted[accepted] == b.alts[accepted];
         if (accepted < sib_q_.size()) {
             sib_q_[accepted][hit ? 0 : 1] += 1.0;

@@ -1,5 +1,6 @@
 #include "strix/spec/selector/drafting.hpp"
 #include "strix/spec/draft/draft_depth.hpp"
+#include "strix/spec/verify/prefix_acceptance.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -777,11 +778,11 @@ void Arbiter::decay(double tokens) {
     for (auto& beta : model_) { beta.a *= f; beta.b *= f; }
 }
 
-void Arbiter::learn(Table& table, std::uint32_t proposed, std::uint32_t accepted, double weight) {
-    proposed = std::min(proposed, max_proposal);
-    accepted = std::min(accepted, proposed);
-    for (std::uint32_t d = 1; d <= accepted; ++d) table[depth_class(d)].a += weight;
-    if (accepted < proposed) table[depth_class(accepted + 1)].b += weight;
+void Arbiter::learn(Table& table, const Outcome& outcome) {
+    const auto prefix = prefix_acceptance(std::min(outcome.proposed, max_proposal), outcome.accepted,
+                                          outcome.prefix_censored);
+    for (std::uint32_t d = 1; d <= prefix.accepted; ++d) table[depth_class(d)].a += 1.0;
+    if (prefix.tested > prefix.accepted) table[depth_class(static_cast<std::uint32_t>(prefix.tested))].b += 1.0;
 }
 
 void Arbiter::observe(const Outcome& o, std::span<const std::uint32_t> emitted) {
@@ -815,12 +816,12 @@ void Arbiter::observe(const Outcome& o, std::span<const std::uint32_t> emitted) 
                                                                      episode_rate_ - (o.verify_ms + o.draft_ms));
     episode_pass_ = false;
     if (adaptive && o.source == Source::model) {
-        learn(model_, o.proposed, o.accepted, 1.0);
+        learn(model_, o);
         last_model_ = passes_;
         ++model_passes_;
         // Retreat only for a per-depth drafter: a black-box drafter's measured rate already prices its misses
         // (on prose, ~50 % first-row acceptance barred a winning MTP drafter for 32 passes again and again).
-        model_misses_ = !last_black_box_ && o.proposed > 0 && o.accepted == 0 ? model_misses_ + 1 : 0;
+        model_misses_ = !last_black_box_ && !o.prefix_censored && o.proposed > 0 && o.accepted == 0 ? model_misses_ + 1 : 0;
         // A streak of first-row misses bars the drafter only when it is improbable under the learned first-row rate
         // (a streak of m has probability (1 - r1)^m): at ~66 % acceptance two misses in a row are routine and must not
         // idle the drafter for probe_every passes (measured: 58-71 % serial passes on prose at 64-69 % acceptance).
@@ -844,7 +845,7 @@ void Arbiter::observe(const Outcome& o, std::span<const std::uint32_t> emitted) 
         }
     }
     if (o.source == Source::lookup) {
-        lookup_misses_ = o.proposed > 0 && o.accepted == 0 ? lookup_misses_ + 1 : 0;
+        lookup_misses_ = !o.prefix_censored && o.proposed > 0 && o.accepted == 0 ? lookup_misses_ + 1 : 0;
         if (lookup_misses_ >= config_.retreat_misses) { lookup_barred_ = true; lookup_misses_ = 0; }
     }
     if (adaptive) {
@@ -889,10 +890,12 @@ void SpecStats::record(const Outcome& o, std::uint32_t emitted_this_pass) {
     ++source_passes[s];
     source_proposed[s] += o.proposed;
     source_accepted[s] += std::min(o.accepted, o.proposed);
-    const auto proposed = std::min(o.proposed, max_proposal), accepted = std::min(o.accepted, proposed);
-    for (std::uint32_t d = 1; d <= proposed && d <= accepted + 1; ++d) {
-        ++depth_offered[d - 1];
-        if (d <= accepted) ++depth_accepted[d - 1];
+    const auto proposed = std::min(o.proposed, max_proposal);
+    const auto prefix = prefix_acceptance(proposed, o.accepted, o.prefix_censored);
+    for (std::uint32_t d = 0; d < proposed; ++d) ++depth_proposed[d];
+    for (std::size_t d = 0; d < prefix.tested; ++d) {
+        ++depth_offered[d];
+        if (d < prefix.accepted) ++depth_accepted[d];
     }
     if (rows_passes.size() <= o.rows) {
         rows_passes.resize(o.rows + 1, 0);
@@ -957,8 +960,11 @@ std::string SpecStats::json() const {
              ",\"accepted\":" + std::to_string(source_accepted[s]) + "}";
     }
     std::size_t depth = max_proposal;
+    while (depth > 0 && depth_proposed[depth - 1] == 0) --depth;
+    j += "},\"depth_proposed\":[";
+    for (std::size_t d = 0; d < depth; ++d) j += (d ? "," : "") + std::to_string(depth_proposed[d]);
     while (depth > 0 && depth_offered[depth - 1] == 0) --depth;
-    j += "},\"depth_offered\":[";
+    j += "],\"depth_offered\":[";
     for (std::size_t d = 0; d < depth; ++d) j += (d ? "," : "") + std::to_string(depth_offered[d]);
     j += "],\"depth_accepted\":[";
     for (std::size_t d = 0; d < depth; ++d) j += (d ? "," : "") + std::to_string(depth_accepted[d]);

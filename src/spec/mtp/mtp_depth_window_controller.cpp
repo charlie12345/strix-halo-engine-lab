@@ -1,4 +1,5 @@
 #include "strix/spec/mtp/mtp_depth_window_controller.hpp"
+#include "strix/spec/verify/prefix_acceptance.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -134,7 +135,8 @@ std::size_t MtpDepthWindowController::choose(std::span<const float> p,std::size_
 }
 void MtpDepthWindowController::calibrate(std::span<const float> p,std::size_t accepted,std::size_t verified) {
     validate(p);
-    for(std::size_t k=0;k<p.size() && k<external_first_ && k<verified && k<=accepted;++k) {
+    const auto prefix = spec::prefix_acceptance(std::min({p.size(), external_first_, verified}), accepted);
+    for(std::size_t k=0;k<prefix.tested;++k) {
         const auto b=bin(p[k]);++tested_[k][b];
         if(k<accepted)++accepted_[k][b];
     }

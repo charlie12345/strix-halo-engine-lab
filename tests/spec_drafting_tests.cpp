@@ -1608,7 +1608,34 @@ void live_depth_tests() {
     SP_CHECK(arbiter.decide(input).rows == 0, "no work when the output budget is exhausted");
 }
 
+void prefix_stats_tests() {
+    sp::SpecStats stats;
+    sp::Arbiter arbiter;
+    const std::array<std::uint32_t, 2> emitted{44, 45};
+    const sp::Outcome stop{sp::Source::model, 0, 4, 1, 5, 1.0, 0.2, 64, true};
+    stats.record(stop, 2);
+    arbiter.observe(stop, emitted);
+    SP_CHECK(stats.depth_proposed[3] == 1 && stats.depth_offered[0] == 1 &&
+             stats.depth_offered[1] == 0 && stats.depth_accepted[0] == 1,
+             "terminal window records every offered proposal but labels only the accepted prefix");
+    SP_CHECK(arbiter.survival(sp::Source::model, 0, 2) == 0.5,
+             "an uncommitted terminal draft must not train the model's rejection rate");
+    auto mismatch = stop;
+    mismatch.prefix_censored = false;
+    stats.record(mismatch, 2);
+    arbiter.observe(mismatch, emitted);
+    SP_CHECK(stats.depth_proposed[3] == 2 && stats.depth_offered[1] == 1 &&
+             stats.depth_offered[2] == 0 && stats.depth_accepted[1] == 0,
+             "a mismatch labels one additional position and censors all deeper positions");
+    SP_CHECK(arbiter.survival(sp::Source::model, 0, 2) < 0.5, "a comparable mismatch trains its depth");
+    const auto json = stats.json();
+    SP_CHECK(json.find("\"depth_proposed\":[2,2,2,2]") != std::string::npos &&
+             json.find("\"depth_offered\":[2,1]") != std::string::npos,
+             "receipt keeps the existing comparable-position field and adds all proposals");
+}
+
 int main() {
+    prefix_stats_tests();
     live_depth_tests();
     probe_policy_tests();
     cold_wall_tests();

@@ -19,6 +19,8 @@ Two subcommands (Python 3.9+, numpy):
            the engine / profile pairs in DNLL_POLICY; the absolute verdict stays a reference. DS41 FAST prefill:
            dNLL only, layer-0 nulls. MiniMax FAST prefill: onset-matched nulls (one ulp at the candidate's first
            FAST layer) and six checks (KL, top-1, capped dNLL, KL quantiles, sign test, copy rows), see MM_FLOOR.
+           --rule v2 --tier turbo applies the shared absolute TURBO gate to sealed dumps. --mode turbo runs
+           the reference-pack-relative comparison.
 
   witness  Launcher-side producer of the execution witness (schema strix-fast-execution/v1) that `seal
            --execution-witness` binds and the floor rule requires. Reads the rank's engine log after the engine
@@ -787,23 +789,24 @@ def compare_selection(da, a, db, b, name):
 
 
 def compare_v2(a, names, results, null_prompt_kl, report, null_prompt=None):
-    """FAST gate v2 verdict over the per-prompt rows (statistics in gate_v2.py, shared with the option_qual adapter)."""
+    """Gate v2 verdict over the per-prompt rows using the same tier limits as gate_v2.py qual."""
     import gate_v2
+    limits = gate_v2.TIERS[getattr(a, "tier", "fast")]
     windows = []
     try:
         for name, r in zip(names, results):
             gate_v2.null_moved(name, null_prompt_kl[name])
             nu = (null_prompt or {}).get(name) or {}
             w = gate_v2.window_stats(name, r["kl"], r["agree"], r["nll_ref"], r["nll_cand"], null_prompt_kl[name],
-                                     r["hit_ref"], r["hit_cand"], null_top1s=nu.get("top1") or None,
+                                     r["hit_ref"], r["hit_cand"], limits=limits, null_top1s=nu.get("top1") or None,
                                      null_nlls=nu.get("nll") or None,
                                      null_kl_rows=nu.get("kl") or None, null_top1_rows=nu.get("agree") or None)
             windows.append(w)
-            print(gate_v2.window_line(w))
-        p = gate_v2.verdict(windows)
+            print(gate_v2.window_line(w, limits=limits))
+        p = gate_v2.verdict(windows, limits=limits)
     except gate_v2.GateError as e:
         raise GateError(str(e)) from e
-    print(gate_v2.pooled_line(p))
+    print(gate_v2.pooled_line(p, limits))
     report["pooled"] = dict(p, rule="v2")
     report["windows"] = [{k: v for k, v in w.items() if k != "_rows"} for w in windows]
     if a.json:
@@ -818,13 +821,16 @@ def compare(a):
     if getattr(a, "route_flips", None):
         raise GateError("MoE qualification requires free-running logits and replay receipts; use gate_v2.py qual "
                         "with --cand-free and --null-free")
+    v2 = getattr(a, "rule", "v1") == "v2"
+    tier = getattr(a, "tier", "fast")
+    if tier != "fast" and (not v2 or a.mode != "fast"):
+        raise GateError("--tier turbo requires --rule v2 in the absolute comparison")
     if a.mode == "turbo":
         return compare_turbo(a)
     ranks = sorted(set(a.ranks))
     null_dirs = a.null_arm or []
     if a.expect_identical and (a.dnll_rule != "abs" or null_dirs):
         raise GateError("--expect-identical has no dNLL limit: drop --dnll-rule / --null-arm")
-    v2 = getattr(a, "rule", "v1") == "v2"
     if v2 and (a.expect_identical or a.dnll_rule != "abs" or not null_dirs):
         raise GateError("--rule v2 needs at least one --null-arm and the plain dNLL rule (no --dnll-rule floor / --expect-identical)")
     check_dnll_policy(a.dnll_rule, a.engine, a.profile, 0 if v2 else len(null_dirs))
@@ -851,6 +857,11 @@ def compare(a):
     mm_floor = a.dnll_rule == "floor" and a.engine == "minimax"
     report = {"purpose": "identity" if a.expect_identical else "historical", "ref": {k: ma[0][k] for k in ("run_id", "arm", "env", "attest")}, "cand": {k: mb[0][k] for k in ("run_id", "arm", "env", "attest")},
               "ref_binary": [m["binary"]["sha256"] for m in ma], "cand_binary": [m["binary"]["sha256"] for m in mb], "prompts": {}}
+    if tier != "fast":
+        import gate_v2
+        limits = gate_v2.TIERS[tier]
+        report.update(tier=tier, limits=limits)
+        print(gate_v2.tier_line(tier, limits))
     if a.dnll_rule == "floor":
         report["ref"]["execution"] = ma[0]["execution"]
         report["cand"]["execution"] = mb[0]["execution"]
@@ -1301,8 +1312,10 @@ def main(argv=None):
     c.add_argument("--profile", help="profile of the candidate (floor rule policy check), e.g. fast-prefill")
     c.add_argument("--expect-identical", action="store_true", help="repeat of one identity: any difference fails")
     c.add_argument("--rule", choices=("v1", "v2"), default="v1",
-                   help="v2: FAST gate v2 (gate_v2.py): per prompt KL <= max(0.02, 1.5 x --null-arm KL), top-1 and dNLL "
+                   help="v2: shared gate (gate_v2.py): null-relative per-prompt KL, top-1 and dNLL "
                         "per prompt and pooled, >= 800 rows, dNLL se; needs >= 1 --null-arm")
+    c.add_argument("--tier", choices=("fast", "turbo"), default="fast",
+                   help="absolute acceptance limits for --rule v2 (default fast)")
     c.add_argument("--route-flips", action="append", metavar="PROMPT=REF,CAND_FREE,NULL_FREE",
                    help="retired route-only input; use gate_v2.py qual for MoE qualification")
     c.add_argument("--json")

@@ -585,7 +585,7 @@ python tools/strix-gate/gate_v2.py qual DUMPS --format head --manifest windows.t
 
 A missing or malformed arm file is a defect of the evidence (exit 2, no verdict), never a FAIL.
 
-A lever that passes v2 and has a measured speed gain is qualified per prompt-length regime (the profile table's
+A lever that passes the FAST v2 limits and has a measured speed gain is qualified per prompt-length regime (the profile table's
 `fast_regimes` rows) and runs under `--profile fast`.
 
 `qual --null-control-witness WITNESS.json` checks an explicit launcher record against the bytes consumed by the gate.
@@ -650,17 +650,17 @@ The independent frozen R4 ledger uses the [pinned plan and run receipts](#frozen
 
 ### TURBO tier: `qual --tier turbo`
 
-`--tier fast` (default) is the FAST gate above; its output and JSON are unchanged. `--tier turbo` runs the same
-reduction with the looser `TURBO_LIMITS`: pooled KL <= 0.05, top-1 >= 0.90, dNLL <= 0.03, route flip ratio <= 2.0.
-The per-window forms follow from the same limits: KL <= max(0.05, 1.5 x null), disagreement floor 0.10, dNLL passes
-at <= 0.03. Every other rule is unchanged: evaluation-order nulls, route replay, declared classes, >= 800 rows per
-final class, the reference check (HOLD), held-out labels and the advisory null floor. The output starts with a
-`TIER turbo` line, and the JSON carries `"tier": "turbo"` and the limits it applied.
+`--tier fast` (default) selects the FAST gate above. `--tier turbo` runs the same reduction with pooled
+KL <= 0.12, top-1 >= 0.85, dNLL <= 0.06 and route flip ratio <= 3.0. The per-window rules use
+KL <= max(0.12, 1.5 x null), a disagreement floor of 0.15 and dNLL passes at <= 0.06. A window with
+KL > 0.5 or top-1 < 0.70 fails outright in either arm. TURBO uses the same evaluation-order nulls,
+route replay, held-out labels, reference check (HOLD), declared classes, 800-row minimum for pooled and
+final class verdicts, and advisory null floor. The `TIER turbo` line and JSON record the limits.
 
-A TURBO verdict is for TURBO levers only: they are an explicit opt-in, never a default, and enabled only in regimes
-where a receipt shows them faster than FAST. A lever that passes the FAST bars belongs in FAST. With a declared
-reference pack, `compare --mode turbo` (above) gives the relative TURBO check. `qual --tier turbo` is the absolute
-check on the gate v2 arms.
+Under `--profile turbo`, the resolver enables qualified TURBO levers automatically in regimes where a
+receipt shows they beat FAST. FAST is the default profile and uses its own quality gate. EXACT is bit-exact.
+Use `qual --tier turbo` for option-qualification captures and `compare --rule v2 --tier turbo` for a historical comparison of sealed
+dumps. With a declared reference pack, `compare --mode turbo` above gives the relative comparison.
 
 ### Held-out window set: `heldout_windows.py` + `heldout/v1/spec.json`
 

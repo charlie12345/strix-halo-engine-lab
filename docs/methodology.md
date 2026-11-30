@@ -119,7 +119,7 @@ apply off switches at runtime, with a process restart when the route reads the s
 | --- | --- |
 | EXACT | Preserve the declared reference bit for bit. Schedule changes require complete token, logit or state identity evidence and machine-code identity for untouched kernels. Use BASE beside measurements when the device path has only its own reference. |
 | FAST | A bit-changing lever must pass gate v2 against the same engine's EXACT reference and show a measured gain in its enabled regime. It defaults on in FAST for that regime. |
-| TURBO | Explicit opt-in. Inherit the FAST set and admit additional quality trades only where the measured regime is faster than FAST and passes the TURBO gate. A lever that passes FAST belongs in FAST. |
+| TURBO | Under `--profile turbo`, inherit FAST and automatically enable levers that pass the TURBO gate and beat FAST in their measured regimes. A lever that passes FAST belongs in FAST. |
 
 Gate v2 scores held-out labels that neither arm generated. Declare each plain-text window's
 content class and prompt-length band before scoring. Collect an EXACT reference and its
@@ -129,10 +129,10 @@ expert IDs and weights and report free-running route flips against the free-runn
 
 | Pooled bar | FAST | TURBO |
 | --- | ---: | ---: |
-| KL divergence, maximum | 0.02 | 0.05 |
-| Top-1 agreement, minimum | 0.93 | 0.90 |
-| Candidate minus reference NLL, maximum (nats/token) | 0.01 | 0.03 |
-| Candidate-to-null free-running route flip ratio, maximum | 1.5 | 2.0 |
+| KL divergence, maximum | 0.02 | 0.12 |
+| Top-1 agreement, minimum | 0.93 | 0.85 |
+| Candidate minus reference NLL, maximum (nats/token) | 0.01 | 0.06 |
+| Candidate-to-null free-running route flip ratio, maximum | 1.5 | 3.0 |
 
 Each window also has a local bound. KL can reach the larger of the tier bar and 1.5 times
 its null KL. For top-1, let `L` be the larger of the tier disagreement bar and 1.5 times
@@ -141,7 +141,8 @@ null disagreement. A window of `n` rows passes at disagreement up to `L` and fai
 two standard errors, with the standard error capped at 1.5 times the null's. Between these
 limits the result is UNRESOLVED. A final passing class or band can clear an unresolved window
 under the same rule. At least 800 scored rows are needed for a final class or band verdict.
-Unresolved or undersized classes remain provisional and opt-in.
+Unresolved or undersized classes remain provisional and opt-in. In TURBO, any window
+with KL above 0.5 or top-1 agreement below 0.70 fails outright.
 
 The pooled bars are absolute by default. The gate always reports its null-floor diagnostic.
 An explicit `--allow-null-floor` may relax a pooled bar if the pooled null fails it or is

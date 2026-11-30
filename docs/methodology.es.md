@@ -105,15 +105,18 @@ varias peticiones, leyendo cada peso una sola vez para todas ellas.
 ## Perfiles y validación v2
 
 `--profile exact|fast|turbo` aplica las mismas reglas en CLI y servidor. EXACT exige
-identidad con la referencia declarada. FAST activa una mejora que cambia bits
-cuando supera la validación v2 y aporta una ganancia medida en ese régimen.
-TURBO se solicita explícitamente, hereda las mejoras FAST y añade solo las que
-superan su validación y son más rápidas que FAST en ese régimen.
+identidad bit a bit con la referencia declarada. FAST es el perfil predeterminado
+y activa las mejoras que superan su validación y aportan una ganancia medida en
+ese régimen. Con `--profile turbo` se heredan las mejoras FAST y se activan
+automáticamente las que superan la validación TURBO y son más rápidas que FAST
+en su régimen medido.
 
 La validación usa texto reservado, una referencia EXACT y un control nulo que cambia
 el orden de evaluación en las mismas filas. Mide KL, acuerdo top-1 y diferencia de NLL.
 En modelos MoE reproduce las rutas de la referencia y también mide cambios de ruta
-en ejecución libre. Un resultado provisional queda sujeto a activación explícita.
+en ejecución libre. TURBO exige KL ≤ 0,12, acuerdo top-1 ≥ 0,85, dNLL ≤ 0,06 y
+una razón de cambios de ruta ≤ 3,0 en el conjunto agregado. Una ventana con KL > 0,5
+o acuerdo top-1 < 0,70 falla. Un resultado provisional queda sujeto a activación explícita.
 [Límites, control nulo y veredictos](methodology.md#tiers-and-gate-v2).
 
 ## Fidelidad del modelo

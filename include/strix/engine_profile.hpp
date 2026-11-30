@@ -27,7 +27,7 @@
 //   default  today's exact defaults (exports nothing: the plain invocation, byte for byte)
 //   fast     default + every QUALIFIED bit-changing lever of the engine (and any marked provisional, stamped so)
 //   quality  a quality pack where the engine has one, else default plus one notice
-//   turbo    opt-in by name, never a default: every speed lever under the relative TURBO bar (strix/turbo.hpp). An
+//   turbo    automatically selects qualified TURBO levers in their measured regimes (strix/turbo.hpp). An
 //            empty turbo cell takes the lever's fast cell (value and admission); a cell equal to `off` keeps the lever
 //            out. Its versioned name (Engine::turbo_version) and the weight toggle enter the rank agreement and the
 //            cache namespace even with every lever off. An engine without a versioned name refuses turbo.

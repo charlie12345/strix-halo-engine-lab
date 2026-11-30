@@ -80,6 +80,7 @@
 #include <cstdint>
 #include <type_traits>
 
+#include "cohort_decode_tiles.hpp"
 #include "dense_flash_budget.hpp"
 #include "dense_flash_keysplit.hpp"
 #include "flash_core.hpp"
@@ -190,6 +191,8 @@ __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsign
     constexpr bool VRows = DenseValueRows<P>;
     // One head-dim slice per row tile: the QK scores stay in registers (no partial-sum LDS pass, one barrier less).
     constexpr bool kLaneScores = !Two && S::split == 1U;
+    constexpr bool cohort = requires { P::kCohortDecode; };
+    static_assert(!cohort || (kLaneScores && VRows), "cohort decode uses one wave per query and row-major V");
     [[maybe_unused]] constexpr unsigned KR = rope_of<P>(), KN = D - KR;  // key columns from key() / from rope_key()
     static_assert(!Two || (!VRows && KR == 0U), "row-major V and the shared rope key are one-term traits");
     static_assert(KR % 8U == 0U && KR < D, "the rope key is whole 16-byte pieces");
@@ -252,12 +255,26 @@ __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsign
         kt_begin = max(key_begin, lo);
         kt_end = max(kt_begin, min(end, hi));
     }
-    // This wave's 16 rows: one query head, 16 consecutive positions.
-    const unsigned head = kvh * S::group + tile % S::group, sub = tile / S::group * 16U;
-    const bool wave_live = sub < block_rows;
-    const unsigned tile_last = fixed_keys ? key_last : pos_first + min(sub + 15U, block_rows - 1U);
+    // Cohort waves keep the one-row decode fragment coordinates while sharing LDS.
+    const unsigned head = kvh * S::group + tile % S::group;
+    const unsigned sub = tile / S::group * (cohort ? 1U : 16U);
+    bool wave_live = sub < block_rows;
+    [[maybe_unused]] DecodeKeyPartition partition{};
+    [[maybe_unused]] unsigned row_split = 0U;
+    [[maybe_unused]] unsigned split_end = 0U;
+    if constexpr (cohort) {
+        kt_begin = a.first_tile * kDecodeKeyTileRows;
+        kt_end = a.end_tile * kDecodeKeyTileRows;
+        partition = decode_key_partition(pos_first + sub, window);
+        wave_live = wave_live && a.first_tile < partition.end && partition.begin < a.end_tile;
+        if (wave_live) {
+            row_split = (max(a.first_tile, partition.begin) - partition.begin) / partition.share;
+            split_end = partition.split_end(row_split) * kDecodeKeyTileRows;
+        }
+    }
+    const unsigned tile_last = fixed_keys ? key_last : pos_first + min(sub + (cohort ? 0U : 15U), block_rows - 1U);
     const unsigned tile_lo = fixed_keys ? fixed.begin : window_lo(pos_first + sub, window);
-    const unsigned my_row = row_base + sub + rr, my_pos = p0 + my_row;
+    const unsigned my_row = row_base + sub + (cohort ? 0U : rr), my_pos = p0 + my_row;
     const unsigned my_lo = [&] {
         if constexpr (requires { P::row_key_range(a, my_row); })
             return P::row_key_range(a, my_row < rows ? my_row : rows - 1U).begin;
@@ -265,7 +282,7 @@ __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsign
             return fixed_keys ? fixed.begin : window_lo(my_pos, window);
     }();
     const unsigned my_last = fixed_keys ? key_last : my_pos;
-    const bool live = wave_live && sub + rr < block_rows;
+    const bool live = wave_live && (cohort ? rr == 0U : sub + rr < block_rows);
     const unsigned d0 = piece * S::slice;
     bool bad_half = false;
     Frag qf[F];
@@ -624,7 +641,17 @@ __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsign
                         for (unsigned e = 0; e < 8; ++e) incumbent[e] *= scale[e];
                         P::probe(a, kt >> 4U, f, rescale, alpha, incoming, c, incumbent);
                     }
-                    acc[f] = tile::mma<O>(pa, tile::frag_slot32(vs, d0 + 16U * f + rr), c);
+                    Frag value = tile::frag_slot32(vs, d0 + 16U * f + rr);
+                    if constexpr (cohort) {
+                        // Decode originally reads +0 BF16 for keys beyond this query's
+                        // range. Keep that operand, including in the last WMMA pair.
+                        if (kt < tile_lo || kt + 15U > tile_last) {
+#pragma unroll
+                            for (unsigned i = 0; i < 16U; ++i)
+                                if (kt + i < tile_lo || kt + i > tile_last) value[i] = 0U;
+                        }
+                    }
+                    acc[f] = tile::mma<O>(pa, value, c);
                 }
             } else {
                 float scale[8];
@@ -647,12 +674,41 @@ __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsign
                 }
             }
         }
+        if constexpr (cohort) {
+            if (active && partition.splits > 1U && kt + 16U == split_end) {
+                const unsigned heads = gridDim.y * S::group;
+                float* row_ws = ws + std::size_t(my_row) * a.row_workspace;
+                if (hw == 0U) {
+                    float* o = row_ws + (std::size_t(row_split) * heads + head) * D + rr;
+#pragma unroll
+                    for (unsigned f = 0; f < F; ++f) o[16U * f] = acc[f][0];
+                    if (rr == 0U) {
+                        float* st = row_ws + std::size_t(partition.splits) * heads * D +
+                                    (std::size_t(row_split) * heads + head) * 2U;
+                        st[0] = maximum;
+                        st[1] = denominator;
+                    }
+                }
+                ++row_split;
+                split_end = partition.split_end(row_split) * kDecodeKeyTileRows;
+                maximum = neg_inf;
+                denominator = 0.0F;
+#pragma unroll
+                for (unsigned f = 0; f < F; ++f) acc[f] = tile::acc_zero();
+            }
+        }
         if (kt + 16U < kt_end) fetch_bias(kt + 16U);
         __syncthreads();
     }
+    if constexpr (cohort) {
+        if (partition.splits > 1U) {
+            if (bad_half) atomicOr(P::failure(a), 4U);
+            return;
+        }
+    }
     bool bad_value = false;
     const unsigned heads = gridDim.y * S::group;
-    if (write_partial) {
+    if (!cohort && write_partial) {
         if (wave_live) {
             float* acc_ws = ws + ((std::size_t(split_index) * rows + row_base + sub) * heads + head) * D + d0;
 #pragma unroll
@@ -673,10 +729,10 @@ __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsign
     if (wave_live) {
 #pragma unroll
         for (unsigned e = 0; e < 8; ++e) {
-            const unsigned r = sub + 2U * e + hw;
+            const unsigned r = sub + (cohort ? 0U : 2U * e + hw);
             float total = __shfl(denominator, int(2U * e + hw), 32);
             [[maybe_unused]] const float row_max = DenseSink<P> ? __shfl(maximum, int(2U * e + hw), 32) : 0.0F;
-            if (r < block_rows) {
+            if (r < block_rows && (!cohort || (e == 0U && hw == 0U))) {
                 [[maybe_unused]] SinkRebase rebase;
                 if constexpr (DenseRebasedSink<P>)
                     rebase.add(P::sink(a, row_base + r, head) * 1.4426950408889634F - row_max, total);
@@ -716,11 +772,11 @@ __global__ __launch_bounds__(P::Shape::threads) __attribute__((amdgpu_waves_per_
 // Split-K merge of one (row, head): D / 4 threads x 4 components, splits ascending.
 template <class P>
 __device__ __forceinline__ void combine_body(const typename P::Args& a, const float* ws, unsigned splits, unsigned row,
-                                             unsigned head, unsigned heads) {
+                                             unsigned head, unsigned heads, unsigned nonempty_splits = 0U) {
     constexpr unsigned D = P::Shape::dim;
     const unsigned rows = P::rows(a), d = threadIdx.x * 4U;
     const float* st = ws + std::size_t(splits) * rows * heads * D;
-    unsigned active_splits = splits;
+    unsigned active_splits = nonempty_splits ? nonempty_splits : splits;
     if constexpr (DenseCanonicalDecode<P>) {
         const unsigned position = P::position(a) + row;
         active_splits = attn_split::decode_split_plan(position, P::window(a), attn_split::kLongContextDecodeShape).splits;

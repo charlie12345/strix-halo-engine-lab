@@ -150,17 +150,14 @@ struct PagedFlashKeys {
     lowprec::KvQRowSelection selection;
     const __nv_bfloat16* keys;
     const __nv_bfloat16* values;
-    std::uint64_t kv_position = 0;
-
     __device__ __forceinline__ bool visible(unsigned position) const {
-        return lowprec::kv_q::physical_row(*this, position) < selection.physical_rows;
+        return attn::kv_pages::row(selection, position) < selection.physical_rows;
     }
     __device__ __forceinline__ void load(unsigned smem_k, unsigned smem_v, unsigned position,
                                          unsigned column, unsigned) const {
-        const auto physical = lowprec::kv_q::physical_row(*this, position);
-        const bool present = physical < selection.physical_rows;
-        const auto head = column / D;
-        const auto offset = (std::size_t{head} * selection.physical_rows + (present ? physical : 0U)) * D + column % D;
+        const auto page_offset = attn::kv_pages::bf16_offset(selection, position, column / D, D);
+        const bool present = page_offset != SIZE_MAX;
+        const auto offset = (present ? page_offset : 0U) + column % D;
         const unsigned bytes = present ? 16U : 0U;
         asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::
                      "r"(smem_k), "l"(keys + offset), "r"(bytes));

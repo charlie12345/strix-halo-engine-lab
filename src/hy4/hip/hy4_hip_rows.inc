@@ -492,20 +492,20 @@ void expert_rows_union(std::uint32_t l, std::uint32_t R, const std::uint32_t* ro
 
 // Both weights address rows of the same input and keep the Linear BF16
 // epilogue before SwiGLU. TP changes the output slice only.
-bool q8_vrows_glu(std::uint32_t l, const char* gate, const char* up, std::uint32_t ff,
-                  std::size_t first_out, std::size_t count, std::uint32_t R, float* act) {
+bool q8_vrows_glu(std::uint32_t l, const char* gate_name, const char* up_name, std::uint32_t ff,
+                  std::size_t first_out, std::size_t count, std::uint32_t R, float* act_out) {
     static const bool enabled = strix::envcfg::flag("STRIX_HY4_VERIFY_Q8_GLU", false, strix::EnvFlagMatch::exact);
     if (!enabled || R < 2U || R > 8U || count == 0U || first_out > ff || count > ff - first_out ||
         c.hidden % 32U != 0U) return false;
-    const auto& wg = t(blk(l, gate));
-    const auto& wu = t(blk(l, up));
+    const auto& wg = t(blk(l, gate_name));
+    const auto& wu = t(blk(l, up_name));
     const auto pitch = row_bytes(8U, c.hidden);
     if (wg.type != 8U || wu.type != 8U || wg.dims.at(0) != c.hidden || wu.dims.at(0) != c.hidden ||
         wg.bytes != pitch * ff || wu.bytes != pitch * ff) return false;
     const auto run = [&]<unsigned Rows>() {
         const auto site = glu::q8_rows_glu_pair<glu::DeclaredExp, glu::Round::bf16, Rows>(
             vr.xn, c.hidden, nullptr, 0U, nullptr, wg.p + pitch * first_out, wu.p + pitch * first_out,
-            static_cast<std::uint32_t>(count), act, glu::no_clamp);
+            static_cast<std::uint32_t>(count), act_out, glu::no_clamp);
         strix::q8_rows::launch(site, false, s);
     };
     switch (R) {

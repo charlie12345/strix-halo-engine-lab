@@ -5,6 +5,7 @@
 #include "core/residual_mix.hpp"
 #include "core/screened_head_plan.hpp"
 #include "core/short_convolution.hpp"
+#include "core/sp4_mma1_rows.hpp"
 #include "cuda/core/dense/controller_block_cuda_plan.hpp"
 #include "cuda/core/dense/rows_bf16_narrow_plan.hpp"
 #include "cuda/core/mix_cuda_latency_plan.hpp"
@@ -315,6 +316,7 @@ struct ScreenedHeadPickRows {
 [[nodiscard]] KernelBinding bind(const Bf16RelativeProjection16&);
 [[nodiscard]] KernelBinding bind(const Bf16SliceAtRow&);
 [[nodiscard]] KernelBinding bind(const Bf16DenseGroup&);
+[[nodiscard]] KernelBinding bind(const core::Sp4Mma1Rows&);
 // Validate all independent operands and build all owned leaves before the caller emits any of them.
 [[nodiscard]] std::vector<KernelBinding> bind_projection_batch(const core::Bf16ProjectionBatch&, const device::Profile&);
 [[nodiscard]] KernelBinding bind(const Bf16Fp32Epilogue&);

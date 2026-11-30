@@ -34,6 +34,11 @@ struct MmaArgs {
     std::uint32_t tile_end[kMmaMaxMulti];
 };
 
+struct Sp4MmaArgs {
+    MmaArgs mma;
+    int base[kMmaMaxMulti];
+};
+
 namespace rows = core::rows;
 
 // Keep the native kernel parameter type and its layout stable.
@@ -142,9 +147,40 @@ __device__ __forceinline__ void a_words(const WLoad<F>& l, int h, std::uint32_t 
     }
 }
 
-template <WeightFormat F, int NT, int TERMS, int U, bool SplitOutputs = false>
+// Fixed-table SP4 expands exactly to BF16. Keep the codes and scales packed in global memory.
+__device__ __forceinline__ float sp4_value(std::uint32_t code, float scale) {
+    const auto magnitude = static_cast<unsigned>((weight::sp::kPackedDefaultSp4Table >> (8U * (code & 7U))) & 255U);
+    return __fmul_rn(static_cast<float>(magnitude), (code & 8U) ? -scale : scale);
+}
+
+__device__ __forceinline__ void wload_sp4(WLoad<WeightFormat::bf16>& load, const void* base,
+                                          unsigned in, unsigned out, unsigned o0, int g, int qd, unsigned kb, int exponent) {
+    using Storage = weight::sp::SP4Storage;
+    const auto row_bytes = Storage::row_bytes(in);
+    const auto* block = static_cast<const std::uint8_t*>(base) +
+        std::size_t{kb / Storage::groups} * Storage::bytes;
+    const unsigned group = kb % Storage::groups;
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        const unsigned col = o0 + g + 8 * h;
+        const auto* row = block + (col < out ? col : o0) * row_bytes;
+        const auto* codes = row + (group * Storage::group / 2U) + 4 * qd;
+        const auto packed = __ldg(reinterpret_cast<const std::uint32_t*>(codes));
+        const float scale = __uint_as_float(weight::sp::scale_bits(Storage::scale_byte(row, group), exponent));
+        std::uint32_t words[4];
+#pragma unroll
+        for (unsigned i = 0; i < 4U; ++i) {
+            const unsigned pair = packed >> (8U * i);
+            words[i] = pack_bf16(sp4_value(pair & 15U, scale), sp4_value((pair >> 4U) & 15U, scale));
+        }
+        load.u[h] = make_uint4(words[0], words[1], words[2], words[3]);
+    }
+}
+
+template <WeightFormat F, int NT, int TERMS, int U, bool SplitOutputs = false, bool Sp4 = false>
 __device__ __forceinline__ void mma_dot(const void* base, std::uint32_t in, std::uint32_t o0, const float* x, std::uint32_t rows, int warp,
-                                        int g, int qd, float (&tot)[NT][4], uint4* stg, int lane, bool upper = false) {
+                                        int g, int qd, float (&tot)[NT][4], uint4* stg, int lane, bool upper = false,
+                                        int exponent = 0, unsigned outputs = 0U) {
     const std::uint32_t nkb = in >> 5;
     const bool staged = F == WeightFormat::q8_0 && (in & 255) == 0;  // rows 16 B aligned: stage 16 rows x 8 blocks (272 B each) through smem
     for (std::uint32_t kb0 = warp * U; kb0 < nkb; kb0 += 8 * U) {
@@ -171,7 +207,9 @@ __device__ __forceinline__ void mma_dot(const void* base, std::uint32_t in, std:
         for (int u = 0; u < U; ++u) {
             const std::uint32_t kb = kb0 + u;
             if (kb < nkb) {
-                if constexpr (SplitOutputs) {
+                if constexpr (Sp4) {
+                    wload_sp4(l[u], base, in, outputs, o0, g, qd, kb, exponent);
+                } else if constexpr (SplitOutputs) {
                     static_assert(F == WeightFormat::bf16);
                     const auto* p = reinterpret_cast<const uint4*>(
                         static_cast<const std::uint16_t*>(base) + static_cast<std::size_t>(o0 + g) * in) + kb * 4 + qd;
@@ -220,7 +258,7 @@ __device__ __forceinline__ int warp_id_of(int t) { return t >> 5; }
 // changed nvcc's thread-index range analysis and the legacy SASS.
 // The staging area is reused for reduction. Element e = nt * 128 + o * 8 + c,
 // where o is the output within the tile and c is the activation row within nt.
-#define STRIX_MMA_TILE_BODY \
+#define STRIX_MMA_TILE_BODY_WEIGHT(Sp4, Exponent) \
     float a0[NT][4], a1[NT][4]; \
 _Pragma("unroll") \
     for (int nt = 0; nt < NT; ++nt) \
@@ -231,7 +269,7 @@ _Pragma("unroll") \
         if constexpr (FUSED) prefetch_tile<F>(w1, in, o0); \
     } \
     pdl_wait(); \
-    mma_dot<F, NT, TERMS, U>(wsel, in, o0, x, rows, warp, g, qd, a0, stg, lane); \
+    mma_dot<F, NT, TERMS, U, false, Sp4>(wsel, in, o0, x, rows, warp, g, qd, a0, stg, lane, false, Exponent, out); \
     if constexpr (FUSED) { __syncwarp(); mma_dot<F, NT, TERMS, U>(w1, in, o0, x, rows, warp, g, qd, a1, stg, lane); } \
     __syncthreads(); \
 _Pragma("unroll") \
@@ -254,7 +292,7 @@ _Pragma("unroll") \
             if constexpr (FUSED) u = __fadd_rn(u, red[1][w][e]); \
         } \
         const std::uint32_t r = (e >> 7) * 8 + (e & 7), o = o0 + ((e & 127) >> 3); \
-        if (r >= rows) continue; \
+        if (r >= rows || (Sp4 && o >= out)) continue; \
         const std::size_t idx = static_cast<std::size_t>(r) * out + o; \
         float v = s; \
         if constexpr (FUSED) v = __fmul_rn(cc_silu(s), u); \
@@ -262,10 +300,25 @@ _Pragma("unroll") \
         y[idx] = RoundBf16 ? attn::group_indexer::bf16_round(v) : v; \
     }
 
+#define STRIX_MMA_TILE_BODY STRIX_MMA_TILE_BODY_WEIGHT(false, 0)
+
 template <WeightFormat F, int NT, int TERMS, bool FUSED, bool RoundBf16 = false>
 __global__ void __launch_bounds__(256) mma_kernel(MmaArgs ma, const void* w1, const float* x, const float* resid,
                                                   std::uint32_t in, std::uint32_t rows) {
 #include "rows_mma_body.inc"
+}
+
+template <int NT>
+__global__ void __launch_bounds__(256) sp4t_mma1_kernel(Sp4MmaArgs args, const float* x, unsigned in, unsigned rows) {
+    const auto& ma = args.mma;
+    constexpr auto F = WeightFormat::bf16;
+    constexpr int TERMS = 1;
+    constexpr bool FUSED = false, RoundBf16 = false;
+    constexpr const void* w1 = nullptr;
+    constexpr const float* resid = nullptr;
+#define STRIX_MMA_TILE_BODY_SP4
+#include "rows_mma_body.inc"
+#undef STRIX_MMA_TILE_BODY_SP4
 }
 
 template <unsigned Width, bool RoundBf16>
@@ -319,6 +372,7 @@ __global__ void __launch_bounds__(256) mma_kernel(const __grid_constant__ MmaGro
 }
 
 #undef STRIX_MMA_TILE_BODY
+#undef STRIX_MMA_TILE_BODY_WEIGHT
 
 #include "rows_bf16_narrow_body.inc"
 #include "controller_block_body.inc"
@@ -447,6 +501,43 @@ static bool dense_mma_supported_up_to(const MmaCall& c, unsigned cap) {
     for (int j = 0; j < c.n; ++j)
         if (c.out[j] % 16 != 0) return false;
     return true;
+}
+
+cudaError_t dense_sp4t_mma1_rows(const core::Sp4Mma1Rows& group, cudaStream_t stream, DenseArith arithmetic) {
+    using namespace core;
+    using Storage = weight::sp::SP4Storage;
+    const auto aligned = [](const void* p, std::uintptr_t bytes) {
+        return p && reinterpret_cast<std::uintptr_t>(p) % bytes == 0U;
+    };
+    static_assert(kMmaMaxMulti == kSp4Mma1MaxProjections);
+    if (arithmetic != DenseArith::mma1 || !aligned(group.input, 16U) || group.width == 0U ||
+        group.width % Storage::elements != 0U || group.rows == 0U || group.rows > kSp4Mma1MaxRows ||
+        group.count == 0U || group.count > group.projections.size())
+        return cudaErrorInvalidValue;
+    Sp4MmaArgs args{};
+    unsigned tiles = 0U;
+    for (unsigned i = 0; i < group.count; ++i) {
+        const auto& p = group.projections[i];
+        if (!aligned(p.weights, 4U) || !aligned(p.output, alignof(float)) || p.outputs == 0U ||
+            p.base < weight::sp::kMinBase || p.base > weight::sp::kMaxBase)
+            return cudaErrorInvalidValue;
+        args.mma.w[i] = p.weights;
+        args.mma.y[i] = p.output;
+        args.mma.out[i] = p.outputs;
+        tiles += 1U + (p.outputs - 1U) / rows::kTileOut;
+        args.mma.tile_end[i] = tiles;
+        args.base[i] = p.base;
+    }
+    for (unsigned i = group.count; i < kSp4Mma1MaxProjections; ++i) args.mma.tile_end[i] = tiles;
+    const auto geometry = device::decode_geometry::dense_mma(tiles);
+    const auto launch = [&]<int NT> {
+        return launch_pdl(sp4t_mma1_kernel<NT>, geometry.grid<dim3>(), geometry.block<dim3>(), stream,
+                          args, group.input, group.width, group.rows);
+    };
+    if (group.rows <= 8U) return launch.template operator()<1>();
+    if (group.rows <= 16U) return launch.template operator()<2>();
+    if (group.rows <= 24U) return launch.template operator()<3>();
+    return launch.template operator()<4>();
 }
 
 bool dense_mma_supported(const MmaCall& c) {

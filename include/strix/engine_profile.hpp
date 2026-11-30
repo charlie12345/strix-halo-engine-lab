@@ -1376,8 +1376,9 @@ struct LadderArms {
         out.append(levers[i]).append("=").append(value).append("{").append(identity).append("}");
         return true;
     }
-    [[nodiscard]] bool spell_state(std::string& out, std::size_t i, std::string_view value, bool& first) const {
-        if (i < omitted_builtins.size() && !omitted_builtins[i].empty() && omitted_builtins[i] == value)
+    [[nodiscard]] bool spell_state(std::string& out, std::size_t i, std::string_view value, bool& first,
+                                   bool omit_builtin = true) const {
+        if (omit_builtin && i < omitted_builtins.size() && !omitted_builtins[i].empty() && omitted_builtins[i] == value)
             return true;
         if (!first) out.append(",");
         first = false;
@@ -1414,7 +1415,7 @@ struct LadderArms {
         out.append(";").append(execution_key).append(";");
         bool first = true;
         for (std::size_t i = 0; i < levers.size(); ++i)
-            if (!spell_state(out, i, i < at ? upper[i] : i == at ? lower[i] : later[i], first)) return {};
+            if (!spell_state(out, i, i < at ? upper[i] : i == at ? lower[i] : later[i], first, i != at)) return {};
         out.append(";candidate=");
         if (!spell(out, at, candidate)) return {};
         out.append(";tier=").append(name(tier));

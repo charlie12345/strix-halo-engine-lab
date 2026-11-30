@@ -151,7 +151,8 @@ __device__ __forceinline__ void run(const Tile& tile, unsigned row_block, unsign
     const typename Operand::Row wrow = tile.row(live ? col : col0);
     const unsigned r0 = row_block * Sched::kRows;
     const unsigned live_rows = rows - r0 >= Sched::kRows ? Sched::kRows : rows - r0;
-    const unsigned live_tiles = (live_rows + 15U) / 16U;
+    // A launched row block has >= 1 live row, so one row tile is always live (compile-time: no per-WMMA branch).
+    const unsigned live_tiles = RowTiles == 1U ? 1U : (live_rows + 15U) / 16U;
     const unsigned stages = K / Sched::kStageK;  // block t = stage t (K % 128 == 0)
 
     // A stager: 8-element chunk q = tid + 128 j of stage t = row q / kChunksPerRow, k kStageK t + 8 (q % kChunksPerRow).
@@ -178,6 +179,11 @@ __device__ __forceinline__ void run(const Tile& tile, unsigned row_block, unsign
         }
     };
 
+    // LiveRowsOnly: the padding rows have no LDS writer; zero them once, so every stage's WMMAs read zero A rows there
+    // (no per-unit fragment select; a padding row's output is never stored and a live row's bits do not depend on it).
+    if constexpr (LiveRowsOnly)
+        for (unsigned i = tid; i < (Sched::kRows - live_rows) * Sched::kPitch; i += Sched::kThreads)
+            lds.a[live_rows + i / Sched::kPitch][i % Sched::kPitch] = 0U;
     Words ring[kDepth];
 #pragma unroll
     for (unsigned p = 0; p < kDepth; ++p) ring[p] = p < stages ? Operand::load(wrow, p) : Words{};
@@ -216,13 +222,8 @@ __device__ __forceinline__ void run(const Tile& tile, unsigned row_block, unsign
                     const Frag fb{words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7]};
 #pragma unroll
                     for (unsigned m = 0; m < RowTiles; ++m)
-                        if (m < live_tiles) {
-                            const unsigned row = 16U * m + c;
-                            // A missing row has no LDS writer on the partial SP4 schedule.
-                            const Frag fa = LiveRowsOnly && row >= live_rows ? Frag{} :
-                                detail::fragment(&lds.a[row][8U * (Operand::kUnits * gi + u)]);
-                            sum[m].add(fa, fb);
-                        }
+                        if (m < live_tiles)
+                            sum[m].add(detail::fragment(&lds.a[16U * m + c][8U * (Operand::kUnits * gi + u)]), fb);
                 }
                 const auto d = Operand::scale(w, gi);
 #pragma unroll
@@ -331,7 +332,7 @@ inline hipError_t gemm_lowbit(const float* a, unsigned rows, unsigned K, const Q
 }
 
 // SP4 rows (weight::kSP4TWeightStorage), the small-M schedule at every row count (rows >= 1, rows <= 65535 x 16 x the
-// row tiles, K % 128 == 0). The partial tile skips LDS stores for padding rows and supplies zero fragments.
+// row tiles, K % 128 == 0). The partial tile zeroes the padding rows' LDS once and skips their per-stage stores.
 // Set STRIX_SP4_LIVE_ROWS=0 before startup to use the full-tile staging schedule for those rows.
 template <unsigned Capacity>
 inline hipError_t gemm_sp4(const float* a, unsigned rows, unsigned K, const Q8ProjectionGroup<Capacity>& group,

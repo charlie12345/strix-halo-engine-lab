@@ -14,6 +14,7 @@
 // consumers fold the same way (folded small-M == folded tile, bit for bit); which route folds is the arithmetic's
 // per-regime choice (core/resident_row_plan.hpp LowBitArithmetic::f16_folded_scale).
 
+#include "core/sp4_expand.hpp"
 #include "strix/weight/host_lowbit.hpp"
 
 #include <array>
@@ -75,69 +76,23 @@ struct GroupAccumulator {
 template <class Storage> inline constexpr float kBias = Storage::high_bytes == 0U ? 1032.0F : 1056.0F;
 
 // Strix pack sign + magnitude-index codes (strix/weight/host_lowbit.hpp sp::, 4 bits: sign << 3 | index) as exact FP16
-// operands through a compile-time table of 8 integer magnitudes (each exact in FP16: <= 31, <= 4 significant bits).
-// The FP16 bits of a magnitude are read with v_perm_b32 from the table's high bytes and, when some magnitude needs it,
-// its low bytes (18 = 0x4C80); the sign bit of the code moves to bit 15 / 31.
-struct SignIndexTable {
-    std::uint32_t hi_lo, hi_hi, lo_lo, lo_hi;  // FP16 high / low bytes of magnitudes 0..3 and 4..7, byte i = entry i
-};
-constexpr std::uint16_t integer_f16_bits(unsigned t) {
-    unsigned e = 0;
-    while ((t >> (e + 1U)) != 0U) ++e;
-    return static_cast<std::uint16_t>(((15U + e) << 10U) | ((t << (10U - e)) & 0x3FFU));
-}
-template <std::size_t N>
-constexpr SignIndexTable sign_index_table(const std::array<std::uint8_t, N>& table) {
-    static_assert(N == 8U);
-    SignIndexTable out{};
-    for (unsigned i = 0; i < 8U; ++i) {
-        const auto bits = integer_f16_bits(table[i]);
-        auto& hi = i < 4U ? out.hi_lo : out.hi_hi;
-        auto& lo = i < 4U ? out.lo_lo : out.lo_hi;
-        hi |= std::uint32_t{static_cast<std::uint8_t>(bits >> 8U)} << (8U * (i % 4U));
-        lo |= std::uint32_t{static_cast<std::uint8_t>(bits & 0xFFU)} << (8U * (i % 4U));
-    }
-    return out;
-}
-
-#if defined(__HIPCC__)
-#define STRIX_SP_OPERAND __device__ __forceinline__
-#else
-#define STRIX_SP_OPERAND inline
-#endif
-
-STRIX_SP_OPERAND std::uint32_t sign_index_perm(std::uint32_t hi, std::uint32_t lo, std::uint32_t sel) {
-#if defined(__HIPCC__)
-    return __builtin_amdgcn_perm(hi, lo, sel);
-#else
-    // All selectors emitted by sign_index_pairs are byte 0..7 or the zero selector 12.
-    const std::uint64_t src = (std::uint64_t{hi} << 32U) | lo;
-    std::uint32_t out = 0;
-    for (unsigned j = 0; j < 32; j += 8) {
-        const auto i = (sel >> j) & 255U;
-        if (i < 8U) out |= static_cast<std::uint32_t>((src >> (8U * i)) & 255U) << j;
-    }
-    return out;
-#endif
+// operands: the shared SP4 expansion (core/sp4_expand.hpp) with the FP16 byte planes of the 8 integer magnitudes of a
+// compile-time table (each exact in FP16) and byte selectors (v_perm_b32). 18 VALU per word of 8 codes.
+using SignIndexTable = sp4_expand::Planes;
+constexpr SignIndexTable sign_index_table(const std::array<std::uint8_t, 8>& table) {
+    return sp4_expand::planes(table, sp4_expand::f16_image);
 }
 
 // FP16 pairs of the eight sign + index codes of one word, in increasing column order.
 template <SignIndexTable T>
-STRIX_SP_OPERAND void sign_index_pairs(std::uint32_t w, std::uint32_t* out) {
-    const std::uint32_t even = w & 0x0F0F0F0FU, odd = (w >> 4U) & 0x0F0F0F0FU;
 #if defined(__HIPCC__)
-#pragma unroll
+__host__ __device__ __forceinline__
+#else
+inline
 #endif
-    for (unsigned j = 0; j < 4U; ++j) {
-        // [0, even nibble j, 0, odd nibble j]
-        const auto x = sign_index_perm(odd, even, ((4U + j) << 24U) | 0x000C0000U | (j << 8U) | 0x0CU);
-        auto magnitude = sign_index_perm(T.hi_hi, T.hi_lo, (x & 0x07000700U) | 0x000C000CU);
-        if constexpr ((T.lo_lo | T.lo_hi) != 0U)
-            magnitude |= sign_index_perm(T.lo_hi, T.lo_lo, ((x >> 8U) & 0x00070007U) | 0x0C000C00U);
-        out[j] = magnitude | ((x & 0x08000800U) << 4U);
-    }
+void sign_index_pairs(std::uint32_t w, std::uint32_t* out) {
+    sp4_expand::expand<sp4_expand::ByteSelect, T>(w, out);
 }
-#undef STRIX_SP_OPERAND
 
 #if defined(__HIPCC__)
 using Half2 = weight::hip::gfx1151::Half2;

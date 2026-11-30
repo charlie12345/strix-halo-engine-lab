@@ -47,15 +47,55 @@ std::uint32_t perm(std::uint32_t s0, std::uint32_t s1, std::uint32_t sel) {
     return out;
 }
 
-// Host copy of lowbit_f16::sign_index_pairs (same selectors).
-void sign_index_pairs(const lf::SignIndexTable& t, std::uint32_t w, std::uint32_t* out) {
+// The previous device selectors of lowbit_f16::sign_index_pairs (bf1224d328, ~38 VALU per word): an independent
+// reference for the shared expansion (core/sp4_expand.hpp) that replaced them.
+void sign_index_pairs_v0(const lf::SignIndexTable& t, std::uint32_t w, std::uint32_t* out) {
     const std::uint32_t even = w & 0x0F0F0F0FU, odd = (w >> 4U) & 0x0F0F0F0FU;
     for (unsigned j = 0; j < 4U; ++j) {
         const std::uint32_t x = perm(odd, even, ((4U + j) << 24U) | 0x000C0000U | (j << 8U) | 0x0CU);
-        std::uint32_t magnitude = perm(t.hi_hi, t.hi_lo, (x & 0x07000700U) | 0x000C000CU);
-        if ((t.lo_lo | t.lo_hi) != 0U) magnitude |= perm(t.lo_hi, t.lo_lo, ((x >> 8U) & 0x00070007U) | 0x0C000C00U);
+        std::uint32_t magnitude = perm(t.hi1, t.hi0, (x & 0x07000700U) | 0x000C000CU);
+        if ((t.lo0 | t.lo1) != 0U) magnitude |= perm(t.lo1, t.lo0, ((x >> 8U) & 0x00070007U) | 0x0C000C00U);
         out[j] = magnitude | ((x & 0x08000800U) << 4U);
     }
+}
+
+// The shared SP4 expansion: the device function (host path of lowbit_f16::sign_index_pairs, byte selectors) gives the
+// bits of the previous selectors for every code word whose bytes take every value at every position, and the nibble
+// selector backend (the CUDA prmt form) gives the same bits, for FP16 and BF16 planes; every BF16 image is the table
+// magnitude with the code sign.
+void shared_expansion_matches() {
+    namespace se = strix::core::sp4_expand;
+    constexpr auto table = sp::default_table<4>();
+    constexpr auto half = lf::sign_index_table(table);
+    constexpr auto bf16 = se::planes(table, se::bf16_image);
+    std::uint64_t words = 0;
+    const auto one = [&](std::uint32_t w) {
+        std::uint32_t want[4], got[4], nib[4], b[4], bn[4];
+        sign_index_pairs_v0(half, w, want);
+        lf::sign_index_pairs<half>(w, got);
+        se::expand<se::NibbleSelect, half>(w, nib);
+        se::expand<se::ByteSelect, bf16>(w, b);
+        se::expand<se::NibbleSelect, bf16>(w, bn);
+        ++words;
+        for (unsigned j = 0; j < 4U; ++j) {
+            if (got[j] != want[j] || nib[j] != want[j] || bn[j] != b[j]) return false;
+            for (unsigned h = 0; h < 2U; ++h) {
+                const unsigned code = (w >> (8U * j + 4U * h)) & 15U;
+                const std::uint32_t image = se::bf16_image(table[code & 7U]) | (code & 8U ? 0x8000U : 0U);
+                if (((b[j] >> (16U * h)) & 0xFFFFU) != image) return false;
+            }
+        }
+        return true;
+    };
+    bool ok = true;
+    // Every 16-bit low half with four high-half patterns, and every byte value at every byte position.
+    for (std::uint32_t lo = 0; lo < 0x10000U && ok; ++lo)
+        for (const std::uint32_t hi : {0x0000U, 0xFFFFU, 0x8E3AU, 0x71C5U}) ok = ok && one(lo | (hi << 16U));
+    for (unsigned pos = 0; pos < 4U && ok; ++pos)
+        for (std::uint32_t v = 0; v < 256U && ok; ++v) ok = ok && one((v << (8U * pos)) | (0x5A5A5A5AU & ~(0xFFU << (8U * pos))));
+    std::mt19937 rng(20261201U);
+    for (unsigned i = 0; i < 1000000U && ok; ++i) ok = one(static_cast<std::uint32_t>(rng()));
+    check(ok && words > 1000000U, "shared SP4 expansion differs from the previous selectors / the BF16 images");
 }
 
 float f16(std::uint16_t bits) { return strix::core::onfly::f16_bits_to_f32(bits); }
@@ -76,7 +116,7 @@ void operand_matches_reference() {
             const std::uint32_t byte = lo | (hi << 4U);
             const std::uint32_t word = byte | (byte << 8U) | (byte << 16U) | (byte << 24U);
             std::uint32_t pairs[4];
-            sign_index_pairs(table, word, pairs);
+            sign_index_pairs_v0(table, word, pairs);
             for (unsigned j = 0; j < 4U; ++j)
                 for (unsigned half = 0; half < 2U; ++half) {
                     const unsigned code = half == 0U ? lo : hi;
@@ -261,6 +301,7 @@ int main() {
     std::filesystem::create_directories(dir);
     try {
         operand_matches_reference();
+        shared_expansion_matches();
         pack_round_trip(dir.string());
     } catch (const std::exception& e) {
         ++failures;

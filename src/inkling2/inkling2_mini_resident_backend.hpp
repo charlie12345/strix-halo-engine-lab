@@ -1034,39 +1034,26 @@ private:
             return attn_core::for_each_prepared_gqa_window<MiniPreparedGqaShape>(
                 image_of(group, base), route_.attention_rows, adapter.success, launch);
         };
-        // A cohort decode step (one row per lane, eager): one store, flash and combine launch for every lane instead of
-        // one launch_group per lane. Lane bits = its launch_group bits (attn_core/prepared_bf16_lanes_plan.hpp).
+        // Keep the decode attention geometry for every query in a mixed
+        // window. The shared lane launcher validates the ring for each slot.
         const bool decode_lanes = !single && !step && std::ranges::all_of(groups, [](const auto& group) {
             return group.chunk.rows == 1U;
         });
+        const bool verify_lanes = !step && route_.attention_rows == 1U &&
+            rows > 1U && rows <= attn_core::dense::kMaxPreparedBf16Lanes && (!single || verify_lanes_);
         const auto launch_lanes = [&] {
             lanes_.clear();
             for (const auto& group : visits) {
                 const auto& kv = group.state.kv;
-                lanes_.push_back({kv.keys, kv.values, group.chunk.first_position, kv.slots, kv.wrapped ? 1U : 0U});
+                for (unsigned row = 0; row < group.chunk.rows; ++row)
+                    lanes_.push_back({kv.keys, kv.values, group.chunk.first_position + row,
+                                      kv.slots, kv.wrapped ? 1U : 0U});
             }
             auto image = image_of(visits.front(), 0U);
-            image.count = static_cast<unsigned>(visits.size());
+            image.count = rows;
             return attn_core::dense::append_prepared_bf16_lanes<detail::MiniHipAttentionPolicy>(
                 kKvHeads, mini_prepared_gqa_window(visit), kRelativeExtent, image, lanes_, zero_padding_.data(),
                 failure, stream_, attention_partials_.span());
-        };
-        // Verify rows lever (set_verify_lanes): a verify window (one sequence, one-row decode windows, eager) puts its
-        // rows into one lanes launch set on the sequence's cache, each lane at its own position with its one-row decode
-        // geometry, instead of one launch set per row. Lane bits = the per-window launch bits; the shared admission
-        // (sequence_lane_caches) holds because the window ring reserves window - 1 + the largest chunk rows
-        // (tests/inkling2/mini_schedule_test.cpp).
-        const bool verify_lanes = verify_lanes_ && single && !step && route_.attention_rows == 1U &&
-                                  single->chunk.rows > 1U && single->chunk.rows <= attn_core::dense::kMaxPreparedBf16Lanes;
-        const auto launch_verify_lanes = [&] {
-            lanes_.clear();
-            const auto& kv = single->state.kv;
-            for (unsigned row = 0; row < single->chunk.rows; ++row)
-                lanes_.push_back({kv.keys, kv.values, single->chunk.first_position + row, kv.slots,
-                                  kv.wrapped ? 1U : 0U});
-            return attn_core::dense::append_prepared_bf16_lanes<detail::MiniHipAttentionPolicy>(
-                kKvHeads, mini_prepared_gqa_window(visit), kRelativeExtent, image_of(*single, 0U), lanes_,
-                zero_padding_.data(), failure, stream_, attention_partials_.span());
         };
         const auto launch_visits = [&](std::span<const MiniResidentAttentionGroup> lanes) {
             const auto* indirect = window_lanes_ ? window_lanes_ :
@@ -1081,12 +1068,8 @@ private:
                      kv.slots, kv.wrapped}, zero_padding_.data(), failure, stream_, attention_partials_.span()));
                 return;
             }
-            if (decode_lanes) {
+            if (decode_lanes || verify_lanes) {
                 check(launch_lanes());
-                return;
-            }
-            if (verify_lanes) {
-                check(launch_verify_lanes());
                 return;
             }
             std::size_t base = 0;

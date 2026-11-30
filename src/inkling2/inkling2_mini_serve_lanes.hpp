@@ -78,12 +78,13 @@ public:
                     dspark_->draft({}, lane.room, ids);
                 if (!ids.empty() && lane.lane != 0U && !reported_round_drafts_) {
                     reported_round_drafts_ = true;
-                    std::fprintf(stderr, "Inkling CUDA mixed DSpark slot=%u position=%llu offered=%zu\n",
-                                 lane.lane, static_cast<unsigned long long>(lane.position), ids.size());
+                    std::fprintf(stderr, "Inkling %s mixed DSpark slot=%u position=%llu offered=%zu\n",
+                                 kMiniBuildBackend == "hip" ? "HIP" : "CUDA", lane.lane,
+                                 static_cast<unsigned long long>(lane.position), ids.size());
                 }
             } catch (const std::runtime_error& error) {
                 round_declined_ = true;
-                std::fprintf(stderr, "Inkling CUDA mixed DSpark stopped: %s\n", error.what());
+                std::fprintf(stderr, "Inkling mixed DSpark stopped: %s\n", error.what());
                 break;
             }
         }

@@ -104,6 +104,7 @@ public:
     // Rows of one packed cohort decode pass (served route lever, decode_slots_served): the HIP dense rows family keeps
     // its one-row body up to gemv_rows::max_rows rows and runs the tile GEMM past it.
     static constexpr unsigned kCohortPassRows = core::gemv_rows::max_rows;
+    static_assert(kCohortPassRows <= moe_core::microscaled_r1::kMaxLaunchRows);
 #endif
     // Multi-row score buffers (cohort lanes, verify rows) start every row on the shared head pitch.
     static constexpr std::size_t kLogitPitch = ::strix::head::logit_row_pitch(kOutputVocabulary);
@@ -459,13 +460,23 @@ public:
     // decode's row invariance). HIP only binds this pass with the packed decode body.
     [[nodiscard]] std::uint32_t max_mixed_rows() const noexcept {
 #if defined(__HIPCC__)
-        if (!backend_.packed_decode()) return 0U;
-#endif
+        // The packed verify body keeps the one-row dense order up to this
+        // width. Wider explicit slot counts keep plain split rounds.
+        return slot_windows_ && backend_.packed_decode() && decode_rows_ <= kCohortPassRows ? decode_rows_ : 0U;
+#else
         return slot_windows_ ? std::max(decode_rows_, slot_capacity_) : 0U;
+#endif
+    }
+    [[nodiscard]] bool mixed_slot_scores_supported() const noexcept {
+#if defined(__HIPCC__)
+        return max_mixed_rows() > 1U;
+#else
+        return false;
+#endif
     }
     [[nodiscard]] serve::CohortVerifyWork mixed_slot_work() const noexcept { return mixed_slot_work_; }
     void stage_slot_rows(std::span<const ::strix::session::SlotRows> lanes, std::span<const std::uint32_t> tokens,
-                         std::span<std::uint32_t> top) {
+                         std::span<std::uint32_t> top, bool reads_scores = false) {
         std::size_t total = 0;
         for (const auto& lane : lanes) {
             if (lane.rows == 0U || lane.rows > max_slot_window()) throw std::invalid_argument("invalid Mini mixed lane");
@@ -473,6 +484,8 @@ public:
         }
         if (!slot_windows_ || lanes.empty() || total != tokens.size() || top.size() != total || total > max_mixed_rows())
             throw std::invalid_argument("invalid Mini mixed verify");
+        if (reads_scores && !mixed_slot_scores_supported())
+            throw std::invalid_argument("Mini mixed verify cannot retain score rows");
         if (staged_window_) throw std::logic_error("Mini mixed verify: a window is staged");
         last_logit_rows_ = 0U;
         settle_pending_scores(false);
@@ -495,7 +508,8 @@ public:
                 std::size_t end = lane, rows = 0;
                 while (end < lanes.size() && rows + lanes[end].rows <= decode_rows_) rows += lanes[end++].rows;
                 if (end == lane) throw std::logic_error("Mini mixed window exceeds the physical pass");
-                mixed_pass(lanes.subspan(lane, end - lane), tokens.subspan(row, rows), top.subspan(row, rows));
+                mixed_pass(lanes.subspan(lane, end - lane), tokens.subspan(row, rows), top.subspan(row, rows),
+                           reads_scores);
                 lane = end;
                 row += rows;
             }
@@ -508,6 +522,7 @@ public:
             }
             throw;
         }
+        if (reads_scores) last_logit_rows_ = static_cast<unsigned>(total);
     }
     void commit_slot_rows(std::span<const ::strix::session::SlotRows> lanes, std::span<const std::uint32_t> tokens,
                           std::span<const std::uint32_t> keep) {
@@ -789,9 +804,9 @@ public:
     // lanes form of the screened head (verify_lanes_pick_), an announced read keeps the full head.
     void decode_slots(std::span<const unsigned> slots, std::span<const unsigned> ids, std::span<unsigned> top,
                       bool reads_scores = true) {
+        decode_slot_work_ = {};
 #if !defined(__HIPCC__)
         split_score_rows_ = 0U;
-        decode_slot_work_ = {};
         if (slots.size() > decode_rows_ && slot_capacity_ > decode_rows_) {
             decode_split_slots(slots, ids, top);
             return;
@@ -807,9 +822,10 @@ public:
         if (slots.empty() || slots.size() != ids.size() || slots.size() != top.size() || slots.size() > decode_rows_)
             throw std::invalid_argument("Inkling 2 Mini: invalid decode batch size");
 
-#if !defined(__HIPCC__)
         decode_slot_work_.physical_rows = decode_slot_work_.max_pass_rows = static_cast<unsigned>(slots.size());
-        decode_slot_work_.passes = decode_slot_work_.eager = 1U;
+        decode_slot_work_.passes = 1U;
+#if !defined(__HIPCC__)
+        decode_slot_work_.eager = 1U;
 #endif
         last_logit_rows_ = 0U;
         pending_scores_ = {};  // every forward below rewrites hidden_
@@ -912,11 +928,10 @@ public:
             validate_inputs(state, ids.subspan(row, 1U), {});
             groups_.push_back({&state, {state.committed(), 1U}});
         }
-        pass_ids_.assign(ids.begin(), ids.end());  // ids and top may overlap: read the inputs from the copy
         if (groups_.size() == 1U) {
-            top[0] = append(*groups_[0].state, std::span<const unsigned>(pass_ids_).first(1U), true, {},
-                            MiniAppendKind::decode);
+            top[0] = append(*groups_[0].state, ids, true, {}, MiniAppendKind::decode, {}, nullptr, reads_scores);
             last_logit_rows_ = 1U;  // the head scores of a lone lane stay in row 0
+            decode_slot_work_.physical_rows = decode_slot_work_.max_pass_rows = decode_slot_work_.passes = 1U;
             return;
         }
         taps_skip_group(slots);  // the grouped passes store no taps (decode_slots)
@@ -963,6 +978,9 @@ public:
                 });
             };
             pass();
+            decode_slot_work_.physical_rows += rows;
+            decode_slot_work_.max_pass_rows = std::max(decode_slot_work_.max_pass_rows, rows);
+            ++decode_slot_work_.passes;
             for (unsigned row = 0; row < rows; ++row) picks[row] = greedy_.token(row);
         }, [&] {
             for (const auto& group : groups_) group.state->poison();
@@ -979,11 +997,11 @@ public:
     }
 #endif
 
+    [[nodiscard]] serve::CohortVerifyWork decode_slot_work() const noexcept { return decode_slot_work_; }
 #if !defined(__HIPCC__)
     // Effective cohort program policy and the programs installed so far (receipts / effective config).
     [[nodiscard]] const exec::CohortProgramPolicy& cohort_programs() const noexcept { return cohort_policy_; }
     [[nodiscard]] const auto& cohort_graphs() const noexcept { return backend_.cohort_graphs(); }
-    [[nodiscard]] serve::CohortVerifyWork decode_slot_work() const noexcept { return decode_slot_work_; }
     // A cohort program of this width (padded or exact rows) has completed at least one replay (the stderr receipt's bit).
     [[nodiscard]] bool cohort_replay_completed(unsigned width) const noexcept {
         return width != 0U && width <= exec::kStepMaxRows &&
@@ -1008,7 +1026,8 @@ public:
             if (cohort_policy_.width(lanes, decode_rows_) == 0U) return false;
         return true;
 #else
-        return false;
+        // Packed serving keeps all lane scores even when slot 0 captures drafter taps.
+        return backend_.packed_decode() && (served_cli_route_ || explicit_packed_cohort_);
 #endif
     }
     [[nodiscard]] std::uint32_t logit_width() const { return kOutputVocabulary; }
@@ -1197,7 +1216,7 @@ public:
         // Served route (decode_slots_served): its cohort passes pick through the lanes form whenever the decoder has
         // its BF16 screen (the HIP binding of the screened head, on unless STRIX_SCREENED_HEAD=0), as the CUDA cohort
         // does; this lever (verify rows) governs verify windows only.
-        served_lanes_pick_ = served_cli_route_ && (lanes_pick || admit_lanes_pick());
+        served_lanes_pick_ = (served_cli_route_ || explicit_packed_cohort_) && (lanes_pick || admit_lanes_pick());
 #else
         static_cast<void>(level);
         const bool effective = false;
@@ -1285,6 +1304,7 @@ private:
         const auto rows = static_cast<unsigned>(slots.size());
         if (!mini_served_pass_lanes(hip_eager_lanes_, rows, backend_.admits_eager_lanes())) {
             work();
+            ++decode_slot_work_.eager;
             return;
         }
         cohort_lanes_.clear();
@@ -1296,9 +1316,16 @@ private:
         backend_.prepare_route(rows, kind, cohort_width);
         const exec::CohortProgramKey key{.width = rows, .step = exec::CohortStepClass::decode,
             .format = static_cast<std::uint64_t>(backend_.lowbit_chunk())};
-        if (!backend_.try_cohort_graph(hip_cohort_graphs_, block, make_lanes, work, key))
+        const auto captures = backend_.cohort_graphs().instantiations();
+        if (!backend_.try_cohort_graph(hip_cohort_graphs_, block, make_lanes, work, key)) {
             backend_.run_eager_lanes(block, make_lanes(), work);
-        if (served_cli_route_ && served_lane_passes_++ == 0U)
+            ++decode_slot_work_.eager;
+        } else if (backend_.cohort_graphs().instantiations() != captures) {
+            ++decode_slot_work_.captures;
+        } else {
+            ++decode_slot_work_.replays;
+        }
+        if ((served_cli_route_ || explicit_packed_cohort_) && served_lane_passes_++ == 0U)
             std::cerr << "Inkling HIP served cohort lanes rows=" << rows << '\n';
     }
 #endif
@@ -2029,7 +2056,7 @@ private:
         int device = 0;
         mini_gpu::check(hipGetDevice(&device), "query the Mini head device");
         const auto group = core::hip_screened_head::pass1_lanes(kHiddenWidth, kMaxVerifyRows, device);
-        const auto lanes = mini_screen_lanes(served_cli_route_, served_head_wide_, group,
+        const auto lanes = mini_screen_lanes(served_cli_route_ || explicit_packed_cohort_, served_head_wide_, group,
                                              std::min(decode_rows_, kCohortPassRows), core::screened_head_plan::kMaxLanes);
         if (lanes < 2U) return false;
         emplace_screen(lanes);
@@ -2237,7 +2264,7 @@ private:
     bool slot0_taps_stale_{false};  // a slot-0 row ran in a grouped forward (no tap store) since the slot's reset
     std::uint64_t slot0_sequence_{0};  // reset_slot(0) calls (slot0_sequence)
     void mixed_pass(std::span<const ::strix::session::SlotRows> lanes, std::span<const std::uint32_t> ids,
-                    std::span<std::uint32_t> top) {
+                    std::span<std::uint32_t> top, [[maybe_unused]] bool reads_scores) {
         const auto rows = static_cast<unsigned>(ids.size());
         staged_groups_.clear();
         groups_.clear();
@@ -2260,12 +2287,18 @@ private:
         const auto embeddings = embeddings_.span().first(std::size_t{rows} * kHiddenWidth);
         const auto hidden = hidden_.span().first(embeddings.size());
         const auto logits = logits_.span().first(::strix::head::logit_rows_elements(rows, kOutputVocabulary, kLogitPitch));
+#if defined(__HIPCC__)
+        // The aggregate may exceed the solo verify width. Every query still
+        // needs the solo verify attention geometry.
+        constexpr auto kind = MiniAppendKind::verify;
+#else
         const auto kind = rows <= kMaxVerifyRows ? MiniAppendKind::verify : MiniAppendKind::decode;
+#endif
         pass_ids_.assign(ids.begin(), ids.end());
         select_lowbit_cohort(groups_, rows);
 #if defined(__HIPCC__)
-        const bool lanes_screened = verify_lanes_pick_ && rows > 1U && rows <= verify_screen_lanes() &&
-                                    !backend_.lowbit_applies(kind, rows);
+        const bool lanes_screened = mini_served_pass_screened(served_lanes_pick_, reads_scores,
+            backend_.lowbit_applies(MiniAppendKind::decode, rows), rows, rows, screen_ ? screen_->max_lanes() : 0U);
 #else
         const bool lanes_screened = mixed_screened_head_enabled() && mini_cohort_lanes_screened(
             false, screen_.has_value(), head_.reason, rows, screen_ ? screen_->max_lanes() : 0U,
@@ -2312,9 +2345,13 @@ private:
 #endif
                 return;
             }
+#if defined(__HIPCC__)
+            project_head_rows(hidden.data(), rows, logits_.span().first(std::size_t{rows} * kLogitPitch));
+#else
             for (unsigned r = 0; r < rows; ++r)
                 project_head(hidden.data() + std::size_t{r} * kHiddenWidth,
                              logits.subspan(::strix::head::logit_row_offset(r, kLogitPitch), kOutputVocabulary), true);
+#endif
             greedy_.enqueue_rows(logits, rows, kLogitPitch, stream_.get());
         }, [&] {
             for (unsigned r = 0; r < rows; ++r) (void)checked_token(greedy_, r);
@@ -2448,10 +2485,10 @@ private:
     mini_gpu::Buffer<state::SlotEntry> slot_directory_{std::size_t{kMiniLaneStates} * slot_capacity_};
 #endif
     std::vector<exec::CohortLane> cohort_lanes_;
+    serve::CohortVerifyWork decode_slot_work_{};
 #if !defined(__HIPCC__)
     mini_gpu::Buffer<float> split_scores_{slot_capacity_ > decode_rows_ ? std::size_t{slot_capacity_} * kLogitPitch : 0U};
     unsigned split_score_rows_ = 0U;
-    serve::CohortVerifyWork decode_slot_work_{};
     exec::CohortProgramPolicy cohort_policy_{exec::resolve_cohort_programs()};
     mini_gpu::Buffer<std::uint32_t> lane_ids_{exec::kStepMaxRows};
     mini_gpu::Buffer<std::uint32_t> lane_anchor_{1U};

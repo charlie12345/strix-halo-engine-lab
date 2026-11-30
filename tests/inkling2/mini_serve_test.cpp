@@ -614,8 +614,8 @@ void profile_parity() {
                 require(service && loaded && loaded->slots == slots && loaded->served_cli_route && loaded->speculation,
                         "HIP serve resolves the requested slot regime with the CLI route and automatic speculation");
                 const auto offered = mini::mini_serve_lane_rows(*loaded);
-                require(offered == (slots != 0U ? slots : std::string_view(tier) == "fast" ? 8U : 128U),
-                        "explicit slots are a hard cap and omitted slots offer the automatic cap");
+                require(offered == (slots != 0U ? slots : 16U) && loaded->lane_target == (slots ? 0U : 8U),
+                        "explicit slots are a hard cap and auto slots offer one physical pass");
                 const bool packed = mini::mini_served_packed_decode(true, loaded->served_cli_route,
                                                                     loaded->packed_decode_flag,
                                                                     loaded->grouped_decode_flag);
@@ -648,10 +648,12 @@ void profile_parity() {
         loaded.reset();
         const auto service = factory->create(selection);
         const auto native = parse_cli("fast", "hip", {"1", "--generate", "1", "--speculation", "off"});
+        const bool automatic = std::string_view(cap) == "auto";
         require(service && loaded && loaded->served_cli_route &&
                 loaded->prefill_rows == mini::mini_prefill_schedule_from_env(true, native.tier.profile).chunk &&
-                mini::mini_serve_lane_rows(*loaded) == (std::string_view(cap) == "auto" ? 8U : 128U),
-                "FAST HIP offers the CLI chunk at the implicit eight-slot cap and preserves explicit capacity");
+                mini::mini_serve_lane_rows(*loaded) == (automatic ? 16U : 128U) &&
+                loaded->lane_target == (automatic ? 8U : 0U),
+                "FAST HIP offers the CLI chunk for automatic concurrency and preserves explicit capacity");
     }
     {
         sample_capable = true;
@@ -1241,7 +1243,7 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
                 : hip_backend                           ? 128U
                 : mini::mini_cli_prefill_fallback_rows(mini::MiniPrefillBackend::cuda, options.tier);
             require(options.prefill_rows == chunk && mini::mini_serve_lane_rows(options) == lanes &&
-                        options.prefill_tail == 0U && options.lane_rows == incumbent &&
+                        options.prefill_tail == 0U && options.lane_rows == incumbent && options.lane_target == 0U &&
                         options.prefill_fallback_rows == fallback,
                     "lever off: held-back chunk (CUDA: the command line's), incumbent lane cap, no tail");
             // The load's candidates: an implicit CUDA chunk walks down to the incumbent 128 rows; one candidate else.
@@ -1274,20 +1276,20 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
             // (clamped) --prefill-rows, else the served lane cap.
             const auto cli = mini::mini_prefill_schedule_from_env(hip_backend, options.tier);
             const unsigned chunk = std::min(shape.prefill_rows.value_or(cli.chunk), context);
-            const bool halo_fast_default = hip_backend && options.tier == strix::profile::Name::fast &&
-                                           context >= 4096U && context <= 8192U;
+            const bool automatic = hip_backend && !shape.slots && !shape.prefill_rows;
             const unsigned lanes = shape.slots.value_or(0U) != 0U ? *shape.slots
                                    : shape.prefill_rows                ? chunk
-                                   : halo_fast_default                ? 8U
+                                   : automatic                        ? 16U
                                                                       : mini::kMiniServeLaneRows;
             const auto rule = mini::mini_prefill_piece_rule(hip_backend, true);
             // The chunk ladder: an implicit chunk keeps the held-back ladder (HIP: the held-back 128 rows; CUDA: the
             // command line's fallback rows, then 128), whose smaller candidates run the held-back route (the lever runs
-            // at the command line's chunk only), so the command line's chunk never costs a session slot.
+            // at the command line's chunk only). The automatic HIP plan keeps the larger chunk at its slot target.
             const unsigned fallback = shape.prefill_rows ? 0U
                 : hip_backend ? 128U
                 : mini::mini_cli_prefill_fallback_rows(mini::MiniPrefillBackend::cuda, options.tier);
             require(options.prefill_rows == chunk && mini::mini_serve_lane_rows(options) == lanes &&
+                        options.lane_target == (automatic ? 8U : 0U) &&
                         options.prefill_tail == mini::mini_prefill_tail_capacity(chunk, cli.tail_divisor, context) &&
                         (hip_backend || options.prefill_tail == 0U) && rule.cuttable() &&
                         options.prefill_fallback_rows == fallback &&

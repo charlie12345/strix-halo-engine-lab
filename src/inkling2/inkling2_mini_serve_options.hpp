@@ -36,9 +36,10 @@ struct MiniServeOptions {
     bool served_cli_route = false;
     // Tail capacity of the admitted route (the command line's tail rule).
     unsigned prefill_tail = 0;
-    // Lane cap resolved when --slots is omitted. The admitted route can select a
-    // context-band cap. The held-back route keeps its incumbent cap.
+    // Lane cap when --slots is omitted. A nonzero target lets the chunk ladder
+    // keep the CLI geometry when memory admits useful concurrency below that cap.
     unsigned lane_rows = 0;
+    unsigned lane_target = 0;
     // Held-back route: rows the decoder load retries at when the implicit chunk's device workspaces are refused
     // (mini_served_prefill_fallback_rows, serve::load_with_chunk_ladder); 0 = no retry.
     unsigned prefill_fallback_rows = 0;

@@ -3,6 +3,7 @@
 #include "inkling2_mini_config.hpp"
 #include "inkling2_mini_schedule.hpp"
 
+#include "core/gemv_rows.hpp"
 #include "strix/profile/all_on_engaged.hpp"
 #include "strix/serve/bpe_tokenizer.hpp"
 #include "strix/serve/fixed_kv_cohort.hpp"
@@ -201,12 +202,6 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
                                        std::cerr);
     if (hip_tall_chunk) schedule.chunk = mini_prefill_schedule(hip, out.tier).chunk;
     out.prefill_rows = std::min(explicit_rows.value_or(schedule.chunk), out.context);
-    if (!explicit_rows && out.slots == 0U && hip && out.served_cli_route &&
-        out.tier == profile::Name::fast && out.context >= 4096U && out.context <= 8192U) {
-        // Offer the fixed Halo cohort width to the chunk ladder. A memory-maximal lane cap at 8K
-        // made it reject the CLI chunk in favour of a 128-row prefill.
-        out.lane_rows = 8U;
-    }
     if (!out.served_cli_route) {
         // Held-back route: the lane cap stays the incumbent one (an explicit --prefill-rows, else 128 rows, clamped),
         // whatever chunk the schedule took; an implicit chunk retries at the command line's fallback rows when its
@@ -217,6 +212,12 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
         // An explicit chunk without --slots also caps the lanes (the clamped chunk), as on the incumbent route.
         if (explicit_rows) out.lane_rows = out.prefill_rows;
         out.prefill_tail = mini_prefill_tail_capacity(out.prefill_rows, schedule.tail_divisor, out.context);
+    }
+    if (hip && out.served_cli_route && !out.grouped_decode_flag && out.slots == 0U && !explicit_rows) {
+        // Size the offer for one exact decode pass. The resident memory check
+        // sets the actual slots. Eight slots cover the expected busy cohort.
+        out.lane_rows = core::gemv_rows::max_rows;
+        out.lane_target = 8U;
     }
     // An implicit chunk retries at the fallback rows when its slots fall short (serve::load_with_chunk_ladder): the
     // command line's fallback rows on a chunk-invariant backend (CUDA), the held-back 128 rows on HIP; with the lever
@@ -245,7 +246,8 @@ serve::CohortConfig scheduling(const MiniServeOptions& opt, const MiniServeCohor
     if (opt.prompt_share) config.prompt_share = *opt.prompt_share;
     config.admission = opt.admission;
     config.admission_max_wait_ms = opt.admission_max_wait_ms;
-    const bool mixed_rounds = opt.speculation && backend.max_batch_verify_rows() > 1U &&
+    const auto mixed_rows = backend.max_batch_verify_rows();
+    const bool mixed_rounds = opt.speculation && mixed_rows >= backend.rows_per_round() &&
                               backend.max_window(0U) > 1U && serve::mixed_rounds_enabled();
     // Keep the lone-request speculator; multiple live lanes use the shared round when mixed verify is admitted.
     // Otherwise speculating lanes verify one after another: above the model's row for this backend the batched pass wins.
@@ -391,7 +393,8 @@ void install_mini_service(serve::ServiceFactories& factories, MiniServeBackends 
             const auto& opt = resolved.options;
             out << "backend " << resolved.backend << " context " << opt.context << " prefill_rows " << opt.prefill_rows
                 << " served_route " << mini_served_route_startup_field(opt)
-                << " slot_cap " << mini_serve_lane_rows(opt) << " queue_depth " << opt.queue_depth << " kv_budget_bytes " << opt.kv_bytes
+                << " slot_cap " << mini_serve_lane_rows(opt) << " slot_target " << opt.lane_target
+                << " queue_depth " << opt.queue_depth << " kv_budget_bytes " << opt.kv_bytes
                 << " profile " << mini_profile_name(opt.tier) << " speculation " << mini_served_speculation_name(opt);
             const auto backend = resolved.backend == "hip" ? weight::Backend::hip : weight::Backend::cuda;
             // Without a device the plan is exact unless a full row (gate + gain) of this backend could select for this

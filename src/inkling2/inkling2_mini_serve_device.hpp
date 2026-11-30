@@ -44,6 +44,7 @@ inline MiniServeCohort make_mini_device_cohort(
     const auto rows = std::min(requested, wide_cohort ? serve::kCohortServingSlots : row_limit);
     // An explicit larger CUDA slot count uses more fixed slots and the same physical pass bodies.
     const auto slot_cap = !kServeHip && packed_decode && opt.slots > rows ? std::min(opt.slots, serve::kCohortServingSlots) : rows;
+    const auto slot_target = std::min(opt.lane_target, slot_cap);
     // A split round keeps lone-lane speculation by the shared rule (serve::windows_in_split_round).
     const bool split_spec_default = !kServeHip && opt.tier != profile::Name::standard;
     const bool spec_blocked = !serve::windows_in_split_round(
@@ -121,11 +122,9 @@ inline MiniServeCohort make_mini_device_cohort(
         using Cohort = serve::FixedKvCohort<MiniResidentDecoder>;
         using Admission = serve::ChunkAdmission<std::unique_ptr<Cohort>>;
         // The served route is admitted before constructing the decoder. ONE load transaction per candidate chunk builds
-        // the decoder, checks capacity and allocates the slots before publishing the cohort. An implicit chunk on a
-        // chunk-invariant backend (CUDA) has candidates (mini_served_chunk_ladder): the largest whose whole load keeps
-        // the slot capacity of the incumbent 128-row chunk is kept. The served route lever runs at the first candidate
-        // only (the command line's chunk); a smaller candidate runs the held-back route (whose bits do not depend on
-        // the chunk), so the command line's chunk never costs a session slot.
+        // the decoder, checks capacity and allocates the slots before publishing the cohort. The automatic target lets
+        // more memory go to the CLI chunk once useful concurrency fits. Explicit slots keep the incumbent-capacity rule.
+        // A smaller candidate uses held-back prefill while keeping the requested decode form.
         std::uint64_t incumbent_free = 0, incumbent_slot_bytes = 0, incumbent_plane = 0;
         const auto ladder = mini_served_chunk_ladder(opt.prefill_rows, opt.prefill_fallback_rows,
                                                       mini_prefill_chunk_intermediate(kServeHip, opt.tier));
@@ -147,7 +146,7 @@ inline MiniServeCohort make_mini_device_cohort(
                 weights.roles(), tape_rows, draft_taps, rows, route ? opt.prefill_tail : 0U,
                 opt.experts_nvfp4, opt.controller_one_plane, route, lowbit, slot_cap,
                 wants_windows && mini_verify_limit(packed_decode) == kMiniWideVerifyRows,
-                kServeHip && opt.packed_decode_flag);
+                kServeHip && packed_decode);
             if (!mini_decode_only_pack_route_ok(calibrated, decode_only_pack, decoder->prefill_emits_first())) {
                 if (weight_selection.per_request)
                     throw std::runtime_error("request weight residency requires the admitted emits-first route");
@@ -169,7 +168,8 @@ inline MiniServeCohort make_mini_device_cohort(
             // decoder declines windows on a calibrated low-bit target (mini_speculation_policy never requests both).
             windows = decoder->set_slot_windows(wants_windows);
             windows_declined = "decoder declined verify windows";
-            mixed_dspark_rows = !kServeHip && windows && slot_cap > 1U && draft_taps && drafter.enabled() &&
+            mixed_dspark_rows = decoder->max_mixed_rows() >= std::max(slot_cap, decoder->max_slot_window()) &&
+                windows && slot_cap > 1U && draft_taps && drafter.enabled() &&
                 serve::mixed_rounds_enabled() && envcfg::flag("STRIX_INKLING_MIXED_DSPARK", false)
                 ? std::min(opt.context, MiniDSparkCheckpoint::context_window) : 0U;
             decoder->set_cohort_draft_taps(mixed_dspark_rows);
@@ -242,7 +242,7 @@ inline MiniServeCohort make_mini_device_cohort(
                                          std::to_string(memory.free) + ")");
             if (last || lanes >= slot_cap) require_mini_weight_slot_capacity(lanes, slot_cap, calibrated);
             if constexpr (kServeHip) {
-                const bool verify_matches_decode = packed_decode && (route || opt.packed_decode_flag);
+                const bool verify_matches_decode = packed_decode;
                 const auto spec_limit = mini_serve_speculation_limit(opt, verify_matches_decode, lanes);
                 decoder->set_group_refuse_draft_taps(mini_serve_group_refuses_draft_taps(spec_limit));
             }
@@ -322,21 +322,22 @@ inline MiniServeCohort make_mini_device_cohort(
             return serve::resident_kv_slots_with_plane(room, memory.total, budget.device_bytes, opt.kv_bytes, bytes,
                                                        slot_cap, incumbent_plane).slots;
         };
-        auto admitted = serve::load_with_chunk_ladder(ladder.view(), slot_cap, std::cerr, load, bound);
+        auto admitted = serve::load_with_chunk_ladder(ladder.view(), slot_cap, std::cerr, load, bound,
+                                                      calibrated ? 0U : slot_target);
         chunk_rows = admitted.chunk;
         return std::move(admitted.service);
     });
     // The served route lever as admitted: at the command line's chunk only (a smaller candidate runs held-back).
     const bool served_route = opt.served_cli_route && chunk_rows == opt.prefill_rows;
-    const bool cohort_verify_matches_decode = packed_decode && (!kServeHip || served_route || opt.packed_decode_flag);
+    const bool cohort_verify_matches_decode = packed_decode;
     auto shown = opt;
     shown.served_cli_route = served_route;
     if (opt.served_cli_route && !served_route)
         std::cerr << "Inkling served_route declined: the command line's chunk " << opt.prefill_rows
-                  << " rows would cost session slots; held-back route at chunk " << chunk_rows << " rows\n";
+                  << " rows could not keep the slot target; held-back route at chunk " << chunk_rows << " rows\n";
     const auto ready_memory = mini_gpu::memory_info();
     std::cerr << "Inkling " << backend << " slots " << lanes << " context " << opt.context
-              << " slots_requested " << requested << " slot_cap " << slot_cap
+              << " slots_requested " << requested << " slot_cap " << slot_cap << " slot_target " << slot_target
               << " physical_rows " << cohort->rows_per_forward() << " round_rows " << cohort->rows_per_round()
               << " wide_cohort " << (wide_cohort ? "on" : "off")
               << " slot_limit " << (lanes < slot_cap ? "resident-memory" : slot_cap < requested ? "geometry" : "requested")
@@ -381,7 +382,7 @@ inline MiniServeCohort make_mini_device_cohort(
         std::cerr << spec::drafter_receipt("served", drafter) << '\n';
         std::cerr << spec::drafter_receipt("served-block", drafters.block) << '\n';
         if (mixed_dspark_rows != 0U)
-            std::cerr << "Inkling CUDA mixed DSpark tap_rows=" << mixed_dspark_rows << '\n';
+            std::cerr << "Inkling " << backend << " mixed DSpark tap_rows=" << mixed_dspark_rows << '\n';
         std::cerr << "Inkling lane_speculation on max_live "
                   << serve::lane_speculation_max_live(mini_serve_speculation_limit(opt, cohort_verify_matches_decode, lanes))
                   << " drafter " << lanes_name << '\n';

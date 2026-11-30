@@ -1,7 +1,13 @@
 // qpf2k/moe: the body of project_prefill_f16x, included verbatim by the kernel (hip_moe_q4k_a8_known_rows.hip, identical tokens: the
 // macros below expand to the original lines) and by the P1 fused launch (hip_moe_prefill_p1.inc). STRIX_F16X_BATCH_TILE
 // declares batch / tile, STRIX_F16X_LDS(Stage, Rows) the stage `sb` (indexable) and the rows table `rows`.
+#ifdef STRIX_F16X_TILE
+    using T=STRIX_F16X_TILE;
+#else
     using T=F16TileX<Tune,Core>;
+#endif
+    constexpr bool Panel=requires { T::RowTiles; };
+    constexpr unsigned RowTiles=F16StageOf<T>::row_tiles;
     constexpr unsigned Batch=T::Batch,Columns=T::Columns,Outputs=Columns/2U,TPC=T::TPC,AChunks=T::AChunks;
     STRIX_F16X_BATCH_TILE
     const auto& csr=view.csr;
@@ -20,7 +26,7 @@
         } else if(paired)return; // 128-row launch of the split: lone batches only
     }
     const unsigned count=(pair_end?pair_end:csr.begins[batch+1U])-begin,expert=csr.experts[batch];
-    using Stage=F16Stage<Batch,Columns,T::LTune>;
+    using Stage=typename F16StageOf<T>::type;
     STRIX_F16X_LDS(Stage,F16Rows<T::Table?Batch:1U>)
     const unsigned t=threadIdx.x;
     if constexpr(T::Table) if(t<Batch) {
@@ -39,9 +45,10 @@
     for(unsigned j=0;j<AChunks;++j) {
         const unsigned c=t+T::Threads*j;
         a_row[j]=c/8U;a_half[j]=8U*(c%8U);a_live[j]=a_row[j]<count;
-        a_scale[j]=ldexpf(1.0F,exp_of(a_row[j]));
+        const unsigned safe=Panel&&a_row[j]>=Batch?0U:a_row[j];
+        a_scale[j]=ldexpf(1.0F,exp_of(safe));
         // Probe 8192 (hot A, attribution only): every row reads the batch's first row (same instructions, L0/L2 hits).
-        const unsigned ar=(Tune&8192U)?0U:a_row[j];
+        const unsigned ar=(Tune&8192U)?0U:safe;
         a_src[j]=(Tune&16U)?reinterpret_cast<const unsigned char*>(a16+static_cast<std::size_t>(row_of(ar))*(hidden/8U))+2U*a_half[j]:
             reinterpret_cast<const unsigned char*>(at(view.input,row_of(ar)))+2U*a_half[j];
     }
@@ -74,7 +81,7 @@
         // MoE header reuse (STRIX_QPF2K_MOE_HDR): two register stages alternate even/odd steps (f16_pipeline, Tune bit 0
         // clear, Core 0), so the stage of step s last held step s-2: the same superblock (same header and Q5_K qh words,
         // whose addresses do not depend on s%4) whenever s%4 >= 2. Those loads are skipped; the register holds the bytes.
-        constexpr bool hdr_reuse=STRIX_F16X_HDR_REUSE&&Core==0U&&(Tune&1U)==0U;
+        constexpr bool hdr_reuse=STRIX_F16X_HDR_REUSE&&!Panel&&Core==0U&&(Tune&1U)==0U;
 #else
         constexpr bool hdr_reuse=false;
 #endif
@@ -157,10 +164,23 @@ if constexpr(BWords>=4U)
         store(cv,st);
     };
     const unsigned lane=t&31U,wave=Core?static_cast<unsigned>(__builtin_amdgcn_readfirstlane(static_cast<int>(t/32U))):t/32U,i=lane&15U,h=lane>>4U,rh=wave/T::Groups,cg=wave%T::Groups;
-    const unsigned rbase=64U*rh,mb=count>rbase?min(4U,(count-rbase+15U)/16U):0U;
+    const unsigned rbase=16U*RowTiles*rh,mb=count>rbase?min(RowTiles,(count-rbase+15U)/16U):0U;
     const unsigned cols[2]{16U*cg,Outputs+16U*cg};
-    f32x8 acc[4][2]={};
-    if constexpr((Core&128U)!=0U) {
+    f32x8 acc[RowTiles][2]={};
+    if constexpr(Panel) {
+        f16_panel_pipeline<false,Regs>(steps,fetch,[&](unsigned step,const Regs& r) {
+            Cvt cv;
+            convert(step,r,cv);
+            f16_consume_panel(sb[0],rbase,mb,cols,i,acc,[&]<unsigned Half>() {
+#pragma unroll
+                for(unsigned j=0;j<AChunks;++j)
+                    if(a_row[j]<Batch&&a_half[j]/32U==Half)*sb[0].a16(a_row[j],a_half[j]%32U)=cv.a[j];
+#pragma unroll
+                for(unsigned k=0;k<BWords;k+=2U)
+                    *sb[0].b16(b_col,4U*(BWords*b_part+k))=cv.b[k+Half];
+            });
+        });
+    } else if constexpr((Core&128U)!=0U) {
         const unsigned smb=static_cast<unsigned>(__builtin_amdgcn_readfirstlane(static_cast<int>(mb)));
         f16_pipeline_d<prefill_core2_depth(Core),Regs>(steps,fetch,stage,[&](unsigned){f16_step_rows_s<Core>(sb[0],rbase,smb,cols,i,acc);});
     } else if constexpr(Core!=0U)
@@ -168,7 +188,7 @@ if constexpr(BWords>=4U)
     else f16_pipeline<Tune,Regs>(steps,fetch,stage,[&](unsigned){if constexpr((Tune&256U)==0U)f16_step_rows(sb[0],rbase,mb,cols,i,acc);});
     const unsigned out=tile*Outputs+16U*cg+i;
 #pragma unroll
-    for(unsigned mi=0;mi<4U;++mi)if(mi<mb)
+    for(unsigned mi=0;mi<RowTiles;++mi)if(mi<mb)
 #pragma unroll
     for(unsigned e=0;e<8U;++e) {
         const unsigned a=rbase+16U*mi+2U*e+h;

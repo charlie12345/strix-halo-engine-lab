@@ -89,6 +89,35 @@ template<> struct OperandSource<Q8_0Tag,F16TileTag,Gfx1151,DenseQ8A8F16V1> {
             }
         }
     }
+    // Lower-register panel stager. The block's code bytes are loaded independently
+    // of its two-byte scale. The existing per-code conversions define the bits.
+    template<unsigned Form> __device__ __forceinline__ static void stage_block(const std::uint8_t* p,U4* lds) {
+        std::uint16_t scale_bits;
+        __builtin_memcpy(&scale_bits,p,sizeof(scale_bits));
+        const auto d=static_cast<std::uint32_t>(scale_bits);
+        [[maybe_unused]] const gfx1151::Half2 scale2=__builtin_bit_cast(gfx1151::Half2,d|(d<<16U));
+        [[maybe_unused]] const float scale=static_cast<float>(__builtin_bit_cast(_Float16,scale_bits));
+#pragma unroll
+        for(unsigned x=0;x<2U;++x) {
+            const U4 code=*(gfx1151::GlobalBytes16*)(p+2U+16U*x);
+#pragma unroll
+            for(unsigned q=0;q<2U;++q) {
+                U4 words;
+#pragma unroll
+                for(unsigned j=0;j<4U;++j) {
+                    const unsigned i=4U*q+j,raw=code[i/2U];
+                    if constexpr((Form&1U)!=0U) {
+                        words[j]=__builtin_bit_cast(std::uint32_t,gfx1151::w16_pair(raw^0x80808080U,i%2U,scale2));
+                    } else {
+                        const _Float16 lo=gfx1151::w16_scalar(raw,2U*(i%2U),scale);
+                        const _Float16 hi=gfx1151::w16_scalar(raw,2U*(i%2U)+1U,scale);
+                        words[j]=__builtin_bit_cast(std::uint32_t,gfx1151::Half2{lo,hi});
+                    }
+                }
+                lds[2U*x+q]=words;
+            }
+        }
+    }
     // A fragment in two steps for the core's A schedule (f16_dense_tall.hpp ColsFragmentSplit): activation_load issues
     // the 16 code bytes and the block delta, activation_half decodes them. activation_fragment is their composition.
     struct ActivationRaw {

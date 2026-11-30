@@ -2,13 +2,19 @@
 // macros below expand to the original lines) and by the P1 fused launch (hip_moe_prefill_p1.inc). STRIX_F16X_BATCH_TILE
 // declares batch / tile, STRIX_F16X_LDS(Stage, Rows) the stage `sb` (indexable) and the rows table `rows`,
 // STRIX_F16X_DOWN_GUARD the early return (P1 decides it once per CTA from an atomic read before the body: empty there).
+#ifdef STRIX_F16X_TILE
+    using T=STRIX_F16X_TILE;
+#else
     using T=F16Tile<Tune>;
-    constexpr unsigned Batch=T::Batch,Columns=T::Columns,TPC=T::TPC,AParts=Batch*4U/T::Threads;
+#endif
+    [[maybe_unused]] constexpr bool Panel=requires { T::RowTiles; };
+    constexpr unsigned RowTiles=F16StageOf<T>::row_tiles;
+    constexpr unsigned Batch=T::Batch,Columns=T::Columns,TPC=T::TPC,AParts=(Batch*4U+(Panel?T::Threads-1U:0U))/T::Threads;
     STRIX_F16X_BATCH_TILE
     const auto& csr=view.csr;
     STRIX_F16X_DOWN_GUARD
     const unsigned begin=csr.begins[batch],count=csr.begins[batch+1U]-begin,expert=csr.experts[batch];
-    using Stage=F16Stage<Batch,Columns,T::LTune>;
+    using Stage=typename F16StageOf<T>::type;
     STRIX_F16X_LDS(Stage,F16Rows<T::Table?Batch:1U>)
     const unsigned t=threadIdx.x;
     if constexpr(T::Table) if(t<Batch) {
@@ -43,9 +49,10 @@
     for(unsigned j=0;j<AParts;++j) {
         const unsigned c=t+T::Threads*j;
         a_row[j]=c/4U;a_part[j]=c%4U;a_live[j]=a_row[j]<count;
-        a_scale[j]=ldexpf(1.0F,exp_of(a_row[j]));
+        const unsigned safe=Panel&&a_row[j]>=Batch?0U:a_row[j];
+        a_scale[j]=ldexpf(1.0F,exp_of(safe));
         // Probe 8192 (hot A, attribution only): every row reads the batch's first (row, slot).
-        const unsigned ar=(Tune&8192U)?0U:a_row[j];
+        const unsigned ar=(Tune&8192U)?0U:safe;
         a_src[j]=at(view.output,row_of(ar))+2ULL*slot_of(ar)*width+16U*a_part[j];
 #ifdef STRIX_F16X_DOWN_A16
         if constexpr(AImage)a_img[j]=image+static_cast<std::size_t>(begin+(a_live[j]?a_row[j]:0U))*(width/8U)+2U*a_part[j];
@@ -96,7 +103,7 @@
                     r.b=KQ::template load_pair<BBlocks>(b_src,step,BBlocks*b_part);
             } else
 #pragma unroll
-            for(unsigned k=0;k<BBlocks;++k)KQ::load(r.b[k],b_src,step,BBlocks*b_part+k);
+            for(unsigned k=0;k<BBlocks;++k)KQ::template load<Panel>(r.b[k],b_src,step,BBlocks*b_part+k);
         }
 #else
         if constexpr((Tune&4096U)==0U)
@@ -188,9 +195,27 @@
         store(cv,st);
     };
     const unsigned lane=t&31U,wave=Core?static_cast<unsigned>(__builtin_amdgcn_readfirstlane(static_cast<int>(t/32U))):t/32U,i=lane&15U,h=lane>>4U,rh=wave/T::Groups,cg=wave%T::Groups;
-    const unsigned rbase=64U*rh,mb=count>rbase?min(4U,(count-rbase+15U)/16U):0U;
+    const unsigned rbase=16U*RowTiles*rh,mb=count>rbase?min(RowTiles,(count-rbase+15U)/16U):0U;
     const unsigned cols[2]{32U*cg,32U*cg+16U};
-    f32x8 acc[4][2]={};
+    f32x8 acc[RowTiles][2]={};
+#ifdef STRIX_F16X_DOWN_KQ
+    if constexpr(Panel) {
+        f16_panel_pipeline<KQ::pair,Regs,Regs1>(steps,fetch,[&](unsigned step,const auto& r) {
+            Cvt cv;
+            convert(step,r,cv);
+            f16_consume_panel(sb[0],rbase,mb,cols,i,acc,[&]<unsigned Half>() {
+#pragma unroll
+                for(unsigned j=0;j<AParts;++j)if(a_row[j]<Batch&&a_part[j]/2U==Half) {
+                    const unsigned col=16U*(a_part[j]%2U);
+                    *sb[0].a16(a_row[j],col)=cv.a[j][0];
+                    *sb[0].a16(a_row[j],col+8U)=cv.a[j][1];
+                }
+#pragma unroll
+                for(unsigned q=0;q<4U;++q)if(b_part==Half)*sb[0].b16(b_col,8U*q)=cv.b[0][q];
+            });
+        });
+    } else
+#endif
     if constexpr((Core&128U)!=0U) {
         const unsigned smb=static_cast<unsigned>(__builtin_amdgcn_readfirstlane(static_cast<int>(mb)));
         f16_pipeline_d<prefill_core2_depth(Core),Regs>(steps,fetch,stage,[&](unsigned){f16_step_rows_s<Core>(sb[0],rbase,smb,cols,i,acc);});
@@ -203,7 +228,7 @@
 #endif
 #undef STRIX_F16X_DOWN_REGS
 #pragma unroll
-    for(unsigned mi=0;mi<4U;++mi)if(mi<mb)
+    for(unsigned mi=0;mi<RowTiles;++mi)if(mi<mb)
 #pragma unroll
     for(unsigned e=0;e<8U;++e) {
         const unsigned a=rbase+16U*mi+2U*e+h;

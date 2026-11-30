@@ -3098,6 +3098,12 @@ if(BUILD_TESTING)
         set_tests_properties(strix-qwen-yarn-schedule-${schedule} PROPERTIES ENVIRONMENT "STRIX_QPF2K_SCHED=${schedule}")
     endforeach()
 
+    add_executable(strix-wmma-tiled-panel-tests tests/wmma_tiled_panel_tests.cpp)
+    target_include_directories(strix-wmma-tiled-panel-tests PRIVATE src)
+    target_compile_features(strix-wmma-tiled-panel-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-wmma-tiled-panel-tests)
+    add_test(NAME strix-wmma-tiled-panel-tests COMMAND strix-wmma-tiled-panel-tests)
+
     add_executable(strix-hip-prefill-pool-host-tests tests/hip_prefill_pool_host_tests.cpp)
     target_include_directories(strix-hip-prefill-pool-host-tests PRIVATE tests/stubs/hip_prefill_pool src include)
     target_link_libraries(strix-hip-prefill-pool-host-tests PRIVATE Threads::Threads)
@@ -4669,6 +4675,15 @@ if(STRIX_ENABLE_HIP_RUNTIME)
             -O3 ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee)
         target_link_libraries(strix-hip-dense-lowbit-bench PRIVATE strix-weight "${STRIX_HIP_RUNTIME_LIBRARY}")
         strix_target_warnings(strix-hip-dense-lowbit-bench)
+        # BK128 panel qualification on synthetic Q8_0 and A8 operands.
+        add_executable(strix-hip-wmma-tiled-panel-tests tests/hip_wmma_tiled_panel_tests.hip)
+        set_target_properties(strix-hip-wmma-tiled-panel-tests PROPERTIES
+            HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        target_include_directories(strix-hip-wmma-tiled-panel-tests PRIVATE include src "${STRIX_HIP_INCLUDE_DIR}")
+        target_compile_options(strix-hip-wmma-tiled-panel-tests PRIVATE
+            ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee)
+        target_link_libraries(strix-hip-wmma-tiled-panel-tests PRIVATE "${STRIX_HIP_RUNTIME_LIBRARY}")
+        strix_target_warnings(strix-hip-wmma-tiled-panel-tests)
         # No-model fixture of candidate block layouts on the dense kernels (sweep / small-M / tile traits, A8 probe): GPU.
         add_executable(strix-hip-strixpack-bench tests/hip_strixpack_bench.hip)
         set_target_properties(strix-hip-strixpack-bench PROPERTIES

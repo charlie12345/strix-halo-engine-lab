@@ -297,19 +297,99 @@ template<unsigned Tune> struct F16Tile {
     static constexpr unsigned Waves=Batch*Columns/2048U,Threads=32U*Waves,Groups=Columns/32U;
     static constexpr unsigned TPC=Threads/Columns,AChunks=Batch*8U/Threads;
 };
-template<unsigned Batch,unsigned Columns,unsigned Tune>
-__device__ __forceinline__ void f16_step_rows(const F16Stage<Batch,Columns,Tune>& s,unsigned rbase,unsigned mb,const unsigned (&cols)[2],unsigned i,f32x8 (&acc)[4][2]) {
+template<strix::core::wmma_panel::WeightClass Weight, strix::core::wmma_panel::Width Width>
+struct F16GroupedPanel : strix::core::wmma_panel::Tile<Weight, Width> {
+    using Plan = strix::core::wmma_panel::Tile<Weight, Width>;
+    static constexpr bool Wide=false,Table=true;
+    static constexpr unsigned Batch=Plan::rows,Columns=Plan::columns,LTune=80U;
+    static constexpr unsigned Threads=Plan::threads,Groups=Columns/32U,TPC=Threads/Columns;
+    static constexpr unsigned AChunks=(Batch*8U+Threads-1U)/Threads;
+    static constexpr unsigned RowTiles=Batch*Groups/(16U*Plan::waves);
+    struct alignas(16) Stage {
+        static constexpr unsigned pitch=Plan::pitch;
+        _Float16 a[Batch*pitch],b[Columns*pitch];
+        __device__ uint4* a16(unsigned row,unsigned half) { return reinterpret_cast<uint4*>(a+row*pitch+half); }
+        __device__ uint4* b16(unsigned row,unsigned half) { return reinterpret_cast<uint4*>(b+row*pitch+half); }
+    };
+    static_assert(sizeof(Stage)+sizeof(F16Rows<Batch>)==Plan::lds_bytes);
+};
+template<class T,class = void> struct F16StageOf {
+    using type=F16Stage<T::Batch,T::Columns,T::LTune>;
+    static constexpr unsigned row_tiles=4U;
+};
+template<class T> struct F16StageOf<T,std::void_t<typename T::Stage>> {
+    using type=typename T::Stage;
+    static constexpr unsigned row_tiles=T::RowTiles;
+};
+
+template<unsigned Units=4U, unsigned Batch, unsigned Columns, unsigned Tune, unsigned RowTiles>
+__device__ __forceinline__ void f16_step_rows(const F16Stage<Batch,Columns,Tune>& s,unsigned rbase,unsigned mb,
+                                             const unsigned (&cols)[2],unsigned i,f32x8 (&acc)[RowTiles][2]);
+
+template<unsigned Units, bool Xor, class Stage, unsigned RowTiles>
+__device__ __forceinline__ void f16_accumulate_rows(const Stage& s,unsigned rbase,unsigned mb,
+                                                    const unsigned (&cols)[2],unsigned i,f32x8 (&acc)[RowTiles][2]) {
 #pragma unroll
-    for(unsigned kk=0;kk<4U;++kk) {
-        constexpr unsigned P=F16Stage<Batch,Columns,Tune>::pitch;
-        const unsigned key=(Tune&8U)?i%8U*8U:0U,lo=(16U*kk)^key,hi=(16U*kk+8U)^key;
+    for(unsigned kk=0;kk<Units;++kk) {
+        constexpr unsigned P=Stage::pitch;
+        const unsigned key=Xor?i%8U*8U:0U,lo=(16U*kk)^key,hi=(16U*kk+8U)^key;
         const f16x16 b0=f16_pair(s.b+(cols[0]+i)*P,lo,hi);
         const f16x16 b1=f16_pair(s.b+(cols[1]+i)*P,lo,hi);
 #pragma unroll
-        for(unsigned mi=0;mi<4U;++mi)if(mi<mb) {
+        for(unsigned mi=0;mi<RowTiles;++mi)if(mi<mb) {
             const f16x16 a=f16_pair(s.a+(rbase+16U*mi+i)*P,lo,hi);
             acc[mi][0]=STRIX_HIP_WMMA_F16(a,b0,acc[mi][0]);
             acc[mi][1]=STRIX_HIP_WMMA_F16(a,b1,acc[mi][1]);
         }
     }
 }
+template<unsigned Units, unsigned Batch, unsigned Columns, unsigned Tune, unsigned RowTiles>
+__device__ __forceinline__ void f16_step_rows(const F16Stage<Batch,Columns,Tune>& s,unsigned rbase,unsigned mb,
+                                             const unsigned (&cols)[2],unsigned i,f32x8 (&acc)[RowTiles][2]) {
+    f16_accumulate_rows<Units,(Tune&8U)!=0U>(s,rbase,mb,cols,i,acc);
+}
+
+// Two ascending K64 issues form one BK128 panel. Q6_K decodes the pair
+// together and retains the odd half. The Q4_K panel reloads the header so
+// that only the current K64 issue's registers stay live.
+template<bool Paired,class Regs,class Regs1=Regs,class Fetch,class Consume>
+__device__ __forceinline__ void f16_panel_pipeline(unsigned steps,const Fetch& fetch,const Consume& consume) {
+    using namespace strix::core::wmma_panel;
+    constexpr unsigned subpanels=kPanelK/kSubpanelK;
+#pragma unroll 1
+    for (unsigned base=0;base<steps;base+=subpanels) {
+        if constexpr(Paired) {
+            {
+                Regs even;
+                fetch(base,even);
+                consume(base,even);
+            }
+            Regs1 odd;
+            fetch(base+1U,odd);
+            consume(base+1U,odd);
+        } else {
+#pragma unroll 1
+            for(unsigned part=0;part<subpanels;++part) {
+                Regs current;
+                fetch(base+part,current);
+                consume(base+part,current);
+            }
+        }
+    }
+}
+
+template<class Stage,class Acc,class Store>
+__device__ __forceinline__ void f16_consume_panel(Stage& s,unsigned rbase,unsigned mb,const unsigned (&cols)[2],unsigned lane,
+                                                Acc& acc,const Store& store) {
+    constexpr unsigned units=(strix::core::wmma_panel::kSubpanelK/2U)/strix::core::wmma_panel::kFragmentK;
+    using Issue=strix::moe_core::GroupedF16Issue;
+    Issue::barrier();
+    store.template operator()<0U>();
+    Issue::barrier();
+    f16_accumulate_rows<units,false>(s,rbase,mb,cols,lane,acc);
+    Issue::barrier();
+    store.template operator()<1U>();
+    Issue::barrier();
+    f16_accumulate_rows<units,false>(s,rbase,mb,cols,lane,acc);
+}
+

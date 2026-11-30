@@ -229,7 +229,7 @@ __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsign
     const unsigned my_row = row_base + sub + rr, my_pos = p0 + my_row;
     const unsigned my_lo = [&] {
         if constexpr (requires { P::row_key_range(a, my_row); })
-            return P::row_key_range(a, min(my_row, rows - 1U)).begin;
+            return P::row_key_range(a, my_row < rows ? my_row : rows - 1U).begin;
         else
             return fixed_keys ? fixed.begin : window_lo(my_pos, window);
     }();

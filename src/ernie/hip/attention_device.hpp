@@ -1,4 +1,6 @@
 #pragma once
+
+#include "strix/env_flags.hpp"
 // ERNIE 5.5 Flash Preview device AttentionLayer (model adapter, header-only, binds shared families only):
 // == ernie::attention_reference (src/ernie/attention.cpp) for the checkpoint contract set of the host chats
 // (checkpoint-attention, kv-no-head-norm, vha-swap, checkpoint-stores; see device_layer.hpp), row by row in position order.
@@ -656,8 +658,9 @@ private:
         const float scale = 1.0F / std::sqrt(static_cast<float>(i::kDim * i::kHeads));
         i::weights_kernel<i::Shape><<<n, i::kHeads, 0, stream>>>(x, idx_wraw_, idx_gate_t_, idx_gate_bias_, scale, index_prefill_, idx_w_);
         STRIX_ERNIE_ATT(hipGetLastError());
+        static const bool tensor_scores = strix::env_flag_default_off("STRIX_ERNIE_HIP_INDEX_BF16");
         return i::select_rows(idx_keys_, idx_q_, idx_w_, pos, n, max_positions_, idx_scores_, idx_hist_, idx_ids_, idx_counts_,
-                              stream);
+                              stream, tensor_scores && index_prefill_ && flash(n));
     }
 
     hipError_t mla(const float* x, unsigned n, unsigned pos, float* out, hipStream_t stream) {

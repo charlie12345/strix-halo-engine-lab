@@ -29,8 +29,8 @@ using IdList = fi::IdList<Geometry>;
 
 inline hipError_t select_rows(const float* keys, const float* queries, const float* weights, unsigned first, unsigned rows,
                               unsigned stride, float* scores, std::uint32_t* hist0, std::uint32_t* ids,
-                              std::uint32_t* counts, hipStream_t stream) {
-    return fi::select_rows<Shape, Geometry>(keys, queries, weights, first, rows, stride, scores, hist0, ids, counts, stream);
+                              std::uint32_t* counts, hipStream_t stream, bool tensor_scores = false) {
+    return fi::select_rows<Shape, Geometry>(keys, queries, weights, first, rows, stride, scores, hist0, ids, counts, stream, tensor_scores);
 }
 
 }  // namespace strix::ernie::device::idx

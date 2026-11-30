@@ -1,9 +1,12 @@
 #include "strix/serve/cohort_session.hpp"
+#include "strix/serve/cohort_session_cli.hpp"
+#include "strix/session/checkpoint_io.hpp"
 
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <memory>
 #include <span>
@@ -667,9 +670,33 @@ void exercise_arrival_gather() {
     }
 }
 
+void exercise_token_cli() {
+    Backend backend;
+    sv::GenerationQueue queue;
+    sv::CohortConfig config;
+    config.context_draft = false;
+    sv::CohortSession session(queue, backend, config);
+    const auto path = std::filesystem::temp_directory_path() /
+        ("strix-token-cli-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    struct Cleanup {
+        const std::filesystem::path& path;
+        ~Cleanup() { std::error_code ec; std::filesystem::remove(path, ec); }
+    } cleanup{path};
+    const std::array<std::uint8_t, 12> bytes{11, 0, 0, 0, 12, 0, 0, 0, 13, 0, 0, 0};
+    strix::session::checkpoint_io::atomic_write(path.string(), std::as_bytes(std::span(bytes)));
+    const auto ref = solo(job({11, 12, 13}, 6));
+    const auto receipt = sv::run_token_cli(session.runtime(), queue, path.string(), 6U, {});
+    const auto& ids = receipt.find("token_ids")->as_array();
+    check(ids.size() == ref.size(), "token CLI returns the full ID list");
+    for (std::size_t i = 0; i < ids.size(); ++i)
+        check(ids[i].as_int() == ref[i], "token CLI uses the served target");
+    check(receipt.find("finish_reason")->as_string() == "length", "token CLI preserves the finish reason");
+}
+
 int main() {
     try {
         exercise_session();
+        exercise_token_cli();
         exercise_receipt_split();
         exercise_sampling();
         exercise_hooks();

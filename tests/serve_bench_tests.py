@@ -77,6 +77,35 @@ class CycleParsing(unittest.TestCase):
         self.assertAlmostEqual(steady["padding_rows_per_cycle"], 3.0)
         self.assertAlmostEqual(steady["physical_rows_per_cycle"], 16.0)
 
+    def test_replay_arrival_mix_excludes_ttft_and_uses_only_counted_passes(self):
+        log = """serve startup ready_ns=100
+serve startup ready_ns=100 first_token_ns=100000100 ready_to_first_token_ms=100
+serve cycle seq=1 lanes=2 rows=6 useful=6 pad=0 emitted=6 ms=99 prompt=1 forwards=1
+serve cycle seq=2 lanes=2 rows=6 useful=6 pad=0 emitted=6 ms=8 prompt=0 forwards=2 slot_digest=0000000000000021 rng_digest=0000000000000045
+serve cycle seq=3 lanes=2 rows=6 useful=6 pad=0 emitted=6 ms=8 prompt=0 forwards=0
+"""
+        first = dict(arrival=0.0, token_times=[10.0, 10.5, 11.0], tokens=6,
+                     prompt_index=0, planned_offset_ms=0.0, emission_trace_present=True,
+                     emission_trace_valid=True, emission_times_ns=[1_000_000_000, 1_250_000_000, 2_000_000_000],
+                     emission_counts=[3, 1, 2], rng_digest="000000000000002b")
+        second = dict(first, arrival=0.5, token_times=[2.0, 2.5, 3.0], prompt_index=1, planned_offset_ms=500.0)
+        report = sb.burst_report(2, 6, [first, second], sb.parse_cycles(log), 2, startup=sb.parse_startup(log))
+        client = report["client"]
+        self.assertEqual(client["per_request_decode_tok_s_p50"], 3.0)
+        self.assertEqual([r["decode_tok_s"] for r in client["requests_detail"]], [3.0, 3.0])
+        self.assertAlmostEqual(client["ttft_p99_s"], 9.915)
+        self.assertAlmostEqual(client["itl_p99_s"], 0.75)
+        self.assertEqual((client["ttft_samples"], client["itl_samples"]), (2, 10))
+        self.assertEqual(report["arrival_mix"], [{"offset_ms": 0.0, "requests": 1}, {"offset_ms": 500.0, "requests": 1}])
+        self.assertEqual((report["steady"]["tokens_per_pass"], report["steady"]["pass_cycles"]), (3.0, 1))
+        self.assertEqual((report["observed_peak_lanes"], report["cycle_digests"][0]["slot_digest"]), (2, "0000000000000021"))
+        self.assertEqual(report["startup"]["ready_to_first_token_ms"], 100.0)
+        self.assertIsNone(sb.parse_startup("serve startup ready_ns=100"))
+        self.assertIsNone(sb.request_metrics(dict(first, emission_trace_valid=False))["decode_tok_s"])
+        self.assertIsNone(sb.request_metrics(dict(first, emission_times_ns=[1], emission_counts=[6]))["decode_tok_s"])
+        table = sb.format_table([report]).splitlines()
+        self.assertEqual(len({row.count("|") for row in table}), 1)
+
     def test_format_matches_the_header(self):
         # The line strix/serve/cycle_receipt.hpp prints (its own test pins the same text).
         line = ("serve cycle seq=7 lanes=4 rows=16 useful=13 pad=3 emitted=14 draft_rows=0/4/0/0/0/0/0/0 "
@@ -199,7 +228,7 @@ class Requests(unittest.TestCase):
         notes = sb.format_notes([report])
         self.assertTrue(any("8 active + 8 queued (8 slots, limited by memory)" in n for n in notes))
         self.assertTrue(any("no cycle receipt in the steady window" in n for n in notes))
-        self.assertIn("| 16 | 128 | 8+8 | n/a |", sb.format_table([report]))
+        self.assertIn("| 16 | 128 | 8+8 | 4 | n/a | n/a |", sb.format_table([report]))
         self.assertEqual(report["draft_rows_by_depth"], [14, 14, 12, 7, 0, 0, 0, 0])
         self.assertEqual(report["prompt_cycles"], 1)
 

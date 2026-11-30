@@ -264,12 +264,32 @@ void log_line_format() {
     check(format_cycle_receipt(r, 7) ==
         "serve cycle seq=7 lanes=4 rows=16 useful=13 pad=3 emitted=14 draft_rows=0/4/0/0/0/0/0/0 draft_ms=20.500000 "
         "verify_ms=138.000000 host_ms=2.750000 ms=161.250000 prompt=1 begin_ns=123 end_ns=456 admitted=6 forwards=2 "
-        "solo=0/1/0/0/0/0",
+        "solo=0/1/0/0/0/0 tokens_per_pass=7.000000",
         "log line format");
     check(std::string(cycle_solo_reason_name(1)) == "no_rows" && std::string(cycle_solo_reason_name(99)) == "unknown",
         "solo reason names");
     CycleLedger ledger(4);
+    const std::array<std::uint32_t, 2> ids{13, 17};
+    r.record_slot(3, 27, ids, 41);
+    auto other = r;
+    other.slot_digest.reset();
+    other.rng_digest.reset();
+    other.record_slot(4, 27, ids, 41);
+    check(r.slot_digest && r.rng_digest && r.slot_digest != other.slot_digest && r.rng_digest != other.rng_digest,
+          "cycle digests encode physical slot binding");
+    r.prompt_unit_ran = false;
     check(ledger.add(r), "receipt with forwards accepted");
+    auto legacy = r;
+    legacy.forwards = 0;
+    CycleLedger coverage;
+    check(coverage.add(legacy) && coverage.add(r), "mixed pass coverage accepted");
+    const auto bucket = coverage.lanes(4);
+    check(bucket.cycles == 2 && bucket.emitted == 28 && bucket.passes == 2 && bucket.pass_cycles == 1 &&
+          bucket.pass_emitted == 14 && !legacy.tokens_per_pass(), "missing pass counts excluded on both sides");
+    const auto recent = parse_json(ledger.json(1));
+    const auto& cycle = at(recent, "recent").as_array().at(0);
+    check(at(cycle, "slot_digest").as_string().size() == 16 && at(cycle, "rng_digest").as_string().size() == 16 &&
+          at(cycle, "tokens_per_pass").as_double() == 7.0, "recent receipt carries conformance fields");
     const auto j = parse_json(ledger.json());
     const auto& totals = at(j, "totals");
     check(at(totals, "forwards").as_int() == 2 && at(totals, "admitted").as_int() == 6, "ledger totals carry admitted and forwards");

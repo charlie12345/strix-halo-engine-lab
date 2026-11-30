@@ -1,6 +1,10 @@
 schema = "strix-model/v1"
 name = "inkling2-mini"
 
+# Checkpoint generation_config.json at revision ed40e7d.
+[sampling]
+temperature = 1.0
+
 [dims]
 context = 1048576
 window = 1024

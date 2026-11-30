@@ -1704,6 +1704,11 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
             const auto* temperature = sampling ? sampling->find("positive_temperature") : nullptr;
             require(temperature && temperature->as_string() == (sample_capable ? "sample" : "reject"),
                     "Inkling capability response advertised the wrong sampling mode");
+            const auto* defaults = sampling->find("defaults");
+            const auto* temp_default = defaults ? defaults->find("temperature") : nullptr;
+            const auto* temp_value = temp_default ? temp_default->find("value") : nullptr;
+            require(temp_value && temp_value->as_double() == (sample_capable ? 1.0 : 0.0),
+                    "Inkling advertises the checkpoint's omitted-temperature default when sampling can run");
             req.method = "POST";
             req.target = req.path = "/v1/chat/completions";
             req.body = sample_request;
@@ -1715,7 +1720,7 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
             handle(req, draft);
             require(draft.status == 400 && draft.body.find("dspark") != std::string::npos,
                     "greedy-only cohort accepted a DSpark request");
-            req.body = R"({"messages":[{"role":"user","content":"a"}],"max_tokens":3})";
+            req.body = R"({"messages":[{"role":"user","content":"a"}],"max_tokens":3,"temperature":0})";
             Writer completion;
             handle(req, completion);
             require(completion.status == 200 && completion.body.find("\"content\":\"bab\"") != std::string::npos,
@@ -1725,6 +1730,9 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
             handle(req, streaming);
             require(streaming.status == 200 && streaming.ended && streaming.body.find("data: [DONE]") != std::string::npos,
                     "shared SSE did not complete");
+            if (sample_capable)
+                require(streaming.body.find("\"sampling_effective\":\"sample\"") != std::string::npos,
+                        "Inkling omitted temperature did not sample");
             served_dispatches = 5U;
         } catch (...) {
             owner.shutdown();

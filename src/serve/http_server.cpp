@@ -1,4 +1,5 @@
 #include "strix/serve/http_server.hpp"
+#include "strix/serve/startup_phases.hpp"
 #include "tokenizer_utf8.hpp"
 
 #include <algorithm>
@@ -523,6 +524,7 @@ void HttpServer::listen() {
                                                             reinterpret_cast<sockaddr_in*>(&bound)->sin_port);
     if (!nonblocking(fd)) { ::close(fd); throw std::runtime_error("HTTP nonblocking listener failed"); }
     impl_->listen_fd = fd;
+    record_startup_ready();
 }
 
 void HttpServer::serve() {

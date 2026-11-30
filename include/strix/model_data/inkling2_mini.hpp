@@ -133,6 +133,9 @@ inline constexpr double tau = 0x1p+0 /* 1 */;
 inline constexpr double tau_branch = 0x1p-2 /* 0.25 */;
 } // namespace adaptive
 } // namespace quality
+namespace sampling {
+inline constexpr double temperature = 0x1p+0 /* 1 */;
+} // namespace sampling
 namespace schedule {
 inline constexpr std::int64_t residual_block_layers = 6;
 } // namespace schedule

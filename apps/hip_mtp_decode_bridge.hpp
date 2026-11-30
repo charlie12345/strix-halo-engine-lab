@@ -1974,13 +1974,22 @@ private:
             receipt.draft_ms = hip_mtp_take_serve_draft_ms();
             receipt.verify_ms = std::max(0.0, std::chrono::duration<double, std::milli>(now - cycle_start).count() - receipt.draft_ms);
             std::uint32_t physical = 0, useful = 0;
-            for (const auto& r : results) {
+            for (std::size_t k = 0; k < results.size(); ++k) {
+                const auto& r = results[k];
+                const auto& lane = *live[k];
                 // Rows the lane ran in the target forward: its rows of a shared window, else its own window owner
                 // (1 = serial), else the serial rows it consumed. Useful: the pending row plus its drafted candidates.
                 std::uint32_t rows = r.shared.verify_members ? r.shared.verify_rows : r.target_window_rows;
                 if (rows <= 1U) rows = static_cast<std::uint32_t>(std::min<std::uint64_t>(std::max<std::uint64_t>(r.consumed_target_rows,
                     r.emitted_tokens.empty() ? 0U : 1U), UINT32_MAX));
-                if (rows) ++receipt.lanes;
+                if (rows) {
+                    ++receipt.lanes;
+                    const auto slot = std::find_if(slots_.begin(), slots_.end(), [&](const auto& p) {
+                        return p.get() == &lane;
+                    }) - slots_.begin();
+                    receipt.record_slot(static_cast<std::uint32_t>(slot), lane.session->next_position, r.emitted_tokens,
+                                        lane.request.sampler ? lane.request.sampler->rng_digest() : std::nullopt);
+                }
                 physical += rows;
                 useful += std::min(rows, 1U + r.proposed_candidates);
                 for (std::uint32_t d = 1; d <= r.proposed_candidates; ++d) receipt.add_draft_depth(d);

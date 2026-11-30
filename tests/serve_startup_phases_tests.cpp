@@ -20,7 +20,7 @@ int main() {
     using strix::serve::StartupPhases;
     using Clock = StartupPhases::Clock;
     using std::chrono::milliseconds;
-    const auto t0 = Clock::now();
+    const auto t0 = Clock::time_point{};
     StartupPhases phases(t0);
     phases.mark("transport", t0 + milliseconds(1012));
     phases.mark("weights", t0 + milliseconds(33822));
@@ -28,6 +28,16 @@ int main() {
     require(phases.line("rank 0") == "rank 0 startup: transport 1012 ms, weights 32810 ms, session 78 ms, total 33900 ms",
             "phase line text");
     require(phases.phases().size() == 3 && phases.phases()[1].second == 32810, "phase values");
+
+    strix::serve::StartupMilestones milestones;
+    require(!milestones.mark_first_token(t0 + milliseconds(33899)), "ignore tokens before listener ready");
+    require(milestones.mark_ready(t0 + milliseconds(33900)), "first listener marks ready");
+    require(!milestones.mark_ready(t0 + milliseconds(33901)), "only one ready mark");
+    require(!milestones.mark_first_token(t0 + milliseconds(33899)), "reject a backward stamp");
+    const auto first = milestones.mark_first_token(t0 + milliseconds(33925));
+    require(first && first->ready == t0 + milliseconds(33900) && first->milliseconds() == 25.0,
+            "ready-to-first-token interval excludes load and session setup");
+    require(!milestones.mark_first_token(t0 + milliseconds(33926)), "only one first-token mark");
 
     require(strix::serve::startup_overlap_lever.default_on, "start overlap is default ON (bitwise: same bytes)");
     require(strix::serve::startup_overlap_lever.exactness == strix::lever::Exactness::bitwise, "start overlap is bitwise");

@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -49,7 +50,7 @@ void validate_token_sampling_policy(const TokenSamplingPolicy&);
 // False for every accepted STRIX_SAMPLING_REQUEST_IDENTITY value; throws for counter or any other value.
 [[nodiscard]] bool token_sampling_request_identity_counts();
 // Temperature of a policy whose temperature was not given: 1 when a filter (top_k > 0, top_p < 1 or min_p > 0) was
-// given, otherwise 0 (greedy): the shared serial command line's rule. An HTTP request without temperature stays greedy.
+// given, otherwise 0 (greedy): the shared serial command line's rule. HTTP has separate model and deployment defaults.
 // The filters are the float values the sampler sees: resolve after narrowing, so top_p = 0.999999999 (1.0F) is no filter.
 [[nodiscard]] constexpr float omitted_token_sampling_temperature(std::uint32_t top_k, float top_p,
                                                                  float min_p) noexcept {
@@ -76,6 +77,7 @@ struct TokenSamplerOptions {
     // forced_rejection_rotate: row = (window index) mod 8 (every depth; at R8 the eighth window forces nothing).
     static constexpr std::uint32_t forced_rejection_off = UINT32_MAX, forced_rejection_rotate = UINT32_MAX - 1U;
     std::uint32_t force_reject_row = forced_rejection_off;
+    bool trace_rng = false;  // diagnostic observer; absent from the sampling policy and RNG identity
 };
 // STRIX_MTP_SAMPLED_ACCEPT=rejection|coupled (unset: `unset_acceptance`, rejection unless the entry says otherwise;
 // Qwen's command line and HTTP server both pass coupled), STRIX_MTP_SAMPLED_ARGMAX_BELOW=T (default 0.7,
@@ -194,6 +196,8 @@ public:
     // statistics update of one decision: for a caller that computes the decision elsewhere (the device path).
     struct Uniforms {double plain = 0.0,accept = 0.0,residual = 0.0;};
     [[nodiscard]] Uniforms uniforms(std::uint64_t position,bool drafted) const;
+    // Ordered digest of issued target uniforms (position and each double's bits), when receipt tracing is on.
+    [[nodiscard]] std::optional<std::uint64_t> rng_digest() const noexcept {return rng_digest_;}
     void count(const TokenDecision& decision) noexcept;
     // Window rows decided elsewhere (the device path) follow decide_rows: begin_window() once per window, then
     // force_rejection(decision, row) on each decided row before count(). Both are no-ops unless a forced rejection
@@ -210,6 +214,7 @@ private:
     TokenSamplerOptions options_;
     SpeculationRngIdentity rng_;
     TokenSamplerStats stats_;
+    mutable std::optional<std::uint64_t> rng_digest_;
     std::uint64_t windows_ = 0;
 };
 

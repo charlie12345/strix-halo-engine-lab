@@ -674,7 +674,8 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
                 sampling = "sampling-v1";
             }
             const auto prompt_tokens = job.prompt.size();
-            request.on_finish = [finish=callbacks.finish, prompt_tokens, sampling, profile=options.product_profile](const MtpServeResult& result) {
+            request.on_finish = [finish=callbacks.finish, prompt_tokens, sampling, sampler=request.sampler,
+                                 profile=options.product_profile](const MtpServeResult& result) {
                 serve::GenerationStats stats;
                 stats.engine_extra.emplace_back("profile", profile.json());
                 add_prefill_stats(stats);
@@ -710,6 +711,8 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
                 if(!result.prompt_state_digest.empty()) stats.engine_extra.push_back({"prompt_state_digest","\""+result.prompt_state_digest+"\""});
                 stats.finish = result.finish;
                 stats.sampling = sampling;
+                if (sampler && sampler->rng_digest())
+                    stats.engine_extra.emplace_back("sampling_receipt", serve::job_sampling_receipt(*sampler));
                 if (result.finish == "execution_failure") stats.error_status = 500;
                 finish(std::move(stats), result.error);
             };

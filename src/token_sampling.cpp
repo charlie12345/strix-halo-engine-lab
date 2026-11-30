@@ -1,4 +1,6 @@
 #include "strix/token_sampling.hpp"
+#include "strix/env_flags.hpp"
+#include "strix/fnv.hpp"
 
 #include <algorithm>
 #include <array>
@@ -344,6 +346,8 @@ TokenSampler::TokenSampler(TokenSamplingPolicy policy,TokenSamplerOptions option
     validate_forced_rejection(options_);
     // Below the gate a coupled draft is q's first entry by (z desc, id asc): the same transform with top-k 1.
     if(coupled() && policy_.temperature<options_.argmax_draft_below) draft_policy_.top_k=1U;
+    static const bool trace_rng = env_flag_default_off("STRIX_SERVE_RECEIPT");
+    if (trace_rng || options_.trace_rng) rng_digest_ = host_fnv::offset64;
 }
 
 TokenDraft TokenSampler::draft(std::span<const float> logits,std::span<const std::uint32_t> ids,std::uint64_t position) {
@@ -363,12 +367,8 @@ TokenDecision TokenSampler::decide(std::span<const float> logits,std::uint64_t p
 TokenDecision TokenSampler::decide_uncounted(std::span<const float> logits,std::uint64_t position,const TokenDraft* draft) const {
     require(!draft || draft->position==position,"draft position differs from the decided position");
     const auto p=make_token_distribution(logits,{},policy_);
-    const auto out=coupled()?decide_token_coupled(p,draft,
-        speculation_uniform01(rng_,position,SpeculationRandomDrawClass::serial_target)):decide_token(p,draft,
-        speculation_uniform01(rng_,position,SpeculationRandomDrawClass::serial_target),
-        draft?speculation_uniform01(rng_,position,SpeculationRandomDrawClass::draft_acceptance):0.0,
-        draft?speculation_uniform01(rng_,position,SpeculationRandomDrawClass::residual_fallback):0.0);
-    return out;
+    const auto u = uniforms(position, draft != nullptr);
+    return coupled() ? decide_token_coupled(p, draft, u.plain) : decide_token(p, draft, u.plain, u.accept, u.residual);
 }
 
 TokenSampler::Uniforms TokenSampler::uniforms(std::uint64_t position,bool drafted) const {
@@ -377,6 +377,11 @@ TokenSampler::Uniforms TokenSampler::uniforms(std::uint64_t position,bool drafte
     if(drafted && !coupled()) {
         u.accept=speculation_uniform01(rng_,position,SpeculationRandomDrawClass::draft_acceptance);
         u.residual=speculation_uniform01(rng_,position,SpeculationRandomDrawClass::residual_fallback);
+    }
+    if (rng_digest_) {
+        for (const auto word : {position, std::bit_cast<std::uint64_t>(u.plain), std::bit_cast<std::uint64_t>(u.accept),
+                                std::bit_cast<std::uint64_t>(u.residual)})
+            *rng_digest_ = host_fnv::word(*rng_digest_, word);
     }
     return u;
 }

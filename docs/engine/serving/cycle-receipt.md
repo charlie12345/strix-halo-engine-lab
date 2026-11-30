@@ -1,8 +1,6 @@
 # Serve cycle receipt
 
-`STRIX_SERVE_RECEIPT=1` makes the batched Qwen MTP server account for every decode round in the shared
-receipt of `include/strix/serve/cycle_receipt.hpp`. The switch is off by default; unset, the server reads no
-extra clock and prints no extra line.
+`STRIX_SERVE_RECEIPT=1` enables round receipts in the batched Qwen MTP adapter and shared cohort decoder. The switch is off by default.
 
 ## What is emitted
 
@@ -16,7 +14,10 @@ serve cycle seq=N lanes=L rows=R useful=U pad=P emitted=E draft_rows=a/b/c/d/e/f
 |---|---|
 | `lanes` | Requests that ran target rows in the round. |
 | `admitted` | Requests holding a slot when the round ran (decoding or still reading their prompt). |
-| `forwards` | Target execution counter (0 = not reported by the engine). The current Qwen adapter counts shared windows plus solo lanes, so serial multi-step verification and rejected-window replay can be undercounted. Do not use those cycles as dispatch evidence. This counter does not measure weight traffic; operations can use different dispatch and fusion routes. |
+| `forwards` | Logical target executions. Qwen MTP counts shared windows once and includes the lane-local target executions. The shared cohort uses the backend's verify pass count when available, otherwise one pass per verify or lane speculator step. Device dispatch counts and weight traffic require a device trace. Zero indicates that the count is unavailable. |
+| `tokens_per_pass` | Emitted tokens divided by logical target executions, present on rounds with a pass count. The window ratio divides the sum of emitted tokens by the sum of passes over those same rounds. |
+| `slot_digest` | FNV-1a over the ordered slot, committed frontier, and emitted IDs. It records the scheduler's slot assignment and token publication. |
+| `rng_digest` | FNV-1a over sampled slots and each sampler's cumulative digest of issued target uniforms. The per-request digest in `sampling_receipt` includes absolute positions and uniform bit patterns. Cycle digests depend on slot order. |
 | `solo` | Lanes that verified in a forward of their own, by reason: `single` (only decoding lane), `no_rows` (no window rows, e.g. no draft), `wide`, `padding`, `alone` (only lane of its group or chunk), `no_owner`. |
 | `rows` | Physical verify rows: a lane's rows of a shared window, its own window owner, or the serial rows it consumed. |
 | `useful` / `pad` | Rows that carried the pending row or a drafted candidate, and the rest. `useful + pad = rows`. |
@@ -47,8 +48,22 @@ snapshots (`--status-path`), never from client timestamps:
 
 ```
 python3 tools/serve_bench.py --url http://127.0.0.1:PORT --chat --prompt-file prompt.txt \
-    --concurrency 1,4,8,16 --max-tokens 128 --receipt --log server.log --out result.json
+    --concurrency 1,8,16 --max-tokens 128 --arrival-offsets-ms 0,0,250,250 \
+    --receipt --log server.log --out result.json
 ```
+
+Repeat `--prompt-file` to mix prompt lengths. `--arrival-offsets-ms` repeats the release pattern within
+each burst. The JSON keeps the actual client arrival stamps and the planned offsets. TTFT uses client
+arrival to first content. Decode tokens per second for each request use the tokens published after
+its first group divided by the time from its first to last group. ITL uses one interval per token
+after the first. Tokens with a shared publication stamp have zero elapsed time between them. The
+JSON records the publication source and p99 sample counts. Reported tails use linear interpolation.
+
+With the same switch the HTTP process logs its first listening socket and the first committed token
+published after that mark. The ready-to-first-token time includes the wait for the first request.
+For a startup measurement, send the first request promptly after readiness and record the model,
+profile, cache state, and prompt. The batch service gate also records process-launch to client-observed
+readiness.
 
 The receipt is read-only: it does not change scheduling, drafting or selection, so token ids are those of a
 run without it.

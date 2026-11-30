@@ -847,7 +847,8 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     receipt.admitted = live();
     std::uint32_t prefill_emitted = 0;
     // Appends a lane's emitted ids through max_tokens / stop and publishes them; true = the request ends here.
-    const auto deliver = [&](Lane& l, std::span<const std::uint32_t> emitted) {
+    const auto deliver = [&](Lane& l, std::span<const std::uint32_t> emitted,
+                             std::optional<std::uint32_t> decode_slot = std::nullopt) {
         l.pending = emitted.back();
         if (l.result.ids.empty()) l.result.first_ms = now_ms();
         const auto before = l.result.ids.size();
@@ -860,7 +861,12 @@ void CohortDecoder::step(std::uint64_t external_queued) {
                 break;
             }
         }
-        if (receipt_on) receipt.emitted += static_cast<std::uint32_t>(l.result.ids.size() - before);
+        if (receipt_on) {
+            const auto ids = std::span<const std::uint32_t>(l.result.ids).subspan(before);
+            receipt.emitted += static_cast<std::uint32_t>(ids.size());
+            if (decode_slot)
+                receipt.record_slot(*decode_slot, l.position, ids, l.sampler ? l.sampler->rng_digest() : std::nullopt);
+        }
         if (l.request.publish && !l.request.publish(emitted.first(l.result.ids.size() - before))) {
             l.result.cancelled = true;
             end = true;
@@ -1303,7 +1309,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
                 if (l.spec_unseen.empty()) l.spec_anchor = l.pending;
                 l.spec_unseen.insert(l.spec_unseen.end(), out.begin(), out.end());
             }
-            if (deliver(l, out)) done.emplace_back(&l, std::string());
+            if (deliver(l, out, id)) done.emplace_back(&l, std::string());
             const double elapsed = now_ms() - s0;
             spec_ms += elapsed;
             ++decode_passes_;
@@ -1389,7 +1395,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         receipt.set_rows(useful + (work.physical_rows > useful - spec_physical
             ? work.physical_rows - (useful - spec_physical) : 0U), useful);
         receipt.emitted -= prefill_emitted;
-        receipt.prompt_unit_ran = prompt_rows != 0U;
+        receipt.prompt_unit_ran = prompt_rows != 0U || rider_rows != 0U;
         receipt.total_ms = millis(end - decode_begin);
         receipt.host_ms = std::max(0.0, receipt.total_ms - receipt.draft_ms - receipt.verify_ms);
         receipt.begin_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(decode_begin.time_since_epoch()).count();
@@ -1918,7 +1924,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         l.result.drafted += groups[k].rows - 1U;
         l.result.accepted += keep[k] - 1U;
         l.position += keep[k];
-        if (deliver(l, emitted)) done.emplace_back(&l, std::string());
+        if (deliver(l, emitted, groups[k].lane)) done.emplace_back(&l, std::string());
     }
     receipt.forwards = static_cast<std::uint32_t>(spec_lanes) + std::max(1U, work.passes);
     write_receipt(static_cast<std::uint32_t>(n + spec_lanes), total_rows - rider_rows + spec_physical,

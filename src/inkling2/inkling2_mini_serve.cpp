@@ -9,6 +9,7 @@
 #include "strix/serve/conversation_lane_cache.hpp"
 #include "strix/serve/fixed_kv_cohort.hpp"
 #include "strix/serve/inkling2_chat.hpp"
+#include "strix/serve/model_sampling.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -274,7 +275,7 @@ serve::CohortConfig scheduling(const MiniServeOptions& opt, const MiniServeCohor
 
 class MiniService final : public serve::SessionService {
 public:
-    MiniService(const std::string& model, const MiniServeOptions& opt, const MiniServeBackend& backend,
+    MiniService(const serve::ServiceSelection& selection, const MiniServeOptions& opt, const MiniServeBackend& backend,
                 const MiniServeTokenizer& tokenizer, MiniChat chat)
         : tokenizer_(tokenizer(opt.tokenizer)), device_(backend(opt)),
           queue_depth_(opt.queue_depth), queue_(queue_depth_ ? queue_depth_ : std::max(64U, device_.backend->lanes())),
@@ -292,7 +293,7 @@ public:
                   std::ranges::any_of(job.prompt, [](auto id) { return id >= kVocabulary; }))
                   throw std::invalid_argument("invalid Inkling prompt");
           }),
-          api_(api_config(model, opt, std::move(chat)), tokenizer_, queue_, device_.backend->max_positions(),
+          api_(api_config(selection, opt, std::move(chat)), tokenizer_, queue_, device_.backend->max_positions(),
                device_.backend->supports_final_logits()) {}
 
     serve::SessionRuntime& runtime() override { return cohort_.runtime(); }
@@ -313,7 +314,7 @@ public:
     }
 
 private:
-    serve::ApiConfig api_config(const std::string& model, const MiniServeOptions& opt, MiniChat chat) {
+    serve::ApiConfig api_config(const serve::ServiceSelection& selection, const MiniServeOptions& opt, MiniChat chat) {
         serve::ApiConfig config;
         cohort_.configure_api(config);
         config.infer_filter_temperature = true;
@@ -341,7 +342,9 @@ private:
             }));
             value.set("speculation", serve::Json(speculation));
         };
-        config.model_id = model;
+        config.model_id = selection.model.name;
+        if (device_.backend->supports_final_logits())
+            serve::apply_model_sampling_defaults(config, selection.description);
         config.default_thinking = false;
         config.default_max_tokens = 256;
         config.stop_tokens = {kMiniEosToken};
@@ -453,7 +456,7 @@ void install_mini_service(serve::ServiceFactories& factories, MiniServeBackends 
             (const auto& selection) {
             const auto resolved = resolve(selection, backends);
             const auto& backend = resolved.backend == "hip" ? backends.hip : backends.cuda;
-            return std::make_unique<MiniService>(selection.model.name, resolved.options, backend, tokenizer, chat);
+            return std::make_unique<MiniService>(selection, resolved.options, backend, tokenizer, chat);
         }
     };
     factory.serves_cuda = serves_cuda;  // the CUDA backend runs in process, not through the shell launcher

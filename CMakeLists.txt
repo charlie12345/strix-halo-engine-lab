@@ -4579,6 +4579,16 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         -fdenormal-fp-math=ieee -fhip-fp32-correctly-rounded-divide-sqrt)
     set_target_properties(strix-inkling2-mini-hip PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
 
+    # Inkling 2 Mini pair route: prefill on two ranks (visit cut), state relay, decode on one (strix/pair/first_token.hpp).
+    add_executable(strix-inkling2-mini-pair apps/inkling2_mini_pair_main.hip)
+    target_link_libraries(strix-inkling2-mini-pair PRIVATE strix_tiled_core strix_hip_runtime strix_inkling2_mini_checkpoint strix_core
+        strix_serve strix_device_hip strix_device strix_dist)
+    target_include_directories(strix-inkling2-mini-pair PRIVATE src)
+    strix_target_warnings(strix-inkling2-mini-pair)
+    target_compile_options(strix-inkling2-mini-pair PRIVATE -O3 -mno-wavefrontsize64 -ffp-contract=off -fno-fast-math
+        -fdenormal-fp-math=ieee -fhip-fp32-correctly-rounded-divide-sqrt)
+    set_target_properties(strix-inkling2-mini-pair PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+
     if(BUILD_TESTING)
         add_executable(strix-hip-resident-q8-tile-tests tests/hip_resident_q8_tile_tests.hip)
         set_target_properties(strix-hip-resident-q8-tile-tests PROPERTIES

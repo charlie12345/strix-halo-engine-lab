@@ -101,6 +101,16 @@ host RAM, LRU-evicted; row segments are shared between checkpoints of the same p
   nearest stride multiple (0 below 16,384 tokens). One extra checkpoint per distinct prefix; restored state stays
   bit-identical (a block-aligned checkpoint like the others). The positions come from the shared mark plan
   (`include/strix/session/mark_plan.hpp`).
+- **Reply end (off until its device fixture passes):** `--reply-cache on` (or `STRIX_QRTX_REPLY_CACHE=1`) also keeps
+  the whole session state when a reply finishes (stop, length or context), keyed by the prompt and the reply tokens,
+  through the shared `serve::ConversationKeep` (`docs/engine/serving/conversation-keep.md`). A follow-up turn that
+  sends the reply back verbatim (thinking off, or reasoning returned) resumes at the end of the reply instead of
+  prefilling it again; only the new turn is prefilled. One entry costs about 31.6 KB per kept token (a 4K-token
+  conversation is about 125 MiB) in host RAM, LRU-evicted within `--reply-cache-mb N` (default 2,048). A reply whose
+  last verify window committed rows past the stop token is not kept (the recurrent state cannot be rolled back).
+  `qwen_reply_end_e2e` is the identity fixture: the decoded state, the follow-up state, 64 ids and their logits must
+  equal a cold prefill of the whole conversation, and a changed reply must miss. `/v1/cache/stats` reports it under
+  `reply`.
 - **Reporting:** `usage.prompt_tokens_details.cached_tokens` is the number of restored tokens. The `strix.rtx`
   receipt adds `prefix_cached`, `prefix_restore_ms` and `prefix_capture_ms`. `GET /v1/cache/stats` and the
   `prefix_cache` object of `/api/status` report lookups, hits, captures, bytes, evictions, capture time and the

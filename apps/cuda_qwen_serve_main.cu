@@ -12,7 +12,7 @@
 //       [--http-anthropic-thinking-budget enforce|note]
 //       [--expert-residency auto|full|tiered] [--vram-budget-gib N] [--expert-promotion-mib N] [--print-effective-config]
 //       [--prefix-cache on|off] [--prefix-cache-block 256] [--prefix-cache-stride 16384] [--prefix-cache-root on|off]
-//       [--prefix-cache-host-mb N] [--prefix-cache-vram-mb 0]
+//       [--prefix-cache-host-mb N] [--prefix-cache-vram-mb 0] [--reply-cache on|off] [--reply-cache-mb 2048]
 // Context cap: --max-positions P is the largest session (KV/index/pooled + MTP cache, 31,616 B per position + 233 MB).
 // Each request reserves its own session: prompt + max_tokens + 16 positions, rounded to --session-granule (256), capped
 // at P (cuda_qwen_serve_policy.hpp over strix/serve/session_reservation.hpp; --session-reserve max: every session at P).
@@ -170,6 +170,7 @@ struct Options {
 Options parse(int argc, char** argv) {
     Options o;
     if (const char* v = std::getenv("STRIX_QRTX_PREFIX_CACHE")) o.prefix.enabled = v[0] != '0';
+    if (const char* v = std::getenv("STRIX_QRTX_REPLY_CACHE")) o.prefix.reply = v[0] != '0';
     qo::Request request;  // common engine + profile options; serve differences are named in resolve()
     request.inputs.regime = strix::profile::startup_prefill_regime();  // no request length or admitted device yet
     if (const char* v = std::getenv("STRIX_QRTX_HTTP_SLOTS")) o.http_slots = static_cast<std::uint32_t>(std::stoul(v));
@@ -217,6 +218,12 @@ Options parse(int argc, char** argv) {
             (a == "--prefix-cache-inflight" ? o.prefix_inflight : o.prefill_short_first) = value == "on";
         }
         else if (a == "--prefix-cache-host-mb") o.prefix.host_bytes = mib();
+        else if (a == "--reply-cache") {
+            const auto value = next();
+            if (value != "on" && value != "off") throw std::invalid_argument("--reply-cache is on or off");
+            o.prefix.reply = value == "on";
+        }
+        else if (a == "--reply-cache-mb") o.prefix.reply_bytes = mib();
         else if (a == "--prefix-cache-vram-mb") o.prefix.vram_bytes = mib();
         else if (a == "--bind") o.bind = next();
         else if (a == "--port") o.port = std::stoi(next());
@@ -574,6 +581,7 @@ public:
             if (!deliver(verified.first(keep))) break;
         }
         st.decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - t1).count();
+        if (st.finish != "cancelled") cache_.capture_reply(e_, 0, job.prompt, emitted);
         char head[200];
         std::snprintf(head, sizeof(head), "{\"engine\":\"cuda-qwen-a8\",\"mtp_depth\":%u,\"tokens_per_cycle\":%.3f,\"prefill_ms\":%.2f,\"decode_ms\":%.2f,\"ids\":[",
                       mtp ? depth : 0U, st.cycles ? static_cast<double>(st.generated_tokens) / static_cast<double>(st.cycles) : 0.0,
@@ -1323,6 +1331,8 @@ private:
             + ",\"grouped_prefill_chunks\":" + std::to_string(s.grouped_chunks)
             + ",\"prefill_overtakes\":" + std::to_string(s.overtakes) + ",\"draft_chain\":" + e_.draft_stats() + "}";
         st.engine_extra.emplace_back("rtx", extra);
+        if (error.empty() && s.phase == Phase::decode && st.finish != "cancelled")
+            cache_.capture_reply(e_, s.session, s.job->job.prompt, s.emitted);
         end_prefix_entries(s);
         queue_.finish(*s.job, std::move(st), error);
         s.stream.sampler = nullptr;

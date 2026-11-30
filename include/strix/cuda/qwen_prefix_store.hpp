@@ -30,6 +30,15 @@ inline ModelContentIdentity segment_key(const ModelContentIdentity& chain, bool 
     return sha256_bytes(bytes);
 }
 
+// Rows a finished reply leaves in its session that a follow-up can resume from: the prompt and every emitted token
+// but the last (the last one is pending, as the last prompt token is after a prefill). 0 when the session holds any
+// other length (a verify window committed rows past a stop token: GDN state cannot be rolled back).
+inline std::uint64_t reply_frontier(std::uint64_t prompt, std::uint64_t emitted, std::uint64_t length) noexcept {
+    if (prompt < 2 || emitted < 1) return 0;
+    const auto frontier = prompt + emitted - 1;
+    return length == frontier ? frontier : 0;
+}
+
 inline bool boundary_matches(const PrefixCacheCheckpoint& cp, std::span<const std::uint32_t> tokens, bool mtp) {
     if (!mtp) return cp.metadata.empty();
     if (cp.position >= tokens.size() || cp.metadata.size() != 4) return false;

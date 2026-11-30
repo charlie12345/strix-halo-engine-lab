@@ -2722,7 +2722,7 @@ struct Engine::Impl {
         xfer::XferExchange* ahead_xch = nullptr;
         if (run_ahead_requested && decode_xch && native_step_paths && moe_fast && attn->publishes() && defer_layer_flag &&
             !profiling && !kv_shard && !layer_dump && null_layer < 0 && !strix::moe_core::route_tap_active() &&
-            std::getenv("STRIX_GLM_KVSHARD_DUMP") == nullptr) {
+            strix::envcfg::lookup_unrecorded("STRIX_GLM_KVSHARD_DUMP") == nullptr) {
             select_exchange(ForwardKind::Plain, R);  // hand off the preceding transport at the boundary
             auto& channel = static_cast<xfer::XferExchange&>(*decode_xch);
             if (channel.prepare_run_ahead(stream)) ahead_xch = &channel;

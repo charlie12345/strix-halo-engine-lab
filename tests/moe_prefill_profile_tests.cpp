@@ -1,5 +1,5 @@
 #include "moe_core/grouped_dispatch.hpp"
-#include "moe_core/grouped_w4a4_profiles.hpp"
+#include "grouped_w4a4_profiles.hpp"
 
 #include <array>
 #include <cstdio>

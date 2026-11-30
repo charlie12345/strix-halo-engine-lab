@@ -4291,7 +4291,7 @@ static int run_decode_entry(
         // Key of the persisted window-cost tables: filled after the HTTP slot capacity is final.
         const auto cost_table_config = std::make_shared<std::string>();
         const auto mtp_width_proof = options.mtp.decode_policy.require_width_identity
-            ? strix::spec::read_mtp_verify_width_proof(std::getenv("STRIX_MTP_VERIFY_WIDTH_PROOF"))
+            ? strix::spec::read_mtp_verify_width_proof(strix::envcfg::text("STRIX_MTP_VERIFY_WIDTH_PROOF"))
             : strix::spec::MtpVerifyWidthProof{};
         const auto window_factory_for = [&](std::shared_ptr<strix::decode_cli::MtpDecodeTargetParents> request_parents,
             std::shared_ptr<const SharedWindowStream> window_stream) -> strix::decode_cli::MtpDecodeWindowFactory {

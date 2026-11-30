@@ -1,8 +1,12 @@
 #pragma once
 
+#include "strix/profile/decline.hpp"
+
 #include <hip/hip_runtime.h>
 #include <cstddef>
 #include <cstdio>
+#include <iostream>
+#include <string>
 
 namespace strix::core {
 
@@ -16,6 +20,10 @@ inline bool hip_tile_resources(const char* name, std::size_t max_lds, int max_vg
         a.sharedSizeBytes <= max_lds && a.localSizeBytes == 0;
     std::fprintf(stderr, "%s %s vgpr=%d lds=%zu local=%zu status=%d\n",
         name, admit ? "ADMIT" : "DECLINE", a.numRegs, a.sharedSizeBytes, a.localSizeBytes, static_cast<int>(status));
+    if (!admit) {
+        const auto reason = "HIP resource admission failed, status=" + std::to_string(static_cast<int>(status));
+        profile::record_decline({name, "tile", "incumbent", profile::DeclineOrigin::backend, {}, reason}, std::cerr);
+    }
     return admit;
 }
 

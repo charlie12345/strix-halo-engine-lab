@@ -1,5 +1,6 @@
 #pragma once
 #include "strix/dispatch_resources.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/prompt_terminal_diagnostics.hpp"
 #include "strix/host_phase_timing.hpp"
 #include "strix/known_window_output_policy.hpp"
@@ -218,7 +219,7 @@ public:
                 host_phase_mark("w5 abandon bookkeeping");
                 ++size_stats.abandoned;size_stats.abandoned_rows_wasted+=wide_rows;size_stats.abandon_rows.push_back(n-1U);
                 // STRIX_CYCLE_LOG: the served route has no bridge JSON, so each abandon names its rejected row here.
-                static const bool log_cycles=std::getenv("STRIX_CYCLE_LOG")!=nullptr;
+                static const bool log_cycles=envcfg::lookup_unrecorded("STRIX_CYCLE_LOG")!=nullptr;
                 if(log_cycles) std::fprintf(stderr,"wide abandon at=%llu rows=%u accepted=%u\n",
                     static_cast<unsigned long long>(base.next_position),wide_rows,n-1U);
                 size_stats.ms_abandoned+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();

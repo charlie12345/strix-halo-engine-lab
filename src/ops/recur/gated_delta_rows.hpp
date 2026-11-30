@@ -7,6 +7,7 @@
 // same elements, pairs and order for every form). gated_delta_rows_body.inc is the former recurrent_rows_kernel body.
 #include <hip/hip_runtime.h>
 
+#include "attn_core/recurrent_round.hpp"
 #include "ops/recur/gated_delta_policy.hpp"
 #include "strix/gdn_recurrent_lds_index.hpp"
 
@@ -41,6 +42,44 @@ __global__ __launch_bounds__(kStepThreads) void gated_delta_slot_rows_kernel(
     float* state_out = group.matrix_out ? group.matrix_out : const_cast<float*>(group.matrix);
     const std::uint32_t rows = group.rows;
 #include "ops/recur/gated_delta_rows_body.inc"
+}
+
+// Publish the kept convolution history and the matching recurrent image. The replay
+// arm runs the same row body with the caller's state-only recurrence policy.
+template <gdn_recurrent_lds::Form F, bool Tape, class View, class ReplayPolicy>
+__global__ __launch_bounds__(kStepThreads)
+void gated_delta_commit_partial_kernel(View v, std::uint32_t recur_blocks) {
+    const auto layer = static_cast<std::size_t>(blockIdx.y);
+    const auto head_dim = v.head_dim;
+    const auto key_heads = v.key_heads;
+    const auto value_heads = v.value_heads;
+    const auto rows = v.keep;
+    const std::uint64_t qkv_stride = (std::uint64_t{key_heads} * 2U + value_heads) * head_dim;
+    if (blockIdx.x >= recur_blocks) {
+        const auto channel = (blockIdx.x - recur_blocks) * blockDim.x + threadIdx.x;
+        if (channel < qkv_stride)
+            attn_core::commit_conv_channel(v.conv + layer * v.conv_layer_stride,
+                v.samples + layer * v.sample_layer_stride, v.conv_out + layer * v.conv_layer_stride,
+                static_cast<std::uint32_t>(qkv_stride), v.taps, channel, rows);
+        return;
+    }
+    auto* state_out = v.matrix_out + layer * v.matrix_layer_stride;
+    if constexpr (Tape) {
+        const auto* checkpoint = v.checkpoint + layer * v.checkpoint_layer_stride;
+        const auto index = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
+        const auto elements = std::size_t{value_heads} * head_dim * head_dim;
+        const auto stride = std::size_t{recur_blocks} * blockDim.x;
+        for (auto i = index; i < elements; i += stride) state_out[i] = checkpoint[i];
+    } else {
+        const auto* state = v.matrix + layer * v.matrix_layer_stride;
+        const auto* qkv = v.qkv + layer * v.qkv_layer_stride;
+        const auto* beta = v.beta + layer * v.scalar_layer_stride;
+        const auto* gate = v.gate + layer * v.scalar_layer_stride;
+        [[maybe_unused]] float* core = nullptr;
+        [[maybe_unused]] constexpr std::uint64_t core_stride = 0;
+        const ReplayPolicy policy{};
+#include "ops/recur/gated_delta_rows_body.inc"
+    }
 }
 
 }  // namespace strix::ops::recur

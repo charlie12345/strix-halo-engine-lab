@@ -1,10 +1,10 @@
 #pragma once
 
 #include "strix/env_arms.hpp"
+#include "strix/env_flags.hpp"
 
 #include <charconv>
 #include <cstdint>
-#include <cstdlib>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -26,7 +26,7 @@ inline constexpr char kPrefixIntermediateEnv[] = "STRIX_PREFIX_CACHE_INTERMEDIAT
 }
 
 [[nodiscard]] inline std::optional<std::uint64_t> prefix_intermediate_limit() {
-    const auto* value = std::getenv(kPrefixIntermediateEnv);
+    const auto* value = envcfg::lookup_unrecorded(kPrefixIntermediateEnv);
     if (!value || !*value) return {};
     return parse_prefix_intermediate_limit(value);
 }
@@ -37,7 +37,7 @@ class PrefixIntermediateScope {
 public:
     explicit PrefixIntermediateScope(std::optional<std::uint64_t> limit) : active_(limit.has_value()) {
         if (!active_) return;
-        if (const auto* value = std::getenv(kPrefixIntermediateEnv)) previous_ = value;
+        if (const auto* value = envcfg::lookup_unrecorded(kPrefixIntermediateEnv)) previous_ = value;
         env_arms::set_env(kPrefixIntermediateEnv, std::to_string(*limit));
     }
     PrefixIntermediateScope(const PrefixIntermediateScope&) = delete;

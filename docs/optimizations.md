@@ -6620,8 +6620,12 @@ fast` / `turbo`) or `--qualify-decode-weights weights.attention_head.sp4t@1`, wi
 `STRIX_LOWBIT_PACK` naming a calibrated `strix.sp4t` pack of the attention query / key / value / output projections and
 the head (`strix-lowbit-calib-pack`, one `--storage ROLE.weight=sp4` per role `attn.wq_du`, `attn.wk_dv`, `attn.wv_dv`,
 `attn.wo_ud`, `llm.unembed`, `--table fixed --technique both --damp 0.1`).
-**Default:** off in every tier; an explicit decode-only qualification arm under `--profile fast`. MTP speculation stays on
-with the arm: its verify windows run the same low-bit copies.
+**Default.** FAST and TURBO use the gated pack for one lane on gfx1151 at 175–32,832 positions (prompt tokens plus
+generation budget). The CLI and one-slot HTTP server resolve the same request extent, including when the server
+reserves a larger context. Put `inkling2-mini-sp4t-attn.lowbit-pack` beside the checkpoint or set `STRIX_LOWBIT_PACK`
+to its location. Both locations require pack identity `ede1ecc1ceb47a15013bb3b2364060a38311766a32c7a89f1f2b920ee44be5ef`.
+The explicit decode qualification arm can select another pack. Prefill uses BF16. Speculative decode uses the same
+weights for verification and ordinary decode.
 
 **Shared home:** the grouped SP4 projections ([below](#shared-sp4t-grouped-projections)) and the SP4 head consumer
 ([above](#inkling2-sp4t-head)); policy `weights.attention_head.sp4t@1` in `include/strix/weight/levers.hpp`. Inkling binds
@@ -6640,22 +6644,20 @@ it in `src/inkling2/inkling2_mini_weight_options.hpp` (qualifiable policy), `src
 - **Measured gain:** CLI B=1 under `--profile fast` (MTP), 1,024-token held-out prefixes, 512 tokens, two rounds, gfx1151
   with its bound `lowbit_rows` plan: code 18.55 -> 16.94 ms per token (+9.5 % tokens/s), prose 17.42 -> 16.16 ms
   (+7.8 %). Token ids equal the BF16 run on both prompts; MTP acceptance is unchanged (prose 429 / 437 both arms). The
-  same arm without speculation decodes at 28.5 ms (the former decline). Served decode not measured: the arm is command
-  line only.
-- **Why no FAST row yet:** a FAST decision row (`kMiniWeightLoadDecisionRows`, decode regime) needs a served receipt
-  across the step band (16 slots, context 16384, ABBA against FAST); the served lever exists
-  (`STRIX_INK_LOWBIT_HEAD=sp4t-attn` with `STRIX_LOWBIT_PACK`; the CUDA server refuses it). The gate PASS above is its
-  quality half.
+  same arm without speculation decodes at 28.5 ms. The one-lane bands at 175–915 and 2,142–32,832 positions are default-on
+  candidates for the integrated measurement. The CLI measured 1.04–1.20× at the new points, including 64.06 to
+  74.13 tok/s at 8,320 positions. The pack's held-out gate scored 8K, 32K and 64K. Shorter contexts use that quality
+  evidence provisionally. Automatic multi-slot use awaits regime-specific measurements.
 - **Step widths:** every cohort width from 1 to the band (16) reads the low-bit image. With only widths 1, 8 and 16 a
   lane switched between the low-bit and the BF16 image while the cohort grew and shrank, so its ids followed the
   arrival timing (lane 0 of eight requests differed from its lone run, two identical eight-request runs differed).
   Served on gfx1151 (8 slots, context 4096, 128 tokens): lane 0 of eight requests equals its lone run and two runs
   agree; two requests 34.28 -> 37.75 tokens/s, four 45.24 -> 47.14, eight-request pass 77.5 ms.
-- **Off switch:** do not pass the qualification arm.
+- **Off switch.** `STRIX_INK_LOWBIT_HEAD=0`.
 
 | model | SP4 attention + head decode arm |
 |---|---|
-| inkling2-mini | bound (HIP, explicit decode-only arm, command line) |
+| inkling2-mini | HIP CLI and one-slot HTTP default in the selected FAST and TURBO regimes |
 | qwen3.8-flash-next, qwen3.8-27b, deepseek-v4.1-flash, glm-5.3-flash, minimax-m3.1-flash, hy4-flash, nemotron-3.5-bolt-e4b | not bound: no resident low-bit attention route on the shared projection dispatch and no calibrated `strix.sp4t` pack |
 
 <a id="inkling2-sp4t-attention-gate"></a>

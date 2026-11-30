@@ -672,10 +672,10 @@ int main(int argc, char** argv) {
             const char* dflash = block_drafter.enabled() && load.speculation == serve::CliSpeculation::automatic
                                      ? block_drafter.path.c_str() : nullptr;
             const strix::weight::WeightLoadExtent extent{load.positions, 1U};
-            // The SP4 attention + head column in this run's decode regime (the server's rule with its own extent).
+            // The SP4 attention + head column in this request's decode regime (same scope as serving).
             weight_options = parsed_weights;
-            const auto lowbit_head = mini_decode_lowbit_head(weight_options, device, extent,
-                mini_request_prompt_execution({product, 0U, load.prefill_chunk}, load.prompt_tokens, load.positions),
+            const auto lowbit_head = mini_request_lowbit_head(weight_options, device, {product, 0U, load.prefill_chunk},
+                load.prompt_tokens, load.positions,
                 kMiniWeightBackend == strix::weight::Backend::hip);
             if (!lowbit_head.ladder.empty()) std::cerr << lowbit_head.ladder << '\n';
             // The promotion key of the CUDA rows (the decode split, the prefill W4A4 class): as the program route.
@@ -695,13 +695,17 @@ int main(int argc, char** argv) {
                                                      {loaded->scope.cost_device, 0U, load.prefill_chunk,
                                                       kMiniBuildBackend, &promotion},
                                                      load.prompt_tokens, load.positions));
-            mini_record_decode_entry(options.tier, lowbit_head);
-            return load_mini_weights(load.checkpoint, loaded->plan, options.tier.profile, weight_options, loaded->scope.view(),
-                                     extent, "cli", [&](MiniLowBitRows lowbit) {
+            auto decoder = load_mini_weights(load.checkpoint, loaded->plan, options.tier.profile, weight_options,
+                                              loaded->scope.view(), extent, "cli", [&](MiniLowBitRows lowbit) {
                 return std::make_unique<cli::DeviceCliDecoder>(load, step_graphs, loaded->plan.roles(), dspark,
                     moe_w4a4, combine_image, round_fold, narrow, controller_one_plane, projected_bias, screened_head,
                     verify_rows, std::move(lowbit), plain_program, dflash, block_arm.wins_ties, decode_split);
             });
+            const bool pack_declined = weight_options.governed_sp4 &&
+                                       loaded->plan.head_storage != strix::weight::kSP4TWeightStorage;
+            mini_record_decode_entry(options.tier, lowbit_head,
+                                     pack_declined ? std::string_view(loaded->plan.reason) : std::string_view{});
+            return decoder;
         };
         // The rows the decoder was loaded with once the shared load fell back (strix-prefill-chunk line): a second load
         // happens only then, and the prefill route receipt names the chunk that ran.

@@ -128,6 +128,46 @@ inline bool mini_serve_group_refuses_draft_taps(std::uint32_t spec_limit) {
     return envcfg::flag("STRIX_INKLING_GROUP_TAPS_REFUSE", refuse_by_default);
 }
 
+inline weight::WeightLoadExtent mini_serve_weight_extent(const MiniServeOptions& opt, unsigned slot_cap) noexcept {
+    return {opt.context, opt.slots || slot_cap == 1U ? slot_cap : 0U};
+}
+
+struct MiniServeWeightSelection {
+    MiniWeightOptions options;
+    profile::Entry instance;
+    profile::Residency residency;
+    bool per_request{};
+};
+
+inline MiniServeWeightSelection mini_serve_decode_weights(const MiniServeOptions& opt, std::string_view device,
+                                                         weight::WeightLoadExtent extent, const MiniPromptExecution& run,
+                                                         bool hip, bool request_routing) {
+    MiniServeWeightSelection selected;
+    selected.options = opt.weight_options;
+    selected.instance = mini_decode_lowbit_head(selected.options, device, extent, run, hip);
+    if (!hip || !request_routing || !opt.served_cli_route || extent.lanes != 1U ||
+        selected.instance.lever == nullptr || mini_lowbit_head_explicit(selected.instance) ||
+        opt.tier == profile::Name::standard)
+        return selected;
+
+    // The dual image belongs to the instance. Even when the reservation is larger than the timing band,
+    // a request within it uses the same image as the CLI. Only a one-slot instance can switch both images
+    // between requests without affecting another lane's live sequence.
+    if (!selected.options.governed_sp4) {
+        selected.residency = profile::may_select(kMiniProfile, kMiniLowBitHead, "sp4t-attn", profile::Phase::decode,
+            device, extent.context, extent.lanes, [&](std::uint64_t context, std::uint32_t lanes) {
+                auto resolution = mini_resolve_decode_weights(opt.weight_options, device,
+                    {static_cast<std::uint32_t>(context), lanes}, run);
+                const auto* entry = resolution.find(kMiniLowBitHead);
+                if (entry != nullptr && entry->value == "sp4t-attn")
+                    apply_mini_lowbit_head(selected.options, resolution, hip);
+                return resolution;
+            });
+    }
+    selected.per_request = selected.options.governed_sp4;
+    return selected;
+}
+
 // The served_route field of the startup and inspection lines: off, declined (requested, the backend does not run it)
 // or on, which states its qualification (the lever row is not qualified in any profile column) and its route.
 // `effective_tail`: the tail capacity the constructed decoder admitted (startup line); without a decoder (inspection)

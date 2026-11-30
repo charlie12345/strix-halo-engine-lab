@@ -498,12 +498,50 @@ void test_pack_admission() {
     const auto wrong_identity = digest(9);
     require(!mini::admit_mini_lowbit_pack(path.string(), checkpoint, pack, &wrong_identity).empty() && pack == nullptr,
             "refuse changed pack content");
+
+    mini::MiniWeightOptions automatic;
+    automatic.tier.profile = profile::Name::fast;
+    automatic.tier.env = [](const char*) -> const char* { return nullptr; };
+    const weight::WeightLoadExtent extent{8320U, 1U};
+    const mini::MiniPromptExecution run{"gfx1151 test product", extent.context, 8192U, "hip"};
+    const auto decoded = mini::mini_request_lowbit_head(automatic, "gfx1151", run, 8192U, extent.context, true);
+    require(automatic.governed_sp4, "the default FAST arm is governed by its pack identity");
+    const auto model = (path.parent_path() / "fixture-model.safetensors").string();
+    const auto adjacent = mini::mini_lowbit_pack_source(model, automatic, nullptr);
+    require(std::filesystem::path(adjacent.path) == path.parent_path() / mini::kMiniSp4AttnPackFile &&
+                adjacent.identity == &mini::kMiniSp4AttnPackIdentity,
+            "the default opens the governed sidecar beside the checkpoint");
+    const auto named = mini::mini_lowbit_pack_source(model, automatic, path.string().c_str());
+    require(named.path == path.string() && named.identity == adjacent.identity,
+            "STRIX_LOWBIT_PACK may relocate the governed pack without bypassing the gate's identity");
+    auto scope = mini::kMiniLowBitDecisions.front().scope;
+    scope.checkpoint = checkpoint;
+    auto plan = mini::resolve_mini_resident_weight_load(profile::Name::fast, automatic, scope, extent);
+    std::ostringstream receipt;
+    const bool compact = mini::load_mini_weight_pack(plan, profile::Name::fast, automatic, scope, extent,
+        named.path, named.identity, receipt, [](const mini::MiniLowBitRows& rows) { return rows.admitted != nullptr; });
+    require(!compact && plan.storage == weight::kBf16WeightStorage && plan.head_storage == weight::kBf16WeightStorage &&
+                receipt.str().find("declined") != std::string::npos,
+            "a checkpoint-bound but unqualified override falls back to the incumbent image");
+    auto resolved = mini::resolve_mini_profile(automatic, true);
+    mini::mini_record_decode_entry(resolved, decoded, plan.reason);
+    const auto* effective = resolved.find(mini::kMiniLowBitHead);
+    require(effective && effective->value == "0" && profile::entry_declined(*effective),
+            "the CLI receipt reports the incumbent after pack refusal");
+
+    mini::MiniWeightOptions explicit_sp4;
+    explicit_sp4.tier.profile = profile::Name::fast;
+    explicit_sp4.tier.cli.emplace_back(mini::kMiniLowBitHead, "sp4t-attn");
+    mini::apply_mini_lowbit_head(explicit_sp4, mini::resolve_mini_profile(explicit_sp4, true));
+    const auto qualification = mini::mini_lowbit_pack_source(model, explicit_sp4, path.string().c_str());
+    require(explicit_sp4.qualify == automatic.qualify && !explicit_sp4.governed_sp4 &&
+                qualification.identity == nullptr && qualification.path == named.path,
+            "an explicitly selected qualification arm can still open packs with a new identity");
     std::filesystem::remove(path);
     require(!mini::admit_mini_lowbit_pack(path.string(), checkpoint, pack).empty() && pack == nullptr,
             "refuse missing pack");
     mini::MiniWeightOptions arm;
     arm.qualify = &weight::kHeadQ4Policy;
-    const auto& scope = mini::kMiniLowBitDecisions.front().scope;
     const auto fallback = mini::mini_plain_weight_fallback(profile::Name::fast, arm, scope, {}, "sidecar declined");
     require(fallback.policy == mini::kMiniWeightLoadPolicy.id && fallback.head_storage == weight::kBf16WeightStorage &&
                 fallback.reason == "sidecar declined", "fallback resolves incumbent weights");

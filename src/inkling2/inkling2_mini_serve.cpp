@@ -398,8 +398,17 @@ void install_mini_service(serve::ServiceFactories& factories, MiniServeBackends 
             const auto of_backend = [backend](const weight::WeightLoadDecision& row) { return row.scope.backend == backend; };
             const auto slots = resolved.backend == "cuda" ? std::min(opt.slots, serve::kCohortServingSlots) : opt.slots;
             const weight::WeightLoadExtent extent{opt.context, slots};
+            const bool sp4_pending = backend == weight::Backend::hip && std::ranges::any_of(kMiniLadder, [&](const auto& row) {
+                if (row.lever != kMiniLowBitHead) return false;
+                const auto sp4_extent = mini_serve_weight_extent(opt, mini_serve_lane_rows(opt));
+                // A hypothetical listed device can make inspection pending. The native load checks the actual product
+                // and pack before it reports an applied image.
+                return mini_serve_decode_weights(opt, row.device, sp4_extent,
+                           {row.device, opt.context, opt.prefill_rows, "hip"}, true,
+                           serve::request_weight_routing_enabled()).options.governed_sp4;
+            });
             const bool device_dependent = opt.tier != profile::Name::standard && !opt.weight_options.disable_q8 &&
-                ((opt.weight_options.qualify != nullptr && !opt.weight_options.qualify_q8) ||
+                (sp4_pending || (opt.weight_options.qualify != nullptr && !opt.weight_options.qualify_q8) ||
                  mini_may_load_lowbit_row(opt.tier, opt.weight_options, backend, extent) ||
                  std::ranges::any_of(kMiniWeightLoadDecisions, [&](const weight::WeightLoadDecision& row) {
                      return of_backend(row) && weight::weight_load_gain_selects(row, extent);

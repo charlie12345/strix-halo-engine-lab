@@ -48,45 +48,19 @@ inline MiniServeCohort make_mini_device_cohort(
     const bool split_spec_default = !kServeHip && opt.tier != profile::Name::standard;
     const bool spec_blocked = !serve::windows_in_split_round(
         wide_cohort ? row_limit : rows, slot_cap, split_spec_default);
-    // The instance's extent for the weight rows: its configured context and its slot cap (0 = left to the memory
-    // budget: lane-banded gains do not select).
-    const weight::WeightLoadExtent extent{opt.context, opt.slots ? slot_cap : 0U};
-    auto weight_options = opt.weight_options;
-    bool request_weights_enabled = false;  // HIP serving only; set at run time so CUDA builds see no constant condition
-    if constexpr (kServeHip)
-        request_weights_enabled = opt.slots == 1U && opt.served_cli_route && serve::request_weight_routing_enabled();
-    bool profiled_dual_image = false;
-    bool expanded_residency = false;
-    // The SP4 attention + head column in this instance's decode regime (the command line's rule with its own extent).
-    {
-        const auto probe = mini_weight_scope(opt.checkpoint, opt.tier, weight_options, extent);
-        const MiniPromptExecution run{probe.cost_device, opt.context, opt.prefill_rows};
-        const auto lowbit_head = mini_decode_lowbit_head(weight_options, probe.device_class, extent, run, kServeHip);
-        profiled_dual_image = lowbit_head.lever != nullptr && !mini_lowbit_head_explicit(lowbit_head) &&
-                              opt.weight_options.qualify == nullptr && weight_options.qualify != nullptr;
+    const auto extent = mini_serve_weight_extent(opt, slot_cap);
+    const auto probe = mini_weight_scope(opt.checkpoint, opt.tier, opt.weight_options, extent);
+    const MiniPromptExecution decode_run{probe.cost_device, opt.context, opt.prefill_rows};
+    const auto weight_selection = mini_serve_decode_weights(opt, probe.device_class, extent, decode_run, kServeHip,
+                                                           serve::request_weight_routing_enabled());
+    const auto& weight_options = weight_selection.options;
+    const auto& lowbit_head = weight_selection.instance;
+    if (weight_selection.per_request && weight_selection.residency.resident) {
+        std::cerr << weight_selection.residency.reason << '\n';
+    } else {
         if (!lowbit_head.ladder.empty()) std::cerr << lowbit_head.ladder << '\n';
-        // If the reservation lies above the timing band, a request inside it can still use the resident pack.
-        if (request_weights_enabled && !profiled_dual_image && lowbit_head.lever != nullptr &&
-            !mini_lowbit_head_explicit(lowbit_head) && opt.tier != profile::Name::standard) {
-            const auto residency = profile::may_select(kMiniProfile, kMiniLowBitHead, "sp4t-attn",
-                profile::Phase::decode, probe.device_class, extent.context, extent.lanes,
-                [&](std::uint64_t context, std::uint32_t lane_count) {
-                    auto resolution = mini_resolve_decode_weights(opt.weight_options, probe.device_class,
-                        {static_cast<std::uint32_t>(context), lane_count}, run);
-                    const auto* entry = resolution.find(kMiniLowBitHead);
-                    if (entry != nullptr && entry->value == "sp4t-attn" && weight_options.qualify == nullptr)
-                        apply_mini_lowbit_head(weight_options, resolution, kServeHip);
-                    return resolution;
-                });
-            expanded_residency = residency.resident && weight_options.qualify != nullptr &&
-                                 opt.weight_options.qualify == nullptr;
-            if (expanded_residency) std::cerr << residency.reason << '\n';
-        }
-        if (!expanded_residency) {
-            // A lowered column is a recorded decline (startup line, /v1/capabilities).
-            if (auto decline = mini_lowbit_head_decline(opt.weight_options, lowbit_head, probe.device_class, extent, run))
-                profile::record_decline(std::move(*decline), std::cerr);
-        }
+        if (auto decline = mini_lowbit_head_decline(opt.weight_options, lowbit_head, probe.device_class, extent, decode_run))
+            profile::record_decline(std::move(*decline), std::cerr);
     }
     // Any served route admits the calibrated row: its decoder serves prompts emits-first (mini_served_prompt_emits_first),
     // so the final prompt token stays a BF16 prefill row. Outside the row's measured regime the incumbent loads.
@@ -174,7 +148,7 @@ inline MiniServeCohort make_mini_device_cohort(
                 wants_windows && mini_verify_limit(packed_decode) == kMiniWideVerifyRows,
                 kServeHip && opt.packed_decode_flag);
             if (!mini_decode_only_pack_route_ok(calibrated, decode_only_pack, decoder->prefill_emits_first())) {
-                if (expanded_residency)
+                if (weight_selection.per_request)
                     throw std::runtime_error("request weight residency requires the admitted emits-first route");
                 throw std::logic_error("calibrated decode image on the held-back served prompt route");
             }
@@ -235,7 +209,7 @@ inline MiniServeCohort make_mini_device_cohort(
             // Apply the screened-plane policy once, with the admitted slot size.
             slot_bytes = decoder->slot_bytes();
             lanes = mini_serve_kv_slots(*decoder, memory.free, memory.total, budget.device_bytes, opt.kv_bytes, slot_cap);
-            if (calibrated && expanded_residency && opt.speculation && (!windows || lanes < rows))
+            if (calibrated && weight_selection.per_request && opt.speculation && (!windows || lanes < slot_cap))
                 throw std::runtime_error("request weight residency cannot retain the speculative slot");
             if (windows && opt.slots != 0U && lanes < slot_cap) {
                 // The windows' tapes and scratch would cost a configured slot: the slots win, the lanes decode one row.
@@ -301,26 +275,24 @@ inline MiniServeCohort make_mini_device_cohort(
             auto candidate =
                 std::make_unique<Cohort>(std::move(decoder), opt.context, forward_rows, lanes, std::move(policy),
                                          std::max(forward_rows, lanes));
-            const bool request_weights = request_weights_enabled && calibrated &&
-                                         (profiled_dual_image || expanded_residency);
+            const bool request_weights = weight_selection.per_request && calibrated;
             candidate->bind_request_weights(
-                [request_weights, profiled_dual_image, calibrated, lanes, options = opt.weight_options,
+                [request_weights, governed_sp4 = weight_options.governed_sp4, calibrated, lanes, options = opt.weight_options,
                  device = scope.device_class,
                  product = scope.cost_device, chunk](MiniResidentDecoder& resident,
                                                       const serve::CohortPrefillScope& request) {
                     if (!request_weights) {
                         if (!calibrated) return "incumbent";
-                        if (profiled_dual_image && lanes == 1U) return "sp4t-attn";
+                        if (governed_sp4) return "sp4t-attn";
                         return lanes == 1U ? "resident-pack" : "resident-pack-by-width";
                     }
                     // The request extent includes its final output token even when that token never occupies KV.
                     const auto context = static_cast<std::uint32_t>(
                         std::min<std::uint64_t>(request.positions, std::numeric_limits<std::uint32_t>::max()));
                     auto selected = options;
-                    mini_decode_lowbit_head(selected, device, {context, 1U},
-                        mini_request_prompt_execution({product, 0U, chunk}, request.prompt_rows, request.positions),
-                        kServeHip);
-                    const bool compact = selected.qualify != nullptr;
+                    mini_request_lowbit_head(selected, device, {product, 0U, chunk}, request.prompt_rows, context,
+                                             kServeHip);
+                    const bool compact = selected.governed_sp4;
                     resident.set_request_compact_weights(compact);
                     return compact ? "sp4t-attn" : "incumbent";
                 });

@@ -362,14 +362,18 @@ __global__ void __launch_bounds__(32U * waves) attend_main_kernel(Params p, cons
 // (attn_row_share pair order: row = j / group, q head = kh * group + j % group). Each K/V position is loaded once per
 // wave and applied to every pair whose row sees it; per pair: the same dot / butterfly / online-softmax sequence and
 // the same wave-order merge as P = 1, so the bits do not depend on P. ctx [row][head][Dim].
+// Keys / CacheWidth: the main schedule's traits (logical key k of the walk, cache row Keys::slot; packed rows read +0
+// past CacheWidth). A key list differs per row, so a list walk needs the block's pairs in one row
+// (attn_row_share::per_row_keys); LinearKeys and CacheWidth == Dim are the incumbent form, text unchanged.
 template <unsigned Dim, unsigned P = 1U, unsigned U = 1U, bool Sink = false, class Math = ExpfMath,
-          class Cache = const std::uint16_t*>
+          class Cache = const std::uint16_t*, class Keys = LinearKeys, unsigned CacheWidth = Dim>
 __global__ void __launch_bounds__(32U * waves) attend_kernel(Params p, const float* q_n, const float* q_in,
                                                              Cache k_cache, Cache v_cache,
-                                                             float* ctx, const float* sinks = nullptr) {
+                                                             float* ctx, const float* sinks = nullptr, Keys keys = Keys()) {
 #pragma clang fp contract(off)  // the merge below is main's text; see online_step
     constexpr unsigned per_lane = Dim / 32U;
     static_assert(per_lane % 8U == 0U && P >= 1U && U >= 1U);
+    static_assert(CacheWidth > 0U && CacheWidth <= Dim && (CacheWidth == Dim || CacheWidth % 8U == 0U));
     __shared__ float m_s[waves], l_s[waves];
     __shared__ float acc_s[waves][Dim];
     // wave in an SGPR: the walk's position, its bounds and the per-pair causal test are then scalar (SALU compare and
@@ -377,14 +381,15 @@ __global__ void __launch_bounds__(32U * waves) attend_kernel(Params p, const flo
     const unsigned wave = core::wave_index(threadIdx.x), lane = threadIdx.x % 32U;
     const unsigned group = p.heads / p.kv_heads, kh = blockIdx.y, j0 = blockIdx.x * P, total = p.rows * group;
     const unsigned n = total - j0 < P ? total - j0 : P;  // valid pairs of this block, >= 1
-    const unsigned top = p.pos0 + attn_row_share::pair_row(j0 + n - 1U, group);
+    const unsigned t_top = p.pos0 + attn_row_share::pair_row(j0 + n - 1U, group);  // the block's last query position
+    const unsigned top = keys.last(t_top);
     float q[P][per_lane], m[P], l[P], acc[P][per_lane];
     unsigned last[P];
 #pragma unroll
     for (unsigned i = 0; i < P; ++i) {
         const unsigned j = j0 + (i < n ? i : 0U), row = attn_row_share::pair_row(j, group);
         const unsigned head = attn_row_share::pair_head(j, kh, group);
-        last[i] = p.pos0 + row;
+        last[i] = keys.last(p.pos0 + row);
         for (unsigned e = 0; e < per_lane; ++e)
             q[i][e] = q_n[(std::size_t(row) * p.heads + head) * Dim + lane * per_lane + e];
         m[i] = -INFINITY;
@@ -401,14 +406,22 @@ __global__ void __launch_bounds__(32U * waves) attend_kernel(Params p, const flo
         for (unsigned u = 0; u < U; ++u) {
             if (base + u * waves > top)
                 continue;
-            const unsigned pos = base + u * waves;
-            const std::size_t stride = std::size_t(p.kv_heads) * Dim;
-            const std::size_t at = std::size_t(kh) * Dim + lane * per_lane;
+            const unsigned pos = keys.slot(t_top, base + u * waves);  // one row per block for a list (per_row_keys)
+            const std::size_t stride = std::size_t(p.kv_heads) * CacheWidth;
             const auto* const k_row = cache_row(k_cache, pos, stride);
             const auto* const v_row = cache_row(v_cache, pos, stride);
-            for (unsigned e = 0; e < per_lane; ++e) {
-                kr[u][e] = k_row[at + e];
-                vr[u][e] = v_row[at + e];
+            if constexpr (CacheWidth < Dim) {
+                const std::size_t at = std::size_t(kh) * CacheWidth;
+                for (unsigned c = 0; c < per_lane; c += 8U) {
+                    packed_row::load8_raw<CacheWidth>(k_row + at, lane * per_lane + c, kr[u] + c);
+                    packed_row::load8_raw<CacheWidth>(v_row + at, lane * per_lane + c, vr[u] + c);
+                }
+            } else {
+                const std::size_t at = std::size_t(kh) * Dim + lane * per_lane;
+                for (unsigned e = 0; e < per_lane; ++e) {
+                    kr[u][e] = k_row[at + e];
+                    vr[u][e] = v_row[at + e];
+                }
             }
         }
 #pragma unroll
@@ -527,21 +540,56 @@ inline void attend(const Params& p, const float* q_scratch, const float* q_in, C
         attend_main_kernel<Dim><<<dim3(p.rows, p.heads), block, 0, stream>>>(p, q_scratch, q_in, k_cache, v_cache, ctx);
 }
 
-// attend with the learned sink (sinks [heads] F32 logits): the main schedule, one block per (row, head), any group / kv
-// head split. A separate function, so the sink kernel is instantiated only where it is called.
+// Sink attend (sinks [heads] F32 logits) on the shared row-share plan, as `attend`: the device's measured table for
+// (group, kv heads, Dim) picks the pairs per block and positions per step (a key list keeps one row per block:
+// attn_row_share::per_row_keys); no table, the off switch or the (1, 1) choice launch the main schedule, one block per
+// (row, head). Same bits in every case (attend_kernel's contract). walk_len = positions the window's last row walks
+// (the table band); 0 = the linear walk p.pos0 + p.rows.
+template <unsigned Dim, class Math, class Keys, unsigned CacheWidth>
+inline void attend_sink_planned(const Params& p, const float* q_scratch, const float* q_in, const std::uint16_t* k_cache,
+                                const std::uint16_t* v_cache, float* ctx, const float* sinks, const Keys& keys,
+                                unsigned walk_len, hipStream_t stream) {
+    static const bool share = attn_row_share::switch_enabled();
+    namespace rs = attn_row_share;
+    using C = const std::uint16_t*;
+    const unsigned group = p.kv_heads == 0U ? 0U : p.heads / p.kv_heads;
+    const rs::DeviceTable* table = share ? device_table(group, p.kv_heads, Dim) : nullptr;
+    rs::Plan plan = rs::plan_device(p.rows, group, walk_len != 0U ? walk_len : p.pos0 + p.rows, table);
+    if constexpr (!std::is_same_v<Keys, LinearKeys>)
+        plan = rs::per_row_keys(plan, p.rows, group);
+    const dim3 grid(plan.blocks, p.kv_heads), block(32U * waves);
+    const unsigned form = plan.pairs * 10U + plan.walk;
+    if (form == 12U)
+        attend_kernel<Dim, 1U, 2U, true, Math, C, Keys, CacheWidth><<<grid, block, 0, stream>>>(p, q_scratch, q_in, k_cache,
+                                                                                               v_cache, ctx, sinks, keys);
+    else if (form == 22U)
+        attend_kernel<Dim, 2U, 2U, true, Math, C, Keys, CacheWidth><<<grid, block, 0, stream>>>(p, q_scratch, q_in, k_cache,
+                                                                                               v_cache, ctx, sinks, keys);
+    else if (form == 21U)
+        attend_kernel<Dim, 2U, 1U, true, Math, C, Keys, CacheWidth><<<grid, block, 0, stream>>>(p, q_scratch, q_in, k_cache,
+                                                                                               v_cache, ctx, sinks, keys);
+    else if (form == 31U)
+        attend_kernel<Dim, 3U, 1U, true, Math, C, Keys, CacheWidth><<<grid, block, 0, stream>>>(p, q_scratch, q_in, k_cache,
+                                                                                               v_cache, ctx, sinks, keys);
+    else  // (1, 1): the main schedule
+        attend_main_kernel<Dim, true, Math, Keys, CacheWidth><<<dim3(p.rows, p.heads), block, 0, stream>>>(
+            p, q_scratch, q_in, k_cache, v_cache, ctx, sinks, keys);
+}
+// attend with the learned sink, linear walk (rows 0..position).
 template <unsigned Dim, class Math = ExpfMath, unsigned CacheWidth = Dim>
 inline void attend_sink(const Params& p, const float* q_scratch, const float* q_in, const std::uint16_t* k_cache,
                         const std::uint16_t* v_cache, float* ctx, const float* sinks, hipStream_t stream) {
-    attend_main_kernel<Dim, true, Math, LinearKeys, CacheWidth><<<dim3(p.rows, p.heads), dim3(32U * waves), 0, stream>>>(p, q_scratch, q_in, k_cache,
-                                                                                         v_cache, ctx, sinks);
+    attend_sink_planned<Dim, Math, LinearKeys, CacheWidth>(p, q_scratch, q_in, k_cache, v_cache, ctx, sinks, LinearKeys{},
+                                                           0U, stream);
 }
 // The same with a key list (`Keys` trait above; rows past a position's list are never read, p.pos0 + row = the position).
+// walk_len = the longest list the window's rows can walk (0: p.pos0 + p.rows).
 template <unsigned Dim, class Math, class Keys, unsigned CacheWidth = Dim>
 inline void attend_sink_keys(const Params& p, const float* q_scratch, const float* q_in, const std::uint16_t* k_cache,
                              const std::uint16_t* v_cache, float* ctx, const float* sinks, const Keys& keys,
-                             hipStream_t stream) {
-    attend_main_kernel<Dim, true, Math, Keys, CacheWidth><<<dim3(p.rows, p.heads), dim3(32U * waves), 0, stream>>>(
-        p, q_scratch, q_in, k_cache, v_cache, ctx, sinks, keys);
+                             hipStream_t stream, unsigned walk_len = 0U) {
+    attend_sink_planned<Dim, Math, Keys, CacheWidth>(p, q_scratch, q_in, k_cache, v_cache, ctx, sinks, keys, walk_len,
+                                                     stream);
 }
 
 // A per-row selected position list as a `Keys` list: Sel has bound(row) = the last slot (inclusive) and at(row, slot) = the

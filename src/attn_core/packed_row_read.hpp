@@ -30,4 +30,15 @@ STRIX_PACKED_ROW_FN void load8(const std::uint16_t* row, unsigned column, float*
         attn::decode_kv::unpack16<attn::decode_kv::Word16::bf16>(w[i], out + 2U * i);
 }
 
+// The same eight columns kept as raw BF16 bits (0 = +0.0 past the width): widening them later (bits << 16) gives
+// load8's floats exactly.
+template <unsigned Width>
+STRIX_PACKED_ROW_FN void load8_raw(const std::uint16_t* row, unsigned column, std::uint16_t* out) {
+    static_assert(Width % 8U == 0U);
+    if (column >= Width) {
+        for (unsigned i = 0; i < 8U; ++i) out[i] = 0U;
+        return;
+    }
+    std::memcpy(out, __builtin_assume_aligned(row + column, 16), 8U * sizeof(std::uint16_t));
+}
 }  // namespace strix::attn_core::packed_row

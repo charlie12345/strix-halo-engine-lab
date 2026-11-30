@@ -5444,6 +5444,13 @@ int main() { return 0; }"
                 add_test(NAME ${rows_test} COMMAND ${rows_test})
             endforeach()
             target_compile_options(strix-hip-dense-decode-rows-tests PRIVATE ${STRIX_HIP_EXACT_FP_OPTIONS})
+            # Shared exact sink attend on the row-share plan (packed rows, key lists): every form == the main schedule
+            # bit for bit; --bench times the forms for a device table (no model).
+            add_executable(strix-hip-dense-decode-sink-share-tests tests/hip_dense_decode_sink_share_tests.hip)
+            set_target_properties(strix-hip-dense-decode-sink-share-tests PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+            target_include_directories(strix-hip-dense-decode-sink-share-tests PRIVATE src include)
+            target_compile_options(strix-hip-dense-decode-sink-share-tests PRIVATE ${STRIX_HIP_EXACT_FP_OPTIONS})
+            add_test(NAME strix-hip-dense-decode-sink-share-tests COMMAND strix-hip-dense-decode-sink-share-tests)
         endif()
         if(STRIX_CHECK_KERNEL_SCRATCH)
             strix_check_kernel_scratch(strix-hip-qwen35-decode)

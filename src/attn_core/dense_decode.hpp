@@ -123,7 +123,7 @@ __device__ __forceinline__ T* cache_row(SlotPagedCache<T, BlockRows> cache, unsi
 }
 
 // prep of one (row, head slot) block: row `row` of the window at position `pos` (RoPE), its K/V stored at cache position `at`.
-// The one body of both prep kernels (a window: at == pos == pos0 + row; slots: the row's position and its group's cache range).
+// The prep body of the slot walk (the row's position and its group's cache range); the window prep_kernel below keeps its own body.
 // grid (rows, heads + 2 * kv_heads): [0,heads) q, [heads, heads+kv) k, then v. block = Dim threads.
 // Table = true: (cos, sin) from rope (rope_table_kernel of the same window), the same floats as the inline form.
 template <unsigned Dim, bool Table, class Cache>
@@ -170,13 +170,52 @@ __device__ __forceinline__ void prep_block(const Params& p, unsigned row, unsign
     else
         cache_row(k_cache, at, std::size_t(p.kv_heads) * Dim)[(slot - p.heads) * Dim + t] = to_bf16(y);
 }
+// The window prep keeps its own body (default-path machine code unchanged); prep_block above is the slot walk form.
 template <unsigned Dim, bool Table = false, class Cache = std::uint16_t*>
 __global__ void __launch_bounds__(Dim) prep_kernel(Params p, const float* q_in, const float* k_in, const float* v_in,
                                                    const float* q_gain, const float* k_gain, float* q_out,
                                                    Cache k_cache, Cache v_cache,
                                                    const float* rope = nullptr) {
-    const unsigned row = blockIdx.x, pos = p.pos0 + row;
-    prep_block<Dim, Table>(p, row, pos, pos, q_in, k_in, v_in, q_gain, k_gain, q_out, k_cache, v_cache, rope);
+    static_assert(Dim % 64U == 0U);
+    __shared__ float red[Dim];
+    __shared__ float vec[Dim];
+    const unsigned row = blockIdx.x, slot = blockIdx.y, t = threadIdx.x;
+    const unsigned pos = p.pos0 + row;
+    if (slot >= p.heads + p.kv_heads) {
+        const unsigned kh = slot - p.heads - p.kv_heads;
+        cache_row(v_cache, pos, std::size_t(p.kv_heads) * Dim)[kh * Dim + t] = to_bf16(v_in[(std::size_t(row) * p.kv_heads + kh) * Dim + t]);
+        return;
+    }
+    const bool is_q = slot < p.heads;
+    const float x = is_q ? q_in[(std::size_t(row) * p.heads + slot) * p.q_stride + t]
+                         : k_in[(std::size_t(row) * p.kv_heads + (slot - p.heads)) * Dim + t];
+    red[t] = x * x;
+    __syncthreads();
+    for (unsigned s = Dim / 2U; s > 0U; s >>= 1U) {
+        if (t < s)
+            red[t] += red[t + s];
+        __syncthreads();
+    }
+    const float r = 1.0F / sqrtf(red[0] / float(Dim) + p.eps);
+    vec[t] = (x * r) * (is_q ? q_gain : k_gain)[t];
+    __syncthreads();
+    float y = vec[t];
+    const unsigned half = p.rot_dim / 2U;
+    if (t < p.rot_dim) {
+        const unsigned i = t % half;
+        float c, s;
+        if constexpr (Table) {
+            c = rope[2U * (row * half + i)];
+            s = rope[2U * (row * half + i) + 1U];
+        } else {
+            rope_cs(p, pos, i, c, s);
+        }
+        y = t < half ? vec[t] * c - vec[t + half] * s : vec[t] * c + vec[t - half] * s;
+    }
+    if (is_q)
+        q_out[(std::size_t(row) * p.heads + slot) * Dim + t] = y;
+    else
+        cache_row(k_cache, pos, std::size_t(p.kv_heads) * Dim)[(slot - p.heads) * Dim + t] = to_bf16(y);
 }
 
 // EXACT arithmetic of every attend form: main's source order with no contraction. The engine builds this header

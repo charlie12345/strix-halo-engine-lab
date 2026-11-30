@@ -43,6 +43,10 @@
 #include "moe_core/route_tap_hip.hpp"
 #include "minimax/rtxpf/fp32_identity.hpp"
 #include "minimax/engine/mm_defaults.hpp"
+#include "minimax/engine/mm_moment_tap.hpp"
+#include "minimax/engine/mm_sp4_attn.hpp"
+#include "core/resident_q8_rows.hpp"
+#include "strix/weight/lowbit_pack.hpp"
 #include "strix/deploy/device.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/route_receipt.hpp"
@@ -58,6 +62,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <filesystem>
+#include <system_error>
 #include <fstream>
 #include <memory>
 #include <set>
@@ -601,6 +607,16 @@ struct Engine::Impl {
     std::uint16_t* embed = nullptr;  // [vocab][6144] BF16, replicated
     Lin head;
     std::uint64_t vn = 0;
+    // STRIX_MM_DECODE_SP4 (mm_sp4_attn.hpp): decode rows (<= 8) of q/k/v/o and of the head read this rank's slices of a
+    // Strix pack SP4 image through the shared small-M SP4 launch; prefill and every other call keep the trellis image.
+    struct Sp4Layer {
+        strix::weight::ResidentMatrixView q, k, v, o;
+    };
+    std::vector<Sp4Layer> sp4_layers;
+    strix::weight::ResidentMatrixView sp4_head{};
+    void* sp4_arena = nullptr;
+    bool sp4_attn_on = false, sp4_head_on = false;
+    std::unique_ptr<sp4attn::MomentTap> mom_tap;  // STRIX_MM_MOMENTS_OUT (rank 0, gate_logits windows)
     // activations, max_rows rows
     float *h = nullptr, *hn = nullptr, *q = nullptr, *k = nullptr, *v = nullptr, *iq = nullptr, *ik = nullptr, *attn = nullptr,
           *big1 = nullptr, *big2 = nullptr, *xe = nullptr, *ye = nullptr, *part = nullptr, *remote = nullptr, *logits = nullptr,
@@ -853,6 +869,7 @@ struct Engine::Impl {
             for (auto ev : bank.last_r_use) if (ev) (void)hipEventDestroy(ev);
             for (auto ev : bank.p_free) if (ev) (void)hipEventDestroy(ev);
         }
+        if (sp4_arena != nullptr) (void)hipFree(sp4_arena);
         moe::opt::cleanup_prefill_table_ring();
         moe::opt::cleanup_prefill_dense();
         moe::opt::cleanup_prefill_tail_stream();
@@ -1275,6 +1292,9 @@ struct Engine::Impl {
         hip_ok(hipDeviceSynchronize(), "load head");
         lib.release_staging();
         alloc();
+        load_sp4_decode();
+        if (const char* mo = strix::envcfg::text("STRIX_MM_MOMENTS_OUT"); mo != nullptr && *mo != '\0' && opt.rank == 0)
+            mom_tap = std::make_unique<sp4attn::MomentTap>(mo, kP, kLayers, kHidden);
         require_invariant_dense();  // reject an unexecutable identity before receipts or inference
         if (model_fast_i4) setup_fast_i4();
         route_levers();  // shared route receipt: requested vs effective, part of the rank fingerprint
@@ -1997,7 +2017,7 @@ struct Engine::Impl {
             }
             pv.weights = wts4_d;
             xb_prepped = false;
-            if (xb_prep && which == 1 && layer + 1 < xb_layers && linears_opt) {  // fold the next layer's q/k/v prepare
+            if (xb_prep && which == 1 && layer + 1 < xb_layers && linears_opt && !sp4_attn_on) {  // fold the next layer's q/k/v prepare
                 const Layer& nx = layers[layer + 1];
                 const mmoe::LinearJob j[3] = {{nx.rq, hn, kHidden, q, kQLocal}, {nx.rk, hn, kHidden, k, kKVLocal},
                                               {nx.rv, hn, kHidden, v, kKVLocal}};
@@ -2314,6 +2334,7 @@ struct Engine::Impl {
             if (conc && idx_fast && idx_xt == nullptr) throw std::logic_error("minimax index proj: FAST side-stream call beyond max_rows");
             if (conc) strix::minimax::attn::index_proj_fork(ipv, nullptr, idx_side,
                 gemv ? idx_fork[L] : pf_idx_conc == 2 ? pf_idx_fork_device[ie] : pf_idx_fork[ie], idx_fast ? idx_xt : nullptr);
+            if (mom_on) mom_capture_attention(L, n);  // STRIX_MM_MOMENTS_OUT: the normed attention input of this chunk
             if (tl && lin_opt) tl->mark("qkv-projections", true);
             std::size_t q16_rows = 0;  // > 0: q holds the BF16 image (and lo) of these rows, not FP32 (dense q finish)
             if (f32) {
@@ -2326,6 +2347,10 @@ struct Engine::Impl {
                 if (tl) tl->mark("v-projection", true);
                 f32_linear(y.rv, hn, kHidden, v, kKVLocal, n);
                 if (tl) tl->mark("v-projection", false);
+            } else if (lin_opt && sp4_attn_on) {
+                // STRIX_MM_DECODE_SP4: q/k/v of this rank as one grouped SP4 launch (the trellis prepare transform is not run)
+                sp4_qkv(sp4_layers[L], hn, static_cast<unsigned>(n), q, k, v);
+                xb_prepped = false;
             } else if (lin_opt) {
                 const mmoe::LinearJob j[3] = {{y.rq, hn, kHidden, q, kQLocal}, {y.rk, hn, kHidden, k, kKVLocal},
                                               {y.rv, hn, kHidden, v, kKVLocal}};
@@ -2549,6 +2574,11 @@ struct Engine::Impl {
             if (tl) tl->mark("o-projection", true);
             if (f32) {
                 f32_linear(y.ro, attn, kQLocal, out, kHidden, n);
+            } else if (lin_opt && sp4_attn_on) {
+                // STRIX_MM_DECODE_SP4: this rank's 4096 input columns of o_proj on SP4 rows. A plain output: the lean
+                // producer-publish forms of the trellis kernel are not used (xb_published stays false: the message is sent
+                // by the exchange as for any producer that does not publish).
+                sp4_one(sp4_layers[L].o, kHidden, attn, static_cast<unsigned>(n), out);
             } else if (lin_opt) {
                 const mmoe::LinearJob j{y.ro, attn, kQLocal, out, kHidden};
                 if (xb_split_ask && xb_pt.flag != nullptr && out == xb_tx) {
@@ -2840,6 +2870,106 @@ struct Engine::Impl {
         lap(prof.embed);
     }
 
+    // ---- STRIX_MM_MOMENTS_OUT (rank 0, gate_logits windows): host copies of the projection inputs, second moments ----
+    bool mom_on = false;
+    void mom_capture_attention(unsigned L, std::size_t n) {
+        hip_ok(hipDeviceSynchronize(), "moment tap sync");
+        std::vector<float> rows(n * kHidden);
+        hip_ok(hipMemcpy(rows.data(), hn, rows.size() * sizeof(float), hipMemcpyDeviceToHost), "moment tap copy");
+        mom_tap->add_attention(L, rows.data(), n);
+    }
+    void mom_capture_head(const float* dev_rows, std::size_t n) {
+        std::vector<float> rows(n * kHidden);
+        hip_ok(hipMemcpy(rows.data(), dev_rows, rows.size() * sizeof(float), hipMemcpyDeviceToHost), "moment tap head copy");
+        mom_tap->add_head(rows.data(), n);
+    }
+
+    // ---- STRIX_MM_DECODE_SP4: load (this rank's slices of the pack next to the model) and launch (shared SP4 rows) ----
+    // Declines to the trellis incumbent, with a receipt line, whenever the pack is absent, not the pinned one, or does not
+    // carry every needed tensor in the expected geometry; nothing is half bound.
+    void load_sp4_decode() {
+        namespace sa = sp4attn;
+        namespace w = strix::weight;
+        const auto want = sa::parse_request(defaults::prefill_policy(strix::envcfg::text).decode_sp4);
+        if (!want.any()) return;
+        const sa::Dims d{kHidden, kQ, kKV, kVocab, kVocabPad, kLayers, kWorld};
+        const char* pe = strix::envcfg::text("STRIX_MM_SP4_PACK");
+        const std::string path = pe != nullptr && *pe != '\0' ? std::string(pe) : opt.model_dir + "/minimax-attn-head.sp4t.pack";
+        const char* pin_env = strix::envcfg::text("STRIX_MM_SP4_PACK_ID");
+        const std::string pin = pin_env != nullptr ? pin_env : "";
+        // The shared rank-pack rule (strix/weight/sp4_rank_pack.hpp): this rank's needs, the pack facts, one decision.
+        const auto needs = sa::needs(want, opt.rank, d, kP);
+        w::LowbitPack pk;
+        std::error_code ec;
+        const bool exists = std::filesystem::exists(path, ec);
+        const bool opened = exists && static_cast<bool>(w::LowbitPack::inspect(path, pk));
+        const sa::PackFacts f = w::sp4_rank::pack_facts(exists, opened, pk, pin, needs, w::kSP4TWeightStorage);
+        const std::string id_hex = opened ? sa::hex(pk.identity()) : std::string{};
+        const sa::Outcome outcome = sa::decide(want, linears_opt, f);
+        if (outcome != sa::Outcome::on) {
+            std::printf("mm rank %u: decode-sp4 %s (pack %s)\n", opt.rank, sa::outcome_text(outcome), path.c_str());
+            std::fflush(stdout);
+            return;
+        }
+        hip_ok(hipMalloc(&sp4_arena, w::sp4_rank::arena_bytes(needs)), "decode sp4 arena");
+        std::uint64_t at = 0;
+        std::size_t next = 0;  // needs are placed in their order (layer by layer q, k, v, o; then the head)
+        const auto place = [&](unsigned layer, sa::Site s) {
+            const auto& need = needs.at(next++);
+            if (need.tensor != sa::tensor_name(kP, layer, s)) throw std::logic_error("decode sp4: placement order differs from the needs");
+            const auto* e = pk.entry(need.tensor);
+            w::MappedBytes mb;
+            if (const auto st = pk.map_tensor(need.tensor, mb); !st)
+                throw std::runtime_error("decode sp4: cannot read " + need.tensor + ": " + st.detail);
+            const std::span<const std::uint8_t> whole(reinterpret_cast<const std::uint8_t*>(mb.bytes.data()), mb.bytes.size());
+            std::vector<std::uint8_t> gathered;
+            const auto slice_bytes = w::sp4_rank::materialize(need.cut, whole, gathered);
+            auto* dst = static_cast<std::uint8_t*>(sp4_arena) + at;
+            hip_ok(hipMemcpy(dst, slice_bytes.data(), slice_bytes.size(), hipMemcpyHostToDevice), "decode sp4 upload");
+            at += (slice_bytes.size() + 255U) & ~std::uint64_t{255};
+            return w::ResidentMatrixView{std::span<const std::uint8_t>(dst, slice_bytes.size()), w::kSP4TWeightStorage, need.cut.slice_rows(),
+                                         need.cut.slice_columns(), w::sp4_slice::row_bytes(need.cut.slice_columns()), false,
+                                         static_cast<std::int32_t>(e->sp_header->base)};
+        };
+        if (want.attention) {
+            sp4_layers.resize(kLayers);
+            for (unsigned L = 0; L < kLayers; ++L) {
+                sp4_layers[L].q = place(L, sa::Site::q);
+                sp4_layers[L].k = place(L, sa::Site::k);
+                sp4_layers[L].v = place(L, sa::Site::v);
+                sp4_layers[L].o = place(L, sa::Site::o);
+            }
+            sp4_attn_on = true;
+        }
+        if (want.head) {
+            sp4_head = place(0, sa::Site::head);
+            sp4_head_on = true;
+        }
+        std::printf("mm rank %u: decode-sp4 on (attention %s, head %s; pack %s, identity %s, +%.3f GiB resident next to the trellis image)\n",
+                    opt.rank, sp4_attn_on ? "yes" : "no", sp4_head_on ? "yes" : "no", path.c_str(), id_hex.c_str(),
+                    static_cast<double>(at) / 1073741824.0);
+        std::fflush(stdout);
+    }
+    // One grouped small-M SP4 launch over `count` projections of the same input (<= 8 rows, FP16 group-scale form).
+    void sp4_launch(const float* x, unsigned width, unsigned rows, std::span<const strix::core::ResidentRowProjection> pr) {
+        const auto st = strix::core::enqueue_resident_q8_projections<4>(x, width, rows, pr, nullptr,
+                                                                        strix::core::LowBitArithmetic::f16_group_scale);
+        if (st != hipSuccess) throw std::runtime_error("decode sp4: launch refused (geometry or alignment)");
+    }
+    void sp4_qkv(const Sp4Layer& s, const float* x, unsigned rows, float* qo, float* ko, float* vo) {
+        const strix::core::ResidentRowProjection pr[3] = {{s.q, kQLocal, qo}, {s.k, kKVLocal, ko}, {s.v, kKVLocal, vo}};
+        sp4_launch(x, kHidden, rows, pr);
+    }
+    void sp4_one(const strix::weight::ResidentMatrixView& m, unsigned outputs, const float* x, unsigned rows, float* out) {
+        const strix::core::ResidentRowProjection pr[1] = {{m, outputs, out}};
+        sp4_launch(x, static_cast<unsigned>(m.columns), rows, pr);
+    }
+    // The head of a decode call (rows <= 8): SP4 rows when bound, else the trellis library's gemv as always.
+    void head_decode(const float* rows_in, std::size_t n) {
+        if (sp4_head_on && n <= kMaxStepRows) sp4_one(sp4_head, static_cast<unsigned>(vn), rows_in, static_cast<unsigned>(n), logits);
+        else lib.mm(head, rows_in, logits, n, true);
+    }
+
     // Head on `n` rows of hn (this rank's vocabulary half), then the global argmax of each row through the shared
     // split-vocabulary pair contract (strix/head_argmax.hpp: first max, rank 0 wins ties): one exchange of one PairWord
     // per row. A non-finite logit on either rank fails the row on BOTH ranks after the exchange (the rank that saw it no
@@ -2847,7 +2977,7 @@ struct Engine::Impl {
     std::vector<std::uint32_t> head_argmax(const float* rows_in, std::size_t n) {
         namespace ha = strix::head_argmax;
         mark();
-        lib.mm(head, rows_in, logits, n, true);
+        head_decode(rows_in, n);
         std::vector<float> lg(n * vn);
         hip_ok(hipMemcpy(lg.data(), logits, lg.size() * 4, hipMemcpyDeviceToHost), "logits");
         std::vector<ha::PairWord> mine(n), theirs(n);
@@ -2882,7 +3012,7 @@ struct Engine::Impl {
         if (xf == nullptr || !xfer_on) return head_argmax(rows_in, n);
         if (comm.device_exchange()) comm.release_transport(nullptr);
         mark();
-        lib.mm(head, rows_in, logits, n, true);
+        head_decode(rows_in, n);
         mx::argmax_exchange(*xf, logits, static_cast<unsigned>(n), static_cast<unsigned>(vn), static_cast<unsigned>(vn),
                             opt.rank == 0 ? 0U : static_cast<std::uint32_t>(kVocabPad), calls, out_ids_d);
         std::vector<std::uint32_t> ids(n);
@@ -3776,7 +3906,7 @@ struct Engine::Impl {
         std::vector<std::uint32_t> out;
         if (use_xfer()) {  // head + GPU argmax candidates + pick through the module; the CPU waits once, here
             mark();
-            lib.mm(head, hn, logits, n, true);
+            head_decode(hn, n);
             mx::argmax_exchange(*xf, logits, static_cast<unsigned>(n), static_cast<unsigned>(vn), static_cast<unsigned>(vn),
                                 opt.rank == 0 ? 0U : static_cast<std::uint32_t>(kVocabPad), calls, out_ids_d);
             out.resize(n);
@@ -3843,10 +3973,25 @@ struct Engine::Impl {
         if (T > opt.max_rows || T > opt.capacity) throw std::invalid_argument("gate: bad size");
         gemv = false;
         embed_rows(toks.data(), T);
-        layers_forward(T, {}, 0, 0, kLayers);
+        if (mom_tap) {
+            mom_tap->begin_window(toks);
+            mom_on = true;
+        }
+        try {
+            layers_forward(T, {}, 0, 0, kLayers);
+        } catch (...) {
+            mom_on = false;
+            throw;
+        }
+        mom_on = false;
         // As G4: gather the scored rows of hn (final norm), gemm the vocabulary half in 256-row chunks, exchange.
         hip_ok(hipMemcpy(rows_d, rows.data(), S * 4, hipMemcpyHostToDevice), "scored rows");
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, gather_kernel, dim3(static_cast<unsigned>(S)), dim3(256), 0, nullptr, hn, rows_d, ye, kHidden);
+        if (mom_tap) {
+            hip_ok(hipDeviceSynchronize(), "moment tap sync");
+            mom_capture_head(ye, S);
+            mom_tap->write();
+        }
         std::vector<float> full(opt.rank == 0 ? S * kVocab : 0);
         float* lg_local = dalloc<float>(kGatherRows * kVocabPad);
         float* lg_remote = dalloc<float>(kGatherRows * kVocabPad);
@@ -3925,7 +4070,8 @@ struct Engine::Impl {
             if (d->version != 0) mmoe::enqueue_linears_version(&j, 1, static_cast<unsigned>(n), d->ws.get(), nullptr, d->version);
             else mmoe::enqueue_linears_scheduled(&j, 1, static_cast<unsigned>(n), d->ws.get(), nullptr);
         } else {
-            lib.mm(d != nullptr ? d->lin : head, rows_in, logits, n, true);
+            if (d != nullptr) lib.mm(d->lin, rows_in, logits, n, true);
+            else head_decode(rows_in, n);
         }
         return logits;
     }

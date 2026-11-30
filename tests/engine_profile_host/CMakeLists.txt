@@ -36,6 +36,9 @@ profile_host_test(strix-minimax-route-identity-tests "${STRIX_ROOT}/tests/minima
 add_test(NAME strix-minimax-route-source-audit COMMAND strix-minimax-route-identity-tests --audit-sources)
 set_tests_properties(strix-minimax-route-source-audit PROPERTIES LABELS "cpu;profile" TIMEOUT 60)
 target_compile_definitions(strix-minimax-route-identity-tests PRIVATE STRIX_ROUTE_SOURCE_DIR="${STRIX_ROOT}")
+profile_host_test(strix-minimax-sp4-attn-tests "${STRIX_ROOT}/tests/minimax_sp4_attn_tests.cpp"
+    "${STRIX_ROOT}/src/minimax/engine/mm_defaults.cpp" "${STRIX_ROOT}/src/weight/calib_provenance.cpp"
+    "${STRIX_ROOT}/src/core/sha256.cpp")
 
 profile_host_test(strix-deepseek41-pair-defaults-tests "${STRIX_ROOT}/tests/deepseek41_pair_defaults_tests.cpp"
     "${STRIX_ROOT}/src/deepseek41_pair_defaults.cpp")

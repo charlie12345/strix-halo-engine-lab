@@ -196,6 +196,64 @@ on the device. Placement applies to either cache precision and keeps the
 selected representation across the cutoff. The receipt reports the mapped
 rows and bytes. FP8 and mapped host KV currently use eager resident launches.
 
+## Performance measurements
+
+### Strix Halo decode
+
+These Strix Halo measurements use Radeon 8060S graphics, 128 GB per node and factory power limits.
+
+Measured on `697e0a9296`, 2026-11-30. FAST with default settings. One HTTP request (C1), up to 256 greedy
+output tokens, after warm-up. Decode rates exclude time to first token (TTFT). Each triplet follows the
+listed prompt lengths.
+
+| Model | Hardware | Content | Drafting | Prompt (tokens) | Default (tok/s) | Plain (tok/s) |
+| --- | --- | --- | --- | --- | ---: | ---: |
+| Inkling 2 Mini | 1 node | Code | Auto | 2,074 / 7,974 / 27,121 | 38.5 / 39.7 / 37.0 | 36.9 / 35.5 / 32.2 |
+| Inkling 2 Mini | 1 node | Prose | Auto | 2,030 / 7,180 / 27,498 | 43.1 / 42.8 / 40.5 | 36.9 / 35.6 / 32.1 |
+| Inkling 2 Mini | 1 node | Chat | Auto | 1,990 / 7,575 / 28,229 | 35.9 / 34.4 / 34.0 | 36.9 / 35.6 / 32.0 |
+
+### Strix Halo prefill
+
+Measured on `42fd3c3f7e`, 2026-11-30. FAST with default settings except where marked TURBO. Measured
+pairs used host-only USB4 transport with the 2bq layout. CLI rows at 32,500 tokens come from one run.
+HTTP runs discarded warm-up.
+
+| Model | Hardware | Route | Profile | Prompt (tokens) | Prefill (tok/s) |
+| --- | --- | --- | --- | --- | ---: |
+| Inkling 2 Mini | 1 node | HTTP | FAST | 2,280 / 9,116 / 35,170 | 1,859.6 / 2,251.9 / 1,920.9 |
+| Inkling 2 Mini | 1 node | HTTP | TURBO | 2,280 / 9,116 / 35,170 | 2,131.9 / 2,441.8 / 2,076.9 |
+
+### Strix Halo HTTP cohorts
+
+Measured on `42fd3c3f7e`, 2026-11-30. FAST with default settings. C denotes concurrent clients. Aggregate
+wall-clock tok/s include TTFT, with up to 128 output tokens per request after warm-up. Runs used short
+prompts and the listed slot settings.
+
+| Model | Hardware | Server | C1 | C2 | C4 | C8 | C16 |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Inkling 2 Mini | 1 node | Auto slots, 8,192 context | 29.4 | 31.5 | 38.0 | 44.3 | 50.6 |
+
+### RTX PRO 6000 (CUDA)
+
+Measured on `697e0a9296`, 2026-11-30. RTX PRO 6000, 522 W power limit. FAST with default settings, HTTP
+C1, one slot, 34,816-token context limit, and 256 greedy tokens per request after warm-up. Decode
+excludes TTFT. Inkling used the executable built at `4598ff4edc`, with the same CUDA source
+as `697e0a9296`.
+
+| Model | Content | Drafting | Prompt (tokens) | Default (tok/s) | Plain (tok/s) |
+| --- | --- | --- | --- | ---: | ---: |
+| Inkling 2 Mini | Code | Auto | 2,074 / 7,974 / 27,121 | 87.6 / 88.7 / 61.0 | 88.4 / 78.3 / 56.9 |
+| Inkling 2 Mini | Prose | Auto | 2,030 / 7,180 / 27,498 | 96.4 / 85.2 / 60.1 | 88.5 / 79.4 / 56.6 |
+| Inkling 2 Mini | Chat | Auto | 1,990 / 7,575 / 28,229 | 90.7 / 80.7 / 58.9 | 88.6 / 78.8 / 55.8 |
+
+Measured on `bfc66c472d`, 2026-11-30. Inkling 2 Mini CLI on one RTX PRO 6000 at 522 W.
+EXACT, one request and 256 greedy output tokens. The two repeats used `STRIX_MOE_TAIL=1`.
+
+| Content | Prompt (tokens) | Drafting on (tok/s) | Drafting off (tok/s) |
+| --- | ---: | ---: | ---: |
+| Code | 656 | 178.6 / 178.5 | 102.6 / 102.4 |
+| Prose | 42 | 117.1 / 117.5 | 122.3 / 122.0 |
+
 ## Two nodes: replicas
 
 The model fits one node, so two nodes serve independent requests as

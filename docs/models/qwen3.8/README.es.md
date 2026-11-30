@@ -175,6 +175,56 @@ las [comprobaciones de fidelidad en contexto largo](../../../tools/qualification
 
 ## Resultados medidos
 
+### Decode en Strix Halo
+
+Los nodos Strix Halo usados en estas pruebas tienen Radeon 8060S, 128 GB por nodo y límites de potencia
+de fábrica.
+
+Medido en `697e0a9296`, 2026-11-30. FAST con sus ajustes por defecto. Una petición HTTP (C1), hasta 256
+tokens de salida en modo voraz, tras el calentamiento. La tasa excluye el tiempo hasta el primer token
+(TTFT). Cada triplete sigue el orden de los tamaños de prompt.
+
+| Modelo | Hardware | Contenido | Especulación | Prompt (tokens) | Por defecto (tok/s) | Plano (tok/s) |
+| --- | --- | --- | --- | --- | ---: | ---: |
+| Qwen3.8-Flash-Next | 1 nodo | Código | MTP | 1,879 / 6,486 / 21,153 | 34.8 / 55.8 / 45.9 | — / — / — |
+| Qwen3.8-Flash-Next | 1 nodo | Prosa | MTP | 1,951 / 6,631 / 25,155 | 42.2 / 51.6 / 39.6 | — / — / — |
+| Qwen3.8-Flash-Next | 1 nodo | Chat | MTP | 1,921 / 7,000 / 25,835 | 37.8 / 37.0 / 37.3 | — / — / — |
+
+Medido en `697e0a9296`, 2026-11-30. CLI en FAST con sus ajustes por defecto, una petición y hasta 256
+tokens de salida. Prompts de prosa.
+
+| Modelo | Hardware | Especulación | Prompt (tokens) | Por defecto (tok/s) | Plano (tok/s) |
+| --- | --- | --- | --- | ---: | ---: |
+| Qwen3.8-Flash-Next | 1 nodo | MTP | 2,048 / 8,192 / 32,500 | 40.6 / 48.0 / — | 23.3 / 23.8 / 23.6 |
+
+### Prefill en Strix Halo
+
+Medido en `42fd3c3f7e`, 2026-11-30. FAST con sus ajustes por defecto salvo donde figura TURBO. Los pares
+medidos usaron transporte USB4 host-only en la configuración 2bq. Las filas CLI de 32,500 tokens proceden
+de una sola ejecución. En HTTP se descartó el calentamiento.
+
+| Modelo | Hardware | Ruta | Perfil | Prompt (tokens) | Prefill (tok/s) |
+| --- | --- | --- | --- | --- | ---: |
+| Qwen3.8-Flash-Next | 1 nodo | CLI | FAST | 2,048 / 8,192 / 32,500 | 322.5 / 1,202.2 (variable) · 1,895.5 / 1,897.1 · 1,566.6 |
+| Qwen3.8-Flash-Next | 1 nodo | HTTP | FAST | 2,136 | 929.0 |
+
+La fila CLI de Qwen Flash muestra las repeticiones por longitud de prompt. A 2,048 tokens, la tasa varió
+según el estado de la caché de páginas. Para el par se requiere una medición con el despliegue admitido.
+
+### Cohortes HTTP en Strix Halo
+
+Medido en `42fd3c3f7e`, 2026-11-30. FAST con sus ajustes por defecto. C indica clientes concurrentes.
+Tasas agregadas en tok/s de pared, incluido TTFT, con hasta 128 tokens por petición tras el
+calentamiento. Se usaron prompts cortos y las plazas indicadas.
+
+| Modelo | Hardware | Servidor | C1 | C2 | C4 | C8 | C16 |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen3.8-Flash-Next | 1 nodo | `--http-batch 8` | 31.8 | 45.7 | 62.1 | 75.7 | 59.9 |
+
+Las [mediciones de CUDA](rtx-serve.md#performance-measurements) cubren una RTX PRO 6000.
+
+### Mediciones anteriores
+
 Fuentes: [mediciones de prefill/valores predeterminados](../../performance.md#qwen-prefill-and-defaults) y [resultados de decode/servicio](../../performance.md).
 
 Todas las filas: Qwen3.8-Flash-Next, GGUF UD-Q4_K_XL (111 GB) más una cabeza de draft MTP Q8_0 destilada (2.8 GB), decodificación

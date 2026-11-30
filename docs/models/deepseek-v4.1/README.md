@@ -107,6 +107,45 @@ limits and the data path: [image input](../../engine/vision.md).
 
 ## Measured results: the pair
 
+### Strix Halo decode
+
+These Strix Halo measurements use Radeon 8060S graphics, 128 GB per node and factory power limits.
+
+Measured on `697e0a9296`, 2026-11-30. FAST with default settings. One HTTP request (C1), up to 256 greedy
+output tokens, after warm-up. Decode rates exclude time to first token (TTFT). Each triplet follows the
+listed prompt lengths.
+
+| Model | Hardware | Content | Drafting | Prompt (tokens) | Default (tok/s) | Plain (tok/s) |
+| --- | --- | --- | --- | --- | ---: | ---: |
+| DeepSeek V4.1 Flash | USB4 pair | Code | DSpark | 1,796 / 6,348 / 21,249 | 60.2 / 54.4 / 59.1 | 24.6 / 24.6 / 24.6 |
+| DeepSeek V4.1 Flash | USB4 pair | Prose | DSpark | 1,745 / 6,260 / 24,151 | 50.7 / 52.6 / 54.2 | 24.7 / 24.4 / 24.5 |
+| DeepSeek V4.1 Flash | USB4 pair | Chat | DSpark | 1,716 / 6,601 / 24,778 | 31.8 / 31.7† / 35.4 | 24.7 / 24.7† / 24.7 |
+
+† DeepSeek chat at 6,601 prompt tokens emitted 245 tokens.
+
+### Strix Halo prefill
+
+Measured on `42fd3c3f7e`, 2026-11-30. FAST with default settings except where marked TURBO. Measured
+pairs used host-only USB4 transport with the 2bq layout. CLI rows at 32,500 tokens come from one run.
+HTTP runs discarded warm-up.
+
+| Model | Hardware | Route | Profile | Prompt (tokens) | Prefill (tok/s) |
+| --- | --- | --- | --- | --- | ---: |
+| DeepSeek V4.1 Flash | USB4 pair | CLI (TP2) | FAST | 2,048 / 8,192 / 32,500 | 785.7 / 1,681.7 / 1,522.3 |
+| DeepSeek V4.1 Flash | USB4 pair | HTTP | FAST | 1,971 | 695.7 |
+
+### Strix Halo HTTP cohorts
+
+Measured on `42fd3c3f7e`, 2026-11-30. FAST with default settings. C denotes concurrent clients. Aggregate
+wall-clock tok/s include TTFT, with up to 128 output tokens per request after warm-up. Runs used short
+prompts and the listed slot settings.
+
+| Model | Hardware | Server | C1 | C2 | C4 | C8 | C16 |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| DeepSeek V4.1 Flash | USB4 pair | 8 slots, 8,192 context | 37.5 | 44.7 | 48.9 | 67.0 | 67.4 |
+
+### Earlier measurements
+
 Sources: [published performance](../../performance.md) and [current pair defaults](production-defaults.md).
 
 For the public fixed-prompt campaign and its results template, see [issue 116 reproduction](campaign-issue-116.md).

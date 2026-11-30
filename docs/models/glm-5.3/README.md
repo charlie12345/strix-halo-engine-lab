@@ -195,6 +195,50 @@ in the [GLM RTX guide](../../../src/cuda/models/glm/README.md).
 
 ## Measured results: the pair
 
+### Strix Halo decode
+
+These Strix Halo measurements use Radeon 8060S graphics, 128 GB per node and factory power limits.
+
+Measured on `697e0a9296`, 2026-11-30. FAST with default settings. One HTTP request (C1), up to 256 greedy
+output tokens, after warm-up. Decode rates exclude time to first token (TTFT). Each triplet follows the
+listed prompt lengths.
+
+| Model | Hardware | Content | Drafting | Prompt (tokens) | Default (tok/s) | Plain (tok/s) |
+| --- | --- | --- | --- | --- | ---: | ---: |
+| GLM-5.3 Flash | USB4 pair | Code | MTP | 1,695 / 6,062 / 19,829 | 42.6 / 38.5 / 39.3 | 25.9 / 25.5 / 25.2 |
+| GLM-5.3 Flash | USB4 pair | Prose | MTP | 1,813 / 6,377 / 24,390 | 45.7 / 41.2 / 42.9 | 25.8 / 25.5 / 25.1 |
+| GLM-5.3 Flash | USB4 pair | Chat | MTP | 1,781 / 6,717 / 25,017 | 39.5 / 36.5 / 32.8 | 25.9 / 25.5 / 25.2 |
+
+Measured on `42fd3c3f7e`, 2026-11-30. CLI in FAST with default settings, one request and up to 128 output
+tokens.
+
+| Model | Hardware | Drafting | Prompt (tokens) | Default (tok/s) | Plain (tok/s) |
+| --- | --- | --- | --- | ---: | ---: |
+| GLM-5.3 Flash | USB4 pair | MTP | 2,048 / 8,192 | 40.0 / 34.6 | — |
+
+### Strix Halo prefill
+
+Measured on `42fd3c3f7e`, 2026-11-30. FAST with default settings except where marked TURBO. Measured
+pairs used host-only USB4 transport with the 2bq layout. CLI rows at 32,500 tokens come from one run.
+HTTP runs discarded warm-up.
+
+| Model | Hardware | Route | Profile | Prompt (tokens) | Prefill (tok/s) |
+| --- | --- | --- | --- | --- | ---: |
+| GLM-5.3 Flash | USB4 pair | CLI (TP2) | FAST | 2,048 / 8,192 / 32,500 | 721.1 / 913.3 / 634.0 |
+| GLM-5.3 Flash | USB4 pair | HTTP | FAST | 2,037 | 698.0 |
+
+### Strix Halo HTTP cohorts
+
+Measured on `42fd3c3f7e`, 2026-11-30. FAST with default settings. C denotes concurrent clients. Aggregate
+wall-clock tok/s include TTFT, with up to 128 output tokens per request after warm-up. Runs used short
+prompts and the listed slot settings.
+
+| Model | Hardware | Server | C1 | C2 | C4 | C8 | C16 |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| GLM-5.3 Flash | USB4 pair | Cohort route | 27.9 | 33.3 | 36.8 | 40.5 | 40.5 |
+
+### Earlier measurements
+
 Sources: [performance records](../../performance.md) and [current GLM defaults/evidence](../../optimizations.md#glm).
 
 EXL3 4.05 bpw, two Strix Halo nodes TP2 over USB4. Production engine. R1b is the default decode identity; prompts use exact R1 chunked prefill;
@@ -247,8 +291,8 @@ workspace, install/staging, late safety and startup reserve terms in GiB.
 | Decode fused HC norm (default) | C1 MTP decode and R8 batch, ABA ×2 | **−2.3 %** C1 MTP, **−3.1 %** R8 | tokens and R8 equal the reference; `STRIX_GLM_HC_NORM=0` restores the unfused finish |
 | Decode one-launch mHC site (default) | C1 decode `--mtp 0` and R8 batch, fresh-process ABBA | **−1.45 %** C1, R8 unchanged | tokens and R8 equal the reference on both ranks; `STRIX_GLM_HC_SITE=0` restores the three launches |
 | Decode step flag checked with the head (default) | C1 decode `--mtp 0` and R8 batch, fresh-process ABBA | **−0.2 %** C1, R8 within noise | tokens and R8 equal the reference on both ranks; `STRIX_GLM_STEP_FLAG=0` restores the mid-step host sync |
-| Latest decode, all defaults (#332 `ec76191f2`) | C1 decode `--mtp 0` and R8 batch, two runs | **39.00–39.03 ms/token** (25.6 tok/s, 57 % of the 44.7 tok/s ceiling); R8 **112.14–112.31 ms/step** (71.3 tok/s aggregate, calculated) | 24/24 exact on both ranks |
-| Latest exact chunked prefill, all defaults (#300 `32ec66bd3`) | 1K / 8K / 32K benchmark prompts, 8,192-row chunks | TTFT **2.83 / 15.15 / 61.96 s** (541 / 529 tok/s at 8K / 32K); MoE remainder tiles 8K 15.35 → 15.15 s (−1.3 %, alternating pairs), 32K −1.2 % over both run orders (62.58 → 61.96 s, −1.0 %, in one; −1.4 % in the other) | logits bitwise on both ranks |
+| Decode with all defaults (#332 `ec76191f2`) | C1 decode `--mtp 0` and R8 batch, two runs | **39.00–39.03 ms/token** (25.6 tok/s, 57 % of the 44.7 tok/s ceiling); R8 **112.14–112.31 ms/step** (71.3 tok/s aggregate, calculated) | 24/24 exact on both ranks |
+| Exact chunked prefill with all defaults (#300 `32ec66bd3`) | 1K / 8K / 32K benchmark prompts, 8,192-row chunks | TTFT **2.83 / 15.15 / 61.96 s** (541 / 529 tok/s at 8K / 32K); MoE remainder tiles 8K 15.35 → 15.15 s (−1.3 %, alternating pairs), 32K −1.2 % over both run orders (62.58 → 61.96 s, −1.0 %, in one; −1.4 % in the other) | logits bitwise on both ranks |
 | Served, `strix-glm5-serve --selftest 8` (defaults) | Concurrent streams C1 / C2 / C4 / C6 / C8, steady state (all streams decoding); 8 built-in short chat prompts in the GLM chat template, 22–59 prompt tokens (mean ~33), up to 128 greedy tokens each, barrier start, prefix cache off | **C1 40.0 / C2 53.0 (G2 off 37.8) / C4 59.9 (53.6) / C6 62.5 (62.4) / C8 69.5 (69.4) tok/s aggregate**; per stream 40.1 / 26.5 / 15.0 / 10.4 / 8.7; C1 plain (MTP off) 25.30; engine CLI `--batch` R8 69–71 | RESULT EXACT: every stream's tokens equal the same prompt run alone (C=1 plain reference) at every level, G2 on and off |
 | Served, decode-first chunked prefill (`--prefill-chunk 512`, default) | 4 prompts of ~1,830 tokens arriving every 16 decode rounds into 4 running streams, 128 generated tokens each, cache off | Longest decode stall **6.65 → 2.67 s (−60 %)** vs `--prefill-chunk 0`; a lone request is prefilled whole | exact |
 | Served prompt-prefix cache (default, 4 GiB per rank) | Two-turn conversations, first turn ~4,100 tokens, turn 2 adds 53 tokens; alone and batched, against the same request after clearing the cache | Turn-2 admit-to-ready **8.57–8.98 s → 0.82–0.89 s (~10x)** for the 4,120-token prompt (459–481 → 4,629–5,024 tok/s); restore 9–11 ms; 4,067 of 4,120 prompt tokens restored | tokens equal the cleared-cache replay (8/8; 16/16 on short prompts) on both ranks |

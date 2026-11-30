@@ -2,14 +2,9 @@
 
 For current benchmark commands, model requirements, reference verdicts and machine interfaces, see [Reproduce engine measurements](reproduce.md).
 
-Every speed number quoted in the [README](../README.md) is listed here with its date, configuration and
-exactness check. All numbers are measured in the lab; values are medians of 3 or more runs unless a row
-says otherwise. The snapshots state counts where recorded; unspecified counts must not be assumed to be medians.
-Estimates and calculations are not listed as results.
-
-The README shows, per mode, the **best** measured result and a **typical** one. Additional measured builds
-are collected [below](#additional-measured-builds), with build IDs. The current snapshot and README
-supersede older rows only for the named build and workload.
+The [README results](../README.md#results) and model guides carry the latest measurements by workload.
+The [performance ledger](records/best_on_record.md) tracks records for individual regimes.
+The measurements below retain their original build, settings and workload.
 
 Hardware names used below:
 
@@ -21,12 +16,14 @@ Hardware names used below:
 
 ## Current snapshot
 
-The latest measured result per engine and workload, each on a build that is on public main (the build column names
-the merged commit or pull request). Rows are exact unless they name a FAST profile; every FAST profile is opt-in
-(default off) and changes logits. Rows that were not re-measured keep their value in the
-sections below; GLM on one RTX PRO 6000 is on the [GLM page](models/glm-5.3/README.md#glm-rtx-results).
+See the [2026-11-30 results](../README.md#results) for single-request decode, prefill, and served cohorts.
 
-| Engine | Hardware and workload | Latest measured result | Build | Exactness / conditions |
+### Earlier workload measurements
+
+The build column identifies the tested revision or pull request. Profiles describe the settings of
+each run. Measurements for GLM on one RTX PRO 6000 are on the [GLM page](models/glm-5.3/README.md#glm-rtx-results).
+
+| Engine | Hardware and workload | Measured result | Build | Exactness / conditions |
 |---|---|---|---|---|
 | Qwen3.8-Flash-Next, prefill | One node, engine command, real chat-template prompts, warm page cache, prefill without model load | exact 8K **1,885 / 1,878 tok/s** (4.35 s), 1.23-1.25 M GPU clocks/token; 32K **1,845-1,856** (17.7 s), 1.36 M; 128K **1,755-1,762** (74.4-74.7 s), 1.47 M. FAST (`--profile fast`, opt-in; quality qualification in progress) 8K **2,008 / 2,006** (4.08 s), 1.16-1.17 M; 32K **1,975** (one run) | main `ae06f9466` (8K), `e5886cb79` (32K / 128K) | exact logits identical across runs; FAST logits stable across runs |
 | Qwen3.8-Flash-Next, pair prefill | Two nodes, pipelined prompt (rank 0 layers 0-22, rank 1 23-47 + head), 4,096-row chunks + state hand-off, host USB4 path, warm | 32K exact **2,968 tok/s** (11.04 s, 1.60x one node), FAST (opt-in; quality qualification in progress) **3,191** (one run each). 8K with the pipeline forced: exact **2,224-2,233**, FAST **2,381-2,389**; by default an 8K prompt (below 28,672 rows) runs on one node | main `e5886cb79` | logits and the first token after the hand-off equal one node; two nodes use 13-23 % more GPU clocks per token |

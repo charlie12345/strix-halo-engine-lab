@@ -161,6 +161,42 @@ and prints the full generated IDs. Tensor-parallel placement is available in `st
 
 ## Measured
 
+### Strix Halo decode
+
+These Strix Halo measurements use Radeon 8060S graphics, 128 GB per node and factory power limits.
+
+Measured on `697e0a9296`, 2026-11-30. CLI in FAST with default settings, one request and up to 256 output
+tokens. Hy4 uses BASE as its reference. Prose prompts.
+
+| Model | Hardware | Drafting | Prompt (tokens) | Default (tok/s) | Plain (tok/s) |
+| --- | --- | --- | --- | ---: | ---: |
+| Hy4-flash | 1 node | Drafter | 2,048 / 8,192 / 32,500 | 24.9 / 25.3 / 26.8 | 17.0 / 17.0 / 16.9 |
+
+Measured on `42fd3c3f7e`, 2026-11-30. CLI in FAST with default settings, one request and up to 128 output
+tokens. Hy4 uses BASE as its reference.
+
+| Model | Hardware | Drafting | Prompt (tokens) | Default (tok/s) | Plain (tok/s) |
+| --- | --- | --- | --- | ---: | ---: |
+| Hy4-flash | 1 node | Drafter | 2,048 / 8,192 | 23.9 / 24.1 | 17.0 / 17.0 |
+| Hy4-flash | USB4 pair | Drafter | 2,048 / 8,192 | 31.1 / 28.6 | — |
+
+Pair-to-one-node scaling with default drafting, in prompt order. Hy4-flash 1.30× / 1.19×.
+
+### Strix Halo prefill
+
+Measured on `42fd3c3f7e`, 2026-11-30. FAST with default settings except where marked TURBO. Measured
+pairs used host-only USB4 transport with the 2bq layout. CLI rows at 32,500 tokens come from one run.
+HTTP runs discarded warm-up.
+
+| Model | Hardware | Route | Profile | Prompt (tokens) | Prefill (tok/s) |
+| --- | --- | --- | --- | --- | ---: |
+| Hy4-flash | 1 node | CLI | FAST | 2,048 / 8,192 / 32,500 | 822.3 / 782.3 / 735.5 |
+| Hy4-flash | USB4 pair | CLI (layers) | FAST | 2,048 / 8,192 / 32,500 | 818.0 / 1,354.1 / 1,326.3 |
+
+Pair-to-one-node scaling in table prompt order. Hy4-flash 0.99× / 1.73× / 1.80×.
+
+### Earlier measurements
+
 Class (see [Arithmetic class](#arithmetic-class)): the default-path line is BASE; the table rows use the FAST lever
 `prompt_rows` and are unqualified. Q4_K_M pack; Strix Halo nodes with 128 GB each;
 the pair is the layer split at cut 21 over USB4. Each row is one run of the runner per configuration (cold = first

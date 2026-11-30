@@ -88,6 +88,48 @@ drafter solo dentro del ruido); sin drafter, los prompts de tipo agente que copi
 
 ## Resultados medidos
 
+### Decode en Strix Halo
+
+Los nodos Strix Halo usados en estas pruebas tienen Radeon 8060S, 128 GB por nodo y límites de potencia
+de fábrica.
+
+Medido en `697e0a9296`, 2026-11-30. FAST con sus ajustes por defecto. Una petición HTTP (C1), hasta 256
+tokens de salida en modo voraz, tras el calentamiento. La tasa excluye el tiempo hasta el primer token
+(TTFT). Cada triplete sigue el orden de los tamaños de prompt.
+
+| Modelo | Hardware | Contenido | Especulación | Prompt (tokens) | Por defecto (tok/s) | Plano (tok/s) |
+| --- | --- | --- | --- | --- | ---: | ---: |
+| Nemotron 3.5 Bolt E4B | 1 nodo | Código | MTP | 1,998 / 7,036 / 23,454 | — / — / 65.4 | — / — / 35.5 |
+| Nemotron 3.5 Bolt E4B | 1 nodo | Prosa | MTP | 1,872 / 6,534 / 24,856 | 132.4 / 119.3 / 99.9 | 72.7 / 65.0 / 63.2 |
+| Nemotron 3.5 Bolt E4B | 1 nodo | Chat | MTP | 1,849 / 6,902 / 25,535 | 71.9† / 63.4 / 44.2† | 48.9† / 42.2 / 30.9† |
+
+† Nemotron chat de 1,849 / 25,535 tokens: 228 / 245 tokens de salida. El código de 1,998 / 7,036 tokens
+terminó tras 120 / 12 tokens de salida. El brazo plano usó `--draft off`.
+
+### Prefill en Strix Halo
+
+Medido en `42fd3c3f7e`, 2026-11-30. FAST con sus ajustes por defecto salvo donde figura TURBO. Los pares
+medidos usaron transporte USB4 host-only en la configuración 2bq. Las filas CLI de 32,500 tokens proceden
+de una sola ejecución. En HTTP se descartó el calentamiento.
+
+| Modelo | Hardware | Ruta | Perfil | Prompt (tokens) | Prefill (tok/s) |
+| --- | --- | --- | --- | --- | ---: |
+| Nemotron 3.5 Bolt E4B | 1 nodo | CLI | FAST | 2,048 / 8,192 / 32,500 | 3,969.6 / 3,888.9 / 3,487.1 |
+| Ruta Gemma 4 | 1 nodo | CLI | FAST | 2,048 / 8,192 | 5,068.3 / 4,950.7 |
+| Nemotron 3.5 Bolt E4B | 1 nodo | HTTP | FAST | 2,118 | 3,634.9 |
+
+### Cohortes HTTP en Strix Halo
+
+Medido en `42fd3c3f7e`, 2026-11-30. FAST con sus ajustes por defecto. C indica clientes concurrentes.
+Tasas agregadas en tok/s de pared, incluido TTFT, con hasta 128 tokens por petición tras el
+calentamiento. Se usaron prompts cortos y las plazas indicadas.
+
+| Modelo | Hardware | Servidor | C1 | C2 | C4 | C8 | C16 |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Nemotron 3.5 Bolt E4B | 1 nodo | Ruta por cohortes | 130.3 | 122.9 | 186.7 | 214.9 | 219.3 |
+
+### Mediciones anteriores
+
 Un nodo Strix Halo (gfx1151, 128 GB), GGUF Q4_K_M oficial para `default` y `fast`, paquete EXL3 para `quality`;
 decode de chat en inglés de 256 tokens, greedy. C4 y C8 son tok/s agregados entre peticiones concurrentes. Salvo que
 una celda esté marcada, todos los números de esta sección proceden de una misma sesión de medida con una misma

@@ -13,11 +13,13 @@
 //   REPLAY  optional --routes FILE (repeatable), strix-route-file/v1 from a route tap. Replay ids and FP32 weights with
 //           synthetic activations and experts. Timing is enabled unless --check-only. RESULT PASS requires every identity
 //           line to be EQUAL and every requested file to provide compatible records.
+//   --verify-window-only compares the prepared small-window union with serial one-row identity,
+//   then times R=1..8 against the incumbent decode plan on the same routes. R=1 is a control.
 
 #include "cuda/core/common.cuh"
 #include "moe_core/microscaled_r1.hpp"
 #include "moe_core/route_wave_kernel.hpp"
-#include "strix/moe/route_file.hpp"
+#include "../moe_core/route_replay.hpp"
 
 #include <cuda_runtime.h>
 
@@ -28,9 +30,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
 #include <limits>
 #include <numeric>
+#include <span>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -43,54 +45,9 @@ namespace route = strix::moe_core::r1_route;
 namespace grouped = strix::moe_core::device_grouped;
 namespace moe = strix::moe;
 using packed::MatrixFormat;
+using strix::test::RouteSample;
 
 constexpr unsigned kHidden = 2304, kInter = 1152, kExperts = 128, kTop = 8, kSets = 16, kMax = route::kMaxUnionRows;
-
-struct RouteSample {
-    unsigned rows, layer;
-    std::vector<unsigned> ids;
-    std::vector<float> weights;
-};
-
-std::vector<RouteSample> read_routes(const char* path) {
-    std::ifstream in(path, std::ios::binary | std::ios::ate);
-    const auto end = in.tellg();
-    in.seekg(0);
-    char magic[sizeof(moe::kRouteFileMagic)]{};
-    std::uint32_t version{}, reserved{};
-    in.read(magic, sizeof(magic));
-    in.read(reinterpret_cast<char*>(&version), sizeof(version));
-    in.read(reinterpret_cast<char*>(&reserved), sizeof(reserved));
-    if (!in || std::memcmp(magic, moe::kRouteFileMagic, sizeof(magic)) != 0 ||
-        version != moe::kRouteFileVersion || reserved != 0U)
-        throw std::runtime_error("invalid route file header");
-
-    std::array<unsigned, kMax + 1U> sampled{};
-    std::vector<RouteSample> result;
-    while (in.tellg() < end) {
-        moe::RouteRecordHeader h{};
-        in.read(reinterpret_cast<char*>(&h), sizeof(h));
-        if (!in || h.rows == 0U || h.top_k == 0U || h.top_k > moe::kRouteMaxTopK || h.flags != 0U)
-            throw std::runtime_error("invalid route record header");
-        const auto bytes = static_cast<std::streamoff>(std::uint64_t{h.rows} * h.top_k * 8U);
-        if (bytes > end - in.tellg()) throw std::runtime_error("truncated route record");
-        if (h.top_k != kTop || h.rows > kMax || sampled[h.rows] == kSets) {
-            in.seekg(bytes, std::ios::cur);
-            continue;
-        }
-        const auto entries = h.rows * kTop;
-        RouteSample sample{h.rows, h.layer, std::vector<unsigned>(entries), std::vector<float>(entries)};
-        in.read(reinterpret_cast<char*>(sample.ids.data()), static_cast<std::streamsize>(entries * sizeof(unsigned)));
-        in.read(reinterpret_cast<char*>(sample.weights.data()), static_cast<std::streamsize>(entries * sizeof(float)));
-        if (!in || std::any_of(sample.ids.begin(), sample.ids.end(), [](unsigned id) { return id >= kExperts; }) ||
-            std::any_of(sample.weights.begin(), sample.weights.end(), [](float w) { return !std::isfinite(w); }))
-            throw std::runtime_error("invalid expert id or weight in route record");
-        result.push_back(std::move(sample));
-        ++sampled[h.rows];
-    }
-    if (!in || result.empty()) throw std::runtime_error("no compatible route records");
-    return result;
-}
 
 // Two checked route policies of the R1 decode shape (data of this bench, not a model).
 struct SelectionPolicy {
@@ -616,8 +573,131 @@ void check_recorded(Bench& b, const std::vector<RouteSample>& samples, int iters
 }
 
 template <MatrixFormat F>
-void run(int iters, bool check_only, const std::vector<std::vector<RouteSample>>& recorded) {
+void verify_single_rows(const r1::Args& args, unsigned rows, cudaStream_t stream) {
+    for (unsigned row = 0; row < rows; ++row)
+        check(r1::launch<F, kTop>(r1::rows_chunk<kTop>(args, row), stream, 1U), "single-row reference");
+}
+
+template <MatrixFormat F>
+void verify_planned(const r1::Args& args, unsigned rows, r1::verify_union::Plan* plan, cudaStream_t stream) {
+    if (rows == 1U)
+        check(r1::launch<F, kTop>(args, stream), "single-row control");
+    else
+        check(r1::launch_verify_union<F, kTop>(args, stream, rows, plan), "verify union");
+}
+
+template <MatrixFormat F>
+void check_verify_window(Bench& b, r1::Args route_args, unsigned rows, r1::verify_union::Plan* plan,
+                         const char* routes, std::span<const unsigned> ids = {}) {
+    clear(b.a);
+    clear(b.b);
+    route_args.output = b.a.output;
+    route_args.activation = b.a.activation;
+    verify_single_rows<F>(route_args, rows, nullptr);
+    route_args.output = b.b.output;
+    route_args.activation = b.b.activation;
+    verify_planned<F>(route_args, rows, plan, nullptr);
+    const auto a = snap(b.a), c = snap(b.b);
+    bool plan_equal = true;
+    if (rows > 1U && !ids.empty()) {
+        const auto host = r1::verify_union::build(ids, rows, kTop, kExperts);
+        const auto native = download(plan, 1U).front();
+        plan_equal = native.header.count == host.size() && native.header.rows == rows &&
+                     native.header.top_k == kTop && native.header.reserved == 0U &&
+                     std::memcmp(native.entries, host.data(), host.size() * sizeof(host.front())) == 0;
+    }
+    char detail[100];
+    std::snprintf(detail, sizeof(detail), "%s R=%u routes=%s", name<F>(), rows, routes);
+    verdict("VERIFY_WINDOW", plan_equal && same(a.activation, c.activation) && same(a.output, c.output), detail);
+}
+
+template <MatrixFormat F>
+void run_verify_windows(Bench& b, int iters, bool check_only, const std::vector<std::vector<RouteSample>>& recorded) {
+    using r1::verify_union::max_rows;
+    auto* plan = device<r1::verify_union::Plan>(1U);
+    auto* zero_status = upload(std::vector<unsigned>(max_rows, 0U));
+    auto* weights = upload(std::vector<float>(max_rows * kTop, 0.125F));
+    auto args = args_of(b, b.b);
+    args.failure = zero_status;
+    args.weights = weights;
+    cudaStream_t stream;
+    check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "verify stream");
+    Rng rng{0x413983ULL};
+    for (unsigned rows = 1; rows <= max_rows; ++rows) {
+        std::vector<r1::Args> visits;
+        double panels = 0.0;
+        for (unsigned set = 0; set < kSets; ++set) {
+            const auto ids = ids_of(Shape::distinct, rows, rng);
+            const auto current = std::span(ids).first(rows * kTop);
+            args.ids = upload(ids);
+            visits.push_back(args);
+            panels += static_cast<double>(r1::verify_union::build(current, rows, kTop, kExperts).size());
+            if (set == 0U) check_verify_window<F>(b, args, rows, plan, "uniform", current);
+        }
+        // All rows choose all eight of the same experts. This exercises the CUDA weight tile across passes.
+        const auto hot = ids_of(Shape::hot, rows, rng);
+        args.ids = upload(hot);
+        check_verify_window<F>(b, args, rows, plan, "shared", std::span(hot).first(rows * kTop));
+        check(cudaFree(const_cast<unsigned*>(args.ids)), "free shared ids");
+        if (!check_only && !g_fail) {
+            const auto incumbent = capture(stream, [&] {
+                for (const auto& visit : visits)
+                    check(r1::launch_rows<F, kTop>(visit, stream, rows, kMax), "incumbent");
+            });
+            const auto candidate = capture(stream, [&] {
+                for (const auto& visit : visits) verify_planned<F>(visit, rows, plan, stream);
+            });
+            const auto [rows_us, union_us] = time_pair(stream, incumbent, candidate, visits.size(), iters);
+            panels /= static_cast<double>(visits.size());
+            const double expected = kExperts * (1.0 - std::pow(15.0 / 16.0, static_cast<double>(rows)));
+            const double bytes = panels * static_cast<double>(b.expert_bytes);
+            std::printf("TIME VERIFY_WINDOW %s R=%u distinct=%.2f/%u expected=%.2f rows_us=%.2f union_us=%.2f "
+                        "rows_unique_GBs=%.1f union_unique_GBs=%.1f\n",
+                        name<F>(), rows, panels, rows * kTop, expected, rows_us, union_us,
+                        bytes / (rows_us * 1e3), bytes / (union_us * 1e3));
+        }
+        for (const auto& visit : visits) check(cudaFree(const_cast<unsigned*>(visit.ids)), "free verify ids");
+    }
+
+    const auto repeated = ids_of(Shape::repeated, max_rows, rng);
+    args.ids = upload(repeated);
+    std::vector<unsigned> failed(max_rows, 0U);
+    failed.back() = 1U;
+    auto* status = upload(failed);
+    args.failure = status;
+    check_verify_window<F>(b, args, max_rows, plan, "failed-and-invalid");
+    check(cudaFree(const_cast<unsigned*>(args.ids)), "free repeated ids");
+    check(cudaFree(status), "free failed status");
+
+    args.failure = zero_status;
+    for (const auto& file : recorded) {
+        bool checked = false;
+        for (const auto& sample : file) {
+            if (sample.rows <= 1U || sample.rows > max_rows) continue;
+            auto* sample_ids = upload(sample.ids);
+            auto* sample_weights = upload(sample.weights);
+            args.ids = sample_ids;
+            args.weights = sample_weights;
+            check_verify_window<F>(b, args, sample.rows, plan, "recorded", sample.ids);
+            check(cudaFree(sample_ids), "free recorded ids");
+            check(cudaFree(sample_weights), "free recorded weights");
+            checked = true;
+        }
+        if (!checked) throw std::runtime_error("no recorded verification windows");
+    }
+    check(cudaStreamDestroy(stream), "destroy verify stream");
+    check(cudaFree(weights), "free verify weights");
+    check(cudaFree(zero_status), "free verify status");
+    check(cudaFree(plan), "free verify plan");
+}
+
+template <MatrixFormat F>
+void run(int iters, bool check_only, bool verify_only, const std::vector<std::vector<RouteSample>>& recorded) {
     Bench b = make<F>();
+    if (verify_only) {
+        run_verify_windows<F>(b, iters, check_only, recorded);
+        return;
+    }
     for (const unsigned rows : {1U, 3U}) {
         check_routed<F, SelectionPolicy>(b, rows, false, "selection");
         check_routed<F, AscendingPolicy>(b, rows, false, "ascending");
@@ -648,16 +728,17 @@ void run(int iters, bool check_only, const std::vector<std::vector<RouteSample>>
 
 int main(int argc, char** argv) try {
     int iters = 50;
-    bool check_only = false;
+    bool check_only = false, verify_only = false;
     std::vector<std::vector<RouteSample>> recorded;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--iters") && i + 1 < argc) iters = std::max(1, std::atoi(argv[++i]));
         else if (!std::strcmp(argv[i], "--check-only")) check_only = true;
-        else if (!std::strcmp(argv[i], "--routes") && i + 1 < argc) recorded.push_back(read_routes(argv[++i]));
-        else throw std::invalid_argument("usage: [--iters N] [--check-only] [--routes FILE]...");
+        else if (!std::strcmp(argv[i], "--verify-window-only")) verify_only = true;
+        else if (!std::strcmp(argv[i], "--routes") && i + 1 < argc) recorded.push_back(strix::test::read_routes(argv[++i], kExperts, kTop, kMax, kSets));
+        else throw std::invalid_argument("usage: [--iters N] [--check-only] [--verify-window-only] [--routes FILE]...");
     }
-    run<MatrixFormat::nvfp4>(iters, check_only, recorded);
-    run<MatrixFormat::mxfp8>(iters, check_only, recorded);
+    run<MatrixFormat::nvfp4>(iters, check_only, verify_only, recorded);
+    run<MatrixFormat::mxfp8>(iters, check_only, verify_only, recorded);
     std::printf("RESULT %s\n", g_fail ? "FAIL" : "PASS");
     return g_fail ? 1 : 0;
 } catch (const std::exception& e) {

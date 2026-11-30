@@ -25,7 +25,51 @@ struct Entry {  // trivial (no member initializers): device kernels keep it in _
     std::uint8_t slot[max_rows];  // slot of this expert in row r, no_slot when row r did not choose it
 };
 static_assert(sizeof(Header) == 16U && sizeof(Entry) == 12U);
+struct Plan {
+    Header header;
+    Entry entries[max_assignments];
+};
 inline constexpr std::uint64_t plan_bytes = sizeof(Header) + std::uint64_t{max_assignments} * sizeof(Entry);
+static_assert(sizeof(Plan) == plan_bytes);
+
+#if defined(__HIPCC__) || defined(__CUDACC__)
+#define STRIX_EXPERT_UNION_HD __host__ __device__
+#else
+#define STRIX_EXPERT_UNION_HD
+#endif
+
+// Read one expert's slot map from a window whose inactive assignments use a sentinel outside the expert range.
+// The checked router guarantees one occurrence per row. Each entry can be gathered independently of other entries.
+[[nodiscard]] STRIX_EXPERT_UNION_HD inline Entry collect_entry(const std::uint32_t* ids, std::uint32_t expert,
+                                                              unsigned rows, unsigned top_k) {
+    Entry entry{expert, {}};
+    for (unsigned row = 0; row < max_rows; ++row)
+        entry.slot[row] = no_slot;
+    for (unsigned row = 0; row < rows; ++row) {
+        for (unsigned slot = 0; slot < top_k; ++slot) {
+            if (ids[row * top_k + slot] == expert) {
+                entry.slot[row] = static_cast<std::uint8_t>(slot);
+                break;
+            }
+        }
+    }
+    return entry;
+}
+
+template <unsigned TopK, unsigned Rows = max_rows, unsigned Words>
+STRIX_EXPERT_UNION_HD inline void assignment_mask(const Entry& entry, unsigned (&mask)[Words]) {
+    static_assert(TopK <= max_top_k && Rows <= max_rows && Words * 32U >= Rows * TopK);
+    for (unsigned& word : mask) word = 0U;
+    for (unsigned row = 0; row < Rows; ++row) {
+        const unsigned slot = entry.slot[row];
+        if (slot != no_slot) {
+            const unsigned assignment = row * TopK + slot;
+            mask[assignment / 32U] |= 1U << (assignment % 32U);
+        }
+    }
+}
+
+#undef STRIX_EXPERT_UNION_HD
 
 [[nodiscard]] constexpr bool admits(std::uint32_t rows, std::uint32_t top_k) noexcept {
     return rows >= 1U && rows <= max_rows && top_k >= 1U && top_k <= max_top_k;

@@ -169,13 +169,12 @@ prompts together and each alone and reports EXACT/FAIL with tok/s per concurrenc
 `--prefix-cache-gib 0` turns it off; set the same budget on both ranks). Stores require both ranks to snapshot successfully and each rank to have
 MemAvailable covering the snapshot plus the RAM margin of the load admission (8 GiB, `STRIX_GLM_MEM_MARGIN_GIB`);
 missing memory readings and oversize snapshots refuse the store (counted in `strix_glm_serve_prefix_refused_total`, reason on stderr).
-A full keep makes room before it stages: the lead erases just enough least recently used entries (never one being
-restored) on both ranks for the new snapshot's bound, so retained plus staged bytes stay within the grant and later
-stores replace old entries instead of being refused. The erasure is not undone when the store is then refused (either
-rank's memory floor, a failed snapshot copy): an unsuccessful store into a full keep can lose old entries, never
-tokens or agreement between the ranks' ledgers. A hit restores
-the longest strict prompt-prefix key, then prefills the suffix through the usual chunk scheduler. With MTP,
-the key includes the prompt's first greedy output token and restores at the original prompt frontier.
+When the keep is full, the lead releases enough retained bytes on both ranks before staging. It first releases
+the entry for the same key if present, then the least recently used entries. An entry being restored cannot
+be evicted. Retained plus staged bytes stay within the grant. If a rank then refuses the store because of its
+memory floor, a failed snapshot copy, or different layout, both ranks drop the new snapshot and the old evictions
+stand. A hit restores the longest strict prompt-prefix key and prefills the suffix through the usual chunk scheduler.
+With MTP the key is the prompt's tokens, and the snapshot restores at that frontier.
 The contract is exact trunk restoration and unchanged emitted tokens; MTP rows retain the existing
 chunk scheduling rule. `strix.prefix_cache` reports `hit_tokens`, `prefill_tokens`, and `restore_ms` when
 the cache is on. `--selftest N --selftest-prefix` compares two-turn streams against cleared-cache replays

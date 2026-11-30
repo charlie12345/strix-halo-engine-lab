@@ -867,18 +867,16 @@ private:
         c.prefix_identity = cfg_.prefix_identity;
         c.pflags = (mtp ? kPrefillMtp : 0U) | (reply ? kPrefixReply : 0U);
         c.plen = static_cast<std::uint32_t>(key.size());
-        // A full grant makes room first: LRU entries go on both ranks (rank 1 replays) before either stages, so the
-        // peak (held + staged <= grant) still holds and the keep tracks the live conversations instead of refusing
-        // every store once its first entries fill it. The ranks use the same bound (prefix_prepare) and ledger.
-        // The erasure is final: if the store is then refused (either rank's RAM floor, a failed snapshot copy, a layout
-        // mismatch) both ranks discard it at prefix_commit and the erased entries stay gone. Ledgers stay identical and
-        // no request's tokens change; only those old entries are lost (tests/glm_serve_cpu_tests.cpp
-        // prefix_refusal_after_eviction). A paired preflight would cost an extra round per store whenever the keep is
-        // full, which is the steady state of a busy server, and still could not cover a failed snapshot copy.
-        if constexpr (requires { eng_.prefix_state_bound(rows); }) {
-            const std::uint64_t bound = eng_.prefix_state_bound(rows);
-            if (!prefix_cache_->can_stage(bound, key.size()))
-                for (const auto id : prefix_cache_->room_plan(bound, key.size())) evict_kept(id, false);
+        // Both ranks release the same entries before staging. Erasure is final even when the subsequent
+        // store is refused at either rank's RAM floor, snapshot copy or layout vote.
+        if constexpr (requires { eng_.prefix_state_bound(rows); eng_.state_bytes_upto(slot, rows); }) {
+            std::vector<std::uint64_t> room;
+            try {
+                room = prefix_cache_->room_plan(eng_.prefix_state_bound(rows), PrefixCache::key_of(mtp, c.prefix_identity), key);
+            } catch (...) {
+                // Use the ordinary prepare/refusal path if the optional room plan could not be built.
+            }
+            for (const auto id : room) evict_kept(id, false);
         }
         const auto vote = control_round(c, &key);
         bool ok = vote.at(0) != 0;

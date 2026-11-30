@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <list>
 #include <limits>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -62,10 +63,7 @@ public:
     explicit ConversationKeep(std::uint64_t budget = 0, PrefixBlockHash hash = nullptr);
 
     static std::uint64_t charged_bytes(std::uint64_t payload_bytes, std::size_t key_tokens) noexcept {
-        constexpr auto max = std::numeric_limits<std::uint64_t>::max();
-        if (payload_bytes > max - kEntryOverhead ||
-            key_tokens > (max - kEntryOverhead - payload_bytes) / sizeof(std::uint32_t)) return max;
-        return payload_bytes + key_tokens * sizeof(std::uint32_t) + kEntryOverhead;
+        return checked_charge(payload_bytes, key_tokens).value_or(std::numeric_limits<std::uint64_t>::max());
     }
 
     // Longest kept key that is a strict prefix of `prompt` with frontier < prompt size (hash candidate, then a
@@ -104,11 +102,11 @@ public:
     // go). shrink_plan() brings bytes under a lowered budget. set_budget() only moves the ceiling.
     std::vector<std::uint64_t> reclaim_plan(std::uint64_t target_bytes) const;
     std::vector<std::uint64_t> shrink_plan() const;
-    // Room: ordered LRU victims (never leased) whose erasure lets can_stage(payload_bound, tokens) pass; empty when
-    // nothing needs to go or when even erasing every unleased entry would not make room (never a partial plan).
-    // The lead erases these on every rank before a store, so a full keep replaces its oldest entries instead of
-    // refusing every later store while the grant's peak bound (retained + staged <= budget) still holds.
-    std::vector<std::uint64_t> room_plan(std::uint64_t payload_bound, std::size_t tokens) const;
+    // When staging needs room, prefer the equal-key entry, then the LRU entries. An empty plan means the payload
+    // already fits or there is no complete plan (including when replacement would remove a leased entry).
+    // The caller erases the plan before allocating, on every rank when paired.
+    std::vector<std::uint64_t> room_plan(std::uint64_t payload_bound, const KeepIdentity& identity,
+                                         std::span<const std::uint32_t> ids) const;
     void set_budget(std::uint64_t budget) { budget_ = budget; }
 
     std::uint64_t budget() const { return budget_; }
@@ -118,6 +116,15 @@ public:
     KeepStats stats() const;
 
 private:
+    static std::optional<std::uint64_t> checked_charge(std::uint64_t payload_bytes, std::size_t key_tokens) noexcept {
+        constexpr auto max = std::numeric_limits<std::uint64_t>::max();
+        if (payload_bytes > max - kEntryOverhead ||
+            key_tokens > (max - kEntryOverhead - payload_bytes) / sizeof(std::uint32_t)) return std::nullopt;
+        return payload_bytes + key_tokens * sizeof(std::uint32_t) + kEntryOverhead;
+    }
+    std::optional<std::uint64_t> staging_ceiling(std::uint64_t payload_bound, std::size_t tokens) const;
+    const KeepEntry* find_equal(const KeepIdentity& identity, std::span<const std::uint32_t> ids, std::uint64_t hash) const;
+    bool append_lru_victims(std::uint64_t target_bytes, std::uint64_t skip, std::vector<std::uint64_t>& out) const;
     std::uint64_t key_hash(const KeepIdentity& identity, std::span<const std::uint32_t> ids) const;
     std::uint64_t budget_ = 0, bytes_ = 0;
     PrefixBlockHash hash_;

@@ -248,7 +248,7 @@ public:
             c.ids.insert(c.ids.end(), prompt.begin(), prompt.end());
             c.ids.insert(c.ids.end(), emitted.begin(), emitted.end());  // key: the frontier rows + the pending token
             c.frontier = frontier;
-            if (!reply_->can_stage(bytes, c.ids.size())) { reply_->note_refused(); return 0; }
+            if (!reply_->make_room(bytes, c.identity, c.ids)) { reply_->note_refused(); return 0; }
             auto* stage = staging(bytes);
             engine.export_segments(session, {{0, frontier, stage}}, stage + rows);
             std::vector<std::uint8_t> state(bytes);

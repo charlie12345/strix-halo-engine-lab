@@ -40,16 +40,22 @@ const KeepEntry* ConversationKeep::get(std::uint64_t id) const {
     return nullptr;
 }
 
+std::optional<std::uint64_t> ConversationKeep::staging_ceiling(std::uint64_t payload_bound, std::size_t tokens) const {
+    const auto charge = checked_charge(payload_bound, tokens);
+    const auto pending = pending_bytes();
+    if (payload_bound == 0 || !charge || pending > budget_ || *charge > budget_ - pending) return std::nullopt;
+    return budget_ - pending - *charge;
+}
+
 bool ConversationKeep::can_stage(std::uint64_t payload_bound, std::size_t tokens) const {
-    const auto charge = charged_bytes(payload_bound, tokens);
-    return payload_bound != 0 && charge >= payload_bound && bytes_ <= budget_ &&
-        pending_bytes() <= budget_ - bytes_ && charge <= budget_ - bytes_ - pending_bytes();
+    const auto ceiling = staging_ceiling(payload_bound, tokens);
+    return ceiling && bytes_ <= *ceiling;
 }
 
 bool ConversationKeep::prepare(KeepCandidate c) {
     pending_.clear();
-    const auto bytes = charged_bytes(c.payload_bytes, c.ids.size());
-    if (!budget_ || c.payload_bytes == 0 || c.id == 0 || get(c.id) || bytes > budget_ ||
+    const auto bytes = checked_charge(c.payload_bytes, c.ids.size());
+    if (c.payload_bytes == 0 || c.id == 0 || get(c.id) || !bytes || *bytes > budget_ ||
         static_cast<std::size_t>(c.kind) >= kKeepKinds) {
         ++counters_.refused;
         return false;
@@ -60,18 +66,25 @@ bool ConversationKeep::prepare(KeepCandidate c) {
     e.kind = c.kind;
     e.frontier = c.frontier;
     e.payload_bytes = c.payload_bytes;
-    e.bytes = bytes;
+    e.bytes = *bytes;
     e.hash = key_hash(c.identity, c.ids);
     e.ids = std::move(c.ids);
     pending_.push_back(std::move(e));
     return true;
 }
 
+const KeepEntry* ConversationKeep::find_equal(const KeepIdentity& identity, std::span<const std::uint32_t> ids,
+                                                std::uint64_t hash) const {
+    for (const auto& e : entries_)
+        if (e.hash == hash && e.identity == identity && std::ranges::equal(e.ids, ids)) return &e;
+    return nullptr;
+}
+
 std::uint64_t ConversationKeep::replacement_id() const {
     if (pending_.empty()) return 0;
-    for (const auto& e : entries_)
-        if (e.hash == pending_.front().hash && e.identity == pending_.front().identity && e.ids == pending_.front().ids) return e.id;
-    return 0;
+    const auto& p = pending_.front();
+    const auto* e = find_equal(p.identity, p.ids, p.hash);
+    return e ? e->id : 0;
 }
 
 bool ConversationKeep::victims(std::vector<std::uint64_t>& out) const {
@@ -162,16 +175,22 @@ void ConversationKeep::release(std::uint64_t id) {
     for (auto& e : entries_) if (e.id == id) { if (e.leases) --e.leases; return; }
 }
 
-std::vector<std::uint64_t> ConversationKeep::reclaim_plan(std::uint64_t target_bytes) const {
-    std::vector<std::uint64_t> out;
-    std::uint64_t freed = 0;
+// Unleased victims in eviction order: intermediate marks first, then the other kinds, each in LRU order.
+bool ConversationKeep::append_lru_victims(std::uint64_t target_bytes, std::uint64_t skip,
+                                          std::vector<std::uint64_t>& out) const {
     for (const bool intermediate : {true, false})
         for (const auto& e : entries_) {
-            if (freed >= target_bytes) return out;
-            if (e.leases || intermediate != (e.kind == KeepKind::intermediate)) continue;
+            if (target_bytes == 0) return true;
+            if (e.leases || e.id == skip || intermediate != (e.kind == KeepKind::intermediate)) continue;
             out.push_back(e.id);
-            freed += e.bytes;
+            target_bytes -= std::min(target_bytes, e.bytes);
         }
+    return target_bytes == 0;
+}
+
+std::vector<std::uint64_t> ConversationKeep::reclaim_plan(std::uint64_t target_bytes) const {
+    std::vector<std::uint64_t> out;
+    append_lru_victims(target_bytes, 0, out);
     return out;
 }
 
@@ -179,16 +198,19 @@ std::vector<std::uint64_t> ConversationKeep::shrink_plan() const {
     return bytes_ > budget_ ? reclaim_plan(bytes_ - budget_) : std::vector<std::uint64_t>{};
 }
 
-std::vector<std::uint64_t> ConversationKeep::room_plan(std::uint64_t payload_bound, std::size_t tokens) const {
-    const auto charge = charged_bytes(payload_bound, tokens);
-    if (payload_bound == 0 || charge < payload_bound || pending_bytes() > budget_ || charge > budget_ - pending_bytes())
-        return {};
-    const std::uint64_t keep = budget_ - pending_bytes() - charge;  // retained bytes that still leave room
-    if (bytes_ <= keep) return {};
-    auto plan = reclaim_plan(bytes_ - keep);
-    std::uint64_t freed = 0;
-    for (const auto id : plan) freed += get(id)->bytes;
-    if (bytes_ - freed > keep) return {};
+std::vector<std::uint64_t> ConversationKeep::room_plan(std::uint64_t payload_bound, const KeepIdentity& identity,
+                                                        std::span<const std::uint32_t> ids) const {
+    const auto ceiling = staging_ceiling(payload_bound, ids.size());
+    if (!ceiling || bytes_ <= *ceiling) return {};
+    const auto* replacement = find_equal(identity, ids, key_hash(identity, ids));
+    std::vector<std::uint64_t> plan;
+    auto target = bytes_ - *ceiling;
+    if (replacement) {
+        if (replacement->leases) return {};
+        plan.push_back(replacement->id);
+        target -= std::min(target, replacement->bytes);
+    }
+    if (!append_lru_victims(target, replacement ? replacement->id : 0, plan)) return {};
     return plan;
 }
 

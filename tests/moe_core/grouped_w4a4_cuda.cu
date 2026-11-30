@@ -789,7 +789,7 @@ void ragged_bench() {
     }
 }
 
-void mxfp8_correctness() {
+void mxfp8_correctness(bool time) {
     constexpr unsigned rows = 37U, outputs = 32U, width = 64U, pitch = outputs + 4U;
     constexpr auto order = packed::RowOrder::interleaved_halves;
     std::vector<std::uint8_t> codes(outputs * width), scales(outputs * (width / 32U));
@@ -831,6 +831,14 @@ void mxfp8_correctness() {
         for (unsigned o = outputs; o < pitch; ++o) equal &= out[r * pitch + o] == -10000.0F;
     }
     check(equal, "MXFP8 native, two K32 groups, interleaved rows and distinct scales");
+    if (time) {
+        const float a = median_ms([&] {
+            CK(strix::cuda::core::mma::microscaled::launch<packed::MatrixFormat::mxfp8>(args, nullptr));
+        });
+        const float b = median_ms([&] { CK(strix::cuda::core::grouped_w4a4::launch_mxfp8(args, nullptr)); });
+        std::printf("MXFP8 R%u K%u N%u BF16 %.6f ms native %.6f ms\n",
+                    rows, width, outputs, static_cast<double>(a), static_cast<double>(b));
+    }
     CK(cudaFree(dt));
     CK(cudaFree(dy));
     CK(cudaFree(dx));
@@ -842,14 +850,15 @@ void mxfp8_correctness() {
 
 int main(int argc, char** argv) {
     std::mt19937 rng(20261122U);
+    const bool time = argc > 1 && std::strcmp(argv[1], "--bench") == 0;
     correctness(rng);
-    mxfp8_correctness();
+    mxfp8_correctness(time);
     if (failures != 0) {
         std::printf("grouped_w4a4_cuda: FAIL (%d)\n", failures);
         return 1;
     }
     std::printf("grouped_w4a4_cuda: PASS (quantiser bitwise FP32+BF16, projection ragged tiles K 2304/1152, deterministic)\n");
-    if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) {
+    if (time) {
         bench();
         ragged_bench();
     }

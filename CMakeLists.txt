@@ -236,7 +236,7 @@ endif()
 
 # One TCP stream socket home (POSIX or Winsock) for the framed request/answer wires over a byte stream (DeepSeek's
 # pipeline stages and expert servers): options, gathered writes, bounded exact reads, busy polling, listener, connect.
-add_library(strix_dist_stream STATIC src/dist_stream_socket.cpp)
+add_library(strix_dist_stream STATIC src/dist_stream_socket.cpp src/xport/run_ahead.cpp)
 target_include_directories(strix_dist_stream PUBLIC include)
 target_compile_features(strix_dist_stream PUBLIC cxx_std_20)
 strix_target_warnings(strix_dist_stream)
@@ -6662,7 +6662,7 @@ if(STRIX_ENABLE_HIP_RUNTIME)
     target_compile_features(strix_dist PUBLIC cxx_std_20)
     target_compile_definitions(strix_dist PUBLIC $<$<COMPILE_LANGUAGE:CXX>:__HIP_PLATFORM_AMD__=1>)
     find_package(Threads REQUIRED)
-    target_link_libraries(strix_dist PUBLIC "${STRIX_HIP_RUNTIME_LIBRARY}" Threads::Threads PRIVATE strix_serve)
+    target_link_libraries(strix_dist PUBLIC "${STRIX_HIP_RUNTIME_LIBRARY}" Threads::Threads PRIVATE strix_serve strix_dist_stream)
     strix_target_warnings(strix_dist)
     target_link_libraries(strix_hip_runtime PUBLIC strix_dist)
     add_executable(strix-dist-tcp-probe apps/dist_tcp_probe_main.cpp)

@@ -25,12 +25,10 @@ class RunAheadWake {
 public:
     [[nodiscard]] std::uint64_t snapshot() const noexcept { return epoch_.load(std::memory_order_acquire); }
 
-    void wait(std::uint64_t epoch) const noexcept { epoch_.wait(epoch, std::memory_order_acquire); }
-
-    void signal() noexcept {
-        epoch_.fetch_add(1U, std::memory_order_release);
-        epoch_.notify_one();
-    }
+    // Instantiate wait and notify in the host transport library so HIP
+    // translation units use the configured C++ toolchain's atomic-wait ABI.
+    void wait(std::uint64_t epoch) const noexcept;
+    void signal() noexcept;
 
 private:
     std::atomic<std::uint64_t> epoch_{0};

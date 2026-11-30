@@ -4,7 +4,7 @@ strix_target_warnings(strix_exec)
 
 if(BUILD_TESTING)
     add_executable(strix-exec-run-ahead-tests tests/exec_run_ahead_tests.cpp)
-    target_link_libraries(strix-exec-run-ahead-tests PRIVATE strix_core)
+    target_link_libraries(strix-exec-run-ahead-tests PRIVATE strix_core strix_dist_stream)
     strix_target_warnings(strix-exec-run-ahead-tests)
     add_test(NAME exec_run_ahead_identity COMMAND strix-exec-run-ahead-tests)
     set_tests_properties(exec_run_ahead_identity PROPERTIES LABELS "cpu;plan" TIMEOUT 30)

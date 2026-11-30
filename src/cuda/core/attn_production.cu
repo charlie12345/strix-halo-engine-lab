@@ -104,14 +104,14 @@ __global__ void kv_store_prepared_step_kernel(AttentionDims d, const float* k, c
 __global__ void kv_store_prepared_block_kernel(AttentionDims d, const float* k, const float* v,
                                                __nv_bfloat16* kc, __nv_bfloat16* vc,
                                                const std::uint32_t* position, std::uint32_t rows,
-                                               bool wrapped, std::uint32_t window, unsigned* failure) {
+                                               bool wrapped, std::uint32_t window, bool row_window, unsigned* failure) {
     const auto first = *position;
     constexpr std::uint32_t limit = UINT32_MAX - 65535U;
     if (first > limit - rows) {
         if (failure && blockIdx.x == 0U && blockIdx.y == 0U && threadIdx.x == 0U) atomicOr(failure, 1U);
         return;
     }
-    const auto keys = attn_core::mask::block_range(first, rows, window);
+    const auto keys = attn_core::mask::block_tile_range(first, rows, window, row_window);
     if (wrapped ? keys.end - keys.begin > d.max_positions : keys.end > d.max_positions) {
         if (failure && blockIdx.x == 0U && blockIdx.y == 0U && threadIdx.x == 0U) atomicOr(failure, 1U);
         return;
@@ -799,14 +799,17 @@ __global__ void kv_store_prepared_step_lanes_kernel(AttentionDims d, PreparedBf1
 
 }  // namespace
 
-cudaError_t kv_store_prepared_bf16(const AttentionDims& d, const float* k, const float* v,
-                                   __nv_bfloat16* k_cache, __nv_bfloat16* v_cache, std::uint32_t pos0,
-                                   std::uint32_t rows, bool wrapped, cudaStream_t stream,
-                                   const std::uint32_t* device_position, std::uint32_t retained_window,
-                                   unsigned* failure) {
+static cudaError_t kv_store_prepared_bf16_impl(const AttentionDims& d, const float* k, const float* v,
+                                              __nv_bfloat16* k_cache, __nv_bfloat16* v_cache, std::uint32_t pos0,
+                                              std::uint32_t rows, bool wrapped, cudaStream_t stream,
+                                              const std::uint32_t* device_position, std::uint32_t retained_window,
+                                              bool row_window, unsigned* failure) {
+    // For a device position the admission must cover the largest possible context.
+    // The inclusive per-row window counts the first query, which is already in the block.
     if (!prepared_store_admits(d, k, v, k_cache, v_cache, pos0, rows, wrapped) ||
         (device_position && rows > 1U && wrapped &&
-         (retained_window == 0U || retained_window > d.max_positions - rows))) {
+         (retained_window == 0U ||
+          retained_window - static_cast<unsigned>(row_window) > d.max_positions - rows))) {
         return cudaErrorInvalidValue;
     }
     const device::LaunchGeometry geometry = device::decode_geometry::prepared_kv(d.kv_heads, rows, d.head_dim);
@@ -817,12 +820,21 @@ cudaError_t kv_store_prepared_bf16(const AttentionDims& d, const float* k, const
                                                                     device_position, wrapped);
         else
             kv_store_prepared_block_kernel<<<grid, block, 0, stream>>>(d, k, v, k_cache, v_cache,
-                device_position, rows, wrapped, retained_window, failure);
+                device_position, rows, wrapped, retained_window, row_window, failure);
     } else {
         kv_store_prepared_kernel<<<grid, block, 0, stream>>>(
             d, k, v, k_cache, v_cache, pos0, rows, wrapped);
     }
     return cudaGetLastError();
+}
+
+cudaError_t kv_store_prepared_bf16(const AttentionDims& d, const float* k, const float* v,
+                                   __nv_bfloat16* k_cache, __nv_bfloat16* v_cache, std::uint32_t pos0,
+                                   std::uint32_t rows, bool wrapped, cudaStream_t stream,
+                                   const std::uint32_t* device_position, std::uint32_t retained_window,
+                                   unsigned* failure) {
+    return kv_store_prepared_bf16_impl(d, k, v, k_cache, v_cache, pos0, rows, wrapped, stream,
+                                       device_position, retained_window, false, failure);
 }
 
 template <unsigned Rows>
@@ -852,8 +864,8 @@ cudaError_t append_attention_prepared_bf16(const AttentionDims& d, const Prepare
     if ((device_position && rows > 1U && !prepared.bidirectional) ||
         !can_launch_prepared_bf16_flash(d, prepared, q, k_cache, v_cache, pos0, rows, out, pipe))
         return cudaErrorInvalidValue;
-    auto status = kv_store_prepared_bf16(d, k, v, k_cache, v_cache, pos0, rows, prepared.wrapped, stream,
-                                         device_position, prepared.window, failure);
+    auto status = kv_store_prepared_bf16_impl(d, k, v, k_cache, v_cache, pos0, rows, prepared.wrapped, stream,
+                                              device_position, prepared.window, prepared.row_window, failure);
     if (status != cudaSuccess) return status;
     status = attention_prefill_prepared_bf16(d, prepared, q, k_cache, v_cache, pos0, rows, out, stream, pipe, device_position);
     if (status != cudaSuccess || !failure) return status;

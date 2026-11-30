@@ -78,8 +78,7 @@ struct PreparedBf16Policy {
     __device__ static unsigned position(const Args& a) { return a.first_position; }
     __device__ static unsigned window(const Args& a) { return a.window; }
     __host__ __device__ static mask::Range key_range(const Args& a) requires(Bidirectional) {
-        if constexpr (RowWindow) return mask::block_row_range(a.first_position, a.rows, 0U, a.window);
-        else return mask::block_range(a.first_position, a.rows, a.window);
+        return mask::block_tile_range(a.first_position, a.rows, a.window, RowWindow);
     }
     __device__ static mask::Range row_key_range(const Args& a, unsigned row) requires(RowWindow) {
         return mask::block_row_range(a.first_position, a.rows, row, a.window);

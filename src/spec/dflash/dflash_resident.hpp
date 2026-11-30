@@ -6,7 +6,7 @@
 // target supplies its boundary through a small adapter (the Target concept below): its BF16 dense rows, its embedding
 // table + embedding norm, its head and its committed tap plane. The composition reuses shared device pieces only: the
 // backend's BF16 dense rows, the RMS rows, split-half RoPE, the prepared BF16 attention (bidirectional block + preceding
-// window, attn_core::mask::block_range), SwiGLU, the KV row store. The pieces this drafter adds are pointwise functors
+// window, attn_core::mask::block_row_range), SwiGLU, the KV row store. The pieces this drafter adds are pointwise functors
 // (grouped two-tap convolution, the canonical top-k of the target logits, the selector edge scores and its path), so
 // one body serves CUDA and HIP.
 //
@@ -683,8 +683,8 @@ private:
     device_ops::gpu::Buffer<std::uint32_t> picks_;
     device_ops::gpu::Buffer<float> confidence_{std::size_t{max_drafts()}};
     unsigned projected_ = 0U;
-    // Opt in until device receipts cover proposal fidelity and complete decode.
-    const bool row_window_ = envcfg::flag("STRIX_DFLASH_ROW_WINDOW", false, EnvFlagMatch::exact);
+    // Window 1 leaves no preceding context. A zero fixed window would read the entire prefix.
+    const bool row_window_ = c_.window == 1U || envcfg::flag("STRIX_DFLASH_ROW_WINDOW", false, EnvFlagMatch::exact);
     unsigned completed_failure_ = 0U;
     bool failed_ = false;
 };

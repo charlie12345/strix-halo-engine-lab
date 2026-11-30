@@ -133,9 +133,9 @@ struct PreparedBf16Flash {
     const float* relative_bias = nullptr;  // [query row][query head][backward distance], natural units.
     const float* sinks = nullptr;          // [query row][query head], natural units, zero values.
     std::uint32_t relative_extent = 0;
-    std::uint32_t window = 0;  // Includes the current row. Zero means a full causal prefix.
+    std::uint32_t window = 0;  // Zero retains the full prefix. Causal and per-row masks count the current query.
     bool wrapped = false;     // Cache slot = absolute position % max_positions.
-    bool bidirectional = false;  // Entire block plus window preceding pos0; no bias or sinks.
+    bool bidirectional = false;  // Entire block plus preceding context; no bias or sinks.
     bool row_window = false;     // Bidirectional block with context bounded by each query's inclusive window.
 };
 

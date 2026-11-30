@@ -252,8 +252,7 @@ __device__ __forceinline__ void flash_body(AttentionDims d, const float* q, Grou
     // active, but its pad2 machine code still changed, because every pad2 tile now ends on one unconditional barrier.
     const bool act = SliceValues ? warp < D / VD : static_cast<std::uint32_t>(warp) - wlo < wn && (!Prepared || wrow0 < rows);  // warp-uniform
     static_assert(!RowWindow || Bidirectional);
-    const auto fixed = RowWindow ? attn_core::mask::block_row_range(pos0, rows, 0U, prepared.window)
-                                 : attn_core::mask::block_range(pos0, rows, prepared.window);
+    const auto fixed = attn_core::mask::block_tile_range(pos0, rows, prepared.window, RowWindow);
     std::uint32_t nkeys = Bidirectional ? fixed.end : pos0 + min(rows, row_base + QB);
     std::uint32_t first_key = Bidirectional ? fixed.begin :
         (Prepared ? attn_core::mask::window_lo(pos0 + row_base, prepared.window) : 0U);
@@ -659,8 +658,7 @@ flash_prepared_block_at_position_kernel(AttentionDims d, PreparedBf16Flash prepa
     const auto first = *position;
     constexpr std::uint32_t limit = UINT32_MAX - QB - KT;
     if (first > limit - rows) return;
-    const auto keys = RowWindow ? attn_core::mask::block_row_range(first, rows, 0U, prepared.window)
-                                : attn_core::mask::block_range(first, rows, prepared.window);
+    const auto keys = attn_core::mask::block_tile_range(first, rows, prepared.window, RowWindow);
     if (prepared.wrapped ? keys.end - keys.begin > d.max_positions : keys.end > d.max_positions) return;
     flash_body<LY, true, false, true, ContiguousFlashKeys, false, false, false, false, false, false, RowWindow>(
         d, q, {rows, d.heads, d.head_dim}, nullptr, {}, kc, vc, first, rows, out, tiles, tiles * d.heads, 8U, prepared);
@@ -926,9 +924,9 @@ bool can_launch_prepared_bf16_flash(const AttentionDims& d, const PreparedBf16Fl
     const auto end = pos0 + rows;
     if (prepared.bidirectional && (prepared.relative_bias || prepared.relative_extent || prepared.sinks)) return false;
     if (prepared.row_window && !prepared.bidirectional) return false;
-    const auto begin = prepared.row_window ? attn_core::mask::block_row_range(pos0, rows, 0U, prepared.window).begin :
-        (prepared.bidirectional ? attn_core::mask::block_range(pos0, rows, prepared.window).begin :
-                                  attn_core::mask::window_lo(pos0, prepared.window));
+    const auto begin = prepared.bidirectional
+        ? attn_core::mask::block_tile_range(pos0, rows, prepared.window, prepared.row_window).begin
+        : attn_core::mask::window_lo(pos0, prepared.window);
     return prepared.wrapped ? prepared.window != 0 && d.max_positions >= end - begin : d.max_positions >= end;
 }
 

@@ -18,7 +18,7 @@ namespace strix::attn_core::mask {
 inline constexpr float excluded_score = -std::numeric_limits<float>::infinity();
 
 // Sliding window: keys p - window + 1 .. p; window 0 = full causal.
-STRIX_ATTN_MASK_HD inline unsigned window_lo(unsigned p, unsigned window) { return window && p >= window ? p - window + 1U : 0U; }
+STRIX_ATTN_MASK_HD constexpr unsigned window_lo(unsigned p, unsigned window) { return window && p >= window ? p - window + 1U : 0U; }
 template<class Position>
 STRIX_ATTN_MASK_HD constexpr unsigned window_count(Position p, unsigned window) {
     const auto visible = p + 1U;
@@ -46,9 +46,14 @@ STRIX_ATTN_MASK_HD constexpr Range block_range(unsigned anchor, unsigned rows, u
 // Keep the entire bidirectional block, while its preceding context follows
 // each query's sliding window. The caller admits anchor + rows and row < rows.
 STRIX_ATTN_MASK_HD constexpr Range block_row_range(unsigned anchor, unsigned rows, unsigned row, unsigned window) {
-    const unsigned position = anchor + row;
-    const unsigned lo = window != 0U && position >= window ? position - window + 1U : 0U;
+    const unsigned lo = window_lo(anchor + row, window);
     return {lo < anchor ? lo : anchor, anchor + rows};
+}
+
+// The first query has the earliest lower bound. Its range is the union of
+// all rows' ranges and bounds both the key tiles and the cache they need.
+STRIX_ATTN_MASK_HD constexpr Range block_tile_range(unsigned anchor, unsigned rows, unsigned window, bool row_window) {
+    return row_window ? block_row_range(anchor, rows, 0U, window) : block_range(anchor, rows, window);
 }
 // Per-row key lists: entry j of a list of n is live when j < n; dead entries load entry n - 1 (in bounds, finite)
 // and are masked to -inf (n >= 1).

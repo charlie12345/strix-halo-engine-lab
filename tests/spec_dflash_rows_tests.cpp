@@ -58,18 +58,42 @@ void staged_top_k(const std::vector<float>& logits, unsigned rows, unsigned voca
 
 void test_block_row_window() {
     using strix::attn_core::mask::block_row_range;
+    using strix::attn_core::mask::block_tile_range;
     constexpr unsigned rows = 8U;
-    for (const unsigned anchor : {0U, 3U, 2047U, 2048U, 2049U, 4096U}) {
-        for (const unsigned window : {0U, 1U, 4U, 2048U}) {
+    for (const unsigned anchor : {0U, 3U, 1023U, 1024U, 2047U, 2048U, 2049U, 4096U, 131072U}) {
+        for (const unsigned window : {0U, 1U, 4U, 1024U, 2048U}) {
+            const auto tiles = block_tile_range(anchor, rows, window, true);
+            const auto fixed = block_tile_range(anchor, rows, window, false);
+            const unsigned row_zero_begin = window != 0U && anchor >= window ? anchor - window + 1U : 0U;
+            const unsigned fixed_begin = window != 0U && anchor > window ? anchor - window : 0U;
+            expect(tiles.begin == row_zero_begin && tiles.end == anchor + rows, "tiles cover exactly the first row");
+            expect(fixed.begin == fixed_begin && fixed.end == anchor + rows, "fixed tiles retain the checkpoint window");
             for (unsigned row = 0; row < rows; ++row) {
                 const auto range = block_row_range(anchor, rows, row, window);
+                expect(range.begin >= tiles.begin && range.end == tiles.end, "tile pruning keeps every row's live keys");
                 for (unsigned key = 0; key <= anchor + rows; ++key) {
+                    // Independent membership check for the DFlash host forward.
                     const bool context = key < anchor && (window == 0U || anchor + row - key < window);
                     const bool block = key >= anchor && key < anchor + rows;
                     expect(range.contains(key) == (context || block), "sliding context and full bidirectional block");
                 }
             }
         }
+    }
+    constexpr unsigned window = 2048U;
+    constexpr unsigned anchor = 2U * (window + rows - 1U) - 4U;
+    constexpr auto tiles = block_tile_range(anchor, rows, window, true);
+    constexpr auto legacy = block_tile_range(anchor, rows, window, false);
+    constexpr auto slots = window + rows - 1U;
+    static_assert(tiles.end - tiles.begin == slots);
+    static_assert(legacy.end - legacy.begin == slots + 1U);
+    static_assert(tiles.begin % slots > (tiles.end - 1U) % slots); // the tight ring wraps
+    std::vector<unsigned> ring(slots);
+    for (unsigned key = tiles.begin; key < tiles.end; ++key) ring[key % slots] = key;
+    for (unsigned row = 0; row < rows; ++row) {
+        const auto live = block_row_range(anchor, rows, row, window);
+        for (unsigned key = live.begin; key < live.end; ++key)
+            expect(ring[key % slots] == key, "the first-row tile range sizes a wrapping ring without aliasing");
     }
 }
 

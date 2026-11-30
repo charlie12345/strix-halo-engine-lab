@@ -26,9 +26,10 @@ using Json = strix::serve::Json;
 using Clock = std::chrono::steady_clock;
 constexpr std::string_view prefix = "STRIX_G4_PAIR";
 constexpr std::uint16_t tcp_port = 29873;
-// Session header: {magic, version, prompt rows (0 closes), cut, chunk rows, model identity}, then the prompt ids.
+// Session header: {magic, version, prompt rows (0 closes), cut, chunk rows, model identity, flags}, then the prompt
+// ids. flags bit 0: rank 1 reads the tap rows (a drafter is attached), so the seam carries them (prefill/pair.hpp).
 constexpr std::uint64_t session_magic = 0x4734504149525331ULL; // "G4PAIRS1"
-struct Header { std::uint64_t magic = session_magic, version = 1, rows = 0, cut = 0, chunk = 0, model = 0; };
+struct Header { std::uint64_t magic = session_magic, version = 2, rows = 0, cut = 0, chunk = 0, model = 0, flags = 0; };
 const std::vector<const char*> timeline_columns{"chunk", "d2h-wait", "crc", "wire", "ack-wait", "header-wait", "h2d-wait"};
 double ms(Clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); }
 void add_breakdown(Json& pair_json) {
@@ -57,20 +58,24 @@ struct Session {
     [[nodiscard]] std::uint64_t identity(std::size_t rows) const {
         return pair::layers::fnv(model, std::to_string(cut) + ":" + std::to_string(rows));
     }
-    [[nodiscard]] Header header(std::size_t rows) const { return {session_magic, 1, rows, cut, chunk, model}; }
+    [[nodiscard]] Header header(std::size_t rows, bool taps = false) const {
+        return {session_magic, 2, rows, cut, chunk, model, taps ? 1U : 0U};
+    }
 };
 // The seam pipe of one prompt (the shared pair::Pipe with the Gemma seam validator and HIP staging).
-std::unique_ptr<pair::Pipe> make_pipe(Session& s, std::size_t count, std::uint64_t identity, dist::PipelineTimeline& timeline) {
+std::unique_ptr<pair::Pipe> make_pipe(Session& s, std::size_t count, std::uint64_t identity, dist::PipelineTimeline& timeline,
+                                      std::uint64_t prompt_rows, bool taps) {
     pair::PipeOptions o;
     o.profile_label = "g4-pair-profile";
     o.profile = strix::env_flag_default_off("STRIX_G4_PAIR_PROFILE");
     const auto& config = s.backend.config();
     const auto chunk = s.chunk; const auto cut = s.cut;
-    o.validate = [&config, identity, count, cut, chunk](const pair::PipeHeader& h, std::uint64_t sequence) {
+    const bool seam_taps = taps; // tap rows travel only when rank 1's requests read them (a drafter is attached)
+    o.validate = [&config, identity, count, cut, chunk, prompt_rows, seam_taps](const pair::PipeHeader& h, std::uint64_t sequence) {
         using W = prefill::PairWord;
         if (h[W::magic] != prefill::pair_seam_magic || h[1] != sequence || h[42] != 3U || h[41] != count ||
             h[W::cut] != cut || h[W::identity] != identity || h[W::rows] == 0U || h[W::rows] > chunk ||
-            h[W::bytes] != prefill::pair_seam_bytes(config, cut, unsigned(h[W::rows])))
+            h[W::bytes] != prefill::pair_seam_bytes(config, cut, unsigned(h[W::rows]), h[W::start], prompt_rows, seam_taps))
             throw std::runtime_error("gemma4 pair seam header mismatch (model, profile, cut, prompt or chunk)");
         return std::size_t(h[W::bytes]);
     };
@@ -90,9 +95,10 @@ std::unique_ptr<pair::Pipe> make_pipe(Session& s, std::size_t count, std::uint64
         [&link](bool sending, pair::PipeStaging& staging, std::size_t offset, std::size_t bytes) {
             return link.piece(sending, staging, offset, bytes); });
 }
-void arm_stage(const Session& s, pair::Pipe& pipe, std::uint64_t identity) {
+void arm_stage(const Session& s, pair::Pipe& pipe, std::uint64_t identity, std::uint64_t prompt_rows, bool taps) {
     prefill::pair_stage = {}; prefill::pair_stage.pipe = &pipe; prefill::pair_stage.rank = s.rank;
     prefill::pair_stage.cut = s.cut; prefill::pair_stage.identity = identity;
+    prefill::pair_stage.prompt_rows = prompt_rows; prefill::pair_stage.taps = taps;
 }
 Json pair_json_of(const Session& s, const char* mode, std::size_t count) {
     auto j = Json::object();
@@ -120,7 +126,8 @@ struct PairDecoder::Impl {
     std::size_t count = 0, seen = 0, prompts = 0;
     Clock::time_point started;
     Json last = Json::object();
-    explicit Impl(const Runtime& runtime) : session(runtime, 1U) {}
+    bool taps; // a drafter is attached: its requests may read the tap rows
+    explicit Impl(const Runtime& runtime) : session(runtime, 1U), taps(bool(runtime.drafts)) {}
     bool begin(std::span<const std::uint32_t> prompt) {
         if (pipe) {  // the previous prompt stopped before its last chunk: rank 0 is still sending its seam
             session.link.abort("gemma4 pair prompt abandoned mid-prefill");
@@ -128,13 +135,13 @@ struct PairDecoder::Impl {
         }
         const auto chunks = pair_chunk_count(prompt.size(), session.chunk);
         if (!pipelined(prompt.size(), chunks)) { last = pair_json_of(session, "single", chunks); return false; }
-        pair::layers::send_value(session.link, session.header(prompt.size()));
+        pair::layers::send_value(session.link, session.header(prompt.size(), taps));
         session.link.send(std::as_bytes(prompt));
         const auto identity = session.identity(prompt.size());
         timeline.reset();
         timeline.emplace("g4-prefill", 1U, timeline_columns);
-        pipe = make_pipe(session, chunks, identity, *timeline);
-        arm_stage(session, *pipe, identity);
+        pipe = make_pipe(session, chunks, identity, *timeline, prompt.size(), taps);
+        arm_stage(session, *pipe, identity, prompt.size(), taps);
         count = chunks; seen = 0; ++prompts; started = Clock::now();
         last = pair_json_of(session, "pipeline", chunks);
         return true;
@@ -178,8 +185,9 @@ int run_pair_stage(const Options& options, const Runtime& runtime, std::span<con
     for (;;) {
         Header h;
         pair::layers::receive_value(s.link, h);
-        const auto mine = s.header(h.rows);
-        if (h.magic != mine.magic || h.version != mine.version || h.cut != mine.cut || h.chunk != mine.chunk || h.model != mine.model)
+        const auto mine = s.header(h.rows, h.flags != 0U);
+        if (h.magic != mine.magic || h.version != mine.version || h.cut != mine.cut || h.chunk != mine.chunk || h.model != mine.model ||
+            h.flags > 1U)
             throw std::runtime_error("gemma4 pair session header mismatch (model, profile, cut or chunk)");
         if (!h.rows) break;
         if (h.rows > (1ULL << 24)) throw std::runtime_error("gemma4 pair session prompt length out of range");
@@ -191,8 +199,9 @@ int run_pair_stage(const Options& options, const Runtime& runtime, std::span<con
         if (!pipelined(prompt.size(), count)) throw std::runtime_error("gemma4 pair: announced prompt has nothing to pipeline");
         const auto identity = s.identity(prompt.size());
         dist::PipelineTimeline timeline("g4-prefill", 0U, timeline_columns);
-        auto pipe = make_pipe(s, count, identity, timeline);
-        arm_stage(s, *pipe, identity);
+        const bool taps = h.flags != 0U;
+        auto pipe = make_pipe(s, count, identity, timeline, prompt.size(), taps);
+        arm_stage(s, *pipe, identity, prompt.size(), taps);
         auto pair_json = pair_json_of(s, "pipeline", count);
         // Stage A: the coordinator's chunk schedule for this prompt, layers [0, cut) only. No decode.
         auto state = s.backend.create_stream(std::uint32_t(prompt.size() + options.request.max_tokens));

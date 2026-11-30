@@ -1605,6 +1605,7 @@ private:
         using Role = MiniAttentionProjection;
         a4w4_keys_.clear();
         a4w4_layouts_.clear();
+        a4w4_seals_.clear();
         a4w4_images_.clear();
         a4w4_codes_.clear();
         a4w4_steps_.clear();
@@ -1657,8 +1658,12 @@ private:
             auto& codes = a4w4_codes_.emplace_back(layout.weight_code_bytes());
             auto& steps = a4w4_steps_.emplace_back(layout.weight_step_bytes() / sizeof(float));
             check(ip::enqueue_build_image(source, codes.data(), steps.data(), stream_));
+            // Sealed for unrounded stores: a folded-round call (the output projection under the prepared round fold asks
+            // RoundPolicy::separate) is refused by the class and keeps its BF16 route.
+            const auto seal = ip::seal_of(source, ip::RoundPolicy::none);
             a4w4_layouts_.push_back(layout);
-            a4w4_images_.push_back({codes.data(), steps.data(), layout});
+            a4w4_seals_.push_back(seal);
+            a4w4_images_.push_back({codes.data(), steps.data(), layout, seal});
             widest = std::max(widest, in);
         };
         // The calls of enqueue_prepared_gqa: a local layer projects query, relative, sink, gate, key and value from one
@@ -1683,6 +1688,7 @@ private:
         a4w4_act_base_.emplace(ip::workspace_base_bytes(max_rows_) / sizeof(float));
         a4w4_.keys = a4w4_keys_;
         a4w4_.layouts = a4w4_layouts_;
+        a4w4_.seals = a4w4_seals_;
         a4w4_.images = a4w4_images_;
         a4w4_.workspace = {a4w4_act_codes_->data(), a4w4_act_u_->data(), a4w4_act_base_->data(), max_rows_, widest};
         std::fprintf(stderr, "Inkling dense_a4w4 roles %u images %zu\n", roles, a4w4_images_.size());
@@ -1960,6 +1966,7 @@ private:
     std::deque<mini_gpu::Buffer<float>> a4w4_steps_;
     std::vector<core::iu4a4_projections::SegmentKey> a4w4_keys_;
     std::vector<core::iu4a4_projections::Layout> a4w4_layouts_;
+    std::vector<core::iu4a4_projections::Seal> a4w4_seals_;
     std::vector<core::iu4a4_projections::Image> a4w4_images_;
     std::optional<mini_gpu::Buffer<std::uint8_t>> a4w4_act_codes_;
     std::optional<mini_gpu::Buffer<std::uint32_t>> a4w4_act_u_;

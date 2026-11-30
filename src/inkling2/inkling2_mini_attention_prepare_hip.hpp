@@ -183,6 +183,7 @@ struct MiniPreparedHipImageProjectedBackend : MiniPreparedHipImageBackend {
 struct MiniHipDenseA4w4 {
     std::span<const core::iu4a4_projections::SegmentKey> keys;
     std::span<const core::iu4a4_projections::Layout> layouts;
+    std::span<const core::iu4a4_projections::Seal> seals;
     std::span<const core::iu4a4_projections::Image> images;
     core::iu4a4_projections::Workspace workspace{};
     unsigned min_rows = 2U;
@@ -260,7 +261,8 @@ private:
                      unsigned (&index)[core::iu4a4_projections::kMaxSegments]) const {
         namespace ip = core::iu4a4_projections;
         if (!a4w4 || rows < a4w4->min_rows || views.empty() || views.size() > kMaxCall) return ip::kNoImage;
-        const unsigned image = ip::match_call<MiniAttentionLinear>(a4w4->keys, a4w4->layouts, views, index);
+        const unsigned image = ip::match_call<MiniAttentionLinear>(a4w4->keys, a4w4->layouts, a4w4->seals, width,
+            static_cast<unsigned>(core::iu4a4_rot::WeightRule::amax), views, index);
         if (image == ip::kNoImage || image >= a4w4->images.size() || a4w4->layouts[image].in != width ||
             !ip::admits(a4w4->images[image], rows, a4w4->workspace, false))
             return ip::kNoImage;

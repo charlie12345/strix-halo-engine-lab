@@ -343,7 +343,8 @@ cudaError_t project_observed(cudaStream_t stream, const Site& site, std::uint32_
                     std::uint32_t pitch) {
     if (!rows) return cudaSuccess;
     if (site.width == 0U || site.width % 64U != 0U || site.segments == 0U || site.segments > kMaxSegments || pitch < rows ||
-        (reinterpret_cast<std::uintptr_t>(codes) & 15U) != 0U)
+        !codes || !deltas || (reinterpret_cast<std::uintptr_t>(codes) & 15U) != 0U ||
+        reinterpret_cast<std::uintptr_t>(deltas) % alignof(float) != 0U)
         return cudaErrorInvalidValue;
     if (site.store == Store::bf16_gated && !site.gate) return cudaErrorInvalidValue;
     KSite k{};

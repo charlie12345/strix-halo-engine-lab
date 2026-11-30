@@ -948,6 +948,11 @@ void SpecStats::record(const Outcome& o, std::uint32_t emitted_this_pass) {
     source_accepted[s] += std::min(o.accepted, o.proposed);
     const auto proposed = std::min(o.proposed, max_proposal);
     const auto prefix = prefix_acceptance(proposed, o.accepted, o.prefix_censored);
+    if (o.proposed > 0U) {
+        ++verify_passes;
+        verify_emitted += emitted_this_pass;
+        ++accepted_per_verify[std::min(o.accepted, proposed)];
+    }
     for (std::uint32_t d = 0; d < proposed; ++d) ++depth_proposed[d];
     for (std::size_t d = 0; d < prefix.tested; ++d) {
         ++depth_offered[d];
@@ -1011,6 +1016,13 @@ std::string SpecStats::json() const {
     const auto num = [&](double v) { std::snprintf(b, sizeof b, "%.6g", v); return std::string(b); };
     j += "{\"passes\":" + std::to_string(passes) + ",\"emitted\":" + std::to_string(emitted);
     j += ",\"tokens_per_pass\":" + num(passes ? double(emitted) / double(passes) : 0.0);
+    j += ",\"verify_passes\":" + std::to_string(verify_passes);
+    j += ",\"tokens_per_verify\":" + num(verify_passes ? double(verify_emitted) / double(verify_passes) : 0.0);
+    j += ",\"accepted_per_verify\":[";
+    std::size_t most = accepted_per_verify.size();
+    while (most > 1U && accepted_per_verify[most - 1U] == 0U) --most;
+    for (std::size_t a = 0; a < most; ++a) j += (a ? "," : "") + std::to_string(accepted_per_verify[a]);
+    j += "]";
     j += ",\"sources\":{";
     for (std::size_t s = 0; s < source_count; ++s) {
         j += std::string(s ? "," : "") + "\"" + source_name(Source(s)) + "\":{\"passes\":" +

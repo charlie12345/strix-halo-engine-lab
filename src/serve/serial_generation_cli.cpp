@@ -785,17 +785,23 @@ void run_serial_generation(const std::string& checkpoint, SerialGenerationOption
         const auto& stats = drafter ? drafter->stats() : empty;
         const auto sum = [](const auto& counts) { return std::accumulate(counts.begin(), counts.end(), std::uint64_t{}); };
         std::uint64_t accepted = sum(stats.source_accepted), drafted = sum(stats.source_proposed),
-                      draft_passes = stats.passes - stats.source_passes[static_cast<std::size_t>(spec::Source::serial)];
+                      draft_passes = stats.passes - stats.source_passes[static_cast<std::size_t>(spec::Source::serial)],
+                      verify_passes = stats.verify_passes, verify_emitted = stats.verify_emitted;
         for (const auto& arm : arm_drafters) {  // several drafters: the counts of every arm's own passes
             const auto& own = arm->stats();
             accepted += sum(own.source_accepted);
             drafted += sum(own.source_proposed);
             draft_passes += own.passes - own.source_passes[static_cast<std::size_t>(spec::Source::serial)];
+            verify_passes += own.verify_passes;
+            verify_emitted += own.verify_emitted;
         }
+        // tokens_per_verify: ids emitted per pass that verified at least one draft (accepted drafts + the target's id).
         out << "speculation mode " << speculation_name(options.speculation)
             << " acceptance " << accepted << '/' << drafted << " draft_passes " << draft_passes
             << " mean_accepted_length "
-            << (draft_passes ? static_cast<double>(accepted) / static_cast<double>(draft_passes) : 0.0) << '\n';
+            << (draft_passes ? static_cast<double>(accepted) / static_cast<double>(draft_passes) : 0.0)
+            << " tokens_per_verify "
+            << (verify_passes ? static_cast<double>(verify_emitted) / static_cast<double>(verify_passes) : 0.0) << '\n';
         if (drafter) out << stats.line() << '\n';
         for (const auto& arm : arm_drafters) out << arm->stats().line() << '\n';
         if (!selector_receipt.empty()) out << selector_receipt << '\n';

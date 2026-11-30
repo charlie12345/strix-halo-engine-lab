@@ -337,6 +337,38 @@ void arbiter_tests() {
     st.lookup_time(500.0);
     SP_CHECK(st.lookup_us_quantile(0.5) <= 4.0 && st.lookup_us_quantile(0.999) >= 256.0, "lookup quantiles");
     SP_CHECK(st.json().find("\"lookup_us\":{\"count\":100") != std::string::npos, "lookup_us json");
+
+    // Stats: accepted drafts per verify pass. A serial pass (nothing proposed) is not a verify pass; a verify pass
+    // emits its accepted drafts plus the target's id (correction or bonus).
+    {
+        sp::SpecStats vs;
+        sp::Outcome serial;
+        serial.source = sp::Source::serial;
+        serial.rows = 1;
+        vs.record(serial, 1U);
+        sp::Outcome full;  // 4 drafts, all accepted: 4 + bonus
+        full.source = sp::Source::model;
+        full.proposed = 4;
+        full.accepted = 4;
+        full.rows = 5;
+        vs.record(full, 5U);
+        sp::Outcome miss = full;  // first draft rejected: the correction only
+        miss.accepted = 0;
+        vs.record(miss, 1U);
+        sp::Outcome part = full;  // two accepted: 2 + correction
+        part.accepted = 2;
+        vs.record(part, 3U);
+        SP_CHECK(vs.passes == 4U && vs.verify_passes == 3U && vs.verify_emitted == 9U, "verify pass counts");
+        SP_CHECK(vs.accepted_per_verify[0] == 1U && vs.accepted_per_verify[2] == 1U && vs.accepted_per_verify[4] == 1U,
+                 "accepted per verify histogram");
+        const auto j = vs.json();
+        SP_CHECK(j.find("\"verify_passes\":3,\"tokens_per_verify\":3,\"accepted_per_verify\":[1,0,1,0,1]") !=
+                     std::string::npos, "verify receipt: %s", j.c_str());
+        SP_CHECK(j.find("\"tokens_per_pass\":2.5") != std::string::npos, "tokens_per_pass keeps serial passes: %s",
+                 j.c_str());
+        SP_CHECK(sp::SpecStats{}.json().find("\"verify_passes\":0,\"tokens_per_verify\":0,\"accepted_per_verify\":[0]") !=
+                     std::string::npos, "empty verify receipt");
+    }
 }
 // One chat copying its prompt, priced like the DeepSeek pair (verify 28.6 ms + 5.5 ms per extra row) against a black-box
 // learned drafter with the same committed tokens per pass as a perfect copy window of `model_rows` and a 9.6 ms draft:

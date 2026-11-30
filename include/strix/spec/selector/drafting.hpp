@@ -370,6 +370,11 @@ struct SpecStats {
     std::array<std::uint64_t, source_count> source_passes{}, source_proposed{}, source_accepted{};
     // depth_offered is the historical name for comparable positions (accepted + first mismatch).
     std::array<std::uint64_t, max_proposal> depth_proposed{}, depth_offered{}, depth_accepted{};  // [d-1]
+    // Verify passes (passes that proposed at least one draft, any source), their emitted ids (accepted drafts + the
+    // correction / bonus id) and the histogram of accepted drafts per verify pass ([a], a = 0 .. max_proposal). The
+    // receipt's tokens_per_verify = verify_emitted / verify_passes excludes serial passes (tokens_per_pass counts them).
+    std::uint64_t verify_passes = 0, verify_emitted = 0;
+    std::array<std::uint64_t, max_proposal + 1> accepted_per_verify{};
     std::vector<std::uint64_t> rows_passes;   // [rows]
     std::vector<double> rows_ms;              // [rows] summed verify wall
     std::vector<double> rows_first_ms;        // [rows] wall of the first pass of the width (may carry one-time work)

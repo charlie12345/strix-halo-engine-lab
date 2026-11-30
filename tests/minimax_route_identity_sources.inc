@@ -243,7 +243,7 @@
 {"src/moe_core/dense_a8_small.inc", 0xfbe4238d39f9fcb5ULL},
 {"src/moe_core/dense_a8_small_layout.hpp", 0x61bf1cc95aac0b4aULL},
 {"src/moe_core/device_grouped_plan.hpp", 0xbef3206b9004fd5bULL},
-{"src/moe_core/device_plan.hpp", 0x0b74d631dd6a2410ULL},
+{"src/moe_core/device_plan.hpp", 0x84ed641968ca3a74ULL},
 {"src/moe_core/device_plan_index.hpp", 0xd7eeb9ff8344098cULL},
 {"src/moe_core/exl3_lane_window.hpp", 0x885875a408b04391ULL},
 {"src/moe_core/exl3_trellis.hpp", 0x527b1af487b2a7c9ULL},

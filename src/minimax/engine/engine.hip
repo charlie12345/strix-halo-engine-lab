@@ -40,6 +40,7 @@
 #include "minimax/moe/mmx_moe.hpp"
 #include "minimax/moe/mmx_prefill.hpp"
 #include "moe_core/grouped_policy.hpp"
+#include "moe_core/route_tap_hip.hpp"
 #include "minimax/rtxpf/fp32_identity.hpp"
 #include "minimax/engine/mm_defaults.hpp"
 #include "strix/deploy/device.hpp"
@@ -604,6 +605,8 @@ struct Engine::Impl {
     float *h = nullptr, *hn = nullptr, *q = nullptr, *k = nullptr, *v = nullptr, *iq = nullptr, *ik = nullptr, *attn = nullptr,
           *big1 = nullptr, *big2 = nullptr, *xe = nullptr, *ye = nullptr, *part = nullptr, *remote = nullptr, *logits = nullptr,
           *scores = nullptr, *partial = nullptr, *wts4_d = nullptr;
+    std::uint32_t* route_tap_ids_d = nullptr;  // decode route tap scratch (lazy; only with a STRIX_MOE_ROUTES_* switch)
+    float* route_tap_w_d = nullptr;
     // routes of the current call: [ids n x 4][weights n x 4] (post-exchange output), and the per-expert packing
     // [rows (n x 4)][weights (n x 4)], each moved with ONE pinned copy per MoE layer
     std::uint32_t *route_d = nullptr, *route_h = nullptr, *pack_d = nullptr, *pack_h = nullptr;
@@ -2138,6 +2141,8 @@ struct Engine::Impl {
             stage_attn(L, n, rows, slot, pos0, out);
             const bool own_router = moe_opt && gemv;  // enqueue_moe routes itself (same route_row bits)
             exchange_post(n, L, 0, out, y.w_post, own_router ? nullptr : y.wr, y.wb);
+            // FAST gate v2 route tap (shared STRIX_MOE_ROUTES_OUT / _IN / _ROUTE_NULL / _ROUTE_STATS; inactive: no copy)
+            if (y.moe && !own_router) strix::moe_core::route_tap(L, static_cast<std::uint32_t>(n), kTopE, kExperts, ids_d, wts4_d, nullptr);
             tmark(tmark_at(L, 3));
             if (tracing() && y.moe && !own_router)  // the post-exchange router's ids (G4 chain)
                 hip_ok(hipMemcpyAsync(trace_ids_d + std::size_t{L} * kMaxStepRows * kTopE, ids_d, n * kTopE * 4,
@@ -2640,6 +2645,25 @@ struct Engine::Impl {
                         mv.pub_head = xb_head_pt;
                         xb_split = true;
                     }
+                }
+                if (strix::moe_core::route_tap_active()) {
+                    // Route tap (opt-in diagnostic): the fused decode router has no hook, so a first pass writes this call's
+                    // ids and weights to scratch (no publish, same router bits), the tap records / replays / nudges them,
+                    // and the real pass runs on them as controlled routes. Pass 1's out is fully overwritten by pass 2.
+                    if (route_tap_ids_d == nullptr) {
+                        route_tap_ids_d = dalloc<std::uint32_t>(std::size_t{kMaxStepRows} * kTopE);
+                        route_tap_w_d = dalloc<float>(std::size_t{kMaxStepRows} * kTopE);
+                    }
+                    mmoe::MoeView probe = mv;
+                    probe.pub = {};
+                    probe.pub_head = {};
+                    probe.split = false;
+                    probe.ids = route_tap_ids_d;
+                    probe.weights = route_tap_w_d;
+                    mmoe::enqueue_moe(probe, nullptr);
+                    strix::moe_core::route_tap(L, static_cast<std::uint32_t>(n), kTopE, kExperts, route_tap_ids_d, route_tap_w_d, nullptr);
+                    mv.controlled_ids = route_tap_ids_d;
+                    mv.controlled_weights = route_tap_w_d;
                 }
                 mmoe::enqueue_moe(mv, nullptr);
             } else if (f32) {  // prefill in the FP32 identity: host routes, grouped experts + shared, fixed-order combine
@@ -3487,6 +3511,7 @@ struct Engine::Impl {
                 const auto view = recv(c);
                 if (tl) tl->mark("attention-post-router", true);
                 post_view(N[c], view, y.w_post, y.wr, y.wb);
+                if (y.moe) strix::moe_core::route_tap(L, static_cast<std::uint32_t>(N[c]), kTopE, kExperts, ids_d, wts4_d, nullptr);
                 last_read(c);
                 if (tl) tl->mark("attention-post-router", false);
             };

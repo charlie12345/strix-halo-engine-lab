@@ -552,6 +552,21 @@ public:
     // The decode expert form this decoder was built with (packed or grouped), for receipts and fixtures.
     [[nodiscard]] bool packed_decode() const noexcept { return backend_.packed_decode(); }
 
+    // FixedKvCohort leases the decoder's one workspace. A prompt call may
+    // span multiple physical chunks, each using the same scratch. Slots own
+    // their KV, convolution history and verify tapes.
+    [[nodiscard]] unsigned prefill_scratch_capacity() const noexcept { return prefill_rows_ + tail_rows_; }
+    [[nodiscard]] std::size_t prefill_scratch_rows(std::size_t tokens) const noexcept {
+        return std::min(tokens, std::size_t{prefill_scratch_capacity()});
+    }
+    [[nodiscard]] bool prefill_scratch_ready() const {
+        // Successful prefills already synchronize before committing. This
+        // fence also covers failure after queueing work, such as a slot reset
+        // followed by a validation failure before the first chunk ran.
+        mini_gpu::synchronize(stream_.get());
+        return true;
+    }
+
     // Held-back served prefill (the incumbent served route): a lane's prompt rows by greedy chunks with no score row; the
     // cohort holds back the last prompt token and decodes it as the lane's first decode row.
     void prefill_slot(unsigned slot, std::span<const unsigned> ids, bool first) {

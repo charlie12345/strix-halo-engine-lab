@@ -1683,6 +1683,10 @@ void enqueue_window(const Request& request,std::span<const Bindings> rows,const 
     hip_check(hipGetLastError(),"A8 window shared integer down");
 }
 PrefillKernelForm prefill_kernel_form(const Request& request,unsigned down_type,int form) {
+    const auto& shape=request.shape;
+    if(form==kquant_gate_a8_form&&kquant_gate_a8_supported(shape.hidden,shape.rows,shape.experts,shape.top_k,
+        shape.logical_rows,request.gate_type,request.up_type,down_type))
+        return kquant_down_uses_a8(down_type) ? PrefillKernelForm::iu8_wmma : PrefillKernelForm::iu8_gate_f16_down;
     const bool q20=gsq_a8::gate_type(request.gate_type);
     // STRIX_PREFILL_MOE_WMMA=0/1: dot4 or iu8 WMMA kernels (bit-identical results; default WMMA).
     static const int wmma_env=strix::envcfg::integer("STRIX_PREFILL_MOE_WMMA", -1);
@@ -1767,7 +1771,11 @@ static void enqueue_prefill_kquant(const Request& request,const PrefillRows& row
        std::isnan(request.swiglu_limit)||(clamp&&!(request.swiglu_limit>0.0F))||clear_words>shape.hidden)
         throw std::invalid_argument("A8 prefill K-quant envelope geometry is invalid");
     if(request.input!=InputKind::bf16)throw std::invalid_argument("A8 prefill K-quant envelope requires BF16 input rows");
-    if(form!=3)throw std::invalid_argument("A8 prefill K-quant envelope runs the FP16 profile form only (form 3)");
+    const bool gate_a8=form==kquant_gate_a8_form;
+    if(form!=3&&!gate_a8)throw std::invalid_argument("A8 prefill K-quant envelope: unsupported form");
+    if(gate_a8&&!kquant_gate_a8_supported(shape.hidden,shape.rows,shape.experts,shape.top_k,count,
+        request.gate_type,request.up_type,down_type))
+        throw std::invalid_argument("A8 prefill K-quant envelope: unsupported A8 gate/up geometry");
     if(rows.route_bf16||rows.route_i8||prefill_route_prune_state().active())
         throw std::invalid_argument("A8 prefill K-quant envelope: route BF16 / I8 and route prune are not qualified here");
     if(prefill_route()!=0U||prefill_core2()!=0U||prefill_small()!=0U||direct_b_requested()||prefill_tiers()!=0) {
@@ -1779,9 +1787,11 @@ static void enqueue_prefill_kquant(const Request& request,const PrefillRows& row
     // operand image once; the K-quant down stages it as a copy. Needs the image reserved for this width
     // (reserve_prefill_pools(rows, I)); otherwise the plain down runs (witness). Same bits either way.
     const std::uint64_t image_halves=static_cast<std::uint64_t>(count)*shape.top_k*shape.rows;
-    const bool da16=prefill_da16_kquant()&&da16_image_width()>=shape.rows&&
+    const bool down_a8=gate_a8&&kquant_down_uses_a8(down_type);
+    const bool want_da16=!gate_a8&&prefill_da16_kquant();
+    const bool da16=want_da16&&da16_image_width()>=shape.rows&&
         image_halves*2U<=da16_image_bytes()&&shape.rows%64U==0U;
-    if(prefill_da16_kquant()&&!da16) {
+    if(want_da16&&!da16) {
         static const bool witness=[]{std::fprintf(stderr,"qpf2k MoE K-quant envelope: DA16 image not reserved for this width "
             "(reserve_prefill_pools(rows, I)): plain down\n");return true;}();
         (void)witness;
@@ -1793,9 +1803,17 @@ static void enqueue_prefill_kquant(const Request& request,const PrefillRows& row
         using Tile=F16Tile<Tune>;
         constexpr unsigned Threads=Tile::Threads,Outs=Tile::Columns/2U,cap=Tile::Batch;
         prefill_last_tune_value()=Tune;
-        uint4* a16=f16_prefill_a16();
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, f16_prefill_prologue,dim3(count),dim3(256),0,stream,rows,shape.hidden,shape.top_k,shape.experts,clear_words,a16);
-        hip_check(hipGetLastError(),"FP16 prefill prologue (K-quant envelope)");
+        uint4* a16=nullptr;
+        if(gate_a8) {
+            enqueue_prefill_prologue(request,rows,count,clear_words,stream,true);
+            if(!down_a8)
+                hip_check(hipMemset2DAsync(rows.down_sums.base,rows.down_sums.stride,0,shape.top_k*sizeof(unsigned),count,stream),
+                    "A8 prefill K-quant down maxima clear");
+        } else {
+            a16=f16_prefill_a16();
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, f16_prefill_prologue,dim3(count),dim3(256),0,stream,rows,shape.hidden,shape.top_k,shape.experts,clear_words,a16);
+            hip_check(hipGetLastError(),"FP16 prefill prologue (K-quant envelope)");
+        }
         const unsigned blocks=PrefillCsrPlan::blocks_for(count,shape.top_k);
         if(blocks==0U||blocks>csr_mw_blocks_max())
             throw std::invalid_argument("qpf2k CSR multi-CTA block count out of range (K-quant envelope: reserve ceil(rows * top_k / 10) pool rows)");
@@ -1812,7 +1830,16 @@ static void enqueue_prefill_kquant(const Request& request,const PrefillRows& row
             arrive=da16_counters();image=da16_image();
             hip_check(hipMemsetAsync(arrive,0,static_cast<std::size_t>(batches)*sizeof(unsigned),stream),"K-quant envelope DA16 counters clear");
         }
-        if(da16&&clamp) {
+        if(gate_a8) {
+            constexpr unsigned Waves=8U,Columns=8U*Waves;
+            const dim3 grid(batches,shape.rows/Columns,cap/wmma_batch);
+            const auto project=[&]<bool FloatDown>() {
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_wmma<false,Waves,true,FloatDown>),grid,dim3(32U*Waves),0,stream,
+                    gate,up,rows,shape.hidden,shape.rows,request.swiglu_limit);
+            };
+            if(down_a8)project.template operator()<false>();
+            else project.template operator()<true>();
+        } else if(da16&&clamp) {
             prefill_resources<project_prefill_f16x_clamped_da16<Tune>,Threads>("gate_up_q4k_clamped_da16",Tune);
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_f16x_clamped_da16<Tune>),project_grid,dim3(Threads),0,stream,
                 gate,up,rows,shape.hidden,shape.rows,a16,arrive,image,request.swiglu_limit);
@@ -1833,6 +1860,18 @@ static void enqueue_prefill_kquant(const Request& request,const PrefillRows& row
         }
         hip_check(hipGetLastError(),"FP16 prefill WMMA gate/up projection (K-quant envelope)");
         prefill_stage_reached(2U,stream);
+        if(down_a8) {
+            constexpr unsigned Waves=8U,Columns=16U*Waves;
+            const dim3 grid(batches,shape.hidden/Columns,cap/wmma_batch);
+            const auto down=[&]<bool Round>() {
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(down_prefill_wmma<false,Waves,true,Round>),grid,dim3(32U*Waves),0,stream,
+                    down_weights,rows,shape.hidden,shape.rows);
+            };
+            if(rows.rawdots_bf16)down.template operator()<true>();
+            else down.template operator()<false>();
+            hip_check(hipGetLastError(),"A8 prefill WMMA Q4_K down");
+            return;
+        }
         // rows.rawdots_bf16: the same kernel stores each raw slot dot once-rounded to BF16 (the caller's epilogue pass goes).
         const auto down=[&]<unsigned Type,bool Round>(const char* name) {
             if(da16) {
@@ -1864,7 +1903,7 @@ void enqueue_prefill(const Request& request,const PrefillRows& rows,unsigned cou
     prefill_certificate_flag()=false;prefill_tiers_flag()=0;prefill_down_lds_flag()=false;
     prefill_fused_flag()=false;prefill_da16_flag()=false;prefill_tile64_flag()=false;prefill_small_flag()=false;prefill_clear_skipped_flag()=false;
     // K-quant down, top_k > 10, expert rows > 640 or a SwiGLU clamp: the K-quant envelope (plain f16x schedule).
-    if(down_type==12U||down_type==14U||request.shape.top_k>10U||request.shape.rows>max_rows||std::isfinite(request.swiglu_limit)) {
+    if(form==kquant_gate_a8_form||down_type==12U||down_type==14U||request.shape.top_k>10U||request.shape.rows>max_rows||std::isfinite(request.swiglu_limit)) {
         enqueue_prefill_kquant(request,rows,count,clear_words,gate,up,down_type,down_weights,stream,form);
         return;
     }
@@ -2402,9 +2441,9 @@ void enqueue_prefill(const Request& request,const PrefillRows& rows,unsigned cou
         }
         const dim3 project_grid(batches,request.shape.rows/(8U*project_waves));
         if(q5k)STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_wmma<true,project_waves>),project_grid,dim3(32U*project_waves),0,stream,
-            gate,up,rows,request.shape.hidden,request.shape.rows);
+            gate,up,rows,request.shape.hidden,request.shape.rows,0.0F);
         else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_wmma<false,project_waves>),project_grid,dim3(32U*project_waves),0,stream,
-            gate,up,rows,request.shape.hidden,request.shape.rows);
+            gate,up,rows,request.shape.hidden,request.shape.rows,0.0F);
         hip_check(hipGetLastError(),"A8 prefill WMMA gate/up projection");
         const dim3 down_grid(batches,request.shape.hidden/(16U*down_waves));
         if(down_type==7U)STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(down_prefill_wmma<true,down_waves>),down_grid,dim3(32U*down_waves),0,

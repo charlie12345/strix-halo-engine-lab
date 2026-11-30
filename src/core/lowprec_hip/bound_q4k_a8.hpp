@@ -158,13 +158,20 @@ __device__ __forceinline__ void gate_up_chains(const unsigned char* w,const Wmma
 }
 // Gate/up of one CSR batch (<= 16 assignments) for Waves/2 16-output tiles: wave w runs matrix
 // w%2 (gate, up) of tile w/2. Grid x = batch, y = output tile.
-template<bool Q5K,unsigned Waves>
+template<bool Q5K,unsigned Waves,bool KQuantBatch=false,bool FloatDown=false>
 __global__ __launch_bounds__(32U*Waves) void project_prefill_wmma(const unsigned char* gate,const unsigned char* up,PrefillRows view,
-    unsigned hidden,unsigned outputs) {
+    unsigned hidden,unsigned outputs,float swiglu_limit) {
     constexpr unsigned Outs=8U*Waves,Groups=max_hidden/32U;
     const auto& csr=view.csr;
     if((csr.summary[0]&~projection_nonfinite)||blockIdx.x>=csr.summary[2])return;
-    const auto begin=csr.begins[blockIdx.x],count=csr.begins[blockIdx.x+1U]-begin,expert=csr.experts[blockIdx.x];
+    unsigned begin=csr.begins[blockIdx.x],count=csr.begins[blockIdx.x+1U]-begin;
+    const unsigned expert=csr.experts[blockIdx.x];
+    if constexpr(KQuantBatch) {
+        const unsigned first=blockIdx.z*wmma_batch;
+        if(first>=count)return;
+        begin+=first;
+        count=min(count-first,wmma_batch);
+    }
     __shared__ union { WmmaRowsStage<Groups> s; float tile[2][wmma_batch][Outs]; } lds;
     __shared__ unsigned row_of[wmma_batch],slot_of[wmma_batch];
     if(threadIdx.x<wmma_batch&&threadIdx.x<count){row_of[threadIdx.x]=csr.rows[begin+threadIdx.x];slot_of[threadIdx.x]=csr.slots[begin+threadIdx.x];}
@@ -193,21 +200,39 @@ __global__ __launch_bounds__(32U*Waves) void project_prefill_wmma(const unsigned
         float* output=at(view.output,r);
         const unsigned feature=tile_index*32U+lane,at_slot=slot*2U*outputs+feature;
         const float g=lds.tile[0][a][32U*quad+lane],u=lds.tile[1][a][32U*quad+lane];
-        const float hv=(g/(1.0F+expf(-g)))*u;
-        output[at_slot+outputs]=u;
-        const unsigned bad=static_cast<unsigned>(__ballot(!isfinite(g)||!isfinite(u)||!isfinite(hv)));
-        if(bad!=0){output[at_slot]=g;if(lane==0){atomicOr(at(view.status,r),projection_nonfinite);atomicOr(csr.summary,projection_nonfinite);}continue;}
-        float x=fabsf(hv);
-        for(int stride=16;stride!=0;stride/=2) x=fmaxf(x,strix::qwen_dpp::xor32(x, stride));
-        const bool tiny=x>0.0F && x<0x1p-119F;
-        const float delta=x==0.0F || tiny?1.0F:divide_rne(x,127.0F);
-        const float rounded=tiny?0.0F:rintf(divide_rne(hv,delta));
-        const int code=static_cast<int>(fminf(127.0F,fmaxf(-127.0F,rounded)));
-        int sum=code;
-        for(int stride=16;stride!=0;stride/=2) sum+=strix::qwen_dpp::xor32(sum, stride);
-        output[at_slot]=hv;
-        at(view.down_codes,r)[slot*outputs+feature]=static_cast<signed char>(code);
-        if(lane==0){at(view.down_deltas,r)[slot*(outputs/32U)+tile_index]=delta;at(view.down_sums,r)[slot*(outputs/32U)+tile_index]=sum;}
+        const auto activated=[&] {
+            if constexpr(KQuantBatch) {
+                const auto clamped=strix::moe::swiglu_clamp(g,u,swiglu_limit);
+                return (clamped.gate/(1.0F+expf(-clamped.gate)))*clamped.up;
+            } else return (g/(1.0F+expf(-g)))*u;
+        };
+        const float hv=activated();
+        if constexpr(FloatDown) {
+            // The FP16 K-quant down consumes the activated FP32 row and its maximum magnitude.
+            const bool bad=__ballot(!isfinite(g)||!isfinite(u)||!isfinite(hv))!=0;
+            output[at_slot]=hv;
+            float m=fabsf(hv);
+            for(int stride=16;stride!=0;stride/=2)m=fmaxf(m,strix::qwen_dpp::xor32(m,stride));
+            if(lane==0) {
+                if(bad){atomicOr(at(view.status,r),projection_nonfinite);atomicOr(csr.summary,projection_nonfinite);}
+                else atomicMax(reinterpret_cast<unsigned*>(at(view.down_sums,r))+slot,__float_as_uint(m));
+            }
+        } else {
+            output[at_slot+outputs]=u;
+            const unsigned bad=static_cast<unsigned>(__ballot(!isfinite(g)||!isfinite(u)||!isfinite(hv)));
+            if(bad!=0){output[at_slot]=g;if(lane==0){atomicOr(at(view.status,r),projection_nonfinite);atomicOr(csr.summary,projection_nonfinite);}continue;}
+            float x=fabsf(hv);
+            for(int stride=16;stride!=0;stride/=2) x=fmaxf(x,strix::qwen_dpp::xor32(x, stride));
+            const bool tiny=x>0.0F && x<0x1p-119F;
+            const float delta=x==0.0F || tiny?1.0F:divide_rne(x,127.0F);
+            const float rounded=tiny?0.0F:rintf(divide_rne(hv,delta));
+            const int code=static_cast<int>(fminf(127.0F,fmaxf(-127.0F,rounded)));
+            int sum=code;
+            for(int stride=16;stride!=0;stride/=2) sum+=strix::qwen_dpp::xor32(sum, stride);
+            output[at_slot]=hv;
+            at(view.down_codes,r)[slot*outputs+feature]=static_cast<signed char>(code);
+            if(lane==0){at(view.down_deltas,r)[slot*(outputs/32U)+tile_index]=delta;at(view.down_sums,r)[slot*(outputs/32U)+tile_index]=sum;}
+        }
     }
 }
 // Raw bytes of one down block for this lane's output (Q5_1: d|m, qh, qs; Q8_0: nine dwords from
@@ -303,12 +328,19 @@ __device__ __forceinline__ void down_chains(const unsigned char* row_weights,con
 }
 // Down of one CSR batch (<= 16 assignments) for Waves 16-row tiles of the hidden output, width =
 // max_rows. Grid x = batch, y = row tile.
-template<bool Q51,unsigned Waves>
+template<bool Q51,unsigned Waves,bool Q4K=false,bool Round=false>
 __global__ __launch_bounds__(32U*Waves) void down_prefill_wmma(const unsigned char* weights,PrefillRows view,unsigned hidden,unsigned width) {
-    constexpr unsigned Outs=16U*Waves,Groups=max_rows/32U;
+    constexpr unsigned Outs=16U*Waves,Groups=(Q4K?c1_max_rows:max_rows)/32U;
     const auto& csr=view.csr;
     if(csr.summary[0]||blockIdx.x>=csr.summary[2])return;
-    const auto begin=csr.begins[blockIdx.x],count=csr.begins[blockIdx.x+1U]-begin,expert=csr.experts[blockIdx.x];
+    unsigned begin=csr.begins[blockIdx.x],count=csr.begins[blockIdx.x+1U]-begin;
+    const unsigned expert=csr.experts[blockIdx.x];
+    if constexpr(Q4K) {
+        const unsigned first=blockIdx.z*wmma_batch;
+        if(first>=count)return;
+        begin+=first;
+        count=min(count-first,wmma_batch);
+    }
     __shared__ WmmaRowsStage<Groups> s;
     __shared__ unsigned row_of[wmma_batch],slot_of[wmma_batch];
     if(threadIdx.x<wmma_batch&&threadIdx.x<count){row_of[threadIdx.x]=csr.rows[begin+threadIdx.x];slot_of[threadIdx.x]=csr.slots[begin+threadIdx.x];}
@@ -321,14 +353,19 @@ __global__ __launch_bounds__(32U*Waves) void down_prefill_wmma(const unsigned ch
     const unsigned lane=threadIdx.x&31U,wave=threadIdx.x/32U,i=lane&15U,h=lane>>4U,valid=(count+1U)/2U;
     constexpr unsigned block_bytes=Q51?24U:34U;
     const unsigned row=blockIdx.y*Outs+16U*wave+i;
-    const auto* row_weights=weights+(static_cast<unsigned long long>(expert)*hidden+row)*groups*block_bytes;
+    const unsigned stride=Q4K?width/256U*144U:groups*block_bytes;
+    const auto* row_weights=weights+(static_cast<unsigned long long>(expert)*hidden+row)*stride;
     float result[8]={};
-    if(valid<=2U)down_chains<Q51,2U>(row_weights,s,i,h,result);
-    else if(valid<=4U)down_chains<Q51,4U>(row_weights,s,i,h,result);
-    else down_chains<Q51,8U>(row_weights,s,i,h,result);
+    const auto compute=[&]<unsigned V>() {
+        if constexpr(Q4K)gate_up_chains<false,V>(row_weights,s,width/256U,i,h,result);
+        else down_chains<Q51,V>(row_weights,s,i,h,result);
+    };
+    if(valid<=2U)compute.template operator()<2U>();
+    else if(valid<=4U)compute.template operator()<4U>();
+    else compute.template operator()<8U>();
 #pragma unroll
     for(unsigned e=0;e<8U;++e)if(2U*e+h<count) {
         const unsigned a=2U*e+h;
-        at(view.rawdots,row_of[a])[slot_of[a]*hidden+row]=result[e];
+        at(view.rawdots,row_of[a])[slot_of[a]*hidden+row]=Round?strix::ops::glu::epilogue<strix::ops::glu::Round::bf16>(result[e],nullptr,row):result[e];
     }
 }

@@ -658,7 +658,7 @@ __global__ __launch_bounds__(256) void grouped_gemm_kernel(Src src, Act a, unsig
     if (all <= skip) return;
     const unsigned rows = all - skip < kCtaTilesM * 16U ? all - skip : kCtaTilesM * 16U;
     g.first += skip;
-    g.y += std::size_t(skip) * g.y_row;
+    if constexpr (!requires { src.output_row(g, 0U); }) g.y += std::size_t(skip) * g.y_row;
     const unsigned tid = threadIdx.x, lane = tid & 31U, wave = tid >> 5U, l16 = lane & 15U, hi = lane >> 4U;
     const unsigned ntiles = f16_dense_tall::detail::uni(n) / 16U, in = f16_dense_tall::detail::uni(a.in);
     const unsigned mtiles = (rows + 15U) / 16U, blocks = in / rot::kBlock;
@@ -762,6 +762,7 @@ __global__ __launch_bounds__(256) void grouped_gemm_kernel(Src src, Act a, unsig
                     if constexpr (!Epi::kPaired) {
                         v = acc[2U * p + k][j][e] * bm[j];
                         asm volatile("" : "+v"(v));  // y = acc * base rounded once, as the dense launch
+                        if constexpr (requires { epi.round(v); }) v = epi.round(v);
                     } else {
                         float gate = acc[2U * k][j][e] * bm[j], up = acc[2U * k + 1U][j][e] * bm[j];
                         asm volatile("" : "+v"(gate), "+v"(up));
@@ -779,7 +780,9 @@ __global__ __launch_bounds__(256) void grouped_gemm_kernel(Src src, Act a, unsig
             const bool col_live = Epi::kPaired ? nt0 + 2U * (ch / 4U) + 1U < ntiles : nt0 + 2U * p + ch / 4U < ntiles;
             if (r >= rows || !col_live) continue;
             const F4 v = *reinterpret_cast<const F4*>(st + row * kStageStride + ch * 4U);
-            float* yp = g.y + std::size_t(r) * g.y_row + c0 + p * 32U + ch * 4U;
+            std::size_t output_row = r;
+            if constexpr (requires { src.output_row(g, r); }) output_row = src.output_row(g, r);
+            float* yp = g.y + output_row * g.y_row + c0 + p * 32U + ch * 4U;
             if (vec) {
                 *reinterpret_cast<F4*>(yp) = v;
             } else {

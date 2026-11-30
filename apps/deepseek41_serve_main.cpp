@@ -110,6 +110,7 @@
 #include "strix/deepseek41_attention_state.hpp"
 #include "strix/deepseek41_state_frames.hpp"
 #include "strix/handoff.hpp"
+#include "strix/deepseek41_serve_control.hpp"
 #include "strix/pair/handshake_hip.hpp"
 #include "strix/deepseek41_batch_dspark.hpp"
 
@@ -358,51 +359,9 @@ strix::deepseek41::BatchForwardOptions forward_options(const Args& a, strix::dis
 }
 
 // ---- the control channel: one fixed-size block per round, rank 0 -> rank 1 (rank 1 answers with its own) ----
-enum class Command : std::uint32_t { step = 2, heartbeat = 3, shutdown = 4, prefill = 5, import_state = 6, prefill_unit = 7, quiesce = 8,
-    session = 9,
-    prefill_group = 10  // several short prompts as ONE group pass (STRIX_SERVE_PREFILL_GROUP): see device_prefill_group
-};
-struct Control {
-    std::uint32_t magic = 0x32425344U;  // "DSB2"
-    std::uint32_t command = 0;
-    std::uint64_t round = 0;
-    std::uint32_t rows = 0, resets = 0;  // resets: bit s = reset slot s before the step
-    BatchRow row[BatchForward::max_rows]{};
-    // The previous protocol used this space for the startup hello; preserve the operation offsets.
-    std::uint64_t ack_round = strix::pair::kNoRound;
-    std::uint32_t rank = 0;
-    std::uint32_t reserved_hello[9]{};
-    // KV pool: rank 0's reserve/release operations since the last step, in order (op = kind << 30 | slot << 24 |
-    // positions; kind 1 release, 2 reserve), replayed by rank 1 before the step
-    std::uint32_t reserved_pool = 0, ops = 0;
-    std::uint32_t op[63]{};  // 63: the block keeps 512 bytes with the scheduler fields
-    // prefill: slot, prompt tokens (they follow in exchanges of kTokensPerMessage), the cache's resume boundary, shared
-    // boundary and key as rank 0 found them, flags (bit 0: insert the boundaries)
-    std::uint32_t pslot = 0, plen = 0, presume = 0, pshared = 0, pflags = 0;  // step: pflags is the sampled row mask
-    std::uint32_t commits = 0;  // DSpark windows: the count of commit[] below
-    std::uint32_t pbudget = 0;  // STRIX_DS41_SERVE_SCHED=interleave: the prefill_unit budget
-    std::uint64_t pkey = 0;
-    std::uint32_t reserved_prefill[3]{};
-    std::uint32_t pend = 0;  // STRIX_DS41_SERVE_SCHED=interleave: the prefill_unit end row; step: prompt-lookup window slots
-    std::uint64_t prefix_bytes = 0;  // prefill_group: sampled members by index
-    // Session snapshots (step/prefill/heartbeat: snaps = slots whose state at a
-    // block boundary rank 0 inserted after the last step, inserted by rank 1 before anything else)
-    std::uint64_t reserved_disk = 0;
-    std::uint32_t reserved_prefix_flags = 0, snaps = 0;
-    std::uint64_t reserved_prefix_ns = 0;
-    // import_state: the slot in pslot, the state's byte count in prefix_bytes, its digest in pkey (the bytes follow in
-    // messages of kImportChunk bytes; the pool operations come first). Rank 1's reply of the next round carries the
-    // digest it imported in pkey.
-    // DSpark windows: the commits of rank 0's last step that dropped rows (slot << 16 | kept), applied by rank 1 before
-    // anything else of this round (their count, commits, sits above)
-    std::uint32_t commit[BatchForward::max_rows]{};
-    // STRIX_DS41_SERVE_SCHED=interleave (pend, pbudget above): a prefill command with pflags bit 2 starts a PrefillTask;
-    // prefill_unit runs its next unit up to row pend with budget pbudget (pflags bit 3: abort the task instead; bit 4:
-    // completion in the boundary acknowledgement, with rows in presume and unit position in pbudget).
-    // Extension only exchanged for steps with >8 rows; the original 512-byte block
-    // and all of its field offsets are retained for smaller steps.
-    BatchRow extra_rows[BatchForward::extended_max_rows - BatchForward::max_rows]{};
-};
+namespace ds_control = strix::deepseek41::serve_control;
+using ds_control::Command;
+using ds_control::Control;
 constexpr std::uint32_t kPrefillTask = 4U, kPrefillAbort = 8U, kPrefillDone = 16U;
 // prefill command: the prompt holds virtual ids (an embed frame follows) or needs to sample its first output.
 constexpr std::uint32_t kPrefillEmbeds = 32U, kPrefillSample = 64U;
@@ -417,35 +376,23 @@ constexpr std::uint32_t kTokensPerMessage = 16384U;  // 64 KiB per exchange_host
 constexpr std::uint32_t kPoolRelease = 1U, kPoolReserve = 2U;
 constexpr std::uint32_t kImportPairCommit = 1U;  // import_state only: plen = frontier, presume = KV reservation
 constexpr std::size_t kImportChunk = std::size_t{64} << 10U;  // BatchForward::exchange_host's message limit
-static_assert(offsetof(Control, extra_rows) <= 512U);
 
 // Lockstep round of this rank's Control channel. Each rank runs its whole Control conversation on one thread (lead() /
 // follow(); the --emulate peer is a second thread in the same process), so the counter is per thread.
 thread_local strix::pair::Lockstep control_lock(0);
 
-void stamp_control(Control& c) {
-    const auto head = control_lock.header();
-    c.round = head.round;
-    c.ack_round = head.ack_round;
-    c.rank = head.rank;
+ds_control::Frame::Block exchange_control_frame(BatchForward& fwd, const Control& out) {
+    return ds_control::exchange_frame(out, control_lock,
+                                      [&](auto sent, auto received) { fwd.exchange_host(sent, received); });
 }
 
-Control exchange(BatchForward& fwd, Control out) {
-    stamp_control(out);
-    std::array<std::byte, 512> o{}, i{};
-    std::memcpy(o.data(), &out, offsetof(Control, extra_rows));
-    fwd.exchange_host(o, i);
-    Control in;
-    std::copy_n(i.begin(), offsetof(Control, extra_rows), std::as_writable_bytes(std::span(&in, 1)).begin());
-    if (in.magic != out.magic) throw std::runtime_error("control channel: bad magic from the peer");
-    const strix::pair::LockstepHeader peer{in.round, in.ack_round, in.rank};
-    control_lock.check(peer);
-    if (std::max(out.rows, in.rows) > BatchForward::max_rows) {
-        if (std::max(out.rows, in.rows) > fwd.row_limit()) throw std::runtime_error("control channel: step row limit differs");
-        fwd.exchange_host(std::as_bytes(std::span(out.extra_rows)), std::as_writable_bytes(std::span(in.extra_rows)));
-    }
-    control_lock.accept(peer);
-    return in;
+Control accept_control_frame(BatchForward& fwd, const Control& out, const ds_control::Frame::Block& received) {
+    return ds_control::accept_frame(out, received, fwd.row_limit(), control_lock,
+                                    [&](auto sent, auto in) { fwd.exchange_host(sent, in); });
+}
+
+Control exchange(BatchForward& fwd, const Control& out) {
+    return accept_control_frame(fwd, out, exchange_control_frame(fwd, out));
 }
 
 // Both workers are drained here; agree before finish() or the next unit can enter collectives.
@@ -1745,10 +1692,7 @@ void follow(const Args& initial, BatchForward& fwd, strix::dist::Communicator& c
         }
     };
     for (;;) {
-        stamp_control(reply);
-        std::array<std::byte, 512> out{}, in{};
-        std::memcpy(out.data(), &reply, offsetof(Control, extra_rows));
-        fwd.exchange_host(out, in);
+        const auto in = exchange_control_frame(fwd, reply);
         reply.pkey = 0;  // the import digest echo goes out once
         dog.progress();
         std::uint32_t magic = 0;
@@ -1758,17 +1702,7 @@ void follow(const Args& initial, BatchForward& fwd, strix::dist::Communicator& c
                                       last_tokens, spec_step, &round_commits);
             continue;
         }
-        Control c;
-        std::copy_n(in.begin(), offsetof(Control, extra_rows), std::as_writable_bytes(std::span(&c, 1)).begin());
-        if (c.magic != reply.magic) throw std::runtime_error("control channel: bad magic from the peer");
-        const strix::pair::LockstepHeader peer_head{c.round, c.ack_round, c.rank};
-        control_lock.check(peer_head);  // draft packets above neither check nor advance the round
-        if (std::max(reply.rows, c.rows) > BatchForward::max_rows) {  // as exchange(): the rows past 8 follow
-            if (std::max(reply.rows, c.rows) > fwd.row_limit()) throw std::runtime_error("control channel: step row limit differs");
-            fwd.exchange_host(std::as_bytes(std::span(reply.extra_rows)), std::as_writable_bytes(std::span(c.extra_rows)));
-        }
-        control_lock.accept(peer_head);
-        if (c.commits > std::size(c.commit)) throw std::runtime_error("control channel: too many commits");
+        const auto c = accept_control_frame(fwd, reply, in);
         std::array<std::uint32_t, 64> kept{};
         kept.fill(0xFFFFFFFFU);
         for (std::uint32_t i = 0; i < c.commits; ++i) {

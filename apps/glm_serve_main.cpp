@@ -1484,7 +1484,9 @@ int main(int argc, char** argv) {
                 comm->transport().note_peer_response();
             };
         }
-        gs::Channel ch(std::move(wire), opt.rank);
+        gs::Channel ch(std::move(wire), opt.rank, [&](const char* reason) {
+            if (comm) comm->cancel_pending(reason);
+        });
         gs::Hello hello;
         hello.prefix_cache_bytes = prefix_cache_bytes;
         hello.model_hash = model_hash(opt.model_dir);

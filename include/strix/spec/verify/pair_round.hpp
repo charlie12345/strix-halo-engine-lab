@@ -1,6 +1,6 @@
 #pragma once
 
-#include "strix/pair/lockstep.hpp"
+#include "strix/pair/control_channel.hpp"
 #include "strix/spec/block/block_drafter.hpp"
 
 #include <algorithm>
@@ -97,22 +97,22 @@ inline constexpr std::size_t kMessageBytes = 120;  // fixed wire size (encode / 
 inline std::array<std::uint8_t, kMessageBytes> encode(const Message& m) {
     std::array<std::uint8_t, kMessageBytes> b{};
     std::size_t at = 0;
-    const auto put = [&](std::uint64_t v, std::size_t bytes) {
-        for (std::size_t i = 0; i < bytes; ++i) b[at + i] = static_cast<std::uint8_t>((v >> (8U * i)) & 0xFFU);
-        at += bytes;
+    const auto put = [&](auto value) {
+        pair::put_control_le(std::as_writable_bytes(std::span(b)), at, value);
+        at += sizeof(value);
     };
-    put(m.header.round, 8);
-    put(m.header.ack_round, 8);
-    put(m.header.rank, 4);
-    put(m.commit, 4);
-    put(m.rows, 4);
-    put(m.kind, 4);
-    put(m.position, 8);
-    for (const auto t : m.tokens) put(t, 4);
-    put(m.draft_k, 4);
-    put(m.emitted_n, 4);
-    for (const auto t : m.emitted) put(t, 4);
-    put(m.draft_hash, 8);
+    put(m.header.round);
+    put(m.header.ack_round);
+    put(m.header.rank);
+    put(m.commit);
+    put(m.rows);
+    put(m.kind);
+    put(m.position);
+    for (const auto t : m.tokens) put(t);
+    put(m.draft_k);
+    put(m.emitted_n);
+    for (const auto t : m.emitted) put(t);
+    put(m.draft_hash);
     return b;
 }
 inline Message decode(std::span<const std::uint8_t> b) {
@@ -153,8 +153,9 @@ namespace detail {
 inline Message swap(pair::Lockstep& ls, Exchange& ex, Message mine) {
     mine.header = ls.header();
     const auto out = encode(mine);
-    std::array<std::uint8_t, kMessageBytes> in{};
-    ex(out.data(), in.data());
+    const auto in = pair::ControlFrame<kMessageBytes>::exchange(out, [&](auto sent, auto received) {
+        ex(sent.data(), received.data());
+    });
     const Message peer = decode(in);
     ls.accept(peer.header);
     return peer;

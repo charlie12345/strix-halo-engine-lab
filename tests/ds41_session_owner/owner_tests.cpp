@@ -9,6 +9,9 @@
 #include "strix/model_content_hash.hpp"
 #include "strix/pair/failure.hpp"
 #include "strix/pair/lockstep.hpp"
+#if __has_include("strix/deepseek41_serve_control.hpp")
+#include "strix/deepseek41_serve_control.hpp"
+#endif
 #include "strix/pair/embed_frame.hpp"
 #include "strix/pair/state_commit.hpp"
 #include "strix/ds41_attention.hpp"

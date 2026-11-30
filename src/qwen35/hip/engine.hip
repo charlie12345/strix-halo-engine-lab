@@ -771,14 +771,15 @@ struct HipEngine::Impl {
         for (unsigned l = own_begin; l < own_end; ++l) {
             if (!allocation && !on.test(l)) continue;
             auto& y = L[l];
-            const std::pair<Tensor*, std::string_view> sites[] = {
-                {&y.gate, "ffn_gate.weight"}, {&y.up, "ffn_up.weight"}, {&y.down, "ffn_down.weight"},
-                {&y.qkv, "attn_qkv.weight"}, {&y.z, "attn_gate.weight"}, {&y.out, "ssm_out.weight"},
-                {&y.q, "attn_q.weight"}, {&y.k, "attn_k.weight"}, {&y.v, "attn_v.weight"}, {&y.o, "attn_output.weight"},
+            const struct { Tensor* tensor; std::string_view name, role; } sites[] = {
+                {&y.gate, "ffn_gate.weight", "ffn"}, {&y.up, "ffn_up.weight", "ffn"}, {&y.down, "ffn_down.weight", "ffn"},
+                {&y.qkv, "attn_qkv.weight", "gdn_in"}, {&y.z, "attn_gate.weight", "gdn_in"}, {&y.out, "ssm_out.weight", "gdn_out"},
+                {&y.q, "attn_q.weight", "attention_in"}, {&y.k, "attn_k.weight", "attention_in"}, {&y.v, "attn_v.weight", "attention_in"}, {&y.o, "attn_output.weight", "attention_out"},
             };
             const unsigned before = count;
-            for (const auto& [t, name] : sites) {
-                if (allocation && !allocation->admits(l, {name}, weight::PrefillAllocation::Width::four)) continue;
+            for (const auto& [t, name, role] : sites) {
+                constexpr auto width = weight::PrefillAllocation::Width::four;
+                if (allocation && !(allocation->admits(l, {name}, width) || allocation->admits_class(l, role, width))) continue;
                 if (!t->data || t->fmt != kIu4Fmt || !ad::supported(t->inputs, t->outputs)) continue;
                 HK(hipMalloc(&t->a4, ad::weight_code_bytes(t->inputs, t->outputs)));
                 HK(hipMalloc(&t->a4_step, ad::weight_step_bytes(t->inputs, t->outputs)));

@@ -414,10 +414,12 @@ struct CudaEngine::Impl {
     LayerW resolve(std::uint32_t l, bool attn) {
         LayerW w;
         w.attn = attn;
-        const auto prefill_weight = [&](const char* suffix) {
+        const auto prefill_weight = [&](const char* suffix, std::string_view role) {
             const auto name = nm(l, suffix);
             const auto dense = W.dense(name);
-            if (!allocation || l >= c.layers || !allocation->admits(name, weight::PrefillAllocation::Width::four) ||
+            constexpr auto width = weight::PrefillAllocation::Width::four;
+            if (!allocation || l >= c.layers ||
+                !(allocation->admits(name, width) || allocation->admits_class(l, role, width)) ||
                 !cc::dense_big_fast4_supported() || !cc::dense_big_supported(dense) || dense.in % 128U != 0U)
                 return dense;
             auto compact = dense;
@@ -436,26 +438,26 @@ struct CudaEngine::Impl {
         w.attn_norm = W.f32(nm(l, "attn_norm.weight"));
         w.post_norm = W.f32(nm(l, "post_attention_norm.weight"));
         if (!attn) {
-            w.qkv = prefill_weight("attn_qkv.weight");
-            w.gate = prefill_weight("attn_gate.weight");
+            w.qkv = prefill_weight("attn_qkv.weight", "gdn_in");
+            w.gate = prefill_weight("attn_gate.weight", "gdn_in");
             w.beta = W.dense(nm(l, "ssm_beta.weight"));
             w.alpha = W.dense(nm(l, "ssm_alpha.weight"));
-            w.out = prefill_weight("ssm_out.weight");
+            w.out = prefill_weight("ssm_out.weight", "gdn_out");
             w.conv = W.f32(nm(l, "ssm_conv1d.weight"));
             w.ssm_a = W.f32(nm(l, "ssm_a"));
             w.dt = W.f32(nm(l, "ssm_dt.bias"));
             w.ssm_norm = W.f32(nm(l, "ssm_norm.weight"));
         } else {
-            w.q = prefill_weight("attn_q.weight");
-            w.k = prefill_weight("attn_k.weight");
-            w.v = prefill_weight("attn_v.weight");
-            w.o = prefill_weight("attn_output.weight");
+            w.q = prefill_weight("attn_q.weight", "attention_in");
+            w.k = prefill_weight("attn_k.weight", "attention_in");
+            w.v = prefill_weight("attn_v.weight", "attention_in");
+            w.o = prefill_weight("attn_output.weight", "attention_out");
             w.qn = W.f32(nm(l, "attn_q_norm.weight"));
             w.kn = W.f32(nm(l, "attn_k_norm.weight"));
         }
-        w.ffn_gate = prefill_weight("ffn_gate.weight");
-        w.ffn_up = prefill_weight("ffn_up.weight");
-        w.ffn_down = prefill_weight("ffn_down.weight");
+        w.ffn_gate = prefill_weight("ffn_gate.weight", "ffn");
+        w.ffn_up = prefill_weight("ffn_up.weight", "ffn");
+        w.ffn_down = prefill_weight("ffn_down.weight", "ffn");
         return w;
     }
 

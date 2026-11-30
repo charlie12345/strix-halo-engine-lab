@@ -21,13 +21,17 @@ struct Layer {
 // of the Flash prefill drivers. A routed bank is dispatched as a whole.
 inline Layer bind(const weight::PrefillAllocation& plan, unsigned l,
                   std::optional<weight::PrefillAllocation::Width> dense_width = std::nullopt) {
+    const auto group = [&](std::string_view role, std::initializer_list<std::string_view> names,
+                           std::optional<weight::PrefillAllocation::Width> width) {
+        return plan.admits_class(l, role, width) || plan.admits(l, names, width);
+    };
     return {
-        plan.admits(l, {"attn_qkv.weight", "attn_gate.weight"}, dense_width),
-        plan.admits(l, {"ssm_out.weight"}, dense_width),
-        plan.admits(l, {"attn_q.weight", "attn_k.weight", "attn_v.weight"}, dense_width),
-        plan.admits(l, {"attn_output.weight"}, dense_width),
-        plan.admits(l, {"ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"}, dense_width),
-        plan.admits(l, {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"}),
+        group("gdn_in", {"attn_qkv.weight", "attn_gate.weight"}, dense_width),
+        group("gdn_out", {"ssm_out.weight"}, dense_width),
+        group("attention_in", {"attn_q.weight", "attn_k.weight", "attn_v.weight"}, dense_width),
+        group("attention_out", {"attn_output.weight"}, dense_width),
+        group("shared_expert", {"ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"}, dense_width),
+        group("routed_experts", {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"}, std::nullopt),
     };
 }
 

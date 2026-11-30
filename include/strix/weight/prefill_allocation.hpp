@@ -13,10 +13,11 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace strix::weight {
 
-// The tensor TSV printed by strix-lowbit-calib-pack --allocate. A plan
+// The tensor TSV or selected layer/class receipt printed by the pack allocator. A plan
 // selects the tensors eligible for an experimental prefill arithmetic arm.
 // It does not replace the checkpoint or the independently verified payload.
 class PrefillAllocation {
@@ -36,7 +37,14 @@ public:
             if (line.ends_with('\r')) line.pop_back();
             return true;
         };
-        if (!next() || line != "tensor\tformat\tbytes\tcoder")
+        if (!next()) throw std::invalid_argument("empty prefill allocation");
+        if (line == "layer\tclass\tformat\tbytes\tmax_rel_error\tselected") {
+            while (next() && !line.starts_with("FIT ")) plan.read_class(line);
+            if (!line.starts_with("FIT ") || plan.classes_.empty() || next() || !input.eof())
+                throw std::invalid_argument("incomplete layer/class prefill allocation");
+            return plan;
+        }
+        if (line != "tensor\tformat\tbytes\tcoder")
             throw std::invalid_argument("invalid prefill allocation header");
         while (next()) {
             const std::string_view row = line;
@@ -85,7 +93,33 @@ public:
         return suffixes.size() != 0U;
     }
 
+    [[nodiscard]] bool admits_class(unsigned layer, std::string_view role,
+                                    std::optional<Width> target = std::nullopt) const {
+        const auto found = classes_.find({layer, std::string(role)});
+        return found != classes_.end() && found->second != Width::source && (!target || found->second == *target);
+    }
+
 private:
+    void read_class(std::string_view row) {
+        const auto layer = field(row, 0);
+        const auto role = field(row, layer.size() + 1U);
+        const auto format = field(row, layer.size() + role.size() + 2U);
+        const auto bytes = field(row, layer.size() + role.size() + format.size() + 3U);
+        const auto error = field(row, layer.size() + role.size() + format.size() + bytes.size() + 4U);
+        const auto selected = row.substr(layer.size() + role.size() + format.size() + bytes.size() + error.size() + 5U);
+        unsigned index{};
+        const auto* end = layer.data() + layer.size();
+        const auto parsed = std::from_chars(layer.data(), end, index);
+        if (parsed.ec != std::errc{} || parsed.ptr != end || role.empty() || (selected != "0" && selected != "1"))
+            throw std::invalid_argument("invalid layer/class allocation row");
+        if (selected == "1") {
+            if (!classes_.emplace(std::pair{index, std::string(role)}, width(format)).second)
+                throw std::invalid_argument("duplicate selected layer/class allocation");
+            for (char c : row) hash_byte(static_cast<unsigned char>(c));
+            hash_byte('\n');
+        }
+    }
+
     void hash_byte(unsigned char byte) {
         identity_ = (identity_ ^ byte) * UINT64_C(1099511628211);
     }
@@ -106,6 +140,7 @@ private:
     }
 
     std::map<std::string, Width, std::less<>> widths_;
+    std::map<std::pair<unsigned, std::string>, Width> classes_;
     std::uint64_t identity_ = UINT64_C(14695981039346656037);
 };
 

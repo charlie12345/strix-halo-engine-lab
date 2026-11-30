@@ -90,6 +90,20 @@ int main() {
     static_assert(capabilities(device_for_sm(12U, 0U)).supports(MatrixClass::nvfp4));
     static_assert(!capabilities(device_for_sm(8U, 9U)).supports(MatrixClass::nvfp4));
 
+    std::istringstream receipt(
+        "layer\tclass\tformat\tbytes\tmax_rel_error\tselected\n"
+        "1\trouted_experts\tkeep\t8192\t0\t0\n"
+        "1\trouted_experts\tsp3\t4096\t0.2\t1\n"
+        "1\tgdn_in\tkeep\t8192\t0\t1\n"
+        "1\tgdn_in\tq4\t4096\t0.3\t0\n"
+        "3\tattention_out\tq4\t4096\t0.2\t1\n"
+        "FIT bytes=16384 native_bytes=24576 budget_bytes=16384\n");
+    const auto classes = PrefillAllocation::read(receipt);
+    check(bind(classes, 1, Width::four).routed_experts);
+    check(!bind(classes, 1, Width::four).gdn_in);
+    check(bind(classes, 3, Width::four).attention_out);
+    check(!bind(classes, 3, Width::six).attention_out);
+
     rejects("");
     rejects("blk.1.attn_q.weight\tq5\t4\trtn\n");
     rejects("blk.1.attn_q.weight\tq4\t4\n");

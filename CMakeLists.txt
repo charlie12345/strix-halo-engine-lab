@@ -377,6 +377,7 @@ add_library(strix_core STATIC
     src/spec/cost/cost_table_cache.cpp
     src/spec/mtp/mtp_cost_table_session.cpp
     src/spec/mtp/mtp_depth_window_controller.cpp
+    src/spec/mtp/mtp_decode_policy.cpp
     src/qwen35/mtp/mtp_sidecar_binding.cpp
     src/spec/mtp/mtp_forward_semantics.cpp
     src/spec/mtp/mtp_forward_runtime.cpp
@@ -442,7 +443,14 @@ target_include_directories(strix_core PUBLIC include src)
 target_compile_features(strix_core PUBLIC cxx_std_20)
 target_link_libraries(strix_core PUBLIC Threads::Threads strix_state_cache strix_token_sampling)
 if(NOT STRIX_CUDA_DS41_ONLY)
-    target_link_libraries(strix_core PRIVATE strix_spec)
+    target_link_libraries(strix_core PRIVATE strix_spec strix_model_description)
+    set(_flash_mtp_model "${CMAKE_CURRENT_SOURCE_DIR}/models/qwen3.8-flash-next.toml")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_flash_mtp_model}")
+    file(READ "${_flash_mtp_model}" STRIX_FLASH_MTP_MODEL)
+    configure_file(cmake/FlashMtpProfileData.hpp.in generated/strix/profiles/flash_mtp_data.hpp @ONLY)
+    unset(STRIX_FLASH_MTP_MODEL)
+    unset(_flash_mtp_model)
+    target_include_directories(strix_core PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 endif()
 if(STRIX_USE_OPENSSL_SHA256)
     find_package(OpenSSL REQUIRED COMPONENTS Crypto)

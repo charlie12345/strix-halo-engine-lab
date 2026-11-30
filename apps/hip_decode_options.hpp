@@ -41,6 +41,8 @@
 #include "strix/session/speculation_default.hpp"
 #include "strix/spec/wide_window.hpp"
 #include "strix/mtp_depth_window_controller.hpp"
+#include "strix/spec/mtp/mtp_decode_policy.hpp"
+#include "strix/qwen35/mtp/hip_mtp_draft_head.hpp"
 #include <cerrno>
 #include <charconv>
 #include <fstream>
@@ -151,6 +153,7 @@ struct MtpCliOptions {
     // draft early-stop probability (negative = unset: 0.5 with a row set, else 0).
     std::vector<std::uint32_t> window_rows_set;
     double spec_min_p=-1.0;
+    spec::MtpDecodePolicy decode_policy, shared_decode_policy;
     std::uint64_t window_arena_bytes=0,window_capture_bytes=0,window_checkpoint_bytes=0,window_total_bytes=0,window_history_intervals=0;
     double max_hidden_error=0.0,max_logit_error=0.0;
     bool window_expert_union=false;
@@ -231,10 +234,26 @@ inline bool mtp_sampling(const MtpCliOptions& m) noexcept {return m.sample_tempe
 inline float mtp_draft_min_probability(const MtpCliOptions& m) {
     if(mtp_depth_controller_enabled() && mtp_sampling(m))
         throw std::invalid_argument("depth MTP controller requires greedy selection");
+    if(m.decode_policy.confidence_cut && !m.window_rows_set.empty() && (m.runtime_automatic || m.spec_min_p<0.0))
+        return mtp_depth_domain_min_probability(*m.decode_policy.confidence_cut);
     if(m.spec_min_p>=0.0) return static_cast<float>(m.spec_min_p);
     if(m.window_rows_set.empty()) return 0.0F;
     const auto* profile=find_mtp_draft_profile_by_sha256(m.sidecar_sha256);
     return mtp_depth_domain_min_probability(mtp_draft_backend_min_probability(profile,MtpDraftBackend::hip));
+}
+// Bind the shared ranking to the compact proposal head. Its row IDs still
+// address the full target vocabulary and the target head keeps its own storage.
+inline void apply_mtp_proposal_policy(HipMtpDraftHeadConfig& draft, const MtpCliOptions& options,
+    std::span<const std::uint32_t> prompt, std::uint32_t vocabulary) {
+    const auto cap = std::min(vocabulary, options.decode_policy.proposal_vocabulary_rows);
+    if (!cap) return;
+    const auto ordered = draft.base_tokens.empty() ? prompt : std::span<const std::uint32_t>(draft.base_tokens);
+    const auto context = std::min(draft.context_capacity, cap - 1U);
+    auto base = spec::mtp_proposal_vocabulary(ordered, vocabulary, cap - context);
+    if (base.empty()) return;
+    draft.base_tokens = std::move(base);
+    draft.context_capacity = context;
+    draft.full = false;
 }
 // The n-gram extension runs: explicitly required, or by default (auto) where it is admissible:
 // greedy, one request, the draft chain with prefix windows, a generation route. The bridge also leaves
@@ -4099,6 +4118,16 @@ inline Options parse_options(
     options.product_profile_inputs.regimes = strix::qwen::profile::fast_regimes;
     options.profile_device_class = std::string(device_class);
     options.profile_device_product = std::string(device_product);
+    const bool evaluate_mtp_policy = options.mtp.enabled && options.mtp.draft_chain && options.mtp.window_prefix &&
+        !options.mtp.metadata_only && !options.mtp.draft_exact && !options.baseline && !options.session_mtp_fixed &&
+        options.rotary.mode() == RotaryMode::native && strix::envcfg::flag("STRIX_MTP_FLASH_POLICY", false);
+    const bool known_solo = options.mtp.cohort.empty() && (!options.http_serve || options.http_batch == 0U);
+    options.mtp.decode_policy = spec::flash_mtp_decode_policy(device_class, known_solo ? 1U : 2U,
+        !mtp_sampling(options.mtp), evaluate_mtp_policy);
+    options.mtp.shared_decode_policy = spec::flash_mtp_decode_policy(device_class, 2U,
+        !mtp_sampling(options.mtp), evaluate_mtp_policy);
+    if (!strix::envcfg::flag("STRIX_MTP_FLASH_CONFIDENCE", true)) options.mtp.decode_policy.confidence_cut.reset();
+    if (!strix::envcfg::flag("STRIX_MTP_FLASH_VOCAB", true)) options.mtp.decode_policy.proposal_vocabulary_rows = 0U;
     options.promotion = strix::profile::promotion_scope(qwen_promotion_key_wanted(), std::string(device_product),
         options.model_path, options.http_serve ? "serve" : "cli", 1U);
     // A serving capacity is not a request's actual prompt length: HTTP keeps the startup regime (no execution key), so

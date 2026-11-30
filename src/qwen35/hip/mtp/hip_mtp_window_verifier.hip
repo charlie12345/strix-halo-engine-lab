@@ -146,6 +146,8 @@ struct HipMtpWindowVerifier::Impl {
     std::uint64_t retained=0,maximum_history_intervals=0;
     bool busy=false,failed=false,bounded=false,prefix=false;
     bool packed_slot_owners=false;
+    bool require_width_identity=false;
+    spec::MtpVerifyWidthProof width_proof, width_identities;
     // Min-p controller (D-022): owner cost per cycle (draft included), serial cost per emitted token,
     // per-bin acceptance; host logic in MtpMinPWindowController.
     float min_probability=0.0F;
@@ -303,7 +305,9 @@ struct HipMtpWindowVerifier::Impl {
          HipMtpWindowVerificationPolicy policy,AllocationGenerationSource& generations)
         :target(std::move(t)),resources(r),resource_owner(std::move(owner)),
          maximum_history_intervals(policy.capture.maximum_history_intervals),bounded(policy.bounded_window_rollback),
-         min_probability(policy.min_probability),timing_independent(policy.timing_independent_schedule) {
+         require_width_identity(policy.require_width_identity),width_proof(std::move(policy.width_proof)),
+         width_identities(std::move(policy.width_identities)),min_probability(policy.min_probability),
+         timing_independent(policy.timing_independent_schedule) {
         require(target && resource_owner && resources.session_state_layout && !w.empty() &&
             resources.session_state_memory==&target->memory_owner()->state() &&
             resources.scratch==&target->memory_owner()->scratch() &&
@@ -548,7 +552,16 @@ struct HipMtpWindowVerifier::Impl {
     // A cohort cycle is not a sample of any owner's cost; the next cycle measures from here.
     void skip_sample() {last_end=std::chrono::steady_clock::now();}
     Owner* owner_of(std::uint32_t rows) {for(auto& o:owners) if(o.rows==rows) return &o;return nullptr;}
+    std::string_view width_identity(std::uint32_t rows) const noexcept {
+        if(rows==4U) return width_identities[0];
+        if(rows==8U) return width_identities[1];
+        return {};
+    }
+    bool width_admitted(std::uint32_t rows) const noexcept {
+        return !require_width_identity || spec::mtp_verify_width_admitted(rows,width_identity(rows),width_proof);
+    }
     bool fits(const SerialSessionContext& session,const Owner& o,std::size_t candidates,std::uint32_t budget) const {
+        if(!width_admitted(o.rows)) return false;
         const auto capacity=std::min(resources.session_state_layout->context_tokens,target->model().effective_max_positions());
         if(session.next_position>=capacity) return false;
         const bool pad=prefix && min_probability>0.0F;
@@ -600,6 +613,14 @@ std::vector<HipMtpWindowOwnerStats> HipMtpWindowVerifier::owner_stats() const {
 }
 bool HipMtpWindowVerifier::robust_cost_model() const noexcept {return impl_->depth || impl_->minp->model()==MtpWindowCostEstimate::Model::robust;}
 std::uint32_t HipMtpWindowVerifier::logical_rows() const noexcept {return impl_->window->logical_rows();}
+std::uint32_t HipMtpWindowVerifier::max_admitted_rows() const noexcept {
+    for(auto o=impl_->owners.rbegin();o!=impl_->owners.rend();++o)
+        if(impl_->width_admitted(o->rows)) return o->rows;
+    return 1U;
+}
+std::string_view HipMtpWindowVerifier::verify_width_identity(std::uint32_t rows) const noexcept {
+    return impl_->width_identity(rows);
+}
 void HipMtpWindowVerifier::prepare_admission(const SerialSessionContext& session) {
     // STRIX_WINDOW_SETUP_PREFLIGHT=0 leaves each owner's admission to its first window.
     static const bool enabled=strix::envcfg::flag("STRIX_WINDOW_SETUP_PREFLIGHT", true);
@@ -607,7 +628,7 @@ void HipMtpWindowVerifier::prepare_admission(const SerialSessionContext& session
     if(!enabled || i.busy || failed()) return;
     const auto capacity=std::min(i.resources.session_state_layout->context_tokens,i.target->model().effective_max_positions());
     for(auto& o:i.owners) {
-        if(session.next_position+o.rows>capacity) continue;
+        if(!i.width_admitted(o.rows) || session.next_position+o.rows>capacity) continue;
         const std::vector<std::uint32_t> tokens(o.rows,0U);
         o.window->preflight_admission(session,tokens);
     }
@@ -640,7 +661,7 @@ bool HipMtpWindowVerifier::cohort_slot_fits(const SerialSessionContext& session,
 }
 std::shared_ptr<HipKnownPrefixWindow> HipMtpWindowVerifier::owner_with_rows(std::uint32_t rows) const {
     auto* owner=impl_->owner_of(rows);
-    return owner?owner->window:nullptr;
+    return owner && impl_->width_admitted(rows)?owner->window:nullptr;
 }
 std::vector<HipMtpVerifiedTargetRows> HipMtpWindowVerifier::verify_cohort(std::span<const HipMtpCohortVerifyRequest> requests,
     HipKnownPrefixWindow& primary) {
@@ -1130,16 +1151,16 @@ HipMtpVerifiedTargetRows HipMtpWindowVerifier::verify(SerialSessionContext& sess
     Impl::Option* option=nullptr;Impl::Owner* owner=nullptr;
     if(survival) {
         option=i.survival_choose(probabilities,runner_ups,candidates.size(),[&](const Impl::Option& o){
-            return budget>=o.active && room>=o.owner->rows && history && !candidates.empty();});
+            return i.width_admitted(o.owner->rows) && budget>=o.active && room>=o.owner->rows && history && !candidates.empty();});
         owner=option?option->owner:nullptr;
     } else {
         i.prepare_costs(session);
         owner=i.choose(probabilities,candidates.size(),[&](const Impl::Owner& o){
-            return budget>=o.rows && room>=o.rows && history && (pad?!candidates.empty():candidates.size()+1>=o.rows);});
+            return i.width_admitted(o.rows) && budget>=o.rows && room>=o.rows && history && (pad?!candidates.empty():candidates.size()+1>=o.rows);});
     }
     if(diagnostic) {
         owner=diagnostic_rows>1U?i.owner_of(diagnostic_rows):nullptr;
-        require(diagnostic_rows==1U || owner,"MTP diagnostic owner is not admitted");
+        require(diagnostic_rows==1U || (owner && i.width_admitted(owner->rows)),"MTP diagnostic owner is not admitted");
         if(owner && (budget<owner->rows || room<owner->rows || !history || candidates.empty())) owner=nullptr;
         option=nullptr;
     }

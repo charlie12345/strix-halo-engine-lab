@@ -26,6 +26,7 @@
 #include "qwen_prefill_plan.hpp"
 #include "qwen_deploy_provider.hpp"
 #include "qwen_model_description_hook.hpp"
+#include "strix/build_info.hpp"
 #include "../src/model_graph/qwen_adapter.hpp"
 #include "qwen_yarn_registered_admission.hpp"
 #include "ple_resident_fallback.hpp"
@@ -4289,6 +4290,9 @@ static int run_decode_entry(
         };
         // Key of the persisted window-cost tables: filled after the HTTP slot capacity is final.
         const auto cost_table_config = std::make_shared<std::string>();
+        const auto mtp_width_proof = options.mtp.decode_policy.require_width_identity
+            ? strix::spec::read_mtp_verify_width_proof(std::getenv("STRIX_MTP_VERIFY_WIDTH_PROOF"))
+            : strix::spec::MtpVerifyWidthProof{};
         const auto window_factory_for = [&](std::shared_ptr<strix::decode_cli::MtpDecodeTargetParents> request_parents,
             std::shared_ptr<const SharedWindowStream> window_stream) -> strix::decode_cli::MtpDecodeWindowFactory {
             if (!options.mtp.window_rows || (options.session_mtp_fixed && !options.http_serve)) return {};
@@ -4296,6 +4300,12 @@ static int run_decode_entry(
               const auto row_set = options.mtp.window_rows_set.empty()
                   ? std::vector<std::uint32_t>{options.mtp.window_rows} : options.mtp.window_rows_set;
               std::vector<std::shared_ptr<strix::HipKnownPrefixWindow>> owners;
+              strix::spec::MtpVerifyWidthProof width_identities;
+              const auto build = strix::build_info();
+              const bool identified_build = build.find("\"git_sha\":\"") != std::string_view::npos &&
+                  build.find("\"dirty\":true") == std::string_view::npos;
+              const auto model_identity = strix::model_content_identity_hex(
+                  request_parents->resources.model_weights->model_content_identity);
               const auto pool_reservation=prepare_mtp_pool(request_parents.get());
               std::uint64_t retained_total = pool_reservation, union_total = 0, union_steps = 0, union_generation = 0;
               for (const auto window_rows : row_set) {
@@ -4333,6 +4343,17 @@ static int run_decode_entry(
                     request_parents->resources, window_memory->scratch, window_memory->scope, std::static_pointer_cast<const void>(window_memory),
                     union_bytes ? strix::q51_known_rows::Workspace{window_memory->union_scratch,
                         std::static_pointer_cast<const void>(window_memory)} : strix::q51_known_rows::Workspace{}));
+                if (identified_build && !options.profile_device_product.empty() && (window_rows == 4U || window_rows == 8U)) {
+                    const auto identity = std::string(strix::spec::mtp_verify_proof_schema) + '|' +
+                        std::string(build) + '|' + model_identity + '|' + options.profile_device_product + '|' +
+                        std::to_string(window_rows) + '|' + std::to_string(options.context_tokens) + '|' +
+                        std::to_string(plan.serial_execution_identity) + '|' +
+                        std::to_string(plan.serial_kernel_plan_identity) + '|' +
+                        std::to_string(plan.window_execution_identity) + '|' +
+                        std::to_string(plan.window_kernel_plan_identity) + '|' + owners.back()->arithmetic_witness();
+                    width_identities[window_rows == 4U ? 0U : 1U] = strix::model_content_identity_hex(
+                        strix::sha256_bytes(std::as_bytes(std::span(identity.data(), identity.size()))));
+                }
                 retained_total += reservation.retained_window_bytes; union_total += union_bytes;
                 union_steps += plan.routed_expert_union_steps;
                 if (union_bytes) union_generation = window_memory->union_scratch.allocation_generation;
@@ -4347,8 +4368,19 @@ static int run_decode_entry(
                     strix::decode_cli::mtp_sampling(options.mtp) && !options.mtp.sample_timing_schedule;
                 // Persisted window costs (cost_table_directory_from_env; OFF: STRIX_COST_TABLE=0): the
                 // configuration is filled once the route and HTTP capacity are resolved (below).
-                policy.cost_table_configuration = cost_table_config;
+                policy.require_width_identity = options.mtp.decode_policy.require_width_identity;
+                if (!policy.require_width_identity) policy.cost_table_configuration = cost_table_config;
                 policy.cost_table_baseline = options.baseline;
+                policy.width_identities = std::move(width_identities);
+                if (policy.require_width_identity) {
+                    policy.width_proof = mtp_width_proof;
+                    for (const auto rows : row_set) if (rows == 4U || rows == 8U) {
+                        const auto& width_identity = policy.width_identities[rows == 4U ? 0U : 1U];
+                        std::cerr << "mtp-verify-width rows=" << rows << " admission="
+                                  << (strix::spec::mtp_verify_width_admitted(rows, width_identity, policy.width_proof)
+                                          ? "identity-proven" : "proof-required") << '\n';
+                    }
+                }
                 auto verifier = std::make_shared<strix::HipMtpWindowVerifier>(std::move(target), std::move(owners),
                     request_parents->resources, request_parents, policy, generations);
                 request_parents->window_setup = {union_steps, union_total, union_generation, retained_total};

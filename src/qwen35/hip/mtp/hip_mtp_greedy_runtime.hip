@@ -82,6 +82,7 @@ struct HipMtpGreedyRuntime::Impl {
     std::unique_ptr<QualifiedMtpDraftBackend> backend;
     bool busy=false,failed=false,cycled=false;
     float min_probability=0.0F;
+    bool group_by_depth=false;
     // The drafts of the cycle in progress (between begin_cycle_draft and finish_cycle).
     std::vector<std::uint32_t> candidates;
     std::vector<float> probabilities,runner_ups;
@@ -191,6 +192,9 @@ void HipMtpGreedyRuntime::set_draft_min_probability(float p) {
     auto& i=*impl_;require(!i.busy && !i.cycled && p>=0.0F && p<=1.0F,"MTP draft minimum probability is set once in [0, 1] before cycles");
     i.min_probability=p;
 }
+void HipMtpGreedyRuntime::set_depth_grouping(bool enabled) noexcept {impl_->group_by_depth=enabled;}
+bool HipMtpGreedyRuntime::depth_grouping() const noexcept {return impl_->group_by_depth;}
+
 void HipMtpGreedyRuntime::set_draft_depth_max(std::uint32_t n) {
     auto& i=*impl_;require(!i.busy,"MTP draft depth cap is set between cycles");
     i.depth_max=n;
@@ -256,9 +260,9 @@ std::uint32_t HipMtpGreedyRuntime::draft_begin(const HipMtpTargetHiddenTicket& i
     const auto remaining=std::min(capacity-i.session->next_position,
         i.mtp->resources().context_capacity()-initial.source_position());
     auto limit=std::min(max_candidates,i.mtp->resources().budget().maximum_candidate_depth);
-    if(i.window)limit=std::min(limit,i.window->logical_rows()-1);
+    if(i.window)limit=std::min(limit,i.window->max_admitted_rows()-1U);
     const auto room=static_cast<std::uint32_t>(std::min<std::uint64_t>(std::min(std::min(
-        i.mtp->resources().budget().maximum_candidate_depth,i.window?i.window->logical_rows()-1:max_candidates),budget-1),
+        i.mtp->resources().budget().maximum_candidate_depth,i.window?i.window->max_admitted_rows()-1U:max_candidates),budget-1),
         std::min<std::uint64_t>(remaining-1,i.target->retained_rows()-3)));
     // At most depth_max predictor drafts per cycle (the "MTP depth N" policy); the window controller still sizes
     // the window and context rows may still fill it.
@@ -789,7 +793,7 @@ namespace {
 struct CohortItem {std::size_t member;std::uint32_t rows;};
 // STRIX_SERVE_CYCLE_PACK: one fence for the predictor owners of a cohort phase (draft chain ends, deferred
 // reconciliations) instead of one copy and fence per member. Scheduling only: same launches, same checks.
-bool draft_batch_enabled();
+bool draft_batch_enabled(std::span<const HipMtpGreedyCohortMember> members={});
 bool cohort_cycle_pack(std::size_t members) {return members>=2U && strix::session::serve_cycle_pack_choice(members).on;}
 void pack_predictor_owners(std::span<const HipMtpGreedyCohortMember> members,const std::vector<bool>& take) {
     static thread_local std::unique_ptr<strix::session::CyclePack> pack;
@@ -982,9 +986,12 @@ std::vector<HipMtpGreedyCycleResult> cohort_cycle(std::span<const HipMtpGreedyCo
 // forward on a batch stream (HipMtpRuntime::draft_batch_*); every row's drafts, probabilities and caches equal
 // its own chain's. Sessions that cannot join (sampled, exact draft, other kernel branches, copy-first, depth 0)
 // keep their own interleaved chains. STRIX_MTP_DRAFT_BATCH_LOG=1 prints the batch counters at exit.
-bool draft_batch_enabled() {
-    static const bool on=strix::envcfg::flag("STRIX_MTP_DRAFT_BATCH", false);
-    return on;
+bool draft_batch_enabled(std::span<const HipMtpGreedyCohortMember> members) {
+    if (strix::envcfg::text("STRIX_MTP_DRAFT_BATCH"))
+        return strix::envcfg::flag("STRIX_MTP_DRAFT_BATCH", false);
+    return std::count_if(members.begin(),members.end(),[](const auto& member) {
+        return member.runtime && member.runtime->depth_grouping();
+    }) >= 2;
 }
 bool draft_batch_verify() {
     static const bool on=[]{const char* v=std::getenv("STRIX_MTP_DRAFT_BATCH_VERIFY");return v && (v[0]=='1' || v[0]=='2');}();
@@ -1062,7 +1069,8 @@ std::vector<MtpSharedExecutionCycle> cohort_drafts(std::span<const HipMtpGreedyC
     std::vector<std::size_t> batch;std::vector<HipMtpRuntime*> runtimes;
     std::optional<std::uint32_t> shared;
     void* stream=nullptr;
-    bool batch_this_cycle=draft_batch_enabled();
+    const bool batch_enabled=draft_batch_enabled(members);
+    bool batch_this_cycle=batch_enabled;
     if(batch_this_cycle && draft_batch_ab()) {
         auto& ab=draft_batch_ab_timing();ab.on=(ab.cycle&1U)==0U;batch_this_cycle=ab.on;
     }
@@ -1097,13 +1105,13 @@ std::vector<MtpSharedExecutionCycle> cohort_drafts(std::span<const HipMtpGreedyC
             HipMtpRuntime::draft_batch_enter(runtimes,stream);++counters.batched_cycles;
             if(stats) stats->shared.draft_batch(batch.size());
         }
-    } else if(draft_batch_enabled()) {
+    } else if(batch_enabled) {
         for(std::size_t m=0;m<members.size();++m) if(stepping[m]) witness[m].draft_decline=MtpDraftBatchDecline::ab_off;
     }
     std::vector<bool> in_batch(members.size(),false);
     for(const auto m:batch) in_batch[m]=true;
     using clock=std::chrono::steady_clock;
-    const bool timing=draft_batch_enabled() && draft_batch_ab();
+    const bool timing=batch_enabled && draft_batch_ab();
     for(bool any=true;any;) {
         any=false;
         const auto t0=timing?clock::now():clock::time_point{};
@@ -1123,7 +1131,7 @@ std::vector<MtpSharedExecutionCycle> cohort_drafts(std::span<const HipMtpGreedyC
         }
         for(std::size_t m=0;m<members.size();++m) if(stepping[m] && !in_batch[m]) {
             launched[m]=members[m].runtime->draft_launch_step();
-            if(draft_batch_enabled() && launched[m]) ++counters.solo_rows;
+            if(batch_enabled && launched[m]) ++counters.solo_rows;
         }
         const auto t1=timing?clock::now():clock::time_point{};
         if(executed) for(std::size_t m=0;m<members.size();++m) (*executed)[m]+=launched[m]?1U:0U;
@@ -1140,7 +1148,7 @@ std::vector<MtpSharedExecutionCycle> cohort_drafts(std::span<const HipMtpGreedyC
         }
     }
     // The running totals every 8 cycles, every cycle when verifying (the exit summary needs an orderly shutdown).
-    if(draft_batch_enabled() && DraftBatchCounters::log() && ((counters.cycles&7U)==0U || draft_batch_verify())) counters.print();
+    if(batch_enabled && DraftBatchCounters::log() && ((counters.cycles&7U)==0U || draft_batch_verify())) counters.print();
     if(!runtimes.empty() && draft_batch_verify()) {
         ++counters.verified;
         const auto differing=HipMtpRuntime::draft_batch_verify_check(runtimes,stream);
@@ -1191,7 +1199,7 @@ std::vector<HipMtpGreedyCycleResult> joint_cycle(std::span<const HipMtpGreedyCoh
         std::vector<std::size_t> retained(members.size(),0U);
         // The controller's acceptance history learns from predictor drafts only (context rows have their own).
         auto observed=requests;
-        if(cohort_cycle_pack(members.size()) && !draft_batch_enabled()) {
+        if(cohort_cycle_pack(members.size()) && !draft_batch_enabled(members)) {
             std::vector<bool> chains(members.size(),false);
             for(std::size_t k=0;k<members.size();++k) chains[k]=open[k] && members[k].runtime->draft_chain_open();
             pack_predictor_owners(members,chains);
@@ -1223,7 +1231,7 @@ std::vector<HipMtpGreedyCycleResult> joint_cycle(std::span<const HipMtpGreedyCoh
         // The complete candidates (context rows included, marked by external_first) as choose() priced them: the yield
         // calibration compares like with like; observe() updates predictor histories below external_first only.
         controller.observe(requests,rows,accepted,draft_ms,target_ms,draft_steps);
-        if(draft_batch_enabled() && draft_batch_ab()) draft_batch_ab_timing().add(members.size(),draft_ms,draft_ms+target_ms,emitted);
+        if(draft_batch_enabled(members) && draft_batch_ab()) draft_batch_ab_timing().add(members.size(),draft_ms,draft_ms+target_ms,emitted);
         // STRIX_MTP_BATCH_LOG=2 adds the plan's estimate (of the executed plan, probes included) and per member
         // slot:position:limit:remaining budget:planned rows/predictor steps launched/predictor drafts retained
         // before extension/predictor drafts kept after it/all candidates/verified rows/accepted/emitted, the
@@ -1372,7 +1380,7 @@ std::vector<MtpSharedExecutionCycle> cohort_draft_phase(std::span<const HipMtpGr
     std::vector<MtpSharedExecutionCycle> drafts;
     if(interleaved) {
         drafts=cohort_drafts(members,open,stats);
-        if(cohort_cycle_pack(members.size()) && !draft_batch_enabled()) {
+        if(cohort_cycle_pack(members.size()) && !draft_batch_enabled(members)) {
             std::vector<bool> chains(members.size(),false);
             for(std::size_t m=0;m<members.size();++m) chains[m]=open[m] && members[m].runtime->draft_chain_open();
             pack_predictor_owners(members,chains);

@@ -3,6 +3,7 @@
 #include <string>
 #include "strix/qwen35/mtp/hip_mtp_target_hidden.hpp"
 #include "strix/mtp_depth_window_controller.hpp"
+#include "strix/spec/mtp/mtp_decode_policy.hpp"
 #include "strix/qwen35/mtp/hip_mtp_target_window.hpp"
 #include "strix/qwen35/mtp/hip_mtp_target_checkpoint.hpp"
 #include "strix/hip_known_prefix_window.hpp"
@@ -23,6 +24,8 @@ struct HipMtpWindowVerificationPolicy {
     std::shared_ptr<const std::string> cost_table_configuration;
     // The run's historical baseline (--baseline): no default cost-table directory (cost_table_directory_resolve).
     bool cost_table_baseline=false;
+    bool require_width_identity=false;
+    spec::MtpVerifyWidthProof width_proof, width_identities;
 };
 struct HipMtpVerifiedTargetRows {
     std::vector<HipMtpTargetHiddenTicket> committed_rows;
@@ -101,6 +104,8 @@ public:
     [[nodiscard]] std::vector<std::shared_ptr<HipKnownPrefixWindow>> window_owners() const;
     [[nodiscard]] std::vector<HipMtpWindowOwnerStats> owner_stats() const;
     [[nodiscard]] std::uint32_t logical_rows() const noexcept;
+    [[nodiscard]] std::uint32_t max_admitted_rows() const noexcept;
+    [[nodiscard]] std::string_view verify_width_identity(std::uint32_t rows) const noexcept;
     [[nodiscard]] bool failed() const noexcept;
     [[nodiscard]] std::uint64_t retained_payload_bytes() const noexcept;
     [[nodiscard]] HipMtpVerifiedTargetRows verify(SerialSessionContext&,DirectLaunchDispatcher&,

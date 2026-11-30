@@ -47,6 +47,8 @@ public:
     // (0 = full depth); the verifier receives every draft probability.
     void set_draft_min_probability(float);
     // At most this many predictor drafts per cycle (0 = no cap; default STRIX_MTP_DRAFT_DEPTH_MAX): drafts only.
+    void set_depth_grouping(bool enabled) noexcept;
+    [[nodiscard]] bool depth_grouping() const noexcept;
     void set_draft_depth_max(std::uint32_t);
     [[nodiscard]] std::uint32_t draft_depth_max() const noexcept;
     // Context n-gram extension of the draft chain (strix/mtp_ngram_draft.hpp): `prompt` is the request's

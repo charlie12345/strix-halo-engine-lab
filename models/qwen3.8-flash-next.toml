@@ -103,6 +103,20 @@ kind = "model"
 arms = ["mtp", "lookup"]
 weights = "q8_0"
 
+# Greedy decode candidates on gfx115x. Explicit evaluation until measured on each regime.
+[drafter.decode.solo]
+device = "gfx115?"
+confidence_cut = 0.8
+proposal_vocabulary_rows = 32768
+group_by_depth = false
+require_width_identity = true
+
+[drafter.decode.shared]
+device = "gfx115?"
+proposal_vocabulary_rows = 32768
+group_by_depth = true
+require_width_identity = true
+
 # Launchers project these columns into the engine's native, gated registry.
 [presets]
 default = "fast"

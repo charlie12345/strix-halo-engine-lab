@@ -2645,7 +2645,10 @@ private:
             s.greedy = std::make_unique<HipMtpGreedyRuntime>(s.runtime, qualified_, activated_, s.target, *s.session,
                 s.parents->resources, *s.dispatcher, s.parents);
             if (s.window) s.greedy->use_window_verifier(s.window);
-            if (m.draft_chain) s.greedy->set_draft_min_probability(mtp_draft_min_probability(m));
+            if (m.draft_chain) {
+                s.greedy->set_draft_min_probability(mtp_draft_min_probability(m));
+                s.greedy->set_depth_grouping(!s.request.sampler && m.shared_decode_policy.group_by_depth);
+            }
             s.wide_ok = !wide_rows.empty() && enable_wide && !s.request.constraint && !s.request.sampler && s.window &&
                 !s.window->survival_controller() && m.draft_chain && !(s.request.ngram_draft && !*s.request.ngram_draft);
             if (s.wide_ok) enable_wide(*s.greedy, s.request.prompt);
@@ -3193,6 +3196,7 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                 draft.base_tokens=HipMtpDraftHead::read_token_file(spec,static_cast<std::uint32_t>(model.vocab_size));
             }
             draft.context_capacity=m.draft_context_vocab;draft.q4=m.draft_q4;
+            if(!draft_sampler) apply_mtp_proposal_policy(draft,m,prompt,static_cast<std::uint32_t>(model.vocab_size));
             // Runner-up probabilities feed the survival controller; STRIX_MTP_DRAFT_TOP2=1 logs them (diagnostic).
             draft.runner_up=hip_mtp_survival_controller() || std::getenv("STRIX_MTP_DRAFT_TOP2")!=nullptr;
             draft_runtime.enable_draft_chain(std::move(draft),m.draft_exact);draft_runtime.observe_draft_context(prompt);

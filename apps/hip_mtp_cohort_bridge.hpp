@@ -151,11 +151,13 @@ inline void run_mtp_cohort_bridge(const Options& options, const ModelContract& m
                 draft.base_tokens = HipMtpDraftHead::read_token_file(spec, static_cast<std::uint32_t>(model.vocab_size));
             }
             draft.context_capacity = m.draft_context_vocab; draft.q4 = m.draft_q4;
+            if (!mtp_sampling(m)) apply_mtp_proposal_policy(draft,m,request.tokens,static_cast<std::uint32_t>(model.vocab_size));
             l.runtime->enable_draft_chain(std::move(draft), m.draft_exact); l.runtime->observe_draft_context(request.tokens);
             l.greedy = std::make_unique<HipMtpGreedyRuntime>(l.runtime, qualified, activated, l.target, session, r,
                 *request.dispatcher, parents);
             l.greedy->use_window_verifier(l.window);
             l.greedy->set_draft_min_probability(mtp_draft_min_probability(m));
+            l.greedy->set_depth_grouping(m.shared_decode_policy.group_by_depth);
             l.generated.reserve(static_cast<std::size_t>(options.generate_tokens));
             l.generated.push_back(l.pending.predicted_token());
         }

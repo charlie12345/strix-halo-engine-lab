@@ -216,6 +216,13 @@ __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsign
     const unsigned tiles_total = (key_last >> 4) - (key_begin >> 4) + 1U, share = (tiles_total + splits - 1U) / splits;
     unsigned kt_begin = key_begin + 16U * min(tiles_total, blockIdx.z * share);
     unsigned kt_end = key_begin + 16U * min(tiles_total, (blockIdx.z + 1U) * share); // exclusive
+    if constexpr (requires { P::key_split_plan(a); }) {
+        if (splits > 1U) {
+            const auto plan = P::key_split_plan(a);
+            kt_begin = plan.chunk_begin(blockIdx.z) & ~15U;
+            kt_end = (plan.chunk_end(blockIdx.z) + 15U) & ~15U;
+        }
+    }
     if (seg_tiles) { // chunkinv-attn-state-v1: segment z = absolute key tiles [z * seg_tiles, (z + 1) * seg_tiles)
         const unsigned lo = 16U * blockIdx.z * seg_tiles, hi = lo + 16U * seg_tiles, end = 16U * ((key_last >> 4) + 1U);
         kt_begin = max(key_begin, lo);

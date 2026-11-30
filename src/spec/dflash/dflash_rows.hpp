@@ -7,6 +7,8 @@
 // against the host reference's order.
 
 #include "dflash_math.hpp"
+#include "strix/attn/cache_rows.hpp"
+#include "strix/exec/draft_graph.hpp"
 #include "strix/spec/draft/pick_confidence.hpp"
 #include "strix/token_sampling_device.hpp"
 
@@ -37,6 +39,60 @@ STRIX_DFLASH_HD inline void reject(unsigned* failure) {
     *failure |= 1U;
 #endif
 }
+
+struct WidenGraphTaps {
+    const exec::DraftGraphInput* input;
+    float* output;
+    unsigned width;
+    STRIX_DFLASH_HD void operator()(std::size_t i) const {
+        const auto row = i / width;
+        output[i] = row < input->tap_rows
+            ? row_ops::decode_bf16(input->taps[std::size_t{input->tap_begin} * width + i]) : 0.0F;
+    }
+};
+
+// Context padding never writes the ring, even across a wrap. A null count
+// means every row of the query block is live.
+struct StoreIndirectKv {
+    const float* keys;
+    const float* values;
+    std::uint16_t* key_cache;
+    std::uint16_t* value_cache;
+    const std::uint32_t* first;
+    const unsigned* live_rows;
+    unsigned width;
+    unsigned slots;
+    unsigned* failure;
+    STRIX_DFLASH_HD void operator()(std::size_t i) const {
+        const auto row = i / width;
+        if (live_rows && row >= *live_rows) return;
+        namespace cache = attn::cache_rows;
+        const auto dst = cache::row_offset({width, slots}, std::uint64_t{*first} + row) + i % width;
+        const auto k = cache::encode(keys[i]);
+        const auto v = cache::encode(values[i]);
+        key_cache[dst] = k;
+        value_cache[dst] = v;
+        if (failure && (!cache::finite(keys[i]) || !cache::finite(values[i]) ||
+                        !cache::finite(k) || !cache::finite(v))) {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+            atomicOr(failure, 1U);
+#else
+            *failure |= 1U;
+#endif
+        }
+    }
+};
+
+template <class Row, class Input>
+struct AtResidentAnchor {
+    Row row;
+    const Input* input;
+    STRIX_DFLASH_HD void operator()(std::size_t i) const {
+        auto body = row;
+        body.anchor = input->anchor;
+        body(i);
+    }
+};
 
 // Canonical order of the top-k: larger value first, then the lower id (-0 == +0; NaN never enters).
 STRIX_DFLASH_HD inline bool better(float a, std::uint32_t ia, float b, std::uint32_t ib) {

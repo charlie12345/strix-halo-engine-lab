@@ -22,6 +22,11 @@
 #include "ops/rope/split_half_device.hpp"
 #include "strix/device/runtime.hpp"
 #include "strix/spec/draft/draft_runner.hpp"
+#include "strix/exec/draft_graph.hpp"
+#include "strix/attn/cache_rows.hpp"
+#include "strix/profile/all_on_tier.hpp"
+#include "attn_core/dense_flash_keysplit.hpp"
+#include "attn_core/prepared_gqa_attention.hpp"
 #include "strix/spec/block/block_parallel.hpp"
 #include "strix/spec/dflash/dflash_drafter.hpp"
 #include "strix/env_flags.hpp"
@@ -45,6 +50,8 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <cstdio>
 #include <cmath>
 #include <concepts>
 #include <cstdio>
@@ -131,6 +138,13 @@ struct KvRing {
 #endif
     }
 
+    void store_indirect(const float* k, const float* v, unsigned rows, const std::uint32_t* first,
+                        const unsigned* live_rows, unsigned* failure, gpu::Stream stream) const {
+        transform(std::size_t{rows} * width,
+                  StoreIndirectKv{k, v, keys.data(), values.data(), first, live_rows, width, slots, failure},
+                  stream, "store indirect DFlash KV");
+    }
+
     gpu::Buffer<std::uint16_t> keys, values;
     unsigned slots, width;
 };
@@ -141,44 +155,68 @@ struct HipAttentionPolicy
     : attn_core::dense::PreparedBf16Policy<kHeadDim, kGroup, false, false, 1U, 16U, true, false, RowWindow> {
     static constexpr float kScaleLog2 = 0.08838834764831845F * 1.4426950408889634F;
 };
+
+template <bool RowWindow>
+hipError_t attend_hip_block(unsigned kv_heads, unsigned window, const attn_core::PreparedGqaAttentionRows& block,
+                            const attn_core::dense::PreparedBf16Cache& view, const KvRing& ring,
+                            unsigned* failure, gpu::Stream stream, const std::uint32_t* device_anchor,
+                            std::span<float> split_workspace) {
+    namespace dense = attn_core::dense;
+    using Policy = HipAttentionPolicy<RowWindow>;
+    if (!device_anchor && (split_workspace.empty() ||
+        dense::block_key_split_plan(block.first_position, block.count, window, RowWindow).splits <= 1U))
+        return dense::append_prepared_bf16<Policy, true>(kv_heads, window, 0U, block, view, failure, stream, {}, 1U);
+    const auto args = dense::bind_prepared_bf16<Policy>(kv_heads, window, 0U, block, view, failure);
+    if (!Policy::valid(args)) return hipErrorInvalidValue;
+    if (device_anchor)
+        ring.store_indirect(block.keys, block.values, block.count, device_anchor, nullptr, failure, stream);
+    else
+        ring.store(block.keys, block.values, block.first_position, block.count, kv_heads, failure, stream);
+    const unsigned heads = kv_heads * kGroup;
+    if (split_workspace.empty()) {
+        using Replay = dense::PreparedBf16BlockPolicy<Policy, RowWindow, false>;
+        return dense::launch<Replay, true>({args, device_anchor}, heads, stream);
+    }
+    const auto splits = dense::block_key_split_capacity(block.count, window);
+    using Replay = dense::PreparedBf16BlockPolicy<Policy, RowWindow, true>;
+    return dense::launch<Replay, true>({args, device_anchor}, heads, stream, split_workspace.data(), splits);
+}
 #endif
 
 // Block rows always attend every block row. The per-query form bounds the preceding context by each position.
 inline void attend(unsigned heads, unsigned kv_heads, unsigned window, bool row_window, unsigned anchor,
                    unsigned rows, const KvRing& ring,
                    const float* q, const float* k, const float* v, float* output, const std::uint16_t* zeros,
-                   unsigned* failure, gpu::Stream stream, const std::uint32_t* device_anchor = nullptr) {
+                   unsigned* failure, gpu::Stream stream, const std::uint32_t* device_anchor = nullptr,
+                   std::span<float> split_workspace = {}) {
 #if defined(__HIPCC__)
     (void)heads;
-    if (device_anchor) throw std::invalid_argument("resident DFlash block attention is unbound");
     const attn_core::PreparedGqaAttentionRows block{q, k, v, nullptr, nullptr, output, anchor, rows};
     const attn_core::dense::PreparedBf16Cache view{ring.keys.data(), ring.values.data(), zeros, ring.slots, true};
     const auto status = row_window
-        ? attn_core::dense::append_prepared_bf16<HipAttentionPolicy<true>, true>(kv_heads, window, 0U, block, view,
-                                                                                  failure, stream, {}, 1U)
-        : attn_core::dense::append_prepared_bf16<HipAttentionPolicy<false>, true>(kv_heads, window, 0U, block, view,
-                                                                                   failure, stream, {}, 1U);
+        ? attend_hip_block<true>(kv_heads, window, block, view, ring, failure, stream, device_anchor, split_workspace)
+        : attend_hip_block<false>(kv_heads, window, block, view, ring, failure, stream, device_anchor, split_workspace);
     check(status, "attend DFlash block");
 #else
     (void)zeros;
     const cuda_core::AttentionDims dims{heads, kv_heads, kHeadDim, 1.0F / std::sqrt(static_cast<float>(kHeadDim)), ring.slots};
     const cuda_core::PreparedBf16Flash policy{nullptr, nullptr, 0U, window, true, true, row_window};
-    check(cuda_core::append_attention_prepared_bf16(dims, policy, q, k, v,
-        reinterpret_cast<__nv_bfloat16*>(ring.keys.data()), reinterpret_cast<__nv_bfloat16*>(ring.values.data()),
-        anchor, rows, output, stream, cuda_core::FlashPipe::pad2, failure, device_anchor), "attend DFlash block");
+    auto* keys = reinterpret_cast<__nv_bfloat16*>(ring.keys.data());
+    auto* values = reinterpret_cast<__nv_bfloat16*>(ring.values.data());
+    if (split_workspace.empty()) {
+        check(cuda_core::append_attention_prepared_bf16(dims, policy, q, k, v, keys, values, anchor, rows, output,
+              stream, cuda_core::FlashPipe::pad2, failure, device_anchor), "attend DFlash block");
+    } else {
+        check(cuda_core::kv_store_prepared_bf16(dims, k, v, keys, values, anchor, rows, true, stream,
+                                               device_anchor, window, failure), "store split DFlash block");
+        check(cuda_core::attention_prefill_prepared_bf16_split_block(dims, policy, q, keys, values, anchor, rows,
+            output, split_workspace, stream, device_anchor), "attend split DFlash block");
+        check(attn_core::enqueue_validate_prepared_finite(
+            {q, k, v, nullptr, nullptr, output, anchor, rows}, heads, kv_heads, kHeadDim, 0U, failure, stream),
+            "validate split DFlash block");
+    }
 #endif
 }
-
-template <class Row>
-struct AtResidentAnchor {
-    Row row;
-    const exec::ResidentDraftVerifyInput* input;
-    __device__ void operator()(std::size_t i) const {
-        auto body = row;
-        body.anchor = input->anchor;
-        body(i);
-    }
-};
 
 #if defined(__HIPCC__)
 namespace w6 = lowprec::hip_backend::w6;
@@ -272,6 +310,21 @@ private:
     weight::ResidentSlices tensors_;
 };
 
+// Measurement and gate-v2 evidence for one device and window regime.
+// The default constructor used by production selects unsplit attention.
+struct BlockSplitQualification {
+    profile::all_on::Tier tier = profile::all_on::Tier::exact;
+    bool gate_v2_passed = false;
+    std::uint64_t unsplit_ns = 0;
+    std::uint64_t split_ns = 0;
+
+    [[nodiscard]] bool admits() const {
+        using profile::all_on::Tier;
+        return (tier == Tier::fast || tier == Tier::turbo) && gate_v2_passed &&
+               split_ns != 0U && split_ns < unsplit_ns;
+    }
+};
+
 // Target adapter concept (the only model code):
 //   gpu::Stream stream();                             the target's stream (the drafter is ordered after its commit)
 //   unsigned max_rows();                              rows of one dense launch
@@ -284,6 +337,9 @@ private:
 //                                                    A supplied image outlives the drafter and its stream work.
 //   unsigned vocab_out();
 //   std::span<const std::uint16_t> committed_taps();  BF16 [position][tap_width], device
+// Optional graph binding: graph_context_rows() gives the largest width for
+// which padding rounded dense inputs preserves the live rows' arithmetic.
+// graph_identity() identifies any mutable target bindings captured by head().
 template <class Target>
 class Resident final : public ChainDrafter {
     using Projection = core::Bf16RowProjection;
@@ -301,11 +357,12 @@ public:
         const ResidentTokenDraftBatch* batch;
     };
 
-    Resident(Target target, const std::filesystem::path& dir, profile::Name tier = profile::Name::standard)
-        : Resident(std::move(target), open_asset(dir), tier) {}
+    Resident(Target target, const std::filesystem::path& dir, profile::Name tier = profile::Name::standard,
+             BlockSplitQualification split = {})
+        : Resident(std::move(target), open_asset(dir), tier, split) {}
 
 private:
-    Resident(Target target, Asset asset, profile::Name tier)
+    Resident(Target target, Asset asset, profile::Name tier, BlockSplitQualification split)
         : target_(std::move(target)), stream_(target_.stream()), vocab_out_(target_.vocab_out()),
           // Retain the measured anchored path by default. The query-relative path uses the host mask.
           plan_(asset.config, vocab_out_, target_.max_rows(), device_ops::kMaxTopK,
@@ -329,6 +386,7 @@ private:
           k_(std::size_t{c_.block} * plan_.kv_width), v_(k_.span().size()),
           gate_(std::size_t{c_.block} * c_.intermediate), up_(gate_.span().size()),
           delta_(std::size_t{c_.block} * std::max(plan_.delta_width, 1U)), zero_(device_ops::kHeadDim), failure_(1U),
+          split_workspace_(split_workspace_size(c_, split)),
           wide_(std::size_t{plan_.context_chunk} * c_.tap_width()), fused_(std::size_t{plan_.context_chunk} * c_.hidden),
           ck_(std::size_t{plan_.context_chunk} * plan_.kv_width), cv_(ck_.span().size()),
           logits_(std::size_t{max_drafts()} * vocab_out_),
@@ -351,6 +409,19 @@ private:
     }
 
 public:
+    ~Resident() override {
+        if (!graph_trace_) return;
+        unsigned captures = 0U;
+        std::uint64_t graph_launches = 0U;
+        for (const auto& slot : graph_slots_) {
+            captures += slot.graph.instantiations();
+            graph_launches += slot.graph.submissions().launches;
+        }
+        std::fprintf(stderr, "dflash graph captures=%u launches=%llu passes=%llu digest=%016llx\n",
+                     captures, static_cast<unsigned long long>(graph_launches), static_cast<unsigned long long>(passes_),
+                     static_cast<unsigned long long>(proposal_digest_));
+    }
+
     [[nodiscard]] const Config& config() const noexcept { return c_; }
     [[nodiscard]] unsigned max_drafts() const noexcept { return plan_.max_drafts(); }
     [[nodiscard]] unsigned projected_tap_frontier() const noexcept { return projected_; }
@@ -428,8 +499,7 @@ public:
 
     // This submission uses the same forward as the greedy host adapter. The
     // lease owner supplies the device copy of input, and owns storage until
-    // the target has published or rolled back. Position-valued attention
-    // launches are still keyed to this input's host frontier.
+    // the target has published or rolled back.
     [[nodiscard]] ResidentProposals enqueue_resident(const exec::ResidentDraftVerifyInput& input,
         const exec::ResidentDraftVerifyInput* device_input, unsigned count, const TokenSampler* sampler = nullptr,
         ProposalStorage storage = {}) {
@@ -441,32 +511,59 @@ public:
         return select_resident_path(device_input, count, sampler, storage);
     }
 
-    // Eager refresh enqueues only the committed tap delta. Keep the same
-    // stream through replay so the draft block sees those projected rows.
+    // Existing eager binding for callers whose graph omits context projection.
     void prepare_resident_context(const exec::ResidentDraftVerifyInput& input, unsigned count) {
+        validate_resident_context(input, count);
+        prepare_context(input.frontier);
+    }
+
+    [[nodiscard]] bool supports_captured_context() const {
+        if constexpr (requires(const Target& target) { target.graph_context_rows(); target.graph_identity(); }) {
+#if !defined(__HIPCC__)
+            if (!row_weights_.empty()) return false;
+#endif
+            return c_.block <= target_.graph_context_rows() && c_.block <= context_chunk();
+        }
+        return false;
+    }
+
+    // Owners of a joint draft/verify graph stage this metadata alongside
+    // the validated request. Advance the draft frontier only on submission.
+    [[nodiscard]] exec::DraftGraphInput stage_captured_context(const exec::ResidentDraftVerifyInput& input,
+                                                              unsigned count) {
+        validate_resident_context(input, count);
+        if (!supports_captured_context()) throw std::invalid_argument("resident DFlash context capture is unbound");
+        return stage_context(input.frontier, input.anchor);
+    }
+
+    void publish_captured_context(const exec::DraftGraphInput& input) {
+        if (input.tap_begin != projected_ || input.frontier < input.tap_begin ||
+            input.frontier - input.tap_begin != input.tap_rows || input.tap_rows > c_.block)
+            throw std::logic_error("stale resident DFlash context submission");
+        projected_ = input.frontier;
+    }
+
+    // All pointers captured here must belong to the slot's program. Request
+    // and context metadata are the images validated by that slot's owner.
+    [[nodiscard]] ResidentProposals enqueue_captured_proposal(const exec::ResidentDraftVerifyInput* device_input,
+        unsigned count, bool has_resident_block_append, const TokenSampler* sampler = nullptr,
+        ProposalStorage storage = {}, const exec::DraftGraphInput* context = nullptr) {
+        if (!device_input || !has_resident_block_append || (context && !supports_captured_context()))
+            throw std::invalid_argument("resident DFlash block append is unbound");
+        validate_proposal_storage(count, sampler, storage);
+        if (context) project_captured_context(context);
+        forward_block(0U, 0U, count, device_input);
+        return select_resident_path(device_input, count, sampler, storage);
+    }
+
+private:
+    void validate_resident_context(const exec::ResidentDraftVerifyInput& input, unsigned count) const {
         if (failed_ || count == 0U || count > max_drafts() || count >= exec::kResidentDraftVerifyRows ||
             count >= exec::resident_draft_verify_room(input) || input.anchor >= c_.vocab ||
             c_.block > input.context - input.frontier || input.tap_frontier != projected_)
             throw std::invalid_argument("invalid resident DFlash proposal window");
-        prepare_context(input.frontier);
     }
 
-#if !defined(__HIPCC__)
-    // The slot owner prepares context before each replay and guarantees that
-    // its device input is the validated request. Enable only on a backend with
-    // the device-position block store and flash bound as one append.
-    [[nodiscard]] ResidentProposals enqueue_captured_proposal(const exec::ResidentDraftVerifyInput* device_input,
-        unsigned count, bool has_resident_block_append, const TokenSampler* sampler = nullptr,
-        ProposalStorage storage = {}) {
-        if (!device_input || !has_resident_block_append)
-            throw std::invalid_argument("resident DFlash block append is unbound");
-        validate_proposal_storage(count, sampler, storage);
-        forward_block(0U, 0U, count, device_input);
-        return select_resident_path(device_input, count, sampler, storage);
-    }
-#endif
-
-private:
     void validate_proposal_storage(unsigned count, const TokenSampler* sampler, const ProposalStorage& storage) const {
         if (count == 0U || count > max_drafts() || count >= exec::kResidentDraftVerifyRows ||
             (!sampler && storage.batch))
@@ -520,6 +617,13 @@ public:
     }
 
 private:
+    [[nodiscard]] static std::size_t split_workspace_size(const Config& c, BlockSplitQualification split) {
+        namespace dense = attn_core::dense;
+        if (!split.admits() || !envcfg::flag("STRIX_DFLASH_SPLIT_KV", true, EnvFlagMatch::exact)) return 0U;
+        const auto capacity = dense::block_key_split_capacity(c.block, c.window);
+        return dense::workspace_floats(c.block, c.heads, c.head_dim, capacity);
+    }
+
 #if defined(__HIPCC__)
     [[nodiscard]] q6p::Tensor selector_w6() {
         if constexpr (requires(Target& target) { { target.prepare_selector_w6() } -> std::same_as<q6p::Tensor>; }) {
@@ -620,28 +724,50 @@ private:
     }
 #endif
 
+    void project_context_chunk(unsigned first, unsigned rows, const exec::DraftGraphInput* input = nullptr) {
+        const auto tw = c_.tap_width();
+        const std::array fc{Projection{weights_.get("fc.weight"), c_.hidden, fused_.data(), true}};
+        dense(wide_.data(), tw, rows, fc);
+        device_ops::rms(fused_.data(), weights_.get("hidden_norm.weight"), fused_.data(), rows, c_.hidden, c_.eps, stream_);
+        for (unsigned l = 0; l < c_.layers; ++l) {
+            const std::array kv{LayerProjection{LayerLinear::k, plan_.kv_width, ck_.data()},
+                                LayerProjection{LayerLinear::v, plan_.kv_width, cv_.data()}};
+            layer_dense(fused_.data(), c_.hidden, rows, l, kv);
+            device_ops::norm_rotary(ck_.data(), weights_.layer(l, "self_attn.k_norm.weight"), rows, c_.kv_heads, first,
+                                    c_.eps, c_.rope_theta, stream_, input ? &input->tap_begin : nullptr);
+            if (input) {
+                rings_[l]->store_indirect(ck_.data(), cv_.data(), rows, &input->tap_begin, &input->tap_rows,
+#if defined(__HIPCC__)
+                                          failure_.data(),
+#else
+                                          nullptr,
+#endif
+                                          stream_);
+            } else {
+                rings_[l]->store(ck_.data(), cv_.data(), first, rows, c_.kv_heads, failure_.data(), stream_);
+            }
+        }
+    }
+
+    [[nodiscard]] unsigned context_chunk() const {
+#if defined(__HIPCC__)
+        if (weights_.w6_bound()) return std::min(plan_.context_chunk, lowprec::w6::kMaxRows);
+#endif
+        return plan_.context_chunk;
+    }
+
+    [[nodiscard]] attn_core::mask::Range context_append(unsigned end) const {
+        return plan_.context_append(projected_, end);
+    }
+
     // Transform only the newly committed tap rows in the next block's live context.
     void refresh(std::span<const std::uint16_t> taps, attn_core::mask::Range append) {
         const auto tw = c_.tap_width();
-        auto max_rows = plan_.context_chunk;
-#if defined(__HIPCC__)
-        if (weights_.w6_bound()) max_rows = std::min(max_rows, lowprec::w6::kMaxRows);
-#endif
         for (auto first = append.begin; first < append.end;) {
-            const auto rows = std::min(max_rows, append.end - first);
+            const auto rows = std::min(context_chunk(), append.end - first);
             device_ops::transform(std::size_t{rows} * tw, core::row_transforms::WidenRepeatedBf16Row{
                 taps.data() + std::size_t{first} * tw, wide_.data(), rows * tw}, stream_, "widen DFlash taps");
-            const std::array fc{Projection{weights_.get("fc.weight"), c_.hidden, fused_.data(), true}};
-            dense(wide_.data(), tw, rows, fc);
-            device_ops::rms(fused_.data(), weights_.get("hidden_norm.weight"), fused_.data(), rows, c_.hidden, c_.eps, stream_);
-            for (unsigned l = 0; l < c_.layers; ++l) {
-                const std::array kv{LayerProjection{LayerLinear::k, plan_.kv_width, ck_.data()},
-                                    LayerProjection{LayerLinear::v, plan_.kv_width, cv_.data()}};
-                layer_dense(fused_.data(), c_.hidden, rows, l, kv);
-                device_ops::norm_rotary(ck_.data(), weights_.layer(l, "self_attn.k_norm.weight"), rows, c_.kv_heads, first,
-                                        c_.eps, c_.rope_theta, stream_);
-                rings_[l]->store(ck_.data(), cv_.data(), first, rows, c_.kv_heads, failure_.data(), stream_);
-            }
+            project_context_chunk(first, rows);
             first += rows;
         }
         projected_ = append.end;
@@ -674,7 +800,7 @@ private:
                                 c_.rope_theta, stream_, device_anchor);
         device_ops::attend(c_.heads, c_.kv_heads, plan_.attention_window(), plan_.row_window,
                            anchor, R, *rings_[l], q_.data(), k_.data(), v_.data(),
-                           att_.data(), zero_.data(), failure_.data(), stream_, device_anchor);
+                           att_.data(), zero_.data(), failure_.data(), stream_, device_anchor, split_workspace_.span());
         device_ops::transform(att_.span().size(), core::row_transforms::Bf16Round{att_.data()}, stream_, "round DFlash attention");
         const std::array o{LayerProjection{LayerLinear::o, c_.hidden, branch_.data()}};
         layer_dense(att_.data(), plan_.query_width, R, l, o);
@@ -707,12 +833,17 @@ private:
                   "DFlash top-k merge");
     }
 
-    void prepare_context(std::uint64_t position) {
+    [[nodiscard]] auto validated_taps(std::uint64_t position) const {
         const auto taps = target_.committed_taps();
         const auto tw = c_.tap_width();
         if (position == 0U || position > UINT32_MAX || taps.size() % tw != 0U || position != taps.size() / tw)
             throw std::invalid_argument("invalid resident DFlash tap frontier");
-        const auto append = plan_.context_append(projected_, static_cast<unsigned>(position));
+        return taps;
+    }
+
+    void prepare_context(std::uint64_t position) {
+        const auto taps = validated_taps(position);
+        const auto append = context_append(static_cast<unsigned>(position));
 #if !defined(__HIPCC__)
         projection_binding_frozen_ = true;
 #endif
@@ -720,8 +851,8 @@ private:
         refresh(taps, append);
     }
 
-    void forward_block(std::uint32_t token, std::uint32_t anchor, unsigned k,
-                       const exec::ResidentDraftVerifyInput* device_input = nullptr) {
+    template <class Input = exec::ResidentDraftVerifyInput>
+    void forward_block(std::uint32_t token, std::uint32_t anchor, unsigned k, const Input* device_input = nullptr) {
         const auto R = c_.block;
         const auto elements = std::size_t{R} * c_.hidden;
         const device_ops::EmbedBlock embedding{target_.embed_table(), token, c_.mask_token, c_.hidden, x_.data()};
@@ -770,6 +901,54 @@ private:
                               "DFlash selector path");
     }
 
+    [[nodiscard]] exec::DraftGraphInput stage_context(unsigned anchor, unsigned token) {
+        const auto taps = validated_taps(anchor);
+        const auto append = context_append(anchor);
+        const auto first = exec::draft_eager_context_end(append.begin, append.end, context_chunk(), c_.block);
+#if !defined(__HIPCC__)
+        projection_binding_frozen_ = true;
+#endif
+        device_ops::gpu::clear(failure_.data(), sizeof(unsigned), stream_);
+        refresh(taps, {append.begin, first});
+        return {taps.data(), first, anchor - first, anchor, token};
+    }
+
+    void project_captured_context(const exec::DraftGraphInput* input) {
+        device_ops::transform(std::size_t{c_.block} * c_.tap_width(),
+            device_ops::WidenGraphTaps{input, wide_.data(), c_.tap_width()}, stream_, "widen captured DFlash taps");
+        project_context_chunk(0U, c_.block, input);
+    }
+
+    // The synchronous greedy adapter owns staging until completion. Each
+    // admitted proposal width gets one program, reused across tap deltas.
+    bool try_graph(unsigned token, unsigned anchor, unsigned proposals) {
+        if constexpr (requires(const Target& target) { target.graph_context_rows(); target.graph_identity(); }) {
+            if (!graph_enabled_ || proposals >= graph_slots_.size() || !supports_captured_context()) return false;
+            const auto metadata = stage_context(anchor, token);
+            const exec::DraftGraphShape shape{proposals, c_.block, target_.graph_identity()};
+            auto& slot = graph_slots_[proposals];
+            if (slot.shape != shape) {
+                slot.graph.reset();
+                slot.shape = shape;
+            }
+            const bool launched = slot.graph.try_launch_bound(stream_, proposals, metadata, [&] {
+                const auto* input = slot.graph.capture_descriptor();
+                project_captured_context(input);
+                forward_block(0U, 0U, shape.proposals, input);
+                enqueue_greedy_path(shape.proposals);
+            });
+            if (launched) {
+                publish_captured_context(metadata);
+            } else {
+                refresh(validated_taps(anchor), {metadata.tap_begin, anchor});
+                forward_block(token, anchor, proposals);
+                enqueue_greedy_path(proposals);
+            }
+            return true;
+        }
+        return false;
+    }
+
     void submit_draft(const exec::StepBlock& step, std::span<exec::RowOut> picks, std::span<float> confidence) {
         const auto& anchor = step.row[0];
         const auto rows = std::span(step.row).first(step.h.rows);
@@ -778,9 +957,11 @@ private:
         }));
         if (step.h.rows != c_.block || anchor.token >= c_.vocab || k == 0U || k > max_drafts())
             throw std::invalid_argument("invalid resident DFlash block");
-        prepare_context(anchor.position);
-        forward_block(anchor.token, anchor.position, k);
-        enqueue_greedy_path(k);
+        if (!try_graph(anchor.token, anchor.position, k)) {
+            prepare_context(anchor.position);
+            forward_block(anchor.token, anchor.position, k);
+            enqueue_greedy_path(k);
+        }
 
         std::array<std::uint32_t, exec::kStepMaxRows> tokens{};
         const auto proposals = std::span(tokens).first(k);
@@ -797,6 +978,14 @@ private:
             throw std::runtime_error("DFlash rejected non-finite attention or proposal logits");
         for (std::uint32_t i = 0; i < k; ++i)
             picks[i + 1U] = {proposals[i], 0.0F, 0.0F, exec::RowStatus::picked};
+        if (graph_trace_) {
+            ++passes_;
+            speculation_rng_detail::hash_word(proposal_digest_, k);
+            for (unsigned row = 0U; row < k; ++row) {
+                speculation_rng_detail::hash_word(proposal_digest_, proposals[row]);
+                speculation_rng_detail::hash_word(proposal_digest_, std::bit_cast<std::uint32_t>(scores[row]));
+            }
+        }
     }
 
     Target target_;
@@ -820,6 +1009,7 @@ private:
     device_ops::gpu::Buffer<float> x_, n_, t_, branch_, q_, att_, k_, v_, gate_, up_, delta_;
     device_ops::gpu::Buffer<std::uint16_t> zero_;
     device_ops::gpu::Buffer<unsigned> failure_;
+    device_ops::gpu::Buffer<float> split_workspace_;
     device_ops::gpu::Buffer<float> wide_, fused_, ck_, cv_, logits_, top_values_;
     device_ops::gpu::Buffer<std::uint32_t> top_ids_;
     device_ops::gpu::Buffer<float> mid_values_;
@@ -829,6 +1019,15 @@ private:
     device_ops::gpu::Buffer<float> hsel_, edges_;
     device_ops::gpu::Buffer<std::uint32_t> picks_;
     device_ops::gpu::Buffer<float> confidence_{std::size_t{max_drafts()}};
+    struct GraphSlot {
+        exec::DraftGraphShape shape{};
+        device_ops::gpu::BasicStepGraph<exec::DraftGraphInput> graph;
+    };
+    std::array<GraphSlot, exec::kResidentDraftVerifyRows> graph_slots_{};
+    const bool graph_trace_ = envcfg::flag("STRIX_DFLASH_GRAPH_TRACE", false, EnvFlagMatch::exact);
+    std::uint64_t proposal_digest_ = speculation_rng_detail::offset;
+    std::uint64_t passes_ = 0U;
+    const bool graph_enabled_ = envcfg::flag("STRIX_DFLASH_GRAPH", false, EnvFlagMatch::exact);
     unsigned projected_ = 0U;
     unsigned completed_failure_ = 0U;
     bool failed_ = false;

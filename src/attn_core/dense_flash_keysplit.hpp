@@ -1,6 +1,7 @@
 #pragma once
 
 #include "masks.hpp"
+#include "strix/attention_split_plan.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -32,6 +33,60 @@ inline unsigned small_row_key_splits(unsigned first_position, unsigned rows, uns
     const unsigned keys = first_position - mask::window_lo(first_position, window) + rows;
     const unsigned splits = 1U + (keys - 1U) / kKeySplitTargetKeys;
     return splits < kKeySplitMaxChunks ? splits : kKeySplitMaxChunks;
+}
+
+// Noncausal rows share their block suffix. The union begins at row
+// zero's window edge, so a long absolute prefix adds no split work.
+inline constexpr attn_split::SplitShape kBlockKeySplitShape{kKeySplitTargetKeys, kKeySplitMaxChunks, true};
+
+#if defined(__HIPCC__) || defined(__CUDACC__)
+__host__ __device__
+#endif
+constexpr auto block_key_split_plan(unsigned anchor, unsigned rows, unsigned window, bool row_window) {
+    if (rows == 0U || rows > kKeySplitMaxRows || window == 0U || rows > ~0U - anchor)
+        return attn_split::DecodeSplitPlan{};
+    const auto keys = row_window ? mask::block_row_range(anchor, rows, 0U, window)
+                                 : mask::block_range(anchor, rows, window);
+    return attn_split::decode_split_interval(keys.begin, keys.end - 1U, kBlockKeySplitShape);
+}
+
+constexpr unsigned block_key_split_capacity(unsigned rows, unsigned window) {
+    if (rows == 0U || rows > kKeySplitMaxRows || window == 0U || rows > ~0U - window) return 0U;
+    return attn_split::decode_split_capacity(window + rows, window + rows, kBlockKeySplitShape);
+}
+
+// Segment records are laid out in ascending key order: [max, sum, PV...]
+// for every query. This numerical route is distinct from unsplit flash.
+struct BlockSplitRecords {
+    const float* first;
+    std::size_t pitch;
+    unsigned splits;
+
+#if defined(__HIPCC__) || defined(__CUDACC__)
+    __host__ __device__
+#endif
+    const float* segment(unsigned index) const { return first + index * pitch; }
+};
+
+template <class Math>
+#if defined(__HIPCC__) || defined(__CUDACC__)
+__host__ __device__
+#endif
+float merge_block_split_component(BlockSplitRecords records, unsigned component) {
+    float max_score = mask::excluded_score;
+    for (unsigned i = 0; i < records.splits; ++i) {
+        const float* record = records.segment(i);
+        if (record[1] != 0.0F && record[0] > max_score) max_score = record[0];
+    }
+    float numerator = 0.0F, denominator = 0.0F;
+    for (unsigned i = 0; i < records.splits; ++i) {
+        const float* record = records.segment(i);
+        if (record[1] == 0.0F) continue;
+        const float weight = Math::exp2(record[0] - max_score);
+        denominator = Math::fma(weight, record[1], denominator);
+        numerator = Math::fma(weight, record[2U + component], numerator);
+    }
+    return numerator / denominator;
 }
 
 }  // namespace strix::attn_core::dense

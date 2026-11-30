@@ -202,6 +202,15 @@ cudaError_t attention_prefill_prepared_bf16(const AttentionDims& d, const Prepar
                                             FlashPipe pipe = FlashPipe::pad2,
                                             const std::uint32_t* device_position = nullptr);
 
+// Qualification entry for split-KV bidirectional attention. Callers
+// own the pre-appended cache and must qualify the numerical identity before
+// binding this route in a production tier.
+std::size_t prepared_bf16_block_split_workspace_floats(const AttentionDims& d, unsigned rows, unsigned window);
+cudaError_t attention_prefill_prepared_bf16_split_block(
+    const AttentionDims& d, const PreparedBf16Flash& prepared, const float* q,
+    const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache, std::uint32_t pos0, std::uint32_t rows,
+    float* out, std::span<float> workspace, cudaStream_t stream, const std::uint32_t* device_position = nullptr);
+
 // Experimental FP16-cache decode flash, one row at a time, D128 or D256. Q and output are contiguous FP32.
 // K/V are FP16 [slot][kv_head][dim]; the caller provides finite FP16 K/V and FP32 Q in the finite FP16 range.
 // QK uses RNE(Q) and its FP16 residual, P V uses one FP16 probability and FP32 accumulation.

@@ -15,6 +15,7 @@
 #include "common.cuh"
 #include "attn_core/causal_prefill_order.hpp"
 #include "attn_core/masks.hpp"
+#include "attn_core/dense_flash_keysplit.hpp"
 #include "attn_core/prepared_step.hpp"
 #include "attn_core/relative_bias.hpp"
 #include "core/byte_range.hpp"
@@ -217,7 +218,7 @@ __device__ __forceinline__ void flash_body(AttentionDims d, const float* q, Grou
                                            const FlashProjection& projection = {}) {
     static_assert(!Projected || (Prepared && !Bidirectional && !Keys::step), "projected bias: prompt rows only");
     static_assert(!QueryTwo || Fp16);
-    static_assert(!SplitKeys || HeadRows);
+    static_assert(!SplitKeys || HeadRows || Bidirectional);
     // HeadRows: decode with the MMA rows = the query heads sharing one K/V head (block = K/V head), FP16 cache and query residual.
     static_assert(!HeadRows || (Prepared && Fp16 && QueryTwo && !Bf16Gate && !Bidirectional && !Keys::step && !Projected && !BiasAhead));
     constexpr int D = LY::D, KT = LY::keys;
@@ -257,7 +258,12 @@ __device__ __forceinline__ void flash_body(AttentionDims d, const float* q, Grou
     std::uint32_t first_key = Bidirectional ? fixed.begin :
         (Prepared ? attn_core::mask::window_lo(pos0 + row_base, prepared.window) : 0U);
     if constexpr (SplitKeys) {
-        const auto plan = attn_split::decode_split_plan(pos0, prepared.window);
+        const auto plan = [&] {
+            if constexpr (Bidirectional)
+                return attn_core::dense::block_key_split_plan(pos0, rows, prepared.window, RowWindow);
+            else
+                return attn_split::decode_split_plan(pos0, prepared.window);
+        }();
         if (blockIdx.y >= plan.splits) return;
         first_key = plan.chunk_begin(blockIdx.y);
         nkeys = plan.chunk_end(blockIdx.y);
@@ -508,7 +514,9 @@ __device__ __forceinline__ void flash_body(AttentionDims d, const float* q, Grou
                         const auto lo = attn_core::mask::window_lo(qp, prepared.window);
                         if constexpr (Bidirectional) {
                             const auto live_keys = j < 2 ? row_keys0 : row_keys1;
-                            if (qr >= rows || !live_keys.contains(kp)) v = attn_core::mask::excluded_score;
+                            bool visible = qr < rows && live_keys.contains(kp);
+                            if constexpr (SplitKeys) visible = visible && kp >= first_key && kp < nkeys;
+                            if (!visible) v = attn_core::mask::excluded_score;
                         } else {
                             bool visible = qr < rows && attn_core::mask::causal_ok(kp, qp, lo);
                             if constexpr (SplitKeys) visible = visible && kp >= first_key && kp < nkeys;
@@ -593,17 +601,21 @@ __device__ __forceinline__ void flash_body(AttentionDims d, const float* q, Grou
     l1 += __shfl_xor_sync(0xffffffffu, l1, 2);
     if constexpr (SplitKeys) {
         constexpr unsigned stride = D + 2U;
-        float* part = out + std::size_t{blockIdx.y} * d.heads * stride;
+        const unsigned row0 = Bidirectional ? qrow0 : 0U;
+        const unsigned row1 = Bidirectional ? qrow1 : 0U;
+        const auto query0 = std::size_t{row0} * d.heads + h0;
+        const auto query1 = std::size_t{row1} * d.heads + h1;
+        float* part = out + std::size_t{blockIdx.y} * (Bidirectional ? rows : 1U) * d.heads * stride;
         if ((!SliceValues || warp == 0) && q4 == 0) {
-            if (qrow0 < rows) { part[std::size_t{h0} * stride] = m0; part[std::size_t{h0} * stride + 1] = l0; }
-            if (qrow1 < rows) { part[std::size_t{h1} * stride] = m1; part[std::size_t{h1} * stride + 1] = l1; }
+            if (qrow0 < rows) { part[query0 * stride] = m0; part[query0 * stride + 1] = l0; }
+            if (qrow1 < rows) { part[query1 * stride] = m1; part[query1 * stride + 1] = l1; }
         }
 #pragma unroll
         for (int nt = 0; nt < VD / 8; ++nt) {
             const unsigned col = value_base + 8 * nt + 2 * q4;
-            if (qrow0 < rows) *reinterpret_cast<float2*>(part + std::size_t{h0} * stride + 2 + col) =
+            if (qrow0 < rows) *reinterpret_cast<float2*>(part + query0 * stride + 2 + col) =
                 make_float2(o[nt][0], o[nt][1]);
-            if (qrow1 < rows) *reinterpret_cast<float2*>(part + std::size_t{h1} * stride + 2 + col) =
+            if (qrow1 < rows) *reinterpret_cast<float2*>(part + query1 * stride + 2 + col) =
                 make_float2(o[nt][2], o[nt][3]);
         }
         return;
@@ -662,6 +674,50 @@ flash_prepared_block_at_position_kernel(AttentionDims d, PreparedBf16Flash prepa
     if (prepared.wrapped ? keys.end - keys.begin > d.max_positions : keys.end > d.max_positions) return;
     flash_body<LY, true, false, true, ContiguousFlashKeys, false, false, false, false, false, false, RowWindow>(
         d, q, {rows, d.heads, d.head_dim}, nullptr, {}, kc, vc, first, rows, out, tiles, tiles * d.heads, 8U, prepared);
+}
+
+// The same tile body as the unsplit block, with per-(row, head) records.
+template <bool RowWindow>
+__global__ void __launch_bounds__(256, 1)
+flash_prepared_block_split_kernel(AttentionDims d, PreparedBf16Flash prepared, const float* q,
+                                  const __nv_bfloat16* kc, const __nv_bfloat16* vc, std::uint32_t pos,
+                                  const std::uint32_t* position, unsigned rows, float* partial, float* out) {
+    if (position) pos = *position;
+    if (pos > step_position_limit - rows) return;
+    const auto plan = attn_core::dense::block_key_split_plan(pos, rows, prepared.window, RowWindow);
+    if (blockIdx.y >= plan.splits ||
+        (prepared.wrapped ? plan.keys > d.max_positions : plan.last >= d.max_positions)) return;
+    using LY = PadLayoutShape<128>;
+    const GroupedView layout{rows, d.heads, d.head_dim};
+    if (plan.splits == 1U) {
+        flash_body<LY, true, false, true, ContiguousFlashKeys, false, false, false, false, false, false, RowWindow>(
+            d, q, layout, nullptr, {}, kc, vc, pos, rows, out, 1U, d.heads, 8U, prepared);
+    } else {
+        flash_body<LY, true, false, true, ContiguousFlashKeys, false, false, false, false, false, false, RowWindow, true>(
+            d, q, layout, nullptr, {}, kc, vc, pos, rows, partial, 1U, d.heads, 8U, prepared);
+    }
+}
+
+struct BlockSplitMath {
+    __host__ __device__ static float exp2(float x) { return exp2f(x); }
+    __host__ __device__ static float fma(float a, float b, float c) { return fmaf(a, b, c); }
+};
+
+__global__ void merge_prepared_block_split(AttentionDims d, PreparedBf16Flash prepared, std::uint32_t pos,
+                                           const std::uint32_t* position, unsigned rows, const float* partial,
+                                           float* out) {
+    if (position) pos = *position;
+    if (pos > step_position_limit - rows) return;
+    const auto plan = attn_core::dense::block_key_split_plan(pos, rows, prepared.window, prepared.row_window);
+    if (plan.splits <= 1U ||
+        (prepared.wrapped ? plan.keys > d.max_positions : plan.last >= d.max_positions)) return;
+    const auto query = std::size_t{blockIdx.y} * d.heads + blockIdx.x;
+    const unsigned stride = d.head_dim + 2U;
+    const attn_core::dense::BlockSplitRecords records{
+        partial + query * stride, std::size_t{rows} * d.heads * stride, plan.splits};
+    const unsigned component = threadIdx.x;
+    out[query * d.head_dim + component] =
+        attn_core::dense::merge_block_split_component<BlockSplitMath>(records, component);
 }
 
 template <class LY, bool LongestFirst = false>
@@ -954,6 +1010,43 @@ cudaError_t attention_prefill_prepared_bf16(const AttentionDims& d, const Prepar
                                                                device_position);
     return launch_flash_prepared<PadLayoutShape<128>>(d, prepared, q, k_cache, v_cache, pos0, rows, out, stream,
                                                      device_position);
+}
+
+std::size_t prepared_bf16_block_split_workspace_floats(const AttentionDims& d, unsigned rows, unsigned window) {
+    const unsigned capacity = attn_core::dense::block_key_split_capacity(rows, window);
+    if (capacity <= 1U || d.head_dim != 128U ||
+        d.heads > std::numeric_limits<std::size_t>::max() / sizeof(float) / capacity / rows / (d.head_dim + 2U)) return 0U;
+    return attn_core::dense::workspace_floats(rows, d.heads, d.head_dim, capacity);
+}
+
+cudaError_t attention_prefill_prepared_bf16_split_block(
+    const AttentionDims& d, const PreparedBf16Flash& prepared, const float* q,
+    const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache, std::uint32_t pos0, std::uint32_t rows,
+    float* out, std::span<float> workspace, cudaStream_t stream, const std::uint32_t* device_position) {
+    const auto needed = prepared_bf16_block_split_workspace_floats(d, rows, prepared.window);
+    if (!prepared.bidirectional || !prepared.window || !workspace.data() ||
+        reinterpret_cast<std::uintptr_t>(workspace.data()) % 16U || needed == 0U || workspace.size() < needed ||
+        !can_launch_prepared_bf16_flash(d, prepared, q, k_cache, v_cache, pos0, rows, out, FlashPipe::pad2))
+        return cudaErrorInvalidValue;
+    const auto output_bytes = std::size_t{rows} * d.heads * d.head_dim * sizeof(float);
+    const auto cache_bytes = std::size_t{d.max_positions} * d.kv_heads * d.head_dim * sizeof(__nv_bfloat16);
+    if (!core::reads_disjoint_from_writes(
+            {{q, output_bytes}, {out, output_bytes}, {k_cache, cache_bytes}, {v_cache, cache_bytes},
+             {device_position, device_position ? sizeof(*device_position) : 0U}},
+            {{workspace.data(), needed * sizeof(float)}})) return cudaErrorInvalidValue;
+    static_assert(attn_core::dense::kKeySplitTargetKeys % PadLayoutShape<128>::keys == 0U);
+    if (!device_position && attn_core::dense::block_key_split_plan(pos0, rows, prepared.window, prepared.row_window).splits == 1U)
+        return attention_prefill_prepared_bf16(d, prepared, q, k_cache, v_cache, pos0, rows, out, stream);
+    const auto capacity = attn_core::dense::block_key_split_capacity(rows, prepared.window);
+    const dim3 grid(d.heads, capacity);
+    const auto kernel = prepared.row_window ? flash_prepared_block_split_kernel<true>
+                                            : flash_prepared_block_split_kernel<false>;
+    kernel<<<grid, 256, smem_bytes<PadLayoutShape<128>>(), stream>>>(
+        d, prepared, q, k_cache, v_cache, pos0, device_position, rows, workspace.data(), out);
+    if (const auto status = cudaGetLastError(); status != cudaSuccess) return status;
+    merge_prepared_block_split<<<dim3(d.heads, rows), d.head_dim, 0, stream>>>(
+        d, prepared, pos0, device_position, rows, workspace.data(), out);
+    return cudaGetLastError();
 }
 
 namespace {

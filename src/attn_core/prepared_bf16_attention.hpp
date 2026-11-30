@@ -162,6 +162,27 @@ struct PreparedBf16StepPolicy : Policy {
     }
 };
 
+// Position-indirect binding for bidirectional blocks. Enable Split only
+// for a qualified numerical route. Both kernels derive the same live splits.
+template <class Policy, bool RowWindow, bool Split>
+struct PreparedBf16BlockPolicy : Policy {
+    struct Args : PreparedBf16Args {
+        const std::uint32_t* position;
+    };
+    static_assert(kKeySplitTargetKeys % 16U == 0U);
+
+    __device__ static auto key_split_plan(const Args& args) requires(Split) {
+        return block_key_split_plan(args.first_position, args.rows, args.window, RowWindow);
+    }
+
+    __device__ static unsigned bind_device_step(Args& args) {
+        if (args.position) args.first_position = *args.position;
+        if (!Policy::valid(args)) return 0U;
+        if constexpr (Split) return key_split_plan(args).splits;
+        else return 1U;
+    }
+};
+
 template <class Policy>
 bool can_launch_prepared_bf16(const typename Policy::Args& args, std::size_t workspace_size, unsigned splits) {
     if (!Policy::valid(args) || splits == 0) return false;

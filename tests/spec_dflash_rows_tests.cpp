@@ -3,10 +3,13 @@
 // non-finite logits raise the failure word and never enter), the grouped convolution equals its formula, and the
 // selector's edge scores + greedy path follow the chosen predecessor (anchor at step 0, softcap after the correction).
 
-#include "attn_core/masks.hpp"
-#include "spec/dflash_rows.hpp"
+#include "attn_core/dense_flash_keysplit.hpp"
+#include "strix/exec/draft_graph.hpp"
+#include "strix/session/step_replay.hpp"
+#include "spec/dflash/dflash_rows.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -95,6 +98,136 @@ void test_block_row_window() {
         const auto live = block_row_range(anchor, rows, row, window);
         for (unsigned key = live.begin; key < live.end; ++key)
             expect(ring[key % slots] == key, "the first-row tile range sizes a wrapping ring without aliasing");
+    }
+}
+
+struct SplitMath {
+    static float exp2(float x) { return std::exp2(x); }
+    static float fma(float a, float b, float c) { return std::fma(a, b, c); }
+};
+
+void test_block_key_splits() {
+    namespace dense = strix::attn_core::dense;
+    namespace mask = strix::attn_core::mask;
+    constexpr unsigned rows = 8U, window = 2048U;
+    for (const bool row_window : {false, true}) {
+        for (const unsigned anchor : {0U, 127U, 2048U, 2173U, 128000U}) {
+            const auto plan = dense::block_key_split_plan(anchor, rows, window, row_window);
+            const auto whole = row_window ? mask::block_row_range(anchor, rows, 0U, window)
+                                          : mask::block_range(anchor, rows, window);
+            expect(plan.first == whole.begin && plan.last + 1U == whole.end,
+                   "block splits cover just the visible union");
+            expect(plan.splits >= 1U && plan.splits <= dense::block_key_split_capacity(rows, window),
+                   "live splits fit the replay grid");
+            expect(anchor < window || (plan.keys <= window + rows && plan.splits > 1U),
+                   "split work stays bounded at long context");
+            unsigned cursor = whole.begin;
+            for (unsigned split = 0; split < plan.splits; ++split) {
+                expect(plan.chunk_begin(split) == cursor && plan.chunk_end(split) > cursor,
+                       "split intervals have no gaps or overlap");
+                if (split != 0U) expect(cursor % 32U == 0U, "interior cuts keep whole hardware tiles");
+                cursor = plan.chunk_end(split);
+            }
+            expect(cursor == whole.end, "last split ends with the query block");
+            for (unsigned row = 0; row < rows; ++row) {
+                const auto visible = row_window ? mask::block_row_range(anchor, rows, row, window) : whole;
+                for (const bool constant_scores : {true, false}) {
+                    constexpr unsigned pitch = 3U;
+                    std::vector<float> records(std::size_t{plan.splits} * pitch);
+                    const auto score = [constant_scores](unsigned key) {
+                        return constant_scores ? 0.0F : static_cast<float>(key % 19U) * 0.125F;
+                    };
+                    const auto value = [](unsigned key) { return static_cast<float>(key % 31U) * 0.25F; };
+                    double ref_num = 0.0, ref_den = 0.0;
+                    for (unsigned key = visible.begin; key < visible.end; ++key) {
+                        const double weight = std::exp2(double(score(key)));
+                        ref_den += weight;
+                        ref_num += weight * double(value(key));
+                    }
+                    unsigned seen = 0U;
+                    for (unsigned split = 0; split < plan.splits; ++split) {
+                        const unsigned begin = std::max(visible.begin, plan.chunk_begin(split));
+                        const unsigned end = std::min(visible.end, plan.chunk_end(split));
+                        auto* record = records.data() + std::size_t{split} * pitch;
+                        record[0] = mask::excluded_score;
+                        for (auto key = begin; key < end; ++key) record[0] = std::max(record[0], score(key));
+                        for (auto key = begin; key < end; ++key) {
+                            const float weight = std::exp2(score(key) - record[0]);
+                            record[1] += weight;
+                            record[2] = std::fma(weight, value(key), record[2]);
+                            ++seen;
+                        }
+                    }
+                    expect(seen == visible.end - visible.begin, "split masks keep exactly the row's keys");
+                    const auto merged = dense::merge_block_split_component<SplitMath>({records.data(), pitch, plan.splits}, 0U);
+                    const auto single = static_cast<float>(ref_num / ref_den);
+                    expect(constant_scores ? std::bit_cast<std::uint32_t>(merged) == std::bit_cast<std::uint32_t>(single)
+                                           : std::abs(merged - single) <= 4.0e-6F,
+                           "ascending merge matches single-pass attention");
+                }
+            }
+        }
+    }
+    expect(dense::block_key_split_plan(0U, 0U, window, true).splits == 0U &&
+           dense::block_key_split_plan(128000U, rows, 0U, true).splits == 0U,
+           "block split requires a bounded, nonempty query");
+}
+
+void test_draft_graph_metadata() {
+    namespace exec = strix::exec;
+    constexpr unsigned block = 8U, pitch = 2U, ring_slots = 13U, steps = 7U, candidates = 2U;
+    constexpr exec::DraftGraphShape captured{steps, block, 15U};
+    using strix::session::StepReplayAction;
+    strix::session::StepReplayPolicy capture;
+    expect(capture.select_bound(captured.proposals) == StepReplayAction::capture, "first use records one graph");
+    capture.captured(captured.proposals);
+    std::array<std::uint16_t, 64> tap_storage{};
+    for (unsigned i = 0; i < tap_storage.size(); ++i) tap_storage[i] = to_bf16(static_cast<float>(i));
+    expect(exec::draft_eager_context_end(7U, 42U, 16U, block) == 39U &&
+           exec::draft_eager_context_end(7U, 32U, 16U, block) == 32U,
+           "only the existing short eager tail can move into the graph");
+
+    std::array<std::uint16_t, 32> codebook{};
+    for (unsigned i = 0; i < codebook.size(); ++i) codebook[i] = to_bf16(static_cast<float>(i % 4U) - 1.0F);
+    std::array<std::uint32_t, steps * candidates> ids{};
+    std::array<float, steps * candidates> unary{};
+    for (unsigned i = 0; i < ids.size(); ++i) ids[i] = 1U + i;
+    const std::array<float, steps> hidden{1.0F, 2.0F, -1.0F, -2.0F, 2.0F, 0.5F, 1.0F};
+    for (const unsigned delta : {0U, 1U, 3U, 7U, block}) {
+        const exec::DraftGraphInput input{tap_storage.data() + (delta % 2U) * pitch, 11U, delta, 11U + delta, delta};
+        const exec::DraftGraphShape current{steps, block, 15U};
+        expect(captured == current && capture.select_bound(current.proposals) == StepReplayAction::replay,
+               "tap pointer, delta and frontier reuse the captured program");
+        expect(!(captured == exec::DraftGraphShape{steps - 1U, block, 15U}), "proposal shape changes capture identity");
+
+        std::array<float, block * pitch> wide{};
+        run(wide.size(), WidenGraphTaps{&input, wide.data(), pitch});
+        std::array<std::uint16_t, ring_slots * pitch> ring_k{}, ring_v{};
+        unsigned failure = 0U;
+        run(wide.size(), StoreIndirectKv{wide.data(), wide.data(), ring_k.data(), ring_v.data(),
+            &input.tap_begin, &input.tap_rows, pitch, ring_slots, &failure});
+        std::array<std::uint16_t, ring_slots * pitch> eager_ring{};
+        for (unsigned row = 0; row < delta; ++row) {
+            const auto source = (input.tap_begin + row) * pitch;
+            const auto dest = ((input.tap_begin + row) % ring_slots) * pitch;
+            std::copy_n(input.taps + source, pitch, eager_ring.data() + dest);
+        }
+        expect(failure == 0U && ring_k == eager_ring && ring_v == eager_ring,
+               "metadata gather and predicated stores match eager writes across wrap");
+
+        std::array<float, steps * candidates * candidates> scores{}, eager_scores{};
+        const EdgeScores edge{unary.data(), ids.data(), hidden.data(), codebook.data(), codebook.data(), 0U,
+                              static_cast<unsigned>(codebook.size()), candidates, 1U, 30.0F, false, scores.data()};
+        run(scores.size(), AtResidentAnchor{edge, &input});
+        auto eager_edge = edge;
+        eager_edge.anchor = input.anchor;
+        eager_edge.scores = eager_scores.data();
+        run(eager_scores.size(), eager_edge);
+        std::array<std::uint32_t, steps> picks{}, eager_picks{};
+        std::array<float, steps> confidence{}, eager_confidence{};
+        run(1U, GreedyPath{scores.data(), ids.data(), steps, candidates, picks.data(), confidence.data()});
+        run(1U, GreedyPath{eager_scores.data(), ids.data(), steps, candidates, eager_picks.data(), eager_confidence.data()});
+        expect(picks == eager_picks && confidence == eager_confidence, "metadata replay keeps eager drafter IDs and confidence");
     }
 }
 
@@ -260,6 +393,8 @@ void test_selector() {
 
 int main() {
     test_block_row_window();
+    test_block_key_splits();
+    test_draft_graph_metadata();
     test_top_k();
     test_conv();
     test_selector();

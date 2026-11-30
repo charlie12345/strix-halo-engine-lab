@@ -5,7 +5,7 @@
 // plan, visits 5 / 23 / 41 / 48, which the drafter's config.json must name in the same order). The model adapter only.
 
 #include "inkling2_mini_resident_decoder.hpp"
-#include "spec/dflash_resident.hpp"
+#include "spec/dflash/dflash_resident.hpp"
 
 #include <span>
 
@@ -46,6 +46,20 @@ public:
 #endif
     [[nodiscard]] static unsigned vocab_out() { return kOutputVocabulary; }
     [[nodiscard]] std::span<const std::uint16_t> committed_taps() const { return target_->committed_taps(); }
+
+    // Both small-row dense bindings keep a rounded projection's arithmetic
+    // per live row. Cap the graph's padding at the backend's short-row limit.
+    [[nodiscard]] static constexpr unsigned graph_context_rows() {
+#if defined(__HIPCC__)
+        return core::gemv_rows::max_rows;
+#else
+        return cuda_core::kMaxRows;
+#endif
+    }
+    [[nodiscard]] std::uint64_t graph_identity() const {
+        return (static_cast<std::uint64_t>(target_->backend_.lowbit_arithmetic()) << 1U) |
+               static_cast<std::uint64_t>(target_->backend_.lowbit_chunk());
+    }
 
 private:
     MiniResidentDecoder* target_;

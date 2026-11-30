@@ -4590,7 +4590,7 @@ if(STRIX_ENABLE_HIP_RUNTIME)
 
     # Inkling 2 Mini pair route: prefill on two ranks (visit cut), state relay, decode on one (strix/pair/first_token.hpp).
     add_executable(strix-inkling2-mini-pair apps/inkling2_mini_pair_main.hip)
-    target_link_libraries(strix-inkling2-mini-pair PRIVATE strix_tiled_core strix_hip_runtime strix_inkling2_mini_checkpoint strix_core
+    target_link_libraries(strix-inkling2-mini-pair PRIVATE strix_tiled_core strix_hip_runtime strix_inkling2_mini_checkpoint strix_embed_splice_hip strix_core
         strix_serve strix_device_hip strix_device strix_dist)
     target_include_directories(strix-inkling2-mini-pair PRIVATE src)
     strix_target_warnings(strix-inkling2-mini-pair)

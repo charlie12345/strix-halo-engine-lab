@@ -269,6 +269,8 @@ public:
           route_scratch_(Planner::scratch_bytes(max_rows_) / sizeof(unsigned)),
           descriptors_(2U * tiles_), moe_bf16_(mini_moe_workspace_elements(max_rows_)),
           moe_fp32_(mini_moe_workspace_elements(max_rows_)),
+          moe_verify_union_(packed_decode && max_rows_ > 1U && moe_core::microscaled_r1::verify_union_selected()
+                                ? 1U : 0U),
 #if defined(__HIPCC__)
           moe_activation_(mini_moe_activation_elements(max_rows_)),
 #endif
@@ -1952,6 +1954,8 @@ private:
 #else
         chunk_w4a4_ = mini_w4a4_rows(grouped_low_bit, kind);
 #endif
+        verify_union_chunk_ = kind == MiniAppendKind::verify && decode_cohort_width == 0U &&
+                              rows > 1U && rows <= moe::expert_union::max_rows;
         route_flag_rows_ = route_.packed_moe ? rows : 1U;
         chunk_rows_ = rows;
     }
@@ -2011,6 +2015,11 @@ private:
             if (format == MatrixFormat::nvfp4) return run.template operator()<MatrixFormat::nvfp4>();
             return run.template operator()<MatrixFormat::mxfp8>();
         };
+        // The verify window's expert union (STRIX_MOE_R1_VERIFY_UNION, default off) reads the effective route.
+        const decode::Args batch{
+            matrices.data(), ids, route_weights, failure, input.data(), moe_bf16_.data(),
+            output.data(), kExperts, kHiddenWidth, kExpertWidth, kMlpGateSoftcap, kMlpUpSoftcap,
+        };
 #if defined(__HIPCC__)
         if constexpr (Tail::enabled) {
             // One routed row: gate-up + the down-combine with the tail (moe_tail()).
@@ -2023,6 +2032,18 @@ private:
             check(launch([&]<MatrixFormat F>() { return decode::launch_tail<F, TopK>(args, tail, stream_); }));
             return;
         }
+#endif
+        if (verify_union_chunk_ && format != MatrixFormat::sp3 && !moe_verify_union_.span().empty() &&
+            moe_bf16_.span().size() >= std::size_t{rows} * TopK * kExpertWidth) {
+            if (format == MatrixFormat::nvfp4)
+                check(decode::launch_verify_union<MatrixFormat::nvfp4, TopK>(
+                    batch, stream_, rows, moe_verify_union_.data()));
+            else
+                check(decode::launch_verify_union<MatrixFormat::mxfp8, TopK>(
+                    batch, stream_, rows, moe_verify_union_.data()));
+            return;
+        }
+#if defined(__HIPCC__)
         // HIP: one microscaled_r1 rows launch serves the routed rows (row r's bits are those of a one-row launch,
         // ink_hip_dec); the route status words stay one per row, contiguous from failure.
         if (!cohort_rows_ && rows > 1U && rows <= decode::kMaxRows &&
@@ -2238,6 +2259,8 @@ private:
     mini_gpu::Buffer<Tile> descriptors_;
     mini_gpu::Buffer<std::uint16_t> moe_bf16_;
     mini_gpu::Buffer<float> moe_fp32_;
+    mini_gpu::Buffer<moe::expert_union::Plan> moe_verify_union_;
+    bool verify_union_chunk_{};
 #if defined(__HIPCC__)
     mini_gpu::Buffer<std::uint16_t> moe_activation_;  // gate-up epilogue activations (grouped_dispatch)
     // grouped_dispatch::Workspace::nan_seen: zeroed once; raised (sticky) by a down that stored a NaN sum.

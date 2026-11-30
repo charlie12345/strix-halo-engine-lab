@@ -114,13 +114,12 @@ moe_layers = 48
 [drafter.policy.probe_loss]
 cuda = 0.015
 
-# Admit the shared mixed verifier at C2-C4 when its target matches the
-# single-lane path. The per-live selector can choose ordinary rounds when
-# they deliver more tokens per ms. STRIX_SERVE_MIXED_ROUNDS=0 restores the
-# lone-lane policy and STRIX_SERVE_LANE_SPEC_MAX_LIVE overrides the cap.
+# Keep one speculative lane by default. The shared C2-C4 verifier
+# is available for qualification with STRIX_SERVE_MIXED_ROUNDS=1
+# and STRIX_SERVE_LANE_SPEC_MAX_LIVE=4.
 [drafter.policy.lane_max_live]
-cuda = 4
-hip = 4
+cuda = 1
+hip = 1
 
 # The block drafter's arm under the shared per-regime selector (include/strix/spec/selector/arm_selector.hpp), per tier, HIP.
 # by_default: the selector over both drafters is the run's default when the directory is beside the checkpoint.

@@ -18,6 +18,7 @@
 #include "strix/serve/job_sampling.hpp"
 #include "strix/serve/cycle_receipt.hpp"
 #include "strix/serve/deepseek_chat.hpp"
+#include "strix/serve/prefill_admission.hpp"
 #include "strix/serve/prefill_group.hpp"
 #include "strix/ds41_dense_plan.hpp"
 #include "strix/serve/session_api.hpp"

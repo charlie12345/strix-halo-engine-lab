@@ -216,7 +216,7 @@ include(cmake/StrixSpec.cmake)
 # file, the forward over the target's committed taps (include/strix/spec/dflash/dflash_drafter.hpp).
 add_library(strix_spec_dflash STATIC src/spec/dflash/dflash_drafter.cpp)
 target_include_directories(strix_spec_dflash PRIVATE src)
-target_link_libraries(strix_spec_dflash PUBLIC strix_spec strix-weight strix_serve_json Threads::Threads)
+target_link_libraries(strix_spec_dflash PUBLIC strix_spec strix-weight strix_serve_json Threads::Threads PRIVATE strix_token_sampling)
 strix_target_warnings(strix_spec_dflash)
 
 # Host mathematical oracle and candidate adapter; production device paths stay unbound.
@@ -1494,6 +1494,7 @@ if(BUILD_TESTING)
     # EXACT screened LM head: plane builder and the error bound (candidate set contains the true argmax and every tie).
     add_executable(strix-screened-head-tests tests/screened_head_tests.cpp)
     target_include_directories(strix-screened-head-tests PRIVATE src include)
+    target_link_libraries(strix-screened-head-tests PRIVATE strix_token_sampling)
     target_compile_features(strix-screened-head-tests PRIVATE cxx_std_20)
     strix_target_warnings(strix-screened-head-tests)
     add_test(NAME strix-screened-head-tests COMMAND strix-screened-head-tests)

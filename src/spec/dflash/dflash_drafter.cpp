@@ -464,6 +464,15 @@ void softmax(const float* s, std::uint32_t n, double temperature, std::vector<do
 }  // namespace
 
 void Drafter::draft(std::uint32_t anchor, std::uint32_t k, Draft& out, Path path, double temperature, std::uint64_t seed) {
+    draft_impl(anchor, k, out, path, temperature, seed, nullptr);
+}
+
+void Drafter::draft(std::uint32_t anchor, std::uint32_t k, Draft& out, TokenSampler& sampler) {
+    draft_impl(anchor, k, out, Path::greedy, sampler.policy().temperature, 0U, &sampler);
+}
+
+void Drafter::draft_impl(std::uint32_t anchor, std::uint32_t k, Draft& out, Path path, double temperature,
+                         std::uint64_t seed, TokenSampler* sampler) {
     const auto& c = config_;
     if (k == 0 || k >= c.block) throw std::invalid_argument("DFlash: proposals outside the block");
     if (positions_ == 0) throw std::invalid_argument("DFlash: no context before the anchor");
@@ -569,6 +578,11 @@ void Drafter::draft(std::uint32_t anchor, std::uint32_t k, Draft& out, Path path
     out.q.clear();
     out.candidates.clear();
     out.scores.clear();
+    out.sampled.clear();
+    const auto sample = [&](std::uint32_t step, std::span<const float> row, std::span<const std::uint32_t> ids) {
+        out.sampled.push_back(sampler->draft(row, ids, std::uint64_t{P} + 1U + step));
+        return out.sampled.back().token;
+    };
     std::vector<double> p;
     std::mt19937_64 rng(seed);
     if (!c.selector_rank) {
@@ -576,7 +590,9 @@ void Drafter::draft(std::uint32_t anchor, std::uint32_t k, Draft& out, Path path
             const float* row = &logits[std::size_t{j} * vocab];
             std::uint32_t token = argmax(row, vocab);
             softmax(row, vocab, temperature, p);
-            if (temperature > 0.0) token = static_cast<std::uint32_t>(std::discrete_distribution<std::uint32_t>(p.begin(), p.end())(rng));
+            if (sampler) token = sample(j, {row, vocab}, {});
+            else if (temperature > 0.0)
+                token = static_cast<std::uint32_t>(std::discrete_distribution<std::uint32_t>(p.begin(), p.end())(rng));
             out.tokens.push_back(token);
             out.q.push_back(static_cast<float>(p[token]));
         }
@@ -642,9 +658,15 @@ void Drafter::draft(std::uint32_t anchor, std::uint32_t k, Draft& out, Path path
         std::uint32_t prev = 0;
         for (std::uint32_t j = 0; j < k; ++j) {
             const float* row = &s[(std::size_t{j} * K + (j == 0 ? 0U : prev)) * K];
-            softmax(row, K, temperature, p);
-            prev = temperature > 0.0 ? static_cast<std::uint32_t>(std::discrete_distribution<std::uint32_t>(p.begin(), p.end())(rng))
-                                     : argmax(row, K);
+            if (sampler) {
+                const auto ids = std::span(cand).subspan(std::size_t{j} * K, K);
+                const auto token = sample(j, {row, K}, ids);
+                prev = static_cast<std::uint32_t>(std::find(ids.begin(), ids.end(), token) - ids.begin());
+            } else {
+                softmax(row, K, temperature, p);
+                prev = temperature > 0.0 ? static_cast<std::uint32_t>(std::discrete_distribution<std::uint32_t>(p.begin(), p.end())(rng))
+                                         : argmax(row, K);
+            }
             pick[j] = prev;
         }
     }

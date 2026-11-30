@@ -10,6 +10,7 @@
 namespace strix {
 
 TokenSamplingPath token_sampling_path(const TokenSamplingPolicy& policy) noexcept {
+    if (policy.identity == SamplingPolicyIdentity::keyed_race_v3) return TokenSamplingPath::host;
     // -1 auto, else the forced path.
     static const int forced = [] {
         // unknown STRIX_SAMPLE_PATH throws (std::terminate here: noexcept); 2 = auto (also unset)
@@ -19,7 +20,6 @@ TokenSamplingPath token_sampling_path(const TokenSamplingPolicy& policy) noexcep
         return -1;
     }();
     if (forced >= 0) return forced ? TokenSamplingPath::host : TokenSamplingPath::device;
-    static_cast<void>(policy);
     return TokenSamplingPath::device;
 }
 bool device_draft_sampling_enabled(const TokenSamplingPolicy& policy) noexcept {
@@ -33,6 +33,7 @@ DeviceSamplePlan plan_device_sample_enqueues(std::span<const DeviceSampleGroup> 
     DeviceSamplePlan plan;
     for (const auto& g : groups) {
         if (g.sampler == nullptr) fail("group without a sampler");
+        if (g.sampler->keyed()) fail("keyed race requires host sampling");
         if (g.rows.empty() || g.rows.size() > max_rows) fail("group row count is invalid");
         plan.rows += static_cast<std::uint32_t>(g.rows.size());
         if (plan.rows > device_sample_max_rows) fail("too many rows in one call");

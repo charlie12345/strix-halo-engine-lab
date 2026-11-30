@@ -390,7 +390,7 @@ private:
         if (!sampler) return;
         const auto entries = std::size_t{count} * top_k_;
         if (!storage.batch || storage.tokens.size() < entries || storage.probabilities.size() < entries ||
-            sampler->policy().temperature <= 0.0F ||
+            sampler->keyed() || sampler->policy().temperature <= 0.0F ||
             sampler->options().force_reject_row != TokenSamplerOptions::forced_rejection_off)
             throw std::invalid_argument("invalid resident DFlash sampling binding");
     }

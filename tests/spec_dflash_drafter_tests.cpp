@@ -337,6 +337,28 @@ int main() {
             check(std::abs(sum - 1.0) < 1e-9 && std::abs(drafted - a.q[j]) < 1e-6, "proposal q matches the drafted q");
         }
     }
+    {  // The keyed host selector uses the request sampler and the absolute output position.
+        Drafter drafter(full, copy_weights(full, 3), target, 1U);
+        drafter.append_context(taps, rows);
+        const strix::TokenSamplingPolicy policy{.temperature = 0.5F, .top_k = 3U, .seed = 123U,
+            .identity = strix::SamplingPolicyIdentity::keyed_race_v3};
+        const strix::TokenSamplerOptions options{.acceptance = strix::SampledAcceptance::coupled};
+        strix::TokenSampler sampler(policy, options), oracle(policy, options);
+        Draft narrow, wide;
+        drafter.draft(5U, 1U, narrow, sampler);
+        drafter.draft(5U, 3U, wide, sampler);
+        check(narrow.tokens[0] == wide.tokens[0] && wide.sampled.size() == wide.tokens.size(),
+              "keyed DFlash prefix is independent of width");
+        for (std::uint32_t j = 0; j < wide.sampled.size(); ++j) {
+            const auto first = std::size_t{j} * full.selector_top_k;
+            const std::uint64_t position = std::uint64_t{rows} + 1U + j;
+            const auto expected = oracle.draft(std::span(wide.scores).subspan(first, full.selector_top_k),
+                std::span(wide.candidates).subspan(first, full.selector_top_k), position);
+            check(wide.sampled[j].position == position && wide.sampled[j].token == expected.token &&
+                  wide.tokens[j] == expected.token && wide.sampled[j].distribution.probability(expected.token) ==
+                      expected.distribution.probability(expected.token), "keyed DFlash proposal matches the shared sampler");
+        }
+    }
     {  // Lossless: drafts d ~ q (the selector's sparse support) decided by the shared rule give exactly p.
         Drafter drafter(full, copy_weights(full, 3), target, 1U);
         drafter.append_context(taps, rows);

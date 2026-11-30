@@ -25,6 +25,7 @@
 
 #include "strix/spec/block/block_parallel.hpp"
 #include "strix/spec/draft/drafter_source.hpp"
+#include "strix/token_sampling.hpp"
 #include "strix/weight/resident_slices.hpp"
 #include "strix/weight/tensor_access.hpp"
 
@@ -118,6 +119,7 @@ struct Draft {
                                         // the sampling temperature; greedy: at T = 1); argmax rows: target softmax
     std::vector<std::uint32_t> candidates;  // selector: [proposal][top_k] candidate ids (empty without a selector)
     std::vector<float> scores;          // selector: [proposal][top_k] scores from the chosen predecessor
+    std::vector<TokenDraft> sampled;     // sampler's proposals, with absolute positions and filtered probabilities
 };
 
 // The proposal distribution q of step `step` of a selector draft (sampled verification: the shared sampler's lossless
@@ -151,11 +153,15 @@ public:
     // One pass with the anchor at position positions(): k (<= block - 1) proposals. temperature 0 = greedy.
     void draft(std::uint32_t anchor, std::uint32_t k, Draft& out, Path path = Path::greedy, double temperature = 0.0,
                std::uint64_t seed = 0);
+    // Walk the same selector with the request's sampler. sampled[j] can be passed to target verification.
+    void draft(std::uint32_t anchor, std::uint32_t k, Draft& out, TokenSampler& sampler);
 
     void forward(const BlockRequest& req, std::vector<std::uint32_t>& proposals, std::vector<float>& confidence) override;
     void accept(std::span<const std::uint32_t>) override {}  // context rows come from the target's committed taps
 
 private:
+    void draft_impl(std::uint32_t anchor, std::uint32_t k, Draft& out, Path path, double temperature,
+                    std::uint64_t seed, TokenSampler* sampler);
     struct Impl;
     Config config_;
     std::unique_ptr<Weights> weights_;

@@ -1185,7 +1185,7 @@ private:
             if (!taps.empty())
                 entry(kMiniLaneDraftTaps, taps.data(), static_cast<unsigned>(taps.size() / MiniDSparkTapPlan::width));
             // The slot's convolution tape (staged windows of a mixed step record their inputs there); 0 = none bound.
-            if (const auto* tape = slots_[slot]->state().convolution_tape_data()) entry(kMiniLaneTape, tape, cohort_context_);
+            if (const auto* tape = slots_[slot]->convolution_tape_data()) entry(kMiniLaneTape, tape, cohort_context_);
         }
         mini_gpu::copy(slot_directory_.data(), slot_directory_host_.data(),
                        slot_directory_host_.size() * sizeof(state::SlotEntry), mini_gpu::host_to_device, stream_.get());

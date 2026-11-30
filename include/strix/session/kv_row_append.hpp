@@ -799,6 +799,9 @@ public:
     }
     // The active state or nullptr (a slot never reset holds none): for identity tests that must not throw.
     [[nodiscard]] KvStore::RowAppendState<Plan>* active_state() noexcept { return state_ ? &*state_ : nullptr; }
+    // The bound convolution tape or nullptr, with or without an active state (reset hands this tape to the state):
+    // a slot directory published right after allocation (before the slot's first reset) reads it here.
+    [[nodiscard]] const float* convolution_tape_data() const noexcept { return tape_rows_ != 0U ? tape_.data() : nullptr; }
 
 private:
     Plan plan_;

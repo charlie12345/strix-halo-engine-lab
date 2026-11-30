@@ -314,6 +314,20 @@ bool check_ring_append() {
            std::ranges::equal(multi.backend.banks, single.backend.banks, equal_rows);
 }
 
+// A slot directory is published right after allocation, before a slot's first reset: the slot reports its bound
+// convolution tape without an active state (state() would throw), and reset hands that same tape to the state.
+bool check_unreset_slot_tape() {
+    MiniSessionStatePlan plan{5U, 3U};
+    strix::session::ResidentRowSlot<MiniSessionStatePlan, HostBuffer> bare{plan}, taped{plan};
+    std::vector<float> tape(static_cast<std::size_t>(plan.convolution_row_elements()) * 4U);
+    taped.bind_convolution_tape(tape, 4U);
+    if (bare.active_state() != nullptr || bare.convolution_tape_data() != nullptr) return false;
+    if (taped.active_state() != nullptr || taped.convolution_tape_data() != tape.data()) return false;
+    taped.reset([](std::span<float> history) { std::ranges::fill(history, 0.0F); });
+    return taped.active_state() != nullptr && taped.state().convolution_tape_data() == tape.data() &&
+           taped.convolution_tape_data() == tape.data();
+}
+
 bool check_cohort_append() {
     struct Lane {
         MiniSessionStatePlan plan{5U, 3U};
@@ -806,6 +820,7 @@ int main() {
     if (!check_discarded_capture()) return 19;
     if (!check_draft_tap_frontier()) return 20;
     if (!check_cohort_append()) return 23;
+    if (!check_unreset_slot_tape()) return 26;
     if (!check_prepared_groups()) return 24;
     try {
         if (!check_convolution_tape_commit()) return 25;

@@ -27,6 +27,11 @@ rotary_dim = 64
 rope_theta = 10000000.0
 
 [moe]
+# Qualification candidates. Defaults require a matching sealed FAST promotion.
+prefill_operands = [
+  { id = "minimax-sm120-nvfp4-2048-8192", device = "sm_120", operand = "nvfp4", first = 2048, last = 8192 },
+  { id = "minimax-gfx1151-iu4-2048-8192", device = "gfx1151", operand = "iu4", first = 2048, last = 8192 },
+]
 first_layer = 3
 experts = 128
 top_k = 4

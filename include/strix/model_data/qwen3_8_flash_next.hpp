@@ -4,6 +4,7 @@
 // with strix/model/bind.hpp.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string_view>
 
@@ -65,6 +66,15 @@ namespace moe {
 inline constexpr std::int64_t experts = 512;
 inline constexpr std::int64_t intermediate = 640;
 inline constexpr bool norm_topk_probability = true;
+namespace prefill_operands {
+inline constexpr std::size_t count = 3;
+inline constexpr std::string_view device[] = {"sm_120", "gfx1151", "gfx1151"};
+inline constexpr std::int64_t first[] = {2048, 2048, 2048};
+inline constexpr std::string_view id[] = {"qwen-flash-sm120-nvfp4-2048-8192", "qwen-flash-gfx1151-iu4-2048-8192",
+    "qwen-flash-gfx1151-a8-2048-8192"};
+inline constexpr std::int64_t last[] = {8192, 8192, 8192};
+inline constexpr std::string_view operand[] = {"nvfp4", "iu4", "a8"};
+} // namespace prefill_operands
 inline constexpr std::int64_t shared_intermediate = 640;
 inline constexpr std::int64_t top_k = 10;
 } // namespace moe

@@ -39,6 +39,11 @@ top_k = 2048
 pools = 512
 
 [moe]
+# Qualification candidates. Defaults require a matching sealed FAST promotion.
+prefill_operands = [
+  { id = "glm-sm120-nvfp4-2049-8192", device = "sm_120", operand = "nvfp4", first = 2049, last = 8192 },
+  { id = "glm-gfx1151-iu4-2049-8192", device = "gfx1151", operand = "iu4", first = 2049, last = 8192 },
+]
 experts = 288
 top_k = 8
 intermediate = 2048

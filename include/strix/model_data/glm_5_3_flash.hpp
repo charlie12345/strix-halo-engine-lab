@@ -90,6 +90,14 @@ namespace moe {
 inline constexpr std::int64_t experts = 288;
 inline constexpr std::int64_t first_layer = 3;
 inline constexpr std::int64_t intermediate = 2048;
+namespace prefill_operands {
+inline constexpr std::size_t count = 2;
+inline constexpr std::string_view device[] = {"sm_120", "gfx1151"};
+inline constexpr std::int64_t first[] = {2049, 2049};
+inline constexpr std::string_view id[] = {"glm-sm120-nvfp4-2049-8192", "glm-gfx1151-iu4-2049-8192"};
+inline constexpr std::int64_t last[] = {8192, 8192};
+inline constexpr std::string_view operand[] = {"nvfp4", "iu4"};
+} // namespace prefill_operands
 namespace route {
 inline constexpr std::string_view key = "ordered_bits";
 inline constexpr std::string_view order = "ascending_id";

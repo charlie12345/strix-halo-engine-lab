@@ -54,6 +54,14 @@ namespace moe {
 inline constexpr std::int64_t experts = 128;
 inline constexpr std::int64_t first_layer = 3;
 inline constexpr std::int64_t intermediate = 3072;
+namespace prefill_operands {
+inline constexpr std::size_t count = 2;
+inline constexpr std::string_view device[] = {"sm_120", "gfx1151"};
+inline constexpr std::int64_t first[] = {2048, 2048};
+inline constexpr std::string_view id[] = {"minimax-sm120-nvfp4-2048-8192", "minimax-gfx1151-iu4-2048-8192"};
+inline constexpr std::int64_t last[] = {8192, 8192};
+inline constexpr std::string_view operand[] = {"nvfp4", "iu4"};
+} // namespace prefill_operands
 namespace route {
 inline constexpr std::string_view key = "float_serial";
 inline constexpr std::string_view order = "selection";

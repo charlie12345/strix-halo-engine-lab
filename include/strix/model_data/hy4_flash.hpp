@@ -4,6 +4,7 @@
 // with strix/model/bind.hpp.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string_view>
 
@@ -30,6 +31,16 @@ inline constexpr bool lookup = true;
 inline constexpr bool mtp = true;
 } // namespace policy
 } // namespace drafter
+namespace moe {
+namespace prefill_operands {
+inline constexpr std::size_t count = 2;
+inline constexpr std::string_view device[] = {"sm_120", "gfx1151"};
+inline constexpr std::int64_t first[] = {2048, 2048};
+inline constexpr std::string_view id[] = {"hy4-sm120-nvfp4-2048-8192", "hy4-gfx1151-iu4-2048-8192"};
+inline constexpr std::int64_t last[] = {8192, 8192};
+inline constexpr std::string_view operand[] = {"nvfp4", "iu4"};
+} // namespace prefill_operands
+} // namespace moe
 namespace multi_device {
 namespace forms {
 namespace layers {

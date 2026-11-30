@@ -3354,6 +3354,13 @@ if(BUILD_TESTING)
              ${CMAKE_CURRENT_SOURCE_DIR}/docs/band-edges.json ${CMAKE_CURRENT_SOURCE_DIR}/docs/band-edges.md)
     set_tests_properties(strix-band-inventory-current PROPERTIES LABELS "cpu;profile" TIMEOUT 60)
     # Ladder rule over every engine table: no regime resolves to a cell not measured faster than the cell below it.
+    add_executable(strix-moe-prefill-profile-tests tests/moe_prefill_profile_tests.cpp)
+    target_include_directories(strix-moe-prefill-profile-tests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    strix_target_warnings(strix-moe-prefill-profile-tests)
+    add_test(NAME strix-moe-prefill-profile-tests COMMAND strix-moe-prefill-profile-tests)
+    set_tests_properties(strix-moe-prefill-profile-tests PROPERTIES LABELS "cpu;profile" TIMEOUT 30)
+
     add_executable(strix-profile-ladder-tests tests/profile_ladder_tests.cpp src/minimax/engine/mm_defaults.cpp
         src/ds41_rtx_profile.cpp src/gemma4/engine/profile.cpp src/cuda/models/glm/producer/profile.cpp)
     target_link_libraries(strix-profile-ladder-tests PRIVATE strix_core strix_serve_json strix-weight strix_model_registry)

@@ -4,6 +4,7 @@
 // with strix/model/bind.hpp.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string_view>
 
@@ -87,6 +88,14 @@ inline constexpr std::int64_t n_routed_experts = 384;
 inline constexpr std::int64_t n_shared_experts = 1;
 inline constexpr bool norm_topk_prob = true;
 inline constexpr std::int64_t num_experts_per_tok = 6;
+namespace prefill_operands {
+inline constexpr std::size_t count = 2;
+inline constexpr std::string_view device[] = {"sm_120", "gfx1151"};
+inline constexpr std::int64_t first[] = {4096, 4096};
+inline constexpr std::string_view id[] = {"ds41-sm120-nvfp4-4096-8192", "ds41-gfx1151-iu4-4096-8192"};
+inline constexpr std::int64_t last[] = {8192, 8192};
+inline constexpr std::string_view operand[] = {"nvfp4", "iu4"};
+} // namespace prefill_operands
 inline constexpr double routed_scaling_factor = 0x1.8p+0 /* 1.5 */;
 inline constexpr std::string_view scoring_func = "sqrtsoftplus";
 inline constexpr double swiglu_limit = 0x1.4p+3 /* 10 */;

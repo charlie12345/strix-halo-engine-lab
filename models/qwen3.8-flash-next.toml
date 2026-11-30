@@ -51,6 +51,12 @@ original_max = 262144
 interleaved = true
 
 [moe]
+# Qualification candidates. Defaults require a matching sealed FAST promotion.
+prefill_operands = [
+  { id = "qwen-flash-sm120-nvfp4-2048-8192", device = "sm_120", operand = "nvfp4", first = 2048, last = 8192 },
+  { id = "qwen-flash-gfx1151-iu4-2048-8192", device = "gfx1151", operand = "iu4", first = 2048, last = 8192 },
+  { id = "qwen-flash-gfx1151-a8-2048-8192", device = "gfx1151", operand = "a8", first = 2048, last = 8192 },
+]
 intermediate = 640
 shared_intermediate = 640
 experts = 512

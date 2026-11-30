@@ -55,6 +55,7 @@
 #include "strix/model_data/qwen3_8_flash_next.hpp"
 #include "strix/spec/declared_arms.hpp"
 #include "strix/serve/short_first.hpp"
+#include "strix/serve/prefill_group.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -606,6 +607,10 @@ class CohortServer {
 public:
     CohortServer(qp::Prefill& engine, const Options& o, serve::GenerationQueue& queue, px::Cache& cache, serve::ArgmaxConstraintRequests& constraints)
         : e_(engine), o_(o), queue_(queue), cache_(cache), constraints_(constraints) {
+        prompt_groups_ = serve::PrefillGroupPolicy::from_env([](const char* name) {
+            const auto* value = strix::envcfg::text(name);
+            return std::string(value ? value : "");
+        }, serve::PrefillGroupPolicy::Mode::automatic, serve::PrefillGroupPolicy::kDefaultMaxRows + 1U);
         mtp_ = !o_.engine.mtp_sidecar_gguf.empty() && o_.mtp_depth > 0;
         dh_ = std::make_unique<strix::MtpDepthHost>(std::min<std::uint32_t>(o_.mtp_depth, qc::kWindowRows - 1U), o_.min_p, mtp_ && strix::mtp_depth_controller_enabled());
         if (o_.prefill_overlap) e_.enable_prefill_overlap(o_.prefill_overlap_rows);
@@ -646,16 +651,17 @@ public:
             bool any = false;
             for (auto& s : slots_) any = any || s.job.has_value();
             if (!any) continue;  // take() woke for a control request
-            // decode first. Overlap: the oldest prefilling request's chunk runs on the prefill stream (no shared buffer; the
-            // request is in no window) while decode steps run. Wait mode: one decode step, then wait for the chunk. Poll
+            // Decode first. Compatible prompt chunks share a synchronous pass after decode. A single chunk can run
+            // on the prefill stream while other sessions decode. Wait mode: one decode step, then wait for the chunk. Poll
             // mode: decode steps keep running and the chunk is polled after each; it joins at the next step boundary once
             // complete; the loop blocks on it only when no session can decode.
-            if (!inflight_ && e_.prefill_overlap() && decoding()) {
-                Slot* slot = next_prefill();
-                if (slot && slot->job->ticket->cancelled()) { finish(*slot, {}, "cancelled"); slot = nullptr; }
+            auto prefill = inflight_ ? std::vector<Slot*>{} : next_prefills(decoding());
+            if (prefill.size() == 1 && e_.prefill_overlap() && decoding()) {
+                Slot* slot = prefill.front();
+                if (slot->job->ticket->cancelled()) { finish(*slot, {}, "cancelled"); slot = nullptr; }
                 if (slot) {
                     try {
-                        const auto rows = px::clip_chunk(slot->prefilled, next_chunk_rows(true), slot->capture_points);
+                        const auto rows = px::clip_chunk(slot->prefilled, prefill_limit(true), slot->capture_points);
                         e_.prefill_chunk_async(slot->session, slot->job->job.prompt, slot->n - 1, slot->prefilled, rows);
                         slot->launched = slot->prefilled + rows;
                         inflight_ = slot;
@@ -664,6 +670,7 @@ public:
                         finish(*slot, ex.what(), "length");
                     }
                 }
+                prefill.clear();
             }
             const bool stepped = decoding();
             if (stepped) {
@@ -689,8 +696,8 @@ public:
                     slot->overlap_steps += inflight_steps_;
                     chunk_done(*slot, r->length, r->gpu_ms, true);
                 }
-            } else if (!stepped || !e_.prefill_overlap()) {
-                prefill_step();
+            } else if (prefill.size() > 1 || !stepped || !e_.prefill_overlap()) {
+                prefill_step(prefill, stepped);
             }
         }
     }
@@ -722,7 +729,7 @@ private:
         Clock::time_point t0, t_decode;
         double prefill_gpu_ms = 0;   // overlapped chunks: GPU time on the prefill stream (events)
         double prefill_sync_ms = 0;  // chunks between steps / whole blocks: host wall time
-        std::uint32_t prefill_chunks = 0, overlapped_chunks = 0, overlap_steps = 0;
+        std::uint32_t prefill_chunks = 0, grouped_chunks = 0, overlapped_chunks = 0, overlap_steps = 0;
         double prefill_wait_ms = 0;  // overlap: host time blocked waiting for a chunk (wait mode, or nothing could decode)
         std::vector<std::uint32_t> emitted;
         std::uint64_t rows = 0, window_sessions = 0, max_window_sessions = 0, window_rows = 0;
@@ -1009,10 +1016,10 @@ private:
         if (s.prefix_entry) { inflight_dir_.withdraw(s.prefix_entry); s.prefix_entry = 0; }
         if (s.join_entry) { inflight_dir_.release(s.join_entry); s.join_entry = 0; }
     }
-    // Owner of the next prefill chunk, at a chunk boundary. Waiting joiners are left out. Short first: the fewest
+    // Choose the next prefill group at a chunk boundary. Waiting joiners are left out. Short first: the fewest
     // remaining rows, admission order on ties, a request overtaken kMaxQueueOvertakes times goes next (shared
     // select_waiting); off: the oldest. Only the order of whole chunks changes, each request's chunks stay its own.
-    Slot* next_prefill() {
+    std::vector<Slot*> next_prefills(bool busy) {
         std::vector<Slot*> lanes;
         for (auto& s : slots_)
             if (s.job && s.phase == Phase::prefill && !join_waiting(s)) lanes.push_back(&s);
@@ -1021,7 +1028,27 @@ private:
         const auto pick = serve::select_waiting(lanes, o_.prefill_short_first,
             [](const Slot* s) { return s->n - 1 - s->prefilled; },
             [](Slot* s) -> std::uint32_t& { return s->overtakes; });
-        return pick < lanes.size() ? lanes[pick] : nullptr;
+        if (pick == lanes.size()) return {};
+        Slot* const first = lanes[pick];
+        if (!prompt_groups_.groups() || first->job->ticket->cancelled()) return {first};
+        const auto max_rows = prefill_limit(busy);
+        std::vector<serve::GroupCandidate> candidates;
+        const auto offer = [&](const Slot& s) {
+            const auto rows = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                s.n - 1 - s.prefilled, px::clip_chunk(s.prefilled, max_rows, s.capture_points)));
+            candidates.push_back({lane_of(s), rows, candidates.size(), rows <= 16U ? 0U : 1U});
+        };
+        offer(*first);
+        const auto row_cap = e_.prefill_group_rows(candidates.front().rows);
+        if (row_cap == 0U || (candidates.front().route_class != 0U && !prompt_groups_.explicit_mode)) return {first};
+        const serve::PrefillGroupCapacity capacity{.members = 8, .rows = row_cap, .member_rows = row_cap};
+        for (Slot* s : lanes)
+            if (s != first && !s->job->ticket->cancelled()) offer(*s);
+        const auto group = serve::plan_prefill_group(candidates, prompt_groups_, {},
+                                                      std::numeric_limits<double>::infinity(), capacity);
+        std::vector<Slot*> selected;
+        for (auto lane : group) selected.push_back(&slots_[lane]);
+        return selected;
     }
     // Rows of the next chunk while others decode: --prefill-chunk N, or auto. Auto fits chunk_ms = a + b * rows (the fixed
     // per-chunk cost a matters: a per-row rate measured on small chunks would shrink the chunks without end) by least squares
@@ -1053,9 +1080,9 @@ private:
         const double lo = std::max<double>(floor_rows, first_rows_), hi = std::max<double>(lo, top);
         auto_rows_ = static_cast<std::uint32_t>(std::clamp(want, lo, hi)) / 16U * 16U;
     }
-    void chunk_done(Slot& s, std::uint64_t length, double ms, bool overlapped) {
+    void chunk_done(Slot& s, std::uint64_t length, double ms, bool overlapped, bool grouped = false) {
         const auto rows = static_cast<double>(length - s.prefilled);
-        if (o_.prefill_chunk == 0 && rows > 0 && ms > 0 && decoding()) {  // auto learns from chunks beside decode steps
+        if (!grouped && o_.prefill_chunk == 0 && rows > 0 && ms > 0 && decoding()) {  // auto learns from chunks beside decode steps
             if (first_rows_ == 0) first_rows_ = static_cast<std::uint32_t>(rows);
             fit_chunk_time(rows, ms);
         }
@@ -1064,6 +1091,7 @@ private:
             s.prefix_capture_ms += cache_.capture(e_, s.session, s.job->job.prompt, length);
         (overlapped ? s.prefill_gpu_ms : s.prefill_sync_ms) += ms;
         ++s.prefill_chunks;
+        s.grouped_chunks += grouped ? 1U : 0U;
         s.overlapped_chunks += overlapped ? 1U : 0U;
         auto& job = s.job->job;
         if (s.prefilled < s.n - 1) {
@@ -1087,23 +1115,48 @@ private:
         if (job.max_tokens == 0) finish(s, {}, "length");
     }
 
-    // One chunk of the next prefilling request (next_prefill) after the decode step: next_chunk_rows() while others
-    // decode, else whole blocks up to the next checkpoint.
-    void prefill_step() {
-        Slot* pick = next_prefill();
-        if (!pick) return;
-        Slot& s = *pick;
-        if (s.job->ticket->cancelled()) { finish(s, {}, "cancelled"); return; }
-        const std::uint32_t chunk = decoding() ? next_chunk_rows(false) : std::numeric_limits<std::uint32_t>::max();
+    std::uint32_t prefill_limit(bool busy) const {
+        return busy ? next_chunk_rows(e_.prefill_overlap()) : std::numeric_limits<std::uint32_t>::max();
+    }
+
+    void prefill_step(std::vector<Slot*>& slots, bool busy) {
+        std::erase_if(slots, [&](Slot* slot) {
+            if (!slot->job->ticket->cancelled()) return false;
+            finish(*slot, {}, "cancelled");
+            return true;
+        });
+        if (slots.empty()) return;
+        const auto chunk = prefill_limit(busy);
         const auto tc = Clock::now();
-        std::uint64_t length = 0;
-        try {
-            length = e_.prefill_chunk(s.session, s.job->job.prompt, s.n - 1, s.prefilled, px::clip_chunk(s.prefilled, chunk, s.capture_points));
-        } catch (const std::exception& ex) {
-            finish(s, ex.what(), "length");
+        if (slots.size() == 1U) {
+            auto& s = *slots.front();
+            std::uint64_t length = 0;
+            try {
+                length = e_.prefill_chunk(s.session, s.job->job.prompt, s.n - 1, s.prefilled,
+                                          px::clip_chunk(s.prefilled, chunk, s.capture_points));
+            } catch (const std::exception& ex) {
+                finish(s, ex.what(), "length");
+                return;
+            }
+            chunk_done(s, length, std::chrono::duration<double, std::milli>(Clock::now() - tc).count(), false);
             return;
         }
-        chunk_done(s, length, std::chrono::duration<double, std::milli>(Clock::now() - tc).count(), false);
+        std::vector<qp::PrefillMember> members;
+        members.reserve(slots.size());
+        for (const Slot* s : slots) {
+            const auto rows = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                s->n - 1 - s->prefilled, px::clip_chunk(s->prefilled, chunk, s->capture_points)));
+            members.push_back({s->session, s->job->job.prompt, s->n - 1, s->prefilled, rows});
+        }
+        try {
+            e_.prefill_group(members);
+        } catch (const std::exception& ex) {
+            for (auto* s : slots) finish(*s, ex.what(), "length");
+            return;
+        }
+        const auto ms = std::chrono::duration<double, std::milli>(Clock::now() - tc).count();
+        for (std::size_t i = 0; i < slots.size(); ++i)
+            chunk_done(*slots[i], members[i].from + members[i].rows, ms, false, true);
     }
 
     qc::StreamStep step_lone(Slot& s, qc::Stream& stream, std::uint32_t depth) {
@@ -1267,6 +1320,7 @@ private:
             ",\"copy_wide_accepted\":" + std::to_string(s.ctx->wide_accepted);
         extra += ",\"prefix_cached\":" + std::to_string(st.cached_tokens) + ",\"prefix_restore_ms\":" + std::to_string(s.prefix_restore_ms)
             + ",\"prefix_capture_ms\":" + std::to_string(s.prefix_capture_ms) + ",\"prefix_join\":" + std::to_string(s.join_boundary)
+            + ",\"grouped_prefill_chunks\":" + std::to_string(s.grouped_chunks)
             + ",\"prefill_overtakes\":" + std::to_string(s.overtakes) + ",\"draft_chain\":" + e_.draft_stats() + "}";
         st.engine_extra.emplace_back("rtx", extra);
         end_prefix_entries(s);
@@ -1284,6 +1338,7 @@ private:
     serve::ArgmaxConstraintRequests& constraints_;
     std::vector<Slot> slots_;
     bool mtp_ = false;
+    serve::PrefillGroupPolicy prompt_groups_;
     const qc::ContextMode context_mode_ = qc::context_mode_default();
     std::unique_ptr<strix::MtpDepthHost> dh_;  // measured-cost lone-stream depth (STRIX_MTP_CONTROLLER=depth)
     std::uint32_t max_chunk_ = 1024, auto_rows_ = 256, first_rows_ = 0, fit_n_ = 0, inflight_steps_ = 0;

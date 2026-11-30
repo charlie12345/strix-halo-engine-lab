@@ -26,6 +26,7 @@
 #include <memory>
 #include <string_view>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -182,6 +183,16 @@ struct StepResult {
     std::string error;
     std::uint32_t moe_status = 0;       // MoE row status bits of this entry's rows (diagnostics)
 };
+using SessionId = std::uint32_t;
+
+struct PrefillMember {
+    SessionId session;
+    std::span<const std::uint32_t> tokens;
+    std::uint64_t end;  // exclusive prompt boundary (decode holds back the next token)
+    std::uint64_t from;
+    std::uint32_t rows;
+};
+
 struct PrefillChunk {
     std::uint64_t length = 0;           // the session length after the chunk
     double gpu_ms = 0;                  // the chunk's time on its stream (events)
@@ -223,7 +234,6 @@ struct MoeRowsPolicy {
 // double buffer and conv histories, PLE conv + n-gram word, the MTP predictor cache and held row, the length and the
 // window bookkeeping. Weights and the activation scratch are shared. Session 0 is the implicit session of the
 // single-session API (run/step/verify/commit/draft without an id), created with the engine.
-using SessionId = std::uint32_t;
 struct RowSegment {
     std::uint64_t first = 0, count = 0;
     const void* data = nullptr;
@@ -326,6 +336,9 @@ public:
     // Returns the new length.
     std::uint64_t prefill_chunk(SessionId session, const std::vector<std::uint32_t>& tokens, std::uint64_t position,
                                 std::uint64_t from, std::uint32_t max_rows);
+    // Independent prompt chunks using the same prefill kernel form as their solo calls.
+    [[nodiscard]] std::uint32_t prefill_group_rows(std::uint32_t member_rows = 1U) const noexcept;
+    void prefill_group(std::span<const PrefillMember> members);
     // Prefill overlap (decode-first serving): a second set of block buffers and its own stream, so a prefill chunk of a
     // session that is in no window computes concurrently with the decode windows of the others (nothing is shared:
     // exactness holds). max_rows: the largest overlapped chunk. prefill_chunk_async enqueues one chunk (as

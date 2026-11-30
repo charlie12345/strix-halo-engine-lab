@@ -188,6 +188,59 @@ int main(int argc, char** argv) {
     std::fflush(stdout);
     int bad = 0;
 
+    if (mode != "bench" && sid.size() >= 2U && p.prefill_group_rows() >= 16U)
+    for (const auto width : {8U, 64U}) {
+        const auto end_a = std::min<std::uint64_t>(width, prompts[0].n - 1U);
+        const auto end_b = std::min<std::uint64_t>(width - 1U, prompts[1].n - 1U);
+        if (width > 16U && (end_a <= 17U || end_b <= 17U ||
+            end_a + end_b - 2U > p.prefill_group_rows(static_cast<std::uint32_t>(end_a - 1U)))) continue;
+        const auto a = std::span<const std::uint32_t>(prompts[0].tokens);
+        const auto b = std::span<const std::uint32_t>(prompts[1].tokens);
+        const auto reference = [&](std::uint64_t end, const Prompt& pr, qp::CanonicalState& state) {
+            (void)p.prefill_chunk(0, pr.tokens, end, 0, 1U);
+            if (end > 1U) (void)p.prefill_chunk(0, pr.tokens, end, 1, width);
+            if (!mtp) state = p.capture_canonical(0);
+            auto run = p.verify_cohort({{0, pr.tokens.data() + end, 1U, end}}, true);
+            p.commit_cohort({0});
+            return run.front().logits;
+        };
+        qp::CanonicalState state_a, state_b;
+        const auto ref_a = reference(end_a, prompts[0], state_a), ref_b = reference(end_b, prompts[1], state_b);
+        const std::array<qp::PrefillMember, 2> first{{
+            {sid[0], a, end_a, 0, 1U}, {sid[1], b, end_b, 0, 1U},
+        }};
+        p.prefill_group(first);
+        if (end_a > 1U && end_b > 1U) {
+            const std::array<qp::PrefillMember, 2> rest{{
+                {sid[0], a, end_a, 1, static_cast<std::uint32_t>(end_a - 1U)},
+                {sid[1], b, end_b, 1, static_cast<std::uint32_t>(end_b - 1U)},
+            }};
+            p.prefill_group(rest);
+        } else if (end_a > 1U || end_b > 1U) {
+            const auto i = end_a > 1U ? 0U : 1U;
+            (void)p.prefill_chunk(sid[i], prompts[i].tokens, i == 0U ? end_a : end_b, 1, width);
+        }
+        if (!mtp) {
+            const auto same_state = [](const qp::CanonicalState& lhs, const qp::CanonicalState& rhs) {
+                return lhs.length == rhs.length && lhs.rows == rhs.rows && lhs.fixed == rhs.fixed && lhs.held == rhs.held;
+            };
+            const bool equal = same_state(state_a, p.capture_canonical(sid[0])) &&
+                               same_state(state_b, p.capture_canonical(sid[1]));
+            std::printf("grouped prefill width %u state %s\n", width, equal ? "EQUAL" : "MISMATCH");
+            if (!equal) ++bad;
+        }
+        const auto run = p.verify_cohort({{sid[0], a.data() + end_a, 1U, end_a},
+                                          {sid[1], b.data() + end_b, 1U, end_b}}, true);
+        p.commit_cohort({0, 0});
+        const auto same_rows = [](const auto& lhs, const auto& rhs) {
+            return !lhs.empty() && lhs.size() == rhs.size() &&
+                   std::memcmp(lhs.data(), rhs.data(), lhs.size() * sizeof(float)) == 0;
+        };
+        const bool equal = same_rows(ref_a, run[0].logits) && same_rows(ref_b, run[1].logits);
+        std::printf("grouped prefill width %u logits %s\n", width, equal ? "EQUAL" : "MISMATCH");
+        if (!equal) ++bad;
+    }
+
     if (mode == "bench") {
         std::vector<int> mtp_arms;
         if (mtp) mtp_arms.push_back(1);

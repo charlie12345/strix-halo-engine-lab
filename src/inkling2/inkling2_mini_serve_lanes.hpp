@@ -95,7 +95,8 @@ public:
         probability.clear();
         if (lane >= round_proposals_.size()) return;
         const auto& offered = round_proposals_[lane];
-        ids.assign(offered.begin(), offered.begin() + std::min<std::size_t>(room, offered.size()));
+        const auto take = static_cast<std::ptrdiff_t>(std::min<std::size_t>(room, offered.size()));
+        ids.assign(offered.begin(), offered.begin() + take);
     }
 
     [[nodiscard]] const char* drafters_name() const noexcept {

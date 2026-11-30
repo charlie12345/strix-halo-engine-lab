@@ -12,6 +12,7 @@
 // Header only, so an engine library records declines without linking the resolver.
 #include <cstdint>
 #include <mutex>
+#include <optional>
 #include <ostream>
 #include <stdexcept>
 #include <string>
@@ -47,11 +48,14 @@ struct Decline {
 // "phase=decode context=16384 lanes=1 device=gfx1151": context 0 is "unknown", lanes 0 "auto" (left to the memory
 // budget), an empty device is omitted.
 [[nodiscard]] inline std::string decline_regime(std::string_view phase, std::uint64_t context, std::uint32_t lanes,
-                                                std::string_view device = {}) {
+                                                std::string_view device = {}, std::optional<unsigned> rank = {},
+                                                std::optional<std::uint64_t> available_bytes = {}) {
     std::string out = "phase=" + std::string(phase);
     out += " context=" + (context == 0U ? std::string("unknown") : std::to_string(context));
     out += " lanes=" + (lanes == 0U ? std::string("auto") : std::to_string(lanes));
     if (!device.empty()) out += " device=" + std::string(device);
+    if (rank) out += " rank=" + std::to_string(*rank);
+    if (available_bytes) out += " available_bytes=" + std::to_string(*available_bytes);
     return out;
 }
 

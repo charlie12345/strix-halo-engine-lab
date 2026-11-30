@@ -72,16 +72,43 @@ def settings_fields(text):
     result = {}
     for field in re.split(r"[|,]", text):
         name, sep, value = field.partition("=")
-        if sep and name in {"pack", "route", "ranks"}:
+        if sep and name in {"pack", "route", "ranks", "drafter"}:
             check(name not in result and value, f"ambiguous captured {name}")
             result[name] = value
     return result
+
+
+def sample_speedup(sample, speculative, label):
+    durations = sample["abba_ms"]
+    check(isinstance(durations, list) and len(durations) == 4 and all(within(x, 1e-9, 1e12) for x in durations),
+          f"{label}: invalid ABBA duration")
+    a, b, c, d = durations
+    wall_speedup = (a + d) / (b + c)
+    accepted = sample.get("abba_accepted")
+    if speculative:
+        check(isinstance(accepted, list) and len(accepted) == 4
+              and all(type(n) is int and 0 < n <= 2**64 - 1 for n in accepted),
+              f"{label}: speculative decode needs accepted tokens for every ABBA arm")
+        a, b, c, d = (ms / tokens for ms, tokens in zip(durations, accepted))
+        return min(wall_speedup, (a + d) / (b + c))
+    check("abba_accepted" not in sample, f"{label}: plain timing must use total elapsed time")
+    return wall_speedup
+
+
+# Bands sealed before the gate's held-out prompt lengths, the timed binary and the drafter identity were part of a
+# sealed row. They keep the older checks only while their gate carries no "prompt_lengths"; resealing one (seal())
+# applies every check. The set may only shrink.
+PRE_SCOPE_BANDS = frozenset({
+    "inkling2-mini-cuda-decode-split-fast",
+    "inkling2-mini-cuda-w4a4-r2-prefill-fast",
+})
 
 
 def validate(entry):
     check(isinstance(entry, dict) and set(entry) == ROW_FIELDS, "unexpected promotion entry fields")
     key = entry["id"]
     check(tag(key, r"[a-z0-9]+(?:-[a-z0-9]+)*"), "invalid promotion ID")
+    pre_scope = key in PRE_SCOPE_BANDS and isinstance(entry["gate"], dict) and "prompt_lengths" not in entry["gate"]
     check(tag(entry["source"], r"(?:include/strix|src|apps)/[\w./-]+\.(?:hpp|cpp|inl|inc|cu|hip)")
           and ".." not in entry["source"].split("/"), f"{key}: invalid source")
     check(all(tag(entry[k], IDENTITY) for k in ("lever", "value", "identity", "device")), f"{key}: invalid row identity")
@@ -113,29 +140,40 @@ def validate(entry):
     check(contexts[0] <= int(prompt) <= contexts[1] and lanes[0] <= int(lane) <= lanes[1],
           f"{key}: captured reference is outside its band")
     execution = settings_fields(settings)
-    check(set(execution) == {"pack", "route", "ranks"} and tag(execution["ranks"], r"[1-9]\d*"),
+    check({"pack", "route", "ranks"} <= execution.keys() and tag(execution["ranks"], r"[1-9]\d*"),
           f"{key}: captured settings require pack, route and rank count")
+    check(sha(execution["pack"]) and tag(execution["route"], IDENTITY), f"{key}: invalid captured pack or route")
+    drafter = execution.get("drafter")
+    check(pre_scope or (entry["phase"] == "prefill" and drafter is None) or drafter == "off" or sha(drafter),
+          f"{key}: decode requires drafter=off or a drafter execution SHA-256")
+    speculative = entry["phase"] == "decode" and drafter != "off" and not pre_scope
     gate = entry["gate"]
-    check(isinstance(gate, dict) and set(gate) == {"receipt_sha256", *GATE_FIELDS} and all(map(sha, gate.values())),
+    gate_fields = {"receipt_sha256", *GATE_FIELDS} | (set() if pre_scope else {"prompt_lengths"})
+    check(isinstance(gate, dict) and set(gate) == gate_fields
+          and all(sha(gate[field]) for field in ("receipt_sha256", *GATE_FIELDS)),
           f"{key}: requires hashed v2 promotion evidence")
+    lengths = gate.get("prompt_lengths", [])
+    check(pre_scope or isinstance(lengths, list) and lengths and all(type(p) is int and contexts[0] <= p <= contexts[1] for p in lengths)
+          and lengths == sorted(set(lengths)) and lengths[0] - contexts[0] <= 3 and contexts[1] - lengths[-1] <= 3,
+          f"{key}: held-out prompt lengths must cover both edges of the promotion band")
     check(gate["reference_binary_sha256"] == gate["candidate_binary_sha256"], f"{key}: gate must use the measured binary")
     check(execution["pack"] == gate["candidate_pack_sha256"], f"{key}: gate pack differs from captured pack")
     if tier == "fast":
         check(gate["reference_pack_sha256"] == gate["candidate_pack_sha256"], f"{key}: FAST must compare the same pack")
     timing = entry["timing"]
-    check(isinstance(timing, dict) and set(timing) == {"receipt_sha256", "samples"} and sha(timing["receipt_sha256"])
-          and isinstance(timing["samples"], list), f"{key}: requires paired timing evidence")
+    timing_fields = {"receipt_sha256", "samples"} | (set() if pre_scope else {"binary_sha256"})
+    check(isinstance(timing, dict) and set(timing) == timing_fields
+          and sha(timing["receipt_sha256"]) and isinstance(timing["samples"], list), f"{key}: requires paired timing evidence")
+    check(pre_scope or timing["binary_sha256"] == gate["candidate_binary_sha256"],
+          f"{key}: timing binary differs from the gate")
     measured = {}
     for sample in timing["samples"]:
-        check(isinstance(sample, dict) and set(sample) == {"prompt", "lanes", "abba_ms"}, f"{key}: invalid timing point")
+        check(isinstance(sample, dict) and {"prompt", "lanes", "abba_ms"} <= sample.keys()
+              and sample.keys() <= {"prompt", "lanes", "abba_ms", "abba_accepted"}, f"{key}: invalid timing point")
         point = sample["prompt"], sample["lanes"]
         check(all(type(n) is int for n in point) and contexts[0] <= point[0] <= contexts[1]
               and lanes[0] <= point[1] <= lanes[1] and point not in measured, f"{key}: repeated or out-of-band timing")
-        durations = sample["abba_ms"]
-        check(isinstance(durations, list) and len(durations) == 4 and all(within(x, 1e-9, 1e12) for x in durations),
-              f"{key}: invalid ABBA duration")
-        a, b, c, d = durations
-        measured[point] = (a + d) / (b + c)
+        measured[point] = sample_speedup(sample, speculative, key)
     required = {(p, n) for p in contexts for n in lanes} | {(int(prompt), int(lane))}
     check(required <= measured.keys() and min(measured.values()) > 1 + noise,
           f"{key}: gain beyond noise is required at both band ends and the recorded execution")
@@ -159,8 +197,10 @@ def seal(draft, gate_path, timing_path):
           and timing["reference"] == draft["reference"] and timing["revision"] == draft["revision"],
           "timing capture differs from the draft or the quality evidence")
     entry = {**draft, "gate": {"receipt_sha256": hashlib.sha256(gate_bytes).hexdigest(),
+                               "prompt_lengths": proof.get("prompt_lengths"),
                                **{field: proof[field] for field in GATE_FIELDS}},
-             "timing": {"receipt_sha256": hashlib.sha256(timing_bytes).hexdigest(), "samples": timing["samples"]}}
+             "timing": {"receipt_sha256": hashlib.sha256(timing_bytes).hexdigest(),
+                        "binary_sha256": timing["binary_sha256"], "samples": timing["samples"]}}
     validate(entry)
     return entry
 
@@ -256,6 +296,29 @@ def base_legacy_limits(revision):
     return None
 
 
+def check_manifest(base=None, write_header=False):
+    doc = load(MANIFEST)
+    check(isinstance(doc, dict) and set(doc) == {"schema", "promotions"}
+          and doc["schema"] == "strix-profile-promotion-manifest/v1"
+          and isinstance(doc["promotions"], list), "invalid promotion manifest schema")
+    entries = doc["promotions"]
+    generated = header(entries)
+    keys = [row["id"] for row in entries]
+    check(keys == sorted(set(keys)), "promotion IDs must be unique and sorted")
+    bindings, historical = source_inventory()
+    limits = load(LEGACY)
+    if base:
+        previous = base_legacy_limits(base)
+        if previous is not None:
+            validate_legacy_limits(limits, previous)
+    validate_sources(entries, bindings, historical, limits)
+    if write_header:
+        HEADER.write_text(generated, encoding="utf-8", newline="\n")
+    else:
+        check(HEADER.read_text(encoding="utf-8") == generated, "generated promotion table differs from manifest")
+    return len(entries)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group()
@@ -268,26 +331,8 @@ def main():
             draft, gate, timing = args.seal
             print(json.dumps(seal(load(draft), gate, timing), sort_keys=True, indent=2))
             return
-        doc = load(MANIFEST)
-        check(isinstance(doc, dict) and set(doc) == {"schema", "promotions"}
-              and doc["schema"] == "strix-profile-promotion-manifest/v1"
-              and isinstance(doc["promotions"], list), "invalid promotion manifest schema")
-        entries = doc["promotions"]
-        generated = header(entries)
-        keys = [row["id"] for row in entries]
-        check(keys == sorted(set(keys)), "promotion IDs must be unique and sorted")
-        bindings, historical = source_inventory()
-        limits = load(LEGACY)
-        if args.base:
-            previous = base_legacy_limits(args.base)
-            if previous is not None:
-                validate_legacy_limits(limits, previous)
-        validate_sources(entries, bindings, historical, limits)
-        if args.write_header:
-            HEADER.write_text(generated, encoding="utf-8", newline="\n")
-        else:
-            check(HEADER.read_text(encoding="utf-8") == generated, "generated promotion table differs from manifest")
-        print(f"profile promotion manifest: {len(entries)} qualified bands")
+        count = check_manifest(args.base, args.write_header)
+        print(f"profile promotion manifest: {count} qualified bands")
     except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"profile promotion manifest: {error}\n")
 

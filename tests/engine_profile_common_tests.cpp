@@ -1,5 +1,7 @@
 #include "strix/glm_pair_profile_table.hpp"
 #include "strix/engine_profile.hpp"
+
+#include <sstream>
 #include "strix/deepseek41_pair_profile_table.hpp"
 #include "strix/fast_profile.hpp"
 #include "strix/profiles/hy4.hpp"
@@ -349,6 +351,27 @@ int main() try {
                     applied.receipt_lines()[1].rfind("strix-decline/v1 lever=waiting requested=x effective=0 "
                                                      "origin=resolver regime=\"phase=prefill context=8 ", 0) == 0U,
                 "no loud line once applied; the pending column is a recorded decline");
+        require(applied.json().find("\"declined\":" + applied.declined_levers_json()) != std::string::npos,
+                "profile and startup share the decline records");
+        {
+            auto admitted = applied;
+            const auto regime = decline_regime("prefill", 8, 1, {}, 0U, 0U);
+            const Decline memory{"applied", "1", "0", DeclineOrigin::memory, regime, "reservation failed"};
+            admitted.add_decline(memory);
+            admitted.add_decline(memory);
+            const auto decline_records = admitted.declines();
+            require(decline_records.size() == 2U && decline_records.back() == memory &&
+                        regime.find("rank=0 available_bytes=0") != std::string::npos,
+                    "zero rank and memory are known fields; duplicate declines collapse");
+            std::ostringstream output;
+            process_declines().clear();
+            admitted.publish_declines(output);
+            const auto first = output.str();
+            admitted.publish_declines(output);
+            require(output.str() == first && process_declines().snapshot() == decline_records,
+                    "startup and capabilities share one log");
+            process_declines().clear();
+        }
         static constexpr std::array<Lever, 1> pending_rows{rows[1]};
         static constexpr Engine waiting{.tag = "pending-engine", .allow_env = "STRIX_TEST_ALLOW", .table = pending_rows,
                                         .quality_rows = false, .turbo_version = "p-turbo-v1"};

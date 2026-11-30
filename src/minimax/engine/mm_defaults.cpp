@@ -26,6 +26,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iomanip>
+#include <iostream>
 #include <limits>
 #include <mutex>
 #include <algorithm>
@@ -202,6 +203,7 @@ PrefillPolicy prefill_policy(const Lookup& env) {
             if (std::strcmp(r.item->env, "STRIX_MM_PF_MSA_REWORK") == 0) rework = r.value != "0";
         const char* fused = env("STRIX_MM_ATTN_PREFILL");
         if (const char* reason = msa_flash_decline_reason(rework, fused == nullptr || std::strcmp(fused, "off") != 0, mask.count())) {
+            p.declines.push_back({"msa_flash", mode, "0", profile::DeclineOrigin::conflict, {}, reason});
             p.msa_flash = 0;
             p.note = reason;
         }
@@ -210,9 +212,12 @@ PrefillPolicy prefill_policy(const Lookup& env) {
         p.policies = p.msa_flash == 1 && msa_flash_policy(p.msa_flash_layers) != nullptr
                          ? std::string(msa_flash_policy(p.msa_flash_layers))
                          : std::string("msa-flash-bf16") + (p.msa_flash == 2 ? "-2term" : p.msa_flash == 3 ? "-rg4" : "") + "-l" + p.msa_flash_layers;
-    if (i4 && fp::switch_on(bundle_env(kFastBundle.env)) && !fp::set(raw))
+    const bool incompatible_bundle = i4 && fp::switch_on(bundle_env(kFastBundle.env));
+    if (incompatible_bundle && !fp::set(raw)) {
         p.note = std::string(flash.policy) + " not selected by " + (p.bundle_from_profile ? std::string("--profile ") + env(kProductProfileEnv) : std::string(kFastBundle.env)) +
                  " on STRIX_MMX_MODEL_FORMAT=fast_i4";
+        p.declines.push_back({"msa_flash", flash.value, "0", profile::DeclineOrigin::conflict, {}, p.note});
+    }
     // Index projections on the shared WMMA core (opt-in member, mm_profile_table.hpp kIdxWmmaPolicy).
     const char* iw = setting("STRIX_MM_PF_IDX_WMMA", "idx_wmma");
     if (fp::set(iw) && std::strcmp(iw, "0") != 0 && std::strcmp(iw, "1") != 0)
@@ -230,6 +235,8 @@ PrefillPolicy prefill_policy(const Lookup& env) {
     p.idx_wmma_layers = fp::layer_ranges(kMsaLayers, [&](unsigned l) { return imask.test(l); });
     if (p.idx_wmma && imask.count() == 0) {
         p.idx_wmma = false;
+        p.declines.push_back({"idx_wmma", "1", "0", profile::DeclineOrigin::conflict, {},
+                              "STRIX_MM_PF_IDX_WMMA_LAYERS selects no layers"});
         p.note += std::string(p.note.empty() ? "" : "; ") + "STRIX_MM_PF_IDX_WMMA_LAYERS selects no layers";
     }
     // Resolve the same prefill layout as dispatch; decode's <=8-row policy is irrelevant here.
@@ -238,8 +245,10 @@ PrefillPolicy prefill_policy(const Lookup& env) {
     const bool fp32 = route::fp32_profile(env("STRIX_MM_PREFILL_IDENTITY"));
     if (p.idx_wmma && (!packed || fp32)) {
         p.idx_wmma = false;
-        p.note += std::string(p.note.empty() ? "" : "; ") +
-                  (!packed ? "index WMMA requires STRIX_MM_INDEX_PROJ=attn" : "index WMMA requires the default prefill identity");
+        const char* reason = !packed ? "index WMMA requires STRIX_MM_INDEX_PROJ=attn" :
+                                       "index WMMA requires the default prefill identity";
+        p.declines.push_back({"idx_wmma", "1", "0", profile::DeclineOrigin::conflict, {}, reason});
+        p.note += std::string(p.note.empty() ? "" : "; ") + reason;
     }
     // Shared TP2 exchange format: an explicit f16 is its own named FAST policy (tp2-xchg-f16-v0), like an explicit
     // FAST member; the exact baseline (STRIX_MM_BASELINE=1) refuses it (fail closed) and no profile selects it.
@@ -269,6 +278,12 @@ PrefillPolicy prefill_policy(const Lookup& env) {
                                                     "STRIX_MM_PF_ROUTER_WMMA_LAYERS");
     p.router_wmma_layers = fp::layer_ranges(kMsaLayers, [&](unsigned l) { return rmask.test(l); });
     p.router_wmma = rit != p.canonical.end() && rit->second == "1" && rmask.count() != 0;
+    if (!p.router_wmma && rit != p.canonical.end() && rit->second == "1")
+        p.declines.push_back({"router_wmma", "1", "0", profile::DeclineOrigin::conflict, {},
+                              "STRIX_MM_PF_ROUTER_WMMA_LAYERS selects no layers"});
+    else if (incompatible_bundle && !fp::set(router))
+        p.declines.push_back({"router_wmma", "1", "0", profile::DeclineOrigin::conflict, {},
+                              "the prefill bundle requires the native model format"});
     return p;
 }
 
@@ -312,7 +327,7 @@ void validate_dense_tail_request(const Lookup& env) {
 }
 }  // namespace
 
-profile::Resolution profile_resolution(const Lookup& env) {
+profile::Resolution profile_resolution(const Lookup& env, std::optional<unsigned> rank) {
     validate_dense_tail_request(env);  // the dense tail row is resolved and validated here, once, for every reader
     const auto p = prefill_policy(env);
     const auto base = strix::fast_profile::lookup(p.canonical, env);
@@ -353,7 +368,10 @@ profile::Resolution profile_resolution(const Lookup& env) {
         return base(key);
     };
     // Product profile: '--profile NAME' of rank and serve, exported by print_or_apply() (one value for both apps).
-    return resolve_startup_profile(env, settings, true);
+    auto resolution = resolve_startup_profile(env, settings, true);
+    resolution.decision_regime = profile::decline_regime("prefill", 0, 0, {}, rank);
+    for (const auto& row : p.declines) resolution.add_decline(row);
+    return resolution;
 }
 
 ::strix::session::kv_precision::Resolution rank_kv_resolution(const ::strix::session::kv_precision::Request& request, const Lookup& env) {
@@ -513,7 +531,12 @@ void decline_default(const char* env, const char* value, const std::string& reas
     std::lock_guard<std::mutex> g(g_mutex);
     if (g_exported.count(env) == 0) throw std::logic_error(std::string("decline_default: ") + env + " was not exported by the defaults");
     (void)export_env(env, value, 1);
-    std::printf("minimax defaults: %s default declined -> %s (%s)\n", env, value, reason.c_str());
+    for (const auto& item : kItems) {
+        if (std::strcmp(item.env, env) != 0) continue;
+        profile::record_decline({item.name, item.on, value, profile::DeclineOrigin::load, {}, reason}, std::cerr);
+        return;
+    }
+    throw std::logic_error(std::string("decline_default: unknown item ") + env);
 }
 
 Cli parse_cli(const std::string& app, const std::vector<std::string>& args) {
@@ -526,6 +549,7 @@ Cli parse_cli(const std::string& app, const std::vector<std::string>& args) {
     // an explicit --transport usb4gpu.
     std::size_t i = 0;
     if (app == "rank") {  // MODEL_DIR RANK TRANSPORT OUT_DIR [options]
+        if (args.size() > 1 && (args[1] == "0" || args[1] == "1")) c.rank = args[1] == "0" ? 0U : 1U;
         if (args.size() > 2 && args[2].rfind("--", 0) != 0) c.transport = args[2];
         i = 4;
     } else {
@@ -547,6 +571,8 @@ Cli parse_cli(const std::string& app, const std::vector<std::string>& args) {
         else if (a == "--capacity" && has) c.capacity = std::stoull(args[++i]);
         else if (a == "--max-rows" && has) c.max_rows = static_cast<std::uint32_t>(std::stoul(args[++i]));
         else if (a == "--transport" && has && app == "serve") c.transport = args[++i];
+        else if (a == "--rank" && has && app == "serve" && (args[i + 1] == "0" || args[i + 1] == "1"))
+            c.rank = args[++i] == "0" ? 0U : 1U;
     }
     if (no_mtp) c.dspark_mode = "off";
     return c;
@@ -735,7 +761,8 @@ std::string effective_config(const Cli& cli, const Lookup& env) {
     for (const Resolved& r : resolve(env)) o << r.item->env << "=" << r.value << "\n";
     {   // FAST prefill profile rows (default OFF): the same resolution the engine, the cache identity and the ranks use.
         const auto pf = prefill_policy(env);
-        const auto pr = profile_resolution(env);
+        const auto pr = profile_resolution(env, cli.rank);
+        if (!pr.declines().empty()) o << "declined_levers=" << pr.declined_levers_json() << "\n";
         for (const auto& e : pr.entries) o << e.lever->env << "=" << e.value << "\n";
         if (pr.profile != profile::Name::standard) {  // default prints nothing new (legacy text unchanged)
             o << "profile.name=" << profile::name(pr.profile) << "\n" << "profile.version=" << pr.versioned() << "\n"
@@ -861,12 +888,15 @@ bool print_or_apply(const std::string& app, int argc, char** argv) {
     (void)split_frame_policy();  // validate and record the lever on both entry points (rank CLI and serve)
     (void)pf_async_min_rows(process_env("STRIX_MM_PF_ASYNC_MIN_ROWS"));
     (void)dense_tail_fixed(process_env);  // validate the opt-in and its order / FP32 conflicts on both entry points
-    (void)effective_config(parse_cli(app, args), process_env);
+    const auto cli = parse_cli(app, args);
+    const auto config = effective_config(cli, process_env);
     if (!print) {  // a weight request this build cannot honour refuses the run (printed, not refused, above)
-        profile_resolution(process_env).weights.require_honoured();
+        const auto resolved = profile_resolution(process_env, cli.rank);
+        resolved.weights.require_honoured();
+        resolved.publish_declines(std::cerr);
         return false;
     }
-    std::fputs(effective_config(parse_cli(app, args), process_env).c_str(), stdout);
+    std::fputs(config.c_str(), stdout);
     if (app == "serve") {
         const bool off = serve_policy(process_env).sched == serve::Sched::off;
         const char* profile = process_env("STRIX_MM_PROFILE");

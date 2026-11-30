@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <functional>
 #include <map>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -90,6 +91,7 @@ struct PrefillPolicy {
     std::string decode_sp4_asked = "default";      // "default" or the explicit / profile value
     std::string policies;                          // named FAST policies that run, '+'-joined; empty: none
     std::string note;                              // why a bundle member does not run; empty: none
+    std::vector<profile::Decline> declines;
     bool bundle_column = false;                    // the product profile's column applies the bundle members
     bool bundle_from_profile = false;              // ... and the switch is unset: the word selected the bundle
     // STRIX_TP2_EXCHANGE_FMT (shared trait, xport/exchange_format.hpp): an explicit f16 = named FAST policy
@@ -106,7 +108,7 @@ PrefillPolicy prefill_policy(const Lookup& env);
 // The returned choice is diagnostic only and must never select the execution route.
 strix::pair::PipelineChoice pair_pipeline_choice(std::uint64_t rows);
 const profile::Engine& profile_engine();                 // tag "minimax-pair", table profile_table
-profile::Resolution profile_resolution(const Lookup& env);
+profile::Resolution profile_resolution(const Lookup& env, std::optional<unsigned> rank = {});
 ::strix::session::kv_precision::Resolution rank_kv_resolution(const ::strix::session::kv_precision::Request& request, const Lookup& env);
 // Product profile (default|fast|quality|turbo) and TURBO weight toggle of strix-minimax-rank and strix-minimax-serve:
 // print_or_apply() takes '--profile NAME' (a product name) and --turbo-weights / --turbo-weight-bits /
@@ -176,6 +178,7 @@ struct Cli {
     std::uint64_t capacity = 8256;
     std::uint32_t max_rows = 4096;
     std::shared_ptr<const strix::weight::FamilyPlans> weight_plans{};
+    std::optional<unsigned> rank{};
 };
 struct SessionConfig {
     bool enabled = true, disk = true;

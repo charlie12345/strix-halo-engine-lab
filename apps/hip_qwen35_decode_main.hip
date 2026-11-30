@@ -39,6 +39,7 @@
 #include "strix/core/loop_adapter_file.hpp"
 #include "strix/core/loop_spec.hpp"
 #include "strix/profile/loop.hpp"
+#include "strix/serial_request.hpp"
 #include "strix/qwen35/prefill_windows.hpp"
 #include "strix/profiles/qwen_dense_hip.hpp"
 #include "strix/qwen35/hip_spec_defaults.hpp"
@@ -519,14 +520,14 @@ int main(int argc, char** argv) try {
         si::save(state_out, image);
         std::printf("state out: %s, %zu positions, %zu bytes\n", state_out.c_str(), prompt.size(), image.regions[0].bytes.size());
     }
-    std::vector<int> generated{int(first_top)};
+    std::vector<std::uint32_t> generated;
     // Speculation costs of this device (hip_spec_defaults.hpp hip_dense_measure_costs): after the prompt, before the decode
     // clock starts; discarded windows, the committed state is untouched.
     const bool scalar_x = strix::core::dense_iu4::scalar_x();
     HipDenseCosts costs = hip_dense_table_costs(scalar_x);
     if (chain) {
         const auto tc = std::chrono::steady_clock::now();
-        costs = hip_dense_measure_costs(*E, plan.costs, scalar_x, std::uint32_t(generated[0]));
+        costs = hip_dense_measure_costs(*E, plan.costs, scalar_x, first_top);
         std::printf("spec costs: %s (%s), %.0f ms\n", hip_dense_cost_mode_name(plan.costs),
                     costs.source == HipDenseCostSource::calibrated ? "measured on this device"
                     : tp_rank >= 0                                    ? "table (forced: ranks must agree)"
@@ -553,7 +554,7 @@ int main(int argc, char** argv) try {
         auto stages = psp::uniform_layers(layers, pass_bytes / double(layers), 1024U, 4U, gather_row, 1U);
         std::vector<double> bpms;
         for (const double g : tp_rates) bpms.push_back(g * 1e6);  // GB/s -> bytes/ms
-        const double one_ms = tpg->agree_max(hip_dense_measure_pass(*E, std::uint32_t(generated[0])));
+        const double one_ms = tpg->agree_max(hip_dense_measure_pass(*E, first_top));
         const auto cal = psp::with_measured_single(stages, psp::Pass{}, *std::min_element(bpms.begin(), bpms.end()), one_ms);
         const auto lc = tpg->measure_link(std::uint64_t(gather_row));
         const auto trip = strix::pair::tp::trip_cost(lc, tp_trip_us);
@@ -614,10 +615,15 @@ int main(int argc, char** argv) try {
     } sampler_join{run, sampler};
     std::uint64_t steps = 0, accepted = 0;
     std::string spec_lines;  // k histogram + strix-spec-stats (per-depth offered / accepted, verify walls per rows)
+    const bool speculative = !plan.speculation_off && state_in.empty() && state_out.empty();
+    const bool pipelined = gen > 1U && !speculative && dump.empty() && state_in.empty() && state_out.empty() && !pplan.row_path &&
+        E->supports_pipelined_decode() && strix::envcfg::flag("STRIX_RESIDENT_DECODE", false);
     const auto t0 = std::chrono::steady_clock::now();
-    if (!plan.speculation_off && state_in.empty() && state_out.empty()) {  // every proposed token is verified against the target
+    if (speculative) {  // every proposed token is verified against the target
         namespace sp = strix::spec;
-        std::vector<std::uint32_t> out{std::uint32_t(generated[0])};
+        std::vector<std::uint32_t> out;
+        out.reserve(std::max(gen, 1U));
+        out.push_back(first_top);
         if (drows) {  // the subset is chosen by the prompt first: its share of the head is the draft price (fixed costs)
             drows->begin(uprompt);
             drows->admit(std::span<const std::uint32_t>(out.data(), 1));
@@ -659,26 +665,31 @@ int main(int argc, char** argv) try {
             if (drows) drows->admit(std::span<const std::uint32_t>(out.data() + out.size() - r.emitted, r.emitted));
         }
         E->set_draft_rows(nullptr);
-        generated.assign(out.begin(), out.end());
+        generated = std::move(out);
         std::string hist;
         for (std::uint32_t k = 0; k < HipEngine::max_rows(); ++k)
             if (k_hist[k]) hist += " " + std::to_string(k) + ":" + std::to_string(k_hist[k]);
         spec_lines = "k hist (drafts verified: steps):" + hist + "\n";
         for (std::size_t arm = 0; arm < selector.size(); ++arm)
             spec_lines += selector.stats(arm).name + ": " + selector.drafter(arm).stats().line() + "\n";
+    } else if (pipelined) {
+        generated = E->decode_pipelined(first_top, std::max(gen, 1U));
     } else {
-        for (unsigned s = 1; s < gen; ++s) {
-            const int id = generated.back();
+        const strix::SerialTokenContinuationRequest request{
+            first_top, E->committed(), V, maxpos, std::max(gen, 1U), 0U, false};
+        generated = strix::execute_serial_token_continuation(request, [&](std::uint32_t input, std::uint64_t) {
+            const auto id = static_cast<int>(input);
             forward(1, &id);
-            generated.push_back(int(top[0]));
-        }
+            return top[0];
+        }).generated_tokens;
     }
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     run = false;
     sampler.join();
     if (tpg) tpg->finish();  // the channel's last gathers are checked before any result is printed
+    std::printf("decode host loop: %s\n", speculative ? "speculative" : pipelined ? "resident" : "scalar");
     std::printf("generated:");
-    for (int t : generated) std::printf(" %d", t);
+    for (const auto t : generated) std::printf(" %u", t);
     std::printf("\n");
     if (steps)
         std::printf("spec: %zu tokens in %llu steps, E %.2f tokens/step (accepted drafts %llu), %.2f ms/step%s\n", generated.size() - 1U,

@@ -57,6 +57,7 @@
 #include "../../core/f16_dense_q8a8.hpp"
 #include "../../core/embedding_rows_hip.hpp"
 #include "../../core/head_argmax_mapped_hip.hpp"
+#include "../../core/decode_readback_hip.hpp"
 #include "../../core/pointwise.hpp"
 #include "../../core/row_copy_device.hpp"
 #include "../../core/loop_adapter_device.hpp"
@@ -579,6 +580,7 @@ struct HipEngine::Impl {
         ~PickStatus() { if (host) (void)hipHostFree(host); }
     } pick;
     unsigned committed = 0, pending = 0;
+    bool decode_failed = false;
     struct SlotAllocation {
         void operator()(std::byte* ptr) const noexcept { (void)hipFree(ptr); }
     };
@@ -1352,6 +1354,7 @@ struct HipEngine::Impl {
     }
 
     HipRowsOut run(const std::uint32_t* tokens, unsigned n, LogitRows want, bool defer) {
+        if (decode_failed) throw std::logic_error("Qwen decode state requires reset");
         if (tp.on) return run_tp(tokens, n, want, defer);
         return run_range(0U, cfg.layers, tokens, n, want, defer);
     }
@@ -2190,8 +2193,16 @@ struct HipEngine::Impl {
         return out;
     }
 
+    struct ResidentDecodeRow {
+        const std::uint32_t* input = nullptr;
+        std::uint32_t* output = nullptr;
+        unsigned* status = nullptr;
+    };
+
     HipRowsOut run_range(unsigned first, unsigned last, const std::uint32_t* tokens, unsigned n, LogitRows want, bool defer,
-                         std::span<const SlotGroup> packed = {}, unsigned eager = 0) {
+                         std::span<const SlotGroup> packed = {}, unsigned eager = 0,
+                         const ResidentDecodeRow* resident = nullptr) {
+        if (decode_failed) throw std::logic_error("Qwen decode state requires reset");
         if (tp.on) throw std::logic_error("tensor-parallel windows run the whole model (forward_rows / forward_commit)");
         if (lp.on) return run_looped(first, last, tokens, n, want, defer, !packed.empty());
         if (first >= last || first < own_begin || last > own_end)
@@ -2207,14 +2218,15 @@ struct HipEngine::Impl {
         if (packed.empty()) {
             if (pending) { rollback(0U); pending = 0; }  // an uncommitted window is discarded
             core::require_capacity(committed, n, opt.max_positions);
-            if (first == 0U) core::validate_token_ids(tokens, n, cfg.vocab);
+            if (first == 0U && !resident) core::validate_token_ids(tokens, n, cfg.vocab);
         }
         const unsigned pos = committed;
         // GDN matrices: a deferred window reads the committed buffer and writes the spare (gdn_buf), no snapshot copy.
         if (defer) HK(hipMemcpyAsync(bak_conv, conv_all, cb * n_gdn, hipMemcpyDeviceToDevice, stream));
         if (first == 0U) {
-            HK(hipMemcpyAsync(d_ids, tokens, n * 4U, hipMemcpyHostToDevice, stream));
-            STRIX_HIP_LAUNCH(Rdna3Layout, core::embedding::embedding_rows_kernel<<<n, 256, 0, stream>>>(embd.data, embd.fmt, embd.row_bytes, H, d_ids, x));
+            if (!resident) HK(hipMemcpyAsync(d_ids, tokens, n * 4U, hipMemcpyHostToDevice, stream));
+            const auto* ids = resident ? reinterpret_cast<const int*>(resident->input) : d_ids;
+            STRIX_HIP_LAUNCH(Rdna3Layout, core::embedding::embedding_rows_kernel<<<n, 256, 0, stream>>>(embd.data, embd.fmt, embd.row_bytes, H, ids, x));
         }
         const unsigned nb = (n * H + 255U) / 256U;
         const bool flash = packed.empty() && wide_flash(n);
@@ -2352,10 +2364,12 @@ struct HipEngine::Impl {
             }
             for (unsigned r = 0; r < m; r += kMaxRows)
                 linear(head, xn + std::size_t(r) * H, lg + std::size_t(r) * V, std::min(kMaxRows, m - r), stream, wide, iu4);
-            if (wide_diagnostic) STRIX_HIP_LAUNCH(Rdna3Layout, argmax::mapped_status_kernel<<<1, 1024, 0, stream>>>(lg + std::size_t(m - 1U) * V, V, d_arg, pick.dev));
-            else STRIX_HIP_LAUNCH(Rdna3Layout, argmax::mapped_status_kernel<<<m, 1024, 0, stream>>>(lg, V, d_arg, pick.dev));
+            auto* output = resident ? reinterpret_cast<int*>(resident->output) : d_arg;
+            auto* status = resident ? resident->status : pick.dev;
+            if (wide_diagnostic) STRIX_HIP_LAUNCH(Rdna3Layout, argmax::mapped_status_kernel<<<1, 1024, 0, stream>>>(lg + std::size_t(m - 1U) * V, V, output, status));
+            else STRIX_HIP_LAUNCH(Rdna3Layout, argmax::mapped_status_kernel<<<m, 1024, 0, stream>>>(lg, V, output, status));
             out.logits = lg;
-            out.top = reinterpret_cast<const std::uint32_t*>(d_arg);
+            out.top = reinterpret_cast<const std::uint32_t*>(output);
         }
         HK(hipGetLastError());
         if (defer) pending = n;
@@ -2670,7 +2684,10 @@ std::uint64_t HipEngine::head_weight_bytes() const { return p_->head.bytes; }
 std::uint64_t HipEngine::mtp_weight_bytes() const { return p_->mtp_bytes; }
 std::uint64_t HipEngine::state_bytes_per_pass() const { return 2ULL * p_->sb * p_->n_gdn; }
 std::uint32_t HipEngine::kv_bytes_per_position() const { return std::uint32_t(p_->kv_pos_bytes); }
-void HipEngine::reset() { p_->reset_state(); }
+void HipEngine::reset() {
+    p_->reset_state();
+    p_->decode_failed = false;
+}
 std::string HipEngine::load_loop_adapter(const core::LoopPlan& plan, const core::LoopAdapterPack& pack,
                                          const core::ThinkingRows& thinking) {
     return p_->load_loop_adapter(plan, pack, thinking);
@@ -2739,6 +2756,40 @@ std::uint32_t* HipEngine::mtp_round_feed() { return p_->mtp_round_feed(); }
 void HipEngine::mtp_round_read(std::uint32_t n, std::uint32_t* host) { p_->mtp_round_read(n, host); }
 HipRowsOut HipEngine::forward_rows(const std::uint32_t* t, std::uint32_t rows, LogitRows want) { return p_->run(t, rows, want, true); }
 HipRowsOut HipEngine::forward_commit(const std::uint32_t* t, std::uint32_t rows, LogitRows want) { return p_->run(t, rows, want, false); }
+bool HipEngine::supports_pipelined_decode() const noexcept {
+    return !p_->tp.on && !p_->lp.on && !p_->mtp.ok && !p_->pending && !p_->decode_failed &&
+        p_->stage_begin == 0U && p_->stage_end == p_->cfg.layers;
+}
+std::vector<std::uint32_t> HipEngine::decode_pipelined(std::uint32_t seed, std::uint32_t budget) {
+    if (!supports_pipelined_decode())
+        throw std::logic_error("Qwen pipelined decode requires a committed, one-rank full-model prefix");
+    struct Queue final : ResidentDecodeQueue {
+        explicit Queue(Impl& engine) : engine_(engine), readback_(engine.stream) {}
+        std::uint32_t window_size() const noexcept override { return core::HipDecodeReadback::width; }
+        void begin(const SerialTokenContinuationRequest& request) override {
+            input_ = readback_.seed(request.initial_token);
+        }
+        void enqueue(std::uint32_t slot, std::uint32_t steps) override {
+            readback_.clear(slot);
+            for (std::uint32_t step = 0; step < steps; ++step) {
+                const Impl::ResidentDecodeRow row{input_, readback_.id(slot, step), readback_.status(slot)};
+                engine_.run_range(0U, engine_.cfg.layers, nullptr, 1U, LogitRows::last, false, {}, 0U, &row);
+                input_ = row.output;
+            }
+            readback_.enqueue(slot, steps);
+        }
+        std::span<const std::uint32_t> wait(std::uint32_t slot) override { return readback_.wait(slot); }
+        void abort() noexcept override {
+            readback_.drain();
+            engine_.decode_failed = true;
+        }
+        Impl& engine_;
+        core::HipDecodeReadback readback_;
+        const std::uint32_t* input_{};
+    } queue(*p_);
+    return execute_resident_decode({seed, p_->committed, p_->cfg.vocab, p_->opt.max_positions,
+                                    budget, 0U, false}, queue).generated_tokens;
+}
 HipRowsOut HipEngine::forward_range(std::uint32_t first, std::uint32_t last, const std::uint32_t* t, std::uint32_t rows, LogitRows want) {
     return p_->run_range(first, last, t, rows, want, false);
 }

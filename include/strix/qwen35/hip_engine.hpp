@@ -144,6 +144,11 @@ public:
     // Same arithmetic, every row accepted immediately: no snapshot, no replay inputs (prefill chunks, serial decode).
     HipRowsOut forward_commit(const std::uint32_t* tokens, std::uint32_t rows, LogitRows want = LogitRows::all);
 
+    // Fixed-budget, one-rank greedy continuation. Returns the seed followed
+    // by device-fed picks and leaves the final output pending.
+    [[nodiscard]] bool supports_pipelined_decode() const noexcept;
+    [[nodiscard]] std::vector<std::uint32_t> decode_pipelined(std::uint32_t seed, std::uint32_t budget);
+
     // Multi-rank layer split (one rank runs a contiguous range; only the residual rows cross a cut: KV cache, GDN matrix and
     // conv state stay with the rank that owns the layer). forward_range(first, last, ...) is forward_commit restricted to
     // layers [first, last) inside the owned range: first == 0 embeds `tokens`, otherwise the input rows must already be in

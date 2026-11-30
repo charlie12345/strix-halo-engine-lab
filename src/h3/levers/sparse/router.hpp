@@ -4,6 +4,8 @@
 // global indices as in router_ref.hpp. All launches on the caller's stream; no host synchronisation except the
 // LUT size read in build_lut (it needs the total entry count to size the entry buffer).
 #include <hip/hip_runtime.h>
+#include "strix/hip/legacy_intrinsics.hpp"
+#include "strix/hip/legacy_launch.hpp"
 #include "strix/hip_check.hpp"
 
 #include <cstdint>

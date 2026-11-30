@@ -117,8 +117,8 @@ void families() {
     const p::Engine mm{"minimax-pair", "", strix::minimax::defaults::profile_table, false, "minimax-turbo-v1", {}, {},
                        strix::minimax::defaults::ladder_rows};  // the production engine (its incumbent grants)
     generic(mm, p::Name::turbo, none, r);
-    require(strix::minimax::defaults::profile_table.size() == 11,
-            "minimax retains the IU4 rows, the FAST router rows, the TP2 exchange row and the dense tail opt-in");
+    require(strix::minimax::defaults::profile_table.size() == 12,
+            "minimax retains the IU4 rows, the FAST router rows, the TP2 exchange row, the dense tail opt-in and the SP4 decode opt-in");
     require(find(r, "router_wmma")->value == "1" && p::applied(find(r, "router_wmma")->status),
             "minimax turbo runs the fast router member (TURBO nests FAST)");
     for (const char* lever : {"idx_wmma", "idx_wmma_layers", "router_wmma_layers", "pf_dense_tail_fixed"}) {

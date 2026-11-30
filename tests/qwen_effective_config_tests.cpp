@@ -4453,6 +4453,16 @@ int main(int argc, char** arguments) {
                     automatic_owner.t16k_policy_source==automatic_prompt.t16k_policy_source,
                     "automatic T16384 threshold is one rule for both callers");
             }
+            constexpr std::pair<std::size_t, std::uint32_t> short_tiles[] = {
+                {128U, 64U}, {512U, 256U}, {1024U, 1024U}, {2048U, 2048U}, {4096U, 4096U}};
+            for (const auto& [rows, tile] : short_tiles) {
+                Options prompt = http.options, owner = http.options;
+                owner.numerical_profile = dense_a8_profile;
+                const auto single = resolve_prompt_route(prompt, {}, capabilities, PromptRouteShape{rows});
+                const auto server = resolve_prompt_route(owner, {}, capabilities, PromptRouteShape{rows, true});
+                expect(single.primary_rows == tile && server.primary_rows == tile && same_identity(prompt, owner),
+                    "short prompt tile and arithmetic agree for the same CLI and server shape");
+            }
             // Pin the 32K record's route independently of the resolver constants.
             // At the boundary, the explicit switch restores the 8192-row owner.
             for (const std::size_t rows : {32767U, 32768U}) {

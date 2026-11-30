@@ -207,6 +207,13 @@ struct CohortDecoder::Lane {
     double waited_ms = 0;
     std::uint64_t bytes = 0;
     std::unique_ptr<MtpContextDraft> drafter;
+    bool draft_prompt_indexed = false;
+    void index_draft_prompt() {
+        // begin_cycle appends the pending row, which the split route holds back from prefill.
+        const std::span<const std::uint32_t> prompt(request.prompt);
+        drafter->reset(prompt.first(prompt.size() - (whole ? 0U : 1U)));
+        draft_prompt_indexed = true;
+    }
     // Cold context lookups (mixed_why): consecutive cycles whose lookup proposed nothing; at kColdLookups the lane
     // only observes (room 0: no index walk) except every kColdProbe-th step. STRIX_SERVE_COLD_LOOKUP=0 is the off switch.
     std::uint32_t empty_lookups = 0;
@@ -278,6 +285,7 @@ std::string CohortDecoder::round_arms_receipt(std::uint32_t lanes) const {
 }
 
 struct CohortDecoder::StepScratch {
+    const bool lazy_context_draft = env_flag_default_on("STRIX_SERVE_LAZY_CONTEXT_DRAFT");
     struct DecodeLane {
         std::vector<std::uint32_t> drafts, chosen;
         std::vector<float> accept;
@@ -595,6 +603,7 @@ void CohortDecoder::admit() {
         lane->result.submit_ms = w.submit_ms;
         lane->bytes = w.bytes;
         lane->whole = backend_.prefill_emits_first();
+        const bool lazy_draft = step_scratch_->lazy_context_draft;
         if (token_sampling_enabled(lane->request.sampling)) {
             // A stable request identity makes an explicit seed replayable across lane assignments (the request's
             // options carry it: the default identity, or the one the engine's own job sampler would have drawn).
@@ -607,13 +616,11 @@ void CohortDecoder::admit() {
                 lane->tried.assign(config_.max_draft, 0.0);
                 lane->kept.assign(config_.max_draft, 0.0);
             }
-        } else if (config_.context_draft || backend_.device_drafts()) {
+        } else if ((!lazy_draft || token_limit(lane->request) > 1U) &&
+                   (config_.context_draft || backend_.device_drafts())) {
             if (config_.context_draft) {
-                // the drafter's context is what the lane holds; the pending token joins at the first step (the last
-                // prompt token, or the prefill's first id when the prefill reads the whole prompt)
                 lane->drafter = std::make_unique<MtpContextDraft>(config_.draft);
-                const auto& p = lane->request.prompt;
-                lane->drafter->reset(std::span<const std::uint32_t>(p.data(), p.size() - (lane->whole ? 0U : 1U)));
+                if (!lazy_draft) lane->index_draft_prompt();
             }
             lane->tried.assign(config_.max_draft, 0.0);
             lane->kept.assign(config_.max_draft, 0.0);
@@ -1291,6 +1298,8 @@ void CohortDecoder::step(std::uint64_t external_queued) {
             ++lane_spec_suspends_;
             ++l.spec_suspends;
         }
+        // Seed only at the first context-draft round, before replaying any intervening lone-lane outputs.
+        if (l.drafter && !l.draft_prompt_indexed) l.index_draft_prompt();
         if (!l.spec_unseen.empty()) {
             if (l.drafter) {
                 // one observe-only cycle: the context drafter's context follows the lane (pending, then the ids)

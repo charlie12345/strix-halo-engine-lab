@@ -488,19 +488,20 @@ void campaign_defaults_contract(){
             const auto cli_parsed=parse(cli_default);
             require(!cli_parsed.mtp.copy_wide_default && cli_parsed.mtp.copy_wide_rows.empty() && !cli_parsed.mtp.ngram_context,
                 "explicit CLI configuration has no wide default");
-            auto cli_native = cli_parsed;
-            cli_native.mtp_native_bundle = true;
-            apply_mtp_copy_wide_default(cli_native, true);
-            require(cli_native.mtp.copy_wide_default && cli_native.mtp.copy_wide_rows == def.mtp.copy_wide_rows,
-                "a native bundle also admits the wide lookup default from the CLI");
-            {
-                auto long_cli = cli_parsed;
-                long_cli.mtp_native_bundle = true;
-                long_cli.tokens.resize(kMtpCopyWideCliPromptMax + 1U);
-                if (ple_rolling_prompt_supported(long_cli)) {
-                    apply_mtp_copy_wide_default(long_cli, true);
-                    require(!long_cli.mtp.copy_wide_default && long_cli.mtp.copy_wide_rows.empty() &&
-                        !long_cli.mtp.copy_wide_reason.empty(), "a CLI prompt above one T4096 tile keeps the rolling PLE");
+            for (const auto rows : {128U, 512U, 1024U, 2048U, 4096U, 4097U, 8192U}) {
+                auto native = cli_parsed;
+                native.mtp_native_bundle = true;
+                native.tokens.resize(rows);
+                native.residency = strix::HipModelResidencyMode::registered_file_mapping;
+                apply_mtp_copy_wide_default(native, true);
+                if (rows <= 4096U) {
+                    require(native.mtp.copy_wide_default && native.mtp.copy_wide_rows == def.mtp.copy_wide_rows &&
+                                ple_reclaim_inactive_reason(native, {}, false, true) == "mtp-copy-wide-rows",
+                            "short native CLI uses the wide verifier and skips rolling PLE");
+                } else {
+                    require(!native.mtp.copy_wide_default && native.mtp.copy_wide_rows.empty() &&
+                                ple_reclaim_route_supported(native, {}, false, true),
+                            "native CLI beyond 4096 rows keeps rolling PLE eligible");
                 }
             }
             auto zero=served;zero.insert(zero.end(),{"--mtp-copy-wide-rows","0"});

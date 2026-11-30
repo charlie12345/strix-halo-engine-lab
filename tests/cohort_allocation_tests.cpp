@@ -51,12 +51,15 @@ class Backend : public CohortBackend {
 public:
     std::uint32_t lanes() const override { return 2; }
     std::uint32_t rows_per_forward() const override { return 2; }
-    std::uint32_t max_positions() const override { return 512; }
+    std::uint32_t max_positions() const override { return 8192; }
+    bool prefill_emits_first() const override { return whole; }
+    std::uint32_t prefill_top(std::uint32_t lane) override { return predict(digest.at(lane)); }
 
     void prefill(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first) override {
         if (first) digest.at(lane) = offset;
         for (auto id : tokens) digest.at(lane) = append(digest.at(lane), id);
         prompt_rows += tokens.size();
+        ++prompt_calls;
     }
 
     void verify(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
@@ -85,7 +88,8 @@ public:
     void release(std::uint32_t) override {}
 
     std::array<std::uint64_t, 2> digest{offset, offset};
-    std::size_t prompt_rows = 0, decoded_rows = 0;
+    std::size_t prompt_rows = 0, prompt_calls = 0, decoded_rows = 0;
+    bool whole = false;
 
 private:
     std::array<std::pair<std::uint32_t, std::uint64_t>, 2> pending{};
@@ -99,9 +103,56 @@ std::pair<std::size_t, std::size_t> measure(CohortDecoder& decoder, const std::s
     return {counter.count, total_rows - start};
 }
 
+// A prompt-only step sees the same allocations with or without a configured context drafter when the request ends
+// on its first token. With two outputs and a whole-prompt backend, measure the first step separately from decode.
+std::size_t first_prompt_step(std::uint32_t rows, bool whole, bool draft, std::uint32_t outputs) {
+    Backend backend;
+    backend.whole = whole;
+    CohortConfig config;
+    config.prompt_slice = rows;
+    config.max_draft = 1;
+    config.context_draft = draft;
+    CohortDecoder decoder(backend, config);
+    CohortRequest request;
+    request.max_tokens = outputs;
+    request.reuse = request.retain = false;
+    auto state = offset;
+    for (std::uint32_t i = 0; i < rows; ++i) {
+        request.prompt.push_back(i);
+        state = append(state, i);
+    }
+    decoder.submit(std::move(request));
+    const auto [allocations, prompt_rows] = measure(decoder, backend.prompt_rows, 1);
+    decoder.run();
+    const auto results = decoder.take_finished();
+    auto expected = std::vector<std::uint32_t>{predict(state)};
+    if (outputs == 2U) {
+        state = append(state, expected.front());
+        expected.push_back(predict(state));
+    }
+    if (prompt_rows != rows - (whole ? 0U : 1U) || backend.prompt_calls != 1U || results.size() != 1U ||
+        results.front().ids != expected || backend.digest.front() != state)
+        throw std::runtime_error("short prompt plan or committed state changed");
+    return allocations;
+}
+
+void check_short_prompt_allocations() {
+    constexpr std::array<std::uint32_t, 5> lengths{128, 512, 1024, 2048, 4096};
+    const auto startup = first_prompt_step(lengths.front(), true, true, 2) -
+                         first_prompt_step(lengths.front(), true, false, 2);
+    for (const auto rows : lengths) {
+        for (bool whole : {false, true})
+            if (first_prompt_step(rows, whole, true, 1) != first_prompt_step(rows, whole, false, 1))
+                throw std::runtime_error("one-output request allocated a context drafter");
+        if (first_prompt_step(rows, true, true, 2) - first_prompt_step(rows, true, false, 2) != startup)
+            throw std::runtime_error("context drafter indexed the prompt during prefill");
+    }
+}
+
 }  // namespace
 
 int main() {
+    check_short_prompt_allocations();
     Backend backend;
     CohortConfig config;
     config.prompt_slice = 4;

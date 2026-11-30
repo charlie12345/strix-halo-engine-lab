@@ -1,5 +1,6 @@
 #include "strix/attention_split_plan.hpp"
 #include "strix/attn/query_residual.hpp"
+#include "strix/attn/kv_grouped_rows.hpp"
 // Prefill attention (FAST class): causal flash attention, head_dim 256, GQA, BF16 KV cache, tensor cores (mma.sync m16n8k16 bf16, FP32
 // accumulate). See attention.hpp attention_prefill_flash for the contract (NOT bitwise equal to attention_decode).
 //
@@ -22,6 +23,7 @@
 #include "core/row_transforms.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/lowprec/kv_q.hpp"
+#include "strix/session/kv_pages.hpp"
 
 #include <atomic>
 #include <cmath>
@@ -163,6 +165,59 @@ struct PagedFlashKeys {
                      "r"(smem_k), "l"(keys + offset), "r"(bytes));
         asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::
                      "r"(smem_v), "l"(values + offset), "r"(bytes));
+    }
+};
+
+template <bool Fp8>
+struct FlashKvView {
+    static constexpr bool step = true;
+    const std::uint8_t* keys;
+    const std::uint8_t* values;
+    unsigned slots;
+    bool wrapped;
+    PreparedKvTail tail;
+
+    __device__ __forceinline__ bool visible(unsigned) const { return true; }
+
+    __device__ __forceinline__ void load(unsigned smem_k, unsigned smem_v, unsigned position,
+                                         unsigned column, unsigned width) const {
+        const bool mapped = tail.keys && position >= tail.device_rows;
+        const auto slot = wrapped ? position % slots : session::kv_tail_local_row(position, tail.device_rows);
+        const auto* k = mapped ? static_cast<const std::uint8_t*>(tail.keys) : keys;
+        const auto* v = mapped ? static_cast<const std::uint8_t*>(tail.values) : values;
+        if constexpr (Fp8) {
+            const attn::kv_grouped_rows::Fp8 layout{width};
+            const auto row = layout.offset(slot);
+            load_fp8(smem_k, k + row, column, layout.scale_offset(column));
+            load_fp8(smem_v, v + row, column, layout.scale_offset(column));
+        } else {
+            const auto offset = (std::size_t{slot} * width + column) * sizeof(std::uint16_t);
+            if (mapped) {
+                store(smem_k, *reinterpret_cast<const uint4*>(k + offset));
+                store(smem_v, *reinterpret_cast<const uint4*>(v + offset));
+            } else {
+                cp16(smem_k, k + offset);
+                cp16(smem_v, v + offset);
+            }
+        }
+    }
+
+    __device__ __forceinline__ static void store(unsigned shared, uint4 words) {
+        asm volatile("st.shared.v4.b32 [%0], {%1, %2, %3, %4};" ::
+                     "r"(shared), "r"(words.x), "r"(words.y), "r"(words.z), "r"(words.w) : "memory");
+    }
+
+    __device__ __forceinline__ static void load_fp8(unsigned shared, const std::uint8_t* row, unsigned column,
+                                                    std::size_t scale_offset) {
+        const auto scale = row[scale_offset];
+        const auto packed = *reinterpret_cast<const uint2*>(row + column);
+        const auto decode = [scale](unsigned pair) {
+            using Layout = attn::kv_grouped_rows::Fp8;
+            const auto low = Layout::decode(static_cast<std::uint8_t>(pair), scale);
+            const auto high = Layout::decode(static_cast<std::uint8_t>(pair >> 8U), scale);
+            return std::uint32_t{low} | std::uint32_t{high} << 16U;
+        };
+        store(shared, {decode(packed.x), decode(packed.x >> 16U), decode(packed.y), decode(packed.y >> 16U)});
     }
 };
 
@@ -658,6 +713,19 @@ __global__ void __launch_bounds__(256, 1)
         d, q, {rows, d.heads, d.head_dim}, nullptr, {}, kc, vc, pos0, rows, out, tiles, tiles * d.heads, 8, prepared);
 }
 
+template <bool Fp8>
+__global__ void __launch_bounds__(256, 1)
+flash_kv_view_kernel(AttentionDims d, PreparedBf16Flash prepared, const float* q,
+                     const void* keys, const void* values, std::uint32_t first, std::uint32_t rows,
+                     float* out, std::uint32_t tiles, const unsigned* failure, PreparedKvTail tail) {
+    if (*failure != 0U) return;
+    const FlashKvView<Fp8> view{static_cast<const std::uint8_t*>(keys), static_cast<const std::uint8_t*>(values),
+                               d.max_positions, prepared.wrapped, tail};
+    flash_body<PadLayoutShape<128>, true, false, false, FlashKvView<Fp8>>(
+        d, q, {rows, d.heads, d.head_dim}, nullptr, {}, nullptr, nullptr,
+        first, rows, out, tiles, tiles * d.heads, 8U, prepared, view);
+}
+
 template <class LY, bool RowWindow>
 __global__ void __launch_bounds__(256, 1)
 flash_prepared_block_at_position_kernel(AttentionDims d, PreparedBf16Flash prepared, const float* q,
@@ -925,6 +993,19 @@ __global__ void iota_kernel(std::uint32_t* p, std::uint32_t n, std::uint32_t bas
 }
 
 }  // namespace
+
+cudaError_t flash_prepared_kv_view(const AttentionDims& d, const PreparedBf16Flash& prepared, const float* q,
+                                  const void* keys, const void* values, std::uint32_t first, std::uint32_t rows,
+                                  float* out, const unsigned* failure, cudaStream_t stream, PreparedKvTail tail,
+                                  bool fp8) {
+    constexpr auto bytes = smem_bytes<PadLayoutShape<128>>();
+    const auto kernel = fp8 ? flash_kv_view_kernel<true> : flash_kv_view_kernel<false>;
+    if (const auto status = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+        status != cudaSuccess) return status;
+    const auto tiles = (rows + QB - 1U) / QB;
+    kernel<<<tiles * d.heads, 256U, bytes, stream>>>(d, prepared, q, keys, values, first, rows, out, tiles, failure, tail);
+    return cudaGetLastError();
+}
 
 cudaError_t attention_prefill_flash(const AttentionDims& d, const float* q, const GroupedView& qv, const float* gate, const GroupedView& gv,
                                     const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache, std::uint32_t pos0, std::uint32_t rows,

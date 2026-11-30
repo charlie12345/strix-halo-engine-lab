@@ -5,6 +5,13 @@
 
 namespace strix::session {
 
+[[nodiscard]] constexpr KvTailRows plan_kv_host_tail(unsigned rows, unsigned host_rows, bool ring) {
+    if (ring) return {rows, 0U};
+    if (host_rows != 0U && host_rows >= rows)
+        throw std::invalid_argument("KV host tail must leave a device prefix");
+    return {rows - host_rows, host_rows};
+}
+
 // Sizes supplied by the allocation owner. State kept in one allocation per
 // slot (including a context-sized index) goes in whole_slot_bytes.
 struct KvPageLayout {

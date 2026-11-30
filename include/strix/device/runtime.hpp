@@ -350,6 +350,35 @@ private:
     std::size_t size_{};
 };
 
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+// Pinned host allocation with a device alias. Both views have one owner.
+template <class T>
+class MappedHostBuffer {
+public:
+    explicit MappedHostBuffer(std::size_t elements) : size_(elements) {
+        if (elements > std::numeric_limits<std::size_t>::max() / sizeof(T))
+            throw std::invalid_argument("mapped host buffer size overflow");
+        if (elements == 0U) return;
+        check_device_allocation(cudaHostAlloc(&host_, elements * sizeof(T), cudaHostAllocMapped), "allocate mapped host buffer");
+        void* device = nullptr;
+        const auto status = cudaHostGetDevicePointer(&device, host_, 0U);
+        if (status != cudaSuccess) {
+            (void)cudaFreeHost(host_);
+            check(status, "map host buffer");
+        }
+        device_ = static_cast<T*>(device);
+    }
+    ~MappedHostBuffer() { if (host_) (void)cudaFreeHost(host_); }
+    MappedHostBuffer(const MappedHostBuffer&) = delete;
+    MappedHostBuffer& operator=(const MappedHostBuffer&) = delete;
+    [[nodiscard]] std::span<T> span() const noexcept { return {device_, size_}; }
+private:
+    void* host_{};
+    T* device_{};
+    std::size_t size_{};
+};
+#endif
+
 }  // namespace strix::device::native
 
 #undef STRIX_DEVICE_RT

@@ -229,6 +229,26 @@ cudaError_t attention_decode_prepared_split_f16x2(const AttentionDims& d, const 
                                                    cudaStream_t stream, const std::uint32_t* device_position = nullptr);
 
 
+// One dense visit can store positions [device_rows, max_positions) in a
+// second, mapped allocation with the same row representation.
+struct PreparedKvTail {
+    void* keys = nullptr;
+    void* values = nullptr;
+    std::uint32_t device_rows = 0;
+};
+
+cudaError_t append_attention_prepared_bf16_tail(const AttentionDims& dims, const PreparedBf16Flash& prepared,
+                                               const float* q, const float* k, const float* v, void* keys, void* values,
+                                               std::uint32_t first, std::uint32_t rows, float* out,
+                                               cudaStream_t stream, unsigned* failure, PreparedKvTail tail);
+
+// Prepared causal D128 attention over interleaved E4M3/E8M0 token rows.
+// Appends the prepared K/V and reads the same physical row layout in the flash.
+cudaError_t append_attention_prepared_fp8(const AttentionDims& dims, const PreparedBf16Flash& prepared,
+                                         const float* q, const float* k, const float* v, void* keys, void* values,
+                                         std::uint32_t first, std::uint32_t rows, float* out,
+                                         cudaStream_t stream, unsigned* failure, PreparedKvTail tail = {});
+
 // DECODE schedule of the prepared D128 GQA binding (FAST class, NOT bitwise equal to attention_prefill_prepared_bf16):
 // one row at the DEVICE position *device_position, same operands, mask, relative bias and sink as the prepared flash.
 // Keys are cut by strix/attention_split_plan.hpp (chunks counted from the first visible key; the plan depends only on

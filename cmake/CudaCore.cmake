@@ -267,6 +267,12 @@ if(TARGET strix_inkling2_mini_checkpoint)
 endif()
 
 if(BUILD_TESTING)
+    add_executable(cuda_core_prepared_kv_view_test ${_cc_root}/tests/cuda_core/prepared_kv_view_test.cu)
+    target_link_libraries(cuda_core_prepared_kv_view_test PRIVATE strix_cuda_core_kernels)
+    target_compile_options(cuda_core_prepared_kv_view_test PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:${_cc_mini_warnings}>")
+    add_test(NAME cuda_core_prepared_kv_view_test COMMAND cuda_core_prepared_kv_view_test)
+    set_tests_properties(cuda_core_prepared_kv_view_test PROPERTIES LABELS "gpu;cuda;attention;exactness")
+
     # Grouped BF16 expert projection, tall slab schedule: device fixture (every form bitwise the staged schedule) + no-model
     # bench (--bench [tokens]).
     add_executable(strix-cuda-grouped-tall-test ${_cc_root}/tests/moe_core/grouped_tall_cuda.cu)

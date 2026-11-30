@@ -6,6 +6,9 @@
 #include <type_traits>
 #include "attn_core/prepared_step.hpp"
 #include "attn_lanes.cuh"
+#include "lowprec/kv_q_pack_head.cuh"
+#include "strix/attn/kv_grouped_rows.hpp"
+#include "strix/session/kv_pages.hpp"
 
 #include <atomic>
 #include <limits>
@@ -797,6 +800,35 @@ __global__ void kv_store_prepared_step_lanes_kernel(AttentionDims d, PreparedBf1
                         lane.prepared.wrapped);
 }
 
+template <bool Write>
+__global__ void store_grouped_fp8(AttentionDims dims, const float* k, const float* v,
+                                  void* keys, void* values, unsigned first, bool wrapped, unsigned* failure,
+                                  PreparedKvTail tail) {
+    if constexpr (Write) {
+        if (*failure != 0U) return;
+    }
+    using Layout = attn::kv_grouped_rows::Fp8;
+    const Layout layout{dims.kv_heads * dims.head_dim};
+    const unsigned position = first + blockIdx.y;
+    const unsigned slot = wrapped ? position % dims.max_positions : session::kv_tail_local_row(position, tail.device_rows);
+    const bool mapped = tail.keys && position >= tail.device_rows;
+    if (mapped) {
+        keys = tail.keys;
+        values = tail.values;
+    }
+    const unsigned column = blockIdx.x * dims.head_dim;
+    const auto source = (blockIdx.z == 0U ? k : v) + std::size_t{blockIdx.y} * layout.width + column;
+    auto* row = static_cast<std::uint8_t*>(blockIdx.z == 0U ? keys : values) + layout.offset(slot);
+    struct Bf16Source {
+        const float* data;
+        __device__ std::uint16_t operator[](unsigned i) const {
+            return weight::scalar_float::bf16_encode(data[i]);
+        }
+    };
+    cuda::core::lowprec::kv_q_pack::detail::pack_head<Layout::form, Write>(
+        Bf16Source{source}, dims.head_dim, row + column, row + layout.scale_offset(column), nullptr, failure);
+}
+
 }  // namespace
 
 static cudaError_t kv_store_prepared_bf16_impl(const AttentionDims& d, const float* k, const float* v,
@@ -872,6 +904,74 @@ cudaError_t append_attention_prepared_bf16(const AttentionDims& d, const Prepare
     return attn_core::enqueue_validate_prepared_finite(
         {q, k, v, prepared.relative_bias, prepared.sinks, out, pos0, rows},
         d.heads, d.kv_heads, d.head_dim, prepared.relative_extent, failure, stream);
+}
+
+namespace {
+
+bool admits_prepared_kv_view(const AttentionDims& d, const PreparedBf16Flash& prepared, const float* q,
+                             const float* k, const float* v, void* keys, void* values, std::uint32_t first,
+                             std::uint32_t rows, float* out, unsigned* failure, PreparedKvTail tail) {
+    if (!k || !v || !failure || prepared.bidirectional || rows > kMaxStoreGridRows ||
+        !can_launch_prepared_bf16_flash(d, prepared, q, static_cast<const __nv_bfloat16*>(keys),
+            static_cast<const __nv_bfloat16*>(values), first, rows, out, FlashPipe::pad2)) return false;
+    if (!tail.keys && !tail.values) return tail.device_rows == 0U;
+    const auto aligned = [](const void* ptr) { return ptr && reinterpret_cast<std::uintptr_t>(ptr) % 16U == 0U; };
+    return !prepared.wrapped && prepared.window == 0U && tail.device_rows != 0U && tail.device_rows < d.max_positions &&
+           aligned(tail.keys) && aligned(tail.values) && tail.keys != tail.values &&
+           tail.keys != keys && tail.keys != values && tail.values != keys && tail.values != values;
+}
+
+cudaError_t finish_kv_view(const AttentionDims& d, const PreparedBf16Flash& prepared, const float* q,
+                           const float* k, const float* v, const void* keys, const void* values,
+                           std::uint32_t first, std::uint32_t rows, float* out, cudaStream_t stream,
+                           unsigned* failure, PreparedKvTail tail, bool fp8) {
+    const auto status = flash_prepared_kv_view(d, prepared, q, keys, values, first, rows, out, failure, stream, tail, fp8);
+    if (status != cudaSuccess) return status;
+    return attn_core::enqueue_validate_prepared_finite(
+        {q, k, v, prepared.relative_bias, prepared.sinks, out, first, rows},
+        d.heads, d.kv_heads, d.head_dim, prepared.relative_extent, failure, stream);
+}
+
+}  // namespace
+
+cudaError_t append_attention_prepared_bf16_tail(const AttentionDims& d, const PreparedBf16Flash& prepared,
+                                               const float* q, const float* k, const float* v, void* keys, void* values,
+                                               std::uint32_t first, std::uint32_t rows, float* out, cudaStream_t stream,
+                                               unsigned* failure, PreparedKvTail tail) {
+    if (!tail.keys || !admits_prepared_kv_view(d, prepared, q, k, v, keys, values, first, rows, out, failure, tail))
+        return cudaErrorInvalidValue;
+    const auto device_rows = first < tail.device_rows ? std::min(rows, tail.device_rows - first) : 0U;
+    const auto host_rows = rows - device_rows;
+    auto span = d;
+    if (device_rows != 0U) {
+        span.max_positions = tail.device_rows;
+        const auto status = kv_store_prepared_bf16(span, k, v, static_cast<__nv_bfloat16*>(keys),
+            static_cast<__nv_bfloat16*>(values), first, device_rows, false, stream);
+        if (status != cudaSuccess) return status;
+    }
+    if (host_rows != 0U) {
+        span.max_positions = d.max_positions - tail.device_rows;
+        const auto skip = std::size_t{device_rows} * d.kv_heads * d.head_dim;
+        const auto status = kv_store_prepared_bf16(span, k + skip, v + skip, static_cast<__nv_bfloat16*>(tail.keys),
+            static_cast<__nv_bfloat16*>(tail.values), first + device_rows - tail.device_rows, host_rows, false, stream);
+        if (status != cudaSuccess) return status;
+    }
+    return finish_kv_view(d, prepared, q, k, v, keys, values, first, rows, out, stream, failure, tail, false);
+}
+
+cudaError_t append_attention_prepared_fp8(const AttentionDims& d, const PreparedBf16Flash& prepared,
+                                         const float* q, const float* k, const float* v, void* keys, void* values,
+                                         std::uint32_t first, std::uint32_t rows, float* out,
+                                         cudaStream_t stream, unsigned* failure, PreparedKvTail tail) {
+    if (!admits_prepared_kv_view(d, prepared, q, k, v, keys, values, first, rows, out, failure, tail))
+        return cudaErrorInvalidValue;
+
+    const dim3 grid(d.kv_heads, rows, 2U);
+    store_grouped_fp8<false><<<grid, 32U, 0U, stream>>>(d, k, v, keys, values, first, prepared.wrapped, failure, tail);
+    if (const auto status = cudaGetLastError(); status != cudaSuccess) return status;
+    store_grouped_fp8<true><<<grid, 32U, 0U, stream>>>(d, k, v, keys, values, first, prepared.wrapped, failure, tail);
+    if (const auto status = cudaGetLastError(); status != cudaSuccess) return status;
+    return finish_kv_view(d, prepared, q, k, v, keys, values, first, rows, out, stream, failure, tail, true);
 }
 
 namespace {

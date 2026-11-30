@@ -256,6 +256,23 @@ public:
         idx_keys_ = history.index_keys;
         position_ = history.position;
     }
+    [[nodiscard]] std::size_t snapshot_bytes(unsigned rows) const {
+        if (rows > max_positions_ || rows % kRatio != 0U) throw std::invalid_argument("ERNIE KV snapshot extent");
+        const auto words = mla_ ? std::size_t{rows} * kMlaCacheWidth
+                                : (std::size_t{rows} + rows / kRatio) * 512U;
+        return words * sizeof(std::uint16_t) + (mla_ ? std::size_t{rows} * idx::kDim * sizeof(float) : 0U);
+    }
+    void capture_prefix(unsigned rows, std::span<std::byte> bytes, hipStream_t stream) {
+        if (rows > position_ || bytes.size() != snapshot_bytes(rows))
+            throw std::logic_error("ERNIE KV capture outside the live prefix");
+        snapshot_copy(rows, rows, bytes.data(), nullptr, stream);
+    }
+    void restore_prefix(unsigned source_rows, unsigned rows, std::span<const std::byte> bytes, hipStream_t stream) {
+        if (rows > source_rows || bytes.size() != snapshot_bytes(source_rows))
+            throw std::invalid_argument("ERNIE KV restore image size");
+        snapshot_copy(source_rows, rows, nullptr, bytes.data(), stream);
+        position_ = rows;
+    }
     // Fixture diagnostics: after each projection the rows' output is copied to a snapshot buffer (name = the tensor role,
     // e.g. "linear_q_up_proj.weight"); off by default (no copies).
     void enable_debug() { debug_ = true; }
@@ -369,6 +386,20 @@ private:
         float* p = scratch(std::size_t{rows_cap_} * per_row);
         check(hipMemset(p, 0, std::size_t{rows_cap_} * per_row * sizeof(float)), "zero q");
         return p;
+    }
+    // A compressor-aligned frontier starts the next carry group from empty.
+    // Only completed pooled rows, raw KV and MLA index keys enter the image.
+    void snapshot_copy(unsigned source_rows, unsigned rows, std::byte* output, const std::byte* input, hipStream_t stream) {
+        std::size_t at = 0;
+        const auto copy = [&](void* device, std::size_t size) {
+            if (output) check(hipMemcpyAsync(output + at, device, size, hipMemcpyDeviceToHost, stream), "KV capture");
+            else check(hipMemcpyAsync(device, input + at, size, hipMemcpyHostToDevice, stream), "KV restore");
+        };
+        const auto kv_row = (mla_ ? kMlaCacheWidth : 512U) * sizeof(std::uint16_t);
+        copy(cache_, rows * kv_row);
+        at = source_rows * kv_row;
+        if (mla_) copy(idx_keys_, std::size_t{rows} * idx::kDim * sizeof(float));
+        else copy(cache_ + std::size_t{pool_base_} * 512U, std::size_t{rows / kRatio} * 512U * sizeof(std::uint16_t));
     }
     hipError_t store_cache(const float* input, unsigned rows, unsigned first, unsigned width, hipStream_t stream) {
         return attn_core::cache_rows::store_rows({input, width, nullptr, first, rows, {width, 0U}, cache_, nullptr}, stream);

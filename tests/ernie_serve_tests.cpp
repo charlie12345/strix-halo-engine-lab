@@ -92,6 +92,14 @@ void shell_tests(const std::filesystem::path& root) {
     const auto nodevice = invoke({"serve", "--registry-root", r, "--model", model, "--", "--rank", "0", "--model", "/rank0"}, host);
     check(nodevice.code == 2 && contains(nodevice.error, "device binding"), "serve without device binding: " + nodevice.error);
 
+    const auto local = invoke({"serve", "--registry-root", r, "--model", model, "--",
+                               "--world", "1", "--slots", "8", "--prefix-cache", "off", "--print-effective-config"}, host);
+    check(local.code == 0 && contains(local.out, "\"world\":1") && contains(local.out, "\"http_slots\":{\"value\":8") &&
+          contains(local.out, "\"prefix_cache\":false") && contains(local.out, "\"rank\":{\"value\":0"),
+          "local HTTP route resolves rank and slots: " + local.out + local.error);
+    const auto badlocal = invoke({"serve", "--registry-root", r, "--model", model, "--", "--world", "1", "--rank", "1"}, host);
+    check(badlocal.code == 2 && contains(badlocal.error, "--world 1 needs rank 0"), "one node refuses a follower rank");
+
     // ONE RESOLVER: the native rank's parse and the service's family arguments end with the same Settings and bytes.
     for (const auto& args : std::vector<std::vector<std::string>>{
              {}, {"--rank", "1", "--model", "/m", "--port", "5000", "--ctx", "100", "--max-tokens", "8"},

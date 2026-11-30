@@ -4,6 +4,7 @@
 // refusal of a prompt at the context limit, the prompt windows of the shared layer pipeline, and the single option parser /
 // resolver.
 #include "strix/ernie/pair_speculation.hpp"
+#include "strix/ernie/serve_slots.hpp"
 #include "strix/pair/lane_overlap.hpp"
 
 #include <algorithm>
@@ -727,6 +728,179 @@ void draft_frontier() {
     }
 }
 
+struct CohortDevice {
+    using Group = strix::session::SlotBook::Group;
+    std::vector<std::vector<std::uint32_t>> history;
+    std::uint32_t active = 0U, max_group = 0U, widest_verify = 0U;
+    explicit CohortDevice(std::uint32_t slots) : history(slots) {}
+    void select_slot(std::uint32_t lane) { active = lane; }
+    void reset() { history.at(active).clear(); }
+    void rewind(std::uint32_t rows) { history.at(active).resize(rows); }
+    void read_embedding(std::uint32_t id, std::span<float> row) { row.front() = static_cast<float>(id); }
+    std::size_t image_bytes(std::uint32_t rows) const { return std::size_t{rows} * sizeof(std::uint32_t); }
+    std::vector<std::byte> capture_image(std::uint32_t lane, std::uint32_t rows) {
+        const auto bytes = std::as_bytes(std::span(history.at(lane)).first(rows));
+        return {bytes.begin(), bytes.end()};
+    }
+    void restore_image(std::uint32_t lane, std::uint32_t, std::uint32_t rows, std::span<const std::byte> bytes) {
+        auto& target = history.at(lane);
+        target.resize(rows);
+        std::memcpy(target.data(), bytes.data(), rows * sizeof(target.front()));
+    }
+    void local_groups(std::span<const Group> plan, std::span<const pr::ServeGroup> groups,
+                      std::span<const std::uint32_t> ids, bool prompt, bool final, pr::ServeReply& reply) {
+        std::vector<std::uint32_t> tops;
+        for (const auto& g : plan)
+            for (std::uint32_t row = 0; row < g.rows; ++row)
+                tops.push_back(append(g, row, ids[g.row0 + row]));
+        head(plan, groups, tops, prompt, final, reply);
+    }
+private:
+    std::uint32_t append(const Group& g, std::uint32_t row, std::uint32_t id) {
+        auto& lane = history.at(g.slot);
+        const auto pos = g.pos0 + row;
+        if (lane.size() != pos) throw std::logic_error("leader slot position mismatch");
+        const auto value = ((lane.empty() ? 0U : lane.back()) + id + 5U * pos + 7U) % 97U;
+        lane.push_back(value);
+        return value;
+    }
+    void head(std::span<const Group> plan, std::span<const pr::ServeGroup> groups,
+              const std::vector<std::uint32_t>& tops, bool prompt, bool final, pr::ServeReply& reply) {
+        const auto width = static_cast<std::uint32_t>(plan.size());
+        if (prompt) max_group = std::max(max_group, width);
+        else widest_verify = std::max(widest_verify, width);
+        reply.ids.clear();
+        reply.scores.resize(plan.size());
+        if (!final) return;
+        if (!prompt) reply.ids = tops;
+        for (std::size_t i = 0; i < plan.size(); ++i) {
+            const auto top = tops[plan[i].row0 + plan[i].rows - 1U];
+            if (prompt) reply.ids.push_back(top);
+            if (groups[i].scores) {
+                reply.scores[i].assign(strix::ernie::draft_data::dims::vocab, -100.0F);
+                reply.scores[i][top] = 0.5F;
+                reply.scores[i][(top + 1U) % 97U] = -0.25F;
+            }
+        }
+    }
+};
+
+void served_local_groups() {
+    namespace sv = strix::serve;
+    using Slots = pr::LocalSlots<CohortDevice>;
+    constexpr std::uint32_t slots = 3U, context = 384U;
+    CohortDevice front(slots), reference(1U);
+    {
+        pr::Settings settings;
+        settings.context = context;
+        settings.draft = "off";
+        auto adapter = std::make_unique<Slots>(front, settings, slots);
+        auto* const bound = adapter.get();
+        sv::FixedKvCohort<Slots> batch(std::move(adapter), context, pr::kServeRows, slots);
+        sv::FixedKvCohort<Slots> solo(std::make_unique<Slots>(reference, settings, 1U), context, pr::kServeRows, 1U);
+        const std::vector<std::uint32_t> left(pr::kPoolRows + 3U, 31U);
+        const std::array right{61U, 16U, 4U, 42U, 60U}, third{5U, 9U, 7U, 4U, 12U};
+        const std::array prompts{sv::CohortPrompt{0U, left, true}, sv::CohortPrompt{1U, right, true},
+                                 sv::CohortPrompt{2U, third, true}};
+        batch.prefill_group(prompts);
+        const std::array groups{sv::CohortGroup{0U, 3U, false}, sv::CohortGroup{1U, 1U, true},
+                                sv::CohortGroup{2U, 2U, false}};
+        const std::array tokens{14U, 22U, 28U, 24U, 35U, 63U};
+        const std::array keep{1U, 1U, 0U};
+        std::array<std::uint32_t, tokens.size()> batch_top{}, solo_top{};
+        std::array<std::uint32_t, prompts.size()> first{};
+        for (const auto& p : prompts) first[p.lane] = batch.prefill_top(p.lane);
+        batch.verify(groups, tokens, batch_top);
+        const auto logits = batch.read_final_logits(1U);
+        const std::vector<float> batch_logits(logits.begin(), logits.end());
+        check(batch.verify_work().passes == 1U && batch.verify_work().physical_rows == tokens.size(), "one batched verify");
+        batch.commit_or_abort(keep);
+        const auto image = batch.capture_lane(0U, left.size() + 1U, sv::CohortBackend::LaneStatePurpose::prompt);
+        auto encoded = bound->encode_slot_state(image);
+        const auto decoded = bound->decode_slot_state(std::move(encoded));
+        batch.release(2U);
+        check(batch.restore_lane(2U, decoded, pr::kPoolRows), "restore immutable state in another slot");
+        batch.prefill(2U, std::span(left).subspan(pr::kPoolRows), false);
+
+        std::size_t offset = 0U;
+        for (std::size_t i = 0; i < groups.size(); ++i) {
+            solo.prefill(0U, prompts[i].tokens, true);
+            check(first[i] == solo.prefill_top(0U), "batch first id equals solo");
+            if (i == 0U) check(batch.prefill_top(2U) == solo.prefill_top(0U), "imported state equals cold first id");
+            const sv::CohortGroup solo_group{0U, groups[i].rows, groups[i].reads_scores};
+            solo.verify(std::span(&solo_group, 1U), std::span(tokens).subspan(offset, groups[i].rows),
+                        std::span(solo_top).subspan(offset, groups[i].rows));
+            if (i == 1U) {
+                const auto expected = solo.read_final_logits(0U);
+                check(expected.size() == batch_logits.size() &&
+                      std::memcmp(expected.data(), batch_logits.data(), expected.size_bytes()) == 0, "sampled logits bitwise solo");
+            }
+            solo.commit_or_abort(std::span(keep).subspan(i, 1U));
+            const auto lane = static_cast<std::uint32_t>(i);
+            if (lane != 2U) check(front.history[lane] == reference.history[0U], "committed history matches solo");
+            offset += groups[i].rows;
+        }
+        check(batch_top == solo_top, "all verify ids match solo");
+        std::vector<std::uint32_t> extended = left;
+        extended.insert(extended.end(), {14U, 91U});
+        batch.capture(0U, std::span(extended).first(extended.size() - 1U));
+        check(batch.restore(0U, extended) == pr::kPoolRows, "resident prefix leaves a prompt tail");
+        batch.prefill(0U, std::span(extended).subspan(pr::kPoolRows), false);
+        solo.prefill(0U, extended, true);
+        check(batch.prefill_top(0U) == solo.prefill_top(0U) && front.history[0U] == reference.history[0U],
+              "resident state equals cold");
+        check(front.max_group == 3U && front.widest_verify == 3U, "three lanes share a physical group");
+        bound->close();
+    }
+}
+
+void served_concurrency() {
+    namespace sv = strix::serve;
+    using Slots = pr::LocalSlots<CohortDevice>;
+    constexpr std::uint32_t context = 128U;
+    pr::Settings settings;
+    settings.context = context;
+    settings.draft = "off";
+    const auto run = [&](std::uint32_t concurrency, std::uint32_t first, std::uint32_t count) {
+        CohortDevice device(concurrency);
+        sv::FixedKvCohort<Slots> backend(std::make_unique<Slots>(device, settings, concurrency),
+                                        context, pr::kServeRows, concurrency);
+        sv::CohortConfig config;
+        config.context_draft = false;
+        config.prompt_group.max_members = concurrency;
+        sv::CohortDecoder decoder(backend, config);
+        for (std::uint32_t id = first; id < first + count; ++id) {
+            sv::CohortRequest request;
+            request.id = id;
+            request.prompt = {3U + id, 19U + id, 5U, 7U + id};
+            request.max_tokens = 11U;
+            request.reuse = request.retain = false;
+            request.traits = {id % 2U};
+            if (id % 2U) {
+                request.sampling.temperature = 0.75;
+                request.sampling.seed = 155U + id;
+            }
+            decoder.submit(std::move(request));
+        }
+        decoder.run();
+        auto results = decoder.take_finished();
+        std::ranges::sort(results, {}, &sv::CohortResult::id);
+        check(results.size() == count, "scheduler completes the requested concurrency");
+        if (concurrency > 1U)
+            check(device.max_group == concurrency && device.widest_verify == concurrency,
+                  "scheduler groups prompts and target verify to the configured concurrency");
+        return results;
+    };
+    for (const auto concurrency : {1U, 2U, 4U, 8U, 16U}) {
+        const auto grouped = run(concurrency, 1U, concurrency);
+        for (const auto& result : grouped) {
+            const auto solo = run(1U, static_cast<std::uint32_t>(result.id), 1U);
+            check(result.error.empty() && result.ids == solo.at(0U).ids && result.ids.size() == 11U,
+                  "scheduler output matches every solo request including seeded sampling");
+        }
+    }
+}
+
 void options() {
     const auto parse = [](std::vector<std::string> args) {
         pr::Settings s;
@@ -814,6 +988,8 @@ int main() {
         default_arms_identity();
         draft_frontier();
         options();
+        served_local_groups();
+        served_concurrency();
     } catch (const std::exception& e) {
         std::cerr << "FAIL: exception " << e.what() << '\n';
         return 1;

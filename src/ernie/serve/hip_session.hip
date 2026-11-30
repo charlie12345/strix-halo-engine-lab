@@ -3,12 +3,15 @@
 #include "ernie/hip/dspark/ernie_dspark_binding.hpp"
 #include "ernie/serve/session_service.hpp"
 #include "strix/ernie/pair_speculation.hpp"
+#include "strix/ernie/serve_slots.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/pair/lane_overlap.hpp"
 #include "strix/pair/link.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <memory>
 #include <optional>
@@ -23,6 +26,73 @@ using Rank = device::HipRank;
 using Link = ::strix::dist::Transport;
 using Slot = pair::PairSlot<Rank, Link>;
 
+// One node (--world 1): the resident rank holds all 43 layers and the head, owns its drafter binding, and serves the
+// shared cohort through pair::LocalSlots (grouped rounds, per-slot KV). The layer pair below keeps its per-lane protocol.
+struct LocalAssets {
+    device::HipRank rank;
+    device::DsparkBinding draft;
+    pair::Settings settings;
+
+    explicit LocalAssets(const Options& options)
+        : rank(options.pair, {}, options.slots, true),
+          draft(rank, options.pair.draft_depth == 0U ? std::string("off") : std::string(pair::draft_mode(options.pair))),
+          settings(options.pair) {
+        settings.draft = options.pair.draft_depth == 0U ? std::string("off") : std::string(pair::draft_mode(options.pair));
+    }
+};
+
+// LocalAssets is the first base: constructed before and destroyed after the adapter that references it.
+class LocalResident : private LocalAssets, public pair::LocalSlots<device::HipRank> {
+public:
+    explicit LocalResident(const Options& options)
+        : LocalAssets(options),
+          pair::LocalSlots<device::HipRank>(rank, settings, options.slots, draft.hooks(),
+                                            options.prefix_reuse && !options.session_cli) {}
+    [[nodiscard]] const std::string& mode() const { return settings.draft; }
+    [[nodiscard]] double device_gib() { return double(rank.weights().device_bytes()) / 1073741824.0; }
+};
+
+SessionAssets load_local_service(const Options& options) {
+    SessionAssets assets;
+    const auto context = std::min(options.pair.context, pair::kContextMax);
+    auto slots = std::make_unique<LocalResident>(options);
+    auto* const resident = slots.get();
+    using Backend = sv::FixedKvCohort<LocalResident>;
+    auto backend = std::make_unique<Backend>(std::move(slots), context, pair::kServeRows, options.slots,
+                                             Backend::PrefillPolicy{}, pair::kServeRows);
+    backend->bind_lanes(std::make_unique<pair::PairDraft<LocalResident>>(*resident, resident->mode()));
+    assets.leader.tokenizer = sv::load_ernie_tokenizer(tokenizer_path(options));
+    assets.leader.backend = std::move(backend);
+    assets.leader.config = pair::cohort_config(context, resident->mode(), options.pair.draft_depth);
+    auto& config = assets.leader.config;
+    config.prompt_group = sv::PrefillGroupPolicy::from_env([](const char* name) {
+        const char* value = std::getenv(name);
+        return value ? std::string(value) : std::string{};
+    }, sv::PrefillGroupPolicy::Mode::automatic, pair::kMaxRows + 1U);
+    if (config.prompt_group.groups() && options.slots > 1U)
+        assets.leader.arrival_gather = std::chrono::milliseconds(2);
+    if ((options.prefix_reuse || options.session_cache_mb != 0U) && !options.pair.decoded_tile) {
+        auto& retention = assets.leader.retention;
+        retention.identity = {options.pair.model, "exact", "ernie-kv-v1-local", 1U};
+        if (options.prefix_reuse && !options.session_cli) retention.resident = sv::CohortRetention::Resident::conversation;
+        if (options.session_cache_mb != 0U) {
+            retention.policy.completed_turns = true;
+            retention.policy.max_bytes = std::uint64_t{options.session_cache_mb} << 20U;
+            const auto bound = sizeof(pair::ServeSnapshot) + pair::kStateBytesPerRow * context;
+            assets.leader.turn = [bound](const sv::GenerationJob& job) -> std::shared_ptr<const sv::CohortTurn> {
+                const auto& name = job.session_id.empty() ? job.session : job.session_id;
+                if (name.empty()) return {};
+                return std::make_shared<sv::CohortTurn>(sv::CohortTurn{{name, "ernie-chat", "local", ""}, bound});
+            };
+        }
+    }
+    assets.leader.abort = [resident] { resident->abort(); };
+    std::printf("ernie rank 0 ready world 1 context %u slots %u device GiB=%.2f
+", context, options.slots,
+                resident->device_gib());
+    std::fflush(stdout);
+    return assets;
+}
 
 class ResidentSlots {
 public:
@@ -141,6 +211,7 @@ private:
 }  // namespace
 
 SessionAssets load_hip_service(const Options& options, const TokenSamplerOptions&) {
+    if (options.world == 1U) return load_local_service(options);
     SessionAssets assets;
     if (options.pair.rank == 1U) {
         assets.follow = [options] {

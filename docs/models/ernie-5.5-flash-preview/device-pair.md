@@ -71,6 +71,24 @@ The provisional `--decoded-tile 1` arm requires FAST or TURBO. When the
 MXFP4 layout and row count qualify for grouping, `--expert-grouping 0`
 keeps that arm on the routed sweep for comparison.
 
+## One node (`--world 1`)
+
+```sh
+strix-serve --model ernie-5.5-flash-preview -- --world 1 --model FULL_CHECKPOINT --ctx 4096 --slots 8
+```
+
+`--world 1` loads the full checkpoint on one node (rank 0, no follower, no link) and serves the same shared
+`CohortSession` / `FixedKvCohort` through `pair::LocalSlots` (`include/strix/ernie/serve_slots.hpp`). The resident rank
+runs all 43 layers and the head; one cohort round is one grouped device pass: the attention of each slot runs on its own
+KV history and positions, the FFN and the head share the packed rows. Prompts that fit one native window share a pass
+(`STRIX_SERVE_PREFILL_GROUP=auto|0`). The pair keeps the per-lane protocol above; it is not changed by this mode.
+
+`--prefix-cache on|off` (default on) keeps aligned resident prompt and committed reply prefixes. `--session-cache-mb N`
+enables bounded RAM snapshots for requests with a `session` ID, and the shared session CLI moves a snapshot to disk
+(`--session-prompt PROMPT.u32 --session-save DIR`, then `--session-load DIR --session-suffix SUFFIX.u32 --session-output
+OUT`). Reuse restarts at a 128-row compressor boundary and replays the tail; the DSpark taps of slot zero are not restored.
+Both options, and the exact-KV requirement (no `--decoded-tile`), apply to `--world 1` only.
+
 ## Limits (labelled)
 
 | Limit | Value | Note |

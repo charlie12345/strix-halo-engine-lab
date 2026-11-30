@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strix/recur/slot_commit.hpp"
 #include "strix/execution_binding.hpp"
 #include "strix/gdn_recurrent_layout.hpp"
 #include "strix/gdn_recurrent_storage.hpp"
@@ -89,7 +90,6 @@ inline constexpr std::uint32_t gdn_window_max_rows = 8;
 inline constexpr std::uint32_t gdn_window_cohort_max_segments = 16;
 // Rows of one GDN cohort launch (the sessions of several 8-row chunks: 16 or 32).
 inline constexpr std::uint32_t gdn_window_cohort_max_rows = 32;
-struct GdnWindowControl { std::uint32_t pending_rows = 0, pending_slot = 0; };
 struct GdnWindowLayer {
     // Q8_0 qkv/z/out; beta/alpha both F32 or both Q8_0; conv/dt/a/norm F32/F16/BF16 (ggml types).
     const void *qkv = nullptr, *z = nullptr, *beta = nullptr, *alpha = nullptr, *out = nullptr;

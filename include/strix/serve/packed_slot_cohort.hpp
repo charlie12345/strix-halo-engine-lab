@@ -48,6 +48,9 @@ struct NoSlotDrafts {
 template <class Engine, class Drafts = NoSlotDrafts>
 class PackedSlotCohort final : public CohortBackend {
     static constexpr bool kDrafts = !std::is_same_v<Drafts, NoSlotDrafts>;
+    static constexpr bool kLogits = requires(Engine& engine, std::span<float> output) {
+        engine.read_slot_logits(std::uint32_t{}, output);
+    };
     // The state hook is for a target-only engine. Device drafts need their
     // own captured state and cannot use a target-only snapshot.
     static constexpr bool kLaneState = !kDrafts && requires(Engine& engine, const session::RankState& state) {
@@ -60,7 +63,7 @@ public:
     PackedSlotCohort(Engine& engine, std::uint32_t slots, std::uint32_t row_limit, std::uint32_t context,
                      DraftArgs&&... draft_args)
         : engine_(engine), slots_(slots), row_limit_(row_limit), context_(context),
-          starts_(slots, kAbsent), widths_(slots), picks_(row_limit), logits_(engine.vocab()),
+          starts_(slots, kAbsent), widths_(slots), picks_(row_limit), logits_(kLogits ? engine.vocab() : 0U),
           drafts_(engine, slots, std::forward<DraftArgs>(draft_args)...) {
         if (slots == 0 || slots > row_limit || context == 0)
             throw std::invalid_argument("invalid packed cohort geometry");
@@ -94,7 +97,7 @@ public:
     [[nodiscard]] std::uint32_t max_batch_verify_rows() const override { return row_limit_; }
     [[nodiscard]] std::uint32_t max_positions() const override { return context_; }
     [[nodiscard]] bool prefill_emits_first() const override { return emits_first_; }
-    [[nodiscard]] bool supports_final_logits() const override { return true; }
+    [[nodiscard]] bool supports_final_logits() const override { return kLogits; }
     [[nodiscard]] bool reads_window_rows() const override { return true; }
     [[nodiscard]] ForwardPromptRows forward_prompt_rows() const override {
         if (!ride_) return {};
@@ -178,8 +181,11 @@ public:
         return read_row_logits(lane, widths_.at(lane) - 1U);
     }
     std::span<const float> read_row_logits(std::uint32_t lane, std::uint32_t offset) override {
-        engine_.read_slot_logits(row(lane, offset), logits_);
-        return logits_;
+        if constexpr (kLogits) {
+            engine_.read_slot_logits(row(lane, offset), std::span(logits_));
+            return logits_;
+        }
+        return CohortBackend::read_row_logits(lane, offset);
     }
 
     void commit(std::span<const std::uint32_t> keep) override {

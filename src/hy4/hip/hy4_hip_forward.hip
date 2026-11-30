@@ -687,7 +687,6 @@ struct Forward::Impl {
         store_epilogue = strix::envcfg::flag("STRIX_HY4_Q8_STORE_EPILOGUE", true);
         attn_group = strix::envcfg::flag("STRIX_HY4_Q8_ATTN_GROUP", false);
         pf_store_epilogue = strix::envcfg::flag("STRIX_HY4_PF_STORE_EPILOGUE", true);
-        pf_expert_a8 = o.prefill_expert_a8;
         pf_mha = strix::envcfg::flag("STRIX_HY4_PF_MHA", false);
         pf_a8_producer = strix::envcfg::flag("STRIX_HY4_PF_A8_PRODUCER", true);
         const std::uint32_t launch_rows = rows::cache_rows(rmax, vr.max);  // rows a launch / verify pass may write (ring sizes)
@@ -2693,6 +2692,7 @@ Forward::Forward(const ForwardOptions& o) : impl_(std::make_unique<Impl>()) {
     impl_->vr.max = o.verify_rows;
     impl_->head_q8_on = o.head_q8;
     impl_->iu4_set = o.decode_iu4;
+    impl_->pf_expert_a8 = o.prefill_expert_a8;
     impl_->nx.on = o.nextn;  // before load(): wanted() admits the next-token block
     impl_->nx.head = o.nextn_head;
     if (o.nextn && (impl_->first != 0U || impl_->last != impl_->c.layers || impl_->c.nextn != 1U))

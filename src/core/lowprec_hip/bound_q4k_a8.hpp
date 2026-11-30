@@ -211,11 +211,11 @@ __global__ __launch_bounds__(32U*Waves) void project_prefill_wmma(const unsigned
             // The FP16 K-quant down consumes the activated FP32 row and its maximum magnitude.
             const bool bad=__ballot(!isfinite(g)||!isfinite(u)||!isfinite(hv))!=0;
             output[at_slot]=hv;
-            float m=fabsf(hv);
-            for(int stride=16;stride!=0;stride/=2)m=fmaxf(m,strix::qwen_dpp::xor32(m,stride));
+            float peak=fabsf(hv);
+            for(int stride=16;stride!=0;stride/=2)peak=fmaxf(peak,strix::qwen_dpp::xor32(peak,stride));
             if(lane==0) {
                 if(bad){atomicOr(at(view.status,r),projection_nonfinite);atomicOr(csr.summary,projection_nonfinite);}
-                else atomicMax(reinterpret_cast<unsigned*>(at(view.down_sums,r))+slot,__float_as_uint(m));
+                else atomicMax(reinterpret_cast<unsigned*>(at(view.down_sums,r))+slot,__float_as_uint(peak));
             }
         } else {
             output[at_slot+outputs]=u;

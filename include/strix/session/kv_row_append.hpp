@@ -436,6 +436,14 @@ public:
 
     const Plan& plan() const { return plan_; }
     unsigned committed() const { return committed_; }
+
+    // The caller has restored the mutable planes of this physical slot.
+    // Append-only rows before the new frontier are already resident.
+    void rewind_checkpoint(unsigned rows) {
+        if (poisoned_ || staged() || rows > committed_)
+            throw std::logic_error("invalid resident checkpoint frontier");
+        committed_ = rows;
+    }
     bool staged() const { return pending_.has_value(); }
     bool poisoned() const { return poisoned_; }
     void poison() noexcept { poisoned_ = true; }
@@ -842,6 +850,27 @@ public:
     [[nodiscard]] std::uint64_t convolution_row_elements() const { return plan_.convolution_row_elements(); }
     [[nodiscard]] KvRowPlanes planes() { return {keys_.span(), values_.span()}; }
     [[nodiscard]] std::span<float> history() { return histories_.span(); }
+
+    // The ring can overwrite live rows between capture and restore. Dense
+    // planes only append. The persistent convolution histories are the
+    // committed tapes; staged-append scratch is outside this image.
+    template <class Region>
+    void visit_checkpoint_regions(unsigned frontier, Region region) {
+        const auto kv = planes();
+        for (const auto visit : Plan::visits()) {
+            const auto& layout = plan_.visit(visit);
+            if (layout.kv.ring == 0U) continue;
+            const auto spans = attn::cache_rows::checkpoint_spans(layout.kv, frontier, layout.window);
+            for (unsigned part = 0; part < spans.count; ++part) {
+                const auto [slot, rows] = spans.span[part];
+                const auto offset = cache_buffer_elements<std::uint16_t>(layout.kv_offset + slot * layout.kv.width);
+                const auto elems = cache_buffer_elements<std::uint16_t>(rows * layout.kv.width);
+                region(std::as_writable_bytes(kv.keys.subspan(offset, elems)));
+                region(std::as_writable_bytes(kv.values.subspan(offset, elems)));
+            }
+        }
+        region(std::as_writable_bytes(history()));
+    }
     [[nodiscard]] KvStore::RowAppendState<Plan>& state() {
         if (!state_) throw std::logic_error("resident slot has no active state");
         return *state_;

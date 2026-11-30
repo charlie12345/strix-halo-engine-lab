@@ -590,16 +590,18 @@ void CohortDecoder::admit() {
         waiting_.erase(waiting_.begin() + static_cast<std::ptrdiff_t>(pick));
         lane->request = std::move(w.request);
         const auto& request = lane->request;
-        if (request.reuse) {
-            std::uint64_t best = 0;
+        if (request.reuse || config_.lane_home) {
+            std::pair<std::uint64_t, unsigned> best{};
             for (auto slot = free; slot != lanes_.end(); ++slot) {
                 if (*slot) continue;
                 const auto index = static_cast<std::uint32_t>(slot - lanes_.begin());
-                const auto rows = config_.lane_home
+                const auto rows = !request.reuse ? 0U : config_.lane_home
                     ? config_.lane_home->resident_prefix_rows(index, request)
                     : backend_.resident_prefix_rows(index, request.prompt, request.traits);
-                if (rows > best) {
-                    best = rows;
+                const auto priority = config_.lane_home ? config_.lane_home->idle_lane_priority(index) : 0U;
+                const auto rank = std::pair{rows, priority};
+                if (rank > best) {
+                    best = rank;
                     free = slot;
                 }
             }
@@ -751,6 +753,7 @@ void CohortDecoder::finish(Lane& lane, std::string error) {
             backend_.capture(static_cast<std::uint32_t>(i), committed);
         }
         } catch (const std::exception& ex) {
+            if (config_.lane_home) config_.lane_home->forget_resident(static_cast<std::uint32_t>(i));
             std::cerr << "cohort decoder: prefix capture failed (" << ex.what() << "); lane retired without it\n";
         }
         finished_.push_back(std::move(lane.result));
@@ -1185,6 +1188,9 @@ void CohortDecoder::step(std::uint64_t external_queued) {
             last_row_ms_ = std::max(0.0, prompt_ms - config_.prompt_pass_fixed_ms) / static_cast<double>(prompt_rows);
         l.prompt_read += prompt_rows;
         l.position += prompt_rows;
+        if (config_.lane_home)
+            config_.lane_home->prefill_checkpoint(plan.prompt.front().lane, l.request,
+                std::span(l.request.prompt).first(static_cast<std::size_t>(l.prompt_read)));
         if (l.request.prefilled) l.request.prefilled(l.prompt_read);
         home_boundary(plan.prompt.front().lane);
         share_boundary(plan.prompt.front().lane);

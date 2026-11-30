@@ -596,6 +596,27 @@ public:
             return 0;
         }
     }
+    [[nodiscard]] std::uint64_t lane_checkpoint_bytes(std::uint32_t lane, std::uint64_t rows) override {
+        if constexpr (kLaneCheckpoint) return decoder_->slot_checkpoint_bytes(lane, rows);
+        return 0U;
+    }
+
+    [[nodiscard]] std::vector<std::uint8_t> capture_lane_checkpoint(std::uint32_t lane, std::uint64_t rows) override {
+        if constexpr (kLaneCheckpoint) return decoder_->capture_slot_checkpoint(lane, rows);
+        return {};
+    }
+
+    bool restore_lane_checkpoint(std::uint32_t lane, std::uint64_t rows,
+                                 std::span<const std::uint8_t> image) override {
+        if constexpr (kLaneCheckpoint) {
+            before_work();
+            if (!decoder_->restore_slot_checkpoint(lane, rows, image)) return false;
+            generations_.at(lane) = {};
+            return true;
+        }
+        return false;
+    }
+
     [[nodiscard]] std::uint64_t restore(std::uint32_t lane, std::span<const std::uint32_t> prompt) override {
         if constexpr (kRetains) {
             before_work();
@@ -795,6 +816,11 @@ private:
     static constexpr bool kProposes = requires(Decoder& decoder, std::vector<std::uint32_t>& tokens,
                                                std::vector<double>& probability) {
         decoder.propose_slot(std::uint32_t{}, std::uint32_t{}, tokens, probability);
+    };
+    static constexpr bool kLaneCheckpoint = requires(Decoder& decoder, std::span<const std::uint8_t> image) {
+        { decoder.slot_checkpoint_bytes(std::uint32_t{}, std::uint64_t{}) } -> std::same_as<std::uint64_t>;
+        { decoder.capture_slot_checkpoint(std::uint32_t{}, std::uint64_t{}) } -> std::same_as<std::vector<std::uint8_t>>;
+        { decoder.restore_slot_checkpoint(std::uint32_t{}, std::uint64_t{}, image) } -> std::same_as<bool>;
     };
     static constexpr bool kRetains = requires(Decoder& decoder, std::span<const std::uint32_t> tokens) {
         { decoder.restore_slot(std::uint32_t{}, tokens) } -> std::convertible_to<std::uint64_t>;

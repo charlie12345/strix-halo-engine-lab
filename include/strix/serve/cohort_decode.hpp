@@ -260,6 +260,11 @@ public:
     // A finished request's committed tokens (its prompt, then its emitted ids but the last), before release(lane); the
     // backend may retain them for a later restore. Not called for refused or cancelled requests.
     virtual void capture(std::uint32_t lane, std::span<const std::uint32_t> committed);
+    // Optional resident checkpoint. The payload holds the mutable state at
+    // rows; any borrowed append-only planes must survive until lane reuse.
+    [[nodiscard]] virtual std::uint64_t lane_checkpoint_bytes(std::uint32_t, std::uint64_t) { return 0U; }
+    [[nodiscard]] virtual std::vector<std::uint8_t> capture_lane_checkpoint(std::uint32_t, std::uint64_t) { return {}; }
+    virtual bool restore_lane_checkpoint(std::uint32_t, std::uint64_t, std::span<const std::uint8_t>) { return false; }
     // Grouped prompt service: N short prompts that are ready together share ONE pass (serve::plan_prefill_group).
     // capacity: the backend's limits for a group pass (members < 2 = no grouping, the default).
     // route_class: the backend's route class of a prompt of `rows` run alone (R1: a group carries one class).
@@ -413,6 +418,11 @@ public:
     [[nodiscard]] virtual std::uint64_t resident_prefix_rows(std::uint32_t, const CohortRequest&) const noexcept { return 0; }
     [[nodiscard]] virtual std::uint64_t restored_reply_rows(std::uint32_t) const noexcept { return 0; }
     virtual void forget_resident(std::uint32_t) noexcept {}
+    // Tie-break equal prefix lengths on idle lanes. Zero preserves lane order.
+    [[nodiscard]] virtual unsigned idle_lane_priority(std::uint32_t) const noexcept { return 0U; }
+    // A prefill piece just committed these rows, before first-token publication.
+    virtual void prefill_checkpoint(std::uint32_t, const CohortRequest&,
+                                    std::span<const std::uint32_t>) noexcept {}
     // Before the lane's first prompt row (after bind_lane): rows of `request.prompt` restored into `lane`, at most
     // prompt.size() - 1 (0 = none: the lane prefills from row 0). Throws = the request fails at admission.
     virtual std::uint64_t admit(std::uint32_t lane, const CohortRequest& request) = 0;

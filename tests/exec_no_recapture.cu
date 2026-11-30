@@ -1,13 +1,16 @@
 #include "executor_cuda.hpp"
 #include "cuda/core/common.cuh"
 #include "strix/device/runtime.hpp"
+#include "strix/spec/draft/draft_runner.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstring>
 #include <memory>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace {
 
@@ -247,11 +250,14 @@ struct MixedFixture {
     Program program;
 };
 
-void run_mixed_nodes() {
+CudaProgramBinding mixed_binding() {
     using enum CudaNodeKind;
-    const CudaProgramBinding binding{{{memset, {}}, {kernel, {}}, {copy_d2d, {{1}}}, {kernel, {}},
-                                      {kernel, {{0}, {2}, {3, CudaEdgeKind::programmatic}}}, {copy_d2h_pinned, {{4}}}},
-                                     CudaReadback::bound};
+    return {{{memset, {}}, {kernel, {}}, {copy_d2d, {{1}}}, {kernel, {}},
+             {kernel, {{0}, {2}, {3, CudaEdgeKind::programmatic}}}, {copy_d2h_pinned, {{4}}}}, CudaReadback::bound};
+}
+
+void run_mixed_nodes() {
+    const auto binding = mixed_binding();
     MixedFixture eager(false), replay(true);
     for (std::uint32_t step = 1; step <= 4; ++step) {
         StepBlock block{};
@@ -278,6 +284,42 @@ void run_mixed_nodes() {
             "mixed CUDA graph differs from its capture plan");
     std::printf("exec_cuda_nodes PASS kernels=%zu copies=%zu memsets=%zu edges=%zu captures=%llu\n",
                 stats.kernels, stats.copies, stats.memsets, stats.edges, static_cast<unsigned long long>(stats.captures));
+}
+
+void run_draft_runner() {
+    MixedFixture fixture(true);
+    fixture.program.key.phase = Phase::draft;
+    fixture.program.key.graph_id = 1U;
+    const auto binding = mixed_binding();
+    constexpr std::uint32_t fill = 99U;
+    constexpr std::uint32_t slot = 3U;
+    const strix::spec::DraftDecl decl{
+        .id = "fixture", .kind = strix::spec::DraftKind::block, .graph = "fixture.draft",
+        .block = rows, .noise_token = fill, .anchor_proposes = true
+    };
+    DraftRunner draft(decl, DraftRunner::DeviceBinding{.key = fixture.program.key,
+        .submit = [&](const ProgramKey& key, const StepBlock& block, std::span<RowOut> picks, std::span<float>) {
+            require(key == fixture.program.key, "unexpected CUDA draft program key");
+            const auto actual = fixture.run(block, binding);
+            std::ranges::copy(actual, picks.begin());
+        }, .slot = slot});
+    std::vector<std::uint32_t> proposals;
+    const auto check_draft = [&](std::uint32_t anchor, std::uint32_t position) {
+        draft.draft({}, rows, proposals);
+        const auto predict = [&](std::uint32_t token, std::uint32_t pos) {
+            return (token + 17U * pos + 3U * slot) & 0xffU;
+        };
+        require(proposals == std::vector<std::uint32_t>{predict(anchor, position), predict(fill, position + 1U)},
+                "CUDA draft proposals differ from its host oracle");
+    };
+    draft.start(11U, 35U);
+    check_draft(11U, 35U);
+    const std::uint32_t correction = 70U;
+    draft.accept(std::span(&correction, 1U));
+    check_draft(correction, 36U);
+    require(fixture.executor.graph_stats(fixture.program.key).instantiations == 1U,
+            "CUDA draft recaptured after rejection");
+    std::puts("exec_cuda_draft_runner PASS rows=2 captures=1");
 }
 
 void run() {
@@ -350,6 +392,7 @@ void run() {
             replay.graph_stats(moved.key).captures == 2, "eager profile changed the replay graph");
     std::puts("exec_cuda_profile PASS timed_launches=3");
     run_mixed_nodes();
+    run_draft_runner();
 }
 
 }  // namespace

@@ -1,4 +1,4 @@
-add_library(strix_exec STATIC src/exec/compiler.cpp src/exec/arena.cpp)
+add_library(strix_exec STATIC src/exec/compiler.cpp src/exec/arena.cpp src/exec/verify_program.cpp)
 target_link_libraries(strix_exec PUBLIC strix_stage_graph)
 strix_target_warnings(strix_exec)
 

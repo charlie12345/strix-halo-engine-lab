@@ -233,6 +233,12 @@ void glm() {
     verify_args({"--world", "2", "--profile", "exact", "--identity", "r1"}, "r1", "gemv", "1");
     verify_args({"--world", "2", "--profile", "exact", "--prefill", "ref"}, "r1b", "ref", "1");
     verify_args({"--world", "2", "--profile", "exact", "--no-mtp"}, "r1b", "gemv", "0");
+    const auto prose_work = rd::serve_prefill_work(true, true, 362, 36864, 8192, 128, false, "usb4-host-2x1x40");
+    const auto prose = rd::resolve_serve({"--world", "2", "--profile", "fast"}, true, none, complete, prose_work);
+    check(prose.identity.value == "r1b" && prose.prefill == "gemv" && prose.product->find("pf_wmma")->value == "0" &&
+              prose.mtp_spec.value == "1" && prose.kmax == 3 && prose.adaptive && prose.decode_xch.value == "xfer" &&
+              prose.env.at("STRIX_GLM_SPEC_XCH").value == "xfer" && prose.env.at("STRIX_SPEC_ARBITER").value == "1",
+          "GLM FAST served prose uses exact prefill arithmetic and the adaptive R1b MTP decode plan");
     const auto verify_profile = [&](const char* profile, const rd::PrefillWork& work, const rd::EnvGet& env, bool on) {
         const std::vector<std::string> args{"--world", "2", "--profile", profile};
         const auto cli = rd::resolve(rd::scan(rd::serve_request_args(args, true)), env, complete, work);

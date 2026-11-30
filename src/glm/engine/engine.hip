@@ -3051,7 +3051,6 @@ struct Engine::Impl {
         mtp_slots.assign(R, slot);
         mtp_positions.resize(R);
         mtp_rows.resize(R);
-        auto& sl = mtp_slots;
         auto& ps = mtp_positions;
         auto& rows = mtp_rows;
         for (unsigned j = 0; j < R; ++j) {

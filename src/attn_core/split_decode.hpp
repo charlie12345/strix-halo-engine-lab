@@ -10,6 +10,7 @@
 //
 // Read forms (template trait, never a model-local copy):
 //   Read::bf16  the BF16 cache [position][kv_head][Dim] itself (differs from the exact walk only by summation order).
+//   Read::fp16  FP16 planes with the same layout as the BF16 cache.
 //   Read::kv8   the Int8G16 shadow of that cache at the same element index (scales per 16 features), written from the
 //               BF16 rows by attn_core/cache_shadow.hpp mirror_i8g16_bf16 (the same writer after prefill and decode).
 //   Read::i4    the Int4G16 shadow (kv-shadow-i4g16-v1, 0.625 B per element), writer mirror_q4_bf16<Form::i4>.
@@ -34,7 +35,9 @@
 #include "attn_core/shadow_kv_read.hpp"
 #include "core/wave_uniform.hpp"
 #include "strix/attn/cache_shadow.hpp"
+#include "strix/attn/decode_kv.hpp"
 #include "strix/attn/kv_bf16_window.hpp"
+#include "strix/env_flags.hpp"
 
 #include <cmath>
 #include <cstddef>
@@ -42,9 +45,12 @@
 
 namespace strix::attn_core::split_decode {
 namespace cs = strix::attn::cache_shadow;
+namespace dk = strix::attn::decode_kv;
 
-enum class Read : std::uint32_t { bf16 = 0, kv8 = 1, i4 = 2, fp4 = 3, k8v4 = 4 };
+enum class Read : std::uint32_t { bf16 = 0, kv8 = 1, i4 = 2, fp4 = 3, k8v4 = 4, fp16 = 5 };
 // Shadow form a read takes (Form::none for the BF16 cache).
+constexpr bool reads_high_precision(Read r) { return r == Read::bf16 || r == Read::fp16; }
+
 constexpr cs::Form shadow_form(Read r) {
     return r == Read::kv8 ? cs::Form::kv8 : r == Read::i4 ? cs::Form::i4 : r == Read::fp4 ? cs::Form::fp4
            : r == Read::k8v4 ? cs::Form::k8v4 : cs::Form::none;
@@ -53,9 +59,11 @@ inline constexpr unsigned threads = 256U, waves = threads / 32U;
 
 // K / V of one attention layer. `width` = kv_heads * Dim (row stride of the cache and of the shadow) for both forms.
 struct Kv {
-    const std::uint16_t* k = nullptr;  // BF16 cache [position][kv_head][Dim]
+    const std::uint16_t* k = nullptr;  // BF16 or FP16 cache [physical row][kv_head][Dim]
     const std::uint16_t* v = nullptr;
-    cs::ShadowRead shadow{};           // shadow reads: codes and scales at the same element index; shadow.width = width
+    cs::ShadowRead shadow{};           // codes and scales at the same physical row; shadow.width = width
+    dk::PageMap pages{};
+    dk::Word16 edge_format = dk::Word16::bf16;
 };
 
 struct Args {
@@ -65,7 +73,7 @@ struct Args {
     unsigned gate_stride = 0;
     // Shadow read precision policy (every shadow form; shared, tile-granular, depends only on the row's position): a tile
     // that holds a key below bf16_head (sink rows) or one of the row's last bf16_tail keys (recent rows) is read from the
-    // BF16 cache; the other tiles read the shadow. 0 / 0 = every tile from the shadow. Ignored by Read::bf16.
+    // high-precision cache (Kv::edge_format); the other tiles read the shadow. 0 / 0 = every tile from the shadow.
     unsigned bf16_head = 0, bf16_tail = 0;
 };
 
@@ -88,11 +96,13 @@ struct Raw {
     uint4 a, b;
     unsigned short scale;
 };
-template <unsigned Count, Read R, bool Value>
+template <unsigned Count, Read R, bool Value, bool Custom>
 __device__ inline Raw<Count, R> fetch(const Kv& kv, std::uint64_t p, unsigned at) {
     static_assert(Count == 8U || Count == 16U);
     Raw<Count, R> raw{};
-    if constexpr (R == Read::bf16) {
+    if constexpr (Custom)
+        p = kv.pages.row(p);
+    if constexpr (reads_high_precision(R)) {
         const std::uint16_t* src = (Value ? kv.v : kv.k) + std::size_t(p) * kv.shadow.width + at;
         raw.a = *reinterpret_cast<const uint4*>(src);
         if constexpr (Count == 16U)
@@ -107,13 +117,12 @@ __device__ inline Raw<Count, R> fetch(const Kv& kv, std::uint64_t p, unsigned at
 }
 template <unsigned Count, Read R, bool Value>
 __device__ inline void decode(const Raw<Count, R>& raw, float (&out)[Count]) {
-    if constexpr (R == Read::bf16) {
+    if constexpr (reads_high_precision(R)) {
+        constexpr auto format = R == Read::fp16 ? dk::Word16::fp16 : dk::Word16::bf16;
         const unsigned w[8] = {raw.a.x, raw.a.y, raw.a.z, raw.a.w, raw.b.x, raw.b.y, raw.b.z, raw.b.w};
 #pragma unroll
-        for (unsigned i = 0; i < Count / 2U; ++i) {
-            out[2U * i] = __builtin_bit_cast(float, w[i] << 16U);
-            out[2U * i + 1U] = __builtin_bit_cast(float, w[i] & 0xffff0000U);
-        }
+        for (unsigned i = 0; i < Count / 2U; ++i)
+            dk::unpack16<format>(w[i], out + 2U * i);
     } else {
         constexpr auto format = cs::plane_form(shadow_form(R), Value);
         shadow_kv::RawKv<Count, format> s{};
@@ -124,8 +133,26 @@ __device__ inline void decode(const Raw<Count, R>& raw, float (&out)[Count]) {
     }
 }
 
+template <unsigned Group, unsigned Tile, unsigned Count, Read R, bool Custom, unsigned Batch>
+__device__ inline void accumulate_values(const Kv& kv, std::uint64_t begin, unsigned count, unsigned first, unsigned at,
+                                         const float (&prob)[Group][Tile], float (&acc)[Group][Count]) {
+    dk::ordered_batches<Batch>(first, 8U, count,
+        [&](unsigned j) { return fetch<Count, R, true, Custom>(kv, begin + j, at); },
+        [&](unsigned j, const Raw<Count, R>& raw) {
+            float v[Count];
+            decode<Count, R, true>(raw, v);
+#pragma unroll
+            for (unsigned h = 0; h < Group; ++h) {
+                const float w = prob[h][j];
+#pragma unroll
+                for (unsigned e = 0; e < Count; ++e)
+                    acc[h][e] = __builtin_fmaf(w, v[e], acc[h][e]);
+            }
+        });
+}
+
 // q [row][head][Dim] FP32 (normed / rotated); partials [row][kv head][tile stride = gridDim.y][partial_floats].
-template <unsigned Dim, unsigned Group, unsigned Tile, Read R>
+template <unsigned Dim, unsigned Group, unsigned Tile, Read R, bool Custom, unsigned ValueBatch>
 __device__ inline void split_body(const Args& a, const float* q, const Kv& kv, float* partials, float (&prob)[Group][Tile]) {
 #pragma clang fp contract(off)  // the bits do not depend on the translation unit's contraction option
     constexpr unsigned per_lane = Dim / 32U;
@@ -154,7 +181,7 @@ __device__ inline void split_body(const Args& a, const float* q, const Kv& kv, f
 #pragma unroll
             for (unsigned b = 0; b < batch; ++b)
                 if (j0 + b * waves < count)
-                    raw[b] = fetch<per_lane, R, false>(kv, begin + j0 + b * waves, at);
+                    raw[b] = fetch<per_lane, R, false, Custom>(kv, begin + j0 + b * waves, at);
 #pragma unroll
             for (unsigned b = 0; b < batch; ++b) {
                 const unsigned j = j0 + b * waves;
@@ -207,7 +234,7 @@ __device__ inline void split_body(const Args& a, const float* q, const Kv& kv, f
     }
     __syncthreads();
     {
-        constexpr unsigned per_wave = Dim / waves, batch = 2U;
+        constexpr unsigned per_wave = Dim / waves;
         const unsigned sub = lane % 4U, first = lane / 4U;
         const unsigned at = kvh * Dim + wave * per_wave + sub * per_lane;
         float acc[Group][per_lane];
@@ -216,28 +243,7 @@ __device__ inline void split_body(const Args& a, const float* q, const Kv& kv, f
 #pragma unroll
             for (unsigned e = 0; e < per_lane; ++e)
                 acc[h][e] = 0.0F;
-        for (unsigned j0 = first; j0 < count; j0 += 8U * batch) {
-            Raw<per_lane, R> raw[batch];
-#pragma unroll
-            for (unsigned b = 0; b < batch; ++b)
-                if (j0 + 8U * b < count)
-                    raw[b] = fetch<per_lane, R, true>(kv, begin + j0 + 8U * b, at);
-#pragma unroll
-            for (unsigned b = 0; b < batch; ++b) {
-                const unsigned j = j0 + 8U * b;
-                if (j >= count)
-                    continue;
-                float v[per_lane];
-                decode<per_lane, R, true>(raw[b], v);
-#pragma unroll
-                for (unsigned h = 0; h < Group; ++h) {
-                    const float w = prob[h][j];
-#pragma unroll
-                    for (unsigned e = 0; e < per_lane; ++e)
-                        acc[h][e] = __builtin_fmaf(w, v[e], acc[h][e]);
-                }
-            }
-        }
+        accumulate_values<Group, Tile, per_lane, R, Custom, ValueBatch>(kv, begin, count, first, at, prob, acc);
 #pragma unroll
         for (unsigned o = 4U; o <= 16U; o <<= 1U)
 #pragma unroll
@@ -254,17 +260,28 @@ __device__ inline void split_body(const Args& a, const float* q, const Kv& kv, f
     }
 }
 
-template <unsigned Dim, unsigned Group, unsigned Tile, Read R>
+template <unsigned Dim, unsigned Group, unsigned Tile, Read R, bool Custom = false, unsigned ValueBatch = 2U>
 __global__ void __launch_bounds__(threads) split_kernel(Args a, const float* q, Kv kv, float* partials) {
     __shared__ float prob[Group][Tile];
-    if constexpr (R != Read::bf16) {
+    if constexpr (!reads_high_precision(R)) {
         const std::uint64_t begin = std::uint64_t(blockIdx.y) * Tile, last = std::uint64_t(a.pos0) + blockIdx.x / a.kv_heads;
         if (strix::attn::KvBf16Window{a.bf16_head, a.bf16_tail}.reads_bf16(begin, last, Tile)) {
-            split_body<Dim, Group, Tile, Read::bf16>(a, q, kv, partials, prob);
+            if constexpr (Custom) {
+                if (kv.edge_format == dk::Word16::fp16) {
+                    split_body<Dim, Group, Tile, Read::fp16, true, 2U>(a, q, kv, partials, prob);
+                    return;
+                }
+            }
+            split_body<Dim, Group, Tile, Read::bf16, Custom, 2U>(a, q, kv, partials, prob);
             return;
         }
     }
-    split_body<Dim, Group, Tile, R>(a, q, kv, partials, prob);
+#if defined(__gfx1151__)
+    constexpr unsigned batch = ValueBatch;
+#else
+    constexpr unsigned batch = 2U;
+#endif
+    split_body<Dim, Group, Tile, R, Custom, batch>(a, q, kv, partials, prob);
 }
 
 // ctx [row][head][Dim] FP32; tiles_stride = the split grid's y.
@@ -325,22 +342,36 @@ __global__ void __launch_bounds__(threads) merge_kernel(Args a, unsigned tiles_s
     }
 }
 
-// One decode / verify window: q [rows][heads][Dim] prepared, the cache rows [0, pos0 + rows) written (and, for kv8,
-// mirrored for a shadow read), partials >= scratch_floats(rows, kv_heads, pos0 + rows) floats.
+template <unsigned Dim, unsigned Group, unsigned Tile, bool Custom>
+inline void enqueue_splits(const Args& a, const float* q, const Kv& kv, Read read, float* partials,
+                           dim3 grid, hipStream_t stream) {
+    static const bool c1 = envcfg::flag("STRIX_DECODE_KV_C1", true);
+    if (read == Read::kv8 && c1 && a.rows == 1U && grid.y >= 8U)
+        split_kernel<Dim, Group, Tile, Read::kv8, Custom, 4U><<<grid, threads, 0, stream>>>(a, q, kv, partials);
+    else if (read == Read::kv8)
+        split_kernel<Dim, Group, Tile, Read::kv8, Custom><<<grid, threads, 0, stream>>>(a, q, kv, partials);
+    else if (read == Read::i4)
+        split_kernel<Dim, Group, Tile, Read::i4, Custom><<<grid, threads, 0, stream>>>(a, q, kv, partials);
+    else if (read == Read::fp4)
+        split_kernel<Dim, Group, Tile, Read::fp4, Custom><<<grid, threads, 0, stream>>>(a, q, kv, partials);
+    else if (read == Read::k8v4)
+        split_kernel<Dim, Group, Tile, Read::k8v4, Custom><<<grid, threads, 0, stream>>>(a, q, kv, partials);
+    else if (read == Read::fp16)
+        split_kernel<Dim, Group, Tile, Read::fp16, Custom><<<grid, threads, 0, stream>>>(a, q, kv, partials);
+    else
+        split_kernel<Dim, Group, Tile, Read::bf16, Custom><<<grid, threads, 0, stream>>>(a, q, kv, partials);
+}
+
+// One decode / verify window: q [rows][heads][Dim] prepared, the cache rows [0, pos0 + rows)
+// written and mirrored as needed. Partials have scratch_floats(rows, kv_heads, pos0 + rows) floats.
 template <unsigned Dim, unsigned Group, unsigned Tile>
 inline void attend(const Args& a, const float* q, const Kv& kv, Read read, float* partials, float* ctx, hipStream_t stream) {
     const unsigned t = tiles<Tile>(a);
     const dim3 split_grid(a.rows * a.kv_heads, t), merge_grid(a.rows * a.heads, Dim / 32U);
-    if (read == Read::kv8)
-        split_kernel<Dim, Group, Tile, Read::kv8><<<split_grid, threads, 0, stream>>>(a, q, kv, partials);
-    else if (read == Read::i4)
-        split_kernel<Dim, Group, Tile, Read::i4><<<split_grid, threads, 0, stream>>>(a, q, kv, partials);
-    else if (read == Read::fp4)
-        split_kernel<Dim, Group, Tile, Read::fp4><<<split_grid, threads, 0, stream>>>(a, q, kv, partials);
-    else if (read == Read::k8v4)
-        split_kernel<Dim, Group, Tile, Read::k8v4><<<split_grid, threads, 0, stream>>>(a, q, kv, partials);
+    if (kv.pages.pages || kv.edge_format == dk::Word16::fp16)
+        enqueue_splits<Dim, Group, Tile, true>(a, q, kv, read, partials, split_grid, stream);
     else
-        split_kernel<Dim, Group, Tile, Read::bf16><<<split_grid, threads, 0, stream>>>(a, q, kv, partials);
+        enqueue_splits<Dim, Group, Tile, false>(a, q, kv, read, partials, split_grid, stream);
     merge_kernel<Dim, Group, Tile><<<merge_grid, threads, 0, stream>>>(a, t, partials, ctx);
 }
 

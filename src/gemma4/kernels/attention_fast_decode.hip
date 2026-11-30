@@ -2,9 +2,7 @@
 #include "a8_device.hpp"
 #include "attention_fast_decode.hpp"
 #include "gemma4/kv/layout.hpp"
-#include "attn_core/cache_shadow.hpp"
-#include "attn_core/shadow_kv_read.hpp"
-#include "strix/attn/split_decode_plan.hpp"
+#include "attn_core/grouped_split_decode.hpp"
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
@@ -13,18 +11,16 @@
 namespace strix::gemma4::gpu {
 namespace {
 namespace cs = strix::attn::cache_shadow;
-namespace sc = strix::attn_core::cache_shadow;
+namespace sd = strix::attn_core::split_decode::grouped;
 static_assert(kv8_group == cs::group);
 // The global layers' split-K row plan as data (strix/attn/split_decode_plan.hpp); every count below reads it.
 constexpr strix::attn::SplitDecodePlan fd_plan{.dim = 512, .tile = 128, .threads = 256, .group = group, .heads = heads,
                                                .kv_heads = kv_heads, .max_positions = max_positions};
 static_assert(fd_plan.valid());
-constexpr unsigned fd_dim = fd_plan.dim, fd_tile = fd_plan.tile, fd_threads = fd_plan.threads, fd_waves = fd_threads / 32U;
+constexpr unsigned fd_dim = fd_plan.dim, fd_tile = fd_plan.tile, fd_threads = fd_plan.threads;
 // Per (row, KV head, tile): maxima[group], denominators[group], values[group][fd_dim].
 constexpr unsigned fd_partial = fd_plan.partial_floats();
-constexpr unsigned fd_max_tiles = fd_plan.max_tiles();
-constexpr unsigned fd_merge_threads = 256, fd_merge_waves = fd_merge_threads / 32U, fd_slices = fd_dim / 32U;
-static_assert(group == 4U && fd_tile % 64U == 0 && (fd_tile / 4U) % 4U == 0);
+constexpr unsigned fd_slices = fd_dim / 32U;
 
 __device__ inline const float* fd_kv_at(const KvRead& r, std::uint64_t p, bool value, unsigned* failure) {
     if (p >= r.frontier) {
@@ -41,29 +37,33 @@ __device__ inline const float* fd_kv_at(const KvRead& r, std::uint64_t p, bool v
     }
     return (value ? r.v : r.k) + std::size_t(slot) * r.width;
 }
-// K / V operands through the shared KV-format trait (src/attn_core/shadow_kv_read.hpp): rows below the mirror's
-// `mirrored` from the per-stream shadow, newer rows (committed or overlay) converted in registers from the FP32 row with
-// the same encode, so the values never depend on when the mirror was synchronized. Format f16: FP16 halves; kv8: the
-// shared Int8G16 form. Count 16 = one lane's own group, Count 8 = half a group held by two consecutive lanes.
-using strix::attn_core::shadow_kv::decode_raw;
-using strix::attn_core::shadow_kv::fetch_raw;
-using strix::attn_core::shadow_kv::RawKv;
-template <unsigned Count, MirrorFormat Format>
-__device__ inline void load_kv(const KvRead& r, const Fp16MirrorRead& m, std::uint64_t p, bool value, unsigned at,
-                               float (&out)[Count], unsigned* failure) {
-    if (p < m.mirrored) {
-        strix::attn_core::shadow_kv::load_shadow<Count, Format>(m, p, value, at, out);
-        return;
+struct FastDecodePolicy {
+    using Read = KvRead;
+    static constexpr auto plan = fd_plan;
+
+    static __device__ const float* master_row(const Read& row, std::uint64_t pos, bool value, unsigned* failure) {
+        return fd_kv_at(row, pos, value, failure);
     }
-    const float* row = fd_kv_at(r, p, value, failure);
-    if (!row) {
-#pragma unroll
-        for (unsigned i = 0; i < Count; ++i)
-            out[i] = 0.0F;
-        return;
+
+    static __device__ void finite_flag(float value, unsigned* failure) {
+        strix::gemma4::gpu::finite_flag(value, failure);
     }
-    strix::attn_core::shadow_kv::convert_master<Count, Format>(row + at, out, failure);
-}
+
+    static __device__ float wave_sum(float value) {
+        return strix::gemma4::gpu::wave_sum(value);
+    }
+};
+
+template <bool Quant>
+struct FastDecodeOutput {
+    A8Rows quant;
+
+    __device__ void operator()(unsigned row, unsigned feature, float value) const {
+        if constexpr (Quant)
+            a8_quantize_lane(value, quant, row, feature);
+    }
+};
+
 // The normed and rotated query, exactly as the exact chunk kernels form it (norm, then rotation): one wave per
 // (row, query head), written once per layer instead of once per tile block.
 __global__ void __launch_bounds__(32) fd_query_kernel(const float* q, LinearView q_norm, const std::uint64_t* positions,
@@ -81,241 +81,6 @@ __global__ void __launch_bounds__(32) fd_query_kernel(const float* q, LinearView
         queries[std::size_t(rh) * fd_dim + lane + 32U * j] = v[j];
         finite_flag(v[j], failure);
     }
-}
-// One block per (row, KV head, 128-key tile of absolute positions) serves the group's four query heads.
-// Phase 1: wave w scores keys w, w + 8, ... (lane l holds features [16l, 16l + 16) of the key and of each query;
-//          lane-ordered products, then one fixed butterfly that reduces the four heads together: xor 16 splits heads
-//          {0,1} / {2,3}, xor 8 splits each pair, xor 4, 2, 1 finish; lane 8h holds head h's score).
-//          Phase 2: wave h forms head h's tile maximum, exponentials and denominator (lane-strided, then the wave
-//          tree). Phase 3: thread t sums features [8(t mod 64), +8) of the values over keys [32(t / 64), +32) in key
-//          order; the four key quarters' sums are added in quarter order.
-template <MirrorFormat Format>
-__global__ void __launch_bounds__(fd_threads) fd_split_kernel(const float* queries, const KvRead* reads,
-                                                              const Fp16MirrorRead* mirrors, unsigned heads_count,
-                                                              float* partials, unsigned* failure) {
-    const unsigned kv_count = heads_count / group, row = blockIdx.x / kv_count, kvh = blockIdx.x % kv_count;
-    const unsigned tile = blockIdx.y, tiles = gridDim.y;
-    const auto r = reads[row];
-    const auto m = mirrors[row];
-    const std::uint64_t begin = std::uint64_t(tile) * fd_tile;
-    if (begin > r.position)
-        return; // the merge reads only the tiles of keys [0, position]
-    const unsigned count = unsigned(min(begin + fd_tile, r.position + 1U) - begin);
-    const unsigned lane = threadIdx.x % 32U, wave = threadIdx.x / 32U;
-    __shared__ float shared_values[3U * group * fd_dim]; // quarters 1..3's value sums
-    __shared__ float score[group][fd_tile];
-    const unsigned kv_offset = kvh * fd_dim;
-    {
-        constexpr unsigned batch = 4; // keys of one wave in flight
-        float query[group][16];
-        const float* qrow = queries + (std::size_t(row) * heads_count + kvh * group) * fd_dim + 16U * lane;
-#pragma unroll
-        for (unsigned h = 0; h < group; ++h)
-#pragma unroll
-            for (unsigned i = 0; i < 16; ++i)
-                query[h][i] = qrow[h * fd_dim + i];
-        for (unsigned j0 = wave; j0 < count; j0 += batch * fd_waves) {
-            RawKv<16, Format> raw[batch];
-#pragma unroll
-            for (unsigned k = 0; k < batch; ++k) {
-                const auto p = begin + j0 + k * fd_waves;
-                if (j0 + k * fd_waves < count && p < m.mirrored)
-                    raw[k] = fetch_raw<16, Format>(m, p, false, kv_offset + 16U * lane);
-            }
-#pragma unroll
-            for (unsigned k = 0; k < batch; ++k) {
-                const unsigned j = j0 + k * fd_waves;
-                if (j >= count)
-                    break;
-                float key[16];
-                if (begin + j < m.mirrored)
-                    decode_raw<16, Format>(raw[k], key);
-                else
-                    load_kv<16, Format>(r, m, begin + j, false, kv_offset + 16U * lane, key, failure);
-                float sum[group];
-#pragma unroll
-                for (unsigned h = 0; h < group; ++h) {
-                    sum[h] = 0.0F;
-#pragma unroll
-                    for (unsigned i = 0; i < 16; ++i)
-                            sum[h] = sum[h] + query[h][i] * key[i];
-                }
-                // Lanes with bit 4 keep heads 2, 3, the others 0, 1; then bit 3 picks one of the pair.
-                const bool upper = (lane & 16U) != 0, odd = (lane & 8U) != 0;
-                const float give0 = upper ? sum[0] : sum[2], give1 = upper ? sum[1] : sum[3];
-                const float got0 = __shfl_xor(give0, 16, 32), got1 = __shfl_xor(give1, 16, 32);
-                const float pair0 = (upper ? sum[2] : sum[0]) + got0, pair1 = (upper ? sum[3] : sum[1]) + got1;
-                const float got = __shfl_xor(odd ? pair0 : pair1, 8, 32);
-                float total = (odd ? pair1 : pair0) + got;
-#pragma unroll
-                for (int d = 4; d != 0; d >>= 1)
-                    total = total + __shfl_xor(total, d, 32);
-                if ((lane & 7U) == 0) {
-                    finite_flag(total, failure);
-                    score[(upper ? 2U : 0U) + (odd ? 1U : 0U)][j] = total;
-                }
-            }
-        }
-    }
-    __syncthreads();
-    float* partial = partials + (std::size_t(blockIdx.x) * tiles + tile) * fd_partial;
-    if (wave < group) {
-        float maximum = bit_cast<float>(0xff800000U);
-        for (unsigned j = lane; j < count; j += 32U)
-            maximum = score[wave][j] > maximum ? score[wave][j] : maximum;
-#pragma unroll
-        for (unsigned d = 16; d != 0; d >>= 1U) {
-            const float other = __shfl_xor(maximum, int(d), 32);
-            maximum = other > maximum ? other : maximum;
-        }
-        float denominator = 0.0F;
-        for (unsigned j = lane; j < count; j += 32U) {
-            const float e = __expf(score[wave][j] - maximum);
-            score[wave][j] = e;
-            denominator = denominator + e;
-        }
-        denominator = wave_sum(denominator);
-        if (lane == 0) {
-            partial[wave] = maximum;
-            partial[group + wave] = denominator;
-        }
-    }
-    __syncthreads();
-    const unsigned feature = 8U * (threadIdx.x % 64U), quarter = threadIdx.x / 64U;
-    const unsigned first = quarter * (fd_tile / 4U), last = min(first + fd_tile / 4U, count);
-    float acc[group][8];
-#pragma unroll
-    for (unsigned h = 0; h < group; ++h)
-#pragma unroll
-        for (unsigned i = 0; i < 8; ++i)
-            acc[h][i] = 0.0F;
-    unsigned j = first;
-    for (; j + 8U <= last && begin + j + 8U <= m.mirrored; j += 8U) {
-        RawKv<8, Format> raw[8];
-#pragma unroll
-        for (unsigned k = 0; k < 8; ++k)
-            raw[k] = fetch_raw<8, Format>(m, begin + j + k, true, kv_offset + feature);
-#pragma unroll
-        for (unsigned k = 0; k < 8; ++k) {
-            float v[8];
-            decode_raw<8, Format>(raw[k], v);
-#pragma unroll
-            for (unsigned h = 0; h < group; ++h) {
-                const float e = score[h][j + k];
-#pragma unroll
-                for (unsigned i = 0; i < 8; ++i)
-                    acc[h][i] = acc[h][i] + e * v[i];
-            }
-        }
-    }
-    for (; j < last; ++j) {
-        float v[8];
-        load_kv<8, Format>(r, m, begin + j, true, kv_offset + feature, v, failure);
-#pragma unroll
-        for (unsigned h = 0; h < group; ++h) {
-            const float e = score[h][j];
-#pragma unroll
-            for (unsigned i = 0; i < 8; ++i)
-                acc[h][i] = acc[h][i] + e * v[i];
-        }
-    }
-    if (quarter != 0U)
-#pragma unroll
-        for (unsigned h = 0; h < group; ++h)
-#pragma unroll
-            for (unsigned i = 0; i < 8; ++i)
-                shared_values[((quarter - 1U) * group + h) * fd_dim + feature + i] = acc[h][i];
-    __syncthreads();
-    if (quarter == 0U)
-#pragma unroll
-        for (unsigned h = 0; h < group; ++h)
-#pragma unroll
-            for (unsigned i = 0; i < 8; ++i) {
-                float value = acc[h][i];
-#pragma unroll
-                for (unsigned u = 0; u < 3; ++u)
-                    value = value + shared_values[(u * group + h) * fd_dim + feature + i];
-                finite_flag(value, failure);
-                partial[2U * group + h * fd_dim + feature + i] = value;
-            }
-}
-// Ordered merge, one block per (row, query head, 32-feature slice): M = max over the row's tiles (thread-strided,
-// wave tree, waves in order), w_t = exp(m_t - M), denominator = sum w_t l_t (thread-strided in tile order, wave tree,
-// waves in order). Wave w sums w_t O_t over tiles w, w + 8, ... in order (lane = feature); the eight wave sums are
-// added in wave order; value = numerator / denominator. Lane l of wave 0 holds feature 32 * slice + l (A8G32 group).
-template <bool Quant>
-__global__ void __launch_bounds__(fd_merge_threads) fd_merge_kernel(const KvRead* reads, unsigned heads_count,
-                                                                    unsigned tiles, const float* partials, float* out,
-                                                                    unsigned* failure, A8Rows quant) {
-    const unsigned rh = blockIdx.x, row = rh / heads_count, head = rh % heads_count;
-    const unsigned kv_count = heads_count / group, kvh = head / group, index = head % group;
-    const unsigned lane = threadIdx.x % 32U, wave = threadIdx.x / 32U;
-    const unsigned feature = blockIdx.y * 32U + lane;
-    const auto r = reads[row];
-    const unsigned used = unsigned(r.position / fd_tile) + 1U;
-    const float* base = partials + std::size_t(row * kv_count + kvh) * tiles * fd_partial;
-    __shared__ float weight[fd_max_tiles];
-    __shared__ float wave_values[fd_merge_waves];
-    __shared__ float wave_sums[fd_merge_waves][32];
-    float maximum = bit_cast<float>(0xff800000U);
-    for (unsigned t = threadIdx.x; t < used; t += fd_merge_threads) {
-        const float a = base[std::size_t(t) * fd_partial + index];
-        maximum = a > maximum ? a : maximum;
-    }
-#pragma unroll
-    for (unsigned d = 16; d != 0; d >>= 1U) {
-        const float other = __shfl_xor(maximum, int(d), 32);
-        maximum = other > maximum ? other : maximum;
-    }
-    if (lane == 0)
-        wave_values[wave] = maximum;
-    __syncthreads();
-    maximum = wave_values[0];
-#pragma unroll
-    for (unsigned w = 1; w < fd_merge_waves; ++w)
-        maximum = wave_values[w] > maximum ? wave_values[w] : maximum;
-    __syncthreads();
-    float denominator = 0.0F;
-    for (unsigned t = threadIdx.x; t < used; t += fd_merge_threads) {
-        const float w = __expf(base[std::size_t(t) * fd_partial + index] - maximum);
-        weight[t] = w;
-        denominator = denominator + w * base[std::size_t(t) * fd_partial + group + index];
-    }
-    denominator = wave_sum(denominator);
-    if (lane == 0)
-        wave_values[wave] = denominator;
-    __syncthreads();
-    denominator = wave_values[0];
-#pragma unroll
-    for (unsigned w = 1; w < fd_merge_waves; ++w)
-        denominator = denominator + wave_values[w];
-    const float* values = base + 2U * group + index * fd_dim + feature;
-    float numerator = 0.0F;
-    unsigned t = wave;
-    for (; t + 7U * fd_merge_waves < used; t += 8U * fd_merge_waves) {
-        float o[8];
-#pragma unroll
-        for (unsigned k = 0; k < 8; ++k)
-            o[k] = values[std::size_t(t + k * fd_merge_waves) * fd_partial];
-#pragma unroll
-        for (unsigned k = 0; k < 8; ++k)
-            numerator = numerator + weight[t + k * fd_merge_waves] * o[k];
-    }
-    for (; t < used; t += fd_merge_waves)
-        numerator = numerator + weight[t] * values[std::size_t(t) * fd_partial];
-    wave_sums[wave][lane] = numerator;
-    __syncthreads();
-    if (wave != 0)
-        return;
-    numerator = wave_sums[0][lane];
-#pragma unroll
-    for (unsigned w = 1; w < fd_merge_waves; ++w)
-        numerator = numerator + wave_sums[w][lane];
-    const float value = numerator / denominator;
-    out[std::size_t(rh) * fd_dim + feature] = value;
-    finite_flag(value, failure);
-    if constexpr (Quant)
-        a8_quantize_lane(value, quant, row, head * fd_dim + feature);
 }
 } // namespace
 const char* fast_decode_attention_name(MirrorFormat format) {
@@ -361,18 +126,18 @@ bool fast_decode_attention(const float* q, LinearView q_norm, const std::uint64_
                        head_count, queries, parallel, bounded, intervals, failure);
     launch_checked();
     if (format == MirrorFormat::f16)
-        hipLaunchKernelGGL(fd_split_kernel<MirrorFormat::f16>, dim3(rows * (head_count / group), tiles),
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(sd::split_kernel<FastDecodePolicy, MirrorFormat::f16>), dim3(rows * (head_count / group), tiles),
                            dim3(fd_threads), 0, stream, queries, reads, mirrors, head_count, partials, failure);
     else
-        hipLaunchKernelGGL(fd_split_kernel<MirrorFormat::kv8>, dim3(rows * (head_count / group), tiles),
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(sd::split_kernel<FastDecodePolicy, MirrorFormat::kv8>), dim3(rows * (head_count / group), tiles),
                            dim3(fd_threads), 0, stream, queries, reads, mirrors, head_count, partials, failure);
     launch_checked();
     if (quantize)
-        hipLaunchKernelGGL(fd_merge_kernel<true>, dim3(rows * head_count, fd_slices), dim3(fd_merge_threads), 0,
-                           stream, reads, head_count, tiles, partials, out, failure, quant);
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(sd::merge_kernel<FastDecodePolicy, FastDecodeOutput<true>>), dim3(rows * head_count, fd_slices), dim3(fd_threads), 0,
+                           stream, reads, head_count, tiles, partials, out, failure, FastDecodeOutput<true>{quant});
     else
-        hipLaunchKernelGGL(fd_merge_kernel<false>, dim3(rows * head_count, fd_slices), dim3(fd_merge_threads), 0,
-                           stream, reads, head_count, tiles, partials, out, failure, quant);
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(sd::merge_kernel<FastDecodePolicy, FastDecodeOutput<false>>), dim3(rows * head_count, fd_slices), dim3(fd_threads), 0,
+                           stream, reads, head_count, tiles, partials, out, failure, FastDecodeOutput<false>{quant});
     launch_checked();
     return true;
 }

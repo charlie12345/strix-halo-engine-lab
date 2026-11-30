@@ -20,6 +20,7 @@
 #include <type_traits>
 #include <hip/hip_runtime.h>
 #include "attn_core/packed_row_read.hpp"
+#include "strix/attn/decode_kv.hpp"
 #include "core/wave_uniform.hpp"
 #include "strix/attn_row_share.hpp"
 #include "strix/env_flags.hpp"
@@ -80,7 +81,7 @@ __device__ __forceinline__ T* cache_row(T* cache, unsigned pos, std::size_t stri
 
 template <class T, unsigned BlockRows>
 __device__ __forceinline__ T* cache_row(PagedCache<T, BlockRows> cache, unsigned pos, std::size_t stride) {
-    return cache.blocks[pos / BlockRows] + cache.plane + std::size_t(pos % BlockRows) * stride;
+    return attn::decode_kv::pointer_page_row<BlockRows>(cache.blocks, cache.plane, pos, stride);
 }
 
 // Slot caches (launch_slots): the K or V plane of every group of a multi-slot batch behind ONE position space. Group g owns
@@ -119,7 +120,7 @@ __device__ __forceinline__ T* cache_row(SlotLinearCache<T> cache, unsigned pos, 
 template <class T, unsigned BlockRows>
 __device__ __forceinline__ T* cache_row(SlotPagedCache<T, BlockRows> cache, unsigned pos, std::size_t stride) {
     const unsigned at = pos & ((1U << cache.shift) - 1U);
-    return cache.blocks[pos >> cache.shift][at / BlockRows] + cache.plane + std::size_t(at % BlockRows) * stride;
+    return attn::decode_kv::pointer_page_row<BlockRows>(cache.blocks[pos >> cache.shift], cache.plane, at, stride);
 }
 
 // prep of one (row, head slot) block: row `row` of the window at position `pos` (RoPE), its K/V stored at cache position `at`.

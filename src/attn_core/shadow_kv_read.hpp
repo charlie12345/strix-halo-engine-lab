@@ -13,6 +13,7 @@
 
 #include "attn_core/cache_shadow.hpp"
 #include "strix/attn/cache_shadow.hpp"
+#include "strix/attn/decode_kv.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -20,64 +21,9 @@
 namespace strix::attn_core::shadow_kv {
 namespace cs = strix::attn::cache_shadow;
 namespace sc = strix::attn_core::cache_shadow;
+namespace dk = strix::attn::decode_kv;
 using Form = cs::Form;
 using ShadowRead = cs::ShadowRead;
-
-__device__ inline float half_value(unsigned bits16) { return cs::F16::decode((unsigned short)bits16); }
-
-template <unsigned Count, Form Format>
-struct RawKv;
-template <unsigned Count, Form Format>
-__device__ inline RawKv<Count, Format> fetch_raw(const ShadowRead& m, std::uint64_t p, bool value, unsigned at);
-template <unsigned Count, Form Format>
-__device__ inline void decode_raw(const RawKv<Count, Format>& raw, float (&out)[Count]);
-
-template <unsigned Count, Form Format>
-__device__ inline void load_shadow(const ShadowRead& m, std::uint64_t p, bool value, unsigned at, float (&out)[Count]) {
-    static_assert(Count == 8U || Count == 16U);
-    if constexpr (cs::four_bit(Format)) {
-        decode_raw<Count, Format>(fetch_raw<Count, Format>(m, p, value, at), out);
-    } else if constexpr (Format == Form::f16) {
-        const auto* src = static_cast<const std::uint16_t*>(value ? m.v : m.k) + std::size_t(p) * m.width + at;
-        if constexpr (Count == 16U) {
-#pragma unroll
-            for (unsigned c = 0; c < 2; ++c) {
-                const uint4 u = *reinterpret_cast<const uint4*>(src + 8U * c);
-                const unsigned w[4] = {u.x, u.y, u.z, u.w};
-#pragma unroll
-                for (unsigned i = 0; i < 4; ++i) {
-                    out[8U * c + 2U * i] = half_value(w[i] & 0xffffU);
-                    out[8U * c + 2U * i + 1U] = half_value(w[i] >> 16U);
-                }
-            }
-        } else {
-            const uint4 u = *reinterpret_cast<const uint4*>(src);
-            const unsigned w[4] = {u.x, u.y, u.z, u.w};
-#pragma unroll
-            for (unsigned i = 0; i < 4; ++i) {
-                out[2U * i] = half_value(w[i] & 0xffffU);
-                out[2U * i + 1U] = half_value(w[i] >> 16U);
-            }
-        }
-    } else {
-        const auto* codes = static_cast<const std::int8_t*>(value ? m.v : m.k) + std::size_t(p) * m.width + at;
-        const float d = cs::Int8G16::scale_value((value ? m.v_scale : m.k_scale)[std::size_t(p) * (m.width / cs::group) +
-                                                                                 at / cs::group]);
-        unsigned w[Count / 4U];
-        if constexpr (Count == 16U) {
-            const uint4 u = *reinterpret_cast<const uint4*>(codes);
-            w[0] = u.x; w[1] = u.y; w[2] = u.z; w[3] = u.w;
-        } else {
-            const uint2 u = *reinterpret_cast<const uint2*>(codes);
-            w[0] = u.x; w[1] = u.y;
-        }
-#pragma unroll
-        for (unsigned c = 0; c < Count / 4U; ++c)
-#pragma unroll
-            for (unsigned i = 0; i < 4; ++i)
-                out[4U * c + i] = cs::Int8G16::decode(int(std::int8_t((w[c] >> (8U * i)) & 0xffU)), d);
-    }
-}
 
 // row = the master row's element `at` (16-byte aligned FP32).
 template <unsigned Count, Form Format>
@@ -157,10 +103,8 @@ __device__ inline void decode_raw(const RawKv<Count, Format>& raw, float (&out)[
     if constexpr (Format == Form::f16) {
         const unsigned w[8] = {raw.a.x, raw.a.y, raw.a.z, raw.a.w, raw.b.x, raw.b.y, raw.b.z, raw.b.w};
 #pragma unroll
-        for (unsigned i = 0; i < Count / 2U; ++i) {
-            out[2U * i] = half_value(w[i] & 0xffffU);
-            out[2U * i + 1U] = half_value(w[i] >> 16U);
-        }
+        for (unsigned i = 0; i < Count / 2U; ++i)
+            dk::unpack16<dk::Word16::fp16>(w[i], out + 2U * i);
     } else if constexpr (Format == Form::i4) {
         const float d = cs::F16::decode(raw.scale);
         const unsigned w[2] = {raw.a.x, raw.a.y};
@@ -178,10 +122,13 @@ __device__ inline void decode_raw(const RawKv<Count, Format>& raw, float (&out)[
         const unsigned w[4] = {raw.a.x, raw.a.y, raw.a.z, raw.a.w};
 #pragma unroll
         for (unsigned c = 0; c < Count / 4U; ++c)
-#pragma unroll
-            for (unsigned i = 0; i < 4; ++i)
-                out[4U * c + i] = cs::Int8G16::decode(int(std::int8_t((w[c] >> (8U * i)) & 0xffU)), d);
+            dk::unpack_int8(w[c], d, out + 4U * c);
     }
+}
+
+template <unsigned Count, Form Format>
+__device__ inline void load_shadow(const ShadowRead& m, std::uint64_t p, bool value, unsigned at, float (&out)[Count]) {
+    decode_raw<Count, Format>(fetch_raw<Count, Format>(m, p, value, at), out);
 }
 
 }  // namespace strix::attn_core::shadow_kv

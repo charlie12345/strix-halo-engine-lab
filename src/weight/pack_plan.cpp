@@ -6,6 +6,7 @@
 #include "strix/weight/host_q8.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <fstream>
 #include <iterator>
 #include <limits>
@@ -30,10 +31,26 @@ std::uint64_t nonnegative(const Json& value) {
     return static_cast<std::uint64_t>(number);
 }
 
+std::uint64_t site_byte_limit(const Json& value, std::string_view tensor) {
+    // Keep byte limits exact over the full uint64 range.
+    if (value.is_number()) {
+        const auto& text = value.number_source();
+        std::uint64_t bytes = 0;
+        const auto end = text.data() + text.size();
+        const auto result = std::from_chars(text.data(), end, bytes);
+        if (result.ec == std::errc{} && result.ptr == end) return bytes;
+    }
+    throw std::invalid_argument("pack site " + std::string(tensor) + " max_bytes must be an unsigned integer");
+}
+
 std::uint64_t add(std::uint64_t a, std::uint64_t b) {
     if (b > std::numeric_limits<std::uint64_t>::max() - a)
         throw std::invalid_argument("pack plan arithmetic overflow");
     return a + b;
+}
+
+std::uint64_t promotion_bytes(std::uint64_t cold_bytes) {
+    return cold_bytes / sp::SP2Storage::bytes * (sp::SP3Storage::bytes - sp::SP2Storage::bytes);
 }
 
 using ExpertKey = std::pair<std::uint64_t, std::uint64_t>;
@@ -41,6 +58,7 @@ struct Promotion {
     ExpertKey key;
     std::uint64_t routes{}, extra{};
     std::size_t first{}, last{};
+    bool fits_sites = true;
 };
 
 std::string expert_name(std::string_view pattern, const ExpertKey& key) {
@@ -107,28 +125,33 @@ PackPlan plan_strix_pack(const Json& description, FormatId cold, std::uint64_t h
     plan.reserve = reserve;
     if (const auto* retained = description.find("retained_bytes")) plan.bytes = nonnegative(*retained);
     std::set<std::string> names;
-    const auto emit = [&](std::string name, FormatId storage, std::uint64_t bytes) {
+    const auto emit = [&](const Json& tensor, std::string name, FormatId storage, std::uint64_t bytes) {
         if (name.empty() || name.find_first_of("\t\r\n") != std::string::npos || !names.insert(name).second)
             throw std::invalid_argument("invalid or duplicate tensor name: " + name);
+        PackPlanEntry entry{std::move(name), storage, bytes, {}};
+        if (const auto* limit = tensor.find("max_bytes")) entry.max_bytes = site_byte_limit(*limit, entry.tensor);
+        if (!entry.admits_bytes(bytes))
+            throw std::invalid_argument("pack site " + entry.tensor + " needs " + std::to_string(bytes) +
+                                        " bytes, max_bytes=" + std::to_string(*entry.max_bytes));
         plan.bytes = add(plan.bytes, bytes);
-        plan.tensors.push_back({std::move(name), storage, bytes, {}});
+        plan.tensors.push_back(std::move(entry));
     };
     if (const auto* retained = description.find("retained"))
         for (const auto& tensor : retained->as_array())
-            emit(required(tensor, "name").as_string(), {}, nonnegative(required(tensor, "bytes")));
+            emit(tensor, required(tensor, "name").as_string(), {}, nonnegative(required(tensor, "bytes")));
     const auto emit_matrix = [&](const Json& tensor, std::string name, FormatId fallback, bool routed = true) {
         auto storage = fallback;
         if (const auto* format = tensor.find("format")) {
             if (format->as_string() == "keep") {
                 const auto bytes = nonnegative(required(tensor, "source_bytes"));
-                emit(std::move(name), {}, bytes);
+                emit(tensor, std::move(name), {}, bytes);
                 return false;
             }
             storage = strixpack_format(format->as_string());
         }
         const auto bytes = strixpack_matrix_bytes(storage, nonnegative(required(tensor, "rows")),
                                                    nonnegative(required(tensor, "columns")));
-        emit(std::move(name), storage, bytes);
+        emit(tensor, std::move(name), storage, bytes);
         const auto* coder = routed ? nullptr : tensor.find("unobserved_coder");
         if (!coder) coder = tensor.find("coder");
         if (coder) {
@@ -173,9 +196,13 @@ PackPlan plan_strix_pack(const Json& description, FormatId cold, std::uint64_t h
                         const bool promotable = emit_matrix(projection, name, cold, count != 0);
                         if (hot_limit && !promotable)
                             throw std::invalid_argument("hot/cold promotion requires the cold format on every expert projection");
-                        if (hot_limit && count)
-                            candidate.extra = add(candidate.extra, plan.tensors.back().bytes / sp::SP2Storage::bytes *
-                                                                   (sp::SP3Storage::bytes - sp::SP2Storage::bytes));
+                        if (hot_limit && count && candidate.fits_sites) {
+                            const auto& entry = plan.tensors.back();
+                            const auto extra = promotion_bytes(entry.bytes);
+                            candidate.fits_sites = extra <= std::numeric_limits<std::uint64_t>::max() - entry.bytes &&
+                                                   entry.admits_bytes(entry.bytes + extra);
+                            if (candidate.fits_sites) candidate.extra = add(candidate.extra, extra);
+                        }
                     }
                     candidate.last = plan.tensors.size();
                     if (hot_limit && count) candidates.push_back(candidate);
@@ -189,11 +216,10 @@ PackPlan plan_strix_pack(const Json& description, FormatId cold, std::uint64_t h
     });
     for (const auto& candidate : candidates) {
         if (plan.hot_experts == hot_limit || !plan.fits()) break;
-        if (candidate.extra > budget - reserve - plan.bytes) continue;
+        if (!candidate.fits_sites || candidate.extra > budget - reserve - plan.bytes) continue;
         for (auto i = candidate.first; i < candidate.last; ++i) {
             auto& tensor = plan.tensors[i];
-            // Both sizes have the same number of 128-weight superblocks.
-            tensor.bytes = tensor.bytes / sp::SP2Storage::bytes * sp::SP3Storage::bytes;
+            tensor.bytes += promotion_bytes(tensor.bytes);
             tensor.storage = kSP3WeightStorage;
         }
         plan.bytes += candidate.extra;

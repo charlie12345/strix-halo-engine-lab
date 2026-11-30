@@ -123,6 +123,16 @@ moe_route_prune = "rel0.02"
     require(has(generate("[weights.format]\ndense = [\"iu4\", \"q8_0\"]\n"), "dense[] = {\"iu4\", \"q8_0\"};"),
             "iu4 names the IU4 format family");
     refused("[weights.format]\ndense = \"iu8\"\n", "weights.format.dense: unknown weight format 'iu8'");
+    require(has(generate("[weights.role]\nrouter = \"bf16\"\n"),
+                "namespace role {\ninline constexpr std::string_view router = \"bf16\";"), "precise role in constants");
+    require(has(generate("[weights.role]\nhead = \"bf16\"\n"), "namespace weights { namespace format = role; }"),
+            "existing C++ name can reach the migrated role data");
+    refused("[weights]\nrole = 2\n", "weights.role: expected a table");
+    refused("[weights.role]\nrouting = \"bf16\"\n", "weights.role.routing: unknown role");
+    refused("[weights.role]\nhead = []\n", "weights.role.head: empty format list");
+    refused("[weights.role]\nhead = [\"bf16\", \"bf16\"]\n", "weights.role.head: duplicate weight format 'bf16'");
+    refused("[weights.role]\nattention_k = 8\n", "weights.role.attention_k: expected a weight format name");
+    refused("[weights.role]\nattention_k = \"bad\"\n", "weights.role.attention_k: unknown weight format 'bad'");
     refused("[fusion]\ngroups = [\"qkv\", \"bad\"]\n", "fusion.groups: unknown fusion group 'bad'");
     refused("[fusion]\ngroups = [\"qkv\", \"qkv\"]\n", "fusion.groups: duplicate fusion group 'qkv'");
     refused("[dims]\nlayers = 24\n[schedule]\ncore_first = 6\ncore_last = 25\ncore_passes = 3\n",

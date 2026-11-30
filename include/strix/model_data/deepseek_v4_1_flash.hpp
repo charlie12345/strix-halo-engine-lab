@@ -124,10 +124,11 @@ inline constexpr std::int64_t image_token_id = 129264;
 inline constexpr std::int64_t pad_token_id = 2;
 } // namespace tokens
 namespace weights {
-namespace format {
+namespace role {
 inline constexpr std::string_view dense = "q8_0";
 inline constexpr std::string_view experts[] = {"iq2_xxs", "q2_k"};
-} // namespace format
+} // namespace role
 } // namespace weights
+namespace weights { namespace format = role; }
 
 } // namespace strix::model_data::deepseek_v4_1_flash

@@ -116,10 +116,11 @@ inline constexpr std::string_view levers = "turbo";
 } // namespace presets
 inline constexpr std::string_view schema = "strix-model/v1";
 namespace weights {
-namespace format {
+namespace role {
 inline constexpr std::string_view dense = "exl3";
 inline constexpr std::string_view experts = "exl3";
-} // namespace format
+} // namespace role
 } // namespace weights
+namespace weights { namespace format = role; }
 
 } // namespace strix::model_data::minimax_m3_1_flash

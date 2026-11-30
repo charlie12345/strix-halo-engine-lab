@@ -138,12 +138,13 @@ inline constexpr std::int64_t residual_block_layers = 6;
 } // namespace schedule
 inline constexpr std::string_view schema = "strix-model/v1";
 namespace weights {
-namespace format {
+namespace role {
 inline constexpr std::string_view attention = "bf16";
 inline constexpr std::string_view dense = "bf16";
 inline constexpr std::string_view experts[] = {"nvfp4", "mxfp8"};
 inline constexpr std::string_view head = "bf16";
-} // namespace format
+} // namespace role
 } // namespace weights
+namespace weights { namespace format = role; }
 
 } // namespace strix::model_data::inkling2_mini

@@ -42,7 +42,7 @@ rms_eps = 1e-6
 l2_eps = 1e-6
 norm_gain = "1+w"
 
-[weights.format]
+[weights.role]
 dense = ["iu4", "q8_0"]
 
 [drafter]

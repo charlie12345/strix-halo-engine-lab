@@ -156,10 +156,11 @@ inline constexpr std::int64_t bytes_bf16 = 2;
 inline constexpr std::int64_t bytes_fp32 = 4;
 } // namespace storage
 namespace weights {
-namespace format {
+namespace role {
 inline constexpr std::string_view dense = "q8_0";
 inline constexpr std::string_view experts[] = {"q4_k", "q5_k", "q5_1", "q8_0"};
-} // namespace format
+} // namespace role
 } // namespace weights
+namespace weights { namespace format = role; }
 
 } // namespace strix::model_data::qwen3_8_flash_next

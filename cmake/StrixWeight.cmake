@@ -33,6 +33,7 @@ add_library(strix-weight STATIC
     ${STRIX_WEIGHT_ROOT}/src/weight/runtime.cpp
     ${STRIX_WEIGHT_ROOT}/src/weight/family.cpp
     ${STRIX_WEIGHT_ROOT}/src/weight/levers.cpp
+    ${STRIX_WEIGHT_ROOT}/src/weight/role_formats.cpp
     ${STRIX_WEIGHT_ROOT}/src/cpu/weight/runtime.cpp
     ${STRIX_WEIGHT_ROOT}/src/hip/weight/runtime.cpp
     ${STRIX_WEIGHT_ROOT}/src/cuda/weight/runtime.cpp

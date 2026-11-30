@@ -32,7 +32,7 @@ route_scale = 8.0
 gate_softcap = 4.0
 up_softcap = 25.0
 
-[weights.format]
+[weights.role]
 attention = "bf16"
 head = "bf16"
 dense = "bf16"

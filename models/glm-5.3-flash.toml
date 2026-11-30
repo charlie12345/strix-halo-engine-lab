@@ -79,7 +79,7 @@ inv_sqrt128 = 0.088388347648318
 inv_sqrt32 = 0.17677669529663687
 mla_scale = 0.0625
 
-[weights.format]
+[weights.role]
 dense = "exl3"
 experts = "exl3"
 

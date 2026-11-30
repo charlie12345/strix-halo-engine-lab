@@ -2,7 +2,7 @@
 
 #include "strix/core/loop_spec.hpp"
 #include "strix/engine_profile.hpp"
-#include "strix/weight/types.hpp"
+#include "strix/weight/levers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -60,19 +60,7 @@ const Value& required(const Value::Table& table, std::string_view key, const std
 
 void validate_format(const Value& value, const std::string& field) {
     const auto& name = expect<std::string>(value, field, "a weight format name");
-    for (const auto& format : weight::builtin_registry().formats) {
-        const auto id = format.id.name;
-        if (name == id || name == format.wire_schema || name == weight::serialize_id(format.id)) return;
-        // The engine descriptions use the short storage names for these namespaces.
-        for (const std::string_view prefix : {"plain.", "gguf.", "image.", "nvidia."})
-            if (id.starts_with(prefix) && name == id.substr(prefix.size())) return;
-        if (name == "mxfp8" && id == "block.mxfp8.e4m3-e8m0.g32") return;
-        // Family names: the exact storage layout of the family is resolved per tensor at load.
-        for (const auto& [family, prefix] : {std::pair<std::string_view, std::string_view>{"exl3", "exl3."},
-                                             std::pair<std::string_view, std::string_view>{"iu4", "gguf.iu4_"}})
-            if (name == family && id.starts_with(prefix)) return;
-    }
-    bad_field(field, "unknown weight format '" + name + "'");
+    if (!weight::is_weight_format_name(name)) bad_field(field, "unknown weight format '" + name + "'");
 }
 
 void validate_drafter(const Value::Table& table) {
@@ -221,6 +209,7 @@ void validate_and_project(model_description::ModelDescription& description, std:
         (void)expect<Value::Table>(*weights, "weights", "a table");
     if (const auto* formats = description.find("weights.format"))
         validate_weight_roles(expect<Value::Table>(*formats, "weights.format", "a table"));
+    if (const auto* roles = description.find("weights.role")) (void)weight::role_formats(*roles);
     if (const auto* fusion = description.find("fusion"))
         validate_fusion(expect<Value::Table>(*fusion, "fusion", "a table"));
     if (const auto* schedule = description.find("schedule"))
@@ -411,6 +400,8 @@ std::string emit_constants(const model_description::ModelDescription& descriptio
     out += "// with strix/model/bind.hpp.\n";
     std::string body;
     emit_table(body, projected.fields, "");
+    if (projected.find("weights.role") && !projected.find("weights.format"))
+        body += "namespace weights { namespace format = role; }\n";
     out += "#pragma once\n\n";
     if (body.find("std::size_t") != std::string::npos) out += "#include <cstddef>\n";  // structure-of-arrays counts
     out += "#include <cstdint>\n#include <string_view>\n\n";

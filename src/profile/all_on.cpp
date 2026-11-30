@@ -413,7 +413,11 @@ Tier tier_of(Name name) {
 
 std::vector<std::string> model_values(const model_description::ModelDescription* description, std::string_view key) {
     std::vector<std::string> out;
-    const auto* value = description == nullptr ? nullptr : description->find(key);
+    if (description == nullptr) return out;
+    const auto* value = description->find(key);
+    constexpr std::string_view legacy = "weights.format.";
+    if (value == nullptr && key.starts_with(legacy) && !description->find("weights.format"))
+        value = description->find("weights.role." + std::string(key.substr(legacy.size())));
     if (value == nullptr) return out;
     const auto word = [](const model_description::Value& item) -> std::optional<std::string> {
         if (const auto* text_value = std::get_if<std::string>(&item.data)) return *text_value;

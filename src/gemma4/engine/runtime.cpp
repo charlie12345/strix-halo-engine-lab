@@ -1,4 +1,5 @@
 #include "runtime.hpp"
+#include "strix/device/hip_gate.hpp"
 #ifdef STRIX_GEMMA4_INTEL_BACKEND
 #include "intel/core/reference.hpp"
 #endif
@@ -21,6 +22,33 @@
 #endif
 
 namespace strix::gemma4::engine {
+#ifdef STRIX_GEMMA4_CUDA_BACKEND
+LinearRecipe cuda_projection();
+void bind_cuda_cli(int&, char**);
+#endif
+
+// Both executable shells share the backend selection at the device gate.
+void bind_main_device(int& argc, char** argv) {
+    bool cuda = false, inspect = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--backend" && i + 1 < argc) cuda = std::string_view(argv[++i]) == "cuda";
+        inspect |= arg == "--help" || arg == "--print-effective-config" || arg == "--deploy-check";
+    }
+    if (!cuda) {
+        device::bind_hip_main(argc, argv);
+        return;
+    }
+#ifdef STRIX_GEMMA4_CUDA_BACKEND
+    if (!inspect) {
+        bind_cuda_cli(argc, argv);
+        return;
+    }
+#else
+    (void)inspect;
+#endif
+    (void)device::take_command_line(argc, argv);
+}
 namespace {
 namespace draft_data = model_data::nemotron_3_5_bolt_e4b::drafter::policy;
 std::uint64_t unsigned_number(const std::string& value) {
@@ -33,6 +61,7 @@ class MetadataBackend final : public Backend {
 public:
     MetadataBackend(std::unique_ptr<Backend> backend, strix::serve::Json metadata)
         : backend_(std::move(backend)), metadata_(std::move(metadata)) {}
+    bool uses_packed_serve() const override { return backend_->uses_packed_serve(); }
     std::unique_ptr<StreamState> create_stream() override { return backend_->create_stream(); }
     std::unique_ptr<StreamState> create_stream(std::uint32_t admitted) override { return backend_->create_stream(admitted); }
     ForwardResult forward_rows(std::span<const RowPlan> rows) override { return backend_->forward_rows(rows); }
@@ -229,13 +258,27 @@ Options parse_options(int argc, char** argv) {
     o.request.sampling.validate();
     if (!o.threads || !o.streams || !o.request.max_tokens || o.model.empty() || (o.rope.empty() && !o.deploy_check)) throw std::invalid_argument("model, --rope-tables and positive limits required; use --help");
     if (o.output != "json" && o.output != "ids" && o.output != "text") throw std::invalid_argument("output must be json/ids/text");
-    if (o.backend != "host" && o.backend != "device" && o.backend != "intel")
-        throw std::invalid_argument("backend must be host/device/intel");
+    if (o.backend != "host" && o.backend != "device" && o.backend != "intel" && o.backend != "cuda")
+        throw std::invalid_argument("backend must be host/device/intel/cuda");
     if (o.backend == "intel") {
         if (!o.draft.empty() || !o.draft_eagle.empty() || !o.draft_mtp.empty() || o.request.dflash == DraftMode::on)
             throw std::invalid_argument("Intel reference runs without a drafter");
         o.request.dflash = DraftMode::off;
         draft_off = true;
+    }
+    if (o.backend == "cuda") {
+#ifndef STRIX_GEMMA4_CUDA_BACKEND
+        throw std::invalid_argument("Gemma4 CUDA projection is not built");
+#else
+        if (!o.draft.empty() || !o.draft_eagle.empty() || !o.draft_mtp.empty() || o.request.dflash == DraftMode::on)
+            throw std::invalid_argument("Gemma4 CUDA projection runs without a drafter");
+        if (!o.deploy.empty() || o.deploy_check)
+            throw std::invalid_argument("Gemma4 CUDA projection uses direct slot and context settings");
+        if (selected != profile::Name::standard)
+            throw std::invalid_argument("Gemma4 CUDA projection requires --profile exact");
+        o.request.dflash = DraftMode::off;
+        draft_off = true;
+#endif
     }
     const auto* explicit_profile_draft = strix::envcfg::lookup_unrecorded("STRIX_G4_DRAFT");
     const bool all_draft_off = no_mtp || strix::session::speculation_environment_requested_off();
@@ -317,6 +360,14 @@ Runtime::Runtime(const Options& o) {
         manifest.config.max_positions = o.deployment_context;
     }
     if (o.backend == "host") backend = std::make_unique<HostBackend>(manifest,rope.view,o.threads);
+    else if (o.backend == "cuda") {
+#ifdef STRIX_GEMMA4_CUDA_BACKEND
+        backend = std::make_unique<HostBackend>(manifest, rope.view, o.threads, nullptr, "cuda-projection-reference",
+                                                o.inspect ? LinearRecipe{} : cuda_projection(), true);
+#else
+        throw std::invalid_argument("Gemma4 CUDA projection is not built");
+#endif
+    }
 #ifdef STRIX_GEMMA4_INTEL_BACKEND
     else if (intel_selected) {
         for (const auto& tensor_record : manifest.tensors) {
@@ -495,8 +546,11 @@ ServePreparation prepare_serve(int argc,char** argv) {
             prepared.port_given |= std::string_view(argv[i]) == "--port";
         }
         if (streams_given) prepared.deployment_slots = options.streams;
+        else if (options.backend == "cuda" && !strix::envcfg::lookup_unrecorded("STRIX_G4_SERVE_SLOTS"))
+            prepared.deployment_slots = 1;  // explicit opt-in for unmeasured packed widths
+        if (options.backend == "cuda") options.streams = static_cast<std::uint32_t>(serve_slots(prepared.deployment_slots));
         if (options.help) {
-            report << "strix-gemma4-serve MODEL --rope-tables TABLE_DIR --tokenizer tokenizer.json [--backend host|device|intel] [--bind 127.0.0.1 --port 8080] [--dflash on|off|auto] [--draft-mtp DIR | --draft DRAFT.gguf --draft-rope TABLE.g4dr | --draft-eagle FILE] [--threads 1..16]\n"
+            report << "strix-gemma4-serve MODEL --rope-tables TABLE_DIR --tokenizer tokenizer.json [--backend host|device|intel|cuda] [--bind 127.0.0.1 --port 8080] [--dflash on|off|auto] [--draft-mtp DIR | --draft DRAFT.gguf --draft-rope TABLE.g4dr | --draft-eagle FILE] [--threads 1..16]\n"
                 "drafters: --draft-mtp DIR (Gemma-4-E4B-it MTP assistant: a drafter-mtp/ package or a model dir containing one; recommended),\n"
                 "  --draft DRAFT.gguf --draft-rope TABLE.g4dr (DFlash), --draft-eagle EAGLE.gguf (e4b-eagle fallback)\n"
                 "env: STRIX_G4_DRAFT_KIND=dflash|mtp|eagle (how --draft is read), STRIX_G4_MTP_TOPK=1..64 (clusters, default 64),\n"

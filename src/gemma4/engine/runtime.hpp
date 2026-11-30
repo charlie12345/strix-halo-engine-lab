@@ -34,6 +34,7 @@ struct Options {
     DecodeAttentionBands decode_bands;
     bool inspect = false, help = false;
 };
+void bind_main_device(int& argc, char** argv);
 Options parse_options(int argc, char** argv);
 // The decode regime of one decode run on this device (prompt length and the ladder execution word): the single place
 // the one-prompt CLI and the server spell it. No regime off gfx1151 or without a device backend.

@@ -140,6 +140,7 @@ public:
     [[nodiscard]] virtual std::optional<std::uint64_t> native_turn_work_bound() const { return {}; }
     // Existing device/pinned buffer payload only; not full service memory/RSS.
     [[nodiscard]] virtual std::optional<memory::Payload> native_buffer_payload() const { return {}; }
+    [[nodiscard]] virtual bool uses_packed_serve() const { return false; }
     virtual std::unique_ptr<StreamState> create_stream() = 0;
     virtual std::unique_ptr<StreamState> create_stream(std::uint32_t admitted_context) {
         (void)admitted_context;

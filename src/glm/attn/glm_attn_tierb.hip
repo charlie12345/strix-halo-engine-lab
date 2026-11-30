@@ -335,7 +335,7 @@ __device__ __forceinline__ unsigned part_local(unsigned i) {
 }
 template <class G0, unsigned M0, class G1, unsigned M1, int R, unsigned SG, bool Prime, unsigned TPW, unsigned Part = 0>
 __global__ __launch_bounds__(128) void group_kernel(Args a) {
-    __shared__ alignas(16) unsigned char smem[kGroupSmem<G0, G1, R, SG, TPW>];
+    alignas(16) __shared__ unsigned char smem[kGroupSmem<G0, G1, R, SG, TPW>];
     static_assert(Part == 0 || (M0 == 1 && M1 == 0), "column-part launches are single-member o_proj launches");
     constexpr unsigned n0 = G0::template ctas<SG, TPW>() / (Part == 0 ? 1U : 2U), n1 = G1::template ctas<SG, TPW>();
     const unsigned b = blockIdx.x;

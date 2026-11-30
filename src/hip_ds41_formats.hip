@@ -1448,7 +1448,7 @@ __device__ void router_select_wave(const RouterView& view, unsigned r, unsigned 
 template <unsigned R, unsigned Waves>
 __global__ __launch_bounds__(32U * Waves) void router_fast_kernel(RouterView view) {
     __shared__ float xs[router_fast_x];
-    __shared__ alignas(16) unsigned short tile[Waves][256];
+    alignas(16) __shared__ unsigned short tile[Waves][256];
     __shared__ unsigned last_s;
     const unsigned l = threadIdx.x % 32U, wv = threadIdx.x / 32U, rows = view.rows, hidden = view.hidden, chunks = hidden / 256U;
     const unsigned expert = blockIdx.x * Waves + wv, ec = min(expert, view.experts - 1U);

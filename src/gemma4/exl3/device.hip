@@ -1256,7 +1256,7 @@ __global__ __launch_bounds__(256) void rows_lane_kernel(LinearView w, const _Flo
 template <unsigned K, unsigned R, bool Paired = false>
 __global__ __launch_bounds__(256) void rows_coop_kernel(LinearView w, const _Float16* x, unsigned rows, float* out,
                                                         float* partial, unsigned splits, unsigned* failure) {
-    __shared__ alignas(8) std::uint32_t staged[R * 32 * 8];
+    alignas(8) __shared__ std::uint32_t staged[R * 32 * 8];
     const unsigned wave = threadIdx.x / 32, lane = threadIdx.x % 32, row0 = blockIdx.x * R;
     const unsigned tile = blockIdx.y * 8 + wave, split = blockIdx.z, tiles = w.outputs / 16;
     const unsigned a = lane & 3U, column = lane >> 2U, chunks = w.inputs / 16, span = chunks / splits;

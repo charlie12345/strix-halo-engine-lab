@@ -147,7 +147,7 @@ static __device__ __forceinline__ void item_core(const Item& it, unsigned bx, un
     }
 }
 static __device__ __forceinline__ void gather_transform_v3_kernel(const float* x, Tables t) {
-    __shared__ alignas(16) _Float16 sv[16][kG3Pitch];
+    alignas(16) __shared__ _Float16 sv[16][kG3Pitch];
     const unsigned wave = threadIdx.x >> 5U, lane = threadIdx.x & 31U, tile = blockIdx.x, m = blockIdx.y, R0 = 16U * tile;
     const GroupDev& g = t.groups[t.tile_group[tile]];
     const std::uint16_t* suh = m == 0 ? g.w.gate.suh : g.w.up.suh;

@@ -114,8 +114,8 @@ __global__ __launch_bounds__(threads) G4_CANON_OCCUPANCY void canonical_scores(c
                                                              unsigned* failure, bool rows_major = false, unsigned row_group = 0) {
     constexpr unsigned J = Dim / 32U, Leaves = 32U / J, Stages = 32U / Leaves, S = 68U;
     static_assert(Leaves * J == 32U && Leaves >= 2U);
-    __shared__ alignas(16) float qs[32U * S]; // [leaf * J + j][position * 4 + head], padded rows
-    __shared__ alignas(16) float ks[32U * S]; // [leaf * J + j][key], padded rows
+    alignas(16) __shared__ float qs[32U * S]; // [leaf * J + j][position * 4 + head], padded rows
+    alignas(16) __shared__ float ks[32U * S]; // [leaf * J + j][key], padded rows
     __shared__ const float* keys[key_tile];
     __shared__ unsigned present[key_tile];
     const unsigned tid = threadIdx.x, lane = tid % 32U, wave = tid / 32U;
@@ -332,8 +332,8 @@ __global__ __launch_bounds__(threads * Parts) G4_CANON_OCCUPANCY void canonical_
                                                              unsigned* failure, bool rows_major = false, unsigned row_group = 0) {
     constexpr unsigned Cols = 128, Keys = 32, EStride = 68;
     constexpr unsigned RowParts = Tall ? Parts : 1U, ColParts = Tall ? 1U : Parts, Staged = 16U / RowParts;
-    __shared__ alignas(16) float es[RowParts][Keys * EStride]; // [row part][key][position * 4 + head], padded rows
-    __shared__ alignas(16) float vs[ColParts][Keys * Cols];   // [column part][key][column]
+    alignas(16) __shared__ float es[RowParts][Keys * EStride]; // [row part][key][position * 4 + head], padded rows
+    alignas(16) __shared__ float vs[ColParts][Keys * Cols];   // [column part][key][column]
     __shared__ const float* values[2][Keys];
     __shared__ float merged[RowParts][64];
     const unsigned part = threadIdx.x / threads, tid = threadIdx.x % threads, lane = tid % 32U, wave = tid / 32U;

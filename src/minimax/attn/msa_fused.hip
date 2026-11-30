@@ -722,7 +722,7 @@ __device__ __forceinline__ void stamp(std::uint64_t* phase, unsigned k) {
 template <unsigned HW, bool DENSE> __global__ __launch_bounds__(HW * 32) void attend_kernel(DecodeView v, int select) {
     constexpr unsigned NT = HW * 32, PARTS = kGroup / HW;
     __shared__ AttnSmem<NT> S;
-    __shared__ alignas(16) float qs[HW * kHeadDim];
+    alignas(16) __shared__ float qs[HW * kHeadDim];
     __shared__ std::uint32_t pick[2];
     const unsigned tid = threadIdx.x, lane = tid & 31U, wave = tid >> 5U;
     const unsigned rgp = blockIdx.x, part = rgp % PARTS, rg = rgp / PARTS, r = rg / v.kv_heads, g = rg % v.kv_heads;

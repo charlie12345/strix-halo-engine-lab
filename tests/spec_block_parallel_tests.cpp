@@ -608,7 +608,8 @@ struct Replay {
 
 // learn: the controller's prices follow MoeVerifyFit on the device walls (else the seeds stay); prior: the confidence
 // trim is bound.
-Replay replay(const Topology& t, const Content& c, bool learn, bool prior, double sep, std::uint32_t n = 800U) {
+Replay replay(const Topology& t, const Content& c, bool learn, bool prior, double sep, std::uint32_t n = 800U,
+              double prior_weight = sp::ParallelBlockDrafter::RowPriorConfig{}.prior_weight) {
     const auto w = make_world(n, 5);
     g_clock = 0.0;
     ReplayForward f(w, c, sep, t.draft_ms);
@@ -627,6 +628,7 @@ Replay replay(const Topology& t, const Content& c, bool learn, bool prior, doubl
     if (prior) {
         sp::ParallelBlockDrafter::RowPriorConfig rc;
         rc.draft_ms = t.draft_ms;
+        rc.prior_weight = prior_weight;
         if (learn) pbd.bind_row_prior([&fit](std::uint32_t r) { return fit.verify_ms(r); }, rc);
         else pbd.bind_row_prior_curve(fit.table(32), rc);
     }
@@ -721,6 +723,47 @@ void replay_tests() {
                         on.tok_s, 100.0 * (on.tok_s / off.tok_s - 1.0), (unsigned long long)on.trimmed);
             BP_CHECK(on.tok_s >= (sep > 0.0 ? 1.0 : 0.99) * off.tok_s, "prior %s sep %.0f: %.2f vs %.2f", c->name, sep,
                      on.tok_s, off.tok_s);
+        }
+    {  // the row price before any label: evidence-only refuses, the midpoint prior reads the bin midpoint
+        const auto w0 = make_world(16U, 5);
+        ReplayForward f0(w0, prose_run, 0.0, 1.0);
+        sp::ParallelBlockDrafter p0(sp::hy4_dfly2(), f0);
+        BP_CHECK(p0.row_prior(0.3f) < 0.0, "unbound row prior must not price");
+        const std::vector<double> curve{10.0, 20.0, 30.0};
+        sp::ParallelBlockDrafter::RowPriorConfig rc0;
+        rc0.prior_weight = 0.0;
+        p0.bind_row_prior_curve(curve, rc0);
+        BP_CHECK(p0.row_prior(0.3f) < 0.0, "evidence-only bin without labels must not price");
+        rc0.prior_weight = 2.0;
+        p0.bind_row_prior_curve(curve, rc0);
+        BP_CHECK(std::fabs(p0.row_prior(0.3f) - 0.3125) < 1e-12 && std::fabs(p0.row_prior(1.0f) - 0.9375) < 1e-12 &&
+                     std::fabs(p0.row_prior(0.0f) - 0.0625) < 1e-12,
+                 "midpoint prior must price the bin midpoint before labels");
+        rc0.prior_weight = -1.0;
+        bool threw = false;
+        try {
+            p0.bind_row_prior_curve(curve, rc0);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        BP_CHECK(threw, "negative prior_weight must throw");
+    }
+    // Cold start (a 128-token request, the bench length): with prior_weight 0 every bin needs min_evidence labels before
+    // it prices a row and one unpriced row keeps the whole block, so most of a short request verifies whole blocks; the
+    // midpoint prior prices rows from the first block. Informative confidence: never slower, trims more blocks.
+    for (const Content* c : {&prose_run, &golden_run})
+        for (const double sep : {0.0, 1.0}) {
+            const Replay off = replay(tops[0], *c, true, false, sep, 128U);
+            const Replay legacy = replay(tops[0], *c, true, true, sep, 128U, 0.0);
+            const Replay mid = replay(tops[0], *c, true, true, sep, 128U, 2.0);
+            std::printf("  cold %-6s sep %.0f: off %.2f | evidence-only %.2f (trimmed %llu) | midpoint prior %.2f (trimmed %llu)\n",
+                        c->name, sep, off.tok_s, legacy.tok_s, (unsigned long long)legacy.trimmed, mid.tok_s,
+                        (unsigned long long)mid.trimmed);
+            if (sep > 0.0) {
+                BP_CHECK(mid.tok_s >= legacy.tok_s, "cold %s: midpoint prior %.2f below evidence-only %.2f", c->name, mid.tok_s,
+                         legacy.tok_s);
+                BP_CHECK(mid.trimmed >= legacy.trimmed, "cold %s: midpoint prior trims less", c->name);
+            }
         }
     std::printf("controller replay: emitted == greedy on every run, prose R 2, determinism, confidence prior PASS\n");
 }

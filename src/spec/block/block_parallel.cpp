@@ -159,8 +159,10 @@ void ParallelBlockDrafter::draft(std::span<const std::uint32_t> prefix, std::uin
 }
 
 void ParallelBlockDrafter::bind_row_prior(std::function<double(std::uint32_t rows)> verify_ms, RowPriorConfig config) {
-    if (!verify_ms || config.bins == 0U || !(config.half_life > 0.0) || !(config.draft_ms >= 0.0))
-        throw std::invalid_argument("block_parallel: row prior needs a verify cost, bins > 0, half_life > 0, draft_ms >= 0");
+    if (!verify_ms || config.bins == 0U || !(config.half_life > 0.0) || !(config.draft_ms >= 0.0) ||
+        !(config.prior_weight >= 0.0) || !std::isfinite(config.prior_weight))
+        throw std::invalid_argument(
+            "block_parallel: row prior needs a verify cost, bins > 0, half_life > 0, draft_ms >= 0, finite prior_weight >= 0");
     row_verify_ms_ = std::move(verify_ms);
     row_cfg_ = config;
     bins_.assign(config.bins, {0.0, 0.0});
@@ -182,8 +184,13 @@ std::size_t ParallelBlockDrafter::bin_of(float confidence) const {
 
 double ParallelBlockDrafter::row_prior(float confidence) const {
     if (bins_.empty()) return -1.0;
-    const auto& b = bins_[bin_of(confidence)];
+    const std::size_t i = bin_of(confidence);
+    const auto& b = bins_[i];
     const double evidence = b[0] + b[1];
+    if (row_cfg_.prior_weight > 0.0) {
+        const double mid = (double(i) + 0.5) / double(bins_.size());
+        return (b[0] + row_cfg_.prior_weight * mid) / (evidence + row_cfg_.prior_weight);
+    }
     if (evidence < row_cfg_.min_evidence) return -1.0;
     return (b[0] + 1.0) / (evidence + 2.0);
 }

@@ -111,15 +111,19 @@ public:
     [[nodiscard]] std::uint64_t anchor_pos() const { return anchor_pos_; }
     [[nodiscard]] std::span<const float> last_confidence() const { return confidence_; }
 
-    // The drafter's confidence as a per-row prior (opt-in; unbound = the previous behaviour bit for bit). After the block
+    // The drafter's confidence as a per-row prior (opt-in; unbound = no trim). After the block
     // pass (its cost is flat in k, so it is already paid) a model block without a prefix keeps the k' <= k proposals that
     // maximise (1 + sum_j prod_{i<=j} p_i) / (verify_ms(k' + 1) + draft_ms), p_i = calibrated acceptance of row i given
-    // its prefix accepted, learned per confidence bin from the verified rows. A block whose rows' bins lack evidence is
-    // not trimmed. k' = 0 (a plain step) keeps one row every explore_every times so the first-row bins keep learning.
-    // Only the rows verified change; emitted tokens never do.
+    // its prefix accepted, learned per confidence bin from the verified rows. prior_weight = 0: a block whose rows' bins
+    // lack evidence is not trimmed. prior_weight > 0: every bin starts with that many pseudo-labels at its midpoint (the
+    // drafter's confidence read as its acceptance), so the trim prices rows from the first block and the verified labels
+    // take over as they arrive (a short request never pays whole blocks while the bins fill). k' = 0 (a plain step) keeps
+    // one row every explore_every times so the first-row bins keep learning. Only the rows verified change; emitted
+    // tokens never do.
     struct RowPriorConfig {
         std::uint32_t bins = 8;           // confidence bins over [0, 1]
-        double min_evidence = 8.0;        // decayed labels a bin needs before it prices a row
+        double min_evidence = 8.0;        // decayed labels a bin needs before it prices a row (prior_weight == 0 only)
+        double prior_weight = 2.0;        // pseudo-labels per bin at the bin midpoint (0: evidence only, min_evidence)
         double half_life = 256.0;         // labels
         double draft_ms = 0.0;            // the block pass (part of the pass the rate divides by)
         std::uint32_t explore_every = 16;

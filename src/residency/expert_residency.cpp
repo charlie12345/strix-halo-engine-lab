@@ -313,6 +313,7 @@ Planner::Planner(const ModelBytes& m, std::uint32_t slots_per_layer, PlannerConf
     table_.assign(layers_, std::vector<std::int32_t>(experts_, -1));
     slot_expert_.assign(layers_, std::vector<std::int32_t>(slots_, -1));
     used_.assign(layers_, std::vector<double>(experts_, 0.0));
+    if (cfg_.multirow_first) current_counts_.assign(layers_, std::vector<std::uint32_t>(experts_, 0U));
 }
 
 void Planner::seed(std::uint32_t layer, const std::uint32_t* counts) {
@@ -328,6 +329,7 @@ void Planner::seed(std::uint32_t layer, const std::uint32_t* counts) {
 void Planner::begin_observation() {
     if (!ended_) return;
     for (auto& u : used_) std::fill(u.begin(), u.end(), 0.0);
+    for (auto& c : current_counts_) std::fill(c.begin(), c.end(), 0U);
     ended_ = false;
 }
 
@@ -345,6 +347,9 @@ void Planner::observe_counts(std::uint32_t layer, std::span<const std::uint32_t>
         for (const auto count : counts) total += count;
     const double rows = total / std::max(1U, top_k_);
     auto& use = used_[layer];
+    if (cfg_.multirow_first)
+        for (std::uint32_t e = 0; e < experts_; ++e)
+            current_counts_[layer][e] = std::max(current_counts_[layer][e], counts[e]);
     for (std::uint32_t e = 0; e < experts_; ++e) {
         if (counts[e] == 0U) continue;
         const double rate = weighted ? std::min(1.0, counts[e] / rows) : 1.0;
@@ -373,6 +378,11 @@ std::vector<Move> Planner::plan() const {
         double gain;
         bool free_slot;
     };
+    const auto current_count = [&](std::uint32_t l, std::uint32_t e) {
+        if (!cfg_.multirow_first) return 0U;
+        const auto n = current_counts_[l][e];
+        return n > 1U ? n : 0U;
+    };
     std::vector<Cand> all;
     for (std::uint32_t l = 0; l < layers_; ++l) {
         std::vector<std::uint32_t> cands, victims, free_slots;
@@ -384,6 +394,8 @@ std::vector<Move> Planner::plan() const {
             else if (used_[l][std::uint32_t(e)] == 0.0) victims.push_back(std::uint32_t(e));
         }
         std::sort(cands.begin(), cands.end(), [&](std::uint32_t a, std::uint32_t b) {
+            const auto ca = current_count(l, a), cb = current_count(l, b);
+            if (ca != cb) return ca > cb;
             return score_[l][a] != score_[l][b] ? score_[l][a] > score_[l][b] : a < b;
         });
         std::sort(victims.begin(), victims.end(), [&](std::uint32_t a, std::uint32_t b) {
@@ -398,19 +410,25 @@ std::vector<Move> Planner::plan() const {
             mv.expert = cands[ci++];
             all.push_back({mv, score_[l][mv.expert], true});
         }
-        for (std::size_t vi = 0; vi < victims.size() && ci < cands.size(); ++vi, ++ci) {
+        for (std::size_t vi = 0; vi < victims.size() && ci < cands.size(); ++ci) {
             const double gain = score_[l][cands[ci]] - score_[l][victims[vi]];  // uniform bytes within a layer
-            if (!(gain > cfg_.margin_reuses)) break;
+            if (!(gain > cfg_.margin_reuses)) {
+                if (!cfg_.multirow_first) break;
+                continue;
+            }
             Move mv;
             mv.layer = l;
             mv.slot = std::uint32_t(table_[l][victims[vi]]);
             mv.evict = victims[vi];
             mv.expert = cands[ci];
             all.push_back({mv, gain, false});
+            ++vi;
         }
     }
-    std::stable_sort(all.begin(), all.end(), [](const Cand& a, const Cand& b) {
+    std::stable_sort(all.begin(), all.end(), [&](const Cand& a, const Cand& b) {
         if (a.free_slot != b.free_slot) return a.free_slot;
+        const auto ca = current_count(a.mv.layer, a.mv.expert), cb = current_count(b.mv.layer, b.mv.expert);
+        if (ca != cb) return ca > cb;
         if (a.gain != b.gain) return a.gain > b.gain;
         if (a.mv.layer != b.mv.layer) return a.mv.layer < b.mv.layer;
         return a.mv.expert < b.mv.expert;

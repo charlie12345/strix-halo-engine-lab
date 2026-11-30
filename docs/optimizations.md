@@ -7633,5 +7633,6 @@ automatic selection.
 | `STRIX_CUDA_ENGRAM_PDL` | Ordered Engram lane-dot chain | CUDA PDL-capable image and the ordered projection route |
 | `STRIX_CUDA_MOE_NATIVE_MXFP8` | `grouped-mxfp8-w8a8-f32-v1` (FAST) | Native CUDA image, FAST grouped MoE and at least 32 rows on an MXFP8 layer |
 | `STRIX_CUDA_MOE_NVFP4_ROWS64` | 64-row W4A4 tile | Native CUDA W4A4 with an eligible row bound or mean and the incumbent tile request |
+| `STRIX_EXPERT_MULTIROW_FIRST` | Copy priority for experts used by multiple live rows | Qwen CUDA tiered between-step promotion with a live route histogram |
 | `STRIX_CPU_EXPERT_ATOMIC_DOORBELL` | Atomic generation wait in the expert pool | CPU routed expert executor |
 | `STRIX_CPU_EXPERT_READ_AHEAD` | Bounded cache hints from recent expert misses | CUDA tiered host-expert service |

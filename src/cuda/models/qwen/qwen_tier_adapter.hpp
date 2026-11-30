@@ -116,6 +116,7 @@ public:
         worker_ = std::make_unique<tiered::TierWorker>(*exchange_, std::move(host), *executor_);
         residency::PlannerConfig config;
         config.promotion_budget_bytes = in_.decision.promotion_budget_bytes;
+        config.multirow_first = multirow_first_;
         planner_ = std::make_unique<residency::Planner>(in_.model, S, config);
     }
     ~QwenTier() {
@@ -243,6 +244,7 @@ public:
                ",\"cpu_expert_prefetches\":" + std::to_string(st.prefetched) +
                ",\"cpu_isa\":\"" + executor_->isa() + "\",\"cpu_threads\":" + std::to_string(executor_->threads()) +
                (executor_->atomic_doorbell() ? ",\"cpu_doorbell\":\"atomic\"" : "") +
+               (multirow_first_ ? ",\"refill_order\":\"multirow-first\"" : "") +
                (row_weighted_refill_ ? ",\"refill_weight\":\"row-frequency\"" : "") +
                ",\"worker_failed\":" + (worker_->failed() ? "true" : "false") + "}";
     }
@@ -308,6 +310,7 @@ private:
     cudaStream_t stream_ = nullptr;
     cudaEvent_t event_ = nullptr;
     bool seeded_ = false;
+    const bool multirow_first_ = strix::env_flag_default_off("STRIX_EXPERT_MULTIROW_FIRST");
     const bool row_weighted_refill_ = strix::env_flag_default_off("STRIX_EXPERT_ROW_WEIGHTED_REFILL");
     double upload_ms_ = 0;
     std::uint64_t context_filled_ = 0;

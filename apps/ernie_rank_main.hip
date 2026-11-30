@@ -12,6 +12,7 @@
 // Prints per chat: prefill rows, TTFT, decode tok/s, ids and the count equal to EXPECT (host ids), and the seam
 // digest (sum / sum of squares of the FP32 seam rows of the first prompt window) on both ranks.
 #include "ernie/hip/rank_device.hpp"
+#include "strix/session/kv_form_matrix.hpp"
 #include "ernie/hip/dspark/ernie_dspark_binding.hpp"
 #include "core/sha256.hpp"
 #include "strix/ernie/pair_speculation.hpp"
@@ -599,6 +600,8 @@ int run(int argc, char** argv) {
 
 int main(int argc, char** argv) {
     try {
+        // --kv through the shared KV form registry (bf16 native; other forms refused with their table state).
+        (void)strix::session::kv_forms::bind_main(argc, argv, strix::session::kv_forms::Engine::ernie, strix::session::kv_forms::Backend::hip);
         return run(argc, argv);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "strix-ernie-rank: %s\n", e.what());

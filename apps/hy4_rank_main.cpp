@@ -13,6 +13,7 @@
 #include "hy4/hip/hy4_hip_forward.hpp"
 #include "hy4/hip/hy4_hip_plan.hpp"
 #include "hy4/hip/hy4_hip_prime.hpp"
+#include "strix/session/kv_form_matrix.hpp"
 #include "hy4/hip/hy4_hip_rows.hpp"
 #include "hy4/hy4_speculation.hpp"
 #include "device/hip_cost_identity.hpp"
@@ -1261,6 +1262,8 @@ int run(int argc, char** argv) {
 
 int main(int argc, char** argv) {
     try {
+        // --kv through the shared KV form registry (bf16 latent native; other forms refused with their table state).
+        (void)strix::session::kv_forms::bind_main(argc, argv, strix::session::kv_forms::Engine::hy4, strix::session::kv_forms::Backend::hip);
         return run(argc, argv);
     } catch (const std::exception& error) {
         std::cerr << "strix-hy4-rank: " << error.what() << "\n";

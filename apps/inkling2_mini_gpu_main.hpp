@@ -3,6 +3,7 @@
 #include "inkling2_mini_cli.hpp"
 #if defined(STRIX_INKLING2_MEDIA)
 #include "inkling2_mini_media.hpp"
+#include "strix/session/kv_form_matrix.hpp"
 #endif
 
 #include "inkling2/inkling2_mini_prefill_rows.hpp"
@@ -506,6 +507,12 @@ int main(int argc, char** argv) {
         return 2;
     }
     try {
+        // --kv through the shared KV form registry (bf16 native; other forms refused with their table state).
+#if defined(__HIPCC__)
+        (void)strix::session::kv_forms::bind_main(argc, argv, strix::session::kv_forms::Engine::inkling, strix::session::kv_forms::Backend::hip);
+#else
+        (void)strix::session::kv_forms::bind_main(argc, argv, strix::session::kv_forms::Engine::inkling, strix::session::kv_forms::Backend::cuda);
+#endif
         serve::SerialGenerationFamily family{
             executable, "Inkling 2 Mini", "MODEL.safetensors",
             kVocabulary, kOutputVocabulary, kMaxContext, kMiniEosToken,

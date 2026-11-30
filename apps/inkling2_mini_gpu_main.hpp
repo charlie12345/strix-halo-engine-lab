@@ -185,10 +185,10 @@ public:
     spec::VerifyTarget* verify_target() override { return &target_; }
 
     // A new request in the same load (the Q-gate runner): slot 0 and the step graph start fresh (the decoder's
-    // rewind), and the drafters' context restarts with the new sequence's taps.
+    // rewind, a new slot-0 sequence), and the drafters' context restarts with the new sequence's taps: DSpark on its
+    // own when start() sees the new sequence, DFlash here.
     bool rewind() override {
         decoder_.rewind();
-        if (drafter_) drafter_->restart_sequence();
         if (dflash_) dflash_->restart_sequence();
         prompt_ids_.clear();
         return true;

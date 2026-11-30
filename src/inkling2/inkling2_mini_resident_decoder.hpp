@@ -25,6 +25,7 @@
 #include "strix/logit_rows.hpp"
 #include "strix/serve/cohort_passes.hpp"
 #include "strix/serve/cycle_receipt.hpp"
+#include "strix/serve/fixed_kv_cohort.hpp"
 #include "strix/serve/prefill_group.hpp"
 #include "strix/session/embed_splice_device.hpp"
 #include "strix/session/linear_verify_step.hpp"

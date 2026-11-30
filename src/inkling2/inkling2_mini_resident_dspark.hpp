@@ -9,6 +9,7 @@
 #include "strix/spec/draft/pick_confidence.hpp"
 
 #include <memory>
+#include "strix/serve/cohort_decode.hpp"
 
 namespace strix::inkling2 {
 
@@ -122,6 +123,57 @@ public:
         active_taps_ = taps;
         controller_.start(anchor, position);
         return true;
+    }
+
+    // The round uses the same slot-specific block forwards and greedy heads as
+    // the single-slot drafter. Queue their compact replies on the shared stream
+    // and read the lane-ordered packet once after the final block.
+    void draft_slots(std::span<const serve::CohortProposal> lanes,
+                     std::vector<std::vector<std::uint32_t>>& proposals) {
+        round_offsets_.clear();
+        round_offsets_.reserve(lanes.size());
+        const std::size_t max_words = (max_drafts + 1U) * lanes.size();
+        if (!round_reply_ || round_reply_->span().size() < max_words) {
+            round_reply_ = std::make_unique<mini_gpu::Buffer<unsigned>>(max_words);
+        }
+        const auto& policy = controller_.policy();
+        std::size_t words = 0;
+        try {
+            for (const auto& lane : lanes) {
+                const auto count = std::min(lane.room, spec::max_drafts(policy, 0U));
+                if (count == 0U || lane.output != serve::CohortOutput::greedy ||
+                    lane.position > kMaxContext - D::block ||
+                    !start_slot(lane.lane, lane.pending, static_cast<std::uint32_t>(lane.position))) continue;
+                if (proposals.size() <= lane.lane) proposals.resize(std::size_t{lane.lane} + 1U);
+                spec::block_ids(policy, lane.pending, {}, count, round_ids_);
+                enqueue_block({round_ids_, lane.position, 0U, count}, false);
+                auto* const reply = round_reply_->data() + words;
+                mini_gpu::copy(reply, failure_.data(), sizeof(unsigned), mini_gpu::device_to_device, stream_);
+                mini_gpu::copy(reply + 1, picks_.data(), count * sizeof(std::uint32_t),
+                               mini_gpu::device_to_device, stream_);
+                round_offsets_.push_back({lane.lane, count, words});
+                words += 1U + count;
+            }
+            if (words == 0U) return;
+            round_host_.resize(words);
+            mini_gpu::copy(round_host_.data(), round_reply_->data(), words * sizeof(unsigned),
+                           mini_gpu::device_to_host, stream_);
+            mini_gpu::synchronize(stream_);
+            for (const auto& reply : round_offsets_) {
+                const auto ids = std::span(round_host_).subspan(reply.offset + 1U, reply.count);
+                if (round_host_[reply.offset] != 0U ||
+                    std::ranges::any_of(ids, [](unsigned id) { return id >= kOutputVocabulary; }))
+                    throw std::runtime_error("DSpark rejected non-finite round attention or proposal logits");
+            }
+            for (const auto& reply : round_offsets_) {
+                const auto ids = std::span(round_host_).subspan(reply.offset + 1U, reply.count);
+                proposals[reply.slot].assign(ids.begin(), ids.end());
+            }
+        } catch (...) {
+            failed_ = true;
+            try { mini_gpu::synchronize(stream_); } catch (...) {}
+            throw;
+        }
     }
 
     [[nodiscard]] bool failed() const noexcept { return failed_; }
@@ -247,7 +299,7 @@ private:
 #endif
     }
 
-    void enqueue_proposals(unsigned count, std::uint32_t anchor) {
+    void enqueue_proposals(unsigned count, std::uint32_t anchor, bool confidence) {
         using namespace core::markov_device;
         constexpr auto hidden_bytes = kHiddenWidth * sizeof(float);
         for (unsigned j = 0; j < count; ++j) {
@@ -275,16 +327,17 @@ private:
             project(latent_.data(), rank, 1U, folded_.data(), kOutputVocabulary, correction_.data(), false);
             transform(kOutputVocabulary, ComposeHead{scores, correction_.data(), bias_.data(), kLogitSoftcap});
             pick(scores, next);
-            // The pick's probability over its softcapped row: the confidence of the shared row prior.
-            transform(kConfidenceChunks, spec::pick_confidence::PickConfidencePartials{
-                scores, kOutputVocabulary, spec::pick_confidence::kChunk, pick_partials_.data()});
-            transform(1U, spec::pick_confidence::PickConfidence{scores, next, pick_partials_.data(), kOutputVocabulary,
-                                                                kConfidenceChunks, pick_confidence_.data() + j});
+            if (confidence) {
+                // The pick's probability over its softcapped row: the confidence of the shared row prior.
+                transform(kConfidenceChunks, spec::pick_confidence::PickConfidencePartials{
+                    scores, kOutputVocabulary, spec::pick_confidence::kChunk, pick_partials_.data()});
+                transform(1U, spec::pick_confidence::PickConfidence{scores, next, pick_partials_.data(),
+                    kOutputVocabulary, kConfidenceChunks, pick_confidence_.data() + j});
+            }
         }
     }
 
-    void forward(const spec::BlockRequest& request, std::vector<std::uint32_t>& proposals,
-                 std::vector<float>& confidence) {
+    void enqueue_block(const spec::BlockRequest& request, bool confidence) {
         const auto taps = active_taps_.empty() ? target_.committed_taps() : active_taps_;
         if (request.anchor_pos == 0U || request.anchor_pos != taps.size() / MiniDSparkTapPlan::width ||
             request.anchor_pos > kMaxContext - D::block || request.ids.size() != D::block || request.prefix != 0U ||
@@ -304,7 +357,12 @@ private:
         mini_dspark_device::rms(hidden_.data(), weights_.get("layers.0.input_layernorm.weight"), normalized_.data(),
                                 D::block, kHiddenWidth, stream_);
         for (unsigned layer = 0; layer < D::layers; ++layer) run_layer(layer, anchor);
-        enqueue_proposals(request.k, token);
+        enqueue_proposals(request.k, token, confidence);
+    }
+
+    void forward(const spec::BlockRequest& request, std::vector<std::uint32_t>& proposals,
+                 std::vector<float>& confidence) {
+        enqueue_block(request, true);
         proposals.resize(request.k);
         confidence.resize(request.k);
         mini_gpu::copy(proposals.data(), picks_.data(), request.k * sizeof(std::uint32_t), mini_gpu::device_to_host, stream_);
@@ -325,6 +383,14 @@ private:
         std::unique_ptr<MiniDSparkDeviceContext> state;
         std::uint64_t sequence = 0U;
     };
+    struct RoundReply {
+        unsigned slot, count;
+        std::size_t offset;
+    };
+    std::unique_ptr<mini_gpu::Buffer<unsigned>> round_reply_;
+    std::vector<unsigned> round_host_;
+    std::vector<RoundReply> round_offsets_;
+    std::vector<std::uint32_t> round_ids_;
     std::vector<SlotContext> slot_contexts_;
     std::uint64_t slot0_sequence_ = 0U;
     // The checkpoint's local layers use a block-anchored context window by default.

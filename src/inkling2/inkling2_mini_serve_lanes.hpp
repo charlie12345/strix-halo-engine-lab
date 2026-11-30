@@ -75,32 +75,22 @@ public:
             offer.probability.clear();
         }
         if (!round_drafts()) return;
-        for (const auto& lane : lanes) {
-            if (lane.output != serve::CohortOutput::greedy ||
-                !decoder_.cohort_draft_ready(lane.lane, lane.position)) continue;
-            if (round_proposals_.size() <= lane.lane) round_proposals_.resize(std::size_t{lane.lane} + 1U);
-            auto& offer = round_proposals_[lane.lane];
-            auto& ids = offer.ids;
-            try {
-                if (dspark_->start_slot(lane.lane, lane.pending, static_cast<std::uint32_t>(lane.position))) {
-                    dspark_->draft({}, lane.room, ids);
-                    if (price_round_drafts_ && !ids.empty()) {
-                        const auto confidence = dspark_->last_confidence();
-                        const auto usable = confidence.first(std::min(confidence.size(), ids.size()));
-                        offer.probability.assign(usable.begin(), usable.end());
-                    }
-                }
-                if (!ids.empty() && lane.lane != 0U && !reported_round_drafts_) {
+        try {
+            dspark_->draft_slots(lanes, round_proposals_, price_round_drafts_);
+            if (!reported_round_drafts_) {
+                for (const auto& lane : lanes) {
+                    if (lane.lane == 0U || lane.lane >= round_proposals_.size() ||
+                        round_proposals_[lane.lane].ids.empty()) continue;
                     reported_round_drafts_ = true;
                     std::fprintf(stderr, "Inkling %s mixed DSpark slot=%u position=%llu offered=%zu\n",
                                  kMiniBuildBackend == "hip" ? "HIP" : "CUDA", lane.lane,
-                                 static_cast<unsigned long long>(lane.position), ids.size());
+                                 static_cast<unsigned long long>(lane.position), round_proposals_[lane.lane].ids.size());
+                    break;
                 }
-            } catch (const std::runtime_error& error) {
-                round_declined_ = true;
-                std::fprintf(stderr, "Inkling mixed DSpark stopped: %s\n", error.what());
-                break;
             }
+        } catch (const std::runtime_error& error) {
+            round_declined_ = true;
+            std::fprintf(stderr, "Inkling mixed DSpark stopped: %s\n", error.what());
         }
     }
 
@@ -135,11 +125,7 @@ private:
     MiniResidentDecoder& decoder_;
     std::optional<MiniResidentDSpark> dspark_;
     std::optional<MiniResidentDFlash> dflash_;
-    struct RoundOffer {
-        std::vector<std::uint32_t> ids;
-        std::vector<double> probability;
-    };
-    std::vector<RoundOffer> round_proposals_;
+    std::vector<MiniResidentDSpark::RoundOffer> round_proposals_;
     const bool price_round_drafts_ = serve::mixed_row_cost_enabled();
     bool block_wins_ties_;
     bool round_declined_ = false;

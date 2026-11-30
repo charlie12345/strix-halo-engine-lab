@@ -743,6 +743,8 @@ void profile_parity() {
         // Exercise the measured single-slot cell and the multislot record geometry through the service factory.
         constexpr auto group_switch = "STRIX_INKLING_GROUP_TAPS_REFUSE";
         constexpr auto live_switch = "STRIX_SERVE_LANE_SPEC_MAX_LIVE";
+        constexpr auto mixed_switch = "STRIX_SERVE_MIXED_ROUNDS";
+        set_env(mixed_switch, nullptr);
         set_env(group_switch, nullptr);
         set_env(live_switch, nullptr);
         for (const auto* tier : {"exact", "fast"}) {
@@ -763,10 +765,20 @@ void profile_parity() {
                 require(packed, "the qualified HIP served route uses packed rows in both slot regimes");
                 const auto limit = mini::mini_serve_speculation_limit(*loaded, packed, offered);
                 const auto spec = mini::mini_served_lane_speculation(true, loaded->probe_loss, limit);
-                require(spec.enabled && spec.max_live == 1U && !spec.select_by_live,
-                        "C1 can speculate and C2+ uses plain cohort decode");
+                const auto admitted = std::min(offered, loaded->lane_max_live);
+                require(spec.enabled && spec.max_live == admitted && spec.select_by_live == (admitted > 1U),
+                        "the model's default bounds the admitted mixed regime");
+                set_env(mixed_switch, "0");
+                require(mini::mini_serve_speculation_limit(*loaded, packed, offered) == 1U,
+                        "the mixed off switch restores one-lane speculation");
+                set_env(mixed_switch, "1");
+                set_env(live_switch, "2");
+                require(mini::mini_serve_speculation_limit(*loaded, packed, offered) == std::min(offered, 2U),
+                        "an explicit mixed lane cap is applied before allocating slots");
+                set_env(live_switch, nullptr);
+                set_env(mixed_switch, nullptr);
                 mini::MiniGroupFacts group{.emits_first_route = loaded->served_cli_route, .decode_rows = offered,
-                                         .draft_taps = mini::mini_serve_group_refuses_draft_taps(limit)};
+                                         .draft_taps = mini::mini_serve_group_refuses_draft_taps(1U)};
                 const auto* reason = mini::mini_group_refusal(group);
                 require(slots == 1U ? reason && std::string_view(reason) == "one-slot" : reason == nullptr,
                         "HIP whole prompts can group with captured taps only when the slots allow a cohort");
@@ -937,14 +949,15 @@ void profile_parity() {
                 const auto lane = mini::mini_served_lane_speculation(
                     loaded->speculation, loaded->probe_loss, std::min(8U, loaded->lane_max_live));
                 require(loaded->speculation && loaded->probe_loss == mini::mini_probe_loss(hip) && lane.enabled &&
-                            lane.max_live == 1U && !lane.select_by_live && lane.max_rows == mini::kMiniMaxVerifyRows && lane.log &&
+                            lane.max_live == mini::mini_served_lane_max_live(hip, 8U) &&
+                            lane.select_by_live == (lane.max_live > 1U) && lane.max_rows == mini::kMiniMaxVerifyRows && lane.log &&
                             lane.max_draft_by_live == mini::mini_served_draft_by_live() &&
                             lane.probe_loss == loaded->probe_loss && !mini::mini_served_lane_speculation(false, 0.0, 8U).enabled,
-                        "an eight-slot HIP or CUDA server speculates only while one lane is live");
-                require(mini::mini_served_lane_max_live(hip, 64U) == 1U &&
+                        "an eight-slot HIP or CUDA server uses the model's admitted speculative width");
+                require(mini::mini_served_lane_max_live(hip, 64U) == std::min(64U, loaded->lane_max_live) &&
                             mini::mini_served_lane_max_live(hip, 1U) == 1U &&
                             loaded->lane_max_live == mini::mini_served_lane_max_live(hip, UINT32_MAX),
-                        "the serve factory binds the model's measured live-lane limit");
+                        "the serve factory binds the model's live-lane limit");
             }
         }
     }

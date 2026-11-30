@@ -253,23 +253,19 @@ serve::CohortConfig scheduling(const MiniServeOptions& opt, const MiniServeCohor
     if (opt.prompt_share) config.prompt_share = *opt.prompt_share;
     config.admission = opt.admission;
     config.admission_max_wait_ms = opt.admission_max_wait_ms;
-    const auto mixed_rows = backend.max_batch_verify_rows();
-    const bool mixed_rounds = opt.speculation && mixed_rows >= backend.rows_per_round() &&
-                              backend.max_window(0U) > 1U && serve::mixed_rounds_enabled();
-    // Keep the lone-request speculator; multiple live lanes use the shared round when mixed verify is admitted.
-    // Otherwise speculating lanes verify one after another: above the model's row for this backend the batched pass wins.
-    const auto spec_lanes = mixed_rounds ? 1U
-        : mini_serve_speculation_limit(opt, device.cohort_verify_matches_decode, backend.lanes());
-    config.lane_speculation =
-        mini_served_lane_speculation(opt.speculation && backend.max_window(0U) > 1U, opt.probe_loss, spec_lanes,
-                                     backend.max_window(0U));
-    // The shared planner prices each verified prefix. Budgeted mixed rounds use the full physical room;
-    // the by-live limit still applies to the established route and rounds with prompt riders.
+    const bool windows = opt.speculation && backend.max_window(0U) > 1U;
+    const bool mixed_rounds = windows && device.cohort_verify_matches_decode &&
+                              backend.max_batch_verify_rows() >= std::max(2U, backend.rows_per_round()) &&
+                              serve::mixed_rounds_enabled(opt.lane_max_live > 1U);
+    const auto spec_lanes = mixed_rounds
+        ? mini_serve_speculation_limit(opt, device.cohort_verify_matches_decode, backend.lanes()) : 1U;
+    config.lane_speculation = mini_served_lane_speculation(windows, opt.probe_loss, spec_lanes, backend.max_window(0U));
+    config.lane_speculation.batch_verify = mixed_rounds;
     if (mixed_rounds) {
-        config.context_draft = true;
+        config.context_draft = backend.device_drafts();
         config.price_mixed_rows = serve::mixed_row_cost_enabled();
         config.max_draft_by_live = mini_served_draft_by_live();
-        config.max_draft = std::min<std::uint32_t>(backend.max_window(0U) - 1U, 7U);
+        config.max_draft = backend.max_window(0U) - 1U;
     }
     return config;
 }

@@ -3,6 +3,7 @@
 #include "inkling2_mini_resident_route.hpp"
 #include "inkling2_mini_schedule.hpp"
 #include "inkling2_mini_weight_options.hpp"
+#include "strix/serve/fixed_kv_cohort.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/prefill_group.hpp"
@@ -117,10 +118,14 @@ inline unsigned mini_serve_lane_rows(const MiniServeOptions& opt) noexcept {
     return opt.lane_rows ? opt.lane_rows : kMiniServeLaneRows;
 }
 
-// A lane verify must have the round's row arithmetic before speculation can run in multi-lane rounds.
+// A mixed verify is admitted only when it matches the decode target. An
+// explicit mixed-round request can use the admitted cohort width when the
+// model's default is still one. Apply the server override before allocation.
 inline std::uint32_t mini_serve_speculation_limit(const MiniServeOptions& opt, bool verify_matches_decode,
-                                                  std::uint32_t lanes) noexcept {
-    return verify_matches_decode ? std::min(lanes, opt.lane_max_live) : 1U;
+                                                  std::uint32_t lanes) {
+    if (!verify_matches_decode || !serve::mixed_rounds_enabled(opt.lane_max_live > 1U)) return 1U;
+    const auto configured = opt.lane_max_live > 1U ? opt.lane_max_live : lanes;
+    return std::min(lanes, serve::lane_speculation_max_live(configured));
 }
 
 // Under the HIP lone-lane policy, a prompt group has at least two live lanes and does not need drafter taps.

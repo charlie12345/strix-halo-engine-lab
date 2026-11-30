@@ -51,6 +51,9 @@ public:
         return backend_->prefill_rows(transaction,tokens,hidden,taps);
     }
     bool prefill_batch_supported() const override { return backend_->prefill_batch_supported(); }
+    std::uint32_t prefill_batch_class(std::size_t rows, HiddenDemand hidden) const override {
+        return backend_->prefill_batch_class(rows, hidden);
+    }
     std::vector<PrefillRows> prefill_rows_batch(std::span<const PrefillItem> items, HiddenDemand hidden, bool taps) override {
         return backend_->prefill_rows_batch(items,hidden,taps);
     }

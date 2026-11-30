@@ -27,6 +27,9 @@ public:
     bool prefill_matches_decode() const override {return target_.prefill_matches_decode();}
     bool defer_prefill_draft_hidden() const override {return target_.defer_prefill_draft_hidden();}
     bool prefill_batch_supported() const override {return target_.prefill_batch_supported();}
+    std::uint32_t prefill_batch_class(std::size_t rows, HiddenDemand hidden) const override {
+        return target_.prefill_batch_class(rows, hidden);
+    }
     bool input_continuation_supported() const override {return target_.input_continuation_supported();}
     std::optional<std::uint64_t> native_turn_work_bound() const override {return target_.native_turn_work_bound();}
     std::unique_ptr<StreamState> create_stream() override {return target_.create_stream();}

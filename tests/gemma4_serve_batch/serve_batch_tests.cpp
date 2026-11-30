@@ -69,9 +69,10 @@ struct Backend final : e::Backend {
     std::uint32_t stop = 1;
     // A prefill whose rows differ from decode rows (as an FP32 prefill beside an int8-activation decode): prompt rows
     // it writes carry a salt into every later hash, so any change of which rows it writes changes the outputs.
-    bool same = true;
+    bool same = true, grouped_prefill = false;
     std::uint32_t salt = 0;
     std::atomic<std::uint64_t> passes{0}, max_rows{0};
+    std::size_t chunk_rows = 16;
     std::atomic<int> fail_in{-1}; // > 0: the fail_in-th next pass fails and poisons its streams
     std::uint32_t pick(std::uint64_t h) const { return h % 37 == 0 ? stop : words[h % words.size()]; }
     std::uint64_t row_hash(Txn& tx, std::uint64_t position, std::uint32_t token) const {
@@ -100,7 +101,8 @@ struct Backend final : e::Backend {
         }
         return f;
     }
-    std::size_t prefill_chunk_rows() const override { return 16; }
+    std::size_t prefill_chunk_rows() const override { return chunk_rows; }
+    bool prefill_batch_supported() const override { return grouped_prefill; }
     bool prefill_matches_decode() const override { return same; }
     e::PrefillRows prefill_rows(g::KvTxn& transaction, std::span<const std::uint32_t> tokens, g::HiddenDemand hidden,
                                 bool taps) override {
@@ -112,9 +114,41 @@ struct Backend final : e::Backend {
         if (hidden != g::HiddenDemand::none) rows.hidden.assign(tokens.size() * c.hidden, 0.0F);
         return rows;
     }
+    std::vector<e::PrefillRows> prefill_rows_batch(std::span<const e::PrefillItem> items, g::HiddenDemand hidden,
+                                                  bool taps) override {
+        std::vector<e::PrefillRows> results;
+        for (const auto& item : items) results.push_back(prefill_rows(*item.transaction, item.tokens, hidden, taps));
+        return results;
+    }
     const g::ModelConfig& config() const override { return c; }
     Json identity() const override { return Json::object(); }
 };
+void grouped_prompt_identity(Backend& backend) {
+    backend.chunk_rows = 64;
+    backend.same = false;
+    backend.salt = 0x40000000U;
+    backend.grouped_prefill = true;
+    e::Request first, second;
+    first.prompt.assign(31, backend.words[0]);
+    second.prompt.assign(34, backend.words[1]);
+    first.max_tokens = second.max_tokens = 8;
+    first.dflash = second.dflash = e::DraftMode::off;
+    e::Coordinator batch(backend), solo_a(backend), solo_b(backend);
+    batch.set_prefill_limit(1);
+    const auto a = batch.submit(first), b = batch.submit(second);
+    const auto ia = solo_a.submit(first), ib = solo_b.submit(second);
+    batch.run();
+    solo_a.run();
+    solo_b.run();
+    CHECK(batch.result(a).prefill_batched_calls == 1 && batch.result(b).prefill_batched_calls == 1);
+    CHECK(batch.result(a).ids == solo_a.result(ia).ids && batch.result(b).ids == solo_b.result(ib).ids);
+    CHECK(batch.snapshot(a)->state->digest() == solo_a.snapshot(ia)->state->digest());
+    CHECK(batch.snapshot(b)->state->digest() == solo_b.snapshot(ib)->state->digest());
+    backend.chunk_rows = 16;
+    backend.same = true;
+    backend.salt = 0;
+    backend.grouped_prefill = false;
+}
 class Writer final : public strix::serve::HttpResponseWriter {
 public:
     int status = 0;
@@ -224,6 +258,8 @@ int main(int argc, char** argv) {
         backend.c.hidden = 8; backend.c.vocab = std::uint32_t(tokenizer->vocab_size()); backend.c.max_positions = 4096;
         backend.words = tokenizer->encode(" the quick brown fox jumps over a lazy dog while seven small birds sing");
         CHECK(backend.words.size() > 8);
+        grouped_prompt_identity(backend);
+        backend.max_rows = 0;
         std::string long_text;
         for (int i = 0; i < 12; ++i) long_text += "Paragraph " + std::to_string(i) + " repeats a plain sentence about rivers and hills. ";
         const std::vector<Case> cases = {

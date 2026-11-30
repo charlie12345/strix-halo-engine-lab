@@ -2,6 +2,7 @@
 #include "strix/env_flags.hpp"
 #include "strix/model_content_hash.hpp"
 #include "strix/serve/engine.hpp"
+#include "strix/serve/prefill_group.hpp"
 #include "gemma4/prefill/prefill.hpp"
 
 #include <algorithm>
@@ -711,11 +712,10 @@ bool Coordinator::advance(std::span<const LaneAdvance> lanes, bool subset) {
             std::size_t cursor = prefill_cursor_, decoding = 0;
             for (const auto& p : slots_)
                 if (p->out.status == Status::running && p->prompt_processed+1 >= p->request.prompt.size()) ++decoding;
-            const bool batching = prefill_batch_enabled() && backend_.prefill_batch_supported();
             const bool defer_hidden = backend_.defer_prefill_draft_hidden();
-            // A pass's rows share the linears; where prefill and decode arithmetic differ, a segment of <= 8 rows
-            // would take another kernel than alone, so only longer segments share a call there.
-            const auto joinable = [&](std::size_t n) { return backend_.prefill_matches_decode() || n > 8; };
+            constexpr std::uint32_t solo_class = 1U;
+            const serve::PrefillGroupCapacity capacity{.rows = chunk, .member_rows = chunk, .rejected_class_mask = solo_class};
+            serve::PrefillGroupBudget group;
             for (std::size_t j = 0; j < slots_.size(); ++j) {
                 const auto i = (prefill_cursor_+j)%slots_.size();
                 auto& s = *slots_[i];
@@ -728,11 +728,15 @@ bool Coordinator::advance(std::span<const LaneAdvance> lanes, bool subset) {
                 // rows: otherwise where a chunk ends decides which prompt rows a decode pass writes (a short tail goes
                 // through forward_rows), so chunk ends stay those of the stream alone.
                 if (prefill_budget_ && decoding && backend_.prefill_matches_decode()) n = std::min(n,prefill_budget_);
-                std::size_t used = 0;
-                if (!calls.empty()) for (const auto& c : calls.back()) used += c.rows;
-                const bool join = batching && !calls.empty() && joinable(n) && joinable(calls.back().front().rows) && used+n <= chunk;
+                const auto route = prefill_batch_enabled() ? backend_.prefill_batch_class(n, demand(s)) : 0U;
+                const serve::GroupCandidate candidate{i, static_cast<std::uint32_t>(n), j,
+                    route == 0U ? solo_class : route << 1U};
+                const bool join = group.try_join(candidate, capacity);
                 if (!join && prefill_limit_ && calls.size() == prefill_limit_) { prefilled[i] = true; --rowed; continue; }
-                if (!join) calls.emplace_back();
+                if (!join) {
+                    calls.emplace_back();
+                    group = serve::PrefillGroupBudget(candidate, capacity);
+                }
                 auto tx = s.state->begin();
                 require(tx->frontier() == position, "prefill transaction frontier");
                 const auto hidden = prefill_liveness::prompt_chunk_hidden_demand(
@@ -767,12 +771,6 @@ bool Coordinator::advance(std::span<const LaneAdvance> lanes, bool subset) {
                         items.push_back({c.tx.get(),{s.request.prompt.data()+s.prompt_processed,c.rows}});
                     }
                     results = backend_.prefill_rows_batch(items,any_hidden,any_taps);
-                    if (results.empty())  // unsupported: the same chunks, one call each
-                        for (const auto& c : call) {
-                            const auto& s = *slots_[c.slot];
-                            results.push_back(backend_.prefill_rows(*c.tx,{s.request.prompt.data()+s.prompt_processed,c.rows},
-                                c.hidden,s.draft && s.draft->wants_taps()));
-                        }
                     require(results.size() == call.size(), "backend batched prefill returned another segment count");
                 } else {
                     const auto& s = *slots_[call.front().slot];

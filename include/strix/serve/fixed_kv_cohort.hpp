@@ -340,7 +340,7 @@ public:
                 if constexpr (!kWindows) throw std::logic_error("fixed KV cohort requires one decode row per lane");
                 if (group.rows == 0U || group.rows > max_window(group.lane) || !windows_.empty())
                     throw std::logic_error("fixed KV cohort: one verify window of at most max_slot_window() rows");
-                if (group.reads_scores && (!kStageWholeRound || group.rows != 1U))
+                if (group.reads_scores && (!whole_round_staged() || group.rows != 1U))
                     throw std::logic_error("fixed KV cohort: a verify window is greedy-only (no readable scores)");
                 windows_.push_back({group.lane, group.lane, static_cast<std::uint32_t>(offset), group.rows});
                 groups_.push_back(0U);
@@ -713,6 +713,8 @@ private:
         requires Decoder::stage_whole_round;
         { decoder.final_logits_supported() } -> std::convertible_to<bool>;
     };
+    // The same value as a run-time call: mixed conditions with lane state stay non-constant (MSVC C4127 under /WX).
+    [[nodiscard]] static bool whole_round_staged() noexcept { return kStageWholeRound; }
     static constexpr bool kPieces = requires(const Decoder& decoder) {
         { decoder.prefill_piece_rule() } -> std::convertible_to<PromptPieceRule>;
         { decoder.prefill_call_chunk_rows(std::uint64_t{}) } -> std::convertible_to<std::uint64_t>;
@@ -878,12 +880,12 @@ private:
                 throw std::logic_error("fixed KV cohort: a verify window of 1..max_slot_window() rows");
             if (offset + group.rows > tokens.size())
                 throw std::invalid_argument("fixed KV cohort: verify tokens do not match the groups");
-            if (!kStageWholeRound && group.rows == 1U && group.reads_scores) {
+            if (!whole_round_staged() && group.rows == 1U && group.reads_scores) {
                 window_.push_back(group.lane);
                 window_rows_.push_back(offset);
                 groups_.push_back(kOneRow);
             } else {
-                if (group.reads_scores && (!kStageWholeRound || group.rows != 1U))
+                if (group.reads_scores && (!whole_round_staged() || group.rows != 1U))
                     throw std::logic_error("fixed KV cohort: a verify window is greedy-only (no readable scores)");
                 groups_.push_back(static_cast<std::uint32_t>(windows_.size()));
                 windows_.push_back({group.lane, group.lane, static_cast<std::uint32_t>(offset), group.rows});

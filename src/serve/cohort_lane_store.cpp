@@ -65,7 +65,8 @@ session::Hooks CohortLaneStore::hooks() {
 
 bool CohortLaneStore::prompt_mode() const noexcept {
     const auto& p = retention_.policy;
-    return retention_.resident == CohortRetention::Resident::disabled && p.enabled && !p.completed_turns &&
+    return retention_.resident == CohortRetention::Resident::disabled && p.enabled &&
+           (!p.completed_turns || retention_.prefixes_with_turns) &&
            p.max_entries != 0U && (p.max_bytes != 0U || p.retain_one_oversize);
 }
 
@@ -178,7 +179,7 @@ std::uint64_t CohortLaneStore::admit(std::uint32_t lane, const CohortRequest& re
                 ++stats_.restore_declined;
             }
         }
-    } else if (prompt_mode()) {
+    } else if (!request.turn && prompt_mode()) {
         hit = cache_.lookup(prompt, retention_.identity);
     } else {
         return 0;  // nothing this request may restore: neither a hit nor a miss
@@ -234,7 +235,7 @@ std::shared_ptr<session::PrefixSnapshot> CohortLaneStore::capture(std::uint32_t 
 
 void CohortLaneStore::prompt_read(std::uint32_t lane, const CohortRequest& request,
                                   std::span<const std::uint32_t> committed) noexcept {
-    if (!request.retain || !prompt_mode() || !retention_.policy.store || committed.empty()) return;
+    if (!request.retain || request.turn || !prompt_mode() || !retention_.policy.store || committed.empty()) return;
     try {
         if (cache_.admit(capture(lane, committed))) ++stats_.checkpoints;
     } catch (...) {
@@ -269,7 +270,7 @@ void CohortLaneStore::retire(std::uint32_t lane, const CohortRequest& request,
                 } else {
                     ++stats_.turn_refused;
                 }
-            } else if (backend_.decode_rows_reusable() && prompt_mode()) {
+            } else if (backend_.decode_rows_reusable() && !request.turn && prompt_mode()) {
                 if (cache_.admit(capture(lane, committed))) ++stats_.terminal_kept;
             }
         }

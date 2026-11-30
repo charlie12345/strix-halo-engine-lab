@@ -14,7 +14,7 @@
 //   finished request's prompt + reply. A later prompt restores the longest retained prefix that leaves its last token.
 // - turn mode (policy.completed_turns true, a bounded LRU budget): a request naming a turn (CohortRequest::turn) that
 //   ends complete keeps its whole committed state, sealed with its turn metadata, and only a request naming the SAME
-//   conversation / template / topology restores it. Ordinary prompt prefixes are not kept in this mode.
+//   conversation / template / topology restores it. An owner can opt into ordinary prompt prefixes under the same budget.
 // Requests with reuse = false never restore; retain = false never capture.
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/session/kv.hpp"
@@ -45,6 +45,7 @@ struct CohortRetention {
     // The resident index is bounded by the number of lanes. The entry and byte budgets govern immutable snapshots.
     enum class Resident { disabled, prompt, conversation };
     Resident resident = Resident::disabled;
+    bool prefixes_with_turns = false;  // ordinary and named snapshots share the strict turn budget
 };
 
 struct CohortLaneStoreStats {

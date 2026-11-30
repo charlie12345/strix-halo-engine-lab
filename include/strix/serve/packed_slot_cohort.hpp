@@ -1,9 +1,11 @@
 #pragma once
 
 #include "strix/serve/cohort_decode.hpp"
+#include "strix/session/kv.hpp"
 #include "strix/session/slot_rows.hpp"
 
 #include <algorithm>
+#include <concepts>
 #include <cstddef>
 #include <limits>
 #include <stdexcept>
@@ -45,6 +47,12 @@ struct NoSlotDrafts {
 template <class Engine, class Drafts = NoSlotDrafts>
 class PackedSlotCohort final : public CohortBackend {
     static constexpr bool kDrafts = !std::is_same_v<Drafts, NoSlotDrafts>;
+    // The state hook is for a target-only engine. Device drafts need their
+    // own captured state and cannot use a target-only snapshot.
+    static constexpr bool kLaneState = !kDrafts && requires(Engine& engine, const session::RankState& state) {
+        { engine.capture_slot(std::uint32_t{}, std::uint32_t{}) } -> std::same_as<session::RankState>;
+        { engine.restore_slot(std::uint32_t{}, state, std::uint32_t{}) } -> std::same_as<bool>;
+    };
 
 public:
     template <class... DraftArgs>
@@ -201,6 +209,24 @@ public:
         if constexpr (kDrafts) return drafts_.lane_chain_arms(lane, anchor);
         else return CohortBackend::lane_chain_arms(lane, anchor, position);
     }
+    [[nodiscard]] bool lane_state_supported() const override { return kLaneState; }
+    [[nodiscard]] bool decode_rows_reusable() const override { return kLaneState; }
+    session::RankState capture_lane(std::uint32_t lane, std::uint64_t rows, LaneStatePurpose purpose) override {
+        if constexpr (kLaneState) {
+            if (rows == 0U || rows > context_) throw std::invalid_argument("invalid packed cohort capture frontier");
+            return engine_.capture_slot(lane, static_cast<std::uint32_t>(rows));
+        } else {
+            return CohortBackend::capture_lane(lane, rows, purpose);
+        }
+    }
+    bool restore_lane(std::uint32_t lane, const session::RankState& state, std::uint64_t rows) override {
+        if constexpr (kLaneState) {
+            return rows != 0U && rows <= context_ && engine_.restore_slot(lane, state, static_cast<std::uint32_t>(rows));
+        } else {
+            return CohortBackend::restore_lane(lane, state, rows);
+        }
+    }
+
     void release(std::uint32_t lane) override {
         starts_.at(lane) = kAbsent;
         engine_.release_slot(lane);

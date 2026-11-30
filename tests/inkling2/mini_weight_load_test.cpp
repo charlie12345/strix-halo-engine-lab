@@ -626,6 +626,45 @@ void test_block_arm_per_tier() {
     require(!quality.by_default && !quality.wins_ties, "a tier without a row: named only, no ties");
 }
 
+void test_dflash_binding() {
+    strix::spec::dflash::Config config{};
+    config.hidden = mini::kHiddenWidth;
+    config.heads = 32U;
+    config.kv_heads = 8U;
+    config.head_dim = 128U;
+    config.intermediate = 6912U;
+    config.layers = 5U;
+    config.window = 2048U;
+    config.block = 8U;
+    config.vocab = mini::kVocabulary;
+    config.mask_token = config.vocab - 1U;
+    config.conv_taps = 2U;
+    config.conv_group = 16U;
+    config.selector_top_k = 16U;
+    config.selector_rank = 256U;
+    config.target_layers.assign(mini::MiniDSparkTapPlan::visits.begin(), mini::MiniDSparkTapPlan::visits.end());
+    require(mini::mini_dflash_config_problem(config).empty(), "resident DFlash uses the ordered DSpark tap plane");
+    config.target_layers.back() = 47U;
+    require(!mini::mini_dflash_config_problem(config).empty(), "resident DFlash requires the final visit tap");
+    config.target_layers.back() = 48U;
+    config.selector_top_k = 17U;
+    require(!mini::mini_dflash_config_problem(config).empty(), "unsupported resident selector shape declines at load");
+
+    class Draft final : public strix::spec::ChainDrafter {
+        void draft(std::span<const std::uint32_t>, std::uint32_t, std::vector<std::uint32_t>&) override {}
+        void accept(std::span<const std::uint32_t>) override {}
+    };
+    Draft dspark, dflash;
+    for (const bool hip : {false, true}) {
+        const auto arms = mini::mini_draft_arms(&dspark, &dflash, true, hip);
+        const auto block = hip ? 1U : 0U, sidecar = 1U - block;
+        require(arms.size() == 3U && arms[block].chain == &dflash && arms[block].name == "dflash2" &&
+                arms[sidecar].chain == &dspark && arms[sidecar].name == "dspark" &&
+                arms.back().chain == nullptr && arms.back().name == "lookup",
+                "the shared selector receives both model drafters and lookup");
+    }
+}
+
 void test_drafter_resolver() {
     // ONE resolver for the command line and the server (inkling2_mini_drafters.hpp): the server asks it with nothing
     // named, exactly as a command line that names no drafter; the backend's default row decides the block drafter.
@@ -669,6 +708,10 @@ void test_drafter_resolver() {
     r = mini::mini_resolve_drafters({.speculating = true, .block_by_default = true}, ckpt, refuse, ok);
     require(!r.block.enabled() && r.block.source == DrafterSource::rejected && r.dspark.enabled(),
             "a refused block drafter is declined, the sidecar stays");
+    r = mini::mini_resolve_drafters({.speculating = true, .block_by_default = true},
+                                   ckpt, mini::mini_dflash_asset_problem, ok);
+    require(r.block.source == DrafterSource::rejected && r.dspark.enabled(),
+            "a malformed installed DFlash config declines before either backend allocates weights");
     r = mini::mini_resolve_drafters({.speculating = false, .block_by_default = true}, ckpt, ok, ok);
     require(!r.block.enabled() && !r.dspark.enabled(), "no speculation: no drafter");
     const auto sibling = root / "inkling2-mini-dflash2";
@@ -898,6 +941,7 @@ int main() {
         test_calibrated_row_speculation_admission();
         test_block_arm_per_tier();
         test_drafter_resolver();
+    test_dflash_binding();
         test_block_lead_per_backend();
         test_calibrated_pack_requires_complete_inventory();
         test_token_bytes();

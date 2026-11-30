@@ -3,7 +3,6 @@
 #include "inkling2_mini_cli.hpp"
 #if defined(STRIX_INKLING2_MEDIA)
 #include "inkling2_mini_media.hpp"
-#include "strix/session/kv_form_matrix.hpp"
 #endif
 
 #include "inkling2/inkling2_mini_prefill_rows.hpp"
@@ -21,6 +20,7 @@
 #include "strix/serve/scl_quality_lever.hpp"
 #include "strix/session/cli_output.hpp"
 #include "strix/session/embed_splice.hpp"
+#include "strix/session/kv_form_matrix.hpp"
 #include "strix/spec/drafter_source.hpp"
 #include "strix/spec/engine_target.hpp"
 
@@ -70,7 +70,7 @@ public:
         if (dspark) drafter_.emplace(decoder_, load.positions, dspark);
         // The block-diffusion drafter (--dflash DIR): the shared device forward over the same tap plane.
         if (dflash) {
-            if (auto problem = MiniDFlashTarget::problem(dflash); !problem.empty())
+            if (auto problem = mini_dflash_asset_problem(dflash); !problem.empty())
                 throw std::invalid_argument("--dflash " + std::string(dflash) + ": " + problem);
             dflash_ = std::make_unique<MiniResidentDFlash>(MiniDFlashTarget{decoder_}, dflash);
             std::cerr << "inkling2 drafter dflash block " << dflash_->config().block << " layers "
@@ -633,7 +633,7 @@ int main(int argc, char** argv) {
              .dspark_off = options.dspark_off,
              .speculating = may_draft,
              .block_by_default = block_by_default},
-            argv[1], [](const std::filesystem::path& dir) { return strix::inkling2::MiniDFlashTarget::problem(dir); },
+            argv[1], strix::inkling2::mini_dflash_asset_problem,
             [](const std::filesystem::path& file) {
                 return strix::inkling2::MiniDSparkDeviceWeights::sidecar_problem(file.string());
             });

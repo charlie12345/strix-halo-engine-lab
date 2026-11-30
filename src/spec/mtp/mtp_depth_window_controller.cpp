@@ -1,4 +1,5 @@
 #include "strix/spec/mtp/mtp_depth_window_controller.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/spec/verify/prefix_acceptance.hpp"
 #include "strix/spec/window_rate.hpp"
 #include <algorithm>
@@ -208,7 +209,7 @@ bool mtp_depth_controller_enabled() noexcept {
 }
 const char* mtp_depth_domain() {
     const char* v=std::getenv("STRIX_MTP_DOMAIN");
-    if(!v || !*v)v=std::getenv("STRIX_SPEC_CONTENT");
+    if(!v || !*v)v=strix::envcfg::text("STRIX_SPEC_CONTENT");
     if(!v || !*v)return "general";
     const std::string_view d=v;
     require(d=="general" || d=="code" || d=="math" || d=="prose" || d=="copy",

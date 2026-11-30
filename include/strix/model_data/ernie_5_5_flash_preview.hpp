@@ -141,6 +141,15 @@ inline constexpr std::string_view default_ = "exact";
 namespace exact {
 inline constexpr std::string_view levers = "exact";
 } // namespace exact
+namespace fast {
+inline constexpr std::string_view levers = "fast";
+} // namespace fast
+namespace native_resolution {
+inline constexpr std::string_view hip[] = {"implicit", "exact", "fast", "turbo"};
+} // namespace native_resolution
+namespace turbo {
+inline constexpr std::string_view levers = "turbo";
+} // namespace turbo
 } // namespace presets
 inline constexpr std::string_view schema = "strix-model/v1";
 namespace tokens {

@@ -1,4 +1,5 @@
 #include "strix/spec/selector/drafting.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/spec/draft/draft_depth.hpp"
 #include "strix/spec/verify/prefix_acceptance.hpp"
 
@@ -101,14 +102,14 @@ Arbiter::Arbiter(ArbiterConfig config) : config_(std::move(config)) {
     if (config_.mode == ArbiterMode::ChanceWindow) {
         config_.chance_window.validate(w.back());
     } else {
-        if (const char* policy = std::getenv("STRIX_SPEC_ADAPTIVE_DEPTH"); policy && *policy) {
+        if (const char* policy = envcfg::text("STRIX_SPEC_ADAPTIVE_DEPTH"); policy && *policy) {
             const std::string_view mode(policy);
             if (mode != "regime" && mode != "off")
                 throw std::invalid_argument("STRIX_SPEC_ADAPTIVE_DEPTH expects off or regime");
             config_.regime_acceptance = mode == "regime";
         }
         if (config_.regime_acceptance) {
-            if (const char* content = std::getenv("STRIX_SPEC_CONTENT"); content && *content)
+            if (const char* content = envcfg::text("STRIX_SPEC_CONTENT"); content && *content)
                 config_.default_content = draft_content(content);
             regime_models_.resize(content_names.size() * context_bins * 2U);
             select_model_regime({});

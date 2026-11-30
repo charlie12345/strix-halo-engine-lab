@@ -143,6 +143,8 @@ inline constexpr PrefillLever kPrefillLevers[] = {
     {"STRIX_DS41_HC_COLLAPSE_ONCE", PrefillLeverClass::cached},  // scheduling only (hc collapse site), same bits
     {"STRIX_DS41_HC_SITE", PrefillLeverClass::reload},
     {"STRIX_DS41_HC_SITE_FAST", PrefillLeverClass::cached},
+    {"STRIX_DS41_HIP_ATTN_FP16_RESIDUAL", PrefillLeverClass::reload},  // function-local static read once per process (FAST query-residual attention)
+    {"STRIX_DS41_HIP_INDEX_BF16", PrefillLeverClass::reload},  // function-local static read once per process (FAST bf16 tensor index scores)
     {"STRIX_DS41_HOST_EXCHANGE", PrefillLeverClass::reload},
     {"STRIX_DS41_IDX_CAND_FILTER", PrefillLeverClass::cached},
     {"STRIX_DS41_IDX_DIRECT", PrefillLeverClass::cached},

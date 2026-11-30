@@ -38,8 +38,7 @@ struct MiniServeOptions {
     bool served_cli_route = false;
     // Tail capacity of the admitted route (the command line's tail rule).
     unsigned prefill_tail = 0;
-    // Lane cap when --slots is omitted. A nonzero target lets the chunk ladder
-    // keep the CLI geometry when memory admits useful concurrency below that cap.
+    // Physical offer and expected concurrency of the automatic packed service.
     unsigned lane_rows = 0;
     unsigned lane_target = 0;
     // Held-back route: rows the decoder load retries at when the implicit chunk's device workspaces are refused
@@ -115,13 +114,13 @@ std::uint32_t mini_serve_kv_slots(Decoder& decoder, std::uint64_t free, std::uin
     return plan.slots;
 }
 
-// Lanes per batched forward: --slots, else, on the held-back served route, the cap it always had (an explicit
-// --prefill-rows, else 128 rows, context-clamped: lane_rows from resolve, the chunk for options built without it);
-// the admitted route reads the resolved cap and falls back to kMiniServeLaneRows.
+inline serve::CohortGeometry mini_serve_geometry(const MiniServeOptions& opt) noexcept {
+    const auto offered = opt.lane_rows ? opt.lane_rows : opt.served_cli_route ? kMiniServeLaneRows : opt.prefill_rows;
+    return serve::resolve_cohort_geometry(offered, opt.slots, opt.lane_target);
+}
+
 inline unsigned mini_serve_lane_rows(const MiniServeOptions& opt) noexcept {
-    if (opt.slots) return opt.slots;
-    if (!opt.served_cli_route) return opt.lane_rows ? opt.lane_rows : opt.prefill_rows;
-    return opt.lane_rows ? opt.lane_rows : kMiniServeLaneRows;
+    return mini_serve_geometry(opt).slot_cap;
 }
 
 // A mixed verify is admitted only when it matches the decode target. An
@@ -157,15 +156,15 @@ inline MiniServeWeightSelection mini_serve_decode_weights(const MiniServeOptions
                                                          bool hip, bool request_routing) {
     MiniServeWeightSelection selected;
     selected.options = opt.weight_options;
+    const bool request_route = hip && request_routing && opt.served_cli_route &&
+        (extent.lanes == 1U || opt.lane_target != 0U) && opt.tier != profile::Name::standard;
+    if (request_route) extent.lanes = 1U;  // the measured compact decode leg
     selected.instance = mini_decode_lowbit_head(selected.options, device, extent, run, hip);
-    if (!hip || !request_routing || !opt.served_cli_route || extent.lanes != 1U ||
-        selected.instance.lever == nullptr || mini_lowbit_head_explicit(selected.instance) ||
-        opt.tier == profile::Name::standard)
+    if (!request_route || selected.instance.lever == nullptr || mini_lowbit_head_explicit(selected.instance))
         return selected;
 
-    // The dual image belongs to the instance. Even when the reservation is larger than the timing band,
-    // a request within it uses the same image as the CLI. Only a one-slot instance can switch both images
-    // between requests without affecting another lane's live sequence.
+    // The dual image belongs to the instance. A lone request uses the CLI's
+    // band even when the reservation is larger. A wider decode uses BF16.
     if (!selected.options.governed_sp4) {
         selected.residency = profile::may_select(kMiniProfile, kMiniLowBitHead, "sp4t-attn", profile::Phase::decode,
             device, extent.context, extent.lanes, [&](std::uint64_t context, std::uint32_t lanes) {
@@ -179,6 +178,16 @@ inline MiniServeWeightSelection mini_serve_decode_weights(const MiniServeOptions
     }
     selected.per_request = selected.options.governed_sp4;
     return selected;
+}
+
+inline bool mini_serve_request_compact(MiniWeightOptions options, std::string_view device,
+                                       const MiniPromptExecution& run, const serve::CohortPrefillScope& request,
+                                       bool hip) {
+    if (request.live_lanes != 1U) return false;
+    const auto context = static_cast<std::uint32_t>(
+        std::min<std::uint64_t>(request.positions, std::numeric_limits<std::uint32_t>::max()));
+    mini_request_lowbit_head(options, device, run, request.prompt_rows, context, hip);
+    return options.governed_sp4;
 }
 
 // The served_route field of the startup and inspection lines: off, declined (requested, the backend does not run it)

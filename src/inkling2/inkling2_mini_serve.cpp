@@ -256,6 +256,7 @@ serve::CohortConfig scheduling(const MiniServeOptions& opt, const MiniServeCohor
     // The chunk the load admitted (the chunk ladder may keep a smaller one), never the requested one.
     auto config = mini_serve_scheduling(device.prefill_rows != 0U ? device.prefill_rows : opt.prefill_rows,
                                         backend.prompt_piece_rule(), device.mixed_service);
+    config.prompt_group_one_pass = opt.weight_options.tier.backend == "hip";
     if (opt.prefill_rows_decoding != 0U) {
         config.prompt_slice_decoding = opt.prefill_rows_decoding;
         serve::validate_prompt_pieces(config, backend.prompt_piece_rule(), config.prompt_slice);
@@ -428,6 +429,7 @@ void install_mini_service(serve::ServiceFactories& factories, MiniServeBackends 
             out << "backend " << resolved.backend << " context " << opt.context << " prefill_rows " << opt.prefill_rows
                 << " served_route " << mini_served_route_startup_field(opt)
                 << " slot_cap " << mini_serve_lane_rows(opt) << " slot_target " << opt.lane_target
+                << " chunk_slot_floor " << mini_serve_geometry(opt).chunk_slot_floor
                 << " queue_depth " << opt.queue_depth << " kv_budget_bytes " << opt.kv_bytes
                 << " profile " << mini_profile_name(opt.tier) << " speculation " << mini_served_speculation_name(opt);
             if (opt.conversation_cache_bytes != 0U)

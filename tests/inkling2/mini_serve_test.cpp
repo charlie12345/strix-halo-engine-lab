@@ -823,7 +823,7 @@ void profile_parity() {
         set_env(mixed_switch, nullptr);
         set_env(group_switch, nullptr);
         set_env(live_switch, nullptr);
-        for (const auto* tier : {"exact", "fast"}) {
+        for (const auto* tier : {"exact", "fast", "turbo"}) {
             for (const unsigned slots : {1U, 8U, 0U}) {
                 selection.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", "hip", "--profile", tier,
                                        "--context", slots == 0U ? "8192" : "4096"};
@@ -833,8 +833,8 @@ void profile_parity() {
                 require(service && loaded && loaded->slots == slots && loaded->served_cli_route && loaded->speculation,
                         "HIP serve resolves the requested slot regime with the CLI route and automatic speculation");
                 const auto offered = mini::mini_serve_lane_rows(*loaded);
-                require(offered == (slots != 0U ? slots : 16U) && loaded->lane_target == (slots ? 0U : 8U),
-                        "explicit slots are a hard cap and auto slots offer one physical pass");
+                require(offered == (slots != 0U ? slots : 8U) && loaded->lane_target == (slots ? 0U : 8U),
+                        "explicit slots set the cap and auto slots follow expected concurrency");
                 const bool packed = mini::mini_served_packed_decode(true, loaded->served_cli_route,
                                                                     loaded->packed_decode_flag,
                                                                     loaded->grouped_decode_flag);
@@ -870,19 +870,32 @@ void profile_parity() {
             }
         }
     }
-    for (const auto* cap : {"auto", "128"}) {
-        selection.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", "hip", "--profile", "fast",
+    for (const auto* tier : {"exact", "fast", "turbo"}) {
+        selection.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", "hip", "--profile", tier,
                                "--context", "8192", "--speculation", "off"};
-        if (std::string_view(cap) != "auto") selection.arguments.insert(selection.arguments.end(), {"--slots", cap});
-        loaded.reset();
         const auto service = factory->create(selection);
-        const auto native = parse_cli("fast", "hip", {"1", "--generate", "1", "--speculation", "off"});
-        const bool automatic = std::string_view(cap) == "auto";
-        require(service && loaded && loaded->served_cli_route &&
-                loaded->prefill_rows == mini::mini_prefill_schedule_from_env(true, native.tier.profile).chunk &&
-                mini::mini_serve_lane_rows(*loaded) == (automatic ? 16U : 128U) &&
-                loaded->lane_target == (automatic ? 8U : 0U),
-                "FAST HIP offers the CLI chunk for automatic concurrency and preserves explicit capacity");
+        const auto native = parse_cli(tier, "hip", {"1", "--generate", "1", "--speculation", "off"});
+        const auto native_chunk = mini::mini_prefill_schedule_from_env(true, native.tier.profile).chunk;
+        require(service && loaded && loaded->served_cli_route && loaded->prefill_rows == native_chunk &&
+                native_chunk == 8192U, "automatic HIP keeps the CLI prefill chunk in every profile");
+        const auto ladder = mini::mini_served_chunk_ladder(loaded->prefill_rows, loaded->prefill_fallback_rows);
+        const auto geometry = mini::mini_serve_geometry(*loaded);
+        for (const unsigned available : {0U, 1U, 3U, 12U}) {
+            std::ostringstream log;
+            const auto admitted = sv::load_with_chunk_ladder(ladder.view(), geometry.slot_cap, log,
+                [&](unsigned rows, bool) {
+                    const auto slots = rows == native_chunk ? available : 12U;
+                    return sv::ChunkAdmission<unsigned>{rows, std::min(slots, geometry.slot_cap)};
+                }, [&](unsigned) { return geometry.slot_cap; }, geometry.chunk_slot_floor);
+            require(admitted.chunk == (available ? native_chunk : 128U) &&
+                    admitted.slots == (available ? std::min(available, 8U) : 8U),
+                    "automatic HIP clips the reservation to memory and changes chunk only when no slot fits");
+        }
+        selection.arguments.insert(selection.arguments.end(), {"--slots", "128"});
+        require(factory->create(selection) && loaded, "create explicit-capacity HIP service");
+        const auto explicit_geometry = mini::mini_serve_geometry(*loaded);
+        require(explicit_geometry.slot_cap == 128U && explicit_geometry.chunk_slot_floor == 0U,
+                "explicit capacity preserves the original chunk admission rule");
     }
     {
         sample_capable = true;
@@ -1190,13 +1203,15 @@ void profile_parity() {
     for (const char* tier : {"exact", "fast", "turbo"}) {
         for (const auto* setting : {static_cast<const char*>(nullptr), "0", "sp4t-attn"}) {
             set_env("STRIX_INK_LOWBIT_HEAD", setting);
-            for (const auto* capacity : {"8192", "65536"}) {
+            for (const auto& [capacity, slots] : {std::pair{"8192", 0U}, std::pair{"8192", 1U},
+                                                  std::pair{"65536", 0U}, std::pair{"65536", 1U}}) {
                 selection.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", "hip", "--profile", tier,
-                                       "--context", capacity, "--slots", "1"};
+                                       "--context", capacity};
+                if (slots) selection.arguments.insert(selection.arguments.end(), {"--slots", "1"});
                 loaded.reset();
                 require(factory->create(selection) && loaded, "create Inkling server for SP4 request parity");
                 const mini::MiniPromptExecution run{"gfx1151 test product", loaded->context, 128U, "hip"};
-                const auto extent = mini::mini_serve_weight_extent(*loaded, 1U);
+                const auto extent = mini::mini_serve_weight_extent(*loaded, mini::mini_serve_lane_rows(*loaded));
                 const auto admitted = mini::mini_serve_decode_weights(*loaded, "gfx1151", extent, run, true, true);
                 const bool fast = std::string_view(tier) != "exact";
                 const bool automatic = setting == nullptr && fast;
@@ -1219,6 +1234,11 @@ void profile_parity() {
                                                                           positions, true);
                         require(served.value == request.value && served.status == request.status,
                                 "request receipts use the same resolver status in serving and CLI");
+                        require(mini::mini_serve_request_compact(loaded->weight_options, "gfx1151", run,
+                                    {positions - 64U, positions, true, 1U}, true) == cli.governed_sp4 &&
+                                !mini::mini_serve_request_compact(loaded->weight_options, "gfx1151", run,
+                                    {positions - 64U, positions, true, 2U}, true),
+                                "one live request matches CLI SP4 and multiple live requests use incumbent weights");
                     }
                     require(server.qualify == cli.qualify && server.governed_sp4 == cli.governed_sp4,
                             "serving and CLI use the same effective image across both candidate edges");
@@ -1514,12 +1534,12 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
             const bool automatic = hip_backend && !shape.slots && !shape.prefill_rows;
             const unsigned lanes = shape.slots.value_or(0U) != 0U ? *shape.slots
                                    : shape.prefill_rows                ? chunk
-                                   : automatic                        ? 16U
+                                   : automatic                        ? 8U
                                                                       : mini::kMiniServeLaneRows;
             const auto rule = mini::mini_prefill_piece_rule(hip_backend, true);
             // The chunk ladder: an implicit chunk keeps the held-back ladder (HIP: the held-back 128 rows; CUDA: the
             // command line's fallback rows, then 128), whose smaller candidates run the held-back route (the lever runs
-            // at the command line's chunk only). The automatic HIP plan keeps the larger chunk at its slot target.
+            // at the command line's chunk only). The automatic HIP plan keeps the larger chunk if one slot fits.
             const unsigned fallback = shape.prefill_rows ? 0U
                 : hip_backend ? 128U
                 : mini::mini_cli_prefill_fallback_rows(mini::MiniPrefillBackend::cuda, options.tier);
@@ -1618,8 +1638,13 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
         if (rc != 0) throw std::runtime_error(error.str());
         require(!created, "Inkling profile inspection should run without device work");
         const bool hip = std::string_view(backend) == "hip";
+        const char* route_env = std::getenv("STRIX_INK_SERVED_CLI_ROUTE");
+        const bool route_on = cli_route || route_env == nullptr || std::string_view(route_env) != "0";
+        const bool automatic = route_on && !shape.prefill_rows && !shape.slots &&
+                               (!shape.context || *shape.context >= 175U);
         const auto expected = qualify_q8 ? "weight_storage gguf.q8_0@1 weight_status unqualified" :
-            hip && shape.slots == 1U ? "weight_status pending-device" : "weight_storage plain.bf16@1 weight_status pending";
+            hip && (shape.slots == 1U || automatic) ? "weight_status pending-device"
+                                                   : "weight_storage plain.bf16@1 weight_status pending";
         // The weight plan line is the FAST plan; the other tiers run the same wiring with their own plan.
         if (tier_name != "fast") return;
         require(out.str().find(expected) != std::string::npos, "inspection weight plan differs from CLI plan");

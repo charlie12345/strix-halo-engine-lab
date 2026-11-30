@@ -232,10 +232,13 @@ SerialGreedyRequestResult run_block_continuation(const SerialTokenContinuationRe
     std::vector<std::uint32_t> ready;
     std::size_t cursor{};
     bool started = false;
+    const auto eos = request.stop_on_eos ? std::optional(request.eos_token_id) : std::nullopt;
     // Reuse the serial request's budget, EOS and output contract. A verified
     // block queues only outputs the serial driver can consume in this request.
     return execute_serial_token_continuation(request, [&](std::uint32_t input, std::uint64_t position) {
         if (!started) {
+            ready.reserve(static_cast<std::size_t>(std::min({request.max_new_tokens - 1U,
+                request.context_capacity - position, std::uint64_t{max_rows}})));
             commit(prompt);
             commit(std::span<const std::uint32_t>(&input, 1U));
             speculator.start(input);
@@ -247,7 +250,7 @@ SerialGreedyRequestResult run_block_continuation(const SerialTokenContinuationRe
                 request.context_capacity - position, std::uint64_t{max_rows}}));
             ready.clear();
             cursor = 0;
-            const auto record = speculator.step(ready, {room, room, position, 0U, request.eos_token_id});
+            const auto record = speculator.step(ready, {room, room, position, 0U, eos});
             if (record.emitted == 0U || ready.size() > room)
                 throw std::logic_error("block continuation produced an invalid window");
         }

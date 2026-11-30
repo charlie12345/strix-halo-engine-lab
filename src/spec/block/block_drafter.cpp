@@ -577,7 +577,8 @@ StepRecord BlockSpeculator::step(std::vector<std::uint32_t>& out, const StepPara
     if (sampled) ++sampled_steps_;
     if (p.tree_rows != 0) ++tree_steps_;
     std::uint32_t accepted = 0;
-    std::vector<std::uint32_t> emitted;
+    std::vector<std::uint32_t> tree_emitted;
+    std::span<const std::uint32_t> emitted;
     double verify_ms = 0.0;
     if (block.siblings == 0) {  // linear block: the original rows and commit, bitwise
         rows_.assign(1, anchor_);
@@ -604,8 +605,8 @@ StepRecord BlockSpeculator::step(std::vector<std::uint32_t>& out, const StepPara
         accepted = static_cast<std::uint32_t>(matches);
         target_.commit(accepted + 1);
         verify_ms = drafter_->now_ms() - t0;
-        emitted.assign(block.drafts.begin(), block.drafts.begin() + accepted);
-        emitted.push_back(greedy_[accepted]);
+        // The accepted drafts are equal to the target picks by construction.
+        emitted = std::span(greedy_).first(accepted + 1U);
         drafter_->observe(block, accepted, verify_ms, emitted, params.context);
         if (arms_) arms_->end_pass(arm, emitted, arms_->now_ms() - pass_t0);
     } else {
@@ -618,7 +619,8 @@ StepRecord BlockSpeculator::step(std::vector<std::uint32_t>& out, const StepPara
         target_.commit_path(acc.path);
         verify_ms = drafter_->now_ms() - t0;
         accepted = acc.main;
-        emitted = std::move(acc.emitted);
+        tree_emitted = std::move(acc.emitted);
+        emitted = tree_emitted;
         r.sibling_taken = acc.sibling;
         drafter_->observe(block, accepted, verify_ms, emitted, params.context, acc.path);
         if (arms_) arms_->end_pass(arm, emitted, arms_->now_ms() - pass_t0, acc.path);

@@ -20,6 +20,40 @@ inherited environment, commands, working directories and unmodified output bytes
 The output directory must not already exist. Relative paths resolve against the
 launcher's current directory, except a command's argv paths use its optional `cwd`.
 
+## Served prefix-cache A/B
+
+Use [serve_turns.py](../serve_turns.py) for a two-turn HTTP chat on each fresh
+server. Turn two sends the original user message, the actual assistant reply
+(including any streamed reasoning), and the next user message. The client times
+the first nonempty content or reasoning delta and records the server's prefill
+time and reused token count when available.
+
+Start the cache-off server with your engine's normal options and run the first
+capture. Restart the server and any peer ranks with the cache-on switch, keeping
+the model, profile and capacity fixed, then run the second capture.
+
+```sh
+python3 tools/serve_turns.py capture --url http://127.0.0.1:8080 \
+  --prompt-file prompt.txt --follow-up-file follow-up.txt --out off
+python3 tools/serve_turns.py capture --url http://127.0.0.1:8080 \
+  --prompt-file prompt.txt --follow-up-file follow-up.txt --out on
+python3 tools/serve_turns.py compare --off off/serve-turns.json \
+  --on on/serve-turns.json --require-hit
+```
+
+For interleaved repeats, pass all off receipts to `--off` and all on receipts to
+`--on`. The report includes each TTFT and the median per turn and arm. It checks
+identical request bodies and complete ordered token IDs on both turns. With
+`--require-hit`, every cache-on follow-up must report reuse. A reported hit on
+turn one or in the cache-off arm fails the cold control. Logit and state equality
+are covered by the engine-specific gates.
+
+The client also works with [serve-decode.sh](../../scripts/bench/common/serve-decode.sh)
+via `--client-cmd 'python3 tools/serve_turns.py capture --prompt-file /path/to/first.txt --follow-up-file /path/to/second.txt'`
+from the repository root. It takes the URL and output directory from `KIT_URL`
+and `KIT_RUN_DIR` and writes `client-result.json` for the runner. Pass the same
+unrelated `--warmup-file` in each arm to discard the first request after load.
+
 ## Job schema: `strix-gate/v1`
 
 The complete executable example is [example-job.json](example-job.json).

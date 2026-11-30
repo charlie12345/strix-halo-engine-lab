@@ -1049,6 +1049,9 @@ if(BUILD_TESTING)
         # Bench kit receipts: request / prefill / decode windows and the shared rejection gates.
         add_test(NAME strix-bench-receipt-window-tests COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover
             -s "${CMAKE_CURRENT_SOURCE_DIR}/scripts/bench/tests" -p test_request_window.py)
+        add_test(NAME strix-served-turns-host-tests COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover
+            -s "${CMAKE_CURRENT_SOURCE_DIR}/scripts/bench/tests" -p test_serve_turns.py)
+        set_tests_properties(strix-served-turns-host-tests PROPERTIES TIMEOUT 30)
         add_test(NAME strix-bench-host-preflight-tests COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover
             -s "${CMAKE_CURRENT_SOURCE_DIR}/scripts/bench/tests" -p test_host_preflight.py)
     endif()

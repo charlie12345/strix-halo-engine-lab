@@ -111,7 +111,7 @@ void test_controller_planes() {
 // The engine resolves the W4A4 row: an unbound table would ignore STRIX_INK_MOE_W4A4 at every prompt length.
 void test_row() {
     require(mini::kMiniProfile.table.size() == mini::kMiniLevers.size(), "Inkling lever table bound to the engine");
-    require(mini::kMiniProfile.table.size() == 24U, "existing levers and four integer measurement rows");
+    require(mini::kMiniProfile.table.size() == 25U, "existing levers, four integer measurement rows and the dense A4W4 row");
     require(mini::kMiniLevers[11].name == mini::kMiniVisionRecipe, "image recipe sits before the block-candidate row");
     require(mini::kMiniLevers[12].name == strix::spec::kBlockDraftLever.name &&
                 mini::kMiniLevers[13].name == strix::weight::kAttentionHeadSP4Lever.name &&

@@ -1,4 +1,5 @@
 #include "inkling2_mini_serve.hpp"
+#include "strix/session/speculation_default.hpp"
 #include "inkling2_mini_config.hpp"
 #include "inkling2_mini_schedule.hpp"
 
@@ -46,6 +47,7 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     const auto& args = selection.arguments;
     std::optional<unsigned> explicit_rows;  // --prefill-rows
     std::optional<bool> explicit_speculation;  // --speculation off|auto
+    bool no_mtp = false;
     bool decode_by_slots = false;             // --decode-by-slots
     std::string scl_text;                      // --scl off|on|on:key=value,...
     for (std::size_t i = 0; i < args.size(); ++i) {
@@ -56,6 +58,10 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
             return args[i];
         };
         if (parse_mini_weight_option(out.weight_options, name, next, true)) continue;
+        if (session::speculation_opt_out_argument(name)) {
+            no_mtp = true;
+            continue;
+        }
         if (name == "--decode-by-slots") {
             decode_by_slots = true;
             continue;
@@ -154,6 +160,7 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     if (out.scl.on)
         std::cerr << "strix-scl/v1 requested on effective off (the served cohort binds no SCL epilogue; the command "
                      "line's serial decode does)\n";
+    if (no_mtp || session::speculation_environment_requested_off()) explicit_speculation = false;
     out.speculation_policy = mini_speculation_policy(explicit_speculation.value_or(mini_speculation(resolution)),
                                                      explicit_speculation.has_value(), out.weight_options.lowbit_turbo);
     out.weight_options.lowbit_turbo = out.speculation_policy.lowbit;
@@ -194,6 +201,12 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
                                        std::cerr);
     if (hip_tall_chunk) schedule.chunk = mini_prefill_schedule(hip, out.tier).chunk;
     out.prefill_rows = std::min(explicit_rows.value_or(schedule.chunk), out.context);
+    if (!explicit_rows && out.slots == 0U && hip && out.served_cli_route &&
+        out.tier == profile::Name::fast && out.context >= 4096U && out.context <= 8192U) {
+        // Offer the fixed Halo cohort width to the chunk ladder. A memory-maximal lane cap at 8K
+        // made it reject the CLI chunk in favour of a 128-row prefill.
+        out.lane_rows = 8U;
+    }
     if (!out.served_cli_route) {
         // Held-back route: the lane cap stays the incumbent one (an explicit --prefill-rows, else 128 rows, clamped),
         // whatever chunk the schedule took; an implicit chunk retries at the command line's fallback rows when its
@@ -376,7 +389,7 @@ void install_mini_service(serve::ServiceFactories& factories, MiniServeBackends 
             const auto& opt = resolved.options;
             out << "backend " << resolved.backend << " context " << opt.context << " prefill_rows " << opt.prefill_rows
                 << " served_route " << mini_served_route_startup_field(opt)
-                << " slot_cap " << opt.slots << " queue_depth " << opt.queue_depth << " kv_budget_bytes " << opt.kv_bytes
+                << " slot_cap " << mini_serve_lane_rows(opt) << " queue_depth " << opt.queue_depth << " kv_budget_bytes " << opt.kv_bytes
                 << " profile " << mini_profile_name(opt.tier) << " speculation " << mini_served_speculation_name(opt);
             const auto backend = resolved.backend == "hip" ? weight::Backend::hip : weight::Backend::cuda;
             // Without a device the plan is exact unless a full row (gate + gain) of this backend could select for this

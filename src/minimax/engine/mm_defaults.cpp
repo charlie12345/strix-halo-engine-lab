@@ -513,6 +513,7 @@ Cli parse_cli(const std::string& app, const std::vector<std::string>& args) {
     } else {
         i = 1;  // MODEL_DIR [options]
     }
+    bool no_mtp = false;
     for (; i < args.size(); ++i) {
         const std::string& a = args[i];
         const bool has = i + 1 < args.size();
@@ -520,7 +521,7 @@ Cli parse_cli(const std::string& app, const std::vector<std::string>& args) {
             if (!has) throw std::invalid_argument("--dspark-prior requires a version");
             c.dspark_prior = dspark::prior_name(dspark::parse_prior(args[++i].c_str()));
         } else if (strix::session::speculation_opt_out_argument(a) && app == "serve") {
-            if (c.dspark_mode.empty()) c.dspark_mode = "off";  // an explicit --dspark-mode wins
+            no_mtp = true;
         } else if (a == "--dspark-mode" && app == "serve") {
             if (!has) throw std::invalid_argument("--dspark-mode requires off | auto | on");
             c.dspark_mode = dspark::mode_name(dspark::parse_mode(args[++i]));
@@ -529,6 +530,7 @@ Cli parse_cli(const std::string& app, const std::vector<std::string>& args) {
         else if (a == "--max-rows" && has) c.max_rows = static_cast<std::uint32_t>(std::stoul(args[++i]));
         else if (a == "--transport" && has && app == "serve") c.transport = args[++i];
     }
+    if (no_mtp) c.dspark_mode = "off";
     return c;
 }
 
@@ -755,7 +757,8 @@ std::string effective_config(const Cli& cli, const Lookup& env) {
     o << "dspark.prior=" << dspark::prior_name(prior) << "\n";
     if (cli.app == "serve") {
         const auto policy = serve_policy(env);
-        std::string mode = cli.dspark_mode;
+        std::string mode = strix::session::speculation_environment_off(env(strix::session::speculation_environment))
+            ? "off" : cli.dspark_mode;
         if (mode.empty()) for (const auto& r : resolve(env))
             if (std::strcmp(r.item->env, "STRIX_MM_SERVE_DSPARK") == 0) mode = r.value;
         const auto requested = dspark::parse_mode(mode);
@@ -825,9 +828,6 @@ bool print_or_apply(const std::string& app, int argc, char** argv) {
             (void)export_env(flag.second, argv[++i], 1); break;
         }
     }
-    // shared opt-out: DSpark off unless STRIX_MM_SERVE_DSPARK is set (must precede apply(), which exports the default)
-    if (app == "serve" && strix::session::speculation_environment_off(process_env(strix::session::speculation_environment)))
-        (void)export_env("STRIX_MM_SERVE_DSPARK", "0", 0);
     // Product profile 'fast' = the qualified FAST bundle mm-fast-pf-v2: nothing is exported here; every reader (the
     // engine, the cache identity, the rank agreement, this printing) resolves it from STRIX_MM_PRODUCT_PROFILE through
     // prefill_policy() (fast_profile_selects_bundle + fast_profile::profile_switch).

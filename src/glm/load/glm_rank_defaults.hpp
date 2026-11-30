@@ -538,8 +538,7 @@ inline Effective resolve(const Request& r, const EnvGet& env, const ModelFacts& 
         if (std::string(v) != "0" && std::string(v) != "1") throw std::invalid_argument("STRIX_GLM_MTP_SPEC=0|1");
         requested = std::string(v) == "1";
     }
-    // shared opt-out: plain decode unless an engine switch was given
-    if (!requested && (r.no_mtp || strix::session::speculation_environment_off(env(strix::session::speculation_environment))))
+    if (r.no_mtp || strix::session::speculation_environment_off(env(strix::session::speculation_environment)))
         requested = false;
     const bool normal_decode = r.decode && !r.reference_gate && !r.mem_plan && r.idcheck == 0;
     const std::string requested_prefill = r.prefill.value_or(env("STRIX_GLM_PREFILL") ? env("STRIX_GLM_PREFILL") : "auto");

@@ -4885,6 +4885,10 @@ int main(int argc, char** argv) try {
     (void)tp_set;
     if (a.model.empty()) throw std::invalid_argument("usage: strix-deepseek41-serve MODEL.gguf --rank R --transport T | --group-manifest FILE | --describe-json | --deploy FILE|auto [--deploy-check]");
     if (!a.manifest.empty()) apply_manifest(a);
+    if (a.no_spec || strix::session::speculation_environment_requested_off()) {
+        a.dspark.clear();
+        a.no_spec = true;
+    }
     if (a.deploy_check && a.deploy.empty()) a.deploy = "auto";
     // Vision's retained host data and lazy device peaks are not in either admission estimate yet.
     // Refuse before deployment preparation and before rank 1 clears its --vision flag.
@@ -4904,7 +4908,6 @@ int main(int argc, char** argv) try {
         const char* baseline = strix::envcfg::text("STRIX_DS41_BASELINE");
         a.copy_windows = a.dspark.empty() && !a.no_spec && a.slots <= strix::ds41::dspark::BatchWindowController::max_requests &&
             !a.prefix_session && (!baseline || !*baseline || baseline[0] == '0') &&
-            !strix::session::speculation_environment_off(strix::envcfg::text(strix::session::speculation_environment)) &&
             !strix::session::speculation_environment_off(strix::envcfg::text("STRIX_DS41_LOOKUP")) &&
             strix::deepseek41::pair_defaults::resolve_dspark_settings().arbiter;
     }

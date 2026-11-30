@@ -587,6 +587,15 @@ void profile_parity() {
                     "the CLI and server receipts report the same explicit tier and served speculation off");
         }
     }
+    {
+        set_env("STRIX_MTP", "0");
+        selection.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", "hip", "--profile", "fast",
+                               "--speculation", "auto"};
+        const auto service = factory->create(selection);
+        require(service && loaded && !loaded->speculation,
+                "the shared environment switch overrides Inkling's explicit automatic mode");
+        set_env("STRIX_MTP", nullptr);
+    }
     set_cli_route_env(nullptr);
     {
         // Exercise the measured single-slot cell and the multislot record geometry through the service factory.
@@ -604,7 +613,7 @@ void profile_parity() {
                 require(service && loaded && loaded->slots == slots && loaded->served_cli_route && loaded->speculation,
                         "HIP serve resolves the requested slot regime with the CLI route and automatic speculation");
                 const auto offered = mini::mini_serve_lane_rows(*loaded);
-                require(offered == (slots != 0U ? slots : 128U),
+                require(offered == (slots != 0U ? slots : std::string_view(tier) == "fast" ? 8U : 128U),
                         "explicit slots are a hard cap and omitted slots offer the automatic cap");
                 const bool packed = mini::mini_served_packed_decode(true, loaded->served_cli_route,
                                                                     loaded->packed_decode_flag,
@@ -1152,7 +1161,8 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
             const unsigned chunk = std::min(shape.prefill_rows.value_or(cli.chunk), context);
             const unsigned lanes = shape.slots.value_or(0U) != 0U ? *shape.slots
                                    : shape.prefill_rows                ? chunk
-                                                                       : mini::kMiniServeLaneRows;
+                                                                       : hip_backend && options.tier == strix::profile::Name::fast &&
+                                         context >= 4096U && context <= 8192U ? 8U : mini::kMiniServeLaneRows;
             const auto rule = mini::mini_prefill_piece_rule(hip_backend, true);
             // The chunk ladder: an implicit chunk keeps the held-back ladder (HIP: the held-back 128 rows; CUDA: the
             // command line's fallback rows, then 128), whose smaller candidates run the held-back route (the lever runs

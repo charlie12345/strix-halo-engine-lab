@@ -1,4 +1,5 @@
 #include "strix/serve/serial_generation_cli.hpp"
+#include "strix/session/speculation_default.hpp"
 
 #include "strix/profile/decline.hpp"
 #include "strix/quality/scl_decode.hpp"
@@ -413,7 +414,7 @@ SerialGenerationOptions parse_serial_generation_cli(int argc, char** argv, const
                                                     const SerialCliOption& extra) {
     SerialGenerationOptions options;
     options.sampler_options = validate_sampling_startup_environment();
-    bool grouped_decode = false;
+    bool grouped_decode = false, no_mtp = false;
     options.prefill_chunk = family.default_prefill_chunk;
     if (family.supports_speculation) options.speculation = family.default_speculation;
     std::optional<float> temperature;
@@ -439,6 +440,7 @@ SerialGenerationOptions parse_serial_generation_cli(int argc, char** argv, const
         else if (argument == "--qgate-think-end") qgate.think_end = value();
         else if (argument == "--qgate-routes") qgate.routes = value();
         else if (argument == "--qgate-dry") qgate.dry = "1";
+        else if (family.supports_speculation && session::speculation_opt_out_argument(argument)) no_mtp = true;
         else if (family.supports_speculation && argument == "--speculation") {
             options.speculation_requested = true;
             const std::string_view mode(value());
@@ -474,6 +476,10 @@ SerialGenerationOptions parse_serial_generation_cli(int argc, char** argv, const
         } else {
             options.prompt.push_back(core::parse_u32(argument));
         }
+    }
+    if (family.supports_speculation && (no_mtp || session::speculation_environment_requested_off())) {
+        options.speculation = CliSpeculation::off;
+        options.speculation_requested = true;
     }
     const unsigned inputs = static_cast<unsigned>(!options.prompt.empty()) +
         static_cast<unsigned>(options.text != nullptr) + static_cast<unsigned>(options.messages != nullptr) +

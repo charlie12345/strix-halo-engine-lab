@@ -304,7 +304,7 @@ int main(int argc, char** argv) try {
     // The promotion scope (pack content identity, route, ranks): read once, only when this run spells the promotion key.
     const bool promotion_wanted = !inspect && q::hip_profile::promotion_key_wanted(q::hip_profile::App::spec);
     const auto promotion = strix::profile::promotion_scope(promotion_wanted, device_product, model, "cli", 1U);
-    const auto prefill_run = q::hip_profile::run_regime(device_product, pf_tokens, capacity, n_gen, "app=spec|mtp=" + spec_args.mtp,
+    const auto prefill_run = q::hip_profile::run_regime(device_product, pf_tokens, capacity, n_gen, "app=spec|mtp=" + std::string(spec_args.no_mtp || strix::session::speculation_environment_requested_off() ? "off" : spec_args.mtp),
                                                         promotion);
     auto profile_inputs = command.inputs;
     profile_inputs.regime = prefill_run.regime(pf_tokens);
@@ -523,7 +523,7 @@ int main(int argc, char** argv) try {
         }
         bc.chain = bc.chain && use_chain && chain_glue;
         bc.hybrid = bc.hybrid && use_chain && chain_glue;
-        if (!use_chain) bc.copy = true;
+        if (!use_chain) bc.copy = !plan.speculation_off;
         sp::BlockDrafter drafter(bc, use_chain ? chain_glue.get() : nullptr);
         q::hip_dense_seed_verify(drafter, bc.max_block, bc.fixed_costs, *costs);
         std::printf("spec config: costs %s (%s), verify ms r1 %.1f r16 %.1f, draft flush %.2f step %.2f ms, chain cap %u, max block %u, "

@@ -36,7 +36,8 @@ namespace strix::qwen35 {
 
 struct HipDenseSpecPlan {
     std::string mtp_source;  // GGUF with the MTP layer; empty = no MTP drafting
-    std::string mtp_reason;  // "model" | "file" | "off" | "absent"
+    std::string mtp_reason;  // "model", "file", "off", "absent", or the shared opt-out source
+    bool speculation_off = false;  // turn off lookup as well as the MTP chain
     bool draft_rows = false;
     std::vector<std::string> draft_packs;  // pack id files (comma list of --draft-pack)
     HipDenseCostMode costs = HipDenseCostMode::calibrated;
@@ -48,16 +49,21 @@ struct HipDenseSpecPlan {
 // the model GGUF carries the MTP layer (HipEngine::has_mtp_layer in the apps; a stand-in in host tests).
 // `plain` = the run needs every position's logits (--dump-logits): no speculation, whatever the flags say.
 template <class HasLayer>
-HipDenseSpecPlan resolve_hip_dense_spec(const std::string& model, const HipDenseSpecArgs& args, bool plain, HasLayer&& has_layer) {
+HipDenseSpecPlan resolve_hip_dense_spec(const std::string& model, const HipDenseSpecArgs& args, bool plain, HasLayer&& has_layer,
+                                         const char* environment = envcfg::lookup_unrecorded(session::speculation_environment)) {
     HipDenseSpecPlan p;
     p.costs = args.costs;
     p.cost_kv = args.cost_kv;
     p.device_feed = args.chain_feed_device;
-    const std::string mtp = plain ? std::string("off") : args.mtp;
+    constexpr session::SpeculationCapability capability{"Qwen 27B", true, true, true};
+    const auto decision = session::resolve_speculation_default(
+        capability, {.cli_opt_out = args.no_mtp, .environment = environment});
+    const std::string_view mtp = plain || !decision.enabled ? "off" : std::string_view(args.mtp);
     const bool draft_rows = args.draft_rows;
     const std::string& draft_packs = args.draft_packs;
-    if (mtp == "off" || mtp == "none") {
-        p.mtp_reason = "off";
+    p.speculation_off = mtp == "off" || mtp == "none";
+    if (p.speculation_off) {
+        p.mtp_reason = decision.enabled ? "off" : std::string(decision.source);
     } else if (mtp.empty() || mtp == "auto") {
         if (has_layer(model)) {
             p.mtp_source = model;

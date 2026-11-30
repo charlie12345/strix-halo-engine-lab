@@ -129,7 +129,6 @@ int main(int argc, char** argv) try {
         else if (a == "--iu4-reference") strix::core::dense_iu4::set_reference(true);  // exactness gate: dequantised-pack reference form
         else if (a == "--max-pos") maxpos = strix::core::parse_u32(next());
         else if (a == "--repeat") repeat = std::max(1U, strix::core::parse_u32(next()));  // prefills per process (reset between): first = cold, last = warm
-        else if (a == "--no-mtp") spec_args.mtp = "off";
         else if (parse_hip_dense_spec_arg(a, next, spec_args)) {}  // --mtp, --draft-rows, --draft-pack, --spec-costs
         // Exact tensor-parallel decode over 2 ranks (HipEngine::enable_tp): each rank loads the model and prefills alone
         // (replicated, same bits), then decodes its column / head shares; ids == the one-rank ids. Rates = measured
@@ -176,7 +175,7 @@ int main(int argc, char** argv) try {
     const std::string device_product = inspect ? std::string{} : strix::device::hip_cost_device_identity();
     const bool iu4_pack = !inspect && hip_profile::iu4_pack(model);
     const std::uint64_t capacity = maxpos ? std::uint64_t{maxpos} : prompt.size() + gen + HipEngine::max_rows();
-    const std::string settings = "mtp=" + spec_args.mtp + "|tp=" + (tp_rank < 0 ? "off" : "on");
+    const std::string settings = "mtp=" + std::string(spec_args.no_mtp || strix::session::speculation_environment_requested_off() ? "off" : spec_args.mtp) + "|tp=" + (tp_rank < 0 ? "off" : "on");
     // The promotion scope (pack content identity, route, ranks): read once, only when this run spells the promotion key.
     // The tensor-parallel decode names two ranks; every rank still prefills the whole prompt alone.
     const bool promotion_wanted = !inspect && hip_profile::promotion_key_wanted(hip_profile::App::decode);
@@ -616,7 +615,7 @@ int main(int argc, char** argv) try {
     std::uint64_t steps = 0, accepted = 0;
     std::string spec_lines;  // k histogram + strix-spec-stats (per-depth offered / accepted, verify walls per rows)
     const auto t0 = std::chrono::steady_clock::now();
-    if (plan.mtp_reason != "off" && state_in.empty() && state_out.empty()) {  // every proposed token is verified against the target
+    if (!plan.speculation_off && state_in.empty() && state_out.empty()) {  // every proposed token is verified against the target
         namespace sp = strix::spec;
         std::vector<std::uint32_t> out{std::uint32_t(generated[0])};
         if (drows) {  // the subset is chosen by the prompt first: its share of the head is the draft price (fixed costs)

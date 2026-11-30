@@ -234,11 +234,15 @@ Options parse_options(int argc, char** argv) {
         o.request.dflash = DraftMode::off;
         draft_off = true;
     }
-    // Shared speculation opt-out: same as `--draft off` unless a drafter or STRIX_G4_DRAFT was given explicitly.
     const auto* explicit_profile_draft = strix::envcfg::lookup_unrecorded("STRIX_G4_DRAFT");
-    if ((no_mtp || strix::session::speculation_environment_off(
-            strix::envcfg::lookup_unrecorded(strix::session::speculation_environment))) &&
-        o.draft.empty() && o.draft_eagle.empty() && o.draft_mtp.empty() && !explicit_profile_draft) draft_off = true;
+    const bool all_draft_off = no_mtp || strix::session::speculation_environment_requested_off();
+    if (all_draft_off) {
+        draft_off = true;
+        o.request.dflash = DraftMode::off;
+        o.draft.clear();
+        o.draft_eagle.clear();
+        o.draft_mtp.clear();
+    }
     // Explicit options win over the profile; `--draft off` wins over every drafter path.
     profile::Inputs inputs;
     inputs.allow_pending = allow_pending;

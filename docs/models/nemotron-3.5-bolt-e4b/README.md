@@ -325,3 +325,12 @@ Every speed lever that keeps bytes identical is on by default with an `STRIX_G4_
 previous exact path; the active switches appear under `off_switches` in each receipt. Module READMEs list them:
 `src/gemma4/kernels`, `src/gemma4/prefill`, `src/gemma4/exl3`, `src/gemma4/eagle`, `src/gemma4/engine`. The
 changelog of every default-on Nemotron lever with its measured gain is in [measured gains](../../measured-gains.md).
+
+## Shared cohort qualification
+
+`strix-serve --model nemotron-3.5-bolt-e4b --asset MODEL.gguf -- --serve-route cohort --draft off --dflash off --slots 8`
+selects the shared cohort for `/v1/completions`. Supply the same tokenizer and RoPE assets as the
+regular service. The target forward supports up to eight independent streams per call. Use
+`--prompt-u32 FILE` with the normal generation limit to print a complete greedy ID receipt without
+starting a listener. The default `--serve-route coordinator` serves chat, speculation and prefix reuse.
+With `STRIX_SERVE_RECEIPT=1` its receipts include `executed_max_streams`, the number of streams that shared a decode forward.

@@ -244,6 +244,22 @@ the held-out check, its calibrated head remains unresolved, and Inkling's
 calibrated SP3 failed FAST and remains unresolved for TURBO. The calibration
 integration leaves tier defaults at their current qualified settings.
 
+### Native routed SP3 qualification
+
+Inkling HIP can repack gate/up and down from a local safetensors checkpoint
+with `STRIX_MOE_EXPERTS_SP3=1` under `--profile fast` or `--profile turbo`.
+Each fused gate/up matrix retains the physical gate/up interleave and shares one
+SP3 header. The device reads 52-byte blocks of 128 weights and stages BF16
+operands for the shared grouped projections. The startup receipt
+`strix-experts-sp3/v1` prints the number of packed sites, resident bytes and
+transcode time.
+
+Use `STRIX_MOE_EXPERTS_SP3=0` to select the checkpoint expert image. The
+qualification arm is off by default pending gate v2 and timing receipts.
+When qualifying SP3 under TURBO, set `STRIX_MOE_EXPERTS_NVFP4=0` to select one
+expert repack.
+
+
 ## Procedure
 
 1. Collect statistics with an engine that binds the taps (Inkling 2 Mini: `STRIX_CALIB_MOMENTS=FILE` on an EXACT

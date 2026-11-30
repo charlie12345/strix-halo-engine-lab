@@ -344,7 +344,22 @@ inline bool mini_experts_nvfp4(const profile::Resolution& tier) {
     throw std::invalid_argument("STRIX_MOE_EXPERTS_NVFP4 must be 0 or 1");
 }
 
+inline bool mini_experts_sp3(const profile::Resolution& tier) {
+    const auto* entry = tier.find(kMiniExpertsSp3);
+    if (entry == nullptr || entry->value == "0") return false;
+    if (entry->value == "1") return true;
+    throw std::invalid_argument("STRIX_MOE_EXPERTS_SP3 must be 0 or 1");
+}
+
 inline void require_mini_expert_consumer(const profile::Resolution& tier, bool supports_narrow_experts) {
+    if (mini_experts_sp3(tier)) {
+        if (tier.profile != profile::Name::fast && tier.profile != profile::Name::turbo)
+            throw std::invalid_argument("STRIX_MOE_EXPERTS_SP3=1 requires --profile fast or turbo");
+        if (!supports_narrow_experts)
+            throw std::invalid_argument("STRIX_MOE_EXPERTS_SP3=1 requires native HIP model execution");
+        if (mini_experts_nvfp4(tier))
+            throw std::invalid_argument("STRIX_MOE_EXPERTS_SP3=1 requires STRIX_MOE_EXPERTS_NVFP4=0");
+    }
     if (!mini_experts_nvfp4(tier)) return;
     if (tier.profile == profile::Name::standard)
         throw std::invalid_argument("STRIX_MOE_EXPERTS_NVFP4=1 is forbidden under --profile exact");
@@ -723,7 +738,10 @@ inline profile::Resolution resolve_mini_weight_profile(const MiniWeightOptions& 
         });
         if (entry != kMiniProfile.table.end()) inputs.cli.emplace_back(entry->name, entry->target);
     }
-    return profile::resolve(kMiniProfile, inputs);
+    const auto* cli = profile::last_setting(inputs.cli, kMiniExpertsSp3);
+    const char* env = profile::environment(inputs.env, kMiniExpertsSp3Lever.env);
+    const bool sp3 = cli ? *cli != "0" : env && std::string_view(env) != "0";
+    return profile::resolve(sp3 ? kMiniSp3Profile : kMiniProfile, inputs);
 }
 
 inline std::optional<weight::StrixPackLoad> admit_mini_strixpack_receipt(profile::Resolution& tier) {

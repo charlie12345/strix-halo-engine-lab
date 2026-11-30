@@ -55,12 +55,12 @@ public:
                      unsigned verify_rows = 0U, MiniLowBitRows lowbit = {}, bool plain_program = false,
                      const char* dflash = nullptr, bool block_wins_ties = false, bool decode_split = false,
                      profile::Name tier = profile::Name::standard,
-                     kv::Form kv_form = kv::Form::bf16, unsigned kv_host_tail_rows = 0U)
+                     kv::Form kv_form = kv::Form::bf16, unsigned kv_host_tail_rows = 0U, bool sp3_experts = false)
         : decoder_(load.checkpoint, load.positions, load.prefill_chunk, load.packed_decode, step_graphs, storage,
                    load.verify_rows, dspark != nullptr || dflash != nullptr || load.scl, 1U, load.prefill_tail, narrow_experts, controller_one_plane, false, lowbit, 0U,
                    load.verify_rows > kMiniMaxVerifyRows &&
                        mini_verify_limit(load.packed_decode) == kMiniWideVerifyRows, false, kv_form,
-                   kv_host_tail_rows),
+                   kv_host_tail_rows, sp3_experts),
           projected_bias_(attn_projected_bias), block_wins_ties_(block_wins_ties) {
         const auto levers = configure_mini_decoder(decoder_, moe_w4a4, combine_image, prepared_round_fold,
                                                    attn_projected_bias, screened_head, verify_rows);
@@ -332,7 +332,7 @@ inline void run_gate(const char* checkpoint, const Options& options, std::span<c
             options.step_graphs.value_or(MiniResidentBackend::resolve_step_graphs()), weights.roles(),
             0U, false, 1U, 0U, mini_experts_nvfp4(options.tier),
             mini_controller_one_plane(options.tier), false, lowbit, 0U, false, false, mini_kv_form(options.kv),
-            options.kv_host_tail_rows);
+            options.kv_host_tail_rows, mini_experts_sp3(options.tier));
         levers = configure_mini_decoder(*decoder, options.tier);
         require_mini_calibrated_cli_slot(lowbit, decoder->slot_bytes());
         return decoder;
@@ -551,6 +551,8 @@ int main(int argc, char** argv) {
         strix::session::kv_precision::emit_receipt(options.kv);
         if (options.kv.changes_output() || options.kv_host_tail_rows != 0U)
             std::cerr << "Inkling KV schedule=eager-resident\n";
+        if (!cli::kMiniHipSchedule && mini_experts_sp3(options.tier))
+            throw std::invalid_argument("STRIX_MOE_EXPERTS_SP3=1 requires HIP");
 #if defined(STRIX_INKLING2_MEDIA)
         family.media = cli::mini_media_opener(options.tier, std::cerr);  // image recipe: this run's resolution
 #endif
@@ -678,7 +680,7 @@ int main(int argc, char** argv) {
                        product = early.scope.cost_device,
                        combine_image = mini_combine_image(options.tier),
                        round_fold = mini_prepared_round_fold(options.tier),
-                       narrow = mini_experts_nvfp4(options.tier),
+                       narrow = mini_experts_nvfp4(options.tier), sp3 = mini_experts_sp3(options.tier),
                        controller_one_plane = mini_controller_one_plane(options.tier),
                        projected_bias = mini_attn_projected_bias(options.tier),
                        screened_head = mini_screened_head(options.tier),
@@ -719,7 +721,7 @@ int main(int argc, char** argv) {
                 return std::make_unique<cli::DeviceCliDecoder>(load, step_graphs, loaded->plan.roles(), dspark,
                     moe_w4a4, combine_image, round_fold, narrow, controller_one_plane, projected_bias, screened_head,
                     verify_rows, std::move(lowbit), plain_program, dflash, block_arm.wins_ties, decode_split,
-                    options.tier.profile, mini_kv_form(options.kv), options.kv_host_tail_rows);
+                    options.tier.profile, mini_kv_form(options.kv), options.kv_host_tail_rows, sp3);
             });
             const bool pack_declined = weight_options.governed_sp4 &&
                                        loaded->plan.head_storage != strix::weight::kSP4TWeightStorage;

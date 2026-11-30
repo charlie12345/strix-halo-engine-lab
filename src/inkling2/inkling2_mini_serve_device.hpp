@@ -146,7 +146,7 @@ inline MiniServeCohort make_mini_device_cohort(
                 weights.roles(), tape_rows, draft_taps, rows, route ? opt.prefill_tail : 0U,
                 opt.experts_nvfp4, opt.controller_one_plane, route, lowbit, slot_cap,
                 wants_windows && mini_verify_limit(packed_decode) == kMiniWideVerifyRows,
-                kServeHip && packed_decode, mini_kv_form(opt.kv), opt.kv_host_tail_rows);
+                kServeHip && packed_decode, mini_kv_form(opt.kv), opt.kv_host_tail_rows, opt.experts_sp3);
             if (!mini_decode_only_pack_route_ok(calibrated, decode_only_pack, decoder->prefill_emits_first())) {
                 if (weight_selection.per_request)
                     throw std::runtime_error("request weight residency requires the admitted emits-first route");
@@ -368,7 +368,7 @@ inline MiniServeCohort make_mini_device_cohort(
               << mini_verify_rows_name(mini_served_verify_rows(levers.verify_rows, lanes), opt.verify_rows)
               << " down_image " << mini_down_image_name(levers.down_image, opt.combine_image)
               << " head " << mini_head_field(levers.head)
-              << " experts " << (opt.experts_nvfp4 ? "nvfp4" : "checkpoint")
+              << " experts " << (opt.experts_sp3 ? "sp3" : opt.experts_nvfp4 ? "nvfp4" : "checkpoint")
               << " speculation " << (windows ? "auto" : opt.speculation_requested ? "declined" : "off")
               << " verify_window_rows " << cohort->max_window(0U)
               << " prefill_route " << (cohort->prefill_emits_first() ? "emits-first" : "plain")

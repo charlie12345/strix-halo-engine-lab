@@ -140,7 +140,7 @@ public:
                         bool narrow_experts = false, bool controller_one_plane = false, bool served_route = false,
                         MiniLowBitRows lowbit = {}, unsigned slot_capacity = 0U,
                         bool wide_verify = false, bool explicit_packed_cohort = false,
-                        kv::Form kv_form = kv::Form::bf16, unsigned kv_host_tail_rows = 0U)
+                        kv::Form kv_form = kv::Form::bf16, unsigned kv_host_tail_rows = 0U, bool sp3_experts = false)
         : prefill_rows_(MiniResidentBackend::checked_chunk_rows(max_chunk_rows)),
           tail_rows_((admits_served_route(served_route) ? admitted_tail_capacity : admitted_tail_rows)(
               prefill_rows_, tail_rows <= std::numeric_limits<unsigned>::max() - prefill_rows_
@@ -151,7 +151,7 @@ public:
           max_rows_(std::max({MiniResidentBackend::checked_chunk_rows(prefill_rows_ + tail_rows_),
                               wide_verify ? verify_limit_ : std::min(verify_limit_, verify_rows), decode_rows_})),
           layout_(max_positions, max_rows_, resident_kv_form(kv_form, kv_host_tail_rows), kv_host_tail_rows),
-          weight_plan_(read_plan(checkpoint, storage, lowbit, narrow_experts)),
+          weight_plan_(read_plan(checkpoint, storage, lowbit, narrow_experts, sp3_experts)),
           weight_storage_(weight_plan_.bytes()), narrow_storage_(weight_plan_.narrow_bytes()),
           activations_(mini_resident_activation_elements(max_rows_)),
           history_backup_(session::cache_buffer_elements<float>(layout_.convolution_elements())),
@@ -1722,13 +1722,18 @@ private:
     }
 
     [[nodiscard]] static MiniResidentWeightPlan read_plan(const std::string& path, weight::RoleStorage storage,
-                                                          const MiniLowBitRows& lowbit, bool narrow_experts) {
+                                                          const MiniLowBitRows& lowbit, bool narrow_experts,
+                                                          bool sp3_experts) {
+#if !defined(__HIPCC__)
+        if (sp3_experts) throw std::invalid_argument("Inkling 2 Mini: SP3 expert decode requires HIP");
+#endif
         MiniTextWeights source;
         const auto status = source.open(path);
         if (!status) throw std::runtime_error(status.detail);
         const auto* pack = lowbit.admitted.get();
         auto plan = MiniResidentWeightPlan::make(source, storage, MiniResidentBackend::resident_row_pitch_rule(),
-                                                 narrow_experts, pack, lowbit.decode_only);
+                                                 narrow_experts, pack, lowbit.decode_only,
+                                                 weight::microscaled::Nvfp4ScaleSearch::mse_radius2, sp3_experts);
         if (pack) {
             std::cerr << "strix-lowbit-pack/v2 calibrated identity " << hex_prefix(pack->identity(), 32U)
                       << " matrices " << plan.prepacked() << '/' << pack->entries().size();
@@ -1775,6 +1780,7 @@ private:
             });
 #endif
         if (weight_plan_.narrow_experts()) upload_narrow_experts(weights);
+        if (weight_plan_.sp3_experts()) upload_sp3_experts(weights);
         return weights;
     }
 
@@ -1809,6 +1815,28 @@ private:
         const auto ms_elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
         std::cerr << "strix-experts-nvfp4 slabs " << slabs << " relative_rms " << total.relative() << " max_abs "
                   << total.max_abs << " bytes " << weight_plan_.narrow_bytes() << " transcode_ms " << ms_elapsed << '\n';
+    }
+
+    void upload_sp3_experts(MiniResidentWeights& weights) {
+        namespace sp = moe_core::grouped_strixpack;
+        const auto start = std::chrono::steady_clock::now();
+        unsigned sites = 0U;
+        for (unsigned layer = 0; layer < kPhysicalLayers; ++layer) {
+            for (const auto projection : {MiniExpertProjection::gate_up, MiniExpertProjection::down}) {
+                const auto& source = weight_plan_.expert_slab(layer, projection);
+                const auto slab = sp::repack_sp3_site(source);
+                auto resident = narrow_storage_.span().subspan(weight_plan_.narrow_range(layer, projection).codes,
+                                                                slab.site.bytes);
+                mini_gpu::copy(resident.data(), slab.bytes.data(), slab.bytes.size(), mini_gpu::host_to_device,
+                               stream_.get());
+                mini_gpu::synchronize(stream_.get());
+                weights.attach_sp3(layer, projection, slab.site, slab.bases, resident);
+                ++sites;
+            }
+        }
+        const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        std::cerr << "strix-experts-sp3/v1 sites " << sites << " bytes " << weight_plan_.narrow_bytes()
+                  << " transcode_ms " << elapsed << '\n';
     }
 
     void validate_inputs(const MiniResidentSessionState& state, std::span<const unsigned> tokens,

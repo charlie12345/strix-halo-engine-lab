@@ -5,6 +5,7 @@
 #include "inkling2_mini_attention_operands.hpp"
 #include "inkling2_mini_controller_operands.hpp"
 #include "attn_core/prepared_gqa.hpp"
+#include "moe_core/grouped_sp3_repack.hpp"
 
 #include "strix/weight/formats/microscaled_encode.hpp"
 #include "strix/weight/levers.hpp"
@@ -59,7 +60,8 @@ public:
     [[nodiscard]] static MiniResidentWeightPlan make(
         const MiniTextWeights& weights, weight::RoleStorage storage = {}, weight::RowPitchRule rule = {},
         bool narrow_experts = false, const weight::LowbitPack* pack = nullptr, bool keep_bf16 = false,
-        weight::microscaled::Nvfp4ScaleSearch narrow_policy = weight::microscaled::Nvfp4ScaleSearch::mse_radius2);
+        weight::microscaled::Nvfp4ScaleSearch narrow_policy = weight::microscaled::Nvfp4ScaleSearch::mse_radius2,
+        bool sp3_experts = false);
     [[nodiscard]] unsigned prepacked() const noexcept { return prepacked_; }
     [[nodiscard]] const weight::ResidentSlicePlan& slices() const { return slices_; }
     [[nodiscard]] std::size_t bytes() const { return slices_.bytes(); }
@@ -72,6 +74,10 @@ public:
         std::size_t codes{}, scales{};
     };
     [[nodiscard]] bool narrow_experts() const { return narrow_experts_; }
+    [[nodiscard]] bool sp3_experts() const { return sp3_experts_; }
+    [[nodiscard]] bool replaces_experts(unsigned physical) const {
+        return sp3_experts_ || (narrow_experts_ && narrowed(physical));
+    }
     [[nodiscard]] static bool narrowed(unsigned physical) {
         return mini_expert_format(physical) != weight::microscaled::MatrixFormat::nvfp4;
     }
@@ -97,7 +103,7 @@ private:
     bool keep_bf16_{};
     unsigned prepacked_{};
     std::array<std::array<MiniExpertLayerView, 2>, kPhysicalLayers> slabs_;
-    bool narrow_experts_ = false;
+    bool narrow_experts_ = false, sp3_experts_ = false;
     weight::microscaled::Nvfp4ScaleSearch narrow_policy_ = weight::microscaled::Nvfp4ScaleSearch::mse_radius2;
     std::array<std::array<NarrowRange, 2>, kPhysicalLayers> narrow_ranges_{};
     std::size_t narrow_bytes_ = 0;
@@ -131,12 +137,18 @@ public:
     // True when the expert bank is the narrow image: every physical layer is NVFP4 (expert_format) and the MXFP8
     // layers are bound by attach_narrow, never from the resident slices.
     [[nodiscard]] bool narrow_experts() const { return narrow_; }
+    [[nodiscard]] bool sp3_experts() const { return sp3_; }
     [[nodiscard]] weight::microscaled::MatrixFormat expert_format(unsigned physical) const {
-        return narrow_ ? weight::microscaled::MatrixFormat::nvfp4 : mini_expert_format(physical);
+        using weight::microscaled::MatrixFormat;
+        if (sp3_) return MatrixFormat::sp3;
+        return narrow_ ? MatrixFormat::nvfp4 : mini_expert_format(physical);
     }
     // Binds the device copy (`codes`, `scales`: the bytes of `slab`) of a narrowed layer's projection.
     void attach_narrow(unsigned physical, MiniExpertProjection projection, const weight::microscaled::Nvfp4Slab& slab,
                        std::span<const std::uint8_t> codes, std::span<const std::uint8_t> scales);
+    void attach_sp3(unsigned physical, MiniExpertProjection projection,
+                    const moe_core::grouped_strixpack::Sp3Site& site, std::span<const std::int8_t> bases,
+                    std::span<const std::uint8_t> resident);
     void certify_controller(const MiniReadControllerBits& read);
     [[nodiscard]] const MiniControllerCertificate& controller_certificate() const { return controller_certificate_; }
     // Bind admission to the compact views that dispatch will use. BF16 and Q8_0 have no folded operand.
@@ -165,7 +177,7 @@ private:
     weight::ResidentSlices slices_;
     std::vector<MiniMoeExpert> experts_;
     std::optional<weight::ResidentMatrixView> head_;
-    bool narrow_ = false;
+    bool narrow_ = false, sp3_ = false;
     weight::microscaled::Nvfp4ScaleSearch narrow_policy_ = weight::microscaled::Nvfp4ScaleSearch::mse_radius2;
     bool compact_attention_ = false, bf16_kept_ = false;
     std::array<attn_core::ResidentPreparedGqaWeights, kPhysicalLayers> attention_{};

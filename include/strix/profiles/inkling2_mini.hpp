@@ -270,6 +270,7 @@ inline constexpr std::string_view kMiniVisionRecipe = "inkling2-vision-recipe";
 // 82.0 / 81.4 -> 104.8 / 103.8 tok/s. FAST band: the sealed promotion inkling2-mini-cuda-decode-split-fast (kMiniLadder).
 // Switch: STRIX_INKLING_DECODE_SPLIT=0/1.
 inline constexpr std::string_view kMiniDecodeSplit = "attn.decode.split@1";
+inline constexpr std::string_view kMiniExpertsSp3 = "moe.experts.sp3@1";
 inline constexpr std::array<profile::Lever, 20> kMiniLevers{{
     {kMiniMoeW4a4, "STRIX_INK_MOE_W4A4", "", {"", "r2", "", "iu4"}, "0", profile::Kind::bit_changing,
      {false, true, false, true}, {false, true, false, true}, "r2", "0",
@@ -494,6 +495,25 @@ static_assert(profile::valid_variants(kMiniVariants, kMiniLevers));
 inline constexpr profile::Engine kMiniProfile{
     "inkling2-mini", "", kMiniLevers, false, "inkling2-mini-turbo-v1", {}, kMiniVariants, kMiniLadder,
 };
+// An explicit SP3 qualification has its own set of sealed controls. The normal
+// profile keeps the control set of its existing FAST/TURBO receipts.
+inline constexpr profile::Lever kMiniExpertsSp3Lever{.name = kMiniExpertsSp3, .env = "STRIX_MOE_EXPERTS_SP3", .option = "",
+     .value = {}, .builtin = "0", .kind = profile::Kind::bit_changing, .ready = {},
+     .runnable = {false, true, false, true}, .target = "1", .off = "0",
+     .source = "HIP routed SP3 qualification; requires gate v2 and served timing receipts",
+     .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "sp3-nearest-max@1"}}}};
+inline constexpr auto kMiniSp3Levers = [] {
+    std::array<profile::Lever, kMiniLevers.size() + 1U> levers{};
+    std::ranges::copy(kMiniLevers, levers.begin());
+    levers.back() = kMiniExpertsSp3Lever;
+    return levers;
+}();
+inline constexpr auto kMiniSp3Profile = [] {
+    auto engine = kMiniProfile;
+    engine.table = kMiniSp3Levers;
+    return engine;
+}();
+
 
 // The image recipe applies only to a request with image input. The text resolution (resolve_mini_profile, shared by
 // the CLI and the server) holds an explicit setting of the row as `requested`, effective builtin, status off, so a

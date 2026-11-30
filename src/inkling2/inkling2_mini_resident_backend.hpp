@@ -409,7 +409,7 @@ public:
         // Images are built on the first iu4 selection and kept; each selection (per prompt under the ladder) turns the
         // class on or off for the chunks that follow. Narrow (NVFP4-transcoded) experts keep the BF16 tile: the images
         // are built from the checkpoint's own matrices.
-        const bool iu4 = activations == moe_core::grouped_w4a4::Activations::iu4_rot && !weights_.narrow_experts();
+        const bool iu4 = activations == moe_core::grouped_w4a4::Activations::iu4_rot && !weights_.narrow_experts() && !weights_.sp3_experts();
         if (iu4 && !moe_iu4_) build_iu4_images();
         iu4_on_ = iu4 && moe_iu4_;
 #else
@@ -1532,7 +1532,11 @@ private:
         }
         if constexpr (Tail::enabled) throw std::logic_error("Inkling 2 Mini: MoE tail without the packed route");
 #if defined(__HIPCC__)
-        if (weights_.narrow_experts())
+        if (weights_.sp3_experts())
+            check(enqueue_mini_hip_resident_moe_for<MiniMoeSp3Config>(layer, rows, input, logits, bias, output, buffers,
+                                                                      matrices, csr, planned, workspace, stream_,
+                                                                      gate_route_tap_));
+        else if (weights_.narrow_experts())
             check(enqueue_mini_hip_resident_moe_for<MiniMoeNarrowConfig>(layer, rows, input, logits, bias, output, buffers,
                                                                          matrices, csr, planned, workspace, stream_,
                                                                          gate_route_tap_));
@@ -1653,6 +1657,13 @@ private:
 #endif
         using weight::microscaled::MatrixFormat;
         const auto format = weights_.expert_format(layer);
+        const auto launch = [&]<class Fn>(const Fn& run) {
+#if defined(__HIPCC__)
+            if (format == MatrixFormat::sp3) return run.template operator()<MatrixFormat::sp3>();
+#endif
+            if (format == MatrixFormat::nvfp4) return run.template operator()<MatrixFormat::nvfp4>();
+            return run.template operator()<MatrixFormat::mxfp8>();
+        };
 #if defined(__HIPCC__)
         if constexpr (Tail::enabled) {
             // One routed row: gate-up + the down-combine with the tail (moe_tail()).
@@ -1662,10 +1673,7 @@ private:
             };
             if (rows != 1U || !decode::admits_tail(args, tail, 1U, kExpertsPerToken))
                 throw std::invalid_argument("Inkling 2 Mini: MoE tail not admitted");
-            if (format == MatrixFormat::nvfp4)
-                check(decode::launch_tail<MatrixFormat::nvfp4, kExpertsPerToken>(args, tail, stream_));
-            else
-                check(decode::launch_tail<MatrixFormat::mxfp8, kExpertsPerToken>(args, tail, stream_));
+            check(launch([&]<MatrixFormat F>() { return decode::launch_tail<F, kExpertsPerToken>(args, tail, stream_); }));
             return;
         }
         // HIP: one microscaled_r1 rows launch serves the routed rows (row r's bits are those of a one-row launch,
@@ -1676,10 +1684,7 @@ private:
                 matrices.data(), route.ids.data(), route.weights.data(), failure, input.data(), moe_bf16_.data(),
                 output.data(), kExperts, kHiddenWidth, kExpertWidth, kMlpGateSoftcap, kMlpUpSoftcap,
             };
-            if (format == MatrixFormat::nvfp4)
-                check(decode::launch<MatrixFormat::nvfp4, kExpertsPerToken>(args, stream_, rows));
-            else
-                check(decode::launch<MatrixFormat::mxfp8, kExpertsPerToken>(args, stream_, rows));
+            check(launch([&]<MatrixFormat F>() { return decode::launch<F, kExpertsPerToken>(args, stream_, rows); }));
             return;
         }
 #endif
@@ -1695,10 +1700,7 @@ private:
                 matrices.data(), route.ids.data(), route.weights.data(), failure, input.data(), moe_bf16_.data(),
                 output.data(), kExperts, kHiddenWidth, kExpertWidth, kMlpGateSoftcap, kMlpUpSoftcap,
             };
-            if (format == MatrixFormat::nvfp4)
-                check(decode::launch_rows<MatrixFormat::nvfp4, kExpertsPerToken>(args, stream_, rows, scratch_rows));
-            else
-                check(decode::launch_rows<MatrixFormat::mxfp8, kExpertsPerToken>(args, stream_, rows, scratch_rows));
+            check(launch([&]<MatrixFormat F>() { return decode::launch_rows<F, kExpertsPerToken>(args, stream_, rows, scratch_rows); }));
             return;
         }
         // One route status per token remains live until finish(). Expert scratch
@@ -1711,10 +1713,7 @@ private:
                 failure + row, input.data() + hidden_offset, moe_bf16_.data(), output.data() + hidden_offset,
                 kExperts, kHiddenWidth, kExpertWidth, kMlpGateSoftcap, kMlpUpSoftcap,
             };
-            if (format == MatrixFormat::nvfp4)
-                check(decode::launch<MatrixFormat::nvfp4, kExpertsPerToken>(args, stream_));
-            else
-                check(decode::launch<MatrixFormat::mxfp8, kExpertsPerToken>(args, stream_));
+            check(launch([&]<MatrixFormat F>() { return decode::launch<F, kExpertsPerToken>(args, stream_); }));
         }
     }
 

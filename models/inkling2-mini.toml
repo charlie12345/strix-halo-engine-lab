@@ -42,7 +42,8 @@ up_softcap = 25.0
 attention = "bf16"
 head = "bf16"
 dense = "bf16"
-experts = ["nvfp4", "mxfp8"]
+# SP3 is a local routed-expert repack for HIP qualification.
+experts = ["nvfp4", "mxfp8", "strix.sp3"]
 
 [kv]
 # The CUDA FP8 arm is explicit in TURBO until gate v2 and a complete workload timing qualify its default.

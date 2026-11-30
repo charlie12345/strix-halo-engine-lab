@@ -154,6 +154,7 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
                   << " (served speed receipt pending)\n";
     out.prepared_round_fold = mini_prepared_round_fold(resolution);
     out.experts_nvfp4 = mini_experts_nvfp4(resolution);
+    out.experts_sp3 = mini_experts_sp3(resolution);
     out.combine_image = mini_combine_image(resolution);
     out.attn_projected_bias = mini_attn_projected_bias(resolution);
     out.screened_head = resolution.selected(kMiniScreenedVariant) || mini_screened_head(resolution);
@@ -191,6 +192,7 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     // Admission of the served route lever (kMiniServedCliRoute): a server of either backend runs the command line's
     // route (mini_served_prefill_emits_first; the receipt carries requested / admitted, mini_served_route_startup_field).
     const bool hip = resolved.backend == "hip";
+    if (out.experts_sp3 && !hip) throw std::invalid_argument("STRIX_MOE_EXPERTS_SP3=1 requires HIP");
     out.served_route_requested = resolution.selected(kMiniServedPrefillVariant) || mini_served_route_request(resolution);
     out.served_cli_route = mini_served_prefill_emits_first(hip, out.served_route_requested);
     (void)mini_served_packed_decode(hip, out.served_cli_route, out.packed_decode_flag, out.grouped_decode_flag);
@@ -205,7 +207,7 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     const bool tall_requested = env_flag_default_off("STRIX_INK_HIP_SERVED_TALL_CHUNK");
     const bool hip_tall_chunk = mini_served_tall_chunk_admitted(
         hip, out.tier, out.served_cli_route, explicit_rows.has_value(), out.context,
-        out.moe_w4a4 == moe_core::grouped_w4a4::Activations::bf16, out.experts_nvfp4,
+        out.moe_w4a4 == moe_core::grouped_w4a4::Activations::bf16, out.experts_nvfp4 || out.experts_sp3,
         out.weight_options.qualify != nullptr && out.weight_options.qualify_decode_only,
         tall_requested);
     // One record with --all-on: an exported tall chunk this server does not run says so (all_on_engaged.hpp).

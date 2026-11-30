@@ -154,7 +154,7 @@ namespace weights {
 namespace role {
 inline constexpr std::string_view attention = "bf16";
 inline constexpr std::string_view dense = "bf16";
-inline constexpr std::string_view experts[] = {"nvfp4", "mxfp8"};
+inline constexpr std::string_view experts[] = {"nvfp4", "mxfp8", "strix.sp3"};
 inline constexpr std::string_view head = "bf16";
 } // namespace role
 } // namespace weights

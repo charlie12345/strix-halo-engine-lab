@@ -58,7 +58,9 @@ bool is_compact_q8_attention_tensor(std::string_view name) {
 MiniResidentWeightPlan MiniResidentWeightPlan::make(const MiniTextWeights& weights, weight::RoleStorage storage,
                                                     weight::RowPitchRule rule, bool narrow_experts,
                                                     const weight::LowbitPack* pack, bool keep_bf16,
-                                                    weight::microscaled::Nvfp4ScaleSearch narrow_policy) {
+                                                    weight::microscaled::Nvfp4ScaleSearch narrow_policy, bool sp3_experts) {
+    if (narrow_experts && sp3_experts)
+        throw std::invalid_argument("Inkling 2 Mini: select one expert repack");
     const auto stored = [](weight::FormatId format) {
         return format == weight::kBf16WeightStorage || format == weight::kQ8WeightStorage ||
                format == weight::kQ4G64WeightStorage || format == weight::kQ6G64WeightStorage ||
@@ -77,10 +79,11 @@ MiniResidentWeightPlan MiniResidentWeightPlan::make(const MiniTextWeights& weigh
     if (narrow_experts && weight::microscaled::nvfp4_pack_identity(narrow_policy).empty())
         throw std::invalid_argument("invalid Inkling 2 Mini expert weight policy");
     plan.narrow_policy_ = narrow_policy;
+    plan.sp3_experts_ = sp3_experts;
     std::set<std::string, std::less<>> narrowed_tensors;
-    if (narrow_experts)
+    if (narrow_experts || sp3_experts)
         for (unsigned layer = 0; layer < kPhysicalLayers; ++layer)
-            if (narrowed(layer))
+            if (plan.replaces_experts(layer))
                 for (const auto projection : kProjections) {
                     const auto names = mini_expert_slab_names(layer, projection);
                     narrowed_tensors.emplace(names.codes);
@@ -129,16 +132,21 @@ MiniResidentWeightPlan MiniResidentWeightPlan::make(const MiniTextWeights& weigh
     for (unsigned layer = 0; layer < kPhysicalLayers; ++layer)
         for (unsigned i = 0; i < kProjections.size(); ++i)
             check(weights.expert_layer(layer, kProjections[i], plan.slabs_[layer][i]));
-    if (narrow_experts) {
+    if (narrow_experts || sp3_experts) {
         // NVFP4 bytes of each narrowed slab: codes then scales, each on the plan's alignment.
         const auto align = [](std::size_t bytes) { return (bytes + kAlignment - 1U) / kAlignment * kAlignment; };
         for (unsigned layer = 0; layer < kPhysicalLayers; ++layer) {
-            if (!narrowed(layer)) continue;
+            if (!plan.replaces_experts(layer)) continue;
             for (unsigned i = 0; i < kProjections.size(); ++i) {
                 const auto& slab = plan.slabs_[layer][i];
-                const auto elements = slab.experts * slab.rows * slab.columns;
                 auto& range = plan.narrow_ranges_[layer][i];
                 range.codes = plan.narrow_bytes_;
+                if (sp3_experts) {
+                    using moe_core::grouped_strixpack::Sp3Site;
+                    plan.narrow_bytes_ += align(Sp3Site::make(slab).bytes);
+                    continue;
+                }
+                const auto elements = slab.experts * slab.rows * slab.columns;
                 range.scales = range.codes + align(elements / 2U);
                 plan.narrow_bytes_ = range.scales + align(elements / weight::microscaled::kNvfp4BlockColumns);
             }
@@ -179,6 +187,7 @@ MiniResidentWeights MiniResidentWeights::bind(const MiniResidentWeightPlan& plan
                                               const MiniReadControllerBits& read_controller_bits) {
     MiniResidentWeights bound(weight::ResidentSlices::bind(plan.slices_, storage));
     bound.narrow_ = plan.narrow_experts_;
+    bound.sp3_ = plan.sp3_experts_;
     bound.narrow_policy_ = plan.narrow_policy_;
     if (read_controller_bits)
         bound.certify_controller(read_controller_bits);
@@ -207,7 +216,7 @@ MiniResidentWeights MiniResidentWeights::bind(const MiniResidentWeightPlan& plan
             attention.query_gain = bound.bf16(prefix + "attn.q_l2_clip.scale").data();
             attention.relative_gain = bound.bf16(prefix + "attn.rel_l2_clip.scale").data();
         }
-        if (plan.narrow_experts_ && MiniResidentWeightPlan::narrowed(layer)) continue;  // attach_narrow binds these
+        if (plan.replaces_experts(layer)) continue;
         for (unsigned i = 0; i < kProjections.size(); ++i) {
             const auto projection = kProjections[i];
             const auto names = mini_expert_slab_names(layer, projection);
@@ -269,6 +278,21 @@ void MiniResidentWeights::attach_narrow(unsigned physical, MiniExpertProjection 
     for (unsigned expert = 0; expert < kExperts; ++expert) {
         auto& pair = experts_[physical * kExperts + expert];
         (projection == MiniExpertProjection::gate_up ? pair.gate_up : pair.down) = matrices[expert];
+    }
+}
+
+void MiniResidentWeights::attach_sp3(unsigned physical, MiniExpertProjection projection,
+                                     const moe_core::grouped_strixpack::Sp3Site& site,
+                                     std::span<const std::int8_t> bases, std::span<const std::uint8_t> resident) {
+    const bool gate_up = projection == MiniExpertProjection::gate_up;
+    if (!sp3_ || physical >= kPhysicalLayers || site.experts != kExperts || bases.size() != site.experts ||
+        resident.size() != site.bytes || site.rows != (gate_up ? 2U * kExpertWidth : kHiddenWidth) ||
+        site.columns != (gate_up ? kHiddenWidth : kExpertWidth) || site.order != mini_expert_row_order(projection))
+        throw std::invalid_argument("Inkling 2 Mini: invalid SP3 expert site");
+    for (unsigned expert = 0; expert < kExperts; ++expert) {
+        auto& pair = experts_[physical * kExperts + expert];
+        (gate_up ? pair.gate_up : pair.down) =
+            site.operand(resident.data() + expert * site.matrix_bytes, bases[expert]);
     }
 }
 

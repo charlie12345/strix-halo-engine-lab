@@ -1879,8 +1879,8 @@ struct Engine::Impl {
 
     // After the head collective (G12): this rank's flag is clear (check_flag ran) but a merged row carries the shared
     // non-finite sentinel, so the peer flagged in the same step. Fail here, before the ids are consumed or committed.
-    void check_peer_finite(std::span<const std::uint32_t> ids, const char* where) {
-        if (!strix::pair::argmax_any_nonfinite(ids.data(), ids.size())) return;
+    void check_peer_finite(std::span<const std::uint32_t> peer_ids, const char* where) {
+        if (!strix::pair::argmax_any_nonfinite(peer_ids.data(), peer_ids.size())) return;
         const std::string error = std::string("non-finite value on the peer rank (checkpoints C1-C5) at ") + where;
         if (comm != nullptr) comm->cancel_pending(error);
         throw std::runtime_error(error);

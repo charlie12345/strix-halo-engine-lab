@@ -261,6 +261,11 @@ static void test_hot_replicas() {
     // 30 GB free, 10 GB reserve, 7 MB experts, 41 MoE layers -> floor(20e9 / 287e6) = 69 per layer.
     check(experts::replica_budget(30'000'000'000ULL, 10'000'000'000ULL, 7'000'000ULL, 41U) == 69U, "replica budget arithmetic");
     check(experts::replica_budget(5U, 10U, 7U, 1U) == 0U, "reserve above free: no replica");
+    check(experts::replica_budget(UINT64_MAX, 0U, UINT64_C(1) << 63U, 2U) == 0U, "expert-layer product would wrap to zero");
+    check(experts::replica_budget(UINT64_MAX, 0U, (UINT64_C(1) << 63U) + 1U, 2U) == 0U, "expert-layer product would wrap to two");
+    check(experts::replica_budget(UINT64_MAX, 0U, UINT64_MAX / 2U, 2U) == 1U, "large representable product");
+    check(experts::replica_budget(UINT64_MAX, 0U, 1U, 1U) == UINT32_MAX, "replica count saturates");
+    check(experts::replica_budget(23U, 2U, 3U, 2U) == 3U, "sequential division preserves floor");
 }
 
 static void test_assign_dual() {

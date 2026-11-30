@@ -3,7 +3,6 @@
 #include "inkling2_mini_cli.hpp"
 #if defined(STRIX_INKLING2_MEDIA)
 #include "inkling2_mini_media.hpp"
-#include "strix/session/kv_form_matrix.hpp"
 #endif
 
 #include "inkling2/inkling2_mini_prefill_rows.hpp"
@@ -20,6 +19,7 @@
 #include "strix/serve/inkling2_chat.hpp"
 #include "strix/serve/scl_quality_lever.hpp"
 #include "strix/session/cli_output.hpp"
+#include "strix/session/kv_form_matrix.hpp"
 #include "strix/session/embed_splice.hpp"
 #include "strix/spec/drafter_source.hpp"
 #include "strix/spec/engine_target.hpp"
@@ -512,12 +512,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     try {
-        // --kv through the shared KV form registry (bf16 native; other forms refused with their table state).
-#if defined(__HIPCC__)
-        (void)strix::session::kv_forms::bind_main(argc, argv, strix::session::kv_forms::Engine::inkling, strix::session::kv_forms::Backend::hip);
-#else
-        (void)strix::session::kv_forms::bind_main(argc, argv, strix::session::kv_forms::Engine::inkling, strix::session::kv_forms::Backend::cuda);
-#endif
+        const auto kv_request = strix::session::kv_precision::extract(argc, argv);
         serve::SerialGenerationFamily family{
             executable, "Inkling 2 Mini", "MODEL.safetensors",
             kVocabulary, kOutputVocabulary, kMaxContext, kMiniEosToken,
@@ -545,6 +540,9 @@ int main(int argc, char** argv) {
 #else
         auto options = cli::parse(argc, argv, family, kMiniBuildBackend);
 #endif
+        namespace kv = strix::session::kv_forms;
+        const auto kv_backend = kMiniBuildBackend == "hip" ? kv::Backend::hip : kv::Backend::cuda;
+        strix::session::kv_precision::emit_receipt(kv::resolve(kv::Engine::inkling, kv_backend, options.tier.profile, kv_request));
 #if defined(STRIX_INKLING2_MEDIA)
         family.media = cli::mini_media_opener(options.tier, std::cerr);  // image recipe: this run's resolution
 #endif

@@ -123,7 +123,7 @@ inline constexpr std::array<Row, 20> kRows{{
     {Engine::qwen27, Backend::hip, "qwen35-hip", kvp::Precision::bf16, {}, 0U, detail::heads(4, 256), true,
      {detail::D(detail::kShadowRead, Gate::fast_turbo, "kv-shadow-i8g16-v1, BF16 sink/recent 256/256; FAST default"),
       detail::D(detail::kShadowRead, Gate::turbo, "TURBO default (FAST fails 2 windows, KL 0.03)"),
-      detail::D(detail::kShadowRead, Gate::fast_turbo, "K int8 / V int4: gate v2 PASS FAST+TURBO; explicit until a timing receipt beats int8 (FAST) / int4 (TURBO)"),
+      detail::D(detail::kShadowRead, Gate::fast_turbo, "K int8 / V int4: gate v2 PASS FAST+TURBO; FAST default for the measured 32K single-device plain decode regime"),
       detail::D(detail::kShadowRead, Gate::fail, "pow2 scale: fails TURBO (es8-b KL 0.062); opt-in"),
       detail::D(detail::kShadowRead, Gate::fail, "E4M3-RNE scale: fails the gate; opt-in")},
      kvp::Precision::int8, kvp::Precision::int4, "kv-shadow-i8g16-v1"},

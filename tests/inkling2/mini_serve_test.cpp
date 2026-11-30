@@ -466,7 +466,7 @@ void profile_parity() {
                                std::initializer_list<const char*> input = {"1", "--generate", "2"}) {
         std::vector<std::string> args{"mini", "MODEL.safetensors"};
         args.insert(args.end(), input.begin(), input.end());
-        args.insert(args.end(), {"--profile", tier});
+        if (tier) args.insert(args.end(), {"--profile", tier});
         std::vector<char*> argv;
         for (auto& arg : args) argv.push_back(arg.data());
         return mini::cli::parse(static_cast<int>(argv.size()), argv.data(), family, backend);
@@ -532,6 +532,15 @@ void profile_parity() {
     }
     set_expert_env(nullptr);
     set_w4a4_env(nullptr);
+    for (const auto* backend : {"hip", "cuda"}) {
+        auto implicit = selection;
+        implicit.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", backend};
+        const auto cli = parse_cli(nullptr, backend);
+        loaded.reset();
+        const auto service = factory->create(implicit);
+        require(service && loaded && cli.tier.profile == strix::profile::Name::fast && loaded->tier == cli.tier.profile,
+                "omitted CLI and HTTP profile must both resolve FAST");
+    }
     {
         // The HIP tall chunk admission: one source for the server and the catalogue (c.md table). Arguments: hip, tier,
         // served_cli_route, explicit_rows, context, bf16 tile, experts_nvfp4, decode-only image, requested.

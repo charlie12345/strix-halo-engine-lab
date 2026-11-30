@@ -2700,6 +2700,13 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-hy4-hip-plan-tests)
     add_test(NAME strix-hy4-hip-plan-tests COMMAND strix-hy4-hip-plan-tests ${STRIX_HY4_GGUF})
     # Hy4 verify rows (host): ring rewind replay for R <= 8, position words, speculative decode ids == plain greedy.
+    # Pair deployments of the layer-organized engines (Hy4 pack census, Qwen 27B table) on the shared planner.
+    add_executable(strix-layer-pair-deploy-tests tests/layer_pair_deploy_tests.cpp)
+    target_link_libraries(strix-layer-pair-deploy-tests PRIVATE strix_hy4_ref strix_deploy)
+    target_include_directories(strix-layer-pair-deploy-tests PRIVATE include src)
+    strix_target_warnings(strix-layer-pair-deploy-tests)
+    add_test(NAME strix-layer-pair-deploy-tests COMMAND strix-layer-pair-deploy-tests
+             ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/hy4/q4km-component-bytes.tsv)
     add_executable(strix-hy4-rows-tests tests/hy4_rows_tests.cpp src/attn/group_indexer_ref.cpp)
     target_link_libraries(strix-hy4-rows-tests PRIVATE strix_hy4_ref strix_spec strix_core)
     strix_target_warnings(strix-hy4-rows-tests)
@@ -5389,7 +5396,7 @@ int main() { return 0; }"
         target_include_directories(strix_qwen35_hip_engine PRIVATE src)  # attn_core headers include "attn_core/..."
         add_executable(strix-hip-qwen35-decode apps/hip_qwen35_decode_main.hip)
         set_target_properties(strix-hip-qwen35-decode PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
-        target_link_libraries(strix-hip-qwen35-decode PRIVATE strix_qwen35_hip_engine strix_spec strix_dist strix_device strix_tp_xport)  # --tp-rank: pair link, topology rates
+        target_link_libraries(strix-hip-qwen35-decode PRIVATE strix_qwen35_hip_engine strix_spec strix_dist strix_device strix_tp_xport strix_deploy)  # --deploy: shared admission; --tp-rank: pair link, topology rates
         target_link_libraries(strix-hip-qwen35-decode PRIVATE strix_model_preset strix_weight_archive)  # --loop: [loop] spec, adapter sidecar
         # Manual GPU check of the loop adapter device bodies against the host reference (prints max error; no ctest).
         add_executable(strix-loop-adapter-device-check tests/loop_adapter_device_check.hip)
@@ -5400,7 +5407,7 @@ int main() { return 0; }"
         # decode app's path); --self-cut runs the one-process cut test of the engine's range hooks.
         add_executable(strix-hip-qwen35-pair apps/hip_qwen35_pair_main.hip)
         set_target_properties(strix-hip-qwen35-pair PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
-        target_link_libraries(strix-hip-qwen35-pair PRIVATE strix_qwen35_hip_engine strix_device)
+        target_link_libraries(strix-hip-qwen35-pair PRIVATE strix_qwen35_hip_engine strix_device strix_deploy)
         target_include_directories(strix-hip-qwen35-pair PRIVATE src)
         add_executable(strix-hip-qwen35-spec apps/hip_qwen35_spec_main.hip)
         set_target_properties(strix-hip-qwen35-spec PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")

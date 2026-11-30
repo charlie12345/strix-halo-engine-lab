@@ -36,6 +36,7 @@
 #include "strix/pair/split_plan.hpp"
 #include "strix/pair/tp_inputs.hpp"
 #include "strix/qwen35/hip_engine.hpp"
+#include "strix/qwen35/pair_plan.hpp"
 #include "strix/core/loop_adapter_file.hpp"
 #include "strix/core/loop_spec.hpp"
 #include "strix/profile/loop.hpp"
@@ -98,6 +99,8 @@ int main(int argc, char** argv) try {
     HipDenseSpecArgs spec_args;  // the family's shared speculation flags (hip_dense_spec_costs.hpp)
     PrefillFlags pf;  // prompt windows: engine defaults unless a width / row path is asked (prefill_windows.hpp)
     unsigned gen = 16, maxpos = 0, repeat = 1;
+    std::string deploy;         // --deploy FILE|auto: shared tp2 admission before any device owner
+    bool deploy_check = false;  // --deploy-check: print the plan only
     int tp_rank = -1;
     std::string tp_spec = "usb4auto";
     std::vector<double> tp_rates;  // --tp-rates override, GB/s per rank; default: the topology declaration (shares follow the ratio)
@@ -135,6 +138,8 @@ int main(int argc, char** argv) try {
         // (replicated, same bits), then decodes its column / head shares; ids == the one-rank ids. Rates = measured
         // per-rank read speed (column shares); spec needs fixed costs (both ranks must choose the same windows).
         else if (a == "--tp-rank") tp_rank = int(strix::core::parse_u32(next()));
+        else if (a == "--deploy") deploy = next();
+        else if (a == "--deploy-check") deploy_check = true;
         else if (a == "--tp-transport") tp_spec = next();  // usb4auto (default) | tcp-listen:PORT | tcp-connect:HOST:PORT
         else if (a == "--tp-rates") {
             tp_rates.clear();
@@ -240,6 +245,25 @@ int main(int argc, char** argv) try {
     const auto required = prompt.size() + gen;
     if (!maxpos) maxpos = static_cast<unsigned>(required) + HipEngine::max_rows();  // + one verify window (speculation)
     strix::core::require_capacity(0, required, maxpos);
+    // Deployment (strix/deploy/layer_pair.hpp): tp2 = the whole model and state on both ranks plus the gather's two slots
+    // (make_tpg capacity), on the shared planner before any device owner.
+    if (deploy_check && deploy.empty()) throw std::invalid_argument("--deploy-check needs --deploy FILE|auto");
+    if (!deploy.empty()) {
+        const auto dinfo = strix::gguf::read_file(model);
+        const auto dcfg = strix::qwen35::config_from_gguf(dinfo);
+        auto dspec = strix::deploy::load_spec(deploy);
+        if (!strix::deploy::pinned(dspec, "context")) dspec.context = maxpos;
+        if (dspec.topology == "auto") dspec.topology = "tp2";
+        auto inv = strix::qwen35::pair_plan::deploy_inventory(dcfg,
+            strix::qwen35::pair_plan::layer_table(dinfo.tensors, dcfg.layers), HipEngine::max_rows(), {"tp2"},
+            tp_spec.rfind("tcp", 0) == 0 ? "tcp" : tp_spec);
+        inv.tp_gather_bytes = 2U * (dump.empty() ? (std::uint64_t{2} << 20) : (std::uint64_t{16} << 20));
+        const auto plan = strix::deploy::resolve_layer_pair(dspec,
+            strix::deploy::inspection_devices(dspec, tp_rank > 0 ? 1U : 0U, strix::deploy::probe_device()), inv);
+        std::printf("%s\n", plan.to_json().c_str());
+        if (deploy_check) return plan.refused ? 1 : 0;
+        strix::deploy::require_plan(plan);
+    }
 
     HipEngineOptions opt;
     opt.max_positions = maxpos;

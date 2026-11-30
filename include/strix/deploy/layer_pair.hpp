@@ -1,0 +1,120 @@
+#pragma once
+// Shared deployment provider for engines whose pair executors are organized by layer:
+//   pipeline       each rank keeps its layer range (embedding on rank 0, head on the last rank) and that range's state;
+//   tp2            each rank keeps the whole model and the whole state, plus the step's gather buffers;
+//   disaggregated  the pair prefills by layer range, then rank 0 receives the peer's layer state and decodes alone,
+//                  so rank 0 keeps the whole model and the whole state.
+// The engine binds only its own calculators: the checkpoint tensor census per layer and its per-layer state at a
+// context. Only the topologies whose executor the binary links are advertised. No model-size table lives here.
+
+#include <algorithm>
+#include <functional>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "strix/deploy/binding.hpp"
+#include "strix/deploy/plan.hpp"
+#include "strix/plan/rank_split.hpp"
+
+namespace strix::deploy {
+
+struct LayerInventory {
+    std::string model;
+    std::string profile = "exact";              // active profile of the binary
+    std::string link;                           // pair transport the binary opens
+    std::vector<std::string> topologies;        // executors present, in preference order
+    std::vector<std::uint64_t> layer_weights;   // per layer, from the checkpoint tensor census
+    std::uint64_t embed_weights = 0, head_weights = 0;
+    std::uint64_t whole_model_weights = 0;      // kept only by a rank holding the whole model (e.g. a next-token block)
+    // Per-sequence state of one layer at `context` positions (caches, recurrent state, rings).
+    std::function<std::uint64_t(std::uint32_t layer, std::uint32_t context)> layer_state;
+    std::uint64_t seam_row_bytes = 0;           // one row crossing the stage boundary
+    std::uint32_t prefill_rows = 0;             // rows of one prefill window (seam frames)
+    std::uint64_t tp_gather_bytes = 0;          // tp2 join buffers per rank
+    std::uint32_t cut = 0;                      // runtime layer cut; 0 = the shared uniform cut
+    std::uint32_t decoder = 0;                  // disaggregated: the rank that receives the state and decodes
+    [[nodiscard]] std::uint32_t layers() const { return static_cast<std::uint32_t>(layer_weights.size()); }
+    [[nodiscard]] std::uint32_t pipeline_cut() const { return cut ? cut : strix::plan::uniform_rank_cut(layers()); }
+};
+
+class LayerPairProvider final : public FootprintProvider {
+public:
+    explicit LayerPairProvider(const LayerInventory& inventory) : inv_(inventory) {
+        if (inv_.layers() < 2 || !inv_.layer_state) throw std::invalid_argument("layer pair inventory incomplete");
+        if (inv_.pipeline_cut() == 0 || inv_.pipeline_cut() >= inv_.layers())
+            throw std::invalid_argument("layer pair cut outside the model");
+    }
+    std::string model() const override { return inv_.model; }
+    std::vector<std::string> topologies() const override { return inv_.topologies; }
+    std::vector<Format> formats(const std::string&) const override { return {{"native", "native"}}; }
+    Footprint footprint(const Spec& spec, const Candidate& c, std::uint32_t rank) const override {
+        if (spec.profile != "auto" && spec.profile != inv_.profile)
+            throw std::invalid_argument("profile pin differs from active profile");
+        if (c.ranks != 2 || rank > 1) throw std::invalid_argument(inv_.model + " pair binding requires two measured nodes");
+        if (!inv_.link.empty() && spec.link != inv_.link && !(spec.link == "usb4-auto" && inv_.link == "usb4auto"))
+            throw std::invalid_argument("deployment link differs from the pair transport");
+        const auto cut = inv_.pipeline_cut(), layers = inv_.layers();
+        Footprint f;
+        const auto range = [&](std::uint32_t begin, std::uint32_t end, Footprint& out) {
+            out.kv_total = 0;
+            for (auto l = begin; l < end; ++l) {
+                out.weights = checked_add(out.weights, inv_.layer_weights[l]);
+                out.kv_total = checked_add(out.kv_total, inv_.layer_state(l, c.context));
+            }
+            if (begin == 0) out.weights = checked_add(out.weights, inv_.embed_weights);
+            if (end == layers) out.weights = checked_add(out.weights, inv_.head_weights);
+            if (begin == 0 && end == layers) out.weights = checked_add(out.weights, inv_.whole_model_weights);
+        };
+        // One window's seam frame in each direction.
+        const auto frames = checked_mul(checked_mul(2, inv_.seam_row_bytes), inv_.prefill_rows ? inv_.prefill_rows : 1U);
+        if (c.topology == "pipeline") {
+            range(rank ? cut : 0, rank ? layers : cut, f);
+            f.staging = frames;
+        } else if (c.topology == "tp2") {
+            range(0, layers, f);
+            f.staging = inv_.tp_gather_bytes;
+        } else if (c.topology == "disaggregated") {
+            if (inv_.decoder > 1) throw std::invalid_argument("disaggregated decoder outside the pair");
+            if (rank == inv_.decoder) {
+                range(0, layers, f);
+                Footprint peer;
+                range(rank ? 0 : cut, rank ? cut : layers, peer);
+                // The peer's layer state arrives once after the prefill.
+                f.staging = checked_add(frames, peer.kv_total);
+            } else {
+                range(rank ? cut : 0, rank ? layers : cut, f);
+                f.staging = frames;
+            }
+        } else {
+            throw std::invalid_argument(inv_.model + ": topology " + c.topology + " has no executor in this binary");
+        }
+        return f;
+    }
+
+private:
+    const LayerInventory& inv_;
+};
+
+// Resolve a pair spec through the shared planner and record the layer cut in the plan.
+[[nodiscard]] inline Plan resolve_layer_pair(Spec spec, const std::vector<DeviceFacts>& devices, const LayerInventory& inv) {
+    if (!spec.nodes) spec.nodes = static_cast<std::uint32_t>(devices.size());
+    if (spec.link == "auto" && !inv.link.empty()) spec.link = inv.link;
+    const auto requested = spec.topology == "replicas" ? std::string("replica") : spec.topology;
+    if (requested != "auto" && std::find(inv.topologies.begin(), inv.topologies.end(), requested) == inv.topologies.end()) {
+        Plan refused;
+        refused.requested = std::move(spec);
+        refused.devices = devices;
+        refused.refusal = inv.model + ": topology " + requested + " has no executor in this binary";
+        return refused;
+    }
+    auto plan = resolve(spec, devices, LayerPairProvider(inv));
+    if (!plan.refused)
+        plan.route_json = "{\"scope\":\"layer-pair\",\"cut\":" + std::to_string(inv.pipeline_cut()) +
+            ",\"prefill_rows\":" + std::to_string(inv.prefill_rows) + ",\"decoder\":" + std::to_string(inv.decoder) +
+            ",\"workspace\":\"margin\"}";
+    return plan;
+}
+
+} // namespace strix::deploy

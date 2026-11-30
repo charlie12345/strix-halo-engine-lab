@@ -91,6 +91,8 @@ std::uint64_t fnv_bytes(const void* p, std::size_t n) {
 
 struct Args {
     std::string model, ids, dump, placement = "auto", transport = "usb4auto", peer, self_cut;
+    std::string deploy;          // --deploy FILE|auto: shared pair admission before any device owner
+    bool deploy_check = false;   // --deploy-check: print the plan only
     unsigned gen = 32, wide = 512, maxpos = 0, repeat = 1, port = 29650;
     int legacy_rank = -1;
     double prefill_rate = 0.0;   // one whole node's prefill rows/s (a measured receipt); 0 = nominal (cuts by shape only)
@@ -215,18 +217,46 @@ int main(int argc, char** argv) try {
         else if (s == "--rank") a.legacy_rank = int(strix::core::parse_u32(next()));
         else if (s == "--prefill-rate") a.prefill_rate = std::stod(next());
         else if (s == "--self-cut") a.self_cut = next();
+        else if (s == "--deploy") a.deploy = next();
+        else if (s == "--deploy-check") a.deploy_check = true;
         else throw std::invalid_argument("unknown flag " + s);
     }
     if (a.model.empty() || a.ids.empty() || a.wide < 1U)
         throw std::invalid_argument("usage: --model GGUF --prompt-ids @FILE [--wide 512] [--gen 32] [--repeat 2] [--max-pos N] "
                                     "[--dump-logits FILE] [--placement auto|single|cut:A[,B..]] [--topology FILE --node ID | --rank R] "
-                                    "[--transport usb4auto|tcp] [--peer HOST] [--prefill-rate ROWS_PER_S] | --self-cut K1[,K2..]");
+                                    "[--transport usb4auto|tcp] [--peer HOST] [--prefill-rate ROWS_PER_S] [--deploy FILE|auto [--deploy-check]] "
+                                    "| --self-cut K1[,K2..]");
     const auto prompt = read_ids(a.ids);
     if (prompt.empty()) throw std::invalid_argument("empty prompt");
     const auto required = prompt.size() + a.gen;
     if (!a.maxpos) a.maxpos = unsigned(required);
     strix::core::require_capacity(0, required, a.maxpos);
     if (!a.self_cut.empty()) return self_cut(a, prompt);
+    // Deployment (strix/deploy/layer_pair.hpp): the layer table and state layout below, on the shared planner, before
+    // any device owner. pipeline = layer-owned decode; disaggregated = the relay to the decoder the chain planner
+    // picks below (whole model + state there); the plan is admitted again with that decoder before any device owner.
+    std::string deploy_topology;
+    strix::deploy::Spec deploy_spec;
+    strix::deploy::LayerInventory deploy_inv;
+    std::vector<strix::deploy::DeviceFacts> deploy_devices;
+    if (a.deploy_check && a.deploy.empty()) throw std::invalid_argument("--deploy-check needs --deploy FILE|auto");
+    if (!a.deploy.empty()) {
+        const auto dinfo = strix::gguf::read_file(a.model);
+        const auto dcfg = strix::qwen35::config_from_gguf(dinfo);
+        auto dspec = strix::deploy::load_spec(a.deploy);
+        if (!strix::deploy::pinned(dspec, "context")) dspec.context = a.maxpos;
+        if (dspec.topology == "auto") dspec.topology = "disaggregated";
+        deploy_inv = strix::qwen35::pair_plan::deploy_inventory(dcfg,
+            strix::qwen35::pair_plan::layer_table(dinfo.tensors, dcfg.layers), a.wide, {"disaggregated", "pipeline"}, a.transport);
+        const auto rank = a.legacy_rank > 0 ? 1U : 0U;
+        deploy_devices = strix::deploy::inspection_devices(dspec, rank, strix::deploy::probe_device());
+        const auto plan = strix::deploy::resolve_layer_pair(dspec, deploy_devices, deploy_inv);
+        deploy_spec = dspec;
+        std::printf("%s\n", plan.to_json().c_str());
+        if (a.deploy_check) return plan.refused ? 1 : 0;
+        strix::deploy::require_plan(plan);
+        deploy_topology = plan.chosen.topology;
+    }
 
     // Topology -> planner -> this rank's stage.
     const auto topo = strix::device::start_topology(topo_cli, a.legacy_rank, a.transport);
@@ -284,8 +314,10 @@ int main(int argc, char** argv) try {
     // decoder outside the stage chain keep the layer-owned decode. The relay is ON by default (exact: ids equal to the
     // one-node reference and to the layer-owned decode; docs/optimizations.md#qwen-27b-pair-prefill-decode-relay-to-one-node);
     // STRIX_PAIR_DECODE_RELAY=0 keeps the layer-owned decode.
-    const bool relay_allowed = strix::envcfg::flag("STRIX_PAIR_DECODE_RELAY", true);
-    std::string decode_reason = !relay_allowed ? "STRIX_PAIR_DECODE_RELAY=0 (layer-owned decode)" : !chain::memory_declared(topo) ? "node memory not declared" : "";
+    const bool relay_allowed = deploy_topology.empty() ? strix::envcfg::flag("STRIX_PAIR_DECODE_RELAY", true)
+                                                       : deploy_topology == "disaggregated";
+    // An admitted deployment already charged the decoder's whole model + state against the measured budgets.
+    std::string decode_reason = !relay_allowed ? (deploy_topology.empty() ? "STRIX_PAIR_DECODE_RELAY=0 (layer-owned decode)" : "deployment pipeline (layer-owned decode)") : (deploy_topology.empty() && !chain::memory_declared(topo)) ? "node memory not declared" : "";
     chain::Plan plan;
     if (decode_reason.empty()) {
         request.layer_owned_state = false;
@@ -294,6 +326,15 @@ int main(int argc, char** argv) try {
         else if (plan.decoder < plan.first || plan.decoder > plan.last) decode_reason = "decoder outside the stage chain";
     }
     const bool relay = decode_reason.empty() && plan.stages() > 1U;
+    if (deploy_topology == "disaggregated" && !relay)
+        throw std::runtime_error("deployment disaggregated: the chain planner kept the layer-owned decode (" +
+            (decode_reason.empty() ? std::string("single stage") : decode_reason) + "); declare both nodes' memory");
+    if (deploy_topology == "disaggregated" && plan.decoder != deploy_inv.decoder) {
+        deploy_inv.decoder = plan.decoder;
+        const auto again = strix::deploy::resolve_layer_pair(deploy_spec, deploy_devices, deploy_inv);
+        std::printf("%s\n", again.to_json().c_str());
+        strix::deploy::require_plan(again);
+    }
     if (!decode_reason.empty()) {
         request.layer_owned_state = true;
         request.price_layer_owned_decode = strix::envcfg::flag("STRIX_PAIR_PRICE_LAYER_DECODE", false);

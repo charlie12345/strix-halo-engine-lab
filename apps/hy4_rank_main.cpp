@@ -661,6 +661,8 @@ int run(int argc, char** argv) {
     std::vector<double> tp_rates;
     double tp_trip_us = 0.0;
     bool tp_force = false, measured_tp = false, pair_expected = false;
+    std::string deploy_file;  // --deploy FILE|auto: shared pair admission before any device owner; --deploy-check prints it only
+    bool deploy_check = false;
     std::string prefill_route = "auto";
     std::string pair_receipt = strix::envcfg::text("STRIX_PLACEMENT_RECEIPT") ?
         strix::envcfg::text("STRIX_PLACEMENT_RECEIPT") : "";
@@ -739,6 +741,8 @@ int run(int argc, char** argv) {
         else if (a == "--tp-transport" && more) tp_spec = args[++i];
         else if (a == "--tp-trip-us" && more) tp_trip_us = std::stod(args[++i]);
         else if (a == "--tp-force") tp_force = true;
+        else if (a == "--deploy" && more) deploy_file = args[++i];
+        else if (a == "--deploy-check") deploy_check = true;
         else if (a == "--prefill-route" && more) {
             prefill_route = args[++i];
             if (!strix::hy4::hipbind::prime::valid_route(prefill_route)) throw std::invalid_argument("--prefill-route auto|one|stages|ring");
@@ -758,6 +762,35 @@ int run(int argc, char** argv) {
     if (o.parts.size() == 1U) {
         const auto parts = strix::weight_pack::gguf_parts(o.parts.front().string());
         o.parts.assign(parts.begin(), parts.end());
+    }
+    if (deploy_check && deploy_file.empty()) throw std::invalid_argument("--deploy-check needs --deploy FILE|auto");
+    if (!deploy_file.empty()) {
+        // Host-only admission on the shared planner before any device owner: the pack's tensor census and this plan's
+        // caches (strix/deploy/layer_pair.hpp). The Engram table stays in host pages and is not a device owner.
+        const auto cfg = strix::hy4::Config::from_gguf(o.parts.front());
+        std::vector<strix::gguf::FileInfo> infos;
+        for (const auto& part : o.parts) infos.push_back(strix::gguf::read_file(part));
+        std::vector<strix::hy4::hipbind::TensorSize> sizes;
+        for (const auto& info : infos)
+            for (const auto& tensor : info.tensors) sizes.push_back({tensor.name, tensor.byte_size});
+        auto dspec = strix::deploy::load_spec(deploy_file);
+        if (!strix::deploy::pinned(dspec, "context")) dspec.context = o.context;
+        if (dspec.topology == "auto") dspec.topology = tp_rank >= 0 ? "tp2" : "pipeline";
+        const auto* env_rank = strix::envcfg::text("HY4_RANK");
+        const unsigned rank = tp_rank >= 0 ? static_cast<unsigned>(tp_rank) : (env_rank && std::string_view(env_rank) == "1" ? 1U : 0U);
+        const auto* transport = strix::envcfg::text("HY4_TRANSPORT");
+        // Widest prompt window the pair picker uses when --prompt-rows is not given (receipts 1024..4096).
+        auto inv = strix::hy4::hipbind::deploy_inventory(cfg, sizes, o.prompt_rows ? o.prompt_rows : 4096U,
+            std::max(o.verify_rows, strix::hy4::hipbind::rows::kMaxVerifyRows), cut, transport ? transport : "usb4auto");
+        // The census covers the EXACT and FAST pack owners; the TURBO iu4 decode images are extra device owners.
+        for (int k = 1; k + 1 < argc; ++k)
+            if (std::string_view(argv[k]) == "--profile") inv.profile = argv[k + 1];
+        if (inv.profile == "turbo") throw std::invalid_argument("--deploy: Hy4 TURBO iu4 images are not in the pair census");
+        const auto plan = strix::deploy::resolve_layer_pair(dspec,
+            strix::deploy::inspection_devices(dspec, rank, strix::deploy::probe_device()), inv);
+        std::cout << plan.to_json() << '\n';
+        if (deploy_check) return plan.refused ? 1 : 0;
+        strix::deploy::require_plan(plan);
     }
     bool layer_pair = std::getenv("HY4_RANK") != nullptr;
     namespace hp = strix::hy4::profile;
@@ -888,7 +921,7 @@ int run(int argc, char** argv) {
     if (o.parts.empty() || prompt.empty())
         throw std::invalid_argument("usage: strix-hy4-rank PART1.gguf [PART2.gguf] --ids-file F [--gen N] [--teacher F] [--layers D] "
                                     "[--context C] [--top K] [--timing] [--prompt-rows R] [--dump-logits F] [--profile exact|fast|turbo] [--dfly-arm sel|only [--dfly FILE|off]] "
-                                    "[--rank 0|1 --cut K | --stage-map C0,C1,..,L|off --repeat K --port P --pipe-guess copy|off --window-costs ROWS:MS,...]");
+                                    "[--rank 0|1 --cut K | --stage-map C0,C1,..,L|off --repeat K --port P --pipe-guess copy|off --window-costs ROWS:MS,...] [--deploy FILE|auto [--deploy-check]]");
     // The whole-model route can verify drafts on one node or both tensor ranks.
     // The layer split instead uses the shared pipeline's copy hook.
     spec_run.whole_model = !layer_pair && spec_run.whole_model;

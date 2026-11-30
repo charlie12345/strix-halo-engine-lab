@@ -237,7 +237,20 @@ inline constexpr std::string_view kMiniVisionRecipe = "inkling2-vision-recipe";
 // 82.0 / 81.4 -> 104.8 / 103.8 tok/s. FAST band: the sealed promotion inkling2-mini-cuda-decode-split-fast (kMiniLadder).
 // Switch: STRIX_INKLING_DECODE_SPLIT=0/1.
 inline constexpr std::string_view kMiniDecodeSplit = "attn.decode.split@1";
-inline constexpr std::array<profile::Lever, 20> kMiniLevers{{
+inline constexpr std::string_view kMiniIntegerPrefillDense = "integer.prefill.dense@1";
+inline constexpr std::string_view kMiniIntegerPrefillMoe = "integer.prefill.moe@1";
+inline constexpr std::string_view kMiniIntegerDecodeDense = "integer.decode.dense@1";
+inline constexpr std::string_view kMiniIntegerDecodeMoe = "integer.decode.moe@1";
+constexpr profile::Lever mini_integer_measurement_lever(std::string_view name, std::string_view env) {
+    return {.name = name, .env = env, .option = "", .value = {}, .builtin = "0",
+            .kind = profile::Kind::bit_changing, .runnable = {false, true, false, true}, .target = "", .off = "0",
+            .source = "explicit FAST/TURBO measurement; waits for per-phase timing and gate v2 receipts",
+            .omit_builtin_fingerprint = true,
+            .identity = {{{"0", "v1"}, {"w8a8", "signed-w8a8-g32-v1"},
+                          {"w4a8", "signed-w4a8-g32-v1"}, {"w4a4", "signed-w4a4-g32-v1"}}},
+            .omit_off_from_ladder = true};
+}
+inline constexpr std::array<profile::Lever, 24> kMiniLevers{{
     {kMiniMoeW4a4, "STRIX_INK_MOE_W4A4", "", {"", "r2", "", "iu4"}, "0", profile::Kind::bit_changing,
      {false, true, false, true}, {false, true, false, true}, "r2", "0",
      "FAST r2 (CUDA sm_120, prompt prefill) in the regimes of its sealed promotion band (kMiniLadder); elsewhere the tier "
@@ -355,6 +368,10 @@ inline constexpr std::array<profile::Lever, 20> kMiniLevers{{
                "on re-run (16 / 16)",
      .omit_builtin_fingerprint = true,
      .identity = {{{"0", "v1"}, {"1", "cuda-sm120-prepared-flash-decode-split-d128-v1"}}}},
+    mini_integer_measurement_lever(kMiniIntegerPrefillDense, "STRIX_INK_INTEGER_PREFILL_DENSE"),
+    mini_integer_measurement_lever(kMiniIntegerPrefillMoe, "STRIX_INK_INTEGER_PREFILL_MOE"),
+    mini_integer_measurement_lever(kMiniIntegerDecodeDense, "STRIX_INK_INTEGER_DECODE_DENSE"),
+    mini_integer_measurement_lever(kMiniIntegerDecodeMoe, "STRIX_INK_INTEGER_DECODE_MOE"),
 }};
 
 // TURBO prefill timing of the iu4 cell on gfx1151 (one node, one binary for the CLI and strix-serve, prompt prefill time

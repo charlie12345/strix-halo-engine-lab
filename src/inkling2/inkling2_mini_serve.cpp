@@ -127,6 +127,7 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     const auto resolution = resolve_mini_profile(out.weight_options, true);
     out.packed_decode_flag = out.packed_decode_flag || resolution.selected(kMiniPackedVariant);
     out.tier = resolution.profile;
+    out.integer_projection = mini_integer_selection(resolution);
     out.weight_options.lowbit_turbo = mini_lowbit_turbo(resolution);
     // STRIX_INK_LOWBIT_HEAD=sp4t|sp4t-attn (FAST / TURBO, explicit): the SP4 head or attention + head decode arm through the same
     // resolver and weight load as the command line (BF16 image prefills, the SP4 copies decode; needs

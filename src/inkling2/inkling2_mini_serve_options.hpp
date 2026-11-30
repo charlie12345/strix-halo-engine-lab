@@ -50,6 +50,7 @@ struct MiniServeOptions {
     std::optional<double> prompt_share;
     std::uint64_t kv_bytes = 0;
     MiniWeightOptions weight_options;
+    MiniIntegerSelection integer_projection{};
     profile::Name tier = profile::Name::standard;
     // Resolved operand class of the FAST W4A4 expert lever (mini_moe_w4a4_class; bf16 = off): the served prefill runs
     // the class the profile line reports, as the CLI and the gate do.

@@ -238,9 +238,14 @@ inline constexpr exec::DecodeCandidate<CudaDecoder> kCudaDecoders[]{
 };
 
 inline CudaStepRoute resolve_cuda_step_route(const Options& options, const StepProgramOptions& program_options,
-                                             weight::FormatId storage, bool resident_k1) {
+                                             weight::FormatId storage, bool resident_k1, bool integer_projection = false) {
     using Mode = serve::CliSpeculation;
     const auto requested_mode = options.generation.speculation;
+    if (integer_projection) {
+        if (program_options.requested || program_options.latency_forms_set || !program_options.epilogue_fusion)
+            throw std::invalid_argument("integer projection measurement requires the CUDA resident route");
+        return {false, requested_mode, {}, false};
+    }
     const bool has_decode = options.gate_manifest ? options.gate_mode == session::HeadGateMode::decode
                                                   : options.generation.generate >= 2U;
     if (program_options.requested) {

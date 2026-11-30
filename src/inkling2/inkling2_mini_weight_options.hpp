@@ -1,5 +1,6 @@
 #pragma once
 
+#include "inkling2_mini_integer_policy.hpp"
 #include "core/resident_row_plan.hpp"
 #include "inkling2_mini_resident_route.hpp"
 #include "moe_core/grouped_w4a4.hpp"
@@ -751,6 +752,8 @@ inline profile::Resolution resolve_mini_profile(const MiniWeightOptions& options
         ((tier.profile != profile::Name::fast && tier.profile != profile::Name::turbo) || options.disable_q8 ||
          !native_execution))
         throw std::invalid_argument("--qualify-weights requires --profile fast or turbo and native model execution");
+    if (mini_integer_selection(tier).active() && !native_execution)
+        throw std::invalid_argument("Inkling 2 Mini integer projection measurement requires native execution");
     static_cast<void>(mini_moe_w4a4(tier));  // refuse a malformed or unrunnable explicit switch early
     static_cast<void>(mini_prepared_round_fold(tier));
     static_cast<void>(mini_combine_image(tier));
@@ -848,6 +851,17 @@ inline moe_core::grouped_w4a4::Activations mini_prompt_moe(const MiniWeightOptio
     inputs.regime.promotion_execution = promoted;
     auto selected = resolve_mini_weight_profile(options, inputs);
     admit_mini_strixpack_receipt(selected);
+    if (mini_integer_selection(selected).prefill_moe != MiniIntegerMode::off) {
+        const auto legacy = std::ranges::find_if(selected.entries, [](const profile::Entry& entry) {
+            return entry.lever->name == kMiniMoeW4a4;
+        });
+        if (legacy != selected.entries.end() && legacy->value != legacy->lever->off) {
+            legacy->value = legacy->lever->off;
+            legacy->status = profile::Status::off;
+            legacy->reason = "the explicit integer prefill measurement owns the expert projections";
+            legacy->ladder.clear();
+        }
+    }
     if (!promoted.empty()) mini_print_promotion_receipt(selected, profile::Phase::prefill);
     if (print)
         for (const auto& entry : selected.entries)

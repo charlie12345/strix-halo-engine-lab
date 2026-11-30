@@ -55,6 +55,7 @@ inline MiniServeCohort make_mini_device_cohort(
                                                            serve::request_weight_routing_enabled());
     const auto& weight_options = weight_selection.options;
     const auto& lowbit_head = weight_selection.instance;
+    const auto integer = opt.integer_projection;
     if (weight_selection.per_request && weight_selection.residency.resident) {
         std::cerr << weight_selection.residency.reason << '\n';
     } else {
@@ -148,6 +149,7 @@ inline MiniServeCohort make_mini_device_cohort(
                 opt.experts_nvfp4, opt.controller_one_plane, route, lowbit, slot_cap,
                 wants_windows && mini_verify_limit(packed_decode) == kMiniWideVerifyRows,
                 kServeHip && opt.packed_decode_flag);
+            decoder->set_integer_projection(integer, opt.tier);
             if (!mini_decode_only_pack_route_ok(calibrated, decode_only_pack, decoder->prefill_emits_first())) {
                 if (weight_selection.per_request)
                     throw std::runtime_error("request weight residency requires the admitted emits-first route");
@@ -169,7 +171,7 @@ inline MiniServeCohort make_mini_device_cohort(
             // decoder declines windows on a calibrated low-bit target (mini_speculation_policy never requests both).
             windows = decoder->set_slot_windows(wants_windows);
             windows_declined = "decoder declined verify windows";
-            mixed_dspark_rows = !kServeHip && windows && slot_cap > 1U && draft_taps && drafter.enabled() &&
+            mixed_dspark_rows = !integer.active() && !kServeHip && windows && slot_cap > 1U && draft_taps && drafter.enabled() &&
                 serve::mixed_rounds_enabled() && envcfg::flag("STRIX_INKLING_MIXED_DSPARK", false)
                 ? std::min(opt.context, MiniDSparkCheckpoint::context_window) : 0U;
             decoder->set_cohort_draft_taps(mixed_dspark_rows);
@@ -177,7 +179,7 @@ inline MiniServeCohort make_mini_device_cohort(
             // Verify window programs for the staged windows: the command line's rule (on by default,
             // STRIX_INKLING_WINDOW_PROGRAMS=0 turns them off) and its proven levers (identity fixture q52r: EXACT levers only), so a served window runs the command
             // line's window arithmetic and wall.
-            window_programs = windows && mini_window_programs_requested();
+            window_programs = windows && !integer.active() && mini_window_programs_requested();
             // The fold the backend runs (levers), not the request: CUDA declines the default-on fold.
             if (window_programs && !mini_window_programs_proven(opt.combine_image, levers.prepared_round_fold,
                                                                 opt.experts_nvfp4, opt.controller_one_plane,

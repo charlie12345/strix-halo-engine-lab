@@ -52,12 +52,14 @@ public:
                      bool combine_image = false, bool prepared_round_fold = false, bool narrow_experts = false,
                      bool controller_one_plane = false, bool attn_projected_bias = false, bool screened_head = false,
                      unsigned verify_rows = 0U, MiniLowBitRows lowbit = {}, bool plain_program = false,
-                     const char* dflash = nullptr, bool block_wins_ties = false, bool decode_split = false)
+                     const char* dflash = nullptr, bool block_wins_ties = false, bool decode_split = false,
+                     MiniIntegerSelection integer = {}, profile::Name tier = profile::Name::standard)
         : decoder_(load.checkpoint, load.positions, load.prefill_chunk, load.packed_decode, step_graphs, storage,
                    load.verify_rows, dspark != nullptr || dflash != nullptr || load.scl, 1U, load.prefill_tail, narrow_experts, controller_one_plane, false, lowbit, 0U,
                    load.verify_rows > kMiniMaxVerifyRows &&
                        mini_verify_limit(load.packed_decode) == kMiniWideVerifyRows),
           projected_bias_(attn_projected_bias), block_wins_ties_(block_wins_ties) {
+        decoder_.set_integer_projection(integer, tier);
         const auto levers = configure_mini_decoder(decoder_, moe_w4a4, combine_image, prepared_round_fold,
                                                    attn_projected_bias, screened_head, verify_rows);
         require_mini_calibrated_cli_slot(lowbit, decoder_.slot_bytes());
@@ -89,7 +91,7 @@ public:
         const char* row_route = strix::envcfg::text("STRIX_INKLING_PLAIN_ROW_ROUTE");
         if (row_route && std::string_view(row_route) == "resident") plain_program = false;
         // The fold the backend runs (levers), not the request: CUDA declines the default-on fold, so the program stays.
-        if (plain_program && !combine_image && !levers.prepared_round_fold && !narrow_experts) {
+        if (plain_program && !integer.active() && !combine_image && !levers.prepared_round_fold && !narrow_experts) {
             plain_.emplace(decoder_, true, mini_latency_forms(kMiniDefaultForms));
             // The decode split's band row was timed without speculation. With a drafter the split moves the trajectory
             // and the drafter's acceptance with it and measured no gain (ink_rtx s4, block drafter, 5 prompts: geometric
@@ -118,7 +120,7 @@ public:
         // Off switch STRIX_INKLING_WINDOW_PROGRAMS=0. With a drafter every width is captured here, at load, so no capture
         // wall enters a timed decode (prewarm_window_programs; the line counts them, and the end line counts any later).
         const bool asked = mini_window_programs_requested();  // the server's rule too (inkling2_mini_weight_options.hpp)
-        const bool proven = mini_window_programs_proven(combine_image, levers.prepared_round_fold, narrow_experts,
+        const bool proven = !integer.active() && mini_window_programs_proven(combine_image, levers.prepared_round_fold, narrow_experts,
                                                         controller_one_plane, moe_w4a4, attn_projected_bias, storage);
         if (asked && proven) decoder_.set_window_programs(true);
         else if (asked) std::cerr << "inkling2 verify window programs declined (unproven for this profile: the identity "
@@ -320,6 +322,7 @@ inline void run_gate(const char* checkpoint, const Options& options, std::span<c
             options.step_graphs.value_or(MiniResidentBackend::resolve_step_graphs()), weights.roles(),
             0U, false, 1U, 0U, mini_experts_nvfp4(options.tier),
             mini_controller_one_plane(options.tier), false, lowbit);
+        decoder->set_integer_projection(mini_integer_selection(options.tier), options.tier.profile);
         levers = configure_mini_decoder(*decoder, options.tier);
         require_mini_calibrated_cli_slot(lowbit, decoder->slot_bytes());
         return decoder;
@@ -543,6 +546,7 @@ int main(int argc, char** argv) {
 #if defined(STRIX_INKLING2_MEDIA)
         family.media = cli::mini_media_opener(options.tier, std::cerr);  // image recipe: this run's resolution
 #endif
+        const auto integer = mini_integer_selection(options.tier);
         const auto schedule = mini_prefill_schedule_from_env(cli::kMiniHipSchedule, options.tier.profile);
         family.prefill_tail_divisor = schedule.tail_divisor;
         if (!options.generation.prefill_chunk_explicit) {
@@ -551,6 +555,7 @@ int main(int argc, char** argv) {
         }
 #if !defined(__HIPCC__)
         if (options.forced_verify_rows) {
+            if (integer.active()) throw std::invalid_argument("integer projection measurement uses --gate-mode decode");
             cli::run_forced_verify(argv[1], options);
             return 0;
         }
@@ -600,7 +605,7 @@ int main(int argc, char** argv) {
 #if defined(STRIX_INKLING2_STEP_PROGRAM)
         const char* grouped_prepare = strix::envcfg::text("STRIX_INKLING_K1BIND");
         const bool resident_k1 = grouped_prepare && std::string_view(grouped_prepare) == "1";
-        const auto route = cli::resolve_cuda_step_route(options, program_options, weights.storage, resident_k1);
+        const auto route = cli::resolve_cuda_step_route(options, program_options, weights.storage, resident_k1, integer.active());
         const bool step_program = route.program;
         plain_program = route.plain_program;
         options.generation.speculation = route.speculation;
@@ -663,7 +668,7 @@ int main(int argc, char** argv) {
         else
 #endif
         family.load = [&loaded, &resolve_weights, &options, &weight_options, step_graphs, &drafter, &block_drafter, plain_program,
-                       block_arm, parsed_weights = weight_options, device = early.scope.device_class,
+                       block_arm, integer, parsed_weights = weight_options, device = early.scope.device_class,
                        product = early.scope.cost_device,
                        combine_image = mini_combine_image(options.tier),
                        round_fold = mini_prepared_round_fold(options.tier),
@@ -707,7 +712,8 @@ int main(int argc, char** argv) {
                                               loaded->scope.view(), extent, "cli", [&](MiniLowBitRows lowbit) {
                 return std::make_unique<cli::DeviceCliDecoder>(load, step_graphs, loaded->plan.roles(), dspark,
                     moe_w4a4, combine_image, round_fold, narrow, controller_one_plane, projected_bias, screened_head,
-                    verify_rows, std::move(lowbit), plain_program, dflash, block_arm.wins_ties, decode_split);
+                    verify_rows, std::move(lowbit), plain_program, dflash, block_arm.wins_ties, decode_split,
+                    integer, options.tier.profile);
             });
             const bool pack_declined = weight_options.governed_sp4 &&
                                        loaded->plan.head_storage != strix::weight::kSP4TWeightStorage;

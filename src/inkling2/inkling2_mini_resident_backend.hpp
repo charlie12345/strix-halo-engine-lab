@@ -5,6 +5,7 @@
 #include "strix/device/runtime.hpp"
 #include "strix/env_flags.hpp"
 #include "inkling2_mini_calibration.hpp"
+#include "inkling2_mini_integer_device.hpp"
 #include "inkling2_mini_controller_device.hpp"
 #include "inkling2_mini_resident_route.hpp"
 #include "inkling2_mini_residual_device.hpp"
@@ -91,11 +92,24 @@ using MiniNativeGqaBackend = MiniPreparedCudaBackend;
 template <class Base = MiniNativeGqaBackend>
 struct MiniResidentGqaBackend : Base {
     using Status = typename Base::Status;
-    using Base::linear;
     using Base::success;
     using Base::invalid;
     std::uint64_t* null_applications{};
     core::LowBitArithmetic lowbit_arithmetic = kMiniLowBitArithmetic;
+    MiniIntegerDenseBinding integer_dense{};
+
+    Status linear(const float* input, unsigned width, unsigned rows,
+                  std::span<const MiniAttentionLinear> views) const {
+        if (!integer_dense) return Base::linear(input, width, rows, views);
+        return mini_integer::project_rows(integer_dense.route, integer_dense.scratch, input, width, rows, views,
+            this->stream,
+            [&](const auto& projection, unsigned columns) -> const mini_integer::Image* {
+                if (const auto* image = integer_dense.find(projection, columns)) return &image->image;
+                return nullptr;
+            },
+            [&](std::span<const MiniAttentionLinear> group) { return Base::linear(input, width, rows, group); },
+            [&](float* output, std::size_t count) { return Base::round(output, count); });
+    }
 
     Status linear(const float* input, unsigned width, unsigned rows,
                   std::span<const core::ResidentRowProjection> views) const {
@@ -121,11 +135,22 @@ struct MiniResidentGqaBackend : Base {
     }
 
 #if defined(__HIPCC__)
-    using Base::try_grouped_linear;
+    std::optional<Status> try_grouped_linear(
+        unsigned width, std::span<const core::InputRowProjection<MiniAttentionLinear>> members) const {
+        if (integer_dense) return std::nullopt;
+        return Base::try_grouped_linear(width, members);
+    }
+
+    auto output_image_plan(unsigned width, unsigned rows, std::span<const MiniAttentionLinear> views,
+                           const float* input, const float* logits) const
+        requires requires(const Base& base) { base.output_image_plan(width, rows, views, input, logits); } {
+        return Base::output_image_plan(width, rows, integer_dense ? std::span<const MiniAttentionLinear>{} : views,
+                                       input, logits);
+    }
 
     std::optional<Status> try_grouped_linear(
         unsigned width, std::span<const core::InputRowProjection<core::ResidentRowProjection>> members) const {
-        if (!Base::grouped_linear_enabled()) return std::nullopt;
+        if (integer_dense || !Base::grouped_linear_enabled()) return std::nullopt;
         std::array<core::InputRowProjection<MiniAttentionLinear>, core::dense_linear::kWideTightGroupMax> bf16{};
         if (members.size() > bf16.size()) return std::nullopt;
         for (std::size_t i = 0; i < members.size(); ++i) {
@@ -141,7 +166,7 @@ struct MiniResidentGqaBackend : Base {
 
     // The grouped glue computes the logits in the forward order only: the null-order count keeps the separate stages.
     bool decode_glue_admitted() const requires requires(const Base& base) { base.decode_glue_admitted(); } {
-        return !null_applications && Base::decode_glue_admitted();
+        return !null_applications && !integer_dense && Base::decode_glue_admitted();
     }
 
     Status relative_logits(const float* input, const std::uint16_t* weights, float* output, unsigned rows,
@@ -402,7 +427,17 @@ public:
     // HIP: the rotated integer class (Activations::iu4_rot, moe_core/grouped_iu4a4.hpp, grouped-iu4a4-rot-v1): every layer
     // whose experts pass admission gets a rotated image of both projections here (load time; ~13 GB at Inkling 2 Mini
     // shapes) and multi-row prefill chunks run it; the NVFP4 classes are CUDA values (ignored). CUDA declines iu4_rot.
+    void set_integer_projection(MiniIntegerSelection selection, lowprec::Tier tier) {
+        if (selection.active()) integer_.emplace(selection, tier, weights_, matrices_.data(), max_rows_, stream_);
+    }
+
+    [[nodiscard]] bool integer_prefill() const {
+        return integer_ && (integer_->dense_active(MiniAppendKind::prefill) || integer_->moe_active(MiniAppendKind::prefill));
+    }
+
     void set_moe_w4a4(moe_core::grouped_w4a4::Activations activations) {
+        if (integer_ && integer_->moe_active(MiniAppendKind::prefill))
+            activations = moe_core::grouped_w4a4::Activations::bf16;
         // Admission for this build's backend: a class the backend cannot run is refused (CUDA: the W4A4 classes; HIP: iu4_rot).
         static_cast<void>(admit_mini_moe_w4a4(activations, kMiniBuildBackend));
 #if defined(__HIPCC__)
@@ -991,6 +1026,7 @@ private:
         const auto* device_position = capture_position();
         const std::span<const MiniResidentAttentionGroup> visits =
             single ? std::span<const MiniResidentAttentionGroup>(single, 1U) : groups;
+        const auto integer_dense = integer_ ? integer_->dense(integer_kind_, visit.physical_layer) : MiniIntegerDenseBinding{};
         const auto image_of = [&](const MiniResidentAttentionGroup& group, std::size_t base) {
             return attn_core::PreparedGqaAttentionRows{
                 prep.query + base * kQueryWidth, prep.key + base * kKvWidth, prep.value + base * kKvWidth,
@@ -1019,7 +1055,7 @@ private:
                 check(hipErrorInvalidValue);
         };
         const detail::MiniResidentGqaBackend<detail::MiniPreparedHipImageBackend> adapter{
-            {{{stream_}, prepared_round_fold_}, operand_image}, gate_order_null_ ? &null_applications_ : nullptr, lowbit_arithmetic_};
+            {{{stream_}, prepared_round_fold_}, operand_image}, gate_order_null_ ? &null_applications_ : nullptr, lowbit_arithmetic_, integer_dense};
         const auto prepare_with = [&](const auto& body) { return body(adapter); };
         auto* operand_failure = failure;
         const auto launch_group = [&](const MiniResidentAttentionGroup& group, std::size_t base) {
@@ -1101,12 +1137,13 @@ private:
         // BF16 gated product, so the linears declare bf16_exact (one plane, same bits) where the staged attention
         // weights are certified (finite, ranges kept finite); otherwise they keep FP32 operands (three planes).
         const detail::MiniPreparedCudaBackend native = attention_operand_backend();
-        const detail::MiniResidentGqaBackend<> adapter{native, gate_order_null_ ? &null_applications_ : nullptr};
+        const detail::MiniResidentGqaBackend<> adapter{native, gate_order_null_ ? &null_applications_ : nullptr,
+                                                       kMiniLowBitArithmetic, integer_dense};
         // One-row decode over native BF16 weights with a rows profile issues the
         // projection groups as one grouped rows call at the first round (the
         // incumbent CUDA prepare); resident Q8_0 weights keep the plain adapter.
         const auto prepare_with = [&](const auto& body) {
-            if (rows_profile_ && rows == 1U && !weights_.compact()) {
+            if (rows_profile_ && rows == 1U && !weights_.compact() && !integer_dense) {
                 const detail::MiniResidentGqaBackend<detail::MiniPreparedCudaProjectionBatch> batch{
                     {native, rows, *rows_profile_}, adapter.null_applications};
                 return body(batch);
@@ -1223,7 +1260,7 @@ private:
                 mini_hip_bias_in_attention(rows, key_splits(image_of(*single, 0U)), device_position,
                                            work.relative_features, bias_weights)) {
                 const detail::MiniResidentGqaBackend<detail::MiniPreparedHipImageProjectedBackend> projected{
-                    {{{{stream_}, prepared_round_fold_}, operand_image}}, nullptr, lowbit_arithmetic_};
+                    {{{{stream_}, prepared_round_fold_}, operand_image}}, nullptr, lowbit_arithmetic_, integer_dense};
                 check(prepare(projected));
                 check(enqueue_mini_hip_attention_projected<true>(visit, image_of(*single, 0U), cache_of(*single),
                                                                  work.relative_features, bias_weights, failure, stream_));
@@ -1248,8 +1285,8 @@ private:
                 check(dispatch_mini_cuda_attention(
                     visit, image_of(*single, 0U), single->state.kv, work.relative_features, bias_weights, failure, stream_,
                     [&] {
-                        const detail::MiniResidentGqaBackend<detail::MiniPreparedCudaProjectedBackend> projected{{native},
-                                                                                                             nullptr};
+                        const detail::MiniResidentGqaBackend<detail::MiniPreparedCudaProjectedBackend> projected{
+                            {native}, nullptr, kMiniLowBitArithmetic, integer_dense};
                         return prepare(projected);
                     },
                     [&] {
@@ -1306,7 +1343,7 @@ private:
                 capture_calibration(gated, rows, std::span(&target, 1U));
             }
         };
-        if (weights_.compact() && lowbit_chunk_) {
+        if (weights_.compact() && lowbit_chunk_ && !integer_dense) {
             auto weights = weights_.compact_attention(visit.physical_layer);
             weights.key_convolution = lag;
             weights.value_convolution = lag + kKvWidth * kConvTaps;
@@ -1512,26 +1549,32 @@ private:
         if (weights_.narrow_experts())
             check(enqueue_mini_hip_resident_moe_for<MiniMoeNarrowConfig>(layer, rows, input, logits, bias, output, buffers,
                                                                          matrices, csr, planned, workspace, stream_,
-                                                                         gate_route_tap_));
+                                                                         gate_route_tap_, {},
+                                                                         integer_moe<MiniMoeNarrowConfig>(layer)));
         else
             check(enqueue_mini_hip_resident_moe(layer, rows, input, logits, bias, output, buffers,
                                                 matrices, csr, planned, workspace, stream_, gate_route_tap_,
                                                 iu4 ? moe_core::grouped_iu4a4::Selection{&iu4_images_[layer]}
-                                                    : moe_core::grouped_iu4a4::Selection{}));
+                                                    : moe_core::grouped_iu4a4::Selection{}, integer_moe<MiniMoeConfig>(layer)));
 #else
         if (weights_.narrow_experts())
             check(enqueue_mini_cuda_resident_moe_decoded<MiniMoeNarrowConfig>(
                 moe_decode_, layer, rows, input, logits, bias, output, buffers, matrices, csr, planned, workspace, stream_,
-                gate_route_tap_, activations, moe_schedule_));
+                gate_route_tap_, activations, moe_schedule_, false, integer_moe<MiniMoeNarrowConfig>(layer)));
         else
             check(enqueue_mini_cuda_resident_moe_decoded(moe_decode_, layer, rows, input, logits, bias, output, buffers,
                                                          matrices, csr, planned, workspace, stream_, gate_route_tap_,
                                                          activations, moe_schedule_,
-                                                         chunk_w4a4_));
+                                                         chunk_w4a4_, integer_moe<MiniMoeConfig>(layer)));
 #endif
     }
 
 private:
+    template <class Config>
+    mini_integer_moe::Override<Config> integer_moe(unsigned layer) const {
+        return integer_ ? integer_->moe<Config>(integer_kind_, layer) : mini_integer_moe::Override<Config>{};
+    }
+
 #if defined(__HIPCC__)
     // Rotated images of both expert projections of every admitted layer (gate/up in the paired column order), built once
     // from the resident matrices; a layer whose matrices do not sit at one code stride keeps the BF16 tile.
@@ -1591,10 +1634,12 @@ private:
         // Cohorts may schedule independent decode lanes with the verify kernel form. The receipt still names
         // the full decode cohort and the active width of this pass.
         const auto weight_kind = decode_cohort_width ? MiniAppendKind::decode : kind;
+        integer_kind_ = weight_kind;
         lowbit_chunk_ = lowbit_applies(weight_kind, rows) &&
                         (!weights_.bf16_bound() || decode_cohort_width == 0U ||
                          mini_lowbit_receipt_width(decode_cohort_width));
-        route_ = mini_resident_chunk_route(kind, rows, packed_decode_, moe_w4a4_bound(), cohort_rows_, grouped_prefill_);
+        route_ = mini_integer_chunk_route(kind, rows, packed_decode_, moe_w4a4_bound(), cohort_rows_, grouped_prefill_,
+                                          integer_ && integer_->moe_active(integer_kind_));
 #if defined(__HIPCC__)
         chunk_iu4_ = iu4_on_ && kind == MiniAppendKind::prefill && rows > 1U;
 #else
@@ -1797,6 +1842,8 @@ private:
     std::optional<mini_gpu::Buffer<std::uint8_t>> moe_nvfp4_;  // A4 activation images of a pass (grouped_iu4a4::act_bytes)
 #endif
     core::LowBitArithmetic lowbit_arithmetic_;
+    std::optional<MiniIntegerBindings> integer_;
+    MiniAppendKind integer_kind_ = MiniAppendKind::prefill;
     bool step_graphs_;
     unsigned route_flag_rows_ = 1U;
     std::vector<unsigned> host_flags_;  // host copy of the route / attention status words of the last call

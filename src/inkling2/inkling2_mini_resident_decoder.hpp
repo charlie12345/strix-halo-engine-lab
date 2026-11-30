@@ -1153,6 +1153,10 @@ public:
     // Resolved operand class of the FAST W4A4 expert lever (mini_moe_w4a4_class; bf16 = off); set once after
     // construction. No bool form: a bool would drop the class and run nearest@1 for mse / mse-gate-up.
     void set_moe_w4a4(moe_core::grouped_w4a4::Activations activations) { backend_.set_moe_w4a4(activations); }
+    void set_integer_projection(MiniIntegerSelection selection, profile::Name tier) {
+        if (!selection.active()) return;
+        backend_.set_integer_projection(selection, mini_integer_tier(tier));
+    }
     // Resolved exact down-image lever (mini_combine_image); set once after construction. True when the image route is
     // active (HIP, qualified target); every entry point that resolves the profile passes the resolved state.
     bool set_combine_image(bool selected) { return backend_.set_combine_image(selected); }
@@ -2031,7 +2035,7 @@ private:
         facts.decode_rows = decode_rows_;
         facts.lowbit_timing = static_cast<bool>(lowbit_timing_);
         facts.compact_prompt_weights = backend_.lowbit_applies(MiniAppendKind::prefill, kMiniGroupSoloRows + 1U);
-        facts.integer_class = backend_.prefill_iu4_selected() || backend_.moe_w4a4_bound();
+        facts.integer_class = backend_.integer_prefill() || backend_.prefill_iu4_selected() || backend_.moe_w4a4_bound();
         facts.narrow_expert_image = weight_plan_.narrow_bytes() != 0U;
         facts.draft_taps = !draft_taps_.span().empty() &&
             (group_refuse_draft_taps_ ? *group_refuse_draft_taps_ : envcfg::flag("STRIX_INKLING_GROUP_TAPS_REFUSE", true));

@@ -3,6 +3,10 @@
 #include "inkling2_mini_expert_hip.hpp"
 #include "inkling2_mini_moe.hpp"
 
+#if defined(__HIPCC__) || defined(__CUDACC__)
+#include "moe_core/grouped_integer_projection.hpp"
+#endif
+
 #if defined(__HIPCC__)
 #include "moe_core/route_wave_kernel.hpp"
 #include "moe_core/route_tap_hip.hpp"
@@ -20,7 +24,8 @@ inline hipError_t enqueue_mini_hip_resident_moe_for(
     MiniMoeResidentRouteBuffers buffers, std::span<const MiniMoeExpert> matrices,
     moe_core::device_grouped::CsrTables csr, moe_core::device_grouped::Output out,
     MiniMoeWorkspace workspace, hipStream_t stream, moe::RouteTap* tap = nullptr,
-    moe_core::grouped_iu4a4::Selection iu4 = {}) {
+    moe_core::grouped_iu4a4::Selection iu4 = {},
+    moe_core::grouped_integer_projection::Override<Config> integer = {}) {
     const auto select = [physical, tap](std::span<const float> logits, std::span<const float> selection_bias,
                            MiniMoeResidentRouteBuffers route, unsigned count, hipStream_t route_stream) {
         using Traits = moe::RouteWaveTraits<true, true>;
@@ -38,7 +43,8 @@ inline hipError_t enqueue_mini_hip_resident_moe_for(
     return mini_grouped::enqueue_resident<Config, MiniHipMoeBackend>(
         physical, rows, input, router_logits, bias, output, buffers, matrices, csr, out, workspace, stream,
         mini_grouped::LogitExtent::exact, select, moe_core::grouped_microscaled::Decode::reference,
-        moe_core::grouped_w4a4::Activations::bf16, moe_core::grouped_microscaled::Schedule::automatic, iu4);
+        moe_core::grouped_w4a4::Activations::bf16, moe_core::grouped_microscaled::Schedule::automatic, iu4,
+        moe_core::grouped_microscaled::Form::bf16_tile, false, integer);
 }
 
 inline hipError_t enqueue_mini_hip_resident_moe(
@@ -47,9 +53,10 @@ inline hipError_t enqueue_mini_hip_resident_moe(
     MiniMoeResidentRouteBuffers buffers, std::span<const MiniMoeExpert> matrices,
     moe_core::device_grouped::CsrTables csr, moe_core::device_grouped::Output out,
     MiniMoeWorkspace workspace, hipStream_t stream, moe::RouteTap* tap = nullptr,
-    moe_core::grouped_iu4a4::Selection iu4 = {}) {
+    moe_core::grouped_iu4a4::Selection iu4 = {},
+    moe_core::grouped_integer_projection::Override<MiniMoeConfig> integer = {}) {
     return enqueue_mini_hip_resident_moe_for<MiniMoeConfig>(physical, rows, input, router_logits, bias, output, buffers,
-                                                            matrices, csr, out, workspace, stream, tap, iu4);
+                                                            matrices, csr, out, workspace, stream, tap, iu4, integer);
 }
 #endif
 

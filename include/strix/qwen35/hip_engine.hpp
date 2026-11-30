@@ -22,6 +22,7 @@
 #include "strix/qwen35/engine_types.hpp"
 #include "strix/session/slot_rows.hpp"
 
+namespace strix::pair { struct PairHello; }
 namespace strix::spec { class DraftRows; }
 namespace strix::core { struct LoopPlan; struct LoopAdapterPack; struct ThinkingRows; }
 
@@ -116,6 +117,7 @@ public:
 
     [[nodiscard]] const Config& config() const;
     [[nodiscard]] std::uint32_t vocab() const;
+    [[nodiscard]] pair::PairHello pair_hello(std::uint32_t protocol, std::uint32_t rank) const;
     [[nodiscard]] static constexpr std::uint32_t max_rows() { return 16U; }
     [[nodiscard]] std::uint32_t prefill_rows() const;  // widest forward_commit window (options)
     [[nodiscard]] std::uint32_t committed() const;
@@ -180,7 +182,13 @@ public:
 
     // One full-model forward over independent, contiguous groups of rows. Leading eager groups
     // append prompt rows immediately. The rest stage a window whose prefix is kept by commit_slots.
+    // A split stage uses the same packed slot forward as the whole model.
+    // A non-embedding stage imports the residual before the call; only the
+    // final stage writes picks/logits. The split uses paged exact KV.
     void configure_slots(std::uint32_t slots);
+    [[nodiscard]] std::size_t packed_slot_state_bytes(std::uint32_t rows) const;
+    void export_packed_slot(std::uint32_t slot, std::uint32_t rows, std::span<std::byte> state) const;
+    void import_packed_slot(std::uint32_t slot, std::uint32_t rows, std::span<const std::byte> state);
     void reset_slot(std::uint32_t slot);
     void release_slot(std::uint32_t slot);
     void forward_slots(std::span<const session::SlotRows> groups, std::span<const std::uint32_t> tokens,

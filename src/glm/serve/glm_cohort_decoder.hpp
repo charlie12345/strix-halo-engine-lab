@@ -37,6 +37,7 @@
 #include "glm_serve_control.hpp"
 
 #include <algorithm>
+#include <concepts>
 #include <memory>
 #include <cstdint>
 #include <numeric>
@@ -49,6 +50,10 @@ namespace strix::glm::serve {
 using ::strix::serve::FixedKvCohort;
 using ::strix::serve::PromptPieceRule;
 using ::strix::serve::SlotRows;
+
+// Prompts below this many rows may share one grouped prompt pass: up to ~256 rows a lone short prompt reads most routed
+// experts once anyway (union of 8-of-288 routes), so grouping such prompts reads them once for all members.
+inline constexpr std::uint32_t kGroupShortRows = 257U;
 
 // Verify rows of one spec_stage call: per row the merged greedy id and the non-finite flag (0 = finite).
 struct SpecStageOut {
@@ -128,6 +133,60 @@ public:
             at += n;
         }
         return next;
+    }
+
+    // Grouped whole prompts (FixedKvCohort's emits-first group route, serve::plan_prefill_group): one
+    // Ops::prefill_mtp_group over the members, each a whole prompt of at most one chunk (one prefill call when alone).
+    // Each member's state and first id equal its prefill_slot_first(slot, prompt, true); firsts[i] is member i's.
+    void prefill_group_first(std::span<const std::uint32_t> slots, std::span<const std::span<const std::uint32_t>> prompts,
+                             std::span<std::uint32_t> firsts) {
+        if constexpr (kOpsGroups) {
+            settle_keeps();
+            if (slots.empty() || prompts.size() != slots.size() || firsts.size() != slots.size())
+                throw std::invalid_argument("GLM cohort decoder: group members, prompts and firsts differ");
+            if (!group_ready()) throw std::logic_error("GLM cohort decoder: grouped prompts need the MTP chunked bootstrap");
+            const std::uint64_t member_rows = group_member_rows();
+            std::uint64_t rows = 0;
+            for (std::size_t i = 0; i < slots.size(); ++i) {
+                check_slot(slots[i]);
+                for (std::size_t j = 0; j < i; ++j)
+                    if (slots[j] == slots[i]) throw std::invalid_argument("GLM cohort decoder: a slot appears twice in a group");
+                if (prompts[i].empty() || prompts[i].size() > member_rows)
+                    throw std::invalid_argument("GLM cohort decoder: a group member is a whole prompt of one chunk");
+                rows += prompts[i].size();
+            }
+            if (rows > ops_.prefill_group_rows()) throw std::invalid_argument("GLM cohort decoder: group rows exceed the pass");
+            for (const auto slot : slots) {
+                ops_.reset(slot);
+                pos_[slot] = 0U;
+            }
+            ops_.prefill_mtp_group(slots, prompts, firsts);
+            for (std::size_t i = 0; i < slots.size(); ++i) pos_[slots[i]] = prompts[i].size();
+        } else {
+            (void)slots, (void)prompts, (void)firsts;
+            throw std::logic_error("GLM cohort decoder: the engine offers no grouped prompt pass");
+        }
+    }
+    // Members: every slot when the engine runs the grouped MTP bootstrap, else 1 (no grouping: each prompt alone).
+    [[nodiscard]] ::strix::serve::PrefillGroupCapacity prefill_group_capacity() const {
+        ::strix::serve::PrefillGroupCapacity c;
+        if constexpr (kOpsGroups) {
+            if (group_ready()) {
+                c.members = cfg_.slots;
+                c.rows = ops_.prefill_group_rows();
+                c.member_rows = group_member_rows();
+                c.reason = "glm: grouped MTP bootstrap";
+                return c;
+            }
+        }
+        c.members = 1U;
+        c.reason = "glm: grouped prompts need the exact chunked MTP bootstrap";
+        return c;
+    }
+    // One class: the engine keeps every member's solo route per row itself (xfer::group_pieces).
+    [[nodiscard]] std::uint32_t prefill_route_class(std::uint64_t rows) const {
+        (void)rows;
+        return 0U;
     }
 
     // The lead's cut points: multiples of the chunk (from position 0), and one call reads at most one chunk.
@@ -336,6 +395,26 @@ private:
         return st.seeded && !st.disabled && st.p == pos_[slot] && !st.drafts.empty();
     }
     static constexpr const char* kWho = "GLM cohort decoder";
+    static constexpr bool kOpsGroups = requires(Ops& o, const Ops& v, std::span<const std::uint32_t> s,
+                                                std::span<const std::span<const std::uint32_t>> p, std::span<std::uint32_t> f) {
+        o.prefill_mtp_group(s, p, f);
+        { v.prefill_group_supported() } -> std::convertible_to<bool>;
+        { v.prefill_group_rows() } -> std::convertible_to<std::uint64_t>;
+    };
+    [[nodiscard]] bool group_ready() const {
+        if constexpr (kOpsGroups) return cfg_.mtp && ops_.prefill_group_supported();
+        else return false;
+    }
+    // A member is one prefill call of its solo run: at most one chunk, the engine's piece and below the capacity.
+    [[nodiscard]] std::uint64_t group_member_rows() const {
+        if constexpr (kOpsGroups) {
+            std::uint64_t n = std::min<std::uint64_t>(ops_.prefill_group_rows(), cfg_.capacity - 1U);
+            if (cfg_.prefill_chunk != 0U) n = std::min<std::uint64_t>(n, cfg_.prefill_chunk);
+            return n;
+        } else {
+            return 0U;
+        }
+    }
     void check_slot(std::uint32_t slot) const { ::strix::serve::check_slot_index(kWho, slot, cfg_.slots); }
     static void check_rows(const SpecStageOut& v, std::size_t rows) {
         if (v.id.size() < rows || v.flag.size() < rows)
@@ -378,6 +457,10 @@ private:
     config.prior = ::strix::serve::CycleCost{30.0, 11.0, 2.5, 0.0};
     config.prompt_slice = c.prefill_chunk != 0U ? c.prefill_chunk : static_cast<std::uint32_t>(c.capacity);
     config.prompt_share = 0.0;
+    // Grouped prompt admission (prefill_group_first): off by default until the pair receipts decide it; the app reads
+    // STRIX_SERVE_PREFILL_GROUP (PrefillGroupPolicy::from_env with this mode and short limit).
+    config.prompt_group.mode = ::strix::serve::PrefillGroupPolicy::Mode::off;
+    config.prompt_group.short_rows = kGroupShortRows;
     // Draft depth per live lane count = the lane's fair share of the step's spare rows, ceil((kMaxRows - live) / live),
     // with optional ragged windows when only a subset of lanes can draft. Every extra proposed draft is
     // one MTP forward on both ranks before the row plan runs; the lead drafts lazily (draft_round only for a row its

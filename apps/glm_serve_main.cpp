@@ -565,6 +565,60 @@ struct EngineOps {
         }
         return b.y0;
     }
+    // Grouped whole prompts (the cohort's prefill_group, GlmCohortDecoder::prefill_group_first): per member the
+    // bookkeeping of prefill_mtp(slot, tokens, 0, true) on the chunked bootstrap (sp::bootstrap: R1, a fresh control per
+    // prompt), the trunk passes as ONE Engine::prefill_mtp_group. Text prompts only; the last member's seed stays fresh,
+    // as after the same prompts admitted one by one.
+    [[nodiscard]] bool prefill_group_supported() const {
+        return bootstrap == sp::BootstrapPolicy::Chunked && eng.prefill_mtp_group_supported();
+    }
+    [[nodiscard]] std::uint64_t prefill_group_rows() const { return eng.prefill_max_rows(); }
+    void prefill_mtp_group(std::span<const std::uint32_t> slots, std::span<const std::span<const std::uint32_t>> prompts,
+                           std::span<std::uint32_t> firsts) {
+        plain_call();
+        if (!prefill_group_supported()) throw std::logic_error("grouped prompts need the exact chunked MTP bootstrap");
+        if (prompts.size() != slots.size() || firsts.size() != slots.size())
+            throw std::invalid_argument("grouped prompts: slots, prompts and firsts differ in size");
+        std::vector<ge::Engine::GroupPrompt> members(slots.size());
+        for (std::size_t i = 0; i < slots.size(); ++i) {
+            const std::uint32_t slot = slots[i];
+            if (gs::PromptEmbeds::holds_virtual_ids(prompts[i])) throw std::logic_error("grouped prompts: image rows run alone");
+            if (((prefix_bootstrap_pending >> slot) & 1U) != 0U) {
+                spec.at(slot) = {};
+                hp_row.at(slot) = 0;
+                prefix_bootstrap_pending &= ~(1U << slot);
+            }
+            remember(slot, prompts[i], 0);
+            members[i] = ge::Engine::GroupPrompt{slot, prompts[i]};
+        }
+        control.calibration = sp::Calibration{};  // every new prompt starts with the same virtual observations
+        control.cycle = control.step = 0;
+        const auto saved = eng.identity_mode();
+        eng.set_identity_mode(ge::IdentityMode::kR1);
+        std::vector<ge::Engine::MtpPrefillOut> outs;
+        try {
+            auto c = control.next(2);
+            outs = eng.prefill_mtp_group(members, c);
+            control.consume(c);
+        } catch (...) {
+            eng.set_identity_mode(saved);
+            throw;
+        }
+        eng.set_identity_mode(saved);
+        for (std::size_t i = 0; i < slots.size(); ++i) {
+            sp::Seed sd;
+            sd.y0 = outs[i].y0;
+            sd.draft = outs[i].mtp.id.at(0);
+            sd.confidence = outs[i].mtp.confidence;
+            sd.hp = outs[i].hp;
+            sd.flagged = outs[i].mtp.flagged;
+            sd.p = prompts[i].size();
+            seed_slot_spec(slots[i], sd);
+            firsts[i] = sd.y0;
+            seed = sd;  // only the last member's hp is current (Engine::prefill_mtp_group)
+            seed_slot = slots[i];
+        }
+    }
     // Prefill units (STRIX_GLM_SERVE_PREFILL_UNITS=1): the chunked bootstrap above as one prefill_mtp session over
     // [pos0, pos0 + tokens) paused at layer boundaries. `start` begins it (tokens sent once), every call runs at most
     // `units` layer units; the call that completes the prompt seeds the slot as the `last` chunk does and returns y0,
@@ -1643,6 +1697,15 @@ int main(int argc, char** argv) {
                 };
             }
             auto scheduling = gs::glm_cohort_scheduling(cc);
+            // Grouped prompt admission (one pass for short prompts ready together): GLM family default off until its
+            // pair receipts decide it; STRIX_SERVE_PREFILL_GROUP=auto turns it on (members / rows: the shared knobs).
+            scheduling.prompt_group = sv::PrefillGroupPolicy::from_env(
+                [](const char* k) -> std::string {
+                    const char* v = std::getenv(k);
+                    return v ? std::string(v) : std::string();
+                },
+                scheduling.prompt_group.mode, scheduling.prompt_group.short_rows);
+            std::printf("rank %u: %s", opt.rank, scheduling.prompt_group.describe().c_str());
             // STRIX_GLM_SERVE_COHORT_TRACE=1: one stderr line per scheduler step (diagnostic; no schedule or bits change)
             scheduling.trace_steps = strix::envcfg::flag("STRIX_GLM_SERVE_COHORT_TRACE", false, strix::EnvFlagMatch::exact);
             sv::CohortSession cohort(queue, *served, std::move(scheduling), std::move(hooks));

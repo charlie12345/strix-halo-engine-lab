@@ -261,8 +261,59 @@ static void even_pieces() {
     require(on.pieces() == 2 && on.total() == 90 && on.piece_rows_at(44) == 2036 && on.piece_rows_at(45) == 1);
 }
 
+// Grouped prompt pass (Engine::prefill_mtp_group): every member's rows land in the forward of its solo piece route, in
+// its solo piece order, each run one solo piece; forward A is even (seqpar admitted) and forward B never mixes in a
+// seqpar piece. Solo pieces come from the same seqpar_piece_rows as prefill_mtp_advance.
+static void group_pieces_match_solo() {
+    const std::vector<std::vector<std::uint32_t>> cases = {
+        {44}, {45}, {1}, {2}, {44, 45}, {45, 45}, {1, 1}, {1, 2, 3, 4, 5, 6, 7, 8}, {63, 64, 65, 1, 2, 40, 41, 47}, {1024}};
+    for (const auto& lens : cases)
+        for (bool on : {false, true}) {
+            const unsigned max_rows = 1024;
+            std::uint64_t total = 0;
+            for (auto n : lens) total += n;
+            if (total > max_rows) continue;
+            const GroupPieces g = group_pieces(lens, max_rows, on);
+            if (!g.a.empty()) require(seqpar_admits(g.rows_a()));
+            if (!on) require(g.a.empty());
+            for (unsigned m = 0; m < lens.size(); ++m) {
+                std::vector<std::pair<unsigned, unsigned>> solo, grouped;  // (first, count) per piece, in order
+                bool solo_seqpar_first = false;
+                for (unsigned done = 0; done < lens[m];) {
+                    const unsigned n = seqpar_piece_rows(lens[m] - done, max_rows, on);
+                    if (done == 0) solo_seqpar_first = on && seqpar_admits(n);
+                    solo.push_back({done, n});
+                    done += n;
+                }
+                bool in_a = false;
+                for (const auto& r : g.a)
+                    if (r.member == m) {
+                        grouped.push_back({r.first, r.count});
+                        in_a = true;
+                        require(on && seqpar_admits(r.count));
+                    }
+                for (const auto& r : g.b)
+                    if (r.member == m) {
+                        grouped.push_back({r.first, r.count});
+                        require(!(on && seqpar_admits(r.count)) || !on);  // legacy pieces only
+                    }
+                require(grouped == solo);
+                require(in_a == solo_seqpar_first);
+            }
+            for (const auto* runs : {&g.a, &g.b})  // member order within each forward
+                for (std::size_t i = 1; i < runs->size(); ++i) require((*runs)[i - 1].member < (*runs)[i].member);
+        }
+    const std::vector<std::uint32_t> big = {1025};
+    rejects([&] { (void)group_pieces(big, 1024, true); });
+    const std::vector<std::uint32_t> zero = {4, 0};
+    rejects([&] { (void)group_pieces(zero, 1024, true); });
+    const std::vector<std::uint32_t> over = {600, 600};
+    rejects([&] { (void)group_pieces(over, 1024, true); });
+}
+
 int main() {
     even_pieces();
+    group_pieces_match_solo();
     static_assert(seqpar_compute_streams() == 2);
     static_assert(seqpar_compute_streams("1") == 1);
     static_assert(seqpar_compute_streams("2") == 2);

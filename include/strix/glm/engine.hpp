@@ -520,6 +520,21 @@ public:
     };
     MtpPrefillOut prefill_mtp(std::uint32_t slot, std::span<const std::uint32_t> tokens, std::uint64_t pos0,
                              Exchange::MergeCtl& ctl);
+    // Grouped whole prompts (the shared cohort's prefill_group): several slots' prompts, each at most max_rows rows and
+    // started at position 0, as ONE pass per solo route (xfer::group_pieces: the members' sequence-parallel pieces in
+    // one forward, their legacy pieces in a second one). Attention runs per member; row-local work (dense, MoE, linears)
+    // over all rows. Each member's state, y0 and drafter seed equal prefill_mtp(slot, tokens, 0, ctl) with this `ctl`
+    // (every member starts from a copy of it, as solo prompts start from a fresh control; on return `ctl` is the last
+    // member's). out[i].hp is valid only for the last member (mtp_hidden(slot) keeps every member's rows). Refused:
+    // embedding rows, prefill units in progress, pipeline 2, KV sharding, repeated slots.
+    struct GroupPrompt {
+        std::uint32_t slot = 0;
+        std::span<const std::uint32_t> tokens;
+    };
+    std::vector<MtpPrefillOut> prefill_mtp_group(std::span<const GroupPrompt> members, Exchange::MergeCtl& ctl);
+    // Whether prefill_mtp_group admits members on this engine (install-time geometry; rows per member <= max_rows).
+    [[nodiscard]] bool prefill_mtp_group_supported() const;
+    [[nodiscard]] std::uint32_t prefill_max_rows() const;
     // prefill_mtp as a session of layer units (strix/session/prefill_session.hpp LayerUnits: pieces of max_rows rows,
     // `layers` units each). begin takes the prompt (no device work); each advance runs at most `units` layer units of
     // the current piece onward (a piece's MTP cache after its last layer) and returns with no collective in flight;

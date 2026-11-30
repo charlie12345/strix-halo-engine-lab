@@ -6,7 +6,6 @@
 #include "strix/deepseek41_pair_profile_table.hpp"
 #include "strix/deepseek41_prefill.hpp"
 #include "strix/deepseek41_serve_cache_policy.hpp"
-#include "strix/deepseek41_serve_sched.hpp"
 #include "strix/ds41_prefill.hpp"
 #include "strix/device/profiles.hpp"
 #include "strix/host_memory.hpp"
@@ -241,7 +240,7 @@ PromptBand whole_prompt_band(const strix::profile::Resolution& startup) {
     PromptBand band;
     for (const auto& row : ladder_rows) {
         if (row.lever != std::string_view("d1_prefill") || row.value != std::string_view("1") || row.tier != p::Name::fast ||
-            row.phase != p::Phase::prefill || row.max_context <= sched::kAutoPrefillFallback)
+            row.phase != p::Phase::prefill)
             continue;
         const auto lo = static_cast<std::uint32_t>(row.min_context), hi = static_cast<std::uint32_t>(row.max_context);
         band.min = band.max == 0U ? lo : std::min(band.min, lo);
@@ -276,8 +275,6 @@ std::string prefill_profile_decline(const strix::profile::Resolution& startup, c
     // and the device, and the seed is decided against the resolved replay bound below.
     const std::pair<bool, const char*> terms[] = {
         {!measured_reference, "outside the measured execution route"},
-        {prompt_tokens >= kD1ShortFirst && prompt_tokens <= kD1ShortLast &&
-             (!o.row_split || !o.cone || o.quality_head_rows != 1U), "short D1 requires row split, exact cone and one head row"},
         {!device::hip_receipt_profile_matches("strix-halo-128", device_product), "device product"},
         {o.world != 2U, "world"}, {!o.tp_attention, "tp-attention off"}, {o.expert_tp, "expert-tp"},
         {o.stream_experts, "stream-experts"}, {o.layers != 40U, "layers"},

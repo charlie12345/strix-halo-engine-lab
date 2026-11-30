@@ -198,12 +198,11 @@ arithmetic identity is separate from the import protocol and requires its own qu
 
 Use the same `--profile exact|fast|turbo` on both ranks. `exact` (also `default`)
 keeps the production arithmetic above. FAST (the implicit model preset) selects the D1
-prefill composition, per request, for prompts of 1,971-1,973, 4,096-8,192, and
-8,193-32,768 tokens on the gfx1151 pair with one lane. The short band uses row splitting,
-the exact suffix cone, one head row, and replay off. The resolver adds bounded decoder
-replay R=512 to an admitted D1 request of 8,128-8,192 tokens. Held-out gate v2 passed for D1 in the 8K and
+prefill composition, per request, for prompts of 4,096-8,192 and 8,193-32,768 tokens on
+the gfx1151 pair with one lane, and, on top of an admitted D1 request of 8,128-8,192
+tokens, the bounded decoder replay R=512. Held-out gate v2 passed for D1 in the 8K and
 32K classes and for D1 + R512 in the 8K class (R=256 failed FAST and stays explicit
-only; the 32K replay row waits for its gate). Timing receipts include served prefill at 1,971 / 1,973 and pair CLI runs at 8,128 / 8,192 and 32,768 tokens
+only; the 32K replay row waits for its gate); the timing receipts are pair prefill CLI runs at 8,128 / 8,192 and 32,768 tokens
 (details in [optimizations.md](../../optimizations.md#ds41-fast-d1-band)). The pair
 prefill CLI and the HTTP server enter the same admission: the server sends a fresh whole
 text prompt run as one piece to it whatever its slot count. Pieces cut for prefix-cache

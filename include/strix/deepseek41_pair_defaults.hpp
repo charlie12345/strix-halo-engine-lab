@@ -150,8 +150,9 @@ std::optional<strix::profile::Resolution> resolve_prefill_profile(const strix::p
     bool image_rows, bool disk_state) noexcept {
     return at == 0U && end == prompt_tokens && !image_rows && !disk_state;
 }
-// The wide whole-prompt band that can require extra piece capacity, for FAST and TURBO without an explicit or
-// switched-off profile entry. Short rows already fit the normal pieces. The per-request resolver owns admission.
+// The prompt lengths the startup tier's whole-prompt band rows cover (d1_prefill, ladder_rows): FAST and TURBO (which
+// nests FAST) without an explicit or switched-off profile entry, else {0, 0}. Startup facts only: the device, the
+// live lanes and both ranks still decide each request in DevicePrefill::run_full_prompt.
 struct PromptBand {
     std::uint32_t min = 0, max = 0;
     [[nodiscard]] constexpr bool covers(std::uint32_t tokens) const noexcept { return max != 0U && tokens >= min && tokens <= max; }

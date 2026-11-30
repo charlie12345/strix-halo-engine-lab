@@ -17,6 +17,7 @@
 #include "strix/session/embed_splice.hpp"
 #include "strix/pair/producer_publish.hpp"
 #include "strix/block_summary_state.hpp"
+#include "strix/weight/resident_slices.hpp"
 
 #include <array>
 #include <cstddef>
@@ -50,6 +51,10 @@ struct Exl3Raw {
 struct Linear {
     void* prepared = nullptr;  // strix_weights (opaque here)
     Exl3Raw raw;               // filled when the loader keeps raw copies (STRIX_GLM_RAW_LINEARS / a seam asks for it)
+    // STRIX_GLM_DECODE_SP4 (glm_sp4_attn.hpp): this rank's slice of the same matrix as Strix pack SP4 rows, read by the
+    // decode rows of the fast attention seam beside the trellis image above; rows == 0: not bound (the trellis runs).
+    strix::weight::ResidentMatrixView sp4{};
+    [[nodiscard]] bool has_sp4() const noexcept { return sp4.rows != 0; }
 };
 struct Mlp {  // one expert / shared / dense MLP, rank slice: gate, up = output slices; down = input slice
     Linear gate, up, down;

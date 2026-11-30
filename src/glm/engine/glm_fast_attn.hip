@@ -11,12 +11,16 @@
 #include <cstdlib>
 
 #include "glm/attn/glm_attn_fast.hpp"
+#include "strix/hip/legacy_intrinsics.hpp"  // STRIX_HIP_WMMA_* and STRIX_HIP_LAUNCH: core/resident_q8_rows.hpp expands them
+#include "strix/hip/legacy_launch.hpp"
+#include "core/resident_q8_rows.hpp"
 #include "glm/attn/glm_attn_tierb.hpp"
 #include "glm/engine/glm_lib.hpp"
 #include "glm/spec/glm_spec_dev.hpp"
 #include "strix/sparse_select_policy.hpp"
 
 #include <algorithm>
+#include <span>
 #include <stdexcept>
 #include <vector>
 
@@ -33,6 +37,19 @@ namespace TB = strix::glm::attn_tierb;
 // through the engine's LinearRunner (strix_gemv); both give the strix_gemv bits.
 bool raw(const Linear& l) { return l.prepared == nullptr && l.raw.trellis != nullptr; }
 TB::Mat mat(const Linear& l) { return TB::Mat{l.raw.trellis, l.raw.suh, l.raw.svh, l.raw.input, l.raw.output, l.raw.bits}; }
+
+// STRIX_GLM_DECODE_SP4 (glm_sp4_attn.hpp): decode rows (<= 8 per call, never a prefill chunk or a split-producer frame) of a
+// linear whose SP4 slice is bound read Strix pack SP4 rows through the shared small-M grouped launch; every other call keeps
+// the trellis image. The same input rows, the same output placement as the Tier B group they replace.
+bool sp4_on(const CallCtx& c, const Linear& l) { return c.decode && c.split_cols == 0 && l.has_sp4(); }
+void sp4_launch(const float* x, unsigned width, unsigned rows, std::span<const strix::core::ResidentRowProjection> pr, hipStream_t s) {
+    const auto st = strix::core::enqueue_resident_q8_projections<4>(x, width, rows, pr, s, strix::core::LowBitArithmetic::f16_group_scale);
+    if (st != hipSuccess) throw std::runtime_error("fast attention: SP4 decode launch refused (geometry or alignment)");
+}
+void sp4_one(const Linear& l, const float* x, unsigned rows, float* out, hipStream_t s) {
+    const strix::core::ResidentRowProjection pr[1] = {{l.sp4, static_cast<unsigned>(l.sp4.rows), out}};
+    sp4_launch(x, static_cast<unsigned>(l.sp4.columns), rows, pr, s);
+}
 
 __global__ void dsa_rows_kernel(const std::uint32_t* slot, const std::uint64_t* pos, std::uint16_t* latent, std::uint16_t* ikey,
                                 std::uint16_t* igate, float* pooled, unsigned cap, D::DsaSlot* out, unsigned* tpos, unsigned n) {
@@ -221,7 +238,14 @@ private:
             // so are the query projections only the scores read (wq_b -> qI_, weights_proj -> wraw_). A dump keeps them.
             const bool score = !identity || dumping;
             const bool query = score || !skip_query_;
-            if (raw(w.q_a)) {  // [q_a + kv_a], both norms, [q_b + wq_b]: the same ops on the same inputs, fused launches
+            if (sp4_on(c, w.q_a) && w.kv_a.has_sp4() && w.q_b.has_sp4() && w.wq_b.has_sp4()) {  // SP4 rows: [q_a + kv_a], norms, [q_b (+ wq_b)]
+                const strix::core::ResidentRowProjection pa[2] = {{w.q_a.sp4, kQLora, qa_}, {w.kv_a.sp4, kKvLora, kva_}};
+                sp4_launch(xr, kHidden, n, pa, c.stream);
+                D::rmsnorm(qa_, w.q_a_norm, D::WType::BF16, kQLora, kEps, qr_, n, c.stream);
+                D::rmsnorm(kva_, w.kv_a_norm, D::WType::BF16, kKvLora, kEps, lat_, n, c.stream);
+                const strix::core::ResidentRowProjection pb[2] = {{w.q_b.sp4, Hm_ * kMlaDim, q_}, {w.wq_b.sp4, kIdxHeads * kIdxDim, qI_}};
+                sp4_launch(qr_, kQLora, n, std::span<const strix::core::ResidentRowProjection>(pb, query ? 2U : 1U), c.stream);
+            } else if (raw(w.q_a)) {  // [q_a + kv_a], both norms, [q_b + wq_b]: the same ops on the same inputs, fused launches
                 TB::dsa_a(mat(w.q_a), mat(w.kv_a), xr, kHidden, n, qa_, kQLora, kva_, kKvLora, tb_ws_, c.stream);
                 D::rmsnorm(qa_, w.q_a_norm, D::WType::BF16, kQLora, kEps, qr_, n, c.stream);
                 D::rmsnorm(kva_, w.kv_a_norm, D::WType::BF16, kKvLora, kEps, lat_, n, c.stream);
@@ -255,7 +279,8 @@ private:
             if (st.shard) st.shard->attention(st, c, d, tok_, ntok_, q_, w.kv_b, mw_, o_);
             else F::mla_attention(d, tok_, ntok_, q_, w.kv_b, Hm_, mw_, o_, c.stream, static_cast<unsigned>(std::min<std::uint64_t>(t_vis, 1U << 30)));
             if (dumping) dump_decode(st, c);
-            if (raw(w.o) && split_for(y + r0 * kHidden, n))
+            if (sp4_on(c, w.o)) sp4_one(w.o, o_, n, y + r0 * kHidden, c.stream);
+            else if (raw(w.o) && split_for(y + r0 * kHidden, n))
                 TB::dsa_o_split(mat(w.o), o_, Hm_ * kMlaDim, n, y + r0 * kHidden, y + r0 * kHidden + static_cast<std::size_t>(n) * c.split_cols,
                                 tb_ws_, c.stream, TB::env_knobs(), c.publish, c.publish_tail, c.split_mid, c.split_mid_ctx);
             else if (raw(w.o)) TB::dsa_o(mat(w.o), o_, Hm_ * kMlaDim, n, y + r0 * kHidden, kHidden, tb_ws_, c.stream, TB::env_knobs(), pub_for(y + r0 * kHidden, n));
@@ -352,6 +377,18 @@ private:
 
     // KDA q | k | v into [n][3C] (y): one fused launch for raw linears; else three library calls + packs.
     void qkv(const KdaLayerWeights& w, const float* x, float* y, unsigned n, const CallCtx& c) {
+        if (sp4_on(c, w.qkv[0]) && w.qkv[1].has_sp4() && w.qkv[2].has_sp4()) {  // one SP4 launch; one row lands in place, rows > 1 are packed
+            float* const dst[3] = {n == 1 ? y : qkv3_, n == 1 ? y + C_ : qkv3_ + static_cast<std::size_t>(n) * C_,
+                                   n == 1 ? y + 2 * static_cast<std::size_t>(C_) : qkv3_ + 2 * static_cast<std::size_t>(n) * C_};
+            const strix::core::ResidentRowProjection pr[3] = {{w.qkv[0].sp4, C_, dst[0]}, {w.qkv[1].sp4, C_, dst[1]}, {w.qkv[2].sp4, C_, dst[2]}};
+            sp4_launch(x, kHidden, n, pr, c.stream);
+            if (n != 1)
+                for (unsigned p = 0; p < 3; ++p)
+                    hip_ok(hipMemcpy2DAsync(y + static_cast<std::size_t>(p) * C_, 3 * C_ * sizeof(float), dst[p], C_ * sizeof(float),
+                                            C_ * sizeof(float), n, hipMemcpyDeviceToDevice, c.stream),
+                           "qkv pack");
+            return;
+        }
         if (raw(w.qkv[0])) {
             const TB::Mat m[3] = {mat(w.qkv[0]), mat(w.qkv[1]), mat(w.qkv[2])};
             TB::kda_qkv(m, x, kHidden, n, y, 3 * C_, tb_ws_, c.stream);
@@ -365,7 +402,8 @@ private:
         }
     }
     void kda_o(const KdaLayerWeights& w, float* y, unsigned n, const CallCtx& c) {
-        if (raw(w.o) && split_for(y, n))
+        if (sp4_on(c, w.o)) sp4_one(w.o, ky_, n, y, c.stream);
+        else if (raw(w.o) && split_for(y, n))
             TB::kda_o_split(mat(w.o), ky_, C_, n, y, y + static_cast<std::size_t>(n) * c.split_cols, tb_ws_, c.stream, TB::env_knobs(),
                             c.publish, c.publish_tail, c.split_mid, c.split_mid_ctx);
         else if (raw(w.o)) TB::kda_o(mat(w.o), ky_, C_, n, y, kHidden, tb_ws_, c.stream, TB::env_knobs(), pub_for(y, n));

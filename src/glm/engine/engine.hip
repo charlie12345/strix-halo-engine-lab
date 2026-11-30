@@ -30,6 +30,9 @@
 #include "glm/engine/glm_fast_moe.hpp"
 #include "glm/engine/glm_fast_i4_defaults.hpp"
 #include "glm/engine/glm_fast_i4_pack.hpp"
+#include "glm/engine/glm_sp4_attn.hpp"
+#include "strix/env_flags.hpp"
+#include "strix/weight/lowbit_pack.hpp"
 #include "core/host_free_memory.hpp"
 #include "core/hip_bf16_embedding_rows.hpp"
 #include "core/pointwise.hpp"
@@ -70,6 +73,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <map>
@@ -592,6 +596,16 @@ struct Engine::Impl {
     bool pf_installed = false;  // pf came from Engine::set_prefill (not the default reference path)
     std::vector<LayerW> layers;
     std::uint16_t* embed = nullptr;
+    // STRIX_GLM_DECODE_SP4 (glm_sp4_attn.hpp): the SP4 image of this rank's attention slices (decode rows of the fast seam
+    // read it; every Linear::sp4 points into it), placed after the load, beside the trellis image.
+    struct Sp4Arena {
+        void* ptr = nullptr;
+        Sp4Arena() = default;
+        Sp4Arena(const Sp4Arena&) = delete;
+        Sp4Arena& operator=(const Sp4Arena&) = delete;
+        ~Sp4Arena() { if (ptr != nullptr) (void)hipFree(ptr); }
+    } sp4_arena;
+    bool sp4_attn_on = false;
     // Provided embedding rows (Engine::set_embed_rows): the splice of the next prefill call, the part inside the chunk
     // in progress and the device staging of one chunk's rows (sized in set_embed_rows, never during a prefill).
     strix::session::EmbedSplice embed_next, embed_chunk;
@@ -918,6 +932,91 @@ struct Engine::Impl {
             h.base = static_cast<float*>(lib.upload_rows(n + "base"));
             h.scale = static_cast<float*>(lib.upload_rows(n + "scale"));
         }
+    }
+    // STRIX_GLM_DECODE_SP4: place this rank's slices of the transcoded SP4 pack beside the trellis image and bind them to the
+    // attention linears. Declines to the trellis incumbent, with a receipt line, whenever the pack is absent, not the pinned
+    // one, lacks a tensor in the expected geometry or the device has no room for it; nothing is half bound. Runs after the
+    // planned load (its parity check covers the trellis allocations only).
+    void bind_sp4_decode() {
+        namespace sa = strix::glm::sp4attn;
+        namespace w = strix::weight;
+        const char* lever = strix::envcfg::text("STRIX_GLM_DECODE_SP4");
+        const auto want = sa::parse_request(lever != nullptr ? lever : "");
+        if (!want.any()) return;
+        const char* baseline_env = strix::envcfg::text("STRIX_GLM_BASELINE");
+        const bool baseline = baseline_env != nullptr && std::string(baseline_env) == "1";
+        const sa::Dims d{kHidden, kKdaQkv, kQLora, kKvLora, std::uint64_t{kMlaHeads} * kMlaDim, std::uint64_t{kIdxHeads} * kIdxDim, opt.layers, opt.world};
+        const char* pe = strix::envcfg::text("STRIX_GLM_SP4_PACK");
+        const std::string path = pe != nullptr && *pe != '\0' ? std::string(pe) : opt.model_dir + "/glm-attn.sp4t.pack";
+        const char* pin_env = strix::envcfg::text("STRIX_GLM_SP4_PACK_ID");
+        const std::string pin = pin_env != nullptr ? pin_env : "";
+        // The shared rank-pack rule (strix/weight/sp4_rank_pack.hpp): this rank's needs, the pack facts, one decision.
+        const auto needs = sa::needs(want, opt.rank, d, kP);
+        w::LowbitPack pk;
+        std::error_code ec;
+        const bool exists = std::filesystem::exists(path, ec);
+        const bool opened = exists && static_cast<bool>(w::LowbitPack::inspect(path, pk));
+        const sa::PackFacts f = w::sp4_rank::pack_facts(exists, opened, pk, pin, needs, w::kSP4TWeightStorage);
+        const std::string id_hex = opened ? sa::hex(pk.identity()) : std::string{};
+        const sa::Outcome outcome = sa::decide(want, attn_tierb, baseline, f);
+        if (outcome != sa::Outcome::on) {
+            std::printf("rank %u: decode-sp4 %s (pack %s)\n", opt.rank, sa::outcome_text(outcome, baseline), path.c_str());
+            std::fflush(stdout);
+            return;
+        }
+        const std::uint64_t bytes = w::sp4_rank::arena_bytes(needs);
+        if (hipMalloc(&sp4_arena.ptr, bytes) != hipSuccess) {
+            (void)hipGetLastError();
+            sp4_arena.ptr = nullptr;
+            std::printf("rank %u: decode-sp4 declined: no device memory for the %.3f GiB SP4 image (pack %s)\n", opt.rank,
+                        static_cast<double>(bytes) / 1073741824.0, path.c_str());
+            std::fflush(stdout);
+            return;
+        }
+        std::uint64_t at = 0;
+        std::size_t next = 0;  // needs are placed in their order (layer by layer, see sa::needs)
+        std::string mapped_name;
+        w::MappedBytes mb;
+        const auto place = [&](unsigned layer, sa::Site s) {
+            const auto& need = needs.at(next++);
+            if (need.tensor != sa::tensor_name(kP, layer, s) || need.cut.first != sa::cut_of(s, opt.rank, d).first)
+                throw std::logic_error("decode sp4: placement order differs from the needs");
+            const auto* e = pk.entry(need.tensor);
+            if (need.tensor != mapped_name) {  // q, k, v of a KDA layer are three cuts of one tensor
+                if (const auto st = pk.map_tensor(need.tensor, mb); !st)
+                    throw std::runtime_error("decode sp4: cannot read " + need.tensor + ": " + st.detail);
+                mapped_name = need.tensor;
+            }
+            const std::span<const std::uint8_t> whole(reinterpret_cast<const std::uint8_t*>(mb.bytes.data()), mb.bytes.size());
+            std::vector<std::uint8_t> gathered;
+            const auto slice_bytes = w::sp4_rank::materialize(need.cut, whole, gathered);
+            auto* dst = static_cast<std::uint8_t*>(sp4_arena.ptr) + at;
+            hip_ok(hipMemcpy(dst, slice_bytes.data(), slice_bytes.size(), hipMemcpyHostToDevice), "decode sp4 upload");
+            at += (slice_bytes.size() + 255U) & ~std::uint64_t{255};
+            return w::ResidentMatrixView{std::span<const std::uint8_t>(dst, slice_bytes.size()), w::kSP4TWeightStorage, need.cut.slice_rows(),
+                                         need.cut.slice_columns(), w::sp4_slice::row_bytes(need.cut.slice_columns()), false,
+                                         static_cast<std::int32_t>(e->sp_header->base)};
+        };
+        for (unsigned L = 0; L < opt.layers; ++L) {
+            auto& lw = layers.at(L);
+            if (lw.kda != sa::is_kda_layer(L, opt.layers)) throw std::logic_error("decode sp4: layer kind differs from the attention pattern");
+            if (lw.kda) {
+                lw.kdaw.qkv[0].sp4 = place(L, sa::Site::qkv_q);
+                lw.kdaw.qkv[1].sp4 = place(L, sa::Site::qkv_k);
+                lw.kdaw.qkv[2].sp4 = place(L, sa::Site::qkv_v);
+                lw.kdaw.o.sp4 = place(L, sa::Site::kda_o);
+            } else {
+                lw.dsaw.q_a.sp4 = place(L, sa::Site::q_a);
+                lw.dsaw.kv_a.sp4 = place(L, sa::Site::kv_a);
+                lw.dsaw.wq_b.sp4 = place(L, sa::Site::wq_b);
+                lw.dsaw.q_b.sp4 = place(L, sa::Site::q_b);
+                lw.dsaw.o.sp4 = place(L, sa::Site::dsa_o);
+            }
+        }
+        sp4_attn_on = true;
+        std::printf("rank %u: decode-sp4 on (attention; pack %s, identity %s, +%.3f GiB resident next to the trellis image)\n", opt.rank,
+                    path.c_str(), id_hex.c_str(), static_cast<double>(at) / 1073741824.0);
+        std::fflush(stdout);
     }
     void load_dsa(LayerW& w, const std::string& a) {
         const std::uint64_t r = opt.rank, H = mla_heads;
@@ -1611,6 +1710,7 @@ struct Engine::Impl {
         // the plan-derived device limit covers the load only: later owners (prefill path, strix workspaces) admit their own
         // allocations; the RAM headroom / swap / PSI / RSS thresholds stay on
         if (load_limit) monitor->set_max_gtt_used(0);
+        bind_sp4_decode();
         monitor->phase("ready");
         loaded = true;
         if (make_prefill || (pf_installed && pf)) vote_prefill_install([&] {

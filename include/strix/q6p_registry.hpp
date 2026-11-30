@@ -74,7 +74,11 @@ STRIX_Q6P_HD constexpr int tile_code(std::uint32_t low, std::uint32_t high, unsi
 #undef STRIX_Q6P_HD
 
 // Registers or replaces one copy; its addresses must stay valid until clear().
-void register_tensor(const void* original_address, const Tensor& tensor);
+// lossy: the copy does not decode to the original (requantize_q8_0_q6p32). It then REPLACES the original for every read
+// of <= 8 rows: launchers must not take a kernel that reads the original there (lossy_copies), so a decode step, a
+// drafter row and a verify row get the copy's bits. An exact copy (to_q6p32) decodes to the same values: any kernel
+// may read either.
+void register_tensor(const void* original_address, const Tensor& tensor, bool lossy = false);
 // Retire only this owner's copy, preserving later replacements/other owners.
 void unregister_tensor(const void* original_address, const unsigned char* copy_address) noexcept;
 void clear() noexcept;
@@ -83,6 +87,9 @@ void clear() noexcept;
 const Tensor* find(const void* original_address) noexcept;
 // Whether find() would return a copy, without counting a hit (launch eligibility checks).
 bool registered(const void* original_address) noexcept;
+// Whether every one of these tensors has a registered lossy copy (register_tensor lossy), without counting a hit
+// (count 0 or STRIX_Q6P=0: false).
+bool lossy_copies(const void* const* original_addresses, unsigned count) noexcept;
 // STRIX_Q6P=0 keeps every launcher on its original kernel (A/B on one checkpoint).
 bool kernels_enabled() noexcept;
 std::uint64_t registered_count() noexcept;

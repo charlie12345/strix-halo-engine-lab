@@ -18,12 +18,14 @@
 #include <mutex>
 #include <shared_mutex>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace strix::q6p {
 namespace {
 struct Registry {
     std::shared_mutex mutex;
     std::unordered_map<const void*, Tensor> tensors;
+    std::unordered_set<const void*> lossy;  // originals whose copy is lossy (register_tensor)
     std::atomic<std::uint64_t> hits{0};
 };
 Registry& registry() {
@@ -51,23 +53,28 @@ std::uint16_t read_scale(const unsigned char* p) {
 }
 }  // namespace
 
-void register_tensor(const void* original_address, const Tensor& tensor) {
+void register_tensor(const void* original_address, const Tensor& tensor, bool lossy) {
     auto& r = registry();
     const std::unique_lock lock(r.mutex);
     r.tensors[original_address] = tensor;
+    if (lossy) r.lossy.insert(original_address); else r.lossy.erase(original_address);
 }
 
 void unregister_tensor(const void* original_address, const unsigned char* copy_address) noexcept {
     auto& r = registry();
     const std::unique_lock lock(r.mutex);
     const auto it = r.tensors.find(original_address);
-    if (it != r.tensors.end() && it->second.base == copy_address) r.tensors.erase(it);
+    if (it != r.tensors.end() && it->second.base == copy_address) {
+        r.tensors.erase(it);
+        r.lossy.erase(original_address);
+    }
 }
 
 void clear() noexcept {
     auto& r = registry();
     const std::unique_lock lock(r.mutex);
     r.tensors.clear();
+    r.lossy.clear();
 }
 
 const Tensor* find(const void* original_address) noexcept {
@@ -86,6 +93,15 @@ bool registered(const void* original_address) noexcept {
     const std::shared_lock lock(r.mutex);
     const auto it = r.tensors.find(original_address);
     return it != r.tensors.end() && !(it->second.lossy && iu4::suspended());
+}
+
+bool lossy_copies(const void* const* original_addresses, unsigned count) noexcept {
+    if (count == 0U || !kernels_enabled()) return false;
+    auto& r = registry();
+    const std::shared_lock lock(r.mutex);
+    for (unsigned i = 0; i < count; ++i)
+        if (!r.lossy.contains(original_addresses[i])) return false;
+    return true;
 }
 
 std::uint64_t hits() noexcept { return registry().hits.load(std::memory_order_relaxed); }

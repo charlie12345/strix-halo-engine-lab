@@ -1466,6 +1466,15 @@ template <class Site> bool q6_site(const Site& site, Site& result) {
     }
     return true;
 }
+// Whether every segment holds a LOSSY Q6P32 copy (q6p::register_tensor lossy): the copy then replaces the Q8_0 tensor
+// for every window of <= 8 rows, so the 4/6/7/8-row VOPD kernels (Q8_0 bodies only) are not taken and the window reads
+// the copy through project_rows_kernel: a decode step, a drafter row and a verify row get the same bits.
+template <class Site> bool q6_lossy_site(const Site& site) {
+    if (!q6p::registered_count()) return false;
+    const void* originals[kMaxSegments];
+    for (unsigned m = 0; m < site.segments.count; ++m) originals[m] = site.segments.weights[m];
+    return q6p::lossy_copies(originals, site.segments.count);
+}
 
 // Rows > 8 tuning overrides: STRIX_Q8_ROWS_WIDE_KERNEL = 0 (one output group per wave,
 // project_wide_rows_kernel), 1 (shared coefficients, C++ FMA chains) or 2 (default:
@@ -1902,7 +1911,9 @@ template <class Site> void launch(const Site& site, bool a8, hipStream_t stream,
     };
     const auto groups_for = [&](unsigned outs, unsigned waves) { return ((site.outputs + outs - 1U) / outs + waves - 1U) / waves; };
     // Q6P32 copies are looked up only on the project_rows_kernel paths (the VOPD and wide
-    // kernels keep the Q8_0 tensors; the bits are the same either way).
+    // kernels keep the Q8_0 tensors; the bits are the same either way for an exact copy).
+    // A lossy copy replaces the tensor at <= 8 rows: the VOPD windows below are then not taken
+    // (q6_lossy_site), so every row count of the decode regime reads the copy.
     Site q6;
     // Verify windows of 4 and 8 rows: the 4-output x 4-row VOPD kernels with 1 or 2 waves per
     // block. Default: FP32 inputs of width >= 1024 (GDN and QSA output projections), which are
@@ -1911,7 +1922,7 @@ template <class Site> void launch(const Site& site, bool a8, hipStream_t stream,
     // they take VOPD only with STRIX_Q8_ROWS_VOPD=2. STRIX_Q8_ROWS_VOPD=0 disables both; the
     // A8 path is unaffected.
     if constexpr (fused_fma_of<Site>() && (Site::rows == 4U || Site::rows == 8U)) {
-        if (!a8 && narrow_vopd() != 0U) {
+        if (!a8 && narrow_vopd() != 0U && !q6_lossy_site(site)) {
             constexpr unsigned waves = Site::rows / 4U;
             const unsigned blocks = (site.outputs + 3U) / 4U;
             if constexpr (sizeof(typename Site::Input) == 2U) {
@@ -1931,7 +1942,8 @@ template <class Site> void launch(const Site& site, bool a8, hipStream_t stream,
     // last row read again for the missing rows, never stored); it also replaces the stepped kernel there.
     // STRIX_Q8_ROWS_VOPD=0 disables this with the 4/8-row path.
     if constexpr (fused_fma_of<Site>() && sizeof(typename Site::Input) == 4U && (Site::rows == 6U || Site::rows == 7U)) {
-        if (!a8 && narrow_vopd() != 0U && site.width >= std::max(kPaddedMinWidth, narrow_fp32_min_width())) {
+        if (!a8 && narrow_vopd() != 0U && site.width >= std::max(kPaddedMinWidth, narrow_fp32_min_width()) &&
+            !q6_lossy_site(site)) {
             PaddedRows<Site, 8U> padded{};
             static_cast<Site&>(padded) = site;
             start(project_wide_rows_coef_kernel<PaddedRows<Site, 8U>, 4U, 4U, 4U, true>, (site.outputs + 3U) / 4U, 64U, 0U, padded);

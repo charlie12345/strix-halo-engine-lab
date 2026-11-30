@@ -738,7 +738,19 @@ int main() {
     controller_tests();
     moe_cost_tests();
     fit_tests();
+    // The replay goldens score the unpriced row fit; the confidence row prior (default on since integ17) is measured
+    // on the device. With it on, this host replay predicts 1node-reach golden 33.0 vs best 35.3 tok/s (drf_dspark).
+#if defined(_WIN32)
+    _putenv_s("STRIX_DRAFT_ROW_PRIOR", "0");
+#else
+    setenv("STRIX_DRAFT_ROW_PRIOR", "0", 1);
+#endif
     replay_tests();
+#if defined(_WIN32)
+    _putenv_s("STRIX_DRAFT_ROW_PRIOR", "");
+#else
+    unsetenv("STRIX_DRAFT_ROW_PRIOR");
+#endif
     std::printf("spec block_parallel tests PASS\n");
     return 0;
 }

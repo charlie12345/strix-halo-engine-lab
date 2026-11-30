@@ -1,4 +1,5 @@
 #include "strix/route_receipt.hpp"
+#include "core/trellis_tile_policy.hpp"
 #include "strix/prefill_headless.hpp"
 #include "strix/device/hip_gate.hpp"
 #include "strix/env_flags.hpp"
@@ -29,7 +30,7 @@
 //                                                     ABA) + per-phase GPU trace and distinct routed experts per layer
 //   --ab FLAG:PROMPT.u32:BLOCK                       ABA x3 of a runtime flag (staging | shared | attn | linears | xfer | attnpf | index | idxdec | idxattn | idxconc | xbwait | xbinplace | xbboth | xbprep | xbfold | xbpub | xbwarm | xbwarmo | moegrid | moepipe | xbilp | xbset | pfx | pfil | pfxip | pfattn4 | pfmsa | pfheadless | pfdensemlp | pfmsarework | mtfit | core8 | pfpipe | pfpair | pftails | pftab | pfgufuse | pfrouter | pfrouterrows | core8v2 | pfidxconc | pfkvtile | pftiled | pfidx | pftxuc | pfall | pfi4): TTFT and decode blocks
 //                                                    (pfidxconc: 0 vs STRIX_MM_AB_IDXCONC=1|2, default 2; 7 hashed prefills)
-//                                                    (pfkvtile: off vs STRIX_MM_AB_KVTILE=auto|<index>, default auto; 7 hashed prefills)
+//                                                    (pfkvtile: STRIX_MM_AB_KVTILE=A,B, or B for off vs B; default off,auto; 7 hashed prefills)
 //                                                    (pftxuc: PFX copy-to-host-coherent vs producer-to-uncached TX; 7 hashed prefills)
 //   --sel-check PROMPT.u32:K:N[:v]               selection-once check: decode logits with STRIX_MM_SELECT_ONCE off / on bitwise equal at >= 16K (STRIX_MM_SEL_CHECK_LEN)
 //   --xb-check PROMPT.u32:K:N[:v]                exchange boundary check: decode logits of the 4 (wait, inplace) configurations bitwise == 00 (N slots, or :v one N-row verify window)
@@ -125,6 +126,7 @@
 namespace {
 
 namespace mm = strix::minimax::engine;
+namespace kv_tile = strix::core::trellis_tile;
 namespace ds = strix::minimax::dspark;
 namespace ms = strix::minimax::serve;
 using Clock = std::chrono::steady_clock;
@@ -1170,16 +1172,10 @@ std::uint64_t ab_flag(mm::Engine& eng, const std::string& flag, const std::vecto
     } restore_pipe{flag == "pfpipe", pipe0};
     const int kv_tile0 = eng.prefill_kv_tile();
     const int idx_conc0 = eng.prefill_index_concurrent();
-    int kv_tile_b = -2;
+    kv_tile::Arms kv_tiles{kv_tile::kOff, kv_tile::kAuto};
     if (flag == "pfkvtile") {
-        if (const char* value = std::getenv("STRIX_MM_AB_KVTILE")) {
-            if (std::strcmp(value, "auto") != 0) {
-                const char* end = value + std::strlen(value);
-                const auto parsed = std::from_chars(value, end, kv_tile_b);
-                if (parsed.ec != std::errc{} || parsed.ptr != end || kv_tile_b < 0)
-                    throw std::invalid_argument("STRIX_MM_AB_KVTILE must be auto or a nonnegative config index");
-            }
-        }
+        if (const char* value = std::getenv("STRIX_MM_AB_KVTILE"))
+            kv_tiles = kv_tile::parse_arms(value, "STRIX_MM_AB_KVTILE");
     }
     int idx_conc_b = 2;
     if (flag == "pfidxconc") {
@@ -1297,7 +1293,7 @@ std::uint64_t ab_flag(mm::Engine& eng, const std::string& flag, const std::vecto
         else if (flag == "pfheadless") eng.set_prefill_headless(on);  // last layer of headless chunks: full (A) / cache-only (B)
         else if (flag == "pfattn4") eng.set_prefill_attend4(on);
         else if (flag == "pfidxconc") eng.set_prefill_index_concurrent(on ? idx_conc_b : 0);
-        else if (flag == "pfkvtile") eng.set_prefill_kv_tile(on ? kv_tile_b : -1);
+        else if (flag == "pfkvtile") eng.set_prefill_kv_tile(on ? kv_tiles.b : kv_tiles.a);
         else if (flag == "pfrouter") eng.set_prefill_router_batch(on);
         else if (flag == "pfrouterrows") {  // batch router: 8 rows (A) vs STRIX_MM_AB_ROUTER_ROWS (B, default 32 = tiled)
             const char* e = std::getenv("STRIX_MM_AB_ROUTER_ROWS");
@@ -1393,12 +1389,25 @@ std::uint64_t ab_flag(mm::Engine& eng, const std::string& flag, const std::vecto
     for (int r = 0; r < prefills; ++r) {
         set(r % 2 == 1);
         flash_keys.begin();
+        const auto [kv_requested_before, kv_applied_before] = flag == "pfkvtile"
+            ? eng.prefill_kv_tile_counts() : std::array<std::uint64_t, 2>{};
         const auto dense_before = eng.prefill_dense_mlp_count();
         const auto headless_before = eng.prefill_headless_chunks();
         const auto t0 = Clock::now();
         first[static_cast<std::size_t>(r)] = eng.prefill(0, prompt, 0);
         ttft[r % 2].push_back(secs(t0, Clock::now()));
         dense_mlp_calls.push_back(eng.prefill_dense_mlp_count() - dense_before);
+        if (flag == "pfkvtile") {
+            const auto [requested, applied] = eng.prefill_kv_tile_counts();
+            const auto before = kv_tile::Witness{kv_requested_before, kv_applied_before};
+            const bool qualified = before.verifies(eng.prefill_kv_tile(), {requested, applied});
+            std::printf("rank %u ab-pfkvtile: prefill %d arm %c applied %llu/%llu K/V pairs: %s\n",
+                        eng.rank(), r, r % 2 == 1 ? 'B' : 'A',
+                        static_cast<unsigned long long>(applied - kv_applied_before),
+                        static_cast<unsigned long long>(requested - kv_requested_before),
+                        qualified ? "activation verified" : "UNQUALIFIED (tile not verified)");
+            if (!qualified) g_exact_fail = true;
+        }
         if (flag == "pfheadless") {
             const auto headless_after = eng.prefill_headless_chunks();
             const auto expected = eng.prefill_headless_expected(prompt.size());

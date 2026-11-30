@@ -132,7 +132,8 @@ class Band:
         self.head_rows = int(cap.get("head_rows", 64))
         self.manifest_path = self._rel(cap.get("manifest"))
         self.manifest = v2.read_manifest(self.manifest_path) if self.manifest_path else None
-        check(self.format != "head" or self.manifest is not None, "head captures need a manifest")
+        self.prompt_bound = self.format in ("head", "spool-tail")
+        check(not self.prompt_bound or self.manifest is not None, f"{self.format} captures need a manifest")
         self.pattern = cap.get("logits") or ("{case}-{arm}.f32" if self.format == "head" else "logits/{case}.{arm}.bin")
         self.cases = list(cap["cases"])
         check(self.cases and len(self.cases) == len(set(self.cases)), "cases must be listed once each")
@@ -157,12 +158,13 @@ class Band:
         return self.out / self.pattern.format(case=case, arm=arm)
 
     def reduce(self, case, arm):
-        kw = ({"ids": self.manifest[case], "rows": self.head_rows, "include_unscored": True}
-              if self.format == "head" else {})
+        kw = {"ids": self.manifest[case], "rows": self.head_rows} if self.prompt_bound else {}
+        if self.format == "head":
+            kw["include_unscored"] = True
         return self.reduce_pair(self.logit(case, self.ref), self.logit(case, arm), self.format, **kw)
 
     def labels_sha(self, case, rows):
-        return v2.ids_digest(self.manifest[case] if self.format == "head" else rows["label"])
+        return v2.ids_digest(self.manifest[case] if self.prompt_bound else rows["label"])
 
     def reference_arms(self):
         return [self.ref, *self.null, *([self.null_free] if self.null_free else [])]
@@ -255,7 +257,7 @@ def witness(band):
                       "numerical_config_sha256": cand_config if candidate_side else ref_config,
                       "logits_sha256": info["ref_sha256"] if arm == band.ref else info["cand_sha256"],
                       "ids_sha256": labels}
-            if band.format == "head":
+            if band.prompt_bound:
                 record["head_ids_sha256"] = labels
             if arm == band.ref:
                 record["control"] = None

@@ -20,6 +20,40 @@ inherited environment, commands, working directories and unmodified output bytes
 The output directory must not already exist. Relative paths resolve against the
 launcher's current directory, except a command's argv paths use its optional `cwd`.
 
+## Served prefix-cache A/B
+
+Use [serve_turns.py](../serve_turns.py) for a two-turn HTTP chat on each fresh
+server. Turn two sends the original user message, the actual assistant reply
+(including any streamed reasoning), and the next user message. The client times
+the first nonempty content or reasoning delta and records the server's prefill
+time and reused token count when available.
+
+Start the cache-off server with your engine's normal options and run the first
+capture. Restart the server and any peer ranks with the cache-on switch, keeping
+the model, profile and capacity fixed, then run the second capture.
+
+```sh
+python3 tools/serve_turns.py capture --url http://127.0.0.1:8080 \
+  --prompt-file prompt.txt --follow-up-file follow-up.txt --out off
+python3 tools/serve_turns.py capture --url http://127.0.0.1:8080 \
+  --prompt-file prompt.txt --follow-up-file follow-up.txt --out on
+python3 tools/serve_turns.py compare --off off/serve-turns.json \
+  --on on/serve-turns.json --require-hit
+```
+
+For interleaved repeats, pass all off receipts to `--off` and all on receipts to
+`--on`. The report includes each TTFT and the median per turn and arm. It checks
+identical request bodies and complete ordered token IDs on both turns. With
+`--require-hit`, every cache-on follow-up must report reuse. A reported hit on
+turn one or in the cache-off arm fails the cold control. Logit and state equality
+are covered by the engine-specific gates.
+
+The client also works with [serve-decode.sh](../../scripts/bench/common/serve-decode.sh)
+via `--client-cmd 'python3 tools/serve_turns.py capture --prompt-file /path/to/first.txt --follow-up-file /path/to/second.txt'`
+from the repository root. It takes the URL and output directory from `KIT_URL`
+and `KIT_RUN_DIR` and writes `client-result.json` for the runner. Pass the same
+unrelated `--warmup-file` in each arm to discard the first request after load.
+
 ## Job schema: `strix-gate/v1`
 
 The complete executable example is [example-job.json](example-job.json).
@@ -796,3 +830,53 @@ the reference. The point estimates weight every scored row equally. Each bootstr
 draw resamples whole documents with replacement and computes each arm and A minus B
 on that same draw. The JSON gives bootstrap standard errors and 95% percentile intervals.
 Use `gate_v2.py qual` for FAST or TURBO qualification.
+
+### Plain-text long windows at 16K, 32K and 64K
+
+`long_windows.py` takes a `strix-long-heldout/v1` source manifest. Each
+entry in `documents` declares an `id`, content `class`, `lang` and an ordered
+`sources` list of `{"path": "...", "sha256": "..."}` records. Paths are relative
+to the corpus root. The builder checks the raw source hashes, normalizes line
+endings and joins the UTF-8 text. The compiled documents can travel with their
+manifest and `documents.json` without a copy of the source tree.
+
+```sh
+python3 tools/strix-gate/long_windows.py docs --spec sources.json --root corpus-root --out docs-out
+mkdir -p ids
+for doc in docs-out/*.txt; do
+    name=${doc##*/}
+    strix-tokenize MODEL plain "$doc" > "ids/${name%.txt}.ids" || exit 1
+done
+python3 tools/strix-gate/long_windows.py cut --spec sources.json --ids ids --head-rows 256 --out windows
+```
+
+Use the engine's plain tokenizer with BOS, EOS and chat templating disabled.
+The `cut` command writes one gate v2 manifest per length. Each class needs at
+least three independently sourced documents for the frozen reference NLL
+distribution. Four documents with a 256-row head give 1,020 scored labels per
+class at each length. A 64-row head gives 1,008 by using four windows per
+document with disjoint scored spans. The contexts of those sibling windows
+overlap. `documents.json` maps windows to documents for the gate's optional
+document-level uncertainty diagnostic. `provenance.json` records the offsets
+and the full-prompt and label SHA-256 digests over little-endian uint32 IDs.
+A short document, reused source or repeated scored token sequence stops the
+build. Prepare each engine's IDs independently and gate each length separately.
+
+Existing head adapters can consume `b16/windows.tsv`, `b32/windows.tsv` or
+`b64/windows.tsv` with the matching `classes.json` and head row count. The same
+manifest also works with `qual --format spool-tail --head-rows N` for a
+`TMLLOG02` teacher logit spool containing only positions
+`length - N` through `length - 2`, inclusive. The reducer verifies all input IDs
+and the selected positions before using each position's next input token as
+the label. Both formats use the existing null, reference, class and MoE replay
+checks. In a promotion spec, set `capture.format`, `capture.head_rows`,
+`capture.manifest`, `capture.classes` and `capture.documents` from that band.
+
+`scripts/bench/qwen/fast-gate-v2-long.py prepare` binds the Qwen HIP tiled
+teacher capture to these band specs. Its capture validates the engine receipt
+for the tiled route, numerical identity, input rows and selected logit count.
+Freeze the reference and null captures with `promote.py band SPEC --stage
+reference` and publish the plan digest. For a quality-only run, use
+`promote.py capture SPEC --arms FAST,FASTF`, `promote.py witness SPEC`, then
+`promote.py gate SPEC`. Measure the product path separately on a timing prompt
+excluded from the gate documents.

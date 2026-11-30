@@ -1549,13 +1549,14 @@ def qual(a):
               f"qualifies a FAST lever)")
     reduce_pair = _option_qual_reduce()
     head = a.format == "head"
+    prompt_bound = head or a.format == "spool-tail"
     manifest = read_manifest(a.manifest, opener) if a.manifest else None
     classes = None
     if getattr(a, "classes", None):
         with open(a.classes, encoding="utf-8", opener=opener) as f:
             classes = json.load(f)
-    if head and manifest is None:
-        raise GateError("--format head needs --manifest (the prompt IDs are the held-out labels)")
+    if prompt_bound and manifest is None:
+        raise GateError(f"--format {a.format} needs --manifest (the prompt IDs are the held-out labels)")
     pattern = a.logits or ("{case}-{arm}.f32" if head else "logits/{case}.{arm}.bin")
     path_of = lambda case, arm: out / pattern.format(case=case, arm=arm)  # noqa: E731
     r4_frozen = _r4_run(a, manifest, out, pattern, limits) if frozen_path is not None else None
@@ -1630,7 +1631,7 @@ def qual(a):
             slot, pinned = r4_frozen[1][case]
             kw = _r4_inputs(case, slot, manifest[case], head, plan)
         else:
-            kw = {"ids": manifest[case], "rows": a.head_rows, "include_unscored": True} if head else {}
+            kw = {"ids": manifest[case], "rows": a.head_rows} if prompt_bound else {}
         if head:
             kw["include_unscored"] = True
         logit = lambda arm: path_of(case, arm)  # noqa: E731
@@ -1650,7 +1651,7 @@ def qual(a):
                     raise GateError(f"{case}.{arm}: R4 run logit artifact hash differs")
         ra, ra_info = reduce(logit(a.ref), logit(a.cand), **kw)
         frozen = frozen_windows.get(case)
-        labels_sha = ids_digest(manifest[case] if head else ra["label"]) if frozen else None
+        labels_sha = ids_digest(manifest[case] if prompt_bound else ra["label"]) if frozen else None
         if frozen and labels_sha != frozen["ids_sha256"]:
             raise GateError(f"{case}: frozen qualification IDs differ from the scored window")
         null_pairs = [reduce(logit(a.ref), logit(n), **kw) for n in a.null]
@@ -1672,7 +1673,7 @@ def qual(a):
                 if any(not isinstance(rec, dict) or rec.get("ids_sha256") != labels_sha for rec in records.values()):
                     raise GateError(f"{case}: promotion witness differs from the held-out IDs")
                 null_witness = {case: {arm: records[arm] for arm in controls}}
-            verify_null_witness(null_witness, case, controls, capture_hashes, manifest[case] if head else None)
+            verify_null_witness(null_witness, case, controls, capture_hashes, manifest[case] if prompt_bound else None)
             if promotion:
                 baseline = records[a.ref]
                 candidate = verify_promotion_pair(records, case, a.cand, ra_info, baseline, labels_sha)
@@ -2316,9 +2317,9 @@ def main(argv=None):
     q.add_argument("--cand-free")
     q.add_argument("--null-free")
     q.add_argument("--cases", nargs="*")
-    q.add_argument("--format", default="steps", choices=["steps", "spool", "head"])
-    q.add_argument("--manifest", help="NAME TOKENS IDS_PATH [ARMS] rows (needed by --format head and --trace-diag)")
-    q.add_argument("--head-rows", type=int, default=64, help="rows per head dump (--format head)")
+    q.add_argument("--format", default="steps", choices=["steps", "spool", "spool-tail", "head"])
+    q.add_argument("--manifest", help="NAME TOKENS IDS_PATH [ARMS] rows (needed by head, spool-tail and --trace-diag)")
+    q.add_argument("--head-rows", type=int, default=64, help="head rows, including the last unscored row (head or spool-tail)")
     q.add_argument("--logits", help="logit path under OUT, {case} {arm} (default logits/{case}.{arm}.bin; head {case}-{arm}.f32)")
     q.add_argument("--trace-diag", action="append", help="engine log with per-layer trace diag lines (no route tap)")
     q.add_argument("--classes", help="JSON {case: content class} declared before scoring (default: prompt-length band "

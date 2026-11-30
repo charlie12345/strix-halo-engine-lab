@@ -285,10 +285,12 @@ public:
     // STRIX_MM_PF_IDX_CONC=0 (default), 1 (original events), 2 (disable system fences).
     void set_prefill_index_concurrent(int mode);
     [[nodiscard]] int prefill_index_concurrent() const;
-    // STRIX_MM_PF_KV_TILE=off (default), auto, or config index; K/V prefill only.
+    // STRIX_MM_PF_KV_TILE=off, auto (default), or a config index; Trellis GEMM K/V prefill only.
     // -1 = off/library policy, -2 = auto (rows >= 2048: tile 1; otherwise tile 7).
     void set_prefill_kv_tile(int cfg);
     [[nodiscard]] int prefill_kv_tile() const;
+    // Cumulative requested and applied K/V pairs. Read between prefill tasks.
+    [[nodiscard]] std::array<std::uint64_t, 2> prefill_kv_tile_counts() const;
     // STRIX_MM_INDEX_CONC=1: decode index projection concurrent with q/k/v (same kernels, same bits).
     void set_index_concurrent(bool on);
     // STRIX_MM_ATTEND_DIET (default ON): decode attend v3 at its 32 KB LDS on two single-row sparse sequences >= 8K.

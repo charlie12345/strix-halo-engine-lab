@@ -39,6 +39,11 @@
 #include "strix/gguf_reader.hpp"
 #include "strix/hc/hc_contract.hpp"
 #include "strix/hy4/presets.hpp"
+#include "strix/hip_lowbit_iu4_copies.hpp"
+#include "strix/profiles/hy4.hpp"
+#include "strix/q6p_registry.hpp"
+#include "core/iu4_onfly.hpp"
+#include "core/iu4_rows_plan.hpp"
 #include "strix/hip_embedding_launcher.hpp"
 #include "strix/hip_check.hpp"
 #include "strix/hip_generation_output.hpp"
@@ -65,11 +70,13 @@
 #include <array>
 #include <chrono>
 #include <iostream>
+#include <cmath>
 #include <cstring>
 #include <exception>
 #include <functional>
 #include <initializer_list>
 #include <map>
+#include <set>
 #include <numeric>
 #include <optional>
 #include <stdexcept>
@@ -126,6 +133,7 @@ struct SwaHalfSpec : SwaSpec {
     static constexpr unsigned kGroups = 1U;
 };
 using DsaPolicy = mla::LatentPolicy<DsaSpec>;
+using DsaDraftPolicy = mla::SharedPrefixPolicy<DsaSpec>;
 using DsaHalfPolicy = mla::LatentPolicy<DsaHalfSpec>;
 using SwaPolicy = mla::LatentPolicy<SwaSpec>;
 using SwaHalfPolicy = mla::LatentPolicy<SwaHalfSpec>;
@@ -288,6 +296,7 @@ struct Forward::Impl {
     // STRIX_HY4_VERIFY_WINDOW: Engram and indexer token keys of a verify window as one launch set per stage (rows bitwise ==
     // the per-row path, ROWS_BITWISE 15/15; R8 verify -1.6 ms on gfx1151); 0 = the per-row launches.
     bool verify_window = strix::envcfg::flag("STRIX_HY4_VERIFY_WINDOW", true);
+    bool verify_combine_fuse = strix::envcfg::flag("STRIX_HY4_VERIFY_COMBINE_FUSE", false);
     bool pf_trace = strix::envcfg::flag("STRIX_HY4_PF_TRACE", false);
 
     std::vector<DevMem> mem;  // every allocation (weights, caches, workspace)
@@ -430,6 +439,25 @@ struct Forward::Impl {
     std::uint32_t rmax = 0;
     bool head_q8_on = false;                // options.head_q8 (FAST row head_q8 of strix/profiles/hy4.hpp)
     const std::uint8_t* head_q8 = nullptr;  // Q8_0 copy of output.weight read by linear("output.weight") (decode / drafter)
+    // TURBO decode_iu4 (strix/profiles/hy4.hpp): calibrated IU4 g64 copies of the admitted Q8_0 projection classes, from the
+    // pack beside each GGUF part (shared binding strix/hip_lowbit_iu4_copies.hpp), registered in the shared q6p::iu4
+    // registry. The stock q8_rows sites of linear() (decode step, drafter) and of the verify rows read them
+    // (hip_q8_rows_iu4.hpp: one plan for every row count, so a verify row keeps the step's bits); the prompt windows (q8a8
+    // rows) keep Q8_0. STRIX_IU4_TAP_DIR (calibration capture, shared tap): load-time copies only name the tensors, the run
+    // computes with Q8_0 and records the input rows of those sites (strix-calib-moments-from-rows reads them).
+    std::string iu4_set;  // options.decode_iu4: "" off, else '+'-separated classes
+    struct Iu4Copies {
+        std::vector<std::pair<const void*, std::shared_ptr<void>>> copies;  // (Q8_0 source, device copy lease)
+        std::set<const void*> sources;
+        Iu4Copies() = default;
+        Iu4Copies(const Iu4Copies&) = delete;
+        Iu4Copies& operator=(const Iu4Copies&) = delete;
+        ~Iu4Copies() {
+            for (const auto& [source, copy] : copies)
+                strix::q6p::iu4::unregister_tensor(source, static_cast<const unsigned char*>(copy.get()));
+        }
+    } iu4;
+    std::vector<std::filesystem::path> part_paths;  // the GGUF parts (decode_iu4: one pack beside each)
     float* seam = nullptr;  // [rmax][4][hidden] X rows of a layer-pipeline window (stage of a layer split only)
     struct PromptRows {
         float *x0 = nullptr, *x1 = nullptr, *u = nullptr, *xn = nullptr, *f = nullptr, *partial = nullptr;
@@ -502,6 +530,8 @@ struct Forward::Impl {
         float* partial = nullptr;
         std::function<void(const float*, std::uint32_t, std::uint32_t)> sink;
         bool prompt_kv = false;                    // set_prompt_kv: the windows write the block's prompt K/V (wide)
+        bool defer_prompt_kv = false;
+        std::uint32_t deferred_prompt_kv_rows = 0;
         std::uint32_t kv_written = 0;              // rows of the current sink call whose block K/V the window wrote
         float *we = nullptr, *wcat = nullptr;      // [rmax][hidden] e / x rows, [rmax][2 hidden] eh_proj input rows
     } nx;
@@ -535,6 +565,7 @@ struct Forward::Impl {
 
     void load(const std::vector<std::filesystem::path>& parts) {
         const auto t0 = std::chrono::steady_clock::now();
+        part_paths = parts;
         for (const auto l : c.engram_layers)
             if (l >= first && l < last) engram_w1[l] = alloc<float>(5U * std::size_t{c.hidden});
         const bool compact_router = strix::envcfg::flag("STRIX_HY4_ROUTER_BF16", false, strix::EnvFlagMatch::exact);
@@ -869,6 +900,92 @@ struct Forward::Impl {
         report.queue_line += "decode head weights.head.q8_0@1 source_GiB=" + std::to_string(static_cast<double>(tw.bytes) / 1073741824.0) +
                              " copy_GiB=" + std::to_string(static_cast<double>(bytes) / 1073741824.0) + "\n";
     }
+    void build_iu4() {
+        namespace hp = strix::hy4::profile;
+        const char* tap = strix::envcfg::text("STRIX_IU4_TAP_DIR");
+        const bool tapping = tap != nullptr && *tap != '\0';
+        if (iu4_set.empty() && !tapping) return;
+        std::string set = iu4_set;
+        if (set.empty())  // capture without the lever: the TURBO classes
+            for (const auto& lever : hp::table)
+                if (std::string_view(lever.name) == "decode_iu4") set = lever.value[static_cast<unsigned>(strix::profile::Name::turbo)];
+        const auto t0 = std::chrono::steady_clock::now();
+        std::vector<std::unique_ptr<strix::lowbit_iu4::ConvertedPack>> packs;
+        std::string pack_names;
+        if (!tapping)
+            for (const auto& part : part_paths) {
+                // A part that holds no admitted Q8_0 matrix of this rank needs no pack (Hy4: the attention lives in part 1).
+                const auto info = gguf::read_file(part);
+                if (std::ranges::none_of(info.tensors, [&](const auto& ti) {
+                        return ti.ggml_type == 8U && wanted(ti.name) && hp::set_admits(set, hp::decode_iu4_class(ti.name));
+                    }))
+                    continue;
+                const auto path = hp::decode_iu4_pack(part.string());
+                if (!std::filesystem::exists(path))
+                    throw std::invalid_argument("hy4 decode_iu4: no calibrated pack " + path + " (strix-lowbit-calib-pack of that part)");
+                packs.push_back(strix::lowbit_iu4::open_converted_pack(path, part.string()));
+                static constexpr char hex[] = "0123456789abcdef";
+                std::string id;
+                for (std::size_t i = 0; i < 8U; ++i) {
+                    id += hex[packs.back()->pack.identity().bytes[i] >> 4U];
+                    id += hex[packs.back()->pack.identity().bytes[i] & 15U];
+                }
+                pack_names += " pack=" + std::filesystem::path(path).filename().string() + ":" + id;
+            }
+        else
+            strix::q6p::iu4::tap_open(tap);
+        int device = 0;
+        check(hipGetDevice(&device), "iu4 device");
+        std::vector<std::uint8_t> host;
+        std::uint64_t copy_bytes = 0, source_bytes = 0, kept = 0, other = 0;
+        for (const auto& [name, tw] : w) {
+            if (!hp::set_admits(set, hp::decode_iu4_class(name))) continue;
+            if (tw.type != 8U) {  // another format (this pack's next-token block): not a q8_rows site, keeps its own path
+                ++other;
+                continue;
+            }
+            if (tw.dims.size() != 2U) throw std::invalid_argument("hy4 decode_iu4: " + name + " is not a matrix");
+            const auto K = static_cast<std::uint32_t>(tw.dims[0]), N = static_cast<std::uint32_t>(tw.dims[1]);
+            if (K % 128U != 0U || !strix::core::iu4_rows::supports_groups(K / 64U))
+                throw std::invalid_argument("hy4 decode_iu4: no IU4 rows plan for " + name + " (K " + std::to_string(K) + ")");
+            if (!tapping) {
+                bool held = false;
+                for (const auto& pack : packs)
+                    if ((held = strix::lowbit_iu4::converted_copy(*pack, name, N, K, host))) break;
+                if (!held) {  // mixed widths: a tensor the packs do not hold keeps its Q8_0 rows
+                    ++kept;
+                    continue;
+                }
+            }
+            const auto bytes = strix::core::onfly::copy_bytes(N, K);
+            void* d = nullptr;
+            check(hipMalloc(&d, bytes), "iu4 copy allocation");
+            auto lease = strix::lowbit_iu4::device_copy_backing(d, device);
+            auto* base = static_cast<std::uint8_t*>(d);
+            if (tapping)  // names only: the tapped run computes with Q8_0
+                check(strix::core::convert_q8_0_iu4(tw.p, static_cast<int>(K), static_cast<int>(N), base,
+                                                    reinterpret_cast<std::uint16_t*>(base + strix::core::onfly::packed_bytes(
+                                                                                                strix::core::onfly::padded_outputs(N), K)),
+                                                    s, strix::core::iu4_scale_rule_fast_full),
+                      "iu4 tap copy");
+            else
+                check(hipMemcpy(base, host.data(), bytes, hipMemcpyHostToDevice), "iu4 copy upload");
+            strix::q6p::iu4::register_tensor(tw.p, {base, N, K, lease});
+            if (tapping) static_cast<void>(strix::q6p::iu4::tap_name(tw.p, name, N, K));
+            iu4.copies.emplace_back(tw.p, std::move(lease));
+            iu4.sources.insert(tw.p);
+            copy_bytes += bytes;
+            source_bytes += tw.bytes;
+        }
+        check(hipStreamSynchronize(s), "iu4 copies");
+        if (!tapping && iu4.copies.empty())
+            throw std::invalid_argument("hy4 decode_iu4: the packs hold none of the classes " + set);
+        const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        report.queue_line += "decode iu4 set=" + set + (tapping ? std::string(" source=tap (Q8_0 arithmetic)") : pack_names) +
+                             " tensors=" + std::to_string(iu4.copies.size()) + " kept_q8=" + std::to_string(kept) + " other_format=" + std::to_string(other) + " source_GiB=" +
+                             std::to_string(static_cast<double>(source_bytes) / 1073741824.0) + " copy_GiB=" +
+                             std::to_string(static_cast<double>(copy_bytes) / 1073741824.0) + " s=" + std::to_string(sec) + "\n";
+    }
     void linear(const std::string& name, const float* x, std::uint32_t width, std::uint32_t outputs, float* y, bool round = true,
                 const float* bias = nullptr) {
         const auto& tw = t(name);
@@ -1086,7 +1203,7 @@ struct Forward::Impl {
 
     // Indexed layer past the dense range: query (q_resid = the normalised q_a), head weights, EXACT score scan of the
     // closed groups, G6 select -> ilist / list_n (511 groups + the own group's slots up to pos, ascending).
-    void index_select(std::uint32_t l) {
+    auto index_select(std::uint32_t l, bool retain_for_draft) -> std::pair<std::uint32_t*, std::uint32_t*> {
         namespace rp = strix::ops::rope;
         namespace gs = strix::attn_core::group_scan;
         linear(blk(l, "indexer.attn_q_b.weight"), qa, c.q_lora, kIdxHeads * kIdxDim, iq);
@@ -1098,9 +1215,11 @@ struct Forward::Impl {
                            0, s, ScanRows{gkeys[l], dpos}, static_cast<const float*>(iq), static_cast<const float*>(hwraw), skeys,
                            group_cap, hist0);
         check(hipGetLastError(), "group score launch");
+        const auto [list, count] = retain_for_draft ? dfly_capture_output(l, pos) : std::pair{ilist, list_n};
         strix::attn_core::group_select::enqueue_select<SelectView>(strix::attn_core::group_select::PositionRows{dpos}, 1U, skeys, group_cap,
-                                                                  hist0, ilist, list_n, s);
+                                                                  hist0, list, count, s);
         check(hipGetLastError(), "group select launch");
+        return {list, count};
     }
 
     void attention(std::uint32_t l) {  // xn -> f (with enable_tp: this rank's heads, o and o_proj rows joined)
@@ -1113,7 +1232,9 @@ struct Forward::Impl {
         const auto h0 = static_cast<std::uint32_t>(hs.first), Hs = static_cast<std::uint32_t>(hs.count);
         const htp::Range gate_rows{std::size_t{h0} * vd, std::size_t{Hs} * vd};
         bool grouped = false;
-        if (attn_group) {
+        // decode_iu4: an attn_gate with an IU4 copy runs alone (linear_rows -> the stock site reads the copy), so the
+        // grouped Q8_0 launch, whose parts must all be Q8_0, is not formed.
+        if (attn_group && iu4.sources.count(t(blk(l, "attn_gate.weight")).p) == 0U) {
             const GroupPart gate_part{blk(l, "attn_gate.weight"), H * vd, gate_rows, gate};
             const GroupPart qa_part{blk(l, "attn_q_a.weight"), c.q_lora, {0U, c.q_lora}, qa};
             const GroupPart kv_part{blk(l, "attn_kv_a_mqa.weight"), row, {0U, row}, ckv};
@@ -1171,8 +1292,8 @@ struct Forward::Impl {
             check(hipMemcpyAsync(list_n, &stage->list_n[l], 4, hipMemcpyHostToDevice, s), "list length");
             dsa(iota, list_n, context, keys);
         } else if (idx) {
-            index_select(l);
-            dsa(ilist, list_n, kIndexListStride, index_list_tokens(pos));
+            const auto [list, count] = index_select(l, static_cast<bool>(nx.sink));
+            dsa(list, count, kIndexListStride, index_list_tokens(pos));
         } else {
             const auto ring = latent_rows[l].ring;
             SwaPolicy::Args a{latent[l], nullptr, nullptr, 0U, pos, c.window, ring - 1U, qs, sinks, os};
@@ -1710,6 +1831,7 @@ struct Forward::Impl {
                 }
                 if (nd < R) {
                     index_select_rows(l, p0 + nd, R - nd, nd);
+                    if (nx.sink) dfly_capture_prompt_tail(l, p0 + R - 1U, R - nd - 1U);
                     DsaPolicy::Args a{latent[l], pr.ilist, pr.list_n, kIndexListStride, 0U, 0U, 0U, pr.qt + std::size_t{nd} * H * row, sinks,
                                       pr.olat + std::size_t{nd} * H * kl};
                     strix::attn_core::sparse::launch_flash_rows<DsaPolicy, 32U>(a, (R - nd) * DsaSpec::kGroups, s, kIndexListStride);
@@ -2319,7 +2441,12 @@ struct Forward::Impl {
             const std::uint32_t n = next ? R : R - 1U;
             // whole index groups only, except the prompt's last window (its open group closes on the anchor's row)
             if (n != 0U && p0 % kIdxRatio == 0U && (n % kIdxRatio == 0U || next == nullptr)) {
-                nextn_prompt_kv(p0, n, next ? *next : 0U);
+                // A single final window leaves nx.ph and its successor ids
+                // live until the caller finishes the prompt.
+                if (nx.defer_prompt_kv && p0 == 0U && next == nullptr)
+                    nx.deferred_prompt_kv_rows = n;
+                else
+                    nextn_prompt_kv(p0, n, next ? *next : 0U);
                 nx.kv_written = n;
             }
         }
@@ -2545,6 +2672,7 @@ Forward::Forward(const ForwardOptions& o) : impl_(std::make_unique<Impl>()) {
     if (o.verify_rows > rows::kMaxVerifyRows) throw std::invalid_argument("hy4 hip forward: verify rows outside 0..8");
     impl_->vr.max = o.verify_rows;
     impl_->head_q8_on = o.head_q8;
+    impl_->iu4_set = o.decode_iu4;
     impl_->nx.on = o.nextn;  // before load(): wanted() admits the next-token block
     impl_->nx.head = o.nextn_head;
     if (o.nextn && (impl_->first != 0U || impl_->last != impl_->c.layers || impl_->c.nextn != 1U))
@@ -2553,6 +2681,7 @@ Forward::Forward(const ForwardOptions& o) : impl_(std::make_unique<Impl>()) {
     impl_->load(o.parts);
     impl_->allocate();
     impl_->build_head_q8();
+    impl_->build_iu4();
     if (impl_->rmax) impl_->allocate_prompt();
     if (impl_->vr.max) impl_->allocate_verify();
     if (impl_->nx.on) impl_->allocate_nextn();
@@ -2588,6 +2717,8 @@ void Forward::enable_tp(std::uint32_t rank, TpGather gather) {
     const Config& c = im.c;
     if (rank > 1U || gather.fn == nullptr) throw std::invalid_argument("hy4 hip forward: tensor parallelism needs rank 0|1 and a gather");
     if (im.first != 0U || im.last != c.layers) throw std::logic_error("hy4 hip forward: tensor parallelism needs a whole-model rank");
+    if (!im.iu4.copies.empty())  // the rank's row shares are not the registered whole tensors: they would read Q8_0 silently
+        throw std::logic_error("hy4 hip forward: decode_iu4 copies are one node / layer split only (tensor-parallel rows unbound)");
     // the joins assume the flash presets (32 indexed / 64 sliding heads), the combine's 16 x 1536 slot rows and even
     // split dimensions (tp::half refuses odd ones)
     for (std::uint32_t l = 0; l < c.layers; ++l)
@@ -2637,9 +2768,13 @@ Forward::~Forward() {
 const float* Forward::rows_hidden() const noexcept { return impl_->vr.xn; }
 bool Forward::has_nextn() const noexcept { return impl_->nx.on; }
 bool Forward::has_dfly() const noexcept { return impl_->df.on; }
-void Forward::dfly_hidden(const float* device_row) { copy_f32_async(impl_->df.hid, device_row, impl_->c.hidden); }
-void Forward::dfly_block(std::uint32_t anchor, std::uint32_t pos, std::uint32_t k, std::uint32_t* proposals) {
-    impl_->dfly_block(anchor, pos, k, proposals);
+void Forward::dfly_hidden(const float* device_row, std::uint32_t position) {
+    copy_f32_async(impl_->df.hid, device_row, impl_->c.hidden);
+    impl_->df.predecessor = position;
+}
+bool Forward::dfly_confidence() const noexcept { return impl_->df.confidence; }
+void Forward::dfly_block(std::uint32_t anchor, std::uint32_t pos, std::uint32_t k, std::uint32_t* proposals, float* confidence) {
+    impl_->dfly_block(anchor, pos, k, proposals, confidence);
 }
 bool Forward::dfly_room(std::uint64_t pos, std::uint32_t rows) const noexcept { return impl_->dfly_room(pos, rows); }
 std::uint64_t Forward::dfly_blocks() const noexcept { return impl_->df.blocks; }
@@ -2663,10 +2798,23 @@ const std::vector<float>& Forward::nextn_logits() {
 }
 void Forward::set_prompt_hidden(std::function<void(const float*, std::uint32_t, std::uint32_t)> sink) {
     if (sink && impl_->rmax && !impl_->nx.ph) throw std::logic_error("hy4 hip forward: prompt hidden rows need ForwardOptions::nextn");
-    if (!sink) impl_->nx.prompt_kv = false;
+    if (!sink) {
+        impl_->nx.prompt_kv = false;
+        impl_->nx.defer_prompt_kv = false;
+        impl_->nx.deferred_prompt_kv_rows = 0;
+    }
     impl_->nx.sink = std::move(sink);
 }
-void Forward::set_prompt_kv(bool on) { impl_->nx.prompt_kv = on && strix::envcfg::flag("STRIX_HY4_PROMPT_KV_WIDE", true); }
+void Forward::set_prompt_kv(bool on, bool defer_single_window) {
+    impl_->nx.prompt_kv = on && strix::envcfg::flag("STRIX_HY4_PROMPT_KV_WIDE", true);
+    impl_->nx.defer_prompt_kv = defer_single_window;
+}
+void Forward::settle_prompt_kv() {
+    const auto rows = impl_->nx.deferred_prompt_kv_rows;
+    if (!rows) return;
+    impl_->nextn_prompt_kv(0, rows, 0);
+    impl_->nx.deferred_prompt_kv_rows = 0;
+}
 std::uint32_t Forward::prompt_kv_rows() const noexcept { return impl_->nx.kv_written; }
 float* Forward::alloc_f32(std::size_t floats) {
     void* p = nullptr;
@@ -2763,6 +2911,7 @@ std::size_t Forward::seam_row_bytes() const noexcept { return 4U * std::size_t{i
 void* Forward::stream_handle() const noexcept { return impl_->s; }
 void Forward::sync() { check(hipStreamSynchronize(impl_->s), "forward sync"); }
 void Forward::reset() noexcept {
+    impl_->nx.deferred_prompt_kv_rows = 0;
     impl_->pos = 0;
     impl_->tokens.clear();
     impl_->res_start = Impl::kNoResident;

@@ -92,7 +92,9 @@ public:
         }
         rows::seed_spec_options(prices_, best);
         if (!dfly_) return {};
-        auto block = rows::block_arm(dfly_->chain(), rows::block_options(prices_),
+        const auto block_prices = rows::block_options(prices_);
+        dfly_->price_confidence(block_prices.verify_ms, block_prices.chain_flush_ms);
+        auto block = rows::block_arm(dfly_->chain(), dfly_->chain().policy(), block_prices,
             [this](std::uint64_t position, std::uint32_t width) { return forward_.dfly_room(position, width); },
             mtp_.has_value());
         if (mtp_) return {{&mtp_->chain(), "mtp"}, std::move(block)};

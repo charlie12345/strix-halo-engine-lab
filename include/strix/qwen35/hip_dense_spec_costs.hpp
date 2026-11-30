@@ -25,6 +25,7 @@
 #include <string>
 
 #include "strix/spec/block_drafter.hpp"
+#include "strix/session/speculation_default.hpp"
 
 namespace strix::qwen35 {
 
@@ -101,6 +102,7 @@ struct HipDenseCosts {
 enum class HipDenseCostMode { calibrated, table, learned };
 struct HipDenseSpecArgs {
     std::string mtp = "auto";
+    bool no_mtp = false;
     bool draft_rows = true;
     std::string draft_packs;
     HipDenseCostMode costs = HipDenseCostMode::calibrated;
@@ -114,7 +116,9 @@ struct HipDenseSpecArgs {
 // Consumes `flag` (and its value through next()) when it is one of the shared flags; false otherwise.
 template <class Next>
 bool parse_hip_dense_spec_arg(const std::string& flag, Next&& next, HipDenseSpecArgs& a) {
-    if (flag == "--mtp") {
+    if (session::speculation_opt_out_argument(flag)) {
+        a.no_mtp = true;
+    } else if (flag == "--mtp") {
         a.mtp = next();
     } else if (flag == "--draft-rows") {
         const std::string v = next();

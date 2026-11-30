@@ -60,6 +60,10 @@ inline const std::vector<EnvItem>& env_items() {
          "Measurement: hp host path, exact TTFT 1K -8.5 %, 8K -3.1 %, logits fnv matches reference 16/16", true, true},
         {"pf-pipeline-2", "STRIX_GLM_PF_PIPELINE", "2", "1",
          "Measurement: N=2 whole-layer prefill pipeline + async start, prefill gate bitwise, 8K -4.0 % (needs dist-async-start)", true, true},
+        {"pf-joint-moe", "STRIX_GLM_PF_JOINT_MOE", "0", "0",
+         "Candidate: joint grouped MoE across both sequence-parallel tiles on the two-stream pipeline", false, false},
+        {"pf-short-index-query", "STRIX_GLM_PF_SHORT_INDEX_QUERY", "0", "0",
+         "Candidate: skip prefill index query projections when every visible pool is retained", false, false},
         {"pf-seqpar", "STRIX_GLM_PF_SEQPAR", "auto", "0",
          "Guard: ordinary TP2 ownership, pipeline-capable prefill and at least two rows; auto declines to legacy", false, true},
         {"pf-aux-combine", "STRIX_GLM_PF_AUX_COMBINE", "1", "0",
@@ -534,8 +538,7 @@ inline Effective resolve(const Request& r, const EnvGet& env, const ModelFacts& 
         if (std::string(v) != "0" && std::string(v) != "1") throw std::invalid_argument("STRIX_GLM_MTP_SPEC=0|1");
         requested = std::string(v) == "1";
     }
-    // shared opt-out: plain decode unless an engine switch was given
-    if (!requested && (r.no_mtp || strix::session::speculation_environment_off(env(strix::session::speculation_environment))))
+    if (r.no_mtp || strix::session::speculation_environment_off(env(strix::session::speculation_environment)))
         requested = false;
     const bool normal_decode = r.decode && !r.reference_gate && !r.mem_plan && r.idcheck == 0;
     const std::string requested_prefill = r.prefill.value_or(env("STRIX_GLM_PREFILL") ? env("STRIX_GLM_PREFILL") : "auto");

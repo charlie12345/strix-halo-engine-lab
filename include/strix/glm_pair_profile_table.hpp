@@ -14,7 +14,7 @@ inline constexpr char kSampledMtpRejectionIdentity[] = "glm-sampled-mtp-rejectio
 // The complete WMMA bundle (X3, MLA, KDA, sparse attention) passed FAST gate v2 at 8K with MoE route replay. FAST and
 // TURBO run it only where a ladder row below covers the regime; elsewhere the exact prefill cores run.
 // Individual arithmetic switches remain explicit; their standalone proposals need their own receipts.
-inline constexpr std::array<strix::profile::Lever, 11> product_profile_table{{
+inline constexpr std::array<strix::profile::Lever, 12> product_profile_table{{
     {"pf_wmma", "STRIX_GLM_PF_WMMA", "", {"", "1", "", "1"}, "0", strix::profile::Kind::bit_changing,
      {true, true, true, true}, {true, true, true, true}, "glm-pf-wmma-x", "0",
      "docs/optimizations.md#glm-pf-wmma-x: FAST gate v2 PASS at 8K with route replay (5 windows, 1,275 rows, KL 0.00018); "
@@ -41,6 +41,16 @@ inline constexpr std::array<strix::profile::Lever, 11> product_profile_table{{
     {"kda_state16", "STRIX_GLM_PF_KDA_STATE16", "", {"", "", "", "1"}, "0", strix::profile::Kind::bit_changing,
      {true, false, true, false}, {false, false, false, false}, "", "0",
      "pending: KDA recurrent state in 16-bit (not covered by STRIX_GLM_PF_WMMA)", false, {}, false, {}, {{{"0", "v1"}, {"1", "v1"}}}},
+    // Decode only (rows <= 8, main layers; the MTP layer keeps the trellis image): the attention projections (KDA qkv / o, DSA
+    // q_a / kv_a / wq_b / q_b / o) read this rank's slices of a Strix pack SP4 image through the shared small-M SP4 launch,
+    // transcoded from the EXL3 K6 tensors by strix-lowbit-calib-pack (a pack file next to the model, pinned identity; absent
+    // or different = declines to the trellis incumbent with a receipt line). Prefill, EXACT and --baseline keep the trellis
+    // image. FAST / TURBO declare it, pending until gate v2 and a decode timing receipt exist; the explicit switch runs it
+    // ahead of that (stamped unqualified).
+    {"decode_sp4", "STRIX_GLM_DECODE_SP4", "", {"", "1", "", "1"}, "0", strix::profile::Kind::bit_changing,
+     {true, false, true, false}, {true, true, true, true}, "", "0",
+     "awaits gate v2 (held-out windows, per band) and decode timing receipts; pack: strix-lowbit-calib-pack over the .trellis tensors", false, {}, true, {},
+     {{{"0", "v1"}, {"1", "glm-decode-sp4-attn-v1"}}}},
     // Server: sampled requests decode through MTP only by explicit opt-in. Coupled keeps the tokens of plain
     // sampling. Rejection changes per-seed tokens and is admitted by fast / turbo only. CLI and serve share
     // rank_defaults::resolve_sampled_mtp. The builtin keeps the legacy fingerprint.
@@ -81,7 +91,7 @@ inline constexpr unsigned kTurboPrefillRows = 8192, kTurboPrefillGenerated = 64;
     " settings=tp2-usb4-host-2x2x40-r1b-gemv-exl3-pipeline2-routed-qwin0-mtp-wmma-x3-mla-kda-attn16;" \
     "pf_wmma=0{v1},stored_i4=exl3{exl3-v1},mla_wmma=0{v1},mla_ob16=0{v1},kda_wmma=0{v1},attn_wmma=0{v1}," \
     "idxproj_wmma=0{v1},router_wmma=0{v1},idx_scores=exact{glm-idx-wmma-exact-v1}," \
-    "kda_state16=0{v1},serve_sampled_mtp=0{glm-plain-sampling-v1};candidate=pf_wmma=1{v1};tier=turbo"
+    "kda_state16=0{v1},decode_sp4=0{v1},serve_sampled_mtp=0{glm-plain-sampling-v1};candidate=pf_wmma=1{v1};tier=turbo"
 
 // FAST gate ledger (strix::profile::FastGate): the qualified fast cell and its receipt.
 inline constexpr std::string_view kFastGatePfWmma =

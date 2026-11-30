@@ -261,10 +261,17 @@ void test_ladder() {
         options.tier = inputs(tier, value);
         return mini::mini_prompt_moe(options, device, tokens, false, nullptr, run);
     };
-    for (const std::uint64_t tokens : {1143ULL, 1148ULL, 4306ULL, 4307ULL, 4309ULL, 8192ULL, 8236ULL, 8237ULL, 32758ULL, 32760ULL, 35170ULL})
+    for (const std::uint64_t tokens : {1143ULL, 1148ULL, 2048ULL, 4096ULL, 4306ULL, 4307ULL, 4309ULL,
+                                      8192ULL, 8236ULL, 8237ULL, 32758ULL, 32760ULL, 35170ULL})
         require(prompt(profile::Name::turbo, "gfx1151", tokens) == A::iu4_rot, "TURBO prefill inside the rows runs iu4");
-    for (const std::uint64_t tokens : {0ULL, 1ULL, 1142ULL, 35171ULL, 59258ULL, 131072ULL})
+    for (const std::uint64_t tokens : {0ULL, 1ULL, 128ULL, 512ULL, 1024ULL, 1142ULL, 35171ULL, 59258ULL, 131072ULL})
         require(prompt(profile::Name::turbo, "gfx1151", tokens) == A::bf16, "unmeasured prompt sizes keep the BF16 tile");
+    const mini::MiniPromptExecution cuda{"sm_120|product|cu188|mem", 65536U, 8192U, "cuda"};
+    for (const std::uint64_t tokens : {128ULL, 512ULL, 1024ULL, 2048ULL, 4096ULL}) {
+        require(prompt(profile::Name::fast, "gfx1151", tokens) == A::bf16, "HIP FAST short prefill keeps BF16 experts");
+        require(prompt(profile::Name::fast, "sm_120", tokens, nullptr, cuda) == A::bf16,
+                "CUDA short prefill is below the W4A4 promotion band");
+    }
     require(prompt(profile::Name::turbo, "sm_120", 8236U) == A::bf16, "other devices keep the BF16 tile");
     require(prompt(profile::Name::turbo, "", 8236U) == A::bf16, "an unknown device keeps the BF16 tile");
     require(prompt(profile::Name::fast, "gfx1151", 8236U) == A::bf16, "FAST keeps the BF16 tile");

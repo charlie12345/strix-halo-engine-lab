@@ -11,6 +11,7 @@
 #include "strix/host_memory.hpp"
 #include "minimax/engine/mm_fast_i4.hpp"
 #include "minimax/engine/mm_profile_table.hpp"
+#include "minimax/engine/mm_sp4_attn.hpp"
 #include "minimax/engine/route_identity.hpp"
 #include "core/layer_set.hpp"
 #include "moe_core/grouped_policy.hpp"
@@ -208,6 +209,12 @@ PrefillPolicy prefill_policy(const Lookup& env) {
         throw std::invalid_argument("STRIX_MM_PF_IDX_WMMA must be 0 or 1");
     p.idx_wmma_asked = fp::set(iw) ? iw : "default";
     p.idx_wmma = fp::set(iw) && std::strcmp(iw, "1") == 0;
+    const char* dsp = setting("STRIX_MM_DECODE_SP4", "decode_sp4");
+    if (fp::set(dsp)) {
+        (void)sp4attn::parse_request(dsp);  // throws on an unknown value
+        p.decode_sp4 = dsp;
+        p.decode_sp4_asked = dsp;
+    }
     const char* il = setting("STRIX_MM_PF_IDX_WMMA_LAYERS", "idx_wmma_layers");
     const auto imask = strix::core::parse_layer_set(fp::set(il) ? il : kIdxWmmaLayers, 0, kMsaLayers, "STRIX_MM_PF_IDX_WMMA_LAYERS");
     p.idx_wmma_layers = fp::layer_ranges(kMsaLayers, [&](unsigned l) { return imask.test(l); });
@@ -316,6 +323,7 @@ profile::Resolution profile_resolution(const Lookup& env) {
             return p.msa_flash == 0 ? nullptr : p.msa_flash_layers.c_str();
         if (std::strcmp(key, "STRIX_MM_PF_IDX_WMMA") == 0)
             return !p.idx_wmma && p.idx_wmma_asked == "default" ? nullptr : p.idx_wmma ? "1" : "0";
+        if (std::strcmp(key, "STRIX_MM_DECODE_SP4") == 0) return p.decode_sp4_asked == "default" ? nullptr : p.decode_sp4.c_str();
         if (std::strcmp(key, "STRIX_MM_PF_IDX_WMMA_LAYERS") == 0)
             return p.idx_wmma ? p.idx_wmma_layers.c_str() : nullptr;
         // The same for the FAST router product: unset or 0 is the builtin, its layer set counts only while it runs.
@@ -505,6 +513,7 @@ Cli parse_cli(const std::string& app, const std::vector<std::string>& args) {
     } else {
         i = 1;  // MODEL_DIR [options]
     }
+    bool no_mtp = false;
     for (; i < args.size(); ++i) {
         const std::string& a = args[i];
         const bool has = i + 1 < args.size();
@@ -512,7 +521,7 @@ Cli parse_cli(const std::string& app, const std::vector<std::string>& args) {
             if (!has) throw std::invalid_argument("--dspark-prior requires a version");
             c.dspark_prior = dspark::prior_name(dspark::parse_prior(args[++i].c_str()));
         } else if (strix::session::speculation_opt_out_argument(a) && app == "serve") {
-            if (c.dspark_mode.empty()) c.dspark_mode = "off";  // an explicit --dspark-mode wins
+            no_mtp = true;
         } else if (a == "--dspark-mode" && app == "serve") {
             if (!has) throw std::invalid_argument("--dspark-mode requires off | auto | on");
             c.dspark_mode = dspark::mode_name(dspark::parse_mode(args[++i]));
@@ -521,6 +530,7 @@ Cli parse_cli(const std::string& app, const std::vector<std::string>& args) {
         else if (a == "--max-rows" && has) c.max_rows = static_cast<std::uint32_t>(std::stoul(args[++i]));
         else if (a == "--transport" && has && app == "serve") c.transport = args[++i];
     }
+    if (no_mtp) c.dspark_mode = "off";
     return c;
 }
 
@@ -730,6 +740,7 @@ std::string effective_config(const Cli& cli, const Lookup& env) {
           << "prefill.idx_wmma=" << (pf.idx_wmma ? "1" : "0") << "\n"
           << "prefill.idx_wmma_source=" << pf.idx_wmma_asked << "\n"
           << "prefill.idx_wmma_layers=" << (pf.idx_wmma ? pf.idx_wmma_layers : std::string("none")) << "\n"
+          << "decode.sp4=" << pf.decode_sp4 << " source=" << pf.decode_sp4_asked << "\n"
           << "prefill.fast_policies=" << (pf.policies.empty() ? "none" : pf.policies) << "\n"
           << "prefill.fast_note=" << (pf.note.empty() ? "none" : pf.note) << "\n"
           << "prefill.tp2_exchange_fmt=" << strix::xport::exchange_format_name(pf.exchange_fmt) << " (" << pf.exchange_fmt_reason << ")\n"
@@ -746,7 +757,8 @@ std::string effective_config(const Cli& cli, const Lookup& env) {
     o << "dspark.prior=" << dspark::prior_name(prior) << "\n";
     if (cli.app == "serve") {
         const auto policy = serve_policy(env);
-        std::string mode = cli.dspark_mode;
+        std::string mode = strix::session::speculation_environment_off(env(strix::session::speculation_environment))
+            ? "off" : cli.dspark_mode;
         if (mode.empty()) for (const auto& r : resolve(env))
             if (std::strcmp(r.item->env, "STRIX_MM_SERVE_DSPARK") == 0) mode = r.value;
         const auto requested = dspark::parse_mode(mode);
@@ -816,9 +828,6 @@ bool print_or_apply(const std::string& app, int argc, char** argv) {
             (void)export_env(flag.second, argv[++i], 1); break;
         }
     }
-    // shared opt-out: DSpark off unless STRIX_MM_SERVE_DSPARK is set (must precede apply(), which exports the default)
-    if (app == "serve" && strix::session::speculation_environment_off(process_env(strix::session::speculation_environment)))
-        (void)export_env("STRIX_MM_SERVE_DSPARK", "0", 0);
     // Product profile 'fast' = the qualified FAST bundle mm-fast-pf-v2: nothing is exported here; every reader (the
     // engine, the cache identity, the rank agreement, this printing) resolves it from STRIX_MM_PRODUCT_PROFILE through
     // prefill_policy() (fast_profile_selects_bundle + fast_profile::profile_switch).

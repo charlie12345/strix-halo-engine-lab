@@ -262,7 +262,7 @@ Generated from [optimizations.json](optimizations.json). The area is inferred fr
 "Kernel paths" are per-kernel choices: each one has an exact default and an `=0` off switch.
 Follow the link for the gain, preconditions and off switch. Defaults are shortened; the link has the full text.
 
-### Memory and KV (12)
+### Memory and KV (13)
 
 | Toggle | Engine | Default | Details |
 |---|---|---|---|
@@ -273,6 +273,7 @@ Follow the link for the gain, preconditions and off switch. Defaults are shorten
 | `STRIX_SERVE_STARTUP_OVERLAP` | shared serve (bound: minimax) | on | Server start: host-only start work that does not depend on the model weights (the MiniMax drafter file) is read on its own thread beside the weight load and collected where it was read before. Same bytes; `0` keeps the serial start. |
 | `STRIX_SERVE_WARMUP` | shared serve (bound: qwen HIP batched serve; DS41 keeps its own `STRIX_DS41_SERVE_WARM`) | on (`0` keeps the lazy start) | Server start: one synthetic prompt of the serve's prefill tile T plus one token runs through the engine's own request path before the server listens (no prefix store, no drafting), so the first-use device scratch of the T row class is allocated at start instead of on the first request. Later requests run the same arithmetic (ids unchanged); costs one T-row prompt at start. Growth that depends on context positions beyond T, and file-backed per-token rows that do not fit in memory, are not covered. If the warm-up request fails (the runner reports it like any failed request), the server still starts, lazily, and the start line says FAILED; an engine fault during it still stops the start. On by default; `0` keeps the lazy start. |
 | `STRIX_SERVE_COHORT_WARMUP` | shared serve | on (`0` keeps tile warm-up only) | After a successful tile warm-up, runs short synthetic prompts through up to eight built slots before releasing their decode. The requests use the usual per-slot draft chain and do not store prefixes. |
+| `STRIX_SERVE_LAZY_CONTEXT_DRAFT` | shared cohort | on | Build the context drafter's prompt index at its first round. A greedy request capped at one output skips its draft scratch. Set to `0` before startup to prepare both at admission. |
 | `STRIX_PREFIX_CACHE_DISK` | qwen | ON: joining wherever the prefix cache... | [certified-restart-and-in-flight-joining](engine/serving/prefix-state-cache.md#certified-restart-and-in-flight-joining) |
 | `STRIX_PREFIX_CACHE_DURABLE` | qwen | ON: joining wherever the prefix cache... | [certified-restart-and-in-flight-joining](engine/serving/prefix-state-cache.md#certified-restart-and-in-flight-joining) |
 | `STRIX_PREFIX_CACHE_INFLIGHT` | qwen | ON: joining wherever the prefix cache... | [certified-restart-and-in-flight-joining](engine/serving/prefix-state-cache.md#certified-restart-and-in-flight-joining) |
@@ -314,6 +315,7 @@ Follow the link for the gain, preconditions and off switch. Defaults are shorten
 | `STRIX_GLM_PF_KDA_PACK` | glm | 0 | [glm-pf-kda-pack](optimizations.md#glm-pf-kda-pack) |
 | `STRIX_GLM_PF_KDA_WMMA` | glm | on in FAST prefill (STRIX_GLM_PF_WMMA=1); off in exact mode | [glm-pf-kda-wmma](optimizations.md#glm-pf-kda-wmma) |
 | `STRIX_GLM_PF_ROUTER_WMMA=1` | glm | off | Opt-in FAST `glm-pf-router-wmma-v1`: prefill router logits (288 x 4096) on the shared dense FP16 WMMA core, D::route unchanged. Gate vs exact passes (8K chat/code/json KL 0.0041 / 0.0003 / 0.0002) but there is no wall gain in the TP2 pair: the router runs during the hidden-state exchange (trace: fully overlapped by `copy_publish_kernel` / stream waits), so it stays off. Both ranks must agree. |
+| `STRIX_GLM_PF_KV_TILE` | glm | off | [glm-pf-kv-tile](optimizations.md#glm-pf-kv-tile) |
 | `STRIX_GLM_PF_MLA_WMMA` | glm | on in FAST prefill (STRIX_GLM_PF_WMMA=1); off in exact mode | [glm-pf-mla-wmma](optimizations.md#glm-pf-mla-wmma) |
 | `STRIX_GLM_PF_MLA_OB16` | glm | on when the MLA WMMA out GEMM runs (same bits); 0 = FP32 o-bar | [glm-pf-mla-wmma](optimizations.md#glm-pf-mla-wmma) |
 | `STRIX_GLM_PF_TOPK_OVERLAP` | glm | off; 1 = diagnostic: per FAST flash call, top-k list sizes vs union sizes of aligned row pairs / quads / octets (dense prefix and sparse rows), syncs the stream (not for timing), bits unchanged | [glm-pf-mla-wmma](optimizations.md#glm-pf-mla-wmma) |

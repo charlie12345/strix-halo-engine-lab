@@ -1,3 +1,5 @@
+#include "strix/session/speculation_default.hpp"
+
 #include "../src/core/dense_linear.hpp"
 // strix-cuda-qwen35-decode: qwen35 (bf16 / q8_0) on one CUDA device through strix::qwen35::CudaEngine. Exact greedy decode,
 // C1 timing, real GGUF or on-device synthetic full-size weights (--synthetic-full bf16|q8_0, no disk).
@@ -479,7 +481,7 @@ int main(int argc, char** argv) {
             if (prompt.empty()) throw std::runtime_error("give --prompt-ids or --prompt-len");
         }
 
-        const bool speculate = !no_mtp && !model.empty() && n_gen > 1 && decode_rows == 1 && !step_program && !opt.qual_null_order &&
+        const bool speculate = !no_mtp && !strix::session::speculation_environment_requested_off() && !model.empty() && n_gen > 1 && decode_rows == 1 && !step_program && !opt.qual_null_order &&
                                dump.empty() && dump_cont.empty() && dump_mtp.empty() && pf_dump.empty() && force_file.empty();
         std::optional<q::SpecEngine> spec_engine;
         if (speculate) spec_engine.emplace(*E, mtp_pre);

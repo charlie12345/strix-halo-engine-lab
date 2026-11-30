@@ -207,7 +207,7 @@ constexpr std::uint32_t projected_smem_bytes(std::uint32_t extent) { return exte
 
 template <class LY, bool Prepared, bool Bf16Gate = false, bool Bidirectional = false, class Keys = ContiguousFlashKeys,
           bool Projected = false, bool BiasAhead = false, bool Fp16 = false, bool QueryTwo = false, bool HeadRows = false,
-          bool LongestFirst = false>
+          bool LongestFirst = false, bool RowWindow = false>
 __device__ __forceinline__ void flash_body(AttentionDims d, const float* q, GroupedView qv, const float* gate, GroupedView gv,
                                            const std::conditional_t<HeadRows, __half, __nv_bfloat16>* kc,
                                            const std::conditional_t<HeadRows, __half, __nv_bfloat16>* vc, std::uint32_t pos0,
@@ -247,7 +247,9 @@ __device__ __forceinline__ void flash_body(AttentionDims d, const float* q, Grou
     // mma work shrinks (one row: 1/8). This live-row predicate is prepared-only: the plain prompt flash keeps every warp
     // active, but its pad2 machine code still changed, because every pad2 tile now ends on one unconditional barrier.
     const bool act = static_cast<std::uint32_t>(warp) - wlo < wn && (!Prepared || wrow0 < rows);  // warp-uniform
-    const auto fixed = attn_core::mask::block_range(pos0, rows, prepared.window);
+    static_assert(!RowWindow || Bidirectional);
+    const auto fixed = RowWindow ? attn_core::mask::block_row_range(pos0, rows, 0U, prepared.window)
+                                 : attn_core::mask::block_range(pos0, rows, prepared.window);
     const std::uint32_t nkeys = Bidirectional ? fixed.end : pos0 + min(rows, row_base + QB);
     const std::uint32_t first_key = Bidirectional ? fixed.begin :
         (Prepared ? attn_core::mask::window_lo(pos0 + row_base, prepared.window) : 0U);
@@ -328,6 +330,10 @@ __device__ __forceinline__ void flash_body(AttentionDims d, const float* q, Grou
     // HeadRows: row 0 of the one-row window; MMA rows past the group are masked (row 1 >= rows)
     const std::uint32_t qrow0 = HeadRows ? static_cast<unsigned>(g) >= G : wrow0 + g;
     const std::uint32_t qrow1 = HeadRows ? static_cast<unsigned>(g + 8) >= G : qrow0 + 8;
+    [[maybe_unused]] const auto row_keys0 = RowWindow
+        ? attn_core::mask::block_row_range(pos0, rows, min(qrow0, rows - 1U), prepared.window) : fixed;
+    [[maybe_unused]] const auto row_keys1 = RowWindow
+        ? attn_core::mask::block_row_range(pos0, rows, min(qrow1, rows - 1U), prepared.window) : fixed;
     [[maybe_unused]] const attn_core::RelativeBiasRows bias{prepared.relative_bias, d.heads, prepared.relative_extent};
     if constexpr (Prepared) {
         if (!Bidirectional && prepared.sinks != nullptr) {
@@ -490,7 +496,8 @@ __device__ __forceinline__ void flash_body(AttentionDims d, const float* q, Grou
                         const std::uint32_t qp = j < 2 ? qpos0 : qpos1, qr = j < 2 ? qrow0 : qrow1;
                         const auto lo = attn_core::mask::window_lo(qp, prepared.window);
                         if constexpr (Bidirectional) {
-                            if (qr >= rows || !fixed.contains(kp)) v = attn_core::mask::excluded_score;
+                            const auto live_keys = j < 2 ? row_keys0 : row_keys1;
+                            if (qr >= rows || !live_keys.contains(kp)) v = attn_core::mask::excluded_score;
                         } else {
                             bool visible = qr < rows && attn_core::mask::causal_ok(kp, qp, lo);
                             if constexpr (Keys::step) visible = visible && keys.visible(kp);
@@ -604,16 +611,16 @@ __global__ void __launch_bounds__(256, 1)
     flash_body<LY, false>(d, q, qv, gate, gv, kc, vc, pos0, rows, out, nqb, n_full, tail_w, {});
 }
 
-template <class LY, bool Bidirectional, bool LongestFirst = false>
+template <class LY, bool Bidirectional, bool LongestFirst = false, bool RowWindow = false>
 __global__ void __launch_bounds__(256, 1)
     flash_prepared_kernel(AttentionDims d, PreparedBf16Flash prepared, const float* q,
                           const __nv_bfloat16* kc, const __nv_bfloat16* vc, std::uint32_t pos0,
                           std::uint32_t rows, float* out, std::uint32_t tiles) {
-    flash_body<LY, true, false, Bidirectional, ContiguousFlashKeys, false, false, false, false, false, LongestFirst>(
+    flash_body<LY, true, false, Bidirectional, ContiguousFlashKeys, false, false, false, false, false, LongestFirst, RowWindow>(
         d, q, {rows, d.heads, d.head_dim}, nullptr, {}, kc, vc, pos0, rows, out, tiles, tiles * d.heads, 8, prepared);
 }
 
-template <class LY>
+template <class LY, bool RowWindow>
 __global__ void __launch_bounds__(256, 1)
 flash_prepared_block_at_position_kernel(AttentionDims d, PreparedBf16Flash prepared, const float* q,
                                         const __nv_bfloat16* kc, const __nv_bfloat16* vc,
@@ -622,10 +629,11 @@ flash_prepared_block_at_position_kernel(AttentionDims d, PreparedBf16Flash prepa
     const auto first = *position;
     constexpr std::uint32_t limit = UINT32_MAX - QB - KT;
     if (first > limit - rows) return;
-    const auto keys = attn_core::mask::block_range(first, rows, prepared.window);
+    const auto keys = RowWindow ? attn_core::mask::block_row_range(first, rows, 0U, prepared.window)
+                                : attn_core::mask::block_range(first, rows, prepared.window);
     if (prepared.wrapped ? keys.end - keys.begin > d.max_positions : keys.end > d.max_positions) return;
-    flash_body<LY, true, false, true>(d, q, {rows, d.heads, d.head_dim}, nullptr, {}, kc, vc,
-                                    first, rows, out, tiles, tiles * d.heads, 8U, prepared);
+    flash_body<LY, true, false, true, ContiguousFlashKeys, false, false, false, false, false, false, RowWindow>(
+        d, q, {rows, d.heads, d.head_dim}, nullptr, {}, kc, vc, first, rows, out, tiles, tiles * d.heads, 8U, prepared);
 }
 
 template <class LY, bool LongestFirst = false>
@@ -742,7 +750,8 @@ cudaError_t launch_flash_prepared(const AttentionDims& d, const PreparedBf16Flas
     if (device_position) {
         if constexpr (Bidirectional) {
             const auto tiles = (rows + QB - 1U) / QB;
-            const auto kernel = flash_prepared_block_at_position_kernel<LY>;
+            const auto kernel = prepared.row_window ? flash_prepared_block_at_position_kernel<LY, true>
+                                                    : flash_prepared_block_at_position_kernel<LY, false>;
             if (auto e = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes<LY>());
                 e != cudaSuccess) return e;
             const auto geometry = device::decode_geometry::prepared_flash(tiles * d.heads, 1, smem_bytes<LY>());
@@ -760,7 +769,9 @@ cudaError_t launch_flash_prepared(const AttentionDims& d, const PreparedBf16Flas
     }
     const auto tiles = (rows + QB - 1U) / QB;
     auto kernel = flash_prepared_kernel<LY, Bidirectional>;
-    if constexpr (!Bidirectional) {
+    if constexpr (Bidirectional) {
+        if (prepared.row_window) kernel = flash_prepared_kernel<LY, true, false, true>;
+    } else {
         if (tiles > 1 && d.heads > 1 && prepared.window == 0 && attn_core::longest_first_prefill())
             kernel = flash_prepared_kernel<LY, false, true>;
     }
@@ -855,8 +866,10 @@ bool can_launch_prepared_bf16_flash(const AttentionDims& d, const PreparedBf16Fl
 
     const auto end = pos0 + rows;
     if (prepared.bidirectional && (prepared.relative_bias || prepared.relative_extent || prepared.sinks)) return false;
-    const auto begin = prepared.bidirectional ? attn_core::mask::block_range(pos0, rows, prepared.window).begin :
-        attn_core::mask::window_lo(pos0, prepared.window);
+    if (prepared.row_window && !prepared.bidirectional) return false;
+    const auto begin = prepared.row_window ? attn_core::mask::block_row_range(pos0, rows, 0U, prepared.window).begin :
+        (prepared.bidirectional ? attn_core::mask::block_range(pos0, rows, prepared.window).begin :
+                                  attn_core::mask::window_lo(pos0, prepared.window));
     return prepared.wrapped ? prepared.window != 0 && d.max_positions >= end - begin : d.max_positions >= end;
 }
 

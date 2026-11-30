@@ -227,7 +227,12 @@ __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsign
     const unsigned tile_last = fixed_keys ? key_last : pos_first + min(sub + 15U, block_rows - 1U);
     const unsigned tile_lo = fixed_keys ? fixed.begin : window_lo(pos_first + sub, window);
     const unsigned my_row = row_base + sub + rr, my_pos = p0 + my_row;
-    const unsigned my_lo = fixed_keys ? fixed.begin : window_lo(my_pos, window);
+    const unsigned my_lo = [&] {
+        if constexpr (requires { P::row_key_range(a, my_row); })
+            return P::row_key_range(a, my_row < rows ? my_row : rows - 1U).begin;
+        else
+            return fixed_keys ? fixed.begin : window_lo(my_pos, window);
+    }();
     const unsigned my_last = fixed_keys ? key_last : my_pos;
     const bool live = wave_live && sub + rr < block_rows;
     const unsigned d0 = piece * S::slice;

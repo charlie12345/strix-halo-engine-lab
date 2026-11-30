@@ -2,6 +2,7 @@
 // (strix/serve/cohort_decode.hpp): device drafts, retained prefixes (restore / capture), grouped prompts and the
 // per-lane selection transaction. Invariant: every request's ids equal its solo run (with the selection policy applied
 // row by row), whatever the hooks propose, restore or group; the backend's committed context is the request's.
+#include "strix/env_flags.hpp"
 #include "strix/serve/cohort_decode.hpp"
 
 #include <algorithm>
@@ -340,7 +341,8 @@ void test_uniform_verify_windows(std::uint32_t capacity, std::uint32_t width) {
     be.group_members = 8;
     CohortConfig cfg;
     cfg.context_draft = false;
-    cfg.uniform_verify_windows = true;
+    // With the environment override, exercise the same shape through the runtime switch.
+    cfg.uniform_verify_windows = !strix::envcfg::flag("STRIX_SERVE_UNIFORM_VERIFY_WINDOWS", false);
     cfg.max_draft_by_live = {7, 4};
     cfg.prior = {100.0, 0.01, 0.0, 0.0};
     cfg.learn_cost = false;

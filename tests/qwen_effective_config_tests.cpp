@@ -3214,6 +3214,57 @@ void long_context_admission_tests(const RequestedOptions& original, const ModelC
         return resolve_w7_case(request,model,info,manifest,validated_model_content_identity,capabilities,memory);
     };
     {
+        auto bundled = original;
+        // Bind the same MTP options as bundle expansion without loading device assets.
+        bundled.options.mtp = parse(documented_mtp_argv()).mtp;
+        bundled.options.mtp_native_bundle = true;
+        bundled.options.mtp_bundle_path = "fixture.bundle";
+        bundled.options.generate_tokens = 128U;
+        for (const auto* tier : {"exact", "fast"}) {
+            bundled.options.product_profile_requested = parse({"decoder","MODEL","1","--profile",tier}).product_profile_requested;
+            for (const auto rows : {2048U, 4096U, 4097U, 8192U}) {
+                bundled.options.tokens.resize(rows, 1U);
+                bundled.options.product_profile = resolve_request_product_profile(bundled.options, rows);
+                const auto plan = resolve(bundled, observed);
+                const bool short_prompt = rows <= 4096U;
+                const auto tile = rows == 4097U ? 4096U : rows;
+                expect(plan.admitted && plan.options.mtp.enabled && plan.options.known_prefix_prefill_rows == tile &&
+                    numerical_profile_pair(plan.options).split() == (std::string_view(tier) == "fast"),
+                    "native MTP CLI resolves the requested tier and expected tile");
+                expect(short_prompt ? plan.ple_rolling_h == 0U && plan.ple_reclaim_credit == 0U &&
+                        plan.options.mtp.copy_wide_rows == std::vector<std::uint32_t>{32U} :
+                    plan.ple_rolling_h == 1024U && plan.ple_reclaim_credit > 0U &&
+                        plan.options.mtp.copy_wide_rows.empty(),
+                    "native MTP CLI uses resident PLE through 4096 rows and rolling PLE above it");
+            }
+        }
+        bundled.options.tokens.resize(2048U);
+        auto without_wide = bundled;
+        without_wide.environment["STRIX_MTP_SERVE_WIDE"] = "0";
+        const auto resident = resolve(without_wide, observed);
+        expect(resident.admitted && resident.options.mtp.copy_wide_rows.empty() &&
+            resident.ple_rolling_h == 0U && resident.ple_reclaim_credit == 0U &&
+            ple_reclaim_inactive_reason(resident.options, {}, false, true) == "short-native-mtp-prompt",
+            "turning off the wide verifier does not enable short-prompt rolling PLE");
+        auto forced = bundled;
+        forced.environment["STRIX_PLE_ROLLING"] = "1";
+        const auto rolling = resolve(forced, observed);
+        expect(rolling.admitted && rolling.options.mtp.copy_wide_rows.empty() &&
+            rolling.ple_rolling_h == 1024U && rolling.ple_reclaim_credit > 0U,
+            "explicit rolling PLE supersedes the short CLI automatic wide verifier");
+        forced.environment["STRIX_CTX_EXACT_MEMORY"] = "0";
+        const auto master_off = resolve(forced, observed);
+        expect(master_off.admitted && master_off.options.mtp.copy_wide_default &&
+            master_off.ple_rolling_h == 0U && master_off.ple_reclaim_credit == 0U,
+            "the exact-memory master switch takes precedence over explicit rolling PLE");
+        bundled.options.tokens.resize(8192U, 1U);
+        bundled.environment["STRIX_PLE_ROLLING"] = "0";
+        const auto long_off = resolve(bundled, observed);
+        expect(long_off.admitted && long_off.options.mtp.copy_wide_rows.empty() &&
+            long_off.ple_rolling_h == 0U && long_off.ple_reclaim_credit == 0U,
+            "the rolling off switch preserves the long CLI wide-copy selection");
+    }
+    {
         ple_reclaim::Config config;
         config.page = 4096U;
         config.table_offset = table.absolute_offset;
@@ -4401,6 +4452,37 @@ int main(int argc, char** arguments) {
                     automatic_owner.primary_rows==automatic_prompt.primary_rows &&
                     automatic_owner.t16k_policy_source==automatic_prompt.t16k_policy_source,
                     "automatic T16384 threshold is one rule for both callers");
+            }
+            // CLI sizes the primary tile for this prompt. A server sizes its owner for its capacity.
+            for (const auto& [rows, tile] : std::array<std::pair<std::uint32_t, std::uint32_t>, 5>{{
+                     {128U, 64U}, {512U, 256U}, {1024U, 1024U}, {2048U, 2048U}, {4096U, 4096U}}}) {
+                Options cli = request.options, matched = http.options, owner = http.options;
+                matched.numerical_profile = owner.numerical_profile = dense_a8_profile;
+                const auto single = resolve_prompt_route(cli, Environment{}, capabilities, PromptRouteShape{rows});
+                const auto same_shape = resolve_prompt_route(matched, Environment{}, capabilities, PromptRouteShape{rows, true});
+                const auto server = resolve_prompt_route(owner, Environment{}, capabilities, PromptRouteShape{8192U, true});
+                expect(single.primary_rows == tile && same_shape.primary_rows == tile && same_identity(cli, matched),
+                       "short prompt route agrees for matched CLI and HTTP owners");
+                expect(server.primary_rows == 8192U && same_identity(cli, owner),
+                       "short prompt route preserves arithmetic with a larger resident HTTP owner");
+                for (const bool http_plan : {false, true}) {
+                    QwenTiledPlanConfig plan;
+                    plan.rows = http_plan ? server.primary_rows : single.primary_rows;
+                    plan.block.rows = plan.rows;
+                    plan.schedule = qwen_bridge_plan_schedule("14");
+                    for (const auto tail : default_known_prefill_tail_rows)
+                        if (tail < plan.rows) plan.tails.push_back({tail});
+                    QwenPlanCursor cursor;
+                    std::vector<std::uint64_t> blocks;
+                    std::uint64_t position = 0;
+                    while (const auto unit = qwen_prompt_next(plan, cursor, position, rows)) {
+                        blocks.push_back(unit->end - unit->begin);
+                        position = unit->end;
+                    }
+                    const auto expected = http_plan && rows >= 512U ? std::vector<std::uint64_t>{rows} :
+                        std::vector<std::uint64_t>(rows / tile, tile);
+                    expect(blocks == expected, http_plan ? "short prompt HTTP blocks" : "short prompt CLI blocks");
+                }
             }
             // Pin the 32K record's route independently of the resolver constants.
             // At the boundary, the explicit switch restores the 8192-row owner.

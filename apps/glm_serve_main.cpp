@@ -90,6 +90,7 @@
 #include "glm/serve/glm_serve_import.hpp"
 #include "glm/serve/glm_serve_lead.hpp"
 #include "glm/serve/glm_serve_selftest.hpp"
+#include "glm/prefill/glm_pf_aux.hpp"
 #include "glm/serve/glm_serve_vision.hpp"
 #include "strix/dist/communicator.hpp"
 #include "glm/spec/glm_spec_run.hpp"
@@ -256,6 +257,7 @@ struct EngineOps {
     // comes back as it is and touches none of this.
     gs::PromptEmbeds embeds{&strix::dist::crc32c};
     std::vector<std::uint32_t> real_tokens{};
+    bool batch_mtp_catchup = false;
     void bind_embeds(std::shared_ptr<const strix::session::EmbedTable> table) { embeds.bind(std::move(table)); }
     std::vector<std::byte> embed_frame(std::span<const std::uint32_t> ids) { return embeds.frame(ids); }
     void embed_frame_received(std::span<const std::byte> frame, std::vector<std::uint32_t>& ids) { embeds.received(frame, ids); }
@@ -375,6 +377,17 @@ struct EngineOps {
         hp_row[slot] = 0;
         return st.drafts.back();
     }
+    void catchup_seed(const ge::Engine::MtpWindow& w, const ge::Engine::MtpOut& m) {
+        auto& st = spec.at(w.slot);
+        st.seeded = true;
+        st.disabled = st.disabled || m.flagged;
+        st.p = w.pos + w.tokens.size();
+        if (!st.disabled) {
+            st.drafts.push_back(m.id.at(w.tokens.size() - 1));
+            st.conf.push_back(m.confidence);
+        }
+        hp_row.at(w.slot) = static_cast<unsigned>(w.tokens.size() - 1);
+    }
     // ONE verify of every window, then per window: greedy acceptance (decode_greedy's rule, the window's budget),
     // commit, and the drafter catch-up from the window's verify rows. Out per window: count, tokens.
     // The two halves (spec_stage, spec_keep) are also the shared cohort decoder's mixed pass (glm_cohort_decoder.hpp).
@@ -382,6 +395,8 @@ struct EngineOps {
         const auto win = gs::windows_of(rows, static_cast<std::uint32_t>(spec.size()), policy.capacity);
         const auto v = spec_stage(rows);
         std::vector<std::uint32_t> out;
+        std::vector<gs::SpecKeep> keeps;
+        if (batch_mtp_catchup) keeps.reserve(win.size());
         for (std::size_t i = 0; i < win.size(); ++i) {
             const auto& w = win[i];
             std::vector<std::uint32_t> drafts, target(v.id.begin() + w.row0, v.id.begin() + w.row0 + w.n);
@@ -401,8 +416,10 @@ struct EngineOps {
                 cu.assign(drafts.begin(), drafts.begin() + acc.m);
                 cu.push_back(acc.bonus);
             }
-            spec_keep(w.slot, w.row0, rows[w.row0].pos, acc.rows, cu);
+            if (batch_mtp_catchup) keeps.push_back({w.slot, w.row0, rows[w.row0].pos, acc.rows, std::move(cu)});
+            else spec_keep(w.slot, w.row0, rows[w.row0].pos, acc.rows, cu);
         }
+        if (!keeps.empty()) spec_keep_batch(keeps);
         return out;
     }
     // ONE Engine::verify_multi of the windows (rows sorted by slot, consecutive positions per slot): per-row merged ids
@@ -422,23 +439,48 @@ struct EngineOps {
     // request stops), which seeds the slot's next chain at p + kept.
     void spec_keep(std::uint32_t slot, std::uint32_t row0, std::uint64_t p, std::uint32_t kept, std::span<const std::uint32_t> cu) {
         plain_call();
-        eng.commit(slot, kept, p);
-        gs::SlotSpec& st = spec.at(slot);
+        keep_target(slot, kept, p, !cu.empty());
+        if (cu.empty()) return;
+        const auto w = catchup_window(slot, row0, p, cu);
+        auto c = control.next(2);
+        const auto m = eng.mtp(w.slot, w.hidden, w.tokens, w.pos, c);
+        control.consume(c);
+        catchup_seed(w, m);
+    }
+
+    void keep_target(std::uint32_t slot, std::uint32_t kept, std::uint64_t pos, bool catchup) {
+        eng.commit(slot, kept, pos);
+        auto& st = spec.at(slot);
         const bool disabled = st.disabled;
         st = {};
-        if (cu.empty()) return;
-        auto c = control.next(2);
-        const auto m = eng.mtp(slot, eng.last_hidden() + static_cast<std::size_t>(row0) * 4096, cu, p, c);
-        control.consume(c);
-        const auto accepted = static_cast<unsigned>(cu.size() - 1U);
-        st.seeded = true;
-        st.disabled = disabled || m.flagged;
-        st.p = p + kept;
-        if (!st.disabled) {
-            st.drafts.push_back(m.id.at(accepted));
-            st.conf.push_back(m.confidence);
+        st.disabled = catchup && disabled;
+    }
+
+    ge::Engine::MtpWindow catchup_window(std::uint32_t slot, std::uint32_t row0, std::uint64_t pos,
+                                         std::span<const std::uint32_t> tokens) {
+        return {slot, eng.last_hidden() + std::size_t{row0} * 4096, tokens, pos};
+    }
+
+    void spec_keep_batch(std::span<const gs::SpecKeep> keeps) {
+        const auto live = std::ranges::count_if(keeps, [](const auto& k) { return !k.catch_up.empty(); });
+        if (!batch_mtp_catchup || live < 2) {
+            for (const auto& k : keeps) spec_keep(k.slot, k.row0, k.pos, k.keep, k.catch_up);
+            return;
         }
-        hp_row.at(slot) = accepted;
+        plain_call();
+        std::vector<ge::Engine::MtpWindow> windows;
+        std::vector<ge::Exchange::MergeCtl> controls;
+        for (const auto& k : keeps) {
+            keep_target(k.slot, k.keep, k.pos, !k.catch_up.empty());
+            if (k.catch_up.empty()) continue;
+            windows.push_back(catchup_window(k.slot, k.row0, k.pos, k.catch_up));
+            controls.push_back(control.next(2));
+        }
+        const auto result = eng.mtp_batch(windows, controls);
+        for (std::size_t i = 0; i < windows.size(); ++i) {
+            control.consume(controls[i]);
+            catchup_seed(windows[i], result[i]);
+        }
     }
     bool turbo_prefill_pair = false;
     strix::dist::Communicator* idle_communicator = nullptr;
@@ -1177,6 +1219,8 @@ int main(int argc, char** argv) {
         if (strix::session::speculation_environment_off(std::getenv(strix::session::speculation_environment))) serve_mtp = false;
         bool serve_g2 = true;
         if (const char* g = std::getenv("STRIX_GLM_SERVE_G2"); g != nullptr && std::string(g) == "0") serve_g2 = false;
+        const bool batch_mtp_catchup = strix::glm::pf::aux::enabled("STRIX_GLM_SERVE_G2_BATCH_CATCHUP");
+        const bool sparse_g2 = strix::glm::pf::aux::enabled("STRIX_GLM_SERVE_G2_SPARSE");
         if (mtp_cycles == 0 || mtp_cycles > gs::kMaxMtpCycles) throw std::invalid_argument("--mtp-cycles 1..64");
         if (opt.slots == 0 || opt.slots > gs::kMaxRows) throw std::invalid_argument("--slots must be 1..8 (rows per step)");
         if (opt.capacity == 0 || opt.capacity % 4 != 0) throw std::invalid_argument("--capacity must be a positive multiple of 4");
@@ -1302,7 +1346,7 @@ int main(int argc, char** argv) {
             const std::uint64_t serving_contract = (serial ? 1U : 0U) | (serve_g2 ? 2U : 0U) |
                 (prefill_chunk_mtp ? 4U : 0U) | (!import_listen.empty() ? 8U : 0U) |
                 (import_dsa_once ? 16U : 0U) | (import_index_tail ? 32U : 0U) | (cohort_route ? 64U : 0U) |
-                (std::uint64_t{mtp_cycles} << 32U);
+                (batch_mtp_catchup ? 128U : 0U) | (sparse_g2 ? 256U : 0U) | (std::uint64_t{mtp_cycles} << 32U);
             turbo_prefill_device = rd::agree_glm_pair(*transport, opt, eff, true, opened.direct != nullptr,
                 strix::dist::all_transport_capabilities, 0U, serving_contract, turbo_prefill_device);
             if (!receipt.empty()) std::printf("transport: %s\n", receipt.c_str());
@@ -1399,7 +1443,9 @@ int main(int argc, char** argv) {
         const bool g2_on = mtp_on && serve_g2 && eng.verify_multi_supported();
         if (mtp_on && serve_g2 && !g2_on)
             std::printf("rank %u: batched self-speculation off (the attention seam verifies one slot per call)\n", opt.rank);
-        hello.g2 = g2_on ? 1U : 0U;
+        hello.g2 = g2_on ? (1U | (batch_mtp_catchup ? 2U : 0U) | (sparse_g2 ? 4U : 0U)) : 0U;
+        if (g2_on && (sparse_g2 || batch_mtp_catchup))
+            std::printf("glm g2: sparse=%u batched-catch-up=%u\n", sparse_g2 ? 1U : 0U, batch_mtp_catchup ? 1U : 0U);
         if (!vision_file.empty()) {
             if (opt.rank != 0) {
                 std::fprintf(stderr, "--vision: ignored on rank %u (rank 0 holds the image tower)\n", opt.rank);
@@ -1413,6 +1459,7 @@ int main(int argc, char** argv) {
         EngineOps ops{eng, {eff.kmax, eff.adaptive, eff.kmax, opt.capacity},
                       prefill_mode == "gemv" ? sp::BootstrapPolicy::Chunked : sp::BootstrapPolicy::Reference, {}, {}, 0, {}, 0, {}, {}};
         ops.control.rank = opt.rank;
+        ops.batch_mtp_catchup = batch_mtp_catchup;
         ops.spec.assign(opt.slots, {});
         ops.hp_row.assign(opt.slots, 0);
         ops.world = opt.world;
@@ -1557,6 +1604,8 @@ int main(int argc, char** argv) {
             cc.capacity = opt.capacity;
             cc.mtp = g2_on;  // drafts need the multi-slot verify (Engine::verify_multi)
             cc.kmax = g2_on ? eff.kmax : 0U;
+            cc.sparse_drafts = sparse_g2;
+            cc.batch_catchup = batch_mtp_catchup;
             cc.prefill_chunk = prefill_chunk;
             auto local = gs::make_glm_cohort(ops, cc);
             (void)ch.hello(hello, false, &ops.turbo_prefill_pair);
@@ -1724,6 +1773,7 @@ int main(int argc, char** argv) {
         lc.sampler_options = sampler_options;
         lc.mtp_cycles = mtp_cycles;
         lc.g2 = g2_on;
+        lc.g2_sparse = sparse_g2;
         lc.spec_lookup = eff.spec_arbiter && eff.adaptive;
         lc.kmax = eff.kmax;
         lc.heartbeat_seconds = heartbeat_ms / 1000.0;

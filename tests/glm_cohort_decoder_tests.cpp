@@ -167,6 +167,18 @@ struct FakeGlm {
         pending_.at(slot) = cu.back();
         seed(slot, cu.back());
     }
+    unsigned keep_batches = 0;
+    void spec_keep_batch(std::span<const gs::SpecKeep> keeps) {
+        unsigned rows = 0;
+        for (std::size_t i = 0; i < keeps.size(); ++i) {
+            const auto& k = keeps[i];
+            if (i != 0 && k.slot <= keeps[i - 1].slot) throw std::logic_error("catch-up batch not in slot order");
+            rows += k.keep;
+            spec_keep(k.slot, k.row0, k.pos, k.keep, k.catch_up);
+        }
+        if (rows > gs::kMaxRows) throw std::logic_error("catch-up batch exceeds the verify budget");
+        if (keeps.size() > 1) ++keep_batches;
+    }
     std::vector<std::uint32_t> pending_ = std::vector<std::uint32_t>(8, 0U);
 };
 
@@ -293,14 +305,16 @@ private:
 };
 
 // Returns the messages rank 1 handled. local = the served options (commit / release ride in the next call's frame).
-std::uint64_t run_pair(std::uint32_t n, std::uint32_t kmax, bool local = true, bool eager = true) {
+std::uint64_t run_pair(std::uint32_t n, std::uint32_t kmax, bool local = true, bool eager = true, bool batch = false) {
     const std::string name = "pair n=" + std::to_string(n) + " kmax=" + std::to_string(kmax) + (local ? " local" : " flush") +
                              (eager ? " eager" : " lazy");
     std::cerr << name << '\n';
     auto wire = std::make_shared<Wire>();
     QueueTransport t0(wire, 0), t1(wire, 1);
     Engine e0(8, 4), e1(8, 4);
-    const auto cc = config(kmax, 4, eager);
+    auto cc = config(kmax, 4, eager);
+    cc.batch_catchup = batch;
+    cc.sparse_drafts = batch;
     auto b0 = gs::make_glm_cohort(e0, cc);
     auto b1 = gs::make_glm_cohort(e1, cc);
     sv::ReplicaOptions options;
@@ -336,6 +350,8 @@ std::uint64_t run_pair(std::uint32_t n, std::uint32_t kmax, bool local = true, b
     check(e0.log == e1.log, name + ": both ranks' engines made the same calls in the same order (" +
                                 std::to_string(e0.log.size()) + " vs " + std::to_string(e1.log.size()) + ")");
     if (kmax != 0U) check(e0.accepted_drafts != 0U, name + ": drafts are accepted on the pair");
+    if (batch) check(e0.keep_batches > 0 && e0.keep_batches == e1.keep_batches,
+                     name + ": both ranks use the batched keep path");
     return messages;
 }
 
@@ -352,6 +368,10 @@ void run_pacing() {
     check(cfg.max_draft_by_live == std::vector<std::uint32_t>{3U, 3U, 2U, 1U, 0U, 0U, 0U, 0U},
           name + ": draft depth = the lane's share of the 8-row step's spare rows (kmax 3), none past the G2 rule");
     check(gs::glm_cohort_scheduling(config(1U, 512U)).max_draft_by_live[1] == 1U, name + ": depth never exceeds kmax");
+    auto sparse = config(3U, 512U);
+    sparse.sparse_drafts = true;
+    check(gs::glm_cohort_scheduling(sparse).max_draft_by_live == std::vector<std::uint32_t>{3U, 3U, 2U, 1U, 1U, 1U, 1U, 0U},
+          name + ": spare rows can be used at five to seven lanes without dropping anchors");
     const sv::StepLane lanes[2] = {{0U, false, 0U, 0U, 0U, 0U, true}, {1U, true, 33U, 1U, 0U, 0U, true}};
     const auto admits_after_one_round = [&](double share) {
         sv::StepPlanner planner;
@@ -370,6 +390,8 @@ void run_pacing() {
 int main() {
     try {
         run_pacing();
+        (void)run_pair(7U, 3U, true, true, true);
+        (void)run_pair(7U, 3U, true, false, true);
         for (const std::uint32_t n : {1U, 2U, 4U, 8U}) {
             run_single(n, 3U, 0U);
             run_single(n, 3U, 4U);

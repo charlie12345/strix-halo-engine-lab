@@ -30,6 +30,19 @@ using Clock = std::chrono::steady_clock;
 double seconds(Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double>(b - a).count(); }
 
 constexpr std::size_t kTxFlag = 0, kRxFlag = 8;  // u64 index: separate 64-byte lines
+// Slab flags (u64 index): behind the overflow word at 16; [kSlabFlag, kSlabFlag + depth * kMaxSlabs) < 512 words of the page.
+constexpr std::size_t kSlabFlag = 32;
+constexpr std::size_t kMaxSlabs = xport::kMaxRowSlabs;
+
+std::size_t slab_flag(std::uint64_t sequence, unsigned depth, unsigned slab) {
+    return kSlabFlag + static_cast<std::size_t>((sequence - 1) % depth) * kMaxSlabs + slab;
+}
+
+// The RX lane / progress thread may finish a slab concurrently with a failure: never replace the failure sentinel.
+void publish_flag(std::uint64_t* flag, std::uint64_t sequence) {
+    auto previous = __atomic_load_n(flag, __ATOMIC_RELAXED);
+    while (previous < sequence && !__atomic_compare_exchange_n(flag, &previous, sequence, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
+}
 
 __global__ void publish_kernel(std::uint64_t* flag, std::uint64_t sequence) {
     if (threadIdx.x == 0) {
@@ -69,14 +82,10 @@ void pin(std::thread& t, int cpu) {
     pthread_setaffinity_np(t.native_handle(), sizeof(set), &set);
 }
 
-bool same_identity(const Header& a, const Header& b) {
-    return a.epoch == b.epoch && a.plan == b.plan && a.sequence == b.sequence && a.request == b.request && a.bytes == b.bytes &&
-           a.kind == b.kind && a.layer == b.layer && a.chunk == b.chunk && a.rank + b.rank == 1U;
-}
-
 std::string describe(const Header& h) {
     return "seq " + std::to_string(h.sequence) + " request " + std::to_string(h.request) + " kind " + std::to_string(h.kind) + " layer " +
-           std::to_string(h.layer) + " bytes " + std::to_string(h.bytes) + " chunk " + std::to_string(h.chunk) + " rank " + std::to_string(h.rank);
+           std::to_string(h.layer) + " bytes " + std::to_string(h.bytes) + " slab rows " + std::to_string(h.rank >> 16U) +
+           " chunk " + std::to_string(h.chunk) + " rank " + std::to_string(h.rank & 0xffffU);
 }
 
 }  // namespace
@@ -158,7 +167,7 @@ Exchanger::~Exchanger() {
         if (l->thread.joinable()) l->thread.join();
     }
     if (flags_host_ != nullptr) {
-        __atomic_store_n(&flags_host_[kRxFlag], ~std::uint64_t{0}, __ATOMIC_RELEASE);  // release any waiting stream
+        release_flags();  // release any waiting stream
         if (!xport::stream_retired(options_.stream, Clock::now() + options_.timeout)) {
             std::fprintf(stderr, "xport rank %u: prefill storage quarantined after stream retirement failed\n", options_.rank);
             return;
@@ -218,9 +227,17 @@ void* Exchanger::tx(unsigned ahead) {
     return tx_dev_ + (tx_slot(s) - tx_host_);
 }
 
+void Exchanger::check_slabs(std::size_t bytes, const Tag& tag) const {
+    if (tag.slab_bytes == 0) return;
+    if (tag.slab_bytes % kRowBytes != 0 || bytes % kRowBytes != 0 || xport::row_slab_count(bytes, tag.slab_bytes) > kMaxSlabs ||
+        tag.slab_bytes / kRowBytes > 0xffffU)
+        throw std::invalid_argument("mmpfx: slabs must be whole 6144-float rows, at most 8 per message, slab rows <= 65535");
+}
+
 void Exchanger::send(std::size_t bytes, const Tag& tag) {
     check();
     if (bytes == 0 || bytes > options_.capacity) throw std::invalid_argument("mmpfx: message size outside 1..capacity");
+    check_slabs(bytes, tag);
     const std::uint64_t s = next_ + 1;
     if (s > retired_ + options_.depth) throw std::logic_error("mmpfx: send() of a sequence whose slot is still in use");
     hipLaunchKernelGGL(publish_kernel, dim3(1), dim3(32), 0, options_.stream, flags_dev_ + kTxFlag, s);
@@ -231,6 +248,7 @@ void Exchanger::send(std::size_t bytes, const Tag& tag) {
 void Exchanger::send_copy(const void* local, std::size_t bytes, const Tag& tag) {
     check();
     if (bytes == 0 || bytes > options_.capacity) throw std::invalid_argument("mmpfx: message size outside 1..capacity");
+    check_slabs(bytes, tag);
     auto* dst = static_cast<std::byte*>(tx());
     const std::uint64_t s = next_ + 1;
     const unsigned blocks =
@@ -246,6 +264,7 @@ void Exchanger::send_pack_f16(const float* local, std::size_t elems, const Tag& 
     const std::size_t bytes = elems * 2;
     if (bytes == 0 || bytes > options_.capacity || elems % 8 != 0)
         throw std::invalid_argument("mmpfx: f16 message size outside 1..capacity or not a multiple of 8 elements");
+    if (tag.slab_bytes != 0) throw std::invalid_argument("mmpfx: slabs are an FP32 row form; the f16 pack form has none");
     void* dst = tx();
     const std::uint64_t s = next_ + 1;
     const unsigned blocks =
@@ -283,6 +302,46 @@ Exchanger::View Exchanger::recv() {
               "wait for the peer's message");
     received_ = s;
     return View{tx_dev_ + (tx_slot(s) - tx_host_), rx_dev_ + (rx_slot(s) - rx_host_)};
+}
+
+Exchanger::View Exchanger::recv_slabs() {
+    const std::uint64_t s = received_ + 1;
+    if (s > next_) throw std::logic_error("mmpfx: recv_slabs() without a matching send()");
+    const Job& job = jobs_[(s - 1) % kQueue];
+    received_ = s;
+    const std::size_t flag_index = job.tag.slab_bytes == 0 ? kRxFlag : slab_flag(s, options_.depth, 0);
+    return View{tx_dev_ + (tx_slot(s) - tx_host_), rx_dev_ + (rx_slot(s) - rx_host_), flags_host_ + flag_index, s, job.tag.timing};
+}
+
+unsigned Exchanger::slabs() const {
+    if (retired_ >= received_) throw std::logic_error("mmpfx: slabs() without a received exchange");
+    const Job& job = jobs_[retired_ % kQueue];
+    return xport::row_slab_count(job.bytes, job.tag.slab_bytes);
+}
+
+void Exchanger::wait_slab(unsigned k) {
+    if (k >= slabs()) throw std::out_of_range("mmpfx: slab index");
+    const std::uint64_t s = retired_ + 1;
+    const std::size_t flag_index = jobs_[retired_ % kQueue].tag.slab_bytes == 0 ? kRxFlag : slab_flag(s, options_.depth, k);
+    hip_check(hipStreamWaitValue64(options_.stream, flags_dev_ + flag_index, s, hipStreamWaitValueGte, ~std::uint64_t{0}),
+              "wait for the peer's slab");
+}
+
+void Exchanger::release_flags() {
+    __atomic_store_n(&flags_host_[kRxFlag], ~std::uint64_t{0}, __ATOMIC_RELEASE);
+    for (std::size_t k = 0; k < static_cast<std::size_t>(options_.depth) * kMaxSlabs; ++k)
+        __atomic_store_n(&flags_host_[kSlabFlag + k], ~std::uint64_t{0}, __ATOMIC_RELEASE);
+}
+
+// Only the non-final slabs: the final one is published by process() behind the trailer / CRC gate.
+void Exchanger::publish_slabs(const Job& job, std::size_t landed, unsigned& published) {
+    const std::size_t slab = job.tag.slab_bytes;
+    if (slab == 0) return;
+    const unsigned upto = xport::row_slabs_landed(job.bytes, slab, landed, published);
+    for (; published < upto; ++published) {
+        if (job.tag.timing != nullptr) job.tag.timing->flag[published] = Clock::now();
+        publish_flag(flags_host_ + slab_flag(job.sequence, options_.depth, published), job.sequence);
+    }
 }
 
 void Exchanger::retire() {
@@ -333,7 +392,7 @@ void Exchanger::fail(const std::string& why, pair::FailureReason reason) {
     }
     if (first) {
         failed_.store(true, std::memory_order_release);
-        __atomic_store_n(&flags_host_[kRxFlag], ~std::uint64_t{0}, __ATOMIC_RELEASE);
+        release_flags();
         try { transport_->abort_pair({options_.rank, reason}, why); } catch (...) {}
     }
     throw std::runtime_error(why);
@@ -425,7 +484,10 @@ void Exchanger::process(const Job& job) {
     const auto wire = [&](std::span<const std::byte> out, std::span<std::byte> in) {
         peer_wait_.measure(kind, [&] { transport_->exchange(out, in); });
     };
+    unsigned published = 0;
     const auto landed = [&](std::size_t chunks) {
+        if (job.tag.timing != nullptr && chunks == count) job.tag.timing->last_byte = Clock::now();
+        publish_slabs(job, std::min(chunks * options_.chunk, job.bytes), published);
         if (options_.crc) rx_lane_.ready.store(chunks, std::memory_order_release);
     };
     const auto tx_crcs = [&] { wait_lane(tx_lane_, deadline); return static_cast<const std::uint32_t*>(tx_lane_.crcs.data()); };
@@ -475,6 +537,11 @@ void Exchanger::process(const Job& job) {
     if (previous == ~std::uint64_t{0} ||
         !__atomic_compare_exchange_n(&flags_host_[kRxFlag], &previous, job.sequence, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
         return;
+    if (job.tag.slab_bytes != 0) {
+        const unsigned last = xport::row_slab_count(job.bytes, job.tag.slab_bytes) - 1U;
+        if (job.tag.timing != nullptr) job.tag.timing->flag[last] = Clock::now();
+        publish_flag(flags_host_ + slab_flag(job.sequence, options_.depth, last), job.sequence);
+    }
     const auto t3 = Clock::now();
     std::lock_guard<std::mutex> g(stats_mutex_);
     stats_.exchanges += 1;

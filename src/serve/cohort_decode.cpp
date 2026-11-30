@@ -207,6 +207,13 @@ struct CohortDecoder::Lane {
     double waited_ms = 0;
     std::uint64_t bytes = 0;
     std::unique_ptr<MtpContextDraft> drafter;
+    bool draft_prompt_indexed = false;
+    void index_draft_prompt() {
+        // begin_cycle appends the pending row, which the split route holds back from prefill.
+        const std::span<const std::uint32_t> prompt(request.prompt);
+        drafter->reset(prompt.first(prompt.size() - (whole ? 0U : 1U)));
+        draft_prompt_indexed = true;
+    }
     // Cold context lookups (mixed_why): consecutive cycles whose lookup proposed nothing; at kColdLookups the lane
     // only observes (room 0: no index walk) except every kColdProbe-th step. STRIX_SERVE_COLD_LOOKUP=0 is the off switch.
     std::uint32_t empty_lookups = 0;
@@ -278,6 +285,7 @@ std::string CohortDecoder::round_arms_receipt(std::uint32_t lanes) const {
 }
 
 struct CohortDecoder::StepScratch {
+    const bool lazy_context_draft = env_flag_default_on("STRIX_SERVE_LAZY_CONTEXT_DRAFT");
     struct DecodeLane {
         std::vector<std::uint32_t> drafts, chosen;
         std::vector<float> accept;
@@ -316,6 +324,10 @@ struct CohortDecoder::StepScratch {
     std::vector<std::unique_ptr<MtpSelectionReceipt>> receipts;
 };
 
+std::uint32_t lane_speculation_max_live(std::uint32_t configured) {
+    return envcfg::number<std::uint32_t>("STRIX_SERVE_LANE_SPEC_MAX_LIVE", configured, 1U, 4096U);
+}
+
 CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config) : backend_(backend), config_(std::move(config)) {
     config_.prompt_group.route_lookahead = envcfg::number<std::uint32_t>("STRIX_SERVE_PREFILL_ROUTE_LOOKAHEAD",
         config_.prompt_group.route_lookahead, 0U, 64U);
@@ -330,8 +342,7 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config) : back
                            config_.prompt_slice_decoding != 0U ? backend_.prompt_call_chunk(config_.prompt_slice) : 0U);
     // STRIX_SERVE_LANE_SPEC_MAX_LIVE=<n>: lane speculation only while at most n lanes are live (unset keeps the
     // engine's value). The A/B switch of the measured regime; scheduling only, the ids stay the target's choice.
-    if (const auto live = env_number<std::uint32_t>("STRIX_SERVE_LANE_SPEC_MAX_LIVE", config_.lane_speculation.max_live,
-                                                    1U, 4096U);
+    if (const auto live = lane_speculation_max_live(config_.lane_speculation.max_live);
         live != config_.lane_speculation.max_live) {
         config_.lane_speculation.max_live = live;
         std::fprintf(stderr, "cohort decoder: lane speculation max_live %u (STRIX_SERVE_LANE_SPEC_MAX_LIVE)\n", live);
@@ -348,6 +359,9 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config) : back
     config_.lane_speculation.select_by_live =
         env_number<unsigned>("STRIX_SERVE_LANE_SELECT_BY_LIVE", config_.lane_speculation.select_by_live ? 1U : 0U, 0U,
                              1U) != 0U;
+    const auto uniform_verify = env_number<unsigned>("STRIX_SERVE_UNIFORM_VERIFY_WINDOWS",
+        config_.uniform_verify_windows ? 1U : 0U, 0U, 1U);
+    config_.uniform_verify_windows = uniform_verify != 0U && backend_.max_batch_verify_rows() > 1U;
     lanes_.resize(n);
     step_scratch_ = std::make_unique<StepScratch>(n);
 }
@@ -592,6 +606,7 @@ void CohortDecoder::admit() {
         lane->result.submit_ms = w.submit_ms;
         lane->bytes = w.bytes;
         lane->whole = backend_.prefill_emits_first();
+        const bool lazy_draft = step_scratch_->lazy_context_draft;
         if (token_sampling_enabled(lane->request.sampling)) {
             // A stable request identity makes an explicit seed replayable across lane assignments (the request's
             // options carry it: the default identity, or the one the engine's own job sampler would have drawn).
@@ -604,13 +619,11 @@ void CohortDecoder::admit() {
                 lane->tried.assign(config_.max_draft, 0.0);
                 lane->kept.assign(config_.max_draft, 0.0);
             }
-        } else if (config_.context_draft || backend_.device_drafts()) {
+        } else if ((!lazy_draft || token_limit(lane->request) > 1U) &&
+                   (config_.context_draft || backend_.device_drafts())) {
             if (config_.context_draft) {
-                // the drafter's context is what the lane holds; the pending token joins at the first step (the last
-                // prompt token, or the prefill's first id when the prefill reads the whole prompt)
                 lane->drafter = std::make_unique<MtpContextDraft>(config_.draft);
-                const auto& p = lane->request.prompt;
-                lane->drafter->reset(std::span<const std::uint32_t>(p.data(), p.size() - (lane->whole ? 0U : 1U)));
+                if (!lazy_draft) lane->index_draft_prompt();
             }
             lane->tried.assign(config_.max_draft, 0.0);
             lane->kept.assign(config_.max_draft, 0.0);
@@ -1288,6 +1301,8 @@ void CohortDecoder::step(std::uint64_t external_queued) {
             ++lane_spec_suspends_;
             ++l.spec_suspends;
         }
+        // Seed only at the first context-draft round, before replaying any intervening lone-lane outputs.
+        if (l.drafter && !l.draft_prompt_indexed) l.index_draft_prompt();
         if (!l.spec_unseen.empty()) {
             if (l.drafter) {
                 // one observe-only cycle: the context drafter's context follows the lane (pending, then the ids)

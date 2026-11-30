@@ -488,17 +488,21 @@ def validate_emission_trace(trace, tokens):
     return (times, counts), None
 
 
+def sse_data(response):
+    """Yield payloads from the serving API's one-line SSE data fields."""
+    for line in response:
+        if line.startswith(b"data:"):
+            yield line[5:].strip()
+
+
 def stream_request(url, body, timeout, clock=time.perf_counter):
     """Sends one streamed request and returns its event record (see request_metrics)."""
     event = dict(arrival=clock(), token_times=[], chunk_token_counts=[], tokens=None, error=None)
     request = urllib.request.Request(url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
-            for line in response:
-                if not line.startswith(b"data:"):
-                    continue
+            for payload in sse_data(response):
                 now = clock()
-                payload = line[5:].strip()
                 if payload == b"[DONE]":
                     event["finished"] = now
                     break

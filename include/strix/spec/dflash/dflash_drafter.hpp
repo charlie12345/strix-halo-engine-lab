@@ -141,7 +141,11 @@ public:
     [[nodiscard]] static BlockPolicy policy(const Config& config);
     // Committed tap rows [rows][tap_width] (the target's tap order) of positions positions() .. positions() + rows - 1.
     void append_context(std::span<const float> taps, std::uint32_t rows);
-    // Forget positions >= `positions` (a rejected suffix; context rows are per position, so this is exact).
+    // Start an empty context at a committed prompt frontier. Only taps needed
+    // by that frontier or a later one are projected.
+    void prefill_context(std::span<const float> taps, std::uint32_t rows);
+    // Forget positions >= `positions`. After a windowed prefill, rewinding
+    // before the retained prompt frontier requires resetting to zero.
     void truncate(std::uint32_t positions);
     [[nodiscard]] std::uint32_t positions() const noexcept { return positions_; }
     // One pass with the anchor at position positions(): k (<= block - 1) proposals. temperature 0 = greedy.

@@ -17,6 +17,15 @@ namespace strix::serve {
 
 inline constexpr std::uint32_t kCohortServingSlots = 64U;
 
+// Every active lane gets an anchor. Some schedulers also require enough
+// remaining rows to give every lane a draft before enabling speculation.
+[[nodiscard]] constexpr std::uint32_t cohort_draft_rows(std::uint32_t active, std::uint32_t rows,
+                                                        bool require_one_per_lane) {
+    if (active == 0 || active >= rows) return 0;
+    const std::uint32_t extra = rows - active;
+    return require_one_per_lane && extra < active ? 0U : extra;
+}
+
 // Flat or page-rounded bytes for one promised context, including fixed lane state.
 [[nodiscard]] constexpr std::optional<std::uint64_t> cohort_lane_bytes(
     std::uint64_t positions, std::uint64_t page_rows, std::uint64_t page_bytes, std::uint64_t lane_bytes) noexcept {

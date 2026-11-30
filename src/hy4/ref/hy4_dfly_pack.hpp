@@ -39,8 +39,9 @@ struct Pack {
     [[nodiscard]] std::uint64_t total_bytes() const;
 };
 
-// Every tensor the device forward reads (88 shard tensors minus the confidence head = 86 sources; kv_b gives two).
-[[nodiscard]] Pack build_pack(const Geometry& g, Weights& w, std::uint32_t first_block, PackFormat format);
+// Pack the projections used by the forward, optionally including the draft confidence head.
+[[nodiscard]] Pack build_pack(const Geometry& g, Weights& w, std::uint32_t first_block, PackFormat format,
+                              bool confidence = false);
 // Device name of draft layer i's tensor `suffix` ("attn_q_a.weight").
 [[nodiscard]] std::string block_name(std::uint32_t first_block, std::uint32_t layer, const char* suffix);
 [[nodiscard]] PackFormat parse_pack_format(const std::string& text);  // "bf16" | "q8"

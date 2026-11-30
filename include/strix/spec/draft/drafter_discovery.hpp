@@ -9,12 +9,15 @@
 //   2. `MODEL.gguf.mtp-bundle.json` beside the model;
 //   3. a registry drafter whose sidecar exists under the model directory at its source path
 //      (for example `MTP/NAME.gguf`), by its logical name in the engine's drafter directory (`MTP/LOGICAL`), or by
-//      its logical name beside the model, with the registry's exact size.
+//      its logical name beside the model or in the declared sibling directory, with the registry's exact size.
 // A candidate named `preferred` (the recommended one) is tried first; the rest follow in registry order.
+#include "strix/spec/draft/drafter_source.hpp"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <iterator>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -30,7 +33,8 @@ struct DrafterCandidate {
     std::string_view source_path;   // path of the file inside the model directory as shipped ("MTP/x.gguf")
     std::string_view logical_name;  // file name as it may sit beside the model
     std::uint64_t bytes = 0;        // exact size of the file; 0 accepts any non-empty file
-    std::string_view drafter_dir{}; // directory beside the model where the engine's drafters ship ("MTP"); empty: none
+    std::string_view drafter_dir{}; // directory under the model directory where drafters ship ("MTP")
+    std::string_view sibling_suffix{}; // <model-directory>-<suffix> beside the model directory
 };
 
 struct DrafterDiscovery {
@@ -95,12 +99,14 @@ std::optional<DrafterDiscovery> discover_drafter_sidecar(const std::filesystem::
             if (at++ != wanted) continue;
             const std::string in_dir = candidate.drafter_dir.empty() || candidate.logical_name.empty() ? std::string()
                 : (std::filesystem::path(std::string(candidate.drafter_dir)) / std::string(candidate.logical_name)).generic_string();
-            const std::string_view places[] = {candidate.source_path, in_dir, candidate.logical_name};
-            for (std::size_t place = 0; place < 3U; ++place) {
+            const auto sibling = spec::drafter_sibling_directory(directory, candidate.sibling_suffix);
+            const std::string_view places[] = {candidate.source_path, in_dir, candidate.logical_name, candidate.logical_name};
+            for (std::size_t place = 0; place < std::size(places); ++place) {
                 if (places[place].empty() || (place == 1U && places[1] == places[0]) ||
-                    (place == 2U && (places[2] == places[0] || places[2] == places[1])))
+                    (place == 2U && (places[2] == places[0] || places[2] == places[1])) ||
+                    (place == 3U && sibling.empty()))
                     continue;
-                auto path = directory / std::filesystem::path(std::string(places[place]));
+                auto path = (place == 3U ? sibling : directory) / std::filesystem::path(places[place]);
                 path.make_preferred();
                 const auto size = detail::regular_file_size(path);
                 if (!size) continue;
@@ -116,7 +122,8 @@ std::optional<DrafterDiscovery> discover_drafter_sidecar(const std::filesystem::
                 found.how = "registry drafter '" + std::string(candidate.name) + "' " +
                     (place == 0U ? "at " + std::string(places[0])
                      : place == 1U ? "by logical name in " + std::string(candidate.drafter_dir) + "/"
-                                   : "by logical name beside the model");
+                     : place == 2U ? "by logical name beside the model"
+                                   : "by logical name in the drafter sibling directory");
                 found.bytes = *size;
                 found.index = wanted;
                 return found;

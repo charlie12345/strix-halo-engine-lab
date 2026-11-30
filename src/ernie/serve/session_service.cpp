@@ -95,15 +95,21 @@ Options parse_options(std::span<const std::string> args) {
             return args[++i];
         };
         if (a == "--tokenizer") o.tokenizer = value();
-        else if (a == "--max-tokens") {
+        else if (a == "--max-tokens" || a == "--slots") {
             const auto& text = value();
             std::uint32_t n = 0;
             const auto* end = text.data() + text.size();
             const auto [ptr, ec] = std::from_chars(text.data(), end, n);
             if (text.empty() || ec != std::errc{} || ptr != end || n == 0U)
-                throw std::invalid_argument("--max-tokens needs a positive integer, got '" + text + "'");
-            o.max_tokens = n;
-            o.max_tokens_given = true;
+                throw std::invalid_argument(a + " needs a positive integer, got '" + text + "'");
+            if (a == "--slots") {
+                if (n > kCohortSlots) throw std::invalid_argument("--slots must be 1.." + std::to_string(kCohortSlots));
+                o.slots = n;
+                o.slots_given = true;
+            } else {
+                o.max_tokens = n;
+                o.max_tokens_given = true;
+            }
         } else if (a == "--model-id") {
             o.model_id = value();
             if (o.model_id.empty()) throw std::invalid_argument("--model-id must not be empty");
@@ -111,6 +117,7 @@ Options parse_options(std::span<const std::string> args) {
         else if (a == "--help" || a == "-h") o.help = true;
         else throw std::invalid_argument("unknown ernie option: " + a + " (see --help)");
     }
+    if (!o.slots_given && o.pair.context > pair::kContextLimit) o.slots = 1U;
     return o;
 }
 
@@ -129,8 +136,10 @@ sv::Json effective_config(const Options& options) {
     values.set("ctx", entry(sv::Json(std::uint64_t{options.pair.context}), options.pair.context_given ? "cli" : "builtin"));
     values.set("prefill_window", entry(sv::Json(std::uint64_t{options.pair.window}),
                                        options.pair.window == pair::kDefaultWindow ? "builtin" : "cli"));
-    values.set("draft", entry(sv::Json(options.pair.draft),
-                              options.pair.draft_given ? "cli" : "model"));
+    const auto draft = pair::draft_decision(options.pair, envcfg::lookup_unrecorded(session::speculation_environment));
+    values.set("draft", entry(sv::Json(draft.enabled ? options.pair.draft : "off"),
+                              draft.enabled ? (options.pair.draft_given ? "cli" : "model") : draft.source.data()));
+    values.set("http_slots", entry(sv::Json(std::uint64_t{options.slots}), options.slots_given ? "cli" : "builtin"));
     values.set("max_tokens", entry(sv::Json(std::uint64_t{options.max_tokens}), options.max_tokens_given ? "cli" : "builtin"));
     values.set("tokenizer", entry(sv::Json(tokenizer_path(options)), options.tokenizer.empty() ? "model dir" : "cli"));
 
@@ -158,7 +167,7 @@ sv::Json effective_config(const Options& options) {
         serve_only.push(std::move(l));
     };
     lever("bind/port/api_key", "strix-serve shell options (before --): listener and authentication only, no effect on tokens");
-    lever("http_slots", "shared CohortSession over one resident lane (one rank pair): requests queue in the shared owner");
+    lever("http_slots", "shared CohortSession over resident pair lanes, one physical decode row per pass");
     lever("per-request reset", "attention caches restart at position 0 for every request; nothing is carried between requests");
     lever("schedule", "pair::cohort_config: the command line's cohort values (whole prompt in one pipeline call, lone-lane "
                       "speculation unless --draft off)");
@@ -193,7 +202,8 @@ const char* usage() {
            "  --port P                  pair link port for ERNIE_TRANSPORT=tcp (default 47731)\n"
            "  --ctx N                   positions per request = cache size of both ranks (default 16384, at most 1048576)\n"
            "  --max-tokens N            default reply cap (default 64)\n"
-           "  --draft MODE              auto (default), lookup, dspark or off; greedy requests only\n"
+           "  --slots N                 resident pair lanes (1..8, auto: 8 through 16K context, else 1); match both ranks\n"
+           "  --draft MODE              auto (default), lookup, dspark or off; greedy requests only (also --no-mtp or STRIX_MTP=0)\n"
            "  --model-id NAME           model id reported by the API\n"
            "  --print-effective-config  print the effective values and the limits, then exit\n"
            "Start both ranks together; transport: ERNIE_TRANSPORT=usb4auto|tcp (ERNIE_PEER on rank 1 for tcp).\n";

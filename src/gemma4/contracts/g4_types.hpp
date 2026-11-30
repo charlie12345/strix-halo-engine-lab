@@ -1,4 +1,5 @@
 #pragma once
+#include "strix/prefill_row_liveness.hpp"
 #include "strix/weight/types.hpp"
 
 #include "g4_identity.hpp"
@@ -16,8 +17,8 @@ enum class AttentionKind { sliding, global };
 // Final-norm hidden rows a drafter reads from a target pass (engine <-> prefill contract). last_committed: only the
 // pass's last committed row (MTP: its single carried state); all_rows: every row (EAGLE stages the sequence). The
 // prefill plan keeps rows only for what is demanded (strix/prefill_row_liveness.hpp every_row / head_row).
-enum class HiddenDemand : unsigned char { none, last_committed, all_rows };
-[[nodiscard]] constexpr HiddenDemand merge(HiddenDemand a, HiddenDemand b) { return a < b ? b : a; }
+using prefill_liveness::HiddenDemand;
+using prefill_liveness::merge;
 
 // Row-major [outputs, inputs], except the explicitly tiled EXL3 format.
 // Ordinary strides are bytes; their quantization blocks never cross rows.

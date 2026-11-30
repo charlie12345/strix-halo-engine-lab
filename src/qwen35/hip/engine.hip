@@ -33,6 +33,7 @@
 #include "strix/spec/draft_rows.hpp"
 #include "strix/session/kv_block_pool.hpp"
 #include "strix/session/slot_book.hpp"
+#include "strix/session/slot_row_map.hpp"
 #include "strix/hip_gdn_dims.hpp"
 #include "strix/owned_layer_ordinals.hpp"
 #include "strix/pair/tp_layout.hpp"
@@ -600,6 +601,11 @@ struct HipEngine::Impl {
     struct AttnRun {
         unsigned row0 = 0, rows = 0, pos = 0;
         std::uint16_t *k = nullptr, *v = nullptr;
+    };
+    // The one-launch form of an MTP slot pass (attn_core dense_decode launch_slots): row keys and the slots' MTP K/V planes.
+    struct MtpOneLaunch {
+        attn_core::dense_decode::SlotKeys keys{};
+        attn_core::dense_decode::SlotLinearCache<std::uint16_t> k{}, v{};
     };
     session::KvBlockPool<SlotStorage> slot_kv;
     std::vector<Slot> slots;
@@ -1673,7 +1679,37 @@ struct HipEngine::Impl {
         }
         bool want_top = false;
         for (unsigned r = 0; r < n; ++r) want_top = want_top || rows[r].top_out;
-        const HipMtpOut o = mtp_layer(mtp.ids, mtp_hin, n, 0U, want_top, mtp.top, std::span<const AttnRun>(runs.data(), run_count));
+        // STRIX_QWEN_PACKED_ATTN_ONE_LAUNCH: one attention launch over all rows when every slot's rows come in increasing
+        // positions (no row then reads an MTP K/V row a later row of the pass writes, as with the stretches in row order).
+        MtpOneLaunch one;
+        bool one_launch = attn_one_launch() && n >= 2U;
+        unsigned shift = 0;
+        one_launch = one_launch && slot_shift(shift);
+        std::array<unsigned, kMaxRows> group_slot{};
+        std::array<std::int64_t, kMaxRows> last_pos{};
+        unsigned groups = 0;
+        for (unsigned r = 0; one_launch && r < n; ++r) {
+            unsigned g = 0;
+            while (g < groups && group_slot[g] != rows[r].slot) ++g;
+            if (g == groups) {
+                group_slot[groups] = rows[r].slot;
+                last_pos[groups++] = -1;
+            }
+            one_launch = std::int64_t(rows[r].pos) > last_pos[g];
+            last_pos[g] = rows[r].pos;
+            one.keys.pos[r] = rows[r].pos;
+            one.keys.base[r] = g << shift;
+        }
+        if (one_launch) {
+            one.k.shift = one.v.shift = shift;
+            for (unsigned g = 0; g < groups; ++g) {
+                auto& slot = mtp_slot(group_slot[g], "mtp_slot_rows");
+                one.k.base[g] = mtp_k_of(slot);
+                one.v.base[g] = mtp_v_of(slot);
+            }
+        }
+        const HipMtpOut o = mtp_layer(mtp.ids, mtp_hin, n, 0U, want_top, mtp.top, std::span<const AttnRun>(runs.data(), run_count),
+                                      one_launch ? &one : nullptr);
         const float* hsrc = post ? o.hidden_post : o.hidden_pre;
         for (unsigned r = 0; r < n; ++r) {
             if (rows[r].top_out) HK(hipMemcpyAsync(rows[r].top_out, mtp.top + r, 4U, hipMemcpyDeviceToDevice, stream));
@@ -1742,7 +1778,60 @@ struct HipEngine::Impl {
         }
     }
 
+    // One-launch slot walking (STRIX_QWEN_PACKED_ATTN_ONE_LAUNCH, default off = one attention launch pair per group): the
+    // groups' K/V sit behind one position space of the shared slot caches, group g at positions [g << shift, ...). Rows
+    // keep the operations of their lone group launch. Not applicable (per-group launches run) past 16 rows / groups, for a
+    // repeated slot, or when 16 << shift would not fit a 32-bit position.
+    static bool attn_one_launch() {
+        static const bool on = strix::envcfg::flag("STRIX_QWEN_PACKED_ATTN_ONE_LAUNCH", false);
+        return on;
+    }
+    // Position-space shift of the group ranges: 1 << shift >= capacity; false when 16 groups of it do not fit 32 bits.
+    bool slot_shift(unsigned& shift) const {
+        shift = 0;
+        while ((std::uint64_t(1) << shift) < opt.max_positions) ++shift;
+        return shift <= 28U;
+    }
+    bool attention_slots_one(const Layer& y, unsigned layer, std::span<const SlotGroup> packed) {
+        namespace dd = attn_core::dense_decode;
+        unsigned shift = 0;
+        unsigned rows = 0;
+        for (const auto& item : packed) rows += item.rows;
+        if (packed.size() < 2U || packed.size() > session::kRowMapRows || rows > session::kRowMapRows || !slot_shift(shift))
+            return false;
+        session::RowSlotMap map;
+        try {
+            map = session::make_row_slot_map(packed.data(), packed.size(), unsigned(slots.size()), opt.max_positions);
+        } catch (const std::invalid_argument&) {
+            return false;
+        }
+        const dd::SlotKeys keys = dd::slot_keys(map, shift);
+        const auto kv_rows = opt.packed_paged_kv ? kKvBlockRows : opt.max_positions;
+        const std::size_t kv_stride = std::size_t(kv_rows) * KW, plane = 2U * layer * kv_stride;
+        const dd::Params p{rows, cfg.heads, cfg.kv_heads, 2U * D, cfg.rotary_dim, 0U, cfg.rms_eps,
+                           1.0F / std::sqrt(float(D)), cfg.rope_theta, true};
+        const auto* qg = reinterpret_cast<const float*>(y.qnorm.data);
+        const auto* kg = reinterpret_cast<const float*>(y.knorm.data);
+        if (opt.packed_paged_kv) {
+            dd::SlotPagedCache<std::uint16_t, kKvBlockRows> k{}, v{};
+            k.plane = plane; v.plane = plane + kv_stride;
+            k.shift = v.shift = shift;
+            for (std::size_t g = 0; g < packed.size(); ++g) k.blocks[g] = v.blocks[g] = slots[packed[g].slot].kv_table;
+            dd::launch_slots<256>(p, keys, q_in, kk, vv, qg, kg, qn, k, v, ctx, stream);
+        } else {
+            dd::SlotLinearCache<std::uint16_t> k{}, v{};
+            k.shift = v.shift = shift;
+            for (std::size_t g = 0; g < packed.size(); ++g) {
+                k.base[g] = slots[packed[g].slot].linear_kv + plane;
+                v.base[g] = k.base[g] + kv_stride;
+            }
+            dd::launch_slots<256>(p, keys, q_in, kk, vv, qg, kg, qn, k, v, ctx, stream);
+        }
+        return true;
+    }
+
     void attention_slots(const Layer& y, unsigned layer, std::span<const SlotGroup> packed) {
+        if (attn_one_launch() && attention_slots_one(y, layer, packed)) return;
         const auto kv_rows = opt.packed_paged_kv ? kKvBlockRows : opt.max_positions;
         const std::size_t kv_stride = std::size_t(kv_rows) * KW;
         for (const auto& item : packed) {
@@ -2471,7 +2560,7 @@ struct HipEngine::Impl {
     // runs (mtp_slot_rows): attention of rows [row0, row0 + rows) at positions pos.. on that cache, one launch per run;
     // empty = one run of all n rows at pos0 on the selected cache.
     HipMtpOut mtp_layer(const int* ids, const float* hidden_dev, unsigned n, unsigned pos0, bool want_top, int* top,
-                        std::span<const AttnRun> runs = {}) {
+                        std::span<const AttnRun> runs = {}, const MtpOneLaunch* one = nullptr) {
         if (tp.on && tp.split_draft) return mtp_run_tp(ids, hidden_dev, n, pos0, want_top, top);
         auto& y = mtp.blk;
         STRIX_HIP_LAUNCH(Rdna3Layout, core::embedding::embedding_rows_kernel<<<n, 256, 0, stream>>>(embd.data, embd.fmt, embd.row_bytes, H, ids, mtp.tA));
@@ -2484,8 +2573,13 @@ struct HipEngine::Impl {
         linear(y.q, mtp.mxn, q_in, n, stream, wide, iu4);
         linear(y.k, mtp.mxn, kk, n, stream, wide, iu4);
         linear(y.v, mtp.mxn, vv, n, stream, wide, iu4);
-        const AttnRun one[1] = {{0U, n, pos0, y.k_cache, y.v_cache}};
-        for (const AttnRun& r : runs.empty() ? std::span<const AttnRun>(one) : runs) {
+        const AttnRun single[1] = {{0U, n, pos0, y.k_cache, y.v_cache}};
+        if (one != nullptr) {  // mtp_slot_rows with STRIX_QWEN_PACKED_ATTN_ONE_LAUNCH: every slot's rows in one launch
+            const attn_core::dense_decode::Params p{n, cfg.heads, cfg.kv_heads, 2U * D, cfg.rotary_dim, 0U, cfg.rms_eps,
+                                                    1.0F / std::sqrt(float(D)), cfg.rope_theta, true};
+            attn_core::dense_decode::launch_slots<256>(p, one->keys, q_in, kk, vv, reinterpret_cast<const float*>(y.qnorm.data),
+                                                       reinterpret_cast<const float*>(y.knorm.data), qn, one->k, one->v, ctx, stream);
+        } else for (const AttnRun& r : runs.empty() ? std::span<const AttnRun>(single) : runs) {
             const attn_core::dense_decode::Params p{r.rows, cfg.heads, cfg.kv_heads, 2U * D, cfg.rotary_dim, r.pos,
                                                     cfg.rms_eps, 1.0F / std::sqrt(float(D)), cfg.rope_theta, true};
             attn_core::dense_decode::launch<256>(p, q_in + std::size_t(r.row0) * 2U * QW, kk + std::size_t(r.row0) * KW,

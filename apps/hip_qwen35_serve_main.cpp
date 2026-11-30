@@ -6,6 +6,7 @@
 #include "strix/serve/packed_slot_cohort.hpp"
 #include "strix/serve/run.hpp"
 #include "strix/serve/slot_mtp_drafts.hpp"
+#include "strix/session/speculation_default.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -92,6 +93,7 @@ Options parse(int argc, char** argv) {
         o.engine.slot_group_rows = static_cast<std::uint32_t>(
             std::min<std::uint64_t>({o.prompt_groups.max_rows, group_rows, slot_rows}));
     }
+    if (strix::session::speculation_environment_requested_off()) o.draft = o.mtp = false;
     return o;
 }
 

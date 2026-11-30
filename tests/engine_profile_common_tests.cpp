@@ -441,6 +441,16 @@ int main() try {
                     "Hy4 TURBO IU4 stays off and pending even with --allow-pending");
             in.allow_pending = false;
         }
+        require(hy::decode_iu4_class("blk.12.attn_gate.weight") == "attn_gate" &&
+                    hy::decode_iu4_class("blk.3.indexer.attn_q_b.weight") == "indexer.attn_q_b" &&
+                    hy::decode_iu4_class("output.weight").empty() && hy::decode_iu4_class("blk.x.attn_gate.weight").empty() &&
+                    hy::decode_iu4_class("blk.1.weight").empty(),
+                "Hy4 decode_iu4 tensor classes");
+        require(hy::set_admits("attn_gate+attn_q_b+indexer.attn_q_b", "attn_q_b") &&
+                    hy::set_admits("attn_gate+attn_q_b+indexer.attn_q_b", "indexer.attn_q_b") &&
+                    !hy::set_admits("attn_gate+attn_q_b", "attn_q") && !hy::set_admits("", "attn_gate") &&
+                    !hy::set_admits("attn_gate", ""),
+                "Hy4 decode_iu4 class sets");
 
         // r89 (#1310): no timing row prices a width inside the window class, so every execution keeps the incumbent 4096
         // (an execution key alone, the 8K band, an explicit head override: the same cell); BASE keeps the serial reference.

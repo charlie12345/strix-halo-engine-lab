@@ -135,9 +135,11 @@ public:
     // and a drafter block attends the window that ends at the block's last row.
     enum class History { pooled, window_only };
     AttentionLayer(Weights& w, unsigned layer, unsigned max_positions, const std::string& tensor_prefix = {},
-                   double rope_base = 0.0, const AttentionScratch* shared = nullptr, History history = History::pooled)
+                   double rope_base = 0.0, const AttentionScratch* shared = nullptr, History history = History::pooled,
+                   unsigned slots = 1U)
         : w_(w), layer_(layer), mla_(layer_is_mla(layer)), shared_(shared), rows_cap_(shared != nullptr ? shared->rows() : kMaxRows),
           fast_attend_(w.decoded_tile()), ratio_(history == History::pooled ? kRatio : kNoPool) {
+        if (slots == 0U) throw std::invalid_argument("ERNIE AttentionLayer: zero slots");
         if (history == History::window_only && layer_is_mla(layer))
             throw std::invalid_argument("ERNIE AttentionLayer: window-only history is an HCA-shape block");
         if (shared != nullptr && max_positions > shared->max_positions())
@@ -220,6 +222,16 @@ public:
         std::iota(iota.begin(), iota.end(), 0U);
         positions_ = static_cast<std::uint32_t*>(alloc(iota.size() * sizeof(std::uint32_t)));
         check(hipMemcpy(positions_, iota.data(), iota.size() * sizeof(std::uint32_t), hipMemcpyHostToDevice), "positions");
+        histories_.reserve(slots);
+        histories_.push_back({cache_, ring_v_, ring_g_, idx_keys_, 0U});
+        for (unsigned lane = 1U; lane < slots; ++lane) {
+            const auto elements = mla_ ? std::size_t{max_positions_} * kMlaCacheWidth
+                                       : std::size_t{max_positions_ + pool_rows_} * 512U;
+            histories_.push_back({cache(elements),
+                keep_compressor_ ? scratch(std::size_t{kRatio} * 512U) : nullptr,
+                keep_compressor_ ? scratch(std::size_t{kRatio} * 512U) : nullptr,
+                mla_ ? scratch(std::size_t{max_positions_} * idx::kDim) : nullptr, 0U});
+        }
     }
     AttentionLayer(const AttentionLayer&) = delete;
     AttentionLayer& operator=(const AttentionLayer&) = delete;
@@ -230,6 +242,17 @@ public:
     [[nodiscard]] unsigned layer() const { return layer_; }
     [[nodiscard]] unsigned piece_rows() const { return rows_cap_; }  // rows per rows() launch
     void reset() { position_ = 0; }
+    void select_slot(unsigned lane) {
+        if (lane == active_slot_) return;
+        const auto& history = histories_.at(lane);
+        histories_[active_slot_].position = position_;
+        active_slot_ = lane;
+        cache_ = history.cache;
+        ring_v_ = history.ring_v;
+        ring_g_ = history.ring_g;
+        idx_keys_ = history.index_keys;
+        position_ = history.position;
+    }
     // Fixture diagnostics: after each projection the rows' output is copied to a snapshot buffer (name = the tensor role,
     // e.g. "linear_q_up_proj.weight"); off by default (no copies).
     void enable_debug() { debug_ = true; }
@@ -726,6 +749,13 @@ private:
     std::uint32_t* positions_ = nullptr;
     float *qlora_ = nullptr, *gate_ = nullptr, *mix_ = nullptr, *q_ = nullptr, *kv_buf_ = nullptr, *ctx_ = nullptr,
           *hg_ = nullptr, *og_ = nullptr, *qt_ = nullptr, *ql_ = nullptr, *qk_ = nullptr, *ol_ = nullptr, *oh_ = nullptr;
+    struct HistorySlot {
+        std::uint16_t* cache;
+        float *ring_v, *ring_g, *index_keys;
+        unsigned position;
+    };
+    std::vector<HistorySlot> histories_;
+    unsigned active_slot_ = 0U;
     std::uint16_t* cache_ = nullptr;
     // HCA compressor: weights, the carry ring (rows of the last 128 positions, slot = position % 128), the pooled rows.
     bool keep_compressor_ = false;

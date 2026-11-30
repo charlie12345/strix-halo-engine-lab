@@ -6,6 +6,10 @@
 #include "glm/prefill/glm_pf_path.hpp"
 
 #include "attn_core/flash_pf_policy.hpp"
+#include "core/trellis_tile_policy.hpp"
+#include "core/trellis_wmma_tile_scope.hpp"
+#include "strix/env_flags.hpp"
+#include "strix/sparse_select_policy.hpp"
 #include "glm/kernels/glm_dsa.hpp"
 #include "glm/kernels/glm_tier_a.hpp"
 #include "glm/prefill/glm_pf_moe.hpp"
@@ -22,11 +26,13 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <map>
 #include <limits>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -37,6 +43,7 @@ namespace strix::glm::pf {
 namespace {
 
 namespace D = strix::glm::dev;
+namespace tile = strix::core::trellis_tile;
 using namespace strix::glm::engine;
 
 void ok(hipError_t e, const char* what) {
@@ -174,6 +181,12 @@ public:
         kda_wmma_ = kda_wmma::enabled();  // FAST identity glm-pf-kda-wmma-v1 (f_a / g_a / b / f_b / g_b on WMMA): default with STRIX_GLM_PF_WMMA=1
         idxproj_wmma_ = idxproj_wmma::enabled();
         x16_ = kda_wmma::x16_enabled();  // x16 tiles for the WMMA groups of x (same bits); STRIX_GLM_PF_X16=0: direct form  // FAST identity glm-pf-idxproj-wmma-v1 (indexer wk / gate / weights_proj on WMMA)
+        if (const char* kv_tile = strix::envcfg::text("STRIX_GLM_PF_KV_TILE"))
+            kv_tile_mode_ = tile::parse(kv_tile, "STRIX_GLM_PF_KV_TILE");
+        if (kv_tile_mode_ != tile::kOff && (tb_ != TierB::wmma || !tile::wmma_override_available())) {
+            std::fprintf(stderr, "STRIX_GLM_PF_KV_TILE: pinned Trellis WMMA tile override unavailable\n");
+            kv_tile_mode_ = tile::kOff;
+        }
         (void)exact::tile_rows();
         route_ids_.resize(R * kTopE);
         route_weights_.resize(R * kTopE);
@@ -313,20 +326,32 @@ public:
         linear(c, w.q_a, x, qa_, R, kHidden, kQLora);
         D::rmsnorm(qa_, w.q_a_norm, D::WType::BF16, kQLora, kEps, qr_, R, c.stream);
         linear(c, w.q_b, qr_, q_, R, kQLora, H * kMlaDim);
-        linear(c, w.kv_a, x, kva_, R, kHidden, kKvLora);
+        {
+            const int config = R > 8 ? tile::select(R, kv_tile_mode_) : tile::kOff;
+            const tile::WmmaTileScope scope(config);
+            linear(c, w.kv_a, x, kva_, R, kHidden, kKvLora);
+            if (config >= 0 && kv_tile_receipts_.insert(R).second)
+                std::printf("glm pfkvtile rows=%u requested=%d used=%d\n", R, config, scope.applied());
+        }
         const bool fused_latent = !st.shard && w.kv_a_norm && aux::enabled("STRIX_GLM_PF_AUX_NORM");
         if (!fused_latent) D::rmsnorm(kva_, w.kv_a_norm, D::WType::BF16, kKvLora, kEps, lat_, R, c.stream);
-        linear(c, w.wq_b, qr_, qI_, R, kQLora, kIdxHeads * kIdxDim);
+        static const bool skip_identity_query = aux::enabled("STRIX_GLM_PF_SHORT_INDEX_QUERY");
+        constexpr strix::sparse_select::Geometry selection{kKpool, kIdxPools, false};
+        const bool query = !skip_identity_query || st.shard || idxproj_wmma_ ||
+            !strix::sparse_select::selection_is_identity(selection, std::uint64_t{t0} + R - 1U);
+        if (query) linear(c, w.wq_b, qr_, qI_, R, kQLora, kIdxHeads * kIdxDim);
         const D::IndexerDev iw{w.wk, w.gate, w.weights_proj, w.k_norm_w, w.k_norm_b, w.ape};
         const D::DsaSlot sl{st.latent + static_cast<std::size_t>(slot) * st.cap * kKvLora, st.ikey + static_cast<std::size_t>(slot) * st.cap * kIdxDim,
                             st.igate + static_cast<std::size_t>(slot) * st.cap * kIdxDim,
                             st.pooled + static_cast<std::size_t>(slot) * (st.cap / kKpool) * kIdxDim, static_cast<unsigned>(st.cap)};
         {  // wk, gate and weights_proj of x in one dense v3 launch (wh_ is read only by the indexer below); same bits
             const DenseProj px[3] = {{w.wk, 0, kIdxDim, key_}, {w.gate, 0, kIdxDim, gate_}, {w.weights_proj, 0, kIdxHeads, wh_}};
+            // Keep both cache producers, including their arithmetic under the indexer WMMA lever.
+            const unsigned jobs = query ? 3U : 2U;
             if (idxproj_wmma_ && kda_wmma::supported(D::WType::F16, kHidden, px, 3, R)) {
                 kda_wmma::dense_group(x, kHidden, px, 3, R, c.stream, x16_ ? xt_ : nullptr, idxproj_wmma::calls);  // FAST glm-pf-idxproj-wmma-v1
             } else {
-                dense_rows_group(x, D::WType::F16, kHidden, px, 3, R, c.stream);
+                dense_rows_group(x, D::WType::F16, kHidden, px, jobs, R, c.stream);
             }
         }
         if (st.shard) {
@@ -601,6 +626,8 @@ private:
     unsigned Rmax_;
     const unsigned Qmax_;
     TierB tb_;
+    int kv_tile_mode_ = tile::kOff;
+    std::set<unsigned> kv_tile_receipts_;
     const PrefillMoeRoute moe_route_;
     const std::uint64_t path_bytes_;
     const unsigned attention_window_;

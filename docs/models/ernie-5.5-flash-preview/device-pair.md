@@ -7,11 +7,11 @@ seam is four FP32 residual streams per row (65,536 B) over the shared pair link.
 The tier is EXACT: every operator is a shared family binding and the ids are
 compared with the host reference in declared order.
 
-## One session protocol, two entries
+## Pair session protocol
 
 `include/strix/ernie/pair_session.hpp` holds the pair session protocol once. The
-native rank (`strix-ernie-rank`) and the shared server (`strix-serve`) run the
-same `lead_generate` / `follow` loops over the same device class
+native rank (`strix-ernie-rank`) and the shared server (`strix-serve`) use the
+same prompt pipeline and verify commands over the same device class
 (`src/ernie/hip/rank_device.hpp`) and read `--rank`, `--model`, `--port` and
 `--ctx` through the same parser and resolver (`take_pair_option`,
 `resolve_settings`). There is no second defaults branch.
@@ -25,8 +25,7 @@ token is one step: a header of one row and its stream row. After the prompt and
 after every step the follower answers the greedy id (first maximum). A request that samples also receives the vocabulary row, in 64 KiB
 frames, and the lead decides the token with the shared sampler
 (`strix/serve/job_sampling.hpp`); temperature 0 never leaves the follower's id.
-A request ends with a header of zero rows. Every request starts at position 0
-on both ranks (attention caches restart); nothing is carried between requests.
+Every request starts at position 0 on both ranks with fresh attention history.
 
 ## Serving
 
@@ -36,7 +35,7 @@ opens; `ERNIE_TRANSPORT=usb4auto|tcp`, `ERNIE_PEER` on rank 1 for tcp):
 ```sh
 strix-serve --model ernie-5.5-flash-preview -- --rank 1 --model RANK1_COPY_DIR
 strix-serve --model ernie-5.5-flash-preview -- --rank 0 --model RANK0_COPY_DIR \
-  [--tokenizer PATH] [--ctx N] [--prefill-window ROWS] [--max-tokens N] [--model-id NAME]
+  [--tokenizer PATH] [--ctx N] [--slots N] [--prefill-window ROWS] [--max-tokens N] [--model-id NAME]
 ```
 
 Rank 0 binds the HTTP listener; rank 1 takes the follower role of the shared
@@ -44,6 +43,16 @@ shell and serves no HTTP. `--print-effective-config` prints each value with its
 origin and the context limits. The chat route uses the ERNIE chat template and
 output parser (`strix/serve/ernie_chat.hpp`); `/v1/completions` takes a
 token-id prompt and `return_token_ids` for exactness checks.
+
+The shared cohort scheduler admits up to eight resident requests at contexts
+through 16,384 positions. At longer contexts the automatic limit is one slot.
+Set `--slots 1` on both ranks to serve requests serially. Both ranks must use
+the same `--ctx` and `--slots` values and run the same build.
+
+Each slot has its own attention history. The two ranks interleave passes across
+slots using shared weights and scratch. A forward uses rows from one request.
+The model drafter uses slot 0 when it is the only live request. Set
+`STRIX_MTP=0` on both ranks for target-only decoding or pass `--no-mtp`.
 
 ## Limits (labelled)
 

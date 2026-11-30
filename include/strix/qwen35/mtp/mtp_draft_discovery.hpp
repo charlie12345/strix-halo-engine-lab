@@ -46,7 +46,7 @@ inline std::vector<DrafterCandidate> mtp_drafter_candidates(const std::filesyste
                  std::to_string(target.layers)+" x "+std::to_string(target.hidden)));
             continue;
         }
-        result.push_back({p.name,p.source_path,p.logical_name,p.sidecar_bytes,mtp_drafter_dir});
+        result.push_back({p.name,p.source_path,p.logical_name,p.sidecar_bytes,mtp_drafter_dir,"mtp"});
     }
     return result;
 }

@@ -25,6 +25,7 @@ public:
     }
     std::size_t prefill_chunk_rows() const override {return target_.prefill_chunk_rows();}
     bool prefill_matches_decode() const override {return target_.prefill_matches_decode();}
+    bool defer_prefill_draft_hidden() const override {return target_.defer_prefill_draft_hidden();}
     bool prefill_batch_supported() const override {return target_.prefill_batch_supported();}
     bool input_continuation_supported() const override {return target_.input_continuation_supported();}
     std::optional<std::uint64_t> native_turn_work_bound() const override {return target_.native_turn_work_bound();}

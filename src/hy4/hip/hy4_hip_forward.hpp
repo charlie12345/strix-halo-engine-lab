@@ -41,6 +41,7 @@ struct ForwardOptions {
     std::uint32_t context = 4096;              // positions this forward may hold
     std::uint32_t prompt_rows = 0;             // batched prompt window (rows per launch, multiple of 8, >= 16); 0 = none
     bool head_q8 = false;                      // FAST weights.head.q8_0@1: Q8_0 copy of the BF16 head for the decode head
+    std::string decode_iu4;                    // TURBO decode_iu4 classes ("" off): calibrated IU4 copies from the packs beside the parts
     std::uint32_t verify_rows = 0;             // rows of a verify pass (forward_rows, 1..8); rings sized for them; 0 = none
     bool nextn = false;                        // also load the pack's next-token (MTP) block: nextn_rows() (whole-model rank)
     NextnHead nextn_head = NextnHead::q4;      // the drafts' head (want_top of nextn_rows)
@@ -222,10 +223,11 @@ public:
     // the hidden-correction chain over the 256 best uncorrected ids per slot; writes k proposals; synchronises. Writes the
     // target latent rows pos .. pos + k of the KV-share layers (the next verify pass rewrites them before any read).
     [[nodiscard]] bool has_dfly() const noexcept;
-    void dfly_hidden(const float* device_row);
-    void dfly_block(std::uint32_t anchor, std::uint32_t pos, std::uint32_t k, std::uint32_t* proposals);
+    void dfly_hidden(const float* device_row, std::uint32_t position);
+    [[nodiscard]] bool dfly_confidence() const noexcept;
+    void dfly_block(std::uint32_t anchor, std::uint32_t pos, std::uint32_t k, std::uint32_t* proposals, float* confidence = nullptr);
     // Whether a block of `rows` rows (anchor included) at positions pos .. pos + rows - 1 is inside dfly_block's room (the
-    // context and the index-share budget); false where dfly_block would refuse (the per-regime selector retires the arm).
+    // context and the predecessor's selection, if needed). The shared selector uses this to admit the arm.
     [[nodiscard]] bool dfly_room(std::uint64_t pos, std::uint32_t rows) const noexcept;
     [[nodiscard]] std::uint64_t dfly_blocks() const noexcept;
     [[nodiscard]] double dfly_ms() const noexcept;  // wall of every block (receipt)
@@ -252,7 +254,8 @@ public:
     // next-token block's K/V (latent row, indexer keys) of every window row whose successor id is known, with the
     // window's row GEMMs, before the sink runs; prompt_kv_rows() = how many leading rows of the sink call it wrote (0:
     // none, the caller feeds them as before). Drafts only: the target's rows and ids are untouched. Cleared with the sink.
-    void set_prompt_kv(bool on);
+    void set_prompt_kv(bool on, bool defer_single_window = false);
+    void settle_prompt_kv();
     [[nodiscard]] std::uint32_t prompt_kv_rows() const noexcept;
     // Device glue of the shared MTP chain (strix/spec/mtp_chain.hpp EngineChainDev) and a synchronising id read.
     float* alloc_f32(std::size_t floats);

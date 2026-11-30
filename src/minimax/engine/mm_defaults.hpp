@@ -85,6 +85,9 @@ struct PrefillPolicy {
     std::string idx_wmma_asked;                    // "default" or the explicit value
     bool router_wmma = false;                      // STRIX_MM_PF_ROUTER_WMMA=1: FAST router product (mm-pf-router-wmma-v1)
     std::string router_wmma_layers;                // its layer set (builtin kRouterWmmaLayers), canonical ranges
+    // STRIX_MM_DECODE_SP4 (mm_sp4_attn.hpp): "0", "1", "attn" or "head"; the decode SP4 image of attention / head.
+    std::string decode_sp4 = "0";
+    std::string decode_sp4_asked = "default";      // "default" or the explicit / profile value
     std::string policies;                          // named FAST policies that run, '+'-joined; empty: none
     std::string note;                              // why a bundle member does not run; empty: none
     bool bundle_column = false;                    // the product profile's column applies the bundle members

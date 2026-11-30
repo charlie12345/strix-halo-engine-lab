@@ -40,8 +40,10 @@ std::pair<std::uint32_t, std::uint32_t> shared_kv_layers(const ModelConfig& targ
 
 class Session final : public engine::DraftSession {
 public:
+    using Acquire = std::function<std::unique_ptr<Drafter>()>;
     using Release = std::function<void(std::unique_ptr<Drafter>)>;
     Session(std::unique_ptr<Drafter> drafter, std::pair<std::uint32_t, std::uint32_t> kv_layers, Release release = {});
+    Session(Config config, std::pair<std::uint32_t, std::uint32_t> kv_layers, Acquire acquire, Release release);
     ~Session() override;
     std::array<std::uint32_t, 7> propose(std::uint32_t anchor, std::uint64_t position) override;
     void append(std::span<const float> taps, std::span<const std::uint64_t> positions) override;
@@ -65,7 +67,7 @@ public:
     // Per-drafter defaults when the env leaves them open: config.json confidence_* keys, else the builtin tau for
     // these weights (builtin_confidence_tau), else ConfidenceConfig::builtin_tau.
     [[nodiscard]] engine::ConfidenceConfig resolve_confidence(const engine::ConfidenceConfig& config) const STRIX_G4_MTP_CONF {
-        const auto& c = drafter_->config();
+        const auto& c = config_;
         return config.resolved(c.confidence_tau, c.confidence_max_k, c.confidence_first, c.confidence_builtin);
     }
     Confident propose_confident(std::uint32_t anchor, std::uint64_t position, std::uint32_t kmax,
@@ -83,7 +85,10 @@ public:
 private:
     // Draft inputs of a cycle at (anchor, position); false when the previous row's hidden or the KV views are missing.
     bool inputs(std::uint32_t anchor, std::uint64_t position, Inputs& in) const;
+    Drafter& acquire_drafter();
     std::unique_ptr<Drafter> drafter_;
+    Config config_;
+    Acquire acquire_;
     std::pair<std::uint32_t, std::uint32_t> layers_;
     Release release_;
     KvSource source_;

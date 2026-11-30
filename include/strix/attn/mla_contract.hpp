@@ -68,6 +68,17 @@ struct LayerSpec {
 STRIX_MLA_HD constexpr unsigned window_count(unsigned t, unsigned window) { return t + 1U < window ? t + 1U : window; }
 STRIX_MLA_HD constexpr unsigned window_key(unsigned t, unsigned n, unsigned j) { return t + 1U - n + j; }
 
+// Reserve one more selection than the widest verify window, so a zero-row
+// commit can resume from the same predecessor after writing a full window.
+constexpr unsigned shared_prefix_slots(unsigned verify_rows) { return verify_rows + 1U; }
+
+// A draft row sees the predecessor's ascending selected keys, then its own
+// block's causal prefix. The target slots at or beyond anchor are uncommitted.
+STRIX_MLA_HD constexpr unsigned shared_prefix_count(unsigned selected, unsigned row) { return selected + row + 1U; }
+STRIX_MLA_HD constexpr unsigned shared_prefix_key(const std::uint32_t* keys, unsigned selected, unsigned anchor, unsigned j) {
+    return j < selected ? keys[j] : anchor + (j - selected);
+}
+
 // Presets (GLM: include/strix/glm/engine.hpp DsaLayerWeights, glm_math.hpp kMlaScale). A family bound from its model
 // package keeps its LayerSpec there as data.
 // GLM-5 DSA in this engine: NoPE MLA (key = latent only), k_nope 256, v 256, 64 heads, top-k list; no sink, no gate.

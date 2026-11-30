@@ -313,6 +313,13 @@ void cost_tests() {
     fixed.fixed_costs = true;
     sp::BlockDrafter d(fixed, nullptr);
     BP_CHECK(d.chain_cost_ms(1) == 2.5 && d.chain_cost_ms(5) == 2.5, "flat cost in k");
+    fixed.max_block = 4U;
+    fixed.hybrid = true;
+    const auto corrected = sp::parallel_block_config(sp::hy4_dfly2(), 2.5, fixed, 0.5);
+    BP_CHECK(corrected.chain_max_k == 3U && !corrected.hybrid, "corrected block respects verifier width and rejects copy prefixes");
+    sp::BlockDrafter serial_correction(corrected, nullptr);
+    BP_CHECK(serial_correction.chain_cost_ms(1) == 2.5 && serial_correction.chain_cost_ms(3) == 3.5,
+             "one block plus sequential correction slots");
 }
 
 bool near(double a, double b, double tol) { return std::fabs(a - b) <= tol; }
@@ -558,7 +565,8 @@ Replay replay(const Topology& t, const Content& c, bool learn, bool prior, doubl
     if (prior) {
         sp::ParallelBlockDrafter::RowPriorConfig rc;
         rc.draft_ms = t.draft_ms;
-        pbd.bind_row_prior([&fit](std::uint32_t r) { return fit.verify_ms(r); }, rc);
+        if (learn) pbd.bind_row_prior([&fit](std::uint32_t r) { return fit.verify_ms(r); }, rc);
+        else pbd.bind_row_prior_curve(fit.table(32), rc);
     }
     ReplayTarget target(w, t.truth);
     std::vector<std::uint32_t> out{w.response[0]};

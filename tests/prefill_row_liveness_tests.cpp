@@ -20,6 +20,23 @@ constexpr unsigned e4b_layers = 42;
 constexpr bool e4b_owns(unsigned l) { return l < 24; }
 constexpr std::array<std::uint32_t, 5> dflash_taps{5, 11, 17, 23, 35};
 
+void draft_prompt_chunks() {
+    using lv::HiddenDemand;
+    const auto flash_plan = [](HiddenDemand demand, std::size_t remaining, bool defer) {
+        const auto hidden = lv::prompt_chunk_hidden_demand(demand, remaining, defer);
+        const bool last = hidden == HiddenDemand::last_committed;
+        return lv::plan(e4b_layers, e4b_owns, {.taps = {}, .every_row = hidden == HiddenDemand::all_rows,
+                                              .head_row = last, .tail_row_invariant = false, .head_row_tolerant = last});
+    };
+    const auto intermediate = flash_plan(HiddenDemand::last_committed, 1536, true);
+    expect(intermediate.full_layers == 24 && intermediate.cache_only_last && intermediate.ends_at_state(),
+           "single-device E4B WMMA/flash MTP chunk ends at K/V while prompt rows remain");
+    const auto off = flash_plan(HiddenDemand::last_committed, 1536, false);
+    expect(off.full_layers == 24 && off.cache_only_last && off.tail, "off keeps the tolerant drafter tail");
+    expect(flash_plan(HiddenDemand::last_committed, 1, true).tail, "anchor-only boundary preserves last hidden");
+    expect(!flash_plan(HiddenDemand::all_rows, 1536, true).narrows(), "all-row draft consumer preserves the stack");
+}
+
 void gemma_e4b() {
     // Engine chunk, no drafter: nothing reads a row past layer 23's caches, not even the last row.
     {
@@ -107,6 +124,7 @@ void edges() {
 }  // namespace
 
 int main() {
+    draft_prompt_chunks();
     gemma_e4b();
     every_layer_owns();
     edges();

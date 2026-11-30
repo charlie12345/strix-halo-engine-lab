@@ -183,6 +183,32 @@ void chunk_equals_rows() {
     }
 }
 
+void shared_draft_prefix() {
+    constexpr std::uint32_t selected[] = {0U, 13U, 908U, 8191U};
+    constexpr unsigned anchor = 8192U;
+    for (unsigned row = 0; row < 8U; ++row) {
+        const auto count = mla::shared_prefix_count(4U, row);
+        CHECK(count == 5U + row);
+        for (unsigned j = 0; j < count; ++j) {
+            const auto key = mla::shared_prefix_key(selected, 4U, anchor, j);
+            CHECK(key == (j < 4U ? selected[j] : anchor + j - 4U));
+            CHECK(key <= anchor + row);
+        }
+    }
+    // Every commit length, including zero, keeps its predecessor through
+    // a verify window of maximum width even when the ring wraps.
+    for (unsigned width = 1U; width <= 8U; ++width) {
+        const auto slots = mla::shared_prefix_slots(width);
+        std::vector<unsigned> latest(slots, 0U);
+        latest[(anchor - 1U) % slots] = anchor - 1U;
+        for (unsigned r = 0U; r < width; ++r) latest[(anchor + r) % slots] = anchor + r;
+        for (unsigned kept = 0U; kept <= width; ++kept)
+            CHECK(latest[(anchor + kept - 1U) % slots] == anchor + kept - 1U);
+    }
+    CHECK(mla::shared_prefix_count(0U, 0U) == 1U);
+    CHECK(mla::shared_prefix_key(nullptr, 0U, anchor, 0U) == anchor);
+}
+
 void empty_list_is_zero() {
     const mla::LayerSpec s = small(mla::Select::List, 8U);
     const Data d = make(s, 4U, 31U);
@@ -203,6 +229,7 @@ int main() {
         sink_and_gate();
         chunk_equals_rows();
         empty_list_is_zero();
+        shared_draft_prefix();
         // real geometries: MODEL_B DSA (list, 32 heads, 576/512), MODEL_B SWA (window, 64 heads), GLM-5 NoPE (8 of 64 heads)
         absorbed_equals_reference(list_spec(), 40U, {0U, 3U, 4U, 9U, 17U, 22U, 23U, 30U, 31U, 32U, 38U, 39U, 40U}, 101U);
         absorbed_equals_reference(window_spec(), 15U, {}, 202U);

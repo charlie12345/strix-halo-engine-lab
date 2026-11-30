@@ -244,6 +244,9 @@ struct Args : strix::deepseek41::ServeCachePolicy {
     // DSpark windows inside the batch steps (--dspark DSPARK.gguf): the drafter on rank 0, one drafting context per slot
     std::string dspark, dspark_window = "controller", dspark_vocab = "full";
     bool no_spec = false;  // --no-dspark / the shared opt-out: the cohort route drafts no rows
+    // STRIX_DS41_SPEC_ARBITER=1 (opt-in), no --dspark: the batch steps carry copy windows chosen per request by the
+    // shared selector (strix/spec/selector/cohort_arms.hpp) without a drafter
+    bool copy_windows = false;
     std::uint32_t dspark_ranks = 2;  // 2 (default since P17.2): a drafter on each rank, requests draft on rank slot % 2; 1: rank 0
     // --dspark-max-inflight: draft only while <= N requests are in flight (0: always). Unset: every request that can hold
     // its row plus a draft in one step (serve::drafting_lanes of the step rows: 4 at 8 rows, 8 at the model's 16).
@@ -2329,15 +2332,19 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
     std::unique_ptr<strix::deepseek41::BatchSpeculator> spec;
     std::uint64_t dspark_free_before = 0;
     double hetero_step_seconds = 0.0;  // split decode: the wall of the last batch step
-    if (!a.dspark.empty()) {
-        const auto w = strix::ds41::dspark::load_weights(a.model, a.dspark);
-        const auto free_before = dspark_free_before = fwd.device_memory().first;
-        drafter = std::make_unique<strix::ds41::dspark::DeviceDrafter>(w->weights);
+    if (!a.dspark.empty() || a.copy_windows) {
+        std::unique_ptr<strix::ds41::dspark::LoadedWeights> w;
+        if (!a.dspark.empty()) {
+            w = strix::ds41::dspark::load_weights(a.model, a.dspark);
+            dspark_free_before = fwd.device_memory().first;
+            drafter = std::make_unique<strix::ds41::dspark::DeviceDrafter>(w->weights);
+        }
+        const auto free_before = dspark_free_before;
         strix::deepseek41::BatchSpecOptions so;
         so.vocabulary = a.dspark_vocab;
         so.prompt_rows = a.prompt_rows;
         so.align = a.prefix_session ? a.prefix_block : 0U;
-        if (a.dspark_ranks == 2U) {
+        if (a.dspark_ranks == 2U && drafter) {
             so.world = 2U;
             so.split_started = false;  // rank 1 sees a prompt read in rows only row by row
             so.coop = dspark_coop_on();
@@ -2346,10 +2353,10 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
         if (a.dspark_window.rfind("fixed:", 0) == 0) so.fixed_rows = static_cast<std::uint32_t>(std::stoul(a.dspark_window.substr(6)));
         if (stage) so.step_seconds = [&] { return hetero_step_seconds; };  // the split step's wall (FRONT wait, forward, TAIL)
         so.calib = serve_warm_on() && stage == nullptr;  // with the warm-up (split decode skips it)
-        spec = std::make_unique<strix::deepseek41::BatchSpeculator>(fwd, *drafter, a.slots, so);
-        log_dspark_memory(0U, w->weights, a, free_before, fwd.device_memory().first);
-        std::cerr << "strix serve: DSpark windows in the batch steps (drafter " << a.dspark << ", window " << a.dspark_window << ", ranks "
-                  << a.dspark_ranks << ", drafting while <= " << a.dspark_max_inflight << " requests in flight (0: always))" << std::endl;
+        spec = std::make_unique<strix::deepseek41::BatchSpeculator>(fwd, drafter.get(), a.slots, so);
+        if (w) log_dspark_memory(0U, w->weights, a, free_before, fwd.device_memory().first);
+        std::cerr << "strix serve: DSpark windows in the batch steps (drafter " << (w ? a.dspark : std::string("copy")) << ", window " << a.dspark_window << ", ranks "
+                  << (drafter ? a.dspark_ranks : 1U) << ", drafting while <= " << a.dspark_max_inflight << " requests in flight (0: always))" << std::endl;
     }
     const auto prefill_owner = make_prefill(a.prefill_rows);  // after the drafter (follow() does the same)
     SlotPrefill* const prefill = prefill_owner.get();
@@ -4878,6 +4885,10 @@ int main(int argc, char** argv) try {
     (void)tp_set;
     if (a.model.empty()) throw std::invalid_argument("usage: strix-deepseek41-serve MODEL.gguf --rank R --transport T | --group-manifest FILE | --describe-json | --deploy FILE|auto [--deploy-check]");
     if (!a.manifest.empty()) apply_manifest(a);
+    if (a.no_spec || strix::session::speculation_environment_requested_off()) {
+        a.dspark.clear();
+        a.no_spec = true;
+    }
     if (a.deploy_check && a.deploy.empty()) a.deploy = "auto";
     // Vision's retained host data and lazy device peaks are not in either admission estimate yet.
     // Refuse before deployment preparation and before rank 1 clears its --vision flag.
@@ -4893,6 +4904,13 @@ int main(int argc, char** argv) try {
     // The device prefill runs the expert-TP identity too (d647d6d4) and the cache namespace records the decode identity
     // (prefix_namespace_from_env), so the agent profile applies with STRIX_DS41_EXPERT_TP=1 as well.
     apply_cache_profile(a);
+    {
+        const char* baseline = strix::envcfg::text("STRIX_DS41_BASELINE");
+        a.copy_windows = a.dspark.empty() && !a.no_spec && a.slots <= strix::ds41::dspark::BatchWindowController::max_requests &&
+            !a.prefix_session && (!baseline || !*baseline || baseline[0] == '0') &&
+            !strix::session::speculation_environment_off(strix::envcfg::text("STRIX_DS41_LOOKUP")) &&
+            strix::deepseek41::pair_defaults::resolve_dspark_settings().arbiter;
+    }
     if (!a.vision.empty()) {
         if (!a.device_prefill) throw std::invalid_argument("--vision needs --prefill-path device (image rows exist only in the device prefill)");
         if (a.rank != 0) {  // the tower and its weights live on rank 0 (rank 1 receives the rows in the prefill frame)

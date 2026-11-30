@@ -7,7 +7,9 @@ Three little-endian formats, FP32 logits in ascending vocabulary order:
   tokens, ``emitted`` is the forced token, which is the label the row is scored against.
 * teacher spool (``--teacher-logits-file``): ``TMLLOG01``, u64 vocab, u64 rows, u64 input count,
   u32 input IDs; per row u32 input, u64 position, ``vocab`` floats; footer ``TMLEOF01``, u64 rows.
-  Row ``r`` is scored against input ``r + 1``.
+  ``TMLLOG02`` inserts one u64 position per row after the input IDs. The row at
+  position ``p`` is scored against input ``p + 1``. The spool-tail reader also
+  verifies the entire prompt and the requested tail positions against the manifest.
 * head dump (a prefill quality tool's teacher head): ``rows`` x vocab floats, no header; the prompt IDs come from the
   caller (``read_head(path, ids=..., rows=...)``). Row ``j`` is scored against prompt ID ``n - rows + j + 1``.
 
@@ -21,7 +23,7 @@ import numpy as np
 
 STEP_MAGIC = 0x42434C47
 STEP_HEADER = struct.Struct("<6I")
-SPOOL_MAGIC, SPOOL_FOOTER = b"TMLLOG01", b"TMLEOF01"
+SPOOL_MAGIC, SPOOL_SELECTED, SPOOL_FOOTER = b"TMLLOG01", b"TMLLOG02", b"TMLEOF01"
 
 
 @dataclass
@@ -69,10 +71,11 @@ def read_steps(path, hasher=None):
             yield Row(step, position, argmax, emitted, logits)
 
 
-def read_spool(path, hasher=None):
+def read_spool(path, hasher=None, *, ids=None, head_rows=None):
     with open(path, "rb") as raw:
         f = _Hashing(raw, hasher) if hasher is not None else raw
-        if f.read(8) != SPOOL_MAGIC:
+        magic = f.read(8)
+        if magic != (SPOOL_SELECTED if ids is not None else SPOOL_MAGIC):
             raise ValueError("bad spool magic")
         vocab, rows, count = struct.unpack("<QQQ", _exact(f, 24, "spool header"))
         if not vocab or count < 2 or rows >= count:
@@ -80,13 +83,24 @@ def read_spool(path, hasher=None):
         inputs = np.frombuffer(_exact(f, 4 * count, "spool inputs"), dtype="<u4")
         if inputs.size and int(inputs.max()) >= vocab:
             raise ValueError("spool input outside vocabulary")
+        selected = magic == SPOOL_SELECTED
+        positions = range(rows)
+        if selected:
+            positions = struct.unpack(f"<{rows}Q", _exact(f, 8 * rows, "spool positions"))
+            if not positions or positions[-1] >= count - 1 or any(b <= a for a, b in zip(positions, positions[1:])):
+                raise ValueError("spool positions must increase and have a following token")
+        if ids is not None:
+            if not np.array_equal(inputs, ids):
+                raise ValueError("spool prompt differs from the manifest")
+            if not 2 <= head_rows <= count or positions != tuple(range(count - head_rows, count - 1)):
+                raise ValueError("spool positions differ from the requested prompt tail")
         row_head = struct.Struct("<IQ")
-        for r in range(rows):
+        for r, expected in enumerate(positions):
             token, position = row_head.unpack(_exact(f, row_head.size, "spool row header"))
-            if position != r or token != int(inputs[r]):
+            if position != expected or token != int(inputs[position]):
                 raise ValueError("spool row order or input mismatch")
             logits = np.frombuffer(_exact(f, 4 * vocab, "spool logits"), dtype="<f4")
-            yield Row(r, position, -1, int(inputs[r + 1]), logits)
+            yield Row(r, position, -1, int(inputs[position + 1]), logits)
         if f.read(8) != SPOOL_FOOTER or struct.unpack("<Q", _exact(f, 8, "spool footer"))[0] != rows:
             raise ValueError("spool footer missing or wrong (incomplete file)")
         if f.read(1):
@@ -121,7 +135,11 @@ def read_head(path, hasher=None, *, ids, rows, include_unscored=False):
             raise ValueError("trailing bytes after the head rows")
 
 
-READERS = {"steps": read_steps, "spool": read_spool, "head": read_head}
+def read_spool_tail(path, hasher=None, *, ids, rows):
+    return read_spool(path, hasher, ids=ids, head_rows=rows)
+
+
+READERS = {"steps": read_steps, "spool": read_spool, "spool-tail": read_spool_tail, "head": read_head}
 
 
 def reader(fmt):

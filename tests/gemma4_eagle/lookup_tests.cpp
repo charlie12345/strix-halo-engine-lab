@@ -115,6 +115,7 @@ struct State final : en::StreamState {
     std::unique_ptr<KvTxn> begin() override { return s.begin(); }
     std::uint64_t frontier() const override { return s.tokens.size(); }
     std::string digest() const override { return std::to_string(s.hashes.back()); }
+    std::unique_ptr<en::StreamState> fork(std::uint32_t) const override { return std::make_unique<State>(*this); }
     bool kv_view(std::uint32_t, const KvTxn*, KvView& out) const override { out = {}; return true; }
 };
 struct Backend final : en::Backend {
@@ -369,6 +370,7 @@ void session_last_row_tests() {
 }
 // A drafter session that logs every stage_rows call; its demand is set by the test.
 struct StageLog {
+    en::Result result;
     std::vector<std::vector<std::uint64_t>> positions;
     std::vector<std::vector<std::uint32_t>> next;
     std::vector<std::vector<float>> hidden;
@@ -394,7 +396,7 @@ struct LoggingDraft final : en::DraftSession {
 struct PrefillBackend final : en::Backend {
     LocalTarget target;
     ModelConfig c;
-    bool narrow = true;
+    bool narrow = true, defer_hidden = false;
     std::vector<g4::HiddenDemand> demands;
     PrefillBackend() { c.hidden = target.hidden; c.vocab = target.vocab; }
     std::unique_ptr<en::StreamState> create_stream() override { return std::make_unique<State>(); }
@@ -402,6 +404,7 @@ struct PrefillBackend final : en::Backend {
     const ModelConfig& config() const override { return c; }
     strix::serve::Json identity() const override { return strix::serve::Json::object(); }
     std::size_t prefill_chunk_rows() const override { return 16; }
+    bool defer_prefill_draft_hidden() const override { return defer_hidden; }
     en::PrefillRows prefill_rows(KvTxn& tx, std::span<const std::uint32_t> tokens, g4::HiddenDemand hidden, bool) override {
         demands.push_back(hidden);
         const auto start = tx.frontier();
@@ -420,9 +423,10 @@ struct PrefillBackend final : en::Backend {
 void coordinator_demand_tests() {
     std::vector<std::uint32_t> prompt;
     for (std::uint32_t i = 0; i < 45; ++i) prompt.push_back(2 + (i * 37) % 290);
-    const auto run = [&](g4::HiddenDemand demand, bool narrow, std::vector<g4::HiddenDemand>& seen) {
+    const auto run = [&](g4::HiddenDemand demand, bool narrow, bool defer_hidden, std::vector<g4::HiddenDemand>& seen) {
         PrefillBackend b;
         b.narrow = narrow;
+        b.defer_hidden = defer_hidden;
         auto log = std::make_shared<StageLog>();
         en::Coordinator coordinator(b, [=] { return std::make_unique<LoggingDraft>(demand, log); });
         en::Request req;
@@ -431,20 +435,33 @@ void coordinator_demand_tests() {
         req.dflash = en::DraftMode::on;
         req.stop_ids.clear();
         const auto slot = coordinator.submit(req);
+        coordinator.step();
+        const bool hidden_deferred = defer_hidden && demand == g4::HiddenDemand::last_committed;
+        LK_CHECK(bool(coordinator.snapshot(slot)) == !hidden_deferred, "prefix snapshot requires the current hidden row");
         coordinator.run();
-        (void)coordinator.result(slot);
+        log->result = coordinator.result(slot);
         seen = b.demands;
         return log;
     };
-    std::vector<g4::HiddenDemand> seen_every, seen_last, seen_wide;
-    const auto every = run(g4::HiddenDemand::all_rows, true, seen_every);
-    const auto last = run(g4::HiddenDemand::last_committed, true, seen_last);
-    const auto wide = run(g4::HiddenDemand::last_committed, false, seen_wide);
+    std::vector<g4::HiddenDemand> seen_every, seen_last, seen_wide, seen_deferred;
+    const auto every = run(g4::HiddenDemand::all_rows, true, true, seen_every);
+    const auto last = run(g4::HiddenDemand::last_committed, true, false, seen_last);
+    const auto wide = run(g4::HiddenDemand::last_committed, false, false, seen_wide);
+    const auto deferred = run(g4::HiddenDemand::last_committed, true, true, seen_deferred);
     const auto only = [](const std::vector<g4::HiddenDemand>& v, g4::HiddenDemand d) {
         return !v.empty() && std::all_of(v.begin(), v.end(), [d](g4::HiddenDemand x) { return x == d; });
     };
     LK_CHECK(only(seen_last, g4::HiddenDemand::last_committed), "the coordinator passes the MTP demand to prefill_rows");
     LK_CHECK(only(seen_every, g4::HiddenDemand::all_rows), "all_rows passed through");
+    const std::vector expected{g4::HiddenDemand::none, g4::HiddenDemand::none, g4::HiddenDemand::last_committed};
+    LK_CHECK(seen_deferred == expected, "two intermediate chunks are cache-only; the anchor-only boundary keeps hidden");
+    LK_CHECK(deferred->result.prefill_levers.at("defer_draft_hidden") == 2, "receipt counts both deferred chunks");
+    LK_CHECK(last->positions == deferred->positions && last->next == deferred->next &&
+             !last->hidden.back().empty() && last->hidden.back() == deferred->hidden.back(),
+             "deferral keeps staged tokens and the hidden row read at decode");
+    LK_CHECK(deferred->result.status == en::Status::length && deferred->result.ids == last->result.ids &&
+             deferred->result.digest == last->result.digest && deferred->result.frontier == last->result.frontier,
+             "deferral keeps emitted ids, state digest and frontier");
     LK_CHECK(every->positions == last->positions && every->next == last->next, "every row is still staged (lookup index feed)");
     LK_CHECK(last->hidden == wide->hidden && last->positions == wide->positions, "one returned row == every returned row (last read)");
     const std::size_t width = PrefillBackend{}.c.hidden;

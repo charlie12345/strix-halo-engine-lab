@@ -187,6 +187,7 @@ inline Environment requested_prefill_environment(Get get) {
             "STRIX_QSA_DECODE_FUSED_MAXIMA", "STRIX_QSA_DECODE_ATTN_V2", "STRIX_QSA_DECODE_VALUE_V2", "STRIX_MOE_R1_GLUE_FUSE", "STRIX_MOE_R1_TAIL_FOLD", "STRIX_QWEN_DECODE_FUSE",
             "STRIX_QPF2K_COMPACT_IMAGES", "STRIX_QPF2K_INDEX_BATCH", "STRIX_EAGER_CODE_LOAD", "HIP_ENABLE_DEFERRED_LOADING", "STRIX_QPF2K_EARLY_SETUP", "STRIX_CTX_EXACT_MEMORY", "STRIX_QSA_SCORE_RING", "STRIX_QSA_SCORE_RING_ROWS", "STRIX_TERMINAL_LOGITS_ARENA",
             "STRIX_SESSION_CACHE", "STRIX_SESSION_DISK", "XDG_CACHE_HOME", "HOME",
+            "STRIX_MTP_CONTROLLER", "STRIX_MTP_SERVE_WIDE",
             "STRIX_PREFIX_BATCH_CERT", "STRIX_BATCH_CACHE_SOLO", "STRIX_QWEN_YARN_MTP", "STRIX_QWEN_YARN_HOST_RESERVE", "STRIX_PLE_ROLLING_CAP_BYTES", "STRIX_PLE_ROLLING", "STRIX_PLE_ROLLING_POSITIONS", "STRIX_PREFIX_CACHE", "STRIX_PREFIX_CACHE_RETENTION",
             "STRIX_PREFIX_CACHE_INFLIGHT", "STRIX_PREFIX_CACHE_DISK", "STRIX_PREFIX_CACHE_DURABLE", "STRIX_PREFIX_FAIR_RECLAIM_IDLE",
             "STRIX_SERVE_PREFILL", "STRIX_SERVE_ROUTE", "STRIX_SERVE_PREFILL_ORG", "STRIX_SERVE_T16K", "STRIX_SERVE_FP16_MTP", "STRIX_PLE_WARM", "STRIX_PLE_SERVE_RESERVE", "STRIX_PLE_REWARM", "STRIX_BATCH_PROMPT_SMALL", "STRIX_QPF2K_MOE_ROUTE_BF16",
@@ -375,9 +376,7 @@ inline std::optional<ple_reclaim::Config> prefill_reclaim_config(const Options& 
         const auto it = environment.find(name);
         return it == environment.end() ? nullptr : it->second.c_str();
     };
-    const char* controller = get("STRIX_MTP_CONTROLLER");
-    const bool leased_mtp = ctx_exact_memory_enabled(get,"STRIX_PLE_ROLLING") &&
-        (!controller || (std::string_view(controller) != "depth" && std::string_view(controller) != "survival"));
+    const bool leased_mtp = ple_mtp_lease_inactive_reason(get).empty();
     auto route_options=options;
     route_options.ple_rolling_explicit_opt_in=env_is(environment,"STRIX_PLE_ROLLING","1");
     if (!ple_reclaim_route_supported(route_options, policy, graph, leased_mtp)) return {};
@@ -775,7 +774,14 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
         return resolve_yarn_config(request, model, info, manifest, verified_content, capabilities, memory);
     auto result = initialize_prefill_config(request);
     result.router_bf16_reservation = qwen_router_bf16_reservation(manifest, result.options.qwen_router_bf16);
-    result.options.ple_rolling_explicit_opt_in=env_is(request.environment,"STRIX_PLE_ROLLING","1");
+    const auto exact_environment = [&](const char* name) -> const char* {
+        const auto it = request.environment.find(name);
+        return it == request.environment.end() ? nullptr : it->second.c_str();
+    };
+    result.options.ple_rolling_explicit_opt_in = env_is(request.environment,"STRIX_PLE_ROLLING","1") &&
+        ple_mtp_lease_inactive_reason(exact_environment).empty() &&
+        !env_is(request.environment,"STRIX_PLE_RECLAIMABLE","0");
+    const bool wide_switch = strix::envcfg::parse_flag(exact_environment("STRIX_MTP_SERVE_WIDE"), true);
     result.options.qsa_mtp_pool_explicit_opt_in=env_is(request.environment,"STRIX_QSA_MTP_POOL","1");
     result.gsq_owner = qpf2k::has_gsq_gate(manifest);
     if (!env_is(result.environment, "STRIX_QPF2K_T16K", "1")) result.environment.erase("STRIX_QPF2K_T16K");
@@ -825,7 +831,8 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
         const auto schedule = result.environment.find("STRIX_QPF2K_SCHED");
         const bool injected_gsq = qpf2k::has_gsq_gate(manifest) && schedule != result.environment.end() &&
             !request.environment.contains("STRIX_QPF2K_SCHED");
-        apply_default_known_prefill_tails(o, injected_gsq || schedule == result.environment.end() ? "0" : schedule->second.c_str());
+        apply_default_known_prefill_tails(o, injected_gsq || schedule == result.environment.end() ? "0" : schedule->second.c_str(),
+            wide_switch);
         result.organization = resolve_optimization_profile(o, model, info, manifest, verified_content,
             capabilities.a8_runtime, request.permit_generation_defaults);
         auto validation_organization = result.organization;
@@ -864,10 +871,6 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
         return result;
     };
     if (baseline) return decline("baseline");
-    const auto exact_environment = [&](const char* name) -> const char* {
-        const auto it = request.environment.find(name);
-        return it == request.environment.end() ? nullptr : it->second.c_str();
-    };
     if (ctx_exact_memory_enabled(exact_environment,"STRIX_QSA_SCORE_RING"))
         (void)qsa_score_ring_rows_override(exact_environment("STRIX_QSA_SCORE_RING_ROWS"));
     // A drafter bundle found beside the model keeps the automatic prompt route: it adds exact MTP decode to it.
@@ -922,9 +925,6 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
         const auto primary_rows = candidate.known_prefix_prefill_rows;
         const auto primary = candidate;
         const auto arithmetic_fallback = result.arithmetic_fallback;
-        std::uint64_t rolling_h = 0, rolling_bound = 0, rolling_cap = 0;
-        const auto credit = prefill_reclaim_credit(candidate, model, manifest, request.environment, memory.ple_reclaim_page,
-            &rolling_h, &rolling_bound, &rolling_cap);
         std::vector<std::uint32_t> trials{primary_rows};
         if (primary_rows == 16384U) trials.push_back(8192U);
         for (const auto rows : {4096U,2048U}) if (rows < primary_rows) trials.push_back(rows);
@@ -939,7 +939,7 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
             }
             try {
                 apply_default_known_prefill_tails(candidate, result.environment.contains("STRIX_QPF2K_SCHED") ?
-                    result.environment.at("STRIX_QPF2K_SCHED").c_str() : "14");
+                    result.environment.at("STRIX_QPF2K_SCHED").c_str() : "14", wide_switch);
                 if (rows == 16384U) {
                     // Compile under the UMA ceiling, then replace these sizing
                     // bounds with the actual main+tail requirements below.
@@ -993,6 +993,10 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
                     required.organization["native_device_bytes"] = pools.device;
                     required.organization["native_gtt_bytes"] = native_gtt;
                 }
+                // Tail admission can add or withdraw a wide verifier, which changes PLE eligibility.
+                std::uint64_t rolling_h = 0, rolling_bound = 0, rolling_cap = 0;
+                const auto credit = prefill_reclaim_credit(candidate, model, manifest, request.environment,
+                    memory.ple_reclaim_page, &rolling_h, &rolling_bound, &rolling_cap);
                 auto live = UmaOwnerInventory{};
                 live.reservation_upper_bound_bytes = add(required.model_backing - std::min(required.model_backing, credit),
                     add(required.state_d1, required.serial_scratch));

@@ -1,6 +1,7 @@
 #include "strix/spec/dflash/dflash_drafter.hpp"
 #include "strix/env_flags.hpp"
 
+#include "attn_core/masks.hpp"
 #include "ops/rope/rope.hpp"
 #include "strix/serve/json.hpp"
 #include "strix/weight/tensor_access.hpp"
@@ -240,8 +241,8 @@ weight::TensorLookup embedded_lookup(const Config& config, weight::TensorIndex i
 
 ResolvedDrafter resolve_asset(const DrafterRequest& request, const std::filesystem::path& checkpoint,
                               std::string_view directory_name) {
-    auto found = resolve_drafter_dir(request, checkpoint, directory_name);
-    if (found.source != DrafterSource::absent && found.source != DrafterSource::beside_model) return found;
+    auto found = resolve_drafter_dir(request, checkpoint, directory_name, directory_name);
+    if (found.source != DrafterSource::absent && !is_auto_drafter(found.source)) return found;
     static const bool enabled = envcfg::flag("STRIX_DFLASH_EMBEDDED", false, EnvFlagMatch::exact);
     if (!enabled || checkpoint.extension() != ".safetensors") return found;
     weight::TensorIndex index;
@@ -332,7 +333,8 @@ std::unique_ptr<Weights> synthetic_weights(const Config& config, std::uint64_t s
 
 struct Drafter::Impl {
     unsigned threads = 1;
-    std::vector<Vec> keys, values;  // per layer [position][kv width]
+    std::uint32_t first_position = 0;
+    std::vector<Vec> keys, values;  // per layer [position - first_position][kv width]
 };
 
 Drafter::Drafter(Config config, std::unique_ptr<Weights> weights, Target& target, unsigned threads)
@@ -364,12 +366,14 @@ BlockPolicy Drafter::policy(const Config& c) {
 void Drafter::append_context(std::span<const float> taps, std::uint32_t rows) {
     const auto& c = config_;
     const std::uint32_t tw = c.tap_width(), h = c.hidden, kvw = c.kv_heads * c.head_dim;
-    if (taps.size() != std::size_t{rows} * tw) throw std::invalid_argument("DFlash: tap rows shape");
+    if (taps.size() != std::size_t{rows} * tw || rows > std::numeric_limits<std::uint32_t>::max() - positions_ ||
+        c.block > std::numeric_limits<std::uint32_t>::max() - positions_ - rows)
+        throw std::invalid_argument("DFlash: tap rows shape");
     constexpr std::uint32_t chunk = 32U;
     Vec fused(std::size_t{chunk} * h), normed(std::size_t{chunk} * h), k(std::size_t{chunk} * kvw), v(std::size_t{chunk} * kvw);
     const auto fc = weights_->tensor("fc.weight");
     const auto hidden_norm = weights_->tensor("hidden_norm.weight");
-    for (std::uint32_t first = 0; first < rows; first += chunk) {
+    for (std::uint32_t first = 0; first < rows;) {
         const std::uint32_t n = std::min(chunk, rows - first);
         linear(fc, h, tw, taps.data() + std::size_t{first} * tw, n, fused.data(), impl_->threads);
         for (std::uint32_t r = 0; r < n; ++r)
@@ -387,16 +391,36 @@ void Drafter::append_context(std::span<const float> taps, std::uint32_t rows) {
             impl_->keys[l].insert(impl_->keys[l].end(), k.begin(), k.begin() + static_cast<std::ptrdiff_t>(std::size_t{n} * kvw));
             impl_->values[l].insert(impl_->values[l].end(), v.begin(), v.begin() + static_cast<std::ptrdiff_t>(std::size_t{n} * kvw));
         }
+        first += n;
     }
     positions_ += rows;
 }
 
+void Drafter::prefill_context(std::span<const float> taps, std::uint32_t rows) {
+    const auto tw = config_.tap_width();
+    if (positions_ != 0U || taps.size() != std::size_t{rows} * tw ||
+        config_.block > std::numeric_limits<std::uint32_t>::max() - rows)
+        throw std::invalid_argument("DFlash: invalid initial prompt context");
+    const auto first = attn_core::mask::block_row_range(rows, config_.block, 0U, config_.window).begin;
+    impl_->first_position = positions_ = first;
+    try {
+        append_context(taps.subspan(std::size_t{first} * tw), rows - first);
+    } catch (...) {
+        truncate(0U);
+        throw;
+    }
+}
+
 void Drafter::truncate(std::uint32_t positions) {
     if (positions > positions_) throw std::invalid_argument("DFlash: truncate beyond the context");
+    if (positions == 0U) impl_->first_position = 0U;
+    const auto first = attn_core::mask::block_row_range(positions, config_.block, 0U, config_.window).begin;
+    if (first < impl_->first_position) throw std::invalid_argument("DFlash: truncate needs discarded prompt taps");
     const std::size_t kvw = std::size_t{config_.kv_heads} * config_.head_dim;
+    const auto elements = std::size_t{positions - impl_->first_position} * kvw;
     for (std::uint32_t l = 0; l < config_.layers; ++l) {
-        impl_->keys[l].resize(std::size_t{positions} * kvw);
-        impl_->values[l].resize(std::size_t{positions} * kvw);
+        impl_->keys[l].resize(elements);
+        impl_->values[l].resize(elements);
     }
     positions_ = positions;
 }
@@ -500,13 +524,13 @@ void Drafter::draft(std::uint32_t anchor, std::uint32_t k, Draft& out, Path path
             for (std::uint32_t item = begin; item < end; ++item) {
                 const std::uint32_t r = item / c.heads, hd = item % c.heads, kh = hd / group;
                 const float* qr = &q[std::size_t{r} * qw + std::size_t{hd} * c.head_dim];
-                const std::uint32_t pos = P + r;
-                const std::uint32_t first = c.window && pos >= c.window ? pos - c.window + 1U : 0U;
-                const std::uint32_t ctx = P > first ? P - first : 0U;
+                const auto visible = attn_core::mask::block_row_range(P, R, r, c.window);
+                const std::uint32_t first = visible.begin;
+                const std::uint32_t ctx = P - first, context_offset = first - impl_->first_position;
                 w.resize(std::size_t{ctx} + R);
                 double m = -std::numeric_limits<double>::infinity();
                 for (std::uint32_t j = 0; j < ctx; ++j)
-                    m = std::max(m, w[j] = scale * dot(qr, &ck[std::size_t{first + j} * kvw + std::size_t{kh} * c.head_dim], c.head_dim));
+                    m = std::max(m, w[j] = scale * dot(qr, &ck[std::size_t{context_offset + j} * kvw + std::size_t{kh} * c.head_dim], c.head_dim));
                 for (std::uint32_t j = 0; j < R; ++j)
                     m = std::max(m, w[ctx + j] = scale * dot(qr, &kb[std::size_t{j} * kvw + std::size_t{kh} * c.head_dim], c.head_dim));
                 double sum = 0.0;
@@ -514,7 +538,7 @@ void Drafter::draft(std::uint32_t anchor, std::uint32_t k, Draft& out, Path path
                 float* o = &att[std::size_t{r} * qw + std::size_t{hd} * c.head_dim];
                 std::vector<double> acc(c.head_dim, 0.0);
                 for (std::uint32_t j = 0; j < ctx + R; ++j) {
-                    const float* vr = j < ctx ? &cv[std::size_t{first + j} * kvw + std::size_t{kh} * c.head_dim]
+                    const float* vr = j < ctx ? &cv[std::size_t{context_offset + j} * kvw + std::size_t{kh} * c.head_dim]
                                               : &vb[std::size_t{j - ctx} * kvw + std::size_t{kh} * c.head_dim];
                     for (std::uint32_t d = 0; d < c.head_dim; ++d) acc[d] += w[j] * static_cast<double>(vr[d]);
                 }

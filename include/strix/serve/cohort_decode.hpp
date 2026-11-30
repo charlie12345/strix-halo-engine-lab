@@ -571,6 +571,7 @@ struct CohortConfig {
     // time owed (prompt_share). Diagnostic only: no schedule or bits change.
     bool trace_steps = false;
     // Use the backend's shared verify pass and price equal-width windows.
+    // STRIX_SERVE_UNIFORM_VERIFY_WINDOWS=0/1 overrides the engine value for backends with batched verify.
     bool uniform_verify_windows = false;
     // Drafts on sampled lanes (default on; false = the off switch): a sampled request whose sampler uses COUPLED
     // acceptance (TokenSamplerOptions::acceptance) takes the backend's device drafts when the backend has a drafter
@@ -638,6 +639,9 @@ struct CohortConfig {
     // For a backend whose packed draft rounds use a distinct forward path.
     bool price_mixed_rows = false;
 };
+
+// Resolve the shared startup override for the largest live cohort that may speculate lane by lane.
+[[nodiscard]] std::uint32_t lane_speculation_max_live(std::uint32_t configured);
 
 // Binds a mixed-service policy (prompt_piece.hpp) to a cohort: pieces of the policy's rows beside decoding lanes where
 // the backend's rule cuts a `chunk`-row call, and, where it binds, the policy's prompt share. STRIX_SERVE_PROMPT_SHARE

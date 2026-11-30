@@ -200,7 +200,7 @@ Generado desde [optimizations.json](optimizations.json). El área se deduce del 
 Las "rutas de kernel" son elecciones por kernel: cada una tiene un default exacto y un interruptor `=0` para apagarla.
 Sigue el enlace para ver la ganancia, las precondiciones y el interruptor de apagado. Los defaults van abreviados; el enlace tiene el texto completo.
 
-### Memoria y KV (12)
+### Memoria y KV (13)
 
 | Toggle | Motor | Por defecto | Detalles |
 |---|---|---|---|
@@ -211,6 +211,7 @@ Sigue el enlace para ver la ganancia, las precondiciones y el interruptor de apa
 | `STRIX_SERVE_STARTUP_OVERLAP` | servidor compartido (enlazado: minimax) | on | Arranque del servidor: el trabajo de host que no depende de los pesos del modelo (el fichero del drafter de MiniMax) se lee en su propio hilo junto a la carga de pesos y se recoge donde antes se leía. Mismos bytes; `0` mantiene el arranque en serie. |
 | `STRIX_SERVE_WARMUP` | servidor compartido (enlazado: serve por lotes HIP de qwen; DS41 mantiene su `STRIX_DS41_SERVE_WARM`) | on (`0` mantiene el arranque perezoso) | Arranque del servidor: un prompt sintético del tile de prefill T del serve más un token recorre el camino de petición del propio motor antes de escuchar (sin almacén de prefijos ni borradores), de modo que el scratch de dispositivo de primer uso de la clase de T filas se reserva al arrancar y no en la primera petición. Las peticiones siguientes hacen la misma aritmética (mismos ids); cuesta un prompt de T filas al arrancar. No cubre el crecimiento que depende de posiciones de contexto más allá de T ni las filas por token respaldadas por fichero que no caben en memoria. Si la petición de calentamiento falla (el runner la informa como cualquier petición fallida), el servidor arranca igualmente, en modo perezoso, y la línea de arranque dice FAILED; un fallo del motor durante ella sigue deteniendo el arranque. Activado por defecto; `0` conserva el arranque perezoso. |
 | `STRIX_SERVE_COHORT_WARMUP` | servidor compartido | activado (`0` conserva solo el calentamiento del tile) | Tras calentar el tile, completa prompts sintéticos cortos en hasta ocho slots ya construidos antes de iniciar su decode. Las peticiones usan el borrador habitual de cada slot y se ejecutan con la retención de prefijos desactivada. |
+| `STRIX_SERVE_LAZY_CONTEXT_DRAFT` | cohorte compartida | activado | El borrador de contexto indexa el prompt en su primera ronda. Una petición voraz limitada a un token omite su memoria temporal de borrador. `0` al arrancar restaura la preparación al admitir la petición. |
 | `STRIX_PREFIX_CACHE_DISK` | qwen | ON: joining wherever the prefix cache... | [certified-restart-and-in-flight-joining](engine/serving/prefix-state-cache.md#certified-restart-and-in-flight-joining) |
 | `STRIX_PREFIX_CACHE_DURABLE` | qwen | ON: joining wherever the prefix cache... | [certified-restart-and-in-flight-joining](engine/serving/prefix-state-cache.md#certified-restart-and-in-flight-joining) |
 | `STRIX_PREFIX_CACHE_INFLIGHT` | qwen | ON: joining wherever the prefix cache... | [certified-restart-and-in-flight-joining](engine/serving/prefix-state-cache.md#certified-restart-and-in-flight-joining) |
@@ -252,6 +253,7 @@ Sigue el enlace para ver la ganancia, las precondiciones y el interruptor de apa
 | `STRIX_GLM_PF_KDA_PACK` | glm | 0 | [glm-pf-kda-pack](optimizations.md#glm-pf-kda-pack) |
 | `STRIX_GLM_PF_KDA_WMMA` | glm | on in FAST prefill (STRIX_GLM_PF_WMMA=1); off in exact mode | [glm-pf-kda-wmma](optimizations.md#glm-pf-kda-wmma) |
 | `STRIX_GLM_PF_ROUTER_WMMA=1` | glm | desactivado | FAST opcional `glm-pf-router-wmma-v1`: logits del router de prefill (288 x 4096) en el núcleo denso FP16 WMMA compartido, D::route sin cambios. Pasa la puerta frente al exacto (8K chat/code/json KL 0,0041 / 0,0003 / 0,0002) pero no gana pared en el par TP2: el router corre durante el intercambio del estado oculto (traza: solapado por completo con `copy_publish_kernel` y esperas de stream), así que sigue desactivado. Ambos ranks deben coincidir. |
+| `STRIX_GLM_PF_KV_TILE` | glm | off | [glm-pf-kv-tile](optimizations.md#glm-pf-kv-tile) |
 | `STRIX_GLM_PF_MLA_WMMA` | glm | activo en prefill FAST (STRIX_GLM_PF_WMMA=1); inactivo en modo exacto | [glm-pf-mla-wmma](optimizations.md#glm-pf-mla-wmma) |
 | `STRIX_GLM_PF_MLA_OB16` | glm | activo cuando corre el GEMM out MLA en WMMA (mismos bits); 0 = o-bar FP32 | [glm-pf-mla-wmma](optimizations.md#glm-pf-mla-wmma) |
 | `STRIX_GLM_PF_TOPK_OVERLAP` | glm | apagado; 1 = diagnóstico: en cada llamada flash FAST, tamaños de listas top-k frente a la unión de pares / cuartetos / octetos de filas alineadas (prefijo denso y filas dispersas), sincroniza el stream (no para medir tiempos), mismos bits | [glm-pf-mla-wmma](optimizations.md#glm-pf-mla-wmma) |

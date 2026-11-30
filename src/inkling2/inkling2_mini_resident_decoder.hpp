@@ -495,6 +495,8 @@ public:
     [[nodiscard]] std::uint32_t prefill_route_class(std::uint64_t rows, std::uint64_t positions = 0U) const {
         return mini_group_route_class(rows) | (prompt_integer_rows_ && prompt_integer_rows_(rows, positions) ? 2U : 0U);
     }
+    void set_group_refuse_draft_taps(bool refuse) noexcept { group_refuse_draft_taps_ = refuse; }
+
     [[nodiscard]] serve::PrefillGroupCapacity prefill_group_capacity() const noexcept {
         serve::PrefillGroupCapacity capacity;
         if (const char* why = group_refusal()) {
@@ -1937,9 +1939,8 @@ private:
         facts.compact_prompt_weights = backend_.lowbit_applies(MiniAppendKind::prefill, kMiniGroupSoloRows + 1U);
         facts.integer_class = backend_.prefill_iu4_selected() || backend_.moe_w4a4_bound();
         facts.narrow_expert_image = weight_plan_.narrow_bytes() != 0U;
-        // Grouped prefill marks slot zero's tap plane stale. Allow this route
-        // with captured DSpark taps when explicitly requested.
-        facts.draft_taps = !draft_taps_.span().empty() && envcfg::flag("STRIX_INKLING_GROUP_TAPS_REFUSE", true);
+        facts.draft_taps = !draft_taps_.span().empty() &&
+            (group_refuse_draft_taps_ ? *group_refuse_draft_taps_ : envcfg::flag("STRIX_INKLING_GROUP_TAPS_REFUSE", true));
         return mini_group_refusal(facts);
     }
 
@@ -2023,6 +2024,7 @@ private:
     std::vector<unsigned> pass_ids_;    // decode_slots input snapshot
     std::vector<unsigned> pass_picks_;  // decode_slots picks, published after the last pass
     std::optional<mini_gpu::Buffer<float>> group_heads_;  // the last row of each member of the last prompt group
+    std::optional<bool> group_refuse_draft_taps_;  // resolved at HIP server load
     bool served_cli_route_;             // served route lever, fixed at construction (admits_served_route)
     [[maybe_unused]] bool explicit_packed_cohort_;  // HIP decode form independent of prefill
     std::function<bool(std::uint64_t, std::uint64_t)> prompt_integer_rows_;  // set_prompt_integer_rows (empty: no integer class)

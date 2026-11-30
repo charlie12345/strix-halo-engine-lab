@@ -30,6 +30,9 @@
 #include "glm/engine/glm_fast_moe.hpp"
 #include "glm/engine/glm_fast_i4_defaults.hpp"
 #include "glm/engine/glm_fast_i4_pack.hpp"
+#include "glm/engine/glm_sp4_attn.hpp"
+#include "strix/env_flags.hpp"
+#include "strix/weight/lowbit_pack.hpp"
 #include "core/host_free_memory.hpp"
 #include "core/hip_bf16_embedding_rows.hpp"
 #include "core/pointwise.hpp"
@@ -39,6 +42,7 @@
 #include "core/iu4.hpp"
 #include "core/null_perturb.hpp"
 #include "moe_core/int4_layer_policy.hpp"
+#include "glm/prefill/glm_pf_aux.hpp"
 #include "moe_core/route_tap_hip.hpp"
 #include "glm/prefill/glm_pf_exact_moe.hpp"
 #include "glm/prefill/glm_pf_wmma.hpp"
@@ -70,6 +74,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <map>
@@ -592,6 +597,16 @@ struct Engine::Impl {
     bool pf_installed = false;  // pf came from Engine::set_prefill (not the default reference path)
     std::vector<LayerW> layers;
     std::uint16_t* embed = nullptr;
+    // STRIX_GLM_DECODE_SP4 (glm_sp4_attn.hpp): the SP4 image of this rank's attention slices (decode rows of the fast seam
+    // read it; every Linear::sp4 points into it), placed after the load, beside the trellis image.
+    struct Sp4Arena {
+        void* ptr = nullptr;
+        Sp4Arena() = default;
+        Sp4Arena(const Sp4Arena&) = delete;
+        Sp4Arena& operator=(const Sp4Arena&) = delete;
+        ~Sp4Arena() { if (ptr != nullptr) (void)hipFree(ptr); }
+    } sp4_arena;
+    bool sp4_attn_on = false;
     // Provided embedding rows (Engine::set_embed_rows): the splice of the next prefill call, the part inside the chunk
     // in progress and the device staging of one chunk's rows (sized in set_embed_rows, never during a prefill).
     strix::session::EmbedSplice embed_next, embed_chunk;
@@ -918,6 +933,91 @@ struct Engine::Impl {
             h.base = static_cast<float*>(lib.upload_rows(n + "base"));
             h.scale = static_cast<float*>(lib.upload_rows(n + "scale"));
         }
+    }
+    // STRIX_GLM_DECODE_SP4: place this rank's slices of the transcoded SP4 pack beside the trellis image and bind them to the
+    // attention linears. Declines to the trellis incumbent, with a receipt line, whenever the pack is absent, not the pinned
+    // one, lacks a tensor in the expected geometry or the device has no room for it; nothing is half bound. Runs after the
+    // planned load (its parity check covers the trellis allocations only).
+    void bind_sp4_decode() {
+        namespace sa = strix::glm::sp4attn;
+        namespace w = strix::weight;
+        const char* lever = strix::envcfg::text("STRIX_GLM_DECODE_SP4");
+        const auto want = sa::parse_request(lever != nullptr ? lever : "");
+        if (!want.any()) return;
+        const char* baseline_env = strix::envcfg::text("STRIX_GLM_BASELINE");
+        const bool baseline = baseline_env != nullptr && std::string(baseline_env) == "1";
+        const sa::Dims d{kHidden, kKdaQkv, kQLora, kKvLora, std::uint64_t{kMlaHeads} * kMlaDim, std::uint64_t{kIdxHeads} * kIdxDim, opt.layers, opt.world};
+        const char* pe = strix::envcfg::text("STRIX_GLM_SP4_PACK");
+        const std::string path = pe != nullptr && *pe != '\0' ? std::string(pe) : opt.model_dir + "/glm-attn.sp4t.pack";
+        const char* pin_env = strix::envcfg::text("STRIX_GLM_SP4_PACK_ID");
+        const std::string pin = pin_env != nullptr ? pin_env : "";
+        // The shared rank-pack rule (strix/weight/sp4_rank_pack.hpp): this rank's needs, the pack facts, one decision.
+        const auto needs = sa::needs(want, opt.rank, d, kP);
+        w::LowbitPack pk;
+        std::error_code ec;
+        const bool exists = std::filesystem::exists(path, ec);
+        const bool opened = exists && static_cast<bool>(w::LowbitPack::inspect(path, pk));
+        const sa::PackFacts f = w::sp4_rank::pack_facts(exists, opened, pk, pin, needs, w::kSP4TWeightStorage);
+        const std::string id_hex = opened ? sa::hex(pk.identity()) : std::string{};
+        const sa::Outcome outcome = sa::decide(want, attn_tierb, baseline, f);
+        if (outcome != sa::Outcome::on) {
+            std::printf("rank %u: decode-sp4 %s (pack %s)\n", opt.rank, sa::outcome_text(outcome, baseline), path.c_str());
+            std::fflush(stdout);
+            return;
+        }
+        const std::uint64_t bytes = w::sp4_rank::arena_bytes(needs);
+        if (hipMalloc(&sp4_arena.ptr, bytes) != hipSuccess) {
+            (void)hipGetLastError();
+            sp4_arena.ptr = nullptr;
+            std::printf("rank %u: decode-sp4 declined: no device memory for the %.3f GiB SP4 image (pack %s)\n", opt.rank,
+                        static_cast<double>(bytes) / 1073741824.0, path.c_str());
+            std::fflush(stdout);
+            return;
+        }
+        std::uint64_t at = 0;
+        std::size_t next = 0;  // needs are placed in their order (layer by layer, see sa::needs)
+        std::string mapped_name;
+        w::MappedBytes mb;
+        const auto place = [&](unsigned layer, sa::Site s) {
+            const auto& need = needs.at(next++);
+            if (need.tensor != sa::tensor_name(kP, layer, s) || need.cut.first != sa::cut_of(s, opt.rank, d).first)
+                throw std::logic_error("decode sp4: placement order differs from the needs");
+            const auto* e = pk.entry(need.tensor);
+            if (need.tensor != mapped_name) {  // q, k, v of a KDA layer are three cuts of one tensor
+                if (const auto st = pk.map_tensor(need.tensor, mb); !st)
+                    throw std::runtime_error("decode sp4: cannot read " + need.tensor + ": " + st.detail);
+                mapped_name = need.tensor;
+            }
+            const std::span<const std::uint8_t> whole(reinterpret_cast<const std::uint8_t*>(mb.bytes.data()), mb.bytes.size());
+            std::vector<std::uint8_t> gathered;
+            const auto slice_bytes = w::sp4_rank::materialize(need.cut, whole, gathered);
+            auto* dst = static_cast<std::uint8_t*>(sp4_arena.ptr) + at;
+            hip_ok(hipMemcpy(dst, slice_bytes.data(), slice_bytes.size(), hipMemcpyHostToDevice), "decode sp4 upload");
+            at += (slice_bytes.size() + 255U) & ~std::uint64_t{255};
+            return w::ResidentMatrixView{std::span<const std::uint8_t>(dst, slice_bytes.size()), w::kSP4TWeightStorage, need.cut.slice_rows(),
+                                         need.cut.slice_columns(), w::sp4_slice::row_bytes(need.cut.slice_columns()), false,
+                                         static_cast<std::int32_t>(e->sp_header->base)};
+        };
+        for (unsigned L = 0; L < opt.layers; ++L) {
+            auto& lw = layers.at(L);
+            if (lw.kda != sa::is_kda_layer(L, opt.layers)) throw std::logic_error("decode sp4: layer kind differs from the attention pattern");
+            if (lw.kda) {
+                lw.kdaw.qkv[0].sp4 = place(L, sa::Site::qkv_q);
+                lw.kdaw.qkv[1].sp4 = place(L, sa::Site::qkv_k);
+                lw.kdaw.qkv[2].sp4 = place(L, sa::Site::qkv_v);
+                lw.kdaw.o.sp4 = place(L, sa::Site::kda_o);
+            } else {
+                lw.dsaw.q_a.sp4 = place(L, sa::Site::q_a);
+                lw.dsaw.kv_a.sp4 = place(L, sa::Site::kv_a);
+                lw.dsaw.wq_b.sp4 = place(L, sa::Site::wq_b);
+                lw.dsaw.q_b.sp4 = place(L, sa::Site::q_b);
+                lw.dsaw.o.sp4 = place(L, sa::Site::dsa_o);
+            }
+        }
+        sp4_attn_on = true;
+        std::printf("rank %u: decode-sp4 on (attention; pack %s, identity %s, +%.3f GiB resident next to the trellis image)\n", opt.rank,
+                    path.c_str(), id_hex.c_str(), static_cast<double>(at) / 1073741824.0);
+        std::fflush(stdout);
     }
     void load_dsa(LayerW& w, const std::string& a) {
         const std::uint64_t r = opt.rank, H = mla_heads;
@@ -1611,6 +1711,7 @@ struct Engine::Impl {
         // the plan-derived device limit covers the load only: later owners (prefill path, strix workspaces) admit their own
         // allocations; the RAM headroom / swap / PSI / RSS thresholds stay on
         if (load_limit) monitor->set_max_gtt_used(0);
+        bind_sp4_decode();
         monitor->phase("ready");
         loaded = true;
         if (make_prefill || (pf_installed && pf)) vote_prefill_install([&] {
@@ -2122,6 +2223,8 @@ struct Engine::Impl {
         hip_ok(hipStreamSynchronize(stream), "seqpar entry");
         if (!seqpar_xch) throw std::logic_error("glm seqpar: channel must be admitted by set_prefill before execution");
         const bool fuse = opt.pf_pipeline == 2 && glm::pf::hc_expand_norm_enabled();
+        const bool joint_moe = tiles == 2 && glm::pf::aux::enabled("STRIX_GLM_PF_JOINT_MOE") &&
+                               !pf->moe_by_row();
         float* const sp_xn = seqpar_xch->normalized(); // coherent direct AG consumer
         const bool mixnorm = glm::pf::hc_mix_norm_enabled();
         std::array<bool, 2>& normed = seqpar_normed;
@@ -2267,11 +2370,24 @@ struct Engine::Impl {
                 post(0);
                 pre(0, w.hc_ffn, w.post_norm);
                 start_rs(1); // attention B overlaps FFN A, after its AG
-                consume_column(0, w, true);
-                post(1);
-                pre(1, w.hc_ffn, w.post_norm);
-                start_rs(0); // FFN A overlaps FFN B, after its AG
-                consume_column(1, w, true);
+                if (joint_moe && w.moe) {
+                    post(1);
+                    pre(1, w.hc_ffn, w.post_norm);
+                    const auto compute = seqpar_xch->compute(0);
+                    seqpar_xch->finish(0, compute);
+                    seqpar_xch->finish(1, compute);
+                    column_range(0, w, true, {0, R}, xfer::seqpar_moe_piece(R, 0).count);
+                    // B's next producer is on queue 1. Join the grouped column
+                    // write before publishing its half; A is already on queue 0.
+                    seqpar_xch->column_begin(1);
+                    start_rs(0);
+                } else {
+                    consume_column(0, w, true);
+                    post(1);
+                    pre(1, w.hc_ffn, w.post_norm);
+                    start_rs(0); // FFN A overlaps FFN B, after its AG
+                    consume_column(1, w, true);
+                }
                 post(0);
                 // Defer B's RS until AFTER next-layer AG A, so that a side
                 // stream RX wait cannot sit in front of A's next column call.
@@ -2931,12 +3047,10 @@ struct Engine::Impl {
                    std::uint64_t pos0, bool pfc, const strix::session::EmbedSplice* embeds = nullptr) {
         const auto R = static_cast<unsigned>(tokens.size());
         select_exchange(pfc ? ForwardKind::Prefill : ForwardKind::Mtp, R);
-        LayerW& w = layers.back();
         // Keep asynchronous metadata uploads alive through the caller's head/flag synchronization.
         mtp_slots.assign(R, slot);
         mtp_positions.resize(R);
         mtp_rows.resize(R);
-        auto& sl = mtp_slots;
         auto& ps = mtp_positions;
         auto& rows = mtp_rows;
         for (unsigned j = 0; j < R; ++j) {
@@ -2944,11 +3058,18 @@ struct Engine::Impl {
             ps[j] = pos0 + j;
             rows[j] = Row{slot, tokens[j], pos0 + j};
         }
+        mtp_cache_rows(h, tokens, pfc, embeds);
+    }
+
+    void mtp_cache_rows(const float* h, std::span<const std::uint32_t> tokens, bool pfc,
+                        const strix::session::EmbedSplice* embeds = nullptr) {
+        const auto R = static_cast<unsigned>(tokens.size());
+        LayerW& w = layers.back();
         hip_ok(hipMemsetAsync(mtp_flag, 0, 4, stream), "mtp flag");
         hip_ok(hipMemcpyAsync(tok_d, tokens.data(), R * 4, hipMemcpyHostToDevice, stream), "mtp tokens");
-        hip_ok(hipMemcpyAsync(slot_d, sl.data(), R * 4, hipMemcpyHostToDevice, stream), "mtp slots");
-        hip_ok(hipMemcpyAsync(pos_d, ps.data(), R * 8, hipMemcpyHostToDevice, stream), "mtp pos");
-        const CallCtx c{&lib, rows, slot_d, pos_d, mtp_flag, stream, !pfc, nullptr};
+        hip_ok(hipMemcpyAsync(slot_d, mtp_slots.data(), R * 4, hipMemcpyHostToDevice, stream), "mtp slots");
+        hip_ok(hipMemcpyAsync(pos_d, mtp_positions.data(), R * 8, hipMemcpyHostToDevice, stream), "mtp pos");
+        const CallCtx c{&lib, mtp_rows, slot_d, pos_d, mtp_flag, stream, !pfc, nullptr};
         STRIX_HIP_LAUNCH(Rdna3Layout, core::bf16_embedding_device_rows_kernel<kHidden, 1><<<dim3(kHidden / 256, R), 256, 0, stream>>>(embed, tok_d, m_e));
         if (embeds != nullptr && !embeds->empty()) splice_embed_rows(*embeds, m_e, 1U, R, false);  // every rank holds all drafter rows
         D::GlmNorm::run(m_e, w.enorm, D::WType::BF16, kHidden, kEps, m_en, R, stream);
@@ -3024,6 +3145,93 @@ struct Engine::Impl {
         }
         // the argmax logit equals the merged max M, so its probability is exp(M - M) / Z = 1 / Z
         out.confidence = ctl.mtp_sum > 0.0F ? 1.0F / ctl.mtp_sum : 0.0F;
+        return out;
+    }
+
+    std::vector<Engine::MtpOut> mtp_batch(std::span<const Engine::MtpWindow> windows,
+                                         std::span<Exchange::MergeCtl> controls) {
+        if (!opt.mtp || layers.empty() || !layers.back().mtp || final_norm == nullptr)
+            throw std::logic_error("mtp batch requires the drafter layer and head");
+        if (windows.size() < 2 || windows.size() != controls.size())
+            throw std::invalid_argument("mtp batch: windows / controls");
+        constexpr unsigned max_rows = 8;
+        std::array<std::uint32_t, max_rows> tokens{}, id{};
+        std::array<float, max_rows> v{};
+        std::array<std::array<float, 2>, max_rows> mz{};
+        std::array<unsigned, max_rows> ends{};
+        unsigned R = 0;
+        for (std::size_t i = 0; i < windows.size(); ++i) {
+            const auto& w = windows[i];
+            if (w.tokens.empty() || w.tokens.size() > max_rows - R || !w.hidden ||
+                w.slot >= opt.slots || (i && w.slot <= windows[i - 1].slot) ||
+                w.pos >= opt.capacity || w.tokens.size() > opt.capacity - w.pos || no_mtp.at(w.slot))
+                throw std::invalid_argument("mtp batch: invalid slot, position or width");
+            for (const auto t : w.tokens) {
+                if (t >= kVocab) throw std::out_of_range("token id");
+                tokens[R++] = t;
+            }
+            ends[i] = R;
+        }
+        select_exchange(ForwardKind::Mtp, R);
+        mtp_slots.resize(R);
+        mtp_positions.resize(R);
+        mtp_rows.resize(R);
+        unsigned begin = 0;
+        for (std::size_t i = 0; i < windows.size(); ++i) {
+            const auto& w = windows[i];
+            const auto n = ends[i] - begin;
+            // m_h is free at entry. Its gathered input is consumed by hnorm
+            // before the same arena receives the drafter's output.
+            hip_ok(hipMemcpyAsync(m_h + std::size_t{begin} * kHidden, w.hidden,
+                                  std::size_t{n} * kHidden * sizeof(float), hipMemcpyDeviceToDevice, stream), "mtp gather hidden");
+            for (unsigned j = 0; j < n; ++j) {
+                const unsigned r = begin + j;
+                mtp_slots[r] = w.slot;
+                mtp_positions[r] = w.pos + j;
+                mtp_rows[r] = Row{w.slot, tokens[r], w.pos + j};
+            }
+            begin = ends[i];
+        }
+        mtp_cache_rows(m_h, std::span(tokens).first(R), false);
+        lib.run(head, m_h, logits, R, stream);
+        D::argmax(logits, vocab_n, vocab0, amv, ami, mtp_flag, R, stream);
+        begin = 0;
+        for (std::size_t i = 0; i < windows.size(); ++i) {
+            const auto n = ends[i] - begin;
+            hip_ok(hipMemcpyAsync(m_hs + std::size_t{windows[i].slot} * max_rows * kHidden,
+                                  m_h + std::size_t{begin} * kHidden, std::size_t{n} * kHidden * sizeof(float),
+                                  hipMemcpyDeviceToDevice, stream), "mtp scatter hidden");
+            STRIX_HIP_LAUNCH(Rdna3Layout, lse_kernel<<<1, 256, 0, stream>>>(
+                logits + std::size_t{ends[i] - 1} * vocab_n, vocab_n, m_mz));
+            hip_ok(hipGetLastError(), "mtp batch lse");
+            hip_ok(hipMemcpyAsync(mz[i].data(), m_mz, sizeof(mz[i]), hipMemcpyDeviceToHost, stream), "mtp batch mz");
+            begin = ends[i];
+        }
+        unsigned f = 0;
+        hip_ok(hipMemcpyAsync(v.data(), amv, R * 4, hipMemcpyDeviceToHost, stream), "mtp batch v");
+        hip_ok(hipMemcpyAsync(id.data(), ami, R * 4, hipMemcpyDeviceToHost, stream), "mtp batch id");
+        hip_ok(hipMemcpyAsync(&f, mtp_flag, 4, hipMemcpyDeviceToHost, stream), "mtp batch flag");
+        hip_ok(hipStreamSynchronize(stream), "mtp batch sync");
+        std::vector<Engine::MtpOut> out(windows.size());
+        begin = 0;
+        for (std::size_t i = 0; i < windows.size(); ++i) {
+            std::array<Exchange::MergeRow, max_rows> m{};
+            const unsigned n = ends[i] - begin;
+            for (unsigned j = 0; j < n; ++j) m[j] = {v[begin + j], id[begin + j], f};
+            auto& ctl = controls[i];
+            ctl.replay_flag = 0;
+            ctl.mtp_max = mz[i][0];
+            ctl.mtp_sum = mz[i][1];
+            xch->merge(m.data(), n, ctl, stream);
+            for (unsigned j = 0; j < n; ++j) {
+                out[i].id.push_back(m[j].id);
+                // The drafter uses a batch-wide fault flag. Clear the offers
+                // for all its slots on either rank; the target is already verified.
+                out[i].flagged = out[i].flagged || m[j].flag != 0;
+            }
+            out[i].confidence = ctl.mtp_sum > 0.0F ? 1.0F / ctl.mtp_sum : 0.0F;
+            begin = ends[i];
+        }
         return out;
     }
 
@@ -3421,6 +3629,9 @@ const float* Engine::mtp_hidden(std::uint32_t slot) const {
 }
 Engine::VerifyOut Engine::verify_multi(std::span<const Row> rows, Exchange::MergeCtl& ctl) { return impl_->verify_multi(rows, ctl); }
 bool Engine::verify_multi_supported() const { return impl_->verify_multi_supported(); }
+std::vector<Engine::MtpOut> Engine::mtp_batch(std::span<const MtpWindow> windows, std::span<Exchange::MergeCtl> controls) {
+    return impl_->mtp_batch(windows, controls);
+}
 std::vector<float> Engine::gate_residual(std::span<const std::uint32_t> tokens, unsigned layers, bool) {
     return impl_->gate_residual(tokens, layers);
 }

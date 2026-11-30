@@ -271,22 +271,24 @@ struct PosEngine {
     Cfg cfg;
     std::vector<KvWrite> writes;
     std::vector<std::pair<unsigned, unsigned>> full_calls;  // (pos0, rows) of every mtp_forward
+    unsigned head_calls = 0;
     std::vector<float> out_h;
     std::vector<std::uint32_t> out_top;
     const Cfg& config() const { return cfg; }
     void log(const std::uint32_t* t, const float* hidden, unsigned rows, unsigned pos0) {
         for (unsigned r = 0; r < rows; ++r) writes.push_back({pos0 + r, t[r], hidden[r * kH]});
     }
-    FakeMtpOut mtp_forward(const std::uint32_t* t, const float* hidden, unsigned rows, unsigned pos0, bool) {
+    FakeMtpOut mtp_forward(const std::uint32_t* t, const float* hidden, unsigned rows, unsigned pos0, bool want_top) {
         log(t, hidden, rows, pos0);
         full_calls.emplace_back(pos0, rows);
+        head_calls += want_top ? 1U : 0U;
         out_h.assign(rows * kH, 0.0F);
         out_top.assign(rows, 0);
         for (unsigned r = 0; r < rows; ++r) {
             out_h[r * kH] = 2000.0F + float(pos0 + r) + 0.25F * float(t[r] % 4U);
             out_top[r] = 7000U + 3U * (pos0 + r) + t[r] % 5U;
         }
-        return {out_top.data(), out_h.data(), out_h.data()};
+        return {want_top ? out_top.data() : nullptr, out_h.data(), out_h.data()};
     }
     void read_top(const FakeRows& o, unsigned rows, std::uint32_t* host) const { std::memcpy(host, o.top, rows * 4U); }
 };
@@ -295,6 +297,14 @@ struct PosKvEngine : PosEngine {
     void mtp_kv(const std::uint32_t* t, const float* hidden, unsigned rows, unsigned pos0) {
         log(t, hidden, rows, pos0);
         kv_rows += rows;
+    }
+};
+struct PosRowsEngine : PosEngine {
+    using PosEngine::mtp_forward;
+    FakeMtpOut mtp_forward(const std::uint32_t* t, const float* hidden, unsigned rows, unsigned pos0,
+                           bool want_top, unsigned outputs) {
+        MC_CHECK(outputs == static_cast<unsigned>(want_top), "the narrowed MTP pass reads at most one row");
+        return PosEngine::mtp_forward(t, hidden, rows, pos0, want_top);
     }
 };
 struct PosDev {
@@ -310,13 +320,14 @@ struct FeedResult {
     std::vector<std::uint32_t> drafts;
     std::uint64_t rows = 0, kv_calls = 0, calls = 0;
     std::uint64_t calls0 = 0, kv0 = 0, rows0 = 0;  // after the prompt, before the first draft (the exe's spec[] snapshot)
+    unsigned heads0 = 0;
 };
 // P prompt rows fed as windows of `win` rows (win = 0: one observe_prefill of all rows = prefill_big), then a draft of 4,
 // one accept of 3 rows and a second draft (decode catch-up after the prompt).
 template <class Eng>
-FeedResult feed(unsigned P, unsigned win, bool kv) {
+FeedResult feed(unsigned P, unsigned win, bool kv, unsigned chunk = 3U, unsigned ring = 8U) {
     Eng e;
-    sp::MtpChain<Eng, PosDev> chain(e, false, 3, 8);  // chunk 3 rows, ring 8: many forced flushes over the prompt
+    sp::MtpChain<Eng, PosDev> chain(e, false, chunk, ring);
     chain.set_kv_catchup(kv);
     std::vector<std::uint32_t> prompt(P);
     std::vector<float> hid(std::size_t(P) * kH, 0.0F);
@@ -341,6 +352,7 @@ FeedResult feed(unsigned P, unsigned win, bool kv) {
     res.calls0 = chain.calls();
     res.kv0 = chain.kv_calls();
     res.rows0 = chain.rows();
+    res.heads0 = e.head_calls;
     std::vector<std::uint32_t> out;
     chain.draft({}, 4, out);
     res.drafts = out;
@@ -471,6 +483,17 @@ void round_drafts_equal_lane_drafts() {
     std::printf("mtp round: drafts equal per lane over 4 rounds, %u passes\n", round_e.passes);
 }
 int main() {
+    for (const auto rows : {128U, 512U, 1024U, 2048U, 4096U}) {
+        const auto full = feed<PosEngine>(rows, 64U, false, 16U, 512U);
+        const auto kv = feed<PosKvEngine>(rows, 64U, true, 16U, 512U);
+        const auto narrowed = feed<PosRowsEngine>(rows, 64U, true, 16U, 512U);
+        const auto flushed = ((rows - 1U) / 512U) * 512U;
+        MC_CHECK(full.rows0 == flushed && full.calls0 == flushed / 16U && full.heads0 == 0U && narrowed.heads0 == 0U,
+                 "prompt %u: only committed rows, no draft head before the first draft", rows);
+        MC_CHECK(full.writes == kv.writes && full.drafts == kv.drafts &&
+                 narrowed.writes == kv.writes && narrowed.drafts == kv.drafts,
+                 "prompt %u: forced flushes preserve every K/V input and draft", rows);
+    }
     round_drafts_equal_lane_drafts();
     joined_residual_chain();
     FakeEngine e;
@@ -710,6 +733,38 @@ int main() {
         cr.set_device_feed(false);
         cr.draft({}, 2, out);
         MC_CHECK(cr.runner_ups().empty(), "host-fed draft: no runner-ups");
+    }
+    {  // Every forced prefill chunk can wait, with the same frontier, inputs and output-bearing tail.
+        for (const unsigned count : {9U, 16U, 17U, 24U, 25U}) {
+            FakeEngine eager, lazy;
+            sp::MtpChain<FakeEngine, HostDev> baseline(eager, false, 4, 8), deferred(lazy, false, 4, 8);
+            std::vector<std::uint32_t> tokens(count);
+            std::vector<float> hidden(count * kH);
+            for (unsigned i = 0; i < count; ++i) {
+                tokens[i] = i + 100;
+                hidden[i * kH] = float(i + 1);
+            }
+            MC_CHECK(deferred.defer_prompt(count), "prompt fits staging");
+            for (auto* c : {&baseline, &deferred}) {
+                c->observe_prefill({nullptr, hidden.data(), nullptr}, count - 1, tokens.data(), tokens.back());
+                c->observe_prefill({nullptr, hidden.data() + (count - 1) * kH, nullptr}, 1, &tokens.back(), 333);
+                MC_CHECK(c->mtp_position() == count, "complete teacher frontier");
+            }
+            MC_CHECK(!eager.calls.empty() && lazy.calls.empty(), "only eager runs during prefill");
+            deferred.settle_prompt();
+            deferred.settle_prompt();
+            MC_CHECK(lazy.calls.size() == eager.calls.size(), "replay forced chunks once");
+            std::vector<std::uint32_t> eager_ids, lazy_ids;
+            baseline.draft({}, 3, eager_ids);
+            deferred.draft({}, 3, lazy_ids);
+            MC_CHECK(eager_ids == lazy_ids && eager.calls.size() == lazy.calls.size(), "replay proposals");
+            for (std::size_t i = 0; i < eager.calls.size(); ++i) {
+                const auto& a = eager.calls[i];
+                const auto& b = lazy.calls[i];
+                MC_CHECK(a.tokens == b.tokens && a.hidden0 == b.hidden0 && a.pos0 == b.pos0 &&
+                         a.want_top == b.want_top, "replay contents and call boundaries at %zu", i);
+            }
+        }
     }
     std::puts("spec_mtp_chain_tests: PASS");
     return 0;

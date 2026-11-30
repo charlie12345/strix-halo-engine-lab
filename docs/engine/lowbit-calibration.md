@@ -184,7 +184,7 @@ that prediction. Tier qualification uses the gate's null, class and window rules
 The calibration integration adds rank-local moment joins through `--moments-peer`
 and `--eval-peer`, optional value/output folding through `--fold-vo` and identity
 inspection with `--pack-identity`. MiniMax can collect output-projection moments
-on both ranks and use `STRIX_MM_ROUTES_OUT` and `STRIX_MM_ROUTES_IN` for gate v2
+on both ranks and use `STRIX_MOE_ROUTES_OUT` and `STRIX_MOE_ROUTES_IN` for gate v2
 route record and replay. Packs with experts that receive no calibration rows can
 request `--unrouted rtn` and carry no proxy score for those matrices. Use full
 evaluation moments or model evaluation for error-feedback packs.

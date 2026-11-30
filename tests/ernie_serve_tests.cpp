@@ -71,9 +71,16 @@ void shell_tests(const std::filesystem::path& root) {
     const auto family = invoke({"serve", "--registry-root", r, "--model", model, "--family-inspect", "--", "--max-tokens", "512",
                                 "--rank", "0", "--model", "/rank0"}, host);
     check(family.code == 0 && contains(family.out, "\"max_tokens\":{\"value\":512,\"origin\":\"cli\"}") &&
+              contains(family.out, "\"http_slots\":{\"value\":8,\"origin\":\"builtin\"}") &&
               contains(family.out, "\"draft\":{\"value\":\"auto\",\"origin\":\"model\"}") &&
               contains(family.out, "\"context_positions\":16384") && contains(family.out, "\"model\":{\"value\":\"/rank0\",\"origin\":\"cli\"}"),
           "family-inspect: " + family.out + family.error);
+    const auto serial = e::parse_options(std::vector<std::string>{"--slots", "1", "--no-mtp"});
+    const auto serial_config = e::effective_config(serial).dump();
+    check(contains(serial_config, "\"http_slots\":{\"value\":1,\"origin\":\"cli\"}") &&
+          contains(serial_config, "\"draft\":{\"value\":\"off\",\"origin\":\"cli-opt-out\"}"), "explicit single-slot plan");
+    const auto long_context = e::parse_options(std::vector<std::string>{"--ctx", "65536"});
+    check(long_context.slots == 1U, "long contexts keep the original per-rank memory bound");
     const auto help = invoke({"serve", "--registry-root", r, "--model", model, "--", "--help"}, host);
     check(help.code == 0 && help.out == e::usage(), "family --help");
     const auto bad = invoke({"serve", "--registry-root", r, "--model", model, "--", "--bogus"}, host);

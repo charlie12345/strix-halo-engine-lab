@@ -16,6 +16,7 @@
 #include "glm/serve/glm_serve_import.hpp"
 #include "strix/serve/engine.hpp"
 #include "strix/serve/prefill_interleave.hpp"
+#include "strix/serve/row_budget.hpp"
 #include "strix/spec/arm_selector.hpp"
 #include "strix/spec/drafting.hpp"
 #include "strix/session/prefill_session.hpp"
@@ -160,6 +161,7 @@ struct LeadConfig {
     // out without any draft, the cycle is a plain step (no drafter calls); the drafters are re-seeded (one anchor-only
     // window cycle with catch-ups) when the slot count changes or after `g2_retry` plain steps.
     bool g2 = false;
+    bool g2_sparse = false;   // allow drafts for a subset of the active slots when rows are tight
     bool spec_lookup = false;  // shared lookup and arm selection per greedy batch lane
     unsigned kmax = 3;
     unsigned g2_retry = 16;
@@ -1333,7 +1335,7 @@ private:
     void g2_cycle() {
         if (mtp_slot_ >= 0) leave();
         const auto n = decoding_count();
-        if (n * 2 > kMaxRows) {  // no room for a draft per window
+        if (strix::serve::cohort_draft_rows(n, kMaxRows, !cfg_.g2_sparse) == 0) {
             g2_last_n_ = n;
             return g2_plain_step();
         }

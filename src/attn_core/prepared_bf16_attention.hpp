@@ -43,10 +43,11 @@ struct PreparedBf16Cache {
 // All rows visible to the chunk must be resident before launch. Align Q, K, V,
 // zero padding and any Split-K workspace to 16 bytes.
 template <unsigned Dim, unsigned Group, bool WithBias, bool WithSink, unsigned Split = 1, unsigned Positions = 16,
-          bool Bidirectional = false, bool Fp16QueryTwo = false>
+          bool Bidirectional = false, bool Fp16QueryTwo = false, bool RowWindow = false>
 struct PreparedBf16Policy {
     static_assert(Dim > 0 && Group > 0 && Positions > 0);
     static_assert(!Bidirectional || (!WithBias && !WithSink));
+    static_assert(!RowWindow || Bidirectional);
     using Args = PreparedBf16Args;
     using Shape = dense::Shape<Dim, Group, Split, Positions>;
     static constexpr auto kOp = Fp16QueryTwo ? tile::Operand::f16 : tile::Operand::bf16;
@@ -76,7 +77,11 @@ struct PreparedBf16Policy {
     __device__ static unsigned position(const Args& a) { return a.first_position; }
     __device__ static unsigned window(const Args& a) { return a.window; }
     __host__ __device__ static mask::Range key_range(const Args& a) requires(Bidirectional) {
-        return mask::block_range(a.first_position, a.rows, a.window);
+        if constexpr (RowWindow) return mask::block_row_range(a.first_position, a.rows, 0U, a.window);
+        else return mask::block_range(a.first_position, a.rows, a.window);
+    }
+    __device__ static mask::Range row_key_range(const Args& a, unsigned row) requires(RowWindow) {
+        return mask::block_row_range(a.first_position, a.rows, row, a.window);
     }
     __device__ static unsigned* failure(const Args& a) { return a.failure; }
     __device__ static const float* query(const Args& a, unsigned row, unsigned head) {

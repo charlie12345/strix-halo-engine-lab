@@ -189,7 +189,12 @@ std::filesystem::path write_drafter_dir(const Config& c, const std::string& conf
     return dir;
 }
 
-bool same(const Draft& a, const Draft& b) { return a.tokens == b.tokens && a.q == b.q && a.scores == b.scores; }
+bool same(const Draft& a, const Draft& b) {
+    const auto same_bits = [](std::span<const float> x, std::span<const float> y) {
+        return x.size() == y.size() && (x.empty() || std::memcmp(x.data(), y.data(), x.size_bytes()) == 0);
+    };
+    return a.tokens == b.tokens && a.candidates == b.candidates && same_bits(a.q, b.q) && same_bits(a.scores, b.scores);
+}
 
 }  // namespace
 
@@ -236,6 +241,33 @@ int main() {
         Draft d;
         drafter.draft(5U, 3U, d);
         check(same(d, base), "truncate + re-append is exact");
+    }
+    {  // Prompt prefill projects only the live tail, with absolute RoPE positions.
+        Drafter drafter(full, copy_weights(full, 3), target, 2U);
+        drafter.prefill_context(taps, rows);
+        Draft d;
+        drafter.draft(5U, 3U, d);
+        check(drafter.positions() == rows && same(d, base), "windowed prompt prefill matches full projection bitwise");
+        const auto tail = taps_for(full, 2U, 13);
+        drafter.append_context(tail, 2U);
+        auto extended = taps;
+        extended.insert(extended.end(), tail.begin(), tail.end());
+        drafter.draft(5U, 3U, d);
+        check(same(d, run(full, copy_weights(full, 3), target, extended, rows + 2U, 1U)),
+              "append after windowed prefill matches full context");
+        drafter.truncate(rows);
+        bool threw = false;
+        try {
+            drafter.truncate(rows - 1U);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        drafter.draft(5U, 3U, d);
+        check(threw && drafter.positions() == rows && same(d, base), "rewind past prompt requires discarded taps");
+        drafter.truncate(0U);
+        drafter.append_context(taps, rows);
+        drafter.draft(5U, 3U, d);
+        check(same(d, base), "reset restores full append and truncate semantics");
     }
     {  // window 6 at P = 9: rows see j > 9 + r - 6 >= 3, so position 3 and below are never read; position 8 is
         auto changed = taps;

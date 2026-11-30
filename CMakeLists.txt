@@ -1049,6 +1049,9 @@ if(BUILD_TESTING)
         # Bench kit receipts: request / prefill / decode windows and the shared rejection gates.
         add_test(NAME strix-bench-receipt-window-tests COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover
             -s "${CMAKE_CURRENT_SOURCE_DIR}/scripts/bench/tests" -p test_request_window.py)
+        add_test(NAME strix-served-turns-host-tests COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover
+            -s "${CMAKE_CURRENT_SOURCE_DIR}/scripts/bench/tests" -p test_serve_turns.py)
+        set_tests_properties(strix-served-turns-host-tests PROPERTIES TIMEOUT 30)
         add_test(NAME strix-bench-host-preflight-tests COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover
             -s "${CMAKE_CURRENT_SOURCE_DIR}/scripts/bench/tests" -p test_host_preflight.py)
     endif()
@@ -1625,6 +1628,13 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-glm5-rank-defaults-common-cpu-tests)
     add_test(NAME strix-glm5-rank-defaults-common-cpu-tests COMMAND strix-glm5-rank-defaults-common-cpu-tests)
     set_tests_properties(strix-glm5-rank-defaults-common-cpu-tests PROPERTIES LABELS "cpu;profile")
+    add_executable(strix-glm5-sp4-attn-tests tests/glm_sp4_attn_tests.cpp)
+    target_include_directories(strix-glm5-sp4-attn-tests PRIVATE include src)
+    target_link_libraries(strix-glm5-sp4-attn-tests PRIVATE strix_model_data strix-weight)
+    target_compile_features(strix-glm5-sp4-attn-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-glm5-sp4-attn-tests)
+    add_test(NAME strix-glm5-sp4-attn-tests COMMAND strix-glm5-sp4-attn-tests)
+    set_tests_properties(strix-glm5-sp4-attn-tests PROPERTIES LABELS "cpu;glm;lowbit")
 endif()
 set(STRIX_TIERSTREAM_DIR "" CACHE PATH "tierstream source tree (empty: no multi-disk reads)")
 if(STRIX_TIERSTREAM_DIR)
@@ -4426,11 +4436,17 @@ if(BUILD_TESTING)
         add_test(NAME strix-fast-gate-v2-tests
             COMMAND ${Python3_EXECUTABLE} -B -m unittest discover -s tools/strix-gate -p test_gate_v2.py
             WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+        add_test(NAME strix-gate-promotion-tests
+            COMMAND ${Python3_EXECUTABLE} -B -m unittest discover -s tools/strix-gate -p test_promote.py
+            WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
         add_test(NAME strix-paired-quality-tests
             COMMAND ${Python3_EXECUTABLE} -B -m unittest discover -s tools/strix-gate -p test_paired_quality.py
             WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
     endif()
     if(Python3_Interpreter_FOUND)
+        add_test(NAME strix-long-heldout-tests
+            COMMAND ${Python3_EXECUTABLE} -B -m unittest discover -s tools/strix-gate -p test_long_windows.py
+            WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
         add_test(NAME strix-profile-receipts-tests
             COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_SOURCE_DIR}/tools/ci/check_profile_receipts.py)
         add_test(NAME strix-dual-transport-runner-tests
@@ -6905,6 +6921,12 @@ add_executable(strix-ds41-prepare-load apps/ds41_prepare_load_main.cpp)
 target_link_libraries(strix-ds41-prepare-load PRIVATE strix_ds41_prepared_load)
 strix_target_warnings(strix-ds41-prepare-load)
 if(BUILD_TESTING)
+    target_link_libraries(strix-deepseek41-model-tests PRIVATE strix_ds41_prepared_load)
+    if(TARGET strix-deepseek41-model-description-tests)  # includes deepseek41_model_tests.cpp
+        target_link_libraries(strix-deepseek41-model-description-tests PRIVATE strix_ds41_prepared_load)
+    endif()
+    add_test(NAME strix-ds41-prepare-load-help COMMAND strix-ds41-prepare-load --help)
+    set_tests_properties(strix-ds41-prepare-load-help PROPERTIES PASS_REGULAR_EXPRESSION "--dry-run")
     add_executable(strix-ds41-prepared-load-tests tests/ds41_prepared_load_tests.cpp)
     target_link_libraries(strix-ds41-prepared-load-tests PRIVATE strix_ds41_prepared_load)
     strix_target_warnings(strix-ds41-prepared-load-tests)
@@ -7789,7 +7811,7 @@ if(STRIX_ENABLE_CUDA_DS41)
         list(APPEND strix_ds41_cuda_targets strix_ds41_cuda_tier)
         add_executable(strix-cuda-ds41-replica apps/cuda_ds41_replica.cu)
         target_link_libraries(strix-cuda-ds41-replica PRIVATE strix_ds41_cuda_tier strix_ds41_cuda_prefill strix_ds41_cuda_dspark
-                              strix_ds41_rtx_profile)
+                              strix_ds41_rtx_profile strix_spec)
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${STRIX_TIERSTREAM_LIBRARY}")
         file(SHA256 "${STRIX_TIERSTREAM_LIBRARY}" strix_tierstream_sha256)
         target_compile_definitions(strix-cuda-ds41-replica PRIVATE STRIX_TIERSTREAM_SHA256="${strix_tierstream_sha256}")
@@ -7970,6 +7992,10 @@ if(STRIX_FAMILY_MINIMAX)
         strix_target_warnings(strix-minimax-defaults-tests)
         add_test(NAME strix-minimax-defaults-tests COMMAND strix-minimax-defaults-tests
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/minimax_production_receipt.txt)
+        add_executable(strix-minimax-sp4-attn-tests tests/minimax_sp4_attn_tests.cpp)
+        target_link_libraries(strix-minimax-sp4-attn-tests PRIVATE strix_minimax_defaults strix-weight)
+        strix_target_warnings(strix-minimax-sp4-attn-tests)
+        add_test(NAME strix-minimax-sp4-attn-tests COMMAND strix-minimax-sp4-attn-tests)
     endif()
     add_library(strix_minimax_model_description STATIC src/minimax/model_description.cpp src/minimax/model_graph.cpp)
     target_include_directories(strix_minimax_model_description PUBLIC include)
@@ -8487,6 +8513,7 @@ if(STRIX_FAMILY_GLM5)
             target_link_libraries(strix_glm5_kernels PUBLIC strix_tiled_core)
             target_compile_definitions(strix_glm5_kernels PRIVATE STRIX_GLM_FAST_I4_CORE=1)
             target_link_libraries(strix_glm5_engine PUBLIC strix_xport strix_glm5_kernels strix_glm5_model_description strix_dist strix_deploy "${strix_glm5_trellis_lib}")
+            target_link_libraries(strix_glm5_engine PUBLIC strix-weight)  # STRIX_GLM_DECODE_SP4: the transcoded pack reader
             target_sources(strix_glm5_engine PRIVATE src/glm/load/glm_rank_plan.cpp)
             set_source_files_properties(src/glm/engine/glm_kvshard.hip PROPERTIES
                 COMPILE_OPTIONS "-Werror;-Wshadow;-Wsign-conversion;-Wunused-function;-Wcuda-compat")

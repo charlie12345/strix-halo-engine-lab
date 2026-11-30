@@ -266,6 +266,11 @@ inline MiniServeCohort make_mini_device_cohort(
                                          std::to_string(slot_bytes) + ", free device bytes " +
                                          std::to_string(memory.free) + ")");
             if (last || lanes >= slot_cap) require_mini_weight_slot_capacity(lanes, slot_cap, calibrated);
+            if constexpr (kServeHip) {
+                const bool verify_matches_decode = packed_decode && (route || opt.packed_decode_flag);
+                const auto spec_limit = mini_serve_speculation_limit(opt, verify_matches_decode, lanes);
+                decoder->set_group_refuse_draft_taps(mini_serve_group_refuses_draft_taps(spec_limit));
+            }
             levers.head = decoder->head();
 #if !defined(__HIPCC__)
             programs = decoder->cohort_programs();
@@ -405,7 +410,7 @@ inline MiniServeCohort make_mini_device_cohort(
         if (mixed_dspark_rows != 0U)
             std::cerr << "Inkling CUDA mixed DSpark tap_rows=" << mixed_dspark_rows << '\n';
         std::cerr << "Inkling lane_speculation on max_live "
-                  << (cohort_verify_matches_decode ? std::min(lanes, opt.lane_max_live) : 1U)
+                  << serve::lane_speculation_max_live(mini_serve_speculation_limit(opt, cohort_verify_matches_decode, lanes))
                   << " drafter " << lanes_name << '\n';
 #if !defined(__HIPCC__)
         std::cerr << "Inkling verify window programs "

@@ -126,6 +126,10 @@ public:
         const auto* attention_switch = strix::envcfg::lookup_unrecorded("STRIX_G4_PREFILL_ATTN");
         const auto attention = wmma_route ? prefill::resolve_attention(attention_switch ? attention_switch : "")
                                           : prefill::AttentionMode::canonical;
+        defer_prefill_draft_hidden_ = wmma_route && !v2 && attention == prefill::AttentionMode::flash &&
+            !pair_enabled() && prefill::lever_enabled(prefill::lever_last_kv) &&
+            strix::env_flag_default_on("STRIX_G4_PREFILL_DEFER_DRAFT_HIDDEN");
+        metadata_.set("prefill_defer_draft_hidden",defer_prefill_draft_hidden_);
         if (wmma_route) metadata_.set("prefill_attention",prefill::attention_name(attention));
         metadata_.set("prefill_route",exl3_wmma ? exl3::prefill_identity : v2 ? prefill::v2_identity : wmma_route ? prefill::identity
                                        : a8_route ? "a8-many-row" : many_row ? "many-row" : "rows8");
@@ -255,6 +259,7 @@ public:
     // With the exact decode attention: exact many-row prefill matches non-a8 decode; a8 prefill matches g4-a8-v1 decode.
     // EXL3 keeps its own core order; WMMA prefill never matches decode rows.
     bool prefill_matches_decode() const override { return prefill_matches_decode_; }
+    bool defer_prefill_draft_hidden() const override { return defer_prefill_draft_hidden_; }
     PrefillRows prefill_rows(KvTxn& transaction, std::span<const std::uint32_t> tokens, HiddenDemand hidden, bool taps) override {
         if (!prefill_) throw std::logic_error("many-row prefill is off");
         auto chunk = prefill_->forward(transaction,tokens,false,false,hidden,taps,true);
@@ -336,6 +341,7 @@ private:
     std::unique_ptr<gpu::DeviceTarget> target_;
     std::unique_ptr<prefill::DevicePrefill> prefill_;
     bool prefill_matches_decode_ = false, prefill_batch_ = false, input_continuation_ = false;
+    bool defer_prefill_draft_hidden_ = false;
     gpu::Buffer head_input_, head_output_, head_failure_, head_scratch_;
 };
 struct DraftAssets {

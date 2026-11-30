@@ -347,6 +347,10 @@ struct DeferredMtpPriming {
     std::vector<MtpDeviceView> views;
     std::vector<std::uint32_t> next;
     RotaryIdentity rotary;
+    // The whole-prompt schedule copies hidden rows into one bounded allocation.
+    // Record each original call's size, including serial and window suffixes.
+    std::shared_ptr<std::byte> stash;
+    std::vector<std::size_t> batches;
     [[nodiscard]] bool pending() const noexcept {return !views.empty();}
     [[nodiscard]] std::uint64_t rows() const noexcept {return views.size();}
 };
@@ -659,7 +663,7 @@ public:
         // A registry without a store (STRIX_PROMPT_STATE_DIGEST / --rtx-state-import) captures nothing: those blocks stay async.
         // The unit ending at the prompt's row-class point stays synchronous too: its capture follows the held row.
         const bool row_class_end=tiled_.cache && !legacy_cache() && tiled_.cache->row_class_point()==pos_+rows;
-        if(pipe_mtp() && !block.final && !(legacy_cache() && (block.capture || tiled_.cache_tails)) &&
+        if(pipe_mtp() && !deferred_.stash && !block.final && !(legacy_cache() && (block.capture || tiled_.cache_tails)) &&
             !rtx_state_export_request() && !row_class_end) {
             // Same rows, kernels and order as below; the wait moves to the next unit of the prompt.
             std::vector<MtpDeviceView> views;std::vector<std::uint32_t> next;
@@ -713,7 +717,7 @@ public:
         const auto prime_t0=std::chrono::steady_clock::now();
         // Deferred final block (opt-in of the caller, no prefix cache, no export/batch/resume): the same call is recorded and
         // launched by the caller before the first draft.
-        const bool defer_prime=block.final && !views.empty() &&
+        const bool defer_prime=!deferred_.stash && block.final && !views.empty() &&
             strix::spec::mtp_defer::defer_final_priming(defer_final_,pos_,rows,n_,!!tiled_.cache,batch_,!!rtx_state_export_request(),priming_);
         if(defer_prime) {
             const auto release=[](std::byte* p){(void)hipFree(p);};
@@ -730,12 +734,12 @@ public:
             strix::hip_check(hipMemcpy(held_,block_hidden_+static_cast<std::size_t>(rows-1U)*width_,static_cast<std::size_t>(width_),hipMemcpyDeviceToDevice),
                 "tiled MTP held copy");
         } else {
-        runtime_.prime_hidden_rows(qualified_,activated_,views,next,producer_rotary_);
+        prime_or_stash(views,next);
         strix::hip_check(hipMemcpy(held_,block_hidden_+static_cast<std::size_t>(rows-1U)*width_,static_cast<std::size_t>(width_),hipMemcpyDeviceToDevice),
             "tiled MTP held copy");
         }
         prime_sync_ms_+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-prime_t0).count();
-        if(!defer_prime) prime_sync_rows_+=rows;  // deferred rows are counted once, in prime_deferred_rows
+        if(!defer_prime && !deferred_.stash) prime_sync_rows_+=rows;  // deferred rows are counted once, in prime_deferred_rows
         pos_+=rows;
         const bool complete=!block.owner->completion_pending() && !runtime_.prime_hidden_rows_pending() &&
             runtime_.next_source_position()+1U==pos_;
@@ -822,7 +826,17 @@ public:
         }
     }
     // The caller launches the last block's predictor rows itself (settle_deferred_mtp_priming) before the first draft.
-    void allow_deferred_final_priming() noexcept {defer_final_=true;}
+    void allow_deferred_priming(bool whole_prompt,bool final_block) {
+        defer_final_=final_block;
+        if(!whole_prompt || tiled_.cache || batch_ || rtx_state_export_request() || restored_ || n_<=1U ||
+            !spec::mtp_defer::prompt_staging_fits(n_-1U,width_)) return;
+        std::byte* stash=nullptr;
+        if(hipMalloc(reinterpret_cast<void**>(&stash),static_cast<std::size_t>((n_-1U)*width_))!=hipSuccess) return;
+        deferred_.stash=std::shared_ptr<std::byte>(stash,[](std::byte* p){(void)hipFree(p);});
+        deferred_.rotary=producer_rotary_;
+        deferred_.views.reserve(static_cast<std::size_t>(n_-1U));
+        deferred_.next.reserve(static_cast<std::size_t>(n_-1U));
+    }
     [[nodiscard]] DeferredMtpPriming take_deferred_priming() {return std::move(deferred_);}
     HipMtpTargetHiddenTicket finish(std::string& receipt) {
         drain_priming();
@@ -1096,7 +1110,7 @@ public:
         std::vector<MtpDeviceView> views;std::vector<std::uint32_t> next;
         if(pos_){views.push_back(view(held_));next.push_back(tokens_[static_cast<std::size_t>(pos_)]);}
         for(std::uint32_t r=0;r+1U<rows;++r){views.push_back(tickets[r].view());next.push_back(tokens_[static_cast<std::size_t>(pos_+r+1U)]);}
-        runtime_.prime_hidden_rows(qualified_,activated_,views,next,producer_rotary_);
+        prime_or_stash(views,next);
         strix::hip_check(hipMemcpy(held_,reinterpret_cast<const void*>(tickets.back().view().address),static_cast<std::size_t>(width_),
             hipMemcpyDeviceToDevice),"tiled MTP held window copy");
         pending_=std::move(tickets.back());pos_+=rows;window_rows_+=rows;
@@ -1122,6 +1136,28 @@ private:
     void report_progress() const {
         if(progress_) progress_({serve::GenerationPhase::prefill,pos_-restored_,restored_,n_});
     }
+    void prime_or_stash(std::span<const MtpDeviceView> views,std::span<const std::uint32_t> next) {
+        if(!deferred_.stash) {
+            runtime_.prime_hidden_rows(qualified_,activated_,views,next,producer_rotary_);
+            return;
+        }
+        if(views.empty()) return;
+        if(views.size()!=next.size() || views.size()+deferred_.views.size()>=n_)
+            throw std::logic_error("deferred MTP prompt exceeds its staging plan");
+        auto* dst=deferred_.stash.get()+deferred_.views.size()*width_;
+        // The first view can be the separately allocated held row. Copy it
+        // separately, then coalesce consecutive target tap rows.
+        for(std::size_t first=0;first<views.size();) {
+            auto end=first+1U;
+            while(first!=0U && end<views.size() && views[end].address==views[end-1U].address+width_) ++end;
+            strix::hip_check(hipMemcpy(dst+first*width_,reinterpret_cast<const void*>(views[first].address),
+                (end-first)*width_,hipMemcpyDeviceToDevice),"stash MTP prompt hidden");
+            first=end;
+        }
+        for(std::size_t i=0;i<views.size();++i) deferred_.views.push_back(view(dst+i*width_));
+        deferred_.next.insert(deferred_.next.end(),next.begin(),next.end());
+        deferred_.batches.push_back(views.size());
+    }
     void run_serial_row() {
         before_writer(nullptr);
         if(batch_ && batch_cert_.enabled)
@@ -1137,7 +1173,7 @@ private:
             pos_+1U==n_?final_selector_:HipMtpHostRowSelector{});
         if(pos_) {
             const std::array<MtpDeviceView,1> one{view(held_)};const std::array<std::uint32_t,1> token{tokens_[static_cast<std::size_t>(pos_)]};
-            runtime_.prime_hidden_rows(qualified_,activated_,one,token,producer_rotary_);
+            prime_or_stash(one,token);
         }
         strix::hip_check(hipMemcpy(held_,reinterpret_cast<const void*>(ticket.view().address),static_cast<std::size_t>(width_),hipMemcpyDeviceToDevice),
             "tiled MTP held ticket copy");
@@ -1239,22 +1275,31 @@ inline HipMtpTargetHiddenTicket run_tiled_mtp_prompt(std::span<const std::uint32
     HipMtpTargetHidden& target,HipMtpRuntime& runtime,const QualifiedMtpDraftPlan& qualified,const ActivatedMtpDraftPlan& activated,
     const ExecutionRuntimeResources& resources,DirectLaunchDispatcher& dispatcher,std::byte* held,std::string& receipt,
     std::shared_ptr<TokenSampler> final_sampler={},HipMtpHostRowSelector final_selector={},
-    std::function<void(serve::GenerationProgress)> progress={},std::uint32_t stable_prefix=0,DeferredMtpPriming* deferred=nullptr) {
+    std::function<void(serve::GenerationProgress)> progress={},std::uint32_t stable_prefix=0,DeferredMtpPriming* deferred=nullptr,
+    bool whole_prompt=false,bool final_block=true) {
     TiledMtpPrompt prompt(tokens,model,compiled,tiled,session,target,runtime,qualified,activated,resources,dispatcher,held,
         std::move(final_sampler),std::move(final_selector),std::move(progress),false,true,false,{},false,stable_prefix);
-    if(deferred) prompt.allow_deferred_final_priming();
+    if(deferred) prompt.allow_deferred_priming(whole_prompt,final_block);
     while(!prompt.done()) prompt.step();
     auto ticket=prompt.finish(receipt);
     if(deferred) *deferred=prompt.take_deferred_priming();
     return ticket;
 }
-// Launches the recorded last-block predictor rows (the same call the prompt would have made); host ms of the call, which
-// waits for the rows. A no-op without a record.
+// Replays each predictor call with its original inputs and waits for completion. A no-op without a record.
 inline double settle_deferred_mtp_priming(HipMtpRuntime& runtime,const QualifiedMtpDraftPlan& qualified,
     const ActivatedMtpDraftPlan& activated,DeferredMtpPriming& deferred) {
     if(!deferred.pending()) return 0.0;
     const auto t0=std::chrono::steady_clock::now();
-    runtime.prime_hidden_rows(qualified,activated,deferred.views,deferred.next,deferred.rotary);
+    if(deferred.batches.empty()) {
+        runtime.prime_hidden_rows(qualified,activated,deferred.views,deferred.next,deferred.rotary);
+    } else {
+        std::size_t first=0;
+        for(const auto count:deferred.batches) {
+            runtime.prime_hidden_rows(qualified,activated,std::span(deferred.views).subspan(first,count),
+                std::span(deferred.next).subspan(first,count),deferred.rotary);
+            first+=count;
+        }
+    }
     const auto rows=deferred.rows();
     deferred={};
     const auto ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count();
@@ -3248,10 +3293,13 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                         if(parents->tiled.cache) parents->tiled.cache->set_retention(q.cache_retention != serve::CacheRetention::no_store, q.session_id);
                         enable_draft(q.prompt);
                         std::string request_receipt;
+                        DeferredMtpPriming request_priming;
+                        const bool defer_request=spec::mtp_defer::decode_phase_priming() &&
+                            !q.constraint && !parents->tiled.cache && !prompt_state_digest_request();
                         pending=run_tiled_mtp_prompt(q.prompt,model,compiled,parents->tiled,session,*target,*runtime,qualified,activated,
                             r,dispatcher,tiled_held,request_receipt,{},
                             q.constraint?HipMtpHostRowSelector{[state=q.constraint](auto row){return state->select(row);}}:HipMtpHostRowSelector{},q.on_progress,
-                            q.stable_prefix);
+                            q.stable_prefix,defer_request?&request_priming:nullptr,defer_request,false);
                         static const bool state_digest=strix::envcfg::flag("STRIX_PREFIX_CACHE_DIGEST", false);
                         if(state_digest && parents->tiled.cache)
                             out.prompt_state_digest=model_content_identity_hex(parents->tiled.cache->state_digest(session.next_position));
@@ -3288,6 +3336,8 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                         if(q.backend_probe) q.backend_probe->boundary(serve::BackendProof::work_completion);
                         if(!q.on_tokens(first))out.finish="cancelled";
                         else if(is_stop(first[0]))out.finish="stop";
+                        if(out.finish=="length" && out.generated_tokens<q.max_tokens)
+                            settle_deferred_mtp_priming(*runtime,qualified,activated,request_priming);
                         while(out.finish=="length" && out.generated_tokens<q.max_tokens) {
                             PrefixAsyncCapture::reap();
                             if(session.next_position>=options.context_tokens){out.finish="context";break;}
@@ -3804,9 +3854,11 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                 // The last block's predictor rows leave the prompt (strix/spec/mtp_defer.hpp): they run right after the first
                 // token is emitted, before the first draft. STRIX_MTP_DEFER_PRIME=0 keeps them in the prompt.
                 static const bool defer_prime=strix::envcfg::flag("STRIX_MTP_DEFER_PRIME",true);
-                const bool defer_here=defer_prime && !separated_prompt && !qualify && !component_diagnostic && !prompt_state_digest_request();
+                const bool whole_prompt=spec::mtp_defer::decode_phase_priming();
+                const bool defer_here=(defer_prime || whole_prompt) && !separated_prompt && !qualify &&
+                    !component_diagnostic && !prompt_state_digest_request();
                 pending=run_tiled_mtp_prompt(options.tokens,model,compiled,parents->tiled,session,*target,*runtime,qualified,activated,
-                    r,dispatcher,tiled_held,tiled_receipt,{},{},{},0U,defer_here?&deferred_priming:nullptr);
+                    r,dispatcher,tiled_held,tiled_receipt,{},{},{},0U,defer_here?&deferred_priming:nullptr,whole_prompt,defer_prime);
             }
         } else
         // Prefill handoff: every later target row, window and checkpoint runs the decode execution

@@ -473,8 +473,10 @@ void test_d1_request_profile() {
     }
     for (const auto app : {pd::App::prefill, pd::App::serve}) {
         for (const char* tier : {"exact", "fast", "turbo"}) {
-            const std::vector<std::string> args{MODEL, "--rank", "0", "--transport",
+            std::vector<std::string> args{MODEL, "--rank", "0", "--transport",
                 app == pd::App::prefill ? "usb4-auto" : "usb4auto", "--profile", tier};
+            if (app == pd::App::serve)
+                args.insert(args.end(), {"--slots", "1", "--context", "36864", "--no-prefix-cache"});
             const auto startup = w.run(app, args);
             const auto resolve = [&](std::uint64_t prompt, const ds::PrefillOptions& o, std::string_view product = {}, bool route = true) {
                 return pd::resolve_prefill_profile(*startup.profile, o, prompt, 1U, product.empty() ? device : product, route)
@@ -532,6 +534,19 @@ void test_d1_request_profile() {
                 served.max_positions = 65536;
                 served.max_rows = 32768;
                 served.draft_rows = 128;
+                auto short_prompt = served;
+                short_prompt.max_positions = 36864;
+                short_prompt.max_rows = 16384;
+                for (const auto tokens : {1970U, 1971U, 1972U, 1973U, 1974U, 2048U}) {
+                    const auto plan = resolve(tokens, short_prompt);
+                    check(plan.find("d1_prefill")->value == "0" && pd::resolved_replay_rows(plan) == 0U,
+                          "short served prompts keep the incumbent prefill route pending a versioned D1 promotion");
+                }
+                const auto band = pd::whole_prompt_band(*startup.profile);
+                const auto piece = pd::served_piece_rows(2048U, 2048U, 1971U, band, 0U, false, false, false);
+                check(piece == 2048U && pd::served_full_prompt(0U, 1971U, 1971U, false, false),
+                      "the 2048-row capacity fallback still serves the short prompt as a whole");
+                check(!band.covers(3000U), "short prompts remain outside the wide-piece policy");
                 const auto s8 = resolve(8192, served);
                 check(s8.find("d1_prefill")->value == (expect_d1 ? "1" : "0") &&
                           s8.find("decoder_replay")->value == expect_replay(8192),
@@ -550,7 +565,6 @@ void test_d1_request_profile() {
                       "ds_pfprof: a declined served geometry names its first failing term");
                 check(pd::prefill_profile_decline(*startup.profile, served, 8192, device, false) == "outside the measured execution route",
                       "ds_pfprof: an unmeasured route is named");
-                const auto band = pd::whole_prompt_band(*startup.profile);
                 check(pd::served_route_decline(0, 8192, 8192, band, false, false, false) == nullptr,
                       "ds_pfprof: a fresh whole served prompt reaches the admission");
                 if (expect_d1) {

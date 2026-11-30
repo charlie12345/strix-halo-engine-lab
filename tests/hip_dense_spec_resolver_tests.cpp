@@ -116,6 +116,16 @@ int main() {
     fa.draft_packs = "x.ids,,y.ids";
     const auto pf = q::resolve_hip_dense_spec("plain.gguf", fa, false, has);
     RC_CHECK(pf.mtp_reason == "file" && pf.draft_packs == std::vector<std::string>({"x.ids", "y.ids"}), "file + packs");
+    for (const auto* value : {"0", "off"}) {
+        const auto no_probe = [](const std::string&) -> bool { throw std::logic_error("disabled MTP probed its GGUF"); };
+        for (const auto& args : {d, fa}) {
+            const auto off = q::resolve_hip_dense_spec("with-mtp.gguf", args, false, no_probe, value);
+            RC_CHECK(off.speculation_off && off.mtp_source.empty() && off.mtp_reason == "env-opt-out" && !off.draft_rows && off.draft_packs.empty(),
+                     "the common environment opt-out suppresses both bundled and explicit MTP");
+        }
+    }
+    const auto cli_off = q::resolve_hip_dense_spec("with-mtp.gguf", parse({"--no-mtp", "--mtp", "side.gguf"}), false, has, "1");
+    RC_CHECK(cli_off.speculation_off && cli_off.mtp_source.empty() && cli_off.mtp_reason == "cli-opt-out", "the shared CLI opt-out wins over a sidecar");
     {  // the plan carries --cost-kv into the block config of both apps (fixed / calibrated model; learned walls ignore it)
         const auto costs = q::hip_dense_table_costs(true);
         const auto bd = q::hip_dense_block_config(pm, 1.0, costs);

@@ -73,7 +73,7 @@ static_assert(msa_flash_policy(kMsaFlashLayers) != nullptr &&
               "the bundle member's policy id names the bundle's layer set");
 
 // Bundle selection is requested provenance; only effective members enter agreement.
-inline constexpr std::array<strix::profile::Lever, 11> profile_table{{
+inline constexpr std::array<strix::profile::Lever, 12> profile_table{{
     // Prefill only: MSA attention of windows > 8 rows; selection, block lists and K/V caches unchanged.
     // fast: member of the qualified bundle mm-fast-pf-v2 ('--profile fast' expands the bundle, mm_defaults.cpp
     // prefill_policy: same admission as STRIX_MM_FAST_PREFILL=1). The fast cells of the two members are the bundle's
@@ -111,6 +111,15 @@ inline constexpr std::array<strix::profile::Lever, 11> profile_table{{
      "mm-pf-router-wmma-v1, bundle mm-fast-pf-v2 (gate PASS 8K KL 0.0020 and 32K with the bundle)", false, {}, true, {}, {{{"0", "v1"}, {"1", "v1"}}}},
     {"router_wmma_layers", "STRIX_MM_PF_ROUTER_WMMA_LAYERS", "", {"", "", "", ""}, kRouterWmmaLayers, strix::profile::Kind::bit_changing,
      {true, false, true, false}, {true, true, true, false}, "", "", "FAST router layer set (read only while router_wmma is on)", false, {}, true, {}, {{{kRouterWmmaLayers, "v1"}}}},
+    // Decode only (rows <= 8): attention q/k/v/o and the head slice read as Strix pack SP4 rows (fixed table) through the
+    // shared small-M SP4 launch, transcoded from the EXL3 tensors by strix-lowbit-calib-pack (a pack file next to the
+    // model, pinned identity, absent or different = declines to the trellis incumbent with a receipt line). Prefill and
+    // EXACT keep the trellis image. FAST / TURBO declare it, pending until the corrected gate v2 and a decode timing
+    // receipt exist; the explicit switch runs it ahead of that (stamped unqualified). 1 = attention + head, attn, head.
+    {"decode_sp4", "STRIX_MM_DECODE_SP4", "", {"", "1", "", "1"}, "0", strix::profile::Kind::bit_changing,
+     {true, false, true, false}, {true, true, true, true}, "", "0",
+     "awaits gate v2 (held-out windows, per band) and decode timing receipts; pack: strix-lowbit-calib-pack over the .trellis tensors", false, {}, true, {},
+     {{{"0", "v1"}, {"1", "mm-decode-sp4-attn-head-v1"}, {"attn", "mm-decode-sp4-attn-v1"}, {"head", "mm-decode-sp4-head-v1"}}}},
     // Prefill only, explicit opt-in (no profile selects it): dense MLP gate/up/down of layers 0-2 on the fixed K order
     // wherever the library split differs (identity mmx-pf-linear-s1-v2). Needs the invariant order; refused with the
     // adaptive order / baseline and with STRIX_MM_PREFILL_IDENTITY=fp32 (mm_defaults.cpp dense_tail_fixed).

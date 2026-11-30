@@ -97,7 +97,10 @@ inline PrimeEnd prime_end(Forward& f, const std::vector<std::uint32_t>& prompt, 
     const double t0 = detail::now_ms();
     const std::size_t h = f.config().hidden;
     const auto stream = static_cast<hipStream_t>(f.stream_handle());
-    if (mtp) mtp->install(prompt);  // position 0: the teacher rows' first position
+    if (mtp) {
+        mtp->install(prompt);  // position 0: the teacher rows' first position
+        if (spec::mtp_defer::decode_phase_priming()) mtp->defer_prompt(prompt.size());
+    }
     f.seat(Pw);
     if (mtp) {  // the block's teacher pass: the windows' rows in prompt order, as prefill() feeds them
         float* dev = f.alloc_f32(std::size_t{W} * h);

@@ -20,6 +20,9 @@
 // multiple of 64 in [64 KiB, 64 MiB]), STRIX_MM_PFX_CRC=0 (off), STRIX_MM_PFX_PROGRESS_CPU / _CRC_CPUS=a,b,
 // STRIX_MM_PFX_TIMEOUT_MS (default 120000: producer flag, CRC lanes, drain; a transport call itself is bounded by the
 // transport's own timeout, STRIX_DIST_USB4_TIMEOUT_MS).
+// Consumer slabs (engine: STRIX_MM_PFX_SLABS=2..8, default off; the producers and the wire bytes are unchanged): a Tag
+// with slab_bytes != 0 makes the receiver publish one flag per row slab as the payload lands (recv_slabs / wait_slab),
+// the last slab only after the trailer / CRC gate, so a corrupt slab still fails the exchange and drain().
 
 #include "minimax/pfx/pf_crc.hpp"
 #include "minimax/pfx/pf_wire.hpp"
@@ -98,8 +101,17 @@ public:
     struct View {
         const void* local = nullptr;
         const void* peer = nullptr;
+        // recv_slabs() only: host-coherent slab flags (acquire-load), the sequence, and diagnostic storage (or nullptr).
+        const std::uint64_t* slab_flags = nullptr;
+        std::uint64_t sequence = 0;
+        SlabTiming* timing = nullptr;
     };
     [[nodiscard]] View recv();
+    // Receive without a whole-message wait: enqueue wait_slab(k) before each slab's consumer. The last slab's wait still
+    // implies the full trailer / CRC compare. slabs() / wait_slab() address the oldest received, unretired message.
+    [[nodiscard]] View recv_slabs();
+    [[nodiscard]] unsigned slabs() const;
+    void wait_slab(unsigned k);
     // The last consumer of the oldest received exchange is enqueued: its TX / RX slots may be reused by sequence
     // s + depth (the producer of s + depth runs after that consumer on the stream; its TX flag then also proves that
     // the RX slot is no longer read). tx() / send() of s + depth require it.
@@ -143,6 +155,9 @@ private:
     void post_lane(Lane& lane, const std::byte* data, std::size_t bytes, std::size_t ready,
                    std::chrono::steady_clock::time_point deadline);
     void wait_lane(Lane& lane, std::chrono::steady_clock::time_point deadline);
+    void check_slabs(std::size_t bytes, const Tag& tag) const;
+    void publish_slabs(const Job& job, std::size_t landed, unsigned& published);
+    void release_flags();
     [[noreturn]] void fail(const std::string& why, pair::FailureReason reason = pair::FailureReason::protocol);
     std::byte* tx_slot(std::uint64_t sequence) const;
     std::byte* rx_slot(std::uint64_t sequence) const;

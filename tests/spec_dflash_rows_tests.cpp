@@ -3,6 +3,7 @@
 // non-finite logits raise the failure word and never enter), the grouped convolution equals its formula, and the
 // selector's edge scores + greedy path follow the chosen predecessor (anchor at step 0, softcap after the correction).
 
+#include "attn_core/masks.hpp"
 #include "spec/dflash_rows.hpp"
 
 #include <algorithm>
@@ -53,6 +54,23 @@ void staged_top_k(const std::vector<float>& logits, unsigned rows, unsigned voca
     values.assign(std::size_t{rows} * k, 0.0F);
     ids.assign(values.size(), 0U);
     run(rows, MergeTop{a.data(), ai.data(), 4U, 4U, k, values.data(), ids.data()});
+}
+
+void test_block_row_window() {
+    using strix::attn_core::mask::block_row_range;
+    constexpr unsigned rows = 8U;
+    for (const unsigned anchor : {0U, 3U, 2047U, 2048U, 2049U, 4096U}) {
+        for (const unsigned window : {0U, 1U, 4U, 2048U}) {
+            for (unsigned row = 0; row < rows; ++row) {
+                const auto range = block_row_range(anchor, rows, row, window);
+                for (unsigned key = 0; key <= anchor + rows; ++key) {
+                    const bool context = key < anchor && (window == 0U || anchor + row - key < window);
+                    const bool block = key >= anchor && key < anchor + rows;
+                    expect(range.contains(key) == (context || block), "sliding context and full bidirectional block");
+                }
+            }
+        }
+    }
 }
 
 void test_top_k() {
@@ -182,6 +200,7 @@ void test_selector() {
 }  // namespace
 
 int main() {
+    test_block_row_window();
     test_top_k();
     test_conv();
     test_selector();

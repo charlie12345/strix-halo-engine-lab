@@ -3,13 +3,15 @@
 // layer i runs as block df.first + i through the target's own rows forms (attention_vrows: gate, q_a, sinks, post norm;
 // norm_rows; the q8 / dense rows), with its latent rows aliasing the target cache of the KV-share layer (spec::hy4_dfly2()
 // target_layers): the block's own kv rows land at positions p .. p + k of that cache (the verify pass rewrites them before
-// any read; the drafter never writes the target's indexer keys). Index Share below the indexer budget = the causal prefix
-// (vrows_flash_split batched rows); a block whose rows would select refuses (the retained selection is not kept).
+// any read; the drafter never writes the target's indexer keys). The sparse route retains the predecessor's selected
+// positions and appends the draft block's own causal suffix via the shared MLA flash policy.
 // Model numerics: BF16-rounded Linear / norm / residual rows as the target's rows forms; the drafter's bits change which
 // tokens are proposed, never an emitted id (the target verifies greedily).
 struct Dfly {
-    bool on = false;
-    std::uint32_t first = 0, layers = 0, ff = 0, fill = 0, cand = 256, budget = 0;
+    bool on = false, sparse = false, device_chain = false, confidence = false;
+    std::uint32_t first = 0, layers = 0, ff = 0, fill = 0, cand = 256, budget = 0, predecessor = ~0U, selection_slots = 0;
+    std::uint32_t *lists = nullptr, *counts = nullptr;
+    std::array<std::array<std::uint32_t, strix::attn::mla::shared_prefix_slots(rows::kMaxVerifyRows)>, spec::max_draft_layers> selected{};
     std::array<std::uint32_t, spec::max_draft_layers> share{};
     float *x = nullptr, *y = nullptr, *cat = nullptr, *eh = nullptr;  // [rows][h] residual, [rows][h] final rows, [2h], [h]
     float *g = nullptr, *up = nullptr, *act = nullptr;                // [rows][ff] (ff >= hidden: the correction reuses them)
@@ -17,7 +19,12 @@ struct Dfly {
     std::uint16_t* cand_rows = nullptr;                               // [cand][h] BF16 head rows of the candidates
     const std::uint8_t* rank_head = nullptr;                          // Q8_0 head the uncorrected ranking reads
     float* scores = nullptr;                                          // [cand]
-    PinnedRows logits_pin, scores_pin;
+    PinnedRows logits_pin, scores_pin, ids_pin, picks_pin;
+    PinnedRows confidence_pin;
+    float *confidence_device = nullptr, *confidence_host = nullptr;
+    float confidence_bias = 0.0F;
+    std::uint32_t *ids_device = nullptr, *ids_host = nullptr;
+    HipGreedyRowsReply *picks_device = nullptr, *picks_host = nullptr;
     float *logits_host = nullptr, *scores_host = nullptr;             // [rows - 1][vocab], [cand]
     std::vector<std::uint32_t> cand_ids;
     std::uint64_t bytes = 0, blocks = 0;
@@ -39,6 +46,11 @@ void allocate_dfly(const std::filesystem::path& shard, const std::string& format
     df.ff = geo.ff;
     df.fill = policy.fill_token;
     df.budget = policy.share_budget;
+    df.sparse = strix::envcfg::flag("STRIX_HY4_DFLY_SPARSE", false);
+    df.device_chain = strix::envcfg::flag("STRIX_HY4_DFLY_DEVICE_CHAIN", false);
+    df.confidence = strix::envcfg::flag("STRIX_HY4_DFLY_CONFIDENCE", false);
+    if (df.sparse && kIndexListStride > df.budget)
+        throw std::invalid_argument("hy4 dfly: target selection exceeds the draft share budget");
     df.share = {};
     for (std::uint32_t i = 0; i < geo.layers; ++i) {
         df.share[i] = policy.target_layers[i];
@@ -47,7 +59,9 @@ void allocate_dfly(const std::filesystem::path& shard, const std::string& format
     }
     {
         auto weights = dp::shard_weights(shard);
-        const auto pack = dp::build_pack(geo, *weights, df.first, dp::parse_pack_format(format));
+        const auto pack = dp::build_pack(geo, *weights, df.first, dp::parse_pack_format(format), df.confidence);
+        if (df.confidence)
+            std::memcpy(&df.confidence_bias, pack.at("dfly.confidence.bias").bytes.data(), sizeof(float));
         for (const auto& pt : pack.tensors) {
             auto* d = alloc<std::uint8_t>(pt.bytes.size());
             check(hipMemcpy(d, pt.bytes.data(), pt.bytes.size(), hipMemcpyHostToDevice), "dfly weights upload");
@@ -71,13 +85,33 @@ void allocate_dfly(const std::filesystem::path& shard, const std::string& format
         gkeys.push_back(nullptr);
     }
     const std::size_t R = vr.max, h = c.hidden, ffw = std::max<std::size_t>(df.ff, h);
+    if (df.sparse) {
+        df.selection_slots = strix::attn::mla::shared_prefix_slots(vr.max);
+        const auto selection_rows = std::size_t{df.selection_slots} * df.layers;
+        df.lists = alloc<std::uint32_t>(selection_rows * kIndexListStride);
+        df.counts = alloc<std::uint32_t>(selection_rows);
+        for (auto& positions : df.selected) positions.fill(~0U);
+    }
     df.x = alloc<float>(R * h); df.y = alloc<float>(R * h); df.cat = alloc<float>(2U * h); df.eh = alloc<float>(h);
     df.g = alloc<float>(R * ffw); df.up = alloc<float>(R * ffw); df.act = alloc<float>(R * ffw);
     df.hid = alloc<float>(h); df.e = alloc<float>(h); df.hc = alloc<float>(h);
     df.cand_rows = alloc<std::uint16_t>(std::size_t{df.cand} * h);
     df.scores = alloc<float>(df.cand);
+    if (df.confidence) {
+        df.confidence_device = alloc<float>(R - 1U);
+        df.confidence_host = static_cast<float*>(df.confidence_pin.get((R - 1U) * sizeof(float), hipHostMallocDefault));
+    }
     df.logits_host = static_cast<float*>(df.logits_pin.get((R - 1U) * std::size_t{c.vocab} * sizeof(float), hipHostMallocDefault));
-    df.scores_host = static_cast<float*>(df.scores_pin.get(std::size_t{df.cand} * sizeof(float), hipHostMallocDefault));
+    if (df.device_chain) {
+        const auto id_count = (R - 1U) * df.cand;
+        df.ids_device = alloc<std::uint32_t>(id_count);
+        df.picks_device = alloc<HipGreedyRowsReply>(R - 1U);
+        df.ids_host = static_cast<std::uint32_t*>(df.ids_pin.get(id_count * sizeof(std::uint32_t), hipHostMallocDefault));
+        df.picks_host = static_cast<HipGreedyRowsReply*>(
+            df.picks_pin.get((R - 1U) * sizeof(HipGreedyRowsReply), hipHostMallocDefault));
+    } else {
+        df.scores_host = static_cast<float*>(df.scores_pin.get(std::size_t{df.cand} * sizeof(float), hipHostMallocDefault));
+    }
     // The uncorrected ranking only chooses the 256 candidates (the corrected rescoring reads the head's own rows): it reads
     // a Q8_0 head, the FAST decode copy when present, else a drafter-only copy (shared transcode, ggml Q8_0 rule). Drafter
     // numerics change acceptance only, so EXACT keeps its BF16 decode head and still drafts from the Q8_0 copy.
@@ -97,10 +131,38 @@ void allocate_dfly(const std::filesystem::path& shard, const std::string& format
         }
     }
     df.on = true;
-    report.queue_line += "dfly2 drafter " + format + " blocks " + std::to_string(df.first) + ".." +
+    report.queue_line += "dfly2 drafter " + format + (df.sparse ? " sparse" : " dense") +
+                         (df.device_chain ? " device-chain" : " host-chain") + (df.confidence ? " confidence" : "") +
+                         " blocks " + std::to_string(df.first) + ".." +
                          std::to_string(df.first + df.layers - 1U) + " GiB=" + std::to_string(static_cast<double>(df.bytes) / 1073741824.0) + "\n";
 }
 [[nodiscard]] bool dfly_block_id(std::uint32_t l) const noexcept { return df.on && l >= df.first && l < df.first + df.layers; }
+
+[[nodiscard]] std::pair<std::uint32_t*, std::uint32_t*> dfly_capture_output(std::uint32_t layer, std::uint32_t position) {
+    if (!df.sparse) return {ilist, list_n};
+    const auto end = df.share.begin() + df.layers;
+    const auto it = std::find(df.share.begin(), end, layer);
+    if (it == end) return {ilist, list_n};
+    const auto i = static_cast<std::size_t>(it - df.share.begin());
+    const auto slot = position % df.selection_slots;
+    const auto row = i * df.selection_slots + slot;
+    df.selected[i][slot] = position;
+    return {df.lists + row * kIndexListStride, df.counts + row};
+}
+
+void dfly_capture_prompt_tail(std::uint32_t layer, std::uint32_t position, std::uint32_t tail) {
+    const auto [list, count] = dfly_capture_output(layer, position);
+    if (list == ilist) return;
+    check(hipMemcpyAsync(list, pr.ilist + std::size_t{tail} * kIndexListStride, kIndexListStride * sizeof(*list),
+                         hipMemcpyDeviceToDevice, s), "dfly retain prompt selection");
+    check(hipMemcpyAsync(count, pr.list_n + tail, sizeof(*count), hipMemcpyDeviceToDevice, s), "dfly retain prompt count");
+}
+
+[[nodiscard]] std::size_t dfly_selection(std::uint32_t layer, std::uint32_t position) const {
+    const auto slot = position % df.selection_slots;
+    if (df.selected[layer][slot] != position) throw std::logic_error("hy4 dfly: missing predecessor selection");
+    return std::size_t{layer} * df.selection_slots + slot;
+}
 
 // The candidates of one uncorrected row: the df.cand best ids (value desc., the lower id on ties), canonical order.
 void dfly_candidates(const float* row) {
@@ -120,19 +182,23 @@ void dfly_candidates(const float* row) {
 
 // One block: rows r = 0 .. k at positions p .. p + k (row 0 = the anchor, the others = the fill id); df.hid = the target
 // hidden (output_norm) of position p - 1. Writes the k proposals (tokens p + 1 .. p + k). Synchronises.
-// dfly_block's position guards as a query (no throw): rows >= 2 within the verify rows, inside the context and below the
-// index-share budget (the causal prefix: every row dense).
+// dfly_block's position guards as a query for the shared arm selector.
 bool dfly_room(std::uint64_t p, std::uint32_t R) const noexcept {
-    if (!df.on || R < 2U || R > vr.max || p == 0U || p + R > context || p + R > df.budget) return false;
-    return index_dense_rows(static_cast<std::uint32_t>(p), R) == R;
+    if (!df.on || R < 2U || R > vr.max || p == 0U || R > context || p > context - R) return false;
+    if (!df.sparse) return p + R <= df.budget && index_dense_rows(static_cast<std::uint32_t>(p), R) == R;
+    const auto prev = static_cast<std::uint32_t>(p - 1U);
+    if (gi::dense(preset::indexer, prev)) return true;
+    const auto slot = prev % df.selection_slots;
+    return std::all_of(df.selected.begin(), df.selected.begin() + df.layers,
+                       [=](const auto& positions) { return positions[slot] == prev; });
 }
-void dfly_block(std::uint32_t anchor, std::uint32_t p, std::uint32_t k, std::uint32_t* out) {
+void dfly_block(std::uint32_t anchor, std::uint32_t p, std::uint32_t k, std::uint32_t* out, float* confidence) {
     if (!df.on) throw std::logic_error("hy4 hip forward: dfly_block needs ForwardOptions::dfly");
+    if (confidence && !df.confidence) throw std::logic_error("hy4 dfly: confidence head not loaded");
     const std::uint32_t R = k + 1U, h = c.hidden;
     if (k == 0U || R > vr.max) throw std::invalid_argument("hy4 hip forward: DFly2 block rows outside 2 .. verify rows");
-    if (p == 0U || p + R > context) throw std::invalid_argument("hy4 hip forward: DFly2 block position");
-    if (index_dense_rows(p, R) != R || p + R > df.budget)
-        throw std::runtime_error("hy4 hip forward: DFly2 block beyond the index-share budget (the target's selection is not retained)");
+    if (!dfly_room(p, R) || df.predecessor != p - 1U)
+        throw std::invalid_argument("hy4 hip forward: DFly2 block position or predecessor");
     const auto t0 = std::chrono::steady_clock::now();
     const std::size_t nh = std::size_t{R} * h;
     vr.p0 = p;
@@ -184,8 +250,12 @@ void dfly_block(std::uint32_t anchor, std::uint32_t p, std::uint32_t k, std::uin
     std::uint32_t prev = anchor;
     for (std::uint32_t j = 0; j < k; ++j) {
         const float* yj = df.y + std::size_t{j} * h;
-        launch_hip_embedding_rows({te.p, te.type, c.hidden, c.vocab}, HipActivationStorage::fp32, std::span<const std::uint32_t>(&prev, 1),
-                                  df.e, c.hidden, s);
+        const HipEmbeddingTable embeddings{te.p, te.type, c.hidden, c.vocab};
+        if (df.device_chain && j != 0U)
+            launch_hip_embedding_device_row(embeddings, HipActivationStorage::fp32, &df.picks_device[j - 1U].token, df.e, s);
+        else
+            launch_hip_embedding_rows(embeddings, HipActivationStorage::fp32, std::span<const std::uint32_t>(&prev, 1),
+                                      df.e, c.hidden, s);
         glu::launch_epilogue<glu::Round::bf16>(df.e, nullptr, h, h, df.e, s);
         norm(yj, t("dfly.hc_hnorm").f(), h, c.rms_eps, df.cat);
         norm(df.e, t("dfly.hc_enorm").f(), h, c.rms_eps, df.cat + h);
@@ -194,6 +264,7 @@ void dfly_block(std::uint32_t anchor, std::uint32_t p, std::uint32_t k, std::uin
         glu::launch_swiglu<glu::DeclaredExp, glu::Round::bf16>(df.g, df.up, h, glu::no_clamp, df.act, s);
         linear("dfly.hc_down", df.act, h, h, df.hc);
         glu::launch_epilogue<glu::Round::bf16>(df.hc, yj, h, h, df.hc, s);       // y_j' = bf(y_j + C)
+        if (confidence) linear("dfly.confidence.weight", df.hc, h, 1U, df.confidence_device + j, false);
         dfly_candidates(df.logits_host + std::size_t{j} * c.vocab);               // host, overlaps the launches above
         launch_hip_embedding_rows(head_rows, HipActivationStorage::bf16, df.cand_ids, df.cand_rows, c.hidden, s);
         HipDenseRowsView v;
@@ -205,6 +276,17 @@ void dfly_block(std::uint32_t anchor, std::uint32_t p, std::uint32_t k, std::uin
         v.outputs = df.cand;
         v.out = df.scores;
         launch_hip_dense_rows(v, s);
+        if (confidence && j + 1U == k)
+            check(hipMemcpyAsync(df.confidence_host, df.confidence_device, std::size_t{k} * sizeof(float),
+                                 hipMemcpyDeviceToHost, s), "dfly confidence");
+        if (df.device_chain) {
+            const auto offset = std::size_t{j} * df.cand;
+            std::copy(df.cand_ids.begin(), df.cand_ids.end(), df.ids_host + offset);
+            check(hipMemcpyAsync(df.ids_device + offset, df.ids_host + offset, std::size_t{df.cand} * sizeof(std::uint32_t),
+                                 hipMemcpyHostToDevice, s), "dfly candidate ids");
+            enqueue_hip_indexed_greedy(df.scores, df.ids_device + offset, df.cand, df.picks_device + j, s);
+            continue;
+        }
         check(hipMemcpyAsync(df.scores_host, df.scores, std::size_t{df.cand} * sizeof(float), hipMemcpyDeviceToHost, s), "dfly scores");
         check(hipStreamSynchronize(s), "dfly scores sync");
         std::uint32_t best = 0;  // corrected argmax among the candidates, the lower id on ties
@@ -214,6 +296,22 @@ void dfly_block(std::uint32_t anchor, std::uint32_t p, std::uint32_t k, std::uin
         }
         prev = df.cand_ids[best];
         out[j] = prev;
+    }
+    if (df.device_chain) {
+        check(hipMemcpyAsync(df.picks_host, df.picks_device, std::size_t{k} * sizeof(HipGreedyRowsReply),
+                             hipMemcpyDeviceToHost, s), "dfly picks");
+        check(hipStreamSynchronize(s), "dfly picks sync");
+        for (std::uint32_t j = 0; j < k; ++j) {
+            if (df.picks_host[j].status != 0U) throw std::runtime_error("hy4 dfly: non-finite candidate scores");
+            out[j] = df.picks_host[j].token;
+        }
+    }
+    if (confidence) {
+        for (std::uint32_t j = 0; j < k; ++j) {
+            const float logit = df.confidence_host[j] + df.confidence_bias;
+            if (!std::isfinite(logit)) throw std::runtime_error("hy4 dfly: non-finite confidence score");
+            confidence[j] = 1.0F / (1.0F + std::exp(-logit));
+        }
     }
     ++df.blocks;
     df.ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();

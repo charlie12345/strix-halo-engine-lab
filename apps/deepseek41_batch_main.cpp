@@ -37,7 +37,7 @@
 //       --prompts a.ids,b.ids,... --n 1,2,4,8 --generate G [--mode batch|alone|both] [--prompt-rows 8]
 //       [--fill K --fill-ids FILE] [--layers L] [--max-positions P] [--tp-attention] [--engram-direct]
 //       [--check] [--gather] [--print-rows] [--sync-start] [--pool N] [--context-state FILE]
-//       [--mode spec --draft DSPARK.gguf [--vocab SPEC] [--window controller|fixed:R] [--spec-only]]
+//       [--mode spec --draft DSPARK.gguf (omitted with STRIX_DS41_SPEC_ARBITER=1: copy windows) [--vocab SPEC] [--window controller|fixed:R] [--spec-only]]
 // Request i of a run reads prompt i (mod the list). --mode both runs every request alone first (one row per step in
 // decode, its prompt in chunks of --prompt-rows), then all N together, and compares, per request and position, the
 // fed token, the greedy token and (with --check) the FNV of this rank's logits slice (--gather: of the full logits):
@@ -576,7 +576,7 @@ bool spec_gate(BatchForward& fwd, strix::ds41::dspark::DeviceDrafter* drafter, c
         so.rank = 1U;
         so.world = 2U;
         so.exchange = [&](std::span<const std::byte> out, std::span<std::byte> in) { fwd.exchange_host(out, in); };
-        strix::deepseek41::BatchSpeculator spec(fwd, *drafter, n, so);
+        strix::deepseek41::BatchSpeculator spec(fwd, drafter, n, so);
         for (std::uint32_t i = 0; i < n; ++i) spec.start(i, prompts[i]);
         FollowerCheck check(n);
         check.compare_states = !stage || stage->local();
@@ -642,7 +642,7 @@ bool spec_gate(BatchForward& fwd, strix::ds41::dspark::DeviceDrafter* drafter, c
     }
     double split_step = 0.0;  // a split decode: the wall of the last step (the FRONT's boundaries, the forward, the TAIL)
     if (stage) so.step_seconds = [&] { return split_step; };
-    strix::deepseek41::BatchSpeculator spec(fwd, *drafter, n, so);
+    strix::deepseek41::BatchSpeculator spec(fwd, drafter, n, so);
     for (std::uint32_t i = 0; i < n; ++i) spec.start(i, prompts[i]);
     std::vector<std::pair<std::uint32_t, std::uint32_t>> commits;
     double wall_decode = 0.0;  // decode-only steps end to end on rank 0 (the control packet included)
@@ -878,7 +878,7 @@ void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Tr
     o.slice_logits = a.check && !a.gather;
     o.gather_logits = a.check && a.gather;
     const bool spec = a.mode == "spec";
-    o.capture_main_hidden = spec && (rank == 0U || a.draft_ranks == 2U);  // the drafters' input rows
+    o.capture_main_hidden = spec && !a.draft.empty() && (rank == 0U || a.draft_ranks == 2U);  // the drafters' input rows
     BatchForward fwd(a.model, o);
     std::unique_ptr<strix::ds41::hetero::Stage> stage;
     std::uint64_t hetero_exchanges = 0;
@@ -901,7 +901,7 @@ void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Tr
         stage->connect();
     }
     std::unique_ptr<strix::ds41::dspark::DeviceDrafter> drafter;
-    if (spec && (rank == 0U || (a.draft_ranks == 2U && comm))) {
+    if (spec && !a.draft.empty() && (rank == 0U || (a.draft_ranks == 2U && comm))) {
         const auto w = strix::ds41::dspark::load_weights(a.model, a.draft);
         drafter = std::make_unique<strix::ds41::dspark::DeviceDrafter>(w->weights);
         if (print) std::printf("drafter %s on %s (one drafting context per request), window policy %s, vocabulary %s\n", a.draft.c_str(),
@@ -1191,7 +1191,12 @@ int main(int argc, char** argv) try {
     if (a.model.empty() || a.prompts.empty()) throw std::invalid_argument("usage: strix-deepseek41-batch MODEL.gguf --prompts a.ids,b.ids --n 1,2,4,8 ...");
     if (a.mode != "batch" && a.mode != "alone" && a.mode != "both" && a.mode != "windows" && a.mode != "spec")
         throw std::invalid_argument("--mode is batch, alone, both, windows or spec");
-    if (a.mode == "spec" && a.draft.empty()) throw std::invalid_argument("--mode spec needs --draft DSPARK.gguf");
+    if (a.mode == "spec" && a.draft.empty()) {
+        // without a sidecar the windows are copy windows chosen per request by the shared selector (opt-in)
+        if (!strix::deepseek41::pair_defaults::resolve_dspark_settings().arbiter)
+            throw std::invalid_argument("--mode spec needs --draft DSPARK.gguf (or STRIX_DS41_SPEC_ARBITER=1 for copy windows only)");
+        a.draft_ranks = 1;
+    }
     if (a.prompt_rows == 0U || a.prompt_rows > BatchForward::max_rows) throw std::invalid_argument("--prompt-rows must be in 1..8");
     if (a.fill != 0U && a.fill_ids.empty()) throw std::invalid_argument("--fill needs --fill-ids");
     if (!a.hetero_listen.empty() && a.hetero_token.empty()) throw std::invalid_argument("--hetero-listen needs --hetero-token-file");

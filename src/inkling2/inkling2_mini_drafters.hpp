@@ -4,7 +4,7 @@
 // server (inkling2_mini_serve_device.hpp), so a served request binds the drafters the command line binds for the same
 // tier and checkpoint. Two drafters: the block-diffusion drafter directory (DFlash 2, models/inkling2-mini.toml
 // [drafter.policy].block_drafter) and the MTP sidecar (DSpark, [drafter.policy].drafter), each beside the checkpoint unless
-// named. Where the backend binds the block drafter by default (the tier's [drafter.policy.block_by_default] row: HIP) both
+// named. DFlash also accepts the model-qualified sibling directory. Where the backend binds the block drafter by default (the tier's [drafter.policy.block_by_default] row: HIP) both
 // bind and run under the shared per-regime selector; elsewhere the block drafter binds only when named. An explicit
 // --dspark FILE / off excludes the block drafter beside the checkpoint; --dflash off keeps the sidecar alone; --dflash
 // DIR without the default row runs the block drafter alone. A drafter beside the checkpoint that the target refuses
@@ -60,7 +60,7 @@ using MiniDrafterProblem = std::function<std::string(const std::filesystem::path
                                                         const MiniDrafterProblem& dspark_problem) {
     namespace data = model_data::inkling2_mini::drafter::policy;
     const auto validated = [](spec::ResolvedDrafter found, const MiniDrafterProblem& problem) {
-        if ((found.source == spec::DrafterSource::beside_model || found.source == spec::DrafterSource::embedded) && problem)
+        if (spec::is_auto_drafter(found.source) && problem)
             if (auto reason = problem(found.path); !reason.empty())
                 return spec::decline_drafter(found, std::move(reason));
         return found;

@@ -9,9 +9,21 @@
 // it writes. It is discarded when the session's rows are replaced or freed.
 #pragma once
 
+#include "strix/env_flags.hpp"
+
 #include <cstdint>
 
 namespace strix::spec::mtp_defer {
+
+// The full-prompt schedule is qualified separately from existing final-block
+// deferral. Keep resident staging bounded and keep the incumbent on refusal.
+inline constexpr std::uint64_t prompt_staging_bytes = 128ULL * 1024U * 1024U;
+inline bool decode_phase_priming() {
+    return envcfg::flag("STRIX_DRAFT_DEFER_PRIME", false);
+}
+constexpr bool prompt_staging_fits(std::uint64_t rows, std::uint64_t row_bytes) noexcept {
+    return row_bytes && rows <= prompt_staging_bytes / row_bytes;
+}
 
 // Rows of the tap buffer: decode windows write rows [0, window_rows); prefill blocks write theirs after them, so no
 // window overwrites a block's rows. The buffer holds window_rows + block capacity rows.
@@ -72,7 +84,7 @@ constexpr bool prompt_frontier_reached(std::uint64_t primed_frontier, std::uint6
 // fit `max_bytes` of float rows: the incumbent ring.
 constexpr std::uint32_t prompt_ring_rows(std::uint64_t prompt_rows, std::uint32_t hidden, std::uint64_t max_bytes,
                                          std::uint32_t incumbent, std::uint32_t grid) noexcept {
-    if (grid == 0 || hidden == 0) return incumbent;
+    if (grid == 0 || hidden == 0 || incumbent % grid != 0 || prompt_rows > UINT32_MAX) return incumbent;
     const std::uint64_t need = (prompt_rows + grid - 1U) / grid * grid;
     return need > incumbent && need <= UINT32_MAX && need <= max_bytes / 4U / hidden ? static_cast<std::uint32_t>(need) : incumbent;
 }

@@ -556,7 +556,8 @@ int run(int argc, char** argv) {
     if (!step_lengths.empty()) return step_timing(device.forward(), rank, step_lengths, settings.context, device.stream());
     if (!decode_lengths.empty()) return decode_timing(device, decode_lengths, settings.context);
 
-    dev::DsparkBinding draft(device, settings.draft);
+    const std::string draft_mode(pr::draft_mode(settings));
+    dev::DsparkBinding draft(device, draft_mode);
     auto link = strix::pair::open_link(rank, "ERNIE", settings.port);
     std::printf("ernie rank %u link open s=%.1f\n", rank, ms_since(t_load) / 1000.0);
     if (rank == 0U) {
@@ -571,7 +572,7 @@ int run(int argc, char** argv) {
             request.context = settings.context;
             request.window = pr::prompt_window(settings, chat.prompt.size());
             request.publish = [&](std::span<const std::uint32_t> t) { ids.insert(ids.end(), t.begin(), t.end()); return true; };
-            const auto result = pr::generate(device, *link, request, settings.draft);
+            const auto result = pr::generate(device, *link, request, draft_mode);
             unsigned equal = 0;
             for (std::size_t i = 0; i < ids.size() && i < chat.expect.size(); ++i) equal += ids[i] == chat.expect[i];
             const bool same = !chat.expect.empty() && equal == ids.size();

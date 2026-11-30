@@ -69,7 +69,7 @@ std::uint64_t Pack::total_bytes() const {
     return n;
 }
 
-Pack build_pack(const Geometry& g, Weights& w, std::uint32_t first_block, PackFormat f) {
+Pack build_pack(const Geometry& g, Weights& w, std::uint32_t first_block, PackFormat f, bool confidence) {
     Pack p;
     p.first_block = first_block;
     const std::uint64_t h = g.hidden, H = g.heads, kl = g.kv_lora, nope = g.nope, vd = g.v_head, qk = g.qk();
@@ -120,6 +120,14 @@ Pack build_pack(const Geometry& g, Weights& w, std::uint32_t first_block, PackFo
     put_linear(p, "dfly.hc_gate", w.tensor("hidden_correction.gate_proj.weight"), h, 2U * h, f);
     put_linear(p, "dfly.hc_up", w.tensor("hidden_correction.up_proj.weight"), h, 2U * h, f);
     put_linear(p, "dfly.hc_down", w.tensor("hidden_correction.down_proj.weight"), h, h, f);
+    if (confidence) {
+        const auto& weights = w.tensor("confidence_head.proj.weight");
+        const auto& bias = w.tensor("confidence_head.proj.bias");
+        if (weights.size() != h || bias.size() != 1U) throw std::runtime_error("dfly pack: confidence head shape");
+        put_f32(p, "dfly.confidence.weight", weights);
+        p.tensors.back().dims = {h, 1U};
+        put_f32(p, "dfly.confidence.bias", bias);
+    }
     return p;
 }
 

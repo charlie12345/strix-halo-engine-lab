@@ -93,6 +93,15 @@ __global__ __launch_bounds__(threads) void greedy_rows_finish(
         replies[blockIdx.x] = HipGreedyRowsReply{best.token, argmax::status(best)};
     }
 }
+__global__ __launch_bounds__(threads) void indexed_greedy(
+    const float* scores, const std::uint32_t* ids, std::uint32_t count, HipGreedyRowsReply* reply) {
+    __shared__ Partial values[threads];
+    const auto lane = static_cast<unsigned>(threadIdx.x);
+    const auto value = lane < count ? argmax::load(scores[lane], ids[lane]) : argmax::empty();
+    const auto best = argmax::block_argmax<threads>(values, lane, value);
+    if (lane == 0U) *reply = {best.token, argmax::status(best)};
+}
+
 using strix::hip_check;
 void require(bool value, const char* message) {
     if (!value) throw std::invalid_argument(message);
@@ -326,5 +335,13 @@ void enqueue_hip_greedy_rows_device(std::span<const ExecutionBufferAddress> logi
     hipLaunchKernelGGL(greedy_rows_finish, dim3(rows), dim3(threads), 0, queue, scratch, count,
         device_replies);
     hip_check(hipGetLastError(), "submit greedy rows finish");
+}
+void enqueue_hip_indexed_greedy(const float* scores, const std::uint32_t* device_ids, std::uint32_t count,
+                                HipGreedyRowsReply* device_reply, void* stream) {
+    require(scores && device_ids && device_reply && count != 0U && count <= threads,
+            "GPU indexed greedy needs 1..256 candidates and device buffers");
+    hipLaunchKernelGGL(indexed_greedy, dim3(1), dim3(threads), 0, reinterpret_cast<hipStream_t>(stream),
+                      scores, device_ids, count, device_reply);
+    hip_check(hipGetLastError(), "submit indexed greedy");
 }
 } // namespace strix

@@ -31,12 +31,37 @@ public:
     [[nodiscard]] std::uint32_t lanes() const override { return lanes_; }
     [[nodiscard]] std::uint32_t rows_per_forward() const override { return kRowsPerForward; }
     [[nodiscard]] std::uint32_t max_positions() const override { return e_.options().max_positions; }
+    [[nodiscard]] serve::PrefillGroupCapacity prompt_group_capacity() const override {
+        return {.members = std::min(lanes_, kRowsPerForward), .rows = kRowsPerForward, .member_rows = kRowsPerForward};
+    }
     void prefill(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first) override {
-        if (first) e_.reset_slot(lane);
+        if (tokens.empty() && first) e_.reset_slot(lane);
         for (std::size_t off = 0; off < tokens.size(); off += kRowsPerForward) {
-            const SlotRows g{lane, static_cast<std::uint32_t>(std::min<std::size_t>(kRowsPerForward, tokens.size() - off))};
-            const auto out = e_.forward_slots(&g, 1, tokens.data() + off, LogitRows::none, true);
-            drafts_.prompt(lane, first && off == 0, out, tokens.subspan(off, g.rows));
+            const serve::CohortPrompt member{lane, tokens.subspan(off, std::min<std::size_t>(kRowsPerForward, tokens.size() - off)),
+                                             first && off == 0};
+            prefill_group({&member, 1U});
+        }
+    }
+    void prefill_group(std::span<const serve::CohortPrompt> members) override {
+        if (members.empty() || members.size() > std::min(lanes_, kRowsPerForward))
+            throw std::invalid_argument("CUDA Qwen cohort: invalid prompt group size");
+        slots_.clear();
+        prompt_ids_.clear();
+        for (const auto& member : members) {
+            if (member.lane >= lanes_ || member.tokens.empty() || member.tokens.size() > kRowsPerForward - prompt_ids_.size() ||
+                std::ranges::any_of(slots_, [&](const auto& slot) { return slot.slot == member.lane; }))
+                throw std::invalid_argument("CUDA Qwen cohort: invalid prompt group member");
+            slots_.push_back({member.lane, static_cast<std::uint32_t>(member.tokens.size())});
+            prompt_ids_.insert(prompt_ids_.end(), member.tokens.begin(), member.tokens.end());
+        }
+        for (const auto& member : members)
+            if (member.first) e_.reset_slot(member.lane);
+        const auto out = e_.forward_slots(slots_.data(), static_cast<std::uint32_t>(slots_.size()), prompt_ids_.data(),
+                                          LogitRows::none, true);
+        std::size_t row = 0;
+        for (const auto& member : members) {
+            drafts_.prompt(member.lane, member.first, drafts_.at(out, row), member.tokens);
+            row += member.tokens.size();
         }
     }
     void verify(std::span<const serve::CohortGroup> groups, std::span<const std::uint32_t> tokens,
@@ -90,6 +115,7 @@ private:
     CudaEngine& e_;
     std::uint32_t lanes_;
     std::vector<SlotRows> slots_;
+    std::vector<std::uint32_t> prompt_ids_;
     std::vector<Drafts::Staged> staged_;
     RowsOut pending_{};
     std::vector<float> logits_;

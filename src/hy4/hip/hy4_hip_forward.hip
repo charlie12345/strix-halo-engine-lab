@@ -2699,9 +2699,11 @@ void Forward::bind_slot(std::uint32_t slot) {
     if (impl_->seqs.empty()) throw std::logic_error("hy4 hip forward: configure_slots first");
     impl_->bind_slot(slot);
 }
-const float* Forward::forward_slots(const session::SlotRows* groups, std::uint32_t n, const std::uint32_t* tokens, bool auto_commit) {
-    return impl_->forward_slots(groups, n, tokens, auto_commit);
+const float* Forward::forward_slots(const session::SlotRows* groups, std::uint32_t n, const std::uint32_t* tokens,
+                                    std::uint32_t eager) {
+    return impl_->forward_slots(groups, n, tokens, eager);
 }
+bool Forward::slot_prefill_uses_verify_rows() const noexcept { return impl_->rmax == 0U; }
 void Forward::commit_slots(const std::uint32_t* accept) { impl_->commit_slots(accept); }
 const std::vector<float>& Forward::slot_prompt_logits() const noexcept { return impl_->slot_last; }
 std::span<const std::uint32_t> Forward::rows_greedy() const noexcept { return impl_->vr.greedy; }

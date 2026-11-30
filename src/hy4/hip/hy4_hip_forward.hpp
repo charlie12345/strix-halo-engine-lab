@@ -177,20 +177,23 @@ public:
     // BOUND slot: slot 0 until bind_slot / a slot call binds another (binding swaps host pointers only). Refused under TP,
     // with the DFly2 drafter (its rows alias slot 0's caches) and with STRIX_HY4_PF_MHA (its halo is one sequence's).
     // forward_slots: groups (slot, rows) in order, tokens host [sum rows]; group g row i at position slot_committed + i.
-    //   A lone group with auto_commit is a prompt piece (<= prefill_cap rows): prefill() on the slot (prompt_rows windows;
+    //   A lone eager group is a prompt piece (<= prefill_cap rows): prefill() on the slot (prompt_rows windows;
     //   rows passes without them). Else one rows pass of <= verify_rows rows: a lone group is forward_rows on its slot;
     //   several groups run every projection, norm, expert and the head once over all rows, the cache stores, indexer and
     //   flash per group on its slot's caches and Engram per row from its slot's history, so every row is bitwise its slot
     //   alone (forward_rows' per-row invariant: no reduction depends on the row count or on another row).
     //   Returns device [rows][hidden] output_norm rows (the MTP teacher input; stable until the next forward_slots), greedy
-    //   ids of a rows pass in rows_greedy(). auto_commit false keeps the window until commit_slots(accept[g]). Synchronises.
+    //   ids of a rows pass in rows_greedy(). The leading `eager` groups commit immediately; the rest are resolved by
+    //   commit_slots(accept[g]). Eager multi-group passes require the solo prefill to use the verify row path. Synchronises.
     void configure_slots(std::uint32_t n, std::uint32_t prefill_cap);
     [[nodiscard]] std::uint32_t slot_count() const noexcept;  // 0 before configure_slots
     [[nodiscard]] std::uint64_t slot_bytes() const noexcept;  // device bytes of the caches of slots 1 .. n-1 (receipt)
     [[nodiscard]] std::uint32_t slot_committed(std::uint32_t slot) const;
     void reset_slot(std::uint32_t slot);
     void bind_slot(std::uint32_t slot);
-    const float* forward_slots(const session::SlotRows* groups, std::uint32_t n, const std::uint32_t* tokens, bool auto_commit);
+    const float* forward_slots(const session::SlotRows* groups, std::uint32_t n, const std::uint32_t* tokens,
+                               std::uint32_t eager);
+    [[nodiscard]] bool slot_prefill_uses_verify_rows() const noexcept;
     void commit_slots(const std::uint32_t* accept);
     // Host [vocab] logits of the last row of the last prompt piece (forward_slots with one auto-committed group): prefill()'s
     // last-row logits (prompt_rows windows) or the last rows pass's logits row; the piece's next id = their first max.

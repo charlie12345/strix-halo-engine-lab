@@ -4,8 +4,7 @@
 // (strix/serve/packed_slot_cohort.hpp) with the shared per-lane MTP drafts (strix/serve/slot_mtp_drafts.hpp) does the rest.
 // Forward::forward_slots computes every row bitwise as the slot alone (hy4_hip_forward.hpp, "slots"); the engine contract
 // is rows::SlotEngine (hy4_hip_rows.hpp). Declared: the verify forward's rows (rows::kMaxVerifyRows, every lane's rows of a
-// round together), prompt passes of their own (one whole prompt piece per pass on its slot, prefill windows inside; prompt
-// rows never ride in a decode round), the widest MTP pass and the drafter arms of models/hy4-flash.toml.
+// round together), the prompt geometry, the widest MTP pass and the drafter arms of models/hy4-flash.toml.
 // Home: specific (declared data only).
 
 #include "hy4/hip/hy4_hip_forward.hpp"
@@ -36,11 +35,13 @@ class HipCohortBackend {
 public:
     // prompt_rows: the widest prompt piece of one lane (the serve passes whole prompts: the lone serve's prefill, so a
     // lane's ids equal the lone run's; Forward::prefill windows inside the piece).
-    HipCohortBackend(Forward& forward, std::uint32_t lanes, std::uint32_t prompt_rows)
+    HipCohortBackend(Forward& forward, std::uint32_t lanes, std::uint32_t prompt_rows, bool group_prompts = false)
         : engine_(forward, prompt_rows),
           cohort_(engine_, lanes, rows::kMaxVerifyRows, forward.max_positions(),
                   SlotDrafts::Declared{Forward::kNextnRows, cohort_arms()}) {
-        cohort_.set_prompt_passes({prompt_rows, 1U, false});
+        const bool shared = group_prompts && forward.slot_prefill_uses_verify_rows();
+        cohort_.set_prompt_passes({.rows = prompt_rows, .members = shared ? lanes : 1U, .ride = shared,
+                                   .group_rows = shared ? rows::kMaxVerifyRows : 0U});
     }
     HipCohortBackend(const HipCohortBackend&) = delete;
     HipCohortBackend& operator=(const HipCohortBackend&) = delete;

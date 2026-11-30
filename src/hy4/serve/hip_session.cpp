@@ -186,8 +186,8 @@ struct SlotService {
     hb::ForwardOptions options;
     hb::Forward forward;
     hb::HipCohortBackend backend;
-    SlotService(hb::ForwardOptions o, std::uint32_t lanes, std::uint32_t prefill_rows)
-        : options(std::move(o)), forward(options), backend(forward, lanes, prefill_rows) {}
+    SlotService(hb::ForwardOptions o, std::uint32_t lanes, std::uint32_t prefill_rows, bool group_prompts)
+        : options(std::move(o)), forward(options), backend(forward, lanes, prefill_rows, group_prompts) {}
 };
 } // namespace
 
@@ -231,7 +231,11 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
     if (options.slots > 1U) {  // DFly2's rows alias one sequence's caches: the slots draft with the MTP chain per lane
         // a whole prompt is one piece (the lone serve's Forward::prefill over the same windows: ids equal per lane)
         const std::uint32_t prefill_rows = native.context;
-        auto slots = std::make_shared<SlotService>(std::move(native), options.slots, prefill_rows);
+        const auto grouping = sv::PrefillGroupPolicy::from_env([](const char* name) {
+            const auto* value = envcfg::text(name);
+            return std::string(value ? value : "");
+        }, sv::PrefillGroupPolicy::Mode::off);
+        auto slots = std::make_shared<SlotService>(std::move(native), options.slots, prefill_rows, grouping.groups());
         slots->backend.set_drafting(enabled);
         SessionAssets assets;
         assets.tokenizer = std::move(tokenizer);
@@ -241,6 +245,9 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
         // round (one rows pass for every lane) or lanes (each lane's own speculator step) per live count, measured
         assets.cohort_config.lane_speculation.select_by_live = enabled && slots->backend.select_by_live();
         assets.cohort_config.prompt_slice = prefill_rows;
+        assets.cohort_config.prompt_group = grouping;
+        assets.cohort_config.burst_admission = assets.cohort->prompt_group_capacity().members > 1U;
+        assets.cohort_config.trace_steps = envcfg::flag("STRIX_COHORT_TRACE_STEPS", false);
         assets.context_tokens = slots->options.context;
         assets.vocab = slots->forward.config().vocab;
         assets.owner = std::move(slots);

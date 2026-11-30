@@ -176,12 +176,11 @@ using MtpDrafter = spec::MtpChain<MtpEngine<Fwd>, spec::EngineChainDev>;
 
 // ---- multi-slot: the engine contract of the shared packed slot cohort (strix/serve/packed_slot_cohort.hpp, with the
 // shared per-lane MTP drafts strix/serve/slot_mtp_drafts.hpp) over a forward with slots. Fwd additionally:
-// configure_slots(n, prefill_cap), reset_slot, forward_slots(groups, n, tokens, auto_commit) -> device output_norm rows,
+// configure_slots(n, prefill_cap), reset_slot, forward_slots(groups, n, tokens, eager) -> device output_norm rows,
 // commit_slots(accept), bind_slot (the MTP chain's slot), rows_greedy() (the rows pass's ids, host), rows_logits_device(),
-// slot_prompt_logits() (host logits of a prompt piece's last row), read_f32, has_nextn(), config().vocab. The cohort is
-// declared with prompt passes of their own (PackedPromptPasses{prompt rows, 1 member, no ride}): a forward is either ONE
-// prompt group (committed at once: Fwd's prompt piece, prefill windows) or decode groups only (one rows pass, pending until
-// commit_slots). A slot pass's Rows carry no device ids (top == nullptr: read_top answers from the pass's host ids); the
+// slot_prompt_logits() (host logits of a lone prompt piece's last row), read_f32, has_nextn(), config().vocab. A lone
+// prompt piece keeps the ordinary prefill path. When eligible, prompt groups may use the same rows pass as decode.
+// A slot pass's Rows carry no device ids (top == nullptr: read_top answers from the pass's host ids); the
 // next-token block's rows carry its device ids. Glue only: the schedule, acceptance and drafting are the shared cohort's.
 template <class Fwd>
 class SlotEngine {
@@ -205,12 +204,10 @@ public:
     // greedy id (a prompt piece: its last row's, from the piece's last-row logits by the first-max rule).
     void forward_slots(std::span<const session::SlotRows> groups, std::span<const std::uint32_t> ids, std::uint32_t prompts,
                        std::span<std::uint32_t> picks) {
-        if (prompts > 1U || (prompts == 1U && groups.size() != 1U))
-            throw std::logic_error("hy4 slots: a prompt piece runs alone (PackedPromptPasses: one member, no ride)");
         const auto n = static_cast<std::uint32_t>(groups.size());
-        const float* hidden = f_.forward_slots(groups.data(), n, ids.data(), prompts == 1U);
+        const float* hidden = f_.forward_slots(groups.data(), n, ids.data(), prompts);
         rows_ = {nullptr, hidden, hidden};
-        prompt_ = prompts == 1U;
+        prompt_ = prompts == 1U && n == 1U;
         if (prompt_) {
             const auto& logits = f_.slot_prompt_logits();
             if (logits.size() != cfg_.vocab) throw std::logic_error("hy4 slots: prompt piece logits");
@@ -232,7 +229,6 @@ public:
         f_.read_f32(f_.rows_logits_device() + std::size_t{row} * cfg_.vocab, std::min<std::size_t>(out.size(), cfg_.vocab), out.data());
     }
     void commit_slots(std::span<const std::uint32_t> keep) {
-        if (prompt_) return;  // a prompt piece committed at once
         f_.commit_slots(keep.data());
     }
     void read_top(const Rows& r, std::uint32_t n, std::uint32_t* host) {

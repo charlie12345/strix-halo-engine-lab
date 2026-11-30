@@ -995,10 +995,13 @@ void reset_slot(std::uint32_t slot) {
     res_start = kNoResident;
 }
 
-const float* forward_slots(const strix::session::SlotRows* groups, std::uint32_t n, const std::uint32_t* toks, bool auto_commit) {
+const float* forward_slots(const strix::session::SlotRows* groups, std::uint32_t n, const std::uint32_t* toks,
+                           std::uint32_t eager) {
     if (seqs.empty()) throw std::logic_error("hy4 hip forward: configure_slots first");
     if (!book.pending().empty() || vr.rows != 0U) throw std::logic_error("hy4 hip forward: commit_slots before the next forward_slots");
-    const bool prompt = n == 1U && auto_commit;
+    if (eager > n || (n > 1U && eager != 0U && rmax != 0U))
+        throw std::invalid_argument("hy4 hip forward: grouped prompts require the solo verify row prefill");
+    const bool prompt = n == 1U && eager == 1U;
     const auto& plan = book.plan(groups, n, prompt ? slot_prefill_cap : 0U);
     const std::uint32_t R = book.planned_rows();
     for (std::uint32_t i = 0; i < R; ++i)
@@ -1013,19 +1016,29 @@ const float* forward_slots(const strix::session::SlotRows* groups, std::uint32_t
         book.finish(true);
         return hidden;
     }
-    if (plan.size() == 1U) {  // a lone group: the lone-sequence verify pass on its slot (the incumbent launches)
-        bind_slot(plan.front().slot);
-        forward_rows({toks, R}, false);
-    } else {
-        forward_groups(plan, toks, R);
-    }
     const float* hidden = vr.xn;
-    if (nx.on) {  // a later next-token pass reuses the rows workspace (vr.xn): the teacher rows get their own copy
-        check(hipMemcpyAsync(slot_hidden, vr.xn, std::size_t{R} * c.hidden * 4U, hipMemcpyDeviceToDevice, s), "slot hidden copy");
-        hidden = slot_hidden;
+    try {
+        if (plan.size() == 1U) {
+            bind_slot(plan.front().slot);
+            forward_rows({toks, R}, false);
+        } else {
+            forward_groups(plan, toks, R);
+        }
+        if (nx.on) {  // the next-token pass reuses vr.xn
+            check(hipMemcpyAsync(slot_hidden, vr.xn, std::size_t{R} * c.hidden * 4U, hipMemcpyDeviceToDevice, s), "slot hidden copy");
+            hidden = slot_hidden;
+        }
+    } catch (...) {
+        for (const auto& grp : plan) {
+            bind_slot(grp.slot);
+            pos = grp.pos0;
+            tokens.resize(pos);
+        }
+        vr.rows = 0U;
+        throw;
     }
-    if (auto_commit) vr.rows = 0U;  // every row stays: each slot already sits past its rows
-    book.finish(auto_commit);
+    if (eager == n) vr.rows = 0U;
+    book.finish_eager(eager);
     return hidden;
 }
 

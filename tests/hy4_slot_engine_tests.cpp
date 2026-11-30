@@ -60,9 +60,11 @@ public:
         book_.reset(s);
         hist_.at(s).clear();
     }
-    const float* forward_slots(const ss::SlotRows* g, std::uint32_t n, const std::uint32_t* toks, bool auto_commit) {
+    const float* forward_slots(const ss::SlotRows* g, std::uint32_t n, const std::uint32_t* toks, std::uint32_t eager) {
         CHECK(book_.pending().empty());
-        const bool prompt = n == 1U && auto_commit;
+        const bool prompt = n == 1U && eager == 1U;
+        if (n > 1U && eager == n) ++grouped_prompts;
+        if (eager != 0U && eager < n) ++mixed_passes;
         const auto& plan = book_.plan(g, n, prompt ? cap_ : 0U);
         const auto R = book_.planned_rows();
         if (!prompt) {
@@ -89,7 +91,7 @@ public:
             }
         }
         if (prompt) slot_last_.assign(logits_.end() - kVocab, logits_.end());
-        book_.finish(auto_commit);
+        book_.finish_eager(eager);
         return hidden_.data();
     }
     void commit_slots(const std::uint32_t* accept) {
@@ -120,6 +122,7 @@ public:
 
     std::uint32_t bound = 0, configured = 0, passes = 0, multi_passes = 0, max_groups = 0, nextn_calls = 0;
     std::uint32_t prompt_passes = 0, widest_prompt = 0;
+    std::uint32_t grouped_prompts = 0, mixed_passes = 0;
 
 private:
     struct NextnRows {
@@ -180,10 +183,39 @@ void prompt_passes_contract() {
     CHECK(refused);  // narrower than the forward
 }
 
+void grouped_prompt_and_continuous_admission() {
+    FakeForward f;
+    Engine engine(f, kPromptRows);
+    Backend be(engine, 4U, kVerifyRows, kContext, Drafts::Declared{FakeForward::kNextnRows, kArms});
+    be.set_prompt_passes({.rows = kPromptRows, .group_rows = kVerifyRows});
+    sv::CohortConfig cfg;
+    cfg.context_draft = false;
+    cfg.prompt_slice = kPromptRows;
+    cfg.burst_admission = true;
+    sv::CohortDecoder decoder(be, cfg);
+    std::vector<sv::CohortRequest> requests = {
+        {0, {22, 7, 9}, 18, {}}, {1, {9, 6, 8, 5}, 20, {}}, {2, {4, 3, 2, 1, 0, 7, 8, 3, 5}, 17, {}}};
+    decoder.submit(requests[0]);
+    decoder.submit(requests[1]);
+    decoder.step();
+    CHECK(f.grouped_prompts == 1U && decoder.grouped_prompts() == 2U && f.prompt_passes == 0U);
+    while (decoder.decode_passes() == 0U) decoder.step();
+    decoder.submit(requests[2]);
+    decoder.run();
+    const auto finished = decoder.take_finished();
+    CHECK(finished.size() == requests.size());
+    for (const auto& result : finished) {
+        const auto& request = requests.at(result.id);
+        CHECK(result.error.empty() && result.ids == reference(request.prompt, static_cast<std::uint32_t>(request.max_tokens)));
+    }
+    CHECK(f.mixed_passes >= 2U && f.prompt_passes == 0U);
+}
+
 }  // namespace
 
 int main() {
     prompt_passes_contract();
+    grouped_prompt_and_continuous_admission();
     FakeForward f;
     Engine engine(f, kPromptRows);
     Backend be(engine, 8U, kVerifyRows, kContext, Drafts::Declared{FakeForward::kNextnRows, kArms});

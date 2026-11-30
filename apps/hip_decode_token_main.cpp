@@ -4218,7 +4218,7 @@ static int run_decode_entry(
             tiled.ladder_tail_rows = options.known_prefix_ladder_tail_rows;
             if (options.rtx_state_import)
                 tiled.rtx_import = std::make_shared<strix::RtxStateImportRegistry>(strix::decode_cli::hip_pinned_prefix_buffer, 2,
-                    options.rtx_state_import_decode_threads);
+                    options.rtx_state_import_decode_threads, strix::env_number<unsigned>("STRIX_RTX_IMPORT_PARKED", 1U, 1U, 8U));
             tiled.reset_state = [&] {
                 check_hip(hipDeviceSynchronize(), "tiled MTP prompt reset fence");
                 if(prefix_state) prefix_state->before_target_reset();

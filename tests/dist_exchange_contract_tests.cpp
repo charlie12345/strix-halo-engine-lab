@@ -283,12 +283,18 @@ void carry_interop() {
 void one_way_routes() {
     const std::size_t sizes[] = {std::size_t{64} << 10U, std::size_t{1} << 20U, (std::size_t{1} << 20U) + 64U,
                                  std::size_t{16} << 20U, (std::size_t{5} << 20U) + 192U};
+    // The default table (above 1 MB the host path up to the host capacity) and an explicit mixed tail.
+    const std::string mixed_table = "65536:host,1048576:gpu:2,inf:mix:2:35";
+    for (const bool mixed : {false, true})
     for (const std::size_t n : sizes) {
         for (const unsigned from : {0U, 1U}) {
-            std::fprintf(stderr, "[dist-contract] one_way_routes bytes=%zu from=%u\n", n, from);
+            std::fprintf(stderr, "[dist-contract] one_way_routes bytes=%zu from=%u mixed=%d\n", n, from, mixed ? 1 : 0);
             auto ranks = make_pair({.direct = true, .max_bytes = std::size_t{16} << 20U,
                                     .direct_capacity = std::size_t{512} << 10U});
+            if (mixed)
+                for (auto& rank : ranks) rank.comm->set_routes(mixed_table);
             const std::string route = ranks[0].comm->route_text();
+            if (!mixed) expect(route == "65536:host,1048576:gpu:2,16777216:host,inf:mix:2:35", "default table with host streams: " + route);
             std::array<bool, 2> moved{};
             std::array<unsigned, 2> records{};
             const auto errors = run(ranks, [&](unsigned r, Rank& rank) {
@@ -308,19 +314,22 @@ void one_way_routes() {
             expect(ranks[0].direct->hints.load() == 0U && ranks[1].direct->hints.load() == 0U, label + ": an early receive was posted");
             const std::uint64_t host = ranks[from].host->sent.load();
             const bool device_only = n > (std::size_t{64} << 10U) && n <= (std::size_t{1} << 20U);
-            const bool host_only = n <= (std::size_t{64} << 10U);
+            const bool host_only = n <= (std::size_t{64} << 10U) || (!mixed && n > (std::size_t{1} << 20U));
             if (host_only) expect(host == n + sizeof(Trailer) && tx.bytes_tx == 0U, label + ": host route");
             else if (device_only) expect(host == 0U && tx.bytes_tx == n, label + ": device route");
             else expect(host > sizeof(Trailer) && tx.bytes_tx > 0U && host - sizeof(Trailer) + tx.bytes_tx == n, label + ": mixed route split");
         }
     }
     // An engine without a one-way form: device and mixed routes refuse (nothing sent), the host route still goes one way.
+    for (const bool mixed : {false, true})
     for (const std::size_t n : {std::size_t{1} << 20U, std::size_t{16} << 20U, std::size_t{64} << 10U}) {
-        std::fprintf(stderr, "[dist-contract] one_way_routes unsupported bytes=%zu\n", n);
+        std::fprintf(stderr, "[dist-contract] one_way_routes unsupported bytes=%zu mixed=%d\n", n, mixed ? 1 : 0);
         auto ranks = make_pair({.direct = true, .one_way_form = false, .max_bytes = std::size_t{16} << 20U});
+        if (mixed)
+            for (auto& rank : ranks) rank.comm->set_routes(mixed_table);
         std::array<bool, 2> moved{};
         const auto errors = run(ranks, [&](unsigned r, Rank& rank) { moved[r] = one_way(*rank.comm, r, 0U, n, 6U); });
-        const bool host_route = n <= (std::size_t{64} << 10U);
+        const bool host_route = n <= (std::size_t{64} << 10U) || (!mixed && n > (std::size_t{1} << 20U));
         expect(errors[0].empty() && errors[1].empty(), "no one-way form " + std::to_string(n) + ": " + errors[0] + " | " + errors[1]);
         expect(moved[0] == host_route && moved[1] == host_route, "no one-way form " + std::to_string(n) + ": transfer() answer");
         if (!host_route) expect(ranks[0].host->sent.load() == 0U && ranks[1].host->sent.load() == 0U, "no one-way form: nothing sent");

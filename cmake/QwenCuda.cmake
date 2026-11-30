@@ -178,7 +178,7 @@ add_executable(qwen_session_reservation_test tests/session_reservation_tests.cpp
 target_include_directories(qwen_session_reservation_test PRIVATE include)
 add_test(NAME qwen_session_reservation COMMAND qwen_session_reservation_test)
 add_executable(qwen_cohort_e2e tests/cuda/qwen_cohort_e2e.cu)
-target_link_libraries(qwen_cohort_e2e PRIVATE strix_qwen_cuda strix_qwen_handoff strix_mtp_depth)
+target_link_libraries(qwen_cohort_e2e PRIVATE strix_qwen_cuda strix_serve_win strix_mtp_depth)
 # Multi-segment QSA core == per-segment layer_core on random data (device, no model): qwen_qsa_multi_test <tables dir>
 add_executable(qwen_qsa_multi_test tests/cuda/qwen_qsa_multi_test.cu)
 target_link_libraries(qwen_qsa_multi_test PRIVATE strix_qwen_cuda)

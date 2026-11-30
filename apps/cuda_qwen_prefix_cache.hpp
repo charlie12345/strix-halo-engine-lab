@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/cuda/qwen_prefix_identity.hpp"
+#include "strix/serve/engine.hpp"
 #include "strix/cuda/qwen_options.hpp"
 #include "strix/cuda/qwen_prefix_store.hpp"
 #include "strix/cuda/qwen_prefix_pool.hpp"
@@ -24,6 +25,7 @@ struct Settings {
     // Root mark: also checkpoint at the last block boundary inside the request's system + tools prefix
     // (GenerationJob::stable_prefix), so other conversations with that prefix resume there. Off until measured.
     bool root = false;
+    std::optional<std::uint64_t> max_intermediate = {};
     std::uint64_t host_bytes = default_host_budget(), vram_bytes = 0;
     // Reply end (--reply-cache): when a reply finishes, keep the whole lane (rows [0, prompt + reply - 1) + fixed state)
     // in the shared serve::ConversationSnapshotCache, keyed by prompt + reply. A follow-up turn that repeats the reply
@@ -104,6 +106,17 @@ class Cache {
     }
 
 public:
+    struct Plan {
+        std::vector<std::uint64_t> stops, selected;
+        bool bounded = false;
+        std::uint64_t root = 0, end = 0;
+
+        bool publishes(std::uint64_t p) const {
+            return std::binary_search(selected.begin(), selected.end(), p);
+        }
+        bool intermediate(std::uint64_t p) const { return bounded && p != root && p != end; }
+    };
+
     Cache(const qwen_prefill::Config& config, const Settings& settings)
         : settings_(settings), mtp_(!config.mtp_sidecar_gguf.empty()), target_(qwen_options::numerical_identity(config).hash) {
         if (settings_.enabled) {
@@ -144,16 +157,29 @@ public:
         std::cerr << "strix-cuda-qwen-serve: prefix cache " << (settings_.enabled ? "on" : "off")
                   << ", host " << settings_.host_bytes / 1048576 << " MiB, VRAM " << settings_.vram_bytes / 1048576
                   << " MiB, block " << settings_.block << ", stride " << settings_.stride
+                  << ", intermediate limit " << (settings_.max_intermediate ? std::to_string(*settings_.max_intermediate) : "grid")
                   << ", root " << (settings_.root ? "on" : "off") << ", reply " << (reply_ ? "on" : "off")
                   << " (" << settings_.reply_bytes / 1048576 << " MiB)" << std::endl;
     }
 
     bool enabled() const { return bool(store_); }
 
-    // stable_prefix: the request's system + tools prefix in tokens (0: none); used only with the root mark on.
-    std::vector<std::uint64_t> plan(std::uint64_t n, std::uint64_t restored, std::uint64_t stable_prefix = 0) const {
-        return enabled() ? capture_points(n, settings_.block, restored, settings_.stride, settings_.root ? stable_prefix : 0)
-                         : std::vector<std::uint64_t>{};
+    Plan plan(const serve::GenerationJob& job, std::uint64_t restored) const {
+        Plan p;
+        if (!enabled()) return p;
+        const auto n = job.prompt.size();
+        const auto root = settings_.root ? job.stable_prefix : 0U;
+        p.stops = capture_points(n, settings_.block, restored, settings_.stride, root);
+        // The full grid still ends prefill chunks; publication preserves the
+        // chunk schedule and the family's numerical identity.
+        if (settings_.max_intermediate) {
+            p.bounded = true;
+            p.root = session::root_mark(root, n, settings_.block, 2);
+            if (!p.stops.empty()) p.end = p.stops.back();
+            p.selected = capture_points(n, settings_.block, restored, settings_.stride, root,
+                                        settings_.max_intermediate, job.message_starts);
+        } else p.selected = p.stops;
+        return p;
     }
 
     std::uint64_t restore(qwen_prefill::Prefill& engine, qwen_prefill::SessionId session,
@@ -181,14 +207,14 @@ public:
     }
 
     double capture(qwen_prefill::Prefill& engine, qwen_prefill::SessionId session,
-                  const std::vector<std::uint32_t>& prompt, std::uint64_t position) noexcept {
+                  const std::vector<std::uint32_t>& prompt, std::uint64_t position, bool intermediate) noexcept {
         if (!store_) return 0;
         CaptureTiming timing;
         try {
             qwen_prefix::capture(*store_, identity_, prompt, settings_.block, position, mtp_, engine.row_bytes(), engine.fixed_bytes(),
                 [&](const std::vector<qwen_prefill::RowSegment>& segments, void* fixed) {
                     engine.export_segments(session, segments, fixed);
-                }, &timing);
+                }, &timing, intermediate);
         } catch (const std::exception& ex) {
             store_->record_capture_failure();
             std::cerr << "qwen prefix capture skipped: " << ex.what() << std::endl;

@@ -94,6 +94,7 @@ struct ApiChatPrompt {
     // Resolves the virtual ids of tokens; null for a prompt without media rows.
     std::shared_ptr<const session::EmbedTable> embeds = {};
     bool tools_off = false;  // tool_choice "none" (set by the shared layer): a call the model still emits is withheld
+    std::vector<std::uint32_t> message_starts = {}; // proven against the final text/tokenizer binding
 };
 
 // Terminal domain data is frozen after the accepted ticket finishes. Hooks never
@@ -181,6 +182,9 @@ struct ApiConfig {
     std::string engine_description;          // free text for /api/status
     // Model family hooks; unset: the Qwen3.8 chat template, its output parser and its <tool_call> marker.
     std::function<std::string(const ChatTemplateInput&)> chat_renderer;
+    std::optional<std::uint64_t> prefix_intermediate_limit = {};
+    std::uint32_t prefix_mark_block = 0; // 0: no verified message cuts requested by the engine
+    std::string prefix_mark_salt = {};  // renderer/cache namespace of this binding, when one is assigned
     std::function<AssistantOutput(const std::string& text, bool thinking, const Json& tools)> output_parser;
     std::string tool_call_marker = "<tool_call>";  // streaming: content from this marker on is kept for the tool parse
     // tool_choice "none" after a history with tool calls: the closing instruction added to the prompt.

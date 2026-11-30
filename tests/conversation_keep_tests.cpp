@@ -178,6 +178,33 @@ void test_two_ranks_agree() {
     expect(sa.bytes <= n * 3, "budget respected");
 }
 
+void test_intermediate_pressure() {
+    const auto n = one(1000, 4);
+    ConversationKeep k(n * 4);
+    const auto mark = [&](std::uint64_t id, KeepKind kind) {
+        return cand(id, seq(static_cast<std::uint32_t>(10 * id), 4), 4, 1000, kind);
+    };
+    expect(k.store(mark(1, KeepKind::prompt_end)) && k.store(mark(2, KeepKind::intermediate)) &&
+           k.store(mark(3, KeepKind::intermediate)) && k.store(mark(4, KeepKind::reply_end)), "fill both priority classes");
+    k.touch(2);
+    expect(k.reclaim_plan(n * 4) == (std::vector<std::uint64_t>{3, 2, 1, 4}), "intermediates first, LRU per class");
+    expect(k.acquire(3), "lease one intermediate");
+    expect(k.oldest() == 2 && k.reclaim_plan(n * 4) == (std::vector<std::uint64_t>{2, 1, 4}),
+           "pressure skips a leased intermediate");
+    std::vector<std::uint64_t> victims;
+    expect(k.prepare(mark(5, KeepKind::prompt_end)) && k.victims(victims) && victims == (std::vector<std::uint64_t>{2}),
+           "an endpoint can displace the unleased intermediate");
+    expect(!k.commit(false) && k.get(2) && !k.get(5) && k.bytes() == n * 4, "cancel leaves the ledger unchanged");
+    expect(k.store(mark(5, KeepKind::prompt_end)) && !k.get(2), "endpoint evicts the intermediate");
+    expect(k.prepare(mark(6, KeepKind::intermediate)) && !k.victims(victims) && victims.empty(),
+           "an intermediate cannot evict an endpoint");
+    expect(!k.commit(false), "dispose of refused candidate");
+    expect(!k.store(cand(7, seq(10, 4), 4, 1000, KeepKind::intermediate)) && k.get(1),
+           "an equal key cannot downgrade an endpoint");
+    k.release(3);
+    expect(k.store(mark(6, KeepKind::intermediate)) && !k.get(3), "intermediates can displace older intermediates");
+}
+
 void test_capacity() {
     CapacityPool pool{"MemAvailable", 100ULL << 20, 10ULL << 20, {20ULL << 20, 5ULL << 20}};
     const auto base = report_slot_capacity({pool});
@@ -218,6 +245,7 @@ int main() {
     test_replacement_lru_budget();
     test_leases();
     test_pressure();
+    test_intermediate_pressure();
     test_two_ranks_agree();
     test_capacity();
     if (failures) { std::cerr << failures << " conversation keep check(s) failed" << std::endl; return 1; }

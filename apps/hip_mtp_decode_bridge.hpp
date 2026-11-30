@@ -94,6 +94,8 @@ struct MtpServeRequest {
     std::string session_id, session_operation, session_durability;
     std::span<const std::uint32_t> prompt;
     std::uint32_t stable_prefix = 0; // GenerationJob::stable_prefix: the prompt's root mark (prefix_root_capture)
+    std::optional<std::uint64_t> prefix_intermediate_limit = {};
+    std::vector<std::uint32_t> message_starts = {};
     std::uint64_t max_tokens = 0;
     std::span<const std::uint32_t> stop_tokens;
     // Context n-gram draft extension for this request: forced on/off, or unset = the engine's default.
@@ -361,7 +363,8 @@ public:
         const QualifiedMtpDraftPlan& qualified,const ActivatedMtpDraftPlan& activated,const ExecutionRuntimeResources& resources,
         DirectLaunchDispatcher& dispatcher,std::byte* held,std::shared_ptr<TokenSampler> final_sampler={},
         HipMtpHostRowSelector final_selector={},std::function<void(serve::GenerationProgress)> progress={}, bool session_resume=false, bool tiled_suffix=true, bool batch=false, BatchCertContext batch_cert={}, bool defer_cache_lookup=false,
-        std::uint32_t stable_prefix=0)
+        std::uint32_t stable_prefix=0, std::optional<std::uint64_t> intermediate_limit={},
+        std::span<const std::uint32_t> message_starts={})
         :tokens_(tokens.begin(),tokens.end()),tiled_(tiled),session_(session),target_(target),runtime_(runtime),qualified_(qualified),
          activated_(activated),resources_(resources),dispatcher_(dispatcher),held_(held),final_sampler_(std::move(final_sampler)),final_selector_(std::move(final_selector)),progress_(std::move(progress)) {
         producer_rotary_=model.rotary_identity();
@@ -430,6 +433,8 @@ public:
         deferred_lookup_=defer_cache_lookup && tiled_.cache && tiled_.cache->joining_allowed() && !session_resume;
         start_=std::chrono::steady_clock::now();
         stable_prefix_=stable_prefix;
+        intermediate_limit_=intermediate_limit;
+        if (intermediate_limit_) message_starts_.assign(message_starts.begin(), message_starts.end());
         if(session_resume) {
             restored_=session_.next_position;
             if(!restored_ || restored_>=n_ || runtime_.next_source_position()+1U!=restored_)
@@ -968,11 +973,14 @@ private:
         if(!tiled_.cache || !certified_request_) return;
         if(const auto root=prefix_root_capture(stable_prefix_,n_,plan_config_.rows); root>restored_)
             tiled_.cache->request_capture(root);
+        tiled_.cache->plan_publication(restored_, stable_prefix_, intermediate_limit_, message_starts_);
     }
     QwenTiledPlanConfig plan_config_;
     bool certified_request_=false,batch_=false;
     bool deferred_lookup_=false;
     std::uint32_t stable_prefix_=0;
+    std::optional<std::uint64_t> intermediate_limit_;
+    std::vector<std::uint32_t> message_starts_;
     BatchCertContext batch_cert_;
     std::vector<QwenUnitExec> trace_;
     std::uint64_t request_order_=0;
@@ -1276,9 +1284,11 @@ inline HipMtpTargetHiddenTicket run_tiled_mtp_prompt(std::span<const std::uint32
     const ExecutionRuntimeResources& resources,DirectLaunchDispatcher& dispatcher,std::byte* held,std::string& receipt,
     std::shared_ptr<TokenSampler> final_sampler={},HipMtpHostRowSelector final_selector={},
     std::function<void(serve::GenerationProgress)> progress={},std::uint32_t stable_prefix=0,DeferredMtpPriming* deferred=nullptr,
-    bool whole_prompt=false,bool final_block=true) {
+    bool whole_prompt=false,bool final_block=true,std::optional<std::uint64_t> intermediate_limit={},
+    std::span<const std::uint32_t> message_starts={}) {
     TiledMtpPrompt prompt(tokens,model,compiled,tiled,session,target,runtime,qualified,activated,resources,dispatcher,held,
-        std::move(final_sampler),std::move(final_selector),std::move(progress),false,true,false,{},false,stable_prefix);
+        std::move(final_sampler),std::move(final_selector),std::move(progress),false,true,false,{},false,stable_prefix,
+        intermediate_limit,message_starts);
     if(deferred) prompt.allow_deferred_priming(whole_prompt,final_block);
     while(!prompt.done()) prompt.step();
     auto ticket=prompt.finish(receipt);
@@ -1322,6 +1332,8 @@ struct MtpBatchRequest {
     serve::CacheRetention cache_retention = serve::CacheRetention::server_policy;
     std::vector<std::uint32_t> prompt;
     std::uint32_t stable_prefix = 0; // GenerationJob::stable_prefix: the prompt's root mark (prefix_root_capture)
+    std::optional<std::uint64_t> prefix_intermediate_limit = {};
+    std::vector<std::uint32_t> message_starts = {};
     std::uint64_t max_tokens = 0;
     std::vector<std::uint32_t> stop_tokens;
     std::shared_ptr<TokenSampler> sampler; // null: first-max selection
@@ -1777,7 +1789,8 @@ private:
             *s.runtime, qualified_, activated_, s.parents->resources, *s.dispatcher, s.held, s.request.sampler,
             s.request.constraint?HipMtpHostRowSelector{[state=s.request.constraint](auto row){return state->select(row);}}:HipMtpHostRowSelector{},
             s.request.on_progress,false,true,true,batch_cert_context(s),
-            options_.prefix_cache_inflight && interleave_ && !service_mode_,s.request.stable_prefix);
+            options_.prefix_cache_inflight && interleave_ && !service_mode_,s.request.stable_prefix,
+            s.request.prefix_intermediate_limit,s.request.message_starts);
         static_cast<void>(m);
         ++stats_.admitted;
         s.order = stats_.admitted;
@@ -3308,7 +3321,8 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                         pending=run_tiled_mtp_prompt(q.prompt,model,compiled,parents->tiled,session,*target,*runtime,qualified,activated,
                             r,dispatcher,tiled_held,request_receipt,{},
                             q.constraint?HipMtpHostRowSelector{[state=q.constraint](auto row){return state->select(row);}}:HipMtpHostRowSelector{},q.on_progress,
-                            q.stable_prefix,defer_request?&request_priming:nullptr,defer_request,false);
+                            q.stable_prefix,defer_request?&request_priming:nullptr,defer_request,false,
+                            q.prefix_intermediate_limit,q.message_starts);
                         static const bool state_digest=strix::envcfg::flag("STRIX_PREFIX_CACHE_DIGEST", false);
                         if(state_digest && parents->tiled.cache)
                             out.prompt_state_digest=model_content_identity_hex(parents->tiled.cache->state_digest(session.next_position));

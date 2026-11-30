@@ -5,6 +5,8 @@
 #include <condition_variable>
 
 #include "strix/serve/chat_template.hpp"
+#include "strix/serve/message_starts.hpp"
+#include "strix/serve/prefix_mark_options.hpp"
 #include "strix/serve/constraint_selection.hpp"
 #include "strix/serve/cycle_receipt.hpp"
 #include "strix/power/sampler.hpp"
@@ -623,6 +625,7 @@ struct ApiService::Impl {
         try { expanded = session::expand_embed_rows(prompt.tokens, first, layouts); }
         catch (const std::invalid_argument& e) { throw ApiError(500, "server_error", std::string("media expansion failed: ") + e.what()); }
         prompt.stable_prefix = static_cast<std::uint32_t>(expanded.map_offset(prompt.stable_prefix));
+        prompt.message_starts.clear(); // text-only proof ends when virtual rows are spliced in
         prompt.tokens = std::move(expanded.tokens);
         prompt.embeds = std::make_shared<const session::EmbedTable>(std::move(leases));
         req.table = prompt.embeds;
@@ -847,6 +850,7 @@ struct ApiService::Impl {
         : config(std::move(c)), tokenizer(std::move(t)), queue(q), context_tokens(context),
           engine_samples(samples && config.engine_sampling_filters.temperature && config.engine_sampling_filters.seed),
           expiry_seconds(expiry_from(config.observe_expiry_seconds)) {
+        if (!config.prefix_intermediate_limit) config.prefix_intermediate_limit = prefix_intermediate_limit();
         build_media();
         if (config.capabilities) build_capabilities();
     }
@@ -1112,6 +1116,25 @@ struct ApiService::Impl {
         out.tokens = encode_prompt(text);
         out.thinking = !input.enable_thinking || *input.enable_thinking;
         out.tools = input.tools;
+        if (config.prefix_mark_block && config.prefix_intermediate_limit.value_or(0) &&
+            (!api_media || api_media->items.empty())) {
+            ChatTemplateInput head = input;
+            head.add_generation_prompt = false;
+            const MessageStartIdentity identity{config.model_id, config.prefix_mark_salt};
+            auto& history = head.messages.as_array();
+            while (history.size() > 1U && out.message_starts.size() < *config.prefix_intermediate_limit) {
+                history.pop_back();
+                try {
+                    const auto prefix = config.chat_renderer ? config.chat_renderer(head) : render_chat_template(head);
+                    const auto cut = message_start(text, out.tokens, prefix, identity, identity,
+                        [&](std::string_view part) { return tokenizer->encode(part, true); });
+                    if (cut && *cut % config.prefix_mark_block == 0 &&
+                        (out.message_starts.empty() || *cut < out.message_starts.back()))
+                        out.message_starts.push_back(*cut);
+                } catch (const ChatTemplateError&) {} // some templates cannot render a partial history
+            }
+            std::reverse(out.message_starts.begin(), out.message_starts.end());
+        }
         // the stable prefix: the leading system messages and the tools rendered alone, when their tokens begin the prompt
         std::size_t lead = 0;
         while (lead + 1U < normalized.size()) {
@@ -1545,7 +1568,8 @@ struct ApiService::Impl {
     }
 
     std::shared_ptr<GenerationTicket> submit(std::vector<std::uint32_t> prompt, std::uint32_t max_tokens, const ResolvedSampling& sampling,
-        const Json& body, std::uint32_t stable_prefix = 0, std::shared_ptr<const ConstraintSpec> spec = {}, std::shared_ptr<GenerationContext> context = {}) {
+        const Json& body, std::uint32_t stable_prefix = 0, std::shared_ptr<const ConstraintSpec> spec = {},
+        std::shared_ptr<GenerationContext> context = {}, std::vector<std::uint32_t> message_starts = {}) {
         if (sampling.requested_sample && !engine_samples && config.sampling_policy == "reject")
             throw ApiError(400, "invalid_request_error", "sampling is refused on this server (sampling policy reject): send temperature 0 and no top_k, top_p or min_p", "temperature");
         (void)bool_or(body, "return_token_ids", false); // reject malformed presentation before admission
@@ -1576,6 +1600,8 @@ struct ApiService::Impl {
         job.prompt = std::move(prompt);
         if (api_media && api_media->table) job.embeds = api_media->table; // resolves the virtual ids of this prompt
         job.stable_prefix = stable_prefix;
+        job.prefix_intermediate_limit = config.prefix_intermediate_limit;
+        job.message_starts = std::move(message_starts);
         job.max_tokens = max_tokens;
         job.stop_tokens = config.stop_tokens;
         job.sampling = sampling;
@@ -1928,7 +1954,8 @@ struct ApiService::Impl {
         const auto limit = max_tokens(body, prompt.tokens.size());
         const auto spec = constraint(body, prompt, sampling_params, stops, limit);
         const auto initial_receipt = config.stream_receipts || spec ? receipt(nullptr, note, body, limit, sampling_params, spec) : Json();
-        auto ticket = submit(prompt.tokens, limit, sampling_params, body, prompt.stable_prefix, spec, prompt.context);
+        auto ticket = submit(prompt.tokens, limit, sampling_params, body, prompt.stable_prefix, spec, prompt.context,
+                             std::move(prompt.message_starts));
         queue_headers(response, *ticket);
         const auto id = completion_id(config.chat_id_prefix);
         const auto created = unix_now();
@@ -2260,7 +2287,8 @@ struct ApiService::Impl {
         const auto progress_interval = progress_seconds(chat);
         const auto limit = max_tokens(chat, prompt.tokens.size());
         const auto spec = constraint(body, prompt, params, stops, limit, true);
-        auto ticket = submit(prompt.tokens, limit, params, chat, prompt.stable_prefix, spec, prompt.context);
+        auto ticket = submit(prompt.tokens, limit, params, chat, prompt.stable_prefix, spec, prompt.context,
+                             std::move(prompt.message_starts));
         const auto id = config.timed_completion_envelope ? completion_id("resp_") : random_id("resp_");
         const auto created = unix_now();
         RecentRequest entry{id, "responses", "ok", created};
@@ -2641,7 +2669,8 @@ struct ApiService::Impl {
         const auto limit = max_tokens(body, prompt.tokens.size());
         const auto spec = constraint(chat, prompt, sampling_params, stops, limit);
         const auto initial_receipt = config.stream_receipts || spec ? receipt(nullptr, note, body, limit, sampling_params, spec) : Json();
-        auto ticket = submit(prompt.tokens, limit, sampling_params, body, prompt.stable_prefix, spec, prompt.context);
+        auto ticket = submit(prompt.tokens, limit, sampling_params, body, prompt.stable_prefix, spec, prompt.context,
+                             std::move(prompt.message_starts));
         queue_headers(response, *ticket);
         const auto id = config.timed_completion_envelope ? completion_id("msg_") : random_id("msg_");
         RecentRequest entry{id, "messages", "ok", unix_now()};

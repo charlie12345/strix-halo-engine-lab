@@ -81,6 +81,7 @@ struct PrefixCacheCheckpoint {
     ModelContentIdentity identity, digest;
     std::vector<std::uint64_t> producer_certificate; // nonempty: certified producer family
     std::string conversation; // retention only; never serialized or part of numerical identity
+    bool intermediate_mark = false; // optional publication, first to yield under host pressure
     std::uint64_t position = 0;  // P = segments.size() * block_rows
     std::uint32_t block_rows = 0;
     std::vector<std::shared_ptr<const PrefixCacheSegment>> segments;
@@ -419,7 +420,7 @@ public:
         [[nodiscard]] std::uint64_t position() const noexcept { return anchor_ ? position_ : 0; }
     };
     [[nodiscard]] QueueProtection protect_longest(const PrefixLookupTicket& ticket, std::uint64_t max_bytes = 0);
-    [[nodiscard]] bool contains(const ModelContentIdentity& digest);
+    [[nodiscard]] bool contains(const ModelContentIdentity& digest, bool promote_endpoint = false);
     // A retained segment with this digest (host tier only), or null.
     [[nodiscard]] std::shared_ptr<const PrefixCacheSegment> find_segment(const ModelContentIdentity& digest);
     // Inserts into the host tier under its retention policy and queues the disk write.
@@ -478,11 +479,13 @@ private:
         std::list<ModelContentIdentity>::iterator lru;
         std::uint64_t epoch = 0, reuse = 0;
         std::set<std::string> conversations;
+        bool intermediate_mark = false;
         bool protected_entry = false;
         std::uint32_t queue_refs = 0;      // live QueueProtection handles; eviction skips while nonzero
         std::uint64_t queue_bytes = 0;     // payload bytes charged to the queue-protection cap
     };
     std::shared_ptr<QueueProtection::Anchor> queue_anchor_;
+    std::size_t intermediate_marks_ = 0;
     std::uint64_t queue_protected_bytes_ = 0;
     void queue_release_locked(const QueueProtection&) noexcept;
     struct DigestLess {

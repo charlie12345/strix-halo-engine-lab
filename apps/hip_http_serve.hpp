@@ -124,6 +124,8 @@ public:
         request.cache_retention = job.cache_retention;
         request.prompt = job.prompt;
         request.stable_prefix = job.stable_prefix;
+        request.prefix_intermediate_limit = job.prefix_intermediate_limit;
+        request.message_starts = job.message_starts;
         request.max_tokens = job.max_tokens;
         request.stop_tokens = job.stop_tokens;
         request.ngram_draft = job.ngram_draft;
@@ -322,6 +324,7 @@ inline MtpDecodeServe make_http_serve(const Options& options, std::string engine
         serve::ApiConfig config;
         config.deployment = deployment;
         config.model_id = options.http_model_id;
+        config.prefix_mark_block = options.prefix_cache_host_bytes ? 1U : 0U;
         config.http_slots = options.http_batch ? options.http_batch : 1U;
         config.default_max_tokens = options.http_default_max_tokens;
         config.api_key = read_http_api_key(options.http_api_key_file);
@@ -551,6 +554,7 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
         warm_up_batch_runner(runner, options);
         serve::ApiConfig config;
         config.model_id = options.http_model_id;
+        config.prefix_mark_block = options.prefix_cache_host_bytes ? 1U : 0U;
         config.http_slots = options.http_batch ? options.http_batch : 1U;
         config.default_max_tokens = options.http_default_max_tokens;
         config.api_key = read_http_api_key(options.http_api_key_file);
@@ -648,6 +652,8 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
             request.cache_retention = job.cache_retention;
             request.prompt = job.prompt;
             request.stable_prefix = job.stable_prefix;
+            request.prefix_intermediate_limit = job.prefix_intermediate_limit;
+            request.message_starts = job.message_starts;
             request.max_tokens = job.max_tokens;
             request.stop_tokens = job.stop_tokens;
             request.on_tokens = callbacks.tokens;

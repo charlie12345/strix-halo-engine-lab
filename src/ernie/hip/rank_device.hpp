@@ -48,23 +48,27 @@ template <class T> T* device_alloc(std::size_t n) {
 class RankForward {
 public:
     // positions: the request context (--ctx); the attention caches, rope tables and selection buffers are sized by it.
-    RankForward(Weights& w, unsigned first, unsigned last, unsigned positions, unsigned slots = 1U)
-        : first_(first), last_(last), site_scratch_(w, kMaxRows), ffn_scratch_(kMaxRows),
-          attn_scratch_(std::min(kAttentionRows, kMaxRows), positions) {
+    // rows_cap: rows of one layers() call (the pair prompt window by default). ffn_tp / attn_tp: the two-rank
+    // tensor-parallel share of every layer (FfnTp, AttentionLayer::set_tp; nullptr = one rank, the unchanged path).
+    RankForward(Weights& w, unsigned first, unsigned last, unsigned positions, unsigned slots = 1U, unsigned rows_cap = kMaxRows,
+                const FfnTp* ffn_tp = nullptr, xport::tp_rows_join::RowsJoin* attn_tp = nullptr)
+        : first_(first), last_(last), rows_cap_(rows_cap), site_scratch_(w, rows_cap), ffn_scratch_(rows_cap),
+          attn_scratch_(std::min(kAttentionRows, (rows_cap + 127U) / 128U * 128U), positions) {  // scratch rows: whole 128-row pieces
         for (unsigned l = first; l < last; ++l) {
             const auto p = "model.layers." + std::to_string(l) + ".";
             sites_.push_back(std::make_unique<ResidualSite>(w, p + "self_attention_hyper_connection.",
                                                                  p + "input_layernorm.weight", site_scratch_));
             sites_.push_back(std::make_unique<ResidualSite>(w, p + "mlp_hyper_connection.",
                                                                  p + "post_attention_layernorm.weight", site_scratch_));
-            ffn_.push_back(std::make_unique<FfnLayer>(w, l, ffn_scratch_));
+            ffn_.push_back(std::make_unique<FfnLayer>(w, l, ffn_scratch_, 1.0F, ffn_tp));
         }
         for (unsigned l = first; l < last; ++l) attention_.push_back(std::make_unique<AttentionLayer>(w, l, positions, std::string{}, 0.0, &attn_scratch_,
             AttentionLayer::History::pooled, slots));
-        streams_ = device_alloc<float>(std::size_t{kMaxRows} * kFlat);
-        next_ = device_alloc<float>(std::size_t{kMaxRows} * kFlat);
-        x_ = device_alloc<float>(std::size_t{kMaxRows} * kHidden);
-        branch_ = device_alloc<float>(std::size_t{kMaxRows} * kHidden);
+        for (auto& a : attention_) a->set_tp(attn_tp);
+        streams_ = device_alloc<float>(std::size_t{rows_cap} * kFlat);
+        next_ = device_alloc<float>(std::size_t{rows_cap} * kFlat);
+        x_ = device_alloc<float>(std::size_t{rows_cap} * kHidden);
+        branch_ = device_alloc<float>(std::size_t{rows_cap} * kHidden);
     }
     ~RankForward() {
         for (void* p : {static_cast<void*>(streams_), static_cast<void*>(next_), static_cast<void*>(x_),
@@ -189,11 +193,11 @@ public:
     // Device bytes of the shared transient buffers: residual sites, FFN, and the step rows (streams, next, x, branch).
     [[nodiscard]] std::size_t scratch_bytes() const {
         return site_scratch_.bytes() + ffn_scratch_.bytes() + attn_scratch_.bytes() +
-               sizeof(float) * std::size_t{kMaxRows} * (2U * kFlat + 2U * kHidden);
+               sizeof(float) * std::size_t{rows_cap_} * (2U * kFlat + 2U * kHidden);
     }
 
 private:
-    unsigned first_, last_;
+    unsigned first_, last_, rows_cap_;
     SiteScratch site_scratch_;  // transient buffers of every residual site (one site runs at a time)
     FfnScratch ffn_scratch_;    // transient buffers of every FFN
     AttentionScratch attn_scratch_;  // transient buffers of every attention layer (launches of up to kAttentionRows rows)

@@ -4827,7 +4827,7 @@ if(STRIX_ENABLE_HIP_RUNTIME)
             HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
         # ERNIE pair rank runner: native device forward on shared families (src/ernie/hip), seam over the pair link
         add_executable(strix-ernie-rank apps/ernie_rank_main.hip)
-        target_link_libraries(strix-ernie-rank PRIVATE strix_ernie_engine strix_hc strix_tiled_core strix_dist strix_serve
+        target_link_libraries(strix-ernie-rank PRIVATE strix_tp_xport strix_ernie_engine strix_hc strix_tiled_core strix_dist strix_serve
             strix_hip_runtime)  # shared device argmax (core::ResidentGreedy) of the verify rows and the DSpark pick
         target_include_directories(strix-ernie-rank PRIVATE include src)
         strix_target_warnings(strix-ernie-rank)

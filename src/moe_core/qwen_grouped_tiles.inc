@@ -392,4 +392,3 @@ __device__ __forceinline__ void f16_consume_panel(Stage& s,unsigned rbase,unsign
     Issue::barrier();
     f16_accumulate_rows<units,false>(s,rbase,mb,cols,lane,acc);
 }
-

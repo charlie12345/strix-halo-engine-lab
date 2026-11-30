@@ -773,7 +773,8 @@ void forward_rows(std::span<const std::uint32_t> toks, bool want_logits) {
     if (vr.max == 0U) throw std::logic_error("hy4 hip forward: forward_rows needs ForwardOptions::verify_rows");
     if (vr.rows != 0U) throw std::logic_error("hy4 hip forward: forward_rows before commit_rows of the previous pass");
     if (R == 0U || R > vr.max) throw std::invalid_argument("hy4 hip forward: verify rows outside 1 .. verify_rows");
-    if (first != 0U || last != c.layers) throw std::logic_error("hy4 hip forward: forward_rows needs the whole model on this rank");
+    if (seqs.empty() && (first != 0U || last != c.layers))
+        throw std::logic_error("hy4 hip forward: split verify rows need configured slots");
     if (pos + R > context) throw std::runtime_error("hy4 hip forward: context full");
     for (const auto tk : toks)
         if (tk >= c.vocab) throw std::invalid_argument("hy4 hip forward: token outside the vocabulary");
@@ -796,7 +797,7 @@ void forward_rows(std::span<const std::uint32_t> toks, bool want_logits) {
 void vrows_run(const std::uint32_t* toks, std::uint32_t R, bool want_logits, std::chrono::steady_clock::time_point start) {
     check(hipMemsetAsync(dstatus_all, 0, 8U * c.layers * 4U, s), "expert status clear");
     const std::size_t n = 4U * std::size_t{c.hidden};
-    {
+    if (first == 0U) {
         const auto& te = t("token_embd.weight");
         std::vector<std::uint32_t> four(4U * std::size_t{R});
         for (std::size_t i = 0; i < four.size(); ++i) four[i] = toks[i / 4U];
@@ -822,21 +823,23 @@ void vrows_run(const std::uint32_t* toks, std::uint32_t R, bool want_logits, std
         }
     else
         pos = vr.p0 + R;
-    check(hcc::enqueue_mixes<kHead>(vr.x0, t("output_hc_fn.weight").f(), t("output_hc_base.weight").f(), t("output_hc_scale.weight").f(), R,
-                                    c.hidden, 1U, c.hc_eps, c.rms_eps, vr.mixh, vr.partial, s),
-          "head mixes verify rows");
-    check(hcc::enqueue_collapse<kHead>(vr.x0, vr.mixh, R, c.hidden, vr.u, s), "head collapse verify rows");
-    norm_rows(vr.u, t("output_norm.weight").f(), c.hidden, R, vr.xn);
-    linear_vrows("output.weight", vr.xn, c.hidden, c.vocab, R, vr.logits, false);
-    std::array<strix::ExecutionBufferAddress, rows::kMaxVerifyRows> lg{};
-    for (std::uint32_t r = 0; r < R; ++r)
-        lg[r] = {{}, reinterpret_cast<std::uintptr_t>(vr.logits + std::size_t{r} * c.vocab), std::uint64_t{c.vocab} * 4U, 0U};
-    const strix::ExecutionBufferAddress pa{{}, reinterpret_cast<std::uintptr_t>(vr.greedy_partials), vr.greedy_bytes, 0U};
-    strix::enqueue_hip_greedy_rows(std::span<const strix::ExecutionBufferAddress>(lg.data(), R), c.vocab, pa, vr.replies, s);
-    if (want_logits) {
-        vr.logits_host.resize(std::size_t{R} * c.vocab);
-        check(hipMemcpyAsync(vr.logits_host.data(), vr.logits, vr.logits_host.size() * 4U, hipMemcpyDeviceToHost, s), "verify logits read");
-    } else vr.logits_host.clear();
+    if (last == c.layers) {
+        check(hcc::enqueue_mixes<kHead>(vr.x0, t("output_hc_fn.weight").f(), t("output_hc_base.weight").f(), t("output_hc_scale.weight").f(), R,
+                                        c.hidden, 1U, c.hc_eps, c.rms_eps, vr.mixh, vr.partial, s),
+              "head mixes verify rows");
+        check(hcc::enqueue_collapse<kHead>(vr.x0, vr.mixh, R, c.hidden, vr.u, s), "head collapse verify rows");
+        norm_rows(vr.u, t("output_norm.weight").f(), c.hidden, R, vr.xn);
+        linear_vrows("output.weight", vr.xn, c.hidden, c.vocab, R, vr.logits, false);
+        std::array<strix::ExecutionBufferAddress, rows::kMaxVerifyRows> lg{};
+        for (std::uint32_t r = 0; r < R; ++r)
+            lg[r] = {{}, reinterpret_cast<std::uintptr_t>(vr.logits + std::size_t{r} * c.vocab), std::uint64_t{c.vocab} * 4U, 0U};
+        const strix::ExecutionBufferAddress pa{{}, reinterpret_cast<std::uintptr_t>(vr.greedy_partials), vr.greedy_bytes, 0U};
+        strix::enqueue_hip_greedy_rows(std::span<const strix::ExecutionBufferAddress>(lg.data(), R), c.vocab, pa, vr.replies, s);
+        if (want_logits) {
+            vr.logits_host.resize(std::size_t{R} * c.vocab);
+            check(hipMemcpyAsync(vr.logits_host.data(), vr.logits, vr.logits_host.size() * 4U, hipMemcpyDeviceToHost, s), "verify logits read");
+        } else vr.logits_host.clear();
+    }
     std::uint32_t bad = 0;
     check(hipMemcpyAsync(&bad, flag, 4, hipMemcpyDeviceToHost, s), "flag read");
     check(hipMemcpyAsync(stage->status, dstatus_all, 8U * c.layers * 4U, hipMemcpyDeviceToHost, s), "expert status read");
@@ -848,6 +851,7 @@ void vrows_run(const std::uint32_t* toks, std::uint32_t R, bool want_logits, std
                                      std::to_string(stage->status[8U * l]) + " down " + std::to_string(stage->status[8U * l + 4U]));
     if (bad & bf16_wire::kInexactFlag) throw std::runtime_error("hy4 hip forward: a TP join value is not a bfloat16 (verify rows, exact wire refused)");
     if (bad) throw std::runtime_error("hy4 hip forward: non-finite value in a cache / operand row (verify rows)");
+    if (last != c.layers) return;
     vr.greedy.resize(R);
     for (std::uint32_t r = 0; r < R; ++r) {
         if (vr.replies[r].status != 0U) throw std::runtime_error("hy4 hip forward: non-finite logit (verify rows greedy status)");
@@ -945,8 +949,8 @@ const float* slot_prompt(const std::uint32_t* toks, std::uint32_t n) {
 void configure_slots(std::uint32_t n, std::uint32_t prefill_cap) {
     if (!seqs.empty()) throw std::logic_error("hy4 hip forward: slots already configured");
     if (n == 0U) throw std::invalid_argument("hy4 hip forward: slots must be >= 1");
-    if (vr.max == 0U || first != 0U || last != c.layers)
-        throw std::logic_error("hy4 hip forward: slots need the whole model on this rank and ForwardOptions::verify_rows");
+    if (vr.max == 0U || ((first != 0U || last != c.layers) && rmax != 0U))
+        throw std::logic_error("hy4 hip forward: slots need verify rows and split slots require prompt_rows=0");
     if (tp.world != 1U) throw std::logic_error("hy4 hip forward: slots under tensor parallelism");
     if (df.on) throw std::logic_error("hy4 hip forward: slots with the DFly2 drafter (its rows alias slot 0's caches)");
     if (pf_mha) throw std::logic_error("hy4 hip forward: slots with STRIX_HY4_PF_MHA (its halo rows are one sequence's)");
@@ -1001,7 +1005,7 @@ const float* forward_slots(const strix::session::SlotRows* groups, std::uint32_t
     if (!book.pending().empty() || vr.rows != 0U) throw std::logic_error("hy4 hip forward: commit_slots before the next forward_slots");
     if (eager > n || (n > 1U && eager != 0U && rmax != 0U))
         throw std::invalid_argument("hy4 hip forward: grouped prompts require the solo verify row prefill");
-    const bool prompt = n == 1U && eager == 1U;
+    const bool prompt = n == 1U && eager == 1U && first == 0U && last == c.layers;
     const auto& plan = book.plan(groups, n, prompt ? slot_prefill_cap : 0U);
     const std::uint32_t R = book.planned_rows();
     for (std::uint32_t i = 0; i < R; ++i)

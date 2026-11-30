@@ -171,7 +171,7 @@ public:
     [[nodiscard]] std::uint32_t max_positions() const noexcept;      // options.context
 
     // ---- slots (shared bookkeeping strix/session/slot_book.hpp; serve binding strix/serve/packed_slot_cohort.hpp) ----
-    // configure_slots(n, prefill_cap): n sequences on this whole-model forward (verify_rows > 0). Slot 0 is the forward's own
+    // configure_slots(n, prefill_cap): n sequences (verify_rows > 0). A layer stage uses verify rows for prompts too. Slot 0 is the forward's own
     // sequence; slots 1 .. n-1 get their own cross-position caches (latent rows, indexer token / group keys, the next-token
     // block's), position and token history. The lone-sequence API (step, prefill, forward_rows, nextn_rows, ...) acts on the
     // BOUND slot: slot 0 until bind_slot / a slot call binds another (binding swaps host pointers only). Refused under TP,
@@ -193,6 +193,13 @@ public:
     void bind_slot(std::uint32_t slot);
     const float* forward_slots(const session::SlotRows* groups, std::uint32_t n, const std::uint32_t* tokens,
                                std::uint32_t eager);
+    // Layer split, verify-row forwards only. Residuals use the same FP32
+    // representation as the single-rank path at the cut.
+    void export_slot_hidden(float* host, std::uint32_t rows) const;
+    void import_slot_hidden(const float* host, std::uint32_t rows) const;
+    [[nodiscard]] std::size_t slot_state_bytes(std::uint32_t rows) const;
+    void export_slot_state(std::uint32_t lane, std::uint32_t rows, std::span<std::byte> state);
+    void import_slot_state(std::uint32_t lane, std::uint32_t rows, std::span<const std::byte> state);
     [[nodiscard]] bool slot_prefill_uses_verify_rows() const noexcept;
     void commit_slots(const std::uint32_t* accept);
     // Host [vocab] logits of the last row of the last prompt piece (forward_slots with one auto-committed group): prefill()'s

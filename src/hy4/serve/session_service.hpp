@@ -41,6 +41,11 @@ struct Options {
     // requests queue (the drafter selector with DFly2); N > 1 = N lanes, MTP chain per lane (DFly2 is one sequence's).
     std::uint32_t slots = 1;
     bool slots_given = false;
+    std::uint32_t pair_cut = 0, prefix_cache_mb = 0;
+    std::optional<unsigned> pair_rank;
+    std::uint16_t pair_port = 29651;
+    std::string peer, transport;
+    bool sessions = false;
 };
 
 // The family argument parser (argument 0 is NOT a program name). Throws std::invalid_argument on an unknown option,
@@ -70,6 +75,7 @@ void bind_api(sv::ApiConfig& config, const Options& options, const PackFacts& pa
 [[nodiscard]] const char* usage();
 
 struct SessionAssets {
+    std::unique_ptr<sv::SessionService> pair;
     std::shared_ptr<const sv::ApiTokenizer> tokenizer;
     std::unique_ptr<sv::GenerationEngine> engine;  // one lane (--slots 1)
     // --slots N > 1: the shared cohort backend over the slots of one forward (owned by `owner`) and its scheduling.

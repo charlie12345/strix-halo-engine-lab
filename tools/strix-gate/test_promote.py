@@ -73,6 +73,39 @@ class Promote(unittest.TestCase):
         for c in self.cases:
             (self.d / f"{c}-fast.f32").write_bytes(self.cand[c])
 
+    def test_selected_tail_spool_promotion_binds_the_full_prompt(self):
+        from tools.qualification.turbo_bar import spool
+
+        self.spec["capture"].update(format="spool-tail", logits="{case}-{arm}.bin")
+        self.spec_path.write_text(json.dumps(self.spec), encoding="utf-8")
+        band = self.band()
+        positions = list(range(N - R, N - 1))
+
+        def logits(case, arm):
+            path = self.d / f"{case}-{arm}.f32"
+            data = self.cand[case] if arm == "fast" else path.read_bytes()
+            return np.frombuffer(data, dtype="<f4").reshape(R, V)[:-1]
+
+        for case in self.cases:
+            for arm in ("exact", "n0"):
+                spool.write(band.logit(case, arm), band.manifest[case], positions, logits(case, arm))
+        promote.plan(band)
+        for case in self.cases:
+            spool.write(band.logit(case, "fast"), band.manifest[case], positions, logits(case, "fast"))
+        promote.witness(band)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(promote.gate(band), (0, "PASS"))
+        case = self.cases[0]
+        changed = band.manifest[case].copy()
+        changed[0] = (changed[0] + 1) % V  # historical prefix differs, scored labels are identical
+        spool.write(band.logit(case, "fast"), changed, positions, logits(case, "fast"))
+        with self.assertRaisesRegex(ValueError, "prompt differs"):
+            band.reduce(case, "fast")
+        spool.write(band.logit(case, "fast"), band.manifest[case],
+                    [i - 1 for i in positions], logits(case, "fast"))
+        with self.assertRaisesRegex(ValueError, "positions differ"):
+            band.reduce(case, "fast")
+
     def test_pack_identity_matches_the_engine(self):
         # Known answers of tests/model_content_hash_tests.cpp (strix::pack_content_identity).
         self.assertEqual(promote.pack_identity(self.pack),

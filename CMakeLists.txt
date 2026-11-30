@@ -4436,11 +4436,17 @@ if(BUILD_TESTING)
         add_test(NAME strix-fast-gate-v2-tests
             COMMAND ${Python3_EXECUTABLE} -B -m unittest discover -s tools/strix-gate -p test_gate_v2.py
             WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+        add_test(NAME strix-gate-promotion-tests
+            COMMAND ${Python3_EXECUTABLE} -B -m unittest discover -s tools/strix-gate -p test_promote.py
+            WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
         add_test(NAME strix-paired-quality-tests
             COMMAND ${Python3_EXECUTABLE} -B -m unittest discover -s tools/strix-gate -p test_paired_quality.py
             WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
     endif()
     if(Python3_Interpreter_FOUND)
+        add_test(NAME strix-long-heldout-tests
+            COMMAND ${Python3_EXECUTABLE} -B -m unittest discover -s tools/strix-gate -p test_long_windows.py
+            WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
         add_test(NAME strix-profile-receipts-tests
             COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_SOURCE_DIR}/tools/ci/check_profile_receipts.py)
         add_test(NAME strix-dual-transport-runner-tests

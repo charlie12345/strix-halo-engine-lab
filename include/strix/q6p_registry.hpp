@@ -42,6 +42,34 @@ struct Tensor {
 
 constexpr std::uint64_t q6p32_bytes(std::uint64_t rows, std::uint64_t cols) noexcept { return rows * (cols / 32U) * 26U; }
 
+struct BlockOffsets {
+    std::uint64_t qs, qh, d;
+};
+
+#if defined(__HIPCC__) || defined(__CUDACC__)
+#define STRIX_Q6P_HD __host__ __device__
+#else
+#define STRIX_Q6P_HD
+#endif
+
+// Byte offsets inside a row, including the shorter final chunk.
+STRIX_Q6P_HD constexpr BlockOffsets block_offsets(std::uint64_t cols, std::uint64_t block) noexcept {
+    const auto chunk = block / 8U, in = block % 8U;
+    const auto remaining = cols - 256U * chunk;
+    const auto n = remaining < 256U ? remaining : 256U;
+    const auto base = 208U * chunk;
+    return {base + 16U * in, base + n / 2U + 8U * in, base + n / 2U + n / 4U + 2U * in};
+}
+
+// One K16 fragment has two little-endian low-nibble words and one high-bit word.
+STRIX_Q6P_HD constexpr int tile_code(std::uint32_t low, std::uint32_t high, unsigned element) noexcept {
+    const auto lo = (low >> (8U * (element % 4U) + 4U * ((element / 4U) % 2U))) & 15U;
+    const auto hi = (high >> (8U * (element % 4U) + 2U * (element / 4U))) & 3U;
+    return static_cast<int>(lo | (hi << 4U)) - 32;
+}
+
+#undef STRIX_Q6P_HD
+
 // Registers or replaces one copy; its addresses must stay valid until clear().
 void register_tensor(const void* original_address, const Tensor& tensor);
 // Retire only this owner's copy, preserving later replacements/other owners.
@@ -80,6 +108,11 @@ struct RequantStats {
 };
 RequantStats requantize_q8_0_q6p32(const unsigned char* q8, std::uint64_t rows, std::uint64_t cols, unsigned char* out,
                                    unsigned threads = 0U);
+
+// Direct BF16 conversion for proposal weights. Shares the Q8_0 requantizer's
+// per-block scale search. Returns false for invalid geometry or nonfinite weights.
+[[nodiscard]] bool quantize_bf16_q6p32(std::span<const std::uint16_t> bf16, std::size_t rows, std::size_t cols,
+                                       std::span<unsigned char> out, unsigned threads = 0U);
 
 // TURBO+ onfly INT4 g64 copies (core/iu4_onfly.hpp) of Q8_0 dense tensors, kept beside the Q6P32 map so a tensor can
 // hold both (a Q6P32 copy still serves the sites that are not INT4-eligible). base = packed nibbles

@@ -1,5 +1,6 @@
 #include "strix/spec/dflash/dflash_drafter.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/spec/dflash/linears.hpp"
 
 #include "attn_core/masks.hpp"
 #include "dflash_math.hpp"
@@ -176,15 +177,15 @@ std::vector<std::pair<std::string, std::vector<std::uint64_t>>> inventory(const 
     for (std::uint32_t l = 0; l < c.layers; ++l) {
         out.push_back({layer_name(l, "input_layernorm.weight"), {h}});
         out.push_back({layer_name(l, "post_attention_layernorm.weight"), {h}});
-        out.push_back({layer_name(l, "self_attn.q_proj.weight"), {q, h}});
-        out.push_back({layer_name(l, "self_attn.k_proj.weight"), {kv, h}});
-        out.push_back({layer_name(l, "self_attn.v_proj.weight"), {kv, h}});
-        out.push_back({layer_name(l, "self_attn.o_proj.weight"), {h, q}});
+        out.push_back({layer_linear_name(l, LayerLinear::q), {q, h}});
+        out.push_back({layer_linear_name(l, LayerLinear::k), {kv, h}});
+        out.push_back({layer_linear_name(l, LayerLinear::v), {kv, h}});
+        out.push_back({layer_linear_name(l, LayerLinear::o), {h, q}});
         out.push_back({layer_name(l, "self_attn.q_norm.weight"), {c.head_dim}});
         out.push_back({layer_name(l, "self_attn.k_norm.weight"), {c.head_dim}});
-        out.push_back({layer_name(l, "mlp.gate_proj.weight"), {c.intermediate, h}});
-        out.push_back({layer_name(l, "mlp.up_proj.weight"), {c.intermediate, h}});
-        out.push_back({layer_name(l, "mlp.down_proj.weight"), {h, c.intermediate}});
+        out.push_back({layer_linear_name(l, LayerLinear::gate), {c.intermediate, h}});
+        out.push_back({layer_linear_name(l, LayerLinear::up), {c.intermediate, h}});
+        out.push_back({layer_linear_name(l, LayerLinear::down), {h, c.intermediate}});
         if (c.conv_taps)
             for (const auto* conv : {"attention_conv.", "mlp_conv."}) {
                 out.push_back({layer_name(l, std::string(conv) + "base_kernel"), {2U, c.conv_taps, h}});
@@ -290,12 +291,14 @@ Asset open_asset(const std::filesystem::path& path) {
     return {std::move(config), std::move(tensors)};
 }
 
-weight::ResidentSlicePlan resident_plan(const Config& config, const weight::TensorLookup& lookup, std::size_t alignment) {
+weight::ResidentSlicePlan resident_plan(const Config& config, const weight::TensorLookup& lookup, std::size_t alignment,
+                                         std::span<const std::string> replaced) {
     // NamedTensor holds a view of the name: `names` must outlive make(), which copies what it keeps.
     const auto names = inventory(config);
     std::vector<weight::ResidentSlicePlan::NamedTensor> tensors;
     tensors.reserve(names.size());
-    for (const auto& [name, extents] : names) tensors.push_back({name, lookup.find(name)});
+    for (const auto& [name, extents] : names)
+        if (std::ranges::find(replaced, name) == replaced.end()) tensors.push_back({name, lookup.find(name)});
     return weight::ResidentSlicePlan::make(std::move(tensors), alignment);
 }
 

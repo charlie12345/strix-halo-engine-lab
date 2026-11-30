@@ -1,5 +1,7 @@
 // Host invariants of the shared block-diffusion drafter (strix::spec::dflash).
 #include "strix/spec/dflash_drafter.hpp"
+#include "strix/lowprec/q6p32.hpp"
+#include "strix/spec/dflash/linears.hpp"
 #include "strix/serve/json.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/token_sampling.hpp"
@@ -521,6 +523,25 @@ int main() {
         check(loaded.selector_top_k == c.selector_top_k && loaded.conv_taps == c.conv_taps, "load_config reads config.json");
         const auto lookup = open_lookup(c, dir);
         const auto plan = resident_plan(c, lookup, 256U);
+        std::vector<std::string> replaced;
+        for (unsigned layer = 0U; layer < c.layers; ++layer)
+            for (std::size_t role = 0U; role < kLayerLinearNames.size(); ++role)
+                replaced.push_back(layer_linear_name(layer, static_cast<LayerLinear>(role)));
+        const auto packed_plan = resident_plan(c, lookup, 256U, replaced);
+        check(packed_plan.ranges().size() + replaced.size() == plan.ranges().size(), "W6 replaces every layer linear");
+        for (const auto& name : replaced) {
+            const auto* raw = lookup.find(name);
+            check(raw && std::ranges::none_of(packed_plan.ranges(), [&](const auto& range) {
+                return range.source.range.offset == raw->payload.range.offset;
+            }), "packed drafter carries no BF16 duplicate of a layer linear");
+        }
+        for (const auto* name : {"fc.weight", "norm.weight", "layers.0.attention_conv.kernel_projection.weight",
+                                 "candidate_selector.hidden_projection.weight"}) {
+            const auto* raw = lookup.find(name);
+            check(raw && std::ranges::any_of(packed_plan.ranges(), [&](const auto& range) {
+                return range.source.range.offset == raw->payload.range.offset;
+            }), "non-layer-linear BF16 source remains in the resident plan");
+        }
         std::vector<std::string> clobber(4096, std::string(96, '#'));  // reuse freed heap before the names are read
         std::vector<std::uint8_t> host(plan.bytes() + 256U);
         const auto misalign = reinterpret_cast<std::uintptr_t>(host.data()) % 256U;
@@ -552,6 +573,27 @@ int main() {
         std::error_code ignored;
         std::filesystem::remove_all(dir, ignored);
         std::filesystem::remove_all(embedded_dir, ignored);
+    }
+    {
+        namespace lp = strix::lowprec;
+        namespace w6 = lp::w6;
+        using Tier = strix::profile::Name;
+        const auto exact = w6::resolve(Tier::standard, true, true);
+        const auto quality = w6::resolve(Tier::quality, true, true);
+        const auto fast = w6::resolve(Tier::fast, true, false);
+        const auto turbo = w6::resolve(Tier::turbo, false, true);
+        const auto default_fast = w6::resolve(Tier::fast, false, false);
+        check(!exact.layers && !exact.selector && !quality.layers && !quality.selector &&
+                  fast.layers && !fast.selector && !turbo.layers && turbo.selector &&
+                  !default_fast.layers && !default_fast.selector, "W6 tier and independent opt-in switches");
+        check(w6::supports_wmma(lp::capabilities(lp::Device::rdna35), true) &&
+                  !w6::supports_wmma(lp::capabilities(lp::Device::rdna4), false) &&
+                  !w6::supports_wmma(lp::capabilities(lp::Device::cdna3), true), "W6 WMMA layout admission");
+        check(!w6::rows_admitted(0U) && w6::rows_admitted(1U) && w6::rows_admitted(64U) && !w6::rows_admitted(65U),
+              "W6 row window boundaries");
+        check(w6::selector_admitted(16U, 30.0F, true) && w6::selector_admitted(16U, 0.0F, false) &&
+                  !w6::selector_admitted(16U, 30.0F, false) && !w6::selector_admitted(0U, 0.0F, true),
+              "W6 raw selector head only for admitted score ordering");
     }
     if (failures == 0) std::puts("PASS strix-spec-dflash-tests");
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;

@@ -24,6 +24,8 @@
 #include "strix/spec/block/block_parallel.hpp"
 #include "strix/spec/dflash/dflash_drafter.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/lowprec/q6p32.hpp"
+#include "strix/spec/dflash/linears.hpp"
 #include "strix/weight/resident_slices.hpp"
 #include "strix/weight/tensor_access.hpp"
 
@@ -31,6 +33,7 @@
 #include "attn_core/cache_rows.hpp"
 #include "attn_core/prepared_bf16_attention.hpp"
 #include "core/hip_weight_uploader.hpp"
+#include "core/lowprec_hip/q6p32.hpp"
 #include "ops/norm/rms_bf16_rows.hpp"
 #else
 #include "cuda/core/lowprec/row_weight.cuh"
@@ -42,6 +45,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <concepts>
+#include <cstdio>
 #include <cstdint>
 #include <filesystem>
 #include <limits>
@@ -174,18 +179,68 @@ struct AtResidentAnchor {
     }
 };
 
+#if defined(__HIPCC__)
+namespace w6 = lowprec::hip_backend::w6;
+#endif
+
+inline lowprec::w6::Options w6_options(profile::Name tier) {
+#if defined(__HIPCC__)
+    return lowprec::w6::resolve(tier, envcfg::flag("STRIX_DRAFT_W6", false, EnvFlagMatch::exact),
+        envcfg::flag("STRIX_DRAFT_SELECTOR_W6", false, EnvFlagMatch::exact));
+#else
+    (void)tier;
+    return {};
+#endif
+}
+
 }  // namespace device_ops
 
-// The drafter's config.json + model.safetensors, resident (BF16, the file's tensors by name).
+// The drafter's config.json + model.safetensors, with optional packed layer linears.
 class ResidentWeights {
+private:
+#if defined(__HIPCC__)
+    struct PackedLayers {
+        using Image = device_ops::w6::ResidentImage;
+        std::vector<std::array<std::unique_ptr<Image>, kLayerLinearNames.size()>> linears;
+        std::vector<std::string> replaced;
+    };
+
+    static PackedLayers pack_layers(const Config& config, const weight::TensorLookup& lookup,
+                                    device_ops::gpu::Stream stream, bool requested) {
+        if (!requested || !lowprec::w6::rows_admitted(config.block) || !device_ops::w6::available()) return {};
+        PackedLayers packed;
+        packed.linears.resize(config.layers);
+        for (unsigned layer = 0; layer < config.layers; ++layer) {
+            for (std::size_t index = 0; index < kLayerLinearNames.size(); ++index) {
+                auto name = layer_linear_name(layer, static_cast<LayerLinear>(index));
+                const auto* tensor = lookup.find(name);
+                if (!tensor || tensor->shape.rank != 2U || tensor->shape.dims[0] > UINT32_MAX ||
+                    tensor->shape.dims[1] > UINT32_MAX) return {};
+                auto image = PackedLayers::Image::from_bf16_slice(tensor->payload,
+                    static_cast<unsigned>(tensor->shape.dims[0]), static_cast<unsigned>(tensor->shape.dims[1]), stream);
+                if (!image) return {};
+                packed.linears[layer][index] = std::move(image);
+                packed.replaced.push_back(std::move(name));
+            }
+        }
+        return packed;
+    }
+#endif
+
 public:
-    ResidentWeights(Asset asset, device_ops::gpu::Stream stream)
-        : config_(std::move(asset.config)), lookup_(std::move(asset.tensors)), plan_(resident_plan(config_, lookup_, 256U)),
-          storage_(plan_.bytes()),
-          tensors_(weight::ResidentSlices::bind(plan_, storage_.span())) {
+    ResidentWeights(Asset asset, device_ops::gpu::Stream stream, bool layer_w6)
+        : config_(std::move(asset.config)), lookup_(std::move(asset.tensors)),
+#if defined(__HIPCC__)
+          packed_(pack_layers(config_, lookup_, stream, layer_w6)),
+          plan_(resident_plan(config_, lookup_, 256U, packed_.replaced)),
+#else
+          plan_(resident_plan(config_, lookup_, 256U)),
+#endif
+          storage_(plan_.bytes()), tensors_(weight::ResidentSlices::bind(plan_, storage_.span())) {
 #if defined(__HIPCC__)
         core::HipWeightUploader uploader;
 #else
+        (void)layer_w6;
         cuda::core::WeightUploader uploader;
 #endif
         core::WeightSliceLoader loader(uploader, {});
@@ -193,6 +248,12 @@ public:
         device_ops::gpu::synchronize(stream);
     }
 
+#if defined(__HIPCC__)
+    [[nodiscard]] bool w6_bound() const noexcept { return !packed_.linears.empty(); }
+    [[nodiscard]] q6p::Tensor w6(unsigned l, LayerLinear role) const noexcept {
+        return packed_.linears[l][static_cast<std::size_t>(role)]->view();
+    }
+#endif
     [[nodiscard]] const Config& config() const noexcept { return config_; }
     [[nodiscard]] const std::uint16_t* get(const std::string& name) const { return tensors_.bf16(name).data(); }
     [[nodiscard]] const std::uint16_t* layer(unsigned l, const char* rest) const {
@@ -202,6 +263,9 @@ public:
 private:
     Config config_;
     weight::TensorLookup lookup_;
+#if defined(__HIPCC__)
+    PackedLayers packed_;
+#endif
     weight::ResidentSlicePlan plan_;
     device_ops::gpu::Buffer<std::uint8_t> storage_;
     weight::ResidentSlices tensors_;
@@ -215,6 +279,8 @@ private:
 //   const std::uint16_t* embed_norm();                BF16 gain of the embedding boundary (nullptr: none)
 //   float embed_eps();
 //   void head(const float* rows, unsigned count, float* logits);  raw head logits [count][vocab_out()]
+//   q6p::Tensor prepare_selector_w6();               optional HIP target-owned, unscaled raw head for the selector.
+//                                                    A supplied image outlives the drafter and its stream work.
 //   unsigned vocab_out();
 //   std::span<const std::uint16_t> committed_taps();  BF16 [position][tap_width], device
 template <class Target>
@@ -234,16 +300,20 @@ public:
         const ResidentTokenDraftBatch* batch;
     };
 
-    Resident(Target target, const std::filesystem::path& dir)
-        : Resident(std::move(target), open_asset(dir)) {}
+    Resident(Target target, const std::filesystem::path& dir, profile::Name tier = profile::Name::standard)
+        : Resident(std::move(target), open_asset(dir), tier) {}
 
 private:
-    Resident(Target target, Asset asset)
+    Resident(Target target, Asset asset, profile::Name tier)
         : target_(std::move(target)), stream_(target_.stream()), vocab_out_(target_.vocab_out()),
           // Retain the measured anchored path by default. The query-relative path uses the host mask.
           plan_(asset.config, vocab_out_, target_.max_rows(), device_ops::kMaxTopK,
                 envcfg::flag("STRIX_DFLASH_ROW_WINDOW", false, EnvFlagMatch::exact)),
-          weights_(std::move(asset), stream_), c_(weights_.config()),
+          w6_options_(device_ops::w6_options(tier)),
+          weights_(std::move(asset), stream_, w6_options_.layers), c_(weights_.config()),
+#if defined(__HIPCC__)
+          w6_head_(selector_w6()), w6_activations_(w6_scratch_elements()),
+#endif
           forward_binding_(*this), controller_(Drafter::policy(c_), forward_binding_),
           x_(std::size_t{c_.block} * c_.hidden), n_(x_.span().size()), t_(x_.span().size()), branch_(x_.span().size()),
           q_(std::size_t{c_.block} * plan_.query_width), att_(q_.span().size()),
@@ -263,6 +333,12 @@ private:
             rings_.push_back(std::make_unique<device_ops::KvRing>(plan_.ring_slots(), plan_.kv_width));
         device_ops::gpu::clear(zero_.data(), zero_.span().size_bytes(), stream_);
         device_ops::gpu::synchronize(stream_);
+#if defined(__HIPCC__)
+        if (w6_options_.layers || w6_options_.selector)
+            std::fprintf(stderr, "DFlash proposal projections %s selector %s\n",
+                weights_.w6_bound() ? lowprec::w6::kProjectionIdentity.data() : "reference",
+                w6_head_.base ? lowprec::w6::kSelectorIdentity.data() : "reference");
+#endif
     }
 
 public:
@@ -445,6 +521,56 @@ private:
         Resident& owner_;
     };
 
+#if defined(__HIPCC__)
+    [[nodiscard]] q6p::Tensor selector_w6() {
+        if constexpr (requires(Target& target) { { target.prepare_selector_w6() } -> std::same_as<q6p::Tensor>; }) {
+            if (w6_options_.selector && lowprec::w6::rows_admitted(max_drafts()) &&
+                lowprec::w6::selector_admitted(c_.selector_rank, c_.softcap, c_.softcap_after_correction) &&
+                vocab_out_ <= c_.vocab && lowprec::w6::storage_bytes(vocab_out_, c_.hidden) != 0U && device_ops::w6::available())
+                return lowprec::w6::output_prefix(target_.prepare_selector_w6(), vocab_out_, c_.hidden);
+        }
+        return {};
+    }
+
+    [[nodiscard]] std::size_t w6_scratch_elements() const {
+        if (weights_.w6_bound())
+            return std::size_t{lowprec::w6::kMaxRows} * std::max({c_.hidden, plan_.query_width, c_.intermediate});
+        return w6_head_.base ? std::size_t{max_drafts()} * c_.hidden : 0U;
+    }
+#endif
+
+    struct LayerProjection {
+        LayerLinear role;
+        unsigned outputs;
+        float* output;
+    };
+
+    template <std::size_t Count>
+    void layer_dense(const float* input, unsigned width, unsigned rows, unsigned layer,
+                     const std::array<LayerProjection, Count>& projections) {
+#if defined(__HIPCC__)
+        if (weights_.w6_bound()) {
+            std::array<device_ops::w6::Projection, Count> packed{};
+            for (std::size_t i = 0; i < Count; ++i) {
+                const auto& p = projections[i];
+                const auto image = weights_.w6(layer, p.role);
+                if (!lowprec::w6::matches(image, p.outputs, width))
+                    throw std::logic_error("incompatible packed DFlash projection");
+                packed[i] = {image, p.output, true};
+            }
+            device_ops::check(device_ops::w6::project(input, rows, width, packed, w6_activations_.span(), stream_),
+                              "project packed DFlash rows");
+            return;
+        }
+#endif
+        std::array<Projection, Count> bf16{};
+        for (std::size_t i = 0; i < Count; ++i) {
+            const auto& p = projections[i];
+            bf16[i] = {weights_.get(layer_linear_name(layer, p.role)), p.outputs, p.output, true};
+        }
+        dense(input, width, rows, bf16);
+    }
+
     void dense(const float* input, unsigned width, unsigned rows, std::span<const Projection> projections) {
 #if !defined(__HIPCC__)
         if (!row_weights_.empty()) {
@@ -498,17 +624,21 @@ private:
     // Transform only the newly committed tap rows in the next block's live context.
     void refresh(std::span<const std::uint16_t> taps, attn_core::mask::Range append) {
         const auto tw = c_.tap_width();
+        auto max_rows = plan_.context_chunk;
+#if defined(__HIPCC__)
+        if (weights_.w6_bound()) max_rows = std::min(max_rows, lowprec::w6::kMaxRows);
+#endif
         for (auto first = append.begin; first < append.end;) {
-            const auto rows = std::min(plan_.context_chunk, append.end - first);
+            const auto rows = std::min(max_rows, append.end - first);
             device_ops::transform(std::size_t{rows} * tw, core::row_transforms::WidenRepeatedBf16Row{
                 taps.data() + std::size_t{first} * tw, wide_.data(), rows * tw}, stream_, "widen DFlash taps");
             const std::array fc{Projection{weights_.get("fc.weight"), c_.hidden, fused_.data(), true}};
             dense(wide_.data(), tw, rows, fc);
             device_ops::rms(fused_.data(), weights_.get("hidden_norm.weight"), fused_.data(), rows, c_.hidden, c_.eps, stream_);
             for (unsigned l = 0; l < c_.layers; ++l) {
-                const std::array kv{Projection{weights_.layer(l, "self_attn.k_proj.weight"), plan_.kv_width, ck_.data(), true},
-                                    Projection{weights_.layer(l, "self_attn.v_proj.weight"), plan_.kv_width, cv_.data(), true}};
-                dense(fused_.data(), c_.hidden, rows, kv);
+                const std::array kv{LayerProjection{LayerLinear::k, plan_.kv_width, ck_.data()},
+                                    LayerProjection{LayerLinear::v, plan_.kv_width, cv_.data()}};
+                layer_dense(fused_.data(), c_.hidden, rows, l, kv);
                 device_ops::norm_rotary(ck_.data(), weights_.layer(l, "self_attn.k_norm.weight"), rows, c_.kv_heads, first,
                                         c_.eps, c_.rope_theta, stream_);
                 rings_[l]->store(ck_.data(), cv_.data(), first, rows, c_.kv_heads, failure_.data(), stream_);
@@ -535,10 +665,10 @@ private:
         const auto R = c_.block;
         device_ops::rms(x_.data(), weights_.layer(l, "input_layernorm.weight"), n_.data(), R, c_.hidden, c_.eps, stream_);
         if (c_.conv_taps) conv(l, "attention_conv.", 0U, n_.data());
-        const std::array qkv{Projection{weights_.layer(l, "self_attn.q_proj.weight"), plan_.query_width, q_.data(), true},
-                             Projection{weights_.layer(l, "self_attn.k_proj.weight"), plan_.kv_width, k_.data(), true},
-                             Projection{weights_.layer(l, "self_attn.v_proj.weight"), plan_.kv_width, v_.data(), true}};
-        dense(n_.data(), c_.hidden, R, qkv);
+        const std::array qkv{LayerProjection{LayerLinear::q, plan_.query_width, q_.data()},
+                             LayerProjection{LayerLinear::k, plan_.kv_width, k_.data()},
+                             LayerProjection{LayerLinear::v, plan_.kv_width, v_.data()}};
+        layer_dense(n_.data(), c_.hidden, R, l, qkv);
         device_ops::norm_rotary(q_.data(), weights_.layer(l, "self_attn.q_norm.weight"), R, c_.heads, anchor, c_.eps,
                                 c_.rope_theta, stream_, device_anchor);
         device_ops::norm_rotary(k_.data(), weights_.layer(l, "self_attn.k_norm.weight"), R, c_.kv_heads, anchor, c_.eps,
@@ -547,18 +677,18 @@ private:
                            anchor, R, *rings_[l], q_.data(), k_.data(), v_.data(),
                            att_.data(), zero_.data(), failure_.data(), stream_, device_anchor);
         device_ops::transform(att_.span().size(), core::row_transforms::Bf16Round{att_.data()}, stream_, "round DFlash attention");
-        const std::array o{Projection{weights_.layer(l, "self_attn.o_proj.weight"), c_.hidden, branch_.data(), true}};
-        dense(att_.data(), plan_.query_width, R, o);
+        const std::array o{LayerProjection{LayerLinear::o, c_.hidden, branch_.data()}};
+        layer_dense(att_.data(), plan_.query_width, R, l, o);
         if (c_.conv_taps) conv(l, "attention_conv.", 1U, branch_.data());
         device_ops::transform(x_.span().size(), device_ops::AddRound{x_.data(), branch_.data()}, stream_, "DFlash residual");
         device_ops::rms(x_.data(), weights_.layer(l, "post_attention_layernorm.weight"), n_.data(), R, c_.hidden, c_.eps, stream_);
         if (c_.conv_taps) conv(l, "mlp_conv.", 0U, n_.data());
-        const std::array gate_up{Projection{weights_.layer(l, "mlp.gate_proj.weight"), c_.intermediate, gate_.data(), true},
-                                 Projection{weights_.layer(l, "mlp.up_proj.weight"), c_.intermediate, up_.data(), true}};
-        dense(n_.data(), c_.hidden, R, gate_up);
+        const std::array gate_up{LayerProjection{LayerLinear::gate, c_.intermediate, gate_.data()},
+                                 LayerProjection{LayerLinear::up, c_.intermediate, up_.data()}};
+        layer_dense(n_.data(), c_.hidden, R, l, gate_up);
         device_ops::transform(gate_.span().size(), ops::glu::Bf16SwiGluProduct{gate_.data(), up_.data()}, stream_, "DFlash SwiGLU");
-        const std::array down{Projection{weights_.layer(l, "mlp.down_proj.weight"), c_.hidden, branch_.data(), true}};
-        dense(gate_.data(), c_.intermediate, R, down);
+        const std::array down{LayerProjection{LayerLinear::down, c_.hidden, branch_.data()}};
+        layer_dense(gate_.data(), c_.intermediate, R, l, down);
         if (c_.conv_taps) conv(l, "mlp_conv.", 1U, branch_.data());
         device_ops::transform(x_.span().size(), device_ops::AddRound{x_.data(), branch_.data()}, stream_, "DFlash residual");
     }
@@ -606,7 +736,16 @@ private:
         device_ops::rms(x_.data(), weights_.get("norm.weight"), n_.data(), R, c_.hidden, c_.eps, stream_);
         // Proposal j reads block row j + 1.
         const float* rows = n_.data() + c_.hidden;
-        target_.head(rows, k, logits_.data());
+#if defined(__HIPCC__)
+        if (w6_head_.base) {
+            const std::array head{device_ops::w6::Projection{w6_head_, logits_.data(), true}};
+            device_ops::check(device_ops::w6::project(rows, k, c_.hidden, head, w6_activations_.span(), stream_),
+                              "project packed DFlash selector logits");
+        } else
+#endif
+        {
+            target_.head(rows, k, logits_.data());
+        }
         top_k(k);
         if (c_.selector_rank) {
             const std::array h{Projection{weights_.get("candidate_selector.hidden_projection.weight"), c_.selector_rank,
@@ -657,8 +796,13 @@ private:
     device_ops::gpu::Stream stream_;
     unsigned vocab_out_;
     ResidentPlan plan_;
+    const lowprec::w6::Options w6_options_;
     ResidentWeights weights_;
     const Config& c_;
+#if defined(__HIPCC__)
+    const q6p::Tensor w6_head_;
+    device_ops::gpu::Buffer<std::uint16_t> w6_activations_;
+#endif
     ForwardBinding forward_binding_;
     ParallelBlockDrafter controller_;
 #if !defined(__HIPCC__)

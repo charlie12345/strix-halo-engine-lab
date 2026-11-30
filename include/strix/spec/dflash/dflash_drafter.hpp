@@ -84,10 +84,10 @@ struct Asset {
 
 [[nodiscard]] Asset open_asset(const std::filesystem::path& path);
 
-// The resident slice plan of every inventory() tensor of `lookup` (the device loader's input). The plan copies the names
-// it keeps; the inventory it reads them from lives for the whole call.
+// The resident source slice plan. The loader can omit tensors whose replacement
+// images are already owned and ready.
 [[nodiscard]] weight::ResidentSlicePlan resident_plan(const Config& config, const weight::TensorLookup& lookup,
-                                                      std::size_t alignment);
+                                                      std::size_t alignment, std::span<const std::string> replaced = {});
 
 // FP32 tensors by file name (BF16 / F32 expanded once at load).
 class Weights {

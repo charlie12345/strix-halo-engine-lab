@@ -85,6 +85,7 @@ struct Args {
     unsigned dn_half = 0, dn_cg0 = 0, dn_blk0 = 0;
     bool split_out = false;
     PublishTarget pub_head{};
+    bool wide_down_stage = false;
     __device__ std::size_t split_index(unsigned r, unsigned c) const {
         return xport::SplitLayout{rows, kHidden, kHidden / 2}.index(r, c);
     }
@@ -1073,7 +1074,7 @@ __device__ __forceinline__ void down4_cta(const Args& a, unsigned bx, unsigned b
 template <int MaxR, int Depth, int W, int DepthBig, bool Wide = false, bool Single = false, bool PartialOnly = false,
           bool Split = false>
 __global__ __launch_bounds__(32 * W) void down4_kernel(Args a) {
-    __shared__ _Float16 xs[MaxR * kSplitCh];
+    alignas(16) __shared__ _Float16 xs[MaxR * kSplitCh];
     __shared__ WideV4 rowbuf[Wide ? 4 * 8 * 5 : 1];
     if constexpr (Split) {
         constexpr unsigned groups = Wide ? kHidden / 256U : kHidden / (16U * W);
@@ -1091,7 +1092,7 @@ __global__ __launch_bounds__(32 * W) void down4_kernel(Args a) {
 // slot (epoch of this route) instead of a kernel boundary; partials, counters, finish and combine are unchanged.
 template <int MaxR, int Depth, int W, int DepthBig, bool Wide, bool Single, bool SharedFirst>
 __global__ __launch_bounds__(32 * W) void moe_pipe4_kernel(Args a, unsigned gu_x, unsigned gu_z, unsigned slots, unsigned dn_x) {
-    __shared__ _Float16 xs[MaxR * kSplitCh];
+    alignas(16) __shared__ _Float16 xs[MaxR * kSplitCh];
     __shared__ WideV4 rowbuf[Wide ? 4 * 8 * 5 : 1];
     __shared__ unsigned s_ticket;
     DecodeCore::pipe4<MaxR, Depth, W, DepthBig, Wide, Single, SharedFirst>(a, gu_x, gu_z, slots, dn_x, xs, rowbuf, s_ticket);
@@ -1118,6 +1119,7 @@ Args make_args(const MoeView& v) {
     a.controlled_ids = v.controlled_ids;
     a.controlled_weights = v.controlled_weights;
     a.single_reader_counts = v.single_reader_counts;
+    a.wide_down_stage = strix::moe_core::decode_wide_down_stage(v.rows);
     const char* interleave = std::getenv("STRIX_MMX_MOE_GU_INTERLEAVE");
     if (interleave != nullptr && std::string(interleave) != "0" && std::string(interleave) != "1")
         throw std::invalid_argument("STRIX_MMX_MOE_GU_INTERLEAVE must be 0 or 1");

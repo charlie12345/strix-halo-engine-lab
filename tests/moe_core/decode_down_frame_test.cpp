@@ -4,8 +4,11 @@
 // images per row is the Part 0 image element for element (same values, no reordering of any sum).
 #include "moe_core/decode_schedule.hpp"
 
+#include <array>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
 namespace {
@@ -75,6 +78,25 @@ template <unsigned Hidden> void run(unsigned rows) {
             check(split == whole[static_cast<std::size_t>(r) * Hidden + o] && split == value(r, o), "halves == whole", Hidden, r, o);
         }
 }
+
+template <unsigned Width, unsigned Offset>
+bool stage_bits() {
+    constexpr unsigned kVectorHalves = strix::moe_core::kDecodeDownVectorHalves;
+    static_assert(Width % kVectorHalves == 0U);
+    std::array<std::uint16_t, Width + Offset> source{};
+    for (unsigned i = 0; i < source.size(); ++i) source[i] = static_cast<std::uint16_t>(i * 8219U);
+    // Preserve raw FP16 NaN payloads, subnormals and the sign of zero.
+    source[Offset] = 0x7e12U;
+    source[Offset + 1U] = 0x8000U;
+    source[Offset + 2U] = 0x0001U;
+    std::array<std::uint16_t, Width> narrow{}, wide{};
+    for (unsigned i = 0; i < Width; i += 2U)
+        std::memcpy(narrow.data() + i, source.data() + Offset + i, sizeof(std::uint32_t));
+    for (unsigned k = 0; k < Width; k += kVectorHalves) {
+        std::memcpy(wide.data() + k, source.data() + Offset + k, kVectorHalves * sizeof(std::uint16_t));
+    }
+    return wide == narrow;
+}
 }  // namespace
 
 int main() {
@@ -84,6 +106,10 @@ int main() {
         run<6144U>(rows);
     }
     static_assert(DownFrame<0U, 3328U>::kLaunchGroups == 13U);  // Part 0 admits an odd group count
+    check(stage_bits<1024U, 0U>(), "128-bit stage", 1024U, 0U, 0U);
+    check(stage_bits<384U, 0U>(), "128-bit stage", 384U, 0U, 0U);
+    check(stage_bits<384U, 1152U>(), "128-bit stage", 384U, 0U, 1152U);
+    check(stage_bits<256U, 768U>(), "128-bit stage", 256U, 0U, 768U);
     if (failures != 0) {
         std::printf("decode down frame: %d failures\n", failures);
         return 1;

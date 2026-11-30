@@ -16,6 +16,18 @@ struct Decode {
     using Exl3 = typename Traits::Exl3;
     using WideV4 = typename Traits::WideV4;
     using SlotInfo = typename Traits::SlotInfo;
+
+template <unsigned Width, unsigned Threads>
+static __device__ __forceinline__ void stage_down_input(const Args& a, _Float16* xs, unsigned first,
+                                                         unsigned nrows, unsigned start) {
+    if (nrows == 1U && stage_decode_down_wide<Threads>(xs, a.at(first) + start, Width, a.wide_down_stage)) return;
+    for (unsigned q = threadIdx.x; q < nrows * (Width / 2U); q += Threads) {
+        const unsigned row = q / (Width / 2U), word = q % (Width / 2U);
+        reinterpret_cast<std::uint32_t*>(xs)[q] =
+            reinterpret_cast<const std::uint32_t*>(a.at(first + row) + start)[word];
+    }
+}
+
 template <int MaxR, int Depth, int W, int DepthBig, bool Wide = false, bool Single = false>
 static __device__ void gate_up4_body(const Args& a, const Dispatch* dp, const ExpertSlices& E, unsigned slot, unsigned nrows,
                               unsigned first, unsigned cg, unsigned split, unsigned m, _Float16* xs, WideV4* rowbuf = nullptr,
@@ -169,11 +181,7 @@ static __device__ __forceinline__ void down4_cta(const Args& a, unsigned bx, uns
         __syncthreads();
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
     }
-    for (unsigned q = threadIdx.x; q < nrows * (Traits::kSplitCh / 2); q += 32U * W) {  // the split's transformed channels
-        const unsigned lr = q / (Traits::kSplitCh / 2), c = q % (Traits::kSplitCh / 2);
-        reinterpret_cast<std::uint32_t*>(xs)[lr * (Traits::kSplitCh / 2) + c] =
-            reinterpret_cast<const std::uint32_t*>(a.at(first + lr) + split * Traits::kSplitCh)[c];
-    }
+    stage_down_input<Traits::kSplitCh, 32U * W>(a, xs, first, nrows, split * Traits::kSplitCh);
     __syncthreads();
     if constexpr (Wide) {
         const unsigned col0 = static_cast<unsigned>(__builtin_amdgcn_readfirstlane(static_cast<int>(cg * 16U + wave * 4U)));
@@ -290,10 +298,7 @@ static __device__ __forceinline__ void down4_cta(Args a, _Float16* xs, WideV4* r
     const unsigned wave = threadIdx.x >> 5U, lane = threadIdx.x & 31U;
     const Exl3 w = Traits::slot_matrix(a, si, slot, 2U);
     const unsigned nrows = si.nrows, first = si.first;
-    for (unsigned q = threadIdx.x; q < nrows * (Traits::kInter / 2); q += 128) {
-        const unsigned lr = q / (Traits::kInter / 2), c = q % (Traits::kInter / 2);
-        reinterpret_cast<std::uint32_t*>(xs)[lr * (Traits::kInter / 2) + c] = reinterpret_cast<const std::uint32_t*>(a.at(first + lr))[c];
-    }
+    stage_down_input<Traits::kInter, 128U>(a, xs, first, nrows, 0U);
     __syncthreads();
     const unsigned col0 = static_cast<unsigned>(__builtin_amdgcn_readfirstlane(static_cast<int>(cg * 16U + wave * 4U)));
     if constexpr (AltOperand) {

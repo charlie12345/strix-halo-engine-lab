@@ -101,7 +101,8 @@ void enqueue_k2_experts(const DecodeView& v, void* stream) {
     check(hipGetLastError(), "finish launch");
     const dim3 down_grid(L.hidden / 16U / kWaves, L.plan.down_end - L.plan.down_first, entries);
     kernels::down_kernel<DeviceLayer, kBits, kWaves, kDepth, kStageHalves>
-        <<<down_grid, 32 * kWaves, 0, s>>>(L, v.ids, v.h, v.down_part);
+        <<<down_grid, 32 * kWaves, 0, s>>>(L, v.ids, v.h, v.down_part,
+            moe_core::decode_wide_down_stage(v.rows));
     check(hipGetLastError(), "down launch");
 }
 

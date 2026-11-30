@@ -21,6 +21,8 @@
 #endif
 #include <hip/hip_fp16.h>
 #include "moe_core/grouped_f16.hpp"
+#include "moe_core/grouped_f16_skew.hpp"
+#include "core/hip_tile_resources.hpp"
 #include "ops/glu/glu.hpp"  // epilogue<Round::bf16>: the K-quant down's rounded raw-dot store (PrefillRows::rawdots_bf16)
 #include <algorithm>
 #include <cmath>
@@ -1241,7 +1243,7 @@ __global__ __launch_bounds__(256) void f16_prefill_prologue(PrefillRows v,unsign
 template<unsigned Tune,unsigned Core> struct F16TileX {
     static constexpr bool Wide=(Core&64U)!=0U;
     static constexpr unsigned Batch=Wide?256U:F16Tile<Tune>::Batch,Columns=Wide?128U:F16Tile<Tune>::Columns;
-    static constexpr bool Table=true;
+    static constexpr bool Table=F16Tile<Tune>::Table;
     static constexpr unsigned LTune=Tune;
     static constexpr unsigned Waves=Batch*Columns/2048U,Threads=32U*Waves,Groups=Columns/32U;
     static constexpr unsigned TPC=Threads/Columns,AChunks=Batch*8U/Threads;
@@ -1456,6 +1458,17 @@ __global__ void fast_dequant_selftest_kernel(unsigned long long seed,unsigned lo
         }
     }
     for(unsigned k=0;k<9U;++k)atomicAdd(counts+k,local[k]);
+}
+template<bool Q5K,bool Q51>
+bool prefill_skew128_resources() {
+    static const bool ok=[] {
+        constexpr unsigned tune=kF16Skew128Tune;
+        constexpr auto lds=strix::moe_core::GroupedF16Skew128::lds_bytes;
+        const bool gate=strix::core::hip_tile_resources<project_prefill_f16x<Q5K,tune>>("moe-skew128-gate-up",lds);
+        const bool down=strix::core::hip_tile_resources<down_prefill_f16x<Q51,tune>>("moe-skew128-down",lds);
+        return gate&&down;
+    }();
+    return ok;
 }
 bool overlap(DeviceBytes a,DeviceBytes b){return a.address<b.address+b.bytes&&b.address<a.address+a.bytes;}
 template<bool Q51,unsigned Tune> void prefill_route_i8_resources() {
@@ -2034,6 +2047,32 @@ void enqueue_prefill(const Request& request,const PrefillRows& rows,unsigned cou
         return;
     }
     if(f16) {
+        static const bool skew128=strix::envcfg::flag("STRIX_QPF2K_MOE_SKEW128",false);
+        if(skew128 && form==3 && tune==82U && !certificate && !rows.route_bf16 && !rows.route_i8 &&
+           strix::moe_core::GroupedF16Skew128::admits(cap,request.shape.hidden,request.shape.rows)) {
+            const bool q51=down_type==7U;
+            const bool admitted=q5k ? (q51 ? prefill_skew128_resources<true,true>() : prefill_skew128_resources<true,false>())
+                                   : (q51 ? prefill_skew128_resources<false,true>() : prefill_skew128_resources<false,false>());
+            if(admitted) {
+                constexpr unsigned t=kF16Skew128Tune;
+                using Tile=F16Tile<t>;
+                const dim3 threads(Tile::Threads), project_grid(request.shape.rows/(Tile::Columns/2U),batches),
+                    down_grid(request.shape.hidden/Tile::Columns,batches);
+                const auto* a16=f16_prefill_a16();
+                if(q5k) STRIX_HIP_LAUNCH_GGL(Rdna3Layout,HIP_KERNEL_NAME(project_prefill_f16x<true,t>),project_grid,threads,0,stream,
+                    gate,up,rows,request.shape.hidden,request.shape.rows,a16);
+                else STRIX_HIP_LAUNCH_GGL(Rdna3Layout,HIP_KERNEL_NAME(project_prefill_f16x<false,t>),project_grid,threads,0,stream,
+                    gate,up,rows,request.shape.hidden,request.shape.rows,a16);
+                hip_check(hipGetLastError(),"FP16 prefill skew128 gate/up");
+                if(q51) STRIX_HIP_LAUNCH_GGL(Rdna3Layout,HIP_KERNEL_NAME(down_prefill_f16x<true,t>),down_grid,threads,0,stream,
+                    down_weights,rows,request.shape.hidden,request.shape.rows,FuseNone{});
+                else STRIX_HIP_LAUNCH_GGL(Rdna3Layout,HIP_KERNEL_NAME(down_prefill_f16x<false,t>),down_grid,threads,0,stream,
+                    down_weights,rows,request.shape.hidden,request.shape.rows,FuseNone{});
+                hip_check(hipGetLastError(),"FP16 prefill skew128 down");
+                prefill_last_tune_value()=t;
+                return;
+            }
+        }
         // Forms 4..18 expose each schedule to byte-comparison fixtures. Form 3 uses
         // the opt-in environment selector; no arithmetic/profile identity changes.
         const auto launch=[&]<unsigned Tune>() {

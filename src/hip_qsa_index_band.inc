@@ -171,24 +171,39 @@ template <unsigned Rows, bool Batch> struct BandScorePolicy {
     __device__ static void init(const Args&, const Ctx&, State&) {}
     __device__ static unsigned tiles(const Args&, const Ctx& c) { return (c.blocks + idx::kKeys - 1U) / idx::kKeys; }
     __device__ static bool live(const Args&, const Ctx&, unsigned) { return true; }
-    __device__ static uint4 key_piece(const Args& a, const Ctx& c, unsigned kt, unsigned key, unsigned piece) {
-        const unsigned b = kt * idx::kKeys + key;
-        if (b >= c.blocks) return make_uint4(0U, 0U, 0U, 0U);
+    struct RawKeyPiece { uint4 lo, hi; };
+    // Address space 1 keeps these reads on the global path while the current
+    // bank issues LDS loads. The raw bits cross the scheduling fence unchanged.
+    __device__ static uint4 global_piece(const void* ptr) {
+        using Word = unsigned __attribute__((ext_vector_type(4)));
+        const auto* address = reinterpret_cast<const __attribute__((address_space(1))) Word*>(reinterpret_cast<std::uintptr_t>(ptr));
+        return __builtin_bit_cast(uint4, *address);
+    }
+    __device__ static RawKeyPiece fetch_key_piece(const Args& a, const Ctx& c, unsigned kt, unsigned key, unsigned piece) {
+        const unsigned b = idx::wmma_key(kt, key);
+        if (b >= c.blocks) return {};
         const auto at = static_cast<std::uint64_t>(b) * kDim + piece * 8U;
-        if (a.packed) {  // 8 BF16 values = one 16-byte load, widened exactly to float, then rounded to FP16
-            const uint4 w = *reinterpret_cast<const uint4*>(static_cast<const std::uint16_t*>(a.keys) + at);
+        if (a.packed) return {global_piece(static_cast<const std::uint16_t*>(a.keys) + at), {}};
+        const auto* x = static_cast<const float*>(a.keys) + at;
+        return {global_piece(x), global_piece(x + 4U)};
+    }
+    __device__ static uint4 pack_key_piece(const Args& a, const RawKeyPiece& raw) {
+        if (a.packed) {
+            const uint4 w = raw.lo;
             const auto lo16 = [](unsigned v) { return __uint_as_float(v << 16U); };
             const auto hi16 = [](unsigned v) { return __uint_as_float(v & 0xffff0000U); };
             return idx::pack8<kOp>(make_float4(lo16(w.x), hi16(w.x), lo16(w.y), hi16(w.y)),
                 make_float4(lo16(w.z), hi16(w.z), lo16(w.w), hi16(w.w)));
         }
-        const auto* x = reinterpret_cast<const float4*>(static_cast<const float*>(a.keys) + at);
-        return idx::pack8<kOp>(x[0], x[1]);
+        return idx::pack8<kOp>(__builtin_bit_cast(float4, raw.lo), __builtin_bit_cast(float4, raw.hi));
+    }
+    __device__ static uint4 key_piece(const Args& a, const Ctx& c, unsigned kt, unsigned key, unsigned piece) {
+        return pack_key_piece(a, fetch_key_piece(a, c, kt, key, piece));
     }
     __device__ static void tile_begin(const Args&, const Ctx&, State&, unsigned) {}
     __device__ static void fragment(const Args& a, const Ctx& c, State&, unsigned kt, unsigned kf, const idx::Acc (&acc)[idx::kFrags]) {
         const unsigned lane = threadIdx.x % 32U, wave = threadIdx.x / 32U;
-        const unsigned b = kt * idx::kKeys + kf * 16U + lane % 16U;
+        const unsigned b = idx::wmma_key(kt, kf * 16U + lane % 16U);
 #pragma unroll
         for (unsigned f = 0; f < idx::kFrags; ++f) {
 #pragma unroll
@@ -212,6 +227,17 @@ template <unsigned Rows, bool Batch>
 void launch_index_band(QsaRowsScoreViews<Rows> views, const void* keys, bool packed, unsigned blocks,
     unsigned head_dim, float* maxima, unsigned stride, const ScoreGroup<Rows>* groups, unsigned count, hipStream_t stream) {
     using P = BandScorePolicy<Rows, Batch>;
-    idx::launch<P>({views, keys, blocks, head_dim, stride, maxima, groups, packed},
-        idx::wmma_split((blocks + idx::kKeys - 1U) / idx::kKeys), ((Rows + 31U) / 32U) * count, stream);
+    static const bool enabled = strix::envcfg::flag("STRIX_QSA_INDEX_DOUBLE_BUFFER", false);
+    const typename P::Args args{views, keys, blocks, head_dim, stride, maxima, groups, packed};
+    const auto split = idx::wmma_split((blocks + idx::kKeys - 1U) / idx::kKeys);
+    const auto row_groups = ((Rows + 31U) / 32U) * count;
+    if (idx::wmma_use_double_buffer(enabled, blocks)) {
+        static const bool admitted = strix::core::hip_tile_resources<idx::score_buffered_kernel<P>>(
+            "qsa-index-double-buffer", idx::kTileBytes);
+        if (admitted) {
+            idx::launch<P, true>(args, split, row_groups, stream);
+            return;
+        }
+    }
+    idx::launch<P>(args, split, row_groups, stream);
 }

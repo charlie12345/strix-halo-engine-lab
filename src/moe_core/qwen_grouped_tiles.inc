@@ -283,9 +283,16 @@ __global__ __launch_bounds__(256) void down_prefill_f16(const unsigned char* wei
 // Diagnostic bits (STRIX_INTPREFILL_MOE_TUNE >= 256, never exact, attribution of the kernel time only): 256 skips the
 // WMMAs, 512 stages the raw loaded words without dequantization/conversion, 1024 skips the global loads, 2048 only the
 // A (activation) loads, 4096 only the B (weight) loads.
+// Keep the diagnostic tune bits disjoint. The new tag is only set by the
+// resource-checked host dispatch and selects live CSR metadata instead of LDS.
+constexpr unsigned kF16Skew128Tag = 65536U;
+constexpr unsigned kF16Skew128Tune = kF16Skew128Tag | 95U;
 template<unsigned Tune> struct F16Tile {
     static constexpr unsigned Batch=(Tune&2U)?128U:64U,Columns=(Tune&4U)?128U:256U;
-    static constexpr bool Table=true;
+    static constexpr bool Table=(Tune&kF16Skew128Tag)==0U;
+    static_assert(Table || (Batch==strix::moe_core::GroupedF16Skew128::rows &&
+        Columns==strix::moe_core::GroupedF16Skew128::columns &&
+        sizeof(F16Stage<Batch,Columns,Tune>)==strix::moe_core::GroupedF16Skew128::lds_bytes));
     static constexpr unsigned LTune=Tune;
     static constexpr unsigned Waves=Batch*Columns/2048U,Threads=32U*Waves,Groups=Columns/32U;
     static constexpr unsigned TPC=Threads/Columns,AChunks=Batch*8U/Threads;

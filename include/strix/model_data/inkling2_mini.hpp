@@ -91,6 +91,7 @@ inline constexpr std::int64_t passes_max = 3;
 inline constexpr std::int64_t passes_native = 3;
 } // namespace loop
 namespace moe {
+inline constexpr std::int64_t expert_tile_capacities[] = {16, 32, 48};
 inline constexpr double gate_softcap = 0x1p+2 /* 4 */;
 inline constexpr std::int64_t grouped_decode_min_slots = 16;
 inline constexpr std::int64_t mxfp8_first = 20;

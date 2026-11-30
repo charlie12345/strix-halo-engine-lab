@@ -19,6 +19,9 @@ constexpr unsigned tile_capacity(unsigned rows, unsigned top_k, unsigned experts
     return static_cast<unsigned>(assignments < bound ? assignments : bound);
 }
 
+// Host trace analysis uses expert_tile_plan.hpp through strix::plan_tiles when the
+// expert CSR is available. This device-selected path still uses the measured
+// fixed geometry below.
 // Rows per expert tile for `slots` (row, expert) assignments over `experts` experts; 0 = the slot path (one decode row per
 // slot). Every choice stores the same bits (the tiles run the slot path's per-output body); only the time differs. Measured
 // on gfx1151 (MXFP4 experts, 512 experts, top-10, ms per layer, 11-27): the slot path wins only near one row (1 row: 0.70 vs

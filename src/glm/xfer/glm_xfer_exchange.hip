@@ -282,11 +282,12 @@ void XferExchange::reduce(float* p, unsigned rows, hipStream_t s) {
     static_assert(strix::xport::Backend<decltype(backend)>);
     const auto ticket = backend.post_copy(Tag{layer_ % 2 == 0 ? Kind::attn_sum : Kind::ffn_sum, static_cast<std::uint32_t>(layer_ / 2), step_}, p, bytes);
     ++layer_;
-    const auto* peer = static_cast<const float*>(backend.wait(ticket, s).remote);
-    const std::size_t n = bytes / sizeof(float);
-    reduce_kernel<<<static_cast<unsigned>((n + 255) / 256), 256, 0, s>>>(p, peer, rank_, n);
-    ok(hipGetLastError(), "reduce");
-    backend.release(ticket, s);
+    strix::xport::finish_half_sum(backend, ticket, s, [&](auto received) {
+        const auto* peer = static_cast<const float*>(received.remote);
+        const std::size_t n = bytes / sizeof(float);
+        reduce_kernel<<<static_cast<unsigned>((n + 255) / 256), 256, 0, s>>>(p, peer, rank_, n);
+        ok(hipGetLastError(), "reduce");
+    });
 }
 
 void XferExchange::boundary(const float* part, const float* X, const float* mix, float* Xout, unsigned* flag, unsigned rows,
@@ -344,7 +345,7 @@ void XferExchange::boundary_rows(const float* part, const float* X, const float*
     // STRIX_GLMX_FOLD=N (xport row fold): boundaries of at most N rows have their pair sum (R17, rank 0's partial
     // first) computed by the exchange progress thread; post_expand then reads one folded slot. Same bits.
     if (fold_enabled_.load(std::memory_order_relaxed) && x.can_fold(bytes)) x.fold_next(strix::xport::RowFold::sum_f32);
-    const auto ticket = produced ? backend.post_publish(tag, bytes, Publish::producer) : backend.post_copy(tag, part, bytes);
+    const auto ticket = backend.post_half_sum(tag, bytes, part, produced, Publish::producer);
     ++layer_;
     if (use_bracket_) {
         if (bracket_ == nullptr) ok(hipMalloc(reinterpret_cast<void**>(&bracket_), GlmSchedule::row_bytes(max_rows_) * kHc), "bracket");

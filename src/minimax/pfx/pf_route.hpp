@@ -35,9 +35,7 @@ public:
     explicit Route(ExchangerType& exchanger) : runtime_{exchanger}, backend_(runtime_) {}
     Ticket post(const void* source, std::size_t bytes, const TagType& tag) {
         runtime_.slabbed = tag.slab_bytes != 0;
-        return source == runtime_.exchanger.tx()
-            ? backend_.post_publish(tag, bytes, Publication::kernel)
-            : backend_.post_copy(tag, source, bytes);
+        return backend_.post_half_sum(tag, bytes, source, source == runtime_.exchanger.tx(), Publication::kernel);
     }
     // STRIX_TP2_EXCHANGE_FMT=f16: the copy route's pack form (FP32 device source rounded to binary16 in the TX slot).
     Ticket post_pack_half(const float* source, std::size_t elems, const TagType& tag, strix::xport::ExchangeFormat format) {

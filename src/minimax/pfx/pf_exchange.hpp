@@ -186,7 +186,7 @@ private:
     xport::HostWaitMetric peer_wait_{"minimax-prefill", "peer"}; // progress thread only
     mutable std::mutex stats_mutex_;
     Lane tx_lane_, rx_lane_;
-    xport::FramedExchange<Header> frame_;
+    xport::BulkChannel<Header> frame_;
     std::uint32_t forms_ = xport::frame_rendezvous; // progress thread: the agreed forms (after the hello)
     bool negotiated_ = false;
     std::thread thread_;

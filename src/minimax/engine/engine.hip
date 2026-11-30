@@ -1995,9 +1995,8 @@ struct Engine::Impl {
             // STRIX_MMX_FOLD=N (xport row fold): for at most N rows the pair sum p0 + p1 is computed by the exchange
             // progress thread before the RX flag; post_exchange reads one folded slot (x = h + folded, same bits).
             if (xb_fold && xf->can_fold(bytes)) xf->fold_next(strix::xport::RowFold::sum_f32);
-            const auto xticket = inplace
-                ? backend.post_publish(tag, bytes, self_pub ? mx::Publish::producer : mx::Publish::kernel)
-                : backend.post_copy(tag, local, bytes);
+            const auto xticket = backend.post_half_sum(tag, bytes, local, inplace,
+                                                        self_pub ? mx::Publish::producer : mx::Publish::kernel);
             if (inplace) {
                 ++xb_count[1];
                 if (self_pub) ++xb_count[3];

@@ -86,7 +86,7 @@
 #include <climits>
 #include "minimax/moe/mmx_prefill.hpp"
 #include "minimax/xfer/minimax_xfer.hpp"
-#include "minimax/pfx/pf_exchange.hpp"
+#include "minimax/pfx/pf_startup.hpp"
 #include "minimax/attn/msa_select_dump.hpp"
 #include "hip_minimax_dspark.hpp"
 #include "minimax/dspark/minimax_auto.hpp"
@@ -2209,29 +2209,18 @@ int main(int argc, char** argv) {
             exchanger = std::make_unique<strix::minimax::xfer::Exchanger>(std::make_unique<Borrowed>(*transport), xo);
             std::printf("rank %u: exchange module %s\n", opt.rank, exchanger->name().c_str());
         }
-        // STRIX_MM_PFX=off|load|on (default on: exact, GPU-gated prefill exchange, 1K -3.5 %, 8K -1.5 %): the prefill
-        // exchange module (shares the host transport)
-        const char* pfx_env = std::getenv("STRIX_MM_PFX");
-        const bool pfx_load = (pfx_env == nullptr || std::string(pfx_env) != "off");
-        // Unset = on for USB4 (also the host side of usb4gpu) without STRIX_MM_BASELINE=1; otherwise unset = load
-        // (constructed, off: the previous default).
+        // Unset loads the module and enables it on USB4 outside baseline mode.
         const char* pfx_base = std::getenv("STRIX_MM_BASELINE");
-        const bool pfx_default_on = std::string(argv[3]).rfind("usb4", 0) == 0 && (pfx_base == nullptr || std::string(pfx_base) != "1");
-        const bool pfx_on = pfx_env == nullptr ? pfx_default_on : std::string(pfx_env) == "on";
-        std::unique_ptr<strix::minimax::pfx::Exchanger> pfx;
-        if (pfx_load) {
-            strix::minimax::pfx::Options po;
-            po.rank = opt.rank;
-            po.capacity = std::size_t{opt.max_rows} * kHidden * sizeof(float);
-            po.stream = nullptr;
-            po.from_env();
-            pfx = std::make_unique<strix::minimax::pfx::Exchanger>(*transport, po);
+        const bool pfx_default_on = std::string_view(argv[3]).starts_with("usb4") &&
+                                    (pfx_base == nullptr || std::string_view(pfx_base) != "1");
+        auto [pfx, pfx_on] = strix::minimax::pfx::open(*transport, opt.rank, opt.max_rows, true, pfx_default_on);
+        if (pfx) {
             g_pfx = pfx.get();
             std::printf("rank %u: prefill exchange module %s, %s, interleave %s\n", opt.rank, pfx->name().c_str(),
                         pfx_on ? "on" : "loaded (off)",
                         std::getenv("STRIX_MM_PF_INTERLEAVE") != nullptr && std::getenv("STRIX_MM_PF_INTERLEAVE")[0] == '1' ? "on" : "off");
         }
-        const bool borrow = xfer_load || pfx_load;
+        const bool borrow = xfer_load || pfx != nullptr;
         // Keep the host owner alive for both modules even when direct is present.
         // Engine module entry retires communicator work before handing it over.
         const bool lend = opened.direct != nullptr || borrow;

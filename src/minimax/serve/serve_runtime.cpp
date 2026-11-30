@@ -12,7 +12,7 @@
 #include "strix/dist/open_transport.hpp"
 #include "xport/borrowed_transport.hpp"
 #include "minimax/xfer/minimax_xfer.hpp"
-#include "minimax/pfx/pf_exchange.hpp"
+#include "minimax/pfx/pf_startup.hpp"
 #include "strix/minimax/session_startup.hpp"
 #include "strix/serve/startup_phases.hpp"
 #include "strix/serve/cohort_session_cli.hpp"
@@ -139,7 +139,8 @@ class NativeAssets final : public ServiceAssets {
     std::unique_ptr<strix::dist::DeviceExchange> gpu_direct;
     std::unique_ptr<strix::dist::Transport> transport;
     std::unique_ptr<strix::minimax::xfer::Exchanger> exchanger;
-    std::unique_ptr<strix::minimax::pfx::Exchanger> prefill_exchanger;
+    
+    pfx::Startup prefill_exchange;
     std::unique_ptr<strix::dist::Communicator> comm_owner;
     std::unique_ptr<mm::Engine> engine_owner;
     std::unique_ptr<ds::DraftFile> draft_file;
@@ -240,6 +241,13 @@ public:
             xo.from_env();
             exchanger = std::make_unique<strix::minimax::xfer::Exchanger>(std::make_unique<Borrowed>(*transport), xo);
         }
+        // The served path can opt in before model loading. Pair hello checks
+        // the same route, chunk size and CRC settings before either rank serves work.
+        // STRIX_MM_SERVE_PFX=1 (outside baseline mode) keeps the earlier load-and-enable default;
+        // STRIX_MM_PFX=on|load|off applies as on the rank CLI.
+        const bool serve_pfx = strix::envcfg::flag("STRIX_MM_SERVE_PFX", false, strix::EnvFlagMatch::exact) &&
+                               !md::baseline(lookup) && !strix::envcfg::flag("STRIX_BASELINE", false, strix::EnvFlagMatch::exact);
+        prefill_exchange = pfx::open(*transport, opt.rank, opt.max_rows, serve_pfx, serve_pfx);
         comm_owner = std::make_unique<strix::dist::Communicator>(group, std::make_unique<Borrowed>(*transport),
                                                                  std::move(gpu_direct), max_bytes);
         auto& comm = *comm_owner;
@@ -257,16 +265,10 @@ public:
         engine_owner = std::make_unique<mm::Engine>(opt, comm);
         auto& eng = *engine_owner;
         if (exchanger) eng.set_exchanger(exchanger.get(), xfer_mode == md::DecodeExchange::active);
-        if (strix::envcfg::flag("STRIX_MM_SERVE_PFX", false, strix::EnvFlagMatch::exact) &&
-            !md::baseline(lookup) && !strix::envcfg::flag("STRIX_BASELINE", false, strix::EnvFlagMatch::exact)) {
-            strix::minimax::pfx::Options po;
-            po.rank = opt.rank;
-            po.capacity = strix::minimax::xfer::MmSchedule::row_bytes(opt.max_rows);
-            po.stream = nullptr;
-            po.from_env();
-            prefill_exchanger = std::make_unique<strix::minimax::pfx::Exchanger>(*transport, po);
-            eng.set_prefill_exchanger(prefill_exchanger.get(), true);
-            std::printf("rank %u: MiniMax serve prefill exchange module %s\n", opt.rank, prefill_exchanger->name().c_str());
+        if (prefill_exchange.exchanger) {
+            eng.set_prefill_exchanger(prefill_exchange.exchanger.get(), prefill_exchange.enabled);
+            std::printf("rank %u: prefill exchange module %s, %s\n", opt.rank,
+                        prefill_exchange.exchanger->name().c_str(), prefill_exchange.enabled ? "on" : "loaded (off)");
         }
         const auto lr = eng.load();
         phases.mark("weights");

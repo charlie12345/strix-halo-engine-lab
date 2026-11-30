@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -16,6 +17,23 @@
 #include "strix/device_allocation_error.hpp"
 
 namespace strix::serve {
+
+struct CohortGeometry {
+    std::uint32_t slot_cap;
+    // Zero retains the incumbent-capacity rule of the chunk ladder.
+    std::uint32_t chunk_slot_floor;
+};
+
+// Bound automatic reservations by expected concurrency. The resident memory probe
+// may admit fewer slots, and keeps the primary chunk as long as it fits one slot.
+// Explicit reservations keep the incumbent-capacity rule.
+[[nodiscard]] constexpr CohortGeometry resolve_cohort_geometry(std::uint32_t offered_slots,
+    std::uint32_t explicit_slots, std::uint32_t expected_concurrency) noexcept {
+    if (explicit_slots != 0U) return {explicit_slots, 0U};
+    if (expected_concurrency == 0U) return {offered_slots, 0U};
+    const auto cap = std::min(offered_slots, expected_concurrency);
+    return {cap, cap != 0U ? 1U : 0U};
+}
 
 struct PrefillChunkLadder {
     std::array<std::uint32_t, 4> rows{};

@@ -684,7 +684,9 @@ void CohortDecoder::admit() {
         if (l.request.selection && !l.request.selection_reads_logits)
             l.pass_selects = backend_.bind_selection(index, l.request.id, l.request.selection);
         l.result.weight_extent = l.request.prompt.size() + token_limit(l.request);
-        l.result.weight_route = backend_.request_weight_route_scoped(index, {l.request.prompt.size(), l.result.weight_extent});
+        if (!backend_.live_decode_weight_routes())
+            l.result.weight_route =
+                backend_.request_weight_route_scoped(index, {l.request.prompt.size(), l.result.weight_extent});
         // With a shared KV home every admitted lane opens there (it decides reuse); without one, the round-1 calls.
         if (config_.lane_home != nullptr || l.request.reuse) {
             // A retained prefix replaces the first prompt rows; the last prompt token stays the first decode row.
@@ -966,7 +968,11 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     // the backend's ForwardPromptRows rides in the decode round's forward; once riding, it rides to its end (its cuts
     // stay within the backend's limits). Riding lanes take no part in the prompt service below.
     const bool grouping = config_.prompt_group.groups();
-    const auto capacity = grouping ? backend_.prompt_group_capacity() : PrefillGroupCapacity{};
+    auto capacity = grouping ? backend_.prompt_group_capacity() : PrefillGroupCapacity{};
+    if (config_.prompt_group_one_pass) {
+        capacity.passes = 1U;
+        capacity.burst_rows = 0U;
+    }
     const bool burst_window = capacity.burst_rows != 0U && capacity.members >= 2U;
     const bool group_before_ride = burst_window && config_.burst_admission &&
         std::none_of(lanes_.begin(), lanes_.end(), [](const auto& lane) {
@@ -1263,6 +1269,36 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     std::uint32_t spec_physical = 0;
     const auto decode_begin = stamp();
     const auto live_lanes = live();
+    if (backend_.live_decode_weight_routes() && !plan.decode_lanes.empty()) {
+        const auto first = plan.decode_lanes.front();
+        const auto& lane = *lanes_[first];
+        const bool solo = live_lanes == 1U;
+        const auto turn = std::pair{solo ? lane.order : std::uint64_t{0}, solo};
+        if (weight_turn_ != turn) {
+            try {
+                weight_turn_route_ = backend_.request_weight_route_scoped(first,
+                    {lane.request.prompt.size(), lane.result.weight_extent, true, live_lanes});
+            } catch (const std::exception& ex) {
+                weight_turn_.reset();
+                auto& failed = round.run;
+                failed.clear();
+                for (const auto i : plan.decode_lanes) failed.push_back(lanes_[i].get());
+                const auto cleanup = [&] { fail_lanes(failed, std::string("decode weights: ") + ex.what()); };
+                if (dynamic_cast<const std::logic_error*>(&ex) != nullptr) {
+                    cleanup_keeping_contract_error(cleanup);
+                    throw;
+                }
+                cleanup();
+                return;
+            }
+            weight_turn_ = turn;
+        }
+        for (const auto i : plan.decode_lanes) {
+            auto& route = lanes_[i]->result.weight_route;
+            if (route == nullptr) route = weight_turn_route_;
+            else if (weight_turn_route_ != nullptr && std::string_view(route) != weight_turn_route_) route = "mixed";
+        }
+    }
     const auto& lane_speculation = config_.lane_speculation;
     bool speculate = lane_speculation.enabled && live_lanes <= lane_speculation.max_live;
     const bool batch_policy = lane_speculation.enabled && lane_speculation.batch_verify && live_lanes > 1U;

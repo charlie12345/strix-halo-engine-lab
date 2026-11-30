@@ -20,6 +20,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 // Shared multi-request decoder: several requests decode in ONE forward per step.
@@ -91,6 +92,7 @@ struct CohortPrefillScope {
     std::uint64_t prompt_rows = 0;
     std::uint64_t positions = 0;
     bool final = true;  // this piece contains the prompt's final row
+    std::uint32_t live_lanes = 1;  // valid for a live decode weight selection
 };
 
 // Prompt rows a backend's decode forward carries beside its verify rows (CohortBackend::forward_prompt_rows): the
@@ -221,6 +223,10 @@ public:
     virtual const char* request_weight_route_scoped(std::uint32_t lane, const CohortPrefillScope& scope) {
         return request_weight_route(lane, scope.positions);
     }
+    // The prompt uses a separate image. Select the decode image at the decode
+    // boundary, using the request extent for one live lane and a common image
+    // for several live lanes. The callback returns a stable receipt label.
+    [[nodiscard]] virtual bool live_decode_weight_routes() const { return false; }
 
     // Device drafter (MTP head, EAGLE, ...): the proposal the backend's last forward made for the lane's next window,
     // at most `room` draft rows after the pending token; probability[r] = the drafter's chance of row r given the rows
@@ -588,6 +594,7 @@ struct CohortConfig {
     // Grouped prompts: whole short prompts ready together share one backend pass when the backend's capacity admits
     // it. A group never carries more rows than one prompt slice, so it never widens the decode gap of a slice.
     PrefillGroupPolicy prompt_group{};
+    bool prompt_group_one_pass = false;  // deliver first ids between physical prefill passes
     // Prompt rows inside the decode forward (default on; false = the off switch): while a lane decodes, prompts within
     // the backend's CohortBackend::forward_prompt_rows ride in the decode round's forward (oldest first, after every
     // decoding lane's certain row, before draft rows) instead of passes of their own. A backend with no limits is
@@ -806,6 +813,8 @@ private:
 
     CohortBackend& backend_;
     CohortConfig config_;
+    std::optional<std::pair<std::uint64_t, bool>> weight_turn_;
+    const char* weight_turn_route_ = nullptr;
     StepPlanner planner_;
     std::deque<Waiting> waiting_;
     std::vector<std::unique_ptr<Lane>> lanes_;  // index = backend lane; null = free

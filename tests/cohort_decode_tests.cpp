@@ -821,6 +821,13 @@ public:
     std::uint32_t rows_per_forward() const override { return 9; }
     std::uint32_t max_positions() const override { return 8192; }
     bool prefill_emits_first() const override { return true; }
+    bool live_decode_weight_routes() const override { return track_weights; }
+    const char* request_weight_route_scoped(std::uint32_t, const strix::serve::CohortPrefillScope& scope) override {
+        if (!track_weights) return nullptr;
+        weight_turns.push_back(scope.live_lanes);
+        compact_ = scope.live_lanes == 1U;
+        return compact_ ? "compact" : "dense";
+    }
     PrefillGroupCapacity prompt_group_capacity() const override {
         PrefillGroupCapacity capacity;
         capacity.members = 9;
@@ -846,6 +853,7 @@ public:
     }
     void verify(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
                 std::span<std::uint32_t> top) override {
+        check(!compact_ || groups.size() == 1U, "only one lane may decode on the compact route");
         window_.clear();
         for (std::size_t g = 0; g < groups.size(); ++g) {
             auto c = ctx_.at(groups[g].lane);
@@ -860,11 +868,14 @@ public:
     }
     void release(std::uint32_t) override {}
     unsigned solo_prefills = 0;
+    bool track_weights = false;
+    std::vector<std::uint32_t> weight_turns;
     std::vector<std::size_t> group_members;
     std::vector<std::uint64_t> group_rows;
 
 private:
     std::uint32_t passes_;
+    bool compact_ = false;
     std::vector<std::vector<std::uint32_t>> ctx_ = std::vector<std::vector<std::uint32_t>>(9);
     std::vector<std::pair<std::uint32_t, std::uint32_t>> window_;
 };
@@ -913,6 +924,44 @@ void test_group_passes() {
             check(members == 8U && within && be.group_members.size() >= 2U,
                   "group passes: passes 1 keeps the one-slice groups" + at);
         }
+    }
+    {
+        GroupPassesBackend be(3U);
+        auto cfg = passes_config();
+        cfg.prompt_group_one_pass = true;
+        CohortDecoder dec(be, cfg);
+        unsigned first_ids = 0;
+        for (std::uint64_t i = 1U; i <= 8U; ++i) {
+            auto request = make(i, 1885U);
+            request.max_tokens = 1U;
+            request.publish = [&](std::span<const std::uint32_t>) { ++first_ids; return true; };
+            dec.submit(std::move(request));
+        }
+        dec.step();
+        check(first_ids == 2U && be.group_rows == std::vector<std::uint64_t>{3770U},
+              "latency-first grouping publishes both first ids before another physical prefill pass");
+        dec.run();
+        check(first_ids == 8U, "latency-first grouping finishes all queued prompts");
+    }
+    {
+        GroupPassesBackend be(1U);
+        be.track_weights = true;
+        CohortDecoder dec(be, passes_config());
+        auto first = make(1U, 40U);
+        first.max_tokens = 6U;
+        dec.submit(first);
+        dec.step();
+        check(be.weight_turns.empty(), "decode weights are selected after prompt-first publication");
+        dec.step();
+        dec.submit(make(2U, 40U));
+        dec.run();
+        const auto done = dec.take_finished();
+        check(be.weight_turns == std::vector<std::uint32_t>{1U, 2U, 1U},
+              "a running solo lane widens on overlap and returns to the solo route after it clears");
+        const auto result = std::ranges::find(done, 1U, &CohortResult::id);
+        check(result != done.end() && result->error.empty() && result->ids == solo(first, GroupPassesBackend::kVocab) &&
+                  std::string_view(result->weight_route ? result->weight_route : "") == "mixed",
+              "an overlapping request reports both decode weight routes");
     }
     // a decoding lane: the group stays within one slice unit even with passes 3
     {

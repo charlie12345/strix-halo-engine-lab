@@ -99,6 +99,52 @@ static double run(const Case& c, bool timing, std::size_t& bad) {
                 bad += std::memcmp(&old[i], &out[f][i], sizeof(float)) != 0;
         }
     }
+    if (groups > q::kTopK) {
+        void* scratch = nullptr;
+        std::uint32_t* ids = nullptr;
+        const std::size_t id_count = std::size_t{c.rows} * q::kMaxSelected;
+        const std::size_t bytes = (std::size_t{groups} + std::size_t{c.rows} * q::kIndexHeads) * 160U;
+        CK(cudaMalloc(&scratch, bytes));
+        CK(cudaMalloc(&ids, id_count * sizeof(std::uint32_t)));
+        std::vector<std::uint32_t> picked[2];
+        for (unsigned arm = 0; arm < 2U; ++arm) {
+            CK(cudaMemset(ids, 0xA5, id_count * sizeof(std::uint32_t)));
+            if (arm == 0U) CK(cudaMemcpy(ds, out[1].data(), sn * sizeof(float), cudaMemcpyHostToDevice));
+            else if (!q::block_scores_screened(dq, c.rows, c.p0, dk, ds, max_blocks, scratch, bytes, nullptr))
+                std::abort();
+            q::select_rows(ds, max_blocks, c.rows, c.p0, ids, nullptr);
+            picked[arm].resize(id_count);
+            CK(cudaMemcpy(picked[arm].data(), ids, id_count * sizeof(std::uint32_t), cudaMemcpyDeviceToHost));
+        }
+        bad += picked[0] != picked[1];
+        if (timing) {
+            cudaEvent_t begin, end;
+            CK(cudaEventCreate(&begin));
+            CK(cudaEventCreate(&end));
+            float ms[2]{};
+            for (unsigned pair = 0; pair < 6U; ++pair) {
+                for (unsigned pass = 0; pass < 2U; ++pass) {
+                    const unsigned arm = (pair + pass) & 1U;
+                    CK(cudaEventRecord(begin));
+                    if (arm == 0U) q::block_scores_form(q::ScoreForm::tree, dq, c.rows, c.p0, dk, ds, max_blocks, nullptr);
+                    else if (!q::block_scores_screened(dq, c.rows, c.p0, dk, ds, max_blocks, scratch, bytes, nullptr))
+                        std::abort();
+                    q::select_rows(ds, max_blocks, c.rows, c.p0, ids, nullptr);
+                    CK(cudaEventRecord(end));
+                    CK(cudaEventSynchronize(end));
+                    float elapsed = 0;
+                    CK(cudaEventElapsedTime(&elapsed, begin, end));
+                    if (pair != 0U) ms[arm] += elapsed / 5.0F;
+                }
+            }
+            std::printf("p0=%llu complete=%u score+pick tree %.3f ms screened %.3f ms\n",
+                static_cast<unsigned long long>(c.p0), groups, ms[0], ms[1]);
+            CK(cudaEventDestroy(begin));
+            CK(cudaEventDestroy(end));
+        }
+        CK(cudaFree(scratch));
+        CK(cudaFree(ids));
+    }
     // 16-B alignment admission: the tree form with query rows / pooled keys one float off a 16-B boundary must give the
     // shuffle scorer's bytes (scalar fallback), not a misaligned float4 load
     std::size_t misaligned = 0;

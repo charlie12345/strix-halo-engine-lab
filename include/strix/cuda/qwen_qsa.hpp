@@ -103,6 +103,12 @@ void block_scores(const float* index_query, std::uint32_t rows, std::uint64_t fi
 enum class ScoreForm : std::uint8_t { shuffle = 0, tree = 1 };
 void block_scores_form(ScoreForm form, const float* index_query, std::uint32_t rows, std::uint64_t first_position,
     const float* pooled_keys, float* block_scores, std::uint32_t max_blocks, cudaStream_t stream);
+// The screened producer writes exact scores for candidates and -inf for
+// groups certified below the cutoff. Consume immediately with select_rows.
+// A false return leaves scores untouched so the caller can use block_scores.
+bool block_scores_screened(const float* index_query, std::uint32_t rows, std::uint64_t first_position,
+    const float* pooled_keys, float* scores, std::uint32_t max_blocks, void* scratch, std::size_t bytes,
+    cudaStream_t stream);
 // select_rows_kernel: selected[r][0..count(r)) (also sets the selected block scores to -inf, as HIP).
 void select_rows(float* block_scores, std::uint32_t max_blocks, std::uint32_t rows, std::uint64_t first_position,
     std::uint32_t* selected, cudaStream_t stream);

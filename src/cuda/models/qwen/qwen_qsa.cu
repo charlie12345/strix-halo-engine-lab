@@ -4,6 +4,7 @@
 // Every FP operation is an explicit IEEE intrinsic (__fadd_rn, __fmul_rn, __fmaf_rn, __fdiv_rn) in the HIP order.
 #include "../../core/attn_rowgroup_launch.cuh"
 #include "../../core/select_rows.cuh"
+#include "../../core/select_relu_screen.cuh"
 #include "qsa_fused_order.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/cuda/core/decode_rows.hpp"
@@ -258,6 +259,19 @@ static std::uint32_t max_selected_count(std::uint64_t first_position, std::uint3
     return slots;
 }
 
+bool block_scores_screened(const float* index_query, std::uint32_t rows, std::uint64_t first_position,
+    const float* pooled_keys, float* scores, std::uint32_t max_blocks, void* scratch, std::size_t bytes,
+    cudaStream_t stream) {
+    if (!rows || first_position > std::numeric_limits<std::uint32_t>::max() - rows) return false;
+    const auto groups = static_cast<unsigned>((first_position + rows) / kRatio);
+    if (groups <= kTopK || groups > max_blocks || bytes < selection::screened_score_bytes(rows, groups)) return false;
+    const selection::AffineRows input{{index_query, pooled_keys, scores, nullptr},
+        {kIndexQWidth, max_blocks, 0}, static_cast<std::uint32_t>(first_position)};
+    check(selection::enqueue_screened_scores(input, rows, groups, kBlockScoreSpec, scratch, bytes, stream),
+        "screened block scores");
+    return true;
+}
+
 void select_rows(float* scores, std::uint32_t max_blocks, std::uint32_t rows, std::uint64_t first_position,
     std::uint32_t* selected, cudaStream_t stream) {
     if (!rows) return;
@@ -388,7 +402,14 @@ void layer_core_prepared(const RowBuffers& b, std::uint32_t rows, std::uint64_t 
     for (std::uint32_t c = 0; c < rows; c += ws.chunk_rows) {
         const auto n = std::min(ws.chunk_rows, rows - c);
         const auto p0 = first_position + c;
-        block_scores(b.index_query + static_cast<std::uint64_t>(c) * kIndexQWidth, n, p0, pooled, ws.block_scores, ws.max_blocks, stream);
+        const auto* query = b.index_query + static_cast<std::uint64_t>(c) * kIndexQWidth;
+        static const bool screen = envcfg::flag("STRIX_QRTX_QSA_SCORE_SCREEN", false, EnvFlagMatch::exact);
+        constexpr unsigned screen_min_groups = 16384U;
+        constexpr unsigned screen_min_rows = 32U;
+        const auto score_scratch_bytes = std::size_t{ws.chunk_rows} * kHeads * kMaxSelected * sizeof(float);
+        if (!(screen && n >= screen_min_rows && (p0 + n) / kRatio >= screen_min_groups &&
+            block_scores_screened(query, n, p0, pooled, ws.block_scores, ws.max_blocks, ws.scores, score_scratch_bytes, stream)))
+            block_scores(query, n, p0, pooled, ws.block_scores, ws.max_blocks, stream);
         select_rows(ws.block_scores, ws.max_blocks, n, p0, ws.selected, stream);
         const auto* q_gate = b.q_gate + static_cast<std::uint64_t>(c) * kQGateWidth;
         auto* out = b.attention_output + static_cast<std::uint64_t>(c) * kAttnWidth;

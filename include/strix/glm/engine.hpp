@@ -498,6 +498,15 @@ public:
     };
     MtpOut mtp(std::uint32_t slot, const float* h, std::span<const std::uint32_t> tokens, std::uint64_t mtp_pos0,
                Exchange::MergeCtl& ctl);
+    // Catch up distinct slots after one target verify. The combined rows
+    // fit one drafter pass; each slot keeps its own cache and confidence.
+    struct MtpWindow {
+        std::uint32_t slot;
+        const float* hidden;
+        std::span<const std::uint32_t> tokens;
+        std::uint64_t pos;
+    };
+    std::vector<MtpOut> mtp_batch(std::span<const MtpWindow> windows, std::span<Exchange::MergeCtl> controls);
     [[nodiscard]] const float* mtp_hidden() const;
     // The same h' rows of the last mtp() call of `slot`, kept per slot ([<= 8][4096] device) until that slot's next
     // mtp() call: drafter chains of several slots interleave (served batched self-speculation).

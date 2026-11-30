@@ -116,9 +116,14 @@ void test_plain_equals_receipt() {
 }
 
 void test_apply_env_default() {
-    CHECK(rd::env_items().size() == 44);  // one item per environment selector
+    CHECK(rd::env_items().size() == 46);  // one item per environment selector
     const auto normal = resolve({}, {});
     const auto baseline = resolve({"--baseline"}, {});
+    for (const auto* key : {"STRIX_GLM_PF_JOINT_MOE", "STRIX_GLM_PF_SHORT_INDEX_QUERY"}) {
+        CHECK(normal.env.at(key).value == "0");
+        CHECK(baseline.env.at(key).value == "0");
+        CHECK(resolve({}, {{key, "1"}}).env.at(key).value == "1");
+    }
     for (const auto& [key, off] : Env{{"STRIX_GLM_PF_SEQPAR", "0"}, {"STRIX_GLM_PF_AUX_COMBINE", "0"},
                                      {"STRIX_GLM_PF_IN_TOKEN", "0"},
                                      {"STRIX_GLM_PF_SCRATCH", "full"}, {"STRIX_GLM_PF_ATTN_QWIN", "0"}}) {

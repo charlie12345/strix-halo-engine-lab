@@ -9,6 +9,7 @@
 #include "core/trellis_tile_policy.hpp"
 #include "core/trellis_wmma_tile_scope.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/sparse_select_policy.hpp"
 #include "glm/kernels/glm_dsa.hpp"
 #include "glm/kernels/glm_tier_a.hpp"
 #include "glm/prefill/glm_pf_moe.hpp"
@@ -334,17 +335,23 @@ public:
         }
         const bool fused_latent = !st.shard && w.kv_a_norm && aux::enabled("STRIX_GLM_PF_AUX_NORM");
         if (!fused_latent) D::rmsnorm(kva_, w.kv_a_norm, D::WType::BF16, kKvLora, kEps, lat_, R, c.stream);
-        linear(c, w.wq_b, qr_, qI_, R, kQLora, kIdxHeads * kIdxDim);
+        static const bool skip_identity_query = aux::enabled("STRIX_GLM_PF_SHORT_INDEX_QUERY");
+        constexpr strix::sparse_select::Geometry selection{kKpool, kIdxPools, false};
+        const bool query = !skip_identity_query || st.shard || idxproj_wmma_ ||
+            !strix::sparse_select::selection_is_identity(selection, std::uint64_t{t0} + R - 1U);
+        if (query) linear(c, w.wq_b, qr_, qI_, R, kQLora, kIdxHeads * kIdxDim);
         const D::IndexerDev iw{w.wk, w.gate, w.weights_proj, w.k_norm_w, w.k_norm_b, w.ape};
         const D::DsaSlot sl{st.latent + static_cast<std::size_t>(slot) * st.cap * kKvLora, st.ikey + static_cast<std::size_t>(slot) * st.cap * kIdxDim,
                             st.igate + static_cast<std::size_t>(slot) * st.cap * kIdxDim,
                             st.pooled + static_cast<std::size_t>(slot) * (st.cap / kKpool) * kIdxDim, static_cast<unsigned>(st.cap)};
         {  // wk, gate and weights_proj of x in one dense v3 launch (wh_ is read only by the indexer below); same bits
             const DenseProj px[3] = {{w.wk, 0, kIdxDim, key_}, {w.gate, 0, kIdxDim, gate_}, {w.weights_proj, 0, kIdxHeads, wh_}};
+            // Keep both cache producers, including their arithmetic under the indexer WMMA lever.
+            const unsigned jobs = query ? 3U : 2U;
             if (idxproj_wmma_ && kda_wmma::supported(D::WType::F16, kHidden, px, 3, R)) {
                 kda_wmma::dense_group(x, kHidden, px, 3, R, c.stream, x16_ ? xt_ : nullptr, idxproj_wmma::calls);  // FAST glm-pf-idxproj-wmma-v1
             } else {
-                dense_rows_group(x, D::WType::F16, kHidden, px, 3, R, c.stream);
+                dense_rows_group(x, D::WType::F16, kHidden, px, jobs, R, c.stream);
             }
         }
         if (st.shard) {

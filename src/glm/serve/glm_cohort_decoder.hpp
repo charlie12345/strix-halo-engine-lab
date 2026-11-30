@@ -55,20 +55,30 @@ struct SpecStageOut {
     std::vector<std::uint32_t> id, flag;
 };
 
+// One committed window's accepted target rows and its next-token inputs.
+struct SpecKeep {
+    std::uint32_t slot, row0;
+    std::uint64_t pos;
+    std::uint32_t keep;
+    std::vector<std::uint32_t> catch_up;
+};
+
 struct CohortDecoderConfig {
     std::uint32_t slots = 0;          // engine slots (the cohort's lanes)
     std::uint64_t capacity = 0;       // positions of one slot
     bool mtp = false;                 // prompts prefilled with the MTP bootstrap (drafter chain seeded)
     std::uint32_t kmax = 0;           // drafts of one window (the CLI kmax); 0 = one row per lane, plain steps only
     std::uint32_t prefill_chunk = 0;  // rows of one prefill call (the lead's chunk); 0 = the whole piece in one call
+    bool batch_catchup = false;      // settle the kept windows together before proposing
+    bool sparse_drafts = false;       // allow ragged draft rows after every lane has its anchor
     bool eager_drafts = true;         // keep + drafts inside the stage call (one message per drafted step)
 };
 
 // Draft depth for `live` lanes = the lane's fair share of the step's spare rows, ceil((kMaxRows - live) / live), 0 once
-// a draft per lane no longer fits (2 * live > kMaxRows: the G2 rule, plain steps), at most kmax.
-[[nodiscard]] inline std::uint32_t draft_depth(std::uint32_t kmax, std::uint32_t live) {
-    if (live == 0U || 2U * live > kMaxRows) return 0U;
-    return std::min(kmax, (kMaxRows - live + live - 1U) / live);
+// all anchors fill the forward, or the policy requires one draft per lane and that would exceed the budget.
+[[nodiscard]] inline std::uint32_t draft_depth(std::uint32_t kmax, std::uint32_t live, bool sparse = false) {
+    const auto spare = ::strix::serve::cohort_draft_rows(live, kMaxRows, !sparse);
+    return spare == 0U ? 0U : std::min(kmax, (spare + live - 1U) / live);
 }
 
 template <class Ops>
@@ -136,7 +146,7 @@ public:
         order_by_slot(window);
         rows_.clear();
         for (const auto k : order_) rows_.push_back(row(window[k], tokens[k], 0U));
-        if (drafts_on() && 2U * window.size() <= kMaxRows) {
+        if (draft_depth(cfg_.kmax, static_cast<std::uint32_t>(window.size()), cfg_.sparse_drafts) != 0U) {
             // G2 with no drafts: one-row windows keep every lane's drafter chain seeded (catch-up at each kept row)
             const auto v = ops_.spec_stage(std::span<const WireRow>(rows_));
             check_rows(v, rows_.size());
@@ -145,11 +155,11 @@ public:
                 top[order_[r]] = v.id[r];
             }
             for (std::size_t r = 0; r < rows_.size(); ++r) {
-                const std::uint32_t cu[1] = {v.id[r]};
-                ops_.spec_keep(rows_[r].slot, static_cast<std::uint32_t>(r), rows_[r].pos, 1U,
-                               std::span<const std::uint32_t>(cu));
+                const std::uint32_t cu[] = {v.id[r]};
+                keep_now(rows_[r].slot, static_cast<std::uint32_t>(r), rows_[r].pos, 1U, cu);
                 ++pos_[rows_[r].slot];
             }
+            settle_keeps();
             if (cfg_.eager_drafts) {
                 pass_slots_.clear();
                 for (const auto& w : rows_) pass_slots_.push_back(w.slot);
@@ -213,11 +223,12 @@ public:
             if (!finite) continue;
             catch_up_.assign(win.begin() + 1, win.begin() + k);
             catch_up_.push_back(staged_out_.id[row0 + k - 1U]);
-            ops_.spec_keep(lanes[i].slot, row0, pos_[lanes[i].slot], k, std::span<const std::uint32_t>(catch_up_));
+            keep_now(lanes[i].slot, row0, pos_[lanes[i].slot], k, catch_up_);
             pos_[lanes[i].slot] += k;
             eager_keep_[i] = k;
             pass_slots_.push_back(lanes[i].slot);
         }
+        settle_keeps();
         predraft();
     }
 
@@ -286,7 +297,7 @@ public:
     // catch-up would only feed state the reset discards).
     void release_slot(std::uint32_t slot) {
         check_slot(slot);
-        std::erase_if(kept_, [slot](const Kept& k) { return k.slot == slot; });
+        std::erase_if(kept_, [slot](const SpecKeep& k) { return k.slot == slot; });
     }
 
     [[nodiscard]] std::uint64_t position(std::uint32_t slot) const { return pos_.at(slot); }
@@ -294,16 +305,10 @@ public:
 private:
     // One lane's committed window, not yet applied to the engine: Engine::commit of its kept rows and the drafter
     // catch-up over them (spec_keep), run at the start of the next engine call on each rank, in commit order.
-    struct Kept {
-        std::uint32_t slot = 0, row0 = 0;
-        std::uint64_t pos = 0;
-        std::uint32_t keep = 0;
-        std::vector<std::uint32_t> catch_up;
-    };
     // Both ranks after a drafted decode or verify pass: extend the chain of every lane of the pass to the next step's
     // depth for that many live lanes (a larger ask of the decoder drafts the rest by propose, with a message).
     void predraft() {
-        const std::uint32_t want = draft_depth(cfg_.kmax, static_cast<std::uint32_t>(pass_slots_.size()));
+        const std::uint32_t want = draft_depth(cfg_.kmax, static_cast<std::uint32_t>(pass_slots_.size()), cfg_.sparse_drafts);
         if (!drafts_on() || want == 0U) return;
         for (const auto slot : pass_slots_) {
             if (pos_[slot] + want + 1U >= cfg_.capacity) continue;
@@ -314,9 +319,15 @@ private:
             }
         }
     }
+    void keep_now(std::uint32_t slot, std::uint32_t row0, std::uint64_t pos, std::uint32_t keep,
+                  std::span<const std::uint32_t> catch_up) {
+        if (!cfg_.batch_catchup) ops_.spec_keep(slot, row0, pos, keep, catch_up);
+        else kept_.push_back({slot, row0, pos, keep, {catch_up.begin(), catch_up.end()}});
+    }
     void settle_keeps() {
-        for (const auto& k : kept_)
-            ops_.spec_keep(k.slot, k.row0, k.pos, k.keep, std::span<const std::uint32_t>(k.catch_up));
+        if (kept_.empty()) return;
+        if (cfg_.batch_catchup) ops_.spec_keep_batch(kept_);
+        else for (const auto& k : kept_) ops_.spec_keep(k.slot, k.row0, k.pos, k.keep, k.catch_up);
         kept_.clear();
     }
     [[nodiscard]] bool drafts_on() const noexcept { return cfg_.kmax != 0U; }
@@ -350,7 +361,7 @@ private:
     std::vector<std::uint32_t> lane_offset_, staged_row0_, catch_up_, eager_keep_, pass_slots_;
     SpecStageOut staged_out_;
     bool staged_ = false;
-    std::vector<Kept> kept_;  // committed windows the next engine call settles (commit order)
+    std::vector<SpecKeep> kept_;  // committed windows the next engine call settles (commit order)
 };
 
 // The shared decoder's scheduling data for the GLM pair: drafts are the MTP chain only (no context drafts, as the
@@ -368,11 +379,11 @@ private:
     config.prompt_slice = c.prefill_chunk != 0U ? c.prefill_chunk : static_cast<std::uint32_t>(c.capacity);
     config.prompt_share = 0.0;
     // Draft depth per live lane count = the lane's fair share of the step's spare rows, ceil((kMaxRows - live) / live),
-    // 0 once a draft per lane no longer fits (2 * live > kMaxRows: the G2 rule, plain steps). Every proposed draft is
+    // with optional ragged windows when only a subset of lanes can draft. Every extra proposed draft is
     // one MTP forward on both ranks before the row plan runs; the lead drafts lazily (draft_round only for a row its
     // cost model buys), so a deeper chain than the forward can verify is pure cost (C4: 12 drafts for 4 spare rows).
     config.max_draft_by_live.resize(kMaxRows);
-    for (std::uint32_t live = 1; live <= kMaxRows; ++live) config.max_draft_by_live[live - 1U] = draft_depth(c.kmax, live);
+    for (std::uint32_t live = 1; live <= kMaxRows; ++live) config.max_draft_by_live[live - 1U] = draft_depth(c.kmax, live, c.sparse_drafts);
     return config;
 }
 

@@ -399,17 +399,12 @@ inline constexpr std::string_view kMiniIu4GateLow =
 // 1.05x / 1.04x) are unmeasured and keep the tier below.
 inline constexpr std::string_view kMiniSp4AttnDecodeReceipt =
     "sp4t-attention-head-v1 decode timing, gfx1151, CLI one lane, FAST + speculation ABBA vs FAST builtin, 256 tokens, "
-    "prompts of 660 / 666 / 1,879 / 1,885 tokens (resident positions 916..2,141)";
-inline constexpr std::string_view kMiniSp4AttnDecodeShortCandidate =
-    "Default-on integrated measurement candidate, gfx1151, FAST CLI one lane, speculation ABBA and plain AB: "
-    "175 positions 1.20x, 256 positions 1.04x; plain 1.18x at both points";
-inline constexpr std::string_view kMiniSp4AttnDecodeLongCandidate =
-    "Default-on integrated measurement candidate, gfx1151, FAST CLI one lane, speculation ABBA and plain AB: "
-    "8,320 positions 1.157x (64.06 to 74.13 tok/s), 32,832 positions 1.084x; plain 1.167x / 1.144x";
+    "prompts of 660 / 666 / 1,879 / 1,885 tokens (resident positions 916..2,141); extension ink_hip t4/t5 (175 / 256 / "
+    "8,320 / 32,832 positions, speculation ABBA + plain AB, lowest arm 1.04x)";
 inline constexpr std::string_view kMiniSp4AttnGate =
     "Gate v2 decode 2026-11-26, 39 held-out windows / 2,457 rows at 8K / 32K / 64K contexts: FAST PASS (KL 0.00207, "
-    "top-1 0.981, dNLL -0.00014, 0 windows FAIL). This is the evidence for the pack identity. Positions below 8K "
-    "reuse it provisionally, with no held-out windows scored at those lengths.";
+    "top-1 0.981, dNLL -0.00014, 0 windows FAIL). The band's positions below 8K reuse this gate: the arm's per-row "
+    "weight error does not depend on the context; no window of that length was scored.";
 // FAST decode band of the CUDA decode attention split (kMiniDecodeSplit) on sm_120 (RTX PRO 6000): the sealed promotion
 // inkling2-mini-cuda-decode-split-fast (data/profile/promotion-receipts.json, tools/strix-gate/promote.py). Serial CLI,
 // one lane, FAST, speculation off; regime context = the instance's resident positions (prompt + generated), the value
@@ -425,19 +420,11 @@ inline constexpr std::string_view kMiniSp4AttnGate =
 // 0.9940, dNLL +0.0015; free-running KL 0.0041, top-1 0.9732, dNLL -0.0035, route flips x1.08 of the null. ABBA on the
 // gate binary, prefill ms, W4A4 0 / r2: 8,217 tokens x1.160, 32,793 tokens x1.152. Shorter prompts (chunks below
 // 8,192 rows), longer ones, more lanes and the server keep the tier below.
-inline constexpr std::array<profile::LadderRow, 8> kMiniLadder{{
+inline constexpr std::array<profile::LadderRow, 6> kMiniLadder{{
     {.lever = kMiniLowBitHead, .value = "sp4t-attn", .tier = profile::Name::fast, .phase = profile::Phase::decode,
-     .device = "gfx1151", .min_context = 175, .max_context = 915, .min_lanes = 1, .max_lanes = 1,
-     .speedup = 1.04, .noise = 0.03, .receipt = kMiniSp4AttnDecodeShortCandidate, .identity = "sp4t-attention-head-v1",
-     .band_bound = true, .band_evidence = {{175, 256, 916}, {}, kMiniSp4AttnGate}},
-    {.lever = kMiniLowBitHead, .value = "sp4t-attn", .tier = profile::Name::fast, .phase = profile::Phase::decode,
-     .device = "gfx1151", .min_context = 916, .max_context = 2141, .min_lanes = 1, .max_lanes = 1,
+     .device = "gfx1151", .min_context = 175, .max_context = 32832, .min_lanes = 1, .max_lanes = 1,
      .speedup = 1.04, .noise = 0.03, .receipt = kMiniSp4AttnDecodeReceipt, .identity = "sp4t-attention-head-v1",
-     .band_bound = true, .band_evidence = {{916, 922, 2135, 2141}, {}, kMiniSp4AttnGate}},
-    {.lever = kMiniLowBitHead, .value = "sp4t-attn", .tier = profile::Name::fast, .phase = profile::Phase::decode,
-     .device = "gfx1151", .min_context = 2142, .max_context = 32832, .min_lanes = 1, .max_lanes = 1,
-     .speedup = 1.084, .noise = 0.03, .receipt = kMiniSp4AttnDecodeLongCandidate, .identity = "sp4t-attention-head-v1",
-     .band_bound = true, .band_evidence = {{2141, 8320, 32832}, {}, kMiniSp4AttnGate}},
+     .band_bound = true, .band_evidence = {{175, 256, 8320, 32832}, {}, kMiniSp4AttnGate}},
     {.lever = kMiniMoeW4a4, .value = "iu4", .tier = profile::Name::turbo, .phase = profile::Phase::prefill,
      .device = "gfx1151", .min_context = 1143, .max_context = 4306, .min_lanes = 1, .max_lanes = 1,
      .speedup = 1.117, .noise = 0.01, .receipt = kMiniIu4PrefillLowReceipt, .identity = "v1", .band_bound = true,

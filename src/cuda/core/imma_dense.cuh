@@ -4,12 +4,14 @@
 #include "imma_tile.cuh"
 #include "strix/device/dense_tma_plan.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/profile/decline.hpp"
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <cstddef>
 #include <cstdio>
 #include <cstdint>
+#include <iostream>
 #include <mutex>
 namespace strix::cuda::core::dense_a8 {
 constexpr int kBM = 128, kBN = 128, kKB = 4, kThreads = 256, kRowWords = 36;
@@ -678,7 +680,13 @@ inline void report_tma_decline(tma_plan::Decline decline) {
     };
     static_assert(sizeof(reasons) / sizeof(reasons[0]) == static_cast<unsigned>(Decline::count));
     const auto index = static_cast<unsigned>(decline);
-    std::call_once(reported[index], [index] { std::fprintf(stderr, "STRIX_CUDA_Q8_TMA declined: %s\n", reasons[index]); });
+    // The backend declines the requested TMA path once per reason; the process decline log states it.
+    std::call_once(reported[index], [index] {
+        strix::profile::record_decline({.lever = "STRIX_CUDA_Q8_TMA", .requested = "1", .effective = "0",
+                                        .origin = strix::profile::DeclineOrigin::backend, .regime = {},
+                                        .reason = reasons[index]},
+                                       std::cerr);
+    });
 }
 
 // Decode projection (rows <= 8): the same per-(row, output) chain acc = fma(dw * delta, float(dot_b), acc) over blocks

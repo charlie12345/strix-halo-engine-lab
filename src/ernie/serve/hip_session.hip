@@ -66,7 +66,7 @@ SessionAssets load_local_service(const Options& options) {
     assets.leader.config = pair::cohort_config(context, resident->mode(), options.pair.draft_depth);
     auto& config = assets.leader.config;
     config.prompt_group = sv::PrefillGroupPolicy::from_env([](const char* name) {
-        const char* value = std::getenv(name);
+        const char* value = envcfg::text(name);
         return value ? std::string(value) : std::string{};
     }, sv::PrefillGroupPolicy::Mode::automatic, pair::kMaxRows + 1U);
     if (config.prompt_group.groups() && options.slots > 1U)

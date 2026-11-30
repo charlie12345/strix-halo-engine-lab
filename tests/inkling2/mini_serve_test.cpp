@@ -924,7 +924,7 @@ void profile_parity() {
                                 decline->regime.rfind("phase=decode", 0) == 0U,
                             "the decline names the requested and effective values, its origin and regime");
                     const bool resident = c.device == "gfx1151" && c.extent.context >= 175U;
-                    require((decline->reason.find(" resident: requests in 175..915 x 1..1") != std::string::npos) ==
+                    require((decline->reason.find(" resident: requests in 175..32832 x 1..1") != std::string::npos) ==
                                 resident,
                             ("residency is decided over the extent, not by the extent's own regime: ctx " +
                              std::to_string(c.extent.context) + " lanes " + std::to_string(c.extent.lanes) + " dev " +

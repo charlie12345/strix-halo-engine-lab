@@ -10,6 +10,7 @@
 #include "strix/qwen35/mtp/hip_mtp_native_validation.hpp"
 #include "strix/arithmetic_lineage.hpp"
 #include "strix/session_state_memory.hpp"
+#include "strix/serve/cohort_passes.hpp"
 #include "strix/spec/greedy_prefix.hpp"
 #include "strix/hip_generation_output.hpp"
 #include "strix/hip_token_sampling.hpp"
@@ -26,6 +27,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <iterator>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -693,8 +695,11 @@ std::optional<std::string> HipMtpWindowVerifier::selection_failure(const CohortP
 }
 std::shared_ptr<HipMtpWindowVerifier::CohortPass> HipMtpWindowVerifier::forward_cohort(
     std::span<const HipMtpCohortVerifyRequest> requests,std::span<HipKnownPrefixWindow* const> primaries,
-    std::span<const std::size_t> chunks) {
+    std::span<const std::size_t> chunks,std::span<const std::size_t> chunks_per_pass) {
     require(!requests.empty(),"MTP cohort verification requires a session");
+    require(primaries.size()==chunks.size(),"MTP cohort verification needs one primary entry per chunk");
+    const auto passes=chunks_per_pass.empty()?std::vector<serve::CohortChunkPass>{}
+        :serve::plan_cohort_chunk_passes(chunks,chunks_per_pass,requests.size());
     auto pass=std::make_shared<CohortPass>(requests);
     auto& prepared=pass->prepared;
     std::vector<HipKnownPrefixCohortMember> members(requests.size());
@@ -715,6 +720,8 @@ std::shared_ptr<HipMtpWindowVerifier::CohortPass> HipMtpWindowVerifier::forward_
         for(auto token:q.eos)require(token<vocabulary,"MTP target EOS outside vocabulary");
         require(q.candidates.size()<i.window->logical_rows(),"MTP verifier admits only one closed window per cycle");
         const auto sampler=i.target->token_sampler();
+        require(q.active_rows<=q.rows && (!q.active_rows || (!sampler && !q.transaction)),
+            "MTP cohort active row prefix is greedy-only and must fit the owner");
         require(sampler?q.drafts.size()==q.candidates.size():q.drafts.empty(),"MTP sampled verification needs one draft distribution per candidate");
         for(std::size_t k=0;k<q.drafts.size();++k)
             require(q.drafts[k].token==q.candidates[k] && q.drafts[k].position==session.next_position+1U+k,
@@ -734,7 +741,7 @@ std::shared_ptr<HipMtpWindowVerifier::CohortPass> HipMtpWindowVerifier::forward_
         p.inputs.reserve(q.rows);p.inputs.push_back(pending);
         for(std::uint32_t r=1;r<q.rows;++r) p.inputs.push_back(q.candidates.empty()?pending:
             q.candidates[std::min<std::size_t>(r-1U,q.candidates.size()-1U)]);
-        members[a]={owner->window.get(),q.session,p.inputs,p.capture};
+        members[a]={owner->window.get(),q.session,p.inputs,p.capture,q.active_rows};
         if(q.transaction) {
             require(!sampler && q.verifier->policy_selection_admitted(),"MTP cohort policy route is not serial equivalent");
             q.transaction->reset();q.transaction->expect(q.candidates);
@@ -749,13 +756,25 @@ std::shared_ptr<HipMtpWindowVerifier::CohortPass> HipMtpWindowVerifier::forward_
     pass->pending=true;
     try {
         host_phase_mark("4 cohort verify prologue");
-        pass->natives=HipKnownPrefixWindow::execute_mtp_cohort_chunks(primaries,chunks,members);
+        if(passes.empty()) {
+            pass->natives=HipKnownPrefixWindow::execute_mtp_cohort_chunks(primaries,chunks,members);
+            pass->attempted=true;
+        } else {
+            pass->natives.reserve(members.size());
+            for(const auto& p:passes) {
+                auto native=HipKnownPrefixWindow::execute_mtp_cohort_chunks(
+                    primaries.subspan(p.first_chunk,p.chunks),chunks.subspan(p.first_chunk,p.chunks),
+                    std::span(members).subspan(p.first_member,p.members));
+                pass->attempted=true; // a later failed pass must retire the already executed lanes too
+                std::move(native.begin(),native.end(),std::back_inserter(pass->natives));
+            }
+        }
         host_phase_mark("7 cohort window launch+wait");
-        pass->attempted=true;
         pass->provisional.resize(requests.size());pass->selected.resize(requests.size());
         for(std::size_t a=0;a<requests.size();++a) {
             auto& i=*prepared[a].impl;
-            const auto rows=requests[a].rows;
+            const auto& q=requests[a];
+            const auto rows=q.active_rows?q.active_rows:q.rows;
             auto provisional=std::make_shared<const HipMtpTargetWindowBatch>(std::move(pass->natives[a].batch));
             auto& selected=pass->selected[a];selected.reserve(rows);
             for(std::uint32_t row=0;row<(provisional->selection_prefix()?provisional->selection_prefix()->decided_rows:rows);++row)selected.push_back(provisional->predicted_token(row));
@@ -780,7 +799,8 @@ std::vector<HipMtpVerifiedTargetRows> HipMtpWindowVerifier::commit_cohort(std::s
             const auto& q=requests[a];auto& p=prepared[a];auto& i=*p.impl;auto& session=*q.session;
             const auto rows=q.rows;
             auto& result=out[a];result.chosen_rows=rows;result.attempted_window=true;
-            result.verified_candidates=static_cast<std::uint32_t>(std::min<std::size_t>(q.candidates.size(),rows-1U));
+            const auto active=q.active_rows?q.active_rows:rows;
+            result.verified_candidates=static_cast<std::uint32_t>(std::min<std::size_t>(q.candidates.size(),active-1U));
             result.r2_dispatches=natives[a].execution.r2_dispatches;
             result.projection_launches_saved=natives[a].execution.projection_launches_saved;
             auto provisional=std::move(pass->provisional[a]);
@@ -789,7 +809,7 @@ std::vector<HipMtpVerifiedTargetRows> HipMtpWindowVerifier::commit_cohort(std::s
             require(n_keep<=selected.size() && (q.transaction || n_keep>=1U),"MTP cohort commit keeps a row the window did not decide");
             const auto k = q.transaction ? static_cast<std::uint32_t>(provisional->selection_prefix()->accepted_draft_inputs)
                 : n_keep - 1U;
-            log_verification_rows(q.initial->source_position(),rows,rows,q.candidates,selected,q.probabilities,k,q.eos,q.budget);
+            log_verification_rows(q.initial->source_position(),rows,active,q.candidates,selected,q.probabilities,k,q.eos,q.budget);
             // Never promote a ticket or emit an ID for an undecided row-zero failure (n_keep 0).
             if(q.transaction)result.selection_failure=provisional->selection_prefix()->selection_failure;
             i.commit_window_prefix(p.owner,session,p.previous,rows,n_keep);
@@ -798,7 +818,7 @@ std::vector<HipMtpVerifiedTargetRows> HipMtpWindowVerifier::commit_cohort(std::s
             result.accepted_candidates=k;result.accepted_window=n_keep==rows;
             if(q.transaction) {result.selection_receipt=q.transaction->seal();
                 require(result.selection_receipt->size()==n_keep && result.committed_rows.size()==n_keep,"MTP cohort receipt lengths differ");}
-            if(!q.transaction && q.probabilities.size()==q.candidates.size())i.minp->calibrate(q.probabilities,k,rows-1U);
+            if(!q.transaction && q.probabilities.size()==q.candidates.size())i.minp->calibrate(q.probabilities,k,active-1U);
             i.skip_sample();
             // A cohort session's cycle times include the other members: never persisted.
             if(i.costs) i.costs->exclude();

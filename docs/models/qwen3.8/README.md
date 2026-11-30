@@ -73,7 +73,7 @@ prefix cache are in [docs/engine/serving/serving.md](../../engine/serving/servin
 
 ```bash
 strix-serve --model qwen3.8-flash-next --profile fast --asset MODEL.gguf --bind 127.0.0.1 --port 8080 -- \
-  --prompt-ids calibration.ids --generate 64 --http-batch 8
+  --prompt-ids calibration.ids --generate 64
 ```
 
 - `calibration.ids`: at least 17 token IDs (16 calibration rows and one more) of representative text, for example
@@ -83,8 +83,12 @@ strix-serve --model qwen3.8-flash-next --profile fast --asset MODEL.gguf --bind 
 - The drafter is found as for the CLI (bundle JSON beside the model, else a registered sidecar under the model
   directory). On the first start the server generates the calibration golden before it listens (about two minutes
   on one node) and caches it; later starts reuse it.
-- `--http-batch 8` asks for 8 slots. The server builds as many as memory allows and prints the count (`http slots 4
-  (cap 8: limited by MemAvailable budget)` with this 111 GB pack on a 128 GB node).
+- The server selects the slot count from available memory and prints it on startup. This admits 16 or more requests
+  when the model, context and device fit that many slots. Use `--http-batch N` for a specific upper bound.
+- `STRIX_SERVE_WIDE_VERIFY=1` selects the HIP cohort candidate for rounds of five or more decoding requests.
+  Greedy pending rows can join the same target pass as MTP windows. The routed experts in a pass share one union
+  when the model's A8 decode route admits it, with up to 32 physical rows and 16 windows. Padding outside the
+  selected greedy prefixes does not enter that union. `STRIX_SERVE_WIDE_VERIFY=0` selects the qualified schedule.
 - No `--known-prefix-*` flags: the server resolves its tiled prefill (T8192, smaller tiles under memory pressure).
 - The served context is the qualified 8192 tokens unless you pass one: a longer prompt answers HTTP 400 ("does not fit the
   context of 8192 tokens"). Add `--context 36864` (or `--context=36864`) after the `--` for 8K..32K prompts; an explicit

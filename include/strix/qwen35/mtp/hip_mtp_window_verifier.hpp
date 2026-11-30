@@ -65,6 +65,9 @@ struct HipMtpCohortVerifyRequest {
     // The transaction decides at most this many rows (0 = budget): a caller that keeps every decided row of a window
     // narrower than its prefix owner (the serve cohort's planned rows) bounds the sealed receipt to them.
     std::uint32_t selection_rows=0;
+    // Greedy verify may expose only this prefix. The round-wide MoE can
+    // skip the other rows' routed experts. Zero uses the full owner.
+    std::uint32_t active_rows=0;
 };
 // One actual closed known-row window per cycle, with retained capture pools per owner.
 // Several prefix owners (distinct 2/4/8 rows over one session) share one deferred
@@ -156,12 +159,14 @@ public:
     // request by its rule, then commit_cohort. forward_cohort runs the chunks' windows (a chunk of one request with a
     // null primary runs that request's own window, so a single request is admitted) and leaves every request's rows
     // pending with its verifier busy; selected(pass, a) is request a's target selection per decided row.
+    // When chunks_per_pass is supplied, each consecutive group of chunks is one physical forward.
     // commit_cohort keeps rows [0, keep[a]) of request a and rewinds the rest exactly as verify_cohort commits its
     // accepted prefix, then returns the rows in request order. The requests' spans must outlive the pass; a pass
     // released before its commit fails its verifiers, as an exception inside verify_cohort does.
     class CohortPass;
     [[nodiscard]] static std::shared_ptr<CohortPass> forward_cohort(std::span<const HipMtpCohortVerifyRequest> requests,
-        std::span<HipKnownPrefixWindow* const> primaries,std::span<const std::size_t> chunks);
+        std::span<HipKnownPrefixWindow* const> primaries,std::span<const std::size_t> chunks,
+        std::span<const std::size_t> chunks_per_pass = {});
     [[nodiscard]] static std::span<const std::uint32_t> selected(const CohortPass& pass,std::size_t request);
     // A selection transaction's refusal in request a of a pending pass (its selected rows stop before the refused row).
     [[nodiscard]] static std::optional<std::string> selection_failure(const CohortPass& pass,std::size_t request);

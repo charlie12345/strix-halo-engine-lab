@@ -451,12 +451,14 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
         }
     };
     auto table = std::make_shared<ConstraintTable>();
-    HipMtpCohortBackend backend(runner, static_cast<std::uint32_t>(options.context_tokens),
+    const bool wide_verify = !options.baseline && strix::envcfg::flag("STRIX_SERVE_WIDE_VERIFY", false);
+    HipMtpCohortBackend backend(runner, static_cast<std::uint32_t>(options.context_tokens), wide_verify,
                                 [table](std::uint64_t id) { return table->find(id); });
     serve::CohortConfig cohort;
     cohort.context_draft = false;                  // the lanes draft on the device (MTP), never the host n-gram drafter
     cohort.max_draft = HipMtpCohortBackend::kOwnerRows - 1U;
-    cohort.max_draft_by_live = HipMtpCohortBackend::draft_rows_by_live(static_cast<std::uint32_t>(runner.slots_capacity));
+    cohort.max_draft_by_live = HipMtpCohortBackend::draft_rows_by_live(
+        static_cast<std::uint32_t>(runner.slots_capacity), wide_verify);
     cohort.prompt_slice = static_cast<std::uint32_t>(options.context_tokens);  // one tiled prompt run per request
     cohort.prompt_share = 0;
     cohort.forward_prompts = false;
@@ -526,14 +528,15 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
     config.engine_logit_transforms = transforms_on;
     config.engine_routes = {};
     const auto extra = config.capabilities_extra;
-    config.capabilities_extra = [extra](serve::Json& out) {
+    config.capabilities_extra = [extra, wide_verify](serve::Json& out) {
         if (extra) extra(out);
         out.set("scheduler", "cohort");
+        out.set("wide_verify", wide_verify);
     };
     serve::ApiService api(config, tokenizer, queue, options.context_tokens, samples);
     QwenHttpService service(options, api, session.runtime(), false, runner.slots(), [&] { return failed.load(); });
-    std::fprintf(stderr, "http serve route: cohort (shared multi-request decoder; --serve-route %s)\n",
-                 std::string(options.serve_route).c_str());
+    std::fprintf(stderr, "http serve route: cohort (shared multi-request decoder; --serve-route %s, wide_verify=%s)\n",
+                 std::string(options.serve_route).c_str(), wide_verify ? "on" : "off");
     run_http_service(options, service, before_listen, scoped);
 }
 

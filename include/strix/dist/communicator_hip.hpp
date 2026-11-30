@@ -70,6 +70,7 @@ public:
     void enable_async_start() { async_start_ = true; }
     // Enable before the first collective. Per-communicator scheduling policy for messages above GPU ring capacity:
     // start the first chunk before caller work; finish drains it and the tail.
+    // On by default; STRIX_DIST_GPU_CHUNK_OVERLAP=0 restores the late start for callers without an explicit opt-in.
     // Same bytes, chunk identities, route table and buffer lifetime as before.
     void enable_direct_chunk_overlap() { direct_chunk_overlap_ = true; }
     // Fatal teardown: stop and join host submission before caller events/buffers
@@ -278,6 +279,7 @@ private:
     // The exchange in flight is a one-way transfer(): its direction, else both.
     ExchangeDirection direction_ = ExchangeDirection::both;
     void direct_hint(std::size_t bytes, unsigned rings);
+    void start_direct_chunk(hipStream_t stream, std::size_t offset, std::size_t chunk);
     bool one_way_probed_ = false, one_way_ = false;
     CommunicatorStats stats_;
 };

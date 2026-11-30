@@ -89,13 +89,15 @@ class FakeDirect final : public DeviceExchange {
     std::shared_ptr<DeviceWire> wire_;
     unsigned rank_;
     bool one_way_form_;
+    std::size_t capacity_;
     ExchangeDirection next_ = ExchangeDirection::both, current_ = ExchangeDirection::both;
     std::size_t bytes_ = 0;
     DeviceExchangeStats stats_;
 public:
     std::atomic<unsigned> hints{0};
-    FakeDirect(std::shared_ptr<DeviceWire> wire, unsigned rank, bool one_way_form) : wire_(std::move(wire)), rank_(rank), one_way_form_(one_way_form) {}
-    std::size_t capacity() const noexcept override { return std::size_t{32} << 20U; }
+    FakeDirect(std::shared_ptr<DeviceWire> wire, unsigned rank, bool one_way_form, std::size_t capacity)
+        : wire_(std::move(wire)), rank_(rank), one_way_form_(one_way_form), capacity_(capacity) {}
+    std::size_t capacity() const noexcept override { return capacity_; }
     unsigned rings() const noexcept override { return 2U; }
     bool use_direction(ExchangeDirection d) override {
         if (!one_way_form_) return false;
@@ -104,6 +106,7 @@ public:
     }
     void expect_next(std::size_t bytes, unsigned) override { if (bytes) ++hints; }
     void start(hipStream_t, const void* local, std::size_t bytes, const ExchangeIdentity&) override {
+        if (!bytes || bytes > capacity_) throw std::invalid_argument("fake direct: invalid chunk size");
         current_ = next_;
         next_ = ExchangeDirection::both;
         bytes_ = bytes;
@@ -145,6 +148,7 @@ struct PairOptions {
     long corrupt_rank1_at = -1;
     bool raw_host = false;  // the host transport does not verify delivery (a raw USB4 stream)
     std::size_t max_bytes = std::size_t{1} << 20U;
+    std::size_t direct_capacity = std::size_t{32} << 20U;
 };
 std::array<Rank, 2> make_pair(const PairOptions& o) {
     auto p = memory_pair();
@@ -156,7 +160,7 @@ std::array<Rank, 2> make_pair(const PairOptions& o) {
         ranks[r].host = host.get();
         const Group group{r, 2U, 1U, 0x7465737400000001ULL};
         if (o.direct) {
-            auto direct = std::make_unique<FakeDirect>(wire, r, o.one_way_form);
+            auto direct = std::make_unique<FakeDirect>(wire, r, o.one_way_form, o.direct_capacity);
             ranks[r].direct = direct.get();
             ranks[r].comm = std::make_unique<Communicator>(group, std::move(host), std::move(direct), o.max_bytes);
         } else {
@@ -282,7 +286,8 @@ void one_way_routes() {
     for (const std::size_t n : sizes) {
         for (const unsigned from : {0U, 1U}) {
             std::fprintf(stderr, "[dist-contract] one_way_routes bytes=%zu from=%u\n", n, from);
-            auto ranks = make_pair({.direct = true, .max_bytes = std::size_t{16} << 20U});
+            auto ranks = make_pair({.direct = true, .max_bytes = std::size_t{16} << 20U,
+                                    .direct_capacity = std::size_t{512} << 10U});
             const std::string route = ranks[0].comm->route_text();
             std::array<bool, 2> moved{};
             std::array<unsigned, 2> records{};
@@ -320,6 +325,46 @@ void one_way_routes() {
         expect(moved[0] == host_route && moved[1] == host_route, "no one-way form " + std::to_string(n) + ": transfer() answer");
         if (!host_route) expect(ranks[0].host->sent.load() == 0U && ranks[1].host->sent.load() == 0U, "no one-way form: nothing sent");
     }
+}
+
+void direct_chunk_overlap() {
+    constexpr std::size_t capacity = std::size_t{256} << 10U;
+    constexpr std::size_t bytes = 3U * capacity + 65U;
+    for (const bool overlap : {true, false}) {
+        if (overlap) unsetenv("STRIX_DIST_GPU_CHUNK_OVERLAP");
+        else setenv("STRIX_DIST_GPU_CHUNK_OVERLAP", "0", 1);
+        for (const bool mixed : {false, true}) {
+            auto ranks = make_pair({.direct = true, .direct_capacity = capacity});
+            for (auto& rank : ranks) rank.comm->set_routes(mixed ? "inf:mix:2:35" : "inf:gpu:2");
+            const auto host_bytes = mixed ? (bytes * 35U / 100U) & ~std::size_t{63} : 0U;
+            const auto device_bytes = bytes - host_bytes;
+            const std::size_t chunks = 1U + (device_bytes - 1U) / capacity;
+            const auto errors = run(ranks, [&](unsigned r, Rank& rank) {
+                auto& c = *rank.comm;
+                std::vector<std::byte> out(bytes), in(bytes + 1U, std::byte{0x5a});
+                for (std::size_t i = 0; i < bytes; ++i) out[i] = pattern(r, i, 14U);
+
+                c.start(nullptr, out.data(), bytes, Tag{static_cast<std::uint32_t>(TagKind::raw_slots), 0U, 14U});
+                const auto early = rank.direct->stats();
+                c.finish(nullptr, in.data());
+
+                if (early.exchanges != (overlap ? 1U : 0U) || early.bytes_tx != (overlap ? capacity : 0U))
+                    throw std::runtime_error("first chunk start differs");
+                const auto final = rank.direct->stats();
+                if (final.exchanges != chunks || final.bytes_tx != device_bytes || final.bytes_rx != device_bytes)
+                    throw std::runtime_error("device chunk count or size differs");
+                if (rank.host->sent != (mixed ? host_bytes + sizeof(Trailer) : 0U))
+                    throw std::runtime_error("host head size differs");
+                for (std::size_t i = 0; i < bytes; ++i)
+                    if (in[i] != pattern(1U - r, i, 14U)) throw std::runtime_error("chunked payload differs");
+                if (in.back() != std::byte{0x5a}) throw std::runtime_error("final chunk overwrote its tail");
+            });
+            const std::string label = std::string(mixed ? "mixed" : "device-only") +
+                (overlap ? " default overlap" : " late start override");
+            expect(errors[0].empty() && errors[1].empty(), label + ": " + errors[0] + " | " + errors[1]);
+        }
+    }
+    unsetenv("STRIX_DIST_GPU_CHUNK_OVERLAP");
 }
 
 void one_way_carry() {
@@ -406,6 +451,7 @@ int main() {
     std::fputs("[dist-contract] starting one_way_carry\n", stderr);
     one_way_carry();
     host_control_routing();
+    direct_chunk_overlap();
     if (failures) {
         std::fprintf(stderr, "dist exchange contract: %d failure(s)\n", failures);
         return 1;

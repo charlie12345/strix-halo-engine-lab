@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <numeric>
 #include <random>
@@ -277,6 +278,32 @@ void test_top_k() {
     }
 }
 
+void test_radix_order() {
+    constexpr unsigned k = 16U;
+    std::vector<float> score(2011);
+    std::vector<std::uint64_t> keys(score.size());
+    for (unsigned pattern = 0; pattern < 4U; ++pattern) {
+        TopList<k> reference;
+        reference.clear();
+        for (unsigned i = 0; i < score.size(); ++i) {
+            switch (pattern) {
+            case 0: score[i] = i % 2U == 0U ? 0.0F : -0.0F; break;
+            case 1: score[i] = std::nextafter(1.0F, i % 17U == 0U ? 2.0F : 0.0F); break;
+            case 2: score[i] = -static_cast<float>(i % 20U) * 0.042F; break;
+            default: score[i] = i < 7U ? static_cast<float>(i) : std::numeric_limits<float>::infinity(); break;
+            }
+            if (std::isfinite(score[i])) reference.offer(score[i] == 0.0F ? 0.0F : score[i], i, k);
+            keys[i] = rank_key(score[i], i);
+        }
+        std::partial_sort(keys.begin(), keys.begin() + k, keys.end(), std::greater<>{});
+        for (unsigned i = 0; i < k; ++i) {
+            const float value = rank_value(keys[i]);
+            expect(reference.id[i] == rank_id(keys[i]), "radix key preserves exact order and lower-ID ties");
+            expect(std::memcmp(&value, &reference.value[i], sizeof(value)) == 0, "radix key preserves FP32 or canonical padding");
+        }
+    }
+}
+
 void test_conv() {
     const unsigned rows = 8U, width = 64U, taps = 2U, group = 16U, groups = width / group;
     std::mt19937 rng(11U);
@@ -396,6 +423,7 @@ int main() {
     test_block_key_splits();
     test_draft_graph_metadata();
     test_top_k();
+    test_radix_order();
     test_conv();
     test_selector();
     if (failures) {

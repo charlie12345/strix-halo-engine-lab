@@ -373,7 +373,7 @@ struct CudaEngine::Impl {
 #ifdef STRIX_QWEN27_STEP_PROGRAM
     struct StepProgram {
         exec::CudaRecipeProgram recipe;
-        exec::CudaExecutor executor{false, true, exec::CudaDescriptorLayout::resident};
+        exec::CudaExecutor executor{true, true, exec::CudaDescriptorLayout::resident};
         bool receipt_emitted = false;
     };
     std::unique_ptr<StepProgram> step_program;
@@ -852,7 +852,7 @@ struct CudaEngine::Impl {
         const leaf::Bindings bind(leaf::native_thunks());
         const exec::ProgramKey key{.phase = exec::Phase::decode, .rows = 1};
         auto compiled = std::unique_ptr<StepProgram>(
-            new StepProgram{cp::lower(storage, visits, bind, false).compile(key, exec::CudaReadback::resident)});
+            new StepProgram{cp::lower(storage, visits, bind, true).compile(key, exec::CudaReadback::resident)});
         compiled->executor.prepare_resident(compiled->recipe.program, compiled->recipe.binding);
         step_program = std::move(compiled);
     }

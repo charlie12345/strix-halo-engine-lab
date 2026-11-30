@@ -3,6 +3,7 @@
 #include "exec/cuda_decode_epilogue.hpp"
 #include "exec/cuda_decode_lowering.hpp"
 #include "exec/cuda_decode_transition.hpp"
+#include "exec/cuda_expert_prefetch.hpp"
 #include "inkling2_mini_attention_prepare_device.hpp"
 #include "inkling2_mini_controller_device.hpp"
 #include "inkling2_mini_expert_layout.hpp"
@@ -60,6 +61,8 @@ struct MiniCudaStepStorage {
     std::uint16_t* expert_activation;
     std::span<unsigned> flags;
     std::span<float> messages{};
+    unsigned* route_arrivals = nullptr;
+    std::span<unsigned> route_history{};
 };
 
 struct MiniCudaStepRows {
@@ -91,6 +94,8 @@ struct MiniCudaStepMode {
     std::size_t attention_split_bytes = 0;
     void* attention_split_host = nullptr;
     std::size_t attention_split_host_bytes = 0;
+    bool moe_route_topk = false;
+    unsigned expert_prefetch_lines = 0;
 };
 
 // Bind the resident traversal's exact native leaves. The same traversal
@@ -165,7 +170,7 @@ public:
             auto producer = bind_(head);
             if (epilogue_fusion() && bind_epilogue(producer.identity, graph::Op::linear, graph::Form::softcap,
                                                    head, tail, pdl)) return;
-            recipe_.kernel(std::move(producer), pdl);
+            recipe_.native_kernel(std::move(producer), pdl);
             add_leaf(tail);
         });
         const GreedyPartial reduction{rows.logits.data(), rows.partials, kOutputVocabulary,
@@ -382,50 +387,80 @@ private:
         using namespace exec::cuda_decode;
         flush();
         recipe_.stage("moe");
+        recipe_.join_prefetch();  // This visit may overwrite the hint's predictor.
         const auto layer = visit.physical_layer;
         const std::array router{core::Bf16RowProjection{weights_.bf16(parameter(layer, "mlp.gate.weight")).data(),
                                                        kExperts, storage_.route_logits}};
-        lower_dense(input.data(), kHiddenWidth, router, true, add());
+
         auto* failure = storage_.flags.data() + kLogicalVisits + visit.logical_layer;
         const auto* matrices = storage_.matrices.data() + std::size_t{layer} * kExperts;
         const auto* bias = weights_.f32(parameter(layer, "mlp.gate.bias")).data();
+        const bool history = mode_.expert_prefetch_lines != 0U && !mode_.key.program.tap &&
+            storage_.route_history.size() == kLogicalVisits * kExpertsPerToken;
+        auto* const route_ids = history ? storage_.route_history.data() + visit.logical_layer * kExpertsPerToken
+                                        : storage_.route_ids;
+        const auto format_at = [&](unsigned physical_layer) {
+            if constexpr (requires { weights_.expert_format(physical_layer); })
+                return weights_.expert_format(physical_layer);
+            else
+                return mini_expert_format(physical_layer);
+        };
+        const auto prefetch_next = [&] {
+            if (!history || visit.logical_layer + 1U >= kLogicalVisits) return;
+            const auto next = mini_schedule()[visit.logical_layer + 1U];
+            const auto format = format_at(next.physical_layer);
+            if (format != MatrixFormat::nvfp4 && format != MatrixFormat::mxfp8) return;
+            const auto* next_matrices = storage_.matrices.data() + std::size_t{next.physical_layer} * kExperts;
+            const auto* next_prediction = storage_.route_history.data() + next.logical_layer * kExpertsPerToken;
+            recipe_.prefetch(bind_(ExpertPrefetch{next_matrices, next_prediction, kExperts, kExpertsPerToken,
+                                                  format, mode_.expert_prefetch_lines}));
+        };
+        const auto project = [&] { lower_dense(input.data(), kHiddenWidth, router, true, add()); };
         const auto select = [&](unsigned* status) {
-            add_leaf(CheckedWaveRoute{storage_.route_logits, bias, storage_.route_ids, storage_.route_weights, status});
+            if (mode_.moe_route_topk && !mode_.key.program.tap &&
+                lower_route_topk(recipe_,
+                    FusedBf16Route{router.front().weights, input.data(), kHiddenWidth, kExperts, storage_.route_logits,
+                                   storage_.route_arrivals, bias, route_ids, storage_.route_weights, status},
+                    bind_)) return;
+            project();
+            add_leaf(CheckedWaveRoute{storage_.route_logits, bias, route_ids, storage_.route_weights, status});
             if (mode_.key.program.tap)
                 recipe_.host_action(bind_(RouteTapExchange{mode_.tap, layer, 1U, kExpertsPerToken, kExperts,
-                                                           storage_.route_ids, storage_.route_weights}));
+                                                           route_ids, storage_.route_weights}));
         };
         // The loaded image says the layer's format (narrow expert image); weights without one keep the checkpoint's.
-        const auto format = [&] {
-            if constexpr (requires { weights_.expert_format(layer); }) return weights_.expert_format(layer);
-            else return mini_expert_format(layer);
-        }();
+        const auto format = format_at(layer);
         if (mode_.key.grouped) {
             const auto [plan, scratch, status] = mode_.grouped.bind(kExperts, kExpertsPerToken,
-                mini_grouped::CudaBackend::rows_per_tile, matrices, storage_.route_ids, storage_.route_weights,
+                mini_grouped::CudaBackend::rows_per_tile, matrices, route_ids, storage_.route_weights,
                 failure, storage_.expert_activation, kHiddenWidth, kExpertWidth);
             select(status);
+            prefetch_next();
             lower_grouped_decode(plan, scratch, format, input.data(), output.data(), kMlpGateSoftcap, kMlpUpSoftcap,
                                  add(), [this](auto clear) { recipe_.clear(clear); });
             return;
         }
         static_assert(kExpertsPerToken == kPackedExpertsPerToken);
         const moe_core::microscaled_r1::Args args{
-            matrices, storage_.route_ids, storage_.route_weights,
+            matrices, route_ids, storage_.route_weights,
             failure, input.data(), storage_.expert_activation, output.data(), kExperts, kHiddenWidth, kExpertWidth,
             kMlpGateSoftcap, kMlpUpSoftcap,
         };
         if (mode_.key.forms.moe_pipe) {
             select(failure);
+            prefetch_next();
             add_leaf(PackedGateUpPipe{args, format});
             add_leaf(PackedDownCombinePipe{args, format});
             return;
         }
         if (mode_.moe_route_inline && !mode_.key.program.tap) {
+            project();
             add_leaf(RoutedPackedGateUp{args, format, storage_.route_logits, bias,
-                                        storage_.route_ids, storage_.route_weights, failure}, true);
+                                        route_ids, storage_.route_weights, failure}, true);
+            prefetch_next();
         } else {
             select(failure);
+            prefetch_next();
             add_leaf(PackedGateUp{args, format});
         }
         if (tail) {
@@ -441,6 +476,8 @@ private:
         message_batch_ = false;
         recipe_.stage("flags");
         recipe_.clear({storage_.flags.data(), storage_.flags.size_bytes(), 0});
+        if (mode_.moe_route_topk && !mode_.key.program.tap && storage_.route_arrivals)
+            recipe_.clear({storage_.route_arrivals, sizeof(unsigned), 0});
     }
 
     static std::string parameter(unsigned layer, std::string_view suffix) {
@@ -457,7 +494,7 @@ private:
 
     void add_leaf(const auto& args, bool pdl = false) {
         flush();
-        recipe_.kernel(bind_(args), pdl);
+        recipe_.native_kernel(bind_(args), pdl);
     }
 
     // Emission of the leaves the transition chain held: a held add / readout / transition carries its own stage
@@ -469,7 +506,7 @@ private:
             if constexpr (std::is_same_v<Args, core::residual_mix::AddArgs>) recipe_.stage("residual_add");
             else if constexpr (std::is_same_v<Args, core::residual_mix::TransitionArgs>) recipe_.stage("residual_transition");
             else if constexpr (!std::is_same_v<Args, exec::cuda_decode::RmsBf16>) recipe_.stage("residual_read");
-            recipe_.kernel(bind_(args), pdl);
+            recipe_.native_kernel(bind_(args), pdl);
             recipe_.stage(stage);
         };
     }
@@ -573,7 +610,7 @@ private:
             return core::for_each_bf16_projection_group<4>(views, success, [&](auto group) {
                 exec::cuda_decode::lower_dense(input, width, group, false, [&](const auto& head, bool pdl) {
                     auto producer = lower.bind_(head);
-                    if (!bind_rounds(producer.identity, head, pdl)) lower.recipe_.kernel(std::move(producer), pdl);
+                    if (!bind_rounds(producer.identity, head, pdl)) lower.recipe_.native_kernel(std::move(producer), pdl);
                 });
                 return success;
             });
@@ -592,7 +629,7 @@ private:
                     return success;
                 }
             }
-            lower.recipe_.kernel(std::move(producer), false);
+            lower.recipe_.native_kernel(std::move(producer), false);
             return success;
         }
         bool clip(float* row, const std::uint16_t* gain, unsigned, unsigned heads, unsigned width, float threshold,
@@ -649,7 +686,7 @@ private:
                     std::memcpy(&scalar, leaf.args.data(), sizeof(scalar));
                     if (this->bind_rounds(leaf.identity, scalar, true)) continue;
                 }
-                this->lower.recipe_.kernel(std::move(leaf), true);
+                this->lower.recipe_.native_kernel(std::move(leaf), true);
             }
             return true;
         }
@@ -736,7 +773,13 @@ struct MiniCudaProgramDecoder::Impl {
           grouped_words(grouped ? GroupedScratch::word_count(kExperts, kExpertsPerToken) : 0U),
           grouped_values(grouped ? GroupedScratch::value_count(kHiddenWidth, kExpertWidth, kExpertsPerToken) : 0U),
           grouped_descriptors(grouped ? 2U * kExpertsPerToken : 0U),
-          messages(forms.bank_batch ? kMiniMessageBatchElements : 0U) {}
+          messages(forms.bank_batch ? kMiniMessageBatchElements : 0U), route_arrivals(moe_route_topk ? 1U : 0U),
+          route_history(expert_prefetch_lines != 0U ? kLogicalVisits * kExpertsPerToken : 0U) {
+        const auto history = route_history.span();
+        if (!history.empty())
+            device::native::check(cudaMemsetAsync(history.data(), 0xff, history.size_bytes(),
+                                                  decoder.step_program_backend().stream()), "initialize expert predictor");
+    }
 
     std::uint32_t decode_sampled(unsigned token, TokenSampler& sampler, std::uint64_t position) {
         (void)decode(token, {}, true);
@@ -777,7 +820,8 @@ struct MiniCudaProgramDecoder::Impl {
             greedy.step_program_reply(), launch ? &*launch : nullptr};
         const auto raw = backend.step_program_buffers();
         const MiniCudaStepStorage storage{raw.max_rows, raw.controller, raw.attention, raw.lag_weights,
-            raw.matrices, raw.route_ids, raw.route_logits, raw.route_weights, raw.expert_activation, raw.flags, messages.span()};
+            raw.matrices, raw.route_ids, raw.route_logits, raw.route_weights, raw.expert_activation, raw.flags, messages.span(),
+            route_arrivals.data(), route_history.span()};
         const bool tapped = gate_tap ? gate_tap->active() : cuda::core::route_tap_active();
         const bool packed_r1 = !grouped && !forms.moe_pipe && !tapped;
         const MiniCudaStepMode mode{{grouped, {.tap = tapped, .graph_id = graph_id}, forms},
@@ -785,9 +829,10 @@ struct MiniCudaProgramDecoder::Impl {
             +[](void* to, const void* from, std::size_t bytes, void* stream) {
                 mini_gpu::copy(to, from, bytes, mini_gpu::device_to_device, static_cast<cudaStream_t>(stream));
             }, epilogue_fusion, backend.step_projection_profile(), exec::cuda_decode::bind_projection_batch,
-            packed_r1 && moe_tail, packed_r1 && moe_route_inline,
+            packed_r1 && moe_tail, packed_r1 && moe_route_inline && !moe_route_topk,
             split ? split_workspace->data() : nullptr, split ? split_bytes : 0U,
-            split ? split_host_workspace->data() : nullptr, split ? split_host_bytes : 0U};
+            split ? split_host_workspace->data() : nullptr, split ? split_host_bytes : 0U,
+            moe_route_topk && !tapped, expert_prefetch_lines};
         const auto key = mode.key.program;
         const auto bind = [](const auto& args) {
             using namespace exec::cuda_decode;
@@ -795,6 +840,9 @@ struct MiniCudaProgramDecoder::Impl {
             if constexpr (std::is_same_v<Args, CheckedWaveRoute>)
                 return bind_checked_wave<MiniRoutePolicy, detail::MiniMoeMath, moe::RouteWaveTraits<true>>(
                     args, "cuda-sm120-checked-wave-mini-route-r1-v1");
+            else if constexpr (std::is_same_v<Args, FusedBf16Route>)
+                return bind_route_topk<MiniRoutePolicy, detail::MiniMoeMath, moe::RouteWaveTraits<true>>(
+                    args, "mini-route");
             else if constexpr (std::is_same_v<Args, RoutedPackedGateUp>)
                 return bind_routed_gate_up<MiniRoutePolicy, detail::MiniMoeMath, moe::RouteWaveTraits<true>>(
                     args, "mini-route");
@@ -835,6 +883,8 @@ struct MiniCudaProgramDecoder::Impl {
                           << (split ? " decode_attention=split" : "")
                           << (moe_tail ? (mode.moe_tail ? " moe_tail=on" : " moe_tail=declined") : "")
                           << (moe_route_inline ? (mode.moe_route_inline ? " moe_route=inline" : " moe_route=declined") : "")
+                          << (mode.moe_route_topk ? " moe_route=projection_topk" : "")
+                          << (mode.expert_prefetch_lines != 0U && !tapped ? " expert_prefetch=next_visit" : "")
                           << '\n';
             }
             if (tapped && !reported_tap) {
@@ -890,10 +940,21 @@ struct MiniCudaProgramDecoder::Impl {
     const exec::cuda_decode::R1Forms forms;
     const bool moe_tail = mini_moe_tail_switch();
     const bool moe_route_inline = strix::envcfg::flag("STRIX_MOE_ROUTE_INLINE", false);
+    const bool moe_route_topk = strix::envcfg::flag("STRIX_CUDA_ROUTE_TOPK", false);
+    const unsigned expert_prefetch_lines = [] {
+        if (!strix::envcfg::flag("STRIX_CUDA_EXPERT_PREFETCH", false)) return 0U;
+        int device_id = 0, l2_bytes = 0;
+        device::native::check(cudaGetDevice(&device_id), "get expert prefetch device");
+        device::native::check(cudaDeviceGetAttribute(&l2_bytes, cudaDevAttrL2CacheSize, device_id), "get expert prefetch L2 size");
+        // A tuning candidate. The shared budget also caps traffic at one fourth of the device's L2.
+        return exec::cuda_decode::expert_prefetch_lines(kExpertsPerToken, 256U * 1024U,
+                                                        static_cast<std::size_t>(std::max(0, l2_bytes)));
+    }();
     mini_gpu::Buffer<unsigned> grouped_words;
     mini_gpu::Buffer<float> grouped_values;
     mini_gpu::Buffer<moe_core::device_grouped::TileRows> grouped_descriptors;
     mini_gpu::Buffer<float> messages;
+    mini_gpu::Buffer<unsigned> route_arrivals, route_history;
     moe::RouteTap* gate_tap{};
     bool reported_tap = false;
     std::unique_ptr<float, detail::MiniPinnedLogitsDeleter> staged_logits;

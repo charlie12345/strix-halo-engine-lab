@@ -42,6 +42,7 @@
 #include "core/lowprec_hip/q6p32.hpp"
 #include "ops/norm/rms_bf16_rows.hpp"
 #else
+#include "cuda/core/dflash_ranked_top16.cuh"
 #include "cuda/core/lowprec/row_weight.cuh"
 #include "cuda/core/weight_uploader.hpp"
 #include "strix/cuda_core/attention.hpp"
@@ -823,8 +824,13 @@ private:
     void top_k(unsigned k) {
         using namespace device_ops;
         const auto K = plan_.top_k;
-        transform(std::size_t{k} * kTopChunks, TopChunks{logits_.data(), vocab_out_, K, top_values_.data(), top_ids_.data(),
-                  failure_.data()}, stream_, "DFlash top-k chunks");
+        const TopChunks chunks{logits_.data(), vocab_out_, K, top_values_.data(), top_ids_.data(), failure_.data()};
+#if !defined(__HIPCC__)
+        if (radix_top16_ && cuda::core::dflash_top16::admits(k, chunks))
+            device::native::check(cuda::core::dflash_top16::enqueue(k, chunks, stream_), "DFlash radix top-16 chunks");
+        else
+#endif
+            transform(std::size_t{k} * kTopChunks, chunks, stream_, "DFlash top-k chunks");
         // 1024 lists -> 64 -> 4 -> 1 per row.
         transform(std::size_t{k} * 64U, MergeTop{top_values_.data(), top_ids_.data(), kTopChunks, 16U, K, mid_values_.data(),
                   mid_ids_.data()}, stream_, "DFlash top-k merge");
@@ -1001,6 +1007,9 @@ private:
     device_ops::gpu::Buffer<std::uint16_t> w6_activations_;
 #endif
     exec::DraftRunner draft_runner_;
+#if !defined(__HIPCC__)
+    const bool radix_top16_ = envcfg::flag("STRIX_CUDA_DFLASH_RADIX_TOP16", false);
+#endif
     ParallelBlockDrafter controller_;
 #if !defined(__HIPCC__)
     std::vector<BoundRowWeight> row_weights_;

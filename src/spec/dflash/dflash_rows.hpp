@@ -99,6 +99,28 @@ STRIX_DFLASH_HD inline bool better(float a, std::uint32_t ia, float b, std::uint
     return a > b || (a == b && ia < ib);
 }
 
+// A descending radix key for the same finite-value order. Signed zeros
+// are canonical, and lower IDs sort first inside an equal value bucket.
+// Zero is reserved for padding and non-finite candidates.
+STRIX_DFLASH_HD inline std::uint64_t rank_key(float value, std::uint32_t id) {
+    std::uint32_t bits = weight::scalar_float::f2u(value);
+    const auto magnitude = bits & 0x7fffffffU;
+    if (magnitude >= 0x7f800000U) return 0U;
+    if (magnitude == 0U) bits = 0U;
+    const auto ordered = (bits & 0x80000000U) != 0U ? ~bits : bits ^ 0x80000000U;
+    return (std::uint64_t{ordered} << 32U) | ~id;
+}
+
+STRIX_DFLASH_HD inline std::uint32_t rank_id(std::uint64_t key) {
+    return ~static_cast<std::uint32_t>(key);
+}
+
+STRIX_DFLASH_HD inline float rank_value(std::uint64_t key) {
+    if (key == 0U) return -std::numeric_limits<float>::infinity();
+    const auto ordered = static_cast<std::uint32_t>(key >> 32U);
+    return weight::scalar_float::u2f((ordered & 0x80000000U) != 0U ? ordered ^ 0x80000000U : ~ordered);
+}
+
 template <unsigned K>
 struct TopList {
     float value[K];

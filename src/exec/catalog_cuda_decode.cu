@@ -122,11 +122,11 @@ cudaError_t enqueue(const residual::MixArgs& a, cudaStream_t stream) {
 }
 
 cudaError_t enqueue(const residual::AddArgs& a, cudaStream_t stream) {
-    return residual::launch_add(a, stream);
+    return residual::launch_add<true>(a, stream);
 }
 
 cudaError_t enqueue(const residual::ControllerArgs& a, cudaStream_t stream) {
-    return residual::launch_controller(a, stream);
+    return residual::launch_controller<true>(a, stream);
 }
 
 cudaError_t enqueue(const residual::BankBatchArgs& a, cudaStream_t stream) {
@@ -243,24 +243,24 @@ cudaError_t enqueue(const ScreenedHeadPickRows& a, cudaStream_t stream) {
 }
 
 cudaError_t enqueue(const Bf16Round& a, cudaStream_t stream) {
-    return transforms::elements(a.elements, transforms::Bf16Round{a.values}, stream);
+    return transforms::elements<true>(a.elements, transforms::Bf16Round{a.values}, stream);
 }
 
 cudaError_t enqueue(const Bf16SigmoidProduct& a, cudaStream_t stream) {
-    return transforms::elements(a.elements, transforms::Bf16SigmoidProduct{a.input, a.logits, a.output}, stream);
+    return transforms::elements<true>(a.elements, transforms::Bf16SigmoidProduct{a.input, a.logits, a.output}, stream);
 }
 
 cudaError_t enqueue(const Bf16Softcap& a, cudaStream_t stream) {
-    return transforms::elements(a.elements, transforms::Bf16Softcap{a.values, a.cap}, stream);
+    return transforms::elements<true>(a.elements, transforms::Bf16Softcap{a.values, a.cap}, stream);
 }
 
 cudaError_t enqueue(const Bf16RelativeProjection16& a, cudaStream_t stream) {
-    return transforms::elements(std::size_t{a.heads} * a.relative_extent,
+    return transforms::elements<true>(std::size_t{a.heads} * a.relative_extent,
         transforms::ShortBf16Projection<16>{a.input, a.weights, a.output, a.relative_extent}, stream);
 }
 
 cudaError_t enqueue(const Bf16SliceAtRow& a, cudaStream_t stream) {
-    return transforms::elements(a.elements,
+    return transforms::elements<true>(a.elements,
         transforms::StoreBf16SliceAtRow{a.input, a.output, a.width, a.stride, a.first_row}, stream);
 }
 
@@ -640,6 +640,13 @@ KernelBinding bind_leaf(Leaf leaf, Grid grid, const Args& args, const LaunchSite
     case controller_gate:
     case bank_batch:  // The tiled body waits before it reads the bank.
     case transition:  // The row owner waits before its prologue reads the residual operands.
+    case row_add:
+    case blend:
+    case round:
+    case gate:
+    case head_softcap:
+    case relative_d16:
+    case slice_store:
         bound.pdl.wait = PdlWait::before_step_io;
         break;
     case kv_store:
@@ -649,12 +656,6 @@ KernelBinding bind_leaf(Leaf leaf, Grid grid, const Args& args, const LaunchSite
     case head_clip:
     case bank_norm:
     case bank_mix:
-    case row_add:
-    case blend:
-    case round:
-    case gate:
-    case head_softcap:
-    case relative_d16:
     case controller_pair:
     case greedy_part:
     case greedy_final:
@@ -671,13 +672,12 @@ KernelBinding bind_leaf(Leaf leaf, Grid grid, const Args& args, const LaunchSite
     case screened_compact:
     case screened_pick:
     case screened_pick_rows:
-    case slice_store:
         bound.pdl = {PdlWait::absent, PdlOptOut::kernel_without_wait};
         break;
     case screened_pass2:  // the mapped rows body waits first, but the stage keeps completion edges (plain launch)
         bound.pdl = {PdlWait::before_step_io, PdlOptOut::legacy_schedule};
         break;
-    case flash_split:  // FAST split has no qualified native PDL wait; retain the undeclared default.
+    case flash_split:  // These variants intentionally retain completion dependencies.
     case flash_split_host:
     case bank_mix_tiled:
     case linear_mma3_split:
@@ -685,7 +685,7 @@ KernelBinding bind_leaf(Leaf leaf, Grid grid, const Args& args, const LaunchSite
     case gate_up_pipe_mxfp8:
     case down_pipe_nvfp4:
     case down_pipe_mxfp8:
-        // Opt-in R1 kernels have no qualified native PDL waits. Preserve the undeclared policy.
+        bound.pdl = {PdlWait::undeclared, PdlOptOut::legacy_schedule};
         break;
     }
     const auto bytes = std::as_bytes(std::span(&args, 1));

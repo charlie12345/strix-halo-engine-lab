@@ -2,6 +2,7 @@
 
 #include "catalog_cuda_decode.hpp"
 #include "cuda_program_recipe.hpp"
+#include "cuda_route_topk.hpp"
 #include "moe_core/device_grouped_plan.hpp"
 #include "strix/core/rows.hpp"
 
@@ -138,13 +139,13 @@ template <class Policy, class Math, class Traits>
         if (bytes.size() != sizeof(CheckedWaveRoute)) throw std::invalid_argument("invalid checked wave route binding");
         CheckedWaveRoute route{};
         std::memcpy(&route, bytes.data(), sizeof(route));
-        device::native::check(moe_core::enqueue_route_wave<Policy, Math, Traits>(
+        device::native::check(moe_core::enqueue_route_wave<Policy, Math, Traits, true>(
             route.logits, route.bias, route.ids, route.weights, route.failure, 1U,
             static_cast<cudaStream_t>(stream)), "enqueue checked CUDA wave route");
     };
     binding.identity = binding.exact_identity = identity;
     binding.grid = moe_core::checked_route_launch(1U);
-    binding.pdl = {PdlWait::absent, PdlOptOut::kernel_without_wait};
+    binding.pdl.wait = PdlWait::before_step_io;
     const auto bytes = std::as_bytes(std::span(&args, 1U));
     binding.args.assign(bytes.begin(), bytes.end());
     binding.predicted.launches = 1U;

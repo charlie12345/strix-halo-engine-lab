@@ -68,7 +68,12 @@ inline void validate_plan(const Program& program, const CudaProgramBinding& bind
         }
         return;
     }
+    const bool recipe = requires_capture(program) ||
+        program.launches.front().chain_identity.starts_with(detail::cuda_eager_recipe);
     for (std::size_t i = 0; i < size; ++i) {
+        const auto policy = program.launches[i].pdl;
+        if (recipe && policy.opt_out == PdlOptOut::none && policy.wait != PdlWait::before_step_io)
+            throw std::invalid_argument("CUDA recipe node lacks a PDL contract or opt-out");
         const auto& after = nodes[i].after;
         for (auto it = after.begin(); it != after.end(); ++it) {
             if (it->predecessor >= i || std::find_if(after.begin(), it, [&](const CudaDependency& edge) {
@@ -78,6 +83,9 @@ inline void validate_plan(const Program& program, const CudaProgramBinding& bind
             if (it->kind != CudaEdgeKind::completion &&
                 (nodes[i].kind != CudaNodeKind::kernel || nodes[it->predecessor].kind != CudaNodeKind::kernel))
                 throw std::invalid_argument("programmatic CUDA edges require kernels");
+            if (recipe && it->kind != CudaEdgeKind::completion &&
+                (policy.wait != PdlWait::before_step_io || policy.opt_out != PdlOptOut::none))
+                throw std::invalid_argument("programmatic CUDA edge crosses an opted-out destination");
         }
     }
 }

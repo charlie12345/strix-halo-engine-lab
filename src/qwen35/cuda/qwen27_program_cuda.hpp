@@ -62,7 +62,8 @@ inline exec::CudaProgramRecipe lower(const DecodeStorage& s, std::span<const Vis
     const leaf::View gate{attn.heads, attn.width, 2 * query.row_stride, 2 * query.group_stride};
     const leaf::View kv{attn.kv_heads, attn.width, attn.kv_heads * attn.width, attn.width};
     const auto add = [&](auto&&... args) {
-        recipe.kernel(bind.bind(args...), programmatic_edges);
+        if (programmatic_edges) recipe.native_kernel(bind.bind(args...), true);
+        else recipe.kernel(bind.bind(args...), false);
     };
     const auto rms = [&](const float* input, const float* gain, float* output) {
         add(leaf::Rms{input, hidden, gain, output, hidden, s.epsilon});

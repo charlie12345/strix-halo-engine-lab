@@ -176,7 +176,10 @@ enum class StageUse { absent, material, prologue };
 std::vector<StageUse> stage_uses(const graph::LaunchPlan& plan, std::uint32_t rows) {
     std::vector<StageUse> uses(plan.instances.size(), StageUse::absent);
     for (const auto& launch : plan.launches) {
-        if (launch.rows != rows || launch.stages.empty() || launch.kernels == 0)
+        const bool malformed_body = launch.sidecar
+            ? (!launch.stages.empty() || !launch.prologue.empty() || !launch.epilogue.empty() || launch.stream == 0)
+            : launch.stages.empty();
+        if (launch.rows != rows || malformed_body || launch.kernels == 0)
             throw std::invalid_argument("launch plan has an invalid shape");
         for (const auto* part : {&launch.prologue, &launch.stages, &launch.epilogue}) {
             const bool prologue = part == &launch.prologue;
@@ -305,7 +308,8 @@ void bind_kernels(const graph::LaunchPlan& plan, const KernelResolver& resolve, 
     Identity numerical("strix.exec.numerical/v1");
     numerical.integer(options.weight_format_identity);
     numerical.integer(options.state_format_identity);
-    numerical.integer(program.launches.size());
+    std::vector<std::string> exact_identities;
+    exact_identities.reserve(program.launches.size());
     bool bitwise = true;
     bool grid_by_context = false;
     for (std::uint32_t index = 0; index < program.launches.size(); ++index) {
@@ -327,6 +331,7 @@ void bind_kernels(const graph::LaunchPlan& plan, const KernelResolver& resolve, 
             throw std::invalid_argument("kernel launch count differs from plan: " + launch.entry);
         launch.kernel = entry.kernel;
         launch.fn = entry.fn;
+        launch.pdl = entry.pdl;
         launch.identity = std::move(entry.identity);
         launch.chain_identity = std::move(entry.chain_identity);
         launch.grid = entry.grid;
@@ -334,8 +339,11 @@ void bind_kernels(const graph::LaunchPlan& plan, const KernelResolver& resolve, 
         append_args(program, launch, entry.args);
         program.capturable &= launch.capturable;
         grid_by_context |= entry.grid_by_context;
-        bitwise &= !entry.exact_identity.empty();
-        numerical.field(entry.exact_identity);
+        // Cache-only sidecars have no arithmetic or state contribution.
+        if (entry.pdl.opt_out != PdlOptOut::cache_hint) {
+            bitwise &= !entry.exact_identity.empty();
+            exact_identities.push_back(std::move(entry.exact_identity));
+        }
         auto& cost = program.predicted;
         cost.us += entry.predicted.us;
         cost.weight_bytes = checked_add(cost.weight_bytes, entry.predicted.weight_bytes);
@@ -345,7 +353,11 @@ void bind_kernels(const graph::LaunchPlan& plan, const KernelResolver& resolve, 
     }
     if (grid_by_context != (program.key.ctx_bucket != 0))
         throw std::invalid_argument("program context bucket must match the resolved grid policy");
-    if (bitwise) program.numerical_identity = numerical.value;
+    if (bitwise) {
+        numerical.integer(exact_identities.size());
+        for (const auto& exact : exact_identities) numerical.field(exact);
+        program.numerical_identity = numerical.value;
+    }
 }
 
 void validate_key(const ProgramKey& key) {

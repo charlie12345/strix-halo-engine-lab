@@ -148,6 +148,39 @@ struct PrefillGroupPolicy {
     }
     return cap;
 }
+// Accumulates one pass without changing any member's solo row count or route. Owners with already
+// sliced prompts can use the same fit rule while walking their chosen admission order.
+class PrefillGroupBudget {
+public:
+    PrefillGroupBudget() = default;
+    PrefillGroupBudget(const GroupCandidate& first, const PrefillGroupCapacity& capacity)
+        : rows_(first.rows), windows_(capacity.window_count(first.rows)),
+          local_rows_(capacity.local_count(first.rows, first.route_class)), route_(first.route_class), members_(1),
+          groupable_(!first.image_rows && first.rows != 0U && first.rows <= capacity.member_rows &&
+                     capacity.accepts(first.route_class)) {}
+
+    bool try_join(const GroupCandidate& member, const PrefillGroupCapacity& capacity,
+                  const PrefillGroupCost& cost = {}, double gap_ms = std::numeric_limits<double>::infinity()) {
+        if (!groupable_ || members_ >= capacity.members || member.image_rows || member.rows == 0U ||
+            member.rows > capacity.member_rows || member.route_class != route_) return false;
+        const auto rows = rows_ + member.rows;
+        const auto windows = windows_ + capacity.window_count(member.rows);
+        const auto local_rows = local_rows_ + capacity.local_count(member.rows, member.route_class);
+        if (rows > capacity.rows || windows > capacity.windows || local_rows > capacity.local_rows ||
+            !(cost.ms(rows) <= gap_ms)) return false;
+        rows_ = rows;
+        windows_ = windows;
+        local_rows_ = local_rows;
+        ++members_;
+        return true;
+    }
+
+private:
+    std::uint64_t rows_ = 0, windows_ = 0, local_rows_ = 0;
+    std::uint32_t route_ = 0, members_ = 0;
+    bool groupable_ = false;
+};
+
 // Members of the next prefill pass, as candidate ids in arrival order (empty only when there is no candidate).
 //   candidates     prompts ready for their prefill now, oldest first (strictly increasing arrival_seq)
 //   cost           the family's measured pass cost (a + b x rows)
@@ -165,29 +198,21 @@ inline void plan_prefill_group(std::span<const GroupCandidate> candidates, const
     ids.push_back(first.id);
     if (!policy.groups() || first.image_rows || first.rows == 0U || first.rows >= policy.short_rows ||
         !capacity.accepts(first.route_class) || first.rows > capacity.member_rows) return;
-    std::uint64_t rows = first.rows;
-    std::uint64_t windows = capacity.window_count(first.rows);
-    std::uint64_t local_rows = capacity.local_count(first.rows, first.route_class);
+    auto limit = capacity;
+    limit.members = std::min<std::uint64_t>(policy.max_members, capacity.members);
+    limit.rows = std::min<std::uint64_t>(policy.max_rows, capacity.rows);
+    PrefillGroupBudget budget(first, limit);
     std::uint32_t bypassed = 0;
     for (std::size_t i = 1; i < candidates.size(); ++i) {
         const GroupCandidate& c = candidates[i];
-        if (ids.size() >= std::min<std::uint64_t>(policy.max_members, capacity.members)) break;
+        if (ids.size() >= limit.members) break;
         if (c.image_rows || c.rows == 0U || c.rows >= policy.short_rows || c.rows > capacity.member_rows) break;
         if (c.route_class != first.route_class) {
             if (bypassed == policy.route_lookahead || c.overtakes >= kMaxQueueOvertakes) break;
             ++bypassed;
             continue;
         }
-        const std::uint64_t next = rows + c.rows;
-        if (next > std::min<std::uint64_t>(policy.max_rows, capacity.rows)) break;
-        const auto next_windows = windows + capacity.window_count(c.rows);
-        const auto next_local = local_rows + capacity.local_count(c.rows, c.route_class);
-        if (next_windows > capacity.windows || next_local > capacity.local_rows) break;
-        const double ms = cost.ms(next);
-        if (!(ms <= gap_budget_ms)) break;  // NaN budget: no company
-        rows = next;
-        windows = next_windows;
-        local_rows = next_local;
+        if (!budget.try_join(c, limit, cost, gap_budget_ms)) break;
         ids.push_back(c.id);
     }
 }

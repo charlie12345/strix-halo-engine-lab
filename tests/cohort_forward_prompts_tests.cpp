@@ -228,6 +228,7 @@ struct PackedFixture {
     std::vector<std::uint32_t> reset, released, keep, tokens;
     std::vector<strix::session::SlotRows> groups;
     std::uint32_t expected_slots = 0, eager = 0;
+    bool head = false;
 
     std::uint32_t vocab() const { return 1; }
     void configure_slots(std::uint32_t n) { expected_slots = n; }
@@ -235,11 +236,12 @@ struct PackedFixture {
     void release_slot(std::uint32_t slot) { released.push_back(slot); }
 
     void forward_slots(std::span<const strix::session::SlotRows> g, std::span<const std::uint32_t> ids,
-                       std::uint32_t n, std::span<std::uint32_t> top) {
+                       std::uint32_t n, std::span<std::uint32_t> top, bool want_head) {
+        head = want_head;
         groups.assign(g.begin(), g.end());
         tokens.assign(ids.begin(), ids.end());
         eager = n;
-        std::ranges::copy(ids, top.begin());
+        if (head) std::ranges::copy(ids, top.begin());
     }
     void commit_slots(std::span<const std::uint32_t> count) { keep.assign(count.begin(), count.end()); }
     void read_slot_logits(std::uint32_t row, std::span<float> logits) const {
@@ -269,6 +271,13 @@ void packed_binding() {
     backend.commit(keep);
     check(fixture.keep == std::vector<std::uint32_t>{1, 1} && fixture.released == std::vector<std::uint32_t>{1},
           "commit consumes the decode groups only even when a prompt releases");
+    backend.set_prompt_passes({.emits_first = false});
+    backend.prefill_group(prompts);
+    check(!fixture.head && !backend.prefill_emits_first() && fixture.eager == 1,
+          "held-back prompt pass omits its head and commits its rows");
+    backend.verify_with_prompts(prompts, groups, decode, top);
+    check(fixture.head && top == decode, "held-back mixed pass scores the decode rows");
+    backend.commit(keep);
 }
 
 void reuse_kv_block() {

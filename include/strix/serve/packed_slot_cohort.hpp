@@ -27,6 +27,7 @@ struct PackedPromptPasses {
     // Zero uses rows for both lone and grouped calls.
     std::uint32_t group_rows = 0;
     PromptPieceRule pieces{};  // optional bit-safe cuts of a lone prompt chunk
+    bool emits_first = true;   // false holds back the prompt's last token for decode
 };
 
 // No device drafter (the default Drafts of PackedSlotCohort).
@@ -83,6 +84,7 @@ public:
         group_rows_ = passes.group_rows;
         ride_ = passes.ride;
         pieces_ = passes.pieces;
+        emits_first_ = passes.emits_first;
         const auto rows = std::max(prompt_rows_, group_rows_);
         if (picks_.size() < rows) picks_.resize(rows);
     }
@@ -91,7 +93,7 @@ public:
     [[nodiscard]] std::uint32_t rows_per_forward() const override { return row_limit_; }
     [[nodiscard]] std::uint32_t max_batch_verify_rows() const override { return row_limit_; }
     [[nodiscard]] std::uint32_t max_positions() const override { return context_; }
-    [[nodiscard]] bool prefill_emits_first() const override { return true; }
+    [[nodiscard]] bool prefill_emits_first() const override { return emits_first_; }
     [[nodiscard]] bool supports_final_logits() const override { return true; }
     [[nodiscard]] bool reads_window_rows() const override { return true; }
     [[nodiscard]] ForwardPromptRows forward_prompt_rows() const override {
@@ -149,8 +151,12 @@ public:
         ids_.insert(ids_.end(), tokens.begin(), tokens.end());
         for (const auto& prompt : prompts)
             if (prompt.first) engine_.reset_slot(prompt.lane);
-        engine_.forward_slots(groups_, ids_, static_cast<std::uint32_t>(prompts.size()),
-                              std::span(picks_).first(ids_.size()));
+        const auto eager = static_cast<std::uint32_t>(prompts.size());
+        const auto picks = std::span(picks_).first(ids_.size());
+        if constexpr (requires { engine_.forward_slots(groups_, ids_, eager, picks, true); })
+            engine_.forward_slots(groups_, ids_, eager, picks, emits_first_ || !groups.empty());
+        else
+            engine_.forward_slots(groups_, ids_, eager, picks);
         pending_groups_ = groups.size();
         std::ranges::copy(std::span(picks_).subspan(prompt_rows, decode_rows), top.begin());
         if constexpr (kDrafts) {
@@ -181,6 +187,10 @@ public:
         pending_groups_ = 0U;
         if constexpr (kDrafts) drafts_.commit(keep);
     }
+    [[nodiscard]] bool aborts_verify_lanes() const override {
+        if constexpr (requires { engine_.aborts_slot_windows(); }) return engine_.aborts_slot_windows();
+        return false;
+    }
     void discard_verify() override {
         if (pending_groups_ == 0U) return;
         discard_counts_.assign(pending_groups_, 0U);
@@ -196,6 +206,7 @@ public:
         if constexpr (kDrafts) drafts_.propose(lane, room, tokens, probability);
         else CohortBackend::propose(lane, room, tokens, probability);
     }
+    [[nodiscard]] bool proposes_in_round() const override { return kDrafts; }
     void propose_round(std::span<const CohortProposal> lanes) override {
         if constexpr (kDrafts) drafts_.propose_round(lanes);
     }
@@ -237,7 +248,7 @@ private:
     Engine& engine_;
     std::uint32_t slots_, row_limit_, context_;
     std::uint32_t prompt_rows_ = row_limit_, prompt_members_ = slots_, group_rows_ = 0;
-    bool ride_ = true;
+    bool ride_ = true, emits_first_ = true;
     PromptPieceRule pieces_{};
     std::vector<std::uint32_t> starts_, widths_, picks_, ids_;
     std::vector<float> logits_;

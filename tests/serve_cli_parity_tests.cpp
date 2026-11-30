@@ -166,6 +166,19 @@ void qwen27() {
               plan("draft.gguf", "0", complete).speculation_off && plan("none", nullptr, complete).speculation_off,
               "Qwen 27B: an explicit or environment opt-out disables lookup and MTP");
     }
+    q::HipDenseSpecArgs pair;
+    const auto packed = q::resolve_hip_dense_layer_spec("target.gguf", pair, false, nullptr);
+    check(!packed.speculation_off && packed.mtp_source.empty(), "Qwen 27B packed pair default uses context drafts");
+    check(q::resolve_hip_dense_layer_spec("target.gguf", pair, false, "0").speculation_off,
+          "Qwen 27B packed pair honours the CLI environment opt-out");
+    pair.mtp = "off";
+    check(q::resolve_hip_dense_layer_spec("target.gguf", pair, false, nullptr).speculation_off,
+          "Qwen 27B packed pair honours --mtp off");
+    pair.mtp = "drafter.gguf";
+    bool refused = false;
+    try { (void)q::resolve_hip_dense_layer_spec("target.gguf", pair, false, nullptr); }
+    catch (const std::invalid_argument&) { refused = true; }
+    check(refused, "Qwen 27B packed pair refuses a model drafter it cannot execute");
 }
 
 #if defined(STRIX_PARITY_ERNIE)

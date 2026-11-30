@@ -85,6 +85,12 @@ explicit experiments with the BF16 master retained.
 The HIP TP pair defaults to layer-split prefill when admitted and relays the prompt
 state before TP decode. [Pair prefill and measured regime](../../engine/prefill/pair-prefill.md#layer-split-prefill-before-tensor-parallel-decode).
 The packed-slot HIP server binds the [shared cohort decoder](../../engine/scheduling/multi-request-cohort.md#shared-serving-decoder).
+Start it with `strix-hip-qwen35-serve --model MODEL.gguf --context 4096 --slots 16 --packed-rows 32`
+to admit a 16-request cohort with room for verification rows. For a layer split, add the same
+`--pair-cut L` on both ranks along with `--rank 0|1 --transport usb4auto`. The packed layer pair uses context
+drafts and honours `--no-mtp`, `--mtp off`, and `STRIX_MTP=0`. Single-device serving can use the MTP weights
+in the model. To run the same route without a listener, add `--prompt-u32 FILE --max-tokens N`
+on rank 0 (or on the single device). It prints a JSON receipt with the full generated IDs.
 
 ## CUDA backend notes
 

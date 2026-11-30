@@ -87,6 +87,16 @@ inline HipDenseSpecPlan resolve_hip_dense_spec(const std::string& model, const H
     return resolve_hip_dense_spec(model, args, plain, [](const std::string& m) { return HipEngine::has_mtp_layer(m); });
 }
 
+// Each rank holds a target stage. The packed layer seam can verify context
+// proposals, but it does not run a separate MTP layer on those stages.
+inline HipDenseSpecPlan resolve_hip_dense_layer_spec(const std::string& model, const HipDenseSpecArgs& args, bool plain,
+                                                     const char* env = envcfg::lookup_unrecorded(session::speculation_environment)) {
+    auto plan = resolve_hip_dense_spec(model, args, plain, [](const std::string&) { return false; }, env);
+    if (!plan.mtp_source.empty())
+        throw std::invalid_argument("the packed layer pair supports context drafts only; use --mtp auto or off");
+    return plan;
+}
+
 // Subset rows of the draft head: the shared DraftRows defaults (core + fallback prefix, prompt and emitted ids) at the IU4
 // tile-column granularity.
 inline spec::DraftRowsConfig hip_dense_draft_rows_config(std::uint32_t vocab, const HipDenseSpecPlan& plan) {

@@ -430,6 +430,9 @@ public:
         }
     }
     void accept(std::span<const std::uint32_t> emitted) override { controller_.accept(emitted); }
+    void price_verify(const Arbiter& arbiter, std::uint64_t context, double draft_ms) override {
+        controller_.price_verify(arbiter, context, draft_ms);
+    }
 
 private:
     class ForwardBinding final : public BlockForward {
@@ -630,7 +633,7 @@ private:
     }
 
     void enqueue_greedy_path(unsigned count) {
-        device_ops::transform(1U, device_ops::GreedyPath{edges_.data(), cand_.data(), count, top_k_, picks_.data()}, stream_,
+        device_ops::transform(1U, device_ops::GreedyPath{edges_.data(), cand_.data(), count, top_k_, picks_.data(), confidence_.data()}, stream_,
                               "DFlash selector path");
     }
 
@@ -643,8 +646,10 @@ private:
         forward_block(request.ids.front(), static_cast<unsigned>(request.anchor_pos), k);
         enqueue_greedy_path(k);
         proposals.resize(k);
-        confidence.clear();
+        confidence.resize(k);  // the selector's softmax of each pick over its K options (the shared row prior's input)
         device_ops::gpu::copy(proposals.data(), picks_.data(), std::size_t{k} * sizeof(std::uint32_t),
+                              device_ops::gpu::device_to_host, stream_);
+        device_ops::gpu::copy(confidence.data(), confidence_.data(), std::size_t{k} * sizeof(float),
                               device_ops::gpu::device_to_host, stream_);
         device_ops::gpu::copy(&completed_failure_, failure_.data(), sizeof(completed_failure_), device_ops::gpu::device_to_host,
                               stream_);
@@ -676,6 +681,7 @@ private:
     device_ops::gpu::Buffer<std::uint32_t> cand_;
     device_ops::gpu::Buffer<float> hsel_, edges_;
     device_ops::gpu::Buffer<std::uint32_t> picks_;
+    device_ops::gpu::Buffer<float> confidence_{std::size_t{max_drafts()}};
     unsigned projected_ = 0U;
     // Opt in until device receipts cover proposal fidelity and complete decode.
     const bool row_window_ = envcfg::flag("STRIX_DFLASH_ROW_WINDOW", false, EnvFlagMatch::exact);

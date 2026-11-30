@@ -7,6 +7,7 @@
 // against the host reference's order.
 
 #include "strix/attn/cache_rows.hpp"
+#include "strix/spec/draft/pick_confidence.hpp"
 #include "strix/token_sampling_device.hpp"
 #include "strix/weight/formats/scalar_float.hpp"
 
@@ -196,6 +197,7 @@ struct GreedyPath {
     const std::uint32_t* cand;     // [k][K]
     unsigned steps, K;
     std::uint32_t* picks;          // [k] token ids
+    float* confidence = nullptr;   // optional [k]: softmax of the chosen option over its K edge scores
     STRIX_DFLASH_HD void operator()(std::size_t) const {
         unsigned prev = 0U;
         for (unsigned j = 0; j < steps; ++j) {
@@ -205,6 +207,7 @@ struct GreedyPath {
                 if (row[c] > row[best]) best = c;
             prev = best;
             picks[j] = cand[std::size_t{j} * K + best];
+            if (confidence) confidence[j] = ::strix::spec::pick_confidence::candidate_confidence(row, K, best);
         }
     }
 };

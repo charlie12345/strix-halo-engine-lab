@@ -161,6 +161,11 @@ void test_selector() {
                                       rank, cap, before, scores.data()});
         std::vector<std::uint32_t> picks(steps);
         run(1U, GreedyPath{scores.data(), cand.data(), steps, K, picks.data()});
+        // The optional confidence output leaves the picks unchanged and holds each pick's softmax over its K options.
+        std::vector<std::uint32_t> picks_c(steps);
+        std::vector<float> confidence(steps, -1.0F);
+        run(1U, GreedyPath{scores.data(), cand.data(), steps, K, picks_c.data(), confidence.data()});
+        expect(picks_c == picks, "confidence output keeps the greedy path");
         // Independent replay of the reference path.
         std::uint32_t prev_index = 0U;
         for (unsigned j = 0; j < steps; ++j) {
@@ -183,6 +188,12 @@ void test_selector() {
                 }
             }
             expect(picks[j] == cand[std::size_t{j} * K + best], "greedy path follows the chosen predecessor");
+            {
+                const float* row = scores.data() + (std::size_t{j} * K + (j == 0U ? 0U : prev_index)) * K;
+                double sum = 0.0;
+                for (unsigned c = 0; c < K; ++c) sum += std::exp(double(row[c]) - double(best_score));
+                expect(std::fabs(double(confidence[j]) - 1.0 / sum) < 1e-5, "pick confidence = softmax over K options");
+            }
             prev_index = best;
         }
         // Step 0 has one predecessor (the anchor): the other rows are never read and score -inf.

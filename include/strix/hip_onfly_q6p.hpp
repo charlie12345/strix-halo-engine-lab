@@ -20,6 +20,15 @@ namespace strix {
 
 using OnflyQ6pSelect = bool (*)(const ManifestTensor&) noexcept;
 
+// Tier admission of the decode Q6P32 copies (lossy, bit-changing). Only a lossy tier (FAST, TURBO) runs them; a request
+// under EXACT or quality refuses the run (identity rule of engine_profile.hpp: nothing declines silently). Off when the
+// registry switch is off or a dense Q6P32 pack already supplies the copies.
+enum class OnflyQ6pAdmission : unsigned { off, on, refused };
+inline OnflyQ6pAdmission admit_onfly_q6p(bool requested, bool lossy_tier, bool registry_enabled, bool dense_pack) noexcept {
+    if (!requested || !registry_enabled || dense_pack) return OnflyQ6pAdmission::off;
+    return lossy_tier ? OnflyQ6pAdmission::on : OnflyQ6pAdmission::refused;
+}
+
 // A Q8_0 matrix the Q6P32 layout can hold (K % 32 == 0, row bytes in 32 bits as q6p_pack.cpp requires).
 inline bool onfly_q6p_shape(const ManifestTensor& t) noexcept {
     if (t.ggml_type != 8U || t.dimensions.size() != 2U) return false;

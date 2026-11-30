@@ -9,6 +9,7 @@
 #include "strix/compact_stage_images.hpp"
 #include "strix/qwen_router_bf16.hpp"
 #include "strix/qwen_onfly_i4.hpp"
+#include "strix/hip_onfly_q6p.hpp"
 #include "strix/qwen_allon.hpp"
 #include "strix/profile/all_on_engaged.hpp"
 #include <iostream>
@@ -585,8 +586,16 @@ inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request
     }
     // FAST decode dense Q6P32 copies (row decode_q6p: explicit environment or a profile column). A dense Q6P32 pack
     // already supplies the copies of an emulated checkpoint, so the load-time conversion stays off beside it.
-    if (const auto* row = result.options.product_profile.find("decode_q6p"))
-        result.options.qwen_decode_q6p = row->value == "1" && enabled("STRIX_Q6P") && result.options.dense_q6p_pack_path.empty();
+    if (const auto* row = result.options.product_profile.find("decode_q6p")) {
+        const auto& tier = result.options.product_profile;
+        const auto admission = strix::admit_onfly_q6p(row->value == "1",
+            tier.is_turbo() || tier.profile == strix::qwen::profile::Name::fast, enabled("STRIX_Q6P"),
+            !result.options.dense_q6p_pack_path.empty());
+        if (admission == strix::OnflyQ6pAdmission::refused)
+            throw std::invalid_argument("decode_q6p (lossy Q6P32 decode copies) runs only under --profile fast|turbo; "
+                                        "EXACT and quality refuse it (unset STRIX_QWEN_DECODE_Q6P)");
+        result.options.qwen_decode_q6p = admission == strix::OnflyQ6pAdmission::on;
+    }
     // TURBO+ weight source: one resolver for the CLI and the server (both build their Options through this function).
     decline_profile_lowbit_on_batching(result.options, result.environment);
     result.options.turbo = strix::onfly_i4::resolve(request.options.turbo_request, [&](const char* name) -> const char* {

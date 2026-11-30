@@ -18,7 +18,7 @@ using strix::inkling2::mini_resident_route;
 constexpr bool check_routes() {
     for (bool packed : {false, true}) {
         for (bool graph : {false, true}) {
-            for (unsigned rows = 1; rows <= strix::inkling2::kMiniMaxVerifyRows; ++rows) {
+            for (unsigned rows = 1; rows <= strix::inkling2::kMiniWideVerifyRows; ++rows) {
                 const auto decode = mini_resident_route(MiniAppendKind::decode, 1U, packed, graph);
                 const auto verify = mini_resident_route(MiniAppendKind::verify, rows, packed, graph);
                 const auto prefill = mini_resident_route(MiniAppendKind::prefill, rows, packed, graph);
@@ -36,6 +36,9 @@ constexpr bool check_routes() {
 }
 
 static_assert(check_routes());
+static_assert(strix::inkling2::mini_verify_limit(false, true) == 8U);
+static_assert(strix::inkling2::mini_verify_limit(true, false) == 8U);
+static_assert(strix::inkling2::mini_verify_limit(true, true) == 16U);
 
 // CUDA (grouped_prefill): every prefill row keeps the grouped tile, a one-row chunk included, while decode and verify
 // rows keep their routes; a packed CUDA decoder packs cohort rows at every width, HIP only with the served route lever.

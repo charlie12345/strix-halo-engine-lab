@@ -35,6 +35,7 @@ struct MiniPreparedCudaBackend : attn_core::PreparedGqaRowsDevice<MiniPreparedGq
     core::Bf16Operand operand = core::Bf16Operand::fp32;
     int* planes_report = nullptr;  // receives the planes each linear() dispatch selected (qualification only)
     const MiniE4m3Prefill* e4m3 = nullptr;
+    bool wide_short_rows = false;
 
     bool linear_admitted(const float* input, unsigned width, unsigned rows,
                          std::span<const MiniAttentionLinear> views) const {
@@ -49,7 +50,7 @@ struct MiniPreparedCudaBackend : attn_core::PreparedGqaRowsDevice<MiniPreparedGq
             return core::for_each_bf16_projection_group<cuda_core::kMaxBf16RowProjections>(projections, success,
             [&](std::span<const MiniAttentionLinear> group) {
                 return enqueue_mini_cuda_dense_rows(input, width, rows, group, stream, arithmetic, big_context, operand,
-                                                  planes_report);
+                                                  planes_report, wide_short_rows);
             });
         };
         if (operand != core::Bf16Operand::bf16_exact || arithmetic != cuda_core::DenseArith::mma3)
@@ -73,9 +74,10 @@ struct MiniPreparedCudaProjectedBackend : MiniPreparedCudaBackend {
 // weights are certified (finite, ranges kept finite); otherwise the FP32 class (three planes) runs.
 inline MiniPreparedCudaBackend mini_attention_backend(cudaStream_t stream, cuda_core::BigCtx* big_context,
                                                       const MiniAttentionCertificate& certificate,
-                                                      int* planes_report = nullptr, const MiniE4m3Prefill* e4m3 = nullptr) {
+                                                      int* planes_report = nullptr, const MiniE4m3Prefill* e4m3 = nullptr,
+                                                      bool wide_short_rows = false) {
     return {{stream}, cuda_core::DenseArith::mma3, big_context, certificate.route(core::Bf16Operand::bf16_exact),
-            planes_report, e4m3};
+            planes_report, e4m3, wide_short_rows};
 }
 
 // The shared preparation issues all linear calls before the first round,

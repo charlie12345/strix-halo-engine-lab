@@ -189,7 +189,8 @@ serve::CohortConfig scheduling(const MiniServeOptions& opt, const MiniServeCohor
     // Speculating lanes verify one after another: above the model's row for this backend the cohort's batched pass wins.
     const auto spec_lanes = device.cohort_verify_matches_decode ? std::min(backend.lanes(), opt.lane_max_live) : 1U;
     config.lane_speculation =
-        mini_served_lane_speculation(opt.speculation && backend.max_window(0U) > 1U, opt.probe_loss, spec_lanes);
+        mini_served_lane_speculation(opt.speculation && backend.max_window(0U) > 1U, opt.probe_loss, spec_lanes,
+                                     backend.max_window(0U));
     // Drafted rounds where the decoder verifies every lane's window in packed passes (the mixed pass, CUDA): each lane
     // drafts by copy (lookup) within the model's per-live-lanes table; the shared row planner buys draft rows only when
     // the measured row cost pays for them, and the per-regime round arms keep plain rounds where drafts lose.

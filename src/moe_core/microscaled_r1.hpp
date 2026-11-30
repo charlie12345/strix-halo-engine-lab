@@ -112,6 +112,8 @@ inline constexpr unsigned kMaxRows = 8U;
 // (RowsOrder) keeps the shared reads in the cache, instead of once per chunk. The forms whose shared arrays or
 // admissions are sized by kMaxRows (inline route, tail, step and union forms) keep kMaxRows.
 inline constexpr unsigned kMaxLaunchRows = 16U;
+// A separate, opt-in cap for the eager rows kernels. Captures and the measured cache-budget table keep their caps.
+inline constexpr unsigned kWideLaunchRows = r1_route::kWideUnionRows;
 static_assert(kMaxLaunchRows >= kMaxRows && kMaxLaunchRows + 1U == r1_rows_tiles::table_rows,
               "the measured tile table holds one budget per row count of one rows launch");
 
@@ -207,9 +209,10 @@ inline constexpr Geometry kUnionGeometry =
 // Below eight rows the decode cohort usually shares too few expert weights to pay for a union plan.
 inline constexpr unsigned kUnionMinRows = 8U;
 
-constexpr unsigned decode_union_capacity(bool selected, unsigned rows) {
-    if (!selected || rows < kUnionMinRows || rows > kMaxLaunchRows) return 0U;
-    return rows <= 8U ? 8U : 16U;
+constexpr unsigned decode_union_capacity(bool selected, unsigned rows, bool wide_rows = false) {
+    const unsigned limit = wide_rows ? kWideLaunchRows : kMaxLaunchRows;
+    if (!selected || rows < kUnionMinRows || rows > limit) return 0U;
+    return rows <= 8U ? 8U : rows <= kMaxLaunchRows ? kMaxLaunchRows : kWideLaunchRows;
 }
 
 // Formats whose decode plan also runs down_combine as a union (launch). HIP: MXFP8 only (gfx1151 union bench, served-like
@@ -292,7 +295,7 @@ enum class Grids { gate, down, both };
 template <packed::MatrixFormat Format, unsigned TopK>
 inline bool fits_rows(const Args& a, unsigned rows, const GridLimits& limits, Grids grids = Grids::both,
                       unsigned max_rows = kMaxRows) {
-    return rows >= 1U && rows <= max_rows && max_rows <= kMaxLaunchRows && fits<Format, TopK>(a) &&
+    return rows >= 1U && rows <= max_rows && max_rows <= kWideLaunchRows && fits<Format, TopK>(a) &&
            std::uint64_t{rows} * TopK * a.intermediate <=
                std::numeric_limits<std::size_t>::max() / sizeof(std::uint16_t) &&
            std::uint64_t{rows} * a.hidden <= std::numeric_limits<unsigned>::max() &&
@@ -302,13 +305,13 @@ inline bool fits_rows(const Args& a, unsigned rows, const GridLimits& limits, Gr
             down_grid_launchable(a.hidden, rows, kGeometry.down_columns, kBlockThreads, limits));
 }
 
-// Expert-union launches (gate_up_union / down_union): rows <= MaxRows <= r1_route::kMaxUnionRows routed rows laid out
+// Expert-union launches (gate_up_union / down_union): rows <= MaxRows <= r1_route::kWideUnionRows routed rows laid out
 // as a rows launch (row_offsets), the experts as a shared presence mask (r1_route::kMaxUnionExperts), the assignments
 // of one expert in passes of at most MaxRows inputs. Grids: gate (gate_blocks, union_groups), down (down_blocks, 1);
 // each launch checks the one it submits.
 template <packed::MatrixFormat Format, unsigned TopK, unsigned MaxRows>
 inline bool fits_union(const Args& a, unsigned rows, const GridLimits& limits, Grids grids = Grids::both) {
-    static_assert(MaxRows >= 1U && MaxRows <= r1_route::kMaxUnionRows && MaxRows * TopK <= 256U);
+    static_assert(MaxRows >= 1U && MaxRows <= r1_route::kWideUnionRows && MaxRows * TopK <= 256U);
     constexpr auto geometry = kUnionGeometry<MaxRows>;
 #if defined(STRIX_MOE_R1_CUDA_PACKED_DOT)
     if ((grids != Grids::down && cuda_union_stage_bytes<Format>(a.hidden, 2U * geometry.gate_columns) == 0U) ||
@@ -440,12 +443,13 @@ STRIX_R1_HD constexpr Args rows_chunk(const Args& a, unsigned first) {
 
 // Rows of one chunk for a caller whose activation scratch holds `scratch_rows` rows (scratch_rows * TopK *
 // intermediate elements): at most one rows launch (kMaxLaunchRows) and never more than the scratch; 0 for no scratch.
-STRIX_R1_HD constexpr unsigned rows_chunk_cap(unsigned scratch_rows) {
-    return scratch_rows < kMaxLaunchRows ? scratch_rows : kMaxLaunchRows;
+STRIX_R1_HD constexpr unsigned rows_chunk_cap(unsigned scratch_rows, bool wide_rows = false) {
+    const unsigned limit = wide_rows ? kWideLaunchRows : kMaxLaunchRows;
+    return scratch_rows < limit ? scratch_rows : limit;
 }
 
 // Number of chunks and size of the chunk starting at `first` (first < rows) for a chunk cap 1 <= cap <=
-// kMaxLaunchRows; no intermediate exceeds rows, so both stay exact up to UINT_MAX rows.
+// kWideLaunchRows; no intermediate exceeds rows, so both stay exact up to UINT_MAX rows.
 STRIX_R1_HD constexpr unsigned rows_chunk_count(unsigned rows, unsigned cap = kMaxRows) {
     return rows / cap + (rows % cap != 0U ? 1U : 0U);
 }
@@ -454,7 +458,7 @@ STRIX_R1_HD constexpr unsigned rows_chunk_size(unsigned rows, unsigned first, un
 }
 
 // The one chunk iteration of launch_rows (HIP and CUDA): calls launch_chunk(first, count) for every chunk of at most
-// `cap` rows (1 <= cap <= kMaxLaunchRows) in order and returns its first status other than `ok` (else `ok`). The start
+// `cap` rows (1 <= cap <= kWideLaunchRows) in order and returns its first status other than `ok` (else `ok`). The start
 // advances by the chunk's own size, so the last chunk ends exactly at rows and the loop never wraps.
 template <class Status, class LaunchChunk>
 constexpr Status for_each_rows_chunk(unsigned rows, Status ok, LaunchChunk&& launch_chunk, unsigned cap = kMaxRows) {
@@ -1880,22 +1884,29 @@ inline bool expert_union_selected() {
     return on;
 }
 
-// Decode plan for 1 .. kMaxLaunchRows routed rows (one gate_up and one down_combine launch). The caller admits a wave32
+// Read once per process. Wide eager groups require a separate device receipt.
+inline bool wide_rows_selected() {
+    static const bool on = strix::envcfg::flag("STRIX_MOE_R1_WIDE_ROWS", false, strix::EnvFlagMatch::exact);
+    return on;
+}
+
+// Decode plan for 1 .. kMaxLaunchRows routed rows (one gate_up and one down_combine launch), or up to kWideLaunchRows with the opt-in. The caller admits a wave32
 // HIP device or CUDA sm_80+, supplies prevalidated weights and a checked route for every row, and an activation scratch
 // of rows * TopK * intermediate elements.
 template <packed::MatrixFormat Format, unsigned TopK>
 #if defined(__HIPCC__)
 inline hipError_t launch(const Args& args, hipStream_t stream, unsigned rows = 1U,
-                         bool expert_union = expert_union_selected()) {
+                         bool expert_union = expert_union_selected(), bool wide_rows = false) {
     constexpr auto success = hipSuccess;
     constexpr auto invalid = hipErrorInvalidValue;
 #else
 inline cudaError_t launch(const Args& args, cudaStream_t stream, unsigned rows = 1U,
-                          bool expert_union = expert_union_selected()) {
+                          bool expert_union = expert_union_selected(), bool wide_rows = false) {
     constexpr auto success = cudaSuccess;
     constexpr auto invalid = cudaErrorInvalidValue;
 #endif
-    if (!fits_rows<Format, TopK>(args, rows, kBackendGridLimits, Grids::both, kMaxLaunchRows)) return invalid;
+    const auto row_limit = wide_rows ? kWideLaunchRows : kMaxLaunchRows;
+    if (!fits_rows<Format, TopK>(args, rows, kBackendGridLimits, Grids::both, row_limit)) return invalid;
 
     // Both downs read the same activation layout. Select the capacity and format policy in this plan for either backend.
     bool union_gate = false;
@@ -1910,12 +1921,14 @@ inline cudaError_t launch(const Args& args, cudaStream_t stream, unsigned rows =
             if constexpr (kUnionDown<Format>) return launch_down_union<Format, TopK, Capacity>(args, rows, stream);
             else return success;  // one return per instantiation (MSVC C4702 under /WX)
         };
-        const unsigned capacity = decode_union_capacity(expert_union, rows);
-        if (capacity != 0U) {
-            const auto status = capacity == 8U ? try_union.template operator()<8U>() :
-                                                 try_union.template operator()<16U>();
-            if (status != success || (union_gate && kUnionDown<Format>)) return status;
+        const unsigned capacity = decode_union_capacity(expert_union, rows, wide_rows);
+        auto status = success;
+        if (capacity == 8U) status = try_union.template operator()<8U>();
+        if (capacity == kMaxLaunchRows) status = try_union.template operator()<kMaxLaunchRows>();
+        if constexpr (TopK <= 256U / kWideLaunchRows) {
+            if (capacity == kWideLaunchRows) status = try_union.template operator()<kWideLaunchRows>();
         }
+        if (status != success || (union_gate && kUnionDown<Format>)) return status;
     }
 #else
     (void)expert_union;
@@ -1983,19 +1996,19 @@ inline cudaError_t launch_tail(const Args& args, const Tail& tail, cudaStream_t 
 template <packed::MatrixFormat Format, unsigned TopK>
 #if defined(__HIPCC__)
 inline hipError_t launch_rows(const Args& args, hipStream_t stream, unsigned rows, unsigned scratch_rows = kMaxRows,
-                             bool expert_union = expert_union_selected()) {
+                             bool expert_union = expert_union_selected(), bool wide_rows = wide_rows_selected()) {
     constexpr auto success = hipSuccess;
     constexpr auto invalid = hipErrorInvalidValue;
 #else
 inline cudaError_t launch_rows(const Args& args, cudaStream_t stream, unsigned rows, unsigned scratch_rows = kMaxRows,
-                              bool expert_union = expert_union_selected()) {
+                              bool expert_union = expert_union_selected(), bool wide_rows = wide_rows_selected()) {
     constexpr auto success = cudaSuccess;
     constexpr auto invalid = cudaErrorInvalidValue;
 #endif
-    const unsigned cap = rows_chunk_cap(scratch_rows);
+    const unsigned cap = rows_chunk_cap(scratch_rows, wide_rows);
     if (rows == 0U || cap == 0U) return invalid;
     return for_each_rows_chunk(rows, success, [&](unsigned first, unsigned count) {
-        return launch<Format, TopK>(rows_chunk<TopK>(args, first), stream, count, expert_union);
+        return launch<Format, TopK>(rows_chunk<TopK>(args, first), stream, count, expert_union, wide_rows);
     }, cap);
 }
 #endif

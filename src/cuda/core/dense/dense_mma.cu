@@ -343,7 +343,7 @@ cudaError_t by_terms(const MmaCall& c, const MmaArgs& ma, std::uint32_t tiles, c
 
 }  // namespace
 
-template <bool RoundBf16>
+template <bool RoundBf16, bool Wide = false>
 static cudaError_t launch_mma(const MmaCall& c, cudaStream_t s) {
     MmaArgs ma{};
     std::uint32_t tiles = 0;
@@ -355,18 +355,27 @@ static cudaError_t launch_mma(const MmaCall& c, cudaStream_t s) {
         ma.tile_end[j] = tiles;
     }
     for (int j = c.n; j < kMmaMaxMulti; ++j) ma.tile_end[j] = tiles;
-    if constexpr (RoundBf16) return by_nt<WeightFormat::bf16, 3, false, true>(c, ma, tiles, s);
-    const bool fused = c.w1 != nullptr;
-    if (c.format == WeightFormat::bf16)
-        return fused ? by_terms<WeightFormat::bf16, true>(c, ma, tiles, s) : by_terms<WeightFormat::bf16, false>(c, ma, tiles, s);
-    return fused ? by_terms<WeightFormat::q8_0, true>(c, ma, tiles, s) : by_terms<WeightFormat::q8_0, false>(c, ma, tiles, s);
+    if constexpr (Wide) {
+        return go<WeightFormat::bf16, 8, 3, false, RoundBf16>(c, ma, tiles, s);
+    } else if constexpr (RoundBf16) {
+        return by_nt<WeightFormat::bf16, 3, false, true>(c, ma, tiles, s);
+    } else {
+        const bool fused = c.w1 != nullptr;
+        if (c.format == WeightFormat::bf16)
+            return fused ? by_terms<WeightFormat::bf16, true>(c, ma, tiles, s) : by_terms<WeightFormat::bf16, false>(c, ma, tiles, s);
+        return fused ? by_terms<WeightFormat::q8_0, true>(c, ma, tiles, s) : by_terms<WeightFormat::q8_0, false>(c, ma, tiles, s);
+    }
 }
 
-bool dense_mma_supported(const MmaCall& c) {
-    if (c.format == WeightFormat::f32 || c.in % 32 != 0 || c.rows == 0 || c.rows > 32) return false;
+static bool dense_mma_supported_up_to(const MmaCall& c, unsigned cap) {
+    if (c.format == WeightFormat::f32 || c.in % 32 != 0 || c.rows == 0 || c.rows > cap) return false;
     for (int j = 0; j < c.n; ++j)
         if (c.out[j] % 16 != 0) return false;
     return true;
+}
+
+bool dense_mma_supported(const MmaCall& c) {
+    return dense_mma_supported_up_to(c, kMaxRows);
 }
 
 cudaError_t dense_mma_launch(const MmaCall& c, cudaStream_t s) {
@@ -409,10 +418,9 @@ cudaError_t dense_mma3_rows_grouped(const rows::Plan& plan, cudaStream_t stream)
     return cudaSuccess;
 }
 
-cudaError_t dense_bf16_mma3_rows_round(const DenseWeight* ws, float* const* ys, int n, const float* x,
-                                      std::uint32_t rows, cudaStream_t stream) {
-    if (!ws || !ys || !x || n < 1 || n > kMmaMaxMulti || ws[0].in == 0U) return cudaErrorInvalidValue;
-    MmaCall call{};
+static bool bf16_mma3_rows_call(MmaCall& call, const DenseWeight* ws, float* const* ys, int n,
+                               const float* x, std::uint32_t rows) {
+    if (!ws || !ys || !x || n < 1 || n > kMmaMaxMulti || ws[0].in == 0U) return false;
     call.n = n;
     call.format = WeightFormat::bf16;
     call.in = ws[0].in;
@@ -421,13 +429,29 @@ cudaError_t dense_bf16_mma3_rows_round(const DenseWeight* ws, float* const* ys, 
     call.x = x;
     for (int i = 0; i < n; ++i) {
         if (ws[i].format != call.format || ws[i].in != call.in || ws[i].out == 0U || !ws[i].data || !ys[i])
-            return cudaErrorInvalidValue;
+            return false;
         call.w[i] = ws[i].data;
         call.y[i] = ys[i];
         call.out[i] = ws[i].out;
     }
-    if (!dense_mma_supported(call)) return cudaErrorInvalidValue;
+    return true;
+}
+
+cudaError_t dense_bf16_mma3_rows_round(const DenseWeight* ws, float* const* ys, int n, const float* x,
+                                      std::uint32_t rows, cudaStream_t stream) {
+    MmaCall call{};
+    if (!bf16_mma3_rows_call(call, ws, ys, n, x, rows) || !dense_mma_supported(call))
+        return cudaErrorInvalidValue;
     return launch_mma<true>(call, stream);
+}
+
+cudaError_t dense_bf16_mma3_rows_wide(const DenseWeight* ws, float* const* ys, int n, const float* x,
+                                     std::uint32_t rows, bool round_bf16, cudaStream_t stream) {
+    MmaCall call{};
+    if (rows <= kMaxRows || !bf16_mma3_rows_call(call, ws, ys, n, x, rows) ||
+        !dense_mma_supported_up_to(call, kMaxWideBf16Rows))
+        return cudaErrorInvalidValue;
+    return round_bf16 ? launch_mma<true, true>(call, stream) : launch_mma<false, true>(call, stream);
 }
 
 cudaError_t dense_bf16_mma3_r1_output_split(const DenseWeight& weight, float* output,

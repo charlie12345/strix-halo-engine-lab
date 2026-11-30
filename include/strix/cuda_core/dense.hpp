@@ -33,6 +33,11 @@ cudaError_t dense_fp32_rows_grid(const DenseWeight& w, const float* x, float* y,
 cudaError_t dense_bf16_mma3_rows_round(const DenseWeight* ws, float* const* ys, int n, const float* x,
                                       std::uint32_t rows, cudaStream_t stream);
 
+// Explicit eager BF16 MMA3 extension. It reuses the per-output MMA3 chain of the short rows kernel.
+inline constexpr std::uint32_t kMaxWideBf16Rows = 64U;
+cudaError_t dense_bf16_mma3_rows_wide(const DenseWeight* ws, float* const* ys, int n, const float* x,
+                                     std::uint32_t rows, bool round_bf16, cudaStream_t stream);
+
 // Grouped MMA3 row tiles (1..32 rows). Empty epilogue (0) stores FP32.
 // The residual chain adds aux[0] as FP32 [rows][out], and the round chain is
 // available for BF16 weights. Supports plain.bf16@1 and gguf.q8_0@1 weights,

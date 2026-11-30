@@ -52,7 +52,9 @@ public:
                      unsigned verify_rows = 0U, MiniLowBitRows lowbit = {}, bool plain_program = false,
                      const char* dflash = nullptr, bool block_wins_ties = false, bool decode_split = false)
         : decoder_(load.checkpoint, load.positions, load.prefill_chunk, load.packed_decode, step_graphs, storage,
-                   load.verify_rows, dspark != nullptr || dflash != nullptr || load.scl, 1U, load.prefill_tail, narrow_experts, controller_one_plane, false, lowbit),
+                   load.verify_rows, dspark != nullptr || dflash != nullptr || load.scl, 1U, load.prefill_tail, narrow_experts, controller_one_plane, false, lowbit, 0U,
+                   load.verify_rows > kMiniMaxVerifyRows &&
+                       mini_verify_limit(load.packed_decode) == kMiniWideVerifyRows),
           projected_bias_(attn_projected_bias), block_wins_ties_(block_wins_ties) {
         const auto levers = configure_mini_decoder(decoder_, moe_w4a4, combine_image, prepared_round_fold,
                                                    attn_projected_bias, screened_head, verify_rows);
@@ -60,7 +62,9 @@ public:
         std::cerr << "Inkling down_image " << mini_down_image_name(levers.down_image, combine_image) << '\n';
         std::cerr << "Inkling prepared_round_fold " << mini_round_fold_name(levers.prepared_round_fold, prepared_round_fold)
                   << '\n';
-        std::cerr << "Inkling verify_rows " << mini_verify_rows_name(levers.verify_rows, verify_rows) << '\n';
+        std::cerr << "Inkling verify_rows " << mini_verify_rows_name(levers.verify_rows, verify_rows);
+        if (load.verify_rows > 1U) std::cerr << " window_rows " << decoder_.max_verify_rows();
+        std::cerr << '\n';
         if (dspark) drafter_.emplace(decoder_, load.positions, dspark);
         // The block-diffusion drafter (--dflash DIR): the shared device forward over the same tap plane.
         if (dflash) {

@@ -136,15 +136,17 @@ public:
                         weight::RoleStorage storage = {}, unsigned verify_rows = 0U,
                         bool capture_draft_taps = false, unsigned decode_rows = 1U, unsigned tail_rows = 0U,
                         bool narrow_experts = false, bool controller_one_plane = false, bool served_route = false,
-                        MiniLowBitRows lowbit = {}, unsigned slot_capacity = 0U)
+                        MiniLowBitRows lowbit = {}, unsigned slot_capacity = 0U,
+                        bool wide_verify = false)
         : prefill_rows_(MiniResidentBackend::checked_chunk_rows(max_chunk_rows)),
           tail_rows_((admits_served_route(served_route) ? admitted_tail_capacity : admitted_tail_rows)(
               prefill_rows_, tail_rows <= std::numeric_limits<unsigned>::max() - prefill_rows_
                   ? tail_rows : throw std::invalid_argument("Inkling 2 Mini: invalid prefill tail"))),
           decode_rows_(MiniResidentBackend::checked_chunk_rows(decode_rows)),
           slot_capacity_(std::max(decode_rows_, slot_capacity)),
+          verify_limit_(mini_verify_limit(wide_verify, packed_decode)),
           max_rows_(std::max({MiniResidentBackend::checked_chunk_rows(prefill_rows_ + tail_rows_),
-                              std::min(kMaxVerifyRows, verify_rows), decode_rows_})),
+                              wide_verify ? verify_limit_ : std::min(verify_limit_, verify_rows), decode_rows_})),
           layout_(max_positions, max_rows_), weight_plan_(read_plan(checkpoint, storage, lowbit, narrow_experts)),
           weight_storage_(weight_plan_.bytes()), narrow_storage_(weight_plan_.narrow_bytes()),
           activations_(mini_resident_activation_elements(max_rows_)),
@@ -152,13 +154,13 @@ public:
           kv_backup_(mini_resident_max_kv_checkpoint_elements()), embeddings_(std::size_t{max_rows_} * kHiddenWidth),
           hidden_(embeddings_.span().size()), logits_(std::size_t{decode_rows_} * kLogitPitch),
           draft_taps_(capture_draft_taps ? MiniDSparkTapPlan::elements(max_positions) : 0U),
-          tape_rows_(std::min(kMaxVerifyRows, verify_rows) > 1U ? std::min(kMaxVerifyRows, verify_rows) : 0U),
+          tape_rows_(std::min(verify_limit_, verify_rows) > 1U ? std::min(verify_limit_, verify_rows) : 0U),
           convolution_tape_(std::size_t{tape_rows_} * layout_.convolution_row_elements()),
 #if !defined(__HIPCC__)
           token_ids_(max_rows_),
 #endif
           weights_(upload_weights(controller_one_plane, lowbit)), backend_(weights_, max_rows_, stream_.get(), packed_decode, step_graphs,
-                                                     admits_served_route(served_route), lowbit.arithmetic),
+                                                     admits_served_route(served_route), lowbit.arithmetic, verify_limit_),
           lowbit_timing_(std::move(lowbit.timing)), served_cli_route_(admits_served_route(served_route)),
           calibrated_decode_(lowbit.admitted != nullptr && lowbit.decode_only), greedy_(decode_rows_, kOutputVocabulary) {
 #if defined(__HIPCC__)
@@ -645,7 +647,7 @@ public:
             screened_graph_ = screened;
         }
         const auto before = backend_.window_graphs().instantiations();
-        const std::array<unsigned, kMaxVerifyRows> ids{};
+        const std::array<unsigned, kMiniWideVerifyRows> ids{};
         for (unsigned rows = 2U; rows <= max_verify_rows(); ++rows) {
             (void)forward_rows(ids.data(), rows, LogitRows::all);
             reset_slot(0U);
@@ -964,7 +966,7 @@ public:
         return {layout_, owner.planes(), owner.history(), owner.state().committed()};
     }
 
-    [[nodiscard]] unsigned max_verify_rows() const { return std::min(max_rows_, kMaxVerifyRows); }
+    [[nodiscard]] unsigned max_verify_rows() const { return std::min(max_rows_, verify_limit_); }
     // The DSpark tap rows are valid only up to the slot-0 frontier. A partial
     // verify commit replays the kept positions into the same slots.
     [[nodiscard]] std::span<const std::uint16_t> committed_taps() const {
@@ -1112,7 +1114,7 @@ public:
     // or more rows on this device; otherwise the effective level stays 1. Returns the effective level.
     unsigned set_verify_rows(unsigned level) {
 #if defined(__HIPCC__)
-        const bool effective = level != 0U && max_verify_rows() > 1U;
+        const bool effective = (level != 0U || verify_limit_ > kMaxVerifyRows) && max_verify_rows() > 1U;
         const bool lanes_pick = effective && level >= 2U && admit_lanes_pick();
         verify_lanes_pick_ = lanes_pick;
         // Served route (decode_slots_served): its cohort passes pick through the lanes form whenever the decoder has
@@ -1993,7 +1995,7 @@ private:
 #endif
     }
 
-    unsigned prefill_rows_, tail_rows_, decode_rows_, slot_capacity_, max_rows_;
+    unsigned prefill_rows_, tail_rows_, decode_rows_, slot_capacity_, verify_limit_, max_rows_;
     MiniSessionStatePlan layout_;
     MiniResidentWeightPlan weight_plan_;
     mini_gpu::StreamOwner stream_;
@@ -2035,7 +2037,8 @@ private:
     std::optional<mini_gpu::Buffer<float>> slot_tapes_;
 
     [[nodiscard]] std::uint64_t slot_tape_elements() const {
-        return slot_windows_ && verify_rows_ && envcfg::flag("STRIX_INKLING_SERVE_SLOT_TAPES", true)
+        const bool taped = verify_rows_ || (verify_limit_ > kMaxVerifyRows && tape_rows_ != 0U);
+        return slot_windows_ && taped && envcfg::flag("STRIX_INKLING_SERVE_SLOT_TAPES", true)
             ? std::uint64_t{max_verify_rows()} * layout_.convolution_row_elements() : 0U;
     }
 
@@ -2256,7 +2259,7 @@ private:
     std::uint64_t lanes_picks_{};     // multi-row picks through the lanes screened head (lanes_picks)
     std::uint64_t served_lane_passes_{};  // served cohort passes run in lane mode (mini_served_pass_lanes)
     std::uint64_t served_screened_passes_{};  // served passes picked by the screened lanes head
-    std::array<unsigned, kMaxVerifyRows> verify_ids_{}, verify_top_{};
+    std::array<unsigned, kMiniWideVerifyRows> verify_ids_{}, verify_top_{};
     std::unique_ptr<float, detail::MiniPinnedLogitsDeleter> staged_logits_;
     std::size_t staged_logits_size_{};
     unsigned last_logit_rows_{};

@@ -209,9 +209,13 @@ inline serve::CohortConfig mini_serve_scheduling(unsigned chunk, serve::PromptPi
 
 // A request can use the shared lane speculator at every admitted cohort size, with the model's per-regime row cap.
 inline serve::CohortConfig::LaneSpeculation mini_served_lane_speculation(bool windows, double probe_loss,
-                                                                      std::uint32_t lanes) {
+                                                                      std::uint32_t lanes,
+                                                                      std::uint32_t window_rows = kMiniMaxVerifyRows) {
     if (!windows) return {};
-    serve::CohortConfig::LaneSpeculation out{true, lanes, kMiniMaxVerifyRows, probe_loss, true, mini_served_draft_by_live()};
+    auto draft_by_live = mini_served_draft_by_live();
+    if (window_rows > kMiniMaxVerifyRows && !draft_by_live.empty())
+        draft_by_live.front() = window_rows - 1U;
+    serve::CohortConfig::LaneSpeculation out{true, lanes, window_rows, probe_loss, true, std::move(draft_by_live)};
     // Each speculating lane is a forward of its own (one staged window at a time): the shared decoder measures, per
     // live lane count, whether the lanes' windows or the cohort round emit more ids per ms.
     out.select_by_live = lanes > 1U;

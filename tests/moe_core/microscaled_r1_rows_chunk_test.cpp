@@ -138,6 +138,8 @@ bool check_rows_order(unsigned units, unsigned blocks, unsigned tile) {
 int main() {
     static_assert(r1::rows_chunk_cap(0U) == 0U && r1::rows_chunk_cap(5U) == 5U && r1::rows_chunk_cap(16U) == 16U &&
                   r1::rows_chunk_cap(17U) == r1::kMaxLaunchRows);
+    static_assert(r1::rows_chunk_cap(16U, true) == 16U && r1::rows_chunk_cap(17U, true) == 17U &&
+                  r1::rows_chunk_cap(32U, true) == 32U && r1::rows_chunk_cap(33U, true) == 32U);
     static_assert(r1::rows_chunk_count(16U, r1::kMaxLaunchRows) == 1U &&
                   r1::rows_chunk_count(17U, r1::kMaxLaunchRows) == 2U &&
                   r1::rows_chunk_size(17U, 16U, r1::kMaxLaunchRows) == 1U);

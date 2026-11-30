@@ -211,7 +211,8 @@ public:
 
     MiniResidentBackend(const MiniResidentWeights& weights, unsigned max_rows, mini_gpu::Stream stream,
                         bool packed_decode = false, bool step_graphs = default_step_graphs, bool cohort_rows = false,
-                        core::LowBitArithmetic lowbit_arithmetic = kMiniLowBitArithmetic)
+                        core::LowBitArithmetic lowbit_arithmetic = kMiniLowBitArithmetic,
+                        unsigned verify_limit = kMiniMaxVerifyRows)
         : weights_(weights), stream_(stream), max_rows_(checked_chunk_rows(max_rows)), packed_decode_(packed_decode),
           cohort_rows_(mini_packed_cohort_rows(kBackendHip, packed_decode, cohort_rows)),
           lowbit_arithmetic_(lowbit_arithmetic), step_graphs_(step_graphs),
@@ -232,7 +233,7 @@ public:
           // Packed decode keeps one route status per routed row: up to kMiniMaxVerifyRows verify rows, or, with packed
           // cohort rows (the served route lever; every packed CUDA decoder), a cohort decode pass of up to max_rows_ lanes.
           flags_((1U + (packed_decode ? (mini_packed_cohort_rows(kBackendHip, packed_decode, cohort_rows)
-                                             ? max_rows_ : std::min(max_rows_, kMiniMaxVerifyRows)) : 1U)) * kLogicalVisits),
+                                             ? max_rows_ : std::min(max_rows_, verify_limit)) : 1U)) * kLogicalVisits),
           zero_padding_(kHeadWidth) {
 #if !defined(__HIPCC__)
         if (const char* enable = strix::envcfg::text("STRIX_INKLING_K1BIND"); enable && std::string_view(enable) == "1") {
@@ -274,7 +275,8 @@ public:
     // The attention linears' backend (what attention() prepares with): the operand class the staged attention weights'
     // certificate declares, on this backend's stream and dense context. `planes_report` observes each dispatch.
     [[nodiscard]] detail::MiniPreparedCudaBackend attention_operand_backend(int* planes_report = nullptr) const {
-        return detail::mini_attention_backend(stream_, big_context_.get(), weights_.attention_certificate(), planes_report);
+        return detail::mini_attention_backend(stream_, dense_context(), weights_.attention_certificate(),
+                                              planes_report, nullptr, wide_short_rows());
     }
 #endif
 #if !defined(__HIPCC__)
@@ -470,7 +472,7 @@ public:
         // A dual image decodes on the low-bit copies at the receipt widths and verifies every window on them too: the
         // low-bit rows are bitwise per row across row counts, so a window's picks are the one-row decode's and a
         // speculating run keeps the low-bit target. Prompt chunks keep the BF16 image.
-        static_assert(kMiniMaxVerifyRows <= kMiniLowBitStepBand);
+        static_assert(kMiniWideVerifyRows <= kMiniLowBitStepBand);
         return (kind == MiniAppendKind::decode && mini_lowbit_receipt_width(rows)) || kind == MiniAppendKind::verify;
     }
     // The current chunk reads the compact roles (attention projections here, the head in the decoder).
@@ -729,7 +731,8 @@ public:
         check(enqueue_mini_hip_dense_rows(input, width, rows, projections, stream_));
 #else
         check(enqueue_mini_cuda_dense_rows(input, width, rows, projections, stream_,
-                                          cuda_core::DenseArith::mma3, big_context_.get()));
+                                          cuda_core::DenseArith::mma3, dense_context(),
+                                          core::Bf16Operand::fp32, nullptr, wide_short_rows()));
 #endif
     }
 
@@ -738,7 +741,7 @@ public:
     void dense(const float* input, unsigned width, unsigned rows, std::span<const Projection> projections,
                core::Bf16Operand operand) {
         check(enqueue_controller_dense(weights_.controller_certificate(), input, width, rows, projections, stream_,
-                                       big_context_.get(), operand).status);
+                                       dense_context(), operand, wide_short_rows()).status);
     }
 #endif
 
@@ -1538,13 +1541,13 @@ private:
         }
 #endif
         // Packed cohort rows (the HIP served route lever; every packed CUDA decoder, mini_packed_cohort_rows):
-        // launch_rows runs chunks of at most rows_chunk_cap(scratch rows) rows, so a pass of up to kMaxLaunchRows (16)
-        // rows is ONE launch when the activation scratch holds that many rows; row r keeps the bits of a one-row launch
+        // launch_rows limits each group to the activation scratch and the shared row policy. Each row keeps its one-row bits
         // (HIP and CUDA rows fixtures, mini_moe_device_fixture run_r1_rows; CUDA served lanes: cohort-lanes fixture).
         const auto scratch_rows = static_cast<unsigned>(
             std::min<std::size_t>(moe_bf16_.span().size() / (std::size_t{kExpertsPerToken} * kExpertWidth),
-                                  decode::kMaxLaunchRows));
-        if (cohort_rows_ && rows > 1U && scratch_rows != 0U) {
+                                  decode::kWideLaunchRows));
+        if ((cohort_rows_ || (route_.attention_rows == 1U && rows > decode::kMaxRows)) &&
+            rows > 1U && scratch_rows != 0U) {
             const decode::Args args{
                 matrices.data(), route.ids.data(), route.weights.data(), failure, input.data(), moe_bf16_.data(),
                 output.data(), kExperts, kHiddenWidth, kExpertWidth, kMlpGateSoftcap, kMlpUpSoftcap,
@@ -1619,6 +1622,15 @@ private:
             );
     }
 
+#if !defined(__HIPCC__)
+    // A packed decode pass keeps the short-row reduction even when the prefill workspace has a tall context.
+    [[nodiscard]] bool wide_short_rows() const noexcept {
+        return route_.packed_moe && chunk_rows_ > cuda_core::kMaxRows;
+    }
+    [[nodiscard]] cuda_core::BigCtx* dense_context() const noexcept {
+        return wide_short_rows() ? nullptr : big_context_.get();
+    }
+#endif
     static constexpr std::size_t route_elements(unsigned rows, unsigned tiles) {
         return std::size_t{rows} * (4U * kExpertsPerToken + 1U) + 2U * kExperts + 2U * tiles + 3U;
     }

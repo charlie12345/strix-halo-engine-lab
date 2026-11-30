@@ -119,7 +119,7 @@ void BatchForward::exchange_host(std::span<const std::byte> out,std::span<std::b
 // actual lead still owns grouped planning, commits, flush and publication order.
 struct BatchSpeculator::Slots {};
 struct BatchSpeculator::ParkedPlan {PlannedStep plan;};
-BatchSpeculator::BatchSpeculator(BatchForward& f,ds41::dspark::DeviceDrafter& d,std::uint32_t n,BatchSpecOptions o)
+BatchSpeculator::BatchSpeculator(BatchForward& f,ds41::dspark::DeviceDrafter* d,std::uint32_t n,BatchSpecOptions o)
     :target_(f),drafter_(d),options_(o),controller_(n),slots_(std::make_unique<Slots>()),owners_(n),in_step_(n),coop_pending_(n){}
 BatchSpeculator::~BatchSpeculator() = default;
 void BatchSpeculator::start(std::uint32_t s,std::span<const std::uint32_t>) {witness::record("spec start "+std::to_string(s));}

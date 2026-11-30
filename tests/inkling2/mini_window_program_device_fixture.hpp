@@ -163,7 +163,7 @@ inline std::unique_ptr<MiniResidentDecoder> window_decoder(const char* checkpoin
                                                           bool wide) {
     // The command line's single-session drafting decoder: packed decode, step graphs, verify windows with taps.
     // Enable the EXACT profile's projected bias and screened head as configure_mini_decoder does.
-    const unsigned max_rows = mini_verify_window_limit(wide, true, false);
+    const unsigned max_rows = mini_verify_limit(wide, true);
     auto decoder = std::make_unique<MiniResidentDecoder>(checkpoint, kWindowContext, kWindowChunk, true,
         MiniResidentBackend::default_step_graphs, weight::RoleStorage{}, max_rows, true, 1U, 0U, false, false,
         false, MiniLowBitRows{}, 0U, wide);
@@ -210,7 +210,7 @@ inline std::string window_ids(const std::vector<std::uint32_t>& ids) {
 
 inline int window_program_identity(const char* checkpoint, bool screened, std::string_view dspark = {},
                                    bool hybrid = false) {
-    const bool wide = mini_wide_verify_requested();
+    const bool wide = mini_verify_limit(true) == kMiniWideVerifyRows;  // STRIX_INKLING_VERIFY16
     auto eager_owner = window_decoder(checkpoint, false, screened, wide);
     auto program_owner = window_decoder(checkpoint, true, screened, wide);
     auto& eager = *eager_owner;
@@ -280,7 +280,7 @@ inline int window_program_identity(const char* checkpoint, bool screened, std::s
         for (unsigned row = 1; row < width; ++row) ids[row] = window_token(static_cast<unsigned>(trial) + 1U, row);
         const auto tag = "trial " + std::to_string(trial) + " K=" + std::to_string(width) + " pos=" +
                          std::to_string(position);
-        std::array<unsigned, MiniResidentDecoder::kMaxSupportedVerifyRows> top_eager{}, top_program{};
+        std::array<unsigned, kMiniWideVerifyRows> top_eager{}, top_program{};
         const auto run = [&](MiniResidentDecoder& decoder, std::span<unsigned> top) {
             const auto rows = decoder.forward_rows(ids.data(), width, MiniResidentDecoder::LogitRows::all);
             decoder.read_top(rows, width, top.data());

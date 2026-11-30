@@ -25,6 +25,16 @@ void require(bool passed, const char* detail) {
     if (!passed) throw std::runtime_error(detail);
 }
 
+// The legacy run identity: no governed row except the served CLI route, an enabled bit-changing builtin that the
+// fingerprint always mixes (an enabled builtin cannot opt out of fingerprinting).
+profile::Engine legacy_engine() {
+    const profile::Lever* route = nullptr;
+    for (const auto& row : mini::kMiniProfile.table)
+        if (row.name == mini::kMiniServedCliRoute) route = &row;
+    require(route != nullptr, "served route row");
+    return {"inkling2-mini", "", std::span<const profile::Lever>(route, 1), false, "inkling2-mini-turbo-v1"};
+}
+
 // The process-wide model preset switch strix-serve exports around its engine (restored on scope exit).
 struct PresetEnv {
     PresetEnv() { set("1"); }
@@ -158,7 +168,7 @@ void test_resolution() {
     require(!mini::mini_moe_w4a4(exact), "exact keeps the BF16 expert tile");
     require(exact.find(mini::kMiniMoeW4a4) != nullptr, "exact resolution carries the row");
     require(exact.qualification() == "qualified", "exact receipt");
-    const profile::Engine legacy{"inkling2-mini", "", {}, false, "inkling2-mini-turbo-v1"};
+    const profile::Engine legacy = legacy_engine();
     // The EXACT defaults (projected bias, screened head, prepared round fold, verify rows) are non-builtin effective values, so the
     // default fingerprint mixes them; with all explicitly 0 (their builtins, which the fingerprint omits) it is the legacy one.
     auto incumbent_inputs = inputs(profile::Name::standard);
@@ -538,7 +548,7 @@ void test_projected_bias() {
     // The default is the lever ON (a non-builtin effective value, so the fingerprint mixes it); the row declares no
     // engine identity variant, so the resolution stays the incumbent identity. An explicit 0 is the builtin, which the
     // fingerprint omits: the legacy run identity.
-    const profile::Engine legacy{"inkling2-mini", "", {}, false, "inkling2-mini-turbo-v1"};
+    const profile::Engine legacy = legacy_engine();
     const auto legacy_print = profile::resolve(legacy, in(profile::Name::standard, nullptr)).fingerprint();
     // The other EXACT defaults (the screened head, the round fold) are switched off too: non-builtin values as well.
     profile::Inputs both_off = in(profile::Name::standard, nullptr);
@@ -653,7 +663,7 @@ void test_verify_rows() {
             }
         }
     }
-    const profile::Engine legacy{"inkling2-mini", "", {}, false, "inkling2-mini-turbo-v1"};
+    const profile::Engine legacy = legacy_engine();
     profile::Inputs exact_off = in(profile::Name::standard, nullptr);  // the EXACT defaults off (their builtins)
     exact_off.env = [](const char* key) -> const char* {
         return std::strcmp(key, "STRIX_INK_ATTN_PROJECTED_BIAS") == 0 || std::strcmp(key, "STRIX_INK_SCREENED_HEAD") == 0 ||
@@ -853,7 +863,7 @@ void test_screened_head_row() {
         require(profile::resolve(mini::kMiniProfile, in(tier, "0")).fingerprint() != unset,
                 "an explicit 0 keeps the incumbent full head, a distinct run identity from the default");
     }
-    const profile::Engine legacy{"inkling2-mini", "", {}, false, "inkling2-mini-turbo-v1"};
+    const profile::Engine legacy = legacy_engine();
     profile::Inputs both_off = in(profile::Name::standard, nullptr);  // the other CUDA EXACT default off too
     both_off.env = [](const char* key) -> const char* {
         return std::strcmp(key, "STRIX_INK_ATTN_PROJECTED_BIAS") == 0 || std::strcmp(key, "STRIX_INK_SCREENED_HEAD") == 0 ||
@@ -973,7 +983,7 @@ void test_served_route() {
         if (row.name == mini::kMiniServedCliRoute) lever = &row;
     require(lever != nullptr && lever->name == "inkling2-mini-served-cli-route@1" &&
                 lever->env == "STRIX_INK_SERVED_CLI_ROUTE" && lever->builtin == "1" && lever->off == "0" &&
-                lever->kind == profile::Kind::bit_changing && lever->omit_builtin_fingerprint,
+                lever->kind == profile::Kind::bit_changing && !lever->omit_builtin_fingerprint,
             "served route row identity");
     for (const auto tier : {profile::Name::standard, profile::Name::fast, profile::Name::turbo}) {
         require(lever->value[static_cast<unsigned>(tier)].empty() && !lever->ready[static_cast<unsigned>(tier)],

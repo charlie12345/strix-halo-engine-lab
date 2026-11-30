@@ -7617,3 +7617,21 @@ Verify windows and cohort passes keep their lanes path.
 - **Off switch:** `STRIX_INKLING_DECODE_SPLIT=0`
 - **Measured gain:** RTX PRO 6000, one binary, 255 decode tokens, no speculation: code 98.1 / 97.6 -> 113.6 / 114.7 tok/s (1.16x / 1.17x), prose 102.5 -> 115.1 (1.12x); block drafter code 162.6 -> 161.2 (verify windows unchanged), prose 97.5 -> 110.1 (1.13x); explicit off vs on: 2,737 positions 89.4 -> 113.9 (1.27x), 8,473 positions 79.2 / 79.5 -> 112.1 / 111.5 (1.42x / 1.40x)
 - **Preconditions:** CUDA sm_120 build with the step program, resident one-row decode at position >= 256, FAST or TURBO, a regime inside the kMiniLadder band row (one lane, 734..8,473 resident positions)
+
+## Experimental shared attention and expert candidates
+
+Each switch below defaults to `0`. Restart the process when changing a
+switch. The candidates need native correctness and timing evidence before
+automatic selection.
+
+| Switch | Candidate | Admission |
+| --- | --- | --- |
+| `STRIX_DS41_CUDA_ATTN_FP16_RESIDUAL` | `ds41-attn-f16-query-residual-v1` (FAST) | CUDA DeepSeek FAST FP16 attention |
+| `STRIX_DS41_HIP_ATTN_FP16_RESIDUAL` | `ds41-attn-f16-query-residual-v1` (FAST) | HIP DeepSeek FAST banded FP16 WMMA attention |
+| `STRIX_DS41_CUDA_INDEX_BF16`, `STRIX_DS41_HIP_INDEX_BF16` | `ds41-index-bf16-tensor-v1` (FAST) | Eligible DeepSeek FAST prefill index rows with no candidate mask |
+| `STRIX_CUDA_ENGRAM_BF16` | `engram-bf16-tensor-v1` (FAST) | CUDA DeepSeek FAST prefill with at least 16 Engram rows |
+| `STRIX_CUDA_ENGRAM_PDL` | Ordered Engram lane-dot chain | CUDA PDL-capable image and the ordered projection route |
+| `STRIX_CUDA_MOE_NATIVE_MXFP8` | `grouped-mxfp8-w8a8-f32-v1` (FAST) | Native CUDA image, FAST grouped MoE and at least 32 rows on an MXFP8 layer |
+| `STRIX_CUDA_MOE_NVFP4_ROWS64` | 64-row W4A4 tile | Native CUDA W4A4 with an eligible row bound or mean and the incumbent tile request |
+| `STRIX_CPU_EXPERT_ATOMIC_DOORBELL` | Atomic generation wait in the expert pool | CPU routed expert executor |
+| `STRIX_CPU_EXPERT_READ_AHEAD` | Bounded cache hints from recent expert misses | CUDA tiered host-expert service |

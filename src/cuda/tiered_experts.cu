@@ -1,11 +1,10 @@
 // Tiered expert residency, CUDA side. See include/strix/cuda/tiered_experts.hpp for the protocol.
 #include "strix/cuda/tiered_experts.hpp"
 #include "strix/env_flags.hpp"
-
-#include <array>
 #include "strix/residency/expert_residency.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstring>
 #include <stdexcept>
@@ -275,7 +274,7 @@ void TierWorker::loop() {
         std::array<std::uint32_t, max_hints> experts{};
         std::size_t count = 0;
     };
-    const bool prefetch = strix::env_flag_default_off("STRIX_CPU_EXPERT_READ_AHEAD");
+    const bool prefetch = !layers_.empty() && strix::env_flag_default_off("STRIX_CPU_EXPERT_READ_AHEAD");
     std::vector<Hints> history(prefetch ? layers_.size() : 0U);
     std::vector<std::uint32_t> counts(prefetch ? lay.experts : 0U);
     std::size_t hint_layer = 0, hint_index = max_hints;

@@ -65,10 +65,10 @@ struct Lane {
     std::vector<float> tape;
     session::KvStore::RowAppendState<Plan> state{kPlan, {keys, values}, history};
     unsigned replays = 0;
-    // Window program gate (RowAppendState::append offers a taped staged window to try_window_graph). 1: the backend
+    // Window program gate (RowAppendState::append offers every staged window to try_window_graph with its tape mode). 1: the backend
     // runs the window (a program replay, here the same work); otherwise it declines and the work runs eagerly.
     int window_mode = 0;
-    unsigned window_offers = 0, window_runs = 0;
+    unsigned window_offers = 0, window_runs = 0, window_untaped_offers = 0;
 
     template <class T>
     void copy(std::span<const T> from, std::span<T> to) {
@@ -80,7 +80,7 @@ struct Lane {
     template <class Work>
     bool try_window_graph(session::KvAppendChunk, Work& work, bool taped) {
         ++window_offers;
-        check(taped, "only a taped staged window is offered");
+        if (!taped) ++window_untaped_offers;
         check(std::equal(history.begin(), history.end(), history_backup.begin()), "checkpoint taken before the offer");
         if (window_mode != 1) return false;
         work();
@@ -168,7 +168,7 @@ void tape_equals_replay(unsigned prefix, unsigned rows, unsigned keep, bool expe
     check(taped.history == replayed.history, "next append equal");
 }
 
-// A taped staged window is offered to the backend's window program after its checkpoints; a run window publishes
+// A staged window is offered (with its tape mode) to the backend's window program after its checkpoints; a run window publishes
 // exactly what the eager window publishes (taped partial commits, no replay); other appends are never offered.
 void window_program_gate() {
     for (const int mode : {0, 1}) {
@@ -195,7 +195,7 @@ void window_program_gate() {
     untaped.window_mode = 1;
     untaped.append(2, false);
     untaped.append(3, true);
-    check(untaped.window_offers == 0U, "an untaped staged window is not offered");
+    check(untaped.window_offers == 1U && untaped.window_untaped_offers == 1U, "an untaped staged window is offered with taped=false");
     untaped.commit(3);
 }
 

@@ -1396,7 +1396,12 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
         strings.insert(strings.end(), {"--slots", "1", "--family-inspect"});
         const auto one_rc = run({}, one, one_error);
         strings.resize(strings.size() - 3U);
-        require(one_rc == 0 && !created && one.str().find("weight_status pending-device") != std::string::npos,
+        // A one-slot instance whose whole extent lies below the SP4 decode bands (175 positions, kMiniLadder) can
+        // never select the governed pack: nothing is deferred and the BF16 default is reported.
+        const bool below_bands = shape.context && *shape.context < 175U;
+        require(one_rc == 0 && !created &&
+                    one.str().find(below_bands ? "weight_storage plain.bf16@1 weight_status pending"
+                                               : "weight_status pending-device") != std::string::npos,
                 "one-slot FAST inspection defers governed pack admission to the native load");
     };
     inspect();

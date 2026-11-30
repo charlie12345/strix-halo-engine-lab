@@ -241,8 +241,10 @@ void model_presets(const fs::path& data, const ExecutableExists& exists) {
             if (entry.family == "ernie") {
                 require(exact.levers == Name::standard && implicit.levers == Name::standard,
                         "ERNIE inventory resolves EXACT");
-                refuses([&] { (void)profile::resolve_model_preset(description, Name::fast, backend); }, "missing presets.fast");
-                refuses([&] { (void)profile::resolve_model_preset(description, Name::turbo, backend); }, "missing presets.turbo");
+                // 3c0eef1101 binds ERNIE to the shared resolver: FAST and TURBO are declared presets, EXACT stays the default.
+                require(profile::resolve_model_preset(description, Name::fast, backend).levers == Name::fast &&
+                            profile::resolve_model_preset(description, Name::turbo, backend).levers == Name::turbo,
+                        "ERNIE declares FAST and TURBO presets");
                 continue;
             }
             const auto fast = profile::resolve_model_preset(description, Name::fast, backend);

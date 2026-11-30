@@ -907,7 +907,10 @@ int run(int argc, char** argv) {
                              dump_path.empty() && !timing;
     if ((spec_on || rows_prompt) && o.verify_rows == 0U) o.verify_rows = hr::kMaxVerifyRows;
     if (rows_prompt) prompt_vrows = std::min(prompt_vrows, o.verify_rows);
-    o.nextn = o.nextn || (spec_on && strix::hy4::draft_data::mtp && spec_run.block_in_pack && dfly_arm != "only");
+    // The next-token workspace also holds the prompt hidden rows (Forward::set_prompt_hidden) that the DFly2 source reads, so
+    // `--dfly-arm only` keeps it (without it the prompt pass throws "prompt hidden rows need ForwardOptions::nextn"); only
+    // the MTP source itself is skipped for that arm.
+    o.nextn = o.nextn || (spec_on && strix::hy4::draft_data::mtp && spec_run.block_in_pack);
     std::cout << "decode " << (spec_on ? "speculative (verify rows emit the greedy ids)" : "plain steps")
               << " [" << spec_decision.source
               << (spec_decision.enabled && !spec_on ? (gen <= 1U ? ", one id" : ", context holds no verify pass") : "") << "]"

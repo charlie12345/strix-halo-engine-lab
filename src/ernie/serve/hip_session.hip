@@ -87,8 +87,7 @@ SessionAssets load_local_service(const Options& options) {
         }
     }
     assets.leader.abort = [resident] { resident->abort(); };
-    std::printf("ernie rank 0 ready world 1 context %u slots %u device GiB=%.2f
-", context, options.slots,
+    std::printf("ernie rank 0 ready world 1 context %u slots %u device GiB=%.2f\n", context, options.slots,
                 resident->device_gib());
     std::fflush(stdout);
     return assets;

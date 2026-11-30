@@ -1,8 +1,13 @@
 #include "strix/env_flags.hpp"
+#include "strix/numeric/f16_bits.hpp"
 #include "strix/q6p_registry.hpp"
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
+#include <thread>
+#include <vector>
 #include <filesystem>
 #include <map>
 #include <stdexcept>
@@ -141,6 +146,95 @@ void to_q8_0(const unsigned char* q6, std::uint64_t rows, std::uint64_t cols, un
                 block[2U + e] = static_cast<unsigned char>(static_cast<signed char>(static_cast<int>(lo | hi << 4U) - 32));
             }
         }
+}
+
+namespace {
+// One Q8_0 block -> one Q8_0 block with codes in [-32, 31] (requantize_q8_0_q6p32's rule).
+void requant_block(const unsigned char* in, unsigned char* out, RequantStats& stats) {
+    namespace fb = ::strix::numeric::f16_bits;
+    std::memcpy(out, in, 34U);
+    std::uint16_t bits = 0;
+    std::memcpy(&bits, in, 2U);
+    const double d = static_cast<double>(fb::f16_bits_to_f32(bits));
+    int amax = 0;
+    bool fits = true;
+    double value[32];
+    for (unsigned e = 0; e < 32U; ++e) {
+        const int q = static_cast<signed char>(in[2U + e]);
+        fits = fits && q >= -32 && q <= 31;
+        amax = std::max(amax, q < 0 ? -q : q);
+        value[e] = d * q;
+        stats.energy += value[e] * value[e];
+    }
+    ++stats.blocks;
+    if (fits) {
+        ++stats.exact_blocks;
+        return;
+    }
+    double best = 0.0;
+    bool found = false;
+    signed char codes[32]{};
+    for (const double k : requant_steps) {
+        const std::uint16_t s = fb::f32_to_f16_bits(static_cast<float>(d * amax / k));
+        const double ds = static_cast<double>(fb::f16_bits_to_f32(s));
+        if (ds == 0.0 || !std::isfinite(ds)) continue;
+        double error = 0.0;
+        signed char trial[32];
+        for (unsigned e = 0; e < 32U; ++e) {
+            const long c = std::clamp(std::lround(value[e] / ds), -32L, 31L);
+            trial[e] = static_cast<signed char>(c);
+            const double diff = value[e] - ds * static_cast<double>(c);
+            error += diff * diff;
+        }
+        if (!found || error < best) {
+            found = true;
+            best = error;
+            std::memcpy(codes, trial, 32U);
+            std::memcpy(out, &s, 2U);
+        }
+    }
+    if (!found) {  // zero (or non-finite) scale: the values are d * 0 whatever the codes; keep the scale, zero codes
+        for (unsigned e = 0; e < 32U; ++e) best += value[e] * value[e];
+    }
+    std::memcpy(out + 2U, codes, 32U);
+    stats.error += best;
+}
+}  // namespace
+
+RequantStats requantize_q8_0_q6p32(const unsigned char* q8, std::uint64_t rows, std::uint64_t cols, unsigned char* out,
+                                   unsigned threads) {
+    if (cols % 32U != 0U) throw std::invalid_argument("q6p requantize: width is not a multiple of 32");
+    constexpr std::uint64_t kChunk = 64U;  // rows per work item; statistics are summed in chunk order
+    const std::uint64_t blocks = cols / 32U, chunks = (rows + kChunk - 1U) / kChunk;
+    std::vector<RequantStats> parts(chunks);
+    std::atomic<std::uint64_t> next{0};
+    std::atomic<bool> ok{true};
+    const auto work = [&] {
+        std::vector<unsigned char> local(kChunk * blocks * 34U);
+        for (std::uint64_t c = next++; c < chunks; c = next++) {
+            const std::uint64_t r0 = c * kChunk, n = std::min(kChunk, rows - r0);
+            for (std::uint64_t i = 0; i < n * blocks; ++i)
+                requant_block(q8 + (r0 * blocks + i) * 34U, local.data() + i * 34U, parts[c]);
+            if (!to_q6p32(local.data(), n, cols, out + r0 * blocks * 26U)) ok = false;
+        }
+    };
+    if (threads == 0U) threads = std::min(16U, std::max(1U, std::thread::hardware_concurrency()));
+    threads = static_cast<unsigned>(std::min<std::uint64_t>(threads, std::max<std::uint64_t>(chunks, 1U)));
+    if (threads <= 1U) work();
+    else {
+        std::vector<std::thread> pool;
+        for (unsigned t = 0; t < threads; ++t) pool.emplace_back(work);
+        for (auto& t : pool) t.join();
+    }
+    if (!ok) throw std::logic_error("q6p requantize: a requantized code left [-32, 31]");
+    RequantStats total;
+    for (const auto& p : parts) {
+        total.blocks += p.blocks;
+        total.exact_blocks += p.exact_blocks;
+        total.error += p.error;
+        total.energy += p.energy;
+    }
+    return total;
 }
 
 namespace iu4 {

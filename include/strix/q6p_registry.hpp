@@ -68,6 +68,19 @@ bool derived_content_admitted(const unsigned char* identity) noexcept;
 bool to_q6p32(const unsigned char* q8, std::uint64_t rows, std::uint64_t cols, unsigned char* out);
 void to_q8_0(const unsigned char* q6, std::uint64_t rows, std::uint64_t cols, unsigned char* out);
 
+// Lossy 6-bit copy of a full-range Q8_0 tensor (FAST / TURBO decode copies; gated per model): writes the Q6P32 form
+// (q6p32_bytes(rows, cols) bytes) of a Q8_0 tensor whose codes lie in [-32, 31]. A block whose codes already fit keeps
+// its scale and codes (exact); any other block takes, among the FP16 scales d * amax / k for k in requant_steps, the one
+// with the least squared error over the block's values d * q (codes round-half-away of d * q / d', clamped to [-32, 31];
+// first candidate wins ties). Same bytes on every host and thread count. threads = 0: hardware concurrency, at most 16.
+inline constexpr double requant_steps[] = {32.0, 31.5, 31.0, 30.0, 29.0};
+struct RequantStats {
+    std::uint64_t blocks = 0, exact_blocks = 0;
+    double error = 0.0, energy = 0.0;  // sum of (d q - d' q')^2 and of (d q)^2 over every weight
+};
+RequantStats requantize_q8_0_q6p32(const unsigned char* q8, std::uint64_t rows, std::uint64_t cols, unsigned char* out,
+                                   unsigned threads = 0U);
+
 // TURBO+ onfly INT4 g64 copies (core/iu4_onfly.hpp) of Q8_0 dense tensors, kept beside the Q6P32 map so a tensor can
 // hold both (a Q6P32 copy still serves the sites that are not INT4-eligible). base = packed nibbles
 // (packed_bytes(padded rows, cols)), FP16 scales follow at base + packed_bytes; rows = real outputs.

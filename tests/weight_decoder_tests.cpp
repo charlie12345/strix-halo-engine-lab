@@ -9,6 +9,7 @@
 #include "strix/ggml_dequant.hpp"
 #include "strix/iq4_nl.hpp"
 #include "strix/kv_storage.hpp"
+#include "strix/numeric/f16_bits.hpp"
 #include "strix/q6p_registry.hpp"
 #include "strix/weight/formats/ggml.hpp"
 #include "strix/weight/formats/microscaled.hpp"
@@ -19,6 +20,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstring>
 #include <iostream>
 #include <stdexcept>
@@ -568,6 +570,62 @@ template <F... Formats>
 void fixed() {
     (fixed_blocks<Formats>(), ...);
 }
+
+// q6p::requantize_q8_0_q6p32 (lossy 6-bit decode copies): blocks that fit stay exact, every code lands in [-32, 31],
+// the chosen scale is never worse than the k = 31 rule, the error per weight stays under one 6-bit step, a zero scale
+// decodes to zeros, and the bytes do not depend on the thread count.
+void q6_requant() {
+    namespace fb = ::strix::numeric::f16_bits;
+    constexpr unsigned rows = 131, width = 96, groups = width / 32;
+    std::vector<std::uint8_t> q8(std::size_t{rows} * groups * 34U);
+    std::uint32_t seed = 12345U;
+    for (unsigned b = 0; b < rows * groups; ++b) {
+        auto* dest = q8.data() + std::size_t{b} * 34U;
+        const unsigned kind = b % 5U;  // 0: fits [-32, 31]; 1: zero scale, full range; 2-4: full range
+        store_half(dest, kind == 1U ? std::uint16_t{0} : static_cast<std::uint16_t>(0x1c00U + (b * 37U) % 0x0c00U));
+        for (unsigned i = 0; i < 32U; ++i) {
+            seed = seed * 1664525U + 1013904223U;
+            const int span = kind == 0U ? 64 : 255;
+            dest[2 + i] = std::bit_cast<std::uint8_t>(static_cast<std::int8_t>(static_cast<int>(seed >> 8U) % span - (span == 64 ? 32 : 127)));
+        }
+    }
+    std::vector<std::uint8_t> one(q6p::q6p32_bytes(rows, width)), many(one.size()), back(q8.size());
+    const auto s1 = q6p::requantize_q8_0_q6p32(q8.data(), rows, width, one.data(), 1U);
+    const auto s3 = q6p::requantize_q8_0_q6p32(q8.data(), rows, width, many.data(), 3U);
+    check(one == many && s1.error == s3.error && s1.exact_blocks == s3.exact_blocks, "q6 requantize depends on threads");
+    check(s1.blocks == rows * groups && s1.exact_blocks == (rows * groups + 4U) / 5U, "q6 requantize block counts");
+    check(s1.error > 0.0 && s1.error < 2e-3 * s1.energy, "q6 requantize relative error");
+    q6p::to_q8_0(one.data(), rows, width, back.data());
+    const auto half = [](const std::uint8_t* p) { return fb::f16_bits_to_f32(static_cast<std::uint16_t>(p[0] | p[1] << 8)); };
+    for (unsigned b = 0; b < rows * groups; ++b) {
+        const auto* in = q8.data() + std::size_t{b} * 34U;
+        const auto* out = back.data() + std::size_t{b} * 34U;
+        if (b % 5U == 0U) {
+            check(std::memcmp(in, out, 34U) == 0, "q6 requantize changed a block that fits");
+            continue;
+        }
+        const double d = half(in), ds = half(out);
+        int amax = 0;
+        for (unsigned i = 0; i < 32U; ++i) amax = std::max(amax, std::abs(static_cast<int>(std::bit_cast<std::int8_t>(in[2 + i]))));
+        double error = 0.0, rule31 = 0.0;
+        const double d31 = fb::f16_bits_to_f32(fb::f32_to_f16_bits(static_cast<float>(d * amax / 31.0)));
+        for (unsigned i = 0; i < 32U; ++i) {
+            const int q = std::bit_cast<std::int8_t>(in[2 + i]), c = std::bit_cast<std::int8_t>(out[2 + i]);
+            check(c >= -32 && c <= 31, "q6 requantize code out of range");
+            const double v = d * q, e = v - ds * c;
+            error += e * e;
+            check(std::abs(e) <= d * amax / 28.0 + 1e-12, "q6 requantize error above one 6-bit step");
+            if (d31 > 0.0) {
+                const double r = v - d31 * static_cast<double>(std::clamp(std::lround(v / d31), -32L, 31L));
+                rule31 += r * r;
+            }
+        }
+        if (b % 5U == 1U) check(error == 0.0, "q6 requantize zero scale must decode to zeros");
+        else check(error <= rule31 * (1.0 + 1e-12), "q6 requantize scale worse than the k = 31 rule");
+    }
+    std::cout << "q6 requantize: " << s1.blocks << " blocks, " << s1.exact_blocks << " exact, relative error "
+              << s1.error / s1.energy << "\n";
+}
 } // namespace
 
 int main() {
@@ -589,6 +647,7 @@ int main() {
         }
         packed<F::q6p32>(ds41::PackedLayout::interleaved);
         iu4_image();
+        q6_requant();
         channels<F::int8_channel>();
         channels<F::w4a8_grouped>();
         channels<F::w4a8_grouped>(true);

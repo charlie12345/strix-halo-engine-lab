@@ -428,12 +428,15 @@ void receive_value(Transport& link, T& value) { link.receive(std::as_writable_by
 // One two-stage prefill over a transport: builds the seam pair::Pipe (role = the stage, validator over the identity,
 // window count and cut), runs prefill() and joins the pipe before returning, so the transport serves the session
 // messages again. `staging` (optional) returns the engine's seam staging; `abort_reason` goes to link.abort when the
-// transport has one.
+// transport has one. `checksum` (optional): the piece CRC32C of the seam (empty = SeamCrc, the bytewise table: ~0.6 GB/s
+// on gfx1151 nodes, the seam's bottleneck for wide rows; Inkling 2 Mini 32K, 453 MB windows: 730 ms CRC vs 185 ms wire
+// per window on each side). A binder passes its hardware CRC32C (dist::crc32c), as for the relay.
 template <class Transport>
 PrefillStats prefill_two_stage(const Placement& p, std::span<const std::uint32_t> prompt, std::uint32_t width,
                                std::uint64_t identity, Transport& link, const StageOps& ops, PipeOptions options,
                                std::function<std::shared_ptr<PipeStaging>()> staging = {},
-                               std::string abort_reason = "layer pipeline: prefill pipe failed", std::uint32_t tail_rows = 0) {
+                               std::string abort_reason = "layer pipeline: prefill pipe failed", std::uint32_t tail_rows = 0,
+                               Pipe::Checksum checksum = {}) {
     p.check();
     if (p.stages() != 2U) throw std::invalid_argument("layer pipeline: prefill_two_stage needs two stages");
     const auto count = windows(prompt.size(), width, tail_rows).size();
@@ -444,7 +447,7 @@ PrefillStats prefill_two_stage(const Placement& p, std::span<const std::uint32_t
         [&link, abort_reason] {
             if constexpr (requires { link.abort(std::string{}); }) link.abort(abort_reason);
         },
-        std::move(options), std::move(staging));
+        std::move(options), std::move(staging), std::move(checksum));
     return prefill(p, prompt, width, identity, p.embeds() ? nullptr : pipe.get(), p.head() ? nullptr : pipe.get(), ops,
                    tail_rows);
 }

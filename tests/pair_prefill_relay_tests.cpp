@@ -179,6 +179,7 @@ void prefill_relay_two_ranks(bool mismatch) {
     std::array<std::uint32_t, 2> tokens{}, forwards{};
     std::array<std::vector<std::uint32_t>, 2> window_rows;
     std::array<std::array<float, L>, 2> state{};
+    std::array<unsigned, 2> seam_checksums{};   // binder checksum calls on seam pieces (payload > one relay float)
     std::array<std::exception_ptr, 2> errors{};
     {
         std::array<std::jthread, 2> threads;
@@ -220,6 +221,12 @@ void prefill_relay_two_ranks(bool mismatch) {
                         std::memcpy(&state[rank][l], b.data(), sizeof(float));
                     };
                     relay.layer_bytes = [](std::uint32_t) { return std::uint64_t{sizeof(float)}; };
+                    relay.checksum = [&seam_checksums, rank](std::span<const std::byte> b) {
+                        if (b.size() > sizeof(float)) ++seam_checksums[rank];
+                        strix::pair::SeamCrc c;
+                        c.update(b);
+                        return c.value();
+                    };
                     const std::string assets(64U, rank == 1U && mismatch ? 'b' : 'a');
                     const auto r = layers::prefill_relay(place, rank, 1U, prompt, spec, tail, assets, "fake-fp32", link, ops,
                                                          relay);
@@ -236,6 +243,8 @@ void prefill_relay_two_ranks(bool mismatch) {
     for (const auto& e : errors)
         if (e) { try { std::rethrow_exception(e); } catch (const std::exception& x) { std::fprintf(stderr, "rank error: %s\n", x.what()); } ++failures; return; }
     check(window_rows[0] == std::vector<std::uint32_t>{3U, 4U} && window_rows[1] == window_rows[0], "tail windows");
+    // The seam pipe takes the binder's checksum (prefill_two_stage -> Pipe), not only the relay: one piece per window.
+    check(seam_checksums[0] == 2U && seam_checksums[1] == 2U, "seam pieces use the binder checksum");
     check(tokens[1] == static_cast<std::uint32_t>(ref_last) && tokens[0] == 0U, "decoder first token");
     check(std::memcmp(state[1].data(), ref_state.data(), sizeof(ref_state)) == 0, "decoder state != one-rank state");
 }

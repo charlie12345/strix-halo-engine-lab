@@ -64,7 +64,7 @@
 {"include/strix/session/kv.hpp", 0x9935ab6854f31fb5ULL},
 {"include/strix/session/kv_block_pool.hpp", 0x39d17c61eab16c6cULL},
 {"include/strix/session/kv_capacity.hpp", 0xacf767483e7cdf4aULL},
-{"include/strix/session/kv_form_matrix.hpp", 0x9265d43a18bb0eceULL},
+{"include/strix/session/kv_form_matrix.hpp", 0xd3308503dbde545aULL},
 {"include/strix/session/kv_page_plan.hpp", 0xe10cac12e436c6e1ULL},
 {"include/strix/session/kv_pages.hpp", 0x3208b4dc2cd767d8ULL},
 {"include/strix/session/kv_precision.hpp", 0xd5a83f18c0bc0744ULL},

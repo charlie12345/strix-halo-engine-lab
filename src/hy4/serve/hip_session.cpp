@@ -54,6 +54,7 @@ public:
 
     void prefill(std::uint32_t, std::span<const std::uint32_t> tokens, bool first) override {
         if (!first) throw std::logic_error("Hy4 requires a whole-prompt prefill");
+        prompt_tokens_ = tokens.size();
         forward_.sync();
         forward_.reset();
         auto* feed = feed_ ? static_cast<rows::PromptFeed*>(&*feed_)
@@ -102,7 +103,10 @@ public:
         auto block = rows::block_arm(dfly_->chain(), dfly_->chain().policy(), block_prices,
             [this](std::uint64_t position, std::uint32_t width) { return forward_.dfly_room(position, width); },
             mtp_.has_value());
-        if (mtp_) return {{&mtp_->chain(), "mtp"}, std::move(block)};
+        if (mtp_) {
+            auto arms = rows::ordered_arms({&mtp_->chain(), "mtp"}, std::move(block), prompt_tokens_, false);
+            return {std::move(arms[0]), std::move(arms[1])};
+        }
         return {block, rows::block_lookup_fallback(block)};
     }
     void tune_lane_speculation(spec::BlockConfig& config) const override {
@@ -122,6 +126,7 @@ private:
     std::optional<rows::RowsTarget<hb::Forward>> target_;
     rows::SpecOptions prices_;
     std::vector<std::uint32_t> greedy_;
+    std::uint64_t prompt_tokens_ = 0;
     std::uint32_t anchor_ = 0;
 };
 

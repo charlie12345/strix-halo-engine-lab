@@ -1,4 +1,5 @@
 #include "strix/profile/model_preset.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/turbo.hpp"
 
 #include <algorithm>
@@ -256,7 +257,7 @@ void ModelPreset::append_options(std::vector<std::string>& args) const {
              {std::tuple<std::string_view, const char*, const std::string&>{"--turbo-onfly-groups",
                                                                              "STRIX_TURBO_ONFLY_GROUPS", weights_groups},
               {"--turbo-onfly-keep-layers", "STRIX_TURBO_ONFLY_KEEP_LAYERS", weights_keep_layers}}) {
-            const char* set = std::getenv(env);
+            const char* set = strix::envcfg::lookup_unrecorded(env);
             if (value.empty() || has(option) || (set && *set)) continue;
             args.emplace_back(option);
             args.push_back(value);

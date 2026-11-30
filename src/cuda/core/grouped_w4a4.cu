@@ -2,10 +2,86 @@
 
 #include "arch/sm120/grouped_w4a4.cuh"
 #include "../arch/native_nvfp4.hpp"
+#include "strix/env_flags.hpp"
+
+#include <cuda_fp8.h>
 
 namespace strix::cuda::core::grouped_w4a4 {
 namespace {
 namespace contract = ::strix::moe_core::grouped_w4a4;
+
+namespace mx = ::strix::moe_core::grouped_mxfp8;
+namespace packed = ::strix::weight::microscaled;
+
+__device__ __forceinline__ unsigned quantize_four(const float* x, float inv) {
+    const auto code = [inv](float a) {
+        return isfinite(a) ? static_cast<unsigned>(__nv_cvt_float_to_fp8(a * inv, __NV_SATFINITE, __NV_E4M3)) : 0x7FU;
+    };
+    return code(x[0]) | (code(x[1]) << 8U) | (code(x[2]) << 16U) | (code(x[3]) << 24U);
+}
+
+// Four warps share a 16-output weight panel and own disjoint groups of eight
+// routed rows. A quad packs one K32 activation group on the fly.
+__global__ void __launch_bounds__(128) mxfp8_projection(::strix::moe_core::grouped_microscaled::Args a) {
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
+    if ((a.failure && *a.failure != 0U) || (a.tile_count && blockIdx.z >= *a.tile_count)) return;
+    const auto tile = a.tiles[blockIdx.z];
+    const unsigned rr = blockIdx.y * mx::kRows + (threadIdx.x / 32U) * 8U;
+    if (rr >= tile.rows) return;
+    const unsigned lane = threadIdx.x % 32U, g = lane / 4U, t = lane % 4U, o = blockIdx.x * mx::kOutputs;
+    const auto row0 = packed::physical_row(tile.weights.row_order, tile.weights.rows, o + g);
+    const auto row1 = packed::physical_row(tile.weights.row_order, tile.weights.rows, o + g + 8U);
+    const auto* code0 = tile.weights.codes + row0 * a.inputs;
+    const auto* code1 = tile.weights.codes + row1 * a.inputs;
+    const auto* scale0 = tile.weights.block_scales + row0 * (a.inputs / mx::kGroup);
+    const auto* scale1 = tile.weights.block_scales + row1 * (a.inputs / mx::kGroup);
+    const auto* input = rr + g < tile.rows ? tile.input + std::size_t{rr + g} * tile.input_row : nullptr;
+    float c[4] = {};
+    for (unsigned k = 0; k < a.inputs; k += mx::kGroup) {
+        float x[8] = {};
+        if (input) {
+#pragma unroll
+            for (unsigned j = 0; j < 4U; ++j) {
+                x[j] = __uint_as_float(unsigned(input[k + 4U * t + j]) << 16U);
+                x[j + 4U] = __uint_as_float(unsigned(input[k + 16U + 4U * t + j]) << 16U);
+            }
+        }
+        float amax = 0.0F;
+#pragma unroll
+        for (unsigned j = 0; j < 8U; ++j)
+            if (isfinite(x[j])) amax = fmaxf(amax, fabsf(x[j]));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffU, amax, 1));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffU, amax, 2));
+        const int exp = mx::activation_exponent(amax);
+        const float inv = ::strix::weight::scalar_float::pow2f(-exp);
+        const unsigned b0 = quantize_four(x, inv), b1 = quantize_four(x + 4, inv);
+        const unsigned a0 = *reinterpret_cast<const unsigned*>(code0 + k + 4U * t);
+        const unsigned a1 = *reinterpret_cast<const unsigned*>(code1 + k + 4U * t);
+        const unsigned a2 = *reinterpret_cast<const unsigned*>(code0 + k + 16U + 4U * t);
+        const unsigned a3 = *reinterpret_cast<const unsigned*>(code1 + k + 16U + 4U * t);
+        // With selector {0,0}, the first two lanes of a quad supply the
+        // row scales g and g+8. The first lane supplies column g's scale.
+        const unsigned sa = (t & 1U) ? scale1[k / mx::kGroup] : scale0[k / mx::kGroup];
+        const unsigned sb = static_cast<unsigned>(exp + 127);
+        asm volatile(
+            "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {0,0}, %11, {0,0};"
+            : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+            : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sa), "r"(sb));
+    }
+    for (unsigned i = 0; i < 2U; ++i) {
+        const unsigned row = rr + 2U * t + i;
+        if (row < tile.rows) {
+            float* dst = tile.output + std::size_t{row} * tile.output_row + o + g;
+            dst[0] = c[i]; dst[8] = c[i + 2U];
+        }
+    }
+#else
+    (void)a;
+    asm volatile("trap;");
+#endif
+}
+
 
 template <class T>
 cudaError_t quantize_rows(const contract::QuantizeArgs<T>& args, cudaStream_t stream, contract::ScaleRule rule) {
@@ -77,11 +153,28 @@ cudaError_t launch(const contract::Args& args, cudaStream_t stream) {
     const auto submit = [&](const contract::Args& work) {
         return work.terms == 2U ? launch_tile<2U>(work, stream) : launch_tile<1U>(work, stream);
     };
-    const auto status = submit(args);
-    if (status != cudaErrorNotSupported || args.tile == contract::Tile{}) return status;
+    auto selected = args;
+    static const bool rows64 = ::strix::env_flag_default_off("STRIX_CUDA_MOE_NVFP4_ROWS64");
+    if (rows64 && args.tile == contract::Tile{} &&
+        ((args.tiles.max_tile_rows != 0U && args.tiles.max_tile_rows <= 64U) ||
+         (args.tiles.mean_tile_rows != 0U && args.tiles.mean_tile_rows <= 64U)))
+        selected.tile.rows = 64U;
+    const auto status = submit(selected);
+    if (status != cudaErrorNotSupported || selected.tile == contract::Tile{}) return status;
     auto incumbent = args;
     incumbent.tile = {};
     return contract::fits(incumbent) ? submit(incumbent) : status;
+}
+
+bool native_mxfp8_supported() { return arch::native_nvfp4_status() == cudaSuccess; }
+
+cudaError_t launch_mxfp8(const ::strix::moe_core::grouped_microscaled::Args& a, cudaStream_t stream) {
+    if (!mx::fits(a)) return cudaErrorInvalidValue;
+    if (const auto status = arch::native_nvfp4_status(); status != cudaSuccess) return status;
+    const unsigned slices = 1U + (a.max_tile_rows - 1U) / mx::kRows;
+    if (slices > 65535U) return cudaErrorInvalidConfiguration;
+    mxfp8_projection<<<dim3(a.outputs / mx::kOutputs, slices, a.count), 128, 0, stream>>>(a);
+    return cudaGetLastError();
 }
 
 }  // namespace strix::cuda::core::grouped_w4a4

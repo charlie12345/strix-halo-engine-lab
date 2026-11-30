@@ -5,6 +5,7 @@
 #include "moe_core/expert_major_plan.hpp"
 #include "moe_core/grouped_rows.hpp"
 #include "moe_core/grouped_iu4a4_plan.hpp"
+#include "moe_core/grouped_mxfp8.hpp"
 #include "moe_core/grouped_w4a4.hpp"
 
 #if !defined(__CUDACC__) || defined(__HIPCC__)
@@ -103,6 +104,8 @@ struct CudaBackend {
                                      grouped_w4a4::ScaleRule r) {
         return cuda::core::grouped_w4a4::quantize(a, s, r);
     }
+    static constexpr auto launch_mxfp8 = cuda::core::grouped_w4a4::launch_mxfp8;
+    static constexpr auto native_mxfp8_supported = cuda::core::grouped_w4a4::native_mxfp8_supported;
     static cudaError_t launch_w4a4(const grouped_w4a4::Args& a, cudaStream_t s) { return cuda::core::grouped_w4a4::launch(a, s); }
 #endif
 };
@@ -366,6 +369,7 @@ struct DevicePlan {
     grouped_microscaled::Form form = grouped_microscaled::Form::bf16_tile;
     // Per-projection scheduling from compatible measured W4A4 regimes.
     grouped_w4a4::Tile gate_up_tile{}, down_tile{};
+    bool native_mxfp8 = false;
 };
 
 // Load-time admission of the W4A4 operand class for one layer's experts (stage copies need 16-byte code rows and 8-byte scale
@@ -562,6 +566,19 @@ inline typename Backend::Status enqueue_visit(
                  plan.rows, Config::top_k, Config::hidden, output.data(), Config::hidden, plan.failure}, stream);
         }
     }
+    [[maybe_unused]] bool native_mxfp8 = false;
+    if constexpr (requires { Backend::launch_mxfp8; }) {
+        native_mxfp8 = plan.native_mxfp8 && plan.rows >= grouped_mxfp8::kRows &&
+                       Config::format(plan.physical_layer) == weight::microscaled::MatrixFormat::mxfp8 &&
+                       plan.form == grouped_microscaled::Form::bf16_tile && grouped_mxfp8::fits(gate_up) &&
+                       grouped_mxfp8::fits(down) && Backend::native_mxfp8_supported();
+    }
+    const auto project_rows = [&](const grouped_microscaled::Args& args) {
+        if constexpr (requires { Backend::launch_mxfp8; }) {
+            if (native_mxfp8) return Backend::launch_mxfp8(args, stream);
+        }
+        return project<Config, Backend>(plan.physical_layer, args, stream);
+    };
     if constexpr (in_place) {
         status = Backend::token_rows({input.data(), Config::hidden, nullptr, plan.rows, Config::hidden,
                                       workspace.bf16.data(), Config::hidden, plan.failure}, stream);
@@ -615,12 +632,12 @@ inline typename Backend::Status enqueue_visit(
         if (status != Backend::success) return status;
     } else {
         if constexpr (in_place) status = project<Config, Backend>(plan.physical_layer, rows_in_place(gate_up), stream);
-        else status = project<Config, Backend>(plan.physical_layer, gate_up, stream);
+        else status = project_rows(gate_up);
         if (status != Backend::success) return status;
         status = Config::Activation::launch({workspace.fp32.data(), workspace.bf16.data(), assignments,
                                             Config::intermediate, gate_width, Config::intermediate, plan.failure}, stream);
         if (status != Backend::success) return status;
-        status = project<Config, Backend>(plan.physical_layer, down, stream);
+        status = project_rows(down);
         if (status != Backend::success) return status;
     }
     return Config::Combine::launch(
@@ -677,7 +694,7 @@ inline typename Backend::Status enqueue_resident(
     grouped_w4a4::Activations activations = grouped_w4a4::Activations::bf16,
     grouped_microscaled::Schedule schedule = grouped_microscaled::Schedule::automatic,
     grouped_iu4a4::Selection iu4 = {},
-    grouped_microscaled::Form form = grouped_microscaled::Form::bf16_tile) {
+    grouped_microscaled::Form form = grouped_microscaled::Form::bf16_tile, bool native_mxfp8 = false) {
     using Planner = typename Backend::template Planner<Config::experts, Config::top_k>;
     if (form == grouped_microscaled::Form::small_f16 && !admit_small<Config>(layer, matrices))
         return Backend::invalid_value;  // before routing or planning is queued
@@ -693,9 +710,10 @@ inline typename Backend::Status enqueue_resident(
     }
     const auto assignments = std::size_t{rows} * Config::top_k;
     const auto tiles = args.out.tile_capacity;
-    const DevicePlan plan{layer, rows, {args.csr.rows, assignments}, {args.out.combine_rows, assignments},
+    DevicePlan plan{layer, rows, {args.csr.rows, assignments}, {args.out.combine_rows, assignments},
                           {args.out.assignment_weights, assignments}, {args.out.gate_up, tiles},
                           {args.out.down, tiles}, args.out.tile_count, args.out.failure, decode, activations, schedule, iu4, form};
+    plan.native_mxfp8 = native_mxfp8;
     detail::Visit visit{};
     if (!detail::preflight_visit<Config, Backend>(plan, input, output, workspace, visit)) return Backend::invalid_value;
 

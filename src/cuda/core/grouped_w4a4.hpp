@@ -6,6 +6,7 @@
 #include <cstdint>
 
 #include "moe_core/grouped_w4a4.hpp"
+#include "moe_core/grouped_mxfp8.hpp"
 
 namespace strix::cuda::core::grouped_w4a4 {
 
@@ -17,5 +18,9 @@ cudaError_t quantize(const moe_core::grouped_w4a4::QuantizeArgs<std::uint16_t>& 
                      moe_core::grouped_w4a4::ScaleRule rule = moe_core::grouped_w4a4::ScaleRule::nearest);
 // NVFP4 weights only; the caller admits each tile with moe_core::grouped_w4a4::fits_tile.
 cudaError_t launch(const moe_core::grouped_w4a4::Args& args, cudaStream_t stream);
+
+// The block-scaled MMA ISA shares the native image admission of the W4A4 family.
+bool native_mxfp8_supported();
+cudaError_t launch_mxfp8(const ::strix::moe_core::grouped_microscaled::Args&, cudaStream_t);
 
 }  // namespace strix::cuda::core::grouped_w4a4

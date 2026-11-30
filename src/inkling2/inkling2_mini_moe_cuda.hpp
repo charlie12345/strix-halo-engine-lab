@@ -42,7 +42,8 @@ inline cudaError_t enqueue_mini_cuda_resident_moe_decoded(
     moe_core::device_grouped::Output planned, MiniMoeWorkspace workspace, cudaStream_t stream,
     moe::RouteTap* tap = nullptr,
     moe_core::grouped_w4a4::Activations activations = moe_core::grouped_w4a4::Activations::bf16,
-    moe_core::grouped_microscaled::Schedule schedule = moe_core::grouped_microscaled::Schedule::automatic) {
+    moe_core::grouped_microscaled::Schedule schedule = moe_core::grouped_microscaled::Schedule::automatic,
+    bool fast_moe = false) {
     const auto select = [physical_layer, tap](std::span<const float> scores, std::span<const float> bias,
                            MiniMoeResidentRouteBuffers buffers, unsigned count, cudaStream_t route_stream) {
         const auto status = moe_core::enqueue_route_wave<MiniRoutePolicy, detail::MiniMoeMath, moe::RouteWaveTraits<true>>(
@@ -53,9 +54,14 @@ inline cudaError_t enqueue_mini_cuda_resident_moe_decoded(
                                   buffers.weights.data(), route_stream, tap);
         return status;
     };
+    // Follow the existing FAST MoE admission. Exact and ordinary BF16
+    // plans never enter the native MXFP8 arm.
+    static const bool native_mxfp8 = env_flag_default_off("STRIX_CUDA_MOE_NATIVE_MXFP8");
     return mini_grouped::enqueue_resident<Config, MiniCudaMoeBackend>(
         physical_layer, rows, input, logits, selection_bias, output, route, matrices, csr, planned, workspace, stream,
-        mini_grouped::LogitExtent::at_least, select, decode, activations, schedule);
+        mini_grouped::LogitExtent::at_least, select, decode, activations, schedule, {},
+        moe_core::grouped_microscaled::Form::bf16_tile,
+        native_mxfp8 && fast_moe);
 }
 
 // Reference decode (the fixtures bind this signature as a function pointer).

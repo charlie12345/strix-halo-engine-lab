@@ -4,6 +4,7 @@
 #include "inkling2_mini_resident_dflash.hpp"
 #include "inkling2_mini_resident_dspark.hpp"
 #include "inkling2_mini_drafters.hpp"
+#include "inkling2_mini_verify_cost.hpp"
 #include "strix/serve/fixed_kv_cohort.hpp"
 
 #include <algorithm>
@@ -58,6 +59,9 @@ public:
         dspark_->start(anchor, static_cast<std::uint32_t>(position));
         return &*dspark_;
     }
+    void seed(spec::BlockDrafter& drafter) const override {
+        drafter.seed_verify_shape(mini_verify_shape(decoder_.max_verify_rows()));
+    }
     [[nodiscard]] bool ready(std::uint32_t lane) const override {
         return lane == 0U && decoder_.slot0_taps_complete();
     }
@@ -66,16 +70,26 @@ public:
     }
 
     void propose_round(std::span<const serve::CohortProposal> lanes) override {
-        for (auto& ids : round_proposals_) ids.clear();
+        for (auto& offer : round_proposals_) {
+            offer.ids.clear();
+            offer.probability.clear();
+        }
         if (!round_drafts()) return;
         for (const auto& lane : lanes) {
             if (lane.output != serve::CohortOutput::greedy ||
                 !decoder_.cohort_draft_ready(lane.lane, lane.position)) continue;
             if (round_proposals_.size() <= lane.lane) round_proposals_.resize(std::size_t{lane.lane} + 1U);
-            auto& ids = round_proposals_[lane.lane];
+            auto& offer = round_proposals_[lane.lane];
+            auto& ids = offer.ids;
             try {
-                if (dspark_->start_slot(lane.lane, lane.pending, static_cast<std::uint32_t>(lane.position)))
+                if (dspark_->start_slot(lane.lane, lane.pending, static_cast<std::uint32_t>(lane.position))) {
                     dspark_->draft({}, lane.room, ids);
+                    if (price_round_drafts_ && !ids.empty()) {
+                        const auto confidence = dspark_->last_confidence();
+                        const auto usable = confidence.first(std::min(confidence.size(), ids.size()));
+                        offer.probability.assign(usable.begin(), usable.end());
+                    }
+                }
                 if (!ids.empty() && lane.lane != 0U && !reported_round_drafts_) {
                     reported_round_drafts_ = true;
                     std::fprintf(stderr, "Inkling %s mixed DSpark slot=%u position=%llu offered=%zu\n",
@@ -96,8 +110,10 @@ public:
         probability.clear();
         if (lane >= round_proposals_.size()) return;
         const auto& offered = round_proposals_[lane];
-        const auto take = static_cast<std::ptrdiff_t>(std::min<std::size_t>(room, offered.size()));
-        ids.assign(offered.begin(), offered.begin() + take);
+        const auto take = std::min<std::size_t>(room, offered.ids.size());
+        ids.assign(offered.ids.begin(), offered.ids.begin() + static_cast<std::ptrdiff_t>(take));
+        const auto priced = std::min(take, offered.probability.size());
+        probability.assign(offered.probability.begin(), offered.probability.begin() + static_cast<std::ptrdiff_t>(priced));
     }
 
     [[nodiscard]] const char* drafters_name() const noexcept {
@@ -119,7 +135,12 @@ private:
     MiniResidentDecoder& decoder_;
     std::optional<MiniResidentDSpark> dspark_;
     std::optional<MiniResidentDFlash> dflash_;
-    std::vector<std::vector<std::uint32_t>> round_proposals_;
+    struct RoundOffer {
+        std::vector<std::uint32_t> ids;
+        std::vector<double> probability;
+    };
+    std::vector<RoundOffer> round_proposals_;
+    const bool price_round_drafts_ = serve::mixed_row_cost_enabled();
     bool block_wins_ties_;
     bool round_declined_ = false;
     bool reported_round_drafts_ = false;

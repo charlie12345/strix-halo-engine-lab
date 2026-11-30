@@ -3,6 +3,7 @@
 // every policy / accuracy / source mix, ONE forward per draft, anchor position tracked through every step kind), the flat
 // cost config, and the MoE verify pricing used in the HY4 break-even table.
 #include "strix/spec/block_parallel.hpp"
+#include "../src/inkling2/inkling2_mini_verify_cost.hpp"
 #include "strix/spec/draft/pick_confidence.hpp"
 #include "strix/spec/draft_reference.hpp"
 #include "strix/ernie/draft.hpp"
@@ -385,6 +386,88 @@ void cost_tests() {
 }
 
 bool near(double a, double b, double tol) { return std::fabs(a - b) <= tol; }
+
+void inkling_price_tests() {
+    const auto& bytes = strix::inkling2::kMiniVerifyBytes;
+    BP_CHECK(bytes.experts == 128U && bytes.top_k == 8U && bytes.moe_layers == 48U, "Inkling TOML geometry");
+    constexpr double plain_ms = 27.0;
+    constexpr double gbps = 207.0;
+    const auto seeds = sp::moe_verify_seed_ms(bytes, plain_ms, gbps, 8U);
+    auto shape = sp::moe_verify_seed_shape(bytes, 8U);
+    const double fixed_ms = plain_ms - sp::verify_gb(bytes, 1U) * 1000.0 / gbps;
+    for (std::uint32_t r = 1U; r <= 8U; ++r) {
+        const double distinct = 128.0 * (1.0 - std::pow(15.0 / 16.0, static_cast<double>(r)));
+        const double weight_gb = 48.0 * distinct * bytes.expert_gb;
+        const double total_gb = bytes.fixed_gb + static_cast<double>(r) * bytes.per_row_gb + weight_gb;
+        BP_CHECK(near(seeds[r - 1U], fixed_ms + total_gb * 1000.0 / gbps, 1e-10),
+                 "closed-form verify price at R=%u", r);
+        BP_CHECK(near(shape[r - 1U], total_gb / sp::verify_gb(bytes, 1U), 1e-12),
+                 "relative verify shape at R=%u", r);
+    }
+    const double r2 = shape[1];
+    sp::Arbiter arbiter;
+    const double cold = arbiter.verify_ms(2U, 4096U);
+    arbiter.seed_verify_shape(std::move(shape));
+    BP_CHECK(arbiter.verify_ms(2U, 4096U) == cold, "an unmeasured context keeps its cold fallback");
+    arbiter.observe({.rows = 1U, .verify_ms = 20.0, .context = 1024U}, {});
+    BP_CHECK(near(arbiter.verify_ms(2U, 1024U), 20.0 * r2, 1e-10), "measured anchor sets the seed scale");
+    BP_CHECK(arbiter.verify_ms(2U, 4096U) == cold, "walls do not cross context bands");
+    arbiter.seed_cost(1U, 30.0, 4096U);
+    BP_CHECK(near(arbiter.verify_ms(2U, 4096U), 30.0 * r2, 1e-10), "persisted anchor sets the seed scale");
+    arbiter.seed_cost(2U, 41.0, 4096U);
+    BP_CHECK(arbiter.verify_ms(2U, 4096U) == 41.0, "explicit width price wins over the model seed");
+}
+
+void test_plain_skip_ids() {
+    struct LowConfidence final : sp::BlockForward {
+        void forward(const sp::BlockRequest& req, std::vector<std::uint32_t>& proposals,
+                     std::vector<float>& confidence) override {
+            g_clock += 0.5;
+            proposals.assign(req.k, 0U);
+            confidence.assign(req.k, 0.0F);
+        }
+        void accept(std::span<const std::uint32_t>) override {}
+    };
+    constexpr std::uint32_t steps = 16U;
+    const auto world = make_world(steps, 97U);
+    const auto run = [&](bool skip) {
+        g_clock = 0.0;
+        LowConfidence forward;
+        const auto policy = sp::hy4_dfly2();
+        sp::ParallelBlockDrafter chain(policy, forward);
+        sp::ParallelBlockDrafter::RowPriorConfig row_config;
+        row_config.explore_every = 0U;
+        row_config.plain_skip = skip;
+        const std::array prices{10.0, 100.0, 200.0, 300.0, 400.0, 500.0};
+        chain.bind_row_prior_curve(prices, row_config);
+        sp::BlockConfig config;
+        config.copy = false;
+        config.fixed_costs = true;
+        config.arbiter.model_prior = {100.0, 1.0};
+        config.arbiter.min_model_passes = steps + 1U;
+        config.clock_ms = [] { return g_clock; };
+        sp::BlockDrafter drafter(sp::parallel_block_config(policy, 0.5, config), &chain);
+        for (std::uint32_t r = 1U; r <= prices.size(); ++r) drafter.seed_verify_ms(r, 10.0);
+        drafter.commit(world.prompt);
+        std::vector<std::uint32_t> ids{world.response.front()};
+        drafter.commit(ids);
+        Target target(world);
+        chain.start(ids.front(), world.prompt.size());
+        sp::BlockSpeculator speculator(drafter, target);
+        speculator.start(ids.front());
+        while (ids.size() <= steps) {
+            const auto step = speculator.step(ids, {.remaining = steps + 1U - static_cast<std::uint32_t>(ids.size()),
+                .max_rows = 6U, .context = world.prompt.size() + ids.size()});
+            BP_CHECK(step.rows == 1U && step.emitted == 1U, "low-confidence offer verifies only the anchor");
+        }
+        BP_CHECK(std::ranges::equal(ids, std::span(world.response).first(steps + 1U)), "same complete greedy IDs");
+        return chain.passes();
+    };
+    const auto deferred = run(true), every_step = run(false);
+    // The final token has room for only the anchor in both schedules.
+    BP_CHECK(deferred == 5U && every_step == steps - 1U, "plain skip forwards %llu vs %llu",
+             static_cast<unsigned long long>(deferred), static_cast<unsigned long long>(every_step));
+}
 
 void pricing_tests() {
     BP_CHECK(near(sp::uniform_distinct_experts(512, 16, 1), 16.0, 1e-9), "1 row");
@@ -776,6 +859,8 @@ int main() {
     cost_tests();
     prefix_tests();
     pricing_tests();
+    inkling_price_tests();
+    test_plain_skip_ids();
     seed_tests();
     pick_confidence_tests();
     controller_tests();

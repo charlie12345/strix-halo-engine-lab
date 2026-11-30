@@ -313,8 +313,8 @@ inline constexpr std::array<profile::Lever, 20> kMiniLevers{{
      .target = "", .off = "off",
      .source = "ink_draft t1c/t2 (cluster1 gfx1151, BF16, greedy): ids with drafting == without, CLI 3/3 and served "
                "46/46; CLI 160 tokens code / prose / JSON 28.40 / 28.31 / 29.06 -> 29.46 / 32.77 / 42.64 tok/s, served "
-               "B=1 23.43 / 23.28 / 23.69 -> 28.58 / 31.88 / 28.67; windows only while one lane is live "
-               "(max_draft_by_live), the previous one-row route at two or more; CUDA declines (no verifier)",
+               "B=1 23.43 / 23.28 / 23.69 -> 28.58 / 31.88 / 28.67 (historical lone-lane route); "
+               "mixed verify uses the model's by-live budget, with measured depth via STRIX_SERVE_MIXED_ROW_COST=1",
      .omit_builtin_fingerprint = true, .identity = {{{"off", "v1"}, {"auto", "v2"}}}},
     {kMiniVisionRecipe, "STRIX_INKLING2_VISION_RECIPE", "", {}, "legacy", profile::Kind::bit_changing,
      {}, {false, true, false, true}, "axial@1", "legacy",

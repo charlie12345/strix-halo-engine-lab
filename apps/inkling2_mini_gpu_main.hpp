@@ -11,6 +11,7 @@
 #include "inkling2/inkling2_mini_program_cuda.hpp"
 #endif
 #include "inkling2/inkling2_mini_drafters.hpp"
+#include "inkling2/inkling2_mini_verify_cost.hpp"
 #include "inkling2/inkling2_mini_resident_dflash.hpp"
 #include "inkling2/inkling2_mini_resident_dspark.hpp"
 #include "inkling2/inkling2_mini_weight_device.hpp"
@@ -213,6 +214,10 @@ public:
 
     std::uint32_t max_verify_rows(serve::CliSpeculation) const override {
         return decoder_.max_verify_rows();
+    }
+
+    void seed_speculation(spec::BlockDrafter& drafter) const override {
+        drafter.seed_verify_shape(mini_verify_shape(decoder_.max_verify_rows()));
     }
 
     // Both drafters bound under the shared per-regime selector, in the backend's order (mini_arm_order, model data

@@ -76,6 +76,18 @@ block_drafter = "dflash2"
 max_draft_by_live = [7, 2]
 lookup = true
 
+# Cold verify shape for the resident MoE. Experts and top_k come from [dims].
+# There are 24 layers and 24 additional visits to the recurrent core. Each of
+# 44 NVFP4 and 4 MXFP8 visits reads three expert matrices, including scales.
+# The fixed bytes approximate BF16 attention/controller and the screened head.
+# The per-row bytes approximate a 1024-position BF16 KV walk over 48 visits.
+# Warm target walls anchor the shape to the actual backend, pack and context.
+[drafter.policy.verify_bytes]
+fixed_gb = 2.35
+per_row_gb = 0.201326592
+expert_gb = 0.004790016
+moe_layers = 48
+
 # Charged re-probe episodes of the shared arbiter (include/strix/spec/selector/probe_policy.hpp), per backend with a receipt.
 # cuda: RTX CLI EXACT, 256 tokens, ids equal: code 130.2 / 131.4 tok/s vs 116.0 with the fixed interval (90.8 with
 # speculation off); prose 91.3 / 91.2 vs 94.8 with speculation off (0.963). hip / cpu: no row, the fixed interval.

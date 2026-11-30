@@ -63,6 +63,12 @@ inline constexpr std::int64_t max_draft_by_live[] = {7, 2};
 namespace probe_loss {
 inline constexpr double cuda = 0x1.eb851eb851eb8p-7 /* 0.015 */;
 } // namespace probe_loss
+namespace verify_bytes {
+inline constexpr double expert_gb = 0x1.39eb22113bab7p-8 /* 0.004790016 */;
+inline constexpr double fixed_gb = 0x1.2cccccccccccdp+1 /* 2.35 */;
+inline constexpr std::int64_t moe_layers = 48;
+inline constexpr double per_row_gb = 0x1.9c511dc3a41dfp-3 /* 0.201326592 */;
+} // namespace verify_bytes
 } // namespace policy
 } // namespace drafter
 namespace fusion {

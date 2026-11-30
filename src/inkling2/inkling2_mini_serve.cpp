@@ -263,7 +263,8 @@ serve::CohortConfig scheduling(const MiniServeOptions& opt, const MiniServeCohor
     config.lane_speculation =
         mini_served_lane_speculation(opt.speculation && backend.max_window(0U) > 1U, opt.probe_loss, spec_lanes,
                                      backend.max_window(0U));
-    // The shared planner fits draft rows from lookup and any bound round drafter into the physical verify budget.
+    // The shared planner prices each verified prefix. Budgeted mixed rounds use the full physical room;
+    // the by-live limit still applies to the established route and rounds with prompt riders.
     if (mixed_rounds) {
         config.context_draft = true;
         config.price_mixed_rows = serve::mixed_row_cost_enabled();

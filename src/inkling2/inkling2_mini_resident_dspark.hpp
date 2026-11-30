@@ -125,6 +125,7 @@ public:
     }
 
     [[nodiscard]] bool failed() const noexcept { return failed_; }
+    [[nodiscard]] std::span<const float> last_confidence() const noexcept { return controller_.last_confidence(); }
 
     void draft(std::span<const std::uint32_t> prefix, std::uint32_t count, std::vector<std::uint32_t>& out) override {
         if (failed_) throw std::logic_error("invalid resident DSpark session");
@@ -142,6 +143,7 @@ public:
     }
 
     void accept(std::span<const std::uint32_t> emitted) override { controller_.accept(emitted); }
+    [[nodiscard]] bool defer_draft() noexcept override { return controller_.defer_draft(); }
     void price_verify(const spec::Arbiter& arbiter, std::uint64_t context, double draft_ms) override {
         controller_.price_verify(arbiter, context, draft_ms);
     }

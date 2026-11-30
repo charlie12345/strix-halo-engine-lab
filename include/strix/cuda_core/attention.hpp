@@ -491,13 +491,30 @@ cudaError_t attention_prefill_flash8(const AttentionDims& d, const float* q, con
 // of a kv head and all rows share each K/V tile read. Per (row, head) the bits depend only on that row's q and the shadow keys
 // 0 .. its position (absolute chunks, per-row tile skip and per-row P'' scale), so verify of R rows == R one-row calls and the
 // launch shape never matters. Keys 0 .. last row's position must be in the shadow (kv_shadow_e4m3 / kv_shadow_e4m3_rows).
+// rm.self selects the physical shadow row for each query's own key. Ancestors stay indexed by logical position.
 // rm.slot is not supported (the shadow has no slot dimension): returns cudaErrorNotSupported. Scratch: attention_decode8_scratch_floats.
 constexpr std::uint32_t kAttn8Chunk = attn::fp8::split_keys;
 [[nodiscard]] inline std::size_t attn8_max_chunks(const AttentionDims& d) { return (static_cast<std::size_t>(d.max_positions) + kAttn8Chunk - 1) / kAttn8Chunk; }
+
+namespace detail {
+struct KvDecodeRowMapSupport {
+    bool slots, indexed_self;
+
+    [[nodiscard]] constexpr bool supports(const RowMap& rm) const {
+        return (slots || rm.slot == nullptr) && (indexed_self || rm.self == nullptr);
+    }
+};
+
+inline constexpr KvDecodeRowMapSupport kBf16KvRowMap{.slots = true, .indexed_self = true};
+inline constexpr KvDecodeRowMapSupport kE4m3KvRowMap{.slots = false, .indexed_self = true};
+inline constexpr KvDecodeRowMapSupport kPacked4KvRowMap{.slots = false, .indexed_self = false};
+}  // namespace detail
+
 // Capability of the selected reader for the supplied attention shape.
 [[nodiscard]] inline bool attention_decode_kv_supports_tree(const AttentionDims& d, bool e4m3, bool packed4) {
-    // The packed four-bit reader lacks an indexed-self operand.
-    return !packed4 && (!e4m3 || attn8_capacity(d) != 0);
+    if (packed4) return detail::kPacked4KvRowMap.indexed_self;
+    if (e4m3) return detail::kE4m3KvRowMap.indexed_self && attn8_capacity(d) != 0;
+    return detail::kBf16KvRowMap.indexed_self;
 }
 [[nodiscard]] std::size_t attention_decode8_scratch_floats(const AttentionDims& d, std::uint32_t rows);
 // Quantises the shadow at the positions of `rows` decode rows (same bytes as kv_shadow_e4m3 for those positions); call after kv_store.
@@ -515,7 +532,7 @@ inline cudaError_t attention_decode_kv(const AttentionDims& d, const float* q, c
                                        const KvShadowE4m3* kv8, const std::uint32_t* pos0_dev, std::uint32_t rows, float* out,
                                        float* scratch, cudaStream_t stream, const RowMap& rm = {}) {
     if (kv8 == nullptr) return attention_decode(d, q, qv, gate, gv, k_cache, v_cache, pos0_dev, rows, out, scratch, stream, rm);
-    if (rm.self != nullptr) return cudaErrorNotSupported;  // the e4m3 shadow is indexed by position: no token-tree leaf K/V index
+    if (!detail::kE4m3KvRowMap.supports(rm)) return cudaErrorNotSupported;
     if (const cudaError_t e = kv_shadow_e4m3_rows(d, k_cache, v_cache, *kv8, pos0_dev, rows, stream, rm); e != cudaSuccess) return e;
     return attention_decode8(d, q, qv, gate, gv, *kv8, pos0_dev, rows, out, scratch, stream, rm);
 }
@@ -551,7 +568,7 @@ inline cudaError_t attention_decode_kv(const AttentionDims& d, const float* q, c
                                        const KvShadowNvfp4* kv4, const std::uint32_t* pos0_dev, std::uint32_t rows, float* out,
                                        float* scratch, cudaStream_t stream, const RowMap& rm = {}) {
     if (kv4 == nullptr) return attention_decode(d, q, qv, gate, gv, k_cache, v_cache, pos0_dev, rows, out, scratch, stream, rm);
-    if (rm.slot != nullptr || rm.self != nullptr) return cudaErrorNotSupported;
+    if (!detail::kPacked4KvRowMap.supports(rm)) return cudaErrorNotSupported;
     if (const cudaError_t e = kv_shadow_nvfp4_rows(d, k_cache, v_cache, *kv4, pos0_dev, rows, stream, rm); e != cudaSuccess) return e;
     return attention_decode_nvfp4(d, q, qv, gate, gv, k_cache, v_cache, *kv4, pos0_dev, rows, out, scratch, stream, rm);
 }

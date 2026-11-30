@@ -67,7 +67,7 @@
 {"include/strix/session/kv_page_plan.hpp", 0xe10cac12e436c6e1ULL},
 {"include/strix/session/kv_pages.hpp", 0x3208b4dc2cd767d8ULL},
 {"include/strix/session/kv_precision.hpp", 0xd5a83f18c0bc0744ULL},
-{"include/strix/session/kv_row_append.hpp", 0x621f45bc5293d9fbULL},
+{"include/strix/session/kv_row_append.hpp", 0x093a121f598ebc8dULL},
 {"include/strix/session/kv_row_codec.hpp", 0x258e1b8155171bb7ULL},
 {"include/strix/session/linear_verify_step.hpp", 0x13f12fce7e373c2bULL},
 {"include/strix/session/mark_plan.hpp", 0x49f5f1e0b5646c54ULL},

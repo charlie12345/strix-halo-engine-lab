@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -12,6 +13,7 @@
 #include <limits>
 #include <span>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -24,6 +26,148 @@ void expect(bool condition, const char* message) {
         std::cerr << "FAIL: " << message << '\n';
         ++failures;
     }
+}
+
+std::uint32_t synthetic_pick(std::uint32_t input, std::uint64_t position) {
+    return ((input ^ static_cast<std::uint32_t>(position)) * 1664525U + 1013904223U) & 0xffffU;
+}
+
+class FakeResidentQueue final : public strix::ResidentDecodeQueue {
+public:
+    std::uint64_t position = 0, stop_at = UINT64_MAX;
+    std::uint32_t begins = 0, submissions = 0, waits = 0, queued_at_first_wait = 0;
+    bool aborted = false, fail_second_submit = false, fail_first_wait = false, corrupt_reply = false;
+
+    std::uint32_t window_size() const noexcept override { return width; }
+    void begin(const strix::SerialTokenContinuationRequest& request) override {
+        ++begins;
+        position = request.start_position;
+        pending_ = request.initial_token;
+        eos_ = request.eos_token_id;
+        stop_on_eos_ = request.stop_on_eos;
+        active_ = true;
+    }
+    void enqueue(std::uint32_t slot, std::uint32_t steps) override {
+        if (++submissions == 2U && fail_second_submit) throw std::runtime_error("fake submit failure");
+        if (outstanding_[slot]) throw std::logic_error("reply slot reused before its fence");
+        outstanding_[slot] = true;
+        auto& count = counts_[slot];
+        count = 0;
+        while (count < steps && active_) {
+            pending_ = position == stop_at ? eos_ : synthetic_pick(pending_, position);
+            ++position;
+            replies_[slot][count++] = pending_;
+            active_ = !stop_on_eos_ || pending_ != eos_;
+        }
+    }
+    std::span<const std::uint32_t> wait(std::uint32_t slot) override {
+        if (++waits == 1U) {
+            queued_at_first_wait = submissions;
+            if (fail_first_wait) throw std::runtime_error("fake wait failure");
+        }
+        if (!outstanding_[slot]) throw std::logic_error("wait without a submission");
+        outstanding_[slot] = false;
+        if (corrupt_reply) replies_[slot][0] = UINT32_MAX;
+        return std::span(replies_[slot]).first(counts_[slot]);
+    }
+    void abort() noexcept override {
+        aborted = true;
+        outstanding_.fill(false);
+    }
+
+private:
+    static constexpr std::uint32_t width = 8;
+    std::array<bool, slots> outstanding_{};
+    std::array<std::uint32_t, slots> counts_{};
+    std::array<std::array<std::uint32_t, width>, slots> replies_{};
+    std::uint32_t pending_ = 0, eos_ = 0;
+    bool active_ = false, stop_on_eos_ = true;
+};
+
+void resident_decode_tests() {
+    constexpr std::uint32_t eos = 65536U;
+    using Reason = strix::SerialRequestStopReason;
+    for (std::uint64_t budget = 0; budget < 30U; ++budget) {
+        for (std::uint64_t room = 0; room < 25U; ++room) {
+            for (std::uint64_t stop = 2U; stop < 27U; ++stop) {
+                const strix::SerialTokenContinuationRequest request{
+                    stop == 2U ? eos : 1U, 3U, eos + 1U, 3U + room, budget, eos};
+                FakeResidentQueue fake;
+                fake.stop_at = stop;
+                const auto scalar = strix::execute_serial_token_continuation(request, [&](auto token, auto position) {
+                    return position == stop ? eos : synthetic_pick(token, position);
+                });
+                std::vector<std::uint32_t> emitted;
+                const auto resident = strix::execute_resident_decode(request, fake, [&](auto ids) {
+                    emitted.insert(emitted.end(), ids.begin(), ids.end());
+                });
+                expect(emitted == resident.generated_tokens && emitted == scalar.generated_tokens &&
+                    resident.steps_executed == scalar.steps_executed && resident.final_position == scalar.final_position &&
+                    resident.stop_reason == scalar.stop_reason, "resident and scalar continuation parity");
+                expect(!fake.aborted && fake.waits == fake.submissions, "resident decode retires both slots");
+                expect(fake.begins == (scalar.steps_executed != 0U ? 1U : 0U), "skip admission without a target step");
+                expect(fake.begins == 0U || fake.position == scalar.final_position, "leave the final ID pending");
+                expect(fake.begins == 0U || std::min(budget - 1U, room) <= 8U || fake.queued_at_first_wait == 2U,
+                    "enqueue the next window before the first read");
+            }
+        }
+    }
+
+    const strix::SerialTokenContinuationRequest request{1U, 3U, eos + 1U, 100U, 40U, eos};
+    for (auto failure : {&FakeResidentQueue::fail_second_submit, &FakeResidentQueue::fail_first_wait,
+                         &FakeResidentQueue::corrupt_reply}) {
+        FakeResidentQueue fake;
+        fake.*failure = true;
+        try {
+            static_cast<void>(strix::execute_resident_decode(request, fake));
+            expect(false, "resident decode must propagate queue failures");
+        } catch (const std::runtime_error&) {
+            expect(fake.aborted, "resident decode aborts on a queue or reply failure");
+        }
+    }
+    FakeResidentQueue fake;
+    try {
+        static_cast<void>(strix::execute_resident_decode(request, fake, [](auto ids) {
+            if (ids.size() > 1U) throw std::runtime_error("fake sink closed");
+        }));
+        expect(false, "resident decode must propagate sink failures");
+    } catch (const std::runtime_error&) {
+        expect(fake.aborted, "resident decode drains in-flight work on a sink failure");
+    }
+    constexpr std::uint32_t seed = 1U;
+    FakeResidentQueue fixed;
+    const auto result = strix::execute_resident_decode({seed, 3U, eos, 100U, 2U, seed, false}, fixed);
+    expect(result.stop_reason == Reason::max_new_tokens && result.steps_executed == 1U,
+        "fixed-budget continuation ignores the EOS word");
+}
+
+int benchmark_resident_decode() {
+    constexpr std::uint64_t requests = 20000U, steps = 255U;
+    const strix::SerialTokenContinuationRequest request{1U, 2048U, 65536U, 4096U, steps + 1U, UINT32_MAX, false};
+    const auto measure = [&](const auto& run) {
+        std::uint64_t checksum = 0;
+        const auto start = std::chrono::steady_clock::now();
+        for (std::uint64_t i = 0; i < requests; ++i)
+            checksum += run().generated_tokens.back();
+        const auto elapsed = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start).count();
+        return std::pair{elapsed / static_cast<double>(requests * steps), checksum};
+    };
+    const auto scalar = [&] { return measure([&] {
+        return strix::execute_serial_token_continuation(request, synthetic_pick);
+    }); };
+    const auto resident = [&] { return measure([&] {
+        FakeResidentQueue fake;
+        return strix::execute_resident_decode(request, fake);
+    }); };
+    for (unsigned pair = 0; pair < 6U; ++pair) {
+        const auto a = pair % 2U == 0U ? scalar() : resident();
+        const auto b = pair % 2U == 0U ? resident() : scalar();
+        if (a.second != b.second) return 1;
+        std::cout << "scalar_ns/token " << (pair % 2U == 0U ? a.first : b.first)
+                  << " resident_ns/token " << (pair % 2U == 0U ? b.first : a.first)
+                  << " checksum " << a.second << '\n';
+    }
+    return 0;
 }
 
 class ScriptedBackend final
@@ -572,7 +716,9 @@ void prepared_target_cursor_tests() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--bench-resident-decode") return benchmark_resident_decode();
+    resident_decode_tests();
     {
         const auto set_environment=[](const char* name,const char* value) {
 #if defined(_WIN32)

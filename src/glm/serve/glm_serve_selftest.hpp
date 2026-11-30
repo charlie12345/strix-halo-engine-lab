@@ -2,6 +2,7 @@
 // GLM server self-test (rank 0, no HTTP): submits prompts to the lead's GenerationQueue, first N at once, then each alone
 // (C=1, the reference), then the first C together for C = 2, 4, 8 (<= N); every stream must equal its alone run token
 // for token. Prints EXACT/FAIL per level with aggregate and per-stream decode tok/s. Host-only (CPU tests use it too).
+#include "glm/engine/glm_kvshard_layout.hpp"
 #include "glm/serve/glm_serve_lead.hpp"
 #include "strix/serve/engine.hpp"
 
@@ -18,6 +19,42 @@
 #include <vector>
 
 namespace strix::glm::serve {
+
+// Snapshot serialization order for the import and prefix gates. The DSA shard owns a subset of the
+// frontier and starts with its layout header. An empty result means the gate hashes the whole snapshot.
+struct SnapshotDigestComponent {
+    std::string name;
+    std::size_t bytes = 0;
+    bool mtp = false;
+};
+inline std::vector<SnapshotDigestComponent> state_digest_components(std::size_t total, unsigned world,
+    std::uint64_t frontier, std::optional<unsigned> shard_rank = {}, bool mtp_loaded = false) {
+    const std::size_t heads = 64U / world, s = heads * 128U * 128U * 4U, conv = 3U * heads * 128U * 3U * 4U;
+    const auto rows = shard_rank ? kvshard::owned_prefix(frontier, *shard_rank) : frontier;
+    const std::size_t latent = rows * 512U * 2U, idx = rows * 128U * 2U, pooled = (rows / 4U) * 128U * 4U;
+    std::vector<SnapshotDigestComponent> out;
+    std::size_t sum = 0;
+    if (shard_rank) {
+        sum = sizeof(kvshard::SnapshotKey);
+        out.push_back({"snapshot header", sum, false});
+    }
+    for (unsigned l = 0; l < 46; ++l) {
+        if (l == 45 && sum == total && !mtp_loaded) break;  // zero owned rows still have MTP components
+        const std::string ln = "L" + std::to_string(l) + (l == 45 ? "(mtp) " : " ");
+        if (l < 45 && l % 4 != 3) {
+            out.push_back({ln + "kda_S", s, false});
+            out.push_back({ln + "kda_conv", conv, false});
+        } else {
+            out.push_back({ln + "dsa_latent", latent, l == 45});
+            out.push_back({ln + "dsa_index_key", idx, l == 45});
+            out.push_back({ln + "dsa_index_gate", idx, l == 45});
+            out.push_back({ln + "dsa_pools", pooled, l == 45});
+        }
+        for (std::size_t k = out.size() - (l < 45 && l % 4 != 3 ? 2U : 4U); k < out.size(); ++k) sum += out[k].bytes;
+    }
+    if (sum != total) return {};
+    return out;
+}
 
 // One request's state digest right after its prefill (LeadConfig::state_digest, Lead::take_digests): per rank, 4 words
 // per state component (Engine::state_digest). `mtp`: per component, true for the drafter (MTP) layer; empty = none.
@@ -139,11 +176,17 @@ inline bool run_prefix_selftest(strix::serve::GenerationQueue& queue,
             out("prefix selftest stream " + n + " state digest DIFF: missing digest or frontier mismatch");
             return;
         }
+        const auto& mtp_mask = a.digest->mtp;
+        if (mtp_mask != b.digest->mtp) {
+            out("prefix selftest stream " + n + " state digest DIFF: component layout mismatch");
+            return;
+        }
         bool same[2] = {true, true};
         for (int r = 0; r < 2; ++r) {
             const auto& x = r ? a.digest->rank1 : a.digest->rank0;
             const auto& y = r ? b.digest->rank1 : b.digest->rank0;
-            if (x.size() != y.size() || x.size() % 4 != 0 || x.empty()) {
+            if (x.size() != y.size() || x.size() % 4 != 0 || x.empty() ||
+                (!mtp_mask.empty() && mtp_mask.size() != x.size() / 4)) {
                 same[r] = false;
                 out("prefix selftest stream " + n + " state digest DIFF: rank " + std::to_string(r) + " layout");
                 continue;
@@ -151,8 +194,12 @@ inline bool run_prefix_selftest(strix::serve::GenerationQueue& queue,
             for (std::size_t c = 0; c < x.size() / 4; ++c) {
                 const bool eq = std::equal(x.begin() + static_cast<std::ptrdiff_t>(4 * c), x.begin() + static_cast<std::ptrdiff_t>(4 * c + 4),
                                            y.begin() + static_cast<std::ptrdiff_t>(4 * c));
-                const bool mtp = c < a.digest->mtp.size() && a.digest->mtp[c];
-                if (mtp) { ++mtp_total; mtp_equal += eq ? 1U : 0U; continue; }
+                const bool mtp = !mtp_mask.empty() && mtp_mask[c];
+                if (mtp) {
+                    ++mtp_total;
+                    mtp_equal += eq ? 1U : 0U;
+                    if (x[4 * c + 2] == y[4 * c + 2] && x[4 * c + 3] == y[4 * c + 3]) continue;
+                }
                 if (!eq) {
                     if (same[r])
                         out("prefix selftest stream " + n + " state digest DIFF: rank " + std::to_string(r) + " component " +

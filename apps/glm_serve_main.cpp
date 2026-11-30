@@ -28,7 +28,7 @@
 //           first C together (C = 2, 4, 8): EXACT/FAIL per level with aggregate and per-stream tok/s; exit 0 EXACT, 3 FAIL
 //   --prefix-cache-gib G: per-rank host LRU GiB (default 4, 0 = off); both ranks must agree.
 //     Exact trunk restore and emitted tokens; MTP rows retain the existing chunk scheduling rule.
-//     MTP snapshots use prompt + first greedy token as key, restoring at the prompt frontier.
+//     MTP snapshots are keyed by prompt tokens and restore at the prompt frontier.
 //   --selftest-prefix: with --selftest N and cache ON, compare two-turn streams against cleared-cache replays
 //           (--selftest-prefix-long L: first turns of ~L tokens, with warm vs cold timing lines), tokens and both ranks'
 //           state digests after each prefill (trunk bitwise; the MTP layer reported, not gated).
@@ -193,36 +193,6 @@ int http_post(const std::string& host_port, const std::string& path, const std::
     return std::atoi(resp.c_str() + 9);
 }
 
-// Import gate (I0): the components of Engine::state_bytes_upto(slot, frontier) in its order (per layer: KDA S / conv,
-// or DSA latent / index key / index gate / closed pools; layer 45 = MTP), sized for `world` ranks. Empty when the sizes
-// do not add up to `total` (the gate then digests the whole state as one component).
-struct StateComponent {
-    std::string name;
-    std::size_t bytes = 0;
-    bool mtp = false;
-};
-std::vector<StateComponent> state_components(std::size_t total, unsigned world, std::uint64_t frontier) {
-    const std::size_t heads = 64U / world, s = heads * 128U * 128U * 4U, conv = 3U * heads * 128U * 3U * 4U;
-    const std::size_t latent = frontier * 512U * 2U, idx = frontier * 128U * 2U, pooled = (frontier / 4U) * 128U * 4U;
-    std::vector<StateComponent> out;
-    std::size_t sum = 0;
-    for (unsigned l = 0; l < 46; ++l) {
-        if (l == 45 && sum == total) break;  // no MTP layer in this engine
-        const std::string ln = "L" + std::to_string(l) + (l == 45 ? "(mtp) " : " ");
-        if (l < 45 && l % 4 != 3) {
-            out.push_back({ln + "kda_S", s, false});
-            out.push_back({ln + "kda_conv", conv, false});
-        } else {
-            out.push_back({ln + "dsa_latent", latent, l == 45});
-            out.push_back({ln + "dsa_index_key", idx, l == 45});
-            out.push_back({ln + "dsa_index_gate", idx, l == 45});
-            out.push_back({ln + "dsa_pools", pooled, l == 45});
-        }
-        for (std::size_t k = out.size() - (l < 45 && l % 4 != 3 ? 2U : 4U); k < out.size(); ++k) sum += out[k].bytes;
-    }
-    if (sum != total) return {};
-    return out;
-}
 // FNV-1a over 64-bit words (the tail bytes as one more word), seeded with the size.
 std::uint64_t fnv64_words(const std::uint8_t* p, std::size_t n) {
     std::uint64_t h = 14695981039346656037ULL ^ n;
@@ -732,12 +702,14 @@ struct EngineOps {
     std::function<std::span<const std::uint8_t>(std::uint32_t id)> staged{};
     std::unique_ptr<gs::ImportStager> stager{};  // --import-listen: this rank's RTX hand-offs (off: imports refused)
     std::uint32_t import_last = 0;
-    unsigned world = 2;                                   // state component sizes (import gate)
+    unsigned world = 2;                                   // state component sizes (import and prefix gates)
+    bool digest_mtp_loaded = false;
     double last_restore_ms = 0, last_token_ms = 0;        // this rank's last import_state: restore / last-token prefill
     // Import gate (I0): per component of state_bytes_upto(slot, frontier): fnv64 lo/hi, size lo/hi. Reads only.
     std::vector<std::uint32_t> state_digest(std::uint32_t slot, std::uint64_t frontier) {
         const auto b = eng.state_bytes_upto(slot, frontier);
-        auto comps = state_components(b.size(), world, frontier);
+        const auto shard = eng.kv_shard_enabled() ? std::optional<unsigned>{control.rank} : std::nullopt;
+        auto comps = gs::state_digest_components(b.size(), world, frontier, shard, digest_mtp_loaded);
         if (comps.empty()) comps.push_back({"all", b.size(), false});
         std::vector<std::uint32_t> out;
         std::size_t o = 0;
@@ -1567,6 +1539,7 @@ int main(int argc, char** argv) {
         ops.spec.assign(opt.slots, {});
         ops.hp_row.assign(opt.slots, 0);
         ops.world = opt.world;
+        ops.digest_mtp_loaded = opt.mtp;
         ops.idle_communicator = comm.get();
         const bool turbo_candidate = turbo_prefill_device && rd::measured_prefill_layout(eng.prefill_pipeline()) &&
             !deployment.plan && !serial && rtx_prefill.empty() && import_listen.empty();
@@ -2072,7 +2045,8 @@ int main(int argc, char** argv) {
                                 std::size_t total = 0;
                                 for (std::size_t i = 2; i + 1 < arm[1].d0.size(); i += 4)
                                     total += static_cast<std::size_t>(arm[1].d0[i]) | (static_cast<std::size_t>(arm[1].d0[i + 1]) << 32);
-                                auto c = state_components(total, opt.world, arm[1].frontier);
+                                const auto shard = eng.kv_shard_enabled() ? std::optional<unsigned>{0} : std::nullopt;
+                                auto c = gs::state_digest_components(total, opt.world, arm[1].frontier, shard, opt.mtp);
                                 if (c.empty()) c.push_back({"all", total, false});
                                 return c;
                             }();
@@ -2158,15 +2132,17 @@ int main(int argc, char** argv) {
                         const auto prefix_prompts =
                             selftest_prefix_long > 0 ? selftest_long_prompts(*tokenizer, std::min(selftest, opt.slots), selftest_prefix_long) : prompts;
                         // Per request: both ranks' component digests (Ops::state_digest), MTP layer marked from the
-                        // component layout (state_components; one "all" component when the sizes do not add up).
-                        const auto take = [&lead, world = opt.world] {
+                        // rank-0 layout. Both ranks have the same component order, even with DSA sharding.
+                        const auto shard = eng.kv_shard_enabled() ? std::optional<unsigned>{0} : std::nullopt;
+                        const auto take = [&lead, world = opt.world, shard, mtp_loaded = opt.mtp] {
                             std::vector<gs::SelftestDigest> d;
                             for (auto& g : lead.take_digests()) {
                                 std::size_t total = 0;
                                 for (std::size_t w = 2; w + 1 < g.rank0.size(); w += 4)
                                     total += static_cast<std::size_t>(g.rank0[w] | (std::uint64_t{g.rank0[w + 1]} << 32));
                                 std::vector<bool> mtp;
-                                for (const auto& c : state_components(total, world, g.frontier)) mtp.push_back(c.mtp);
+                                for (const auto& c : gs::state_digest_components(total, world, g.frontier, shard, mtp_loaded))
+                                    mtp.push_back(c.mtp);
                                 if (mtp.size() != g.rank0.size() / 4) mtp.clear();
                                 d.push_back({g.key, g.frontier, std::move(g.rank0), std::move(g.rank1), std::move(mtp)});
                             }

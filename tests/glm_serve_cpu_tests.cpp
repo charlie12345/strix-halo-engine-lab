@@ -670,9 +670,19 @@ PairRun run_pair(unsigned n, std::uint32_t slots, bool batch, std::uint32_t toke
                     hooks.long_prompts.push_back(std::move(t));
                 }
                 std::function<std::vector<gs::SelftestDigest>()> take;
-                if (digests) take = [&lead] {
+                if (digests) take = [&lead, mtp, draft_hash = std::uint32_t{0}]() mutable {
                     std::vector<gs::SelftestDigest> d;
-                    for (auto& g : lead.take_digests()) d.push_back({g.key, g.frontier, std::move(g.rank0), std::move(g.rank1), {}});
+                    for (auto& g : lead.take_digests()) {
+                        std::vector<bool> mask;
+                        if (mtp) {
+                            // Vary the drafter's bytes without changing its layout or the trunk.
+                            ++draft_hash;
+                            g.rank0.insert(g.rank0.end(), {draft_hash, 0, 4, 0});
+                            g.rank1.insert(g.rank1.end(), {draft_hash, 0, 4, 0});
+                            mask = {false, true};
+                        }
+                        d.push_back({g.key, g.frontier, std::move(g.rank0), std::move(g.rank1), std::move(mask)});
+                    }
                     return d;
                 };
                 if (prefix) out.result.exact = gs::run_prefix_selftest(queue, prompts(n), tokens, gs::default_stop_ids(), {17, 23},
@@ -2127,6 +2137,19 @@ int main(int argc, char** argv) {
         CHECK(r.stats.prefix_refused == 0 && f.stats.prefix_refused > 0);
     }
 
+    // A short sharded prefix gives rank 1 no DSA rows. The digest order still includes four MTP components there.
+    {
+        constexpr std::size_t kda = 34 * (32 * 128 * 128 * 4 + 3 * 32 * 128 * 3 * 4);
+        constexpr std::size_t header = sizeof(strix::glm::kvshard::SnapshotKey);
+        constexpr std::size_t dsa = 12 * 3 * (512 * 2 + 2 * 128 * 2);
+        const auto left = gs::state_digest_components(header + kda + dsa, 2, 3, 0, true);
+        const auto right = gs::state_digest_components(header + kda, 2, 3, 1, true);
+        CHECK(left.size() == 117 && right.size() == left.size());
+        CHECK(left.front().bytes == header && !left.front().mtp && left.back().mtp);
+        CHECK(right.back().mtp && right.back().bytes == 0);
+        CHECK(std::count_if(right.begin(), right.end(), [](const auto& c) { return c.mtp; }) == 4);
+    }
+
     // State digests (--selftest-prefix): each warm (restored) request's per-rank state digest after its prefill equals
     // the cleared-cache run of the same request. A restore that corrupts state the tokens have not read yet keeps every
     // token equal (the token check alone passes) and fails only the digest check, on that rank only.
@@ -2141,6 +2164,7 @@ int main(int argc, char** argv) {
         const auto d = line(ok, "prefix selftest state digest:");
         CHECK(ok.result.exact && ok.stats.prefix_hits >= 3 && d.find("EXACT") != std::string::npos);
         CHECK(d.find("12/12") != std::string::npos);  // 3 prompts x (turn 1 + turn 2) x (alone + batched)
+        if (mtp) CHECK(d.find("mtp layer 0/24") != std::string::npos);
         auto bad = run_pair(3, 4, true, 16, 0, hello_for(4, 4096, 2), mtp, 7, 0, 0, false, mtp,
                             nullptr, 0, false, false, 0, true, false, 1ULL << 20, false, false, false, true, true);
         CHECK(bad.lead_error.empty() && bad.follow_error.empty() && bad.driver_error.empty());

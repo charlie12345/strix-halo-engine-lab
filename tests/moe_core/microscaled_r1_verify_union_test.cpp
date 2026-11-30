@@ -1,5 +1,6 @@
 #include "moe_core/microscaled_r1.hpp"
 #include "route_replay.hpp"
+#include "verify_union_reference.hpp"
 
 #include <algorithm>
 #include <array>
@@ -14,6 +15,7 @@
 
 namespace {
 namespace eu = strix::moe::expert_union;
+namespace r1 = strix::moe_core::microscaled_r1;
 namespace packed = strix::weight::microscaled;
 namespace sf = strix::weight::scalar_float;
 
@@ -36,6 +38,39 @@ void require(bool ok, const char* message) {
     if (ok) return;
     std::fprintf(stderr, "%s\n", message);
     std::exit(1);
+}
+
+void serial_activation_scratch() {
+    constexpr unsigned rows = 2U, row_codes = kTopK * kFfn;
+    constexpr std::uint16_t sentinel = 0x7654U;
+    constexpr std::array<std::uint16_t, rows> codes{0x3f80U, 0x4000U};
+    std::array<unsigned, rows * kTopK> ids{};
+    std::array<float, rows * kTopK> weights{};
+    std::array<float, rows * kHidden> input{}, output{};
+    std::array<std::uint16_t, rows * row_codes> activation{}, expected{};
+    const r1::Args batch{nullptr, ids.data(), weights.data(), nullptr, input.data(), activation.data(), output.data(),
+                         kExperts, kHidden, kFfn, 0.0F, 0.0F};
+
+    // Model one launch's gate/up stores and down read. Distinct BF16 codes make overwritten rows visible.
+    const auto run_serial = [&](auto slice) {
+        activation.fill(sentinel);
+        output.fill(0.0F);
+        for (unsigned row = 0; row < rows; ++row) {
+            const auto part = slice(batch, row);
+            std::fill_n(part.activation, row_codes, codes[row]);
+            part.output[0] = sf::u2f(std::uint32_t{part.activation[0]} << 16U);
+        }
+    };
+    for (unsigned row = 0; row < rows; ++row) std::fill_n(expected.data() + row * row_codes, row_codes, codes[row]);
+
+    run_serial(r1::rows_chunk<kTopK>);
+    const auto reused_output = output;
+    require(activation.front() == codes.back() && activation[row_codes] == sentinel && activation != expected,
+            "legacy serial scratch did not reproduce the overwritten activation and untouched row");
+
+    run_serial(strix::test::verify_reference_row<kTopK>);
+    require(activation == expected, "serial activation snapshot does not match the union layout");
+    require(output == reused_output, "row-local serial scratch changed the output");
 }
 
 template <packed::MatrixFormat Format>
@@ -247,6 +282,7 @@ void panel_expectation() {
 }  // namespace
 
 int main(int argc, char** argv) try {
+    serial_activation_scratch();
     std::vector<strix::test::RouteSample> recorded;
     if (argc == 3 && std::strcmp(argv[1], "--routes") == 0) {
         recorded = strix::test::read_routes(argv[2], kExperts, kTopK, kRows, 16U);

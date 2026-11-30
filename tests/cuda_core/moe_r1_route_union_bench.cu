@@ -20,6 +20,7 @@
 #include "moe_core/microscaled_r1.hpp"
 #include "moe_core/route_wave_kernel.hpp"
 #include "../moe_core/route_replay.hpp"
+#include "../moe_core/verify_union_reference.hpp"
 
 #include <cuda_runtime.h>
 
@@ -575,7 +576,7 @@ void check_recorded(Bench& b, const std::vector<RouteSample>& samples, int iters
 template <MatrixFormat F>
 void verify_single_rows(const r1::Args& args, unsigned rows, cudaStream_t stream) {
     for (unsigned row = 0; row < rows; ++row)
-        check(r1::launch<F, kTop>(r1::rows_chunk<kTop>(args, row), stream, 1U), "single-row reference");
+        check(r1::launch<F, kTop>(strix::test::verify_reference_row<kTop>(args, row), stream), "single-row reference");
 }
 
 template <MatrixFormat F>
@@ -598,8 +599,9 @@ void check_verify_window(Bench& b, r1::Args route_args, unsigned rows, r1::verif
     route_args.activation = b.b.activation;
     verify_planned<F>(route_args, rows, plan, nullptr);
     const auto a = snap(b.a), c = snap(b.b);
+    const bool compare_plan = rows > 1U && !ids.empty();
     bool plan_equal = true;
-    if (rows > 1U && !ids.empty()) {
+    if (compare_plan) {
         const auto host = r1::verify_union::build(ids, rows, kTop, kExperts);
         const auto native = download(plan, 1U).front();
         plan_equal = native.header.count == host.size() && native.header.rows == rows &&
@@ -608,7 +610,15 @@ void check_verify_window(Bench& b, r1::Args route_args, unsigned rows, r1::verif
     }
     char detail[100];
     std::snprintf(detail, sizeof(detail), "%s R=%u routes=%s", name<F>(), rows, routes);
-    verdict("VERIFY_WINDOW", plan_equal && same(a.activation, c.activation) && same(a.output, c.output), detail);
+    const bool activation_equal = same(a.activation, c.activation);
+    const bool output_equal = same(a.output, c.output);
+    const bool equal = plan_equal && activation_equal && output_equal;
+    if (!equal) {
+        std::printf("VERIFY_WINDOW_DETAIL %s plan=%s activation=%s output=%s\n", detail,
+                    compare_plan ? (plan_equal ? "EQUAL" : "DIFF") : "SKIP",
+                    activation_equal ? "EQUAL" : "DIFF", output_equal ? "EQUAL" : "DIFF");
+    }
+    verdict("VERIFY_WINDOW", equal, detail);
 }
 
 template <MatrixFormat F>

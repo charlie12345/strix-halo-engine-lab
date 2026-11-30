@@ -68,7 +68,7 @@ private:
 class DeviceBackend final : public Backend {
 public:
     DeviceBackend(const ModelManifest& model, RopeTables tables, bool inspect, NativeInputContinuation continuation,
-                  DecodeAttentionBands bands)
+                  DecodeAttentionBands bands, prefill::LowBit low_bit)
         : bands_(bands ? std::make_shared<const DecodeAttentionBands>(std::move(bands)) : nullptr),
           config_(model.config), host_embedding_(bind_host_weights(model).embedding), host_head_(bind_host_weights(model).head), metadata_(strix::serve::Json::object()) {
         metadata_.set("backend","gfx1151-device"); metadata_.set("identity",model.identity);
@@ -93,6 +93,13 @@ public:
         // EXL3 packs keep their identity's core order.
         // STRIX_G4_PREFILL_EXACT_MANYROW=0 keeps the passes.
         const bool many_row = enabled("STRIX_G4_PREFILL_EXACT_MANYROW");
+        const bool low_bit_requested = low_bit != prefill::LowBit::off;
+        if (low_bit_requested && !many_row)
+            throw std::invalid_argument("Gemma4 low-bit prefill requires many-row prefill");
+        if (low_bit_requested) {
+            metadata_.set("prefill_low_bit",std::string(prefill::low_bit_identity(low_bit)));
+            if (inspect) metadata_.set("prefill_low_bit_admission","pending-device");
+        }
         // EXL3 packs: STRIX_G4_EXL3_PREFILL=wmma selects the pack's qualified held-out
         // prefill identity g4-exl3-wmma-pf-v1 (FP16 panels decoded once, WMMA
         // GEMMs, canonical attention); bit-changing against the exact route.
@@ -143,7 +150,7 @@ public:
         const bool exl3_pack = bind_host_weights(model).layer.front().gate.format == WeightFormat::exl3_mul1;
         const bool eligible = continuation == NativeInputContinuation::off ||
             (model.identity == arithmetic_id && decode_identity == arithmetic_id &&
-            decode_attention == "exact" && linears == prefill::Linears::exact && !exl3_pack &&
+            decode_attention == "exact" && linears == prefill::Linears::exact && !exl3_pack && !low_bit_requested &&
             std::none_of(model.tensors.begin(),model.tensors.end(),[](const auto& tensor) {
                 return tensor.view.format == WeightFormat::exl3_mul1;
             }) && model.cache_dtype == "F32");
@@ -159,7 +166,8 @@ public:
                 throw std::logic_error("a8 prefill requires g4-a8-v1 decode");
             if (many_row) {
                 prefill_ = std::make_unique<prefill::DevicePrefill>(target_->borrow_device_weights(),tables,
-                    prefill::Residency::device,false,attention,linears);
+                    prefill::Residency::device,false,attention,linears,low_bit);
+                if (low_bit_requested) metadata_.set("prefill_low_bit_matrices",std::uint64_t(prefill_->stats().low_bit_matrices));
                 // The decode tail evaluates the prompt's last rows (prefill_rows never asks for a head): a pass's rows
                 // stop at the last K/V-owning or tapped layer (LAST_KV, off: STRIX_G4_PREFILL_LAST_KV=0).
                 prefill_->keep_last_row(false);
@@ -170,7 +178,7 @@ public:
         // Report the identity the device resolved (STRIX_G4_IDENTITY may select g4-a8-v1), not the static model one.
         if (target_) metadata_.set("identity",target_->stats().identity);
         else metadata_.set("identity",decode_identity);
-        prefill_matches_decode_ = decode_attention == "exact" &&
+        prefill_matches_decode_ = !low_bit_requested && decode_attention == "exact" &&
                                   ((linears == prefill::Linears::exact && decode_identity != a8::arithmetic_id) ||
                                    (linears == prefill::Linears::a8 && decode_identity == a8::arithmetic_id));
         if (prefill_ && prefill_->stats().linears != linears)
@@ -178,7 +186,7 @@ public:
         metadata_.set("prefill_matches_decode",prefill_matches_decode_);
         // Batched passes have byte records on three routes only: prefill-exact on non-EXL3 packs, g4-wmma-pf-v1 and
         // g4-wmma-pf-v2. Every other route (a8, EXL3 wmma or exact core order, any later identity) keeps one call per stream.
-        prefill_batch_ = prefill_ && !exl3_pack && !exl3_wmma &&
+        prefill_batch_ = prefill_ && !exl3_pack && !exl3_wmma && !low_bit_requested &&
                          (wmma_route ? route == "v1" || route == "v2" : linears == prefill::Linears::exact);
         // Experimental grouping for the canonical a8 and EXL3 exact-core paths. A group keeps each
         // segment on its own attention geometry and every grouped linear on its many-row form.
@@ -439,8 +447,8 @@ private:
 };
 }
 std::unique_ptr<Backend> make_device_backend(const ModelManifest& model, RopeTables tables, bool inspect, NativeInputContinuation continuation,
-    DecodeAttentionBands bands) {
-    return std::make_unique<DeviceBackend>(model,tables,inspect,continuation,std::move(bands));
+    DecodeAttentionBands bands, prefill::LowBit low_bit) {
+    return std::make_unique<DeviceBackend>(model,tables,inspect,continuation,std::move(bands),low_bit);
 }
 DraftFactory device_drafts(const dflash::Weights& weights, dflash::RopeView rope, LinearView embedding,
     Backend* backend, bool prepare, LinearView head) {

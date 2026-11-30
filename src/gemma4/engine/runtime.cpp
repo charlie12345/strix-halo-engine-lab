@@ -18,6 +18,7 @@
 #include "strix/env_flags.hpp"
 #ifdef STRIX_GEMMA4_DEVICE_BACKEND
 #include "device/hip_cost_identity.hpp"
+#include "pair.hpp"
 #endif
 
 namespace strix::gemma4::engine {
@@ -291,6 +292,14 @@ std::string read_text(const std::filesystem::path& path) {
     return {std::istreambuf_iterator<char>(f),std::istreambuf_iterator<char>()};
 }
 Runtime::Runtime(const Options& o) {
+    const auto* low_bit_entry = o.profile.find(prefill::low_bit_lever);
+    const auto low_bit = low_bit_entry ? prefill::parse_low_bit(low_bit_entry->value) : prefill::LowBit::off;
+    if (low_bit != prefill::LowBit::off && o.backend != "device")
+        throw std::invalid_argument("Gemma4 low-bit prefill requires the HIP device backend");
+#ifdef STRIX_GEMMA4_DEVICE_BACKEND
+    if (low_bit != prefill::LowBit::off && pair_enabled())
+        throw std::invalid_argument("Gemma4 low-bit prefill measurement requires single-device execution");
+#endif
 #ifdef STRIX_GEMMA4_INTEL_BACKEND
     std::unique_ptr<core::DenseReference> reference;
 #endif
@@ -335,7 +344,7 @@ Runtime::Runtime(const Options& o) {
 #endif
     else {
 #ifdef STRIX_GEMMA4_DEVICE_BACKEND
-        backend = make_device_backend(manifest,rope.view,o.inspect,NativeInputContinuation::off,o.decode_bands);
+        backend = make_device_backend(manifest,rope.view,o.inspect,NativeInputContinuation::off,o.decode_bands,low_bit);
 #else
         throw std::invalid_argument("device backend is not built");
 #endif

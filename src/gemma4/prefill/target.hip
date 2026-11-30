@@ -1,5 +1,6 @@
 #include "device.hpp"
 #include "a8_linear.hpp"
+#include "low_bit_hip.hpp"
 #include "gemma4/kernels/a8_ops.hpp"
 #include "validation.hpp"
 #include "gemma4/kernels/rows_linear.hpp"
@@ -110,6 +111,10 @@ struct DevicePrefill::Impl {
     std::map<const std::uint8_t*, std::unique_ptr<PreparedLinear>> prepared;
     std::map<const std::uint8_t*, std::unique_ptr<A8Prepared>> a8_prepared;
     Buffer a8_scratch;
+    LowBitWeights low_bit_weights;
+    LowBitWeights::Scratch low_bit_scratch, side_low_bit_scratch;
+    LowBit low_bit = LowBit::off;
+    bool low_bit_engaged = false;
     Buffer sliding, global, residual, x, q, k, v, att, out, gate, up, ple, logits, taps;
     Buffer tokens, positions, reads, writes, scores, maxima, partials, failure, halves, maximum, attention_halves, global_halves, pair_halves, last_row;
     Buffer canonical_scores, canonical_denominators, canonical_packed, exl3_scratch, flash_workspace;
@@ -183,12 +188,17 @@ struct DevicePrefill::Impl {
         if (side_halves.size() < halves.size()) side_halves.resize(halves.size());
         if (side_exl3.size() < exl3_scratch.size()) side_exl3.resize(exl3_scratch.size());
         if (side_a8.size() < a8_scratch.size()) side_a8.resize(a8_scratch.size());
+        low_bit_weights.reserve(side_low_bit_scratch, rows_capacity);
     }
     // body runs on the side queue after the queue's last fork() mark; done marks its end.
     void fork() { checked(hipEventRecord(forked, queue)); }
     template <class F> void on_side(hipEvent_t done, F body) {
         checked(hipStreamWaitEvent(side_queue, forked, 0));
-        const auto swap = [&] { std::swap(queue, side_queue); std::swap(halves, side_halves); std::swap(exl3_scratch, side_exl3); std::swap(a8_scratch, side_a8); };
+        const auto swap = [&] {
+            std::swap(queue, side_queue); std::swap(halves, side_halves);
+            std::swap(exl3_scratch, side_exl3); std::swap(a8_scratch, side_a8);
+            std::swap(low_bit_scratch, side_low_bit_scratch);
+        };
         swap();
         try { body(); } catch (...) { swap(); throw; }
         swap();
@@ -213,6 +223,7 @@ struct DevicePrefill::Impl {
         const std::size_t panels = split_panels ? 2 : 1;
         halves.resize(panels * rows * std::size_t((std::max({c.hidden, c.inter, c.heads * 512, c.ple_dim}) + 15U) / 16U) * 16 * sizeof(std::uint16_t));
         if (fuse_ffn) pair_halves.resize(panels * rows * std::size_t((c.hidden + 15U) / 16U) * 16 * sizeof(std::uint16_t));
+        low_bit_weights.reserve(low_bit_scratch, rows);
         rows_capacity = rows;
     }
     ~Impl() {
@@ -287,8 +298,10 @@ struct DevicePrefill::Impl {
         if (it == precisions.end()) it = precisions.emplace(op, policy.lookup(op)).first;
         return it->second;
     }
-    bool fused(const std::string& name, LinearView wg, LinearView wu, LinearView down) {
+    bool fused(const std::string& name, LinearView wg, LinearView wu, LinearView down, unsigned rows) {
         if (!fuse_ffn || stats.direct < 3 || down.format == WeightFormat::exl3_mul1) return false;
+        for (const auto matrix : {wg, wu, down})
+            if (low_bit_weights.uses(matrix, rows)) return false;
         // A corrected down still fuses: the pair kernel emits its low panel.
         const auto pg = precision_of(name + "gate");
         if (pg == LinearPrecision::exact || precision_of(name + "up") != pg ||
@@ -358,8 +371,9 @@ struct DevicePrefill::Impl {
         }
     }
     // The second of two consecutive a8 dots over the same input reuses its codes.
-    bool a8_same(LinearView first, LinearView second) const {
-        return stats.linears == Linears::a8 && a8::quantized(first.format) && a8::quantized(second.format) && first.inputs == second.inputs;
+    bool a8_same(LinearView first, LinearView second, unsigned rows) const {
+        return stats.linears == Linears::a8 && a8::quantized(first.format) && a8::quantized(second.format) &&
+            first.inputs == second.inputs && !low_bit_weights.uses(first, rows) && !low_bit_weights.uses(second, rows);
     }
     std::map<const std::uint8_t*, std::unique_ptr<A8Prepared>>::iterator prepare_a8(LinearView matrix) {
         auto p = std::make_unique<A8Prepared>(matrix, queue);
@@ -406,6 +420,19 @@ struct DevicePrefill::Impl {
         const auto index = unsigned(ranges.size());
         ranges.push_back({name, 0.0F});
         const auto before = stats.linear_ms;
+        if (name != "head" && low_bit_weights.uses(matrix, rows)) {
+            if (preconverted) throw std::logic_error("Gemma4 low-bit projection received pre-converted input");
+            timing(stats.linear_ms, [&] {
+                low_bit_weights.project(matrix, input, output, rows, low_bit_scratch, queue, failure.as<unsigned>());
+            });
+            if (profile) {
+                auto& p = stats.kernels[name];
+                ++p.calls; p.ms += stats.linear_ms - before; p.matrix_ms += stats.linear_ms - before;
+                p.flops += 2.0 * rows * matrix.inputs * matrix.outputs;
+            }
+            low_bit_engaged = true;
+            return;
+        }
         if (stats.linears == Linears::a8 && a8::quantized(matrix.format)) {
             timing(stats.linear_ms, [&] { a8_dot(matrix, input, rows, output, preconverted); });
             if (profile) {
@@ -446,12 +473,13 @@ struct DevicePrefill::Impl {
     // q, k and v read the same normalized input: k and v may reuse the panels
     // q's conversion left in halves (same FP16 operands, same bytes) when all
     // three run panel GEMMs of one precision on non-EXL3 packs.
-    bool share_qkv_panels(const std::string& name, LinearView wq, LinearView wk, LinearView wv) {
+    bool share_qkv_panels(const std::string& name, LinearView wq, LinearView wk, LinearView wv, unsigned rows) {
         if (stats.linears != Linears::wmma || stats.direct < 3 || !qkv_share_enabled()) return false;
         const auto mode = precision_of(name + "q");
         if (mode == LinearPrecision::exact || precision_of(name + "k") != mode || precision_of(name + "v") != mode) return false;
         for (const auto& m : {wq, wk, wv})
-            if (m.format == WeightFormat::exl3_mul1 || m.inputs != wq.inputs || !prepared.contains(m.data)) return false;
+            if (m.format == WeightFormat::exl3_mul1 || m.inputs != wq.inputs || !prepared.contains(m.data) ||
+                low_bit_weights.uses(m, rows)) return false;
         return true;
     }
     void norm(const Buffer& input, LinearView weight, Buffer& output, unsigned vectors, unsigned width) {
@@ -483,7 +511,7 @@ struct DevicePrefill::Impl {
     }
 };
 DevicePrefill::DevicePrefill(HostWeights weights, RopeTables t, Residency residency, bool profile, AttentionMode attention,
-                             Linears linears) : impl_(std::make_unique<Impl>()) {
+                             Linears linears, LowBit low_bit) : impl_(std::make_unique<Impl>()) {
     detail::validate_weights(weights);
     gpu::require_device();
     if (std::fegetround() != FE_TONEAREST) throw std::invalid_argument("prefill requires RNE");
@@ -494,6 +522,7 @@ DevicePrefill::DevicePrefill(HostWeights weights, RopeTables t, Residency reside
     b.stats.attention_packed = attention == AttentionMode::flash || (attention == AttentionMode::wmma && attention_pack_enabled());
     b.stats.canonical_kernel = attention == AttentionMode::canonical && canonical_kernel_enabled();
     b.stats.linears = linears;
+    b.low_bit = low_bit;
     b.stats.tiled = linears == Linears::wmma && tiled_enabled();
     b.stats.prepared = prepared_enabled() && b.stats.tiled;
     b.stats.direct = b.stats.prepared ? direct_mode() : 0;
@@ -511,6 +540,9 @@ DevicePrefill::DevicePrefill(HostWeights weights, RopeTables t, Residency reside
     b.sliding.resize(t.sliding.size_bytes()); b.sliding.upload(t.sliding.data(), b.sliding.size());
     b.global.resize(t.global.size_bytes()); b.global.upload(t.global.data(), b.global.size());
     checked(hipStreamCreateWithFlags(&b.queue, hipStreamNonBlocking));
+    b.low_bit_weights.prepare(low_bit, b.w, b.queue);
+    b.stats.low_bit_matrices = b.low_bit_weights.count();
+    b.stats.prepared_bytes += b.low_bit_weights.bytes();
     if (b.stats.prepared) {
         const auto prepare = [&](LinearView matrix) {
             if (matrix.data && !b.prepared.contains(matrix.data)) {
@@ -603,6 +635,7 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
     const gpu::PrefillInFlight in_flight;
     // KV_QUEUE: the commit publishes this pass's rows on the queue that wrote them.
     for (const auto& p : parts) if (p.tx->stream->writer_queue) p.tx->stream->queue = b.queue;
+    b.low_bit_engaged = false;
     ChunkResult result; result.rows = n; result.vocab = c.vocab; result.tap_width = 5 * c.hidden;
     if (n > chunk_rows) result.levers |= lever_chunk_1024;
     // PAIR (prefill/pair.hpp): stage A runs layers [0, cut) and ships the seam; stage B receives it and runs
@@ -645,7 +678,8 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
                    {.taps = want_taps ? std::span<const std::uint32_t>(tap_layers) : std::span<const std::uint32_t>{},
                     .every_row = all_logits || hidden_every || (hidden_last && parts.size() > 1),
                     .head_row = logits || b.keep_last_row || hidden_last,
-                    .tail_row_invariant = b.stats.attention == AttentionMode::canonical && b.stats.linears == Linears::exact,
+                    .tail_row_invariant = b.stats.attention == AttentionMode::canonical && b.stats.linears == Linears::exact &&
+                                           b.low_bit == LowBit::off,
                     .head_row_tolerant = draft_tail && hidden_last && !logits && !b.keep_last_row &&
                                          b.stats.attention != AttentionMode::wmma})
         : lv::Plan{c.layers, c.layers, false, false};
@@ -842,11 +876,11 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
             if (!x_ready) b.norm(b.residual, y.input_norm, b.x, live, c.hidden);
             x_ready = false;
             // Without the side queue, k and v read q's converted panels.
-            const bool share = !side && a.producer == l && b.share_qkv_panels(name, y.q, y.k, y.v);
+            const bool share = !side && a.producer == l && b.share_qkv_panels(name, y.q, y.k, y.v, live);
             const auto q_slot = unsigned(b.ranges.size());
             const auto kv = [&] {
                 if (share) { b.range_aliases.push_back({q_slot + 1, q_slot}); b.range_aliases.push_back({q_slot + 2, q_slot}); }
-                b.dot(name + "k", y.k, b.x.as<float>(), b.k.as<float>(), live, share); b.dot(name + "v", y.v, b.x.as<float>(), b.v.as<float>(), live, share || b.a8_same(y.k, y.v));
+                b.dot(name + "k", y.k, b.x.as<float>(), b.k.as<float>(), live, share); b.dot(name + "v", y.v, b.x.as<float>(), b.v.as<float>(), live, share || b.a8_same(y.k, y.v, live));
                 b.head(b.k, y.k_norm, live, c.kv_heads, d, global);
                 gpu::norm(b.v.as<float>(), {}, b.v.as<float>(), live * c.kv_heads, d, b.queue, b.failure.as<unsigned>());
                 gpu::store_overlay(b.k.as<float>(), b.v.as<float>(), b.writes.as<gpu::KvWrite>() + std::size_t(l) * n, live, c.kv_heads * d, b.queue);
@@ -949,11 +983,12 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
             } else if (b.stats.linears != Linears::wmma) {
                 // The decode target's gate_up: gelu_tanh(gate) * up stored per element.
                 bool down_done = false;
-                if (y.gate.format == WeightFormat::exl3_mul1 || y.up.format == WeightFormat::exl3_mul1 || b.stats.linears == Linears::a8) {
-                    // EXL3 packs: separate linears (each profiled), then the decode target's gelu product.
+                if (y.gate.format == WeightFormat::exl3_mul1 || y.up.format == WeightFormat::exl3_mul1 || b.stats.linears == Linears::a8 ||
+                    b.low_bit_weights.uses(y.gate, live) || b.low_bit_weights.uses(y.up, live)) {
+                    // Split gate and up so each projection can use its own weight format.
                     b.dot(name + "gate", y.gate, b.x.as<float>(), b.gate.as<float>(), live);
-                    b.dot(name + "up", y.up, b.x.as<float>(), b.up.as<float>(), live, b.a8_same(y.gate, y.up));
-                    if (b.stats.linears == Linears::a8 && live > 8 && a8_prefill_supported(y.down)) {
+                    b.dot(name + "up", y.up, b.x.as<float>(), b.up.as<float>(), live, b.a8_same(y.gate, y.up, live));
+                    if (b.stats.linears == Linears::a8 && live > 8 && a8_prefill_supported(y.down) && !b.low_bit_weights.uses(y.down, live)) {
                         b.a8_down(name + "down", y.down, live);
                         down_done = true;
                     } else
@@ -968,7 +1003,7 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
                 if (!down_done) b.dot(name + "down", y.down, b.gate.as<float>(), b.out.as<float>(), live);
             } else if (b.exl3_pair(name, y.gate, y.up, y.down, live)) {
                 b.dot(name + "down", y.down, b.gate.as<float>(), b.out.as<float>(), live, true);
-            } else if (b.fused(name, y.gate, y.up, y.down)) {
+            } else if (b.fused(name, y.gate, y.up, y.down, live)) {
                 b.gelu_pair(name, y.gate, y.up, live);
                 b.dot(name + "down", y.down, b.gate.as<float>(), b.out.as<float>(), live, true);
             } else {
@@ -1088,6 +1123,7 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
         for (const auto& p : parts) p.tx->failed = true;
         throw;
     }
+    if (b.low_bit_engaged) result.levers |= b.low_bit == LowBit::q8_a8 ? lever_q8_a8 : lever_iu4a4;
     if (parts.size() == 1) return {std::move(result)};
     // Each segment gets its own rows of the pass (taps, hidden; views stay views). Host time is the pass's.
     std::vector<ChunkResult> out(parts.size());

@@ -1,4 +1,5 @@
 #include "strix/profiles/gemma4.hpp"
+#include "gemma4/prefill/low_bit.hpp"
 #include "strix/session/kv_precision.hpp"
 
 #include <cstdlib>
@@ -58,6 +59,14 @@ constexpr strix::profile::LadderRow dattn_band(std::uint64_t lo, std::uint64_t h
     row.band_evidence.gate_scope = dattn_gate_receipt;
     return row;
 }
+// An explicit measurement arm has no timed default and leaves existing ladder keys intact.
+constexpr Lever low_bit_prefill{
+    .name = prefill::low_bit_lever, .env = prefill::low_bit_switch, .builtin = "off",
+    .kind = Kind::bit_changing, .apps = engine, .off = "0",
+    .source = "HIP prefill Q8_0 x A8 or rotated IU4 x A4; FAST/TURBO measurement only",
+    .identity = {{{"off", "v1"}, {"0", "v1"}, {"q8_a8", prefill::low_bit_identity(prefill::LowBit::q8_a8)},
+                  {"iu4a4", prefill::low_bit_identity(prefill::LowBit::iu4a4)}}}};
+
 // Profile columns: default, fast, quality, turbo (an empty turbo cell reads the fast cell). One row per lever;
 // an owner merge (or a passed gate) flips its own `runnable` / `ready` column (and, if its switch name differs, `env`) on its own row.
 constexpr Lever table[] = {
@@ -438,6 +447,16 @@ Resolution resolve(Name profile, App app, const Inputs& inputs, std::span<const 
             }
             out.entries.push_back(std::move(entry));
     });
+    if (app == App::engine && (profile == Name::fast || profile == Name::turbo)) {
+        const auto* given = lookup(inputs.cli, low_bit_prefill.name);
+        const char* exported = environment(inputs.env, prefill::low_bit_switch);
+        if (given || exported) {
+            const std::string_view value = given ? std::string_view(*given) : std::string_view(exported);
+            const auto mode = prefill::parse_low_bit(value);
+            const auto status = mode == prefill::LowBit::off ? Status::off : given ? Status::explicit_cli : Status::explicit_env;
+            out.entries.push_back({&low_bit_prefill, mode == prefill::LowBit::off ? "off" : std::string(value), status});
+        }
+    }
     return out;
 }
 

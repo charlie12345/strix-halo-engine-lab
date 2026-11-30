@@ -1336,6 +1336,34 @@ ExecutionBufferAddress prepare_parallel_router_workspace(
     return workspace;
 }
 
+// One-row router logits on the staged rows form (16 experts per block, 8 loader waves, activations staged in LDS):
+// the same ascending fused chain per expert as parallel_moe_route_logits_kernel, so the logits are bit-identical.
+// The parallel form waits one DRAM round trip per 256-feature tile (41 us per 2560 x 512 F32 router in the Qwen
+// Flash decode trace); the staged form keeps 64 KB per block in flight. bf16: the registered BF16 copy of
+// BF16-exact F32 weights (half the bytes, the loaders widen them before LDS), else nullptr. STRIX_ROUTER_STAGED=0: off.
+// Returns false when not eligible (the caller keeps its form).
+template <typename Activation>
+bool launch_staged_router_one_row(const void* hidden, const float* f32, const void* bf16,
+    std::uint32_t hidden_size, std::uint32_t expert_count, float* workspace, hipStream_t stream) {
+    static const bool staged = strix::envcfg::flag("STRIX_ROUTER_STAGED", true);
+    const auto weights = bf16 ? reinterpret_cast<std::uintptr_t>(bf16) : reinterpret_cast<std::uintptr_t>(f32);
+    if (!staged || workspace == nullptr || !staged_router_one_row_eligible(hidden_size, expert_count,
+            reinterpret_cast<std::uintptr_t>(hidden), weights))
+        return false;
+    RouterRowsArgs args{};
+    args.hidden[0] = hidden;
+    args.workspace[0] = workspace;
+    constexpr std::uint32_t experts = 16U, loaders = 8U;
+    const dim3 grid((expert_count + experts - 1U) / experts), block(32U * (staged_router_chain_waves<1U>() + loaders));
+    if (bf16)
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<Activation, 1U, 20U, loaders, true, experts, true>),
+            grid, block, 0, stream, args, bf16, expert_count);
+    else
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<Activation, 1U, 20U, loaders, false, experts, true>),
+            grid, block, 0, stream, args, f32, expert_count);
+    return true;
+}
+
 template <typename Activation, RouterWeightKind WeightKind>
 void launch_typed(
     const ExecutionDispatchContext& context, const HipMoeRouteLauncherConfig& config,
@@ -1350,7 +1378,13 @@ void launch_typed(
     const bool half = bf16 && bf16->kind == q6p::Kind::bf16 && bf16->rows == config.expert_count && bf16->cols == config.hidden_size;
     const bool staged = config.staged_logits && WeightKind == RouterWeightKind::f32 &&
         !half && staged_router_logits_eligible(config.hidden_size, config.expert_count, 0, weight.address);
-    if (staged) {
+    // One decode row: the staged rows form (bit-identical logits), on the BF16 copy when one is registered.
+    const bool one_row = WeightKind == RouterWeightKind::f32 && context.logical_rows == 1U && !staged &&
+        launch_staged_router_one_row<Activation>(reinterpret_cast<const void*>(hidden.address),
+            reinterpret_cast<const float*>(weight.address), half ? static_cast<const void*>(bf16->base) : nullptr,
+            config.hidden_size, config.expert_count, reinterpret_cast<float*>(workspace.address), hip_execution_stream());
+    if (one_row) {
+    } else if (staged) {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_moe_route_logits_kernel<Activation>),
             dim3(256U, context.logical_rows), dim3(256U), 0, hip_execution_stream(),
             reinterpret_cast<const Activation*>(hidden.address), reinterpret_cast<const void*>(weight.address),
@@ -2374,7 +2408,11 @@ void launch_hip_mtp_route(const MtpNativeContext& c,void* stream) {
     // The one-row staged chains (same bits as parallel_moe_route_logits_kernel); STRIX_ROUTER_STAGED=0: off.
     static const bool staged=strix::envcfg::flag("STRIX_ROUTER_STAGED", true);
     const auto* bf16 = q6p::find(reinterpret_cast<const void*>(c.tensors->router.runtime->address));
-    if (bf16 && bf16->kind == q6p::Kind::bf16 && bf16->rows == e && bf16->cols == h) {
+    const bool half = bf16 && bf16->kind == q6p::Kind::bf16 && bf16->rows == e && bf16->cols == h;
+    if (half && launch_staged_router_one_row<std::uint16_t>(reinterpret_cast<const void*>(hidden0), nullptr, bf16->base,
+            h, e, workspace, reinterpret_cast<hipStream_t>(stream))) {
+        // The BF16 copy on the staged rows form (same chains as the parallel form below).
+    } else if (half) {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(parallel_moe_route_logits_kernel<std::uint16_t,RouterWeightKind::bf16>),
             dim3((e+kRouterExpertsPerBlock-1)/kRouterExpertsPerBlock),dim3(kRouterProjectionThreads),0,
             reinterpret_cast<hipStream_t>(stream),reinterpret_cast<const std::uint16_t*>(hidden0),

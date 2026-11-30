@@ -137,6 +137,17 @@ seven draft rows for one lane and two with multiple lanes, subject to the round
 budget. Use `--speculation off` to run the CLI target alone.
 [Default drafting by route](../../architecture/09-speculative-decoding.md#default-drafting-by-route).
 
+Set `STRIX_DFLASH_ROW_WINDOW=1` to use the DFlash 2 host reference's
+sliding context on CUDA and HIP. For anchor `A`, block length `R`, and
+nonzero window `W`, row `r` sees keys in
+`[min(A, max(0, A + r - W + 1)), A + R)`. The entire draft block is
+bidirectional, and attention skips key tiles outside the first row's range.
+`STRIX_INK_DSPARK_ROW_WINDOW=1` opts the DSpark local layers into the same policy.
+DSpark defaults to the checkpoint's block-anchored window. DFlash 2 keeps the
+block-anchored default for `W > 1` pending acceptance and decode measurements.
+The switches can change draft proposals and accepted tokens per round. The
+target still verifies every committed proposal using the same target policy.
+
 | Tier | HIP resident CLI block arm | Block `wins_ties` | Additional HIP arithmetic |
 |---|---|---|---|
 | EXACT | Automatic with a valid asset | true | BF16 attention and head, BF16 expert operand image |

@@ -5,6 +5,7 @@
 #include "inkling2_mini_dspark_context.hpp"
 #include "inkling2_mini_resident_decoder.hpp"
 #include "ops/glu/swiglu_rows.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/spec/draft/pick_confidence.hpp"
 
 #include <memory>
@@ -14,25 +15,31 @@ namespace strix::inkling2 {
 namespace mini_dspark_device {
 
 #if defined(__HIPCC__)
+template <bool RowWindow>
 struct HipAttentionPolicy
-    : attn_core::dense::PreparedBf16Policy<kHeadWidth, kQueryHeads / kKvHeads, false, false, 1U, 16U, true> {
+    : attn_core::dense::PreparedBf16Policy<kHeadWidth, kQueryHeads / kKvHeads, false, false, 1U, 16U, true,
+                                         false, RowWindow> {
     static constexpr float kScaleLog2 = 0.08838834764831845F * 1.4426950408889634F;
 };
 #endif
 
-inline void attend(unsigned window, unsigned anchor, session::VisitKvRows cache, const float* q, const float* k,
-                   const float* v, float* output, const std::uint16_t* zeros, unsigned* failure,
+inline void attend(unsigned window, bool row_window, unsigned anchor, session::VisitKvRows cache,
+                   const float* q, const float* k, const float* v, float* output, const std::uint16_t* zeros, unsigned* failure,
                    mini_gpu::Stream stream) {
     constexpr auto block = MiniDSparkCheckpoint::block;
 #if defined(__HIPCC__)
     const attn_core::PreparedGqaAttentionRows rows{q, k, v, nullptr, nullptr, output, anchor, block};
     const attn_core::dense::PreparedBf16Cache view{cache.keys, cache.values, zeros, cache.slots, cache.wrapped};
-    mini_gpu::check(attn_core::dense::append_prepared_bf16<HipAttentionPolicy, true>(
-        kKvHeads, window, 0U, rows, view, failure, stream, {}, 1U), "attend DSpark block");
+    const auto status = row_window
+        ? attn_core::dense::append_prepared_bf16<HipAttentionPolicy<true>, true>(
+            kKvHeads, window, 0U, rows, view, failure, stream, {}, 1U)
+        : attn_core::dense::append_prepared_bf16<HipAttentionPolicy<false>, true>(
+            kKvHeads, window, 0U, rows, view, failure, stream, {}, 1U);
+    mini_gpu::check(status, "attend DSpark block");
 #else
     (void)zeros;
     const cuda_core::AttentionDims dims{kQueryHeads, kKvHeads, kHeadWidth, 0.08838834764831845F, cache.slots};
-    const cuda_core::PreparedBf16Flash policy{nullptr, nullptr, 0U, window, cache.wrapped, true};
+    const cuda_core::PreparedBf16Flash policy{nullptr, nullptr, 0U, window, cache.wrapped, true, row_window};
     mini_gpu::check(cuda_core::append_attention_prepared_bf16(dims, policy, q, k, v,
         reinterpret_cast<__nv_bfloat16*>(cache.keys), reinterpret_cast<__nv_bfloat16*>(cache.values),
         anchor, block, output, stream, cuda_core::FlashPipe::pad2, failure), "attend DSpark block");
@@ -181,8 +188,10 @@ private:
         target_.backend_.dense(normalized_.data(), kHiddenWidth, D::block, qkv);
         mini_dspark_device::norm_rotary(query_.data(), get("self_attn.q_norm.weight"), D::block, kQueryHeads, anchor, stream_);
         mini_dspark_device::norm_rotary(key_.data(), get("self_attn.k_norm.weight"), D::block, kKvHeads, anchor, stream_);
-        mini_dspark_device::attend(D::window(layer), anchor, active_context_->cache(layer), query_.data(), key_.data(),
-                                  value_.data(), attended_.data(), zero_.data(), failure_.data(), stream_);
+        const auto window = D::window(layer);
+        mini_dspark_device::attend(window, row_window_ && window != 0U, anchor, active_context_->cache(layer),
+                                  query_.data(), key_.data(), value_.data(), attended_.data(), zero_.data(), failure_.data(),
+                                  stream_);
         transform(attended_.span().size(), core::row_transforms::Bf16Round{attended_.data()});
         project(attended_.data(), kQueryWidth, D::block, get("self_attn.o_proj.weight"), kHiddenWidth, branch_.data());
         residual_norm(get("post_attention_layernorm.weight"));
@@ -316,6 +325,8 @@ private:
     };
     std::vector<SlotContext> slot_contexts_;
     std::uint64_t slot0_sequence_ = 0U;
+    // The checkpoint's local layers use a block-anchored context window by default.
+    const bool row_window_ = envcfg::flag("STRIX_INK_DSPARK_ROW_WINDOW", false, EnvFlagMatch::exact);
     ForwardBinding forward_binding_;
     spec::ParallelBlockDrafter controller_;
     mini_gpu::Buffer<float> hidden_, normalized_, branch_, query_, attended_, key_, value_, gate_, up_;

@@ -318,8 +318,7 @@ __global__ void __launch_bounds__(kWarpsPerBlock * 32) grouped_mxfp8(const Split
     if (kidx >= ks) return;
     const std::uint32_t bx = blockIdx.x - J.g0, in = J.in;
     const std::uint32_t nch = in / Mxfp8Decoder::kChunk;
-    const std::uint32_t c0 = static_cast<std::uint32_t>(static_cast<std::uint64_t>(kidx) * nch / ks);
-    const std::uint32_t c1 = static_cast<std::uint32_t>(static_cast<std::uint64_t>(kidx + 1) * nch / ks);
+    const auto [c0, c1] = core::rows::split_range(nch, ks, kidx);
     const bool on[MT] = {bx * kWarpsPerBlock + warp < out / 16};
     const PdlWaited waited = pdl_wait();
     pdl_trigger();

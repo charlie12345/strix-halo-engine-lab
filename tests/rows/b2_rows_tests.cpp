@@ -1,7 +1,9 @@
-#include "core/rows_plan.hpp"
+#include "strix/core/rows_plan.hpp"
 #include "strix/weight/registry.hpp"
 
+#include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstdio>
 
 namespace rows = strix::core::rows;
@@ -150,6 +152,132 @@ void split_reference() {
     std::puts("PASS B2 rows split reference");
 }
 
+float add_rn(float a, float b) {
+    const volatile float value = a + b;
+    return value;
+}
+
+void all_split_counts() {
+    constexpr std::array terms{0x1p26f, -1.0f, 1.0f, -0x1p26f, 0.125f, 64.0f, -4.0f};
+    for (unsigned chunks = 1; chunks <= 64; ++chunks) {
+        for (unsigned splits = 1; splits <= chunks; ++splits) {
+            const rows::SplitTree tree{rows::kMxfp8SplitIdentity, 32, chunks, splits};
+            // Independent declared-order construction: assign chunks by explicit
+            // split boundaries, accumulate from +0, then fold partials left.
+            std::array<float, 64> parts{};
+            unsigned split = 0;
+            for (unsigned chunk = 0; chunk < chunks; ++chunk) {
+                if (chunk == (split + 1U) * chunks / splits) ++split;
+                parts[split] = add_rn(parts[split], terms[chunk % terms.size()]);
+            }
+            float expected = parts[0];
+            for (unsigned part = 1; part < splits; ++part) expected = add_rn(expected, parts[part]);
+
+            unsigned next = 0;
+            const auto actual = rows::interpret_split_tree(tree, [&](rows::ChunkRange range) {
+                check(range.begin == next && range.end > range.begin, "partition is ordered and nonempty");
+                next = range.end;
+                float value = 0.0f;
+                for (unsigned chunk = range.begin; chunk < range.end; ++chunk)
+                    value = add_rn(value, terms[chunk % terms.size()]);
+                return value;
+            });
+            check(next == chunks && std::bit_cast<unsigned>(actual) == std::bit_cast<unsigned>(expected),
+                  "declared order is bit-exact for every split");
+        }
+    }
+    check(std::signbit(rows::interpret_split_tree(
+              {rows::kMxfp8SplitIdentity, 32, 1, 1}, [](rows::ChunkRange) { return -0.0f; })),
+          "merge starts at the first partial");
+    rejects([] { (void)rows::interpret_split_tree({}, [](rows::ChunkRange) { return 0.0f; }); });
+    std::puts("PASS RowsPlan declared split tree all counts");
+}
+
+void fixed_chain_placement() {
+    constexpr std::array partials{0x1p26f, 1.0f, -0x1p26f, -0.5f, 0.125f, -1.0f, 4.0f, 2.0f};
+    const auto fold = [](const auto& values) {
+        float sum = values[0];
+        for (unsigned chain = 1; chain < values.size(); ++chain) sum = add_rn(sum, values[chain]);
+        return std::bit_cast<unsigned>(sum);
+    };
+    constexpr unsigned chains = static_cast<unsigned>(partials.size());
+    for (unsigned splits = 1; splits <= chains; ++splits) {
+        std::array<float, chains> published{};
+        unsigned visited = 0;
+        for (unsigned cta = 0; cta < splits; ++cta) {
+            const auto part = rows::split_range(chains, splits, cta);
+            for (unsigned chain = part.begin; chain < part.end; ++chain) {
+                published[chain] = partials[chain];
+                ++visited;
+            }
+        }
+        check(visited == chains && fold(published) == fold(partials), "fixed chains survive every physical split");
+    }
+    std::puts("PASS RowsPlan fixed K-chain placement splits=1..8");
+}
+
+float decode_lane(unsigned row) {
+    // The HIP tight rows contract: each lane owns its ascending K chains,
+    // followed by xor offsets 16,8,4,2,1. Row placement never enters the sum.
+    std::array<float, 32> lanes{};
+    constexpr std::array terms{0x1p26f, -1.0f, 1.0f, -0x1p26f, 0.125f, 64.0f, -4.0f};
+    for (unsigned lane = 0; lane < lanes.size(); ++lane)
+        for (unsigned chunk = lane; chunk < 127; chunk += 32)
+            for (unsigned j = 0; j < 16; ++j)
+                lanes[lane] = add_rn(lanes[lane], terms[(row + chunk + j) % terms.size()]);
+    for (unsigned stride = 16; stride != 0; stride /= 2U) {
+        const auto prev = lanes;
+        for (unsigned lane = 0; lane < lanes.size(); ++lane)
+            lanes[lane] = add_rn(prev[lane], prev[lane ^ stride]);
+    }
+    return lanes[0];
+}
+
+void verify_grids() {
+    const auto wave_goal = rows::wave_target(40);
+    const auto three = rows::row_grid(32, 64, 8, 32, wave_goal);
+    check(three.reaches_wave_target() && three.row_blocks == 4 && three.rows_per_block == 8,
+          "choose the largest uniform bucket that meets the target");
+    constexpr std::array hip_shapes{rows::RowGridShape{3, 16}, rows::RowGridShape{5, 8},
+                                     rows::RowGridShape{9, 1}};
+    check(rows::row_grid(64, hip_shapes, wave_goal).rows_per_block == 1 &&
+          rows::row_grid(64, hip_shapes, rows::wave_target(8)).rows_per_block == 8,
+          "select the widest supported bucket that meets the device target");
+    const auto too_small = rows::row_grid(16, 32, 8, 32, wave_goal);
+    check(!too_small.reaches_wave_target() && too_small.blocks == 64, "report physical shortfall");
+    check(rows::row_grid(0, 128, 16, 16).row_blocks == 0 &&
+          rows::row_grid(64, 0, 16, 16).row_blocks == 0 &&
+          rows::row_grid(64, 128, 16, 8).row_blocks == 0, "invalid grid geometry");
+    for (unsigned pass : {16U, 17U, 32U, rows::kWideVerifyRows}) {
+        for (const auto grid : {rows::row_grid(pass, 64, 8, 32, wave_goal),
+                                rows::row_grid(pass, 64, 16, 16, wave_goal)}) {
+            std::array<unsigned, rows::kWideVerifyRows> bits{};
+            unsigned visited = 0;
+            for (unsigned block = 0; block < grid.row_blocks; ++block) {
+                const unsigned first = block * grid.rows_per_block;
+                const unsigned live = std::min(pass - first, grid.rows_per_block);
+                for (unsigned r = 0; r < live; ++r)
+                    bits[visited++] = std::bit_cast<unsigned>(decode_lane(first + r));
+            }
+            check(visited == pass, "every live row is visited exactly once");
+            for (unsigned r = 0; r < pass; ++r)
+                check(bits[r] == std::bit_cast<unsigned>(decode_lane(r)), "pass width leaves every lane's bits unchanged");
+        }
+    }
+    const auto head = make_job(weight::Role::head, weight::kBf16WeightStorage, 1024, 256);
+    strix::device::Profile device{};
+    device.units = 40;
+    const auto group = [&] (unsigned pass, rows::RowDomain domain) {
+        return rows::plan({{&head.job, 1}, pass, 0, rows::Packing::fewest_launches, domain}, device);
+    };
+    check(group(64, rows::RowDomain::verify).rows() == 64, "wide verify stays in the rows family");
+    check(rows::plan_rows({&head, 1}, formats, 64, device, {32}).rows() == 64,
+          "role plan supports wide unsplit rows");
+    rejects([&] { (void)group(65, rows::RowDomain::verify); });
+    rejects([&] { (void)group(64, rows::RowDomain::incumbent); });
+    std::puts("PASS RowsPlan lane bits widths=16,17,32,64");
+}
+
 void admission() {
     auto q = make_job(weight::Role::attention_q, rows::kMxfp8Rows, 16, 32);
     strix::device::Profile device{};
@@ -189,6 +317,9 @@ int main() {
         occupancy();
         incumbent_default();
         split_reference();
+        all_split_counts();
+        fixed_chain_placement();
+        verify_grids();
         admission();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL B2 rows: %s\n", error.what());

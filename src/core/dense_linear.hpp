@@ -3,6 +3,7 @@
 // BF16 / Q8_0 chunk decoders (weight_decode.hpp). out[r][o] = sum_k W[o][k] * x[r][k], rows 1..16.
 // Epilogue kinds: store, or SiLU(gate) * up over two matrices that share every activation read.
 // Home: shared (core): no model names; qwen35 binds it, Gemma4/Qwen4 can later.
+#include <array>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
@@ -68,6 +69,7 @@ void validate_token_ids(const Token* ids, std::size_t count, std::uint32_t vocab
 }
 } // namespace strix::core
 
+#include "strix/core/rows.hpp"
 #include "strix/decode_projection_group.hpp"
 
 namespace strix::core::dense_linear {
@@ -319,16 +321,18 @@ __global__ void __launch_bounds__(128) grouped_kernel(Group g, const float* x, u
     body<Rows, T, Format, Ep>(g.w[projection], g.w[projection], x, g.out[projection], nrows, block);
 }
 
-// Grid y assigns each activation row its own copy of the incumbent one-row body.
-template <Epilogue Ep>
-__global__ __launch_bounds__(128) void bf16_row_grid_kernel(TightGroup g, const float* x) {
-    unsigned projection = 0U;
-    std::uint32_t block = 0U;
-    decode::locate(g.blocks.first, g.blocks.count, blockIdx.x, projection, block);
-    const auto w = g.w[projection];
-    const auto row = static_cast<std::size_t>(blockIdx.y);
-    body<1U, 1U, weight_decode::Format::bf16, Ep>(
-        w, w, x + row * w.inputs, g.out[projection] + row * w.outputs, 1U, block);
+// Grid y assigns each activation bucket its own copy of the incumbent tight-row body.
+template <unsigned Rows, unsigned Tile, Epilogue Ep>
+__global__ __launch_bounds__(128) void bf16_row_grid_kernel(TightGroup group, const float* input,
+                                                           unsigned rows) {
+    unsigned p;
+    std::uint32_t local;
+    decode::locate(group.blocks.first, group.blocks.count, blockIdx.x, p, local);
+    const auto& w = group.w[p];
+    const unsigned first = blockIdx.y * Rows;
+    const unsigned live = rows - first < Rows ? rows - first : Rows;
+    body<Rows, Tile, weight_decode::Format::bf16, Ep>(
+        w, w, input + std::size_t{first} * w.inputs, group.out[p] + std::size_t{first} * w.outputs, live, local);
 }
 
 // Slot rows (MoE experts selected on the device): launch (slot, projection) pairs, one decode row per slot, each with
@@ -482,13 +486,40 @@ inline hipError_t launch_bf16_tight_rows_group(const View* w, float* const* outp
     }
     if (!plan_tight_blocks(outputs, count, 4U * tile, group.blocks)) return hipErrorInvalidValue;
     if constexpr (RowGrid) {
-        static_assert(Rows == 1U && !RoundBf16);
-        bf16_row_grid_kernel<epilogue><<<dim3(group.blocks.first[count], rows), 128, 0, stream>>>(group, input);
+        const auto grid = core::rows::row_grid(rows, group.blocks.total(), Rows, Rows);
+        if (grid.row_blocks == 0U || grid.row_blocks > kMaxGridY) return hipErrorInvalidValue;
+        bf16_row_grid_kernel<Rows, tile, epilogue>
+            <<<dim3(group.blocks.total(), grid.row_blocks), 128, 0, stream>>>(group, input, rows);
     } else {
         grouped_kernel<Rows, tile, weight_decode::Format::bf16, epilogue, TightGroup>
             <<<group.blocks.first[count], 128, 0, stream>>>(group, input, rows);
     }
     return hipGetLastError();
+}
+
+// A verify pass uses the incumbent tight BF16 reduction across row buckets.
+template <bool RoundBf16>
+inline hipError_t enqueue_bf16_verify_rows_group(const View* weights, float* const* outputs, unsigned count,
+                                                const float* input, unsigned rows, unsigned compute_units,
+                                                hipStream_t stream) {
+    if (count == 0U || count > kTightGroupMax || rows == 0U || rows > core::rows::kWideVerifyRows)
+        return hipErrorInvalidValue;
+    unsigned columns[kTightGroupMax]{};
+    for (unsigned p = 0; p < count; ++p) columns[p] = weights[p].outputs;
+    const auto shape = [&]<unsigned Bucket> {
+        TightBlocks blocks{};
+        plan_tight_blocks(columns, count, 4U * kTightTile<Bucket>, blocks);
+        return core::rows::RowGridShape{blocks.total(), Bucket};
+    };
+    const std::array shapes{shape.template operator()<16U>(), shape.template operator()<8U>(),
+                            shape.template operator()<1U>()};
+    const auto grid = core::rows::row_grid(rows, shapes, core::rows::wave_target(compute_units));
+    switch (grid.rows_per_block) {
+    case 16U: return launch_bf16_tight_rows_group<16U, RoundBf16, true>(weights, outputs, count, input, rows, stream);
+    case 8U: return launch_bf16_tight_rows_group<8U, RoundBf16, true>(weights, outputs, count, input, rows, stream);
+    case 1U: return launch_bf16_tight_rows_group<1U, RoundBf16, true>(weights, outputs, count, input, rows, stream);
+    default: return hipErrorInvalidValue;
+    }
 }
 
 // The caller validates the tight view and the live row count (1..16). Per-row bits do not depend on the bucket.

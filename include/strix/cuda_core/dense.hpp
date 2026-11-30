@@ -2,7 +2,12 @@
 #include "strix/cuda_core/types.hpp"
 #include "strix/head_argmax.hpp"
 
-namespace strix::core::rows { class Plan; }
+#include <span>
+#include <string_view>
+
+namespace strix::core::rows { class Plan; struct A8WriteView; }
+
+namespace strix::weight { enum class Exactness : std::uint8_t; }
 
 namespace strix::cuda_core {
 
@@ -38,13 +43,36 @@ inline constexpr std::uint32_t kMaxWideBf16Rows = 64U;
 cudaError_t dense_bf16_mma3_rows_wide(const DenseWeight* ws, float* const* ys, int n, const float* x,
                                      std::uint32_t rows, bool round_bf16, cudaStream_t stream);
 
-// Grouped MMA3 row tiles (1..32 rows). Empty epilogue (0) stores FP32.
+// Grouped MMA3 row tiles (1..32, up to 64 for verify). Empty epilogue (0) stores FP32.
 // The residual chain adds aux[0] as FP32 [rows][out], and the round chain is
 // available for BF16 weights. Supports plain.bf16@1 and gguf.q8_0@1 weights,
 // contiguous, 16-byte-aligned FP32 [rows][in] inputs and empty prologues.
 inline constexpr std::uint16_t kRowsAddResidual = 1;
 inline constexpr std::uint16_t kRowsRoundBf16 = 2;
-cudaError_t dense_mma3_rows_grouped(const core::rows::Plan& plan, cudaStream_t stream);
+// An optional device scratch plane lets one-row BF16 jobs spread their
+// existing K chains across CTAs. A short plane keeps the unsplit launch.
+// The plane is disjoint from all job operands and owned by this stream.
+inline constexpr unsigned kBf16RowsSplitChains = 8U;
+std::size_t dense_mma3_rows_split_floats(const core::rows::Plan& plan);
+cudaError_t dense_mma3_rows_grouped(const core::rows::Plan& plan, cudaStream_t stream, bool fill_waves = false,
+                                    std::span<float> split_scratch = {});
+
+// Packed Q8_0 decode consumers of one shared normalized activation. An
+// A8 image replaces the FP32 input only in a FAST/TURBO gate arm or for a
+// binding with a gate v2 pass for this arithmetic identity.
+inline constexpr std::string_view kQ8A8DecodeIdentity = "q8_0-a8g32-f32-butterfly-v1";
+struct Q8A8DecodeProjection {
+    DenseWeight weight;
+    float* output;
+};
+
+// Enqueue the BF16 norm once, storing FP32 and the A8 side image, then all
+// projections read that side image. Weights, output rows and writable scratch
+// have disjoint storage. The input may be the normalized FP32 buffer.
+cudaError_t enqueue_rms_bf16_q8_a8_decode(const float* input, const std::uint16_t* gain, float* normalized,
+                                          float epsilon, const core::rows::A8WriteView& activation,
+                                          std::span<const Q8A8DecodeProjection> projections,
+                                          weight::Exactness admission, cudaStream_t stream);
 
 // Up to 4 weights with the same x, format and in grouped by arithmetic route (ys[j] gets weights[j]'s output); bitwise equal to separate
 // dense_rows calls (the per-output-row order does not depend on the launch composition). No residual.

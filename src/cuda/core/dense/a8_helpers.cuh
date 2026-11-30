@@ -43,4 +43,17 @@ __device__ __forceinline__ std::int32_t a8_group(float v, float& delta, std::int
     return code;
 }
 
+// One full warp owns this block32. All pointers are relative to its row.
+__device__ __forceinline__ void store_a8_group(float value, std::int8_t* codes, float* deltas,
+                                                std::int32_t* sums, std::size_t group, unsigned lane) {
+    float delta;
+    std::int32_t sum;
+    const auto code = a8_group(value, delta, sum);
+    codes[group * 32U + lane] = static_cast<std::int8_t>(code);
+    if (lane == 0U) {
+        deltas[group] = delta;
+        if (sums) sums[group] = sum;
+    }
+}
+
 }  // namespace strix::cuda::core::dense::detail

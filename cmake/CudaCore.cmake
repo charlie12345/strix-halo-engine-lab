@@ -47,6 +47,8 @@ add_library(strix_cuda_core_kernels STATIC
     ${_cc_root}/src/cuda/core/dense/dense.cu
     ${_cc_root}/src/cuda/core/dense/chunk16_linear.cu
     ${_cc_root}/src/cuda/core/dense/dense_mma.cu
+    ${_cc_root}/src/cuda/core/dense/q8_a8_packed.cu
+    ${_cc_root}/src/cuda/core/dense/q8_a8_decode.cu
     ${_cc_root}/src/cuda/core/dense/dense_big.cu
     ${_cc_root}/src/cuda/core/norms/norms.cu
     ${_cc_root}/src/cuda/core/norms/rope.cu

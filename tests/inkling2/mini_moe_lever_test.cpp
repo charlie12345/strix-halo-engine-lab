@@ -115,9 +115,9 @@ void test_controller_planes() {
 // The engine resolves the W4A4 row: an unbound table would ignore STRIX_INK_MOE_W4A4 at every prompt length.
 void test_row() {
     require(mini::kMiniProfile.table.size() == mini::kMiniLevers.size(), "Inkling lever table bound to the engine");
-    require(mini::kMiniProfile.table.size() == 22U,
+    require(mini::kMiniProfile.table.size() == 23U,
             "W4A4, down image, prepared round fold, narrow experts, controller planes, projected-bias, served route, "
-            "screened head, calibrated low-bit, verify rows, speculation, image recipe, block-candidate, three StrixPack rows, folded scale, rows-select, the SP4 fixed-table head, the CUDA decode split and the FP8 prompt and route-prune candidates");
+            "screened head, calibrated low-bit, verify rows, speculation, image recipe, block-candidate, three StrixPack rows, folded scale, rows-select, the SP4 fixed-table head, the CUDA decode split and the FP8 prompt, route-prune and CUDA SP4 candidates");
     require(mini::kMiniLevers[11].name == mini::kMiniVisionRecipe, "image recipe sits before the block-candidate row");
     require(mini::kMiniLevers[12].name == strix::spec::kBlockDraftLever.name &&
                 mini::kMiniLevers[13].name == strix::weight::kAttentionHeadSP4Lever.name &&
@@ -131,6 +131,14 @@ void test_row() {
     require(split.name == mini::kMiniDecodeSplit && split.kind == profile::Kind::bit_changing &&
                 !split.ready[0] && split.ready[1] && !split.ready[2] && split.ready[3] && split.builtin == "0",
             "the CUDA decode split row: bit-changing, ready in FAST and TURBO only, builtin off");
+    const auto sp4 = std::ranges::find_if(mini::kMiniLevers, [](const profile::Lever& lever) {
+        return lever.name == mini::kMiniCudaSp4;
+    });
+    const bool receipted = !mini::kMiniCudaSp4Bands.empty();
+    require(sp4 != mini::kMiniLevers.end() && sp4->kind == profile::Kind::bit_changing &&
+                sp4->builtin == "0" && sp4->off == "0" && !sp4->ready[0] && !sp4->ready[2] &&
+                sp4->ready[1] == receipted && sp4->ready[3] == receipted,
+            "CUDA SP4 is off by default and requires a receipt for FAST and TURBO readiness");
     require(std::ranges::any_of(mini::kMiniLevers, [](const auto& lever) { return lever.name == mini::kMiniRoutePrune; }),
             "the route-prune candidate is bound to the engine");
     // The speculation row: exact, builtin auto (the default of every tier, legacy identity), off explicit.

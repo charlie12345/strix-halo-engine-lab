@@ -3044,7 +3044,7 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
         const auto prompt_rows=tiled_prompt ? calibration_rows+1U : options.tokens.size();
         // Rolling PLE: issue the prompt pipeline's first-block reads now, behind the calibration GPU work; the
         // turn->phase(true) below adopts the pipeline (shared page ledger; bytes and order unchanged).
-        if(tiled_prompt)
+        if(tiled_prompt && strix::envcfg::flag("STRIX_PLE_PRESTART_PROMPT", true))
             if(auto* lookup=dynamic_cast<FileMappedPleLookupBackend*>(parents->ple.get()))
                 if(auto turn=lookup->residency()) (void)turn->prestart_prompt();
         const auto calibration_start=std::chrono::steady_clock::now();

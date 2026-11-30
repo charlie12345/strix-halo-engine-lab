@@ -223,10 +223,11 @@ public:
     // the hidden-correction chain over the 256 best uncorrected ids per slot; writes k proposals; synchronises. Writes the
     // target latent rows pos .. pos + k of the KV-share layers (the next verify pass rewrites them before any read).
     [[nodiscard]] bool has_dfly() const noexcept;
-    void dfly_hidden(const float* device_row);
-    void dfly_block(std::uint32_t anchor, std::uint32_t pos, std::uint32_t k, std::uint32_t* proposals);
+    void dfly_hidden(const float* device_row, std::uint32_t position);
+    [[nodiscard]] bool dfly_confidence() const noexcept;
+    void dfly_block(std::uint32_t anchor, std::uint32_t pos, std::uint32_t k, std::uint32_t* proposals, float* confidence = nullptr);
     // Whether a block of `rows` rows (anchor included) at positions pos .. pos + rows - 1 is inside dfly_block's room (the
-    // context and the index-share budget); false where dfly_block would refuse (the per-regime selector retires the arm).
+    // context and the predecessor's selection, if needed). The shared selector uses this to admit the arm.
     [[nodiscard]] bool dfly_room(std::uint64_t pos, std::uint32_t rows) const noexcept;
     [[nodiscard]] std::uint64_t dfly_blocks() const noexcept;
     [[nodiscard]] double dfly_ms() const noexcept;  // wall of every block (receipt)

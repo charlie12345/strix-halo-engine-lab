@@ -168,7 +168,7 @@ void check_spec() {
     FakeForward selected;
     selected.hist = prompt;
     hb::rows::RowsTarget target(selected);
-    const auto arm = hb::rows::block_arm(block, hb::rows::block_options(o),
+    const auto arm = hb::rows::block_arm(block, strix::spec::hy4_dfly2(), hb::rows::block_options(o),
         [](std::uint64_t pos, std::uint32_t width) { return pos < 40U && width >= 2U; }, false);
     const strix::spec::ChainArm arms[]{arm, hb::rows::block_lookup_fallback(arm)};
     const auto with_block = hb::rows::detail::spec_run(selected.position(), prompt, plain[0], n, o, target, arms);

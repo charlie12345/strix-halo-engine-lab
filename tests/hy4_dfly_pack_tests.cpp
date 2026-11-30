@@ -53,6 +53,11 @@ void bf16_layout() {
     const std::uint32_t first = 43U;
     const auto p = dfly::build_pack(g, *w, first, dfly::PackFormat::bf16);
     check(p.tensors.size() == std::size_t{g.layers} * 16U + 9U, "tensor count");
+    const auto with_confidence = dfly::build_pack(g, *w, first, dfly::PackFormat::bf16, true);
+    check(with_confidence.tensors.size() == p.tensors.size() + 2U, "confidence tensor count");
+    check(with_confidence.at("dfly.confidence.weight").dims == std::vector<std::uint64_t>{g.hidden, 1U},
+          "confidence projection shape");
+    check(with_confidence.at("dfly.confidence.bias").bytes.size() == sizeof(float), "confidence scalar bias");
     for (std::uint32_t i = 0; i < g.layers; ++i)
         for (const char* s : kBlockNames) {
             try {

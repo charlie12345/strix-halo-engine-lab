@@ -70,6 +70,7 @@
 #include <array>
 #include <chrono>
 #include <iostream>
+#include <cmath>
 #include <cstring>
 #include <exception>
 #include <functional>
@@ -132,6 +133,7 @@ struct SwaHalfSpec : SwaSpec {
     static constexpr unsigned kGroups = 1U;
 };
 using DsaPolicy = mla::LatentPolicy<DsaSpec>;
+using DsaDraftPolicy = mla::SharedPrefixPolicy<DsaSpec>;
 using DsaHalfPolicy = mla::LatentPolicy<DsaHalfSpec>;
 using SwaPolicy = mla::LatentPolicy<SwaSpec>;
 using SwaHalfPolicy = mla::LatentPolicy<SwaHalfSpec>;
@@ -294,6 +296,7 @@ struct Forward::Impl {
     // STRIX_HY4_VERIFY_WINDOW: Engram and indexer token keys of a verify window as one launch set per stage (rows bitwise ==
     // the per-row path, ROWS_BITWISE 15/15; R8 verify -1.6 ms on gfx1151); 0 = the per-row launches.
     bool verify_window = strix::envcfg::flag("STRIX_HY4_VERIFY_WINDOW", true);
+    bool verify_combine_fuse = strix::envcfg::flag("STRIX_HY4_VERIFY_COMBINE_FUSE", false);
     bool pf_trace = strix::envcfg::flag("STRIX_HY4_PF_TRACE", false);
 
     std::vector<DevMem> mem;  // every allocation (weights, caches, workspace)
@@ -1198,7 +1201,7 @@ struct Forward::Impl {
 
     // Indexed layer past the dense range: query (q_resid = the normalised q_a), head weights, EXACT score scan of the
     // closed groups, G6 select -> ilist / list_n (511 groups + the own group's slots up to pos, ascending).
-    void index_select(std::uint32_t l) {
+    auto index_select(std::uint32_t l, bool retain_for_draft) -> std::pair<std::uint32_t*, std::uint32_t*> {
         namespace rp = strix::ops::rope;
         namespace gs = strix::attn_core::group_scan;
         linear(blk(l, "indexer.attn_q_b.weight"), qa, c.q_lora, kIdxHeads * kIdxDim, iq);
@@ -1210,9 +1213,11 @@ struct Forward::Impl {
                            0, s, ScanRows{gkeys[l], dpos}, static_cast<const float*>(iq), static_cast<const float*>(hwraw), skeys,
                            group_cap, hist0);
         check(hipGetLastError(), "group score launch");
+        const auto [list, count] = retain_for_draft ? dfly_capture_output(l, pos) : std::pair{ilist, list_n};
         strix::attn_core::group_select::enqueue_select<SelectView>(strix::attn_core::group_select::PositionRows{dpos}, 1U, skeys, group_cap,
-                                                                  hist0, ilist, list_n, s);
+                                                                  hist0, list, count, s);
         check(hipGetLastError(), "group select launch");
+        return {list, count};
     }
 
     void attention(std::uint32_t l) {  // xn -> f (with enable_tp: this rank's heads, o and o_proj rows joined)
@@ -1285,8 +1290,8 @@ struct Forward::Impl {
             check(hipMemcpyAsync(list_n, &stage->list_n[l], 4, hipMemcpyHostToDevice, s), "list length");
             dsa(iota, list_n, context, keys);
         } else if (idx) {
-            index_select(l);
-            dsa(ilist, list_n, kIndexListStride, index_list_tokens(pos));
+            const auto [list, count] = index_select(l, static_cast<bool>(nx.sink));
+            dsa(list, count, kIndexListStride, index_list_tokens(pos));
         } else {
             const auto ring = latent_rows[l].ring;
             SwaPolicy::Args a{latent[l], nullptr, nullptr, 0U, pos, c.window, ring - 1U, qs, sinks, os};
@@ -1824,6 +1829,7 @@ struct Forward::Impl {
                 }
                 if (nd < R) {
                     index_select_rows(l, p0 + nd, R - nd, nd);
+                    if (nx.sink) dfly_capture_prompt_tail(l, p0 + R - 1U, R - nd - 1U);
                     DsaPolicy::Args a{latent[l], pr.ilist, pr.list_n, kIndexListStride, 0U, 0U, 0U, pr.qt + std::size_t{nd} * H * row, sinks,
                                       pr.olat + std::size_t{nd} * H * kl};
                     strix::attn_core::sparse::launch_flash_rows<DsaPolicy, 32U>(a, (R - nd) * DsaSpec::kGroups, s, kIndexListStride);
@@ -2755,9 +2761,13 @@ Forward::~Forward() {
 const float* Forward::rows_hidden() const noexcept { return impl_->vr.xn; }
 bool Forward::has_nextn() const noexcept { return impl_->nx.on; }
 bool Forward::has_dfly() const noexcept { return impl_->df.on; }
-void Forward::dfly_hidden(const float* device_row) { copy_f32_async(impl_->df.hid, device_row, impl_->c.hidden); }
-void Forward::dfly_block(std::uint32_t anchor, std::uint32_t pos, std::uint32_t k, std::uint32_t* proposals) {
-    impl_->dfly_block(anchor, pos, k, proposals);
+void Forward::dfly_hidden(const float* device_row, std::uint32_t position) {
+    copy_f32_async(impl_->df.hid, device_row, impl_->c.hidden);
+    impl_->df.predecessor = position;
+}
+bool Forward::dfly_confidence() const noexcept { return impl_->df.confidence; }
+void Forward::dfly_block(std::uint32_t anchor, std::uint32_t pos, std::uint32_t k, std::uint32_t* proposals, float* confidence) {
+    impl_->dfly_block(anchor, pos, k, proposals, confidence);
 }
 bool Forward::dfly_room(std::uint64_t pos, std::uint32_t rows) const noexcept { return impl_->dfly_room(pos, rows); }
 std::uint64_t Forward::dfly_blocks() const noexcept { return impl_->df.blocks; }

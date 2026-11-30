@@ -383,7 +383,15 @@ void attention_vrows(std::uint32_t l, std::uint32_t R) {  // vr.xn -> vr.f
     for_groups(R, [&](std::uint32_t row0, std::uint32_t n, std::uint32_t p0) {
         std::uint16_t* const g_qt = vr.qt + std::size_t{row0} * frow;
         float* const g_olat = vr.olat + std::size_t{row0} * lrow;
-        const VrowsFlashSplit fs = vrows_flash_split(idx, p0, n);
+        if (dfly_block_id(l) && !gi::dense(preset::indexer, p0 - 1U)) {
+            const auto offset = dfly_selection(l - df.first, p0 - 1U);
+            DsaDraftPolicy::Args a{latent[l], df.lists + offset * kIndexListStride, df.counts + offset,
+                                   0U, p0, 0U, 0U, g_qt, sinks, g_olat};
+            strix::attn_core::sparse::launch_flash_rows<DsaDraftPolicy, 32U>(a, n * DsaSpec::kGroups, s, kIndexListStride + n);
+            check(hipGetLastError(), "flash draft rows launch");
+            return;
+        }
+        const VrowsFlashSplit fs = dfly_block_id(l) ? VrowsFlashSplit{n, 0U} : vrows_flash_split(idx, p0, n);
         if (fs.batched != 0U) {
             if (idx) {  // the causal prefix: list = iota (stride 0), length of row r = iota[p0 + 1 + r] = p0 + r + 1
                 DsaPolicy::Args a{latent[l], iota, iota + p0 + 1U, 0U, 0U, 0U, 0U, g_qt, sinks, g_olat};
@@ -396,11 +404,11 @@ void attention_vrows(std::uint32_t l, std::uint32_t R) {  // vr.xn -> vr.f
             check(hipGetLastError(), "flash verify rows launch");
         }
         for (std::uint32_t r = fs.batched; r < n; ++r) {  // selecting rows: index_select fills the one shared list per row
-            {
+            const auto [list, count] = [&] {
                 const RowBind bind(*this, row0 + r);
-                index_select(l);
-            }
-            DsaPolicy::Args a{latent[l], ilist, list_n, kIndexListStride, 0U, 0U, 0U, g_qt + r * frow, sinks, g_olat + r * lrow};
+                return index_select(l, true);
+            }();
+            DsaPolicy::Args a{latent[l], list, count, kIndexListStride, 0U, 0U, 0U, g_qt + r * frow, sinks, g_olat + r * lrow};
             strix::attn_core::sparse::launch_flash_rows<DsaPolicy, 32U>(a, DsaSpec::kGroups, s, index_list_tokens(p0 + r));
             check(hipGetLastError(), "flash verify row launch");
         }
@@ -546,8 +554,14 @@ void ffn_vrows(std::uint32_t l, std::uint32_t R) {  // vr.xn -> vr.f
             expert_rows_union(l, R);
         else
             for (std::uint32_t r = 0; r < R; ++r) expert_row(l, vr.z + r * L, vr.ids + r * K, vr.rawdots + r * K * L);
-        glu::launch_epilogue<glu::Round::bf16>(vr.rawdots, nullptr, L, R * K * L, vr.rawdots, s);  // each expert's down output
-        strix::moe_core::enqueue_combine<strix::moe::CombineForm::bf16_steps, 16U, 1536U>(vr.rw, vr.rawdots, nullptr, vr.acc, R, s);
+        if (verify_combine_fuse) {
+            strix::moe_core::enqueue_combine_rounded_eo<strix::moe::CombineForm::bf16_steps, 16U, 1536U>(
+                vr.rw, vr.rawdots, nullptr, vr.acc, R, s);
+        } else {
+            glu::launch_epilogue<glu::Round::bf16>(vr.rawdots, nullptr, L, R * K * L, vr.rawdots, s);
+            strix::moe_core::enqueue_combine<strix::moe::CombineForm::bf16_steps, 16U, 1536U>(
+                vr.rw, vr.rawdots, nullptr, vr.acc, R, s);
+        }
         linear_vrows(blk(l, "ffn_routed_up.weight"), vr.acc, c.latent, h, R, vr.routed);
         if (!q8_vrows_glu(l, "ffn_gate_shexp.weight", "ffn_up_shexp.weight", c.shared_ff, 0U, c.shared_ff, R, vr.act)) {
             linear_vrows(blk(l, "ffn_gate_shexp.weight"), vr.xn, h, c.shared_ff, R, vr.g);
@@ -645,11 +659,11 @@ void attention_vrows_tp(std::uint32_t l, std::uint32_t R) {  // vr.xn -> vr.f, t
         check(hipGetLastError(), "flash verify rows launch (tp)");
     }
     for (std::uint32_t r = split.batched; r < R; ++r) {  // indexed rows that select: the one shared list per row
-        {
+        const auto [list, count] = [&] {
             const RowBind bind(*this, r);
-            index_select(l);
-        }
-        DsaHalfPolicy::Args a{latent[l], ilist, list_n, kIndexListStride, 0U, 0U, 0U, vr.qt + r * fs, sinks, vr.olat + r * ls};
+            return index_select(l, true);
+        }();
+        DsaHalfPolicy::Args a{latent[l], list, count, kIndexListStride, 0U, 0U, 0U, vr.qt + r * fs, sinks, vr.olat + r * ls};
         strix::attn_core::sparse::launch_flash_rows<DsaHalfPolicy, 32U>(a, 1U, s, index_list_tokens(vr.p0 + r));
         check(hipGetLastError(), "flash verify row launch (tp)");
     }

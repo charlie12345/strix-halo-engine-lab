@@ -336,21 +336,23 @@ private:
 };
 
 // ---- DFly2 block drafter: the shared ParallelBlockDrafter (strix/spec/block_parallel.hpp, preset hy4_dfly2) over
-// Forward::dfly_block. Fwd additionally: dfly_block(anchor, pos, k, out) (synchronises), dfly_hidden(device row),
+// Forward::dfly_block. Fwd additionally: dfly_block(anchor, pos, k, out) (synchronises), dfly_hidden(device row, predecessor position),
 // rows_hidden(), set_prompt_hidden(sink), position(). The drafter changes which rows are verified, never an emitted id.
 template <class Fwd>
 class DflyForward final : public spec::BlockForward {
 public:
     explicit DflyForward(Fwd& f) : f_(f) {}
-    void forward(const spec::BlockRequest& req, std::vector<std::uint32_t>& proposals, std::vector<float>&) override {
+    void forward(const spec::BlockRequest& req, std::vector<std::uint32_t>& proposals, std::vector<float>& confidence) override {
         if (req.prefix != 0U || req.ids.size() != std::size_t{req.k} + 1U) throw std::logic_error("hy4 dfly: block rows (no prefix rows)");
         proposals.resize(req.k);
-        f_.dfly_block(req.ids[0], static_cast<std::uint32_t>(req.anchor_pos), req.k, proposals.data());
+        if (f_.dfly_confidence()) confidence.resize(req.k);
+        f_.dfly_block(req.ids[0], static_cast<std::uint32_t>(req.anchor_pos), req.k, proposals.data(),
+                      confidence.empty() ? nullptr : confidence.data());
     }
     // KV share: the new anchor's predecessor is row emitted.size() - 1 of the last verify pass (its output_norm hidden)
     void accept(std::span<const std::uint32_t> emitted) override {
         if (emitted.empty()) throw std::logic_error("hy4 dfly: accept without emitted ids");
-        f_.dfly_hidden(f_.rows_hidden() + (emitted.size() - 1U) * std::size_t{f_.config().hidden});
+        f_.dfly_hidden(f_.rows_hidden() + (emitted.size() - 1U) * std::size_t{f_.config().hidden}, f_.position() - 1U);
     }
 
 private:
@@ -387,7 +389,7 @@ public:
     void feed(const float* rows, std::uint32_t p0, std::uint32_t n) {
         if (p0 != base_ + fed_ || fed_ + n > size_) throw std::logic_error("hy4 dfly: prompt rows out of order");
         fed_ += n;
-        if (fed_ == size_) f_.dfly_hidden(rows + std::size_t{n - 1U} * f_.config().hidden);
+        if (fed_ == size_) f_.dfly_hidden(rows + std::size_t{n - 1U} * f_.config().hidden, p0 + n - 1U);
     }
     void finish_prompt(std::uint32_t anchor) override {
         f_.set_prompt_hidden({});
@@ -395,6 +397,10 @@ public:
         drafter_.start(anchor, std::uint64_t{base_} + size_);
     }
     [[nodiscard]] spec::ParallelBlockDrafter& chain() { return drafter_; }
+    void price_confidence(std::span<const double> verify_ms, double draft_ms) {
+        if (f_.dfly_confidence() && !verify_ms.empty())
+            drafter_.bind_row_prior_curve(verify_ms, {.draft_ms = draft_ms});
+    }
 
 private:
     Fwd& f_;
@@ -603,12 +609,17 @@ inline void seed_drafter(spec::BlockDrafter& d, const SpecOptions& o, std::span<
 }
 
 // pair: the TP2 route, where a block pass costs more bundled-head tokens (kDflyProbeMinTokensPair).
-inline spec::ChainArm block_arm(spec::ChainDrafter& chain, const SpecOptions& options,
-                               spec::ArmSelector::Available room, bool with_mtp, bool pair = false) {
+inline spec::ChainArm block_arm(spec::ChainDrafter& chain, const spec::BlockPolicy& policy,
+                               const SpecOptions& options, spec::ArmSelector::Available room, bool with_mtp, bool pair = false) {
     const double gate = !with_mtp ? 0.0 : pair ? kDflyProbeMinTokensPair : kDflyProbeMinTokens;
     spec::ChainArm arm{&chain, "dfly", gate, draft_data::block_wins_ties};
-    arm.available = std::move(room);
-    arm.tune = [options](spec::BlockConfig& c) { tune_drafter(c, options); };
+    arm.available = [room = std::move(room), block = policy.block](std::uint64_t position, std::uint32_t width) {
+        return room(position, std::min(width, block));
+    };
+    arm.tune = [options, policy](spec::BlockConfig& c) {
+        tune_drafter(c, options);
+        c = spec::parallel_block_config(policy, options.chain_flush_ms, std::move(c), options.chain_step_ms);
+    };
     arm.seed = [options](spec::BlockDrafter& d) {
         seed_drafter(d, options, options.chain_survival.empty() ? std::span<const double>(kDflySurvival)
                                                                : std::span<const double>(options.chain_survival));
@@ -722,12 +733,13 @@ SpecResult spec_decode(Fwd& f, std::span<const std::uint32_t> prompt, std::uint3
 template <class Fwd>
 SpecResult spec_decode(Fwd& f, std::span<const std::uint32_t> prompt, std::uint32_t anchor, std::uint32_t n, const SpecOptions& o,
                        DflySource<Fwd>& dfly, const spec::pair_round::Exchange* pair = nullptr) {
+    dfly.price_confidence(o.verify_ms, o.chain_flush_ms);
     auto& ch = dfly.chain();
     RowsTarget<Fwd> target(f);
     const auto blocks0 = f.dfly_blocks();
     const double ms0 = f.dfly_ms();
     SpecResult res;
-    const auto block = block_arm(ch, o, [&f](std::uint64_t p, std::uint32_t width) { return f.dfly_room(p, width); }, false);
+    const auto block = block_arm(ch, ch.policy(), o, [&f](std::uint64_t p, std::uint32_t width) { return f.dfly_room(p, width); }, false);
     const spec::ChainArm arms[]{block, block_lookup_fallback(block)};
     if (pair == nullptr) res = detail::spec_run(f.position(), prompt, anchor, n, o, target, arms);
     else {
@@ -753,13 +765,14 @@ SpecResult spec_decode(Fwd& f, std::span<const std::uint32_t> prompt, std::uint3
                        const SpecOptions& dfo, MtpSource<Fwd>& mtp, DflySource<Fwd>& dfly,
                        const spec::pair_round::Exchange* pair = nullptr, const spec::ArmSelectorConfig& cfg = {}) {
     auto& mc = mtp.chain();
+    dfly.price_confidence(dfo.verify_ms, dfo.chain_flush_ms);
     auto& dc = dfly.chain();
     RowsTarget<Fwd> target(f, &mc);
     const auto blocks0 = f.dfly_blocks();
     const double dms0 = f.dfly_ms();
     SpecResult res;
     spec::ChainArm arms[]{ {&mc, "mtp"},
-        block_arm(dc, dfo, [&f](std::uint64_t p, std::uint32_t width) { return f.dfly_room(p, width); }, true,
+        block_arm(dc, dc.policy(), dfo, [&f](std::uint64_t p, std::uint32_t width) { return f.dfly_room(p, width); }, true,
                   pair != nullptr) };
     if (pair == nullptr) res = detail::spec_run(f.position(), prompt, anchor, n, mto, target, arms, cfg);
     else {

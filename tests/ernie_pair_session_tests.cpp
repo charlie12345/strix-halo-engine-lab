@@ -79,6 +79,7 @@ struct LeadDevice {
     std::vector<float> seam, window_rows;
     std::vector<unsigned> window_starts;
     std::vector<unsigned> rewinds;
+    std::uint32_t grouped_calls = 0U;
     void reset() { ++resets; }
     void rewind(unsigned position) { rewinds.push_back(position); }
     void read_embedding(std::uint32_t id, std::span<float> row) { row.front() = static_cast<float>(id); }
@@ -113,11 +114,23 @@ struct LeadDevice {
         }
         return seam;
     }
+    std::span<const float> lead_group(std::span<const strix::session::SlotBook::Group> plan,
+                                      std::span<const std::uint32_t> ids) {
+        ++grouped_calls;
+        seam.assign(ids.size() * pr::kFlatFloats, 0.0F);
+        for (const auto& g : plan) {
+            const auto offset = std::size_t{g.row0} * pr::kFlatFloats;
+            seam[offset] = static_cast<float>(ids[g.row0]);
+            seam[offset + 1U] = static_cast<float>(g.pos0);
+        }
+        return seam;
+    }
 };
 struct FollowDevice {
     explicit FollowDevice(std::uint32_t repeat = 0U) : period(repeat) {}
     std::uint32_t period;
     unsigned resets = 0, heads = 0, id_steps = 0;  // id_steps: greedy verify windows (follow_ids)
+    std::uint32_t grouped_calls = 0U;
     std::vector<unsigned> positions;   // window starts of the prompt, then the position of each decode row
     std::vector<unsigned> rewinds;
     std::vector<float> in_rows, last_logits;
@@ -218,6 +231,21 @@ struct FollowDevice {
         for (unsigned r = 0; r < h.rows; ++r)
             ids[r] = pr::first_argmax(std::span<const float>(logits).subspan(std::size_t{r} * vocab, vocab));
     }
+    void follow_group(std::span<const strix::session::SlotBook::Group> plan, std::span<const pr::ServeGroup> groups,
+                      std::span<const float> seam, pr::ServeReply& reply) {
+        ++grouped_calls;
+        reply.ids.resize(plan.size());
+        reply.scores.resize(plan.size());
+        std::vector<float> logits;
+        for (const auto& g : plan) {
+            select_slot(g.slot);
+            const auto rows = seam.subspan(std::size_t{g.row0} * pr::kFlatFloats, pr::kFlatFloats);
+            check(static_cast<std::uint32_t>(rows[1]) == g.pos0, "grouped peers agree on each lane position");
+            follow_rows({0U, g.pos0, 1U, false}, rows, logits);
+            reply.ids[g.row0] = pr::first_argmax(logits);
+            if (groups[g.row0].scores != 0U) reply.scores[g.row0] = logits;
+        }
+    }
 
     static std::uint64_t logit_hash(std::span<const float> scores) {
         std::uint64_t hash = 14695981039346656037ULL;
@@ -236,12 +264,12 @@ struct Pair {
     FollowDevice follow_device;
     std::uint64_t served = 0;
     std::exception_ptr peer_error;
-    explicit Pair(pr::FollowerDraft draft = {}, std::uint32_t period = 0U, std::uint32_t slots = 0U)
-        : follow_device(period), thread([this, draft = std::move(draft), slots] {
+    explicit Pair(pr::FollowerDraft draft = {}, std::uint32_t period = 0U, std::uint32_t slots = 0U, bool grouped = false)
+        : follow_device(period), thread([this, draft = std::move(draft), slots, grouped] {
               try {
                   if (slots) {
-                      pr::agree_cohort(follower, 1U, slots, pr::kContextLimit);
-                      served = pr::follow_cohort(follow_device, follower, slots, draft);
+                      pr::agree_cohort(follower, 1U, slots, pr::kContextLimit, grouped);
+                      served = pr::follow_cohort(follow_device, follower, slots, draft, pr::kContextLimit, grouped);
                   } else {
                       served = pr::follow(follow_device, follower, draft);
                   }
@@ -285,11 +313,19 @@ std::vector<std::uint32_t> expected(std::vector<std::uint32_t> prompt, unsigned 
 
 // overlap: the serve binding's form (strix/pair/lane_overlap.hpp): lane i+1 is issued before lane i's id is read when
 // lane i is overlappable (greedy; the odd lanes here), the follower serves the commands in arrival order.
-void interleaved_cohort(bool overlap) {
+void interleaved_cohort(bool overlap, bool grouped = false) {
     constexpr std::uint32_t lanes = 8U, period = 31U;
     using Slot = pr::PairSlot<LeadDevice, MemLink>;
-    Pair p({}, period, lanes);
-    pr::agree_cohort(p.lead, 0U, lanes, pr::kContextLimit);
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> draft_committed;
+    pr::FollowerDraft draft;
+    if (grouped) {
+        draft.start = [](std::uint32_t rows) { return rows != 0U; };
+        draft.keep = [&](std::uint32_t start, std::uint32_t rows) { draft_committed.emplace_back(start, rows); };
+    }
+    Pair p(std::move(draft), period, lanes, grouped);
+    pr::agree_cohort(p.lead, 0U, lanes, pr::kContextLimit, grouped);
+    strix::pair::layers::LayerDecodeRound layout(lanes, pr::kContextLimit);
+    strix::pair::layers::CohortLayers payload(pr::layer_link(p.lead), false);
     std::array<pr::LeadRequest, lanes> requests{};
     std::array<std::optional<Slot>, lanes> slots{};
     std::array<std::uint32_t, lanes> last{};
@@ -298,7 +334,7 @@ void interleaved_cohort(bool overlap) {
         request.chat = lane;
         request.max_tokens = 5U;
         request.final_logits = lane % 2U == 0U;
-        slots[lane].emplace(p.lead_device, p.lead, request, false, lane);
+        slots[lane].emplace(p.lead_device, p.lead, request, grouped && lane == 0U, lane);
         const std::vector<std::uint32_t> prompt(lane + 2U, lane + 1U);
         last[lane] = slots[lane]->prefill_slot_first(lane, prompt, true);
         check(last[lane] == lane + 2U, "cohort prefill returns each lane's first id");
@@ -306,7 +342,25 @@ void interleaved_cohort(bool overlap) {
     std::size_t overlapped = 0;
     for (std::uint32_t round = 0; round < 4U; ++round) {
         std::array<std::uint32_t, lanes> tops{}, ids{};
-        overlapped += strix::pair::overlap_two_stage_lanes(
+        if (grouped) {
+            const std::array<std::uint32_t, lanes> members{7, 3, 0, 1, 4, 6, 5, 2};
+            if (round == 0U) {
+                const std::array<std::uint32_t, 2> duplicate{7, 7};
+                bool refused = false;
+                try {
+                    pr::lead_group_decode(p.lead_device, p.lead, payload, layout, duplicate,
+                        std::span(ids).first(2), std::span(tops).first(2),
+                        [&](std::uint32_t lane) -> Slot& { return slots[lane].value(); });
+                } catch (const std::invalid_argument&) { refused = true; }
+                check(refused && p.lead_device.grouped_calls == 0U, "duplicate slot refused before device work");
+            }
+            for (std::size_t i = 0; i < members.size(); ++i) ids[i] = last[members[i]];
+            std::array<std::uint32_t, lanes> packed{};
+            pr::lead_group_decode(p.lead_device, p.lead, payload, layout, members, ids, packed,
+                [&](std::uint32_t lane) -> Slot& { return slots[lane].value(); });
+            for (std::size_t i = 0; i < members.size(); ++i) tops[members[i]] = packed[i];
+        } else {
+            overlapped += strix::pair::overlap_two_stage_lanes(
             lanes,
             [&](std::size_t lane) {
                 ids[lane] = last[lane];
@@ -316,6 +370,7 @@ void interleaved_cohort(bool overlap) {
                 slots[lane]->finish_decode(std::span(ids).subspan(lane, 1U), std::span(tops).subspan(lane, 1U));
             },
             [&](std::size_t lane) { return slots[lane]->decode_overlappable(); }, overlap);
+        }
         for (std::uint32_t lane = 0; lane < lanes; ++lane) {
             const std::uint32_t top = tops[lane];
             check(top == lane + round + 3U, "interleaved verify uses the lane's position and id");
@@ -337,6 +392,13 @@ void interleaved_cohort(bool overlap) {
     slots[3]->release_slot(3U);
     p.finish(true);
     check(p.served == lanes * 5U + 1U, "follower completed eight live requests and a reused lane");
+    check(p.lead_device.grouped_calls == (grouped ? 4U : 0U) &&
+          p.follow_device.grouped_calls == p.lead_device.grouped_calls,
+          "one grouped forward per rank and round");
+    if (grouped)
+        check(draft_committed == std::vector<std::pair<std::uint32_t, std::uint32_t>>{
+                  {0U, 2U}, {2U, 1U}, {3U, 1U}, {4U, 1U}, {5U, 1U}},
+              "grouped rounds advance the live model drafter only on its own lane");
 }
 
 void greedy_and_reset() {
@@ -977,6 +1039,7 @@ int main() {
         greedy_and_reset();
         interleaved_cohort(false);
         interleaved_cohort(true);
+        interleaved_cohort(false, true);
         stop_context_cancel();
         windowed_prompt();
         windows_and_identity();

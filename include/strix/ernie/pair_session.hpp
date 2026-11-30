@@ -20,6 +20,7 @@
 
 #include "strix/ernie/draft.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/pair/cohort_layers.hpp"
 #include "strix/pair/layer_pipeline.hpp"
 #include "strix/session/speculation_default.hpp"
 #include "strix/profiles/ernie.hpp"
@@ -73,12 +74,23 @@ static_assert(sizeof(WindowCommand) == 12);
 
 // The HTTP pair can interleave requests at window/commit boundaries. Both ranks are
 // started together with the same slot plan. The native CLI keeps the original wire.
-enum class CohortOp : std::uint32_t { open = 0x33435245U, window, done };
+enum class CohortOp : std::uint32_t { open = 0x33435245U, window, done, decode_round };
 struct CohortCommand {
     CohortOp op;
-    std::uint32_t lane;
+    std::uint32_t lane;  // slot ID, or number of slots for decode_round
 };
 static_assert(sizeof(CohortCommand) == 8);
+
+struct ServeGroup {
+    session::SlotRows extent;
+    std::uint32_t scores = 0;
+};
+static_assert(sizeof(ServeGroup) == 12U);
+
+struct ServeReply {
+    std::vector<std::uint32_t> ids;
+    std::vector<std::vector<float>> scores;
+};
 
 struct StepInfo {
     unsigned chat = 0, position = 0, rows = 0;
@@ -283,8 +295,9 @@ using ::strix::pair::layers::send_value;
 // Both peers must allocate the same number of histories and enforce the same
 // context ceiling. Check the plan before either peer accepts a prompt.
 template <class Link>
-void agree_cohort(Link& link, unsigned rank, std::uint32_t slots, std::uint32_t context) {
-    const std::array local{kRequestProtocol, slots, context};
+void agree_cohort(Link& link, unsigned rank, std::uint32_t slots, std::uint32_t context, bool grouped = false) {
+    constexpr auto packed_protocol = 0x34524345U;
+    const std::array local{grouped ? packed_protocol : kRequestProtocol, slots, context};
     std::array<std::uint32_t, 3> peer{};
     if (rank == 0U) {
         send_value(link, local);
@@ -293,7 +306,7 @@ void agree_cohort(Link& link, unsigned rank, std::uint32_t slots, std::uint32_t 
         receive_value(link, peer);
         send_value(link, local);
     }
-    if (local != peer) throw std::runtime_error("ernie pair: serve slots or context differ between ranks");
+    if (local != peer) throw std::runtime_error("ernie pair: serve protocol, slots or context differ between ranks");
 }
 
 inline void check_window(std::uint32_t window) {
@@ -523,19 +536,65 @@ std::uint64_t follow_windows(Device& device, Link& link, const RequestHeader& re
     }
 }
 
-// Each open lane owns its position and target history. The receive loop shares
-// transient buffers, runs one native forward at a time and returns to the lead
-// after each command so the shared scheduler can advance a different lane.
+// Each open lane owns its position and target history. Solo/speculative
+// windows retain their wire contract. A decode round advances one row in
+// each listed lane, in one packed forward with independent positions.
 template <class Device, class Link>
-std::uint64_t follow_cohort(Device& device, Link& link, std::uint32_t slots, const FollowerDraft& draft = {}) {
+std::uint64_t follow_cohort(Device& device, Link& link, std::uint32_t slots, const FollowerDraft& draft = {},
+                            std::uint32_t context = kContextLimit, bool grouped = false) {
     std::vector<std::optional<FollowerWindowState>> lanes(slots);
     std::vector<float> seam(std::size_t{kVerifyRows} * kFlatFloats), logits;
     std::vector<std::uint32_t> prompt;
+    std::vector<std::uint32_t> members;
+    std::vector<ServeGroup> groups;
+    std::vector<float> packed;
+    ServeReply reply;
+    ::strix::pair::layers::LayerDecodeRound round(slots, context);
+    const bool verified = [&] {
+        if constexpr (requires { link.verifies_delivery(); }) return link.verifies_delivery();
+        return false;
+    }();
+    ::strix::pair::layers::CohortLayers payload(layer_link(link), verified);
     std::uint64_t steps = 0;
     for (;;) {
         CohortCommand command{};
         receive_value(link, command);
         if (command.op == CohortOp::done) return steps;
+        if (command.op == CohortOp::decode_round) {
+            if (!grouped) throw std::runtime_error("ernie pair: grouped decode was not negotiated");
+            if constexpr (requires(std::span<const session::SlotBook::Group> plan) {
+                device.follow_group(plan, groups, packed, reply);
+            }) {
+                if (command.lane < 2U || command.lane > slots)
+                    throw std::runtime_error("ernie pair: invalid decode round width");
+                members.resize(command.lane);
+                link.receive(std::as_writable_bytes(std::span(members)));
+                const auto plan = round.plan(members, [&](std::uint32_t member) {
+                    const auto& state = lanes[member];
+                    if (!state || state->staged || state->position >= state->request.rows + state->request.tokens - 1U)
+                        throw std::runtime_error("ernie pair: decode round exceeds a lane's frontier");
+                    return state->position;
+                });
+                groups.clear();
+                for (const auto lane : members)
+                    groups.push_back({{lane, 1U}, (lanes[lane]->request.flags & kSample) != 0U});
+                packed.resize(members.size() * kFlatFloats);
+                payload.receive(std::as_writable_bytes(std::span(packed)));
+                device.follow_group(plan, groups, packed, reply);
+                if (reply.ids.size() != members.size())
+                    throw std::logic_error("ernie pair: wrong decode round pick count");
+                for (const auto lane : members) {
+                    auto& state = *lanes[lane];
+                    if (state.live) draft.keep(state.position, 1U);
+                    ++state.position;
+                }
+                payload.send(std::as_bytes(std::span(reply.ids)));
+                for (std::size_t i = 0; i < groups.size(); ++i)
+                    if (groups[i].scores != 0U) send_scores(link, reply.scores.at(i));
+                continue;
+            }
+            throw std::runtime_error("ernie pair: follower has no grouped decode");
+        }
         if (command.lane >= lanes.size()) throw std::runtime_error("ernie pair: invalid cohort lane");
         auto& lane = lanes[command.lane];
         device.select_slot(command.lane);

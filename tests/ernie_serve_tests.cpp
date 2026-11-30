@@ -81,6 +81,16 @@ void shell_tests(const std::filesystem::path& root) {
           contains(serial_config, "\"draft\":{\"value\":\"off\",\"origin\":\"cli-opt-out\"}"), "explicit single-slot plan");
     const auto long_context = e::parse_options(std::vector<std::string>{"--ctx", "65536"});
     check(long_context.slots == 1U, "long contexts keep the original per-rank memory bound");
+    const auto packed = e::parse_options(std::vector<std::string>{
+        "--rank", "0", "--slots", "8", "--pair-decode-batch", "on", "--prompt-u32", "prompt.u32"});
+    check(packed.pair_decode_batch && packed.slots == 8U && packed.prompt_u32 == "prompt.u32",
+          "raw CLI can use the packed pair plan");
+    for (const auto& args : std::vector<std::vector<std::string>>{{"--world", "1", "--pair-decode-batch", "on"},
+                {"--slots", "1", "--pair-decode-batch", "on"}, {"--pair-decode-batch", "invalid"}}) {
+        bool refused = false;
+        try { (void)e::parse_options(args); } catch (const std::invalid_argument&) { refused = true; }
+        check(refused, "reject incompatible packed pair geometry");
+    }
     const auto help = invoke({"serve", "--registry-root", r, "--model", model, "--", "--help"}, host);
     check(help.code == 0 && help.out == e::usage(), "family --help");
     const auto bad = invoke({"serve", "--registry-root", r, "--model", model, "--", "--bogus"}, host);

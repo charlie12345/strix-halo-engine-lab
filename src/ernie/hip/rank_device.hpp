@@ -245,6 +245,21 @@ public:
         forward_.grouped_layers(plan, static_cast<unsigned>(ids.size()), separate_ffn_, stream_, draft_observer_);
         serve_head(plan, groups, prompt, final, reply);
     }
+    std::span<const float> lead_group(std::span<const session::SlotBook::Group> plan,
+                                      std::span<const std::uint32_t> ids) {
+        const auto rows = static_cast<unsigned>(ids.size());
+        embed_upload(ids);
+        forward_.grouped_layers(plan, rows, separate_ffn_, stream_, {});
+        return download_rows(rows);
+    }
+    void follow_group(std::span<const session::SlotBook::Group> plan, std::span<const pair::ServeGroup> groups,
+                      std::span<const float> seam, pair::ServeReply& reply) {
+        const auto rows = static_cast<unsigned>(plan.size());
+        check(hipMemcpyAsync(forward_.streams(), seam.data(), seam_bytes(rows), hipMemcpyHostToDevice, stream_),
+              "decode round seam upload");
+        forward_.grouped_layers(plan, rows, separate_ffn_, stream_, draft_observer_);
+        serve_head(plan, groups, false, true, reply);
+    }
     std::size_t image_bytes(unsigned rows) const { return forward_.image_bytes(rows); }
     std::vector<std::byte> capture_image(unsigned lane, unsigned rows) {
         return forward_.capture_image(lane, rows, stream_);

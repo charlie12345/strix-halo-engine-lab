@@ -137,3 +137,13 @@ per rank. Ids 16 of 16 equal to the host declared-order goldens on the four
 fixed chats.
 
 A served receipt (the same chats through `/v1/completions`) is pending.
+
+## Packed HTTP decode qualification
+
+`strix-serve --model ernie-5.5-flash-preview --asset MODEL_DIR -- --rank R --ctx 8192 --slots 8 --pair-decode-batch on`
+enables packed decode on the pair. Both ranks use the same flag, context and slot count. Prefill uses
+the layer pipeline. A plain decode round packs one target row per live request, with each row using
+its own resident KV history. A lone request uses the same forward as the serial path. Use
+`--pair-decode-batch off` (the default) for the incumbent per-lane forward. On rank 0,
+`--prompt-u32 FILE --max-tokens N` runs one greedy request through the same scheduler and prints
+the full generated IDs.

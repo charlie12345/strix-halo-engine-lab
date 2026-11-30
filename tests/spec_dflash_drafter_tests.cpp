@@ -4,8 +4,11 @@
 #include "strix/env_flags.hpp"
 #include "strix/token_sampling.hpp"
 #include "../src/spec/dflash_rows.hpp"
+#include "../src/spec/dflash/resident_plan.hpp"
 
+#include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -127,7 +130,11 @@ public:
                 for (std::uint32_t i = 0; i < hidden_; ++i) s += rows[std::size_t{r} * hidden_ + i] * head_[std::size_t{v} * hidden_ + i];
                 logits[std::size_t{r} * 60U + v] = s;
             }
+        head_rows.assign(rows.begin(), rows.end());
+        head_logits.assign(logits.begin(), logits.end());
     }
+
+    std::vector<float> head_rows, head_logits;
 
 private:
     std::uint32_t hidden_;
@@ -149,6 +156,110 @@ Draft run(const Config& c, std::unique_ptr<Weights> w, Target& target, const std
     Draft d;
     drafter.draft(5U, c.block - 1U, d, path, temperature, seed);
     return d;
+}
+
+void resident_plan_matches_host() {
+    using namespace strix::spec;
+    const auto c = Config::from_json_text(kInklingConfig);
+    const ResidentPlan plan(c, 200058U, 128U, row_ops::kMaxTopK, true);
+    check(plan.block == 8U && plan.max_drafts() == 7U && plan.query_width == 4096U &&
+          plan.kv_width == 1024U && plan.delta_width == 576U && plan.context_chunk == 128U &&
+          plan.top_k == 16U && plan.ring_slots() == 2056U, "resident Inkling DFlash plan");
+    check(rows_needed(Drafter::policy(c), 0U, 7U) == plan.block &&
+          rows_needed(Drafter::policy(c), 0U, 1U) == plan.block &&
+          proposal_row(Drafter::policy(c), 6U) == 7U, "one full bidirectional block for every requested depth");
+
+    using strix::attn_core::mask::block_row_range;
+    unsigned projected = 0U;
+    std::vector<unsigned> slots(plan.ring_slots());
+    for (const auto end : {3U, 4095U, 4095U, 4097U, 4104U, 6200U}) {
+        const auto span = plan.context_append(projected, end);
+        const auto row0 = block_row_range(end, plan.block, 0U, plan.attention_window());
+        check(span.begin == std::max(projected, row0.begin) && span.end == end,
+              "project only the newly committed suffix needed by the host mask");
+        for (auto i = span.begin; i < span.end; ++i) slots[i % plan.ring_slots()] = i;
+        for (auto i = end; i < row0.end; ++i) slots[i % plan.ring_slots()] = ~0U; // transient block K/V
+        for (auto i = row0.begin; i < row0.end; ++i)
+            check(slots[i % plan.ring_slots()] == (i < end ? i : ~0U),
+                  "transient block and ring wrap preserve visible committed rows");
+        projected = end;
+    }
+    try {
+        (void)plan.context_append(projected, projected - 1U);
+        check(false, "committed tap rollback is rejected");
+    } catch (const std::invalid_argument&) {}
+    try {
+        (void)ResidentPlan(c, 15U, 128U, row_ops::kMaxTopK, true);
+        check(false, "selector wider than the target head is rejected");
+    } catch (const std::invalid_argument&) {}
+    try {
+        (void)ResidentPlan(c, 200058U, 7U, row_ops::kMaxTopK, true);
+        check(false, "the full bidirectional block must fit one dense launch");
+    } catch (const std::invalid_argument&) {}
+    auto one = c;
+    one.window = 1U;
+    const ResidentPlan block_only(one, 200058U, 128U, row_ops::kMaxTopK, false);
+    check(block_only.row_window && block_only.context_append(0U, 64U).begin == 64U,
+          "a one-position window sees the block and no prior context");
+}
+
+void resident_selector_matches_host() {
+    using namespace row_ops;
+    auto c = Config::from_json_text(tiny_config(true, true));
+    c.block = 8U;
+    c.selector_top_k = 16U;
+    c.selector_rank = 11U;  // exercise the tail of the reference dot reduction
+    constexpr unsigned vocab = 60U, anchor = 5U;
+    const unsigned steps = c.block - 1U, k = c.selector_top_k, rank = c.selector_rank;
+
+    for (const bool cap_after : {false, true}) {
+        c.softcap_after_correction = cap_after;
+        auto weights = copy_weights(c, 19U);
+        // The projection copies a known portion of the host head input, so
+        // the device selector can use the same hidden rows as the host oracle.
+        auto& projection = weights->t.at("candidate_selector.hidden_projection.weight");
+        std::fill(projection.begin(), projection.end(), 0.0F);
+        for (unsigned i = 0; i < rank; ++i) projection[std::size_t{i} * c.hidden + i] = 1.0F;
+        const auto pack = [&](const char* name) {
+            auto& codebook = weights->t.at(name);
+            std::vector<std::uint16_t> bf16;
+            for (auto& value : codebook) {
+                value = bf16_round(value);
+                bf16.push_back(static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(value) >> 16U));
+            }
+            return bf16;
+        };
+        const auto pred = pack("candidate_selector.predecessor_codebook");
+        const auto succ = pack("candidate_selector.successor_codebook");
+        TinyTarget target(c.hidden);
+        const auto oracle = run(c, std::move(weights), target, taps_for(c, 17U, 53U), 17U, 1U);
+        std::vector<float> unary(std::size_t{steps} * k), hidden(std::size_t{steps} * rank);
+        std::vector<std::uint32_t> candidates(unary.size()), picks(steps);
+        for (unsigned j = 0; j < steps; ++j) {
+            TopList<kMaxTopK> top;
+            top.clear();
+            for (unsigned id = 0; id < vocab; ++id) top.offer(target.head_logits[std::size_t{j} * vocab + id], id, k);
+            std::copy_n(top.id, k, candidates.data() + std::size_t{j} * k);
+            std::copy_n(top.value, k, unary.data() + std::size_t{j} * k);
+            std::copy_n(target.head_rows.data() + std::size_t{j} * c.hidden, rank, hidden.data() + std::size_t{j} * rank);
+        }
+        std::vector<float> scores(std::size_t{steps} * k * k);
+        unsigned failure = 0U;
+        const EdgeScores edge{unary.data(), candidates.data(), hidden.data(), pred.data(), succ.data(),
+                              anchor, c.vocab, k, rank, c.softcap, !cap_after, scores.data(), &failure};
+        for (std::size_t i = 0; i < scores.size(); ++i) edge(i);
+        GreedyPath{scores.data(), candidates.data(), steps, k, picks.data()}(0U);
+        check(failure == 0U && candidates == oracle.candidates && picks == oracle.tokens,
+              "resident top-16 support and all seven greedy picks match the host drafter");
+        unsigned previous = 0U;
+        for (unsigned j = 0; j < steps; ++j) {
+            const auto offset = std::size_t{j} * k;
+            check(std::memcmp(scores.data() + (offset + previous) * k, oracle.scores.data() + offset,
+                              k * sizeof(float)) == 0, "resident edge scores match the host drafter bitwise");
+            const auto* first = candidates.data() + offset;
+            previous = static_cast<unsigned>(std::find(first, first + k, picks[j]) - first);
+        }
+    }
 }
 
 // A drafter directory written from synthetic weights (BF16 safetensors + config.json): the device loader's host half.
@@ -200,6 +311,8 @@ bool same(const Draft& a, const Draft& b) {
 
 int main() {
     resident_selector_path();
+    resident_plan_matches_host();
+    resident_selector_matches_host();
     {  // the published file's geometry and inventory
         const auto c = Config::from_json_text(kInklingConfig);
         check(c.hidden == 2304 && c.heads == 32 && c.kv_heads == 8 && c.head_dim == 128 && c.intermediate == 6912 && c.layers == 5,

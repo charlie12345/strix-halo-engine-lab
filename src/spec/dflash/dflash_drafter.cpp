@@ -2,6 +2,7 @@
 #include "strix/env_flags.hpp"
 
 #include "attn_core/masks.hpp"
+#include "dflash_math.hpp"
 #include "ops/rope/rope.hpp"
 #include "strix/serve/json.hpp"
 #include "strix/weight/tensor_access.hpp"
@@ -63,14 +64,8 @@ void parallel_rows(std::uint32_t count, unsigned threads, F&& fn, std::uint32_t 
     for (auto& t : pool) t.join();
 }
 
-// Fixed-order FP32 dot product (eight interleaved partial sums, then a fixed tree).
 float dot(const float* a, const float* b, std::uint32_t n) {
-    float s[8]{};
-    std::uint32_t i = 0;
-    for (; i + 8U <= n; i += 8U)
-        for (unsigned l = 0; l < 8U; ++l) s[l] += a[i + l] * b[i + l];
-    for (; i < n; ++i) s[0] += a[i] * b[i];
-    return ((s[0] + s[1]) + (s[2] + s[3])) + ((s[4] + s[5]) + (s[6] + s[7]));
+    return row_ops::ordered_dot(n, [&](unsigned i) { return a[i] * b[i]; });
 }
 
 // y[r][o] = W[o] . x[r]; W is [out][in] row-major.
@@ -430,19 +425,10 @@ namespace {
 // Grouped convolution over the block rows (row r reads rows r - t, t < taps, of the same block).
 void conv(const Config& c, const float* in, std::span<const float> base, const float* delta, std::uint32_t side,
           std::uint32_t rows, float* out) {
-    const std::uint32_t h = c.hidden, groups = c.conv_groups(), taps = c.conv_taps;
-    const std::size_t dw = std::size_t{2U} * taps * groups;
-    for (std::uint32_t r = 0; r < rows; ++r)
-        for (std::uint32_t ch = 0; ch < h; ++ch) {
-            const std::uint32_t g = ch / c.conv_group;
-            float acc = 0.0F;
-            for (std::uint32_t t = 0; t < taps && t <= r; ++t) {
-                const float coef = base[(std::size_t{side} * taps + t) * h + ch] +
-                                   delta[std::size_t{r} * dw + (std::size_t{side} * taps + t) * groups + g];
-                acc += coef * in[std::size_t{r - t} * h + ch];
-            }
-            out[std::size_t{r} * h + ch] = acc;
-        }
+    const row_ops::GroupedConv operation{in, base.data(), delta, out, c.hidden, c.conv_taps, c.conv_group, side};
+    for (unsigned r = 0; r < rows; ++r)
+        for (unsigned channel = 0; channel < c.hidden; ++channel)
+            out[std::size_t{r} * c.hidden + channel] = operation.value(r, channel);
 }
 
 std::uint32_t argmax(const float* v, std::uint32_t n) {

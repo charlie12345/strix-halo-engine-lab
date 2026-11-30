@@ -7,6 +7,7 @@
 #include "spec/dflash_rows.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -129,13 +130,18 @@ void test_top_k() {
         }
     }
     // All finite: no failure.
-    std::vector<float> logits(2000, 1.0F);
+    std::vector<float> logits(2000, 0.0F);
+    logits[1] = -0.0F;
     std::vector<float> values;
     std::vector<std::uint32_t> ids;
     unsigned failure = 7U;
     staged_top_k(logits, 1U, 2000U, 16U, values, ids, failure);
     expect(failure == 0U, "finite logits leave the failure word clear");
-    for (unsigned j = 0; j < 16U; ++j) expect(ids[j] == j, "all-equal logits select the lowest ids in order");
+    for (unsigned j = 0; j < 16U; ++j) {
+        expect(ids[j] == j, "all-equal logits select the lowest ids in order");
+        expect(std::bit_cast<std::uint32_t>(values[j]) == std::bit_cast<std::uint32_t>(logits[j]),
+               "staged selection preserves raw logit bits, including signed zero");
+    }
 }
 
 void test_conv() {
@@ -147,8 +153,11 @@ void test_conv() {
     for (auto& x : in) x = u(rng);
     for (auto& x : delta) x = u(rng);
     for (auto& x : base) x = to_bf16(u(rng));
+    std::vector<float> rounded(in.size());
     for (unsigned side = 0; side < 2U; ++side) {
         run(in.size(), GroupedConv{in.data(), base.data(), delta.data(), out.data(), width, taps, group, side});
+        run(in.size(), GroupedConv<std::uint16_t, true>{in.data(), base.data(), delta.data(), rounded.data(),
+                                                       width, taps, group, side});
         for (unsigned r = 0; r < rows; ++r)
             for (unsigned c = 0; c < width; ++c) {
                 float acc = 0.0F;
@@ -156,11 +165,15 @@ void test_conv() {
                     acc = acc + (decode_bf16(base[(std::size_t{side} * taps + t) * width + c]) +
                                  delta[std::size_t{r} * 2U * taps * groups + (side * taps + t) * groups + c / group]) *
                                     in[std::size_t{r - t} * width + c];
-                expect(out[std::size_t{r} * width + c] == bf16_round(acc), "grouped convolution equals its formula");
+                const auto i = std::size_t{r} * width + c;
+                expect(std::bit_cast<std::uint32_t>(out[i]) == std::bit_cast<std::uint32_t>(acc),
+                       "grouped convolution matches the FP32 reference bits");
+                expect(std::bit_cast<std::uint32_t>(rounded[i]) == std::bit_cast<std::uint32_t>(bf16_round(acc)),
+                       "resident boundary rounds the reference value to BF16");
             }
         // Row 0 reads only itself (no row before the anchor row).
-        expect(out[0] == bf16_round((decode_bf16(base[std::size_t{side} * taps * width]) +
-                                     delta[side * taps * groups]) * in[0]), "row 0 sees tap 0 only");
+        expect(out[0] == (decode_bf16(base[std::size_t{side} * taps * width]) +
+                          delta[side * taps * groups]) * in[0], "row 0 sees tap 0 only");
     }
 }
 
@@ -178,11 +191,12 @@ void test_selector() {
     for (auto& x : cand) x = id(rng);
     for (auto& x : pred) x = to_bf16(u(rng));
     for (auto& x : succ) x = to_bf16(u(rng));
+    unsigned failure = 0U;
     for (const bool before : {false, true}) {
         const float cap = 30.0F;
         std::vector<float> scores(std::size_t{steps} * K * K);
         run(scores.size(), EdgeScores{unary.data(), cand.data(), hidden.data(), pred.data(), succ.data(), anchor, vocab, K,
-                                      rank, cap, before, scores.data()});
+                                      rank, cap, before, scores.data(), &failure});
         std::vector<std::uint32_t> picks(steps);
         run(1U, GreedyPath{scores.data(), cand.data(), steps, K, picks.data()});
         // The optional confidence output leaves the picks unchanged and holds each pick's softmax over its K options.
@@ -197,15 +211,20 @@ void test_selector() {
             unsigned best = 0U;
             float best_score = -std::numeric_limits<float>::infinity();
             for (unsigned c = 0; c < K; ++c) {
-                float dot = 0.0F;
-                for (unsigned q = 0; q < rank; ++q)
-                    dot = dot + (decode_bf16(pred[std::size_t{prev} * rank + q]) * hidden[std::size_t{j} * rank + q]) *
-                                    decode_bf16(succ[std::size_t{cand[std::size_t{j} * K + c]} * rank + q]);
+                float p[8]{};
+                for (unsigned q = 0; q < rank; ++q) {
+                    const float weighted = decode_bf16(pred[std::size_t{prev} * rank + q]) *
+                                           hidden[std::size_t{j} * rank + q];
+                    p[q % 8U] += weighted * decode_bf16(succ[std::size_t{cand[std::size_t{j} * K + c]} * rank + q]);
+                }
+                const float dot = ((p[0] + p[1]) + (p[2] + p[3])) + ((p[4] + p[5]) + (p[6] + p[7]));
                 float s = unary[std::size_t{j} * K + c];
                 if (before) s = cap * std::tanh(s / cap);
                 float e = s + dot;
                 if (!before) e = cap * std::tanh(e / cap);
-                expect(scores[(std::size_t{j} * K + (j == 0U ? 0U : prev_index)) * K + c] == e, "edge score formula");
+                const auto i = (std::size_t{j} * K + prev_index) * K + c;
+                expect(std::bit_cast<std::uint32_t>(scores[i]) == std::bit_cast<std::uint32_t>(e),
+                       "edge score matches the reference reduction bits");
                 if (c == 0U || e > best_score) {
                     best = c;
                     best_score = e;
@@ -226,10 +245,15 @@ void test_selector() {
     // Anchor ids beyond the codebooks clamp to the last row (as the host reference).
     std::vector<float> scores(std::size_t{1U} * K * K), clamped(scores.size());
     run(scores.size(), EdgeScores{unary.data(), cand.data(), hidden.data(), pred.data(), succ.data(), vocab + 50U, vocab, K,
-                                  rank, 30.0F, false, scores.data()});
+                                  rank, 30.0F, false, scores.data(), &failure});
     run(clamped.size(), EdgeScores{unary.data(), cand.data(), hidden.data(), pred.data(), succ.data(), vocab - 1U, vocab, K,
-                                   rank, 30.0F, false, clamped.data()});
-    expect(scores == clamped, "anchor beyond the codebooks reads the last row");
+                                   rank, 30.0F, false, clamped.data(), &failure});
+    expect(scores == clamped && failure == 0U, "anchor beyond the codebooks reads the last row");
+    cand[0] = std::numeric_limits<std::uint32_t>::max();
+    EdgeScores{unary.data(), cand.data(), hidden.data(), pred.data(), succ.data(), anchor, vocab, K,
+               rank, 30.0F, false, scores.data(), &failure}(0U);
+    expect(failure != 0U && scores[0] == -std::numeric_limits<float>::infinity(),
+           "a vacant top-k entry is rejected before indexing a codebook");
 }
 
 }  // namespace

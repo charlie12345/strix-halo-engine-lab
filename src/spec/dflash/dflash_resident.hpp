@@ -6,8 +6,8 @@
 // target supplies its boundary through a small adapter (the Target concept below): its BF16 dense rows, its embedding
 // table + embedding norm, its head and its committed tap plane. The composition reuses shared device pieces only: the
 // backend's BF16 dense rows, the RMS rows, split-half RoPE, the prepared BF16 attention (bidirectional block + preceding
-// window, attn_core::mask::block_row_range), SwiGLU, the KV row store. The pieces this drafter adds are pointwise functors
-// (grouped two-tap convolution, the canonical top-k of the target logits, the selector edge scores and its path), so
+// window bounded by the block or query position through attn_core::mask::block_row_range), SwiGLU, and the KV row
+// store. Its own pointwise functors cover grouped convolution, canonical top-k, selector edge scores and path, so
 // one body serves CUDA and HIP.
 //
 // Numerics: BF16-rounded projections and residual rows (the DSpark device convention); the selector scores in FP32.
@@ -16,6 +16,7 @@
 
 #include "core/row_transforms.hpp"
 #include "spec/dflash/dflash_rows.hpp"
+#include "spec/dflash/resident_plan.hpp"
 #include "core/weight_slice_loader.hpp"
 #include "ops/glu/swiglu_rows.hpp"
 #include "ops/rope/split_half_device.hpp"
@@ -57,8 +58,8 @@ namespace device_ops {
 
 namespace gpu = strix::device::native;
 
-inline constexpr unsigned kHeadDim = 128U;     // the prepared attention cores' head width
-inline constexpr unsigned kGroup = 4U;         // query heads per KV head of the bound geometry (HIP policy)
+inline constexpr unsigned kHeadDim = ResidentPlan::head_dim;
+inline constexpr unsigned kGroup = ResidentPlan::group;
 using namespace row_ops;
 
 inline void check(gpu::Status status, const char* what) { gpu::check(status, what); }
@@ -178,10 +179,6 @@ struct AtResidentAnchor {
 // The drafter's config.json + model.safetensors, resident (BF16, the file's tensors by name).
 class ResidentWeights {
 public:
-    ResidentWeights(const std::filesystem::path& path, device_ops::gpu::Stream stream)
-        : ResidentWeights(open_asset(path), stream) {}
-
-private:
     ResidentWeights(Asset asset, device_ops::gpu::Stream stream)
         : config_(std::move(asset.config)), lookup_(std::move(asset.tensors)), plan_(resident_plan(config_, lookup_, 256U)),
           storage_(plan_.bytes()),
@@ -196,7 +193,6 @@ private:
         device_ops::gpu::synchronize(stream);
     }
 
-public:
     [[nodiscard]] const Config& config() const noexcept { return config_; }
     [[nodiscard]] const std::uint16_t* get(const std::string& name) const { return tensors_.bf16(name).data(); }
     [[nodiscard]] const std::uint16_t* layer(unsigned l, const char* rest) const {
@@ -224,7 +220,6 @@ private:
 template <class Target>
 class Resident final : public ChainDrafter {
     using Projection = core::Bf16RowProjection;
-    static constexpr unsigned kChunk = 256U;
 
 public:
     struct ProposalStorage {
@@ -240,35 +235,39 @@ public:
     };
 
     Resident(Target target, const std::filesystem::path& dir)
-        : target_(std::move(target)), stream_(target_.stream()), weights_(dir, stream_), c_(weights_.config()),
-          qw_(c_.heads * c_.head_dim), kvw_(c_.kv_heads * c_.head_dim), dw_(2U * c_.conv_taps * c_.conv_groups()),
-          top_k_(c_.selector_rank ? c_.selector_top_k : 1U), vocab_out_(target_.vocab_out()),
+        : Resident(std::move(target), open_asset(dir)) {}
+
+private:
+    Resident(Target target, Asset asset)
+        : target_(std::move(target)), stream_(target_.stream()), vocab_out_(target_.vocab_out()),
+          // Retain the measured anchored path by default. The query-relative path uses the host mask.
+          plan_(asset.config, vocab_out_, target_.max_rows(), device_ops::kMaxTopK,
+                envcfg::flag("STRIX_DFLASH_ROW_WINDOW", false, EnvFlagMatch::exact)),
+          weights_(std::move(asset), stream_), c_(weights_.config()),
           forward_binding_(*this), controller_(Drafter::policy(c_), forward_binding_),
           x_(std::size_t{c_.block} * c_.hidden), n_(x_.span().size()), t_(x_.span().size()), branch_(x_.span().size()),
-          q_(std::size_t{c_.block} * qw_), att_(q_.span().size()), k_(std::size_t{c_.block} * kvw_), v_(k_.span().size()),
+          q_(std::size_t{c_.block} * plan_.query_width), att_(q_.span().size()),
+          k_(std::size_t{c_.block} * plan_.kv_width), v_(k_.span().size()),
           gate_(std::size_t{c_.block} * c_.intermediate), up_(gate_.span().size()),
-          delta_(std::size_t{c_.block} * std::max(dw_, 1U)), zero_(device_ops::kHeadDim), failure_(1U),
-          wide_(std::size_t{kChunk} * c_.tap_width()), fused_(std::size_t{kChunk} * c_.hidden),
-          ck_(std::size_t{kChunk} * kvw_), cv_(ck_.span().size()),
+          delta_(std::size_t{c_.block} * std::max(plan_.delta_width, 1U)), zero_(device_ops::kHeadDim), failure_(1U),
+          wide_(std::size_t{plan_.context_chunk} * c_.tap_width()), fused_(std::size_t{plan_.context_chunk} * c_.hidden),
+          ck_(std::size_t{plan_.context_chunk} * plan_.kv_width), cv_(ck_.span().size()),
           logits_(std::size_t{max_drafts()} * vocab_out_),
-          top_values_(std::size_t{max_drafts()} * device_ops::kTopChunks * top_k_), top_ids_(top_values_.span().size()),
+          top_values_(std::size_t{max_drafts()} * device_ops::kTopChunks * plan_.top_k), top_ids_(top_values_.span().size()),
           mid_values_(top_values_.span().size()), mid_ids_(top_values_.span().size()),
-          unary_(std::size_t{max_drafts()} * top_k_), cand_(unary_.span().size()),
+          unary_(std::size_t{max_drafts()} * plan_.top_k), cand_(unary_.span().size()),
           hsel_(std::size_t{max_drafts()} * std::max(c_.selector_rank, 1U)),
-          edges_(std::size_t{max_drafts()} * top_k_ * top_k_), picks_(max_drafts()) {
-        // The bound geometry of the shared attention cores (head width, GQA group) and of the registers of the top-k.
-        if (c_.head_dim != device_ops::kHeadDim || c_.heads != c_.kv_heads * device_ops::kGroup || c_.window == 0U ||
-            top_k_ > device_ops::kMaxTopK || c_.embed_scale != 1.0F || (c_.conv_taps && c_.hidden % c_.conv_group))
-            throw std::invalid_argument("DFlash device drafter: unsupported geometry in config.json");
-        if (c_.selector_rank && vocab_out_ > c_.vocab) throw std::invalid_argument("DFlash: head wider than the codebooks");
+          edges_(std::size_t{max_drafts()} * plan_.top_k * plan_.top_k), picks_(max_drafts()) {
         rings_.reserve(c_.layers);
-        for (unsigned l = 0; l < c_.layers; ++l) rings_.push_back(std::make_unique<device_ops::KvRing>(c_.window + c_.block, kvw_));
+        for (unsigned l = 0; l < c_.layers; ++l)
+            rings_.push_back(std::make_unique<device_ops::KvRing>(plan_.ring_slots(), plan_.kv_width));
         device_ops::gpu::clear(zero_.data(), zero_.span().size_bytes(), stream_);
         device_ops::gpu::synchronize(stream_);
     }
 
+public:
     [[nodiscard]] const Config& config() const noexcept { return c_; }
-    [[nodiscard]] unsigned max_drafts() const noexcept { return c_.block - 1U; }
+    [[nodiscard]] unsigned max_drafts() const noexcept { return plan_.max_drafts(); }
     [[nodiscard]] unsigned projected_tap_frontier() const noexcept { return projected_; }
 
 #if !defined(__HIPCC__)
@@ -388,7 +387,7 @@ private:
             (!sampler && storage.batch))
             throw std::invalid_argument("invalid resident DFlash proposal storage");
         if (!sampler) return;
-        const auto entries = std::size_t{count} * top_k_;
+        const auto entries = std::size_t{count} * plan_.top_k;
         if (!storage.batch || storage.tokens.size() < entries || storage.probabilities.size() < entries ||
             sampler->keyed() || sampler->policy().temperature <= 0.0F ||
             sampler->options().force_reject_row != TokenSamplerOptions::forced_rejection_off)
@@ -398,7 +397,7 @@ private:
     [[nodiscard]] ResidentProposals select_resident_path(const exec::ResidentDraftVerifyInput* device_input,
         unsigned count, const TokenSampler* sampler, ProposalStorage storage) {
         if (sampler) {
-            device_ops::transform(1U, device_ops::SamplePath{edges_.data(), cand_.data(), count, top_k_, vocab_out_,
+            device_ops::transform(1U, device_ops::SamplePath{edges_.data(), cand_.data(), count, plan_.top_k, vocab_out_,
                 sampler->policy().temperature, sampler->coupled(),
                 sampler->coupled() && sampler->policy().temperature < sampler->options().argmax_draft_below,
                 device_input, picks_.data(), storage.tokens.data(), storage.probabilities.data(), storage.batch,
@@ -496,25 +495,19 @@ private:
     }
 #endif
 
-    // Context rows [projected_, end): c = hidden_norm(fc taps); per layer K = rope(k_norm(W_k c)), V = W_v c. Only the
-    // last `window` positions are read by the next block.
-    void refresh(std::span<const std::uint16_t> taps) {
+    // Transform only the newly committed tap rows in the next block's live context.
+    void refresh(std::span<const std::uint16_t> taps, attn_core::mask::Range append) {
         const auto tw = c_.tap_width();
-        const auto count = taps.size() / tw;
-        if (taps.size() % tw != 0U || count < projected_) throw std::invalid_argument("invalid committed DFlash context");
-        const auto end = static_cast<unsigned>(count);
-        auto first = std::max(projected_, end - std::min(end, c_.window));
-        const auto max_rows = std::max(1U, std::min(kChunk, target_.max_rows()));
-        while (first < end) {
-            const auto rows = std::min(max_rows, end - first);
+        for (auto first = append.begin; first < append.end;) {
+            const auto rows = std::min(plan_.context_chunk, append.end - first);
             device_ops::transform(std::size_t{rows} * tw, core::row_transforms::WidenRepeatedBf16Row{
                 taps.data() + std::size_t{first} * tw, wide_.data(), rows * tw}, stream_, "widen DFlash taps");
             const std::array fc{Projection{weights_.get("fc.weight"), c_.hidden, fused_.data(), true}};
             dense(wide_.data(), tw, rows, fc);
             device_ops::rms(fused_.data(), weights_.get("hidden_norm.weight"), fused_.data(), rows, c_.hidden, c_.eps, stream_);
             for (unsigned l = 0; l < c_.layers; ++l) {
-                const std::array kv{Projection{weights_.layer(l, "self_attn.k_proj.weight"), kvw_, ck_.data(), true},
-                                    Projection{weights_.layer(l, "self_attn.v_proj.weight"), kvw_, cv_.data(), true}};
+                const std::array kv{Projection{weights_.layer(l, "self_attn.k_proj.weight"), plan_.kv_width, ck_.data(), true},
+                                    Projection{weights_.layer(l, "self_attn.v_proj.weight"), plan_.kv_width, cv_.data(), true}};
                 dense(fused_.data(), c_.hidden, rows, kv);
                 device_ops::norm_rotary(ck_.data(), weights_.layer(l, "self_attn.k_norm.weight"), rows, c_.kv_heads, first,
                                         c_.eps, c_.rope_theta, stream_);
@@ -522,17 +515,17 @@ private:
             }
             first += rows;
         }
-        projected_ = end;
+        projected_ = append.end;
     }
 
     // Side 0 filters `rows` in place after computing the coefficients from it; side 1 filters the sub-block output.
     void conv(unsigned l, const char* which, unsigned side, float* rows) {
         const std::string prefix = std::string(which);
         if (side == 0U) {
-            const std::array kp{Projection{weights_.layer(l, (prefix + "kernel_projection.weight").c_str()), dw_, delta_.data(), false}};
+            const std::array kp{Projection{weights_.layer(l, (prefix + "kernel_projection.weight").c_str()), plan_.delta_width, delta_.data(), false}};
             dense(rows, c_.hidden, c_.block, kp);
         }
-        device_ops::transform(std::size_t{c_.block} * c_.hidden, device_ops::GroupedConv{rows,
+        device_ops::transform(std::size_t{c_.block} * c_.hidden, device_ops::GroupedConv<std::uint16_t, true>{rows,
             weights_.layer(l, (prefix + "base_kernel").c_str()), delta_.data(), t_.data(), c_.hidden, c_.conv_taps,
             c_.conv_group, side}, stream_, "DFlash grouped convolution");
         device_ops::gpu::copy(rows, t_.data(), t_.span().size_bytes(), device_ops::gpu::device_to_device, stream_);
@@ -542,20 +535,20 @@ private:
         const auto R = c_.block;
         device_ops::rms(x_.data(), weights_.layer(l, "input_layernorm.weight"), n_.data(), R, c_.hidden, c_.eps, stream_);
         if (c_.conv_taps) conv(l, "attention_conv.", 0U, n_.data());
-        const std::array qkv{Projection{weights_.layer(l, "self_attn.q_proj.weight"), qw_, q_.data(), true},
-                             Projection{weights_.layer(l, "self_attn.k_proj.weight"), kvw_, k_.data(), true},
-                             Projection{weights_.layer(l, "self_attn.v_proj.weight"), kvw_, v_.data(), true}};
+        const std::array qkv{Projection{weights_.layer(l, "self_attn.q_proj.weight"), plan_.query_width, q_.data(), true},
+                             Projection{weights_.layer(l, "self_attn.k_proj.weight"), plan_.kv_width, k_.data(), true},
+                             Projection{weights_.layer(l, "self_attn.v_proj.weight"), plan_.kv_width, v_.data(), true}};
         dense(n_.data(), c_.hidden, R, qkv);
         device_ops::norm_rotary(q_.data(), weights_.layer(l, "self_attn.q_norm.weight"), R, c_.heads, anchor, c_.eps,
                                 c_.rope_theta, stream_, device_anchor);
         device_ops::norm_rotary(k_.data(), weights_.layer(l, "self_attn.k_norm.weight"), R, c_.kv_heads, anchor, c_.eps,
                                 c_.rope_theta, stream_, device_anchor);
-        device_ops::attend(c_.heads, c_.kv_heads, row_window_ ? c_.window : c_.window - 1U, row_window_,
+        device_ops::attend(c_.heads, c_.kv_heads, plan_.attention_window(), plan_.row_window,
                            anchor, R, *rings_[l], q_.data(), k_.data(), v_.data(),
                            att_.data(), zero_.data(), failure_.data(), stream_, device_anchor);
         device_ops::transform(att_.span().size(), core::row_transforms::Bf16Round{att_.data()}, stream_, "round DFlash attention");
         const std::array o{Projection{weights_.layer(l, "self_attn.o_proj.weight"), c_.hidden, branch_.data(), true}};
-        dense(att_.data(), qw_, R, o);
+        dense(att_.data(), plan_.query_width, R, o);
         if (c_.conv_taps) conv(l, "attention_conv.", 1U, branch_.data());
         device_ops::transform(x_.span().size(), device_ops::AddRound{x_.data(), branch_.data()}, stream_, "DFlash residual");
         device_ops::rms(x_.data(), weights_.layer(l, "post_attention_layernorm.weight"), n_.data(), R, c_.hidden, c_.eps, stream_);
@@ -573,7 +566,7 @@ private:
     // Top-k of each proposal row's target logits (canonical order) -> cand_ / unary_.
     void top_k(unsigned k) {
         using namespace device_ops;
-        const auto K = top_k_;
+        const auto K = plan_.top_k;
         transform(std::size_t{k} * kTopChunks, TopChunks{logits_.data(), vocab_out_, K, top_values_.data(), top_ids_.data(),
                   failure_.data()}, stream_, "DFlash top-k chunks");
         // 1024 lists -> 64 -> 4 -> 1 per row.
@@ -587,13 +580,15 @@ private:
 
     void prepare_context(std::uint64_t position) {
         const auto taps = target_.committed_taps();
-        if (position == 0U || position > UINT32_MAX || position != taps.size() / c_.tap_width())
+        const auto tw = c_.tap_width();
+        if (position == 0U || position > UINT32_MAX || taps.size() % tw != 0U || position != taps.size() / tw)
             throw std::invalid_argument("invalid resident DFlash tap frontier");
+        const auto append = plan_.context_append(projected_, static_cast<unsigned>(position));
 #if !defined(__HIPCC__)
         projection_binding_frozen_ = true;
 #endif
         device_ops::gpu::clear(failure_.data(), sizeof(unsigned), stream_);
-        refresh(taps);
+        refresh(taps, append);
     }
 
     void forward_block(std::uint32_t token, std::uint32_t anchor, unsigned k,
@@ -617,11 +612,11 @@ private:
             const std::array h{Projection{weights_.get("candidate_selector.hidden_projection.weight"), c_.selector_rank,
                                           hsel_.data(), false}};
             dense(rows, c_.hidden, k, h);
-            const auto count = std::size_t{k} * top_k_ * top_k_;
+            const auto count = std::size_t{k} * plan_.top_k * plan_.top_k;
             const device_ops::EdgeScores score{unary_.data(), cand_.data(),
                 hsel_.data(), weights_.get("candidate_selector.predecessor_codebook"),
-                weights_.get("candidate_selector.successor_codebook"), token, c_.vocab, top_k_,
-                c_.selector_rank, c_.softcap, !c_.softcap_after_correction, edges_.data()};
+                weights_.get("candidate_selector.successor_codebook"), token, c_.vocab, plan_.top_k,
+                c_.selector_rank, c_.softcap, !c_.softcap_after_correction, edges_.data(), failure_.data()};
             if (device_input)
                 device_ops::transform(count, device_ops::AtResidentAnchor{score, device_input}, stream_, "DFlash selector scores");
             else
@@ -633,7 +628,7 @@ private:
     }
 
     void enqueue_greedy_path(unsigned count) {
-        device_ops::transform(1U, device_ops::GreedyPath{edges_.data(), cand_.data(), count, top_k_, picks_.data(), confidence_.data()}, stream_,
+        device_ops::transform(1U, device_ops::GreedyPath{edges_.data(), cand_.data(), count, plan_.top_k, picks_.data(), confidence_.data()}, stream_,
                               "DFlash selector path");
     }
 
@@ -660,9 +655,10 @@ private:
 
     Target target_;
     device_ops::gpu::Stream stream_;
+    unsigned vocab_out_;
+    ResidentPlan plan_;
     ResidentWeights weights_;
     const Config& c_;
-    unsigned qw_, kvw_, dw_, top_k_, vocab_out_;
     ForwardBinding forward_binding_;
     ParallelBlockDrafter controller_;
 #if !defined(__HIPCC__)
@@ -683,8 +679,6 @@ private:
     device_ops::gpu::Buffer<std::uint32_t> picks_;
     device_ops::gpu::Buffer<float> confidence_{std::size_t{max_drafts()}};
     unsigned projected_ = 0U;
-    // Window 1 leaves no preceding context. A zero fixed window would read the entire prefix.
-    const bool row_window_ = c_.window == 1U || envcfg::flag("STRIX_DFLASH_ROW_WINDOW", false, EnvFlagMatch::exact);
     unsigned completed_failure_ = 0U;
     bool failed_ = false;
 };

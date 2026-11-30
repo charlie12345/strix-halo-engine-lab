@@ -347,6 +347,11 @@ void test_qwen_prefill_request() {
     CHECK((r.tokens == std::vector<std::uint32_t>{5, 6, 7}) && r.handoff == "h:1" && r.session.is_object());
     CHECK(r.api_key == "k" && r.has_codec && r.codec == "c" && r.local_rows == 9 && r.trace);
     CHECK(r.has_schedule && r.tail_large && r.has_final_rows && r.final_rows == 65520U && r.node_completions == "n");
+    CHECK(!r.local_auto);
+    CHECK(refused(R"({"tokens":[1,2],"handoff":"h:1","local_rows":"half"})"));
+    strix::qwen_http::PrefillRequest a;
+    strix::qwen_http::parse_prefill_request(strix::serve::parse_json(R"({"tokens":[1,2],"handoff":"h:1","local_rows":"auto"})"), 8U, a);
+    CHECK(a.local_auto && a.local_rows == 0);
 }
 
 // A slow request is answered 408, an oversized body 413 and an oversized header 431; every other error 400.

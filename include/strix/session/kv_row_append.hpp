@@ -483,6 +483,15 @@ public:
             throw std::invalid_argument("invalid resident append frontier");
     }
 
+    // One device runs the stages of a layer-range split one after another over the same window (the pair self-cut
+    // identity run): after a stage that does not end the walk, the frontier steps back over its `rows` so the next stage
+    // appends the same positions. Each stage writes only its own layers' rows and histories, so nothing is restored.
+    void reopen_last(unsigned rows) {
+        if (poisoned_ || staged() || rows == 0U || rows > committed_)
+            throw std::invalid_argument("invalid resident append reopen");
+        committed_ -= rows;
+    }
+
     // If a later chunk fails after earlier publication, prevent a retry from
     // appending the prefix twice. tail_rows: see prompt_windows::append_chunks (the final chunk absorbs a remainder of
     // up to tail_rows); chunk_limit + tail_rows must fit the plan's chunk capacity.

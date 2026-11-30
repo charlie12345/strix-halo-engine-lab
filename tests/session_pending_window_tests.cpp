@@ -390,7 +390,48 @@ void whole_batch() {
     check(refused, "stale frontier refused");
 }
 
+// One device running a window's layer stages one after another (pair self-cut): stage 0 appends its visits, the
+// frontier reopens over the window, stage 1 appends its visits at the same positions. KV rows (ring and dense),
+// histories and the frontier equal the serial reference; a reopen past the frontier or of a staged window is refused.
+void reopened_stages() {
+    Lane serial, split;
+    const std::array<unsigned, 5> windows{8U, 3U, 8U, 7U, 1U};
+    unsigned token = 0;
+    for (const auto rows : windows) {
+        const auto first = split.state.committed();
+        for (const auto stage : {0U, 1U}) {
+            split.state.append(split, {first, rows}, split.history_backup, split.kv_backup, [&] {
+                const auto visit = stage;   // stage s holds visit s
+                const auto view = split.state.visit(visit);
+                const auto width = kPlan.visit(visit).kv.width;
+                for (unsigned r = 0; r < rows; ++r) {
+                    const auto at = cell(view.kv, first + r) * width;
+                    for (unsigned lane = 0; lane < width; ++lane) {
+                        view.kv.keys[at + lane] = key_of(token + r, visit, lane);
+                        view.kv.values[at + lane] = value_of(token + r, visit, lane);
+                    }
+                    advance(view.history[0], token + r, visit);
+                }
+            }, [] {});
+            if (stage == 0U) split.state.reopen_last(rows);
+        }
+        for (unsigned r = 0; r < rows; ++r) serial.append_serial(token + r);
+        token += rows;
+    }
+    check(split.state.committed() == serial.state.committed() && serial.state.committed() == token,
+          "reopened stages: one frontier advance per window");
+    check(split.keys == serial.keys && split.values == serial.values, "reopened stages: KV rows equal the serial run");
+    check(split.history == serial.history, "reopened stages: histories equal the serial run");
+    bool refused = false;
+    try { split.state.reopen_last(token + 1U); } catch (const std::invalid_argument&) { refused = true; }
+    check(refused && split.state.committed() == token, "reopen past the frontier refused");
+    refused = false;
+    try { split.state.reopen_last(0U); } catch (const std::invalid_argument&) { refused = true; }
+    check(refused, "empty reopen refused");
+}
+
 int main() {
+    reopened_stages();
     graph_dispatch();
     equality();
     contract();

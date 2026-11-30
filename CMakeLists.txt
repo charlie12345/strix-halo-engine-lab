@@ -8890,6 +8890,14 @@ if(BUILD_TESTING)
     target_link_libraries(strix-pair-layer-pipeline-tests PRIVATE Threads::Threads)
     strix_target_warnings(strix-pair-layer-pipeline-tests)
     add_test(NAME strix-pair-layer-pipeline-tests COMMAND strix-pair-layer-pipeline-tests)
+    # Pair prefill + state relay to one decoder (strix/pair/first_token.hpp prefill_relay): tail windows == one-node chunks,
+    # looped visit ranges compose, visit state regions, two in-process ranks (decoder state == one rank).
+    add_executable(strix-pair-prefill-relay-tests tests/pair_prefill_relay_tests.cpp)
+    target_include_directories(strix-pair-prefill-relay-tests PRIVATE include src)
+    target_compile_features(strix-pair-prefill-relay-tests PRIVATE cxx_std_20)
+    target_link_libraries(strix-pair-prefill-relay-tests PRIVATE strix_core Threads::Threads)
+    strix_target_warnings(strix-pair-prefill-relay-tests)
+    add_test(NAME strix-pair-prefill-relay-tests COMMAND strix-pair-prefill-relay-tests)
     # Exact tensor-parallel decode shares (strix/pair/column_split.hpp): units by rate, joined shares == one rank.
     add_executable(strix-pair-column-split-tests tests/pair_column_split_tests.cpp)
     target_include_directories(strix-pair-column-split-tests PRIVATE include)

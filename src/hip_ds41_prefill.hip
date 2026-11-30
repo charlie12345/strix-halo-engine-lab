@@ -713,7 +713,7 @@ bool ds41_f16_moe_weights_fit(WeightFormat format, const void* data, std::uint64
     const auto* p = static_cast<const unsigned char*>(data);
     const auto read_half = [](const unsigned char* src) {
         unsigned short bits; std::memcpy(&bits, src, 2);
-        return __half2float(__ushort_as_half(bits));
+        return __half2float(__builtin_bit_cast(__half, bits));
     };
     // Conservative metadata bounds (no scan of individual weight codes required).
     for (std::uint64_t at = 0; at < bytes; at += size) {

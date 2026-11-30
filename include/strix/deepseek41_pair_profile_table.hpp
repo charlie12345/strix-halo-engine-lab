@@ -97,19 +97,7 @@ inline constexpr std::string_view kFastGateD1R512 =
 inline constexpr strix::profile::FastGate fast_gates[] = {{"d1_prefill", "1", kFastGateD1},
                                                           {"decoder_replay", "512", kFastGateD1R512}};
 
-inline constexpr std::uint64_t kD1ShortFirst = 1971;
-inline constexpr std::uint64_t kD1ShortLast = 1973;
-
 inline constexpr strix::profile::LadderRow ladder_rows[] = {
-    // The prior served FAST default used the same D1 composition with replay off. Limit the restored timing
-    // band to the token counts covered by those receipts.
-    {.lever = "d1_prefill", .value = "1", .tier = strix::profile::Name::fast, .phase = strix::profile::Phase::prefill,
-     .device = "gfx1151", .min_context = kD1ShortFirst, .max_context = kD1ShortLast, .min_lanes = 1, .max_lanes = 1,
-     .speedup = 922.3 / 781.8, .noise = 0.05,
-     .receipt = "Historical served pair FAST: 1,971 tokens 922.3 / 969.0 tok/s with D1 and replay off, EXACT 738.8 / 781.8; "
-                "1,973 tokens FAST 910.5 / 922.8, EXACT 727.0 / 748.8 (best-on-record ledger).",
-     .identity = "ds41-prefill-d1-v1", .band_bound = true,
-     .band_evidence = {{1971, 1973}, {8128}, kFastGateD1, false}},
     // Band receipts (bind_band_receipts per request): the complete D1 composition (FAST) and, on top of it, the bounded
     // decoder replay R=512 (FAST, 8,128..8,192; TURBO nests it). Timed on the pair CLI (gfx1151, one request) at 8,192 and
     // 32,768 prompt tokens; the quality arms at 8,128 gave the same direction (16.148 / 16.179 s EXACT, 12.564 / 12.695 s

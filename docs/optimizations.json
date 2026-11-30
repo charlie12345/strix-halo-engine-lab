@@ -2510,6 +2510,7 @@
     "default": "auto",
     "exact": "Physical GEMM tile with the original split and reduction order. Require tile activation and the same tokens, state and final rows in both gate arms.",
     "gain": "Pending A/B on the linked extension",
+    "record_exclusion": "Whole-workload A/B measurements on the linked extension are pending.",
     "preconditions": "Trellis WMMA extension, eligible library GEMM path and supported tile geometry.",
     "off_switch": "STRIX_MM_PF_KV_TILE=off",
     "doc_anchor": "docs/optimizations.md#mm-pf-kv-tile"

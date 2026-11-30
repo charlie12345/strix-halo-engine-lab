@@ -539,20 +539,14 @@ void test_d1_request_profile() {
                 short_prompt.max_rows = 16384;
                 for (const auto tokens : {1970U, 1971U, 1972U, 1973U, 1974U, 2048U}) {
                     const auto plan = resolve(tokens, short_prompt);
-                    const bool use_d1 = expect_d1 && tokens >= 1971U && tokens <= 1973U;
-                    check(plan.find("d1_prefill")->value == (use_d1 ? "1" : "0") &&
-                              pd::resolved_replay_rows(plan) == 0U,
-                          "short pair FAST and TURBO restore D1 with replay off only at the measured prompt lengths");
+                    check(plan.find("d1_prefill")->value == "0" && pd::resolved_replay_rows(plan) == 0U,
+                          "short served prompts keep the incumbent prefill route pending a versioned D1 promotion");
                 }
-                check(resolve(1971, measured).find("d1_prefill")->value == "0",
-                      "short D1 requires the native execution shape");
                 const auto band = pd::whole_prompt_band(*startup.profile);
                 const auto piece = pd::served_piece_rows(2048U, 2048U, 1971U, band, 0U, false, false, false);
-                short_prompt.max_rows = piece;
-                check(piece == 2048U && pd::served_full_prompt(0U, 1971U, 1971U, false, false) &&
-                          resolve(1971, short_prompt).find("d1_prefill")->value == (expect_d1 ? "1" : "0"),
-                      "the 2048-row capacity fallback still serves the short D1 prompt as a whole");
-                check(!band.covers(3000U), "the short timing band does not widen the wide-piece policy across the gap");
+                check(piece == 2048U && pd::served_full_prompt(0U, 1971U, 1971U, false, false),
+                      "the 2048-row capacity fallback still serves the short prompt as a whole");
+                check(!band.covers(3000U), "short prompts remain outside the wide-piece policy");
                 const auto s8 = resolve(8192, served);
                 check(s8.find("d1_prefill")->value == (expect_d1 ? "1" : "0") &&
                           s8.find("decoder_replay")->value == expect_replay(8192),
@@ -593,8 +587,6 @@ void test_d1_request_profile() {
             const auto off_d1 = pd::resolve_prefill_profile(*explicit_off.profile, measured, 8128, 1U, device, true).value_or(*explicit_off.profile);
             check(off_d1.find("d1_prefill")->value == "0" && off_d1.find("moe_relaxed")->value == "0",
                   "bundle OFF cannot leak standalone relaxed MoE");
-            check(!pd::resolve_prefill_profile(*explicit_off.profile, native, 1971, 1U, device, true),
-                  "bundle OFF also vetoes the short D1 route");
             // Bands not sealed yet (promotion captures, --allow-pending): D1 FAST below its first row and TURBO R256 over FAST R512.
             if (expect_d1) {
                 static constexpr std::string_view product = "gfx1151|AMD Radeon 8060S Graphics|cu40|mem131072|clk2900000|hip60342|drv1";

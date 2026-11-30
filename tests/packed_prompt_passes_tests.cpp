@@ -161,7 +161,9 @@ int main() {
         CHECK(wide_engine.book.committed(0) == 40U && wide_engine.book.committed(31) == 15U);
         wide_cohort.verify_with_prompts(pp, vv, verify_ids, verify_top);
         CHECK(verify_top.front() == pick(8U, 40U));
-        wide_cohort.commit(retain);
+        wide_cohort.discard_verify();
+        CHECK(wide_engine.book.committed(0) == 40U && wide_engine.book.committed(31) == 15U &&
+              wide_engine.book.pending().empty());
 
         const std::vector<std::uint32_t> overflow(33, 1U);
         CHECK(throws([&] { wide_cohort.prefill(0, overflow, false); }));

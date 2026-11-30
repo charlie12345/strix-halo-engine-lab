@@ -31,6 +31,7 @@ public:
         cap_ = max_positions;
         max_rows_ = max_rows;
         plan_.reserve(slots);
+        next_.reserve(slots);
         pending_.reserve(slots);
     }
     [[nodiscard]] bool configured() const { return !len_.empty(); }
@@ -52,8 +53,7 @@ public:
         if (len_.empty()) throw std::logic_error("slot book: configure first");
         if (groups.empty()) throw std::invalid_argument("slot book: empty batch");
         seen_.assign(len_.size(), 0);
-        std::vector<Group> plan;
-        plan.reserve(groups.size());
+        next_.clear();
         std::uint32_t rows = 0;
         for (const auto& group : groups) {
             const auto s = check(group.slot);
@@ -61,10 +61,10 @@ public:
             seen_[s] = 1;
             if (group.rows == 0 || group.rows > limit - rows) throw std::invalid_argument("slot book: rows exceed the batch");
             if (std::uint64_t(len_[s]) + group.rows > cap_) throw std::length_error("slot book: slot capacity exceeded");
-            plan.push_back({s, group.rows, rows, len_[s]});
+            next_.push_back({s, group.rows, rows, len_[s]});
             rows += group.rows;
         }
-        plan_.swap(plan);
+        plan_.swap(next_);
         rows_ = rows;
         return plan_;
     }
@@ -106,7 +106,7 @@ private:
         return slot;
     }
     std::vector<std::uint32_t> len_;
-    std::vector<Group> plan_, pending_;
+    std::vector<Group> plan_, next_, pending_;
     std::vector<char> seen_;
     std::uint32_t cap_ = 0, max_rows_ = 0, rows_ = 0;
 };

@@ -309,6 +309,34 @@ void test_burst_prefix(bool on) {
     }
 }
 
+void test_group_preserves_prefix_checkpoint() {
+    FakeOps ops(4);
+    auto cfg = config(4, 0);
+    cfg.prefix_block = 8U;
+    cfg.group.members = 4U;
+    cfg.group.rows = 256U;
+    cfg.group.member_rows = 64U;
+    auto backend = ds::make_ds41_cohort(ops, cfg);
+    CohortLaneStore home(*backend, retention());
+    auto sched = ds::ds41_cohort_scheduling(cfg);
+    sched.lane_home = &home;
+    const auto shared = prompt_of(17, 5);
+    const std::vector<CohortRequest> requests = {
+        request(0, shared, 8), request(1, shared, 9), request(2, prompt_of(15, 2), 10)};
+    CohortDecoder dec(*backend, sched);
+    for (const auto& r : requests) dec.submit(r);
+    dec.run();
+    const auto results = dec.take_finished();
+    check(results.size() == requests.size(), "checkpoint and group: every request finished");
+    check(dec.burst_prefix_checkpoints() == 1U, "checkpoint and group: the whole-prompt group does not skip the checkpoint");
+    for (const auto& r : results) {
+        const auto& expected = requests.at(r.id);
+        check(r.error.empty() && r.ids == solo(expected.prompt, static_cast<std::uint32_t>(expected.max_tokens)),
+              "checkpoint and group: ids == solo");
+        if (r.id == 1U) check(r.restored == 16U, "checkpoint and group: the waiter restores the shared rows");
+    }
+}
+
 void test_capture_position() {
     FakeOps ops(1);
     const auto cfg = config(1, 0);
@@ -342,6 +370,7 @@ int main() {
     test_home();
     test_burst_prefix(true);
     test_burst_prefix(false);
+    test_group_preserves_prefix_checkpoint();
     test_capture_position();
     if (failures != 0) {
         std::cerr << failures << " failure(s)\n";

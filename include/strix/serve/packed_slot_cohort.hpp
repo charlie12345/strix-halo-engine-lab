@@ -58,6 +58,7 @@ public:
         groups_.reserve(slots);
         ids_.reserve(row_limit);
         staged_.reserve(slots);
+        discard_counts_.reserve(slots);
         engine_.configure_slots(slots);
     }
 
@@ -113,6 +114,7 @@ public:
 
     void verify_with_prompts(std::span<const CohortPrompt> prompts, std::span<const CohortGroup> groups,
                              std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top) override {
+        if (pending_groups_ != 0U) throw std::logic_error("packed cohort: unresolved verify window");
         groups_.clear();
         ids_.clear();
         packed_rows_ = 0;
@@ -141,6 +143,7 @@ public:
             if (prompt.first) engine_.reset_slot(prompt.lane);
         engine_.forward_slots(groups_, ids_, static_cast<std::uint32_t>(prompts.size()),
                               std::span(picks_).first(ids_.size()));
+        pending_groups_ = groups.size();
         std::ranges::copy(std::span(picks_).subspan(prompt_rows, decode_rows), top.begin());
         if constexpr (kDrafts) {
             if (drafts_.on()) {
@@ -167,7 +170,13 @@ public:
 
     void commit(std::span<const std::uint32_t> keep) override {
         engine_.commit_slots(keep);
+        pending_groups_ = 0U;
         if constexpr (kDrafts) drafts_.commit(keep);
+    }
+    void discard_verify() override {
+        if (pending_groups_ == 0U) return;
+        discard_counts_.assign(pending_groups_, 0U);
+        commit(discard_counts_);
     }
 
     [[nodiscard]] bool device_drafts() const override {
@@ -208,6 +217,8 @@ private:
     std::vector<float> logits_;
     std::vector<session::SlotRows> groups_;
     std::uint32_t packed_rows_ = 0;
+    std::size_t pending_groups_ = 0;
+    std::vector<std::uint32_t> discard_counts_;
     Drafts drafts_;
     std::vector<typename Drafts::Staged> staged_;
 

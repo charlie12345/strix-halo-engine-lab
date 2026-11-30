@@ -1560,7 +1560,7 @@ struct HipEngine::Impl {
         vt_valid = 0;
         kv8_valid = 0;
         try {
-            slot_out = run_range(0, cfg.layers, tokens.data(), group.rows, LogitRows::last, false);
+            slot_out = prefill(tokens.data(), group.rows, LogitRows::last, {});
             HK(hipMemcpyAsync(top.data() + group.rows - 1U, slot_out.top, sizeof(std::uint32_t), hipMemcpyDeviceToHost, stream));
             HK(hipStreamSynchronize(stream));
             pick.check("Qwen slot prompt head");

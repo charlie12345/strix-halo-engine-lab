@@ -17,6 +17,7 @@
 #include <string>
 #include <vector>
 
+#include "strix/env_flags.hpp"
 #include "strix/pair/gather_fn.hpp"
 #include "strix/qwen35/config.hpp"
 #include "strix/qwen35/engine_types.hpp"
@@ -79,7 +80,8 @@ struct HipEngineOptions {
     // Fully committed multi-slot prefill rows. Zero disables the independent group window.
     std::uint32_t slot_group_rows = 0;
     std::uint32_t packed_rows = 16;  // opt in to 32 rows of shared cohort attention and dense projections
-    bool prefill_liveness = false;  // opt-in schedule pending native qualification
+    // Prompt-only schedule, shared by the decode, speculative and serving engines.
+    bool prefill_liveness = strix::envcfg::flag("STRIX_QWEN35_PREFILL_LIVENESS", true);
 };
 
 // Window rows the engine uses for a requested forward_commit width. EXACT wide windows (wide_exact, rows > 16) were

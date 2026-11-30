@@ -276,7 +276,6 @@ int main(int argc, char** argv) try {
                             ? strix::qwen35::DecodeKv::fp4_rne : strix::qwen35::DecodeKv::fp4) : decode_kv.split ? strix::qwen35::DecodeKv::split
                                                                      : strix::qwen35::DecodeKv::exact;
     apply_prefill_flags(pf, HipEngine::max_rows(), opt);
-    opt.prefill_liveness = strix::envcfg::flag("STRIX_QWEN35_PREFILL_LIVENESS", false);
     const auto t_load0 = std::chrono::steady_clock::now();
     auto E = HipEngine::from_gguf(model, opt);
     const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();

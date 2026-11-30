@@ -684,7 +684,7 @@ struct Bf16Combine {
 
 // The route hook owns selection. Its outputs feed the common CSR planner and
 // the same execution path used with an uploaded host plan.
-template<class Config, class Backend, class Route>
+template<class Config, class Backend, class Route, class ProjectionOverride = std::nullptr_t>
 inline typename Backend::Status enqueue_resident(
     unsigned layer, unsigned rows, std::span<const float> input, std::span<const float> logits,
     std::span<const float> bias, std::span<float> output, RouteBuffers route,
@@ -694,7 +694,8 @@ inline typename Backend::Status enqueue_resident(
     grouped_w4a4::Activations activations = grouped_w4a4::Activations::bf16,
     grouped_microscaled::Schedule schedule = grouped_microscaled::Schedule::automatic,
     grouped_iu4a4::Selection iu4 = {},
-    grouped_microscaled::Form form = grouped_microscaled::Form::bf16_tile, bool native_mxfp8 = false) {
+    grouped_microscaled::Form form = grouped_microscaled::Form::bf16_tile, bool native_mxfp8 = false,
+    ProjectionOverride projection_override = nullptr) {
     using Planner = typename Backend::template Planner<Config::experts, Config::top_k>;
     if (form == grouped_microscaled::Form::small_f16 && !admit_small<Config>(layer, matrices))
         return Backend::invalid_value;  // before routing or planning is queued
@@ -721,6 +722,9 @@ inline typename Backend::Status enqueue_resident(
     if (status != Backend::success) return status;
     status = Backend::template materialize<Config::experts, Config::top_k>(args, route.scratch, stream);
     if (status != Backend::success) return status;
+    if constexpr (!std::is_same_v<ProjectionOverride, std::nullptr_t>)
+        if (projection_override)
+            return projection_override(plan, visit, input, output, workspace, csr, stream);
     return detail::enqueue_visit<Config, Backend>(plan, input, output, workspace, visit, stream);
 }
 

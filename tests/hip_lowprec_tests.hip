@@ -1,3 +1,4 @@
+#include "strix/lowprec/integer_projection.hpp"
 #include <hip/hip_runtime.h>
 
 #include "core/lowprec_hip/gemm_q.hpp"
@@ -185,6 +186,11 @@ int main() try {
         run_case<std::uint16_t>({a, b, Accumulate::i32_then_fp32, lp::Rounding::none, Format::bf16}, matrix,
                                 lp::Body::native, 19U, 23U, 64U, stream.handle);
     }
+
+    const auto mixed = lp::integer_projection_route(lp::capabilities(lp::Device::gfx1151), lp::Tier::fast,
+                                                     lp::IntegerProjection::w4a8);
+    run_case<float>(mixed.candidate.contract, mixed.candidate.matrix, mixed.body, 1U, 33U, 96U, stream.handle);
+    run_case<float>(mixed.candidate.contract, mixed.candidate.matrix, mixed.body, 65U, 67U, 79U, stream.handle, true);
 
     const lp::Operand fp8{Format::fp8_e4m3, {ScaleGranularity::row, ScaleEncoding::fp32}};
     const lp::Operand a8{Format::int8, {ScaleGranularity::group, ScaleEncoding::fp32, 32U}};

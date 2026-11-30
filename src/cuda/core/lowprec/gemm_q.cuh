@@ -67,7 +67,9 @@ constexpr lp::MatrixClass native_matrix(const lp::GemmQContract& contract) {
     using lp::MatrixClass;
     using enum lp::Format;
     const auto a = contract.a.format, b = contract.b.format;
-    if (a == int8 && b == int8 && contract.accumulate != lp::Accumulate::fp32) return MatrixClass::int8;
+    if (contract.accumulate != lp::Accumulate::fp32 && b == int8 && a == int8) return MatrixClass::int8;
+    if (contract.accumulate == lp::Accumulate::i32_then_fp32 && b == int4 && (a == int8 || a == int4))
+        return MatrixClass::int8;
     if (contract.accumulate != lp::Accumulate::fp32) return MatrixClass::none;
     if (a == bf16 && b == bf16) return MatrixClass::bf16;
     if (a == fp16 && b == fp16) return MatrixClass::fp16;
@@ -129,6 +131,11 @@ inline cudaError_t gemm_q_enqueue(const lp::Resolution<lp::GemmQContract>& resol
             if (!detail::int8_dot_fits(contract, args.k)) return cudaErrorInvalidValue;
             if (contract.accumulate == lp::Accumulate::i32)
                 return launch<detail::Int8Tile<true>>(args, contract, stream, 80);
+            if (contract.b.format == int4) {
+                if (contract.a.format == int4)
+                    return launch<detail::Int8Tile<false, int4, int4>>(args, contract, stream, 80);
+                return launch<detail::Int8Tile<false, int8, int4>>(args, contract, stream, 80);
+            }
             return launch<detail::Int8Tile<false>>(args, contract, stream, 80);
         default: return cudaErrorNotSupported;
     }

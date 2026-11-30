@@ -218,7 +218,24 @@ struct Nvfp4Tile {
     }
 };
 
-template <bool RawDot>
+template <lp::Format Format>
+__device__ __forceinline__ std::uint32_t read_int8_word(lp::OperandView view, std::size_t row, std::size_t rows,
+                                                        std::size_t k, std::size_t end) {
+    if constexpr (Format == lp::Format::int8) {
+        return read_native<Format>(view, row, rows, k, end);
+    } else {
+        if (row >= rows || k >= end) return 0U;
+        constexpr lp::Operand operand{Format};
+        std::uint32_t word = 0U;
+#pragma unroll
+        for (unsigned j = 0; j < 4U; ++j)
+            if (j < end - k)
+                word |= std::uint32_t{static_cast<std::uint8_t>(lp::operand::code({operand, view}, row, k + j))} << (8U * j);
+        return word;
+    }
+}
+
+template <bool RawDot, lp::Format A = lp::Format::int8, lp::Format B = lp::Format::int8>
 struct Int8Tile {
     using Acc = std::conditional_t<RawDot, std::int32_t, float>;
 
@@ -235,8 +252,8 @@ struct Int8Tile {
             for (std::size_t base = k; base < end; base += 32U) {
                 std::uint32_t a[4], b[2];
                 tile.fragments<4U>(a, b,
-                    [&](std::size_t row, unsigned j) { return read_native<lp::Format::int8>(args.a, row, args.m, base + j, end); },
-                    [&](std::size_t row, unsigned j) { return read_native<lp::Format::int8>(args.b, row, args.n, base + j, end); });
+                    [&](std::size_t row, unsigned j) { return read_int8_word<A>(args.a, row, args.m, base + j, end); },
+                    [&](std::size_t row, unsigned j) { return read_int8_word<B>(args.b, row, args.n, base + j, end); });
                 int partial[4];
                 ptx::mma_s8(make_uint4(a[0], a[1], a[2], a[3]), static_cast<int>(b[0]), static_cast<int>(b[1]), partial);
 #pragma unroll
@@ -273,11 +290,8 @@ inline constexpr unsigned kTileM = 16U;
 inline constexpr unsigned kTileN = 8U;
 
 template <class TileBody>
-__global__ void gemm_kernel(lp::GemmQArgs args, lp::GemmQContract contract, std::size_t n_tiles) {
-    const std::size_t tile_index = std::size_t{blockIdx.x} * kWarpsPerBlock + threadIdx.x / kWarpSize;
-    const auto m = (tile_index / n_tiles) * kTileM;
-    if (m >= args.m) return;
-    const auto n = (tile_index % n_tiles) * kTileN;
+__device__ __forceinline__ void store_gemm_tile(lp::GemmQArgs args, lp::GemmQContract contract,
+                                               std::size_t m, std::size_t n) {
     const auto lane = threadIdx.x % kWarpSize;
     const WarpTile tile{m, n, lane / 4U, lane % 4U};
     typename TileBody::Acc acc[4] = {};
@@ -289,6 +303,22 @@ __global__ void gemm_kernel(lp::GemmQArgs args, lp::GemmQContract contract, std:
         if (row < args.m && col < args.n)
             store_output(args.output, contract.output, row, col, acc[slot]);
     }
+}
+
+template <class TileBody>
+__global__ void gemm_kernel(lp::GemmQArgs args, lp::GemmQContract contract, std::size_t n_tiles) {
+    const std::size_t tile_index = std::size_t{blockIdx.x} * kWarpsPerBlock + threadIdx.x / kWarpSize;
+    const auto m = (tile_index / n_tiles) * kTileM;
+    if (m < args.m)
+        store_gemm_tile<TileBody>(args, contract, m, (tile_index % n_tiles) * kTileN);
+}
+
+template <class TileBody, class Batch>
+__global__ void gemm_grouped(Batch batch, lp::GemmQContract contract) {
+    const auto args = batch.at(blockIdx.z);
+    const auto m = std::size_t{blockIdx.y} * kTileM;
+    const auto n = (std::size_t{blockIdx.x} * kWarpsPerBlock + threadIdx.x / kWarpSize) * kTileN;
+    if (m < args.m && n < args.n) store_gemm_tile<TileBody>(args, contract, m, n);
 }
 
 }  // namespace detail

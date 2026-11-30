@@ -53,12 +53,8 @@ bool kda_tree2() {
 // Both schedules compute b[l] = (a[l] + a[l+64]) + (a[l+32] + a[l+96]), l < 32,
 // then b[l] = b[l] + b[l+h] at h = 16,8,4,2,1, always lower index on the left.
 // In particular b[0] starts as ((a0+a64)+(a32+a96)); neither schedule reassociates it.
-// Tree 2 uses a separate result slot: its second barrier retires all input reads; the next
-// call's first barrier retires all result reads before wave 0 overwrites that slot.
-template <bool kTr> __device__ __forceinline__ float kda_tree(float* s, float part) {
-    if constexpr (kTr) return detail::tree128_w0(s, s + 128, threadIdx.x, true, part);
-    else return lds_tree<128>(s, part);
-}
+// Tree 1 is lds_tree<128>, one sum at a time; tree 2 reduces the 32 column sums of a row together
+// (detail::tree128_w0_cols, kda_row_update) with tree128_w0's lanes and shuffles.
 
 constexpr unsigned kMaxRows = 8;
 
@@ -117,24 +113,60 @@ __global__ __launch_bounds__(128) void kda_verify_prep_kernel(KdaDev k, const fl
     }
 }
 
+constexpr unsigned kKdaRowLds = 32 * kKdaDim + 32;  // tree 2 row update: [32 columns][128 keys] terms + 32 results
+static_assert(kKdaDim == 128, "kda_row_update: one participant per key lane (tree128_w0_cols)");
+
 // 4b: grid (head, value tile of 32); lane = key index. The tile S[:, tile] lives in registers for the whole call: the
 // replay rows update it and it is stored once; the new rows update the register copy and emit o.
+// Tree 2 (kTr): the 32 columns' sums of a row are independent, so their terms go to LDS together (s = [32][128] + 32
+// results) and tree128_w0_cols reduces them in tree128_w0's order: 2 barriers per row for u and 2 more for o, instead
+// of 2 per sum (128 per row). Same terms, same tree, same bits; s needs kKdaRowLds floats.
 template <bool kTr>
 __device__ __forceinline__ void kda_row_update(float (&Sr)[32], float* s, const float* sc, float bt, unsigned tile, unsigned kk,
                                                unsigned* flag, float* o_row) {
     const float q = sc[kk], key = sc[kKdaDim + kk], dec = declared_exp(sc[3 * kKdaDim + kk]);
+    if constexpr (kTr) {
+        float* const res = s + 32 * kKdaDim;
+        float sp[32];
 #pragma unroll
-    for (unsigned c = 0; c < 32; ++c) {
-        const unsigned vv = tile * 32 + c;
-        const float sp = Sr[c] * dec;
-        const float u = kda_tree<kTr>(s, 0.0F + sp * key);  // host tree_sum: lane = +0 + term
-        const float dlt = (sc[2 * kKdaDim + vv] - u) * bt;
-        const float sn = __builtin_fmaf(key, dlt, sp);
-        flag_if(flag, sn);
-        Sr[c] = sn;
+        for (unsigned c = 0; c < 32; ++c) {
+            sp[c] = Sr[c] * dec;
+            s[c * kKdaDim + kk] = 0.0F + sp[c] * key;  // host tree_sum: lane = +0 + term
+        }
+        __syncthreads();
+        detail::tree128_w0_cols<32>(s, res, kk);
+        __syncthreads();
+#pragma unroll
+        for (unsigned c = 0; c < 32; ++c) {
+            const float dlt = (sc[2 * kKdaDim + tile * 32 + c] - res[c]) * bt;
+            const float sn = __builtin_fmaf(key, dlt, sp[c]);
+            flag_if(flag, sn);
+            Sr[c] = sn;
+        }
         if (o_row) {
-            const float ov = kda_tree<kTr>(s, 0.0F + sn * q);
-            if (kk == 0) o_row[vv] = ov;
+            // Reuse of s: the u trees read it before the barrier above. The o trees write global o, not res; the barrier
+            // below retires their s reads before the next row's term stores (res is next stored after that row's
+            // first barrier, which every res reader of this row has passed).
+#pragma unroll
+            for (unsigned c = 0; c < 32; ++c) s[c * kKdaDim + kk] = 0.0F + Sr[c] * q;
+            __syncthreads();
+            detail::tree128_w0_cols<32>(s, o_row + tile * 32, kk);
+            __syncthreads();
+        }
+    } else {
+#pragma unroll
+        for (unsigned c = 0; c < 32; ++c) {
+            const unsigned vv = tile * 32 + c;
+            const float sp = Sr[c] * dec;
+            const float u = lds_tree<128>(s, 0.0F + sp * key);  // host tree_sum: lane = +0 + term
+            const float dlt = (sc[2 * kKdaDim + vv] - u) * bt;
+            const float sn = __builtin_fmaf(key, dlt, sp);
+            flag_if(flag, sn);
+            Sr[c] = sn;
+            if (o_row) {
+                const float ov = lds_tree<128>(s, 0.0F + sn * q);
+                if (kk == 0) o_row[vv] = ov;
+            }
         }
     }
 }
@@ -142,7 +174,7 @@ template <bool kTr>
 __global__ __launch_bounds__(128) void kda_verify_update_kernel(unsigned H, float* S, const float* scr_rep, const float* beta_rep,
                                                                 unsigned n_rep, const float* scr, const float* beta, unsigned n_new,
                                                                 float* o, unsigned* flag, unsigned* row_flag) {
-    __shared__ float s[kTr ? 129 : 128];
+    __shared__ float s[kTr ? kKdaRowLds : 128];
     const unsigned h = blockIdx.x, tile = blockIdx.y, kk = threadIdx.x;
     float* Sh = S + static_cast<std::size_t>(h) * kKdaDim * kKdaDim + static_cast<std::size_t>(kk) * kKdaDim + tile * 32;
     float Sr[32];

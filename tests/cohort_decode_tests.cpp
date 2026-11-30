@@ -1531,6 +1531,21 @@ void test_chunk_ladder() {
         check(loads.back() == c.kept, std::string("ladder: the kept service is the last load: ") + c.name);
         check(log.str().empty() == !c.line, std::string("ladder: one line per change: ") + c.name);
     }
+    // A pressure candidate must keep the incumbent's slot count, even when it could load with fewer.
+    const auto ladder = prefill_chunk_ladder(8192U, 2048U, 128U, 4096U);
+    std::vector<std::uint32_t> intermediate_loads;
+    std::ostringstream intermediate_log;
+    const auto intermediate = load_with_chunk_ladder(ladder.view(), 32U, intermediate_log,
+        [&](std::uint32_t chunk, bool) {
+            intermediate_loads.push_back(chunk);
+            return Admission{Service{chunk}, chunk == 8192U ? 16U : 24U};
+        }, [](std::uint32_t) { return 24U; });
+    check(intermediate.chunk == 4096U && intermediate.slots == 24U &&
+          intermediate_loads == std::vector<std::uint32_t>{8192U, 128U, 4096U},
+          "ladder: intermediate keeps the incumbent capacity");
+    check(prefill_chunk_ladder(4096U, 2048U, 128U, 4096U).count == 3U &&
+          prefill_chunk_ladder(8192U, 0U, 128U, 4096U).count == 1U,
+          "ladder: duplicate and explicit intermediates are ignored");
     // One candidate (an explicit chunk): one load, the caller's refusals apply (last = true).
     std::ostringstream log;
     const std::array<std::uint32_t, 1> one{512U};

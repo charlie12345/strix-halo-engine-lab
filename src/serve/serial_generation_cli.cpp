@@ -581,6 +581,11 @@ void run_serial_generation(const std::string& checkpoint, SerialGenerationOption
     const auto load_start = Clock::now();
     const auto chunk = std::min(options.prefill_chunk, prompt_size);
     const auto fallback = std::min(family.prefill_chunk_fallback, prompt_size);
+    const auto candidate = family.prefill_chunk_intermediate;
+    // Keep the existing fallback for tails, where the last call could select a different arithmetic.
+    const bool full_fallback_chunks = fallback != 0U && candidate > fallback &&
+        prompt_size % candidate == 0U && prompt_size % fallback == 0U;
+    const auto intermediate = full_fallback_chunks ? candidate : 0U;
     std::unique_ptr<SerialGenerationDecoder> decoder;
     const auto load = [&] {
         decoder = load_with_chunk_fallback(chunk, options.prefill_chunk_explicit, fallback, std::cerr,
@@ -589,7 +594,7 @@ void run_serial_generation(const std::string& checkpoint, SerialGenerationOption
                                 scl ? options.scl.depth - 1U : verify_rows,
                                 verify_rows ? options.speculation : CliSpeculation::off,
                                 prefill_tail_rows(prompt_size, rows, family.prefill_tail_divisor), prompt_size, scl});
-        });
+        }, intermediate);
     };
     if (media) media->load_checkpoint(checkpoint, load);  // the model reads the file the image rows came from
     else load();

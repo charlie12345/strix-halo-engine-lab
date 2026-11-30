@@ -24,6 +24,7 @@
 #include "strix/attn_row_share.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/numeric/declared.hpp"
+#include "strix/session/slot_row_map.hpp"
 
 namespace strix::attn_core::dense_decode {
 
@@ -82,21 +83,60 @@ __device__ __forceinline__ T* cache_row(PagedCache<T, BlockRows> cache, unsigned
     return cache.blocks[pos / BlockRows] + cache.plane + std::size_t(pos % BlockRows) * stride;
 }
 
+// Slot caches (launch_slots): the K or V plane of every group of a multi-slot batch behind ONE position space. Group g owns
+// positions [g << shift, (g + 1) << shift) (1 << shift >= the slot capacity), so a kernel that knows a row's group addresses
+// its slot's cache through the position alone. Linear: base[g] = the slot's plane; paged: blocks[g] = the slot's block table
+// (PagedCache semantics, plane = element offset of the plane in a block).
+template <class T>
+struct SlotLinearCache {
+    T* base[session::kRowMapRows];
+    unsigned shift;
+    SlotLinearCache<const T> as_const() const {
+        SlotLinearCache<const T> c{};
+        for (unsigned g = 0; g < session::kRowMapRows; ++g) c.base[g] = base[g];
+        c.shift = shift;
+        return c;
+    }
+};
+template <class T, unsigned BlockRows>
+struct SlotPagedCache {
+    static_assert(BlockRows > 0 && (BlockRows & (BlockRows - 1U)) == 0);
+    T* const* blocks[session::kRowMapRows];
+    std::size_t plane;
+    unsigned shift;
+    SlotPagedCache<const T, BlockRows> as_const() const {
+        SlotPagedCache<const T, BlockRows> c{};
+        for (unsigned g = 0; g < session::kRowMapRows; ++g) c.blocks[g] = blocks[g];
+        c.plane = plane;
+        c.shift = shift;
+        return c;
+    }
+};
+template <class T>
+__device__ __forceinline__ T* cache_row(SlotLinearCache<T> cache, unsigned pos, std::size_t stride) {
+    return cache.base[pos >> cache.shift] + std::size_t(pos & ((1U << cache.shift) - 1U)) * stride;
+}
+template <class T, unsigned BlockRows>
+__device__ __forceinline__ T* cache_row(SlotPagedCache<T, BlockRows> cache, unsigned pos, std::size_t stride) {
+    const unsigned at = pos & ((1U << cache.shift) - 1U);
+    return cache.blocks[pos >> cache.shift][at / BlockRows] + cache.plane + std::size_t(at % BlockRows) * stride;
+}
+
+// prep of one (row, head slot) block: row `row` of the window at position `pos` (RoPE), its K/V stored at cache position `at`.
+// The one body of both prep kernels (a window: at == pos == pos0 + row; slots: the row's position and its group's cache range).
 // grid (rows, heads + 2 * kv_heads): [0,heads) q, [heads, heads+kv) k, then v. block = Dim threads.
 // Table = true: (cos, sin) from rope (rope_table_kernel of the same window), the same floats as the inline form.
-template <unsigned Dim, bool Table = false, class Cache = std::uint16_t*>
-__global__ void __launch_bounds__(Dim) prep_kernel(Params p, const float* q_in, const float* k_in, const float* v_in,
-                                                   const float* q_gain, const float* k_gain, float* q_out,
-                                                   Cache k_cache, Cache v_cache,
-                                                   const float* rope = nullptr) {
+template <unsigned Dim, bool Table, class Cache>
+__device__ __forceinline__ void prep_block(const Params& p, unsigned row, unsigned pos, unsigned at, const float* q_in,
+                                           const float* k_in, const float* v_in, const float* q_gain, const float* k_gain,
+                                           float* q_out, Cache k_cache, Cache v_cache, const float* rope) {
     static_assert(Dim % 64U == 0U);
     __shared__ float red[Dim];
     __shared__ float vec[Dim];
-    const unsigned row = blockIdx.x, slot = blockIdx.y, t = threadIdx.x;
-    const unsigned pos = p.pos0 + row;
+    const unsigned slot = blockIdx.y, t = threadIdx.x;
     if (slot >= p.heads + p.kv_heads) {
         const unsigned kh = slot - p.heads - p.kv_heads;
-        cache_row(v_cache, pos, std::size_t(p.kv_heads) * Dim)[kh * Dim + t] = to_bf16(v_in[(std::size_t(row) * p.kv_heads + kh) * Dim + t]);
+        cache_row(v_cache, at,std::size_t(p.kv_heads) * Dim)[kh * Dim + t] = to_bf16(v_in[(std::size_t(row) * p.kv_heads + kh) * Dim + t]);
         return;
     }
     const bool is_q = slot < p.heads;
@@ -128,7 +168,15 @@ __global__ void __launch_bounds__(Dim) prep_kernel(Params p, const float* q_in, 
     if (is_q)
         q_out[(std::size_t(row) * p.heads + slot) * Dim + t] = y;
     else
-        cache_row(k_cache, pos, std::size_t(p.kv_heads) * Dim)[(slot - p.heads) * Dim + t] = to_bf16(y);
+        cache_row(k_cache, at, std::size_t(p.kv_heads) * Dim)[(slot - p.heads) * Dim + t] = to_bf16(y);
+}
+template <unsigned Dim, bool Table = false, class Cache = std::uint16_t*>
+__global__ void __launch_bounds__(Dim) prep_kernel(Params p, const float* q_in, const float* k_in, const float* v_in,
+                                                   const float* q_gain, const float* k_gain, float* q_out,
+                                                   Cache k_cache, Cache v_cache,
+                                                   const float* rope = nullptr) {
+    const unsigned row = blockIdx.x, pos = p.pos0 + row;
+    prep_block<Dim, Table>(p, row, pos, pos, q_in, k_in, v_in, q_gain, k_gain, q_out, k_cache, v_cache, rope);
 }
 
 // EXACT arithmetic of every attend form: main's source order with no contraction. The engine builds this header
@@ -492,6 +540,46 @@ inline void launch(const Params& p, const float* q_in, const float* k_in, const 
         attend<Dim, const std::uint16_t*>(p, q_scratch, q_in, k_cache, v_cache, ctx, stream);
     else
         attend<Dim>(p, q_scratch, q_in, k_cache, v_cache, ctx, stream);
+}
+
+// Slot form (ONE launch for every group of a multi-slot batch, session::RowSlotMap): row r of the batch is at position pos[r]
+// of its group; its K/V live in the group's range of a slot cache (SlotLinearCache / SlotPagedCache), position space
+// base[r] = group << shift. prep stores row r's K/V at base[r] + pos[r] with the RoPE of pos[r]; attend walks the lone
+// window's logical keys 0..pos[r] at positions base[r] + k (the main schedule's `Keys` trait; every attend form has its bits).
+// So row r runs the operations the lone slot window runs for it, whatever the batch. p.rows = the batch rows; p.pos0 unused.
+struct SlotKeys {
+    unsigned pos[session::kRowMapRows];
+    unsigned base[session::kRowMapRows];
+    __device__ __forceinline__ unsigned last(unsigned t) const { return pos[t]; }
+    __device__ __forceinline__ unsigned slot(unsigned t, unsigned k) const { return base[t] + k; }
+};
+// Host: the keys of a map whose groups address the slot cache by group index (needs 16 << shift to fit 32 bits).
+inline SlotKeys slot_keys(const session::RowSlotMap& m, unsigned shift) {
+    SlotKeys k{};
+    for (unsigned r = 0; r < m.rows; ++r) {
+        k.pos[r] = m.pos[r];
+        k.base[r] = m.group_of[r] << shift;
+    }
+    return k;
+}
+template <unsigned Dim, class Cache>
+__global__ void __launch_bounds__(Dim) prep_slots_kernel(Params p, SlotKeys rows, const float* q_in, const float* k_in,
+                                                         const float* v_in, const float* q_gain, const float* k_gain,
+                                                         float* q_out, Cache k_cache, Cache v_cache) {
+    const unsigned row = blockIdx.x;
+    prep_block<Dim, false>(p, row, rows.pos[row], rows.base[row] + rows.pos[row], q_in, k_in, v_in, q_gain, k_gain, q_out,
+                           k_cache, v_cache, nullptr);
+}
+template <unsigned Dim, class Cache>
+inline void launch_slots(Params p, const SlotKeys& rows, const float* q_in, const float* k_in, const float* v_in,
+                         const float* q_gain, const float* k_gain, float* q_scratch, Cache k_cache, Cache v_cache, float* ctx,
+                         hipStream_t stream) {
+    p.pos0 = 0U;  // the keys trait reads row t = p.pos0 + row
+    prep_slots_kernel<Dim><<<dim3(p.rows, p.heads + 2U * p.kv_heads), Dim, 0, stream>>>(p, rows, q_in, k_in, v_in, q_gain,
+                                                                                         k_gain, q_scratch, k_cache, v_cache);
+    using ReadCache = decltype(k_cache.as_const());
+    attend_main_kernel<Dim, false, ExpfMath, SlotKeys, Dim, ReadCache><<<dim3(p.rows, p.heads), dim3(32U * waves), 0, stream>>>(
+        p, q_scratch, q_in, k_cache.as_const(), v_cache.as_const(), ctx, nullptr, rows);
 }
 
 // K/V-only prep of a window whose attention output nobody reads (an MTP catch-up chunk): prep_kernel with no q heads, so the

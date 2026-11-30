@@ -170,7 +170,7 @@ struct Options {
 Options parse(int argc, char** argv) {
     Options o;
     if (const char* v = std::getenv("STRIX_QRTX_PREFIX_CACHE")) o.prefix.enabled = v[0] != '0';
-    if (const char* v = std::getenv("STRIX_QRTX_REPLY_CACHE")) o.prefix.reply = v[0] != '0';
+    if (const char* v = strix::envcfg::text("STRIX_QRTX_REPLY_CACHE")) o.prefix.reply = v[0] != '0';
     qo::Request request;  // common engine + profile options; serve differences are named in resolve()
     request.inputs.regime = strix::profile::startup_prefill_regime();  // no request length or admitted device yet
     if (const char* v = std::getenv("STRIX_QRTX_HTTP_SLOTS")) o.http_slots = static_cast<std::uint32_t>(std::stoul(v));

@@ -509,7 +509,7 @@ int run(int argc, char** argv) {
                                     " [--draft auto|off|lookup|dspark] [--generate N] [--chat P.u32[:E.u32]]...");
 
     pr::resolve_settings(settings);
-    const char* iu4 = std::getenv("STRIX_ERNIE_PREFILL_IU4_LAYER");
+    const char* iu4 = strix::envcfg::text("STRIX_ERNIE_PREFILL_IU4_LAYER");
     settings.prefill_iu4 = strix::ernie::prefill_iu4_layer(settings.product.profile, iu4 != nullptr ? iu4 : "");
     if (settings.prefill_iu4 && (*settings.prefill_iu4 >= pr::kLayers || !strix::ernie::layer_has_moe(*settings.prefill_iu4) ||
                                  !settings.expert_pack.empty()))

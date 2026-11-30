@@ -117,6 +117,7 @@ NATIVE_HEADERS = {
     "src/core/hip_host_ready.hpp",
     "src/core/hip_screened_head.hpp",
     "src/core/hip_weight_uploader.hpp",
+    "src/core/integer_projection_device.hpp",  # CUDA/HIP bodies of the signed integer projection images.
     "src/core/i4_shadow.hpp",
     "src/core/iu4a4_dense.hpp",
     "src/core/iu4a4_projections.hpp",
@@ -149,8 +150,10 @@ NATIVE_HEADERS = {
     "src/moe_core/grouped_a8_f16.hpp",
     "src/moe_core/grouped_dispatch.hpp",
     "src/moe_core/grouped_integer_decode.hpp",
+    "src/moe_core/grouped_integer_projection.hpp",  # HIP/CUDA launch of the grouped integer expert projections.
     "src/moe_core/grouped_iu4a4.hpp",  # Native launch binding; grouped_iu4a4_contract.hpp and plan remain checked.
     "src/moe_core/grouped_microscaled.hpp",
+    "src/moe_core/grouped_row_iu4.hpp",  # HIP launch of the grouped rotated IU4 expert rows.
     "src/moe_core/grouped_rows.hpp",
     "src/moe_core/grouped_row_image.hpp",  # HIP launch of the grouped row-image expert tile.
     "src/moe_core/microscaled_r1.hpp",

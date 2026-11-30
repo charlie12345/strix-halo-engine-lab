@@ -106,7 +106,7 @@ namespace detail {
 template <class T>
 __device__ T exchange(T value, unsigned delta) {
 #if defined(__HIPCC__)
-    return __shfl_xor(value, delta, kGroup);
+    return __shfl_xor(value, static_cast<int>(delta), static_cast<int>(kGroup));
 #else
     return __shfl_xor_sync(0xffffffffU, value, delta, kGroup);
 #endif

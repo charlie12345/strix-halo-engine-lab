@@ -147,8 +147,10 @@ inline void attend(unsigned heads, unsigned kv_heads, unsigned window, bool row_
     const attn_core::PreparedGqaAttentionRows block{q, k, v, nullptr, nullptr, output, anchor, rows};
     const attn_core::dense::PreparedBf16Cache view{ring.keys.data(), ring.values.data(), zeros, ring.slots, true};
     const auto status = row_window
-        ? attn_core::dense::append_prepared_bf16<HipAttentionPolicy<true>, true>(kv_heads, window, 0U, block, view, failure, stream)
-        : attn_core::dense::append_prepared_bf16<HipAttentionPolicy<false>, true>(kv_heads, window, 0U, block, view, failure, stream);
+        ? attn_core::dense::append_prepared_bf16<HipAttentionPolicy<true>, true>(kv_heads, window, 0U, block, view,
+                                                                                  failure, stream, {}, 1U)
+        : attn_core::dense::append_prepared_bf16<HipAttentionPolicy<false>, true>(kv_heads, window, 0U, block, view,
+                                                                                   failure, stream, {}, 1U);
     check(status, "attend DFlash block");
 #else
     (void)zeros;

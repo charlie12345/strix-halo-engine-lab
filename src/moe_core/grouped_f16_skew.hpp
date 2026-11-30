@@ -1,6 +1,6 @@
 #pragma once
 
-#include "moe_core/grouped_policy.hpp"
+#include "grouped_policy.hpp"
 
 namespace strix::moe_core {
 

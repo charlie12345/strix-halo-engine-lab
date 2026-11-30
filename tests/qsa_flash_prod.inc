@@ -15,6 +15,7 @@
 #include <hip/hip_runtime.h>
 #include "../src/attn_core/index_score_wmma.hpp"
 #include "../src/attn_core/index_score_band.hpp"
+#include "../src/attn_core/index_score_decode_hip.hpp"
 #include <hip/hip_fp16.h>
 #include "../src/hip_rounded_stage_image.hpp"
 #include "../src/attn_core/selected_flash_prefill.hpp"

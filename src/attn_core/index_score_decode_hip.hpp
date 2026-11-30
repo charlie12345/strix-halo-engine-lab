@@ -1,6 +1,6 @@
 #pragma once
 
-#include "attn_core/index_score_tile.hpp"
+#include "index_score_tile.hpp"
 
 #include <hip/hip_runtime.h>
 #include <cstddef>

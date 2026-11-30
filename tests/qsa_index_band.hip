@@ -5,7 +5,6 @@
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "qsa_flash_prod.inc"
-#include "attn_core/index_score_decode_hip.hpp"
 #include <bit>
 #include <array>
 namespace strix { namespace {

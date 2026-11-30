@@ -360,7 +360,9 @@ public:
     // 1-row groups; for wider groups it also returns all rows). auto_commit: every row is accepted (state committed inside the graph);
     // false keeps the window until commit_slots. Logits / top / hidden are indexed by batch row.
     RowsOut forward_slots(const SlotRows* groups, std::uint32_t n, const std::uint32_t* tokens, LogitRows want = LogitRows::all,
-                          bool auto_commit = true);
+                          bool auto_commit = true, std::uint32_t eager_groups = 0);
+    // On a staged pass, eager_groups commits that many leading groups in full during forward_slots.
+    // commit_slots then takes one count for each of the remaining groups.
     // After forward_slots(..., auto_commit=false): accept[g] rows of group g (0..rows) are committed, the rest discarded.
     void commit_slots(const std::uint32_t* accept);
 

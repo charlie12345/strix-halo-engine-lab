@@ -75,9 +75,11 @@ struct ArmResult {
 ArmResult run_arm(q::CudaCohortBackend& be, const std::vector<sv::CohortRequest>& reqs, std::uint32_t conc, bool draft,
                   const sv::CycleCost& prior, bool round_arms = true, bool round_drafts = true) {
     sv::CohortConfig cfg;
-    be.set_drafting(draft);
-    be.set_round_drafts(round_drafts);
+    be.drafts().set_drafting(draft);
+    be.drafts().set_round_drafts(round_drafts);
     cfg.context_draft = draft;
+    cfg.forward_prompts = true;
+    cfg.prompt_slice = be.rows_per_forward();
     cfg.lane_speculation.enabled = draft;
     cfg.prior = prior;
     cfg.round_arms.enabled = round_arms;
@@ -85,6 +87,7 @@ ArmResult run_arm(q::CudaCohortBackend& be, const std::vector<sv::CohortRequest>
         const auto* value = strix::envcfg::text(name);
         return std::string(value ? value : "");
     }, sv::PrefillGroupPolicy::Mode::off);
+    cfg.burst_admission = cfg.prompt_group.groups();
     sv::CohortDecoder dec(be, cfg);
     ArmResult a;
     const auto t0 = Clock::now();
@@ -203,7 +206,8 @@ int main(int argc, char** argv) {
         if (!model.empty()) E = q::CudaEngine::from_gguf(model, opt);
         else if (!synth.empty()) E = q::CudaEngine::synthetic(q::Config{}, synth == "q8_0" ? q::PackFormat::q8_0 : q::PackFormat::bf16, opt, 0x5eedULL);
         else throw std::invalid_argument("--model or --synthetic");
-        q::CudaCohortBackend be(*E, n_req);
+        q::CudaCohortSlots slots(*E);
+        auto be = q::cuda_cohort_backend(slots, n_req);
         const double load_s = std::chrono::duration<double>(Clock::now() - t_load).count();
         std::printf("cohort load %.1f s identity %s lanes %u max_pos %u workload %s requests %u max_tokens %u\n", load_s,
                     E->identity().c_str(), n_req, opt.max_positions, prompts_file.empty() ? workload.c_str() : "file", n_req, max_tokens);

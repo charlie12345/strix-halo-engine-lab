@@ -1009,8 +1009,9 @@ int run(int argc, char** argv) {
     // The next-token block's teacher pass rides on the prompt (MtpSource installed before it): this rank drafts (one node,
     // TP rank 0) or replays rank 0's draft rounds on its own block (TP rank 1 with STRIX_HY4_TP_DRAFT on, the default).
     const bool draft_tp = tp_rank >= 0 && strix::envcfg::flag("STRIX_HY4_TP_DRAFT", true);
+    const bool defer_prime = strix::spec::mtp_defer::decode_phase_priming();
     std::unique_ptr<hr::MtpSource<strix::hy4::hipbind::Forward>> mtp;
-    if (spec_on && o.nextn && dfly_arm != "only" && (tp_rank != 1 || draft_tp)) mtp = std::make_unique<hr::MtpSource<strix::hy4::hipbind::Forward>>(fwd);
+    if (spec_on && o.nextn && dfly_arm != "only" && (tp_rank != 1 || draft_tp)) mtp = std::make_unique<hr::MtpSource<strix::hy4::hipbind::Forward>>(fwd, defer_prime);
     // --dfly: the DFly2 source; with the selector one prompt pass feeds both drafters (ArmsFeed)
     std::unique_ptr<hr::DflySource<strix::hy4::hipbind::Forward>> dfly;
     std::unique_ptr<hr::ArmsFeed<strix::hy4::hipbind::Forward>> arms;
@@ -1073,7 +1074,7 @@ int run(int argc, char** argv) {
         std::cout << "prefill tokens=" << prompt.size() << " rows=" << o.prompt_rows << " ms=" << std::setprecision(1) << prompt_ms
                   << " tok_s=" << std::setprecision(1) << 1000.0 * static_cast<double>(prompt.size()) / prompt_ms << " [windows embed "
                   << t.embed << " engram " << t.engram << " attn " << t.attention << " ffn " << t.ffn << " head " << t.head << " total "
-                  << t.total << "]\n";
+                  << t.total << "] logits_fnv64 " << std::hex << fnv(prompt_logits) << std::dec << '\n';
         p0 = prompt.size() - 1U;
     }
     // tp placement, decided once from measurements: both ranks first run kTpCalib decode-form steps one node (each holds
@@ -1117,7 +1118,15 @@ int run(int argc, char** argv) {
     if (!verify_seeds.empty() && !spec_on) throw std::invalid_argument("--verify-ms requires speculative decode");
     if (spec_on) {  // exact speculative decode (strix-hy4-rows --mtp, the record route): the ids of plain greedy decode
         const auto anchor = static_cast<std::uint32_t>(std::max_element(prompt_logits.begin(), prompt_logits.end()) - prompt_logits.begin());
+        const auto prime_start = clock::now();
         if (prompt_feed) prompt_feed->finish_prompt(anchor);
+        double prime_ms = 0.0;
+        if (mtp && defer_prime) {
+            mtp->chain().settle_prompt();
+            fwd.sync();
+            prime_ms = std::chrono::duration<double, std::milli>(clock::now() - prime_start).count();
+            std::cout << "mtp prompt settle_ms=" << prime_ms << '\n';
+        }
         strix::spec::pair_round::Exchange pair_ex;
         double trip_ms = 0.0;
         if (tpg) {  // tensor-parallel pair: every verify pass (and draft round with the block on both ranks) on both ranks
@@ -1145,7 +1154,7 @@ int run(int argc, char** argv) {
         if (tp_rank == 1) {  // rank 1: rank 0's rounds until its end message (position checked)
             const auto s0 = clock::now();
             const auto fr = mtp ? hr::spec_follow(fwd, pair_ex, *mtp) : hr::spec_follow(fwd, pair_ex);
-            gen_ms = std::chrono::duration<double, std::milli>(clock::now() - s0).count();
+            gen_ms = prime_ms + std::chrono::duration<double, std::milli>(clock::now() - s0).count();
             tpg->finish();
             std::cout << "spec follow rounds " << fr.rounds << " passes " << fr.passes << " rows " << fr.rows << " committed " << fr.committed
                       << " drafts " << fr.drafts << (mtp ? " (block on both ranks, draft ids cross-checked)" : "") << "\nids (rank 0 emits)\n"
@@ -1168,7 +1177,7 @@ int run(int argc, char** argv) {
                                 : hr::spec_decode(fwd, prompt, anchor, gen, so, pex);
         if (tpg) tpg->finish();
         generated = res.ids;
-        gen_ms = res.wall_ms;
+        gen_ms = res.wall_ms + prime_ms;
         const auto passes = std::max<std::size_t>(res.steps.size(), 1U);
         std::cout << "spec passes " << res.steps.size() << " E " << std::setprecision(3)
                   << static_cast<double>(gen - 1U) / static_cast<double>(passes) << " proposed " << res.proposed << " accepted "

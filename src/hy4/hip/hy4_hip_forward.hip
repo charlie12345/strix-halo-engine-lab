@@ -530,6 +530,8 @@ struct Forward::Impl {
         float* partial = nullptr;
         std::function<void(const float*, std::uint32_t, std::uint32_t)> sink;
         bool prompt_kv = false;                    // set_prompt_kv: the windows write the block's prompt K/V (wide)
+        bool defer_prompt_kv = false;
+        std::uint32_t deferred_prompt_kv_rows = 0;
         std::uint32_t kv_written = 0;              // rows of the current sink call whose block K/V the window wrote
         float *we = nullptr, *wcat = nullptr;      // [rmax][hidden] e / x rows, [rmax][2 hidden] eh_proj input rows
     } nx;
@@ -2439,7 +2441,12 @@ struct Forward::Impl {
             const std::uint32_t n = next ? R : R - 1U;
             // whole index groups only, except the prompt's last window (its open group closes on the anchor's row)
             if (n != 0U && p0 % kIdxRatio == 0U && (n % kIdxRatio == 0U || next == nullptr)) {
-                nextn_prompt_kv(p0, n, next ? *next : 0U);
+                // A single final window leaves nx.ph and its successor ids
+                // live until the caller finishes the prompt.
+                if (nx.defer_prompt_kv && p0 == 0U && next == nullptr)
+                    nx.deferred_prompt_kv_rows = n;
+                else
+                    nextn_prompt_kv(p0, n, next ? *next : 0U);
                 nx.kv_written = n;
             }
         }
@@ -2791,10 +2798,23 @@ const std::vector<float>& Forward::nextn_logits() {
 }
 void Forward::set_prompt_hidden(std::function<void(const float*, std::uint32_t, std::uint32_t)> sink) {
     if (sink && impl_->rmax && !impl_->nx.ph) throw std::logic_error("hy4 hip forward: prompt hidden rows need ForwardOptions::nextn");
-    if (!sink) impl_->nx.prompt_kv = false;
+    if (!sink) {
+        impl_->nx.prompt_kv = false;
+        impl_->nx.defer_prompt_kv = false;
+        impl_->nx.deferred_prompt_kv_rows = 0;
+    }
     impl_->nx.sink = std::move(sink);
 }
-void Forward::set_prompt_kv(bool on) { impl_->nx.prompt_kv = on && strix::envcfg::flag("STRIX_HY4_PROMPT_KV_WIDE", true); }
+void Forward::set_prompt_kv(bool on, bool defer_single_window) {
+    impl_->nx.prompt_kv = on && strix::envcfg::flag("STRIX_HY4_PROMPT_KV_WIDE", true);
+    impl_->nx.defer_prompt_kv = defer_single_window;
+}
+void Forward::settle_prompt_kv() {
+    const auto rows = impl_->nx.deferred_prompt_kv_rows;
+    if (!rows) return;
+    impl_->nextn_prompt_kv(0, rows, 0);
+    impl_->nx.deferred_prompt_kv_rows = 0;
+}
 std::uint32_t Forward::prompt_kv_rows() const noexcept { return impl_->nx.kv_written; }
 float* Forward::alloc_f32(std::size_t floats) {
     void* p = nullptr;
@@ -2891,6 +2911,7 @@ std::size_t Forward::seam_row_bytes() const noexcept { return 4U * std::size_t{i
 void* Forward::stream_handle() const noexcept { return impl_->s; }
 void Forward::sync() { check(hipStreamSynchronize(impl_->s), "forward sync"); }
 void Forward::reset() noexcept {
+    impl_->nx.deferred_prompt_kv_rows = 0;
     impl_->pos = 0;
     impl_->tokens.clear();
     impl_->res_start = Impl::kNoResident;

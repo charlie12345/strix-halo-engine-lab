@@ -274,12 +274,14 @@ public:
     virtual ~PromptFeed() = default;
     virtual void install(std::span<const std::uint32_t> prompt) = 0;
     virtual void finish_prompt(std::uint32_t anchor) = 0;
+    virtual void defer_prompt(std::size_t) {}
 };
 
 template <class Fwd>
 class MtpSource final : public PromptFeed {
 public:
-    explicit MtpSource(Fwd& f) : f_(f), eng_(f), chain_(eng_, false, Fwd::kNextnRows) {}
+    explicit MtpSource(Fwd& f, bool defer_wide = false)
+        : f_(f), eng_(f), chain_(eng_, false, Fwd::kNextnRows), defer_wide_(defer_wide) {}
     ~MtpSource() override {
         f_.set_prompt_hidden({});
         if (last_) f_.free_f32(last_);
@@ -298,16 +300,21 @@ public:
         fed_ = 0;
         if (!last_) last_ = f_.alloc_f32(f_.config().hidden);
         // The prompt windows write the block's K/V themselves when the chain's positions are the prompt's.
-        if constexpr (requires { f_.set_prompt_kv(true); }) f_.set_prompt_kv(chain_.mtp_position() == base_);
+        if constexpr (requires { f_.set_prompt_kv(true, true); })
+            f_.set_prompt_kv(chain_.mtp_position() == base_, defer_wide_);
+        else if constexpr (requires { f_.set_prompt_kv(true); })
+            f_.set_prompt_kv(chain_.mtp_position() == base_);
     }
     // After f.prefill(prompt): anchor = the greedy id after the prompt (the last prompt row's successor).
     void finish_prompt(std::uint32_t anchor) override {
-        f_.set_prompt_hidden({});
         if (fed_ != prompt_.size()) throw std::logic_error("hy4 rows: MTP prompt rows not all fed by prefill");
+        if constexpr (requires { f_.settle_prompt_kv(); }) f_.settle_prompt_kv();
+        f_.set_prompt_hidden({});
         const typename MtpEngine<Fwd>::Rows o{nullptr, nullptr, last_};
         chain_.observe_prefill(o, 1U, &prompt_.back(), anchor);
     }
     [[nodiscard]] MtpDrafter<Fwd>& chain() { return chain_; }
+    void defer_prompt(std::size_t rows) override { (void)chain_.defer_prompt(rows); }
     void feed(const float* rows, std::uint32_t p0, std::uint32_t n) {
         if (p0 != base_ + fed_ || std::size_t{fed_} + n > prompt_.size()) throw std::logic_error("hy4 rows: MTP prompt rows out of order");
         const std::uint32_t* toks = prompt_.data() + fed_;
@@ -331,6 +338,7 @@ private:
     MtpEngine<Fwd> eng_;
     MtpDrafter<Fwd> chain_;
     std::vector<std::uint32_t> prompt_;
+    bool defer_wide_;
     std::uint32_t base_ = 0, fed_ = 0;
     float* last_ = nullptr;
 };
@@ -430,6 +438,7 @@ public:
         mtp_.finish_prompt(anchor);
         dfly_.finish_prompt(anchor);
     }
+    void defer_prompt(std::size_t rows) override { mtp_.defer_prompt(rows); }
 
 private:
     Fwd& f_;
@@ -708,6 +717,7 @@ SpecResult spec_decode(Fwd& f, std::span<const std::uint32_t> prompt, std::uint3
     auto& ch = mtp.chain();
     RowsTarget<Fwd> target(f, &ch);
     SpecResult res;
+    ch.settle_prompt();
     spec::ChainArm arm[]{ {&ch, "mtp"} };
     if (pair == nullptr) res = detail::spec_run(f.position(), prompt, anchor, n, o, target, arm);
     else {  // tensor-parallel pair, rank 0: the drafter here, every verify also on rank 1 (spec_follow); with draft_tp every
@@ -765,6 +775,7 @@ SpecResult spec_decode(Fwd& f, std::span<const std::uint32_t> prompt, std::uint3
                        const SpecOptions& dfo, MtpSource<Fwd>& mtp, DflySource<Fwd>& dfly,
                        const spec::pair_round::Exchange* pair = nullptr, const spec::ArmSelectorConfig& cfg = {}) {
     auto& mc = mtp.chain();
+    mc.settle_prompt();
     dfly.price_confidence(dfo.verify_ms, dfo.chain_flush_ms);
     auto& dc = dfly.chain();
     RowsTarget<Fwd> target(f, &mc);
@@ -806,6 +817,7 @@ template <class Fwd>
 spec::pair_round::FollowResult spec_follow(Fwd& f, const spec::pair_round::Exchange& pair, MtpSource<Fwd>& mtp) {
     auto& ch = mtp.chain();
     RowsTarget<Fwd> target(f, &ch);
+    ch.settle_prompt();
     const NextnTp tp(f, true);
     return spec::pair_round::pair_follow(target, pair, [&f] { return std::uint64_t{f.position()}; }, &ch);
 }

@@ -734,6 +734,38 @@ int main() {
         cr.draft({}, 2, out);
         MC_CHECK(cr.runner_ups().empty(), "host-fed draft: no runner-ups");
     }
+    {  // Every forced prefill chunk can wait, with the same frontier, inputs and output-bearing tail.
+        for (const unsigned count : {9U, 16U, 17U, 24U, 25U}) {
+            FakeEngine eager, lazy;
+            sp::MtpChain<FakeEngine, HostDev> baseline(eager, false, 4, 8), deferred(lazy, false, 4, 8);
+            std::vector<std::uint32_t> tokens(count);
+            std::vector<float> hidden(count * kH);
+            for (unsigned i = 0; i < count; ++i) {
+                tokens[i] = i + 100;
+                hidden[i * kH] = float(i + 1);
+            }
+            MC_CHECK(deferred.defer_prompt(count), "prompt fits staging");
+            for (auto* c : {&baseline, &deferred}) {
+                c->observe_prefill({nullptr, hidden.data(), nullptr}, count - 1, tokens.data(), tokens.back());
+                c->observe_prefill({nullptr, hidden.data() + (count - 1) * kH, nullptr}, 1, &tokens.back(), 333);
+                MC_CHECK(c->mtp_position() == count, "complete teacher frontier");
+            }
+            MC_CHECK(!eager.calls.empty() && lazy.calls.empty(), "only eager runs during prefill");
+            deferred.settle_prompt();
+            deferred.settle_prompt();
+            MC_CHECK(lazy.calls.size() == eager.calls.size(), "replay forced chunks once");
+            std::vector<std::uint32_t> eager_ids, lazy_ids;
+            baseline.draft({}, 3, eager_ids);
+            deferred.draft({}, 3, lazy_ids);
+            MC_CHECK(eager_ids == lazy_ids && eager.calls.size() == lazy.calls.size(), "replay proposals");
+            for (std::size_t i = 0; i < eager.calls.size(); ++i) {
+                const auto& a = eager.calls[i];
+                const auto& b = lazy.calls[i];
+                MC_CHECK(a.tokens == b.tokens && a.hidden0 == b.hidden0 && a.pos0 == b.pos0 &&
+                         a.want_top == b.want_top, "replay contents and call boundaries at %zu", i);
+            }
+        }
+    }
     std::puts("spec_mtp_chain_tests: PASS");
     return 0;
 }

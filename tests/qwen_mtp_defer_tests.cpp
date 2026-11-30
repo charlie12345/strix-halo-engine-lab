@@ -29,6 +29,12 @@ constexpr qmd::Use kUses[] = {qmd::Use::engine_block, qmd::Use::async_block, qmd
 }  // namespace
 
 int main() {
+    static_assert(strix::spec::mtp_defer::prompt_staging_fits(4096, 32768));
+    static_assert(!strix::spec::mtp_defer::prompt_staging_fits(4097, 32768));
+    static_assert(!strix::spec::mtp_defer::prompt_staging_fits(1, 0));
+    static_assert(strix::spec::mtp_defer::prompt_ring_rows(UINT64_MAX, 4, UINT64_MAX, 8, 4) == 8);
+    static_assert(strix::spec::mtp_defer::prompt_ring_rows(32, 4, 4096, 8, 3) == 8);
+
     using A = qmd::Action;
     using U = qmd::Use;
     // nothing pending: nothing to do, whatever happens

@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "strix/spec/block/block_drafter.hpp"
+#include "strix/spec/mtp/mtp_defer.hpp"
 
 namespace strix::spec {
 
@@ -95,7 +96,7 @@ public:
 
     // mtp_rows = widest mtp_forward call (engine limit); ring = positions buffered before a forced flush.
     MtpChain(Engine& e, bool pre_hidden, std::uint32_t mtp_rows, std::uint32_t ring = 512)
-        : e_(e), pre_(pre_hidden), hid_(e.config().hidden), rows_max_(std::min<std::uint32_t>(mtp_rows, 32U)), ring_n_(ring) {
+        : e_(e), pre_(pre_hidden), hid_(e.config().hidden), rows_max_(std::min<std::uint32_t>(mtp_rows, 32U)), ring_n_(ring), flush_rows_(ring) {
         ring_ = Dev::alloc(e_, std::size_t(ring_n_) * hid_);
         carry_ = Dev::alloc(e_, hid_);
         next_.reserve(ring_n_);
@@ -108,9 +109,51 @@ public:
     MtpChain& operator=(const MtpChain&) = delete;
     void set_row_rule(const RowRule& rule) override { rule_ = rule; }
 
+    // Keep prompt hidden rows until decode while preserving the original forced
+    // flush boundaries. A backend with wide prompt KV can leave this disabled.
+    bool defer_prompt(std::uint64_t rows) {
+        if (!next_.empty()) return false;
+        const auto capacity = mtp_defer::prompt_ring_rows(rows, hid_, mtp_defer::prompt_staging_bytes,
+                                                        flush_rows_, rows_max_);
+        if (capacity == flush_rows_) return false;
+        if (capacity > ring_n_) {
+            float* replacement = nullptr;
+            try {
+                next_.reserve(capacity);
+                replacement = Dev::alloc(e_, std::size_t(capacity) * hid_);
+            } catch (const std::exception&) {
+                return false;
+            }
+            if (!replacement) return false;
+            Dev::release(e_, ring_);
+            ring_ = replacement;
+            ring_n_ = capacity;
+        }
+        defer_prompt_ = true;
+        return true;
+    }
+
+    // Forced prompt flushes ran before a backend switched to its decode
+    // topology. Replay those groups before that switch and leave the same tail.
+    void settle_prompt() {
+        if (!defer_prompt_) return;
+        const auto queued = static_cast<std::uint32_t>(next_.size());
+        const auto completed = queued ? (queued - 1U) / flush_rows_ * flush_rows_ : 0U;
+        if (completed) {
+            for (std::uint32_t first = 0; first < completed; first += flush_rows_)
+                flush(false, false, first, first + flush_rows_);
+            const auto remaining = queued - completed;
+            // completed >= flush_rows_ >= remaining, so the copy does not overlap.
+            Dev::copy(e_, ring_, ring_ + std::size_t(completed) * hid_, std::size_t(remaining) * hid_);
+            next_.erase(next_.begin(), next_.begin() + completed);
+        }
+        defer_prompt_ = false;
+    }
+
     // New sequence (the engine is reset by the caller): forget the MTP positions.
     void reset() {
         next_.clear();
+        defer_prompt_ = false;
         mtp_pos_ = 0;
         d1_ = 0;
         d1_ru_ = kNoToken;
@@ -135,6 +178,7 @@ public:
     // pass of its own): rows still queued are written first, then the chain only advances (no output of these rows is
     // ever read: they are the K/V-only catch-up rows of observe_prefill).
     void skip_prefill_rows(std::uint32_t rows) {
+        settle_prompt();
         if (!next_.empty()) flush(false, false);
         mtp_pos_ += rows;
         rows_ += rows;
@@ -437,8 +481,13 @@ private:
         const float* src = (pre_ ? o.hidden_pre : o.hidden_post) + std::size_t(first) * hid_;
         std::uint32_t done = 0;
         while (done < rows) {
-            if (next_.size() == ring_n_) flush(false, false);  // forced: its last-row outputs are overwritten by a later flush
-            const std::uint32_t n = std::min<std::uint32_t>(rows - done, ring_n_ - static_cast<std::uint32_t>(next_.size()));
+            const auto capacity = defer_prompt_ ? ring_n_ : flush_rows_;
+            if (next_.size() == capacity) {
+                settle_prompt();
+                flush(false, false);
+                continue;
+            }
+            const auto n = std::min(rows - done, capacity - static_cast<std::uint32_t>(next_.size()));
             Dev::copy(e_, ring_ + next_.size() * hid_, src + std::size_t(done) * hid_, std::size_t(n) * hid_);
             next_.insert(next_.end(), next_tokens + done, next_tokens + done + n);
             done += n;
@@ -450,8 +499,10 @@ private:
     // rewritten by the flush draft() runs first). With K/V-only catch-up (MtpKvEngine) every chunk whose outputs have no
     // reader writes only the MTP K/V (same K/V bits); without it the calls are exactly the incumbent ones.
     void flush(bool fed = false, bool outputs = true) {
-        std::uint32_t off = 0;
-        const auto total = static_cast<std::uint32_t>(next_.size());
+        flush(fed, outputs, 0, static_cast<std::uint32_t>(next_.size()));
+        next_.clear();
+    }
+    void flush(bool fed, bool outputs, std::uint32_t off, std::uint32_t total) {
         const bool kv = kv_catchup();
         while (off < total) {
             const std::uint32_t n = std::min<std::uint32_t>(rows_max_, total - off);
@@ -482,7 +533,6 @@ private:
                 Dev::copy(e_, carry_, (pre_ ? m.hidden_pre : m.hidden_post) + std::size_t(n - 1) * hid_, hid_);
             }
         }
-        next_.clear();
     }
     // A consuming flush reads its final chunk's last row. A ring-full flush only commits the rows.
     MtpOut forward_rows(const std::uint32_t* next, const float* hidden, std::uint32_t n, std::uint32_t pos0, bool produce_output) {
@@ -504,7 +554,8 @@ private:
     std::vector<float> draft_logits_;
     std::vector<std::uint32_t> draft_ids_;
     bool pre_;
-    std::uint32_t hid_, rows_max_, ring_n_;
+    std::uint32_t hid_, rows_max_, ring_n_, flush_rows_;
+    bool defer_prompt_ = false;
     Rows last_{};
     std::uint32_t last_rows_ = 0;
     float* ring_ = nullptr;

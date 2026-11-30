@@ -1193,6 +1193,19 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME strix-chunk-exact-combine-tests COMMAND strix-chunk-exact-combine-tests)
     set_tests_properties(strix-chunk-exact-combine-tests PROPERTIES LABELS "cpu;attn;oracle")
+    # Staged selected-slot value chain (HIP body attention_value_draft_kernel): the block schedule's bits equal the
+    # ascending fma chain for every count, depth and head group.
+    add_executable(strix-staged-value-chain-tests tests/staged_value_chain_tests.cpp)
+    target_include_directories(strix-staged-value-chain-tests PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    target_compile_features(strix-staged-value-chain-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-staged-value-chain-tests)
+    if(MSVC)
+        target_compile_options(strix-staged-value-chain-tests PRIVATE /fp:strict)
+    else()
+        target_compile_options(strix-staged-value-chain-tests PRIVATE -ffp-contract=off -fno-fast-math)
+    endif()
+    add_test(NAME strix-staged-value-chain-tests COMMAND strix-staged-value-chain-tests)
+    set_tests_properties(strix-staged-value-chain-tests PROPERTIES LABELS "cpu;attn;oracle")
     # Shared attention cache-row contract (MLA latent rows, SWA ring, indexer token keys; GLM cache stores bind it).
     # Dense site geometry and selection thresholds derived from the model constants (host, equal to the previous literals).
     add_executable(strix-dense-site-policy-tests tests/dense_site_policy_tests.cpp)

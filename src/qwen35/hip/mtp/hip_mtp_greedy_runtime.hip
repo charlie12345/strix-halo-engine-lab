@@ -569,8 +569,9 @@ HipMtpGreedyCycleResult HipMtpGreedyRuntime::finish_cycle(const HipMtpTargetHidd
             if(i.cohort_external){i.window->clear_external_rows();i.cohort_external=false;}
             i.busy=false;return out;
         }
-        require(!verified.committed_rows.empty() && verified.committed_rows.size()==verified.emitted_tokens.size(),
-            "MTP target verifier returned no actual aligned committed output rows");
+        require((verified.discarded_slot==verified.committed_rows.empty()) &&
+                verified.committed_rows.size()==verified.emitted_tokens.size(),
+            "MTP target verifier returned invalid committed output rows");
         std::vector<HipMtpReplayRow> replay;replay.reserve(verified.committed_rows.size());
         for(const auto& ticket:verified.committed_rows) {
             if(prefix_batch_certification_enabled() && prompt_terminal_digest_enabled()) out.output_logits_digests.push_back(ticket.terminal_logits_digest());
@@ -584,19 +585,22 @@ HipMtpGreedyCycleResult HipMtpGreedyRuntime::finish_cycle(const HipMtpTargetHidd
         out.target_r2_dispatches=verified.r2_dispatches;
         out.target_projection_launches_saved=verified.projection_launches_saved;
         out.target_window_rows=verified.chosen_rows;
-        out.eos=is_eos(out.emitted_tokens.back());out.terminal_budget=out.emitted_tokens.size()>=budget;
-        log_cycle(initial,out);
         if(i.cohort_external){i.window->clear_external_rows();i.cohort_external=false;}
-        if(i.frame)i.frame->finish_cycle(out.emitted_tokens);
-        if(i.ngram)i.ngram->finish_cycle(out.emitted_tokens);
-        if(i.context) {
-            i.context->finish_cycle(out.emitted_tokens,verified.verified_candidates,verified.accepted_candidates);
-            if(!i.ds.copy_first) i.mtp_accepted_ema=i.mtp_accepted_ema<0.0?verified.accepted_candidates:
-                0.75*i.mtp_accepted_ema+0.25*verified.accepted_candidates;
+        if(!verified.discarded_slot) {
+            out.eos=is_eos(out.emitted_tokens.back());out.terminal_budget=out.emitted_tokens.size()>=budget;
+            log_cycle(initial,out);
+            if(i.frame)i.frame->finish_cycle(out.emitted_tokens);
+            if(i.ngram)i.ngram->finish_cycle(out.emitted_tokens);
+            if(i.context) {
+                i.context->finish_cycle(out.emitted_tokens,verified.verified_candidates,verified.accepted_candidates);
+                if(!i.ds.copy_first) i.mtp_accepted_ema=i.mtp_accepted_ema<0.0?verified.accepted_candidates:
+                    0.75*i.mtp_accepted_ema+0.25*verified.accepted_candidates;
+            }
         }
         host_phase_mark("9 cycle bookkeeping");
         i.mtp->set_reconciliation_rows(replay,out.final_target);
-        i.mtp->defer_next_reconcile_completion((mtp_device_handoff() && !out.eos && !out.terminal_budget) || i.pack_reconcile);
+        i.mtp->defer_next_reconcile_completion(!verified.discarded_slot &&
+            ((mtp_device_handoff() && !out.eos && !out.terminal_budget) || i.pack_reconcile));
         i.pack_reconcile=false;
         i.backend->reconcile_after_target(i.draft,*i.session,out.emitted_tokens);
         i.mtp->defer_next_reconcile_completion(false);
@@ -1441,7 +1445,7 @@ std::vector<HipMtpGreedyCycleResult> hip_mtp_greedy_cohort_finish(std::span<cons
     PackedReconcile packed(members,members.size());
     for(std::size_t k=0;k<members.size();++k) {
         const auto& c=members[k];
-        packed.defer(k);
+        if(!verified[k].discarded_slot) packed.defer(k);
         out[k]=c.runtime->finish_cycle(*c.initial,std::move(verified[k]),c.budget,c.eos);
     }
     packed.settle();

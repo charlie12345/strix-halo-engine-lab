@@ -32,6 +32,7 @@ struct HipMtpVerifiedTargetRows {
     // Candidate inputs actually evaluated (window payload excluding padding, or serial comparisons).
     std::uint32_t verified_candidates=0,accepted_candidates=0;
     bool attempted_window=false,accepted_window=false,restored_checkpoint=false;
+    bool discarded_slot=false; // zero inputs committed in a packed slot window
     std::uint32_t r2_dispatches=0,projection_launches_saved=0;
     // Own window attempts and serial dispatches, including replay and selection failure.
     // Shared cohort execution is counted once by the caller, not per member.
@@ -68,6 +69,8 @@ struct HipMtpCohortVerifyRequest {
     // Greedy verify may expose only this prefix. The round-wide MoE can
     // skip the other rows' routed experts. Zero uses the full owner.
     std::uint32_t active_rows=0;
+    // Nonzero for a packed first-max group. The owner may have more physical rows.
+    std::uint32_t slot_rows=0;
 };
 // One actual closed known-row window per cycle, with retained capture pools per owner.
 // Several prefix owners (distinct 2/4/8 rows over one session) share one deferred
@@ -139,6 +142,8 @@ public:
     // history (the session then verifies alone). cohort_fits: whether the owner of `rows` fits.
     [[nodiscard]] std::uint32_t cohort_rows(const SerialSessionContext&,std::span<const std::uint32_t> candidates,
         std::span<const float> probabilities,std::uint32_t output_budget) const;
+    [[nodiscard]] bool cohort_slot_fits(const SerialSessionContext& session, std::uint32_t rows,
+                                       std::uint32_t budget) const;
     [[nodiscard]] bool cohort_fits(const SerialSessionContext&,std::uint32_t rows,std::size_t candidates,
         std::uint32_t output_budget) const;
     [[nodiscard]] std::shared_ptr<HipKnownPrefixWindow> owner_with_rows(std::uint32_t rows) const;

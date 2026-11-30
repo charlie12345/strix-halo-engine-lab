@@ -255,7 +255,6 @@ struct HipKnownPrefixWindow::Impl {
     struct DeferredGdn {
         std::unique_ptr<void, HipFree> retained;
         std::unique_ptr<void, HipHostFree> control;
-        std::uint32_t slot = 0;
         bool pending = false;
     };
     std::shared_ptr<DeferredGdn> gdn_deferred;
@@ -1480,17 +1479,21 @@ struct HipKnownPrefixWindow::Impl {
         auto copy=row; copy.resources=&gdn_commit_resources.back();
         gdn_commit_rows.push_back(copy);
     }
-    // After a deferred window the target keeps rows [0, n_keep): GDN applies them in the next
-    // window (or flush_deferred), PLE restores row n_keep-1. Host work only, no device sync.
+    bool supports_empty_slot_commit() const noexcept {
+        return !prefill && !ple_window && gdn_deferred &&
+            window.gdn_deferred_rows_steps == model.gdn_layers;
+    }
+    // The forward already applied any previously kept GDN operands. Publish only
+    // this window's retained prefix for the next forward or flush_deferred.
     void commit_prefix(std::uint32_t n_keep) {
-        if(!n_keep || n_keep>window.logical_rows) throw std::invalid_argument("known-window prefix commit outside the window");
-        if(window.gdn_deferred_rows_steps) {
-            auto& d=*gdn_deferred;
-            d.slot^=1U;
-            *gdn_control()=GdnWindowControl{n_keep,d.slot};
-            d.pending=true;
+        if(n_keep>window.logical_rows || (n_keep==0U && !supports_empty_slot_commit()))
+            throw std::invalid_argument("known-window prefix commit outside the window");
+        if(gdn_deferred) {
+            *gdn_control()=recur::commit_gdn_slot_prefix(*gdn_control(),n_keep);
+            gdn_deferred->pending=n_keep!=0U;
         }
         if(ple_window) ple_window->commit(n_keep,scope.stream);
+        if(n_keep==0U) invalidate_hip_qsa_window_pool(qsa_config.window_pool);
     }
     // Applies pending GDN rows to the session state before any serial GDN token.
     void flush_deferred() {
@@ -3040,6 +3043,9 @@ bool HipKnownPrefixWindow::policy_selection_admitted() const noexcept {
 }
 bool HipKnownPrefixWindow::defers_state() const noexcept {
     return impl_->window.gdn_deferred_rows_steps || impl_->window.ple_rows_steps;
+}
+bool HipKnownPrefixWindow::supports_empty_slot_commit() const noexcept {
+    return impl_->supports_empty_slot_commit();
 }
 void HipKnownPrefixWindow::commit_prefix(std::uint32_t n_keep) { impl_->commit_prefix(n_keep); }
 bool HipKnownPrefixWindow::deferred_pending() const noexcept {

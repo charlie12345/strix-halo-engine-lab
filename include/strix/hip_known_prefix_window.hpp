@@ -154,6 +154,8 @@ public:
     // Prefix acceptance (deferred GDN / PLE rows windows). The window executed all rows but only
     // [0, n_keep) are committed; the caller rewinds its session frontier to match.
     [[nodiscard]] bool defers_state() const noexcept;
+    // The forward leaves all recurrent state recoverable at the old frontier.
+    [[nodiscard]] bool supports_empty_slot_commit() const noexcept;
     [[nodiscard]] bool policy_selection_admitted() const noexcept;
     [[nodiscard]] std::string arithmetic_witness() const;
     void commit_prefix(std::uint32_t n_keep);

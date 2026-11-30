@@ -26,6 +26,7 @@ struct HipKnownPrefixCohortMember {
     SerialSessionContext* session = nullptr;
     std::span<const std::uint32_t> tokens;
     std::shared_ptr<HipMtpTargetWindowCapture> capture;
+    std::uint32_t active_rows = 0;  // nonzero limits this window's contributions to the round-wide expert union
 };
 struct HipKnownPrefixUnionObservation {
     std::uint64_t first_position = 0;

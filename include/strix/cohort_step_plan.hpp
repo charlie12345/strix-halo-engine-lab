@@ -196,15 +196,21 @@ std::vector<CohortStepChunk<Owner>> cohort_step_chunks(std::span<const std::uint
 // shares holds fewer rows than the largest owner: at n >= 2 live lanes a lane gets the largest power of two
 // <= min(owner_rows / 2, budget / n) rows, alone (n = 1) up to owner_rows; minus its certain row. Entry n - 1 is the cap
 // at n live lanes (serve::CohortConfig::max_draft_by_live), n = 1..max_lanes. Budget 8 gives {7, 3, 1, ...}.
+[[nodiscard]] inline std::uint32_t cohort_draft_rows_for_width(std::uint32_t budget, std::uint32_t owner_rows,
+                                                              std::uint32_t lanes) {
+    if (lanes == 0U) return 0U;
+    const auto largest = lanes == 1U ? owner_rows : owner_rows / 2U;
+    const auto room = std::min(largest, budget / lanes);
+    std::uint32_t rows = 1U;
+    while (rows <= room / 2U) rows *= 2U;
+    return rows - 1U;
+}
+
 inline std::vector<std::uint32_t> cohort_draft_rows_by_live(std::uint32_t budget, std::uint32_t owner_rows,
                                                             std::uint32_t max_lanes) {
     std::vector<std::uint32_t> out;
-    for (std::uint32_t live = 1; live <= std::max(max_lanes, 1U); ++live) {
-        const std::uint32_t largest = live == 1U ? owner_rows : owner_rows / 2U;
-        std::uint32_t rows = 1;
-        while (rows * 2U <= largest && rows * 2U * live <= budget) rows *= 2U;
-        out.push_back(rows - 1U);
-    }
+    for (std::uint32_t live = 0U; live < std::max(max_lanes, 1U); ++live)
+        out.push_back(cohort_draft_rows_for_width(budget, owner_rows, live + 1U));
     return out;
 }
 }

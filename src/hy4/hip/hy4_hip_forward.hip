@@ -1035,7 +1035,8 @@ struct Forward::Impl {
             check(hipMalloc(&d, copy.size()), "q6 copy allocation");
             q6.copies.emplace_back(tw.p, d);  // owned before the upload can throw
             check(hipMemcpy(d, copy.data(), copy.size(), hipMemcpyHostToDevice), "q6 copy upload");
-            strix::q6p::register_tensor(tw.p, {static_cast<const unsigned char*>(d), N, K, strix::q6p::Kind::q6p32});
+            // lossy: the copy replaces the Q8_0 tensor in every <= 8-row window (step, drafter and verify rows read it)
+            strix::q6p::register_tensor(tw.p, {static_cast<const unsigned char*>(d), N, K, strix::q6p::Kind::q6p32}, true);
             q6.sources.insert(tw.p);
             copy_bytes += copy.size();
             source_bytes += tw.bytes;

@@ -7,6 +7,7 @@
 #include "moe_core/grouped_iu4a4_plan.hpp"
 #include "moe_core/grouped_mxfp8.hpp"
 #include "moe_core/grouped_w4a4.hpp"
+#include "strix/profile/moe_prefill.hpp"
 
 #if !defined(__CUDACC__) || defined(__HIPCC__)
 #include "moe_core/grouped_microscaled.hpp"
@@ -29,6 +30,7 @@
 #include <type_traits>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <utility>
@@ -389,6 +391,41 @@ inline bool admit_w4a4(unsigned layer, std::span<const ExpertWeights> matrices) 
     for (const auto& m : matrices)
         if (!fits(m.gate_up, Config::hidden, gate_width) || !fits(m.down, Config::intermediate, Config::hidden)) return false;
     return true;
+}
+
+// Admit a resolved profile operand against the resident weight bank before
+// publishing the kernel mode. Use the result only for prefill launches.
+struct PrefillOperands {
+    grouped_w4a4::Activations activations = grouped_w4a4::Activations::bf16;
+    grouped_iu4a4::Selection iu4{};
+};
+
+template<class Config, class Backend>
+[[nodiscard]] inline std::optional<PrefillOperands> bind_prefill_operands(
+    profile::moe_prefill::Selection selection, unsigned layer, std::span<const ExpertWeights> matrices,
+    const grouped_iu4a4::LayerImages* rotated = nullptr) {
+    using A = grouped_w4a4::Activations;
+    using O = profile::moe_prefill::Operand;
+    switch (selection.operand) {
+    case O::incumbent: return PrefillOperands{};
+    case O::nvfp4:
+        if constexpr (requires { &Backend::launch_w4a4; }) {
+            if (admit_w4a4<Config>(layer, matrices)) return PrefillOperands{A::nvfp4, {}};
+        }
+        break;
+    case O::iu4:
+        if constexpr (requires { &Backend::launch_iu4a4; Config::Activation::gate_cap; Config::Activation::up_cap; }) {
+            if (rotated && layer < Config::layers && matrices.size() == Config::experts &&
+                Config::hidden % grouped_iu4a4::kInputBlock == 0U &&
+                Config::intermediate % grouped_iu4a4::kInputBlock == 0U)
+                return PrefillOperands{A::bf16, {rotated}};
+        }
+        break;
+    case O::a8:
+        // The K-quant A8 dispatcher consumes its own row image.
+        break;
+    }
+    return std::nullopt;
 }
 
 // Load-time admission of the small form (grouped_microscaled::Form::small_f16) for one layer's experts: both banks

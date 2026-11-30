@@ -2,6 +2,7 @@
 
 #include "strix/core/loop_spec.hpp"
 #include "strix/engine_profile.hpp"
+#include "strix/profile/moe_prefill.hpp"
 #include "strix/session/ring_plan.hpp"
 #include "strix/weight/levers.hpp"
 
@@ -206,6 +207,40 @@ void project_profiles(Value& value, std::string_view model, std::span<const std:
     }
 }
 
+void validate_moe_prefill(const Value& value) {
+    const std::string path = "moe.prefill_operands";
+    const auto& rows = expect<Value::Array>(value, path, "an array of operand bands");
+    if (rows.empty()) bad_field(path, "no operand bands");
+    std::vector<profile::moe_prefill::Band> seen;
+    for (const auto& entry : rows) {
+        const auto& row = expect<Value::Table>(entry, path, "a band table");
+        known_fields(row, path, {"id", "device", "operand", "first", "last"});
+        const auto text = [&](const char* key) -> const std::string& {
+            return expect<std::string>(required(row, key, path), path + "." + key, "a string");
+        };
+        const auto n = [&](const char* key) {
+            return static_cast<std::uint64_t>(count(required(row, key, path), path + "." + key, 2));
+        };
+        const auto& id = text("id");
+        const auto& device = text("device");
+        const auto operand = profile::moe_prefill::parse_operand(text("operand"));
+        const auto first = n("first");
+        const auto last = n("last");
+        if (id.empty() || id.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") != id.npos)
+            bad_field(path + ".id", "expected a lowercase promotion ID");
+        if (device.empty() || device.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_") != device.npos)
+            bad_field(path + ".device", "expected a device class");
+        if (operand == profile::moe_prefill::Operand::incumbent) bad_field(path + ".operand", "unknown operand");
+        if (last < first) bad_field(path + ".last", "upper edge precedes lower edge");
+        for (const auto& other : seen) {
+            if (other.id == id) bad_field(path + ".id", "duplicate band ID");
+            if (other.device == device && other.operand == operand && other.first <= last && first <= other.last)
+                bad_field(path, "overlapping bands of the same operand and device");
+        }
+        seen.push_back({id, device, operand, first, last});
+    }
+}
+
 void validate_and_project(model_description::ModelDescription& description, std::string_view model,
                           std::span<const std::string_view> lever_names) {
     if (const auto* drafter = description.find("drafter"))
@@ -227,6 +262,7 @@ void validate_and_project(model_description::ModelDescription& description, std:
             bad_field("schedule.core_first", "legacy loop keys conflict with [loop]");
         (void)core::loop_spec(description);
     }
+    if (const auto* prefill = description.find("moe.prefill_operands")) validate_moe_prefill(*prefill);
     if (auto found = description.fields.find("profile"); found != description.fields.end())
         project_profiles(found->second, model, lever_names);
 }

@@ -460,6 +460,26 @@ struct Forward::Impl {
                 strix::q6p::iu4::unregister_tensor(source, static_cast<const unsigned char*>(copy.get()));
         }
     } iu4;
+    // FAST decode_q6 (strix/profiles/hy4.hpp): lossy 6-bit copies of the admitted Q8_0 classes, made at load by the shared
+    // q6p::requantize_q8_0_q6p32 and registered in the shared q6p registry. Every q8_rows launch of at most 8 rows (decode
+    // step, drafter, verify rows: kMaxVerifyRows = 8) reads them (q6_site: same copy for every row count); prompt windows
+    // (q8a8 rows) keep Q8_0, like decode_iu4. A tensor with an IU4 copy takes no Q6 copy.
+    std::string q6_set;  // options.decode_q6: "" off, else '+'-separated classes
+    struct Q6Copies {
+        std::vector<std::pair<const void*, void*>> copies;  // (Q8_0 source, device Q6P32 copy)
+        std::set<const void*> sources;
+        Q6Copies() = default;
+        Q6Copies(const Q6Copies&) = delete;
+        Q6Copies& operator=(const Q6Copies&) = delete;
+        ~Q6Copies() {
+            if (copies.empty()) return;
+            static_cast<void>(hipDeviceSynchronize());
+            for (const auto& [source, copy] : copies) {
+                strix::q6p::unregister_tensor(source, static_cast<const unsigned char*>(copy));
+                static_cast<void>(hipFree(copy));
+            }
+        }
+    } q6;
     std::vector<std::filesystem::path> part_paths;  // the GGUF parts (decode_iu4: one pack beside each)
     float* seam = nullptr;  // [rmax][4][hidden] X rows of a layer-pipeline window (stage of a layer split only)
     struct PromptRows {
@@ -991,6 +1011,58 @@ struct Forward::Impl {
                              std::to_string(static_cast<double>(source_bytes) / 1073741824.0) + " copy_GiB=" +
                              std::to_string(static_cast<double>(copy_bytes) / 1073741824.0) + " s=" + std::to_string(sec) + "\n";
     }
+    void build_q6() {
+        namespace hp = strix::hy4::profile;
+        if (q6_set.empty()) return;
+        const auto t0 = std::chrono::steady_clock::now();
+        std::vector<std::uint8_t> source, copy;
+        std::uint64_t copy_bytes = 0, source_bytes = 0, other = 0, blocks = 0, exact = 0;
+        double error = 0.0, energy = 0.0;
+        for (const auto& [name, tw] : w) {
+            if (!hp::set_admits(q6_set, hp::decode_iu4_class(name)) || iu4.sources.count(tw.p) != 0U) continue;
+            if (tw.type != 8U) {  // another format: not a Q8_0 q8_rows site, keeps its own path
+                ++other;
+                continue;
+            }
+            if (tw.dims.size() != 2U || tw.dims[0] % 32U != 0U || tw.bytes != row_bytes(8U, static_cast<std::uint32_t>(tw.dims[0])) * tw.dims[1])
+                throw std::invalid_argument("hy4 decode_q6: " + name + " is not a Q8_0 matrix of 32-wide blocks");
+            const auto K = static_cast<std::uint32_t>(tw.dims[0]), N = static_cast<std::uint32_t>(tw.dims[1]);
+            source.resize(tw.bytes);
+            check(hipMemcpy(source.data(), tw.p, tw.bytes, hipMemcpyDeviceToHost), "q6 source read");
+            copy.resize(strix::q6p::q6p32_bytes(N, K));
+            const auto stats = strix::q6p::requantize_q8_0_q6p32(source.data(), N, K, copy.data());
+            void* d = nullptr;
+            check(hipMalloc(&d, copy.size()), "q6 copy allocation");
+            q6.copies.emplace_back(tw.p, d);  // owned before the upload can throw
+            check(hipMemcpy(d, copy.data(), copy.size(), hipMemcpyHostToDevice), "q6 copy upload");
+            strix::q6p::register_tensor(tw.p, {static_cast<const unsigned char*>(d), N, K, strix::q6p::Kind::q6p32});
+            q6.sources.insert(tw.p);
+            copy_bytes += copy.size();
+            source_bytes += tw.bytes;
+            blocks += stats.blocks;
+            exact += stats.exact_blocks;
+            error += stats.error;
+            energy += stats.energy;
+        }
+        if (q6.copies.empty()) throw std::invalid_argument("hy4 decode_q6: no Q8_0 matrix of the classes " + q6_set);
+        const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        report.queue_line += "decode q6 set=" + q6_set + " tensors=" + std::to_string(q6.copies.size()) + " other_format=" +
+                             std::to_string(other) + " source_GiB=" + std::to_string(static_cast<double>(source_bytes) / 1073741824.0) +
+                             " copy_GiB=" + std::to_string(static_cast<double>(copy_bytes) / 1073741824.0) + " exact_blocks=" +
+                             std::to_string(exact) + "/" + std::to_string(blocks) + " rel_sq_error=" +
+                             std::to_string(energy > 0.0 ? error / energy : 0.0) + " s=" + std::to_string(sec) + "\n";
+    }
+    // One grouped q8_rows launch reads one copy kind for all its parts (q8_rows q6_site: every segment or none; an IU4
+    // copy runs alone): group only when no part has an IU4 copy and either all or none have a Q6 copy.
+    [[nodiscard]] bool groupable(std::initializer_list<std::string> names) const {
+        std::size_t with_q6 = 0;
+        for (const auto& name : names) {
+            const auto it = w.find(name);
+            if (it == w.end() || iu4.sources.count(it->second.p) != 0U) return false;
+            with_q6 += q6.sources.count(it->second.p);
+        }
+        return with_q6 == 0U || with_q6 == names.size();
+    }
     void linear(const std::string& name, const float* x, std::uint32_t width, std::uint32_t outputs, float* y, bool round = true,
                 const float* bias = nullptr) {
         const auto& tw = t(name);
@@ -1237,9 +1309,13 @@ struct Forward::Impl {
         const auto h0 = static_cast<std::uint32_t>(hs.first), Hs = static_cast<std::uint32_t>(hs.count);
         const htp::Range gate_rows{std::size_t{h0} * vd, std::size_t{Hs} * vd};
         bool grouped = false;
-        // decode_iu4: an attn_gate with an IU4 copy runs alone (linear_rows -> the stock site reads the copy), so the
-        // grouped Q8_0 launch, whose parts must all be Q8_0, is not formed.
-        if (attn_group && iu4.sources.count(t(blk(l, "attn_gate.weight")).p) == 0U) {
+        // decode_iu4 / decode_q6: a part with an IU4 copy runs alone (linear_rows -> the stock site reads the copy), and the
+        // grouped launch is formed only when all its parts read the same weights kind (groupable).
+        const bool same_kind =
+            idx ? groupable({blk(l, "attn_gate.weight"), blk(l, "attn_q_a.weight"), blk(l, "attn_kv_a_mqa.weight"),
+                             blk(l, "indexer.attn_k.weight")})
+                : groupable({blk(l, "attn_gate.weight"), blk(l, "attn_q_a.weight"), blk(l, "attn_kv_a_mqa.weight")});
+        if (attn_group && same_kind) {
             const GroupPart gate_part{blk(l, "attn_gate.weight"), H * vd, gate_rows, gate};
             const GroupPart qa_part{blk(l, "attn_q_a.weight"), c.q_lora, {0U, c.q_lora}, qa};
             const GroupPart kv_part{blk(l, "attn_kv_a_mqa.weight"), row, {0U, row}, ckv};
@@ -2817,6 +2893,7 @@ Forward::Forward(const ForwardOptions& o) : impl_(std::make_unique<Impl>()) {
     impl_->head_q8_on = o.head_q8;
     impl_->iu4_set = o.decode_iu4;
     impl_->pf_expert_a8 = o.prefill_expert_a8;
+    impl_->q6_set = o.decode_q6;
     impl_->nx.on = o.nextn;  // before load(): wanted() admits the next-token block
     impl_->nx.head = o.nextn_head;
     if (o.nextn && (impl_->first != 0U || impl_->last != impl_->c.layers || impl_->c.nextn != 1U))
@@ -2826,6 +2903,7 @@ Forward::Forward(const ForwardOptions& o) : impl_(std::make_unique<Impl>()) {
     impl_->allocate();
     impl_->build_head_q8();
     impl_->build_iu4();
+    impl_->build_q6();
     if (impl_->rmax) impl_->allocate_prompt();
     if (impl_->vr.max) impl_->allocate_verify();
     if (impl_->nx.on) impl_->allocate_nextn(o.wide_cohort);
@@ -2928,6 +3006,8 @@ void Forward::enable_tp(std::uint32_t rank, TpGather gather) {
     if (im.first != 0U || im.last != c.layers) throw std::logic_error("hy4 hip forward: tensor parallelism needs a whole-model rank");
     if (!im.iu4.copies.empty())  // the rank's row shares are not the registered whole tensors: they would read Q8_0 silently
         throw std::logic_error("hy4 hip forward: decode_iu4 copies are one node / layer split only (tensor-parallel rows unbound)");
+    if (!im.q6.copies.empty())  // same rule as decode_iu4: a row share is not a registered whole tensor
+        throw std::logic_error("hy4 hip forward: decode_q6 copies are one node / layer split only (tensor-parallel rows unbound)");
     // the joins assume the flash presets (32 indexed / 64 sliding heads), the combine's 16 x 1536 slot rows and even
     // split dimensions (tp::half refuses odd ones)
     for (std::uint32_t l = 0; l < c.layers; ++l)

@@ -62,6 +62,20 @@ inline constexpr sp::Lever table[] = {
      .target = "calibrated IU4 attn_gate copies (strix-lowbit-calib-pack strix.q4_g64)", .off = "off",
      .source = "shared q8_rows IU4 rows over the pack beside each part (decode_iu4_pack); TURBO bar pending",
      .omit_builtin_fingerprint = true, .identity = {{{"off", "v1"}, {"attn_gate", "hy4-iu4-attn-gate-v1"}}}},
+    // FAST decode weights: lossy 6-bit copies (shared q6p::requantize_q8_0_q6p32, Q6P32 26 B per 32 weights vs Q8_0 34 B)
+    // of these Q8_0 classes, made at load, read by the shared q8_rows Q6P32 rows (decode step, drafter and verify rows,
+    // <= 8 rows; prompt windows keep Q8_0). Sets: attention gate + output (-0.91 GB per pass), all attention (-1.25 GB),
+    // + shared expert and latent (-1.49 GB). One node or layer split (tensor-parallel row shares: refused). Until the FAST
+    // gate v2 receipt and a timing row admit a cell, it runs only when named explicitly (STRIX_HY4_DECODE_Q6=CLASSES).
+    {.name = "decode_q6", .env = "STRIX_HY4_DECODE_Q6", .option = "", .value = {"", "", "", ""}, .builtin = "off",
+     .kind = sp::Kind::pack, .target = "lossy 6-bit Q6P32 copies of the attention Q8_0 projections", .off = "off",
+     .source = "shared q6p::requantize_q8_0_q6p32 at load + shared q8_rows Q6P32 rows; FAST gate v2 pending",
+     .omit_builtin_fingerprint = true,
+     .identity = {{{"off", "v1"}, {"attn_gate+attn_output", "hy4-q6-attn-go-v1"},
+                   {"attn_gate+attn_output+attn_q_a+attn_q_b+attn_kv_a_mqa+indexer.attn_k+indexer.attn_q_b", "hy4-q6-attn-v1"},
+                   {"attn_gate+attn_output+attn_q_a+attn_q_b+attn_kv_a_mqa+indexer.attn_k+indexer.attn_q_b+ffn_gate_shexp+"
+                    "ffn_up_shexp+ffn_down_shexp+ffn_routed_up+ffn_routed_down",
+                    "hy4-q6-attn-shexp-latent-v1"}}}},
     {.name = "pf_a8_producer", .env = "STRIX_HY4_PF_A8_PRODUCER", .option = "", .value = {}, .builtin = "1",
      .kind = sp::Kind::exact, .target = "", .off = "0", .source = "produce identical A8 rows in the prefill epilogue",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "v1"}}}, .env_flag_match = EnvFlagMatch::first_character},
@@ -295,7 +309,6 @@ struct Resolved {
     Resolved& operator=(const Resolved&) = delete;
     [[nodiscard]] const sp::Entry* find(std::string_view lever) const { return resolution.find(lever); }
 };
-
 // The CLI and the server call this one function with the same Inputs and Regime (ONE RESOLVER).
 [[nodiscard]] inline std::unique_ptr<Resolved> resolve(const Regime& regime, const sp::Inputs& inputs,
                                                        std::span<const Qualified> rows = qualified,

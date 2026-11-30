@@ -400,6 +400,7 @@ public:
     [[nodiscard]] std::string draft_stats() const;
     [[nodiscard]] GraphCounters graph_counters() const;
     [[nodiscard]] std::uint32_t max_positions() const;
+    [[nodiscard]] bool has_mtp() const;
 
     // Diagnostics for the bitwise gates: the wide residual rows after layer 47 of the last run (BF16 [rows][10240]).
     [[nodiscard]] std::string describe() const;

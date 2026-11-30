@@ -1417,6 +1417,11 @@ int main(int argc, char** argv) {
             return plan.decision.ok ? 0 : 3;
         }
         std::cerr << "strix-cuda-qwen-serve: loading " << o.engine.model_gguf << std::endl;
+        qp::Prefill engine(o.engine);
+        if (!engine.has_mtp()) {
+            o.engine.mtp_sidecar_gguf.clear();
+            o.engine.draft_vocab.clear();
+        }
         if (!o.engine.mtp_sidecar_gguf.empty() && o.mtp_depth > 0) std::cerr << "strix-cuda-qwen-serve: " << strix::mtp_depth_state_line(o.min_p) << ", mtp_depth=" << o.mtp_depth
             << ", min_p_source=" << o.min_p_source
             << ", context_draft=" << qc::context_mode_name(qc::context_mode_default())
@@ -1426,7 +1431,6 @@ int main(int argc, char** argv) {
             << " ms), copy_wide_accept=" << qc::copy_wide_accept_default()
             << ", context_draft_effective=" << qc::context_mode_name(qc::context_mode_default())
             << ", context_draft_applicable=" << (o.http_slots > 1 ? "cohort" : "single lane") << std::endl;
-        qp::Prefill engine(o.engine);
         o.engine.max_positions = engine.max_positions();  // resolved limit for admission, cache and capabilities
         std::cerr << "strix-cuda-qwen-serve: loaded " << engine.describe() << std::endl;
         if (budget.device_capped()) {

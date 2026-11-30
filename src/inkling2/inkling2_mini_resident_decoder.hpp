@@ -76,14 +76,15 @@ struct MiniPinnedLogitsDeleter {
 // complete. The HIP load path is unchanged.
 [[nodiscard]] inline MiniResidentWeights upload_mini_resident_weights(const MiniResidentWeightPlan& plan,
                                                                       std::span<std::uint8_t> storage,
-                                                                      [[maybe_unused]] mini_gpu::Stream stream) {
+                                                                      [[maybe_unused]] mini_gpu::Stream stream,
+                                                                      std::span<const std::uint8_t> cold = {}) {
 #if defined(__HIPCC__)
     core::HipWeightUploader uploader;
 #else
     strix::cuda::core::WeightUploader uploader;
 #endif
     core::WeightSliceLoader loader(uploader, {});
-    auto weights = MiniResidentWeights::bind(plan, storage);
+    auto weights = MiniResidentWeights::bind(plan, storage, {}, cold);
     loader.load_resident(plan.slices(), storage);
 #if !defined(__HIPCC__)
     core::Bf16StagedScan scan;
@@ -140,7 +141,8 @@ public:
                         bool narrow_experts = false, bool controller_one_plane = false, bool served_route = false,
                         MiniLowBitRows lowbit = {}, unsigned slot_capacity = 0U,
                         bool wide_verify = false, bool explicit_packed_cohort = false,
-                        kv::Form kv_form = kv::Form::bf16, unsigned kv_host_tail_rows = 0U, bool sp3_experts = false)
+                        kv::Form kv_form = kv::Form::bf16, unsigned kv_host_tail_rows = 0U, bool sp3_experts = false,
+                        unsigned cold_layers = 0U)
         : prefill_rows_(MiniResidentBackend::checked_chunk_rows(max_chunk_rows)),
           tail_rows_((admits_served_route(served_route) ? admitted_tail_capacity : admitted_tail_rows)(
               prefill_rows_, tail_rows <= std::numeric_limits<unsigned>::max() - prefill_rows_
@@ -151,8 +153,9 @@ public:
           max_rows_(std::max({MiniResidentBackend::checked_chunk_rows(prefill_rows_ + tail_rows_),
                               wide_verify ? verify_limit_ : std::min(verify_limit_, verify_rows), decode_rows_})),
           layout_(max_positions, max_rows_, resident_kv_form(kv_form, kv_host_tail_rows), kv_host_tail_rows),
-          weight_plan_(read_plan(checkpoint, storage, lowbit, narrow_experts, sp3_experts)),
+          weight_plan_(read_plan(checkpoint, storage, lowbit, narrow_experts, sp3_experts, cold_layers)),
           weight_storage_(weight_plan_.bytes()), narrow_storage_(weight_plan_.narrow_bytes()),
+          cold_storage_(weight_plan_.cold_bytes()),
           activations_(mini_resident_activation_elements(max_rows_)),
           history_backup_(session::cache_buffer_elements<float>(layout_.convolution_elements())),
           kv_backup_(mini_resident_max_kv_checkpoint_elements()), embeddings_(std::size_t{max_rows_} * kHiddenWidth),
@@ -163,10 +166,11 @@ public:
 #if !defined(__HIPCC__)
           token_ids_(max_rows_),
 #endif
-          weights_(upload_weights(controller_one_plane, lowbit)), backend_(weights_, max_rows_, stream_.get(),
-                                                     packed_decode, step_graphs && !eager_kv(),
-                                                     admits_served_route(served_route) || explicit_packed_cohort,
-                                                     lowbit.arithmetic, verify_limit_),
+          weights_(upload_weights(controller_one_plane, lowbit)),
+          backend_(weights_, max_rows_, stream_.get(), packed_decode, step_graphs && !eager_kv() && cold_layers == 0U,
+                   admits_served_route(served_route) || explicit_packed_cohort, lowbit.arithmetic, verify_limit_,
+                   cold_layers ? std::function<void(unsigned)>{[this](unsigned layer) { load_cold_experts(layer); }}
+                               : std::function<void(unsigned)>{}),
           lowbit_timing_(std::move(lowbit.timing)), served_cli_route_(admits_served_route(served_route)),
           explicit_packed_cohort_(explicit_packed_cohort),
           calibrated_decode_(lowbit.admitted != nullptr && lowbit.decode_only), greedy_(decode_rows_, kOutputVocabulary) {
@@ -1724,7 +1728,7 @@ private:
 
     [[nodiscard]] static MiniResidentWeightPlan read_plan(const std::string& path, weight::RoleStorage storage,
                                                           const MiniLowBitRows& lowbit, bool narrow_experts,
-                                                          bool sp3_experts) {
+                                                          bool sp3_experts, unsigned cold_layers) {
 #if !defined(__HIPCC__)
         if (sp3_experts) throw std::invalid_argument("Inkling 2 Mini: SP3 expert decode requires HIP");
 #endif
@@ -1734,7 +1738,7 @@ private:
         const auto* pack = lowbit.admitted.get();
         auto plan = MiniResidentWeightPlan::make(source, storage, MiniResidentBackend::resident_row_pitch_rule(),
                                                  narrow_experts, pack, lowbit.decode_only,
-                                                 weight::microscaled::Nvfp4ScaleSearch::mse_radius2, sp3_experts);
+                                                 weight::microscaled::Nvfp4ScaleSearch::mse_radius2, sp3_experts, cold_layers);
         if (pack) {
             std::cerr << "strix-lowbit-pack/v2 calibrated identity " << hex_prefix(pack->identity(), 32U)
                       << " matrices " << plan.prepacked() << '/' << pack->entries().size();
@@ -1753,8 +1757,24 @@ private:
         return out;
     }
 
+    void load_cold_experts(unsigned layer) {
+#if !defined(__HIPCC__)
+        const auto& plan = weight_plan_.cold_layer(layer);
+        if (!plan || cold_loaded_ == layer) return;
+        // All previous visits have finished reading the shared expert arena.
+        mini_gpu::synchronize(stream_.get());
+        cold_loaded_.reset();
+        cuda::core::WeightUploader uploader;
+        core::WeightSliceLoader loader(uploader, {});
+        loader.load_resident(*plan, cold_storage_.span());
+        cold_loaded_ = layer;
+#else
+        static_cast<void>(layer);
+#endif
+    }
+
     [[nodiscard]] MiniResidentWeights upload_weights(bool controller_one_plane, [[maybe_unused]] const MiniLowBitRows& lowbit) {
-        auto weights = upload_mini_resident_weights(weight_plan_, weight_storage_.span(), stream_.get());
+        auto weights = upload_mini_resident_weights(weight_plan_, weight_storage_.span(), stream_.get(), cold_storage_.span());
 #if defined(__HIPCC__)
         static_cast<void>(controller_one_plane);
         const bool ladder_candidate = lowbit.timing && std::ranges::any_of(kMiniProfile.ladder, [](const auto& row) {
@@ -2298,7 +2318,9 @@ private:
     MiniResidentWeightPlan weight_plan_;
     mini_gpu::StreamOwner stream_;
     mini_gpu::Buffer<std::uint8_t> weight_storage_;
-    mini_gpu::Buffer<std::uint8_t> narrow_storage_;  // narrow expert image (empty without the lever)
+    mini_gpu::Buffer<std::uint8_t> narrow_storage_;
+    mini_gpu::Buffer<std::uint8_t> cold_storage_;
+    std::optional<unsigned> cold_loaded_;  // narrow expert image (empty without the lever)
     mini_gpu::Buffer<float> activations_, history_backup_;
     unsigned visit_first_ = 0U, visit_last_ = kLogicalVisits;   // set_visit_range (pair prefill stage)
     mini_gpu::Buffer<std::uint16_t> kv_backup_;

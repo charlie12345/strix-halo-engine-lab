@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <deque>
+#include <map>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -58,7 +59,8 @@ bool is_compact_q8_attention_tensor(std::string_view name) {
 MiniResidentWeightPlan MiniResidentWeightPlan::make(const MiniTextWeights& weights, weight::RoleStorage storage,
                                                     weight::RowPitchRule rule, bool narrow_experts,
                                                     const weight::LowbitPack* pack, bool keep_bf16,
-                                                    weight::microscaled::Nvfp4ScaleSearch narrow_policy, bool sp3_experts) {
+                                                    weight::microscaled::Nvfp4ScaleSearch narrow_policy, bool sp3_experts,
+                                                    unsigned cold_layers) {
     if (narrow_experts && sp3_experts)
         throw std::invalid_argument("Inkling 2 Mini: select one expert repack");
     const auto stored = [](weight::FormatId format) {
@@ -80,6 +82,16 @@ MiniResidentWeightPlan MiniResidentWeightPlan::make(const MiniTextWeights& weigh
         throw std::invalid_argument("invalid Inkling 2 Mini expert weight policy");
     plan.narrow_policy_ = narrow_policy;
     plan.sp3_experts_ = sp3_experts;
+    if (cold_layers == 1U || cold_layers > kPhysicalLayers || (cold_layers && (narrow_experts || sp3_experts)))
+        throw std::invalid_argument("Inkling cold weights require at least two checkpoint-format expert layers");
+    std::map<std::string, unsigned, std::less<>> cold_tensors;
+    std::array<std::vector<weight::ResidentSlicePlan::NamedTensor>, kPhysicalLayers> cold;
+    for (unsigned layer = kPhysicalLayers - cold_layers; layer < kPhysicalLayers; ++layer)
+        for (const auto projection : kProjections) {
+            auto names = mini_expert_slab_names(layer, projection);
+            cold_tensors.emplace(std::move(names.codes), layer);
+            cold_tensors.emplace(std::move(names.block_scales), layer);
+        }
     std::set<std::string, std::less<>> narrowed_tensors;
     if (narrow_experts || sp3_experts)
         for (unsigned layer = 0; layer < kPhysicalLayers; ++layer)
@@ -96,6 +108,10 @@ MiniResidentWeightPlan MiniResidentWeightPlan::make(const MiniTextWeights& weigh
     for (const auto& spec : schema) {
         if (!spec.resident || narrowed_tensors.contains(spec.name)) continue;
         const auto name = std::string_view(spec.name).substr(kMiniTextTensorPrefix.size());
+        if (const auto it = cold_tensors.find(spec.name); it != cold_tensors.end()) {
+            cold[it->second].push_back({name, weights.find(spec.name)});
+            continue;
+        }
         // The output gate has no tagged role: it takes the policy's gate storage when one is named (else, as before, the
         // attention-only Q8_0 row's).
         const bool gate = storage.gate != weight::kBf16WeightStorage && is_attention_gate_tensor(name);
@@ -129,6 +145,11 @@ MiniResidentWeightPlan MiniResidentWeightPlan::make(const MiniTextWeights& weigh
     }
     if (pack) mini_require_calibrated_pack_matrix_count(plan.prepacked_, expected_prepacked);
     plan.slices_ = weight::ResidentSlicePlan::make(std::move(tensors), kAlignment);
+    for (unsigned layer = kPhysicalLayers - cold_layers; layer < kPhysicalLayers; ++layer) {
+        auto slices = weight::ResidentSlicePlan::make(std::move(cold[layer]), kAlignment);
+        plan.cold_bytes_ = std::max(plan.cold_bytes_, slices.bytes());
+        plan.cold_layers_[layer].emplace(std::move(slices));
+    }
     for (unsigned layer = 0; layer < kPhysicalLayers; ++layer)
         for (unsigned i = 0; i < kProjections.size(); ++i)
             check(weights.expert_layer(layer, kProjections[i], plan.slabs_[layer][i]));
@@ -184,7 +205,8 @@ weight::Status MiniResidentWeightPlan::stage_narrow(unsigned physical, MiniExper
 
 MiniResidentWeights MiniResidentWeights::bind(const MiniResidentWeightPlan& plan,
                                               std::span<const std::uint8_t> storage,
-                                              const MiniReadControllerBits& read_controller_bits) {
+                                              const MiniReadControllerBits& read_controller_bits,
+                                              std::span<const std::uint8_t> cold_storage) {
     MiniResidentWeights bound(weight::ResidentSlices::bind(plan.slices_, storage));
     bound.narrow_ = plan.narrow_experts_;
     bound.sp3_ = plan.sp3_experts_;
@@ -217,13 +239,17 @@ MiniResidentWeights MiniResidentWeights::bind(const MiniResidentWeightPlan& plan
             attention.relative_gain = bound.bf16(prefix + "attn.rel_l2_clip.scale").data();
         }
         if (plan.replaces_experts(layer)) continue;
+        std::optional<weight::ResidentSlices> cold;
+        if (const auto& slices = plan.cold_layer(layer); slices)
+            cold.emplace(weight::ResidentSlices::bind(*slices, cold_storage));
+        const auto& expert_slices = cold ? *cold : bound.slices_;
         for (unsigned i = 0; i < kProjections.size(); ++i) {
             const auto projection = kProjections[i];
             const auto names = mini_expert_slab_names(layer, projection);
             const auto codes = std::string_view(names.codes).substr(kMiniTextTensorPrefix.size());
             const auto scales = std::string_view(names.block_scales).substr(kMiniTextTensorPrefix.size());
             std::array<weight::microscaled::PackedMatrix, kExperts> matrices;
-            check(bound.slices_.bind_expert_slab(plan.slabs_[layer][i], codes, scales, matrices));
+            check(expert_slices.bind_expert_slab(plan.slabs_[layer][i], codes, scales, matrices));
             for (unsigned expert = 0; expert < kExperts; ++expert) {
                 auto& pair = bound.experts_[layer * kExperts + expert];
                 (projection == MiniExpertProjection::gate_up ? pair.gate_up : pair.down) = matrices[expert];

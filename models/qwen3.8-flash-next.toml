@@ -104,6 +104,10 @@ index_projection = "bf16"
 dense = "q8_0"
 experts = ["q4_k", "q5_k", "q5_1", "q8_0"]
 
+[residency]
+drop_draft_below_mib = 6144
+veto_slot_loss_permille = 100
+
 [drafter]
 kind = "model"
 arms = ["mtp", "lookup"]

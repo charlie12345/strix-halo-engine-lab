@@ -61,7 +61,7 @@ public:
         const MiniTextWeights& weights, weight::RoleStorage storage = {}, weight::RowPitchRule rule = {},
         bool narrow_experts = false, const weight::LowbitPack* pack = nullptr, bool keep_bf16 = false,
         weight::microscaled::Nvfp4ScaleSearch narrow_policy = weight::microscaled::Nvfp4ScaleSearch::mse_radius2,
-        bool sp3_experts = false);
+        bool sp3_experts = false, unsigned cold_layers = 0U);
     [[nodiscard]] unsigned prepacked() const noexcept { return prepacked_; }
     [[nodiscard]] const weight::ResidentSlicePlan& slices() const { return slices_; }
     [[nodiscard]] std::size_t bytes() const { return slices_.bytes(); }
@@ -95,6 +95,8 @@ public:
                                               weight::microscaled::Nvfp4Slab& slab, unsigned threads = 0U,
                                               std::istream* cached = nullptr, std::ostream* output = nullptr,
                                               weight::Digest256* fingerprint = nullptr) const;
+    [[nodiscard]] std::size_t cold_bytes() const { return cold_bytes_; }
+    [[nodiscard]] const auto& cold_layer(unsigned layer) const { return cold_layers_.at(layer); }
 
 private:
     friend class MiniResidentWeights;
@@ -107,6 +109,8 @@ private:
     weight::microscaled::Nvfp4ScaleSearch narrow_policy_ = weight::microscaled::Nvfp4ScaleSearch::mse_radius2;
     std::array<std::array<NarrowRange, 2>, kPhysicalLayers> narrow_ranges_{};
     std::size_t narrow_bytes_ = 0;
+    std::array<std::optional<weight::ResidentSlicePlan>, kPhysicalLayers> cold_layers_;
+    std::size_t cold_bytes_ = 0;
 };
 
 // Name prefix of the compact copy of a role kept beside its BF16 rows.
@@ -118,7 +122,8 @@ class MiniResidentWeights {
 public:
     [[nodiscard]] static MiniResidentWeights bind(const MiniResidentWeightPlan& plan,
                                                   std::span<const std::uint8_t> storage,
-                                                  const MiniReadControllerBits& read_controller_bits = {});
+                                                  const MiniReadControllerBits& read_controller_bits = {},
+                                                  std::span<const std::uint8_t> cold_storage = {});
     [[nodiscard]] std::span<const std::uint16_t> bf16(std::string_view name) const;
     [[nodiscard]] weight::ResidentBf16Rows bf16_rows(std::string_view name) const;
     [[nodiscard]] std::span<const float> f32(std::string_view name) const;

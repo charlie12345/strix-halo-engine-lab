@@ -146,6 +146,10 @@ inline constexpr std::string_view weights_pack = "Qwen3.8-Flash-Next-UD-Q4_K_XL-
 inline constexpr std::string_view levers = "fast";
 } // namespace turbo
 } // namespace presets
+namespace residency {
+inline constexpr std::int64_t drop_draft_below_mib = 6144;
+inline constexpr std::int64_t veto_slot_loss_permille = 100;
+} // namespace residency
 namespace rope {
 inline constexpr std::int64_t dimension = 64;
 inline constexpr bool interleaved = true;

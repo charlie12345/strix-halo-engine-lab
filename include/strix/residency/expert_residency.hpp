@@ -33,6 +33,10 @@ struct Options {
     bool host_check = true;
     bool mode_explicit = false;
     std::optional<std::uint64_t> promotion_budget_bytes;  // strict post-seed cap per step, 0 = seed only
+    bool unified_memory = false;
+    std::uint64_t async_buffer_bytes = 0;  // per buffer on host and device
+    std::uint64_t cold_storage_budget = 0;  // permitted file-backed weight demand
+    bool protect_draft_residency = false;
 };
 
 // Consumes `--expert-residency auto|full|tiered`, `--vram-budget-gib N` (decimal ok, > 0), and
@@ -70,6 +74,7 @@ bool allocation_fits(std::uint64_t budget, std::uint64_t initial_free, std::uint
                      std::uint64_t bytes);
 struct HostBytes {
     std::uint64_t available = 0;
+    std::uint64_t cold_storage = 0;
 };
 
 struct Decision {
@@ -85,6 +90,9 @@ struct Decision {
     std::uint64_t cap = 0;
     std::string cap_source = "card";
     std::optional<std::uint64_t> promotion_budget_bytes;
+    std::uint64_t async_buffer_bytes = 0;
+    std::uint64_t cold_storage_bytes = 0;
+    std::string draft_veto;
 };
 
 // Resolve the engine allowance: the explicit residency budget limits this engine; the device profile caps

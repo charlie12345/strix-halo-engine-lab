@@ -1,3 +1,4 @@
+#include "strix/cuda/promotion_device.hpp"
 // Tiered expert residency, CUDA side. See include/strix/cuda/tiered_experts.hpp for the protocol.
 #include "strix/cuda/tiered_experts.hpp"
 #include "strix/env_flags.hpp"
@@ -354,6 +355,73 @@ void TierWorker::loop() {
         ex_.done().store(seq, std::memory_order_release);
         idle_since = clock::now();
     }
+}
+
+namespace {
+
+__global__ void publish_slot_kernel(std::int32_t* table, std::uint32_t evict,
+                                    std::uint32_t expert, std::int32_t slot) {
+    if (evict != residency::Move::kNone) table[evict] = -1;
+    table[expert] = slot;
+}
+
+}  // namespace
+
+void publish_slot(std::int32_t* table, const residency::Move& move, cudaStream_t stream) {
+    publish_slot_kernel<<<1, 1, 0, stream>>>(table, move.evict, move.expert, static_cast<std::int32_t>(move.slot));
+    ck(cudaGetLastError(), "publish expert slot");
+}
+
+PromotionCopies::PromotionCopies(std::size_t bytes) : bytes_(bytes) {
+    try {
+        ck(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "promotion stream");
+        for (auto& pair : pairs_) {
+            require_budget(bytes, "expert promotion staging");
+            ck(cudaMalloc(reinterpret_cast<void**>(&pair.device), bytes), "promotion device staging");
+            ck(cudaMallocHost(reinterpret_cast<void**>(&pair.host), bytes), "promotion pinned staging");
+            ck(cudaEventCreateWithFlags(&pair.ready, cudaEventDisableTiming), "promotion copy event");
+        }
+    } catch (...) {
+        release();
+        throw;
+    }
+}
+
+PromotionCopies::~PromotionCopies() { release(); }
+
+void PromotionCopies::release() noexcept {
+    drain();
+    for (auto& pair : pairs_) {
+        if (pair.ready) cudaEventDestroy(pair.ready);
+        if (pair.host) cudaFreeHost(pair.host);
+        if (pair.device) cudaFree(pair.device);
+    }
+    if (stream_) cudaStreamDestroy(stream_);
+}
+
+std::span<std::byte> PromotionCopies::host_buffer(std::size_t index) {
+    return {pairs_.at(index).host, bytes_};
+}
+
+void PromotionCopies::upload(std::size_t index, std::size_t bytes) {
+    const auto& pair = pairs_.at(index);
+    ck(cudaMemcpyAsync(pair.device, pair.host, bytes, cudaMemcpyHostToDevice, stream_), "promotion upload");
+    ck(cudaEventRecord(pair.ready, stream_), "record promotion copy event");
+}
+
+residency::CopyState PromotionCopies::query(std::size_t index) {
+    const auto status = cudaEventQuery(pairs_.at(index).ready);
+    if (status == cudaSuccess) return residency::CopyState::ready;
+    if (status == cudaErrorNotReady) return residency::CopyState::copying;
+    drain();
+    // CUDA asynchronous errors may invalidate the context. Report the error
+    // before any live slot or table can be touched.
+    ck(status, "query promotion copy event");
+    return residency::CopyState::failed;
+}
+
+void PromotionCopies::drain() noexcept {
+    if (stream_) (void)cudaStreamSynchronize(stream_);
 }
 
 }  // namespace strix::cuda::tiered

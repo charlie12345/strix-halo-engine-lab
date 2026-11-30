@@ -223,10 +223,12 @@ public:
     MiniResidentBackend(const MiniResidentWeights& weights, unsigned max_rows, mini_gpu::Stream stream,
                         bool packed_decode = false, bool step_graphs = default_step_graphs, bool cohort_rows = false,
                         core::LowBitArithmetic lowbit_arithmetic = kMiniLowBitArithmetic,
-                        unsigned verify_limit = kMiniMaxVerifyRows)
+                        unsigned verify_limit = kMiniMaxVerifyRows,
+                        std::function<void(unsigned)> cold_load = {})
+
         : weights_(weights), stream_(stream), max_rows_(checked_chunk_rows(max_rows)), packed_decode_(packed_decode),
           cohort_rows_(mini_packed_cohort_rows(kBackendHip, packed_decode, cohort_rows)),
-          lowbit_arithmetic_(lowbit_arithmetic), step_graphs_(step_graphs),
+          lowbit_arithmetic_(lowbit_arithmetic), step_graphs_(step_graphs), cold_load_(std::move(cold_load)),
           tiles_(moe_core::device_grouped::tile_bound(max_rows_, kExpertsPerToken, kExperts, Moe::rows_per_tile)),
           controller_(std::max(mini_controller_elements(max_rows_), kMiniStepControllerElements)), attention_(attention_elements(max_rows_)),
 #if defined(__HIPCC__)
@@ -1521,6 +1523,7 @@ public:
 private:
     template <class Tail>
     void moe_with(LayerVisit visit, MiniConstRows input, MiniMutableRows output, const Tail& tail) {
+        if (cold_load_) cold_load_(visit.physical_layer);
         namespace route = moe_core::device_grouped;
         const auto rows = rows_of(input);
         const auto count = route::tile_bound(rows, kExpertsPerToken, kExperts, Moe::rows_per_tile);
@@ -1974,6 +1977,7 @@ private:
 #endif
     core::LowBitArithmetic lowbit_arithmetic_;
     bool step_graphs_;
+    std::function<void(unsigned)> cold_load_;
     unsigned route_flag_rows_ = 1U;
     std::vector<unsigned> host_flags_;  // host copy of the route / attention status words of the last call
     unsigned chunk_rows_ = 0U;

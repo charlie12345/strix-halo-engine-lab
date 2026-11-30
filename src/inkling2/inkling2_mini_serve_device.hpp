@@ -34,7 +34,7 @@ inline constexpr bool kServeHip = false;
 
 inline MiniServeCohort make_mini_device_cohort(
     const MiniServeOptions& opt, const device::MemoryBudget& budget, std::string_view backend,
-    unsigned row_limit = std::numeric_limits<unsigned>::max()) {
+    unsigned row_limit = std::numeric_limits<unsigned>::max(), unsigned cold_layers = 0U) {
     // Packed rows preserve the same arithmetic when a logical round is divided into different passes.
     const bool packed_decode =
         mini_served_packed_decode(kServeHip, opt.served_cli_route, opt.packed_decode_flag, opt.grouped_decode_flag);
@@ -146,7 +146,7 @@ inline MiniServeCohort make_mini_device_cohort(
                 weights.roles(), tape_rows, draft_taps, rows, route ? opt.prefill_tail : 0U,
                 opt.experts_nvfp4, opt.controller_one_plane, route, lowbit, slot_cap,
                 wants_windows && mini_verify_limit(packed_decode) == kMiniWideVerifyRows,
-                kServeHip && packed_decode, mini_kv_form(opt.kv), opt.kv_host_tail_rows, opt.experts_sp3);
+                kServeHip && packed_decode, mini_kv_form(opt.kv), opt.kv_host_tail_rows, opt.experts_sp3, cold_layers);
             if (!mini_decode_only_pack_route_ok(calibrated, decode_only_pack, decoder->prefill_emits_first())) {
                 if (weight_selection.per_request)
                     throw std::runtime_error("request weight residency requires the admitted emits-first route");
@@ -181,7 +181,7 @@ inline MiniServeCohort make_mini_device_cohort(
             // Verify window programs for the staged windows: the command line's rule (on by default,
             // STRIX_INKLING_WINDOW_PROGRAMS=0 turns them off) and its proven levers (identity fixture q52r: EXACT levers only), so a served window runs the command
             // line's window arithmetic and wall.
-            window_programs = windows && !opt.kv.changes_output() && opt.kv_host_tail_rows == 0U &&
+            window_programs = cold_layers == 0U && windows && !opt.kv.changes_output() && opt.kv_host_tail_rows == 0U &&
                               mini_window_programs_requested();
             // The fold the backend runs (levers), not the request: CUDA declines the default-on fold.
             if (window_programs && !mini_window_programs_proven(opt.combine_image, levers.prepared_round_fold,

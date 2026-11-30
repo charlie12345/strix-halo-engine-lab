@@ -45,6 +45,8 @@
 #include "strix/cuda/core/nvfp4_a8_cuda.hpp"
 #include "strix/gguf_reader.hpp"
 #include "qwen_tier_adapter.hpp"
+#include "strix/model_data/qwen3_8_flash_next.hpp"
+#include "strix/residency/hybrid_budget.hpp"
 #include <filesystem>
 #include "strix/cuda/vram_guard.hpp"
 #include "strix/qwen_weight_packs.hpp"
@@ -1301,6 +1303,8 @@ ResidencyPlan plan_residency(const Config& config) {
     // ONE budget resolver: the bound device profile's cap (strix/device/budget.hpp, the same route_budget the server's
     // admission view uses) is an input of the residency plan; an explicit tighter --vram-budget-gib still wins.
     r.options = config.residency;
+    r.options.unified_memory = bound.visible.integrated;
+    if (config.diagnostic_bf16_mtp) r.options.protect_draft_residency = false;
     r.options.device_cap = strix::device::route_budget(bound, {}).device_bytes;
     ck(cudaSetDevice(bound.visible.ordinal), "set device");
     auto& m = r.model;
@@ -1344,7 +1348,7 @@ ResidencyPlan plan_residency(const Config& config) {
     std::size_t free_bytes = 0, total_bytes = 0;
     ck(cudaMemGetInfo(&free_bytes, &total_bytes), "memory info");
     r.card = {total_bytes, free_bytes};
-    r.host.available = host_available_bytes();
+    r.host = {host_available_bytes(), r.options.cold_storage_budget};
     auto& s = r.session;
     s.per_position = (12ULL + (mtp ? 1ULL : 0ULL)) * (2048 + 256);
     s.per_group = (12ULL + (mtp ? 1ULL : 0ULL)) * 128 * 4;
@@ -1362,7 +1366,20 @@ ResidencyPlan plan_residency(const Config& config) {
         return qsa::workspace_bytes(std::min(full_rows, 1024U), positions) +
             std::uint64_t{positions} * qsa::kRotaryPairs * sizeof(qsa::RopeTable);
     };
-    r.decision = strix::residency::resolve(r.options, m, r.card, s, r.host);
+    namespace rb = strix::residency;
+    namespace data = strix::model_data::qwen3_8_flash_next::residency;
+    const rb::HybridBudgetRule draft_rule{std::uint64_t{data::drop_draft_below_mib} << 20U,
+                                          data::veto_slot_loss_permille};
+    const auto without_draft = [&](rb::SessionBytes session) {
+        session.per_position -= 2048 + 256;
+        session.per_group -= 128 * 4;
+        if (config.decode) session.fixed -= kWide * 2;
+        return session;
+    };
+    const auto resolve = [&](const rb::Options& options) {
+        return rb::resolve_with_draft(options, m, r.card, r.host, s, mtp ? without_draft(s) : s, draft_rule);
+    };
+    r.decision = resolve(r.options);
     if (r.decision.mode == strix::residency::Mode::tiered) {
         // the tiered route runs blocks of the exchange's rows: its scratch is smaller, so the pool is re-sized with it
         s.scratch = scratch_estimate(kTierRows);
@@ -1373,7 +1390,12 @@ ResidencyPlan plan_residency(const Config& config) {
         r.block_rows = kTierRows;
         auto forced = r.options;
         forced.mode = strix::residency::Mode::tiered;
-        r.decision = strix::residency::resolve(forced, m, r.card, s, r.host);
+        r.decision = resolve(forced);
+    }
+    if (!r.decision.draft_veto.empty()) {
+        m.core -= m.mtp_head;
+        m.mtp_head = 0;
+        s = without_draft(s);
     }
     auto json = strix::residency::decision_json(r.decision);
     if (!json.empty() && json.back() == '}') json.pop_back();
@@ -1426,6 +1448,10 @@ Prefill::Prefill(const Config& config) : impl_(std::make_unique<Impl>()) {
     // the card keeps a slot pool of the hot ones, blocks are capped to the exchange's rows, the position limit may shrink.
     m.plan = plan_residency(m.cfg);
     if (!m.plan.decision.ok) throw std::runtime_error("expert residency: " + m.plan.decision.error);
+    if (!m.plan.decision.draft_veto.empty()) {
+        m.cfg.mtp_sidecar_gguf.clear();
+        m.cfg.draft_vocab.clear();
+    }
     const tiered::AllocationBudget budget(m.plan.card.free, m.plan.decision.budget);
     if (m.plan.decision.mode == strix::residency::Mode::tiered) {
         if (m.route_policy.enabled)
@@ -2463,6 +2489,8 @@ std::uint64_t cohort_high(const std::vector<CohortRows>& cohort) {
 
 std::vector<StepResult> Prefill::verify_cohort(const std::vector<CohortRows>& cohort, bool want_logits) {
     auto& m = *impl_;
+    // A replay bypasses the host launcher's slot check.
+    if (m.tier) m.tier->require_promotion_health();
     if (cohort.size() > 1U) qwen_route::require_composition(m.route_policy.enabled, qwen_route::Composition::cohort);
     if (m.use_graphs) qwen_route::require_composition(m.route_policy.enabled, qwen_route::Composition::graphs);
     if (!m.cfg.decode) throw std::logic_error("step() needs Config::decode");
@@ -2980,6 +3008,7 @@ GraphCounters Prefill::graph_counters() const {
     return GraphCounters{m.graphs.size(), m.graph_cap, m.graph_captures, m.graph_replays, m.graph_evictions, m.eager_windows};
 }
 
+bool Prefill::has_mtp() const { return !impl_->cfg.mtp_sidecar_gguf.empty(); }
 std::uint32_t Prefill::max_positions() const { return impl_->cfg.max_positions; }
 
 std::string Prefill::draft_stats() const {

@@ -3,6 +3,8 @@ if(TARGET strix_residency)
     return()
 endif()
 add_library(strix_residency STATIC
+    ${CMAKE_CURRENT_LIST_DIR}/../src/residency/async_refill.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/../src/residency/hybrid_budget.cpp
     ${CMAKE_CURRENT_LIST_DIR}/../src/residency/direct_read.cpp
     ${CMAKE_CURRENT_LIST_DIR}/../src/residency/expert_residency.cpp)
 target_include_directories(strix_residency PUBLIC ${CMAKE_CURRENT_LIST_DIR}/../include)
@@ -18,6 +20,12 @@ if(COMMAND strix_target_warnings)
     strix_target_warnings(strix_residency)
 endif()
 if(BUILD_TESTING)
+    add_executable(strix-async-refill-tests ${CMAKE_CURRENT_LIST_DIR}/../tests/async_refill_tests.cpp)
+    target_link_libraries(strix-async-refill-tests PRIVATE strix_residency)
+    if(COMMAND strix_target_warnings)
+        strix_target_warnings(strix-async-refill-tests)
+    endif()
+    add_test(NAME strix-async-refill-tests COMMAND strix-async-refill-tests)
     add_executable(strix-expert-residency-tests ${CMAKE_CURRENT_LIST_DIR}/../tests/expert_residency_tests.cpp)
     target_link_libraries(strix-expert-residency-tests PRIVATE strix_residency)
     if(COMMAND strix_target_warnings)

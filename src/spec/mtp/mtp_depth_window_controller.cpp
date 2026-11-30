@@ -1,5 +1,6 @@
 #include "strix/spec/mtp/mtp_depth_window_controller.hpp"
 #include "strix/spec/verify/prefix_acceptance.hpp"
+#include "strix/spec/window_rate.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -45,16 +46,16 @@ double MtpDepthWindowController::acceptance(std::size_t k,float p) const {
     const auto b=bin(p);return (accepted_[k][b]+2*p)/(tested_[k][b]+2);
 }
 double MtpDepthWindowController::expected(std::uint32_t rows,std::span<const float> p,bool lookahead) const {
-    double sum=1,run=1;
+    spec::WindowExpectation<double> estimate;
     for(std::size_t k=0;k+1<rows && k<7;++k) {
         double a=0;
         if(k<external_first_ && k<p.size())a=acceptance(k,p[k]);
         else if(k>=external_first_ && k-external_first_<external_.size())a=external_[k-external_first_];
         else if(lookahead)a=prior_[k];
         else break;
-        run*=a;sum+=run;
+        estimate.extend(a);
     }
-    return sum;
+    return estimate.tokens;
 }
 double MtpDepthWindowController::cost(const Owner& o,std::size_t filled) const {
     const auto& c=o.residual[std::min<std::size_t>(filled,o.rows-1U)];
@@ -159,11 +160,12 @@ std::uint32_t MtpDepthWindowController::plan_depth(std::uint32_t max_depth) {
     if(plans_%64U==0U)return max_depth;
     bool draft_known=false;
     for(std::size_t n=1;n<draft_.size();++n)draft_known=draft_known || draft_[n].samples();
-    double a[7];
-    for(std::size_t k=0;k<7;++k) {
-        double t=0,acc=0;
-        for(std::size_t b=0;b<10;++b){t+=tested_[k][b];acc+=accepted_[k][b];}
-        a[k]=t>=8?acc/t:prior_[k];
+    spec::WindowExpectation<double> estimate;
+    std::array<double,8> expected{};
+    for(std::size_t k=0;k<max_depth;++k) {
+        const auto stats=depth_acceptance(k);
+        estimate.extend(stats.tested>=8?stats.accepted/stats.tested:prior_[k]);
+        expected[k+1]=estimate.tokens;
     }
     std::uint32_t best_d=max_depth,missing=0;double best=0;
     for(std::uint32_t d=max_depth;d>=1;--d) {
@@ -174,9 +176,8 @@ std::uint32_t MtpDepthWindowController::plan_depth(std::uint32_t max_depth) {
             if(!missing && explored_[d]<4U)missing=d;
             continue;
         }
-        double sum=1,run=1;for(std::uint32_t k=0;k<d;++k){run*=a[k];sum+=run;}
         const double ms=cell.value()+(draft_known?draft_[d].value():0.0);
-        if(ms>0 && sum/ms>best){best=sum/ms;best_d=d;}
+        if(ms>0 && expected[d]/ms>best){best=expected[d]/ms;best_d=d;}
     }
     if(missing){++explored_[missing];return missing;}
     return best_d;
@@ -192,11 +193,23 @@ std::vector<MtpDepthWindowController::CostStats> MtpDepthWindowController::draft
     for(std::uint32_t n=1;n<=7;++n)if(draft_[n].samples())out.push_back({0,n,draft_[n].samples(),draft_[n].value()});
     return out;
 }
+MtpDepthWindowController::AcceptanceStats MtpDepthWindowController::depth_acceptance(std::size_t depth_index) const {
+    const auto& tested = tested_.at(depth_index);
+    const auto& accepted = accepted_.at(depth_index);
+    AcceptanceStats out;
+    for (std::size_t b = 0; b < tested.size(); ++b) {
+        out.tested += tested[b];
+        out.accepted += accepted[b];
+    }
+    return out;
+}
 bool mtp_depth_controller_enabled() noexcept {
     const char* v=std::getenv("STRIX_MTP_CONTROLLER");return v && std::string_view(v)=="depth";
 }
 const char* mtp_depth_domain() {
-    const char* v=std::getenv("STRIX_MTP_DOMAIN");if(!v || !*v)return "general";
+    const char* v=std::getenv("STRIX_MTP_DOMAIN");
+    if(!v || !*v)v=std::getenv("STRIX_SPEC_CONTENT");
+    if(!v || !*v)return "general";
     const std::string_view d=v;
     require(d=="general" || d=="code" || d=="math" || d=="prose" || d=="copy",
             "MTP domain must be general, code, math, prose or copy");

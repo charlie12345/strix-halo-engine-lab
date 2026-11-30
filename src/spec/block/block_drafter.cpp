@@ -86,9 +86,10 @@ double BlockDrafter::chain_ms(std::uint32_t steps) const {
 
 void BlockDrafter::learn_chain_ms(std::uint32_t steps, double ms) {
     steps = std::clamp<std::uint32_t>(steps, 1, chain_steps_cap);
-    if (!(ms > 0.0)) return;
-    if (wall_n_[steps]++ > 0U) warm_sum_[steps] += ms;  // measured_chain_ms: the first wall of a depth is cold
-    if (!config_.fixed_costs) fold_chain_ms(steps, ms);  // fixed_costs: walls never price (seeds do)
+    if (!(ms > 0.0) || !std::isfinite(ms)) return;
+    const bool warm = wall_n_[steps]++ > 0U;
+    if (warm) warm_sum_[steps] += ms;
+    if (!config_.fixed_costs && (warm || !arbiter_.config().regime_acceptance)) fold_chain_ms(steps, ms);
 }
 
 void BlockDrafter::seed_chain_ms(std::uint32_t steps, double ms) {
@@ -113,8 +114,9 @@ void BlockDrafter::fold_chain_ms(std::uint32_t steps, double ms) {
         else if (hi <= chain_steps_cap && chain_w_[hi] > 0.0) o = hi;
         if (o) {
             const double s = (ms - chain_ms_[o]) / (double(steps) - double(o));
-            if (s > 0.01) {
-                step_ms_ = step_learned_ ? 0.5 * step_ms_ + 0.5 * s : s;
+            if (s > 0.01 || arbiter_.config().regime_acceptance) {
+                const double slope = std::max(s, 0.0);
+                step_ms_ = step_learned_ ? 0.5 * step_ms_ + 0.5 * slope : slope;
                 step_learned_ = true;
             }
             break;
@@ -124,6 +126,11 @@ void BlockDrafter::fold_chain_ms(std::uint32_t steps, double ms) {
     auto& w = chain_w_[steps];
     chain_ms_[steps] = w > 0.0 ? (chain_ms_[steps] * w + ms) / (w + 1.0) : ms;
     w = std::min(w + 1.0, 8.0);
+}
+
+static bool stops_at(std::uint32_t token, std::optional<std::uint32_t> eos,
+                     std::span<const std::uint32_t> stop_tokens) {
+    return token == eos || std::ranges::find(stop_tokens, token) != stop_tokens.end();
 }
 
 Block BlockDrafter::next(const StepParams& params, const PrelaunchFn* launch) {
@@ -154,6 +161,7 @@ Block BlockDrafter::next(const StepParams& params, const PrelaunchFn* launch) {
     in.context = params.context;
     in.force_lookup = config_.force_lookup;
     in.live_lanes = params.live_lanes;
+    in.content = params.content;
     b.decision = arbiter_.decide(in);
     const auto& d = b.decision;
     b.source = d.source;
@@ -211,6 +219,20 @@ Block BlockDrafter::next(const StepParams& params, const PrelaunchFn* launch) {
         b.ext = std::uint32_t(b.drafts.size());
         if (b.drafts.empty()) b.source = Source::serial;
         else take_runner_ups(b, 0, b.ext);
+    }
+    // If this linear proposal reaches a stop token, the target either
+    // diverges earlier or stops at that token. It needs the row that selects
+    // the stop, but never the rows that consume it or follow it.
+    if (launch == nullptr && params.tree_rows == 0 && (params.eos || !params.stop_tokens.empty())) {
+        const auto stop = std::ranges::find_if(b.drafts, [&](auto token) {
+            return stops_at(token, params.eos, params.stop_tokens);
+        });
+        const auto kept = static_cast<std::uint32_t>(stop - b.drafts.begin());
+        if (stop != b.drafts.end()) {
+            b.drafts.resize(kept);
+            b.copy = std::min(b.copy, kept);
+            b.ext = kept - b.copy;
+        }
     }
     if (b.source != Source::serial) place_siblings(b, params);
     return b;
@@ -359,11 +381,6 @@ void Block::tree_rows(std::uint32_t anchor, TreeRows& out) const {
     }
 }
 
-static bool stops_at(std::uint32_t token, std::optional<std::uint32_t> eos,
-                     std::span<const std::uint32_t> stop_tokens) {
-    return token == eos || std::ranges::find(stop_tokens, token) != stop_tokens.end();
-}
-
 static TreeAccept accept_tree_stops(const TreeRows& rows, std::span<const std::uint32_t> greedy,
                                     std::optional<std::uint32_t> eos, std::span<const std::uint32_t> stop_tokens) {
     if (greedy.size() != rows.tokens.size()) throw std::runtime_error("accept_tree: greedy rows != tree rows");
@@ -406,7 +423,8 @@ void BlockDrafter::observe(const Block& b, std::uint32_t accepted, double verify
     o.prefix_censored = censored && accepted < o.proposed;
     o.rows = b.rows();
     o.verify_ms = verify_ms;
-    o.draft_ms = b.source == Source::model ? b.draft_ms : 0.0;
+    o.draft_ms = b.draft_ms;
+    o.tree = b.siblings != 0;
     o.context = context;
     if (b.hybrid()) {
         ++hybrid_blocks;

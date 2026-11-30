@@ -93,9 +93,9 @@ double WindowController::pooled(std::uint32_t depth) const {
 }
 
 double WindowController::window_rate(std::uint32_t drafts, const std::array<double, block_size>& p) const {
-    double survival = 1.0, expected = 1.0;
-    for (std::uint32_t j = 0; j < drafts; ++j) survival *= p[j], expected += survival;
-    return expected / (costs_.draft + verify_cost(drafts + 1U) + costs_.extra);
+    spec::WindowExpectation<double> expected;
+    for (std::uint32_t j = 0; j < drafts; ++j) expected.extend(p[j]);
+    return expected.tokens / (costs_.draft + verify_cost(drafts + 1U) + costs_.extra);
 }
 
 bool WindowController::draft_next() {
@@ -103,11 +103,11 @@ bool WindowController::draft_next() {
     ++decisions_;
     const bool exploring = explore_every_ != 0U && decisions_ % explore_every_ == 0U;
     if (sweep_ < block_size) return true;  // the initial sweep drafts
-    std::array<double, block_size> p{};
-    for (std::uint32_t j = 0; j < block_size; ++j) p[j] = pooled(j);
-    double best = 0.0;
-    for (std::uint32_t k = 1; k <= block_size; ++k) best = std::max(best, window_rate(k, p));
-    const bool draft = best > 1.0 / verify_cost(1U);
+    std::array<double, block_size + 1U> cost{};
+    for (std::uint32_t k = 1; k <= block_size; ++k)
+        cost[k] = costs_.draft + verify_cost(k + 1U) + costs_.extra;
+    const bool draft = spec::best_window_rate(std::span<const double>(cost), 1U, block_size, 0U,
+        1.0 / verify_cost(1U), [&](std::uint32_t depth) { return pooled(depth); }) != 0U;
     if (exploring) {
         if (!draft) return true;  // single steps lead: try a drafted window
         explore_ = true;          // drafting leads: the next window size is the least measured
@@ -123,13 +123,11 @@ std::uint32_t WindowController::choose(const Draft& d) {
             if (costs_.samples[c + 1U] < costs_.samples[k + 1U]) k = c;
         return k;
     }
-    std::array<double, block_size> p{};
-    for (std::uint32_t j = 0; j < block_size; ++j) p[j] = probability(j, d.confidence[j]);
-    std::uint32_t best = 0;
-    double best_rate = window_rate(0U, p);
-    for (std::uint32_t k = 1; k <= block_size; ++k)
-        if (const double r = window_rate(k, p); r > best_rate) best_rate = r, best = k;
-    return best;
+    std::array<double, block_size + 1U> cost{};
+    for (std::uint32_t k = 0; k <= block_size; ++k)
+        cost[k] = costs_.draft + verify_cost(k + 1U) + costs_.extra;
+    return spec::best_window_rate(std::span<const double>(cost), 1U, block_size, 0U, 1.0 / cost[0],
+        [&](std::uint32_t depth) { return probability(depth, d.confidence[depth]); });
 }
 
 void WindowController::observe(const Draft& d, std::uint32_t verified, std::uint32_t accepted) {

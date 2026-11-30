@@ -27,6 +27,8 @@ public:
     [[nodiscard]] std::uint32_t plan_depth(std::uint32_t max_depth);
     [[nodiscard]] std::vector<CostStats> cost_stats() const;
     [[nodiscard]] std::vector<CostStats> draft_stats() const;
+    struct AcceptanceStats { double tested = 0, accepted = 0; };
+    [[nodiscard]] AcceptanceStats depth_acceptance(std::size_t depth_index) const;
 private:
     struct Owner {
         std::uint32_t rows=0;bool warmed=false;

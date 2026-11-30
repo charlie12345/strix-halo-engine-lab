@@ -9,6 +9,7 @@
 #include <iterator>
 #include <optional>
 #include <stdexcept>
+#include <string_view>
 
 namespace strix::spec {
 
@@ -46,6 +47,15 @@ std::uint64_t bin_edge(std::size_t b) {
 }
 // Identification of the K/V term against a seed table given for contexts [lo, hi): kappa in [s / (l - lo), s / (l - hi)],
 // condition (l - lo) / (l - hi) <= cond (ArbiterConfig::cost_fit_condition; 0 = no test).
+constexpr std::array<std::string_view, 5> content_names{"general", "code", "prose", "math", "copy"};
+
+DraftContent draft_content(std::string_view value) {
+    const auto found = std::ranges::find(content_names, value);
+    if (found == content_names.end())
+        throw std::invalid_argument("STRIX_SPEC_CONTENT expects general, code, prose, math or copy");
+    return static_cast<DraftContent>(found - content_names.begin() + 1);
+}
+
 bool kv_condition(double l, std::uint64_t lo, std::uint64_t hi, double cond) {
     if (!(cond > 0.0)) return true;
     if (hi == ~0ULL || !(l > double(hi))) return false;
@@ -88,7 +98,22 @@ Arbiter::Arbiter(ArbiterConfig config) : config_(std::move(config)) {
                                     "row_kv_ms_per_kpos in [0, 10], cost_fit_condition 0 or >= 1");
     if (!(config_.probe_loss >= 0.0 && config_.probe_loss < 1.0))
         throw std::invalid_argument("arbiter: probe_loss in [0, 1)");
-    if (config_.mode == ArbiterMode::ChanceWindow) config_.chance_window.validate(w.back());
+    if (config_.mode == ArbiterMode::ChanceWindow) {
+        config_.chance_window.validate(w.back());
+    } else {
+        if (const char* policy = std::getenv("STRIX_SPEC_ADAPTIVE_DEPTH"); policy && *policy) {
+            const std::string_view mode(policy);
+            if (mode != "regime" && mode != "off")
+                throw std::invalid_argument("STRIX_SPEC_ADAPTIVE_DEPTH expects off or regime");
+            config_.regime_acceptance = mode == "regime";
+        }
+        if (config_.regime_acceptance) {
+            if (const char* content = std::getenv("STRIX_SPEC_CONTENT"); content && *content)
+                config_.default_content = draft_content(content);
+            regime_models_.resize(content_names.size() * context_bins * 2U);
+            select_model_regime({});
+        }
+    }
     for (auto& c : cost_) { c.ms.assign(w.back() + 1, 0.0); c.weight.assign(w.back() + 1, 0.0); c.seed.assign(w.back() + 1, 0.0); }
 }
 
@@ -149,12 +174,42 @@ double Arbiter::known_ms(const Costs& c, std::uint32_t rows) const {
 }
 
 void Arbiter::seed_model_survival(std::span<const double> conditional, double weight) {
-    for (std::size_t d = 1; d <= conditional.size() && d <= max_proposal; ++d) {
-        const double p = std::clamp(conditional[d - 1], 0.0, 1.0);
-        auto& beta = model_[depth_class(std::uint32_t(d))];
-        beta.a += p * weight;
-        beta.b += (1.0 - p) * weight;
-    }
+    const auto seed = [&](Table& table) {
+        for (std::size_t d = 1; d <= conditional.size() && d <= max_proposal; ++d) {
+            const double p = std::clamp(conditional[d - 1], 0.0, 1.0);
+            auto& beta = table[depth_class(std::uint32_t(d))];
+            beta.a += p * weight;
+            beta.b += (1.0 - p) * weight;
+        }
+    };
+    if (regime_models_.empty()) seed(model_);
+    else for (auto& regime : regime_models_) seed(regime.table);
+}
+
+void Arbiter::select_model_regime(const StepInput& input) {
+    if (regime_models_.empty()) return;
+    const auto content = input.content == DraftContent::unspecified ? config_.default_content : input.content;
+    const auto name = static_cast<std::size_t>(content);
+    if (name == 0 || name > content_names.size())
+        throw std::invalid_argument("invalid speculative draft content");
+    const auto regime = ((name - 1U) * context_bins + context_bin(input.context)) * 2U +
+                        static_cast<std::size_t>(input.live_lanes > 1U);
+    if (model_regime_ == regime) return;
+    auto& previous = regime_models_[model_regime_];
+    previous.passes = model_passes_;
+    previous.last_pass = last_model_;
+    previous.last_frontier = last_frontier_;
+    model_regime_ = regime;
+    const auto& active = regime_models_[regime];
+    model_passes_ = active.passes;
+    last_model_ = active.last_pass;
+    last_frontier_ = active.last_frontier;
+    // The old regime's losses must not bar the new one.
+    if (last_ == Source::model) last_ = Source::serial;
+    model_barred_until_ = model_misses_ = 0;
+    last_black_box_ = episode_open_ = episode_pass_ = false;
+    episode_loss_ms_ = -1.0;
+    cycle_net_ms_ = cycle_priced_ms_ = cycle_passes_ = 0.0;
 }
 
 // Seeded cost model at the live context (ArbiterConfig::cost_fit): the seeds were tabled at one context (or are a work
@@ -370,7 +425,7 @@ double Arbiter::table_ms(std::uint32_t rows, std::uint64_t context) const {
 }
 
 double Arbiter::survival(Source source, std::uint32_t bucket, std::uint32_t depth) const {
-    const auto& table = source == Source::lookup ? lookup_[std::min(bucket, lookup_buckets - 1)] : model_;
+    const auto& table = source == Source::lookup ? lookup_[std::min(bucket, lookup_buckets - 1)] : model_table();
     const auto& prior = source == Source::lookup ? config_.lookup_prior : config_.model_prior;
     const auto& beta = table[source == Source::lookup ? lookup_class(bucket, depth) : depth_class(depth)];
     return (beta.a + prior[0]) / (beta.a + beta.b + prior[0] + prior[1]);
@@ -381,7 +436,7 @@ double Arbiter::survival(Source source, std::uint32_t bucket, std::uint32_t dept
 // depth j, and B_j is non-increasing. Bounding every factor separately compounds prior and SD per depth (a perfect
 // 15-candidate bucket would predict ~4.4 of 8 tokens); a depth no proposal has reached adds nothing.
 double Arbiter::expected(Source source, std::uint32_t bucket, std::uint32_t k, std::span<double> prefix) const {
-    const auto& table = source == Source::lookup ? lookup_[std::min(bucket, lookup_buckets - 1)] : model_;
+    const auto& table = source == Source::lookup ? lookup_[std::min(bucket, lookup_buckets - 1)] : model_table();
     const auto& prior = source == Source::lookup ? config_.lookup_prior : config_.model_prior;
     const double z = source == Source::lookup ? config_.lookup_sd : config_.model_sd;
     // Continuation (ArbiterConfig::model_continuation): the prior mean of S_j follows the shallower bounds geometrically.
@@ -510,6 +565,7 @@ Decision Arbiter::decide(const StepInput& step) {
         return {Source::serial, 0, 1, false, 1.0, verify_ms(1, input.context), false};
     }
     if (config_.mode == ArbiterMode::ChanceWindow) return decide_chance_window(input);
+    select_model_regime(input);
     // Priced decisions (frozen prices with the cycle stop-loss or the priced exploration): the model arm may be bought
     // only at a frozen price. A black-box drafter's pass wall is live (the engine's estimate), so it prices the arm only
     // when the caller declares it frozen (StepInput::model_pass_frozen); otherwise the arm is scored from the per-depth
@@ -587,7 +643,7 @@ Decision Arbiter::decide(const StepInput& step) {
     const bool priced_explore = config_.priced_exploration && !config_.learn_costs && !black_box && model_n > 0;
     const double weight = std::max(config_.frontier_evidence, config_.model_prior[0] + config_.model_prior[1]);
     const auto evidence = [&](std::uint32_t depth) {
-        const auto& beta = model_[depth_class(depth)];
+        const auto& beta = model_table()[depth_class(depth)];
         return beta.a + beta.b;
     };
     // Priced decisions (frozen prices: learn_costs = false with the cycle stop-loss or the priced exploration): a barred
@@ -674,7 +730,7 @@ Decision Arbiter::decide(const StepInput& step) {
     // (ArbiterConfig::frontier_every); otherwise a first-row miss on the first probe pins it at k = 1 (see the config).
     if (!priced_explore && d.source == Source::model && !black_box && config_.frontier_every > 0 && d.k < model_n &&
         passes_ >= last_frontier_ + config_.frontier_every) {
-        const auto& next = model_[depth_class(d.k + 1)];
+        const auto& next = model_table()[depth_class(d.k + 1)];
         const auto k = d.k + 1;
         const auto rows = physical(k + 1);
         if (next.a + next.b < config_.frontier_evidence && rows != 0 && rows <= input.max_rows) {
@@ -775,7 +831,7 @@ void Arbiter::decay(double tokens) {
     for (auto& table : lookup_)
         for (auto& beta : table) { beta.a *= f; beta.b *= f; }
     for (auto& e : lookup_evidence_) e *= f;
-    for (auto& beta : model_) { beta.a *= f; beta.b *= f; }
+    for (auto& beta : model_table()) { beta.a *= f; beta.b *= f; }
 }
 
 void Arbiter::learn(Table& table, const Outcome& outcome) {
@@ -816,7 +872,7 @@ void Arbiter::observe(const Outcome& o, std::span<const std::uint32_t> emitted) 
                                                                      episode_rate_ - (o.verify_ms + o.draft_ms));
     episode_pass_ = false;
     if (adaptive && o.source == Source::model) {
-        learn(model_, o);
+        learn(model_table(), o);
         last_model_ = passes_;
         ++model_passes_;
         // Retreat only for a per-depth drafter: a black-box drafter's measured rate already prices its misses
@@ -905,14 +961,16 @@ void SpecStats::record(const Outcome& o, std::uint32_t emitted_this_pass) {
     if (rows_passes[o.rows] == 0) rows_first_ms[o.rows] = o.verify_ms;
     ++rows_passes[o.rows];
     rows_ms[o.rows] += o.verify_ms;
-    if (warm_passes.size() <= o.rows) {
-        warm_passes.resize(o.rows + 1, 0);
-        warm_sum_ms.resize(o.rows + 1, 0.0);
-        warm_first_ms.resize(o.rows + 1, 0.0);
+    if (!o.tree) {
+        if (warm_passes.size() <= o.rows) {
+            warm_passes.resize(o.rows + 1, 0);
+            warm_sum_ms.resize(o.rows + 1, 0.0);
+            warm_first_ms.resize(o.rows + 1, 0.0);
+        }
+        if (warm_passes[o.rows] == 0) warm_first_ms[o.rows] = o.verify_ms;
+        ++warm_passes[o.rows];
+        warm_sum_ms[o.rows] += o.verify_ms;
     }
-    if (warm_passes[o.rows] == 0) warm_first_ms[o.rows] = o.verify_ms;
-    ++warm_passes[o.rows];
-    warm_sum_ms[o.rows] += o.verify_ms;
     draft_ms += o.draft_ms;
 }
 

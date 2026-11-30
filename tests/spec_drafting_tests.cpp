@@ -1634,7 +1634,65 @@ void prefix_stats_tests() {
              "receipt keeps the existing comparable-position field and adds all proposals");
 }
 
+void regime_acceptance_tests() {
+    sp::ArbiterConfig config;
+    config.regime_acceptance = true;
+    config.windows = {1, 2, 4};
+    config.learn_costs = false;
+    config.min_model_passes = 0;
+    config.frontier_every = 0;
+    config.probe_every = 10000;
+    sp::Arbiter arbiter(config);
+    arbiter.seed_cost(1, 10.0);
+    arbiter.seed_cost(2, 12.0);
+    arbiter.seed_cost(4, 18.0);
+    const std::array draft_ms{0.2, 0.4, 0.6};
+    sp::StepInput input;
+    input.model_max_k = 3;
+    input.model_draft_ms = draft_ms;
+    const std::array<std::uint32_t, 4> emitted{11, 22, 33, 44};
+    const auto train = [&](sp::DraftContent content, std::uint32_t accepted) {
+        input.content = content;
+        for (unsigned i = 0; i < 64; ++i) {
+            (void)arbiter.decide(input);
+            arbiter.observe({sp::Source::model, 0, 3, accepted, 4, 18.0, 0.6, 0},
+                            std::span(emitted).first(accepted + 1));
+        }
+    };
+    train(sp::DraftContent::code, 3);
+    train(sp::DraftContent::prose, 0);
+    SP_CHECK(arbiter.decide(input).k == 0, "prose rejection retires the model window");
+    input.content = sp::DraftContent::code;
+    SP_CHECK(arbiter.decide(input).k == 3, "code retains its trained deep window");
+    input.live_lanes = 2;
+    (void)arbiter.decide(input);
+    SP_CHECK(arbiter.survival(sp::Source::model, 0, 1) == 0.5, "cohorts start from their own model prior");
+    input.live_lanes = 1;
+    input.context = 32768;
+    (void)arbiter.decide(input);
+    SP_CHECK(arbiter.survival(sp::Source::model, 0, 1) == 0.5, "long context starts from its own model prior");
+    input.context = 0;
+    SP_CHECK(arbiter.decide(input).k == 3, "the original regime still retains its observations");
+}
+
+void linear_wall_stats_tests() {
+    sp::SpecStats stats;
+    sp::Outcome linear{sp::Source::model, 0, 3, 2, 4, 80.0, 2.0, 64};
+    auto tree = linear;
+    tree.tree = true;
+    tree.verify_ms = 60.0;
+    stats.record(tree, 3);
+    stats.record(linear, 3);
+    linear.verify_ms = 20.0;
+    stats.record(linear, 3);
+    stats.record(tree, 3);
+    SP_CHECK(stats.rows_passes[4] == 4 && stats.warm_passes[4] == 2 && stats.warm_ms(4) == 20.0,
+             "only warm linear verify walls seed the linear price");
+}
+
 int main() {
+    linear_wall_stats_tests();
+    regime_acceptance_tests();
     prefix_stats_tests();
     live_depth_tests();
     probe_policy_tests();

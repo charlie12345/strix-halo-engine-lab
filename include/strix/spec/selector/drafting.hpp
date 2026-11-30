@@ -39,6 +39,7 @@ inline constexpr std::size_t context_bins = 5;
 [[nodiscard]] std::size_t context_bin(std::uint64_t positions);
 
 enum class ArbiterMode : std::uint8_t { Adaptive, ChanceWindow };
+enum class DraftContent : std::uint8_t { unspecified, general, code, prose, math, copy };
 
 struct ChanceWindowTables {
     struct Bin {
@@ -196,6 +197,10 @@ struct ArbiterConfig {
     ArbiterMode mode = ArbiterMode::Adaptive;
     ChanceWindowTables chance_window{};
     std::vector<std::uint32_t> max_draft_by_live{};
+    // Opt-in while device A/B is pending. Separate model acceptance by content,
+    // context bin and solo/cohort execution. Verify costs still use the measured curve.
+    bool regime_acceptance = false;
+    DraftContent default_content = DraftContent::general;
 };
 
 struct StepInput {
@@ -216,6 +221,7 @@ struct StepInput {
     // This replaces the pre-draft model inputs. Proposal work is sunk, so decisions price verification only.
     std::span<const float> model_confidence{};
     std::uint32_t live_lanes = 1;
+    DraftContent content = DraftContent::unspecified;
 };
 
 struct Decision {
@@ -238,6 +244,7 @@ struct Outcome {
     double draft_ms = 0.0;        // model draft wall (0 for lookup/serial)
     std::uint64_t context = 0;    // positions in the context when the pass started
     bool prefix_censored = false;  // no comparable first uncommitted draft
+    bool tree = false;             // tree walls must not seed linear verify prices
 };
 
 class Arbiter {
@@ -310,6 +317,15 @@ private:
     std::array<Table, lookup_buckets> lookup_{};
     std::array<double, lookup_buckets> lookup_evidence_{};
     Table model_{};
+    struct ModelRegime {
+        Table table{};
+        std::uint64_t passes = 0, last_pass = 0, last_frontier = 0;
+    };
+    std::vector<ModelRegime> regime_models_;  // allocated only when regime acceptance is enabled
+    std::size_t model_regime_ = 0;
+    [[nodiscard]] Table& model_table() { return regime_models_.empty() ? model_ : regime_models_[model_regime_].table; }
+    [[nodiscard]] const Table& model_table() const { return regime_models_.empty() ? model_ : regime_models_[model_regime_].table; }
+    void select_model_regime(const StepInput& input);
     std::vector<Pending> pending_;  // unresolved lookup proposals, oldest first (at most max_proposal)
     std::array<Costs, context_bins> cost_{};
     std::vector<std::uint32_t> width_walls_;  // [rows] walls seen per width (ArbiterConfig::cold_walls), all context bins

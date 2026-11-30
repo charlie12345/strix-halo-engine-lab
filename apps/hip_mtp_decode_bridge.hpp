@@ -4061,6 +4061,14 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
         if(window){const auto stats=window->draft_depth_stats();
             for(std::size_t s=0;s<stats.size();++s)output<<(s?",":"")<<"{\"depth\":"<<stats[s].filled
                 <<",\"samples\":"<<stats[s].samples<<",\"ms\":"<<stats[s].ms<<"}";}
+        output<<"],\n  \"mtp_depth_acceptance\":[";
+        if (window && window->depth_controller()) {
+            for (std::size_t d = 0; d < 7; ++d) {
+                const auto stats = window->depth_acceptance(d);
+                output << (d ? "," : "") << "{\"depth\":" << d + 1
+                       << ",\"tested\":" << stats.tested << ",\"accepted\":" << stats.accepted << "}";
+            }
+        }
         output<<"],\n"
             <<"  \"mtp_chosen_window_rows_histogram\":{";
         for(std::size_t t=0,first=1;t<chosen_rows.size();++t)if(chosen_rows[t]){output<<(first?"":",")<<"\""<<t<<"\":"<<chosen_rows[t];first=0;}

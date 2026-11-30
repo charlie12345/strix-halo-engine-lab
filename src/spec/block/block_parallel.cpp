@@ -1,4 +1,5 @@
 #include "strix/spec/block/block_parallel.hpp"
+#include "strix/spec/window_rate.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -173,14 +174,12 @@ double ParallelBlockDrafter::row_prior(float confidence) const {
 std::uint32_t ParallelBlockDrafter::trim(std::uint32_t k) {
     for (std::uint32_t j = 0; j < k; ++j)
         if (row_prior(confidence_[j]) < 0.0) return k;
-    double best = -1.0, emitted = 1.0, survive = 1.0;
+    double best = -1.0;
+    WindowExpectation<double> expected;
     std::uint32_t pick = k;
     for (std::uint32_t kk = 0; kk <= k; ++kk) {
-        if (kk > 0U) {
-            survive *= row_prior(confidence_[kk - 1U]);
-            emitted += survive;
-        }
-        const double score = emitted / std::max(row_verify_ms_(kk + 1U) + row_cfg_.draft_ms, 1e-9);
+        if (kk > 0U) expected.extend(row_prior(confidence_[kk - 1U]));
+        const double score = expected.tokens / std::max(row_verify_ms_(kk + 1U) + row_cfg_.draft_ms, 1e-9);
         if (score >= best) {
             best = score;
             pick = kk;

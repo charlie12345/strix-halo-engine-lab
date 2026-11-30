@@ -48,7 +48,7 @@ inline std::uint32_t record_verify_costs(CostTableCache& table, const SpecStats&
     for (std::size_t rows = 1; rows < stats.rows_passes.size(); ++rows) {
         const double ms = stats.warm_ms(rows);
         if (!(ms > 0.0)) continue;
-        table.record(verify_cost_entry(std::uint32_t(rows)), {ms, stats.rows_passes[rows] - 1U});
+        table.record(verify_cost_entry(std::uint32_t(rows)), {ms, stats.warm_passes[rows] - 1U});
         ++recorded;
     }
     return recorded;

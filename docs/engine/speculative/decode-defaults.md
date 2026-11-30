@@ -54,6 +54,22 @@ reports `ngram_rows` and `ngram_accepted`.
 Campaign (tok/s, decode): document correction English 81.1 → 85.8 (+5.8 %), Spanish 80.3 → 86.5 (+7.7 %);
 English chat 46.1 → 46.2 and Spanish summary 55.2 → 55.0 (the gate did not open: within noise).
 
+## Adaptive depth by decode regime
+
+Set `STRIX_SPEC_ADAPTIVE_DEPTH=regime` to evaluate separate model acceptance histories in the shared block arbiter.
+The policy learns a history for each context band, content class, and solo or cohort request. It prices the draft and
+the physical verification width before selecting depth. The production policy remains the default, and
+`STRIX_SPEC_ADAPTIVE_DEPTH=off` explicitly selects it.
+
+Set `STRIX_SPEC_CONTENT=code` or `STRIX_SPEC_CONTENT=prose` for homogeneous workloads. The other accepted classes
+are `general`, `math`, and `copy`. Request bindings can pass a content class in `StepParams`.
+The native MTP depth controller also reads this content setting when `STRIX_MTP_DOMAIN` is unset.
+
+In `strix-spec-stats`, `depth_proposed` counts proposals sent to verification at each depth. The historical field
+`depth_offered` counts comparable positions, and `depth_accepted` counts their accepted prefix. Use
+`depth_accepted[d] / depth_offered[d]` to estimate conditional acceptance. The warm verify cost table uses
+linear windows. Tree observations supply their own surcharge estimate.
+
 ## Gates
 
 - Options contract (`strix-hip-mtp-decode-options-tests`): min-p by draft identity, profile pins, disagreeing and

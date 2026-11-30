@@ -112,6 +112,7 @@ public:
     [[nodiscard]] bool depth_controller() const noexcept;
     [[nodiscard]] std::vector<MtpDepthWindowController::CostStats> depth_cost_stats() const;
     [[nodiscard]] std::vector<MtpDepthWindowController::CostStats> draft_depth_stats() const;
+    [[nodiscard]] MtpDepthWindowController::AcceptanceStats depth_acceptance(std::size_t depth_index) const;
     // Min-p controller cost model: robust estimates with re-probes (default) or the legacy EMA.
     [[nodiscard]] bool robust_cost_model() const noexcept;
     // Start of a decode cycle, before its first draft decision (worth_drafting): resolves the persisted cost prior

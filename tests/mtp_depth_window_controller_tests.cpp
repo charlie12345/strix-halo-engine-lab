@@ -44,6 +44,17 @@ int main() {
     const std::array<std::uint8_t,3> all{1,1,1};
     {
         C c({2,4,8},.7F);
+        const std::array p{.9F,.8F,.7F};
+        c.calibrate(p,1,3);
+        c.calibrate(p,2,2);
+        expect(c.depth_acceptance(0).tested==2 && c.depth_acceptance(0).accepted==2,
+               "first depth records both verified hits");
+        expect(c.depth_acceptance(1).tested==2 && c.depth_acceptance(1).accepted==1,
+               "first mismatch is the last comparable proposal in its window");
+        expect(c.depth_acceptance(2).tested==0, "unreached or unverified positions provide no labels");
+    }
+    {
+        C c({2,4,8},.7F);
         teach(c,0,1,1,10);teach(c,1,3,3,12);
         teach(c,2,4,4,1); // padding made this R8 sample unusually cheap
         teach(c,2,7,7,100);

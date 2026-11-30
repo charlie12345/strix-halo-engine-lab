@@ -380,6 +380,11 @@ int main(int argc, char** argv) try {
     Run decoded;
     for (unsigned pass = 0; pass < a.repeat; ++pass) {
         d->rewind();
+        // --pipe-profile: the pipe's own blocking spans per window (d2h wait, CRC, wire, ack, header, h2d) to stderr.
+        strix::dist::PipelineTimeline seam_timeline("inkling-pair-seam", rank,
+            {"d2h-wait", "crc", "wire", "ack-wait", "header-wait", "h2d-wait"}, a.pipe_profile);
+        pipe_options.timeline = a.pipe_profile ? &seam_timeline : nullptr;
+        pipe_options.timing = {0U, 1U, 2U, 3U, 4U, 5U};
         ClockSampler clk;
         const auto t0 = Clock::now();
         const auto r = layers::prefill_relay(place, rank, decoder_stage, std::span<const std::uint32_t>(prompt.data(), prompt.size()),
@@ -388,6 +393,7 @@ int main(int argc, char** argv) try {
         const double wall = ms_since(t0);
         const long mhz = clk.stop();
         const double prefill = wall - r.relay.ms;
+        if (a.pipe_profile) seam_timeline.report(wall);
         std::printf("prefill %u/%u (%s) stage %u: %zu tokens %.1f ms = %.1f tok/s (seam wait %.1f ms, seal %.1f ms); relay %.1f MB "
                     "%llu messages %.1f ms; sclk avg %ld MHz\n", pass + 1U, a.repeat,
                     pass == 0U ? "cold" : pass + 1U == a.repeat ? "warm" : "mid", rank, prompt.size(), prefill,

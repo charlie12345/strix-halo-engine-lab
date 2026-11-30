@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/weight/formats/scalar_float.hpp"
+#include "strix/weight/formats/sp_storage.hpp"
 
 #include <cmath>
 #include <array>
@@ -18,7 +19,7 @@
 
 namespace strix::weight::microscaled {
 
-enum class MatrixFormat { nvfp4, mxfp8 };
+enum class MatrixFormat { nvfp4, mxfp8, sp3 };
 enum class RowOrder { contiguous, interleaved_halves };
 
 STRIX_MICROSCALED_HD constexpr std::size_t physical_row(RowOrder order, std::size_t rows, std::size_t logical_row) {
@@ -37,6 +38,8 @@ STRIX_MICROSCALED_HD float nvfp4_value(std::uint8_t code, float scale, float out
 
 // Non-owning data addresses. For a device launch, the caller supplies the
 // corresponding device addresses. The same row order applies to codes and scales.
+// SP3 binds its 52-byte superblocks as codes, its four table bytes as block_scales,
+// and the signed integral header base as outer_scale.
 struct PackedMatrix {
     const std::uint8_t* codes{};
     const std::uint8_t* block_scales{};
@@ -219,6 +222,103 @@ struct PackedOperand {
             r |= static_cast<std::uint32_t>((v >> (8U * ((s >> (4U * i)) & 7U))) & 0xffU) << (8U * i);
         return r;
 #endif
+    }
+};
+
+// Strix pack K16 loader for the shared grouped kernels. Each tile reads four
+// bytes from the magnitude plane and two from the sign plane of its superblock.
+template <>
+struct PackedOperand<MatrixFormat::sp3> {
+    using Storage = sp::SP3Storage;
+    static constexpr bool kNvfp4 = false;
+    static constexpr std::size_t kBlockColumns = Storage::elements;
+    static constexpr std::size_t kCodes = alignof(std::uint32_t);
+    static constexpr unsigned kTileColumns = 16U;
+    static constexpr unsigned kLaneValues = kTileColumns;
+    STRIX_MICROSCALED_HD static constexpr std::uint64_t row_bytes(unsigned columns) {
+        return Storage::row_bytes(columns);
+    }
+
+    struct Tile16 {
+        std::uint32_t magnitudes;
+        unsigned signs;
+        std::uint8_t scale_code;
+    };
+
+    PackedMatrix matrix;
+
+    STRIX_MICROSCALED_HD const std::uint8_t* row_address(std::size_t logical_row) const {
+        return matrix.codes + physical_row(matrix.row_order, matrix.rows, logical_row) *
+                                  Storage::row_bytes(matrix.columns);
+    }
+
+    STRIX_MICROSCALED_HD static std::uint32_t load_u32(const std::uint8_t* bytes) {
+        return std::uint32_t{bytes[0]} | (std::uint32_t{bytes[1]} << 8U) |
+               (std::uint32_t{bytes[2]} << 16U) | (std::uint32_t{bytes[3]} << 24U);
+    }
+
+    template <bool Aligned = false>
+    STRIX_MICROSCALED_HD static Tile16 load_chunk(const std::uint8_t* row, std::size_t k) {
+        const auto* block = row + (k / Storage::elements) * Storage::bytes;
+        const auto j = static_cast<unsigned>(k % Storage::elements);
+        const auto* low = block + j / 4U;
+        const auto* sign = block + Storage::elements / 4U + j / 8U;
+        std::uint32_t magnitude;
+#if defined(__HIP_DEVICE_COMPILE__)
+        if constexpr (Aligned) {
+            __builtin_memcpy(&magnitude, __builtin_assume_aligned(low, kCodes), sizeof(magnitude));
+        } else
+#endif
+        {
+            magnitude = load_u32(low);
+        }
+        return {magnitude, unsigned{sign[0]} | (unsigned{sign[1]} << 8U), Storage::scale_byte(block, j / Storage::group)};
+    }
+
+    template <bool Aligned = false>
+    STRIX_MICROSCALED_HD Tile16 load_tile16(std::size_t logical_row, std::size_t k) const {
+        return load_chunk<Aligned>(row_address(logical_row), k);
+    }
+
+    struct Table {
+        std::uint32_t codes;
+        int base;
+    };
+
+    STRIX_MICROSCALED_HD Table table() const {
+        return {load_u32(matrix.block_scales), static_cast<int>(matrix.outer_scale)};
+    }
+
+    STRIX_MICROSCALED_HD static void decode_bf16(Tile16 tile, Table table, std::uint32_t (&out)[8]) {
+        const float scale = scalar_float::u2f(sp::scale_bits(tile.scale_code, table.base));
+        std::uint32_t levels[Storage::levels];
+        for (unsigned i = 0; i < Storage::levels; ++i)
+            levels[i] = scalar_float::bf16_encode(static_cast<float>((table.codes >> (8U * i)) & 255U) * scale);
+        // A four-entry table fits in two VGPRs on HIP (byte permutation) and in a 64-bit word on host.
+        const auto low = (levels[0] & 255U) | ((levels[1] & 255U) << 8U) |
+                         ((levels[2] & 255U) << 16U) | ((levels[3] & 255U) << 24U);
+        const auto high = (levels[0] >> 8U) | ((levels[1] >> 8U) << 8U) |
+                          ((levels[2] >> 8U) << 16U) | ((levels[3] >> 8U) << 24U);
+        for (unsigned i = 0; i < 8U; ++i) {
+            const auto j = 2U * i;
+            const unsigned a = (tile.magnitudes >> (2U * j)) & 3U;
+            const unsigned b = (tile.magnitudes >> (2U * j + 2U)) & 3U;
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
+            const unsigned selector = a | ((a + 4U) << 8U) | (b << 16U) | ((b + 4U) << 24U);
+            const auto pair = __builtin_amdgcn_perm(high, low, selector);
+#else
+            const auto at = [&](unsigned index) {
+                return ((low >> (8U * index)) & 255U) | (((high >> (8U * index)) & 255U) << 8U);
+            };
+            const auto pair = at(a) | (at(b) << 16U);
+#endif
+            const unsigned signs = tile.signs >> j;
+            out[i] = pair | ((signs & 1U) << 15U) | ((signs & 2U) << 30U);
+        }
+    }
+
+    STRIX_MICROSCALED_HD void decode_bf16(Tile16 tile, std::uint32_t (&out)[8]) const {
+        decode_bf16(tile, table(), out);
     }
 };
 

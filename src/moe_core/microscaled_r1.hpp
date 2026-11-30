@@ -345,6 +345,7 @@ STRIX_R1_HD constexpr unsigned staged_input_slot(unsigned value, unsigned chunk)
 }
 template <packed::MatrixFormat Format>
 STRIX_R1_HD constexpr unsigned staged_input_bytes(unsigned hidden) {
+    if constexpr (Format == packed::MatrixFormat::sp3) return 0U;
     constexpr unsigned chunk = staged_input_chunk(Format);
     if (hidden == 0U || hidden % chunk != 0U || hidden > kStagedInputMaxBytes / sizeof(float)) return 0U;
     const unsigned bytes = staged_input_slot(hidden, chunk) * static_cast<unsigned>(sizeof(float));
@@ -362,6 +363,7 @@ STRIX_R1_HD constexpr unsigned union_stage_slot(unsigned value, unsigned chunk) 
 }
 template <packed::MatrixFormat Format, unsigned Inputs>
 STRIX_R1_HD constexpr unsigned union_stage_bytes(unsigned hidden) {
+    if constexpr (Format == packed::MatrixFormat::sp3) return 0U;
     constexpr unsigned chunk = staged_input_chunk(Format);
     if (hidden == 0U || hidden % chunk != 0U || hidden > kUnionStageMaxBytes) return 0U;
     const unsigned bytes = Inputs * union_stage_slot(hidden, chunk) * static_cast<unsigned>(sizeof(std::uint16_t));
@@ -976,12 +978,60 @@ __device__ __forceinline__ const float* stage_input(const packed::PackedMatrix& 
 }
 #endif
 
+#if defined(__HIPCC__)
+// The SP3 operand decodes one K16 per lane and shares the BF16 pairs across the
+// input rows of an expert union. The route, activation and combine are the same
+// instantiations as for the other packed operands.
+template <unsigned Columns, unsigned Inputs, unsigned Outputs, class Input>
+__device__ __forceinline__ void dot_sp3(const packed::PackedMatrix& matrix, unsigned col, unsigned stride,
+                                        unsigned live, const Input* const (&input)[Inputs], unsigned count,
+                                        unsigned width, unsigned lane, float (&out)[Inputs][Outputs]) {
+    using Operand = packed::PackedOperand<packed::MatrixFormat::sp3>;
+    const Operand weights{matrix};
+    const auto table = weights.table();
+    const std::uint8_t* rows[Outputs];
+#pragma unroll
+    for (unsigned i = 0; i < Outputs; ++i) {
+        rows[i] = weights.row_address(slot_row(col, i, Columns, stride, live));
+#pragma unroll
+        for (unsigned n = 0; n < Inputs; ++n) out[n][i] = 0.0F;
+    }
+    gemv::lane_chunks<Operand::kTileColumns>(width, lane, [&](unsigned k) {
+#pragma unroll
+        for (unsigned i = 0; i < Outputs; ++i) {
+            std::uint32_t pairs[8];
+            Operand::decode_bf16(Operand::load_chunk<true>(rows[i], k), table, pairs);
+#pragma unroll
+            for (unsigned n = 0; n < Inputs; ++n) {
+                if (n >= count) break;
+#pragma unroll
+                for (unsigned j = 0; j < 8U; ++j) {
+                    const auto a = input_bf16(input[n][k + 2U * j]);
+                    const auto b = input_bf16(input[n][k + 2U * j + 1U]);
+                    out[n][i] = __fmaf_rn(widen(static_cast<std::uint16_t>(pairs[j])), a, out[n][i]);
+                    out[n][i] = __fmaf_rn(widen(static_cast<std::uint16_t>(pairs[j] >> 16U)), b, out[n][i]);
+                }
+            }
+        }
+    });
+#pragma unroll
+    for (unsigned n = 0; n < Inputs; ++n) {
+        if (n >= count) break;
+#pragma unroll
+        for (unsigned i = 0; i < Outputs; ++i) out[n][i] = gemv::butterfly_sum(out[n][i]);
+    }
+}
+#endif
+
 // Each lane accumulates its own K chunks in order, then the wave reduces
 // each output separately. CUDA and unaligned operands keep pair-sized chunks.
 // `staged` (HIP gate_up, stage_input) replaces the global input reads of the streamed body by the CTA's staged row;
 // TailAhead: stream_rows comment.
 template <packed::MatrixFormat Format, unsigned Columns, bool TailAhead, unsigned Outputs, class Input,
           class TailInput = std::nullptr_t>
+#if defined(__HIPCC__)
+    requires (Format != packed::MatrixFormat::sp3)
+#endif
 __device__ __forceinline__ void dot_rows_with(const packed::PackedMatrix& matrix, unsigned col, unsigned stride,
                                               unsigned live, const Input* input, unsigned width, unsigned lane,
                                               float (&out)[Outputs], [[maybe_unused]] const float* staged,
@@ -1028,6 +1078,20 @@ __device__ __forceinline__ void dot_rows_with(const packed::PackedMatrix& matrix
 #endif
 }
 
+#if defined(__HIPCC__)
+template <packed::MatrixFormat Format, unsigned Columns, bool TailAhead, unsigned Outputs, class Input>
+    requires (Format == packed::MatrixFormat::sp3)
+__device__ __forceinline__ void dot_rows_with(const packed::PackedMatrix& matrix, unsigned col, unsigned stride,
+                                              unsigned live, const Input* input, unsigned width, unsigned lane,
+                                              float (&out)[Outputs], const float*) {
+    const Input* const inputs[]{input};
+    float sums[1][Outputs];
+    dot_sp3<Columns>(matrix, col, stride, live, inputs, 1U, width, lane, sums);
+#pragma unroll
+    for (unsigned i = 0; i < Outputs; ++i) out[i] = sums[0][i];
+}
+#endif
+
 template <packed::MatrixFormat Format, unsigned Columns, unsigned Outputs, class Input>
 __device__ __forceinline__ void dot_rows(const packed::PackedMatrix& matrix, unsigned col, unsigned stride,
                                          unsigned live, const Input* input, unsigned width, unsigned lane,
@@ -1042,23 +1106,26 @@ template <packed::MatrixFormat Format, unsigned Columns, unsigned Inputs, unsign
 __device__ __forceinline__ void dot_inputs_streamed(const packed::PackedMatrix& matrix, unsigned col, unsigned stride,
                                                     unsigned live, const View (&inputs)[Inputs], unsigned count,
                                                     unsigned width, unsigned lane, float (&out)[Inputs][Outputs]) {
-    using Operand = packed::PackedOperand<Format>;
-    const Operand weights{matrix};
-    const WaveRows<Operand, Columns> row_of{weights, col, stride, live};
-    typename Operand::Tile16Address rows[Outputs];
+    // SP3 consumes the original input rows in dot_sp3; its launch reserves no staged inputs.
+    if constexpr (Format != packed::MatrixFormat::sp3) {
+        using Operand = packed::PackedOperand<Format>;
+        const Operand weights{matrix};
+        const WaveRows<Operand, Columns> row_of{weights, col, stride, live};
+        typename Operand::Tile16Address rows[Outputs];
 #pragma unroll
-    for (unsigned i = 0; i < Outputs; ++i) rows[i] = row_of(i);
+        for (unsigned i = 0; i < Outputs; ++i) rows[i] = row_of(i);
 #pragma unroll
-    for (unsigned n = 0; n < Inputs; ++n) {
+        for (unsigned n = 0; n < Inputs; ++n) {
 #pragma unroll
-        for (unsigned i = 0; i < Outputs; ++i) out[n][i] = 0.0F;
-    }
-    stream_inputs(weights, row_of, rows, inputs, count, width, lane, out);
+            for (unsigned i = 0; i < Outputs; ++i) out[n][i] = 0.0F;
+        }
+        stream_inputs(weights, row_of, rows, inputs, count, width, lane, out);
 #pragma unroll
-    for (unsigned n = 0; n < Inputs; ++n) {
-        if (n >= count) break;
+        for (unsigned n = 0; n < Inputs; ++n) {
+            if (n >= count) break;
 #pragma unroll
-        for (unsigned i = 0; i < Outputs; ++i) out[n][i] = gemv::butterfly_sum(out[n][i]);
+            for (unsigned i = 0; i < Outputs; ++i) out[n][i] = gemv::butterfly_sum(out[n][i]);
+        }
     }
 }
 
@@ -1075,6 +1142,9 @@ __device__ __forceinline__ bool streams_weights(const packed::PackedMatrix& matr
 // CUDA packed body and the HIP streamed body (stream_inputs) read and decode each weight word once for all inputs (the
 // expert union); the other bodies run dot_rows per input (same bits, no read sharing).
 template <packed::MatrixFormat Format, unsigned Columns, unsigned Inputs, unsigned Outputs, class Input>
+#if defined(__HIPCC__)
+    requires (Format != packed::MatrixFormat::sp3)
+#endif
 __device__ __forceinline__ void dot_inputs(const packed::PackedMatrix& matrix, unsigned col, unsigned stride,
                                            unsigned live, const Input* const (&inputs)[Inputs], unsigned count,
                                            unsigned width, unsigned lane, float (&out)[Inputs][Outputs]) {
@@ -1097,6 +1167,16 @@ __device__ __forceinline__ void dot_inputs(const packed::PackedMatrix& matrix, u
     }
 #endif
 }
+
+#if defined(__HIPCC__)
+template <packed::MatrixFormat Format, unsigned Columns, unsigned Inputs, unsigned Outputs, class Input>
+    requires (Format == packed::MatrixFormat::sp3)
+__device__ __forceinline__ void dot_inputs(const packed::PackedMatrix& matrix, unsigned col, unsigned stride,
+                                          unsigned live, const Input* const (&inputs)[Inputs], unsigned count,
+                                          unsigned width, unsigned lane, float (&out)[Inputs][Outputs]) {
+    dot_sp3<Columns>(matrix, col, stride, live, inputs, count, width, lane, out);
+}
+#endif
 
 // Inline route of the CTA's own row (wave 0) into shared ids / weights / status (r1_route.hpp).
 template <class Policy, class Math, class Traits>
@@ -1810,7 +1890,7 @@ inline bool paired_down_selected() {
 template <packed::MatrixFormat Format, unsigned TopK, class... Tail>
 inline hipError_t enqueue_down_combine(const Args& args, hipStream_t stream, unsigned rows, Tail... tail) {
     constexpr bool kTail = sizeof...(Tail) != 0U;
-    if constexpr (TopK <= kPairedDownMaxTopK) {
+    if constexpr (TopK <= kPairedDownMaxTopK && Format != packed::MatrixFormat::sp3) {
         const unsigned blocks = down_blocks(args.hidden, kPairedDownColumns);
         constexpr auto threads = kPairedDownThreads<TopK>;
         if (rows == 1U && grid_launchable(blocks, 1U, threads, kHipGridLimits) && paired_down_selected()) {

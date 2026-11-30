@@ -398,6 +398,45 @@ public:
                (slot != 0U || slot0_taps_complete());
     }
 
+    [[nodiscard]] std::uint64_t slot_checkpoint_bytes(unsigned slot, std::uint64_t rows) {
+        auto& owner = *slots_.at(slot);
+        const auto* state = owner.active_state();
+        if (!state || state->poisoned() || state->staged() || rows == 0U || rows > state->committed())
+            return 0U;
+        std::uint64_t bytes = 1U;  // slot-0 tap completeness, the tap rows themselves are append-only
+        owner.visit_checkpoint_regions(static_cast<unsigned>(rows), [&](std::span<std::byte> region) {
+            bytes += region.size();
+        });
+        return bytes;
+    }
+
+    [[nodiscard]] std::vector<std::uint8_t> capture_slot_checkpoint(unsigned slot, std::uint64_t rows) {
+        const auto bytes = slot_checkpoint_bytes(slot, rows);
+        if (bytes == 0U || slots_.at(slot)->state().committed() != rows) return {};
+        std::vector<std::uint8_t> image(session::cache_buffer_elements<std::uint8_t>(bytes));
+        image.front() = slot == 0U && slot0_taps_complete() ? 1U : 0U;
+        transfer_slot_checkpoint(slot, static_cast<unsigned>(rows), [&](std::span<std::byte> region, std::size_t offset) {
+            mini_gpu::copy(image.data() + offset, region.data(), region.size(), mini_gpu::device_to_host, stream_.get());
+        });
+        return image;
+    }
+
+    bool restore_slot_checkpoint(unsigned slot, std::uint64_t rows, std::span<const std::uint8_t> image) {
+        if (image.empty() || image.size() != slot_checkpoint_bytes(slot, rows)) return false;
+        transfer_slot_checkpoint(slot, static_cast<unsigned>(rows), [&](std::span<std::byte> region, std::size_t offset) {
+            mini_gpu::copy(region.data(), image.data() + offset, region.size(), mini_gpu::host_to_device, stream_.get());
+        });
+        slots_.at(slot)->state().rewind_checkpoint(static_cast<unsigned>(rows));
+        if (slot == 0U) {
+            ++slot0_sequence_;
+            slot0_taps_stale_ = image.front() == 0U;
+        } else if (cohort_tap_rows_ != 0U) {
+            ++slot_sequences_.at(slot);
+        }
+        last_logit_rows_ = 0U;
+        return true;
+    }
+
     // Served verify windows (serve::FixedKvCohort): set once after construction and configure_mini_decoder, before
     // the slots are allocated. On, a served lane's group may carry drafts: the window is staged on the lane's slot with
     // the command line's verify arithmetic (append, MiniAppendKind::verify: every row on its one-row decode body), and
@@ -1526,6 +1565,22 @@ private:
         last_logit_rows_ = rows;
     }
 #endif
+
+    template <class Transfer>
+    void transfer_slot_checkpoint(unsigned slot, unsigned rows, Transfer transfer) {
+        std::size_t offset = 1U;
+        try {
+            slots_.at(slot)->visit_checkpoint_regions(rows, [&](std::span<std::byte> region) {
+                transfer(region, offset);
+                offset += region.size();
+            });
+            backend_.finish();
+        } catch (...) {
+            // Prior copies may still borrow the image after an enqueue error.
+            try { backend_.finish(); } catch (...) {}
+            throw;
+        }
+    }
 
     void reset_slot(unsigned slot) {
         if (slot == 0U) {  // a fresh sequence: its taps are written from row 0

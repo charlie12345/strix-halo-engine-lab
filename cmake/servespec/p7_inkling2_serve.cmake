@@ -11,7 +11,9 @@ if(TARGET strix_cohort_session AND TARGET strix_inkling2_mini_checkpoint)
         add_test(NAME inkling2-mini-serve COMMAND inkling2-mini-serve-test "${CMAKE_SOURCE_DIR}")
         add_test(NAME inkling2-mini-profile-parity COMMAND inkling2-mini-serve-test
             "${CMAKE_SOURCE_DIR}" --profile-parity)
-        set_tests_properties(inkling2-mini-serve inkling2-mini-profile-parity
+        add_test(NAME inkling2-mini-conversations COMMAND inkling2-mini-serve-test
+            "${CMAKE_SOURCE_DIR}" --conversations)
+        set_tests_properties(inkling2-mini-serve inkling2-mini-profile-parity inkling2-mini-conversations
             PROPERTIES LABELS "cpu;inkling2" TIMEOUT 30)
         set(STRIX_INKLING2_SERVE_CHECKPOINT "" CACHE FILEPATH "Inkling checkpoint for real CPU cohort ID parity")
         add_executable(inkling2-mini-serve-cpu-model-test EXCLUDE_FROM_ALL tests/inkling2/mini_serve_cpu_model_test.cpp

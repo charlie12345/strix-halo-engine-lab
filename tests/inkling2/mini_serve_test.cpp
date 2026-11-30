@@ -10,6 +10,8 @@
 #include "strix/serve/replica_router.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cstring>
 #include <cstdlib>
 #include <functional>
 #include <future>
@@ -297,6 +299,145 @@ struct Writer final : sv::HttpResponseWriter {
     void end_stream() override { ended = true; }
     bool client_gone() const override { return false; }
 };
+
+// Each pick depends on the append-only prefix, the wrapped SWA ring and
+// the convolution history. Restoring only the frontier changes the picks.
+class ConversationFixture {
+public:
+    using MutableState = std::array<std::uint32_t, 10>;
+    using Restore = std::pair<std::uint32_t, std::uint64_t>;
+
+    explicit ConversationFixture(std::vector<Restore>& restores) : restores_(restores) {}
+    void allocate_slots(unsigned slots) { slots_.resize(slots); }
+    void prefill_slot(std::uint32_t lane, std::span<const std::uint32_t> ids, bool first) {
+        auto& state = slots_.at(lane);
+        if (first) state = {};
+        for (const auto id : ids) (void)append(state, id);
+    }
+    void decode_slots(std::span<const std::uint32_t> lanes, std::span<const std::uint32_t> ids,
+                      std::span<std::uint32_t> top) {
+        for (std::size_t i = 0; i < lanes.size(); ++i) top[i] = append(slots_.at(lanes[i]), ids[i]);
+    }
+    [[nodiscard]] std::uint64_t slot_checkpoint_bytes(std::uint32_t, std::uint64_t) const { return sizeof(MutableState); }
+    [[nodiscard]] std::vector<std::uint8_t> capture_slot_checkpoint(std::uint32_t lane, std::uint64_t rows) const {
+        const auto& state = slots_.at(lane);
+        require(state.rows == rows, "fixture captured the wrong frontier");
+        std::vector<std::uint8_t> image(sizeof(state.mutable_state));
+        std::memcpy(image.data(), state.mutable_state.data(), image.size());
+        return image;
+    }
+    bool restore_slot_checkpoint(std::uint32_t lane, std::uint64_t rows, std::span<const std::uint8_t> image) {
+        auto& state = slots_.at(lane);
+        require(rows <= state.rows && image.size() == sizeof(MutableState), "fixture restore shape");
+        state.rows = static_cast<std::size_t>(rows);
+        std::memcpy(state.mutable_state.data(), image.data(), image.size());
+        restores_.emplace_back(lane, rows);
+        return true;
+    }
+
+private:
+    struct Slot {
+        std::vector<std::uint32_t> kv;
+        MutableState mutable_state{};
+        std::size_t rows = 0U;
+    };
+
+    static std::uint32_t append(Slot& state, std::uint32_t id) {
+        const auto pos = state.rows++;
+        const auto old = pos != 0U ? state.kv[pos - 1U] : 0U;
+        const auto ring = pos % 8U;
+        auto& tape = state.mutable_state;
+        tape[9] = tape[8];
+        tape[8] = (id + 2U * tape[8] + tape[ring]) % 251U;
+        tape[ring] = (id + old + tape[9]) % 127U;
+        const auto value = (id + 3U * old + tape[ring] + tape[8] + tape[9]) % 997U;
+        if (pos == state.kv.size()) state.kv.push_back(value);
+        else state.kv[pos] = value;
+        return value % 8U;
+    }
+
+    std::vector<Slot> slots_;
+    std::vector<Restore>& restores_;
+};
+
+void conversations(const char* root) {
+    const std::string common(768U, 'a');
+    const std::string a = common + std::string(263U, 'b');
+    const std::string b = common + std::string(7U, 'c');
+    const std::array prompts{a, b, a + "bbbbbb", b + "cccccc", common + std::string(302U, 'd')};
+
+    struct Reply { std::string ids; std::int64_t cached; };
+    const auto run = [&](bool enabled, std::vector<ConversationFixture::Restore>& restores) {
+        sv::ServiceFactories factories;
+        mini::install_mini_service(factories, {{}, [&](const mini::MiniServeOptions& options) {
+            require(options.slots == 2U, "--parallel did not configure two lanes");
+            using Backend = sv::FixedKvCohort<ConversationFixture>;
+            return mini::MiniServeCohort{std::make_unique<Backend>(
+                std::make_unique<ConversationFixture>(restores), options.context, 2U, options.slots), {}, {}};
+        }}, [](const std::string&) {
+            return sv::BpeTokenizer::from_parts({"a", "b", "c", "d", "e", "f", "g", "h"},
+                                               {1, 1, 1, 1, 1, 1, 1, 1}, {}, "o200k");
+        }, [](const sv::Json& messages, const sv::Json&, const sv::Json&) {
+            return messages.as_array().back().find("content")->as_string();
+        });
+        std::vector<Reply> replies;
+        sv::ServeShell shell;
+        shell.serve = [&](const sv::HttpServerConfig&, sv::HttpHandler handle, sv::SessionRuntime& owner) {
+            std::exception_ptr failure;
+            std::thread control([&] { try { owner.run(); } catch (...) { failure = std::current_exception(); } });
+            const auto stop = [&] { owner.shutdown(); control.join(); };
+            try {
+                for (const auto& prompt : prompts) {
+                    sv::HttpRequest request;
+                    request.method = "POST";
+                    request.target = request.path = "/v1/chat/completions";
+                    request.body = "{\"messages\":[{\"role\":\"user\",\"content\":\"" + prompt +
+                        "\"}],\"max_tokens\":8,\"temperature\":0,\"return_token_ids\":true}";
+                    Writer writer;
+                    handle(request, writer);
+                    require(writer.status == 200, "conversation fixture request failed");
+                    const auto response = sv::parse_json(writer.body);
+                    const auto* usage = response.find("usage");
+                    const auto* details = usage ? usage->find("prompt_tokens_details") : nullptr;
+                    const auto* receipt = response.find("strix");
+                    require(details && details->find("cached_tokens") && receipt && receipt->find("token_ids"),
+                            "conversation fixture receipts missing");
+                    replies.push_back({receipt->find("token_ids")->dump(), details->find("cached_tokens")->as_int()});
+                }
+            } catch (...) {
+                stop();
+                if (failure) std::rethrow_exception(failure);
+                throw;
+            }
+            stop();
+            if (failure) std::rethrow_exception(failure);
+        };
+        std::vector<std::string> args{"strix-serve", "--model", "inkling2-mini", "--registry-root", root,
+            "--checkpoint", "MODEL.safetensors", "--backend", "cuda", "--profile", "exact",
+            "--speculation", "off", "--parallel", "2", "--context", "2048", "--prefill-rows", "128",
+            "--conversation-cache-bytes", enabled ? "65536" : "0"};
+        std::vector<char*> argv;
+        for (auto& arg : args) argv.push_back(arg.data());
+        std::ostringstream out, error;
+        if (sv::run(static_cast<int>(argv.size()), argv.data(), factories, out, error, shell) != 0)
+            throw std::runtime_error(error.str());
+        return replies;
+    };
+
+    std::vector<ConversationFixture::Restore> off_restores, on_restores;
+    const auto cold = run(false, off_restores);
+    const auto warm = run(true, on_restores);
+    require(cold.size() == prompts.size() && warm.size() == prompts.size() && off_restores.empty(),
+            "conversation cold fixture");
+    require(on_restores == std::vector<ConversationFixture::Restore>{{0U, 1024U}, {1U, 768U}, {1U, 768U}},
+            "alternating or diverged conversation restored the wrong slot/frontier");
+    const std::array<std::int64_t, 5> cached{0, 0, 1024, 768, 768};
+    for (std::size_t i = 0; i < cold.size(); ++i) {
+        require(cold[i].cached == 0 && warm[i].cached == cached[i], "wrong cached row receipt");
+        require(!sv::parse_json(cold[i].ids).as_array().empty() && warm[i].ids == cold[i].ids,
+                "conversation restore changed output IDs");
+    }
+}
 
 constexpr std::string_view sample_request = R"({"messages":[{"role":"user","content":"a"}],"max_tokens":3,"temperature":0.8,"top_k":1,"seed":544,"return_token_ids":true})";
 
@@ -1662,6 +1803,10 @@ int main(int argc, char** argv) try {
     if (argc == 3 && std::string_view(argv[2]) == "--controller-planes-only") {
         wiring(argv[1], "cuda", false);
         wiring(argv[1], "cuda", false, false, W4a4::bf16, "fast", false, false, false, {}, true);
+        return 0;
+    }
+    if (argc == 3 && std::string_view(argv[2]) == "--conversations") {
+        conversations(argv[1]);
         return 0;
     }
     require(argc == 2, "expected repository root");

@@ -8903,6 +8903,13 @@ if(BUILD_TESTING)
     target_compile_features(strix-pair-split-plan-tests PRIVATE cxx_std_20)
     strix_target_warnings(strix-pair-split-plan-tests)
     add_test(NAME strix-pair-split-plan-tests COMMAND strix-pair-split-plan-tests)
+    # Split-weight expert residency by id (strix/pair/expert_residency.hpp) + resident slot pricing in split_plan:
+    # split combine bitwise == one rank, hypergeometric slot counts, single form inadmissible with split weights.
+    add_executable(strix-pair-expert-residency-tests tests/pair_expert_residency_tests.cpp)
+    target_include_directories(strix-pair-expert-residency-tests PRIVATE include)
+    target_compile_features(strix-pair-expert-residency-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-pair-expert-residency-tests)
+    add_test(NAME strix-pair-expert-residency-tests COMMAND strix-pair-expert-residency-tests)
     # Rank-local head layouts + all-gather join + split argmax (strix/pair/tp_layout.hpp): joined == one rank.
     add_executable(strix-pair-tp-layout-tests tests/pair_tp_layout_tests.cpp)
     target_include_directories(strix-pair-tp-layout-tests PRIVATE include ${CMAKE_CURRENT_SOURCE_DIR}/src)

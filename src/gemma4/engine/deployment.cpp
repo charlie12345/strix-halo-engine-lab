@@ -1,6 +1,7 @@
 #include "deployment.hpp"
 #include "strix/gguf_reader.hpp"
 #include "strix/env_flags.hpp"
+#include <algorithm>
 #include <cstdlib>
 #include <string_view>
 
@@ -45,9 +46,10 @@ bool deploy_pins_pair(int argc, char** argv) {
 }
 void select_pair_route() noexcept { pair_selected = true; }
 bool pair_route_selected() { return pair_selected || strix::env_flag_default_off("STRIX_G4_PAIR"); }
-std::uint32_t pair_cut(std::uint32_t layers) {
+std::uint32_t pair_cut(std::uint32_t layers, std::uint32_t live) {
+    if (!live || live > layers) throw std::invalid_argument("Gemma pair cut: live layers outside the model");
     const char* value = strix::envcfg::lookup_unrecorded("STRIX_G4_PAIR_CUT");
-    if (!value || !*value) return pair_default_cut;
+    if (!value || !*value) return std::max<std::uint32_t>(1U, live / 2U);
     char* end = nullptr;
     const auto cut = std::strtoul(value,&end,10);
     if (*end || cut == 0 || cut >= layers) throw std::invalid_argument("STRIX_G4_PAIR_CUT must be in [1, layers)");

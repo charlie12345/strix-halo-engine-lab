@@ -8,15 +8,17 @@
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
 #define STRIX_F16_BITS_HD __host__ __device__
+#define STRIX_F16_BITS_COPY __builtin_memcpy  // std::memcpy is host-only in a __host__ __device__ function under HIP
 #else
 #define STRIX_F16_BITS_HD
+#define STRIX_F16_BITS_COPY std::memcpy  // MSVC has no __builtin_memcpy
 #endif
 
 namespace strix::numeric::f16_bits {
 
 STRIX_F16_BITS_HD inline std::uint16_t f32_to_f16_bits(float f) {
     std::uint32_t x;
-    std::memcpy(&x, &f, 4);
+    STRIX_F16_BITS_COPY(&x, &f, 4);
     const std::uint32_t sign = (x >> 16U) & 0x8000U, e = (x >> 23U) & 0xffU, m = x & 0x7fffffU;
     if (e == 0xffU) return static_cast<std::uint16_t>(sign | 0x7c00U | (m ? 0x200U : 0U));
     const int exp = static_cast<int>(e) - 112;
@@ -42,13 +44,13 @@ STRIX_F16_BITS_HD inline float f16_bits_to_f32(std::uint16_t h) {
         if (m == 0U) x = sign;
         else {  // subnormal: m * 2^-24, exact in F32
             float v = static_cast<float>(m) * 0x1p-24f;
-            std::memcpy(&x, &v, 4);
+            STRIX_F16_BITS_COPY(&x, &v, 4);
             x |= sign;
         }
     } else if (e == 31U) x = sign | 0x7f800000U | (m << 13U);
     else x = sign | ((e + 112U) << 23U) | (m << 13U);
     float f;
-    std::memcpy(&f, &x, 4);
+    STRIX_F16_BITS_COPY(&f, &x, 4);
     return f;
 }
 

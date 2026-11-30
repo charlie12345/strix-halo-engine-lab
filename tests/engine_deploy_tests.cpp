@@ -85,6 +85,9 @@ void gemma_pair_tests(const strix::gemma4::engine::DeploymentModel& m) {
     require(g::pair_seam_bytes(m,21,512) == 512*g::pair_seam_bytes(m,21,1),"seam bytes scale with rows");
     require(g::pair_seam_bytes(m,30,1) == g::pair_seam_bytes(m,24,1),"consumer layers past the producers add no K/V");
     require(g::pair_seam_bytes(m,0,1) == 4ULL*2560*7,"cut 0 moves only the residual rows");
+    // Default cut: half of the live layers (non-final chunks stop at the last K/V owner on both stages).
+    require(g::pair_cut(42,24) == 12 && g::pair_cut(42,1) == 1,"balanced live-layer cut");
+    rejects([&] { (void)g::pair_cut(42,43); });
     const g::FootprintProvider absent(m,true), pair(m,true,4*GiB,false,{21,512});
     require(absent.topologies().size() == 1,"no staged topology without the built route");
     const auto t = pair.topologies();

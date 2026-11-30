@@ -206,16 +206,14 @@ struct PrefillTimeline {
             const auto last_flag = message.flag[message.count - 1];
             early_leads.push_back(ms(message.post[0], last_flag));
             std::printf("pftimeline rank %u: slab-message sequence %llu bytes %zu slabs %u last-byte-ms %.6f last-flag-ms %.6f "
-                        "early-post-lead-ms %.6f
-",
+                        "early-post-lead-ms %.6f\n",
                         rank, static_cast<unsigned long long>(message.sequence), message.bytes, message.count,
                         ms(start, message.last_byte), ms(start, last_flag), ms(message.post[0], last_flag));
             for (unsigned k = 0; k < message.count; ++k) {
                 float event_ms = 0;
                 check(hipEventElapsedTime(&event_ms, slab_events[i * strix::xport::kMaxRowSlabs], slab_events[i * strix::xport::kMaxRowSlabs + k]));
                 std::printf("pftimeline rank %u: slab-message sequence %llu slab %u flag-ms %.6f post-start-offset-ms %.6f "
-                            "post-start-from-last-byte-ms %.6f post-event-from-slab0-ms %.6f
-",
+                            "post-start-from-last-byte-ms %.6f post-event-from-slab0-ms %.6f\n",
                             rank, static_cast<unsigned long long>(message.sequence), k, ms(start, message.flag[k]),
                             ms(last_flag, message.post[k]), ms(message.last_byte, message.post[k]), static_cast<double>(event_ms));
             }
@@ -225,8 +223,7 @@ struct PrefillTimeline {
             const std::size_t mid = early_leads.size() / 2;
             const double median = early_leads.size() % 2 != 0 ? early_leads[mid] : (early_leads[mid - 1] + early_leads[mid]) * 0.5;
             std::printf("pftimeline rank %u: slab-messages %zu early-post-lead-ms median %.6f "
-                        "(last slab flag minus slab-0 post marker; conservative host-callback bound on the GPU event)
-",
+                        "(last slab flag minus slab-0 post marker; conservative host-callback bound on the GPU event)\n",
                         rank, early_leads.size(), median);
         }
         std::printf("pftimeline rank %u: pipeline reuse-wait %.6f s | ordinary host reuse-wait %.6f s (grouped units only; worker time may overlap compute)\n",

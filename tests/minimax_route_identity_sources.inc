@@ -174,7 +174,7 @@
 {"src/minimax/engine/mm_moment_tap.hpp", 0xa54bfe55d281e824ULL},
 {"src/minimax/engine/mm_sp4_attn.hpp", 0xf57a8c531ba4bed1ULL},
 {"src/minimax/engine/mm_profile_table.hpp", 0xe3dc99092217def5ULL},
-{"src/minimax/engine/prefill_timeline.hpp", 0x1daea46461755e39ULL},
+{"src/minimax/engine/prefill_timeline.hpp", 0xe8c4c7e786022305ULL},
 {"src/minimax/engine/route_identity.hpp", 0x38e05e229a933bf4ULL},
 {"src/minimax/model_assets.cpp", 0xf6dd048a1cd319b2ULL},
 {"src/minimax/model_description.cpp", 0xf207a61c72bac67fULL},

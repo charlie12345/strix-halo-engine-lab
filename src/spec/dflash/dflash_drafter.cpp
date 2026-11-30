@@ -240,8 +240,8 @@ weight::TensorLookup embedded_lookup(const Config& config, weight::TensorIndex i
 
 ResolvedDrafter resolve_asset(const DrafterRequest& request, const std::filesystem::path& checkpoint,
                               std::string_view directory_name) {
-    auto found = resolve_drafter_dir(request, checkpoint, directory_name);
-    if (found.source != DrafterSource::absent && found.source != DrafterSource::beside_model) return found;
+    auto found = resolve_drafter_dir(request, checkpoint, directory_name, directory_name);
+    if (found.source != DrafterSource::absent && !is_auto_drafter(found.source)) return found;
     static const bool enabled = envcfg::flag("STRIX_DFLASH_EMBEDDED", false, EnvFlagMatch::exact);
     if (!enabled || checkpoint.extension() != ".safetensors") return found;
     weight::TensorIndex index;

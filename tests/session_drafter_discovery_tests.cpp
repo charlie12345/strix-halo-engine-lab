@@ -1,5 +1,5 @@
 // Order and size rules of the shared drafter discovery (include/strix/session/drafter_discovery.hpp).
-#include "strix/session/drafter_discovery.hpp"
+#include "strix/session/mtp_draft_discovery.hpp"
 #include <array>
 #include <chrono>
 #include <fstream>
@@ -73,6 +73,31 @@ int main() try {
         in_mtp = discover_drafter_sidecar(mtp_model, shipped, "");
         require(in_mtp && in_mtp->name == "base" && in_mtp->how == "registry drafter 'base' at MTP/base.gguf",
             "without a preferred name the registry order decides (base at its source path)");
+    }
+
+    // Exercise the registry used by Flash Next HIP CLI/HTTP and CUDA HTTP.
+    {
+        const auto target = dir / "Qwen3.8-Flash-Next";
+        const auto checkpoint = target / "model.gguf";
+        auto candidates = mtp_drafter_candidates(checkpoint, {"qwen4exp", 48U, 2560U});
+        require(candidates.size() == 3U, "the Flash Next shape has three registered drafters");
+        for (auto& candidate : candidates) candidate.bytes = 10;  // Tiny files exercise the real path policy.
+        const auto& base = candidates.front();
+        const auto sibling_file = dir / "Qwen3.8-Flash-Next-mtp" / base.logical_name;
+        make(sibling_file, 9);
+        require(!discover_drafter_sidecar(checkpoint, candidates, strix::mtp_recommended_draft_profile),
+                "wrong-size weights in the sibling directory are refused");
+        make(sibling_file, 10);
+        auto selected = discover_drafter_sidecar(checkpoint, candidates, strix::mtp_recommended_draft_profile);
+        require(selected && selected->path == sibling_file &&
+                    selected->how == "registry drafter 'base' by logical name in the drafter sibling directory",
+                "the registered base weights load from the sibling directory");
+        require(mtp_drafter_candidates(checkpoint, {"qwen35", 48U, 2560U}).empty(),
+                "the sibling cannot bypass the target shape check");
+        make(target / base.logical_name, 10);
+        selected = discover_drafter_sidecar(checkpoint, candidates, strix::mtp_recommended_draft_profile);
+        require(selected && selected->path == target / base.logical_name,
+                "the model directory beats the sibling for the same profile");
     }
 
     // A size-0 registry entry accepts any non-empty file only.

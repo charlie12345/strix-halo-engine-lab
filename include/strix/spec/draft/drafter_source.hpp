@@ -20,7 +20,7 @@
 
 namespace strix::spec {
 
-enum class DrafterSource { off, explicit_file, beside_model, absent, rejected, context, not_requested, embedded };
+enum class DrafterSource { off, explicit_file, beside_model, absent, rejected, context, not_requested, embedded, sibling_directory };
 
 struct DrafterRequest {
     std::string_view file{};   // an explicit drafter file (empty: none given)
@@ -40,6 +40,7 @@ struct ResolvedDrafter {
     case DrafterSource::off: return "off";
     case DrafterSource::explicit_file: return "explicit";
     case DrafterSource::beside_model: return "beside-model";
+    case DrafterSource::sibling_directory: return "sibling-directory";
     case DrafterSource::embedded: return "embedded";
     case DrafterSource::absent: return "absent";
     case DrafterSource::rejected: return "rejected";
@@ -47,6 +48,28 @@ struct ResolvedDrafter {
     case DrafterSource::not_requested: return "not-requested";
     }
     return "unknown";
+}
+
+// Keep the path the caller opened, including any symlinks. The installation
+// next to that directory is named <model-directory>-<drafter>.
+[[nodiscard]] inline std::filesystem::path drafter_sibling_directory(const std::filesystem::path& model_directory,
+                                                                      std::string_view suffix) {
+    if (suffix.empty()) return {};
+    std::error_code error;
+    auto directory = std::filesystem::absolute(model_directory.empty() ? std::filesystem::path(".") : model_directory,
+                                               error).lexically_normal();
+    if (error) return {};
+    if (!directory.has_filename()) directory = directory.parent_path();
+    if (!directory.has_filename()) return {};
+    auto sibling = directory.filename();
+    sibling += "-";
+    sibling += std::filesystem::path(suffix);
+    return directory.parent_path() / sibling;
+}
+
+[[nodiscard]] inline bool is_auto_drafter(DrafterSource source) noexcept {
+    return source == DrafterSource::beside_model || source == DrafterSource::sibling_directory ||
+           source == DrafterSource::embedded;
 }
 
 // checkpoint: the model's checkpoint file (its directory holds the sidecar); file_name: the model's sidecar name.
@@ -67,10 +90,12 @@ struct ResolvedDrafter {
 
 // A drafter that is a directory (a block drafter: config.json + its weights), looked for beside the checkpoint under
 // the model's registry name (dir_name, relative to the checkpoint's directory); same rules as resolve_drafter_file.
+// If a sibling suffix is declared, also try the model-qualified sibling directory.
 // Present = the directory holds config.json; the engine never fetches it.
 [[nodiscard]] inline ResolvedDrafter resolve_drafter_dir(const DrafterRequest& request,
                                                          const std::filesystem::path& checkpoint,
-                                                         std::string_view dir_name) {
+                                                         std::string_view dir_name,
+                                                         std::string_view sibling_suffix = {}) {
     if (request.off && !request.file.empty())
         throw std::invalid_argument("a drafter directory and drafter off are exclusive");
     if (request.off) return {{}, DrafterSource::off, {}};
@@ -80,13 +105,16 @@ struct ResolvedDrafter {
     const auto beside = checkpoint.parent_path() / std::filesystem::path(dir_name);
     if (std::filesystem::is_regular_file(beside / "config.json", error))
         return {beside.string(), DrafterSource::beside_model, {}};
+    const auto sibling = drafter_sibling_directory(checkpoint.parent_path(), sibling_suffix);
+    if (!sibling.empty() && std::filesystem::is_regular_file(sibling / "config.json", error))
+        return {sibling.string(), DrafterSource::sibling_directory, {}};
     return {{}, DrafterSource::absent, {}};
 }
 
 // A sidecar found beside the model that the model's loader cannot use (unreadable, wrong schema): the run keeps its
 // context drafts and says why. An explicit file is not declined (its loader error stands).
 [[nodiscard]] inline ResolvedDrafter decline_drafter(const ResolvedDrafter& drafter, std::string reason) {
-    if (drafter.source != DrafterSource::beside_model && drafter.source != DrafterSource::embedded)
+    if (!is_auto_drafter(drafter.source))
         throw std::logic_error("only an automatically discovered drafter is declined");
     return {{}, DrafterSource::rejected, std::move(reason)};
 }

@@ -592,8 +592,9 @@ void test_drafter_resolver() {
     // ONE resolver for the command line and the server (inkling2_mini_drafters.hpp): the server asks it with nothing
     // named, exactly as a command line that names no drafter; the backend's default row decides the block drafter.
     namespace fs = std::filesystem;
-    const fs::path dir = fs::temp_directory_path() / "inkling2-mini-drafters-test";
-    fs::remove_all(dir);
+    const fs::path root = fs::temp_directory_path() / "inkling2-mini-drafters-test";
+    const fs::path dir = root / "inkling2-mini";
+    fs::remove_all(root);
     fs::create_directories(dir / strix::model_data::inkling2_mini::drafter::policy::block_drafter);
     std::ofstream(dir / strix::model_data::inkling2_mini::drafter::policy::drafter) << "x";
     std::ofstream(dir / strix::model_data::inkling2_mini::drafter::policy::block_drafter / "config.json") << "{}";
@@ -632,7 +633,20 @@ void test_drafter_resolver() {
             "a refused block drafter is declined, the sidecar stays");
     r = mini::mini_resolve_drafters({.speculating = false, .block_by_default = true}, ckpt, ok, ok);
     require(!r.block.enabled() && !r.dspark.enabled(), "no speculation: no drafter");
-    fs::remove_all(dir);
+    const auto sibling = root / "inkling2-mini-dflash2";
+    fs::rename(dir / strix::model_data::inkling2_mini::drafter::policy::block_drafter, sibling);
+    for (const bool hip : {true, false}) {
+        const bool by_default = mini::mini_block_by_default(strix::profile::Name::standard, hip);
+        r = mini::mini_resolve_drafters({.speculating = true, .block_by_default = by_default}, ckpt, ok, ok);
+        require(r.block.source == DrafterSource::sibling_directory && fs::path(r.block.path) == sibling &&
+                    r.dspark.source == DrafterSource::beside_model, "both default arms bind on the installed layout");
+    }
+    r = mini::mini_resolve_drafters({.dflash_off = true, .speculating = true, .block_by_default = true}, ckpt, ok, ok);
+    require(r.block.source == DrafterSource::off && r.dspark.enabled(), "--dflash off skips the installed sibling");
+    r = mini::mini_resolve_drafters({.speculating = true, .block_by_default = true}, ckpt, refuse, ok);
+    require(r.block.source == DrafterSource::rejected && r.dspark.enabled(),
+            "the installed sibling still goes through target validation");
+    fs::remove_all(root);
 }
 
 void test_block_lead_per_backend() {

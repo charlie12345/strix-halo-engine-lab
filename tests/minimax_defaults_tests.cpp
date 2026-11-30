@@ -1198,7 +1198,7 @@ void test_fast_product_profile_bundle() {
 
 // Shared TP2 exchange format (xport/exchange_format.hpp) through the one MiniMax resolver: default f32 everywhere with
 // the legacy identity and fingerprint; an explicit f16 is the named FAST policy tp2-xchg-f16-v0 (identity field,
-// fingerprint input, effective-config line); the exact baseline refuses it; bf16 / junk are refused.
+// fingerprint input, effective-config line); the exact baseline refuses either packed format.
 void test_tp2_exchange_format() {
     const auto fp = [](const EnvMap& m) { return md::profile_resolution(lookup(m)).fingerprint(); };
     const EnvMap off;
@@ -1217,8 +1217,28 @@ void test_tp2_exchange_format() {
     check(ps.policies == "msa-flash-bf16-l40-v1+tp2-xchg-f16-v0", "tp2 exchange: joins the bundle's policy list: " + ps.policies);
     check(md::prefill_identity(lookup(stack)) == "prefill_msa=msa-flash-bf16-l40-v1;tp2_exchange_fmt=f16;prefill_router=mm-pf-router-wmma-v1-l40-59;" + kOrderId,
           "tp2 exchange: bundle identity keeps its MSA field: " + md::prefill_identity(lookup(stack)));
+    const EnvMap bf16{{"STRIX_TP2_EXCHANGE_FMT", "bf16"}, {md::kProductProfileEnv, "fast"},
+                     {"STRIX_MM_FAST_PREFILL", "0"}};
+    const auto pb = md::prefill_policy(lookup(bf16));
+    check(pb.exchange_fmt == strix::xport::ExchangeFormat::bf16 && pb.policies == "tp2-xchg-bf16-rne-v1",
+          "tp2 exchange: opt-in BF16 uses its own named policy");
+    check(md::prefill_identity(lookup(bf16)) == "tp2_exchange_fmt=bf16;" + kOrderId && fp(bf16) != fp(f16) && fp(bf16) != fp(off),
+          "tp2 exchange: BF16 enters the cache identity and peer fingerprint");
+    check(strix::xport::exchange_payload_bytes(pb.exchange_fmt, 3, 6144) == 3U * 6144U * 2U,
+          "tp2 exchange: BF16 uses two wire bytes per element");
+    using strix::xport::round_exchange_bf16;
+    using strix::xport::exchange_bf16_overflow;
+    check(round_exchange_bf16(0x3f808000U) == 0x3f80U && round_exchange_bf16(0x3f818000U) == 0x3f82U,
+          "tp2 exchange: BF16 ties to even in both directions");
+    check(round_exchange_bf16(0x80000000U) == 0x8000U && round_exchange_bf16(0x7f800001U) == 0x7fc0U,
+          "tp2 exchange: BF16 preserves signed zero and quiets NaNs");
+    check(!exchange_bf16_overflow(0x7f7f7fffU) && exchange_bf16_overflow(0xff7f8000U) &&
+          !exchange_bf16_overflow(0x7f800000U) && !exchange_bf16_overflow(0x7f800001U),
+          "tp2 exchange: only finite inputs that round to infinity signal overflow");
     for (const auto& bad : {EnvMap{{"STRIX_TP2_EXCHANGE_FMT", "f16"}, {"STRIX_MM_BASELINE", "1"}},
-                            EnvMap{{"STRIX_TP2_EXCHANGE_FMT", "bf16"}}, EnvMap{{"STRIX_TP2_EXCHANGE_FMT", "F16"}}}) {
+                            EnvMap{{"STRIX_TP2_EXCHANGE_FMT", "bf16"}},
+                            EnvMap{{"STRIX_TP2_EXCHANGE_FMT", "bf16"}, {md::kProductProfileEnv, "fast"}, {"STRIX_MM_BASELINE", "1"}},
+                            EnvMap{{"STRIX_TP2_EXCHANGE_FMT", "F16"}}}) {
         bool threw = false;
         try { (void)md::prefill_policy(lookup(bad)); } catch (const std::invalid_argument&) { threw = true; }
         check(threw, "tp2 exchange: refused (baseline f16 / unknown format)");

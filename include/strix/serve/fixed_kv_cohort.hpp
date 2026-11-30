@@ -521,7 +521,11 @@ public:
             CohortBackend::propose(lane, room, tokens, probability);
         }
     }
-    [[nodiscard]] bool proposes_in_round() const override { return kRoundProposes; }
+    [[nodiscard]] bool proposes_in_round() const override {
+        if constexpr (kRoundProposes && requires(const Decoder& view) { { view.proposes_in_round() } -> std::convertible_to<bool>; })
+            return std::as_const(*decoder_).proposes_in_round();
+        return kRoundProposes;
+    }
     // A decoder may name the proposals that run no engine work (propose_slot_local(slot, room) const -> bool).
     [[nodiscard]] bool proposal_is_local(std::uint32_t lane, std::uint32_t room) const override {
         if constexpr (kProposes && requires(const Decoder& view) { { view.propose_slot_local(lane, room) } -> std::convertible_to<bool>; })
@@ -530,6 +534,7 @@ public:
     }
     void propose_round(std::span<const CohortProposal> lanes) override {
         if constexpr (kRoundProposes) {
+            if (!proposes_in_round()) return;
             before_work();
             decoder_->propose_slots(lanes);
         } else if constexpr (!kProposes) {

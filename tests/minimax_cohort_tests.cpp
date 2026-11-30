@@ -111,6 +111,7 @@ struct FakeEngine {
     std::vector<std::pair<std::uint32_t, std::uint64_t>> last;  // (slot, position) of the last call's rows
     std::vector<float> slice;
     bool mismatch = false;
+    bool slot_owner = false;
     bool has_drafter = false;  // a DSpark drafter is loaded
     bool taps = false;         // the engine's draft taps
     std::uint64_t device_kept = 0;  // device draft rows a step verified correct
@@ -129,6 +130,28 @@ struct FakeEngine {
                std::vector<double>& probability) {
         if (!has_drafter || !taps) throw std::logic_error("fake engine: a draft without the drafter's taps");
         collective("D " + std::to_string(slot) + " " + std::to_string(anchor) + "@" + std::to_string(pos));
+        draft_local(slot, anchor, pos, tokens, probability);
+    }
+    bool owns_draft_slots() const { return slot_owner; }
+    void draft_owned_slots(std::span<const strix::spec::pair_round::SlotDraft> lanes,
+                           std::span<std::array<std::uint32_t, strix::minimax::dspark::block>> results) {
+        trace.push_back("O " + std::to_string(lanes.size()));
+        strix::spec::pair_round::draft_from_slot_owners<strix::minimax::dspark::block>(
+            static_cast<std::uint32_t>(rank), lanes, results, [&](const auto& lane) {
+                std::array<std::uint32_t, strix::minimax::dspark::block> result{};
+                std::vector<std::uint32_t> tokens;
+                std::vector<double> probability;
+                draft_local(lane.slot, lane.anchor, lane.position, tokens, probability);
+                std::copy(tokens.begin(), tokens.end(), result.begin());
+                return result;
+            }, [&](auto out, auto in) { exchange_bytes(out.data(), in.data(), out.size()); });
+        for (std::size_t i = 0; i < lanes.size(); ++i) {
+            draft_pos[lanes[i].slot] = lanes[i].position;
+            draft_tokens[lanes[i].slot].assign(results[i].begin(), results[i].end());
+        }
+    }
+    void draft_local(std::uint32_t slot, std::uint32_t anchor, std::uint64_t pos, std::vector<std::uint32_t>& tokens,
+                     std::vector<double>& probability) {
         auto c = cache.at(slot);
         c.resize(cap, 0U);
         c[pos] = anchor;
@@ -318,12 +341,13 @@ void collect(sv::CohortDecoder& decoder, std::vector<sv::CohortResult>& results)
 
 // Both ranks through the production assembly (make_lead / follow) over one pipe.
 void run_pair(Run& run, const std::vector<sv::CohortRequest>& reqs, const mc::Options& options, bool windows = false,
-              unsigned group_width = 0) {
+              unsigned group_width = 0, bool slot_owner = false) {
     const std::uint64_t cap = options.capacity;
     Pipe pipe;
     run.rank0 = FakeEngine(0, true, &pipe, cap);
     run.rank1 = FakeEngine(1, true, &pipe, cap);
     run.rank0.width = run.rank1.width = group_width;
+    run.rank0.slot_owner = run.rank1.slot_owner = slot_owner;
     run.rank0.has_drafter = run.rank1.has_drafter = options.drafter_inflight != 0U;
     run.rank0.taps = run.rank1.taps = options.taps_always;
     std::thread follower([&] {
@@ -441,6 +465,24 @@ void single_windows() {
 
 // The route's default speculation on the pair: lookup windows and the device drafter's blocks (drafter contexts for every
 // live lane, as --dspark on with --dspark-inflight 8), then the auto cap (one context while one request is live).
+void pair_slot_owner_drafts() {
+    auto reqs = requests(4);
+    for (auto& r : reqs) r.traits = {1U};
+    Run run;
+    run_pair(run, reqs, opts(256, false, kSlots), true, 0U, true);
+    check(run.follower_error.empty() && run.results.size() == reqs.size(), "slot owner: both ranks finished");
+    for (std::size_t i = 0; i < std::min(reqs.size(), run.results.size()); ++i)
+        check(run.results[i].ids == solo_greedy(reqs[i], 256), "slot owner: exact target ids");
+    check(run.rank0.trace == run.rank1.trace && !run.rank0.mismatch && !run.rank1.mismatch,
+          "slot owner: both ranks replayed the same target calls");
+    check(std::any_of(run.rank0.trace.begin(), run.rank0.trace.end(), [](const auto& call) {
+        return call == "O 2" || call == "O 3" || call == "O 4";
+    }), "slot owner: at least two lanes shared a proposal exchange");
+    check(std::none_of(run.rank0.trace.begin(), run.rank0.trace.end(), [](const auto& call) {
+        return call.starts_with("D ");
+    }), "slot owner: prepared drafts avoid the per-lane exchange");
+}
+
 void pair_drafts() {
     for (const std::uint32_t n : {1U, 2U, 4U, 8U}) {
         auto reqs = requests(n);
@@ -847,6 +889,7 @@ int main() {
     pair_greedy();
     pair_sampled();
     pair_drafts();
+    pair_slot_owner_drafts();
     single_windows();
     context_end();
     if (failures != 0) {

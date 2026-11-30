@@ -66,9 +66,10 @@ __global__ __launch_bounds__(kCopyThreads) void copy_publish_kernel(std::byte* d
 // STRIX_TP2_EXCHANGE_FMT=f16 (xport/exchange_format.hpp): the copy kernel's pack form. Each block rounds its share of
 // the FP32 partial to binary16 into the TX slot (half the bytes), counts finite inputs that round to an infinity in
 // the host-coherent overflow word, and the last block publishes, as copy_publish_kernel does.
-__global__ __launch_bounds__(kCopyThreads) void pack_f16_publish_kernel(void* dst, const float* src, std::size_t elems,
+template<strix::xport::ExchangeFormat Format>
+__global__ __launch_bounds__(kCopyThreads) void pack_half_publish_kernel(void* dst, const float* src, std::size_t elems,
                                                                         unsigned* overflow, xfer::ProducerTarget target) {
-    if (strix::xport::hip::pack_f16_grid(dst, src, elems))
+    if (strix::xport::hip::pack_half_grid<Format>(dst, src, elems))
         __hip_atomic_fetch_add(overflow, 1U, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
     xfer::mmx_publish(target, gridDim.x);
 }
@@ -259,23 +260,32 @@ void Exchanger::send_copy(const void* local, std::size_t bytes, const Tag& tag) 
     post_job(s, bytes, tag);
 }
 
-void Exchanger::send_pack_f16(const float* local, std::size_t elems, const Tag& tag) {
+void Exchanger::send_pack_half(const float* local, std::size_t elems, const Tag& tag, strix::xport::ExchangeFormat format) {
+    using Format = strix::xport::ExchangeFormat;
+    if (format != Format::f16 && format != Format::bf16)
+        throw std::invalid_argument("mmpfx: packed message requires f16 or bf16");
     check();
     const std::size_t bytes = elems * 2;
     if (bytes == 0 || bytes > options_.capacity || elems % 8 != 0)
-        throw std::invalid_argument("mmpfx: f16 message size outside 1..capacity or not a multiple of 8 elements");
+        throw std::invalid_argument("mmpfx: packed message size outside 1..capacity or not a multiple of 8 elements");
     if (tag.slab_bytes != 0) throw std::invalid_argument("mmpfx: slabs are an FP32 row form; the f16 pack form has none");
     void* dst = tx();
     const std::uint64_t s = next_ + 1;
     const unsigned blocks =
         static_cast<unsigned>(std::clamp<std::size_t>((elems / 8 + kCopyThreads - 1) / kCopyThreads, 1, kCopyMaxBlocks));
-    hipLaunchKernelGGL(pack_f16_publish_kernel, dim3(blocks), dim3(kCopyThreads), 0, options_.stream, dst, local, elems,
-                       reinterpret_cast<unsigned*>(flags_dev_ + kOverflowWord), xfer::ProducerTarget{flags_dev_ + kTxFlag, counter_dev_, s});
-    hip_check(hipGetLastError(), "f16 pack kernel");
+    auto* const overflow = reinterpret_cast<unsigned*>(flags_dev_ + kOverflowWord);
+    const xfer::ProducerTarget target{flags_dev_ + kTxFlag, counter_dev_, s};
+    if (format == Format::bf16)
+        hipLaunchKernelGGL((pack_half_publish_kernel<Format::bf16>), dim3(blocks), dim3(kCopyThreads), 0,
+                           options_.stream, dst, local, elems, overflow, target);
+    else
+        hipLaunchKernelGGL((pack_half_publish_kernel<Format::f16>), dim3(blocks), dim3(kCopyThreads), 0,
+                           options_.stream, dst, local, elems, overflow, target);
+    hip_check(hipGetLastError(), "half pack kernel");
     post_job(s, bytes, tag);
 }
 
-std::uint64_t Exchanger::f16_overflows() const {
+std::uint64_t Exchanger::pack_overflows() const {
     return __atomic_load_n(reinterpret_cast<const unsigned*>(flags_host_ + kOverflowWord), __ATOMIC_ACQUIRE);
 }
 

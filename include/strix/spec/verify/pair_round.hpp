@@ -42,6 +42,30 @@ namespace strix::spec::pair_round {
 }
 
 inline constexpr std::uint32_t kMaxRows = 8;
+struct SlotDraft {
+    std::uint32_t slot;
+    std::uint32_t anchor;
+    std::uint64_t position;
+};
+
+// Both ranks enter in target order. Each owner computes its independent drafts before
+// the one symmetric exchange. Every proposal still goes through the target verifier.
+template<std::size_t N, class Draft, class Swap>
+void draft_from_slot_owners(std::uint32_t rank, std::span<const SlotDraft> lanes,
+                           std::span<std::array<std::uint32_t, N>> results, Draft&& draft, Swap&& swap) {
+    static_assert(N > 0);
+    if (rank > 1U || lanes.size() > kMaxRows || results.size() != lanes.size())
+        throw std::invalid_argument("slot drafter requires a two-rank pair and at most eight slots");
+    if (lanes.empty()) return;
+    std::array<std::array<std::uint32_t, N>, kMaxRows> local{}, peer{};
+    for (std::size_t i = 0; i < lanes.size(); ++i)
+        if (slot_drafter_rank(lanes[i].slot, 2U) == rank) local[i] = draft(lanes[i]);
+    swap(std::as_bytes(std::span(local).first(lanes.size())),
+         std::as_writable_bytes(std::span(peer).first(lanes.size())));
+    for (std::size_t i = 0; i < lanes.size(); ++i)
+        results[i] = slot_drafter_rank(lanes[i].slot, 2U) == rank ? local[i] : peer[i];
+}
+
 inline constexpr std::uint32_t kNoCommit = ~std::uint32_t{0};
 inline constexpr std::uint32_t kNoAccept = ~std::uint32_t{0};
 inline constexpr std::uint32_t kVerify = 0;  // Message::kind: a verify round (rows 0 = the end message)

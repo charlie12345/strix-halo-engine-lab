@@ -233,12 +233,20 @@ PrefillPolicy prefill_policy(const Lookup& env) {
     }
     // Shared TP2 exchange format: an explicit f16 is its own named FAST policy (tp2-xchg-f16-v0), like an explicit
     // FAST member; the exact baseline (STRIX_MM_BASELINE=1) refuses it (fail closed) and no profile selects it.
-    const auto xf = strix::xport::resolve_exchange_format(env(strix::xport::kExchangeFormatEnv), !baseline(env),
-                                                          "tp2-xchg-f16-v0, not under STRIX_MM_BASELINE=1");
+    const char* const format_env = env(strix::xport::kExchangeFormatEnv);
+    const auto requested_format = strix::xport::parse_exchange_format(format_env);
+    const std::string_view policy_name = requested_format == strix::xport::ExchangeFormat::bf16
+        ? "tp2-xchg-bf16-rne-v1" : "tp2-xchg-f16-v0";
+    const bool allow_packed = !baseline(env) &&
+        (requested_format != strix::xport::ExchangeFormat::bf16 || profile_column_selects_bundle(env));
+    const auto xf = strix::xport::resolve_exchange_format(format_env, allow_packed,
+                                                          std::string(policy_name) + ", not under STRIX_MM_BASELINE=1");
     p.exchange_fmt = xf.format;
     p.exchange_fmt_reason = xf.reason;
-    if (xf.format == strix::xport::ExchangeFormat::f16)
-        p.policies += std::string(p.policies.empty() ? "" : "+") + "tp2-xchg-f16-v0";
+    if (xf.format != strix::xport::ExchangeFormat::f32) {
+        if (!p.policies.empty()) p.policies += '+';
+        p.policies += policy_name;
+    }
     if (p.idx_wmma) p.policies += (p.policies.empty() ? "" : "+") + idx_wmma_policy(p.idx_wmma_layers);
     // FAST router product (bundle member or its own switch): the layers it runs on; layers without a router (dense)
     // are ignored. Admitted like the flash member (EXL3 MoE base only); an explicit value wins.
@@ -422,7 +430,7 @@ std::string prefill_identity(const Lookup& env) {
     for (std::size_t a = 0; a < p.policies.size();) {
         const std::size_t b = std::min(p.policies.find('+', a), p.policies.size());
         const std::string one = p.policies.substr(a, b - a);
-        if (one == "tp2-xchg-f16-v0") { a = b + 1; continue; }
+        if (one == "tp2-xchg-f16-v0" || one == "tp2-xchg-bf16-rne-v1") { a = b + 1; continue; }
         std::string& dst = one.rfind(kIdxWmmaPolicy, 0) == 0 ? idx : msa;
         dst += (dst.empty() ? "" : "+") + one;
         a = b + 1;

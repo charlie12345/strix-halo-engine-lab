@@ -50,6 +50,7 @@
 #include "strix/serve/fixed_kv_cohort.hpp"
 #include "strix/serve/pair_sampling.hpp"
 #include "strix/serve/replicated_cohort.hpp"
+#include "strix/spec/pair_round.hpp"
 
 #include <algorithm>
 #include <array>
@@ -307,6 +308,37 @@ public:
     [[nodiscard]] bool device_drafts() const {
         return drafter_enabled() && std::find(context_.begin(), context_.end(), true) != context_.end();
     }
+    [[nodiscard]] bool proposes_in_round() const {
+        if constexpr (requires { native_.owns_draft_slots(); }) return native_.owns_draft_slots();
+        else return false;
+    }
+    void propose_slots(std::span<const strix::serve::CohortProposal> proposals) {
+        if constexpr (requires { native_.owns_draft_slots(); }) {
+            if (!native_.owns_draft_slots()) return;
+            resolve_stage();
+            draft_ready_.fill(false);
+            std::array<strix::spec::pair_round::SlotDraft, kStepRows> lanes{};
+            std::array<std::array<std::uint32_t, dspark::block>, kStepRows> results{};
+            std::size_t count = 0;
+            for (const auto& proposal : proposals) {
+                const auto slot = proposal.lane;
+                check_slot(slot);
+                if (context_[slot] && proposal.room != 0U && frontier_[slot] + dspark::block + 1U < options_.capacity) {
+                    if (count == lanes.size()) throw std::logic_error("MiniMax slot draft: too many lanes");
+                    lanes[count++] = {slot, pending_[slot], frontier_[slot]};
+                }
+            }
+            native_.draft_owned_slots(std::span(lanes).first(count), std::span(results).first(count));
+            for (std::size_t i = 0; i < count; ++i) {
+                round_drafts_[lanes[i].slot] = results[i];
+                draft_ready_[lanes[i].slot] = true;
+            }
+        }
+    }
+    [[nodiscard]] bool propose_slot_local(std::uint32_t slot, std::uint32_t room) const {
+        return proposes_in_round() && slot < draft_ready_.size() &&
+            (draft_ready_[slot] || room == 0U || !context_[slot] || frontier_[slot] + dspark::block + 1U >= options_.capacity);
+    }
     void propose_slot(std::uint32_t slot, std::uint32_t room, std::vector<std::uint32_t>& tokens,
                       std::vector<double>& probability) {
         check_slot(slot);
@@ -314,7 +346,18 @@ public:
         probability.clear();
         if (!context_[slot] || room == 0U || frontier_[slot] + dspark::block + 1U >= options_.capacity) return;
         resolve_stage();
-        native_.draft(slot, pending_[slot], frontier_[slot], tokens, probability);
+        if (draft_ready_[slot]) {
+            const auto& draft = round_drafts_[slot];
+            tokens.assign(draft.begin(), draft.end());
+            draft_ready_[slot] = false;
+        } else if constexpr (requires { native_.owns_draft_slots(); }) {
+            if (native_.owns_draft_slots()) {
+                const strix::spec::pair_round::SlotDraft lane{slot, pending_[slot], frontier_[slot]};
+                std::array<std::uint32_t, dspark::block> draft{};
+                native_.draft_owned_slots(std::span(&lane, 1), std::span(&draft, 1));
+                tokens.assign(draft.begin(), draft.end());
+            } else native_.draft(slot, pending_[slot], frontier_[slot], tokens, probability);
+        } else native_.draft(slot, pending_[slot], frontier_[slot], tokens, probability);
         if (tokens.size() > room) tokens.resize(room);
         if (probability.size() > tokens.size()) probability.resize(tokens.size());
     }
@@ -477,6 +520,8 @@ private:
         for (std::size_t i = 0; i < next.size(); ++i) top[i] = next[i];
     }
 
+    std::array<std::array<std::uint32_t, dspark::block>, kStepRows> round_drafts_{};
+    std::array<bool, kStepRows> draft_ready_{};
     Native& native_;
     Options options_;
     bool taps_ = false;

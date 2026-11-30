@@ -802,10 +802,25 @@ struct Engine::Impl {
     // FAST only. The producers then write FP32 into device buffers (part / grp_part), the module's pack kernel rounds
     // them to binary16 into the TX slot, and post_exchange widens both ranks' halves (same bits on both ranks).
     strix::xport::ExchangeFormat pf_fmt = strix::xport::ExchangeFormat::f32;
-    bool pf_fmt_f16_ready = false;   // resolved f16 at load: the per-member device partials exist (--ab x16fmt needs it)
-    std::uint64_t pf_f16_overflow0 = 0;  // module overflow count at the prefill start
+    bool pf_fmt_half_ready = false;   // resolved f16 at load: the per-member device partials exist (--ab x16fmt needs it)
+    std::uint64_t pf_pack_overflow0 = 0;  // module overflow count at the prefill start
     strix::minimax::pfx::Stats pf_stats0{};  // module counters at the prefill start (exchange receipt)
-    bool pf_half() const { return pf_active && pf_fmt == strix::xport::ExchangeFormat::f16; }
+    bool pf_half() const { return pf_active && pf_fmt != strix::xport::ExchangeFormat::f32; }
+    void check_prefill_pack(bool packed) {
+        const auto overflow = pf->pack_overflows() - pf_pack_overflow0;
+        bool failed = overflow != 0;
+        if (packed && pf_fmt == strix::xport::ExchangeFormat::bf16) {
+            // Both sides must reject an image when one side's finite FP32 partial
+            // became an infinity. At this point PFX is drained.
+            const std::byte local{static_cast<unsigned char>(failed)};
+            std::byte remote{};
+            const dist::Tag tag{static_cast<std::uint32_t>(dist::TagKind::control), 0x42313646U, controls++};
+            comm.exchange_host({&local, 1U}, {&remote, 1U}, tag);
+            failed = failed || remote != std::byte{};
+        }
+        if (failed) throw std::runtime_error(std::string("STRIX_TP2_EXCHANGE_FMT=") +
+            strix::xport::exchange_format_name(pf_fmt) + ": a finite partial rounded to infinity");
+    }
     bool pf_async_start = true, pf_late_src_fence = true;
     std::size_t pf_async_min_rows = 2048;
     // Persistent per-member/per-activation-bank fences. Children currently fit
@@ -1086,7 +1101,7 @@ struct Engine::Impl {
             if (!policy.note.empty()) std::fprintf(stderr, "minimax fast prefill: %s\n", policy.note.c_str());
             pf_fmt = policy.exchange_fmt;
             if (pf_fmt != strix::xport::ExchangeFormat::f32)
-                std::fprintf(stderr, "prefill identity tp2-xchg-%s FAST (TP2 prefill exchange partials in binary16: %s)\n",
+                std::fprintf(stderr, "prefill identity tp2-xchg-%s FAST (TP2 prefill exchange with 16-bit partials: %s)\n",
                              strix::xport::exchange_format_name(pf_fmt), policy.exchange_fmt_reason.c_str());
         }
         if (pf_msa_flash != 0 && defaults::msa_flash_decline_reason(pf_msa_rework != 0, attn_prefill_fused,
@@ -1378,7 +1393,7 @@ struct Engine::Impl {
         {  // shared TP2 exchange format (one resolver: defaults::prefill_policy)
             const char* xfmt = strix::envcfg::text(strix::xport::kExchangeFormatEnv);
             rr::lever("minimax.tp2_exchange_fmt", xfmt != nullptr && *xfmt != 0 ? xfmt : "default", strix::xport::exchange_format_name(pf_fmt),
-                      pf_fmt == strix::xport::ExchangeFormat::f16 ? rr::Reason::selected : rr::Reason::disabled);
+                      pf_fmt != strix::xport::ExchangeFormat::f32 ? rr::Reason::selected : rr::Reason::disabled);
         }
         {   // Linear K order of the prefill MoE + dense v4 linears (STRIX_MMX_PF_ORDER): a bit-changing contract, so the
             // gate witnesses it as a FAST layer set over every layer (onset 0).
@@ -1641,13 +1656,13 @@ struct Engine::Impl {
                 if (pf_comm_interleave) {
                     grp_part.push_back(dalloc<float>(T * kHidden));
                     grp_remote.push_back(dalloc<float>(T * kHidden));
-                } else if (pf_fmt == strix::xport::ExchangeFormat::f16) {  // f16 exchange: each member's FP32 partial
+                } else if (pf_fmt != strix::xport::ExchangeFormat::f32) {  // f16 exchange: each member's FP32 partial
                     grp_part.push_back(dalloc<float>(T * kHidden));
                 }
             }
             // f16 exchange on the module path: the communicator backend's member partials (allocated by default) or
             // the ones above are the grouped producers' FP32 outputs; the module path never reads them otherwise.
-            pf_fmt_f16_ready = pf_fmt == strix::xport::ExchangeFormat::f16 && grp_part.size() + 1 >= pf_group;
+            pf_fmt_half_ready = pf_fmt != strix::xport::ExchangeFormat::f32 && grp_part.size() + 1 >= pf_group;
         }
         for (auto& bank : pf_fences) {
             for (unsigned c = 0; c < pf_group; ++c) {
@@ -1926,6 +1941,7 @@ struct Engine::Impl {
         moe::hip::PostExchangeView pv{static_cast<std::uint32_t>(n), h, opt.rank == 0 ? local : peer, opt.rank == 0 ? peer : local,
                                       norm_w, hn, router_w, bias, ids_d, wts4_d};
         pv.half_parts = pf_half();
+        pv.bf16_parts = pv.half_parts && pf_fmt == strix::xport::ExchangeFormat::bf16;
         enqueue_post(pv, nullptr);
         if (pf_active) pf->retire();  // the only consumer of both slots is enqueued
     }
@@ -1943,7 +1959,7 @@ struct Engine::Impl {
             strix::minimax::pfx::Tag pf_tag{which + 1, layer, calls, pf_slab_bytes(n)};
             if (tl) pf_tag.timing = tl->slab_message(pf->sent() + 1, bytes, pf_tag.slab_bytes);
             // A slab tag makes Route::wait() take recv_slabs() + wait_slab(0); post_view() waits for the later slabs.
-            const auto pf_post_ticket = pf_half() ? pf_route.post_pack_f16(local, n * kHidden, pf_tag)
+            const auto pf_post_ticket = pf_half() ? pf_route.post_pack_half(local, n * kHidden, pf_tag, pf_fmt)
                                                   : pf_route.post(local, bytes, pf_tag);
             if (tl) tl->mark("exchange-send", false);
             const auto x = pf_route.wait(pf_post_ticket);
@@ -3070,7 +3086,7 @@ struct Engine::Impl {
         task.open = true;
         if (pf != nullptr) {  // TP2 exchange receipt (STRIX_TP2_EXCHANGE_FMT): this prefill's module messages
             pf_stats0 = pf->stats();
-            pf_f16_overflow0 = pf->f16_overflows();
+            pf_pack_overflow0 = pf->pack_overflows();
         }
         if (auto* t = child_bank ? child_timeline.get() : timeline.get()) t->begin();
     }
@@ -3198,9 +3214,7 @@ struct Engine::Impl {
                                                              st.exchanges - pf_stats0.exchanges, st.bytes - pf_stats0.bytes,
                                                              st.wire - pf_stats0.wire);
                     // Fail closed: a finite FP32 partial that rounded to an infinity poisons both ranks' residual.
-                    if (const auto ov = pf->f16_overflows() - pf_f16_overflow0; ov != 0)
-                        throw std::runtime_error("STRIX_TP2_EXCHANGE_FMT=f16: " + std::to_string(ov) +
-                                                 " pack threads saw a partial beyond the binary16 range (use f32)");
+                    check_prefill_pack(half);
                 }
                 hip_ok(hipDeviceSynchronize(), "prefill");
                 if (task.idx_wmma_executed.count() != 0) {
@@ -3372,7 +3386,7 @@ struct Engine::Impl {
         tap_sink = {};
         if (pf != nullptr) {
             pf_stats0 = pf->stats();
-            pf_f16_overflow0 = pf->f16_overflows();
+            pf_pack_overflow0 = pf->pack_overflows();
         }
         gemv = false;
         tl = timeline.get();
@@ -3421,9 +3435,7 @@ struct Engine::Impl {
                     strix::xport::print_exchange_receipt(opt.rank, half ? pf_fmt : strix::xport::ExchangeFormat::f32,
                                                          st.exchanges - pf_stats0.exchanges, st.bytes - pf_stats0.bytes,
                                                          st.wire - pf_stats0.wire);
-                if (const auto ov = pf->f16_overflows() - pf_f16_overflow0; ov != 0)
-                    throw std::runtime_error("STRIX_TP2_EXCHANGE_FMT=f16: " + std::to_string(ov) +
-                                             " pack threads saw a partial beyond the binary16 range (use f32)");
+                check_prefill_pack(half);
             }
             hip_ok(hipDeviceSynchronize(), "prefill slots");
             if (model_fast_i4) jit_collect(true);
@@ -3566,7 +3578,7 @@ struct Engine::Impl {
                 const auto ht = tl ? tl->host_begin("send") : 0;
                 px::Tag tag{which + 1, L, calls + c, pf_slab_bytes(N[c])};
                 if (tl) tag.timing = tl->slab_message(pf->sent() + 1, bytes, tag.slab_bytes);
-                if (half) pf->send_pack_f16(produced, N[c] * kHidden, tag);
+                if (half) pf->send_pack_half(produced, N[c] * kHidden, tag, pf_fmt);
                 else if (produced == pf->tx()) pf->send(bytes, tag);
                 else pf->send_copy(produced, bytes, tag);
                 if (tl) tl->host_end(ht, false);
@@ -3684,7 +3696,7 @@ struct Engine::Impl {
                 bool grouped = span >= 2;
                 for (std::size_t c = c0; grouped && c < c0 + span; ++c)
                     grouped = N[c] >= mmoe::prefill_moe_group_min_rows() &&
-                              (via_comm || (half ? pf_fmt_f16_ready : pf_inplace || (pf_tx_uncached && N[c] > kMaxStepRows)));
+                              (via_comm || (half ? pf_fmt_half_ready : pf_inplace || (pf_tx_uncached && N[c] > kMaxStepRows)));
                 if (!grouped) {
                     for (std::size_t c = c0; c < c0 + span; ++c) {
                         post_router(c);
@@ -4442,6 +4454,8 @@ void Engine::agree_pair(const ModelContentIdentity& model, bool serving, std::ui
             "prefill framing or CRC", "prefill message chunk"};
         const strix::dist::Tag tag{static_cast<std::uint32_t>(strix::dist::TagKind::control), 0x4d4d484cU, 0U};
         (void)strix::pair::exchange_hello(hello, [&](auto out, auto in) { m.comm.exchange_host(out, in, tag); }, fields);
+        if (m.pf_fmt == strix::xport::ExchangeFormat::bf16 && (!m.pf_on || m.pf_force_comm))
+            throw std::invalid_argument("STRIX_TP2_EXCHANGE_FMT=bf16 requires active PFX prefill on both ranks");
         std::printf("rank %u: route fingerprint %016llx agreed with the peer\n", m.opt.rank, static_cast<unsigned long long>(hello.route));
     } catch (...) {
         m.comm.cancel_pending("MiniMax pair hello failed");
@@ -4493,7 +4507,9 @@ void Engine::set_prefill_headless(bool on) {
 bool Engine::prefill_headless() const { return impl_->pf_headless; }
 void Engine::set_prefill_exchange_f16(bool on) {
     impl_->no_task("set_prefill_exchange_f16");
-    if (on && !impl_->pf_fmt_f16_ready && impl_->pf_fmt != strix::xport::ExchangeFormat::f16)
+    if (impl_->pf_fmt == strix::xport::ExchangeFormat::bf16)
+        throw std::invalid_argument("x16fmt A/B requires the f16 route");
+    if (on && !impl_->pf_fmt_half_ready && impl_->pf_fmt != strix::xport::ExchangeFormat::f16)
         throw std::invalid_argument("set_prefill_exchange_f16: start the process with STRIX_TP2_EXCHANGE_FMT=f16 (FAST)");
     impl_->pf_fmt = on ? strix::xport::ExchangeFormat::f16 : strix::xport::ExchangeFormat::f32;
 }

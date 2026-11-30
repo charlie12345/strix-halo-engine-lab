@@ -8,6 +8,7 @@
 #include "minimax/session/runtime.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/pair/lockstep.hpp"
+#include "strix/spec/pair_round.hpp"
 #include <algorithm>
 #include <cstdlib>
 namespace strix::minimax::serve::native {
@@ -184,6 +185,17 @@ struct Runner {
         Drafts out;
         out.tokens = ms::draft_block(eng, *dd, slot, anchor, pos, ds::block);
         return out;
+    }
+    void draft_owned_slots(std::span<const strix::spec::pair_round::SlotDraft> lanes,
+                           std::span<std::array<std::uint32_t, ds::block>> results) {
+        if (dd == nullptr) throw std::logic_error("slot draft needs DSpark");
+        for (const auto& lane : lanes)
+            if (lane.slot >= eng.slots() || ((contexts >> lane.slot) & 1U) == 0)
+                throw std::runtime_error("slot draft: retired drafter context");
+        // Each owner has only a vocabulary shard. The target verifies these proposals just like paired-head drafts.
+        strix::spec::pair_round::draft_from_slot_owners<ds::block>(eng.rank(), lanes, results,
+            [&](const auto& lane) { return ms::draft_block(eng, *dd, lane.slot, lane.anchor, lane.position, ds::block, false); },
+            [&](auto local, auto peer) { eng.exchange_bytes(local.data(), peer.data(), local.size()); });
     }
     // One step; then each slot of `append` gets its committed rows appended (its anchor + the drafts the target accepted:
     // the window's contiguous tap rows, before the next call overwrites them). The rows are staged and appended in one

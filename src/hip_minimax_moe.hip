@@ -11,6 +11,7 @@
 #include <initializer_list>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace strix::minimax::moe::hip {
 namespace {
@@ -53,7 +54,13 @@ struct SplitRow {
 __device__ __forceinline__ SplitRow split_row(const float* base, unsigned r, unsigned rows, unsigned head) {
     return SplitRow{base, std::size_t{r} * head, std::size_t{rows} * head + std::size_t{r} * (kHidden - head) - head, head};
 }
-template <unsigned Ilp, bool Sum = false, bool Split = false, bool Half = false>
+template<bool Bf16, class Word>
+__device__ inline float widen_exchange_word(Word word) {
+    if constexpr (Bf16) return strix::xport::hip::widen_bf16(word);
+    else return static_cast<float>(word);
+}
+
+template <unsigned Ilp, bool Sum = false, bool Split = false, bool Half = false, bool Bf16 = false>
 __global__ __launch_bounds__(kNormThreads) void post_exchange_kernel(PostExchangeView v) {
     static_assert(!(Half && (Sum || Split)), "binary16 partials cannot be folded or split");
     __shared__ __attribute__((aligned(16))) float hs[kHidden];  // 16-byte aligned: mode 2 stages float4 rows here
@@ -87,8 +94,9 @@ __global__ __launch_bounds__(kNormThreads) void post_exchange_kernel(PostExchang
         s0 = split_row(v.part0, r, v.rows, v.split_head);
         if constexpr (!Sum) s1 = split_row(v.part1, r, v.rows, v.split_head);
     }
-    [[maybe_unused]] const _Float16* q0 = Half ? reinterpret_cast<const _Float16*>(v.part0) + static_cast<std::size_t>(r) * kHidden : nullptr;
-    [[maybe_unused]] const _Float16* q1 = Half ? reinterpret_cast<const _Float16*>(v.part1) + static_cast<std::size_t>(r) * kHidden : nullptr;
+    using Word = std::conditional_t<Bf16, std::uint16_t, _Float16>;
+    [[maybe_unused]] const Word* q0 = Half ? reinterpret_cast<const Word*>(v.part0) + static_cast<std::size_t>(r) * kHidden : nullptr;
+    [[maybe_unused]] const Word* q1 = Half ? reinterpret_cast<const Word*>(v.part1) + static_cast<std::size_t>(r) * kHidden : nullptr;
     float acc = 0.0F;
     if constexpr (Ilp == 2) {  // STRIX_MM_XB_POSTILP mode 2: the partials (GPU-uncached exchange slots) staged into LDS
         // with coalesced 16-byte loads (4x fewer uncached requests), then the plain chain reads them from LDS: same
@@ -101,8 +109,13 @@ __global__ __launch_bounds__(kNormThreads) void post_exchange_kernel(PostExchang
             const auto* h1v = reinterpret_cast<const uint4*>(q1);
             for (unsigned k = t; k < kHidden / 8U; k += kNormThreads) {
                 const uint4 x0 = h0v[k], x1 = h1v[k];
-                strix::xport::hip::widen_f16x8(x0, hs + 8U * k);
-                strix::xport::hip::widen_f16x8(x1, ys + 8U * k);
+                if constexpr (Bf16) {
+                    strix::xport::hip::widen_bf16x8(x0, hs + 8U * k);
+                    strix::xport::hip::widen_bf16x8(x1, ys + 8U * k);
+                } else {
+                    strix::xport::hip::widen_f16x8(x0, hs + 8U * k);
+                    strix::xport::hip::widen_f16x8(x1, ys + 8U * k);
+                }
             }
         }
         for (unsigned k = t; !Half && k < kHidden / 4U; k += kNormThreads) {
@@ -144,8 +157,8 @@ __global__ __launch_bounds__(kNormThreads) void post_exchange_kernel(PostExchang
                 b[q] = *s0.at(j);
                 c[q] = Sum ? 0.0F : *s1.at(j);
             } else {
-                b[q] = Half ? static_cast<float>(q0[j]) : p0[j];
-                c[q] = Sum ? 0.0F : Half ? static_cast<float>(q1[j]) : p1[j];
+                b[q] = Half ? widen_exchange_word<Bf16>(q0[j]) : p0[j];
+                c[q] = Sum ? 0.0F : Half ? widen_exchange_word<Bf16>(q1[j]) : p1[j];
             }
         }
 #pragma unroll
@@ -161,8 +174,8 @@ __global__ __launch_bounds__(kNormThreads) void post_exchange_kernel(PostExchang
             float x;
             if constexpr (Split) x = Sum ? h[j] + *s0.at(j) : h[j] + (*s0.at(j) + *s1.at(j));
             else {
-                const float a0 = Half ? static_cast<float>(q0[j]) : p0[j];
-                x = Sum ? h[j] + a0 : h[j] + (a0 + (Half ? static_cast<float>(q1[j]) : p1[j]));
+                const float a0 = Half ? widen_exchange_word<Bf16>(q0[j]) : p0[j];
+                x = Sum ? h[j] + a0 : h[j] + (a0 + (Half ? widen_exchange_word<Bf16>(q1[j]) : p1[j]));
             }
             h[j] = x;
             hs[j] = x;
@@ -421,10 +434,15 @@ void enqueue_post_exchange(const PostExchangeView& v, hipStream_t stream) {
     }
     if (v.ilp == 2 && ((reinterpret_cast<std::uintptr_t>(v.part0) | reinterpret_cast<std::uintptr_t>(v.part1)) & 15U) != 0)
         throw std::invalid_argument("minimax post-exchange: ilp mode 2 needs 16-byte aligned partials");
-    if (v.half_parts && v.split_head != 0) throw std::invalid_argument("minimax post-exchange: f16 partials cannot use split frames");
+    if (v.bf16_parts && !v.half_parts) throw std::invalid_argument("minimax post-exchange: invalid BF16 partials");
+    if (v.half_parts && v.split_head != 0) throw std::invalid_argument("minimax post-exchange: 16-bit partials cannot use split frames");
     if (v.half_parts) {
-        if (v.part0 == nullptr || v.part1 == nullptr) throw std::invalid_argument("minimax post-exchange: f16 partials need both slots");
-        if (v.ilp == 2) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (post_exchange_kernel<2, false, false, true>), dim3(v.rows), dim3(kNormThreads), 0, stream, v);
+        if (v.part0 == nullptr || v.part1 == nullptr) throw std::invalid_argument("minimax post-exchange: 16-bit partials need both slots");
+        if (v.bf16_parts) {
+            if (v.ilp == 2) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (post_exchange_kernel<2, false, false, true, true>), dim3(v.rows), dim3(kNormThreads), 0, stream, v);
+            else if (v.ilp == 1) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (post_exchange_kernel<1, false, false, true, true>), dim3(v.rows), dim3(kNormThreads), 0, stream, v);
+            else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (post_exchange_kernel<0, false, false, true, true>), dim3(v.rows), dim3(kNormThreads), 0, stream, v);
+        } else if (v.ilp == 2) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (post_exchange_kernel<2, false, false, true>), dim3(v.rows), dim3(kNormThreads), 0, stream, v);
         else if (v.ilp == 1) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (post_exchange_kernel<1, false, false, true>), dim3(v.rows), dim3(kNormThreads), 0, stream, v);
         else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (post_exchange_kernel<0, false, false, true>), dim3(v.rows), dim3(kNormThreads), 0, stream, v);
     } else if (v.split_head != 0) {  // split-producer chunk frame (opt-in): the same kernels with chunk-major partial addressing

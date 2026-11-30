@@ -9,6 +9,7 @@
 #include "strix/spec/block_drafter.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -88,6 +89,126 @@ void test_geometry() {
     check(raw->allocated == 3U, "slots allocated once for every lane");
     check(cohort.lanes() == 3U && cohort.rows_per_forward() == 4U && cohort.max_positions() == 64U,
           "geometry reported");
+}
+
+struct SharedScratchDecoder : GreedyDecoder {
+    std::array<std::uint32_t, 3> state{};
+    std::array<std::uint32_t, 2> scratch{};
+    bool ready = true, fail = false, emits_first = false;
+    unsigned starts = 0, polls = 0;
+
+    [[nodiscard]] bool prefill_emits_first() const { return emits_first; }
+    [[nodiscard]] std::size_t prefill_scratch_capacity() const { return scratch.size(); }
+    [[nodiscard]] std::size_t prefill_scratch_rows(std::size_t tokens) const { return tokens; }
+    [[nodiscard]] bool prefill_scratch_ready() {
+        ++polls;
+        return ready;
+    }
+    void prefill_slot(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first) {
+        ++starts;
+        if (!ready) throw std::logic_error("scratch overwritten before its fence");
+        if (tokens.empty() || tokens.size() > scratch.size()) throw std::logic_error("invalid fake scratch extent");
+        std::ranges::copy(tokens, scratch.begin());
+        if (fail) {
+            ready = false;
+            throw std::runtime_error("prefill failed after submission");
+        }
+        state.at(lane) = (first ? 0U : state.at(lane)) + scratch[tokens.size() - 1U];
+    }
+    std::uint32_t prefill_slot_first(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first) {
+        prefill_slot(lane, tokens, first);
+        return state.at(lane);
+    }
+    std::uint32_t prefill_slot_piece(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first, bool final) {
+        const auto top = prefill_slot_first(lane, tokens, first);
+        return final ? top : 0U;
+    }
+    [[nodiscard]] strix::serve::PrefillGroupCapacity prefill_group_capacity() const {
+        return {3U, 6U, 2U};
+    }
+    [[nodiscard]] std::uint32_t prefill_route_class(std::uint64_t) const { return 0U; }
+    void prefill_group_first(std::span<const std::uint32_t> lanes,
+                             std::span<const std::span<const std::uint32_t>> prompts,
+                             std::span<std::uint32_t> tops) {
+        for (std::size_t i = 0; i < lanes.size(); ++i) tops[i] = prefill_slot_first(lanes[i], prompts[i], true);
+    }
+};
+
+void test_shared_prefill_arena() {
+    auto decoder = std::make_unique<SharedScratchDecoder>();
+    auto& engine = *decoder;
+    unsigned policies = 0;
+    FixedKvCohort<SharedScratchDecoder> cohort(std::move(decoder), 64U, 3U, 3U,
+        [&policies](auto&, const auto&, bool) { ++policies; });
+    const std::uint32_t a[] = {7U, 8U}, b[] = {9U}, oversize[] = {1U, 2U, 3U};
+    cohort.prefill(0U, a, true);
+    cohort.prefill(1U, b, true);
+    check(engine.state == std::array<std::uint32_t, 3>{8U, 9U, 0U} && engine.polls == 0U,
+          "success reuses one scratch without another fence check and preserves each lane's state");
+
+    engine.fail = true;
+    check(throws([&] { cohort.prefill(0U, a, false); }), "failed prefill may leave a submission in flight");
+    check(throws([&] { cohort.prefill(1U, oversize, true); }) && engine.polls == 0U && policies == 3U,
+          "over-capacity reservation does not touch the fence, policy or scratch");
+    check(!throws([&] { cohort.release(1U); }) && engine.polls == 0U, "unrelated lane can retire immediately");
+    check(throws([&] { cohort.release(0U); }), "in-flight borrower cannot retire");
+    check(throws([&] { cohort.prefill(1U, b, true); }) && engine.starts == 3U,
+          "another lane cannot overwrite scratch before completion");
+    const CohortGroup group[] = {{1U, 1U}};
+    std::uint32_t top[1] = {};
+    check(throws([&] { cohort.verify(group, b, top); }) && engine.last_slots.empty(),
+          "decode sharing the storage also observes the fence");
+    engine.ready = true;
+    engine.fail = false;
+    cohort.release(0U);
+    cohort.prefill(0U, b, true);
+    check(engine.state == std::array<std::uint32_t, 3>{9U, 9U, 0U} && policies == 4U,
+          "completed fence allows slot retirement and reuse without changing another lane");
+}
+
+void test_prefill_arena_fence_error() {
+    bool fence_error = true;
+    strix::session::PrefillArena arena(2U, 2U, [&fence_error] {
+        if (fence_error) throw std::runtime_error("fake fence error");
+        return true;
+    });
+    const std::uint32_t a[] = {0U}, b[] = {1U};
+    {
+        auto lease = arena.try_acquire(a, 2U);
+        auto borrower = std::move(lease);
+        check(borrower.has_value() && !arena.try_acquire(b, 1U) && !arena.can_retire(0U),
+              "moving a live lease keeps its arena and lane reserved");
+    }
+    check(throws([&] { (void)arena.try_acquire(b, 1U); }) && throws([&] { (void)arena.can_retire(0U); }),
+          "a throwing fence leaves the reservation and its lane pinned");
+    fence_error = false;
+    check(arena.can_retire(0U) && arena.try_acquire(b, 1U), "retry reclaims the arena after the fence completes");
+}
+
+void test_group_prefill_arena() {
+    auto decoder = std::make_unique<SharedScratchDecoder>();
+    auto& engine = *decoder;
+    engine.emits_first = true;
+    FixedKvCohort<SharedScratchDecoder> cohort(std::move(decoder), 64U, 3U, 3U);
+    const std::uint32_t a[] = {7U, 8U}, b[] = {9U};
+    strix::serve::CohortPrefillScope scope{3U};
+    scope.final = false;
+    cohort.prefill_request(0U, a, true, scope);
+    cohort.prefill(0U, b, false);
+    check(cohort.prefill_top(0U) == 17U && engine.polls == 0U, "nonfinal piece releases its completed lease");
+
+    const strix::serve::CohortPrompt members[] = {{0U, a, true}, {2U, b, true}};
+    engine.fail = true;
+    check(throws([&] { cohort.prefill_group(members); }), "group failure leaves its arena fenced");
+    check(throws([&] { cohort.release(2U); }) && throws([&] { cohort.release(0U); }) &&
+          !throws([&] { cohort.release(1U); }), "fence pins all prompt group members, including undispatched ones");
+    engine.ready = true;
+    engine.fail = false;
+    cohort.release(2U);
+    cohort.release(0U);
+    cohort.prefill_group(members);
+    check(cohort.prefill_top(0U) == 8U && cohort.prefill_top(2U) == 9U,
+          "group exceeding one pass reuses scratch and its members keep separate results");
 }
 
 void test_greedy_window() {
@@ -997,7 +1118,52 @@ struct MixedRun {
     std::uint32_t passes = 0, decode_passes = 0, max_windows_in_pass = 0, max_rows_in_pass = 0, decode_beside_stage = 0;
 };
 
-MixedRun run_mixed(std::uint32_t lanes, std::uint32_t rows, std::uint32_t max_draft, std::vector<std::uint32_t> by_live) {
+struct MixedScoreDecoder : MixedDecoder {
+    [[nodiscard]] bool mixed_slot_scores_supported() const { return true; }
+    [[nodiscard]] bool final_logits_supported() const { return true; }
+    [[nodiscard]] std::uint32_t logit_width() const { return 1U; }
+    void read_slot_logits(std::uint32_t row, std::span<float> output) const {
+        output.front() = static_cast<float>(scores.at(row));
+    }
+    void stage_slot_rows(std::span<const strix::serve::SlotRows> lanes, std::span<const std::uint32_t> tokens,
+                         std::span<std::uint32_t> top, bool reads_scores = false) {
+        MixedDecoder::stage_slot_rows(lanes, tokens, top);
+        scores.clear();
+        if (reads_scores) scores.assign(top.begin(), top.end());
+    }
+    std::vector<std::uint32_t> scores;
+};
+
+void test_mixed_scores() {
+    auto decoder = std::make_unique<MixedScoreDecoder>();
+    auto* raw = decoder.get();
+    FixedKvCohort<MixedScoreDecoder> cohort(std::move(decoder), 64U, 12U, 4U);
+    for (std::uint32_t lane = 0; lane < 4U; ++lane) {
+        const std::uint32_t prompt[] = {31U + lane, 32U, 33U};
+        cohort.prefill(lane, prompt, true);
+    }
+    const auto before = raw->history;
+    const CohortGroup groups[] = {{3U, 3U, false}, {2U, 1U, true}, {1U, 2U, false}, {0U, 1U, true}};
+    const std::uint32_t tokens[] = {30U, 35U, 34U, 41U, 31U, 32U, 53U};
+    std::uint32_t top[7] = {};
+    cohort.verify(groups, tokens, top);
+    check(raw->passes == 1U && raw->decode_passes == 0U && raw->max_rows_in_pass == 7U,
+          "mixed scores: every active lane in one pass");
+    check(cohort.read_final_logits(2U).front() == static_cast<float>(top[3]) &&
+          cohort.read_final_logits(0U).front() == static_cast<float>(top[6]),
+          "mixed scores: a sampled lane reads its physical row after ragged windows");
+    check(throws([&] { (void)cohort.read_final_logits(3U); }), "mixed scores: draft windows have no score consumer");
+    cohort.release(1U);
+    const std::uint32_t keep[] = {2U, 1U, 2U, 1U};
+    cohort.commit(keep);
+    check(raw->history[3].size() == before[3].size() + 2U && raw->history[2].back() == 41U &&
+          raw->history[1] == before[1] && raw->history[0].back() == 53U,
+          "mixed scores: keep or discard each slot independently");
+    check(throws([&] { (void)cohort.read_final_logits(2U); }), "mixed scores: commit withdraws scores");
+}
+
+MixedRun run_mixed(std::uint32_t lanes, std::uint32_t rows, std::uint32_t max_draft,
+                   std::vector<std::uint32_t> by_live, bool priced = false) {
     using strix::serve::CohortConfig;
     using strix::serve::CohortDecoder;
     using strix::serve::CohortRequest;
@@ -1011,9 +1177,11 @@ MixedRun run_mixed(std::uint32_t lanes, std::uint32_t rows, std::uint32_t max_dr
     config.max_draft = max_draft;
     config.max_draft_by_live = std::move(by_live);
     config.prompt_slice = 16U;
+    config.price_mixed_rows = priced;
     config.prior = {40.0, 1.0, 1.0, 0.0};  // a draft row is cheap against the pass: the planner drafts every lane
     config.learn_cost = false;
     CohortDecoder scheduler(cohort, config);
+    if (priced) scheduler.set_fake_clock(0.001);
     std::vector<CohortRequest> requests;
     for (std::uint32_t i = 0; i < lanes; ++i) {
         CohortRequest r;
@@ -1136,6 +1304,9 @@ void test_mixed_pass() {
     // The live-lane table still caps drafts: {3, 0} keeps the incumbent one-drafting-lane rule.
     const auto capped = run_mixed(4U, 16U, 3U, {3U, 0U});
     check(capped.max_windows_in_pass <= 1U, "mixed: the by-live table caps drafting lanes");
+    const auto priced = run_mixed(4U, 16U, 3U, {3U, 0U}, true);
+    check(priced.ids == capped.ids && priced.max_windows_in_pass >= 2U,
+          "mixed priced: drafts across lanes beyond the static cap with identical IDs");
 }
 
 
@@ -1385,6 +1556,9 @@ void test_generation_and_split_capacity() {
 }
 
 int main() {
+    test_prefill_arena_fence_error();
+    test_shared_prefill_arena();
+    test_group_prefill_arena();
     test_generation_and_split_capacity();
     test_optional_slot_hooks();
     test_round_slot_hooks();
@@ -1401,6 +1575,7 @@ int main() {
     test_lane_binding();
     test_mixed_switches_default_off();
     test_mixed_pass();
+    test_mixed_scores();
     if (failures != 0) {
         std::fprintf(stderr, "fixed-kv-cohort: %d failures\n", failures);
         return EXIT_FAILURE;

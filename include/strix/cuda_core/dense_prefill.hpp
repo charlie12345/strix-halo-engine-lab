@@ -13,6 +13,9 @@ struct DenseE4m3Image {
     unsigned* failure{};  // One device word owned by this image.
     std::size_t row_stride_bytes{};
     std::size_t scale_row_stride_bytes{};
+    // Optional caller-owned sticky word for a sequence of activation packs.
+    // The pack clears only failure, the per-image word.
+    unsigned* sticky_failure{};
 
     [[nodiscard]] lowprec::OperandView view() const noexcept {
         return {.data = codes, .scales = scales, .row_stride_bytes = row_stride_bytes,

@@ -1,4 +1,3 @@
-#include "strix/device/hip_gate.hpp"
 #include "gemma4/engine/api.hpp"
 #include "gemma4/engine/runtime.hpp"
 #include "gemma4/engine/deployment.hpp"
@@ -15,9 +14,9 @@ int main(int argc, char** argv) {
     // Start gate: resolves the declared device (--devices FILE, --device-id ID, STRIX_DEVICES, STRIX_DEVICE), refuses an
     // excluded or undeclared one and prints the "device:" receipt line. Without a declaration the single integrated
     // GPU of a node keeps working (declared=implicit).
-    strix::device::bind_hip_main(argc, argv);
     namespace e = strix::gemma4::engine;
     try {
+        e::bind_main_device(argc, argv);
         // A --deploy spec pinning a staged topology (pipeline | disaggregated) selects the two-node route: rank 1
         // serves HTTP and decodes, rank 0 runs the prompt stage of every announced prompt (engine/pair.hpp).
         if (e::deploy_pins_pair(argc,argv)) e::select_pair_route();

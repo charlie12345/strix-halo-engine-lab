@@ -12,18 +12,11 @@
 
 // One-node ERNIE serving on the shared FixedKvCohort: the resident rank runs all 43 layers and the head for every lane,
 // and one cohort round is one grouped device forward (rows of several slots packed in one step, each slot attending its own
-// KV history). The layer pair keeps the per-lane PairSlot protocol of hip_session.hip (pair::PairSlot / follow_cohort);
-// nothing here is a second pair protocol.
+// KV history). The layer pair uses the same device forward over each rank's layers.
 namespace strix::ernie::pair {
 
 inline constexpr std::uint32_t kServeSlots = 16U;
 inline constexpr std::uint32_t kServeRows = kServeSlots + kVerifyRows - 1U;
-
-struct ServeGroup {
-    session::SlotRows extent;
-    std::uint32_t scores = 0;
-};
-static_assert(sizeof(ServeGroup) == 12U);
 
 // Layout upper bound per model row: a MLA KV row and its 128 FP32 index entries.
 inline constexpr std::uint64_t kStateBytesPerRow = kLayers * (576U * sizeof(std::uint16_t) + 128U * sizeof(float));
@@ -31,11 +24,6 @@ inline constexpr std::uint64_t kStateBytesPerRow = kLayers * (576U * sizeof(std:
 struct ServeSnapshot {
     std::uint32_t rows;
     std::vector<std::byte> image;
-};
-
-struct ServeReply {
-    std::vector<std::uint32_t> ids;
-    std::vector<std::vector<float>> scores;
 };
 
 // Committed-frontier book of the local rank: the SlotBook plans grouped rows, commit rolls rejected rows back.

@@ -270,6 +270,7 @@ public:
     void commit(std::uint32_t k);
     // Token tree (strix/spec/tree_window.hpp): the rows of `tree` (tokens[tree.rows]) in one window; each row gets the bits a
     // linear window of its own path gives (EXACT). Accept with commit_path (commit(k) refuses a tree window). Async on stream().
+    [[nodiscard]] bool supports_tree_kv() const;
     RowsOut forward_tree(const std::uint32_t* tokens, const strix::spec::TreeWindow& tree, LogitRows want = LogitRows::all);
     void commit_path(const strix::spec::PathCommit& pc);
 

@@ -5,6 +5,7 @@
 #include <array>
 #include <exception>
 #include "xport/channel_hip.hpp"
+#include "exec/hip_run_ahead.hpp"
 #include "xport/split_frame.hpp"
 #include "xport/communicator_backend.hpp"
 #include "glm/xfer/glm_traits.hpp"
@@ -19,6 +20,7 @@
 // Weights: O_DIRECT reads through one pinned staging buffer (MiniMax DirectLoader pattern), rank slices per
 // tools/glm/split_plan.py (H128-aligned EXL3 slices, plain tensors by rows).
 #include "strix/glm/engine.hpp"
+#include "strix/pair/segmented_merge.hpp"
 #include "strix/pair/argmax_status.hpp"
 #include "strix/plan/rank_split.hpp"
 #include "strix/hip_stream_readback.hpp"
@@ -231,7 +233,7 @@ public:
                                 st.pooled + static_cast<std::size_t>(slot) * (st.cap / kKpool) * kIdxDim, static_cast<unsigned>(st.cap)};
             hip_ok(hipMemcpyAsync(s_->slot_d, &sl, sizeof(sl), hipMemcpyHostToDevice, c.stream), "slot");
             hip_ok(hipMemcpyAsync(s_->t_d, &t, sizeof(t), hipMemcpyHostToDevice, c.stream), "t");
-            D::dsa_append(s_->slot_d, s_->t_d, s_->lat, xr, iw, s_->key, s_->gate, c.flag, 1, c.stream);
+            D::dsa_append(s_->slot_d, s_->t_d, s_->lat, xr, iw, s_->key, s_->gate, c.flag + r * c.flag_stride, 1, c.stream);
             D::indexer_select(sl, t, s_->qI, xr, iw, s_->wh, s_->scores, s_->work, s_->tokens, s_->ntok, c.stream);
             D::mla_attention(sl, s_->tokens, s_->ntok, s_->q, w.kv_b, H, s_->qt, s_->o, c.stream);
             c.lin->run(w.o, s_->o, y + r * kHidden, 1, c.stream);
@@ -502,25 +504,25 @@ public:
         hip_ok(hipMemcpy(value, v.data(), rows * 4, hipMemcpyHostToDevice), "am v up");
         hip_ok(hipMemcpy(id, i.data(), rows * 4, hipMemcpyHostToDevice), "am i up");
     }
-    // design notes section 2: one exchange of [ctl][rows] per call; both ranks merge the same two halves in rank order.
+    // One exchange for the head results of all slots in this forward.
     void merge(MergeRow* rows, unsigned n, MergeCtl& ctl, hipStream_t s) override {
-        if (n > 8) throw std::invalid_argument("merge: at most eight rows");
-        const std::size_t bytes = sizeof(MergeCtl) + static_cast<std::size_t>(n) * sizeof(MergeRow);
-        std::vector<std::uint8_t> mine(bytes), peer(bytes);
-        std::memcpy(mine.data(), &ctl, sizeof(MergeCtl));
-        std::memcpy(mine.data() + sizeof(MergeCtl), rows, n * sizeof(MergeRow));
-        hip_ok(hipMemcpy(merge_l_, mine.data(), bytes, hipMemcpyHostToDevice), "merge up");
-        dist::Tag tag;
-        tag.kind = static_cast<std::uint32_t>(dist::TagKind::argmax);
-        tag.request = seq_++;
-        comm_.exchange(s, merge_l_, merge_r_, bytes, tag);
-        hip_ok(hipMemcpyAsync(peer.data(), merge_r_, bytes, hipMemcpyDeviceToHost, s), "merge down");
-        hip_ok(hipStreamSynchronize(s), "merge sync");
-        MergeCtl pc;
-        std::memcpy(&pc, peer.data(), sizeof(MergeCtl));
-        std::array<MergeRow, 8> peer_rows{};
-        std::memcpy(peer_rows.data(), peer.data() + sizeof(MergeCtl), n * sizeof(MergeRow));
-        spec::merge_rank_order({rows, n}, ctl, {peer_rows.data(), n}, pc, rank_);
+        merge_batch({rows, n}, {&ctl, 1}, {&n, 1}, s);
+    }
+    void merge_batch(std::span<MergeRow> rows, std::span<MergeCtl> controls,
+                     std::span<const unsigned> ends, hipStream_t s) override {
+        pair::exchange_segmented_merge<8>(rows, controls, ends,
+            [&](std::span<const std::byte> mine, std::span<std::byte> peer) {
+                hip_ok(hipMemcpy(merge_l_, mine.data(), mine.size(), hipMemcpyHostToDevice), "merge up");
+                dist::Tag tag;
+                tag.kind = static_cast<std::uint32_t>(dist::TagKind::argmax);
+                tag.request = seq_++;
+                comm_.exchange(s, merge_l_, merge_r_, mine.size(), tag);
+                hip_ok(hipMemcpyAsync(peer.data(), merge_r_, peer.size(), hipMemcpyDeviceToHost, s), "merge down");
+                hip_ok(hipStreamSynchronize(s), "merge sync");
+            },
+            [&](auto mine, auto& ctl, auto peer, const auto& pc) {
+                spec::merge_rank_order(mine, ctl, peer, pc, rank_);
+            });
     }
 
 private:
@@ -536,9 +538,7 @@ private:
     CommStaging staging_channel_;
     CommStaging::Ticket pending_ticket_{}, held_ticket_{};
     CommStaging::SourceFence source_fence_[2]{};
-    static_assert(sizeof(MergeRow) == 12);
-    static_assert(sizeof(MergeCtl) == 72);
-    static constexpr std::size_t kMergeBytes = sizeof(MergeCtl) + 8 * sizeof(MergeRow);
+    static constexpr std::size_t kMergeBytes = pair::segmented_merge_bytes<8, MergeRow, MergeCtl>;
     std::uint64_t *am_l_, *am_r_;
     std::uint8_t *merge_l_, *merge_r_;
     std::uint64_t seq_ = 0;
@@ -574,6 +574,17 @@ struct LayerW {
 void Exchange::merge(MergeRow*, unsigned, MergeCtl&, hipStream_t) {
     throw std::logic_error("this Exchange does not implement the speculative merge (design notes section 2)");
 }
+
+void Exchange::merge_batch(std::span<MergeRow> rows, std::span<MergeCtl> controls,
+                           std::span<const unsigned> ends, hipStream_t s) {
+    unsigned begin = 0;
+    for (std::size_t i = 0; i < ends.size(); ++i) {
+        auto slice = rows.subspan(begin, ends[i] - begin);
+        merge(slice.data(), static_cast<unsigned>(slice.size()), controls[i], s);
+        begin = ends[i];
+    }
+}
+
 
 std::shared_ptr<PrefillPath> reference_prefill() { return std::make_shared<ReferencePrefill>(); }
 std::shared_ptr<Exchange> local_exchange() { return std::make_shared<LocalExchange>(); }
@@ -670,6 +681,14 @@ struct Engine::Impl {
     hipStream_t stream = nullptr;
     static constexpr unsigned decode_rows = 8U;
     using IdReply = std::array<std::uint32_t, decode_rows>;
+    struct DecodeInputs {
+        IdReply tokens, slots;
+        std::array<std::uint64_t, decode_rows> positions;
+    };
+    std::optional<exec::HipRunAhead> run_ahead;
+    std::optional<exec::HipPinnedObject<DecodeInputs>> run_ahead_inputs;
+    const bool run_ahead_requested = dist::hip_run_ahead_enabled();
+    bool native_step_paths = true;
     std::optional<device::HipStreamReadback<IdReply>> id_reply;
     Profile prof;
     bool profiling = false;
@@ -1937,7 +1956,7 @@ struct Engine::Impl {
             cur.assign(opt.slots, 0);
         }
         if (opt.mtp) {
-            mtp_flag = lib.state<unsigned>(1);
+            mtp_flag = lib.state<unsigned>(8);
             trunk_logits = lib.buffer<float>(vocab_n);
             mtp_rows.reserve(RC);
             mtp_slots.reserve(RC);
@@ -2470,7 +2489,7 @@ struct Engine::Impl {
     // [l0, l1) (prefill units): one layer range of a prefill piece; the residual X and the rows' slot / position
     // arrays stay in the piece's row buffers between ranges (embedding only at l0 == 0). Default: all n_layers.
     void layers_forward(std::span<const Row> rows, unsigned n_layers, ForwardKind kind, const SpecRows* sp = nullptr,
-                        unsigned l0 = 0, unsigned l1 = ~0U) {
+                        unsigned l0 = 0, unsigned l1 = ~0U, DecodeInputs* pinned = nullptr) {
         const bool pfc = kind == ForwardKind::Prefill;
         if (rows.empty()) throw std::invalid_argument("layers_forward: rows must be nonempty");
         if (!pfc && rows.size() > decode_rows)
@@ -2500,9 +2519,9 @@ struct Engine::Impl {
         std::array<std::uint64_t, decode_rows> small_ps;
         std::vector<std::uint32_t> large_tk, large_sl;
         std::vector<std::uint64_t> large_ps;
-        auto* tk = small_tk.data();
-        auto* sl = small_sl.data();
-        auto* ps = small_ps.data();
+        auto* tk = pinned ? pinned->tokens.data() : small_tk.data();
+        auto* sl = pinned ? pinned->slots.data() : small_sl.data();
+        auto* ps = pinned ? pinned->positions.data() : small_ps.data();
         if (R > decode_rows) {
             large_tk.resize(R);
             large_sl.resize(R);
@@ -2716,12 +2735,39 @@ struct Engine::Impl {
         if (opt.spec)  // mode change spec -> plain: apply the slots' pending KDA rows first (design notes section 1)
             for (const Row& r : rows)
                 if (pending.at(r.slot) > 0) flush(r.slot);
-        layers_forward(rows, opt.layers, ForwardKind::Plain);
-        D::hc_final(X, hfin, R, stream);
-        D::GlmNorm::run(hfin, final_norm, D::WType::BF16, kHidden, kEps, hidden, R, stream);
-        lib.run(head, hidden, logits, R, stream);
-        D::argmax(logits, vocab_n, vocab0, amv, ami, flag, R, stream);
-        xch->argmax(amv, ami, flag, R, stream);  // the sticky flag rides in the collective: both ranks fail together
+        xfer::XferExchange* ahead_xch = nullptr;
+        if (run_ahead_requested && decode_xch && native_step_paths && moe_fast && attn->publishes() && defer_layer_flag &&
+            !profiling && !kv_shard && !layer_dump && null_layer < 0 && !strix::moe_core::route_tap_active() &&
+            strix::envcfg::lookup_unrecorded("STRIX_GLM_KVSHARD_DUMP") == nullptr) {
+            select_exchange(ForwardKind::Plain, R);  // hand off the preceding transport at the boundary
+            auto& channel = static_cast<xfer::XferExchange&>(*decode_xch);
+            if (channel.prepare_run_ahead(stream)) ahead_xch = &channel;
+        }
+        auto enqueue_layers = [&] {
+            layers_forward(rows, opt.layers, ForwardKind::Plain, nullptr, 0U, ~0U,
+                           ahead_xch ? run_ahead_inputs->get() : nullptr);
+        };
+        auto enqueue_head = [&] {
+            D::hc_final(X, hfin, R, stream);
+            D::GlmNorm::run(hfin, final_norm, D::WType::BF16, kHidden, kEps, hidden, R, stream);
+            lib.run(head, hidden, logits, R, stream);
+            D::argmax(logits, vocab_n, vocab0, amv, ami, flag, R, stream);
+            if (ahead_xch) ahead_xch->enqueue_argmax(amv, ami, flag, R, stream);
+        };
+        if (ahead_xch) {
+            const bool first = !run_ahead;
+            if (first) {
+                run_ahead_inputs.emplace();
+                run_ahead.emplace();
+            }
+            run_ahead->submit_and_retire(enqueue_layers, enqueue_head);
+            ahead_xch->retire_argmax();
+            if (first) std::fprintf(stderr, "glm hip run-ahead active rank=%u\n", opt.rank);
+        } else {
+            enqueue_layers();
+            enqueue_head();
+            xch->argmax(amv, ami, flag, R, stream);  // the sticky flag travels with the head exchange
+        }
         check_flag(defer_layer_flag ? "layers / head" : "head");
         mark(segHead);
         std::vector<std::uint32_t> out(R);
@@ -3243,14 +3289,15 @@ struct Engine::Impl {
     }
 
     void mtp_cache_rows(const float* h, std::span<const std::uint32_t> tokens, bool pfc,
-                        const strix::session::EmbedSplice* embeds = nullptr) {
+                        const strix::session::EmbedSplice* embeds = nullptr, bool per_row_flags = false) {
         const auto R = static_cast<unsigned>(tokens.size());
         LayerW& w = layers.back();
-        hip_ok(hipMemsetAsync(mtp_flag, 0, 4, stream), "mtp flag");
+        hip_ok(hipMemsetAsync(mtp_flag, 0, (per_row_flags ? R : 1U) * sizeof(unsigned), stream), "mtp flag");
         hip_ok(hipMemcpyAsync(tok_d, tokens.data(), R * 4, hipMemcpyHostToDevice, stream), "mtp tokens");
         hip_ok(hipMemcpyAsync(slot_d, mtp_slots.data(), R * 4, hipMemcpyHostToDevice, stream), "mtp slots");
         hip_ok(hipMemcpyAsync(pos_d, mtp_positions.data(), R * 8, hipMemcpyHostToDevice, stream), "mtp pos");
-        const CallCtx c{&lib, mtp_rows, slot_d, pos_d, mtp_flag, stream, !pfc, nullptr};
+        CallCtx c{&lib, mtp_rows, slot_d, pos_d, mtp_flag, stream, !pfc, nullptr};
+        c.flag_stride = per_row_flags ? 1U : 0U;
         STRIX_HIP_LAUNCH(Rdna3Layout, core::bf16_embedding_device_rows_kernel<kHidden, 1><<<dim3(kHidden / 256, R), 256, 0, stream>>>(embed, tok_d, m_e));
         if (embeds != nullptr && !embeds->empty()) splice_embed_rows(*embeds, m_e, 1U, R, false);  // every rank holds all drafter rows
         D::GlmNorm::run(m_e, w.enorm, D::WType::BF16, kHidden, kEps, m_en, R, stream);
@@ -3373,9 +3420,9 @@ struct Engine::Impl {
             }
             begin = ends[i];
         }
-        mtp_cache_rows(m_h, std::span(tokens).first(R), false);
+        mtp_cache_rows(m_h, std::span(tokens).first(R), false, nullptr, true);
         lib.run(head, m_h, logits, R, stream);
-        D::argmax(logits, vocab_n, vocab0, amv, ami, mtp_flag, R, stream);
+        D::argmax(logits, vocab_n, vocab0, amv, ami, mtp_flag, R, stream, 1U);
         begin = 0;
         for (std::size_t i = 0; i < windows.size(); ++i) {
             const auto n = ends[i] - begin;
@@ -3388,29 +3435,29 @@ struct Engine::Impl {
             hip_ok(hipMemcpyAsync(mz[i].data(), m_mz, sizeof(mz[i]), hipMemcpyDeviceToHost, stream), "mtp batch mz");
             begin = ends[i];
         }
-        unsigned f = 0;
+        std::array<unsigned, max_rows> flags{};
         hip_ok(hipMemcpyAsync(v.data(), amv, R * 4, hipMemcpyDeviceToHost, stream), "mtp batch v");
         hip_ok(hipMemcpyAsync(id.data(), ami, R * 4, hipMemcpyDeviceToHost, stream), "mtp batch id");
-        hip_ok(hipMemcpyAsync(&f, mtp_flag, 4, hipMemcpyDeviceToHost, stream), "mtp batch flag");
+        hip_ok(hipMemcpyAsync(flags.data(), mtp_flag, R * sizeof(unsigned), hipMemcpyDeviceToHost, stream), "mtp batch flags");
         hip_ok(hipStreamSynchronize(stream), "mtp batch sync");
+        std::array<Exchange::MergeRow, max_rows> merged{};
+        for (unsigned r = 0; r < R; ++r) merged[r] = {v[r], id[r], flags[r]};
+        for (std::size_t i = 0; i < controls.size(); ++i) {
+            controls[i].replay_flag = 0;
+            controls[i].mtp_max = mz[i][0];
+            controls[i].mtp_sum = mz[i][1];
+        }
+        xch->merge_batch(std::span(merged).first(R), controls, std::span(ends).first(windows.size()), stream);
         std::vector<Engine::MtpOut> out(windows.size());
         begin = 0;
         for (std::size_t i = 0; i < windows.size(); ++i) {
-            std::array<Exchange::MergeRow, max_rows> m{};
-            const unsigned n = ends[i] - begin;
-            for (unsigned j = 0; j < n; ++j) m[j] = {v[begin + j], id[begin + j], f};
-            auto& ctl = controls[i];
-            ctl.replay_flag = 0;
-            ctl.mtp_max = mz[i][0];
-            ctl.mtp_sum = mz[i][1];
-            xch->merge(m.data(), n, ctl, stream);
-            for (unsigned j = 0; j < n; ++j) {
-                out[i].id.push_back(m[j].id);
-                // The drafter uses a batch-wide fault flag. Clear the offers
-                // for all its slots on either rank; the target is already verified.
-                out[i].flagged = out[i].flagged || m[j].flag != 0;
+            for (unsigned r = begin; r < ends[i]; ++r) {
+                out[i].id.push_back(merged[r].id);
+                // A drafter fault suppresses offers. Every emitted token still comes from target verification.
+                out[i].flagged = out[i].flagged || merged[r].flag != 0;
             }
-            out[i].confidence = ctl.mtp_sum > 0.0F ? 1.0F / ctl.mtp_sum : 0.0F;
+            const auto sum = controls[i].mtp_sum;
+            out[i].confidence = sum > 0.0F ? 1.0F / sum : 0.0F;
             begin = ends[i];
         }
         return out;
@@ -3714,6 +3761,7 @@ void Engine::reset(std::uint32_t slot) { impl_->reset(slot); }
 void Engine::set_attn(std::shared_ptr<AttnPath> p) {
     if (impl_->kv_shard) throw std::logic_error("kvshard: replacing the attention seam is not admitted");
     impl_->attn = std::move(p);
+    impl_->native_step_paths = false;
 }
 void Engine::set_null_flip(int layer, std::uint64_t pos, unsigned elem) {
     if (layer >= 0 && (layer >= static_cast<int>(impl_->layers.size()) || elem >= kHidden)) throw std::invalid_argument("null flip: layer / elem");
@@ -3731,6 +3779,7 @@ void Engine::set_moe(std::shared_ptr<MoePath> p) {
     // With a prefill path installed, the new seam's tables are admitted and built first (a failure keeps the old seam).
     if (p && impl_->loaded && impl_->pf_installed && impl_->pf) impl_->warm_moe(*p, impl_->pf->admission_margin());
     impl_->moe = std::move(p);
+    impl_->native_step_paths = false;
 }
 void Engine::set_identity_mode(IdentityMode mode) {
     (void)identity_mode_name(mode);

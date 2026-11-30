@@ -1,5 +1,6 @@
 #include "hy4/serve/session_service.hpp"
 #include "hy4/hy4_speculation.hpp"
+#include "hy4/hip/hy4_hip_rows.hpp"
 #include "strix/profiles/hy4.hpp"
 #include "strix/hy4/profile_options.hpp"
 #include "strix/env_flags.hpp"
@@ -10,6 +11,7 @@
 #include "strix/weight/tensor_map.hpp"
 #include <algorithm>
 #include <charconv>
+#include <iostream>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -74,6 +76,13 @@ class CohortService final : public sv::SessionService {
     sv::GenerationQueue queue_;
     sv::CohortSession cohort_;
     sv::ApiService api_;
+    std::optional<int> startup_;
+
+    sv::ApiConfig configure(const Prepared& p) {
+        auto config = api_config(p);
+        cohort_.configure_api(config);
+        return config;
+    }
 
 public:
     CohortService(const Prepared& p, SessionAssets assets)
@@ -85,10 +94,17 @@ public:
                   (vocab != 0U && std::ranges::any_of(job.prompt, [vocab](auto id) { return id >= vocab; })))
                   throw std::invalid_argument("invalid hy4_flash prompt");
           }),
-          api_(api_config(p), sv::ApiTokenizerBinding(assets_.tokenizer), queue_, assets_.context_tokens,
-               assets_.cohort->supports_final_logits()) {}
+          api_(configure(p), sv::ApiTokenizerBinding(assets_.tokenizer), queue_, assets_.context_tokens,
+               assets_.cohort->supports_final_logits()) {
+        if (!p.options.prompt_u32.empty()) {
+            std::cout << sv::run_token_cli(runtime(), queue_, p.options.prompt_u32, p.options.max_tokens,
+                                          sv::hy4_stop_tokens).dump() << '\n';
+            startup_ = 0;
+        }
+    }
 
     sv::SessionRuntime& runtime() override { return cohort_.runtime(); }
+    std::optional<int> startup() override { return startup_; }
     void configure_listener(sv::HttpServerConfig& config) const override {
         config.max_connections = std::max(config.max_connections, 2U * assets_.cohort->lanes());
     }
@@ -117,6 +133,9 @@ Options parse_options(std::span<const std::string> arguments) {
             o.max_tokens = number<std::uint32_t>(a, value());
             if (o.max_tokens == 0) throw std::invalid_argument("--max-tokens must be positive");
             o.max_tokens_given = true;
+        } else if (a == "--prompt-u32") {
+            o.prompt_u32 = value();
+            if (o.prompt_u32.empty()) throw std::invalid_argument("--prompt-u32 needs a path");
         } else if (a == "--model-id") {
             o.model_id = value();
             if (o.model_id.empty()) throw std::invalid_argument("--model-id must not be empty");
@@ -128,7 +147,8 @@ Options parse_options(std::span<const std::string> arguments) {
             if (o.dfly.empty()) throw std::invalid_argument("--dfly takes FILE, beside or off");
         } else if (a == "--slots") {
             o.slots = number<std::uint32_t>(a, value());
-            if (o.slots == 0U) throw std::invalid_argument("--slots must be >= 1");
+            if (o.slots == 0U || o.slots > hipbind::rows::kMaxVerifyRows)
+                throw std::invalid_argument("--slots must be 1.." + std::to_string(hipbind::rows::kMaxVerifyRows));
             o.slots_given = true;
         } else if (a == "--pair-cut") {
             o.pair_cut = number<std::uint32_t>(a, value());
@@ -152,7 +172,7 @@ Options parse_options(std::span<const std::string> arguments) {
     if (o.slots > 1U && !o.dfly.empty() && o.dfly != "off")
         throw std::invalid_argument("--dfly FILE or beside requires --slots 1");
     if (o.pair_cut != 0U) {
-        if (!o.pair_rank || o.slots < 2U || o.slots > 8U || o.prompt_rows.value_or(0U) != 0U)
+        if (!o.pair_rank || o.slots < 2U || o.prompt_rows.value_or(0U) != 0U)
             throw std::invalid_argument("Hy4 pair requires --rank 0|1, --slots 2..8 and verify-row prefill");
         if (o.profile.profile.value_or(::strix::profile::Name::standard) != ::strix::profile::Name::standard ||
             o.head_q8.value_or(false))
@@ -313,6 +333,7 @@ const char* usage() {
            "  --no-mtp                  plain decode instead of the exact speculative default (also STRIX_MTP=0)\n"
            "  --dfly FILE|beside|off    override automatic DFly2 discovery beside the pack\n"
            "  --slots N                 concurrent requests on one forward (default 1; N > 1: MTP chain per lane, no DFly2)\n"
+           "  --prompt-u32 FILE         run one greedy request using this server's route and exit\n"
            "  --pair-cut L --rank 0|1   exact layer pair with 2..8 slots and verify-row prefill\n"
            "  --transport usb4auto|tcp --peer HOST --pair-port N\n"
            "  --prefix-cache-mb N [--sessions]  pair lane retention budget\n"
@@ -365,8 +386,12 @@ void install_session_service(sv::ServiceFactories& factories, SessionAssetLoader
         if ((!assets.engine && !assets.cohort) || !assets.tokenizer)
             throw std::logic_error("incomplete Hy4 serve assets");
         if (assets.cohort) return std::make_unique<CohortService>(p, std::move(assets));
-        return std::make_unique<sv::SerialSessionService>(api_config(p), std::move(assets.tokenizer),
-                                                          std::move(assets.engine));
+        auto service = std::make_unique<sv::SerialSessionService>(api_config(p), std::move(assets.tokenizer),
+                                                                  std::move(assets.engine));
+        if (!p.options.prompt_u32.empty())
+            std::cout << service->generate_tokens(p.options.prompt_u32, p.options.max_tokens,
+                                                  sv::hy4_stop_tokens).dump() << '\n';
+        return service;
     };
     factories.install(kFamily, std::move(f));
     register_family();  // a program serving hy4_flash admits its packs

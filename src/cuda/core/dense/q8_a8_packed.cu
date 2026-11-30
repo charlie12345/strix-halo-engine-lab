@@ -20,14 +20,7 @@ __global__ void quantize_a8_kernel(const float* __restrict__ x, std::uint32_t ro
     if (warp >= rows * groups) return;
     const std::uint32_t r = warp / groups, g = warp % groups;
     const float v = x[std::size_t{r} * x_stride + g * 32U + lane];
-    float delta;
-    std::int32_t sum;
-    const auto code = detail::a8_group(v, delta, sum);
-    codes[std::size_t{r} * out_stride + g * 32U + lane] = static_cast<std::int8_t>(code);
-    if (lane == 0) {
-        deltas[(std::size_t{r} * out_stride) / 32U + g] = delta;
-        sums[(std::size_t{r} * out_stride) / 32U + g] = sum;
-    }
+    detail::store_a8_group(v, codes, deltas, sums, std::size_t{r} * (out_stride / 32U) + g, lane);
 }
 
 // ---- Q8_0 x A8 decode product -------------------------------------------------------------------------------------

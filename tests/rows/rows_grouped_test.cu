@@ -1,12 +1,16 @@
 // Run on a CUDA device with BF16 MMA and programmatic dependent launch support.
 #include "cuda/core/dense/dense_mma.hpp"
-#include "strix/core/rows.hpp"
+#include "cuda/core/dense/q8_a8_packed.cuh"
+#include "strix/core/rows_plan.hpp"
+#include "strix/cuda_core/norms.hpp"
 #include "strix/weight/registry.hpp"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <random>
 #include <stdexcept>
 #include <vector>
@@ -67,7 +71,8 @@ std::vector<float> activations(std::size_t count, std::mt19937& rng) {
     return result;
 }
 
-void run(cc::WeightFormat format, std::uint32_t row_count, const strix::device::Profile& device, cudaStream_t stream) {
+void run(cc::WeightFormat format, std::uint32_t row_count, const strix::device::Profile& device,
+         cudaStream_t stream, bool verify = false) {
     const bool bf16 = format == cc::WeightFormat::bf16;
     const auto storage = bf16 ? weight::kBf16WeightStorage : weight::kQ8WeightStorage;
     constexpr std::array<std::uint32_t, rows::kMaxJobs> inputs{32, 256, 288, 512, 1056, 2304, 4096, 4352};
@@ -76,7 +81,7 @@ void run(cc::WeightFormat format, std::uint32_t row_count, const strix::device::
     std::mt19937 rng(0xd35e1234U);
     for (unsigned j = 0; j < rows::kMaxJobs; ++j) {
         auto& buf = buffers[j];
-        const auto in = inputs[j];
+        const auto in = verify && row_count == 1U ? std::max(inputs[j], 1024U) : inputs[j];
         const auto out = (j % 4 + 1) * 16;
         const auto count = static_cast<std::size_t>(row_count) * out;
         buf.w = upload(weights(format, out, in, rng));
@@ -98,29 +103,40 @@ void run(cc::WeightFormat format, std::uint32_t row_count, const strix::device::
 
     for (unsigned j = 0; j < rows::kMaxJobs; ++j) {
         const auto& job = jobs[j];
-        auto* reference = buffers[j].reference.get();
-        if (job.epilogue == cc::kRowsRoundBf16) {
-            const cc::DenseWeight w{job.w.data, format, job.out, job.in};
-            check_cuda(cc::dense_bf16_mma3_rows_round(&w, &reference, 1, buffers[j].x.get(), row_count, stream));
-        } else {
-            cc::MmaCall single{};
-            single.w[0] = job.w.data;
-            single.y[0] = reference;
-            single.out[0] = job.out;
-            single.n = 1;
-            single.format = format;
-            single.in = job.in;
-            single.rows = row_count;
-            single.x = buffers[j].x.get();
-            single.residual = static_cast<const float*>(job.aux[0].data);
-            check_cuda(cc::dense_mma_launch(single, stream));
+        const auto* residual = static_cast<const float*>(job.aux[0].data);
+        for (unsigned first = 0; first < row_count;) {
+            const unsigned count = verify ? 1U : row_count;
+            const auto offset = std::size_t{first} * job.out;
+            auto* reference = buffers[j].reference.get() + offset;
+            const auto* input = buffers[j].x.get() + std::size_t{first} * job.in;
+            if (job.epilogue == cc::kRowsRoundBf16) {
+                const cc::DenseWeight w{job.w.data, format, job.out, job.in};
+                check_cuda(cc::dense_bf16_mma3_rows_round(&w, &reference, 1, input, count, stream));
+            } else {
+                cc::MmaCall single{};
+                single.w[0] = job.w.data;
+                single.y[0] = reference;
+                single.out[0] = job.out;
+                single.n = 1;
+                single.format = format;
+                single.in = job.in;
+                single.rows = count;
+                single.x = input;
+                single.residual = residual ? residual + offset : nullptr;
+                check_cuda(cc::dense_mma_launch(single, stream));
+            }
+            first += count;
         }
     }
 
-    const auto plan = rows::plan({jobs, row_count}, device);
+    const auto domain = verify ? rows::RowDomain::verify : rows::RowDomain::incumbent;
+    const auto plan = rows::plan({jobs, row_count, 0, rows::Packing::fewest_launches, domain}, device);
     if (plan.launches().size() != 1 || plan.launches()[0].tiles.count != rows::kMaxJobs)
         throw std::runtime_error("fixture requires one eight-job launch");
-    check_cuda(cc::dense_mma3_rows_grouped(plan, stream));
+    const auto scratch_size = verify ? cc::dense_mma3_rows_split_floats(plan) : 0U;
+    DeviceBuffer<float> scratch;
+    if (scratch_size != 0U) check_cuda(cudaMalloc(scratch.put(), scratch_size * sizeof(float)));
+    check_cuda(cc::dense_mma3_rows_grouped(plan, stream, verify, {scratch.get(), scratch_size}));
     check_cuda(cudaStreamSynchronize(stream));
 
     for (unsigned j = 0; j < rows::kMaxJobs; ++j) {
@@ -142,6 +158,56 @@ void run(cc::WeightFormat format, std::uint32_t row_count, const strix::device::
                 bf16 ? "BF16" : "Q8_0", row_count, rows::kMaxJobs);
 }
 
+template <class T>
+void compare_device(const T* a, const T* b, std::size_t elements) {
+    std::vector<T> actual(elements), expected(elements);
+    const auto bytes = elements * sizeof(T);
+    check_cuda(cudaMemcpy(actual.data(), a, bytes, cudaMemcpyDeviceToHost));
+    check_cuda(cudaMemcpy(expected.data(), b, bytes, cudaMemcpyDeviceToHost));
+    if (std::memcmp(actual.data(), expected.data(), bytes) != 0)
+        throw std::runtime_error("fused A8 producer or decode differs from separate launches");
+}
+
+void verify_a8(cudaStream_t stream) {
+    namespace packed = strix::cuda::core::dense;
+    constexpr unsigned live = 17, in = 768, out = 41, pitch = in + 32, groups = pitch / 32;
+    std::mt19937 rng(0xa8dec0deU);
+    const auto x = upload(activations(live * in, rng));
+    const auto w = upload(weights(cc::WeightFormat::q8_0, out, in, rng));
+    const auto gain = upload(std::vector<std::uint16_t>(in, 0x3f80));
+    const auto norm = upload(std::vector<float>(live * in, -11.0F));
+    const auto norm_ref = upload(std::vector<float>(live * in, -11.0F));
+    const auto result = upload(std::vector<float>((live + 1) * out, -11.0F));
+    const auto result_ref = upload(std::vector<float>((live + 1) * out, -11.0F));
+    const auto codes = upload(std::vector<std::int8_t>(live * pitch, -120));
+    const auto codes_ref = upload(std::vector<std::int8_t>(live * pitch, -120));
+    const auto deltas = upload(std::vector<float>(live * groups, -11.0F));
+    const auto deltas_ref = upload(std::vector<float>(live * groups, -11.0F));
+    const auto sums = upload(std::vector<std::int32_t>(live * groups, -11));
+    const auto sums_ref = upload(std::vector<std::int32_t>(live * groups, -11));
+    const rows::A8WriteView activation{codes.get(), deltas.get(), sums.get(), live, in, pitch};
+    const cc::Q8A8DecodeProjection projection{{w.get(), cc::WeightFormat::q8_0, out, in}, result.get()};
+    const cc::GroupedView layout{live, 1U, in};
+    constexpr float eps = 1.0e-6F;
+    if (cc::enqueue_rms_bf16_q8_a8_decode(x.get(), gain.get(), norm.get(), eps, activation, {&projection, 1},
+            weight::Exactness::legacy_bitwise, stream) != cudaErrorInvalidValue)
+        throw std::runtime_error("A8 decode admitted an EXACT binding");
+    check_cuda(cc::rmsnorm_bf16(x.get(), layout, gain.get(), norm_ref.get(), layout, eps, stream));
+    check_cuda(packed::launch_quantize_a8(norm_ref.get(), live, in / 32U, in, codes_ref.get(), deltas_ref.get(),
+                                         sums_ref.get(), pitch, stream));
+    check_cuda(packed::launch_packed_q8_a8({w.get(), in / 32U * 34U, 0, out, out, 0, in,
+        codes_ref.get(), deltas_ref.get(), live, pitch, result_ref.get(), out, false}, stream));
+    check_cuda(cc::enqueue_rms_bf16_q8_a8_decode(x.get(), gain.get(), norm.get(), eps, activation, {&projection, 1},
+        weight::Exactness::fast, stream));
+    check_cuda(cudaStreamSynchronize(stream));
+    compare_device(norm.get(), norm_ref.get(), live * in);
+    compare_device(codes.get(), codes_ref.get(), live * pitch);
+    compare_device(deltas.get(), deltas_ref.get(), live * groups);
+    compare_device(sums.get(), sums_ref.get(), live * groups);
+    compare_device(result.get(), result_ref.get(), (live + 1) * out);
+    std::puts("PASS CUDA decode A8 fused producer == staged (bitwise), EXACT declined");
+}
+
 }  // namespace
 
 int main() {
@@ -155,6 +221,12 @@ int main() {
         check_cuda(cudaStreamCreateWithFlags(stream.put(), cudaStreamNonBlocking));
         for (auto format : {cc::WeightFormat::bf16, cc::WeightFormat::q8_0})
             for (auto row_count : {1U, 2U, 4U, 8U, 16U, 24U, 32U}) run(format, row_count, device, stream.get());
+        run(cc::WeightFormat::bf16, 1U, device, stream.get(), true);
+        std::puts("PASS CUDA fixed K chains == single CTA (bitwise)");
+        for (auto row_count : {16U, 17U, 32U, 64U})
+            run(cc::WeightFormat::bf16, row_count, device, stream.get(), true);
+        std::puts("PASS CUDA wide verify lane bits widths=16,17,32,64");
+        verify_a8(stream.get());
         std::puts("PASS CUDA grouped MMA3 rows");
         return 0;
     } catch (const std::exception& e) {

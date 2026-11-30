@@ -195,7 +195,8 @@ void project(CudaProgramRecipe& recipe, const Bindings& bind, bool programmatic_
             args.weights[i] = group[i];
             args.outputs[i] = destinations[i];
         }
-        recipe.kernel(bind.bind(args), programmatic_edges);
+        if (programmatic_edges) recipe.native_kernel(bind.bind(args), true);
+        else recipe.kernel(bind.bind(args), false);
     };
     // This follows dense_rows_multi's incumbent caller. Mixed weight formats
     // are visited as ordered singletons.

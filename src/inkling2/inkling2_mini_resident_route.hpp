@@ -4,6 +4,9 @@
 #include "strix/model_data/inkling2_mini.hpp"
 
 #include "strix/exec/descriptor.hpp"
+#include "strix/model/bind.hpp"
+#include "strix/model_data/inkling2_mini.hpp"
+#include "strix/moe_route_prune.hpp"
 #include "strix/graph/rows_plan.hpp"
 #include "strix/serve/decode_form.hpp"
 
@@ -58,6 +61,25 @@ constexpr bool mini_packed_decode_for_slots(bool hip, unsigned slots) noexcept {
 }
 
 enum class MiniAppendKind { prefill, decode, verify };
+
+namespace mini_route_prune_data = model_data::inkling2_mini::moe::route_prune;
+inline constexpr auto kMiniRoutePruneFirst = model::narrow<unsigned>(mini_route_prune_data::first_visit);
+inline constexpr auto kMiniRoutePruneEnd = model::narrow<unsigned>(mini_route_prune_data::end_visit);
+inline constexpr auto kMiniRoutePruneKeep = model::narrow<unsigned>(mini_route_prune_data::keep);
+static_assert(kMiniRoutePruneFirst < kMiniRoutePruneEnd);
+static_assert(kMiniRoutePruneKeep > 0U && kMiniRoutePruneKeep < model_data::inkling2_mini::dims::top_k);
+
+constexpr moe_core::RoutePrune mini_route_prune_for_visit(bool enabled, MiniAppendKind kind, unsigned logical_visit) {
+    if (!enabled || kind == MiniAppendKind::prefill ||
+        logical_visit < kMiniRoutePruneFirst || logical_visit >= kMiniRoutePruneEnd) return {};
+    return {moe_core::RoutePrune::cap, static_cast<float>(kMiniRoutePruneKeep),
+            mini_route_prune_data::renorm ? 1U : 0U};
+}
+
+inline void require_mini_route_prune_decode(bool selected, bool packed) {
+    if (selected && !packed)
+        throw std::invalid_argument("STRIX_INK_ROUTE_PRUNE=1 requires packed Inkling decode");
+}
 
 struct MiniResidentRoute {
     unsigned attention_rows;

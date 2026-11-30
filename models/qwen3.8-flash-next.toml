@@ -51,6 +51,12 @@ original_max = 262144
 interleaved = true
 
 [moe]
+# Qualification candidates. Defaults require a matching sealed FAST promotion.
+prefill_operands = [
+  { id = "qwen-flash-sm120-nvfp4-2048-8192", device = "sm_120", operand = "nvfp4", first = 2048, last = 8192 },
+  { id = "qwen-flash-gfx1151-iu4-2048-8192", device = "gfx1151", operand = "iu4", first = 2048, last = 8192 },
+  { id = "qwen-flash-gfx1151-a8-2048-8192", device = "gfx1151", operand = "a8", first = 2048, last = 8192 },
+]
 intermediate = 640
 shared_intermediate = 640
 experts = 512
@@ -94,14 +100,32 @@ dense_projection = "q8_0"
 normalization = "f32"
 index_projection = "bf16"
 
-[weights.format]
+[weights.role]
 dense = "q8_0"
 experts = ["q4_k", "q5_k", "q5_1", "q8_0"]
+
+[residency]
+drop_draft_below_mib = 6144
+veto_slot_loss_permille = 100
 
 [drafter]
 kind = "model"
 arms = ["mtp", "lookup"]
 weights = "q8_0"
+
+# Greedy decode candidates on gfx115x. Explicit evaluation until measured on each regime.
+[drafter.decode.solo]
+device = "gfx115?"
+confidence_cut = 0.8
+proposal_vocabulary_rows = 32768
+group_by_depth = false
+require_width_identity = true
+
+[drafter.decode.shared]
+device = "gfx115?"
+proposal_vocabulary_rows = 32768
+group_by_depth = true
+require_width_identity = true
 
 # Launchers project these columns into the engine's native, gated registry.
 [presets]

@@ -19,6 +19,7 @@
 #include "strix/moe_route_bf16.hpp"
 #include "strix/rtx_state_import.hpp"
 #include "strix/serial_session.hpp"
+#include "strix/session/mark_plan.hpp"
 #include "strix/session_state_layout.hpp"
 #include "strix/session_state_memory.hpp"
 
@@ -729,7 +730,28 @@ public:
     [[nodiscard]] const std::optional<QwenPlanCursor>& continuation() const {return continuation_;}
     [[nodiscard]] const ModelContentIdentity& active_identity() const {return certified_path_?plan_identity_:identity_;}
     void request_capture(std::uint64_t position) { requested_captures_.insert(position); }
-    [[nodiscard]] bool capture_requested(std::uint64_t position) const { return requested_captures_.contains(position); }
+    [[nodiscard]] bool capture_requested(std::uint64_t position) const {
+        return requested_captures_.contains(position) || (publication_endpoint_ && position == publication_endpoint_);
+    }
+    void plan_publication(std::uint64_t restored, std::uint64_t root, std::optional<std::uint64_t> limit,
+                          std::span<const std::uint32_t> message_starts) {
+        if (!limit || !store_ || !retain_ || !every_ || store_->policy().legacy ||
+            !plan_enabled_ || !block_rows_ || !plan_.rows || plan_.rows % block_rows_) return;
+        session::MarkPlanRequest r;
+        r.tokens = plan_n_;
+        r.restored = restored;
+        r.block = plan_.rows;
+        r.stride = every_ % r.block == 0 ? every_ : 0;
+        // A full-T boundary at n-1 is a possible endpoint. The root still
+        // comes from the existing two-tail certified root predicate.
+        r.tail = 1;
+        r.max_intermediate = limit;
+        r.message_starts = message_starts;
+        const std::array<std::uint64_t, 1> roots{prefix_root_capture(root, plan_n_, plan_.rows)};
+        r.joiners = roots;
+        publication_marks_ = session::plan_marks(r);
+        publication_endpoint_ = (session::mark_limit(plan_n_, 1) / r.block) * r.block;
+    }
     [[nodiscard]] std::uint64_t cached_boundary(std::span<const std::uint32_t> prompt) const {
         if(!store_ || prompt.empty()) return 0;
         const auto digests=prefix_cache_block_digests(active_identity(),prompt,block_rows_,(prompt.size()-1U)/block_rows_);
@@ -757,6 +779,8 @@ public:
         request_ = std::make_shared<PrefixStateCacheRequestStats>();
         continuation_.reset();
         requested_captures_.clear();
+        publication_marks_.reset();
+        publication_endpoint_ = 0;
         request_->prompt_tokens = prompt.size();
         segments_.clear();
         row_chain_=std::make_shared<PrefixAsyncCapture::RowChain>();
@@ -918,6 +942,12 @@ public:
           catch(...) {d->cancel_target();throw;}
     }
 private:
+    bool publish_at(std::uint64_t position, std::uint64_t covered, std::uint64_t tile) const {
+        if (!publication_marks_)
+            return prefix_capture_boundary_selected(position, covered, tile, every_, capture_requested(position));
+        return capture_requested(position) ||
+            std::binary_search(publication_marks_->begin(), publication_marks_->end(), position);
+    }
     Capture prepare_capture(const SerialSessionContext& session, std::span<const std::uint32_t> prompt,
         hipStream_t producer, bool target_valid, PrefixCaptureOrder order, std::uint64_t covered,
         std::shared_ptr<const void> target_owner,std::shared_ptr<const void> predictor_owner,const void* owner_tag,
@@ -931,8 +961,8 @@ private:
             !certified_metadata(session.state,session.arithmetic_lineage,p) ||
             !qwen_full_t_continuation(plan_,plan_n_,p)) return {};
         // The last full-T boundary before the prompt end stays selected when the cache unit is below T.
-        const bool selected=prefix_capture_boundary_selected(p,std::min<std::uint64_t>(covered,prompt.size()),
-            std::max<std::uint64_t>(block_rows_,plan_.rows),every_,requested_captures_.contains(p));
+        const bool selected=publish_at(p,std::min<std::uint64_t>(covered,prompt.size()),
+            std::max<std::uint64_t>(block_rows_,plan_.rows));
         // Unselected boundaries may prefetch rows privately. They never publish checkpoints.
         // This lets a one-block staging cap feed a checkpoint cadence larger than T.
         if(!retain_) {store_->record_no_store_skip();return {};}
@@ -945,7 +975,7 @@ private:
         const auto fence=!next || next_same==order.next_other_owner ? PrefixCaptureFence::refused :
             prefix_capture_fence(next_same,order.next_target.has_value(),order.next_target && *order.next_target==producer,
                 order.predictor && order.next_predictor && *order.predictor==*order.next_predictor,
-                requested_captures_.contains(p) && selected);
+                capture_requested(p) && selected);
         if(fence==PrefixCaptureFence::refused) {store_->record_cross_stream_skip();return {};}
         const auto resources=std::static_pointer_cast<PrefixCaptureResources>(store_->capture_resources);
         if(PrefixAsyncCapture::slot) {store_->record_staging_skip(false);if(resources) store_->record_no_slot();return {};}
@@ -960,10 +990,11 @@ private:
             d->target_owner=std::move(target_owner);d->predictor_owner=std::move(predictor_owner);
             const auto blocks=p/block_rows_;
             const auto digests=prefix_cache_block_digests(active_identity(),prompt,block_rows_,blocks);
-            if(digests.size()!=blocks || store_->contains(digests.back())) return {};
+            if(digests.size()!=blocks || store_->contains(digests.back(), selected && capture_requested(p))) return {};
             auto c=std::make_shared<PrefixCacheCheckpoint>(); d->checkpoint=c;
             c->identity=active_identity(); c->digest=digests.back(); c->position=p; c->block_rows=block_rows_;
             c->conversation=conversation_;
+            c->intermediate_mark=publication_marks_ && selected && !capture_requested(p);
             if(split_target) {
                 // Charge the same metadata/certificate sizes before DMA; freeze values only post-prime.
                 c->metadata.resize(encode_metadata(session).size());
@@ -1079,7 +1110,7 @@ public:
             if(serial_path_) certificate_decline(PrefixCertificateDecline::serial_capture_metadata_mismatch);
             return;
         }
-        if (!prefix_capture_boundary_selected(position,covered,block_rows_,every_,requested_captures_.contains(position))) return;
+        if (!publish_at(position,covered,block_rows_)) return;
         if (!retain_) { store_->record_no_store_skip(); return; }
         capture_sync(session, prompt, position, certified_path_ ? execution_certificate(position) : std::vector<std::uint64_t>{});
     }
@@ -1605,6 +1636,8 @@ private:
     bool allow_restore_=true,nesting_possible_=false;
     bool certified_path_=false,plan_enabled_=false,serial_path_=false;
     std::set<std::uint64_t> requested_captures_;
+    std::optional<std::vector<std::uint64_t>> publication_marks_;
+    std::uint64_t publication_endpoint_ = 0;
     std::vector<KnownPromptChunkUnit> serial_cold_,serial_executed_;
     std::function<bool(std::uint64_t)> serial_can_resume_;
     std::uint32_t block_rows_ = 0;

@@ -5,7 +5,7 @@ name = "hy4-flash"
 # hy4_flash ServiceFactory (src/hy4/serve/session_service.cpp). Geometry, tensor names and shapes come from the
 # pack (src/weight/adapters/hy4.cpp). Pair timings are scoped to a deployment receipt.
 
-[weights.format]
+[weights.role]
 experts = "q4_k"
 
 # Launchers project these columns into the engine's native, gated registry.
@@ -114,3 +114,10 @@ STRIX_HY4_TP_DRAFT = "forms.tensor.draft_placement"
 # Catalogue engines whose levers --all-on may turn on for this model (docs/optimizations.json "all_on" rows).
 [catalogue]
 engines = ["hy4", "hy4-flash"]
+
+[moe]
+# Qualification candidates. Defaults require a matching sealed FAST promotion.
+prefill_operands = [
+  { id = "hy4-sm120-nvfp4-2048-8192", device = "sm_120", operand = "nvfp4", first = 2048, last = 8192 },
+  { id = "hy4-gfx1151-iu4-2048-8192", device = "gfx1151", operand = "iu4", first = 2048, last = 8192 },
+]

@@ -2,6 +2,7 @@
 
 #include "strix/pair/handshake.hpp"
 #include "strix/serve/cohort_session.hpp"
+#include "strix/serve/cohort_session_cli.hpp"
 #include "strix/serve/replicated_cohort.hpp"
 #include "strix/serve/run.hpp"
 
@@ -29,11 +30,19 @@ public:
     SessionRuntime& runtime() override { return session_.runtime(); }
     bool stop_requested() const noexcept override { return stopping_ && stopping_(); }
     void stopped() override { replica_.close(); }
+    std::optional<int> startup() override { return startup_; }
     void configure_listener(HttpServerConfig& http) const override {
         http.max_connections = std::max(http.max_connections, 2U * replica_.lanes());
     }
     void handle(const HttpRequest& request, HttpResponseWriter& response) override {
         api_.handle(request, response);
+    }
+    [[nodiscard]] Json generate_tokens(const std::string& prompt, std::uint32_t generate,
+                                      std::span<const std::uint32_t> stops) {
+        auto receipt = run_token_cli(runtime(), queue_, prompt, generate, stops);
+        replica_.close();
+        startup_ = 0;
+        return receipt;
     }
 
 private:
@@ -60,6 +69,7 @@ private:
     CohortSession session_;
     ApiService api_;
     std::function<bool()> stopping_;
+    std::optional<int> startup_;
 };
 
 class PairCohortFollower final : public SessionService {

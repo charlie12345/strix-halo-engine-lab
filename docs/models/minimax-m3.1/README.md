@@ -99,6 +99,50 @@ buffer-reuse event edges, not elapsed time.
 
 ## Measured results
 
+### Strix Halo decode
+
+These Strix Halo measurements use Radeon 8060S graphics, 128 GB per node and factory power limits.
+
+Measured on `697e0a9296`, 2026-11-30. FAST with default settings. One HTTP request (C1), up to 256 greedy
+output tokens, after warm-up. Decode rates exclude time to first token (TTFT). Each triplet follows the
+listed prompt lengths.
+
+| Model | Hardware | Content | Drafting | Prompt (tokens) | Default (tok/s) | Plain (tok/s) |
+| --- | --- | --- | --- | --- | ---: | ---: |
+| MiniMax M3.1 Flash | USB4 pair | Code | DSpark | 1,879 / 6,281 / 20,385 | 28.1 / 29.3 / 24.1 | 26.9 / 29.0 / — |
+| MiniMax M3.1 Flash | USB4 pair | Prose | DSpark | 1,877 / 6,294 / 23,731 | 39.0 / 27.2 / 26.1 | 28.0 / 27.2 / — |
+| MiniMax M3.1 Flash | USB4 pair | Chat | DSpark | 1,852 / 6,635 / 24,360 | 27.7 / 23.2 / 22.3 | 25.6 / 23.3 / — |
+
+Measured on `42fd3c3f7e`, 2026-11-30. CLI in FAST with default settings, one request and up to 128 output
+tokens.
+
+| Model | Hardware | Drafting | Prompt (tokens) | Default (tok/s) | Plain (tok/s) |
+| --- | --- | --- | --- | ---: | ---: |
+| MiniMax M3.1 Flash | USB4 pair | DSpark | 2,048 / 8,192 | 52.0 / 44.4 | — |
+
+### Strix Halo prefill
+
+Measured on `42fd3c3f7e`, 2026-11-30. FAST with default settings except where marked TURBO. Measured
+pairs used host-only USB4 transport with the 2bq layout. CLI rows at 32,500 tokens come from one run.
+HTTP runs discarded warm-up.
+
+| Model | Hardware | Route | Profile | Prompt (tokens) | Prefill (tok/s) |
+| --- | --- | --- | --- | --- | ---: |
+| MiniMax M3.1 Flash | USB4 pair | CLI (TP2) | FAST | 2,048 / 8,192 / 32,500 | 319.0 / 720.1 / 720.7 |
+| MiniMax M3.1 Flash | USB4 pair | HTTP | FAST | 1,923 | 307.1 |
+
+### Strix Halo HTTP cohorts
+
+Measured on `42fd3c3f7e`, 2026-11-30. FAST with default settings. C denotes concurrent clients. Aggregate
+wall-clock tok/s include TTFT, with up to 128 output tokens per request after warm-up. Runs used short
+prompts and the listed slot settings.
+
+| Model | Hardware | Server | C1 | C2 | C4 | C8 | C16 |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| MiniMax M3.1 Flash | USB4 pair | 8 slots | 20.4 | 29.4 | 41.8 | 57.6 | 58.3 |
+
+### Earlier measurements
+
 Sources: [performance records](../../performance.md) and [current optimization evidence](../../optimizations.md#minimax).
 
 All rows: EXL3 trellis weights at 3.06 bpw, two Strix Halo nodes TP2 over USB4, greedy reference.

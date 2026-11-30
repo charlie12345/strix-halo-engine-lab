@@ -73,6 +73,16 @@ using Grid = device::LaunchGeometry;
 using LaunchFn = void (*)(std::span<const std::byte> args, const Grid& grid, void* stream);
 inline constexpr std::uint32_t no_launch = std::numeric_limits<std::uint32_t>::max();
 
+
+// The native binding declares the wait contract of the body it selects.
+enum class PdlWait : std::uint8_t { undeclared, before_step_io, absent };
+enum class PdlOptOut : std::uint8_t { none, kernel_without_wait, legacy_schedule, native_transfer, host_action, cache_hint };
+
+struct PdlLeaf {
+    PdlWait wait = PdlWait::undeclared;
+    PdlOptOut opt_out = PdlOptOut::none;
+};
+
 struct BoundLaunch {
     KernelId kernel{};
     LaunchFn fn = nullptr;
@@ -89,6 +99,7 @@ struct BoundLaunch {
     std::uint32_t kernels = 0;
     bool capturable = true;
     std::vector<StageBinding> prologue, stages, epilogue;
+    PdlLeaf pdl{};
 };
 
 struct StateBinding {

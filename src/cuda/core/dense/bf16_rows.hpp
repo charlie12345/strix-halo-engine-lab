@@ -42,9 +42,10 @@ constexpr int bf16_tall_terms(DenseArith arithmetic, core::Bf16Operand operand =
 // projections in total. Outputs must be disjoint from all other operands.
 // Keep each original group's unsupported shapes on its incumbent FP32 route.
 inline cudaError_t enqueue_bf16_dense_row_groups(std::span<const Bf16DenseRowGroup> groups, unsigned rows,
-                                                 const device::Profile& profile, cudaStream_t stream) {
+                                                 const device::Profile& profile, cudaStream_t stream,
+                                                 bool verify_rows = false, std::span<float> split_scratch = {}) {
     namespace plan_rows = core::rows;
-    if (rows == 0 || rows > kMaxRows || groups.empty() || groups.size() > plan_rows::kMaxJobs || profile.units == 0)
+    if (rows == 0 || rows > (verify_rows ? kMaxWideBf16Rows : kMaxRows) || groups.empty() || groups.size() > plan_rows::kMaxJobs || profile.units == 0)
         return cudaErrorInvalidValue;
 
     std::array<plan_rows::Job, plan_rows::kMaxJobs> jobs;
@@ -72,6 +73,13 @@ inline cudaError_t enqueue_bf16_dense_row_groups(std::span<const Bf16DenseRowGro
                 outputs[count++] = projection.output;
             }
             if (count == 0) continue;
+            if (rows > kMaxRows) {
+                for (int i = 0; i < count; ++i) {
+                    const auto status = dense_fp32_rows_grid(weights[i], group.input, outputs[i], rows, stream);
+                    if (status != cudaSuccess) return status;
+                }
+                continue;
+            }
             const auto status = dense_rows_multi(weights.data(), outputs.data(), count, group.input, rows, nullptr,
                                                  stream, DenseArith::fp32);
             if (status != cudaSuccess) return status;
@@ -81,10 +89,11 @@ inline cudaError_t enqueue_bf16_dense_row_groups(std::span<const Bf16DenseRowGro
 
     if (job_count == 0) return enqueue_fp32();
     try {
-        const auto plan = plan_rows::plan({std::span(jobs).first(job_count), rows, 0, plan_rows::Packing::fewest_launches},
-                                          profile);
+        const auto domain = verify_rows ? plan_rows::RowDomain::verify : plan_rows::RowDomain::incumbent;
+        const auto plan = plan_rows::plan({std::span(jobs).first(job_count), rows, 0, plan_rows::Packing::fewest_launches,
+                                          domain}, profile);
         if (const auto status = enqueue_fp32(); status != cudaSuccess) return status;
-        return dense_mma3_rows_grouped(plan, stream);
+        return dense_mma3_rows_grouped(plan, stream, verify_rows, split_scratch);
     } catch (const std::invalid_argument&) {
         return cudaErrorInvalidValue;
     } catch (const std::bad_alloc&) {
@@ -111,8 +120,9 @@ inline cudaError_t enqueue_bf16_dense_rows(const float* input, unsigned input_wi
                                            bool wide_short_rows = false) {
     if (planes_report) *planes_report = 0;
     const Bf16DenseRowGroup group{input, input_width, projections};
-    if (profile && arithmetic == DenseArith::mma3 && rows <= kMaxRows)
-        return enqueue_bf16_dense_row_groups(std::span(&group, 1), rows, *profile, stream);
+    const bool planned_verify = wide_short_rows && !context && rows <= kMaxWideBf16Rows;
+    if (profile && arithmetic == DenseArith::mma3 && (rows <= kMaxRows || planned_verify))
+        return enqueue_bf16_dense_row_groups(std::span(&group, 1), rows, *profile, stream, planned_verify);
     if (!detail::valid_bf16_dense_row_group(group, rows, arithmetic == DenseArith::mma3)) return cudaErrorInvalidValue;
 
     const bool round_bf16 = projections.front().round_bf16;

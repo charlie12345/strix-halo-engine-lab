@@ -61,6 +61,7 @@
 #include "ops/rope/rope_device.hpp"
 #include "strix/attn/hybrid_rope.hpp"
 #include "strix/weight/formats/scalar_float.hpp"
+#include "xport/tp_rows_join_hip.hpp"
 
 #include <algorithm>
 #include <array>
@@ -326,6 +327,10 @@ public:
     [[nodiscard]] std::size_t device_bytes() const { return bytes_; }
     // Opt-in sub-step clock of rows() (nullptr = none, the unchanged path).
     void set_clock(StepClock* clock) { clock_ = clock; }
+    // Two-rank share of an HCA layer (ERNIE pair TP decode; nullptr = one rank). The owner set the Weights row windows of
+    // this layer's q_up (heads [32r, 32r + 32)), gate_proj and o_group (groups [4r, 4r + 4)) and o_proj (outputs
+    // [2048r, 2048r + 2048)) before the layer was built. MLA layers ignore it (replicated: every rank runs them whole).
+    void set_tp(xport::tp_rows_join::RowsJoin* join) { tp_ = mla_ ? nullptr : join; }
 
     // x: FP32 rows [rows][4096]; out: FP32 rows [rows][4096]; positions [position, position + rows) consecutive and
     // position == the next unwritten cache row (the object appends the rows to its own cache).
@@ -614,7 +619,63 @@ private:
         }
         return cp::carry_store<kRatio>(a, stream);
     }
+    // hca() as this rank's share (set_tp): q_down / kv / compressor replicated (every rank keeps the whole cache); per-head
+    // query, attend of this rank's 32 heads -> join -> value-head mix + inverse rope of all heads (replicated) -> this
+    // rank's 4 o groups and their gate -> join -> this rank's o_proj outputs -> join. Every value has the bits of hca():
+    // per-head and per-output rows are independent of the other heads / rows; the mix reads the joined heads.
+    hipError_t hca_tp(const float* x, unsigned n, unsigned pos, float* out, hipStream_t stream) {
+        constexpr unsigned kWidth = 512U, kQ = 64U * 512U, kHalfHeads = 32U, kQh = kHalfHeads * kWidth, kGroupsH = 4U,
+                           kGroupIn = 4096U, kGroupOut = 1024U, kOutH = 2048U;
+        namespace dd = attn_core::dense_decode;
+        auto& join = *tp_;
+        const unsigned r = join.rank();
+        if (q_up_->view.outputs != kQh || gate_proj_->view.outputs != kGroupsH * kGroupOut ||
+            o_group_->view.outputs != kGroupsH * kGroupOut || o_proj_->view.outputs != kOutH || fast_attend_)
+            return hipErrorInvalidValue;
+        STRIX_ERNIE_ATT(project(std::array{Projection{q_down_, x, qlora_}, Projection{kv_, x, kv_buf_}}, n, stream));
+        STRIX_ERNIE_ATT(rms(qlora_, q_norm_, qlora_, n, kQRank, kQRank, kQRank, stream));
+        STRIX_ERNIE_ATT(project(std::array{Projection{q_up_, qlora_, q_}, Projection{gate_proj_, qlora_, gate_}}, n, stream));
+        STRIX_ERNIE_ATT(rms(q_, nullptr, q_, n * kHalfHeads, kWidth, kWidth, kWidth, stream, true));
+        STRIX_ERNIE_ATT(rope(q_, n, pos, kHalfHeads, kQh, kWidth, 448U, false, stream));
+        STRIX_ERNIE_ATT(elements(std::size_t{n} * kQh, core::row_transforms::Bf16Round{q_}, stream));
+        STRIX_ERNIE_ATT(rms(kv_buf_, kv_norm_, kv_buf_, n, kWidth, kWidth, kWidth, stream));
+        STRIX_ERNIE_ATT(rope(kv_buf_, n, pos, 1U, kWidth, 0U, 448U, false, stream));
+        STRIX_ERNIE_ATT(store_cache(kv_buf_, n, pos, kWidth, stream));
+        if (keep_compressor_) STRIX_ERNIE_ATT(compress(x, n, pos, stream));
+        step_next(clock_, Step::hca_attend, stream);
+        float* heads = join.begin(std::size_t{n} * kQh);
+        const dd::Params p{n, kHalfHeads, 1U, kWidth, 0U, pos, eps_, 1.0F / std::sqrt(static_cast<float>(kWidth)), 0.0, false};
+        const attn_core::window_pool::Keys keys{kWindow, ratio_, pool_base_};
+        dd::attend_sink_keys<kWidth, dd::DeclaredExpMath>(p, q_, q_, cache_, cache_, heads, sinks_ + std::size_t{r} * kHalfHeads,
+                                                          keys, stream);
+        STRIX_ERNIE_ATT(hipGetLastError());
+        join.join_into(n, kQh, ctx_, stream);  // ctx_ [n][64][512]
+        step_next(clock_, Step::hca_out, stream);
+        STRIX_ERNIE_ATT(head_mix(ctx_, mix_, n, kWidth, {true, 448U}, stream));
+        STRIX_ERNIE_ATT(rope(mix_, n, pos, 64U, kQ, kWidth, 448U, true, stream));
+        STRIX_ERNIE_ATT(copy(mix_ + std::size_t{r} * kGroupsH * kGroupIn, hg_, kGroupIn, kGroupsH, n, kQ, kGroupIn, kGroupIn,
+                             std::size_t{n} * kGroupIn, stream));
+        std::array<Matrix, kGroupsH> groups;
+        std::array<Projection, kGroupsH> projections;
+        for (unsigned g = 0; g < kGroupsH; ++g) {
+            groups[g] = slice(*o_group_, g * kGroupOut, kGroupOut);
+            projections[g] = {&groups[g], hg_ + std::size_t{g} * n * kGroupIn, og_ + std::size_t{g} * n * kGroupOut};
+        }
+        STRIX_ERNIE_ATT(project(projections, n, stream));
+        float* grouped = ctx_;  // [n][4096] this rank's groups, ctx_ is free again
+        STRIX_ERNIE_ATT(copy(og_, grouped, kGroupOut, kGroupsH, n, kGroupOut, std::size_t{n} * kGroupOut, kGroupsH * kGroupOut,
+                             kGroupOut, stream));
+        float* gated = join.begin(std::size_t{n} * kGroupsH * kGroupOut);
+        STRIX_ERNIE_ATT(elements(std::size_t{n} * kGroupsH * kGroupOut,
+                                 core::row_transforms::Bf16RoundedSigmoidProduct<core::row_transforms::DeclaredSigmoidExp>{grouped, gate_, gated}, stream));
+        join.join_into(n, std::size_t{kGroupsH} * kGroupOut, ctx_, stream);  // [n][8192]
+        STRIX_ERNIE_ATT(linear<true>(*o_proj_, ctx_, join.begin(std::size_t{n} * kOutH), n, stream));
+        join.join_into(n, kOutH, out, stream);
+        return hipSuccess;
+    }
+
     hipError_t hca(const float* x, unsigned n, unsigned pos, float* out, hipStream_t stream, bool block = false) {
+        if (tp_ && !block) return hca_tp(x, n, pos, out, stream);
         constexpr unsigned kWidth = 512U, kQ = 64U * 512U, kGroups = 8U, kGroupIn = 4096U, kGroupOut = 1024U;
         namespace dd = attn_core::dense_decode;
         STRIX_ERNIE_ATT(project(std::array{Projection{q_down_, x, qlora_}, Projection{kv_, x, kv_buf_}}, n, stream));
@@ -790,6 +851,7 @@ private:
     Weights& w_;
     unsigned layer_;
     bool mla_;
+    xport::tp_rows_join::RowsJoin* tp_ = nullptr;  // set_tp: two-rank share of an HCA layer
     unsigned max_positions_ = 0, limit_ = 0, heads_ = 64, position_ = 0;
     float eps_ = 1e-6F;
     std::string prefix_;

@@ -270,7 +270,8 @@ private:
             const F::DsaRows d{slots_, tpos_, n};
             if (st.shard) st.shard->append(st, c, d, lat_, key_, gt_, iw, hist_);
             else if (c.spec) F::dsa_store(d, lat_, key_, gt_, iw, hist_, c.spec->row_flag + r0, c.stream, 1);  // C3/C4 per row
-            else F::dsa_store(d, lat_, key_, gt_, iw, hist_, c.flag, c.stream);
+            else F::dsa_store(d, lat_, key_, gt_, iw, hist_,
+                              c.flag + r0 * c.flag_stride, c.stream, c.flag_stride);
             if (st.shard) st.shard->prepare(st, c, d, qI_, wraw_, keys_, kstride_, hist_, q_, w.kv_b, mw_, score);
             else if (score) {
                 F::indexer_score(d, qI_, wraw_, keys_, kstride_, hist_, p_bound, c.stream, c.spec != nullptr);

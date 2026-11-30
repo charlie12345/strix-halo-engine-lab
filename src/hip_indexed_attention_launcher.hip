@@ -11,6 +11,9 @@
 #include "strix/profile/all_on_engaged.hpp"
 #include <iostream>
 #include "attn_core/index_score_band.hpp"
+#include "attn_core/index_score_decode_hip.hpp"
+#include "attn_core/indexed_key_walk.hpp"
+#include "core/hip_tile_resources.hpp"
 #include "attn_core/eager_selected.hpp"
 #include "attn_core/eager_softmax.hpp"
 #include "strix/hip_qwen_dpp_reduce.hpp"
@@ -4810,7 +4813,7 @@ __device__ __forceinline__ void qsa_pinned_scatter(float (&v)[P], unsigned lane)
         qsa_pinned_scatter<P, Order, Step + 1U>(v, lane);
     }
 }
-template <unsigned Rows, unsigned G, unsigned Slots, QsaScoreOrder Order>
+template <unsigned Rows, unsigned G, unsigned Slots, QsaScoreOrder Order, bool LongWalk = false>
 __global__ __launch_bounds__(256) void attention_score_rows_pinned_kernel(QsaRowsAttentionViews<Rows> views,
     const std::uint16_t* kv_state, std::uint32_t maximum_selected, std::uint32_t attention_heads, std::uint32_t kv_heads,
     std::uint32_t head_dim, std::uint32_t slots) {
@@ -4847,11 +4850,13 @@ __global__ __launch_bounds__(256) void attention_score_rows_pinned_kernel(QsaRow
     };
     load(0U);
     constexpr unsigned P = G <= 2U ? 2U : G <= 4U ? 4U : G <= 8U ? 8U : 16U;
-    for (auto slot = first; slot < last; ++slot) {
+    const auto score = [&]<bool Prefetch>(unsigned slot) {
         float kf[8];
 #pragma unroll
         for (unsigned j = 0; j < 8U; ++j) kf[j] = bf16_to_float(raw[j]);
-        if (slot + 1U < last) load(slot + 1U - first);
+        if constexpr (LongWalk) {
+            if constexpr (Prefetch) load(slot + 1U - first);
+        } else if (slot + 1U < last) load(slot + 1U - first);
         float partial[P];
 #pragma unroll
         for (unsigned h = 0; h < P; ++h) {
@@ -4868,6 +4873,11 @@ __global__ __launch_bounds__(256) void attention_score_rows_pinned_kernel(QsaRow
         const auto h = qsa_scatter_head<P>(lane);
         if (h < G && (lane & ((32U / P) - 1U)) == 0U)
             scores[static_cast<std::uint64_t>(head0 + h) * maximum_selected + slot] = partial[0] / scale;
+    };
+    if constexpr (LongWalk) {
+        attn_core::walk_prefetched_keys(first, last, score);
+    } else {
+        for (auto slot = first; slot < last; ++slot) score.template operator()<false>(slot);
     }
 }
 
@@ -5049,12 +5059,28 @@ bool draft_attn_v2_route(bool enabled, bool draft, bool qpersist_draft_score, st
 }
 template <unsigned Rows>
 void launch_window_attn_v2_scores(const QsaRowsAttentionViews<Rows>& views, const std::uint16_t* kv, std::uint32_t maximum,
-    std::uint32_t heads, std::uint32_t kv_heads, std::uint32_t dim, std::uint32_t count, hipStream_t stream) {
+    std::uint32_t heads, std::uint32_t kv_heads, std::uint32_t dim, std::uint32_t count, hipStream_t stream, unsigned visible = 0U) {
     constexpr unsigned G = kWindowV2Group, S = Rows <= 2U ? 8U : 16U;
-    const auto waves = static_cast<std::uint64_t>(Rows) * (heads / G) * ((count + S - 1U) / S);
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_score_rows_pinned_kernel<Rows, G, S, QsaScoreOrder::window>),
-        dim3(checked_u32((waves + 7U) / 8U, "QSA window v2 score grid")), dim3(kThreads), 0, stream, views, kv, maximum,
-        heads, kv_heads, dim, count);
+    const auto grid = [&](unsigned group) {
+        const auto waves = static_cast<std::uint64_t>(Rows) * (heads / group) * ((count + S - 1U) / S);
+        return dim3(checked_u32((waves + 7U) / 8U, "QSA window v2 score grid"));
+    };
+    static const bool enabled = strix::envcfg::flag("STRIX_QSA_D256_WALK", false);
+    bool launched = false;
+    if (attn_core::long_key_walk(enabled, dim, visible)) {
+        // Six heads leave registers for the lookahead. Each half of the
+        // original group still consumes the same K and pinned f32 tree.
+        constexpr unsigned LongGroup = G / 2U;
+        static const bool admitted = core::hip_tile_resources<
+            attention_score_rows_pinned_kernel<Rows, LongGroup, S, QsaScoreOrder::window, true>>("qsa-d256-walk", 32U * 1024U);
+        if (admitted) {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_score_rows_pinned_kernel<Rows, LongGroup, S, QsaScoreOrder::window, true>),
+                grid(LongGroup), dim3(kThreads), 0, stream, views, kv, maximum, heads, kv_heads, dim, count);
+            launched = true;
+        }
+    }
+    if (!launched) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_score_rows_pinned_kernel<Rows, G, S, QsaScoreOrder::window>),
+        grid(G), dim3(kThreads), 0, stream, views, kv, maximum, heads, kv_heads, dim, count);
     check_hip(hipGetLastError(), "QSA window v2 score launch");
 }
 // The MTP draft step's score where it does not run the wave kernel: attention_score_kernel, or with v2 (the caller
@@ -6506,7 +6532,13 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
                         dim3(kThreads), 0, stream, scores, static_cast<const float*>(pool->keys), scored_blocks, a.index_dim);
                     return;
                 }
-                if constexpr (Rows<=8U) {
+                if constexpr (Rows <= 8U) {
+                    if (qsa_decode_score_tile_enabled()) {
+                        const bool launched = !pool->keys && pool->packed
+                            ? launch_qsa_decode_score_tile(scores, static_cast<const std::uint16_t*>(pool->packed), scored_blocks, a.index_dim, stream)
+                            : launch_qsa_decode_score_tile(scores, static_cast<const float*>(pool->keys), scored_blocks, a.index_dim, stream);
+                        if (launched) return;
+                    }
                     if (!pool->keys && pool->packed) {
                     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(block_score_pooled_rows_kernel<Rows, R, std::uint16_t>), dim3(static_cast<std::uint32_t>((waves + 7U) / 8U)),
                         dim3(kThreads), 0, stream, scores, static_cast<const std::uint16_t*>(pool->packed), scored_blocks, a.index_dim);
@@ -6754,7 +6786,7 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
         } else if (window_v2) {
             static_cast<void>(prepare_indexed_attention_score_grid(a.attention_heads, maximum_count));
             if constexpr (Rows <= 8U && !Int8) launch_window_attn_v2_scores<Rows>(attention, kv, maximum_selected, a.attention_heads,
-                a.kv_heads, a.head_dim, maximum_count, stream);
+                a.kv_heads, a.head_dim, maximum_count, stream, prepared.selection[Rows - 1U].visible);
         } else if (grouped_score) {
             {
                 static_cast<void>(prepare_indexed_attention_score_grid(a.attention_heads, maximum_count));
@@ -7828,7 +7860,12 @@ bool qsa_decode_pool_scores(const PreparedIndexedLaunch& a, const HipIndexedAtte
     const auto waves = (complete_blocks + 31U) / 32U;
     float* const maxima = fused_maxima && !borrowed && !dynamic_position && ratio == qsa_flash::kGroup && qsa_decode_fused_maxima_enabled()
         ? config.decode_pool->maxima((complete_blocks + qsa_flash::kGroup - 1U) / qsa_flash::kGroup) : nullptr;
-    if (maxima) {
+    const bool tiled = qsa_decode_score_tile_enabled() && (pool->packed
+        ? launch_qsa_decode_score_tile(views, static_cast<const std::uint16_t*>(pool->packed), complete_blocks, a.index_dim, stream, maxima)
+        : launch_qsa_decode_score_tile(views, static_cast<const float*>(pool->keys), complete_blocks, a.index_dim, stream, maxima));
+    if (tiled) {
+        if (maxima) *fused_maxima = maxima;
+    } else if (maxima) {
         if (pool->packed) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(block_score_pooled_decode_maxima_kernel<std::uint16_t>), dim3((waves + 7U) / 8U),
             dim3(kThreads), 0, stream, views, static_cast<const std::uint16_t*>(pool->packed), complete_blocks, a.index_dim, maxima);
         else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(block_score_pooled_decode_maxima_kernel<float>), dim3((waves + 7U) / 8U), dim3(kThreads), 0,
@@ -8200,7 +8237,9 @@ template<unsigned Rows> void qsa_committed_pool_probe(bool pooled,bool predictor
         pool.valid=blocks;
         constexpr unsigned Reuse=Rows<4?Rows:4;
         const auto waves=(Rows/Reuse)*((blocks+31U)/32U);
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(block_score_pooled_rows_kernel<Rows,Reuse,std::uint16_t>),dim3((waves+7U)/8U),dim3(256),0,stream,
+        const bool tiled = qsa_decode_score_tile_enabled() &&
+            launch_qsa_decode_score_tile(score, static_cast<const std::uint16_t*>(pool.packed), blocks, 128U, stream);
+        if (!tiled) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(block_score_pooled_rows_kernel<Rows,Reuse,std::uint16_t>),dim3((waves+7U)/8U),dim3(256),0,stream,
             score,static_cast<const std::uint16_t*>(pool.packed),blocks,128U);
     } else if(blocks) with_qwen_rotary(model,stream,[&](auto... source) {
         if constexpr (Rows==1) {
@@ -9458,7 +9497,9 @@ void mtp_pool_scores(const MtpNativeContext& c,const MtpAttentionPrepared& p,Hip
     QsaRowsScoreViews<1> views{};views.index_query[0]=p.workspace.index_query;
     views.block_scores[0]=p.workspace.block_scores;views.blocks[0]=p.blocks;
     const auto waves=(p.blocks+31U)/32U;
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(block_score_pooled_rows_kernel<1,1,std::uint16_t>),dim3((waves+7U)/8U),dim3(kThreads),0,stream,
+    const bool tiled = qsa_decode_score_tile_enabled() &&
+        launch_qsa_decode_score_tile(views, static_cast<const std::uint16_t*>(pool.packed), p.blocks, p.index_dim, stream);
+    if (!tiled) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(block_score_pooled_rows_kernel<1,1,std::uint16_t>),dim3((waves+7U)/8U),dim3(kThreads),0,stream,
         views,static_cast<const std::uint16_t*>(pool.packed),p.blocks,p.index_dim);
     check_hip(hipGetLastError(),"MTP predictor packed pool score");
     if (qsa_mtp_pool_check()) {
@@ -10316,10 +10357,10 @@ void enqueue_window_v2_scores(const Attention& a, hipStream_t stream) {
     std::uint32_t count = 0;
     for (const auto& row : a.rows) count = std::max(count, row.count);
     switch (a.rows.size()) {
-    case 1U: launch_window_attn_v2_scores<1U>(views<1U>(a), a.kv, a.maximum, a.heads, a.kv_heads, a.dim, count, stream); break;
-    case 2U: launch_window_attn_v2_scores<2U>(views<2U>(a), a.kv, a.maximum, a.heads, a.kv_heads, a.dim, count, stream); break;
-    case 4U: launch_window_attn_v2_scores<4U>(views<4U>(a), a.kv, a.maximum, a.heads, a.kv_heads, a.dim, count, stream); break;
-    default: launch_window_attn_v2_scores<8U>(views<8U>(a), a.kv, a.maximum, a.heads, a.kv_heads, a.dim, count, stream); break;
+    case 1U: launch_window_attn_v2_scores<1U>(views<1U>(a), a.kv, a.maximum, a.heads, a.kv_heads, a.dim, count, stream, attn_core::kLongKeyWalkContext); break;
+    case 2U: launch_window_attn_v2_scores<2U>(views<2U>(a), a.kv, a.maximum, a.heads, a.kv_heads, a.dim, count, stream, attn_core::kLongKeyWalkContext); break;
+    case 4U: launch_window_attn_v2_scores<4U>(views<4U>(a), a.kv, a.maximum, a.heads, a.kv_heads, a.dim, count, stream, attn_core::kLongKeyWalkContext); break;
+    default: launch_window_attn_v2_scores<8U>(views<8U>(a), a.kv, a.maximum, a.heads, a.kv_heads, a.dim, count, stream, attn_core::kLongKeyWalkContext); break;
     }
 }
 void enqueue_cache(const Cache& c, bool fused, hipStream_t stream) {

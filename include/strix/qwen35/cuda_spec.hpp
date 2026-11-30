@@ -86,12 +86,13 @@ public:
     // its path). Opt-in until measured on the device (set_tree); off = tree_rows() 0, every block linear (bitwise as before)
     // and the draft head computes no runner-ups (plain argmax launches, the pre-tree draft path).
     void set_tree(bool on) {
+        if (on && !e_.supports_tree_kv())
+            throw std::invalid_argument("token-tree verification requires a KV reader with indexed leaf support");
         tree_ = on;
         e_.set_runner_ups(on);
     }
-    // decode_attn8 (FAST e4m3 shadow) has no leaf K/V index (CudaEngine::forward_tree refuses it): linear windows only.
     [[nodiscard]] std::uint32_t tree_rows() const override {
-        return tree_ && !e_.options().decode_attn8 ? strix::cuda_core::kMaxRows : 0U;
+        return tree_ && e_.supports_tree_kv() ? strix::cuda_core::kMaxRows : 0U;
     }
     void verify_tree(const strix::spec::TreeRows& rows, std::vector<std::uint32_t>& greedy) override {
         tw_ = strix::spec::tree_window(rows);

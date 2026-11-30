@@ -1,9 +1,16 @@
 #include "strix/env_flags.hpp"
+#include "strix/numeric/bf16_bits.hpp"
+#include "strix/numeric/f16_bits.hpp"
 #include "strix/q6p_registry.hpp"
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
+#include <thread>
+#include <vector>
 #include <filesystem>
+#include <limits>
 #include <map>
 #include <stdexcept>
 #include <cstdlib>
@@ -24,15 +31,23 @@ Registry& registry() {
     return instance;
 }
 
-// Byte offset of block b (of cols / 32) inside a row: chunk start and the block's
-// qs, qh and d offsets within that chunk.
-struct BlockOffsets {
-    std::uint64_t qs, qh, d;
-};
-BlockOffsets block_offsets(std::uint64_t cols, std::uint64_t b) {
-    const std::uint64_t chunk = b / 8U, in = b % 8U, n = cols - 256U * chunk < 256U ? cols - 256U * chunk : 256U;
-    const std::uint64_t at = 208U * chunk;
-    return {at + 16U * in, at + n / 2U + 8U * in, at + n / 2U + n / 4U + 2U * in};
+// Encode one block into the existing row layout. Codes here are biased by 32.
+void pack_block(unsigned char* row, BlockOffsets o, const unsigned char (&c)[32], std::uint16_t scale) {
+    for (unsigned k = 0; k < 4U; ++k)
+        for (unsigned i = 0; i < 4U; ++i)
+            row[o.qs + 4U * k + i] = static_cast<unsigned char>((c[8U * k + i] & 15U) | (c[8U * k + 4U + i] & 15U) << 4U);
+    for (unsigned j = 0; j < 2U; ++j)
+        for (unsigned i = 0; i < 4U; ++i) {
+            unsigned v = 0;
+            for (unsigned f = 0; f < 4U; ++f) v |= (c[16U * j + 4U * f + i] >> 4U) << (2U * f);
+            row[o.qh + 4U * j + i] = static_cast<unsigned char>(v);
+        }
+    row[o.d] = static_cast<unsigned char>(scale & 255U);
+    row[o.d + 1U] = static_cast<unsigned char>(scale >> 8U);
+}
+
+std::uint16_t read_scale(const unsigned char* p) {
+    return static_cast<std::uint16_t>(p[0] | (static_cast<unsigned>(p[1]) << 8U));
 }
 }  // namespace
 
@@ -108,19 +123,7 @@ bool to_q6p32(const unsigned char* q8, std::uint64_t rows, std::uint64_t cols, u
                 if (q < -32 || q > 31) return false;
                 c[e] = static_cast<unsigned char>(q + 32);
             }
-            const auto o = block_offsets(cols, b);
-            unsigned char* row = out + r * row_bytes;
-            for (unsigned k = 0; k < 4U; ++k)
-                for (unsigned i = 0; i < 4U; ++i)
-                    row[o.qs + 4U * k + i] = static_cast<unsigned char>((c[8U * k + i] & 0x0fU) | (c[8U * k + 4U + i] & 0x0fU) << 4U);
-            for (unsigned j = 0; j < 2U; ++j)
-                for (unsigned i = 0; i < 4U; ++i) {
-                    unsigned v = 0;
-                    for (unsigned f = 0; f < 4U; ++f) v |= ((c[16U * j + 4U * f + i] >> 4U) & 3U) << (2U * f);
-                    row[o.qh + 4U * j + i] = static_cast<unsigned char>(v);
-                }
-            row[o.d] = block[0];
-            row[o.d + 1U] = block[1];
+            pack_block(out + r * row_bytes, block_offsets(cols, b), c, read_scale(block));
         }
     return true;
 }
@@ -141,6 +144,158 @@ void to_q8_0(const unsigned char* q6, std::uint64_t rows, std::uint64_t cols, un
                 block[2U + e] = static_cast<unsigned char>(static_cast<signed char>(static_cast<int>(lo | hi << 4U) - 32));
             }
         }
+}
+
+namespace {
+namespace fb = ::strix::numeric::f16_bits;
+
+struct QuantizedBlock {
+    unsigned char codes[32]{};
+    std::uint16_t scale = 0U;
+    double error = std::numeric_limits<double>::infinity();
+};
+
+QuantizedBlock search_block(const double (&values)[32], double peak, bool allow_min_scale) {
+    QuantizedBlock best;
+    for (const double step : requant_steps) {
+        auto scale = fb::f32_to_f16_bits(static_cast<float>(peak / step));
+        if (allow_min_scale && scale == 0U) scale = 1U;  // BF16 values can be smaller than an FP16 subnormal.
+        const double d = static_cast<double>(fb::f16_bits_to_f32(scale));
+        if (d == 0.0 || !std::isfinite(d)) continue;
+        QuantizedBlock trial;
+        trial.scale = scale;
+        trial.error = 0.0;
+        for (unsigned e = 0; e < 32U; ++e) {
+            const auto code = std::lround(std::clamp(values[e] / d, -32.0, 31.0));
+            trial.codes[e] = static_cast<unsigned char>(code + 32L);
+            const double diff = values[e] - d * static_cast<double>(code);
+            trial.error += diff * diff;
+        }
+        if (trial.error < best.error) best = trial;
+    }
+    return best;
+}
+
+constexpr unsigned kPackRows = 64U;
+
+// Each worker owns disjoint rows. Q8_0 statistics are reduced in chunk order.
+template <class Work>
+void pack_chunks(std::uint64_t chunks, unsigned threads, Work pack) {
+    if (threads == 0U) threads = std::min(16U, std::max(1U, std::thread::hardware_concurrency()));
+    threads = static_cast<unsigned>(std::min<std::uint64_t>(threads, chunks));
+    if (threads <= 1U) {
+        for (std::uint64_t chunk = 0; chunk < chunks; ++chunk) pack(chunk);
+        return;
+    }
+
+    std::atomic<std::uint64_t> next{0};
+    std::vector<std::jthread> pool;
+    pool.reserve(threads - 1U);
+    const auto work = [&] {
+        for (std::uint64_t chunk = next++; chunk < chunks; chunk = next++) pack(chunk);
+    };
+    for (unsigned i = 1U; i < threads; ++i) pool.emplace_back(work);
+    work();
+}
+}  // namespace
+
+RequantStats requantize_q8_0_q6p32(const unsigned char* q8, std::uint64_t rows, std::uint64_t cols, unsigned char* out,
+                                   unsigned threads) {
+    if (cols % 32U != 0U) throw std::invalid_argument("q6p requantize: width is not a multiple of 32");
+    if (rows == 0U || cols == 0U) return {};
+    const auto blocks = cols / 32U, chunks = 1U + (rows - 1U) / kPackRows;
+    const auto row_bytes = blocks * 26U;
+    std::vector<RequantStats> parts(chunks);
+    pack_chunks(chunks, threads, [&](std::uint64_t chunk) {
+        auto& stats = parts[chunk];
+        const auto first = chunk * kPackRows, end = first + std::min<std::uint64_t>(kPackRows, rows - first);
+        for (auto row = first; row < end; ++row) {
+            for (std::uint64_t block = 0; block < blocks; ++block) {
+                const auto* in = q8 + (row * blocks + block) * 34U;
+                const auto scale = read_scale(in);
+                const double d = static_cast<double>(fb::f16_bits_to_f32(scale));
+                unsigned char codes[32]{};
+                int amax = 0;
+                bool fits = true;
+                double values[32], energy = 0.0;
+                for (unsigned e = 0; e < 32U; ++e) {
+                    const int code = static_cast<signed char>(in[2U + e]);
+                    fits = fits && code >= -32 && code <= 31;
+                    amax = std::max(amax, std::abs(code));
+                    codes[e] = static_cast<unsigned char>(code + 32);
+                    values[e] = d * code;
+                    const auto square = values[e] * values[e];
+                    stats.energy += square;
+                    energy += square;
+                }
+                ++stats.blocks;
+                auto* dest = out + row * row_bytes;
+                const auto offset = block_offsets(cols, block);
+                if (fits) {
+                    ++stats.exact_blocks;
+                    pack_block(dest, offset, codes, scale);
+                    continue;
+                }
+                const auto best = search_block(values, d * amax, false);
+                if (std::isfinite(best.error)) {
+                    pack_block(dest, offset, best.codes, best.scale);
+                    stats.error += best.error;
+                } else {
+                    std::fill_n(codes, 32U, static_cast<unsigned char>(32U));
+                    pack_block(dest, offset, codes, scale);
+                    stats.error += energy;
+                }
+            }
+        }
+    });
+    RequantStats total;
+    for (const auto& part : parts) {
+        total.blocks += part.blocks;
+        total.exact_blocks += part.exact_blocks;
+        total.error += part.error;
+        total.energy += part.energy;
+    }
+    return total;
+}
+
+bool quantize_bf16_q6p32(std::span<const std::uint16_t> bf16, std::size_t rows, std::size_t cols,
+                         std::span<unsigned char> out, unsigned threads) {
+    if (rows == 0U || cols == 0U || cols % 32U != 0U || rows > bf16.size() / cols ||
+        rows > out.size() / (cols / 32U * 26U)) return false;
+    std::atomic<bool> valid{true};
+    const auto row_bytes = cols / 32U * 26U;
+    pack_chunks(1U + (rows - 1U) / kPackRows, threads, [&](std::uint64_t chunk) {
+        const auto first = static_cast<std::size_t>(chunk) * kPackRows;
+        const auto end = first + std::min<std::size_t>(kPackRows, rows - first);
+        for (auto row = first; row < end; ++row) {
+            for (std::size_t block = 0; block < cols / 32U; ++block) {
+                double values[32], peak = 0.0;
+                for (unsigned e = 0; e < 32U; ++e) {
+                    values[e] = numeric::bf16_bits::bf16_to_float(bf16[row * cols + block * 32U + e]);
+                    if (!std::isfinite(values[e])) {
+                        valid.store(false, std::memory_order_relaxed);
+                        return;
+                    }
+                    peak = std::max(peak, std::abs(values[e]));
+                }
+                auto* dest = out.data() + row * row_bytes;
+                const auto offset = block_offsets(cols, block);
+                if (peak == 0.0) {
+                    unsigned char zeros[32];
+                    std::fill_n(zeros, 32U, static_cast<unsigned char>(32U));
+                    pack_block(dest, offset, zeros, 0U);
+                    continue;
+                }
+                const auto best = search_block(values, peak, true);
+                if (!std::isfinite(best.error)) {
+                    valid.store(false, std::memory_order_relaxed);
+                    return;
+                }
+                pack_block(dest, offset, best.codes, best.scale);
+            }
+        }
+    });
+    return valid.load(std::memory_order_relaxed);
 }
 
 namespace iu4 {

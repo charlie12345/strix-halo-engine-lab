@@ -59,6 +59,7 @@ struct FakeGlm {
     std::uint32_t chunk_rows;
     std::vector<gs::WireRow> staged;
     std::vector<std::string> log;
+    unsigned draft_batches = 0;
     std::uint64_t accepted_drafts = 0, prefill_calls = 0, last_flags = 0, step_calls = 0, verify_calls = 0;
     bool chunk_ok = true;
 
@@ -129,6 +130,13 @@ struct FakeGlm {
         st.drafts.push_back(guess(c));
         st.conf.push_back(0.6F);
         return st.drafts.back();
+    }
+    void spec_draft_batch(std::span<const std::uint32_t> slots) {
+        if (slots.size() < 2 || !std::ranges::is_sorted(slots) || std::ranges::adjacent_find(slots) != slots.end())
+            throw std::logic_error("draft batch must contain distinct slots in ascending order");
+        ++draft_batches;
+        note("draft batch " + std::to_string(slots.size()));
+        for (const auto slot : slots) (void)spec_draft(slot);
     }
     gs::SpecStageOut spec_stage(std::span<const gs::WireRow> rows) {
         ++verify_calls;
@@ -339,7 +347,7 @@ std::uint64_t run_pair(std::uint32_t n, std::uint32_t kmax, bool local = true, b
     QueueTransport t0(wire, 0), t1(wire, 1);
     Engine e0(8, 4), e1(8, 4);
     auto cc = config(kmax, 4, eager);
-    cc.batch_catchup = batch;
+    cc.batch_mtp = batch;
     cc.sparse_drafts = batch;
     auto b0 = gs::make_glm_cohort(e0, cc);
     auto b1 = gs::make_glm_cohort(e1, cc);
@@ -412,13 +420,14 @@ void run_group(std::uint32_t n, std::uint32_t chunk, bool on, bool supported = t
 }
 
 // The grouped pass on the pair: rank 1 replays the same group call (ReplicatedCohort / follow_cohort).
-void run_group_pair(std::uint32_t n) {
-    const std::string name = "group pair n=" + std::to_string(n);
+void run_group_pair(std::uint32_t n, bool packed_mtp = false) {
+    const std::string name = "group pair n=" + std::to_string(n) + (packed_mtp ? " packed MTP" : "");
     std::cerr << name << '\n';
     auto wire = std::make_shared<Wire>();
     QueueTransport t0(wire, 0), t1(wire, 1);
     GroupEngine e0(8, 16), e1(8, 16);
-    const auto cc = config(3U, 16U);
+    auto cc = config(3U, 16U);
+    cc.batch_mtp = packed_mtp;
     auto b0 = gs::make_glm_cohort(e0, cc);
     auto b1 = gs::make_glm_cohort(e1, cc);
     sv::ReplicaOptions options;
@@ -452,6 +461,12 @@ void run_group_pair(std::uint32_t n) {
     check_results(res, reqs, name);
     check(e0.group_calls != 0U, name + ": prompts ran grouped on the pair");
     check(e0.log == e1.log, name + ": both ranks made the same calls (group calls included)");
+    if (packed_mtp) {
+        check(e0.keep_batches > 0, name + ": catch-up used multiple slots");
+        if (n == 2U)
+            check(e0.draft_batches > 0, name + ": a proposal depth extended both chains in one call");
+    }
+    else check(e0.draft_batches == 0, name + ": the reference extends chains individually");
 }
 
 }  // namespace
@@ -504,6 +519,7 @@ int main() {
             run_group(n, 16U, true, false);
         }
         for (const std::uint32_t n : {2U, 8U}) run_group_pair(n);
+        for (const std::uint32_t n : {2U, 4U, 8U, 16U}) run_group_pair(n, true);
         for (const std::uint32_t n : {1U, 4U, 8U}) {
             const auto local = run_pair(n, 3U);
             const auto flush = run_pair(n, 3U, false);

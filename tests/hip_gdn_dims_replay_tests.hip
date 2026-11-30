@@ -4,8 +4,10 @@
 // for the bulk and rows_kernel for the tail. The committed state must be the window's state after k rows, bit for bit.
 // For k = 1..16 from one random state and raw inputs: out-of-place window of k rows vs in-place replay of k rows ->
 // equal state, outputs and conv history (bitwise). Shape: Qwen 27B dense GDN (16 key / 48 value heads x 128, kernel 4).
-// Run: strix-hip-gdn-dims-replay-tests (prints "gdn dims replay: PASS k 1..16"); exit 1 on any difference.
+// Also compare deferred conv and state-only commit (prepared operands and checkpoint tape) for every prefix of
+// widths 1/2/4/8, including reject-all and accept-all. Exit 1 on any difference.
 #include "strix/hip_gdn_dims.hpp"
+#include "strix/session/recurrent_round.hpp"
 
 #include <hip/hip_runtime.h>
 
@@ -13,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -95,7 +98,10 @@ int main() {
     hipStream_t s = nullptr;
     hip_ok(hipStreamCreate(&s), "hipStreamCreate");
 
-    auto run = [&](std::uint32_t k, bool in_place) {
+    auto* conv_out = upload(conv0);
+    auto* conv_tape = upload(std::vector<std::uint16_t>(kMaxRows * kChannels));
+    auto* checkpoints = upload(std::vector<float>(7U * kState));
+    const auto step = [&](std::uint32_t k, bool in_place) {
         reset(qkv, qkv0); reset(beta, beta0); reset(gate, gate0); reset(mat, state0); reset(out, state0); reset(conv, conv0);
         strix::HipGdnDimsStep g{};
         g.qkv = qkv; g.beta = beta; g.gate = gate; g.core = core; g.matrix = mat; g.z = zd;
@@ -103,9 +109,13 @@ int main() {
         g.small_type = 0; g.key_heads = kKeys; g.value_heads = kValues; g.head_dim = kDim; g.kernel = kKernel; g.rows = k;
         g.qk_epsilon = 1e-6F; g.rms_epsilon = 1e-6F; g.norm_kind = strix::HipGdnGatedNorm::swish;
         g.matrix_out = in_place ? nullptr : out;
-        strix::hip_gdn_decode_step_dims(g, s);
+        return g;
+    };
+    struct Image { std::vector<float> state, core; std::vector<std::uint16_t> conv; };
+    const auto run = [&](std::uint32_t k, bool in_place) {
+        strix::hip_gdn_decode_step_dims(step(k, in_place), s);
         hip_ok(hipStreamSynchronize(s), "step");
-        struct R { std::vector<float> state, core; std::vector<std::uint16_t> conv; } r;
+        Image r;
         r.state = download(in_place ? mat : out, kState);
         r.core = download(core, std::size_t(kValues) * kDim * k);
         r.conv = download(conv, conv0.size());
@@ -116,24 +126,75 @@ int main() {
         return r;
     };
     unsigned failures = 0;
+    std::vector<Image> reference{{state0, {}, conv0}};
     for (std::uint32_t k = 1; k <= kMaxRows; ++k) {
-        const auto window = run(k, false);  // the verify window's arithmetic for k rows (rows_kernel, out of place)
+        auto window = run(k, false);  // the verify window's arithmetic for k rows (rows_kernel, out of place)
         const auto replay = run(k, true);   // the rollback replay (chunked bulk + rows_kernel tail, in place)
         const bool st = same_bits(window.state, replay.state), co = same_bits(window.core, replay.core),
                    cv = same_bits(window.conv, replay.conv);
         std::printf("k %2u: state %s, outputs %s, conv history %s\n", k, st ? "bitwise" : "DIFFER", co ? "bitwise" : "DIFFER",
                     cv ? "bitwise" : "DIFFER");
         failures += (st && co && cv) ? 0U : 1U;
+        reference.push_back(std::move(window));
+    }
+    const auto legacy_failures = failures;
+    namespace session = strix::session;
+    using Source = session::RecurrentCommitSource;
+    for (const auto mode : {session::RollbackMode::replay, session::RollbackMode::tape}) {
+        for (const std::uint32_t rows : {1U, 2U, 4U, 8U}) {
+            auto g = step(rows, false);
+            g.conv_out = conv_out;
+            if (rows > 1U) {
+                g.conv_tape = conv_tape;
+                if (mode == session::RollbackMode::tape) {
+                    g.checkpoints = checkpoints;
+                    g.checkpoint_stride = kState;
+                }
+            }
+            strix::hip_gdn_decode_step_dims(g, s);
+            hip_ok(hipStreamSynchronize(s), "verify staged round");
+            if (!same_bits(download(mat, kState), state0) || !same_bits(download(conv, conv0.size()), conv0) ||
+                !same_bits(download(core, reference[rows].core.size()), reference[rows].core)) {
+                std::fprintf(stderr, "gdn dims staged commit: verify mismatch (rows=%u tape=%d)\n",
+                             rows, mode == session::RollbackMode::tape);
+                ++failures;
+            }
+            // Read the final (verify) bank before the partial arms reuse it.
+            for (auto keep = rows; ; --keep) {
+                const auto plan = session::plan_recurrent_commit(mode, rows, keep);
+                if (plan.source == Source::operands || plan.source == Source::checkpoint) {
+                    strix::hip_gdn_commit_partial_dims({
+                        .qkv = qkv, .beta = beta, .gate = gate, .matrix = mat,
+                        .checkpoint = plan.source == Source::checkpoint ? checkpoints + kState * plan.checkpoint_row() : nullptr,
+                        .matrix_out = out, .conv = conv, .samples = conv_tape, .conv_out = conv_out,
+                        .qkv_layer_stride = kChannels * kMaxRows, .scalar_layer_stride = std::size_t{kValues} * kMaxRows,
+                        .matrix_layer_stride = kState, .checkpoint_layer_stride = 7U * kState,
+                        .conv_layer_stride = conv0.size(), .sample_layer_stride = kChannels * kMaxRows,
+                        .layers = 1, .key_heads = kKeys, .value_heads = kValues, .head_dim = kDim, .taps = kKernel, .keep = keep,
+                    }, s);
+                    hip_ok(hipStreamSynchronize(s), "commit staged round");
+                }
+                if (!same_bits(download(keep ? out : mat, kState), reference[keep].state) ||
+                    !same_bits(download(keep ? conv_out : conv, conv0.size()), reference[keep].conv)) {
+                    std::fprintf(stderr, "gdn dims staged commit: state mismatch (rows=%u keep=%u tape=%d)\n",
+                                 rows, keep, mode == session::RollbackMode::tape);
+                    ++failures;
+                }
+                if (keep == 0) break;
+            }
+        }
     }
     for (void* p : {static_cast<void*>(qkv), static_cast<void*>(beta), static_cast<void*>(gate), static_cast<void*>(zd),
                     static_cast<void*>(mat), static_cast<void*>(out), static_cast<void*>(core), static_cast<void*>(cw),
-                    static_cast<void*>(dtd), static_cast<void*>(ad), static_cast<void*>(nd), static_cast<void*>(conv)})
+                    static_cast<void*>(dtd), static_cast<void*>(ad), static_cast<void*>(nd), static_cast<void*>(conv),
+                    static_cast<void*>(conv_out), static_cast<void*>(conv_tape), static_cast<void*>(checkpoints)})
         (void)hipFree(p);
     (void)hipStreamDestroy(s);
     if (failures) {
-        std::printf("gdn dims replay: FAIL (%u of %u k)\n", failures, kMaxRows);
+        std::printf("gdn dims commit: FAIL (legacy=%u staged=%u)\n", legacy_failures, failures - legacy_failures);
         return 1;
     }
     std::printf("gdn dims replay: PASS k 1..%u\n", kMaxRows);
+    std::puts("gdn dims staged commit: PASS windows=1,2,4,8 replay+tape");
     return 0;
 }

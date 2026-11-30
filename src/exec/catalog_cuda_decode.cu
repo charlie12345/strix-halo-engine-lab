@@ -122,11 +122,11 @@ cudaError_t enqueue(const residual::MixArgs& a, cudaStream_t stream) {
 }
 
 cudaError_t enqueue(const residual::AddArgs& a, cudaStream_t stream) {
-    return residual::launch_add(a, stream);
+    return residual::launch_add<true>(a, stream);
 }
 
 cudaError_t enqueue(const residual::ControllerArgs& a, cudaStream_t stream) {
-    return residual::launch_controller(a, stream);
+    return residual::launch_controller<true>(a, stream);
 }
 
 cudaError_t enqueue(const residual::BankBatchArgs& a, cudaStream_t stream) {
@@ -243,29 +243,33 @@ cudaError_t enqueue(const ScreenedHeadPickRows& a, cudaStream_t stream) {
 }
 
 cudaError_t enqueue(const Bf16Round& a, cudaStream_t stream) {
-    return transforms::elements(a.elements, transforms::Bf16Round{a.values}, stream);
+    return transforms::elements<true>(a.elements, transforms::Bf16Round{a.values}, stream);
 }
 
 cudaError_t enqueue(const Bf16SigmoidProduct& a, cudaStream_t stream) {
-    return transforms::elements(a.elements, transforms::Bf16SigmoidProduct{a.input, a.logits, a.output}, stream);
+    return transforms::elements<true>(a.elements, transforms::Bf16SigmoidProduct{a.input, a.logits, a.output}, stream);
 }
 
 cudaError_t enqueue(const Bf16Softcap& a, cudaStream_t stream) {
-    return transforms::elements(a.elements, transforms::Bf16Softcap{a.values, a.cap}, stream);
+    return transforms::elements<true>(a.elements, transforms::Bf16Softcap{a.values, a.cap}, stream);
 }
 
 cudaError_t enqueue(const Bf16RelativeProjection16& a, cudaStream_t stream) {
-    return transforms::elements(std::size_t{a.heads} * a.relative_extent,
+    return transforms::elements<true>(std::size_t{a.heads} * a.relative_extent,
         transforms::ShortBf16Projection<16>{a.input, a.weights, a.output, a.relative_extent}, stream);
 }
 
 cudaError_t enqueue(const Bf16SliceAtRow& a, cudaStream_t stream) {
-    return transforms::elements(a.elements,
+    return transforms::elements<true>(a.elements,
         transforms::StoreBf16SliceAtRow{a.input, a.output, a.width, a.stride, a.first_row}, stream);
 }
 
 cudaError_t enqueue(const cuda::MmaGroupTable& a, cudaStream_t stream) {
     return cuda::dense_bf16_mma3_r1(a, stream);
+}
+
+cudaError_t enqueue(const core::Sp4Mma1Rows& a, cudaStream_t stream) {
+    return cuda::dense_sp4t_mma1_rows(a, stream);
 }
 
 cudaError_t enqueue(const Bf16DenseGroup& a, cudaStream_t stream) {
@@ -395,6 +399,8 @@ constexpr LauncherRef independent{"strix::cuda_core::dense_bf16_mma3_r1",
     "src/cuda/core/dense/dense_mma.cu", "mma3_independent", 1};
 constexpr LauncherRef dense_fp32{"strix::cuda_core::dense_rows_multi", "src/cuda/core/dense/dense.cu", "fp32", 1};
 constexpr LauncherRef dense_mma3{"strix::cuda_core::dense_rows_multi", "src/cuda/core/dense/dense.cu", "mma3", 1};
+constexpr LauncherRef dense_sp4{"strix::cuda_core::dense_sp4t_mma1_rows",
+    "src/cuda/core/dense/dense_mma.cu", "sp4t_mma1", 1};
 constexpr LauncherRef dense_round{"strix::cuda_core::dense_bf16_mma3_rows_round", "src/cuda/core/dense/dense_mma.cu", "mma3_round", 1};
 constexpr LauncherRef transition_launcher{"strix::cuda::mix::enqueue_transition", "src/cuda/core/mix_cuda_transition.cuh",
     "add.bank_softmax.rms_bf16.a8g32.row_owner", 1};
@@ -501,7 +507,7 @@ enum Leaf { embed, rms_bf16, kv_store, flash, finite_check, conv, head_clip, ban
             linear_fp32_round, linear_fp32_softcap, conv_round, linear_independent, bank_mix_tiled, linear_mma3_split,
             gate_up_pipe_nvfp4, gate_up_pipe_mxfp8, down_pipe_nvfp4, down_pipe_mxfp8, screened_prep, screened_pass1,
             screened_compact, screened_pass2, screened_pick, screened_pick_rows, down_tail_nvfp4,
-            down_tail_mxfp8, bank_batch, transition, flash_split, flash_split_host, slice_store, controller_down, controller_gate };
+            down_tail_mxfp8, bank_batch, transition, flash_split, flash_split_host, slice_store, controller_down, controller_gate, linear_sp4 };
 constexpr KernelEntry catalogue[] = {
     [] {
         auto instance = embedding;
@@ -610,8 +616,14 @@ constexpr KernelEntry catalogue[] = {
         {"plain.bf16", 1}, "cuda-sm120-controller-norms-down-r1-v1", controller_down_launcher),
     entry<ControllerTailGate, OperandClass::bf16_mma>(graph::Op::linear, "residual.controller.gate_norm",
         {"plain.bf16", 1}, "cuda-sm120-controller-gate-norm-r1-v1", controller_gate_launcher),
+    [] {
+        auto instance = entry<core::Sp4Mma1Rows, OperandClass::bf16_mma>(
+            graph::Op::linear, "r1.sp4t_image.group", {"strix.sp4t", 1}, "cuda-sm120-sp4t-mma1-group-v1", dense_sp4);
+        instance.exact = lever::Exactness::bit_changing;
+        return instance;
+    }(),
 };
-static_assert(std::size(catalogue) == controller_gate + 1U, "decode catalogue order follows Leaf");
+static_assert(std::size(catalogue) == linear_sp4 + 1U, "decode catalogue order follows Leaf");
 
 template <class Args>
 KernelBinding bind_leaf(Leaf leaf, Grid grid, const Args& args, const LaunchSite& site = {}) {
@@ -627,6 +639,7 @@ KernelBinding bind_leaf(Leaf leaf, Grid grid, const Args& args, const LaunchSite
     case linear_fp32:
     case linear_mma3:
     case linear_mma3_round:
+    case linear_sp4:
     case linear_fp32_round:
     case linear_fp32_softcap:
     case linear_independent:
@@ -640,6 +653,13 @@ KernelBinding bind_leaf(Leaf leaf, Grid grid, const Args& args, const LaunchSite
     case controller_gate:
     case bank_batch:  // The tiled body waits before it reads the bank.
     case transition:  // The row owner waits before its prologue reads the residual operands.
+    case row_add:
+    case blend:
+    case round:
+    case gate:
+    case head_softcap:
+    case relative_d16:
+    case slice_store:
         bound.pdl.wait = PdlWait::before_step_io;
         break;
     case kv_store:
@@ -649,12 +669,6 @@ KernelBinding bind_leaf(Leaf leaf, Grid grid, const Args& args, const LaunchSite
     case head_clip:
     case bank_norm:
     case bank_mix:
-    case row_add:
-    case blend:
-    case round:
-    case gate:
-    case head_softcap:
-    case relative_d16:
     case controller_pair:
     case greedy_part:
     case greedy_final:
@@ -671,13 +685,12 @@ KernelBinding bind_leaf(Leaf leaf, Grid grid, const Args& args, const LaunchSite
     case screened_compact:
     case screened_pick:
     case screened_pick_rows:
-    case slice_store:
         bound.pdl = {PdlWait::absent, PdlOptOut::kernel_without_wait};
         break;
     case screened_pass2:  // the mapped rows body waits first, but the stage keeps completion edges (plain launch)
         bound.pdl = {PdlWait::before_step_io, PdlOptOut::legacy_schedule};
         break;
-    case flash_split:  // FAST split has no qualified native PDL wait; retain the undeclared default.
+    case flash_split:  // These variants intentionally retain completion dependencies.
     case flash_split_host:
     case bank_mix_tiled:
     case linear_mma3_split:
@@ -685,7 +698,7 @@ KernelBinding bind_leaf(Leaf leaf, Grid grid, const Args& args, const LaunchSite
     case gate_up_pipe_mxfp8:
     case down_pipe_nvfp4:
     case down_pipe_mxfp8:
-        // Opt-in R1 kernels have no qualified native PDL waits. Preserve the undeclared policy.
+        bound.pdl = {PdlWait::undeclared, PdlOptOut::legacy_schedule};
         break;
     }
     const auto bytes = std::as_bytes(std::span(&args, 1));
@@ -858,6 +871,22 @@ KernelBinding bind(const Bf16SliceAtRow& a) {
     return bind_leaf(slice_store, pointwise_grid(a.elements), a);
 }
 
+KernelBinding bind(const core::Sp4Mma1Rows& a) {
+    if (a.rows != 1U || a.count == 0U || a.count > a.projections.size())
+        throw std::invalid_argument("invalid CUDA R1 SP4 group");
+    unsigned tiles = 0U;
+    std::uint64_t outputs = 0U;
+    for (const auto& p : std::span(a.projections).first(a.count)) {
+        if (p.outputs == 0U) throw std::invalid_argument("invalid CUDA R1 SP4 projection");
+        outputs += p.outputs;
+        tiles += 1U + (p.outputs - 1U) / core::rows::kTileOut;
+    }
+    const LaunchSite cost{.weight_bytes = outputs * weight::sp::SP4Storage::row_bytes(a.width),
+                          .state_bytes = std::uint64_t{a.width} * sizeof(float), .macs = outputs * a.width,
+                          .scratch = {}, .bytes_written = outputs * sizeof(float)};
+    return bind_leaf(linear_sp4, geo::dense_mma(tiles), a, cost);
+}
+
 KernelBinding bind(const Bf16DenseGroup& a) {
     if (a.count == 0 || a.count > a.projections.size()) throw std::invalid_argument("invalid CUDA R1 dense group size");
     const auto projections = std::span(a.projections).first(a.count);
@@ -949,6 +978,7 @@ bool fits_packed(const packed::Args& args, MatrixFormat format) {
     switch (format) {
     case MatrixFormat::nvfp4: return packed::fits<MatrixFormat::nvfp4, kPackedExpertsPerToken>(args);
     case MatrixFormat::mxfp8: return packed::fits<MatrixFormat::mxfp8, kPackedExpertsPerToken>(args);
+    case MatrixFormat::sp3: return false;
     }
     return false;
 }

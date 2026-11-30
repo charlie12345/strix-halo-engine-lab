@@ -6,6 +6,7 @@
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include <hip/hip_runtime.h>
+#include "strix/exec/keyed_width_graphs.hpp"
 #include "hy4/hip/hy4_hip_forward.hpp"
 #include "hy4/hip/hy4_hip_plan.hpp"
 #include "hy4/hip/hy4_hip_rows.hpp"
@@ -64,6 +65,7 @@
 #include "strix/moe_a8_down_contract.hpp"
 #include "strix/weight/bf16_storage.hpp"
 
+#include <cstdio>
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
@@ -2827,6 +2829,12 @@ const std::vector<float>& Forward::prefill(const std::vector<std::uint32_t>& pro
 Forward::~Forward() {
     if (impl_ && impl_->s) {
         (void)hipStreamSynchronize(impl_->s);
+        if (impl_->vrows_graphs) {
+            const auto& graphs = *impl_->vrows_graphs;
+            std::fprintf(stderr, "hy4 width graphs: captures=%u launches=%llu\n", graphs.instantiations(),
+                         static_cast<unsigned long long>(graphs.runs()));
+            impl_->vrows_graphs.reset();
+        }
         impl_->nx.q8.reset();  // the draft heads synchronise their stream (s) on destruction
         impl_->nx.q4.reset();
         (void)hipStreamDestroy(impl_->s);

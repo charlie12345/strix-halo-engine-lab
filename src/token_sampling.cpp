@@ -1,4 +1,6 @@
 #include "strix/token_sampling.hpp"
+#include "strix/env_flags.hpp"
+#include "strix/fnv.hpp"
 
 #include <algorithm>
 #include <array>
@@ -58,8 +60,7 @@ void row_weights(std::span<const float> logits,const TokenSamplingPolicy& policy
         max=std::max(max,value);
     }
     const double temperature=policy.temperature;
-    double cutoff=-tail_cutoff;
-    if(policy.min_p>0.0F) cutoff=std::max(cutoff,std::log(static_cast<double>(policy.min_p)));
+    const double cutoff=token_sampling_logit_cutoff(policy);
     const double min_delta=cutoff_delta(cutoff,temperature);
     const std::size_t initial=policy.min_p>0.0F ? std::min<std::size_t>(logits.size(),64U) : logits.size();
     tokens.reserve(initial);weights.reserve(initial);
@@ -85,16 +86,31 @@ void validate_token_sampling_policy(const TokenSamplingPolicy& policy) {
     require(std::isfinite(policy.min_p) && policy.min_p>=0.0F && policy.min_p<1.0F,"sampling min-p must lie in [0, 1)");
 }
 
+double token_sampling_logit_cutoff(const TokenSamplingPolicy& policy) noexcept {
+    return policy.min_p>0.0F?std::max(-tail_cutoff,std::log(static_cast<double>(policy.min_p))):-tail_cutoff;
+}
+
+double keyed_token_sampling_noise(std::uint64_t seed,std::uint64_t position,std::uint32_t token) {
+    // A domain key independent of the filter configuration and of which side supplies the logit.
+    constexpr std::uint64_t race_identity=0x6b657965642d7633ULL;
+    const auto bits=speculation_random_u64({seed,1U,race_identity},position,
+        SpeculationRandomDrawClass::keyed_token_race,token);
+    // Midpoints of 2^52 equiprobable bins. Exactly representable, strictly inside (0, 1).
+    const double u=(static_cast<double>(bits>>12U)+0.5)*0x1.0p-52;
+    return -std::log(-std::log(u));
+}
+
 std::uint64_t token_sampling_policy_identity(const TokenSamplingPolicy& policy) {
     validate_token_sampling_policy(policy);
     std::uint64_t hash=14695981039346656037ULL;
     auto mix=[&](std::uint64_t value){for(unsigned s=0;s<64;s+=8){hash^=(value>>s)&0xffU;hash*=1099511628211ULL;}};
-    const bool canonical_zero = policy.identity == SamplingPolicyIdentity::canonical_zero_v2;
+    const bool keyed = policy.identity == SamplingPolicyIdentity::keyed_race_v3;
+    const bool canonical_zero = policy.identity == SamplingPolicyIdentity::canonical_zero_v2 || keyed;
     const auto float_bits = [canonical_zero](float value) {
         const auto bits = std::bit_cast<std::uint32_t>(value);
         return canonical_zero && bits == 0x80000000U ? 0U : bits;
     };
-    mix(canonical_zero ? 2U : 1U);
+    mix(keyed ? 3U : canonical_zero ? 2U : 1U);
     mix(float_bits(policy.temperature));
     mix(policy.top_k);
     mix(std::bit_cast<std::uint32_t>(policy.top_p));
@@ -200,6 +216,7 @@ TokenDistribution make_row_distribution(std::span<const float> logits,const Toke
 
 std::uint32_t sample_token_row(std::span<const float> logits,std::span<const std::uint32_t> ids,
     const TokenSamplingPolicy& policy,double uniform) {
+    require(policy.identity!=SamplingPolicyIdentity::keyed_race_v3,"keyed race requires a TokenSampler and an absolute position");
     if(ids.empty() && !policy.top_k && policy.top_p>=1.0F && logits.size()>=65536U) {
         validate_token_sampling_policy(policy);
         require(std::isfinite(uniform) && uniform>=0.0 && uniform<1.0,
@@ -232,8 +249,7 @@ TokenDistribution make_token_distribution(std::span<const float> logits,std::spa
         max=std::max(max,value);
     }
     const double temperature=policy.temperature;
-    double cutoff=-tail_cutoff;
-    if(policy.min_p>0.0F) cutoff=std::max(cutoff,std::log(static_cast<double>(policy.min_p)));
+    const double cutoff=token_sampling_logit_cutoff(policy);
     std::vector<Entry> kept;
     for(std::size_t i=0;i<logits.size();++i) {
         const double z=(static_cast<double>(logits[i])-static_cast<double>(max))/temperature;
@@ -326,13 +342,33 @@ TokenDecision decide_token(const TokenDistribution& p,const TokenDraft* draft,
 
 TokenDecision decide_token_coupled(const TokenDistribution& p,const TokenDraft* draft,double u_plain) {
     require(!p.empty(),"token decision requires a target distribution");
-    TokenDecision out;
-    out.token=p.sample(u_plain);
-    if(draft) {out.drafted=true;out.accepted=out.token==draft->token;}
-    return out;
+    const auto token=p.sample(u_plain);
+    return {.token=token,.drafted=draft!=nullptr,.accepted=draft && token==draft->token};
 }
 
-TokenSampler::TokenSampler(TokenSamplingPolicy policy):TokenSampler(policy,token_sampler_options_from_environment()) {}
+namespace {
+std::uint32_t pick_keyed_token(std::span<const float> logits,std::span<const std::uint32_t> ids,
+    const TokenSamplingPolicy& policy,std::uint64_t position,const TokenDistribution& support) {
+    const float max=*std::max_element(logits.begin(),logits.end()); // validated by make_token_distribution
+    auto best=std::numeric_limits<double>::lowest();
+    auto winner=std::numeric_limits<std::uint32_t>::max();
+    const auto consider=[&](float logit,std::uint32_t token) {
+        const double score=token_sampling_logit_offset(logit,max,policy.temperature)+
+            keyed_token_sampling_noise(policy.seed,position,token);
+        if(score>best || (score==best && token<winner)) {best=score;winner=token;}
+    };
+    if(ids.empty()) {
+        for(const auto token:support.tokens()) consider(logits[token],token);
+    } else {
+        for(std::size_t i=0;i<ids.size();++i)
+            if(support.probability(ids[i])>0.0) consider(logits[i],ids[i]);
+    }
+    return winner;
+}
+} // namespace
+
+TokenSampler::TokenSampler(TokenSamplingPolicy policy):TokenSampler(policy,token_sampler_options_from_environment(
+    policy.identity==SamplingPolicyIdentity::keyed_race_v3?SampledAcceptance::coupled:SampledAcceptance::rejection)) {}
 
 TokenSampler::TokenSampler(TokenSamplingPolicy policy,TokenSamplerOptions options)
     :policy_(policy),draft_policy_(policy),options_(options),rng_(token_sampling_rng(policy,options.request_identity)) {
@@ -342,14 +378,18 @@ TokenSampler::TokenSampler(TokenSamplingPolicy policy,TokenSamplerOptions option
     // Forcing a rejection keeps the token only under coupled acceptance (rejection sampling would change the
     // distribution), so the test switch is refused otherwise.
     validate_forced_rejection(options_);
+    require(!keyed() || coupled(),"keyed race requires coupled acceptance");
     // Below the gate a coupled draft is q's first entry by (z desc, id asc): the same transform with top-k 1.
-    if(coupled() && policy_.temperature<options_.argmax_draft_below) draft_policy_.top_k=1U;
+    if(coupled() && !keyed() && policy_.temperature<options_.argmax_draft_below) draft_policy_.top_k=1U;
+    static const bool trace_rng = env_flag_default_off("STRIX_SERVE_RECEIPT");
+    if (trace_rng || options_.trace_rng) rng_digest_ = host_fnv::offset64;
 }
 
 TokenDraft TokenSampler::draft(std::span<const float> logits,std::span<const std::uint32_t> ids,std::uint64_t position) {
     TokenDraft out;out.position=position;
     out.distribution=make_token_distribution(logits,ids,draft_policy_);
-    out.token=out.distribution.sample(draft_uniform(position));
+    out.token=keyed()?pick_keyed_token(logits,ids,draft_policy_,position,out.distribution)
+                     :out.distribution.sample(draft_uniform(position));
     ++stats_.drafts;
     return out;
 }
@@ -360,28 +400,48 @@ TokenDecision TokenSampler::decide(std::span<const float> logits,std::uint64_t p
     return out;
 }
 
-TokenDecision TokenSampler::decide_uncounted(std::span<const float> logits,std::uint64_t position,const TokenDraft* draft) const {
-    require(!draft || draft->position==position,"draft position differs from the decided position");
-    const auto p=make_token_distribution(logits,{},policy_);
-    const auto out=coupled()?decide_token_coupled(p,draft,
-        speculation_uniform01(rng_,position,SpeculationRandomDrawClass::serial_target)):decide_token(p,draft,
-        speculation_uniform01(rng_,position,SpeculationRandomDrawClass::serial_target),
-        draft?speculation_uniform01(rng_,position,SpeculationRandomDrawClass::draft_acceptance):0.0,
-        draft?speculation_uniform01(rng_,position,SpeculationRandomDrawClass::residual_fallback):0.0);
+TokenDecision TokenSampler::decide_keyed_candidates(std::span<const float> logits,
+    std::span<const std::uint32_t> ids,std::uint64_t position,const TokenDraft* draft) {
+    require(keyed(),"screened sampled logits require the keyed race");
+    const auto out=decide_keyed_uncounted(logits,ids,position,draft);
+    count(out);
     return out;
 }
 
+TokenDecision TokenSampler::decide_keyed_uncounted(std::span<const float> logits,
+    std::span<const std::uint32_t> ids,std::uint64_t position,const TokenDraft* draft) const {
+    require(!draft || draft->position==position,"draft position differs from the decided position");
+    const auto support=make_token_distribution(logits,ids,policy_);
+    const auto token=pick_keyed_token(logits,ids,policy_,position,support);
+    return {.token=token,.drafted=draft!=nullptr,.accepted=draft && token==draft->token};
+}
+
+TokenDecision TokenSampler::decide_uncounted(std::span<const float> logits,std::uint64_t position,const TokenDraft* draft) const {
+    if(keyed()) return decide_keyed_uncounted(logits,{},position,draft);
+    require(!draft || draft->position==position,"draft position differs from the decided position");
+    const auto p=make_token_distribution(logits,{},policy_);
+    const auto u = uniforms(position, draft != nullptr);
+    return coupled() ? decide_token_coupled(p, draft, u.plain) : decide_token(p, draft, u.plain, u.accept, u.residual);
+}
+
 TokenSampler::Uniforms TokenSampler::uniforms(std::uint64_t position,bool drafted) const {
+    require(!keyed(),"keyed race has no scalar CDF uniform");
     Uniforms u;
     u.plain=speculation_uniform01(rng_,position,SpeculationRandomDrawClass::serial_target);
     if(drafted && !coupled()) {
         u.accept=speculation_uniform01(rng_,position,SpeculationRandomDrawClass::draft_acceptance);
         u.residual=speculation_uniform01(rng_,position,SpeculationRandomDrawClass::residual_fallback);
     }
+    if (rng_digest_) {
+        for (const auto word : {position, std::bit_cast<std::uint64_t>(u.plain), std::bit_cast<std::uint64_t>(u.accept),
+                                std::bit_cast<std::uint64_t>(u.residual)})
+            *rng_digest_ = host_fnv::word(*rng_digest_, word);
+    }
     return u;
 }
 
 double TokenSampler::draft_uniform(std::uint64_t position) const {
+    require(!keyed(),"keyed race has no scalar CDF uniform");
     // Coupled: the draft for position n uses the uniform row n decides with, so a draft equal in distribution to
     // the target row is drawn as the very token that row will sample.
     return speculation_uniform01(rng_,position,

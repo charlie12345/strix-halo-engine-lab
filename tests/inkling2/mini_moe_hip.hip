@@ -40,5 +40,13 @@ struct Hip {
 }  // namespace
 
 int main() {
-    return strix::tests::mini_moe::verify<Hip>();
+    namespace fixture = strix::tests::mini_moe;
+    constexpr auto format = strix::weight::microscaled::MatrixFormat::sp3;
+    constexpr unsigned columns = strix::moe_core::microscaled_r1::detail::kGateColumns;
+    const auto stream = Hip::create_stream();
+    const bool sp3 = fixture::run_r1_dot<Hip, format, float, columns, 2U>(stream, fixture::kHiddenWidth) &&
+                     fixture::run_r1_dot<Hip, format, std::uint16_t, 1U, 1U>(stream, fixture::kExpertWidth);
+    Hip::destroy_stream(stream);
+    std::cout << "SP3 R1 gate_up/down " << (sp3 ? "PASS" : "FAIL") << '\n';
+    return sp3 ? fixture::verify<Hip>() : 1;
 }

@@ -18,8 +18,8 @@
 
 namespace strix::serve {
 
-enum class KeepKind : std::uint8_t { prompt_end = 0, reply_end = 1 };
-inline constexpr std::size_t kKeepKinds = 2;
+enum class KeepKind : std::uint8_t { prompt_end = 0, reply_end = 1, intermediate = 2 };
+inline constexpr std::size_t kKeepKinds = 3;
 
 struct KeepIdentity {
     std::uint64_t model = 0;    // model + engine configuration id
@@ -50,9 +50,9 @@ enum class KeepEvict : std::uint8_t { lru, replaced, pressure };
 struct KeepStats {
     std::uint64_t hits = 0, misses = 0, stores = 0, refused = 0, evictions = 0, pressure_evictions = 0;
     std::uint64_t bytes = 0, entries = 0, budget = 0;
-    std::uint64_t hit_tokens[kKeepKinds] = {0, 0};
-    std::uint64_t hits_by_kind[kKeepKinds] = {0, 0};
-    std::uint64_t stores_by_kind[kKeepKinds] = {0, 0};
+    std::uint64_t hit_tokens[kKeepKinds] = {};
+    std::uint64_t hits_by_kind[kKeepKinds] = {};
+    std::uint64_t stores_by_kind[kKeepKinds] = {};
 };
 
 class ConversationKeep {
@@ -76,7 +76,8 @@ public:
 
     // Two-phase store. prepare() stages one candidate (refuses and counts it when the budget is 0, the payload is
     // empty, the id is 0 / kept, or it alone exceeds the budget). victims() is the ordered eviction list that
-    // makes room: the equal-key entry first, then LRU; false when leases make that impossible. The caller erases
+    // makes room: the equal-key entry first, then intermediates, then endpoints, LRU within each class.
+    // Intermediates never displace endpoints. Returns false if eligible victims cannot make room. The caller erases
     // the victims (on every rank), then commit(true) admits the candidate; commit(false) drops it.
     bool prepare(KeepCandidate candidate);
     bool has_pending() const { return !pending_.empty(); }
@@ -99,7 +100,7 @@ public:
     bool acquire(std::uint64_t id);
     void release(std::uint64_t id);
 
-    // Pressure: ordered LRU victims (never leased) freeing at least `target_bytes` (fewer when nothing more can
+    // Pressure: intermediates, then endpoints (LRU within each class, never leased), freeing at least `target_bytes` (fewer when nothing more can
     // go). shrink_plan() brings bytes under a lowered budget. set_budget() only moves the ceiling.
     std::vector<std::uint64_t> reclaim_plan(std::uint64_t target_bytes) const;
     std::vector<std::uint64_t> shrink_plan() const;
@@ -108,7 +109,7 @@ public:
     std::uint64_t budget() const { return budget_; }
     std::uint64_t bytes() const { return bytes_; }
     std::size_t size() const { return entries_.size(); }
-    std::uint64_t oldest() const;  // LRU entry that is not leased (0: none)
+    std::uint64_t oldest() const;  // first unleased entry in pressure order (0: none)
     KeepStats stats() const;
 
 private:

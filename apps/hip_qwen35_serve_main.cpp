@@ -11,7 +11,6 @@
 #include "strix/serve/pair_cohort_service.hpp"
 #include "strix/serve/run.hpp"
 #include "strix/serve/slot_mtp_drafts.hpp"
-#include "strix/session/speculation_default.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -31,11 +30,11 @@ static_assert(std::atomic<bool>::is_always_lock_free);
 void stop(int) { stopping.store(true, std::memory_order_relaxed); }
 
 struct Options {
-    std::string model;
+    std::string model, prompt_u32;
     sv::HttpServerConfig http;
     q::HipEngineOptions engine;
     sv::PrefillGroupPolicy prompt_groups;
-    std::uint32_t slots = 8, pair_cut = 0, prefix_cache_mb = 0;
+    std::uint32_t slots = 8, pair_cut = 0, prefix_cache_mb = 0, max_tokens = 4096;
     std::uint16_t pair_port = 29650;
     bool sessions = false;
     q::HipDenseSpecArgs spec;
@@ -69,7 +68,13 @@ Options parse(int argc, char** argv) {
             return argv[i];
         };
         if (flag == "--model") o.model = next();
-        else if (flag == "--slots") o.slots = number(next(), flag);
+        else if (flag == "--prompt-u32") {
+            o.prompt_u32 = next();
+            if (o.prompt_u32.empty()) throw std::invalid_argument("--prompt-u32 needs a path");
+        } else if (flag == "--max-tokens") {
+            o.max_tokens = number(next(), flag);
+            if (o.max_tokens == 0U) throw std::invalid_argument("--max-tokens must be positive");
+        } else if (flag == "--slots") o.slots = number(next(), flag);
         else if (flag == "--packed-rows") o.engine.packed_rows = number(next(), flag);
         else if (flag == "--context") o.engine.max_positions = number(next(), flag);
         else if (flag == "--pair-cut") {
@@ -118,7 +123,6 @@ Options parse(int argc, char** argv) {
         o.engine.slot_group_rows = static_cast<std::uint32_t>(
             std::min<std::uint64_t>({o.prompt_groups.max_rows, group_rows, slot_rows}));
     }
-    if (strix::session::speculation_environment_requested_off()) o.draft = false;
     return o;
 }
 
@@ -171,6 +175,10 @@ public:
     void handle(const sv::HttpRequest& request, sv::HttpResponseWriter& response) override {
         api_.handle(request, response);
     }
+    [[nodiscard]] sv::Json generate_tokens(const Options& o) {
+        const std::uint32_t stop_ids[] = {tokenizer_->eos_token()};
+        return sv::run_token_cli(runtime(), queue_, o.prompt_u32, o.max_tokens, stop_ids);
+    }
 
 private:
     // The MTP layer rides in the IU4 pack (blk.<layers>.nextn.*): loaded before the slots are configured.
@@ -186,6 +194,7 @@ private:
         config.model_id = "qwen3.8-27b";
         config.engine_description = "HIP dense packed CohortDecoder";
         config.default_temperature = 0.0;
+        config.default_max_tokens = o.max_tokens;
         config.request_timings = true;
         config.stop_tokens = {tokenizer_->eos_token()};
         config.capabilities_extra = [cohort = std::move(config.capabilities_extra), mixed = o.mixed, draft = !spec_.speculation_off,
@@ -212,6 +221,7 @@ private:
 void serve_pair(const Options& options) {
     namespace pair = strix::pair;
     const auto rank = pair::env_rank("STRIX_QWEN35_SERVE");
+    const auto spec = q::resolve_hip_dense_layer_spec(options.model, options.spec, !options.draft);
     const auto layers = q::config_from_gguf(strix::gguf::read_file(options.model)).layers;
     if (options.pair_cut >= layers) throw std::invalid_argument("--pair-cut must leave layers on both ranks");
     auto local_options = options.engine;
@@ -255,8 +265,8 @@ void serve_pair(const Options& options) {
     config.prompt_group = options.prompt_groups;
     config.burst_admission = group_rows != 0U;
     config.forward_prompts = options.mixed;
-    config.context_draft = options.draft;
-    if (!options.draft) config.max_draft = 0;
+    config.context_draft = !spec.speculation_off;
+    if (spec.speculation_off) config.max_draft = 0;
     config.trace_steps = options.trace;
 
     const auto tokenizer = sv::BpeTokenizer::load_gguf(options.model);
@@ -264,12 +274,14 @@ void serve_pair(const Options& options) {
     api.model_id = "qwen3.8-27b";
     api.engine_description = "HIP exact packed layer pair";
     api.default_temperature = 0.0;
+    api.default_max_tokens = options.max_tokens;
     api.request_timings = true;
     api.stop_tokens = {tokenizer->eos_token()};
-    api.capabilities_extra = [cut = options.pair_cut, group_rows](sv::Json& out) {
+    api.capabilities_extra = [cut = options.pair_cut, group_rows, draft = config.context_draft](sv::Json& out) {
         out.set("layer_cut", sv::Json(std::uint64_t{cut}));
         out.set("prefill_group_rows", sv::Json(std::uint64_t{group_rows}));
         out.set("kv_layout", "paged");
+        out.set("drafter", draft ? "context" : "off");
     };
 
     sv::CohortSessionHooks hooks;
@@ -290,6 +302,11 @@ void serve_pair(const Options& options) {
     }
     sv::PairCohortService service(backend, *link, config, std::move(hooks), replica, std::move(api), tokenizer, 64,
                                   [] { return stopping.load(std::memory_order_relaxed); });
+    if (!options.prompt_u32.empty()) {
+        const std::uint32_t stop_ids[] = {tokenizer->eos_token()};
+        std::cout << service.generate_tokens(options.prompt_u32, options.max_tokens, stop_ids).dump() << '\n';
+        return;
+    }
     auto http = options.http;
     service.configure_listener(http);
     sv::serve_session(http, service, true);
@@ -301,6 +318,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--help") {
             std::cout << "strix-hip-qwen35-serve --model FILE [--slots N] [--packed-rows 16|32] [--context N] [--bind ADDRESS] [--port N]"
                          " [--no-draft] [--no-mtp | --mtp auto|off|FILE] [--separate-prefill] [--linear-kv] [--group-rows N] [--trace-steps]\n"
+                         "One request through the same scheduler: --prompt-u32 FILE [--max-tokens N]\n"
                          "Pair: --pair-cut L --rank 0|1 [--transport usb4auto|tcp] [--peer HOST] [--pair-port N]"
                          " [--prefix-cache-mb N] [--sessions]\n";
             return 0;
@@ -315,7 +333,10 @@ int main(int argc, char** argv) {
             serve_pair(options);
         } else {
             DenseService service(options);
-            sv::serve_session(options.http, service, true);
+            if (!options.prompt_u32.empty())
+                std::cout << service.generate_tokens(options).dump() << '\n';
+            else
+                sv::serve_session(options.http, service, true);
         }
         return 0;
     } catch (const std::exception& error) {

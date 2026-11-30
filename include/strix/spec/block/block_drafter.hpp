@@ -54,6 +54,7 @@
 #include <utility>
 #include <vector>
 
+#include "strix/spec/lookup/mtp_context_draft.hpp"
 #include "strix/profile/all_on_engaged.hpp"
 #include "strix/spec/selector/drafting.hpp"
 #include "strix/spec/verify/row_rule.hpp"
@@ -98,6 +99,8 @@ public:
     // The last verify pass emitted `emitted` (accepted drafts + next token): emitted[i] follows verify row i
     // (row 0 = the anchor). Rows 0..emitted.size()-1 are now committed target positions.
     virtual void accept(std::span<const std::uint32_t> emitted) = 0;
+    // A priced drafter may defer this pass before the arbiter offers it or times it.
+    [[nodiscard]] virtual bool defer_draft() noexcept { return false; }
     // Optional: the verify price of the draft() call that follows (the block's arbiter, the context in positions and the
     // drafter's own expected wall for this draft). A drafter that keeps fewer rows by its own confidence prices them
     // with it; emitted ids never change. Called only before draft(), never before draft_prelaunch().
@@ -243,6 +246,7 @@ public:
     void commit(std::span<const std::uint32_t> tokens) { if (proposer_) proposer_->commit(tokens); }
     // Engine's tabled verify wall at `rows` (shape of the cost curve; measured walls rescale it).
     void seed_verify_ms(std::uint32_t rows, double ms) { arbiter_.seed_cost(rows, ms); }
+    void seed_verify_shape(std::vector<double> shape) { arbiter_.seed_verify_shape(std::move(shape)); }
     // A dense declared prior starts at one verify row, with entries ordered by row count.
     template <class Cost, std::size_t Extent>
     void seed_verify_curve(std::span<const Cost, Extent> milliseconds, std::uint32_t max_rows) {
@@ -256,6 +260,18 @@ public:
     void seed_chain_survival(std::span<const double> conditional, double weight = 8.0) {
         arbiter_.seed_model_survival(conditional, weight);
     }
+    // The arbiter chooses a lookup prefix and, optionally, a model extension.
+    // A cohort can collect the model requests before running any of them.
+    struct Plan {
+        Block block;
+        std::uint32_t chain_depth = 0;
+        std::vector<std::uint32_t> chain_ids;
+        double chain_wall_ms = 0.0;
+    };
+    [[nodiscard]] Plan plan(const StepParams& params);
+    [[nodiscard]] ChainDrafter& prepare_chain(const Plan& plan, const StepParams& params);
+    [[nodiscard]] Block complete(Plan&& plan, const StepParams& params, bool trim_stop = true);
+    [[nodiscard]] double survival(const Block& block, std::uint32_t depth) const;
     // launch (optional): handed to ChainDrafter::draft_prelaunch for every chain call of this block.
     [[nodiscard]] Block next(const StepParams& params, const PrelaunchFn* launch = nullptr);
     // After the pass. verify_ms = wall of verify + commit (without drafting). emitted = accepted drafts + next token.
@@ -486,16 +502,40 @@ public:
     // Verify pre-launch (see the top of this file). Bits unchanged; off by default until its timing receipt.
     void set_prelaunch(bool on) { prelaunch_ = on; }
     [[nodiscard]] bool prelaunch() const { return prelaunch_; }
+    // Opt-in greedy C1 override. A long unanimous edit-copy span uses one
+    // window and the ordinary prefix commit. The prompt excludes the pending anchor.
+    void set_wide_copy(std::uint32_t rows, std::span<const std::uint32_t> prompt);
+    [[nodiscard]] const MtpContextDraftStats* wide_copy_stats() const {
+        return wide_copy_ ? &wide_copy_->stats() : nullptr;
+    }
     [[nodiscard]] std::uint64_t prelaunched_steps() const { return prelaunched_; }
     // --all-on record (strix/profile/all_on_engaged.hpp), once per process: pre-launch was requested and no step ran it.
     void report_all_on(std::ostream& out) const;
     // One step; appends the emitted ids to `out`. Returns the record (emitted == 0: nothing to do).
     StepRecord step(std::vector<std::uint32_t>& out, const StepParams& params);
+    // Greedy linear proposal for a shared verify. Settle after the caller
+    // commits the prefix, with greedy containing exactly the planned rows.
+    struct Offer {
+        BlockDrafter::Plan plan;
+        StepParams params;
+        std::size_t arm = 0;
+    };
+    [[nodiscard]] Offer offer(const StepParams& params);
+    [[nodiscard]] ChainDrafter& prepare_chain(const Offer& offer);
+    [[nodiscard]] Block complete(Offer& offer);
+    [[nodiscard]] double survival(const Block& block, std::uint32_t depth) const;
+    StepRecord settle(const Offer& offer, Block&& block, std::span<const std::uint32_t> greedy,
+                      std::uint32_t keep, double verify_ms);
     [[nodiscard]] std::uint32_t anchor() const { return anchor_; }
     // Optional round trace (nullptr = off, the default: one null check per step). Not owned.
     void set_round_sink(RoundSink* sink) { sink_ = sink; }
 
 private:
+    std::size_t select(const StepParams& params);
+    StepRecord record(const Block& block, std::uint64_t context, std::uint32_t accepted,
+                      double verify_ms, std::span<const std::uint32_t> greedy,
+                      std::span<const std::uint32_t> emitted, bool sibling_taken = false);
+
     BlockDrafter* drafter_;          // the drafter of the current pass (the selector's pick when arms_ is set)
     ArmSelector* arms_ = nullptr;
     VerifyTarget& target_;
@@ -505,6 +545,8 @@ private:
     std::vector<std::uint32_t> rows_, greedy_, host_rows_;
     bool prelaunch_ = false;
     std::uint64_t prelaunched_ = 0;
+    std::optional<MtpContextDraft> wide_copy_;
+    std::uint32_t wide_copy_rows_ = 0;
     std::uint64_t steps_ = 0, sampled_steps_ = 0, tree_steps_ = 0;  // verified blocks, and those sampled / tree (never pre-launched)
     TreeRows tree_;
 };

@@ -1,8 +1,12 @@
 // Host invariants of the decode-lane plan for the prepared BF16 flash (src/attn_core/prepared_bf16_lanes_plan.hpp):
 // a lane's split count, workspace region and image rows depend only on the lane itself, never on the cohort width.
+#include "attn_core/cohort_decode_tiles.hpp"
 #include "attn_core/prepared_bf16_lanes_plan.hpp"
+#include "strix/attn/kv_page_rows.hpp"
+#include "strix/lowprec/contract.hpp"
 
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <cstdio>
 #include <vector>
@@ -161,6 +165,119 @@ void one_sequence_lanes_share_a_ring_that_holds_them() {
     check(!dense::sequence_lane_caches(half, 0U), "a shared key cache with another value cache");
 }
 
+
+// A non-associative sequence makes a missing tile, shift in split ownership,
+// or reordered traversal observable at the partials.
+float tile_value(unsigned tile) {
+    constexpr std::array<float, 4> sequence{0x1p24F, 1.0F, -0x1p24F, 2.0F};
+    return sequence[tile % sequence.size()];
+}
+
+void cohort_loads_each_tile_once() {
+    for (const unsigned first : {0U, 14U, 122U, 127U, 1019U, 1023U, 1037U, 2053U, 2493U, 131066U}) {
+        for (const unsigned window : {0U, 17U, 1024U}) {
+            for (unsigned rows = 1U; rows <= dense::kMaxCohortDecodeRows; ++rows) {
+                const auto plan = dense::cohort_decode_tiles(first, rows, window);
+                const unsigned begin = strix::attn_core::mask::window_lo(first, window) / 16U;
+                const unsigned end = (first + rows - 1U) / 16U + 1U;
+                check(plan.bands != 0U && plan.cuts[0] == begin && plan.cuts[plan.bands] == end,
+                      "cohort covers the visible union");
+                std::vector<unsigned> read_count(end - begin);
+                for (unsigned band = 0U; band < plan.bands; ++band)
+                    for (unsigned tile = plan.cuts[band]; tile < plan.cuts[band + 1U]; ++tile)
+                        ++read_count[tile - begin];
+                for (auto n : read_count) check(n == 1U, "one global tile read per lane");
+
+                for (unsigned row = 0U; row < rows; ++row) {
+                    const unsigned position = first + row;
+                    const auto p = dense::decode_key_partition(position, window);
+                    const unsigned lo = strix::attn_core::mask::window_lo(position, window) / 16U;
+                    const unsigned hi = position / 16U + 1U;
+                    const unsigned splits = dense::lane_key_splits(position, window);
+                    const unsigned share = (hi - lo + splits - 1U) / splits;
+                    check(p.begin == lo && p.end == hi && p.share == share && p.splits == splits,
+                          "same one-row tile partition");
+                    for (unsigned split = 0U; split < p.nonempty_splits(); ++split) {
+                        const unsigned start = lo + split * share;
+                        const unsigned stop = std::min(hi, start + share);
+                        float expected = 0.0F;
+                        for (unsigned tile = start; tile < stop; ++tile) expected += tile_value(tile);
+                        float actual = 0.0F;
+                        unsigned owners = 0U;
+                        for (unsigned band = 0U; band < plan.bands; ++band) {
+                            const unsigned band_begin = std::max(start, plan.cuts[band]);
+                            const unsigned band_end = std::min(stop, plan.cuts[band + 1U]);
+                            owners += band_begin < band_end;
+                            for (unsigned tile = band_begin; tile < band_end; ++tile) actual += tile_value(tile);
+                        }
+                        check(owners == 1U, "each original split has one owner");
+                        check(std::bit_cast<std::uint32_t>(actual) == std::bit_cast<std::uint32_t>(expected),
+                              "one-row split accumulation order");
+                    }
+                    check(p.nonempty_splits() <= splits && lo + p.nonempty_splits() * share >= hi,
+                          "combine skips only empty trailing splits");
+                }
+            }
+        }
+    }
+    check(dense::cohort_decode_tiles(1024U, 0U, 0U).bands == 0U &&
+          dense::cohort_decode_tiles(1024U, dense::kMaxCohortDecodeRows + 1U, 0U).bands == 0U &&
+          dense::cohort_decode_tiles(UINT_MAX, 1U, 0U).bands == 0U,
+          "invalid query spans refused");
+}
+
+void paged_bf16_matches_contiguous_rows() {
+    namespace pages = strix::attn::kv_pages;
+    constexpr unsigned heads = 2U, dim = 8U;
+    for (const unsigned page_rows : {16U, 64U}) {
+        // A trimmed logical page directory whose physical pages are out of order.
+        const std::array<std::uint32_t, 3> directory{3U, 0U, 2U};
+        strix::lowprec::KvQRowSelection s{};
+        s.pages = directory.data();
+        s.page_rows = page_rows;
+        s.first_page = 17U;
+        s.page_count = directory.size();
+        s.physical_rows = 4U * page_rows;
+        const unsigned rows = 3U * page_rows;
+        const unsigned begin = 17U * page_rows;
+        for (unsigned plane = 0; plane < 2U; ++plane) {
+            std::vector<std::uint16_t> linear(rows * heads * dim), slab(s.physical_rows * heads * dim);
+            for (unsigned row = 0; row < rows; ++row) {
+                const unsigned physical = directory[row / page_rows] * page_rows + row % page_rows;
+                for (unsigned head = 0U; head < heads; ++head)
+                    for (unsigned d = 0U; d < dim; ++d) {
+                        const auto bits = static_cast<std::uint16_t>(1009U * plane + row * heads * dim + head * dim + d);
+                        linear[(row * heads + head) * dim + d] = bits;
+                        slab[(head * s.physical_rows + physical) * dim + d] = bits;
+                    }
+            }
+            for (unsigned row = 0; row < rows; ++row)
+                for (unsigned head = 0; head < heads; ++head) {
+                    const auto offset = pages::bf16_offset(s, begin + row, head, dim);
+                    check(offset < slab.size(), "page gather is inside the slab");
+                    if (offset >= slab.size()) continue;
+                    for (unsigned d = 0; d < dim; ++d)
+                        check(slab[offset + d] == linear[(row * heads + head) * dim + d], "page gather bits");
+                }
+        }
+        check(pages::bf16_offset(s, begin - 1U, 0U, dim) == SIZE_MAX &&
+              pages::bf16_offset(s, begin + rows, 0U, dim) == SIZE_MAX, "directory bounds");
+        const std::array<std::uint32_t, 3> missing{UINT32_MAX, 4U, 2U};
+        s.pages = missing.data();
+        check(pages::bf16_offset(s, begin, 0U, dim) == SIZE_MAX &&
+              pages::bf16_offset(s, begin + page_rows, 0U, dim) == SIZE_MAX, "invalid physical page");
+    }
+    // Widen before forming the page stride, even when a row fits uint32_t.
+    constexpr std::uint32_t high = 1U << 24U;
+    strix::lowprec::KvQRowSelection wide{};
+    wide.pages = &high;
+    wide.page_rows = 64U;
+    wide.page_count = 1U;
+    wide.physical_rows = (high + 1U) * wide.page_rows;
+    const std::size_t expected = (std::size_t(wide.physical_rows) + std::size_t(high) * 64U + 63U) * 128U;
+    check(pages::bf16_offset(wide, 63U, 1U, 128U) == expected, "wide page and head stride");
+}
+
 }  // namespace
 
 int main() {
@@ -169,6 +286,8 @@ int main() {
     lane_arguments_address_their_own_rows();
     lanes_write_distinct_caches();
     one_sequence_lanes_share_a_ring_that_holds_them();
+    cohort_loads_each_tile_once();
+    paged_bf16_matches_contiguous_rows();
     if (failures != 0) {
         std::printf("prepared_bf16_lanes_plan: %d failures\n", failures);
         return 1;

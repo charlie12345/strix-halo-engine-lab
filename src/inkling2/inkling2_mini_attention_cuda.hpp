@@ -61,6 +61,19 @@ inline cudaError_t enqueue_mini_cuda_attention(
     const cuda_core::AttentionDims dims{kQueryHeads, kKvHeads, kHeadWidth,
                                         MiniPreparedGqaShape::kScoreScale, cache.slots};
     const cuda_core::PreparedBf16Flash logits{rows.relative_logits, rows.sinks, kRelativeExtent, window, cache.wrapped};
+    const cuda_core::PreparedKvTail tail = cache.host_keys
+        ? cuda_core::PreparedKvTail{cache.host_keys, cache.host_values, cache.device_slots}
+        : cuda_core::PreparedKvTail{};
+    if (cache.form == attn::kv_grouped_rows::Fp8::form) {
+        if (device_position) return cudaErrorInvalidValue;
+        return cuda_core::append_attention_prepared_fp8(dims, logits, rows.queries, rows.keys, rows.values,
+            cache.keys, cache.values, rows.first_position, rows.count, rows.output, stream, failure, tail);
+    }
+    if (cache.host_keys) {
+        if (device_position) return cudaErrorInvalidValue;
+        return cuda_core::append_attention_prepared_bf16_tail(dims, logits, rows.queries, rows.keys, rows.values,
+            cache.keys, cache.values, rows.first_position, rows.count, rows.output, stream, failure, tail);
+    }
     static_assert(sizeof(__nv_bfloat16) == sizeof(std::uint16_t));
     return cuda_core::append_attention_prepared_bf16(
         dims, logits, rows.queries, rows.keys, rows.values, reinterpret_cast<__nv_bfloat16*>(cache.keys),
@@ -92,7 +105,7 @@ inline bool mini_cuda_projected_route(LayerVisit visit, const MiniCudaAttentionR
                                       const float* features, const std::uint16_t* weights, MiniCudaProjectedRoute& route) {
     if (!valid_mini_visit(visit) || rows.first_position >= kMaxContext ||
         rows.count > kMaxContext - rows.first_position || !rows.keys || !rows.values || !rows.sinks ||
-        !mini_cuda_bias_in_attention(rows.count, nullptr, features, weights)) return false;
+        cache.form != kv::Form::bf16 || cache.host_keys || !mini_cuda_bias_in_attention(rows.count, nullptr, features, weights)) return false;
     const unsigned window = is_full_attention(visit.physical_layer) ? 0U : MiniPreparedGqaShape::kSlidingWindow;
     static_assert(MiniPreparedGqaShape::kRelativeWidth == cuda_core::kPreparedProjectedBiasWidth);
     route = {{kQueryHeads, kKvHeads, kHeadWidth, MiniPreparedGqaShape::kScoreScale, cache.slots},

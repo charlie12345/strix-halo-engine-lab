@@ -1044,12 +1044,15 @@ void ModelDeclLoader::validate_schema(const T& fields) {
     for (const auto& state : out_.states) {
         const auto id = required(state, "id", "state");
         if (!ids.insert(id).second) fail(id, "duplicate state id");
-        (void)required(state, "kind", id);
+        const auto kind = required(state, "kind", id);
         (void)required(state, "dtype", id);
         const auto rollback = word(state, "rollback", "rewind");
         if (rollback != "rewind" && rollback != "replay" && rollback != "snapshot" && rollback != "none" &&
-            rollback != "recompute" && rollback != "ring") fail(id, "unknown rollback policy");
+            rollback != "recompute" && rollback != "ring" && rollback != "position_rings" && rollback != "tape")
+            fail(id, "unknown rollback policy");
         if (rollback == "replay" && words(state, "replay_inputs").empty()) fail(id, "missing replay inputs");
+        if (rollback == "tape" && (kind != "recurrent" || get(state, "replay_inputs")))
+            fail(id, "tape requires recurrent state without replay inputs");
         for (const auto& visit : out_.schedule)
             (void)guard(word(state, "when"), visit, "decode", id);
     }

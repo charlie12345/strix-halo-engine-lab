@@ -49,7 +49,7 @@ bool emit_exact_epilogue(CudaProgramRecipe& recipe, const graph::LaunchPlan& pla
     auto binding = bind_leaf(args);
     if (binding.identity != launch.entry) return false;
     binding.chain_identity = graph::form_name(form);
-    recipe.kernel(std::move(binding), pdl);
+    recipe.native_kernel(std::move(binding), pdl);
     return true;
 }
 

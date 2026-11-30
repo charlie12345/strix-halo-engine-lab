@@ -85,6 +85,69 @@ explicit experiments with the BF16 master retained.
 The HIP TP pair defaults to layer-split prefill when admitted and relays the prompt
 state before TP decode. [Pair prefill and measured regime](../../engine/prefill/pair-prefill.md#layer-split-prefill-before-tensor-parallel-decode).
 The packed-slot HIP server binds the [shared cohort decoder](../../engine/scheduling/multi-request-cohort.md#shared-serving-decoder).
+Start it with `strix-hip-qwen35-serve --model MODEL.gguf --context 4096 --slots 16 --packed-rows 32`
+to admit a 16-request cohort with room for verification rows. For a layer split, add the same
+`--pair-cut L` on both ranks along with `--rank 0|1 --transport usb4auto`. The packed layer pair uses context
+drafts and honours `--no-mtp`, `--mtp off`, and `STRIX_MTP=0`. Single-device serving can use the MTP weights
+in the model. To run the same route without a listener, add `--prompt-u32 FILE --max-tokens N`
+on rank 0 (or on the single device). It prints a JSON receipt with the full generated IDs.
+
+## Performance measurements
+
+### Strix Halo decode
+
+These Strix Halo measurements use Radeon 8060S graphics, 128 GB per node and factory power limits.
+
+Measured on `697e0a9296`, 2026-11-30. CLI in FAST with default settings, one request and up to 256 output
+tokens. Prose prompts.
+
+| Model | Hardware | Drafting | Prompt (tokens) | Default (tok/s) | Plain (tok/s) |
+| --- | --- | --- | --- | ---: | ---: |
+| Qwen3.8-27B | 1 node | MTP | 2,048 / 8,192 / 32,500 | 51.2 / 39.0 / 39.0 | 14.2 / 13.9 / 13.1 |
+
+Measured on `42fd3c3f7e`, 2026-11-30. CLI in FAST with default settings, one request and up to 128 output
+tokens.
+
+| Model | Hardware | Drafting | Prompt (tokens) | Default (tok/s) | Plain (tok/s) |
+| --- | --- | --- | --- | ---: | ---: |
+| Qwen3.8-27B | 1 node | MTP | 2,048 / 8,192 | 36.6 / 38.0 | 14.2 / 13.9 |
+| Qwen3.8-27B | USB4 pair | MTP | 2,048 / 8,192 | 43.8 / 42.1 | — |
+
+Pair-to-one-node scaling with default drafting, in prompt order. Qwen3.8-27B 1.20× / 1.11×.
+
+### Strix Halo prefill
+
+Measured on `42fd3c3f7e`, 2026-11-30. FAST with default settings except where marked TURBO. Measured
+pairs used host-only USB4 transport with the 2bq layout. CLI rows at 32,500 tokens come from one run.
+HTTP runs discarded warm-up.
+
+| Model | Hardware | Route | Profile | Prompt (tokens) | Prefill (tok/s) |
+| --- | --- | --- | --- | --- | ---: |
+| Qwen3.8-27B | 1 node | CLI | FAST | 2,048 / 8,192 / 32,500 | 707.2 / 646.5 / 557.7 |
+| Qwen3.8-27B | USB4 pair | CLI (TP2) | FAST | 2,048 / 8,192 / 32,500 | 908.0 / 1,057.4 / 968.5 |
+
+Pair-to-one-node scaling in table prompt order. Qwen3.8-27B 1.28× / 1.64× / 1.74×.
+
+### RTX PRO 6000 (CUDA)
+
+Measured on `4598ff4edc`, 2026-11-30. Qwen3.8-27B CLI on one RTX PRO 6000, 522 W power limit. FAST with
+default settings, one request, 129-token prompts and 256 greedy output tokens. Both MTP repeats matched
+serial output.
+
+| Content | Serial (tok/s) | Default MTP (tok/s) |
+| --- | ---: | ---: |
+| Code | 84.9 | 269.3 / 276.0 |
+| Prose | 85.9 | 159.4 / 160.9 |
+| Reasoning | 85.9 | 238.1 / 241.5 |
+
+Measured on `bfc66c472d`, 2026-11-30. Qwen3.8-27B on one RTX PRO 6000 at 522 W. FAST4 CLI on the `large`
+prefill route. Last warm repeat.
+
+| Prompt (tokens) | Prefill (tok/s) | Time (s) |
+| --- | ---: | ---: |
+| 2,048 | 13,505.6 | 0.152 |
+| 8,192 | 13,747.0 | 0.596 |
+| 32,768 | 11,897.9 | 2.754 |
 
 ## CUDA backend notes
 

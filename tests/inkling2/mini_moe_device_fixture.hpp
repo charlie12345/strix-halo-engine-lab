@@ -4,6 +4,7 @@
 #include "inkling2/inkling2_mini_moe_dispatch.hpp"
 #include "moe_core/microscaled_r1.hpp"
 #include "strix/moe/combine.hpp"
+#include "strix/weight/host_lowbit.hpp"
 
 #include <algorithm>
 #include <array>
@@ -379,28 +380,45 @@ bool run_r1_dot(typename Device::Stream stream, unsigned width) {
     namespace codec = strix::weight::scalar_float;
     constexpr unsigned columns = 5;
     constexpr unsigned rows = columns * Groups;
-    constexpr unsigned ratio = Operand::kNvfp4 ? 2U : 1U;
     constexpr auto order = Groups == 2U ? packed::RowOrder::interleaved_halves : packed::RowOrder::contiguous;
     constexpr std::array<std::uint8_t, 5> fp4_scales{0x30U, 0x38U, 0x3aU, 0x42U, 0x47U};
     constexpr std::array<std::uint8_t, 6> fp8_codes{0x01U, 0x30U, 0x35U, 0x3fU, 0x9bU, 0xbcU};
-    Managed<Device, std::uint8_t> codes(std::size_t{rows} * width / ratio);
-    Managed<Device, std::uint8_t> scales(std::size_t{rows} * width / Operand::kBlockColumns);
+    using Sp3 = strix::weight::sp::SP3Storage;
+    constexpr bool sp3 = Format == packed::MatrixFormat::sp3;
+    constexpr unsigned ratio = Operand::kNvfp4 ? 2U : 1U;
+    Managed<Device, std::uint8_t> codes(sp3 ? rows * Sp3::row_bytes(width) : std::size_t{rows} * width / ratio);
+    Managed<Device, std::uint8_t> scales(sp3 ? 4U : std::size_t{rows} * width / Operand::kBlockColumns);
     Managed<Device, Input> input(width);
     Managed<Device, float> output(rows + 1U);
-    const packed::PackedMatrix matrix{codes.data, scales.data, rows, width, 13.0F / 31.0F, order};
+    const packed::PackedMatrix matrix{codes.data, scales.data, rows, width, sp3 ? -10.0F : 13.0F / 31.0F, order};
     const Operand operand{matrix};
-    for (unsigned row = 0; row < rows; ++row) {
-        for (unsigned byte = 0; byte < width / ratio; ++byte) {
-            const auto index = std::size_t{row} * (width / ratio) + byte;
-            const auto seed = 11U * row + 7U * byte + byte / 3U;
-            if constexpr (Operand::kNvfp4) codes.data[index] = static_cast<std::uint8_t>(seed & 0xffU);
-            else codes.data[index] = fp8_codes[seed % fp8_codes.size()];
+    if constexpr (sp3) {
+        const auto table = strix::weight::sp::default_table<3>();
+        std::copy_n(table.begin(), Sp3::levels, scales.data);
+        for (unsigned row = 0; row < rows; ++row) {
+            auto* bytes = codes.data + row * Sp3::row_bytes(width);
+            for (unsigned k = 0; k < width; k += Sp3::elements) {
+                std::array<unsigned, Sp3::elements> indices{};
+                std::array<std::uint8_t, Sp3::groups> steps{};
+                for (unsigned j = 0; j < indices.size(); ++j) indices[j] = (j + j / 3U + row + k / 128U) % 8U;
+                for (unsigned g = 0; g < steps.size(); ++g) steps[g] = static_cast<std::uint8_t>((5U * row + g) % 21U);
+                strix::weight::sp::pack_block<Sp3>(indices.data(), steps.data(), bytes + k / Sp3::elements * Sp3::bytes);
+            }
         }
-        for (unsigned block = 0; block < width / Operand::kBlockColumns; ++block) {
-            const auto index = row * (width / Operand::kBlockColumns) + block;
-            const auto variation = (row + 3U * block) % fp4_scales.size();
-            if constexpr (Operand::kNvfp4) scales.data[index] = fp4_scales[variation];
-            else scales.data[index] = static_cast<std::uint8_t>(125U + variation);
+    } else {
+        for (unsigned row = 0; row < rows; ++row) {
+            for (unsigned byte = 0; byte < width / ratio; ++byte) {
+                const auto index = std::size_t{row} * (width / ratio) + byte;
+                const auto seed = 11U * row + 7U * byte + byte / 3U;
+                if constexpr (Operand::kNvfp4) codes.data[index] = static_cast<std::uint8_t>(seed & 0xffU);
+                else codes.data[index] = fp8_codes[seed % fp8_codes.size()];
+            }
+            for (unsigned block = 0; block < width / Operand::kBlockColumns; ++block) {
+                const auto index = row * (width / Operand::kBlockColumns) + block;
+                const auto variation = (row + 3U * block) % fp4_scales.size();
+                if constexpr (Operand::kNvfp4) scales.data[index] = fp4_scales[variation];
+                else scales.data[index] = static_cast<std::uint8_t>(125U + variation);
+            }
         }
     }
     std::vector<float> rounded(width);

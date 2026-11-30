@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <iostream>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -319,8 +320,11 @@ SessionAssets load_pair_service(const Options& options, const PackFacts& pack, h
             sv::bind_pair_turns(hooks, api, topology, "hy4-chat", local->forward.slot_state_bytes(native.context));
     }
     auto tokenizer = std::make_shared<sv::BpeApiTokenizer>(sv::BpeTokenizer::load_gguf(options.gguf));
-    assets.pair = std::make_unique<sv::PairCohortService>(local->backend, *link, schedule, std::move(hooks), replica,
+    auto service = std::make_unique<sv::PairCohortService>(local->backend, *link, schedule, std::move(hooks), replica,
                         std::move(api), sv::ApiTokenizerBinding(std::move(tokenizer)), 64U, std::function<bool()>{}, local);
+    if (!options.prompt_u32.empty())
+        std::cout << service->generate_tokens(options.prompt_u32, options.max_tokens, sv::hy4_stop_tokens).dump() << '\n';
+    assets.pair = std::move(service);
     return assets;
 }
 } // namespace

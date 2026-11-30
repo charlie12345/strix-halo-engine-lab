@@ -8,10 +8,14 @@
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
 #define STRIX_F16_BITS_HD __host__ __device__
-#define STRIX_F16_BITS_COPY __builtin_memcpy  // std::memcpy is host-only in a __host__ __device__ function under HIP
 #else
 #define STRIX_F16_BITS_HD
-#define STRIX_F16_BITS_COPY std::memcpy  // MSVC has no __builtin_memcpy
+#endif
+
+#if defined(__HIPCC__) || defined(__CUDA_ARCH__)
+#define STRIX_F16_BITS_COPY __builtin_memcpy
+#else
+#define STRIX_F16_BITS_COPY std::memcpy  // The host pass of NVCC can use MSVC.
 #endif
 
 namespace strix::numeric::f16_bits {
@@ -56,3 +60,4 @@ STRIX_F16_BITS_HD inline float f16_bits_to_f32(std::uint16_t h) {
 
 }  // namespace strix::numeric::f16_bits
 #undef STRIX_F16_BITS_HD
+#undef STRIX_F16_BITS_COPY

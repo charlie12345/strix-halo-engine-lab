@@ -8,9 +8,11 @@
 //   - EXACT unchanged: no request resolves to native on every engine, every lossy request under exact is refused;
 //   - --kv binding: bind_main strips the option, refuses a contract-only form with the table note, keeps native.
 #include "strix/session/kv_form_matrix.hpp"
+#include "strix/session/kv_row_append.hpp"
 
 #include "strix/deepseek41_pair_defaults.hpp"
 #include "strix/profiles/ds41_rtx.hpp"
+#include "strix/profiles/inkling2_mini.hpp"
 #include "strix/profiles/qwen.hpp"
 #include "strix/profiles/qwen_cuda.hpp"
 #include "strix/profiles/qwen_dense_cuda.hpp"
@@ -313,6 +315,130 @@ void bind_main_flag() {
     }
 }
 
+
+void inkling_fp8_policy() {
+    using Name = strix::profile::Name;
+    using strix::inkling2::resolve_mini_kv;
+    kvp::Request fp8;
+    kvp::set(fp8, "fp8");
+    for (const auto tier : {Name::standard, Name::fast, Name::turbo}) {
+        const auto defaults = resolve_mini_kv(tier, {}, "cuda");
+        const bool turbo = tier == Name::turbo;
+        const bool promoted = strix::model_data::inkling2_mini::kv::cuda_fp8_turbo_default;
+        check(defaults.precision == (turbo && promoted ? kvp::Precision::fp8 : kvp::Precision::bf16),
+              "Inkling CUDA tier selects the qualified default");
+        if (turbo && !promoted) check(defaults.note.find("gate v2") != std::string::npos, "pending CUDA FP8 is visible");
+        bool refused = false;
+        try {
+            const auto selected = resolve_mini_kv(tier, fp8, "cuda");
+            check(selected.receipt().starts_with("kv=fp8 ") && selected.form == strix::attn::kv_grouped_rows::Fp8::identity,
+                  "explicit CUDA form and receipt agree");
+        } catch (const kvp::RequestError&) {
+            refused = true;
+        }
+        check(refused == !turbo, "Inkling CUDA FP8 is explicit TURBO");
+    }
+    const auto hip = resolve_mini_kv(Name::turbo, {}, "hip");
+    check(hip.precision == kvp::Precision::bf16 && hip.note.find("fp8 unavailable") != std::string::npos,
+          "Inkling HIP TURBO names the native fallback");
+    const auto hy4 = kf::resolve(kf::Engine::hy4, kf::Backend::hip, Name::turbo, {});
+    check(hy4.receipt().starts_with("kv=bf16 ") && hy4.note.find("fp8 unavailable") != std::string::npos,
+          "Hy4 TURBO names the native fallback");
+}
+
+void grouped_fp8_layout() {
+    using Layout = strix::attn::kv_grouped_rows::Fp8;
+    constexpr strix::kv::Shape shape{8U, 128U};
+    constexpr Layout layout{shape.kv_heads * shape.head_dim};
+    constexpr auto plane = strix::kv::plane_layout(Layout::form, shape, 2U);
+    static_assert(plane && layout.stride() == 1056U);
+    std::vector<std::uint16_t> rows(2U * layout.width);
+    for (std::size_t i = 0; i < rows.size(); ++i)
+        rows[i] = bf16_bits(std::ldexp(static_cast<float>(static_cast<int>(i % 73U) - 36),
+                                      static_cast<int>((i / Layout::group) % 13U) - 9));
+    const std::uint32_t destinations[]{1U, 0U};
+    std::vector<std::byte> packed(plane->bytes);
+    check(strix::kv::row_codec::pack_rows(Layout::form, shape, 2U, packed, rows, destinations),
+          "shared FP8 codec encodes two BF16 rows with permuted destinations");
+    std::vector<std::uint8_t> interleaved(layout.stride() * 2U, 0xffU);
+    for (unsigned row = 0; row < 2U; ++row) {
+        auto* target = interleaved.data() + layout.offset(destinations[row]);
+        const auto* bytes = reinterpret_cast<const std::uint8_t*>(packed.data());
+        for (unsigned h = 0; h < shape.kv_heads; ++h) {
+            const auto physical = std::size_t{h} * 2U + destinations[row];
+            const unsigned column = h * shape.head_dim;
+            const unsigned groups = shape.head_dim / Layout::group;
+            std::copy_n(bytes + physical * shape.head_dim, shape.head_dim, target + column);
+            std::copy_n(bytes + plane->scale_offset + physical * groups, groups, target + layout.scale_offset(column));
+        }
+        bool equal = true;
+        bool bounded = true;
+        for (unsigned col = 0; col < layout.width; ++col) {
+            const auto code = target[col];
+            const auto scale = target[layout.scale_offset(col)];
+            const auto value = Layout::decode(code, scale);
+            const auto reference = std::ldexp(strix::weight::scalar_float::e4m3(code), static_cast<int>(scale) - 127);
+            equal &= value == bf16_bits(reference);
+            const float input = cs::bf16_value(rows[std::size_t{row} * layout.width + col]);
+            const float error = std::abs(input - cs::bf16_value(value));
+            bounded &= error <= std::abs(input) / 16.0F + std::ldexp(1.0F, static_cast<int>(scale) - 136);
+        }
+        check(equal, "prepared FP8 reader widens every group according to the codec reference");
+        check(bounded, "token FP8 round trip meets the E4M3 rounding bound");
+    }
+}
+
+
+struct TailTraits {
+    using Visit = unsigned;
+    static constexpr auto schedule() { return std::array{0U, 1U}; }
+    static constexpr unsigned index(Visit visit) { return visit; }
+    static constexpr bool valid(Visit visit) { return visit < 2U; }
+    static constexpr auto layout(Visit visit, unsigned context, unsigned chunk) {
+        return strix::session::make_visit_cache_layout<0>(context, chunk, 32U, visit == 0U ? 0U : 8U, {}, 0U);
+    }
+};
+
+void mapped_host_tail() {
+    namespace ss = strix::session;
+    using Plan = ss::VisitCachePlan<TailTraits>;
+    for (const auto form : {strix::kv::Form::bf16, strix::attn::kv_grouped_rows::Fp8::form}) {
+        constexpr unsigned context = 20U;
+        constexpr unsigned host_rows = 5U;
+        const Plan local(context, 2U, form);
+        const Plan split(context, 2U, form, host_rows);
+        const auto row_words = split.visit(0U).kv_row_words();
+        check(split.kv_bytes() == local.kv_bytes() && split.host_kv_bytes() == host_rows * row_words * 4U &&
+              split.device_kv_bytes() + split.host_kv_bytes() == local.device_kv_bytes(),
+              "host-tail placement conserves total bytes and moves only dense rows");
+        check(split.visit(1U).placement.host == 0U && split.visit(1U).kv.ring == local.visit(1U).kv.ring &&
+              split.kv_checkpoint_elements() == local.kv_checkpoint_elements(),
+              "sliding ring and rollback scratch stay local");
+        std::vector<std::uint16_t> keys(split.kv_elements_per_plane()), values(keys.size());
+        std::vector<std::uint16_t> host_keys(split.host_kv_elements_per_plane()), host_values(host_keys.size());
+        const ss::KvRowPlanes planes{keys, values, host_keys, host_values};
+        const auto dense = ss::slice_kv_visit(split, 0U, planes);
+        const auto ring = ss::slice_kv_visit(split, 1U, planes);
+        check(dense.form == form && dense.device_slots == 15U && dense.slots == context &&
+              dense.host_keys == host_keys.data() && dense.host_values == host_values.data(),
+              "dense visit describes the mapped view");
+        check(ring.keys == keys.data() + 15U * row_words && !ring.host_keys && !ring.host_values,
+              "following ring uses the compact device offset");
+        check(ss::kv_tail_local_row(14U, dense.device_slots) == 14U &&
+              ss::kv_tail_local_row(15U, dense.device_slots) == 0U &&
+              ss::kv_tail_local_row(19U, dense.device_slots) == 4U, "row address changes once across the cutoff");
+        const auto incomplete = ss::slice_kv_visit(split, 0U, {keys, values, host_keys, {}});
+        check(!incomplete.keys, "incomplete host plane refused");
+    }
+    bool refused = false;
+    try {
+        (void)Plan(20U, 2U, strix::kv::Form::bf16, 20U);
+    } catch (const std::invalid_argument&) {
+        refused = true;
+    }
+    check(refused, "host tail must admit a device prefix");
+}
+
 }  // namespace
 
 int main() {
@@ -321,6 +447,9 @@ int main() {
     codec_and_read();
     exact_unchanged();
     bind_main_flag();
+    inkling_fp8_policy();
+    grouped_fp8_layout();
+    mapped_host_tail();
     if (failures != 0) {
         std::fprintf(stderr, "strix-kv-form-matrix-tests: %d failure(s)\n", failures);
         return 1;

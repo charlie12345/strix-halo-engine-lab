@@ -103,7 +103,7 @@ void dormant_measured_operand() {
     constexpr p::Lever opt_in{.name = "new-operand", .env = "STRIX_FIXTURE_OPERAND", .option = "",
                               .value = {}, .builtin = "0", .kind = p::Kind::bit_changing,
                               .target = "", .off = "0", .source = "fixture",
-                              .identity = {{{"0", "v1"}, {"a8", "v1"}}}, .omit_off_from_ladder = true};
+                              .identity = {{{"0", "v1"}, {"a8", "v1"}}}, .omit_builtin_ladder = true};
     const auto receipt = measured_over({kLever, "a8", p::Name::fast, p::Phase::prefill, "dev", 1, 1024,
                                         1, 1, 1.2, 0.01, "sealed"}, kExactArm);
     const std::array levers{kRows.front(), opt_in};

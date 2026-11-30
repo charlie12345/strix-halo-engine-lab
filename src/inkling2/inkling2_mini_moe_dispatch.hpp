@@ -39,6 +39,11 @@ struct MiniMoeNarrowConfig : MiniMoeConfig {
     static constexpr auto format = mini_narrow_expert_format;
 };
 
+struct MiniMoeSp3Config : MiniMoeConfig {
+    static constexpr bool supports_sp3 = true;
+    static constexpr auto format = [](unsigned) { return weight::microscaled::MatrixFormat::sp3; };
+};
+
 using MiniMoeWorkspace = mini_grouped::Workspace;
 using MiniMoeExpert = mini_grouped::ExpertWeights;
 using MiniMoeDevicePlan = mini_grouped::DevicePlan;

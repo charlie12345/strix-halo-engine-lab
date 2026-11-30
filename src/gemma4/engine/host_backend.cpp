@@ -52,9 +52,9 @@ private:
 };
 }
 HostBackend::HostBackend(const ModelManifest& manifest, RopeTables tables, std::uint32_t workers,
-                         std::unique_ptr<core::DenseReference> operators, std::string_view name)
-    : manifest_(manifest), tables_(tables), target_(bind_host_weights(manifest),tables,workers,{},std::move(operators)),
-      workers_(std::clamp(workers,1U,16U)), name_(name) {
+                         std::unique_ptr<core::DenseReference> operators, std::string_view name, LinearRecipe projection, bool packed_serve)
+    : manifest_(manifest), tables_(tables), target_(bind_host_weights(manifest),tables,workers,std::move(projection),std::move(operators)),
+      workers_(std::clamp(workers,1U,16U)), name_(name), packed_serve_(packed_serve) {
     const auto* setting = strix::envcfg::lookup_unrecorded("STRIX_G4_HOST_PARALLEL");
     if (setting && std::string(setting) == "0") workers_ = 1;
 }
@@ -65,6 +65,7 @@ strix::serve::Json HostBackend::identity() const {
     j.set("backend",name_); j.set("identity",manifest_.identity);
     j.set("model_hash",manifest_.model_hash); j.set("rope_hash",tables_.hash); j.set("cache_dtype",manifest_.cache_dtype);
     j.set("workers",std::uint64_t(workers_)); j.set("row_cap",8);
+    if (packed_serve_) { j.set("serve_scheduler","packed-slot"); j.set("kv_residency","host"); }
     auto switches = strix::serve::Json::object();
     switches.set("STRIX_G4_HOST_PARALLEL",workers_ > 1);
     for (const auto* name : {"STRIX_G4_GRAPHS","STRIX_G4_FUSION","STRIX_G4_SHARED_WEIGHTS"}) switches.set(name,"not implemented by this backend");

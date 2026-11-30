@@ -1,13 +1,15 @@
 // Device fixture of the Inkling 2 Mini CUDA block candidate (no model files). An explicit greedy selection
 // prepares three forced rows at positions - 4 (width four, the fourth row masked); append_tap binds the shared
 // BF16 row-store leaf for tap 1 of a three-tap feature store into a CUDA program recipe, which is compiled and
-// executed on a stream. The whole store is copied back and compared with a serial reference: the BF16 encode
+// executed through the shared width cache twice, at different positions and with
+// different active row counts in the same bucket. The whole store is copied back and compared with a serial reference: the BF16 encode
 // of the three valid hidden rows at their positions in tap 1's slice, every other cell the canary (the masked
 // fourth row, taps 0 and 2, and every other position).
 // Prints "inkling2-mini-block-candidate-cuda: PASS ..." and returns 0, or names the first mismatch and returns 1.
 #include "exec/cuda_program_recipe.hpp"
 #include "inkling2/inkling2_mini_block_candidate_cuda.hpp"
 #include "strix/attn/cache_rows.hpp"
+#include "strix/exec/width_graphs.hpp"
 #include "strix/profiles/inkling2_mini.hpp"
 #include "strix/spec/block_draft_policy.hpp"
 
@@ -54,15 +56,19 @@ int main() try {
     constexpr unsigned positions = 64U, first = positions - 4U, tap_count = 3U, tap = 1U;
     constexpr unsigned hidden = mini::kHiddenWidth, pitch = tap_count * hidden;
     constexpr std::uint16_t canary = 0xA5A5U;
+    constexpr unsigned earlier = first - 4U;
     constexpr std::array<unsigned, 3> ids{11U, 17U, 23U};
+    constexpr std::array<unsigned, 4> full{31U, 37U, 43U, 47U};
 
     pf::Inputs options;
     options.profile = pf::Name::standard;
     options.env = [](const char*) -> const char* { return nullptr; };
     options.cli.emplace_back(strix::spec::kBlockDraftLeverName, "dflash2:8:greedy");
-    const auto step = mini::MiniCudaBlockCandidateStep::prepare(pf::resolve(mini::kMiniProfile, options), ids, first,
-                                                                positions);
-    if (!step) throw std::runtime_error("explicit greedy selection did not prepare a candidate");
+    const auto resolution = pf::resolve(mini::kMiniProfile, options);
+    const auto step = mini::MiniCudaBlockCandidateStep::prepare(resolution, ids, first, positions);
+    const auto moved = mini::MiniCudaBlockCandidateStep::prepare(resolution, full, earlier, positions);
+    if (!step || !moved || step->key() != moved->key())
+        throw std::runtime_error("both verify windows need the same program key");
     const auto& block = step->descriptor();
     if (block.h.rows != 4U || block.h.valid_mask != 0b0111U)
         throw std::runtime_error("three forced rows need a width-four descriptor with the fourth row masked");
@@ -75,42 +81,50 @@ int main() try {
     rows[2] = -0.0F;
     rows[3] = 65504.0F;
 
-    Device<exec::StepBlock> device_step(1U);
+    exec::WidthStepGraphs programs;
     Device<float> device_hidden(rows.size());
     Device<std::uint16_t> features(std::size_t{positions} * pitch);
-    device_step.upload(&block);
     device_hidden.upload(rows.data());
     const std::vector<std::uint16_t> filled(features.size, canary);
     features.upload(filled.data());
 
     exec::CudaProgramRecipe recipe;
     recipe.stage("fixture");
-    step->append_tap(recipe, device_step.data, std::span<const float>(device_hidden.data, device_hidden.size),
+    step->append_tap(recipe, programs.block(), std::span<const float>(device_hidden.data, device_hidden.size),
                      std::span<std::uint16_t>(features.data, features.size), tap_count, tap);
     if (recipe.stage_label() != "fixture") throw std::runtime_error("append_tap did not restore the stage label");
-    const auto compiled = recipe.compile({.phase = exec::Phase::verify, .rows = block.h.rows},
-                                         exec::CudaReadback::resident);
+    const auto compiled = recipe.compile(step->key(), exec::CudaReadback::resident);
     const auto& program = compiled.program;
     if (program.launches.size() != 1U) throw std::runtime_error("the tap must lower to one recipe leaf");
 
-    cudaStream_t stream{};
-    check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream");
-    for (const auto& leaf : program.launches) {
-        if (leaf.kernels != 1U || !leaf.fn) throw std::runtime_error("incorrect leaf launch receipt");
-        leaf.fn(std::span(program.args).subspan(leaf.args_offset, leaf.args_bytes), leaf.grid, stream);
+    strix::device::native::StreamOwner stream;
+    const auto launch = [&] {
+        for (const auto& leaf : program.launches) {
+            if (leaf.kernels != 1U || !leaf.fn) throw std::runtime_error("incorrect leaf launch receipt");
+            leaf.fn(std::span(program.args).subspan(leaf.args_offset, leaf.args_bytes), leaf.grid, stream.get());
+        }
+        check(cudaGetLastError(), "launch");
+    };
+    for (const auto* candidate : {&*step, &*moved}) {
+        if (!programs.try_launch(stream.get(), true, true, candidate->descriptor(), launch))
+            throw std::runtime_error("shared verify cache declined the candidate");
+        check(cudaStreamSynchronize(stream.get()), "synchronize");
     }
-    check(cudaGetLastError(), "launch");
-    check(cudaStreamSynchronize(stream), "synchronize");
-    check(cudaStreamDestroy(stream), "stream destroy");
+    if (programs.instantiations() != 1U || programs.nodes(4U) != 1U)
+        throw std::runtime_error("verify bucket recaptured when runtime descriptor changed");
 
     // Serial reference over the complete destination.
     std::vector<std::uint16_t> expected(filled);
-    for (unsigned row = 0; row < ids.size(); ++row) {
-        for (unsigned c = 0; c < hidden; ++c) {
-            expected[std::size_t{first + row} * pitch + std::size_t{tap} * hidden + c] =
-                strix::attn::cache_rows::encode(rows[std::size_t{row} * hidden + c]);
+    const auto store = [&](unsigned position, unsigned count) {
+        for (unsigned row = 0; row < count; ++row) {
+            for (unsigned c = 0; c < hidden; ++c) {
+                expected[std::size_t{position + row} * pitch + std::size_t{tap} * hidden + c] =
+                    strix::attn::cache_rows::encode(rows[std::size_t{row} * hidden + c]);
+            }
         }
-    }
+    };
+    store(first, static_cast<unsigned>(ids.size()));
+    store(earlier, static_cast<unsigned>(full.size()));
     const auto actual = features.read();
     for (std::size_t i = 0; i < actual.size(); ++i) {
         if (actual[i] != expected[i]) {
@@ -121,10 +135,9 @@ int main() try {
             return 1;
         }
     }
-    const std::size_t written = ids.size() * std::size_t{hidden};
-    std::printf("inkling2-mini-block-candidate-cuda: PASS rows=3 width=4 tap=%u/%u positions=%u..%u of %u "
-                "cells=%zu written=%zu canaries=%zu\n", tap, tap_count, first, first + 2U, positions, actual.size(),
-                written, actual.size() - written);
+    const std::size_t written = (ids.size() + full.size()) * std::size_t{hidden};
+    std::printf("inkling2-mini-block-candidate-cuda: PASS rows=3,4 width=4 captures=1 tap=%u/%u "
+                "cells=%zu written=%zu canaries=%zu\n", tap, tap_count, actual.size(), written, actual.size() - written);
     return 0;
 } catch (const std::exception& error) {
     std::fprintf(stderr, "inkling2-mini-block-candidate-cuda: FAIL %s\n", error.what());

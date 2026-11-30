@@ -131,9 +131,10 @@ inline constexpr std::string_view turbo = "fp8";
 } // namespace profile
 inline constexpr std::string_view schema = "strix-model/v1";
 namespace weights {
-namespace format {
+namespace role {
 inline constexpr std::string_view dense[] = {"iu4", "q8_0"};
-} // namespace format
+} // namespace role
 } // namespace weights
+namespace weights { namespace format = role; }
 
 } // namespace strix::model_data::qwen3_8_27b

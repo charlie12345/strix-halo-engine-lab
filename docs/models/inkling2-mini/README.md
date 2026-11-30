@@ -137,6 +137,17 @@ seven draft rows for one lane and two with multiple lanes, subject to the round
 budget. Use `--speculation off` to run the CLI target alone.
 [Default drafting by route](../../architecture/09-speculative-decoding.md#default-drafting-by-route).
 
+Set `STRIX_DFLASH_ROW_WINDOW=1` to use the DFlash 2 host reference's
+sliding context on CUDA and HIP. For anchor `A`, block length `R`, and
+nonzero window `W`, row `r` sees keys in
+`[min(A, max(0, A + r - W + 1)), A + R)`. The entire draft block is
+bidirectional, and attention skips key tiles outside the first row's range.
+`STRIX_INK_DSPARK_ROW_WINDOW=1` opts the DSpark local layers into the same policy.
+DSpark defaults to the checkpoint's block-anchored window. DFlash 2 keeps the
+block-anchored default for `W > 1` pending acceptance and decode measurements.
+The switches can change draft proposals and accepted tokens per round. The
+target still verifies every committed proposal using the same target policy.
+
 | Tier | HIP resident CLI block arm | Block `wins_ties` | Additional HIP arithmetic |
 |---|---|---|---|
 | EXACT | Automatic with a valid asset | true | BF16 attention and head, BF16 expert operand image |
@@ -167,6 +178,81 @@ arithmetic. The decode promotion covers a non-drafting load. Verify and cohort
 steps keep their existing attention forms. Use `STRIX_INKLING_DECODE_SPLIT=0`
 and `STRIX_INK_MOE_W4A4=0` to disable the individual levers.
 [Decode band and gate](../../optimizations.md#inkling-2-mini-cuda-decode-one-row-attention-through-the-shared-split-kv-decode-fast--turbo-default).
+
+## KV precision and placement
+
+The native cache is BF16. CUDA accepts `--profile turbo --kv fp8` for
+qualification of compact E4M3 KV with one E8M0 scale per 32 values. EXACT and
+FAST use BF16. TURBO also defaults to BF16 while the CUDA FP8 arm awaits gate
+v2 and workload timing. HIP keeps BF16 and reports that FP8 is unavailable.
+`--kv native` explicitly selects BF16. For `strix-serve`, the same setting is
+available as `kv = "fp8"` in the serve config. CLI and serve receipts name
+the selected precision and storage form.
+
+On CUDA, `--kv-host-tail ROWS` places the last `ROWS` positions of each global
+attention visit in mapped host memory. The context capacity includes the
+device prefix and host tail. Sliding attention and convolution history stay
+on the device. Placement applies to either cache precision and keeps the
+selected representation across the cutoff. The receipt reports the mapped
+rows and bytes. FP8 and mapped host KV currently use eager resident launches.
+
+## Performance measurements
+
+### Strix Halo decode
+
+These Strix Halo measurements use Radeon 8060S graphics, 128 GB per node and factory power limits.
+
+Measured on `697e0a9296`, 2026-11-30. FAST with default settings. One HTTP request (C1), up to 256 greedy
+output tokens, after warm-up. Decode rates exclude time to first token (TTFT). Each triplet follows the
+listed prompt lengths.
+
+| Model | Hardware | Content | Drafting | Prompt (tokens) | Default (tok/s) | Plain (tok/s) |
+| --- | --- | --- | --- | --- | ---: | ---: |
+| Inkling 2 Mini | 1 node | Code | Auto | 2,074 / 7,974 / 27,121 | 38.5 / 39.7 / 37.0 | 36.9 / 35.5 / 32.2 |
+| Inkling 2 Mini | 1 node | Prose | Auto | 2,030 / 7,180 / 27,498 | 43.1 / 42.8 / 40.5 | 36.9 / 35.6 / 32.1 |
+| Inkling 2 Mini | 1 node | Chat | Auto | 1,990 / 7,575 / 28,229 | 35.9 / 34.4 / 34.0 | 36.9 / 35.6 / 32.0 |
+
+### Strix Halo prefill
+
+Measured on `42fd3c3f7e`, 2026-11-30. FAST with default settings except where marked TURBO. Measured
+pairs used host-only USB4 transport with the 2bq layout. CLI rows at 32,500 tokens come from one run.
+HTTP runs discarded warm-up.
+
+| Model | Hardware | Route | Profile | Prompt (tokens) | Prefill (tok/s) |
+| --- | --- | --- | --- | --- | ---: |
+| Inkling 2 Mini | 1 node | HTTP | FAST | 2,280 / 9,116 / 35,170 | 1,859.6 / 2,251.9 / 1,920.9 |
+| Inkling 2 Mini | 1 node | HTTP | TURBO | 2,280 / 9,116 / 35,170 | 2,131.9 / 2,441.8 / 2,076.9 |
+
+### Strix Halo HTTP cohorts
+
+Measured on `42fd3c3f7e`, 2026-11-30. FAST with default settings. C denotes concurrent clients. Aggregate
+wall-clock tok/s include TTFT, with up to 128 output tokens per request after warm-up. Runs used short
+prompts and the listed slot settings.
+
+| Model | Hardware | Server | C1 | C2 | C4 | C8 | C16 |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Inkling 2 Mini | 1 node | Auto slots, 8,192 context | 29.4 | 31.5 | 38.0 | 44.3 | 50.6 |
+
+### RTX PRO 6000 (CUDA)
+
+Measured on `697e0a9296`, 2026-11-30. RTX PRO 6000, 522 W power limit. FAST with default settings, HTTP
+C1, one slot, 34,816-token context limit, and 256 greedy tokens per request after warm-up. Decode
+excludes TTFT. Inkling used the executable built at `4598ff4edc`, with the same CUDA source
+as `697e0a9296`.
+
+| Model | Content | Drafting | Prompt (tokens) | Default (tok/s) | Plain (tok/s) |
+| --- | --- | --- | --- | ---: | ---: |
+| Inkling 2 Mini | Code | Auto | 2,074 / 7,974 / 27,121 | 87.6 / 88.7 / 61.0 | 88.4 / 78.3 / 56.9 |
+| Inkling 2 Mini | Prose | Auto | 2,030 / 7,180 / 27,498 | 96.4 / 85.2 / 60.1 | 88.5 / 79.4 / 56.6 |
+| Inkling 2 Mini | Chat | Auto | 1,990 / 7,575 / 28,229 | 90.7 / 80.7 / 58.9 | 88.6 / 78.8 / 55.8 |
+
+Measured on `bfc66c472d`, 2026-11-30. Inkling 2 Mini CLI on one RTX PRO 6000 at 522 W.
+EXACT, one request and 256 greedy output tokens. The two repeats used `STRIX_MOE_TAIL=1`.
+
+| Content | Prompt (tokens) | Drafting on (tok/s) | Drafting off (tok/s) |
+| --- | ---: | ---: | ---: |
+| Code | 656 | 178.6 / 178.5 | 102.6 / 102.4 |
+| Prose | 42 | 117.1 / 117.5 | 122.3 / 122.0 |
 
 ## Two nodes: replicas
 

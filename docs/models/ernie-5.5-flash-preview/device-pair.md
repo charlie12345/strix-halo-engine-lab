@@ -137,3 +137,39 @@ per rank. Ids 16 of 16 equal to the host declared-order goldens on the four
 fixed chats.
 
 A served receipt (the same chats through `/v1/completions`) is pending.
+
+## Packed HTTP decode qualification
+
+`strix-serve --model ernie-5.5-flash-preview --asset MODEL_DIR -- --rank R --ctx 8192 --slots 8 --pair-decode-batch on`
+enables packed decode on the pair. Both ranks use the same flag, context and slot count. Prefill uses
+the layer pipeline. A plain decode round packs one target row per live request, with each row using
+its own resident KV history. A lone request uses the same forward as the serial path. Use
+`--pair-decode-batch off` (the default) for the incumbent per-lane forward. On rank 0,
+`--prompt-u32 FILE --max-tokens N` runs one greedy request through the same scheduler and prints
+the full generated IDs.
+
+## Performance measurements
+
+### Strix Halo prefill
+
+These Strix Halo measurements use Radeon 8060S graphics, 128 GB per node and factory power limits.
+
+Measured on `42fd3c3f7e`, 2026-11-30. FAST with default settings except where marked TURBO. Measured
+pairs used host-only USB4 transport with the 2bq layout. CLI rows at 32,500 tokens come from one run.
+HTTP runs discarded warm-up.
+
+| Model | Hardware | Route | Profile | Prompt (tokens) | Prefill (tok/s) |
+| --- | --- | --- | --- | --- | ---: |
+| ERNIE 5.5 Flash Preview | USB4 pair | CLI (layers) | FAST | 2,048 / 8,192 / 32,500 | 368.4 / 566.4 / 594.8 |
+
+ERNIE used synthetic repeated-token prompts.
+
+### Strix Halo HTTP cohorts
+
+Measured on `42fd3c3f7e`, 2026-11-30. FAST with default settings. C denotes concurrent clients. Aggregate
+wall-clock tok/s include TTFT, with up to 128 output tokens per request after warm-up. Runs used short
+prompts and the listed slot settings.
+
+| Model | Hardware | Server | C1 | C2 | C4 | C8 | C16 |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| ERNIE 5.5 Flash Preview | USB4 pair | 1 slot, serialized | — | — | — | 16.7 | — |

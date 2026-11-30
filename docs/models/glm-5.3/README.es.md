@@ -190,6 +190,51 @@ opciones (`--profile`, `--print-effective-config`, `--vram-total-gib`) están en
 
 ## Resultados medidos: el par
 
+### Decode en Strix Halo
+
+Los nodos Strix Halo usados en estas pruebas tienen Radeon 8060S, 128 GB por nodo y límites de potencia
+de fábrica.
+
+Medido en `697e0a9296`, 2026-11-30. FAST con sus ajustes por defecto. Una petición HTTP (C1), hasta 256
+tokens de salida en modo voraz, tras el calentamiento. La tasa excluye el tiempo hasta el primer token
+(TTFT). Cada triplete sigue el orden de los tamaños de prompt.
+
+| Modelo | Hardware | Contenido | Especulación | Prompt (tokens) | Por defecto (tok/s) | Plano (tok/s) |
+| --- | --- | --- | --- | --- | ---: | ---: |
+| GLM-5.3 Flash | Par USB4 | Código | MTP | 1,695 / 6,062 / 19,829 | 42.6 / 38.5 / 39.3 | 25.9 / 25.5 / 25.2 |
+| GLM-5.3 Flash | Par USB4 | Prosa | MTP | 1,813 / 6,377 / 24,390 | 45.7 / 41.2 / 42.9 | 25.8 / 25.5 / 25.1 |
+| GLM-5.3 Flash | Par USB4 | Chat | MTP | 1,781 / 6,717 / 25,017 | 39.5 / 36.5 / 32.8 | 25.9 / 25.5 / 25.2 |
+
+Medido en `42fd3c3f7e`, 2026-11-30. CLI en FAST con sus ajustes por defecto, una petición y hasta 128
+tokens de salida.
+
+| Modelo | Hardware | Especulación | Prompt (tokens) | Por defecto (tok/s) | Plano (tok/s) |
+| --- | --- | --- | --- | ---: | ---: |
+| GLM-5.3 Flash | Par USB4 | MTP | 2,048 / 8,192 | 40.0 / 34.6 | — |
+
+### Prefill en Strix Halo
+
+Medido en `42fd3c3f7e`, 2026-11-30. FAST con sus ajustes por defecto salvo donde figura TURBO. Los pares
+medidos usaron transporte USB4 host-only en la configuración 2bq. Las filas CLI de 32,500 tokens proceden
+de una sola ejecución. En HTTP se descartó el calentamiento.
+
+| Modelo | Hardware | Ruta | Perfil | Prompt (tokens) | Prefill (tok/s) |
+| --- | --- | --- | --- | --- | ---: |
+| GLM-5.3 Flash | Par USB4 | CLI (TP2) | FAST | 2,048 / 8,192 / 32,500 | 721.1 / 913.3 / 634.0 |
+| GLM-5.3 Flash | Par USB4 | HTTP | FAST | 2,037 | 698.0 |
+
+### Cohortes HTTP en Strix Halo
+
+Medido en `42fd3c3f7e`, 2026-11-30. FAST con sus ajustes por defecto. C indica clientes concurrentes.
+Tasas agregadas en tok/s de pared, incluido TTFT, con hasta 128 tokens por petición tras el
+calentamiento. Se usaron prompts cortos y las plazas indicadas.
+
+| Modelo | Hardware | Servidor | C1 | C2 | C4 | C8 | C16 |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| GLM-5.3 Flash | Par USB4 | Ruta por cohortes | 27.9 | 33.3 | 36.8 | 40.5 | 40.5 |
+
+### Mediciones anteriores
+
 Fuentes: [registros de rendimiento](../../performance.md) y [valores predeterminados/pruebas actuales de GLM](../../optimizations.md#glm).
 
 EXL3 4.05 bpw, dos nodos Strix Halo TP2 sobre USB4. Motor en Production. R1b es la identidad de decode predeterminada; los prompts usan prefill por fragmentos R1 exacto;

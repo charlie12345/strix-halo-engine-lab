@@ -8,6 +8,7 @@
 // (RowMap::self K/V index, gdn_window leaf mask, gdn_commit_path, kv_move_row). Invariant: every row's output and the
 // committed state after each step are bitwise those of SERIAL decoding of the same tokens -> emitted ids == serial.
 #include <array>
+#include <type_traits>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -19,6 +20,7 @@
 
 #include "strix/spec/block_drafter.hpp"
 #include "strix/spec/tree_window.hpp"
+#include "../src/attn_core/masks.hpp"
 
 namespace sp = strix::spec;
 
@@ -46,28 +48,41 @@ std::uint32_t bits(float f) {
 
 // Committed target state: recurrent S + conv taps (oldest first) + one attention K cache. Order-sensitive float arithmetic,
 // so any change of operand or order shows in the bits.
+template<class Key>
 struct State {
     float S = 0.1f;
     std::array<float, 3> taps{0.f, 0.f, 0.f};
-    std::vector<float> kc = std::vector<float>(kMaxPos + 64, 0.f);
+    std::vector<Key> kc = std::vector<Key>(kMaxPos + 64, Key{});
     std::uint32_t pos = 0;
 };
 
 float conv(const std::array<float, 3>& t, float x) { return ((0.31f * t[0] + 0.27f * t[1]) + 0.23f * t[2]) + 0.19f * x; }
 float step_s(float S, float c) { return S * 0.93f + c * 0.41f; }
-float key_of(float s1, float c) { return s1 * 1.7f + c; }
+template<class Key>
+Key key_of(float s1, float c) {
+    const float key = s1 * 1.7f + c;
+    if constexpr (std::is_same_v<Key, std::int8_t>) return static_cast<Key>(key * 24.0f);
+    else return key;
+}
 // Attention over keys 0..len-1 in ascending order; key len-1 (the row's own) read from cache index own.
-float attend(const std::vector<float>& kc, std::uint32_t len, std::uint32_t own) {
+template<class Key>
+float attend(const std::vector<Key>& kc, std::uint32_t len, std::uint32_t own) {
     float acc = 0.f;
-    for (std::uint32_t k = 0; k < len; ++k) acc = acc * 0.9995f + kc[k == len - 1 ? own : k] * (1.0f + 0.001f * static_cast<float>(k % 13U));
+    for (std::uint32_t k = 0; k < len; ++k) {
+        const auto index = strix::attn_core::mask::tree_key_index(k, len - 1, own);
+        float key = static_cast<float>(kc[index]);
+        if constexpr (std::is_same_v<Key, std::int8_t>) key *= 1.0f / 24.0f;
+        acc = acc * 0.9995f + key * (1.0f + 0.001f * static_cast<float>(k % 13U));
+    }
     return acc;
 }
 std::uint32_t greedy_of(float y) { return (bits(y) * 2654435761U >> 7) % kVocab; }
 
 // Serial decode of one token: output + state advance (the reference).
-std::uint32_t serial_row(State& st, std::uint32_t tok) {
+template<class Key>
+std::uint32_t serial_row(State<Key>& st, std::uint32_t tok) {
     const float x = embed(tok), c = conv(st.taps, x), s1 = step_s(st.S, c);
-    st.kc[st.pos] = key_of(s1, c);
+    st.kc[st.pos] = key_of<Key>(s1, c);
     const float y = attend(st.kc, st.pos + 1, st.pos) + s1;
     st.S = s1;
     st.taps = {st.taps[1], st.taps[2], x};
@@ -80,7 +95,8 @@ struct Window {
     float shadow = 0.f;
     std::vector<float> x;  // raw inputs per row (the conv commit reads them)
 };
-std::vector<std::uint32_t> run_window(State& st, const sp::TreeRows& t, const sp::TreeWindow& w, Window& win) {
+template<class Key>
+std::vector<std::uint32_t> run_window(State<Key>& st, const sp::TreeRows& t, const sp::TreeWindow& w, Window& win) {
     std::vector<std::uint32_t> g(w.rows);
     float S = st.S;
     auto taps = st.taps;
@@ -88,7 +104,7 @@ std::vector<std::uint32_t> run_window(State& st, const sp::TreeRows& t, const sp
     for (std::uint32_t r = 0; r < w.rows; ++r) {
         const float x = embed(t.tokens[r]), c = conv(taps, x), s1 = step_s(S, c);
         win.x[r] = x;
-        st.kc[st.pos + w.index[r]] = key_of(s1, c);  // kv_store at the row's own index
+        st.kc[st.pos + w.index[r]] = key_of<Key>(s1, c);  // kv_store at the row's own index
         const float y = attend(st.kc, st.pos + w.pos[r] + 1, st.pos + w.index[r]) + s1;
         g[r] = greedy_of(y);
         if (!(w.leaf >> r & 1U)) {  // leaf: nothing advanced
@@ -100,7 +116,8 @@ std::vector<std::uint32_t> run_window(State& st, const sp::TreeRows& t, const sp
     return g;
 }
 
-void commit(State& st, const Window& win, const sp::PathCommit& pc) {
+template<class Key>
+void commit(State<Key>& st, const Window& win, const sp::PathCommit& pc) {
     if (pc.replay) {
         float S = st.S;
         auto taps = st.taps;
@@ -121,13 +138,12 @@ void commit(State& st, const Window& win, const sp::PathCommit& pc) {
     st.pos += pc.accepted;
 }
 
-bool same_state(const State& a, const State& b) {
+template<class Key>
+bool same_state(const State<Key>& a, const State<Key>& b) {
     if (bits(a.S) != bits(b.S) || a.pos != b.pos) return false;
     for (int i = 0; i < 3; ++i)
         if (bits(a.taps[static_cast<std::size_t>(i)]) != bits(b.taps[static_cast<std::size_t>(i)])) return false;
-    for (std::uint32_t p = 0; p < a.pos; ++p)
-        if (bits(a.kc[p]) != bits(b.kc[p])) return false;
-    return true;
+    return std::memcmp(a.kc.data(), b.kc.data(), a.pos * sizeof(Key)) == 0;
 }
 
 template <class F>
@@ -142,18 +158,19 @@ bool throws(F f) {
 
 }  // namespace
 
-int main() {
+template<class Key>
+void run_tree_fixture(const char* reader) {
     std::mt19937 rng(20261119U);
     auto draw = [&rng](std::uint32_t m) { return static_cast<std::uint32_t>(rng() % m); };  // 32-bit draw (GCC -Wconversion)
     std::uint64_t cases = 0, rows_total = 0, sib_rows = 0, sib_taken = 0, replays = 0, moves = 0;
     for (int seq = 0; seq < 60; ++seq) {
         // serial reference of the whole stream
         const std::uint32_t n_tok = 300;
-        State ref;
+        State<Key> ref;
         std::vector<std::uint32_t> ids{static_cast<std::uint32_t>(seq) % kVocab};
         for (std::uint32_t i = 0; i < n_tok + 40; ++i) ids.push_back(serial_row(ref, ids.back()));
         // speculative stream with random trees
-        State st, ser;  // ser: serial decode of the emitted tokens, advanced with the stream
+        State<Key> st, ser;  // ser: serial decode of the emitted tokens, advanced with the stream
         std::vector<std::uint32_t> out{ids[0]};
         const double p_ok = std::uniform_real_distribution<double>(0.3, 0.95)(rng);
         const double q_alt = std::uniform_real_distribution<double>(0.0, 0.9)(rng);
@@ -248,9 +265,13 @@ int main() {
         sub.depth.push_back(4);
         TW_CHECK(throws([&] { (void)sp::tree_window(sub); }), "subtree accepted");
     }
-    std::printf("tree window: %llu random tree steps (%llu rows, %llu sibling rows, %llu taken, %llu replays) == serial: PASS\n",
-                static_cast<unsigned long long>(cases), static_cast<unsigned long long>(rows_total),
+    std::printf("tree window (%s KV): %llu random tree steps (%llu rows, %llu sibling rows, %llu taken, %llu replays) == serial: PASS\n",
+                reader, static_cast<unsigned long long>(cases), static_cast<unsigned long long>(rows_total),
                 static_cast<unsigned long long>(sib_rows), static_cast<unsigned long long>(sib_taken),
                 static_cast<unsigned long long>(replays));
-    return 0;
+}
+
+int main() {
+    run_tree_fixture<float>("float");
+    run_tree_fixture<std::int8_t>("int8");
 }

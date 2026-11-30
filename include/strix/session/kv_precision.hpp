@@ -113,19 +113,26 @@ inline void set(Request& r, std::string_view value, std::string_view spelling = 
     r.spelling = std::string(spelling);
 }
 
-// `--kv VALUE` or `--kv=VALUE` at argv[i]: consumes it (advancing i over the value) and returns true.
-inline bool take(int argc, const char* const* argv, int& i, Request& r) {
-    const std::string_view a = argv[i];
-    if (a == kOption) {
-        if (i + 1 >= argc) throw RequestError("--kv requires a value (native|fp32|fp16|bf16|fp8|int8|int4|nvfp4|k8v4|nvfp4-rne)");
-        set(r, argv[++i]);
+// Use the caller's argument reader so an operand that happens to spell --kv stays an operand.
+template <class Next>
+inline bool take(std::string_view arg, const Next& next, Request& r) {
+    if (arg == kOption) {
+        set(r, next());
         return true;
     }
-    if (a.size() > kOption.size() && a.starts_with(kOption) && a[kOption.size()] == '=') {
-        set(r, a.substr(kOption.size() + 1U));
+    if (arg.starts_with("--kv=")) {
+        set(r, arg.substr(kOption.size() + 1U));
         return true;
     }
     return false;
+}
+
+// `--kv VALUE` or `--kv=VALUE` at argv[i]: consumes it (advancing i over the value) and returns true.
+inline bool take(int argc, const char* const* argv, int& i, Request& r) {
+    return take(std::string_view(argv[i]), [&] {
+        if (i + 1 >= argc) throw RequestError("--kv requires a value (native|fp32|fp16|bf16|fp8|int8|int4|nvfp4|k8v4|nvfp4-rne)");
+        return argv[++i];
+    }, r);
 }
 
 // Removes every --kv option from argv in place (argc shrinks; argv[argc] stays nullptr when it was), for an engine whose
@@ -144,6 +151,20 @@ inline Request extract(int& argc, char** argv) {
     if (out < argc) argv[out] = nullptr;
     argc = out;
     return r;
+}
+
+// The last tier word of a legacy main. A bare --profile can be a timing switch.
+inline profile::Name scan_tier(int argc, const char* const* argv) {
+    auto tier = profile::Name::standard;
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        if (arg == "--") break;
+        if (arg == "--profile" && i + 1 < argc && profile::is_name(argv[i + 1]))
+            tier = profile::parse(argv[++i]);
+        else if (arg.starts_with("--profile=") && profile::is_name(arg.substr(10U)))
+            tier = profile::parse(arg.substr(10U));
+    }
+    return tier;
 }
 
 // lever: an engine's per-phase lever (its profile cell or its own option) selected the precision; the engine reports it.
@@ -282,7 +303,7 @@ inline Resolution resolve(profile::Name tier, const Request& request, const Caps
 [[nodiscard]] inline std::string receipt_line(const Resolution& r) { return "strix-kv: " + r.json(); }
 
 inline void emit_receipt(const Resolution& r, std::FILE* receipt = stderr) {
-    std::fprintf(receipt, "%s\n", receipt_line(r).c_str());
+    std::fprintf(receipt, "%s\n%s\n", r.receipt().c_str(), receipt_line(r).c_str());
     std::fflush(receipt);
 }
 

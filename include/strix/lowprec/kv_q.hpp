@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/attention_split_plan.hpp"
+#include "strix/attn/kv_page_rows.hpp"
 #include "strix/kv_storage.hpp"
 #include "strix/lowprec/contract.hpp"
 #include "strix/numeric/f16_bits.hpp"
@@ -61,13 +62,7 @@ STRIX_KV_Q_HD inline constexpr std::size_t physical_row(const auto& args, std::s
     const auto& s = args.selection;
     if (s.map) return s.map[key];
     if (!s.pages) return key;
-    const auto position = key_position(args, key);
-    const auto page = position / s.page_rows;
-    if (page < s.first_page || page - s.first_page >= s.page_count) return s.physical_rows;
-    const auto id = s.pages[page - s.first_page];
-    if (id == UINT32_MAX) return s.physical_rows;
-    const auto row = std::uint64_t{id} * s.page_rows + position % s.page_rows;
-    return row < s.physical_rows ? static_cast<std::size_t>(row) : s.physical_rows;
+    return attn::kv_pages::row(s, key_position(args, key));
 }
 
 STRIX_KV_Q_HD inline constexpr bool key_visible(const auto& args, std::size_t query_row, std::size_t key_row) {

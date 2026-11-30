@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/engine_profile.hpp"
+#include "strix/session/kv_precision.hpp"
 
 #include <array>
 #include <cstdint>
@@ -104,6 +105,15 @@ struct Inputs {
 // prompt length and the live lane count and the stream reads its own form (the shared attention pass dispatches per
 // row), through the same resolve() call and regime the one-prompt CLI uses (runtime.cpp server_decode_bands).
 inline constexpr std::string_view dattn_form_value = "g4-dattn-f2";
+
+inline constexpr session::kv_precision::Caps kKvCaps{"gemma4", session::kv_precision::Precision::fp32,
+    session::kv_precision::bit(session::kv_precision::Precision::fp16) |
+    session::kv_precision::bit(session::kv_precision::Precision::int8), {}, {}, {}, "kv-shadow-i8g16-v1"};
+
+[[nodiscard]] session::kv_precision::Resolution resolve_kv(
+    Name tier, const session::kv_precision::Request& request, bool device);
+[[nodiscard]] std::string_view kv_decode_form(session::kv_precision::Precision precision);
+void observe_kv(session::kv_precision::Resolution& kv, const Resolution& profile);
 inline constexpr std::string_view dattn_band_text = "TURBO, gfx1151, 8,192..65,536 prompt tokens, one live request";
 // Whether a run spells the promotion key (Regime::promotion_execution): this engine's ladder rows hold a sealed promotion
 // row, or `request` (the value of STRIX_PROMOTION_KEY) is "1". Only then the run reads its pack content identity.

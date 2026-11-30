@@ -4,12 +4,13 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <span>
 #include <vector>
 
 namespace strix {
 
-enum class SamplingPolicyIdentity : std::uint8_t { legacy_v1, canonical_zero_v2 };
+enum class SamplingPolicyIdentity : std::uint8_t { legacy_v1, canonical_zero_v2, keyed_race_v3 };
 
 // Sampling identity `sampling-v1` (temperature > 0; temperature 0 is greedy and
 // never reaches this code). Over the FP32 logits of one row, in this order:
@@ -25,6 +26,8 @@ enum class SamplingPolicyIdentity : std::uint8_t { legacy_v1, canonical_zero_v2 
 //      order: token id ascending, or (w desc, id asc) when top_p < 1.
 // Draft rows use the same transform over the draft head's rows; a draft
 // vocabulary subset only restricts the support of q.
+// keyed_race_v3 uses the same support filters, then picks the maximum of (z + Gumbel(seed, position, id)).
+// Score ties go to the lowest token id. This is a separate seeded identity and requires coupled verification.
 struct TokenSamplingPolicy {
     float temperature = 0.0F;
     std::uint32_t top_k = 0;
@@ -37,7 +40,14 @@ struct TokenSamplingPolicy {
 [[nodiscard]] bool token_sampling_enabled(const TokenSamplingPolicy&) noexcept;
 // Throws unless temperature is finite in [0, 100], top_p in (0, 1], min_p in [0, 1).
 void validate_token_sampling_policy(const TokenSamplingPolicy&);
-// Non-zero identity of the transform and its parameters (seed excluded).
+
+// Shared arithmetic for full keyed rows and conservative screened intervals.
+[[nodiscard]] double token_sampling_logit_cutoff(const TokenSamplingPolicy&) noexcept;
+[[nodiscard]] inline double token_sampling_logit_offset(float logit, float maximum, float temperature) noexcept {
+    return (static_cast<double>(logit) - static_cast<double>(maximum)) / static_cast<double>(temperature);
+}
+[[nodiscard]] double keyed_token_sampling_noise(std::uint64_t seed, std::uint64_t position, std::uint32_t token);
+// Non-zero identity of the sampling policy and its parameters (seed excluded).
 [[nodiscard]] std::uint64_t token_sampling_policy_identity(const TokenSamplingPolicy&);
 // Counter-based random identity: seed, a request identity (1 = the single-request identity every sampler used
 // before request identities existed) and the policy identity.
@@ -49,7 +59,7 @@ void validate_token_sampling_policy(const TokenSamplingPolicy&);
 // False for every accepted STRIX_SAMPLING_REQUEST_IDENTITY value; throws for counter or any other value.
 [[nodiscard]] bool token_sampling_request_identity_counts();
 // Temperature of a policy whose temperature was not given: 1 when a filter (top_k > 0, top_p < 1 or min_p > 0) was
-// given, otherwise 0 (greedy): the shared serial command line's rule. An HTTP request without temperature stays greedy.
+// given, otherwise 0 (greedy): the shared serial command line's rule. HTTP has separate model and deployment defaults.
 // The filters are the float values the sampler sees: resolve after narrowing, so top_p = 0.999999999 (1.0F) is no filter.
 [[nodiscard]] constexpr float omitted_token_sampling_temperature(std::uint32_t top_k, float top_p,
                                                                  float min_p) noexcept {
@@ -66,7 +76,7 @@ void validate_token_sampling_policy(const TokenSamplingPolicy&);
 enum class SampledAcceptance : std::uint8_t {rejection = 0, coupled = 1};
 struct TokenSamplerOptions {
     SampledAcceptance acceptance = SampledAcceptance::rejection;
-    // coupled only: temperatures below this draft the first-max entry of q (top-k 1); targets always sample.
+    // Coupled CDF only: temperatures below this draft the first-max entry of q (top-k 1).
     float argmax_draft_below = 0.7F;
     std::uint64_t request_identity = 1;
     // Test-only forced rejection (gates; coupled only): in every verified window, the drafted row with this index
@@ -76,6 +86,7 @@ struct TokenSamplerOptions {
     // forced_rejection_rotate: row = (window index) mod 8 (every depth; at R8 the eighth window forces nothing).
     static constexpr std::uint32_t forced_rejection_off = UINT32_MAX, forced_rejection_rotate = UINT32_MAX - 1U;
     std::uint32_t force_reject_row = forced_rejection_off;
+    bool trace_rng = false;  // diagnostic observer; absent from the sampling policy and RNG identity
 };
 // STRIX_MTP_SAMPLED_ACCEPT=rejection|coupled (unset: `unset_acceptance`, rejection unless the entry says otherwise;
 // Qwen's command line and HTTP server both pass coupled), STRIX_MTP_SAMPLED_ARGMAX_BELOW=T (default 0.7,
@@ -169,7 +180,7 @@ struct TokenSamplerStats {
 // step or a replay after a restored window).
 class TokenSampler {
 public:
-    // Options from the environment (token_sampler_options_from_environment).
+    // Options from the environment. keyed_race_v3 defaults to coupled acceptance.
     explicit TokenSampler(TokenSamplingPolicy);
     TokenSampler(TokenSamplingPolicy,TokenSamplerOptions);
     [[nodiscard]] const TokenSamplingPolicy& policy() const noexcept {return policy_;}
@@ -178,10 +189,15 @@ public:
     [[nodiscard]] const TokenSamplingPolicy& draft_policy() const noexcept {return draft_policy_;}
     [[nodiscard]] const TokenSamplerOptions& options() const noexcept {return options_;}
     [[nodiscard]] const SpeculationRngIdentity& rng_identity() const noexcept {return rng_;}
+    [[nodiscard]] bool keyed() const noexcept {return policy_.identity==SamplingPolicyIdentity::keyed_race_v3;}
     [[nodiscard]] bool coupled() const noexcept {return options_.acceptance==SampledAcceptance::coupled;}
     [[nodiscard]] TokenDraft draft(std::span<const float> logits,std::span<const std::uint32_t> ids,
         std::uint64_t position);
     [[nodiscard]] TokenDecision decide(std::span<const float> logits,std::uint64_t position,const TokenDraft* draft);
+    // A certified subset of the full row, with its original token ids. The caller must retain the row maximum and
+    // enough of the row to preserve the full keyed winner and the filter decisions that affect it.
+    [[nodiscard]] TokenDecision decide_keyed_candidates(std::span<const float> logits,
+        std::span<const std::uint32_t> ids,std::uint64_t position,const TokenDraft* draft);
     // Rows of one verification decided in order: row r chooses the token at
     // first_position + r using drafts[r] when r < drafts.size(). Stops after
     // the first row without a draft, the first rejected row, an EOS token or
@@ -194,6 +210,8 @@ public:
     // statistics update of one decision: for a caller that computes the decision elsewhere (the device path).
     struct Uniforms {double plain = 0.0,accept = 0.0,residual = 0.0;};
     [[nodiscard]] Uniforms uniforms(std::uint64_t position,bool drafted) const;
+    // Ordered digest of issued target uniforms (position and each double's bits), when receipt tracing is on.
+    [[nodiscard]] std::optional<std::uint64_t> rng_digest() const noexcept {return rng_digest_;}
     void count(const TokenDecision& decision) noexcept;
     // Window rows decided elsewhere (the device path) follow decide_rows: begin_window() once per window, then
     // force_rejection(decision, row) on each decided row before count(). Both are no-ops unless a forced rejection
@@ -201,15 +219,18 @@ public:
     void begin_window() noexcept {++windows_;}
     void force_rejection(TokenDecision& decision,std::uint32_t row) const noexcept;
     // The same for draft(): the proposal uniform of a position (coupled: the position's plain uniform) and the
-    // draft count.
+    // draft count. The CDF uniform APIs refuse keyed_race_v3.
     [[nodiscard]] double draft_uniform(std::uint64_t position) const;
     void count_draft() noexcept {++stats_.drafts;}
 private:
+    [[nodiscard]] TokenDecision decide_keyed_uncounted(std::span<const float> logits,
+        std::span<const std::uint32_t> ids,std::uint64_t position,const TokenDraft* draft) const;
     [[nodiscard]] TokenDecision decide_uncounted(std::span<const float> logits,std::uint64_t position,const TokenDraft* draft) const;
     TokenSamplingPolicy policy_,draft_policy_;
     TokenSamplerOptions options_;
     SpeculationRngIdentity rng_;
     TokenSamplerStats stats_;
+    mutable std::optional<std::uint64_t> rng_digest_;
     std::uint64_t windows_ = 0;
 };
 

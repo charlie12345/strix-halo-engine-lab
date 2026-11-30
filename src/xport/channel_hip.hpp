@@ -6,6 +6,7 @@
 #include "row_fold.hpp"
 // Shared TP2 staging/progress engine; engine-specific wire ABI lives in Traits.
 #include "strix/dist/communicator.hpp"
+#include "strix/dist/run_ahead.hpp"
 #include "strix/pair/argmax_status.hpp"
 
 
@@ -22,6 +23,8 @@
 #include <vector>
 
 namespace strix::xport {
+
+inline constexpr std::size_t kChannelHostJobs = 256U;
 
 template<class Traits>
 struct ChannelOptions {
@@ -45,6 +48,9 @@ struct ChannelOptions {
     // Exchange row fold (row_fold.hpp): largest message a fold may be requested for; 0 = no fold slots are allocated
     // and fold_next() is refused. The fold slots are host-coherent like the default RX slots.
     std::size_t fold_capacity = 0;
+    // Host job slots for the entire admitted step, including an optional CRC seal.
+    // TX/RX payload slot ownership is still ordered on the device streams.
+    std::size_t run_ahead_jobs = 0;
     // Reads the STRIX_GLMX_* variables over these values.
     void from_env();
 };
@@ -174,12 +180,17 @@ private:
     };
     struct RxTrace { std::uint64_t sequence, kind, bytes, tx_seen_ns, wire_done_ns, rx_published_ns; };
     class CrcWorker;
-    static constexpr std::size_t kQueue = 256;
+    static constexpr std::size_t kQueue = kChannelHostJobs;
     void init();
     void release_buffers() noexcept;  // idempotent: the destructor and a failed init()
     void run();
     void process(const Job& job);
     void post(const Job& job);
+    void require_run_ahead_slot();
+    Job& job_at(std::uint64_t sequence) noexcept {
+        return run_ahead_jobs_.empty() ? jobs_[sequence % kQueue]
+                                      : run_ahead_jobs_[sequence % run_ahead_jobs_.size()];
+    }
     [[noreturn]] void fail(const std::string& why, pair::FailureReason reason = pair::FailureReason::protocol) const;
     std::byte* tx_slot(std::uint64_t sequence) const;
     std::byte* rx_slot(std::uint64_t sequence) const;
@@ -228,6 +239,8 @@ private:
     std::vector<RxTrace> rx_trace_;
     std::uint64_t folds_ = 0;  // progress thread only
     Job jobs_[kQueue];
+    std::vector<Job> run_ahead_jobs_;
+    dist::RunAheadWake run_ahead_wake_;
     std::atomic<std::uint64_t> posted_{0}, done_{0};
     std::atomic<bool> stop_{false}, sleeping_{false};
     mutable std::atomic<bool> failed_{false};

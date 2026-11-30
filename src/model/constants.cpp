@@ -2,7 +2,9 @@
 
 #include "strix/core/loop_spec.hpp"
 #include "strix/engine_profile.hpp"
-#include "strix/weight/types.hpp"
+#include "strix/profile/moe_prefill.hpp"
+#include "strix/session/ring_plan.hpp"
+#include "strix/weight/levers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -60,19 +62,7 @@ const Value& required(const Value::Table& table, std::string_view key, const std
 
 void validate_format(const Value& value, const std::string& field) {
     const auto& name = expect<std::string>(value, field, "a weight format name");
-    for (const auto& format : weight::builtin_registry().formats) {
-        const auto id = format.id.name;
-        if (name == id || name == format.wire_schema || name == weight::serialize_id(format.id)) return;
-        // The engine descriptions use the short storage names for these namespaces.
-        for (const std::string_view prefix : {"plain.", "gguf.", "image.", "nvidia."})
-            if (id.starts_with(prefix) && name == id.substr(prefix.size())) return;
-        if (name == "mxfp8" && id == "block.mxfp8.e4m3-e8m0.g32") return;
-        // Family names: the exact storage layout of the family is resolved per tensor at load.
-        for (const auto& [family, prefix] : {std::pair<std::string_view, std::string_view>{"exl3", "exl3."},
-                                             std::pair<std::string_view, std::string_view>{"iu4", "gguf.iu4_"}})
-            if (name == family && id.starts_with(prefix)) return;
-    }
-    bad_field(field, "unknown weight format '" + name + "'");
+    if (!weight::is_weight_format_name(name)) bad_field(field, "unknown weight format '" + name + "'");
 }
 
 void validate_drafter(const Value::Table& table) {
@@ -125,7 +115,11 @@ void validate_drafter(const Value::Table& table) {
             validate_format(value, field);
         } else if (key == "rollback") {
             const auto& mode = expect<std::string>(value, field, "a rollback mode");
-            if (!one_of(mode, {"position_rings", "replay"})) bad_field(field, "unknown rollback mode '" + mode + "'");
+            try {
+                (void)session::parse_rollback_mode(mode);
+            } catch (const std::invalid_argument&) {
+                bad_field(field, "unknown rollback mode '" + mode + "'");
+            }
         } else if (key == "head_screen") {
             if (expect<std::string>(value, field, "a head screen name").empty()) bad_field(field, "empty head screen name");
         }
@@ -213,6 +207,40 @@ void project_profiles(Value& value, std::string_view model, std::span<const std:
     }
 }
 
+void validate_moe_prefill(const Value& value) {
+    const std::string path = "moe.prefill_operands";
+    const auto& rows = expect<Value::Array>(value, path, "an array of operand bands");
+    if (rows.empty()) bad_field(path, "no operand bands");
+    std::vector<profile::moe_prefill::Band> seen;
+    for (const auto& entry : rows) {
+        const auto& row = expect<Value::Table>(entry, path, "a band table");
+        known_fields(row, path, {"id", "device", "operand", "first", "last"});
+        const auto text = [&](const char* key) -> const std::string& {
+            return expect<std::string>(required(row, key, path), path + "." + key, "a string");
+        };
+        const auto n = [&](const char* key) {
+            return static_cast<std::uint64_t>(count(required(row, key, path), path + "." + key, 2));
+        };
+        const auto& id = text("id");
+        const auto& device = text("device");
+        const auto operand = profile::moe_prefill::parse_operand(text("operand"));
+        const auto first = n("first");
+        const auto last = n("last");
+        if (id.empty() || id.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") != id.npos)
+            bad_field(path + ".id", "expected a lowercase promotion ID");
+        if (device.empty() || device.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_") != device.npos)
+            bad_field(path + ".device", "expected a device class");
+        if (operand == profile::moe_prefill::Operand::incumbent) bad_field(path + ".operand", "unknown operand");
+        if (last < first) bad_field(path + ".last", "upper edge precedes lower edge");
+        for (const auto& other : seen) {
+            if (other.id == id) bad_field(path + ".id", "duplicate band ID");
+            if (other.device == device && other.operand == operand && other.first <= last && first <= other.last)
+                bad_field(path, "overlapping bands of the same operand and device");
+        }
+        seen.push_back({id, device, operand, first, last});
+    }
+}
+
 void validate_and_project(model_description::ModelDescription& description, std::string_view model,
                           std::span<const std::string_view> lever_names) {
     if (const auto* drafter = description.find("drafter"))
@@ -221,6 +249,7 @@ void validate_and_project(model_description::ModelDescription& description, std:
         (void)expect<Value::Table>(*weights, "weights", "a table");
     if (const auto* formats = description.find("weights.format"))
         validate_weight_roles(expect<Value::Table>(*formats, "weights.format", "a table"));
+    if (const auto* roles = description.find("weights.role")) (void)weight::role_formats(*roles);
     if (const auto* fusion = description.find("fusion"))
         validate_fusion(expect<Value::Table>(*fusion, "fusion", "a table"));
     if (const auto* schedule = description.find("schedule"))
@@ -233,6 +262,7 @@ void validate_and_project(model_description::ModelDescription& description, std:
             bad_field("schedule.core_first", "legacy loop keys conflict with [loop]");
         (void)core::loop_spec(description);
     }
+    if (const auto* prefill = description.find("moe.prefill_operands")) validate_moe_prefill(*prefill);
     if (auto found = description.fields.find("profile"); found != description.fields.end())
         project_profiles(found->second, model, lever_names);
 }
@@ -411,6 +441,8 @@ std::string emit_constants(const model_description::ModelDescription& descriptio
     out += "// with strix/model/bind.hpp.\n";
     std::string body;
     emit_table(body, projected.fields, "");
+    if (projected.find("weights.role") && !projected.find("weights.format"))
+        body += "namespace weights { namespace format = role; }\n";
     out += "#pragma once\n\n";
     if (body.find("std::size_t") != std::string::npos) out += "#include <cstddef>\n";  // structure-of-arrays counts
     out += "#include <cstdint>\n#include <string_view>\n\n";

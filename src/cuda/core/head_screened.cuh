@@ -155,11 +155,12 @@ __global__ void __launch_bounds__(plan::kPass1Waves * 32U, 2) pass1_kernel(Plane
             float q[TileRows][8], s[TileRows];
 #pragma unroll
             for (unsigned r = 0; r < TileRows; ++r) {
-                if constexpr (Bits == 4U) {
-                    const unsigned word = *reinterpret_cast<const unsigned*>(base[r] + 4U * u);
+                if constexpr (Bits < 8U) {
+                    using Word = std::conditional_t<Bits == 2U, std::uint16_t, unsigned>;
+                    const unsigned word = *reinterpret_cast<const Word*>(base[r] + sizeof(Word) * u);
 #pragma unroll
                     for (unsigned j = 0; j < 8U; ++j)
-                        q[r][j] = static_cast<float>(static_cast<int>((word >> (4U * j)) & 15U) - 8);
+                        q[r][j] = static_cast<float>(sh::offset_binary_code(word, Bits, j));
                 } else {
                     const uint2 word = *reinterpret_cast<const uint2*>(base[r] + 8U * u);
 #pragma unroll
@@ -395,8 +396,9 @@ inline cudaError_t launch_prep(const Launch& a, cudaStream_t stream) {
 // every lane count it will launch, so no enqueue inside a capture has to).
 inline cudaError_t prepare_pass1(const Launch& a) {
     const auto p = detail::parts(a);
-    return a.plane.bits == 4U ? detail::pass1_bits<4U>(a, p, nullptr, false)
-                              : detail::pass1_bits<8U>(a, p, nullptr, false);
+    return sh::dispatch_plane_bits(a.plane.bits, [&]<unsigned Bits> {
+        return detail::pass1_bits<Bits>(a, p, nullptr, false);
+    });
 }
 
 // prepare_pass1 plus the pass-1 blocks the device holds at once for the launch's instantiation (Launch::pass1_resident;
@@ -404,14 +406,16 @@ inline cudaError_t prepare_pass1(const Launch& a) {
 inline cudaError_t prepare_pass1(const Launch& a, unsigned& resident) {
     const auto p = detail::parts(a);
     resident = 0U;
-    return a.plane.bits == 4U ? detail::pass1_bits<4U>(a, p, nullptr, false, &resident)
-                              : detail::pass1_bits<8U>(a, p, nullptr, false, &resident);
+    return sh::dispatch_plane_bits(a.plane.bits, [&]<unsigned Bits> {
+        return detail::pass1_bits<Bits>(a, p, nullptr, false, &resident);
+    });
 }
 
 inline cudaError_t launch_pass1(const Launch& a, cudaStream_t stream) {
     const auto p = detail::parts(a);
-    return a.plane.bits == 4U ? detail::pass1_bits<4U>(a, p, stream, true)
-                              : detail::pass1_bits<8U>(a, p, stream, true);
+    return sh::dispatch_plane_bits(a.plane.bits, [&]<unsigned Bits> {
+        return detail::pass1_bits<Bits>(a, p, stream, true);
+    });
 }
 
 inline cudaError_t launch_compact(const Launch& a, cudaStream_t stream) {

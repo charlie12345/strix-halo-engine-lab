@@ -67,12 +67,19 @@ inline void check_slot_decode(std::string_view who, std::span<const std::uint32_
     }
 }
 
-// One kept count per staged window, each at most the window's rows.
+// Validate every lane before the backend publishes any state. The bound can
+// be the number of decided rows when a physical owner contains padding.
+template <class Available>
+inline void check_slot_keeps(std::string_view who, std::size_t groups,
+                             std::span<const std::uint32_t> keep, Available available) {
+    if (keep.size() != groups) slot_windows_detail::refuse(who, "one kept count per staged window");
+    for (std::size_t i = 0; i < groups; ++i)
+        if (keep[i] > available(i)) slot_windows_detail::refuse(who, "kept rows past the window");
+}
+
 inline void check_slot_keeps(std::string_view who, std::span<const session::SlotRows> lanes,
                              std::span<const std::uint32_t> keep) {
-    if (keep.size() != lanes.size()) slot_windows_detail::refuse(who, "one kept count per staged window");
-    for (std::size_t i = 0; i < lanes.size(); ++i)
-        if (keep[i] > lanes[i].rows) slot_windows_detail::refuse(who, "kept rows past the window");
+    check_slot_keeps(who, lanes.size(), keep, [&](std::size_t i) { return lanes[i].rows; });
 }
 
 }  // namespace strix::serve

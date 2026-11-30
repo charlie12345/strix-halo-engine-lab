@@ -68,6 +68,9 @@ struct CycleCost {
     double lane_ms = 0;
     double draft_row_ms = 0;
     double draft_fixed_ms = 0;
+    // Warm target wall by physical rows - 1, excluding proposals. An absent
+    // entry uses the linear cost above.
+    std::span<const double> measured_verify_ms{};
 };
 
 struct LaneDemand {

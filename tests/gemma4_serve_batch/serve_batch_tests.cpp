@@ -3,9 +3,13 @@
 // mid-stream, prompts long enough for many-row prefill chunks) must return the same generated ids as each request
 // served alone with STRIX_G4_SERVE_BATCH=0.
 #include "gemma4/engine/api.hpp"
+#ifdef STRIX_G4_TEST_COHORT
+#include "gemma4/engine/cohort_service.hpp"
+#endif
 #include "gemma4/serve/tokenizer.hpp"
 
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstdlib>
 #include <iostream>
@@ -71,7 +75,7 @@ struct Backend final : e::Backend {
     // it writes carry a salt into every later hash, so any change of which rows it writes changes the outputs.
     bool same = true, grouped_prefill = false;
     std::uint32_t salt = 0;
-    std::atomic<std::uint64_t> passes{0}, max_rows{0};
+    std::atomic<std::uint64_t> passes{0}, max_rows{0}, max_streams{0};
     std::size_t chunk_rows = 16;
     std::atomic<int> fail_in{-1}; // > 0: the fail_in-th next pass fails and poisons its streams
     std::uint32_t pick(std::uint64_t h) const { return h % 37 == 0 ? stop : words[h % words.size()]; }
@@ -91,6 +95,10 @@ struct Backend final : e::Backend {
         }
         std::this_thread::sleep_for(std::chrono::microseconds(500)); // lets concurrent requests overlap
         if (plans.size() > max_rows) max_rows = plans.size();
+        unsigned streams = 0U;
+        for (const auto& row : plans) streams |= 1U << row.stream;
+        const auto live = static_cast<std::uint64_t>(std::popcount(streams));
+        if (live > max_streams) max_streams = live;
         g::ForwardResult f;
         f.rows = plans.size(); f.vocab = c.vocab; f.tap_width = 5 * c.hidden;
         f.logits.assign(f.rows * c.vocab, 0.0F); f.taps.assign(f.rows * f.tap_width, 0.5F);
@@ -167,6 +175,66 @@ public:
     void end_stream() override {}
     bool client_gone() const override { return writes >= gone_after; }
 };
+
+#ifdef STRIX_G4_TEST_COHORT
+void shared_cohort(Backend& backend, const std::shared_ptr<const g::serve::Tokenizer>& tokenizer) {
+    namespace sv = strix::serve;
+    constexpr unsigned requests = 16U;
+    e::ServePreparation settings;
+    settings.options.request.dflash = e::DraftMode::off;
+    settings.deployment_slots = 8U;
+    backend.same = false;
+    backend.salt = 0x40000000U;
+    backend.max_streams = 0;
+    std::array<Json, requests> bodies;
+    std::array<std::vector<std::uint32_t>, requests> reference;
+    std::array<Writer, requests> writers;
+    for (unsigned i = 0; i < requests; ++i) {
+        e::Request job;
+        job.prompt.assign(i == 0U ? 1U : 9U + i, backend.words[i % backend.words.size()]);
+        job.max_tokens = 12U;
+        job.stop_ids = {tokenizer->find("<eos>"), tokenizer->find("<turn|>")};
+        job.dflash = e::DraftMode::off;
+        auto ids = Json::array();
+        for (auto id : job.prompt) ids.push(std::uint64_t{id});
+        bodies[i] = Json(Json::Object{{"prompt", std::move(ids)}, {"max_tokens", std::uint64_t{job.max_tokens}},
+                                     {"return_token_ids", true}});
+        e::Coordinator solo(backend);
+        const auto lane = solo.submit(std::move(job));
+        solo.run();
+        reference[i] = solo.result(lane).ids;
+    }
+    auto service = e::make_cohort_service(settings, {std::make_shared<int>(), &backend, tokenizer, {}}, {});
+    std::thread owner([&] { service->runtime().run(); });
+    std::vector<std::thread> clients;
+    for (unsigned i = 0; i < requests; ++i)
+        clients.emplace_back([&, i] {
+            sv::HttpRequest req;
+            req.method = "POST";
+            req.path = "/v1/completions";
+            req.body = bodies[i].dump();
+            service->handle(req, writers[i]);
+        });
+    for (auto& client : clients) client.join();
+    service->runtime().shutdown();
+    owner.join();
+    for (unsigned i = 0; i < requests; ++i) {
+        if (writers[i].status != 200) throw std::runtime_error(writers[i].body);
+        const auto response = sv::parse_json(writers[i].body);
+        const auto* extension = response.find("strix");
+        CHECK(extension && extension->find("token_ids"));
+        const auto& ids = extension->find("token_ids")->as_array();
+        CHECK(ids.size() == reference[i].size());
+        for (std::size_t j = 0; j < ids.size(); ++j)
+            CHECK(ids[j].as_int() == reference[i][j]);
+    }
+    CHECK(backend.max_streams > 1U && backend.max_streams <= settings.deployment_slots);
+    std::cout << "PASS Gemma4 shared cohort: " << requests << " full ID lists match solo, measured maximum "
+              << backend.max_streams << " streams in one forward\n";
+    backend.same = true;
+    backend.salt = 0;
+}
+#endif
 struct Case {
     std::string name, body;
     bool streaming = false;
@@ -258,6 +326,9 @@ int main(int argc, char** argv) {
         backend.c.hidden = 8; backend.c.vocab = std::uint32_t(tokenizer->vocab_size()); backend.c.max_positions = 4096;
         backend.words = tokenizer->encode(" the quick brown fox jumps over a lazy dog while seven small birds sing");
         CHECK(backend.words.size() > 8);
+#ifdef STRIX_G4_TEST_COHORT
+        shared_cohort(backend, tokenizer);
+#endif
         grouped_prompt_identity(backend);
         backend.max_rows = 0;
         std::string long_text;

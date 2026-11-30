@@ -71,3 +71,12 @@ cudaError_t decode_prepared(const cuda_core::AttentionDims& dims,
 }  // namespace detail
 
 }  // namespace strix::cuda::core::attn
+
+namespace strix::cuda_core {
+
+cudaError_t flash_prepared_kv_view(const AttentionDims& dims, const PreparedBf16Flash& prepared, const float* q,
+                                  const void* keys, const void* values, std::uint32_t first, std::uint32_t rows,
+                                  float* out, const unsigned* failure, cudaStream_t stream, PreparedKvTail tail,
+                                  bool fp8);
+
+}  // namespace strix::cuda_core

@@ -148,6 +148,18 @@ struct CohortSample {
     return a;
 }
 
+// Model proposals selected by the lanes' arbiters. Each job has its own
+// speculative state and outputs. A backend may execute the jobs together.
+struct CohortChainDraft {
+    std::uint32_t lane;
+    spec::ChainDrafter& chain;
+    std::span<const std::uint32_t> prefix;
+    std::uint32_t depth;
+    std::vector<std::uint32_t>& ids;
+    double& wall_ms;
+    const spec::BlockDrafter& clock;
+};
+
 class CohortBackend {
 public:
     virtual ~CohortBackend() = default;
@@ -228,6 +240,9 @@ public:
     // True when propose_round does work (a backend keeping the default no-op returns false): a replica sends the
     // round to its peer only when the peer has a round to run.
     [[nodiscard]] virtual bool proposes_in_round() const { return false; }
+    // A backend can skip the whole round hook when every proposal is already
+    // resolved and the hook would do no work or change either rank's state.
+    [[nodiscard]] virtual bool proposal_round_is_local(std::span<const CohortProposal>) const { return false; }
     // True when propose(lane, room) runs no engine work now (its drafts are already resident, or it declines): a pure
     // query, which a replica answers on rank 0 alone. Both ranks must hold the same drafter state when it is true.
     [[nodiscard]] virtual bool proposal_is_local(std::uint32_t /*lane*/, std::uint32_t /*room*/) const { return false; }
@@ -257,6 +272,11 @@ public:
     // A finished request's committed tokens (its prompt, then its emitted ids but the last), before release(lane); the
     // backend may retain them for a later restore. Not called for refused or cancelled requests.
     virtual void capture(std::uint32_t lane, std::span<const std::uint32_t> committed);
+    // Optional resident checkpoint. The payload holds the mutable state at
+    // rows; any borrowed append-only planes must survive until lane reuse.
+    [[nodiscard]] virtual std::uint64_t lane_checkpoint_bytes(std::uint32_t, std::uint64_t) { return 0U; }
+    [[nodiscard]] virtual std::vector<std::uint8_t> capture_lane_checkpoint(std::uint32_t, std::uint64_t) { return {}; }
+    virtual bool restore_lane_checkpoint(std::uint32_t, std::uint64_t, std::span<const std::uint8_t>) { return false; }
     // Grouped prompt service: N short prompts that are ready together share ONE pass (serve::plan_prefill_group).
     // capacity: the backend's limits for a group pass (members < 2 = no grouping, the default).
     // route_class: the backend's route class of a prompt of `rows` run alone (R1: a group carries one class).
@@ -357,6 +377,8 @@ public:
                                                                       std::uint64_t /*position*/) {
         return {};
     }
+    // Execute all offered model jobs synchronously. The default runs each chain on its own.
+    virtual void draft_chains(std::span<const CohortChainDraft> jobs);
     // The engine's speculator data (arbiter windows, hybrid, chain seeds, clock) and cost seeds (verify walls, chain
     // survival). Never change emitted ids. Default: none.
     virtual void tune_lane_speculation(spec::BlockConfig& /*config*/) const {}
@@ -410,6 +432,11 @@ public:
     [[nodiscard]] virtual std::uint64_t resident_prefix_rows(std::uint32_t, const CohortRequest&) const noexcept { return 0; }
     [[nodiscard]] virtual std::uint64_t restored_reply_rows(std::uint32_t) const noexcept { return 0; }
     virtual void forget_resident(std::uint32_t) noexcept {}
+    // Tie-break equal prefix lengths on idle lanes. Zero preserves lane order.
+    [[nodiscard]] virtual unsigned idle_lane_priority(std::uint32_t) const noexcept { return 0U; }
+    // A prefill piece just committed these rows, before first-token publication.
+    virtual void prefill_checkpoint(std::uint32_t, const CohortRequest&,
+                                    std::span<const std::uint32_t>) noexcept {}
     // Before the lane's first prompt row (after bind_lane): rows of `request.prompt` restored into `lane`, at most
     // prompt.size() - 1 (0 = none: the lane prefills from row 0). Throws = the request fails at admission.
     virtual std::uint64_t admit(std::uint32_t lane, const CohortRequest& request) = 0;
@@ -603,6 +630,9 @@ struct CohortConfig {
         // run the active arm and are not samples. Scheduling only: every emitted id is the target's greedy choice.
         bool select_by_live = false;
         spec::ArmSelectorConfig selector{};
+        // Put the lanes' greedy offers in one physical verify when the backend
+        // advertises mixed windows. The ordinary arm keeps one row per lane.
+        bool batch_verify = false;
     } lane_speculation;
     // Round drafting chosen per regime from measured cost (default on; enabled = false is the off switch). The verify
     // of a drafted round costs more than its plain step, and how much depends on the decoding lanes: a dense target
@@ -636,7 +666,8 @@ struct CohortConfig {
     CohortLaneHome* lane_home = nullptr;
     // Owner-thread diagnostic sink. The callback receives no token IDs and failures in it are isolated.
     std::function<void(const CohortTimelineEvent&)> timeline = {};
-    // For a backend whose packed draft rounds use a distinct forward path.
+    // Price no-rider packed draft rounds by physical rows and context. Those rounds use the full
+    // admitted draft room instead of max_draft_by_live. Other rounds keep their ordinary budget.
     bool price_mixed_rows = false;
 };
 

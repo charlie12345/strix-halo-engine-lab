@@ -35,7 +35,7 @@ std::uint64_t Txn::candidate(const InstanceLayout& piece, const SlotEntry& store
     const auto start = piece.slot_offset(slot_);
     const auto committed = (stored.base - start) / piece.row_stride;
     std::uint64_t next = 1U + row % 2U;
-    if (piece.rollback == Rollback::snapshot) next = std::uint64_t{row} + 1U;
+    if (per_row_checkpoints(piece.rollback)) next = std::uint64_t{row} + 1U;
     else if (piece.checkpoint_interval && (row + 1U) % piece.checkpoint_interval == 0)
         next = 3U + row / piece.checkpoint_interval;
     return start + ((committed + next) % piece.rows) * piece.row_stride;

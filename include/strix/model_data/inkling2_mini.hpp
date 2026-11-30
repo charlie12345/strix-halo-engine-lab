@@ -63,6 +63,12 @@ inline constexpr std::int64_t max_draft_by_live[] = {7, 2};
 namespace probe_loss {
 inline constexpr double cuda = 0x1.eb851eb851eb8p-7 /* 0.015 */;
 } // namespace probe_loss
+namespace verify_bytes {
+inline constexpr double expert_gb = 0x1.39eb22113bab7p-8 /* 0.004790016 */;
+inline constexpr double fixed_gb = 0x1.2cccccccccccdp+1 /* 2.35 */;
+inline constexpr std::int64_t moe_layers = 48;
+inline constexpr double per_row_gb = 0x1.9c511dc3a41dfp-3 /* 0.201326592 */;
+} // namespace verify_bytes
 } // namespace policy
 } // namespace drafter
 namespace fusion {
@@ -71,6 +77,9 @@ inline constexpr std::string_view groups[] = {"qkv", "conv4.clip.kv_append"};
 namespace head {
 inline constexpr double softcap = 0x1.ep+4 /* 30 */;
 } // namespace head
+namespace kv {
+inline constexpr bool cuda_fp8_turbo_default = false;
+} // namespace kv
 namespace loop {
 inline constexpr std::string_view exit_rule = "fixed";
 inline constexpr std::int64_t first = 6;
@@ -82,9 +91,16 @@ inline constexpr std::int64_t passes_max = 3;
 inline constexpr std::int64_t passes_native = 3;
 } // namespace loop
 namespace moe {
+inline constexpr std::int64_t expert_tile_capacities[] = {16, 32, 48};
 inline constexpr double gate_softcap = 0x1p+2 /* 4 */;
 inline constexpr std::int64_t grouped_decode_min_slots = 16;
 inline constexpr std::int64_t mxfp8_first = 20;
+namespace route_prune {
+inline constexpr std::int64_t end_visit = 42;
+inline constexpr std::int64_t first_visit = 30;
+inline constexpr std::int64_t keep = 6;
+inline constexpr bool renorm = true;
+} // namespace route_prune
 inline constexpr double route_scale = 0x1p+3 /* 8 */;
 inline constexpr double up_softcap = 0x1.9p+4 /* 25 */;
 } // namespace moe
@@ -116,10 +132,7 @@ namespace fast {
 inline constexpr std::string_view levers = "fast";
 } // namespace fast
 namespace turbo {
-namespace hip {
 inline constexpr std::string_view levers = "turbo";
-} // namespace hip
-inline constexpr std::string_view levers = "fast";
 } // namespace turbo
 } // namespace presets
 namespace quality {
@@ -133,17 +146,26 @@ inline constexpr double tau = 0x1p+0 /* 1 */;
 inline constexpr double tau_branch = 0x1p-2 /* 0.25 */;
 } // namespace adaptive
 } // namespace quality
+namespace sampling {
+inline constexpr double temperature = 0x1p+0 /* 1 */;
+} // namespace sampling
 namespace schedule {
 inline constexpr std::int64_t residual_block_layers = 6;
 } // namespace schedule
 inline constexpr std::string_view schema = "strix-model/v1";
 namespace weights {
-namespace format {
+namespace role {
 inline constexpr std::string_view attention = "bf16";
 inline constexpr std::string_view dense = "bf16";
-inline constexpr std::string_view experts[] = {"nvfp4", "mxfp8"};
+inline constexpr std::string_view experts[] = {"nvfp4", "mxfp8", "strix.sp3"};
 inline constexpr std::string_view head = "bf16";
-} // namespace format
+} // namespace role
+namespace sp4_decode {
+inline constexpr std::string_view cuda_arithmetic = "sp4t-bf16-mma1-v1";
+inline constexpr std::string_view file = "inkling2-mini-sp4t-attn.lowbit-pack";
+inline constexpr std::string_view identity = "ede1ecc1ceb47a15013bb3b2364060a38311766a32c7a89f1f2b920ee44be5ef";
+} // namespace sp4_decode
 } // namespace weights
+namespace weights { namespace format = role; }
 
 } // namespace strix::model_data::inkling2_mini

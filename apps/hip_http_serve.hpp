@@ -124,6 +124,8 @@ public:
         request.cache_retention = job.cache_retention;
         request.prompt = job.prompt;
         request.stable_prefix = job.stable_prefix;
+        request.prefix_intermediate_limit = job.prefix_intermediate_limit;
+        request.message_starts = job.message_starts;
         request.max_tokens = job.max_tokens;
         request.stop_tokens = job.stop_tokens;
         request.ngram_draft = job.ngram_draft;
@@ -322,6 +324,7 @@ inline MtpDecodeServe make_http_serve(const Options& options, std::string engine
         serve::ApiConfig config;
         config.deployment = deployment;
         config.model_id = options.http_model_id;
+        config.prefix_mark_block = options.prefix_cache_host_bytes ? 1U : 0U;
         config.http_slots = options.http_batch ? options.http_batch : 1U;
         config.default_max_tokens = options.http_default_max_tokens;
         config.api_key = read_http_api_key(options.http_api_key_file);
@@ -451,12 +454,14 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
         }
     };
     auto table = std::make_shared<ConstraintTable>();
-    HipMtpCohortBackend backend(runner, static_cast<std::uint32_t>(options.context_tokens),
+    const bool wide_verify = !options.baseline && strix::envcfg::flag("STRIX_SERVE_WIDE_VERIFY", false);
+    HipMtpCohortBackend backend(runner, static_cast<std::uint32_t>(options.context_tokens), wide_verify,
                                 [table](std::uint64_t id) { return table->find(id); });
     serve::CohortConfig cohort;
     cohort.context_draft = false;                  // the lanes draft on the device (MTP), never the host n-gram drafter
     cohort.max_draft = HipMtpCohortBackend::kOwnerRows - 1U;
-    cohort.max_draft_by_live = HipMtpCohortBackend::draft_rows_by_live(static_cast<std::uint32_t>(runner.slots_capacity));
+    cohort.max_draft_by_live = HipMtpCohortBackend::draft_rows_by_live(
+        static_cast<std::uint32_t>(runner.slots_capacity), wide_verify);
     cohort.prompt_slice = static_cast<std::uint32_t>(options.context_tokens);  // one tiled prompt run per request
     cohort.prompt_share = 0;
     cohort.forward_prompts = false;
@@ -526,14 +531,15 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
     config.engine_logit_transforms = transforms_on;
     config.engine_routes = {};
     const auto extra = config.capabilities_extra;
-    config.capabilities_extra = [extra](serve::Json& out) {
+    config.capabilities_extra = [extra, wide_verify](serve::Json& out) {
         if (extra) extra(out);
         out.set("scheduler", "cohort");
+        out.set("wide_verify", wide_verify);
     };
     serve::ApiService api(config, tokenizer, queue, options.context_tokens, samples);
     QwenHttpService service(options, api, session.runtime(), false, runner.slots(), [&] { return failed.load(); });
-    std::fprintf(stderr, "http serve route: cohort (shared multi-request decoder; --serve-route %s)\n",
-                 std::string(options.serve_route).c_str());
+    std::fprintf(stderr, "http serve route: cohort (shared multi-request decoder; --serve-route %s, wide_verify=%s)\n",
+                 std::string(options.serve_route).c_str(), wide_verify ? "on" : "off");
     run_http_service(options, service, before_listen, scoped);
 }
 
@@ -548,6 +554,7 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
         warm_up_batch_runner(runner, options);
         serve::ApiConfig config;
         config.model_id = options.http_model_id;
+        config.prefix_mark_block = options.prefix_cache_host_bytes ? 1U : 0U;
         config.http_slots = options.http_batch ? options.http_batch : 1U;
         config.default_max_tokens = options.http_default_max_tokens;
         config.api_key = read_http_api_key(options.http_api_key_file);
@@ -645,6 +652,8 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
             request.cache_retention = job.cache_retention;
             request.prompt = job.prompt;
             request.stable_prefix = job.stable_prefix;
+            request.prefix_intermediate_limit = job.prefix_intermediate_limit;
+            request.message_starts = job.message_starts;
             request.max_tokens = job.max_tokens;
             request.stop_tokens = job.stop_tokens;
             request.on_tokens = callbacks.tokens;
@@ -671,7 +680,8 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
                 sampling = "sampling-v1";
             }
             const auto prompt_tokens = job.prompt.size();
-            request.on_finish = [finish=callbacks.finish, prompt_tokens, sampling, profile=options.product_profile](const MtpServeResult& result) {
+            request.on_finish = [finish=callbacks.finish, prompt_tokens, sampling, sampler=request.sampler,
+                                 profile=options.product_profile](const MtpServeResult& result) {
                 serve::GenerationStats stats;
                 stats.engine_extra.emplace_back("profile", profile.json());
                 add_prefill_stats(stats);
@@ -707,6 +717,8 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
                 if(!result.prompt_state_digest.empty()) stats.engine_extra.push_back({"prompt_state_digest","\""+result.prompt_state_digest+"\""});
                 stats.finish = result.finish;
                 stats.sampling = sampling;
+                if (sampler && sampler->rng_digest())
+                    stats.engine_extra.emplace_back("sampling_receipt", serve::job_sampling_receipt(*sampler));
                 if (result.finish == "execution_failure") stats.error_status = 500;
                 finish(std::move(stats), result.error);
             };

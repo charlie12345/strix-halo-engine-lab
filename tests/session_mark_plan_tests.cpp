@@ -6,16 +6,20 @@
 //    restore rule as the CUDA Qwen cache (longest checkpoint whose prefix and boundary token match, at most n - 2);
 //    restored tokens per request with and without the root mark.
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <stdexcept>
 #include <iterator>
+#include <limits>
 #include <string>
 #include <vector>
 
 #include "strix/cuda/qwen_prefix_plan.hpp"
 #include "strix/session/mark_plan.hpp"
+#include "strix/serve/message_starts.hpp"
+#include "strix/serve/prefix_mark_options.hpp"
 
 namespace {
 
@@ -197,6 +201,76 @@ void sibling_replay() {
     }
 }
 
+void bounded_marks() {
+    constexpr std::uint64_t k = 1024;
+    auto r = request(165 * k, 0, 256, 16 * k, 12 * k + 1);
+    const auto end = 165 * k - 256;
+    const std::array<std::uint64_t, 4> joiners{96 * k, 96 * k, 0, end + 256};
+    r.joiners = joiners;
+    r.max_intermediate = 0;
+    check(strix::session::plan_marks(r) == Marks{12 * k, 96 * k, end}, "165K limit 0: root, joiner and end");
+    r.max_intermediate = 2;
+    check(strix::session::plan_marks(r) == Marks{12 * k, 64 * k, 96 * k, 128 * k, end},
+          "165K limit 2: deepest distinct ladder rungs plus mandatory cuts");
+    r.restored = 64 * k;
+    check(strix::session::plan_marks(r) == Marks{96 * k, 128 * k, end}, "restored rungs cannot consume slots");
+    r.joiners = {}; // the waiter cancelled before capture
+    check(strix::session::plan_marks(r) == Marks{128 * k, end}, "cancelled joiner no longer requires a mark");
+    r = request(std::numeric_limits<std::uint64_t>::max(), 0, 1, std::uint64_t{1} << 63, 0);
+    const auto huge = r.tokens - r.tail;
+    check(strix::session::plan_marks(r) == Marks{r.stride, huge}, "grid iteration handles the last uint64 rung");
+    r.max_intermediate = 2;
+    check(strix::session::plan_marks(r) == Marks{r.stride, huge}, "bounded ladder cannot overflow");
+}
+
+void message_rewind() {
+    using strix::serve::message_start;
+    const strix::serve::MessageStartIdentity identity{"fixture-v1", "conversation"};
+    const auto encode = [](std::string_view text) {
+        std::vector<std::uint32_t> ids;
+        for (std::size_t i = 0; i < text.size(); ++i) {
+            if (text.substr(i).starts_with("ab")) { ids.push_back(1000); ++i; }
+            else if (i == 0 && text.substr(i).starts_with("xy")) { ids.push_back(2000); ++i; }
+            else ids.push_back(static_cast<unsigned char>(text[i]));
+        }
+        return ids;
+    };
+    check(!message_start("!ab!", encode("!ab!"), "!a", identity, identity, encode), "token straddles the byte edge");
+    check(!message_start("!xy!", encode("!xy!"), "!", identity, identity, encode), "independent suffix changes IDs");
+    check(!message_start("!xy!", encode("!xy!"), "#", identity, identity, encode), "prefix bytes differ");
+    const std::string_view text = "rootheld|ask A|reply A|ask B|";
+    const auto prompt = encode(text);
+    const auto cut = message_start(text, prompt, "rootheld", identity, identity, encode);
+    check(cut == 8, "independent halves match an exact aligned cut");
+    check(!message_start(text, prompt, "rootheld", identity, {"fixture-v2", "conversation"}, encode), "template mismatch");
+    check(!message_start(text, prompt, "rootheld", identity, {"fixture-v1", "other"}, encode), "salt mismatch");
+    auto r = request(prompt.size(), 0, 4, 4, 0);
+    const std::array<std::uint32_t, 1> starts{*cut};
+    r.message_starts = starts;
+    r.max_intermediate = 1;
+    const auto marks = strix::session::plan_marks(r);
+    check(marks == Marks{8, 24}, "message rewind shares the intermediate cap");
+    Store store;
+    for (const auto p : marks) store.capture(prompt, p);
+    const auto rotated = encode("rootheld|ask B|reply B|ask C|");
+    check(store.restore(rotated) == 8, "rotating the window restores the common committed rows");
+    const auto changed_edge = encode("rootheld!ask B|reply B|ask C|");
+    check(store.restore(changed_edge) == 0, "changed lookahead token refuses restore");
+    const auto moved = encode("held|ask B|reply B|ask C|");
+    check(store.restore(moved) == 0, "rotating the leading bytes does not rebase a cached snapshot");
+}
+
+void option_parsing() {
+    using strix::serve::parse_prefix_intermediate_limit;
+    check(parse_prefix_intermediate_limit("0") == 0 && parse_prefix_intermediate_limit("2") == 2, "zero is an explicit limit");
+    for (const auto bad : {"", "-1", "2x", "18446744073709551616"}) {
+        bool threw = false;
+        try { (void)parse_prefix_intermediate_limit(bad); }
+        catch (const std::invalid_argument&) { threw = true; }
+        check(threw, "invalid intermediate limit");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -204,6 +278,9 @@ int main() {
         no_root_equals_reference();
         plan_properties();
         sibling_replay();
+        bounded_marks();
+        message_rewind();
+        option_parsing();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "session mark plan tests FAILED: %s\n", e.what());
         return 1;

@@ -2066,7 +2066,7 @@ int main(int argc, char** argv) {
     const auto cut_args = cut_arguments(argc, argv);
     const bool print_config = strix::minimax::defaults::print_or_apply("rank", argc, argv);
     const auto kv = strix::minimax::defaults::rank_kv_resolution(kv_request, strix::envcfg::text);
-    std::fprintf(stderr, "%s\n", kvp::receipt_line(kv).c_str());
+    kvp::emit_receipt(kv);
     if (print_config) {
         std::printf("%s", cut_args.config.lines.c_str()); return 0;
     }

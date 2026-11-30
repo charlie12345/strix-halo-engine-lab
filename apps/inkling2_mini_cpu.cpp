@@ -110,6 +110,7 @@ int main(int argc, char** argv) {
     }
     try {
         auto options = cli::parse(argc, argv, family);
+        strix::session::kv_precision::emit_receipt(options.kv);
 #if defined(STRIX_INKLING2_MEDIA)
         family.media = cli::mini_media_opener(options.tier, std::cerr);  // image recipe: this run's resolution
 #endif

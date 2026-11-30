@@ -30,6 +30,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <type_traits>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -149,11 +150,12 @@ __device__ __forceinline__ void pass1_body(PlaneView plane, const float* x, scre
             const float4 x0 = *reinterpret_cast<const float4*>(xs + 8U * u);
             const float4 x1 = *reinterpret_cast<const float4*>(xs + 8U * u + 4U);
             const float xv[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
-            if constexpr (Bits == 4U) {
-                const unsigned word = *reinterpret_cast<const unsigned*>(base + 4U * u);
+            if constexpr (Bits < 8U) {
+                using Word = std::conditional_t<Bits == 2U, std::uint16_t, unsigned>;
+                const unsigned word = *reinterpret_cast<const Word*>(base + sizeof(Word) * u);
 #pragma unroll
                 for (unsigned j = 0; j < 8U; ++j)
-                    inner = __fmaf_rn(static_cast<float>(static_cast<int>((word >> (4U * j)) & 15U) - 8), xv[j], inner);
+                    inner = __fmaf_rn(static_cast<float>(screened_head::offset_binary_code(word, Bits, j)), xv[j], inner);
             } else {
                 const uint2 word = *reinterpret_cast<const uint2*>(base + 8U * u);
 #pragma unroll
@@ -277,22 +279,16 @@ inline hipError_t enqueue_screened_greedy(const PlaneView& plane, const screened
     auto* y = reinterpret_cast<float*>(scratch + layout.y);
     prep_kernel<<<1, 256, 0, stream>>>(x, head.width, bound, plane.max_amplitude, state);
     const std::size_t lds = std::size_t{head.width} * sizeof(float);
-    if (unimodal) {
-        if (plane.bits == 4U)
-            pass1_unimodal_kernel<4U><<<grids.pass1, kPass1Waves * 32U, lds, stream>>>(plane, x, bound, state, upper,
-                                                                                      *unimodal);
-        else
-            pass1_unimodal_kernel<8U><<<grids.pass1, kPass1Waves * 32U, lds, stream>>>(plane, x, bound, state, upper,
-                                                                                      *unimodal);
-        compact_g_kernel<<<grids.compact, kCompactThreads, 0, stream>>>(upper, head.rows, capacity, state, ids);
-    } else {
-        if (plane.bits == 4U)
-            pass1_kernel<4U><<<grids.pass1, kPass1Waves * 32U, lds, stream>>>(plane, x, bound, state, upper);
-        else
-            pass1_kernel<8U><<<grids.pass1, kPass1Waves * 32U, lds, stream>>>(plane, x, bound, state, upper);
-        compact_kernel<<<grids.compact, kCompactThreads, 0, stream>>>(upper, head.rows, head.softcap, capacity, state,
-                                                                       ids);
-    }
+    screened_head::dispatch_plane_bits(plane.bits, [&]<unsigned Bits> {
+        if (unimodal) {
+            pass1_unimodal_kernel<Bits><<<grids.pass1, kPass1Waves * 32U, lds, stream>>>(plane, x, bound, state, upper,
+                                                                                        *unimodal);
+            compact_g_kernel<<<grids.compact, kCompactThreads, 0, stream>>>(upper, head.rows, capacity, state, ids);
+        } else {
+            pass1_kernel<Bits><<<grids.pass1, kPass1Waves * 32U, lds, stream>>>(plane, x, bound, state, upper);
+            compact_kernel<<<grids.compact, kCompactThreads, 0, stream>>>(upper, head.rows, head.softcap, capacity, state, ids);
+        }
+    });
     const dense_linear::View view{reinterpret_cast<const std::uint8_t*>(head.weights), head.width, head.rows,
                                   std::size_t{head.width} * sizeof(std::uint16_t)};
     dense_linear::mapped_rows_kernel<weight_decode::Format::bf16><<<grids.pass2, 128, 0, stream>>>(
@@ -358,10 +354,11 @@ __device__ __forceinline__ void pass1_lanes_body(PlaneView plane, const float* x
         for (unsigned l = 0; l < Lanes; ++l) acc[l] = 0.0F;
         for (unsigned u = lane; u < units; u += 32U) {
             float q[8];
-            if constexpr (Bits == 4U) {
-                const unsigned word = *reinterpret_cast<const unsigned*>(base + 4U * u);
+            if constexpr (Bits < 8U) {
+                using Word = std::conditional_t<Bits == 2U, std::uint16_t, unsigned>;
+                const unsigned word = *reinterpret_cast<const Word*>(base + sizeof(Word) * u);
 #pragma unroll
-                for (unsigned j = 0; j < 8U; ++j) q[j] = static_cast<float>(static_cast<int>((word >> (4U * j)) & 15U) - 8);
+                for (unsigned j = 0; j < 8U; ++j) q[j] = static_cast<float>(screened_head::offset_binary_code(word, Bits, j));
             } else {
                 const uint2 word = *reinterpret_cast<const uint2*>(base + 8U * u);
 #pragma unroll
@@ -465,18 +462,14 @@ inline hipError_t enqueue_screened_greedy_lanes(const screened_head_plan::Launch
         const std::size_t lds = std::size_t{a.head.width} * sizeof(float);
         for (unsigned l = 0; l < a.lanes; ++l) {
             float* lane_upper = upper + std::size_t{l} * layout.upper_stride;
-            if (unimodal && a.plane.bits == 4U)
-                pass1_unimodal_kernel<4U><<<a.grids.pass1, kPass1Waves * 32U, lds, stream>>>(
-                    a.plane, lane_x(l), a.bound, state + l, lane_upper, *unimodal);
-            else if (unimodal)
-                pass1_unimodal_kernel<8U><<<a.grids.pass1, kPass1Waves * 32U, lds, stream>>>(
-                    a.plane, lane_x(l), a.bound, state + l, lane_upper, *unimodal);
-            else if (a.plane.bits == 4U)
-                pass1_kernel<4U><<<a.grids.pass1, kPass1Waves * 32U, lds, stream>>>(a.plane, lane_x(l), a.bound,
-                                                                                   state + l, lane_upper);
-            else
-                pass1_kernel<8U><<<a.grids.pass1, kPass1Waves * 32U, lds, stream>>>(a.plane, lane_x(l), a.bound,
-                                                                                   state + l, lane_upper);
+            screened_head::dispatch_plane_bits(a.plane.bits, [&]<unsigned Bits> {
+                if (unimodal)
+                    pass1_unimodal_kernel<Bits><<<a.grids.pass1, kPass1Waves * 32U, lds, stream>>>(
+                        a.plane, lane_x(l), a.bound, state + l, lane_upper, *unimodal);
+                else
+                    pass1_kernel<Bits><<<a.grids.pass1, kPass1Waves * 32U, lds, stream>>>(
+                        a.plane, lane_x(l), a.bound, state + l, lane_upper);
+            });
         }
     } else {
         // The same waves in flight as the one-row launch: grids.pass1 blocks of kPass1Waves -> blocks of kLanesWaves.
@@ -492,23 +485,17 @@ inline hipError_t enqueue_screened_greedy_lanes(const screened_head_plan::Launch
             kernel<<<grid, kLanesWaves * 32U, lds, stream>>>(a.plane, a.x, a.lanes, a.x_stride, a.bound, state, upper,
                                                              stride, *unimodal);
         };
-        if (unimodal && a.plane.bits == 4U) {
-            if (per == 2U) run_unimodal(pass1_lanes_unimodal_kernel<4U, 2U>);
-            else if (per == 4U) run_unimodal(pass1_lanes_unimodal_kernel<4U, 4U>);
-            else run_unimodal(pass1_lanes_unimodal_kernel<4U, 8U>);
-        } else if (unimodal) {
-            if (per == 2U) run_unimodal(pass1_lanes_unimodal_kernel<8U, 2U>);
-            else if (per == 4U) run_unimodal(pass1_lanes_unimodal_kernel<8U, 4U>);
-            else run_unimodal(pass1_lanes_unimodal_kernel<8U, 8U>);
-        } else if (a.plane.bits == 4U) {
-            if (per == 2U) run(pass1_lanes_kernel<4U, 2U>);
-            else if (per == 4U) run(pass1_lanes_kernel<4U, 4U>);
-            else run(pass1_lanes_kernel<4U, 8U>);
-        } else {
-            if (per == 2U) run(pass1_lanes_kernel<8U, 2U>);
-            else if (per == 4U) run(pass1_lanes_kernel<8U, 4U>);
-            else run(pass1_lanes_kernel<8U, 8U>);
-        }
+        screened_head::dispatch_plane_bits(a.plane.bits, [&]<unsigned Bits> {
+            if (unimodal) {
+                if (per == 2U) run_unimodal(pass1_lanes_unimodal_kernel<Bits, 2U>);
+                else if (per == 4U) run_unimodal(pass1_lanes_unimodal_kernel<Bits, 4U>);
+                else run_unimodal(pass1_lanes_unimodal_kernel<Bits, 8U>);
+            } else {
+                if (per == 2U) run(pass1_lanes_kernel<Bits, 2U>);
+                else if (per == 4U) run(pass1_lanes_kernel<Bits, 4U>);
+                else run(pass1_lanes_kernel<Bits, 8U>);
+            }
+        });
     }
     const dense_linear::View view{reinterpret_cast<const std::uint8_t*>(a.head.weights), a.head.width, a.head.rows,
                                   std::size_t{a.head.width} * sizeof(std::uint16_t)};

@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -35,5 +36,10 @@ CohortCliResult run_cohort_cli(CohortSession& session, GenerationQueue& queue, c
                                const std::function<std::shared_ptr<const CohortTurn>(const std::string&)>& turn);
 
 [[nodiscard]] std::vector<std::uint32_t> read_token_file(const std::string& path);
+
+// Execute one greedy request with the service's queue and scheduler before
+// starting any listener. The receipt contains the full generated token IDs.
+[[nodiscard]] Json run_token_cli(SessionRuntime&, GenerationQueue&, const std::string& prompt,
+                                 std::uint32_t generate, std::span<const std::uint32_t> stops);
 
 } // namespace strix::serve

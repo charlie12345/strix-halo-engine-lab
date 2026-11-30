@@ -1,5 +1,5 @@
 #include "strix/spec/verify/draft_verify_runner.hpp"
-#include "strix/spec/verify/linear_verify_step.hpp"
+#include "strix/exec/verify_program.hpp"
 
 #include "strix/spec/verify/greedy_prefix.hpp"
 
@@ -18,13 +18,12 @@ constexpr auto max_position = std::numeric_limits<std::uint32_t>::max();
 VerifyWindowPlan::VerifyWindowPlan(const RingPlan& ring, exec::ProgramKey target_key) {
     if (target_key.graph_id != 0 || target_key.tree || target_key.sampled)
         throw std::invalid_argument("draft verify requires a linear greedy target key");
-    target_key.phase = exec::Phase::verify;
     for (std::uint32_t width = 1; width <= max_width && width <= ring.max_window(); width *= 2) {
         widths_.push_back(width);
-        target_key.rows = width;
+        auto key = exec::verify_program_key(target_key, width);
         for (std::size_t bucket = 1; bucket <= spec::context_bins; ++bucket) {
-            target_key.ctx_bucket = static_cast<std::uint8_t>(bucket);
-            keys_.push_back(target_key);
+            key.ctx_bucket = static_cast<std::uint8_t>(bucket);
+            keys_.push_back(key);
         }
     }
 }
@@ -51,9 +50,8 @@ exec::StepBlock VerifyWindowPlan::describe(std::uint32_t width, std::uint64_t fr
 
     std::array<std::uint32_t, max_width> ids{anchor};
     std::ranges::copy(drafts, ids.begin() + 1);
-    const LinearVerifyWindow window{width, static_cast<std::uint32_t>(frontier), slot, 0U,
-                                    LinearVerifyRows::exclusive_pending};
-    return linear_verify_step(window, std::span(ids).first(drafts.size() + 1U));
+    return exec::verify_program_step(key(width, frontier), std::span(ids).first(drafts.size() + 1U),
+                                     static_cast<std::uint32_t>(frontier), slot, LinearVerifyRows::exclusive_pending);
 }
 
 namespace detail {

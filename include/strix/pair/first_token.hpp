@@ -139,7 +139,7 @@ struct PrefillRelayResult {
         PrefillRelayResult out;
         out.prefill = prefill_two_stage(placement, prompt, spec.prefill_rows, identity, link, prefill_ops,
                                         std::move(pipe_options), std::move(staging),
-                                        "pair prefill relay: prefill pipe failed", tail_rows);
+                                        "pair prefill relay: prefill pipe failed", tail_rows, relay.checksum);
         const auto token = placement.head() ? ops.top() : 0U;
         if (token >= spec.vocab) throw std::runtime_error("pair prefill relay: first token is out of vocabulary");
         const Link channel{

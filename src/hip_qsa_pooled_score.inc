@@ -85,3 +85,33 @@ __global__ __launch_bounds__(256) void block_score_pooled_decode_maxima_kernel(Q
     std::uint32_t scored_blocks, std::uint32_t head_dim, float* maxima) {
     block_score_pooled_rows_body<1U, 1U, Key, true>(views, pooled_keys, scored_blocks, head_dim, maxima);
 }
+
+// The shared tile uses the incumbent's ordered four-head reduce-scatter.
+struct QsaDecodeScoreReduce {
+    __device__ __forceinline__ void operator()(float (&heads)[4], unsigned lane) const {
+        qsa_scatter<4U, 0U>(heads, lane);
+    }
+};
+inline bool qsa_decode_score_tile_enabled() {
+    static const bool enabled = strix::envcfg::flag("STRIX_QSA_DECODE_SCORE_TILE", false);
+    return enabled;
+}
+template <unsigned Rows, class Key>
+bool launch_qsa_decode_score_tile(QsaRowsScoreViews<Rows> views, const Key* keys, unsigned blocks,
+                                  unsigned dim, hipStream_t stream, float* maxima = nullptr) {
+    namespace idx = strix::attn_core::idx;
+    if (blocks == 0U) return true;
+    const dim3 grid(idx::decode_tiles(blocks)), threads(idx::kDecodeWaves * 32U);
+    const auto launch = [&]<bool Maxima>() {
+        static const bool admitted = strix::core::hip_tile_resources<
+            idx::decode_score_tile_kernel<Rows, 4U, Key, Maxima, QsaDecodeScoreReduce, QsaRowsScoreViews<Rows>>>(
+                "qsa-decode-score-tile", 16U * 1024U);
+        if (!admitted) return false;
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout,
+            HIP_KERNEL_NAME(idx::decode_score_tile_kernel<Rows, 4U, Key, Maxima, QsaDecodeScoreReduce, QsaRowsScoreViews<Rows>>),
+            grid, threads, 0, stream, views, keys, blocks, dim, maxima);
+        return true;
+    };
+    if constexpr (Rows == 1U) if (maxima) return launch.template operator()<true>();
+    return launch.template operator()<false>();
+}

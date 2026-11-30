@@ -11,6 +11,7 @@
 // Arithmetic identity "grouped-nvfp4-w4a4-f32-v1": per (row, output) the exact E2M1 x E4M3 products are summed in FP32 by the
 // tensor core over 64-input blocks in ascending order (order inside a block not specified by the ISA, deterministic for one
 // plan), then y = acc * (outer_scale * rs[row]) with IEEE single rounding. Bits differ from the BF16 tile: FAST class only.
+#include "core/mxfp8_quant.hpp"
 #include "moe_core/grouped_microscaled_rows.hpp"
 #include "moe_core/nvfp4_act_rule.hpp"
 
@@ -66,13 +67,24 @@ constexpr bool valid_tile(Tile tile) {
 // sums q1 W + q2 W in one K sweep (each stored weight fragment is loaded once and feeds both terms' MMAs): same instruction,
 // same stored weights, K/128 pipeline stages.
 enum class Activations : std::uint8_t {
-    bf16, nvfp4, nvfp4_mse, nvfp4_mse_gate_up, nvfp4_mse_r2_gate_up, nvfp4_mse_r2, nvfp4_r2, iu4_rot
+    bf16, nvfp4, nvfp4_mse, nvfp4_mse_gate_up, nvfp4_mse_r2_gate_up, nvfp4_mse_r2, nvfp4_r2, iu4_rot, mxfp8, mxfp8_r2
 };
+// The prompt policy can pair the MXFP8 trait with the qualified NVFP4 r2
+// class. Resolve the actual operand class once for each bank.
+constexpr bool uses_mxfp8(Activations a) { return a == Activations::mxfp8 || a == Activations::mxfp8_r2; }
+constexpr Activations for_weight_format(Activations a, packed::MatrixFormat format) {
+    if (!uses_mxfp8(a)) return a;
+    if (format == packed::MatrixFormat::mxfp8) return Activations::mxfp8;
+    return a == Activations::mxfp8_r2 ? Activations::nvfp4_r2 : Activations::bf16;
+}
+
 using ScaleRule = nvfp4_act::ScaleRule;
 inline constexpr unsigned kMaxTerms = 2U;
-constexpr bool w4a4_gate_up(Activations a) { return a != Activations::bf16 && a != Activations::iu4_rot; }
+constexpr bool w4a4_gate_up(Activations a) {
+    return a != Activations::bf16 && a != Activations::iu4_rot && !uses_mxfp8(a);
+}
 constexpr bool w4a4_down(Activations a) {
-    return a != Activations::bf16 && a != Activations::nvfp4_mse_gate_up && a != Activations::iu4_rot;
+    return w4a4_gate_up(a) && a != Activations::nvfp4_mse_gate_up;
 }
 constexpr ScaleRule scale_rule(Activations a) {
     return a == Activations::nvfp4 || a == Activations::nvfp4_r2 ? ScaleRule::nearest : ScaleRule::mse;
@@ -85,7 +97,9 @@ constexpr const char* identity(Activations a) {
     return a == Activations::bf16 ? "bf16" : a == Activations::nvfp4 ? "nvfp4-nearest@1"
          : a == Activations::nvfp4_mse ? "nvfp4-mse@1" : a == Activations::nvfp4_mse_gate_up ? "nvfp4-mse-gate-up@1"
          : a == Activations::nvfp4_mse_r2_gate_up ? "nvfp4-mse-r2-gate-up@1" : a == Activations::nvfp4_mse_r2 ? "nvfp4-mse-r2@1"
-         : a == Activations::nvfp4_r2 ? "nvfp4-r2@1" : "iu4a4-rot@1";
+         : a == Activations::nvfp4_r2 ? "nvfp4-r2@1"
+         : a == Activations::mxfp8 ? "grouped-mxfp8-w8a8-f32-fused@1"
+         : a == Activations::mxfp8_r2 ? "grouped-mxfp8-w8a8-f32-fused+nvfp4-r2@1" : "iu4a4-rot@1";
 }
 
 enum class Leg : std::uint8_t { gate_up, down };
@@ -127,7 +141,8 @@ constexpr Tile resolve_tile(const TileRegime& regime, std::uint64_t incumbent_ns
     return best;
 }
 
-// NVFP4 image of assignment rows (device addresses). Row a holds assignment a of the plan.
+// Canonical activation planes (device addresses). Row a holds assignment
+// a or token a. MXFP8 uses one byte per value and one UE8M0 byte per 32 values.
 struct Image {
     std::uint8_t* codes{};
     std::uint8_t* scales{};
@@ -164,6 +179,38 @@ inline Image make_image(std::uint8_t* base, std::size_t rows, unsigned width, un
             terms * (width / kGroup)};
 }
 
+// MXFP8 gate-up reads the token image while it writes the disjoint down
+// image. Gate and up accumulators cover paired channel groups. Each completed
+// block of 32 channels is softcapped, BF16-rounded and encoded in the store.
+inline constexpr unsigned kMxGroup = core::mxfp8_quant::kBlock;
+inline constexpr unsigned kMxStageInputs = 64U;
+constexpr ImageLayout mxfp8_layout(std::size_t rows, unsigned width) {
+    ImageLayout l{};
+    l.scales = align_up(rows * width, 256U);
+    l.bytes = align_up(l.scales + rows * (width / kMxGroup), 256U);
+    return l;
+}
+inline Image make_mxfp8_image(std::uint8_t* base, std::size_t rows, unsigned width) {
+    const auto l = mxfp8_layout(rows, width);
+    return {base, base + l.scales, nullptr, width, width / kMxGroup};
+}
+constexpr std::size_t mxfp8_image_bytes(std::size_t tokens, std::size_t assignments,
+                                        unsigned hidden, unsigned intermediate) {
+    return mxfp8_layout(tokens, hidden).bytes + mxfp8_layout(assignments, intermediate).bytes;
+}
+
+inline bool fits_mxfp8_image(const Image& image, unsigned width) {
+    return width >= kInputBlock && width % kInputBlock == 0U && image.codes && image.scales &&
+           image.code_row >= width && image.code_row % 16U == 0U &&
+           image.scale_row >= width / kMxGroup && image.scale_row % 4U == 0U &&
+           reinterpret_cast<std::uintptr_t>(image.codes) % 16U == 0U &&
+           reinterpret_cast<std::uintptr_t>(image.scales) % 4U == 0U;
+}
+
+inline bool fits_mxfp8_matrix(const packed::PackedMatrix& w, unsigned inputs, unsigned outputs) {
+    return grouped_microscaled::fits_small_matrix(w, inputs, outputs) && outputs % kTileOutputs == 0U;
+}
+
 // A grouped projection over the plan's tiles whose input rows are taken from `input`: tile t reads image rows
 // first + r, first = (tiles[t].input - row_base) / tiles[t].input_row (the tile's BF16 address is used as an index only and is
 // never dereferenced). With row_index, tile row first + r reads image row row_index[first + r] instead: a token image (one
@@ -177,6 +224,8 @@ struct Args {
     const std::uint32_t* row_index{};  // optional
     unsigned terms{1U};
     Tile tile{};
+    // Optional W8A8 gate-up epilogue. The output row uses assignment order.
+    Image activated{};
 };
 
 // Quantiser launch: dst row a = quantise(source row (index ? index[a] : a)), rows x width.
@@ -213,6 +262,18 @@ inline bool fits(const Args& args) {
            args.tiles.max_tile_rows <= kMaxTileRows &&
            valid_terms(args.terms) && args.tiles.inputs <= ~0U / args.terms &&
            fits_image(args.input, args.tiles.inputs * args.terms);
+}
+
+inline bool fits_mxfp8(const Args& args) {
+    const auto& tiles = args.tiles;
+    if (!grouped_microscaled::fits_args(tiles, kInputBlock, kTileOutputs) || !args.row_base ||
+        tiles.max_tile_rows > kMaxTileRows || args.terms != 1U || !fits_mxfp8_image(args.input, tiles.inputs))
+        return false;
+    if (!args.activated.codes) return !args.activated.scales;
+    return args.activated.codes != args.input.codes &&
+           fits_mxfp8_image(args.activated, tiles.outputs / 2U) &&
+           std::isfinite(tiles.gate_cap) && tiles.gate_cap > 0.F &&
+           std::isfinite(tiles.up_cap) && tiles.up_cap > 0.F;
 }
 
 // Admission of one tile: an NVFP4 matrix whose code and scale rows start on 16- / 8-byte boundaries (stage copies of 64 code

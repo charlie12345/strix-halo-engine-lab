@@ -339,6 +339,7 @@ int main(int argc, char** argv) try {
     if (pf_bench) opt.max_positions = std::max(opt.max_positions, pf_bench + 64U);
     opt.quiet = true;
     q::apply_prefill_flags(pfl, q::HipEngine::max_rows(), opt);
+    opt.prefill_liveness = strix::envcfg::flag("STRIX_QWEN35_PREFILL_LIVENESS", false);
     auto E = q::HipEngine::from_gguf(model, opt);
     std::printf("prefill windows: %u rows, %s\n", E->prefill_rows(),
                 E->prefill_rows() <= 16U ? "exact (16-row)" : opt.wide_exact ? "exact (wide, bitwise to 16-row)" : "FAST (dense wide class)");

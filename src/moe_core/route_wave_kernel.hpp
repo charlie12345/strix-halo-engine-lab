@@ -22,6 +22,7 @@
 #include "strix/moe/combine.hpp"
 #include <hip/hip_runtime.h>
 #else
+#include "cuda/core/common.cuh"
 #include "strix/exec/descriptor.hpp"
 #include <cuda_runtime.h>
 #endif
@@ -355,21 +356,27 @@ hipError_t enqueue_route_wave_grid(const float* logits, const float* bias, std::
 }
 
 #else
-template <class Policy, class Math, class Traits>
+template <class Policy, class Math, class Traits, bool Pdl>
 __global__ __launch_bounds__(kCheckedRouteRowsPerBlock * 32U) void route_wave_policy_entry(
     const float* logits, const float* bias, std::uint32_t* ids, float* w, unsigned* status, unsigned rows) {
     static_assert(Traits::checked_status);
+    if constexpr (Pdl) {
+        const unsigned offset = threadIdx.x * 32U;  // one lead per 128-byte line
+        if (offset < Policy::value.experts) cuda_core::prefetch_l2(bias + offset);
+        (void)cuda_core::pdl_wait();
+        cuda_core::pdl_trigger();
+    }
     route_wave_body<Policy::value, Math, Traits>(logits, bias, ids, w, status, rows);
 }
 
-template <class Policy, class Math, class Traits>
+template <class Policy, class Math, class Traits, bool Pdl = false>
 cudaError_t enqueue_route_wave(const float* logits, const float* bias, std::uint32_t* ids, float* w,
                                unsigned* status, unsigned rows, cudaStream_t stream) {
     static_assert(moe::validate(Policy::value) == nullptr, "route_wave_kernel: invalid policy");
     if (rows == 0U) return cudaSuccess;
     if (!logits || !bias || !ids || !w || !status || rows > 0x7fffffffU) return cudaErrorInvalidValue;
     const auto shape = checked_route_launch(rows);
-    route_wave_policy_entry<Policy, Math, Traits><<<shape.template grid<dim3>(), shape.template block<dim3>(), shape.shared_bytes, stream>>>(logits, bias, ids, w, status,
+    route_wave_policy_entry<Policy, Math, Traits, Pdl><<<shape.template grid<dim3>(), shape.template block<dim3>(), shape.shared_bytes, stream>>>(logits, bias, ids, w, status,
                                                                                       rows);
     return cudaGetLastError();
 }

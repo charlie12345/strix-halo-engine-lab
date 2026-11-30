@@ -203,6 +203,7 @@ struct CallCtx {
     strix::pair::ProducerPublish publish_tail{};
     void (*split_mid)(void*) = nullptr;
     void* split_mid_ctx = nullptr;
+    unsigned flag_stride = 0;  // drafter: per-row flags when several slots share DSA
 };
 
 // ---------------------------------------------------------------- seams
@@ -294,6 +295,9 @@ public:
     using MergeRow = spec::MergeRow;
     using MergeCtl = spec::MergeCtl;
     virtual void merge(MergeRow* rows, unsigned n, MergeCtl& ctl, hipStream_t s);
+    // One packed drafter result, with an independent control word per slot.
+    virtual void merge_batch(std::span<MergeRow> rows, std::span<MergeCtl> controls,
+                             std::span<const unsigned> ends, hipStream_t s);
 };
 // Prefill of one layer over a chunk of rows of ONE slot at consecutive positions. Default: row-by-row decode order
 // (the --reference identity). A chunked implementation must reproduce it bit for bit or carry a declared deviation.
@@ -510,6 +514,8 @@ public:
         std::span<const std::uint32_t> tokens;
         std::uint64_t pos;
     };
+    // In slot order; each input hidden slice comes from the trunk or the
+    // window's own resident MTP rows. The returned confidence is per window.
     std::vector<MtpOut> mtp_batch(std::span<const MtpWindow> windows, std::span<Exchange::MergeCtl> controls);
     [[nodiscard]] const float* mtp_hidden() const;
     // The same h' rows of the last mtp() call of `slot`, kept per slot ([<= 8][4096] device) until that slot's next

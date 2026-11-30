@@ -34,6 +34,8 @@
 #include "moe_core/expert_rows_plan.hpp"
 #include "moe_core/route_wave_kernel.hpp"
 #include "moe_core/route_wave_split.hpp"
+#include "moe_core/slot_owner_join.hpp"
+#include "xport/tp_rows_join_hip.hpp"
 #include "ops/glu/glu_device.hpp"
 #include "ops/norm/rms_bf16_rows.hpp"
 #include "strix/ernie/engine.hpp"
@@ -160,21 +162,42 @@ private:
     std::vector<std::pair<void*, std::size_t>> owned_;
 };
 
+// Two-rank tensor-parallel share of an FFN (ERNIE pair TP decode; nullptr = the one-rank layer, unchanged). Routed experts
+// kept by id [first, end) (pair::experts::Residency; the slots of the other experts run the zero stand-in at table index
+// kExperts and are replaced by the peer's rows: moe_core/slot_owner_join.hpp); the shared / dense GLU by intermediate rows
+// and fc2 / down by output rows (the owner's Weights row windows); halves joined by the shared row join. Bitwise the
+// one-rank layer: every kept row is a row of the one-rank launch, the combine reads all slots in the one-rank order.
+struct FfnTp {
+    static constexpr unsigned kRows = 16U, kActMax = 16384U;  // rows per TP step; widest joined GLU activation
+    xport::tp_rows_join::RowsJoin* join = nullptr;
+    std::uint32_t first = 0, end = 0;          // kept expert ids
+    std::uint32_t* local_ids = nullptr;        // [kRows * kFfnTopK]
+    float *eo = nullptr, *act = nullptr;       // joined slot rows [kRows * kFfnTopK][kFfnLatent], activation [kRows][kActMax]
+    float* standin = nullptr;                  // zero expert image (one per owner, every layer's table index kExperts)
+};
+
 class FfnLayer {
 public:
     static constexpr unsigned kTopK = kFfnTopK, kExperts = kFfnExperts, kLatent = kFfnLatent, kHidden = kFfnHidden,
                               kExpertWidth = kFfnExpertWidth;
 
     // `scratch` (shared by the layers of the owner, which run one at a time) must outlive the layer; its rows() is the chunk size.
-    FfnLayer(Weights& w, unsigned layer, FfnScratch& scratch, float route_scale = 1.0F, bool prefill_iu4 = false)
-        : FfnLayer(w, target_layer_prefix(layer), layer_has_moe(layer), scratch, route_scale, prefill_iu4) {
+    FfnLayer(Weights& w, unsigned layer, FfnScratch& scratch, float route_scale = 1.0F, const FfnTp* tp = nullptr,
+             bool prefill_iu4 = false)
+        : FfnLayer(w, target_layer_prefix(layer), layer_has_moe(layer), scratch, route_scale, tp, prefill_iu4) {
         layer_ = layer;
         if (prefill_iu4)
-            std::fprintf(stderr, "ernie routed prefill prepared on layer %u: %s\n", layer, moe_core::grouped_row_iu4::kIdentity);
+            std::fprintf(stderr, "ernie routed prefill prepared on layer %u: %s
+", layer, moe_core::grouped_row_iu4::kIdentity);
     }
     // The same branch bound to the tensors under `prefix` ("model.layers.L." or the drafter's "model.mtp.I.").
-    FfnLayer(Weights& w, const std::string& prefix, bool moe, FfnScratch& scratch, float route_scale = 1.0F, bool prefill_iu4 = false)
-        : sc_(&scratch), moe_(moe), grouped_experts_(w.grouped_experts()) {
+    // tp: the two-rank tensor-parallel share (nullptr = one rank). prefill_iu4: the opt-in low-bit routed prefill
+    // pilot, one-rank layers only.
+    FfnLayer(Weights& w, const std::string& prefix, bool moe, FfnScratch& scratch, float route_scale = 1.0F,
+             const FfnTp* tp = nullptr, bool prefill_iu4 = false)
+        : sc_(&scratch), tp_(tp), moe_(moe), grouped_experts_(w.grouped_experts() && tp == nullptr) {
+        if (prefill_iu4 && tp != nullptr)
+            throw std::invalid_argument("ernie ffn: the low-bit routed prefill pilot runs on one-rank layers only (not with --tp)");
         const auto t0 = std::chrono::steady_clock::now();
         if (!moe_) {
             dense_ = Triple{&w.matrix(prefix + "mlp.gate_proj.weight"), &w.matrix(prefix + "mlp.up_proj.weight"),
@@ -193,12 +216,18 @@ public:
             constexpr std::array projections{names::routed_gate, names::routed_up, names::routed_down};
             std::array<std::vector<const std::uint8_t*>, projections.size()> bases;
             for (auto& base : bases) base.reserve(kExperts);
+            bool first_image = true;
             for (unsigned e = 0; e < kExperts; ++e) {
+                if (tp_ && (e < tp_->first || e >= tp_->end)) {  // kept by the peer: never loaded here
+                    for (auto& base : bases) base.push_back(nullptr);
+                    continue;
+                }
                 const auto expert = std::string(p).append(names::experts_prefix) + std::to_string(e) + ".";
                 for (std::size_t k = 0; k < projections.size(); ++k) {
                     const auto name = std::string(expert).append(projections[k]);
                     const auto& m = w.matrix(name);
-                    if (k == 0U && e == 0U) {
+                    if (k == 0U && first_image) {
+                        first_image = false;
                         expert_format_ = m.format;
                         expert_row_bytes_ = m.view.row_bytes;
                         if (expert_format_ != wd::Format::mxfp4_b32 && expert_format_ != wd::Format::sp2_b32)
@@ -215,6 +244,14 @@ public:
             if (bias_.size() != kExperts || gain_.size() != kExperts) throw std::runtime_error("ERNIE ffn: router vectors");
             bias_dev_ = static_cast<const float*>(upload(bias_.data(), kExperts * sizeof(float)));
             gain_dev_ = static_cast<const float*>(upload(gain_.data(), kExperts * sizeof(float)));
+            if (tp_) {  // table index kExperts = the zero stand-in; the peer's experts point at it too (never stored)
+                if (tp_->standin == nullptr || first_image) throw std::runtime_error("ERNIE ffn TP: stand-in / kept experts");
+                for (auto& base : bases) {
+                    for (auto& b : base)
+                        if (b == nullptr) b = reinterpret_cast<const std::uint8_t*>(tp_->standin);
+                    base.push_back(reinterpret_cast<const std::uint8_t*>(tp_->standin));
+                }
+            }
             for (std::size_t k = 0; k < bases.size(); ++k)
                 table_[k] = static_cast<const std::uint8_t* const*>(upload(bases[k].data(), bases[k].size() * sizeof(bases[k][0])));
             const auto& norm = w.tensor(p + "latent_norm.weight");
@@ -278,7 +315,7 @@ public:
             // 128 rows, 8.8 at 2048: its expert tiles loop over a capped grid). The sweep's per-row bits do not depend on
             // the chunk, so EXACT is unchanged by either size.
             const bool grouped = grouped_route(rows) != moe_core::grouped_row_iu4::Route::sweep;
-            const unsigned step = grouped ? sc_->rows() : std::min(sc_->rows(), kSweepChunk);
+            const unsigned step = tp_ ? FfnTp::kRows : grouped ? sc_->rows() : std::min(sc_->rows(), kSweepChunk);
             for (unsigned first = 0; first < rows; first += step) {
                 const unsigned n = std::min(step, rows - first);
                 const auto status = chunk(x + std::size_t{first} * kHidden, n, out + std::size_t{first} * kHidden, stream);
@@ -391,7 +428,95 @@ private:
         return moe_core::grouped_row_image::launch<Which>(args, s);
     }
 
+    static hipError_t situ(const float* g, const float* u, std::size_t count, float* a, hipStream_t s) {
+        ops::glu::launch_softcapped_swiglu<moe::declared_math::DeclaredGluMath, ops::glu::Round::bf16>(
+            g, u, count, model::nearest_float(data::moe::activation_situ_beta),
+            model::nearest_float(data::moe::activation_situ_linear_beta), a, s);
+        return hipGetLastError();
+    }
+
+    // chunk() as this rank's share (FfnTp): the same steps and stores on this rank's halves, joined. Dense layer: GLU by
+    // intermediate rows -> join -> down by output rows -> join. MoE: fc1 + router replicated; the expert launches over all
+    // slots (peer's experts on the zero stand-in) with the shared GLU activation half in the same wire message; slot rows
+    // kept by owner; combine, latent norm replicated; fc2 + shared down by output rows; sum; join.
+    hipError_t chunk_tp(const float* x, unsigned n, float* out, hipStream_t s) {
+        FfnScratch& sc = *sc_;
+        auto& join = *tp_->join;
+        if (n > FfnTp::kRows) return hipErrorInvalidValue;
+        if (!moe_) {
+            step_begin(clock_, Step::ffn_post, s);
+            const unsigned half = width_, outs = dense_.w2->view.outputs;
+            if (std::size_t{half} * 2U > FfnTp::kActMax || dense_.w2->view.inputs != 2U * half) return hipErrorInvalidValue;
+            if (auto st = linear<true>(*dense_.w1, x, sc.dense_g, n, s); st != hipSuccess) return st;
+            if (auto st = linear<true>(*dense_.w3, x, sc.dense_u, n, s); st != hipSuccess) return st;
+            if (auto st = situ(sc.dense_g, sc.dense_u, std::size_t{n} * half, join.begin(std::size_t{n} * half), s); st != hipSuccess)
+                return st;
+            join.join_into(n, half, tp_->act, s);
+            if (auto st = linear<true>(*dense_.w2, tp_->act, join.begin(std::size_t{n} * outs), n, s); st != hipSuccess) return st;
+            join.join_into(n, outs, out, s);
+            step_end(clock_, s);
+            return hipGetLastError();
+        }
+        step_begin(clock_, Step::ffn_pre, s);
+        if (auto st = linear<true>(*fc1_, x, sc.latent, n, s); st != hipSuccess) return st;
+        if (auto st = linear<false>(*gate_sel_, x, sc.logits_sel, n, s); st != hipSuccess) return st;
+        if (auto st = linear<false>(*gate_mix_, x, sc.logits_mix, n, s); st != hipSuccess) return st;
+        if (auto st = moe_core::enqueue_route_wave_split_summed<kFfnRoute, RouteMath, true>(
+                sc.logits_sel, sc.logits_mix, bias_dev_, gain_dev_, renorm_floor(), policy_.scale, sc.ids, sc.weights, n, s);
+            st != hipSuccess) return st;
+        last_n_ = n;
+        const unsigned slots = n * kTopK;
+        if (auto st = moe_core::slot_owner::local_ids(sc.ids, tp_->local_ids, slots, tp_->first, tp_->end, kExperts, s);
+            st != hipSuccess) return st;
+        step_end(clock_, s);
+        step_begin(clock_, Step::experts, s);
+        const unsigned shared_half = shared_.w1->view.outputs, outs = fc2_->view.outputs;
+        if (std::size_t{shared_half} * 2U > FfnTp::kActMax || shared_.w2->view.inputs != 2U * shared_half ||
+            shared_.w2->view.outputs != outs)
+            return hipErrorInvalidValue;
+        const std::size_t count = std::size_t{slots} * kLatent + std::size_t{n} * shared_half;
+        float* mine = join.begin(count);
+        const dl::ExpertRows up{{table_[0], table_[1]}, {sc.eg, sc.eu}, kLatent, kExpertWidth, kTopK, kTopK, 2U, expert_row_bytes_, {}};
+        if (auto st = dl::enqueue_routed_rows<true>(expert_format_, up, 0U, 0U, slots, tp_->local_ids, sc.latent, s); st != hipSuccess)
+            return st;
+        if (auto st = situ(sc.eg, sc.eu, std::size_t{slots} * kExpertWidth, sc.ea, s); st != hipSuccess) return st;
+        const dl::ExpertRows down{{table_[2], nullptr}, {mine, nullptr}, kExpertWidth, kLatent, 1U, kTopK, 1U, expert_row_bytes_, {}};
+        if (auto st = dl::enqueue_routed_rows<true>(expert_format_, down, 0U, 0U, slots, tp_->local_ids, sc.ea, s); st != hipSuccess)
+            return st;
+        step_end(clock_, s);
+        step_begin(clock_, Step::ffn_post, s);
+        if (auto st = linear<true>(*shared_.w1, x, sc.sg, n, s); st != hipSuccess) return st;
+        if (auto st = linear<true>(*shared_.w3, x, sc.su, n, s); st != hipSuccess) return st;
+        if (auto st = situ(sc.sg, sc.su, std::size_t{n} * shared_half, mine + std::size_t{slots} * kLatent, s); st != hipSuccess)
+            return st;
+        const float* wire = join.swap(s);
+        const unsigned rank = join.rank();
+        if (auto st = moe_core::slot_owner::join(sc.ids, wire + rank * count, wire + (1U - rank) * count, tp_->eo, slots, kLatent,
+                                                 tp_->first, tp_->end, s);
+            st != hipSuccess) return st;
+        const std::size_t pitch = std::size_t{shared_half} * sizeof(float);
+        for (unsigned k = 0; k < 2U; ++k)
+            if (auto st = hipMemcpy2DAsync(tp_->act + std::size_t{k} * shared_half, 2U * pitch,
+                                           wire + k * count + std::size_t{slots} * kLatent, pitch, pitch, n, hipMemcpyDeviceToDevice, s);
+                st != hipSuccess) return st;
+        moe_core::enqueue_combine<moe::CombineForm::f32_steps_bf16, kTopK, kLatent>(sc.weights, tp_->eo, nullptr, sc.mixture, n, s);
+        if (auto st = hipGetLastError(); st != hipSuccess) return st;
+        const ops::norm::Bf16RmsRows norm{sc.mixture, latent_norm_, sc.normed, n, kLatent, kLatent, kLatent};
+        if (auto st = ops::norm::enqueue_rms_bf16_rows<ops::norm::Bf16DeclaredSqrtTraits>(norm, kEps, ops::norm::RmsRowsReduction::parallel, s);
+            st != hipSuccess) return st;
+        if (auto st = linear<true>(*fc2_, sc.normed, sc.up, n, s); st != hipSuccess) return st;
+        if (auto st = linear<true>(*shared_.w2, tp_->act, sc.sd, n, s); st != hipSuccess) return st;
+        if (outs != kHidden / 2U) return hipErrorInvalidValue;
+        moe_core::enqueue_combine<moe::CombineForm::bf16_steps, 1U, kHidden / 2U>(nullptr, sc.up, sc.sd,
+                                                                                 join.begin(std::size_t{n} * outs), n, s);
+        if (auto st = hipGetLastError(); st != hipSuccess) return st;
+        join.join_into(n, outs, out, s);
+        step_end(clock_, s);
+        return hipGetLastError();
+    }
+
     hipError_t chunk(const float* x, unsigned n, float* out, hipStream_t s) {
+        if (tp_) return chunk_tp(x, n, out, s);
         FfnScratch& sc = *sc_;
         if (!moe_) {  // dense layer: the whole GLU is ffn_post
             step_begin(clock_, Step::ffn_post, s);
@@ -520,6 +645,7 @@ private:
     std::optional<unsigned> layer_;
     std::array<moe_core::grouped_iu4a4::ExpertImage, 3> iu4_{};
     FfnScratch* sc_;
+    const FfnTp* tp_ = nullptr;  // two-rank share (nullptr = the one-rank layer)
     StepClock* clock_ = nullptr;
     bool moe_, grouped_experts_;
     double load_seconds_ = 0.0;

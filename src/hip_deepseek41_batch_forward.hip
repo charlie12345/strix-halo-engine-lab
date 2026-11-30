@@ -10,6 +10,7 @@
 #include "strix/deepseek41_attention_host.hpp"
 #include "strix/deepseek41_plan.hpp"
 #include "strix/dist/communicator_hip.hpp"
+#include "strix/dist/run_ahead.hpp"
 #include "hip_ds41_staged_ready.hpp"
 #include "hip_ds41_carry_restore.hpp"
 #include "xport/ds41_adapter.hpp"
@@ -35,6 +36,7 @@
 #include "hip_ds41_prepared_load.hpp"
 
 #include "core/hip_range_weight_loader.hpp"
+#include "exec/hip_run_ahead.hpp"
 #include "core/tp_join_sum.hpp"
 #include <hip/hip_runtime.h>
 
@@ -620,6 +622,10 @@ struct BatchForward::Impl {
     // plain TP step runs on a Channel that leases the communicator's transport for the step (release_transport at the
     // step start, drain at its end). The two never progress the transport together (as the prefill lease, prefill.hip).
     bool decode_xport = false;
+    std::optional<exec::HipRunAhead> run_ahead;
+    std::optional<exec::HipHostReady> run_ahead_engram;
+    Pinned<float> run_ahead_logits;
+    bool run_ahead_reported = false;
     std::unique_ptr<prefill_xport::Exchange> decode_channel;  // created at the first channel step (transport released)
     prefill_xport::Runtime decode_runtime;
     std::unique_ptr<prefill_xport::Communicator> decode_wire;
@@ -1248,6 +1254,12 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
         if (channel || m.decode_xport)
             std::fprintf(stderr, "ds41 decode xport: requested=%s effective=%s\n", ds41::decode_xport_name(channel),
                          ds41::decode_xport_name(m.decode_xport));
+        if (m.decode_xport && dist::hip_run_ahead_enabled()) {
+            m.run_ahead.emplace();
+            if (m.engram_async && m.engram_reader && (!m.engram_from_lead || options.rank == 0U))
+                m.run_ahead_engram.emplace();
+            if (!m.logits_host.empty()) m.run_ahead_logits = Pinned<float>(m.logits_host.size());
+        }
     }
     load_seconds_ = seconds_since(t_load);
 }
@@ -1796,6 +1808,27 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
         opt.stream = st;
         opt.capacity = std::size_t{1} << 20U;  // >= 16 rows x hidden x 4 and every Engram piece; larger messages are chunked
         opt.depth = 4;                         // two layers of o_b + half-sum exchanges in flight
+        if (m.run_ahead) {
+            const auto frames = [&](std::size_t bytes) { return bytes / opt.capacity + (bytes % opt.capacity != 0U); };
+            const auto hidden = std::size_t{W} * H * sizeof(float);
+            const auto head = std::size_t{W} * V * sizeof(float);
+            // Count submitted wire jobs, including chunks, independently of the device payload rings.
+            opt.run_ahead_jobs = 1U;  // the deferred CRC seal
+            for (const auto& instruction : m.plan.steps) {
+                switch (instruction.op) {
+                case Op::engram:
+                    opt.run_ahead_jobs += frames(std::size_t{W} * m.model.engram.rows_per_token() * 264U) +
+                                          frames(hidden * (hc + 1U));
+                    break;
+                case Op::o_b: opt.run_ahead_jobs += frames(hidden) + ob_split(H); break;
+                case Op::shared_expert: opt.run_ahead_jobs += frames(std::size_t{W} * I * sizeof(float)) + 1U; break;
+                case Op::combine: opt.run_ahead_jobs += frames(hidden); break;
+                case Op::head: opt.run_ahead_jobs += W + frames(head); break;
+                case Op::argmax: opt.run_ahead_jobs += 2U + frames(head); break;
+                default: break;
+                }
+            }
+        }
         m.decode_channel = std::make_unique<prefill_xport::Exchange>(m.options.communicator->transport(), opt);
         m.decode_wire = std::make_unique<prefill_xport::Communicator>(m.options.communicator, m.decode_channel.get(), m.decode_runtime);
     }
@@ -1809,6 +1842,8 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
         for (auto& event : m.trace_events.events) check(hipEventCreate(&event), "batch trace event");
     }
     auto* tr = m.trace.get();
+    const bool run_ahead_step = channel_step && m.run_ahead && !tr && !m.options.layer_timing && sampled_rows == 0U;
+    auto* const logit_reply = run_ahead_step ? m.run_ahead_logits.p : m.logits_host.data();
     if (tr) tr->begin(R);
     const double comm_at_start = m.comm_seconds();
     stats_ = BatchStepStats{};
@@ -1854,7 +1889,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
     // engram_io is declared last: on unwinding it joins the reads before the requests and promises they use go away.
     const bool engram_async = m.engram_async && m.engram_reader && engram_in_range > engram_first;
     std::vector<std::vector<ds41::EngramRowRequest>> layer_requests(engram_async ? engram_in_range : 0U);
-    std::vector<std::promise<void>> engram_ready(layer_requests.size());
+    std::vector<std::promise<void>> engram_ready(run_ahead_step ? 0U : layer_requests.size());
     std::vector<std::future<void>> engram_wait;
     double engram_read_seconds = 0.0;
     std::future<void> engram_io;
@@ -1862,15 +1897,16 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
     const bool rows_from_lead = engram_peer_rows && m.options.rank != 0U;  // this rank takes rank 0's rows
     if (engram_async) {
         for (std::uint32_t li = 0; li < engram_in_range; ++li) {
-            engram_wait.push_back(engram_ready[li].get_future());
-            if (li < engram_first) {  // a TAIL step never runs the layers before its range
-                engram_ready[li].set_value();
-                continue;
+            if (!run_ahead_step) {
+                engram_wait.push_back(engram_ready[li].get_future());
+                if (li < engram_first) engram_ready[li].set_value();
             }
+            if (li < engram_first) continue;  // a TAIL step never runs the layers before its range
             for (std::uint32_t r = 0; r < R; ++r)
                 for (std::uint32_t k = 0; k < cols; ++k)
                     layer_requests[li].push_back({li, engram_rows[(std::size_t{r} * engram_layers + li) * cols + k]});
         }
+        if (!rows_from_lead && run_ahead_step) m.run_ahead_engram->publish(0U);
         if (!rows_from_lead) engram_io = std::async(std::launch::async, [&] {
             const auto t0 = std::chrono::steady_clock::now();
             std::uint32_t li = engram_first;
@@ -1878,9 +1914,24 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                 for (; li < engram_in_range; ++li) {
                     std::uint8_t* out = m.erows_pinned.p + std::size_t{li} * R * cols * 264U;
                     m.engram_reader->read(layer_requests[li], {out, layer_requests[li].size() * 264U});
-                    engram_ready[li].set_value();
+                    if (run_ahead_step) m.run_ahead_engram->publish(std::uint64_t{li} + 1U);
+                    else engram_ready[li].set_value();
                 }
             } catch (...) {
+                if (run_ahead_step) {
+                    // Unblock submitted waits on error. Cancel the pair before opening the gate so neither
+                    // rank can commit a step that consumed an incomplete input.
+                    const auto error = std::current_exception();
+                    try {
+                        m.options.communicator->transport().abort_pair(
+                            {m.options.rank, pair::FailureReason::worker}, "deepseek41: run-ahead Engram read failed");
+                    } catch (...) {}
+                    const auto stride = std::size_t{R} * cols * 264U;
+                    std::fill_n(m.erows_pinned.p + std::size_t{li} * stride,
+                                std::size_t{engram_in_range - li} * stride, std::uint8_t{0});
+                    m.run_ahead_engram->publish(engram_in_range);
+                    std::rethrow_exception(error);
+                }
                 for (; li < engram_in_range; ++li) engram_ready[li].set_exception(std::current_exception());
             }
             engram_read_seconds = seconds_since(t0);
@@ -2270,10 +2321,10 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
     if (tail)
         while (first_step < m.plan.steps.size() && (m.plan.steps[first_step].layer < 0 || static_cast<std::uint32_t>(m.plan.steps[first_step].layer) < first_layer))
             ++first_step;
-    for (std::size_t step_index = first_step; step_index < m.plan.steps.size(); ++step_index) {
+    const auto enqueue_op = [&](std::size_t step_index) {
         const auto& s = m.plan.steps[step_index];
         if (pending_sum.layer >= 0 && !(s.op == Op::hc_post && s.site == "ffn" && s.layer == pending_sum.layer)) settle_sum();
-        if (front_cut != 0U && step_index != 0U && (s.layer < 0 || static_cast<std::uint32_t>(s.layer) >= front_cut)) break;
+        if (front_cut != 0U && step_index != 0U && (s.layer < 0 || static_cast<std::uint32_t>(s.layer) >= front_cut)) return false;
         const double trace_comm = tr ? m.comm_seconds() : 0.0;
         const auto layer = static_cast<std::uint32_t>(std::max(s.layer, 0));
         layer_counts = m.built.counts.p + 2U * std::min(layer, m.options.layers - 1U);
@@ -2297,7 +2348,8 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                 if (rows_from_lead) {
                     wire.exchange(st, m.half_other.p, m.erows.p + at, row_bytes_all, rows_tag);
                 } else {
-                    engram_wait.at(li).get();
+                    if (run_ahead_step) m.run_ahead_engram->wait_on_stream(st, li + 1U);
+                    else engram_wait.at(li).get();
                     check(hipMemcpyAsync(m.erows.p + at, m.erows_pinned.p + at, row_bytes_all, hipMemcpyHostToDevice, st), "engram rows");
                     if (engram_peer_rows) wire.exchange(st, m.erows.p + at, m.half_other.p, row_bytes_all, rows_tag);
                 }
@@ -3293,11 +3345,11 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                     wire.exchange(st, m.logits.p + std::size_t{r} * V + m.head_slice.first,
                                                      m.logits.p + std::size_t{r} * V + other.first, std::size_t{other.count} * 4U,
                                                      dist::Tag{static_cast<std::uint32_t>(dist::TagKind::control), r, 0U});
-                check(hipMemcpyAsync(m.logits_host.data(), m.logits.p, std::size_t{R} * V * 4U, hipMemcpyDeviceToHost, st), "logits");
+                check(hipMemcpyAsync(logit_reply, m.logits.p, std::size_t{R} * V * 4U, hipMemcpyDeviceToHost, st), "logits");
             } else if (m.options.slice_logits) {
                 const auto [rp, rs] =
                     m.distributed() ? m.logits_rows(m.head_slice.first, V) : std::pair<const float*, std::size_t>{m.logits.p, V};
-                check(hipMemcpy2DAsync(m.logits_host.data(), std::size_t{m.head_slice.count} * 4U, rp, rs * 4U,
+                check(hipMemcpy2DAsync(logit_reply, std::size_t{m.head_slice.count} * 4U, rp, rs * 4U,
                                        std::size_t{m.head_slice.count} * 4U, R, hipMemcpyDeviceToHost, st),
                       "logits");
             }
@@ -3388,8 +3440,20 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
             check(hipEventRecord(m.trace_events.events[trace_op], st), "batch trace op");
             tr->op(to_string(s.op), s.layer, s.site, m.comm_seconds() - trace_comm, static_cast<int>(trace_op));
         }
-    }
-    settle_sum();  // a plan that ends at a combine: y stored, as before
+        return true;
+    };
+    auto enqueue_plan = [&] {
+        for (std::size_t step_index = first_step; step_index < m.plan.steps.size(); ++step_index)
+            if (!enqueue_op(step_index)) break;
+        settle_sum();  // a plan that ends at a combine: y stored, as before
+    };
+    // The union counts of every layer retire with the other pinned step replies.
+    auto enqueue_counts = [&] {
+        check(hipMemcpyAsync(m.counts_pinned.p, m.built.counts.p, std::size_t{8U} * m.options.layers,
+                             hipMemcpyDeviceToHost, st), "union counts");
+    };
+    if (run_ahead_step) m.run_ahead->submit_and_retire(enqueue_plan, enqueue_counts);
+    else enqueue_plan();
     if (tr) tr->last_event(st);
     if (front_cut != 0U) {  // a FRONT step: the cut after layer front_cut - 1 of every segment, as a TAIL step_boundary reads it
         namespace pipe = ds41::pipe;
@@ -3460,17 +3524,28 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
         stats_.seconds = seconds_since(t_step);
         return tokens_;
     }
-    if (engram_async) {
+    const auto retire_engram = [&] {
         if (engram_io.valid()) engram_io.get();
         stats_.engram_seconds = engram_read_seconds;
+    };
+    if (!run_ahead_step) {
+        if (engram_async) retire_engram();
+        enqueue_counts();
     }
-    // the union counts of every layer in one download (they were one 8-byte copy command per layer)
-    check(hipMemcpyAsync(m.counts_pinned.p, m.built.counts.p, std::size_t{8U} * m.options.layers, hipMemcpyDeviceToHost, st), "union counts");
     check(hipStreamSynchronize(st), "step");
+    if (run_ahead_step && engram_async) retire_engram();
     if (channel_step) m.decode_wire->drain_and_account(
         [&](std::uint64_t exchanges, std::uint64_t bytes, double producer_wait, double wire_seconds, double check_seconds) {
             m.options.communicator->account_borrowed_transport(exchanges, bytes, producer_wait, wire_seconds, check_seconds);
         });
+    if (run_ahead_step) {
+        if (m.options.gather_logits || m.options.slice_logits)
+            std::copy_n(logit_reply, std::size_t{R} * (m.options.gather_logits ? V : m.head_slice.count), m.logits_host.data());
+        if (!m.run_ahead_reported) {
+            std::fprintf(stderr, "deepseek41 hip run-ahead active rank=%u\n", m.options.rank);
+            m.run_ahead_reported = true;
+        }
+    }
     if (sampled_rows != 0U) {
         std::array<std::uint32_t, extended_max_rows> decided;
         decided.fill(V);

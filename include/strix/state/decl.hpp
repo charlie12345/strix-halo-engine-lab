@@ -19,7 +19,12 @@ enum class Kind : std::uint8_t {
 enum class Dtype : std::uint8_t {
     f32, bf16, f16, e4m3_shadow, i8_token, i8_g64, i4_had, trellis, fp8_block, fp4_block, u32,
 };
-enum class Rollback : std::uint8_t { rewind, snapshot, recompute, replay };
+enum class Rollback : std::uint8_t { rewind, snapshot, recompute, replay, tape };
+// These modes retain the image each update produces, so commit only selects a row.
+[[nodiscard]] constexpr bool per_row_checkpoints(Rollback mode) noexcept {
+    return mode == Rollback::snapshot || mode == Rollback::tape;
+}
+
 enum class Per : std::uint8_t { model, layer, visit };
 enum class Absent : std::uint8_t { required, recompute };
 using Owner = pair::state::Owner;

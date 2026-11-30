@@ -35,6 +35,7 @@ struct Request {
     std::uint32_t device_count = 0;
     std::uint32_t concurrency = 0;      // --concurrency N: requests expected in flight (0: one)
     std::string placement;
+    std::optional<std::uint64_t> prefix_intermediate_limit = {};
 };
 
 enum class Platform { linux_host, windows_host, macos_host, other };

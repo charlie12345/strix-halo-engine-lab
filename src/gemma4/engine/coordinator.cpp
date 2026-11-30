@@ -1,5 +1,6 @@
 #include "coordinator.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/serve/cycle_receipt.hpp"
 #include "strix/model_content_hash.hpp"
 #include "strix/serve/engine.hpp"
 #include "strix/serve/prefill_group.hpp"
@@ -1091,11 +1092,11 @@ bool Coordinator::advance(std::span<const LaneAdvance> lanes, bool subset) {
             }
         }
         const double ms = elapsed(start);
-        const auto decoders = std::uint64_t(std::count_if(work.begin(),work.end(),[](const Work& w) { return !w.prefill; }));
+        const auto decoders = std::uint64_t(std::count_if(work.begin(),work.end(),[](const Work& w) { return !w.prefill && !w.retained; }));
         for (const auto& w : work) {
             auto& s = *slots_[w.slot];
             if (w.prefill) s.out.prefill_ms += ms; else s.out.decode_ms += ms;
-            if (w.prefill) continue;
+            if (w.prefill || w.retained) continue;
             s.out.decode_pass_streams_max = std::max(s.out.decode_pass_streams_max,decoders);
             if (prefill_call_ran) ++s.out.decode_beside_prefill_calls;
         }
@@ -1158,7 +1159,8 @@ Json Coordinator::receipt(std::size_t slot) const {
     j.set("state_digest",r.status == Status::running ? s.state->digest() : r.digest);
     if (logits_digest_enabled()) {
         j.set("logits_fnv64",std::to_string(r.logits_fnv64)); j.set("logits_rows",r.logits_rows);
-        // Identity checks only (default receipt bytes unchanged): executed decode width and overlap with prefill calls.
+    }
+    if (logits_digest_enabled() || strix::serve::cycle_receipt_enabled()) {
         j.set("executed_max_streams",r.decode_pass_streams_max); j.set("executed_beside_prefill_calls",r.decode_beside_prefill_calls);
     }
     j.set("target_calls",r.target_calls); j.set("target_rows",r.target_rows);

@@ -243,6 +243,16 @@ void check_joint_plan() {
     require((strix::cohort_draft_rows_by_live(16U, 8U, 8U) == std::vector<std::uint32_t>{7, 3, 3, 3, 1, 1, 1, 1}));
     require((strix::cohort_draft_rows_by_live(8U, 8U, 4U) == std::vector<std::uint32_t>{7, 3, 1, 1}));
     require(strix::cohort_draft_rows_by_live(32U, 8U, 16U).back() == 1U);
+    // At C16 one proposal per lane yields one 32-row union, with two distinct
+    // primaries for operators limited to 16 physical rows.
+    const auto drafts = strix::cohort_draft_rows_for_width(32U, 8U, 16U);
+    const auto c16 = shared_plan(std::vector<std::uint32_t>(16U, 1U + drafts), 32U, book);
+    require(drafts == 1U && c16.size() == 1U && c16[0].size() == 2U);
+    require(c16[0][0].members.size() == 8U && c16[0][1].members.size() == 8U);
+    require(c16[0][0].primary && c16[0][1].primary && c16[0][0].primary != c16[0][1].primary);
+    const auto c17 = shared_plan(std::vector<std::uint32_t>(17U, 1U + drafts), 32U, book);
+    require(c17.size() == 2U && c17[0].size() == 2U && c17[1].size() == 1U);
+    require(c17[1][0].members == std::vector<std::size_t>{16U});
     // The priced decoder's draft budget (serve cohort route): one widest cohort step unless STRIX_COHORT_ROWS is set.
     // Its table equals the joint table up to 4 live lanes; from 5 lanes a full round holds at most one step of rows.
     {

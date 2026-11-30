@@ -21,9 +21,9 @@ struct CudaRecipeProgram {
     std::vector<BoundEntryCost> entry_costs;  // Diagnostic facts in program launch order.
 };
 
-// Lower the ordered leaves emitted by an existing single-stream schedule.
-// Several leaves may share a semantic stage or visit. A leaf always emits
-// one CUDA node, so the compiler can report its own grid and dependency.
+// Lower the main schedule and its explicitly joined cache branches.
+// Several leaves may share a semantic stage or visit. Each capturable leaf
+// emits one CUDA node with its own grid and dependency.
 class CudaProgramRecipe {
 public:
     explicit CudaProgramRecipe(bool tapped = false) : tapped_(tapped) {}
@@ -47,6 +47,15 @@ public:
         append(std::move(binding), CudaNodeKind::kernel, graph::Op::elementwise, rows, pdl);
     }
 
+    // A bound native contract is authoritative. Older emitters can still
+    // describe synthetic or unconverted bindings with their schedule bit.
+    void native_kernel(KernelBinding binding, bool legacy_pdl, std::uint32_t rows = 1) {
+        if (binding.pdl.wait == PdlWait::undeclared && binding.pdl.opt_out == PdlOptOut::none)
+            kernel(std::move(binding), legacy_pdl, rows);
+        else
+            kernel(std::move(binding), rows);
+    }
+
     // Compatibility for adapters which declare their schedule at the call
     // site. An explicit true was their assertion of a wait in the thunk.
     // A native binding with a declared contract still has to agree.
@@ -61,12 +70,25 @@ public:
         kernel(std::move(binding), rows);
     }
 
+    // Record a cache-only branch after the last main node. A future main
+    // node must join it before reusing the predictor's input storage.
+    void prefetch(KernelBinding binding, std::uint32_t rows = 1) {
+        if (tapped_ || last_main_ == no_launch || pending_prefetch_ != no_launch ||
+            !binding.fn || !binding.capturable || binding.identity.empty() || binding.predicted.launches != 1U)
+            throw std::invalid_argument("invalid CUDA prefetch sidecar");
+        binding.pdl = {PdlWait::absent, PdlOptOut::cache_hint};
+        append(std::move(binding), CudaNodeKind::kernel, graph::Op::elementwise, rows, false, false, true);
+    }
+
+    void join_prefetch() noexcept { join_prefetch_ = pending_prefetch_ != no_launch; }
+
     // X2c's eager thunk slot can also dispatch a synchronous host action.
     // Such an action is a recipe leaf but issues no kernel and cannot capture.
     void host_action(KernelBinding binding, std::uint32_t rows = 1) {
         if (!tapped_ || !binding.fn || binding.identity.empty() || binding.predicted.launches != 0U)
             throw std::invalid_argument("invalid CUDA recipe host action");
         binding.capturable = false;
+        binding.pdl = {PdlWait::absent, PdlOptOut::host_action};
         append(std::move(binding), CudaNodeKind::kernel, graph::Op::elementwise, rows, false, true);
     }
 
@@ -88,6 +110,7 @@ public:
 
     [[nodiscard]] CudaRecipeProgram compile(ProgramKey key, CudaReadback readback = CudaReadback::bound) const {
         if (nodes_.empty() || key.tap != tapped_) throw std::invalid_argument("invalid CUDA recipe or tap key");
+        if (pending_prefetch_ != no_launch) throw std::invalid_argument("unjoined CUDA prefetch branch");
         cuda_detail::validate_step_width(key);
         for (const auto& node : nodes_) {
             if (node.rows != key.rows)
@@ -107,18 +130,27 @@ public:
         std::int32_t max_visit = -1;
         for (std::uint32_t i = 0; i < nodes_.size(); ++i) {
             const auto& node = nodes_[i];
-            auto& table = node.visit < 0 ? global : trunk;
-            max_visit = std::max(max_visit, node.visit);
-            const auto form = node.kind == CudaNodeKind::kernel ? std::string_view{} : detail::native_transfer_form;
-            table.push_back({.id = node.id, .op = node.op, .form = form, .entry = node.kernel.identity,
-                             .out = node.id});
-            plan.instances.push_back({&table.back(), node.visit, graph::Format::none});
-            const auto previous = i == 0 ? no_launch : i - 1U;
-            plan.launches.push_back({.entry = node.kernel.identity, .stages = {i}, .layer = node.visit,
-                                     .rows = key.rows, .after = previous, .dependent = node.pdl_edge});
+            std::vector<std::uint32_t> stages;
+            if (!node.prefetch) {
+                auto& table = node.visit < 0 ? global : trunk;
+                max_visit = std::max(max_visit, node.visit);
+                const auto form = node.kind == CudaNodeKind::kernel ? std::string_view{} : detail::native_transfer_form;
+                table.push_back({.id = node.id, .op = node.op, .form = form, .entry = node.kernel.identity,
+                                 .out = node.id});
+                stages.push_back(static_cast<std::uint32_t>(plan.instances.size()));
+                plan.instances.push_back({&table.back(), node.visit, graph::Format::none});
+            }
+            graph::Launch launch{.entry = node.kernel.identity, .stages = std::move(stages), .layer = node.visit,
+                                .rows = key.rows, .stream = static_cast<std::uint8_t>(node.prefetch),
+                                .after = node.after, .sidecar = node.prefetch, .dependent = node.pdl_edge};
             CudaNodeBinding bound{node.kind, {}};
-            if (previous != no_launch)
-                bound.after.push_back({previous, node.pdl_edge ? CudaEdgeKind::programmatic : CudaEdgeKind::completion});
+            if (node.after != no_launch)
+                bound.after.push_back({node.after, node.pdl_edge ? CudaEdgeKind::programmatic : CudaEdgeKind::completion});
+            if (node.cross_stream != no_launch) {
+                launch.wait_for.push_back(node.cross_stream);
+                bound.after.push_back({node.cross_stream, CudaEdgeKind::completion});
+            }
+            plan.launches.push_back(std::move(launch));
             binding.nodes.push_back(std::move(bound));
         }
 
@@ -160,6 +192,9 @@ private:
                 throw std::invalid_argument("CUDA PDL opt-out requires a body without a grid dependency wait");
             return false;
         case PdlOptOut::legacy_schedule:
+        case PdlOptOut::native_transfer:
+        case PdlOptOut::host_action:
+        case PdlOptOut::cache_hint:
             return false;
         }
         throw std::invalid_argument("invalid CUDA PDL opt-out reason");
@@ -174,37 +209,58 @@ private:
         std::uint32_t rows;
         bool pdl_edge;
         bool host_action;
+        bool prefetch;
+        std::uint32_t after;
+        std::uint32_t cross_stream;
     };
 
     template <class Args>
     static KernelBinding native(std::string_view identity, const Args& args) {
         KernelBinding result;
         result.identity = result.exact_identity = identity;
+        result.pdl = {PdlWait::absent, PdlOptOut::native_transfer};
         const auto bytes = std::as_bytes(std::span(&args, 1U));
         result.args.assign(bytes.begin(), bytes.end());
         return result;
     }
 
     void append(KernelBinding kernel, CudaNodeKind kind, graph::Op op, std::uint32_t rows, bool pdl,
-                bool host_action = false) {
+                bool host_action = false, bool prefetch = false) {
         if (nodes_.size() >= no_launch - 1U) throw std::length_error("CUDA recipe node limit exceeded");
         // A predecessor without a trigger releases the edge on termination
         // of all its blocks. Transfers and tapped schedules keep completion.
-        const bool pdl_edge = !tapped_ && pdl && !nodes_.empty() && nodes_.back().kind == CudaNodeKind::kernel;
-        std::string tagged_chain(tapped_ ? "cuda-eager-recipe/v1/" : detail::cuda_capture_recipe);
+        const bool pdl_edge = !tapped_ && pdl && last_main_ != no_launch &&
+            nodes_[last_main_].kind == CudaNodeKind::kernel;
+        const auto index = static_cast<std::uint32_t>(nodes_.size());
+        const auto after = prefetch ? no_launch : last_main_;
+        const auto cross_stream = prefetch ? last_main_ : join_prefetch_ ? pending_prefetch_ : no_launch;
+        std::string tagged_chain(tapped_ ? detail::cuda_eager_recipe : detail::cuda_capture_recipe);
         tagged_chain += pdl_edge ? "programmatic/" : "completion/";
+        if (prefetch) tagged_chain += "cache-sidecar/";
+        else if (cross_stream != no_launch) tagged_chain += "cache-join/";
         tagged_chain += kernel.chain_identity;
         kernel.chain_identity = std::move(tagged_chain);
         auto id = stage_.empty() ? kernel.identity : stage_;
         id += '/';
         id += std::to_string(nodes_.size());
-        nodes_.push_back({std::move(id), std::move(kernel), kind, op, visit_, rows, pdl_edge, host_action});
+        nodes_.push_back({std::move(id), std::move(kernel), kind, op, visit_, rows, pdl_edge, host_action,
+                          prefetch, after, cross_stream});
+        if (prefetch) {
+            pending_prefetch_ = index;
+        } else {
+            last_main_ = index;
+            if (join_prefetch_) pending_prefetch_ = no_launch;
+            join_prefetch_ = false;
+        }
     }
 
     std::vector<Node> nodes_;
     std::string stage_;
     std::int32_t visit_ = -1;
     bool tapped_;
+    std::uint32_t last_main_ = no_launch;
+    std::uint32_t pending_prefetch_ = no_launch;
+    bool join_prefetch_ = false;
 };
 
 }  // namespace strix::exec

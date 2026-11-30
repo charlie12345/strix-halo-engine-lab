@@ -15,6 +15,7 @@
 #include "strix/dist/communicator_hip.hpp"
 #include "strix/dist/gpu_direct.hpp"
 #include "strix/dist/host_copy.hpp"
+#include "strix/pair/segmented_merge.hpp"
 
 #include <algorithm>
 #include <array>
@@ -478,6 +479,52 @@ void host_control_routing() {
     });
     expect(errors[0].empty() && errors[1].empty(), "chunked host control vs device round trip: " + errors[0] + " | " + errors[1]);
 }
+void segmented_merge() {
+    const std::array<unsigned, 2> ends{1, 3};
+    const std::array<int, 3> original{2, 3, 5};
+    const std::array<int, 2> initial{7, 11};
+    auto rows = original;
+    auto controls = initial;
+    unsigned exchanges = 0, merges = 0;
+    const auto loopback = [&](std::span<const std::byte> tx, std::span<std::byte> rx) {
+        ++exchanges;
+        std::ranges::copy(tx, rx.begin());
+    };
+    const auto merge = [&](std::span<int> local, int& ctl, std::span<const int> peer, int peer_ctl) {
+        ++merges;
+        expect(local.size() == (merges == 1 ? 1U : 2U), "segmented merge preserves ragged slices");
+        expect(ctl == initial.at(merges - 1U) && ctl == peer_ctl, "segmented merge preserves per-slice control");
+        for (std::size_t i = 0; i < local.size(); ++i) local[i] += peer[i];
+        ctl += peer_ctl;
+    };
+    strix::pair::exchange_segmented_merge<8>(std::span<int>(rows), std::span<int>(controls), ends, loopback, merge);
+    expect(exchanges == 1 && merges == 2, "segmented merge uses one exchange for all slices");
+    expect(rows == std::array{4, 6, 10} && controls == std::array{14, 22}, "segmented merge output ordering");
+
+    bool shape_rejected = false;
+    try {
+        strix::pair::exchange_segmented_merge<8>(
+            std::span<int>(rows), std::span<int>(controls), ends,
+            [&](std::span<const std::byte> tx, std::span<std::byte> rx) {
+                loopback(tx, rx);
+                const unsigned wrong_end = 2;
+                std::memcpy(rx.data(), &wrong_end, sizeof(wrong_end));
+            }, merge);
+    } catch (const std::runtime_error&) { shape_rejected = true; }
+    expect(shape_rejected && merges == 2, "segmented merge rejects divergent peer slice boundaries before merging");
+
+    int scalar_control = 19;
+    const unsigned single_end = static_cast<unsigned>(original.size());
+    const std::array legacy{scalar_control, original[0], original[1], original[2]};
+    rows = original;
+    strix::pair::exchange_segmented_merge<8>(
+        std::span<int>(rows), std::span<int>(&scalar_control, 1), {&single_end, 1},
+        [&](std::span<const std::byte> tx, std::span<std::byte> rx) {
+            expect(std::ranges::equal(tx, std::as_bytes(std::span(legacy))), "single-slice frame matches legacy bytes");
+            loopback(tx, rx);
+        },
+        [](std::span<int>, int&, std::span<const int>, int) {});
+}
 } // namespace
 
 int main() {
@@ -501,6 +548,7 @@ int main() {
     one_way_carry();
     host_control_routing();
     direct_chunk_overlap();
+    segmented_merge();
     if (failures) {
         std::fprintf(stderr, "dist exchange contract: %d failure(s)\n", failures);
         return 1;

@@ -275,6 +275,15 @@ void invalid() {
         bad_copy("state=\"cache\"\n[[state]]\nid=\"cache\"\nkind=\"conv\"\ndtype=\"f32\"\n"
                  "rollback=\"replay\"\nreplay_inputs=[\"x\"]\n");
     });
+    constexpr V tape_decl = "state=\"cache\"\n[[state]]\nid=\"cache\"\nkind=\"recurrent\"\ndtype=\"f32\"\n"
+                            "rollback=\"tape\"\n";
+    (void)inspect_model_decl(parse(std::string(copy) + std::string(tape_decl)));
+    refuses("tape requires recurrent state without replay inputs", [&] {
+        bad_copy(std::string(tape_decl) + "replay_inputs=[\"x\"]\n");
+    });
+    refuses("tape requires recurrent state without replay inputs", [&] {
+        bad_copy("state=\"cache\"\n[[state]]\nid=\"cache\"\nkind=\"conv\"\ndtype=\"f32\"\nrollback=\"tape\"\n");
+    });
     const auto catalogue = inspect_model_decl(parse(std::string(copy) +
         "state=\"cache\"\n[[state]]\nid=\"cache\"\nkind=\"kv_window\"\ndtype=\"bf16\"\n"
         "[[stage]]\nid=\"attn\"\nop=\"attend\"\nform=\"gqa\"\nout=\"z\"\n"

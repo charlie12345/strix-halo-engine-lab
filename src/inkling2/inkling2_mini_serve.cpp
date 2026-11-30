@@ -3,10 +3,13 @@
 #include "inkling2_mini_config.hpp"
 #include "inkling2_mini_schedule.hpp"
 
+#include "core/gemv_rows.hpp"
 #include "strix/profile/all_on_engaged.hpp"
 #include "strix/serve/bpe_tokenizer.hpp"
+#include "strix/serve/conversation_lane_cache.hpp"
 #include "strix/serve/fixed_kv_cohort.hpp"
 #include "strix/serve/inkling2_chat.hpp"
+#include "strix/serve/model_sampling.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -45,6 +48,7 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     ResolvedService resolved;
     auto& out = resolved.options;
     const auto& args = selection.arguments;
+    session::kv_precision::Request kv_request;
     std::optional<unsigned> explicit_rows;  // --prefill-rows
     std::optional<bool> explicit_speculation;  // --speculation off|auto
     bool no_mtp = false;
@@ -57,6 +61,7 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
             if (++i == args.size()) throw std::invalid_argument("missing value for " + std::string(name));
             return args[i];
         };
+        if (session::kv_precision::take(name, next, kv_request)) continue;
         if (parse_mini_weight_option(out.weight_options, name, next, true)) continue;
         if (session::speculation_opt_out_argument(name)) {
             no_mtp = true;
@@ -92,7 +97,10 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
             out.prefill_rows_decoding = static_cast<unsigned>(number(name, value, 65535U));
         else if (name == "--prefill-gap-ms") out.prefill_gap_ms = nonnegative(name, value);
         else if (name == "--prompt-share") out.prompt_share = nonnegative(name, value);
-        else if (name == "--slots") out.slots = static_cast<unsigned>(number(name, value, 65535U));
+        else if (name == "--slots" || name == "--parallel")
+            out.slots = static_cast<unsigned>(number(name, value, 65535U));
+        else if (name == "--conversation-cache-bytes")
+            out.conversation_cache_bytes = value == "0" ? 0U : number(name, value, UINT64_MAX);
         else if (name == "--queue-depth") out.queue_depth = static_cast<unsigned>(number(name, value, 65535U));
         else if (name == "--admission") {
             if (value == "fifo") out.admission = serve::QueueSelection::fifo;
@@ -102,6 +110,8 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
         } else if (name == "--admission-max-wait-ms") {
             out.admission_max_wait_ms = static_cast<double>(number(name, value, UINT32_MAX));
         } else if (name == "--kv-bytes") out.kv_bytes = number(name, value, UINT64_MAX);
+        else if (name == "--kv-host-tail")
+            out.kv_host_tail_rows = value == "0" ? 0U : static_cast<unsigned>(number(name, value, kMaxContext));
         else if (name == "--dflash") {
             if (value.empty()) throw std::invalid_argument("Inkling --dflash requires a directory");
             out.dflash = value;
@@ -130,6 +140,13 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     out.packed_decode_flag = out.packed_decode_flag || resolution.selected(kMiniPackedVariant);
     out.tier = resolution.profile;
     out.integer_projection = mini_integer_selection(resolution);
+    if (out.conversation_cache_bytes != 0U && out.tier != profile::Name::standard)
+        throw std::invalid_argument("Inkling conversation cache requires --profile exact");
+    out.kv = resolve_mini_kv(out.tier, kv_request, resolved.backend);
+    require_mini_kv_host_tail(out.kv_host_tail_rows, resolved.backend);
+    if (out.kv_host_tail_rows >= out.context)
+        throw std::invalid_argument("Inkling --kv-host-tail must be smaller than --context");
+    out.route_prune = mini_route_prune(resolution);
     out.weight_options.lowbit_turbo = mini_lowbit_turbo(resolution);
     // STRIX_INK_LOWBIT_HEAD=sp4t|sp4t-attn (FAST / TURBO, explicit): the SP4 head or attention + head decode arm through the same
     // resolver and weight load as the command line (BF16 image prefills, the SP4 copies decode; needs
@@ -141,6 +158,7 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
                   << " (served speed receipt pending)\n";
     out.prepared_round_fold = mini_prepared_round_fold(resolution);
     out.experts_nvfp4 = mini_experts_nvfp4(resolution);
+    out.experts_sp3 = mini_experts_sp3(resolution);
     out.combine_image = mini_combine_image(resolution);
     out.attn_projected_bias = mini_attn_projected_bias(resolution);
     out.screened_head = resolution.selected(kMiniScreenedVariant) || mini_screened_head(resolution);
@@ -179,9 +197,11 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     // Admission of the served route lever (kMiniServedCliRoute): a server of either backend runs the command line's
     // route (mini_served_prefill_emits_first; the receipt carries requested / admitted, mini_served_route_startup_field).
     const bool hip = resolved.backend == "hip";
+    if (out.experts_sp3 && !hip) throw std::invalid_argument("STRIX_MOE_EXPERTS_SP3=1 requires HIP");
     out.served_route_requested = resolution.selected(kMiniServedPrefillVariant) || mini_served_route_request(resolution);
     out.served_cli_route = mini_served_prefill_emits_first(hip, out.served_route_requested);
-    (void)mini_served_packed_decode(hip, out.served_cli_route, out.packed_decode_flag, out.grouped_decode_flag);
+    require_mini_route_prune_decode(out.route_prune,
+        mini_served_packed_decode(hip, out.served_cli_route, out.packed_decode_flag, out.grouped_decode_flag));
     // The prompt chunk: --prefill-rows, else the route's from the command line's schedule resolver (the held-back
     // route: the command line's chunk where the backend's prefill is chunk-invariant (CUDA), else 128 rows; the lever:
     // the command line's chunk and tail rule), clamped to the context. Lanes: mini_serve_lane_rows.
@@ -193,7 +213,7 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     const bool tall_requested = env_flag_default_off("STRIX_INK_HIP_SERVED_TALL_CHUNK");
     const bool hip_tall_chunk = mini_served_tall_chunk_admitted(
         hip, out.tier, out.served_cli_route, explicit_rows.has_value(), out.context,
-        out.moe_w4a4 == moe_core::grouped_w4a4::Activations::bf16, out.experts_nvfp4,
+        out.moe_w4a4 == moe_core::grouped_w4a4::Activations::bf16, out.experts_nvfp4 || out.experts_sp3,
         out.weight_options.qualify != nullptr && out.weight_options.qualify_decode_only,
         tall_requested);
     // One record with --all-on: an exported tall chunk this server does not run says so (all_on_engaged.hpp).
@@ -205,12 +225,6 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
                                        std::cerr);
     if (hip_tall_chunk) schedule.chunk = mini_prefill_schedule(hip, out.tier).chunk;
     out.prefill_rows = std::min(explicit_rows.value_or(schedule.chunk), out.context);
-    if (!explicit_rows && out.slots == 0U && hip && out.served_cli_route &&
-        out.tier == profile::Name::fast && out.context >= 4096U && out.context <= 8192U) {
-        // Offer the fixed Halo cohort width to the chunk ladder. A memory-maximal lane cap at 8K
-        // made it reject the CLI chunk in favour of a 128-row prefill.
-        out.lane_rows = 8U;
-    }
     if (!out.served_cli_route) {
         // Held-back route: the lane cap stays the incumbent one (an explicit --prefill-rows, else 128 rows, clamped),
         // whatever chunk the schedule took; an implicit chunk retries at the command line's fallback rows when its
@@ -221,6 +235,12 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
         // An explicit chunk without --slots also caps the lanes (the clamped chunk), as on the incumbent route.
         if (explicit_rows) out.lane_rows = out.prefill_rows;
         out.prefill_tail = mini_prefill_tail_capacity(out.prefill_rows, schedule.tail_divisor, out.context);
+    }
+    if (hip && out.served_cli_route && !out.grouped_decode_flag && out.slots == 0U && !explicit_rows) {
+        // Size the offer for one exact decode pass. The resident memory check
+        // sets the actual slots. Eight slots cover the expected busy cohort.
+        out.lane_rows = core::gemv_rows::max_rows;
+        out.lane_target = 8U;
     }
     // An implicit chunk retries at the fallback rows when its slots fall short (serve::load_with_chunk_ladder): the
     // command line's fallback rows on a chunk-invariant backend (CUDA), the held-back 128 rows on HIP; with the lever
@@ -249,39 +269,44 @@ serve::CohortConfig scheduling(const MiniServeOptions& opt, const MiniServeCohor
     if (opt.prompt_share) config.prompt_share = *opt.prompt_share;
     config.admission = opt.admission;
     config.admission_max_wait_ms = opt.admission_max_wait_ms;
-    const bool mixed_rounds = opt.speculation && backend.max_batch_verify_rows() > 1U &&
-                              backend.max_window(0U) > 1U && serve::mixed_rounds_enabled();
-    // Keep the lone-request speculator; multiple live lanes use the shared round when mixed verify is admitted.
-    // Otherwise speculating lanes verify one after another: above the model's row for this backend the batched pass wins.
-    const auto spec_lanes = mixed_rounds ? 1U
-        : mini_serve_speculation_limit(opt, device.cohort_verify_matches_decode, backend.lanes());
-    config.lane_speculation =
-        mini_served_lane_speculation(opt.speculation && backend.max_window(0U) > 1U, opt.probe_loss, spec_lanes,
-                                     backend.max_window(0U));
-    // The shared planner fits draft rows from lookup and any bound round drafter into the physical verify budget.
+    const bool windows = opt.speculation && backend.max_window(0U) > 1U;
+    const bool mixed_rounds = windows && device.cohort_verify_matches_decode &&
+                              backend.max_batch_verify_rows() >= std::max(2U, backend.rows_per_round()) &&
+                              serve::mixed_rounds_enabled(opt.lane_max_live > 1U);
+    const auto spec_lanes = mixed_rounds
+        ? mini_serve_speculation_limit(opt, device.cohort_verify_matches_decode, backend.lanes()) : 1U;
+    config.lane_speculation = mini_served_lane_speculation(windows, opt.probe_loss, spec_lanes, backend.max_window(0U));
+    config.lane_speculation.batch_verify = mixed_rounds;
     if (mixed_rounds) {
-        config.context_draft = true;
+        config.context_draft = backend.device_drafts();
         config.price_mixed_rows = serve::mixed_row_cost_enabled();
         config.max_draft_by_live = mini_served_draft_by_live();
-        config.max_draft = std::min<std::uint32_t>(backend.max_window(0U) - 1U, 7U);
+        config.max_draft = backend.max_window(0U) - 1U;
     }
     return config;
 }
 
 class MiniService final : public serve::SessionService {
 public:
-    MiniService(const std::string& model, const MiniServeOptions& opt, const MiniServeBackend& backend,
+    MiniService(const serve::ServiceSelection& selection, const MiniServeOptions& opt, const MiniServeBackend& backend,
                 const MiniServeTokenizer& tokenizer, MiniChat chat)
         : tokenizer_(tokenizer(opt.tokenizer)), device_(backend(opt)),
           queue_depth_(opt.queue_depth), queue_(queue_depth_ ? queue_depth_ : std::max(64U, device_.backend->lanes())),
-          cohort_(queue_, *device_.backend, scheduling(opt, device_), [](const serve::GenerationJob& job) {
+          cohort_(queue_, *device_.backend, [&] {
+              auto config = scheduling(opt, device_);
+              if (opt.conversation_cache_bytes != 0U) {
+                  conversation_.emplace(*device_.backend, opt.conversation_cache_bytes, config.prompt_slice);
+                  config.lane_home = &*conversation_;
+              }
+              return config;
+          }(), [](const serve::GenerationJob& job) {
               if (job.copy_rows) throw std::invalid_argument("Inkling serving does not support copy_rows");
               if (job.window_rows) throw std::invalid_argument("Inkling serving does not support window_rows");
               if (job.prompt.size() < 2 ||
                   std::ranges::any_of(job.prompt, [](auto id) { return id >= kVocabulary; }))
                   throw std::invalid_argument("invalid Inkling prompt");
           }),
-          api_(api_config(model, opt, std::move(chat)), tokenizer_, queue_, device_.backend->max_positions(),
+          api_(api_config(selection, opt, std::move(chat)), tokenizer_, queue_, device_.backend->max_positions(),
                device_.backend->supports_final_logits()) {}
 
     serve::SessionRuntime& runtime() override { return cohort_.runtime(); }
@@ -302,16 +327,17 @@ public:
     }
 
 private:
-    serve::ApiConfig api_config(const std::string& model, const MiniServeOptions& opt, MiniChat chat) {
+    serve::ApiConfig api_config(const serve::ServiceSelection& selection, const MiniServeOptions& opt, MiniChat chat) {
         serve::ApiConfig config;
         cohort_.configure_api(config);
         config.infer_filter_temperature = true;
         config.capabilities_extra = [cohort = std::move(config.capabilities_extra), tier = opt.tier,
                                      requested = opt.served_route_requested, admitted = device_.served_route,
-                                     weights = device_.weights,
+                                     weights = device_.weights, conversation_bytes = opt.conversation_cache_bytes,
                                      speculation = std::string(mini_served_speculation_name(opt))](serve::Json& value) {
             cohort(value);
             value.set("profile", serve::Json(mini_profile_name(tier)));
+            if (conversation_bytes != 0U) value.set("conversation_cache_bytes", serve::Json(conversation_bytes));
             // The served route lever, only when requested (absent: the held-back route): what was requested, what this
             // backend admitted, and the qualification of the admitted route (the lever row's receipts, q44 / q45).
             if (requested)
@@ -329,7 +355,9 @@ private:
             }));
             value.set("speculation", serve::Json(speculation));
         };
-        config.model_id = model;
+        config.model_id = selection.model.name;
+        if (device_.backend->supports_final_logits())
+            serve::apply_model_sampling_defaults(config, selection.description);
         config.default_thinking = false;
         config.default_max_tokens = 256;
         config.stop_tokens = {kMiniEosToken};
@@ -371,6 +399,7 @@ private:
     MiniServeCohort device_;
     unsigned queue_depth_;
     serve::GenerationQueue queue_;
+    std::optional<serve::ConversationLaneCache> conversation_;
     serve::CohortSession cohort_;
     serve::ApiService api_;
 };
@@ -393,10 +422,16 @@ void install_mini_service(serve::ServiceFactories& factories, MiniServeBackends 
         [backends](const auto& selection, std::ostream& out) {
             const auto resolved = resolve(selection, backends);
             const auto& opt = resolved.options;
+            out << opt.kv.receipt() << '\n';
+            if (opt.kv_host_tail_rows != 0U)
+                out << "kv_placement=device+mapped-host host_tail_rows=" << opt.kv_host_tail_rows << '\n';
             out << "backend " << resolved.backend << " context " << opt.context << " prefill_rows " << opt.prefill_rows
                 << " served_route " << mini_served_route_startup_field(opt)
-                << " slot_cap " << mini_serve_lane_rows(opt) << " queue_depth " << opt.queue_depth << " kv_budget_bytes " << opt.kv_bytes
+                << " slot_cap " << mini_serve_lane_rows(opt) << " slot_target " << opt.lane_target
+                << " queue_depth " << opt.queue_depth << " kv_budget_bytes " << opt.kv_bytes
                 << " profile " << mini_profile_name(opt.tier) << " speculation " << mini_served_speculation_name(opt);
+            if (opt.conversation_cache_bytes != 0U)
+                out << " conversation_cache_bytes " << opt.conversation_cache_bytes;
             const auto backend = resolved.backend == "hip" ? weight::Backend::hip : weight::Backend::cuda;
             // Without a device the plan is exact unless a full row (gate + gain) of this backend could select for this
             // instance's extent there (the same extent make_mini_device_cohort resolves with).
@@ -437,7 +472,8 @@ void install_mini_service(serve::ServiceFactories& factories, MiniServeBackends 
             (const auto& selection) {
             const auto resolved = resolve(selection, backends);
             const auto& backend = resolved.backend == "hip" ? backends.hip : backends.cuda;
-            return std::make_unique<MiniService>(selection.model.name, resolved.options, backend, tokenizer, chat);
+            session::kv_precision::emit_receipt(resolved.options.kv);
+            return std::make_unique<MiniService>(selection, resolved.options, backend, tokenizer, chat);
         }
     };
     factory.serves_cuda = serves_cuda;  // the CUDA backend runs in process, not through the shell launcher

@@ -49,7 +49,8 @@ bool ConversationKeep::can_stage(std::uint64_t payload_bound, std::size_t tokens
 bool ConversationKeep::prepare(KeepCandidate c) {
     pending_.clear();
     const auto bytes = charged_bytes(c.payload_bytes, c.ids.size());
-    if (!budget_ || c.payload_bytes == 0 || c.id == 0 || get(c.id) || bytes > budget_) {
+    if (!budget_ || c.payload_bytes == 0 || c.id == 0 || get(c.id) || bytes > budget_ ||
+        static_cast<std::size_t>(c.kind) >= kKeepKinds) {
         ++counters_.refused;
         return false;
     }
@@ -76,20 +77,31 @@ std::uint64_t ConversationKeep::replacement_id() const {
 bool ConversationKeep::victims(std::vector<std::uint64_t>& out) const {
     out.clear();
     if (pending_.empty()) return false;
+    const auto& pending = pending_.front();
+    if (pending.bytes > budget_) return false;
+    const auto ceiling = budget_ - pending.bytes;
+    const bool intermediate = pending.kind == KeepKind::intermediate;
     std::uint64_t held = bytes_;
-    if (const auto r = replacement_id()) {
-        const auto* e = get(r);
-        if (e->leases) return false;
-        out.push_back(r);
+    const auto replaced = replacement_id();
+    if (replaced) {
+        const auto* e = get(replaced);
+        if (e->leases || (intermediate && e->kind != KeepKind::intermediate)) return false;
+        out.push_back(replaced);
         held -= e->bytes;
     }
-    for (const auto& e : entries_) {
-        if (held + pending_.front().bytes <= budget_) break;
-        if (e.leases || std::find(out.begin(), out.end(), e.id) != out.end()) continue;
-        out.push_back(e.id);
-        held -= e.bytes;
-    }
-    return held + pending_.front().bytes <= budget_;
+    const auto append = [&](bool only_intermediate) {
+        for (const auto& e : entries_) {
+            if (held <= ceiling) break;
+            if (e.leases || e.id == replaced || only_intermediate != (e.kind == KeepKind::intermediate)) continue;
+            out.push_back(e.id);
+            held -= e.bytes;
+        }
+    };
+    append(true);
+    if (!intermediate) append(false);
+    if (held <= ceiling) return true;
+    out.clear();
+    return false;
 }
 
 bool ConversationKeep::pending_fits() const {
@@ -153,12 +165,13 @@ void ConversationKeep::release(std::uint64_t id) {
 std::vector<std::uint64_t> ConversationKeep::reclaim_plan(std::uint64_t target_bytes) const {
     std::vector<std::uint64_t> out;
     std::uint64_t freed = 0;
-    for (const auto& e : entries_) {
-        if (freed >= target_bytes) break;
-        if (e.leases) continue;
-        out.push_back(e.id);
-        freed += e.bytes;
-    }
+    for (const bool intermediate : {true, false})
+        for (const auto& e : entries_) {
+            if (freed >= target_bytes) return out;
+            if (e.leases || intermediate != (e.kind == KeepKind::intermediate)) continue;
+            out.push_back(e.id);
+            freed += e.bytes;
+        }
     return out;
 }
 
@@ -167,7 +180,9 @@ std::vector<std::uint64_t> ConversationKeep::shrink_plan() const {
 }
 
 std::uint64_t ConversationKeep::oldest() const {
-    for (const auto& e : entries_) if (!e.leases) return e.id;
+    for (const bool intermediate : {true, false})
+        for (const auto& e : entries_)
+            if (!e.leases && intermediate == (e.kind == KeepKind::intermediate)) return e.id;
     return 0;
 }
 

@@ -27,17 +27,32 @@ std::uint32_t picked(const RowOut& row) {
 }  // namespace
 
 DraftRunner::DraftRunner(spec::DraftDecl decl, CpuBinding binding)
-    : decl_(decl), cpu_(std::move(binding)) {
+    : decl_(decl), cpu_(std::move(binding)), slot_(cpu_->slot) {
     const auto& cpu = *cpu_;
-    if (decl_.id.empty() || decl_.graph.empty() || cpu.key.graph_id == 0 || cpu.key.tree || cpu.key.sampled ||
-        static_cast<bool>(cpu.state_rows) != (cpu.state != nullptr) ||
+    if (static_cast<bool>(cpu.state_rows) != (cpu.state != nullptr) ||
         static_cast<bool>(cpu.confidence) != !decl_.confidence.empty())
-        throw std::invalid_argument("invalid draft graph binding");
+        throw std::invalid_argument("invalid CPU draft epilogue binding");
+    configure_graph(cpu.key);
 
+    if (cpu.state) {
+        (void)cpu.state->entry(0, slot_);
+        epilogues_.resize(cpu.state->plan().instances.size());
+    }
+}
+
+DraftRunner::DraftRunner(spec::DraftDecl decl, DeviceBinding binding)
+    : decl_(decl), device_(std::move(binding)), slot_(device_->slot) {
+    if (!device_->submit) throw std::invalid_argument("missing device draft submission");
+    configure_graph(device_->key);
+}
+
+void DraftRunner::configure_graph(const ProgramKey& key) {
+    if (decl_.id.empty() || decl_.graph.empty() || key.graph_id == 0 || key.tree || key.sampled)
+        throw std::invalid_argument("invalid draft graph binding");
     switch (decl_.kind) {
     case spec::DraftKind::chain:
     case spec::DraftKind::model:
-        if (!decl_.max_k || decl_.block || cpu.confidence)
+        if (!decl_.max_k || decl_.block || !decl_.confidence.empty())
             throw std::invalid_argument("invalid chain draft declaration");
         break;
     case spec::DraftKind::block:
@@ -54,12 +69,7 @@ DraftRunner::DraftRunner(spec::DraftDecl decl, CpuBinding binding)
             throw std::invalid_argument("draft depth exceeds the declared block");
         break;
     default:
-        throw std::invalid_argument("draft kind has no CPU graph binding");
-    }
-
-    if (cpu.state) {
-        (void)cpu.state->entry(0, cpu.slot);
-        epilogues_.resize(cpu.state->plan().instances.size());
+        throw std::invalid_argument("draft kind has no graph binding");
     }
 }
 
@@ -74,10 +84,10 @@ DraftRunner::DraftRunner(spec::DraftDecl decl, const spec::ProposerConfig& confi
 }
 
 void DraftRunner::start(std::uint32_t anchor, std::uint64_t position) {
-    if (!cpu_ || pending_) throw std::logic_error("draft runner cannot set a new anchor");
+    if (lookup_ || pending_) throw std::logic_error("draft runner cannot set a new anchor");
     const auto start_pos = end_position(position, 0);
-    if (cpu_->state) {
-        const auto& lane = cpu_->state->entry(0, cpu_->slot);
+    if (cpu_ && cpu_->state) {
+        const auto& lane = cpu_->state->entry(0, slot_);
         if (lane.pending || lane.frontier != start_pos)
             throw std::invalid_argument("draft anchor disagrees with the published state frontier");
     }
@@ -85,13 +95,24 @@ void DraftRunner::start(std::uint32_t anchor, std::uint64_t position) {
     anchor_ = anchor;
 }
 
-const Program& DraftRunner::run(Phase phase, std::span<const StepRow> rows, std::span<RowOut> picks) {
-    auto key = cpu_->key;
+const Program* DraftRunner::run(Phase phase, std::span<const StepRow> rows, std::span<RowOut> picks,
+                                std::span<float> confidence) {
+    auto key = device_ ? device_->key : cpu_->key;
     key.phase = phase;
     key.rows = static_cast<std::uint32_t>(rows.size());
+    if (device_) {
+        StepBlock step{};
+        step.h.rows = key.rows;
+        step.h.valid_mask = ~std::uint32_t{0} >> (kStepMaxRows - key.rows);
+        std::ranges::copy(rows, step.row);
+        for (auto& pick : picks) pick = {spec::kNoToken, 0.0F, 0.0F, RowStatus::masked};
+        device_->submit(key, step, picks, confidence);
+        return nullptr;
+    }
+
     const auto& program = cpu_->compiler.get(key);
     cpu_->executor.wait(cpu_->executor.submit(program, {rows}), picks);
-    return program;
+    return &program;
 }
 
 void DraftRunner::append(const Program& program) {
@@ -132,20 +153,20 @@ void DraftRunner::chain_draft(std::span<const std::uint32_t> prefix, std::uint32
     const auto end = end_position(after_prefix, k);
     try {
         out.reserve(k);
-        if (cpu_->state) {
-            pending_.emplace(*cpu_->state, cpu_->slot);
+        if (cpu_ && cpu_->state) {
+            pending_.emplace(*cpu_->state, slot_);
             pending_->begin(end - position_);
             staged_inputs_.reserve(end - position_);
         }
         auto token = *anchor_;
         for (auto pos = position_; pos < end; ++pos) {
             const bool propose = pos >= after_prefix;
-            const StepRow row{token, pos, cpu_->slot, kStepNoParent, 0,
+            const StepRow row{token, pos, slot_, kStepNoParent, 0,
                               step_valid | (propose ? step_sample : 0U) | (pending_ ? step_pending_state : 0U), 0, 0};
             RowOut result{};
-            const auto& program = run(Phase::draft, {&row, 1}, {&result, 1});
+            const auto* program = run(Phase::draft, {&row, 1}, {&result, 1});
             if (pending_) {
-                append(program);
+                append(*program);
                 staged_inputs_.push_back(token);
             }
             if (propose) {
@@ -186,18 +207,22 @@ void DraftRunner::forward(const spec::BlockRequest& req, std::vector<std::uint32
         const auto bit = std::uint32_t{1} << i;
         const auto visible = block_.mask == spec::BlockMask::bidirectional ? full_mask ^ bit : bit - 1U;
         const bool propose = i >= first && i - first < req.k;
-        rows[i] = {req.ids[i], position_ + i, cpu_->slot, i ? i - 1U : kStepNoParent, visible,
+        rows[i] = {req.ids[i], position_ + i, slot_, i ? i - 1U : kStepNoParent, visible,
                    step_valid | (propose ? step_sample : 0U), 0, 0};
     }
 
     std::vector<std::uint32_t> tokens;
     std::vector<float> scores;
     tokens.reserve(req.k);
-    if (cpu_->confidence) scores.reserve(req.k);
-    const auto& program = run(Phase::draft, std::span(rows).first(count), std::span(picks).first(count));
+    std::array<float, kStepMaxRows> row_scores{};
+    const auto has_confidence = !decl_.confidence.empty();
+    const auto score_rows = std::span(row_scores).first(device_ && has_confidence ? count : 0U);
+    if (has_confidence) scores.reserve(req.k);
+    const auto* program = run(Phase::draft, std::span(rows).first(count), std::span(picks).first(count), score_rows);
     for (auto i = first; i < first + req.k; ++i) {
         tokens.push_back(picked(picks[i]));
-        if (cpu_->confidence) scores.push_back(cpu_->confidence(program, cpu_->arena, i));
+        if (has_confidence)
+            scores.push_back(program ? cpu_->confidence(*program, cpu_->arena, i) : score_rows[i]);
     }
     proposals = std::move(tokens);
     confidence = std::move(scores);
@@ -217,7 +242,7 @@ void DraftRunner::accept(std::span<const std::uint32_t> emitted) {
     try {
         const auto next = end_position(position_, emitted.size());
         const auto count = next - position_;
-        if (cpu_->state) {
+        if (cpu_ && cpu_->state) {
             if (!(pending_ && count <= staged_inputs_.size() &&
                   std::ranges::equal(std::span(staged_inputs_).subspan(1, count - 1U),
                                      emitted.first(count - 1U)))) {
@@ -225,14 +250,14 @@ void DraftRunner::accept(std::span<const std::uint32_t> emitted) {
                 // failed, or verification consumed beyond the staged inputs.
                 // Keep the old image published until the whole replay succeeds.
                 abort();
-                pending_.emplace(*cpu_->state, cpu_->slot);
+                pending_.emplace(*cpu_->state, slot_);
                 pending_->begin(count);
                 auto token = *anchor_;
                 for (std::uint32_t i = 0; i < count; ++i) {
-                    const StepRow row{token, position_ + i, cpu_->slot, kStepNoParent, 0,
+                    const StepRow row{token, position_ + i, slot_, kStepNoParent, 0,
                                       step_valid | step_pending_state, 0, 0};
                     RowOut ignored{};
-                    append(run(Phase::state_only, {&row, 1}, {&ignored, 1}));
+                    append(*run(Phase::state_only, {&row, 1}, {&ignored, 1}));
                     token = emitted[i];
                 }
             }

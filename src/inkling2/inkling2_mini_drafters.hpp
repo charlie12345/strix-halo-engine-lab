@@ -13,17 +13,49 @@
 #include "strix/model_data/inkling2_mini.hpp"
 #include "strix/spec/chain_arm.hpp"
 #include "strix/spec/dflash_drafter.hpp"
+#include "inkling2_mini_dspark_taps.hpp"
 #include "inkling2_mini_weight_options.hpp"
+#include "spec/dflash/dflash_rows.hpp"
+#include "spec/dflash/resident_plan.hpp"
 
+#include <algorithm>
 #include <filesystem>
 #include <functional>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
 namespace strix::inkling2 {
+
+[[nodiscard]] inline std::string mini_dflash_config_problem(const spec::dflash::Config& c) {
+    if (c.hidden != kHiddenWidth) return "hidden width differs from the target";
+    if (c.mask_token >= kVocabulary || c.vocab < kOutputVocabulary) return "vocabulary differs from the target";
+    if (!std::ranges::equal(c.target_layers, MiniDSparkTapPlan::visits)) return "tap visits differ from the tap plan";
+    try {
+        (void)spec::dflash::ResidentPlan(c, kOutputVocabulary, c.block, spec::dflash::row_ops::kMaxTopK, true);
+        return {};
+    } catch (const std::invalid_argument& error) {
+        return error.what();
+    }
+}
+
+// Used by both CLI and service before allocating the drafter. Check the
+// tensor schema as well as the shape so an incompatible default can decline.
+[[nodiscard]] inline std::string mini_dflash_asset_problem(const std::filesystem::path& path) {
+    try {
+        if (std::filesystem::is_regular_file(path))
+            return mini_dflash_config_problem(spec::dflash::open_asset(path).config);
+        auto config = spec::dflash::load_config(path);
+        if (auto problem = mini_dflash_config_problem(config); !problem.empty()) return problem;
+        (void)spec::dflash::open_lookup(config, path);
+        return {};
+    } catch (const std::exception& error) {
+        return error.what();
+    }
+}
 
 [[nodiscard]] inline std::vector<spec::ChainArm> mini_draft_arms(spec::ChainDrafter* sidecar,
     spec::ChainDrafter* block, bool block_wins_ties, bool hip) {

@@ -146,6 +146,43 @@ recibo de despliegue. La colocación en par (capas o tensor) es una función de 
 
 ## Medidas
 
+### Decode en Strix Halo
+
+Los nodos Strix Halo usados en estas pruebas tienen Radeon 8060S, 128 GB por nodo y límites de potencia
+de fábrica.
+
+Medido en `697e0a9296`, 2026-11-30. CLI en FAST con sus ajustes por defecto, una petición y hasta 256
+tokens de salida. Hy4 usa BASE como referencia. Prompts de prosa.
+
+| Modelo | Hardware | Especulación | Prompt (tokens) | Por defecto (tok/s) | Plano (tok/s) |
+| --- | --- | --- | --- | ---: | ---: |
+| Hy4-flash | 1 nodo | Draft | 2,048 / 8,192 / 32,500 | 24.9 / 25.3 / 26.8 | 17.0 / 17.0 / 16.9 |
+
+Medido en `42fd3c3f7e`, 2026-11-30. CLI en FAST con sus ajustes por defecto, una petición y hasta 128
+tokens de salida. Hy4 usa BASE como referencia.
+
+| Modelo | Hardware | Especulación | Prompt (tokens) | Por defecto (tok/s) | Plano (tok/s) |
+| --- | --- | --- | --- | ---: | ---: |
+| Hy4-flash | 1 nodo | Draft | 2,048 / 8,192 | 23.9 / 24.1 | 17.0 / 17.0 |
+| Hy4-flash | Par USB4 | Draft | 2,048 / 8,192 | 31.1 / 28.6 | — |
+
+Escalado del par frente a un nodo con el draft por defecto, en el orden de los prompts. Hy4-flash 1.30× / 1.19×.
+
+### Prefill en Strix Halo
+
+Medido en `42fd3c3f7e`, 2026-11-30. FAST con sus ajustes por defecto salvo donde figura TURBO. Los pares
+medidos usaron transporte USB4 host-only en la configuración 2bq. Las filas CLI de 32,500 tokens proceden
+de una sola ejecución. En HTTP se descartó el calentamiento.
+
+| Modelo | Hardware | Ruta | Perfil | Prompt (tokens) | Prefill (tok/s) |
+| --- | --- | --- | --- | --- | ---: |
+| Hy4-flash | 1 nodo | CLI | FAST | 2,048 / 8,192 / 32,500 | 822.3 / 782.3 / 735.5 |
+| Hy4-flash | Par USB4 | CLI (capas) | FAST | 2,048 / 8,192 / 32,500 | 818.0 / 1,354.1 / 1,326.3 |
+
+Escalado del par frente a un nodo, en el orden de los tamaños de prompt de la tabla. Hy4-flash 0.99× / 1.73× / 1.80×.
+
+### Mediciones anteriores
+
 Clase (ver [Clase aritmética](#clase-aritmética)): la línea de la ruta por defecto es BASE; las filas de la tabla usan la
 palanca FAST `prompt_rows` y no están cualificadas; paquete Q4_K_M; nodos Strix Halo de 128 GB
 cada uno; el par es el reparto por capas con corte 21 sobre USB4. Cada fila es una ejecución del runner por

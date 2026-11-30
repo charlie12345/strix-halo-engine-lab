@@ -7,6 +7,7 @@
 #include "core/dense_row_plan.hpp"
 #include "core/f16_tile_gemm.hpp"
 #include "core/gemv_rows.hpp"
+#include "strix/core/rows.hpp"
 #include "strix/device/decode_geometry.hpp"
 #include "strix/fma_rows_policy.hpp"
 
@@ -18,6 +19,8 @@ namespace strix::core::fma_rows {
 // only for the WMMA tile.
 enum class Bf16RowsPath : unsigned char { refused, tight_rows, wmma, fma };
 enum class Bf16RowsSchedule : unsigned char { legacy, compact_narrow };
+// Verify uses the decode reduction even when it contains several physical row buckets.
+enum class Bf16RowsPurpose : unsigned char { automatic, verify };
 
 // Select only inside the incumbent WMMA path. Pitched weights stay on its pitched kernel.
 constexpr bool admits_bf16_compact_projection(unsigned width, unsigned rows, const Bf16RowProjection& projection) {
@@ -43,9 +46,12 @@ inline bool bf16_compact_call_split(const float* input, unsigned width, unsigned
 }
 
 inline Bf16RowsPath bf16_rows_path(unsigned input_width, unsigned rows, std::span<const Bf16RowProjection> projections,
-                                   unsigned max_outputs) noexcept {
+                                   unsigned max_outputs,
+                                   Bf16RowsPurpose purpose = Bf16RowsPurpose::automatic) noexcept {
     constexpr auto max_elements = std::numeric_limits<std::size_t>::max() / sizeof(float);
-    const auto group_limit = rows <= gemv_rows::max_rows ? dense_linear::kTightGroupMax : kGroupMax;
+    if (purpose == Bf16RowsPurpose::verify && rows > rows::kWideVerifyRows) return Bf16RowsPath::refused;
+    const bool tight = rows <= gemv_rows::max_rows || purpose == Bf16RowsPurpose::verify;
+    const auto group_limit = tight ? dense_linear::kTightGroupMax : kGroupMax;
     if (rows > std::numeric_limits<unsigned>::max() - 128U || rows == 0U || input_width == 0U || input_width % 16U != 0U ||
         input_width > max_elements / rows || projections.empty() || projections.size() > group_limit)
         return Bf16RowsPath::refused;
@@ -65,7 +71,7 @@ inline Bf16RowsPath bf16_rows_path(unsigned input_width, unsigned rows, std::spa
             projection.outputs > std::numeric_limits<std::size_t>::max() / pitch)
             return Bf16RowsPath::refused;
     }
-    if (rows <= gemv_rows::max_rows)  // the tight-row epilogue has the incumbent store only
+    if (tight)  // the tight-row epilogue has the incumbent store only
         return projections.front().round_separate ? Bf16RowsPath::refused : Bf16RowsPath::tight_rows;
     const auto aligned_weights = [](const Bf16RowProjection& projection) {
         return reinterpret_cast<std::uintptr_t>(projection.weights) % 16U == 0U;
@@ -108,10 +114,13 @@ inline bool bf16_rows_input_aligned(const float* input) noexcept {
 }
 
 inline bool bf16_rows_call_admitted(const float* input, unsigned width, unsigned rows,
-                                    std::span<const Bf16RowProjection> projections, unsigned max_outputs) {
+                                    std::span<const Bf16RowProjection> projections, unsigned max_outputs,
+                                    Bf16RowsPurpose purpose = Bf16RowsPurpose::automatic) {
     return bf16_rows_input_aligned(input) &&
            for_each_bf16_projection_group<kGroupMax>(projections, true, [&](auto group) {
-               return bf16_rows_path(width, rows, group, max_outputs) != Bf16RowsPath::refused;
+               return bf16_rows_path(width, rows, group, max_outputs, purpose) != Bf16RowsPath::refused &&
+                   (purpose != Bf16RowsPurpose::verify || rows <= gemv_rows::max_rows ||
+                    image_routes_order_free(input, width, rows, group, true));
            });
 }
 

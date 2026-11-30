@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <iostream>
 #include <cstdio>
 #include <stdexcept>
 #include <utility>
@@ -45,8 +46,8 @@ class LeaderService final : public sv::SessionService {
 
     static sv::ApiConfig api_config(const Options& options, const LeaderAssets& assets, const sv::CohortSession& session) {
         sv::ApiConfig config;
-        session.configure_api(config);
         bind_api(config, options, assets.tokenizer);
+        session.configure_api(config);
         config.sessions_enabled = static_cast<bool>(assets.turn);
         return config;
     }
@@ -55,7 +56,12 @@ public:
         : assets_(std::move(assets)), owner_(assets_),
           api_(api_config(options, assets_, owner_.session()), assets_.tokenizer, owner_.queue(),
                assets_.backend->max_positions(), assets_.backend->supports_final_logits()) {
-        if (options.session_cli) {
+        if (!options.prompt_u32.empty()) {
+            const auto config = api_config(options, assets_, owner_.session());
+            std::cout << sv::run_token_cli(runtime(), owner_.queue(), options.prompt_u32, options.max_tokens,
+                                          config.stop_tokens).dump() << '\n';
+            startup_ = 0;
+        } else if (options.session_cli) {
             const auto result = sv::run_cohort_cli(owner_.session(), owner_.queue(), *options.session_cli,
                 [this](const std::string& id) {
                     sv::GenerationJob job;
@@ -143,6 +149,10 @@ Options parse_options(std::span<const std::string> arguments) {
             const auto& mode = value();
             if (mode != "on" && mode != "off") throw std::invalid_argument("--prefix-cache needs on or off");
             o.prefix_reuse = mode == "on";
+        } else if (a == "--pair-decode-batch") {
+            const auto& mode = value();
+            if (mode != "on" && mode != "off") throw std::invalid_argument(a + " needs on or off");
+            o.pair_decode_batch = mode == "on";
         } else if (a == "--session-prompt" || a == "--session-suffix" || a == "--session-save" ||
                    a == "--session-load" || a == "--session-output" || a == "--session-control-output") {
             if (!o.session_cli) o.session_cli.emplace();
@@ -155,6 +165,9 @@ Options parse_options(std::span<const std::string> arguments) {
             else if (a == "--session-load") cli.load = path;
             else if (a == "--session-output") cli.output = path;
             else cli.control_output = path;
+        } else if (a == "--prompt-u32") {
+            o.prompt_u32 = value();
+            if (o.prompt_u32.empty()) throw std::invalid_argument("--prompt-u32 needs a path");
         } else if (a == "--tokenizer") o.tokenizer = value();
         else if (a == "--max-tokens" || a == "--slots") {
             const auto& text = value();
@@ -179,6 +192,8 @@ Options parse_options(std::span<const std::string> arguments) {
         else throw std::invalid_argument("unknown ernie option: " + a + " (see --help)");
     }
     if (!o.slots_given && o.pair.context > pair::kContextLimit) o.slots = 1U;
+    if (o.pair_decode_batch && (o.world != 2U || o.slots < 2U))
+        throw std::invalid_argument("--pair-decode-batch on needs --world 2 and at least two slots");
     if (o.world == 1U) {
         if (o.pair.rank == 1U) throw std::invalid_argument("--world 1 needs rank 0");
         o.pair.rank = 0U;
@@ -188,6 +203,7 @@ Options parse_options(std::span<const std::string> arguments) {
     if (o.session_cache_mb != 0U && o.pair.decoded_tile)
         throw std::invalid_argument("--session-cache-mb requires exact KV rows");
     if (o.session_cli) {
+        if (!o.prompt_u32.empty()) throw std::invalid_argument("--prompt-u32 conflicts with the named-session CLI");
         const auto& cli = *o.session_cli;
         if (o.session_cache_mb == 0U || cli.prompt.empty() == cli.load.empty())
             throw std::invalid_argument("session CLI needs --session-cache-mb and exactly one of --session-prompt or --session-load");
@@ -225,6 +241,7 @@ sv::Json effective_config(const Options& options) {
     values.set("draft", entry(sv::Json(draft.enabled ? options.pair.draft : "off"),
                               draft.enabled ? (options.pair.draft_given ? "cli" : "model") : draft.source.data()));
     values.set("http_slots", entry(sv::Json(std::uint64_t{options.slots}), options.slots_given ? "cli" : "builtin"));
+    values.set("pair_decode_batch", sv::Json(options.pair_decode_batch));
     values.set("max_tokens", entry(sv::Json(std::uint64_t{options.max_tokens}), options.max_tokens_given ? "cli" : "builtin"));
     values.set("tokenizer", entry(sv::Json(tokenizer_path(options)), options.tokenizer.empty() ? "model dir" : "cli"));
 
@@ -262,7 +279,8 @@ sv::Json effective_config(const Options& options) {
         lever("prefix_cache", "the shared lane home can retain aligned prompt and reply inputs in their resident slots");
         lever("schedule", "pair::cohort_config: model draft on slot zero with the same draft limit as the native rank");
     } else {
-        lever("http_slots", "shared CohortSession over resident pair lanes, one physical decode row per pass");
+        lever("http_slots", options.pair_decode_batch ? "shared CohortSession over packed pair decode rounds"
+            : "shared CohortSession over resident pair lanes, one physical decode row per pass");
         lever("per-request reset", "attention caches restart at position 0 for every request; nothing is carried between requests");
         lever("schedule", "pair::cohort_config: whole prompt in one pipeline call and the same draft limit as the native rank");
     }
@@ -288,6 +306,10 @@ void bind_api(sv::ApiConfig& config, const Options& options, std::shared_ptr<con
     if (!options.model_id.empty()) config.model_id = options.model_id;
     config.default_max_tokens = options.max_tokens;
     config.strict_context_limit = true;
+    config.capabilities_extra = [batch = options.pair_decode_batch, slots = options.slots, world = options.world](sv::Json& out) {
+        out.set("pair_decode_batch", sv::Json(batch));
+        out.set("decode_batch_max_lanes", sv::Json(std::uint64_t{world == 1U || batch ? slots : 1U}));
+    };
 }
 
 const char* usage() {
@@ -306,8 +328,12 @@ const char* usage() {
            "  --port P                  pair link port for ERNIE_TRANSPORT=tcp (default 47731)\n"
            "  --ctx N                   positions per request = cache size of both ranks (default 16384, at most 1048576)\n"
            "  --max-tokens N            default reply cap (default 64)\n"
+           "  --prompt-u32 FILE         run one greedy request using this server's route and exit\n"
            "  --slots N                 resident pair lanes (1..8, auto: 8 through 16K context, else 1); match both ranks\n"
-           "  --profile exact|fast|turbo fast is the default\n"
+           "  --pair-decode-batch on|off  pack decode rows into one forward per rank, match both ranks (default off)
+"
+           "  --profile exact|fast|turbo fast is the default
+"
            "  --prefill-window ROWS     fixed width fallback, 2048 by default\n"
            "  --draft MODE              auto (default), lookup, dspark or off; greedy requests only (also --no-mtp or STRIX_MTP=0)\n"
            "  --draft-depth N           maximum draft tokens (0 disables drafting; default 7)\n"

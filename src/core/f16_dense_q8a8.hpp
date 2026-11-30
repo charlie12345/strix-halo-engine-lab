@@ -12,6 +12,7 @@
 // filling View; nothing here names a model.
 // Limits (callers check with supported()): in % 128 == 0, x_stride % 32 == 0, in <= x_stride.
 #include "f16_dense_tall.hpp"
+#include "wmma_tiled_panel_hip.hpp"
 #include "../attn_core/wmma_types.hpp"  // the operand-image epilogue rounds with the attention cores' to_operand
 #include "../hip/weight/ggml_sources.hpp"
 #include "../ops/glu/glu.hpp"  // epilogue<Round::bf16>: the Linear store epilogue (View::round_bf16, StoreRounded)
@@ -199,6 +200,50 @@ __global__ __launch_bounds__(32 * Waves) void kernel_image(View v, std::uint16_t
     core<TC>(nullptr, v.in, v.rows, Cols<Waves, Form>{v}, lds, StoreImage<E>{v.count, v.tile0, image, e});
 }
 
+template <wmma_panel::Width Width>
+using Q8Panel = wmma_panel::Tile<wmma_panel::WeightClass::dense_q8, Width>;
+
+template <wmma_panel::Width Width, unsigned Form> struct PanelCols : Cols<Q8Panel<Width>::waves, Form> {
+    using Base = Cols<Q8Panel<Width>::waves, Form>;
+    static constexpr unsigned kWaveTiles = Q8Panel<Width>::dense_wave_tiles;
+    __device__ __forceinline__ void stage_block(unsigned tile, unsigned col, unsigned unit, U4* lds) const {
+        Base::WeightSource::template stage_block<Form>(this->stage_at(tile, col, unit), lds);
+    }
+};
+
+template <wmma_panel::Width Width, unsigned Form, class S>
+__global__ __launch_bounds__(Q8Panel<Width>::threads) void kernel_panel(View v, S store) {
+    using Tile = Q8Panel<Width>;
+    __shared__ Storage<Tile::column_tiles, Tile::staged_k> lds;
+    static_assert(sizeof(lds) == Tile::lds_bytes);
+    if constexpr (requires { store.image; }) {
+        if (v.batch > 1U) store.image += static_cast<std::size_t>(blockIdx.z) * v.batch_out;
+    }
+    select_product(v);
+    core<Tile::column_tiles>(nullptr, v.in, v.rows,
+                             PanelCols<Width, Form>{Cols<Tile::waves, Form>{v}}, lds, store);
+}
+
+template <wmma_panel::Width Width, unsigned Form, class S>
+void launch_panel(const View& v, S store, hipStream_t stream) {
+    using Tile = Q8Panel<Width>;
+    const dim3 grid(v.rows / Tile::rows + unsigned(v.rows % Tile::rows != 0U),
+                    v.count / Tile::outputs, v.batch > 1U ? v.batch : 1U);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (kernel_panel<Width, Form, S>), grid, dim3(Tile::threads), 0, stream, v, store);
+}
+
+template <unsigned Form, class S>
+bool try_panel(View v, S store, const char* site, hipStream_t stream) {
+    using wmma_panel::WeightClass;
+    using wmma_panel::Width;
+    const auto width = wmma_panel::hip::select<WeightClass::dense_q8,
+        kernel_panel<Width::rows64, Form, S>, kernel_panel<Width::rows128, Form, S>>(site, v.count, v.in, v.rows);
+    v.tile0 = 0U;
+    if (width == Width::rows128) launch_panel<Width::rows128, Form>(v, store, stream);
+    else if (width == Width::rows64) launch_panel<Width::rows64, Form>(v, store, stream);
+    return width != Width::legacy;
+}
+
 inline bool supported(const View& v) {
     return ::strix::weight::hip::Q8F16Source::supported(v) &&
            (v.batch <= 1U || (v.batch <= 65535U && v.batch_in % 32U == 0U)) &&
@@ -250,6 +295,14 @@ template <unsigned Waves> inline void launch_form(const View& v, unsigned form, 
 // Caller checks supported(v) and the launch error (hipGetLastError).
 inline void enqueue(const View& v, hipStream_t stream, unsigned waves = 0U, unsigned form = kFormRule) {
     const unsigned f = form_for(form);
+    if (waves == 0U && wmma_panel::hip::requested() != wmma_panel::Width::legacy) {
+        const auto panel = [&]<unsigned Form>() {
+            if (v.round_bf16 != 0U)
+                return try_panel<Form>(v, StoreRounded{v.count, 0U, v.accumulate, v.bias}, "dense_q8_linear", stream);
+            return try_panel<Form>(v, Store{v.count, 0U, v.accumulate}, "dense_q8_raw", stream);
+        };
+        if (f == kWPacked ? panel.template operator()<kWPacked>() : panel.template operator()<0U>()) return;
+    }
     if (waves_for(v.rows, v.in, waves) == 16U) launch_form<16>(v, f, stream);
     else launch_form<8>(v, f, stream);
 }
@@ -282,6 +335,11 @@ template <class E>
 inline void enqueue_image(const View& v, std::uint16_t* image, typename E::Args e, hipStream_t stream, unsigned waves = 0U,
                           unsigned form = kFormRule) {
     const unsigned f = form_for(form);
+    if (waves == 0U && wmma_panel::hip::requested() != wmma_panel::Width::legacy) {
+        const StoreImage<E> store{v.count, 0U, image, e};
+        if (f == kWPacked ? try_panel<kWPacked>(v, store, "dense_q8_image", stream)
+                          : try_panel<0U>(v, store, "dense_q8_image", stream)) return;
+    }
     if (waves_for(v.rows, v.in, waves) == 16U) launch_image_form<16, E>(v, image, e, f, stream);
     else launch_image_form<8, E>(v, image, e, f, stream);
 }

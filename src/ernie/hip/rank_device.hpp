@@ -49,24 +49,29 @@ template <class T> T* device_alloc(std::size_t n) {
 class RankForward {
 public:
     // positions: the request context (--ctx); the attention caches, rope tables and selection buffers are sized by it.
-    RankForward(Weights& w, unsigned first, unsigned last, unsigned positions, unsigned slots = 1U,
+    // rows_cap: rows of one layers() call (the pair prompt window by default). ffn_tp / attn_tp: the two-rank
+    // tensor-parallel share of every layer (FfnTp, AttentionLayer::set_tp; nullptr = one rank, the unchanged path).
+    // prefill_iu4: the layer of the opt-in low-bit routed prefill pilot (one-rank layers only).
+    RankForward(Weights& w, unsigned first, unsigned last, unsigned positions, unsigned slots = 1U, unsigned rows_cap = kMaxRows,
+                const FfnTp* ffn_tp = nullptr, xport::tp_rows_join::RowsJoin* attn_tp = nullptr,
                 std::optional<unsigned> prefill_iu4 = {})
-        : first_(first), last_(last), site_scratch_(w, kMaxRows), ffn_scratch_(kMaxRows),
-          attn_scratch_(std::min(kAttentionRows, kMaxRows), positions) {
+        : first_(first), last_(last), rows_cap_(rows_cap), site_scratch_(w, rows_cap), ffn_scratch_(rows_cap),
+          attn_scratch_(std::min(kAttentionRows, (rows_cap + 127U) / 128U * 128U), positions) {  // scratch rows: whole 128-row pieces
         for (unsigned l = first; l < last; ++l) {
             const auto p = "model.layers." + std::to_string(l) + ".";
             sites_.push_back(std::make_unique<ResidualSite>(w, p + "self_attention_hyper_connection.",
                                                                  p + "input_layernorm.weight", site_scratch_));
             sites_.push_back(std::make_unique<ResidualSite>(w, p + "mlp_hyper_connection.",
                                                                  p + "post_attention_layernorm.weight", site_scratch_));
-            ffn_.push_back(std::make_unique<FfnLayer>(w, l, ffn_scratch_, 1.0F, prefill_iu4 == l));
+            ffn_.push_back(std::make_unique<FfnLayer>(w, l, ffn_scratch_, 1.0F, ffn_tp, prefill_iu4 == l));
         }
         for (unsigned l = first; l < last; ++l) attention_.push_back(std::make_unique<AttentionLayer>(w, l, positions, std::string{}, 0.0, &attn_scratch_,
             AttentionLayer::History::pooled, slots));
-        streams_ = device_alloc<float>(std::size_t{kMaxRows} * kFlat);
-        next_ = device_alloc<float>(std::size_t{kMaxRows} * kFlat);
-        x_ = device_alloc<float>(std::size_t{kMaxRows} * kHidden);
-        branch_ = device_alloc<float>(std::size_t{kMaxRows} * kHidden);
+        for (auto& a : attention_) a->set_tp(attn_tp);
+        streams_ = device_alloc<float>(std::size_t{rows_cap} * kFlat);
+        next_ = device_alloc<float>(std::size_t{rows_cap} * kFlat);
+        x_ = device_alloc<float>(std::size_t{rows_cap} * kHidden);
+        branch_ = device_alloc<float>(std::size_t{rows_cap} * kHidden);
     }
     ~RankForward() {
         for (void* p : {static_cast<void*>(streams_), static_cast<void*>(next_), static_cast<void*>(x_),
@@ -191,11 +196,11 @@ public:
     // Device bytes of the shared transient buffers: residual sites, FFN, and the step rows (streams, next, x, branch).
     [[nodiscard]] std::size_t scratch_bytes() const {
         return site_scratch_.bytes() + ffn_scratch_.bytes() + attn_scratch_.bytes() +
-               sizeof(float) * std::size_t{kMaxRows} * (2U * kFlat + 2U * kHidden);
+               sizeof(float) * std::size_t{rows_cap_} * (2U * kFlat + 2U * kHidden);
     }
 
 private:
-    unsigned first_, last_;
+    unsigned first_, last_, rows_cap_;
     SiteScratch site_scratch_;  // transient buffers of every residual site (one site runs at a time)
     FfnScratch ffn_scratch_;    // transient buffers of every FFN
     AttentionScratch attn_scratch_;  // transient buffers of every attention layer (launches of up to kAttentionRows rows)
@@ -223,7 +228,7 @@ public:
                                    settings.decoded_tile, settings.expert_grouping),
           first_(rank_ == 0U ? 0U : kCut), last_(rank_ == 0U && !local ? kCut : kLayers),
           separate_ffn_(settings.expert_grouping && settings.decoded_tile),
-          forward_(w_, first_, last_, settings.context, slots, settings.prefill_iu4), probe_(std::move(probe)), host_rows_(std::size_t{kMaxRows} * kFlat) {
+          forward_(w_, first_, last_, settings.context, slots, kMaxRows, nullptr, nullptr, settings.prefill_iu4), probe_(std::move(probe)), host_rows_(std::size_t{kMaxRows} * kFlat) {
         // The head runs on the last row of a step (plain decode) or on a DSpark verify window (<= 128 rows), never on a
         // whole prompt step: its rows (logits rows x vocab FP32) are sized by those, not by kMaxRows.
         if (rank_ == 1U || local) head_ = std::make_unique<Head>(w_, AttentionLayer::kMaxRows);
@@ -242,6 +247,21 @@ public:
         embed_upload(ids);
         forward_.grouped_layers(plan, static_cast<unsigned>(ids.size()), separate_ffn_, stream_, draft_observer_);
         serve_head(plan, groups, prompt, final, reply);
+    }
+    std::span<const float> lead_group(std::span<const session::SlotBook::Group> plan,
+                                      std::span<const std::uint32_t> ids) {
+        const auto rows = static_cast<unsigned>(ids.size());
+        embed_upload(ids);
+        forward_.grouped_layers(plan, rows, separate_ffn_, stream_, {});
+        return download_rows(rows);
+    }
+    void follow_group(std::span<const session::SlotBook::Group> plan, std::span<const pair::ServeGroup> groups,
+                      std::span<const float> seam, pair::ServeReply& reply) {
+        const auto rows = static_cast<unsigned>(plan.size());
+        check(hipMemcpyAsync(forward_.streams(), seam.data(), seam_bytes(rows), hipMemcpyHostToDevice, stream_),
+              "decode round seam upload");
+        forward_.grouped_layers(plan, rows, separate_ffn_, stream_, draft_observer_);
+        serve_head(plan, groups, false, true, reply);
     }
     std::size_t image_bytes(unsigned rows) const { return forward_.image_bytes(rows); }
     std::vector<std::byte> capture_image(unsigned lane, unsigned rows) {

@@ -284,6 +284,15 @@ struct ShortBf16Projection {
                reinterpret_cast<std::uintptr_t>(out) % 16U == 0U && reinterpret_cast<std::uintptr_t>(w) % 8U == 0U;
     }
 
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+    __device__ void prefetch_weights() const {
+        const auto column = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
+        if (column >= outputs || column % 64U != 0U) return;
+        for (unsigned k = 0; k < Inputs; ++k)
+            cuda_core::prefetch_l2(weights + std::size_t{k} * outputs + column);
+    }
+#endif
+
     __device__ void operator()(std::size_t i) const {
         if constexpr (Columns == 1U) {
             const auto* row = input + (i / outputs) * Inputs;

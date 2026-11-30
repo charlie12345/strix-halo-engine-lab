@@ -1,4 +1,5 @@
 #include "strix/serve/cohort_decode.hpp"
+#include "strix/serve/job_sampling.hpp"
 
 #include <array>
 #include <cstdint>
@@ -26,10 +27,10 @@ std::array<float, 5> final_row(std::uint32_t fed, std::uint64_t position) {
 
 class FakeBackend final : public CohortBackend {
 public:
-    explicit FakeBackend(bool sampling = true) : sampling_(sampling) {}
+    explicit FakeBackend(bool sampling = true, std::uint32_t count = 3) : sampling_(sampling), count_(count) {}
 
-    std::uint32_t lanes() const override { return 3; }
-    std::uint32_t rows_per_forward() const override { return 12; }
+    std::uint32_t lanes() const override { return count_; }
+    std::uint32_t rows_per_forward() const override { return std::max(count_, 12U); }
     std::uint32_t max_positions() const override { return 512; }
     bool supports_final_logits() const override { return sampling_; }
 
@@ -37,6 +38,7 @@ public:
         if (first) {
             positions_.at(lane) = 0;
             markers_.at(lane) = tokens.front();
+            committed.at(lane).clear();
         }
         positions_.at(lane) += tokens.size();
     }
@@ -45,6 +47,8 @@ public:
                 std::span<std::uint32_t> top) override {
         check(pending_.empty(), "verify starts outside a pending window");
         pending_.assign(groups.begin(), groups.end());
+        pending_ids_.assign(tokens.begin(), tokens.end());
+        peak_lanes = std::max(peak_lanes, groups.size());
         std::size_t base = 0;
         bool greedy = false, sampled = false;
         for (const auto& g : groups) {
@@ -72,22 +76,33 @@ public:
     }
 
     void commit(std::span<const std::uint32_t> accept) override {
-        for (std::size_t i = 0; i < accept.size(); ++i) positions_.at(pending_.at(i).lane) += accept[i];
+        std::size_t offset = 0;
+        for (std::size_t i = 0; i < accept.size(); ++i) {
+            const auto& group = pending_.at(i);
+            positions_.at(group.lane) += accept[i];
+            const auto kept = std::span<const std::uint32_t>(pending_ids_).subspan(offset, accept[i]);
+            committed.at(group.lane).insert(committed.at(group.lane).end(), kept.begin(), kept.end());
+            offset += group.rows;
+        }
         pending_.clear();
     }
 
     void release(std::uint32_t) override {}
 
+    std::size_t peak_lanes = 0;
+    std::array<std::vector<std::uint32_t>, 16> committed;
     unsigned reads = 0;
     unsigned score_flag_errors = 0;
     bool mixed_window = false;
 
 private:
     bool sampling_;
-    std::array<std::uint64_t, 3> positions_{};
-    std::array<std::uint32_t, 3> markers_{};
-    std::array<std::array<float, 5>, 3> logits_{};
+    std::uint32_t count_;
+    std::array<std::uint64_t, 16> positions_{};
+    std::array<std::uint32_t, 16> markers_{};
+    std::array<std::array<float, 5>, 16> logits_{};
     std::vector<CohortGroup> pending_;
+    std::vector<std::uint32_t> pending_ids_;
 };
 
 std::map<std::uint64_t, CohortResult> run(FakeBackend& backend, const std::vector<CohortRequest>& requests) {
@@ -104,7 +119,7 @@ std::map<std::uint64_t, CohortResult> run(FakeBackend& backend, const std::vecto
 }
 
 std::vector<std::uint32_t> reference(const CohortRequest& request) {
-    strix::TokenSampler sampler(request.sampling, strix::TokenSamplerOptions{});
+    strix::TokenSampler sampler(request.sampling, request.sampler_options);
     auto token = request.prompt.back();
     std::vector<std::uint32_t> ids;
     for (std::uint64_t i = 0; i < request.max_tokens; ++i) {
@@ -154,5 +169,33 @@ int main() {
     check(mixed.reads == 128U && reordered.reads == 128U && solo.reads == 64U, "one readback per sampled decision");
     check(greedy_backend.score_flag_errors == 0U && mixed.score_flag_errors == 0U && reordered.score_flag_errors == 0U &&
               solo.score_flag_errors == 0U, "verify groups flag exactly the lanes that read their final logits");
+    auto focal = sampled;
+    focal.sampler_options.trace_rng = true;
+    FakeBackend baseline(true, 1);
+    const auto one = run(baseline, {focal}).at(focal.id);
+    const auto expected = reference(focal);
+    check(one.ids == expected && one.sampling_receipt.find("\"rng_digest\":") != std::string::npos,
+          "C1 records the seeded target draws");
+    std::vector<std::uint32_t> expected_commit{focal.prompt.back()};
+    expected_commit.insert(expected_commit.end(), expected.begin(), expected.end() - 1);
+    check(baseline.committed[0] == expected_commit, "C1 committed the expected input IDs");
+
+    for (const std::uint32_t width : {8U, 16U}) {
+        FakeBackend backend(true, width);
+        std::vector<CohortRequest> requests;
+        for (std::uint32_t i = 0; i + 1 < width; ++i) {
+            auto filler = sampled;
+            filler.id = 100U + i;
+            filler.sampling.seed = 500U + i;
+            requests.push_back(std::move(filler));
+        }
+        requests.push_back(focal);
+        const auto results = run(backend, requests);
+        const auto& result = results.at(focal.id);
+        check(backend.peak_lanes == width, "the backend performed a full-width verify");
+        check(result.error.empty() && result.ids == one.ids && result.sampling_receipt == one.sampling_receipt,
+              "C8 and C16 preserve C1 sample IDs and RNG digest after changing slots");
+        check(backend.committed.at(width - 1) == expected_commit, "C8 and C16 preserve the C1 backend commits");
+    }
     return failures == 0 ? 0 : 1;
 }

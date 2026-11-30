@@ -539,6 +539,7 @@ bool ReplicatedCohort::proposal_is_local(std::uint32_t lane, std::uint32_t room)
 }
 
 void ReplicatedCohort::propose_round(std::span<const CohortProposal> lanes) {
+    if (local_.proposal_round_is_local(lanes)) return;
     // a two-rank drafter runs the round's pass on both ranks; a rank 0 drafter is a query like propose; a backend
     // without a round (the default no-op) sends nothing
     if (options_.collective_reads && local_.proposes_in_round()) {

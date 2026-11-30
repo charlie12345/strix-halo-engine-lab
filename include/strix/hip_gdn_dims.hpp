@@ -5,6 +5,7 @@
 // beta/gate = raw in_proj_b / in_proj_a outputs [row][value_heads], z = [row][value_heads*128].
 // Gated-norm kind: sigmoid (Flash-Next) or swish (qwen35: core * rsqrt(..) * w * silu(z)).
 // small_type: ggml kinds 0/1/30 = F32/F16/BF16 for conv/dt/a/norm. Home: shared (HIP core), launcher TU.
+#include <cstddef>
 #include <cstdint>
 
 namespace strix {
@@ -21,6 +22,12 @@ struct HipGdnDimsStep {
     // loads `matrix` once before any store, so out of place is bitwise the in-place result and leaves `matrix` intact
     // (a verify window's checkpoint, src/core/window_state_buffers.hpp).
     float* matrix_out = nullptr;
+    // Deferred convolution leaves the input history intact. Each optional tape is compact by row,
+    // except that matrix checkpoints use checkpoint_stride floats between successive images.
+    std::uint16_t* conv_out = nullptr;
+    std::uint16_t* conv_tape = nullptr;
+    float* checkpoints = nullptr;
+    std::size_t checkpoint_stride = 0;
 };
 void hip_gdn_decode_step_dims(const HipGdnDimsStep& step, void* stream);
 // Several slots' windows in ONE step (one launch per stage instead of one step per slot): group g owns rows
@@ -40,4 +47,18 @@ struct HipGdnSlotGroups {
     HipGdnSlotGroup group[kHipGdnSlotGroups];
 };
 void hip_gdn_decode_step_slots(const HipGdnDimsStep& step, const HipGdnSlotGroups& groups, void* stream);
+
+// A partial commit across uniform layers. Operands are the prepared QKV, beta and gate left by verify.
+// A selected checkpoint, when present, supplies the recurrence image directly. The convolution always
+// uses the coded samples. Sources and destinations are separate banks and all pitches count elements.
+struct HipGdnPartialCommit {
+    const float *qkv{}, *beta{}, *gate{}, *matrix{}, *checkpoint{};
+    float* matrix_out{};
+    const std::uint16_t *conv{}, *samples{};
+    std::uint16_t* conv_out{};
+    std::size_t qkv_layer_stride{}, scalar_layer_stride{}, matrix_layer_stride{}, checkpoint_layer_stride{};
+    std::size_t conv_layer_stride{}, sample_layer_stride{};
+    std::uint32_t layers{}, key_heads{}, value_heads{}, head_dim{}, taps{}, keep{};
+};
+void hip_gdn_commit_partial_dims(const HipGdnPartialCommit&, void* stream);
 } // namespace strix

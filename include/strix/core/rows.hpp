@@ -47,6 +47,7 @@ struct Job {
 };
 
 enum class Packing : std::uint8_t { wave_batches, fewest_launches };
+enum class RowDomain : std::uint8_t { incumbent, verify };
 
 // All inputs are ready together. Outputs are disjoint and no job consumes
 // another job's output. A job can use its own output as its residual.
@@ -55,6 +56,7 @@ struct Group {
     std::uint32_t rows = 0;
     ChainId prologue = 0;
     Packing packing = Packing::wave_batches;
+    RowDomain domain = RowDomain::incumbent;
 };
 
 // NVFP4 is the 1152-byte tile record image. MXFP8 has contiguous row-major
@@ -68,11 +70,88 @@ inline constexpr std::uint32_t kMaxRows = 32;
 inline constexpr std::uint32_t kTileOut = 16;
 inline constexpr std::uint32_t kBlockIn = 32;
 inline constexpr std::uint32_t kTargetWaves = 2;
+inline constexpr std::uint32_t kRowsPlanWaves = 4;
+inline constexpr std::uint32_t kWideVerifyRows = 64;
+
+[[nodiscard]] constexpr std::uint64_t wave_target(std::uint32_t units) {
+    return std::uint64_t{units} * kRowsPlanWaves;
+}
+
+[[nodiscard]] constexpr std::uint64_t ceil_div(std::uint64_t value, std::uint32_t divisor) {
+    return value / divisor + (value % divisor != 0U);
+}
+
+// Return zero for an invalid grid. The caller supplies the legal split limit of
+// its kernel; a legal split must have at least one K chunk.
+[[nodiscard]] constexpr std::uint32_t occupancy_splits(
+    std::uint32_t column_blocks, std::uint32_t max_splits, std::uint64_t target_blocks) {
+    if (column_blocks == 0U || max_splits == 0U) return 0U;
+    const auto needed = target_blocks == 0U ? 1U : ceil_div(target_blocks, column_blocks);
+    return needed > max_splits ? max_splits : static_cast<std::uint32_t>(needed);
+}
+
+struct ChunkRange {
+    std::uint32_t begin, end;
+};
+
+// Floor division fixes the chunk boundaries for the device and host trees.
+#if defined(__CUDACC__) || defined(__HIPCC__)
+__host__ __device__
+#endif
+[[nodiscard]] constexpr ChunkRange split_range(std::uint32_t chunks, std::uint32_t splits, std::uint32_t split) {
+    return {static_cast<std::uint32_t>(std::uint64_t{split} * chunks / splits),
+            static_cast<std::uint32_t>((std::uint64_t{split} + 1U) * chunks / splits)};
+}
+
+struct RowGrid {
+    std::uint32_t rows_per_block = 0;
+    std::uint32_t row_blocks = 0;
+    std::uint64_t blocks = 0;
+    std::uint64_t target_blocks = 0;
+
+    [[nodiscard]] constexpr bool reaches_wave_target() const { return blocks != 0U && blocks >= target_blocks; }
+};
+
+// Partition independent activation rows without changing their K or store
+// order. Buckets are multiples of the body's row quantum. Occupancy is limited
+// by the minimum bucket and the row extent; a shortfall is represented as such.
+[[nodiscard]] constexpr RowGrid row_grid(std::uint32_t rows, std::uint32_t column_blocks,
+                                         std::uint32_t quantum, std::uint32_t max_bucket,
+                                         std::uint64_t target_blocks = 0U) {
+    if (rows == 0U || column_blocks == 0U || quantum == 0U || max_bucket < quantum) return {};
+    const auto units = static_cast<std::uint32_t>(ceil_div(rows, quantum));
+    const auto max_bucket_units = max_bucket / quantum;
+    const auto wanted = occupancy_splits(column_blocks, units, target_blocks);
+    // For a uniform bucket, ceil(units / bucket) >= wanted exactly
+    // when bucket <= floor((units - 1) / (wanted - 1)).
+    const auto bucket_units = wanted == 1U ? units : (units - 1U) / (wanted - 1U);
+    const auto bucket = (bucket_units < max_bucket_units ? bucket_units : max_bucket_units) * quantum;
+    const auto row_blocks = static_cast<std::uint32_t>(ceil_div(rows, bucket));
+    return {bucket, row_blocks, std::uint64_t{column_blocks} * row_blocks, target_blocks};
+}
+
+struct RowGridShape {
+    std::uint32_t column_blocks;
+    std::uint32_t bucket;
+};
+
+// Fixed kernel buckets, listed from preferred to least preferred. Fall back
+// to the largest legal grid when no bucket reaches the occupancy target.
+[[nodiscard]] constexpr RowGrid row_grid(std::uint32_t rows, std::span<const RowGridShape> shapes,
+                                         std::uint64_t target_blocks) {
+    RowGrid best{};
+    for (const auto& shape : shapes) {
+        const auto grid = row_grid(rows, shape.column_blocks, shape.bucket, shape.bucket, target_blocks);
+        if (grid.reaches_wave_target()) return grid;
+        if (grid.blocks > best.blocks) best = grid;
+    }
+    return best;
+}
 
 enum class Form : std::uint8_t { row_tile, nvfp4_split_k, mxfp8_split_k };
 
 [[nodiscard]] constexpr std::uint32_t output_blocks(std::uint32_t tiles, std::uint32_t tiles_per_block) {
-    return (tiles + tiles_per_block - 1) / tiles_per_block;
+    return static_cast<std::uint32_t>(ceil_div(tiles, tiles_per_block));
 }
 
 struct Launch {
@@ -97,7 +176,7 @@ public:
     [[nodiscard]] std::uint32_t rows() const { return rows_; }
     [[nodiscard]] ChainId prologue() const { return prologue_; }
     [[nodiscard]] std::uint64_t target_tiles() const { return target_tiles_; }
-    // CTA work across the group's launches. Empty split-grid cells do not
+    // CTA work per row slice across the group's launches. Empty split-grid cells do not
     // count, and a format boundary can keep an individual launch below target.
     [[nodiscard]] std::uint64_t useful_blocks() const {
         std::uint64_t count = 0;
@@ -132,17 +211,21 @@ private:
 // A decoder change still starts a new launch. Split counts are independent of
 // group membership and row count.
 [[nodiscard]] inline Plan plan(const Group& group, const device::Profile& device) {
-    if (group.jobs.empty() || group.rows == 0 || group.rows > kMaxRows || device.units == 0)
-        throw std::invalid_argument("rows: expected jobs, 1..32 rows and a nonzero device unit count");
+    const bool verify = group.domain == RowDomain::verify;
+    if (group.jobs.empty() || group.rows == 0 || group.rows > (verify ? kWideVerifyRows : kMaxRows) ||
+        device.units == 0)
+        throw std::invalid_argument("rows: expected jobs, live rows and a nonzero device unit count");
 
     Plan result;
     result.rows_ = group.rows;
     result.prologue_ = group.prologue;
-    result.target_tiles_ = static_cast<std::uint64_t>(device.units) * kTargetWaves;
+    result.target_tiles_ = verify ? wave_target(device.units) : std::uint64_t{device.units} * kTargetWaves;
     for (const auto& job : group.jobs) {
         const bool nvfp4 = job.w.has_format(kNvfp4Records);
         const bool mxfp8 = job.w.has_format(kMxfp8Rows);
         const auto chunk_in = nvfp4 ? split_k::Geometry{}.chunk_in : kBlockIn;
+        if (group.rows > kMaxRows && (nvfp4 || mxfp8))
+            throw std::invalid_argument("rows: split-K formats require at most 32 rows");
         if (!job.w.data || job.w.format.name.empty() || !job.x.data || !job.y.data ||
             job.out == 0 || job.out % kTileOut != 0 || job.in == 0 || job.in % chunk_in != 0 ||
             (mxfp8 && !job.w.scales))

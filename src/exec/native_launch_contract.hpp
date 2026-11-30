@@ -10,6 +10,7 @@ inline constexpr std::string_view native_transfer_form = "native-transfer/v1";
 
 // Recipes from this lowering are opt-in capture comparisons. This prefix
 // travels in the existing chain identity and participates in X1's identity.
+inline constexpr std::string_view cuda_eager_recipe = "cuda-eager-recipe/v1/";
 inline constexpr std::string_view cuda_capture_recipe = "cuda-capture-recipe/v1/";
 
 }  // namespace strix::exec::detail

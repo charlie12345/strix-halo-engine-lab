@@ -102,6 +102,7 @@ struct ServeShell {
         std::string loop;                          // --loop off|N|auto (strix/profile/loop.hpp, same as the launcher)
         std::string loop_exit;                     // --loop-exit off|on (strix/profile/loop.hpp, same as the launcher)
         profile::multi_device::Query placement;   // --device-count N / --placement FORM (tier set by the resolver)
+        std::optional<std::uint64_t> prefix_intermediate_limit = {};
     };
     std::string registry_root = ".";
     std::function<int(const ServiceSelection&, const NativeRequest&, std::ostream&)> launch;

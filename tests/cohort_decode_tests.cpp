@@ -1554,6 +1554,30 @@ void test_chunk_ladder() {
         [&](std::uint32_t chunk, bool last) { final_load = last; return Admission{Service{chunk}, 1U}; },
         [](std::uint32_t) { return 0U; });
     check(kept.chunk == 512U && final_load && log.str().empty(), "ladder: one candidate is the final load");
+
+    // Auto capacity can keep the CLI chunk with fewer than its cap. A lower
+    // memory limit searches the ladder for useful concurrency, then the best
+    // capacity the incumbent can actually hold.
+    const auto automatic = [&](std::array<std::uint32_t, 3> slots, std::uint32_t expected,
+                               std::vector<std::uint32_t> order) {
+        std::vector<std::uint32_t> loaded;
+        std::ostringstream receipt;
+        const auto capacity = [&](std::uint32_t chunk) {
+            return slots[static_cast<std::size_t>(std::ranges::find(chunks, chunk) - chunks.begin())];
+        };
+        const auto chosen = load_with_chunk_ladder(std::span<const std::uint32_t>(chunks), 16U, receipt,
+            [&](std::uint32_t chunk, bool) {
+                loaded.push_back(chunk);
+                return Admission{Service{chunk}, capacity(chunk)};
+            }, capacity, 8U);
+        check(chosen.chunk == expected && chosen.slots == capacity(expected) && loaded == order,
+              "ladder: workload target under memory pressure");
+    };
+    automatic({16U, 16U, 16U}, 8192U, {8192U});
+    automatic({8U, 16U, 16U}, 8192U, {8192U});
+    automatic({7U, 9U, 16U}, 2048U, {8192U, 128U, 2048U});
+    automatic({5U, 5U, 5U}, 8192U, {8192U, 128U, 8192U});
+    automatic({5U, 7U, 16U}, 128U, {8192U, 128U});
 }
 
 // Fault injection: a backend that throws once at one chosen call. Every path must leave the decoder usable: the failing

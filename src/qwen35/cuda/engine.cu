@@ -374,7 +374,7 @@ struct CudaEngine::Impl {
 #ifdef STRIX_QWEN27_STEP_PROGRAM
     struct StepProgram {
         exec::CudaRecipeProgram recipe;
-        exec::CudaExecutor executor{false, true, exec::CudaDescriptorLayout::resident};
+        exec::CudaExecutor executor{true, true, exec::CudaDescriptorLayout::resident};
         bool receipt_emitted = false;
     };
     std::unique_ptr<StepProgram> step_program;
@@ -754,9 +754,7 @@ struct CudaEngine::Impl {
     RowsOut forward(const std::uint32_t* tokens, std::uint32_t rows, LogitRows want, const strix::spec::TreeWindow* tree = nullptr) {
         if (rows == 0 || rows > RM) throw std::runtime_error("forward_rows: rows must be 1..32");
         if (tree && tree->rows != rows) throw std::runtime_error("forward_tree: descriptor rows != rows");
-        // decode_attn8 reads keys from the e4m3 shadow by position (attention.hpp attention_decode8: no own-K/V index), so a
-        // leaf row could not read its own key there: tree windows run on the exact BF16 attention only.
-        if (tree && shadow_on()) throw std::runtime_error("forward_tree: not with decode_attn8 / decode_nvfp4 (the shadow has no leaf K/V index)");
+        if (tree && !supports_tree_kv()) throw std::runtime_error("forward_tree: selected KV reader cannot read indexed leaf keys");
         core::validate_token_ids(tokens, rows, c.vocab);
         window_prologue(rows);
         StepUpload in{};
@@ -882,7 +880,7 @@ struct CudaEngine::Impl {
         const leaf::Bindings bind(leaf::native_thunks());
         const exec::ProgramKey key{.phase = exec::Phase::decode, .rows = 1};
         auto compiled = std::unique_ptr<StepProgram>(
-            new StepProgram{cp::lower(storage, visits, bind, false).compile(key, exec::CudaReadback::resident)});
+            new StepProgram{cp::lower(storage, visits, bind, true).compile(key, exec::CudaReadback::resident)});
         compiled->executor.prepare_resident(compiled->recipe.program, compiled->recipe.binding);
         step_program = std::move(compiled);
     }
@@ -977,7 +975,14 @@ struct CudaEngine::Impl {
         if (kv_layer_n > cc::kMaxKvMoveLayers) throw std::runtime_error("commit_path: more attention layers than the K/V move table");
         CK(cc::gdn_commit_path(gd, commit_layers.data(), static_cast<std::uint32_t>(commit_layers.size()), last_rows, pc.end, pc.skip,
                                pc.replay, d_parity, s));
-        if (pc.move) CK(cc::kv_move_row(ad, kv_layers, kv_layer_n, committed + pc.from, committed + pc.to, s));
+        if (pc.move) {
+            const auto to = committed + pc.to;
+            CK(cc::kv_move_row(ad, kv_layers, kv_layer_n, committed + pc.from, to, s));
+            if (decode8_on())
+                for (std::uint32_t l = 0; l < c.layers; ++l)
+                    if (L[l].attn) CK(cc::kv_shadow_e4m3(ad, kc[l], vc[l], pf.sh[l], to, 1, s));
+        }
+        if (decode8_on() && d8_end == committed) d8_end += pc.accepted;
         committed += pc.accepted;
         last_rows = 0;
         last_tree = false;
@@ -1357,6 +1362,7 @@ struct CudaEngine::Impl {
             q4.push_back(sh);
         }
     }
+    [[nodiscard]] bool supports_tree_kv() const { return cc::attention_decode_kv_supports_tree(ad, decode8_on(), q4_on()); }
     void decode8_catch_up() {
         if (q4_on()) q4_init();
         else pf_shadow_init();
@@ -2464,6 +2470,7 @@ RowsOut CudaEngine::forward_step_program(std::uint32_t token) {
 #endif
 }
 void CudaEngine::commit(std::uint32_t k) { p_->commit_rows(k); }
+bool CudaEngine::supports_tree_kv() const { return p_->supports_tree_kv(); }
 RowsOut CudaEngine::forward_tree(const std::uint32_t* tokens, const strix::spec::TreeWindow& tree, LogitRows want) {
     return p_->forward(tokens, tree.rows, want, &tree);
 }

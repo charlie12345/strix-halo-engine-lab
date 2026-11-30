@@ -1,7 +1,9 @@
 #include "strix/spec/dflash/dflash_drafter.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/spec/dflash/linears.hpp"
 
 #include "attn_core/masks.hpp"
+#include "dflash_math.hpp"
 #include "ops/rope/rope.hpp"
 #include "strix/serve/json.hpp"
 #include "strix/weight/tensor_access.hpp"
@@ -63,14 +65,8 @@ void parallel_rows(std::uint32_t count, unsigned threads, F&& fn, std::uint32_t 
     for (auto& t : pool) t.join();
 }
 
-// Fixed-order FP32 dot product (eight interleaved partial sums, then a fixed tree).
 float dot(const float* a, const float* b, std::uint32_t n) {
-    float s[8]{};
-    std::uint32_t i = 0;
-    for (; i + 8U <= n; i += 8U)
-        for (unsigned l = 0; l < 8U; ++l) s[l] += a[i + l] * b[i + l];
-    for (; i < n; ++i) s[0] += a[i] * b[i];
-    return ((s[0] + s[1]) + (s[2] + s[3])) + ((s[4] + s[5]) + (s[6] + s[7]));
+    return row_ops::ordered_dot(n, [&](unsigned i) { return a[i] * b[i]; });
 }
 
 // y[r][o] = W[o] . x[r]; W is [out][in] row-major.
@@ -181,15 +177,15 @@ std::vector<std::pair<std::string, std::vector<std::uint64_t>>> inventory(const 
     for (std::uint32_t l = 0; l < c.layers; ++l) {
         out.push_back({layer_name(l, "input_layernorm.weight"), {h}});
         out.push_back({layer_name(l, "post_attention_layernorm.weight"), {h}});
-        out.push_back({layer_name(l, "self_attn.q_proj.weight"), {q, h}});
-        out.push_back({layer_name(l, "self_attn.k_proj.weight"), {kv, h}});
-        out.push_back({layer_name(l, "self_attn.v_proj.weight"), {kv, h}});
-        out.push_back({layer_name(l, "self_attn.o_proj.weight"), {h, q}});
+        out.push_back({layer_linear_name(l, LayerLinear::q), {q, h}});
+        out.push_back({layer_linear_name(l, LayerLinear::k), {kv, h}});
+        out.push_back({layer_linear_name(l, LayerLinear::v), {kv, h}});
+        out.push_back({layer_linear_name(l, LayerLinear::o), {h, q}});
         out.push_back({layer_name(l, "self_attn.q_norm.weight"), {c.head_dim}});
         out.push_back({layer_name(l, "self_attn.k_norm.weight"), {c.head_dim}});
-        out.push_back({layer_name(l, "mlp.gate_proj.weight"), {c.intermediate, h}});
-        out.push_back({layer_name(l, "mlp.up_proj.weight"), {c.intermediate, h}});
-        out.push_back({layer_name(l, "mlp.down_proj.weight"), {h, c.intermediate}});
+        out.push_back({layer_linear_name(l, LayerLinear::gate), {c.intermediate, h}});
+        out.push_back({layer_linear_name(l, LayerLinear::up), {c.intermediate, h}});
+        out.push_back({layer_linear_name(l, LayerLinear::down), {h, c.intermediate}});
         if (c.conv_taps)
             for (const auto* conv : {"attention_conv.", "mlp_conv."}) {
                 out.push_back({layer_name(l, std::string(conv) + "base_kernel"), {2U, c.conv_taps, h}});
@@ -295,12 +291,14 @@ Asset open_asset(const std::filesystem::path& path) {
     return {std::move(config), std::move(tensors)};
 }
 
-weight::ResidentSlicePlan resident_plan(const Config& config, const weight::TensorLookup& lookup, std::size_t alignment) {
+weight::ResidentSlicePlan resident_plan(const Config& config, const weight::TensorLookup& lookup, std::size_t alignment,
+                                         std::span<const std::string> replaced) {
     // NamedTensor holds a view of the name: `names` must outlive make(), which copies what it keeps.
     const auto names = inventory(config);
     std::vector<weight::ResidentSlicePlan::NamedTensor> tensors;
     tensors.reserve(names.size());
-    for (const auto& [name, extents] : names) tensors.push_back({name, lookup.find(name)});
+    for (const auto& [name, extents] : names)
+        if (std::ranges::find(replaced, name) == replaced.end()) tensors.push_back({name, lookup.find(name)});
     return weight::ResidentSlicePlan::make(std::move(tensors), alignment);
 }
 
@@ -430,19 +428,10 @@ namespace {
 // Grouped convolution over the block rows (row r reads rows r - t, t < taps, of the same block).
 void conv(const Config& c, const float* in, std::span<const float> base, const float* delta, std::uint32_t side,
           std::uint32_t rows, float* out) {
-    const std::uint32_t h = c.hidden, groups = c.conv_groups(), taps = c.conv_taps;
-    const std::size_t dw = std::size_t{2U} * taps * groups;
-    for (std::uint32_t r = 0; r < rows; ++r)
-        for (std::uint32_t ch = 0; ch < h; ++ch) {
-            const std::uint32_t g = ch / c.conv_group;
-            float acc = 0.0F;
-            for (std::uint32_t t = 0; t < taps && t <= r; ++t) {
-                const float coef = base[(std::size_t{side} * taps + t) * h + ch] +
-                                   delta[std::size_t{r} * dw + (std::size_t{side} * taps + t) * groups + g];
-                acc += coef * in[std::size_t{r - t} * h + ch];
-            }
-            out[std::size_t{r} * h + ch] = acc;
-        }
+    const row_ops::GroupedConv operation{in, base.data(), delta, out, c.hidden, c.conv_taps, c.conv_group, side};
+    for (unsigned r = 0; r < rows; ++r)
+        for (unsigned channel = 0; channel < c.hidden; ++channel)
+            out[std::size_t{r} * c.hidden + channel] = operation.value(r, channel);
 }
 
 std::uint32_t argmax(const float* v, std::uint32_t n) {
@@ -464,6 +453,15 @@ void softmax(const float* s, std::uint32_t n, double temperature, std::vector<do
 }  // namespace
 
 void Drafter::draft(std::uint32_t anchor, std::uint32_t k, Draft& out, Path path, double temperature, std::uint64_t seed) {
+    draft_impl(anchor, k, out, path, temperature, seed, nullptr);
+}
+
+void Drafter::draft(std::uint32_t anchor, std::uint32_t k, Draft& out, TokenSampler& sampler) {
+    draft_impl(anchor, k, out, Path::greedy, sampler.policy().temperature, 0U, &sampler);
+}
+
+void Drafter::draft_impl(std::uint32_t anchor, std::uint32_t k, Draft& out, Path path, double temperature,
+                         std::uint64_t seed, TokenSampler* sampler) {
     const auto& c = config_;
     if (k == 0 || k >= c.block) throw std::invalid_argument("DFlash: proposals outside the block");
     if (positions_ == 0) throw std::invalid_argument("DFlash: no context before the anchor");
@@ -569,6 +567,11 @@ void Drafter::draft(std::uint32_t anchor, std::uint32_t k, Draft& out, Path path
     out.q.clear();
     out.candidates.clear();
     out.scores.clear();
+    out.sampled.clear();
+    const auto sample = [&](std::uint32_t step, std::span<const float> row, std::span<const std::uint32_t> ids) {
+        out.sampled.push_back(sampler->draft(row, ids, std::uint64_t{P} + 1U + step));
+        return out.sampled.back().token;
+    };
     std::vector<double> p;
     std::mt19937_64 rng(seed);
     if (!c.selector_rank) {
@@ -576,7 +579,9 @@ void Drafter::draft(std::uint32_t anchor, std::uint32_t k, Draft& out, Path path
             const float* row = &logits[std::size_t{j} * vocab];
             std::uint32_t token = argmax(row, vocab);
             softmax(row, vocab, temperature, p);
-            if (temperature > 0.0) token = static_cast<std::uint32_t>(std::discrete_distribution<std::uint32_t>(p.begin(), p.end())(rng));
+            if (sampler) token = sample(j, {row, vocab}, {});
+            else if (temperature > 0.0)
+                token = static_cast<std::uint32_t>(std::discrete_distribution<std::uint32_t>(p.begin(), p.end())(rng));
             out.tokens.push_back(token);
             out.q.push_back(static_cast<float>(p[token]));
         }
@@ -642,9 +647,15 @@ void Drafter::draft(std::uint32_t anchor, std::uint32_t k, Draft& out, Path path
         std::uint32_t prev = 0;
         for (std::uint32_t j = 0; j < k; ++j) {
             const float* row = &s[(std::size_t{j} * K + (j == 0 ? 0U : prev)) * K];
-            softmax(row, K, temperature, p);
-            prev = temperature > 0.0 ? static_cast<std::uint32_t>(std::discrete_distribution<std::uint32_t>(p.begin(), p.end())(rng))
-                                     : argmax(row, K);
+            if (sampler) {
+                const auto ids = std::span(cand).subspan(std::size_t{j} * K, K);
+                const auto token = sample(j, {row, K}, ids);
+                prev = static_cast<std::uint32_t>(std::find(ids.begin(), ids.end(), token) - ids.begin());
+            } else {
+                softmax(row, K, temperature, p);
+                prev = temperature > 0.0 ? static_cast<std::uint32_t>(std::discrete_distribution<std::uint32_t>(p.begin(), p.end())(rng))
+                                         : argmax(row, K);
+            }
             pick[j] = prev;
         }
     }

@@ -2,6 +2,7 @@
 #include "strix/hip/legacy_launch.hpp"
 #include "inkling2/inkling2_mini_expert_hip.hpp"
 #include "moe_core/grouped_microscaled.hpp"
+#include "strix/weight/host_lowbit.hpp"
 
 #include <algorithm>
 #include <array>
@@ -18,6 +19,7 @@ namespace {
 namespace grouped = strix::moe_core::grouped_microscaled;
 namespace codec = strix::weight::scalar_float;
 namespace packed = strix::weight::microscaled;
+namespace sp = strix::weight::sp;
 constexpr unsigned inputs = 64, outputs = 256;
 constexpr unsigned input_stride = inputs + 8U, output_stride = outputs + 7U;
 constexpr unsigned capacity = grouped::gemm::kBM;
@@ -30,43 +32,67 @@ void require_hip(hipError_t error) {
     std::exit(1);
 }
 
-template <packed::MatrixFormat Format>
+template <packed::MatrixFormat Format, unsigned K = inputs>
 struct Data {
     static constexpr bool nvfp4 = Format == packed::MatrixFormat::nvfp4;
-    static constexpr unsigned code_bytes = nvfp4 ? inputs / 2U : inputs;
-    static constexpr unsigned scale_bytes = inputs / (nvfp4 ? 16U : 32U);
+    static constexpr bool sp3 = Format == packed::MatrixFormat::sp3;
+    static constexpr unsigned code_bytes = sp3 ? K / sp::SP3Storage::elements * sp::SP3Storage::bytes
+                                                : nvfp4 ? K / 2U : K;
+    static constexpr unsigned scale_bytes = sp3 ? 4U : K / (nvfp4 ? 16U : 32U);
+    static constexpr unsigned input_pitch = K + 8U;
     std::array<std::uint8_t, outputs * code_bytes> codes{};
     std::array<std::uint8_t, outputs * scale_bytes> scales{};
-    alignas(16) std::array<std::uint16_t, capacity * input_stride> input{};
+    alignas(16) std::array<std::uint16_t, capacity * input_pitch> input{};
     std::array<float, capacity * output_stride> output{};
 };
 
-template <packed::MatrixFormat Format>
+template <packed::MatrixFormat Format, unsigned K = inputs>
 struct Fixture {
-    std::array<Data<Format>, active_rows.size()> data{};
+    std::array<Data<Format, K>, active_rows.size()> data{};
     std::array<grouped::TileRows, active_rows.size()> tiles{};
 };
 
-template <packed::MatrixFormat Format>
-bool run(hipStream_t stream) {
-    constexpr bool nvfp4 = Data<Format>::nvfp4;
-    constexpr unsigned code_bytes = Data<Format>::code_bytes, scale_bytes = Data<Format>::scale_bytes;
+template <packed::MatrixFormat Format, unsigned K = inputs>
+bool run(hipStream_t stream, bool timing = false) {
+    constexpr bool nvfp4 = Data<Format, K>::nvfp4, sp3 = Data<Format, K>::sp3;
+    constexpr const char* label = sp3 ? "sp3" : nvfp4 ? "nvfp4" : "mxfp8";
+    constexpr unsigned input_pitch = Data<Format, K>::input_pitch;
+    constexpr unsigned code_bytes = Data<Format, K>::code_bytes, scale_bytes = Data<Format, K>::scale_bytes;
     constexpr std::array<std::uint8_t, 8> fp8{0, 0xb0, 0x38, 0xb8, 0x40, 0xc0, 0x30, 0x80};
     constexpr std::array<std::uint8_t, 3> fp4_scales{0x30, 0x38, 0x40};
     constexpr std::array<float, 3> outer{0.5F, 2.0F, 0.25F};
 
+    sp::Header header;
+    header.bits = 3U;
+    header.base = -5;
+    header.table = sp::default_table<3>();
+
     void* storage = nullptr;
-    require_hip(hipMallocManaged(&storage, sizeof(Fixture<Format>)));
-    auto* fixture = std::construct_at(static_cast<Fixture<Format>*>(storage));
+    require_hip(hipMallocManaged(&storage, sizeof(Fixture<Format, K>)));
+    auto* fixture = std::construct_at(static_cast<Fixture<Format, K>*>(storage));
     for (std::size_t group = 0; group < fixture->data.size(); ++group) {
         auto& data = fixture->data[group];
-        for (std::size_t i = 0; i < data.codes.size(); ++i) {
-            const auto seed = i * 17U + i / 3U + i / code_bytes + group;
-            data.codes[i] = nvfp4 ? static_cast<std::uint8_t>(seed % 256U) : fp8[seed % fp8.size()];
-        }
-        for (std::size_t i = 0; i < data.scales.size(); ++i) {
-            const auto scale = (i + i / scale_bytes + group) % 3U;
-            data.scales[i] = nvfp4 ? fp4_scales[scale] : static_cast<std::uint8_t>(126U + scale);
+        if constexpr (sp3) {
+            using Storage = sp::SP3Storage;
+            std::copy_n(header.table.begin(), Storage::levels, data.scales.begin());
+            for (std::size_t block = 0; block < data.codes.size() / Storage::bytes; ++block) {
+                std::array<unsigned, Storage::elements> codes{};
+                std::array<std::uint8_t, Storage::groups> scales{};
+                for (unsigned j = 0; j < codes.size(); ++j)
+                    codes[j] = static_cast<unsigned>((j * 5U + j / 9U + block + group) % 8U);
+                for (unsigned g = 0; g < scales.size(); ++g)
+                    scales[g] = static_cast<std::uint8_t>((3U * block + g + group) % 15U);
+                sp::pack_block<Storage>(codes.data(), scales.data(), data.codes.data() + block * Storage::bytes);
+            }
+        } else {
+            for (std::size_t i = 0; i < data.codes.size(); ++i) {
+                const auto seed = i * 17U + i / 3U + i / code_bytes + group;
+                data.codes[i] = nvfp4 ? static_cast<std::uint8_t>(seed % 256U) : fp8[seed % fp8.size()];
+            }
+            for (std::size_t i = 0; i < data.scales.size(); ++i) {
+                const auto scale = (i + i / scale_bytes + group) % 3U;
+                data.scales[i] = nvfp4 ? fp4_scales[scale] : static_cast<std::uint8_t>(126U + scale);
+            }
         }
         for (std::size_t i = 0; i < data.input.size(); ++i) {
             const int value = static_cast<int>((i * 17U + i / 3U + group) % 13U) - 6;
@@ -74,21 +100,21 @@ bool run(hipStream_t stream) {
         }
         std::ranges::fill(data.output, sentinel);
         auto& tile = fixture->tiles[group];
-        tile = {{data.codes.data(), data.scales.data(), outputs, inputs, nvfp4 ? outer[group] : 1.0F,
+        tile = {{data.codes.data(), data.scales.data(), outputs, K, sp3 ? static_cast<float>(header.base) : nvfp4 ? outer[group] : 1.0F,
                  group % 2U == 0U ? packed::RowOrder::interleaved_halves : packed::RowOrder::contiguous},
-                data.input.data(), data.output.data(), input_stride, output_stride, active_rows[group]};
-        if (!grouped::fits_tile<Format>(tile, inputs, outputs)) {
+                data.input.data(), data.output.data(), input_pitch, output_stride, active_rows[group]};
+        if (!grouped::fits_tile<Format>(tile, K, outputs)) {
             std::cerr << "Grouped fixture tile geometry refused\n";
             std::exit(1);
         }
     }
-    require_hip(grouped::launch<Format>({fixture->tiles.data(), static_cast<unsigned>(fixture->tiles.size()),
-                                        inputs, outputs}, stream));
+    const grouped::Args args{fixture->tiles.data(), static_cast<unsigned>(fixture->tiles.size()), K, outputs};
+    require_hip(grouped::launch<Format>(args, stream));
     require_hip(hipStreamSynchronize(stream));
 
     bool passed = true;
     float worst = 0.0F;
-    std::array<float, inputs> weight{};
+    std::array<float, K> weight{};
     for (std::size_t group = 0; group < fixture->data.size(); ++group) {
         const auto& data = fixture->data[group];
         for (unsigned col = 0; col < output_stride; ++col) {
@@ -96,7 +122,13 @@ bool run(hipStream_t stream) {
                 const auto physical = group % 2U == 0U ? 2U * (col % (outputs / 2U)) + col / (outputs / 2U) : col;
                 const auto codes = std::span(data.codes).subspan(physical * code_bytes, code_bytes);
                 const auto scales = std::span(data.scales).subspan(physical * scale_bytes, scale_bytes);
-                if constexpr (nvfp4) packed::decode_nvfp4_row(codes, scales, outer[group], 1.0F, weight);
+                if constexpr (sp3) {
+                    using Storage = sp::SP3Storage;
+                    for (unsigned k = 0; k < K; ++k) {
+                        const auto* block = codes.data() + k / Storage::elements * Storage::bytes;
+                        weight[k] = sp::decode<Storage>(block, k % Storage::elements, header);
+                    }
+                } else if constexpr (nvfp4) packed::decode_nvfp4_row(codes, scales, outer[group], 1.0F, weight);
                 else packed::decode_mxfp8_row(codes, scales, weight);
             }
             for (unsigned row = 0; row < capacity; ++row) {
@@ -104,8 +136,8 @@ bool run(hipStream_t stream) {
                 float magnitude = 0.0F;
                 if (row < active_rows[group] && col < outputs) {
                     expected = 0.0F;
-                    for (unsigned k = 0; k < inputs; ++k) {
-                        const auto activation = static_cast<std::uint32_t>(data.input[row * input_stride + k]) << 16U;
+                    for (unsigned k = 0; k < K; ++k) {
+                        const auto activation = static_cast<std::uint32_t>(data.input[row * input_pitch + k]) << 16U;
                         const float term = codec::u2f(activation) * weight[k];
                         expected += term;
                         magnitude += std::abs(term);
@@ -122,14 +154,30 @@ bool run(hipStream_t stream) {
                 const bool ok = expected == sentinel ? got == sentinel : error <= bound;
                 if (magnitude > 0.0F) worst = std::max(worst, error / magnitude);
                 if (!ok && passed) {
-                    std::cerr << (nvfp4 ? "nvfp4" : "mxfp8") << " group " << group << " row " << row << " col " << col
+                    std::cerr << label << " group " << group << " row " << row << " col " << col
                               << std::hexfloat << " got " << got << " expected " << expected << std::defaultfloat << '\n';
                 }
                 passed = passed && ok;
             }
         }
     }
-    std::cout << (nvfp4 ? "nvfp4" : "mxfp8") << " worst error / sum|terms| " << worst << '\n';
+    std::cout << label << " worst error / sum|terms| " << worst << '\n';
+    if (timing && passed) {
+        constexpr unsigned repetitions = 100U;
+        hipEvent_t start{}, stop{};
+        require_hip(hipEventCreate(&start));
+        require_hip(hipEventCreate(&stop));
+        require_hip(hipEventRecord(start, stream));
+        for (unsigned i = 0; i < repetitions; ++i) require_hip(grouped::launch<Format>(args, stream));
+        require_hip(hipEventRecord(stop, stream));
+        require_hip(hipEventSynchronize(stop));
+        float elapsed{};
+        require_hip(hipEventElapsedTime(&elapsed, start, stop));
+        std::cout << "SP3 grouped bench " << label << " K=" << K << " N=" << outputs
+                  << " us=" << (elapsed * 1000.0F / repetitions) << '\n';
+        require_hip(hipEventDestroy(stop));
+        require_hip(hipEventDestroy(start));
+    }
     std::destroy_at(fixture);
     require_hip(hipFree(fixture));
     return passed;
@@ -255,7 +303,13 @@ int main() {
     const bool down_mxfp8 = run_mini_down<false>(stream);
     const bool indirect_nvfp4 = run_indirect<packed::MatrixFormat::nvfp4>(stream);
     const bool indirect_mxfp8 = run_indirect<packed::MatrixFormat::mxfp8>(stream);
-    const bool pass = nvfp4 && mxfp8 && down_nvfp4 && down_mxfp8 && indirect_nvfp4 && indirect_mxfp8;
+    const bool timing = std::getenv("STRIX_SP3_BENCH") != nullptr;
+    const bool sp3 = run<packed::MatrixFormat::sp3, 128U>(stream, timing);
+    std::cout << "SP3 grouped WMMA " << (sp3 ? "PASS" : "FAIL") << '\n';
+    const bool comparison = !timing || (run<packed::MatrixFormat::nvfp4, 128U>(stream, true) &&
+                                         run<packed::MatrixFormat::mxfp8, 128U>(stream, true));
+    const bool pass = nvfp4 && mxfp8 && down_nvfp4 && down_mxfp8 && indirect_nvfp4 && indirect_mxfp8 &&
+                      sp3 && comparison;
     const bool rejects = grouped::launch<packed::MatrixFormat::nvfp4>({}, stream) == hipErrorInvalidValue;
     require_hip(hipStreamDestroy(stream));
     if (!pass) std::cerr << "Grouped BF16 microscaled HIP GEMM differs from the reference\n";

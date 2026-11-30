@@ -65,9 +65,22 @@ inline bool& pdl_enabled() {
     return on;
 }
 
+inline thread_local bool explicit_graph_edges = false;
+
+class ScopedExplicitGraphEdges {
+public:
+    ScopedExplicitGraphEdges() : previous_(explicit_graph_edges) { explicit_graph_edges = true; }
+    ~ScopedExplicitGraphEdges() { explicit_graph_edges = previous_; }
+    ScopedExplicitGraphEdges(const ScopedExplicitGraphEdges&) = delete;
+    ScopedExplicitGraphEdges& operator=(const ScopedExplicitGraphEdges&) = delete;
+
+private:
+    bool previous_;
+};
+
 template <class Kernel>
 bool pdl_enabled_for(Kernel kernel) {
-    if (!pdl_enabled()) return false;
+    if (explicit_graph_edges || !pdl_enabled()) return false;
 #if defined(STRIX_CUDA_CHECK_PDL_IMAGE)
     if (!cuda::arch::has_pdl()) return false;
     // A newer device can JIT an older virtual image that has no PDL wait.

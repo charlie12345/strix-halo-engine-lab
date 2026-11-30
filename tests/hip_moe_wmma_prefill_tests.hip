@@ -860,6 +860,39 @@ int main(int argc, char** argv) {
         if (tiers_mode) return tiers_tests(argc, argv);
         if (mode == "route-bf16") { route_bf16_tests(); return 0; }
         if (mode == "route-i8") { route_i8_tests(); return 0; }
+        if (mode == "skew128") {
+            kr::set_prefill_core2(0); kr::set_prefill_route(0); kr::set_prefill_da16(0); kr::set_prefill_small(0);
+            unsigned cases = 0;
+            for (const auto g : {12U, 13U}) for (const auto d : {7U, 8U}) {
+                Case c{"skew128", 16U, 192U, g, d, 4U, false, true, false};
+                c.crafted = true;
+                Fixture f(c);
+                constexpr int baseline = 53; // Explicit tune 82, bypasses the form 3 opt-in.
+                const auto exact = f.run(baseline);
+                if (kr::prefill_last_tune() != 82U) throw std::runtime_error("skew128: baseline launch declined");
+                if (f.run(3) != exact || kr::prefill_last_tune() == 82U)
+                    throw std::runtime_error("skew128: candidate declined or output bytes differ");
+                hipEvent_t start{}, end{};
+                check(hipEventCreate(&start), "skew128 start");
+                check(hipEventCreate(&end), "skew128 end");
+                const auto time = [&](int form) {
+                    check(hipEventRecord(start, f.stream), "skew128 record");
+                    for (unsigned i = 0; i < 4U; ++i) f.enqueue(form);
+                    check(hipEventRecord(end, f.stream), "skew128 record");
+                    check(hipEventSynchronize(end), "skew128 wait");
+                    float ms = 0.0F;
+                    check(hipEventElapsedTime(&ms, start, end), "skew128 elapsed");
+                    return static_cast<double>(ms) * 250.0;
+                };
+                const auto a0 = time(baseline), b0 = time(3), b1 = time(3), a1 = time(baseline);
+                check(hipEventDestroy(start), "skew128 destroy start");
+                check(hipEventDestroy(end), "skew128 destroy end");
+                std::printf("moe-skew128 gate=%u down=%u base_us=%.3f,%.3f candidate_us=%.3f,%.3f\n", g, d, a0, a1, b0, b1);
+                ++cases;
+            }
+            std::printf("PASS MoE skew128 full/partial expert batches cases=%u\n", cases);
+            return 0;
+        }
         if (mode == "schedule") {
             unsigned cases = 0;
             for (unsigned g : {12U, 13U}) for (unsigned d : {7U, 8U})

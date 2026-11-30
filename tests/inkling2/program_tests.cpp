@@ -255,6 +255,21 @@ exec::KernelBinding bind_physical_fixture(const A& a) {
         const auto bytes = std::as_bytes(std::span(&a, 1U));
         wave.args.assign(bytes.begin(), bytes.end());
         return wave;
+    } else if constexpr (std::is_same_v<A, FusedBf16Route> || std::is_same_v<A, ExpertPrefetch>) {
+        exec::KernelBinding binding;
+        binding.fn = unexecuted_binding;
+        binding.predicted.launches = 1;
+        if constexpr (std::is_same_v<A, FusedBf16Route>) {
+            binding.identity = binding.exact_identity = route_topk_identity("mini-route");
+            binding.grid = strix::device::decode_geometry::dense_fma(a.experts);
+            binding.pdl.wait = exec::PdlWait::before_step_io;
+        } else {
+            binding.identity = "cuda-expert-l2-prefetch-v1";
+            binding.grid = expert_prefetch_grid(a.top_k);
+        }
+        const auto bytes = std::as_bytes(std::span(&a, 1U));
+        binding.args.assign(bytes.begin(), bytes.end());
+        return binding;
     } else {
 #if defined(STRIX_INKLING2_TEST_CUDA_BINDINGS)
         // The routed gate-up binder (bind_routed_gate_up) is a CUDA-compiled template with no catalogue bind(); the
@@ -399,7 +414,12 @@ struct PhysicalTrace {
                                      ", got " + launch.identity);
         if (index == 0) check(node.after.empty() && launch.after == exec::no_launch, "unexpected first node edge");
         else {
-            const auto edge = pdl && previous_kernel && !result.program.key.tap
+            const auto contract = launch.pdl;
+            const bool waited = contract.wait == exec::PdlWait::before_step_io;
+            const bool declared_pdl = waited && contract.opt_out == exec::PdlOptOut::none;
+            check(waited || contract.opt_out != exec::PdlOptOut::none, "missing CUDA leaf PDL contract");
+            check(!pdl || !kernel || waited, "explicit PDL leaf lost its wait");
+            const auto edge = declared_pdl && previous_kernel && !result.program.key.tap
                 ? exec::CudaEdgeKind::programmatic : exec::CudaEdgeKind::completion;
             check(node.after == std::vector<exec::CudaDependency>{{index - 1U, edge}} && launch.after == index - 1U,
                   "native node changed its stream predecessor or PDL edge");
@@ -847,8 +867,10 @@ std::uint64_t check_physical_plan(unsigned position, FixtureWeights& weights, de
     std::array<float, kExpertsPerToken> route_weights{};
     std::array<std::uint16_t, kExpertsPerToken * kHiddenWidth> expert_activation{};
     std::array<unsigned, 2U * kLogicalVisits> flags{};
+    unsigned arrivals = 0U;
+    std::array<unsigned, kLogicalVisits * kExpertsPerToken> route_history{};
     const MiniCudaStepStorage scratch{rows, controller, attention, lag.data(), matrices, ids.data(),
-        scores.data(), route_weights.data(), expert_activation.data(), flags, message_batch};
+        scores.data(), route_weights.data(), expert_activation.data(), flags, message_batch, &arrivals, route_history};
     std::vector<float> embeddings(kHiddenWidth), hidden(kHiddenWidth), logits(kOutputVocabulary);
     std::array<strix::head_argmax::Pick, 128U> partials{};
     std::uint32_t picked{}, reply{};
@@ -861,7 +883,8 @@ std::uint64_t check_physical_plan(unsigned position, FixtureWeights& weights, de
     auto bind_position = position;
     const auto build_recipe = [&](bool fusion, bool reject_fp32 = false, bool grouped_projections = false,
                                    decode::R1Forms forms = {}, bool moe_tail = false, bool moe_route_inline = false,
-                                   std::span<std::uint16_t> draft_taps = {}, bool decode_split = false) {
+                                   std::span<std::uint16_t> draft_taps = {}, bool decode_split = false,
+                                   bool route_topk = false, unsigned prefetch_lines = 0U) {
         auto state = make_state();
         // Advance the frontier without touching buffers.
         PositionOnly skip;
@@ -874,6 +897,8 @@ std::uint64_t check_physical_plan(unsigned position, FixtureWeights& weights, de
         mode.key.forms = forms;
         mode.moe_tail = moe_tail;
         mode.moe_route_inline = moe_route_inline;
+        mode.moe_route_topk = route_topk;
+        mode.expert_prefetch_lines = prefetch_lines;
         alignas(16) static unsigned char split_workspace[16];  // never dereferenced on the host
         if (decode_split) {
             mode.attention_split = mode.attention_split_host = split_workspace;
@@ -962,6 +987,42 @@ std::uint64_t check_physical_plan(unsigned position, FixtureWeights& weights, de
         check(found == MiniDSparkTapPlan::count &&
                   tapped.program.launches.size() == result.program.launches.size() + found,
               "step program DSpark taps: one leaf per tapped visit, nothing else changes");
+    }
+
+    if (position == 7U && !key.grouped && !key.program.tap && !screened) {
+        const auto fused = build_recipe(false, false, false, {}, false, false, {}, false, true);
+        const auto warm = build_recipe(false, false, false, {}, false, false, {}, false, true, 64U);
+        check(fused.program.launches.size() + kLogicalVisits - 1U == result.program.launches.size(),
+              "fused router must remove one node per visit plus one shared counter clear");
+        check(warm.binding.nodes.size() == warm.program.launches.size() &&
+              warm.program.launches.size() == fused.program.launches.size() + kLogicalVisits - 1U,
+              "only the requested next-visit prefetch nodes may add to the plan");
+        std::size_t hint = exec::no_launch;
+        unsigned routed = 0U, hinted = 0U;
+        for (std::size_t i = 0; i < warm.program.launches.size(); ++i) {
+            const auto& leaf = warm.program.launches[i];
+            if (leaf.identity == decode::route_topk_identity("mini-route")) {
+                const auto args = launch_args<decode::FusedBf16Route>(warm, leaf);
+                check(args.ids == route_history.data() + routed * kExpertsPerToken && args.arrivals == &arrivals,
+                      "route does not publish to the visit-local history");
+                if (routed != 0U) {
+                    const auto& deps = warm.binding.nodes[i].after;
+                    check(std::find(deps.begin(), deps.end(), exec::CudaDependency{hint}) != deps.end(),
+                          "route can overwrite its predictor before the side stream joins");
+                }
+                ++routed;
+            }
+            if (leaf.pdl.opt_out != exec::PdlOptOut::cache_hint) continue;
+            const auto args = launch_args<decode::ExpertPrefetch>(warm, leaf);
+            const auto next = mini_schedule()[hinted + 1U];
+            check(leaf.stream == 1U && args.lines_per_plane == 64U &&
+                  args.predicted_ids == route_history.data() + next.logical_layer * kExpertsPerToken &&
+                  args.matrices == matrices.data() + next.physical_layer * kExperts &&
+                  args.format == mini_expert_format(next.physical_layer), "prefetch does not address the next visit");
+            hint = i;
+            ++hinted;
+        }
+        check(routed == kLogicalVisits && hinted + 1U == routed, "route and hint census disagrees with schedule");
     }
 
     PhysicalTrace trace{result};

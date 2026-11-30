@@ -2,7 +2,9 @@
 
 #include "inkling2/inkling2_mini_resident_decoder.hpp"
 
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstring>
 #include <exception>
 #include <iostream>
@@ -19,7 +21,8 @@ namespace strix::inkling2::test {
 // (a one-row decode takes the same route at every level), so level 1 with the fold checks that a partial commit
 // restores from the convolution tape the same BF16-rounded K/V history the replayed rows would leave.
 inline void verify_rows(const char* checkpoint, weight::FormatId storage, bool packed, unsigned level = 0U,
-                        bool round_fold = false, bool wide = false, bool served_window = false) {
+                        bool round_fold = false, bool wide = false, bool served_window = false,
+                        bool graph_replays = false) {
     // Cross a local KV ring wrap and global attention key tile boundaries.
     constexpr unsigned prefix_rows = 2047U;
     constexpr unsigned prefill_chunk = 128U;
@@ -95,27 +98,43 @@ inline void verify_rows(const char* checkpoint, weight::FormatId storage, bool p
         const bool picks_only = admitted == 2U && width != 5U && width != 6U && (!wide || width != max_width);
         const auto scores =
             picks_only ? std::span<float>{} : std::span(verified).first(std::size_t{width} * kOutputVocabulary);
-        const auto lanes_before = decoder.lanes_picks();
-        const auto result = decoder.forward_rows(window.data(), width, MiniResidentDecoder::LogitRows::all, scores);
-        std::array<unsigned, kMiniWideVerifyRows> top{};
-        decoder.read_top(result, width, top.data());
         const bool expect_lanes = picks_only && width <= capacity;
-        if (decoder.lanes_picks() - lanes_before != (expect_lanes ? 1U : 0U))
-            throw std::runtime_error("width " + std::to_string(width) +
-                                     (expect_lanes ? ": the lanes pick did not run" : ": the lanes pick ran"));
+        const auto run = [&] {
+            const auto lanes_before = decoder.lanes_picks();
+            const auto start = std::chrono::steady_clock::now();
+            const auto result = decoder.forward_rows(window.data(), width, MiniResidentDecoder::LogitRows::all, scores);
+            const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+            std::array<unsigned, kMiniWideVerifyRows> top{};
+            decoder.read_top(result, width, top.data());
+            if (decoder.lanes_picks() - lanes_before != (expect_lanes ? 1U : 0U))
+                throw std::runtime_error("width " + std::to_string(width) +
+                                         (expect_lanes ? ": the lanes pick did not run" : ": the lanes pick ran"));
+            for (unsigned row = 0; row < width; ++row) {
+                const bool bits_equal = picks_only || [&] {
+                    const auto actual = scores.subspan(std::size_t{row} * kOutputVocabulary, kOutputVocabulary);
+                    const auto expected = serial_row(cursor + row);
+                    return std::memcmp(actual.data(), expected.data(), actual.size_bytes()) == 0;
+                }();
+                if (!bits_equal || top[row] != next[cursor + row])
+                    throw std::runtime_error("verify mismatch: width " + std::to_string(width) +
+                                             ", row " + std::to_string(row) + ", position " +
+                                             std::to_string(prefix_rows + cursor + row));
+            }
+            return us;
+        };
+        const double initial = run();
+        if (graph_replays) {
+            std::array<double, 3> warm{};
+            for (auto& elapsed : warm) {
+                decoder.commit(0U);
+                elapsed = run();
+            }
+            std::sort(warm.begin(), warm.end());
+            std::cout << "WIDTH_GRAPH_VERIFY width=" << width << " initial_us=" << initial
+                      << " warm_median_us=" << warm[1] << " warm_reps=" << warm.size() << '\n';
+        }
         lanes_windows += expect_lanes ? 1U : 0U;
         declined_windows += picks_only && !expect_lanes ? 1U : 0U;
-        for (unsigned row = 0; row < width; ++row) {
-            const bool bits_equal = picks_only || [&] {
-                const auto actual = scores.subspan(std::size_t{row} * kOutputVocabulary, kOutputVocabulary);
-                const auto expected = serial_row(cursor + row);
-                return std::memcmp(actual.data(), expected.data(), actual.size_bytes()) == 0;
-            }();
-            if (!bits_equal || top[row] != next[cursor + row])
-                throw std::runtime_error("verify mismatch: width " + std::to_string(width) +
-                                         ", row " + std::to_string(row) + ", position " +
-                                         std::to_string(prefix_rows + cursor + row));
-        }
         decoder.commit(keep);
         cursor += keep;
         std::cout << "PASS Inkling Mini verify rows " << storage_name << ' ' << moe << " width=" << width
@@ -146,9 +165,10 @@ int main(int argc, char** argv) {
     try {
         if (argc < 2)
             throw std::invalid_argument(
-                "expected MODEL.safetensors [--qualify-q8] [--grouped-decode] [--verify-rows] [--lanes-pick] [--round-fold] [--wide] [--served-window]");
+                "expected MODEL.safetensors [--qualify-q8] [--grouped-decode] [--verify-rows] [--lanes-pick] [--round-fold] [--wide] [--served-window] [--graph-replays]");
         auto storage = weight::kBf16WeightStorage;
         bool packed = true, round_fold = false, wide = false, served_window = false;
+        bool graph_replays = false;
         unsigned level = 0U;
         for (int i = 2; i < argc; ++i) {
             const std::string_view option{argv[i]};
@@ -159,9 +179,11 @@ int main(int argc, char** argv) {
             else if (option == "--round-fold") round_fold = true;
             else if (option == "--wide") wide = true;
             else if (option == "--served-window") served_window = true;
+            else if (option == "--graph-replays") graph_replays = true;
             else throw std::invalid_argument("unknown option: " + std::string(option));
         }
-        inkling2::test::verify_rows(argv[1], storage, packed, level, round_fold, wide, served_window);
+        if (graph_replays && served_window) throw std::invalid_argument("--graph-replays requires the raw verify fixture");
+        inkling2::test::verify_rows(argv[1], storage, packed, level, round_fold, wide, served_window, graph_replays);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "FAIL Inkling Mini verify rows: " << error.what() << '\n';

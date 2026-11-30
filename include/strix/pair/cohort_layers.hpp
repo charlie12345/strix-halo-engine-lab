@@ -3,6 +3,9 @@
 #include "strix/dist/transport.hpp"
 #include "strix/pair/layer_pipeline.hpp"
 #include "strix/pair/lockstep.hpp"
+#include "strix/session/slot_book.hpp"
+
+#include <utility>
 
 namespace strix::pair::layers {
 
@@ -12,10 +15,13 @@ namespace strix::pair::layers {
 class CohortLayers {
 public:
     explicit CohortLayers(dist::Transport& transport)
-        : transport_(transport), link_(link_of(transport)) {}
+        : CohortLayers(link_of(transport), transport.verifies_delivery()) {}
+
+    CohortLayers(Link link, bool verifies_delivery)
+        : link_(std::move(link)), verifies_delivery_(verifies_delivery) {}
 
     void send(std::span<const std::byte> bytes) {
-        if (transport_.verifies_delivery()) {
+        if (verifies_delivery_) {
             send_chunked(link_, bytes);
             return;
         }
@@ -24,7 +30,7 @@ public:
     }
 
     void receive(std::span<std::byte> bytes) {
-        if (transport_.verifies_delivery()) {
+        if (verifies_delivery_) {
             receive_chunked(link_, bytes);
             return;
         }
@@ -74,10 +80,38 @@ private:
         return crc.value();
     }
 
-    dist::Transport& transport_;
     Link link_;
+    bool verifies_delivery_;
     std::uint64_t message_ = 0;
     std::vector<std::byte> staging_;
+};
+
+// Plan one eager row per live sequence in wire order. Both stages use the
+// same layout and validate it before touching resident lane state. The caller
+// supplies its protocol's live frontier, which may also include solo advances.
+class LayerDecodeRound {
+public:
+    LayerDecodeRound(std::uint32_t slots, std::uint32_t context) {
+        book_.configure(slots, context, slots);
+        extents_.reserve(slots);
+    }
+
+    template <class Frontier>
+    std::span<const session::SlotBook::Group> plan(std::span<const std::uint32_t> lanes, Frontier&& frontier) {
+        if (lanes.size() < 2U || lanes.size() > book_.slots())
+            throw std::invalid_argument("cohort layer seam: invalid decode round width");
+        extents_.clear();
+        for (const auto lane : lanes) {
+            if (lane >= book_.slots()) throw std::invalid_argument("cohort layer seam: invalid decode lane");
+            book_.set_committed(lane, frontier(lane));
+            extents_.push_back({lane, 1U});
+        }
+        return book_.plan(extents_);
+    }
+
+private:
+    session::SlotBook book_;
+    std::vector<session::SlotRows> extents_;
 };
 
 }  // namespace strix::pair::layers

@@ -7,6 +7,7 @@ add_library(strix-weight STATIC
     ${STRIX_WEIGHT_ROOT}/src/weight/lowbit_pack.cpp
     ${STRIX_WEIGHT_ROOT}/src/weight/pack_source.cpp
     ${STRIX_WEIGHT_ROOT}/src/weight/pack_plan.cpp
+    ${STRIX_WEIGHT_ROOT}/src/moe_core/grouped_sp3_repack.cpp
     ${STRIX_WEIGHT_ROOT}/src/weight/calib_provenance.cpp
     ${STRIX_WEIGHT_ROOT}/src/weight/source.cpp
     ${STRIX_WEIGHT_ROOT}/src/weight/admission.cpp
@@ -33,6 +34,7 @@ add_library(strix-weight STATIC
     ${STRIX_WEIGHT_ROOT}/src/weight/runtime.cpp
     ${STRIX_WEIGHT_ROOT}/src/weight/family.cpp
     ${STRIX_WEIGHT_ROOT}/src/weight/levers.cpp
+    ${STRIX_WEIGHT_ROOT}/src/weight/role_formats.cpp
     ${STRIX_WEIGHT_ROOT}/src/cpu/weight/runtime.cpp
     ${STRIX_WEIGHT_ROOT}/src/hip/weight/runtime.cpp
     ${STRIX_WEIGHT_ROOT}/src/cuda/weight/runtime.cpp

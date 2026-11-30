@@ -256,10 +256,13 @@ void check_quick_start(const std::string& root) {
     }
     const auto bundle = (std::filesystem::path(root) / "recipes/qwen-distill-g-yarn.mtp-bundle.json").string();
     for (const char* context : {"8192", "36864"}) {
-        const auto options = legacy_options({"strix-hip-decode-token", "fixture-missing.gguf", "--prompt-ids", ids.string(),
+        auto options = legacy_options({"strix-hip-decode-token", "fixture-missing.gguf", "--prompt-ids", ids.string(),
             "--generate", "64", "--context", context, "--mtp-bundle", bundle, "--http-serve"});
         CHECK(options.http_serve && options.mtp.enabled && options.mtp_native_bundle && options.mtp.golden.empty() &&
               !options.known_prefix_window);
+        CHECK(!options.http_batch_explicit && options.http_batch_cap == 0U);
+        CHECK(strix::decode_cli::admit_http_batch_slots(options, 16U, false) == 16U);
+        CHECK(strix::decode_cli::serve_route_cohort(options));
     }
     // The bare command (no calibration prompt) is refused: the requirement is inherent.
     bool refused = false;

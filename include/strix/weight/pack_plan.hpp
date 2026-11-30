@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -26,12 +27,16 @@ struct PackPlanEntry {
     FormatId storage;  // Empty for a tensor kept in its source representation.
     std::uint64_t bytes{};
     std::string coder;
+    std::optional<std::uint64_t> max_bytes{};  // Payload ceiling for this tensor site.
+    [[nodiscard]] bool admits_bytes(std::uint64_t payload) const {
+        return !max_bytes || payload <= *max_bytes;
+    }
 };
 
 struct PackPlan {
     std::vector<PackPlanEntry> tensors;
     std::uint64_t bytes{}, budget{}, reserve{}, hot_experts{};
-    [[nodiscard]] bool fits() const { return bytes <= budget - reserve; }
+    [[nodiscard]] bool fits() const { return reserve <= budget && bytes <= budget - reserve; }
 };
 
 [[nodiscard]] FormatId strixpack_format(std::string_view name);
@@ -39,7 +44,10 @@ struct PackPlan {
 [[nodiscard]] std::uint64_t strixpack_matrix_bytes(FormatId format, std::uint64_t rows, std::uint64_t columns);
 
 // Expert priority and projection geometry come from the description. A hot
-// expert is promoted across all its projections, bounded by the budget.
+// expert is promoted across all its projections, bounded by the budget and
+// optional max_bytes on each matrix, expert projection or retained entry. The
+// ceiling counts all tensor payload bytes, including format metadata. A base
+// layout violating it is rejected. A promotion violating it is skipped as a unit.
 [[nodiscard]] PackPlan plan_strix_pack(const serve::Json& description, FormatId cold,
                                       std::uint64_t hot_limit, std::uint64_t budget, std::uint64_t reserve);
 

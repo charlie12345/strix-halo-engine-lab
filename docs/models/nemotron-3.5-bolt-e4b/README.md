@@ -86,6 +86,47 @@ turns it off.
 
 ## Measured results
 
+### Strix Halo decode
+
+These Strix Halo measurements use Radeon 8060S graphics, 128 GB per node and factory power limits.
+
+Measured on `697e0a9296`, 2026-11-30. FAST with default settings. One HTTP request (C1), up to 256 greedy
+output tokens, after warm-up. Decode rates exclude time to first token (TTFT). Each triplet follows the
+listed prompt lengths.
+
+| Model | Hardware | Content | Drafting | Prompt (tokens) | Default (tok/s) | Plain (tok/s) |
+| --- | --- | --- | --- | --- | ---: | ---: |
+| Nemotron 3.5 Bolt E4B | 1 node | Code | MTP | 1,998 / 7,036 / 23,454 | — / — / 65.4 | — / — / 35.5 |
+| Nemotron 3.5 Bolt E4B | 1 node | Prose | MTP | 1,872 / 6,534 / 24,856 | 132.4 / 119.3 / 99.9 | 72.7 / 65.0 / 63.2 |
+| Nemotron 3.5 Bolt E4B | 1 node | Chat | MTP | 1,849 / 6,902 / 25,535 | 71.9† / 63.4 / 44.2† | 48.9† / 42.2 / 30.9† |
+
+† Nemotron chat at 1,849 / 25,535 prompt tokens emitted 228 / 245 tokens. The code prompts at 1,998 /
+7,036 tokens ended after 120 / 12 output tokens. The plain arm used `--draft off`.
+
+### Strix Halo prefill
+
+Measured on `42fd3c3f7e`, 2026-11-30. FAST with default settings except where marked TURBO. Measured
+pairs used host-only USB4 transport with the 2bq layout. CLI rows at 32,500 tokens come from one run.
+HTTP runs discarded warm-up.
+
+| Model | Hardware | Route | Profile | Prompt (tokens) | Prefill (tok/s) |
+| --- | --- | --- | --- | --- | ---: |
+| Nemotron 3.5 Bolt E4B | 1 node | CLI | FAST | 2,048 / 8,192 / 32,500 | 3,969.6 / 3,888.9 / 3,487.1 |
+| Gemma 4 path | 1 node | CLI | FAST | 2,048 / 8,192 | 5,068.3 / 4,950.7 |
+| Nemotron 3.5 Bolt E4B | 1 node | HTTP | FAST | 2,118 | 3,634.9 |
+
+### Strix Halo HTTP cohorts
+
+Measured on `42fd3c3f7e`, 2026-11-30. FAST with default settings. C denotes concurrent clients. Aggregate
+wall-clock tok/s include TTFT, with up to 128 output tokens per request after warm-up. Runs used short
+prompts and the listed slot settings.
+
+| Model | Hardware | Server | C1 | C2 | C4 | C8 | C16 |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Nemotron 3.5 Bolt E4B | 1 node | Cohort route | 130.3 | 122.9 | 186.7 | 214.9 | 219.3 |
+
+### Earlier measurements
+
 One Strix Halo node (gfx1151, 128 GB), official Q4_K_M GGUF for `default` and `fast`, EXL3 pack for `quality`;
 256-token English chat decode, greedy. C4 and C8 are aggregate tok/s across concurrent requests. Unless a cell is
 marked, the figures describe one engine build and measurement session.
@@ -325,3 +366,12 @@ Every speed lever that keeps bytes identical is on by default with an `STRIX_G4_
 previous exact path; the active switches appear under `off_switches` in each receipt. Module READMEs list them:
 `src/gemma4/kernels`, `src/gemma4/prefill`, `src/gemma4/exl3`, `src/gemma4/eagle`, `src/gemma4/engine`. The
 changelog of every default-on Nemotron lever with its measured gain is in [measured gains](../../measured-gains.md).
+
+## Shared cohort qualification
+
+`strix-serve --model nemotron-3.5-bolt-e4b --asset MODEL.gguf -- --serve-route cohort --draft off --dflash off --slots 8`
+selects the shared cohort for `/v1/completions`. Supply the same tokenizer and RoPE assets as the
+regular service. The target forward supports up to eight independent streams per call. Use
+`--prompt-u32 FILE` with the normal generation limit to print a complete greedy ID receipt without
+starting a listener. The default `--serve-route coordinator` serves chat, speculation and prefix reuse.
+With `STRIX_SERVE_RECEIPT=1` its receipts include `executed_max_streams`, the number of streams that shared a decode forward.

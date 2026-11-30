@@ -6,6 +6,8 @@
 #include "../common.cuh"
 #include "../step_rows.cuh"
 #include "row_math.cuh"
+#include "../dense/a8_helpers.cuh"
+#include "strix/core/rows_plan.hpp"
 
 #include <type_traits>
 
@@ -26,6 +28,19 @@ __global__ void __launch_bounds__(256)
 #include "norm_body.inc"
 }
 
+template <int NREG>
+__global__ void __launch_bounds__(256)
+    norm_a8_kernel(const After<const float> x, GroupedView xv, const std::uint16_t* gain,
+                   const After<float> y, GroupedView yv, float eps, core::rows::A8WriteView a8) {
+    constexpr auto M = Mode::rms_bf16;
+    [[maybe_unused]] const GroupedView zv{};
+    [[maybe_unused]] const After<const float> z{};
+    [[maybe_unused]] constexpr float scale = 1.0F;
+#define STRIX_NORM_WRITE_A8
+#include "norm_body.inc"
+#undef STRIX_NORM_WRITE_A8
+}
+
 template <unsigned Width, int NREG>
 __global__ void __launch_bounds__(256)
     rms_bf16_step_kernel(const After<const float> x, GroupedView xv, const std::uint16_t* gain,
@@ -41,21 +56,28 @@ __global__ void __launch_bounds__(256)
 
 bool same_shape(const GroupedView& a, const GroupedView& b) { return a.rows == b.rows && a.groups == b.groups && a.n == b.n; }
 
-template <Mode M>
+template <Mode M, bool EmitA8 = false>
 cudaError_t run(const float* x, const GroupedView& xv, const Gain<M>* gain, const float* z, const GroupedView& zv, float* y,
-                const GroupedView& yv, float eps, float scale, cudaStream_t s) {
+                const GroupedView& yv, float eps, float scale, cudaStream_t s,
+                core::rows::A8WriteView a8 = {}) {
     if (!same_shape(xv, yv) || xv.n == 0 || xv.rows == 0 || xv.groups == 0) return cudaErrorInvalidValue;
     if (xv.groups > 65535u * 1u && false) return cudaErrorInvalidValue;
     const device::LaunchGeometry geometry = device::decode_geometry::row_groups(xv.groups, xv.rows);
     const auto grid = geometry.grid<dim3>(), block = geometry.block<dim3>();
     const std::uint32_t nreg = (xv.n + 255) / 256;
-    if (nreg <= 1) launch_pdl(norm_kernel<M, 1>, grid, block, s, x, xv, gain, z, zv, y, yv, eps, scale);
-    else if (nreg <= 2) launch_pdl(norm_kernel<M, 2>, grid, block, s, x, xv, gain, z, zv, y, yv, eps, scale);
-    else if (nreg <= 4) launch_pdl(norm_kernel<M, 4>, grid, block, s, x, xv, gain, z, zv, y, yv, eps, scale);
-    else if (nreg <= 8) launch_pdl(norm_kernel<M, 8>, grid, block, s, x, xv, gain, z, zv, y, yv, eps, scale);
-    else if (nreg <= 16) launch_pdl(norm_kernel<M, 16>, grid, block, s, x, xv, gain, z, zv, y, yv, eps, scale);
-    else if (nreg <= 24) launch_pdl(norm_kernel<M, 24>, grid, block, s, x, xv, gain, z, zv, y, yv, eps, scale);
-    else if (nreg <= 32) launch_pdl(norm_kernel<M, 32>, grid, block, s, x, xv, gain, z, zv, y, yv, eps, scale);
+    const auto launch = [&]<int NREG> {
+        if constexpr (EmitA8)
+            launch_pdl(norm_a8_kernel<NREG>, grid, block, s, x, xv, gain, y, yv, eps, a8);
+        else
+            launch_pdl(norm_kernel<M, NREG>, grid, block, s, x, xv, gain, z, zv, y, yv, eps, scale);
+    };
+    if (nreg <= 1) launch.template operator()<1>();
+    else if (nreg <= 2) launch.template operator()<2>();
+    else if (nreg <= 4) launch.template operator()<4>();
+    else if (nreg <= 8) launch.template operator()<8>();
+    else if (nreg <= 16) launch.template operator()<16>();
+    else if (nreg <= 24) launch.template operator()<24>();
+    else if (nreg <= 32) launch.template operator()<32>();
     else return cudaErrorInvalidValue;  // n <= 8192
     return cudaGetLastError();
 }
@@ -80,6 +102,19 @@ cudaError_t rmsnorm_bf16(const float* x, const GroupedView& xv, const std::uint1
                          const GroupedView& yv, float eps, cudaStream_t stream) {
     if (!x || !y || xv.rows > 65535U || xv.n > 8192U || !(eps > 0.0f)) return cudaErrorInvalidValue;
     return run<Mode::rms_bf16>(x, xv, gain, nullptr, GroupedView{}, y, yv, eps, 1.0f, stream);
+}
+
+cudaError_t rmsnorm_bf16_a8(const float* x, const GroupedView& xv, const std::uint16_t* gain, float* y,
+                            const GroupedView& yv, float eps, const core::rows::A8WriteView& a8,
+                            cudaStream_t stream) {
+    if (!x || !y || xv.groups != 1U || xv.rows == 0U || xv.rows > core::rows::kWideVerifyRows ||
+        xv.n == 0U || xv.n > 8192U || xv.rs() < xv.n || yv.rs() < yv.n || !(eps > 0.0f) ||
+        !a8.codes || !a8.deltas || a8.rows != xv.rows || a8.width != xv.n ||
+        !core::a8g32::Layout{a8.rows, a8.width, a8.stride}.valid() ||
+        reinterpret_cast<std::uintptr_t>(a8.deltas) % alignof(float) != 0U ||
+        reinterpret_cast<std::uintptr_t>(a8.sums) % alignof(std::int32_t) != 0U)
+        return cudaErrorInvalidValue;
+    return run<Mode::rms_bf16, true>(x, xv, gain, nullptr, GroupedView{}, y, yv, eps, 1.0f, stream, a8);
 }
 
 cudaError_t rmsnorm_bf16_step(const float* input, const std::uint16_t* gain, float* output,

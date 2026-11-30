@@ -20,7 +20,7 @@ namespace strix {
 inline constexpr std::uint32_t device_top_p_candidates = 2048;
 
 // Which path decides sampled rows. STRIX_SAMPLE_PATH=device|host|auto (default auto); STRIX_SAMPLE_HOST=1 is
-// host. auto takes the policy so the choice can depend on it; today it is the device path for every policy.
+// host. The keyed race uses the host path. For CDF policies, auto selects the device path.
 enum class TokenSamplingPath : unsigned {device = 0, host = 1};
 [[nodiscard]] TokenSamplingPath token_sampling_path(const TokenSamplingPolicy&) noexcept;
 [[nodiscard]] inline bool device_token_sampling_enabled(const TokenSamplingPolicy& policy) noexcept {

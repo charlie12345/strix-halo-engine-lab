@@ -44,4 +44,18 @@ cudaError_t quantize(const contract::QuantizeArgs<std::uint16_t>&, cudaStream_t,
 
 cudaError_t launch(const contract::Args&, cudaStream_t) { return cudaErrorNotSupported; }
 
+bool native_mxfp8_supported() { return false; }
+
+cudaError_t launch_mxfp8(const ::strix::moe_core::grouped_microscaled::Args&, cudaStream_t) {
+    return cudaErrorNotSupported;
+}
+
+cudaError_t quantize_mxfp8(const contract::QuantizeArgs<float>&, cudaStream_t) {
+    return cudaErrorNotSupported;
+}
+
+cudaError_t launch_mxfp8_image(const contract::Args&, cudaStream_t) {
+    return cudaErrorNotSupported;
+}
+
 }  // namespace strix::cuda::core::grouped_w4a4

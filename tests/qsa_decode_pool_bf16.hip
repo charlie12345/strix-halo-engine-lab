@@ -2,6 +2,7 @@
 // Powers of two, boundary counts and seeded random counts span 1..262144 blocks.
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
+#include "../src/attn_core/index_score_decode_hip.hpp"
 #include <hip/hip_runtime.h>
 #include <algorithm>
 #include <array>

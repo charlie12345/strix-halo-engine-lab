@@ -1,4 +1,5 @@
 #include "../src/qwen35/cuda/cohort_backend.hpp"
+#include "strix/device/cuda_enumerator.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/serve/api.hpp"
 #include "strix/serve/bpe_tokenizer.hpp"
@@ -81,18 +82,29 @@ sv::CohortConfig schedule(q::CudaCohortBackend& backend, const Options& options)
     return config;
 }
 
+sv::CohortSessionHooks session_hooks(std::uint32_t vocab, bool trace) {
+    sv::CohortSessionHooks hooks;
+    hooks.validate = [vocab](const sv::GenerationJob& job) {
+        if (job.copy_rows || job.window_rows)
+            throw std::invalid_argument("per-request copy_rows and window_rows are unavailable");
+        if (job.prompt.size() < 2U || std::ranges::any_of(job.prompt, [vocab](auto id) { return id >= vocab; }))
+            throw std::invalid_argument("invalid dense prompt token IDs");
+    };
+    if (trace) hooks.annotate = [](const sv::GenerationJob&, const sv::CohortResult& result, sv::GenerationStats& stats) {
+        auto ids = sv::Json::array();
+        for (auto id : result.ids) ids.push(std::uint64_t(id));
+        stats.engine_extra.emplace_back("generated_ids", ids.dump());
+    };
+    return hooks;
+}
+
 class DenseService final : public sv::SessionService {
 public:
     explicit DenseService(const Options& options)
         : tokenizer_(sv::BpeTokenizer::load_gguf(options.model)),
           engine_(q::CudaEngine::from_gguf(options.model, options.engine)),
           slots_(*engine_), backend_(q::cuda_cohort_backend(slots_, options.slots)), queue_(64),
-          session_(queue_, backend_, schedule(backend_, options), [vocab = engine_->config().vocab](const sv::GenerationJob& job) {
-              if (job.copy_rows || job.window_rows)
-                  throw std::invalid_argument("per-request copy_rows and window_rows are unavailable");
-              if (job.prompt.size() < 2U || std::ranges::any_of(job.prompt, [vocab](auto id) { return id >= vocab; }))
-                  throw std::invalid_argument("invalid dense prompt token IDs");
-          }),
+          session_(queue_, backend_, schedule(backend_, options), session_hooks(engine_->config().vocab, options.trace)),
           api_(api_config(options), tokenizer_, queue_, backend_.max_positions(), backend_.supports_final_logits()) {}
 
     sv::SessionRuntime& runtime() override { return session_.runtime(); }
@@ -114,9 +126,11 @@ private:
         config.request_timings = true;
         config.stop_tokens = {tokenizer_->eos_token()};
         config.capabilities_extra = [cohort = std::move(config.capabilities_extra), mixed = options.mixed,
-                                     draft = options.draft, mtp = engine_->has_mtp()](sv::Json& value) {
+                                     draft = options.draft, mtp = engine_->has_mtp(), identity = engine_->identity()](sv::Json& value) {
             cohort(value);
             value.set("mixed_prefill", mixed);
+            value.set("row_limit", std::uint64_t(q::CudaCohortSlots::max_rows));
+            value.set("identity", identity);
             value.set("drafter", !draft ? "off" : mtp ? "mtp+context" : "context");
         };
         return config;
@@ -134,12 +148,18 @@ private:
 
 int main(int argc, char** argv) {
     try {
+        const auto cli = strix::device::take_command_line(argc, argv);
         if (argc == 2 && std::string_view(argv[1]) == "--help") {
             std::cout << "strix-cuda-qwen35-serve --model FILE [--slots N] [--context N] [--bind ADDRESS] [--port N]"
-                         " [--no-draft] [--no-mtp] [--no-graphs] [--separate-prefill] [--trace-steps]\n";
+                         " [--no-draft] [--no-mtp] [--no-graphs] [--separate-prefill] [--trace-steps]"
+                         " [--devices FILE] [--device-id ID]\n";
             return 0;
         }
         const auto options = parse(argc, argv);
+        strix::device::Request device;
+        device.select = cli.select;
+        device.profile = cli.profile;
+        (void)strix::device::bind_cuda(std::move(device), cli.devices_path);
         DenseService service(options);
         std::signal(SIGINT, stop);
         std::signal(SIGTERM, stop);

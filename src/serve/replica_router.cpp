@@ -3,6 +3,7 @@
 #include "strix/serve/json.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <stdexcept>
 
 namespace strix::serve {
@@ -30,6 +31,11 @@ std::uint64_t reported_load(const ReplicaState& s) noexcept {
     return load < s.capacity.slots_busy ? ~0ULL : load;
 }
 
+// Cap one estimate to 32 bits so the sum fits for any supported server's in-flight connection cap.
+std::uint64_t estimated_work(const RouteRequest& request) noexcept {
+    return std::clamp<std::uint64_t>(request.estimated_tokens, 1U, std::numeric_limits<std::uint32_t>::max());
+}
+
 std::uint64_t json_u64(const Json* value) {
     if (!value || !value->is_number()) return 0;
     const double d = value->as_double();
@@ -47,8 +53,9 @@ std::string_view route_reason_name(RouteReason reason) noexcept {
     }
 }
 
-ReplicaRouter::ReplicaRouter(std::size_t replicas, std::size_t affinity_entries, std::size_t block_bytes)
-    : block_bytes_(block_bytes), inflight_(replicas, 0), sessions_(affinity_entries), chains_(affinity_entries) {
+ReplicaRouter::ReplicaRouter(std::size_t replicas, std::size_t affinity_entries, std::size_t block_bytes, bool work_aware)
+    : block_bytes_(block_bytes), inflight_(replicas, 0), inflight_tokens_(work_aware ? replicas : 0U, 0),
+      sessions_(affinity_entries), chains_(affinity_entries) {
     if (replicas == 0 || replicas > kMaxReplicas) throw std::invalid_argument("replica router: 1..64 replicas");
     if (affinity_entries == 0) throw std::invalid_argument("replica router: affinity_entries must be positive");
     if (block_bytes == 0) throw std::invalid_argument("replica router: block_bytes must be positive");
@@ -75,6 +82,21 @@ std::size_t ReplicaRouter::place(const RouteRequest& request, std::span<const Re
     const std::size_t n = inflight_.size();
     const auto usable = [&](std::size_t r) { return states[r].healthy && !((excluded >> r) & 1U); };
     const auto load = [&](std::size_t r) { return std::max(reported_load(states[r]), inflight_[r]); };
+    const bool work_aware = !inflight_tokens_.empty();
+    const auto incoming = estimated_work(request);
+    const auto work = [&](std::size_t r) {
+        // A status poll may see jobs submitted outside this router. Price those untracked jobs
+        // at the arriving request's size, and avoid counting local reservations twice.
+        const auto untracked = load(r) - inflight_[r];
+        return static_cast<double>(inflight_tokens_[r]) + static_cast<double>(untracked) * static_cast<double>(incoming);
+    };
+    const auto less_loaded = [&](std::size_t a, std::size_t b) {
+        if (work_aware) {
+            const double aw = work(a), bw = work(b);
+            if (aw != bw) return aw < bw;
+        }
+        return load(a) < load(b);
+    };
 
     // Least loaded usable replica: the fallback, and the reference of the imbalance rule.
     std::size_t least = kNoReplica;
@@ -83,7 +105,8 @@ std::size_t ReplicaRouter::place(const RouteRequest& request, std::span<const Re
         if (least == kNoReplica) { least = r; continue; }
         const auto a = load(r), b = load(least);
         const double ea = states[r].ewma_ms_per_token, eb = states[least].ewma_ms_per_token;
-        if (a < b || (a == b && ea > 0 && eb > 0 && ea < eb)) least = r;
+        if (less_loaded(r, least) || ((!work_aware || work(r) == work(least)) &&
+                                      a == b && ea > 0 && eb > 0 && ea < eb)) least = r;
     }
     if (least == kNoReplica) { last_reason_ = RouteReason::none; return kNoReplica; }
 
@@ -115,14 +138,17 @@ std::size_t ReplicaRouter::place(const RouteRequest& request, std::span<const Re
         if (depth != 0) {
             std::size_t best = kNoReplica;
             for (std::size_t r = 0; r < n; ++r)
-                if (((best_mask >> r) & 1U) && (best == kNoReplica || load(r) < load(best))) best = r;
+                if (((best_mask >> r) & 1U) && (best == kNoReplica || less_loaded(r, best))) best = r;
             // A hot prefix may not pile a whole burst on one node: more than one slot of imbalance overrides affinity.
-            if (best != kNoReplica && load(best) <= load(least) + 1U) { chosen = best; reason = RouteReason::prefix; }
+            if (best != kNoReplica &&
+                (work_aware ? work(best) - work(least) <= static_cast<double>(incoming)
+                            : load(best) - load(least) <= 1U)) { chosen = best; reason = RouteReason::prefix; }
         }
     }
     if (chosen == kNoReplica) chosen = least;
 
     ++inflight_[chosen];
+    if (work_aware) inflight_tokens_[chosen] += incoming;
     if (session) *session = Session{session_key, static_cast<std::uint32_t>(chosen + 1U)};
     for_each_block(request.prompt_bytes, [&](std::uint64_t key) {
         Chain& c = chains_[key % chains_.size()];
@@ -134,9 +160,14 @@ std::size_t ReplicaRouter::place(const RouteRequest& request, std::span<const Re
     return chosen;
 }
 
-void ReplicaRouter::finished(std::size_t replica, const RouteRequest&) noexcept {
+void ReplicaRouter::finished(std::size_t replica, const RouteRequest& request) noexcept {
     const std::lock_guard lock(mutex_);
-    if (replica < inflight_.size() && inflight_[replica] != 0) --inflight_[replica];
+    if (replica >= inflight_.size() || inflight_[replica] == 0) return;
+    --inflight_[replica];
+    if (!inflight_tokens_.empty()) {
+        auto& tokens = inflight_tokens_[replica];
+        tokens -= std::min(tokens, estimated_work(request));
+    }
 }
 
 void ReplicaRouter::forget(std::size_t replica) noexcept {
@@ -228,6 +259,14 @@ RouteRequest route_request_from_http(std::string_view path, std::string_view ses
     out.session_key = storage.session;
     out.prompt_bytes = storage.prompt;
     out.estimated_tokens = storage.prompt.size() / 4U;
+    if (is_json) {
+        for (const char* key : {"max_completion_tokens", "max_output_tokens", "max_tokens"}) {
+            const auto count = json_u64(parsed.find(key));
+            if (count == 0) continue;
+            out.estimated_tokens += std::min<std::uint64_t>(count, std::numeric_limits<std::uint32_t>::max());
+            break;
+        }
+    }
     return out;
 }
 

@@ -27,6 +27,7 @@ void usage() {
     std::cout <<
         "usage: strix-router --replica http://HOST:PORT [--replica ...] [options]\n"
         "  --listen HOST:PORT        address to serve on (default 127.0.0.1:8090)\n"
+        "  --work-aware              place by outstanding token estimates (opt-in)\n"
         "  --poll-ms N               status poll period per replica set (default 250)\n"
         "  --connect-timeout-ms N    connect timeout to a replica (default 2000)\n"
         "  --idle-timeout-s N        longest silence accepted from a replica, 0 = none (default 0)\n"
@@ -66,6 +67,7 @@ int main(int argc, char** argv) {
         for (int i = 1; i < argc; ++i) {
             const std::string_view arg = argv[i];
             if (arg == "--help" || arg == "-h") { usage(); return 0; }
+            if (arg == "--work-aware") { proxy_config.work_aware = true; continue; }
             if (i + 1 >= argc) throw std::invalid_argument(std::string(arg) + ": missing value");
             const std::string_view value = argv[++i];
             if (arg == "--replica") {

@@ -136,8 +136,6 @@
 {"src/cuda/models/minimax/mm_rtx_weights.hpp", 0x443da877ca24bdecULL},
 {"src/cuda/models/minimax/ptxas.bat", 0x1bed18cc1bcf4a37ULL},
 {"src/dist_communicator.cpp", 0x198008363b0f3557ULL},
-{"src/dspark_common/ernie_dspark_binding.hpp", 0x2f4c8acc7d77470cULL},
-{"src/dspark_common/ernie_dspark_device.hpp", 0x563fff9bf6547619ULL},
 {"src/dspark_common/markov_cand_kernels.hpp", 0xd186ac15adad6c98ULL},
 {"src/dspark_common/tap_mean_device.hpp", 0x18d17fdbcf126b0cULL},
 {"src/ernie/hip/dspark/ernie_dspark_binding.hpp", 0x86cd0e5772d768ceULL},

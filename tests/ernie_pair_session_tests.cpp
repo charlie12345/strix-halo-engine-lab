@@ -16,6 +16,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 namespace pr = strix::ernie::pair;
@@ -593,6 +594,30 @@ void verify_scores_and_live() {
     check(p.follow_device.id_steps == 0U, "sampled verify keeps every row's scores (follow_rows)");
 }
 
+void greedy_verify_wire_identity() {
+    // The served resident slot opens the same verify wire with or without final scores.
+    const std::vector<std::uint32_t> prompt{0, 1, 2, 3};
+    const auto run = [&](bool scores) {
+        Pair p({}, 5U);
+        pr::LeadRequest request;
+        request.max_tokens = 12U;
+        request.final_logits = scores;
+        pr::PairSlot slot(p.lead_device, p.lead, request, false);
+        std::vector ids{slot.prefill_slot_first(0U, prompt, true)};
+        while (ids.size() < request.max_tokens) {
+            std::uint32_t next = 0;
+            slot.decode_slots({}, std::span(ids).last(1), std::span(&next, 1));
+            ids.push_back(next);
+        }
+        check(scores ? slot.logit_width() == kVocab : slot.logit_width() == 0U, "only the score arm receives logits");
+        slot.release_slot(0U);
+        p.finish();
+        check(p.follow_device.id_steps == (scores ? 0U : request.max_tokens - 1U), "wire selects score or id head");
+        return std::tuple{ids, p.follow_device.last_state, p.follow_device.last_hashes};
+    };
+    check(run(false) == run(true), "ID-only and full-score verify preserve every id, state row and logit hash");
+}
+
 void missing_model_arm() {
     Pair p;
     const std::vector<std::uint32_t> prompt{11, 22, 33};
@@ -705,6 +730,7 @@ void draft_frontier() {
 void options() {
     const auto parse = [](std::vector<std::string> args) {
         pr::Settings s;
+        pr::resolve_profile(args, s, [](const char*) -> const char* { return nullptr; });
         for (std::size_t i = 0; i < args.size(); ++i)
             if (!pr::take_pair_option(args, i, s)) throw std::invalid_argument("unknown " + args[i]);
         return s;
@@ -716,6 +742,27 @@ void options() {
           pr::draft_mode(parse({"--no-mtp"}), nullptr) == "off" && pr::draft_mode(d, nullptr) == "auto",
           "CLI and serve share the draft stop switch before loading");
     check(d.window == pr::kDefaultWindow, "default prompt window");
+    check(d.product.profile == strix::profile::Name::standard && !d.decoded_tile && !d.greedy_id_only &&
+          d.draft_depth == pr::kVerifyRows - 1U, "exact defaults");
+    const auto fast = parse({"--profile=fast"});
+    check(!fast.decoded_tile && fast.product.find("decoded_tile")->status == strix::profile::Status::pending,
+          "FAST leaves an unqualified candidate off");
+    const auto sweep = parse({"--profile", "fast", "--decoded-tile", "1", "--expert-grouping", "0"});
+    check(sweep.decoded_tile && !sweep.expert_grouping, "explicit FAST candidate with grouped experts off");
+    const auto turbo = parse({"--profile", "turbo", "--expert-pack", "x.pack", "--draft-depth=2", "--greedy-id-only", "1"});
+    check(turbo.expert_pack == "x.pack" && turbo.draft_depth == 2U && turbo.greedy_id_only && !turbo.decoded_tile,
+          "TURBO keeps the exact path with explicit verified draft depth and checked pack path");
+    {
+        const auto env = [](const char* key) -> const char* {
+            if (std::string_view(key) == "STRIX_ERNIE_DRAFT_DEPTH") return "3";
+            if (std::string_view(key) == "STRIX_DECODED_TILE") return "1";
+            return nullptr;
+        };
+        std::vector<std::string> args{"--profile", "fast", "--decoded-tile", "0"};
+        pr::Settings from_env;
+        pr::resolve_profile(args, from_env, env);
+        check(!from_env.decoded_tile && from_env.draft_depth == 3U, "CLI overrides environment, unset CLI honours environment");
+    }
     check(d.draft == "auto" && !d.draft_given && parse({"--draft", "off"}).draft_given, "shared draft mode parser");
     check(parse({"--prefill-window", "1024"}).window == 1024U, "prefill window parsed");
     // --window-costs: measured half-window ms per width -> the shared two-stage selector per prompt; none -> the fixed width
@@ -732,6 +779,13 @@ void options() {
         bool refused = false;
         try { (void)parse(bad); } catch (const std::invalid_argument&) { refused = true; }
         check(refused, "refused: " + bad[0]);
+    }
+    for (const auto& bad : std::vector<std::vector<std::string>>{
+             {"--decoded-tile", "1"}, {"--expert-pack", "x.pack"}, {"--draft-depth", "8"},
+             {"--greedy-id-only", "yes"}, {"--profile", "fast", "--profile", "exact"}}) {
+        bool bad_profile = false;
+        try { (void)parse(bad); } catch (const std::invalid_argument&) { bad_profile = true; }
+        check(bad_profile, "refused: " + bad[0]);
     }
     bool refused = false;
     try { pr::resolve_settings(parse({"--rank", "0"})); } catch (const std::invalid_argument&) { refused = true; }
@@ -754,7 +808,8 @@ int main() {
         windows_and_identity();
         sampled();
         verify_rollback();
-    verify_scores_and_live();
+        verify_scores_and_live();
+        greedy_verify_wire_identity();
         missing_model_arm();
         default_arms_identity();
         draft_frontier();

@@ -179,8 +179,17 @@ arms = ["dspark", "lookup"]
 [presets]
 default = "exact"
 
+[presets.native_resolution]
+hip = ["implicit", "exact", "fast", "turbo"]
+
 [presets.exact]
 levers = "exact"
+
+[presets.fast]
+levers = "fast"
+
+[presets.turbo]
+levers = "turbo"
 
 [drafter.policy]
 block_arm = "dspark"

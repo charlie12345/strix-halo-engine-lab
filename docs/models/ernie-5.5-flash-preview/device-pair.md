@@ -4,8 +4,8 @@ ERNIE 5.5 Flash Preview runs on the two Strix Halo nodes as a layer pair: rank 0
 owns the embedding and layers [0,22), rank 1 owns layers [22,43) and the head
 (final hyper-connection, final RMS, MultiMax, BF16 vocabulary projection). The
 seam is four FP32 residual streams per row (65,536 B) over the shared pair link.
-The tier is EXACT: every operator is a shared family binding and the ids are
-compared with the host reference in declared order.
+The default tier is EXACT. The native rank and server use the same profile resolver.
+FAST and TURBO leave the decoded-tile candidate off unless it is explicitly enabled.
 
 ## Pair session protocol
 
@@ -60,6 +60,17 @@ run every request one at a time.
 The model drafter uses slot 0 when it is the only live request. Set
 `STRIX_MTP=0` on both ranks for target-only decoding or pass `--no-mtp`.
 
+Use `--greedy-id-only 1` in the family arguments to try the native ID-only
+wire for greedy HTTP requests. Sampled requests still receive scores. The
+default is `0` pending the device A/B. `--draft-depth N` caps draft proposals
+to 0–7 tokens, with 0 disabling drafting. `--window-costs` supplies measured
+half-window costs to the shared pipeline selector. With no costs, the solver
+uses `--prefill-window`.
+
+The provisional `--decoded-tile 1` arm requires FAST or TURBO. When the
+MXFP4 layout and row count qualify for grouping, `--expert-grouping 0`
+keeps that arm on the routed sweep for comparison.
+
 ## Limits (labelled)
 
 | Limit | Value | Note |
@@ -74,7 +85,7 @@ so neither cache bounds the context any more.
 
 ## Routed experts in SP2
 
-The standalone rank accepts a complete checked expert sidecar with `--profile turbo --expert-pack FILE`.
+The native rank and server accept a complete checked expert sidecar with `--profile turbo --expert-pack FILE`.
 Both ranks need the same sidecar and the full checkpoint named by `--model`.
 The sidecar replaces the three routed projections of each target expert. The shared expert and drafter
 use their checkpoint weights. EXACT and FAST select the checkpoint expert format. FAST qualification

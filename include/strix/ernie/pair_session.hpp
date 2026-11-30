@@ -4,6 +4,7 @@
 // The last stage owns the logits. Sampling streams the logits to the lead, which chooses the next input token.
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -21,6 +22,7 @@
 #include "strix/env_flags.hpp"
 #include "strix/pair/layer_pipeline.hpp"
 #include "strix/session/speculation_default.hpp"
+#include "strix/profiles/ernie.hpp"
 
 namespace strix::ernie::pair {
 
@@ -101,11 +103,73 @@ struct Settings {
     std::string draft{draft_data::drafter::policy::default_arm};
     bool draft_given = false;
     bool no_mtp = false;
+    std::uint32_t draft_depth = kVerifyRows - 1U;
+    bool decoded_tile = false;
+    bool expert_grouping = true;
+    bool greedy_id_only = false;
+    bool window_given = false;
+    std::string expert_pack;
+    profile::Resolution product;
     std::uint32_t window = kDefaultWindow;   // --prefill-window N: prompt window rows (the lead's choice, sent to rank 1)
     // --window-costs R:MS[,R:MS...]: measured half-window (one stage, one window) ms per window width on this deployment;
     // when given, each prompt takes layers::two_stage_window_rows over them (prompt_window), else `window`.
     std::vector<::strix::pair::layers::WindowCost> window_costs;
 };
+
+// Profile switches are collected by the shared resolver before parsing the remaining rank or service arguments.
+inline void resolve_profile(std::vector<std::string>& args, Settings& settings, profile::Lookup env = {}) {
+    profile::Inputs inputs;
+    inputs.backend = "hip";
+    inputs.env = std::move(env);
+    profile::take_options(kProfileEngine, args, inputs);
+    if (!inputs.profile) inputs.profile = kDefaultProfile;
+    settings.product = profile::resolve(kProfileEngine, inputs);
+    const auto& window = *settings.product.find("prefill_window");
+    const auto& draft = *settings.product.find("draft");
+    const auto& depth = *settings.product.find("draft_depth");
+    const auto boolean = [&](std::string_view name) {
+        const auto& value = settings.product.find(name)->value;
+        if (value != "0" && value != "1")
+            throw std::invalid_argument(std::string(name) + " expects 0 or 1");
+        return value == "1";
+    };
+    const auto number = [](const profile::Entry& entry) {
+        std::uint32_t n = 0;
+        const auto* end = entry.value.data() + entry.value.size();
+        const auto [ptr, ec] = std::from_chars(entry.value.data(), end, n);
+        if (ec != std::errc{} || ptr != end)
+            throw std::invalid_argument(std::string(entry.lever->option) + " needs a non-negative integer");
+        return n;
+    };
+    settings.window = number(window);
+    if (settings.window == 0U || settings.window > kMaxRows || settings.window % kAttentionPiece != 0U)
+        throw std::invalid_argument("--prefill-window must be a multiple of " + std::to_string(kAttentionPiece) +
+                                    ", at most " + std::to_string(kMaxRows));
+    settings.window_given = window.status == profile::Status::explicit_cli;
+    settings.draft = draft.value;
+    if (settings.draft != "off" && settings.draft != "auto" &&
+        std::ranges::find(draft_data::drafter::arms, settings.draft) == std::end(draft_data::drafter::arms))
+        throw std::invalid_argument("--draft expects off, auto, lookup or dspark");
+    settings.draft_given = draft.status == profile::Status::explicit_cli || draft.status == profile::Status::off;
+    settings.draft_depth = number(depth);
+    if (settings.draft_depth >= kVerifyRows)
+        throw std::invalid_argument("--draft-depth must be 0.." + std::to_string(kVerifyRows - 1U));
+    settings.decoded_tile = boolean("decoded_tile");
+    settings.expert_grouping = boolean("expert_grouping");
+    if (settings.decoded_tile && settings.product.profile != profile::Name::fast && !settings.product.is_turbo())
+        throw std::invalid_argument("decoded_tile requires --profile fast or turbo");
+    settings.greedy_id_only = boolean("greedy_id_only");
+    settings.product.weights.require_honoured();
+    static_assert(kDefaultWindow == 2048U && kVerifyRows == 8U);  // ERNIE profile builtin values
+}
+
+[[nodiscard]] inline std::string profile_json(const Settings& settings) {
+    auto json = settings.product.json();
+    json.pop_back();
+    json += settings.expert_pack.empty() ? R"(,"expert_storage":"checkpoint"})" :
+                                           R"(,"expert_storage":"sp2-explicit","expert_pack_qualification":"pending"})";
+    return json;
+}
 
 // The prompt window of one request: the shared two-stage selector over the measured costs, else the fixed width.
 [[nodiscard]] inline std::uint32_t prompt_window(const Settings& settings, std::size_t prompt) {
@@ -129,6 +193,12 @@ struct Settings {
             throw std::invalid_argument(a + " needs a non-negative integer, got '" + text + "'");
         return v;
     };
+    const auto equal = a.find('=');
+    const auto key = std::string_view(a).substr(0, equal);
+    if (std::ranges::any_of(kProfileRows, [key](const auto& row) { return row.option == key; })) {
+        if (equal == std::string::npos) (void)value();
+        return true;
+    }
     if (a == "--rank") {
         const auto v = number(value());
         if (v > 1UL) throw std::invalid_argument("--rank must be 0 or 1");
@@ -145,18 +215,11 @@ struct Settings {
         settings.context = static_cast<std::uint32_t>(v);
         settings.context_given = true;
     } else if (session::speculation_opt_out_argument(a)) settings.no_mtp = true;
-    else if (a == "--draft") {
-        settings.draft = value();
-        if (settings.draft != "off" && settings.draft != "auto" &&
-            std::ranges::find(draft_data::drafter::arms, settings.draft) == std::end(draft_data::drafter::arms))
-            throw std::invalid_argument("--draft expects off, auto, lookup or dspark");
-        settings.draft_given = true;
-    } else if (a == "--prefill-window") {
-        const auto v = number(value());
-        if (v == 0UL || v > kMaxRows || v % kAttentionPiece != 0UL)
-            throw std::invalid_argument("--prefill-window must be a multiple of " + std::to_string(kAttentionPiece) +
-                                        ", at most " + std::to_string(kMaxRows));
-        settings.window = static_cast<std::uint32_t>(v);
+    else if (a == "--expert-pack") {
+        settings.expert_pack = value();
+        if (settings.expert_pack.empty()) throw std::invalid_argument("--expert-pack requires a sidecar path");
+        if (!permits_expert_sidecar(settings.product.profile))
+            throw std::invalid_argument("--expert-pack requires --profile turbo");
     } else if (a == "--window-costs") {
         settings.window_costs = ::strix::pair::layers::parse_window_costs(value(), kMaxRows, kAttentionPiece);
     } else return false;
@@ -265,6 +328,22 @@ template <class Device, class Link>
 template <class Link>
 ::strix::pair::layers::Link layer_link(Link& link) { return ::strix::pair::layers::link_of(link); }
 
+// The scores of one row to the lead: the width, then the floats in the shared logit frames.
+template <class Link>
+void send_scores(Link& link, std::span<const float> scores) {
+    send_value(link, static_cast<std::uint32_t>(scores.size()));
+    ::strix::pair::layers::send_chunked(layer_link(link), std::as_bytes(scores), kLogitFrameFloats * sizeof(float));
+}
+template <class Link>
+void receive_scores(Link& link, std::vector<float>& scores) {
+    std::uint32_t vocab = 0;
+    receive_value(link, vocab);
+    if (vocab == 0U) throw std::runtime_error("ernie pair: the follower returned no logits");
+    scores.resize(vocab);
+    ::strix::pair::layers::receive_chunked(layer_link(link), std::as_writable_bytes(std::span(scores)),
+                                           kLogitFrameFloats * sizeof(float));
+}
+
 // One request on the lead: per-request position reset (position 0, fresh attention caches on both ranks).
 template <class Device, class Link>
 LeadResult lead_generate(Device& device, Link& link, const LeadRequest& request) {
@@ -303,11 +382,7 @@ LeadResult lead_generate(Device& device, Link& link, const LeadRequest& request)
     ops.export_row = [&](std::span<std::byte> bytes) { std::memcpy(bytes.data(), seam.data(), bytes.size()); };
     ops.visit_token = [&](std::uint32_t& id) {
         if (request.sample) {
-            std::uint32_t vocab = 0;
-            receive_value(link, vocab);
-            if (vocab == 0U) throw std::runtime_error("ernie pair: the follower returned no logits");
-            logits.resize(vocab);
-            layers::receive_chunked(channel, std::as_writable_bytes(std::span(logits)), kLogitFrameFloats * sizeof(float));
+            receive_scores(link, logits);
             id = request.sample(logits, std::uint64_t{prompt_rows} + result.generated);
         }
         if (result.generated++ == 0U) result.ttft_ms = elapsed();
@@ -341,22 +416,6 @@ struct FollowerDraft {
 template <class Device>
 concept GreedyIdsDevice = requires(Device& d, const StepInfo& info, std::span<const float> seam,
                                    std::span<std::uint32_t> ids) { d.follow_ids(info, seam, ids); };
-
-// The scores of one row to the lead: the width, then the floats in the shared logit frames.
-template <class Link>
-void send_scores(Link& link, std::span<const float> scores) {
-    send_value(link, static_cast<std::uint32_t>(scores.size()));
-    ::strix::pair::layers::send_chunked(layer_link(link), std::as_bytes(scores), kLogitFrameFloats * sizeof(float));
-}
-template <class Link>
-void receive_scores(Link& link, std::vector<float>& scores) {
-    std::uint32_t vocab = 0;
-    receive_value(link, vocab);
-    if (vocab == 0U) throw std::runtime_error("ernie pair: the follower returned no logits");
-    scores.resize(vocab);
-    ::strix::pair::layers::receive_chunked(layer_link(link), std::as_writable_bytes(std::span(scores)),
-                                           kLogitFrameFloats * sizeof(float));
-}
 
 struct FollowerWindowState {
     RequestHeader request;
@@ -564,8 +623,7 @@ std::uint64_t follow(Device& device, Link& link, const FollowerDraft& draft = {}
         };
         if ((h.flags & kSample) != 0U) {
             ops.visit_token = [&](std::uint32_t&) {
-                send_value(link, static_cast<std::uint32_t>(scores.size()));
-                layers::send_chunked(channel, std::as_bytes(scores), kLogitFrameFloats * sizeof(float));
+                send_scores(link, scores);
                 return true;
             };
         }

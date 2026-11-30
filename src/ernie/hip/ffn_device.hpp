@@ -158,7 +158,7 @@ public:
         : FfnLayer(w, target_layer_prefix(layer), layer_has_moe(layer), scratch, route_scale) {}
     // The same branch bound to the tensors under `prefix` ("model.layers.L." or the drafter's "model.mtp.I.").
     FfnLayer(Weights& w, const std::string& prefix, bool moe, FfnScratch& scratch, float route_scale = 1.0F)
-        : sc_(&scratch), moe_(moe), fast_tile_(w.decoded_tile()) {
+        : sc_(&scratch), moe_(moe), grouped_experts_(w.grouped_experts()) {
         const auto t0 = std::chrono::steady_clock::now();
         if (!moe_) {
             dense_ = Triple{&w.matrix(prefix + "mlp.gate_proj.weight"), &w.matrix(prefix + "mlp.up_proj.weight"),
@@ -280,7 +280,7 @@ private:
     };
     static constexpr unsigned kTileMin = kFfnTileMin, kGroupedCap = 256U;  // kGroupedCap: rows per grouped expert tile
     static constexpr unsigned kSweepChunk = 128U;                           // rows per chunk of the row-sweep expert path
-    bool grouped_images() const { return fast_tile_ && expert_format_ == wd::Format::mxfp4_b32; }
+    bool grouped_images() const { return grouped_experts_ && expert_format_ == wd::Format::mxfp4_b32; }
     // FFN_EXPERT_TILE (fixtures) forces a tile (1 = slot path, 4 / 8 / 16); else the shared policy (expert_rows_plan.hpp).
     unsigned pick_tile(unsigned rows) const {
         if (expert_tile_ != 0U) return expert_tile_ == 1U ? 0U : expert_tile_;
@@ -421,7 +421,7 @@ private:
 
     FfnScratch* sc_;
     StepClock* clock_ = nullptr;
-    bool moe_, fast_tile_;  // fast_tile_: the decoded_tile lever of the weights (FAST / TURBO; never set in EXACT)
+    bool moe_, grouped_experts_;
     double load_seconds_ = 0.0;
     Triple dense_{}, shared_{};
     wd::Format expert_format_ = wd::Format::mxfp4_b32;

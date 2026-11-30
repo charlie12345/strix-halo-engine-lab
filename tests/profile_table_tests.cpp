@@ -344,7 +344,7 @@ constexpr Binding bindings[]{
     {"hy4", "hip", "rank"},
     {"inkling2-mini", "cpu", "decode"}, {"inkling2-mini", "hip", "decode"},
     {"inkling2-mini", "cuda", "decode"},
-    {"ernie", "hip", "inspection"},
+    {"ernie", "hip", "pair"}, {"ernie", "hip", "serve"},
 };
 
 void matrix(const char* registry) {

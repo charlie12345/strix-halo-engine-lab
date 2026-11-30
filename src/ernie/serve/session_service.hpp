@@ -59,6 +59,7 @@ struct LeaderAssets {
     std::shared_ptr<const sv::BpeTokenizer> tokenizer;
     std::unique_ptr<sv::CohortBackend> backend;
     sv::CohortConfig config;
+    bool greedy_id_only = false;
     std::function<void()> abort;   // a failed request leaves the pair link out of step: stop it (optional)
 };
 struct SessionAssets {

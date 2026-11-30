@@ -1,6 +1,6 @@
 // Bind resident ERNIE pair lanes to the shared HTTP cohort. The lead and follower
 // select the same lane before each wire operation and share weights and scratch.
-#include "dspark_common/ernie_dspark_binding.hpp"
+#include "ernie/hip/dspark/ernie_dspark_binding.hpp"
 #include "ernie/serve/session_service.hpp"
 #include "strix/ernie/pair_speculation.hpp"
 #include "strix/env_flags.hpp"
@@ -27,9 +27,11 @@ using Slot = pair::PairSlot<Rank, Link>;
 class ResidentSlots {
 public:
     explicit ResidentSlots(const Options& options)
-        : rank_(0U, options.pair.model, options.pair.context, {}, {}, options.slots),
+        : rank_(options.pair, {}, options.slots),
           link_(::strix::pair::open_link(0U, "ERNIE", options.pair.port)),
-          settings_(options.pair), mode_(pair::draft_mode(settings_)), lanes_(options.slots) {
+          settings_(options.pair),
+          mode_(settings_.draft_depth == 0U ? std::string("off") : std::string(pair::draft_mode(settings_))),
+          lanes_(options.slots) {
         pair::agree_cohort(*link_, 0U, options.slots, settings_.context);
     }
     ~ResidentSlots() {
@@ -50,6 +52,12 @@ public:
     }
     [[nodiscard]] bool model_ready() const { return lanes_.front().slot && lanes_.front().slot->model_ready(); }
     [[nodiscard]] bool final_logits_supported() const { return true; }
+    // Per-request score policy (--greedy-id-only): one trait word, 0 = ids only, 1 = full scores; none = full scores.
+    void bind_slot(std::uint32_t lane, std::uint64_t, std::span<const std::uint32_t> traits) {
+        if (traits.size() > 1U || (!traits.empty() && traits.front() > 1U))
+            throw std::logic_error("ernie serve: invalid score policy");
+        lanes_.at(lane).final_logits = traits.empty() || traits.front() != 0U;
+    }
     [[nodiscard]] std::uint32_t logit_width() const { return static_cast<std::uint32_t>(draft_data::dims::vocab); }
     void read_slot_logits(std::uint32_t row, std::span<float> out) const {
         lanes_.at(score_lanes_.at(row)).slot.value().read_slot_logits(0U, out);
@@ -65,7 +73,7 @@ public:
         entry.request.chat = chats_++;
         entry.request.context = settings_.context;
         entry.request.max_tokens = settings_.context;
-        entry.request.final_logits = true;
+        entry.request.final_logits = entry.final_logits;
         entry.slot.emplace(rank_, *link_, entry.request,
                            lane == 0U && (mode_ == "auto" || mode_ == dspark_declaration.id), lane);
         score_lanes_.assign(1U, lane);
@@ -116,6 +124,7 @@ private:
     struct Lane {
         pair::LeadRequest request;
         std::optional<Slot> slot;
+        bool final_logits = true;
     };
 
     Rank rank_;
@@ -135,8 +144,9 @@ SessionAssets load_hip_service(const Options& options, const TokenSamplerOptions
     SessionAssets assets;
     if (options.pair.rank == 1U) {
         assets.follow = [options] {
-            device::HipRank rank(1U, options.pair.model, options.pair.context, {}, {}, options.slots);
-            device::DsparkBinding draft(rank, std::string(pair::draft_mode(options.pair)));
+            device::HipRank rank(options.pair, {}, options.slots);
+            device::DsparkBinding draft(rank, options.pair.draft_depth == 0U ? std::string("off")
+                                                                             : std::string(pair::draft_mode(options.pair)));
             auto link = ::strix::pair::open_link(1U, "ERNIE", options.pair.port);
             pair::agree_cohort(*link, 1U, options.slots, options.pair.context);
             std::printf("ernie rank 1 ready layers [%u, %u) device GiB=%.2f\n", rank.first(), rank.last(),
@@ -162,7 +172,7 @@ SessionAssets load_hip_service(const Options& options, const TokenSamplerOptions
     backend->bind_lanes(std::make_unique<pair::PairDraft<ResidentSlots>>(*resident, resident->mode()));
     assets.leader.tokenizer = sv::load_ernie_tokenizer(tokenizer_path(options));
     assets.leader.backend = std::move(backend);
-    assets.leader.config = pair::cohort_config(context, resident->mode());
+    assets.leader.config = pair::cohort_config(context, resident->mode(), options.pair.draft_depth);
     assets.leader.abort = [resident] { resident->abort(); };
     std::printf("ernie rank 0 ready context %u slots %u\n", context, options.slots);
     std::fflush(stdout);

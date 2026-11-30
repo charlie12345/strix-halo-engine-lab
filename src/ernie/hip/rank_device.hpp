@@ -160,13 +160,14 @@ struct Probe {
 // The Device of the pair session protocol on this rank's layers.
 class HipRank {
 public:
-    HipRank(unsigned rank, const std::string& model, unsigned positions, Probe probe = {}, const std::string& expert_pack = {},
-            unsigned slots = 1U)
-        : rank_(rank), w_(model, CheckpointReadPolicy{.drafter = rank == 1U}, expert_pack), first_(rank == 0U ? 0U : kCut), last_(rank == 0U ? kCut : kLayers),
-          forward_(w_, first_, last_, positions, slots), probe_(std::move(probe)), host_rows_(std::size_t{kMaxRows} * kFlat) {
+    explicit HipRank(const pair::Settings& settings, Probe probe = {}, unsigned slots = 1U)
+        : rank_(settings.rank), w_(settings.model, CheckpointReadPolicy{.drafter = rank_ == 1U}, settings.expert_pack,
+                                   settings.decoded_tile, settings.expert_grouping),
+          first_(rank_ == 0U ? 0U : kCut), last_(rank_ == 0U ? kCut : kLayers),
+          forward_(w_, first_, last_, settings.context, slots), probe_(std::move(probe)), host_rows_(std::size_t{kMaxRows} * kFlat) {
         // The head runs on the last row of a step (plain decode) or on a DSpark verify window (<= 128 rows), never on a
         // whole prompt step: its rows (logits rows x vocab FP32) are sized by those, not by kMaxRows.
-        if (rank == 1U) head_ = std::make_unique<Head>(w_, AttentionLayer::kMaxRows);
+        if (rank_ == 1U) head_ = std::make_unique<Head>(w_, AttentionLayer::kMaxRows);
         check(hipStreamCreateWithFlags(&stream_, hipStreamNonBlocking), "stream");
         check(hipDeviceSynchronize(), "load sync");
     }

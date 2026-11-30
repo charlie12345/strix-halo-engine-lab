@@ -12,8 +12,7 @@
 // Prints per chat: prefill rows, TTFT, decode tok/s, ids and the count equal to EXPECT (host ids), and the seam
 // digest (sum / sum of squares of the FP32 seam rows of the first prompt window) on both ranks.
 #include "ernie/hip/rank_device.hpp"
-#include "strix/profiles/ernie.hpp"
-#include "dspark_common/ernie_dspark_binding.hpp"
+#include "ernie/hip/dspark/ernie_dspark_binding.hpp"
 #include "core/sha256.hpp"
 #include "strix/ernie/pair_speculation.hpp"
 #include "strix/pair/link.hpp"
@@ -454,14 +453,14 @@ int decode_timing(dev::HipRank& device, const std::vector<unsigned>& lengths, un
 int run(int argc, char** argv) {
     unsigned generate = 16;
     pr::Settings settings;
-    auto tier = strix::ernie::kDefaultProfile;
-    std::string expert_pack;
+    bool print_effective_config = false;
     std::string replay_dir;
     unsigned replay_rows = 0;
     std::vector<unsigned> step_lengths;    // --step-timing LEN[,LEN...]
     std::vector<unsigned> decode_lengths;  // --decode-timing LEN[,LEN...]
     std::vector<Chat> chats;
     std::vector<std::string> args(argv + 1, argv + argc);
+    pr::resolve_profile(args, settings);
     for (std::size_t i = 0; i < args.size(); ++i) {
         const std::string& a = args[i];
         const auto value = [&]() -> std::string {
@@ -484,11 +483,7 @@ int run(int argc, char** argv) {
             for (std::string item; std::getline(list, item, ',');) decode_lengths.push_back(static_cast<unsigned>(std::stoul(item)));
             if (decode_lengths.empty()) throw std::invalid_argument("--decode-timing LEN[,LEN...]");
         } else if (a == "--generate") generate = static_cast<unsigned>(std::stoul(value()));
-        else if (a == "--profile") tier = strix::profile::parse(value());
-        else if (a == "--expert-pack") {
-            expert_pack = value();
-            if (expert_pack.empty()) throw std::invalid_argument("--expert-pack requires a sidecar path");
-        }
+        else if (a == "--print-effective-config") print_effective_config = true;
         else if (a == "--chat") {
             const auto spec = value();
             const auto colon = spec.find(':');
@@ -502,12 +497,14 @@ int run(int argc, char** argv) {
             chats.push_back(std::move(c));
         } else throw std::invalid_argument("unknown argument " + a);
     }
+    if (print_effective_config) {
+        std::printf("%s\n", pr::profile_json(settings).c_str());
+        return 0;
+    }
     const unsigned rank = settings.rank;
     if (rank > 1U || settings.model.empty() || (rank == 0U && chats.empty() && replay_dir.empty() && step_lengths.empty() && decode_lengths.empty()) || generate == 0U)
         throw std::invalid_argument("usage: --rank 0|1 --model DIR [--profile exact|fast|turbo] [--expert-pack FILE]"
                                     " [--draft auto|off|lookup|dspark] [--generate N] [--chat P.u32[:E.u32]]...");
-    if (!expert_pack.empty() && !strix::ernie::permits_expert_sidecar(tier))
-        throw std::invalid_argument("--expert-pack requires --profile turbo");
     pr::resolve_settings(settings);
     for (const auto& c : chats)
         if (c.prompt.empty() || c.prompt.size() + generate > settings.context)
@@ -542,9 +539,10 @@ int run(int argc, char** argv) {
         std::printf("\n");
     };
 
+    std::fprintf(stderr, "ernie profile %s\n", pr::profile_json(settings).c_str());
     const auto t_load = clock_type::now();
-    dev::HipRank device(rank, settings.model, settings.context, std::move(probe), expert_pack);
-    std::printf("ernie rank %u expert_storage %s\n", rank, expert_pack.empty() ? "checkpoint" : "sp2");
+    dev::HipRank device(settings, std::move(probe));
+    std::printf("ernie rank %u expert_storage %s\n", rank, settings.expert_pack.empty() ? "checkpoint" : "sp2");
     std::printf("ernie rank %u ready layers [%u, %u) device GiB=%.2f load s=%.1f epoch_ms=%lld\n", rank, device.first(), device.last(),
                 double(device.weights().device_bytes()) / 1073741824.0, ms_since(t_load) / 1000.0,
                 static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -556,7 +554,7 @@ int run(int argc, char** argv) {
     if (!step_lengths.empty()) return step_timing(device.forward(), rank, step_lengths, settings.context, device.stream());
     if (!decode_lengths.empty()) return decode_timing(device, decode_lengths, settings.context);
 
-    const std::string draft_mode(pr::draft_mode(settings));
+    const std::string draft_mode(settings.draft_depth == 0U ? std::string_view("off") : pr::draft_mode(settings));
     dev::DsparkBinding draft(device, draft_mode);
     auto link = strix::pair::open_link(rank, "ERNIE", settings.port);
     std::printf("ernie rank %u link open s=%.1f\n", rank, ms_since(t_load) / 1000.0);
@@ -572,7 +570,7 @@ int run(int argc, char** argv) {
             request.context = settings.context;
             request.window = pr::prompt_window(settings, chat.prompt.size());
             request.publish = [&](std::span<const std::uint32_t> t) { ids.insert(ids.end(), t.begin(), t.end()); return true; };
-            const auto result = pr::generate(device, *link, request, draft_mode);
+            const auto result = pr::generate(device, *link, request, draft_mode, settings.draft_depth);
             unsigned equal = 0;
             for (std::size_t i = 0; i < ids.size() && i < chat.expect.size(); ++i) equal += ids[i] == chat.expect[i];
             const bool same = !chat.expect.empty() && equal == ids.size();

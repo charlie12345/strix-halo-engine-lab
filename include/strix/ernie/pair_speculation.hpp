@@ -211,18 +211,20 @@ private:
 
 // The one scheduling resolver of the pair cohort: the command line (generate) and the server (src/ernie/serve) read it.
 // The whole prompt is one layer-pipeline call (prompt_slice = context); drafts come from the lone-lane speculator only.
-[[nodiscard]] inline serve::CohortConfig cohort_config(std::uint32_t context, std::string_view mode) {
+[[nodiscard]] inline serve::CohortConfig cohort_config(std::uint32_t context, std::string_view mode,
+                                                        std::uint32_t depth = kVerifyRows - 1U) {
     serve::CohortConfig config;
     config.prompt_slice = context;
     config.context_draft = false;
-    config.lane_speculation = {.enabled = mode != "off", .max_rows = kVerifyRows, .log = true};
+    config.lane_speculation = {.enabled = mode != "off" && depth != 0U, .max_rows = depth + 1U, .log = true};
     return config;
 }
 
 template <class Device, class Link>
-LeadResult generate(Device& device, Link& link, const LeadRequest& request, std::string_view mode = draft_data::drafter::policy::default_arm) {
+LeadResult generate(Device& device, Link& link, const LeadRequest& request,
+                    std::string_view mode = draft_data::drafter::policy::default_arm, std::uint32_t depth = kVerifyRows - 1U) {
     const auto context = std::min(request.context, kContextMax);
-    if (mode == "off" || request.sample || request.prompt.empty() ||
+    if (mode == "off" || depth == 0U || request.sample || request.prompt.empty() ||
         request.prompt.size() >= context || request.max_tokens <= 1U)
         return lead_generate(device, link, request);
     check_window(request.window);
@@ -234,7 +236,7 @@ LeadResult generate(Device& device, Link& link, const LeadRequest& request, std:
     auto* const resident = slot.get();
     serve::FixedKvCohort<PairSlot<Device, Link>> backend(std::move(slot), context, kVerifyRows, 1U);
     backend.bind_lanes(std::make_unique<PairDraft<PairSlot<Device, Link>>>(*resident, mode));
-    serve::CohortDecoder decoder(backend, cohort_config(context, mode));
+    serve::CohortDecoder decoder(backend, cohort_config(context, mode, depth));
     serve::CohortRequest run;
     run.prompt.assign(request.prompt.begin(), request.prompt.end());
     run.max_tokens = request.max_tokens;

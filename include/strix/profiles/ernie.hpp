@@ -5,10 +5,39 @@
 
 namespace strix::ernie {
 
-// Inspection metadata. The reference execution and native qualification are pending.
 inline constexpr profile::Name kDefaultProfile = profile::Name::standard;
-inline constexpr std::array<profile::Lever, 0> kProfileRows{};
-inline constexpr profile::Engine kProfileEngine{"ernie", "", kProfileRows};
+inline constexpr profile::Lever kProfileRows[] = {
+    {.name = "decoded_tile", .env = "STRIX_DECODED_TILE", .option = "--decoded-tile",
+     .value = {"", "1", "", ""}, .builtin = "0", .kind = profile::Kind::bit_changing,
+     .runnable = {false, true, false, true}, .target = "", .off = "0",
+     .source = "Shared decoded linear, grouped MXFP4 and flash attention; ERNIE quality and timing gates pending",
+     .identity = {{{"0", "ernie-checkpoint-order-v1"}, {"1", "ernie-decoded-tile-v1"}}},
+     .env_flag_match = EnvFlagMatch::exact},
+    {.name = "expert_grouping", .env = "STRIX_ERNIE_EXPERT_GROUPING", .option = "--expert-grouping",
+     .value = {}, .builtin = "1", .kind = profile::Kind::bit_changing, .target = "", .off = "0",
+     .source = "Controls the grouped MXFP4 candidate only when decoded_tile and its shape gate are active",
+     .identity = {{{"1", "ernie-mxfp4-group-auto-v1"}, {"0", "ernie-mxfp4-row-sweep-v1"}}},
+     .env_flag_match = EnvFlagMatch::exact},
+    {.name = "prefill_window", .env = "", .option = "--prefill-window", .value = {}, .builtin = "2048", .kind = profile::Kind::exact,
+     .target = "", .off = "",
+     .source = "Shared layer pipeline; the fixed width is the fallback when no window calibration selects a width",
+     .identity = {{{"2048", "ernie-prefill-window-v1"}}}},
+    {.name = "draft", .env = "", .option = "--draft", .value = {}, .builtin = model_data::ernie_5_5_flash_preview::drafter::policy::default_arm,
+     .kind = profile::Kind::exact, .target = "", .off = "off", .source = "Shared lane speculation and target verification",
+     .identity = {{{"auto", "ernie-draft-auto-v1"}, {"dspark", "ernie-draft-dspark-v1"},
+                   {"lookup", "ernie-draft-lookup-v1"}, {"off", "ernie-draft-off-v1"}}}},
+    {.name = "draft_depth", .env = "STRIX_ERNIE_DRAFT_DEPTH", .option = "--draft-depth",
+     .value = {}, .builtin = "7", .kind = profile::Kind::exact, .target = "", .off = "0",
+     .source = "Shared lane verify budget; 0 disables drafts",
+     .identity = {{{"7", "ernie-draft-depth-v1"}, {"0", "ernie-draft-off-v1"}}}},
+    {.name = "greedy_id_only", .env = "STRIX_ERNIE_GREEDY_ID_ONLY", .option = "--greedy-id-only",
+     .value = {}, .builtin = "0", .kind = profile::Kind::exact, .target = "", .off = "0",
+     .source = "Serve uses the native pair ID path for greedy requests; device A/B pending",
+     .identity = {{{"0", "ernie-pair-score-wire-v1"}, {"1", "ernie-pair-id-wire-v1"}}},
+     .env_flag_match = EnvFlagMatch::exact},
+};
+inline constexpr profile::Engine kProfileEngine{"ernie", "STRIX_ERNIE_PROFILE_ALLOW_PENDING", kProfileRows,
+                                                 false, "ernie-turbo-v1"};
 
 [[nodiscard]] constexpr bool permits_expert_sidecar(profile::Name tier) {
     namespace packs = model_data::ernie_5_5_flash_preview::weights::expert_pack;

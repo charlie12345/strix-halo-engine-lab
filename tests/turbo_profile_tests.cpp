@@ -378,6 +378,11 @@ void profile_pack_default() {
                 !inputs.weights.source, "the Qwen intake reads the preset pack as a default, not a source");
     require(strix::session::speculation_neutral_value_option("--turbo-weights-profile-pack"),
             "the preset pack is speculation-neutral like every weight-format switch");
+    require(strix::session::speculation_neutral_value_option("--turbo-onfly-groups") &&
+                strix::session::speculation_neutral_value_option("--turbo-onfly-keep-layers") &&
+                strix::session::speculation_neutral_inline_option("--turbo-onfly-keep-layers=0-15") &&
+                !strix::session::speculation_neutral_value_option("--turbo-onfly"),
+            "the pack's selection switches (projected beside the preset pack) are speculation-neutral too");
     std::filesystem::remove_all(dir);
 }
 

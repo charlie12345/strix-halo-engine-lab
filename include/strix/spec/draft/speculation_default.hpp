@@ -46,13 +46,18 @@ inline bool speculation_opt_out_argument(std::string_view argument) {
 // choose levers and inputs, never a decode route, so an engine's "plain production command" test must not count them.
 // The weight-format switches of strix/turbo.hpp (--turbo-weights, --turbo-weight-bits, --turbo-weights-pack) choose
 // which bytes the same projections read, not a decode route: speculation composes with them (a low-bit format that
-// turned the drafter off could never win), so they are neutral too.
+// turned the drafter off could never win), so they are neutral too; so are the onfly sub-switches of strix/onfly_i4.hpp
+// (--turbo-onfly-groups, --turbo-onfly-scale-rule, --turbo-onfly-keep-layers), which select tensors inside that format
+// and which a TURBO preset projects beside its resident pack.
 inline bool speculation_neutral_value_option(std::string_view argument) {
     return argument == "--profile" || argument == "--kv" || argument == "--prompt-ids" || argument == "--turbo-weights" ||
-        argument == "--turbo-weight-bits" || argument == "--turbo-weights-pack" || argument == "--turbo-weights-profile-pack";
+        argument == "--turbo-weight-bits" || argument == "--turbo-weights-pack" || argument == "--turbo-weights-profile-pack" ||
+        argument == "--turbo-onfly-groups" || argument == "--turbo-onfly-scale-rule" || argument == "--turbo-onfly-keep-layers";
 }
 inline bool speculation_neutral_inline_option(std::string_view argument) {
     return argument.starts_with("--profile=") || argument.starts_with("--kv=") || argument.starts_with("--turbo-weights=") ||
+        argument.starts_with("--turbo-onfly-groups=") || argument.starts_with("--turbo-onfly-scale-rule=") ||
+        argument.starts_with("--turbo-onfly-keep-layers=") ||
         argument.starts_with("--turbo-weight-bits=") || argument.starts_with("--turbo-weights-pack=") ||
         argument.starts_with("--turbo-weights-profile-pack=");
 }

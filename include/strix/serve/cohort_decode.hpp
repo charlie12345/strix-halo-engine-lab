@@ -571,6 +571,7 @@ struct CohortConfig {
     // time owed (prompt_share). Diagnostic only: no schedule or bits change.
     bool trace_steps = false;
     // Use the backend's shared verify pass and price equal-width windows.
+    // STRIX_SERVE_UNIFORM_VERIFY_WINDOWS=0/1 overrides the engine value for backends with batched verify.
     bool uniform_verify_windows = false;
     // Drafts on sampled lanes (default on; false = the off switch): a sampled request whose sampler uses COUPLED
     // acceptance (TokenSamplerOptions::acceptance) takes the backend's device drafts when the backend has a drafter

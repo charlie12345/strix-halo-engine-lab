@@ -359,6 +359,9 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config) : back
     config_.lane_speculation.select_by_live =
         env_number<unsigned>("STRIX_SERVE_LANE_SELECT_BY_LIVE", config_.lane_speculation.select_by_live ? 1U : 0U, 0U,
                              1U) != 0U;
+    const auto uniform_verify = env_number<unsigned>("STRIX_SERVE_UNIFORM_VERIFY_WINDOWS",
+        config_.uniform_verify_windows ? 1U : 0U, 0U, 1U);
+    config_.uniform_verify_windows = uniform_verify != 0U && backend_.max_batch_verify_rows() > 1U;
     lanes_.resize(n);
     step_scratch_ = std::make_unique<StepScratch>(n);
 }

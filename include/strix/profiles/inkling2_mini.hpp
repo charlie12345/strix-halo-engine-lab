@@ -301,13 +301,14 @@ inline constexpr std::string_view kMiniDenseA4w4 = "inkling2-mini-dense-a4w4@1";
 inline constexpr unsigned kMiniDenseQuery = 1U, kMiniDenseRelative = 2U, kMiniDenseGate = 4U, kMiniDenseKey = 8U,
                           kMiniDenseValue = 16U, kMiniDenseOutput = 32U, kMiniDenseAll = 63U;
 inline constexpr std::array<profile::Lever, 28> kMiniLevers{{
-    {kMiniMoeW4a4, "STRIX_INK_MOE_W4A4", "", {"", "r2", "", "iu4"}, "0", profile::Kind::bit_changing,
+    {kMiniMoeW4a4, "STRIX_INK_MOE_W4A4", "", {"", "r2", "", ""}, "0", profile::Kind::bit_changing,
      {false, true, false, true}, {false, true, false, true}, "r2", "0",
      "FAST r2 (CUDA sm_120, prompt prefill) in the regimes of its sealed promotion band (kMiniLadder); elsewhere the tier "
      "below. RTX gate v2 prefill (route_q, 16 prose windows): replay KL 0.00022, free route flips x1.15 of the null, "
      "dNLL +0.0026 -> PASS; prefill x1.27 at 8,217 / x1.17 at 32,793 prompt tokens. Class 1 (nearest@1) failed the "
      "free-running gate (route flips x2.08). TURBO iu4 declared, gate v2 prefill (16 held-out prose windows, 1,008 "
-     "rows, routes replayed): KL 0.0179, top-1 0.9296, dNLL +0.0035, free route-flip ratio 5.55",
+     "rows, routes replayed): KL 0.0179, top-1 0.9296, dNLL +0.0035, free route-flip ratio 5.55. TURBO takes the FAST "
+     "cell since 2026-12-01: iu4 fails the TURBO gate v2 bar on held-out decode (ink_gate2, window chat32-c dNLL +0.144)",
      false, {}, true, {}, {{{"0", "v1"}, {"1", "v1"}, {"r2", "nvfp4-r2@1"}, {"iu4", "v1"}}}},
     {kMiniCombineImage, "STRIX_INK_COMBINE_IMAGE", "", {"", "", "", ""}, "0", profile::Kind::exact,
      {true, true, true, true}, {true, true, true, true}, "", "0",
@@ -446,35 +447,12 @@ inline constexpr std::array<profile::Lever, 28> kMiniLevers{{
      .omit_builtin_ladder = true},
 }};
 
-// TURBO prefill timing of the iu4 cell on gfx1151 (one node, one binary for the CLI and strix-serve, prompt prefill time
-// over the BF16 tile, medians). Band receipts (LadderRow::band_bound): they name no literal reference execution, they bind
-// per run to that run's own FAST reference (profile::bind_band_receipts, in profile::resolve), so a row decides only on a
-// run whose execution is known (Regime::execution, spelled by mini_ladder_execution for the command line, the gate and
-// the server alike) inside the band; no FAST prefill lever runs on that device, so the reference is the builtin arm.
-// Measured ends, CLI (prompts of 4,309 / 8,236 / 32,760 tokens) / served (the same texts, 4,307 / 8,234 / 32,758
-// tokens): 4K x1.1211 / x1.1171, 8K x1.0915 / x1.0944, 32K x1.0689 / x1.0861. A band takes the lower speedup of its
-// two ends, rounded down. Low band (receipts T6 / S7, iu4 alone against the TURBO default outside the band, i.e. the BF16
-// tile; CLI ABBA, served off / on with the command line's route): 1,143 tokens CLI x1.234 / x1.233, 1,148 tokens served
-// x1.239 / x1.238; its upper end is the 4K end above. The top band ends at a served 35,170-token prompt (36,864-position
-// server, first request at the length, TURBO default 18.215 / 18.268 s vs iu4 16.774 / 16.810 s, x1.086; the 32K ends
-// above stay inside the band and keep its speedup). Above it the served 59,258-token end measured x1.002 (CLI 59,253
-// x1.080 / x1.086): no band there. Prompts below 1,143 or above 35,170 tokens are unmeasured and keep the tier below.
-inline constexpr std::string_view kMiniIu4PrefillReceipt =
-    "grouped-iu4a4-rot-v1 prefill timing, gfx1151, CLI + served, EXACT/TURBO interleaved, prompts of 4,307..32,760 tokens; "
-    "served TURBO default vs iu4 at 35,170 tokens x1.086";
-inline constexpr std::string_view kMiniIu4PrefillLowReceipt =
-    "grouped-iu4a4-rot-v1 prefill timing, gfx1151, CLI ABBA + served off/on, TURBO default vs iu4, prompts of 1,143 / "
-    "1,148 tokens with the 4,307 / 4,309-token ends";
-// Gate of the iu4 TURBO rows; the dumps were not kept (gate re-score pending).
-inline constexpr std::string_view kMiniIu4Gate =
-    "Gate v2 prefill, 16 replayed prose windows, 1,008 scored rows; prompt lengths unspecified. "
-    "Gate re-score pending: the dumps of these 16 windows were not kept, so the current gate cannot re-run this "
-    "receipt; the iu4 prefill windows must be dumped again, including prompts of 1,143..4,306 tokens.";
-inline constexpr std::string_view kMiniIu4GateLow =
-    "Gate v2 prefill, 16 replayed prose windows, 1,008 scored rows; prompt lengths unspecified. "
-    "Gate re-score pending: the dumps of these 16 windows were not kept, so the current gate cannot re-run this "
-    "receipt; the iu4 prefill windows must be dumped again, including prompts of 1,143..4,306 tokens. The "
-    "1,143..4,306-token band reuses this gate: no window of that length is known to be in it.";
+// The iu4 cell left the TURBO column on 2026-12-01 (ink_gate2): held-out gate v2 decode on gfx1151 (36 windows of real
+// prose / code / chat, 2,268 rows, plan frozen before capture) under the TURBO bar (KL 0.12, top-1 0.85, dNLL 0.06,
+// flips 3.0x) fails TURBO-with-iu4 on window chat32-c (free-running dNLL +0.144, limit +0.100; the same window with
+// the gate pack +0.142), while the TURBO column without iu4 passes (FAST + narrow experts: replay KL 0.0047, top-1
+// 0.980, dNLL +0.0007, 0 windows failed). Its earlier prefill gate (16 prose windows, free route flips 5.55x) is above
+// the TURBO flip bar too. STRIX_INK_MOE_W4A4=iu4 stays an explicit, unqualified choice.
 // FAST decode timing of the SP4 attention + head arm (sp4t-attn) on gfx1151: serial CLI, one lane, 256 generated tokens,
 // FAST with speculation, same binary, ABBA, the arm against the FAST builtin (BF16 attention + head). Regime context = the
 // instance's resident positions (WeightLoadExtent: prompt + generated), the value the command line and the server resolve
@@ -510,23 +488,11 @@ inline constexpr std::string_view kMiniSp4AttnGate =
 // gate binary, prefill ms, W4A4 0 / r2: 8,217 tokens x1.160, 32,793 tokens x1.152. Shorter prompts (chunks below
 // 8,192 rows), longer ones, more lanes and the server keep the tier below.
 inline constexpr auto kMiniLadder = [] {
-    constexpr std::array<profile::LadderRow, 6> rows{{
+    constexpr std::array<profile::LadderRow, 3> rows{{
     {.lever = kMiniLowBitHead, .value = "sp4t-attn", .tier = profile::Name::fast, .phase = profile::Phase::decode,
      .device = "gfx1151", .min_context = 175, .max_context = 32832, .min_lanes = 1, .max_lanes = 1,
      .speedup = 1.04, .noise = 0.03, .receipt = kMiniSp4AttnDecodeReceipt, .identity = "sp4t-attention-head-v1",
      .band_bound = true, .band_evidence = {{175, 256, 8320, 32832}, {}, kMiniSp4AttnGate}},
-    {.lever = kMiniMoeW4a4, .value = "iu4", .tier = profile::Name::turbo, .phase = profile::Phase::prefill,
-     .device = "gfx1151", .min_context = 1143, .max_context = 4306, .min_lanes = 1, .max_lanes = 1,
-     .speedup = 1.117, .noise = 0.01, .receipt = kMiniIu4PrefillLowReceipt, .identity = "v1", .band_bound = true,
-     .band_evidence = {{1143, 1148, 4307, 4309}, {}, kMiniIu4GateLow}},
-    {.lever = kMiniMoeW4a4, .value = "iu4", .tier = profile::Name::turbo, .phase = profile::Phase::prefill,
-     .device = "gfx1151", .min_context = 4307, .max_context = 8236, .min_lanes = 1, .max_lanes = 1,
-     .speedup = 1.091, .noise = 0.01, .receipt = kMiniIu4PrefillReceipt, .identity = "v1", .band_bound = true,
-     .band_evidence = {{4307, 4309, 8234, 8236}, {}, kMiniIu4Gate}},
-    {.lever = kMiniMoeW4a4, .value = "iu4", .tier = profile::Name::turbo, .phase = profile::Phase::prefill,
-     .device = "gfx1151", .min_context = 8237, .max_context = 35170, .min_lanes = 1, .max_lanes = 1,
-     .speedup = 1.068, .noise = 0.01, .receipt = kMiniIu4PrefillReceipt, .identity = "v1", .band_bound = true,
-     .band_evidence = {{8234, 8236, 35170, 35170}, {}, kMiniIu4Gate}},
     profile::promotion_band("inkling2-mini-cuda-w4a4-r2-prefill-fast"),
     profile::promotion_band("inkling2-mini-cuda-decode-split-fast"),
     }};

@@ -167,10 +167,11 @@ void test_row() {
     require(lever.name == mini::kMiniMoeW4a4 && lever.name == "inkling2-mini-moe-w4a4@1", "w4a4 identity");
     require(lever.env == "STRIX_INK_MOE_W4A4" && lever.off == "0" && lever.builtin == "0", "w4a4 off switch");
     require(lever.kind == profile::Kind::bit_changing, "bit-changing lever");
-    require(lever.value[0].empty() && lever.value[1] == "r2" && lever.value[3] == "iu4", "exact off, fast r2, turbo iu4");
+    require(lever.value[0].empty() && lever.value[1] == "r2" && lever.value[3].empty(),
+            "exact off, fast r2, turbo inherits r2 (iu4 failed the TURBO gate v2 bar)");
     for (std::size_t column = 0; column < profile::kProfileColumns; ++column)
         require(lever.ready[column] == (column == 1U || column == 3U) && !lever.provisional[column],
-                "fast r2 is ready in its promotion band; turbo iu4 is ready with its declared quality");
+                "fast r2 is ready in its promotion band; turbo reads the fast cell");
     require(profile::declared_identity(lever.identity, "r2") == strix::moe_core::grouped_w4a4::identity(
                 strix::moe_core::grouped_w4a4::Activations::nvfp4_r2),
             "the FAST cell is identified by its activation class");
@@ -308,8 +309,8 @@ void test_resolution() {
     require(refused, "malformed W4A4 switch must be refused");
 }
 
-// TURBO iu4 runs only in the measured prefill regimes of its ladder rows (gfx1151, prompts of 1,143..35,170 tokens);
-// every other regime, device and tier keeps the BF16 tile; explicit switches run as set.
+// TURBO carries no iu4 cell (it failed the TURBO gate v2 bar on held-out decode, ink_gate2): every tier keeps the BF16
+// tile on gfx1151 at every prompt size; explicit switches run as set.
 void test_ladder() {
     using A = strix::moe_core::grouped_w4a4::Activations;
     mini::MiniWeightOptions options;
@@ -324,7 +325,7 @@ void test_ladder() {
     };
     for (const std::uint64_t tokens : {1143ULL, 1148ULL, 2048ULL, 4096ULL, 4306ULL, 4307ULL, 4309ULL,
                                       8192ULL, 8236ULL, 8237ULL, 32758ULL, 32760ULL, 35170ULL})
-        require(prompt(profile::Name::turbo, "gfx1151", tokens) == A::iu4_rot, "TURBO prefill inside the rows runs iu4");
+        require(prompt(profile::Name::turbo, "gfx1151", tokens) == A::bf16, "TURBO prefill keeps the BF16 tile (no iu4 cell)");
     for (const std::uint64_t tokens : {0ULL, 1ULL, 128ULL, 512ULL, 1024ULL, 1142ULL, 35171ULL, 59258ULL, 131072ULL})
         require(prompt(profile::Name::turbo, "gfx1151", tokens) == A::bf16, "unmeasured prompt sizes keep the BF16 tile");
     const mini::MiniPromptExecution cuda{"sm_120|product|cu188|mem", 65536U, 8192U, "cuda"};
@@ -357,14 +358,13 @@ void test_ladder() {
     options.tier = inputs(profile::Name::turbo);
     static_cast<void>(mini::mini_prompt_moe(options, "gfx1151", 8236U, false, &receipt, known));
     const auto* entry = receipt.find(mini::kMiniMoeW4a4);
-    require(entry != nullptr && entry->status == profile::Status::set, "TURBO iu4 applies as a ready cell");
-    require(entry->ladder.find("turbo=iu4 applies x1.091") != std::string::npos, "route line names the measured row");
+    require(entry != nullptr && entry->value != "iu4", "TURBO resolves no iu4 cell");
     auto decode = inputs(profile::Name::turbo);
     decode.regime = {profile::Phase::decode, 8236U, 1, "gfx1151"};
     require(mini::mini_moe_w4a4_class(profile::resolve(mini::kMiniProfile, decode)) == A::bf16, "decode keeps the BF16 tile");
 
     options.tier = inputs(profile::Name::turbo);
-    require(mini::mini_prompt_moe_may_select(options, "gfx1151", A::iu4_rot, known), "a TURBO gfx1151 load builds iu4 images");
+    require(!mini::mini_prompt_moe_may_select(options, "gfx1151", A::iu4_rot, known), "a TURBO gfx1151 load builds no iu4 images");
     require(!mini::mini_prompt_moe_may_select(options, "gfx1151", A::iu4_rot), "an unknown execution builds none");
     require(!mini::mini_prompt_moe_may_select(options, "sm_120", A::iu4_rot, known), "a TURBO load elsewhere builds none");
     options.tier = inputs(profile::Name::fast);
@@ -409,15 +409,15 @@ void test_ladder() {
     }
 
     // strix-serve resolves under a model preset, which admits only ready cells: the server selects what the CLI
-    // selects for the same prompt (served prompts of the receipts: 1,148 / 4,307 / 8,234 / 32,758 tokens).
+    // selects for the same prompt (BF16 tile on gfx1151 in every tier since TURBO carries no iu4 cell).
     {
         const PresetEnv preset;
         for (const std::uint64_t tokens : {1148ULL, 2048ULL, 4307ULL, 8234ULL, 32758ULL})
-            require(prompt(profile::Name::turbo, "gfx1151", tokens) == A::iu4_rot, "served TURBO selects the CLI cell");
+            require(prompt(profile::Name::turbo, "gfx1151", tokens) == A::bf16, "served TURBO selects the CLI cell (BF16)");
         require(prompt(profile::Name::turbo, "gfx1151", 1024U) == A::bf16, "served TURBO keeps BF16 outside the rows");
         require(prompt(profile::Name::fast, "gfx1151", 8234U) == A::bf16, "served FAST keeps the BF16 tile");
         options.tier = inputs(profile::Name::turbo);
-        require(mini::mini_prompt_moe_may_select(options, "gfx1151", A::iu4_rot, known), "a served TURBO load builds images");
+        require(!mini::mini_prompt_moe_may_select(options, "gfx1151", A::iu4_rot, known), "a served TURBO load builds no iu4 images");
     }
     require(!profile::model_preset(), "preset scope restored");
 }

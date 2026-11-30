@@ -964,7 +964,7 @@ void profile_parity() {
                 [&](auto chunk, bool final) { serial.emplace_back(chunk.size(), final); }, cli_tail);
             const auto cli_run = mini::mini_request_prompt_execution({product, 0U, cli_chunk, "hip"}, rows, rows + 1U);
             const auto cli_moe = mini::mini_prompt_moe(cli.weights, device, rows, false, nullptr, cli_run);
-            require(cli_moe == (std::string_view(tier) == "turbo" && rows >= 2048U ? A::iu4_rot : A::bf16),
+            require(cli_moe == A::bf16,
                     "retained gfx1151 record bands and EXACT arithmetic");
 
             PrefillPasses served;

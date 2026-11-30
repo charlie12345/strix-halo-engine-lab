@@ -29,6 +29,9 @@
 #include "../apps/http_slot_capacity.hpp"
 #include "../apps/qwen_tiled_prompt_plan.hpp"
 #include "strix/moe_route_bf16.hpp"
+#include "strix/dist/communicator.hpp"
+#include "strix/qwen_prefill_pair.hpp"
+#include "strix/serve/deployment.hpp"
 #include "strix/prefill_moe_policy.hpp"
 #include "strix/profile/all_on_engaged.hpp"
 #include <limits>
@@ -38,6 +41,20 @@
 #include <chrono>
 #include <optional>
 #include <tuple>
+
+// Host inspection exercises the app binding. Opening a live link here is a failure.
+namespace strix::dist {
+std::unique_ptr<Transport> usb4_host_auto(const Usb4AutoOptions&, Usb4Topology*) {
+    throw std::logic_error("host deployment inspection opened USB4");
+}
+std::unique_ptr<Transport> tcp_connect(const std::string&, std::uint16_t, std::chrono::milliseconds) {
+    throw std::logic_error("host deployment inspection connected TCP");
+}
+std::unique_ptr<Transport> tcp_listen(std::uint16_t, std::chrono::milliseconds) {
+    throw std::logic_error("host deployment inspection opened TCP");
+}
+}
+#include "../apps/qwen_deploy.inc"
 
 // POSIX test controls, backed by the MSVC process environment on host builds.
 #ifdef _WIN32
@@ -3885,6 +3902,96 @@ void prefill_identity_equivalence_tests() {
         "the session identity follows the executed arithmetic, not the declared name");
 }
 
+void pair_deploy_context_tests(const ModelContract& model, const gguf::FileInfo& info,
+    const ModelManifest& manifest) {
+    const auto suffix = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto path = std::filesystem::temp_directory_path() / ("strix-qwen-pair-deploy-" + suffix + ".toml");
+    struct Cleanup {
+        const std::filesystem::path& path;
+        ~Cleanup() { std::error_code error; std::filesystem::remove(path, error); }
+    } cleanup{path};
+    auto memory = ample_memory();
+    setenv("STRIX_QWEN_PF_PIPE", "1", 1);
+    setenv("STRIX_QWEN_PF_PIPE_TRANSPORT", "usb4auto", 1);
+    setenv("STRIX_DEPLOY_FAKE_MEM_GIB", "117.2", 1);
+    constexpr auto measured_bytes = 1172U * gib_bytes / 10U;
+    const auto rank_facts = [&](std::uint64_t free, std::string_view source) {
+        return "{gfx_target = \"gfx1151\", cu_count = 40, unified = true, mem_total_bytes = " +
+            std::to_string(measured_bytes) + ", mem_free_bytes = " + std::to_string(free) +
+            ", source = \"" + std::string(source) + "\"}";
+    };
+    for (const auto* mode : {"pipeline", "disaggregated"}) {
+        for (const auto context : {8192U, 32768U, 34816U, 131072U}) {
+            {
+                std::ofstream spec(path);
+                spec << "schema = \"strix-deploy-v1\"\ndevices = [" << rank_facts(measured_bytes, "rank 0 fixture")
+                     << ", " << rank_facts(measured_bytes, "rank 1 fixture") << "]\n"
+                     << "[hardware]\nnodes = 2\nlink = \"usb4auto\"\n"
+                     << "[topology]\nmode = \"" << mode << "\"\n[memory]\nslots = 1\ncontext = " << context << '\n';
+                if (!spec) throw std::runtime_error("cannot write Qwen deployment test spec");
+            }
+            for (const auto* tier : {"exact", "fast"}) {
+                std::vector<std::string> args{"decoder", "MODEL", "--profile", tier, "--generate", "1",
+                    "--no-mtp", "--deploy", path.string(), "--deploy-check"};
+                args.insert(args.end(), context == 34816U ? 32768U : context - 16U, "1");
+                std::vector<char*> argv;
+                for (auto& arg : args) argv.push_back(arg.data());
+                auto options = parse_options(static_cast<int>(argv.size()), argv.data(), true, {}, DecodeAssets::defer,
+                    "gfx1151");
+                auto config = resolve_effective_config({options, {}, true, true}, model, info, manifest,
+                    validated_model_content_identity, {true, true, true}, memory);
+                const auto& active = config.options;
+                const auto label = std::string(mode) + " " + tier + " " + std::to_string(context);
+                const bool tiled = active.context_tokens == context && config.admitted && active.known_prefix_prefill_rows;
+                if (!tiled) std::cerr << label << ": " << config.reason << ' ' << config.error << '\n';
+                expect(tiled, "pair context pin reaches the tiled owner");
+                auto reference = options;
+                reference.deployment_spec.reset();
+                reference.unqualified_context = context != 8192U; // existing CLI --unqualified-context route
+                const auto legacy = resolve_effective_config({reference, {}, true, true}, model, info, manifest,
+                    validated_model_content_identity, {true, true, true}, memory);
+                expect(legacy.admitted && effective_prefill_argv(active) == effective_prefill_argv(legacy.options) &&
+                    numerical_profile_pair_identity(numerical_profile_pair(active)) ==
+                    numerical_profile_pair_identity(numerical_profile_pair(legacy.options)),
+                    "deployment keeps the existing tiled CLI recipe and numerical identity");
+
+                constexpr auto weight_bytes = 80U * gib_bytes;
+                unsigned compilations = 0;
+                const auto compiler = [&](const Options& candidate) {
+                    ++compilations;
+                    expect(candidate.known_prefix_prefill_rows && candidate.context_tokens == context,
+                        "deployment binds the admitted tile and the pinned capacity to the compiler");
+                    auto req = memory.estimate(candidate);
+                    SerialSessionStateLayoutRequest state;
+                    state.context_tokens = candidate.context_tokens;
+                    const auto layout = build_serial_session_state_layout(model, state);
+                    req.owners = {{"model_backing", weight_bytes},
+                        {"target_kv", layout.host_total_bytes + layout.device_total_bytes},
+                        {"prefill_workspace_and_status", req.workspace}};
+                    req.organization = {{"serial_execution_identity", 1}, {"serial_kernel_plan_identity", 2},
+                        {"prefill_execution_identity", 3}, {"prefill_kernel_plan_identity", 4}};
+                    return req;
+                };
+                QwenDeployment deployment;
+                deployment.resolve(config, model, manifest, memory, compiler);
+                const auto& plan = *deployment.plan;
+                expect(!plan.refused && plan.chosen.ranks == 2 && plan.chosen.topology == mode,
+                    "shared deployment resolves the pair owner inventory");
+                const auto staging = (32ULL << 20) + 2ULL * active.known_prefix_prefill_rows * qwen_pp::Seam::row_bytes;
+                expect(!plan.refused && plan.ranks[0].footprint.staging == staging &&
+                    plan.ranks[1].footprint.weights == weight_bytes && compilations == 1U,
+                    "both ranks retain the full handoff envelope from one owner inventory");
+                auto tight = *options.deployment_spec;
+                tight.devices[1].mem_free_bytes = weight_bytes;
+                config.options.deployment_spec = std::make_shared<const deploy::Spec>(std::move(tight));
+                deployment.resolve(config, model, manifest, memory, compiler);
+                expect(deployment.plan->refused,
+                    "the peer must independently fit the complete handoff envelope");
+            }
+        }
+    }
+}
+
 int main(int argc, char** arguments) {
     {   // all-on record: routed-MoE organisations declined by route control / route I8 / tune / alignment
         setenv("STRIX_ALL_ON_LEVERS", "qwen_moe_tiers:STRIX_QPF2K_MOE_TIERS,qwen_moe_down_lds_epilogue:STRIX_QPF2K_MOE_DOWN_LDS_EPI", 1);
@@ -3989,6 +4096,10 @@ int main(int argc, char** arguments) {
     manifest.tensors.back().name = "output_hc_up.weight";
     manifest.tensors.back().layer.reset();
     manifest.layout_identity = model_manifest_layout_identity(manifest);
+    if (argc == 2 && std::string_view(arguments[1]) == "--pair-deploy-context") {
+        pair_deploy_context_tests(model, info, manifest);
+        return failures ? 1 : 0;
+    }
     if (argc==2 && std::string_view(arguments[1])=="--serve-prefill-admission") {
         serve_prefill_admission_tests(model,manifest);
         return failures ? 1 : 0;

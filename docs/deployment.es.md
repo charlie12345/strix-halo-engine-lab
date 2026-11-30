@@ -31,9 +31,10 @@ se rechaza con "no supported candidate". Los proveedores mantienen un punto de
 extensión (`deploy::int4_moe_formats`) que añade esos candidatos cuando un motor
 enlaza su runtime INT4 y sus controles. `profile.allow_pending` no habilita un
 runtime ausente.
-El prefill desagregado forma parte del vocabulario del esquema,
-pero estas adaptaciones no lo ejecutan. Los comandos sin despliegue mantienen sus
-valores predeterminados y contratos de admisión propios.
+Qwen Flash admite `pipeline` y `disaggregated` para el traspaso entre dos rangos
+en la CLI. Ambos modos usan el inventario nativo del prefill tiled con el contexto
+solicitado. Los comandos sin despliegue mantienen sus valores predeterminados y
+contratos de admisión propios.
 
 ## Inspección antes de cargar
 
@@ -256,10 +257,10 @@ en vez de presentarlas como ejecución EXL3 equivalente.
 Un nodo evita comunicación. Las réplicas conservan un modelo completo por réplica
 y atienden peticiones independientes. TP2 reparte los recursos compatibles entre
 dos rangos, pero conserva otros replicados. El pipeline Qwen retiene el modelo
-completo en cada rango y cuenta el staging de transferencia. El prefill desagregado
-separaría procesamiento del prompt y decode y necesitaría transferencia de estado
-compatible; sigue pendiente aquí. La selección automática solo considera las
-opciones implementadas del proveedor, no todos estos diseños para cada motor.
+completo en cada rango y cuenta el staging de transferencia. Con `disaggregated`,
+la misma ruta de prefill en pareja transfiere el estado al rango 0, donde continúa
+el decode. La regla de costes puede elegir solo el rango 0 para prompts cortos.
+La selección automática considera las opciones implementadas por el proveedor.
 
 ## Contrato HTTP para orquestadores
 

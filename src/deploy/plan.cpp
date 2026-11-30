@@ -167,7 +167,7 @@ Plan resolve(const Spec& input, const std::vector<DeviceFacts>& devices, const F
             const auto pinned = input.topology == "replicas" ? "replica" : input.topology;
             if (pinned != "auto" && pinned != topology) continue;
             const bool pair = topology == "tp2";
-            const bool multi = pair || topology == "pipeline" || topology == "disaggregated";
+            const bool multi = pair || staged_topology(topology);
             if (topology != "single" && topology != "replica" && !multi) continue;
             if (pair && devices.size() != 2) { p.reasons.push_back("tp2: requires exactly two measured nodes"); continue; }
             if (multi && (devices.size() < 2 || input.link == "none" || input.link == "auto")) {

@@ -8,6 +8,10 @@
 
 namespace strix::deploy {
 
+[[nodiscard]] constexpr bool staged_topology(std::string_view topology) {
+    return topology == "pipeline" || topology == "disaggregated";
+}
+
 struct Format {
     std::string decode = "auto", prefill = "auto";
     // Provider-defined resident layer count; partial residency is an explicit candidate.

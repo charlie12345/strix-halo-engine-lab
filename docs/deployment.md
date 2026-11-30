@@ -28,9 +28,9 @@ plan can select them and a `format.prefill = "int4-stored"` or `"int4-jit"` pin
 refuses with "no supported candidate". The providers keep a hook
 (`deploy::int4_moe_formats`) that adds these candidates once an engine links its
 INT4 runtime and controls. `profile.allow_pending` does not enable a missing runtime.
-Disaggregated prefill is a schema vocabulary item, not an executable deployment
-choice in these bindings. Existing launches without deployment retain their own
-defaults and admission contracts.
+Qwen Flash accepts `pipeline` and `disaggregated` for the CLI pair handoff.
+Both modes use the native tiled prefill owner inventory at the requested context.
+Existing launches without deployment retain their own defaults and admission contracts.
 
 ## Inspect before loading
 
@@ -242,10 +242,10 @@ INT4 execution pins instead of pretending EXL3 executes them.
 Single-node placement avoids communication. Replicas retain a complete model per
 replica and serve independent requests. TP2 splits supported owners across two
 ranks but still has replicated owners. Qwen pipeline retains the full model on
-each rank and charges handoff staging. Disaggregated prefill would separate
-prompt processing from decode and require supported state transfer; it remains
-pending here. Automatic selection considers only the provider's implemented
-choices, not all these designs on every engine.
+each rank and charges handoff staging. Its `disaggregated` placement runs the
+same pair prefill route, transfers state to rank 0 and continues decode there.
+The existing prompt cost rule may select rank 0 alone for short prompts.
+Automatic selection considers only the provider's implemented choices.
 
 ## HTTP contract for orchestrators
 

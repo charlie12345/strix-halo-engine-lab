@@ -4014,7 +4014,7 @@ inline Options parse_options(
     options.mtp_native_bundle = !options.mtp_bundle_path.empty() && options.rotary.mode()!=strix::RotaryMode::yarn;
     // The deploy context pin reserves capacity for the tiled handoff. Keep the
     // same long-context admission the CLI applies when deriving its own capacity.
-    const char* pipe = std::getenv("STRIX_QWEN_PF_PIPE");
+    const char* pipe = strix::envcfg::text("STRIX_QWEN_PF_PIPE");
     const bool deploy_pair = options.deployment_spec &&
         (deploy::staged_topology(options.deployment_spec->topology) ||
          (options.deployment_spec->topology == "auto" && pipe && std::string_view(pipe) == "1"));

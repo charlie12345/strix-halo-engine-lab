@@ -1499,7 +1499,7 @@ Plan read_plan(int fd, std::uint32_t version = pairing_version) {
     auto* bytes = reinterpret_cast<std::byte*>(&plan);
     std::size_t done = 0;
     const auto deadline = std::chrono::steady_clock::now() + plan_wait;
-    const char* spin_env = std::getenv("STRIX_DIST_USB4_SPIN");
+    const char* spin_env = strix::envcfg::text("STRIX_DIST_USB4_SPIN");
     const bool spin = spin_env && std::string(spin_env) == "1";
     if (spin) {
         // busy_poll streams intentionally reject poll(). Keep pairing bounded
@@ -1741,7 +1741,7 @@ std::uint32_t crc32c(std::span<const std::byte> bytes) noexcept {
 #if defined(__x86_64__)
     static const bool hardware = __builtin_cpu_supports("sse4.2");
     if (hardware) {
-        static const bool parallel = [] { const char* v = std::getenv("STRIX_DIST_CRC_PARALLEL"); return !v || std::string(v) != "0"; }();  // default on
+        static const bool parallel = [] { const char* v = strix::envcfg::text("STRIX_DIST_CRC_PARALLEL"); return !v || std::string(v) != "0"; }();  // default on
         if (parallel && bytes.size() >= 1024U && detail::crc32c_vector_available()) return detail::crc32c_vector(bytes);
         if (parallel && bytes.size() >= 12288U) return detail::crc32c_parallel(bytes);
         return crc32c_sse42(bytes);
@@ -2047,7 +2047,7 @@ std::unique_ptr<Transport> usb4_host_auto(const Usb4AutoOptions& options, Usb4To
         Plan weights = plan;
         for (std::size_t k = 0; k < accepted.size(); ++k) weights.index[k] = candidates[accepted[k]].info.rank0_index;
         weights.min_part = static_cast<std::uint32_t>(options.min_part_bytes);
-        if (const char* mp = std::getenv("STRIX_DIST_USB4_MIN_PART"); mp && *mp) weights.min_part = static_cast<std::uint32_t>(std::stoul(mp));
+        if (const char* mp = strix::envcfg::text("STRIX_DIST_USB4_MIN_PART"); mp && *mp) weights.min_part = static_cast<std::uint32_t>(std::stoul(mp));
         for (std::size_t k = 0; k < accepted.size(); ++k) {
             const auto& info = candidates[accepted[k]].info;
             const auto members = static_cast<double>(std::count_if(accepted.begin(), accepted.end(), [&](std::size_t i) { return candidates[i].info.xdomain == info.xdomain; }));
@@ -2061,7 +2061,7 @@ std::unique_ptr<Transport> usb4_host_auto(const Usb4AutoOptions& options, Usb4To
         // bulk message (transport measurements).
         bool explicit_weights = false;
         if (options.rank == 0U) {
-            if (const char* w = std::getenv("STRIX_DIST_USB4_WEIGHTS"); w && *w) {
+            if (const char* w = strix::envcfg::text("STRIX_DIST_USB4_WEIGHTS"); w && *w) {
                 std::stringstream input(w);
                 std::size_t k = 0;
                 for (std::string item; std::getline(input, item, ','); ++k) {
@@ -2073,8 +2073,8 @@ std::unique_ptr<Transport> usb4_host_auto(const Usb4AutoOptions& options, Usb4To
                 if (k != accepted.size()) fail("STRIX_DIST_USB4_WEIGHTS: one weight per stream (" + std::to_string(accepted.size()) + ")");
                 explicit_weights = true;
             }
-            if (const char* t = std::getenv("STRIX_DIST_USB4_STREAMS"); transport_has(options.transport_capabilities, usb4_stream_table) && t && *t) parse_stream_table(t, weights.streams_up_to, weights.streams_count);
-            if (const char* c = std::getenv("STRIX_DIST_USB4_CALIBRATE"); transport_has(options.transport_capabilities, usb4_joint_calibration) && c && std::string(c) == "joint" && !explicit_weights && accepted.size() > 1U)
+            if (const char* t = strix::envcfg::text("STRIX_DIST_USB4_STREAMS"); transport_has(options.transport_capabilities, usb4_stream_table) && t && *t) parse_stream_table(t, weights.streams_up_to, weights.streams_count);
+            if (const char* c = strix::envcfg::text("STRIX_DIST_USB4_CALIBRATE"); transport_has(options.transport_capabilities, usb4_joint_calibration) && c && std::string(c) == "joint" && !explicit_weights && accepted.size() > 1U)
                 weights.flags |= plan_joint;
         }
         link::Link* plan_link = integrity ? link_of.at(fds[0]) : nullptr;
@@ -2239,7 +2239,7 @@ public:
             check(hipEventCreateWithFlags(&consumer, hipEventDisableTiming), "pipeline consumer");
             ready.resize(count, nullptr);
             for (auto& e : ready) check(hipEventCreateWithFlags(&e, hipEventDisableTiming), "pipeline ready");
-            if (const char* v = std::getenv("STRIX_DIST_HOST_CRC_OVERLAP"); overlap_default ? (!v || std::string(v) != "0") : (v && std::string(v) == "1")) {
+            if (const char* v = strix::envcfg::text("STRIX_DIST_HOST_CRC_OVERLAP"); overlap_default ? (!v || std::string(v) != "0") : (v && std::string(v) == "1")) {
                 crc_send = std::make_unique<Worker>(); crc_receive = std::make_unique<Worker>();
                 crc_send->name("u4-crctx"); crc_receive->name("u4-crcrx");
             }
@@ -2265,27 +2265,27 @@ Communicator::Communicator(Group group, std::unique_ptr<Transport> transport, st
     : group_(group), transport_(std::move(transport)), max_bytes_(max_bytes), progress_(std::make_unique<Progress>()) {
     if (group_.world != 2U || group_.rank > 1U || !transport_ || max_bytes_ == 0U)
         throw std::invalid_argument("dist communicator needs two ranks, a transport and a size bound");
-    if (const char* c = std::getenv("STRIX_DIST_PROGRESS_CPU"); c && *c) {
+    if (const char* c = strix::envcfg::text("STRIX_DIST_PROGRESS_CPU"); c && *c) {
         progress_->worker.pin(std::stoi(c));
         progress_->worker.name("u4-progress");
     }
     if (latency::enabled()) progress_->worker.name("u4-progress");
-    if (const char* c = std::getenv("STRIX_DIST_PROGRESS_SPIN_US"); c && *c) {
+    if (const char* c = strix::envcfg::text("STRIX_DIST_PROGRESS_SPIN_US"); c && *c) {
         const auto duration = std::stoll(c);
         if (duration < 0 || duration > 10000)
             throw std::invalid_argument("STRIX_DIST_PROGRESS_SPIN_US must be 0..10000");
         progress_->worker.idle_spin(std::chrono::microseconds(duration));
     }
-    if (const char* v = std::getenv("STRIX_DIST_ASYNC_START"); v && std::string(v) == "1") async_start_ = true;
+    if (const char* v = strix::envcfg::text("STRIX_DIST_ASYNC_START"); v && std::string(v) == "1") async_start_ = true;
     if (const char* t = strix::envcfg::text("STRIX_DIST_WAIT_TIMEOUT_MS"); t && *t) wait_timeout_ = std::chrono::milliseconds(std::stoll(t));
-    if (const char* t = std::getenv("STRIX_DIST_HOST_D2H_KERNEL_BYTES"); t && *t) {
+    if (const char* t = strix::envcfg::text("STRIX_DIST_HOST_D2H_KERNEL_BYTES"); t && *t) {
         d2h_kernel_bytes_ = std::stoull(t);
         if (d2h_kernel_bytes_ > (std::size_t{1} << 20U))
             throw std::invalid_argument("STRIX_DIST_HOST_D2H_KERNEL_BYTES must be 0..1048576");
     }
     // default 262144 (with the lean releases of STRIX_DS41_READY_LEAN); =0: no readiness views
     staged_ready_bytes_ = transport_has(group_.transport_capabilities, staged_readiness) ? 262144U : 0U;
-    if (const char* t = std::getenv("STRIX_DIST_STAGED_READY_BYTES"); t && *t) {
+    if (const char* t = strix::envcfg::text("STRIX_DIST_STAGED_READY_BYTES"); t && *t) {
         staged_ready_bytes_ = std::stoull(t);
         if (staged_ready_bytes_ > (std::size_t{1} << 20U))
             throw std::invalid_argument("STRIX_DIST_STAGED_READY_BYTES must be 0..1048576");
@@ -2294,7 +2294,7 @@ Communicator::Communicator(Group group, std::unique_ptr<Transport> transport, st
     // finish_staged), so they are coherent (no stale GPU-cached lines of a reused receive buffer); copy: the default
     // pinned memory and copies only. The event-based fused path keeps its coherent pools, independently of the separate
     // small readiness pools; "ready" falls back to fused above its limit.
-    if (const char* v = std::getenv("STRIX_DIST_STAGING"); v && std::string(v) == "copy") fused_ = false;
+    if (const char* v = strix::envcfg::text("STRIX_DIST_STAGING"); v && std::string(v) == "copy") fused_ = false;
     const unsigned staging_flags = fused_ ? hipHostMallocCoherent : hipHostMallocDefault;
     check(strix::host_pin::allocate(reinterpret_cast<void**>(&send_host_), max_bytes_ + sizeof(Trailer), staging_flags), "pinned send buffer");
     check(strix::host_pin::allocate(reinterpret_cast<void**>(&receive_host_), max_bytes_ + sizeof(Trailer), staging_flags), "pinned receive buffer");
@@ -2345,18 +2345,18 @@ Communicator::Communicator(Group group, std::unique_ptr<Transport> transport, st
     }
     // default on (ds41/xfer t1: R6 -0.7 %, R1/N8 equal or better, exact); =0: inline CRCs
     crc_defer_ = transport_has(group_.transport_capabilities, deferred_crc);
-    if (const char* v = std::getenv("STRIX_DIST_CRC_DEFER"); v && v[0] == '0' && v[1] == '\0') crc_defer_ = false;
+    if (const char* v = strix::envcfg::text("STRIX_DIST_CRC_DEFER"); v && v[0] == '0' && v[1] == '\0') crc_defer_ = false;
     // A deferred CRC hands the payload over before it is checked: only over a transport that verified the bytes
     // already (both ranks agree, the integrity mode is in the pairing plan). Otherwise each payload is checked first.
     if (!transport_->verifies_delivery()) crc_defer_ = false;
     {  // default 1 MiB chunks (w5); =0: one piece
-        const char* v = std::getenv("STRIX_DIST_HOST_CHUNK_BYTES");
+        const char* v = strix::envcfg::text("STRIX_DIST_HOST_CHUNK_BYTES");
         const auto chunk = v && *v ? static_cast<std::size_t>(std::stoull(v)) : (transport_has(group_.transport_capabilities, host_chunk_default) ? std::size_t{1048576} : std::size_t{0});
         if (chunk && (chunk < 65536U || chunk > (16U << 20U) || chunk % 64U))
             throw std::invalid_argument("STRIX_DIST_HOST_CHUNK_BYTES: 0 or a multiple of 64 in [65536,16777216]");
         if (chunk && max_bytes_ > chunk) pipeline_ = std::make_unique<Pipeline>(max_bytes_, chunk, transport_has(group_.transport_capabilities, host_crc_overlap_default));
     }
-    if (const char* t = std::getenv("STRIX_DIST_TRACE"); t && *t) {
+    if (const char* t = strix::envcfg::text("STRIX_DIST_TRACE"); t && *t) {
         const auto path = std::string(t) + ".r" + std::to_string(group_.rank);
         trace_ = std::fopen(path.c_str(), "w");
         if (!trace_) throw std::runtime_error("dist trace: cannot open " + path);

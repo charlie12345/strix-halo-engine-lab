@@ -9,6 +9,8 @@
 // How many of a row's slots a rank computes is decided by the route, not by the plan: for T distinct experts drawn
 // uniformly from a bank of E, rank r's count is hypergeometric(E, count(r), T). expected_max2 prices the barrier that
 // follows (the slower of two ranks) exactly over that count.
+// Hot replicas (Replicas, hot_replicas, assign_slots_dual): the most routed experts also kept on every rank, each run by
+// the lighter rank of the step (balances the route count; bits unchanged).
 // Home: shared (host shared, pair facility). Bound by: strix/pair/split_plan.hpp (resident slot stages) and the ERNIE pair
 // decode description (src/ernie/pair_plan.cpp). Host test: tests/pair_expert_residency_tests.cpp.
 
@@ -110,6 +112,140 @@ template <class Time0, class Time1>
         e += p * std::max(static_cast<double>(time0(x)), static_cast<double>(time1(draws - x)));
     }
     return e / mass;  // mass == 1 up to rounding
+}
+
+// Hot replicas: ids of one bank that every rank keeps in addition to their owner (the most routed experts, per layer).
+// A slot of a replicated expert may run on any rank. assign_slots_dual gives it to the lighter rank of the step, so the
+// barrier after the slot phase tends to ceil(distinct / ranks) instead of the route's random owner count. Bits are
+// unchanged: the replica bytes are the owner's bytes, and the slot rows are still combined in the one-rank order on every
+// rank (Join::slots), whichever rank computed them.
+class Replicas {
+public:
+    Replicas() = default;
+    // `ids` (any order, no duplicates) of a bank of `experts`.
+    [[nodiscard]] static Replicas of(std::uint32_t experts, std::span<const std::uint32_t> ids) {
+        Replicas r;
+        r.on_.assign(experts, 0U);
+        for (const auto e : ids) {
+            if (e >= experts) throw std::out_of_range("expert replicas: expert id outside the bank");
+            if (r.on_[e] != 0U) throw std::invalid_argument("expert replicas: duplicate id");
+            r.on_[e] = 1U;
+            ++r.size_;
+        }
+        return r;
+    }
+    [[nodiscard]] std::uint32_t experts() const noexcept { return static_cast<std::uint32_t>(on_.size()); }
+    [[nodiscard]] std::uint32_t size() const noexcept { return size_; }
+    [[nodiscard]] bool has(std::uint32_t expert) const { return expert < on_.size() && on_[expert] != 0U; }
+    // Replicated ids in ascending order.
+    [[nodiscard]] std::vector<std::uint32_t> ids() const {
+        std::vector<std::uint32_t> out;
+        for (std::uint32_t e = 0; e < experts(); ++e)
+            if (on_[e] != 0U) out.push_back(e);
+        return out;
+    }
+    // Experts `rank` keeps beyond its own range (the replica memory it pays).
+    [[nodiscard]] std::uint32_t extra(const Residency& residency, std::uint32_t rank) const {
+        std::uint32_t n = 0;
+        for (std::uint32_t e = 0; e < experts(); ++e)
+            if (on_[e] != 0U && !residency.owns(rank, e)) ++n;
+        return n;
+    }
+
+private:
+    std::vector<std::uint8_t> on_;
+    std::uint32_t size_ = 0;
+};
+
+// Replica slots per rank and MoE layer that fit `free_bytes` after `reserve_bytes` (KV, scratch, the caller's margin),
+// for experts of `expert_bytes` (gate + up + down of one expert) over `moe_layers` layers. The caller reads free_bytes
+// from the device's free GTT after the rank's own residency is loaded.
+[[nodiscard]] inline std::uint32_t replica_budget(std::uint64_t free_bytes, std::uint64_t reserve_bytes,
+                                                  std::uint64_t expert_bytes, std::uint32_t moe_layers) {
+    if (expert_bytes == 0U || moe_layers == 0U) throw std::invalid_argument("expert replicas: empty expert or no MoE layer");
+    if (free_bytes <= reserve_bytes) return 0U;
+    const std::uint64_t n = (free_bytes - reserve_bytes) / (expert_bytes * moe_layers);
+    return n > UINT32_MAX ? UINT32_MAX : static_cast<std::uint32_t>(n);
+}
+
+// The hot set of one layer from measured route counts (`counts[e]` = times expert e was routed in calibration, for
+// example ernie::ExpertCalibration::route_count): experts by count (descending, then id ascending), each replicated
+// when every rank but its owner still has a replica slot (`budget[r]` slots for rank r). Never-routed experts are not
+// replicated. Deterministic: the same counts and budgets give the same set on every rank.
+[[nodiscard]] inline Replicas hot_replicas(const Residency& residency, std::span<const std::uint64_t> counts,
+                                           std::span<const std::uint32_t> budget) {
+    if (counts.size() != residency.experts()) throw std::invalid_argument("expert replicas: counts must cover the bank");
+    if (budget.size() != residency.ranks()) throw std::invalid_argument("expert replicas: one budget per rank");
+    std::vector<std::uint32_t> order(counts.size());
+    for (std::uint32_t e = 0; e < residency.experts(); ++e) order[e] = e;
+    std::stable_sort(order.begin(), order.end(), [&](std::uint32_t a, std::uint32_t b) { return counts[a] > counts[b]; });
+    std::vector<std::uint32_t> left(budget.begin(), budget.end()), chosen;
+    for (const auto e : order) {
+        if (counts[e] == 0U) break;
+        const auto home = residency.owner(e);
+        bool fits = residency.ranks() > 1U;
+        for (std::uint32_t r = 0; r < residency.ranks() && fits; ++r)
+            if (r != home && left[r] == 0U) fits = false;
+        if (!fits) continue;
+        for (std::uint32_t r = 0; r < residency.ranks(); ++r)
+            if (r != home) --left[r];
+        chosen.push_back(e);
+    }
+    return Replicas::of(residency.experts(), chosen);
+}
+
+// The rank that computes each slot of `ids` ([rows][top_k], row-major), a pure function of the route (every rank
+// computes the same answer with no message). Work unit = one distinct expert of the step (its weights are read once for
+// all its rows: the byte-bound decode cost).
+// - An expert that is not replicated runs on its owner.
+// - Replicated experts, by rows (descending) then id (ascending), go one at a time to the least loaded rank. A tie goes
+//   to the owner if it is among the least loaded, otherwise to the lowest rank.
+// All slots of one expert go to one rank. With unit loads the slowest rank computes max(max home load,
+// ceil(distinct / ranks)) experts, the least any placement can reach with these replicas.
+[[nodiscard]] inline std::vector<std::uint32_t> assign_slots_dual(const Residency& residency, const Replicas& replicas,
+                                                                  std::span<const std::uint32_t> ids, std::uint32_t top_k) {
+    if (top_k == 0U || ids.size() % top_k != 0U) throw std::invalid_argument("expert residency: ids must be [rows][top_k]");
+    if (replicas.experts() != 0U && replicas.experts() != residency.experts())
+        throw std::invalid_argument("expert replicas: bank size differs from the residency");
+    const auto ranks = residency.ranks();
+    std::vector<std::uint32_t> rows(residency.experts(), 0U);  // slots per expert in this step
+    for (const auto e : ids) {
+        if (e >= residency.experts()) throw std::out_of_range("expert residency: expert id outside the bank");
+        ++rows[e];
+    }
+    std::vector<std::uint32_t> load(ranks, 0U), dual, where(residency.experts(), 0U);
+    for (std::uint32_t e = 0; e < residency.experts(); ++e) {
+        if (rows[e] == 0U) continue;
+        if (replicas.has(e)) {
+            dual.push_back(e);
+        } else {
+            where[e] = residency.owner(e);
+            ++load[where[e]];
+        }
+    }
+    std::stable_sort(dual.begin(), dual.end(), [&](std::uint32_t a, std::uint32_t b) { return rows[a] > rows[b]; });
+    for (const auto e : dual) {
+        const auto least = *std::min_element(load.begin(), load.end());
+        std::uint32_t pick = residency.owner(e);
+        if (load[pick] != least) {
+            pick = 0U;
+            while (load[pick] != least) ++pick;
+        }
+        where[e] = pick;
+        ++load[pick];
+    }
+    std::vector<std::uint32_t> out(ids.size());
+    for (std::size_t i = 0; i < ids.size(); ++i) out[i] = where[ids[i]];
+    return out;
+}
+
+// Slots (in slot order) that `rank` computes under `assignment` (assign_slots_dual): the rank's work list, the
+// owned_slots of a residency with replicas.
+[[nodiscard]] inline std::vector<std::uint32_t> assigned_slots(std::span<const std::uint32_t> assignment, std::uint32_t rank) {
+    std::vector<std::uint32_t> out;
+    for (std::size_t i = 0; i < assignment.size(); ++i)
+        if (assignment[i] == rank) out.push_back(static_cast<std::uint32_t>(i));
+    return out;
 }
 
 }  // namespace strix::pair::experts

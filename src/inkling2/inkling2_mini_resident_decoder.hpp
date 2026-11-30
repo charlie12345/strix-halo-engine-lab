@@ -372,16 +372,19 @@ public:
         });
     }
 
-#if !defined(__HIPCC__)
     // Mixed verify pass (serve::FixedKvCohort kMixed): the windows (and one-row greedy lanes) of several slots staged in
     // packed passes of at most decode_rows_ rows, each lane whole inside one pass. A pass is ONE session::stage_batch
     // over its lanes (each lane its own checkpoint images, so each keeps its own prefix at commit) and one packed forward
     // (run_batch: every row on the cohort decode body, each lane's attention and convolutions on its own state), so the
     // dense and expert weights are read once per pass for every lane's rows. Lane bits = its lone window's (the cohort
-    // decode's row invariance; identity: served replies equal the lone-window run). CUDA only, windows on.
+    // decode's row invariance). HIP only binds this pass with the packed decode body.
     [[nodiscard]] std::uint32_t max_mixed_rows() const noexcept {
+#if defined(__HIPCC__)
+        if (!backend_.packed_decode()) return 0U;
+#endif
         return slot_windows_ ? std::max(decode_rows_, slot_capacity_) : 0U;
     }
+    [[nodiscard]] serve::CohortVerifyWork mixed_slot_work() const noexcept { return mixed_slot_work_; }
     void stage_slot_rows(std::span<const ::strix::session::SlotRows> lanes, std::span<const std::uint32_t> tokens,
                          std::span<std::uint32_t> top) {
         std::size_t total = 0;
@@ -408,12 +411,23 @@ public:
                          static_cast<unsigned long long>(mixed_rows_), static_cast<unsigned long long>(mixed_passes_));
         mixed_slot_work_ = {};
         std::size_t lane = 0, row = 0;
-        while (lane < lanes.size()) {
-            std::size_t end = lane, rows = 0;
-            while (end < lanes.size() && rows + lanes[end].rows <= decode_rows_) rows += lanes[end++].rows;
-            mixed_pass(lanes.subspan(lane, end - lane), tokens.subspan(row, rows), top.subspan(row, rows));
-            lane = end;
-            row += rows;
+        try {
+            while (lane < lanes.size()) {
+                std::size_t end = lane, rows = 0;
+                while (end < lanes.size() && rows + lanes[end].rows <= decode_rows_) rows += lanes[end++].rows;
+                if (end == lane) throw std::logic_error("Mini mixed window exceeds the physical pass");
+                mixed_pass(lanes.subspan(lane, end - lane), tokens.subspan(row, rows), top.subspan(row, rows));
+                lane = end;
+                row += rows;
+            }
+        } catch (...) {
+            try {
+                commit_slot_rows(lanes, tokens, std::vector<std::uint32_t>(lanes.size()));
+            } catch (...) {
+                for (const auto& group : lanes)
+                    if (auto* state = slots_.at(group.slot)->active_state()) state->poison();
+            }
+            throw;
         }
     }
     void commit_slot_rows(std::span<const ::strix::session::SlotRows> lanes, std::span<const std::uint32_t> tokens,
@@ -431,7 +445,6 @@ public:
             });
         }
     }
-#endif
 
     // Served prompt route (serve::FixedKvCohort reads it once, at its construction): emits-first (prefill_slot_first)
     // where the decoder was built with the served route lever, or while a W4A4 expert
@@ -909,7 +922,6 @@ public:
     [[nodiscard]] const exec::CohortProgramPolicy& cohort_programs() const noexcept { return cohort_policy_; }
     [[nodiscard]] const auto& cohort_graphs() const noexcept { return backend_.cohort_graphs(); }
     [[nodiscard]] serve::CohortVerifyWork decode_slot_work() const noexcept { return decode_slot_work_; }
-    [[nodiscard]] serve::CohortVerifyWork mixed_slot_work() const noexcept { return mixed_slot_work_; }
     // A cohort program of this width (padded or exact rows) has completed at least one replay (the stderr receipt's bit).
     [[nodiscard]] bool cohort_replay_completed(unsigned width) const noexcept {
         return width != 0U && width <= exec::kStepMaxRows &&
@@ -2088,7 +2100,6 @@ private:
 
     bool slot0_taps_stale_{false};  // a slot-0 row ran in a grouped forward (no tap store) since the slot's reset
     std::uint64_t slot0_sequence_{0};  // reset_slot(0) calls (slot0_sequence)
-#if !defined(__HIPCC__)
     void mixed_pass(std::span<const ::strix::session::SlotRows> lanes, std::span<const std::uint32_t> ids,
                     std::span<std::uint32_t> top) {
         const auto rows = static_cast<unsigned>(ids.size());
@@ -2116,10 +2127,16 @@ private:
         const auto kind = rows <= kMaxVerifyRows ? MiniAppendKind::verify : MiniAppendKind::decode;
         pass_ids_.assign(ids.begin(), ids.end());
         select_lowbit_cohort(groups_, rows);
+#if defined(__HIPCC__)
+        const bool lanes_screened = verify_lanes_pick_ && rows > 1U && rows <= verify_screen_lanes() &&
+                                    !backend_.lowbit_applies(kind, rows);
+#else
         const bool lanes_screened = mixed_screened_head_enabled() && mini_cohort_lanes_screened(
             false, screen_.has_value(), head_.reason, rows, screen_ ? screen_->max_lanes() : 0U,
             weights_.compact_head_bound() && backend_.lowbit_chunk());
+#endif
         MiniResidentForward forward(backend_, workspace());
+#if !defined(__HIPCC__)
         // Mixed program (mixed_kernel): the pass replays the captured cohort program of its row width with the lanes'
         // windows in the step block (exec::make_cohort_window_step): the lane kernels attend and convolve each window
         // causally (state::lane_continues_window) and a staged window records its convolution tape on the device, so a
@@ -2129,8 +2146,14 @@ private:
         bool graphed = false;
         const auto captures_before = backend_.mixed_graphs().instantiations();
         const bool failed_before = width != 0U && backend_.mixed_graphs().policy().failed(width);
+#else
+        constexpr unsigned width = 0U;
+        constexpr bool graphed = false;
+#endif
         MiniResidentSessionState::stage_batch(backend_, std::span<const MiniResidentSessionState::StagedGroup>(staged_groups_), [&] {
+#if !defined(__HIPCC__)
             if (width != 0U) graphed = mixed_program(lanes, width, forward);
+#endif
             if (!graphed) {
                 forward.run_batch(groups_, rows, embeddings, hidden, [&] {
                     embed(pass_ids_, embeddings, rows, kind, rows);
@@ -2140,11 +2163,17 @@ private:
             // ids), so every row picks through the lanes form of the EXACT screened head (one plane read for the pass,
             // each row bitwise its one-row token, as decode_cohort) instead of one full BF16 head read per row.
             if (lanes_screened) {
+#if defined(__HIPCC__)
+                greedy_.enqueue_produced_rows(rows, [&](HipGreedyRowsReply* replies) {
+                    return screen_->enqueue_lanes(hidden.data(), rows, kHiddenWidth, replies, stream_.get());
+                });
+#else
                 greedy_.enqueue_produced_rows(rows, [&](std::uint32_t* device_tokens) {
                     return screen_->enqueue(hidden.data(),
                         ::strix::cuda::core::head_argmax::EmitIndexOrNone{device_tokens}, stream_.get(), rows,
                         kHiddenWidth);
                 }, stream_.get());
+#endif
                 return;
             }
             for (unsigned r = 0; r < rows; ++r)
@@ -2164,13 +2193,16 @@ private:
         mixed_slot_work_.max_pass_rows = std::max(mixed_slot_work_.max_pass_rows, physical_rows);
         ++mixed_slot_work_.passes;
         if (!graphed) ++mixed_slot_work_.eager;
+        ++mixed_passes_;
+#if !defined(__HIPCC__)
         const bool capture_failed = width != 0U && !failed_before && backend_.mixed_graphs().policy().failed(width);
         if (capture_failed || captures_before != backend_.mixed_graphs().instantiations()) ++mixed_slot_work_.captures;
         else if (graphed) ++mixed_slot_work_.replays;
-        ++mixed_passes_;
         if (graphed && mixed_graphed_++ == 0U)
             std::fprintf(stderr, "Inkling CUDA mixed program width=%u rows=%u lanes=%zu\n", width, rows, lanes.size());
+#endif
     }
+#if !defined(__HIPCC__)
     static MiniAppendKind kind_of_rows(unsigned count) {
         return count <= kMaxVerifyRows ? MiniAppendKind::verify : MiniAppendKind::decode;
     }
@@ -2230,18 +2262,18 @@ private:
         return ran;
     }
     std::vector<exec::CohortWindow> mixed_windows_;
-    serve::CohortVerifyWork mixed_slot_work_{};
     std::uint64_t mixed_graphed_ = 0;
-    std::vector<MiniResidentSessionState::StagedGroup> staged_groups_;
-    std::vector<std::unique_ptr<mini_gpu::Buffer<float>>> mixed_history_;
-    std::vector<std::unique_ptr<mini_gpu::Buffer<std::uint16_t>>> mixed_kv_;
-    std::uint64_t mixed_passes_ = 0, mixed_calls_ = 0, mixed_rows_ = 0, mixed_lanes_ = 0, mixed_screened_ = 0;
     // STRIX_INKLING_MIXED_SCREENED_HEAD=0: the mixed pass keeps one full head per row (A/B switch).
     static bool mixed_screened_head_enabled() {
         static const bool on = envcfg::flag("STRIX_INKLING_MIXED_SCREENED_HEAD", true);
         return on;
     }
 #endif
+    serve::CohortVerifyWork mixed_slot_work_{};
+    std::vector<MiniResidentSessionState::StagedGroup> staged_groups_;
+    std::vector<std::unique_ptr<mini_gpu::Buffer<float>>> mixed_history_;
+    std::vector<std::unique_ptr<mini_gpu::Buffer<std::uint16_t>>> mixed_kv_;
+    std::uint64_t mixed_passes_ = 0, mixed_calls_ = 0, mixed_rows_ = 0, mixed_lanes_ = 0, mixed_screened_ = 0;
     void taps_skip_group(std::span<const unsigned> slots) noexcept {
         if (cohort_tap_rows_ == 0U && !draft_taps_.span().empty() &&
             std::ranges::find(slots, 0U) != slots.end()) slot0_taps_stale_ = true;

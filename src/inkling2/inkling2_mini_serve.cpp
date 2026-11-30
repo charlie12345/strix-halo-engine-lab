@@ -245,16 +245,17 @@ serve::CohortConfig scheduling(const MiniServeOptions& opt, const MiniServeCohor
     if (opt.prompt_share) config.prompt_share = *opt.prompt_share;
     config.admission = opt.admission;
     config.admission_max_wait_ms = opt.admission_max_wait_ms;
-    // Speculating lanes verify one after another: above the model's row for this backend the cohort's batched pass wins.
-    const auto spec_lanes = mini_serve_speculation_limit(opt, device.cohort_verify_matches_decode, backend.lanes());
+    const bool mixed_rounds = opt.speculation && backend.max_batch_verify_rows() > 1U &&
+                              backend.max_window(0U) > 1U && serve::mixed_rounds_enabled();
+    // Keep the lone-request speculator; multiple live lanes use the shared round when mixed verify is admitted.
+    // Otherwise speculating lanes verify one after another: above the model's row for this backend the batched pass wins.
+    const auto spec_lanes = mixed_rounds ? 1U
+        : mini_serve_speculation_limit(opt, device.cohort_verify_matches_decode, backend.lanes());
     config.lane_speculation =
         mini_served_lane_speculation(opt.speculation && backend.max_window(0U) > 1U, opt.probe_loss, spec_lanes,
                                      backend.max_window(0U));
-    // Drafted rounds where the decoder verifies every lane's window in packed passes (the mixed pass, CUDA): each lane
-    // drafts by copy (lookup) within the model's per-live-lanes table; the shared row planner buys draft rows only when
-    // the measured row cost pays for them, and the per-regime round arms keep plain rounds where drafts lose.
-    if (opt.speculation && backend.max_batch_verify_rows() > 1U && backend.max_window(0U) > 1U &&
-        serve::mixed_rounds_enabled()) {
+    // The shared planner fits draft rows from lookup and any bound round drafter into the physical verify budget.
+    if (mixed_rounds) {
         config.context_draft = true;
         config.price_mixed_rows = serve::mixed_row_cost_enabled();
         config.max_draft_by_live = mini_served_draft_by_live();

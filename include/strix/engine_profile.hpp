@@ -1518,8 +1518,8 @@ template <class Row, class Admission>
     std::string step = " " + std::string(name(tier)) + "=" + std::string(wanted) + " ";
     // The complete key of the execution that runs under this cell (the lower cell of this lever included): only a
     // receipt of exactly that key decides; any other receipt has no effect here.
-    const std::string reference = arms.over(tier, lever.name, wanted);
-    const std::string promotion_reference = arms.promotion_over(tier, lever.name, wanted);
+    const std::string reference = arms.over_execution(regime.execution, tier, lever.name, wanted);
+    const std::string promotion_reference = arms.over_execution(regime.promotion_execution, tier, lever.name, wanted);
     std::string_view identity{};
     if constexpr (requires { lever.identity; }) identity = declared_identity(lever.identity, wanted);
     const auto verdict = ladder_judge(rows, lever.name, wanted, tier, regime, reference, identity, promotion_reference);
@@ -1558,10 +1558,14 @@ template <class Row, class Admission>
 // exactly its incumbent value and the chain is final after one judged pass. `allow_pending` is the run's
 // --allow-pending: an unqualified benchmark cell it runs is part of the reference, and the tier above falls back to it.
 // A table read with timing receipts must declare every row's identities (identity_defect(); std::logic_error at load).
-template <class Row, class AdmitOf, class ExplicitOf = NoExplicitSetting>
+struct DefaultLeverRegime {
+    constexpr const Regime& operator()(const auto&, const Regime& fallback) const noexcept { return fallback; }
+};
+
+template <class Row, class AdmitOf, class ExplicitOf = NoExplicitSetting, class RegimeOf = DefaultLeverRegime>
 [[nodiscard]] inline LadderArms ladder_arms(std::span<const Row> table, std::span<const LadderRow> rows,
                                             const Regime& regime, const AdmitOf& admit_of,
-                                            const ExplicitOf& explicit_of = {}, bool allow_pending = false) {
+                                            const ExplicitOf& explicit_of = {}, bool allow_pending = false, const RegimeOf& regime_of = {}) {
     LadderArms arms;
     arms.execution = std::string(regime.execution);
     arms.promotion_execution = std::string(regime.promotion_execution);
@@ -1605,7 +1609,7 @@ template <class Row, class AdmitOf, class ExplicitOf = NoExplicitSetting>
             const auto lower = tier == Name::standard ? LadderCell{} : arms.cells[LadderArms::slot(tier_below(tier))][i];
             // Legacy adapters still build the common arms to resolve FAST. They cannot select TURBO.
             if (tier == Name::turbo && static_cast<unsigned>(tier) >= std::size(lever.value)) return lower;
-            return ladder_cell(lever, judged, tier, regime, [&](unsigned c) { return admit_of(lever, c); },
+            return ladder_cell(lever, judged, tier, regime_of(lever, regime), [&](unsigned c) { return admit_of(lever, c); },
                                allow_pending, arms, lower);
         };
         const auto run = [&](std::span<const LadderRow> judged) {
@@ -1692,15 +1696,15 @@ inline LadderCell select_profile_cell(const Row& lever, std::span<const LadderRo
 
 // Prepare the ladder and select its profile cell once, in table order. Adapters bind launch precedence
 // (including the arm value of their explicit switches) and write their established receipt schema.
-template <class Row, class Admission, class ArmValue, class Active, class Emit>
+template <class Row, class Admission, class ArmValue, class Active, class Emit, class RegimeOf = DefaultLeverRegime>
 void resolve_rows(std::span<const Row> table, Name tier, const Regime& regime, bool allow_pending,
                   std::span<const LadderRow> registered, std::span<const LadderRow> additional,
                   const Admission& admit, const ArmValue& explicit_arm, const Active& active, const Emit& emit,
-                  bool bind_bands = true) {
+                  bool bind_bands = true, const RegimeOf& regime_of = {}) {
     std::vector<LadderRow> rows(registered.begin(), registered.end());
     rows.insert(rows.end(), additional.begin(), additional.end());
     const auto build_arms = [&] {
-        return ladder_arms(table, std::span<const LadderRow>(rows), regime, admit, explicit_arm, allow_pending);
+        return ladder_arms(table, std::span<const LadderRow>(rows), regime, admit, explicit_arm, allow_pending, regime_of);
     };
     auto arms = build_arms();
     std::deque<std::string> band_references;
@@ -1709,7 +1713,7 @@ void resolve_rows(std::span<const Row> table, Name tier, const Regime& regime, b
         if (!active(lever)) continue;
         const auto column = value_column(lever, tier);
         const auto admit_column = [&](unsigned c) { return admit(lever, c); };
-        emit(lever, column, admit_column, select_profile_cell(lever, rows, tier, regime, admit_column,
+        emit(lever, column, admit_column, select_profile_cell(lever, rows, tier, regime_of(lever, regime), admit_column,
                                                              allow_pending, arms));
     }
 }
@@ -1756,10 +1760,11 @@ struct SwitchPolicy {
     bool admit_builtin_column = false;
 };
 
+template <class RegimeOf = DefaultLeverRegime>
 inline std::vector<Entry> resolve_switches(std::span<const Lever> table, Name tier, const Regime& regime,
                                            bool allow_pending, std::span<const LadderRow> registered,
                                            std::span<const LadderRow> additional, const auto& admit,
-                                           const auto& setting, SwitchPolicy policy = {}) {
+                                           const auto& setting, SwitchPolicy policy = {}, const RegimeOf& regime_of = {}) {
     std::vector<Entry> entries;
     resolve_rows(table, tier, regime, allow_pending, registered, additional, admit,
         [&](const Lever& lever) -> std::optional<std::string_view> {
@@ -1793,7 +1798,7 @@ inline std::vector<Entry> resolve_switches(std::span<const Lever> table, Name ti
                 apply_ladder(entry, tier, admit_column, std::move(cell));
             }
             entries.push_back(std::move(entry));
-        });
+        }, true, regime_of);
     return entries;
 }
 

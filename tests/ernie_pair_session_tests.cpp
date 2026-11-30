@@ -121,6 +121,18 @@ struct FollowDevice {
     std::vector<std::uint32_t> prompt_seen;
     std::vector<std::uint32_t> state, last_state;
     std::vector<std::uint64_t> row_hashes, last_hashes;
+    void select_slot(unsigned lane) {
+        if (lane != active_slot) {
+            std::swap(state, lane_states.at(active_slot));
+            std::swap(row_hashes, lane_hashes.at(active_slot));
+            active_slot = lane;
+            std::swap(state, lane_states.at(active_slot));
+            std::swap(row_hashes, lane_hashes.at(active_slot));
+        }
+    }
+    unsigned active_slot = 0;
+    std::array<std::vector<std::uint32_t>, 8> lane_states;
+    std::array<std::vector<std::uint64_t>, 8> lane_hashes;
     void reset() {
         ++resets;
         if (!state.empty()) {
@@ -221,10 +233,15 @@ struct Pair {
     FollowDevice follow_device;
     std::uint64_t served = 0;
     std::exception_ptr peer_error;
-    explicit Pair(pr::FollowerDraft draft = {}, std::uint32_t period = 0U)
-        : follow_device(period), thread([this, draft = std::move(draft)] {
+    explicit Pair(pr::FollowerDraft draft = {}, std::uint32_t period = 0U, std::uint32_t slots = 0U)
+        : follow_device(period), thread([this, draft = std::move(draft), slots] {
               try {
-                  served = pr::follow(follow_device, follower, draft);
+                  if (slots) {
+                      pr::agree_cohort(follower, 1U, slots, pr::kContextLimit);
+                      served = pr::follow_cohort(follow_device, follower, slots, draft);
+                  } else {
+                      served = pr::follow(follow_device, follower, draft);
+                  }
               } catch (...) {
                   peer_error = std::current_exception();
                   follower.abort({});
@@ -243,8 +260,9 @@ struct Pair {
             }
         }
     }
-    void finish() {
-        pr::lead_done(lead);
+    void finish(bool cohort = false) {
+        if (cohort) pr::send_value(lead, pr::CohortCommand{pr::CohortOp::done, 0U});
+        else pr::lead_done(lead);
         thread.join();
         if (peer_error) std::rethrow_exception(peer_error);
     }
@@ -260,6 +278,48 @@ std::vector<std::uint32_t> expected(std::vector<std::uint32_t> prompt, unsigned 
         position = i == 0U ? static_cast<unsigned>(prompt.size()) : position + 1U;
     }
     return ids;
+}
+
+void interleaved_cohort() {
+    constexpr std::uint32_t lanes = 8U, period = 31U;
+    using Slot = pr::PairSlot<LeadDevice, MemLink>;
+    Pair p({}, period, lanes);
+    pr::agree_cohort(p.lead, 0U, lanes, pr::kContextLimit);
+    std::array<pr::LeadRequest, lanes> requests{};
+    std::array<std::optional<Slot>, lanes> slots{};
+    std::array<std::uint32_t, lanes> last{};
+    for (std::uint32_t lane = 0; lane < lanes; ++lane) {
+        auto& request = requests[lane];
+        request.chat = lane;
+        request.max_tokens = 5U;
+        request.final_logits = lane % 2U == 0U;
+        slots[lane].emplace(p.lead_device, p.lead, request, false, lane);
+        const std::vector<std::uint32_t> prompt(lane + 2U, lane + 1U);
+        last[lane] = slots[lane]->prefill_slot_first(lane, prompt, true);
+        check(last[lane] == lane + 2U, "cohort prefill returns each lane's first id");
+    }
+    for (std::uint32_t round = 0; round < 4U; ++round) {
+        for (std::uint32_t lane = 0; lane < lanes; ++lane) {
+            std::uint32_t top = 0U;
+            const std::array ids{last[lane]};
+            slots[lane]->decode_slots(std::span(&lane, 1U), ids, std::span(&top, 1U));
+            check(top == lane + round + 3U, "interleaved verify uses the lane's position and id");
+            if (requests[lane].final_logits) {
+                std::vector<float> logits(kVocab);
+                slots[lane]->read_slot_logits(0U, logits);
+                check(pr::first_argmax(logits) == top, "interleaved scored response keeps the lane's logits");
+            }
+            last[lane] = top;
+        }
+    }
+    for (std::uint32_t lane = 0; lane < lanes; ++lane) slots[lane]->release_slot(lane);
+    // Reuse one lane after all previous requests have ended, with a different prompt length.
+    const std::vector<std::uint32_t> fresh{28U};
+    slots[3].emplace(p.lead_device, p.lead, requests[3], false, 3U);
+    check(slots[3]->prefill_slot_first(3U, fresh, true) == 29U, "released lane starts a fresh prompt");
+    slots[3]->release_slot(3U);
+    p.finish(true);
+    check(p.served == lanes * 5U + 1U, "follower completed eight live requests and a reused lane");
 }
 
 void greedy_and_reset() {
@@ -637,6 +697,9 @@ void options() {
     const auto s = parse({"--rank", "1", "--model", "/m", "--port", "5000", "--ctx", "100"});
     check(s.rank == 1 && s.model == "/m" && s.port == 5000 && s.context == 100 && s.context_given, "parse");
     const auto d = parse({});
+    check(pr::draft_mode(d, "0") == "off" && pr::draft_mode(parse({"--draft", "dspark"}), "off") == "off" &&
+          pr::draft_mode(parse({"--no-mtp"}), nullptr) == "off" && pr::draft_mode(d, nullptr) == "auto",
+          "CLI and serve share the draft stop switch before loading");
     check(d.window == pr::kDefaultWindow, "default prompt window");
     check(d.draft == "auto" && !d.draft_given && parse({"--draft", "off"}).draft_given, "shared draft mode parser");
     check(parse({"--prefill-window", "1024"}).window == 1024U, "prefill window parsed");
@@ -669,6 +732,7 @@ void options() {
 int main() {
     try {
         greedy_and_reset();
+        interleaved_cohort();
         stop_context_cancel();
         windowed_prompt();
         windows_and_identity();

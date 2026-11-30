@@ -48,7 +48,7 @@ template <class T> T* device_alloc(std::size_t n) {
 class RankForward {
 public:
     // positions: the request context (--ctx); the attention caches, rope tables and selection buffers are sized by it.
-    RankForward(Weights& w, unsigned first, unsigned last, unsigned positions)
+    RankForward(Weights& w, unsigned first, unsigned last, unsigned positions, unsigned slots = 1U)
         : first_(first), last_(last), site_scratch_(w, kMaxRows), ffn_scratch_(kMaxRows),
           attn_scratch_(std::min(kAttentionRows, kMaxRows), positions) {
         for (unsigned l = first; l < last; ++l) {
@@ -59,7 +59,8 @@ public:
                                                                  p + "post_attention_layernorm.weight", site_scratch_));
             ffn_.push_back(std::make_unique<FfnLayer>(w, l, ffn_scratch_));
         }
-        for (unsigned l = first; l < last; ++l) attention_.push_back(std::make_unique<AttentionLayer>(w, l, positions, std::string{}, 0.0, &attn_scratch_));
+        for (unsigned l = first; l < last; ++l) attention_.push_back(std::make_unique<AttentionLayer>(w, l, positions, std::string{}, 0.0, &attn_scratch_,
+            AttentionLayer::History::pooled, slots));
         streams_ = device_alloc<float>(std::size_t{kMaxRows} * kFlat);
         next_ = device_alloc<float>(std::size_t{kMaxRows} * kFlat);
         x_ = device_alloc<float>(std::size_t{kMaxRows} * kHidden);
@@ -75,6 +76,9 @@ public:
     }
     void reset() {  // a new chat: fresh attention caches from position 0
         for (auto& a : attention_) a->reset();
+    }
+    void select_slot(unsigned lane) {
+        for (auto& a : attention_) a->select_slot(lane);
     }
     float* streams() { return streams_; }
     // Opt-in per-step clock (nullptr = none, the unchanged path): site steps, attention sub-steps, FFN inner steps.
@@ -156,9 +160,10 @@ struct Probe {
 // The Device of the pair session protocol on this rank's layers.
 class HipRank {
 public:
-    HipRank(unsigned rank, const std::string& model, unsigned positions, Probe probe = {}, const std::string& expert_pack = {})
+    HipRank(unsigned rank, const std::string& model, unsigned positions, Probe probe = {}, const std::string& expert_pack = {},
+            unsigned slots = 1U)
         : rank_(rank), w_(model, CheckpointReadPolicy{.drafter = rank == 1U}, expert_pack), first_(rank == 0U ? 0U : kCut), last_(rank == 0U ? kCut : kLayers),
-          forward_(w_, first_, last_, positions), probe_(std::move(probe)), host_rows_(std::size_t{kMaxRows} * kFlat) {
+          forward_(w_, first_, last_, positions, slots), probe_(std::move(probe)), host_rows_(std::size_t{kMaxRows} * kFlat) {
         // The head runs on the last row of a step (plain decode) or on a DSpark verify window (<= 128 rows), never on a
         // whole prompt step: its rows (logits rows x vocab FP32) are sized by those, not by kMaxRows.
         if (rank == 1U) head_ = std::make_unique<Head>(w_, AttentionLayer::kMaxRows);
@@ -176,6 +181,10 @@ public:
     [[nodiscard]] unsigned first() const { return first_; }
     [[nodiscard]] unsigned last() const { return last_; }
     [[nodiscard]] unsigned rank() const { return rank_; }
+    void select_slot(unsigned lane) {
+        forward_.select_slot(lane);
+        active_slot_ = lane;
+    }
     void rewind(unsigned position) { forward_.rewind(position); }
     void observe_draft(RankForward::Observer observer) { draft_observer_ = std::move(observer); }
     void read_embedding(std::uint32_t id, std::span<float> row) {
@@ -296,7 +305,7 @@ private:
     }
     void run_layers(const pair::StepInfo& info, unsigned rows) {
         if (probe_.begin) probe_.begin(info);
-        if (draft_observer_) {
+        if (active_slot_ == 0U && draft_observer_) {
             forward_.layers(rows, info.position, stream_, [&](unsigned layer, const float* attention, const float* block,
                                                              unsigned count) {
                 if (probe_.observer) probe_.observer(layer, attention, block, count);
@@ -308,6 +317,7 @@ private:
         if (probe_.end) probe_.end();
     }
     unsigned rank_;
+    unsigned active_slot_ = 0U;
     Weights w_;
     unsigned first_, last_;
     RankForward forward_;

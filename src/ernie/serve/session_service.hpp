@@ -27,12 +27,16 @@ namespace sv = strix::serve;
 
 inline constexpr const char* kFamily = "ernie";   // registry family and ServiceFactory key
 
+inline constexpr std::uint32_t kCohortSlots = 8U;
+
 struct Options {
     pair::Settings pair;                    // --rank / --model / --port / --ctx (the native rank's parser)
     std::string tokenizer;                  // --tokenizer PATH: default MODEL/tokenizer.json
     std::uint32_t max_tokens = pair::kDefaultMaxTokens;  // --max-tokens N: default reply cap (shared ApiConfig)
     std::string model_id;                   // --model-id NAME: the id the API reports (default: the chat binding's)
     bool max_tokens_given = false;
+    std::uint32_t slots = kCohortSlots;
+    bool slots_given = false;
     bool print_effective_config = false;    // --print-effective-config
     bool help = false;                      // --help
 };
@@ -48,7 +52,7 @@ struct Options {
 void bind_api(sv::ApiConfig&, const Options&, std::shared_ptr<const sv::BpeTokenizer>);
 [[nodiscard]] const char* usage();
 
-// The leader's cohort: the engine declares its backend (the resident pair slot as a shared FixedKvCohort, the drafter
+// The leader's cohort: the engine declares its backend (the resident pair slots as a shared FixedKvCohort, the drafter
 // bound as lane data) and the shared server owns everything else: queue, CohortSession (scheduling, lone-lane
 // speculation), HTTP. The scheduling values are pair::cohort_config, the command line's own resolver.
 struct LeaderAssets {

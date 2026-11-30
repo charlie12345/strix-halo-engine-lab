@@ -9,8 +9,9 @@ namespace strix::ernie::pair {
 template <class Device, class Link>
 class PairSlot {
 public:
-    PairSlot(Device& device, Link& link, const LeadRequest& request, bool model)
-        : device_(device), link_(link), request_(request), model_requested_(model) {}
+    PairSlot(Device& device, Link& link, const LeadRequest& request, bool model,
+             std::optional<std::uint32_t> cohort_lane = {})
+        : device_(device), link_(link), request_(request), model_requested_(model), cohort_lane_(cohort_lane) {}
 
     void allocate_slots(std::uint32_t) {}
     [[nodiscard]] std::uint32_t max_slot_window() const { return kVerifyRows; }
@@ -24,6 +25,7 @@ public:
         const auto limit = std::min(request_.max_tokens, request_.context - position_);
         const auto flags = kSpeculate | (model_requested_ ? kModel : 0U) | (scores_ ? kSample : 0U);
         started_ = true;
+        if (cohort_lane_) send_value(link_, CohortCommand{CohortOp::open, *cohort_lane_});
         send_value(link_, RequestHeader{kRequestProtocol, position_, limit, request_.chat, flags, request_.window});
         link_.send(std::as_bytes(prompt));
         (void)prefill_prompt(device_, link_, 0U, prompt, request_.window, request_.chat);
@@ -43,7 +45,7 @@ public:
     void stage_slot_window(std::uint32_t, std::span<const std::uint32_t> ids, std::span<std::uint32_t> top) {
         if (ids.empty() || ids.size() != top.size() || ids.size() > verify_room(position_))
             throw std::logic_error("ernie pair: verify outside compressor group");
-        send_value(link_, WindowCommand{WindowOp::verify, static_cast<std::uint32_t>(ids.size())});
+        send_window(WindowCommand{WindowOp::verify, static_cast<std::uint32_t>(ids.size())});
         // The window in ONE forward of k rows (shared verify window): the rank's rows are batch invariant (bits of every
         // row = the serial one-row step, decode-timing identity of fd5cd0e0f9); one contiguous seam send.
         const auto rows = static_cast<unsigned>(ids.size());
@@ -63,12 +65,12 @@ public:
     // The lead's selector left the model arm: the follower stops feeding the drafter for this request (once).
     void set_live(bool live) {
         if (!opened_ || live || !live_) return;
-        send_value(link_, WindowCommand{WindowOp::live, 0U});
+        send_window(WindowCommand{WindowOp::live, 0U});
         live_ = false;
     }
     void commit_slot_window(std::uint32_t, std::span<const std::uint32_t> ids, std::uint32_t keep) {
         if (keep < ids.size()) device_.rewind(position_ + keep);
-        send_value(link_, WindowCommand{WindowOp::commit, keep});
+        send_window(WindowCommand{WindowOp::commit, keep});
         position_ += keep;
     }
     void decode_slots(std::span<const std::uint32_t>, std::span<const std::uint32_t> ids, std::span<std::uint32_t> top) {
@@ -77,7 +79,7 @@ public:
     }
     void release_slot(std::uint32_t) {
         if (!opened_) return;
-        send_value(link_, WindowCommand{WindowOp::end, 0U});
+        send_window(WindowCommand{WindowOp::end, 0U});
         opened_ = started_ = false;
     }
     void abort() {
@@ -93,19 +95,24 @@ public:
             device_.read_embedding(dspark_declaration.noise_token, std::span(embedding).last(width));
             send_noise_ = false;
         }
-        send_value(link_, WindowCommand{WindowOp::propose, depth, anchor});
+        send_window(WindowCommand{WindowOp::propose, depth, anchor});
         link_.send(std::as_bytes(std::span(embedding)));
         out.resize(depth);
         link_.receive(std::as_writable_bytes(std::span(out)));
     }
 
 private:
+    void send_window(const WindowCommand& command) {
+        if (cohort_lane_) send_value(link_, CohortCommand{CohortOp::window, *cohort_lane_});
+        send_value(link_, command);
+    }
     Device& device_;
     Link& link_;
     const LeadRequest& request_;
     bool model_requested_, model_ready_ = false;
     bool send_noise_ = true, started_ = false, opened_ = false, live_ = false;
     bool scores_ = static_cast<bool>(request_.sample) || request_.final_logits;
+    std::optional<std::uint32_t> cohort_lane_;
     std::vector<float> final_;
     std::uint32_t position_ = 0;
 };
@@ -115,10 +122,12 @@ class PairDraft final : public serve::FixedKvLaneBinding, private spec::ChainDra
 public:
     PairDraft(Slot& slot, std::string_view mode) : slot_(slot), mode_(mode) {}
 
-    bool ready(std::uint32_t) const override { return mode_ == draft_data::drafter::policy::lookup_arm || slot_.model_ready(); }
+    bool ready(std::uint32_t lane) const override {
+        return lane == 0U && (mode_ == draft_data::drafter::policy::lookup_arm || slot_.model_ready());
+    }
 
-    spec::ChainDrafter* chain_drafter(std::uint32_t, std::uint32_t anchor, std::uint64_t position) override {
-        if (!slot_.model_ready()) return nullptr;
+    spec::ChainDrafter* chain_drafter(std::uint32_t lane, std::uint32_t anchor, std::uint64_t position) override {
+        if (lane != 0U || !slot_.model_ready()) return nullptr;
         anchor_ = anchor;
         position_ = position;
         return this;

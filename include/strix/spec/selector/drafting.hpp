@@ -298,7 +298,8 @@ private:
     void fit_cost(const Outcome& outcome);
     void decay(double tokens);
     void learn(Table& table, std::uint32_t proposed, std::uint32_t accepted, double weight);
-    [[nodiscard]] double expected(Source source, std::uint32_t bucket, std::uint32_t k) const;
+    [[nodiscard]] double expected(Source source, std::uint32_t bucket, std::uint32_t k,
+                                  std::span<double> prefix = {}) const;
     [[nodiscard]] std::uint32_t track_lookup(const Proposal& lookup);
     [[nodiscard]] Decision decide_chance_window(const StepInput& input);
     [[nodiscard]] std::uint32_t physical(std::uint32_t rows) const;

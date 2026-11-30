@@ -379,7 +379,7 @@ double Arbiter::survival(Source source, std::uint32_t bucket, std::uint32_t dept
 // empirical conditional rate at depth i) ONCE: the prior and the SD are applied to S_j with the evidence reaching
 // depth j, and B_j is non-increasing. Bounding every factor separately compounds prior and SD per depth (a perfect
 // 15-candidate bucket would predict ~4.4 of 8 tokens); a depth no proposal has reached adds nothing.
-double Arbiter::expected(Source source, std::uint32_t bucket, std::uint32_t k) const {
+double Arbiter::expected(Source source, std::uint32_t bucket, std::uint32_t k, std::span<double> prefix) const {
     const auto& table = source == Source::lookup ? lookup_[std::min(bucket, lookup_buckets - 1)] : model_;
     const auto& prior = source == Source::lookup ? config_.lookup_prior : config_.model_prior;
     const double z = source == Source::lookup ? config_.lookup_sd : config_.model_sd;
@@ -387,7 +387,9 @@ double Arbiter::expected(Source source, std::uint32_t bucket, std::uint32_t k) c
     const bool continuation = source == Source::model && config_.model_continuation;
     const double w = prior[0] + prior[1];
     double e = 1.0, alive = 1.0, bound = 1.0, before = 1.0;  // bound = B_{j-1}, before = B_{j-2}
-    for (std::uint32_t j = 1; j <= k; ++j) {
+    if (!prefix.empty()) prefix[0] = e;
+    std::uint32_t j = 1;
+    for (; j <= k; ++j) {
         const auto& beta = table[source == Source::lookup ? lookup_class(bucket, j) : depth_class(j)];
         const double n = beta.a + beta.b;
         if (!(n > 0.0) && !continuation) break;
@@ -399,7 +401,9 @@ double Arbiter::expected(Source source, std::uint32_t bucket, std::uint32_t k) c
         before = bound;
         bound = std::min(bound, std::max(0.0, q - z * std::sqrt(q * (1.0 - q) / (n + w + 1.0))));
         e += bound;
+        if (!prefix.empty()) prefix[j] = e;
     }
+    if (!prefix.empty()) std::fill(prefix.begin() + j, prefix.end(), e);
     return e;
 }
 
@@ -525,25 +529,36 @@ Decision Arbiter::decide(const StepInput& step) {
     std::array<Arm, source_count> best{};
     const std::uint32_t limit = input.remaining - 1;  // drafts that still fit the budget
     const auto ctx = input.context;
-    best[0].d = Decision{Source::serial, 0, 1, false, 1.0, verify_ms(1, ctx), false};
-    best[0].score = 1.0 / std::max(verify_ms(1, ctx), 1e-9);
-    const auto consider = [&](Source source, std::uint32_t k, std::uint32_t bucket, double extra_ms) {
+    // A physical width may be priced by lookup, the model and a probe in the same round.
+    std::array<double, max_proposal + 2U> prices{};
+    const auto price = [&](std::uint32_t rows) {
+        auto& ms = prices[rows];
+        if (ms == 0.0) ms = verify_ms(rows, ctx);
+        return ms;
+    };
+    best[0].d = Decision{Source::serial, 0, 1, false, 1.0, price(1), false};
+    best[0].score = 1.0 / std::max(price(1), 1e-9);
+    const auto consider = [&](Source source, std::uint32_t k, double tokens, double extra_ms) {
         const auto rows = physical(k + 1);
         if (rows == 0 || rows > input.max_rows) return;
-        const double tokens = expected(source, bucket, k), ms = verify_ms(rows, ctx) + extra_ms;
+        const double ms = price(rows) + extra_ms;
         const double score = tokens / std::max(ms, 1e-9);
         auto& arm = best[std::size_t(source)];
         if (score > arm.score) arm = Arm{Decision{source, k, rows, rows > k + 1, tokens, ms, false}, score};
     };
     const auto* lookup = input.lookup && !input.lookup->tokens.empty() ? input.lookup : nullptr;
+    std::array<double, max_proposal + 1U> lookup_expected, model_expected;
     std::uint32_t lookup_bucket = 0;
     if (lookup) {
         const auto bucket = lookup_bucket = track_lookup(*lookup);
         if (!lookup_barred_ && lookup_evidence_[bucket] >= config_.min_lookup_evidence) {
-            const auto n = std::min<std::uint32_t>(std::uint32_t(lookup->tokens.size()), limit);
+            const auto n = std::min({std::uint32_t(lookup->tokens.size()), limit, config_.windows.back() - 1U});
+            (void)expected(Source::lookup, bucket, n, std::span(lookup_expected).first(n + 1U));
             for (const auto w : config_.windows)
-                if (w >= 2 && w <= input.max_rows && n > 0)
-                    consider(Source::lookup, std::min(w - 1, n), bucket, config_.lookup_overhead_ms);
+                if (w >= 2 && w <= input.max_rows && n > 0) {
+                    const auto k = std::min(w - 1U, n);
+                    consider(Source::lookup, k, lookup_expected[k], config_.lookup_overhead_ms);
+                }
         }
     }
     const auto draft_ms = [&](std::uint32_t k) {
@@ -557,12 +572,15 @@ Decision Arbiter::decide(const StepInput& step) {
             best[2] = Arm{Decision{Source::model, model_n, rows, rows > model_n + 1, input.model_pass_tokens,
                                    input.model_pass_ms, false}, input.model_pass_tokens / input.model_pass_ms};
     }
-    if (model_n > 0 && !black_box)
+    if (model_n > 0 && !black_box) {
+        const auto n = std::min(model_n, config_.windows.back() - 1U);
+        (void)expected(Source::model, 0, n, std::span(model_expected).first(n + 1U));
         for (const auto w : config_.windows)
             if (w >= 2 && w <= input.max_rows) {
                 const auto k = std::min(w - 1, model_n);
-                consider(Source::model, k, 0, draft_ms(k));
+                consider(Source::model, k, model_expected[k], draft_ms(k));
             }
+    }
     // ArbiterConfig::priced_exploration (seeded / frozen prices only): a depth is measured once its decayed evidence
     // outweighs the prior.
     const bool priced_explore = config_.priced_exploration && !config_.learn_costs && !black_box && model_n > 0;
@@ -605,7 +623,7 @@ Decision Arbiter::decide(const StepInput& step) {
         // otherwise opens deep rows the acceptance cannot pay for); before any evidence the prior stands in.
         const bool prior_only = !(evidence(1) > 0.0);
         const bool climbs = prior_only || evidence(base.k) >= weight;
-        const double tail = expected(Source::model, 0, base.k) - expected(Source::model, 0, base.k - 1);
+        const double tail = model_expected[base.k] - model_expected[base.k - 1];
         // The target is the next window above the base that holds an informative depth: survival never grows with
         // depth, so the depths it measures bound every deeper window, and it is the cheapest way to test them. It runs
         // when it, or any window above it, could reach switch_in x the pick with every unmeasured deeper draft accepted
@@ -624,8 +642,8 @@ Decision Arbiter::decide(const StepInput& step) {
             bool informative = false;
             for (auto j = base.k + 1; j <= kw; ++j) informative = informative || evidence(j) < bar;
             if (!target && !informative) continue;
-            const double mw = verify_ms(rw, ctx) + draft_ms(kw);
-            if (!target) target = Decision{Source::model, kw, rw, rw > kw + 1, expected(Source::model, 0, kw), mw, true};
+            const double mw = price(rw) + draft_ms(kw);
+            if (!target) target = Decision{Source::model, kw, rw, rw > kw + 1, model_expected[kw], mw, true};
             const double best_case = base.expected_tokens + tail * double(kw - base.k);
             viable = viable || best_case / std::max(mw, 1e-9) >= best[pick].score * config_.switch_in;
         }
@@ -660,7 +678,7 @@ Decision Arbiter::decide(const StepInput& step) {
         const auto rows = physical(k + 1);
         if (next.a + next.b < config_.frontier_evidence && rows != 0 && rows <= input.max_rows) {
             // Charged: the probe runs only while its own priced score stays within frontier_loss of the pick.
-            const double tokens = expected(Source::model, 0, k), ms = verify_ms(rows, ctx) + draft_ms(k);
+            const double tokens = model_expected[k], ms = price(rows) + draft_ms(k);
             if (tokens / std::max(ms, 1e-9) >= best[pick].score * (1.0 - config_.frontier_loss)) {
                 d = Decision{Source::model, k, rows, rows > k + 1, tokens, ms, true};
                 last_frontier_ = passes_;
@@ -697,7 +715,7 @@ Decision Arbiter::decide(const StepInput& step) {
             if (w < 2 || w > input.max_rows) continue;
             const auto kw = std::min(w - 1, model_n);
             const auto rw = physical(kw + 1);
-            const double tw = expected(Source::model, 0, kw), mw = verify_ms(rw, ctx) + draft_ms(kw);
+            const double tw = model_expected[kw], mw = price(rw) + draft_ms(kw);
             if (k == 0 || !charge || paced || mw - tw * pick_ms_per_token <= budget) { k = kw; rows = rw; tokens = tw; ms = mw; }
         }
         // ArbiterConfig::probe_loss: the probe is the deepest legal window (a capped one measures only shallow acceptance:
@@ -733,18 +751,18 @@ Decision Arbiter::decide(const StepInput& step) {
     // Measured ladder (ArbiterConfig::measured_ladder): a lookup pass wider than the priced windows runs at the widest
     // priced one, which measures the next window. The model arm keeps its charged exploration: its draft wall is learned
     // per depth, and a capped first pass would price deeper drafts by extrapolating a one-depth wall (linear in k).
-    if (const auto priced = std::min(input.max_rows, priced_rows(ctx));
-        d.source == Source::lookup && d.rows > priced && priced >= 2U) {
+    if (const auto priced = d.source == Source::lookup ? std::min(input.max_rows, priced_rows(ctx)) : 0U;
+        priced >= 2U && d.rows > priced) {
         const auto k = std::min(d.k, priced - 1U);
         const auto rows = physical(k + 1U);
         if (k > 0U && rows != 0U && rows <= priced)
-            d = Decision{Source::lookup, k, rows, rows > k + 1U, expected(Source::lookup, lookup_bucket, k),
-                         verify_ms(rows, ctx) + config_.lookup_overhead_ms, d.probe};
+            d = Decision{Source::lookup, k, rows, rows > k + 1U, lookup_expected[k],
+                         price(rows) + config_.lookup_overhead_ms, d.probe};
     }
     last_ = priced_probe ? picked : d.source;  // a priced probe is not a choice: it never enters the arm hysteresis
     last_black_box_ = d.source == Source::model && black_box;
     decided_ms_ = std::isfinite(d.expected_ms) ? d.expected_ms : 0.0;
-    decided_plain_ms_ = verify_ms(1, ctx);
+    decided_plain_ms_ = price(1);
     // A priced probe is charged its priced excess (expected tokens at the pick's ms per token), not its luck.
     decided_excess_ms_ = priced_probe && charge_pick && std::isfinite(d.expected_ms)
         ? std::max(0.0, d.expected_ms - d.expected_tokens * pick_mspt) : 0.0;

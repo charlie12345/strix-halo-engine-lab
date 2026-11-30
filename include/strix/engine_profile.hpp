@@ -83,6 +83,9 @@ struct Lever {
     bool timed = false;
     // For 0/1 environment switches, match the runtime flag parser with `builtin` as its default.
     std::optional<EnvFlagMatch> env_flag_match{};
+    // An additive row whose builtin is its off switch. Omit this value from
+    // ladder keys to preserve receipts sealed before the row existed.
+    bool omit_off_from_ladder = false;
 };
 
 // True when `value` is one whole item of the comma list `list`.
@@ -1356,6 +1359,7 @@ struct LadderArms {
     std::array<std::vector<std::string>, 3> values;     // standard, fast, turbo; values[t][i] = what lever i runs in t
     std::array<std::vector<std::string>, 3> incumbent;  // what lever i runs in t without any ordinary timing row
     std::array<std::vector<LadderCell>, 3> cells;       // the resolved cell of lever i in t
+    std::vector<std::string> omitted_off;              // empty for a row that always contributes
 
     [[nodiscard]] static constexpr std::size_t slot(Name tier) noexcept {
         return tier == Name::turbo ? 2U : tier == Name::fast ? 1U : 0U;
@@ -1372,6 +1376,9 @@ struct LadderArms {
         if (!identity_token(identity)) return false;
         out.append(levers[i]).append("=").append(value).append("{").append(identity).append("}");
         return true;
+    }
+    [[nodiscard]] bool omitted(std::size_t i, std::string_view value) const noexcept {
+        return i < omitted_off.size() && !omitted_off[i].empty() && value == omitted_off[i];
     }
     // The complete key of an ordinary receipt of `candidate` for `lever` in `tier` (LadderRow::over):
     // kLadderArmVersion; the execution outside the table (Regime::execution); then every lever of the table in table
@@ -1402,9 +1409,12 @@ struct LadderArms {
             return {};
         std::string out(kLadderArmVersion);
         out.append(";").append(execution_key).append(";");
+        const auto first = out.size();
         for (std::size_t i = 0; i < levers.size(); ++i) {
-            if (i != 0) out.append(",");
-            if (!spell(out, i, i < at ? upper[i] : i == at ? lower[i] : later[i])) return {};
+            const auto& value = i < at ? upper[i] : i == at ? lower[i] : later[i];
+            if (omitted(i, value)) continue;
+            if (out.size() != first) out.append(",");
+            if (!spell(out, i, value)) return {};
         }
         out.append(";candidate=");
         if (!spell(out, at, candidate)) return {};
@@ -1417,8 +1427,10 @@ struct LadderArms {
         std::string out(kLadderArmVersion);
         out.append(";").append(execution).append(";");
         const auto& at = values[slot(tier)];
+        const auto first = out.size();
         for (std::size_t i = 0; i < levers.size() && i < at.size(); ++i) {
-            if (i != 0) out.append(",");
+            if (omitted(i, at[i])) continue;
+            if (out.size() != first) out.append(",");
             if (!spell(out, i, at[i])) return {};
         }
         return out;
@@ -1562,6 +1574,12 @@ template <class Row, class AdmitOf, class ExplicitOf = NoExplicitSetting>
                 throw std::logic_error("profile ladder: " + defect + " has no declared implementation identity");
         arms.levers.emplace_back(lever.name);
         arms.identities.emplace_back(lever.identity);
+        if constexpr (requires { lever.omit_off_from_ladder; lever.off; }) {
+            if (lever.omit_off_from_ladder && lever.builtin == lever.off) {
+                if (arms.omitted_off.empty()) arms.omitted_off.resize(table.size());
+                arms.omitted_off[arms.levers.size() - 1U] = lever.off;
+            }
+        }
     }
     std::vector<LadderRow> grants;
     for (const auto& row : rows) {

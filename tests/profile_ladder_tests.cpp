@@ -99,6 +99,30 @@ p::LadderRow measured_over(p::LadderRow row, std::string_view levers, std::strin
 constexpr std::string_view kExactArm = "fixture-w4a4@1=off";
 constexpr std::string_view kFastArm = "fixture-w4a4@1=a8";
 
+void dormant_measured_operand() {
+    constexpr p::Lever opt_in{.name = "new-operand", .env = "STRIX_FIXTURE_OPERAND", .option = "",
+                              .value = {}, .builtin = "0", .kind = p::Kind::bit_changing,
+                              .target = "", .off = "0", .source = "fixture",
+                              .identity = {{{"0", "v1"}, {"a8", "v1"}}}, .omit_off_from_ladder = true};
+    const auto receipt = measured_over({kLever, "a8", p::Name::fast, p::Phase::prefill, "dev", 1, 1024,
+                                        1, 1, 1.2, 0.01, "sealed"}, kExactArm);
+    const std::array levers{kRows.front(), opt_in};
+    const p::Engine baseline{"fixture", "", kRows, false, "v1", {}, {}, std::span(&receipt, 1U)};
+    const p::Engine extended{"fixture", "", levers, false, "v1", {}, {}, std::span(&receipt, 1U)};
+    p::Inputs inputs;
+    inputs.profile = p::Name::fast;
+    inputs.regime = {p::Phase::prefill, 512U, 1U, "dev", kExec};
+    const auto read = [&](const p::Engine& engine, const char* explicit_value) {
+        inputs.env = [explicit_value](const char* key) -> const char* {
+            return std::string_view(key) == "STRIX_FIXTURE_OPERAND" ? explicit_value : nullptr;
+        };
+        return p::resolve(engine, inputs).find(kLever)->value;
+    };
+    require(read(baseline, nullptr) == "a8" && read(extended, nullptr) == "a8" && read(extended, "0") == "a8",
+            "dormant additive rows preserve the existing receipt");
+    require(read(extended, "a8") == "off", "the active additive row changes the measured execution");
+}
+
 void verdicts() {
     const p::LadderRow fast_pf = measured_over({kLever, "a8", p::Name::fast, p::Phase::prefill, "dev", 1, 8192, 1, 1, 1.20,
                                                     0.02, "r/fast-pf"}, kExactArm);
@@ -2345,6 +2369,7 @@ int main(int argc, char** argv) try {
     lowbit_candidate(strix::weight::kLowBitRowsSelectLever, strix::core::LowBitArithmetic::f16_rows_select,
                      {p::Phase::decode, 16384U, 1, "gfx1151", kExec});
     verdicts();
+    dormant_measured_operand();
     band_chain();
     band_lower_edge();
     band_max_edge();

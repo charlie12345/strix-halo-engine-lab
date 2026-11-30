@@ -50,9 +50,18 @@ inline constexpr sp::Lever table[] = {
      .source = "K_b^T re-quantised once (core::q8_0::transpose), A8 latent, bf16 K / V images; FAST gate v2 per regime: "
                "see `qualified`",
      .provisional = {false, false, false, false}, .identity = {{{"0", "v1"}, {"1", "v1"}}}},
-    {.name = "decode_iu4", .env = "", .option = "", .value = {"", "", "", "attn_gate+attn_q_b+indexer.attn_q_b"},
-     .builtin = "off", .kind = sp::Kind::pack, .target = "GPTQ IU4 attention projection copies", .off = "off",
-     .source = "pending the GPTQ pack and the production IU4 loader/dispatch binding", .omit_builtin_fingerprint = true, .identity = {{{"off", "v1"}, {"attn_gate+attn_q_b+indexer.attn_q_b", "hy4-gptq-iu4-attn-v1"}}}},
+    // TURBO decode weights: the calibrated IU4 g64 copies of these Q8_0 projection classes (one pack beside each GGUF
+    // part that holds one, decode_iu4_pack), read by the shared q8_rows IU4 rows (decode step and verify rows; prompt
+    // windows keep Q8_0). The pack names the tensors (the rest keep Q8_0): attn_gate of the 28 layers with the lowest
+    // held-out output error; attn_q_b at 4 bits breaks the prose windows of the TURBO bar on its own, and
+    // indexer.attn_q_b only scores past 512 visible groups (8,192 tokens), out of reach of a short calibration capture.
+    // One node or layer split (the tensor-parallel row shares take no copy: refused). Until the TURBO bar receipt and a
+    // timing row admit the cell, it runs only when named explicitly (STRIX_HY4_DECODE_IU4=CLASSES).
+    {.name = "decode_iu4", .env = "STRIX_HY4_DECODE_IU4", .option = "", .value = {"", "", "", "attn_gate"},
+     .builtin = "off", .kind = sp::Kind::pack,
+     .target = "calibrated IU4 attn_gate copies (strix-lowbit-calib-pack strix.q4_g64)", .off = "off",
+     .source = "shared q8_rows IU4 rows over the pack beside each part (decode_iu4_pack); TURBO bar pending",
+     .omit_builtin_fingerprint = true, .identity = {{{"off", "v1"}, {"attn_gate", "hy4-iu4-attn-gate-v1"}}}},
     {.name = "pf_a8_producer", .env = "STRIX_HY4_PF_A8_PRODUCER", .option = "", .value = {}, .builtin = "1",
      .kind = sp::Kind::exact, .target = "", .off = "0", .source = "produce identical A8 rows in the prefill epilogue",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "v1"}}}, .env_flag_match = EnvFlagMatch::first_character},
@@ -63,6 +72,29 @@ inline constexpr sp::Lever table[] = {
      .kind = sp::Kind::exact, .target = "", .off = "0", .source = "fuse the prefill BF16 store epilogue",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "v1"}}}, .env_flag_match = EnvFlagMatch::first_character},
 };
+
+// decode_iu4 data: the pack of a GGUF part is the part's path + this suffix; a tensor's class is the name between
+// "blk.N." and ".weight". set_admits: '+'-separated classes ("" admits none).
+inline constexpr std::string_view decode_iu4_pack_suffix = ".decode-iu4.lowbit-pack";
+[[nodiscard]] inline std::string decode_iu4_pack(std::string_view part) { return std::string(part) + std::string(decode_iu4_pack_suffix); }
+[[nodiscard]] inline std::string_view decode_iu4_class(std::string_view name) {
+    if (!name.starts_with("blk.") || !name.ends_with(".weight")) return {};
+    const auto dot = name.find('.', 4U);
+    if (dot == std::string_view::npos || dot == 4U || dot + 1U >= name.size() - 7U) return {};
+    for (const char ch : name.substr(4U, dot - 4U))
+        if (ch < '0' || ch > '9') return {};
+    return name.substr(dot + 1U, name.size() - 7U - dot - 1U);
+}
+[[nodiscard]] inline bool set_admits(std::string_view set, std::string_view cls) {
+    if (cls.empty()) return false;
+    while (!set.empty()) {
+        const auto plus = set.find('+');
+        if (set.substr(0, plus) == cls) return true;
+        if (plus == std::string_view::npos) break;
+        set.remove_prefix(plus + 1U);
+    }
+    return false;
+}
 
 // Regime of a run, known before the forward loads. An unknown device resolves every FAST cell to pending.
 enum class Device : std::uint8_t { unknown, gfx1151 };

@@ -8,6 +8,7 @@
 #include "strix/env_flags.hpp"
 #include "strix/spec/draft/pick_confidence.hpp"
 
+#include <bit>
 #include <memory>
 #include "strix/serve/cohort_decode.hpp"
 
@@ -125,14 +126,20 @@ public:
         return true;
     }
 
+    struct RoundOffer {
+        std::vector<std::uint32_t> ids;
+        std::vector<double> probability;
+    };
+
     // The round uses the same slot-specific block forwards and greedy heads as
     // the single-slot drafter. Queue their compact replies on the shared stream
     // and read the lane-ordered packet once after the final block.
     void draft_slots(std::span<const serve::CohortProposal> lanes,
-                     std::vector<std::vector<std::uint32_t>>& proposals) {
+                     std::vector<RoundOffer>& proposals, bool confidence) {
         round_offsets_.clear();
         round_offsets_.reserve(lanes.size());
-        const std::size_t max_words = (max_drafts + 1U) * lanes.size();
+        const unsigned words_per_pick = confidence ? 2U : 1U;
+        const std::size_t max_words = (max_drafts * words_per_pick + 1U) * lanes.size();
         if (!round_reply_ || round_reply_->span().size() < max_words) {
             round_reply_ = std::make_unique<mini_gpu::Buffer<unsigned>>(max_words);
         }
@@ -146,13 +153,16 @@ public:
                     !start_slot(lane.lane, lane.pending, static_cast<std::uint32_t>(lane.position))) continue;
                 if (proposals.size() <= lane.lane) proposals.resize(std::size_t{lane.lane} + 1U);
                 spec::block_ids(policy, lane.pending, {}, count, round_ids_);
-                enqueue_block({round_ids_, lane.position, 0U, count}, false);
+                enqueue_block({round_ids_, lane.position, 0U, count}, confidence);
                 auto* const reply = round_reply_->data() + words;
                 mini_gpu::copy(reply, failure_.data(), sizeof(unsigned), mini_gpu::device_to_device, stream_);
                 mini_gpu::copy(reply + 1, picks_.data(), count * sizeof(std::uint32_t),
                                mini_gpu::device_to_device, stream_);
+                if (confidence)
+                    mini_gpu::copy(reply + 1U + count, pick_confidence_.data(), count * sizeof(float),
+                                   mini_gpu::device_to_device, stream_);
                 round_offsets_.push_back({lane.lane, count, words});
-                words += 1U + count;
+                words += 1U + count * words_per_pick;
             }
             if (words == 0U) return;
             round_host_.resize(words);
@@ -167,7 +177,13 @@ public:
             }
             for (const auto& reply : round_offsets_) {
                 const auto ids = std::span(round_host_).subspan(reply.offset + 1U, reply.count);
-                proposals[reply.slot].assign(ids.begin(), ids.end());
+                auto& offer = proposals[reply.slot];
+                offer.ids.assign(ids.begin(), ids.end());
+                if (confidence) {
+                    const auto bits = std::span(round_host_).subspan(reply.offset + 1U + reply.count, reply.count);
+                    offer.probability.reserve(reply.count);
+                    for (auto word : bits) offer.probability.push_back(std::bit_cast<float>(word));
+                }
             }
         } catch (...) {
             failed_ = true;

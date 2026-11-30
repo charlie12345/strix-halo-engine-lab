@@ -173,4 +173,3 @@ prompts and the listed slot settings.
 | Model | Hardware | Server | C1 | C2 | C4 | C8 | C16 |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | ERNIE 5.5 Flash Preview | USB4 pair | 1 slot, serialized | — | — | — | 16.7 | — |
-

@@ -26,9 +26,9 @@ constexpr unsigned capacity = grouped::gemm::kBM;
 constexpr std::array active_rows{1U, 19U, capacity};
 constexpr float sentinel = -654321.0F;
 
-void require_hip(hipError_t error) {
+void require_hip(hipError_t error, const char* what = "") {
     if (error == hipSuccess) return;
-    std::cerr << hipGetErrorString(error) << '\n';
+    std::cerr << what << (*what != '\0' ? ": " : "") << hipGetErrorString(error) << '\n';
     std::exit(1);
 }
 
@@ -109,8 +109,8 @@ bool run(hipStream_t stream, bool timing = false) {
         }
     }
     const grouped::Args args{fixture->tiles.data(), static_cast<unsigned>(fixture->tiles.size()), K, outputs};
-    require_hip(grouped::launch<Format>(args, stream));
-    require_hip(hipStreamSynchronize(stream));
+    require_hip(grouped::launch<Format>(args, stream), label);
+    require_hip(hipStreamSynchronize(stream), label);
 
     bool passed = true;
     float worst = 0.0F;
@@ -165,14 +165,14 @@ bool run(hipStream_t stream, bool timing = false) {
     if (timing && passed) {
         constexpr unsigned repetitions = 100U;
         hipEvent_t start{}, stop{};
-        require_hip(hipEventCreate(&start));
-        require_hip(hipEventCreate(&stop));
-        require_hip(hipEventRecord(start, stream));
-        for (unsigned i = 0; i < repetitions; ++i) require_hip(grouped::launch<Format>(args, stream));
-        require_hip(hipEventRecord(stop, stream));
-        require_hip(hipEventSynchronize(stop));
+        require_hip(hipEventCreate(&start), "bench event create");
+        require_hip(hipEventCreate(&stop), "bench event create");
+        require_hip(hipEventRecord(start, stream), "bench event record");
+        for (unsigned i = 0; i < repetitions; ++i) require_hip(grouped::launch<Format>(args, stream), "bench launch");
+        require_hip(hipEventRecord(stop, stream), "bench event record");
+        require_hip(hipEventSynchronize(stop), "bench event synchronize");
         float elapsed{};
-        require_hip(hipEventElapsedTime(&elapsed, start, stop));
+        require_hip(hipEventElapsedTime(&elapsed, start, stop), "bench elapsed time");
         std::cout << "SP3 grouped bench " << label << " K=" << K << " N=" << outputs
                   << " us=" << (elapsed * 1000.0F / repetitions) << '\n';
         require_hip(hipEventDestroy(stop));

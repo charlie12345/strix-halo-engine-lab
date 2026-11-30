@@ -164,7 +164,8 @@ private:
                                                   std::uint64_t expert_bytes, std::uint32_t moe_layers) {
     if (expert_bytes == 0U || moe_layers == 0U) throw std::invalid_argument("expert replicas: empty expert or no MoE layer");
     if (free_bytes <= reserve_bytes) return 0U;
-    const std::uint64_t n = (free_bytes - reserve_bytes) / (expert_bytes * moe_layers);
+    // Sequential integer division is floor(a / (b*c)) without overflowing b*c.
+    const std::uint64_t n = ((free_bytes - reserve_bytes) / expert_bytes) / moe_layers;
     return n > UINT32_MAX ? UINT32_MAX : static_cast<std::uint32_t>(n);
 }
 

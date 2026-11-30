@@ -12,6 +12,7 @@
 #include <exception>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <span>
 #include <sstream>
 #include <stdexcept>
@@ -30,7 +31,7 @@
 // what the transport repaired. With STRIX_DIST_USB4_INTEGRITY=0 (raw stream) the first damage is printed and the soak
 // stops (the stream is unusable after a loss); a stall shows as the transport's no-progress error with its state.
 //   strix-dist-transport-soak --transport usb4auto --rank R [--seconds 120] [--sizes 4096,65536,...,67108864]
-//       [--mode exchange|oneway|mixed] [--gpu-load]
+//       [--mode exchange|oneway|mixed] [--gpu-load] [--inject crc|loss] (one rank, on its first data message)
 // Output (rank 0 and rank 1 each): "soak: ..." summary line, "SOAK-DAMAGE ..." lines, rc 0 clean / 3 damage / 2 error.
 namespace {
 
@@ -125,6 +126,7 @@ int main(int argc, char** argv) try {
     std::uint32_t rank = 0;
     double seconds = 120.0;
     bool load = false;
+    std::optional<strix::dist::Usb4IntegrityFault> fault;
     std::vector<std::size_t> sizes{4096, 65536, 1U << 20U, 8U << 20U, 16U << 20U, 64U << 20U};
     for (int i = 1; i < argc; ++i) {
         const std::string s = argv[i];
@@ -137,6 +139,12 @@ int main(int argc, char** argv) try {
         else if (s == "--seconds") seconds = std::stod(next());
         else if (s == "--mode") mode = next();
         else if (s == "--gpu-load") load = true;
+        else if (s == "--inject") {
+            const auto value = next();
+            if (value == "crc") fault = strix::dist::Usb4IntegrityFault::bad_crc;
+            else if (value == "loss") fault = strix::dist::Usb4IntegrityFault::lost_piece;
+            else throw std::invalid_argument("--inject must be crc or loss");
+        }
         else if (s == "--sizes") {
             sizes.clear();
             std::stringstream ss(next());
@@ -170,6 +178,7 @@ int main(int argc, char** argv) try {
             const auto size = sizes[round % sizes.size()];
             out.resize(size);
             in.resize(size);
+            if (fault) strix::dist::arm_usb4_integrity_fault(*t, *fault);
             const bool exchange = mode == "exchange" || (mode == "mixed" && round % 2U == 0U);
             if (exchange) {
                 make(out, rank, message);
@@ -189,9 +198,18 @@ int main(int argc, char** argv) try {
                     st.bytes += size;
                 }
             }
+            if (fault) {
+                if (strix::dist::usb4_integrity_fault_pending(*t))
+                    throw std::runtime_error("SOAK-INJECT requires a retained piece (use --sizes 1048576 and STRIX_DIST_USB4_EAGER=0)");
+                std::printf("SOAK-INJECT %s rank %u round %llu\n",
+                            *fault == strix::dist::Usb4IntegrityFault::bad_crc ? "crc" : "loss",
+                            rank, static_cast<unsigned long long>(round));
+                fault.reset();
+            }
             ++st.messages;
             if (rc == 3) break;  // a raw stream is unusable after damage; with integrity on this never happens
         }
+        if (fault) throw std::runtime_error("SOAK-INJECT never reached a data message");
     } catch (const std::exception& e) {
         std::printf("SOAK-ERROR %s\n", e.what());
         std::printf("SOAK-STATE %s\n", t->state().c_str());

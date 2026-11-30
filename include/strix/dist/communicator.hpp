@@ -74,6 +74,11 @@ inline constexpr std::uint32_t trailer_host_control = 2U; // sent by exchange_ho
 // paired streams in the same order). A message is split over the streams at 64-byte boundaries, in
 // proportion to integer weights (equal when none are given; the trailer ends up in the last part); each
 // stream has a persistent thread that writes its part and reads the peer's part of the same message.
+// Diagnostic injection in the next retained data piece of the first host stream.
+enum class Usb4IntegrityFault : std::uint8_t { bad_crc, lost_piece };
+void arm_usb4_integrity_fault(Transport& transport, Usb4IntegrityFault fault);
+[[nodiscard]] bool usb4_integrity_fault_pending(Transport& transport);
+
 [[nodiscard]] std::unique_ptr<Transport> usb4_host(const std::vector<std::string>& devices,
                                                    const std::vector<std::uint32_t>& weights = {});
 // The same transport over descriptors that are already open (the streams of a finished pairing, or socket

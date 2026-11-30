@@ -498,6 +498,10 @@ public:
     // With the integrity links every path (eager, striped, threaded) hands over only units whose sequence and CRC32C
     // matched; a unit that cannot be repaired ends the call with an error instead of reaching the caller.
     [[nodiscard]] bool verifies_delivery() const noexcept override { return integrity_; }
+    link::Link& integrity_diagnostic_link() {
+        if (links_.empty()) throw std::invalid_argument("USB4 fault injection needs host-stream integrity");
+        return *links_.front();
+    }
     // "usb4 integrity: clean (N pieces out, M in)" or the counters of every stream that saw damage.
     [[nodiscard]] std::string integrity_line() const {
         if (!integrity_) return "usb4 integrity: off";
@@ -1736,6 +1740,18 @@ private:
 };
 
 } // namespace
+
+void arm_usb4_integrity_fault(Transport& transport, Usb4IntegrityFault fault) {
+    auto* const usb = dynamic_cast<Usb4HostTransport*>(&transport);
+    if (usb == nullptr) throw std::invalid_argument("USB4 fault injection needs the native host transport");
+    usb->integrity_diagnostic_link().arm_integrity_fault(fault);
+}
+
+bool usb4_integrity_fault_pending(Transport& transport) {
+    auto* const usb = dynamic_cast<Usb4HostTransport*>(&transport);
+    if (usb == nullptr) throw std::invalid_argument("USB4 fault injection needs the native host transport");
+    return usb->integrity_diagnostic_link().integrity_fault_pending();
+}
 
 std::uint32_t crc32c(std::span<const std::byte> bytes) noexcept {
 #if defined(__x86_64__)

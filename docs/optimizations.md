@@ -6575,6 +6575,9 @@ Both options are pending native token and logit identity checks.
 - **Off switch:** `STRIX_RESIDUAL_BANK_BATCH=0`, `STRIX_MOE_TAIL=0` (with both off the decode time returns to the head's).
 - **Measured gain:** one gfx1151 node, B=1, 128 tokens, ABBA head/port/port/head: decode 4,336.9 / 4,335.1 ms -> 4,209.8 /
   4,214.4 ms (-2.9 %, 29.29 -> 30.15 tok/s); both levers off 4,339.5 ms.
+- **CUDA (`STRIX_MOE_TAIL` only, default 1 since 11-30):** RTX PRO 6000 (522 W), Inkling Mini EXACT, 256 tokens, ABBA
+  0/1/1/0, code (656-id prompt) and prose (42): ids EQUAL in all four cells. Plain decode (`--speculation off`) 100.2 ->
+  102.5 tok/s code, 120.0 -> 122.1 prose; default drafter 176.8 -> 178.6 code, 116.0 -> 117.3 prose (+1..2 %).
 
 <a id="inkling2-sp4t-head"></a>
 ## Inkling 2 Mini decode head: Strix pack SP4, fixed table (`strix.sp4t`)

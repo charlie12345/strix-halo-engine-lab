@@ -22,6 +22,7 @@
 #include "strix/device/runtime.hpp"
 #include "strix/spec/block/block_parallel.hpp"
 #include "strix/spec/dflash/dflash_drafter.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/weight/resident_slices.hpp"
 #include "strix/weight/tensor_access.hpp"
 
@@ -128,14 +129,16 @@ struct KvRing {
 };
 
 #if defined(__HIPCC__)
+template <bool RowWindow>
 struct HipAttentionPolicy
-    : attn_core::dense::PreparedBf16Policy<kHeadDim, kGroup, false, false, 1U, 16U, true> {
+    : attn_core::dense::PreparedBf16Policy<kHeadDim, kGroup, false, false, 1U, 16U, true, false, RowWindow> {
     static constexpr float kScaleLog2 = 0.08838834764831845F * 1.4426950408889634F;
 };
 #endif
 
-// Block rows [anchor, anchor + rows) attend every block row and the `window` context keys preceding the anchor.
-inline void attend(unsigned heads, unsigned kv_heads, unsigned window, unsigned anchor, unsigned rows, const KvRing& ring,
+// Block rows always attend every block row. The per-query form bounds the preceding context by each position.
+inline void attend(unsigned heads, unsigned kv_heads, unsigned window, bool row_window, unsigned anchor,
+                   unsigned rows, const KvRing& ring,
                    const float* q, const float* k, const float* v, float* output, const std::uint16_t* zeros,
                    unsigned* failure, gpu::Stream stream, const std::uint32_t* device_anchor = nullptr) {
 #if defined(__HIPCC__)
@@ -143,13 +146,14 @@ inline void attend(unsigned heads, unsigned kv_heads, unsigned window, unsigned 
     if (device_anchor) throw std::invalid_argument("resident DFlash block attention is unbound");
     const attn_core::PreparedGqaAttentionRows block{q, k, v, nullptr, nullptr, output, anchor, rows};
     const attn_core::dense::PreparedBf16Cache view{ring.keys.data(), ring.values.data(), zeros, ring.slots, true};
-    check(attn_core::dense::append_prepared_bf16<HipAttentionPolicy, true>(kv_heads, window, 0U, block, view, failure,
-                                                                           stream, {}, 1U),
-          "attend DFlash block");
+    const auto status = row_window
+        ? attn_core::dense::append_prepared_bf16<HipAttentionPolicy<true>, true>(kv_heads, window, 0U, block, view, failure, stream)
+        : attn_core::dense::append_prepared_bf16<HipAttentionPolicy<false>, true>(kv_heads, window, 0U, block, view, failure, stream);
+    check(status, "attend DFlash block");
 #else
     (void)zeros;
     const cuda_core::AttentionDims dims{heads, kv_heads, kHeadDim, 1.0F / std::sqrt(static_cast<float>(kHeadDim)), ring.slots};
-    const cuda_core::PreparedBf16Flash policy{nullptr, nullptr, 0U, window, true, true};
+    const cuda_core::PreparedBf16Flash policy{nullptr, nullptr, 0U, window, true, true, row_window};
     check(cuda_core::append_attention_prepared_bf16(dims, policy, q, k, v,
         reinterpret_cast<__nv_bfloat16*>(ring.keys.data()), reinterpret_cast<__nv_bfloat16*>(ring.values.data()),
         anchor, rows, output, stream, cuda_core::FlashPipe::pad2, failure, device_anchor), "attend DFlash block");
@@ -541,9 +545,8 @@ private:
                                 c_.rope_theta, stream_, device_anchor);
         device_ops::norm_rotary(k_.data(), weights_.layer(l, "self_attn.k_norm.weight"), R, c_.kv_heads, anchor, c_.eps,
                                 c_.rope_theta, stream_, device_anchor);
-        // Window: the reference row r sees context keys > anchor + r - window; the shared bidirectional mask gives every
-        // row the same preceding keys, so `window - 1` matches row 0 exactly and row r sees r older keys (r < block).
-        device_ops::attend(c_.heads, c_.kv_heads, c_.window - 1U, anchor, R, *rings_[l], q_.data(), k_.data(), v_.data(),
+        device_ops::attend(c_.heads, c_.kv_heads, row_window_ ? c_.window : c_.window - 1U, row_window_,
+                           anchor, R, *rings_[l], q_.data(), k_.data(), v_.data(),
                            att_.data(), zero_.data(), failure_.data(), stream_, device_anchor);
         device_ops::transform(att_.span().size(), core::row_transforms::Bf16Round{att_.data()}, stream_, "round DFlash attention");
         const std::array o{Projection{weights_.layer(l, "self_attn.o_proj.weight"), c_.hidden, branch_.data(), true}};
@@ -672,6 +675,8 @@ private:
     device_ops::gpu::Buffer<float> hsel_, edges_;
     device_ops::gpu::Buffer<std::uint32_t> picks_;
     unsigned projected_ = 0U;
+    // Opt in until device receipts cover proposal fidelity and complete decode.
+    const bool row_window_ = envcfg::flag("STRIX_DFLASH_ROW_WINDOW", false, EnvFlagMatch::exact);
     unsigned completed_failure_ = 0U;
     bool failed_ = false;
 };

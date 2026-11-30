@@ -37,6 +37,13 @@ STRIX_ATTN_MASK_HD inline Range tile_range(unsigned first, unsigned last, unsign
 STRIX_ATTN_MASK_HD constexpr Range block_range(unsigned anchor, unsigned rows, unsigned window) {
     return {window != 0U && anchor > window ? anchor - window : 0U, anchor + rows};
 }
+// Keep the entire bidirectional block, while its preceding context follows
+// each query's sliding window. The caller admits anchor + rows and row < rows.
+STRIX_ATTN_MASK_HD constexpr Range block_row_range(unsigned anchor, unsigned rows, unsigned row, unsigned window) {
+    const unsigned position = anchor + row;
+    const unsigned lo = window != 0U && position >= window ? position - window + 1U : 0U;
+    return {lo < anchor ? lo : anchor, anchor + rows};
+}
 // Per-row key lists: entry j of a list of n is live when j < n; dead entries load entry n - 1 (in bounds, finite)
 // and are masked to -inf (n >= 1).
 STRIX_ATTN_MASK_HD inline bool list_ok(unsigned j, unsigned n) { return j < n; }

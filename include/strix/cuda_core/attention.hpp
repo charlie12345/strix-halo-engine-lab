@@ -136,6 +136,7 @@ struct PreparedBf16Flash {
     std::uint32_t window = 0;  // Includes the current row. Zero means a full causal prefix.
     bool wrapped = false;     // Cache slot = absolute position % max_positions.
     bool bidirectional = false;  // Entire block plus window preceding pos0; no bias or sinks.
+    bool row_window = false;     // Bidirectional block with context bounded by each query's inclusive window.
 };
 
 // Projected relative bias of the prepared prompt flash (the shared attn_core::RelativeBiasProjection chain, width

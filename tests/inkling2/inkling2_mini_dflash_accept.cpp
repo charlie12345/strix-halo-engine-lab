@@ -150,10 +150,11 @@ public:
     DFlashProposer(spec::dflash::Drafter& d, spec::dflash::Path path) : d_(d), path_(path) {}
     void context(const Case& c, std::uint32_t upto) override {
         const std::uint32_t have = d_.positions();
-        if (upto > have)
-            d_.append_context(std::span<const float>(c.taps).subspan(std::size_t{have} * MiniDSparkTapPlan::width,
-                                                                     std::size_t{upto - have} * MiniDSparkTapPlan::width),
-                              upto - have);
+        if (upto <= have) return;
+        const auto taps = std::span<const float>(c.taps).subspan(std::size_t{have} * MiniDSparkTapPlan::width,
+                                                                std::size_t{upto - have} * MiniDSparkTapPlan::width);
+        if (have == 0U) d_.prefill_context(taps, upto);
+        else d_.append_context(taps, upto - have);
     }
     std::vector<std::uint32_t> propose(std::uint32_t anchor, std::uint32_t, std::uint32_t k) override {
         spec::dflash::Draft out;

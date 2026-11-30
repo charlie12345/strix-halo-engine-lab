@@ -24,6 +24,13 @@ inline constexpr unsigned kWavesPerBlock = 8;
 inline constexpr Geometry kHipGeometry{2U, 4U};
 inline constexpr Geometry kCudaGeometry{2U, 4U};
 
+// Pair two adjacent wave32s on each routed expert. Each wave owns the same four independent
+// output columns as before, but the CTA fetches eight neighboring weight rows from the expert.
+inline constexpr unsigned kPairedDownGroups = 2U;
+inline constexpr unsigned kPairedDownColumns = kPairedDownGroups * kHipGeometry.down_columns;
+STRIX_R1_GEOMETRY_HD constexpr unsigned paired_down_slot(unsigned wave) { return wave / kPairedDownGroups; }
+STRIX_R1_GEOMETRY_HD constexpr unsigned paired_down_group(unsigned wave) { return wave % kPairedDownGroups; }
+
 STRIX_R1_GEOMETRY_HD constexpr unsigned gate_blocks(unsigned intermediate, unsigned columns) {
     return (intermediate - 1U) / (kWavesPerBlock * columns) + 1U;
 }

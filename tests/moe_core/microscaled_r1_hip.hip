@@ -269,6 +269,18 @@ bool run_case(const Bank& bank, Buffers& b, unsigned rows, Mode mode, unsigned v
                      name, rows, mode_name(mode), variant);
         return false;
     }
+    if (rows == 1U && r1::detail::paired_down_selected()) {
+        // Keep the exact same activations and check the incumbent combine explicitly.
+        namespace d = r1::detail;
+        CHECK_HIP(hipMemset(b.output, 0x7B, sizeof(float) * kHidden));
+        d::down_combine<F, kTopK><<<r1::down_blocks(kHidden, d::kDownColumns), d::kThreads>>>(b.args(bank.matrices));
+        CHECK_HIP(hipGetLastError());
+        const auto incumbent = fetch(b.output, kHidden);
+        if (std::memcmp(out.data(), incumbent.data(), sizeof(float) * kHidden) != 0) {
+            std::fprintf(stderr, "%s FAIL paired down mode %s variant %u\n", name, mode_name(mode), variant);
+            return false;
+        }
+    }
     for (unsigned row = 0; row < rows; ++row) {
         poison(b);
         if (r1::launch<F, kTopK>(b.args(bank.matrices, row), nullptr, 1U) != hipSuccess) return false;
@@ -316,7 +328,6 @@ template <MatrixFormat F>
     const auto args = b.args(bank.matrices, 0U, set);
     if (part == 0U) return r1::launch<F, kTopK>(args, nullptr, rows);
     if (part == 3U) return r1::launch_rows<F, kTopK>(args, nullptr, rows);  // default scratch: chunks of kMaxRows rows
-    // The kernels launch() picks: the plain ones for one row, the rows ones (tail ahead) for several.
     namespace d = r1::detail;
     if (part == 4U) {  // the whole launch in the incumbent (block, unit) start order (no tile budget)
         const auto order = r1::gate_up_rows_order<F>(kFfn, kHidden, rows, kTopK, d::kGateColumns, 0U);
@@ -334,11 +345,7 @@ template <MatrixFormat F>
         const unsigned lds = r1::staged_input_bytes<F>(kHidden);
         if (rows == 1U) d::gate_up<F, kTopK><<<dim3(one.x, one.y), d::kThreads, lds>>>(args);
         else d::gate_up_rows<F, kTopK><<<many.units * many.blocks, d::kThreads, lds>>>(args, many);
-    } else {
-        const auto one = r1::down_combine_grid(kHidden, rows, d::kDownColumns);
-        if (rows == 1U) d::down_combine<F, kTopK><<<dim3(one.x, one.y), d::kThreads>>>(args);
-        else d::down_combine_rows<F, kTopK><<<dim3(one.x, one.y), d::kThreads>>>(args);
-    }
+    } else return d::enqueue_down_combine<F, kTopK>(args, nullptr, rows);
     return hipGetLastError();
 }
 

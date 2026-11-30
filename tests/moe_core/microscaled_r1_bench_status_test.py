@@ -21,8 +21,8 @@ class BenchStatusTest(unittest.TestCase):
     def test_raw_part_launch_status_is_returned_immediately(self):
         self.assertRegex(
             LAUNCH_PART,
-            r"if \(rows == 1U\) d::gate_up<[^;]+;\s*else d::gate_up_rows<[^;]+;\s*}\s*else\s*{[^{}]*?"
-            r"if \(rows == 1U\) d::down_combine<[^;]+;\s*else d::down_combine_rows<[^;]+;\s*}"
+            r"if \(rows == 1U\) d::gate_up<[^;]+;\s*else d::gate_up_rows<[^;]+;\s*}"
+            r"\s*else return d::enqueue_down_combine<F, kTopK>\(args, nullptr, rows\);"
             r"\s*return hipGetLastError\(\);",
         )
 

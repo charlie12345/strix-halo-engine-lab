@@ -509,7 +509,11 @@ public:
 #else
         namespace grouped = moe_core::grouped_w4a4;
         const bool mx = grouped::uses_mxfp8(activations);
-        if (mx) require_prompt_fp8_attention();
+        if (mx) {
+            require_prompt_fp8_attention();
+            if (activations == grouped::Activations::mxfp8 && weights_.narrow_experts())
+                throw std::invalid_argument("MXFP8 activation requires checkpoint experts or the NVFP4 r2 arm");
+        }
         const bool enabled = mx || moe_core::grouped_w4a4::w4a4_gate_up(activations);
         if (enabled) {
             const auto caps = mini_integer::device_caps();
@@ -537,7 +541,7 @@ public:
             std::unique_ptr<mini_gpu::Buffer<std::uint8_t>> image;
             if (!moe_nvfp4_ || moe_nvfp4_->span().size() < bytes)
                 image = std::make_unique<mini_gpu::Buffer<std::uint8_t>>(bytes);
-            if (mx && !prompt_fp8_ && !tensor_weights_) build_prompt_fp8(false);
+            if (mx && !prompt_fp8_) build_prompt_fp8(false);
             if (image) moe_nvfp4_ = std::move(image);
             moe_w4a4_layer_ = admitted;
         }
@@ -1856,6 +1860,8 @@ private:
 
 #if !defined(__HIPCC__)
     void require_prompt_fp8_attention() const {
+        if (tensor_weights_)
+            throw std::invalid_argument("choose one attention projection format");
         if (!cuda_core::dense_big_fast8_supported() || weights_.compact() ||
             weights_.attention_certificate().route(core::Bf16Operand::bf16_exact) != core::Bf16Operand::bf16_exact)
             throw std::invalid_argument("STRIX_INK_PREFILL_FP8 requires sm120 and BF16 attention weights");

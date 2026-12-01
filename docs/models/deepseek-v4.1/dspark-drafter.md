@@ -72,15 +72,17 @@ target-only steps (no draft) are appended the same way, and can be batched until
 
 ## Shared pair serving
 
-Start both ranks with `--serve-route cohort` to use the shared text-greedy scheduler. Set
-`STRIX_DS41_LANE_SPEC=1` on both ranks to qualify the model drafter across profiles with a
-discovered or explicitly specified DSpark asset. A single live request uses the shared lane
-speculator. Concurrent requests use the shared row planner to verify several lane windows
-in one target pass on both ranks. A drafter on each rank proposes for the slots it owns.
+Text serving uses the shared text-greedy scheduler (the cohort route) by default. With a
+discovered or explicitly specified DSpark asset the model drafter runs by the shared
+lane-speculation regime: drafts while at most four requests are live, plain rounds above
+(`STRIX_DS41_LANE_SPEC=0` turns it off, `=1` drafts at every width up to
+`--dspark-max-inflight`; set the same value on both ranks). A single live request uses the
+shared lane speculator. Concurrent requests use the shared row planner to verify several lane
+windows in one target pass on both ranks. A drafter on each rank proposes for the slots it owns.
 
 Use `--no-dspark` or `STRIX_MTP=0` to disable all speculation, including context lookup.
-The physical forward budget defaults to eight rows. Set `STRIX_DS41_BATCH_ROWS16=1` on both
-ranks and in both arms of a comparison to qualify a 16-row budget separately.
+The default cohort has a 16-row physical forward budget on both arms
+(`STRIX_DS41_BATCH_ROWS16=0` limits it to eight rows).
 `--dspark-max-inflight` bounds model-draft concurrency and `--dspark-window fixed:R` caps the
 shared planner's window at R rows. The target decides every committed token.
 

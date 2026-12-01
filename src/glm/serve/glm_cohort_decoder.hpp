@@ -80,6 +80,7 @@ struct CohortDecoderConfig {
     bool sparse_drafts = false;       // allow ragged draft rows after every lane has its anchor
     bool eager_drafts = true;         // keep + drafts inside the stage call (one message per drafted step)
     ::strix::serve::PairLaneSpec lane_spec = ::strix::serve::PairLaneSpec::legacy;
+    bool lane_spec_regime = false;  // speculate by the shared regime default (serve::apply_lane_spec_regime)
 };
 
 // Draft depth for `live` lanes = the lane's fair share of the step's spare rows, ceil((kMaxRows - live) / live), 0 once
@@ -587,8 +588,10 @@ private:
     config.prompt_group.short_rows = kGroupShortRows;
     if (c.lane_spec != ::strix::serve::PairLaneSpec::legacy) {
         config.burst_admission = true;
-        if (c.lane_spec == ::strix::serve::PairLaneSpec::speculate)
+        if (c.lane_spec == ::strix::serve::PairLaneSpec::speculate) {
             ::strix::serve::configure_pair_lane_spec(config, c.slots, kMaxRows, kMaxRows, 0.0, config.prior.row_ms);
+            if (c.lane_spec_regime) ::strix::serve::apply_lane_spec_regime(config);
+        }
         return config;
     }
     // Draft depth per live lane count = the lane's fair share of the step's spare rows, ceil((kMaxRows - live) / live),

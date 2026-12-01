@@ -872,8 +872,8 @@ void ds41() {
             const auto off = draft_args(pd::App::serve, true, false, profile);
             check(!off.contains("arg:--dspark"),
                   std::string("ds41: the cohort opt-out suppresses discovery under ") + profile);
-            check(!served.contains("env:STRIX_DS41_BATCH_ROWS16") && !off.contains("env:STRIX_DS41_BATCH_ROWS16"),
-                  "ds41: the cohort preserves the default row budget with or without a discovered draft");
+            check(served.at("env:STRIX_DS41_BATCH_ROWS16") == "1" && off.at("env:STRIX_DS41_BATCH_ROWS16") == "1",
+                  "ds41: the default cohort has the same 16-row budget with or without DSpark");
         }
         check(!draft_args(pd::App::rank, false).contains("arg:--dspark"),
               "ds41: automatic DSpark discovery applies only to serve");

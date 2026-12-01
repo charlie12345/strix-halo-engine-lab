@@ -706,8 +706,8 @@ struct CohortConfig {
     CohortLaneHome* lane_home = nullptr;
     // Owner-thread diagnostic sink. The callback receives no token IDs and failures in it are isolated.
     std::function<void(const CohortTimelineEvent&)> timeline = {};
-    // Price no-rider packed draft rounds by physical rows and context. Those rounds use the full
-    // admitted draft room instead of max_draft_by_live. Other rounds keep their ordinary budget.
+    // Price no-rider packed draft rounds by physical rows and context: the rows bought stay inside
+    // max_draft_by_live and the packed verify capacity (pricing never reopens a declined depth).
     bool price_mixed_rows = false;
 };
 
@@ -717,15 +717,21 @@ struct CohortConfig {
 // The lane-speculation regime: one rule for every engine (scheduling only, the ids stay the target's picks). Drafting
 // beside other live lanes wins while at most 4 lanes are live and loses from 8 up (integrated-build receipts 12-01, ids
 // identical on/off: Gemma 4 E4B C1 x2.71, C4 +15 %, C8 -17.8 %; GLM pair C1 +40 %, C4 +14 %, C8 -7.8 %; DS41 pair C1
-// +62 %, C8 -4.5 %). Engine switches default ON where the engine can draft; every wider round stays plain.
+// +62 %, C8 -4.5 %). It is the DEFAULT: an engine switch left unset turns lane speculation on where the engine can
+// draft and keeps every wider round plain (apply_lane_spec_regime); an explicit switch (=1) is the full-width arm.
 inline constexpr std::uint32_t kLaneSpecRegimeMaxLive = 4;
 // The widest live cohort that drafts: STRIX_SERVE_LANE_SPEC_MAX_LIVE (the A/B switch, 1..4096) or the regime.
 [[nodiscard]] std::uint32_t lane_spec_regime_max_live();
 // An engine's lane-speculation switch with the regime default: unset = drafts_available, otherwise the explicit flag.
 [[nodiscard]] bool lane_spec_switch(const char* setting, bool drafts_available);
+// True when the switch is unset (empty counts as unset): the engine runs the regime default, not an explicit arm.
+[[nodiscard]] bool lane_spec_by_regime(const char* setting);
 // Caps a per-live draft table (spec::draft_depth_for_lanes: entry n-1 for n live lanes, the last entry covers every
 // wider width, empty = `cap` everywhere): widths 1..max_live keep their depth, every wider width gets 0.
 void cap_draft_by_live(std::vector<std::uint32_t>& by_live, std::uint32_t max_live, std::uint32_t cap);
+// The regime on a cohort configuration: the per-live draft table and the lone-lane speculator stop above
+// lane_spec_regime_max_live(). Engines call it only on their regime-default path.
+void apply_lane_spec_regime(CohortConfig& config);
 
 // Binds a mixed-service policy (prompt_piece.hpp) to a cohort: pieces of the policy's rows beside decoding lanes where
 // the backend's rule cuts a `chunk`-row call, and, where it binds, the policy's prompt share. STRIX_SERVE_PROMPT_SHARE

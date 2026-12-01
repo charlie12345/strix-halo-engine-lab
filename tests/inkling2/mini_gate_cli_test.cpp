@@ -494,9 +494,8 @@ void test_options() {
     require(strix::inkling2::mini_served_draft_by_live() == std::vector<std::uint32_t>({7U, 2U}) &&
                 strix::inkling2::mini_served_draft_by_live(true) == std::vector<std::uint32_t>({7U, 7U}),
             "served drafts by live lanes: model defaults and opt-in mixed rounds");
-    expect_invalid([] {
-        (void)parse({"1", "--speculation", "auto", "--dspark", "mtp.safetensors", "--temperature", "1"});
-    });
+    // Sampled speculation is lossless on scored windows (the resident block sampler): T > 0 keeps the drafter.
+    (void)parse({"1", "--speculation", "auto", "--dspark", "mtp.safetensors", "--temperature", "1"});
     const auto gate = parse({"--gate-manifest", "windows.tsv", "--gate-out", "out", "--gate-arm", "REF",
                              "--gate-rows", "2", "--gate-mode", "decode"});
     require(gate.gate_mode == session::HeadGateMode::decode && gate.gate_rows == 2U, "gate options differ");

@@ -1363,9 +1363,13 @@ void test_mixed_pass() {
     // The live-lane table still caps drafts: {3, 0} keeps the incumbent one-drafting-lane rule.
     const auto capped = run_mixed(4U, 16U, 3U, {3U, 0U});
     check(capped.max_windows_in_pass <= 1U, "mixed: the by-live table caps drafting lanes");
-    const auto priced = run_mixed(4U, 16U, 3U, {3U, 0U}, true);
+    // Pricing buys rows inside the live-width policy and the packed capacity; it never reopens a declined depth.
+    const auto priced = run_mixed(4U, 16U, 3U, {3U, 3U}, true);
     check(priced.ids == capped.ids && priced.max_windows_in_pass >= 2U,
-          "mixed priced: drafts across lanes beyond the static cap with identical IDs");
+          "mixed priced: drafts across the lanes the live-width table admits with identical IDs");
+    const auto priced_capped = run_mixed(4U, 16U, 3U, {3U, 0U}, true);
+    check(priced_capped.ids == capped.ids && priced_capped.max_windows_in_pass <= 1U,
+          "mixed priced: pricing keeps the live-width table cap");
 }
 
 

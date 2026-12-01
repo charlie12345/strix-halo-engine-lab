@@ -2064,6 +2064,15 @@ void test_lane_spec_regime() {
           "regime: a table that already ends plain stays plain");
     check(strix::serve::lane_spec_switch("STRIX_TEST_UNSET_LANE_SPEC_SWITCH", true), "regime: default on with drafts");
     check(!strix::serve::lane_spec_switch("STRIX_TEST_UNSET_LANE_SPEC_SWITCH", false), "regime: off without drafts");
+    check(strix::serve::lane_spec_by_regime("STRIX_TEST_UNSET_LANE_SPEC_SWITCH"), "regime: unset switch runs the regime");
+    strix::serve::CohortConfig config;
+    config.max_draft = 7U;
+    config.max_draft_by_live = {7U, 3U};
+    config.lane_speculation.max_live = 32U;
+    strix::serve::apply_lane_spec_regime(config);
+    check(config.lane_speculation.max_live == 4U, "regime: lone-lane speculator stops above the regime");
+    check(strix::serve::max_draft_for_live(config, 4U) == 3U && strix::serve::max_draft_for_live(config, 5U) == 0U &&
+          strix::serve::max_draft_for_live(config, 64U) == 0U, "regime: no drafts above the regime");
 }
 
 int main() {

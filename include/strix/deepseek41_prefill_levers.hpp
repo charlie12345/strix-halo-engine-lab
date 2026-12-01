@@ -229,6 +229,7 @@ inline constexpr PrefillLever kPrefillLevers[] = {
     {"STRIX_DS41_ROUTES_FAST", PrefillLeverClass::cached},
     {"STRIX_DS41_SEED_EARLY", PrefillLeverClass::reload},
     {"STRIX_DS41_SELECT_V1", PrefillLeverClass::cached},
+    {"STRIX_DS41_SERVE_SCHED_MIN_ROWS", PrefillLeverClass::reload},  // serve prefill group policy (pair resolver, once)
     {"STRIX_DS41_SERVE_WARM", PrefillLeverClass::reload},
     {"STRIX_DS41_SHARED_DOWN_FUSED", PrefillLeverClass::reload},  // admission at load; route frozen once used
     {"STRIX_DS41_SHARED_GROUPED", PrefillLeverClass::reload},  // admission at load

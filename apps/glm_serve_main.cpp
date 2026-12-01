@@ -1700,6 +1700,7 @@ int main(int argc, char** argv) {
             cc.mtp = g2_on;  // drafts need the multi-slot verify (Engine::verify_multi)
             cc.kmax = g2_on && lane_spec != sv::PairLaneSpec::plain ? eff.kmax : 0U;
             cc.lane_spec = lane_spec;
+            cc.lane_spec_regime = !lane_spec_explicit;
             cc.sparse_drafts = sparse_g2;
             cc.batch_mtp = batch_mtp_catchup;
             cc.prefill_chunk = prefill_chunk;

@@ -23,7 +23,7 @@ namespace strix::moe_core {
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
 #define STRIX_ROUTE_PRUNE_HD __host__ __device__
-#define STRIX_ROUTE_PRUNE_INLINE __host__ __device__ __forceinline__
+#define STRIX_ROUTE_PRUNE_INLINE __host__ __device__ inline __attribute__((always_inline))  // = __forceinline__, no runtime header
 #else
 #define STRIX_ROUTE_PRUNE_HD
 #define STRIX_ROUTE_PRUNE_INLINE inline

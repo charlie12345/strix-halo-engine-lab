@@ -9,7 +9,6 @@
 #include <array>
 namespace strix { namespace {
 #include "../src/hip_qsa_stage_score.inc"
-#include "../src/hip_qsa_pooled_score.inc"
 } }
 using namespace strix;
 namespace {

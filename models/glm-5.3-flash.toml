@@ -37,6 +37,10 @@ head_dim = 128
 pool = 4
 top_k = 2048
 pools = 512
+# Exact same-slot score launch policy, in closed pools and target rows.
+score_rk1_max_pools = 2048
+score_rk2_min_pools = 8192
+score_rk2_max_rows = 4
 
 [moe]
 # Qualification candidates. Defaults require a matching sealed FAST promotion.

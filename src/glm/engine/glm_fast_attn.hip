@@ -132,7 +132,7 @@ public:
         const auto launch = dsa_launch(rows, false);
         const auto n = static_cast<unsigned>(rows.size());
         const auto score = F::indexer_score_launch(n, launch.score ? launch.p_bound : 0U, verify);
-        return PairGraphShape{F::launch_generation(), score.route, score.tiles, launch.query,
+        return PairGraphShape{::strix::serve::launch_epoch(), score.route, score.tiles, launch.query,
                               F::mla_scores_staged(launch.visible, n)};
     }
 
@@ -188,9 +188,9 @@ private:
         unsigned* flags;
         unsigned* replay_flags;
         std::uint64_t workspace, launches;
-        unsigned rows, segments;
+        unsigned rows;
         bool r1b, verify, split;
-        std::array<unsigned, 4U * F::kMaxRows> layout{};
+        ::strix::serve::SpecLayoutKey<F::kMaxRows> layout{};
         bool operator==(const KdaBinding&) const = default;
     };
     struct DsaBinding {
@@ -211,23 +211,9 @@ private:
     // slot and (for verify) the source/target replay bank and replay length.
     [[nodiscard]] static KdaBinding kda_binding(const CallCtx& c, const float* x, unsigned rows) {
         KdaBinding key{x, c.spec ? c.spec->row_flag : c.flag, c.spec ? c.spec->replay_flag : nullptr,
-                       c.lin->workspace_generation(), F::launch_generation(), rows, c.spec ? c.spec->nseg : 0U,
+                       c.lin->workspace_generation(), ::strix::serve::launch_epoch(), rows,
                        strix::glm::r1b::active(), c.spec != nullptr, c.split_cols != 0U};
-        if (!c.spec) {
-            for (unsigned r = 0; r < rows; ++r) key.layout[r] = c.rows[r].slot;
-        } else if (c.spec->seg && c.spec->nseg > 1U) {
-            for (unsigned g = 0; g < c.spec->nseg; ++g) {
-                const auto& seg = c.spec->seg[g];
-                key.layout[4U * g] = seg.slot;
-                key.layout[4U * g + 1U] = seg.n_rep;
-                key.layout[4U * g + 2U] = seg.cur;
-                key.layout[4U * g + 3U] = seg.n;
-            }
-        } else {
-            key.layout[0] = c.spec->slot;
-            key.layout[1] = c.spec->n_rep;
-            key.layout[2] = c.spec->cur;
-        }
+        key.layout.bind(c.rows, c.spec);
         return key;
     }
 
@@ -313,7 +299,7 @@ private:
             const auto [p_bound, visible, score, query] = dsa_launch(c.rows.subspan(r0, n), dumping);
             auto* programs = c.graph_stage < kLayers && c.rows.size() <= F::kMaxRows && !dumping && !st.shard
                 ? dsa_graphs_.programs({xr, c.slot_d + r0, c.pos_d + r0, c.spec ? c.spec->row_flag : c.flag,
-                    c.lin->workspace_generation(), F::launch_generation(), F::indexer_score_launch(n, score ? p_bound : 0U, c.spec != nullptr),
+                    c.lin->workspace_generation(), ::strix::serve::launch_epoch(), F::indexer_score_launch(n, score ? p_bound : 0U, c.spec != nullptr),
                     n, c.flag_stride, query, F::mla_scores_staged(visible, n), c.spec != nullptr, c.split_cols != 0U})
                 : nullptr;
             dsa_graphs_.run(programs, c.graph_stage, c.stream, [&] {

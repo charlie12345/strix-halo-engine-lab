@@ -3,9 +3,76 @@
 #include "strix/env_flags.hpp"
 #include "strix/exec/step_lanes.hpp"
 
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
+#include <span>
+#include <stdexcept>
 
 namespace strix::serve {
+
+// Knobs which affect recorded launches must change the epoch after publishing
+// the new value. The workspace generation is separate and belongs to its owner.
+namespace forward_graph_detail {
+inline std::atomic<std::uint64_t> launch_epoch{0U};
+}
+
+[[nodiscard]] inline std::uint64_t launch_epoch() noexcept {
+    return forward_graph_detail::launch_epoch.load(std::memory_order_acquire);
+}
+
+inline void bump_launch_epoch() noexcept {
+    (void)forward_graph_detail::launch_epoch.fetch_add(1U, std::memory_order_release);
+}
+
+template <class T>
+void set_launch_knob(std::atomic<T>& knob, T value) noexcept {
+    knob.store(value);
+    bump_launch_epoch();
+}
+
+// A binding supplies its rows and the optional verify descriptor. Absolute
+// positions are dynamic data. State-bank selection, segment boundaries, and
+// same-slot adjacency can change the recorded program and belong in the key.
+template <std::size_t Capacity>
+class SpecLayoutKey {
+public:
+    template <class Row, class Verify>
+    void bind(std::span<const Row> rows, const Verify* verify) {
+        const bool segmented = verify && verify->seg && verify->nseg > 1U;
+        size_ = segmented ? verify->nseg : (verify ? 1U : rows.size());
+        if (size_ > Capacity) throw std::invalid_argument("forward layout exceeds graph capacity");
+        if (segmented) {
+            for (std::size_t i = 0; i < size_; ++i) {
+                const auto& segment = verify->seg[i];
+                entries_[i] = {segment.slot, segment.n_rep, segment.cur, segment.row0, segment.n};
+            }
+        } else if (verify) {
+            entries_[0] = {verify->slot, verify->n_rep, verify->cur, 0U, static_cast<unsigned>(rows.size())};
+        } else {
+            for (std::size_t i = 0; i < size_; ++i) {
+                const bool adjacent = i != 0U && rows[i].slot == rows[i - 1U].slot &&
+                    rows[i].pos > rows[i - 1U].pos && rows[i].pos - rows[i - 1U].pos == 1U;
+                entries_[i] = {rows[i].slot, 0U, 0U, 0U, adjacent ? 1U : 0U};
+            }
+        }
+    }
+
+    [[nodiscard]] bool operator==(const SpecLayoutKey& other) const {
+        return size_ == other.size_ && std::equal(entries_.data(), entries_.data() + size_, other.entries_.data());
+    }
+
+private:
+    struct Entry {
+        std::uint32_t slot;
+        unsigned replay, bank, first, rows;
+        bool operator==(const Entry&) const = default;
+    };
+    std::array<Entry, Capacity> entries_{};
+    std::size_t size_ = 0U;
+};
 
 // A binding with batch-dependent arithmetic can use exact physical widths.
 [[nodiscard]] constexpr std::uint32_t forward_graph_width(std::uint32_t rows, std::uint32_t capacity,
@@ -29,10 +96,8 @@ namespace strix::serve {
 #include "strix/device/runtime.hpp"
 #include "strix/exec/width_graph_lru.hpp"
 
-#include <cstddef>
 #include <memory>
 #include <new>
-#include <stdexcept>
 #include <type_traits>
 #include <utility>
 
@@ -43,6 +108,13 @@ namespace strix::serve {
 #endif
 
 namespace strix::serve {
+
+[[nodiscard]] inline bool stream_recording_forward(device::native::Stream stream) {
+    if (!stream) return false;
+    STRIX_FORWARD_GRAPH_RT(StreamCaptureStatus) state{};
+    device::native::check(STRIX_FORWARD_GRAPH_RT(StreamIsCapturing)(stream, &state), "query forward capture");
+    return state != STRIX_FORWARD_GRAPH_RT(StreamCaptureStatusNone);
+}
 
 class ForwardGraph {
 public:

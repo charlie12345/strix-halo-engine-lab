@@ -722,13 +722,12 @@ struct Engine::Impl {
             bool operator==(const Shape&) const = default;
         };
         Shape shape;
-        unsigned windows = 0, tiles = 0;
-        std::array<SpecSeg, exec::kCohortTableMaxRows> layout{};
+        unsigned tiles = 0;
+        ::strix::serve::SpecLayoutKey<exec::kCohortTableMaxRows> layout{};
         std::array<AttnPath::PairGraphShape, exec::kCohortTableMaxRows> attention{};
 
         bool operator==(const PairGraphBinding& other) const {
-            return shape == other.shape && windows == other.windows && tiles == other.tiles &&
-                   std::equal(layout.data(), layout.data() + windows, other.layout.data()) &&
+            return shape == other.shape && layout == other.layout && tiles == other.tiles &&
                    std::equal(attention.data(), attention.data() + tiles, other.attention.data());
         }
     };
@@ -2612,14 +2611,7 @@ struct Engine::Impl {
             else valid_shape = false;
         });
         if (!valid_shape) return false;
-        if (spec && spec->seg && spec->nseg > 1U) {
-            std::copy_n(spec->seg, spec->nseg, key.layout.begin());
-            key.windows = spec->nseg;
-        } else if (spec) {
-            key.layout[key.windows++] = {spec->slot, spec->n_rep, spec->cur, 0U, width};
-        } else {
-            for (const auto& row : rows) key.layout[key.windows++].slot = row.slot;
-        }
+        key.layout.bind(rows, spec);
         const unsigned reductions = 2U * layers_count;
         const unsigned messages = reductions * exchange.reduction_messages(width) + 1U;
         const auto captures_before = pair_graphs.instantiations();

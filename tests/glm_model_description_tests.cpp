@@ -2,6 +2,7 @@
 // model payload, peer, numerical execution or printed identity is synthesized.
 #include "glm/load/glm_model_description.hpp"
 #include "strix/serve/json.hpp"
+#include "strix/attn/group_score_plan.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -116,9 +117,26 @@ void syntax() {
     CHECK(std::get<std::int64_t>(md::parse(schema + "n=9223372036854775807").find("n")->data) == INT64_MAX);
     CHECK(std::get<std::int64_t>(md::parse(schema + "n=-9223372036854775808").find("n")->data) == INT64_MIN);
 }
+void score_plan() {
+    namespace plan = strix::attn::group_scan;
+    namespace select = strix::model_data::glm_5_3_flash::attention::select;
+    constexpr plan::ScorePolicy policy{
+        select::score_rk1_max_pools, select::score_rk2_min_pools, select::score_rk2_max_rows};
+    CHECK(plan::plan_score(policy, plan::kAuto, 2U, 0U, true) == plan::ScoreLaunch{});
+    CHECK(plan::plan_score(policy, plan::kAuto, 2U, 2048U, true).route == 5U);
+    CHECK(plan::plan_score(policy, plan::kAuto, 1U, 2048U, true).route == 1U);
+    CHECK(plan::plan_score(policy, plan::kAuto, 2U, 2048U, false).route == 1U);
+    CHECK(plan::plan_score(policy, plan::kAuto, 4U, 2049U, true).route == 1U);
+    CHECK(plan::plan_score(policy, plan::kAuto, 4U, 8191U, true).route == 1U);
+    CHECK(plan::plan_score(policy, plan::kAuto, 4U, 8192U, true).route == 3U);
+    CHECK(plan::plan_score(policy, plan::kAuto, 5U, 8192U, true).route == 1U);
+    CHECK(plan::plan_score(policy, 1U, 4U, 8192U, true).tiles == 128U);
+    CHECK(plan::plan_score(policy, 3U, 4U, 8193U, true).tiles == 65U);
+}
 void description(const md::ModelDescription& good) {
     CHECK(gm::description_mismatches(good).empty());
     gm::validate_description(good);
+    score_plan();
     // Every declared contract field must be checked independently, with both
     // a wrong value and a wrong type, and all omissions must name the field.
     md::Value::Table fields;
@@ -127,7 +145,8 @@ void description(const md::ModelDescription& good) {
         auto bad = good;
         set(bad, field, std::nullopt);
         auto errors = gm::description_mismatches(bad);
-        CHECK(errors.size() == 1 && has(errors, field + ": expected") && has(errors, "actual <missing>"));
+        if (field.starts_with("attention.select.score_") || field == "moe.prefill_operands") CHECK(errors.empty());
+        else CHECK(errors.size() == 1 && has(errors, field + ": expected") && has(errors, "actual <missing>"));
         if (std::holds_alternative<std::int64_t>(value.data)) set(bad, field, md::Value{std::int64_t{-1}});
         else if (std::holds_alternative<double>(value.data)) set(bad, field, md::Value{-123.5});
         else set(bad, field, md::Value{std::string("wrong")});

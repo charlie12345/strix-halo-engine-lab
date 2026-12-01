@@ -8,6 +8,8 @@
 #include "strix/pinned_host.hpp"
 #include "glm/engine/glm_pack.hpp"
 #include "strix/glm/engine.hpp"
+#include "strix/exec/linear_workspace.hpp"
+#include "strix/serve/forward_graphs.hpp"
 
 #include <hip/hip_runtime.h>
 #include <strix_trellis.h>
@@ -66,7 +68,7 @@ public:
         (void)hipDeviceSynchronize();
         for (auto w : all_) (void)strix_weights_destroy(w);
         for (void* p : arenas_) (void)hipFree(p);
-        if (ws_) (void)hipFree(ws_);
+        if (workspace_.data()) (void)hipFree(workspace_.data());
         release_staging();
         (void)strix_context_destroy(ctx_);
     }
@@ -234,7 +236,7 @@ public:
     }
     // Capture can decline a cold shape. Eager execution then grows the same
     // workspace before any executable is allowed to reference the new image.
-    void recording_forward(bool on) noexcept { recording_forward_ = on; }
+    void recording_forward(bool active) noexcept { workspace_.recording(active); }
     void run(const Linear& l, const float* in, float* out, unsigned rows, hipStream_t s) const override {
         if (rows == 0) return;
         strix_matmul_desc d{};
@@ -253,32 +255,27 @@ public:
             if (seen.insert({rows_of(l), cols_of(l), rows}).second)
                 std::fprintf(stderr, "ws-guard: N %llu K %llu rows %u workspace %llu B (allocated %llu)\n",
                              static_cast<unsigned long long>(rows_of(l)), static_cast<unsigned long long>(cols_of(l)), rows,
-                             static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(ws_bytes_));
+                             static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(workspace_.bytes()));
         }
-        if (bytes > ws_bytes_) {
-            if (recording_forward_) throw std::runtime_error("glm forward graph needs a larger linear workspace");
-            hip_ok(hipDeviceSynchronize(), "sync");
-            if (ws_) hip_ok(hipFree(ws_), "free");
-            hip_ok(hipMalloc(&ws_, bytes + (guard ? kGuard : 0)), "workspace");
-            alloc_log(ws_, bytes + (guard ? kGuard : 0), "strix workspace");
-            ws_bytes_ = bytes;
-            ++ws_generation_;
-            if (guard) hip_ok(hipMemset(static_cast<char*>(ws_) + bytes, 0xA5, kGuard), "guard");
+        if (bytes > workspace_.bytes()) {
+            grow_workspace(bytes, guard ? kGuard : 0U, s);
+            alloc_log(workspace_.data(), bytes + (guard ? kGuard : 0U), "strix workspace");
+            if (guard) hip_ok(hipMemset(static_cast<char*>(workspace_.data()) + bytes, 0xA5, kGuard), "guard");
         }
-        d.workspace = bytes ? ws_ : nullptr;
-        d.workspace_bytes = bytes ? ws_bytes_ : 0;
+        d.workspace = bytes ? workspace_.data() : nullptr;
+        d.workspace_bytes = bytes ? workspace_.bytes() : 0;
         strix_stream st = st_;
         st.hip_stream = s;
         lib_ok(rows <= 8 ? strix_gemv(ctx_, &d, &st) : strix_gemm(ctx_, &d, &st), rows <= 8 ? "gemv" : "gemm");
-        if (guard && ws_) {
+        if (guard && workspace_.data()) {
             hip_ok(hipStreamSynchronize(s), "guard sync");
             std::vector<std::uint8_t> g(kGuard);
-            hip_ok(hipMemcpy(g.data(), static_cast<char*>(ws_) + ws_bytes_, kGuard, hipMemcpyDeviceToHost), "guard read");
+            hip_ok(hipMemcpy(g.data(), static_cast<char*>(workspace_.data()) + workspace_.bytes(), kGuard, hipMemcpyDeviceToHost), "guard read");
             for (std::uint64_t i = 0; i < kGuard; ++i)
                 if (g[i] != 0xA5) {
                     std::fprintf(stderr, "ws-guard: OVERRUN at workspace + %llu (+%llu past %llu B): N %llu K %llu rows %u\n",
-                                 static_cast<unsigned long long>(ws_bytes_ + i), static_cast<unsigned long long>(i),
-                                 static_cast<unsigned long long>(ws_bytes_), static_cast<unsigned long long>(rows_of(l)),
+                                 static_cast<unsigned long long>(workspace_.bytes() + i), static_cast<unsigned long long>(i),
+                                 static_cast<unsigned long long>(workspace_.bytes()), static_cast<unsigned long long>(rows_of(l)),
                                  static_cast<unsigned long long>(cols_of(l)), rows);
                     throw std::runtime_error("strix workspace overrun");
                 }
@@ -318,23 +315,12 @@ public:
     // (unified memory on gfx1151) while the current buffer still exists (the transient peak); MemAvailable unreadable
     // refuses too. On any failure the current workspace stays as it was.
     void reserve(std::uint64_t bytes, std::uint64_t margin) const {
-        if (bytes <= ws_bytes_) return;
-        hip_ok(hipDeviceSynchronize(), "sync");
-        admit(bytes, margin, "workspace reserve");
-        void* fresh = nullptr;
-        hip_ok(hipMalloc(&fresh, bytes), "workspace reserve");
-        if (ws_) {
-            const hipError_t e = hipFree(ws_);
-            if (e != hipSuccess) {
-                (void)hipFree(fresh);
-                hip_ok(e, "free");
-            }
-        }
-        ws_ = fresh;
-        ws_bytes_ = bytes;
-        ++ws_generation_;
+        workspace_.grow(bytes, exec::LinearWorkspace::Replacement::allocate_first, [&] {
+            hip_ok(hipDeviceSynchronize(), "sync");
+            admit(bytes, margin, "workspace reserve");
+        }, [&] { return allocate_workspace(bytes, "workspace reserve"); }, release_workspace);
     }
-    [[nodiscard]] std::uint64_t workspace_generation() const noexcept override { return ws_generation_; }
+    [[nodiscard]] std::uint64_t workspace_generation() const noexcept override { return workspace_.generation(); }
     void reserve(std::uint64_t bytes) const override { reserve(bytes, 0); }
     // Largest strix_matmul_workspace_bytes of any prepared linear at 1..rows rows (the GEMV calls of decode, of the
     // gemv-mode prefill and of the head), computed once per rows value (host-only queries).
@@ -384,15 +370,9 @@ public:
         d.output.rank = 2;
         std::uint64_t bytes = 0;
         lib_ok(strix_gemm_pinned_workspace_bytes(ctx_, &d, splits, &bytes), "pinned workspace");
-        if (bytes > ws_bytes_) {
-            hip_ok(hipDeviceSynchronize(), "sync");
-            if (ws_) hip_ok(hipFree(ws_), "free");
-            hip_ok(hipMalloc(&ws_, bytes), "workspace");
-            ws_bytes_ = bytes;
-            ++ws_generation_;
-        }
-        d.workspace = bytes ? ws_ : nullptr;
-        d.workspace_bytes = bytes ? ws_bytes_ : 0;
+        grow_workspace(bytes, 0U, s);
+        d.workspace = bytes ? workspace_.data() : nullptr;
+        d.workspace_bytes = bytes ? workspace_.bytes() : 0;
         strix_stream st = st_;
         st.hip_stream = s;
         lib_ok(strix_gemm_pinned(ctx_, &d, splits, &st), "gemm_pinned");
@@ -595,14 +575,25 @@ private:
         t.strides[0] = width;
         t.strides[1] = 1;
     }
+    static void* allocate_workspace(std::uint64_t bytes, const char* what) {
+        void* data = nullptr;
+        hip_ok(hipMalloc(&data, bytes), what);
+        return data;
+    }
+    static void release_workspace(void* data) { hip_ok(hipFree(data), "free"); }
+    void grow_workspace(std::uint64_t bytes, std::uint64_t guard, hipStream_t stream) const {
+        workspace_.grow(bytes, exec::LinearWorkspace::Replacement::release_first, [stream] {
+            // Pair capture also uses an explicit lease; this covers standalone
+            // attention and head graphs which record directly on the stream.
+            exec::LinearWorkspace::require_eager_growth(::strix::serve::stream_recording_forward(stream));
+            hip_ok(hipDeviceSynchronize(), "sync");
+        }, [&] { return allocate_workspace(bytes + guard, "workspace"); }, release_workspace);
+    }
     PackReader& pack_;
     bool keep_raw_;
     strix_context ctx_ = nullptr;
     strix_stream st_{};
-    mutable void* ws_ = nullptr;
-    mutable std::uint64_t ws_bytes_ = 0;
-    bool recording_forward_ = false;
-    mutable std::uint64_t ws_generation_ = 0;
+    mutable exec::LinearWorkspace workspace_;
     mutable unsigned bound_rows_ = 0;
     mutable std::uint64_t bound_ = 0;
     std::uint8_t* stage_ = nullptr;

@@ -6,12 +6,15 @@
 //   the same calls in the same order and every request's ids still equal its solo run.
 #include "glm/serve/glm_cohort_decoder.hpp"
 #include "strix/dist/transport.hpp"
+#include "strix/exec/linear_workspace.hpp"
+#include "strix/serve/forward_graphs.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/replicated_cohort.hpp"
 #include "strix/serve/step_planner.hpp"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
@@ -796,8 +799,76 @@ void wide_target() {
     }
 }
 
+static void graph_binding() {
+    struct Row { unsigned slot; std::uint64_t pos; };
+    struct Segment { unsigned slot, n_rep, cur, row0, n; };
+    struct Verify { unsigned slot, n_rep, cur; const Segment* seg; unsigned nseg; };
+    const Row consecutive[] = {{2U, 8U}, {2U, 9U}};
+    const Row shifted[] = {{2U, 32U}, {2U, 33U}};
+    const Row disjoint[] = {{2U, 8U}, {2U, 10U}};
+    sv::SpecLayoutKey<4U> first, second;
+    first.bind(std::span<const Row>(consecutive), static_cast<const Verify*>(nullptr));
+    second.bind(std::span<const Row>(shifted), static_cast<const Verify*>(nullptr));
+    check(first == second, "forward layout admits dynamic absolute positions");
+    second.bind(std::span<const Row>(disjoint), static_cast<const Verify*>(nullptr));
+    check(first != second, "forward layout distinguishes the same-slot sequential kernel");
+    Segment segments[] = {{0U, 1U, 0U, 0U, 1U}, {2U, 1U, 1U, 1U, 1U}};
+    const Verify verify{0U, 0U, 0U, segments, 2U};
+    first.bind(std::span<const Row>(consecutive), &verify);
+    second.bind(std::span<const Row>(consecutive), &verify);
+    check(first == second, "segmented forward layout compares equal for the same replay banks");
+    segments[1].cur = 0U;
+    second.bind(std::span<const Row>(consecutive), &verify);
+    check(first != second, "segmented forward layout includes each replay bank");
+    const auto epoch = sv::launch_epoch();
+    std::atomic<unsigned> knob{0U};
+    sv::set_launch_knob(knob, 3U);
+    check(sv::launch_epoch() == epoch + 1U && knob.load() == 3U, "launch setter publishes a new graph epoch");
+}
+
+static void linear_workspace() {
+    using Workspace = strix::exec::LinearWorkspace;
+    Workspace workspace;
+    int first = 0, second = 0;
+    unsigned prepare_count = 0, release_count = 0;
+    const auto prepare = [&] { ++prepare_count; };
+    const auto release = [&](void*) { ++release_count; };
+    const auto poison = []() -> void* { throw std::runtime_error("allocator failure"); };
+    workspace.grow(32U, Workspace::Replacement::release_first, prepare, [&] { return &first; }, release);
+    workspace.recording(true);
+    workspace.grow(32U, Workspace::Replacement::release_first, prepare, poison, release);
+    bool refused = false;
+    try {
+        workspace.grow(64U, Workspace::Replacement::release_first, prepare, poison, release);
+    } catch (const std::runtime_error&) {
+        refused = true;
+    }
+    workspace.recording(false);
+    check(refused && prepare_count == 1U && release_count == 0U && workspace.generation() == 1U,
+          "workspace refuses even to prepare graph-time growth");
+    try {
+        workspace.grow(64U, Workspace::Replacement::allocate_first, prepare, poison, release);
+        check(false, "failed workspace reservation propagates");
+    } catch (const std::runtime_error&) {
+        check(workspace.data() == &first && workspace.bytes() == 32U && workspace.generation() == 1U,
+              "failed reservation retains the original image");
+    }
+    try {
+        workspace.grow(64U, Workspace::Replacement::release_first, prepare, poison, release);
+        check(false, "failed workspace growth propagates");
+    } catch (const std::runtime_error&) {
+        check(workspace.data() == nullptr && workspace.bytes() == 0U && workspace.generation() == 2U,
+              "failed eager growth invalidates the released image");
+    }
+    workspace.grow(64U, Workspace::Replacement::release_first, prepare, [&] { return &second; }, release);
+    check(workspace.data() == &second && workspace.bytes() == 64U && workspace.generation() == 3U && release_count == 1U,
+          "retry publishes the new image and its generation");
+}
+
 int main() {
     try {
+        graph_binding();
+        linear_workspace();
         wide_target();
         run_pacing();
         run_sampled_pair(1U, strix::SampledAcceptance::coupled);

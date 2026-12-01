@@ -43,6 +43,9 @@ inline constexpr std::int64_t head_dim = 128;
 inline constexpr std::int64_t heads = 32;
 inline constexpr std::int64_t pool = 4;
 inline constexpr std::int64_t pools = 512;
+inline constexpr std::int64_t score_rk1_max_pools = 2048;
+inline constexpr std::int64_t score_rk2_max_rows = 4;
+inline constexpr std::int64_t score_rk2_min_pools = 8192;
 inline constexpr std::int64_t top_k = 2048;
 } // namespace select
 } // namespace attention

@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <span>
 #include <stdexcept>
@@ -44,6 +45,7 @@ public:
 
     void set_drafting(bool enabled) { drafting_ = enabled; }
     void set_round_drafts(bool enabled) { round_drafts_ = enabled; }  // false = each lane drafts on its own
+    void set_round_verify_rows(std::uint32_t rows) { round_verify_rows_ = rows; }
     [[nodiscard]] bool on() const { return drafting_ && e_.has_mtp(); }
 
     // Rows `row` .. of a forward's output (hidden rows shifted; every other field as the forward left it).
@@ -112,6 +114,16 @@ public:
         chains_.clear();
         slots_round_.clear();
         depth_.clear();
+        // This is an upper bound on proposals before the measured shared row
+        // planner buys a prefix. A chain round still offers one depth across
+        // every eligible lane when the spare target rows are scarce.
+        const bool bounded = round_verify_rows_ != 0U && !lanes.empty();
+        auto depth_cap = std::numeric_limits<std::uint32_t>::max();
+        if (bounded) {
+            const auto peers = static_cast<std::uint32_t>(lanes.size());
+            const auto spare = round_verify_rows_ > peers ? round_verify_rows_ - peers : 0U;
+            depth_cap = std::max(1U, spare / peers + (spare % peers != 0U ? 1U : 0U));
+        }
         for (const auto& p : lanes) {
             auto* const draft = p.lane < drafts_.size() ? drafts_[p.lane].get() : nullptr;
             if (!draft || p.room == 0U) continue;
@@ -119,14 +131,19 @@ public:
             if (!draft->ready()) continue;
             chains_.push_back(&draft->chain());
             slots_round_.push_back(p.lane);
-            depth_.push_back(p.room);
+            depth_.push_back(std::min(p.room, depth_cap));
         }
-        if (!round_drafts_ || chains_.size() < 2U) return;
-        out_.resize(chains_.size());
-        if (!Chain::draft_round(e_, chains_, slots_round_, depth_, out_, d_.bounded_depth_passes)) return;
+        bool batched = false;
+        if (round_drafts_ && chains_.size() >= 2U) {
+            out_.resize(chains_.size());
+            batched = Chain::draft_round(e_, chains_, slots_round_, depth_, out_, d_.bounded_depth_passes);
+        }
+        if (!batched && !bounded) return;
         for (std::size_t i = 0; i < chains_.size(); ++i) {
-            auto& h = round_[slots_round_[i]];
-            h.ids.swap(out_[i]);
+            const auto slot = slots_round_[i];
+            auto& h = round_[slot];
+            if (batched) h.ids.swap(out_[i]);
+            else drafts_[slot]->draft({}, depth_[i], h.ids);
             h.held = true;
         }
     }
@@ -207,6 +224,7 @@ private:
     std::vector<Staged> staged_;
     std::vector<std::uint32_t> ids_, top_;
     bool drafting_ = true, round_drafts_ = true;
+    std::uint32_t round_verify_rows_ = 0U;
     std::vector<Held> round_;
     std::vector<Chain*> chains_;
     std::vector<std::uint32_t> slots_round_, depth_;

@@ -247,10 +247,9 @@ void serve_pair(const Options& options) {
     const auto peer = sv::agree_pair_cohort(backend, *link, hello);
 
     const auto wide_rows = static_cast<std::uint32_t>(std::min(hello.offers[0], peer.offers[0]));
-    const auto passes = sv::packed_short_prompt_passes(rows, rows, wide_rows, options.prompt_groups.groups(),
-                                                       options.mixed, {1U, 0U});
-    const auto group_rows = passes.group_rows;
-    backend.set_prompt_passes(passes);
+    const auto grouping = sv::bind_pair_packed_prompts(backend, *link, options.prompt_groups,
+        sv::packed_short_prompt_passes(rows, rows, wide_rows, true, options.mixed, {1U, 0U}));
+    const auto group_rows = backend.prompt_group_capacity().burst_rows;
     sv::ReplicaOptions replica;
     replica.collective_reads = true;
     if (rank != 0U) {
@@ -262,7 +261,7 @@ void serve_pair(const Options& options) {
     config.prompt_slice = rows;
     config.prompt_slice_decoding = rows;
     config.prompt_share = 0;
-    config.prompt_group = options.prompt_groups;
+    config.prompt_group = grouping;
     config.burst_admission = group_rows != 0U;
     config.forward_prompts = options.mixed;
     config.context_draft = !spec.speculation_off;

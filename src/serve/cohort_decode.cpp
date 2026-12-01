@@ -750,7 +750,8 @@ void CohortDecoder::admit() {
             }
         }
         if ((!lane->sampler || lane->sampled_drafts) && (!lazy_draft || token_limit(lane->request) > 1U) &&
-            (config_.context_draft || backend_.device_drafts() || lane->sampled_drafts)) {
+            (config_.context_draft || backend_.device_drafts() || lane->sampled_drafts ||
+             (config_.dynamic_draft_depth && config_.lane_speculation.batch_verify))) {
             if (config_.context_draft) {
                 lane->drafter = std::make_unique<MtpContextDraft>(config_.draft);
                 if (!lazy_draft) lane->index_draft_prompt();
@@ -1879,16 +1880,25 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     const bool cap_round_proposals = drafts_on_device && backend_.proposes_in_round() &&
         (price_mixed || (co_forward && config_.unified_token_budget));
     const bool dynamic_depth = config_.dynamic_draft_depth && !uniform && draft_cap != 0U &&
-        !config_.verify_first_device_draft && backend_.max_batch_verify_rows() > 1U &&
+        backend_.max_batch_verify_rows() > 1U &&
         (drafts_on_device || block_offers) &&
         std::ranges::all_of(run, [](const Lane* lane) { return !lane->sampler || lane->sampler->coupled(); });
     const auto base_row_cost = fitted_cost(sums_, config_, width);
+    const auto mixed_row_cost = [&](double proposal_ms) {
+        const auto verify_prices = mixed_costs ? std::span<const double>(mixed_costs->verify_ms)
+                                              : std::span<const double>{};
+        const double plain_ms = n <= verify_prices.size() && verify_prices[n - 1U] > 0.0
+            ? verify_prices[n - 1U]
+            : base_row_cost.fixed_ms + (base_row_cost.row_ms + base_row_cost.lane_ms) * static_cast<double>(n);
+        const double row_ms = mixed_costs && mixed_costs->row_ms >= 0.0 ? mixed_costs->row_ms
+            : config_.prior.row_ms + config_.prior.draft_row_ms;
+        return CycleCost{plain_ms, 0.0, 0.0, row_ms, proposal_ms + config_.prior.draft_fixed_ms, verify_prices};
+    };
     if (dynamic_depth) {
         auto& lanes = round.proposal_depth_lanes;
         lanes.clear();
         for (const Lane* lane : run) lanes.push_back({lane->tried, lane->kept, lane->last_draft_depth});
-        auto cost = base_row_cost;
-        if (mixed_costs) cost.measured_verify_ms = mixed_costs->verify_ms;
+        const auto cost = price_mixed ? mixed_row_cost(0.0) : base_row_cost;
         round.proposal_depth.plan(rooms, lanes, spare, decode_passes_, cost, config_.accept_prior, config_.accept_weight);
     } else if (adaptive || batch_speculate || cap_round_proposals) {
         spec::cap_round_proposal_rooms(rooms, round.bounded_rooms, spare, decode_passes_ % n);
@@ -2059,26 +2069,15 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     }
     RowLimits row_limits;
     row_limits.rows_per_forward = verify_budget;
-    if (!adaptive && config_.verify_first_device_draft && row_limits.rows_per_forward / 2U >= n) {
+    if (!adaptive && !dynamic_depth && config_.verify_first_device_draft && row_limits.rows_per_forward / 2U >= n) {
         for (std::size_t k = 0; k < n; ++k)
             if (round.decode[k].device_rows != 0U && demands[k].max_rows > 1U) demands[k].min_rows = 2U;
     }
     row_limits.uniform_windows = uniform;
     row_limits.drain = waiting_.empty() && external_queued == 0U;
     const double proposal_ms = price_mixed ? now_ms() - proposal_begin_ms : 0.0;
-    auto row_cost = base_row_cost;
-    if (price_mixed) {
-        // Price the selected prefix against a plain round. Proposal work is charged once, even if the chosen
-        // prefix uses proposals from only one lane. Unknown widths use the
-        // observed marginal row cost, or the configured prior on a cold band.
-        const auto verify_prices = mixed_costs ? std::span<const double>(mixed_costs->verify_ms)
-                                              : std::span<const double>{};
-        const double plain_ms = n <= verify_prices.size() && verify_prices[n - 1U] > 0.0
-            ? verify_prices[n - 1U] : row_cost.fixed_ms + (row_cost.row_ms + row_cost.lane_ms) * static_cast<double>(n);
-        const double mixed_row_ms = mixed_costs && mixed_costs->row_ms >= 0.0 ? mixed_costs->row_ms
-            : config_.prior.row_ms + config_.prior.draft_row_ms;
-        row_cost = {plain_ms, 0.0, 0.0, mixed_row_ms, proposal_ms + config_.prior.draft_fixed_ms, verify_prices};
-    }
+    // Let pricing see the measured proposal cost once there is an actual offer.
+    const auto row_cost = price_mixed ? mixed_row_cost(proposal_ms) : base_row_cost;
     const auto plan_begin = stamp();
     const RowPlan& rp = round.row_planner.plan(demands, row_cost, row_limits, config_.accept_prior);
     const auto plan_end = stamp();
@@ -2557,11 +2556,10 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         // kept histogram: verified draft rows up to the first rejection; an offer the plan did not buy still tells
         // whether its first row was the target's next token
         const std::uint32_t delivered = groups[k].rows - 1U, hits = keep[k] - 1U;
-        l.last_draft_depth = delivered;
         if (!l.tried.empty()) {
             const auto observe = [&](std::uint32_t depth, bool accepted) {
                 if (dynamic_depth) {
-                    observe_proposal_depth(l.tried[depth], l.kept[depth], accepted);
+                    observe_proposal_depth(l.tried[depth], l.kept[depth], accepted, l.last_draft_depth == 0U);
                 } else {
                     ++l.tried[depth];
                     l.kept[depth] += accepted ? 1.0 : 0.0;
@@ -2571,6 +2569,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
             if (hits < delivered) observe(hits, false);
             if (delivered == 0 && !picked.drafts.empty()) observe(0U, picked.drafts[0] == emitted[0]);
         }
+        l.last_draft_depth = delivered;
         l.result.steps += 1;
         l.result.drafted += groups[k].rows - 1U;
         l.result.accepted += keep[k] - 1U;

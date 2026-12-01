@@ -23,8 +23,11 @@ struct ProposalDepthLane {
 
 // Each lane's acceptance is conditional on reaching that depth. Keep the
 // history responsive to changes in the request without aging unobserved tails.
-inline void observe_proposal_depth(double& tried, double& kept, bool accepted) noexcept {
-    if (tried >= 16.0) {
+inline void observe_proposal_depth(double& tried, double& kept, bool accepted, bool after_plain) noexcept {
+    if (after_plain && accepted && tried > 1.0) {
+        kept /= tried;
+        tried = 1.0;
+    } else if (tried >= 16.0) {
         tried *= 0.5;
         kept *= 0.5;
     }
@@ -48,7 +51,9 @@ public:
         const auto probe = (round / cadence) % rooms.size();
         const auto weight = std::max(1.0, prior_weight);
         std::size_t offset = 0;
-        for (std::size_t i = 0; i < rooms.size(); ++i) {
+        auto unreserved = spare;
+        for (std::size_t at = 0; at < rooms.size(); ++at) {
+            const auto i = (probe + at) % rooms.size();
             const auto room = rooms[i];
             const auto& lane = lanes[i];
             auto probs = std::span(probabilities_).subspan(offset, std::size_t{room} + 1U);
@@ -61,10 +66,13 @@ public:
             offset += probs.size();
             // A rotating probe buys the next unmeasured prefix when the
             // current estimates would otherwise keep a lane shallow.
-            const auto min = i == probe && round % cadence == 0U
-                ? 1U + std::min({room, spare, lane.last_depth + 1U}) : 1U;
+            const auto retry = i == probe && round % cadence == 0U ? lane.last_depth + 1U : 0U;
+            // Give cold lanes a short warm-up while their first draft succeeds.
+            const bool warm = !lane.tried.empty() && lane.tried[0] < 4.0 && lane.tried[0] == lane.kept[0];
+            const auto required = std::min({room, unreserved, std::max(retry, warm ? 1U : 0U)});
+            unreserved -= required;
             demands_[i] = {.lane = static_cast<std::uint32_t>(i), .remaining_tokens = room + 1U,
-                .min_rows = min, .max_rows = room + 1U, .accept = probs};
+                .min_rows = required + 1U, .max_rows = room + 1U, .accept = probs};
         }
         RowLimits limits;
         limits.rows_per_forward = static_cast<std::uint32_t>(rooms.size()) + spare;

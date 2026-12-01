@@ -453,6 +453,8 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config) : back
         config_.prompt_group.route_lookahead, 0U, 64U);
     // Each running lane holds one certain row in the logical round.
     config_.unified_token_budget = unified_token_budget_enabled(config_.unified_token_budget);
+    mixed_prompt_admission_ = config_.unified_token_budget &&
+        envcfg::flag("STRIX_SERVE_MIXED_PROMPT_ADMISSION", true, EnvFlagMatch::exact);
     config_.adaptive_prefill = config_.unified_token_budget && config_.adaptive_prefill &&
         envcfg::flag("STRIX_SERVE_ADAPTIVE_PREFILL", true, EnvFlagMatch::exact);
     const auto limits = resolve_cohort_step_limits(config_.unified_token_budget,
@@ -1188,21 +1190,38 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     const auto mixed_budget = std::min(fwd.co_forward_rows, step_token_cap);
     const bool chunked_capable = fwd.enabled() && mixed_budget != 0U;
     const auto active_lanes = chunked_capable ? live() : 0U;
-    // Keep an indivisible prefix checkpoint or a different numerical route on the existing
-    // scheduler. Falling back for that step also guarantees that the ineligible prompt advances.
+    const auto mixed_prompt_eligible = [&](const Lane& lane) {
+        return (!mixed_prompt_admission_ || lane.riding || lane.prompt_read == lane.prompt_start) &&
+            !lane.needs_prefix_checkpoint() && lane.prompt_left() <= fwd.prompt_rows &&
+            backend_.co_forward_prompt_eligible({lane.request.prompt.size(), lane.result.weight_extent, false,
+                                                 active_lanes});
+    };
     const bool finishing_mixed_prompt = config_.unified_token_budget && active_lanes == 1U &&
         std::ranges::any_of(lanes_, [](const auto& lane) { return lane && lane->riding && lane->prompt_left() != 0U; });
-    const bool chunked_step = chunked_capable && (active_lanes > 1U || finishing_mixed_prompt) &&
-        active_lanes <= mixed_budget && (fwd.members == 0U || active_lanes <= fwd.members) &&
-        !backend_.live_decode_weight_routes() && config_.prompt_gap_ms == 0.0 && config_.lane_home == nullptr &&
-        std::ranges::all_of(lanes_, [&](const auto& lane) {
-            if (!lane || lane->prompt_left() == 0U) return true;
-            return !lane->needs_prefix_checkpoint() && lane->prompt_left() <= fwd.prompt_rows &&
-                backend_.co_forward_prompt_eligible({lane->request.prompt.size(), lane->result.weight_extent, false,
-                                                     active_lanes});
-        });
+    bool chunked_step = chunked_capable && (active_lanes > 1U || finishing_mixed_prompt) &&
+        !backend_.live_decode_weight_routes() && config_.prompt_gap_ms == 0.0 && config_.lane_home == nullptr;
+    bool mixed_full = false;
+    if (chunked_step && mixed_prompt_admission_) {
+        const auto decoders = static_cast<std::size_t>(std::ranges::count_if(lanes_, [](const auto& lane) {
+            return lane && lane->prompt_left() == 0U;
+        }));
+        mixed_full = decoders >= mixed_budget || (fwd.members != 0U && decoders >= fwd.members);
+        chunked_step = !mixed_full;
+    } else if (chunked_step) {
+        chunked_step = active_lanes <= mixed_budget && (fwd.members == 0U || active_lanes <= fwd.members) &&
+            std::ranges::all_of(lanes_, [&](const auto& lane) {
+                return !lane || lane->prompt_left() == 0U || mixed_prompt_eligible(*lane);
+            });
+    }
     auto& ride = round.ride;
     ride.assign(lanes_.size(), 0);
+    if (mixed_full) {
+        for (std::size_t i = 0; i < lanes_.size(); ++i) {
+            const auto& lane = lanes_[i];
+            if (lane && lane->riding && lane->prompt_left() != 0U && mixed_prompt_eligible(*lane))
+                ride[i] = 1U;
+        }
+    }
     bool any_ride = false;
     if (fwd.enabled() && !chunked_capable) {
         const bool decoder_live = std::any_of(lanes_.begin(), lanes_.end(), [](const auto& l) { return l && l->prompt_left() == 0; });
@@ -1230,7 +1249,10 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         s.prompt_remaining = l->prompt_left();
         s.order = l->order;
         s.overtakes = l->overtakes;
-        if (s.prompt && chunked_step) s.max_prompt_rows = fwd.piece(l->prompt_read == 0U);
+        if (s.prompt && chunked_step) {
+            s.max_prompt_rows = fwd.piece(l->prompt_read == 0U);
+            s.eligible = !mixed_prompt_admission_ || mixed_prompt_eligible(*l);
+        }
         step_lanes.push_back(s);
     }
     // Regime: with a decoding lane the prompt grant is the decoding slice (prompt_slice_decoding), else the full slice.
@@ -1269,10 +1291,11 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     // Keep progress under sustained draft demand. The first grant is provisional:
     // only one prompt row is reserved before buying drafts. The forward's actual
     // prompt chunks are selected after the verify widths are known.
-    const bool fill_after_verify = config_.unified_token_budget && chunked_step &&
+    bool fill_after_verify = config_.unified_token_budget && chunked_step &&
         (fwd.decode_windows || fwd.unified_verify_rows != 0U) &&
         std::ranges::any_of(step_lanes, [](const StepLane& lane) { return !lane.prompt; });
     limits.adaptive_prefill = config_.adaptive_prefill;
+    if (mixed_prompt_admission_) limits.members_per_forward = fwd.members != 0U ? fwd.members : active_lanes;
     limits.prompt_row_budget = fill_after_verify ? 1U : fwd.rows;
     if (!chunked_step) limits.prompt_units = units;
     limits.prompt_share = config_.prompt_share;
@@ -1280,6 +1303,23 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     limits.prompt_order = config_.prompt_order;
     auto& plan = round.plan;
     planner_.plan(step_lanes, limits, plan);
+    if (mixed_prompt_admission_ && chunked_step && plan.prompt.empty() &&
+        std::ranges::any_of(step_lanes, &StepLane::prompt)) {
+        // Aged or exclusively separate prompts get a normal prefill unit.
+        // Leave already-started mixed prompts on their established route.
+        chunked_step = fill_after_verify = limits.co_forward = false;
+        limits.prompt_units = units;
+        std::erase_if(step_lanes, [&](const StepLane& entry) {
+            if (!entry.prompt || !entry.eligible || !lanes_[entry.lane]->riding) return false;
+            ride[entry.lane] = 1U;  // also excludes the lane from a standalone prefill group
+            return true;
+        });
+        for (auto& entry : step_lanes) {
+            entry.eligible = true;
+            entry.max_prompt_rows = 0U;
+        }
+        planner_.plan(step_lanes, limits, plan);
+    }
     if (!fill_after_verify)
         for (const auto l : plan.overtaken) ++lanes_[l]->overtakes;
     auto& riders = round.riders;
@@ -1881,10 +1921,16 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     auto verify_budget = uniform ? batch_rows : backend_rows - rider_rows;
     if (co_forward && config_.unified_token_budget) verify_budget = std::min(verify_budget, backend_.rows_per_round());
     if (co_forward && config_.unified_token_budget && fwd.unified_verify_rows != 0U) {
-        // A final prefill row needs a compact score slot too. Reserve one for
-        // each eligible prompt, so the subsequent fill cannot overflow the head.
-        const auto cap = std::max(fwd.unified_verify_rows, active_lanes);
-        verify_budget = std::min(verify_budget, cap - (active_lanes - width));
+        if (mixed_prompt_admission_) {
+            // The one-row provisional grant guarantees progress for the head.
+            // Reserve a score only if that grant would complete its prompt.
+            const auto terminal = riders.front().final ? 1U : 0U;
+            const auto safe = std::max(fwd.unified_verify_rows, width + terminal);
+            verify_budget = std::min(verify_budget, safe - terminal);
+        } else {
+            const auto cap = std::max(fwd.unified_verify_rows, active_lanes);
+            verify_budget = std::min(verify_budget, cap - (active_lanes - width));
+        }
     }
     const auto spare = verify_budget > width ? verify_budget - width : 0U;
     // The adaptive policy reserves the anchors itself and buys depth within
@@ -2218,6 +2264,8 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     if (co_forward && fill_after_verify) {
         limits.decode_rows = static_cast<std::uint32_t>(tokens.size());
         limits.prompt_row_budget = fwd.rows;
+        if (mixed_prompt_admission_ && tokens.size() > n && fwd.unified_verify_rows != 0U)
+            limits.terminal_prompts = fwd.unified_verify_rows - limits.decode_rows;
         planner_.plan(step_lanes, limits, plan);
         for (const auto l : plan.overtaken) ++lanes_[l]->overtakes;
         riders.clear();

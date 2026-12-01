@@ -54,6 +54,8 @@ struct StepLimits {
     double prompt_row_ms = 0.0;                     // prior cost of one prompt row; the observed cost replaces it
     std::uint32_t prompt_row_budget = 0;            // co_forward: sum of prompt rows (0 = all remaining rows)
     std::uint32_t decode_rows = 0;                  // co_forward: reserved verify rows (0 = one per decode lane)
+    std::uint32_t members_per_forward = 0;         // co_forward: combined member cap (0 = unlimited)
+    std::uint32_t terminal_prompts = std::numeric_limits<std::uint32_t>::max();  // compact scores left after verify
     bool adaptive_prefill = false;                 // co_forward: pace prompt grants against reserved target rows
 };
 

@@ -91,7 +91,13 @@ public:
         check(prompt <= limits_.rows, "prompt rows within the forward limit");
         const auto cap = limits_.co_forward_rows != 0U ? limits_.co_forward_rows : rows_;
         check(prompt + tokens.size() <= cap, "mixed forward within its physical row limit");
+        check(limits_.members == 0U || prompts.size() + groups.size() <= limits_.members,
+              "mixed forward within its member limit");
         check(limits_.decode_windows || groups.size() == tokens.size(), "certain-row-only mixed pass");
+        if (limits_.unified_verify_rows != 0U && tokens.size() > groups.size()) {
+            const auto finals = static_cast<std::size_t>(std::ranges::count_if(prompts, &CohortPrompt::final));
+            check(tokens.size() + finals <= limits_.unified_verify_rows, "mixed forward within its compact score limit");
+        }
         if (reject_forward) throw std::runtime_error("injected co-forward failure");
         last_mixed_verify_rows = tokens.size();
         last_mixed_decode_lanes = groups.size();
@@ -357,6 +363,63 @@ void wide_unified_token_budget(std::uint32_t sequences, std::uint32_t budget, bo
     check(results.size() == sequences, "all wide slots drain");
     for (const auto& result : results)
         check(result.error.empty() && result.ids == solo(requests.at(result.id)), "wide mixed IDs equal solo");
+}
+
+void partial_mixed_admission() {
+    MixBackend be(4U, 8U, {8U, 2U, 0U, 16U, 8U, 2U, true}, true);
+    CohortConfig cfg;
+    cfg.prompt_slice = 4U;
+    cfg.prompt_share = 0.0;
+    CohortDecoder dec(be, cfg);
+    const auto anchor = request(1U, 2U, 60U, 1U);
+    const auto separate = request(2U, 24U, 1U, 2U);
+    const auto first = request(3U, 13U, 1U, 3U);
+    const auto second = request(4U, 13U, 1U, 4U);
+    dec.submit(anchor);
+    dec.step();
+    for (const auto* q : {&separate, &first, &second}) dec.submit(*q);
+    dec.step();
+    check(be.riding_rows == 2U && be.last_mixed_decode_lanes == 1U,
+          "an oversized prompt and extra slots do not block the compatible prompt");
+    dec.run();
+    check(be.riding_rows == first.prompt.size() + second.prompt.size() &&
+          be.prompt_pass_rows == anchor.prompt.size() + separate.prompt.size(),
+          "a partial prompt continues on its original route while the older separate prompt advances");
+    const auto results = dec.take_finished();
+    check(results.size() == 4U, "the restricted mixed forward drains every lane");
+    for (const auto& result : results)
+        for (const auto* q : {&anchor, &separate, &first, &second})
+            if (q->id == result.id)
+                check(result.error.empty() && result.ids == solo(*q), "split eligibility preserves the solo IDs");
+}
+
+void mixed_terminal_score_budget() {
+    MixBackend be(4U, 12U, {12U, 12U, 0U, 4096U, 12U, 4U, true, 4U, 8U, true}, true);
+    be.offer_drafts = true;
+    CohortConfig cfg;
+    cfg.adaptive_prefill = false;
+    cfg.max_draft = 4U;
+    cfg.verify_first_device_draft = true;
+    cfg.context_draft = false;
+    cfg.prior = {10.0, 0.1, 0.1, 0.0};
+    CohortDecoder dec(be, cfg);
+    const auto anchor = request(1U, 5U, 60U, 1U);
+    const auto head = request(2U, 2U, 2U, 2U);
+    const auto tail = request(3U, 18U, 3U, 3U);
+    const auto single = request(4U, 1U, 4U, 4U);
+    dec.submit(anchor);
+    dec.step();
+    for (const auto* q : {&head, &tail, &single}) dec.submit(*q);
+    dec.step();
+    check(be.last_mixed_verify_rows > 1U && be.riding_rows != 0U,
+          "nonterminal prompt chunks leave compact scores available for drafts");
+    dec.run();
+    const auto results = dec.take_finished();
+    check(results.size() == 4U, "terminal rows make progress under sustained draft demand");
+    for (const auto& result : results)
+        for (const auto* q : {&anchor, &head, &tail, &single})
+            if (q->id == result.id)
+                check(result.error.empty() && result.ids == solo(*q), "compact score caps preserve the solo IDs");
 }
 
 void chunked_sampled_identity() {
@@ -651,6 +714,8 @@ int main() {
     chunked_sampled_identity();
     for (bool whole : {false, true}) pressure_recomputes_committed_rows(whole);
     unified_token_budget();
+    partial_mixed_admission();
+    mixed_terminal_score_budget();
     wide_unified_token_budget(64U, 512U, false);
     wide_unified_token_budget(64U, 512U, true);
     wide_unified_token_budget(128U, 1024U, false);

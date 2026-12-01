@@ -950,6 +950,7 @@ private:
 
     CohortBackend& backend_;
     CohortConfig config_;
+    bool mixed_prompt_admission_ = false;
     bool kv_preemption_ = false;
     std::uint64_t preemptions_ = 0U, recomputed_kv_rows_ = 0U;
 

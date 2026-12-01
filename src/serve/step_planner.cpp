@@ -126,12 +126,19 @@ void StepPlanner::plan(std::span<const StepLane> lanes, const StepLimits& limits
         const auto older = [&](std::size_t a, std::size_t b) {
             return lanes[a].order == lanes[b].order ? a < b : lanes[a].order < lanes[b].order;
         };
+        auto terminal = limits.terminal_prompts;
         std::size_t youngest = head_lane;
         const auto give = [&](std::size_t index) {
             const auto& lane = lanes[index];
-            if (room == 0 || !lane.eligible) return;
-            const std::uint32_t rows = lane_rows(lane, whole_forward ? room : std::min<std::uint64_t>(room, unit));
-            if (rows == 0) return;
+            if (room == 0 || !lane.eligible ||
+                (limits.members_per_forward != 0U &&
+                 out.decode_lanes.size() + out.prompt.size() >= limits.members_per_forward)) return;
+            auto rows = lane_rows(lane, whole_forward ? room : std::min<std::uint64_t>(room, unit));
+            if (rows == lane.prompt_remaining && rows != 0U) {
+                if (terminal == 0U) --rows;  // leave the score-producing row for a later step
+                else --terminal;
+            }
+            if (rows == 0U) return;
             out.prompt.push_back({lane.lane, rows});
             room -= rows;
             planned_rows_ += rows;
@@ -142,9 +149,12 @@ void StepPlanner::plan(std::span<const StepLane> lanes, const StepLimits& limits
             std::stable_sort(arrival.begin(), arrival.end(), [&](std::size_t a, std::size_t b) {
                 return ahead(lanes[a], lanes[b], limits);
             });
-            for (const auto i : arrival)
-                if (i != head_lane) give(i);
-            // Any younger grant can overtake an older prompt omitted from the batch.
+        }
+        for (const auto i : arrival)
+            if (i != head_lane) give(i);
+        // An older prompt may be outside the chosen path or lack a terminal
+        // score. Charge it for the younger grant even after the head ran.
+        if (limits.members_per_forward != 0U || limits.prompt_order == PromptOrder::longest) {
             if (!out.prompt.empty())
                 for (const auto i : arrival)
                     if (older(i, youngest) && std::ranges::none_of(out.prompt, [&](const auto& grant) {
@@ -153,8 +163,6 @@ void StepPlanner::plan(std::span<const StepLane> lanes, const StepLimits& limits
                         out.overtaken.push_back(lanes[i].lane);
             return;
         }
-        for (const auto i : arrival)
-            if (i != head_lane) give(i);
     }
     if (!out.prompt.empty())
         for (std::size_t p = 0; p < head; ++p) {

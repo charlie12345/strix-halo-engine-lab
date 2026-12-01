@@ -45,6 +45,7 @@ struct Fp8 {
 // A block contains row-major K and V for each visit. Each visit uses its own
 // offsets into the block, while visits of equal ring geometry share the table.
 inline constexpr unsigned page_rows = 128U;
+inline constexpr unsigned prefix_page_rows = 16U;
 
 STRIX_KV_GROUPED_HD constexpr unsigned physical_slot(unsigned position, unsigned ring) {
     if (ring == 0U) return position;
@@ -65,10 +66,12 @@ struct Pages {
     std::size_t key_offset{};
     std::size_t value_offset{};
     PageRun affine{};
+    unsigned block_rows = page_rows;
 
     STRIX_KV_GROUPED_HD constexpr explicit operator bool() const { return blocks != nullptr; }
+    STRIX_KV_GROUPED_HD unsigned row_index(unsigned slot) const { return slot & (block_rows - 1U); }
     STRIX_KV_GROUPED_HD std::uint8_t* block(unsigned slot) const {
-        const unsigned page = slot / page_rows;
+        const unsigned page = block_rows == prefix_page_rows ? slot / prefix_page_rows : slot / page_rows;
         const auto address = page < affine.blocks ? affine.base + std::uintptr_t{page} * affine.stride : blocks[page];
         return reinterpret_cast<std::uint8_t*>(address);
     }
@@ -77,7 +80,7 @@ struct Pages {
         return page + (value ? value_offset : key_offset) + row * stride;
     }
     STRIX_KV_GROUPED_HD std::uint8_t* row(unsigned slot, bool value, std::size_t stride) const {
-        return row_in_block(block(slot), slot % page_rows, value, stride);
+        return row_in_block(block(slot), row_index(slot), value, stride);
     }
 };
 
@@ -143,7 +146,8 @@ inline bool valid_lanes(std::span<const Lane> lanes, unsigned slots, bool wrappe
             const auto& lane = lanes[end];
             if (lane.position != std::uint64_t{position} + end - first || lane.position == UINT32_MAX ||
                 (!wrapped && lane.position >= slots) ||
-                lane.pages.key_offset != cache.key_offset || lane.pages.value_offset != cache.value_offset)
+                lane.pages.key_offset != cache.key_offset || lane.pages.value_offset != cache.value_offset ||
+                lane.pages.block_rows != cache.block_rows)
                 return false;
             ++end;
         }

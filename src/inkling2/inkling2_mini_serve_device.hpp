@@ -13,6 +13,7 @@
 #include "strix/serve/fixed_kv_cohort.hpp"
 #include "strix/serve/prefill_chunk_fallback.hpp"
 #include "strix/serve/resident_kv.hpp"
+#include "strix/serve/paged_prefix.hpp"
 #include "strix/serve/row_budget.hpp"
 #include "strix/spec/drafter_source.hpp"
 
@@ -434,7 +435,7 @@ inline MiniServeCohort make_mini_device_cohort(
     if (opt.served_cli_route && !served_route)
         std::cerr << "Inkling served_route declined: the command line's chunk " << opt.prefill_rows
                   << " rows could not keep the slot target; held-back route at chunk " << chunk_rows << " rows\n";
-    std::cerr << "kv_layout=" << (opt.kv_paged ? "paged128" : "linear") << '\n';
+    std::cerr << "kv_layout=" << serve::resident_kv_layout(cohort->paged_kv_block_rows()) << '\n';
     if (opt.kv_paged || opt.kv.changes_output() || opt.kv_host_tail_rows != 0U)
         std::cerr << "Inkling KV schedule=eager-resident\n";
     if (opt.kv_host_tail_rows != 0U)
@@ -442,6 +443,9 @@ inline MiniServeCohort make_mini_device_cohort(
                   << " host_kv_bytes_per_slot=" << slot_host_kv_bytes
                   << " total_host_kv_bytes=" << slot_host_kv_bytes * lanes << '\n';
     const auto ready_memory = mini_gpu::memory_info();
+    cohort->set_paged_prefix_budget(serve::resident_prefix_budget(
+        opt.tier == profile::Name::standard, cohort->paged_kv_block_rows(), ready_memory.free, ready_memory.total,
+        slot_budget.device_limit, slot_budget.kv_limit, slot_bytes, lanes, opt.conversation_cache_bytes));
     std::cerr << "Inkling " << backend << " slots " << lanes << " context " << opt.context
               << " slots_requested " << requested << " slot_cap " << slot_cap << " slot_target " << opt.lane_target
               << " chunk_slot_floor " << chunk_slot_floor
@@ -463,6 +467,7 @@ inline MiniServeCohort make_mini_device_cohort(
               << " slot budget free bytes " << admission_free
               << " resident_ready_bytes " << ready_memory.total - ready_memory.free
               << " resident_slot_bytes " << slot_bytes * lanes
+              << " paged_prefix_bytes " << (serve::paged_prefix_enabled() ? cohort->paged_prefix_budget() : 0U)
               << " profile " << mini_profile_name(opt.tier)
               << " moe_prefill " << moe_core::grouped_w4a4::identity(opt.moe_w4a4)
               << (opt.fp8_attention ? " prefill_attention qkvr-wo-row-e4m3@1" : "")

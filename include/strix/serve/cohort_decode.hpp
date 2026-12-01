@@ -199,6 +199,14 @@ struct CohortChainDraft {
     const spec::BlockDrafter& clock;
 };
 
+class ConversationLaneCache;
+
+// An immutable checkpoint from one running backend. Lanes that restore it
+// hold their own references to its shared KV pages.
+struct CohortPrefixImage {
+    virtual ~CohortPrefixImage() = default;
+};
+
 class CohortBackend {
 public:
     virtual ~CohortBackend() = default;
@@ -372,6 +380,17 @@ public:
     [[nodiscard]] virtual std::uint64_t lane_checkpoint_bytes(std::uint32_t, std::uint64_t) { return 0U; }
     [[nodiscard]] virtual std::vector<std::uint8_t> capture_lane_checkpoint(std::uint32_t, std::uint64_t) { return {}; }
     virtual bool restore_lane_checkpoint(std::uint32_t, std::uint64_t, std::span<const std::uint8_t>) { return false; }
+    // Cross-lane prefix ownership. A nonzero budget certifies one exact
+    // prefill identity for ordinary text requests across this backend. The
+    // snapshot owns the committed pages and mutable image up to rows. A
+    // successful restore leaves no staged work and lets prefill resume at rows.
+    [[nodiscard]] virtual unsigned paged_kv_block_rows() const { return 0U; }
+    [[nodiscard]] virtual std::uint64_t paged_prefix_budget() const { return 0U; }
+    [[nodiscard]] virtual std::uint64_t lane_prefix_bytes(std::uint32_t, std::uint64_t) { return 0U; }
+    [[nodiscard]] virtual std::unique_ptr<const CohortPrefixImage> capture_lane_prefix(std::uint32_t, std::uint64_t) {
+        return {};
+    }
+    virtual bool restore_lane_prefix(std::uint32_t, std::uint64_t, const CohortPrefixImage&) { return false; }
     // Grouped prompt service: N short prompts that are ready together share ONE pass (serve::plan_prefill_group).
     // capacity: the backend's limits for a group pass (members < 2 = no grouping, the default).
     // route_class: the backend's route class of a prompt of `rows` run alone (R1: a group carries one class).
@@ -962,6 +981,7 @@ private:
     CohortBackend& backend_;
     CohortConfig config_;
     bool mixed_prompt_admission_ = false;
+    std::unique_ptr<ConversationLaneCache> paged_prefix_home_;
     bool kv_preemption_ = false;
     std::uint64_t preemptions_ = 0U, recomputed_kv_rows_ = 0U;
 

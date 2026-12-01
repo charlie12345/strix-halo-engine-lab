@@ -313,7 +313,7 @@ public:
           queue_depth_(opt.queue_depth), queue_(queue_depth_ ? queue_depth_ : std::max(64U, device_.backend->lanes())),
           cohort_(queue_, *device_.backend, [&] {
               auto config = scheduling(opt, device_);
-              if (opt.conversation_cache_bytes != 0U) {
+              if (serve::ConversationLaneCache::uses_lane_checkpoint(*device_.backend, opt.conversation_cache_bytes)) {
                   conversation_.emplace(*device_.backend, opt.conversation_cache_bytes, config.prompt_slice);
                   config.lane_home = &*conversation_;
               }
@@ -361,12 +361,14 @@ private:
                                      requested = opt.served_route_requested, admitted = device_.served_route,
                                      co_forward = device_.backend->forward_prompt_rows().co_forward_rows,
                                      weights = device_.weights, conversation_bytes = opt.conversation_cache_bytes,
-                                     kv = serve::parse_json(opt.kv.json()), paged = opt.kv_paged,
+                                     kv = serve::parse_json(opt.kv.json()), page_rows = device_.backend->paged_kv_block_rows(),
+                                     prefix_bytes = serve::paged_prefix_enabled() ? device_.backend->paged_prefix_budget() : 0U,
                                      speculation = std::string(mini_served_speculation_name(opt))](serve::Json& value) {
             cohort(value);
             value.set("profile", serve::Json(mini_profile_name(tier)));
             value.set("kv", kv);
-            value.set("kv_layout", serve::Json(paged ? "paged128" : "linear"));
+            value.set("kv_layout", serve::Json(serve::resident_kv_layout(page_rows)));
+            if (page_rows != 0U) value.set("paged_prefix_bytes", serve::Json(prefix_bytes));
             value.set("co_forward_tokens", serve::Json(static_cast<std::uint64_t>(co_forward)));
             if (conversation_bytes != 0U) value.set("conversation_cache_bytes", serve::Json(conversation_bytes));
             // The served route lever, only when requested (absent: the held-back route): what was requested, what this
@@ -454,7 +456,7 @@ void install_mini_service(serve::ServiceFactories& factories, MiniServeBackends 
             const auto resolved = resolve(selection, backends);
             const auto& opt = resolved.options;
             out << opt.kv.receipt() << '\n';
-            out << "kv_layout=" << (opt.kv_paged ? "paged128" : "linear") << '\n';
+            out << "kv_layout=" << serve::resident_kv_layout(serve::resident_page_rows(opt.kv_paged, mini_kv_form(opt.kv), true)) << '\n';
             if (opt.kv_host_tail_rows != 0U)
                 out << "kv_placement=device+mapped-host host_tail_rows=" << opt.kv_host_tail_rows << '\n';
             out << "backend " << resolved.backend << " context " << opt.context << " prefill_rows " << opt.prefill_rows

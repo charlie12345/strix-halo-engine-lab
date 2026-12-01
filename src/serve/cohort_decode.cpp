@@ -1,6 +1,7 @@
 // Shared multi-request decoder (strix/serve/cohort_decode.hpp).
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/async_decode.hpp"
+#include "strix/serve/conversation_lane_cache.hpp"
 #include "strix/spec/draft_depth.hpp"
 #include "strix/spec/lane/round_depth.hpp"
 #include "strix/spec/greedy_prefix.hpp"
@@ -270,6 +271,7 @@ struct CohortDecoder::Lane {
     bool whole = false;               // the backend's prefill reads the whole prompt and emits the first id
     bool first_due = false;           // whole prompt restored: the first id is due from the restored last row
     bool riding = false;              // the prompt is served inside decode forwards (CohortConfig::forward_prompts)
+    std::uint64_t prefix_checked_at = 0U;
     bool home_read = false;           // the shared KV home saw the lane's prompt boundary (CohortLaneHome::prompt_read)
     // CohortConfig::burst_prefix_rows: the shared boundary a waiting request restores (0 = none) and whether the lane
     // reached it (checkpoint handed to the home, or the lane read past it in one pass).
@@ -498,6 +500,13 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config) : back
         config_.device_greedy_prefix || backend_.prefers_device_greedy_prefix());
     kv_preemption_ = config_.lane_home == nullptr && !backend_.live_decode_weight_routes() &&
         backend_.supports_kv_recompute() && envcfg::flag("STRIX_SERVE_KV_PREEMPTION", true, EnvFlagMatch::exact);
+    if (!config_.lane_home && !backend_.live_decode_weight_routes() && paged_prefix_enabled() &&
+        backend_.paged_kv_block_rows() == attn::kv_grouped_rows::prefix_page_rows &&
+        config_.prompt_slice % attn::kv_grouped_rows::prefix_page_rows == 0U) {
+        if (const auto bytes = backend_.paged_prefix_budget(); bytes != 0U)
+            paged_prefix_home_ = std::make_unique<ConversationLaneCache>(
+                backend_, bytes, config_.prompt_slice, ConversationLaneCache::Storage::paged);
+    }
     lanes_.resize(n);
     step_scratch_ = std::make_unique<StepScratch>(n, backend_.supports_decode_overlap());
 }
@@ -658,6 +667,16 @@ double CohortDecoder::timeline_now_ms() {
 }
 
 bool CohortDecoder::burst_prefix_wait(const CohortRequest& request) {
+    if (paged_prefix_home_) {
+        // The producer uses its ordinary prefill plan. If it passes the
+        // checkpoint in a larger pass, the follower is released cold.
+        for (const auto& lane : lanes_) {
+            if (!lane || lane->prompt_left() == 0U || lane->prompt_read >= config_.prompt_slice) continue;
+            if (paged_prefix_home_->common_checkpoint(request, lane->request) != 0U)
+                return !paged_prefix_home_->has_paged_prefix(request);
+        }
+        return false;
+    }
     // the cut is a piece end of the unbounded schedule only (bounded slices keep their own chunk bookkeeping)
     if (config_.burst_prefix_rows == 0U || config_.lane_home == nullptr || config_.prompt_slice_decoding != 0U ||
         !request.reuse || request.turn || request.prompt.size() < 2U)
@@ -800,7 +819,7 @@ void CohortDecoder::admit() {
             return;
         }
         const auto fits = [&](Waiting& w) {
-            if (burst_prefix_wait(w.request)) {
+            if (!w.suspended && burst_prefix_wait(w.request)) {
                 if (!w.share_wait) ++burst_prefix_waits_;
                 w.share_wait = true;
                 return false;
@@ -891,9 +910,13 @@ void CohortDecoder::admit() {
         } else if (config_.lane_home != nullptr || l.request.reuse) {
             // A retained prefix replaces the first prompt rows; the last prompt token stays the first decode row.
             const auto& p = l.request.prompt;
-            const std::uint64_t restored = config_.lane_home != nullptr
-                ? config_.lane_home->admit(index, l.request)
-                : backend_.restore(index, std::span<const std::uint32_t>(p.data(), p.size()));
+            std::uint64_t restored = 0U;
+            if (config_.lane_home) {
+                restored = config_.lane_home->admit(index, l.request);
+            } else {
+                if (paged_prefix_home_) restored = paged_prefix_home_->admit(index, l.request);
+                if (restored == 0U) restored = backend_.restore(index, p);
+            }
             // a whole-prompt backend may restore the whole prompt: its first id then comes from the restored last row
             if (restored > p.size() - (l.whole ? 0U : 1U))
                 throw std::logic_error("cohort decoder: restore returned more rows than the lane may restore");
@@ -1043,6 +1066,18 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     const auto millis = [](auto duration) { return std::chrono::duration<double, std::milli>(duration).count(); };
     const auto admission_begin = stamp();
     const auto blocked_before = admission_blocked_;
+    // Both standalone and mixed prefills publish after the step's transaction.
+    // A follower admitted here can use the producer's pages in this same step.
+    if (paged_prefix_home_) {
+        for (std::size_t i = 0; i < lanes_.size(); ++i) {
+            auto* lane = lanes_[i].get();
+            if (!lane || lane->position != lane->prompt_read || lane->prompt_read <= lane->prompt_start ||
+                lane->prefix_checked_at == lane->prompt_read) continue;
+            lane->prefix_checked_at = lane->prompt_read;
+            paged_prefix_home_->prefill_checkpoint(static_cast<std::uint32_t>(i), lane->request,
+                std::span(lane->request.prompt).first(static_cast<std::size_t>(lane->prompt_read)));
+        }
+    }
     admit();
     const auto admission_ms = millis(stamp() - admission_begin);
     for (auto& lane : lanes_) {

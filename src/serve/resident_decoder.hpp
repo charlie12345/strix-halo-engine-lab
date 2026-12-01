@@ -4,6 +4,7 @@
 #include "strix/hip_token_sampling_device.hpp"
 #endif
 #include "strix/serve/prefill_group_rows.hpp"
+#include "strix/serve/paged_prefix.hpp"
 #include "serve/resident_forward_programs.hpp"
 #include "strix/serve/resident_kv.hpp"
 #include "strix/weight/formats/microscaled_encode.hpp"
@@ -191,7 +192,8 @@ public:
           layout_(max_positions, wide_serve_ ? std::min(max_positions, std::max(prefill_rows_ + tail_rows_, verify_limit_))
                                              : max_rows_,
                   Model::kv_form(kv_form, kv_host_tail_rows, paged_kv),
-                  kv_host_tail_rows, paged_kv ? Model::head_width : 0U, serve_ring_capacity(wide_serve_, kv_host_tail_rows)),
+                  kv_host_tail_rows, paged_kv ? Model::head_width : 0U, serve_ring_capacity(wide_serve_, kv_host_tail_rows),
+                  paged_kv ? resident_page_rows(true, kv_form, slot_capacity != 0U) : attn::kv_grouped_rows::page_rows),
           resident_draft_window_(resident_draft_window && kv_windows_supported() && cold_layers == 0U),
           weight_plan_(Model::read_weight_plan(checkpoint, storage, lowbit, narrow_experts, sp3_experts,
                                               cold_layers, tensor_formats, narrow_policy, affine_dir)),
@@ -462,13 +464,23 @@ public:
                                    Backend::checked_chunk_rows(lane_rows));
         const SessionPlan layout(max_positions, rows, Model::kv_form(form, kv_host_tail_rows, paged_kv),
                                           kv_host_tail_rows, paged_kv ? Model::head_width : 0U,
-                                          serve_ring_capacity(wide, kv_host_tail_rows));
+                                          serve_ring_capacity(wide, kv_host_tail_rows),
+                                          paged_kv ? resident_page_rows(true, form, true) : attn::kv_grouped_rows::page_rows);
         return layout_footprint(layout);
     }
 
     void allocate_slots(unsigned slots) {
         if (slots == 0U || slots > slot_capacity_) throw std::invalid_argument("invalid resident slot count");
         slots_.reserve(slots);
+        typename Slot::PageCopy copy;
+        if (paged_kv_block_rows() == attn::kv_grouped_rows::prefix_page_rows) {
+            copy = [this](std::span<const std::uint8_t> source, std::span<std::uint8_t> target) {
+                transfer_checkpoint([&] {
+                    device::native::copy(target.data(), source.data(), source.size_bytes(),
+                                         device::native::device_to_device, stream_.get());
+                });
+            };
+        }
         while (slots_.size() < slots) {
             typename Slot::PageUpload upload;
             if (layout_.paged()) {
@@ -478,7 +490,7 @@ public:
                     staging->publish(host, device.data());
                 };
             }
-            slots_.push_back(std::make_unique<Slot>(layout_, std::move(upload)));
+            slots_.push_back(std::make_unique<Slot>(layout_, std::move(upload), copy));
         }
         while (cohort_tap_rows_ != 0U && slot_draft_taps_.size() + 1U < slots_.size())
             slot_draft_taps_.push_back(std::make_unique<device::native::Buffer<std::uint16_t>>(
@@ -486,6 +498,10 @@ public:
         if (cohort_tap_rows_ != 0U) slot_sequences_.resize(slots_.size());
         bind_slot_tapes();
         if (!slot_directory_.span().empty()) publish_slot_directory();
+    }
+
+    [[nodiscard]] unsigned paged_kv_block_rows() const {
+        return layout_.paged() ? layout_.page_groups().front().block_rows : 0U;
     }
 
     [[nodiscard]] bool supports_kv_recompute() const {
@@ -530,6 +546,60 @@ public:
         const auto* state = slots_[slot]->active_state();
         return state && !state->poisoned() && state->committed() == position &&
                (slot != 0U || slot0_taps_complete());
+    }
+
+    [[nodiscard]] std::uint64_t slot_prefix_bytes(unsigned slot, std::uint64_t rows) {
+        auto& owner = *slots_.at(slot);
+        const auto* state = owner.active_state();
+        if (layout_.kv_form() != kv::Form::bf16 || calibrated_decode_ || lowbit_timing_ ||
+            !state || state->poisoned() || state->staged() || rows == 0U ||
+            rows % attn::kv_grouped_rows::prefix_page_rows != 0U || rows != state->committed())
+            return 0U;
+        const auto bytes = owner.retained_page_bytes(static_cast<unsigned>(rows));
+        if (bytes == 0U) return 0U;
+        return session::add_cache_bytes(bytes, session::add_cache_bytes(sizeof(PrefixImage),
+            owner.history().size_bytes() + prefix_taps(slot, static_cast<unsigned>(rows)).size_bytes()));
+    }
+
+    [[nodiscard]] std::unique_ptr<const CohortPrefixImage> capture_slot_prefix(unsigned slot, std::uint64_t rows) {
+        if (slot_prefix_bytes(slot, rows) == 0U) return {};
+        const auto frontier = static_cast<unsigned>(rows);
+        auto& owner = *slots_.at(slot);
+        const auto history = std::as_bytes(owner.history());
+        const auto taps = std::as_bytes(prefix_taps(slot, frontier));
+        auto image = std::make_unique<PrefixImage>(this, frontier, owner.capture_pages(frontier),
+                                                   history.size() + taps.size());
+        transfer_checkpoint([&] {
+            auto* const dst = image->mutable_state.span().data();
+            const auto stream = stream_.get();
+            if (!history.empty())
+                device::native::copy(dst, history.data(), history.size(), device::native::device_to_device, stream);
+            if (!taps.empty())
+                device::native::copy(dst + history.size(), taps.data(), taps.size(), device::native::device_to_device, stream);
+        });
+        return image;
+    }
+
+    bool restore_slot_prefix(unsigned slot, std::uint64_t rows, const CohortPrefixImage& saved) {
+        const auto* image = dynamic_cast<const PrefixImage*>(&saved);
+        if (!image || image->owner != this || image->frontier != rows) return false;
+        auto& owner = *slots_.at(slot);
+        const auto history = std::as_writable_bytes(owner.history());
+        const auto taps = std::as_writable_bytes(prefix_taps(slot, image->frontier, false));
+        if (history.size() + taps.size() > image->mutable_state.span().size()) return false;
+        reset_slot(slot);
+        owner.restore_pages(image->pages, image->frontier);
+        transfer_checkpoint([&] {
+            const auto* const src = image->mutable_state.span().data();
+            const auto stream = stream_.get();
+            if (!history.empty())
+                device::native::copy(history.data(), src, history.size(), device::native::device_to_device, stream);
+            if (!taps.empty())
+                device::native::copy(taps.data(), src + history.size(), taps.size(), device::native::device_to_device, stream);
+        });
+        owner.state().adopt_checkpoint(image->frontier);
+        last_logit_rows_ = 0U;
+        return true;
     }
 
     [[nodiscard]] std::uint64_t slot_checkpoint_bytes(unsigned slot, std::uint64_t rows) {
@@ -1917,6 +1987,33 @@ private:
     using Slot = session::ResidentRowSlot<SessionPlan, device::native::Buffer, device::native::MappedHostBuffer>;
 #endif
 
+    struct PrefixImage final : CohortPrefixImage {
+        PrefixImage(const ResidentDecoder* decoder, unsigned rows, typename Slot::PageSnapshot saved,
+                    std::size_t bytes)
+            : owner(decoder), frontier(rows), pages(std::move(saved)), mutable_state(bytes) {}
+        const ResidentDecoder* owner;
+        unsigned frontier;
+        typename Slot::PageSnapshot pages;
+        device::native::Buffer<std::uint8_t> mutable_state;
+    };
+
+    std::span<std::uint16_t> prefix_taps(unsigned slot, unsigned rows, bool require_complete = true) {
+        if (require_complete && slot == 0U && !slot0_taps_complete()) return {};
+        const auto taps = slot == 0U ? draft_taps_.span() : group_draft_taps(slot);
+        return taps.first(std::min(taps.size(), TapPlan::elements(rows)));
+    }
+
+    template <class Transfer>
+    void transfer_checkpoint(Transfer transfer) {
+        try {
+            transfer();
+            backend_.programs().finish();
+        } catch (...) {
+            try { backend_.programs().finish(); } catch (...) {}
+            throw;
+        }
+    }
+
     static const void* key_lane_base(const session::KvRowPlanes& planes) {
         return planes.page_table ? static_cast<const void*>(planes.page_table) : planes.keys.data();
     }
@@ -2254,17 +2351,12 @@ private:
     template <class Transfer>
     void transfer_slot_checkpoint(unsigned slot, unsigned rows, Transfer transfer) {
         std::size_t offset = 1U;
-        try {
+        transfer_checkpoint([&] {
             slots_.at(slot)->visit_checkpoint_regions(rows, [&](std::span<std::byte> region) {
                 transfer(region, offset);
                 offset += region.size();
             });
-            backend_.programs().finish();
-        } catch (...) {
-            // Prior copies may still borrow the image after an enqueue error.
-            try { backend_.programs().finish(); } catch (...) {}
-            throw;
-        }
+        });
     }
 
     void reset_slot(unsigned slot) {

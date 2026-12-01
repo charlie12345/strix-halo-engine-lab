@@ -810,6 +810,38 @@ public:
             return 0;
         }
     }
+    [[nodiscard]] unsigned paged_kv_block_rows() const override {
+        if constexpr (requires(const Decoder& decoder) { decoder.paged_kv_block_rows(); })
+            return decoder_->paged_kv_block_rows();
+        return 0U;
+    }
+
+    void set_paged_prefix_budget(std::uint64_t bytes) { paged_prefix_budget_ = bytes; }
+    [[nodiscard]] std::uint64_t paged_prefix_budget() const override { return paged_prefix_budget_; }
+
+    [[nodiscard]] std::uint64_t lane_prefix_bytes(std::uint32_t lane, std::uint64_t rows) override {
+        if constexpr (requires(Decoder& decoder) { decoder.slot_prefix_bytes(lane, rows); })
+            return decoder_->slot_prefix_bytes(lane, rows);
+        return 0U;
+    }
+
+    [[nodiscard]] std::unique_ptr<const CohortPrefixImage> capture_lane_prefix(
+        std::uint32_t lane, std::uint64_t rows) override {
+        if constexpr (requires(Decoder& decoder) { decoder.capture_slot_prefix(lane, rows); })
+            return decoder_->capture_slot_prefix(lane, rows);
+        return {};
+    }
+
+    bool restore_lane_prefix(std::uint32_t lane, std::uint64_t rows, const CohortPrefixImage& image) override {
+        if constexpr (requires(Decoder& decoder) { decoder.restore_slot_prefix(lane, rows, image); }) {
+            before_work();
+            if (!decoder_->restore_slot_prefix(lane, rows, image)) return false;
+            generations_.at(lane) = {};
+            return true;
+        }
+        return false;
+    }
+
     [[nodiscard]] std::uint64_t lane_checkpoint_bytes(std::uint32_t lane, std::uint64_t rows) override {
         if constexpr (kLaneCheckpoint) return decoder_->slot_checkpoint_bytes(lane, rows);
         return 0U;
@@ -1480,6 +1512,7 @@ private:
     }
 
     std::unique_ptr<Decoder> decoder_;
+    std::uint64_t paged_prefix_budget_ = 0U;
     std::unique_ptr<session::PrefillArena> prefill_arena_;  // fence borrows decoder_
     std::unique_ptr<FixedKvLaneBinding> lanes_binding_;  // after decoder_: destroyed first
     std::uint32_t context_, rows_, lanes_, round_rows_;

@@ -309,7 +309,7 @@ struct PreparedPagedRowPolicy : Base {
         __device__ __forceinline__ const std::uint8_t* row_pointer(unsigned row, bool value) const {
             namespace grouped = attn::kv_grouped_rows;
             if constexpr (Contiguous) {
-                return pages.row_in_block(block, slot % grouped::page_rows + row, value, layout.bytes());
+                return pages.row_in_block(block, pages.row_index(slot) + row, value, layout.bytes());
             } else {
                 return pages.row(grouped::physical_slot(slot + row, ring), value, layout.bytes());
             }
@@ -325,7 +325,6 @@ struct PreparedPagedRowPolicy : Base {
     __device__ static Tile read_kv_tile_pieces(const Args& a, unsigned key, unsigned head) {
         namespace grouped = attn::kv_grouped_rows;
         constexpr unsigned rows = kDecodeKeyTileRows;
-        static_assert(grouped::page_rows % rows == 0U);
         const unsigned ring = a.wrapped ? a.cache_slots : 0U;
         const unsigned slot = grouped::physical_slot(key, ring);
         const unsigned lo = mask::window_lo(a.first_position, a.window);
@@ -335,7 +334,7 @@ struct PreparedPagedRowPolicy : Base {
         // Aligned tiles fit in one page in the full cache and standard window
         // rings. Small or unaligned rings can wrap inside a tile.
         const bool one_block = (ring == 0U || ring - slot >= rows) &&
-                               grouped::page_rows - slot % grouped::page_rows >= rows;
+                               a.pages.block_rows - a.pages.row_index(slot) >= rows;
         auto* block = one_block && begin < live ? a.pages.block(slot) : nullptr;
         return {a.pages, {a.kv_heads, Base::Shape::dim}, block, slot, ring, head, begin, live};
     }

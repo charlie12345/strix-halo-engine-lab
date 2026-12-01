@@ -59,20 +59,22 @@ public:
             for (std::size_t seq = 0; seq < groups.size(); ++seq) {
                 const auto& group = groups[seq];
                 const auto& peer = group.state->plan().page_groups()[cache];
-                if (peer.slots != geom.slots || peer.block_bytes != geom.block_bytes) return decline();
+                if (peer.slots != geom.slots || peer.block_bytes != geom.block_bytes ||
+                    peer.block_rows != geom.block_rows) return decline();
                 const auto [device, host] = group.state->paged_attention_table(cache);
                 const unsigned end = sequence_lengths_[seq];
                 const unsigned first = group.chunk.first_position;
                 if (geom.slots == 0U) return decline();
-                const auto blocks = 1U + (std::min(end, geom.slots) - 1U) / attn::kv_grouped_rows::page_rows;
+                const auto blocks = 1U + (std::min(end, geom.slots) - 1U) / geom.block_rows;
                 if (!device || host.size() < blocks) return decline();
-                const attn::kv_grouped_rows::Pages pages{device, 0U, 0U, affine_prefix(host.first(blocks), geom.block_bytes)};
+                const attn::kv_grouped_rows::Pages pages{device, 0U, 0U,
+                    affine_prefix(host.first(blocks), geom.block_bytes), geom.block_rows};
                 page_tables_.push_back(pages);
                 for (unsigned position = first; position != end; ++position) {
                     const unsigned slot = position % geom.slots;
-                    const auto page = host[slot / attn::kv_grouped_rows::page_rows];
+                    const auto page = host[slot / geom.block_rows];
                     if (page == 0U) return decline();
-                    write_slots_.push_back({pages, position, slot % attn::kv_grouped_rows::page_rows, page});
+                    write_slots_.push_back({pages, position, slot % geom.block_rows, page});
                 }
             }
         }

@@ -124,6 +124,22 @@ RequantStats requantize_q8_0_q6p32(const unsigned char* q8, std::uint64_t rows, 
 [[nodiscard]] bool quantize_bf16_q6p32(std::span<const std::uint16_t> bf16, std::size_t rows, std::size_t cols,
                                        std::span<unsigned char> out, unsigned threads = 0U);
 
+// Calibrated form of the same copy: the shared calibrated row coder (strix/weight/host_lowbit_gptq.hpp
+// encode_rows_with) on the Q6P32 grid. The source values d * q are coded in ascending column order with GPTQ error
+// feedback through factor (U with H^-1 = U^T U, from lowbit::gptq::inverse_factor of the second moments of the matrix's
+// INPUT rows, cols x cols), so the copy minimises the output error over the calibration rows instead of the weight
+// error. A 32-block's FP16 scale is chosen when its first column is reached, from the error-updated values, among
+// amax / k for k in requant_steps, by the squared error weighted by importance (the H diagonal, cols entries; null =
+// unweighted); codes round-half-away, clamped to [-32, 31]. No block is kept exact. dead (cols flags from
+// inverse_factor) columns code as zero. stats are over the source values. Same bytes for every thread count.
+struct Q6P32Calibration {
+    const float* factor = nullptr;       // required: cols x cols U
+    const std::uint8_t* dead = nullptr;  // optional: cols flags
+    const float* importance = nullptr;   // optional: cols weights
+};
+RequantStats requantize_q8_0_q6p32(const unsigned char* q8, std::uint64_t rows, std::uint64_t cols, unsigned char* out,
+                                   const Q6P32Calibration& calibration, unsigned threads = 0U);
+
 // TURBO+ onfly INT4 g64 copies (core/iu4_onfly.hpp) of Q8_0 dense tensors, kept beside the Q6P32 map so a tensor can
 // hold both (a Q6P32 copy still serves the sites that are not INT4-eligible). base = packed nibbles
 // (packed_bytes(padded rows, cols)), FP16 scales follow at base + packed_bytes; rows = real outputs.

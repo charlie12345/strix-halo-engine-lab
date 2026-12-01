@@ -64,7 +64,8 @@ struct Lane {
     std::vector<std::uint16_t> kv_backup = std::vector<std::uint16_t>(kPlan.kv_checkpoint_elements() + 1U);
     std::vector<float> tape;
     session::KvStore::RowAppendState<Plan> state{kPlan, {keys, values}, history};
-    unsigned replays = 0;
+    unsigned replays = 0, finishes = 0;
+    bool fail_finish = false;
     // Window program gate (RowAppendState::append offers every staged window to try_window_graph with its tape mode). 1: the backend
     // runs the window (a program replay, here the same work); otherwise it declines and the work runs eagerly.
     int window_mode = 0;
@@ -75,7 +76,13 @@ struct Lane {
         check(from.size() == to.size(), "copy extents");
         std::copy(from.begin(), from.end(), to.begin());
     }
-    void finish() {}
+    void finish() {
+        ++finishes;
+        if (fail_finish) {
+            fail_finish = false;
+            throw std::runtime_error("injected finish failure");
+        }
+    }
 
     template <class Work>
     bool try_window_graph(session::KvAppendChunk, Work& work, bool taped) {
@@ -235,11 +242,27 @@ void staged_batch_equals_lone() {
                 for (unsigned i = 0; i < 3U; ++i) batch[i].forward(prefixes[i], rows[i]);
             }, [] {});
             check(works == 1U, "staged batch: one work for every lane");
+            const std::array<std::uint32_t, 5> tokens{};
+            std::vector<State::StagedPrefix> commits;
             for (unsigned i = 0; i < 3U; ++i) {
                 check(batch[i].state.staged() && batch[i].state.committed() == prefixes[i], "staged batch: lane staged");
+                commits.push_back({&batch[i].state, std::span(tokens).first(rows[i]), keep[i]});
                 lone[i].append(rows[i], true);
-                batch[i].commit(keep[i]);
                 lone[i].commit(keep[i]);
+            }
+            const auto before = batch[0].finishes;
+            State::commit_staged_batch(batch[0], commits, [&](State& state, std::span<const std::uint32_t> kept) {
+                for (auto& lane : batch) {
+                    if (&lane.state != &state) continue;
+                    ++lane.replays;
+                    lane.append(static_cast<unsigned>(kept.size()), false);
+                }
+            });
+            if (taped && keep[0] == 2U)
+                check(batch[0].finishes == before + 1U, "tape and rejected ring window share one copy fence");
+            if (keep[0] == rows[0])
+                check(batch[0].finishes == before, "fully kept batch needs no commit fence");
+            for (unsigned i = 0; i < 3U; ++i) {
                 check(!batch[i].state.staged() && !batch[i].state.poisoned(), "staged batch: lane published");
                 check(batch[i].state.committed() == lone[i].state.committed(), "staged batch: frontier == lone");
                 check(batch[i].history == lone[i].history, "staged batch: histories == lone");
@@ -259,6 +282,28 @@ void staged_batch_equals_lone() {
             }
             if (taped) check(batch[0].replays == 0U, "staged batch: a taped lane without ring rows never replays");
         }
+    {
+        L a, b;
+        using State = decltype(a.state);
+        a.append(2U, true);
+        b.append(2U, true);
+        const std::array<std::uint32_t, 2> tokens{};
+        const std::array commits{State::StagedPrefix{&a.state, tokens, 0U},
+                                 State::StagedPrefix{&b.state, tokens, 2U}};
+        a.fail_finish = true;
+        bool failed = false;
+        try {
+            State::commit_staged_batch(a, commits, [](State&, std::span<const std::uint32_t>) {
+                check(false, "copy-only staged batch should not replay");
+            });
+        } catch (const std::runtime_error&) {
+            failed = true;
+        }
+        check(failed && a.state.committed() == 0U && b.state.committed() == 0U,
+              "failed copy fence publishes no staged prefix");
+        check(a.state.poisoned() && b.state.poisoned() && !a.state.staged() && !b.state.staged(),
+              "failed copy fence clears the transaction and retires its slots");
+    }
     // Refusals before any write, and a failed work retiring the batch.
     {
         L a, b;

@@ -634,16 +634,19 @@ public:
                           std::span<const std::uint32_t> keep) {
         if (keep.size() != lanes.size()) throw std::logic_error("invalid Mini mixed commit");
         std::size_t row = 0;
+        mixed_prefixes_.clear();
         for (std::size_t i = 0; i < lanes.size(); ++i) {
             const auto ids = tokens.subspan(row, lanes[i].rows);
             row += lanes[i].rows;
             auto& state = slots_.at(lanes[i].slot)->state();
             if (!state.staged()) continue;  // a pass that failed retired its lanes (poisoned): nothing staged
             if (keep[i] > ids.size()) throw std::logic_error("invalid Mini mixed commit");
-            state.commit_staged(backend_, keep[i], [&](unsigned kept) {
-                (void)append(state, ids.first(kept), kept == 1U, {}, MiniAppendKind::verify);
-            });
+            mixed_prefixes_.push_back({&state, ids, keep[i]});
         }
+        MiniResidentSessionState::commit_staged_batch(backend_, mixed_prefixes_,
+            [&](MiniResidentSessionState& state, std::span<const std::uint32_t> kept) {
+                (void)append(state, kept, kept.size() == 1U, {}, MiniAppendKind::verify);
+            });
     }
 
     // Served prompt route (serve::FixedKvCohort reads it once, at its construction): emits-first (prefill_slot_first)
@@ -3044,6 +3047,7 @@ private:
 #endif
     serve::CohortVerifyWork mixed_slot_work_{};
     std::vector<MiniResidentSessionState::StagedGroup> staged_groups_;
+    std::vector<MiniResidentSessionState::StagedPrefix> mixed_prefixes_;
     std::vector<std::unique_ptr<mini_gpu::Buffer<float>>> mixed_history_;
     std::vector<std::unique_ptr<mini_gpu::Buffer<std::uint16_t>>> mixed_kv_;
     std::uint64_t mixed_passes_ = 0, mixed_calls_ = 0, mixed_rows_ = 0, mixed_lanes_ = 0, mixed_screened_ = 0;

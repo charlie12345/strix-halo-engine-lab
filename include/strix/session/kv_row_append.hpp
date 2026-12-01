@@ -805,44 +805,76 @@ public:
     }
 
     // Full acceptance publishes the existing append. Partial acceptance of a
-    // taped chunk rebuilds the convolution histories from the checkpoint and the
-    // tape (copies only, no forward). Otherwise it restores the base convolution
-    // and endangered ring rows, then replays the requested prefix. Dense KV bytes
-    // beyond the frontier are invisible. A zero prefix discards the entire staged
-    // append without replay.
+    // taped chunk rebuilds convolution history from the checkpoint and tape.
+    // An untaped chunk restores its checkpoint and replays the kept rows.
     template <class Backend, class Replay>
     void commit_staged(Backend& backend, unsigned keep, Replay replay) {
-        if (poisoned_ || !pending_ || pending_->external || keep > pending_->rows)
-            throw std::invalid_argument("invalid resident staged prefix");
-        if (keep == pending_->rows) {
-            committed_ += keep;
-            pending_.reset();
-            return;
-        }
+        validate_staged_prefix(keep);
         const auto first = committed_;
-        if (pending_->taped) {
-            try {
-                advance_histories(backend, pending_->history, keep);
-                backend.finish();
-                pending_.reset();
-                committed_ = first + keep;
-            } catch (...) {
-                poison();
-                drain_or_poison([&] { backend.finish(); });
-                throw;
-            }
-            return;
-        }
+        const bool replay_prefix = staged_prefix_needs_replay(keep);
         try {
-            restore(backend, pending_->history, pending_->kv);
-            backend.finish();
+            if (copy_staged_prefix(backend, keep)) backend.finish();
             pending_.reset();
-            if (keep != 0U) replay(keep);
-            if (committed_ != first + keep || staged())
-                throw std::logic_error("resident replay did not publish the requested prefix");
+            if (replay_prefix) {
+                replay(keep);
+                if (committed_ != first + keep || staged())
+                    throw std::logic_error("resident replay did not publish the requested prefix");
+            } else {
+                committed_ = first + keep;
+            }
         } catch (...) {
             poison();
             drain_or_poison([&] { backend.finish(); });
+            throw;
+        }
+    }
+
+    struct StagedPrefix {
+        RowAppendState* state;
+        std::span<const std::uint32_t> tokens;
+        unsigned keep;
+    };
+
+    // Independent slots share the copy completion fence. Validate the whole
+    // batch before touching resident state and publish copy-only frontiers
+    // after completion. Replay uses the existing per-slot append contract.
+    template <class Backend, class Replay>
+    static void commit_staged_batch(Backend& backend, std::span<const StagedPrefix> prefixes, Replay replay) {
+        for (std::size_t i = 0; i < prefixes.size(); ++i) {
+            const auto& prefix = prefixes[i];
+            if (!prefix.state || std::ranges::any_of(prefixes.first(i), [&](const auto& prior) {
+                    return prior.state == prefix.state;
+                }))
+                throw std::invalid_argument("invalid or duplicate resident staged prefix");
+            prefix.state->validate_staged_prefix(prefix.keep);
+            if (prefix.tokens.size() != prefix.state->pending_->rows)
+                throw std::invalid_argument("resident staged prefix tokens do not match its window");
+        }
+        try {
+            bool copied = false;
+            for (const auto& prefix : prefixes) {
+                auto& state = *prefix.state;
+                if (!state.staged_prefix_needs_replay(prefix.keep))
+                    copied |= state.copy_staged_prefix(backend, prefix.keep);
+            }
+            if (copied) backend.finish();
+            for (const auto& prefix : prefixes) {
+                auto& state = *prefix.state;
+                if (state.staged_prefix_needs_replay(prefix.keep)) {
+                    state.commit_staged(backend, prefix.keep, [&](unsigned kept) {
+                        replay(state, prefix.tokens.first(kept));
+                    });
+                } else {
+                    state.committed_ += prefix.keep;
+                    state.pending_.reset();
+                }
+            }
+        } catch (...) {
+            for (const auto& prefix : prefixes) {
+                prefix.state->poison();
+                prefix.state->pending_.reset();
+            }
+            try { backend.finish(); } catch (...) {}
             throw;
         }
     }
@@ -910,6 +942,23 @@ private:
         bool external;  // pending window: nothing to restore, commit by publication
         bool taped;
     };
+
+    void validate_staged_prefix(unsigned keep) const {
+        if (poisoned_ || !pending_ || pending_->external || keep > pending_->rows)
+            throw std::invalid_argument("invalid resident staged prefix");
+    }
+
+    [[nodiscard]] bool staged_prefix_needs_replay(unsigned keep) const {
+        return keep != 0U && keep < pending_->rows && !pending_->taped;
+    }
+
+    template <class Backend>
+    bool copy_staged_prefix(Backend& backend, unsigned keep) {
+        if (keep == pending_->rows) return false;
+        if (pending_->taped) advance_histories(backend, pending_->history, keep);
+        else restore(backend, pending_->history, pending_->kv);
+        return true;
+    }
 
     // Element offset of (visit, stream) in the tape: streams of visits in schedule order, tape_rows_ rows each.
     std::uint64_t tape_offset(Visit target, std::size_t target_stream) const {

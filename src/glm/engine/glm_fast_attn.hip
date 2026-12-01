@@ -19,6 +19,7 @@
 #include "glm/spec/glm_spec_dev.hpp"
 #include "strix/sparse_select_policy.hpp"
 #include "strix/serve/forward_graphs.hpp"
+#include "strix/pair/producer_publish_hip.hpp"
 
 #include <algorithm>
 #include <array>
@@ -67,7 +68,7 @@ __global__ void dsa_rows_kernel(const std::uint32_t* slot, const std::uint64_t* 
 __global__ void publish_partial_kernel(strix::pair::ProducerPublish t) {
     if (threadIdx.x == 0) {
         __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
-        __hip_atomic_store(t.flag, t.sequence, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        __hip_atomic_store(t.flag, strix::pair::device_sequence(t.sequence, t.sequence_base), __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
     }
 }
 void publish_partial(const strix::pair::ProducerPublish& t, hipStream_t s) {
@@ -124,6 +125,15 @@ public:
                         static_cast<void*>(mw_.sc), static_cast<void*>(mw_.p), static_cast<void*>(mw_.ob), static_cast<void*>(o_),
                         static_cast<void*>(slots_), static_cast<void*>(tpos_), static_cast<void*>(tb_ws_)})
             (void)hipFree(p);
+    }
+
+    std::optional<PairGraphShape> pair_graph_shape(std::span<const Row> rows, bool verify) const override {
+        if (rows.empty() || rows.size() > F::kMaxRows || !dump_directory_.empty()) return std::nullopt;
+        const auto launch = dsa_launch(rows, false);
+        const auto n = static_cast<unsigned>(rows.size());
+        const auto score = F::indexer_score_launch(n, launch.score ? launch.p_bound : 0U, verify);
+        return PairGraphShape{F::launch_generation(), score.route, score.tiles, launch.query,
+                              F::mla_scores_staged(launch.visible, n)};
     }
 
     bool publishes() const override { return true; }
@@ -269,6 +279,25 @@ public:
 
 private:
 
+    struct DsaLaunch {
+        unsigned p_bound, visible;
+        bool score, query;
+    };
+    DsaLaunch dsa_launch(std::span<const Row> rows, bool dumping) const {
+        unsigned p_bound = 1;
+        std::uint64_t visible = 0;
+        bool identity = true;
+        for (const auto& row : rows) {
+            if (row.pos >= cap_) throw std::out_of_range("DSA position beyond the slot capacity");
+            p_bound = std::max(p_bound, static_cast<unsigned>((row.pos + 1) / kKpool));
+            visible = std::max(visible, row.pos + 1);
+            identity = identity && strix::sparse_select::selection_is_identity(kDsaSelect, row.pos);
+        }
+        // Identity selection consumes neither the scores nor the query projections.
+        const bool score = !identity || dumping;
+        return {p_bound, static_cast<unsigned>(std::min<std::uint64_t>(visible, 1U << 30)), score, score || !skip_query_};
+    }
+
     void dsa_run(const DsaLayerWeights& w, DsaState& st, const CallCtx& c, const float* x, float* y) {
         if (w.heads != Hm_ || st.cap != cap_) throw std::invalid_argument("fast attention: DSA heads / capacity");
         if (st.shard != nullptr && (c.rows.size() != 1 || c.spec != nullptr || Hm_ != 32))
@@ -281,22 +310,7 @@ private:
         for (std::size_t r0 = 0; r0 < c.rows.size(); r0 += F::kMaxRows) {
             const auto n = static_cast<unsigned>(std::min<std::size_t>(F::kMaxRows, c.rows.size() - r0));
             const float* xr = x + r0 * kHidden;
-            unsigned p_bound = 1;
-            std::uint64_t t_vis = 0;  // max visible tokens over the rows (scores schedule hint)
-            bool identity = true;     // every row selects all its pools (shared short-context rule)
-            for (unsigned r = 0; r < n; ++r) {
-                const std::uint64_t t = c.rows[r0 + r].pos;
-                if (t >= st.cap) throw std::out_of_range("DSA position beyond the slot capacity");
-                p_bound = std::max(p_bound, static_cast<unsigned>((t + 1) / kKpool));
-                t_vis = std::max<std::uint64_t>(t_vis, t + 1);
-                identity = identity && strix::sparse_select::selection_is_identity(kDsaSelect, t);
-            }
-            // At most kIdxPools completed pools in every row: indexer_select takes them all and never reads the keys or the
-            // histogram, so the scores are skipped (no cache writes happen there), and (STRIX_SELECT_SHORT_SKIP, default on)
-            // so are the query projections only the scores read (wq_b -> qI_, weights_proj -> wraw_). A dump keeps them.
-            const bool score = !identity || dumping;
-            const bool query = score || !skip_query_;
-            const auto visible = static_cast<unsigned>(std::min<std::uint64_t>(t_vis, 1U << 30));
+            const auto [p_bound, visible, score, query] = dsa_launch(c.rows.subspan(r0, n), dumping);
             auto* programs = c.graph_stage < kLayers && c.rows.size() <= F::kMaxRows && !dumping && !st.shard
                 ? dsa_graphs_.programs({xr, c.slot_d + r0, c.pos_d + r0, c.spec ? c.spec->row_flag : c.flag,
                     c.lin->workspace_generation(), F::launch_generation(), F::indexer_score_launch(n, score ? p_bound : 0U, c.spec != nullptr),

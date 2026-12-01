@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -173,6 +174,7 @@ struct SpecSeg {
     std::uint32_t slot = 0;
     unsigned n_rep = 0, cur = 0;      // as SpecRows, for this slot
     unsigned row0 = 0, n = 0;
+    bool operator==(const SpecSeg&) const = default;
 };
 // Speculative verify call (design notes §1): the call's rows are R <= 8 consecutive positions of ONE slot, or with
 // `seg` (Engine::verify_multi, nseg >= 2) the windows of several slots, sorted by slot; slot / n_rep / cur then
@@ -217,6 +219,14 @@ struct CallCtx {
 // partial [R][4096] (after o_proj, before the reduction). Updates the layer's state for every row.
 class AttnPath {
 public:
+    struct PairGraphShape {
+        std::uint64_t generation;
+        unsigned index_route, index_tiles;
+        bool query, staged;
+        bool operator==(const PairGraphShape&) const = default;
+    };
+    virtual std::optional<PairGraphShape> pair_graph_shape(std::span<const Row>, bool) const { return std::nullopt; }
+
     virtual ~AttnPath() = default;
     virtual void kda(const KdaLayerWeights& w, KdaState& st, const CallCtx& c, const float* x, float* y) = 0;
     virtual void dsa(const DsaLayerWeights& w, DsaState& st, const CallCtx& c, const float* x, float* y) = 0;

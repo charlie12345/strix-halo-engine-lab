@@ -1,4 +1,6 @@
-#include "strix/serve/forward_graphs.hpp"
+#include <hip/hip_runtime.h>
+
+#include "strix/serve/pair_forward_graph.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include <atomic>
@@ -711,6 +713,21 @@ struct Engine::Impl {
         bool operator==(const LayerGraphBinding&) const = default;
     };
     ::strix::serve::ForwardGraphs<LayerGraphBinding, 4U * decode_rows> layer_graphs{2U * kLayers};
+    struct PairGraphBinding {
+        std::array<SpecSeg, decode_rows> layout{};
+        AttnPath::PairGraphShape attention{};
+        std::uint64_t workspace = 0;
+        unsigned width = 0, ring_phase = 0;
+        bool verify = false, r1b = false, producer = false, split = false, fold = false;
+        bool operator==(const PairGraphBinding&) const = default;
+    };
+    struct PairGraphRound {
+        PairGraphRound() noexcept : producer_publications(0) {}
+        xfer::XferExchange::ForwardReplay wire;
+        std::uint64_t producer_publications;
+    };
+    ::strix::serve::PairForwardGraph<PairGraphBinding, PairGraphRound, 16> pair_graphs;
+    bool pair_moe_warm = false;
     const bool head_graph_stats = strix::envcfg::flag("STRIX_DECODE_GRAPH_STATS", false);
     using IdReply = std::array<std::uint32_t, decode_rows>;
     struct DecodeInputs {
@@ -2523,13 +2540,92 @@ struct Engine::Impl {
                                                  piece.rows, stream);
     }
 
+    template <class Enqueue>
+    bool try_pair_forward(std::span<const Row> rows, unsigned layers_count, ForwardKind kind, const SpecRows* spec,
+                          Enqueue&& enqueue) {
+        auto* exchange = dynamic_cast<xfer::XferExchange*>(xch.get());
+        if (!exchange || !native_step_paths || !moe_fast || !boundary_fused || units.active ||
+            profiling || layer_dump || null_layer >= 0 || route_log || kv_shard || strix::moe_core::route_tap_active() ||
+            strix::envcfg::lookup_unrecorded("STRIX_GLM_WS_GUARD") != nullptr)
+            return false;
+        const bool verify = kind == ForwardKind::Verify;
+        if ((!verify && !defer_layer_flag) || (spec && spec->nseg > decode_rows)) return false;
+        const auto shape = attn->pair_graph_shape(rows, verify);
+        if (!shape) return false;
+        if (!pair_moe_warm) {
+            pair_moe_warm = std::ranges::none_of(layers, [&](const LayerW& w) {
+                return !w.mtp && w.moe && moe->warm_bytes(w.moew) != 0;
+            });
+            if (!pair_moe_warm) return false;
+        }
+        const auto phase = exchange->forward_replay_phase(stream);
+        if (!phase) return false;
+        const auto width = static_cast<unsigned>(rows.size());
+        PairGraphBinding key{.attention = *shape, .workspace = lib.workspace_generation(), .width = width,
+                             .ring_phase = *phase, .verify = verify, .r1b = strix::glm::r1b::active(),
+                             .producer = xb_publish_on(), .split = width >= 2 && split_policy().on(width),
+                             .fold = xfer::XferExchange::fold_enabled()};
+        if (spec && spec->seg && spec->nseg > 1U) {
+            std::copy_n(spec->seg, spec->nseg, key.layout.begin());
+        } else if (spec) {
+            key.layout.front() = {spec->slot, spec->n_rep, spec->cur, 0U, width};
+        } else {
+            for (unsigned i = 0; i < width; ++i) key.layout[i].slot = rows[i].slot;
+        }
+        const unsigned reductions = 2U * layers_count;
+        const unsigned messages = reductions + (verify ? 0U : 1U);
+        const auto captures_before = pair_graphs.instantiations();
+        bool prepared = false;
+        bool ran = false;
+        try {
+            ran = pair_graphs.try_run(key, stream, [&](PairGraphRound& round) {
+                struct Restore {
+                    Impl& model;
+                    float *x, *x2;
+                    unsigned layer;
+                    std::uint64_t publications;
+                    ~Restore() {
+                        model.lib.recording_forward(false);
+                        model.X = x;
+                        model.X2 = x2;
+                        model.cur_layer = layer;
+                        model.xb_publish_count = publications;
+                    }
+                } restore{*this, X, X2, cur_layer, xb_publish_count};
+                lib.recording_forward(true);
+                exchange->record_forward(round.wire, messages, [&] {
+                    enqueue();
+                    enqueue_head(width, spec ? spec->row_flag : flag, verify ? 1U : 0U);
+                    if (!verify) exchange->enqueue_argmax(amv, ami, flag, width, stream);
+                });
+                round.producer_publications = xb_publish_count - restore.publications;
+            }, [&](const PairGraphRound& round) {
+                prepared = exchange->prepare_forward(round.wire, messages);
+                return prepared;
+            }, [&](const PairGraphRound& round) {
+                exchange->submit_forward(round.wire, reductions);
+                xb_publish_count += round.producer_publications;
+            });
+        } catch (...) {
+            if (prepared) exchange->fail_forward();
+            throw;
+        }
+        if (!ran) return false;
+        cur_layer = layers_count - 1U;
+        if (head_graph_stats && captures_before != pair_graphs.instantiations())
+            std::fprintf(stderr, "strix-decode-graph/v1 model=glm5 rank=%u route=pair-%s width=%u exchanges=%u captures=%u replays=%llu\n",
+                         opt.rank, verify ? "verify" : "decode", width, messages, pair_graphs.instantiations(),
+                         static_cast<unsigned long long>(pair_graphs.runs()));
+        return true;
+    }
+
     // sp != nullptr: speculative verify rows (one slot): checkpoints go to sp->row_flag[r], nothing throws here.
     // pfc: a chunk of a chunked prefill (rows of one slot, any count <= max_rows): attention, MoE and the dense FFN go
     // through the PrefillPath seam; the row-batched Tier A sites use pf::hc_pre_rows / pf::dense_rows (== decode bits).
     // [l0, l1) (prefill units): one layer range of a prefill piece; the residual X and the rows' slot / position
     // arrays stay in the piece's row buffers between ranges (embedding only at l0 == 0). Default: all n_layers.
-    void layers_forward(std::span<const Row> rows, unsigned n_layers, ForwardKind kind, const SpecRows* sp = nullptr,
-                        unsigned l0 = 0, unsigned l1 = ~0U, DecodeInputs* pinned = nullptr) {
+    bool layers_forward(std::span<const Row> rows, unsigned n_layers, ForwardKind kind, const SpecRows* sp = nullptr,
+                        unsigned l0 = 0, unsigned l1 = ~0U, DecodeInputs* pinned = nullptr, bool pair_head = false) {
         const bool pfc = kind == ForwardKind::Prefill;
         if (rows.empty()) throw std::invalid_argument("layers_forward: rows must be nonempty");
         if (!pfc && rows.size() > opt.step_rows)
@@ -2586,6 +2682,20 @@ struct Engine::Impl {
         hip_ok(hipMemcpyAsync(tok_d, tk, R * 4, hipMemcpyHostToDevice, stream), "tokens");
         hip_ok(hipMemcpyAsync(slot_d, sl, R * 4, hipMemcpyHostToDevice, stream), "slots");
         hip_ok(hipMemcpyAsync(pos_d, ps, R * 8, hipMemcpyHostToDevice, stream), "pos");
+        const bool pair_candidate = pair_head && R <= decode_rows && l0 == 0 && l1 == n_layers && n_layers == kLayers &&
+                                    (kind == ForwardKind::Plain || kind == ForwardKind::Verify) && opt.world == 2 &&
+                                    ::strix::serve::pair_forward_graph_enabled();
+        if (pair_candidate) select_exchange(kind, R);
+        const auto enqueue = [&] { enqueue_layer_body(rows, n_layers, kind, sp, l0, l1, seqpar, pair_candidate); };
+        if (pair_candidate && try_pair_forward(rows, n_layers, kind, sp, enqueue)) return true;
+        enqueue();
+        return false;
+    }
+
+    void enqueue_layer_body(std::span<const Row> rows, unsigned n_layers, ForwardKind kind, const SpecRows* sp,
+                            unsigned l0, unsigned l1, bool seqpar, bool exchange_selected) {
+        const bool pfc = kind == ForwardKind::Prefill;
+        const auto R = static_cast<unsigned>(rows.size());
         seg_n = 0;  // only step() collects; a verify / gate forward's marks are dropped here
         mark(segStart);
         if (l0 != 0) {
@@ -2603,7 +2713,7 @@ struct Engine::Impl {
         if (pfc && l0 == 0 && !embed_chunk.empty()) splice_embed_rows(embed_chunk, X, kHc, R, seqpar);
         mark(segEmbed);
         if (pfc && r1b) throw std::logic_error("r1b-all needs the reference prefill; the chunked prefill implements R1 prompts");
-        select_exchange(kind, R);
+        if (!exchange_selected) select_exchange(kind, R);
         if (seqpar) {
             layers_forward_seqpar(rows, n_layers, l0, l1);
             return;
@@ -2613,7 +2723,7 @@ struct Engine::Impl {
             return;
         }
         CallCtx c{&lib, rows, slot_d, pos_d, flag, stream, !pfc, sp};
-        const bool capture = ::strix::serve::forward_graphs_enabled() &&
+        const bool capture = !pair_graphs.capturing() && ::strix::serve::forward_graphs_enabled() &&
             (kind == ForwardKind::Plain || kind == ForwardKind::Verify) && native_step_paths &&
             !profiling && !layer_dump && null_layer < 0 && !route_log && !kv_shard &&
             !strix::moe_core::route_tap_active();
@@ -2856,7 +2966,7 @@ struct Engine::Impl {
             D::argmax(logits, vocab_n, vocab0, amv, ami, flags, rows, stream, flag_stride);
         };
         const auto captures = head_graphs.instantiations();
-        if (profiling || !::strix::serve::forward_graphs_enabled() || !head_graphs.try_launch(key, stream, work)) {
+        if (profiling || pair_graphs.capturing() || !::strix::serve::forward_graphs_enabled() || !head_graphs.try_launch(key, stream, work)) {
             work();
             return;
         }
@@ -2883,9 +2993,10 @@ struct Engine::Impl {
             auto& channel = static_cast<xfer::XferExchange&>(*decode_xch);
             if (channel.prepare_run_ahead(stream)) ahead_xch = &channel;
         }
+        bool paired_graph = false;
         auto enqueue_layers = [&] {
-            layers_forward(rows, opt.layers, ForwardKind::Plain, nullptr, 0U, ~0U,
-                           ahead_xch ? run_ahead_inputs->get() : nullptr);
+            paired_graph = layers_forward(rows, opt.layers, ForwardKind::Plain, nullptr, 0U, ~0U,
+                                          ahead_xch ? run_ahead_inputs->get() : nullptr, ahead_xch == nullptr);
         };
         auto enqueue_local_head = [&] {
             enqueue_head(R, flag, 0U);
@@ -2903,9 +3014,10 @@ struct Engine::Impl {
             if (first) std::fprintf(stderr, "glm hip run-ahead active rank=%u\n", opt.rank);
         } else {
             enqueue_layers();
-            enqueue_local_head();
+            if (!paired_graph) enqueue_local_head();
             if (decode_overlap) decode_overlap->prepare_next();
-            xch->argmax(amv, ami, flag, R, stream);  // the sticky flag travels with the head exchange
+            if (paired_graph) static_cast<xfer::XferExchange&>(*xch).retire_argmax();
+            else xch->argmax(amv, ami, flag, R, stream);  // the sticky flag travels with the head exchange
         }
         std::vector<std::uint32_t> out(R);
         const char* where = defer_layer_flag ? "layers / head" : "head";
@@ -3691,8 +3803,8 @@ struct Engine::Impl {
     // The verify forward + head + merge (rows prepared by verify / verify_multi, flags cleared).
     Engine::VerifyOut verify_rows(std::span<const Row> rows, const SpecRows& sp, Exchange::MergeCtl& ctl) {
         const auto R = static_cast<unsigned>(rows.size());
-        layers_forward(rows, opt.layers, ForwardKind::Verify, &sp);
-        enqueue_head(R, row_flag, 1U);
+        if (!layers_forward(rows, opt.layers, ForwardKind::Verify, &sp, 0U, ~0U, nullptr, true))
+            enqueue_head(R, row_flag, 1U);
         std::vector<Exchange::MergeRow> m(R);
         if (decode_overlap && R <= decode_rows) {
             const auto reply = decode_readback.receive(stream, *decode_overlap, 3U * R + 1U,
@@ -3829,7 +3941,12 @@ struct Engine::Impl {
 };
 
 Engine::Engine(Options options, dist::Communicator* comm) : impl_(std::make_unique<Impl>(std::move(options), comm)) {}
-Engine::~Engine() = default;
+Engine::~Engine() {
+    if (impl_->head_graph_stats && impl_->pair_graphs.runs() != 0)
+        std::fprintf(stderr, "strix-decode-graph/v1 model=glm5 rank=%u route=pair-summary captures=%u replays=%llu\n",
+                     impl_->opt.rank, impl_->pair_graphs.instantiations(),
+                     static_cast<unsigned long long>(impl_->pair_graphs.runs()));
+}
 LoadReport Engine::load(const std::function<unsigned(const mem::LoadAdmission&)>& select_max_rows,
                         const std::function<void(const mem::LoadAdmission&)>& admit_prefill,
                     const std::function<std::shared_ptr<PrefillPath>(bool)>& make_prefill) {
@@ -3951,6 +4068,7 @@ void Engine::set_embed_rows(strix::session::EmbedSplice splice) {
 void Engine::reset(std::uint32_t slot) { impl_->reset(slot); }
 void Engine::set_attn(std::shared_ptr<AttnPath> p) {
     if (impl_->kv_shard) throw std::logic_error("kvshard: replacing the attention seam is not admitted");
+    impl_->pair_graphs.clear();
     impl_->attn = std::move(p);
     impl_->native_step_paths = false;
 }
@@ -3969,6 +4087,7 @@ std::uint64_t Engine::moe_cold_bytes() const {
 void Engine::set_moe(std::shared_ptr<MoePath> p) {
     // With a prefill path installed, the new seam's tables are admitted and built first (a failure keeps the old seam).
     if (p && impl_->loaded && impl_->pf_installed && impl_->pf) impl_->warm_moe(*p, impl_->pf->admission_margin());
+    impl_->pair_graphs.clear();
     impl_->moe = std::move(p);
     impl_->native_step_paths = false;
 }
@@ -4001,6 +4120,7 @@ std::vector<std::uint32_t> Engine::route_log() const {
 void Engine::set_exchange(std::shared_ptr<Exchange> p) {
     if (!p) throw std::invalid_argument("set_exchange: null exchange");
     impl_->switch_exchange(p);
+    impl_->pair_graphs.clear();
     impl_->fallback_xch = std::move(p);
     impl_->decode_xch.reset();  // explicit seam overrides retain their original all-forward meaning
 }

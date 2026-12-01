@@ -232,6 +232,9 @@ public:
         stage_ = nullptr;
         std::vector<std::uint8_t>().swap(whole_);
     }
+    // Capture can decline a cold shape. Eager execution then grows the same
+    // workspace before any executable is allowed to reference the new image.
+    void recording_forward(bool on) noexcept { recording_forward_ = on; }
     void run(const Linear& l, const float* in, float* out, unsigned rows, hipStream_t s) const override {
         if (rows == 0) return;
         strix_matmul_desc d{};
@@ -253,6 +256,7 @@ public:
                              static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(ws_bytes_));
         }
         if (bytes > ws_bytes_) {
+            if (recording_forward_) throw std::runtime_error("glm forward graph needs a larger linear workspace");
             hip_ok(hipDeviceSynchronize(), "sync");
             if (ws_) hip_ok(hipFree(ws_), "free");
             hip_ok(hipMalloc(&ws_, bytes + (guard ? kGuard : 0)), "workspace");
@@ -597,6 +601,7 @@ private:
     strix_stream st_{};
     mutable void* ws_ = nullptr;
     mutable std::uint64_t ws_bytes_ = 0;
+    bool recording_forward_ = false;
     mutable std::uint64_t ws_generation_ = 0;
     mutable unsigned bound_rows_ = 0;
     mutable std::uint64_t bound_ = 0;

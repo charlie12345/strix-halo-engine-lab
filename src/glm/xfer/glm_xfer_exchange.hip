@@ -307,7 +307,7 @@ XferExchange::ProducerSlot XferExchange::producer_slot(unsigned rows, hipStream_
     const auto t = x.producer_target();
     auto* data = static_cast<float*>(x.tx());
     produced_ = data;
-    return {data, {t.flag, t.counter, t.sequence}};
+    return {data, t};
 }
 
 XferExchange::SplitSlot XferExchange::producer_slot_split(unsigned rows, unsigned head_cols, hipStream_t s) {
@@ -318,7 +318,7 @@ XferExchange::SplitSlot XferExchange::producer_slot_split(unsigned rows, unsigne
     auto* data = static_cast<float*>(x.tx());
     produced_ = data;
     split_cols_ = head_cols;
-    return {data, {h.flag, h.counter, h.sequence}, {t.flag, t.counter, t.sequence}};
+    return {data, h, t};
 }
 
 // Host call between the head producer's launch and the tail producer's launch: the head (rows x head_cols floats) is
@@ -344,7 +344,7 @@ void XferExchange::boundary_rows(const float* part, const float* X, const float*
     split_cols_ = 0;
     // STRIX_GLMX_FOLD=N (xport row fold): boundaries of at most N rows have their pair sum (R17, rank 0's partial
     // first) computed by the exchange progress thread; post_expand then reads one folded slot. Same bits.
-    if (fold_enabled_.load(std::memory_order_relaxed) && x.can_fold(bytes)) x.fold_next(strix::xport::RowFold::sum_f32);
+    if (fold_enabled() && x.can_fold(bytes)) x.fold_next(strix::xport::RowFold::sum_f32);
     const auto ticket = backend.post_half_sum(tag, bytes, part, produced, Publish::producer);
     ++layer_;
     if (use_bracket_) {
@@ -398,6 +398,14 @@ void XferExchange::merge_batch(std::span<MergeRow> rows, std::span<MergeCtl> con
 
 bool XferExchange::prepare_run_ahead(hipStream_t s) {
     return !use_bracket_ && ensure(s).options().run_ahead_jobs != 0U;
+}
+
+std::optional<unsigned> XferExchange::forward_replay_phase(hipStream_t s) {
+    if ((use_bracket_ && bracket_ == nullptr) || layer_ != 0 || produced_ != nullptr || split_cols_ != 0)
+        return std::nullopt;
+    auto& channel = ensure(s);
+    if (!channel.supports_replay()) return std::nullopt;
+    return channel.replay_phase();
 }
 
 void XferExchange::argmax(float* value, std::uint32_t* id, const unsigned* nonfinite, unsigned rows, hipStream_t s) {

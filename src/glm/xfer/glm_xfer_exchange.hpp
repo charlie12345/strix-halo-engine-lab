@@ -15,6 +15,7 @@
 #include <array>
 #include <atomic>
 #include <memory>
+#include <optional>
 
 namespace strix::glm::xfer {
 
@@ -79,6 +80,30 @@ public:
     bool prepare_run_ahead(hipStream_t s);
     void enqueue_argmax(float* value, std::uint32_t* id, const unsigned* nonfinite, unsigned rows, hipStream_t s);
     void retire_argmax();
+    using ForwardReplay = Exchanger::Replay;
+    [[nodiscard]] std::optional<unsigned> forward_replay_phase(hipStream_t s);
+    template <class Work>
+    void record_forward(ForwardReplay& replay, std::size_t messages, Work&& work) {
+        struct Restore {
+            XferExchange& exchange;
+            std::uint64_t layer;
+            ~Restore() {
+                exchange.layer_ = layer;
+                exchange.produced_ = nullptr;
+                exchange.split_cols_ = 0;
+            }
+        } restore{*this, layer_};
+        xf_->record_replay(replay, messages, work);
+    }
+    [[nodiscard]] bool prepare_forward(const ForwardReplay& replay, std::size_t messages) {
+        return xf_->prepare_replay(replay, messages);
+    }
+    void submit_forward(const ForwardReplay& replay, unsigned reductions) {
+        xf_->submit_replay(replay, step_);
+        layer_ += reductions;
+    }
+    [[noreturn]] void fail_forward() { xf_->fail_replay(); }
+
     void merge(MergeRow* rows, unsigned n, MergeCtl& ctl, hipStream_t s) override;
     void merge_batch(std::span<MergeRow> rows, std::span<MergeCtl> controls,
                      std::span<const unsigned> ends, hipStream_t s) override;
@@ -120,6 +145,7 @@ public:
     // Exchange row fold (xport/row_fold.hpp; STRIX_GLMX_FOLD=rows gives the module its fold slots): process-wide
     // switch for in-process A/B runs. Same bits either way.
     static void set_fold_enabled(bool on) { fold_enabled_.store(on, std::memory_order_relaxed); }
+    [[nodiscard]] static bool fold_enabled() { return fold_enabled_.load(std::memory_order_relaxed); }
 private:
     void boundary_rows(const float* part, const float* X, const float* mix, float* Xout, unsigned* flags,
                        unsigned rows, unsigned flag_stride, hipStream_t s);

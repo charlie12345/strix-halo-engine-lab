@@ -66,6 +66,14 @@
 namespace strix::deepseek41 {
 namespace {
 
+// The pair control frame carries sampled rows as one 32-bit wire mask (serve::sampling_row_wire_mask).
+template <class Row>
+[[nodiscard]] constexpr std::uint32_t wire_row_bit(Row row) {
+    static_assert(std::is_unsigned_v<Row>);
+    if (row >= Row{32}) throw std::invalid_argument("deepseek41 batch forward: sampled row exceeds the wire mask");
+    return std::uint32_t{1} << row;
+}
+
 constexpr std::size_t control_bytes = 64U << 10U;
 
 void check(hipError_t e, const char* what) {
@@ -1751,7 +1759,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
     const auto R = static_cast<std::uint32_t>(rows.size());
     if (R == 0U || R > m.row_capacity) throw std::invalid_argument("deepseek41 batch forward: rows exceed the configured step limit");
     static_assert(extended_max_rows < 32U);
-    const auto all_rows = serve::sampling_row_bit(R) - 1U;
+    const auto all_rows = wire_row_bit(R) - 1U;
     if (sampled_rows != 0U && (!m.options.sampling || (sampled_rows & ~all_rows) != 0U || first_layer != 0U || front_cut != 0U))
         throw std::invalid_argument("deepseek41 batch forward: invalid sampled row mask");
     std::array<std::uint32_t, extended_max_rows> sample_indices{};
@@ -1764,7 +1772,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
     for (std::uint32_t r = 0; r < R; ++r) {
         if (rows[r].slot >= m.slots.size()) throw std::invalid_argument("deepseek41 batch forward: no such slot");
         if (rows[r].token >= c.vocab_size) throw std::invalid_argument("deepseek41 batch forward: token outside the vocabulary");
-        if ((sampled_rows & serve::sampling_row_bit(r)) != 0U) {
+        if ((sampled_rows & wire_row_bit(r)) != 0U) {
             const auto slot = rows[r].slot;
             if (m.options.rank == 0U && (slot >= samplers.size() || samplers[slot] == nullptr))
                 throw std::invalid_argument("deepseek41 batch forward: sampled row has no request sampler");
@@ -3401,7 +3409,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                 }
                 for (std::uint32_t row = 0; row < R;) {
                     const auto first = row;
-                    while (row < R && (sampled_rows & serve::sampling_row_bit(row)) == 0U) ++row;
+                    while (row < R && (sampled_rows & wire_row_bit(row)) == 0U) ++row;
                     if (row != first) fn(first, row - first);
                     else ++row;
                 }
@@ -3584,7 +3592,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                     const auto first = used;
                     for (std::uint32_t offset = 0; offset < g.count; ++offset) {
                         const auto row = g.first + offset;
-                        if ((sampled_rows & serve::sampling_row_bit(row)) == 0U) continue;
+                        if ((sampled_rows & wire_row_bit(row)) == 0U) continue;
                         const auto address = reinterpret_cast<std::uintptr_t>(m.logits.p + std::size_t{row} * V);
                         request_rows[used++] = {{ {}, address, std::uint64_t{V} * sizeof(float), 0U},
                                                 serve::sampled_position(g.position, offset)};

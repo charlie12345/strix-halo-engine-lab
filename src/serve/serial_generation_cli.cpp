@@ -628,7 +628,11 @@ void run_serial_generation(const std::string& checkpoint, SerialGenerationOption
     // A sampled request verifies rows with the serial sampler's draw at each position (same policy and request
     // identity as the serial path below), so the ids equal serial sampled decode.
     const auto row_rule = greedy ? spec::RowRule{} : spec::RowRule(options.sampling, sampler_options.request_identity);
-    if (verify_rows > 1U) {
+    auto* sample = sampler ? &*sampler : nullptr;
+    const bool resident_speculation = options.speculation == CliSpeculation::automatic && max_rows > 1U &&
+        decoder->admits_resident_speculation(sample);
+    if (resident_speculation) verify = nullptr;
+    if (verify_rows > 1U && !resident_speculation) {
         const exec::DecodeCapabilities offered{.verifier = verify != nullptr, .sampling = true,
             .sampled_verifier = !greedy && verify && verify->supports_row_rule(true)};
         if (!offered.provides({.verifier = true, .sampled_verifier = !greedy})) {
@@ -648,7 +652,13 @@ void run_serial_generation(const std::string& checkpoint, SerialGenerationOption
     std::uint32_t cost_seeded = 0, cost_recorded = 0, chain_k = 0;
     bool cost_stored = false, prices_frozen = false;
     SerialGreedyRequestResult generated;
-    bool device_sampled = false;  // the serial path's sampled rows decided on the device (decode_sampled)
+    const bool device_sampled = !verify && sampler && device_token_sampling_enabled(options.sampling) && decoder->samples_on_device();
+    const auto plain_step = [&](std::uint32_t input, std::uint64_t position) {
+        if (device_sampled) return decoder->decode_sampled(input, *sampler, position + 1U);
+        const auto selected = decoder->decode(input, logits);
+        return sampler ? sampler->decide(logits, position + 1U, nullptr).token : selected;
+    };
+    std::uint64_t resident_accepted = 0U, resident_drafted = 0U, resident_passes = 0U, resident_emitted = 0U;
     const auto decode_start = Clock::now();
     std::deque<std::optional<spec::BlockDrafter>> arm_drafters;  // several drafters under the shared selector
     std::string selector_receipt;
@@ -682,6 +692,24 @@ void run_serial_generation(const std::string& checkpoint, SerialGenerationOption
         generated = execute_serial_token_continuation(request, [&](std::uint32_t input, std::uint64_t position) {
             return scl_decoder->step(input, position);
         }, emit);
+    } else if (resident_speculation) {
+        generated = execute_window_token_continuation(request, max_rows,
+            [&](std::uint32_t anchor, std::uint64_t position, std::uint32_t room, std::vector<std::uint32_t>& ready) {
+                const auto pass = decoder->resident_speculation_step(anchor, static_cast<std::uint32_t>(position),
+                                                                     room, request.eos_token_id, sample);
+                if (pass.keep == 0U) {
+                    ready.push_back(plain_step(anchor, position));
+                    return;
+                }
+                if (pass.status != exec::ResidentDraftVerifyStatus::committed || pass.keep > room ||
+                    pass.keep > exec::kResidentDraftVerifyRows || pass.frontier != position + pass.keep)
+                    throw std::logic_error("invalid resident draft verify publication");
+                resident_accepted += pass.accepted;
+                resident_drafted += pass.proposed;
+                resident_emitted += pass.keep;
+                ++resident_passes;
+                ready.assign(pass.ids, pass.ids + pass.keep);
+            }, emit);
     } else if (verify) {
         // The shared block setup (strix/spec/block_setup.hpp); this command line adds its request modes, the frozen
         // prices of its cost table and the diagnostic's equal prices.
@@ -764,14 +792,7 @@ void run_serial_generation(const std::string& checkpoint, SerialGenerationOption
             selector_receipt = spec::selector_receipt(selector);
         }
     } else {
-        // A decoder that samples on the device decides every sampled row there: the same ids for the request's seed,
-        // without the logits row's host copy and host transform (STRIX_SAMPLE_PATH=host keeps the host path).
-        device_sampled = sampler && device_token_sampling_enabled(options.sampling) && decoder->samples_on_device();
-        generated = execute_serial_token_continuation(request, [&](std::uint32_t input, std::uint64_t position) {
-            if (device_sampled) return decoder->decode_sampled(input, *sampler, position + 1U);
-            const auto selected = decoder->decode(input, logits);
-            return sampler ? sampler->decide(logits, position + 1U, nullptr).token : selected;
-        }, emit);
+        generated = execute_serial_token_continuation(request, plain_step, emit);
     }
     const auto decode_ms = session::cli_milliseconds(Clock::now() - decode_start - emit_time);
     const auto decode_tok_s = generated.steps_executed && decode_ms > 0.0
@@ -785,15 +806,15 @@ void run_serial_generation(const std::string& checkpoint, SerialGenerationOption
     out << "timing prompt_tokens " << prompt_size << " prefill_ms " << prefill_ms
         << " decode_tokens " << generated.steps_executed << " decode_ms "
         << (generated.steps_executed ? decode_ms : 0.0) << " decode_tok_s " << decode_tok_s << '\n';
-    if (sampler) out << "sampling path " << (device_sampled ? "device" : "host") << '\n';
+    if (sampler) out << "sampling path " << (resident_passes || device_sampled ? "device" : "host") << '\n';
     if (scl_decoder) out << scl_decoder->stats().line() << '\n';
     if (options.speculation != CliSpeculation::off) {
         const spec::SpecStats empty;
         const auto& stats = drafter ? drafter->stats() : empty;
         const auto sum = [](const auto& counts) { return std::accumulate(counts.begin(), counts.end(), std::uint64_t{}); };
-        std::uint64_t accepted = sum(stats.source_accepted), drafted = sum(stats.source_proposed),
-                      draft_passes = stats.passes - stats.source_passes[static_cast<std::size_t>(spec::Source::serial)],
-                      verify_passes = stats.verify_passes, verify_emitted = stats.verify_emitted;
+        std::uint64_t accepted = resident_accepted + sum(stats.source_accepted), drafted = resident_drafted + sum(stats.source_proposed),
+                      draft_passes = resident_passes + stats.passes - stats.source_passes[static_cast<std::size_t>(spec::Source::serial)],
+                      verify_passes = resident_passes + stats.verify_passes, verify_emitted = resident_emitted + stats.verify_emitted;
         for (const auto& arm : arm_drafters) {  // several drafters: the counts of every arm's own passes
             const auto& own = arm->stats();
             accepted += sum(own.source_accepted);

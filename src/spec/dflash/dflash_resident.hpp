@@ -98,23 +98,13 @@ inline void rms(const float* input, const std::uint16_t* gain, float* output, un
     check(status, "normalize DFlash rows");
 }
 
-struct RotateAtPosition {
-    ops::rope::SplitHalfBf16 rotary;
-    const std::uint32_t* position;
-    __device__ void operator()(std::size_t i) const {
-        auto body = rotary;
-        body.first_position = *position;
-        body(i);
-    }
-};
-
 inline void norm_rotary(float* rows_data, const std::uint16_t* gain, unsigned rows, unsigned heads, unsigned first,
                         float eps, float theta, gpu::Stream stream, const std::uint32_t* device_first = nullptr) {
     rms(rows_data, gain, rows_data, rows * heads, kHeadDim, eps, stream);
     const auto elements = std::size_t{rows} * heads * (kHeadDim / 2U);
     const ops::rope::SplitHalfBf16 rotary{rows_data, kHeadDim, heads, first, theta};
     if (device_first)
-        transform(elements, RotateAtPosition{rotary, device_first}, stream, "rotate resident DFlash heads");
+        transform(elements, ops::rope::SplitHalfBf16At{rotary, device_first}, stream, "rotate resident DFlash heads");
     else
         transform(elements, rotary, stream, "rotate DFlash heads");
 }
@@ -172,15 +162,12 @@ hipError_t attend_hip_block(unsigned kv_heads, unsigned window, const attn_core:
         return dense::append_prepared_bf16<Policy, true>(kv_heads, window, 0U, block, view, failure, stream, {}, 1U);
     const auto args = dense::bind_prepared_bf16<Policy>(kv_heads, window, 0U, block, view, failure);
     if (!Policy::valid(args)) return hipErrorInvalidValue;
-    if (device_anchor)
+    if (device_anchor) {
         ring.store_indirect(block.keys, block.values, block.count, device_anchor, nullptr, failure, stream);
-    else
-        ring.store(block.keys, block.values, block.first_position, block.count, kv_heads, failure, stream);
-    const unsigned heads = kv_heads * kGroup;
-    if (split_workspace.empty()) {
-        using Replay = dense::PreparedBf16BlockPolicy<Policy, RowWindow, false>;
-        return dense::launch<Replay, true>({args, device_anchor}, heads, stream);
+        return dense::launch_prepared_bf16_block_replay<Policy, RowWindow>(args, device_anchor, stream, split_workspace);
     }
+    ring.store(block.keys, block.values, block.first_position, block.count, kv_heads, failure, stream);
+    const unsigned heads = kv_heads * kGroup;
     const auto splits = dense::block_key_split_capacity(block.count, window);
     using Replay = dense::PreparedBf16BlockPolicy<Policy, RowWindow, true>;
     return dense::launch<Replay, true>({args, device_anchor}, heads, stream, split_workspace.data(), splits);
@@ -423,17 +410,8 @@ class Resident final : public ChainDrafter {
     using Projection = core::Bf16RowProjection;
 
 public:
-    struct ProposalStorage {
-        std::span<std::uint32_t> tokens;
-        std::span<double> probabilities;
-        ResidentTokenDraftBatch* batch = nullptr;
-    };
-
-    struct ResidentProposals {
-        const std::uint32_t* ids;
-        const unsigned* failure;
-        const ResidentTokenDraftBatch* batch;
-    };
+    using ProposalStorage = ResidentBlockProposalStorage;
+    using ResidentProposals = ResidentBlockProposals;
 
     Resident(Target target, const std::filesystem::path& dir, profile::Name tier = profile::Name::standard,
              BlockSplitQualification split = {}, unsigned lane_slots = 1U)
@@ -653,6 +631,24 @@ public:
             return c_.block <= target_.graph_context_rows() && c_.block <= context_chunk();
         }
         return false;
+    }
+
+    [[nodiscard]] unsigned resident_block() const noexcept { return c_.block; }
+    [[nodiscard]] unsigned resident_context_window() const noexcept { return c_.window; }
+    [[nodiscard]] exec::DraftGraphInput stage_resident_context(
+        const exec::ResidentDraftVerifyInput& input, unsigned count, const TokenSampler*) {
+        if (supports_captured_context()) return stage_captured_context(input, count);
+        // Width-specific weight images keep the eager projection shape.
+        prepare_resident_context(input, count);
+        return {nullptr, input.frontier, 0U, input.frontier, input.anchor};
+    }
+    void publish_resident_context(const exec::DraftGraphInput& input) {
+        if (input.taps) publish_captured_context(input);
+    }
+    [[nodiscard]] ResidentProposals enqueue_block_proposals(const exec::ResidentDraftVerifyInput* input,
+        const exec::DraftGraphInput* context, unsigned count, const TokenSampler* sampler, ProposalStorage storage) {
+        return enqueue_captured_proposal(input, count, true, sampler, storage,
+                                         supports_captured_context() ? context : nullptr);
     }
 
     // Owners of a joint draft/verify graph stage this metadata alongside

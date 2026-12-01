@@ -758,16 +758,23 @@ public:
         bool compact{};
         bool operator==(const WindowBinding&) const = default;
     };
+    [[nodiscard]] bool admits_resident_window() const noexcept { return host_taps_off(); }
+    using ResidentWindowSubmit = std::function<void(const std::function<void()>&)>;
     struct WindowProgram {
         WindowBinding binding;
         exec::StepBlock block;
         MiniCohortLanes lanes;
+        exec::StepBlock* resident_block = nullptr;
+        const ResidentWindowSubmit* resident_submit = nullptr;
+        const std::function<void()>* resident_finish = nullptr;
     };
     void set_window_program(const WindowProgram* program) noexcept {
         window_program_ = program;
         window_replayed_ = false;
     }
-    [[nodiscard]] exec::StepBlock* window_block() { return window_graphs_.block(); }
+    [[nodiscard]] exec::StepBlock* window_block() {
+        return window_program_ && window_program_->resident_block ? window_program_->resident_block : window_graphs_.block();
+    }
     [[nodiscard]] bool window_capturing() const noexcept { return window_lanes_ != nullptr; }
     [[nodiscard]] bool window_replayed() const noexcept { return window_replayed_; }
     // Window programs that ran so far (monotonic): window_replayed() is cleared with the program when the append ends,
@@ -790,9 +797,7 @@ public:
         const auto& program = *window_program_;
         // The host route of the replayed window (finish reads its flags); the capture's start_chunk sets the same one.
         prepare_route(chunk.rows, MiniAppendKind::verify);
-        auto binding = program.binding;
-        binding.taped = taped;
-        const bool ran = window_graphs_.try_launch(stream_, true, host_taps_off(), program.block, [&] {
+        const auto enqueue = [&] {
             auto lanes = program.lanes;
             auto* block = window_block();
             lanes.lanes = exec::step_lane_view(block, lanes.lanes.entries, lanes.lanes.slots, chunk.rows);
@@ -804,7 +809,14 @@ public:
             window_lanes_ = &lanes;
             clear_flags();
             work();
-        }, binding);
+        };
+        if (program.resident_submit) {
+            (*program.resident_submit)(enqueue);
+            return true;
+        }
+        auto binding = program.binding;
+        binding.taped = taped;
+        const bool ran = window_graphs_.try_launch(stream_, true, host_taps_off(), program.block, enqueue, binding);
         window_replayed_ = ran;
         window_runs_ += ran ? 1U : 0U;
         return ran;
@@ -888,7 +900,13 @@ public:
 #endif
     }
 
+    [[nodiscard]] std::span<const unsigned> resident_verify_flags() { return active_flags(); }
+
     void finish() {
+        if (window_program_ && window_program_->resident_finish) {
+            (*window_program_->resident_finish)();
+            return;
+        }
         std::array<unsigned, (1U + kMiniMaxVerifyRows) * kLogicalVisits> storage{};
         const auto active = active_flags().size();
         // Packed cohort rows (served route lever) can route more rows than the verify window: a host copy that grows

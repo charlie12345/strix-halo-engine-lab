@@ -6,6 +6,8 @@
 #include "inkling2_mini_resident_backend.hpp"
 #include "ops/rope/split_half_device.hpp"
 #include "strix/spec/lane/block_batch.hpp"
+#include "spec/dflash/dflash_rows.hpp"
+#include "spec/dspark/device/resident_taps.hpp"
 
 #if defined(__HIPCC__)
 #include "core/hip_weight_uploader.hpp"
@@ -102,11 +104,14 @@ inline void rms(float* input, const std::uint16_t* gain, float* output,
 }
 
 inline void norm_rotary(float* input, const std::uint16_t* gain, unsigned rows, unsigned heads,
-                        unsigned first, mini_gpu::Stream stream) {
+                        unsigned first, mini_gpu::Stream stream, const std::uint32_t* device_first = nullptr) {
     rms(input, gain, input, rows * heads, kHeadWidth, stream);
-    mini_gpu::check(core::pointwise::elements(std::size_t{rows} * heads * (kHeadWidth / 2U),
-        ops::rope::SplitHalfBf16{input, kHeadWidth, heads, first, MiniDSparkCheckpoint::rope_theta}, stream),
-        "rotate DSpark heads");
+    const auto elements = std::size_t{rows} * heads * (kHeadWidth / 2U);
+    const ops::rope::SplitHalfBf16 rotation{input, kHeadWidth, heads, first, MiniDSparkCheckpoint::rope_theta};
+    const auto status = device_first
+        ? core::pointwise::elements(elements, ops::rope::SplitHalfBf16At{rotation, device_first}, stream)
+        : core::pointwise::elements(elements, rotation, stream);
+    mini_gpu::check(status, "rotate DSpark heads");
 }
 
 inline void fuse(const std::uint16_t* taps, const float* coefficients, const std::uint16_t* gain,
@@ -221,8 +226,58 @@ public:
         }
     }
 
+    // A long initial prompt keeps its eager projection widths. Subsequent
+    // passes project at most one block of newly committed taps in the graph.
+    template <class Backend>
+    [[nodiscard]] exec::DraftGraphInput stage(std::span<const std::uint16_t> taps, Backend& backend, unsigned max_rows,
+        unsigned* failure, mini_gpu::Stream stream) {
+        const auto count = taps.size() / MiniDSparkTapPlan::width;
+        if (count < projected_ || count == 0U || count > positions_ ||
+            taps.size() % MiniDSparkTapPlan::width != 0U || max_rows < D::block || D::block > kChunk)
+            throw std::invalid_argument("invalid captured DSpark tap frontier");
+        const auto end = static_cast<unsigned>(count);
+        if (end - projected_ > D::block) refresh(taps, backend, max_rows, failure, stream);
+        return {taps.data(), projected_, end - projected_, end, 0U};
+    }
+
+    template <class Backend>
+    void enqueue(const exec::DraftGraphInput* input, Backend& backend, unsigned* failure, mini_gpu::Stream stream) {
+        using Mix = core::row_transforms::MixBf16Rows<MiniDSparkTapPlan::count>;
+        const auto project = [&](const auto& operation, unsigned rows, const std::uint16_t* gain, float* output) {
+            mini_gpu::check(core::pointwise::elements(std::size_t{rows} * kHiddenWidth, operation, stream),
+                            "mix captured DSpark taps");
+            mini_dspark_device::rms(output, gain, output, rows, kHiddenWidth, stream);
+        };
+        for (unsigned layer = 0; layer < D::layers; ++layer) {
+            const auto prefix = "layers." + std::to_string(layer) + ".";
+            const std::array projections{
+                core::Bf16RowProjection{weights_.get(prefix + "self_attn.k_proj_ctx.weight"), kKvWidth, keys_.data(), true},
+                core::Bf16RowProjection{weights_.get(prefix + "self_attn.v_proj_ctx.weight"), kKvWidth, values_.data(), true}};
+            project(spec::dspark::MixCapturedTaps<MiniDSparkTapPlan::count, false>{Mix{nullptr, weights_.fusion(layer), mixed_.data(),
+                kHiddenWidth}, input}, D::block, weights_.get(prefix + "dflare_norm.weight"), mixed_.data());
+            backend.dense(mixed_.data(), kHiddenWidth, D::block, projections);
+            mini_dspark_device::norm_rotary(keys_.data(), weights_.get(prefix + "self_attn.k_norm_ctx.weight"),
+                                            D::block, kKvHeads, 0U, stream, &input->tap_begin);
+            const auto kv = cache(layer);
+            mini_gpu::check(core::pointwise::elements(std::size_t{D::block} * kKvWidth,
+                spec::dflash::row_ops::StoreIndirectKv{keys_.data(), values_.data(), kv.keys, kv.values,
+                    &input->tap_begin, &input->tap_rows, kKvWidth, kv.wrapped ? kv.slots : 0U, failure}, stream),
+                "store captured DSpark context");
+        }
+        project(spec::dspark::MixCapturedTaps<MiniDSparkTapPlan::count, true>{Mix{nullptr, weights_.fusion(D::layers), markov_.data(),
+            kHiddenWidth}, input}, 1U, weights_.get("markov_head.dflare_norm.weight"), markov_.data());
+    }
+
+    void publish(const exec::DraftGraphInput& input) {
+        if (input.tap_begin != projected_ || input.frontier < input.tap_begin ||
+            input.frontier - input.tap_begin != input.tap_rows || input.tap_rows > D::block)
+            throw std::logic_error("stale DSpark tap projection");
+        projected_ = input.frontier;
+    }
+
     // A new target sequence (a served slot reused): the next refresh projects its rows from position 0 again.
     void reset() noexcept { projected_ = 0U; }
+    [[nodiscard]] unsigned projected() const noexcept { return projected_; }
 
     [[nodiscard]] session::VisitKvRows cache(unsigned layer) {
         return session::slice_kv_visit(cache_plan_, layer, cache_.planes());

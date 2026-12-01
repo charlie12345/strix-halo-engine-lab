@@ -770,6 +770,40 @@ public:
         else committed_ += chunk.rows;
     }
 
+    [[nodiscard]] bool admits_resident_tape(KvAppendChunk chunk, std::span<const float> checkpoint,
+        std::span<const std::uint16_t> kv_checkpoint) const {
+        if (chunk.rows > tape_rows_ || checkpoint.size() < history_.size() ||
+            spans_overlap(tape_, checkpoint) || spans_overlap(tape_, kv_checkpoint)) return false;
+        for (const auto visit : Plan::visits())
+            if (overwrites_committed_row(plan_.visit(visit), chunk)) return false;
+        return true;
+    }
+
+    // Describe the ordered device rebuild of the convolution histories.
+    template <class Stream>
+    void visit_resident_history(std::span<const float> checkpoint, Stream stream) const {
+        for (const auto visit : Plan::visits()) {
+            const auto& layout = plan_.visit(visit);
+            const auto rows = layout.history_rows;
+            for (std::size_t channel = 0U; channel < layout.convolution_widths.size(); ++channel) {
+                const auto width = layout.convolution_widths[channel];
+                if (rows == 0U || width == 0U) continue;
+                const auto offset = static_cast<std::size_t>(layout.convolution_offsets[channel]);
+                stream(history_.data() + offset, checkpoint.data() + offset, tape_.data() + tape_offset(visit, channel),
+                       rows, width);
+            }
+        }
+    }
+
+    // The device work already rebuilt a shorter prefix from the tape and the
+    // checkpoint. The caller checked the completion and the reply's lease.
+    void publish_resident_tape(unsigned keep) {
+        if (poisoned_ || !pending_ || !pending_->taped || pending_->external || keep == 0U || keep > pending_->rows)
+            throw std::invalid_argument("invalid resident taped prefix");
+        committed_ += keep;
+        pending_.reset();
+    }
+
     // Full acceptance publishes the existing append. Partial acceptance of a
     // taped chunk rebuilds the convolution histories from the checkpoint and the
     // tape (copies only, no forward). Otherwise it restores the base convolution

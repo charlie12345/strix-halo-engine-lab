@@ -4672,7 +4672,7 @@ if(STRIX_ENABLE_HIP_RUNTIME)
 
     add_executable(strix-inkling2-mini-hip apps/inkling2_mini_hip.hip)
     target_link_libraries(strix-inkling2-mini-hip PRIVATE strix_tiled_core strix_hip_runtime strix_inkling2_mini_checkpoint strix_core strix_serve strix_device_hip
-        strix_spec_dflash strix_draft_runner)  # a low-bit load binds its declared device
+        strix_spec_dflash strix_draft_runner strix_hip_token_sampling)  # a low-bit load binds its declared device
     strix_target_warnings(strix-inkling2-mini-hip)
     target_compile_options(strix-inkling2-mini-hip PRIVATE -O3 -mno-wavefrontsize64 -ffp-contract=off -fno-fast-math
         -fdenormal-fp-math=ieee -fhip-fp32-correctly-rounded-divide-sqrt)
@@ -6226,6 +6226,7 @@ int main() { return 0; }"
         set_tests_properties(strix-hip-qwen-router-bf16-tests PROPERTIES LABELS "gpu" RUN_SERIAL TRUE
             ENVIRONMENT "STRIX_Q6P=1;STRIX_QWEN_ROUTER_BF16=1")
         add_executable(strix-hip-token-sampling-device-tests tests/hip_token_sampling_device_tests.hip)
+        target_include_directories(strix-hip-token-sampling-device-tests PRIVATE src)
         set_target_properties(strix-hip-token-sampling-device-tests PROPERTIES
             HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
         target_link_libraries(strix-hip-token-sampling-device-tests PRIVATE strix_hip_runtime)

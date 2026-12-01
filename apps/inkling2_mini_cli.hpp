@@ -5,6 +5,7 @@
 #include "inkling2/inkling2_mini_weight_options.hpp"
 #include "strix/profile/all_on_engaged.hpp"
 #include "strix/exec/route_capabilities.hpp"
+#include "strix/exec/draft_graph.hpp"
 #include "strix/serve/serial_generation_cli.hpp"
 #include "strix/session/gate_order_null.hpp"
 #include "strix/session/head_gate_cli.hpp"
@@ -153,18 +154,20 @@ inline Options parse(int argc, char** argv, const serve::SerialGenerationFamily&
     if (!generation.speculation_requested && !gate && !generation.tokenize_file && family.supports_speculation &&
         mini_speculation(options.tier))
         options.generation.speculation = serve::CliSpeculation::automatic;
+    const bool resident_sampling = native && exec::resident_draft_verify_requested() &&
+        (options.tier.profile == profile::Name::fast || options.tier.profile == profile::Name::turbo);
     if (options.dspark) {
         if (gate || generation.tokenize_file || generation.speculation != serve::CliSpeculation::automatic ||
-            token_sampling_enabled(generation.sampling))
-            throw std::invalid_argument("--dspark requires greedy --speculation auto with model generation");
+            (token_sampling_enabled(generation.sampling) && !resident_sampling))
+            throw std::invalid_argument("--dspark requires --speculation auto and an admitted draft sampling route");
         if (generation.logits && std::filesystem::exists(generation.logits) && std::filesystem::exists(options.dspark) &&
             std::filesystem::equivalent(generation.logits, options.dspark))
             throw std::invalid_argument("logits output must differ from the DSpark sidecar");
     }
     if (options.dflash) {
         if (gate || generation.tokenize_file || generation.speculation != serve::CliSpeculation::automatic ||
-            token_sampling_enabled(generation.sampling))
-            throw std::invalid_argument("--dflash requires greedy --speculation auto with model generation");
+            (token_sampling_enabled(generation.sampling) && !resident_sampling))
+            throw std::invalid_argument("--dflash requires --speculation auto and an admitted draft sampling route");
     }
     options.weights.lowbit_turbo = mini_lowbit_turbo(options.tier);
     if (native) apply_mini_lowbit_head(options.weights, options.tier, backend == "hip");
@@ -252,11 +255,12 @@ enum class CudaDecoder { program, resident };
 inline constexpr exec::DecodeCandidate<CudaDecoder> kProgramDecoder{CudaDecoder::program, exec::DecodeCapabilities{.sampling = true}};
 inline constexpr exec::DecodeCandidate<CudaDecoder> kCudaDecoders[]{
     kProgramDecoder,
-    {CudaDecoder::resident, {.verifier = true, .taps = true, .sampling = true}},
+    {CudaDecoder::resident, {.verifier = true, .taps = true, .sampling = true, .sampled_verifier = true}},
 };
 
 inline CudaStepRoute resolve_cuda_step_route(const Options& options, const StepProgramOptions& program_options,
-                                             weight::FormatId storage, bool resident_k1, bool integer_projection = false) {
+                                             weight::FormatId storage, bool resident_k1, bool integer_projection = false,
+                                             bool resident_sampling = false) {
     using Mode = serve::CliSpeculation;
     const auto requested_mode = options.generation.speculation;
     if (integer_projection) {
@@ -286,10 +290,10 @@ inline CudaStepRoute resolve_cuda_step_route(const Options& options, const StepP
     // replay choice or a gate run keeps the former resolution. A run that can never draft (token sampling: the shared CLI
     // loads it with speculation off) keeps the step program too; an embeddings prompt, known only at load, binds the
     // plain rows of the verifying route to the step program instead (DeviceCliDecoder::decode).
-    const bool automatic_route = requested_mode == Mode::automatic && has_decode && !options.gate_manifest &&
+    const bool sampled = token_sampling_enabled(options.generation.sampling);
+    const bool automatic_route = requested_mode == Mode::automatic && (!sampled || resident_sampling) && has_decode && !options.gate_manifest &&
                            !options.step_graphs && !program_options.requested && !program_options.latency_forms_set &&
                            program_options.epilogue_fusion;
-    const bool sampled = token_sampling_enabled(options.generation.sampling);
     const auto verifying_route = automatic_route
         ? exec::resolve_decode_route(std::span{kCudaDecoders},
               {.verifier = true, .taps = true, .sampling = sampled, .sampled_verifier = sampled})

@@ -20,6 +20,14 @@ namespace strix::session {
 #define STRIX_DRAFT_VERIFY_HD
 #endif
 
+// A taped prefix keeps the final history_size floats of checkpoint ++ tape.
+[[nodiscard]] STRIX_DRAFT_VERIFY_HD constexpr float resident_history_value(
+    const float* checkpoint, const float* tape, std::size_t history_size,
+    unsigned channels, unsigned keep, std::size_t index) noexcept {
+    const auto source = index + std::size_t{keep} * channels;
+    return source < history_size ? checkpoint[source] : tape[source - history_size];
+}
+
 struct ResidentVerifyPick {
     std::uint32_t token = exec::kStepNoParent;
     bool accepted = false;    // Acceptance of the draft conditioning the next row.

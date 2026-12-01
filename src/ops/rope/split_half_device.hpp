@@ -31,4 +31,15 @@ struct SplitHalfBf16 {
     }
 };
 
+struct SplitHalfBf16At {
+    SplitHalfBf16 rotary;
+    const std::uint32_t* position;
+
+    __device__ void operator()(std::size_t i) const {
+        auto body = rotary;
+        body.first_position = *position;
+        body(i);
+    }
+};
+
 }  // namespace strix::ops::rope

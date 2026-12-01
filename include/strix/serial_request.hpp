@@ -69,6 +69,13 @@ struct SerialTokenContinuationRequest {
     const std::function<std::uint32_t(std::uint32_t, std::uint64_t)>& decode,
     const std::function<void(std::uint32_t)>& emit = {});
 
+// A window consumes the anchor and commits one input for each returned ID.
+using SerialTokenWindow = std::function<void(std::uint32_t, std::uint64_t, std::uint32_t,
+                                             std::vector<std::uint32_t>&)>;
+[[nodiscard]] SerialGreedyRequestResult execute_window_token_continuation(
+    const SerialTokenContinuationRequest&, std::uint32_t max_rows, const SerialTokenWindow&,
+    const std::function<void(std::uint32_t)>& emit = {});
+
 // One request on an ordered device stream, with two separately fenced reply slots.
 // Selection and feedback of the next input are owned by the backend. With EOS
 // enabled, a queued step after EOS must leave state and RNG untouched.

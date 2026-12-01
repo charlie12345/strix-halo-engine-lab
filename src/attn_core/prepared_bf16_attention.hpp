@@ -188,6 +188,23 @@ struct PreparedBf16BlockPolicy : Policy {
     }
 };
 
+// The caller enqueues the K/V stores for the descriptor's positions first.
+template <class Policy, bool RowWindow>
+hipError_t launch_prepared_bf16_block_replay(PreparedBf16Args args, const std::uint32_t* position,
+    hipStream_t stream, std::span<float> workspace = {}) {
+    if (!Policy::valid(args) || !position) return hipErrorInvalidValue;
+    const auto heads = args.kv_heads * Policy::Shape::group;
+    if (workspace.empty()) {
+        using Replay = PreparedBf16BlockPolicy<Policy, RowWindow, false>;
+        return launch<Replay, true>({args, position}, heads, stream);
+    }
+    const auto splits = block_key_split_capacity(args.rows, args.window);
+    if (splits == 0U || workspace.size() / splits / heads / (Policy::Shape::dim + 2U) < args.rows)
+        return hipErrorInvalidValue;
+    using Replay = PreparedBf16BlockPolicy<Policy, RowWindow, true>;
+    return launch<Replay, true>({args, position}, heads, stream, workspace.data(), splits);
+}
+
 template <class Policy>
 bool can_launch_prepared_bf16(const typename Policy::Args& args, std::size_t workspace_size, unsigned splits) {
     if (!Policy::valid(args) || splits == 0) return false;

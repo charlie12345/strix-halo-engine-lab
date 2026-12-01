@@ -4,6 +4,7 @@
 #include "strix/head_argmax.hpp"
 #if defined(__HIPCC__)
 #include "strix/hip_generation_output.hpp"
+#include "core/pointwise.hpp"
 #else
 #include "cuda/core/head_argmax.cuh"
 #endif
@@ -28,7 +29,7 @@ __host__ __device__ inline std::uint32_t greedy_reply_token(const HipGreedyRowsR
 struct StoreGreedyReplyToken {
     const HipGreedyRowsReply* reply;
     std::uint32_t* result;
-    __device__ void operator()(std::size_t) const { *result = greedy_reply_token(*reply); }
+    __device__ void operator()(std::size_t row) const { result[row] = greedy_reply_token(reply[row]); }
 };
 
 // Greedy over a contiguous logits matrix in one stream. The shared selector
@@ -87,6 +88,15 @@ public:
         }
         submitted_rows_ = rows;
     }
+    void export_device_tokens(unsigned rows, std::uint32_t* tokens, device::native::Stream stream) const {
+        for (unsigned base = 0U; base < rows; base += hip_greedy_rows_max) {
+            const auto count = std::min(rows - base, hip_greedy_rows_max);
+            const auto* replies = device_replies_[base / hip_greedy_rows_max];
+            device::native::check(pointwise::elements(count, StoreGreedyReplyToken{replies, tokens + base}, stream),
+                                  "export resident HIP greedy tokens");
+        }
+    }
+
     // Row 0 picked by another device producer that writes the same token and status as enqueue over the full row
     // (e.g. the EXACT screened head, core/hip_screened_head.hpp): `produce` enqueues it on the stream with the
     // device-visible reply of row 0; token(0) then reads it after the same stream fence.
@@ -169,7 +179,7 @@ public:
     // Rows start every row_stride floats (row_stride >= vocabulary), e.g. a padded pitch that keeps each
     // row 16-byte aligned for the dense head that writes it. Picks equal those of the contiguous rows.
     void enqueue_rows(std::span<const float> logits, unsigned rows, std::size_t row_stride,
-                      device::native::Stream stream) {
+                      device::native::Stream stream, bool readback = true) {
         namespace argmax = cuda::core::head_argmax;
         submitted_rows_ = 0;
         if (rows > capacity_ || !::strix::head_argmax::strided_rows_fit(logits.size(), rows, row_stride, vocabulary_))
@@ -177,8 +187,8 @@ public:
         device::native::check(argmax::pick_rows(
             {logits.data(), row_stride, vocabulary_, rows, 0U, chunks_, partials_.data()},
             argmax::EmitIndexOrNone{device_tokens_.data()}, stream), "enqueue resident CUDA greedy pick");
-        device::native::copy(replies_.get(), device_tokens_.data(), rows * sizeof(std::uint32_t),
-                             device::native::device_to_host, stream);
+        if (readback) device::native::copy(replies_.get(), device_tokens_.data(), rows * sizeof(std::uint32_t),
+                                          device::native::device_to_host, stream);
         submitted_rows_ = rows;
     }
 

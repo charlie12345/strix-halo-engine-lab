@@ -129,6 +129,31 @@ SerialGreedyRequestResult execute_serial_token_continuation(
         [&](std::uint32_t input, std::uint64_t position) { pending = decode(input, position); }, emit);
 }
 
+SerialGreedyRequestResult execute_window_token_continuation(
+    const SerialTokenContinuationRequest& request, std::uint32_t max_rows, const SerialTokenWindow& window,
+    const std::function<void(std::uint32_t)>& emit) {
+    if (!window || max_rows == 0U) throw std::invalid_argument("invalid serial token window");
+    std::vector<std::uint32_t> ready;
+    std::size_t cursor = 0U;
+    return execute_serial_token_continuation(request, [&](std::uint32_t anchor, std::uint64_t position) {
+        if (cursor == ready.size()) {
+            const auto emitted = position - request.start_position + 1U;
+            const auto room = static_cast<std::uint32_t>(std::min({request.max_new_tokens - emitted,
+                request.context_capacity - position, std::uint64_t{max_rows}}));
+            ready.clear();
+            cursor = 0U;
+            window(anchor, position, room, ready);
+            if (ready.empty() || ready.size() > room)
+                throw std::logic_error("serial token window produced an invalid reply");
+            for (std::size_t i = 0U; i < ready.size(); ++i)
+                if (ready[i] >= request.vocab_size ||
+                    (request.stop_on_eos && ready[i] == request.eos_token_id && i + 1U != ready.size()))
+                    throw std::logic_error("serial token window crossed a stop");
+        }
+        return ready[cursor++];
+    }, emit);
+}
+
 SerialGreedyRequestResult execute_resident_decode(
     const SerialTokenContinuationRequest& request, ResidentDecodeQueue& queue,
     const std::function<void(std::span<const std::uint32_t>)>& emit) {

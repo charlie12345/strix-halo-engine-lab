@@ -11,4 +11,8 @@ constexpr unsigned kDefaultCases = 400U;
 #define STRIX_TEST_DRAFT hip_draft_for_testing
 #define STRIX_TEST_RT(name) hip##name
 
+#define STRIX_TEST_PREPARE_RESIDENT hip_prepare_resident_verify
+#define STRIX_TEST_RESIDENT_CASES resident_verify_cases
+
+#include "token_sampling_resident_cases.inl"
 #include "token_sampling_device_cases.inl"

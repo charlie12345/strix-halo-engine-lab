@@ -30,6 +30,7 @@
 #include "strix/serve/prefill_group.hpp"
 #include "strix/session/embed_splice_device.hpp"
 #include "strix/exec/verify_program.hpp"
+#include "strix/spec/verify/draft_verify_runner.hpp"
 #include "strix/session/slot_rows.hpp"
 
 #if !defined(__HIPCC__)
@@ -1184,6 +1185,91 @@ public:
     [[nodiscard]] bool slot0_taps_complete() const noexcept { return !draft_taps_.span().empty() && !slot0_taps_stale_; }
     // Sequences slot 0 has started (reset_slot(0)): a model drafter reading slot 0's taps restarts its context on a change.
     [[nodiscard]] std::uint64_t slot0_sequence() const noexcept { return slot0_sequence_; }
+
+    [[nodiscard]] bool admits_resident_draft_verify() const {
+#if defined(__HIPCC__)
+        if (!verify_rows_) return false;
+#endif
+        return backend_.step_graphs() && backend_.admits_resident_window() && !eager_kv() && tape_rows_ >= 2U &&
+               !slot_directory_.span().empty() && slot0_taps_complete();
+    }
+
+    [[nodiscard]] exec::ResidentDraftVerifyLease resident_draft_lease(std::uint64_t pass) const {
+        return {slot0_sequence(), pass, 0U};
+    }
+
+    [[nodiscard]] std::span<const unsigned> resident_verify_flags() { return backend_.resident_verify_flags(); }
+
+    [[nodiscard]] mini_gpu::Stream resident_draft_stream() const { return stream_.get(); }
+    [[nodiscard]] std::uint64_t resident_draft_identity() const {
+        return (static_cast<std::uint64_t>(backend_.lowbit_arithmetic()) << 1U) |
+               static_cast<std::uint64_t>(backend_.lowbit_chunk());
+    }
+
+    [[nodiscard]] unsigned resident_draft_context() const { return cohort_context_; }
+
+    [[nodiscard]] bool admits_resident_draft_width(unsigned first, unsigned width) {
+        auto& state = slots_.front()->state();
+        return width >= 2U && width <= max_verify_rows() && first == state.committed() &&
+               state.admits_resident_tape({first, width}, history_backup_.span(), kv_backup_.span());
+    }
+
+    template <class Pass, class Submit>
+    void stage_resident_draft(Pass& pass, Submit&& submit, unsigned first, unsigned width,
+                              session::ResidentVerifyTransaction& transaction) {
+        auto& state = slots_.front()->state();
+        pending_scores_ = {};
+        last_logit_rows_ = 0U;
+        select_lowbit_arithmetic(MiniAppendKind::verify, 0U, 1U, width);
+        const auto elements = std::size_t{width} * kHiddenWidth;
+        const auto embeddings = embeddings_.span().first(elements);
+        const auto ws = workspace(&state);
+        pass.bind_history(state, ws.convolution_checkpoint);
+        const std::array<unsigned, exec::kResidentDraftVerifyRows> placeholder{};
+        auto program = window_program(state, std::span(placeholder).first(width), width, false, false);
+        if (!program) throw std::logic_error("resident verify window has no device binding");
+        const MiniResidentBackend::ResidentWindowSubmit enqueue = std::forward<Submit>(submit);
+        const std::function<void()> wait = [&] { pass.wait(); };
+        program->resident_block = pass.target_step();
+        program->resident_submit = &enqueue;
+        program->resident_finish = &wait;
+        backend_.set_window_program(&*program);
+        struct ClearWindow {
+            MiniResidentBackend& backend;
+            ~ClearWindow() { backend.set_window_program(nullptr); }
+        } clear_window{backend_};
+
+        MiniResidentForward forward(backend_, state, ws);
+        forward.set_visits(visit_first_, visit_last_);
+        const auto scores = pass.logits();
+        transaction.submit();
+        forward.append({first, width}, embeddings, hidden_.span().first(elements),
+            [&](MiniResidentChunk, MiniConstRows rows) {
+#if defined(__HIPCC__)
+                project_head_rows(rows.data(), width, scores);
+#else
+                for (unsigned row = 0U; row < width; ++row)
+                    project_head(rows.data() + std::size_t{row} * kHiddenWidth,
+                                 scores.subspan(row * kLogitPitch, kOutputVocabulary), true);
+#endif
+            }, [&] {
+                if (!transaction.observe(pass.reply()))
+                    throw std::runtime_error("invalid device resident draft verify reply");
+            }, [&] {
+                if (!backend_.window_capturing())
+                    throw std::logic_error("resident verify requires device window metadata");
+                embed({}, embeddings, width, MiniAppendKind::verify);
+            }, [&] { pass.enqueue_reply(); }, true);
+    }
+
+    void publish_resident_draft(unsigned keep) { slots_.front()->state().publish_resident_tape(keep); }
+
+    void retire_resident_draft() noexcept {
+        if (auto* state = slots_.front()->active_state()) {
+            state->poison();
+            state->drain_or_poison([&] { mini_gpu::synchronize(stream_.get()); });
+        }
+    }
 
     // EngineVerifyTarget binding. All replies are validated before exposing the
     // staged rows. A caller may also request the raw scores for every row.

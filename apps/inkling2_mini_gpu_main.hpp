@@ -15,6 +15,7 @@
 #include "inkling2/inkling2_mini_verify_cost.hpp"
 #include "inkling2/inkling2_mini_resident_dflash.hpp"
 #include "inkling2/inkling2_mini_resident_dspark.hpp"
+#include "spec/verify/resident_block_pass.hpp"
 #include "inkling2/inkling2_mini_weight_device.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/profile/decline.hpp"
@@ -65,7 +66,7 @@ public:
                    load.verify_rows > kMiniMaxVerifyRows &&
                        mini_verify_limit(load.packed_decode) == kMiniWideVerifyRows, false, kv_form,
                    kv_host_tail_rows, sp3_experts, 0U, 0U, kv_paged, tensor_formats),
-          projected_bias_(attn_projected_bias), block_wins_ties_(block_wins_ties) {
+          projected_bias_(attn_projected_bias), block_wins_ties_(block_wins_ties), tier_(tier) {
         if (tensor_formats.attention() && (integer.active() || dense_a4w4 != 0U))
             throw std::invalid_argument("choose one attention projection format");
         decoder_.set_integer_projection(integer, tier);
@@ -163,6 +164,7 @@ public:
         if (decoder_.window_programs())
             std::cerr << "inkling2 verify window programs captured " << decoder_.window_program_captures() << '\n';
 #endif
+        resident_owner_.report(can_resident_dflash() ? "dflash" : "dspark");
         dump_taps();
     }
     DeviceCliDecoder(const DeviceCliDecoder&) = delete;
@@ -203,6 +205,24 @@ public:
         if (!table) return decoder_.prefill(ids, logits);
         const auto run = session::resolve_embed_run(ids, table, {kHiddenWidth});
         return decoder_.prefill_spliced(run.tokens, run.splice, logits);
+    }
+
+    [[nodiscard]] bool admits_resident_speculation(const TokenSampler* sampler) const override {
+        if (!exec::resident_draft_verify_requested() || (!dflash_ && !drafter_)) return false;
+        const bool sampling_allowed = spec::resident_block_sampler_supported(
+            sampler, tier_ == profile::Name::fast || tier_ == profile::Name::turbo);
+        const bool admitted = sampling_allowed && (can_resident_dflash() || (drafter_ && !drafter_->failed())) &&
+                              decoder_.admits_resident_draft_verify();
+        if (!admitted)
+            std::cerr << "strix-resident-draft/v1 effective=off reason="
+                      << (sampling_allowed ? "target-window-unavailable" : "sampling-policy") << '\n';
+        return admitted;
+    }
+
+    exec::ResidentDraftVerifyOutput resident_speculation_step(std::uint32_t anchor, std::uint32_t first,
+        std::uint32_t room, std::uint32_t eos, TokenSampler* sampler) override {
+        if (can_resident_dflash()) return resident_owner_.step(decoder_, *dflash_, anchor, first, room, std::span(&eos, 1U), sampler);
+        return resident_owner_.step(decoder_, *drafter_, anchor, first, room, std::span(&eos, 1U), sampler);
     }
 
     spec::VerifyTarget* verify_target() override { return &target_; }
@@ -287,10 +307,13 @@ private:
         }
     }
 
+    [[nodiscard]] bool can_resident_dflash() const { return dflash_ && !dflash_->failed(); }
+
     MiniResidentDecoder decoder_;
     spec::EngineVerifyTarget<MiniResidentDecoder> target_{decoder_};
     std::optional<MiniResidentDSpark> drafter_;
     std::unique_ptr<MiniResidentDFlash> dflash_;
+    spec::ResidentBlockOwner resident_owner_;
 #if defined(STRIX_INKLING2_STEP_PROGRAM)
     std::optional<MiniCudaProgramDecoder> plain_;  // after decoder_: destroyed first (it holds the decoder)
 #endif
@@ -300,6 +323,7 @@ private:
     std::vector<std::uint32_t> prompt_ids_;
     bool projected_bias_ = false;
     bool block_wins_ties_ = false;
+    profile::Name tier_;
 };
 
 inline void run_gate(const char* checkpoint, const Options& options, std::span<const session::HeadGateWindow> windows,
@@ -628,7 +652,13 @@ int main(int argc, char** argv) {
         auto early = resolve_weights(options.gate_manifest ? gate_extent : strix::weight::WeightLoadExtent{});
         std::optional<ResolvedWeights> loaded;
         auto& weights = early.plan;
-        const auto step_graphs = options.step_graphs.value_or(MiniResidentBackend::resolve_step_graphs());
+        const bool resident_candidate = strix::exec::resident_draft_verify_requested() &&
+            !options.gate_manifest && options.generation.speculation == serve::CliSpeculation::automatic;
+        const bool resident_sampling = resident_candidate &&
+            (options.tier.profile == strix::profile::Name::fast || options.tier.profile == strix::profile::Name::turbo) &&
+            device_draft_sampling_enabled(options.generation.sampling);
+        const auto step_graphs = options.step_graphs.value_or(
+            resident_candidate || MiniResidentBackend::resolve_step_graphs());
         const bool route_prune = mini_route_prune(options.tier);
         require_mini_route_prune_decode(route_prune, options.generation.packed_decode);
         bool plain_program = false;  // the verifying route's one-row steps on the CUDA step program
@@ -647,7 +677,8 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("tensor weight measurements require the CUDA resident route");
         const auto route = may_bind_target
             ? cli::CudaStepRoute{false, options.generation.speculation, {}, false}
-            : cli::resolve_cuda_step_route(options, program_options, weights.storage, resident_k1, integer.active());
+            : cli::resolve_cuda_step_route(options, program_options, weights.storage, resident_k1, integer.active(),
+                                             resident_sampling);
         const bool step_program = route.program;
         plain_program = route.plain_program;
         options.generation.speculation = route.speculation;
@@ -671,7 +702,7 @@ int main(int argc, char** argv) {
         const bool block_by_default = mini_block_by_default(options.tier.profile, kMiniBuildBackend == "hip");
         const bool may_draft = options.generation.speculation == serve::CliSpeculation::automatic &&
                                !options.gate_manifest && !options.generation.tokenize_file &&
-                               !token_sampling_enabled(options.generation.sampling);
+                               (!token_sampling_enabled(options.generation.sampling) || resident_sampling);
         // The shared resolver of the command line and the server (inkling2_mini_drafters.hpp).
         const auto drafters = strix::inkling2::mini_resolve_drafters(
             {.dflash = options.dflash ? std::string_view(options.dflash) : std::string_view{},
@@ -686,6 +717,7 @@ int main(int argc, char** argv) {
             });
         const auto& block_drafter = drafters.block;
         const auto& drafter = drafters.dspark;
+        family.sampled_speculation = resident_sampling && (block_drafter.enabled() || drafter.enabled());
         const bool speculating = options.generation.speculation != serve::CliSpeculation::off;
         mini_record_verify_rows_idle(mini_verify_rows(options.tier), speculating, std::cerr);
 #if defined(STRIX_INKLING2_STEP_PROGRAM)
@@ -724,7 +756,7 @@ int main(int argc, char** argv) {
         else
 #endif
         family.load = [&loaded, &resolve_weights, &options, &weight_options, step_graphs, &drafter, &block_drafter, plain_program,
-                       block_arm, integer, parsed_weights = weight_options, device = early.scope.device_class,
+                       block_arm, integer, resident_candidate, parsed_weights = weight_options, device = early.scope.device_class,
                        product = early.scope.cost_device,
                        combine_image = mini_combine_image(options.tier),
                        round_fold = mini_prepared_round_fold(options.tier),
@@ -763,11 +795,13 @@ int main(int argc, char** argv) {
                                                      {loaded->scope.cost_device, 0U, load.prefill_chunk,
                                                       kMiniBuildBackend, &promotion},
                                                      load.prompt_tokens, load.positions));
+            const auto draft_verify_rows = cli::kMiniHipSchedule && resident_candidate && (dflash || dspark) &&
+                options.tier.profile != strix::profile::Name::standard ? std::max(verify_rows, 1U) : verify_rows;
             auto decoder = load_mini_weights(load.checkpoint, loaded->plan, options.tier.profile, weight_options,
                                               loaded->scope.view(), extent, "cli", [&](MiniLowBitRows lowbit) {
                 return std::make_unique<cli::DeviceCliDecoder>(load, step_graphs, loaded->plan.roles(), dspark,
                     moe_w4a4, combine_image, round_fold, narrow, controller_one_plane, projected_bias, screened_head,
-                    verify_rows, std::move(lowbit), plain_program, dflash, block_arm.wins_ties, decode_split,
+                    draft_verify_rows, std::move(lowbit), plain_program, dflash, block_arm.wins_ties, decode_split,
                     integer, options.tier.profile, mini_dense_a4w4(options.tier), mini_kv_form(options.kv),
                     options.kv_host_tail_rows, sp3, route_prune, options.kv_paged,
                     mini_tensor_weights(options.weights.tier, cli::kMiniHipSchedule, loaded->scope.device_class, extent));

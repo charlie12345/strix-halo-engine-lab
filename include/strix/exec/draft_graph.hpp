@@ -1,9 +1,19 @@
 #pragma once
 
+#include "strix/env_flags.hpp"
+
 #include <cstdint>
 #include <type_traits>
 
 namespace strix::exec {
+
+[[nodiscard]] inline bool resident_draft_verify_requested() {
+    return envcfg::flag("STRIX_RESIDENT_DRAFT_VERIFY", false, EnvFlagMatch::exact);
+}
+
+[[nodiscard]] inline bool resident_draft_graph_requested() {
+    return envcfg::flag("STRIX_RESIDENT_DRAFT_GRAPH", true, EnvFlagMatch::exact);
+}
 
 // Captured launch geometry and the target's identity for its bound head.
 struct DraftGraphShape {

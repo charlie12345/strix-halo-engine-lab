@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strix/exec/descriptor.hpp"
 #include "strix/spec/chain_arm.hpp"
 #include "strix/quality/scl.hpp"
 #include "strix/serve/qgate_runner.hpp"
@@ -60,6 +61,12 @@ public:
     virtual spec::VerifyTarget* verify_target() { return nullptr; }
     // Includes the anchor. Zero declines the requested mode.
     virtual std::uint32_t max_verify_rows(CliSpeculation) const { return 0; }
+    // A native pass consumes device proposals, appends the target rows and
+    // publishes the decided prefix before returning. An empty reply declines
+    // this window before submission so the caller may decode one plain row.
+    [[nodiscard]] virtual bool admits_resident_speculation(const TokenSampler*) const { return false; }
+    virtual exec::ResidentDraftVerifyOutput resident_speculation_step(std::uint32_t, std::uint32_t, std::uint32_t,
+        std::uint32_t, TokenSampler*) { return {}; }
     // Optional, request-owned drafter. Called after prefill for greedy auto.
     virtual spec::ChainDrafter* chain_drafter(std::uint32_t, std::uint32_t) { return nullptr; }
     // Optional: several request-owned drafters for the shared per-regime selector (spec::ArmSelector), asked after

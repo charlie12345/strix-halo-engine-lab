@@ -68,10 +68,7 @@ public:
         return cuda_core::kMaxRows;
 #endif
     }
-    [[nodiscard]] std::uint64_t graph_identity() const {
-        return (static_cast<std::uint64_t>(target_->backend_.lowbit_arithmetic()) << 1U) |
-               static_cast<std::uint64_t>(target_->backend_.lowbit_chunk());
-    }
+    [[nodiscard]] std::uint64_t graph_identity() const { return target_->resident_draft_identity(); }
 
 private:
     MiniResidentDecoder* target_;

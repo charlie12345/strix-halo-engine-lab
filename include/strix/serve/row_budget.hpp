@@ -20,6 +20,7 @@ inline constexpr std::uint32_t kCohortServingSlots = 64U;
 inline constexpr std::uint32_t kWideCohortServingSlots = 256U;
 
 [[nodiscard]] bool wide_cohort_enabled();
+[[nodiscard]] bool wide_cohort_admits(std::uint32_t slots, bool enabled);
 
 struct CohortStepLimits {
     std::uint32_t tokens = 0;

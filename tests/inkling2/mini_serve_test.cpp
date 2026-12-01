@@ -739,6 +739,16 @@ void profile_parity() {
         options.dflash = "dflash-fixture";
         require(mini::mini_serve_speculation_limit(options, true, wide_pass.slots) == wide_pass.slots,
                 "an explicitly selected DFlash drafter is offered on the wide cohort");
+        constexpr auto c64_switch = "STRIX_SERVE_C64_WIDE_ROWS";
+        options.slots = 64U;
+        set_env(c64_switch, nullptr);
+        require(mini::mini_serve_speculation_limit(options, true, options.slots) == options.slots,
+                "C64 uses the shared wide DFlash threshold with no mixed-round override");
+        set_env(c64_switch, "0");
+        require(mini::mini_serve_speculation_limit(options, true, options.slots) == 1U,
+                "C64 wide OFF restores single-lane DFlash admission");
+        set_env(c64_switch, nullptr);
+        options.slots = 128U;
         set_env(mixed_switch, "1");
         require(mini::mini_serve_speculation_limit(options, true, wide_pass.slots) == wide_pass.slots,
                 "explicit mixed rounds can use the full admitted CUDA cohort");

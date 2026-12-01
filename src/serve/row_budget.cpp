@@ -16,6 +16,13 @@ bool wide_cohort_enabled() {
     return envcfg::flag("STRIX_SERVE_WIDE_COHORT", true);
 }
 
+bool wide_cohort_admits(std::uint32_t slots, bool enabled) {
+    if (!enabled) return false;
+    const auto minimum = envcfg::flag("STRIX_SERVE_C64_WIDE_ROWS", true)
+        ? kCohortServingSlots : kCohortServingSlots + 1U;
+    return slots >= minimum;
+}
+
 CohortStepLimits resolve_cohort_step_limits(bool enabled, CohortStepLimits defaults) {
     if (!enabled) return {};
     return {
@@ -26,7 +33,7 @@ CohortStepLimits resolve_cohort_step_limits(bool enabled, CohortStepLimits defau
 
 CohortRowPlan plan_cohort_rows(CohortRowGeometry geometry, CohortStepLimits step, bool reserve_wide_verify,
                               const char* legacy_verify_override) {
-    const bool wide = geometry.wide_cohort_enabled && geometry.slots > kCohortServingSlots;
+    const bool wide = wide_cohort_admits(geometry.slots, geometry.wide_cohort_enabled);
     const bool split_backend = geometry.split_decode_rows != 0U;
     const auto verify_limit = step.rows(geometry.wide_cohort_enabled ? geometry.native_verify_rows :
                                         std::min(geometry.native_verify_rows, 512U));

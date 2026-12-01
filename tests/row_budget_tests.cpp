@@ -1,4 +1,5 @@
 // Host-only tests for the shared row budget planner.
+#include "strix/env_flags.hpp"
 #include "strix/serve/row_budget.hpp"
 
 #include <algorithm>
@@ -457,14 +458,31 @@ void wide_reservation_tests() {
 
 void resident_cohort_plan_tests() {
     CohortRowGeometry geometry{64U, 32U, 1024U, 0U, 64U, true, true, true};
+    const bool c64_wide = strix::env_flag_default_on("STRIX_SERVE_C64_WIDE_ROWS");
     const auto cuda = plan_cohort_rows(geometry, {192U, 64U}, false);
-    check(cuda.decode_pass == 64U && cuda.verify_pass == 32U &&
-              cuda.mixed_rows(128U, 64U, 8U) == 128U && cuda.round_rows(384U) == 384U,
-          "resident CUDA C64 keeps the legacy physical caps and borrows chunk workspace");
+    check(cuda.decode_pass == 64U && cuda.verify_pass == 32U && cuda.wide_cohort == c64_wide &&
+              cuda.mixed_rows(128U, 64U, 8U) == 128U && cuda.round_rows(384U) == (c64_wide ? 192U : 384U),
+          "resident CUDA C64 without a verify reservation can borrow chunk workspace");
+    const auto c64 = plan_cohort_rows(geometry, {192U, 64U}, true);
+    check(c64.decode_pass == 64U && c64.verify_pass == (c64_wide ? 192U : 32U) &&
+              c64.mixed_rows(128U, 64U, 8U) == (c64_wide ? 192U : 128U),
+          "resident CUDA C64 reserves wide verify within the configured token cap");
+    geometry.split_decode_rows = 16U;
+    const auto hip_c64 = plan_cohort_rows(geometry, {192U, 64U}, true);
+    check(hip_c64.decode_pass == 64U && hip_c64.verify_pass == 64U &&
+              hip_c64.mixed_rows(128U, 64U, 8U) == (c64_wide ? 192U : 128U),
+          "resident HIP C64 reserves mixed rows without changing the backend verify pass");
+    geometry.slots = 63U;
+    check(!plan_cohort_rows(geometry, {}, true).wide_cohort, "C63 retains its narrow reservation");
+    geometry.slots = 65U;
+    check(plan_cohort_rows(geometry, {}, true).wide_cohort, "C65 retains its wide reservation");
+    geometry.slots = 64U;
+    geometry.wide_cohort_enabled = false;
+    check(!plan_cohort_rows(geometry, {}, true).wide_cohort, "the wide cohort master still disables C64");
 
     geometry.decode_rows = 128U;
     geometry.slots = 128U;
-    geometry.split_decode_rows = 16U;
+    geometry.wide_cohort_enabled = true;
     const auto wide = plan_cohort_rows(geometry, {192U, 128U}, true);
     check(wide.wide_cohort && wide.decode_pass == 128U && wide.verify_pass == 128U &&
               wide.mixed_rows(384U, 128U, 8U) == 192U && wide.round_rows(384U) == 192U,

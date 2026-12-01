@@ -123,8 +123,7 @@ inline unsigned mini_serve_slot_offer(const MiniServeOptions& opt) {
 }
 
 inline bool mini_serve_wide_dflash(const MiniServeOptions& opt, unsigned slots) {
-    return slots > serve::kCohortServingSlots && serve::wide_cohort_enabled() &&
-           opt.speculation && !opt.dflash.empty();
+    return opt.speculation && !opt.dflash.empty() && serve::wide_cohort_admits(slots, serve::wide_cohort_enabled());
 }
 
 inline bool mini_serve_mixed_rounds(const MiniServeOptions& opt, unsigned slots) {

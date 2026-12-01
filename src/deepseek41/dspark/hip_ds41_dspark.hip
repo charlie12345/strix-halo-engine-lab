@@ -1326,11 +1326,13 @@ void DeviceTapStaging::flush(std::uint32_t slot) {
     rows = 0U;
 }
 
-Draft DeviceDrafter::draft(std::uint32_t token, bool keep_logits, DraftTimes* times) {
+Draft DeviceDrafter::draft(std::uint32_t token, bool keep_logits, DraftTimes* times, std::uint32_t depth) {
     using clock = std::chrono::steady_clock;
     auto& m = *impl_;
     constexpr std::uint32_t rows = block_size;
     if (token >= vocab) throw std::invalid_argument("ds41 dspark draft token");
+    if (depth == 0U || depth > rows || (keep_logits && depth != rows))
+        throw std::invalid_argument("ds41 dspark draft depth");
     const auto start = clock::now();
     const std::uint64_t first = m.next, oldest = std::max(first > window ? first - window : std::uint64_t{0}, m.start);
     const auto ring_keys = static_cast<std::uint32_t>(first - oldest);
@@ -1376,24 +1378,24 @@ Draft DeviceDrafter::draft(std::uint32_t token, bool keep_logits, DraftTimes* ti
     }
     const auto head_start = clock::now();
     // Head: hc_pre with the last stage's FFN pre coefficients, final norm, target output head, Markov chain.
-    enqueue_hc_pre(m.streams.data, rows, pre, mix_count, m.x.data, m.stream);
-    enqueue_rms_norm(m.x.data, rows, hidden, m.final_norm.data, m.xn.data, m.stream);
-    m.head(rows);
+    enqueue_hc_pre(m.streams.data, depth, pre, mix_count, m.x.data, m.stream);
+    enqueue_rms_norm(m.x.data, depth, hidden, m.final_norm.data, m.xn.data, m.stream);
+    m.head(depth);
     if (m.draft_reply) {
         const auto reply = m.draft_reply->receive(m.stream, [&](auto& frame, auto copy) {
-            copy(std::span(frame.tokens), m.tokens.data, "draft tokens readback");
-            copy(std::span(frame.confidence), m.confidence_out.data, "draft confidence readback");
+            copy(std::span(frame.tokens).first(depth + 1U), m.tokens.data, "draft tokens readback");
+            copy(std::span(frame.confidence).first(depth), m.confidence_out.data, "draft confidence readback");
         }, "draft reply completion");
-        out.tokens = reply.tokens;
-        out.confidence = reply.confidence;
+        std::copy_n(reply.tokens.begin(), depth + 1U, out.tokens.begin());
+        std::copy_n(reply.confidence.begin(), depth, out.confidence.begin());
     } else {
-        const auto tokens = m.tokens.download(m.stream);
-        const auto conf = m.confidence_out.download(m.stream);
+        const auto tokens = m.tokens.download(m.stream, depth + 1U);
+        const auto conf = m.confidence_out.download(m.stream, depth);
         std::copy(tokens.begin(), tokens.end(), out.tokens.begin());
         std::copy(conf.begin(), conf.end(), out.confidence.begin());
     }
     const auto local = m.local_rows();
-    out.candidates.fill(local.core_count + local.extra_count);
+    std::fill_n(out.candidates.begin(), depth, local.core_count + local.extra_count);
     if (keep_logits) {
         // This rank's rows (all rows with one rank), core part then extras.
         const auto cc = local.core_count, ec = local.extra_count, size = cc + ec;

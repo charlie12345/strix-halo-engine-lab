@@ -1687,11 +1687,32 @@ std::uint32_t BatchForward::sample_prefill_token(std::span<const float> logits, 
     const auto sl = m.head_slice;
     check(hipMemcpyAsync(m.logits.p + sl.first, logits.data() + sl.first, std::size_t{sl.count} * sizeof(float),
                          hipMemcpyHostToDevice, m.stream), "upload prefill sampled logits");
+    return sample_resident_token(0U, position, sampler);
+}
+
+std::uint32_t BatchForward::sample_decode_token(std::uint32_t row, std::uint64_t position, TokenSampler* sampler) {
+    auto& m = *impl_;
+    if (!m.options.sampling || row >= stats_.rows || (m.options.rank == 0U) != (sampler != nullptr))
+        throw std::invalid_argument("deepseek41 batch forward: invalid decode sampling input");
+    const auto vocab = m.model.config.vocab_size;
+    if (m.head_rows_valid) {  // Projected HEADOUT slices already contain this row.
+        const auto sl = m.head_slice;
+        const auto [logits, pitch] = m.logits_rows(sl.first, vocab);
+        check(hipMemcpyAsync(m.logits.p + std::size_t{row} * vocab + sl.first, logits + std::size_t{row} * pitch,
+                             std::size_t{sl.count} * sizeof(float), hipMemcpyDeviceToDevice, m.stream),
+              "sample HEADOUT row");
+    }
+    return sample_resident_token(row, position, sampler);
+}
+
+std::uint32_t BatchForward::sample_resident_token(std::uint32_t index, std::uint64_t position, TokenSampler* sampler) {
+    auto& m = *impl_;
+    const auto vocab = m.model.config.vocab_size;
     prefill_xport::Communicator wire(m.options.communicator, nullptr, m.decode_runtime);
-    const std::uint32_t first = 0;
-    m.gather_sampled_logits(wire, std::span(&first, 1U));
-    check(hipStreamSynchronize(m.stream), "gather prefill sampled logits");
-    const DeviceSampleRow row{{{}, reinterpret_cast<std::uintptr_t>(m.logits.p), std::uint64_t{vocab} * sizeof(float), 0U}, position};
+    m.gather_sampled_logits(wire, std::span(&index, 1U));
+    check(hipStreamSynchronize(m.stream), "gather sampled logits");
+    const auto address = reinterpret_cast<std::uintptr_t>(m.logits.p + std::size_t{index} * vocab);
+    const DeviceSampleRow row{{{}, address, std::uint64_t{vocab} * sizeof(float), 0U}, position};
     std::uint32_t token = vocab;
     std::exception_ptr error;
     if (sampler) {
@@ -1700,7 +1721,7 @@ std::uint32_t BatchForward::sample_prefill_token(std::span<const float> logits, 
     }
     m.publish_sampled_tokens(std::span(&token, 1U), 4U);
     if (error) std::rethrow_exception(error);
-    if (token >= vocab) throw std::runtime_error("deepseek41 batch forward: rank 0 could not sample the prefill row");
+    if (token >= vocab) throw std::runtime_error("deepseek41 batch forward: rank 0 could not sample the row");
     if (sampler) sampler->count(TokenDecision{token});
     return token;
 }
@@ -1845,7 +1866,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
     const bool run_ahead_step = channel_step && m.run_ahead && !tr && !m.options.layer_timing && sampled_rows == 0U;
     auto* const logit_reply = run_ahead_step ? m.run_ahead_logits.p : m.logits_host.data();
     if (tr) tr->begin(R);
-    const double comm_at_start = m.comm_seconds();
+    const auto comm_at_start = m.distributed() ? m.options.communicator->stats() : dist::CommunicatorStats{};
     stats_ = BatchStepStats{};
     stats_.rows = R;
     stats_.segments = static_cast<std::uint32_t>(segments.size());
@@ -3639,7 +3660,12 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
         stats_.max_rows_per_expert[l] = m.counts_pinned.p[2U * l + 1U];
         stats_.expert_bytes += std::uint64_t{stats_.union_experts[l]} * m.expert_bytes;
     }
-    stats_.exchange_seconds = m.comm_seconds() - comm_at_start;
+    if (m.distributed()) {
+        const auto& comm = m.options.communicator->stats();
+        stats_.exchange_seconds = comm.seconds - comm_at_start.seconds;
+        stats_.exchanges = comm.exchanges - comm_at_start.exchanges;
+        stats_.exchange_bytes = comm.bytes_sent - comm_at_start.bytes_sent;
+    }
     stats_.seconds = seconds_since(t_step);
     if (tr) tr->finish(m.trace_events.events, stats_.seconds);
     return tokens_;

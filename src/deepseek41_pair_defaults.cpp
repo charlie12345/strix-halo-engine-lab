@@ -6,10 +6,12 @@
 #include "strix/deepseek41_pair_profile_table.hpp"
 #include "strix/deepseek41_prefill.hpp"
 #include "strix/deepseek41_serve_cache_policy.hpp"
+#include "strix/deepseek41_serve_sched.hpp"
 #include "strix/ds41_prefill.hpp"
 #include "strix/device/profiles.hpp"
 #include "strix/host_memory.hpp"
 #include "strix/session/speculation_default.hpp"
+#include "strix/serve/prefill_group.hpp"
 #include "strix/model_data/deepseek_v4_1_flash.hpp"
 
 #include <algorithm>
@@ -183,6 +185,32 @@ void resolve_sessions(App app, Resolved& r, const Getenv& env, const Probe& prob
 }
 
 }  // namespace
+
+bool serve_sessions_requested(std::span<const std::string> args, const char* setting) {
+    bool requested = set(setting) && std::string_view(setting) != "off" &&
+                     std::string_view(setting) != "false" && !zero(setting);
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        if (args[i] == "--session-cache" && i + 1U < args.size()) {
+            const auto& value = args[++i];
+            requested = value != "off" && value != "false" && value != "0";
+        } else if (args[i].starts_with("--session-")) {
+            return true;
+        }
+    }
+    return requested;
+}
+
+strix::serve::PrefillGroupPolicy serve_prefill_group_policy(bool cohort, const Getenv& env) {
+    using strix::serve::PrefillGroupPolicy;
+    const auto text = [&](const char* key) {
+        const char* value = env(key);
+        return value ? std::string(value) : std::string{};
+    };
+    const auto limit = text("STRIX_DS41_SERVE_SCHED_MIN_ROWS");
+    const auto short_rows = limit.empty() ? sched::Options{}.min_rows : static_cast<std::uint32_t>(std::stoul(limit));
+    const auto policy = PrefillGroupPolicy::from_env(text, PrefillGroupPolicy::Mode::automatic, short_rows);
+    return cohort ? policy.sized_to_pass(PrefillOptions{}.chunk_rows) : policy;
+}
 
 const char* app_name(App app) {
     switch (app) {
@@ -448,6 +476,27 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& raw_
     };
     const auto notice = [&](const std::string& s) { r.notices.push_back(std::string("deepseek41 defaults: ") + s); };
     const bool baseline = set(env("STRIX_DS41_BASELINE")) && !zero(env("STRIX_DS41_BASELINE"));
+    bool automatic_cohort = false;
+    if (app == App::serve) {
+        const auto route = last_value(user, "--serve-route");
+        const bool cache_special = last_value(user, "--cache-profile") == "agent" ||
+            has(user, "--prefix-cache-dir") || has(user, "--prefix-cache-disk-mb") ||
+            has(user, "--prefix-before-tail") || has(user, "--prefix-inrun-snapshots") ||
+            has(user, "--prefix-session-snapshots");
+        const auto pool = last_value(user, "--pool-positions");
+        const auto frames = last_value(user, "--import-frames");
+        const bool native_features = last_value(user, "--prefill-path") == "rows" ||
+            has(user, "--vision") || has(user, "--hetero-listen") ||
+            has(user, "--prompt-rows") || has(user, "--import-parked") || has(user, "--import-timeout-ms") ||
+            (!frames.empty() && frames != "0") || (!pool.empty() && pool != "0") ||
+            cache_special || serve_sessions_requested(user, env("STRIX_SESSION_CACHE"));
+        automatic_cohort = !has(user, "--serve-route") && !baseline && !native_features;
+        // Keep space for anchors and draft rows in one physical pass even when
+        // DSpark is off. An explicit width still selects the A/B control.
+        const bool cohort = route == "cohort" || automatic_cohort;
+        if (cohort) put("STRIX_DS41_BATCH_ROWS16", "1");
+        r.serve_prefill_group = serve_prefill_group_policy(cohort, env).describe();
+    }
     {
         // The engine reads the variable after the app applied set_env: STRIX_DS41_BASELINE=1 puts the communicator there.
         const char* value = env(strix::ds41::decode_xport_lever.env.data());
@@ -527,6 +576,7 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& raw_
     }
     if (app == App::serve) {
         def.insert(def.end(), {"--peer-timeout", "120", "--prefill-path", "device", "--slots", "8", "--prefill-rows", "auto"});
+        if (automatic_cohort) def.insert(def.end(), {"--serve-route", "cohort"});
         if (has(user, "--no-dspark") || has(user, strix::session::speculation_opt_out_flag.data()) || has(user, "--dspark") ||
             model.empty()) {
         } else if (strix::session::speculation_environment_off(env(strix::session::speculation_environment))) {
@@ -593,6 +643,7 @@ std::string describe(App app, const Resolved& r) {
     for (const auto& k : r.unset_env) o << "unset " << k << '\n';
     for (const auto& a : r.args) o << "arg " << a << '\n';
     o << "decode_xport " << r.decode_xport << '\n';
+    o << r.serve_prefill_group;
     o << "session cache " << (r.session.enabled ? "on" : "off") << "\n"
       << "session ram_bytes " << r.session.ram_bytes << "\n"
       << "session max_parked " << r.session.max_parked << "\n"

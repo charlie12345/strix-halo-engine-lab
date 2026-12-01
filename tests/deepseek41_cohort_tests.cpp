@@ -453,10 +453,11 @@ struct DraftOps : FakeOps {
         kept_rows += count;
         check(taps[slot] == ctx[slot] && next == next_id(ctx[slot]), "only kept rows and their last pick reach the drafter");
     }
-    dsp::Draft draft(std::uint32_t slot, std::uint32_t anchor, std::uint64_t position) {
+    dsp::Draft draft(std::uint32_t slot, std::uint32_t anchor, std::uint64_t position, std::uint32_t room) {
         check(strix::spec::pair_round::slot_drafter_rank(slot, ranks) == rank, "only the slot owner drafts");
         check(taps[slot] == ctx[slot] && taps[slot].size() == position && anchor == next_id(taps[slot]),
               "DSpark receives the committed taps and the pending anchor");
+        check(room > 0U && room <= dsp::block_size, "DSpark receives the usable proposal depth");
         ++draft_calls;
         return synthetic_draft(taps[slot], anchor);
     }
@@ -492,7 +493,9 @@ void check_served_dspark(sv::CohortBackend& target, DraftOps& ops, const ds::Coh
         sv::GenerationJob job;
         job.prompt = prompt_of(17U + i % 4U, i);
         job.max_tokens = 20U + i % 4U;
-        if (i % 5U == 4U) job.stop_tokens.push_back(solo(job.prompt, 8U).back());
+        // Keep the C8 fixture full through the first decode round. The other
+        // widths exercise early stop and slot replacement.
+        if (requests != 8U && i % 5U == 4U) job.stop_tokens.push_back(solo(job.prompt, 8U).back());
         expected.push_back(solo_dspark(job));
         tickets.push_back(queue.submit(std::move(job)));
         if (!tickets.back()) throw std::runtime_error("DSpark fixture queue capacity");
@@ -512,6 +515,9 @@ void check_served_dspark(sv::CohortBackend& target, DraftOps& ops, const ds::Coh
     if (cfg.draft_ranks != 0U) {
         check(proposed > 0U && ops.kept_rows > 0U && ops.draft_calls > 0U, "DSpark exercised in the served requests");
         if (requests >= 2U) check(ops.mixed_windows > 0U, "two drafted lanes verify together");
+        if (requests == 8U)
+            check(std::ranges::any_of(ops.verifies, [](const auto& rows) { return rows.size() == 16U; }),
+                  "C8 measures a joint pass of eight anchors and eight drafts");
     } else {
         check(proposed == 0U && ops.draft_calls == 0U, "speculation opt-out keeps plain rows");
     }
@@ -522,7 +528,7 @@ ds::CohortDecoderConfig draft_config(std::uint32_t ranks) {
     cfg.context_draft = false;
     cfg.draft_ranks = ranks;
     cfg.draft_live = 8U;
-    cfg.price_mixed_rows = true;
+    cfg.price_mixed_rows = ranks != 0U;
     cfg.group.members = 8U;
     cfg.group.rows = 1024U;
     cfg.group.member_rows = 512U;
@@ -543,6 +549,43 @@ void test_dspark_binding() {
     }
 }
 
+void test_served_width_policy() {
+    auto cfg = draft_config(2U);
+    auto scheduling = ds::ds41_cohort_scheduling(cfg);
+    check(scheduling.verify_first_device_draft, "priced DSpark rounds verify their depth-one probe");
+    check(scheduling.max_draft_by_live[7] == 1U, "eight anchors can each verify one proposal in sixteen rows");
+    check(scheduling.max_draft_by_live.back() == 0U, "the live ceiling also applies to priced rounds");
+    cfg.row_limit = 8U;
+    scheduling = ds::ds41_cohort_scheduling(cfg);
+    check(scheduling.max_draft_by_live[7] == 0U, "eight anchors leave no proposal room in an eight-row pass");
+}
+
+void test_mixed_sampling() {
+    struct SamplingOps : FakeOps {
+        using FakeOps::FakeOps;
+        std::uint32_t sample(std::uint32_t row, strix::TokenSampler&, std::uint64_t position) {
+            check(row == 1U && position == 3U, "sample uses the second segment and its target position");
+            return 7U;
+        }
+    } ops(2U);
+    auto backend = ds::make_ds41_cohort(ops, config(2U, 1U));
+    const Rows prompt{1U, 2U};
+    backend->prefill(0U, prompt, true);
+    backend->prefill(1U, prompt, true);
+    std::array groups{sv::CohortGroup{0U, 2U, false}, sv::CohortGroup{1U, 1U, true}};
+    const std::array inputs{backend->prefill_top(1U), 0U, backend->prefill_top(1U)};
+    std::array<std::uint32_t, 3> top{};
+    backend->verify(groups, inputs, top);
+    check(ops.steps == 1U && ops.last.size() == 2U, "sampled and drafted lanes share one target forward");
+    strix::TokenSamplingPolicy policy;
+    policy.temperature = 0.6F;
+    strix::TokenSampler sampler(policy);
+    check(backend->sample_final(1U, sampler, 3U) == 7U, "cohort sampling uses the decoder hook");
+    const std::array keep{1U, 1U};
+    backend->commit(keep);
+    check(ops.ctx[0].size() == 3U && ops.ctx[1].size() == 3U, "mixed sampling and draft rollback commit independently");
+}
+
 #ifdef STRIX_DS41_TEST_PAIR
 void test_dspark_pair(unsigned requests, std::uint32_t ranks) {
     auto [lead, follow] = strix::dist::memory_pair();
@@ -556,7 +599,8 @@ void test_dspark_pair(unsigned requests, std::uint32_t ranks) {
     follower.rank = 1U;
     auto remote = ds::make_ds41_cohort(b, follower);
     sv::ReplicaOptions options;
-    options.collective_reads = ranks == 2U;
+    options.collective_reads = true;
+    options.local_proposals = ranks != 2U;
     sv::ReplicatedCohort pair(*local, *lead, options);
     const auto scheduling = ds::ds41_cohort_scheduling(cfg);
     if (scheduling.lane_speculation.enabled)
@@ -574,7 +618,7 @@ void test_dspark_pair(unsigned requests, std::uint32_t ranks) {
           "rank 1 verified and rolled back the same target rows");
     if (ranks == 2U && requests > 1U)
         check(b.draft_calls > 0U && b.kept_rows > 0U, "rank 1 proposed for its own slots");
-    if (ranks == 0U) check(b.draft_calls == 0U, "speculation opt-out keeps rank 1 target-only");
+    if (ranks < 2U) check(b.draft_calls == 0U, "the rank-local drafter leaves rank 1 target-only");
 }
 #endif
 
@@ -590,9 +634,12 @@ int main() {
     test_group_preserves_prefix_checkpoint();
     test_capture_position();
     test_dspark_binding();
+    test_served_width_policy();
+    test_mixed_sampling();
 #ifdef STRIX_DS41_TEST_PAIR
     for (const auto requests : {1U, 2U, 4U, 8U, 16U}) {
         test_dspark_pair(requests, 2U);
+        test_dspark_pair(requests, 1U);
         test_dspark_pair(requests, 0U);
     }
 #endif

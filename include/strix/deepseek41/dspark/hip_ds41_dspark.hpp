@@ -79,7 +79,10 @@ public:
     // `stream` (nullptr: the drafter waits for the whole device).
     void append_hidden_device(const float* main_hidden, std::uint32_t rows, void* stream = nullptr);
     // One draft step from `token` at position next() (as dspark::draft).
-    [[nodiscard]] Draft draft(std::uint32_t token, bool keep_logits, DraftTimes* times = nullptr);
+    // Keep the full attention block, but score only as many leading tokens as
+    // the verifier can buy. Full diagnostic results always score the whole block.
+    [[nodiscard]] Draft draft(std::uint32_t token, bool keep_logits, DraftTimes* times = nullptr,
+                              std::uint32_t depth = block_size);
     [[nodiscard]] std::uint64_t next() const noexcept;
     // Draft vocabulary (default: all 129,280 ids). Extra ids are gathered from the resident head.
     void set_vocabulary(const Vocab& vocabulary);

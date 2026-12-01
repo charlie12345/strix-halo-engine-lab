@@ -831,6 +831,8 @@ void ds41() {
         {"arg:--slots", "request slots exist on the server only"},
         {"arg:--prefill-path", "the server prefills prompts on the device batch path; the CLI's prompt goes through its decode windows"},
         {"arg:--prefill-rows", "row budget of the server's device prefill path (auto)"},
+        {"arg:--serve-route", "the HTTP entry point runs the shared cohort scheduler"},
+        {"env:STRIX_DS41_BATCH_ROWS16", "the cohort reserves verify rows beside concurrent decode anchors"},
     };
     namespace pr = strix::profile;
     for (const char* profile : {"exact", "fast", "turbo", "quality"})
@@ -853,7 +855,6 @@ void ds41() {
         };
         const auto draft_args = [&](pd::App app, bool opt_out, bool explicit_draft = false, const char* profile = "fast") {
             std::vector<std::string> args{model, "--rank", "0", "--transport", "usb4auto", "--profile", profile};
-            if (app == pd::App::serve) args.insert(args.end(), {"--serve-route", "cohort"});
             if (opt_out) args.emplace_back("--no-dspark");
             if (explicit_draft) args.insert(args.end(), {"--dspark", "/md/z-DSpark-MXFP4.gguf"});
             const auto resolved = pd::resolve(app, args, [](const char*) -> const char* { return nullptr; },
@@ -864,6 +865,7 @@ void ds41() {
         };
         for (const char* profile : {"exact", "fast", "turbo"}) {
             const auto served = draft_args(pd::App::serve, false, false, profile);
+            check(served.at("arg:--serve-route") == "cohort", "ds41: text serving uses the cohort without a route flag");
             const auto draft = served.find("arg:--dspark");
             check(draft != served.end() && draft->second == "/md/a-DSpark-MXFP4.gguf",
                   std::string("ds41: cohort discovers the first eligible draft under ") + profile);

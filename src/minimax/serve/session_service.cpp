@@ -215,7 +215,8 @@ ServePreparation prepare_serve(const std::vector<std::string>& arguments) {
         bool no_mtp = false;
         bool print_graph = strix::minimax::graph::requested("STRIX_PRINT_MODEL_GRAPH");
         bool print_plan = strix::minimax::graph::requested("STRIX_PRINT_EXEC_PLAN");
-        const auto dspark_inflight = ds::parse_inflight(std::getenv("STRIX_MM_SERVE_DSPARK_INFLIGHT"));
+        p.lane_spec = sv::pair_lane_spec("STRIX_MM_SERVE_LANE_SPEC");
+        const char* const inflight_env = std::getenv("STRIX_MM_SERVE_DSPARK_INFLIGHT");
         for (int i = 2; i < argc; ++i) {
             const std::string a = argv[i];
             auto next = [&]() -> std::string {
@@ -268,7 +269,11 @@ ServePreparation prepare_serve(const std::vector<std::string>& arguments) {
         if (check_child_layers != ~0U && check_tokens < 2 + 59 / check_child_layers)
             throw std::invalid_argument("bounded child requires enough continuation tokens for every background step");
         if(!session_options.save.empty() && !session_options.load.empty()) throw std::invalid_argument("choose session save or load");
-        if (opt.slots == 0 || opt.slots > 8) throw std::invalid_argument("--slots 1..8");
+        const auto slots = p.lane_spec == sv::PairLaneSpec::legacy ? 8U : sv::kPairLaneSpecSlots;
+        if (opt.slots == 0U || opt.slots > slots)
+            throw std::invalid_argument("--slots 1.." + std::to_string(slots));
+        const auto dspark_inflight = p.lane_spec == sv::PairLaneSpec::legacy ? ds::parse_inflight(inflight_env) :
+            inflight_env == nullptr ? opt.slots : static_cast<std::uint32_t>(number(inflight_env, slots, "STRIX_MM_SERVE_DSPARK_INFLIGHT"));
         if (!dspark_exl3.empty() && dspark_dir.empty()) dspark_dir = opt.model_dir + "/dspark";
         if (dspark_dir.empty() && dspark_mode != ds::Mode::off)
             dspark_dir = strix::minimax::assets::discover_draft_dir(opt.model_dir).string();

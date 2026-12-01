@@ -9,6 +9,7 @@
 #include "strix/env_flags.hpp"
 #include "strix/pair/lockstep.hpp"
 #include "strix/spec/pair_round.hpp"
+#include "strix/serve/cohort_decode.hpp"
 #include <algorithm>
 #include <cstdlib>
 namespace strix::minimax::serve::native {
@@ -197,6 +198,57 @@ struct Runner {
             [&](const auto& lane) { return ms::draft_block(eng, *dd, lane.slot, lane.anchor, lane.position, ds::block, false); },
             [&](auto local, auto peer) { eng.exchange_bytes(local.data(), peer.data(), local.size()); });
     }
+    void draft_batch(std::span<const sv::CohortProposal> lanes,
+                     std::span<std::array<std::uint32_t, ds::block>> results) {
+        if (!dd) throw std::logic_error("packed slot draft needs DSpark");
+        for (const auto& lane : lanes)
+            if (lane.lane >= eng.slots() || lane.lane >= results.size() || ((contexts >> lane.lane) & 1U) == 0 ||
+                lane.room == 0U || lane.room > ds::block)
+                throw std::invalid_argument("packed slot draft: invalid lane, depth or retired context");
+        constexpr auto kBatch = ds::DeviceDrafter::kBatchBlocks;
+        for (std::size_t first = 0; first < lanes.size(); first += kBatch) {
+            const auto part = lanes.subspan(first, std::min(kBatch, lanes.size() - first));
+            std::array<ds::DeviceDrafter::BlockInput, kBatch> block{};
+            std::array<std::uint32_t, kBatch> prev{};
+            std::uint32_t depth_max = 0;
+            for (std::size_t i = 0; i < part.size(); ++i) {
+                const auto& lane = part[i];
+                block[i] = {lane.lane, eng.embed_row(lane.pending), lane.position};
+                prev[i] = lane.pending;
+                depth_max = std::max(depth_max, lane.room);
+            }
+            dd->forward_blocks(std::span(block).first(part.size()), eng.embed_row(ds::noise_token), nullptr);
+            const auto [base, width] = eng.vocab_range();
+            for (std::size_t i = 0; i < part.size(); ++i) {
+                const float* logits = eng.head_logits(dd->y() + i * ds::block * ds::hidden, ds::block);
+                dd->save_block_logits(i, logits, width, nullptr);
+            }
+            static_assert(sizeof(ds::Candidate) == 2U * sizeof(std::uint32_t));
+            std::array<ds::Candidate, kBatch> local{}, peer{};
+            for (std::uint32_t depth = 0; depth < depth_max; ++depth) {
+                for (std::size_t i = 0; i < part.size(); ++i)
+                    if (depth < part[i].room)
+                        local[i] = dd->markov_step_host(prev[i], dd->block_logits_row(i, depth, width), base, base + width, nullptr);
+                eng.exchange_bytes(local.data(), peer.data(), part.size() * sizeof(ds::Candidate));
+                for (std::size_t i = 0; i < part.size(); ++i)
+                    if (depth < part[i].room) {
+                        prev[i] = ds::combine(local[i], peer[i]).id;
+                        results[part[i].lane][depth] = prev[i];
+                    }
+            }
+            ++packed_draft_passes;
+            packed_draft_lanes += part.size();
+            packed_draft_max = std::max(packed_draft_max, part.size());
+        }
+        packed_round_max = std::max(packed_round_max, lanes.size());
+    }
+    void report_packed_drafts() const {
+        std::printf("rank %u: MiniMax packed-dspark passes=%llu lanes=%llu max-blocks=%zu max-round-lanes=%zu\n",
+                    eng.rank(), static_cast<unsigned long long>(packed_draft_passes),
+                    static_cast<unsigned long long>(packed_draft_lanes), packed_draft_max, packed_round_max);
+    }
+    std::uint64_t packed_draft_passes = 0, packed_draft_lanes = 0;
+    std::size_t packed_draft_max = 0, packed_round_max = 0;
     // One step; then each slot of `append` gets its committed rows appended (its anchor + the drafts the target accepted:
     // the window's contiguous tap rows, before the next call overwrites them). The rows are staged and appended in one
     // batch by the slot's next block pass or after 32 rows (measurement: with the gate mostly shut every 1-row append

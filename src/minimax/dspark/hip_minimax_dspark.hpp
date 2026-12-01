@@ -25,6 +25,7 @@ typedef struct ihipStream_t* hipStream_t;
 #include <cstdint>
 #include <functional>
 #include <initializer_list>
+#include <span>
 #include <vector>
 
 namespace strix::minimax::dspark {
@@ -36,6 +37,12 @@ struct ContextSnapshot {
 
 class DeviceDrafter {
 public:
+    static constexpr std::size_t kBatchBlocks = kPackedBlocks;
+    struct BlockInput {
+        std::uint32_t slot;
+        const std::uint16_t* anchor_row;
+        std::uint64_t position;
+    };
     struct Options {
         std::uint32_t slots = 1;          // independent sequences, one context ring each
         std::uint64_t capacity = 8256;    // highest position + block (RoPE table size)
@@ -49,6 +56,7 @@ public:
         // default 2: measurement (K4fc, ABA x3) B/A 0.96-0.97 / 0.92 / 0.82 at ctx 300 / 1000 / 4095, never slower, T3 bitwise;
         // 3: one ctx-300 triplet 1.004 -> not default
         std::uint32_t attn_variant = 2;
+        bool packed_blocks = false;      // four independent seven-row blocks in one 32-row projection
     };
     DeviceDrafter(const Weights& host, Options options);
 
@@ -90,7 +98,11 @@ public:
     // The block pass from the anchor at `position`; anchor_row / noise_row = the target's BF16 embedding rows.
     void forward_block(std::uint32_t slot, const std::uint16_t* anchor_row, const std::uint16_t* noise_row, std::uint64_t position,
                hipStream_t stream);
+    void forward_blocks(std::span<const BlockInput> lanes, const std::uint16_t* noise_row, hipStream_t stream);
     [[nodiscard]] const float* y() const noexcept { return y_; }
+    [[nodiscard]] bool packed_blocks() const noexcept { return opt_.packed_blocks; }
+    void save_block_logits(std::size_t index, const float* logits, std::size_t width, hipStream_t stream);
+    [[nodiscard]] const float* block_logits_row(std::size_t index, std::size_t row, std::size_t width) const;
     // argmax over [v0, v1) of base[v - v0] + W2[v] . W1[prev] into `out` (device, 8 bytes: value, id).
     void markov_step(std::uint32_t prev, const float* base, std::uint32_t v0, std::uint32_t v1, Candidate* out, hipStream_t stream);
     // Confidence of the 7 block rows given t_0..t_6 (host values) into out (device [7] f32).

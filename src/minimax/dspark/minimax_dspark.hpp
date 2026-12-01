@@ -64,6 +64,7 @@ inline constexpr std::uint32_t q_width = heads * head_dim;         // 8192
 inline constexpr std::uint32_t kv_width = kv_heads * head_dim;     // 512
 inline constexpr std::uint32_t rope_dim = 64;
 inline constexpr std::uint32_t inter = 12288;
+inline constexpr std::uint32_t kPackedBlocks = 4U;
 inline constexpr auto block = static_cast<std::uint32_t>(model_data::minimax_m3_1_flash::drafter::block);                          // dspark_block_size: rows and drafts per pass
 inline constexpr std::uint32_t window = 4096;                      // sliding window; context = the last 4095 positions
 inline constexpr std::uint32_t context_keys = window - 1;

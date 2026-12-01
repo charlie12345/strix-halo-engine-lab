@@ -155,24 +155,25 @@ template <class Site> void tap_rows(const Site& site, hipStream_t stream) {
 template <class Site> bool launch_iu4_rows(const Site& site, hipStream_t stream, bool any_order, const DenseA8Slot* slot) {
     if constexpr (Site::rows > 8U || !iu4_group_of<Site>()) return false;
     else {
-        if (!q6p::iu4::count()) return false;
         if (q6p::iu4::tap_active()) {  // calibration capture: record the rows, compute with the reference Q8_0 weights
             tap_rows(site, stream);
             return false;
         }
-        if (q6p::iu4::suspended()) return false;
+        if (!q6p::iu4::count() || q6p::iu4::suspended()) return false;
         const unsigned width = site.width;
         // Kernel availability (the instantiated K / 64 plans); which tensors get a copy is the loader's choice.
         if (width % 64U != 0U || !core::iu4_rows::supports_groups(width / 64U) || site.segments.count == 0U) return false;
         Iu4Weights w{};
         std::shared_ptr<const q6p::iu4::Tensor> leases[kMaxSegments];
         unsigned blocks = 0;
+        bool count_dispatch = false;
         for (unsigned m = 0; m < site.segments.count; ++m) {
             const auto t = q6p::iu4::find(site.segments.weights[m]);
             const unsigned n = site.segments.first[m + 1U] - site.segments.first[m];
             if (!t || t->cols != width || t->rows != n || site.segments.types[m]) return false;
             w.base[m] = t->base;
             leases[m] = t;
+            count_dispatch |= t->count_decode_dispatch;
             blocks += (n + 63U) / 64U;
         }
         onfly_i4::require_serial_projection(Site::rows, false);
@@ -225,6 +226,7 @@ template <class Site> bool launch_iu4_rows(const Site& site, hipStream_t stream,
         }
         iu4_dispatches().fetch_add(1U, std::memory_order_relaxed);
         q6p::iu4::launches.fetch_add(1U, std::memory_order_relaxed);
+        if (count_dispatch) q6p::iu4::decode_dense_launches.fetch_add(1U, std::memory_order_relaxed);
         return true;
     }
 }

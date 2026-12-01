@@ -7,6 +7,7 @@
 #include "strix/dispatch_resources.hpp"
 #include "strix/hip_generation_output.hpp"
 #include "strix/hip_lm_head_launcher.hpp"
+#include "strix/hip_lowbit_iu4_copies.hpp"
 #include "strix/hip_launch_context.hpp"
 #include "virtual_q8_oracle.hpp"
 #include "strix/model_contract.hpp"
@@ -816,6 +817,52 @@ void run_rows_case(std::uint32_t rows, std::uint32_t width, std::uint32_t vocab,
     if (width % 256U == 0U && rows * width * 2U <= 48U * 1024U) run_lean_rows(f, reference);
 }
 
+void rows_q4_identity() {
+    constexpr std::uint32_t width = 2560U, vocab = 521U, rows = 8U;
+    RowsHead f(rows, width, vocab);
+    auto q8 = make_weights(vocab, width);
+    constexpr std::size_t row_bytes = (width / 128U) * 68U;
+    std::vector<std::uint8_t> q4(vocab * row_bytes);
+    for (std::size_t r = 0; r < vocab; ++r) {
+        for (std::size_t s = 0; s < width / 128U; ++s) {
+            auto* packed = q4.data() + r * row_bytes + s * 68U;
+            auto* blocks = q8.data() + r * (width / 32U) + s * 4U;
+            for (std::size_t b = 0; b < 4U; ++b) {
+                blocks[b].scale = blocks[b & ~std::size_t{1}].scale;
+                for (std::size_t i = 0; i < 32U; ++i) {
+                    auto& code = blocks[b].values[i];
+                    code = std::min(code, std::int8_t{7});
+                    const unsigned bits = (static_cast<unsigned>(code) & 15U) << (4U * (i % 2U));
+                    packed[b * 16U + i / 2U] |= static_cast<std::uint8_t>(bits);
+                }
+            }
+            std::memcpy(packed + 64U, &blocks[0].scale, sizeof(__half));
+            std::memcpy(packed + 66U, &blocks[2].scale, sizeof(__half));
+        }
+    }
+    f.upload_weights(q8);
+    for (std::uint32_t r = 0; r < rows; ++r) f.upload_input(r, rows_input(r, width, 0U));
+    const auto launcher = strix::make_hip_lm_head_launcher(f.id, &f.config);
+    f.poison(); f.serial(launcher);
+    const auto reference = f.read();
+    void* device = nullptr;
+    int ordinal = 0;
+    check(hipGetDevice(&ordinal), "get device for Q4 head fixture");
+    check(hipMalloc(&device, q4.size()), "allocate Q4 head fixture");
+    const auto backing = strix::lowbit_iu4::device_copy_backing(device, ordinal);
+    check(hipMemcpy(device, q4.data(), q4.size(), hipMemcpyHostToDevice), "upload Q4 head fixture");
+    const auto* base = static_cast<const unsigned char*>(device);
+    using namespace strix::q6p::iu4;
+    register_tensor(f.weights, {base, vocab, width, backing, Layout::q4_g64});
+    const auto before = decode_head_launches.load();
+    f.poison(); f.serial(launcher);
+    expect(f.read() == reference, "Q4 head matches the Q8 serial reduction for the same weight values");
+    f.poison(); f.window(f.contexts);
+    expect(f.read() == reference, "Q4 head verify matches every serial row and preserves output canaries");
+    expect(decode_head_launches.load() > before, "Q4 head fixture exercised the compact operand");
+    unregister_tensor(f.weights, base);
+}
+
 void rows_rejections() {
     RowsHead f(4U, 256U, 37U);
     f.upload_weights(rows_weights(37U, 256U, 0U));
@@ -1051,6 +1098,7 @@ int main() try {
         }
     for (const auto width : {32U, 256U, 640U, 10240U}) run_rows_case(8U, width, 19U, 1U);
     run_rows_case(3U, 2560U, 1U, 0U);
+    rows_q4_identity();
     rows_rejections();
     for (std::uint32_t rows = 1U; rows <= 8U; ++rows) {
         greedy_rows_case(rows, 248320U);

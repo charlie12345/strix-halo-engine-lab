@@ -148,16 +148,21 @@ RequantStats requantize_q8_0_q6p32(const unsigned char* q8, std::uint64_t rows, 
 // hold both (a Q6P32 copy still serves the sites that are not INT4-eligible). base = packed nibbles
 // (packed_bytes(padded rows, cols)), FP16 scales follow at base + packed_bytes; rows = real outputs.
 namespace iu4 {
+enum class Layout : std::uint8_t { tiled, q4_g64 };
 struct Tensor {
     const unsigned char* base = nullptr;
     std::uint32_t rows = 0, cols = 0;
     // Must own base; its final deleter must wait for submitted GPU work before freeing.
     std::shared_ptr<const void> backing;
+    Layout layout = Layout::tiled;
+    bool count_decode_dispatch = false;
 };
 void register_tensor(const void* original_address, const Tensor& tensor);
 void unregister_tensor(const void* original_address, const unsigned char* copy_address) noexcept;
 // Immutable metadata and backing lease, valid across retirement/replacement.
-std::shared_ptr<const Tensor> find(const void* original_address) noexcept;
+std::shared_ptr<const Tensor> find(const void* original_address, Layout layout = Layout::tiled) noexcept;
+// Row-major copies serve the compatible decode reductions. Suspended and calibration runs read their reference.
+std::shared_ptr<const Tensor> find_q4_g64(const void* original_address, std::uint32_t rows, std::uint32_t cols) noexcept;
 // Registered copies (lock-free; launchers skip the lookup when zero) and successful find() calls.
 std::uint64_t count() noexcept;
 std::uint64_t hits() noexcept;
@@ -175,6 +180,7 @@ void tap_append(std::span<const std::uint32_t> segment_ids, std::uint32_t width,
 // The independent MTP golden replay validates the EXACT arithmetic: onfly INT4 dispatch is suspended on the calling thread
 // while it runs (the INT4 copies are lossy by design and are never compared with the exact golden).
 inline std::atomic<std::uint64_t> launches{0};  // INT4 kernel launches issued (printed at exit by the owner)
+inline std::atomic<std::uint64_t> decode_dense_launches{0}, decode_head_launches{0}, decode_hc_launches{0};
 inline thread_local int suspend_depth = 0;
 [[nodiscard]] inline bool suspended() noexcept { return suspend_depth != 0; }
 struct SuspendScope {

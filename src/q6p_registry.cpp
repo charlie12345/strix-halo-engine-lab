@@ -431,14 +431,20 @@ void unregister_tensor(const void* original_address, const unsigned char* copy_a
     }
     r.count.store(r.tensors.size(), std::memory_order_release);
 }
-std::shared_ptr<const Tensor> find(const void* original_address) noexcept {
+std::shared_ptr<const Tensor> find(const void* original_address, Layout layout) noexcept {
     auto& r = registry();
     if (!r.count.load(std::memory_order_acquire)) return nullptr;
     const std::shared_lock lock(r.mutex);
     const auto it = r.tensors.find(original_address);
-    if (it == r.tensors.end()) return nullptr;
+    if (it == r.tensors.end() || it->second->layout != layout) return nullptr;
     r.hits.fetch_add(1U, std::memory_order_relaxed);
     return it->second;
+}
+std::shared_ptr<const Tensor> find_q4_g64(const void* original_address, std::uint32_t rows, std::uint32_t cols) noexcept {
+    if (suspended() || tap_active()) return nullptr;
+    auto tensor = find(original_address, Layout::q4_g64);
+    if (tensor && tensor->rows == rows && tensor->cols == cols) return tensor;
+    return nullptr;
 }
 std::uint64_t count() noexcept { return registry().count.load(std::memory_order_acquire); }
 std::uint64_t hits() noexcept { return registry().hits.load(std::memory_order_relaxed); }

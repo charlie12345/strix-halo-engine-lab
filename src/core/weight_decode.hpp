@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <limits>
 #include <span>
+#include <type_traits>
 #if defined(__HIPCC__) || defined(__HIP__)
 #include <hip/hip_runtime.h>
 #define STRIX_WEIGHT_CHUNK_DEVICE __device__
@@ -241,6 +242,36 @@ STRIX_WEIGHT_CHUNK_INLINE float half_scale(std::uint16_t h, HalfScale scale) {
     return std::bit_cast<float>(software_half_bits(h));
 #endif
 }
+// A naturally aligned piece of the on-wire Q4 row. Sign-extended bytes let decode paths reuse
+// their Q8/Q6 lane reductions. The half scale is kept in bits until its consumer needs it.
+template <unsigned Values>
+struct Q4G64Fragment {
+    static_assert(Values == 4U || Values == 8U);
+    using Codes = std::conditional_t<Values == 4U, std::uint32_t, std::uint64_t>;
+    Codes codes = 0;
+    std::uint16_t scale = 0;
+
+    STRIX_WEIGHT_CHUNK_DEVICE Q4G64Fragment() = default;
+    STRIX_WEIGHT_CHUNK_DEVICE Q4G64Fragment(const std::uint8_t* row, unsigned feature) {
+        using Storage = weight::Q4G64Storage;
+        const auto* block = row + std::size_t(feature / Storage::elements) * Storage::bytes;
+        const unsigned local = feature % Storage::elements;
+        using Packed = std::conditional_t<Values == 4U, std::uint16_t, std::uint32_t>;
+        Packed packed;
+#if defined(__HIPCC__) || defined(__HIP__)
+        __builtin_memcpy(&packed, block + local / 2U, sizeof(packed));
+#else
+        std::memcpy(&packed, block + local / 2U, sizeof(packed));
+#endif
+        for (unsigned i = 0; i < Values; ++i) {
+            const unsigned nibble = (static_cast<unsigned>(packed) >> (4U * i)) & 15U;
+            const unsigned sign_extended = (nibble ^ 8U) - 8U;
+            codes |= static_cast<Codes>(sign_extended & 255U) << (8U * i);
+        }
+        scale = Storage::scale_bits(block, local / Storage::group);
+    }
+};
+
 template <class Storage, HalfScale Scale>
 struct LowBitChunk {
     unsigned lo0, lo1, hi;

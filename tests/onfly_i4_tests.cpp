@@ -2,6 +2,7 @@
 // (CLI and server resolve one request through one function), cache identity and the q6p::iu4 registry.
 #include "../apps/qwen_effective_config.hpp"
 #include "core/iu4_onfly.hpp"
+#include "core/weight_decode.hpp"
 #include "strix/qwen_onfly_i4.hpp"
 #include "strix/q6p_registry.hpp"
 
@@ -450,6 +451,43 @@ int main() {
     expect(q6p::iu4::find(&tensor) != nullptr, "unregister of another owner's copy is a no-op");
     q6p::iu4::unregister_tensor(&tensor, copy);
     expect(q6p::iu4::find(&tensor) == nullptr && q6p::iu4::count() == 0, "retired");
+
+    q6p::iu4::register_tensor(&tensor, {copy, 70, 256, backing, q6p::iu4::Layout::q4_g64});
+    expect(!q6p::iu4::find(&tensor) && !q6p::iu4::find_q4_g64(&tensor, 70, 128), "row Q4 is layout and shape checked");
+    expect(q6p::iu4::find_q4_g64(&tensor, 70, 256) != nullptr, "row Q4 is visible to compatible decode sites");
+    {
+        const q6p::iu4::SuspendScope reference;
+        expect(!q6p::iu4::find_q4_g64(&tensor, 70, 256), "row Q4 is suspended for reference arithmetic");
+    }
+    q6p::iu4::unregister_tensor(&tensor, copy);
+
+    {
+        using Storage = weight::Q4G64Storage;
+        constexpr unsigned width = 256U;
+        std::array<std::uint8_t, Storage::row_bytes(width)> row{};
+        for (unsigned block = 0; block < 2U; ++block) {
+            auto* data = row.data() + block * Storage::bytes;
+            for (unsigned i = 0; i < Storage::low_bytes; ++i)
+                data[i] = static_cast<std::uint8_t>((2U * i + block) % 16U | ((2U * i + 1U + block) % 16U) << 4U);
+            for (unsigned group = 0; group < Storage::groups; ++group) {
+                data[Storage::scale_offset + 2U * group] = static_cast<std::uint8_t>(block + group);
+                data[Storage::scale_offset + 2U * group + 1U] = 0x3CU;
+            }
+        }
+        const auto check_fragments = [&]<unsigned Count>() {
+            for (unsigned k = 0; k < width; k += Count) {
+                const auto* block = row.data() + (k / Storage::elements) * Storage::bytes;
+                const unsigned local = k % Storage::elements;
+                const core::weight_decode::Q4G64Fragment<Count> fragment(row.data(), k);
+                expect(fragment.scale == Storage::scale_bits(block, local / Storage::group), "Q4 fragment group scale");
+                for (unsigned j = 0; j < Count; ++j)
+                    expect(static_cast<std::int8_t>(fragment.codes >> (8U * j)) == Storage::code(block, local + j),
+                           "Q4 fragment sign extends the corresponding nibble");
+            }
+        };
+        check_fragments.template operator()<4U>();
+        check_fragments.template operator()<8U>();
+    }
 
     {  // BF16 -> Q8_0 load-time transcode (core::convert_bf16_q8_0 runs quantise_q8_0_block): ggml quantize_row_q8_0_ref
         // rule against an independent oracle (exhaustive nearest FP16 for d, round half away from zero for q).

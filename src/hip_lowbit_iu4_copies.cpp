@@ -26,7 +26,7 @@ std::unique_ptr<ConvertedPack> open_converted_pack(const std::string& pack, cons
 }
 
 bool converted_copy(const ConvertedPack& converted, const std::string& name, std::uint32_t n, std::uint32_t k,
-                    std::vector<std::uint8_t>& copy) {
+                    std::vector<std::uint8_t>& copy, q6p::iu4::Layout layout) {
     const auto* entry = converted.pack.entry(name);
     if (!entry) return false;
     const auto* raw = converted.checkpoint.find(name);
@@ -41,9 +41,34 @@ bool converted_copy(const ConvertedPack& converted, const std::string& name, std
         throw std::invalid_argument("converted low-bit pack: " + name + ": payload is not N x K/128 q4_g64 superblocks");
     if (const auto s = weight::read_slice(*slice, std::as_writable_bytes(std::span(q4))); !s)
         throw std::invalid_argument("converted low-bit pack: " + name + ": " + s.detail);
-    copy.resize(core::onfly::copy_bytes(n, k));
-    core::onfly::q4_g64_to_copy(q4.data(), n, k, copy.data());
+    if (layout == q6p::iu4::Layout::q4_g64) copy = std::move(q4);
+    else {
+        copy.resize(core::onfly::copy_bytes(n, k));
+        core::onfly::q4_g64_to_copy(q4.data(), n, k, copy.data());
+    }
     return true;
+}
+
+void tap_input(const void* original, const void* input, std::uint32_t width, bool bf16, void* raw_stream) {
+    if (!q6p::iu4::tap_active()) return;
+    const auto id = q6p::iu4::tap_id(original);
+    if (id == q6p::iu4::kNoTap) return;
+    const auto stream = reinterpret_cast<hipStream_t>(raw_stream);
+    hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
+    if (hipStreamIsCapturing(stream, &capture) != hipSuccess || capture != hipStreamCaptureStatusNone)
+        throw std::runtime_error("IU4 calibration tap needs eager execution");
+    const auto read = [&](auto& row) {
+        if (hipMemcpyAsync(row.data(), input, row.size() * sizeof(row.front()), hipMemcpyDeviceToHost, stream) != hipSuccess ||
+            hipStreamSynchronize(stream) != hipSuccess)
+            throw std::runtime_error("IU4 calibration tap: input row copy failed");
+    };
+    std::vector<float> fp32(width);
+    if (bf16) {
+        std::vector<std::uint16_t> bits(width);
+        read(bits);
+        for (std::size_t j = 0; j < bits.size(); ++j) fp32[j] = core::onfly::bf16_bits_to_f32(bits[j]);
+    } else read(fp32);
+    q6p::iu4::tap_append(std::span(&id, 1U), width, fp32.data(), 1U);
 }
 
 namespace {

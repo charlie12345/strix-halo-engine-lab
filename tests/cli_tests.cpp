@@ -260,8 +260,9 @@ void model_presets(const fs::path& data, const ExecutableExists& exists) {
             if (entry.family == "hy4_flash")
                 require(turbo.levers == Name::turbo, "Hy4 TURBO reaches the native TURBO resolver");
             if (entry.family == "inkling2")
-                require(implicit.requested == Name::standard && implicit.levers == Name::standard,
-                        "Inkling Mini implicit profile must remain EXACT");
+                // d3e2da6fd6: production Inkling launches use the FAST preset (presets.default = "fast").
+                require(implicit.requested == Name::fast && implicit.levers == Name::fast,
+                        "Inkling Mini implicit profile is FAST");
             require(exact.levers == Name::standard && fast.levers == Name::fast && fast.requested == Name::fast,
                     "explicit exact and FAST select their native columns");
             if (entry.family == "inkling2" && std::string_view(backend) == "hip") {

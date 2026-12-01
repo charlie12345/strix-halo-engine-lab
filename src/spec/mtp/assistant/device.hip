@@ -1,4 +1,5 @@
 #include "strix/device/graph_inspection.hpp"
+#include <utility>
 #include <hip/hip_runtime.h>
 #include "gemma4/eagle/mtp/device.hpp"
 #include "gemma4/kernels/capture_guard.hpp"
@@ -485,8 +486,15 @@ struct DeviceDrafter::Impl {
     bool legacy = false; // STRIX_G4_MTP_KERNELS=legacy: pre-r5b attention/top-k kernels and full statistics (A/B)
     unsigned stats = statistic_all;
     std::uint32_t chain = 0; // depth of the chain held in the device buffers (0: none / invalid)
+    std::uint32_t pending = 0;
+    std::array<KvLayer, 2> kv_input{};
+    std::uint64_t position_input = 0;
+    std::uint32_t anchor_input = 0;
+    Result host_result{};
+    unsigned host_failure = 0;
     Timings times;
     ~Impl() {
+        discard();
         for (auto& row : graphs) for (auto& e : row) if (e) (void)hipGraphExecDestroy(e);
         for (auto& row : sources) for (auto& g0 : row) if (g0) (void)hipGraphDestroy(g0);
         if (start) (void)hipEventDestroy(start);
@@ -548,10 +556,11 @@ struct DeviceDrafter::Impl {
             launched(); count();
         }
     }
-    // Runs [from, to) on the stream (graph capture on first use, replay after) between the start/stop events, then
-    // one sync and one download of all result slots.
-    Draft run(std::uint32_t from, std::uint32_t to) {
+    // Start [from, to) between the stream's timing events. The caller may
+    // enqueue several lanes before downloading any assistant's result.
+    void submit(std::uint32_t from, std::uint32_t to) {
         chain = 0;
+        pending = to;
         checked(hipMemsetAsync(failure.data(), 0, sizeof(unsigned), stream));
         // A device-side input of the (possibly replayed) chain, so cached graphs serve every statistics setting.
         checked(hipMemcpyAsync(result.as<std::uint8_t>() + offsetof(Result, stats), &stats, sizeof(stats),
@@ -587,19 +596,31 @@ struct DeviceDrafter::Impl {
             enqueue(from, to);
         }
         checked(hipEventRecord(stop, stream));
-        Result r{};
-        unsigned failed = 0;
-        checked(hipMemcpyAsync(&r, result.data(), sizeof(r), hipMemcpyDeviceToHost, stream));
-        checked(hipMemcpyAsync(&failed, failure.data(), sizeof(failed), hipMemcpyDeviceToHost, stream));
+    }
+    void discard() noexcept {
+        if (pending == 0U) return;
+        (void)hipStreamSynchronize(stream);
+        pending = chain = 0U;
+    }
+    Draft finish() {
+        require(pending != 0U, "no pending draft");
+        checked(hipMemcpyAsync(&host_result, result.data(), sizeof(host_result), hipMemcpyDeviceToHost, stream));
+        checked(hipMemcpyAsync(&host_failure, failure.data(), sizeof(host_failure), hipMemcpyDeviceToHost, stream));
         checked(hipStreamSynchronize(stream));
-        if (failed) throw std::runtime_error("device mtp: draft failed (nonfinite=1, missing target KV tag=2): " + std::to_string(failed));
+        const auto depth = std::exchange(pending, 0U);
+        if (host_failure) throw std::runtime_error("device mtp: draft failed (nonfinite=1, missing target KV tag=2): " +
+                                                   std::to_string(host_failure));
         float ms = 0;
         checked(hipEventElapsedTime(&ms, start, stop));
         times.draft_ms = ms;
         Draft out;
-        out.depth = to;
-        for (std::uint32_t i = 0; i < to; ++i) { out.tokens[i] = r.tokens[i]; out.prob[i] = r.prob[i]; out.margin[i] = r.margin[i]; }
-        chain = to;
+        out.depth = depth;
+        for (std::uint32_t i = 0; i < depth; ++i) {
+            out.tokens[i] = host_result.tokens[i];
+            out.prob[i] = host_result.prob[i];
+            out.margin[i] = host_result.margin[i];
+        }
+        chain = depth;
         return out;
     }
 };
@@ -635,28 +656,56 @@ const Config& DeviceDrafter::config() const { return impl_->c; }
 const Timings& DeviceDrafter::timings() const { return impl_->times; }
 
 Draft DeviceDrafter::draft(const Inputs& in, std::uint32_t k) {
+    (void)enqueue_draft(in, k);
+    return finish_draft();
+}
+bool DeviceDrafter::enqueue_draft(const Inputs& in, std::uint32_t k) {
     auto& d = *impl_;
+    require(d.pending == 0U, "draft already pending");
     const auto& c = d.c;
     const auto p = in.position;
     require(k >= 1 && k <= max_depth && p >= 1 && p < d.m->positions && in.hidden.size() == c.backbone && in.anchor < c.vocab,
             "draft inputs");
     require(in.sliding.k && in.sliding.v && in.full.k && in.full.v && in.sliding.slots && in.full.slots &&
             in.sliding.width >= c.kv_heads * c.sliding_dim && in.full.width >= c.kv_heads * c.full_dim, "target KV views");
-    const KvLayer kvs[2] = {in.sliding, in.full};
-    const std::uint32_t anchor = in.anchor;
+    d.kv_input = {in.sliding, in.full};
+    d.position_input = p;
+    d.anchor_input = in.anchor;
     d.chain = 0;
-    checked(hipMemcpyAsync(d.cat.as<float>() + c.backbone, in.hidden.data(), c.backbone * 4ULL, hipMemcpyHostToDevice, d.stream));
-    checked(hipMemcpyAsync(d.kv.data(), kvs, sizeof(kvs), hipMemcpyHostToDevice, d.stream));
-    checked(hipMemcpyAsync(d.pos.data(), &p, sizeof(p), hipMemcpyHostToDevice, d.stream));
-    checked(hipMemcpyAsync(d.token.data(), &anchor, sizeof(anchor), hipMemcpyHostToDevice, d.stream));
-    d.stats = d.legacy ? statistic_all : statistics();
-    return d.run(0, k);
+    d.pending = k;
+    try {
+        checked(hipMemcpyAsync(d.cat.as<float>() + c.backbone, in.hidden.data(), c.backbone * 4ULL, hipMemcpyHostToDevice, d.stream));
+        checked(hipMemcpyAsync(d.kv.data(), d.kv_input.data(), sizeof(d.kv_input), hipMemcpyHostToDevice, d.stream));
+        checked(hipMemcpyAsync(d.pos.data(), &d.position_input, sizeof(d.position_input), hipMemcpyHostToDevice, d.stream));
+        checked(hipMemcpyAsync(d.token.data(), &d.anchor_input, sizeof(d.anchor_input), hipMemcpyHostToDevice, d.stream));
+        d.stats = d.legacy ? statistic_all : statistics();
+        d.submit(0, k);
+    } catch (...) {
+        d.discard();
+        throw;
+    }
+    return true;
 }
+Draft DeviceDrafter::finish_draft() {
+    try {
+        return impl_->finish();
+    } catch (...) {
+        impl_->discard();
+        throw;
+    }
+}
+void DeviceDrafter::discard_draft() noexcept { impl_->discard(); }
 Draft DeviceDrafter::extend(std::uint32_t k) {
     auto& d = *impl_;
     require(d.chain && k > d.chain && k <= max_depth, "extend needs a previous shallower draft");
     d.stats = d.legacy ? statistic_all : statistics();
-    return d.run(d.chain, k);
+    try {
+        d.submit(d.chain, k);
+    } catch (...) {
+        d.discard();
+        throw;
+    }
+    return finish_draft();
 }
 
 } // namespace strix::gemma4::eagle::mtp

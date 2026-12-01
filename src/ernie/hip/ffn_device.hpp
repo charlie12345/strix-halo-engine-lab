@@ -187,8 +187,7 @@ public:
         : FfnLayer(w, target_layer_prefix(layer), layer_has_moe(layer), scratch, route_scale, tp, prefill_iu4) {
         layer_ = layer;
         if (prefill_iu4)
-            std::fprintf(stderr, "ernie routed prefill prepared on layer %u: %s
-", layer, moe_core::grouped_row_iu4::kIdentity);
+            std::fprintf(stderr, "ernie routed prefill prepared on layer %u: %s\n", layer, moe_core::grouped_row_iu4::kIdentity);
     }
     // The same branch bound to the tensors under `prefix` ("model.layers.L." or the drafter's "model.mtp.I.").
     // tp: the two-rank tensor-parallel share (nullptr = one rank). prefill_iu4: the opt-in low-bit routed prefill

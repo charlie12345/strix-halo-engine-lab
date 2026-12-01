@@ -181,7 +181,9 @@ public:
             emplace_screen(1U);
         head_ = {screen_.has_value(), MiniHeadReason::hip_binding};
 #endif
+#if !defined(__HIPCC__)
         if (eager_kv()) cohort_policy_.enabled = false;
+#endif
         cohort_context_ = max_positions;
         allocate_slots(1U);
         // A staged verify window records the input rows of every convolution stream, so a partial commit rebuilds

@@ -68,10 +68,8 @@ public:
         decoder_.set_integer_projection(integer, tier);
         const auto levers = configure_mini_decoder(decoder_, moe_w4a4, combine_image, prepared_round_fold,
                                                    attn_projected_bias, screened_head, verify_rows, route_prune, dense_a4w4);
-        std::cerr << "Inkling dense_a4w4 " << (levers.dense_a4w4 ? dense_a4w4 : 0U) << '
-';
-        if (route_prune) std::cerr << "Inkling route_prune " << kMiniRoutePrune << '
-';
+        std::cerr << "Inkling dense_a4w4 " << (levers.dense_a4w4 ? dense_a4w4 : 0U) << '\n';
+        if (route_prune) std::cerr << "Inkling route_prune " << kMiniRoutePrune << '\n';
         require_mini_calibrated_cli_slot(lowbit, decoder_.slot_bytes());
         if (kv_host_tail_rows != 0U)
             std::cerr << "kv_placement=device+mapped-host host_tail_rows=" << kv_host_tail_rows

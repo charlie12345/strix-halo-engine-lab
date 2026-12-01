@@ -14,7 +14,7 @@ RunAheadSubmitter::~RunAheadSubmitter() {
     thread_.join();
 }
 
-void RunAheadSubmitter::submit(std::span<const BoundLaunch> launches) {
+void RunAheadSubmitter::submit(std::span<const BorrowedLaunch> launches) {
     if (busy_) throw std::logic_error("run-ahead: previous submission has not retired");
     if (launches.empty()) throw std::invalid_argument("run-ahead: empty launch array");
     launches_ = launches;

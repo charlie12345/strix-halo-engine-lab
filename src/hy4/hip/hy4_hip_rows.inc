@@ -779,8 +779,8 @@ void enqueue_vrows_site(std::uint32_t l, const char* prefix, const char* norm_na
 }
 
 template <class Work>
-void run_vrows_stage(VrowsGraphs::Programs* programs, std::size_t stage, Work&& work) {
-    if (!programs || !vrows_graphs->try_launch(*programs, stage, s, work)) work();
+void run_vrows_stage(VrowsGraphs::Programs* programs, std::size_t stage_index, Work&& work) {
+    if (!programs || !vrows_graphs->try_launch(*programs, stage_index, s, work)) work();
 }
 
 // One verify pass: rows r = 0 .. R-1 = tokens[r] at positions pos + r; greedy id per row (vr.greedy), logits rows on the

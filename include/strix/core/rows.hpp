@@ -95,10 +95,10 @@ struct ChunkRange {
 };
 
 // Floor division fixes the chunk boundaries for the device and host trees.
-#if defined(__CUDACC__) || defined(__HIPCC__)
+[[nodiscard]] #if defined(__CUDACC__) || defined(__HIPCC__)
 __host__ __device__
 #endif
-[[nodiscard]] constexpr ChunkRange split_range(std::uint32_t chunks, std::uint32_t splits, std::uint32_t split) {
+constexpr ChunkRange split_range(std::uint32_t chunks, std::uint32_t splits, std::uint32_t split) {
     return {static_cast<std::uint32_t>(std::uint64_t{split} * chunks / splits),
             static_cast<std::uint32_t>((std::uint64_t{split} + 1U) * chunks / splits)};
 }

@@ -13,27 +13,27 @@ namespace strix::exec {
 // Borrows a prepared launch and its arguments. The producer keeps them alive
 // until submission retires. Device buffers and DMA sources live through the
 // separate device completion boundary.
-class BoundLaunch {
+class BorrowedLaunch {
 public:
     template <class Work>
-    [[nodiscard]] static BoundLaunch bind(Work& work) noexcept {
-        return BoundLaunch{std::addressof(work), [](void* context) { (*static_cast<Work*>(context))(); }};
+    [[nodiscard]] static BorrowedLaunch bind(Work& work) noexcept {
+        return BorrowedLaunch{std::addressof(work), [](void* context) { (*static_cast<Work*>(context))(); }};
     }
 
     void operator()() const { launch_(context_); }
 
 private:
-    BoundLaunch(void* context, void (*launch)(void*)) : context_(context), launch_(launch) {}
+    BorrowedLaunch(void* context, void (*launch)(void*)) : context_(context), launch_(launch) {}
     void* context_;
     void (*launch_)(void*);
 };
 
 template <std::size_t N>
-using BoundLaunchArray = std::array<BoundLaunch, N>;
+using BorrowedLaunchArray = std::array<BorrowedLaunch, N>;
 
 template <class... Work>
-[[nodiscard]] BoundLaunchArray<sizeof...(Work)> bind_launches(Work&... work) noexcept {
-    return {BoundLaunch::bind(work)...};
+[[nodiscard]] BorrowedLaunchArray<sizeof...(Work)> bind_launches(Work&... work) noexcept {
+    return {BorrowedLaunch::bind(work)...};
 }
 
 // One serial owner, one launch thread and one in-flight step. Commands issue
@@ -48,7 +48,7 @@ public:
     RunAheadSubmitter(const RunAheadSubmitter&) = delete;
     RunAheadSubmitter& operator=(const RunAheadSubmitter&) = delete;
 
-    void submit(std::span<const BoundLaunch> launches);
+    void submit(std::span<const BorrowedLaunch> launches);
     void retire();
 
     template <class... Work>
@@ -63,7 +63,7 @@ private:
 
     std::binary_semaphore ready_{0};
     std::binary_semaphore retired_{0};
-    std::span<const BoundLaunch> launches_;
+    std::span<const BorrowedLaunch> launches_;
     std::exception_ptr failure_;
     bool busy_ = false;
     bool stopping_ = false;

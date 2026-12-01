@@ -1154,11 +1154,13 @@ public:
                     });
                     return;
                 }
-#endif
                 if (!project_tensor_head(output.data(), rows, logits, static_cast<unsigned>(kLogitPitch), true))
                     for (unsigned row = 0; row < rows; ++row)
                         project_head(output.data() + std::size_t{row} * kHiddenWidth,
                                      logits.subspan(::strix::head::logit_row_offset(row, kLogitPitch), kOutputVocabulary), true);
+#else
+                project_cuda_cohort_scores(output.data(), rows, logits, true);
+#endif
                 greedy_.enqueue_rows(logits, rows, kLogitPitch, stream_.get());
             }, [&] {
                 for (std::size_t row = 0; row < top.size(); ++row) (void)checked_token(greedy_, row);
@@ -1864,9 +1866,7 @@ private:
                 }, stream_.get());
                 return;
             }
-            for (unsigned row = 0; row < rows; ++row)
-                project_head(hidden_.data() + std::size_t{row} * kHiddenWidth,
-                             logits.subspan(::strix::head::logit_row_offset(row, kLogitPitch), kOutputVocabulary), true);
+            project_cuda_cohort_scores(hidden_.data(), rows, logits, false);
             greedy_.enqueue_rows(logits, rows, kLogitPitch, stream_.get());
         };
         bool launched = false, replayed = false;
@@ -2305,6 +2305,24 @@ private:
             return;
         }
         project_head(input, scores.first(kOutputVocabulary), true);
+    }
+#else
+    void project_cuda_cohort_scores(const float* input, unsigned rows, std::span<float> logits, bool tensor_batch) {
+        static const bool batch_bf16_head = env_flag_default_off("STRIX_CUDA_COHORT_HEAD_ROWS");
+        // The incumbent MMA3 dispatcher sends Inkling's unaligned vocabulary
+        // to the FP32 R1 chain. Keep its exact output count and per-row pitch.
+        static_assert(kOutputVocabulary % core::rows::kTileOut != 0U);
+        if (batch_bf16_head && rows > 1U && !has_tensor_head() &&
+            !(weights_.compact_head_bound() && backend_.lowbit_chunk())) {
+            const auto matrix = weights_.bf16("unembed.weight");
+            backend_.check(cuda_core::dense_bf16_fp32_softcap_rows(matrix.data(), input, logits.data(),
+                kHiddenWidth, kOutputVocabulary, rows, static_cast<unsigned>(kLogitPitch), kLogitSoftcap, stream_.get()));
+            return;
+        }
+        if (tensor_batch && project_tensor_head(input, rows, logits, static_cast<unsigned>(kLogitPitch), true)) return;
+        for (unsigned row = 0; row < rows; ++row)
+            project_head(input + std::size_t{row} * kHiddenWidth,
+                         logits.subspan(::strix::head::logit_row_offset(row, kLogitPitch), kOutputVocabulary), true);
     }
 #endif
 
@@ -2973,10 +2991,7 @@ private:
 #if defined(__HIPCC__)
             project_head_rows(hidden.data(), rows, logits_.span().first(std::size_t{rows} * kLogitPitch));
 #else
-            if (!project_tensor_head(hidden.data(), rows, logits, static_cast<unsigned>(kLogitPitch), true))
-                for (unsigned r = 0; r < rows; ++r)
-                    project_head(hidden.data() + std::size_t{r} * kHiddenWidth,
-                                 logits.subspan(::strix::head::logit_row_offset(r, kLogitPitch), kOutputVocabulary), true);
+            project_cuda_cohort_scores(hidden.data(), rows, logits, true);
 #endif
             greedy_.enqueue_rows(logits, rows, kLogitPitch, stream_.get());
         }, [&] {

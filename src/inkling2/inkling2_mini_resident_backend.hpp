@@ -284,6 +284,10 @@ public:
           moe_fp32_(mini_moe_workspace_elements(max_rows_)),
           moe_verify_union_(packed_decode && max_rows_ > 1U && moe_core::microscaled_r1::verify_union_selected()
                                 ? 1U : 0U),
+#if !defined(__HIPCC__)
+          moe_cohort_gate_(packed_decode && max_rows_ >= moe_core::microscaled_r1::kUnionMinRows &&
+                           env_flag_default_off("STRIX_MOE_R1_COHORT_UNION") ? 1U : 0U),
+#endif
 #if defined(__HIPCC__)
           moe_activation_(mini_moe_activation_elements(max_rows_)),
 #endif
@@ -2266,6 +2270,18 @@ private:
             return;
         }
 #endif
+#if !defined(__HIPCC__)
+        if (chunk_kind_ != MiniAppendKind::prefill && !moe_cohort_gate_.span().empty() &&
+            moe_bf16_.span().size() >= std::size_t{rows} * TopK * kExpertWidth) {
+            const bool fits = launch([&]<MatrixFormat F>() { return decode::fits_cohort_gate<F, TopK>(batch, rows); });
+            if (fits) {
+                check(launch([&]<MatrixFormat F>() {
+                    return decode::launch_cohort_gate<F, TopK>(batch, rows, moe_cohort_gate_.data(), stream_);
+                }));
+                return;
+            }
+        }
+#endif
         // Packed cohort rows (the HIP served route lever; every packed CUDA decoder, mini_packed_cohort_rows):
         // launch_rows limits each group to the activation scratch and the shared row policy. Each row keeps its one-row bits
         // (HIP and CUDA rows fixtures, mini_moe_device_fixture run_r1_rows; CUDA served lanes: cohort-lanes fixture).
@@ -2475,6 +2491,9 @@ private:
     mini_gpu::Buffer<std::uint16_t> moe_bf16_;
     mini_gpu::Buffer<float> moe_fp32_;
     mini_gpu::Buffer<moe::expert_union::Plan> moe_verify_union_;
+#if !defined(__HIPCC__)
+    mini_gpu::Buffer<moe_core::r1_route::CohortGatePlan> moe_cohort_gate_;
+#endif
     bool verify_union_chunk_{};
 #if defined(__HIPCC__)
     mini_gpu::Buffer<std::uint16_t> moe_activation_;  // gate-up epilogue activations (grouped_dispatch)

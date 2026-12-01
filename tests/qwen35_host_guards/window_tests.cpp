@@ -161,12 +161,13 @@ static void clear() { calls.clear(); shadow_writes.clear(); }
 static void check_linear_descriptor() {
     std::array<std::uint32_t, si::kRows> ids{};
     for (std::uint32_t i = 0; i < ids.size(); ++i) ids[i] = i + 17U;
-    for (std::uint32_t rows = 1; rows <= ids.size(); ++rows) {
+    // A linear verify window is one 32-bit valid mask wide (exec::kStepMaskRows), below the descriptor capacity.
+    for (std::uint32_t rows = 1; rows <= exec::kStepMaskRows; ++rows) {
         const std::uint32_t pos = UINT32_MAX - rows + 1U;
         for (const auto* tokens : {static_cast<const std::uint32_t*>(ids.data()), static_cast<const std::uint32_t*>(nullptr)}) {
             exec::StepBlock expected{};
             expected.h.rows = std::bit_ceil(rows);
-            expected.h.valid_mask = 0xffffffffU >> (si::kRows - rows);
+            expected.h.valid_mask = 0xffffffffU >> (exec::kStepMaskRows - rows);
             for (std::uint32_t i = 0; i < rows; ++i)
                 expected.row[i] = {tokens ? tokens[i] : 0U, pos + i, 0U, i ? i - 1U : exec::kStepNoParent,
                                    expected.h.valid_mask >> (rows - i - 1U), exec::step_valid, 0U, 0U};

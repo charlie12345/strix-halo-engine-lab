@@ -326,7 +326,7 @@ void wide_mixed_graph_rows() {
     constexpr unsigned active_rows = 264U;
     std::array<std::uint32_t, active_rows> tokens{};
     for (unsigned row = 0U; row < tokens.size(); ++row) tokens[row] = row + 11U;
-    std::array<ex::CohortTableRow, ex::kCohortTableMaxRows> rows{};
+    std::array<ex::CohortTableRow, 512U> rows{};
     const auto submission = ex::fill_cohort_window_table(rows, windows, tokens, 6U, 512U);
     CHECK(submission.header.width == 512U && submission.header.active_rows == active_rows && submission.header.windows == 2U);
     CHECK(rows[256].position == 357U && rows[256].slot == 5U && rows[256].window_row == 256U);

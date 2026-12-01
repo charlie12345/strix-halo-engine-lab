@@ -62,7 +62,7 @@ constexpr auto entries(std::index_sequence<I...>) {
         entry<I, false, RowsClass::tall, 33U, kMaxIdRows>()...,
         entry<I, true, RowsClass::r1, 1U, 1U>()...,
         entry<I, true, RowsClass::r2_8, 2U, 8U>()...,
-        entry<I, true, RowsClass::r9_32, 9U, kStepMaxRows>()...,
+        entry<I, true, RowsClass::r9_32, 9U, kStepMaskRows>()...,
     };
 }
 

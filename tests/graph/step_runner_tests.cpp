@@ -230,7 +230,7 @@ void replay_wide_table() {
     TableRuntime runtime;
     auto record = static_cast<void (*)()>([] {});
     const ex::CohortProgramKey key{.width = 512U, .step = ex::CohortStepClass::mixed};
-    std::array<ex::CohortTableRow, ex::kCohortTableMaxRows> host{};
+    std::array<ex::CohortTableRow, 512U> host{};
     const std::array<std::uint32_t, 320U> tokens{};
     const std::array first{ex::CohortWindow{0U, 17U, 300U, true}};
     auto table = ex::fill_cohort_window_table(host, first, std::span(tokens).first(300U), 3U, 1024U);
@@ -329,7 +329,7 @@ void dry_arguments() {
 }  // namespace
 
 void wide_descriptor() {
-    static_assert(ex::kStepMaxRows == 512U);
+    static_assert(ex::kStepMaxRows == ex::kCohortTableMaxRows && ex::kStepMaxRows >= 512U);
     std::array<ex::CohortWindow, 64> windows{};
     std::array<std::uint32_t, 512> ids{};
     for (std::uint32_t i = 0; i < windows.size(); ++i) windows[i] = {i, 1U, 8U, true};

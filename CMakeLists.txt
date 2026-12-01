@@ -2244,7 +2244,7 @@ endif()
 
 if(BUILD_TESTING OR STRIX_BUILD_EXPERIMENTAL_Q4K_A8_PROBE OR STRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME)
     add_library(strix_q4k_a8_contract STATIC src/moe_q4k_a8_contract.cpp src/moe_a8_down_contract.cpp)
-    target_include_directories(strix_q4k_a8_contract PUBLIC include)
+    target_include_directories(strix_q4k_a8_contract PUBLIC include PRIVATE src)
     target_compile_features(strix_q4k_a8_contract PUBLIC cxx_std_20)
     strix_target_warnings(strix_q4k_a8_contract)
     if(MSVC)

@@ -151,6 +151,7 @@ NATIVE_HEADERS = {
     "src/moe_core/expert_activation.hpp",
     "src/moe_core/expert_rows_plan.hpp",
     "src/moe_core/grouped_a8_f16.hpp",
+    "src/moe_core/microscaled_grouped_decode.hpp",  # HIP/CUDA bodies and launches of the grouped decode.
     "src/moe_core/grouped_dispatch.hpp",
     "src/moe_core/grouped_integer_decode.hpp",
     "src/moe_core/grouped_integer_projection.hpp",  # HIP/CUDA launch of the grouped integer expert projections.
@@ -187,6 +188,8 @@ NATIVE_HEADERS = {
     "src/attn_core/index_score_decode_hip.hpp",
     "src/attn_core/prepared_bf16_cohort.hpp",
     "src/attn_core/prepared_bf16_long_context.hpp",
+    "src/attn_core/prepared_bf16_blocks.hpp",  # HIP launch of the unsplit DFlash block batch.
+    "include/strix/serve/pair_sampled_windows_hip.hpp",  # HIP binding of the paired sampled-window exchange.
     "src/core/hip_tile_resources.hpp",
     "src/core/resident_q8_rows.hpp",  # Per-backend resident Q8 row launches; its CUDA branch binds the SP4 MMA1 rows.
     "src/core/wmma_tiled_panel_hip.hpp",

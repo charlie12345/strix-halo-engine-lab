@@ -2,6 +2,7 @@
 #include "inkling2/inkling2_mini_schedule.hpp"
 #include "inkling2/inkling2_mini_weight_options.hpp"
 #include "strix/env_arms.hpp"
+#include "strix/exec/cohort_limits.hpp"
 
 #include <algorithm>
 #include <array>
@@ -119,7 +120,8 @@ void test_wide_grouped_decode() {
     using enum strix::weight::microscaled::MatrixFormat;
     const auto capability = lp::grouped_decode_capability(lp::capabilities(lp::Device::sm_120));
     require(!capability.admits(32U, nvfp4) && capability.admits(33U, nvfp4) &&
-            capability.admits(512U, mxfp8) && !capability.admits(513U, mxfp8) && !capability.admits(64U, sp3),
+            capability.admits(strix::exec::kCohortTableMaxRows, mxfp8) &&
+            !capability.admits(strix::exec::kCohortTableMaxRows + 1U, mxfp8) && !capability.admits(64U, sp3),
             "grouped BF16 decode only admits the implemented widths and weight storage");
     const auto hip = lp::grouped_decode_capability(lp::capabilities(lp::Device::gfx1151));
     require(!hip.admits(7U, nvfp4) && hip.admits(8U, nvfp4) && hip.admits(64U, mxfp8) &&
@@ -1350,7 +1352,7 @@ void test_tensor_formats() {
         const auto hip = mini::mini_tensor_weights(candidate, true);
         require(cuda.head == TensorWeight::int8_row && cuda.drafter == TensorWeight::int8_row &&
                 cuda.qkvr == TensorWeight::e4m3_row && cuda.wo == TensorWeight::e4m3_row &&
-                hip.head == TensorWeight::w6_group32 && hip.drafter == TensorWeight::w6_group32 &&
+                hip.head == TensorWeight::w6_group32 && hip.drafter == TensorWeight::int8_row &&
                 hip.qkvr == TensorWeight::w8_group32 && hip.wo == TensorWeight::w6_group32,
                 "FAST and TURBO use the backend's TOML formats");
     }

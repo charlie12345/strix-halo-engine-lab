@@ -128,7 +128,7 @@ struct CoForwardDecoder : LogitsDecoder {
 void test_co_forward() {
     auto decoder = std::make_unique<CoForwardDecoder>();
     auto& engine = *decoder;
-    FixedKvCohort<CoForwardDecoder> cohort(std::move(decoder), 64U, 3U, 3U);
+    FixedKvCohort<CoForwardDecoder> cohort(std::move(decoder), 64U, 3U, 3U, {}, 6U);  // a round holds two ragged verify windows
     const std::uint32_t chunk[] = {7U, 8U, 9U}, pending[] = {10U};
     const strix::serve::CohortPrompt prompts[] = {{2U, chunk, true, 0U, false}, {0U, chunk, true}};
     const CohortGroup groups[] = {{1U, 1U}};

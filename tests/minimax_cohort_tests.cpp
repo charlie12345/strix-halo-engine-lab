@@ -15,6 +15,7 @@
 //   context, a second admission retires the first.
 // - Context: a request runs to the private lead's context end (capacity - prompt ids, finish "context").
 // - Admission hooks: named sessions, oversize prompts and unagreed sampling are refused; prepare sets context_tokens.
+#include "strix/serve/proposal_depth.hpp"
 #include "minimax/serve/minimax_cohort.hpp"
 
 #include <algorithm>
@@ -419,8 +420,13 @@ void wide_pair_drafts() {
         run_pair(on, reqs, on_options, true);
         const auto band = "MiniMax lane speculation C" + std::to_string(n);
         check(on.follower_error.empty() && on.rank0.trace == on.rank1.trace, band + ": matching rank calls");
-        check(on.rank0.largest_draft_batch == n && on.rank1.largest_draft_batch == n,
-              band + ": all lanes propose in one scheduler round");
+        // Fixed depth: every lane proposes in one round. Priced depth (STRIX_SERVE_DYNAMIC_DRAFT_DEPTH, default on)
+        // may decline lanes at high load, so it only bounds the batch.
+        const bool fixed_depth = !sv::dynamic_draft_depth_enabled();
+        check(on.rank0.largest_draft_batch == on.rank1.largest_draft_batch &&
+              (fixed_depth ? on.rank0.largest_draft_batch == n
+                           : on.rank0.largest_draft_batch >= 1U && on.rank0.largest_draft_batch <= n),
+              band + ": all lanes propose in one scheduler round (fixed depth)");
         check(on.rank0.device_kept > 0U && std::ranges::all_of(on.rank0.step_rows, [](auto rows) { return rows <= mc::kStepRows; }),
               band + ": device drafts accepted using physical target row bounds");
         auto off_options = opts(capacity, false);

@@ -889,7 +889,9 @@ public:
             if (window == windows_.end() && row == 0U) return read_final_logits(lane);
             if (window == windows_.end() || row >= window->rows || !window->reads_scores)
                 throw std::logic_error("fixed KV cohort: no scored verify row for the lane");
-            if (co_forward_scores_) return read_row(*co_forward_scores_ + window->offset + row);
+            if constexpr (requires(std::span<float> out) { decoder_->read_slot_logits(row, out); }) {
+                if (co_forward_scores_) return read_row(*co_forward_scores_ + window->offset + row);
+            }
             if constexpr (kSelectiveWindowLogits) {
                 return decoder_->slot_window_logits(window->slot, row);
             } else {

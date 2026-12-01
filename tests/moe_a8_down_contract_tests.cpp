@@ -1,3 +1,4 @@
+#include "strix/exec/cohort_limits.hpp"
 #include "strix/moe_a8_down_contract.hpp"
 #include "strix/ggml_dequant.hpp"
 #include <algorithm>
@@ -171,7 +172,7 @@ void kquant_tests() {
         rejects([&] { validate_down_union(request, wide, rows, {plan.address, plan.bytes - 4U}, compact); });
         rejects([&] { validate_down_union(request, wide, rows, {wide.rawdots.address, plan.bytes}, compact); });
         expect(compact_union_plan_bytes(0U, s.top_k, s.experts) == 0U &&
-               compact_union_plan_bytes(513U, s.top_k, s.experts) == 0U &&
+               compact_union_plan_bytes(strix::exec::kCohortTableMaxRows + 1U, s.top_k, s.experts) == 0U &&
                compact_union_plan_bytes(rows, 17U, s.experts) == 0U, "compact plan bounds");
     }
     // Clamp trait = model-B oracle semantics (modelb_host_ref.cpp: g = min(g, L), u = clamp(u, -L, L)); NaN propagates.

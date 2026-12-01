@@ -1,5 +1,6 @@
 #include "strix/qwen35/cuda_engine.hpp"
 #include "strix/cuda_core/dense_big.hpp"
+#include "strix/lowprec/prefill_gemm.hpp"  // dense_big_fast8_supported (audit_big.inc) reads the shared capability table
 #include "strix/spec/engine_target.hpp"
 #include "../../src/core/dense_linear.hpp"
 #include "../../src/core/tall_k_plan.hpp"

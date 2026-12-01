@@ -296,7 +296,7 @@ struct SamplePath {
         *batch = {};
         if (*failure != 0U) return;
         if (steps == 0U || steps >= exec::kResidentDraftVerifyRows || steps >= exec::resident_draft_verify_room(*input) ||
-            K == 0U || K > kMaxTopK || !(temperature > 0.0 && temperature <= std::numeric_limits<double>::max())) {
+            K == 0U || K > kMaxTopK || !(temperature > 0.0 && temperature - temperature == 0.0)) {
             *failure = 1U;
             return;
         }
@@ -304,57 +304,16 @@ struct SamplePath {
         for (unsigned row = 0U; row < steps; ++row) {
             const auto begin = std::size_t{row} * K;
             const float* edge = scores + (begin + previous) * K;
-            double mass[kMaxTopK];
-            double maximum = -std::numeric_limits<double>::infinity();
-            unsigned best = 0U;
-            for (unsigned col = 0U; col < K; ++col) {
-                const double scaled = static_cast<double>(edge[col]) / temperature;
-                if (!(scaled - scaled == 0.0)) {
-                    *failure = 1U;
-                    return;
-                }
-                if (scaled > maximum) {
-                    maximum = scaled;
-                    best = col;
-                }
-                mass[col] = scaled;
-            }
-            double sum = 0.0;
-            for (unsigned col = 0U; col < K; ++col) {
-                mass[col] = argmax ? static_cast<double>(col == best) : std::exp(mass[col] - maximum);
-                sum += mass[col];
-            }
             const auto position = std::uint64_t{input->frontier} + row + 1U;
             const auto draw = speculation_rng_detail::uniform(input->rng_key, position, coupled ?
                 SpeculationRandomDrawClass::serial_target : SpeculationRandomDrawClass::draft_proposal);
-            double cumulative = 0.0;
-            unsigned chosen = K;
-            unsigned last = best;
-            for (unsigned col = 0U; col < K; ++col) {
-                mass[col] /= sum;
-                if (mass[col] > 0.0) last = col;
-                cumulative += mass[col];
-                if (chosen == K && draw < cumulative) chosen = col;
-
-                const auto id = candidates[begin + col];
-                unsigned at = col;
-                while (at > 0U && tokens[begin + at - 1U] > id) {
-                    tokens[begin + at] = tokens[begin + at - 1U];
-                    probabilities[begin + at] = probabilities[begin + at - 1U];
-                    --at;
-                }
-                tokens[begin + at] = id;
-                probabilities[begin + at] = mass[col];
-            }
-            previous = chosen != K ? chosen : last;
-            const auto token = candidates[begin + previous];
-            auto& draft = batch->rows[row];
-            draft = {position, token, {tokens + begin, probabilities + begin, K}};
-            if (!valid_resident_token_draft(draft, position, vocabulary)) {
+            previous = sample_compact_draft_row(edge, candidates + begin, K, vocabulary, temperature, argmax, draw,
+                position, tokens + begin, probabilities + begin, batch->rows[row]);
+            if (previous == K) {
                 *failure = 1U;
                 return;
             }
-            picks[row] = token;
+            picks[row] = batch->rows[row].token;
         }
         batch->lease = input->lease;
         batch->count = steps;

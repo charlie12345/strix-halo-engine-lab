@@ -1,5 +1,4 @@
 #include "strix/cuda/token_sampling_device.hpp"
-#include "strix/session/draft_verify_runner.hpp"
 
 #include <cuda_runtime.h>
 
@@ -78,7 +77,8 @@ void read_logits_row(const ExecutionBufferAddress& row, std::uint32_t vocabulary
 } // namespace strix
 
 #define STRIX_SAMPLE_TARGET CudaTokenSamplerDevice
-#define STRIX_SAMPLE_RESIDENT_CUDA
+#define STRIX_PREPARE_RESIDENT_VERIFY cuda_prepare_resident_verify
+#define STRIX_DECIDE_RESIDENT_GREEDY cuda_decide_resident_greedy
 #define STRIX_SAMPLE_DRAFT CudaTokenDraftSamplerDevice
 #define STRIX_SAMPLE_HOST_DRAFT cuda_host_token_draft
 #define STRIX_SAMPLE_TEST_DECIDE cuda_decide_token_for_testing
@@ -90,57 +90,3 @@ void read_logits_row(const ExecutionBufferAddress& row, std::uint32_t vocabulary
     kernel<<<grid, block, shared, stream>>>(__VA_ARGS__)
 
 #include "../../core/token_sampling_device_body.inl"
-
-namespace strix {
-namespace {
-
-__global__ void prepare_resident_verify_kernel(CudaResidentVerify args) {
-    auto& metadata = *args.metadata;
-    const auto& input = *args.input;
-    metadata = {};
-    if (!args.draft_failure || *args.draft_failure == 0U) {
-        const auto* batch = args.sampled_proposals;
-        if (!batch) {
-            (void)session::prepare_resident_verify(input, args.width, args.draft_block, args.greedy_proposals,
-                                                   args.greedy_count, args.rows, metadata);
-        } else if (exec::same_resident_pass(input.lease, batch->lease) && batch->count < exec::kResidentDraftVerifyRows) {
-            std::uint32_t tokens[exec::kResidentDraftVerifyRows - 1U]{};
-            for (std::uint32_t row = 0; row < batch->count; ++row) tokens[row] = batch->rows[row].token;
-            (void)session::prepare_resident_verify(input, args.width, args.draft_block, tokens, batch->count,
-                                                   args.rows, metadata);
-        }
-    }
-    if (args.target_step) *args.target_step = metadata.step;
-}
-
-__global__ void decide_resident_greedy_kernel(const exec::ResidentDraftVerifyInput* input,
-    const session::ResidentVerifyMetadata* metadata, const std::uint32_t* tokens, exec::ResidentDraftVerifyOutput* output) {
-    session::ResidentVerifyPick picks[exec::kResidentDraftVerifyRows]{};
-    if (exec::same_resident_pass(input->lease, metadata->lease)) {
-        for (std::uint32_t i = 0U; i < exec::kResidentDraftVerifyRows && exec::step_row_valid(metadata->step, i); ++i) {
-            const bool has_draft = exec::step_row_valid(metadata->step, i + 1U);
-            picks[i] = {tokens[i], has_draft && tokens[i] == metadata->step.row[i + 1U].token, false};
-        }
-    }
-    *output = session::decide_resident_verify(*input, *metadata, picks);
-}
-
-} // namespace
-
-void cuda_prepare_resident_verify(const CudaResidentVerify& args, void* stream) {
-    if (!args.input || !args.metadata || (args.sampled_proposals && args.greedy_proposals))
-        throw std::invalid_argument("invalid resident verify binding");
-    prepare_resident_verify_kernel<<<1, 1, 0, static_cast<cudaStream_t>(stream)>>>(args);
-    check(cudaGetLastError(), "prepare resident verify");
-}
-
-void cuda_decide_resident_greedy(const exec::ResidentDraftVerifyInput* input,
-    const session::ResidentVerifyMetadata* metadata, const std::uint32_t* target_tokens,
-    exec::ResidentDraftVerifyOutput* output, void* stream) {
-    if (!input || !metadata || !target_tokens || !output)
-        throw std::invalid_argument("invalid resident greedy verify binding");
-    decide_resident_greedy_kernel<<<1, 1, 0, static_cast<cudaStream_t>(stream)>>>(input, metadata, target_tokens, output);
-    check(cudaGetLastError(), "decide resident greedy verify");
-}
-
-} // namespace strix

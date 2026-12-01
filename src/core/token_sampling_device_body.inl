@@ -1,5 +1,6 @@
 // Included by the HIP and CUDA sampling translation units.
 #include "strix/token_sampling_timing.hpp"
+#include "strix/session/draft_verify_runner.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -40,12 +41,10 @@ struct Rows {
     RowArgs row[kMaxRows];
     __device__ const RowArgs& operator[](unsigned at) const { return row[at]; }
 };
-#if defined(STRIX_SAMPLE_RESIDENT_CUDA)
 struct ResidentRows {
     const RowArgs* rows;
     __device__ const RowArgs& operator[](unsigned at) const { return rows[at]; }
 };
-#endif
 struct Policy {
     std::uint32_t vocab = 0, top_k = 0, top_p_active = 0, rows = 0;
     double temperature = 1.0, cutoff = -40.0, top_p = 1.0;
@@ -79,8 +78,7 @@ struct Scratch {
 };
 struct Result { std::uint32_t token, flags; };
 
-#if defined(STRIX_SAMPLE_RESIDENT_CUDA)
-__global__ void resident_sample_rows_kernel(CudaResidentSampleRows args, RowArgs* rows, std::uint32_t* valid,
+__global__ void resident_sample_rows_kernel(ResidentSampleRows args, RowArgs* rows, std::uint32_t* valid,
     std::uint32_t vocabulary, SampledAcceptance acceptance) {
     const auto& input = *args.input;
     const auto& metadata = *args.metadata;
@@ -121,7 +119,7 @@ __global__ void resident_sample_rows_kernel(CudaResidentSampleRows args, RowArgs
     *valid = count;
 }
 
-__global__ void finish_resident_sample_kernel(CudaResidentSampleRows args, const Result* results,
+__global__ void finish_resident_sample_kernel(ResidentSampleRows args, const Result* results,
     const std::uint32_t* valid, SampledAcceptance acceptance) {
     session::ResidentVerifyPick picks[kMaxRows]{};
     for (std::uint32_t i = 0; i < *valid; ++i) {
@@ -136,7 +134,6 @@ __global__ void finish_resident_sample_kernel(CudaResidentSampleRows args, const
     }
     *args.output = session::decide_resident_verify(*args.input, *args.metadata, picks);
 }
-#endif
 
 __device__ __forceinline__ std::uint32_t order_key(float x) {
     const auto u = __float_as_uint(x);
@@ -1110,11 +1107,8 @@ struct ScratchLayout {
         candidates = take(sizeof(Candidate) * kMaxRows * kCand); state = take(sizeof(RowState) * kMaxRows);
         rvals = take(8ULL * rows * c); qhist = take(16ULL * kMaxRows * kBlocks * 256U);
         qtie = take(16ULL * kMaxRows * kBlocks);
-#if defined(STRIX_SAMPLE_RESIDENT_CUDA)
         take_resident_rows(rows, take);
-#endif
     }
-#if defined(STRIX_SAMPLE_RESIDENT_CUDA)
     std::uint64_t resident_rows = 0, resident_results = 0, resident_valid = 0;
 
     void take_resident_rows(std::uint32_t rows, const auto& take) {
@@ -1122,7 +1116,6 @@ struct ScratchLayout {
         resident_results = take(sizeof(Result) * rows);
         resident_valid = take(sizeof(std::uint32_t));
     }
-#endif
 };
 
 // Scratch for `max_rows` rows of at most `capacity` entries, and the kernel sequence.
@@ -1130,11 +1123,9 @@ struct Engine {
     std::uint32_t capacity, max_rows;
     Scratch scratch{};
     void* device_memory = nullptr;
-#if defined(STRIX_SAMPLE_RESIDENT_CUDA)
     RowArgs* resident_rows = nullptr;
     Result* resident_results = nullptr;
     std::uint32_t* resident_valid = nullptr;
-#endif
     Engine(std::uint32_t c, std::uint32_t rows) : capacity(c), max_rows(rows) {
         const ScratchLayout l(c, rows);
         check(STRIX_SAMPLE_RT(Malloc)(&device_memory, l.bytes), "device token sampler scratch");
@@ -1151,11 +1142,9 @@ struct Engine {
         scratch.rvals = reinterpret_cast<double*>(base + l.rvals);
         scratch.qhist = reinterpret_cast<u64*>(base + l.qhist);
         scratch.qtie = reinterpret_cast<u64*>(base + l.qtie);
-#if defined(STRIX_SAMPLE_RESIDENT_CUDA)
         resident_rows = reinterpret_cast<RowArgs*>(base + l.resident_rows);
         resident_results = reinterpret_cast<Result*>(base + l.resident_results);
         resident_valid = reinterpret_cast<std::uint32_t*>(base + l.resident_valid);
-#endif
     }
     ~Engine() { if (device_memory) (void)STRIX_SAMPLE_RT(Free)(device_memory); }
     Engine(const Engine&) = delete;
@@ -1305,9 +1294,8 @@ std::uint64_t STRIX_SAMPLE_TARGET::scratch_bytes(std::uint32_t vocabulary, std::
 }
 std::uint64_t STRIX_SAMPLE_TARGET::host_fallbacks() const noexcept { return impl_->fallbacks; }
 
-#if defined(STRIX_SAMPLE_RESIDENT_CUDA)
 void STRIX_SAMPLE_TARGET::enqueue_resident(const TokenSamplingPolicy& policy, SampledAcceptance acceptance,
-    const CudaResidentSampleRows& args, void* stream) {
+    const ResidentSampleRows& args, void* stream) {
     validate_token_sampling_policy(policy);
     require(policy.temperature > 0.0F && (acceptance == SampledAcceptance::rejection ||
             acceptance == SampledAcceptance::coupled), "invalid resident sampling policy");
@@ -1328,7 +1316,6 @@ void STRIX_SAMPLE_TARGET::enqueue_resident(const TokenSamplingPolicy& policy, Sa
                         engine.resident_valid, acceptance);
     check(STRIX_SAMPLE_RT(GetLastError)(), "resident token sampling launch");
 }
-#endif
 
 TokenDraft STRIX_SAMPLE_HOST_DRAFT(const TokenDraft& draft, void* stream) {
     if (!draft.device.probabilities) return draft;
@@ -1594,6 +1581,61 @@ TokenDraft STRIX_SAMPLE_TEST_DRAFT(std::span<const float> logits, std::span<cons
     check(STRIX_SAMPLE_RT(Memcpy)(&written, slot, 4ULL, STRIX_SAMPLE_RT(MemcpyDeviceToHost)), "testing draft slot readback");
     require(written == d.token, "device draft slot differs from the reported token");
     return STRIX_SAMPLE_HOST_DRAFT(d, nullptr);
+}
+
+} // namespace strix
+
+namespace strix {
+namespace {
+
+__global__ void prepare_resident_verify_kernel(ResidentVerify args) {
+    auto& metadata = *args.metadata;
+    const auto& input = *args.input;
+    metadata = {};
+    if (!args.draft_failure || *args.draft_failure == 0U) {
+        const auto* batch = args.sampled_proposals;
+        if (!batch) {
+            (void)session::prepare_resident_verify(input, args.width, args.draft_block, args.greedy_proposals,
+                                                   args.greedy_count, args.rows, metadata);
+        } else if (exec::same_resident_pass(input.lease, batch->lease) && batch->count < exec::kResidentDraftVerifyRows) {
+            std::uint32_t tokens[exec::kResidentDraftVerifyRows - 1U]{};
+            for (std::uint32_t row = 0; row < batch->count; ++row) tokens[row] = batch->rows[row].token;
+            (void)session::prepare_resident_verify(input, args.width, args.draft_block, tokens, batch->count,
+                                                   args.rows, metadata);
+        }
+    }
+    if (args.target_step) *args.target_step = metadata.step;
+}
+
+__global__ void decide_resident_greedy_kernel(const exec::ResidentDraftVerifyInput* input,
+    const session::ResidentVerifyMetadata* metadata, const std::uint32_t* tokens, exec::ResidentDraftVerifyOutput* output) {
+    session::ResidentVerifyPick picks[exec::kResidentDraftVerifyRows]{};
+    if (exec::same_resident_pass(input->lease, metadata->lease)) {
+        for (std::uint32_t i = 0U; i < exec::kResidentDraftVerifyRows && exec::step_row_valid(metadata->step, i); ++i) {
+            const bool has_draft = exec::step_row_valid(metadata->step, i + 1U);
+            picks[i] = {tokens[i], has_draft && tokens[i] == metadata->step.row[i + 1U].token, false};
+        }
+    }
+    *output = session::decide_resident_verify(*input, *metadata, picks);
+}
+
+} // namespace
+
+void STRIX_PREPARE_RESIDENT_VERIFY(const ResidentVerify& args, void* stream) {
+    if (!args.input || !args.metadata || (args.sampled_proposals && args.greedy_proposals))
+        throw std::invalid_argument("invalid resident verify binding");
+    STRIX_SAMPLE_LAUNCH(prepare_resident_verify_kernel, dim3(1), dim3(1), 0, static_cast<Stream>(stream), args);
+    check(STRIX_SAMPLE_RT(GetLastError)(), "prepare resident verify");
+}
+
+void STRIX_DECIDE_RESIDENT_GREEDY(const exec::ResidentDraftVerifyInput* input,
+    const session::ResidentVerifyMetadata* metadata, const std::uint32_t* target_tokens,
+    exec::ResidentDraftVerifyOutput* output, void* stream) {
+    if (!input || !metadata || !target_tokens || !output)
+        throw std::invalid_argument("invalid resident greedy verify binding");
+    STRIX_SAMPLE_LAUNCH(decide_resident_greedy_kernel, dim3(1), dim3(1), 0, static_cast<Stream>(stream),
+                        input, metadata, target_tokens, output);
+    check(STRIX_SAMPLE_RT(GetLastError)(), "decide resident greedy verify");
 }
 
 } // namespace strix

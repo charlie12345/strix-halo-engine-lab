@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "strix/serial_request.hpp"
+#include "strix/token_sampling_device.hpp"
 #include "strix/spec/engine_target.hpp"
 #include "strix/spec/greedy_continuation.hpp"
 #include "strix/spec/mtp_chain.hpp"
@@ -328,6 +329,54 @@ double chi_square_p(const std::array<std::uint32_t, N>& actual, const std::array
         term *= x / (static_cast<double>(j) + 0.5);
     }
     return p;
+}
+
+void compact_rejection_distribution() {
+    using namespace strix;
+    constexpr std::array<float, 7> logits{0.91F, 1.33F, 0.1F, 1.05F, -0.5F, 0.17F, 1.17F};
+    constexpr std::array<float, 4> draft_logits{0.5F, 0.2F, 0.1F, -0.5F};
+    constexpr std::array<std::uint32_t, 4> candidates{1U, 4U, 3U, 0U};
+    constexpr unsigned draws = 40000U;
+    for (const auto temperature : {0.6F, 1.0F}) {
+        const TokenSamplingPolicy policy{temperature, 4U, 0.94F, 0.03F, 37U};
+        TokenSampler sampler(policy, {.acceptance = SampledAcceptance::rejection});
+        const auto key = speculation_rng_detail::identity_key(sampler.rng_identity());
+        const auto p = make_token_distribution(logits, {}, policy);
+        std::array<std::uint32_t, logits.size()> counts{};
+        unsigned accepted = 0U, rejected = 0U;
+        for (std::uint64_t position = 1U; position <= draws; ++position) {
+            ResidentTokenDraft compact{};
+            std::array<std::uint32_t, candidates.size()> support{};
+            std::array<double, candidates.size()> probability{};
+            const auto draft_u = speculation_rng_detail::uniform(key, position, SpeculationRandomDrawClass::draft_proposal);
+            const auto pick = sample_compact_draft_row(draft_logits.data(), candidates.data(),
+                static_cast<unsigned>(candidates.size()), static_cast<unsigned>(logits.size()), temperature, false,
+                draft_u, position, support.data(), probability.data(), compact);
+            check(pick < candidates.size(), "compact proposal draw");
+            const TokenDraft draft{position, compact.token, make_token_distribution_from_probabilities(
+                support, probability), {}};
+            const auto u = resident_token_uniforms(key, position, true);
+            const auto decision = decide_token(p, &draft, u.plain, u.accept, u.residual);
+            check(decision.token < counts.size(), "compact rejection decided a target token");
+            ++counts[decision.token];
+            accepted += static_cast<unsigned>(decision.accepted);
+            rejected += static_cast<unsigned>(!decision.accepted);
+        }
+        check(accepted > 0U && rejected > 0U, "compact rejection used both acceptance and residual");
+        double chisq = 0.0;
+        for (std::uint32_t id = 0U; id < counts.size(); ++id) {
+            const auto expected = p.probability(id) * draws;
+            if (expected == 0.0) {
+                check(counts[id] == 0U, "compact rejection cannot emit zero target mass");
+            } else {
+                const auto delta = static_cast<double>(counts[id]) - expected;
+                chisq += delta * delta / expected;
+            }
+        }
+        std::printf("compact rejection T=%.1f accepted %u/%u chi-square %.5f\n",
+                    static_cast<double>(temperature), accepted, draws, chisq);
+        check(chisq < 32.0, "compact rejection preserves the filtered target distribution");
+    }
 }
 
 void distribution() {
@@ -709,6 +758,7 @@ int main() {
     observer_score_reads();
     identity_and_accounting();
     distribution();
+    compact_rejection_distribution();
     arbiter();
     serial_fallback();
     const TokenSamplingPolicy sampled{.temperature = 0.5F, .seed = 211};

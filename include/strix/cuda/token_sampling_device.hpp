@@ -10,34 +10,13 @@
 
 namespace strix {
 
-// All addresses are device-resident and stable across replays. The source
-// contains either a greedy prefix or its sampled proposal batch.
-struct CudaResidentVerify {
-    const exec::ResidentDraftVerifyInput* input = nullptr;
-    const std::uint32_t* greedy_proposals = nullptr;
-    const ResidentTokenDraftBatch* sampled_proposals = nullptr;
-    const unsigned* draft_failure = nullptr;
-    session::ResidentVerifyMetadata* metadata = nullptr;
-    exec::StepBlock* target_step = nullptr;
-    std::uint32_t width = 0;
-    std::uint32_t draft_block = 0;
-    std::uint32_t greedy_count = 0;
-    session::LinearVerifyRows rows = session::LinearVerifyRows::inclusive_valid;
-};
+// Compatibility names for existing CUDA bindings.
+using CudaResidentVerify = ResidentVerify;
+using CudaResidentSampleRows = ResidentSampleRows;
 
 void cuda_prepare_resident_verify(const CudaResidentVerify&, void* stream);
 void cuda_decide_resident_greedy(const exec::ResidentDraftVerifyInput*, const session::ResidentVerifyMetadata*,
     const std::uint32_t* target_tokens, exec::ResidentDraftVerifyOutput*, void* stream);
-
-struct CudaResidentSampleRows {
-    const exec::ResidentDraftVerifyInput* input = nullptr;
-    const session::ResidentVerifyMetadata* metadata = nullptr;
-    const ResidentTokenDraftBatch* proposals = nullptr;
-    const float* logits = nullptr;
-    std::size_t stride = 0;  // FP32 elements between physical rows
-    std::uint32_t width = 0;
-    exec::ResidentDraftVerifyOutput* output = nullptr;
-};
 
 class CudaTokenSamplerDevice {
 public:

@@ -27,6 +27,8 @@ void read_logits_row(const ExecutionBufferAddress& row, std::uint32_t vocabulary
 } // namespace
 } // namespace strix
 
+#define STRIX_PREPARE_RESIDENT_VERIFY hip_prepare_resident_verify
+#define STRIX_DECIDE_RESIDENT_GREEDY hip_decide_resident_greedy
 #define STRIX_SAMPLE_TARGET HipTokenSamplerDevice
 #define STRIX_SAMPLE_DRAFT HipTokenDraftSamplerDevice
 #define STRIX_SAMPLE_HOST_DRAFT host_token_draft

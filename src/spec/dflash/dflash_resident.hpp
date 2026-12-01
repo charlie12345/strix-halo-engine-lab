@@ -1813,7 +1813,8 @@ private:
 
     [[nodiscard]] bool lane_graph_eligible(std::size_t lanes) const {
         if constexpr (requires(const Target& target) { target.graph_identity(); })
-            return graph_enabled_ && lanes <= exec::kCohortTableMaxRows / c_.block && supports_captured_context();
+            return graph_enabled_ && serve::forward_graphs_enabled() &&
+                lanes <= exec::kCohortTableMaxRows / c_.block && supports_captured_context();
         return false;
     }
 
@@ -2064,8 +2065,7 @@ private:
     const bool graph_trace_ = envcfg::flag("STRIX_DFLASH_GRAPH_TRACE", false, EnvFlagMatch::exact);
     std::uint64_t proposal_digest_ = speculation_rng_detail::offset;
     std::uint64_t passes_ = 0U;
-    const bool graph_enabled_ = serve::forward_graphs_enabled() &&
-        envcfg::flag("STRIX_DFLASH_GRAPH", true, EnvFlagMatch::exact);
+    const bool graph_enabled_ = serve::resolve_forward_graph_opt_in("STRIX_DFLASH_GRAPH");
     unsigned projected_ = 0U;
     unsigned completed_failure_ = 0U;
     bool failed_ = false;

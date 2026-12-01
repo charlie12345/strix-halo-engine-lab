@@ -49,6 +49,11 @@ struct CohortProgramPolicy {
     CohortWidths widths = CohortWidths::exact;
     bool capture_output = false;
 
+    // HIP also offers automatic cohort replay when explicit step replay is off.
+    [[nodiscard]] bool capture_enabled(bool step_replay, bool auto_hip_replay) const {
+        return enabled && (step_replay || (auto_hip_replay && serve::forward_graphs_enabled()));
+    }
+
     [[nodiscard]] std::uint32_t width(std::uint32_t lanes, std::uint32_t capacity) const noexcept {
         return decode_width(lanes, std::min(capacity, kStepMaskRows));
     }
@@ -70,9 +75,9 @@ struct CohortProgramPolicy {
 // Read once by the owner at construction (server-level setting; a change needs a restart).
 [[nodiscard]] inline CohortProgramPolicy resolve_cohort_programs(bool padding_admitted = false) {
     CohortProgramPolicy policy;
-    policy.enabled = serve::forward_graphs_enabled() && envcfg::flag("STRIX_COHORT_GRAPHS", true);
+    policy.enabled = envcfg::flag("STRIX_COHORT_GRAPHS", true);
     policy.capture_output = envcfg::flag("STRIX_COHORT_GRAPH_OUTPUT", false);
-    const int default_widths = padding_admitted && !policy.capture_output ? 1 : 0;
+    const int default_widths = padding_admitted && !policy.capture_output && serve::forward_graphs_enabled() ? 1 : 0;
     policy.widths = envcfg::choice("STRIX_COHORT_WIDTHS", {"exact", "classes"}, default_widths) == 1
         ? CohortWidths::classes : CohortWidths::exact;
     return policy;

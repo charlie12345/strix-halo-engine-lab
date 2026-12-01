@@ -11,7 +11,7 @@
 // src/prompt_terminal_diagnostics.cpp; include/strix/session/checkpoint_io.hpp;
 // src/session/checkpoint_io.cpp. The recursive session scope detects the last
 // two additions; extending the audit's other exact scopes is separate work.
-{"CMakeLists.txt", 0x795a4b6f6afe9b79ULL},
+{"CMakeLists.txt", 0x3c1dd1f4e39a90e8ULL},
 {"apps/minimax_layercut.inc", 0x4c020cb719cb69b5ULL},
 {"apps/minimax_rank_main.cpp", 0x91879c1c3e8bebc0ULL},
 {"apps/minimax_serve_main.cpp", 0x4b49e8a471a0156cULL},
@@ -45,7 +45,7 @@
 {"include/strix/serve/cohort_session_cli.hpp", 0xc58ef7da0ddd8a96ULL},
 {"include/strix/serve/engine.hpp", 0xa86cc8fd047e55f4ULL},
 {"include/strix/serve/fixed_kv_cohort.hpp", 0x58ec37f94d71c1e0ULL},
-{"include/strix/serve/forward_graphs.hpp", 0x18e5356636ec76d3ULL},
+{"include/strix/serve/forward_graphs.hpp", 0x666adbbe5abbb02aULL},
 {"include/strix/serve/pair_lane_spec.hpp", 0xa07fa4207176554aULL},
 {"include/strix/serve/proposal_depth.hpp", 0x9dd8d6538b131d11ULL},
 {"include/strix/serve/replicated_cohort.hpp", 0x2a32da550155919aULL},

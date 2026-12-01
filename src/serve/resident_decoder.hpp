@@ -218,9 +218,8 @@ public:
           explicit_packed_cohort_(explicit_packed_cohort),
           calibrated_decode_(lowbit.admitted != nullptr && lowbit.decode_only),
           greedy_(std::max(decode_rows_, mixed_verify_rows_), Model::output_vocabulary) {
-        const bool cohort_graphs = step_graphs || (Backend::kBackendHip && decode_rows_ > 1U);
-        backend_.programs().set_cohort_step_graphs(
-            serve::forward_graphs_enabled() && replayable_kv() && cold_layers == 0U && cohort_graphs);
+        backend_.programs().set_cohort_step_graphs(replayable_kv() && cold_layers == 0U &&
+            cohort_policy_.capture_enabled(step_graphs, Backend::kBackendHip && decode_rows_ > 1U));
         if (tensor_formats.attention()) backend_.bind_tensor_weights(*tensor_weights_);
 #if defined(__HIPCC__)
         // EXACT screened greedy head (core/hip_screened_head.hpp) over the BF16 head: same token and status as the

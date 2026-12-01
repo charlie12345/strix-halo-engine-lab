@@ -79,7 +79,7 @@ using VrowsGraphs = strix::serve::ForwardGraphs<VrowsGraphKey, strix::exec::kWid
 std::optional<VrowsGraphs> vrows_graphs;
 
 void allocate_verify() {
-    if (strix::serve::forward_graphs_enabled() && strix::envcfg::flag("STRIX_HY4_WIDTH_GRAPHS", true))
+    if (strix::serve::resolve_forward_graph_opt_in("STRIX_HY4_WIDTH_GRAPHS"))
         vrows_graphs.emplace(std::size_t{last - first} + 1U);
     const std::size_t R = vr.max, h = c.hidden, hmax = 64U * c.v_head, row = c.kv_lora + c.qk_rope, K = c.top_k, L = c.latent;
     const std::size_t qmax = 64U * std::size_t{c.qk_head()};

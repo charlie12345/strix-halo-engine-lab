@@ -171,8 +171,8 @@ public:
 
     ResidentBlockPass(device::native::Stream stream, unsigned vocabulary, std::size_t stride, unsigned width,
                       bool sampled, bool graph)
-        : stream_(stream), stride_(stride), vocabulary_(vocabulary), graph_enabled_(graph && serve::forward_graphs_enabled()),
-          graph_io_(graph_enabled_ && resident_block_detail::graph_io_requested()),
+        : stream_(stream), stride_(stride), vocabulary_(vocabulary), graph_enabled_(graph),
+          graph_io_(graph && resident_block_detail::graph_io_requested()),
           scores_(stride * width), greedy_(sampled ? nullptr : std::make_unique<core::ResidentGreedy>(width, vocabulary)),
           sampler_(sampled ? std::make_unique<Sampler>(vocabulary, width) : nullptr),
           sampled_batch_(sampled ? 1U : 0U),
@@ -186,7 +186,8 @@ public:
     }
 
     [[nodiscard]] bool enable_lookahead() {
-        if (!graph_enabled_ || lookahead_unavailable_ || !serve::speculative_graph_lookahead_enabled()) return false;
+        if (!graph_enabled_ || lookahead_unavailable_ || !serve::forward_graphs_enabled() ||
+            !serve::speculative_graph_lookahead_enabled()) return false;
         if (!lookahead_) {
             try {
                 auto candidate = std::make_unique<Lookahead>();

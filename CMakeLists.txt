@@ -1298,6 +1298,15 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-step-lanes-tests)
     add_test(NAME strix-step-lanes-tests COMMAND strix-step-lanes-tests)
     set_tests_properties(strix-step-lanes-tests PROPERTIES LABELS "cpu;serve")
+
+    add_executable(strix-cohort-graph-policy-tests tests/cohort_graph_policy_tests.cpp)
+    target_include_directories(strix-cohort-graph-policy-tests PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    target_compile_features(strix-cohort-graph-policy-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-cohort-graph-policy-tests)
+    add_test(NAME strix-cohort-graph-policy-tests COMMAND "${CMAKE_COMMAND}"
+        "-DSTRIX_COHORT_GRAPH_TEST=$<TARGET_FILE:strix-cohort-graph-policy-tests>"
+        -P "${CMAKE_SOURCE_DIR}/tests/cohort_graph_policy_cases.cmake")
+    set_tests_properties(strix-cohort-graph-policy-tests PROPERTIES LABELS "cpu;serve")
     # Shared KV shadow contract (strix/attn/cache_shadow.hpp: F16 / int8-g16 shadow of an FP32 master, tag check) vs the
     # scalar form of the engine mirror writers and reader conversions it replaces.
     add_executable(strix-cache-shadow-tests tests/cache_shadow_tests.cpp)

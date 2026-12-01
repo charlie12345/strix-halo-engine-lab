@@ -1,4 +1,3 @@
-#include "strix/serve/forward_graphs.hpp"
 #include <hip/hip_runtime.h>
 #include "device.hpp"
 #include "internal.hpp"
@@ -419,7 +418,7 @@ DeviceTarget::DeviceTarget(const HostWeights& host, RopeTables tables, DeviceOpt
     b.options = options;
     b.options.shared_weights &= enabled("STRIX_G4_SHARED_WEIGHTS");
     b.options.fusion &= enabled("STRIX_G4_FUSION");
-    b.options.graphs &= ::strix::serve::forward_graphs_enabled() && enabled("STRIX_G4_GRAPHS") && !options.profile;
+    b.options.graphs &= enabled("STRIX_G4_GRAPHS") && !options.profile;
     // Named identity: the option, else STRIX_G4_IDENTITY, else g4-v1. Unknown names are refused.
     const auto* identity = options.identity ? options.identity : std::getenv("STRIX_G4_IDENTITY");
     if (identity && std::string_view(identity) != arithmetic_id && std::string_view(identity) != a8::arithmetic_id)

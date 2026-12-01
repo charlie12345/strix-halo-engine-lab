@@ -82,9 +82,14 @@ private:
     return exec::cohort_table_width(rows, capacity, pad ? exec::CohortWidths::classes : exec::CohortWidths::exact);
 }
 
+// Gate new captures and automatic adoption of previously opt-in graphs.
 [[nodiscard]] inline bool forward_graphs_enabled() {
     static const bool enabled = envcfg::flag("STRIX_SERVE_FORWARD_GRAPHS", true, EnvFlagMatch::exact);
     return enabled;
+}
+
+[[nodiscard]] inline bool resolve_forward_graph_opt_in(const char* setting, bool production_default = true) {
+    return envcfg::flag(setting, production_default && forward_graphs_enabled(), EnvFlagMatch::exact);
 }
 
 struct ForwardGraphDiagnostics {
@@ -138,7 +143,7 @@ private:
 };
 
 [[nodiscard]] inline bool mixed_forward_graphs_enabled(bool enabled_by_default) {
-    return envcfg::flag("STRIX_INKLING_MIXED_PROGRAM", enabled_by_default);
+    return resolve_forward_graph_opt_in("STRIX_INKLING_MIXED_PROGRAM", enabled_by_default);
 }
 
 }  // namespace strix::serve

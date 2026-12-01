@@ -30,7 +30,7 @@ template <class Model>
 class ResidentForwardPrograms {
 public:
     ResidentForwardPrograms(Model& model, device::native::Stream stream, bool step_graphs)
-        : model_(model), stream_(stream), step_graphs_(step_graphs && forward_graphs_enabled()) {
+        : model_(model), stream_(stream), step_graphs_(step_graphs) {
 #if defined(__HIPCC__)
         if (dist::hip_run_ahead_enabled()) run_ahead_.emplace();
 #endif
@@ -112,7 +112,9 @@ public:
         return cohort_lanes_ ? cohort_lanes_->table : nullptr;
     }
 
-    [[nodiscard]] bool admits_speculative_round() const noexcept { return model_.host_taps_off() && model_.stable_weights(); }
+    [[nodiscard]] bool admits_speculative_round() const {
+        return model_.host_taps_off() && model_.stable_weights() && forward_graphs_enabled();
+    }
 
     template <class Work>
     void with_speculative_round_lanes(ResidentCohortLanes lanes, Work&& work) {

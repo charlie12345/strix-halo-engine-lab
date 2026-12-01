@@ -1,6 +1,6 @@
-#include "cuda/core/dense/rows_bf16_epilogue.cuh"
 #include "inkling2/inkling2_mini_attention_prepare_cuda.hpp"
 #include "mini_dense_cuda_support.hpp"
+#include "serve/resident_head.hpp"
 #include "strix/attn/group_indexer.hpp"
 
 #include <algorithm>
@@ -419,11 +419,11 @@ bool check_resident_producers(unsigned rows) {
     return producer && output;
 }
 
-bool check_pitched_head(bool bench) {
+bool check_pitched_head(bool bench, bool aligned = false) {
     constexpr unsigned width = mini::kHiddenWidth;
-    constexpr unsigned max_rows = 64U;
-    const unsigned outputs = bench ? mini::kOutputVocabulary : 258U;  // unaligned vocabulary takes the FP32 chain
-    const unsigned pitch = outputs + 6U;
+    const unsigned max_rows = bench ? 64U : 65U;
+    const unsigned outputs = bench ? mini::kOutputVocabulary : (aligned ? 256U : 258U);
+    const unsigned pitch = aligned ? outputs : outputs + 6U;
     constexpr float sentinel = -1234.5F;
     Buffer<std::uint16_t> matrix(std::size_t{outputs} * width);
     Buffer<float> input(std::size_t{max_rows} * width);
@@ -437,13 +437,13 @@ bool check_pitched_head(bool bench) {
     cudaStream_t stream{};
     require(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     bool equal = true;
-    for (const unsigned rows : {1U, 5U, 8U, 32U, max_rows}) {
+    for (const unsigned rows : {1U, 5U, 8U, 32U, 33U, max_rows}) {
         std::fill_n(expected.data, expected.size, sentinel);
         std::fill_n(actual.data, actual.size, sentinel);
         const auto enqueue = [&](bool batched) {
             if (batched) {
-                require(cc::dense_bf16_fp32_softcap_rows(matrix.data, input.data, actual.data, width, outputs, rows,
-                                                         pitch, mini::kLogitSoftcap, stream));
+                require(strix::serve::enqueue_cuda_resident_bf16_head(input.data, rows,
+                    {width, outputs, outputs, mini::kLogitSoftcap}, pitch, matrix.data, {actual.data, actual.size}, stream));
                 return;
             }
             for (unsigned row = 0; row < rows; ++row) {
@@ -478,7 +478,7 @@ bool check_pitched_head(bool bench) {
                 require(cudaEventElapsedTime(&ms, start, end));
                 return ms / repeats;
             };
-            const auto a1 = time(false), b1 = time(true), a2 = time(false), b2 = time(true);
+            const auto a1 = time(false), b1 = time(true), b2 = time(true), a2 = time(false);
             std::cout << "TIME COHORT_HEAD R=" << rows << " A1_ms=" << a1 << " B1_ms=" << b1
                       << " A2_ms=" << a2 << " B2_ms=" << b2 << '\n';
             require(cudaEventDestroy(end));
@@ -489,12 +489,45 @@ bool check_pitched_head(bool bench) {
     return equal;
 }
 
+bool check_pitched_compact_head() {
+    constexpr unsigned width = 256U, live = 255U, pitch = 256U, rows = 33U;
+    constexpr auto row_bytes = strix::weight::Q8Storage::row_bytes(width);
+    Buffer<std::uint8_t> weights(row_bytes * pitch);
+    for (std::size_t offset = 0U; offset < weights.size; offset += 34U) {
+        weights.data[offset] = 0U;
+        weights.data[offset + 1U] = 0x24U;  // FP16 2^-6 keeps the scores out of softcap saturation.
+        for (std::size_t i = 2U; i < 34U; ++i)
+            weights.data[offset + i] = static_cast<std::uint8_t>((offset + i * 19U) & 255U);
+    }
+    Buffer<float> input(std::size_t{rows} * width);
+    for (std::size_t i = 0U; i < input.size; ++i)
+        input.data[i] = static_cast<float>(static_cast<int>(i % 53U) - 26) / 37.0F;
+    const strix::weight::ResidentMatrixView matrix{{weights.data, weights.size}, strix::weight::kQ8WeightStorage,
+        pitch, width, row_bytes};
+    Buffer<float> expected(std::size_t{rows} * pitch), actual(expected.size);
+    for (unsigned row = 0U; row < rows; ++row)
+        require(strix::core::enqueue_resident_q8_softcap_head(matrix, live, input.data + std::size_t{row} * width,
+            1U, {expected.data + std::size_t{row} * pitch, live}, mini::kLogitSoftcap, nullptr));
+    require(strix::serve::enqueue_cuda_resident_compact_head(matrix, live, pitch, input.data, rows,
+        {actual.data, actual.size}, mini::kLogitSoftcap, nullptr, strix::core::LowBitArithmetic::fp32_sweep));
+    require(cudaDeviceSynchronize());
+    for (unsigned row = 0U; row < rows; ++row) {
+        const auto offset = std::size_t{row} * pitch;
+        if (!same_floats(expected.data + offset, actual.data + offset, live)) return false;
+    }
+    return true;
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--cohort-head-bench") return check_pitched_head(true) ? 0 : 1;
+    if (argc == 2 && std::string_view(argv[1]) == "--cohort-head-check")
+        return check_pitched_head(false) && check_pitched_head(false, true) && check_pitched_compact_head() ? 0 : 1;
     if (argc != 1) return 2;
     // One flushed line per check, so a run that ends abnormally still shows the last check it entered.
     const std::pair<const char*, bool (*)()> checks[] = {
         {"pitched cohort head", [] { return check_pitched_head(false); }},
+        {"aligned cohort head", [] { return check_pitched_head(false, true); }},
+        {"pitched compact cohort head", check_pitched_compact_head},
         {"norm and embedding", check_norm_and_embedding},
         {"attention prepare and output", check_attention_prepare_and_output},
         {"wide short projection bits, 33 rows", [] { return check_tall_attention_projection_bits(33U, true); }},

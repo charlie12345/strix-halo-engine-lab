@@ -9,6 +9,7 @@
 #include "serve/resident_async_decode.hpp"
 #include "serve/resident_forward_programs.hpp"
 #include "strix/serve/resident_kv.hpp"
+#include "serve/resident_head.hpp"
 #include "strix/weight/formats/microscaled_encode.hpp"
 #include "strix/engine_profile.hpp"
 
@@ -31,7 +32,6 @@
 #include "core/lowprec_hip/q6p32.hpp"
 #include "moe_core/microscaled_r1.hpp"
 #else
-#include "cuda/core/dense/rows_bf16_epilogue.cuh"
 #include "cuda/core/head_argmax.cuh"
 #include "cuda/core/head_screened.cuh"
 #endif
@@ -1041,17 +1041,33 @@ public:
         };
         const auto head = [&] {
             if (scored == 0U) return;
-#if defined(__HIPCC__)
+            const bool batch_head = resident_batched_head_enabled();
+#if !defined(__HIPCC__)
+            if (scored == 1U || !batch_head) {
+                for (std::size_t i = 0; i < co_forward_picks_.size(); ++i)
+                    project_head(hidden.data() + co_forward_picks_[i] * Model::hidden_width,
+                                 scores.subspan(i * kLogitPitch, Model::output_vocabulary), true);
+                greedy_.enqueue_rows(scores, scored, kLogitPitch, stream_.get());
+                return;
+            }
+#endif
             // Every embedding row has been consumed. Reuse its arena for the compact head input.
-            for (std::size_t i = 0; i < co_forward_picks_.size(); ++i)
-                device::native::copy(embeddings_.data() + i * Model::hidden_width,
-                               hidden.data() + co_forward_picks_[i] * Model::hidden_width,
-                               std::size_t{Model::hidden_width} * sizeof(float), device::native::device_to_device, stream_.get());
-            project_head_rows(embeddings_.data(), scored, scores);
+            const float* input = hidden.data() + co_forward_picks_.front() * Model::hidden_width;
+            if (!batch_head || co_forward_picks_.back() - co_forward_picks_.front() + 1U != scored) {
+                for (std::size_t first = 0U; first < scored;) {
+                    auto end = first + 1U;
+                    while (batch_head && end < scored && co_forward_picks_[end] == co_forward_picks_[end - 1U] + 1U) ++end;
+                    device::native::copy(embeddings_.data() + first * Model::hidden_width,
+                        hidden.data() + co_forward_picks_[first] * Model::hidden_width,
+                        (end - first) * Model::hidden_width * sizeof(float), device::native::device_to_device, stream_.get());
+                    first = end;
+                }
+                input = embeddings_.data();
+            }
+#if defined(__HIPCC__)
+            project_head_rows(input, scored, scores);
 #else
-            for (std::size_t i = 0; i < co_forward_picks_.size(); ++i)
-                project_head(hidden.data() + co_forward_picks_[i] * Model::hidden_width,
-                             scores.subspan(i * kLogitPitch, Model::output_vocabulary), true);
+            project_cuda_cohort_scores(input, scored, scores, true);
 #endif
             greedy_.enqueue_rows(scores, scored, kLogitPitch, stream_.get());
         };
@@ -1446,7 +1462,7 @@ public:
         const auto rows = static_cast<unsigned>(ids.size());
         const auto embeddings = embeddings_.span().first(ids.size() * Model::hidden_width);
         const auto hidden = hidden_.span().first(embeddings.size());
-        const auto logits = logits_.span().first(::strix::head::logit_rows_elements(rows, Model::output_vocabulary, kLogitPitch));
+        const auto logits = logits_.span().first(std::size_t{rows} * kLogitPitch);
         // Verify routing gives each packed row the decode MoE and attention arithmetic.
         const auto kind = rows <= kMaxVerifyRows ? ResidentAppendKind::verify : ResidentAppendKind::decode;
         // Verify rows level 2: lanes whose scores nobody reads pick through the lanes form of the EXACT screened head
@@ -1470,7 +1486,8 @@ public:
                     });
                     return;
                 }
-                if (!project_tensor_head(output.data(), rows, logits, static_cast<unsigned>(kLogitPitch), true))
+                if (!try_project_batched_head(output.data(), rows, logits) &&
+                    !project_tensor_head(output.data(), rows, logits, static_cast<unsigned>(kLogitPitch), true))
                     for (unsigned row = 0; row < rows; ++row)
                         project_head(output.data() + std::size_t{row} * Model::hidden_width,
                                      logits.subspan(::strix::head::logit_row_offset(row, kLogitPitch), Model::output_vocabulary), true);
@@ -2349,7 +2366,7 @@ private:
         cohort_lanes_.clear();
         for (unsigned row = 0; row < rows; ++row)
             cohort_lanes_.push_back({slots[row], groups_[row].state->committed(), ids[row]});
-        const auto logits = logits_.span().first(::strix::head::logit_rows_elements(rows, Model::output_vocabulary, kLogitPitch));
+        const auto logits = logits_.span().first(std::size_t{rows} * kLogitPitch);
         Forward forward(backend_, workspace());
         const bool can_advance = !reads_scores && rows == width && reserve_decode_advance(slots);
         const bool capture_output = cohort_policy_.capture_output && rows == width;
@@ -2756,6 +2773,27 @@ private:
         return true;
     }
 
+    bool try_project_batched_head(const float* input, unsigned rows, std::span<float> scores) {
+#if defined(__HIPCC__)
+        // The established HIP cohort paths already project pitched rows. Switch only the wide per-row callers.
+        if (rows <= kCohortPassRows || !resident_batched_head_enabled()) return false;
+        project_head_rows(input, rows, scores);
+#else
+        if (rows <= 1U || !resident_batched_head_enabled()) return false;
+        constexpr auto pitch = static_cast<unsigned>(kLogitPitch);
+        if (project_tensor_head(input, rows, scores, pitch, true)) return true;
+        if (weights_.compact_head_bound() && backend_.lowbit_chunk()) {
+            backend_.check(enqueue_cuda_resident_compact_head(weights_.compact_head(), Model::output_vocabulary,
+                pitch, input, rows, scores, Model::logit_softcap, stream_.get(), backend_.lowbit_arithmetic()));
+        } else {
+            backend_.check(enqueue_cuda_resident_bf16_head(input, rows,
+                {Model::hidden_width, Model::vocabulary, Model::output_vocabulary, Model::logit_softcap},
+                pitch, Model::unembed(weights_).data(), scores, stream_.get()));
+        }
+#endif
+        return true;
+    }
+
 #if defined(__HIPCC__)
     // Softcapped score rows of `rows` consecutive cohort lanes (decode_slots_served, served route lever only) at the
     // decoder's one row pitch: row r lands at logit_row_offset(r, kLogitPitch) for any row count. A BF16 head with more
@@ -2791,6 +2829,7 @@ private:
     }
 #else
     void project_cuda_cohort_scores(const float* input, unsigned rows, std::span<float> logits, bool tensor_batch) {
+        if (try_project_batched_head(input, rows, logits)) return;
         const bool packed_head = has_tensor_head();
         if (packed_head && (tensor_batch || lowprec::resident_projection::reuse_row_weights()) &&
             project_tensor_head(input, rows, logits, static_cast<unsigned>(kLogitPitch), true)) return;
@@ -2813,6 +2852,7 @@ private:
 
 #if !defined(__HIPCC__)
     void project_resident_verify_head(const float* input, unsigned rows, std::span<float> scores) {
+        if (try_project_batched_head(input, rows, scores)) return;
         static const bool batch = envcfg::flag("STRIX_RESIDENT_VERIFY_HEAD_ROWS", false, EnvFlagMatch::exact);
         if (has_tensor_head() && (batch || lowprec::resident_projection::reuse_row_weights()) &&
             project_tensor_head(input, rows, scores, static_cast<unsigned>(kLogitPitch), true)) return;
@@ -2989,11 +3029,7 @@ private:
                         (pick_next ? std::size_t{1} : host_logits.size() / Model::output_vocabulary);
                     const auto tail = hidden.last(head_rows * Model::hidden_width);
                     const auto scores = multi_pick ? verify_logits_->span() : logits_.span();
-                    // Use the single-row head for every score row. A wide dense
-                    // dispatch can select different arithmetic on the same device.
-                    // Verify rows lever (HIP): the decoder's one pitched rows head projects every row of the window in
-                    // one launch set, each row on its one-row body (project_head_rows; served cohort lanes bind the
-                    // same head). A one-row window and the single pick stay in the loop below.
+                    // Batch scored verify windows on the single-row arithmetic. A single pick stays in the loop below.
                     bool rows_head = false;
 #if defined(__HIPCC__)
                     if (lanes_screened) {
@@ -3017,9 +3053,11 @@ private:
                         return;
                     }
 #endif
-                    if (multi_pick && !rows_head)
-                        rows_head = project_tensor_head(tail.data(), static_cast<unsigned>(head_rows), scores,
-                                                       static_cast<unsigned>(kLogitPitch), true);
+                    if (multi_pick && !rows_head) {
+                        const auto count = static_cast<unsigned>(head_rows);
+                        rows_head = try_project_batched_head(tail.data(), count, scores) ||
+                            project_tensor_head(tail.data(), count, scores, static_cast<unsigned>(kLogitPitch), true);
+                    }
                     for (std::size_t row = 0; row < head_rows; ++row) {
                         const auto* input = tail.data() + row * Model::hidden_width;
                         if (screened) {
@@ -3121,17 +3159,18 @@ private:
 
     // The score rows a screened pick skipped (the one-row pick, or a level-2 lanes pick of a cohort): recomputed on the
     // first score read (read_slot_logits, e.g. a sampled served lane) from the head inputs that pick used (still in
-    // hidden_: no forward ran since), through the same per-row project_head the unscreened pick runs at the same pitched
-    // rows, so the reader gets the scores of this step, never those of an earlier one.
+    // hidden_: no forward ran since), with the same arithmetic and pitch as the unscreened pick.
     // The descriptor stays until every row is projected: a projection that throws leaves it pending, so a retried read
     // recomputes the rows from the same inputs instead of reading the score rows of an earlier step.
     void materialize_scores() {
         if (pending_scores_.rows == 0U) return;
         const auto pending = pending_scores_;
-        for (unsigned row = 0; row < pending.rows; ++row)
-            project_head(pending.input + std::size_t{row} * Model::hidden_width,
-                         std::span<float>(pending.scores + ::strix::head::logit_row_offset(row, kLogitPitch),
-                                          Model::output_vocabulary), true);
+        const auto scores = std::span<float>(pending.scores, std::size_t{pending.rows} * kLogitPitch);
+        if (!try_project_batched_head(pending.input, pending.rows, scores)) {
+            for (unsigned row = 0; row < pending.rows; ++row)
+                project_head(pending.input + std::size_t{row} * Model::hidden_width,
+                             scores.subspan(::strix::head::logit_row_offset(row, kLogitPitch), Model::output_vocabulary), true);
+        }
         pending_scores_ = {};
     }
 
@@ -3492,7 +3531,7 @@ private:
         const auto embeddings = embeddings_.span().first(std::size_t{rows} * Model::hidden_width);
         const auto hidden = hidden_.span().first(embeddings.size());
         const auto score_storage = retained_scores.empty() ? logits_.span() : retained_scores;
-        const auto logits = score_storage.first(::strix::head::logit_rows_elements(rows, Model::output_vocabulary, kLogitPitch));
+        const auto logits = score_storage.first(std::size_t{rows} * kLogitPitch);
 #if defined(__HIPCC__)
         // The aggregate may exceed the solo verify width. Every query still
         // needs the solo verify attention geometry.

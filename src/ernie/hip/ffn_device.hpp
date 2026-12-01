@@ -441,7 +441,7 @@ private:
                                expert_row_bytes_, tiles};
         if (auto st = dl::enqueue_routed_rows<true>(expert_format_, up, tile, tile_bound, slots, ids, sc.latent, s);
             st != hipSuccess) return st;
-        if (auto st = activate(sc.eg, sc.eu, std::size_t{slots} * kExpertWidth, s); st != hipSuccess) return st;
+        if (auto st = activate(sc.eg, sc.eu, sc.ea, std::size_t{slots} * kExpertWidth, s); st != hipSuccess) return st;
         const dl::ExpertRows down{{table_[2], nullptr}, {out, nullptr}, kExpertWidth, kLatent, 1U, kTopK, 1U,
                                  expert_row_bytes_, tiles};
         return dl::enqueue_routed_rows<true>(expert_format_, down, tile, tile_bound, slots, ids, sc.ea, s);

@@ -7,6 +7,7 @@
 #include "prepared_bf16_lanes_plan.hpp"
 #include "prepared_gqa_attention.hpp"
 #include "relative_bias.hpp"
+#include "strix/hip/legacy_launch.hpp"
 #include "strix/state/lane_view.hpp"
 
 #include <climits>

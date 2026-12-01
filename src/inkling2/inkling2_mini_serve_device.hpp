@@ -43,6 +43,9 @@ inline MiniServeCohort make_mini_device_cohort(
     const auto capacity = kServeHip ? exec::CohortDecodeCapacity{requested, requested}
         : mini_cuda_cohort_capacity(opt, packed_decode);
     const auto [rows, slot_cap] = capacity;
+    // The physical row cap of a CUDA pass: the explicit STRIX_CUDA_COHORT_ROWS override, else the cohort table cap.
+    const auto cohort_override = exec::cuda_cohort_row_override();
+    const auto row_limit = cohort_override != 0U ? cohort_override : exec::kCohortTableMaxRows;
     // Reserve verify rows independently of the plain decode width. A wider
     // CUDA pass uses the same table geometry as the wide decode programs.
     const auto mixed_wide_rows = kServeHip || !packed_decode ? 0U :

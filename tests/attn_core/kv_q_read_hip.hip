@@ -172,7 +172,7 @@ bool prepared_row_pages(strix::kv::Form form, bool bench, unsigned slots = 512U)
     }
     const auto name = strix::kv::name(form);
     std::printf("prepared paged %.*s prefill and %u-row ring wrap OK\n",
-                static_cast<int>(name.size()), name.data()(), decode_rows);
+                static_cast<int>(name.size()), name.data(), decode_rows);
     if (bench) {
         constexpr unsigned repeats = 32U;
         hipEvent_t start{}, stop{};

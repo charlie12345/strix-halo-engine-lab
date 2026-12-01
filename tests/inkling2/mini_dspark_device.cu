@@ -13,6 +13,8 @@ using namespace strix::inkling2;
 namespace cr = strix::attn::cache_rows;
 namespace ref = strix::attn_core;
 namespace core = strix::core;
+// The shared resident DSpark row kernels bound to the Mini traits (sp_unify moved them out of the model directory).
+using DSparkRows = strix::spec::dspark::DeviceRows<MiniDSparkTraits>;
 using D = MiniDSparkCheckpoint;
 
 void require(bool condition, const char* diagnostic) {
@@ -68,7 +70,7 @@ void check_context_transforms(mini_gpu::Stream stream) {
     mini_gpu::Buffer<std::uint16_t> gain(bits.size());
     upload<float>(coefficients, fusion, stream);
     upload<std::uint16_t>(bits, gain, stream);
-    mini_dspark_device::fuse(taps.data(), fusion.data(), gain.data(), output.data(), rows, stream);
+    DSparkRows::fuse(taps.data(), fusion.data(), gain.data(), output.data(), rows, stream);
     const auto fused = download(output, stream);
     for (unsigned row = 0; row < rows; ++row) {
         const auto expected = core::mix_rms_norm_bf16_reference(
@@ -86,7 +88,7 @@ void check_context_transforms(mini_gpu::Stream stream) {
     mini_gpu::Buffer<std::uint16_t> gain_rotary(kHeadWidth);
     upload<float>(head, rotary, stream);
     upload<std::uint16_t>(rotary_gain, gain_rotary, stream);
-    mini_dspark_device::norm_rotary(rotary.data(), gain_rotary.data(), 1U, 1U, 1U, stream);
+    DSparkRows::norm_rotary(rotary.data(), gain_rotary.data(), 1U, 1U, 1U, stream);
     const auto rotated = download(rotary, stream);
     core::rms_norm_bf16_reference(head, head_gain, D::epsilon);
     ref::split_half_rotary_reference(head, kHeadWidth, D::rope_theta, 1U);
@@ -118,8 +120,8 @@ void check_attention(mini_gpu::Stream stream) {
     for (const auto& [window, row_window] : cases) {
         const auto cache = strix::session::slice_kv_visit(cache_plan, window == 0U ? 1U : 0U, storage.planes());
         mini_gpu::clear(failure.data(), sizeof(unsigned), stream);
-        mini_dspark_device::store_context(cache, k.data(), v.data(), 0U, anchor, failure.data(), stream);
-        mini_dspark_device::attend(window, row_window, anchor, cache, q.data(), k.data() + anchor * kKvWidth,
+        DSparkRows::store_context(cache, k.data(), v.data(), 0U, anchor, failure.data(), stream);
+        DSparkRows::attend(window, row_window, anchor, cache, q.data(), k.data() + anchor * kKvWidth,
                                    v.data() + anchor * kKvWidth, output.data(), zeros.data(), failure.data(), stream);
         const auto actual = download(output, stream);
         require(download(failure, stream).front() == 0U, "device rejected DSpark GQA operands");
@@ -142,7 +144,7 @@ void check_attention(mini_gpu::Stream stream) {
             mini_gpu::Buffer<unsigned> device_anchor(1U);
             upload<unsigned>(std::span(&anchor, 1U), device_anchor, stream);
             const strix::session::VisitKvRows tight{keys.data(), values.data(), slots, true};
-            mini_dspark_device::store_context(tight, k.data() + begin * kKvWidth, v.data() + begin * kKvWidth,
+            DSparkRows::store_context(tight, k.data() + begin * kKvWidth, v.data() + begin * kKvWidth,
                                                begin, anchor - begin, failure.data(), stream);
             const strix::cuda_core::AttentionDims dims{
                 kQueryHeads, kKvHeads, kHeadWidth, 0.08838834764831845F, slots};

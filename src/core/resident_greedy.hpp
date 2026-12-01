@@ -101,8 +101,9 @@ public:
     };
     [[nodiscard]] DevicePicks device_picks() const {
         DevicePicks view;
-        const auto count = std::min(device_replies_.size(), std::size(view.groups));
-        std::copy_n(device_replies_.begin(), count, view.groups);
+        // The replies are one mapped array (one per row): each group views its hip_greedy_rows_max rows.
+        for (std::size_t g = 0; g < std::size(view.groups) && g * hip_greedy_rows_max < capacity_; ++g)
+            view.groups[g] = device_replies_ + g * hip_greedy_rows_max;
         return view;
     }
 

@@ -365,6 +365,7 @@
 {"src/xport/channel_device.hpp", 0x653b1915fd7a7f28ULL},
 {"src/xport/channel_hip.hpp", 0xb9419fe86e8c66c7ULL},
 {"src/xport/channel_impl.hip", 0xa07220d7b91e9843ULL},
+{"src/xport/channel_wait.hpp", 0xa4e81e861b97e78fULL},
 {"src/xport/communicator_backend.hpp", 0xd1ff9d8099ca168fULL},
 {"src/xport/crc32c_fold.hpp", 0xf655a5aebe618ad8ULL},
 {"src/xport/device_crc32c.hip", 0xfcafa513347cd017ULL},

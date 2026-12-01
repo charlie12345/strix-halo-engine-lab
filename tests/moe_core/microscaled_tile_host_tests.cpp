@@ -498,9 +498,40 @@ bool small_scale_admission() {
     return true;
 }
 
+bool wave_panel_coverage() {
+    namespace gm = moe::grouped_microscaled;
+    for (unsigned rows = 0U; rows <= gm::kRowsPerTile; ++rows) {
+        unsigned fragments = 0U;
+        for (unsigned panel = 0U; panel <= gm::kRowsPerTile / gm::kWavePanelRows; ++panel) {
+            const unsigned width = gm::wave_row_tiles(rows, panel);
+            const unsigned first = panel * gm::kWavePanelRows;
+            const unsigned expected = (first < rows ? 1U : 0U) + (first + 16U < rows ? 1U : 0U);
+            if (width != expected) return false;
+            fragments += width;
+        }
+        if (fragments != (rows + 15U) / 16U) return false;
+        for (const unsigned bound : {rows, gm::kRowsPerTile}) {
+            const unsigned workers = gm::wave_row_workers(bound, gm::kRowsPerTile);
+            unsigned visited = 0U;
+            for (unsigned worker = 0U; worker < workers; ++worker) {
+                for (unsigned panel = worker, width = gm::wave_row_tiles(rows, panel); width != 0U;
+                     panel += workers, width = gm::wave_row_tiles(rows, panel))
+                    visited += width;
+            }
+            if (visited != fragments) return false;
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
 int main() {
+    if (!wave_panel_coverage()) {
+        std::cerr << "WMMA expert row panel coverage failed\n";
+        return 1;
+    }
+    std::cout << "WMMA expert row panel coverage: PASS\n";
     const bool weight_codes = small_mxfp8_weight_codes();
     const bool scale_range = small_scale_range(), activation_range = small_activation_range();
     if (!weight_codes || !scale_range || !activation_range || !expert_activation_epilogues()) return 1;

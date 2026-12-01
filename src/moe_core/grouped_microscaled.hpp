@@ -4,6 +4,7 @@
 #if defined(__HIPCC__)
 #include "core/f16_tile_gemm_small.hpp"
 #include "core/microscaled_f16_staging.hpp"
+#include "moe_core/hip_microscaled_wmma.hpp"
 #endif
 #include "moe_core/expert_activation.hpp"
 #include "moe_core/grouped_microscaled_rows.hpp"
@@ -304,14 +305,14 @@ inline hipError_t launch_small(const Args& args, const std::uint32_t* gather_row
 // where the inputs are a multiple of their K64 stage (both refused when explicitly requested otherwise; narrow covers
 // taller tiles with ceil(max tile rows / 32) row slices); Schedule::staged or a narrower K: the incumbent over
 // ceil(max tile rows / 128) row slices.
-inline unsigned bounded_grid_tiles(const Args& args, unsigned slices) {
+inline unsigned bounded_grid_tiles(const Args& args, unsigned slices, unsigned columns = gemm::kBN) {
     if (!args.tile_count) return 0U;
     static const bool requested = envcfg::flag("STRIX_HIP_MOE_BOUNDED_GRID", false);
     if (!requested) return 0U;
     const auto& device = hip::arch::detail::current_device_caps();
     if (hip::arch::target_from_name(device.arch) != hip::arch::Target::Gfx1151) return 0U;
     // Four CTAs per CU is an admission budget, not an occupancy estimate.
-    return core::bounded_tile_grid(args.count, args.outputs / gemm::kBN, slices, 4U * device.compute_units);
+    return core::bounded_tile_grid(args.count, args.outputs / columns, slices, 4U * device.compute_units);
 }
 
 template <class Binding, class Sched = gemm::IncumbentSchedule, class A>
@@ -330,6 +331,14 @@ inline hipError_t launch_tiles(const A& args, hipStream_t stream) {
         return launch_tile_schedule<Binding, TallSchedule>(args, stream);
     case Schedule::narrow:
         if (!k64) return hipErrorInvalidValue;
+        if (args.schedule == Schedule::automatic && register_wmma::enabled()) {
+            const auto& device = hip::arch::detail::current_device_caps();
+            if (hip::arch::target_from_name(device.arch) == hip::arch::Target::Gfx1151) {
+                const unsigned workers = wave_row_workers(args.max_tile_rows, kRowsPerTile);
+                const auto tiles = bounded_grid_tiles(args, workers, register_wmma::kColumns);
+                return register_wmma::launch<Binding>(args, workers, tiles, stream);
+            }
+        }
         return launch_tile_schedule<Binding, NarrowSchedule>(args, stream);
     default:
         return launch_tile_schedule<Binding>(args, stream);

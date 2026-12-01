@@ -1,3 +1,4 @@
+#include "strix/lowprec/prefill_gemm.hpp"
 #include "strix/lowprec/resolver.hpp"
 
 #include <array>
@@ -85,6 +86,15 @@ void devices() {
     check(device_for_gfx("gfx11510") == Device::unknown && device_for_sm(13, 0) == Device::unknown &&
               !kCuda.supports(none) && !kCuda.supports(static_cast<MatrixClass>(255)), "unknown classes fail closed");
 }
+
+static_assert(has_prefill_gemm(PrefillGemm::row_e4m3, kCuda));
+static_assert(has_prefill_gemm(PrefillGemm::grouped_nvfp4, kCuda));
+static_assert(has_prefill_gemm(PrefillGemm::grouped_mxfp8, kCuda));
+static_assert(has_prefill_gemm(PrefillGemm::grouped_iu4a4, kHip));
+static_assert(!has_prefill_gemm(PrefillGemm::grouped_iu4a4, kCuda));
+static_assert(!has_prefill_gemm(PrefillGemm::row_e4m3, capabilities(Device::sm_89)));
+static_assert(!has_prefill_gemm(PrefillGemm::grouped_nvfp4, kHip));
+static_assert(valid(kPrefillE4m3Rows) && valid(kPrefillMxfp8Groups) && valid(kPrefillIu4Groups));
 
 void contracts() {
     constexpr GemmQContract q4k_a8{kInt8, Operand{Format::q4k_a8}, Accumulate::i32_then_fp32};

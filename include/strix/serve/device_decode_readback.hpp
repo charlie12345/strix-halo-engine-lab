@@ -69,7 +69,8 @@ public:
     [[nodiscard]] std::span<const std::uint32_t> receive(device::native::Stream stream, DecodeOverlap& overlap,
                                                        std::size_t words, Enqueue enqueue, MainWork main_work) {
         if (!storage_ || words > words_) throw std::logic_error("decode readback: incomplete staging storage");
-        const auto reply = std::span(storage_, words);
+        // Keep the element type explicit so nvcc does not emit a deduced builtin trait in host signatures.
+        const std::span<std::uint32_t> reply{storage_, words};
         const auto transfer = [&](device::native::Stream lane) {
             enqueue(reply, [lane](std::span<std::uint32_t> field, const void* source) {
                 device::native::copy(field.data(), source, field.size_bytes(), device::native::device_to_host, lane);

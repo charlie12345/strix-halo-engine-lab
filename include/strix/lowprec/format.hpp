@@ -6,6 +6,14 @@
 #include <cstdint>
 #include <string_view>
 
+// Operand's default member initializer calls format_info, so CUDA/HIP device
+// code that value-initialises an Operand needs a device-callable format_info.
+#if defined(__HIPCC__) || defined(__CUDACC__)
+#define STRIX_LOWPREC_FORMAT_HD __host__ __device__
+#else
+#define STRIX_LOWPREC_FORMAT_HD
+#endif
+
 namespace strix::lowprec {
 
 enum class Format : std::uint8_t {
@@ -39,7 +47,7 @@ struct FormatInfo {
 namespace detail {
 
 template <unsigned Bits>
-constexpr FormatInfo sp_info(std::string_view name) noexcept {
+STRIX_LOWPREC_FORMAT_HD constexpr FormatInfo sp_info(std::string_view name) noexcept {
     using Storage = weight::sp::Storage<Bits>;
     return {name, Bits, Storage::elements, Storage::bytes, Packing::sp_superblock,
             {ScaleGranularity::group, ScaleEncoding::sp, Storage::group}, true};
@@ -47,7 +55,7 @@ constexpr FormatInfo sp_info(std::string_view name) noexcept {
 
 } // namespace detail
 
-[[nodiscard]] constexpr FormatInfo format_info(Format format) noexcept {
+[[nodiscard]] STRIX_LOWPREC_FORMAT_HD constexpr FormatInfo format_info(Format format) noexcept {
     using enum ScaleGranularity;
     switch (format) {
         case Format::bf16: return {"bf16", 16, 1, 2, Packing::scalar, {}, false};

@@ -105,10 +105,11 @@ Options parse(int argc, char** argv) {
         else if (flag == "--trace-steps") o.trace = true;
         else throw std::invalid_argument("unknown option " + std::string(flag));
     }
-    if (o.engine.packed_rows != q::HipEngine::max_rows() && o.engine.packed_rows != 32U)
-        throw std::invalid_argument("--packed-rows expects 16 or 32");
-    if (o.model.empty() || o.engine.max_positions == 0 || o.slots == 0 || o.slots > o.engine.packed_rows)
-        throw std::invalid_argument("--model, positive --context, and --slots within the packed row limit are required");
+    if (!q::HipEngine::supports_packed_rows(o.engine.packed_rows))
+        throw std::invalid_argument("--packed-rows expects 16, 32 or 64");
+    if (o.model.empty() || o.engine.max_positions == 0 ||
+        o.slots == 0 || o.slots > std::min(o.engine.packed_rows, q::HipEngine::max_packed_slots()))
+        throw std::invalid_argument("--model, positive --context, and --slots within both packed limits are required");
     if (o.pair_cut != 0U && (o.slots < 2U || !o.engine.packed_paged_kv))
         throw std::invalid_argument("the layer pair needs two or more slots and paged KV");
     if ((o.prefix_cache_mb != 0U || o.sessions) && o.pair_cut == 0U)
@@ -145,6 +146,7 @@ sv::CohortConfig schedule(Backend& backend, const q::HipEngine& engine, const Op
     config.forward_prompts = o.mixed;
     config.context_draft = !spec.speculation_off;
     if (spec.speculation_off) config.max_draft = 0;
+    config.price_mixed_rows = !spec.speculation_off && strix::envcfg::flag("STRIX_QWEN_LANE_SPEC", false);
     config.trace_steps = o.trace;
     return config;
 }
@@ -155,7 +157,8 @@ public:
         : spec_(q::resolve_hip_dense_spec(o.model, o.spec, !o.draft)),
           tokenizer_(sv::BpeTokenizer::load_gguf(o.model)), engine_(load(o, spec_)),
           backend_(*engine_, o.slots, o.engine.packed_rows, o.engine.max_positions,
-                   Drafts::Declared{q::HipEngine::mtp_max_rows(), strix::model_data::qwen3_8_27b::drafter::arms}),
+                   Drafts::Declared{q::HipEngine::mtp_max_rows(), strix::model_data::qwen3_8_27b::drafter::arms,
+                                    strix::envcfg::flag("STRIX_QWEN_LANE_SPEC", false)}),
           queue_(64),
           session_(queue_, backend_, schedule(backend_, *engine_, o, spec_), [vocab = engine_->vocab()](const sv::GenerationJob& job) {
               if (job.copy_rows || job.window_rows)
@@ -198,6 +201,7 @@ private:
         config.stop_tokens = {tokenizer_->eos_token()};
         config.capabilities_extra = [cohort = std::move(config.capabilities_extra), mixed = o.mixed, draft = !spec_.speculation_off,
                                      mtp = engine_->has_mtp(), paged = o.engine.packed_paged_kv,
+                                     lane_spec = !spec_.speculation_off && strix::envcfg::flag("STRIX_QWEN_LANE_SPEC", false),
                                      group_rows = backend_.prompt_group_capacity().burst_rows](sv::Json& value) {
             cohort(value);
             value.set("scheduler", "cohort");
@@ -205,6 +209,7 @@ private:
             value.set("kv_layout", paged ? "paged" : "linear");
             value.set("prefill_group_rows", sv::Json(static_cast<std::uint64_t>(group_rows)));
             value.set("drafter", !draft ? "off" : mtp ? "mtp+context" : "context");
+            value.set("lane_speculation", lane_spec);
         };
         return config;
     }
@@ -266,6 +271,7 @@ void serve_pair(const Options& options) {
     config.forward_prompts = options.mixed;
     config.context_draft = !spec.speculation_off;
     if (spec.speculation_off) config.max_draft = 0;
+    config.price_mixed_rows = !spec.speculation_off && strix::envcfg::flag("STRIX_QWEN_LANE_SPEC", false);
     config.trace_steps = options.trace;
 
     const auto tokenizer = sv::BpeTokenizer::load_gguf(options.model);
@@ -276,11 +282,13 @@ void serve_pair(const Options& options) {
     api.default_max_tokens = options.max_tokens;
     api.request_timings = true;
     api.stop_tokens = {tokenizer->eos_token()};
-    api.capabilities_extra = [cut = options.pair_cut, group_rows, draft = config.context_draft](sv::Json& out) {
+    api.capabilities_extra = [cut = options.pair_cut, group_rows, draft = config.context_draft,
+                              lane_spec = config.price_mixed_rows](sv::Json& out) {
         out.set("layer_cut", sv::Json(std::uint64_t{cut}));
         out.set("prefill_group_rows", sv::Json(std::uint64_t{group_rows}));
         out.set("kv_layout", "paged");
         out.set("drafter", draft ? "context" : "off");
+        out.set("lane_speculation", lane_spec);
     };
 
     sv::CohortSessionHooks hooks;
@@ -315,7 +323,7 @@ void serve_pair(const Options& options) {
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--help") {
-            std::cout << "strix-hip-qwen35-serve --model FILE [--slots N] [--packed-rows 16|32] [--context N] [--bind ADDRESS] [--port N]"
+            std::cout << "strix-hip-qwen35-serve --model FILE [--slots N] [--packed-rows 16|32|64] [--context N] [--bind ADDRESS] [--port N]"
                          " [--no-draft] [--no-mtp | --mtp auto|off|FILE] [--separate-prefill] [--linear-kv] [--group-rows N] [--trace-steps]\n"
                          "One request through the same scheduler: --prompt-u32 FILE [--max-tokens N]\n"
                          "Pair: --pair-cut L --rank 0|1 [--transport usb4auto|tcp] [--peer HOST] [--pair-port N]"

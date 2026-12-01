@@ -10,7 +10,7 @@
 //   --workload mixed  alternating
 //   --prompts FILE    one request per line, comma-separated ids (overrides --workload)
 // Usage: strix-hip-qwen35-cohort --model GGUF [--mtp GGUF|none] [--lanes N (default: --requests; 1 = one lane, the
-//        requests queue)] [--prefill-rows N] [--paged-kv 0|1 (default 0)] [--packed-rows 16|32] [--group-rows N (0 = no
+//        requests queue)] [--prefill-rows N] [--paged-kv 0|1 (default 0)] [--packed-rows 16|32|64] [--group-rows N (0 = no
 //        prompt groups)]
 //        [--conc 1,2,4,8] [--draft off,on,pinned,lane,pinned-lane] [--max-tokens 128] [--max-pos 4096] [--workload edit] [--requests 8]
 //        [--prior 13.3,0.113,0.13] [--max-seconds 100]
@@ -100,6 +100,7 @@ sv::CohortConfig base_config(Backend& be, const q::HipEngine& engine, std::uint3
     config.burst_admission = passes.group_rows != 0U;
     config.prompt_share = 0;
     config.forward_prompts = true;
+    config.price_mixed_rows = strix::envcfg::flag("STRIX_QWEN_LANE_SPEC", false);
     return config;
 }
 
@@ -198,8 +199,8 @@ int main(int argc, char** argv) {
                     throw std::invalid_argument("--prior fixed,row,lane");
             } else throw std::invalid_argument("unknown argument " + a);
         }
-        if (packed_rows != q::HipEngine::max_rows() && packed_rows != 32U)
-            throw std::invalid_argument("--packed-rows expects 16 or 32");
+        if (!q::HipEngine::supports_packed_rows(packed_rows))
+            throw std::invalid_argument("--packed-rows expects 16, 32 or 64");
         strix::validate_token_sampling_policy(sampling);
         const bool sampled = strix::token_sampling_enabled(sampling);
         if (conc.empty()) throw std::invalid_argument("--conc is empty");
@@ -234,7 +235,8 @@ int main(int argc, char** argv) {
         opt.max_positions = static_cast<std::uint32_t>(std::max<std::uint64_t>(max_pos, longest + max_tokens + 64U));
         if (model.empty()) throw std::invalid_argument("--model GGUF");
         if (lanes == 0) lanes = n_req;
-        if (lanes > packed_rows) throw std::invalid_argument("--lanes must stay within --packed-rows");
+        if (lanes > std::min(packed_rows, q::HipEngine::max_packed_slots()))
+            throw std::invalid_argument("--lanes must stay within the packed row and slot limits");
         constexpr auto default_group_rows = sv::PrefillGroupPolicy::kDefaultMaxRows;
         sv::PrefillGroupPolicy groups = sv::PrefillGroupPolicy::from_env([](const char* name) {
             const char* value = strix::envcfg::text(name);
@@ -253,7 +255,8 @@ int main(int argc, char** argv) {
         if (mtp == "auto") mtp = q::HipEngine::has_mtp_layer(model) ? model : "none";
         if (mtp != "none") E->load_mtp(mtp);  // before the slots are configured (each slot carries its MTP K/V)
         Backend be(*E, lanes, opt.packed_rows, opt.max_positions,
-                   Drafts::Declared{q::HipEngine::mtp_max_rows(), strix::model_data::qwen3_8_27b::drafter::arms});
+                   Drafts::Declared{q::HipEngine::mtp_max_rows(), strix::model_data::qwen3_8_27b::drafter::arms,
+                                    strix::envcfg::flag("STRIX_QWEN_LANE_SPEC", false)});
         const sv::CohortConfig base = base_config(be, *E, opt.packed_rows, groups);
         const double load_s = std::chrono::duration<double>(Clock::now() - t_load).count();
         std::printf("cohort load %.1f s mtp %s prefill_rows %u lanes %u max_pos %u workload %s requests %u max_tokens %u\n", load_s,

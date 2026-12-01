@@ -78,6 +78,7 @@ sv::CohortConfig schedule(q::CudaCohortBackend& backend, const Options& options)
     config.forward_prompts = options.mixed;
     config.context_draft = options.draft;
     if (!options.draft) config.max_draft = 0;
+    config.price_mixed_rows = options.draft && strix::envcfg::flag("STRIX_QWEN_LANE_SPEC", false);
     config.trace_steps = options.trace;
     return config;
 }
@@ -126,12 +127,14 @@ private:
         config.request_timings = true;
         config.stop_tokens = {tokenizer_->eos_token()};
         config.capabilities_extra = [cohort = std::move(config.capabilities_extra), mixed = options.mixed,
-                                     draft = options.draft, mtp = engine_->has_mtp(), identity = engine_->identity()](sv::Json& value) {
+                                     draft = options.draft, mtp = engine_->has_mtp(), identity = engine_->identity(),
+                                     lane_spec = options.draft && strix::envcfg::flag("STRIX_QWEN_LANE_SPEC", false)](sv::Json& value) {
             cohort(value);
             value.set("mixed_prefill", mixed);
             value.set("row_limit", std::uint64_t(q::CudaCohortSlots::max_rows));
             value.set("identity", identity);
             value.set("drafter", !draft ? "off" : mtp ? "mtp+context" : "context");
+            value.set("lane_speculation", lane_spec);
         };
         return config;
     }

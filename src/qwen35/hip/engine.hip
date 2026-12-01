@@ -629,7 +629,7 @@ struct HipEngine::Impl {
     session::SlotBook book;
     HipRowsOut slot_out;
     unsigned score_rows = 0, score_first = 0;
-    std::array<unsigned, 32> score_prompt_ends{};  // one entry per packed lane (packed_rows <= 32)
+    std::array<unsigned, HipEngine::max_packed_slots()> score_prompt_ends{};
     unsigned score_prompt_count = 0;
     // MTP round on packed slots (mtp_slot_rows): the lone MTP cache pointers (restored before MtpData frees them), the
     // round's device ids, their pinned read and the staged hidden inputs of one pass.
@@ -1514,7 +1514,8 @@ struct HipEngine::Impl {
     }
     void configure_slots(unsigned count) {
         const bool split = own_begin != 0U || own_end != cfg.layers;
-        if (count == 0 || count > opt.packed_rows || !slots.empty() || tp.on || !opt.wide_exact
+        if (count == 0 || count > opt.packed_rows || count > HipEngine::max_packed_slots() ||
+            !slots.empty() || tp.on || !opt.wide_exact
             || dense_null_site(cfg.layers, H) || (split && (!opt.packed_paged_kv || opt.decode_kv != DecodeKv::exact)))
             throw std::invalid_argument("packed slots require an exact engine with paged exact KV on split stages");
         if (opt.packed_paged_kv) slot_kv.set_capacity(std::size_t(count) * count_kv_blocks(opt.max_positions));
@@ -1698,7 +1699,7 @@ struct HipEngine::Impl {
         } else {
             // The grouped prompt pass stages every lane's state and publishes it only after scoring succeeds.
             const unsigned in_place = grouped ? 0U : eager;
-            std::array<std::uint32_t, 32> group_top{};  // one entry per packed lane
+            std::array<std::uint32_t, HipEngine::max_packed_slots()> group_top{};
             bool backed = false;
             try {
                 stage_slots(packed, in_place);
@@ -1920,7 +1921,7 @@ struct HipEngine::Impl {
 
     void gdn_slots(const Layer& y, std::size_t gi, std::span<const SlotGroup> packed, unsigned eager) {
         static const bool grouped = strix::envcfg::flag("STRIX_QWEN_PACKED_GDN_GROUPED", false);
-        if (grouped && packed.size() > 1U) {
+        if (grouped && packed.size() > 1U && packed.size() <= kHipGdnSlotGroups) {
             static_assert(kMaxRows <= kHipGdnSlotGroups);
             HipGdnSlotGroups groups{};
             groups.count = static_cast<unsigned>(packed.size());
@@ -2821,8 +2822,8 @@ HipEngine::HipEngine() : p_(std::make_unique<Impl>()) {}
 HipEngine::~HipEngine() = default;
 
 std::unique_ptr<HipEngine> HipEngine::from_gguf(const std::string& path, const HipEngineOptions& opt) {
-    if (opt.packed_rows != kMaxRows && (opt.packed_rows != 32U || !opt.wide_exact))
-        throw std::invalid_argument("packed rows must be 16 or 32 (32 requires exact wide projections)");
+    if (!supports_packed_rows(opt.packed_rows) || (opt.packed_rows > kMaxRows && !opt.wide_exact))
+        throw std::invalid_argument("packed rows must be 16, 32 or 64 (wide packed rows require exact projections)");
     std::unique_ptr<HipEngine> e(new HipEngine());
     e->p_->opt = opt;
     e->p_->load(path);

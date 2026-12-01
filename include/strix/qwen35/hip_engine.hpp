@@ -79,7 +79,7 @@ struct HipEngineOptions {
     std::optional<unsigned> kv_bf16_tail{};  // unset follows the recorded policy and its legacy environment override
     // Fully committed multi-slot prefill rows. Zero disables the independent group window.
     std::uint32_t slot_group_rows = 0;
-    std::uint32_t packed_rows = 16;  // opt in to 32 rows of shared cohort attention and dense projections
+    std::uint32_t packed_rows = 16;  // opt in to a wider packed verify pass (32 or 64 rows)
     // Prompt-only schedule, shared by the decode, speculative and serving engines.
     bool prefill_liveness = strix::envcfg::flag("STRIX_QWEN35_PREFILL_LIVENESS", true);
 };
@@ -123,6 +123,10 @@ public:
     [[nodiscard]] std::uint32_t vocab() const;
     [[nodiscard]] pair::PairHello pair_hello(std::uint32_t protocol, std::uint32_t rank) const;
     [[nodiscard]] static constexpr std::uint32_t max_rows() { return 16U; }
+    [[nodiscard]] static constexpr std::uint32_t max_packed_slots() { return 32U; }
+    [[nodiscard]] static constexpr bool supports_packed_rows(std::uint32_t rows) {
+        return rows == max_rows() || rows == 32U || rows == 64U;
+    }
     [[nodiscard]] std::uint32_t prefill_rows() const;  // widest forward_commit window (options)
     [[nodiscard]] std::uint32_t committed() const;
     [[nodiscard]] std::uint64_t weight_bytes() const;          // bytes read per pass (all weights but the embedding table)

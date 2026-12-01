@@ -529,7 +529,8 @@ void ReplicatedCohort::propose(std::uint32_t lane, std::uint32_t room, std::vect
                                std::vector<double>& probability) {
     // drafts reach rank 1 as verify rows; a two-rank drafter also needs rank 1 inside the proposal itself
     // (a proposal that runs no engine work now is a rank 0 query: both ranks already hold its drafts)
-    if (options_.collective_reads && !local_.proposal_is_local(lane, room)) send(kOpPropose, lane, room, {});
+    if (options_.collective_reads && !options_.local_proposals && !local_.proposal_is_local(lane, room))
+        send(kOpPropose, lane, room, {});
     local_.propose(lane, room, tokens, probability);
 }
 
@@ -543,7 +544,7 @@ void ReplicatedCohort::propose_round(std::span<const CohortProposal> lanes) {
     if (local_.proposal_round_is_local(lanes)) return;
     // a two-rank drafter runs the round's pass on both ranks; a rank 0 drafter is a query like propose; a backend
     // without a round (the default no-op) sends nothing
-    if (options_.collective_reads && local_.proposes_in_round()) {
+    if (options_.collective_reads && !options_.local_proposals && local_.proposes_in_round()) {
         body_.clear();
         for (const auto& p : lanes) body_.insert(body_.end(), {p.lane, p.room});
         send(kOpProposeRound, words_of(lanes.size(), "proposals"), 0U, body_);

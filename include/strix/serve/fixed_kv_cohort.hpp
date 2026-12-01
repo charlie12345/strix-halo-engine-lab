@@ -845,9 +845,8 @@ private:
         };
     // Backends with readable final rows in their staged pass can commit every
     // lane together, including one-row sampled and plain lanes.
-    static constexpr bool kStageWholeRound = kMixed && requires(const Decoder& decoder) {
+    static constexpr bool kStageWholeRound = kMixed && requires {
         requires Decoder::stage_whole_round;
-        { decoder.final_logits_supported() } -> std::convertible_to<bool>;
     };
     // The same value as a run-time call: mixed conditions with lane state stay non-constant (MSVC C4127 under /WX).
     [[nodiscard]] static bool whole_round_staged() noexcept { return kStageWholeRound; }

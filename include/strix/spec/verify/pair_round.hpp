@@ -46,18 +46,20 @@ struct SlotDraft {
     std::uint32_t slot;
     std::uint32_t anchor;
     std::uint64_t position;
+    std::uint32_t room = 0;
 };
 
 // Both ranks enter in target order. Each owner computes its independent drafts before
 // the one symmetric exchange. Every proposal still goes through the target verifier.
-template<std::size_t N, class Draft, class Swap>
+// The cohort's physical width is independent of the legacy single-lane wire format.
+template<std::size_t N, std::size_t Capacity = kMaxRows, class Draft, class Swap>
 void draft_from_slot_owners(std::uint32_t rank, std::span<const SlotDraft> lanes,
                            std::span<std::array<std::uint32_t, N>> results, Draft&& draft, Swap&& swap) {
-    static_assert(N > 0);
-    if (rank > 1U || lanes.size() > kMaxRows || results.size() != lanes.size())
-        throw std::invalid_argument("slot drafter requires a two-rank pair and at most eight slots");
+    static_assert(N > 0 && Capacity > 0);
+    if (rank > 1U || lanes.size() > Capacity || results.size() != lanes.size())
+        throw std::invalid_argument("slot drafter requires a two-rank pair and a matching packet capacity");
     if (lanes.empty()) return;
-    std::array<std::array<std::uint32_t, N>, kMaxRows> local{}, peer{};
+    std::array<std::array<std::uint32_t, N>, Capacity> local{}, peer{};
     for (std::size_t i = 0; i < lanes.size(); ++i)
         if (slot_drafter_rank(lanes[i].slot, 2U) == rank) local[i] = draft(lanes[i]);
     swap(std::as_bytes(std::span(local).first(lanes.size())),

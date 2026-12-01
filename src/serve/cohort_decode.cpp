@@ -1644,13 +1644,16 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     const auto batch_rows = config_.uniform_verify_windows
         ? std::min(backend_rows, backend_.max_batch_verify_rows()) : 0U;
     const bool uniform = batch_rows >= n;
-    auto draft_cap = price_mixed ? config_.max_draft : max_draft_for_live(config_, live_lanes);
+    // Pricing decides which rows to buy within the admitted geometry. It cannot
+    // reopen a depth that the live-width policy declined or that no pass can fit.
+    const auto anchors = rider_rows + static_cast<std::uint32_t>(n);
+    const auto spare_rows = backend_rows > anchors ? backend_rows - anchors : 0U;
+    auto draft_cap = std::min(max_draft_for_live(config_, live_lanes), spare_rows);
     if (batch_policy) {
         draft_cap = batch_speculate
             ? std::min({draft_cap, spec_rows - 1U, joint_rows - static_cast<std::uint32_t>(n)}) : 0U;
     }
-    if (co_forward)
-        draft_cap = fwd.decode_windows ? std::min(draft_cap, backend_rows - rider_rows - static_cast<std::uint32_t>(n)) : 0U;
+    if (co_forward && !fwd.decode_windows) draft_cap = 0U;
     if (uniform) draft_cap = std::min(draft_cap, batch_rows / static_cast<std::uint32_t>(n) - 1U);
     // Round arms (CohortConfig::round_arms): 0 = drafts (device + context), 1 = context only, 2 = off.
     const bool device_on = backend_.device_drafts();

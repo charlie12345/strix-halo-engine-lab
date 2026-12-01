@@ -50,6 +50,8 @@ struct ReplicaOptions {
     // idle work at that boundary, e.g. a GPU-direct transport retiring its preposted receives. Empty = nothing (the
     // default; plain flushes never call it).
     std::function<void()> on_keepalive;
+    // Sample on both ranks while drafting entirely on the lead.
+    bool local_proposals = false;
 };
 
 // Rank 0 side. Forwards every query to `local`; mirrors every state change to rank 1.

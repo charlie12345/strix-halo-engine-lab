@@ -727,7 +727,7 @@ public:
             auto& lane = lanes[i];
             const auto index = reuse ? round.offer_index[lane.slot] : i;
             if (reuse) lane.count = serve::resident_proposal_depth(lane.count, round.lanes[index].count);
-            takes[lane.slot] = {{lane.sequence, lane.position, lane.anchor, lane.count, true}, index};
+            takes[lane.slot] = {{lane.sequence, lane.position, lane.anchor, lane.count, true}, index, reuse};
         }
         if (reuse) {
             for (const auto& prior : round.lanes) {
@@ -744,7 +744,8 @@ public:
 
     [[nodiscard]] serve::ResidentRoundInputs resident_round_inputs() const {
         const auto& round = *round_drafts_;
-        return {round.takes->device(), round.next.data(), round.replies.device_rows().data(), max_drafts(), vocab_out_};
+        return {round.takes->device(), round.next.data(), round.replies.device_rows().data(), max_drafts(), vocab_out_,
+                round.lanes.size(), !round.foreground};
     }
 
     void finish_resident_round_inputs(std::span<const ::strix::session::SlotRows> windows,

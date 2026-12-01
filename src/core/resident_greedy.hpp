@@ -54,18 +54,18 @@ public:
         device_replies_ = static_cast<HipGreedyRowsReply*>(mapped);
     }
 
-    void enqueue(std::span<const float> logits, device::native::Stream stream) {
+    void enqueue(std::span<const float> logits, device::native::Stream stream, bool readback = true) {
         submitted_rows_ = 0;
         const auto rows = logits.size() / vocabulary_;
         if (!rows || rows > capacity_ || logits.size() % vocabulary_ != 0)
             throw std::invalid_argument("invalid resident HIP greedy logits shape");
-        enqueue_rows(logits, static_cast<unsigned>(rows), vocabulary_, stream);
+        enqueue_rows(logits, static_cast<unsigned>(rows), vocabulary_, stream, readback);
     }
 
     // Rows start every row_stride floats (row_stride >= vocabulary), e.g. a padded pitch that keeps each
     // row 16-byte aligned for the dense head that writes it. Picks equal those of the contiguous rows.
     void enqueue_rows(std::span<const float> logits, unsigned rows, std::size_t row_stride,
-                      device::native::Stream stream) {
+                      device::native::Stream stream, bool readback = true) {
         submitted_rows_ = 0;
         if (rows > capacity_ || !::strix::head_argmax::strided_rows_fit(logits.size(), rows, row_stride, vocabulary_))
             throw std::invalid_argument("invalid resident HIP greedy logits shape");
@@ -80,9 +80,10 @@ public:
                 addresses[i] = {{}, reinterpret_cast<std::uintptr_t>(row), row_bytes, 0U};
             }
             enqueue_hip_greedy_rows_device(std::span(addresses).first(count), vocabulary_, scratch,
-                                           device_replies_ + base, stream);
+                                           native_replies(readback) + base, stream);
         }
         submitted_rows_ = rows;
+        readback_ = readback;
     }
     void export_device_tokens(unsigned rows, std::uint32_t* tokens, device::native::Stream stream) const {
         for (unsigned base = 0U; base < rows; base += hip_greedy_rows_max) {
@@ -97,27 +98,35 @@ public:
         const HipGreedyRowsReply* replies;
         __device__ std::uint32_t operator()(unsigned row) const { return greedy_reply_token(replies[row]); }
     };
-    [[nodiscard]] DevicePicks device_picks() const { return {device_replies_}; }
+    void reserve_device_only() {
+        if (!resident_replies_)
+            resident_replies_ = std::make_unique<device::native::Buffer<HipGreedyRowsReply>>(capacity_);
+    }
+
+    [[nodiscard]] DevicePicks device_picks(bool readback) const { return {native_replies(readback)}; }
+    [[nodiscard]] DevicePicks device_picks() const { return device_picks(readback_); }
 
     // Row 0 picked by another device producer that writes the same token and status as enqueue over the full row
     // (e.g. the EXACT screened head, core/hip_screened_head.hpp): `produce` enqueues it on the stream with the
     // device-visible reply of row 0; token(0) then reads it after the same stream fence.
     template <class Producer>
-    void enqueue_produced(Producer&& produce) {
+    void enqueue_produced(Producer&& produce, bool readback = true) {
         submitted_rows_ = 0;
-        produce_checked(std::forward<Producer>(produce), device_replies_, "enqueue produced HIP greedy reply");
+        produce_checked(std::forward<Producer>(produce), native_replies(readback), "enqueue produced HIP greedy reply");
         submitted_rows_ = 1;
+        readback_ = readback;
     }
     // Rows 0..rows-1 picked by one device producer (e.g. the lanes form of the EXACT screened head): `produce`
     // enqueues them with the device-visible reply buffer, row r at replies[r].
     // The producer supplies its own launch width limit.
     template <class Producer>
-    void enqueue_produced_rows(unsigned rows, Producer&& produce) {
+    void enqueue_produced_rows(unsigned rows, Producer&& produce, bool readback = true) {
         submitted_rows_ = 0;
         if (rows == 0U || rows > capacity_)
             throw std::invalid_argument("invalid resident HIP greedy produced rows");
-        produce_checked(std::forward<Producer>(produce), device_replies_, "enqueue produced HIP greedy replies");
+        produce_checked(std::forward<Producer>(produce), native_replies(readback), "enqueue produced HIP greedy replies");
         submitted_rows_ = rows;
+        readback_ = readback;
     }
 
     // A producer may return its launch status (cudaError_t / hipError_t): a rejected launch must not publish the
@@ -138,14 +147,23 @@ public:
     void replayed(unsigned rows) {
         if (rows == 0U || rows > capacity_) throw std::invalid_argument("invalid resident HIP greedy replay rows");
         submitted_rows_ = rows;
+        readback_ = true;
     }
 
 private:
+    [[nodiscard]] HipGreedyRowsReply* native_replies(bool readback) const {
+        if (readback) return device_replies_;
+        if (!resident_replies_) throw std::logic_error("HIP greedy device reply not reserved");
+        return resident_replies_->data();
+    }
+
     unsigned capacity_, vocabulary_;
     std::size_t submitted_rows_ = 0;
+    bool readback_ = true;
     device::native::Buffer<std::uint8_t> partials_;
     std::unique_ptr<HipGreedyRowsReply, FreePinned> replies_;
     HipGreedyRowsReply* device_replies_ = nullptr;
+    std::unique_ptr<device::native::Buffer<HipGreedyRowsReply>> resident_replies_;
 };
 
 
@@ -169,12 +187,12 @@ public:
         replies_.reset(static_cast<std::uint32_t*>(address));
     }
 
-    void enqueue(std::span<const float> logits, device::native::Stream stream) {
+    void enqueue(std::span<const float> logits, device::native::Stream stream, bool readback = true) {
         submitted_rows_ = 0;
         const auto rows = logits.size() / vocabulary_;
         if (!rows || rows > capacity_ || logits.size() % vocabulary_ != 0)
             throw std::invalid_argument("invalid resident CUDA greedy logits shape");
-        enqueue_rows(logits, static_cast<unsigned>(rows), vocabulary_, stream);
+        enqueue_rows(logits, static_cast<unsigned>(rows), vocabulary_, stream, readback);
     }
 
     // Rows start every row_stride floats (row_stride >= vocabulary), e.g. a padded pitch that keeps each
@@ -200,10 +218,10 @@ public:
     // (e.g. the EXACT screened head, cuda/core/head_screened.cuh): `produce` enqueues it on the stream into the device
     // token of row 0; the pinned reply copy follows on the same stream and token(0) reads it after the stream fence.
     template <class Producer>
-    void enqueue_produced(Producer&& produce, device::native::Stream stream) {
+    void enqueue_produced(Producer&& produce, device::native::Stream stream, bool readback = true) {
         submitted_rows_ = 0;
         produce_checked(std::forward<Producer>(produce), device_tokens_.data(), "enqueue produced CUDA greedy pick");
-        device::native::copy(replies_.get(), device_tokens_.data(), sizeof(std::uint32_t),
+        if (readback) device::native::copy(replies_.get(), device_tokens_.data(), sizeof(std::uint32_t),
                              device::native::device_to_host, stream);
         submitted_rows_ = 1;
     }
@@ -212,11 +230,11 @@ public:
     // (e.g. the lanes form of the EXACT screened head); one pinned reply copy follows on the same stream and token(r)
     // reads row r after the stream fence.
     template <class Producer>
-    void enqueue_produced_rows(unsigned rows, Producer&& produce, device::native::Stream stream) {
+    void enqueue_produced_rows(unsigned rows, Producer&& produce, device::native::Stream stream, bool readback = true) {
         submitted_rows_ = 0;
         if (!rows || rows > capacity_) throw std::invalid_argument("invalid resident CUDA greedy produced rows");
         produce_checked(std::forward<Producer>(produce), device_tokens_.data(), "enqueue produced CUDA greedy rows");
-        device::native::copy(replies_.get(), device_tokens_.data(), rows * sizeof(std::uint32_t),
+        if (readback) device::native::copy(replies_.get(), device_tokens_.data(), rows * sizeof(std::uint32_t),
                              device::native::device_to_host, stream);
         submitted_rows_ = rows;
     }
@@ -253,7 +271,8 @@ public:
         const std::uint32_t* tokens;
         __device__ std::uint32_t operator()(unsigned row) const { return tokens[row]; }
     };
-    [[nodiscard]] DevicePicks device_picks() const { return {device_tokens_.data()}; }
+    void reserve_device_only() const noexcept {}
+    [[nodiscard]] DevicePicks device_picks(bool = true) const { return {device_tokens_.data()}; }
 
 private:
     unsigned capacity_, vocabulary_, chunks_;

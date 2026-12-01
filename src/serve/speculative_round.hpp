@@ -1,8 +1,10 @@
 #pragma once
 
 #include "core/cohort_greedy_prefix.hpp"
+#include "serve/resident_async_decode.hpp"
 #include "serve/speculative_graph.hpp"
 #include "spec/lane/resident_block_replies.hpp"
+#include "strix/serve/async_decode.hpp"
 #include "strix/exec/step_lanes.hpp"
 #include "strix/exec/width_graph_lru.hpp"
 #include "strix/serve/forward_graphs.hpp"
@@ -174,6 +176,36 @@ struct ResidentRoundInputs {
     const spec::resident_block_detail::Pick* picks;
     unsigned stride;
     unsigned vocabulary;
+    std::size_t next_lanes = 0U;
+    bool reuses_prepared = false;
+};
+
+struct PreparedRoundTokens {
+    spec::RoundFrontier frontier;
+    unsigned usable;
+    std::uint32_t ids[exec::kResidentDraftVerifyRows];
+};
+
+// Run after the current round's next proposal. The anchor is the target's
+// last accepted pick; the tail is the contiguous valid proposal prefix.
+struct PackRoundTokens {
+    ResidentRoundInputs inputs;
+    PreparedRoundTokens* prepared;
+
+    __device__ void operator()(std::size_t lane) const {
+        auto& next = prepared[lane];
+        next.frontier = inputs.frontiers[lane].frontier;
+        next.usable = 0U;
+        if (!next.frontier.ready || next.frontier.anchor >= inputs.vocabulary) return;
+        next.ids[next.usable++] = next.frontier.anchor;
+        const auto* picks = inputs.picks + lane * inputs.stride;
+        unsigned limit = next.frontier.depth < inputs.stride ? next.frontier.depth : inputs.stride;
+        if (limit >= exec::kResidentDraftVerifyRows) limit = exec::kResidentDraftVerifyRows - 1U;
+        for (unsigned i = 0U; i < limit; ++i) {
+            if (picks[i].failure != 0U || picks[i].token >= inputs.vocabulary) break;
+            next.ids[next.usable++] = picks[i].token;
+        }
+    }
 };
 
 struct ApplyResidentRoundInputs {
@@ -181,6 +213,8 @@ struct ApplyResidentRoundInputs {
     exec::CohortTableRow* table;
     const core::GreedyPrefixPass* windows;
     std::uint32_t* usable;
+    const PreparedRoundTokens* prepared;
+    std::size_t capacity;
 
     __device__ void operator()(std::size_t lane) const {
         const auto start = windows->rows[lane];
@@ -191,6 +225,15 @@ struct ApplyResidentRoundInputs {
             if (depth <= inputs.stride && depth <= take.expected.depth &&
                 (!inputs.frontiers || spec::matches_round_draft(inputs.frontiers[take.index].frontier, take.expected, depth)) &&
                 table[start].position == take.expected.position && table[start].token == take.expected.anchor) {
+                if (prepared && take.use_prepared && take.index < capacity && depth < exec::kResidentDraftVerifyRows) {
+                    const auto& ready = prepared[take.index];
+                    if (ready.usable != 0U && spec::matches_round_draft(ready.frontier, take.expected, depth)) {
+                        const auto count = ready.usable < depth + 1U ? ready.usable : depth + 1U;
+                        for (unsigned row = 0U; row < count; ++row) table[start + row].token = ready.ids[row];
+                        usable[lane] = count;
+                        return;
+                    }
+                }
                 const auto* picks = inputs.picks + std::size_t{take.index} * inputs.stride;
                 for (; used < depth; ++used) {
                     const auto& pick = picks[used];
@@ -266,17 +309,33 @@ public:
     SpeculativeRoundGraph(device::native::Stream stream, unsigned capacity)
         : stream_(stream), table_(capacity), staging_(capacity), status_(1U), host_status_(1U) {
         reply_.reserve();
+        if (decode_advance_enabled()) {
+            try {
+                auto native = std::make_unique<NativeReply>(capacity);
+                device::native::clear(native->prepared.data(), native->prepared.span().size_bytes(), stream_);
+                native_reply_ = std::move(native);
+            } catch (const std::exception&) {
+                // Use the incumbent epilogue if optional reply storage is unavailable.
+            }
+        }
     }
 
     ~SpeculativeRoundGraph() {
+        if (native_reply_) native_reply_->copy.drain();
         try { device::native::synchronize(stream_); } catch (...) {}
     }
 
+    [[nodiscard]] bool native_reply() const noexcept { return native_reply_ != nullptr; }
+    [[nodiscard]] const exec::CohortTableRow* device_table() const noexcept { return table_.data(); }
+    [[nodiscard]] const PreparedRoundTokens* prepared_tokens() const noexcept { return native_reply_->prepared.data(); }
+
     template <class Work>
     Submission submit(std::span<const exec::CohortTableRow> rows, const exec::CohortProgramKey& key,
-                      bool resident, Work&& work) {
+                      bool resident, unsigned reply_rows, Work&& work) {
         upload(rows, key.width);
         const auto width = static_cast<unsigned>(rows.size());
+        if (reply_rows == 0U || reply_rows > width) throw std::invalid_argument("invalid speculative reply extent");
+        if (native_reply_) native_reply_->words = std::size_t{reply_rows} + 1U;
         auto& bucket = select_bucket(width, key, resident);
         if (bucket.key != key) {
             bucket.graph.reset();
@@ -287,12 +346,13 @@ public:
             work(table_.data(), bucket.graph.capturing());
         }, static_cast<unsigned>(table_.span().size()));
         if (!ran) device::native::synchronize(stream_);
+        else submit_native_reply();
         return {ran, ran && bucket.graph.instantiations() != before};
     }
 
     template <class Before, class Forward, class Finish>
     Submission submit_bucket(std::span<const exec::CohortTableRow> rows, const SpeculativeForwardBinding& binding,
-                             const exec::CohortProgramKey& finish_key, bool resident,
+                             const exec::CohortProgramKey& finish_key, bool resident, unsigned reply_rows,
                              Before&& before, Forward&& forward, Finish&& finish) {
         const auto epoch = serve::launch_epoch();
         if (epoch != launch_epoch_) {
@@ -302,6 +362,8 @@ public:
         }
         upload(rows, finish_key.width);
         const auto width = finish_key.width;
+        if (reply_rows == 0U || reply_rows > width) throw std::invalid_argument("invalid speculative reply extent");
+        if (native_reply_) native_reply_->words = std::size_t{reply_rows} + 1U;
         auto& target = forwards_.touch(width);
         if (target.binding != binding) {
             target.graph.reset();
@@ -322,6 +384,8 @@ public:
                 finish(table_.data(), continuation.graph.capturing());
             }, capacity))
             finish(table_.data(), false);
+        // Arm the reply copy only after its continuation has been submitted.
+        submit_native_reply();
         return {true, target.graph.instantiations() != captures,
             continuation.graph.instantiations() != continuation_captures};
     }
@@ -343,24 +407,50 @@ public:
 
     void enqueue_resident_inputs(const ResidentRoundInputs& inputs, exec::CohortTableRow* table,
                                  const core::CohortGreedyPrefix& prefix, std::size_t lanes) {
+        const auto prepared = native_reply_ ? native_reply_->prepared.span() : std::span<PreparedRoundTokens>{};
         device::native::check(core::pointwise::elements(lanes,
-            ApplyResidentRoundInputs{inputs, table, prefix.device_batch(), prefix.device_usable()}, stream_),
+            ApplyResidentRoundInputs{inputs, table, prefix.device_batch(), prefix.device_usable(),
+                                    prepared.data(), prepared.size()}, stream_),
             "apply resident round proposals");
     }
 
-    void enqueue_reply(std::span<const unsigned> flags, bool capturing) {
-        device::native::clear(status_.data(), sizeof(unsigned), stream_);
+    void prepare_next_inputs(const ResidentRoundInputs& inputs) {
+        if (!native_reply_ || inputs.next_lanes == 0U || !inputs.frontiers) return;
+        if (inputs.next_lanes > native_reply_->prepared.span().size())
+            throw std::logic_error("too many prepared draft windows");
+        device::native::check(core::pointwise::elements(inputs.next_lanes,
+            PackRoundTokens{inputs, native_reply_->prepared.data()}, stream_), "prepare next target inputs");
+    }
+
+    void enqueue_reply(std::span<const unsigned> flags, bool capturing, core::ResidentGreedy::DevicePicks picks,
+                       unsigned rows) {
+        auto* status = native_reply_ ? native_reply_->device.data() : status_.data();
+        device::native::clear(status, sizeof(unsigned), stream_);
         if (!flags.empty())
-            device::native::check(core::pointwise::elements(flags.size(), CollectRoundStatus{flags.data(), status_.data()},
+            device::native::check(core::pointwise::elements(flags.size(), CollectRoundStatus{flags.data(), status},
                                  stream_), "collect speculative round status");
-        device::native::copy(host_status_.host().data(), status_.data(), sizeof(unsigned),
-                             device::native::device_to_host, stream_);
+        if (native_reply_) {
+            device::native::check(core::pointwise::elements(rows,
+                SnapshotDecodePicks<core::ResidentGreedy::DevicePicks>{picks, status + 1U}, stream_),
+                "snapshot speculative target picks");
+        } else {
+            device::native::copy(host_status_.host().data(), status, sizeof(unsigned),
+                                 device::native::device_to_host, stream_);
+        }
         reply_.record(stream_, capturing);
     }
 
-    [[nodiscard]] unsigned wait_reply() const {
+    [[nodiscard]] unsigned wait_reply() {
+        if (native_reply_) {
+            native_reply_->copy.wait();
+            return native_reply_->host.host().front();
+        }
         reply_.wait();
         return host_status_.host().front();
+    }
+
+    [[nodiscard]] unsigned pick(unsigned row) const noexcept {
+        return native_reply_->host.host()[std::size_t{row} + 1U];
     }
 
 private:
@@ -371,6 +461,26 @@ private:
         device::native::copy(table_.data(), staging_.host().data(), rows.size_bytes(),
                              device::native::host_to_device, stream_);
     }
+
+    void submit_native_reply() {
+        if (!native_reply_) return;
+        auto& reply = *native_reply_;
+        const auto words = reply.words;
+        reply.copy.submit(reply_, [&](auto transfer) {
+            device::native::copy(reply.host.host().data(), reply.device.data(),
+                                 words * sizeof(unsigned), device::native::device_to_host, transfer);
+        });
+    }
+
+    struct NativeReply {
+        explicit NativeReply(std::size_t capacity) : device(capacity + 1U), host(capacity + 1U), prepared(capacity) {}
+
+        device::native::Buffer<unsigned> device;
+        SpeculativeRoundHostBuffer<unsigned> host;
+        device::native::Buffer<PreparedRoundTokens> prepared;
+        SpeculativeReplyCopy copy;
+        std::size_t words = 0U;
+    };
 
     Bucket& select_bucket(unsigned rows, const exec::CohortProgramKey& key, bool resident, bool staged = false) {
         const bool multiple = resident || staged;
@@ -401,6 +511,7 @@ private:
     ForwardGraphInput<RoundHistoryView> histories_{table_.span().size()};
     exec::WidthGraphLru<unsigned, ForwardBucket, 16U> forwards_;
     std::uint64_t launch_epoch_ = 0U;
+    std::unique_ptr<NativeReply> native_reply_;
     std::vector<std::unique_ptr<Bucket>> buckets_;
 };
 

@@ -5,6 +5,9 @@
 #include "strix/serve/speculative_lookahead.hpp"
 #include "strix/spec/speculative_frontier.hpp"
 
+#include <exception>
+#include <stdexcept>
+
 namespace strix::serve {
 
 struct AdvanceSpeculativeFrontier {
@@ -75,6 +78,14 @@ public:
 #endif
     }
 
+    void enqueue_wait(device::native::Stream stream) const {
+#if defined(__HIPCC__)
+        device::native::check(hipStreamWaitEvent(stream, event_, 0U), "wait for speculative producer");
+#else
+        device::native::check(cudaStreamWaitEvent(stream, event_, 0U), "wait for speculative producer");
+#endif
+    }
+
     void wait() const {
 #if defined(__HIPCC__)
         device::native::check(hipEventSynchronize(event_), "receive speculative reply");
@@ -89,6 +100,49 @@ private:
 #else
     cudaEvent_t event_{};
 #endif
+};
+
+// The producer records its event before the next proposal. On replay the
+// copy stream observes that event without joining the rest of the graph.
+class SpeculativeReplyCopy {
+public:
+    SpeculativeReplyCopy() { ready_.reserve(); }
+    ~SpeculativeReplyCopy() { drain(); }
+
+    template <class Copy>
+    void submit(const SpeculativeReplyFence& producer, Copy&& copy) {
+        if (pending_) throw std::logic_error("speculative reply copy already in flight");
+        pending_ = true;
+        try {
+            producer.enqueue_wait(stream_.get());
+            copy(stream_.get());
+            ready_.record(stream_.get(), false);
+        } catch (...) {
+            drain();
+            throw;
+        }
+    }
+
+    void wait() {
+        ready_.wait();
+        pending_ = false;
+    }
+
+    void drain() noexcept {
+        if (pending_) {
+            try {
+                device::native::synchronize(stream_.get());
+            } catch (...) {
+                std::terminate();  // the failed stream may still hold the pinned destination
+            }
+        }
+        pending_ = false;
+    }
+
+private:
+    device::native::StreamOwner stream_;
+    SpeculativeReplyFence ready_;
+    bool pending_ = false;
 };
 
 }  // namespace strix::serve

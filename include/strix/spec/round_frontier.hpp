@@ -17,6 +17,7 @@ struct RoundFrontier {
 struct RoundDraftTake {
     RoundFrontier expected;
     std::uint32_t index = 0U;
+    bool use_prepared = false;
 };
 
 // A wider generated block can supply a smaller, contiguous verify prefix.

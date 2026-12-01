@@ -123,6 +123,7 @@ public:
         }
     }
     [[nodiscard]] std::uint32_t* device_usable() const noexcept { return device_->usable; }
+    [[nodiscard]] const GreedyPrefixPass& host_batch() const noexcept { return host_->batch; }
     [[nodiscard]] const GreedyPrefixPass* device_batch() const noexcept { return &device_->batch; }
     [[nodiscard]] const std::uint32_t* device_keeps() const noexcept { return device_->keep; }
 

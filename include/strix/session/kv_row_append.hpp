@@ -843,6 +843,18 @@ public:
         return true;
     }
 
+    // A completed device preview owns an in-stream history checkpoint at
+    // this frontier. No committed KV row was replaced. Adopt it only after
+    // the caller checked the reply and lease.
+    void adopt_resident_tape(KvAppendChunk chunk, std::span<const float> checkpoint) {
+        require_append(chunk);
+        if (!admits_resident_tape(chunk, checkpoint, {}) || spans_overlap(history_, checkpoint) ||
+            spans_overlap(kv_.keys, checkpoint) || spans_overlap(kv_.values, checkpoint) ||
+            spans_overlap(kv_.host_keys, checkpoint) || spans_overlap(kv_.host_values, checkpoint))
+            throw std::invalid_argument("invalid resident preview checkpoint");
+        pending_.emplace(Pending{chunk.rows, checkpoint.first(history_.size()), {}, false, true});
+    }
+
     // Describe the ordered device rebuild of the convolution histories.
     template <class Stream>
     void visit_resident_history(std::span<const float> checkpoint, Stream stream) const {

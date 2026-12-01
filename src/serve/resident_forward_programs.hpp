@@ -31,6 +31,7 @@ class ResidentForwardPrograms {
 public:
     ResidentForwardPrograms(Model& model, device::native::Stream stream, bool step_graphs)
         : model_(model), stream_(stream), step_graphs_(step_graphs) {
+        if (decode_advance_enabled()) cohort_graphs_.use_external_upload();
 #if defined(__HIPCC__)
         if (dist::hip_run_ahead_enabled()) run_ahead_.emplace();
 #endif
@@ -173,7 +174,10 @@ public:
     [[nodiscard]] auto& decode_cohort_graphs() noexcept { return cohort_graphs_; }
 
     [[nodiscard]] auto& wide_cohort_graphs(unsigned capacity) {
-        if (!wide_cohort_graphs_) wide_cohort_graphs_ = std::make_unique<exec::CohortTableGraphs>(capacity);
+        if (!wide_cohort_graphs_) {
+            wide_cohort_graphs_ = std::make_unique<exec::CohortTableGraphs>(capacity);
+            if (decode_advance_enabled()) wide_cohort_graphs_->use_external_upload();
+        }
         return *wide_cohort_graphs_;
     }
 
@@ -344,12 +348,42 @@ public:
 
     [[nodiscard]] serve::DeviceSideStream& side_stream() noexcept { return decode_readback_.side_stream(); }
 
+    [[nodiscard]] bool advances_greedy() const {
+        return decode_overlap_ && decode_overlap_->advances_greedy() && model_.stable_weights();
+    }
+
+    // Only the one-row append uses the implicit finish hook. The packed decode
+    // path has an explicit completion callback at its append transaction.
+    using Advance = std::function<bool()>;
+    void set_step_advance(const Advance* advance) noexcept { step_advance_ = advance; }
+    [[nodiscard]] auto* step_replay_descriptor() noexcept { return graph_.replay_descriptor(); }
+    void replay_device_step() { graph_.replay_device_descriptor(stream_, 1U); }
+
+    [[nodiscard]] std::size_t decode_status_capacity() { return model_.status_capacity() + 1U; }
+
+    template <class Work>
+    void publish_and_advance(Work&& work) {
+        const std::span<const unsigned> flags = model_.active_flags();
+        work(flags, model_.auxiliary_status());
+    }
+
+    void validate_decode_status(std::span<const unsigned> flags, unsigned auxiliary) {
+        model_.validate_finish(flags, auxiliary);
+    }
+
+    void prepare_overlap() noexcept {
+        if (decode_overlap_) decode_overlap_->prepare_next();
+    }
+
     void finish() { finish_after(DeviceDecodeReadback::NoMainWork{}); }
 
     // The head reads the final hidden rows and owns its own reply/status.
     // Layer flags can travel while that independent epilogue runs.
     template <class Head>
     void finish_after(Head head) {
+        if constexpr (std::is_same_v<Head, DeviceDecodeReadback::NoMainWork>) {
+            if (const auto* advance = std::exchange(step_advance_, nullptr); advance && (*advance)()) return;
+        }
         if (window_program_ && window_program_->resident_finish) {
             head();
             (*window_program_->resident_finish)();
@@ -397,6 +431,7 @@ private:
     DeviceDecodeReadback decode_readback_;
     ResidentPagedAttention paged_attention_;
     DecodeOverlap* decode_overlap_ = nullptr;
+    const Advance* step_advance_ = nullptr;
 #if defined(__HIPCC__)
     exec::KeyedWidthStepGraphs<exec::CohortProgramKey, exec::kWidthGraphCacheEntries> cohort_graphs_;
 #else

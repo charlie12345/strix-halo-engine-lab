@@ -186,6 +186,18 @@ public:
 
     [[nodiscard]] bool capturing() const noexcept { return capturing_; }
 
+    // An owner of an ahead-upload program may enqueue an update to its live
+    // descriptor, then replay on the same stream without touching pinned input.
+    [[nodiscard]] Descriptor* replay_descriptor() const noexcept {
+        return exec_ && upload_ == StepDescriptorUpload::ahead ? device_ : nullptr;
+    }
+
+    void replay_device_descriptor(Stream stream, unsigned rows) {
+        if (!replay_descriptor()) throw std::logic_error("step graph has no editable replay descriptor");
+        check(STRIX_DEVICE_RT(GraphLaunch)(exec_, stream), "replay device step descriptor");
+        submissions_.submitted(nodes_, rows);
+    }
+
     void invalidate() noexcept {
         discard_exec();
         policy_.invalidate();

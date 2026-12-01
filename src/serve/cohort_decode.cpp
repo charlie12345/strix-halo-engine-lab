@@ -2409,7 +2409,15 @@ void CohortDecoder::step(std::uint64_t external_queued) {
             next.room_positions = max_positions - position - 1U;
         }
     };
-    DecodeOverlap overlap(prepare_next);
+    const bool advance_greedy = decode_advance_enabled() && !round.lookahead.empty() &&
+        riders.empty() && waiting_.empty() && external_queued == 0U && tokens.size() == n &&
+        !backend_.live_decode_weight_routes() &&
+        std::ranges::none_of(lanes_, [](const auto& lane) { return lane && (lane->prompt_left() || lane->first_due); }) &&
+        std::ranges::all_of(run, [&](const Lane* lane) {
+            return !lane->sampler && !lane->request.selection && !lane->speculator && !lane->drafter &&
+                lane->result.ids.size() + 1U < token_limit(lane->request) && lane->position + 1U < max_positions;
+        });
+    DecodeOverlap overlap(prepare_next, advance_greedy);
     try {
         auto forward = [&] {
             if (resident_drafts) {

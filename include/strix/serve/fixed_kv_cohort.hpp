@@ -436,7 +436,7 @@ public:
     void verify(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
                 std::span<std::uint32_t> top) override {
         require_prefill_idle();
-        discard_staged();
+        discard_staged(true);
         withdraw();
         validate_decode_groups(groups, tokens, top);
         if constexpr (kMixed) {
@@ -452,6 +452,7 @@ public:
                     std::ranges::any_of(groups, &CohortGroup::reads_scores));
             }
             if (mixed) {
+                discard_decode_advance();
                 verify_mixed(groups, tokens, top);
                 return;
             }
@@ -486,6 +487,7 @@ public:
         }
         try {
             if constexpr (kWindows) {
+                if (!windows_.empty()) discard_decode_advance();
                 for (const auto& w : windows_) {
                     const auto rows = tokens.subspan(w.offset, w.rows);
                     window_tokens_.assign(rows.begin(), rows.end());
@@ -549,8 +551,12 @@ public:
 
     bool reserve_resident_round(std::span<CohortProposal> lanes, std::size_t stop_ids) override {
         if constexpr (kMixed && requires(const Decoder& decoder) { decoder.admits_resident_round_inputs(stop_ids); }) {
-            return !staged_ && lanes_binding_ && decoder_->admits_resident_round_inputs(stop_ids) &&
-                   lanes_binding_->reserve_resident_round(lanes);
+            if constexpr (requires(Decoder& decoder) { decoder.discard_resident_preview(); })
+                decoder_->discard_resident_preview();
+            const bool admitted = !staged_ && lanes_binding_ && decoder_->admits_resident_round_inputs(stop_ids) &&
+                                  lanes_binding_->reserve_resident_round(lanes);
+            if (!admitted) discard_decode_advance();
+            return admitted;
         }
         return false;
     }
@@ -566,7 +572,7 @@ public:
                 std::ranges::any_of(groups, &CohortGroup::reads_scores))
                 throw std::invalid_argument("fixed KV cohort: invalid resident greedy round");
             require_prefill_idle();
-            discard_staged();
+            discard_staged(true);
             withdraw();
             validate_decode_groups(groups, tokens, top);
             verify_mixed(groups, tokens, top, stops, keep, usable);
@@ -686,12 +692,14 @@ public:
                                                          std::uint64_t position) override {
         if (!lanes_binding_) return nullptr;
         require_prefill_idle();
+        discard_decode_advance();
         return lanes_binding_->chain_drafter(lane, anchor, position);
     }
     [[nodiscard]] std::vector<spec::ChainArm> lane_chain_arms(std::uint32_t lane, std::uint32_t anchor,
                                                               std::uint64_t position) override {
         if (!lanes_binding_) return {};
         require_prefill_idle();
+        discard_decode_advance();
         return lanes_binding_->chain_arms(lane, anchor, position);
     }
     void tune_lane_speculation(spec::BlockConfig& config) const override {
@@ -711,9 +719,20 @@ public:
         std::uint64_t position, std::uint32_t room, std::span<const std::uint32_t> stops, TokenSampler* sampler) override {
         if (!lanes_binding_) return {};
         require_prefill_idle();
-        discard_staged();
+        if constexpr (requires(Decoder& decoder) {
+                          decoder.discard_plain_decode_advance();
+                          decoder.discard_mixed_decode_advance();
+                      }) {
+            decoder_->discard_plain_decode_advance();
+            decoder_->discard_mixed_decode_advance();
+            discard_staged(true);
+        } else {
+            discard_staged();
+        }
         withdraw();
-        return lanes_binding_->resident_draft_step(lane, anchor, position, room, stops, sampler);
+        const auto result = lanes_binding_->resident_draft_step(lane, anchor, position, room, stops, sampler);
+        if (result.keep == 0U) discard_decode_advance();
+        return result;
     }
 
     // The lane is free: its pending results (first id, score row) are withdrawn; a released row of a pending window
@@ -727,6 +746,7 @@ public:
     void release(std::uint32_t lane) override {
         if (prefill_arena_ && !prefill_arena_->can_retire(lane))
             throw std::runtime_error("fixed KV cohort: retiring lane still has prefill work in flight");
+        discard_decode_advance();
         generations_.at(lane).live = false;
         if (lane == prefill_lane_) prefill_lane_ = kNoLane;
         std::ranges::replace(group_lanes_, lane, kNoLane);
@@ -1364,7 +1384,13 @@ private:
     }
 
     // A window staged by a verify that was never committed: discard it (keep 0) so the decoder restores the slot.
-    void discard_staged() {
+    void discard_decode_advance() {
+        if constexpr (requires(Decoder& decoder) { decoder.discard_decode_advance(); })
+            decoder_->discard_decode_advance();
+    }
+
+    void discard_staged(bool keep_decode_advance = false) {
+        if (!keep_decode_advance) discard_decode_advance();
         discard_stage();
         flush_releases();
     }

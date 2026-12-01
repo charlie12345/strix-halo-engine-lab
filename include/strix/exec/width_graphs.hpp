@@ -41,6 +41,10 @@ public:
     // Stable for the lifetime of the serial owner.
     [[nodiscard]] DeviceRow* block() { return input_.device_data(); }
 
+    // Set on an unused owner. The serial owner may then replay after enqueueing
+    // an update directly into block(), without reusing the pinned input.
+    void use_external_upload() noexcept { external_upload_ = true; }
+
     // Eager lane submission uses the same descriptor address as captured work.
     void upload(Stream stream, const Input& input) {
         stage(input);
@@ -67,6 +71,7 @@ protected:
     }
 
     std::uint32_t capacity_;
+    bool external_upload_ = false;
 
 private:
     serve::ForwardGraphInput<DeviceRow> input_;
@@ -94,8 +99,9 @@ public:
     template <class Work>
     bool try_launch(Stream stream, bool enabled, bool stable_layout, const Input& input,
                     Work&& work, const Binding& binding = {}) {
+        last_launch_ = Policy::kWidths;
         const auto capture = [&] {
-            this->enqueue_upload(stream, input);
+            if (!this->external_upload_) this->enqueue_upload(stream, input);
             work();
         };
         if constexpr (Table) {
@@ -114,8 +120,9 @@ public:
     template <class Work>
     bool try_launch_for_streams(Stream stream, bool enabled, bool stable_layout, const StepBlock& input,
                                 std::uint32_t active_streams, Work&& work, const Binding& binding = {}) requires (!Table) {
+        last_launch_ = Policy::kWidths;
         const auto capture = [&] {
-            this->enqueue_upload(stream, input);
+            if (!this->external_upload_) this->enqueue_upload(stream, input);
             work();
         };
         if (!runner_.run_for_streams(*this, stream, enabled, stable_layout, input, binding, capture, active_streams))
@@ -136,21 +143,33 @@ public:
     }
     [[nodiscard]] const Policy& policy() const noexcept { return runner_.policy(); }
 
-    void invalidate() noexcept { runner_.invalidate(*this); }
-    void reset() noexcept { runner_.reset(*this); }
+    void replay_device_descriptor(Stream stream, unsigned rows) {
+        if (!this->external_upload_ || last_launch_ >= Policy::kWidths)
+            throw std::logic_error("width graph has no editable replay descriptor");
+        graphs_[last_launch_].launch(stream);
+        submissions_.submitted(graphs_[last_launch_].nodes(), rows);
+    }
+
+    void invalidate() noexcept { last_launch_ = Policy::kWidths; runner_.invalidate(*this); }
+    void reset() noexcept { last_launch_ = Policy::kWidths; runner_.reset(*this); }
 
 private:
     friend class StepGraphRunner<Binding, Policy>;
 
-    // The graph's first node publishes the pinned descriptor on replay.
-    void publish(Stream, const Input& input) { this->stage(input); }
+    void publish(Stream stream, const Input& input) {
+        this->stage(input);
+        if (this->external_upload_) this->enqueue_upload(stream, input);
+    }
 
     [[nodiscard]] std::size_t nodes_for_key(std::uint32_t width) const noexcept {
         const auto at = Policy::index(width);
         return at < Policy::kWidths ? graphs_[at].nodes() : 0U;
     }
 
-    void launch(Stream stream, std::uint32_t at) { graphs_[at].launch(stream); }
+    void launch(Stream stream, std::uint32_t at) {
+        graphs_[at].launch(stream);
+        last_launch_ = at;
+    }
 
     template <class Work>
     bool capture(Stream stream, std::uint32_t at, Work& work) {
@@ -173,6 +192,7 @@ private:
     std::array<serve::ForwardGraph, Policy::kWidths> graphs_{};
     bool capturing_{};
     unsigned instantiations_{};
+    std::uint32_t last_launch_ = Policy::kWidths;
     StepGraphSubmissions submissions_;
 };
 
@@ -186,6 +206,7 @@ public:
     template <class Work>
     bool try_launch(Stream stream, bool enabled, bool stable, const StepBlock& input,
                     Work&& work, const Binding& binding) {
+        last_program_ = nullptr;
         if (!enabled || !stable) return false;
         validate_graph_rows(input, layout_);
         try {
@@ -198,12 +219,15 @@ public:
         const WidthGraphShape shape{kind, input.h.rows, kind == WidthGraphKind::cohort ? input.h.rows : 1U};
         auto* programs = graphs_.programs({shape, binding});
         if (!programs || !graphs_.try_launch(*programs, 0U, stream, [&] {
-                this->enqueue_upload(stream, input);
+                if (!this->external_upload_) this->enqueue_upload(stream, input);
                 work();
             }, [&] {
                 this->stage(input);
+                if (this->external_upload_) this->enqueue_upload(stream, input);
                 return true;
             })) return false;
+        last_program_ = programs;
+        last_width_ = input.h.rows;
         submissions_.submitted(nodes(input.h.rows), step_active_rows(input));
         return true;
     }
@@ -214,7 +238,15 @@ public:
     [[nodiscard]] std::size_t nodes(std::uint32_t width) const noexcept {
         return graphs_.nodes([width](const Key& key) { return key.shape.rows == width; });
     }
-    void invalidate() noexcept { graphs_.clear(); }
+    void replay_device_descriptor(Stream stream, unsigned rows) {
+        if (!this->external_upload_ || !last_program_)
+            throw std::logic_error("keyed graph has no editable replay descriptor");
+        if (!graphs_.try_launch(*last_program_, 0U, stream, [] {}, [] { return true; }))
+            throw std::logic_error("keyed graph lost its replay program");
+        submissions_.submitted(nodes(last_width_), rows);
+    }
+
+    void invalidate() noexcept { last_program_ = nullptr; graphs_.clear(); }
     void reset() noexcept { invalidate(); }
 
 private:
@@ -226,6 +258,8 @@ private:
 
     GraphRows layout_;
     KeyedWidthGraphs<Key, Capacity> graphs_;
+    typename KeyedWidthGraphs<Key, Capacity>::Programs* last_program_ = nullptr;
+    unsigned last_width_ = 0U;
     StepGraphSubmissions submissions_;
 };
 

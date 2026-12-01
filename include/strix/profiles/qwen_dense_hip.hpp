@@ -390,11 +390,8 @@ inline constexpr kvp::Caps kKvCaps{"qwen35-hip", kvp::Precision::bf16,
                                    "kv-shadow-i8g16-v1"};
 inline constexpr bool kSplitWalkDefault = true;                                    // non-exact tiers
 inline constexpr bool kFastKv8 = true;                                            // fast KV precision
-inline constexpr kvp::TierDefault kTurboKv = kvp::TierDefault::eight_bit_if_supported;  // turbo KV precision
-// TURBO default KV = int4 (kv-shadow-i4g16-v1, 256/256 BF16 sink / recent tiles): gate v2 TURBO PASS on the 8 held-out 8K
-// windows (2,032 rows, pooled KL 0.0093, top-1 0.989, dNLL +0.0018; FAST fails two windows, KL 0.034 / 0.031 > 0.02) and
-// faster than int8 on one binary (8K 71.67 -> 71.20, 32K 76.24 -> 74.32 ms/token). Off: --kv int8 | bf16 | native.
-inline constexpr bool kTurboKv4 = true;
+// Native BF16 wins over the Int4G16 shadow in full speculative decode.
+// Lossy KV remains available through the explicit shared --kv selector.
 enum class DecodeWalk : std::uint8_t { tier, split, exact };  // --decode-attn (tier: the tier default)
 struct KvFlags {
     kvp::Request kv;
@@ -441,16 +438,11 @@ inline DecodeKvResolution resolve_decode_kv(sp::Name tier, const KvFlags& flags)
     DecodeKvResolution r;
     const bool exact_walk = flags.walk == DecodeWalk::exact;
     // An explicit exact walk keeps the native KV unless --kv asks otherwise (then it is a contradiction, refused below).
-    r.kv = kvp::resolve(tier, flags.kv, kKvCaps, exact_walk ? kvp::TierDefault::fp8_if_supported : kTurboKv);
+    r.kv = kvp::resolve(tier, flags.kv, kKvCaps, kvp::TierDefault::native);
     if (kFastKv8 && tier == sp::Name::fast && flags.walk == DecodeWalk::tier && !flags.kv.value && !flags.kv.native) {
         r.kv.precision = kvp::Precision::int8;
         r.kv.source = kvp::Source::fast_tier;
         r.kv.form = std::string(kKvCaps.form(kvp::Precision::int8));
-    }
-    if (kTurboKv4 && tier == sp::Name::turbo && flags.walk == DecodeWalk::tier && !flags.kv.value && !flags.kv.native) {
-        r.kv.precision = kvp::Precision::int4;
-        r.kv.source = kvp::Source::tier;
-        r.kv.form = std::string(kKvCaps.form(kvp::Precision::int4));
     }
     r.kv8 = r.kv.precision == kvp::Precision::int8;
     r.kv4 = r.kv.precision == kvp::Precision::int4;
@@ -467,9 +459,7 @@ inline DecodeKvResolution resolve_decode_kv(sp::Name tier, const KvFlags& flags)
     r.bf16_tail = flags.bf16_tail;
     const bool tier_split = kSplitWalkDefault && tier != sp::Name::standard;
     r.split = r.shadow() || flags.walk == DecodeWalk::split || (flags.walk == DecodeWalk::tier && tier_split);
-    if (exact_walk && tier == sp::Name::turbo && !flags.kv.value && !flags.kv.native)
-        r.kv.note = "turbo int4 KV off: --decode-attn exact reads the BF16 cache";
-    else if (r.split && r.kv.note.empty())
+    if (r.split)
         r.kv.note = r.kv8 ? "split-K decode over the Int8G16 shadow"
                     : r.kv4 ? "split-K decode over the Int4G16 shadow"
                     : r.fp4 ? "split-K decode over the Fp4G16 (NVFP4 values) shadow"

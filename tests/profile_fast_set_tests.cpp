@@ -189,9 +189,9 @@ void decode_kv_resolution() {
     const auto fast_split = hp::resolve_decode_kv(p::Name::fast, with({"--decode-attn", "split"}));
     require(fast_split.split && !fast_split.kv8, "decode kv: fast --decode-attn split = split over BF16");
     const auto turbo = hp::resolve_decode_kv(p::Name::turbo, {});
-    require(turbo.kv4 && !turbo.kv8 && turbo.split && turbo.kv.form == "kv-shadow-i4g16-v1" &&
-                turbo.kv.source == hp::kvp::Source::tier && turbo.kv.json().find("turbo-default") != std::string::npos,
-            "decode kv: turbo default = int4 shadow (gate v2 TURBO PASS), receipt names the tier default");
+    require(!turbo.shadow() && turbo.split && turbo.kv.precision == hp::kvp::Precision::bf16 &&
+                turbo.kv.source == hp::kvp::Source::native,
+            "decode kv: turbo spec defaults to the measured native BF16 split-K path");
     const auto turbo8 = hp::resolve_decode_kv(p::Name::turbo, with({"--kv", "int8"}));
     require(turbo8.kv8 && !turbo8.kv4 && turbo8.kv.form == "kv-shadow-i8g16-v1", "decode kv: turbo --kv int8 switches back");
     const auto fast_off = hp::resolve_decode_kv(p::Name::fast, with({"--decode-attn", "exact"}));
@@ -200,9 +200,8 @@ void decode_kv_resolution() {
     require(turbo_bf16.split && !turbo_bf16.kv8 && turbo_bf16.kv.precision == hp::kvp::Precision::bf16,
             "decode kv: turbo --kv bf16 = split over BF16");
     const auto turbo_exact = hp::resolve_decode_kv(p::Name::turbo, with({"--decode-attn", "exact"}));
-    require(!turbo_exact.split && !turbo_exact.kv8 && turbo_exact.kv.precision == hp::kvp::Precision::bf16 &&
-                turbo_exact.kv.note.find("--decode-attn exact") != std::string::npos,
-            "decode kv: turbo --decode-attn exact = exact walk over BF16, with a note");
+    require(!turbo_exact.split && !turbo_exact.shadow() && turbo_exact.kv.precision == hp::kvp::Precision::bf16,
+            "decode kv: turbo --decode-attn exact = exact walk over BF16");
     bool contradiction = false;
     try {
         (void)hp::resolve_decode_kv(p::Name::turbo, with({"--decode-attn", "exact", "--kv", "int8"}));

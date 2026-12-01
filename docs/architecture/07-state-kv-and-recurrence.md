@@ -62,8 +62,8 @@ configuration or `strix-kv` receipt for the precision, format identity and sourc
 | --- | --- |
 | BF16 | Reference storage on Qwen3.8-27B HIP and CUDA. `--kv bf16` requests BF16 explicitly. |
 | FP8 | Qualified CUDA dense Qwen TURBO regimes pair the E4M3 shadow with its decode attention. DeepSeek keeps its model-defined FP8 and FP4 storage in every tier. |
-| INT8 | Qwen3.8-27B HIP FAST and TURBO decode CLIs default to the Int8G16 split-K shadow on main. Qwen Flash Next's token-scaled QSA INT8 is a separate opt-in format. |
-| INT4 | READY for Qwen3.8-27B HIP as the TURBO default and an explicit option outside EXACT. The separate CUDA binding is READY for explicit trial. |
+| INT8 | Qwen3.8-27B HIP FAST decode defaults to the Int8G16 split-K shadow. TURBO uses native BF16 split-K. Qwen Flash Next's token-scaled QSA INT8 is a separate opt-in format. |
+| INT4 | An explicit option outside EXACT for Qwen3.8-27B HIP. The separate CUDA binding is READY for explicit trial. |
 | NVFP4 | READY for explicit CUDA dense Qwen use outside EXACT. Its identity and gate evidence are separate from signed INT4. |
 
 Qwen3.8-27B HIP FAST reads tiles overlapping the first 256 sink positions or the last

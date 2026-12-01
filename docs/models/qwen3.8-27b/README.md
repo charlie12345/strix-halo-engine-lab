@@ -60,8 +60,7 @@ that row. The A4W4 layer candidate remains pending. See [HIP prefill bands](#fas
 
 | Single-node HIP decode and speculative CLI | EXACT | FAST | TURBO |
 | --- | --- | --- | --- |
-| Main | BF16 exact walk | Int8G16 split-K with BF16 sink and recent tiles | Int8G16 split-K |
-| READY INT4 binding | BF16 exact walk | Int8G16 split-K with BF16 sink and recent tiles | Int4G16 split-K |
+| KV and attention walk | BF16 exact walk | Int8G16 split-K with BF16 sink and recent tiles | BF16 split-K |
 
 The FAST Int8G16 policy passed gate v2 on eight held-out teacher-forced plain-decode windows
 (2,032 scored rows, pooled KL 0.00004, top-1 agreement 0.9995 and dNLL −0.00072).
@@ -71,8 +70,8 @@ the exact walk. [BF16 sink and recent tile controls](../../architecture/07-state
 
 The incoming HIP Int4G16 identity (`kv-shadow-i4g16-v1`) passed TURBO on that 8K window
 set (pooled KL 0.00927, top-1 0.9887, dNLL +0.00176). Two windows exceeded the FAST
-KL limit. Qualification at 32K and 131K remains open. In TURBO, `--kv int8` restores the
-eight-bit shadow and `--kv bf16` restores the native storage. EXACT refuses a shadow request.
+KL limit. Qualification at 32K and 131K remains open. In TURBO, `--kv int4` selects the
+Int4G16 shadow and `--kv int8` selects the eight-bit shadow. EXACT refuses a shadow request.
 
 On CUDA, FAST admits FAST4 prefill arithmetic, chunked GDN, prefill attention and the
 speculative split-K schedule in compatible routes and pack regimes. TURBO can add paired

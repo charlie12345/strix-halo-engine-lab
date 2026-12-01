@@ -217,7 +217,8 @@ struct Resolution {
 // fp8_if_supported: turbo reads fp8 when the engine has it, else native with a note. eight_bit_if_supported: turbo reads
 // the backend's 8-bit KV form, fp8 first, else int8 (a backend without FP8, e.g. gfx1151), else native with a note; an
 // engine opts in once its int8 form holds a TURBO gate receipt. resolved_by_levers: the engine's lever table decides.
-enum class TierDefault { fp8_if_supported, resolved_by_levers, eight_bit_if_supported };
+// native: the engine keeps its native format under TURBO based on its workload evidence.
+enum class TierDefault { fp8_if_supported, resolved_by_levers, eight_bit_if_supported, native };
 
 // Shared binding for engines whose cache form is selected by a profile lever.
 // The adapter supplies candidates admitted for its geometry, compiled bodies
@@ -283,7 +284,8 @@ inline Resolution resolve(profile::Name tier, const Request& request, const Caps
                                         " refused: exact requires native KV; strix-kv: " + r.json());
         r.precision = want;
         r.source = Source::explicit_option;
-    } else if (!request.native && tier == profile::Name::turbo && policy != TierDefault::resolved_by_levers) {
+    } else if (!request.native && tier == profile::Name::turbo &&
+               (policy == TierDefault::fp8_if_supported || policy == TierDefault::eight_bit_if_supported)) {
         if (caps.supports(Precision::fp8)) {
             r.precision = Precision::fp8;
             r.source = caps.native == Precision::fp8 ? Source::native : Source::tier;

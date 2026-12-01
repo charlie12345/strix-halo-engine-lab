@@ -1478,14 +1478,12 @@ template <class Site> bool q6_site(const Site& site, Site& result) {
     }
     return true;
 }
-// Whether every segment holds a LOSSY Q6P32 copy (q6p::register_tensor lossy): the copy then replaces the Q8_0 tensor
-// for every window of <= 8 rows, so the 4/6/7/8-row VOPD kernels (Q8_0 bodies only) are not taken and the window reads
-// the copy through project_rows_kernel: a decode step, a drafter row and a verify row get the same bits.
-template <class Site> bool q6_lossy_site(const Site& site) {
+// A decode-window replacement is selected for the whole site so the step, drafter, and verifier read one weight image.
+template <class Site> bool q6_decode_window_site(const Site& site) {
     if (!q6p::registered_count()) return false;
     const void* originals[kMaxSegments];
     for (unsigned m = 0; m < site.segments.count; ++m) originals[m] = site.segments.weights[m];
-    return q6p::lossy_copies(originals, site.segments.count);
+    return q6p::decode_window_copies(originals, site.segments.count);
 }
 
 // Rows > 8 tuning overrides: STRIX_Q8_ROWS_WIDE_KERNEL = 0 (one output group per wave,
@@ -1922,13 +1920,10 @@ template <class Site> void launch(const Site& site, bool a8, hipStream_t stream,
         else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, kernel, dim3(blocks), dim3(threads), bytes, stream, args);
     };
     const auto groups_for = [&](unsigned outs, unsigned waves) { return ((site.outputs + outs - 1U) / outs + waves - 1U) / waves; };
-    // Q6P32 copies are looked up only on the project_rows_kernel paths (the VOPD and wide
-    // kernels keep the Q8_0 tensors; the bits are the same either way for an exact copy).
-    // A lossy copy replaces the tensor at <= 8 rows (q6_lossy_site): the FP32 VOPD windows below
-    // then read the copy (VopdProducer Q6), the others take project_rows_kernel over it, so every
-    // row count of the decode regime reads the copy.
+    // Decode-window replacements extend Q6P32 dispatch to FP32 VOPD and bypass the BF16 VOPD body.
+    // Other Q6P32 registrations retain their existing row-kernel admission.
     Site q6;
-    [[maybe_unused]] const bool lossy = Site::rows <= 8U && q6_lossy_site(site) && q6_site(site, q6);
+    [[maybe_unused]] const bool lossy = Site::rows <= 8U && q6_decode_window_site(site) && q6_site(site, q6);
     // Verify windows of 4 and 8 rows: the 4-output x 4-row VOPD kernels with 1 or 2 waves per
     // block. Default: FP32 inputs of width >= 1024 (GDN and QSA output projections), which are
     // compute-bound at T = 4/8. BF16 inputs are at DRAM bandwidth there and the staged

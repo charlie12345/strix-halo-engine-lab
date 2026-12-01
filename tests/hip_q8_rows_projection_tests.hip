@@ -233,7 +233,7 @@ void q6_case(hipStream_t stream, Site site, unsigned rows, std::uint32_t width, 
         q6.upload(packed);
         f.weights.poison(stream);
         q6p::register_tensor(reinterpret_cast<const void*>(f.weights.address),
-            {reinterpret_cast<const unsigned char*>(q6.address), outputs, width, q6p::Kind::q6p32}, lossy);
+            {reinterpret_cast<const unsigned char*>(q6.address), outputs, width, q6p::Kind::q6p32, lossy, lossy});
         const auto before = q6p::hits();
         const auto actual = f.run(mode, stream);
         const bool read = q6p::hits() != before;

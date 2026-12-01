@@ -626,25 +626,35 @@ void q6_requant() {
         if (b % 5U == 1U) check(error == 0.0, "q6 requantize zero scale must decode to zeros");
         else check(error <= rule31 * (1.0 + 1e-12), "q6 requantize scale worse than the k = 31 rule");
     }
-    // A lossy copy is registered as such (it replaces the original for every <= 8-row read): lossy_copies is true only
+    // A lossy copy is registered as such (it replaces the original for every <= 8-row read): decode_window_copies is true only
     // when EVERY tensor of a site has a lossy copy; an exact copy (default) or no copy keeps the original kernels free.
     {
         const std::uint8_t exact_copy[1] = {0}, other[1] = {0};
         const void* both[2] = {q8.data(), exact_copy};
         const q6p::Tensor t{one.data(), rows, width, q6p::Kind::q6p32};
-        q6p::register_tensor(q8.data(), t, true);
+        const q6p::Tensor row_only{one.data(), rows, width, q6p::Kind::q6p32, true};
+        const q6p::Tensor lossy{one.data(), rows, width, q6p::Kind::q6p32, true, true};
+        q6p::register_tensor(q8.data(), row_only);
+        check(q6p::registered(q8.data()) && !q6p::decode_window_copies(both, 1U),
+              "incumbent lossy registrations retain row-only Q6 dispatch");
+        q6p::register_tensor(q8.data(), lossy);
         q6p::register_tensor(exact_copy, t);
-        check(q6p::lossy_copies(both, 1U) && !q6p::lossy_copies(both, 2U) && !q6p::lossy_copies(both, 0U),
+        check(q6p::decode_window_copies(both, 1U) && !q6p::decode_window_copies(both, 2U) && !q6p::decode_window_copies(both, 0U),
               "q6 registry lossy flag");
-        q6p::register_tensor(exact_copy, t, true);
-        check(q6p::lossy_copies(both, 2U), "q6 registry lossy flag on re-registration");
+        q6p::register_tensor(exact_copy, lossy);
+        check(q6p::decode_window_copies(both, 2U), "q6 registry lossy flag on re-registration");
+        {
+            const q6p::iu4::SuspendScope suspended;
+            check(!q6p::decode_window_copies(both, 2U) && !q6p::registered(q8.data()) && !q6p::find(q8.data()),
+                  "exact replay hides lossy Q6 copies from dispatch");
+        }
         q6p::register_tensor(exact_copy, t);  // replacing with an exact copy clears the flag
-        check(!q6p::lossy_copies(both, 2U), "q6 registry exact replacement keeps the lossy flag");
+        check(!q6p::decode_window_copies(both, 2U), "q6 registry exact replacement clears the lossy flag");
         const void* none[1] = {other};
-        check(!q6p::lossy_copies(none, 1U), "q6 registry lossy flag without a copy");
+        check(!q6p::decode_window_copies(none, 1U), "q6 registry lossy flag without a copy");
         q6p::unregister_tensor(q8.data(), one.data());
         q6p::unregister_tensor(exact_copy, one.data());
-        check(!q6p::lossy_copies(both, 1U), "q6 registry lossy flag survives unregister");
+        check(!q6p::decode_window_copies(both, 1U), "q6 registry lossy flag cleared by unregister");
     }
     std::cout << "q6 requantize: " << s1.blocks << " blocks, " << s1.exact_blocks << " exact, relative error "
               << s1.error / s1.energy << "\n";

@@ -16,10 +16,13 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
     namespace gpu = device::native;
     constexpr unsigned n = 71U, k = 1152U, pitch = 76U, m = 65U;
     constexpr float canary = -999.0F, cap = 4.0F;
-    const auto weight_for_row = [](unsigned col) { return static_cast<int>(col % 3U) - 1; };
+    const auto weight_for_row = [](unsigned col) {
+        return static_cast<float>(static_cast<int>(col % 3U) - 1) *
+            static_cast<float>(1U << ((col / 3U) % 3U)) * 0.5F;
+    };
     std::vector<weight::Byte> source(std::size_t{n} * k * 2U);
     for (unsigned col = 0U; col < n; ++col) {
-        const auto bits = weight::scalar_float::bf16_encode(static_cast<float>(weight_for_row(col)));
+        const auto bits = weight::scalar_float::bf16_encode(weight_for_row(col));
         for (unsigned j = 0U; j < k; ++j) {
             const auto offset = (std::size_t{col} * k + j) * 2U;
             source[offset] = static_cast<weight::Byte>(bits & 0xffU);
@@ -56,9 +59,10 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
                         if (value != canary) throw std::runtime_error("tensor projection wrote outside live scores");
                         continue;
                     }
-                    const float raw = input[std::size_t{row} * k] * static_cast<float>(k) *
-                                      static_cast<float>(weight_for_row(col));
-                    const float expected = epilogue == lp::TensorEpilogue::bf16_softcap ? cap * std::tanh(raw / cap) : raw;
+                    const float raw = input[std::size_t{row} * k] * static_cast<float>(k) * weight_for_row(col);
+                    const float rounded = weight::scalar_float::bf16_round(raw);
+                    const float expected = epilogue == lp::TensorEpilogue::bf16_softcap ? cap * std::tanh(rounded / cap) :
+                        epilogue == lp::TensorEpilogue::bf16 ? rounded : raw;
                     if (!(std::fabs(value - expected) < 1e-5F))
                         throw std::runtime_error("incorrect tensor projection or epilogue");
                 }

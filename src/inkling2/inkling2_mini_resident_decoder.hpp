@@ -2481,18 +2481,20 @@ private:
     }
 #else
     void project_cuda_cohort_scores(const float* input, unsigned rows, std::span<float> logits, bool tensor_batch) {
+        const bool packed_head = has_tensor_head();
+        if (packed_head && (tensor_batch || tensor_projection::reuse_row_weights()) &&
+            project_tensor_head(input, rows, logits, static_cast<unsigned>(kLogitPitch), true)) return;
         static const bool batch_bf16_head = env_flag_default_off("STRIX_CUDA_COHORT_HEAD_ROWS");
         // The incumbent MMA3 dispatcher sends Inkling's unaligned vocabulary
         // to the FP32 R1 chain. Keep its exact output count and per-row pitch.
         static_assert(kOutputVocabulary % core::rows::kTileOut != 0U);
-        if (batch_bf16_head && rows > 1U && !has_tensor_head() &&
+        if (batch_bf16_head && rows > 1U && !packed_head &&
             !(weights_.compact_head_bound() && backend_.lowbit_chunk())) {
             const auto matrix = weights_.bf16("unembed.weight");
             backend_.check(cuda_core::dense_bf16_fp32_softcap_rows(matrix.data(), input, logits.data(),
                 kHiddenWidth, kOutputVocabulary, rows, static_cast<unsigned>(kLogitPitch), kLogitSoftcap, stream_.get()));
             return;
         }
-        if (tensor_batch && project_tensor_head(input, rows, logits, static_cast<unsigned>(kLogitPitch), true)) return;
         for (unsigned row = 0; row < rows; ++row)
             project_head(input + std::size_t{row} * kHiddenWidth,
                          logits.subspan(::strix::head::logit_row_offset(row, kLogitPitch), kOutputVocabulary), true);
@@ -2502,8 +2504,9 @@ private:
 #if !defined(__HIPCC__)
     void project_resident_verify_head(const float* input, unsigned rows, std::span<float> scores) {
         static const bool batch = envcfg::flag("STRIX_RESIDENT_VERIFY_HEAD_ROWS", false, EnvFlagMatch::exact);
+        if (has_tensor_head() && (batch || tensor_projection::reuse_row_weights()) &&
+            project_tensor_head(input, rows, scores, static_cast<unsigned>(kLogitPitch), true)) return;
         if (batch) {
-            if (project_tensor_head(input, rows, scores, static_cast<unsigned>(kLogitPitch), true)) return;
             if (!(weights_.compact_head_bound() && backend_.lowbit_chunk())) {
                 // The live vocabulary refuses MMA3 and the single-row head
                 // already uses the FP32 dot. Every valid output keeps that order.

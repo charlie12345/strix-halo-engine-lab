@@ -19,7 +19,7 @@ struct TensorProjectionCapability {
     std::string_view identity;
     TensorWeight weight;
     InstructionFamily family;
-    unsigned group;
+    unsigned k_alignment;
     bool split_k;
     bool pdl;
 };
@@ -27,6 +27,7 @@ struct TensorProjectionCapability {
 inline constexpr std::array kTensorProjectionCapabilities{
     TensorProjectionCapability{"int8-row-bf16-mma@1", TensorWeight::int8_row, InstructionFamily::nv_blackwell, 0, true, true},
     TensorProjectionCapability{"e4m3-row-bf16-mma@1", TensorWeight::e4m3_row, InstructionFamily::nv_blackwell, 0, true, true},
+    TensorProjectionCapability{"int8-row-bf16-wmma@1", TensorWeight::int8_row, InstructionFamily::rdna_wmma, 32, true, false},
     TensorProjectionCapability{"q6p32-bf16-wmma@1", TensorWeight::w6_group32, InstructionFamily::rdna_wmma, 32, true, false},
     TensorProjectionCapability{"q8-0-bf16-wmma@1", TensorWeight::w8_group32, InstructionFamily::rdna_wmma, 32, true, false},
 };
@@ -35,7 +36,7 @@ inline constexpr std::array kTensorProjectionCapabilities{
     TensorWeight weight, DeviceCaps device, unsigned k) noexcept {
     for (const auto& entry : kTensorProjectionCapabilities)
         if (entry.weight == weight && entry.family == device.family && device.supports(MatrixClass::bf16) &&
-            k != 0U && (entry.group == 0U || k % entry.group == 0U))
+            k != 0U && (entry.k_alignment == 0U || k % entry.k_alignment == 0U))
             return &entry;
     return nullptr;
 }

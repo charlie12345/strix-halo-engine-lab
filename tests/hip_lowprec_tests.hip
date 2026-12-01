@@ -173,6 +173,7 @@ int main() try {
     const Stream stream;
     strix::test::tensor_projection_fixture(lp::TensorWeight::w6_group32, stream.handle);
     strix::test::tensor_projection_fixture(lp::TensorWeight::w8_group32, stream.handle);
+    strix::test::tensor_projection_fixture(lp::TensorWeight::int8_row, stream.handle);
     std::cout << "TENSOR_PROJECTION HIP PASS\n";
 
 

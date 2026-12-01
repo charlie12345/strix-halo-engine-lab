@@ -340,7 +340,8 @@ constexpr profile::Lever mini_tensor_format_lever(std::string_view name, std::st
             .ready = {false, qualified(profile::Name::fast), false, qualified(profile::Name::turbo)},
             .runnable = {false, true, false, true}, .target = "1", .off = "0",
             .source = "Requires gate v2 and a same-device workload timing per backend",
-            .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "tensor-projection-v1"}}},
+            .omit_builtin_fingerprint = true,
+            .identity = {{{"0", "v1"}, {"1", name == kMiniTensorDraft ? "tensor-draft-int8-row@1" : "tensor-projection-v1"}}},
             .omit_builtin_ladder = true};
 }
 

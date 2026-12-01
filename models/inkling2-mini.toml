@@ -64,7 +64,7 @@ drafter = "int8-row"
 head = "w6-group32"
 qkvr = "w8-group32"
 wo = "w6-group32"
-drafter = "w6-group32"
+drafter = "int8-row"
 
 [kv]
 # The CUDA FP8 arm is explicit in TURBO until gate v2 and a complete workload timing qualify its default.

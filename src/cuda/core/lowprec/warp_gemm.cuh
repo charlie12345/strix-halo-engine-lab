@@ -25,16 +25,28 @@ struct WarpTile {
     __device__ unsigned m_offset(unsigned slot) const { return group + 8U * (slot >> 1U); }
     __device__ unsigned n_offset(unsigned slot) const { return 2U * lane_in_group + (slot & 1U); }
 
-    template <unsigned ElementsPerWord, class ReadA, class ReadB>
-    __device__ void fragments(std::uint32_t (&a)[4], std::uint32_t (&b)[2], ReadA read_a, ReadB read_b) const {
+    template <unsigned ElementsPerWord, class ReadA>
+    __device__ void activation(std::uint32_t (&a)[4], ReadA read_a) const {
         const auto col = ElementsPerWord * lane_in_group;
         const auto hi = col + 4U * ElementsPerWord;
         a[0] = read_a(m + group, col);
         a[1] = read_a(m + group + 8U, col);
         a[2] = read_a(m + group, hi);
         a[3] = read_a(m + group + 8U, hi);
+    }
+
+    template <unsigned ElementsPerWord, class ReadB>
+    __device__ void weights(std::uint32_t (&b)[2], ReadB read_b) const {
+        const auto col = ElementsPerWord * lane_in_group;
+        const auto hi = col + 4U * ElementsPerWord;
         b[0] = read_b(n + group, col);
         b[1] = read_b(n + group, hi);
+    }
+
+    template <unsigned ElementsPerWord, class ReadA, class ReadB>
+    __device__ void fragments(std::uint32_t (&a)[4], std::uint32_t (&b)[2], ReadA read_a, ReadB read_b) const {
+        activation<ElementsPerWord>(a, read_a);
+        weights<ElementsPerWord>(b, read_b);
     }
 };
 

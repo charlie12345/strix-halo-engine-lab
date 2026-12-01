@@ -3,6 +3,8 @@
 #include "core/resident_row_plan.hpp"
 #include "core/row_transforms.hpp"
 #include "strix/device/runtime.hpp"
+#include "strix/env_flags.hpp"
+#include "strix/lowprec/row_weight.hpp"
 #include "strix/lowprec/tensor_projection.hpp"
 #include "strix/weight/source.hpp"
 
@@ -26,6 +28,11 @@ inline constexpr auto success = hipSuccess;
 #else
 namespace body = cuda::core::lowprec;
 inline constexpr auto success = cudaSuccess;
+
+[[nodiscard]] inline bool reuse_row_weights() {
+    static const bool enabled = env_flag_default_on("STRIX_CUDA_ROW_WEIGHT_REUSE");
+    return enabled;
+}
 #endif
 
 struct Device {
@@ -90,17 +97,20 @@ public:
             throw std::invalid_argument("unsupported tensor projection source or device");
 
 #if defined(__HIPCC__)
-        if (!body::available()) throw std::invalid_argument("tensor projection requires the bound RDNA WMMA layout");
+        if (!body::available(format)) throw std::invalid_argument("tensor projection requires the bound RDNA WMMA layout");
         const auto tile = core::f16_tile_gemm::kBN;
+        const auto layout = row_weight_image_layout(int8_row_weight, outputs, inputs);
         const auto sizes = format == TensorWeight::w6_group32 ? w6::storage_bytes(outputs, inputs) :
-            std::size_t{outputs} * core::onfly::q8_row_bytes(inputs);
+            format == TensorWeight::w8_group32 ? std::size_t{outputs} * core::onfly::q8_row_bytes(inputs) : layout.bytes;
         auto image = std::unique_ptr<Image>(new Image(format, outputs, inputs,
             tensor_projection_splits(outputs, inputs, device.units, tile), sizes));
         if (format == TensorWeight::w6_group32) {
             image->w6_ = body::ResidentImage::from_bf16_slice(source, outputs, inputs, stream);
             if (!image->w6_) throw std::runtime_error("could not stage Q6P32 tensor projection");
-        } else {
+        } else if (format == TensorWeight::w8_group32) {
             image->stage_group8(source, stream);
+        } else {
+            image->stage_row_weight(int8_row_weight, layout, source, stream);
         }
 #else
         const auto operand = format == TensorWeight::int8_row ? int8_row_weight : e4m3_row_weight;
@@ -110,15 +120,9 @@ public:
             tensor_projection_splits(outputs, inputs, device.units, tile), layout.bytes));
         const auto contract = GemmQContract{.a = {Format::bf16}, .b = operand, .output = Format::fp32};
         gpu::check(body::prepare_row_weight(contract, row_weight_plan(1, outputs, inputs, image->splits_),
-                                           cap->pdl, image->launch_), "bind tensor projection body");
-        const auto status = stage_bf16_row_weights(operand, source, outputs, inputs,
-            [&](std::size_t offset, std::span<const weight::Byte> bytes) {
-                gpu::copy(image->bytes_.data() + offset, bytes.data(), bytes.size(), gpu::host_to_device, stream);
-                gpu::synchronize(stream);
-                return weight::Status{weight::Error::ok, {}};
-            });
-        if (!status) throw std::runtime_error("stage tensor projection: " + status.detail);
-        image->packed_ = layout.view(image->bytes_.data(), inputs);
+                                           cap->pdl, image->launch_, reuse_row_weights() ? 2U * device.units : 0U),
+                   "bind tensor projection body");
+        image->stage_row_weight(operand, layout, source, stream);
         image->resolution_ = {{contract, cap->identity, MatrixClass::bf16, Tier::fast, true}, Body::native};
 #endif
         return image;
@@ -134,7 +138,7 @@ public:
         const auto* data = bytes_.data();
 #if defined(__HIPCC__)
         if (w6_) data = w6_->view().base;
-        const auto row_bytes = storage_bytes_ / outputs_;
+        const auto row_bytes = packed_.row_stride_bytes != 0U ? packed_.row_stride_bytes : storage_bytes_ / outputs_;
 #else
         const auto row_bytes = inputs_;  // scales follow the entire code plane
 #endif
@@ -164,10 +168,10 @@ public:
             (epilogue == TensorEpilogue::bf16_softcap && (!(softcap > 0.0F) || !std::isfinite(softcap))))
             return core::row_transforms::invalid;
 #if defined(__HIPCC__)
-        const bool group8 = format_ == TensorWeight::w8_group32;
         return body::project_packed(
-            {group8 ? bytes_.data() : w6_->view().base, outputs_, inputs_, output, output_pitch, epilogue, softcap},
-            work.activations.data(), rows, splits_, group8, work.partials.span(), stream);
+            {w6_ ? w6_->view().base : bytes_.data(), outputs_, inputs_, output, output_pitch, epilogue, softcap,
+             static_cast<const float*>(packed_.scales)},
+            work.activations.data(), rows, splits_, format_, work.partials.span(), stream);
 #else
         auto launch = launch_;
         launch.plan = row_weight_plan(rows, outputs_, inputs_, splits_);
@@ -200,6 +204,17 @@ private:
         : format_(format), outputs_(outputs), inputs_(inputs), splits_(splits), storage_bytes_(bytes),
           bytes_(format == TensorWeight::w6_group32 ? 0U : bytes) {}
 
+    void stage_row_weight(Operand operand, RowWeightImageLayout layout, const weight::Slice& source, gpu::Stream stream) {
+        const auto status = stage_bf16_row_weights(operand, source, outputs_, inputs_,
+            [&](std::size_t offset, std::span<const weight::Byte> bytes) {
+                gpu::copy(bytes_.data() + offset, bytes.data(), bytes.size(), gpu::host_to_device, stream);
+                gpu::synchronize(stream);
+                return weight::Status{weight::Error::ok, {}};
+            });
+        if (!status) throw std::runtime_error("stage tensor projection: " + status.detail);
+        packed_ = layout.view(bytes_.data(), inputs_);
+    }
+
 #if defined(__HIPCC__)
     void stage_group8(const weight::Slice& source, gpu::Stream stream) {
         const auto pitch = core::onfly::q8_row_bytes(inputs_);
@@ -231,10 +246,10 @@ private:
 
     std::unique_ptr<body::ResidentImage> w6_;
 #else
-    OperandView packed_;
     body::RowWeightLaunch launch_;
     Resolution<GemmQContract> resolution_;
 #endif
+    OperandView packed_{};
     TensorWeight format_;
     unsigned outputs_, inputs_, splits_;
     std::size_t storage_bytes_;

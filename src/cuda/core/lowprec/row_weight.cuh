@@ -51,18 +51,31 @@ __device__ std::uint32_t mixed_word(std::uint32_t packed) {
                (std::uint32_t{__half_as_ushort(__float2half_rn(hi))} << 16U);
 }
 
+template <bool AlignedFp32 = false>
 __device__ inline void store_mixed(lp::GemmQArgs args, lp::GemmQContract contract, lp::RowWeightEpilogue epilogue,
                                     float softcap, std::size_t row, std::size_t col, float dot) {
-    const float scale = lp::operand::scale({contract.b, args.b}, col, 0U);
+    const float scale = [&] {
+        if constexpr (AlignedFp32) {
+            const auto* scales = static_cast<const std::uint8_t*>(args.b.scales);
+            return *reinterpret_cast<const float*>(scales + col * args.b.scale_row_stride_bytes);
+        } else {
+            return lp::operand::scale({contract.b, args.b}, col, 0U);
+        }
+    }();
     float value = __fmul_rn(dot, scale);
     if (epilogue == lp::RowWeightEpilogue::bf16_softcap)
         value = ::strix::core::row_transforms::bf16_softcap(value, softcap);
     else if (epilogue == lp::RowWeightEpilogue::bf16)
         value = ::strix::core::row_transforms::bf16_round(value);
-    store_output(args.output, contract.output, row, col, value);
+    if constexpr (AlignedFp32) {
+        auto* output = static_cast<std::uint8_t*>(args.output.data) + row * args.output.row_stride_bytes;
+        reinterpret_cast<float*>(output)[col] = value;
+    } else {
+        store_output(args.output, contract.output, row, col, value);
+    }
 }
 
-template <lp::Format A, lp::Format W>
+template <lp::Format A, lp::Format W, unsigned TilesM = 1U>
 __global__ void row_weight_produce(lp::GemmQArgs args, lp::GemmQContract contract, std::size_t n_tiles,
                                    std::size_t tile_count, std::size_t splits, float* partials,
                                    lp::RowWeightEpilogue epilogue, float softcap) {
@@ -72,30 +85,57 @@ __global__ void row_weight_produce(lp::GemmQArgs args, lp::GemmQContract contrac
     if (split >= splits) return;
     const auto index = work % tile_count;
     const auto lane = threadIdx.x % kWarpSize;
-    const WarpTile tile{(index / n_tiles) * kTileM, (index % n_tiles) * kTileN, lane / 4U, lane % 4U};
+    const WarpTile tile{(index / n_tiles) * (TilesM * kTileM), (index % n_tiles) * kTileN, lane / 4U, lane % 4U};
     const lp::RowWeightPlan plan{args.m, args.n, args.k, splits, 0U};
     const auto range = plan.range(split);
     cuda_core::pdl_trigger();
     cuda_core::pdl_wait();
-    float acc[4]{};
+    float acc[TilesM][4]{};
+    // Both M tiles consume the same weight fragment. A row retains the same
+    // K loop, MMA instruction and epilogue as in a one-tile warp.
+    const unsigned live = args.m - tile.m > kTileM ? TilesM : 1U;
     for (auto base = range.first; base < range.end; base += 16U) {
-        std::uint32_t a[4], b[2];
-        tile.fragments<2U>(a, b,
-            [&](std::size_t row, unsigned j) { return read_native<A>(args.a, row, args.m, base + j, range.end); },
-            [&](std::size_t row, unsigned j) {
+        std::uint32_t b[2];
+        tile.weights<2U>(b, [&](std::size_t row, unsigned j) {
+            if constexpr (TilesM == 1U) {
                 return mixed_word<A, W>(pair_bytes<W>(args.b, row, args.n, base + j, range.end));
+            } else {
+                if (row >= args.n) return std::uint32_t{0U};
+                const auto* weight = static_cast<const std::uint8_t*>(args.b.data) + row * args.b.row_stride_bytes;
+                const auto pair = __ldg(reinterpret_cast<const std::uint16_t*>(weight + base + j));
+                return mixed_word<A, W>(pair);
+            }
+        });
+#pragma unroll
+        for (unsigned m = 0U; m < TilesM; ++m) {
+            if (m >= live) break;
+            auto next = tile;
+            next.m += m * kTileM;
+            std::uint32_t a[4];
+            next.activation<2U>(a, [&](std::size_t row, unsigned j) {
+                if constexpr (TilesM == 1U) {
+                    return read_native<A>(args.a, row, args.m, base + j, range.end);
+                } else {
+                    if (row >= args.m) return std::uint32_t{0U};
+                    const auto* activation = static_cast<const std::uint8_t*>(args.a.data) + row * args.a.row_stride_bytes;
+                    return *reinterpret_cast<const std::uint32_t*>(activation + 2U * (base + j));
+                }
             });
-        if constexpr (A == lp::Format::bf16)
-            ptx::mma_bf16(acc, a[0], a[1], a[2], a[3], b[0], b[1]);
-        else
-            ptx::mma_f16(acc, a[0], a[1], a[2], a[3], b[0], b[1]);
+            if constexpr (A == lp::Format::bf16)
+                ptx::mma_bf16(acc[m], a[0], a[1], a[2], a[3], b[0], b[1]);
+            else
+                ptx::mma_f16(acc[m], a[0], a[1], a[2], a[3], b[0], b[1]);
+        }
     }
 #pragma unroll
-    for (unsigned slot = 0U; slot < 4U; ++slot) {
-        const auto row = tile.m + tile.m_offset(slot), col = tile.n + tile.n_offset(slot);
-        if (row >= args.m || col >= args.n) continue;
-        if (splits == 1U) store_mixed(args, contract, epilogue, softcap, row, col, acc[slot]);
-        else partials[(split * args.m + row) * args.n + col] = acc[slot];
+    for (unsigned m = 0U; m < TilesM; ++m) {
+#pragma unroll
+        for (unsigned slot = 0U; slot < 4U; ++slot) {
+            const auto row = tile.m + m * kTileM + tile.m_offset(slot), col = tile.n + tile.n_offset(slot);
+            if (row >= args.m || col >= args.n) continue;
+            if (splits == 1U) store_mixed<TilesM != 1U>(args, contract, epilogue, softcap, row, col, acc[m][slot]);
+            else partials[(split * args.m + row) * args.n + col] = acc[m][slot];
+        }
     }
 #else
     (void)args;
@@ -149,6 +189,8 @@ struct RowWeightLaunch {
     lp::GemmQContract contract{};
     lp::RowWeightPlan plan{};
     bool pdl{};
+    Producer reuse_producer{};
+    unsigned reuse_min_blocks{};
 };
 
 // Keep the pack identity and image generation alongside this body identity.
@@ -169,7 +211,7 @@ inline std::string row_weight_execution_identity(const RowWeightLaunch& launch, 
 // Bind the operation and image outside stream capture. A mixed body requires
 // the actual A16 matrix class, even when the device also advertises INT8/FP8.
 inline cudaError_t prepare_row_weight(const lp::GemmQContract& contract, lp::RowWeightPlan plan, bool request_pdl,
-                                      RowWeightLaunch& output) {
+                                      RowWeightLaunch& output, unsigned reuse_min_blocks = 0U) {
     const auto matrix = lp::row_weight_matrix(contract);
     if (matrix == lp::MatrixClass::none) return cudaErrorNotSupported;
     if (!plan || lp::row_weight_plan(plan.m, plan.n, plan.k, plan.splits) != plan) return cudaErrorInvalidValue;
@@ -178,11 +220,14 @@ inline cudaError_t prepare_row_weight(const lp::GemmQContract& contract, lp::Row
     if (!caps.supports(matrix)) return cudaErrorNotSupported;
     using enum lp::Format;
     using detail::row_weight_produce;
-    RowWeightLaunch::Producer producer;
-    if (matrix == lp::MatrixClass::bf16)
-        producer = contract.b.format == int8 ? row_weight_produce<bf16, int8> : row_weight_produce<bf16, fp8_e4m3>;
-    else
-        producer = contract.b.format == int8 ? row_weight_produce<fp16, int8> : row_weight_produce<fp16, fp8_e4m3>;
+    const auto select = [&]<unsigned TilesM>() -> RowWeightLaunch::Producer {
+        if (matrix == lp::MatrixClass::bf16)
+            return contract.b.format == int8 ? row_weight_produce<bf16, int8, TilesM> :
+                                              row_weight_produce<bf16, fp8_e4m3, TilesM>;
+        return contract.b.format == int8 ? row_weight_produce<fp16, int8, TilesM> :
+                                          row_weight_produce<fp16, fp8_e4m3, TilesM>;
+    };
+    const auto producer = select.template operator()<1U>();
     cudaFuncAttributes image{};
     if (const auto error = cudaFuncGetAttributes(&image, producer); error != cudaSuccess) return error;
     if (image.ptxVersion < 80) return cudaErrorNotSupported;
@@ -193,7 +238,12 @@ inline cudaError_t prepare_row_weight(const lp::GemmQContract& contract, lp::Row
             return error;
         pdl = image.ptxVersion >= 90;
     }
-    output = {producer, contract, plan, pdl};
+    auto reuse = reuse_min_blocks == 0U ? nullptr : select.template operator()<2U>();
+    if (reuse) {
+        if (const auto error = cudaFuncGetAttributes(&image, reuse); error != cudaSuccess) return error;
+        if (image.ptxVersion < (pdl ? 90 : 80)) reuse = nullptr;
+    }
+    output = {producer, contract, plan, pdl, reuse, reuse_min_blocks};
     return cudaSuccess;
 }
 
@@ -222,13 +272,26 @@ inline cudaError_t enqueue_row_weight(const RowWeightLaunch& launch, const lp::R
     constexpr std::size_t max_grid = 0x7fffffffU;
     constexpr unsigned reduce_threads = 256U;
     const auto n_tiles = detail::ceil_div(args.n, detail::kTileN);
-    const auto m_tiles = detail::ceil_div(args.m, detail::kTileM);
-    if (m_tiles > max_grid * detail::kWarpsPerBlock / n_tiles / plan.splits) return cudaErrorInvalidValue;
+    auto m_tiles = detail::ceil_div(args.m, detail::kTileM);
+    const auto grid_tile_limit = max_grid * detail::kWarpsPerBlock / n_tiles / plan.splits;
+    const auto paired = detail::ceil_div(m_tiles, 2U);
+    const bool aligned = launch.contract.output == lp::Format::fp32 &&
+        args.k % plan.splits == 0U && args.k / plan.splits % 16U == 0U &&
+        args.a.column_stride_bytes == 2U && args.a.row_stride_bytes % 4U == 0U &&
+        reinterpret_cast<std::uintptr_t>(args.a.data) % 4U == 0U && args.b.column_stride_bytes == 1U &&
+        args.b.row_stride_bytes % 2U == 0U && reinterpret_cast<std::uintptr_t>(args.b.data) % 2U == 0U &&
+        args.b.scale_row_stride_bytes % 4U == 0U && reinterpret_cast<std::uintptr_t>(args.b.scales) % 4U == 0U &&
+        args.output.row_stride_bytes % 4U == 0U && reinterpret_cast<std::uintptr_t>(args.output.data) % 4U == 0U;
+    const bool reuse = launch.reuse_producer && aligned && m_tiles > 1U && paired <= grid_tile_limit &&
+        detail::ceil_div(paired * n_tiles * plan.splits, detail::kWarpsPerBlock) >= launch.reuse_min_blocks;
+    if (reuse) m_tiles = paired;
+    if (m_tiles > grid_tile_limit) return cudaErrorInvalidValue;
     const auto tiles = m_tiles * n_tiles;
     const auto producer_blocks = detail::ceil_div(tiles * plan.splits, detail::kWarpsPerBlock);
     const auto reduce_blocks = detail::ceil_div(args.m * args.n, reduce_threads);
     if (plan.splits > 1U && reduce_blocks > max_grid) return cudaErrorInvalidValue;
-    const auto status = detail::dispatch_mixed(launch.pdl, launch.producer, static_cast<unsigned>(producer_blocks),
+    const auto producer = reuse ? launch.reuse_producer : launch.producer;
+    const auto status = detail::dispatch_mixed(launch.pdl, producer, static_cast<unsigned>(producer_blocks),
         detail::kWarpsPerBlock * detail::kWarpSize, stream, args, launch.contract, n_tiles, tiles, plan.splits,
         scratch.data(), epilogue, softcap);
     if (status != cudaSuccess || plan.splits == 1U) return status;

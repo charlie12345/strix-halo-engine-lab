@@ -38,7 +38,7 @@ std::uint32_t number(std::string_view text, std::string_view flag) {
 
 Options parse(int argc, char** argv) {
     Options o;
-    o.engine.turbo_weights = q::TurboWeights::off;
+    o.engine.turbo_weights = q::TurboWeights::automatic;
     for (int i = 1; i < argc; ++i) {
         const std::string_view flag = argv[i];
         const auto next = [&]() -> std::string_view {
@@ -155,7 +155,8 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--help") {
             std::cout << "strix-cuda-qwen35-serve --model FILE [--slots N] [--context N] [--bind ADDRESS] [--port N]"
                          " [--no-draft] [--no-mtp] [--no-graphs] [--separate-prefill] [--trace-steps]"
-                         " [--devices FILE] [--device-id ID]\n";
+                         " [--devices FILE] [--device-id ID]\n"
+                         "Accepts native GGUF and converted Strix NVFP4 GGUF models.\n";
             return 0;
         }
         const auto options = parse(argc, argv);

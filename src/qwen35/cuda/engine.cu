@@ -90,7 +90,6 @@ void mark_fp4(const EngineOptions& o, std::vector<PackTensorSpec>& v) {
 }
 
 // Converted pack: per-tensor global scales of the NVFP4 tensors, in table order, in one F32 tensor.
-constexpr const char* kPackGscaleName = "strix.nvfp4.gscale";
 
 std::uint64_t bytes_of(int type, std::uint64_t in, std::uint64_t out) {
     if (type == 30) return in * out * 2;
@@ -2146,18 +2145,24 @@ std::unique_ptr<CudaEngine> CudaEngine::from_gguf(const std::string& path, const
     P.graphs_on = opt.use_graphs;
     if (!opt.max_positions) throw std::invalid_argument("max_positions must be positive");
     const auto info = gguf::read_file(path);
+    P.opt.turbo_weights = resolve_file_weights(opt.turbo_weights, info);
+    const bool converted = P.opt.turbo_weights == TurboWeights::converted;
     P.c = validate(info, opt.max_positions);
     validate_backend(P.c, opt.max_positions);
     const auto t0 = std::chrono::steady_clock::now();
-    auto specs = specs_from_gguf(info, P.c.layers, opt.load_mtp);
+    // A converted pack's scale table is indexed in file order, including
+    // any MTP weights. Bind the scales before removing unrequested MTP tensors.
+    auto specs = specs_from_gguf(info, P.c.layers, opt.load_mtp || converted);
     std::ifstream in(path, std::ios::binary);
     if (!in) throw std::runtime_error("cannot open " + path);
-    if (opt.turbo_weights == TurboWeights::converted) {
+    if (converted) {
         // converted pack: NVFP4 tile tensors (type kNvfp4TilePack) are mapped as they are; their gscales come from the table tensor.
         std::vector<float> gs;
         for (auto it = specs.begin(); it != specs.end(); ++it) {
-            if (it->name != kPackGscaleName) continue;
-            gs.resize(static_cast<std::size_t>(it->bytes / 4));
+            if (it->name != gguf::kNvfp4TilePackMarker) continue;
+            if (it->type != 0 || it->out != 1 || it->bytes % sizeof(float) != 0)
+                throw std::runtime_error("converted pack: invalid global-scale table");
+            gs.resize(static_cast<std::size_t>(it->bytes / sizeof(float)));
             in.seekg(static_cast<std::streamoff>(it->file_off));
             in.read(reinterpret_cast<char*>(gs.data()), static_cast<std::streamsize>(gs.size() * 4));
             if (!in) throw std::runtime_error("short read of the pack gscale table");
@@ -2175,12 +2180,12 @@ std::unique_ptr<CudaEngine> CudaEngine::from_gguf(const std::string& path, const
         if (k != gs.size() || k == 0) throw std::runtime_error("converted pack: gscale table does not match its NVFP4 tensors");
         P.opt.turbo_lm_head = false;
         for (const auto& t : specs) if (t.name == "output.weight") P.opt.turbo_lm_head = t.fp4;  // identity follows the pack
+        if (!opt.load_mtp) {
+            const auto prefix = "blk." + std::to_string(P.c.layers) + ".";
+            std::erase_if(specs, [&](const auto& t) { return t.name.starts_with(prefix); });
+        }
     } else {
-        // A converted pack holds NVFP4 tile bytes: without --turbo-weights converted they would be laid out as exact weights.
-        for (const auto& t : specs)
-            if (t.type == static_cast<int>(gguf::kNvfp4TilePack) || t.name == kPackGscaleName)
-                throw std::invalid_argument("qwen35: " + path + " is a converted NVFP4 pack; load it with --turbo-weights converted");
-        mark_fp4(opt, specs);
+        mark_fp4(P.opt, specs);
     }
     if (std::any_of(specs.begin(), specs.end(), [](const auto& t) { return t.fp4; }) && !cc::nvfp4_supported())
         throw std::invalid_argument("qwen35: NVFP4 weights require a matching native CUDA image for the current device");
@@ -2250,7 +2255,7 @@ std::uint64_t save_converted_pack(const std::string& path, const std::string& ou
     if (n4 == 0) throw std::runtime_error("save_converted_pack: no NVFP4-eligible tensor (the source must be the BF16 gguf)");
     if (!cc::nvfp4_supported())
         throw std::invalid_argument("save_converted_pack: NVFP4 conversion requires a matching native CUDA image");
-    outs.push_back({kPackGscaleName, {n4}, 0, n4 * 4, 0});
+    outs.push_back({gguf::kNvfp4TilePackMarker, {n4}, 0, n4 * 4, 0});
     gguf::PackWriter w(out_path, path, info, outs);
     std::ifstream in(path, std::ios::binary);
     if (!in) throw std::runtime_error("cannot open " + path);

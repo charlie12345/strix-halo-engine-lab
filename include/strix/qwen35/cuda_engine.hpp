@@ -24,6 +24,7 @@
 #include "strix/model_data/qwen3_8_27b.hpp"
 #include "strix/cuda_core/operand_cache_plan.hpp"
 #include "strix/qwen35/config.hpp"
+#include "strix/qwen35/cuda_weight_source.hpp"
 #include "strix/split_k_policy.hpp"
 #include "strix/qwen35/engine_types.hpp"
 #include "strix/spec/tree_window.hpp"
@@ -33,10 +34,6 @@ namespace strix::spec { class DraftRows; }
 namespace strix::qwen35 {
 
 enum class PackFormat : std::uint8_t { bf16, q8_0 };
-// TURBO weight source (owner requirement): off = exact pack as is; native = TURBO policy without weight change;
-// onfly = BF16 2-D weights rounded at load to NVFP4 (RTN per 16, kept only in VRAM). converted = the same NVFP4 bytes read from a pack written by save_converted_pack (no BF16 source,
-// no conversion; the pack decides which tensors are NVFP4, e.g. lm_head).
-enum class TurboWeights : std::uint8_t { off, native, onfly, converted };
 // Prefill arithmetic policy for CudaEngine::prefill (the large-M path). exact: dense on the large-M tensor-core GEMM with the decode
 // reduction order + decode attention in 32-row windows + sequential GDN: bitwise equal to forward_rows windows + commit.
 // flash: exact dense, causal flash attention (bf16 P, online softmax; FAST attention, differs from decode attention).

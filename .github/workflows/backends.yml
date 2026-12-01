@@ -92,7 +92,7 @@ jobs:
           - mode: INKLING
             arch: '120'
             native_fp4: '120a'
-            targets: strix-inkling2-mini-cuda strix-serve strix-k8c-mix-cuda-fixture strix-k10c-resident-embedding-fixture strix-mixlat-cuda-fixture strix-moer-cuda-fixture strix-transition-cuda-fixture strix-cuda-decode-transition-tests
+            targets: strix-inkling2-mini-cuda strix-serve strix-cuda-inkling2-mini-moe-test strix-k8c-mix-cuda-fixture strix-k10c-resident-embedding-fixture strix-mixlat-cuda-fixture strix-moer-cuda-fixture strix-transition-cuda-fixture strix-cuda-decode-transition-tests
     steps:
       - name: Install build tools
         run: |

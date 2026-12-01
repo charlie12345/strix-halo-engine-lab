@@ -107,6 +107,11 @@ struct ArmSelectorConfig {
     // Discard an arm's first measurements when estimating its warm rate. They still
     // count as work and debit the probe budget. 0 preserves the recorded policy.
     std::uint32_t warmup_passes = 0;
+    // A probe episode measures the probed arm drafting (Arbiter::set_probe on its drafter for the episode): its arbiter
+    // does not answer serial while a drafting window is legal, so a cold or barred arbiter cannot turn the episode into
+    // plain passes (the plain rate is the same for every arm) that also count as dry passes toward exit / retirement.
+    // false preserves the recorded policy (the model TOML's [drafter.policy] probe_drafts row turns it on).
+    bool probe_drafts = false;
 };
 
 struct ArmStats {
@@ -220,6 +225,7 @@ private:
         std::vector<Prices> prices;
     };
     void start_probe(std::size_t arm);
+    void set_probing(std::size_t arm);  // probing_ = arm (kNone: no episode), with ArmSelectorConfig::probe_drafts
     ArmSelectorConfig cfg_;
     std::vector<Arm> arms_;
     std::size_t active_ = 0, probing_ = kNone, base_ = 0;

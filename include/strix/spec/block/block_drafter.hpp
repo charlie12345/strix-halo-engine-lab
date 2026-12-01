@@ -282,6 +282,8 @@ public:
     // empty = linear). Keeps the copy stream and the chain in step (accept / accept_path) and drops unresolved copy
     // proposals; learns nothing (no acceptance, no wall) from a pass it did not draft.
     void follow(std::span<const std::uint32_t> emitted, std::span<const std::uint32_t> path = {});
+    // An ArmSelector probe episode of this arm (ArmSelectorConfig::probe_drafts, Arbiter::set_probe).
+    void set_probe(bool on) noexcept { arbiter_.set_probe(on); }
     [[nodiscard]] const Arbiter& arbiter() const { return arbiter_; }
     [[nodiscard]] const SpecStats& stats() const { return stats_; }
     [[nodiscard]] double now_ms() const;

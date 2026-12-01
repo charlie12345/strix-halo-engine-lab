@@ -81,7 +81,7 @@ void ArmSelector::retire(std::size_t arm) {
     if (a.retired) return;
     a.retired = true;
     ++retirements_;
-    if (probing_ == arm) probing_ = kNone;
+    if (probing_ == arm) set_probing(kNone);
     if (active_ == arm) active_ = base_;
     if (a.on_retired) a.on_retired();
 }
@@ -103,9 +103,18 @@ void ArmSelector::start_probe(std::size_t arm) {
     b.dry = 0;
     b.tok = b.ms = b.n = 0.0;  // the episode measures the arm afresh (its last rate may be another regime's)
     ++b.stats.probes;
-    probing_ = arm;
+    set_probing(arm);
     ep_n_ = 0;
     ep_net_ = 0.0;
+}
+
+void ArmSelector::set_probing(std::size_t arm) {
+    const auto mark = [&](bool on) {
+        if (cfg_.probe_drafts && probing_ != kNone && arms_[probing_].drafter) arms_[probing_].drafter->set_probe(on);
+    };
+    mark(false);
+    probing_ = arm;
+    mark(true);
 }
 
 std::size_t ArmSelector::begin_pass(std::uint64_t context, std::uint32_t rows) {
@@ -117,7 +126,7 @@ std::size_t ArmSelector::begin_pass(std::uint64_t context, std::uint32_t rows) {
     };
     if (probing_ != kNone) {
         if (room(probing_)) return probing_;
-        probing_ = kNone;  // the episode ends without a decision (its arm ran out of room)
+        set_probing(kNone);  // the episode ends without a decision (its arm ran out of room)
     }
     if (!room(active_)) {
         std::size_t j = 0;
@@ -206,7 +215,7 @@ void ArmSelector::end_pass(std::size_t arm, std::span<const std::uint32_t> emitt
     if (warm_sample) ++ep_n_;
     if (exit) {  // the probe ends as lost (its losses are in the ledger)
         leave();
-        probing_ = kNone;
+        set_probing(kNone);
         return;
     }
     const double a_pass = a.n > 0.0 ? a.ms / a.n : 0.0;
@@ -229,7 +238,7 @@ void ArmSelector::end_pass(std::size_t arm, std::span<const std::uint32_t> emitt
     } else {
         x.interval = std::min(x.interval * 2U, cfg_.probe_max);
     }
-    probing_ = kNone;
+    set_probing(kNone);
 }
 
 void ArmSelector::end_resident_pass(std::size_t arm, const ResidentArmRegime& regime, const ResidentArmWindow& window,

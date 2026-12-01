@@ -740,7 +740,9 @@ void run_serial_generation(const std::string& checkpoint, SerialGenerationOption
         } else {
             auto& built = arm_drafters;
             built.resize(arms.size());
-            spec::ArmSelector selector;
+            spec::ArmSelectorConfig selector_config;
+            selector_config.probe_drafts = family.speculation_probe_drafts;
+            spec::ArmSelector selector(std::move(selector_config));
             for (std::size_t a = 0; a < arms.size(); ++a) {
                 const auto& offered = arms[a];
                 arm_chain = offered.chain;

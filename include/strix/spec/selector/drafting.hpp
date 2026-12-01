@@ -266,6 +266,11 @@ public:
     void observe(const Outcome& outcome, std::span<const std::uint32_t> emitted);
     // The stream restarted elsewhere (new request / non-contiguous position): drop unresolved proposals.
     void reset_pending() { pending_.clear(); }
+    // An ArmSelector probe episode of this arm (ArmSelectorConfig::probe_drafts): while on, decide() does not answer
+    // serial when a drafting window is legal (neither the unmeasured plain row nor a retreat bar): the episode measures
+    // the arm drafting, not its arbiter's abstention (a serial pass is the target's plain rate, the same for every arm).
+    void set_probe(bool on) noexcept { probing_ = on; }
+    [[nodiscard]] bool probing() const noexcept { return probing_; }
     // ChanceWindow returns the configured cost. Adaptive interpolates between measured windows, never below a smaller
     // measured window. Adaptive seeded costs (learn_costs = false) add a fitted or fixed context cost.
     [[nodiscard]] double verify_ms(std::uint32_t rows, std::uint64_t context = 0) const;
@@ -344,6 +349,7 @@ private:
     std::uint32_t model_misses_ = 0, lookup_misses_ = 0;
     bool last_black_box_ = false;  // the last model decision used the drafter's measured rate (no retreat for it)
     bool lookup_barred_ = false;
+    bool probing_ = false;  // set_probe
     // ArbiterConfig::priced_exploration: priced ms of the observed passes, spent probe excess, and the last decision's
     // priced ms and probe excess (consumed by observe()).
     double run_ms_ = 0.0, probe_spent_ms_ = 0.0, decided_ms_ = 0.0, decided_excess_ms_ = 0.0;

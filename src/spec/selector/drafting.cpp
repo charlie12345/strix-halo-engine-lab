@@ -604,7 +604,7 @@ Decision Arbiter::decide(const StepInput& step) {
     // unseeded table prices it as the first measured window above it (a verify wall), so a losing drafter keeps
     // winning. One serial pass per context bin measures it. Engines that seed the plain row decide as before.
     if (const auto& plain = cost_[context_bin(input.context)];
-        config_.learn_costs && !(plain.weight[1] > 0.0) && !(plain.seed[1] > 0.0))
+        config_.learn_costs && !probing_ && !(plain.weight[1] > 0.0) && !(plain.seed[1] > 0.0))
         return Decision{Source::serial, 0, 1, false, 1.0, verify_ms(1, input.context), false};
     struct Arm { Decision d; double score = -1.0; };
     std::array<Arm, source_count> best{};
@@ -686,6 +686,10 @@ Decision Arbiter::decide(const StepInput& step) {
         best[pick].score < best[current].score * config_.switch_in)
         pick = current;
     if (pick == std::size_t(Source::model) && passes_ < model_barred_until_) pick = 0;
+    // A probe episode (set_probe) measures the arm drafting: its best legal drafting window instead of serial.
+    if (probing_ && pick == 0)
+        for (std::size_t s = 1; s < source_count; ++s)
+            if (best[s].score > 0.0 && (pick == 0 || best[s].score > best[pick].score)) pick = s;
     Decision d = best[pick].d;
     // ArbiterConfig::priced_exploration. Climb: the shallowest legal window above `base` that holds a depth below
     // frontier_evidence and could reach switch_in x the pick with every unmeasured deeper draft accepted (the tail

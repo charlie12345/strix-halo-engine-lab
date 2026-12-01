@@ -726,6 +726,54 @@ void test_plain_skip_schedule() {
     AS_CHECK(skip.defer() && !skip.defer(), "the next plain decision starts over");
 }
 
+// ArmSelectorConfig::probe_drafts: a probe episode measures the probed arm drafting. (1) A fresh learned arbiter answers
+// serial (its plain row is unmeasured); under set_probe it drafts, and answers serial only with no drafting window.
+// (2) The selector marks only the probed arm, for exactly its episode; without the row nothing is marked.
+void test_probe_drafts() {
+    const std::array<double, 3> draft_ms{5.0, 6.0, 7.0};
+    sp::StepInput in;
+    in.model_max_k = 3;
+    in.model_draft_ms = draft_ms;
+    in.remaining = 64;
+    in.max_rows = 8;
+    in.context = 100;
+    sp::Arbiter cold;
+    AS_CHECK(cold.decide(in).source == sp::Source::serial, "fresh arbiter: serial measures the plain row first");
+    sp::Arbiter probed;
+    probed.set_probe(true);
+    const auto d = probed.decide(in);
+    AS_CHECK(d.source == sp::Source::model && d.k >= 1 && d.rows == d.k + 1U, "probe: the arm drafts (source %d k %u)",
+             int(d.source), d.k);
+    probed.set_probe(false);
+    AS_CHECK(!probed.probing() && probed.decide(in).source == sp::Source::serial, "after the probe: recorded policy");
+    in.max_rows = 1;  // no drafting window is legal: serial even in a probe
+    probed.set_probe(true);
+    AS_CHECK(probed.decide(in).source == sp::Source::serial, "probe without a drafting window");
+
+    for (const bool on : {false, true}) {
+        sp::BlockConfig bc;
+        sp::BlockDrafter a0(bc), a1(bc);
+        sp::ArmSelectorConfig cfg;
+        cfg.probe_drafts = on;
+        sp::ArmSelector s(cfg);
+        s.add(a0, "a0");
+        s.add(a1, "a1");
+        const std::vector<std::uint32_t> two{1, 2}, one{3};
+        std::uint32_t probe_passes = 0;
+        bool ended = false;
+        for (std::uint32_t pass = 0; pass < 40 && !ended; ++pass) {
+            const auto arm = s.begin_pass(100 + pass, 8);
+            AS_CHECK(!a0.arbiter().probing(), "the active arm is never marked");
+            AS_CHECK(a1.arbiter().probing() == (on && arm == 1U), "probe mark (on %d arm %zu pass %u)", int(on), arm, pass);
+            if (arm == 1U) ++probe_passes;
+            s.end_pass(arm, arm == 1U ? std::span<const std::uint32_t>(one) : std::span<const std::uint32_t>(two), 50.0);
+            ended = probe_passes > 0U && arm == 0U;
+        }
+        AS_CHECK(probe_passes > 0U && ended, "one probe episode ran and ended (%u passes)", probe_passes);
+        AS_CHECK(!a1.arbiter().probing(), "the mark ends with the episode");
+    }
+}
+
 int main() {
     test_plain_skip_schedule();
     test_config_refused();
@@ -748,6 +796,7 @@ int main() {
     test_fast_exit();
     test_retirement();
     test_retired_follow();
+    test_probe_drafts();
     std::printf("strix-spec-arm-selector-tests PASS\n");
     return 0;
 }

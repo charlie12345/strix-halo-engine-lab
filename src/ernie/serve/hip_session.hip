@@ -34,7 +34,8 @@ struct LocalAssets {
 
     explicit LocalAssets(const Options& options)
         : rank(options.pair, {}, options.slots, true),
-          draft(rank, options.pair.draft_depth == 0U ? std::string("off") : std::string(pair::draft_mode(options.pair))),
+          draft(rank, options.pair.draft_depth == 0U ? std::string("off") : std::string(pair::draft_mode(options.pair)),
+                options.lane_speculation ? options.slots : 1U),
           settings(options.pair) {
         settings.draft = options.pair.draft_depth == 0U ? std::string("off") : std::string(pair::draft_mode(options.pair));
     }
@@ -45,8 +46,8 @@ class LocalResident : private LocalAssets, public pair::LocalSlots<device::HipRa
 public:
     explicit LocalResident(const Options& options)
         : LocalAssets(options),
-          pair::LocalSlots<device::HipRank>(rank, settings, options.slots, draft.hooks(),
-                                            options.prefix_reuse && !options.session_cli) {}
+          pair::LocalSlots<device::HipRank>(rank, settings, options.slots, {},
+                                            options.prefix_reuse && !options.session_cli, draft.slot_hooks()) {}
     [[nodiscard]] const std::string& mode() const { return settings.draft; }
     [[nodiscard]] double device_gib() { return double(rank.weights().device_bytes()) / 1073741824.0; }
 };
@@ -57,12 +58,15 @@ SessionAssets load_local_service(const Options& options) {
     auto slots = std::make_unique<LocalResident>(options);
     auto* const resident = slots.get();
     using Backend = sv::FixedKvCohort<LocalResident>;
-    auto backend = std::make_unique<Backend>(std::move(slots), context, pair::kServeRows, options.slots,
-                                             Backend::PrefillPolicy{}, pair::kServeRows);
-    backend->bind_lanes(std::make_unique<pair::PairDraft<LocalResident>>(*resident, resident->mode()));
+    const auto rows = pair::serve_verify_rows(options.slots);
+    auto backend = std::make_unique<Backend>(std::move(slots), context, rows, options.slots);
+    backend->bind_lanes(std::make_unique<pair::PairDraft<LocalResident>>(
+        *resident, resident->mode(), options.lane_speculation ? options.slots : 1U,
+        options.lane_speculation ? rows - options.slots : 0U));
     assets.leader.tokenizer = sv::load_ernie_tokenizer(tokenizer_path(options));
     assets.leader.backend = std::move(backend);
-    assets.leader.config = pair::cohort_config(context, resident->mode(), options.pair.draft_depth);
+    assets.leader.config = pair::cohort_config(context, resident->mode(), options.pair.draft_depth,
+                                               options.slots, options.lane_speculation);
     auto& config = assets.leader.config;
     config.prompt_group = sv::PrefillGroupPolicy::from_env([](const char* name) {
         const char* value = envcfg::text(name);
@@ -100,8 +104,9 @@ public:
           settings_(options.pair),
           mode_(settings_.draft_depth == 0U ? std::string("off") : std::string(pair::draft_mode(settings_))),
           lanes_(options.slots), payload_(*link_), round_(options.slots, settings_.context),
-          grouped_(options.pair_decode_batch) {
-        pair::agree_cohort(*link_, 0U, options.slots, settings_.context, grouped_);
+          grouped_(options.pair_decode_batch), drafted_rounds_(options.lane_speculation) {
+        if (drafted_rounds_) windows_.configure(options.slots, settings_.context, max_mixed_rows());
+        pair::agree_cohort(*link_, 0U, options.slots, settings_.context, grouped_, drafted_rounds_);
     }
     ~ResidentSlots() {
         if (!failed_) {
@@ -119,7 +124,18 @@ public:
         const auto& slot = lanes_.at(lane).slot;
         return slot ? slot->max_slot_window(lane) : pair::kVerifyRows;
     }
-    [[nodiscard]] bool model_ready() const { return lanes_.front().slot && lanes_.front().slot->model_ready(); }
+    [[nodiscard]] bool model_ready(std::uint32_t lane) const {
+        const auto& slot = lanes_.at(lane).slot;
+        return slot && slot->model_ready();
+    }
+    [[nodiscard]] std::uint32_t max_mixed_rows() const {
+        return drafted_rounds_ ? pair::serve_verify_rows(static_cast<std::uint32_t>(lanes_.size())) : 0U;
+    }
+    [[nodiscard]] bool mixed_slot_scores_supported() const { return drafted_rounds_; }
+    [[nodiscard]] sv::CohortVerifyWork mixed_slot_work() const {
+        const auto rows = windows_.planned_rows();
+        return {.physical_rows = rows, .passes = 1U, .max_pass_rows = rows};
+    }
     [[nodiscard]] bool final_logits_supported() const { return true; }
     // Per-request score policy (--greedy-id-only): one trait word, 0 = ids only, 1 = full scores; none = full scores.
     void bind_slot(std::uint32_t lane, std::uint64_t, std::span<const std::uint32_t> traits) {
@@ -145,7 +161,7 @@ public:
         entry.request.max_tokens = settings_.context;
         entry.request.final_logits = entry.final_logits;
         entry.slot.emplace(rank_, *link_, entry.request,
-                           lane == 0U && (mode_ == "auto" || mode_ == dspark_declaration.id), lane);
+                           (lane == 0U || drafted_rounds_) && (mode_ == "auto" || mode_ == dspark_declaration.id), lane);
         score_lanes_.assign(1U, lane);
         return entry.slot->prefill_slot_first(lane, prompt, first);
     }
@@ -157,6 +173,31 @@ public:
     void commit_slot_window(std::uint32_t lane, std::span<const std::uint32_t> ids, std::uint32_t keep) {
         rank_.select_slot(lane);
         lanes_.at(lane).slot.value().commit_slot_window(lane, ids, keep);
+    }
+    void stage_slot_rows(std::span<const session::SlotRows> groups, std::span<const std::uint32_t> ids,
+                         std::span<std::uint32_t> top, bool = false) {
+        if (failed_ || !drafted_rounds_) throw std::logic_error("ernie pair: grouped verify is unavailable");
+        try {
+            pair::lead_group_verify(rank_, *link_, payload_, windows_, groups, ids, top,
+                                    [&](std::uint32_t lane) -> Slot& { return lanes_.at(lane).slot.value(); });
+            score_lanes_.assign(ids.size(), 0U);
+            for (const auto& group : windows_.pending())
+                score_lanes_[group.row0 + group.rows - 1U] = group.slot;
+        } catch (...) {
+            abort();
+            throw;
+        }
+    }
+    void commit_slot_rows(std::span<const session::SlotRows>, std::span<const std::uint32_t>,
+                          std::span<const std::uint32_t> keep) {
+        if (failed_) return;
+        try {
+            pair::lead_group_commit(rank_, *link_, windows_, keep,
+                                    [&](std::uint32_t lane) -> Slot& { return lanes_.at(lane).slot.value(); });
+        } catch (...) {
+            abort();
+            throw;
+        }
     }
     void decode_slots(std::span<const std::uint32_t> lanes, std::span<const std::uint32_t> ids,
                       std::span<std::uint32_t> top) {
@@ -186,11 +227,11 @@ public:
         if (slot && !failed_) slot->release_slot(lane);
         slot.reset();
     }
-    void set_live(bool live) {
-        if (auto& slot = lanes_.front().slot) slot->set_live(live);
+    void set_live(std::uint32_t lane, bool live) {
+        if (auto& slot = lanes_.at(lane).slot) slot->set_live(live);
     }
-    void propose(std::uint32_t anchor, std::uint32_t depth, std::vector<std::uint32_t>& out) {
-        lanes_.front().slot.value().propose(anchor, depth, out);
+    void propose(std::uint32_t lane, std::uint32_t anchor, std::uint32_t depth, std::vector<std::uint32_t>& out) {
+        lanes_.at(lane).slot.value().propose(anchor, depth, out);
     }
     void abort() {
         if (failed_) return;
@@ -213,8 +254,9 @@ private:
     std::vector<std::uint32_t> score_lanes_;
     ::strix::pair::layers::CohortLayers payload_;
     ::strix::pair::layers::LayerDecodeRound round_;
+    session::SlotBook windows_;
     sv::CohortVerifyWork decode_work_;
-    bool grouped_;
+    bool grouped_, drafted_rounds_;
     bool lane_overlap_ = envcfg::flag("STRIX_PAIR_LANE_OVERLAP", true);
     unsigned chats_ = 0;
     bool failed_ = false;
@@ -229,16 +271,19 @@ SessionAssets load_hip_service(const Options& options, const TokenSamplerOptions
         assets.follow = [options] {
             device::HipRank rank(options.pair, {}, options.slots);
             device::DsparkBinding draft(rank, options.pair.draft_depth == 0U ? std::string("off")
-                                                                             : std::string(pair::draft_mode(options.pair)));
+                                                                             : std::string(pair::draft_mode(options.pair)),
+                                        options.lane_speculation ? options.slots : 1U);
             auto link = ::strix::pair::open_link(1U, "ERNIE", options.pair.port);
-            pair::agree_cohort(*link, 1U, options.slots, options.pair.context, options.pair_decode_batch);
+            pair::agree_cohort(*link, 1U, options.slots, options.pair.context,
+                               options.pair_decode_batch, options.lane_speculation);
             std::printf("ernie rank 1 ready layers [%u, %u) device GiB=%.2f\n", rank.first(), rank.last(),
                         double(rank.weights().device_bytes()) / 1073741824.0);
             std::fflush(stdout);
             std::uint64_t steps = 0;
             try {
-                steps = pair::follow_cohort(rank, *link, options.slots, draft.hooks(), options.pair.context,
-                                            options.pair_decode_batch);
+                const auto slot_drafts = draft.slot_hooks();
+                steps = pair::follow_cohort(rank, *link, options.slots, {}, options.pair.context,
+                                            options.pair_decode_batch, options.lane_speculation, slot_drafts);
             } catch (...) {
                 link->abort("ernie follower cohort stopped");
                 throw;
@@ -251,12 +296,16 @@ SessionAssets load_hip_service(const Options& options, const TokenSamplerOptions
     const auto context = std::min(options.pair.context, pair::kContextMax);
     auto slot = std::make_unique<ResidentSlots>(options);
     auto* const resident = slot.get();
-    auto backend = std::make_unique<sv::FixedKvCohort<ResidentSlots>>(std::move(slot), context, pair::kVerifyRows,
-        options.slots, sv::FixedKvCohort<ResidentSlots>::PrefillPolicy{}, std::max(pair::kVerifyRows, options.slots));
-    backend->bind_lanes(std::make_unique<pair::PairDraft<ResidentSlots>>(*resident, resident->mode()));
+    const auto rows = options.lane_speculation ? pair::serve_verify_rows(options.slots) : pair::kVerifyRows;
+    auto backend = std::make_unique<sv::FixedKvCohort<ResidentSlots>>(std::move(slot), context, rows,
+        options.slots, sv::FixedKvCohort<ResidentSlots>::PrefillPolicy{}, std::max(rows, options.slots));
+    backend->bind_lanes(std::make_unique<pair::PairDraft<ResidentSlots>>(
+        *resident, resident->mode(), options.lane_speculation ? options.slots : 1U,
+        options.lane_speculation ? rows - options.slots : 0U));
     assets.leader.tokenizer = sv::load_ernie_tokenizer(tokenizer_path(options));
     assets.leader.backend = std::move(backend);
-    assets.leader.config = pair::cohort_config(context, resident->mode(), options.pair.draft_depth);
+    assets.leader.config = pair::cohort_config(context, resident->mode(), options.pair.draft_depth,
+                                               options.slots, options.lane_speculation);
     assets.leader.config.trace_steps = envcfg::flag("STRIX_COHORT_TRACE_STEPS", false);
     if (options.pair_decode_batch) assets.leader.arrival_gather = sv::CohortSessionHooks::kArrivalGather;
     assets.leader.abort = [resident] { resident->abort(); };

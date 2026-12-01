@@ -123,6 +123,7 @@ CohortOwner::CohortOwner(LeaderAssets& assets)
 
 Options parse_options(std::span<const std::string> arguments) {
     Options o;
+    o.lane_speculation = envcfg::flag("STRIX_ERNIE_LANE_SPEC", false);
     std::vector<std::string> args(arguments.begin(), arguments.end());
     pair::resolve_profile(args, o.pair);
     for (std::size_t i = 0; i < args.size(); ++i) {
@@ -177,7 +178,8 @@ Options parse_options(std::span<const std::string> arguments) {
             if (text.empty() || ec != std::errc{} || ptr != end || n == 0U)
                 throw std::invalid_argument(a + " needs a positive integer, got '" + text + "'");
             if (a == "--slots") {
-                if (n > kCohortSlots) throw std::invalid_argument("--slots must be 1.." + std::to_string(kCohortSlots));
+                const auto max_slots = o.lane_speculation ? pair::kServeSlots : kCohortSlots;
+                if (n > max_slots) throw std::invalid_argument("--slots must be 1.." + std::to_string(max_slots));
                 o.slots = n;
                 o.slots_given = true;
             } else {
@@ -255,6 +257,8 @@ sv::Json effective_config(const Options& options) {
                                   std::to_string(pair::kContextMax) + "): both ranks size their attention caches by it at "
                                   "load; a prompt of this many tokens or more is refused as context"));
     limits.set("rows_per_window", sv::Json(std::uint64_t{pair::kMaxRows}));
+    limits.set("verify_round_rows", sv::Json(std::uint64_t{options.lane_speculation ? pair::serve_verify_rows(options.slots)
+                                                                                  : pair::kVerifyRows}));
 
     auto request = sv::Json::object();
     auto sampling = sv::Json::object();
@@ -277,16 +281,19 @@ sv::Json effective_config(const Options& options) {
     if (options.world == 1U) {
         lever("http_slots", "shared CohortSession on one resident rank with independent KV histories and grouped forward rounds");
         lever("prefix_cache", "the shared lane home can retain aligned prompt and reply inputs in their resident slots");
-        lever("schedule", "pair::cohort_config: model draft on slot zero with the same draft limit as the native rank");
+        lever("schedule", options.lane_speculation ? "shared cost policy for drafts on every live slot" :
+              "pair::cohort_config: model draft on slot zero with the same draft limit as the native rank");
     } else {
         lever("http_slots", options.pair_decode_batch ? "shared CohortSession over packed pair decode rounds"
             : "shared CohortSession over resident pair lanes, one physical decode row per pass");
         lever("per-request reset", "attention caches restart at position 0 for every request; nothing is carried between requests");
-        lever("schedule", "pair::cohort_config: whole prompt in one pipeline call and the same draft limit as the native rank");
+        lever("schedule", options.lane_speculation ? "negotiated grouped verify with independent prefixes" :
+              "pair::cohort_config: whole prompt in one pipeline call and the same draft limit as the native rank");
     }
 
     auto out = sv::Json::object();
     out.set("family", sv::Json(kFamily));
+    out.set("lane_speculation", sv::Json(options.lane_speculation));
     out.set("product_profile", sv::parse_json(pair::profile_json(options.pair)));
     out.set("values", std::move(values));
     out.set("limits", std::move(limits));
@@ -306,8 +313,11 @@ void bind_api(sv::ApiConfig& config, const Options& options, std::shared_ptr<con
     if (!options.model_id.empty()) config.model_id = options.model_id;
     config.default_max_tokens = options.max_tokens;
     config.strict_context_limit = true;
-    config.capabilities_extra = [batch = options.pair_decode_batch, slots = options.slots, world = options.world](sv::Json& out) {
+    config.capabilities_extra = [batch = options.pair_decode_batch, slots = options.slots, world = options.world,
+                                 lane_spec = options.lane_speculation](sv::Json& out) {
         out.set("pair_decode_batch", sv::Json(batch));
+        if (lane_spec)
+            out.set("verify_round_rows", sv::Json(std::uint64_t{pair::serve_verify_rows(slots)}));
         out.set("decode_batch_max_lanes", sv::Json(std::uint64_t{world == 1U || batch ? slots : 1U}));
     };
 }
@@ -330,6 +340,7 @@ const char* usage() {
            "  --max-tokens N            default reply cap (default 64)\n"
            "  --prompt-u32 FILE         run one greedy request using this server's route and exit\n"
            "  --slots N                 resident pair lanes (1..8, auto: 8 through 16K context, else 1); match both ranks\n"
+           "  STRIX_ERNIE_LANE_SPEC=1   up to 32 slots with grouped verification on one node or both ranks\n"
            "  --pair-decode-batch on|off  pack decode rows into one forward per rank, match both ranks (default off)\n"
            "  --profile exact|fast|turbo fast is the default\n"
            "  --prefill-window ROWS     fixed width fallback, 2048 by default\n"

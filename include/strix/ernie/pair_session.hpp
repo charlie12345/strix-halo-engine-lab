@@ -54,6 +54,11 @@ inline constexpr std::uint32_t kRequestProtocol = 0x32524345U;
 static_assert(sizeof(RequestHeader) == 24);
 inline constexpr std::uint32_t kSample = 1U, kSpeculate = 2U, kModel = 4U;
 inline constexpr auto kVerifyRows = dspark_declaration.max_k + 1U;
+inline constexpr std::uint32_t kLegacyServeSlots = 16U;
+inline constexpr std::uint32_t kServeSlots = 32U;
+[[nodiscard]] constexpr std::uint32_t serve_verify_rows(std::uint32_t slots) {
+    return std::max(kLegacyServeSlots, slots) + kVerifyRows - 1U;
+}
 static_assert(std::size(draft_data::drafter::policy::verify_prior_ms) == kVerifyRows);
 inline constexpr auto kPoolRows = model::narrow<std::uint32_t>(draft_data::attention::compress_ratios[0]);
 
@@ -74,7 +79,7 @@ static_assert(sizeof(WindowCommand) == 12);
 
 // The HTTP pair can interleave requests at window/commit boundaries. Both ranks are
 // started together with the same slot plan. The native CLI keeps the original wire.
-enum class CohortOp : std::uint32_t { open = 0x33435245U, window, done, decode_round };
+enum class CohortOp : std::uint32_t { open = 0x33435245U, window, done, decode_round, verify_round, commit_round };
 struct CohortCommand {
     CohortOp op;
     std::uint32_t lane;  // slot ID, or number of slots for decode_round
@@ -296,9 +301,13 @@ using ::strix::pair::layers::send_value;
 // Both peers must allocate the same number of histories and enforce the same
 // context ceiling. Check the plan before either peer accepts a prompt.
 template <class Link>
-void agree_cohort(Link& link, unsigned rank, std::uint32_t slots, std::uint32_t context, bool grouped = false) {
+void agree_cohort(Link& link, unsigned rank, std::uint32_t slots, std::uint32_t context,
+                  bool grouped = false, bool drafted_rounds = false) {
     constexpr auto packed_protocol = 0x34524345U;
-    const std::array local{grouped ? packed_protocol : kRequestProtocol, slots, context};
+    constexpr auto drafted_protocol = 0x35524345U;
+    const auto protocol = drafted_rounds ? drafted_protocol + (grouped ? 0x01000000U : 0U)
+                                         : grouped ? packed_protocol : kRequestProtocol;
+    const std::array local{protocol, slots, context};
     std::array<std::uint32_t, 3> peer{};
     if (rank == 0U) {
         send_value(link, local);
@@ -542,7 +551,13 @@ std::uint64_t follow_windows(Device& device, Link& link, const RequestHeader& re
 // each listed lane, in one packed forward with independent positions.
 template <class Device, class Link>
 std::uint64_t follow_cohort(Device& device, Link& link, std::uint32_t slots, const FollowerDraft& draft = {},
-                            std::uint32_t context = kContextLimit, bool grouped = false) {
+                            std::uint32_t context = kContextLimit, bool grouped = false,
+                            bool drafted_rounds = false, std::span<const FollowerDraft> slot_drafts = {}) {
+    const FollowerDraft empty;
+    const auto draft_for = [&](std::uint32_t lane) -> const FollowerDraft& {
+        if (lane < slot_drafts.size()) return slot_drafts[lane];
+        return lane == 0U && slot_drafts.empty() ? draft : empty;
+    };
     std::vector<std::optional<FollowerWindowState>> lanes(slots);
     std::vector<float> seam(std::size_t{kVerifyRows} * kFlatFloats), logits;
     std::vector<std::uint32_t> prompt;
@@ -551,6 +566,10 @@ std::uint64_t follow_cohort(Device& device, Link& link, std::uint32_t slots, con
     std::vector<float> packed;
     ServeReply reply;
     ::strix::pair::layers::LayerDecodeRound round(slots, context);
+    session::SlotBook windows;
+    if (drafted_rounds) windows.configure(slots, context, serve_verify_rows(slots));
+    std::vector<session::SlotRows> extents;
+    std::vector<std::uint32_t> keep;
     const bool verified = [&] {
         if constexpr (requires { link.verifies_delivery(); }) return link.verifies_delivery();
         return false;
@@ -560,7 +579,60 @@ std::uint64_t follow_cohort(Device& device, Link& link, std::uint32_t slots, con
     for (;;) {
         CohortCommand command{};
         receive_value(link, command);
+        if (!windows.pending().empty()) {
+            if (command.op != CohortOp::commit_round || command.lane != windows.pending().size())
+                throw std::runtime_error("ernie pair: expected commit for grouped verify");
+            keep.resize(command.lane);
+            link.receive(std::as_writable_bytes(std::span(keep)));
+            windows.check_accept(keep);
+            for (std::size_t i = 0; i < keep.size(); ++i) {
+                const auto& group = windows.pending()[i];
+                auto& state = *lanes[group.slot];
+                if (keep[i] < group.rows) {
+                    device.select_slot(group.slot);
+                    device.rewind(group.pos0 + keep[i]);
+                }
+                if (state.live) draft_for(group.slot).keep(group.pos0, keep[i]);
+                state.position += keep[i];
+            }
+            windows.commit(keep);
+            continue;
+        }
         if (command.op == CohortOp::done) return steps;
+        if (command.op == CohortOp::verify_round) {
+            if (!drafted_rounds || command.lane == 0U || command.lane > slots)
+                throw std::runtime_error("ernie pair: invalid grouped verify width");
+            if constexpr (requires(std::span<const session::SlotBook::Group> plan) {
+                device.follow_group(plan, groups, packed, reply);
+            }) {
+                extents.resize(command.lane);
+                link.receive(std::as_writable_bytes(std::span(extents)));
+                groups.clear();
+                for (const auto& extent : extents) {
+                    if (extent.slot >= slots || !lanes[extent.slot])
+                        throw std::runtime_error("ernie pair: verify for unopened lane");
+                    const auto& state = *lanes[extent.slot];
+                    const auto end = state.request.rows + state.request.tokens - 1U;
+                    if (state.staged || state.position >= end || extent.rows > verify_room(state.position) ||
+                        extent.rows > end - state.position)
+                        throw std::runtime_error("ernie pair: grouped verify exceeds lane frontier");
+                    windows.set_committed(extent.slot, state.position);
+                    groups.push_back({extent, (state.request.flags & kSample) != 0U});
+                }
+                const auto& plan = windows.plan(extents);
+                packed.resize(std::size_t{windows.planned_rows()} * kFlatFloats);
+                payload.receive(std::as_writable_bytes(std::span(packed)));
+                device.follow_group(plan, groups, packed, reply);
+                if (reply.ids.size() != windows.planned_rows())
+                    throw std::logic_error("ernie pair: wrong grouped verify pick count");
+                windows.finish(false);
+                payload.send(std::as_bytes(std::span(reply.ids)));
+                for (std::size_t i = 0; i < groups.size(); ++i)
+                    if (groups[i].scores != 0U) send_scores(link, reply.scores.at(i));
+                continue;
+            }
+            throw std::runtime_error("ernie pair: follower has no grouped verify");
+        }
         if (command.op == CohortOp::decode_round) {
             if (!grouped) throw std::runtime_error("ernie pair: grouped decode was not negotiated");
             if constexpr (requires(std::span<const session::SlotBook::Group> plan) {
@@ -586,7 +658,7 @@ std::uint64_t follow_cohort(Device& device, Link& link, std::uint32_t slots, con
                     throw std::logic_error("ernie pair: wrong decode round pick count");
                 for (const auto lane : members) {
                     auto& state = *lanes[lane];
-                    if (state.live) draft.keep(state.position, 1U);
+                    if (state.live) draft_for(lane).keep(state.position, 1U);
                     ++state.position;
                 }
                 payload.send(std::as_bytes(std::span(reply.ids)));
@@ -598,27 +670,28 @@ std::uint64_t follow_cohort(Device& device, Link& link, std::uint32_t slots, con
         }
         if (command.lane >= lanes.size()) throw std::runtime_error("ernie pair: invalid cohort lane");
         auto& lane = lanes[command.lane];
+        const auto& lane_draft = draft_for(command.lane);
         device.select_slot(command.lane);
         if (command.op == CohortOp::open && !lane) {
             RequestHeader h{};
             receive_value(link, h);
             check_request(h);
-            if (!(h.flags & kSpeculate) || (command.lane != 0U && (h.flags & kModel)))
+            if (!(h.flags & kSpeculate) || (!drafted_rounds && command.lane != 0U && (h.flags & kModel)))
                 throw std::runtime_error("ernie pair: invalid cohort request");
             prompt.resize(h.rows);
             link.receive(std::as_writable_bytes(std::span(prompt)));
             device.reset();
-            const bool model = (h.flags & kModel) != 0U && draft.start && draft.start(h.rows);
+            const bool model = (h.flags & kModel) != 0U && lane_draft.start && lane_draft.start(h.rows);
             (void)prefill_prompt(device, link, 1U, std::span<const std::uint32_t>(prompt), h.window, h.chat);
-            if (model) draft.keep(0U, h.rows);
+            if (model) lane_draft.keep(0U, h.rows);
             lane.emplace(FollowerWindowState{h, h.rows, model});
             announce_window(device, link, *lane);
         } else if (command.op == CohortOp::window && lane) {
             WindowCommand window{};
             receive_value(link, window);
-            if (follow_window(device, link, *lane, draft, window, seam, logits)) {
+            if (follow_window(device, link, *lane, lane_draft, window, seam, logits)) {
                 steps += lane->position - lane->request.rows + 1U;
-                if (lane->model) (void)draft.start(0U);
+                if (lane->model) (void)lane_draft.start(0U);
                 lane.reset();
             }
         } else {

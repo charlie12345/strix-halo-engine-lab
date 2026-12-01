@@ -50,7 +50,8 @@ public:
     // Fills row[0..4096) with the BF16 embedding row of the token (already BF16-valued floats).
     using Embedder = std::function<void(std::uint32_t id, std::span<float> row)>;
 
-    DsparkDevice(Weights& w, Embedder embed, unsigned positions, std::uint32_t fill_token, hipStream_t stream)
+    DsparkDevice(Weights& w, Embedder embed, unsigned positions, std::uint32_t fill_token, hipStream_t stream,
+                 unsigned slots = 1U)
         : embed_(std::move(embed)), fill_token_(fill_token), positions_(positions), s_(stream),
           proj_(&w.matrix("model.mtp.feature_projection.weight")), feature_gain_(gain_bits(w, "model.mtp.feature_norm.weight")),
           head_fn_(fn_rows(w, "model.mtp.mhc_contract.hc_head_fn", kStreams)),
@@ -65,7 +66,7 @@ public:
             // layer 1 selects the HCA shape; the tensors are the drafter block's, RoPE is plain interleaved at theta 8M;
             // no compressor: the key list is the sliding window alone (dspark_declaration kv = own_ring of the window)
             attention_.push_back(std::make_unique<AttentionLayer>(w, 1U, positions, p, 8.0e6, nullptr,
-                                                                  AttentionLayer::History::window_only));
+                                                                  AttentionLayer::History::window_only, slots));
         }
         w.host().read("model.lm_head.multimax_ranges", hinges_.thresholds);
         w.host().read("model.lm_head.multimax_ts", hinges_.gains);
@@ -88,7 +89,7 @@ public:
         bias_ = dev<float>(vocab_);
         scores_ = dev<float>(vocab_);
         e_ = dev<float>(kRank);
-        taps_ = dev<float>(std::size_t{kTapRing} * kTapWidth);
+        taps_ = dev<float>(std::size_t{slots} * kTapRing * kTapWidth);
         greedy_ = std::make_unique<core::ResidentGreedy>(1U, vocab_);
         f_ = dev<float>(std::size_t{kContextChunk} * kHidden);
         f_norm_ = dev<float>(std::size_t{kContextChunk} * kHidden);
@@ -108,27 +109,32 @@ public:
         return bytes;
     }
     [[nodiscard]] unsigned vocab() const { return vocab_; }
+    void select_slot(unsigned slot) {
+        for (auto& layer : attention_) layer->select_slot(slot);
+        active_slot_ = slot;
+    }
 
     // Tap layer `tap` (index into dspark_taps) of target rows at positions [first, first+rows): block = their stream
     // rows [rows][4][4096] on the device; written into the ring slots (two launches when the ring wraps).
-    void write_taps(unsigned tap, const float* block, unsigned rows, unsigned first) {
+    void write_taps(unsigned tap, const float* block, unsigned rows, unsigned first, unsigned lane = 0U) {
         if (tap >= dspark_taps.size() || rows > kTapRing / 2U || std::uint64_t{first} + rows > positions_)
             throw std::invalid_argument("ERNIE dspark: tap rows outside the slots");
         for (unsigned done = 0; done < rows;) {
             const unsigned slot = (first + done) % kTapRing, n = std::min(rows - done, kTapRing - slot);
             check(::strix::dspark::taps::enqueue_stream_mean_bf16<kStreams>(
                       block + std::size_t{done} * kFlat, n, kHidden,
-                      taps_ + std::size_t{slot} * kTapWidth + std::size_t{tap} * kHidden, kTapWidth, s_),
+                      tap_rows(lane, slot) + std::size_t{tap} * kHidden, kTapWidth, s_),
                   "dspark tap mean");
             done += n;
         }
     }
 
     // Diagnostic (STRIX_ERNIE_DSPARK_HOST_TAPS=1): host-computed taps [rows][4096] of tap layer `tap` into the slots.
-    void upload_taps(unsigned tap, std::span<const float> host, unsigned rows, unsigned first) {
+    void upload_taps(unsigned tap, std::span<const float> host, unsigned rows, unsigned first,
+                     unsigned lane = 0U) {
         for (unsigned done = 0; done < rows;) {
             const unsigned slot = (first + done) % kTapRing, n = std::min(rows - done, kTapRing - slot);
-            check(hipMemcpy2DAsync(taps_ + std::size_t{slot} * kTapWidth + std::size_t{tap} * kHidden,
+            check(hipMemcpy2DAsync(tap_rows(lane, slot) + std::size_t{tap} * kHidden,
                                    kTapWidth * sizeof(float), host.data() + std::size_t{done} * kHidden,
                                    kHidden * sizeof(float), kHidden * sizeof(float), n, hipMemcpyHostToDevice, s_),
                   "dspark host taps upload");
@@ -143,7 +149,7 @@ public:
         for (unsigned done = 0; done < rows;) {
             const unsigned slot = (first + done) % kTapRing;
             const unsigned n = std::min({kContextChunk, rows - done, kTapRing - slot});
-            check(linear<true>(*proj_, taps_ + std::size_t{slot} * kTapWidth, f_, n, s_), "dspark feature projection");
+            check(linear<true>(*proj_, tap_rows(active_slot_, slot), f_, n, s_), "dspark feature projection");
             const norm::Bf16RmsRows rms{f_, feature_gain_, f_norm_, n, kHidden, kHidden, kHidden};
             check(norm::enqueue_rms_bf16_rows(rms, kHcEps, norm::RmsRowsReduction::parallel, s_), "dspark feature norm");
             for (auto& a : attention_) check(a->context_rows(f_norm_, n, first + done, s_), "dspark context rows");
@@ -212,6 +218,10 @@ private:
         return fill_;
     }
 
+    float* tap_rows(unsigned lane, unsigned slot) {
+        return taps_ + (std::size_t{lane} * kTapRing + slot) * kTapWidth;
+    }
+
     Embedder embed_;
     std::uint32_t fill_token_;
     unsigned positions_;
@@ -229,6 +239,7 @@ private:
     std::vector<std::unique_ptr<FfnLayer>> ffn_;
     core::LinearQuadraticHinges hinges_{};
     unsigned vocab_ = 0;
+    unsigned active_slot_ = 0;
     std::vector<float> w1t_, stage_, fill_;
     std::unique_ptr<core::ResidentGreedy> greedy_;  // the shared device argmax of select()
     Mix* fp_mix_ = nullptr;

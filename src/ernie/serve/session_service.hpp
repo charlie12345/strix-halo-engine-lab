@@ -42,6 +42,7 @@ struct Options {
     bool max_tokens_given = false;
     std::uint32_t slots = kCohortSlots;
     bool slots_given = false;
+    bool lane_speculation = false;
     bool pair_decode_batch = false;        // explicit pending device identity and throughput receipts
     bool print_effective_config = false;    // --print-effective-config
     bool help = false;                      // --help

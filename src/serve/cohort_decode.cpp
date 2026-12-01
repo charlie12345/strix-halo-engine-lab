@@ -7,6 +7,7 @@
 #include "strix/env_flags.hpp"
 #include "strix/serve/job_sampling.hpp"
 #include "strix/serve/lane_speculation.hpp"
+#include "strix/serve/proposal_depth.hpp"
 #include "strix/spec/lane/propose_round.hpp"
 
 #include "strix/serve/short_first.hpp"
@@ -263,6 +264,7 @@ struct CohortDecoder::Lane {
     std::uint64_t spec_steps = 0, spec_suspends = 0, spec_resumes = 0;  // this request's (CohortResult::lane_speculation)
     std::uint64_t resident_draft_steps = 0U;
     std::vector<double> tried, kept;  // kept histogram per draft row index: rows the target verified / kept
+    std::uint32_t last_draft_depth = 0U;
     std::uint64_t prompt_start = 0;   // prompt rows restored at admission (a group member starts from 0 only)
     bool decoded = false;             // a decode pass ran since the prompt finished (burst follow-up group rule)
     bool whole = false;               // the backend's prefill reads the whole prompt and emits the first id
@@ -391,6 +393,8 @@ struct CohortDecoder::StepScratch {
     std::vector<CohortSampleWindow> sample_windows;
     std::vector<std::uint32_t> sampled_windows, commit_terminal;
     std::vector<std::uint32_t> rooms, bounded_rooms;       // each decoding lane's draft room this round
+    std::vector<ProposalDepthLane> proposal_depth_lanes;
+    ProposalDepthPlanner proposal_depth;
     // Exact decoding width, context band, verify budgets and depth limit.
     std::map<std::tuple<std::size_t, std::size_t, std::uint32_t, std::uint32_t, std::uint32_t>, spec::RoundDepth> draft_depths;
     std::vector<std::uint32_t> round_emitted;  // round arms: one entry per id the round emitted
@@ -486,6 +490,7 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config) : back
         config_.uniform_verify_windows ? 1U : 0U, 0U, 1U);
     config_.uniform_verify_windows = uniform_verify != 0U && backend_.max_batch_verify_rows() > 1U;
     config_.adaptive_draft_depth = envcfg::flag("STRIX_SERVE_ADAPTIVE_DRAFT_DEPTH", config_.adaptive_draft_depth);
+    config_.dynamic_draft_depth = dynamic_draft_depth_enabled(config_.dynamic_draft_depth);
     config_.device_greedy_prefix = envcfg::flag("STRIX_SERVE_DEVICE_GREEDY_PREFIX", config_.device_greedy_prefix);
     lanes_.resize(n);
     step_scratch_ = std::make_unique<StepScratch>(n, backend_.supports_decode_overlap());
@@ -1873,7 +1878,19 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     }
     const bool cap_round_proposals = drafts_on_device && backend_.proposes_in_round() &&
         (price_mixed || (co_forward && config_.unified_token_budget));
-    if (adaptive || batch_speculate || cap_round_proposals) {
+    const bool dynamic_depth = config_.dynamic_draft_depth && !uniform && draft_cap != 0U &&
+        !config_.verify_first_device_draft && backend_.max_batch_verify_rows() > 1U &&
+        (drafts_on_device || block_offers) &&
+        std::ranges::all_of(run, [](const Lane* lane) { return !lane->sampler || lane->sampler->coupled(); });
+    const auto base_row_cost = fitted_cost(sums_, config_, width);
+    if (dynamic_depth) {
+        auto& lanes = round.proposal_depth_lanes;
+        lanes.clear();
+        for (const Lane* lane : run) lanes.push_back({lane->tried, lane->kept, lane->last_draft_depth});
+        auto cost = base_row_cost;
+        if (mixed_costs) cost.measured_verify_ms = mixed_costs->verify_ms;
+        round.proposal_depth.plan(rooms, lanes, spare, decode_passes_, cost, config_.accept_prior, config_.accept_weight);
+    } else if (adaptive || batch_speculate || cap_round_proposals) {
         spec::cap_round_proposal_rooms(rooms, round.bounded_rooms, spare, decode_passes_ % n);
     }
     if (drafts_on_device) {
@@ -2007,12 +2024,12 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         demands[k].remaining_tokens = static_cast<std::uint32_t>(left);
         demands[k].min_rows = 1;
         demands[k].max_rows = 1U + static_cast<std::uint32_t>(drafts.size());
-        if (adaptive) demands[k].min_rows = demands[k].max_rows;
+        if (adaptive || dynamic_depth) demands[k].min_rows = demands[k].max_rows;
         demands[k].accept = accept;
         demands[k].waited_ms = l.waited_ms;
     }
     // Draft premium gate (RoundRegime::plain_ms / drafted_ms; STRIX_SERVE_DRAFT_PREMIUM=0 is the off switch).
-    if (!price_mixed && regime != nullptr && draft_premium_enabled() && riders.empty()) {
+    if (!dynamic_depth && !price_mixed && regime != nullptr && draft_premium_enabled() && riders.empty()) {
         double extra = 0.0;
         bool any = false;
         for (std::size_t k = 0; k < n; ++k) {
@@ -2049,7 +2066,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     row_limits.uniform_windows = uniform;
     row_limits.drain = waiting_.empty() && external_queued == 0U;
     const double proposal_ms = price_mixed ? now_ms() - proposal_begin_ms : 0.0;
-    auto row_cost = fitted_cost(sums_, config_, static_cast<std::uint32_t>(n));
+    auto row_cost = base_row_cost;
     if (price_mixed) {
         // Price the selected prefix against a plain round. Proposal work is charged once, even if the chosen
         // prefix uses proposals from only one lane. Unknown widths use the
@@ -2485,12 +2502,14 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         for (std::size_t k = 0; k < n; ++k) step_emitted += round.decode[k].chosen.size();
         end_lane_select(decode_ms + spec_ms);
     }
-    if (config_.trace_steps && (batch_policy || price_mixed || adaptive)) {
+    if (config_.trace_steps && (batch_policy || price_mixed || adaptive || dynamic_depth)) {
         std::fprintf(stderr,
-                     "cohort lane round step=%llu lanes=%zu batch=%u budget=%u depth=%u adaptive=%u draft_jobs=%zu passes=%u rows=%u "
+                     "cohort lane round step=%llu lanes=%zu batch=%u budget=%u depth=%u adaptive=%u dynamic=%u "
+                     "draft_jobs=%zu passes=%u rows=%u "
                      "draft_ms=%.3f verify_ms=%.3f commit_ms=%.3f\n",
                      static_cast<unsigned long long>(decode_passes_), n, batch_speculate ? 1U : 0U, verify_budget,
-                     draft_cap, adaptive ? 1U : 0U, proposals.size() + chain_jobs.size(), std::max(1U, work.passes),
+                     draft_cap, adaptive ? 1U : 0U, dynamic_depth ? 1U : 0U,
+                     proposals.size() + chain_jobs.size(), std::max(1U, work.passes),
                      work.physical_rows != 0U ? work.physical_rows : total_rows,
                      receipt.draft_ms, receipt.verify_ms, commit_ms);
         for (std::size_t k = 0; k < n; ++k) {
@@ -2538,13 +2557,19 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         // kept histogram: verified draft rows up to the first rejection; an offer the plan did not buy still tells
         // whether its first row was the target's next token
         const std::uint32_t delivered = groups[k].rows - 1U, hits = keep[k] - 1U;
+        l.last_draft_depth = delivered;
         if (!l.tried.empty()) {
-            for (std::uint32_t r = 0; r < hits; ++r) l.tried[r] += 1.0, l.kept[r] += 1.0;
-            if (hits < delivered) l.tried[hits] += 1.0;
-            if (delivered == 0 && !picked.drafts.empty()) {
-                l.tried[0] += 1.0;
-                if (picked.drafts[0] == emitted[0]) l.kept[0] += 1.0;
-            }
+            const auto observe = [&](std::uint32_t depth, bool accepted) {
+                if (dynamic_depth) {
+                    observe_proposal_depth(l.tried[depth], l.kept[depth], accepted);
+                } else {
+                    ++l.tried[depth];
+                    l.kept[depth] += accepted ? 1.0 : 0.0;
+                }
+            };
+            for (std::uint32_t r = 0; r < hits; ++r) observe(r, true);
+            if (hits < delivered) observe(hits, false);
+            if (delivered == 0 && !picked.drafts.empty()) observe(0U, picked.drafts[0] == emitted[0]);
         }
         l.result.steps += 1;
         l.result.drafted += groups[k].rows - 1U;

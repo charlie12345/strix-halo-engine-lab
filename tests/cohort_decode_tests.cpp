@@ -4,6 +4,7 @@
 #include "strix/serve/async_decode.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/serve/prefill_chunk_fallback.hpp"
+#include "strix/serve/proposal_depth.hpp"
 #include "strix/spec/draft/draft_depth.hpp"
 
 #include <algorithm>
@@ -15,6 +16,7 @@
 #include <limits>
 #include <iostream>
 #include <map>
+#include <numeric>
 #include <set>
 #include <sstream>
 #include <span>
@@ -160,6 +162,95 @@ public:
     std::uint32_t sampled_token = 0U, native_passes = 0U;
     bool fail = false;
 };
+
+class ProposalDepthFixture : public FakeBackend {
+public:
+    explicit ProposalDepthFixture(std::uint32_t lanes) : FakeBackend(lanes, 3U * lanes, 97U) {}
+    std::uint32_t max_batch_verify_rows() const override { return rows_; }
+    bool device_drafts() const override { return true; }
+    bool proposes_in_round() const override { return true; }
+
+    void propose_round(std::span<const CohortProposal> lanes) override {
+        std::uint32_t rows = 0;
+        for (const auto& lane : lanes) rows += lane.room;
+        max_proposed_rows = std::max(max_proposed_rows, rows);
+    }
+
+    void propose(const CohortProposal& lane, std::vector<std::uint32_t>& ids,
+                 std::vector<double>& probability) override {
+        auto ctx = ctx_.at(lane.lane);
+        check(ctx.size() == lane.position, "proposal sees the committed prefix");
+        const bool predict = ctx.front() < vocab_;
+        ctx.push_back(lane.pending);
+        ids.clear();
+        probability.assign(lane.room, 1.0);
+        for (std::uint32_t d = 0; d < lane.room; ++d) {
+            const auto target = next_id(ctx, vocab_);
+            const auto id = predict ? target : (target + 1U) % vocab_;
+            ids.push_back(id);
+            ctx.push_back(id);
+        }
+        proposed[predict ? 0U : 1U] += lane.room;
+    }
+
+    std::uint32_t max_proposed_rows = 0;
+    std::array<std::uint64_t, 2> proposed{};
+};
+
+std::array<std::uint64_t, 2> run_proposal_depth(std::uint32_t lanes, bool dynamic) {
+    ProposalDepthFixture backend(lanes);
+    CohortConfig cfg;
+    cfg.context_draft = false;
+    cfg.dynamic_draft_depth = dynamic;
+    cfg.learn_cost = false;
+    cfg.accept_prior = 0.9;
+    cfg.prior = {32.0, 1.0, 0.0, 0.0};
+    cfg.round_arms.enabled = false;
+    cfg.max_num_batched_tokens = 2U * lanes + 4U;
+    CohortDecoder decoder(backend, cfg);
+    std::vector<CohortRequest> requests;
+    for (std::uint32_t i = 0; i < backend.lanes(); ++i) {
+        const auto first = i < lanes / 2U ? i + 1U : i + 97U;
+        requests.push_back({i, {first, 3U, 11U, i}, 128U, {}});
+        decoder.submit(requests.back());
+    }
+    decoder.run();
+    const auto results = decoder.take_finished();
+    check(results.size() == requests.size(), "dynamic K completes each request");
+    for (const auto& result : results)
+        check(result.error.empty() && result.ids == solo(requests.at(result.id), 97U), "dynamic K preserves greedy IDs");
+    check(backend.max_total <= cfg.max_num_batched_tokens, "dynamic K stays within the unified verify budget");
+    if (dynamic_draft_depth_enabled(dynamic))
+        check(backend.max_proposed_rows < cfg.max_num_batched_tokens, "proposed draft rows fit after reserving anchors");
+    return backend.proposed;
+}
+
+void test_proposal_depth() {
+    for (const auto width : {8U, 64U}) {
+        const auto control = run_proposal_depth(width, false);
+        const auto dynamic = run_proposal_depth(width, true);
+        if (dynamic_draft_depth_enabled(true) && !dynamic_draft_depth_enabled(false))
+            check(dynamic[0] != 0U && dynamic[1] < control[1] / 2U, "dynamic K saves proposals on rejecting requests");
+    }
+
+    // At C64 a short budget goes to accepting lanes. A periodic probe reaches
+    // a rejecting lane even when its estimate would otherwise keep it plain.
+    std::array<double, 7> tried, accepted, rejected{};
+    tried.fill(16.0);
+    accepted.fill(16.0);
+    std::array<ProposalDepthLane, 64> lanes;
+    std::array<std::uint32_t, 64> rooms;
+    rooms.fill(7U);
+    for (std::size_t i = 0; i < lanes.size(); ++i)
+        lanes[i] = {tried, i < 32U ? std::span<const double>(accepted) : std::span<const double>(rejected)};
+    ProposalDepthPlanner planner;
+    planner.plan(rooms, lanes, 64U, 32U, CycleCost{32.0, 1.0}, 0.8, 2.0);
+    check(rooms[0] > rooms[32] && rooms[32] == 1U && rooms[33] == 0U, "content-aware grants and bounded probe at C64");
+    check(std::accumulate(rooms.begin(), rooms.end(), 0U) <= 64U, "C64 proposal budget includes the probe");
+    check(padded_verify_width(96U, 512U, 64U, 8U) == 512U &&
+          padded_verify_width(320U, 512U, 64U, 8U) == 512U &&
+          padded_verify_width(42U, 32U, 8U, 8U) == 0U, "active depth changes within one padded verify geometry");
+}
 
 void test_sampled_resident_lane() {
     ResidentLaneFixture backend;
@@ -2299,6 +2390,7 @@ void test_decode_overlap() {
 int main() {
     test_decode_overlap();
     test_lane_spec_regime();
+    test_proposal_depth();
     test_sampled_resident_lane();
     test_batched_sampled_windows();
     test_draft_premium_gate(false);

@@ -777,6 +777,9 @@ struct CohortConfig {
     // STRIX_SERVE_DEVICE_GREEDY_PREFIX=0/1 overrides the engine's setting.
     bool device_greedy_prefix = false;
     bool group_sampled_prompts = true; // group must expose each member's final scores and bootstrap state
+    // Price each lane's proposal before asking its model drafter for work.
+    // Applies to ragged greedy and position-coupled verify windows.
+    bool dynamic_draft_depth = true;
 };
 
 // Resolve the shared startup override for the largest live cohort that may speculate lane by lane.

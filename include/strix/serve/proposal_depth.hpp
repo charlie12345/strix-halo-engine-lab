@@ -1,0 +1,90 @@
+#pragma once
+
+#include "strix/env_flags.hpp"
+#include "strix/serve/row_budget.hpp"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <vector>
+
+namespace strix::serve {
+
+[[nodiscard]] inline bool dynamic_draft_depth_enabled(bool default_on = true) {
+    return envcfg::flag("STRIX_SERVE_DYNAMIC_DRAFT_DEPTH", default_on);
+}
+
+struct ProposalDepthLane {
+    std::span<const double> tried;
+    std::span<const double> kept;
+    std::uint32_t last_depth = 0;
+};
+
+// Each lane's acceptance is conditional on reaching that depth. Keep the
+// history responsive to changes in the request without aging unobserved tails.
+inline void observe_proposal_depth(double& tried, double& kept, bool accepted) noexcept {
+    if (tried >= 16.0) {
+        tried *= 0.5;
+        kept *= 0.5;
+    }
+    tried += 1.0;
+    kept += accepted ? 1.0 : 0.0;
+}
+
+// Price the complete target round over all active anchors before invoking
+// the drafter. Reuse the same prefix solver that prices actual verify rows.
+class ProposalDepthPlanner {
+public:
+    void plan(std::span<std::uint32_t> rooms, std::span<const ProposalDepthLane> lanes,
+              std::uint32_t spare, std::uint64_t round, const CycleCost& cost,
+              double prior, double prior_weight) {
+        if (rooms.empty()) return;
+        std::size_t entries = 0;
+        for (const auto room : rooms) entries += std::size_t{room} + 1U;
+        probabilities_.resize(entries);
+        demands_.resize(rooms.size());
+        const auto cadence = std::max<std::size_t>(1U, 16U / rooms.size());
+        const auto probe = (round / cadence) % rooms.size();
+        const auto weight = std::max(1.0, prior_weight);
+        std::size_t offset = 0;
+        for (std::size_t i = 0; i < rooms.size(); ++i) {
+            const auto room = rooms[i];
+            const auto& lane = lanes[i];
+            auto probs = std::span(probabilities_).subspan(offset, std::size_t{room} + 1U);
+            probs[0] = 1.0F;
+            for (std::uint32_t d = 0; d < room; ++d) {
+                const double p = d < lane.tried.size()
+                    ? (lane.kept[d] + weight * prior) / (lane.tried[d] + weight) : prior;
+                probs[d + 1U] = static_cast<float>(p);
+            }
+            offset += probs.size();
+            // A rotating probe buys the next unmeasured prefix when the
+            // current estimates would otherwise keep a lane shallow.
+            const auto min = i == probe && round % cadence == 0U
+                ? 1U + std::min({room, spare, lane.last_depth + 1U}) : 1U;
+            demands_[i] = {.lane = static_cast<std::uint32_t>(i), .remaining_tokens = room + 1U,
+                .min_rows = min, .max_rows = room + 1U, .accept = probs};
+        }
+        RowLimits limits;
+        limits.rows_per_forward = static_cast<std::uint32_t>(rooms.size()) + spare;
+        const auto& rows = planner_.plan(demands_, cost, limits, prior).rows;
+        for (std::size_t i = 0; i < rooms.size(); ++i) rooms[i] = rows[i] - 1U;
+    }
+
+private:
+    RowPlanner planner_;
+    std::vector<LaneDemand> demands_;
+    std::vector<float> probabilities_;
+};
+
+// A binding that already masks padded rows can replay one geometry for
+// different active depths at a given lane count and physical capacity.
+[[nodiscard]] constexpr std::uint32_t padded_verify_width(std::uint32_t active, std::uint32_t capacity,
+                                                           std::uint32_t lanes, std::uint32_t max_window) noexcept {
+    if (active == 0U || active > capacity) return 0U;
+    const auto ceiling = std::min<std::uint64_t>(capacity, std::uint64_t{lanes} * max_window);
+    return std::max(active, static_cast<std::uint32_t>(ceiling));
+}
+
+}  // namespace strix::serve

@@ -86,6 +86,7 @@ constexpr const char* exact_scope_files[] = {
     "include/strix/pair/control_channel.hpp",
     "include/strix/serve/fixed_kv_cohort.hpp",
     "include/strix/serve/pair_lane_spec.hpp",
+    "include/strix/serve/proposal_depth.hpp",
     "include/strix/serve/replicated_cohort.hpp",
     "include/strix/serve/slot_windows.hpp",
     "src/spec/dspark/device/markov_cand_kernels.hpp",

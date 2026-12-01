@@ -95,6 +95,12 @@ drafter = "mtp.safetensors"
 block_drafter = "dflash2"
 max_draft_by_live = [7, 2]
 lookup = true
+# A probe episode of the shared per-regime selector measures the probed drafter drafting (spec::ArmSelectorConfig
+# probe_drafts): its own arbiter does not answer serial during the episode. gfx1151 CLI FAST, 256 tokens, round logs
+# (STRIX_SPEC_ROUND_LOG): the block arm alone drafts 2.6 tokens a pass from pass 41 of a chat reply (44.0 tok/s), but under
+# the selector its cold arbiter answered serial inside both probes (plain passes, counted dry), the second probe exited and
+# the arm was retired for the request (37.9 tok/s, the sidecar then serial for 60+ passes).
+probe_drafts = true
 
 # Cold verify shape for the resident MoE. Experts and top_k come from [dims].
 # There are 24 layers and 24 additional visits to the recurrent core. Each of

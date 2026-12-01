@@ -736,6 +736,8 @@ inline constexpr std::string_view kMiniBuildBackend = "cuda";
     return hip ? strix::spec::kFixedReprobeInterval : model_data::inkling2_mini::drafter::policy::probe_loss::cuda;
 }
 inline constexpr double kMiniProbeLoss = mini_probe_loss(kMiniBuildBackend == "hip");
+// models/inkling2-mini.toml [drafter.policy] probe_drafts (spec::ArmSelectorConfig::probe_drafts), every backend.
+inline constexpr bool kMiniProbeDrafts = model_data::inkling2_mini::drafter::policy::probe_drafts;
 
 // The backend's measured live-lane limit (models/inkling2-mini.toml [drafter.policy.lane_max_live]), capped by the cohort.
 [[nodiscard]] constexpr std::uint32_t mini_served_lane_max_live(bool hip, std::uint32_t lanes) noexcept {

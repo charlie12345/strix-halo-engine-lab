@@ -542,6 +542,7 @@ int main(int argc, char** argv) {
             packed_decode_default, serve::render_inkling2_chat_request, true};
         // The served schedule's resolver (STRIX_INKLING_PREFILL_TAIL=0 restores greedy chunks on both entry points).
         family.speculation_probe_loss = kMiniProbeLoss;  // models/inkling2-mini.toml [drafter.policy.probe_loss]
+        family.speculation_probe_drafts = kMiniProbeDrafts;  // models/inkling2-mini.toml [drafter.policy] probe_drafts
         // SCL (off unless --scl / STRIX_SCL): models/inkling2-mini.toml [quality.adaptive], the server's same defaults.
         family.scl_defaults = mini_scl_defaults();
         family.scl_bound = true;

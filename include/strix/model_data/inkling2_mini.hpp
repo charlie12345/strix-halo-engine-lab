@@ -60,6 +60,7 @@ inline constexpr std::int64_t hip = 1;
 } // namespace lane_max_live
 inline constexpr bool lookup = true;
 inline constexpr std::int64_t max_draft_by_live[] = {7, 2};
+inline constexpr bool probe_drafts = true;
 namespace probe_loss {
 inline constexpr double cuda = 0x1.eb851eb851eb8p-7 /* 0.015 */;
 } // namespace probe_loss

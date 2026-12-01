@@ -33,7 +33,6 @@ public:
     struct Declared {
         std::uint32_t mtp_rows = 16;  // widest MTP pass of the engine
         std::span<const std::string_view> arms{};
-        bool bounded_depth_passes = false;
     };
     // A staged decode group of the last forward: `rows` rows of `lane` from packed row `row0`.
     struct Staged {
@@ -136,7 +135,7 @@ public:
         bool batched = false;
         if (round_drafts_ && chains_.size() >= 2U) {
             out_.resize(chains_.size());
-            batched = Chain::draft_round(e_, chains_, slots_round_, depth_, out_, d_.bounded_depth_passes);
+            batched = Chain::draft_round(e_, chains_, slots_round_, depth_, out_);
         }
         if (!batched && !bounded) return;
         for (std::size_t i = 0; i < chains_.size(); ++i) {

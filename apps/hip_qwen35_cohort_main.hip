@@ -255,8 +255,7 @@ int main(int argc, char** argv) {
         if (mtp == "auto") mtp = q::HipEngine::has_mtp_layer(model) ? model : "none";
         if (mtp != "none") E->load_mtp(mtp);  // before the slots are configured (each slot carries its MTP K/V)
         Backend be(*E, lanes, opt.packed_rows, opt.max_positions,
-                   Drafts::Declared{q::HipEngine::mtp_max_rows(), strix::model_data::qwen3_8_27b::drafter::arms,
-                                    strix::envcfg::flag("STRIX_QWEN_LANE_SPEC", false)});
+                   Drafts::Declared{q::HipEngine::mtp_max_rows(), strix::model_data::qwen3_8_27b::drafter::arms});
         const sv::CohortConfig base = base_config(be, *E, opt.packed_rows, groups);
         const double load_s = std::chrono::duration<double>(Clock::now() - t_load).count();
         std::printf("cohort load %.1f s mtp %s prefill_rows %u lanes %u max_pos %u workload %s requests %u max_tokens %u\n", load_s,

@@ -157,8 +157,7 @@ public:
         : spec_(q::resolve_hip_dense_spec(o.model, o.spec, !o.draft)),
           tokenizer_(sv::BpeTokenizer::load_gguf(o.model)), engine_(load(o, spec_)),
           backend_(*engine_, o.slots, o.engine.packed_rows, o.engine.max_positions,
-                   Drafts::Declared{q::HipEngine::mtp_max_rows(), strix::model_data::qwen3_8_27b::drafter::arms,
-                                    strix::envcfg::flag("STRIX_QWEN_LANE_SPEC", false)}),
+                   Drafts::Declared{q::HipEngine::mtp_max_rows(), strix::model_data::qwen3_8_27b::drafter::arms}),
           queue_(64),
           session_(queue_, backend_, schedule(backend_, *engine_, o, spec_), [vocab = engine_->vocab()](const sv::GenerationJob& job) {
               if (job.copy_rows || job.window_rows)

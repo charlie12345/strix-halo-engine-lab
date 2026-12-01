@@ -368,7 +368,7 @@ void grouped_wide_prompt_window() {
 void wide_draft_round() {
     constexpr std::uint32_t count = 32;
     SlotEngine engine;
-    Drafts drafts(engine, count, {16, kArms, true});
+    Drafts drafts(engine, count, {16, kArms});
     std::vector<Lane> lanes(count);
     std::vector<sv::CohortProposal> proposals;
     for (std::uint32_t slot = 0; slot < count; ++slot) {
@@ -394,12 +394,12 @@ void wide_draft_round() {
     std::printf("C32 packed MTP rounds: bounded passes, every lane's IDs == solo\n");
 }
 
-void wide_packed_ids_equal_solo() {
+void wide_packed_ids_equal_solo(bool price_mixed_rows) {
     constexpr std::uint32_t width = 32;
     constexpr std::uint32_t rows = 64;
     SlotEngine engine;
     engine.slot_rows_max = rows;
-    sv::PackedSlotCohort<SlotEngine, Drafts> backend(engine, width, rows, 4096, Drafts::Declared{16, kArms, true});
+    sv::PackedSlotCohort<SlotEngine, Drafts> backend(engine, width, rows, 4096, Drafts::Declared{16, kArms});
     sv::CohortConfig config;
     config.context_draft = false;
     config.burst_admission = true;
@@ -408,7 +408,7 @@ void wide_packed_ids_equal_solo() {
     config.max_draft = 3;
     config.learn_cost = false;
     config.prior = {1000.0, 0.0, 0.0, 0.0, 0.0, {}};
-    config.price_mixed_rows = true;
+    config.price_mixed_rows = price_mixed_rows;
     sv::CohortDecoder decoder(backend, config);
     for (std::uint32_t slot = 0; slot < width; ++slot) {
         sv::CohortRequest request;
@@ -440,6 +440,7 @@ int main() {
     wide_lone_prompt_window();
     grouped_wide_prompt_window();
     wide_draft_round();
-    wide_packed_ids_equal_solo();
+    wide_packed_ids_equal_solo(false);
+    wide_packed_ids_equal_solo(true);
     return 0;
 }

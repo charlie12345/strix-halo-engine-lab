@@ -3,6 +3,8 @@
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "../src/attn_core/index_score_decode_hip.hpp"
+#include "../src/core/hip_tile_resources.hpp"  // strix::core::hip_tile_resources (hip_qsa_pooled_score.inc)
+#include "strix/env_flags.hpp"                 // strix::envcfg::flag (hip_qsa_pooled_score.inc)
 #include <hip/hip_runtime.h>
 #include <algorithm>
 #include <array>

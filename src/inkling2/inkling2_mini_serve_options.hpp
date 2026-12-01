@@ -37,6 +37,8 @@ struct MiniServeOptions {
     bool served_route_requested = false;
     bool served_cli_route = false;
     bool co_forward_requested = false;
+    bool sliced_prefill = false;
+    bool fp8_attention = false;
     // Tail capacity of the admitted route (the command line's tail rule).
     unsigned prefill_tail = 0;
     // Physical offer and expected concurrency of the automatic packed service.
@@ -263,16 +265,19 @@ inline MiniPromptExecution mini_served_prompt_execution(MiniPromptExecution resi
 // route, serve::PrefillGroupCapacity). On by default; STRIX_SERVE_PREFILL_GROUP=0 serves every prompt alone again,
 // _MEMBERS / _ROWS tighten the limits. `env(name)` returns the value or an empty string.
 template <class Env>
-inline serve::PrefillGroupPolicy mini_serve_prompt_group(unsigned chunk, Env env) {
+inline serve::PrefillGroupPolicy mini_serve_prompt_group(unsigned chunk, Env env, unsigned sliced_members = 0U) {
     auto policy = serve::PrefillGroupPolicy::from_env(env, serve::PrefillGroupPolicy::Mode::automatic, chunk + 1U);
-    if (env("STRIX_SERVE_PREFILL_GROUP_ROWS").empty()) policy.max_rows = kMiniGroupPasses * chunk;
+    const bool sliced = sliced_members >= 2U;
+    if (sliced && env("STRIX_SERVE_PREFILL_GROUP_MEMBERS").empty()) policy.max_members = sliced_members;
+    if (env("STRIX_SERVE_PREFILL_GROUP_ROWS").empty())
+        policy.max_rows = (sliced ? std::min(policy.max_members, sliced_members) : kMiniGroupPasses) * chunk;
     return policy;
 }
-inline serve::PrefillGroupPolicy mini_serve_prompt_group(unsigned chunk) {
+inline serve::PrefillGroupPolicy mini_serve_prompt_group(unsigned chunk, unsigned sliced_members = 0U) {
     return mini_serve_prompt_group(chunk, [](const char* name) -> std::string {
         const char* value = ::strix::envcfg::text(name);
         return value ? std::string(value) : std::string();
-    });
+    }, sliced_members);
 }
 
 // The served cohort's prompt service: alone, a prompt runs the admitted chunk per call (prompt_slice); beside a
@@ -280,12 +285,13 @@ inline serve::PrefillGroupPolicy mini_serve_prompt_group(unsigned chunk) {
 // where the decoder's piece rule keeps the bits (CohortBackend::prompt_piece_rule: the HIP command line's route, the
 // CUDA held-back route, whose pieces are the shared long pieces); a decoder without a rule runs whole chunks.
 inline serve::CohortConfig mini_serve_scheduling(unsigned chunk, serve::PromptPieceRule rule,
-                                                 serve::MixedServicePieces pieces = serve::kMixedServiceShortPieces) {
+                                                 serve::MixedServicePieces pieces = serve::kMixedServiceShortPieces,
+                                                 unsigned sliced_members = 0U) {
     serve::CohortConfig config;
     config.context_draft = false;
     config.max_draft = 0;
     config.prompt_slice = chunk;
-    config.prompt_group = mini_serve_prompt_group(chunk);
+    config.prompt_group = mini_serve_prompt_group(chunk, sliced_members);
     serve::bind_mixed_service(config, pieces, rule, chunk);
     return config;
 }

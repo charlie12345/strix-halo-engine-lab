@@ -143,7 +143,7 @@ void test_wide_grouped_decode() {
 
 void test_row() {
     require(mini::kMiniProfile.table.size() == mini::kMiniLevers.size(), "Inkling lever table bound to the engine");
-    require(mini::kMiniProfile.table.size() == 29U + 3U + 1U,
+    require(mini::kMiniProfile.table.size() == 29U + 3U + 1U + 1U,
             "W4A4, down image, prepared round fold, narrow experts, affine experts, controller planes, projected-bias, served route, "
             "screened head, calibrated low-bit, verify rows, speculation, image recipe, block-candidate, three StrixPack rows, folded scale, rows-select, the SP4 fixed-table head, the CUDA decode split and the FP8 prompt, route-prune and CUDA SP4 candidates; the four integer measurement rows and the dense A4W4 row");
     require(mini::kMiniLevers[11].name == mini::kMiniVisionRecipe, "image recipe sits before the block-candidate row");
@@ -524,6 +524,8 @@ struct FakeDecoder {
     void set_route_prune(bool selected) { prune = selected; }
     void set_attention_projected_bias(bool enabled) { projected = enabled; }
     bool set_prepared_round_fold(bool selected) { fold = selected; return selected && folds; }
+    bool fp8_attention = false;
+    void set_prompt_fp8_attention(bool selected) { fp8_attention = selected; }
     void set_moe_w4a4(strix::moe_core::grouped_w4a4::Activations a) { w4a4 = a; }
     bool set_combine_image(bool selected) { ++image_calls; image = selected; return selected && runs; }
     mini::MiniHead set_screened_head(bool selected) {
@@ -533,6 +535,40 @@ struct FakeDecoder {
     unsigned dense = 0xFFU;
     bool set_dense_a4w4(unsigned roles) { dense = roles; return roles != 0U && runs; }
 };
+
+void test_prefill_measurement_options() {
+    using A = strix::moe_core::grouped_w4a4::Activations;
+    for (const auto tier : {profile::Name::standard, profile::Name::fast, profile::Name::turbo}) {
+        auto in = inputs(tier);
+        const auto off = profile::resolve(mini::kMiniProfile, in);
+        require(!mini::mini_prompt_fp8_attention(off) && !mini::mini_prompt_batch(off), "new prompt arms default off");
+        in.env = [](const char* key) -> const char* {
+            if (std::strcmp(key, "STRIX_INK_PREFILL_FP8") == 0) return "attn";
+            if (std::strcmp(key, "STRIX_INK_PREFILL_BATCH") == 0) return "1";
+            return nullptr;
+        };
+        bool rejected = false;
+        try {
+            const auto candidate = profile::resolve(mini::kMiniProfile, in);
+            FakeDecoder decoder;
+            static_cast<void>(mini::configure_mini_decoder(decoder, candidate));
+            require(decoder.fp8_attention && decoder.w4a4 == A::bf16, "FP8 attention can be measured with BF16 experts");
+            require(mini::mini_prompt_batch(candidate) && candidate.fingerprint() != off.fingerprint(),
+                    "batch and attention carry an experimental profile identity");
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        require(rejected == (tier == profile::Name::standard), "EXACT refuses bit-changing prefill candidates");
+    }
+    auto in = inputs(profile::Name::fast);
+    in.env = [](const char* key) -> const char* {
+        if (std::strcmp(key, "STRIX_INK_PREFILL_FP8") == 0) return "attn";
+        return std::strcmp(key, "STRIX_INK_MOE_W4A4") == 0 ? "r2" : nullptr;
+    };
+    FakeDecoder decoder;
+    static_cast<void>(mini::configure_mini_decoder(decoder, profile::resolve(mini::kMiniProfile, in)));
+    require(decoder.fp8_attention && decoder.w4a4 == A::nvfp4_r2, "FP8 attention preserves selected W4A4 experts");
+}
 
 // The dense A4W4 measurement is explicit and can select a subset of the projections.
 void test_dense_a4w4() {
@@ -1324,6 +1360,7 @@ int main() {
         test_wide_grouped_decode();
         test_tensor_formats();
         test_prompt_fp8_resolution();
+        test_prefill_measurement_options();
         test_exact_decode_launch_switches();
         test_vision_recipe_row();
         test_served_route();

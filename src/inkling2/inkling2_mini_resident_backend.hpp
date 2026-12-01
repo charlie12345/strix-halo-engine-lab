@@ -7,6 +7,7 @@
 #include "strix/device/runtime.hpp"
 #include "strix/env_flags.hpp"
 #include "inkling2_mini_row_weights.hpp"
+#include "strix/lowprec/prefill_gemm.hpp"
 #include "inkling2_mini_calibration.hpp"
 #include "inkling2_mini_integer_device.hpp"
 #include "inkling2_mini_controller_device.hpp"
@@ -472,6 +473,20 @@ public:
         return integer_ && (integer_->dense_active(MiniAppendKind::prefill) || integer_->moe_active(MiniAppendKind::prefill));
     }
 
+    void set_prompt_fp8_attention(bool selected) {
+#if defined(__HIPCC__)
+        if (selected) throw std::invalid_argument("STRIX_INK_PREFILL_FP8=attn requires CUDA sm120");
+#else
+        if (selected && !prompt_fp8_attention_) {
+            require_prompt_fp8_attention();
+            if (integer_ && integer_->dense_active(MiniAppendKind::prefill))
+                throw std::invalid_argument("FP8 attention and integer dense prefill are exclusive");
+            if (!prompt_fp8_ || !prompt_fp8_->full_attention) build_prompt_fp8(true);
+        }
+        prompt_fp8_attention_ = selected;
+#endif
+    }
+
     void set_moe_w4a4(moe_core::grouped_w4a4::Activations activations) {
         if (integer_ && integer_->moe_active(MiniAppendKind::prefill))
             activations = moe_core::grouped_w4a4::Activations::bf16;
@@ -482,19 +497,27 @@ public:
         // class on or off for the chunks that follow. Narrow (NVFP4-transcoded) experts keep the BF16 tile: the images
         // are built from the checkpoint's own matrices.
         const bool iu4 = activations == moe_core::grouped_w4a4::Activations::iu4_rot && !weights_.narrow_experts() && !weights_.sp3_experts() && !weights_.affine_experts();
-        if (iu4 && !moe_iu4_) build_iu4_images();
+        if (iu4 && !moe_iu4_) {
+            hipDeviceProp_t properties{};
+            check(hipGetDeviceProperties(&properties, mini_gpu::current_device()));
+            const auto caps = lowprec::capabilities(lowprec::device_for_gfx(properties.gcnArchName));
+            if (!lowprec::has_prefill_gemm(lowprec::PrefillGemm::grouped_iu4a4, caps))
+                throw std::invalid_argument("no native grouped IU4A4 prefill body on this device");
+            build_iu4_images();
+        }
         iu4_on_ = iu4 && moe_iu4_;
 #else
         namespace grouped = moe_core::grouped_w4a4;
         const bool mx = grouped::uses_mxfp8(activations);
-        if (mx && (!cuda_core::dense_big_fast8_supported() || weights_.compact() ||
-                   weights_.attention_certificate().route(core::Bf16Operand::bf16_exact) != core::Bf16Operand::bf16_exact))
-            throw std::invalid_argument("STRIX_INK_PREFILL_FP8=1 requires sm120 and BF16 attention weights");
+        if (mx) require_prompt_fp8_attention();
         const bool enabled = mx || moe_core::grouped_w4a4::w4a4_gate_up(activations);
         if (enabled) {
             const auto caps = mini_integer::device_caps();
             if (!mini_grouped::CudaBackend::native_mxfp8_supported())
                 throw std::invalid_argument("Inkling 2 Mini: block-scaled expert projection requires native SM120 support");
+            const auto body = mx ? lowprec::PrefillGemm::grouped_mxfp8 : lowprec::PrefillGemm::grouped_nvfp4;
+            if (!lowprec::has_prefill_gemm(body, caps))
+                throw std::invalid_argument("no native grouped low-precision prefill body on this CUDA device");
             std::array<bool, kPhysicalLayers> admitted{};
             for (unsigned layer = 0; layer < kPhysicalLayers; ++layer) {
                 const auto experts = weights_.experts(layer);
@@ -514,7 +537,7 @@ public:
             std::unique_ptr<mini_gpu::Buffer<std::uint8_t>> image;
             if (!moe_nvfp4_ || moe_nvfp4_->span().size() < bytes)
                 image = std::make_unique<mini_gpu::Buffer<std::uint8_t>>(bytes);
-            if (mx && !prompt_fp8_ && !tensor_weights_) build_prompt_fp8();
+            if (mx && !prompt_fp8_ && !tensor_weights_) build_prompt_fp8(false);
             if (image) moe_nvfp4_ = std::move(image);
             moe_w4a4_layer_ = admitted;
         }
@@ -1121,12 +1144,14 @@ public:
         attention_grouped(visit, &group, {}, query, key, value, output);
     }
 
+    void set_packed_prompt_projections(bool selected) noexcept { packed_prompt_projections_ = selected; }
+
     void attention_batch(LayerVisit visit, std::span<const MiniResidentAttentionGroup> groups,
                          MiniConstRows query, MiniConstRows key, MiniConstRows value, MiniMutableRows output) {
         if (groups.empty()) throw std::invalid_argument("Inkling 2 Mini: empty attention batch");
         if (groups.size() == 1U) {
             attention_grouped(visit, &groups.front(), {}, query, key, value, output);
-        } else if (!cohort_lanes_ &&
+        } else if (!cohort_lanes_ && !packed_prompt_projections_ &&
                    std::ranges::all_of(groups, [](const auto& group) { return group.chunk.rows > kMiniGroupSoloRows; })) {
             // Grouped prompt members: each runs the attention stage of its own solo chunk (the same single-chunk route,
             // flash geometry and projected-bias form), on its rows of the packed images.
@@ -1351,8 +1376,10 @@ private:
             if (integer_dense)
                 throw std::invalid_argument("Inkling 2 Mini: the prompt FP8 and integer dense projection measurements are exclusive");
             fp8_plan.emplace(detail::MiniE4m3Prefill{
-                attn_core::kPromptFp8Qualification, prompt_fp8_->bindings[visit.physical_layer], prompt_fp8_->activation,
-                2U, max_rows_, prompt_fp8_->max_width});
+                attn_core::kPromptFp8Qualification,
+                std::span(prompt_fp8_->bindings[visit.physical_layer]).first(
+                    prompt_fp8_attention_ ? attn_core::kPromptFp8AttentionRoles.size() : attn_core::kPromptFp8Roles.size()),
+                prompt_fp8_->activation, 2U, max_rows_, prompt_fp8_->max_width});
             native.e4m3 = &*fp8_plan;
         }
         const detail::MiniResidentGqaBackend<> adapter{native, gate_order_null_ ? &null_applications_ : nullptr,
@@ -1827,20 +1854,27 @@ private:
     }
 
 #if !defined(__HIPCC__)
+    void require_prompt_fp8_attention() const {
+        if (!cuda_core::dense_big_fast8_supported() || weights_.compact() ||
+            weights_.attention_certificate().route(core::Bf16Operand::bf16_exact) != core::Bf16Operand::bf16_exact)
+            throw std::invalid_argument("STRIX_INK_PREFILL_FP8 requires sm120 and BF16 attention weights");
+    }
+
     [[nodiscard]] bool prompt_fp8_chunk() const noexcept {
-        return prompt_fp8_ && chunk_rows_ > 1U && chunk_w4a4_ && moe_core::grouped_w4a4::uses_mxfp8(moe_w4a4_class_);
+        return prompt_fp8_ && chunk_kind_ == MiniAppendKind::prefill && chunk_rows_ > 1U &&
+               (prompt_fp8_attention_ || (chunk_w4a4_ && moe_core::grouped_w4a4::uses_mxfp8(moe_w4a4_class_)));
     }
 
     struct PromptFp8Weights {
         using Binding = core::PreparedBf16Projection<cuda_core::DenseE4m3Image>;
-        static constexpr auto kRoles = attn_core::kPromptFp8Roles.size();
-        static constexpr auto kWeightFlags = kPhysicalLayers * kRoles;
+        static constexpr auto kRoles = attn_core::kPromptFp8AttentionRoles.size();
 
-        PromptFp8Weights(std::size_t code_count, std::size_t scale_count, unsigned rows, unsigned width)
-            : weight_codes(code_count), weight_scales(scale_count), weight_failures(kWeightFlags),
+        PromptFp8Weights(std::size_t code_count, std::size_t scale_count, unsigned rows, unsigned width,
+                         std::size_t role_count, bool full)
+            : weight_codes(code_count), weight_scales(scale_count), weight_failures(kPhysicalLayers * role_count),
               activation_codes(std::size_t{rows} * width), activation_scales(rows), activation_failures(2U),
               activation{activation_codes.data(), activation_scales.data(), activation_failures.data(), width, sizeof(float),
-                         activation_failures.data() + 1U}, max_width(width) {}
+                         activation_failures.data() + 1U}, max_width(width), full_attention(full) {}
 
         mini_gpu::Buffer<std::uint8_t> weight_codes;
         mini_gpu::Buffer<float> weight_scales;
@@ -1850,14 +1884,18 @@ private:
         mini_gpu::Buffer<unsigned> activation_failures;
         cuda_core::DenseE4m3Image activation;
         unsigned max_width;
+        bool full_attention;
         std::array<std::array<Binding, kRoles>, kPhysicalLayers> bindings{};
     };
 
-    void build_prompt_fp8() {
+    void build_prompt_fp8(bool full_attention) {
         namespace fp8 = core::dense_prefill;
+        const std::span<const MiniAttentionProjection> roles = full_attention
+            ? std::span<const MiniAttentionProjection>(attn_core::kPromptFp8AttentionRoles)
+            : std::span<const MiniAttentionProjection>(attn_core::kPromptFp8Roles);
         std::size_t code_count = 0U, scale_count = 0U;
         unsigned widest = 0U;
-        for (const auto role : attn_core::kPromptFp8Roles) {
+        for (const auto role : roles) {
             const auto spec = mini_attention_projection_spec(role);
             const auto pitch = fp8::row_e4m3_padded_k(spec.input_width);
             code_count += pitch * spec.output_width;
@@ -1865,15 +1903,15 @@ private:
             widest = std::max(widest, static_cast<unsigned>(pitch));
         }
         auto packed = std::make_unique<PromptFp8Weights>(code_count * kPhysicalLayers, scale_count * kPhysicalLayers,
-                                                         max_rows_, widest);
+                                                         max_rows_, widest, roles.size(), full_attention);
         auto* codes = packed->weight_codes.data();
         auto* scales = packed->weight_scales.data();
         auto* weight_failure = packed->weight_failures.data();
         for (unsigned layer = 0; layer < kPhysicalLayers; ++layer) {
             const auto prefix = "layers." + std::to_string(layer) + ".";
             auto& bindings = packed->bindings[layer];
-            for (std::size_t i = 0; i < bindings.size(); ++i) {
-                const auto spec = mini_attention_projection_spec(attn_core::kPromptFp8Roles[i]);
+            for (std::size_t i = 0; i < roles.size(); ++i) {
+                const auto spec = mini_attention_projection_spec(roles[i]);
                 const auto matrix = weights_.bf16(prefix + std::string(spec.tensor_suffix));
                 if (matrix.size() != std::size_t{spec.input_width} * spec.output_width)
                     throw std::invalid_argument("Inkling 2 Mini: invalid FP8 attention source extent");
@@ -1886,8 +1924,9 @@ private:
                 scales += spec.output_width;
             }
         }
-        std::array<unsigned, PromptFp8Weights::kWeightFlags> failures{};
-        mini_gpu::copy(failures.data(), packed->weight_failures.data(), sizeof(failures), mini_gpu::device_to_host, stream_);
+        std::vector<unsigned> failures(packed->weight_failures.span().size());
+        mini_gpu::copy(failures.data(), packed->weight_failures.data(), failures.size() * sizeof(unsigned),
+                       mini_gpu::device_to_host, stream_);
         mini_gpu::synchronize(stream_);
         if (std::ranges::any_of(failures, [](unsigned flag) { return flag != 0U; }))
             throw std::invalid_argument("Inkling 2 Mini: nonfinite FP8 attention weights");
@@ -1895,6 +1934,7 @@ private:
     }
 
     std::unique_ptr<PromptFp8Weights> prompt_fp8_;
+    bool prompt_fp8_attention_ = false;
 #endif
 #if defined(__HIPCC__)
     // Rotated images of the covered attention calls of every layer (one image per call: its selected projections in
@@ -2351,6 +2391,7 @@ private:
 #endif
     MiniResidentRoute route_{};
     MiniAppendKind chunk_kind_ = MiniAppendKind::prefill;
+    bool packed_prompt_projections_ = false;
     bool route_prune_ = false;
     lowprec::GroupedDecodeCapability wide_grouped_decode_{};
     bool gate_order_null_{};

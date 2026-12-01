@@ -144,6 +144,13 @@ void prompt_group_policy() {
         2048U, env({{"STRIX_SERVE_PREFILL_GROUP_ROWS", "3000"}, {"STRIX_SERVE_PREFILL_GROUP_MEMBERS", "4"}}));
     require(tight.max_rows == 3000U && tight.max_members == 4U && tight.short_rows == 2049U,
             "prompt group: the shared limits tighten it");
+    const auto sliced = mini::mini_serve_prompt_group(4096U, env({}), 32U);
+    require(sliced.max_members == 32U && sliced.max_rows == 32U * 4096U && sliced.short_rows == 4097U,
+            "sliced prefill admits the resident burst within the physical pass budget");
+    const auto sliced_tight = mini::mini_serve_prompt_group(
+        4096U, env({{"STRIX_SERVE_PREFILL_GROUP_MEMBERS", "4"}}), 32U);
+    require(sliced_tight.max_members == 4U && sliced_tight.max_rows == 4U * 4096U,
+            "the group member limit also bounds the sliced row offer");
     const auto rule = mini::mini_prefill_piece_rule(true, true);
     require(mini::mini_serve_scheduling(8192U, rule).prompt_group.short_rows == 8193U,
             "prompt group: the served scheduling carries it");

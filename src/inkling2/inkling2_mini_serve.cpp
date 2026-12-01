@@ -204,6 +204,8 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     out.verify_rows = mini_speculation_verify_rows(mini_verify_rows(resolution), out.speculation);
     // The W4A4 class is admitted for the resolved backend (HIP refuses a selected class instead of running BF16).
     out.moe_w4a4 = admit_mini_moe_w4a4(resolution, resolved.backend);
+    out.sliced_prefill = mini_prompt_batch(resolution);
+    out.fp8_attention = mini_prompt_fp8_attention(resolution);
     // Admission of the served route lever (kMiniServedCliRoute): a server of either backend runs the command line's
     // route (mini_served_prefill_emits_first; the receipt carries requested / admitted, mini_served_route_startup_field).
     const bool hip = resolved.backend == "hip";
@@ -266,9 +268,10 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
 serve::CohortConfig scheduling(const MiniServeOptions& opt, const MiniServeCohort& device) {
     const serve::CohortBackend& backend = *device.backend;
     // The chunk the load admitted (the chunk ladder may keep a smaller one), never the requested one.
+    const auto sliced_members = opt.sliced_prefill && device.served_route ? backend.lanes() : 0U;
     auto config = mini_serve_scheduling(device.prefill_rows != 0U ? device.prefill_rows : opt.prefill_rows,
-                                        backend.prompt_piece_rule(), device.mixed_service);
-    config.prompt_group_one_pass = opt.weight_options.tier.backend == "hip";
+                                        backend.prompt_piece_rule(), device.mixed_service, sliced_members);
+    config.prompt_group_one_pass = opt.weight_options.tier.backend == "hip" && sliced_members < 2U;
     if (opt.prefill_rows_decoding != 0U) {
         config.prompt_slice_decoding = opt.prefill_rows_decoding;
         serve::validate_prompt_pieces(config, backend.prompt_piece_rule(), config.prompt_slice);

@@ -296,6 +296,7 @@ inline constexpr std::string_view kMiniVisionRecipe = "inkling2-vision-recipe";
 inline constexpr std::string_view kMiniDecodeSplit = "attn.decode.split@1";
 inline constexpr std::string_view kMiniExpertsSp3 = "moe.experts.sp3@1";
 inline constexpr std::string_view kMiniPromptFp8 = "inkling2-mini-prompt-fp8@1";
+inline constexpr std::string_view kMiniPromptBatch = "inkling2-mini-prompt-batch@1";
 // Packed decode and verify tail cap from the model's logical visit schedule.
 inline constexpr std::string_view kMiniRoutePrune = "inkling2-mini-route-prune@1";
 inline constexpr std::string_view kMiniIntegerPrefillDense = "integer.prefill.dense@1";
@@ -343,7 +344,7 @@ constexpr profile::Lever mini_tensor_format_lever(std::string_view name, std::st
             .omit_builtin_ladder = true};
 }
 
-inline constexpr std::array<profile::Lever, 33> kMiniLevers{{
+inline constexpr std::array<profile::Lever, 34> kMiniLevers{{
     {kMiniMoeW4a4, "STRIX_INK_MOE_W4A4", "", {"", "r2", "", ""}, "0", profile::Kind::bit_changing,
      {false, true, false, true}, {false, true, false, true}, "r2", "0",
      "FAST r2 (CUDA sm_120, prompt prefill) in the regimes of its sealed promotion band (kMiniLadder); elsewhere the tier "
@@ -464,9 +465,15 @@ inline constexpr std::array<profile::Lever, 33> kMiniLevers{{
      .identity = {{{"0", "v1"}, {"1", "cuda-sm120-prepared-flash-decode-split-d128-v1"}}}},
     {.name = kMiniPromptFp8, .env = "STRIX_INK_PREFILL_FP8", .option = "", .value = {}, .builtin = "0",
      .kind = profile::Kind::bit_changing, .ready = {}, .runnable = {false, true, false, true}, .target = "1", .off = "0",
-     .source = "SM120 multi-row prompt: MXFP8 W8A8 with fused SwiGLU quantization and row-scaled FP8 Q/K/V/out. "
+     .source = "SM120 multi-row prompt: attn selects row-scaled FP8 QKVR/out; 1 retains the Q/K/V/out plus grouped MXFP8 W8A8 arm. "
                "Automatic selection requires prefill gate v2 and a workload receipt.",
-     .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "v1"}}}, .omit_builtin_ladder = true},
+     .omit_builtin_fingerprint = true,
+     .identity = {{{"0", "v1"}, {"1", "v1"}, {"attn", "qkvr-wo-row-e4m3@1"}}}, .omit_builtin_ladder = true},
+    {.name = kMiniPromptBatch, .env = "STRIX_INK_PREFILL_BATCH", .option = "", .value = {}, .builtin = "0",
+     .kind = profile::Kind::bit_changing, .ready = {}, .runnable = {false, true, false, true}, .target = "1", .off = "0",
+     .source = "Shared row-budget packing of waiting prompt pieces. Automatic selection needs gate v2 and burst timing.",
+     .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "prompt-batch-sliced@1"}}},
+     .omit_builtin_ladder = true},
     {.name = kMiniRoutePrune, .env = "STRIX_INK_ROUTE_PRUNE", .option = "",
      .value = {}, .builtin = "0", .kind = profile::Kind::bit_changing,
      .ready = {}, .runnable = {false, false, false, true}, .target = "1", .off = "0",

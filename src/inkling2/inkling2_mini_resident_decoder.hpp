@@ -1,5 +1,7 @@
 #pragma once
 
+#include "strix/serve/prefill_group_rows.hpp"
+
 #include "inkling2_mini_dspark_cache.hpp"
 
 #include "core/resident_greedy.hpp"
@@ -787,14 +789,21 @@ public:
     //  - Refused (capacity members 0) wherever a prompt row is not the EXACT BF16 row of the solo call: a per-chunk low-bit
     //    arithmetic choice, compact prompt weights, the integer prefill class, a narrow expert image, DSpark taps, the
     //    held-back route (mini_group_refusal; the same rule on HIP and CUDA).
-    // Route class 2: a whole prompt of `rows` rows whose served prompt policy selects the integer prefill class (TURBO
-    // inside its band). Its solo call runs that class, so it is never grouped (rejected_class_mask): a group member is
-    // always an EXACT BF16 row, and the policy each member applies before the group call cannot turn the class on.
+    // The incumbent route runs an integer prefill prompt alone (route class 2). The experimental sliced route admits
+    // same-arithmetic prompts, including W4A4/IU4A4, into shared passes. Every member keeps its own state and final head row.
     void set_prompt_integer_rows(std::function<bool(std::uint64_t, std::uint64_t)> rule) {
         prompt_integer_rows_ = std::move(rule);
     }
+    void set_sliced_prefill_group(bool selected,
+        std::function<std::uint32_t(std::uint64_t, std::uint64_t)> arithmetic = {}) {
+        sliced_prefill_group_ = selected;
+        sliced_prefill_arithmetic_ = std::move(arithmetic);
+    }
     [[nodiscard]] std::uint32_t prefill_route_class(std::uint64_t rows, std::uint64_t positions = 0U) const {
-        return mini_group_route_class(rows) | (prompt_integer_rows_ && prompt_integer_rows_(rows, positions) ? 2U : 0U);
+        const auto shape = mini_group_route_class(rows);
+        if (sliced_prefill_group_ && sliced_prefill_arithmetic_)
+            return shape | (sliced_prefill_arithmetic_(rows, positions) << 2U);
+        return shape | (prompt_integer_rows_ && prompt_integer_rows_(rows, positions) ? 2U : 0U);
     }
     void set_group_refuse_draft_taps(bool refuse) noexcept { group_refuse_draft_taps_ = refuse; }
 
@@ -805,12 +814,14 @@ public:
             capacity.reason = why;
             return capacity;
         }
-        capacity.members = decode_rows_;
-        capacity.rows = std::uint64_t{kMiniGroupPasses} * prefill_rows_;
+        const unsigned members = sliced_prefill_group_ ? std::min(decode_rows_, prefill_rows_) : decode_rows_;
+        capacity.members = members;
+        capacity.passes = sliced_prefill_group_ ? members : kMiniGroupPasses;
+        capacity.rows = std::uint64_t{capacity.passes} * prefill_rows_;
         capacity.member_rows = prefill_rows_;
-        capacity.rejected_class_mask = 1U | 2U;  // mini_group_route_class: alone only; 2: the integer prefill class
-        capacity.passes = kMiniGroupPasses;
-        capacity.reason = "bf16-tile-rows";
+        capacity.rejected_class_mask = sliced_prefill_group_ ? 1U : 1U | 2U;
+        capacity.reason = sliced_prefill_group_ ? "sliced-prefill-rows" : "bf16-tile-rows";
+        capacity.fast = sliced_prefill_group_;
         return capacity;
     }
     void prefill_group_first(std::span<const unsigned> slots, std::span<const std::span<const unsigned>> prompts,
@@ -830,7 +841,20 @@ public:
             if (std::ranges::find(slots.first(m), slots[m]) != slots.begin() + static_cast<std::ptrdiff_t>(m))
                 throw std::invalid_argument("Inkling 2 Mini: duplicate slot in a prompt group");
         }
-        const auto passes = mini_group_pass_members(rows, prefill_rows_);
+        std::vector<serve::PrefillGroupPass> passes;
+        if (sliced_prefill_group_) {
+            const std::vector<unsigned> lengths(rows.begin(), rows.end());
+            passes = serve::plan_prefill_group_rows(lengths, prefill_rows_);
+        } else {
+            std::size_t first = 0U;
+            for (const auto count : mini_group_pass_members(rows, prefill_rows_)) {
+                auto& pass = passes.emplace_back();
+                pass.reserve(count);
+                for (std::size_t m = first; m < first + count; ++m)
+                    pass.push_back({m, 0U, static_cast<unsigned>(rows[m])});
+                first += count;
+            }
+        }
         for (std::size_t m = 0; m < members; ++m) {
             reset_slot(slots[m]);
             validate_inputs(slots_.at(slots[m])->state(), prompts[m], {});
@@ -845,34 +869,43 @@ public:
         // The prompt head is the lone prefill's: pick_next on the call's last row, no host scores, kind prefill.
         const bool screened = !backend_.lowbit_applies(MiniAppendKind::prefill, kMiniGroupSoloRows + 1U) &&
             mini_screened_pick(head_.reason, screen_.has_value(), MiniAppendKind::prefill, true, false, false);
-        std::size_t first = 0;
-        for (const auto count : passes) {
+        const bool batch_screened = sliced_prefill_group_ && screened && members <= screen_->max_lanes();
+        std::size_t shared_passes = 0U;
+        for (const auto& pass : passes) {
+            shared_passes += pass.size() > 1U ? 1U : 0U;
             groups_.clear();
             pass_ids_.clear();
             unsigned total = 0;
-            for (std::size_t m = first; m < first + count; ++m) {
-                auto& state = slots_.at(slots[m])->state();
-                groups_.push_back({&state, {state.committed(), static_cast<unsigned>(rows[m])}});
-                pass_ids_.insert(pass_ids_.end(), prompts[m].begin(), prompts[m].end());
-                total += static_cast<unsigned>(rows[m]);
+            for (const auto& slice : pass) {
+                auto& state = slots_.at(slots[slice.member])->state();
+                groups_.push_back({&state, {state.committed(), slice.rows}});
+                const auto ids = prompts[slice.member].subspan(slice.offset, slice.rows);
+                pass_ids_.insert(pass_ids_.end(), ids.begin(), ids.end());
+                total += slice.rows;
             }
             const auto embeddings = embeddings_.span().first(std::size_t{total} * kHiddenWidth);
             const auto hidden = hidden_.span().first(embeddings.size());
+            backend_.set_packed_prompt_projections(sliced_prefill_group_);
             try {
                 MiniResidentForward forward(backend_, workspace());
                 forward.append_batch(groups_, total, embeddings, hidden, [&] {
                     embed(pass_ids_, embeddings, total, MiniAppendKind::prefill);
                 }, [](MiniConstRows) {}, [] {});
             } catch (...) {
+                backend_.set_packed_prompt_projections(false);
                 backend_.abandon_capture();
                 throw;
             }
+            backend_.set_packed_prompt_projections(false);
             std::size_t at = 0;
-            for (std::size_t m = first; m < first + count; ++m) {
-                at += rows[m];
+            for (const auto& slice : pass) {
+                at += slice.rows;
+                const auto m = slice.member;
+                if (slice.offset + slice.rows != rows[m]) continue;
                 const float* input = hidden_.data() + (at - 1U) * kHiddenWidth;
                 mini_gpu::copy(group_heads_->data() + m * kHiddenWidth, input, std::size_t{kHiddenWidth} * sizeof(float),
                                mini_gpu::device_to_device, stream_.get());
+                if (batch_screened) continue;
                 if (screened) {
 #if defined(__HIPCC__)
                     greedy_.enqueue_produced([&](HipGreedyRowsReply* reply) {
@@ -894,8 +927,28 @@ public:
                 mini_gpu::synchronize(stream_.get());
                 tops[m] = checked_token(greedy_, 0U);
             }
-            first += count;
         }
+        if (batch_screened) {
+            const auto heads = static_cast<unsigned>(members);
+#if defined(__HIPCC__)
+            greedy_.enqueue_produced_rows(heads, [&](HipGreedyRowsReply* replies) {
+                return screen_->enqueue_lanes(group_heads_->data(), heads, kHiddenWidth, replies, stream_.get());
+            });
+#else
+            greedy_.enqueue_produced_rows(heads, [&](std::uint32_t* device_tokens) {
+                return screen_->enqueue(group_heads_->data(),
+                    ::strix::cuda::core::head_argmax::EmitIndexOrNone{device_tokens}, stream_.get(), heads, kHiddenWidth);
+            }, stream_.get());
+#endif
+            mini_gpu::synchronize(stream_.get());
+            for (std::size_t m = 0; m < members; ++m) {
+                tops[m] = checked_token(greedy_, m);
+                note_screened_pick();
+            }
+        }
+        if (sliced_prefill_group_)
+            std::cerr << "inkling2 prefill_batch members=" << members << " passes=" << passes.size()
+                      << " shared_passes=" << shared_passes << " row_budget=" << prefill_rows_ << '\n';
         last_logit_rows_ = static_cast<unsigned>(members);
         if (screened) pending_scores_ = {group_heads_->data(), static_cast<unsigned>(members), logits_.data()};
     }
@@ -1481,6 +1534,7 @@ public:
     // construction. No bool form: a bool would drop the class and run nearest@1 for mse / mse-gate-up.
     void set_moe_w4a4(moe_core::grouped_w4a4::Activations activations) { backend_.set_moe_w4a4(activations); }
     void set_wide_grouped_decode(lowprec::GroupedDecodeCapability caps) { backend_.set_wide_grouped_decode(caps); }
+    void set_prompt_fp8_attention(bool selected) { backend_.set_prompt_fp8_attention(selected); }
     void set_integer_projection(MiniIntegerSelection selection, profile::Name tier) {
         if (!selection.active()) return;
         backend_.set_integer_projection(selection, mini_integer_tier(tier));
@@ -2554,9 +2608,9 @@ private:
         facts.lowbit_timing = static_cast<bool>(lowbit_timing_);
         facts.compact_prompt_weights = backend_.lowbit_applies(MiniAppendKind::prefill, kMiniGroupSoloRows + 1U);
         // Static integer projections are load-wide. Request-scoped classes are checked per candidate.
-        facts.integer_class = backend_.integer_prefill() || (!prompt_integer_rows_ &&
+        facts.integer_class = backend_.integer_prefill() || (!sliced_prefill_group_ && !prompt_integer_rows_ &&
             (backend_.prefill_iu4_selected() || backend_.moe_w4a4_bound() || backend_.dense_a4w4_selected()));
-        facts.narrow_expert_image = weight_plan_.narrow_bytes() != 0U;
+        facts.narrow_expert_image = !sliced_prefill_group_ && weight_plan_.narrow_bytes() != 0U;
         facts.draft_taps = !draft_taps_.span().empty() &&
             (group_refuse_draft_taps_ ? *group_refuse_draft_taps_ : envcfg::flag("STRIX_INKLING_GROUP_TAPS_REFUSE", true));
         return mini_group_refusal(facts);
@@ -2693,7 +2747,9 @@ private:
     std::optional<bool> group_refuse_draft_taps_;  // resolved at HIP server load
     bool served_cli_route_;             // served route lever, fixed at construction (admits_served_route)
     [[maybe_unused]] bool explicit_packed_cohort_;  // HIP decode form independent of prefill
-    std::function<bool(std::uint64_t, std::uint64_t)> prompt_integer_rows_;  // set_prompt_integer_rows (empty: no integer class)
+    std::function<bool(std::uint64_t, std::uint64_t)> prompt_integer_rows_;
+    std::function<std::uint32_t(std::uint64_t, std::uint64_t)> sliced_prefill_arithmetic_;
+    bool sliced_prefill_group_ = false;  // set_prompt_integer_rows (empty: no integer class)
     bool calibrated_decode_;            // calibrated decode-only image bound (BF16 prefill rows, compact decode rows)
     core::ResidentGreedy greedy_;
     std::optional<mini_gpu::Buffer<float>> verify_logits_;

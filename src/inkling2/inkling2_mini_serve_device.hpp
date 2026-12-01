@@ -189,7 +189,7 @@ inline MiniServeCohort make_mini_device_cohort(
                 ? std::max(opt.verify_rows, 1U) : opt.verify_rows;
             levers = configure_mini_decoder(*decoder, opt.moe_w4a4, opt.combine_image, opt.prepared_round_fold,
                                             opt.attn_projected_bias, opt.screened_head, draft_verify_rows,
-                                            opt.route_prune, opt.dense_a4w4);
+                                            opt.route_prune, opt.dense_a4w4, opt.fp8_attention);
             // Admitted speculation: one-lane verify windows on any slot (per-slot tapes count in the slot's bytes). The
             // decoder declines windows on a calibrated low-bit target (mini_speculation_policy never requests both).
             windows = decoder->set_slot_windows(wants_windows);
@@ -310,6 +310,7 @@ inline MiniServeCohort make_mini_device_cohort(
                                          bool first) {
                     profile::Resolution selected;
                     resident.set_moe_w4a4(select_prompt(request.prompt_rows, request.positions, first, &selected));
+                    resident.set_prompt_fp8_attention(mini_prompt_fp8_attention(selected));
                     static_cast<void>(resident.set_dense_a4w4(mini_dense_a4w4(selected)));
                 };
                 // Route classification and execution resolve the same request. Integer prompts keep their solo pass.
@@ -319,6 +320,14 @@ inline MiniServeCohort make_mini_device_cohort(
                     return activations != moe_core::grouped_w4a4::Activations::bf16 ||
                            (kServeHip && mini_dense_a4w4(selected) != 0U);
                 });
+                if (opt.sliced_prefill && route) {
+                    decoder->set_sliced_prefill_group(true, [select_prompt](std::uint64_t tokens, std::uint64_t positions) {
+                        profile::Resolution selected;
+                        const auto experts = select_prompt(tokens, positions, false, &selected);
+                        return static_cast<std::uint32_t>(experts) | (mini_dense_a4w4(selected) << 8U) |
+                               (static_cast<std::uint32_t>(mini_prompt_fp8_attention(selected)) << 16U);
+                    });
+                }
             }
             const bool co_forward = mini_co_forward_requested(opt.tier, opt.weight_options.tier.env,
                 {profile::Phase::prefill, opt.context, lanes, scope.device_class});
@@ -417,6 +426,9 @@ inline MiniServeCohort make_mini_device_cohort(
               << " resident_slot_bytes " << slot_bytes * lanes
               << " profile " << mini_profile_name(opt.tier)
               << " moe_prefill " << moe_core::grouped_w4a4::identity(opt.moe_w4a4)
+              << (opt.fp8_attention ? " prefill_attention qkvr-wo-row-e4m3@1" : "")
+              << (opt.sliced_prefill ? " prefill_batch " : "")
+              << (opt.sliced_prefill ? cohort->prompt_group_capacity().reason : "")
               << (opt.route_prune ? " route_prune " : "") << (opt.route_prune ? kMiniRoutePrune : std::string_view{})
               << " served_route " << mini_served_route_startup_field(shown, cohort->prompt_tail_rows())
               << " prepared_round_fold " << mini_round_fold_startup_field(opt, levers)

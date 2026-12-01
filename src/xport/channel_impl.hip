@@ -432,7 +432,11 @@ void Channel<Traits>::submit_replay(const Replay& replay, std::uint64_t step) {
     }
     received_ = next_;
     const auto bytes = replay.jobs.back().bytes;
-    tail_deferred_ = options_.crc && options_.crc_deferred && bytes > kInlineCrcMax;
+    // A replay ends at a result boundary. Publish its optional CRC seal
+    // with its payload jobs, using the slot reserved in prepare_replay().
+    if (options_.crc && options_.crc_deferred && bytes > kInlineCrcMax)
+        job_at(jobs_posted_++) = Job{next_, 0, Tag{Kind::control, 0xFFFFFFFFU, 0}, true};
+    tail_deferred_ = false;
     last_local_ = tx_dev_ + (tx_slot(next_) - tx_host_);
     last_folded_ = replay.jobs.back().fold != RowFold::none ? fx_dev_ + ((next_ - 1) % options_.depth) * fx_stride_ : nullptr;
     publish_jobs();

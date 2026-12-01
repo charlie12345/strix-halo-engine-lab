@@ -369,7 +369,7 @@
 {"src/xport/channel_communicator.hpp", 0x8c51b5de9ba86bf1ULL},
 {"src/xport/channel_device.hpp", 0x689bfc5373fbe2faULL},
 {"src/xport/channel_hip.hpp", 0x07e9c6f68c917779ULL},
-{"src/xport/channel_impl.hip", 0xefcac3f66b15d729ULL},
+{"src/xport/channel_impl.hip", 0x2a30944afec3c847ULL},
 {"src/xport/channel_wait.hpp", 0xa4e81e861b97e78fULL},
 {"src/xport/communicator_backend.hpp", 0xd1ff9d8099ca168fULL},
 {"src/xport/crc32c_fold.hpp", 0xf655a5aebe618ad8ULL},

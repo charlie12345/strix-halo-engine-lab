@@ -695,7 +695,7 @@ int main(int argc, char** argv) {
         const bool resident_k1 = grouped_prepare && std::string_view(grouped_prepare) == "1";
         const auto tensor_formats = mini_tensor_weights(options.tier, cli::kMiniHipSchedule);
         const bool may_bind_target = tensor_formats.target() ||
-            ((options.tier.profile == profile::Name::fast || options.tier.profile == profile::Name::turbo) &&
+            ((options.tier.profile == strix::profile::Name::fast || options.tier.profile == strix::profile::Name::turbo) &&
              std::ranges::any_of(kMiniTensorFormatBands, [&](const auto& band) {
                  return (band.lever == kMiniTensorHead || band.lever == kMiniTensorAttention) &&
                         band.device == early.scope.device_class;

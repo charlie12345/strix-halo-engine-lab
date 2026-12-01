@@ -1083,7 +1083,7 @@ inline std::unique_ptr<serve::SerialGenerationDecoder> load_mini_cuda_program(co
                 std::optional<weight::microscaled::Nvfp4ScaleSearch> policy, bool fp8)
             : resident(input.checkpoint, input.positions, input.prefill_chunk, input.packed_decode, false,
                        roles, 0U, false, 1U, 0U, policy.has_value(), one_plane, false, pack, 0U, false, false,
-                       kv::Form::bf16, 0U, false, 0U,
+                       kv::Form::bf16, 0U, false, 0U, 0U, false, MiniTensorWeights{},
                        policy.value_or(weight::microscaled::Nvfp4ScaleSearch::mse_radius2)),
               program(with_levers(resident, w4a4, projected_bias, screened, fp8), EpilogueFusion,
                       mini_latency_forms(LatencyForms)),

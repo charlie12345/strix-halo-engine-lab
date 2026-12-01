@@ -40,7 +40,7 @@
 {"include/strix/serve/cohort_decode.hpp", 0x8dee6470153f4063ULL},
 {"include/strix/serve/cohort_lane_store.hpp", 0x043d99019dc17f0aULL},
 {"include/strix/serve/cohort_pair_hello.hpp", 0xedb4c9d631f27e27ULL},
-{"include/strix/serve/cohort_passes.hpp", 0x3a725ea9657330f7ULL},
+{"include/strix/serve/cohort_passes.hpp", 0xe5ed48b47006bfb7ULL},
 {"include/strix/serve/cohort_session.hpp", 0x6b0baf0200495ae5ULL},
 {"include/strix/serve/cohort_session_cli.hpp", 0xc58ef7da0ddd8a96ULL},
 {"include/strix/serve/engine.hpp", 0xa86cc8fd047e55f4ULL},

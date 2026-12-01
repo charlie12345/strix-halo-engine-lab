@@ -30,6 +30,7 @@
 // the same rule as sp::accept_greedy. A non-finite row the plain run would process (inside the kept rows) fails the
 // request, as plain greedy does.
 #include "strix/serve/cohort_decode.hpp"
+#include "strix/serve/cohort_passes.hpp"
 #include "strix/serve/fixed_kv_cohort.hpp"
 #include "strix/serve/pair_lane_spec.hpp"
 #include "strix/serve/pair_sampled_windows.hpp"
@@ -65,14 +66,7 @@ struct SpecStageOut {
     std::vector<std::uint32_t> id, flag;
 };
 
-// One committed window's accepted target rows and its next-token inputs.
-struct SpecKeep {
-    std::uint32_t slot, row0;
-    std::uint64_t pos;
-    std::uint32_t keep;
-    std::vector<std::uint32_t> catch_up;
-    std::uint32_t retained_pass_end = 0; // nonzero: row0 indexes the retained hidden image
-};
+using ::strix::serve::SpecKeep;
 
 struct CohortDecoderConfig {
     std::uint32_t slots = 0;          // engine slots (the cohort's lanes)
@@ -99,19 +93,7 @@ struct CohortDecoderConfig {
 
 template <class Ops>
 class GlmCohortDecoder {
-    static constexpr bool kOpsScores = requires(Ops& o, const Ops& view,
-        std::span<const ::strix::serve::ScoreRowCopy> copies, std::span<::strix::serve::CohortSampleWindow> windows,
-        TokenSampler& sampler) {
-        o.begin_cohort_scores(std::size_t{}, std::size_t{});
-        o.save_cohort_pass(std::uint32_t{}, std::uint32_t{}, copies);
-        o.finish_cohort_scores();
-        { view.cohort_vocabulary() } -> std::convertible_to<std::uint32_t>;
-        { o.cohort_score_row(std::uint32_t{}) } -> std::same_as<std::span<const float>>;
-        { view.cohort_device_sampling() } -> std::convertible_to<bool>;
-        o.sample_cohort_windows(windows);
-        { o.sample_cohort_first(std::uint32_t{}, std::uint32_t{}, sampler, std::uint64_t{}) }
-            -> std::convertible_to<std::uint32_t>;
-    };
+    static constexpr bool kOpsScores = ::strix::serve::ScoredRoundOps<Ops>;
 
 public:
     GlmCohortDecoder(Ops& ops, CohortDecoderConfig config) : ops_(ops), cfg_(config) {
@@ -125,11 +107,8 @@ public:
         if (cfg_.kmax + 1U > kMaxRows) throw std::invalid_argument("GLM cohort decoder: kmax + 1 exceeds the step rows");
         if (cfg_.kmax != 0U && !cfg_.mtp) throw std::invalid_argument("GLM cohort decoder: drafts need the MTP drafter");
         pos_.assign(cfg_.slots, 0U);
-        if (cfg_.sampled_windows) {
-            if (!kOpsScores || !cfg_.mtp)
-                throw std::invalid_argument("GLM cohort decoder: sampled windows need a scored MTP backend");
-            window_by_slot_.resize(cfg_.slots);
-        }
+        if (cfg_.sampled_windows && (!kOpsScores || !cfg_.mtp))
+            throw std::invalid_argument("GLM cohort decoder: sampled windows need a scored MTP backend");
     }
 
     void allocate_slots(std::uint32_t lanes) {
@@ -167,8 +146,7 @@ public:
             pos_[slot] += n;
             at += n;
         }
-        last_prefill_ = slot;
-        prefill_pick_ = next;
+        scored_round_.note_prefill(slot, next);
         return next;
     }
 
@@ -304,23 +282,18 @@ public:
     [[nodiscard]] std::uint32_t logit_width() const requires(kOpsScores) { return ops_.cohort_vocabulary(); }
 
     [[nodiscard]] std::span<const float> slot_window_logits(std::uint32_t slot, std::uint32_t row) requires(kOpsScores) {
-        return scored_row(slot, row);
+        return scored_round_.score_row(ops_, slot, row);
     }
     std::uint32_t sample_slot_window_row(std::uint32_t slot, std::uint32_t row, TokenSampler& sampler,
                                          std::uint64_t position) requires(kOpsScores) {
-        return sampler.decide(scored_row(slot, row), position, nullptr).token;
+        return sampler.decide(scored_round_.score_row(ops_, slot, row), position, nullptr).token;
     }
     std::uint32_t sample_slot_row(std::uint32_t row, TokenSampler& sampler, std::uint64_t position) requires(kOpsScores) {
-        if (scored_staged_)
-            return sampler.decide(ops_.cohort_score_row(score_by_row_.at(row)), position, nullptr).token;
-        if (row != 0U || last_prefill_ >= cfg_.slots || position != pos_[last_prefill_])
-            throw std::logic_error("GLM cohort decoder: the sampled prompt's final row is unavailable");
-        return ops_.sample_cohort_first(last_prefill_, prefill_pick_, sampler, position);
+        return scored_round_.sample_row(ops_, row, sampler, position, pos_);
     }
     void sample_slot_windows(std::span<::strix::serve::CohortSampleWindow> windows, bool mixed) requires(kOpsScores) {
-        if (!mixed || !scored_staged_) throw std::logic_error("GLM cohort decoder: no staged score image");
-        for (auto& window : windows) window.lane = score_by_row_.at(window.lane);
-        ops_.sample_cohort_windows(windows);
+        if (!mixed) throw std::logic_error("GLM cohort decoder: no staged score image");
+        scored_round_.sample(ops_, windows);
     }
 
     // ---- verify windows (the mixed pass)
@@ -334,7 +307,8 @@ public:
 
     void stage_slot_rows(std::span<const SlotRows> lanes, std::span<const std::uint32_t> tokens,
                          std::span<std::uint32_t> top) {
-        if (staged_ || round_staged_) throw std::logic_error("GLM cohort decoder: a staged pass is still open");
+        if (staged_ || round_staged_ || scored_round_.pending())
+            throw std::logic_error("GLM cohort decoder: a staged pass is still open");
         work_ = {};
         if (!wide()) {
             stage_pass(lanes, tokens, top);
@@ -382,80 +356,26 @@ public:
             stage_slot_rows(lanes, tokens, top);
             return;
         }
-        if (!cfg_.sampled_windows || scored_staged_ || staged_ || round_staged_ || lanes.size() != groups.size())
+        if (!cfg_.sampled_windows || staged_ || round_staged_ || scored_round_.pending())
             throw std::logic_error("GLM cohort decoder: cannot open a scored verify round");
-        ::strix::serve::check_slot_windows(kWho, lanes, tokens.size(), top.size(),
-                                           {cfg_.slots, max_slot_window(), max_mixed_round_rows()});
-        settle_keeps();
-        work_ = {};
-        std::size_t score_rows = 0;
-        for (std::size_t i = 0; i < groups.size(); ++i) {
-            if (groups[i].lane != lanes[i].slot || groups[i].rows != lanes[i].rows)
-                throw std::logic_error("GLM cohort decoder: score groups differ from the verify windows");
-            if (groups[i].reads_scores) score_rows += groups[i].rows;
-        }
-        ops_.begin_cohort_scores(tokens.size(), score_rows);
-        std::ranges::fill(window_by_slot_, kNoRow);
-        score_by_row_.assign(tokens.size(), kNoRow);
-        scored_.resize(lanes.size());
-        round_flag_.resize(tokens.size());
-        std::uint32_t next_score = 0;
-        ::strix::serve::for_each_slot_pass(lanes, kMaxRows, [&](std::size_t first, std::size_t count,
-                                                               std::size_t offset, std::size_t rows) {
-            const auto pass = lanes.subspan(first, count);
-            stage_pass(pass, tokens.subspan(offset, rows), top.subspan(offset, rows), false);
-            staged_ = false;
-            std::array<::strix::serve::ScoreRowCopy, kMaxRows> copies{};
-            std::size_t copy_count = 0;
-            const auto row0 = static_cast<std::uint32_t>(offset);
-            const auto width = static_cast<std::uint32_t>(rows);
-            for (std::size_t i = 0; i < count; ++i) {
-                auto& window = scored_[first + i];
-                window = {row0 + lane_offset_[i], row0 + staged_row0_[i], row0 + width, kNoRow, pass[i].rows};
-                window_by_slot_[pass[i].slot] = first + i;
-                std::copy_n(staged_out_.flag.begin() + staged_row0_[i], pass[i].rows, round_flag_.begin() + window.offset);
-                if (!groups[first + i].reads_scores) continue;
-                window.score = next_score;
-                copies[copy_count++] = {staged_row0_[i], next_score, pass[i].rows};
-                std::iota(score_by_row_.begin() + window.offset, score_by_row_.begin() + window.offset + pass[i].rows,
-                          next_score);
-                next_score += pass[i].rows;
-            }
-            ops_.save_cohort_pass(row0, width, std::span(copies).first(copy_count));
-            ++work_.passes;
-            work_.physical_rows += width;
-            work_.max_pass_rows = std::max(work_.max_pass_rows, width);
-        });
-        ops_.finish_cohort_scores();
-        scored_staged_ = true;
+        work_ = scored_round_.stage(ops_, lanes, tokens.size(), top.size(), groups,
+            {cfg_.slots, max_slot_window(), max_mixed_round_rows()}, kMaxRows,
+            [this] { settle_keeps(); work_ = {}; },
+            [&](std::span<const SlotRows> pass, std::size_t offset, std::size_t rows) {
+                stage_pass(pass, tokens.subspan(offset, rows), top.subspan(offset, rows), false);
+                staged_ = false;
+                return ::strix::serve::ScoredPassRows{staged_row0_, staged_out_.flag};
+            });
     }
 
-    [[nodiscard]] bool selected_commit_pending() const noexcept requires(kOpsScores) { return scored_staged_; }
+    [[nodiscard]] bool selected_commit_pending() const noexcept requires(kOpsScores) {
+        return scored_round_.pending();
+    }
 
     void commit_slot_rows(std::span<const SlotRows> lanes, std::span<const std::uint32_t> tokens,
                           std::span<const std::uint32_t> keep, std::span<const std::uint32_t> terminal)
         requires(kOpsScores) {
-        if (!scored_staged_ || lanes.size() != scored_.size() || tokens.size() != round_flag_.size() ||
-            terminal.size() != lanes.size())
-            throw std::logic_error("GLM cohort decoder: selected commit differs from staged verify");
-        ::strix::serve::check_slot_keeps(kWho, lanes, keep);
-        std::vector<SpecKeep> selected;
-        selected.reserve(lanes.size());
-        for (std::size_t i = 0; i < lanes.size(); ++i) {
-            if (keep[i] == 0U) continue;
-            const auto& window = scored_[i];
-            const auto flags = std::span(round_flag_).subspan(window.offset, keep[i]);
-            if (std::ranges::any_of(flags, [](auto flag) { return flag != 0U; }))
-                throw std::runtime_error("non-finite required row: request aborted (as plain sampling)");
-            const auto prefix = tokens.subspan(window.offset + 1U, keep[i] - 1U);
-            std::vector<std::uint32_t> catch_up(prefix.begin(), prefix.end());
-            catch_up.push_back(terminal[i]);
-            selected.push_back({lanes[i].slot, window.hidden, pos_[lanes[i].slot], keep[i], std::move(catch_up), window.pass_end});
-        }
-        std::ranges::sort(selected, {}, &SpecKeep::row0);
-        for (const auto& k : selected) pos_[k.slot] += k.keep;
-        kept_ = std::move(selected);
-        scored_staged_ = false;
+        kept_ = scored_round_.commit(lanes, tokens, keep, terminal, pos_);
     }
 
     void stage_pass(std::span<const SlotRows> lanes, std::span<const std::uint32_t> tokens,
@@ -513,10 +433,8 @@ public:
 
     void commit_slot_rows(std::span<const SlotRows> lanes, std::span<const std::uint32_t> tokens,
                           std::span<const std::uint32_t> keep) {
-        if (scored_staged_) {
-            if (std::ranges::any_of(keep, [](auto count) { return count != 0U; }))
-                throw std::logic_error("GLM cohort decoder: scored verify needs its selected tokens");
-            scored_staged_ = false;
+        if (scored_round_.pending()) {
+            scored_round_.discard(keep);
             return;
         }
         if (wide()) {
@@ -665,42 +583,12 @@ private:
         else kept_.push_back({slot, row0, pos, keep, {catch_up.begin(), catch_up.end()}});
     }
     void settle_keeps() {
-        if (kept_.empty()) return;
-        if (kept_.front().retained_pass_end != 0U) {
-            auto batch = std::span<const SpecKeep>(kept_);
-            while (!batch.empty()) {
-                const auto end = std::ranges::find_if(batch, [&](const auto& k) {
-                    return k.row0 >= batch.front().retained_pass_end;
-                });
-                const auto count = static_cast<std::size_t>(end - batch.begin());
-                ops_.spec_keep_batch(batch.first(count));
-                batch = batch.subspan(count);
-            }
-        } else if (!cfg_.batch_mtp) {
-            for (const auto& k : kept_) ops_.spec_keep(k.slot, k.row0, k.pos, k.keep, k.catch_up);
-        } else if (cfg_.step_rows <= kMaxRows) {
-            ops_.spec_keep_batch(kept_);
-        } else {
-            // The target may be wider than the MTP replay workspace. Keep
-            // each accepted prefix whole and settle every part before the target overwrites its hidden rows.
-            std::vector<SlotRows> windows;
-            windows.reserve(kept_.size());
-            for (const auto& keep : kept_) windows.push_back({keep.slot, keep.keep});
-            ::strix::serve::for_each_slot_pass(windows, kMaxRows,
-                [&](std::size_t first, std::size_t count, std::size_t, std::size_t) {
-                    ops_.spec_keep_batch(std::span<const SpecKeep>(kept_).subspan(first, count));
-                });
-        }
+        ::strix::serve::for_each_keep_pass(std::span<const SpecKeep>(kept_), cfg_.batch_mtp, cfg_.step_rows, kMaxRows,
+            [this](const SpecKeep& k) { ops_.spec_keep(k.slot, k.row0, k.pos, k.keep, k.catch_up); },
+            [this](std::span<const SpecKeep> pass) { ops_.spec_keep_batch(pass); });
         kept_.clear();
     }
 
-    [[nodiscard]] std::span<const float> scored_row(std::uint32_t slot, std::uint32_t row) requires(kOpsScores) {
-        if (!scored_staged_) throw std::logic_error("GLM cohort decoder: no pending score rows");
-        const auto& window = scored_.at(window_by_slot_.at(slot));
-        if (window.score == kNoRow || row >= window.rows)
-            throw std::logic_error("GLM cohort decoder: missing staged score row");
-        return ops_.cohort_score_row(window.score + row);
-    }
     [[nodiscard]] bool wide() const noexcept { return cfg_.lane_spec != ::strix::serve::PairLaneSpec::legacy; }
     void count_pass(std::size_t rows) {
         if (!wide()) return;
@@ -765,15 +653,7 @@ private:
     bool staged_ = false;
     bool round_staged_ = false;
     std::vector<std::uint32_t> round_flag_, round_keep_;
-    static constexpr auto kNoRow = ~std::uint32_t{0};
-    struct ScoredWindow {
-        std::uint32_t offset, hidden, pass_end, score, rows;
-    };
-    bool scored_staged_ = false;
-    std::uint32_t last_prefill_ = kNoRow, prefill_pick_ = 0U;
-    std::vector<ScoredWindow> scored_;
-    std::vector<std::uint32_t> score_by_row_;
-    std::vector<std::size_t> window_by_slot_;
+    ::strix::serve::ScoredRound scored_round_;
     ::strix::serve::CohortVerifyWork work_{};
     std::vector<SpecKeep> kept_;  // committed windows the next engine call settles (commit order)
 };

@@ -2,6 +2,7 @@
 
 #include "strix/env_flags.hpp"
 #include "strix/exec/cohort_limits.hpp"
+#include "strix/serve/slot_windows.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -32,6 +33,39 @@ namespace strix::serve {
 [[nodiscard]] constexpr unsigned cohort_window_rows(unsigned slots, unsigned rows_per_slot, unsigned capacity) noexcept {
     const auto limit = std::min(capacity, exec::kCohortTableMaxRows);
     return rows_per_slot != 0U && slots > limit / rows_per_slot ? limit : slots * rows_per_slot;
+}
+
+// Retained rows are already ordered by their hidden-image offsets. Otherwise
+// partition whole accepted windows by replay width, in their commit order.
+template <class Keep, class Single, class Run>
+void for_each_keep_pass(std::span<const Keep> keeps, bool batch, std::uint32_t target_rows,
+                        std::uint32_t replay_rows, Single&& one, Run&& run) {
+    if (keeps.empty()) return;
+    if (keeps.front().retained_pass_end != 0U) {
+        while (!keeps.empty()) {
+            const auto pass_end = keeps.front().retained_pass_end;
+            const auto end = std::ranges::find_if(keeps, [pass_end](const auto& k) { return k.row0 >= pass_end; });
+            const auto count = static_cast<std::size_t>(end - keeps.begin());
+            if (count == 0U) throw std::logic_error("kept rows start outside the retained pass");
+            run(keeps.first(count));
+            keeps = keeps.subspan(count);
+        }
+        return;
+    }
+    if (!batch) {
+        for (const auto& keep : keeps) one(keep);
+        return;
+    }
+    if (target_rows <= replay_rows) {
+        run(keeps);
+        return;
+    }
+    std::vector<session::SlotRows> windows;
+    windows.reserve(keeps.size());
+    for (const auto& keep : keeps) windows.push_back({keep.slot, keep.keep});
+    for_each_slot_pass(windows, replay_rows, [&](std::size_t first, std::size_t count, std::size_t, std::size_t) {
+        run(keeps.subspan(first, count));
+    });
 }
 
 struct CohortPasses {

@@ -122,6 +122,9 @@ public:
             offset += groups[i].rows;
         }
     }
+    void read_usable(std::span<std::uint32_t> usable) const {
+        std::copy_n(host_->usable, usable.size(), usable.begin());
+    }
     [[nodiscard]] std::uint32_t* device_usable() const noexcept { return device_->usable; }
     [[nodiscard]] const GreedyPrefixPass& host_batch() const noexcept { return host_->batch; }
     [[nodiscard]] const GreedyPrefixPass* device_batch() const noexcept { return &device_->batch; }

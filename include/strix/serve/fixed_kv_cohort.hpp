@@ -581,6 +581,31 @@ public:
         }
     }
 
+    [[nodiscard]] bool supports_resident_sampled() const override {
+        if constexpr (kMixed && requires(const Decoder& d) { d.admits_resident_sampled(); })
+            return lanes_binding_ && decoder_->admits_resident_sampled();
+        return false;
+    }
+
+    void verify_resident_sampled(std::span<const CohortGroup> groups, std::span<std::uint32_t> tokens,
+                                 std::span<std::uint32_t> top, std::span<const std::span<const std::uint32_t>> stops,
+                                 std::span<std::uint32_t> usable) override {
+        if constexpr (kMixed && requires(Decoder& d, std::span<const SlotRows> slots) {
+            d.stage_resident_sampled_slot_rows(slots, tokens, top, stops, usable);
+        }) {
+            if (groups.size() < 2U || stops.size() != groups.size() || usable.size() != groups.size() ||
+                tokens.size() > max_scored_verify_rows() || tokens.size() > max_batch_verify_rows())
+                throw std::invalid_argument("fixed KV cohort: invalid sampled resident round");
+            require_prefill_idle();
+            discard_staged();
+            withdraw();
+            validate_decode_groups(groups, tokens, top);
+            verify_mixed(groups, tokens, top, stops, {}, usable, tokens);
+        } else {
+            CohortBackend::verify_resident_sampled(groups, tokens, top, stops, usable);
+        }
+    }
+
     // The most rows (pending token plus drafts) of a lane's group: the decoder's window bound, else one row.
     [[nodiscard]] std::uint32_t max_window(std::uint32_t lane) const override {
         if constexpr (kWindows || kMixed) {
@@ -959,6 +984,11 @@ public:
         if constexpr (kSamples) return decoder_->samples_on_device();
         else return false;
     }
+    [[nodiscard]] bool samples_policy_on_device(const TokenSamplingPolicy& policy) const override {
+        if constexpr (kSamples && requires { decoder_->samples_policy_on_device(policy); })
+            return decoder_->samples_policy_on_device(policy);
+        return samples_on_device();
+    }
     [[nodiscard]] bool reads_window_rows() const override {
         if constexpr (kSelectiveMixedScores) return decoder_->mixed_slot_scores_supported();
         return kWindowLogits || kWindowSamples;
@@ -1037,7 +1067,7 @@ public:
             const auto first_score = co_forward_scores_.value_or(0U);
             for (auto& sample : samples) {
                 const auto w = std::ranges::find(windows_, sample.lane, &Window::lane);
-                if (w == windows_.end() || !w->reads_scores || w->rows != sample.drafts.size() + 1U)
+                if (w == windows_.end() || !w->reads_scores || sample.drafts.size() >= w->rows)
                     throw std::logic_error("fixed KV cohort: no sampled window rows for the lane");
                 sample.lane = mixed ? first_score + w->offset : 0U;
             }
@@ -1418,7 +1448,8 @@ private:
     // Score consumers use their packed row when it is readable, else a companion decode pass.
     void verify_mixed(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
                       std::span<std::uint32_t> top, std::span<const std::span<const std::uint32_t>> stops = {},
-                      std::span<std::uint32_t> keep = {}, std::span<std::uint32_t> usable = {}) {
+                      std::span<std::uint32_t> keep = {}, std::span<std::uint32_t> usable = {},
+                      std::span<std::uint32_t> resident_inputs = {}) {
         mixed_lanes_.clear();
         window_tokens_.clear();
         bool packed_scores = false;
@@ -1454,6 +1485,8 @@ private:
         }
         if (offset != tokens.size() || top.size() != tokens.size())
             throw std::invalid_argument("fixed KV cohort: verify tokens do not match the groups");
+        if (!resident_inputs.empty() && (!packed_scores || !reads_scores || !window_.empty()))
+            throw std::logic_error("fixed KV cohort: sampled resident round requires packed score rows");
         auto staged_limit = decoder_->max_mixed_rows();
         if constexpr (requires(const Decoder& decoder) { decoder.max_mixed_round_rows(); })
             staged_limit = max_round_verify_rows();
@@ -1468,7 +1501,15 @@ private:
                 packed_top = mixed_top_;
             }
             const auto lanes = std::span<const SlotRows>(mixed_lanes_);
-            if constexpr (requires { decoder_->stage_resident_slot_rows(lanes,
+            if (!resident_inputs.empty()) {
+                if constexpr (requires { decoder_->stage_resident_sampled_slot_rows(lanes,
+                        std::span<std::uint32_t>(window_tokens_), top, stops, usable); }) {
+                    decoder_->stage_resident_sampled_slot_rows(lanes, window_tokens_, packed_top, stops, usable);
+                    std::ranges::copy(window_tokens_, resident_inputs.begin());
+                } else {
+                    throw std::logic_error("fixed KV cohort: no sampled resident decoder");
+                }
+            } else if constexpr (requires { decoder_->stage_resident_slot_rows(lanes,
                     std::span<std::uint32_t>(window_tokens_), top, stops, keep, usable); }) {
                 if (!usable.empty()) decoder_->stage_resident_slot_rows(lanes, window_tokens_, packed_top, stops, keep, usable);
                 else decoder_->stage_slot_rows(lanes, window_tokens_, packed_top, reads_scores, stops, keep);

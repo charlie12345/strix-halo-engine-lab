@@ -598,7 +598,7 @@ private:
 #endif
           lane_slots_(std::max(lane_slots, 1U)), batch_lanes_(batch_capacity()),
           sampled_batches_(batched_proposals_ && (tier == profile::Name::fast || tier == profile::Name::turbo) &&
-                           envcfg::flag("STRIX_DFLASH_BATCH_SAMPLED", false, EnvFlagMatch::exact)),
+                           envcfg::flag("STRIX_DFLASH_BATCH_SAMPLED", true, EnvFlagMatch::exact)),
           draft_runner_({.id = "dflash", .kind = DraftKind::block, .graph = "dflash.block",
                          .block = c_.block, .layers = c_.layers, .noise_token = c_.mask_token,
                          .confidence = "selector_probability"},
@@ -938,7 +938,8 @@ public:
     // Device consumers can enqueue against this lane-major image on stream().
     // It has max_drafts() columns per lane, with LaneRequest::count live picks.
     // Finish the outstanding round before another operation reuses this owner.
-    [[nodiscard]] std::span<const resident_block_detail::Pick> enqueue_lane_drafts(std::span<const LaneRequest> lanes) {
+    [[nodiscard]] std::span<const resident_block_detail::Pick> enqueue_lane_drafts(std::span<const LaneRequest> lanes,
+                                                                                 bool readback = true) {
         if (!batched_proposals_) throw std::logic_error("DFlash batched proposal submission is disabled");
         check_lanes(lanes);
         last_round_lanes_.clear();
@@ -946,7 +947,7 @@ public:
         return resident_draft_transaction([&] {
             lane_contexts_.resize(lane_slots_);
             lane_replies_.start_device(lanes.size(), max_drafts(), lane_slots_);
-            lane_replies_.reserve_pinned();
+            if (readback) lane_replies_.reserve_pinned();
             if (!lane_input_host_) lane_input_host_.emplace(lane_slots_);
             if (!lane_input_device_) lane_input_device_.emplace(lane_slots_);
             const auto input = lane_input_host_->span().first(lanes.size());
@@ -974,6 +975,41 @@ public:
             last_round_lanes_.assign(lanes.begin(), lanes.end());
             return lane_replies_.device_rows();
         }, [&] { discard_lane_drafts(); });
+    }
+
+    bool reserve_sampled_round_inputs(std::span<const LaneRequest> lanes) {
+        if (!sampled_batches_ || failed_ || pending_lanes_ != 0U || lanes.empty() ||
+            (round_drafts_ && round_drafts_->pending)) return false;
+        check_lanes(lanes);
+        try {
+            if (!sampled_round_takes_) sampled_round_takes_.emplace(lane_slots_);
+            sampled_round_lanes_.assign(lanes.begin(), lanes.end());
+        } catch (const std::runtime_error&) {
+            return false;
+        }
+        const auto takes = sampled_round_takes_->host();
+        std::ranges::fill(takes, RoundDraftTake{});
+        for (std::uint32_t i = 0U; i < lanes.size(); ++i) {
+            const auto& lane = lanes[i];
+            takes[lane.slot] = {{lane.sequence, lane.position, lane.anchor, lane.count, true}, i};
+        }
+        return true;
+    }
+
+    [[nodiscard]] serve::ResidentRoundInputs enqueue_sampled_round_inputs() {
+        const auto picks = enqueue_lane_drafts(sampled_round_lanes_, false);
+        return {sampled_round_takes_->device(), nullptr, picks.data(), max_drafts(), vocab_out_};
+    }
+
+    void finish_sampled_round_inputs(std::span<const ::strix::session::SlotRows> windows,
+                                     std::span<const std::uint32_t> usable) noexcept {
+        if (pending_lanes_ == 0U) return;
+        for (std::size_t i = 0U; i < windows.size(); ++i) {
+            if (usable.empty() || usable[i] < windows[i].rows)
+                lane_contexts_[windows[i].slot].frontier.reset();
+        }
+        target_.side_stream().retire();
+        pending_lanes_ = 0U;
     }
 
     void finish_lane_drafts(std::span<LaneOffer> offers) {
@@ -2148,7 +2184,7 @@ private:
         serve::speculative_graph_lookahead_enabled() && exec::resident_draft_graph_requested();
     exec::DraftRunner draft_runner_;
 #if !defined(__HIPCC__)
-    const bool radix_top16_ = envcfg::flag("STRIX_CUDA_DFLASH_RADIX_TOP16", false);
+    const bool radix_top16_ = envcfg::flag("STRIX_CUDA_DFLASH_RADIX_TOP16", true);
 #endif
     ParallelBlockDrafter controller_;
 #if !defined(__HIPCC__)
@@ -2159,6 +2195,8 @@ private:
     std::vector<LaneContext> lane_contexts_;
     std::vector<LaneRequest> last_round_lanes_;
     std::optional<RoundDrafts> round_drafts_;
+    std::optional<serve::SpeculativeRoundHostBuffer<RoundDraftTake>> sampled_round_takes_;
+    std::vector<LaneRequest> sampled_round_lanes_;
     bool resident_inputs_declined_ = false;
     std::uint64_t round_binding_ = 0U;
     std::uint64_t round_reused_drafts_ = 0U;

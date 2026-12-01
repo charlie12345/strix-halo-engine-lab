@@ -13,6 +13,7 @@
 
 #include "strix/serve/short_first.hpp"
 #include "strix/session/kv.hpp"
+#include "strix/token_sampling_device.hpp"
 
 #include <algorithm>
 #include <array>
@@ -156,13 +157,13 @@ std::uint64_t token_limit(const CohortRequest& r) {
 // The sampled id of a lane's final row: on the device when the backend samples there, else the host sampler over
 // the row's final logits. Both record one decision in the sampler.
 std::uint32_t sample_lane(CohortBackend& backend, std::uint32_t lane, TokenSampler& sampler, std::uint64_t position) {
-    if (backend.samples_on_device()) return backend.sample_final(lane, sampler, position);
+    if (backend.samples_policy_on_device(sampler.policy())) return backend.sample_final(lane, sampler, position);
     return sampler.decide(backend.read_final_logits(lane), position, nullptr).token;
 }
 // The sampled id of row `row` of a lane's window (sampled drafts): decided as without a draft at its position.
 std::uint32_t sample_window_row(CohortBackend& backend, std::uint32_t lane, std::uint32_t row, TokenSampler& sampler,
                                 std::uint64_t position) {
-    if (backend.samples_on_device()) return backend.sample_row(lane, row, sampler, position);
+    if (backend.samples_policy_on_device(sampler.policy())) return backend.sample_row(lane, row, sampler, position);
     return sampler.decide(backend.read_row_logits(lane, row), position, nullptr).token;
 }
 
@@ -608,7 +609,7 @@ void CohortDecoder::submit(CohortRequest request) {
     else if (request.sampling.temperature != 0.0F) {
         try {
             validate_token_sampling_policy(request.sampling);
-            if (!backend_.supports_final_logits() && !backend_.samples_on_device())
+            if (!backend_.supports_final_logits() && !backend_.samples_policy_on_device(request.sampling))
                 error = "temperature: this cohort backend cannot read final logits";
         } catch (const std::invalid_argument& ex) {
             error = ex.what();
@@ -2135,11 +2136,24 @@ void CohortDecoder::step(std::uint64_t external_queued) {
             [](std::size_t count, const Lane* lane) { return count + lane->request.stop.size(); });
         return backend_.reserve_resident_round(proposals, stop_ids);
     };
+    const bool has_sampler = std::ranges::any_of(run, [](const Lane* lane) { return lane->sampler != nullptr; });
+    const auto resident_eligible = [&](std::size_t k) {
+        const auto& lane = *run[k];
+        if (lane.request.selection || (!has_sampler && lane.drafter)) return false;
+        if (!lane.sampler) return true;
+        return lane.sampled_drafts && lane.sampler->coupled() && !lane.sampler->rng_digest() &&
+            lane.sampler->options().force_reject_row == TokenSamplerOptions::forced_rejection_off &&
+            device_draft_sampling_enabled(lane.sampler->policy()) && rooms[k] < spec::sampled_window_max_rows &&
+            lane.request.stop.size() <= spec::sampled_window_max_stops;
+    };
     const bool resident_drafts = dynamic_depth && config_.device_greedy_prefix && n > 1U && !proposals.empty() &&
         !co_forward && !block_offers && resident_round_inputs_enabled() &&
         resident_round_fits(rooms, physical) &&
-        std::ranges::none_of(run, [](const Lane* lane) { return lane->sampler || lane->request.selection || lane->drafter; }) &&
-        reserve_resident();
+        (!has_sampler || (backend_.supports_resident_sampled() && backend_.samples_windows_in_round() &&
+            std::ranges::any_of(proposals, [](const auto& proposal) { return proposal.sampler != nullptr; }) &&
+            envcfg::flag("STRIX_SERVE_RESIDENT_SAMPLED_DRAFTS", true))) &&
+        std::ranges::all_of(std::views::iota(std::size_t{0}, n), resident_eligible) && reserve_resident();
+    const bool resident_sampled = resident_drafts && has_sampler;
     if (resident_drafts) {
         std::size_t offer = 0;
         for (std::size_t k = 0; k < n; ++k) {
@@ -2215,6 +2229,12 @@ void CohortDecoder::step(std::uint64_t external_queued) {
             drafts.assign(room, l.pending);
             acc.assign(room, config_.accept_prior);
             device_rows = room;
+            if (l.drafter) {
+                // Keep the lookup context current for any later foreground
+                // round. The resident target consumes only the model proposal.
+                std::vector<double> unused;
+                (void)l.drafter->begin_cycle_view(l.pending, {}, 0U, 0U, unused, config_.min_p);
+            }
         } else if (temp.offer) {
             temp.offered_block = l.speculator->complete(*temp.offer, acc);
             drafts = temp.offered_block.drafts;
@@ -2425,12 +2445,16 @@ void CohortDecoder::step(std::uint64_t external_queued) {
                 for (const Lane* lane : run) round.stops.push_back(lane->request.stop);
                 round.greedy_keep.assign(n, 0U);
                 round.resident_usable.assign(n, 1U);
-                backend_.verify_resident_greedy(groups, tokens, top, round.stops, round.greedy_keep, round.resident_usable);
+                if (resident_sampled)
+                    backend_.verify_resident_sampled(groups, tokens, top, round.stops, round.resident_usable);
+                else
+                    backend_.verify_resident_greedy(groups, tokens, top, round.stops, round.greedy_keep, round.resident_usable);
                 if (std::ranges::any_of(std::views::iota(std::size_t{0}, n), [&](std::size_t k) {
-                        return round.greedy_keep[k] == 0U || round.greedy_keep[k] > round.resident_usable[k] ||
-                               round.resident_usable[k] > groups[k].rows;
+                        return round.resident_usable[k] == 0U || round.resident_usable[k] > groups[k].rows ||
+                            (!resident_sampled &&
+                                (round.greedy_keep[k] == 0U || round.greedy_keep[k] > round.resident_usable[k]));
                     })) throw std::logic_error("cohort backend: invalid resident proposal prefix");
-                device_prefixes = true;
+                device_prefixes = !resident_sampled;
             } else if (riders.empty()) {
                 if (config_.device_greedy_prefix && n > 1U && tokens.size() > n &&
                     std::ranges::none_of(run, [](const Lane* lane) { return lane->sampler || lane->request.selection; })) {
@@ -2457,6 +2481,9 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         return;
     }
     const auto decision_begin = stamp();
+    const auto usable_rows = [&](std::size_t k) {
+        return resident_sampled ? round.resident_usable[k] : groups[k].rows;
+    };
     const bool can_abort = backend_.aborts_verify_lanes();
     const auto cancel = [&](Lane& l) {
         if (can_abort && !l.result.cancelled && l.request.cancelled && l.request.cancelled())
@@ -2475,20 +2502,20 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         static const bool batch_sampled_windows = envcfg::flag("STRIX_SERVE_BATCH_SAMPLED_WINDOWS", true);
         const bool scored_commit = backend_.selected_commit_pending();
         const auto eligible_sample = [&](std::size_t k) { return (scored_commit || groups[k].rows > 1U) && run[k]->sampler; };
-        if ((batch_sampled_windows || scored_commit) && backend_.samples_windows_in_round() &&
+        if ((batch_sampled_windows || scored_commit || resident_sampled) && backend_.samples_windows_in_round() &&
             std::ranges::any_of(std::views::iota(std::size_t{0}, n), eligible_sample)) {
             sampled_windows.resize(n);
             base = 0;
             for (std::size_t k = 0; k < n; ++k) {
                 Lane& l = *run[k];
-                const auto rows = groups[k].rows;
+                const auto rows = usable_rows(k);
                 if (rows <= spec::sampled_window_max_rows && l.sampler && !l.sampler->rng_digest() &&
                     !l.request.selection && l.request.stop.size() <= spec::sampled_window_max_stops && !cancel(l)) {
                     sample_windows.push_back({groups[k].lane, &*l.sampler, l.position + 1U,
                         std::span<const std::uint32_t>(tokens).subspan(base + 1U, rows - 1U), l.request.stop, {}});
                     sampled_windows[k] = static_cast<std::uint32_t>(sample_windows.size());
                 }
-                base += rows;
+                base += groups[k].rows;
             }
             if (!sample_windows.empty()) {
                 if (batch_sampled_windows) {
@@ -2515,10 +2542,11 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         auto& sampled = round.sampled;
         samples.clear();
         sampled.assign(n, 0U);
-        if (backend_.samples_on_device() && backend_.samples_in_round()) {
+        if (backend_.samples_in_round()) {
             for (std::size_t k = 0; k < n; ++k) {
                 Lane& l = *run[k];
-                if (groups[k].rows != 1U || window_result(k) || cancel(l) || l.request.selection || !l.sampler) continue;
+                if (groups[k].rows != 1U || window_result(k) || cancel(l) || l.request.selection || !l.sampler ||
+                    !backend_.samples_policy_on_device(l.sampler->policy())) continue;
                 if (const auto* prepared = round.decode[k].prepared) samples.push_back(prepared->sample);
                 else samples.push_back({groups[k].lane, l.sampler.get(), l.position + 1U, 0U, groups[k].generation});
                 sampled[k] = static_cast<std::uint32_t>(samples.size());
@@ -2528,12 +2556,13 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         base = 0;
         for (std::size_t k = 0; k < n; ++k) {
             Lane& l = *run[k];
-            const std::uint32_t rows = groups[k].rows;
+            const auto physical_rows = groups[k].rows;
+            const auto rows = usable_rows(k);
             auto& picked = round.decode[k];
             auto& chosen = picked.chosen;  // the ids each lane emits this step
             picked.refused.clear();
             if (cancel(l)) {
-                base += rows;
+                base += physical_rows;
                 continue;
             }
             if (l.pass_selects) {
@@ -2587,8 +2616,10 @@ void CohortDecoder::step(std::uint64_t external_queued) {
                         top[base + a - 1U] = result.last.token;
                         sampler->count(result.last);
                     } else if (rows == 1U) {
-                        top[base] = sampled[k] != 0U ? samples[sampled[k] - 1U].token
-                                                     : sample_lane(backend_, groups[k].lane, *sampler, l.position + 1U);
+                        if (sampled[k] != 0U) top[base] = samples[sampled[k] - 1U].token;
+                        else if (physical_rows != 1U)
+                            top[base] = backend_.sample_row(groups[k].lane, 0U, *sampler, l.position + 1U);
+                        else top[base] = sample_lane(backend_, groups[k].lane, *sampler, l.position + 1U);
                     } else if (!sampler->coupled()) {
                         for (std::uint32_t r = 1; r < rows; ++r) sampler->count_draft();
                         for (a = 0U; a < rows;) {
@@ -2640,7 +2671,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
                 chosen.assign(top.begin() + static_cast<std::ptrdiff_t>(base),
                               top.begin() + static_cast<std::ptrdiff_t>(base + a));
             }
-            base += rows;
+            base += physical_rows;
         }
         if (can_abort) {
             for (std::size_t k = 0; k < n; ++k) {

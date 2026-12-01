@@ -2,7 +2,10 @@
 
 #if defined(__HIPCC__)
 #include "strix/hip_token_sampling_device.hpp"
+#else
+#include "strix/cuda/token_sampling_device.hpp"
 #endif
+#include "strix/serve/device_sampled_windows.hpp"
 #include "strix/serve/prefill_group_rows.hpp"
 #include "strix/serve/paged_prefix.hpp"
 #include "strix/serve/resident_dense_policy.hpp"
@@ -24,6 +27,7 @@
 #include "strix/weight/levers.hpp"
 #include "serve/speculative_round.hpp"
 #include "serve/speculative_target_preview.hpp"
+#include "serve/resident_sampled_round.hpp"
 #include "strix/numeric/bf16_bits.hpp"
 
 #if defined(__HIPCC__)
@@ -84,6 +88,12 @@ template <class Decoder> class ResidentDSparkTarget;
 namespace strix::serve {
 
 namespace resident_detail {
+
+#if defined(__HIPCC__)
+using NativeSampler = HipTokenSamplerDevice;
+#else
+using NativeSampler = CudaTokenSamplerDevice;
+#endif
 
 struct PinnedLogitsDeleter {
     void operator()(float* address) const noexcept {
@@ -549,6 +559,10 @@ public:
                stop_ids <= core::GreedyPrefixPass::max_stops && admits_speculative_round();
     }
 
+    [[nodiscard]] bool admits_resident_sampled() const {
+        return samples_windows_in_round() && !resident_sampled_launch_failed_ && admits_resident_round_inputs(0U);
+    }
+
     [[nodiscard]] bool cohort_draft_ready(unsigned slot, std::uint64_t position) const {
         if (cohort_tap_rows_ == 0U || position == 0U || position > cohort_tap_rows_ || slot >= slots_.size())
             return false;
@@ -696,28 +710,16 @@ public:
     }
 
     void read_slot_window_logits(std::uint32_t slot, std::uint32_t row, std::span<float> output) {
-        unsigned offset = 0;
-        for (const auto& w : mixed_score_windows_) {
-            if (w.slot == slot && row < w.rows) {
-                read_slot_logits(offset + row, output);
-                return;
-            }
-            offset += w.rows;
-        }
-        if (staged_window_ != slot || row >= staged_window_score_rows_ || output.size() != Model::output_vocabulary)
-            throw std::logic_error("resident decoder: no scores for that verify row");
-        reserve_staged_logits(Model::output_vocabulary);
-        device::native::copy(staged_logits_.get(), verify_logits_->data() + ::strix::head::logit_row_offset(row, kLogitPitch),
-                       output.size_bytes(), device::native::device_to_host, stream_.get());
-        device::native::synchronize(stream_.get());
-        std::copy_n(staged_logits_.get(), Model::output_vocabulary, output.data());
+        if (output.size() != Model::output_vocabulary)
+            throw std::logic_error("resident decoder: invalid verify logits destination");
+        read_score_row(window_score_address(slot, row), output);
     }
 
-    using SampleWindows = std::function<void(std::span<serve::CohortSampleWindow>, const float*, unsigned,
-                                             std::uint32_t, void*)>;
-
-    void bind_sampled_windows(SampleWindows sample) { sample_windows_ = std::move(sample); }
-    [[nodiscard]] bool samples_windows_in_round() const noexcept { return static_cast<bool>(sample_windows_); }
+    void set_sampling_profile(profile::Name tier) {
+        device_cdf_rows_ = Backend::kBackendHip || resident_device_cdf_candidate(tier);
+        device_cdf_windows_ = device_sampled_windows_candidate(tier);
+    }
+    [[nodiscard]] bool samples_windows_in_round() const noexcept { return device_cdf_windows_; }
     [[nodiscard]] bool samples_rejection_windows() const noexcept { return samples_windows_in_round(); }
     [[nodiscard]] bool mixed_window_sampling_enabled() const noexcept { return samples_windows_in_round(); }
     [[nodiscard]] std::uint32_t max_mixed_score_rows() const noexcept {
@@ -736,18 +738,22 @@ public:
     }
 
     void sample_slot_windows(std::span<serve::CohortSampleWindow> windows, bool mixed) {
-        if (!sample_windows_) return;
+        if (!samples_windows_in_round()) return;
         if (mixed) materialize_scores();
         const auto* scores = mixed ? active_slot_scores() : verify_logits_->data();
         const auto rows = mixed ? last_logit_rows_ : staged_window_score_rows_;
-        sample_windows_(windows, scores, rows, kLogitPitch, stream_.get());
+        window_sampler_.template sample<std::logic_error>(windows, rows, [&](std::uint32_t row) {
+            return scores + ::strix::head::logit_row_offset(row, kLogitPitch);
+        }, kLogitPitch, Model::output_vocabulary, spec::sampled_window_max_rows, true, stream_.get(),
+           "invalid resident sampled window score row");
     }
 
     std::uint32_t sample_slot_window_row(std::uint32_t slot, std::uint32_t row, TokenSampler& sampler,
                                          std::uint64_t position) {
-        window_sampling_logits_.resize(Model::output_vocabulary);
-        read_slot_window_logits(slot, row, window_sampling_logits_);
-        return sampler.decide(window_sampling_logits_, position, nullptr).token;
+        const auto* logits = window_score_address(slot, row);
+        const bool cdf = device_cdf_windows_ && !sampler.rng_digest() &&
+            sampler.options().force_reject_row == TokenSamplerOptions::forced_rejection_off;
+        return sample_score_row(logits, sampler, position, cdf);
     }
 
     // Keeps the window's leading `keep` rows (0 discards it); `ids` are the staged window's tokens.
@@ -799,6 +805,13 @@ public:
         stage_mixed_slots(lanes, tokens, top, false, stops, keep, usable, tokens);
     }
 
+    void stage_resident_sampled_slot_rows(std::span<const ::strix::session::SlotRows> lanes, std::span<std::uint32_t> tokens,
+                                         std::span<std::uint32_t> top,
+                                         std::span<const std::span<const std::uint32_t>> stops,
+                                         std::span<std::uint32_t> usable) {
+        stage_mixed_slots(lanes, tokens, top, true, stops, {}, usable, tokens);
+    }
+
 private:
     void stage_mixed_slots(std::span<const ::strix::session::SlotRows> lanes, std::span<const std::uint32_t> tokens,
                            std::span<std::uint32_t> top, bool reads_scores,
@@ -814,10 +827,13 @@ private:
             throw std::invalid_argument("invalid resident mixed verify");
         if (reads_scores && (!mixed_slot_scores_supported() || total > max_mixed_score_rows()))
             throw std::invalid_argument("resident mixed verify cannot retain score rows");
-        if ((!stops.empty() || !keep.empty()) && (reads_scores || stops.size() != lanes.size() || keep.size() != lanes.size()))
-            throw std::invalid_argument("resident mixed verify needs one greedy prefix output and stop set per lane");
-        if (!usable.empty() && (!speculative_round_draft_ || usable.size() != keep.size() ||
-                                accepted.size() != tokens.size() || total > max_mixed_rows()))
+        const bool resident_sampled = reads_scores && !usable.empty();
+        if ((!stops.empty() || !keep.empty()) &&
+            (stops.size() != lanes.size() || (!resident_sampled && (reads_scores || keep.size() != lanes.size()))))
+            throw std::invalid_argument("resident mixed verify needs one stop set and prefix per lane");
+        if (!usable.empty() && (!speculative_round_draft_ || usable.size() != lanes.size() ||
+                                accepted.size() != tokens.size() || total > max_mixed_rows() ||
+                                (resident_sampled && !admits_resident_sampled())))
             throw std::invalid_argument("invalid resident draft round");
         if (staged_window_) throw std::logic_error("resident mixed verify: a window is staged");
         speculative_round_keeps_.clear();
@@ -849,13 +865,17 @@ private:
                     ? mixed_window_scores_->span().subspan(row * kLogitPitch, rows * kLogitPitch)
                     : std::span<float>{};
                 mixed_pass(lanes.subspan(lane, end - lane), tokens.subspan(row, rows), top.subspan(row, rows),
-                           reads_scores, keep.empty() ? stops : stops.subspan(lane, end - lane),
+                           reads_scores, stops.empty() ? stops : stops.subspan(lane, end - lane),
                            keep.empty() ? keep : keep.subspan(lane, end - lane), scores,
                            lane == 0U && end == lanes.size(), usable, accepted);
                 lane = end;
                 row += rows;
             }
         } catch (...) {
+            if (resident_sampled) {
+                try { device::native::synchronize(stream_.get()); } catch (...) {}
+                speculative_round_draft_->finish_sampled_inputs(lanes, {});
+            }
             try {
                 commit_slot_rows(lanes, tokens, std::vector<std::uint32_t>(lanes.size()));
             } catch (...) {
@@ -1692,37 +1712,80 @@ public:
         materialize_scores();
         if (row >= last_logit_rows_ || output.size() != Model::output_vocabulary)
             throw std::logic_error("resident decoder: no final logits for that decode lane");
-        reserve_staged_logits(Model::output_vocabulary);
-        device::native::copy(staged_logits_.get(), active_slot_scores() + ::strix::head::logit_row_offset(row, kLogitPitch),
-                       std::size_t{Model::output_vocabulary} * sizeof(float), device::native::device_to_host, stream_.get());
-        device::native::synchronize(stream_.get());
-        std::copy_n(staged_logits_.get(), Model::output_vocabulary, output.data());
+        read_score_row(active_slot_scores() + ::strix::head::logit_row_offset(row, kLogitPitch), output);
+    }
+
+    [[nodiscard]] bool samples_on_device() const noexcept { return device_cdf_rows_; }
+    [[nodiscard]] bool samples_policy_on_device(const TokenSamplingPolicy& policy) const {
+        return device_token_sampling_enabled(policy) &&
+            (samples_on_device() || samples_windows_in_round() || resident_device_single_support(policy));
     }
 
 #if defined(__HIPCC__)
-    [[nodiscard]] bool samples_on_device() const { return true; }
     std::uint32_t decode_sampled(std::uint32_t token, TokenSampler& sampler, std::uint64_t position) {
         (void)append(slots_.front()->state(), std::span<const unsigned>(&token, 1), true, {}, ResidentAppendKind::decode, {}, nullptr, true);
         last_logit_rows_ = 1U;
         return sample_slot_row(0U, sampler, position);
     }
+#endif
+
     std::uint32_t sample_slot_row(std::uint32_t row, TokenSampler& sampler, std::uint64_t position) {
         materialize_scores();
         if (row >= last_logit_rows_) throw std::logic_error("resident decoder: invalid sample row");
-        if (!device_token_sampling_enabled(sampler.policy())) {
-            sampling_host_.resize(Model::output_vocabulary);
-            read_slot_logits(row, sampling_host_);
-            return sampler.decide(sampling_host_, position, nullptr).token;
-        }
-        if (!token_sampler_) token_sampler_ = std::make_unique<HipTokenSamplerDevice>(Model::output_vocabulary, 1U);
         const auto* logits = active_slot_scores() + ::strix::head::logit_row_offset(row, kLogitPitch);
-        const DeviceSampleRow score{{{}, reinterpret_cast<std::uintptr_t>(logits),
-                                      std::uint64_t{Model::output_vocabulary} * sizeof(float), 0U}, position};
-        const auto decision = token_sampler_->decide(sampler, std::span(&score, 1), stream_.get()).front();
-        sampler.count(decision);
-        return decision.token;
+        return sample_score_row(logits, sampler, position, device_cdf_rows_);
     }
-#endif
+
+    [[nodiscard]] bool samples_in_round() const {
+        static const bool enabled = envcfg::flag("STRIX_SERVE_BATCH_SAMPLE_ROWS", true);
+        return enabled && (device_cdf_rows_ ? !batch_sample_rows_declined_ : resident_device_exact_sampling_enabled());
+    }
+
+    void sample_slot_rows(std::span<CohortSample> samples) {
+        materialize_scores();
+        if (std::ranges::any_of(samples, [&](const auto& sample) {
+                return sample.lane >= last_logit_rows_ || !sample.sampler;
+            })) throw std::logic_error("resident decoder: invalid round sample row");
+        if (!device_cdf_rows_) {
+            sample_single_support_rows(samples);
+            return;
+        }
+        std::array<DeviceSampleRow, device_sample_max_rows> scores{};
+        std::array<DeviceSampleGroup, device_sample_max_rows> groups{};
+        std::array<CohortSample*, device_sample_max_rows> pending{};
+        for (std::size_t first = 0U; first < samples.size(); first += groups.size()) {
+            std::size_t count = 0U;
+            for (auto& sample : samples.subspan(first, std::min(groups.size(), samples.size() - first))) {
+                if (!device_token_sampling_enabled(sample.sampler->policy()) || sample.sampler->rng_digest()) {
+                    sample.token = sample_slot_row(sample.lane, *sample.sampler, sample.position);
+                    continue;
+                }
+                scores[count] = device_score(active_slot_scores() + ::strix::head::logit_row_offset(sample.lane, kLogitPitch),
+                                             sample.position);
+                groups[count] = {sample.sampler, std::span(&scores[count], 1U)};
+                pending[count++] = &sample;
+            }
+            resident_detail::NativeSampler* batch = nullptr;
+            if (count > 1U && !batch_sample_rows_declined_) {
+                try {
+                    batch = &window_sampler_.device(Model::output_vocabulary, spec::sampled_window_max_rows);
+                } catch (const std::runtime_error&) {
+                    batch_sample_rows_declined_ = true;
+                }
+            }
+            if (!batch) {
+                for (auto* sample : std::span(pending).first(count))
+                    sample->token = sample_slot_row(sample->lane, *sample->sampler, sample->position);
+                continue;
+            }
+            const auto decisions = batch->decide(std::span(groups).first(count), stream_.get());
+            for (std::size_t row = 0; row < count; ++row) {
+                auto& sample = *pending[row];
+                sample.sampler->count(decisions[row]);
+                sample.token = decisions[row].token;
+            }
+        }
+    }
 
     // Read-only view of one lane's device state for state digests (tests, receipts): its cache plan, K and V
     // planes, recurrent histories and committed frontier. Slots never move; the view holds no copy.
@@ -3423,16 +3486,99 @@ private:
     bool slot_windows_{false};
     std::optional<std::uint32_t> staged_window_;  // the slot holding the one staged served window
     unsigned staged_window_score_rows_ = 0U;
-    SampleWindows sample_windows_;
+    bool device_cdf_rows_ = Backend::kBackendHip;
+    bool device_cdf_windows_ = false;
+    bool batch_sample_rows_declined_ = false;
+    DeviceWindowSampler<resident_detail::NativeSampler> window_sampler_;
     std::optional<device::native::Buffer<float>> mixed_window_scores_;
     std::uint32_t mixed_window_score_rows_ = 0U;
     bool retained_mixed_scores_ = false;
     std::vector<session::SlotRows> mixed_score_windows_;
-    std::vector<float> window_sampling_logits_;
-#if defined(__HIPCC__)
-    std::unique_ptr<HipTokenSamplerDevice> token_sampler_;
+    std::unique_ptr<resident_detail::NativeSampler> token_sampler_;
     std::vector<float> sampling_host_;
-#endif
+
+    [[nodiscard]] static DeviceSampleRow device_score(const float* logits, std::uint64_t position) {
+        return {{{}, reinterpret_cast<std::uintptr_t>(logits),
+                 std::uint64_t{Model::output_vocabulary} * sizeof(float), 0U}, position};
+    }
+
+    [[nodiscard]] const float* window_score_address(std::uint32_t slot, std::uint32_t row) {
+        unsigned offset = 0U;
+        for (const auto& window : mixed_score_windows_) {
+            if (window.slot == slot && row < window.rows) {
+                materialize_scores();
+                if (offset + row >= last_logit_rows_)
+                    throw std::logic_error("resident decoder: no packed scores for that verify row");
+                return active_slot_scores() + ::strix::head::logit_row_offset(offset + row, kLogitPitch);
+            }
+            offset += window.rows;
+        }
+        if (staged_window_ != slot || row >= staged_window_score_rows_)
+            throw std::logic_error("resident decoder: no scores for that verify row");
+        return verify_logits_->data() + ::strix::head::logit_row_offset(row, kLogitPitch);
+    }
+
+    void read_score_row(const float* logits, std::span<float> output) {
+        reserve_staged_logits(Model::output_vocabulary);
+        device::native::copy(staged_logits_.get(), logits, output.size_bytes(), device::native::device_to_host, stream_.get());
+        device::native::synchronize(stream_.get());
+        std::ranges::copy(std::span(staged_logits_.get(), output.size()), output.begin());
+    }
+
+    std::uint32_t sample_score_row(const float* logits, TokenSampler& sampler, std::uint64_t position, bool cdf) {
+        if (cdf && device_token_sampling_enabled(sampler.policy())) {
+            if (!token_sampler_)
+                token_sampler_ = std::make_unique<resident_detail::NativeSampler>(Model::output_vocabulary, 1U);
+            const auto score = device_score(logits, position);
+            const auto decision = token_sampler_->decide(sampler, std::span(&score, 1U), stream_.get()).front();
+            sampler.count(decision);
+            return decision.token;
+        }
+        if (resident_device_single_support(sampler.policy())) {
+            greedy_.enqueue_rows(std::span(logits, Model::output_vocabulary), 1U, kLogitPitch, stream_.get());
+            device::native::synchronize(stream_.get());
+            return count_single_support(sampler, position, 0U);
+        }
+        sampling_host_.resize(Model::output_vocabulary);
+        read_score_row(logits, sampling_host_);
+        return sampler.decide(sampling_host_, position, nullptr).token;
+    }
+    std::uint32_t count_single_support(TokenSampler& sampler, std::uint64_t position, std::size_t reply_row) {
+        const auto token = checked_token(greedy_, reply_row);
+        (void)sampler.uniforms(position, false);
+        sampler.count(TokenDecision{token});
+        return token;
+    }
+
+    void sample_single_support_rows(std::span<CohortSample> samples) {
+        const auto capacity = std::max(decode_rows_, mixed_verify_rows_);
+        while (!samples.empty()) {
+            auto& first = samples.front();
+            if (!resident_device_single_support(first.sampler->policy())) {
+                first.token = sample_slot_row(first.lane, *first.sampler, first.position);
+                samples = samples.subspan(1U);
+                continue;
+            }
+
+            // A pitched contiguous run can share the native argmax without
+            // gathering or moving vocabulary-sized rows.
+            std::uint32_t count = 1U;
+            const auto limit = std::min<std::size_t>(samples.size(), capacity);
+            while (count < limit && samples[count].lane == first.lane + count &&
+                   resident_device_single_support(samples[count].sampler->policy()))
+                ++count;
+            const auto* logits = active_slot_scores() + ::strix::head::logit_row_offset(first.lane, kLogitPitch);
+            const auto elements = ::strix::head::logit_rows_elements(count, Model::output_vocabulary, kLogitPitch);
+            greedy_.enqueue_rows(std::span(logits, elements), count, kLogitPitch, stream_.get());
+            device::native::synchronize(stream_.get());
+            for (std::uint32_t row = 0U; row < count; ++row) {
+                auto& sample = samples[row];
+                sample.token = count_single_support(*sample.sampler, sample.position, row);
+            }
+            samples = samples.subspan(count);
+        }
+    }
+
     std::unique_ptr<device::native::Buffer<float>> slot_tapes_;
 
     [[nodiscard]] std::uint64_t slot_tape_elements() const {
@@ -3527,6 +3673,7 @@ private:
                     std::span<float> retained_scores, bool whole_round,
                     std::span<std::uint32_t> usable, std::span<std::uint32_t> accepted) {
         const bool resident = !usable.empty();
+        const bool resident_sampled = resident && reads_scores;
         const auto rows = static_cast<unsigned>(ids.size());
         if (mixed_preview_ && mixed_preview_->pending()) {
             if (resident && whole_round && consume_mixed_preview(lanes, ids, top, stops, keep, usable, accepted)) {
@@ -3541,7 +3688,7 @@ private:
             discard_mixed_preview();
         }
         bool prefix = false;
-        if (!keep.empty()) {
+        if (!keep.empty() || resident_sampled) {
             if (!mixed_greedy_prefix_) mixed_greedy_prefix_.emplace();
             prefix = mixed_greedy_prefix_->prepare(lanes, ids, stops);
         }
@@ -3587,20 +3734,30 @@ private:
         auto* graphs = width == 0U ? nullptr : &backend_.programs().mixed_graphs(mixed_verify_rows_);
         const auto captures_before = graphs ? graphs->instantiations() : 0U;
         bool graphed = false;
-        auto* draft = whole_round && prefix && !reads_scores ? speculative_round_draft_ : nullptr;
+        auto* draft = whole_round && prefix && (!reads_scores || resident_sampled) ? speculative_round_draft_ : nullptr;
+        ResidentRoundInputs sampled_inputs{};
         std::uint64_t draft_key = 0U;
         bool repair_tapes = false;
         if (draft && !speculative_round_allocation_failed_ && admits_speculative_round()) {
             try {
-                draft_key = draft->prepare(lanes, ids, resident);
+                if (resident_sampled) {
+                    if (bucket <= exec::kCohortTableMaxRows) {
+                        if (!sampled_input_reply_) sampled_input_reply_.emplace(exec::kCohortTableMaxRows);
+                        sampled_inputs = draft->enqueue_sampled_inputs();
+                        draft_key = reinterpret_cast<std::uintptr_t>(sampled_inputs.picks);
+                    }
+                } else {
+                    draft_key = draft->prepare(lanes, ids, resident);
+                }
                 if (draft_key != 0U && bucket <= exec::kCohortTableMaxRows) {
                     if (!speculative_round_graph_)
                         speculative_round_graph_.emplace(stream_.get(), std::min(max_mixed_rows(), exec::kCohortTableMaxRows));
                     if (speculative_round_graph_->native_reply()) greedy_.reserve_device_only();
-                    repair_tapes = prepare_speculative_histories(lanes);
+                    if (!resident_sampled) repair_tapes = prepare_speculative_histories(lanes);
                 }
             } catch (const std::runtime_error& error) {
-                speculative_round_allocation_failed_ = true;
+                if (resident_sampled) resident_sampled_launch_failed_ = true;
+                else speculative_round_allocation_failed_ = true;
                 draft_key = 0U;
                 profile::record_decline({"serve-speculative-round", "capture", "eager", profile::DeclineOrigin::backend,
                     "model=" + std::string(Model::model_id), error.what()}, std::cerr);
@@ -3633,7 +3790,8 @@ private:
 #endif
                 greedy_.enqueue_rows(logits, rows, kLogitPitch, stream_.get(), !device_only);
             }
-            if (prefix && decide_prefix) mixed_greedy_prefix_->enqueue(lanes.size(), greedy_, stream_.get(), resident_table);
+            if (prefix && decide_prefix && !resident_sampled)
+                mixed_greedy_prefix_->enqueue(lanes.size(), greedy_, stream_.get(), resident_table);
         };
         const auto pick = [&](unsigned row) {
             if (speculative.launched && speculative_round_graph_->native_reply()) return speculative_round_graph_->pick(row);
@@ -3642,12 +3800,12 @@ private:
         AppendState::stage_batch(backend_.programs(), std::span<const typename AppendState::StagedGroup>(staged_groups_), [&] {
             if (draft_key != 0U) {
                 speculative = submit_speculative_round(lanes, ids, bucket, kind, cohort_width, lanes_screened,
-                    draft_key, repair_tapes, resident, [&](const exec::CohortTableRow* table) {
+                    draft_key, repair_tapes, resident, sampled_inputs, [&](const exec::CohortTableRow* table) {
                         run_mixed_program(forward, bucket, kind, cohort_width, table);
                     }, output);
                 if (speculative.launched) {
                     greedy_.replayed(rows);
-                    draft->submitted(resident);
+                    if (!resident_sampled) draft->submitted(resident);
                     return;
                 }
             }
@@ -3668,7 +3826,17 @@ private:
             }
         });
         for (unsigned r = 0; r < rows; ++r) top[r] = pick(r);
-        if (resident) {
+        if (resident_sampled) {
+            if (speculative.launched) {
+                mixed_greedy_prefix_->read_usable(usable);
+                sampled_input_reply_->read(accepted);
+            } else {
+                std::ranges::fill(usable, 1U);
+                resident_sampled_launch_failed_ = true;
+                std::fprintf(stderr, "%s sampled resident round declined: target graph unavailable\n", Model::short_name);
+            }
+            speculative_round_draft_->finish_sampled_inputs(lanes, usable);
+        } else if (resident) {
             if (speculative.launched) {
                 mixed_greedy_prefix_->read_resident(lanes, top, accepted, keep, usable);
                 if (repair_tapes) speculative_round_keeps_.assign(keep.begin(), keep.end());
@@ -3709,8 +3877,9 @@ private:
             if (speculative.captured) ++mixed_slot_work_.captures;
             else ++mixed_slot_work_.replays;
             if (speculative_round_launches_++ == 0U)
-                std::fprintf(stderr, "%s %s speculative round lanes=%zu rows=%u bucket=%u resident_inputs=%u\n",
-                             Model::short_name, Model::backend_kind.data(), lanes.size(), rows, bucket, resident ? 1U : 0U);
+                std::fprintf(stderr, "%s %s speculative round lanes=%zu rows=%u bucket=%u resident_inputs=%u sampled=%u\n",
+                             Model::short_name, Model::backend_kind.data(), lanes.size(), rows, bucket, resident ? 1U : 0U,
+                             resident_sampled ? 1U : 0U);
             if (stages_speculative_bucket() && (speculative.captured || speculative.continuation_captured)) {
                 static const bool trace = envcfg::flag("STRIX_DECODE_GRAPH_STATS", false);
                 if (trace)
@@ -3875,7 +4044,8 @@ private:
     serve::SpeculativeRoundGraph::Submission submit_speculative_round(
         std::span<const ::strix::session::SlotRows> lanes, std::span<const std::uint32_t> ids,
         unsigned width, ResidentAppendKind kind, unsigned cohort_width, bool screened,
-        std::uint64_t draft_key, bool repair_tapes, bool resident, Forward&& forward, Output&& output) {
+        std::uint64_t draft_key, bool repair_tapes, bool resident, const ResidentRoundInputs& sampled_inputs,
+        Forward&& forward, Output&& output) {
         if (width > exec::kCohortTableMaxRows) return {};
         backend_.prepare_route(width, kind, cohort_width);
         const auto taped = describe_mixed_windows(lanes);
@@ -3895,10 +4065,11 @@ private:
         };
         auto& tail = *speculative_round_draft_;
         const bool native_reply = speculative_round_graph_->native_reply();
+        const bool sampled = sampled_inputs.picks != nullptr;
         const auto enqueue_inputs = [&](auto* table) {
             if (resident)
-                speculative_round_graph_->enqueue_resident_inputs(tail.resident_inputs(), table, *mixed_greedy_prefix_,
-                                                                 lanes.size());
+                speculative_round_graph_->enqueue_resident_inputs(sampled ? sampled_inputs : tail.resident_inputs(),
+                                                                 table, *mixed_greedy_prefix_, lanes.size());
         };
         const auto enqueue_tail = [&](bool capturing) {
             tail.enqueue(*mixed_greedy_prefix_, greedy_, resident);
@@ -3910,7 +4081,8 @@ private:
         const exec::CohortProgramKey key{.width = width, .step = exec::CohortStepClass::mixed,
             .epilogue = epilogue,
             .layout = (static_cast<std::uint64_t>(lanes.size()) << 32U) | taped,
-            .format = ((repair_tapes ? speculative_round_history_epoch_ : 0U) << 2U) |
+            .format = ((repair_tapes ? speculative_round_history_epoch_ : 0U) << 3U) |
+                      (static_cast<std::uint64_t>(sampled_inputs.picks != nullptr) << 2U) |
                       (static_cast<std::uint64_t>(resident) << 1U) |
                       static_cast<std::uint64_t>(backend_.lowbit_chunk()),
             .profile = (static_cast<std::uint64_t>(kind) << 32U) |
@@ -3937,7 +4109,9 @@ private:
             }
             return submitted;
         };
-        if (stages_speculative_bucket()) {
+        // Sampled rounds keep their own continuation (scored draft inputs, no
+        // proposal tail); they use the keyed whole-round graph below.
+        if (stages_speculative_bucket() && !sampled) {
             const auto tape_rows = records ? groups_[taped].state->convolution_tape_rows() : 0U;
             const auto identity = resident_draft_identity();
             const serve::SpeculativeForwardBinding binding{identity, static_cast<unsigned>(kind), cohort_width, tape_rows};
@@ -3965,6 +4139,12 @@ private:
                 enqueue_inputs(table);
                 enqueue_target(table);
                 output(resident ? table : nullptr, native_reply);
+                if (sampled) {
+                    sampled_input_reply_->enqueue(table, ids.size(), stream_.get());
+                    speculative_round_graph_->enqueue_reply(backend_.resident_verify_flags(), capturing,
+                                                            greedy_.device_picks(), rows);
+                    return;
+                }
                 if (repair_tapes)
                     for (unsigned i = 0U; i < lanes.size(); ++i)
                         speculative_round_histories_[lanes[i].slot].plan->enqueue(i, *mixed_greedy_prefix_, stream_.get());
@@ -4055,6 +4235,8 @@ private:
     std::uint64_t speculative_round_history_epoch_ = 0U;
     bool speculative_round_allocation_failed_ = false;
     bool resident_round_launch_failed_ = false;
+    bool resident_sampled_launch_failed_ = false;
+    std::optional<ResidentSampleInputReply> sampled_input_reply_;
     std::optional<serve::SpeculativeRoundGraph> speculative_round_graph_;
     std::unique_ptr<SpeculativeTargetPreview> mixed_preview_;
     std::vector<SpeculativeTargetPreview::Row> mixed_preview_rows_;

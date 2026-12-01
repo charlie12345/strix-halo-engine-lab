@@ -1,9 +1,5 @@
 #pragma once
 
-#include "strix/serve/device_sampled_windows.hpp"
-#if !defined(__HIPCC__)
-#include "strix/cuda/token_sampling_device.hpp"
-#endif
 #include "inkling2_mini_drafters.hpp"
 #include "inkling2_mini_resident_model.hpp"
 #include "inkling2_mini_serve_lanes.hpp"
@@ -197,21 +193,7 @@ inline MiniServeCohort make_mini_device_cohort(
                 kServeHip && packed_decode, mini_kv_form(opt.kv), opt.kv_host_tail_rows, opt.experts_sp3,
                 cold_layers, mixed_verify_rows, opt.kv_paged, tensor_formats, opt.expert_nvfp4_policy,
                 opt.expert_affine4_dir, resident_draft, wide);
-            if (serve::device_sampled_windows_candidate(opt.tier)) {
-#if defined(__HIPCC__)
-                using Sampler = HipTokenSamplerDevice;
-#else
-                using Sampler = CudaTokenSamplerDevice;
-#endif
-                auto sampler = std::make_shared<serve::DeviceWindowSampler<Sampler>>();
-                decoder->bind_sampled_windows([sampler](std::span<serve::CohortSampleWindow> jobs,
-                    const float* logits, unsigned score_count, std::uint32_t pitch, void* stream) {
-                    sampler->sample<std::logic_error>(jobs, score_count, [&](std::uint32_t row) {
-                        return logits + ::strix::head::logit_row_offset(row, pitch);
-                    }, pitch, kOutputVocabulary, spec::sampled_window_max_rows, true, stream,
-                    "invalid Inkling sampled window score row");
-                });
-            }
+            decoder->set_sampling_profile(opt.tier);
             decoder->set_integer_projection(integer, opt.tier);
             dense_policy = decoder->bind_dense_profile(opt.tier);
             decoder->set_wide_served_rows(wide_rows);

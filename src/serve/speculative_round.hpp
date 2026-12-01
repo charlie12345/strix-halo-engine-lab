@@ -254,6 +254,8 @@ public:
     // A nonzero value identifies the launch bindings for this whole round.
     virtual std::uint64_t prepare(std::span<const session::SlotRows>, std::span<const std::uint32_t>, bool resident) = 0;
     [[nodiscard]] virtual ResidentRoundInputs resident_inputs() const = 0;
+    [[nodiscard]] virtual ResidentRoundInputs enqueue_sampled_inputs() { return {}; }
+    virtual void finish_sampled_inputs(std::span<const session::SlotRows>, std::span<const std::uint32_t>) noexcept {}
     virtual void enqueue(const core::CohortGreedyPrefix&, const core::ResidentGreedy&, bool resident) = 0;
     virtual void enqueue_draft(bool capturing, bool resident) = 0;
     virtual void submitted(bool resident) noexcept = 0;

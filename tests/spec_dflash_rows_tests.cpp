@@ -296,12 +296,12 @@ void test_radix_order() {
             case 2: score[i] = -static_cast<float>(i % 20U) * 0.042F; break;
             default: score[i] = i < 7U ? static_cast<float>(i) : std::numeric_limits<float>::infinity(); break;
             }
-            if (std::isfinite(score[i])) reference.offer(score[i] == 0.0F ? 0.0F : score[i], i, k);
+            if (std::isfinite(score[i])) reference.offer(score[i], i, k);
             keys[i] = rank_key(score[i], i);
         }
         std::partial_sort(keys.begin(), keys.begin() + k, keys.end(), std::greater<>{});
         for (unsigned i = 0; i < k; ++i) {
-            const float value = rank_value(keys[i]);
+            const float value = rank_value(keys[i], score.data());
             expect(reference.id[i] == rank_id(keys[i]), "radix key preserves exact order and lower-ID ties");
             expect(std::memcmp(&value, &reference.value[i], sizeof(value)) == 0, "radix key preserves FP32 or canonical padding");
         }

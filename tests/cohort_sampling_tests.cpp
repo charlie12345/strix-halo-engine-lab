@@ -1,4 +1,6 @@
+#include "strix/head_argmax.hpp"
 #include "strix/serve/cohort_decode.hpp"
+#include "strix/serve/device_sampled_windows.hpp"
 #include "strix/serve/job_sampling.hpp"
 
 #include <array>
@@ -27,7 +29,8 @@ std::array<float, 5> final_row(std::uint32_t fed, std::uint64_t position) {
 
 class FakeBackend final : public CohortBackend {
 public:
-    explicit FakeBackend(bool sampling = true, std::uint32_t count = 3) : sampling_(sampling), count_(count) {}
+    explicit FakeBackend(bool sampling = true, std::uint32_t count = 3, bool exact = false)
+        : sampling_(sampling), count_(count), exact_(exact) {}
 
     std::uint32_t lanes() const override { return count_; }
     std::uint32_t rows_per_forward() const override { return std::max(count_, 12U); }
@@ -75,6 +78,21 @@ public:
         return logits_.at(lane);
     }
 
+    bool samples_policy_on_device(const strix::TokenSamplingPolicy& policy) const override {
+        return exact_ && resident_device_single_support(policy);
+    }
+    bool samples_in_round() const override { return exact_; }
+    void sample_round(std::span<CohortSample> samples) override {
+        peak_samples = std::max(peak_samples, samples.size());
+        CohortBackend::sample_round(samples);
+    }
+    std::uint32_t sample_final(std::uint32_t lane, strix::TokenSampler& sampler, std::uint64_t position) override {
+        (void)sampler.uniforms(position, false);
+        const auto token = strix::head_argmax::reference(logits_.at(lane)).index;
+        sampler.count(strix::TokenDecision{token});
+        return token;
+    }
+
     void commit(std::span<const std::uint32_t> accept) override {
         std::size_t offset = 0;
         for (std::size_t i = 0; i < accept.size(); ++i) {
@@ -89,7 +107,7 @@ public:
 
     void release(std::uint32_t) override {}
 
-    std::size_t peak_lanes = 0;
+    std::size_t peak_lanes = 0, peak_samples = 0;
     std::array<std::vector<std::uint32_t>, 16> committed;
     unsigned reads = 0;
     unsigned score_flag_errors = 0;
@@ -98,6 +116,7 @@ public:
 private:
     bool sampling_;
     std::uint32_t count_;
+    bool exact_;
     std::array<std::uint64_t, 16> positions_{};
     std::array<std::uint32_t, 16> markers_{};
     std::array<std::array<float, 5>, 16> logits_{};
@@ -132,6 +151,17 @@ std::vector<std::uint32_t> reference(const CohortRequest& request) {
 }  // namespace
 
 int main() {
+    const std::array<float, 5U> tied{-1.0F, -0.0F, 0.0F, -1.0F, -2.0F};
+    const strix::TokenSamplingPolicy single_support{0.6F, 1U, 0.9F, 0.1F, 93U};
+    strix::TokenSampler single(single_support);
+    const auto exact_id = strix::head_argmax::reference(tied).index;
+    for (std::uint64_t pos = 0U; pos < 64U; ++pos)
+        check(single.decide(tied, pos, nullptr).token == exact_id && exact_id == 1U,
+              "top-k 1 is the same finite first maximum for every draw, including signed zeros");
+    check(resident_device_single_support(single_support) ==
+              (strix::device_token_sampling_enabled(single_support) && strix::envcfg::flag("STRIX_SERVE_EXACT_SAMPLING", true)),
+          "single-support device admission honors the exact and host off switches");
+
     const CohortRequest greedy{1, std::vector<std::uint32_t>(32, 1), 64, {}};
     auto zero = greedy;
     zero.sampling = {0.0F, 3U, 0.875F, 0.125F, 51U};
@@ -172,6 +202,20 @@ int main() {
     auto focal = sampled;
     focal.sampler_options.trace_rng = true;
     FakeBackend baseline(true, 1);
+    auto exact = focal;
+    exact.sampling.top_k = 1U;
+    auto exact_peer = exact;
+    exact_peer.id = 4U;
+    FakeBackend exact_batch(true, 3U, true);
+    const auto exact_results = run(exact_batch, {exact, exact_peer, other_seed});
+    check(exact_results.at(exact.id).ids == reference(exact) &&
+              exact_results.at(exact_peer.id).ids == reference(exact_peer) &&
+              exact_results.at(other_seed.id).ids == reference(other_seed),
+          "policy-limited device rounds preserve sampled IDs and leave other policies on the host");
+    if (resident_device_single_support(exact.sampling))
+        check(exact_batch.peak_samples == 2U && exact_batch.reads == other_seed.max_tokens,
+              "only the two eligible samples share the device round");
+
     const auto one = run(baseline, {focal}).at(focal.id);
     const auto expected = reference(focal);
     check(one.ids == expected && one.sampling_receipt.find("\"rng_digest\":") != std::string::npos,

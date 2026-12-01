@@ -95,7 +95,8 @@ void CohortLaneTarget::verify(std::span<const std::uint32_t> tokens, std::vector
             if (device_selected_) return;
             spec::select_linear_rows(tokens.subspan(1), greedy, [&](std::uint32_t row) {
                 const auto position = first_position_ + row;
-                if (backend_.samples_on_device()) return backend_.sample_row(lane_, row, *sampler_, position);
+                if (backend_.samples_policy_on_device(sampler_->policy()))
+                    return backend_.sample_row(lane_, row, *sampler_, position);
                 return sampler_->decide(backend_.read_row_logits(lane_, row), position, nullptr).token;
             });
         } catch (...) {

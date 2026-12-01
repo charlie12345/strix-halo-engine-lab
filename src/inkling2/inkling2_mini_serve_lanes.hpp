@@ -107,23 +107,27 @@ public:
     bool reserve_resident_round(std::span<serve::CohortProposal> lanes) override {
         resident_sidecar_ = false;
         if (block_reply_pending_) return false;
-        if (mixed_dflash_ && dflash_ && !block_declined_ && reserve_block_inputs(lanes)) return true;
+        const bool sampled = std::ranges::any_of(lanes, [](const auto& lane) { return lane.sampler != nullptr; });
+        if (mixed_dflash_ && dflash_ && !block_declined_ && reserve_block_inputs(lanes, sampled)) return true;
+        if (sampled) return false;
         resident_sidecar_ = mixed_dspark_ && dspark_ && dspark_->reserve_round_inputs(lanes);
         return resident_sidecar_;
     }
 
 private:
-    bool reserve_block_inputs(std::span<serve::CohortProposal> lanes) {
+    bool reserve_block_inputs(std::span<serve::CohortProposal> lanes, bool sampled) {
         block_lanes_.clear();
         const MiniDFlashTarget target{decoder_};
         for (const auto& lane : lanes) {
-            if (lane.output != serve::CohortOutput::greedy || !decoder_.cohort_draft_ready(lane.lane, lane.position))
+            if (!decoder_.cohort_draft_ready(lane.lane, lane.position) ||
+                (lane.output != serve::CohortOutput::greedy && (!lane.sampler || !dflash_->samples_lane_draft(*lane.sampler))))
                 return false;
             const auto position = static_cast<unsigned>(lane.position);
             block_lanes_.push_back({lane.lane, position, lane.pending, std::min(lane.room, dflash_->max_drafts()),
-                                    target.lane_sequence(lane.lane), target.lane_taps(lane.lane, position)});
+                                    target.lane_sequence(lane.lane), target.lane_taps(lane.lane, position), lane.sampler});
         }
-        if (!dflash_->reserve_round_inputs(block_lanes_)) return false;
+        if (sampled ? !dflash_->reserve_sampled_round_inputs(block_lanes_) : !dflash_->reserve_round_inputs(block_lanes_))
+            return false;
         for (std::size_t i = 0; i < lanes.size(); ++i) lanes[i].room = block_lanes_[i].count;
         return true;
     }
@@ -224,6 +228,14 @@ private:
     [[nodiscard]] serve::ResidentRoundInputs resident_inputs() const override {
         return resident_sidecar_ ? dspark_->resident_round_inputs() : dflash_->resident_round_inputs();
     }
+    [[nodiscard]] serve::ResidentRoundInputs enqueue_sampled_inputs() override {
+        return dflash_->enqueue_sampled_round_inputs();
+    }
+    void finish_sampled_inputs(std::span<const ::strix::session::SlotRows> windows,
+                               std::span<const std::uint32_t> usable) noexcept override {
+        dflash_->finish_sampled_round_inputs(windows, usable);
+    }
+
     void enqueue(const core::CohortGreedyPrefix& prefix, const core::ResidentGreedy& greedy, bool resident) override {
         if (!resident || !resident_sidecar_) dflash_->enqueue_round_lookahead(prefix, greedy, resident);
     }

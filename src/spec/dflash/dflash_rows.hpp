@@ -151,9 +151,10 @@ STRIX_DFLASH_HD inline std::uint32_t rank_id(std::uint64_t key) {
     return ~static_cast<std::uint32_t>(key);
 }
 
-STRIX_DFLASH_HD inline float rank_value(std::uint64_t key) {
+STRIX_DFLASH_HD inline float rank_value(std::uint64_t key, const float* logits) {
     if (key == 0U) return negative_infinity();
     const auto ordered = static_cast<std::uint32_t>(key >> 32U);
+    if (ordered == 0x80000000U) return logits[rank_id(key)];  // signed zero is a rank tie, but payload bits stay intact
     return weight::scalar_float::u2f((ordered & 0x80000000U) != 0U ? ordered ^ 0x80000000U : ~ordered);
 }
 

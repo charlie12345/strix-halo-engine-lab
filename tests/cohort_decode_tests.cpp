@@ -7,6 +7,7 @@
 #include "strix/serve/proposal_depth.hpp"
 #include "strix/spec/draft/draft_depth.hpp"
 #include "strix/spec/round_frontier.hpp"
+#include "strix/token_sampling_device.hpp"
 
 #include <algorithm>
 #include <array>
@@ -438,12 +439,56 @@ void test_sampled_resident_lane() {
 
 class SampledWindowFixture final : public FakeBackend {
 public:
-    explicit SampledWindowFixture(bool batch) : FakeBackend(3U, 24U, 23U), batch_(batch) {}
+    explicit SampledWindowFixture(bool batch, bool resident = false)
+        : FakeBackend(3U, 24U, 23U), batch_(batch), resident_(resident) {}
     [[nodiscard]] bool supports_final_logits() const override { return true; }
     [[nodiscard]] bool reads_window_rows() const override { return true; }
     [[nodiscard]] bool samples_windows_in_round() const override { return batch_; }
     [[nodiscard]] bool device_drafts() const override { return true; }
     [[nodiscard]] std::uint32_t max_window(std::uint32_t) const override { return 8U; }
+
+    [[nodiscard]] bool supports_resident_sampled() const override { return resident_; }
+    [[nodiscard]] bool proposes_in_round() const override { return resident_; }
+    [[nodiscard]] std::uint32_t max_batch_verify_rows() const override { return resident_ ? rows_ : 0U; }
+
+    bool reserve_resident_round(std::span<CohortProposal> lanes, std::size_t) override {
+        check(resident_ && !lanes.empty(), "sampled fixture receives a resident grant");
+        offers_.assign(lanes.begin(), lanes.end());
+        return true;
+    }
+
+    void verify_resident_sampled(std::span<const CohortGroup> groups, std::span<std::uint32_t> tokens,
+                                std::span<std::uint32_t> top, std::span<const std::span<const std::uint32_t>>,
+                                std::span<std::uint32_t> usable) override {
+        ++resident_passes;
+        std::size_t offset = 0;
+        for (std::size_t i = 0; i < groups.size(); ++i) {
+            const auto group = groups[i];
+            const auto offer = std::ranges::find(offers_, group.lane, &CohortProposal::lane);
+            usable[i] = 1U;
+            if (group.rows > 1U && group.lane == 2U) {
+                ++unavailable;
+            } else if (group.rows > 1U && offer != offers_.end()) {
+                std::vector<std::uint32_t> ids;
+                std::vector<double> probabilities;
+                propose(*offer, ids, probabilities);
+                const auto count = group.rows - 1U;
+                check(ids.size() >= count, "resident fixture respects the grant");
+                std::ranges::copy(std::span(ids).first(count), tokens.subspan(offset + 1U).begin());
+                usable[i] += count;
+                resident_rows += count;
+            }
+            offset += group.rows;
+        }
+        offers_.clear();
+        verify(groups, tokens, top);
+    }
+
+    std::uint32_t sample_row(std::uint32_t lane, std::uint32_t row, strix::TokenSampler& sampler,
+                             std::uint64_t position) override {
+        ++row_reads;
+        return sampler.decide(scores(lane, row), position, nullptr).token;
+    }
 
     void propose(const CohortProposal& p, std::vector<std::uint32_t>& ids, std::vector<double>& prob) override {
         auto ctx = ctx_.at(p.lane);
@@ -490,6 +535,7 @@ public:
     }
 
     std::size_t max_sample_lanes = 0, row_reads = 0, rejections = 0;
+    std::size_t resident_passes = 0, resident_rows = 0, unavailable = 0;
 
 private:
     std::span<const float> scores(std::uint32_t lane, std::uint32_t row) {
@@ -503,6 +549,8 @@ private:
     }
 
     bool batch_;
+    bool resident_;
+    std::vector<CohortProposal> offers_;
     std::array<float, 23U> logits_{};
 };
 
@@ -544,6 +592,46 @@ void test_batched_sampled_windows() {
     }
     check(device.max_sample_lanes > 1U && device.row_reads > 0U && device.row_reads < reference.row_reads &&
           device.rejections > 0U, "batch has concurrent windows, a rejection and a reference fallback");
+}
+
+void test_sampled_resident_round() {
+    SampledWindowFixture backend(true, true);
+    CohortConfig cfg;
+    cfg.context_draft = true;
+    cfg.device_greedy_prefix = true;
+    cfg.burst_admission = true;
+    cfg.prompt_group.max_members = backend.lanes();
+    cfg.dynamic_draft_depth = true;
+    cfg.learn_cost = false;
+    cfg.accept_prior = 0.9;
+    cfg.prior = {32.0, 1.0, 0.0, 0.0};
+    cfg.max_num_batched_tokens = 20U;
+    CohortDecoder decoder(backend, cfg);
+    std::vector<CohortRequest> jobs;
+    for (std::uint32_t lane = 0U; lane < backend.lanes(); ++lane) {
+        jobs.push_back({lane, {1U, lane + 1U}, 32U, {}});
+        auto& request = jobs.back();
+        request.sampling.temperature = lane == 1U ? 0.0F : 0.6F;
+        request.sampling.seed = 123U + lane;
+        request.sampler_options.acceptance = strix::SampledAcceptance::coupled;
+        if (lane == 0U) request.stop = {solo(request, 23U)[7]};
+        decoder.submit(request);
+    }
+    decoder.run();
+    const auto results = decoder.take_finished();
+    check(results.size() == jobs.size(), "sampled resident fixture completes all requests");
+    for (const auto& result : results) {
+        check(result.error.empty(), "sampled resident request succeeds: " + result.error);
+        check(result.ids == solo(jobs.at(result.id), 23U),
+              "sampled resident input, stop, and anchor-only fallback preserve target IDs");
+    }
+    if (resident_round_inputs_enabled() && dynamic_draft_depth_enabled() &&
+        strix::device_draft_sampling_enabled(jobs.front().sampling) &&
+        strix::envcfg::flag("STRIX_SERVE_RESIDENT_SAMPLED_DRAFTS", true))
+        check(backend.resident_passes > 0U && backend.resident_rows > 0U && backend.unavailable > 0U,
+              "fixture stages sampled and greedy resident IDs and exercises an unavailable lane");
+    else
+        check(backend.resident_passes == 0U, "resident sample off switch uses foreground proposals");
 }
 
 std::vector<CohortRequest> requests(std::uint32_t count, std::uint32_t vocab) {
@@ -2539,6 +2627,7 @@ int main() {
     test_resident_round_inputs();
     test_sampled_resident_lane();
     test_batched_sampled_windows();
+    test_sampled_resident_round();
     test_draft_premium_gate(false);
     test_draft_premium_gate(true);
     test_cold_lookup();

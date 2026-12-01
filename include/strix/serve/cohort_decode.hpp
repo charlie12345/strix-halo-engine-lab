@@ -264,6 +264,7 @@ public:
     // sampler.uniforms(position, false).plain, and records the decision with sampler.count(decision) exactly once, as
     // decide() does, so the sampler's stats and receipt stay the host path's. Default false: never called.
     [[nodiscard]] virtual bool samples_on_device() const { return false; }
+    [[nodiscard]] virtual bool samples_policy_on_device(const TokenSamplingPolicy&) const { return samples_on_device(); }
     virtual std::uint32_t sample_final(std::uint32_t lane, TokenSampler& sampler, std::uint64_t position);
     // Keeps accept[g] (1..rows) leading rows of group g of the last verify, discards the rest.
     virtual void commit(std::span<const std::uint32_t> accept) = 0;
@@ -314,12 +315,20 @@ public:
     // Round proposal: a drafter that serves N lanes in one pass (one draft forward per round instead of one per lane).
     // Optionally narrow the requested rooms to prefixes of a prior resident
     // proposal, using submission metadata alone. A successful offer is
-    // consumed by verify_resident_greedy; no foreground draft is needed.
+    // consumed by the corresponding resident verify hook.
     virtual bool reserve_resident_round(std::span<CohortProposal>, std::size_t /*stop_ids*/) { return false; }
     virtual void verify_resident_greedy(std::span<const CohortGroup>, std::span<const std::uint32_t>,
         std::span<std::uint32_t>, std::span<const std::span<const std::uint32_t>>, std::span<std::uint32_t>,
         std::span<std::uint32_t>) {
         throw std::logic_error("cohort backend does not stage resident proposals");
+    }
+    [[nodiscard]] virtual bool supports_resident_sampled() const { return false; }
+    // A scored resident round writes its actual proposal IDs back in place.
+    // Only the leading usable rows of each physical group may be sampled or committed.
+    // sample_windows accepts that prefix and sample_row handles its fallback.
+    virtual void verify_resident_sampled(std::span<const CohortGroup>, std::span<std::uint32_t>,
+        std::span<std::uint32_t>, std::span<const std::span<const std::uint32_t>>, std::span<std::uint32_t>) {
+        throw std::logic_error("cohort backend does not stage sampled resident proposals");
     }
 
     // When device_drafts() is true and the round asks at least one lane, the decoder calls propose_round ONCE per
@@ -337,11 +346,9 @@ public:
     // True when propose(lane, room) runs no engine work now (its drafts are already resident, or it declines): a pure
     // query, which a replica answers on rank 0 alone. Both ranks must hold the same drafter state when it is true.
     [[nodiscard]] virtual bool proposal_is_local(std::uint32_t /*lane*/, std::uint32_t /*room*/) const { return false; }
-    // Round sampling (device sampling): when samples_on_device() and samples_in_round() are both true, the decoder
-    // decides a step's sampled lanes with ONE sample_round call after verify and before any read_final_logits of the
-    // step, lanes in group order; each entry's token must be the id sample_final(lane, *sampler, position) returns,
-    // with the same draws and counts on each lane's own sampler. Default false; the default sample_round calls
-    // sample_final per entry in order.
+    // A round sampler gets one call for the lanes admitted by samples_policy_on_device(), in group order after
+    // verify. Each token, draw and count must match sample_final(lane, *sampler, position). The default sample_round
+    // calls sample_final per entry in order.
     [[nodiscard]] virtual bool samples_in_round() const { return false; }
     virtual void sample_round(std::span<CohortSample> lanes);
     // One submission after verify. Only windows with a complete result are

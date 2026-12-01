@@ -15,11 +15,26 @@
 
 namespace strix::serve {
 
-// A device CDF can move a boundary relative to the CPU CDF. Admit that
-// numerical change only in a FAST or TURBO qualification run.
+// A device CDF can move a boundary relative to the host CDF.
+[[nodiscard]] inline bool resident_device_cdf_candidate(profile::Name tier) {
+    return (tier == profile::Name::fast || tier == profile::Name::turbo) &&
+        envcfg::flag("STRIX_SERVE_DEVICE_SAMPLING", false);
+}
+
 [[nodiscard]] inline bool device_sampled_windows_candidate(profile::Name tier) {
     return (tier == profile::Name::fast || tier == profile::Name::turbo) &&
-        envcfg::flag("STRIX_SERVE_DEVICE_SAMPLED_WINDOWS", false);
+        envcfg::flag("STRIX_SERVE_DEVICE_SAMPLED_WINDOWS", resident_device_cdf_candidate(tier));
+}
+
+[[nodiscard]] inline bool resident_device_exact_sampling_enabled() {
+    static const bool enabled = envcfg::flag("STRIX_SERVE_EXACT_SAMPLING", true);
+    return enabled;
+}
+
+// With one retained token, the host CDF always returns the first maximum.
+[[nodiscard]] inline bool resident_device_single_support(const TokenSamplingPolicy& policy) {
+    return resident_device_exact_sampling_enabled() && token_sampling_enabled(policy) &&
+        policy.top_k == 1U && device_token_sampling_enabled(policy);
 }
 
 // The engine supplies the first device score row of each physical window.

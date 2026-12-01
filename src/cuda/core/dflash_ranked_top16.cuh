@@ -54,7 +54,7 @@ __global__ void ranked_chunks(TopChunks a, unsigned items) {
     for (unsigned j = 0; j < items_per_thread; ++j) {
         const unsigned position = threadIdx.x * items_per_thread + j;
         if (position >= keep) break;
-        a.values[base + position] = rows::rank_value(key[j]);
+        a.values[base + position] = rows::rank_value(key[j], logits);
         a.ids[base + position] = rows::rank_id(key[j]);
     }
 }

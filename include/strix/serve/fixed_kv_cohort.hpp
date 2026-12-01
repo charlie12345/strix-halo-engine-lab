@@ -464,6 +464,26 @@ public:
         verify_pending_ = true;
     }
 
+    bool verify_greedy_prefixes(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
+                                std::span<std::uint32_t> top, std::span<const std::span<const std::uint32_t>> stops,
+                                std::span<std::uint32_t> keep) override {
+        if constexpr (kMixed && requires(Decoder& d, std::span<const SlotRows> slots) {
+            d.stage_slot_rows(slots, tokens, top, false, stops, keep);
+        }) {
+            if (groups.size() < 2U || std::ranges::any_of(groups, [](const auto& g) { return g.reads_scores; }) ||
+                std::ranges::none_of(groups, [](const auto& g) { return g.rows > 1U; })) return false;
+            if (stops.size() != groups.size() || keep.size() != groups.size())
+                throw std::invalid_argument("fixed KV cohort: one greedy prefix output and stop set per group");
+            require_prefill_idle();
+            discard_staged();
+            withdraw();
+            validate_decode_groups(groups, tokens, top);
+            verify_mixed(groups, tokens, top, stops, keep);
+            return true;
+        }
+        return false;
+    }
+
     // The most rows (pending token plus drafts) of a lane's group: the decoder's window bound, else one row.
     [[nodiscard]] std::uint32_t max_window(std::uint32_t lane) const override {
         if constexpr (kWindows || kMixed) {
@@ -1158,7 +1178,8 @@ private:
     // The mixed pass stages all windows and any one-row lanes the decoder can serve.
     // Score consumers use their packed row when it is readable, else a companion decode pass.
     void verify_mixed(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
-                      std::span<std::uint32_t> top) {
+                      std::span<std::uint32_t> top, std::span<const std::span<const std::uint32_t>> stops = {},
+                      std::span<std::uint32_t> keep = {}) {
         mixed_lanes_.clear();
         window_tokens_.clear();
         bool packed_scores = false;
@@ -1197,25 +1218,32 @@ private:
         if (staged_rows > staged_limit)
             throw std::logic_error("fixed KV cohort: mixed verify exceeds its round budget");
         try {
-            mixed_top_.assign(staged_rows, 0U);
-            if constexpr (kMixedScoreReads)
-                decoder_->stage_slot_rows(std::span<const SlotRows>(mixed_lanes_),
-                    std::span<const std::uint32_t>(window_tokens_), std::span(mixed_top_), reads_scores);
+            // All-greedy mixed rounds already have the target's row order.
+            // Only a companion score pass needs scratch and a scatter.
+            auto packed_top = top;
+            if (!window_.empty()) {
+                mixed_top_.resize(staged_rows);
+                packed_top = mixed_top_;
+            }
+            const auto lanes = std::span<const SlotRows>(mixed_lanes_);
+            if constexpr (requires { decoder_->stage_slot_rows(lanes, tokens, top, reads_scores, stops, keep); })
+                decoder_->stage_slot_rows(lanes, window_tokens_, packed_top, reads_scores, stops, keep);
+            else if constexpr (kMixedScoreReads)
+                decoder_->stage_slot_rows(lanes, window_tokens_, packed_top, reads_scores);
             else
-                decoder_->stage_slot_rows(std::span<const SlotRows>(mixed_lanes_),
-                    std::span<const std::uint32_t>(window_tokens_), std::span(mixed_top_));
+                decoder_->stage_slot_rows(lanes, window_tokens_, packed_top);
             if constexpr (requires { { decoder_->mixed_slot_work() } -> std::same_as<CohortVerifyWork>; })
                 verify_work_ = decoder_->mixed_slot_work();
             mixed_staged_ = true;  // resolved by commit(), else discarded before the next backend work
             staged_ = true;
             mixed_scores_ready_ = packed_scores && reads_scores;
-            std::size_t at = 0;
-            for (const auto& w : windows_) {
-                std::copy_n(mixed_top_.begin() + static_cast<std::ptrdiff_t>(at), w.rows,
-                            top.begin() + static_cast<std::ptrdiff_t>(w.offset));
-                at += w.rows;
-            }
             if (!window_.empty()) {
+                std::size_t at = 0;
+                for (const auto& w : windows_) {
+                    std::copy_n(mixed_top_.begin() + static_cast<std::ptrdiff_t>(at), w.rows,
+                                top.begin() + static_cast<std::ptrdiff_t>(w.offset));
+                    at += w.rows;
+                }
                 one_tokens_.resize(window_.size());
                 one_top_.resize(window_.size());
                 for (std::size_t row = 0; row < window_.size(); ++row) one_tokens_[row] = tokens[window_rows_[row]];

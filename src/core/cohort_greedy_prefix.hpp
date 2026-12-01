@@ -1,0 +1,115 @@
+#pragma once
+
+#include "core/pointwise.hpp"
+#include "core/resident_greedy.hpp"
+#include "strix/session/slot_rows.hpp"
+
+#include <algorithm>
+#include <cstdint>
+#include <memory>
+#include <span>
+
+namespace strix::core {
+
+// Flattened launch metadata. Large custom stop lists can use the same host
+// decisions on the ordinary readback.
+struct GreedyPrefixPass {
+    static constexpr unsigned max_rows = ResidentGreedy::max_device_pick_rows, max_stops = max_rows * 4U;
+    std::uint32_t tokens[max_rows]{};
+    std::uint32_t rows[max_rows + 1U]{};
+    std::uint32_t stop_offsets[max_rows + 1U]{};
+    std::uint32_t stops[max_stops]{};
+
+    bool pack(std::span<const session::SlotRows> groups, std::span<const std::uint32_t> ids,
+              std::span<const std::span<const std::uint32_t>> stop_sets) {
+        if (ids.size() > max_rows || groups.size() > max_rows) return false;
+        std::ranges::copy(ids, tokens);
+        for (std::size_t i = 0; i < groups.size(); ++i) {
+            const auto stop = stop_sets[i];
+            if (stop.size() > max_stops - stop_offsets[i]) return false;
+            std::ranges::copy(stop, stops + stop_offsets[i]);
+            stop_offsets[i + 1U] = stop_offsets[i] + static_cast<std::uint32_t>(stop.size());
+            rows[i + 1U] = rows[i] + groups[i].rows;
+        }
+        return true;
+    }
+};
+
+struct GreedyPrefixTransform {
+    const GreedyPrefixPass* batch;
+    ResidentGreedy::DevicePicks picks;
+    std::uint32_t* keep;
+
+    __device__ void operator()(std::size_t lane) const {
+        const auto start = batch->rows[lane];
+        auto row = start + 1U;
+        const auto stop_begin = batch->stop_offsets[lane], stop_end = batch->stop_offsets[lane + 1U];
+        for (; row < batch->rows[lane + 1U]; ++row) {
+            const auto pick = picks(row - 1U);
+            if (batch->tokens[row] != pick) break;
+            bool stop = false;
+            for (auto s = stop_begin; s < stop_end; ++s) stop = stop || batch->stops[s] == pick;
+            if (stop) break;
+        }
+        keep[lane] = row - start;
+    }
+};
+
+// Shared mapped storage avoids a synchronous metadata upload or a new
+// readback fence. The staged-forward fence retires both views before reuse.
+class CohortGreedyPrefix {
+    struct Staging {
+        GreedyPrefixPass batch;
+        std::uint32_t keep[GreedyPrefixPass::max_rows];
+    };
+public:
+    CohortGreedyPrefix() {
+        void* host{};
+        void* mapped{};
+#if defined(__HIPCC__)
+        device::native::check(hipHostMalloc(&host, sizeof(Staging), hipHostMallocMapped | hipHostMallocCoherent),
+                              "allocate cohort greedy prefixes");
+#else
+        device::native::check(cudaHostAlloc(&host, sizeof(Staging), cudaHostAllocMapped), "allocate cohort greedy prefixes");
+#endif
+        host_ = std::construct_at(static_cast<Staging*>(host));
+        try {
+#if defined(__HIPCC__)
+            device::native::check(hipHostGetDevicePointer(&mapped, host, 0), "map cohort greedy prefixes");
+#else
+            device::native::check(cudaHostGetDevicePointer(&mapped, host, 0), "map cohort greedy prefixes");
+#endif
+        } catch (...) {
+            free_host();
+            throw;
+        }
+        device_ = static_cast<Staging*>(mapped);
+    }
+    ~CohortGreedyPrefix() { free_host(); }
+    CohortGreedyPrefix(const CohortGreedyPrefix&) = delete;
+    CohortGreedyPrefix& operator=(const CohortGreedyPrefix&) = delete;
+
+    bool prepare(std::span<const session::SlotRows> groups, std::span<const std::uint32_t> ids,
+                 std::span<const std::span<const std::uint32_t>> stops) {
+        return host_->batch.pack(groups, ids, stops);
+    }
+    void enqueue(std::size_t lanes, const ResidentGreedy& picks, device::native::Stream stream) {
+        const GreedyPrefixTransform transform{&device_->batch, picks.device_picks(), device_->keep};
+        device::native::check(pointwise::elements(lanes, transform, stream),
+                              "decide cohort greedy prefixes");
+    }
+    void read(std::span<std::uint32_t> keep) const { std::copy_n(host_->keep, keep.size(), keep.begin()); }
+
+private:
+    void free_host() noexcept {
+#if defined(__HIPCC__)
+        (void)hipHostFree(host_);
+#else
+        (void)cudaFreeHost(host_);
+#endif
+    }
+    Staging* host_{};
+    Staging* device_{};
+};
+
+}  // namespace strix::core

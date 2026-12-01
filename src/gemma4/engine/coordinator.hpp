@@ -6,13 +6,16 @@
 #include "gemma4/dflash/dflash.hpp"
 #include "auto_policy.hpp"
 #include "native_memory.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/serial_request.hpp"
 #include "strix/serve/json.hpp"
+#include "strix/spec/lane/round_depth.hpp"
 #include "strix/token_sampling.hpp"
 #include <functional>
 #include <map>
 #include <optional>
 #include <stdexcept>
+#include <tuple>
 
 // Optional DraftSession hooks for autoregressive drafters are available (e4b-eagle / MTP check these).
 #define STRIX_G4_DRAFT_ROWS_API 1
@@ -408,10 +411,15 @@ public:
     [[nodiscard]] strix::serve::Json receipt(std::size_t slot) const;
 private:
     struct Slot;
+    [[nodiscard]] StreamCandidate stream_candidate(const Slot&) const;
+    bool advance_bounded(std::span<const LaneAdvance>, bool subset, const spec::RoundDepth::Choice* depth);
+    bool advance_with_depth(std::span<const LaneAdvance>, spec::RoundDepth&, const spec::RoundDepth::Choice&);
     Backend& backend_;
     DraftFactory drafts_;
     std::shared_ptr<CostModel> costs_;
     MultiStreamPolicy multi_;
+    const bool adaptive_draft_depth_ = envcfg::flag("STRIX_SERVE_ADAPTIVE_DRAFT_DEPTH", false);
+    std::map<std::tuple<std::size_t, std::size_t, std::uint32_t>, spec::RoundDepth> draft_depths_;
     ConfidenceConfig confidence_ = ConfidenceConfig::from_environment();
     std::vector<std::unique_ptr<Slot>> slots_;
     std::uint64_t generation_ = 0, steps_ = 0;

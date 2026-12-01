@@ -60,22 +60,17 @@ inline constexpr std::uint32_t kMiniLaneKeys = 0U, kMiniLaneValues = 1U, kMiniLa
 struct MiniCohortLanes {
     state::LaneView lanes;
     std::array<std::uintptr_t, kMiniLaneStates> base;
-    // Mixed steps: the tape base of each append group's slot (group order = window order of the step block), so a
-    // visit's tape pointer of a taped group gives the tape plane offset (uniform per slot, like the other planes).
-    std::array<std::uintptr_t, exec::kStepMaxRows> tape_base{};
-    std::uint32_t tape_groups = 0U;
+    // A taped group supplies the visit offset, which is the same in every slot.
+    std::uintptr_t tape_base = 0U;
+    std::size_t tape_group = 0U;
 
     // The tape plane of one stream of a visit: from the first group whose tape is bound; none when no group tapes.
     template <class Groups>
     [[nodiscard]] state::LanePlane tape_plane(const Groups& groups, unsigned stream) const {
-        for (std::size_t i = 0; i < groups.size() && i < tape_groups; ++i) {
-            const auto tape = groups[i].state.tape[stream];
-            if (tape.empty() || tape_base[i] == 0U) continue;
-            const auto at = reinterpret_cast<std::uintptr_t>(tape.data());
-            if (at < tape_base[i]) throw std::logic_error("Inkling 2 Mini: lane tape outside its slot");
-            return {kMiniLaneTape, static_cast<std::uint64_t>(at - tape_base[i])};
-        }
-        return {state::kNoLanePlane, 0U};
+        if (tape_base == 0U || groups[tape_group].state.tape[stream].empty()) return {state::kNoLanePlane, 0U};
+        const auto at = reinterpret_cast<std::uintptr_t>(groups[tape_group].state.tape[stream].data());
+        if (at < tape_base) throw std::logic_error("Inkling 2 Mini: lane tape outside its slot");
+        return {kMiniLaneTape, static_cast<std::uint64_t>(at - tape_base)};
     }
 
     [[nodiscard]] state::LanePlane plane(std::uint32_t which, const void* address) const {
@@ -674,6 +669,7 @@ public:
 #if !defined(__HIPCC__)
         mixed_graphs_.reset();
         if (wide_cohort_graphs_) wide_cohort_graphs_->reset();
+        if (wide_mixed_graphs_) wide_mixed_graphs_->reset();
 #endif
     }
 
@@ -683,6 +679,7 @@ public:
 #if !defined(__HIPCC__)
         mixed_graphs_.invalidate();
         if (wide_cohort_graphs_) wide_cohort_graphs_->invalidate();
+        if (wide_mixed_graphs_) wide_mixed_graphs_->invalidate();
 #endif
     }
 
@@ -752,21 +749,10 @@ public:
     // make_cohort_window_step): one captured graph per program width over their own device step block, so the decode
     // cohort programs of the same width stay installed. Lane mode as above; the lane kernels read the windows from
     // the block (state::lane_continues_window) and the staged windows' tapes through the slot directory.
-    [[nodiscard]] exec::StepBlock* mixed_block() { return mixed_graphs_.block(); }
-    [[nodiscard]] const auto& mixed_graphs() const noexcept { return mixed_graphs_; }
-    template <class MakeLanes, class Work>
-    bool try_mixed_graph(bool enabled, const exec::StepBlock& block, MakeLanes make_lanes, Work& work,
-                         const exec::CohortProgramKey& key) {
-        return mixed_graphs_.try_launch(stream_, enabled && step_graphs_, host_taps_off(), block,
-            [&] {
-                struct Leave {
-                    std::optional<MiniCohortLanes>& active;
-                    ~Leave() { active.reset(); }
-                } leave{cohort_lanes_};
-                cohort_lanes_ = make_lanes();
-                clear_flags();
-                work();
-            }, key);
+    [[nodiscard]] auto& mixed_graphs() noexcept { return mixed_graphs_; }
+    [[nodiscard]] auto& wide_mixed_graphs(unsigned capacity) {
+        if (!wide_mixed_graphs_) wide_mixed_graphs_ = std::make_unique<exec::CohortTableGraphs>(capacity);
+        return *wide_mixed_graphs_;
     }
 #endif
     [[nodiscard]] const session::StepDescriptor* capture_descriptor() const noexcept {
@@ -2387,6 +2373,7 @@ private:
     exec::BoundWidthStepGraphs<exec::CohortProgramKey> cohort_graphs_;
     std::unique_ptr<exec::CohortTableGraphs> wide_cohort_graphs_;
     exec::BoundWidthStepGraphs<exec::CohortProgramKey> mixed_graphs_;
+    std::unique_ptr<exec::CohortTableGraphs> wide_mixed_graphs_;
 #endif
     std::vector<attn::kv_grouped_rows::Lane> page_lane_scratch_;
     std::optional<MiniCohortLanes> cohort_lanes_;  // set while a cohort is captured or submitted eagerly

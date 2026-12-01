@@ -212,6 +212,7 @@ public:
     }
     void verify(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
                 std::span<std::uint32_t> top) override {
+        const double start = clock;
         check(window_.empty(), "verify with an open window");
         if (mixed_rows != 0U) {
             check(tokens.size() <= rows_per_round(), "verify fits the logical budget");
@@ -237,6 +238,8 @@ public:
             clock += verify_cost(g.rows);
             base += g.rows;
         }
+        if (tokens.size() > groups.size()) clock += draft_verify_premium;
+        if (measured_decoder) measured_decoder->advance_fake_clock(clock - start);
         if (groups.size() > 1U) ++shared_rounds;
         if (log && groups.size() == 1U) log->push_back("V" + std::to_string(groups[0].rows));
     }
@@ -251,6 +254,17 @@ public:
         }
         if (log && window_.size() == 1U) log->push_back("C" + std::to_string(accept[0]));
         window_.clear();
+    }
+    bool verify_greedy_prefixes(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
+                                std::span<std::uint32_t> top, std::span<const std::span<const std::uint32_t>> stops,
+                                std::span<std::uint32_t> keep) override {
+        verify(groups, tokens, top);
+        ++prefix_calls;
+        for (std::size_t i = 0; i < groups.size(); ++i) {
+            const auto& g = groups[i];
+            keep[i] = greedy_window_keep(tokens.subspan(g.offset, g.rows), top.subspan(g.offset, g.rows), stops[i]);
+        }
+        return true;
     }
     void release(std::uint32_t lane) override {
         check(window_.empty(), "release with an open window");
@@ -314,6 +328,9 @@ public:
     std::vector<std::size_t> batch_sizes;
     std::vector<std::vector<std::uint32_t>> group_rows, batch_keeps, retired_contexts;
     bool fail_next_verify = false;
+    double draft_verify_premium = 0.0;
+    unsigned prefix_calls = 0U;
+    CohortDecoder* measured_decoder = nullptr;
     double clock = 0.0;
     Log* log = nullptr;
     std::vector<bool> ready;
@@ -792,6 +809,7 @@ void test_joint_round(std::uint32_t rows, std::uint32_t lanes = 8U, bool split =
     if (split) engine.split_rows = lanes * rows;
     auto config = batch_config(rows);
     config.lane_speculation.max_live = lanes;
+    config.device_greedy_prefix = true;
     CohortDecoder decoder(engine, config);
     using Ids = std::vector<std::uint32_t>;
     std::map<std::uint64_t, Ids> expected;
@@ -834,6 +852,7 @@ void test_joint_round(std::uint32_t rows, std::uint32_t lanes = 8U, bool split =
     decoder.run();
     const auto results = decoder.take_finished();
     check(eos_request != 0U && results.size() == lanes, "all lanes complete, including the EOS case");
+    check(engine.prefix_calls != 0U, "mixed greedy round consumes its batched prefix reply");
     std::ranges::sort(engine.retired_contexts);
     std::ranges::sort(expected_contexts);
     check(engine.retired_contexts == expected_contexts, "only the accepted context prefix is committed");
@@ -951,6 +970,34 @@ void test_resident_single_lane() {
     }
 }
 
+void test_adaptive_depth(unsigned width, unsigned physical, bool wins) {
+    SpecBackend engine(width, false, false);
+    engine.native_drafts = true;
+    engine.physical_rows = engine.mixed_rows = physical;
+    engine.split_rows = width * 2U;
+    engine.draft_verify_premium = wins ? 0.0 : 1000.0;
+    auto config = batch_config(4U);
+    config.lane_speculation = {};
+    config.adaptive_draft_depth = true;
+    CohortDecoder decoder(engine, config);
+    decoder.set_fake_clock(0.01);
+    engine.measured_decoder = &decoder;
+    for (unsigned i = 0U; i < width; ++i) decoder.submit(request(i + 1U, {3U, i, 1U}, 128U));
+    decoder.run();
+    const auto results = decoder.take_finished();
+    check(results.size() == width && engine.group_rows.size() > 8U, "adaptive round serves every anchor");
+    if (engine.group_rows.size() <= 8U) return;
+    const std::vector<std::uint32_t> anchors(width, 1U), drafted(width, 2U);
+    check(engine.group_rows[0] == anchors && engine.group_rows[1] == drafted,
+          "adaptive depth measures a plain round and a full K=1 round");
+    check(engine.group_rows[8] == (wins ? drafted : anchors), "whole-round wall selects the profitable depth");
+    check(!engine.native_rooms.empty() && engine.native_rooms.front() == anchors,
+          "the first batch requests the measured K before running the drafter");
+    for (const auto& result : results)
+        check(result.error.empty() && result.ids == solo(request(result.id, {3U,
+              static_cast<std::uint32_t>(result.id - 1U), 1U}, 128U)), "adaptive output matches plain decode");
+}
+
 void test_ragged_tap_batches() {
     const std::array ranges{spec::LaneTapRange{11U, 15U}, spec::LaneTapRange{2U, 2U},
                             spec::LaneTapRange{27U, 36U}, spec::LaneTapRange{101U, 102U}};
@@ -1022,6 +1069,8 @@ int main() {
     test_native_budget(8U, false);
     test_native_budget(16U, false);
     test_native_budget(8U, true);
+    test_adaptive_depth(8U, 16U, true);
+    test_adaptive_depth(64U, 16U, false);
     test_joint_failure();
     if (failures != 0) {
         std::cerr << failures << " failure(s)\n";

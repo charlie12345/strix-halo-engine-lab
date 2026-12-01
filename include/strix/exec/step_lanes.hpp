@@ -118,6 +118,23 @@ struct CohortWindow {
     bool tape;
 };
 
+inline void validate_cohort_windows(std::span<const CohortWindow> windows, std::size_t tokens, std::size_t width,
+                                    std::uint32_t slots, std::uint32_t context) {
+    if (windows.empty() || tokens > width) throw std::invalid_argument("invalid cohort window geometry");
+    std::size_t total = 0;
+    for (std::size_t w = 0; w < windows.size(); ++w) {
+        const auto& window = windows[w];
+        if (window.rows == 0U || window.rows > tokens - total)
+            throw std::invalid_argument("invalid cohort window rows");
+        if (window.slot >= slots || window.position >= context || window.rows > context - window.position)
+            throw std::out_of_range("cohort step window outside the slot directory or the context");
+        if (std::ranges::find(windows.first(w), window.slot, &CohortWindow::slot) != windows.first(w).end())
+            throw std::invalid_argument("two cohort step windows share a slot");
+        total += window.rows;
+    }
+    if (tokens != total) throw std::invalid_argument("invalid cohort window step rows");
+}
+
 // The step block of a mixed cohort step: the windows' rows in caller order (window w's rows consecutive, row i of
 // window w at position + i, every row valid and sampled), rows past the windows repeat row 0 with every flag clear.
 // The lane kernels read the windows from the rows (state::lane_continues_window): consecutive writing rows of one slot
@@ -128,19 +145,8 @@ struct CohortWindow {
                                                        std::span<const std::uint32_t> tokens, std::uint32_t width,
                                                        std::uint32_t slots, std::uint32_t context,
                                                        std::uint32_t step = 0U) {
-    if (windows.empty() || width == 0U || width > kStepMaxRows) throw std::invalid_argument("invalid cohort window step width");
-    std::size_t total = 0;
-    for (std::size_t w = 0; w < windows.size(); ++w) {
-        const auto& window = windows[w];
-        if (window.rows == 0U) throw std::invalid_argument("empty cohort step window");
-        if (window.slot >= slots || window.position >= context || window.rows > context - window.position)
-            throw std::out_of_range("cohort step window outside the slot directory or the context");
-        for (std::size_t j = 0; j < w; ++j) {
-            if (windows[j].slot == window.slot) throw std::invalid_argument("two cohort step windows share a slot");
-        }
-        total += window.rows;
-    }
-    if (total > width || tokens.size() != total) throw std::invalid_argument("invalid cohort window step rows");
+    if (width > kStepMaxRows) throw std::invalid_argument("invalid cohort window step width");
+    validate_cohort_windows(windows, tokens.size(), width, slots, context);
     StepBlock block{};
     block.h.rows = width;
     block.h.step = step;
@@ -153,7 +159,7 @@ struct CohortWindow {
             block.h.valid_mask |= std::uint32_t{1} << row;
         }
     }
-    for (std::size_t i = total; i < width; ++i) {
+    for (std::size_t i = row; i < width; ++i) {
         block.row[i] = block.row[0];
         block.row[i].parent = kStepNoParent;
         block.row[i].flags = 0U;
@@ -231,6 +237,26 @@ struct CohortTableSubmission {
         table[row] = {lane.token, lane.position, lane.slot, step_valid | step_sample, row, 0U, 0U};
     }
     return {{kCohortTableVersion, static_cast<std::uint32_t>(table.size()), active, active}, table};
+}
+
+// Wide table for a synchronous owner staging all windows on one stream. Slot
+// leases stay valid through completion, as for fill_cohort_decode_table.
+[[nodiscard]] inline CohortTableSubmission fill_cohort_window_table(
+    std::span<CohortTableRow> table, std::span<const CohortWindow> windows,
+    std::span<const std::uint32_t> tokens, std::uint32_t slots, std::uint32_t context) {
+    if (table.size() > kCohortTableMaxRows) throw std::invalid_argument("invalid cohort window table width");
+    validate_cohort_windows(windows, tokens.size(), table.size(), slots, context);
+    std::size_t row = 0;
+    for (std::uint32_t w = 0; w < windows.size(); ++w) {
+        const auto& window = windows[w];
+        const auto flags = step_valid | step_sample | (window.tape ? step_tape : 0U);
+        for (std::uint32_t i = 0; i < window.rows; ++i, ++row)
+            table[row] = {tokens[row], window.position + i, window.slot, flags, w, i, 0U};
+    }
+    const auto& first = windows.front();
+    std::ranges::fill(table.subspan(row), CohortTableRow{0U, first.position, first.slot, 0U, 0U, 0U, 0U});
+    return {{kCohortTableVersion, static_cast<std::uint32_t>(table.size()), static_cast<std::uint32_t>(row),
+             static_cast<std::uint32_t>(windows.size())}, table};
 }
 
 [[nodiscard]] constexpr std::uint32_t cohort_table_width(

@@ -221,6 +221,27 @@ void wide_decode_table() {
         CHECK(throws([&] { (void)ex::fill_cohort_decode_table(table, lanes, width, width); }));
         CHECK(table[width - 2U].slot == 1U && st::lane_writes(view, width - 2U));
     }
+
+    std::array<ex::CohortWindow, 64U> windows{};
+    std::array<std::uint32_t, 128U> tokens{};
+    for (std::uint32_t slot = 0; slot < windows.size(); ++slot) {
+        windows[slot] = {slot, 3U + slot, 2U, slot % 2U == 0U};
+        tokens[2U * slot + 1U] = 100U + slot;
+    }
+    std::array<ex::CohortTableRow, 256U> mixed{};
+    const auto submission = ex::fill_cohort_window_table(mixed, windows, tokens, 64U, 512U);
+    CHECK(submission.header.width == 256U && submission.header.active_rows == 128U && submission.header.windows == 64U);
+    const auto view = ex::cohort_table_lane_view(mixed.data(), nullptr, 64U, 256U);
+    for (std::uint32_t slot = 0; slot < windows.size(); ++slot) {
+        const auto row = 2U * slot;
+        CHECK(!st::lane_continues_window(view, row) && st::lane_continues_window(view, row + 1U));
+        CHECK((mixed[row + 1U].flags & ex::step_tape) == (windows[slot].tape ? ex::step_tape : 0U));
+        CHECK(mixed[row + 1U].token == tokens[row + 1U] && st::lane_position(view, row + 1U) == 4U + slot);
+    }
+    CHECK(!st::lane_writes(view, 128U) && !st::lane_continues_window(view, 128U));
+    windows.back().slot = 0U;
+    CHECK(throws([&] { (void)ex::fill_cohort_window_table(mixed, windows, tokens, 64U, 512U); }));
+    CHECK(mixed[127].slot == 63U && mixed[128].flags == 0U);
 }
 
 void width_policy() {

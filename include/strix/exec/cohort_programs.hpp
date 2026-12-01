@@ -31,8 +31,8 @@ struct CohortDecodeCapacity {
     return {rows, split_reservation ? slots : rows};
 }
 
-[[nodiscard]] inline std::uint32_t resolve_cuda_cohort_row_limit() {
-    return envcfg::number<std::uint32_t>("STRIX_CUDA_COHORT_ROWS", kCohortTableMaxRows, 1U, kCohortTableMaxRows);
+[[nodiscard]] inline std::uint32_t cuda_cohort_row_override() {
+    return envcfg::number<std::uint32_t>("STRIX_CUDA_COHORT_ROWS", 0U, 1U, kCohortTableMaxRows);
 }
 
 struct CohortProgramPolicy {

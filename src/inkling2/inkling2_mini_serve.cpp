@@ -4,7 +4,6 @@
 #include "inkling2_mini_schedule.hpp"
 
 #include "core/gemv_rows.hpp"
-#include "strix/exec/cohort_programs.hpp"
 #include "strix/profile/all_on_engaged.hpp"
 #include "strix/serve/bpe_tokenizer.hpp"
 #include "strix/serve/conversation_lane_cache.hpp"
@@ -468,9 +467,8 @@ void install_mini_service(serve::ServiceFactories& factories, MiniServeBackends 
             const auto of_backend = [backend](const weight::WeightLoadDecision& row) { return row.scope.backend == backend; };
             const auto offered = mini_serve_lane_rows(opt);
             const auto capacity = backend == weight::Backend::cuda
-                ? exec::cohort_decode_capacity(offered, exec::resolve_cuda_cohort_row_limit(),
-                    mini_served_packed_decode(false, opt.served_cli_route, opt.packed_decode_flag,
-                                             opt.grouped_decode_flag) && opt.slots != 0U)
+                ? mini_cuda_cohort_capacity(opt, mini_served_packed_decode(
+                    false, opt.served_cli_route, opt.packed_decode_flag, opt.grouped_decode_flag))
                 : exec::CohortDecodeCapacity{offered, offered};
             if (backend == weight::Backend::cuda)
                 out << " physical_rows_offer " << capacity.rows << " cuda_slot_cap " << capacity.slots

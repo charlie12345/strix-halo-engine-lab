@@ -15,7 +15,6 @@
 #include <stdexcept>
 #include <string>
 #include <iostream>
-#include <limits>
 
 namespace strix::inkling2 {
 
@@ -34,7 +33,7 @@ inline constexpr bool kServeHip = false;
 
 inline MiniServeCohort make_mini_device_cohort(
     const MiniServeOptions& opt, const device::MemoryBudget& budget, std::string_view backend,
-    unsigned row_limit = std::numeric_limits<unsigned>::max(), unsigned cold_layers = 0U,
+    unsigned cold_layers = 0U,
     lowprec::GroupedDecodeCapability wide_grouped_moe = {}) {
     // Packed rows preserve the same arithmetic when a logical round is divided into different passes.
     const bool packed_decode =
@@ -42,7 +41,7 @@ inline MiniServeCohort make_mini_device_cohort(
     const auto geometry = mini_serve_geometry(opt);
     const auto requested = geometry.slot_cap;
     const auto capacity = kServeHip ? exec::CohortDecodeCapacity{requested, requested}
-        : exec::cohort_decode_capacity(requested, row_limit, packed_decode && opt.slots != 0U);
+        : mini_cuda_cohort_capacity(opt, packed_decode);
     const auto [rows, slot_cap] = capacity;
     // Draft verification still uses the short descriptor. Its policy is independent of plain decode width.
     const auto verify_pass = kServeHip ? rows : std::min(rows, exec::kStepMaxRows);

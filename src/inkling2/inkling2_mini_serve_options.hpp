@@ -3,6 +3,7 @@
 #include "inkling2_mini_resident_route.hpp"
 #include "inkling2_mini_schedule.hpp"
 #include "inkling2_mini_weight_options.hpp"
+#include "strix/exec/cohort_programs.hpp"
 #include "strix/serve/fixed_kv_cohort.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/serve/cohort_decode.hpp"
@@ -128,6 +129,17 @@ inline serve::CohortGeometry mini_serve_geometry(const MiniServeOptions& opt) no
 
 inline unsigned mini_serve_lane_rows(const MiniServeOptions& opt) noexcept {
     return mini_serve_geometry(opt).slot_cap;
+}
+
+inline exec::CohortDecodeCapacity mini_cuda_cohort_capacity(const MiniServeOptions& opt, bool packed_decode) {
+    const auto requested = mini_serve_lane_rows(opt);
+    const bool split_reservation = packed_decode && opt.slots != 0U;
+    if (const auto rows = exec::cuda_cohort_row_override(); rows != 0U)
+        return exec::cohort_decode_capacity(requested, rows, split_reservation);
+    const bool legacy_wide = packed_decode && opt.tier == profile::Name::standard &&
+        opt.slots > exec::kStepMaxRows && envcfg::flag("STRIX_INKLING_CUDA_COHORT64", false);
+    return exec::cohort_decode_capacity(std::min(requested, serve::kCohortServingSlots),
+        legacy_wide ? serve::kCohortServingSlots : exec::kStepMaxRows, split_reservation);
 }
 
 // A mixed verify is admitted only when it matches the decode target. An

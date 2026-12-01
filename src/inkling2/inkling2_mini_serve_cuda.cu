@@ -16,7 +16,7 @@ MiniServeCohort make_mini_cuda_cohort(const MiniServeOptions& opt) {
     const auto grouped = lowprec::grouped_decode_capability(lowprec::capabilities(device));
     if (opt.wide_grouped_moe && grouped.min_rows == 0U)
         throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE requires a CUDA SM120 device");
-    return make_mini_device_cohort(opt, budget, "CUDA", exec::resolve_cuda_cohort_row_limit(), cold_layers,
+    return make_mini_device_cohort(opt, budget, "CUDA", cold_layers,
                                   opt.wide_grouped_moe ? grouped : lowprec::GroupedDecodeCapability{});
 }
 

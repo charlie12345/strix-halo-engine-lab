@@ -1,4 +1,4 @@
-// Dense rows 1..16: BF16 / Q8_0 / F32 weights, FP32 accumulation in the fixed order documented in dense.hpp.
+// Dense rows: BF16 / Q8_0 / F32 weights, FP32 accumulation in the fixed order documented in dense.hpp.
 #include "strix/device/decode_geometry.hpp"
 #include "../head_argmax.cuh"
 #include "strix/cuda_core/dense.hpp"
@@ -13,6 +13,7 @@
 #include "rows_bf16_epilogue.cuh"
 #include "rows_f32_input_major.cuh"
 
+#include <algorithm>
 #include <cmath>
 
 namespace strix::cuda_core {
@@ -424,6 +425,18 @@ cudaError_t dense_rows_multi(const DenseWeight* ws, float* const* ys, int n, con
             jobs[j] = Nvfp4Job{ws[j], ys[j], residual};
         }
         return nvfp4_dense_rows_multi(jobs, static_cast<std::uint32_t>(n), x, rows, stream);
+    }
+    if (rows > kMaxShortRows) {
+        if (rows > kMaxRows || !x || !ys || std::any_of(ys, ys + n, [](const float* y) { return !y; }))
+            return cudaErrorInvalidValue;
+        // The public row limit is wider than a short-row kernel. Keep each span on the existing arithmetic.
+        return core::for_each_dense_chunk<kMaxShortRows>(rows, cudaSuccess,
+            [&](std::uint32_t first, std::uint32_t count) {
+                float* outputs[kMaxMulti];
+                for (int j = 0; j < n; ++j) outputs[j] = ys[j] + std::size_t{first} * ws[j].out;
+                const auto* add = residual ? residual + std::size_t{first} * ws[0].out : nullptr;
+                return dense_rows_multi(ws, outputs, n, x + std::size_t{first} * ws[0].in, count, add, stream, arithmetic);
+            });
     }
     MultiArgs ma{};
     ma.n = n;

@@ -19,7 +19,8 @@ enum class DenseArith : std::uint8_t { fp32, mma3, mma2, mma1 };
 void set_dense_arith(DenseArith a);  // takes effect for launches / graph captures made afterwards
 DenseArith dense_arith();
 
-// y[r][o] = sum_k W[o][k] * x[r][k] (+ residual[r][o]) for r < rows (1..16). x is FP32 [rows][in], y FP32 [rows][out].
+// y[r][o] = sum_k W[o][k] * x[r][k] (+ residual[r][o]) for r < rows. x is FP32 [rows][in], y FP32 [rows][out].
+// BF16, F32 and Q8_0 admit 1..kMaxRows; calls above kMaxShortRows use successive short-row launches.
 // FIXED ORDER (identical for every row count and launch shape): one warp per output o. bf16/f32: lane l owns chunks
 // c = l + 32 i of 8 consecutive elements (i ascending) and adds the rounded products in ascending element order into one
 // FP32 accumulator; q8_0: lane l owns blocks b = l + 32 i; per block s = sequential sum_j (float(q_j) * x_j), then

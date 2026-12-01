@@ -43,6 +43,12 @@
 #include "strix/hip_lowbit_iu4_copies.hpp"
 #include "strix/profiles/hy4.hpp"
 #include "strix/q6p_registry.hpp"
+#include "strix/numeric/f16_bits.hpp"
+#include "strix/weight/calib_moments.hpp"
+#include "strix/weight/host_lowbit_gptq.hpp"
+
+#include <cstdio>
+#include <fstream>
 #include "core/iu4_onfly.hpp"
 #include "core/iu4_rows_plan.hpp"
 #include "strix/hip_embedding_launcher.hpp"
@@ -1016,10 +1022,90 @@ struct Forward::Impl {
         if (q6_set.empty()) return;
         const auto t0 = std::chrono::steady_clock::now();
         std::vector<std::uint8_t> source, copy;
-        std::uint64_t copy_bytes = 0, source_bytes = 0, other = 0, blocks = 0, exact = 0;
+        std::uint64_t copy_bytes = 0, source_bytes = 0, other = 0, blocks = 0, exact = 0, calibrated = 0;
         double error = 0.0, energy = 0.0;
+        const auto qs = hp::decode_q6_set(q6_set);
+        // ":gptq": one layer's moments at a time (w is name-ordered, so a layer's tensors are contiguous); one inverse
+        // factor per input, shared by the classes that read it, computed only on a cache miss. Cache: the coder is
+        // deterministic, so a copy is stored content-addressed (FNV-1a 64 of the coder tag, the moments file bytes and
+        // the source Q8_0 bytes) in <calib dir>/q6p32/ and reused by later loads of the same inputs.
+        namespace calib = strix::weight::calib;
+        namespace gq = strix::weight::lowbit::gptq;
+        struct Calib {
+            const calib::InputMoments* in = nullptr;
+            std::vector<float> factor, importance;
+            std::vector<std::uint8_t> dead;
+        };
+        const auto fnv = [](std::uint64_t h, const void* p, std::size_t n) {
+            const auto* b = static_cast<const unsigned char*>(p);
+            for (std::size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 0x100000001b3ULL;
+            return h;
+        };
+        const std::string calib_dir = part_paths.at(0).string() + std::string(hp::decode_q6_calib_suffix);
+        // stats of a calibrated copy over the source values (same sums as the requantizer's, from the stored bytes)
+        const auto q6_stats = [](const std::vector<std::uint8_t>& src, const std::vector<std::uint8_t>& coded, std::uint32_t N,
+                                 std::uint32_t K) {
+            namespace fb = strix::numeric::f16_bits;
+            std::vector<std::uint8_t> back(src.size());
+            strix::q6p::to_q8_0(coded.data(), N, K, back.data());
+            strix::q6p::RequantStats st;
+            st.blocks = std::uint64_t{N} * (K / 32U);
+            const auto half = [](const std::uint8_t* p) {
+                return static_cast<double>(fb::f16_bits_to_f32(static_cast<std::uint16_t>(p[0] | p[1] << 8)));
+            };
+            for (std::uint64_t b = 0; b < st.blocks; ++b) {
+                const double d8 = half(src.data() + b * 34U), d6 = half(back.data() + b * 34U);
+                for (unsigned i = 0; i < 32U; ++i) {
+                    const double v = static_cast<double>(static_cast<float>(d8) *
+                                                         static_cast<float>(static_cast<signed char>(src[b * 34U + 2U + i])));
+                    const double diff = v - d6 * static_cast<double>(static_cast<signed char>(back[b * 34U + 2U + i]));
+                    st.error += diff * diff;
+                    st.energy += v * v;
+                }
+            }
+            return st;
+        };
+        std::optional<calib::MomentSet> moments;
+        std::map<std::string, Calib> factors;
+        std::string moments_layer;
+        std::uint64_t moments_digest = 0, cache_hits = 0;
+        const auto calibration = [&](const std::string& name, std::uint32_t K) -> Calib* {
+            const auto cls = hp::decode_iu4_class(name);
+            const auto layer = name.substr(4U, name.find('.', 4U) - 4U);
+            if (layer != moments_layer) {
+                moments_layer = layer;
+                moments.reset();
+                factors.clear();
+                const auto path = hp::decode_q6_moments(part_paths.at(0).string(), static_cast<unsigned>(std::stoul(layer)));
+                if (std::filesystem::exists(path)) {
+                    moments.emplace(calib::MomentSet::read(path));
+                    std::ifstream fin(path, std::ios::binary);
+                    std::vector<char> chunk(1U << 20);
+                    moments_digest = fnv(0xcbf29ce484222325ULL, "q6p32-gptq-v1 damp 0.01", 23U);
+                    while (fin.read(chunk.data(), static_cast<std::streamsize>(chunk.size())) || fin.gcount() > 0)
+                        moments_digest = fnv(moments_digest, chunk.data(), static_cast<std::size_t>(fin.gcount()));
+                }
+            }
+            if (!moments) return nullptr;
+            const bool sibling = std::ranges::find(hp::decode_q6_shared_input, cls) != std::end(hp::decode_q6_shared_input);
+            for (const auto& in : moments->inputs()) {
+                const bool feeds = std::ranges::any_of(in.consumers, [&](const std::string& consumer) {
+                    if (consumer == name) return true;
+                    return sibling && std::ranges::any_of(hp::decode_q6_shared_input, [&](std::string_view s) {
+                               return consumer == "blk." + layer + "." + std::string(s) + ".weight";
+                           });
+                });
+                if (!feeds) continue;
+                if (in.layout != calib::MomentLayout::full || in.width != K)
+                    throw std::invalid_argument("hy4 decode_q6 gptq: moments of " + in.name + " do not fit " + name);
+                auto& entry = factors[in.name];
+                entry.in = &in;
+                return &entry;
+            }
+            return nullptr;
+        };
         for (const auto& [name, tw] : w) {
-            if (!hp::set_admits(q6_set, hp::decode_iu4_class(name)) || iu4.sources.count(tw.p) != 0U) continue;
+            if (!hp::set_admits(qs.classes, hp::decode_iu4_class(name)) || iu4.sources.count(tw.p) != 0U) continue;
             if (tw.type != 8U) {  // another format: not a Q8_0 q8_rows site, keeps its own path
                 ++other;
                 continue;
@@ -1030,7 +1116,40 @@ struct Forward::Impl {
             source.resize(tw.bytes);
             check(hipMemcpy(source.data(), tw.p, tw.bytes, hipMemcpyDeviceToHost), "q6 source read");
             copy.resize(strix::q6p::q6p32_bytes(N, K));
-            const auto stats = strix::q6p::requantize_q8_0_q6p32(source.data(), N, K, copy.data());
+            Calib* cal = qs.gptq ? calibration(name, K) : nullptr;
+            strix::q6p::RequantStats stats;
+            if (cal) {
+                char hex[17];
+                std::snprintf(hex, sizeof hex, "%016llx",
+                              static_cast<unsigned long long>(fnv(moments_digest, source.data(), source.size())));
+                const auto cached = std::filesystem::path(calib_dir) / "q6p32" / (name + "." + hex + ".bin");
+                std::error_code ec;
+                const auto size = std::filesystem::file_size(cached, ec);
+                if (!ec && size == copy.size()) {
+                    std::ifstream fin(cached, std::ios::binary);
+                    fin.read(reinterpret_cast<char*>(copy.data()), static_cast<std::streamsize>(copy.size()));
+                    if (!fin) throw std::runtime_error("hy4 decode_q6 gptq: cannot read " + cached.string());
+                    ++cache_hits;
+                } else {
+                    if (cal->factor.empty()) {
+                        cal->factor = gq::inverse_factor(cal->in->h, K, 0.01, cal->dead, 16U);
+                        cal->importance.resize(K);
+                        for (std::uint32_t j = 0; j < K; ++j) cal->importance[j] = static_cast<float>(cal->in->diagonal(j));
+                    }
+                    static_cast<void>(strix::q6p::requantize_q8_0_q6p32(source.data(), N, K, copy.data(),
+                                                                        {cal->factor.data(), cal->dead.data(), cal->importance.data()}));
+                    std::filesystem::create_directories(cached.parent_path(), ec);
+                    const auto tmp = cached.string() + ".tmp";
+                    std::ofstream fout(tmp, std::ios::binary);
+                    fout.write(reinterpret_cast<const char*>(copy.data()), static_cast<std::streamsize>(copy.size()));
+                    fout.close();
+                    if (fout) std::filesystem::rename(tmp, cached, ec);  // a failed write leaves no cache entry
+                }
+                stats = q6_stats(source, copy, N, K);
+                ++calibrated;
+            } else {
+                stats = strix::q6p::requantize_q8_0_q6p32(source.data(), N, K, copy.data());
+            }
             void* d = nullptr;
             check(hipMalloc(&d, copy.size()), "q6 copy allocation");
             q6.copies.emplace_back(tw.p, d);  // owned before the upload can throw
@@ -1051,7 +1170,11 @@ struct Forward::Impl {
                              std::to_string(other) + " source_GiB=" + std::to_string(static_cast<double>(source_bytes) / 1073741824.0) +
                              " copy_GiB=" + std::to_string(static_cast<double>(copy_bytes) / 1073741824.0) + " exact_blocks=" +
                              std::to_string(exact) + "/" + std::to_string(blocks) + " rel_sq_error=" +
-                             std::to_string(energy > 0.0 ? error / energy : 0.0) + " s=" + std::to_string(sec) + "\n";
+                             std::to_string(energy > 0.0 ? error / energy : 0.0) +
+                             (qs.gptq ? " coder=gptq calibrated=" + std::to_string(calibrated) + " cache_hits=" +
+                                            std::to_string(cache_hits)
+                                      : std::string(" coder=rtn")) +
+                             " s=" + std::to_string(sec) + "\n";
     }
     // One grouped q8_rows launch reads one copy kind for all its parts (q8_rows q6_site: every segment or none; an IU4
     // copy runs alone): group only when no part has an IU4 copy and either all or none have a Q6 copy.

@@ -1,6 +1,6 @@
 #include "attn_core/block_gqa_reference.hpp"
 #include "core/markov_head_reference.hpp"
-#include "inkling2/inkling2_mini_resident_dspark.hpp"
+#include "inkling2/inkling2_mini_draft_model.hpp"
 
 #include <cmath>
 #include <iostream>

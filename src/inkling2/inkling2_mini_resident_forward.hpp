@@ -183,14 +183,15 @@ public:
                 taps = taps.subspan(offset, length);
             }
         }
-        session_->append(backend_, chunk, workspace_.convolution_checkpoint, workspace_.kv_checkpoint, [&] {
+        auto& runtime = append_runtime(backend_);
+        session_->append(runtime, chunk, workspace_.convolution_checkpoint, workspace_.kv_checkpoint, [&] {
             if constexpr (!std::is_same_v<Prepare, std::nullptr_t>) prepare();
             // A captured chunk (the one-row step, a verify window program) stores the DSpark taps at its device position
-            // (MiniResidentBackend::store_draft_tap): it takes the tap plane from position 0, not the capture's row.
+            // (MiniForwardBackend::store_draft_tap): it takes the tap plane from position 0, not the capture's row.
             bool capturing = false;
-            if constexpr (requires { backend_.capture_position(); }) capturing = backend_.capture_position() != nullptr;
-            else if constexpr (requires { backend_.capture_descriptor(); })
-                capturing = backend_.capture_descriptor() != nullptr;
+            if constexpr (requires { runtime.capture_position(); }) capturing = runtime.capture_position() != nullptr;
+            else if constexpr (requires { runtime.capture_descriptor(); })
+                capturing = runtime.capture_descriptor() != nullptr;
             ChunkForward<false> forward(*this, chunk, image_elements, capturing ? plane : taps);
             forward.run(embeddings, output, visit_first_, visit_last_);
             if constexpr (!std::is_same_v<Finalize, std::nullptr_t>) finalize(chunk, MiniConstRows(output));
@@ -220,11 +221,11 @@ public:
         MiniResidentSessionState::append_batch(groups, [&] {
             if constexpr (IndependentHead) {
                 if (std::exchange(head_due, false)) {
-                    backend_.finish_after([&] { finalize(MiniConstRows(output)); });
+                    append_runtime(backend_).finish_after([&] { finalize(MiniConstRows(output)); });
                     return;
                 }
             }
-            backend_.finish();
+            append_runtime(backend_).finish();
         }, [&] {
             const auto work = [&] { run_batch(groups, rows, embeddings, output, start); };
             if constexpr (std::is_same_v<Submit, std::nullptr_t>) work();
@@ -251,6 +252,11 @@ public:
     }
 
 private:
+    [[nodiscard]] static auto& append_runtime(Backend& backend) {
+        if constexpr (requires { backend.programs(); }) return backend.programs();
+        else return backend;
+    }
+
     template <bool Batched>
     class ChunkForward {
     public:
@@ -445,7 +451,7 @@ private:
                 if (taps_.empty()) return;
                 const auto output = taps_.subspan(tap * kHiddenWidth);
                 if constexpr (requires { backend_.store_draft_tap(source, output, workspace_.bounded_taps); }) {
-                    if (workspace_.bounded_taps && backend_.capture_position() == nullptr)
+                    if (workspace_.bounded_taps && append_runtime(backend_).capture_position() == nullptr)
                         source = source.first(std::min(source.size(), taps_.size() / MiniDSparkTapPlan::width * kHiddenWidth));
                     backend_.store_draft_tap(source, output, workspace_.bounded_taps);
                 } else {
@@ -466,7 +472,7 @@ private:
                 // Cohort lane mode: one launch over every lane, histories (and the tapes of staged windows of a mixed
                 // step) resolved on the device.
                 if constexpr (requires { backend_.convolve_lanes(visit, stream, input, visit_groups_, output); }) {
-                    if (backend_.cohort_lanes_active()) {
+                    if (append_runtime(backend_).cohort_lanes_active()) {
                         backend_.convolve_lanes(visit, stream, input, visit_groups_, output);
                         return;
                     }

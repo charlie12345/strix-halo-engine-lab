@@ -16,7 +16,7 @@
 // pipeline, hello, relay, planner, transport and topology are shared.
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
-#include "inkling2/inkling2_mini_resident_decoder.hpp"
+#include "inkling2/inkling2_mini_resident_model.hpp"
 
 #include <algorithm>
 #include <array>
@@ -203,7 +203,7 @@ void print_run(const char* what, const Run& r, std::size_t prompt) {
 std::unique_ptr<MiniResidentDecoder> load(const Args& a) {
     const auto t = Clock::now();
     auto d = std::make_unique<MiniResidentDecoder>(a.checkpoint, a.positions, a.width, false,
-                                                   MiniResidentBackend::default_step_graphs, strix::weight::RoleStorage{},
+                                                   MiniForwardBackend::default_step_graphs, strix::weight::RoleStorage{},
                                                    0U, false, 1U, a.tail);
     std::printf("load time %.1f s; chunk %u tail capacity %u (levers: decoder defaults)\n", ms_since(t) / 1000.0, a.width,
                 d->prefill_tail_rows());

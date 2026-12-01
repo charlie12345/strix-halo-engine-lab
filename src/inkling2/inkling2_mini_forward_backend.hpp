@@ -1,6 +1,6 @@
 #pragma once
 
-#include "strix/serve/device_decode_readback.hpp"
+#include "serve/resident_forward_programs.hpp"
 
 #include "strix/lowprec/moe_projection.hpp"
 #include "core/resident_q8_rows.hpp"
@@ -8,7 +8,6 @@
 #include "strix/profiles/inkling2_mini.hpp"
 #include "strix/device/runtime.hpp"
 #include "strix/env_flags.hpp"
-#include "serve/paged_attention_device.hpp"
 #include "inkling2_mini_row_weights.hpp"
 #include "strix/lowprec/prefill_gemm.hpp"
 #include "inkling2_mini_calibration.hpp"
@@ -37,8 +36,6 @@
 #include "core/controller_block_rows.hpp"
 #include "core/short_convolution_residual_hip.hpp"
 #include "exec/hip_decode_small_ops.hpp"
-#include "exec/hip_run_ahead.hpp"
-#include "strix/dist/run_ahead.hpp"
 #include "inkling2_mini_attention_hip.hpp"
 #include "inkling2_mini_attention_prepare_hip.hpp"
 #include "inkling2_mini_moe_hip.hpp"
@@ -52,37 +49,12 @@
 
 namespace strix::inkling2 {
 
-// Slot directory states of the cohort decode programs: every slot's K plane (or its KV page table),
-// V plane, convolution histories and convolution tape (staged windows of a mixed step), in that order.
-inline constexpr std::uint32_t kMiniLaneKeys = 0U, kMiniLaneValues = 1U, kMiniLaneHistory = 2U, kMiniLaneTape = 3U,
-                               kMiniLaneDraftTaps = 4U, kMiniLaneStates = 5U;
-
-// The device lanes of a cohort decode program (step block + slot directory) and the host base addresses of
-// lane 0's slot for each directory state: a visit's pointers of lane 0 minus these bases are the plane
-// offsets, the same for every slot of the uniform session layout.
-struct MiniCohortLanes {
-    state::LaneView lanes;
-    std::array<std::uintptr_t, kMiniLaneStates> base;
-    // A taped group supplies the visit offset, which is the same in every slot.
-    std::uintptr_t tape_base = 0U;
-    std::size_t tape_group = 0U;
-    const exec::CohortTableRow* table = nullptr;
-
-    // The tape plane of one stream of a visit: from the first group whose tape is bound; none when no group tapes.
-    template <class Groups>
-    [[nodiscard]] state::LanePlane tape_plane(const Groups& groups, unsigned stream) const {
-        if (tape_base == 0U || groups[tape_group].state.tape[stream].empty()) return {state::kNoLanePlane, 0U};
-        const auto at = reinterpret_cast<std::uintptr_t>(groups[tape_group].state.tape[stream].data());
-        if (at < tape_base) throw std::logic_error("Inkling 2 Mini: lane tape outside its slot");
-        return {kMiniLaneTape, static_cast<std::uint64_t>(at - tape_base)};
-    }
-
-    [[nodiscard]] state::LanePlane plane(std::uint32_t which, const void* address) const {
-        const auto at = reinterpret_cast<std::uintptr_t>(address);
-        if (which >= kMiniLaneStates || at < base[which]) throw std::logic_error("Inkling 2 Mini: lane plane outside its slot");
-        return {which, static_cast<std::uint64_t>(at - base[which])};
-    }
-};
+using serve::ResidentCohortLanes;
+using serve::kResidentLaneKeys;
+using serve::kResidentLaneValues;
+using serve::kResidentLaneHistory;
+using serve::kResidentLaneTape;
+using serve::kResidentLaneDraftTaps;
 
 namespace mini_gpu = device::native;
 
@@ -197,7 +169,7 @@ struct MiniResidentGqaBackend : Base {
 
 }  // namespace detail
 
-class MiniResidentBackend {
+class MiniForwardBackend {
 public:
 #if defined(__HIPCC__)
     using Projection = MiniHipDenseProjection;
@@ -206,6 +178,10 @@ public:
     using Projection = MiniCudaDenseProjection;
     using Moe = MiniCudaMoeBackend;
 #endif
+    using Programs = serve::ResidentForwardPrograms<MiniForwardBackend>;
+    [[nodiscard]] Programs& programs() noexcept { return programs_; }
+    [[nodiscard]] const Programs& programs() const noexcept { return programs_; }
+
     using Tile = moe_core::device_grouped::TileRows;
     using Planner = moe_core::device_grouped::Planner<kExperts, kExpertsPerToken>;
 
@@ -239,20 +215,8 @@ public:
         return rows;
     }
 
-    static constexpr bool default_step_graphs =
-#if defined(__HIPCC__)
-        false;
-#else
-        true;
-#endif
-
-    [[nodiscard]] static bool resolve_step_graphs() {
-#if defined(__HIPCC__)
-        return envcfg::flag("STRIX_DECODE_STEP_REPLAY", default_step_graphs);
-#else
-        return default_step_graphs;
-#endif
-    }
+    static constexpr bool default_step_graphs = Programs::default_step_graphs;
+    [[nodiscard]] static bool resolve_step_graphs() { return Programs::resolve_step_graphs(); }
 
     static constexpr bool kBackendHip =
 #if defined(__HIPCC__)
@@ -261,7 +225,7 @@ public:
         false;
 #endif
 
-    MiniResidentBackend(const MiniResidentWeights& weights, unsigned max_rows, mini_gpu::Stream stream,
+    MiniForwardBackend(const MiniResidentWeights& weights, unsigned max_rows, mini_gpu::Stream stream,
                         bool packed_decode = false, bool step_graphs = default_step_graphs, bool cohort_rows = false,
                         core::LowBitArithmetic lowbit_arithmetic = kMiniLowBitArithmetic,
                         unsigned verify_limit = kMiniMaxVerifyRows,
@@ -269,7 +233,7 @@ public:
 
         : weights_(weights), stream_(stream), max_rows_(checked_chunk_rows(max_rows)), packed_decode_(packed_decode),
           cohort_rows_(mini_packed_cohort_rows(kBackendHip, packed_decode, cohort_rows)),
-          lowbit_arithmetic_(lowbit_arithmetic), step_graphs_(step_graphs && serve::forward_graphs_enabled()), cold_load_(std::move(cold_load)),
+          lowbit_arithmetic_(lowbit_arithmetic), cold_load_(std::move(cold_load)),
           tiles_(std::max(
               moe_core::device_grouped::tile_bound(max_rows_, kExpertsPerToken, kExperts, Moe::rows_per_tile),
               packed_decode && moe_core::grouped_decode::selected() ?
@@ -294,10 +258,8 @@ public:
           // cohort rows (the served route lever; every packed CUDA decoder), a cohort decode pass of up to max_rows_ lanes.
           flags_((1U + (packed_decode ? (mini_packed_cohort_rows(kBackendHip, packed_decode, cohort_rows)
                                              ? max_rows_ : std::min(max_rows_, verify_limit)) : 1U)) * kLogicalVisits),
-          zero_padding_(kHeadWidth) {
-#if defined(__HIPCC__)
-        if (dist::hip_run_ahead_enabled()) run_ahead_.emplace();
-#else
+          zero_padding_(kHeadWidth), programs_(*this, stream_, step_graphs) {
+#if !defined(__HIPCC__)
         const bool split_rows = env_flag_default_off("STRIX_DENSE_ROWS_SPLIT_K");
         if (const char* enable = strix::envcfg::text("STRIX_INKLING_K1BIND");
             split_rows || (enable && std::string_view(enable) == "1")) {
@@ -371,8 +333,8 @@ public:
 #endif
     void check(mini_gpu::Status status) const { mini_gpu::check(status, "Inkling 2 Mini stage"); }
     void set_gate_route_tap(strix::moe::RouteTap* tap) {
-        graph_.invalidate();
-        invalidate_width_graphs();
+        programs_.invalidate_step_graph();
+        programs_.invalidate_width_graphs();
         gate_route_tap_ = tap;
     }
     // Calibration input statistics (strix/weight/calib_moments.hpp, off when null): every eager chunk run while a
@@ -380,8 +342,8 @@ public:
     // attributed to that window (host-synchronous; step graphs stay off). Rows outside an open window (for example
     // decode steps of generated tokens) belong to no declared window and are not captured.
     void set_calibration_moments(weight::calib::MomentSet* moments) {
-        graph_.invalidate();
-        invalidate_width_graphs();
+        programs_.invalidate_step_graph();
+        programs_.invalidate_width_graphs();
         calibration_ = moments;
         calibration_window_.reset();
     }
@@ -399,8 +361,8 @@ public:
         calibration_->add(*calibration_window_, targets, calibration_rows_.data(), rows);
     }
     void set_gate_order_null(bool enabled) {
-        graph_.invalidate();
-        invalidate_width_graphs();
+        programs_.invalidate_step_graph();
+        programs_.invalidate_width_graphs();
         gate_order_null_ = enabled;
         null_applications_ = 0;
     }
@@ -419,8 +381,8 @@ public:
             effective = mini_prepared_round_fold_admitted(true, target.substr(0, target.find(':')));
         }
         if (effective != prepared_round_fold_) {
-            graph_.invalidate();
-            invalidate_width_graphs();
+            programs_.invalidate_step_graph();
+            programs_.invalidate_width_graphs();
             prepared_round_fold_ = effective;
         }
 #else
@@ -617,8 +579,8 @@ public:
         mini_gpu::check(hipGetDeviceProperties(&properties, mini_gpu::current_device()), "read HIP device properties");
         const std::string_view target(properties.gcnArchName);
         if (!mini_combine_image_arch(target.substr(0, target.find(':')))) return false;
-        graph_.invalidate();
-        invalidate_width_graphs();
+        programs_.invalidate_step_graph();
+        programs_.invalidate_width_graphs();
         moe_nan_seen_.emplace(1U);
         mini_gpu::clear(moe_nan_seen_->data(), moe_nan_seen_->span().size_bytes(), stream_);
         mini_gpu::synchronize(stream_);
@@ -632,7 +594,7 @@ public:
     // The served one-slot binding selects once before each request; drop any graph captured on the other image.
     void set_request_compact_weights(bool enabled) noexcept {
         if (request_compact_weights_ == enabled) return;
-        reset_step_graph();
+        programs_.reset_step_graph();
         request_compact_weights_ = enabled;
     }
 
@@ -654,7 +616,7 @@ public:
     [[nodiscard]] core::LowBitArithmetic lowbit_arithmetic() const noexcept { return lowbit_arithmetic_; }
     void set_lowbit_arithmetic(core::LowBitArithmetic arithmetic) noexcept {
         if (lowbit_arithmetic_ == arithmetic) return;
-        reset_step_graph();
+        programs_.reset_step_graph();
         lowbit_arithmetic_ = arithmetic;
     }
 
@@ -662,282 +624,21 @@ public:
         // Route capture/replay reads or writes host data synchronously. The step graph itself is
         // decided by try_step_graph; the route only picks the row geometry here.
         select_route(rows, kind, decode_cohort_width);
-        paged_attention_.clear();
+        clear_paged_attention();
         clear_flags();
     }
 
-    void set_step_token(std::optional<unsigned> token) { step_token_ = token; }
-    void reset_step_graph() noexcept {
-        graph_.reset();
-        cohort_graphs_.reset();
-        window_graphs_.reset();
-        if (wide_cohort_graphs_) wide_cohort_graphs_->reset();
-        if (mixed_graphs_) mixed_graphs_->reset();
-    }
-
-    void invalidate_width_graphs() noexcept {
-        cohort_graphs_.invalidate();
-        window_graphs_.invalidate();
-        if (wide_cohort_graphs_) wide_cohort_graphs_->invalidate();
-        if (mixed_graphs_) mixed_graphs_->invalidate();
-    }
-
-    void invalidate_window_graphs() noexcept { window_graphs_.invalidate(); }
-    [[nodiscard]] const auto& step_graph() const noexcept { return graph_; }
-    [[nodiscard]] bool step_replayed() const noexcept { return step_replayed_; }
-
-    [[nodiscard]] exec::StepBlock* cohort_block() { return cohort_graphs_.block(); }
-    void set_cohort_step_graphs(bool enabled) noexcept { cohort_step_graphs_ = enabled; }
-    [[nodiscard]] bool cohort_step_graphs() const noexcept { return cohort_step_graphs_; }
-    [[nodiscard]] bool cohort_lanes_active() const noexcept { return cohort_lanes_.has_value(); }
-    [[nodiscard]] bool cohort_capturing() const noexcept {
-        return speculative_round_lanes_ || cohort_graphs_.capturing() ||
-               (wide_cohort_graphs_ && wide_cohort_graphs_->capturing()) || (mixed_graphs_ && mixed_graphs_->capturing());
-    }
-    [[nodiscard]] const exec::CohortTableRow* captured_cohort_table() const noexcept {
-        return cohort_lanes_ ? cohort_lanes_->table : nullptr;
-    }
-
-    [[nodiscard]] bool admits_speculative_round() const noexcept { return host_taps_off() && !cold_load_; }
-
-    template <class Work>
-    void with_speculative_round_lanes(MiniCohortLanes lanes, Work&& work) {
-        struct Exit {
-            MiniResidentBackend& backend;
-            ~Exit() { backend.speculative_round_lanes_ = false; backend.cohort_lanes_.reset(); }
-        } exit{*this};
-        cohort_lanes_ = lanes;
-        speculative_round_lanes_ = true;
-        work();
-    }
-
-    template <class Wait>
-    void finish_speculative_round(Wait&& wait) {
-        if (decode_overlap_) decode_overlap_->prepare_next();
-        const auto status = wait();
-        validate_finish(std::span(&status, 1U), 0U);
-    }
-
-#if defined(__HIPCC__)
-    [[nodiscard]] bool admits_eager_lanes() const { return host_taps_off(); }
-
-    template <class Work>
-    void run_eager_lanes(const exec::StepBlock& block, const MiniCohortLanes& lanes, Work&& work) {
-        cohort_graphs_.upload(stream_, block);
-        struct ClearLanes {
-            std::optional<MiniCohortLanes>& active;
-            ~ClearLanes() { active.reset(); }
-        } clear{cohort_lanes_};
-        cohort_lanes_ = lanes;
-        work();
-    }
-#endif
-    // Cohort decode programs: one captured graph per program width over one device step block. While a
-    // program is captured the backend is in lane mode: every lane-stateful stage (K/V and post convolutions,
-    // position-scaled clips, cache store + attention) is one launch over the lanes, reading each lane's slot,
-    // position and id from the step block (no host position or slot address is baked into the graph).
-    [[nodiscard]] const auto& cohort_graphs() const noexcept { return cohort_graphs_; }
-
-    // The host route of a chunk whose device work replays (the captured start_chunk also clears the flags).
     void prepare_route(unsigned rows, MiniAppendKind kind, unsigned decode_cohort_width = 0U) {
         select_route(rows, kind, decode_cohort_width);
     }
 
     // False: nothing ran (programs off, a gate tap or order-null arm, or this width declined); run eagerly.
-    template <class Graphs, class Submission, class MakeLanes, class Work>
-    bool try_bound_cohort_graph(Graphs& graphs, bool enabled, const Submission& block, MakeLanes make_lanes,
-                                Work& work, const exec::CohortProgramKey& key) {
-        return graphs.try_launch(stream_, enabled && cohort_step_graphs_, host_taps_off(), block,
-            [&] {
-                struct Leave {
-                    std::optional<MiniCohortLanes>& active;
-                    ~Leave() { active.reset(); }
-                } leave{cohort_lanes_};
-                cohort_lanes_ = make_lanes();
-                clear_flags();
-                work();
-            }, key);
-    }
-
-    [[nodiscard]] auto& decode_cohort_graphs() noexcept { return cohort_graphs_; }
-
-    [[nodiscard]] auto& wide_cohort_graphs(unsigned capacity) {
-        if (!wide_cohort_graphs_) wide_cohort_graphs_ = std::make_unique<exec::CohortTableGraphs>(capacity);
-        return *wide_cohort_graphs_;
-    }
-
-    [[nodiscard]] const auto* wide_cohort_programs() const noexcept { return wide_cohort_graphs_.get(); }
-    [[nodiscard]] const auto* mixed_programs() const noexcept { return mixed_graphs_.get(); }
-
-    [[nodiscard]] auto& mixed_graphs(unsigned capacity) {
-        if (!mixed_graphs_) mixed_graphs_ = std::make_unique<exec::CohortTableGraphs>(capacity);
-        return *mixed_graphs_;
-    }
-
-    [[nodiscard]] const session::StepDescriptor* capture_descriptor() const noexcept {
-        return graph_.capture_descriptor();
-    }
-
-    // Device position of the first row of the chunk being captured (the one-row step's descriptor, or the first row of a
-    // captured verify window); null when the chunk runs eagerly. Row r of the chunk is at *position + r.
-    [[nodiscard]] const std::uint32_t* capture_position() const noexcept {
-        if (const auto* step = graph_.capture_descriptor()) return &step->position;
-        if (window_lanes_) return window_position_;
-        return nullptr;
-    }
-
-    // Verify window program: the K rows of one staged verify window of one sequence (StepBlock row r = the window's row r:
-    // its id, position first + r and the sequence's slot), captured once per K and replayed for any position. Inside the
-    // capture the attention store + flash run the device-resolved lanes form (every lane at its own position on the
-    // sequence's caches: the bind_lane / flash_body of the eager lanes launch, so the same bits), the position-scaled
-    // clips and the DSpark tap store read *capture_position() + row, the embedding reads the ids from the block; every
-    // other stage is position-free (fixed addresses). The decoder sets the program around its staged verify append.
-    // KV addresses used through the slot directory can vary per replay. The serial convolution,
-    // tape copies, tap plane and choice of head remain physical operands of a captured window.
-    struct WindowBinding {
-        const float* history;
-        const float* tape;
-        const std::uint16_t* taps;
-        unsigned tape_rows;
-        unsigned pick_rows;
-        bool lanes_screened;
-        bool screened;
-        bool taped{};
-        bool compact{};
-        bool operator==(const WindowBinding&) const = default;
-    };
-    [[nodiscard]] bool admits_resident_window() const noexcept { return host_taps_off(); }
-    using ResidentWindowSubmit = std::function<void(const std::function<void()>&)>;
-    struct WindowProgram {
-        WindowBinding binding;
-        exec::StepBlock block;
-        MiniCohortLanes lanes;
-        exec::StepBlock* resident_block = nullptr;
-        const ResidentWindowSubmit* resident_submit = nullptr;
-        const std::function<void()>* resident_finish = nullptr;
-        bool resident_checkpoint = false;
-    };
-    void set_window_program(const WindowProgram* program) noexcept {
-        window_program_ = program;
-        window_replayed_ = false;
-    }
-    [[nodiscard]] exec::StepBlock* window_block() {
-        return window_program_ && window_program_->resident_block ? window_program_->resident_block : window_graphs_.block();
-    }
-    [[nodiscard]] bool captures_window_checkpoint() const noexcept {
-        return window_program_ && window_program_->resident_checkpoint;
-    }
-    [[nodiscard]] bool window_capturing() const noexcept { return window_lanes_ != nullptr; }
-    [[nodiscard]] bool window_replayed() const noexcept { return window_replayed_; }
-    // Window programs that ran so far (monotonic): window_replayed() is cleared with the program when the append ends,
-    // so a reader after the append (the identity fixture) counts runs here.
-    [[nodiscard]] std::uint64_t window_runs() const noexcept { return window_runs_; }
-    [[nodiscard]] const auto& window_graphs() const noexcept { return window_graphs_; }
-
-    // session::RowAppendState::append offers a taped staged window here (after its eager checkpoints). False: nothing
-    // ran (no program set, graphs off, a host tap, or this width declined); the work then runs eagerly.
-    template <class Work>
-    bool try_window_graph(MiniResidentChunk chunk, Work& work, bool taped) {
-        window_replayed_ = false;
-        if (!window_program_ || (!step_graphs_ && !window_program_->resident_submit) ||
-            window_program_->block.h.rows != chunk.rows) return false;
-#if defined(__HIPCC__)
-        if (chunk.rows > 1U && (!taped || !verify_lanes_ || chunk.rows > attn_core::dense::kMaxPreparedBf16Lanes))
-            return false;
-#else
-        if (!taped) return false;
-#endif
-        const auto& program = *window_program_;
-        // The host route of the replayed window (finish reads its flags); the capture's start_chunk sets the same one.
-        prepare_route(chunk.rows, MiniAppendKind::verify);
-        const auto enqueue = [&] {
-            auto lanes = program.lanes;
-            auto* block = window_block();
-            lanes.lanes = exec::step_lane_view(block, lanes.lanes.entries, lanes.lanes.slots, chunk.rows);
-            struct Leave {
-                const MiniCohortLanes*& active;
-                ~Leave() { active = nullptr; }
-            } leave{window_lanes_};
-            window_position_ = &block->row[0].position;
-            window_lanes_ = &lanes;
-            clear_flags();
-            work();
-        };
-        if (program.resident_submit) {
-            (*program.resident_submit)(enqueue);
-            return true;
-        }
-        auto binding = program.binding;
-        binding.taped = taped;
-        const bool ran = window_graphs_.try_launch(stream_, true, host_taps_off(), program.block, enqueue, binding);
-        window_replayed_ = ran;
-        window_runs_ += ran ? 1U : 0U;
-        return ran;
-    }
-
-    template <class Work>
-    bool try_step_graph(MiniResidentChunk chunk, Work& work) {
-        // Layout and workspace addresses are fixed for this backend's lifetime. A route tap and the
-        // order-null gate perform host-synchronous reads and writes.
-        // An append that is not the one-row decode step (a prompt chunk, the kept rows a partial verify commit replays)
-        // runs eagerly and leaves the captured step as it is: it binds no other address, and every setting a capture
-        // depends on drops the graph where it changes (levers, low-bit arithmetic, the screened head, slot resets).
-        // Without this, every verify replay of a drafting run made the next plain step capture again.
-        step_replayed_ = false;
-        if (!step_token_) {
-            clear_flags();
-            return false;
-        }
-        prepare_route(chunk.rows, MiniAppendKind::decode);
-        if (graph_.try_launch(stream_, step_graphs_, chunk.rows, step_token_.has_value(),
-                              host_taps_off(),
-                              {chunk.first_position, step_token_.value_or(0U)}, [&] {
-            clear_flags();
-            work();
-        })) {
-            step_replayed_ = true;
-            return true;
-        }
-        clear_flags();
-        return false;
-    }
-
-#if defined(__HIPCC__)
-    template <class Work>
-    bool submit_eager_step(MiniResidentChunk chunk, Work& work) {
-        if (!run_ahead_ || !step_token_ || chunk.rows != 1U || !host_taps_off()) return false;
-        run_ahead_->submit_and_retire(work);
-        if (!run_ahead_reported_) {
-            std::fprintf(stderr, "inkling2 hip run-ahead active\n");
-            run_ahead_reported_ = true;
-        }
-        return true;
-    }
-#endif
-
-    bool abandon_capture() noexcept {
-        graph_.invalidate();
-        window_graphs_.invalidate();
-        // try_launch closes even a failed capture before it returns or throws.
-        return false;
-    }
-    // A prompt drops the one-row step program only. The verify window programs are position-free like the cohort
-    // programs (row positions and the slot come from the step block, every other address is fixed for this backend's
-    // lifetime), so they stay captured across requests; a change of levers, head form or low-bit arithmetic still drops
-    // them through abandon_capture / reset_step_graph.
-    bool abandon_step_capture() noexcept {
-        graph_.invalidate();
-        return false;
-    }
-
-    // Decode expert form this backend was built with (packed one-row form or the grouped tile kernel).
     void set_wide_grouped_decode(lowprec::GroupedDecodeCapability caps) {
         wide_grouped_decode_ = caps;
-        invalidate_width_graphs();
+        programs_.invalidate_width_graphs();
     }
 
     [[nodiscard]] bool packed_decode() const noexcept { return packed_decode_; }
-    [[nodiscard]] bool step_graphs() const noexcept { return step_graphs_; }
 
     // Served held-back route on a chunk-invariant backend (CUDA): every prefill row keeps the grouped tile, a one-row
     // prefill chunk included (mini_resident_chunk_route grouped_prefill), so a served prompt row's bits do not depend
@@ -955,61 +656,13 @@ public:
 
     [[nodiscard]] std::span<const unsigned> resident_verify_flags() { return active_flags(); }
 
-    void with_decode_overlap(serve::DecodeOverlap& overlap, const serve::DecodeOverlap::Forward& forward) {
-        if (decode_readback_.reserve(flags_.span().size() + 1U)) overlap.bind(decode_overlap_, forward);
-        else forward();
-    }
-
-    [[nodiscard]] serve::DeviceSideStream& side_stream() noexcept { return decode_readback_.side_stream(); }
-
-    void finish() { finish_after([] {}); }
-
-    // The head reads the final hidden rows and owns its own reply/status.
-    // Layer flags can travel while that independent epilogue runs.
-    template <class Head>
-    void finish_after(Head head) {
-        if (window_program_ && window_program_->resident_finish) {
-            head();
-            (*window_program_->resident_finish)();
-            return;
-        }
-        const auto active = active_flags().size();
-        if (decode_overlap_) {
-#if defined(__HIPCC__)
-            const unsigned* fp8_failure = nullptr;
-#else
-            const unsigned* fp8_failure = prompt_fp8_chunk() ? prompt_fp8_->activation.sticky_failure : nullptr;
-#endif
-            const auto reply = decode_readback_.receive(stream_, *decode_overlap_, active + (fp8_failure != nullptr),
-                [&](auto staging, auto copy) {
-                    copy(staging.first(active), flags_.data());
-                    if (fp8_failure) copy(staging.last(1U), fp8_failure);
-                }, head);
-            validate_finish(reply.first(active), fp8_failure ? reply.back() : 0U);
-            return;
-        }
-        head();
-        std::array<unsigned, (1U + kMiniMaxVerifyRows) * kLogicalVisits> storage{};
-        // Packed cohort rows (served route lever) can route more rows than the verify window: a host copy that grows
-        // once to the widest routed call.
-        if (active > storage.size() && host_flags_.size() < active) host_flags_.resize(active);
-        const auto flags = active > storage.size() ? std::span(host_flags_).first(active) : std::span(storage).first(active);
-        mini_gpu::copy(flags.data(), flags_.data(), flags.size_bytes(), mini_gpu::device_to_host, stream_);
-        unsigned fp8_failure = 0U;
-#if !defined(__HIPCC__)
-        if (prompt_fp8_chunk())
-            mini_gpu::copy(&fp8_failure, prompt_fp8_->activation.sticky_failure, sizeof(fp8_failure),
-                           mini_gpu::device_to_host, stream_);
-#endif
-        mini_gpu::synchronize(stream_);
-        validate_finish(flags, fp8_failure);
-    }
-
     template <class T>
-    void copy(std::span<const T> input, std::span<T> output) {
-        if (input.size() != output.size()) throw std::invalid_argument("Inkling 2 Mini: incompatible copy rows");
-        if (input.data() == output.data()) return;
-        mini_gpu::copy(output.data(), input.data(), input.size_bytes(), mini_gpu::device_to_device, stream_);
+    void copy(std::span<const T> input, std::span<T> output) { programs_.copy(input, output); }
+
+    void reset_prompt_operands_for_mixed_forward() {
+        set_moe_w4a4(moe_core::grouped_w4a4::Activations::bf16);
+        set_prompt_fp8_attention(false);
+        static_cast<void>(set_dense_a4w4(0U));
     }
 
     void set_wide_served_rows(bool enabled) noexcept { wide_served_rows_ = enabled; }
@@ -1152,7 +805,7 @@ public:
     // every step at its own position (same bytes, same place as the eager store).
     void store_draft_tap(MiniConstRows input, std::span<std::uint16_t> output, bool bounded = false) {
         namespace rows = core::row_transforms;
-        if (const auto* position = capture_position()) {
+        if (const auto* position = programs_.capture_position()) {
             if (bounded) {
                 check(core::pointwise::resident_elements(input.size(), rows::StoreBoundedBf16SliceAtRow{
                     {input.data(), output.data(), kHiddenWidth, MiniDSparkTapPlan::width, position}, output.size()}, stream_));
@@ -1169,9 +822,9 @@ public:
     template <class Groups, class ResolveTaps>
     void store_group_draft_tap(MiniConstRows input, unsigned column, const Groups& groups, ResolveTaps resolve) {
         namespace rows = core::row_transforms;
-        if (cohort_lanes_) {
+        if (programs_.active_cohort_lanes()) {
             check(core::pointwise::resident_elements(input.size(), rows::StoreLaneBf16Slice{
-                input.data(), cohort_lanes_->lanes, kMiniLaneDraftTaps, kHiddenWidth,
+                input.data(), programs_.active_cohort_lanes()->lanes, kResidentLaneDraftTaps, kHiddenWidth,
                 MiniDSparkTapPlan::width, column}, stream_));
             return;
         }
@@ -1189,25 +842,10 @@ public:
         }
     }
 
-    void clear_paged_attention() noexcept { paged_attention_.clear(); }
+    void clear_paged_attention() noexcept { programs_.clear_paged_attention(); }
 
-    // A paged program uses host-known positions in eager execution. A capture
-    // must keep its device-resolved directory and cannot freeze a step's map.
     void prepare_paged_attention(std::span<const MiniResidentAppendGroup> groups) {
-        if (groups.empty() || !groups.front().state->plan().paged() || capture_position() || cohort_graphs_.capturing()
-#if !defined(__HIPCC__)
-            || cohort_lanes_
-#endif
-        ) {
-            paged_attention_.clear();
-            return;
-        }
-        using enum serve::AttentionPhase;
-        const auto phase = chunk_kind_ == MiniAppendKind::prefill ? prefill :
-                           chunk_kind_ == MiniAppendKind::verify ? verify : decode;
-        const bool pack = chunk_rows_ > 1U && (route_.attention_rows == 1U ||
-            std::ranges::all_of(groups, [](const auto& group) { return group.chunk.rows == 1U; }));
-        paged_attention_.prepare(groups, phase, pack, max_rows_, stream_);
+        programs_.prepare_paged_attention(groups, chunk_kind_, route_.attention_rows == 1U, chunk_rows_, max_rows_);
     }
 
     void prepare_paged_attention(MiniResidentSessionState& state, MiniResidentChunk chunk) {
@@ -1217,7 +855,7 @@ public:
 
     unsigned bind_paged_attention(LayerVisit visit, const MiniResidentSessionState& state, std::size_t sequence,
                                   MiniVisitKvCache& cache) {
-        const auto& step = paged_attention_.step();
+        const auto& step = programs_.paged_attention().step();
         if (!cache.pages || step.rows() == 0U) return 0U;
         paged_attention_group_ = state.plan().visit(visit).page_group;
         cache.pages = step.bind(paged_attention_group_, sequence, cache.pages);
@@ -1237,7 +875,7 @@ public:
         if (groups.empty()) throw std::invalid_argument("Inkling 2 Mini: empty attention batch");
         if (groups.size() == 1U) {
             attention_grouped(visit, &groups.front(), {}, query, key, value, output);
-        } else if (!cohort_lanes_ && !packed_prompt_projections_ &&
+        } else if (!programs_.active_cohort_lanes() && !packed_prompt_projections_ &&
                    std::ranges::all_of(groups, [](const auto& group) { return group.chunk.rows > kMiniGroupSoloRows; })) {
             // Grouped prompt members: each runs the attention stage of its own solo chunk (the same single-chunk route,
             // flash geometry and projected-bias form), on its rows of the packed images.
@@ -1299,9 +937,9 @@ private:
 #endif
         const auto* lag = mini_convolution_layer(lag_weights_.data(), visit);
         auto* failure = flags_.data() + visit.logical_layer;
-        [[maybe_unused]] const auto* step = capture_descriptor();  // HIP split workspaces
+        [[maybe_unused]] const auto* step = programs_.capture_descriptor();  // HIP split workspaces
         // The one-row step's position, or a captured verify window's first row (its clips take + row).
-        const auto* device_position = capture_position();
+        const auto* device_position = programs_.capture_position();
         const std::span<const MiniResidentAttentionGroup> visits =
             single ? std::span<const MiniResidentAttentionGroup>(single, 1U) : groups;
         const auto integer_dense = integer_ ? integer_->dense(integer_kind_, visit.physical_layer) : MiniIntegerDenseBinding{};
@@ -1317,12 +955,12 @@ private:
         const auto& visit_pages = visits.front().state.kv.pages;
         const unsigned paged_first = visits.front().paged_first_row;
         const attn::kv_grouped_rows::DeviceLaneBlock metadata{
-            rows > 1U && visit_pages ? paged_attention_.device_rows(paged_attention_group_, paged_first) : nullptr,
+            rows > 1U && visit_pages ? programs_.paged_attention().device_rows(paged_attention_group_, paged_first) : nullptr,
             visit_pages.key_offset, visit_pages.value_offset, 0U, rows};
         const auto bind_paged_lanes = [&](std::span<const MiniResidentAttentionGroup> lanes)
             -> std::span<const attn::kv_grouped_rows::Lane> {
             if (metadata.lanes)
-                return paged_attention_.step().lanes(paged_attention_group_).subspan(paged_first, rows);
+                return programs_.paged_attention().step().lanes(paged_attention_group_).subspan(paged_first, rows);
             if (rows < 2U || !visit_pages ||
                 (route_.attention_rows != 1U &&
                  !std::ranges::all_of(lanes, [](const auto& group) { return group.chunk.rows == 1U; }))) return {};
@@ -1346,12 +984,12 @@ private:
         };
         namespace dense = attn_core::dense;
         const auto& front_kv = visits.front().state.kv;
-        const bool cohort_capture = cohort_capturing();
+        const bool cohort_capture = programs_.cohort_capturing();
         const bool paged_bf16 = front_kv.pages && front_kv.form == kv::Form::bf16;
-        const auto* indirect = window_lanes_ ? window_lanes_ :
-            (cohort_lanes_ && (cohort_capture || paged_bf16) ? &*cohort_lanes_ : nullptr);
+        const auto* indirect = programs_.active_window_lanes() ? programs_.active_window_lanes() :
+            (programs_.active_cohort_lanes() && (cohort_capture || paged_bf16) ? &*programs_.active_cohort_lanes() : nullptr);
         const auto host_attention_positions = [&] {
-            return !step && !device_position && !window_lanes_ && !cohort_capture;
+            return !step && !device_position && !programs_.active_window_lanes() && !cohort_capture;
         };
         const auto share_kv = [&](const MiniResidentAttentionGroup& group) {
             return share_decode_kv_ && host_attention_positions() && route_.attention_rows == 1U &&
@@ -1453,14 +1091,14 @@ private:
                     }
                     check(dense::append_prepared_bf16_step_lanes<Policy>(
                         kKvHeads, window, kRelativeExtent, packed,
-                        dense::PreparedPagedStepLanes{indirect->lanes, indirect->plane(kMiniLaneKeys, kv.pages.blocks),
+                        dense::PreparedPagedStepLanes{indirect->lanes, indirect->plane(kResidentLaneKeys, kv.pages.blocks),
                             kv.pages.key_offset, kv.pages.value_offset, kv.slots, kv.wrapped},
                         zero_padding_.data(), failure, stream_, attention_partials_.span(), eager_splits));
                     return;
                 }
                 check(attn_core::dense::append_prepared_bf16_step_lanes<detail::MiniHipAttentionPolicy>(
                     kKvHeads, mini_prepared_gqa_window(visit), kRelativeExtent, packed,
-                    {indirect->lanes, indirect->plane(kMiniLaneKeys, kv.keys), indirect->plane(kMiniLaneValues, kv.values),
+                    {indirect->lanes, indirect->plane(kResidentLaneKeys, kv.keys), indirect->plane(kResidentLaneValues, kv.values),
                      kv.slots, kv.wrapped}, zero_padding_.data(), failure, stream_, attention_partials_.span()));
                 return;
             }
@@ -1515,7 +1153,7 @@ private:
             return body(adapter);
         };
         unsigned* operand_failure = nullptr;  // CUDA validates with the append.
-        const MiniCohortLanes* cohort = cohort_lanes_ ? &*cohort_lanes_ : nullptr;
+        const ResidentCohortLanes* cohort = programs_.active_cohort_lanes() ? &*programs_.active_cohort_lanes() : nullptr;
         if (cohort && device_position) throw std::logic_error("Inkling 2 Mini: lane mode inside a one-row step capture");
         const auto launch_group = [&](const MiniResidentAttentionGroup& group, std::size_t base) {
             const auto launch = [&](const auto& window) {
@@ -1530,15 +1168,15 @@ private:
         // independent of the other lanes). Multi-row windows and device-position steps keep the
         // per-window launch.
         const auto launch_visits = [&](std::span<const MiniResidentAttentionGroup> lanes) {
-            if (window_lanes_) {
+            if (programs_.active_window_lanes()) {
                 // Captured verify window: its rows are lanes of one sequence (all stored, then each attends up to its
                 // own position), resolved on the device: the bind_lane / flash_body of the eager host-lane launch
                 // below, so every row keeps its bits while the graph replays at any position.
                 auto packed = image_of(lanes.front(), 0U);
                 packed.count = rows;
                 const auto& kv = lanes.front().state.kv;
-                const cuda_core::PreparedBf16StepLanes step_lanes{window_lanes_->lanes,
-                    window_lanes_->plane(kMiniLaneKeys, kv.keys), window_lanes_->plane(kMiniLaneValues, kv.values),
+                const cuda_core::PreparedBf16StepLanes step_lanes{programs_.active_window_lanes()->lanes,
+                    programs_.active_window_lanes()->plane(kResidentLaneKeys, kv.keys), programs_.active_window_lanes()->plane(kResidentLaneValues, kv.values),
                     kv.slots, kv.wrapped ? 1U : 0U};
                 check(enqueue_mini_cuda_attention_step_lanes(visit, packed, step_lanes, stream_, failure));
                 return;
@@ -1548,8 +1186,8 @@ private:
                 auto packed = image_of(lanes.front(), 0U);
                 packed.count = rows;
                 const auto& kv = lanes.front().state.kv;
-                const cuda_core::PreparedBf16StepLanes step_lanes{cohort->lanes, cohort->plane(kMiniLaneKeys, kv.keys),
-                    cohort->plane(kMiniLaneValues, kv.values), kv.slots, kv.wrapped ? 1U : 0U};
+                const cuda_core::PreparedBf16StepLanes step_lanes{cohort->lanes, cohort->plane(kResidentLaneKeys, kv.keys),
+                    cohort->plane(kResidentLaneValues, kv.values), kv.slots, kv.wrapped ? 1U : 0U};
                 check(enqueue_mini_cuda_attention_step_lanes(visit, packed, step_lanes, stream_, failure));
                 return;
             }
@@ -1602,14 +1240,14 @@ private:
                                         tape_rows(group.state.tape[0]), tape_rows(group.state.tape[1])});
         }
 #if defined(__HIPCC__)
-        const auto* cohort = cohort_lanes_ ? &*cohort_lanes_ : nullptr;
+        const auto* cohort = programs_.active_cohort_lanes() ? &*programs_.active_cohort_lanes() : nullptr;
 #endif
         std::optional<attn_core::PreparedGqaStepLanes> prep_step;
         if (cohort) {
             const auto& front = visits.front().state;
             prep_step = attn_core::PreparedGqaStepLanes{cohort->lanes,
-                cohort->plane(kMiniLaneHistory, front.history[static_cast<unsigned>(MiniConvolutionStream::key)].data()),
-                cohort->plane(kMiniLaneHistory, front.history[static_cast<unsigned>(MiniConvolutionStream::value)].data()),
+                cohort->plane(kResidentLaneHistory, front.history[static_cast<unsigned>(MiniConvolutionStream::key)].data()),
+                cohort->plane(kResidentLaneHistory, front.history[static_cast<unsigned>(MiniConvolutionStream::value)].data()),
                 cohort->tape_plane(visits, static_cast<unsigned>(MiniConvolutionStream::key)),
                 cohort->tape_plane(visits, static_cast<unsigned>(MiniConvolutionStream::value))};
         }
@@ -1803,13 +1441,13 @@ public:
         if (groups.empty()) throw std::invalid_argument("Inkling 2 Mini: lane convolution without groups");
         const auto stream = static_cast<unsigned>(path);
         const auto history = groups.front().state.history[stream];
-        if (!cohort_lanes_ || (path != MiniConvolutionStream::attention && path != MiniConvolutionStream::moe) ||
+        if (!programs_.active_cohort_lanes() || (path != MiniConvolutionStream::attention && path != MiniConvolutionStream::moe) ||
             output.size() != input.size() || history.size() != (kConvTaps - 1U) * kHiddenWidth ||
-            rows_of(input) != cohort_lanes_->lanes.lanes)
+            rows_of(input) != programs_.active_cohort_lanes()->lanes.lanes)
             throw std::invalid_argument("Inkling 2 Mini: incompatible lane convolution rows");
         const auto* weights = mini_post_convolution_weights(lag_weights_.data(), visit, path == MiniConvolutionStream::moe);
-        const state::LaneState<float> lanes{cohort_lanes_->lanes, cohort_lanes_->plane(kMiniLaneHistory, history.data()),
-                                            cohort_lanes_->tape_plane(groups, stream)};
+        const state::LaneState<float> lanes{programs_.active_cohort_lanes()->lanes, programs_.active_cohort_lanes()->plane(kResidentLaneHistory, history.data()),
+                                            programs_.active_cohort_lanes()->tape_plane(groups, stream)};
 #if defined(__HIPCC__)
         check(attn_core::enqueue_prepared_gqa_post_convolution_lanes<MiniPreparedGqaShape>(
             detail::MiniPreparedHipBackend{{stream_}}, rows_of(input), weights, input.data(), lanes, output.data()));
@@ -2472,29 +2110,8 @@ private:
 #if !defined(__HIPCC__)
     std::vector<attn::lanes::PreparedBf16Lane> lane_scratch_;  // cohort attention lanes of one visit
 #endif
-#if defined(__HIPCC__)
-    exec::KeyedWidthStepGraphs<exec::CohortProgramKey, exec::kWidthGraphCacheEntries> cohort_graphs_;
-#else
-    exec::BoundWidthStepGraphs<exec::CohortProgramKey> cohort_graphs_;
-#endif
-    std::unique_ptr<exec::CohortTableGraphs> wide_cohort_graphs_;
-    std::unique_ptr<exec::CohortTableGraphs> mixed_graphs_;
     std::vector<attn::kv_grouped_rows::Lane> page_lane_scratch_;
-    serve::ResidentPagedAttention paged_attention_;
     unsigned paged_attention_group_{};
-    std::optional<MiniCohortLanes> cohort_lanes_;  // set while a cohort is captured or submitted eagerly
-    bool speculative_round_lanes_ = false;
-#if defined(__HIPCC__)
-    exec::KeyedWidthStepGraphs<WindowBinding, exec::kWidthGraphCacheEntries> window_graphs_{
-        exec::GraphRows::inclusive_window};
-#else
-    exec::BoundWidthStepGraphs<WindowBinding> window_graphs_{exec::GraphRows::inclusive_window};
-#endif
-    const WindowProgram* window_program_{};        // set by the decoder around a staged verify append
-    const MiniCohortLanes* window_lanes_{};        // set while a verify window program is captured
-    const std::uint32_t* window_position_{};       // device position of the window's first row
-    bool window_replayed_{};
-    std::uint64_t window_runs_{};
     const MiniTargetTensorWeights* tensor_weights_{};
     const MiniResidentWeights& weights_;
     mini_gpu::Stream stream_;
@@ -2535,8 +2152,6 @@ private:
     core::LowBitArithmetic lowbit_arithmetic_;
     std::optional<MiniIntegerBindings> integer_;
     MiniAppendKind integer_kind_ = MiniAppendKind::prefill;
-    bool step_graphs_;
-    bool cohort_step_graphs_ = false;
     std::function<void(unsigned)> cold_load_;
     unsigned route_flag_rows_ = 1U;
     static void validate_finish(std::span<const unsigned> flags, unsigned fp8_failure) {
@@ -2544,9 +2159,6 @@ private:
         if (std::ranges::any_of(flags, [](unsigned flag) { return flag != 0U; }))
             throw std::runtime_error("Inkling 2 Mini: device rejected a route or an attention row");
     }
-    std::vector<unsigned> host_flags_;  // host copy of the route / attention status words of the last call
-    serve::DeviceDecodeReadback decode_readback_;
-    serve::DecodeOverlap* decode_overlap_ = nullptr;
     unsigned chunk_rows_ = 0U;
 #if defined(__HIPCC__)
     // Fused decode transitions (HIP), read once: the residual bank batch of each pass's controller messages
@@ -2572,7 +2184,6 @@ private:
     bool gate_order_null_{};
     bool prepared_round_fold_{};
     std::uint64_t null_applications_{};
-    std::optional<unsigned> step_token_;
     strix::moe::RouteTap* gate_route_tap_{};
     bool lowbit_chunk_{};
     bool request_compact_weights_{true};
@@ -2609,12 +2220,26 @@ private:
     std::unique_ptr<cuda_core::BigCtx, decltype(&cuda_core::dense_big_ctx_destroy)>
         big_context_{nullptr, cuda_core::dense_big_ctx_destroy};
 #endif
-    mini_gpu::StepGraph graph_;
+    friend Programs;
+    static constexpr std::size_t inline_status_words = (1U + kMiniMaxVerifyRows) * kLogicalVisits;
+    static constexpr const char* name = "inkling2";
+    [[nodiscard]] bool stable_weights() const noexcept { return !cold_load_; }
+    [[nodiscard]] bool admits_window_rows([[maybe_unused]] unsigned rows, bool taped) const noexcept {
 #if defined(__HIPCC__)
-    std::optional<exec::HipRunAhead> run_ahead_;
-    bool run_ahead_reported_ = false;
+        return rows <= 1U || (taped && verify_lanes_ && rows <= attn_core::dense::kMaxPreparedBf16Lanes);
+#else
+        return taped;
 #endif
-    bool step_replayed_{};
+    }
+    [[nodiscard]] std::size_t status_capacity() { return flags_.span().size(); }
+    [[nodiscard]] const unsigned* auxiliary_status() const {
+#if !defined(__HIPCC__)
+        if (prompt_fp8_chunk()) return prompt_fp8_->activation.sticky_failure;
+#endif
+        return nullptr;
+    }
+    Programs programs_;
+
 };
 
 }  // namespace strix::inkling2

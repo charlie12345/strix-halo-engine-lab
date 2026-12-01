@@ -20,7 +20,7 @@
 #include <optional>
 
 #if defined(STRIX_INKLING2_STEP_PROGRAM)
-#include "inkling2_mini_resident_decoder.hpp"
+#include "inkling2_mini_resident_model.hpp"
 #include "inkling2_mini_weight_device.hpp"
 #include "strix/cuda/token_sampling_device.hpp"
 #include "strix/cuda_core/attention.hpp"
@@ -207,7 +207,7 @@ public:
     // records taps; none: no tap leaf), and store_draft_tap writes the row the descriptor names on every replay.
     [[nodiscard]] const std::uint32_t* capture_position() const noexcept { return &descriptor_->row[0].position; }
 
-    // DSpark tap row of a drafting decoder: the bytes MiniResidentBackend::store_draft_tap stores (the same
+    // DSpark tap row of a drafting decoder: the bytes MiniForwardBackend::store_draft_tap stores (the same
     // core::row_transforms::StoreBf16SliceAtRow) at the step descriptor's position, one shared catalog leaf.
     void store_draft_tap(MiniConstRows input, std::span<std::uint16_t> output) {
         const std::string stage(recipe_.stage_label());
@@ -751,7 +751,6 @@ private:
     bool message_batch_ = false;
 };
 
-class MiniResidentDecoder;
 struct MiniLowBitRows;
 
 class MiniCudaProgramDecoder {
@@ -946,7 +945,7 @@ struct MiniCudaProgramDecoder::Impl {
             return true;
         };
         const auto finish = [&] {
-            backend.finish();
+            backend.programs().finish();
             if (ticket.serial != 0U) {
                 if (!executor.poll(ticket, {})) throw std::logic_error("Inkling program stream handoff did not complete");
                 ticket = {};
@@ -1008,7 +1007,7 @@ struct MiniCudaProgramDecoder::Impl {
     mini_gpu::Buffer<unsigned> route_arrivals, route_history;
     moe::RouteTap* gate_tap{};
     bool reported_tap = false;
-    std::unique_ptr<float, detail::MiniPinnedLogitsDeleter> staged_logits;
+    std::unique_ptr<float, serve::resident_detail::PinnedLogitsDeleter> staged_logits;
     // One installed program per graph_id: bit 0 the screened head ([0] the full head, the incumbent key), bit 1 the FAST
     // decode split (steps at or past the crossover).
     std::array<std::optional<std::pair<exec::cuda_decode::DecodeRecipeKey, exec::CudaRecipeProgram>>, 4> programs;

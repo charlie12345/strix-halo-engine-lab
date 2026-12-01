@@ -6,7 +6,7 @@
 // lane appended at every visit and the lane's recurrent histories must equal those of the same sequence stepped
 // alone through slot 0. The DIGEST lines (FNV-1a 64) let two builds be compared without logits leaving the process.
 
-#include "inkling2/inkling2_mini_resident_decoder.hpp"
+#include "inkling2/inkling2_mini_resident_model.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/fixed_kv_cohort.hpp"
 #include "strix/serve/prompt_piece.hpp"
@@ -123,10 +123,10 @@ inline std::unique_ptr<MiniResidentDecoder> served_decoder(const char* checkpoin
                                                            bool admitted) {
     if (admitted)
         return std::make_unique<MiniResidentDecoder>(checkpoint, context, chunk, kMiniPackedDecodeDefault,
-            MiniResidentBackend::resolve_step_graphs(), storage, 0U, false, lanes, tail, false, false, true);
+            MiniForwardBackend::resolve_step_graphs(), storage, 0U, false, lanes, tail, false, false, true);
     // The held-back route as make_mini_device_cohort builds it (keep_prefill_grouped included).
     auto decoder = std::make_unique<MiniResidentDecoder>(checkpoint, context, chunk,
-        mini_served_packed_decode(kFixtureHip, false), MiniResidentBackend::resolve_step_graphs(), storage, 0U, false, lanes);
+        mini_served_packed_decode(kFixtureHip, false), MiniForwardBackend::resolve_step_graphs(), storage, 0U, false, lanes);
     decoder->keep_prefill_grouped();
     return decoder;
 }
@@ -747,7 +747,7 @@ inline int w4a4_prompt_parity(const char* checkpoint, weight::FormatId storage,
         for (unsigned row = 0; row < lengths[i]; ++row) prompts[i].push_back(cohort_token(0U, row));
     {
         // Match the server's grouped decode arithmetic and use a singleton tail at chunk + 1.
-        MiniResidentDecoder decoder(checkpoint, context, chunk, false, MiniResidentBackend::default_step_graphs, storage);
+        MiniResidentDecoder decoder(checkpoint, context, chunk, false, MiniForwardBackend::default_step_graphs, storage);
         std::vector<float> bf16_scores(kOutputVocabulary);
         (void)decoder.prefill(prompts[2U], bf16_scores);
         decoder.set_moe_w4a4(activations);
@@ -767,7 +767,7 @@ inline int w4a4_prompt_parity(const char* checkpoint, weight::FormatId storage,
     }
 
     auto decoder = std::make_unique<MiniResidentDecoder>(checkpoint, context, chunk, false,
-        MiniResidentBackend::default_step_graphs, storage);
+        MiniForwardBackend::default_step_graphs, storage);
     decoder->set_moe_w4a4(activations);
     serve::FixedKvCohort<MiniResidentDecoder> backend(std::move(decoder), context, 1U, 1U);
     serve::CohortConfig config;
@@ -808,7 +808,7 @@ inline int split_slot_lanes(const char* checkpoint, weight::FormatId storage, bo
     constexpr unsigned context = 32U, slots = 64U, steps = 2U;
     const unsigned physical = wide ? slots : cuda_core::kMaxRows;
     auto owned = std::make_unique<MiniResidentDecoder>(checkpoint, context, 8U, true,
-        MiniResidentBackend::default_step_graphs, storage, 0U, false, physical, 0U, false, false, false,
+        MiniForwardBackend::default_step_graphs, storage, 0U, false, physical, 0U, false, false, false,
         MiniLowBitRows{}, slots);
     auto& decoder = *owned;
     decoder.keep_prefill_grouped();
@@ -852,7 +852,7 @@ inline int split_slot_lanes(const char* checkpoint, weight::FormatId storage, bo
         const auto work = cohort.verify_work();
         if (work.passes != slots / physical || work.physical_rows != slots || work.max_pass_rows != physical)
             throw std::logic_error("cohort ran an unexpected physical pass plan");
-        if (wide && decoder.cohort_programs().enabled && MiniResidentBackend::default_step_graphs) {
+        if (wide && decoder.cohort_programs().enabled && MiniForwardBackend::default_step_graphs) {
             if (work.h2d_bytes != std::size_t{physical} * sizeof(exec::CohortTableRow) ||
                 (step == 0U ? work.captures != 1U : work.replays != 1U))
                 throw std::logic_error("wide cohort did not capture and replay its row table");
@@ -931,7 +931,7 @@ inline int mixed_windows(const char* checkpoint, weight::FormatId storage, bool 
 #endif
     constexpr unsigned depth = MiniResidentDecoder::kMaxVerifyRows;
     auto owned = std::make_unique<MiniResidentDecoder>(checkpoint, context, wide ? 128U : 64U, true,
-        MiniResidentBackend::resolve_step_graphs(), storage, depth, false, slots, 0U, false, false, true,
+        MiniForwardBackend::resolve_step_graphs(), storage, depth, false, slots, 0U, false, false, true,
         MiniLowBitRows{}, slots, false, true, kv::Form::bf16, 0U, false, 0U, physical);
     auto& decoder = *owned;
     if (!decoder.set_slot_windows(true)) throw std::logic_error("mixed fixture declined windows");
@@ -1026,7 +1026,7 @@ inline int mixed_windows(const char* checkpoint, weight::FormatId storage, bool 
         throw std::runtime_error("mixed window pass plan or verified picks differ");
 #if !defined(__HIPCC__)
     if (wide && serve::mixed_program_enabled() && decoder.cohort_programs().enabled &&
-        MiniResidentBackend::resolve_step_graphs() && work.replays != 1U)
+        MiniForwardBackend::resolve_step_graphs() && work.replays != 1U)
         throw std::runtime_error("wide mixed window graph did not replay");
 #endif
     cohort.commit_or_abort(keep);

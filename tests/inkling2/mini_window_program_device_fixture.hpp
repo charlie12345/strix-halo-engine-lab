@@ -19,8 +19,8 @@
 // reads and returns: every committed DSpark tap row [0, committed) (a row written at another position than the
 // window's shows here, not in the per-window rows above) and the proposals.
 
-#include "inkling2/inkling2_mini_resident_decoder.hpp"
-#include "inkling2/inkling2_mini_resident_dspark.hpp"
+#include "inkling2/inkling2_mini_resident_model.hpp"
+#include "inkling2/inkling2_mini_draft_model.hpp"
 #include "strix/model_data/inkling2_mini.hpp"
 #include "strix/spec/drafter_source.hpp"
 #if defined(STRIX_INKLING2_STEP_PROGRAM)
@@ -165,7 +165,7 @@ inline std::unique_ptr<MiniResidentDecoder> window_decoder(const char* checkpoin
     // Enable the EXACT profile's projected bias and screened head as configure_mini_decoder does.
     const unsigned max_rows = mini_verify_limit(wide, true);
     auto decoder = std::make_unique<MiniResidentDecoder>(checkpoint, kWindowContext, kWindowChunk, true,
-        MiniResidentBackend::default_step_graphs, weight::RoleStorage{}, max_rows, true, 1U, 0U, false, false,
+        MiniForwardBackend::default_step_graphs, weight::RoleStorage{}, max_rows, true, 1U, 0U, false, false,
         false, MiniLowBitRows{}, 0U, wide);
     decoder->set_attention_projected_bias(true);
     (void)decoder->set_screened_head(screened);
@@ -263,7 +263,7 @@ inline int window_program_identity(const char* checkpoint, bool screened, std::s
                   << (same ? " == " : " != ") << "program " << window_ids(proposals_program) << '\n';
     };
     compare_drafters(token, "after prefill");
-    auto& graphs = program.step_program_backend().window_graphs();
+    auto& graphs = program.step_program_backend().programs().window_graphs();
     const auto max_rows = program.max_verify_rows();
     std::vector<WindowTrial> trials(kWindowTrials.begin(), kWindowTrials.end());
     if (wide) {
@@ -289,16 +289,16 @@ inline int window_program_identity(const char* checkpoint, bool screened, std::s
         const auto staged = run(eager, top_eager);
         const auto before = graphs.instantiations();
         // window_replayed() is cleared when the append ends: count runs through the monotonic counter.
-        const auto runs_before = program.step_program_backend().window_runs();
+        const auto runs_before = program.step_program_backend().programs().window_runs();
         const auto first_run = run(program, top_program);
-        const bool replayed = program.step_program_backend().window_runs() != runs_before;
+        const bool replayed = program.step_program_backend().programs().window_runs() != runs_before;
         compare_window(staged, first_run, tag + (graphs.instantiations() != before ? " captured" : " staged"), result);
         // The same window again at the same position after a discard: the second replay of this width's program.
         program.commit(0U);
-        const auto runs_second = program.step_program_backend().window_runs();
+        const auto runs_second = program.step_program_backend().programs().window_runs();
         const auto second_run = run(program, top_program);
         compare_window(staged, second_run, tag + " replay at the same position", result);
-        replays[width] += (replayed ? 1U : 0U) + (program.step_program_backend().window_runs() != runs_second ? 1U : 0U);
+        replays[width] += (replayed ? 1U : 0U) + (program.step_program_backend().programs().window_runs() != runs_second ? 1U : 0U);
         eager.commit(keep);
         program.commit(keep);
         compare_window(window_state(eager, position, keep, {}, false), window_state(program, position, keep, {}, false),

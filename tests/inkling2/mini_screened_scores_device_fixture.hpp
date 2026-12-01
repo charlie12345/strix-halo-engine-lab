@@ -12,7 +12,7 @@
 // rows read after a verify window or a held-back prompt on another slot still return the cohort's rows. Verify windows
 // at level 2 (partial commits, round fold, continuation) are the verify rows fixture's --lanes-pick arm.
 
-#include "inkling2/inkling2_mini_resident_decoder.hpp"
+#include "inkling2/inkling2_mini_resident_model.hpp"
 #include "strix/token_sampling.hpp"
 
 #include <array>
@@ -89,7 +89,7 @@ inline ScreenReference screened_scores(const char* checkpoint, weight::FormatId 
     // The serving construction (inkling2_mini_serve_device.hpp): grouped decode, default step graphs, no verify
     // rows, no DSpark taps, one decode row per slot.
     constexpr unsigned lanes = 2U;
-    MiniResidentDecoder decoder(checkpoint, 128U, 64U, false, MiniResidentBackend::default_step_graphs, storage, 0U,
+    MiniResidentDecoder decoder(checkpoint, 128U, 64U, false, MiniForwardBackend::default_step_graphs, storage, 0U,
                                 false, lanes);
     decoder.allocate_slots(lanes);
     // The screened-head lever selected, as configure_mini_decoder passes it: CUDA builds the screened head over the BF16
@@ -216,7 +216,7 @@ inline void check_lane(const std::string& where, const std::vector<LaneReference
 
 inline void lanes_pick_scores(const char* checkpoint, weight::FormatId storage) {
     constexpr unsigned slots = 4U;
-    MiniResidentDecoder decoder(checkpoint, 128U, 64U, false, MiniResidentBackend::default_step_graphs, storage,
+    MiniResidentDecoder decoder(checkpoint, 128U, 64U, false, MiniForwardBackend::default_step_graphs, storage,
                                 MiniResidentDecoder::kMaxVerifyRows, false, slots);
     decoder.allocate_slots(slots);
     const auto admitted = decoder.set_verify_rows(2U);

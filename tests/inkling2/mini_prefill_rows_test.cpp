@@ -62,7 +62,7 @@ struct Attempt {
     bool typed_failure = false, other_failure = false;
 };
 
-// The bytes of the decoder's row-scaled MoE workspace (MiniResidentBackend::moe_fp32_) at `rows`.
+// The bytes of the decoder's row-scaled MoE workspace (MiniForwardBackend::moe_fp32_) at `rows`.
 std::size_t workspace_bytes(std::uint32_t rows) { return mini::mini_moe_workspace_elements(rows) * sizeof(float); }
 
 // The loads the shared CLI attempts for a prompt: the chunk (the declared implicit rows, or `explicit_rows`) and the

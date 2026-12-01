@@ -1,8 +1,10 @@
 #pragma once
 
 #include "inkling2_mini_dspark_cache.hpp"
-#include "inkling2_mini_resident_weights.hpp"
-#include "spec/dspark/device/resident_context.hpp"
+#include "inkling2_mini_resident_model.hpp"
+#include "spec/dflash/dflash_resident.hpp"
+#include "spec/dspark/device/resident.hpp"
+#include "spec/lane/resident_target.hpp"
 
 namespace strix::inkling2 {
 
@@ -27,5 +29,10 @@ struct MiniDSparkTraits {
 };
 
 using MiniDSparkDeviceWeights = spec::dspark::ResidentWeights<MiniDSparkTraits>;
+
+using MiniDFlashTarget = spec::ResidentDFlashTarget<MiniResidentDecoder>;
+using MiniDSparkTarget = spec::ResidentDSparkTarget<MiniResidentDecoder>;
+using MiniResidentDFlash = spec::dflash::Resident<MiniDFlashTarget>;
+using MiniResidentDSpark = spec::dspark::Resident<MiniDSparkTraits, MiniDSparkTarget>;
 
 }  // namespace strix::inkling2

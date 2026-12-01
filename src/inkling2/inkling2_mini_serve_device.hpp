@@ -5,7 +5,7 @@
 #include "strix/cuda/token_sampling_device.hpp"
 #endif
 #include "inkling2_mini_drafters.hpp"
-#include "inkling2_mini_resident_decoder.hpp"
+#include "inkling2_mini_resident_model.hpp"
 #include "inkling2_mini_serve_lanes.hpp"
 #include "inkling2_mini_serve_options.hpp"
 #include "inkling2_mini_weight_device.hpp"
@@ -164,7 +164,7 @@ inline MiniServeCohort make_mini_device_cohort(
             const bool resident_draft = wants_windows && draft_taps && cold_layers == 0U &&
                 !opt.kv_paged && !opt.kv.changes_output() && opt.kv_host_tail_rows == 0U &&
                 exec::resident_draft_verify_requested(mini_resident_sampling_tier(opt.tier));
-            const bool step_graphs = MiniResidentBackend::resolve_step_graphs() ||
+            const bool step_graphs = MiniForwardBackend::resolve_step_graphs() ||
                 (resident_draft && exec::resident_draft_verify_requested());
 
             // CUDA: slot 0 binds the command line's verify window tape (the constructor's verify rows, as the command

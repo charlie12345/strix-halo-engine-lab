@@ -1,8 +1,7 @@
 #pragma once
 
-#include "inkling2_mini_resident_decoder.hpp"
-#include "inkling2_mini_resident_dflash.hpp"
-#include "inkling2_mini_resident_dspark.hpp"
+#include "inkling2_mini_resident_model.hpp"
+#include "inkling2_mini_draft_model.hpp"
 #include "inkling2_mini_drafters.hpp"
 #include "inkling2_mini_verify_cost.hpp"
 #include "spec/verify/resident_block_pass.hpp"

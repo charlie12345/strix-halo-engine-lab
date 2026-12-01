@@ -10,7 +10,7 @@ struct MiniControllerDenseLaunch {
     core::Bf16Operand operand;
 };
 
-// The CUDA controller dense dispatch (MiniResidentBackend::dense with a declared operand class).
+// The CUDA controller dense dispatch (MiniForwardBackend::dense with a declared operand class).
 inline MiniControllerDenseLaunch enqueue_controller_dense(const MiniControllerCertificate& certificate, const float* input,
                                                          unsigned width, unsigned rows,
                                                          std::span<const core::Bf16RowProjection> projections,

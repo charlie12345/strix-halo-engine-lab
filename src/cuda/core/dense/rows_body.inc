@@ -32,11 +32,16 @@
 #else
     const std::uint32_t o0 = (g - start) * ORO;
 #endif
+#ifdef STRIX_DENSE_OUTPUT_PITCH
+    const auto output_pitch = STRIX_DENSE_OUTPUT_PITCH;
+#else
+    const auto output_pitch = out;
+#endif
     if constexpr (RowGrid) {
         static_assert(!FUSED);
         const std::uint32_t first = blockIdx.y * R;
         x += static_cast<std::size_t>(first) * in;
-        y += static_cast<std::size_t>(first) * out;
+        y += static_cast<std::size_t>(first) * output_pitch;
         rows = min(static_cast<std::uint32_t>(R), rows - first);
     }
     const int lane = threadIdx.x & 31;
@@ -73,6 +78,6 @@
 #else
             if (lane == 0 && static_cast<std::uint32_t>(r) < rows)
 #endif
-                y[static_cast<std::size_t>(r) * out + o] = STRIX_DENSE_STORE(v);
+                y[static_cast<std::size_t>(r) * output_pitch + o] = STRIX_DENSE_STORE(v);
         }
     }

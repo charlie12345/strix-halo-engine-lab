@@ -2320,7 +2320,8 @@ private:
                 static_assert(exec::kResidentDraftVerifyRows <= 8U);
                 const auto matrix = weights_.bf16("unembed.weight");
                 backend_.check(cuda_core::dense_bf16_fp32_softcap_rows(matrix.data(), input, scores.data(),
-                    kHiddenWidth, static_cast<unsigned>(kLogitPitch), rows, kLogitSoftcap, stream_.get()));
+                    kHiddenWidth, static_cast<unsigned>(kLogitPitch), rows, static_cast<unsigned>(kLogitPitch), kLogitSoftcap,
+                    stream_.get()));
                 return;
             }
         }

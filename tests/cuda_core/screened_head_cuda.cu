@@ -463,7 +463,7 @@ void fused_verify_rows(std::mt19937& rng) {
     CK(cudaMemcpy2D(want.data(), vocab * sizeof(float), expected, pitch * sizeof(float),
                     vocab * sizeof(float), max_rows, cudaMemcpyDeviceToHost));
     for (const unsigned rows : {2U, 4U, 8U}) {
-        CK(cc::dense_bf16_fp32_softcap_rows(dw, dx, actual, width, pitch, rows, cap, stream));
+        CK(cc::dense_bf16_fp32_softcap_rows(dw, dx, actual, width, pitch, rows, pitch, cap, stream));
         CK(cudaStreamSynchronize(stream));
         CK(cudaMemcpy2D(got.data(), vocab * sizeof(float), actual, pitch * sizeof(float),
                         vocab * sizeof(float), rows, cudaMemcpyDeviceToHost));
@@ -553,7 +553,7 @@ void bench() {
                     batch_logits + std::size_t{row} * rows, width, rows, cc::Bf16Fp32Store::softcap, 30.0F, stream));
         });
         const double batch_us = time_us([&] {
-            CK(cc::dense_bf16_fp32_softcap_rows(dw, dxl, batch_logits, width, rows, batch, 30.0F, stream));
+            CK(cc::dense_bf16_fp32_softcap_rows(dw, dxl, batch_logits, width, rows, batch, rows, 30.0F, stream));
         });
         std::printf("verify-head-cuda bench rows=%u outputs=%u serial_us=%.1f batch_us=%.1f\n",
                     batch, rows, serial_us, batch_us);

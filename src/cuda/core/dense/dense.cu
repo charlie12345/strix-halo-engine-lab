@@ -148,6 +148,25 @@ __global__ void __launch_bounds__(kWarpsPerBlock * 32)
 #undef STRIX_DENSE_STORE
 }
 
+// Score stripes reuse each BF16 weight load across four input rows and keep
+// the same FP32 dot and softcap as the separate rows. Padding is never written.
+constexpr int kSoftcapRowTile = 4;
+__global__ void __launch_bounds__(kWarpsPerBlock * 32)
+    dense_bf16_fp32_softcap_batch(MultiArgs ma, const float* x, std::uint32_t in, std::uint32_t rows,
+                                 std::uint32_t pitch, float cap) {
+    constexpr auto F = WeightFormat::bf16;
+    constexpr int R = kSoftcapRowTile, ORO = 1;
+    constexpr bool FUSED = false, RowGrid = true;
+    constexpr const void* w1 = nullptr;
+    constexpr const float* resid = nullptr;
+    const Bf16Store<Bf16Fp32Store::softcap> store{cap};
+#define STRIX_DENSE_OUTPUT_PITCH pitch
+#define STRIX_DENSE_STORE(value) store(value)
+#include "rows_body.inc"
+#undef STRIX_DENSE_STORE
+#undef STRIX_DENSE_OUTPUT_PITCH
+}
+
 // Mapped-rows trait of the same R=1 family (screened greedy head, pass 2): the identical rows_body.inc, so every output
 // runs the incumbent instruction sequence (bf16 chunk loads, the documented mac order, warp_sum_xor, Bf16Store); only the
 // group -> row map differs. Group g computes row ids[g] (all rows 0..rows-1 when *count > capacity) of the head and stores
@@ -333,27 +352,39 @@ cudaError_t dense_bf16_fp32_r1_epilogue(const std::uint16_t* weights, const floa
     return cudaErrorInvalidValue;
 }
 
+// One entry for the batched softcap head (folded from two reviews). Every output keeps the R=1 instruction sequence of
+// rows_body.inc, so the two forms below store identical values; they differ only in how many input rows share a
+// weight load. Dense pitch (pitch == out) and 2, 4 or 8 rows: the Rows-template form (one weight load per 2/4/8
+// rows). Any other count or a padded pitch: the RowGrid tile-4 form, which never writes the padding.
 cudaError_t dense_bf16_fp32_softcap_rows(const std::uint16_t* weights, const float* input, float* output,
-                                        unsigned in, unsigned out, unsigned rows, float cap, cudaStream_t stream) {
-    if (!weights || !input || !output || out == 0U || in == 0U || in % 8U != 0U ||
-        !(cap > 0.0F) || !std::isfinite(cap)) return cudaErrorInvalidValue;
+                                       unsigned in, unsigned out, unsigned rows, unsigned pitch, float cap,
+                                       cudaStream_t stream) {
+    constexpr unsigned tile = kSoftcapRowTile;
+    if (!weights || !input || !output || in == 0U || in % 8U != 0U || out == 0U || pitch < out ||
+        rows == 0U || rows > 65535U * tile || !(cap > 0.0F) || !std::isfinite(cap))
+        return cudaErrorInvalidValue;
     MultiArgs args{};
     args.n = 1;
     args.w[0] = weights;
     args.y[0] = output;
     args.out[0] = out;
     for (auto& end : args.row_end) end = out;
-    const auto geometry = device::decode_geometry::dense_fma(out);
-    const auto grid = geometry.grid<dim3>(), block = geometry.block<dim3>();
-    const auto enqueue = [&]<int Rows>() {
-        return launch_pdl(dense_bf16_fp32_store<Bf16Fp32Store::softcap, Rows>, grid, block, stream, args, input, in, cap);
-    };
-    switch (rows) {
-    case 2U: return enqueue.template operator()<2>();
-    case 4U: return enqueue.template operator()<4>();
-    case 8U: return enqueue.template operator()<8>();
-    default: return cudaErrorInvalidValue;
+    if (pitch == out && (rows == 2U || rows == 4U || rows == 8U)) {
+        const auto geometry = device::decode_geometry::dense_fma(out);
+        const auto grid = geometry.grid<dim3>(), block = geometry.block<dim3>();
+        const auto enqueue = [&]<int Rows>() {
+            return launch_pdl(dense_bf16_fp32_store<Bf16Fp32Store::softcap, Rows>, grid, block, stream, args, input, in,
+                              cap);
+        };
+        if (rows == 2U) return enqueue.template operator()<2>();
+        if (rows == 4U) return enqueue.template operator()<4>();
+        return enqueue.template operator()<8>();
     }
+    if (reinterpret_cast<std::uintptr_t>(weights) % 16U != 0U || reinterpret_cast<std::uintptr_t>(input) % 16U != 0U)
+        return cudaErrorInvalidValue;
+    const auto geometry = device::decode_geometry::dense_fma(out, 1U + (rows - 1U) / tile);
+    return launch_pdl(dense_bf16_fp32_softcap_batch, geometry.grid<dim3>(), geometry.block<dim3>(), stream,
+                      args, input, in, rows, pitch, cap);
 }
 
 cudaError_t dense_bf16_fp32_r1_mapped_epilogue(const std::uint16_t* weights, const float* input, float* output,

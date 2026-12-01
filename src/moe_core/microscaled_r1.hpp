@@ -328,6 +328,26 @@ inline bool fits_rows(const Args& a, unsigned rows, const GridLimits& limits, Gr
             down_grid_launchable(a.hidden, rows, kGeometry.down_columns, kBlockThreads, limits));
 }
 
+// A separate gate plan can cover more rows than the per-CTA union because
+// its assignment masks and expert list live in stream-owned device memory.
+constexpr bool admits_cohort_gate_rows(unsigned rows, unsigned top_k, unsigned experts) {
+    return rows >= kUnionMinRows && rows <= r1_route::kCohortGateRows && top_k != 0U &&
+           top_k <= r1_route::kCohortGateAssignments / rows && experts <= r1_route::kMaxUnionExperts;
+}
+
+template <packed::MatrixFormat Format, unsigned TopK>
+inline bool fits_cohort_gate(const Args& a, unsigned rows) {
+    constexpr auto geometry = kUnionGeometry<r1_route::kWideUnionRows>;
+    return admits_cohort_gate_rows(rows, TopK, a.experts) && fits<Format, TopK>(a) &&
+           std::uint64_t{rows} * TopK * a.intermediate <=
+               std::numeric_limits<std::size_t>::max() / sizeof(std::uint16_t) &&
+           std::uint64_t{rows} * a.hidden <= std::numeric_limits<unsigned>::max() &&
+           cuda_union_stage_bytes<Format>(a.hidden, 2U * geometry.gate_columns) != 0U &&
+           grid_launchable(gate_blocks(a.intermediate, geometry.gate_columns),
+                           r1_route::union_groups(rows, TopK, a.experts), kBlockThreads, kCudaGridLimits) &&
+           down_grid_launchable(a.hidden, rows, kGeometry.down_columns, kBlockThreads, kCudaGridLimits);
+}
+
 // Expert-union launches (gate_up_union / down_union): rows <= MaxRows <= r1_route::kWideUnionRows routed rows laid out
 // as a rows launch (row_offsets), the experts as a shared presence mask (r1_route::kMaxUnionExperts), the assignments
 // of one expert in passes of at most MaxRows inputs. Grids: gate (gate_blocks, union_groups), down (down_blocks, 1);
@@ -1825,6 +1845,10 @@ __global__ __launch_bounds__(kThreads) void gate_up_union(Args args, unsigned ro
     gate_up_union_expert<Format, TopK, GateColumns, kUnionInputs<MaxRows>>(args, expert, mask);
 }
 
+#if defined(STRIX_MOE_R1_CUDA_PACKED_DOT)
+#include "cuda/core/moe_cohort_gate.inl"
+#endif
+
 template <packed::MatrixFormat Format, unsigned TopK, unsigned Inputs>
 __global__ __launch_bounds__(kThreads)
 void gate_up_verify_union(Args args, const verify_union::Plan* plan) {
@@ -2327,6 +2351,29 @@ inline VerifyUnionError launch_verify_union(const Args& args, VerifyUnionStream 
     if (rows <= 4U) return enqueue_verify_union<Format, TopK, 4U>(args, rows, plan, stream);
     return enqueue_verify_union<Format, TopK, 8U>(args, rows, plan, stream);
 }
+
+#if defined(STRIX_MOE_R1_CUDA_PACKED_DOT)
+// Share each routed expert's gate/up weight reads across the whole cohort.
+// Down still uses the resident per-row kernel and its stable combine order.
+template <packed::MatrixFormat Format, unsigned TopK>
+inline cudaError_t launch_cohort_gate(const Args& args, unsigned rows, r1_route::CohortGatePlan* plan,
+                                     cudaStream_t stream) {
+    if (!plan || !fits_cohort_gate<Format, TopK>(args, rows)) return cudaErrorInvalidValue;
+    constexpr auto geometry = kUnionGeometry<r1_route::kWideUnionRows>;
+    constexpr auto threads = detail::kThreads;
+    detail::build_cohort_gate<TopK><<<1, threads, 0, stream>>>(args, rows, plan);
+    if (const auto status = cudaGetLastError(); status != cudaSuccess) return status;
+    const auto gate_columns = gate_blocks(args.intermediate, geometry.gate_columns);
+    const auto groups = r1_route::union_groups(rows, TopK, args.experts);
+    const auto shared = cuda_union_stage_bytes<Format>(args.hidden, 2U * geometry.gate_columns);
+    detail::gate_up_cohort<Format, TopK, geometry.gate_columns>
+        <<<dim3(gate_columns, groups), threads, shared, stream>>>(args, plan);
+    if (const auto status = cudaGetLastError(); status != cudaSuccess) return status;
+    const auto down_columns = down_blocks(args.hidden, detail::kDownColumns);
+    detail::down_combine<Format, TopK><<<dim3(down_columns, rows), threads, 0, stream>>>(args);
+    return cudaGetLastError();
+}
+#endif
 
 // Decode plan for 1 .. kMaxLaunchRows routed rows (one gate_up and one down_combine launch), or up to kWideLaunchRows with the opt-in. The caller admits a wave32
 // HIP device or CUDA sm_80+, supplies prevalidated weights and a checked route for every row, and an activation scratch

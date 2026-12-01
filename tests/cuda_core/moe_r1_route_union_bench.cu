@@ -15,6 +15,7 @@
 //           line to be EQUAL and every requested file to provide compatible records.
 //   --verify-window-only compares the prepared small-window union with serial one-row identity,
 //   then times R=1..8 against the incumbent decode plan on the same routes. R=1 is a control.
+//   --cohort-gate-only compares the shared expert gate plan against packed rows at R=8/32/64.
 
 #include "cuda/core/common.cuh"
 #include "moe_core/microscaled_r1.hpp"
@@ -146,7 +147,7 @@ struct Bench {
 };
 
 template <MatrixFormat F>
-Bench make() {
+Bench make(unsigned capacity = kMax) {
     Rng rng{F == MatrixFormat::nvfp4 ? 0x5eed41ULL : 0x5eed43ULL};
     std::vector<grouped::ExpertWeights> experts(kExperts);
     for (auto& e : experts) {
@@ -156,7 +157,7 @@ Bench make() {
     Bench b{};
     b.matrices = upload(experts);
     b.expert_bytes = (3ULL * kInter * kHidden) / Pack<F>::ratio + (3ULL * kInter * kHidden) / Pack<F>::block;
-    std::vector<float> input(std::size_t{kMax} * kHidden), logits(std::size_t{kSets} * kMax * kExperts), bias(kExperts);
+    std::vector<float> input(std::size_t{capacity} * kHidden), logits(std::size_t{kSets} * capacity * kExperts), bias(kExperts);
     for (auto& x : input) x = rng.uniform(-1.0F, 1.0F);
     for (auto& x : bias) x = rng.uniform(-0.25F, 0.25F);
     // Even sets: independent rows (uniform routes). Odd sets: one base row plus small per-row noise (rows of a verify
@@ -164,9 +165,9 @@ Bench make() {
     for (unsigned set = 0; set < kSets; ++set) {
         std::vector<float> base(kExperts);
         for (auto& x : base) x = rng.uniform(-4.0F, 4.0F);
-        for (unsigned row = 0; row < kMax; ++row) {
+        for (unsigned row = 0; row < capacity; ++row) {
             for (unsigned e = 0; e < kExperts; ++e) {
-                logits[(std::size_t{set} * kMax + row) * kExperts + e] =
+                logits[(std::size_t{set} * capacity + row) * kExperts + e] =
                     set % 2U == 0U ? rng.uniform(-4.0F, 4.0F) : base[e] + rng.uniform(-0.35F, 0.35F);
             }
         }
@@ -175,11 +176,11 @@ Bench make() {
     b.logits = upload(logits);
     b.bias = upload(bias);
     for (Arm* arm : {&b.a, &b.b}) {
-        arm->ids = device<unsigned>(kMax * kTop);
-        arm->status = device<unsigned>(kMax);
-        arm->weights = device<float>(kMax * kTop);
-        arm->output = device<float>(std::size_t{kMax} * kHidden);
-        arm->activation = device<std::uint16_t>(std::size_t{kMax} * kTop * kInter);
+        arm->ids = device<unsigned>(capacity * kTop);
+        arm->status = device<unsigned>(capacity);
+        arm->weights = device<float>(capacity * kTop);
+        arm->output = device<float>(std::size_t{capacity} * kHidden);
+        arm->activation = device<std::uint16_t>(std::size_t{capacity} * kTop * kInter);
     }
     b.step = device<strix::exec::StepBlock>(1U);
     return b;
@@ -702,6 +703,88 @@ void run_verify_windows(Bench& b, int iters, bool check_only, const std::vector<
 }
 
 template <MatrixFormat F>
+void run_cohort_gate(int iters, bool check_only) {
+    const unsigned capacity = route::kCohortGateRows;
+    const auto b = make<F>(capacity);
+    auto* plan = device<route::CohortGatePlan>(1U);
+    cudaStream_t stream{};
+    check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "cohort stream");
+    const auto incumbent = [&](r1::Args args, unsigned rows) {
+        check(r1::launch_rows<F, kTop>(args, stream, rows, capacity, false, false), "packed rows");
+    };
+    const auto candidate = [&](r1::Args args, unsigned rows) {
+        check(r1::launch_cohort_gate<F, kTop>(args, rows, plan, stream), "cohort expert plan");
+    };
+    const auto activation_count = std::size_t{capacity} * kTop * kInter;
+    const auto output_count = std::size_t{capacity} * kHidden;
+    for (const unsigned rows : {8U, 32U, capacity}) {
+        std::vector<r1::Args> visits;
+        for (unsigned set = 0; set < kSets; ++set) {
+            auto args = args_of(b, b.b);
+            auto* ids = device<unsigned>(rows * kTop);
+            auto* status = device<unsigned>(rows);
+            auto* weights = device<float>(rows * kTop);
+            args.ids = ids;
+            args.failure = status;
+            args.weights = weights;
+            check(strix::moe_core::enqueue_route_wave<SelectionPolicy, Math, Traits>(
+                b.logits + std::size_t{set} * capacity * kExperts, b.bias, ids, weights, status, rows, stream), "cohort route");
+            visits.push_back(args);
+        }
+        check(cudaStreamSynchronize(stream), "cohort route sync");
+        const auto compare = [&](r1::Args args, const char* routes) {
+            const std::array<Arm, 2> arms{b.a, b.b};
+            for (const auto& arm : arms) {
+                fill(arm.activation, activation_count, std::uint16_t{0x7654U});
+                fill(arm.output, output_count, -0x1p+120F);
+            }
+            args.activation = b.a.activation;
+            args.output = b.a.output;
+            incumbent(args, rows);
+            args.activation = b.b.activation;
+            args.output = b.b.output;
+            candidate(args, rows);
+            check(cudaStreamSynchronize(stream), "cohort identity sync");
+            const bool equal = same(download(b.a.activation, activation_count), download(b.b.activation, activation_count)) &&
+                               same(download(b.a.output, output_count), download(b.b.output, output_count));
+            char detail[128];
+            std::snprintf(detail, sizeof(detail), "%s R=%u routes=%s", name<F>(), rows, routes);
+            verdict("COHORT_GATE", equal, detail);
+        };
+        compare(visits[0], "uniform");
+        compare(visits[1], "correlated");
+        // Force one full-width expert run, a duplicate slot, a rejected row,
+        // and an invalid expert. The guarded stores must match packed rows.
+        std::vector<unsigned> ids(rows * kTop), status(rows, 0U);
+        for (unsigned a = 0; a < ids.size(); ++a) ids[a] = a % kTop;
+        ids[1] = ids[0];
+        ids[2U * kTop] = kExperts;
+        status[1] = 1U;
+        auto faults = visits[0];
+        faults.ids = upload(ids);
+        faults.failure = upload(status);
+        compare(faults, "shared-failed-invalid-duplicate");
+        check(cudaFree(const_cast<unsigned*>(faults.ids)), "free fault ids");
+        check(cudaFree(const_cast<unsigned*>(faults.failure)), "free fault status");
+        if (!check_only && !g_fail) {
+            const auto record = [&](const auto& submit) {
+                return capture(stream, [&] { for (const auto& arg : visits) submit(arg, rows); });
+            };
+            const auto a = record(incumbent), c = record(candidate);
+            const auto [rows_us, union_us] = time_pair(stream, a, c, visits.size(), iters);
+            std::printf("TIME COHORT_GATE %s R=%u rows_us=%.2f union_us=%.2f\n", name<F>(), rows, rows_us, union_us);
+        }
+        for (const auto& visit : visits) {
+            check(cudaFree(const_cast<unsigned*>(visit.ids)), "free cohort ids");
+            check(cudaFree(const_cast<unsigned*>(visit.failure)), "free cohort status");
+            check(cudaFree(const_cast<float*>(visit.weights)), "free cohort weights");
+        }
+    }
+    check(cudaFree(plan), "free cohort plan");
+    check(cudaStreamDestroy(stream), "destroy cohort stream");
+}
+
+template <MatrixFormat F>
 void run(int iters, bool check_only, bool verify_only, const std::vector<std::vector<RouteSample>>& recorded) {
     Bench b = make<F>();
     if (verify_only) {
@@ -738,17 +821,24 @@ void run(int iters, bool check_only, bool verify_only, const std::vector<std::ve
 
 int main(int argc, char** argv) try {
     int iters = 50;
-    bool check_only = false, verify_only = false;
+    bool check_only = false, verify_only = false, cohort_only = false;
     std::vector<std::vector<RouteSample>> recorded;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--iters") && i + 1 < argc) iters = std::max(1, std::atoi(argv[++i]));
         else if (!std::strcmp(argv[i], "--check-only")) check_only = true;
         else if (!std::strcmp(argv[i], "--verify-window-only")) verify_only = true;
+        else if (!std::strcmp(argv[i], "--cohort-gate-only")) cohort_only = true;
         else if (!std::strcmp(argv[i], "--routes") && i + 1 < argc) recorded.push_back(strix::test::read_routes(argv[++i], kExperts, kTop, kMax, kSets));
-        else throw std::invalid_argument("usage: [--iters N] [--check-only] [--verify-window-only] [--routes FILE]...");
+        else throw std::invalid_argument("usage: [--iters N] [--check-only] [--verify-window-only | --cohort-gate-only] [--routes FILE]...");
     }
-    run<MatrixFormat::nvfp4>(iters, check_only, verify_only, recorded);
-    run<MatrixFormat::mxfp8>(iters, check_only, verify_only, recorded);
+    if (cohort_only) {
+        if (verify_only || !recorded.empty()) throw std::invalid_argument("--cohort-gate-only takes synthetic routes");
+        run_cohort_gate<MatrixFormat::nvfp4>(iters, check_only);
+        run_cohort_gate<MatrixFormat::mxfp8>(iters, check_only);
+    } else {
+        run<MatrixFormat::nvfp4>(iters, check_only, verify_only, recorded);
+        run<MatrixFormat::mxfp8>(iters, check_only, verify_only, recorded);
+    }
     std::printf("RESULT %s\n", g_fail ? "FAIL" : "PASS");
     return g_fail ? 1 : 0;
 } catch (const std::exception& e) {

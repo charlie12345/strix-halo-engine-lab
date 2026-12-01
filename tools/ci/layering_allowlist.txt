@@ -208,7 +208,7 @@ raw-getenv apps/deepseek41_pipeline_front_main.cpp 1
 raw-getenv apps/deepseek41_prefill_main.cpp 1
 raw-getenv apps/deepseek41_prefill_quality_main.cpp 2
 raw-getenv apps/deepseek41_rank_main.cpp 1
-raw-getenv apps/deepseek41_serve_main.cpp 15
+raw-getenv apps/deepseek41_serve_main.cpp 14
 raw-getenv apps/dist_gpu_probe_main.cpp 1
 raw-getenv apps/dist_tcp_probe_main.cpp 3
 raw-getenv apps/execution_inventory_receipt.hpp 1

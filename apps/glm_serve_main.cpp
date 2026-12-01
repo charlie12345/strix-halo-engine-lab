@@ -1327,7 +1327,7 @@ int main(int argc, char** argv) {
         const bool mtp_on = eff.mtp_spec.value == "1" && (eff.prefill == "gemv" || eff.prefill == "ref");
         // Lane speculation follows the shared regime (on while the cohort is at most kLaneSpecRegimeMaxLive wide) when
         // served G2 MTP can draft; STRIX_GLM_SERVE_LANE_SPEC=0 / plain / 1 stay explicit.
-        const char* lane_spec_env = std::getenv("STRIX_GLM_SERVE_LANE_SPEC");
+        const char* lane_spec_env = strix::envcfg::text("STRIX_GLM_SERVE_LANE_SPEC");
         const bool lane_spec_explicit = lane_spec_env != nullptr && *lane_spec_env != '\0';
         const auto lane_spec = sv::pair_lane_spec_default("STRIX_GLM_SERVE_LANE_SPEC", mtp_on && serve_g2);
         const bool wide_cohort = lane_spec != sv::PairLaneSpec::legacy;

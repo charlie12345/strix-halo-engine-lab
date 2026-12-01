@@ -28,6 +28,7 @@
 #include "strix/spec/lane/block_batch.hpp"
 #include "strix/exec/draft_graph.hpp"
 #include "strix/serve/forward_graphs.hpp"
+#include "strix/serve/resident_append_kind.hpp"
 #include "strix/serve/proposal_depth.hpp"
 #include "strix/attn/cache_rows.hpp"
 #include "strix/attn/prepared_lanes.hpp"
@@ -167,6 +168,44 @@ struct StoreTapBlock {
         StoreIndirectKv{keys + offset, values + offset, slice.keys, slice.values,
                          &slice.position, nullptr, width, slots, failure}(
             std::size_t{row - slice.offset} * width + i % width);
+    }
+};
+
+struct StoreRoundContext {
+    struct Ring {
+        std::uint16_t* keys;
+        std::uint16_t* values;
+    };
+    static constexpr unsigned capacity = 64U;
+    Ring rings[capacity];
+    const RoundDraftNext* next;
+    ops::rope::SplitHalfBf16 rotary;
+    const float* values;
+    unsigned rows, slots;
+    unsigned* failure;
+
+    __device__ void operator()(std::size_t i) const {
+        const auto half = rotary.head_width / 2U;
+        const auto pair_count = std::size_t{rows} * rotary.heads * half;
+        const auto lane = i / pair_count;
+        const auto pair = i % pair_count;
+        const auto& input = next[lane].context;
+        const auto width = rotary.heads * rotary.head_width;
+        const auto head = pair / half;
+        if (head / rotary.heads >= input.tap_rows) return;
+
+        const auto offset = 2U * lane * pair_count;
+        auto rotate = rotary;
+        rotate.rows += offset;
+        rotate.first_position = input.tap_begin;
+        rotate(pair);
+
+        const auto channel = head * rotary.head_width + pair % half;
+        const auto ring = rings[lane];
+        const StoreIndirectKv store{rotate.rows, values + offset, ring.keys, ring.values,
+            &input.tap_begin, &input.tap_rows, width, slots, failure};
+        store(channel);
+        store(channel + half);
     }
 };
 
@@ -603,9 +642,10 @@ public:
         if (pending_lanes_ != 0U) discard_lane_drafts();
         if (!graph_trace_) return;
         std::fprintf(stderr, "dflash graph captures=%u launches=%llu lane_captures=%u lane_launches=%llu "
-                             "passes=%llu digest=%016llx\n",
+                             "staged_lane_captures=%u staged_lane_launches=%llu passes=%llu digest=%016llx\n",
                      graphs_.instantiations(), static_cast<unsigned long long>(graphs_.submissions().launches),
                      lane_graphs_.instantiations(), static_cast<unsigned long long>(lane_graphs_.submissions().launches),
+                     staged_lane_graphs_.instantiations(), static_cast<unsigned long long>(staged_lane_graphs_.runs()),
                      static_cast<unsigned long long>(passes_), static_cast<unsigned long long>(proposal_digest_));
     }
 
@@ -1265,6 +1305,7 @@ private:
             failed_ = true;
         }
         lane_graphs_.invalidate();
+        staged_lane_graphs_.clear();
         lane_contexts_.clear();
         pending_lanes_ = 0U;
     }
@@ -1554,11 +1595,19 @@ private:
         }
         const std::size_t elements = std::size_t{c_.block} * c_.hidden;
         const auto* kernel = weights_.layer(l, (prefix + "base_kernel").c_str());
-        for (unsigned block = 0; block < blocks; ++block) {
-            const auto offset = block * elements;
-            device_ops::transform(elements, device_ops::GroupedConv<std::uint16_t, true>{rows + offset,
-                kernel, delta_.data() + std::size_t{block} * c_.block * plan_.delta_width, t_.data() + offset,
-                c_.hidden, c_.conv_taps, c_.conv_group, side}, stream_, "DFlash grouped convolution");
+        const device_ops::GroupedConv<std::uint16_t, true> operation{rows, kernel, delta_.data(), t_.data(),
+            c_.hidden, c_.conv_taps, c_.conv_group, side};
+        if (batch_pointwise_ && blocks > 1U) {
+            device_ops::transform(blocks * elements, device_ops::GroupedConvBlocks{operation, c_.block, plan_.delta_width},
+                                  stream_, "DFlash grouped block convolution");
+        } else {
+            for (unsigned block = 0; block < blocks; ++block) {
+                auto body = operation;
+                body.input += block * elements;
+                body.delta += std::size_t{block} * c_.block * plan_.delta_width;
+                body.output += block * elements;
+                device_ops::transform(elements, body, stream_, "DFlash grouped convolution");
+            }
         }
         device_ops::gpu::copy(rows, t_.data(), blocks * elements * sizeof(float), device_ops::gpu::device_to_device,
                               stream_);
@@ -1571,6 +1620,10 @@ private:
         unsigned blocks;
         unsigned depth;
         std::uint64_t target;
+        std::uint64_t weights = 0U;
+        std::uint64_t launch = 0U;
+        bool sampled = false;
+        serve::ResidentDraftProjectionBinding projection{};
         std::array<unsigned, exec::kCohortTableMaxRows> slots{};
         bool operator==(const LaneGraphKey&) const = default;
     };
@@ -1834,7 +1887,50 @@ private:
         return false;
     }
 
-    // inputs: the batched proposal image (one launch per stage for every lane; never a lane graph replay).
+    [[nodiscard]] bool staged_lane_graph_eligible(std::size_t lanes) const {
+        if constexpr (requires(const Target& target) { target.graph_identity(); target.draft_projection_binding(); }) {
+            // This is the same batched, unsplit attention route as the eager
+            // path, with each position supplied by its staged input.
+            return staged_graph_enabled_ && graph_enabled_ && !staged_graph_allocation_failed_ &&
+                lanes > 1U && lanes <= exec::kCohortTableMaxRows / c_.block && split_workspace_.span().empty();
+        }
+        return false;
+    }
+
+    bool try_staged_lane_graph(std::span<const LaneRequest> lanes, unsigned depth,
+                               const device_ops::LaneInput* inputs, bool sampled) {
+        if constexpr (requires(const Target& target) { target.graph_identity(); target.draft_projection_binding(); }) {
+            if (!staged_graph_input_) {
+                try {
+                    staged_graph_input_.emplace(batch_lanes_);
+                } catch (const std::runtime_error&) {
+                    staged_graph_allocation_failed_ = true;
+                    return false;
+                }
+            }
+            LaneGraphKey key{static_cast<unsigned>(lanes.size()), depth, target_.graph_identity()};
+#if !defined(__HIPCC__)
+            key.weights = row_weight_graph_identity();
+#endif
+            key.launch = serve::launch_epoch();
+            key.sampled = sampled;
+            key.projection = target_.draft_projection_binding();
+            for (std::size_t lane = 0U; lane < lanes.size(); ++lane) key.slots[lane] = lanes[lane].slot;
+            auto* programs = staged_lane_graphs_.programs(key);
+            if (!programs) return false;
+            const auto* staged = staged_graph_input_->data();
+            return staged_lane_graphs_.try_launch(*programs, 0U, stream_, [&] {
+                forward_lane_blocks(lanes, depth, nullptr, false, staged, sampled, true);
+            }, [&] {
+                device_ops::gpu::copy(staged_graph_input_->data(), inputs, lanes.size() * sizeof(*inputs),
+                                      device_ops::gpu::device_to_device, stream_);
+                return true;
+            });
+        }
+        return false;
+    }
+
+    // inputs points at the batched proposal image for the pass.
     void draft_lane_pass(std::span<const LaneRequest> lanes, std::size_t first_lane, bool can_reuse_staging,
                          const device_ops::LaneInput* inputs = nullptr, bool sampled = false,
                          ResidentBlockReplies* replies = nullptr) {
@@ -1844,7 +1940,8 @@ private:
 #endif
         const bool context_pending = stage_lane_context(lanes);
         const auto depth = std::ranges::max(lanes, {}, &LaneRequest::count).count;
-        const bool graphed = !inputs && can_reuse_staging && lane_graph_eligible(lanes.size());
+        const bool graphed = inputs ? staged_lane_graph_eligible(lanes.size())
+                                    : can_reuse_staging && lane_graph_eligible(lanes.size());
         // An eager pass embeds its blocks beside the committed-context projection
         // (shared side stream). A replayable pass projects first, then replays.
         const auto embed = [&] { embed_lane_blocks(lanes, nullptr, inputs); };
@@ -1862,7 +1959,9 @@ private:
             forward_lane_blocks(lanes, depth, nullptr, true, inputs, sampled);
         } else {
             project_lane_context(lanes, inputs != nullptr);
-            if (!graphed || !try_lane_graph(lanes, depth)) forward_lane_blocks(lanes, depth, nullptr, false, inputs, sampled);
+            const bool ran = graphed && (inputs ? try_staged_lane_graph(lanes, depth, inputs, sampled)
+                                                : try_lane_graph(lanes, depth));
+            if (!ran) forward_lane_blocks(lanes, depth, nullptr, false, inputs, sampled);
         }
         (replies ? *replies : lane_replies_).enqueue(first_lane, static_cast<unsigned>(lanes.size()), depth,
             picks_.data(), confidence_.data(), failure_.data(), stream_);
@@ -1877,11 +1976,32 @@ private:
         const auto block = c_.block;
         const auto tap_width = c_.tap_width();
         for_each_block_batch(lanes, chunk / block, [&](auto part, std::size_t first) {
+            const auto rows = static_cast<unsigned>(part.size()) * block;
+            if (batch_pointwise_ && part.size() > 1U) {
+                device_ops::transform(std::size_t{rows} * tap_width, device_ops::WidenRoundTaps{
+                    next + first, wide_.data(), block, tap_width}, stream_, "widen DFlash round tap batch");
+                project_context_rows(rows, [&](unsigned layer, const std::uint16_t* gain) {
+                    device_ops::rms(ck_.data(), gain, ck_.data(), rows * c_.kv_heads,
+                                    device_ops::kHeadDim, c_.eps, stream_);
+                    for_each_block_batch(part, device_ops::StoreRoundContext::capacity, [&](auto slice, std::size_t begin) {
+                        const auto offset = begin * block * plan_.kv_width;
+                        device_ops::StoreRoundContext operation{{}, next + first + begin,
+                            {ck_.data() + offset, device_ops::kHeadDim, c_.kv_heads, 0U, c_.rope_theta},
+                            cv_.data() + offset, block, plan_.ring_slots(), failure_.data()};
+                        for (std::size_t lane = 0; lane < slice.size(); ++lane) {
+                            const auto& ring = *lane_contexts_[slice[lane].slot].rings[layer];
+                            operation.rings[lane] = {ring.keys.data(), ring.values.data()};
+                        }
+                        device_ops::transform(slice.size() * block * plan_.kv_width / 2U, operation,
+                                              stream_, "rotate and store DFlash round context batch");
+                    });
+                });
+                return;
+            }
             for (std::size_t i = 0; i < part.size(); ++i)
                 device_ops::transform(std::size_t{block} * tap_width, device_ops::WidenGraphTaps{
                     &next[first + i].context, wide_.data() + i * block * tap_width, tap_width, failure_.data()},
                     stream_, "widen DFlash round taps");
-            const auto rows = static_cast<unsigned>(part.size()) * block;
             project_context_rows(rows, [&](unsigned layer, const std::uint16_t* gain) {
                 for (std::size_t i = 0; i < part.size(); ++i) {
                     const auto& input = next[first + i].context;
@@ -2020,6 +2140,8 @@ private:
     const unsigned lane_slots_;
     const unsigned batch_lanes_;
     const bool batched_proposals_ = envcfg::flag("STRIX_DFLASH_BATCH_PROPOSALS", true, EnvFlagMatch::exact);
+    const bool batch_pointwise_ = envcfg::flag("STRIX_DFLASH_BATCH_POINTWISE", true, EnvFlagMatch::exact);
+    const bool staged_graph_enabled_ = envcfg::flag("STRIX_DFLASH_STAGED_LANE_GRAPH", true, EnvFlagMatch::exact);
     const bool sampled_batches_;
     const bool round_lookahead_ = batched_proposals_ && lane_slots_ > 1U &&
         serve::speculative_graph_lookahead_enabled() && exec::resident_draft_graph_requested();
@@ -2062,6 +2184,9 @@ private:
     serve::DescriptorForwardGraphs<exec::DraftGraphInput, exec::DraftGraphShape,
                                    exec::kResidentDraftVerifyRows> graphs_;
     serve::DescriptorForwardGraphs<LaneGraphInputs, LaneGraphKey, exec::kWidthGraphCacheEntries> lane_graphs_;
+    std::optional<device_ops::gpu::Buffer<device_ops::LaneInput>> staged_graph_input_;
+    serve::ForwardGraphs<LaneGraphKey, exec::kWidthGraphCacheEntries> staged_lane_graphs_;
+    bool staged_graph_allocation_failed_ = false;
     const bool graph_trace_ = envcfg::flag("STRIX_DFLASH_GRAPH_TRACE", false, EnvFlagMatch::exact);
     std::uint64_t proposal_digest_ = speculation_rng_detail::offset;
     std::uint64_t passes_ = 0U;

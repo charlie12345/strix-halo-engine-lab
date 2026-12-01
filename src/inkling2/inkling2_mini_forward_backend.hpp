@@ -643,6 +643,16 @@ public:
 
     [[nodiscard]] bool packed_decode() const noexcept { return packed_decode_; }
 
+    [[nodiscard]] serve::ResidentDraftProjectionBinding draft_projection_binding() const noexcept {
+        return {chunk_kind_, chunk_rows_, route_.packed_moe, wide_served_rows_,
+#if defined(__HIPCC__)
+                force_wide_verify_
+#else
+                false
+#endif
+        };
+    }
+
     // Served held-back route on a chunk-invariant backend (CUDA): every prefill row keeps the grouped tile, a one-row
     // prefill chunk included (mini_resident_chunk_route grouped_prefill), so a served prompt row's bits do not depend
     // on the admitted chunk or the pieces. Set once before any append; the command line keeps its one-row route.

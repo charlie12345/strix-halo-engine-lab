@@ -341,6 +341,56 @@ void test_conv() {
     }
 }
 
+void test_batched_conv() {
+    constexpr unsigned blocks = 3U, rows = 4U, width = 12U, taps = 3U, group = 4U;
+    constexpr unsigned delta_width = 2U * taps * width / group;
+    constexpr std::size_t stride = rows * width;
+    std::array<float, blocks * stride> input{}, expected{}, result{};
+    std::array<float, blocks * rows * delta_width> delta{};
+    std::array<std::uint16_t, 2U * taps * width> base{};
+    std::mt19937 rng(26U);
+    std::uniform_real_distribution<float> sample(-4.0F, 4.0F);
+    for (auto& value : input) value = sample(rng);
+    for (auto& value : delta) value = sample(rng);
+    for (auto& value : base) value = to_bf16(sample(rng));
+
+    for (unsigned side = 0U; side < 2U; ++side) {
+        for (unsigned block = 0U; block < blocks; ++block)
+            run(stride, GroupedConv<std::uint16_t, true>{input.data() + block * stride,
+                base.data(), delta.data() + block * rows * delta_width, expected.data() + block * stride,
+                width, taps, group, side});
+        run(result.size(), GroupedConvBlocks{{input.data(), base.data(), delta.data(), result.data(),
+            width, taps, group, side}, rows, delta_width});
+        expect(std::memcmp(result.data(), expected.data(), sizeof(result)) == 0,
+               "batched convolution preserves bits and restarts its tap history in each block");
+    }
+}
+
+void test_widen_round_taps() {
+    constexpr unsigned rows = 4U, width = 3U;
+    std::array<std::uint16_t, 8U * width> tap_data{};
+    for (std::size_t i = 0; i < tap_data.size(); ++i) tap_data[i] = to_bf16(static_cast<float>(i) - 13.0F);
+    using strix::spec::RoundDraftNext;
+    const std::array<RoundDraftNext, 3U> next{{
+        {{tap_data.data(), 3U, 4U, 7U, 5U}, {}},
+        {{nullptr, 700U, 0U, 700U, 9U}, {}},
+        {{tap_data.data(), 2U, 1U, 3U, 6U}, {}},
+    }};
+    constexpr std::size_t stride = rows * width;
+    std::array<float, next.size() * stride> result{};
+    result.fill(-17.0F);
+    run(result.size(), WidenRoundTaps{next.data(), result.data(), rows, width});
+    for (std::size_t lane = 0; lane < next.size(); ++lane) {
+        const auto& context = next[lane].context;
+        for (std::size_t i = 0; i < stride; ++i) {
+            const auto expected = i / width < context.tap_rows
+                ? decode_bf16(tap_data[context.tap_begin * width + i]) : 0.0F;
+            expect(std::bit_cast<std::uint32_t>(result[lane * stride + i]) == std::bit_cast<std::uint32_t>(expected),
+                   "batched tap widening uses each lane's live rows and zeros the pad");
+        }
+    }
+}
+
 void test_selector() {
     const unsigned steps = 7U, K = 16U, rank = 32U, vocab = 300U;
     const std::uint32_t anchor = 123U;
@@ -540,6 +590,8 @@ int main() {
     test_top_k();
     test_radix_order();
     test_conv();
+    test_batched_conv();
+    test_widen_round_taps();
     test_selector();
     test_batched_proposals();
     if (failures) {

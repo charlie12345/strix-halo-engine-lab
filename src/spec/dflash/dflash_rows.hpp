@@ -10,6 +10,7 @@
 #include "strix/attn/cache_rows.hpp"
 #include "strix/exec/draft_graph.hpp"
 #include "strix/spec/draft/pick_confidence.hpp"
+#include "strix/spec/round_frontier.hpp"
 #include "strix/token_sampling_device.hpp"
 
 #include <cmath>
@@ -48,11 +49,41 @@ struct WidenGraphTaps {
     float* output;
     unsigned width;
     unsigned* failure;
+    [[nodiscard]] static STRIX_DFLASH_HD float value(const exec::DraftGraphInput& input, unsigned width,
+                                                      std::size_t i) {
+        return i / width < input.tap_rows
+            ? row_ops::decode_bf16(input.taps[std::size_t{input.tap_begin} * width + i]) : 0.0F;
+    }
+
     STRIX_DFLASH_HD void operator()(std::size_t i) const {
         if (i == 0U && input->clear_failure) *failure = 0U;
-        const auto row = i / width;
-        output[i] = row < input->tap_rows
-            ? row_ops::decode_bf16(input->taps[std::size_t{input->tap_begin} * width + i]) : 0.0F;
+        output[i] = value(*input, width, i);
+    }
+};
+
+struct WidenRoundTaps {
+    const RoundDraftNext* next;
+    float* output;
+    unsigned rows, width;
+    STRIX_DFLASH_HD void operator()(std::size_t i) const {
+        const auto stride = std::size_t{rows} * width;
+        const auto lane = i / stride;
+        output[i] = WidenGraphTaps::value(next[lane].context, width, i % stride);
+    }
+};
+
+struct GroupedConvBlocks {
+    GroupedConv<std::uint16_t, true> block;
+    unsigned rows, delta_width;
+
+    STRIX_DFLASH_HD void operator()(std::size_t i) const {
+        const auto stride = std::size_t{rows} * block.width;
+        const auto offset = i / stride;
+        auto body = block;
+        body.input += offset * stride;
+        body.delta += offset * rows * delta_width;
+        body.output += offset * stride;
+        body(i % stride);
     }
 };
 

@@ -82,6 +82,11 @@ public:
     }
     [[nodiscard]] std::uint64_t graph_identity() const { return target_->resident_draft_identity(); }
 
+    [[nodiscard]] auto draft_projection_binding() const noexcept
+        requires requires(const Decoder& decoder) { decoder.backend_.draft_projection_binding(); } {
+        return target_->backend_.draft_projection_binding();
+    }
+
 private:
     Decoder* target_;
 };

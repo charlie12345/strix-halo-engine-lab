@@ -117,6 +117,7 @@ public:
         std::uint64_t, std::uint32_t, std::span<const std::uint32_t>, TokenSampler*) { return {}; }
     // A served drafter may also supply the ordinary verify planner's round proposals.
     [[nodiscard]] virtual bool round_drafts() const { return false; }
+    virtual bool reserve_resident_round(std::span<CohortProposal>) { return false; }
     virtual void propose_round(std::span<const CohortProposal>) {}
     virtual void propose(std::uint32_t, std::uint32_t, std::vector<std::uint32_t>&, std::vector<double>&) {}
 };
@@ -544,6 +545,34 @@ public:
             return true;
         }
         return false;
+    }
+
+    bool reserve_resident_round(std::span<CohortProposal> lanes, std::size_t stop_ids) override {
+        if constexpr (kMixed && requires(const Decoder& decoder) { decoder.admits_resident_round_inputs(stop_ids); }) {
+            return !staged_ && lanes_binding_ && decoder_->admits_resident_round_inputs(stop_ids) &&
+                   lanes_binding_->reserve_resident_round(lanes);
+        }
+        return false;
+    }
+
+    void verify_resident_greedy(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
+                                std::span<std::uint32_t> top, std::span<const std::span<const std::uint32_t>> stops,
+                                std::span<std::uint32_t> keep, std::span<std::uint32_t> usable) override {
+        if constexpr (kMixed && requires(Decoder& d, std::span<const SlotRows> slots, std::span<std::uint32_t> ids) {
+            d.stage_resident_slot_rows(slots, ids, top, stops, keep, usable);
+        }) {
+            if (groups.size() < 2U || stops.size() != groups.size() || keep.size() != groups.size() ||
+                usable.size() != groups.size() || tokens.size() > max_batch_verify_rows() ||
+                std::ranges::any_of(groups, &CohortGroup::reads_scores))
+                throw std::invalid_argument("fixed KV cohort: invalid resident greedy round");
+            require_prefill_idle();
+            discard_staged();
+            withdraw();
+            validate_decode_groups(groups, tokens, top);
+            verify_mixed(groups, tokens, top, stops, keep, usable);
+        } else {
+            CohortBackend::verify_resident_greedy(groups, tokens, top, stops, keep, usable);
+        }
     }
 
     // The most rows (pending token plus drafts) of a lane's group: the decoder's window bound, else one row.
@@ -1331,7 +1360,7 @@ private:
     // Score consumers use their packed row when it is readable, else a companion decode pass.
     void verify_mixed(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
                       std::span<std::uint32_t> top, std::span<const std::span<const std::uint32_t>> stops = {},
-                      std::span<std::uint32_t> keep = {}) {
+                      std::span<std::uint32_t> keep = {}, std::span<std::uint32_t> usable = {}) {
         mixed_lanes_.clear();
         window_tokens_.clear();
         bool packed_scores = false;
@@ -1381,7 +1410,11 @@ private:
                 packed_top = mixed_top_;
             }
             const auto lanes = std::span<const SlotRows>(mixed_lanes_);
-            if constexpr (requires { decoder_->stage_slot_rows(lanes, tokens, top, reads_scores, stops, keep); })
+            if constexpr (requires { decoder_->stage_resident_slot_rows(lanes,
+                    std::span<std::uint32_t>(window_tokens_), top, stops, keep, usable); }) {
+                if (!usable.empty()) decoder_->stage_resident_slot_rows(lanes, window_tokens_, packed_top, stops, keep, usable);
+                else decoder_->stage_slot_rows(lanes, window_tokens_, packed_top, reads_scores, stops, keep);
+            } else if constexpr (requires { decoder_->stage_slot_rows(lanes, tokens, top, reads_scores, stops, keep); })
                 decoder_->stage_slot_rows(lanes, window_tokens_, packed_top, reads_scores, stops, keep);
             else if constexpr (kSelectiveMixedScores)
                 decoder_->stage_slot_rows(mixed_lanes_, window_tokens_, packed_top, groups);

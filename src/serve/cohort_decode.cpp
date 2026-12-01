@@ -409,7 +409,7 @@ struct CohortDecoder::StepScratch {
     std::vector<CohortSample> samples;      // the round's sampled lanes (CohortBackend::sample_round)
     std::vector<std::uint32_t> sampled;     // per decoding lane: index into samples + 1 (0 = not a round sample)
     std::vector<std::span<const std::uint32_t>> stops;
-    std::vector<std::uint32_t> greedy_keep;
+    std::vector<std::uint32_t> greedy_keep, resident_usable;
     RowPlanner row_planner;
     std::vector<std::unique_ptr<MtpSelectionReceipt>> receipts;
 };
@@ -2068,6 +2068,26 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     }
     auto& chain_jobs = round.chain_jobs;
     chain_jobs.clear();
+    const auto reserve_resident = [&] {
+        const auto stop_ids = std::accumulate(run.begin(), run.end(), std::size_t{0},
+            [](std::size_t count, const Lane* lane) { return count + lane->request.stop.size(); });
+        return backend_.reserve_resident_round(proposals, stop_ids);
+    };
+    const bool resident_drafts = dynamic_depth && config_.device_greedy_prefix && n > 1U && !proposals.empty() &&
+        !co_forward && !block_offers && resident_round_inputs_enabled() &&
+        resident_round_fits(rooms, physical) &&
+        std::ranges::none_of(run, [](const Lane* lane) { return lane->sampler || lane->request.selection || lane->drafter; }) &&
+        reserve_resident();
+    if (resident_drafts) {
+        std::size_t offer = 0;
+        for (std::size_t k = 0; k < n; ++k) {
+            if (rooms[k] == 0U) continue;
+            const auto& reserved = proposals[offer++];
+            if (reserved.lane != decode_ids[k] || reserved.room > rooms[k])
+                throw std::logic_error("cohort backend expanded or reordered a resident proposal grant");
+            rooms[k] = reserved.room;
+        }
+    }
     const auto prepare_drafts = [&] {
         for (std::size_t k = 0; block_offers && k < n; ++k) {
             auto& temp = round.decode[k];
@@ -2092,7 +2112,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
             if (temp.offer->plan.chain_depth != 0U) chain_jobs.push_back(sp.chain_job(*temp.offer));
         }
         if (!chain_jobs.empty()) backend_.draft_chains(chain_jobs);
-        if (!proposals.empty()) backend_.propose_round(proposals);
+        if (!resident_drafts && !proposals.empty()) backend_.propose_round(proposals);
     };
     if (batch_speculate) {
         const auto fail_drafts = [&](const std::exception& ex) {
@@ -2127,7 +2147,13 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         device.clear();
         device_p.clear();
         const auto* probabilities = &acc;
-        if (temp.offer) {
+        if (resident_drafts) {
+            // Placeholder IDs are valid tokens for a safe anchor-only
+            // fallback. The target replaces the admitted prefix on device.
+            drafts.assign(room, l.pending);
+            acc.assign(room, config_.accept_prior);
+            device_rows = room;
+        } else if (temp.offer) {
             temp.offered_block = l.speculator->complete(*temp.offer, acc);
             drafts = temp.offered_block.drafts;
         } else {
@@ -2324,7 +2350,18 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     DecodeOverlap overlap(prepare_next);
     try {
         auto forward = [&] {
-            if (riders.empty()) {
+            if (resident_drafts) {
+                round.stops.clear();
+                for (const Lane* lane : run) round.stops.push_back(lane->request.stop);
+                round.greedy_keep.assign(n, 0U);
+                round.resident_usable.assign(n, 1U);
+                backend_.verify_resident_greedy(groups, tokens, top, round.stops, round.greedy_keep, round.resident_usable);
+                if (std::ranges::any_of(std::views::iota(std::size_t{0}, n), [&](std::size_t k) {
+                        return round.greedy_keep[k] == 0U || round.greedy_keep[k] > round.resident_usable[k] ||
+                               round.resident_usable[k] > groups[k].rows;
+                    })) throw std::logic_error("cohort backend: invalid resident proposal prefix");
+                device_prefixes = true;
+            } else if (riders.empty()) {
                 if (config_.device_greedy_prefix && n > 1U && tokens.size() > n &&
                     std::ranges::none_of(run, [](const Lane* lane) { return lane->sampler || lane->request.selection; })) {
                     round.stops.clear();
@@ -2661,10 +2698,10 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     if (config_.trace_steps && (batch_policy || price_mixed || adaptive || dynamic_depth)) {
         std::fprintf(stderr,
                      "cohort lane round step=%llu lanes=%zu batch=%u budget=%u depth=%u adaptive=%u dynamic=%u "
-                     "draft_jobs=%zu passes=%u rows=%u "
+                     "resident_inputs=%u draft_jobs=%zu passes=%u rows=%u "
                      "draft_ms=%.3f verify_ms=%.3f commit_ms=%.3f\n",
                      static_cast<unsigned long long>(decode_passes_), n, batch_speculate ? 1U : 0U, verify_budget,
-                     draft_cap, adaptive ? 1U : 0U, dynamic_depth ? 1U : 0U,
+                     draft_cap, adaptive ? 1U : 0U, dynamic_depth ? 1U : 0U, resident_drafts ? 1U : 0U,
                      proposals.size() + chain_jobs.size(), std::max(1U, work.passes),
                      work.physical_rows != 0U ? work.physical_rows : total_rows,
                      receipt.draft_ms, receipt.verify_ms, commit_ms);
@@ -2673,8 +2710,8 @@ void CohortDecoder::step(std::uint64_t external_queued) {
                          "cohort lane slot=%u generation=%llu room=%u offered=%zu model_prefix=%zu "
                          "verified=%u accepted=%u\n",
                          groups[k].lane, static_cast<unsigned long long>(groups[k].generation), rooms[k],
-                         round.decode[k].drafts.size(), round.decode[k].device_rows, groups[k].rows - 1U,
-                         keep[k] > 0U ? keep[k] - 1U : 0U);
+                         round.decode[k].drafts.size(), round.decode[k].device_rows,
+                         (resident_drafts ? round.resident_usable[k] : groups[k].rows) - 1U, keep[k] > 0U ? keep[k] - 1U : 0U);
         }
     }
     if (config_.trace_steps) {  // the row plan's calibration: offered / bought rows, expected vs kept ids, priced ms
@@ -2712,7 +2749,8 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         }
         // kept histogram: verified draft rows up to the first rejection; an offer the plan did not buy still tells
         // whether its first row was the target's next token
-        const std::uint32_t delivered = groups[k].rows - 1U, hits = keep[k] - 1U;
+        const std::uint32_t delivered = (resident_drafts ? round.resident_usable[k] : groups[k].rows) - 1U;
+        const std::uint32_t hits = keep[k] - 1U;
         if (!l.tried.empty()) {
             const auto observe = [&](std::uint32_t depth, bool accepted) {
                 if (dynamic_depth) {
@@ -2724,11 +2762,12 @@ void CohortDecoder::step(std::uint64_t external_queued) {
             };
             for (std::uint32_t r = 0; r < hits; ++r) observe(r, true);
             if (hits < delivered) observe(hits, false);
-            if (delivered == 0 && !picked.drafts.empty()) observe(0U, picked.drafts[0] == emitted[0]);
+            if (!resident_drafts && delivered == 0U && !picked.drafts.empty())
+                observe(0U, picked.drafts[0] == emitted[0]);
         }
         l.last_draft_depth = delivered;
         l.result.steps += 1;
-        l.result.drafted += groups[k].rows - 1U;
+        l.result.drafted += delivered;
         l.result.accepted += keep[k] - 1U;
         l.position += keep[k];
         if (deliver(l, emitted, groups[k].lane)) done.emplace_back(&l, std::string());

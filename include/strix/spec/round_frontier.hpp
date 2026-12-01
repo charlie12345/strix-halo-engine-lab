@@ -14,6 +14,22 @@ struct RoundFrontier {
     bool operator==(const RoundFrontier&) const = default;
 };
 
+struct RoundDraftTake {
+    RoundFrontier expected;
+    std::uint32_t index = 0U;
+};
+
+// A wider generated block can supply a smaller, contiguous verify prefix.
+[[nodiscard]]
+#if defined(__CUDACC__) || defined(__HIPCC__)
+__host__ __device__
+#endif
+constexpr bool matches_round_draft(const RoundFrontier& available, const RoundFrontier& expected,
+                                   std::uint32_t depth) noexcept {
+    return available.ready && expected.lease == available.lease && expected.position == available.position &&
+           expected.anchor == available.anchor && depth != 0U && depth <= expected.depth && depth <= available.depth;
+}
+
 struct RoundDraftSeed {
     exec::DraftGraphInput context;
     RoundFrontier frontier;

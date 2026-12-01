@@ -6,6 +6,7 @@
 #include "strix/serve/prefill_chunk_fallback.hpp"
 #include "strix/serve/proposal_depth.hpp"
 #include "strix/spec/draft/draft_depth.hpp"
+#include "strix/spec/round_frontier.hpp"
 
 #include <algorithm>
 #include <array>
@@ -275,6 +276,118 @@ void test_proposal_depth() {
     check(padded_verify_width(96U, 512U, 64U, 8U) == 512U &&
           padded_verify_width(320U, 512U, 64U, 8U) == 512U &&
           padded_verify_width(42U, 32U, 8U, 8U) == 0U, "active depth changes within one padded verify geometry");
+}
+
+class ResidentRoundFixture : public ProposalDepthFixture {
+public:
+    explicit ResidentRoundFixture(bool enabled) : ProposalDepthFixture(8U, 20U), enabled_(enabled) {}
+
+    bool reserve_resident_round(std::span<CohortProposal> lanes, std::size_t stop_ids) override {
+        check(stop_ids <= 1U, "resident scheduler accounts for the stop table");
+        if (!enabled_ || forwards < 2U) return false;
+        for (auto& lane : lanes) {
+            check(lane.room != 0U && lane.position == ctx_.at(lane.lane).size(), "resident offer uses a committed lease");
+            lane.room = resident_proposal_depth(lane.room, 1U + lane.lane % 2U);
+        }
+        ++reserves;
+        reserved_ = true;
+        return true;
+    }
+
+    void propose_round(std::span<const CohortProposal> lanes) override {
+        check(!reserved_, "resident round bypasses batched host proposals");
+        ProposalDepthFixture::propose_round(lanes);
+    }
+
+    void propose(const CohortProposal& lane, std::vector<std::uint32_t>& ids, std::vector<double>& probability) override {
+        check(!reserved_, "resident round bypasses per-lane host proposal readback");
+        ProposalDepthFixture::propose(lane, ids, probability);
+    }
+
+    void verify_resident_greedy(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
+                                std::span<std::uint32_t> top, std::span<const std::span<const std::uint32_t>> stops,
+                                std::span<std::uint32_t> keep, std::span<std::uint32_t> usable) override {
+        check(reserved_, "resident target consumes the active reservation");
+        check(tokens.size() <= 20U, "resident target receives at most the configured token budget");
+        reserved_ = false;
+        std::vector<std::uint32_t> device(tokens.begin(), tokens.end());
+        std::size_t offset = 0;
+        for (std::size_t i = 0; i < groups.size(); ++i) {
+            const auto& group = groups[i];
+            auto ctx = ctx_.at(group.lane);
+            ctx.push_back(tokens[offset]);
+            const bool stale = stale_offers == 0U && group.rows > 1U;
+            usable[i] = stale ? 1U : group.rows;
+            if (stale) ++stale_offers;
+            resident_rows += usable[i] - 1U;
+            for (std::uint32_t row = 1U; row < usable[i]; ++row) {
+                check(tokens[offset + row] == tokens[offset], "only anchors and shape cross the planner boundary");
+                device[offset + row] = next_id(ctx, vocab_);
+                ctx.push_back(device[offset + row]);
+            }
+            offset += group.rows;
+        }
+        verify(groups, device, top);
+        offset = 0U;
+        for (std::size_t i = 0; i < groups.size(); ++i) {
+            keep[i] = greedy_window_keep(std::span(device).subspan(offset, usable[i]),
+                                         top.subspan(offset, usable[i]), stops[i]);
+            offset += groups[i].rows;
+        }
+    }
+
+    unsigned reserves = 0U, stale_offers = 0U, resident_rows = 0U;
+
+private:
+    bool enabled_;
+    bool reserved_ = false;
+};
+
+void test_resident_round_inputs() {
+    const std::array rooms{0U, 3U, 1U};
+    check(resident_round_fits(rooms, 7U) && !resident_round_fits(rooms, 6U) &&
+          !resident_round_fits(rooms, 2U), "resident geometry reserves anchors before proposal rows");
+    namespace spec = strix::spec;
+    const spec::RoundFrontier ready{9U, 32U, 4U, 7U, true}, wanted{9U, 32U, 4U, 3U, true};
+    check(spec::matches_round_draft(ready, wanted, 3U) && !spec::matches_round_draft(ready, wanted, 4U),
+          "resident proposals can shrink without changing the submitted width");
+    check(!spec::matches_round_draft({8U, 32U, 4U, 7U, true}, wanted, 3U) &&
+          !spec::matches_round_draft({9U, 31U, 4U, 7U, true}, wanted, 3U) &&
+          !spec::matches_round_draft({9U, 32U, 5U, 7U, true}, wanted, 3U) &&
+          !spec::matches_round_draft({9U, 32U, 4U, 7U, false}, wanted, 3U),
+          "resident proposals reject changed leases, changed frontiers and unavailable picks");
+
+    for (const bool resident : {false, true}) {
+        ResidentRoundFixture backend(resident);
+        CohortConfig cfg;
+        cfg.context_draft = false;
+        cfg.device_greedy_prefix = true;
+        cfg.burst_admission = true;
+        cfg.prompt_group.max_members = backend.lanes();
+        cfg.dynamic_draft_depth = true;
+        cfg.learn_cost = false;
+        cfg.accept_prior = 0.9;
+        cfg.prior = {32.0, 1.0, 0.0, 0.0};
+        cfg.max_num_batched_tokens = 20U;
+        std::vector<CohortRequest> requests;
+        CohortDecoder decoder(backend, cfg);
+        for (std::uint32_t i = 0; i < backend.lanes(); ++i) {
+            requests.push_back({i, {i + 1U}, 40U + i, {}});
+            if (i == 0U) requests.back().stop.push_back(solo(requests.back(), 97U)[7]);
+            decoder.submit(requests.back());
+        }
+        decoder.run();
+        const auto results = decoder.take_finished();
+        check(results.size() == requests.size(), "resident greedy fixture completes all requests");
+        for (const auto& result : results)
+            check(result.error.empty() && result.ids == solo(requests.at(result.id), 97U),
+                  "resident greedy inputs preserve target IDs, including stopped and unavailable offers");
+        check(backend.max_total <= cfg.max_num_batched_tokens, "resident windows fit the scheduler budget");
+        if (resident && resident_round_inputs_enabled() && dynamic_draft_depth_enabled())
+            check(backend.reserves != 0U && backend.resident_rows != 0U && backend.stale_offers != 0U,
+                  "resident fixture exercises verified and unavailable offers");
+        else check(backend.reserves == 0U, "unbound or disabled resident inputs use foreground proposals");
+    }
 }
 
 void test_sampled_resident_lane() {
@@ -2416,6 +2529,7 @@ int main() {
     test_decode_overlap();
     test_lane_spec_regime();
     test_proposal_depth();
+    test_resident_round_inputs();
     test_sampled_resident_lane();
     test_batched_sampled_windows();
     test_draft_premium_gate(false);

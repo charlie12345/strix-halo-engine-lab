@@ -513,6 +513,11 @@ public:
     }
 
 
+    [[nodiscard]] bool admits_resident_round_inputs(std::size_t stop_ids) const {
+        return !speculative_round_allocation_failed_ && !resident_round_launch_failed_ &&
+               stop_ids <= core::GreedyPrefixPass::max_stops && admits_speculative_round();
+    }
+
     [[nodiscard]] bool cohort_draft_ready(unsigned slot, std::uint64_t position) const {
         if (cohort_tap_rows_ == 0U || position == 0U || position > cohort_tap_rows_ || slot >= slots_.size())
             return false;
@@ -700,6 +705,20 @@ public:
     void stage_slot_rows(std::span<const ::strix::session::SlotRows> lanes, std::span<const std::uint32_t> tokens,
                          std::span<std::uint32_t> top, bool reads_scores = false,
                          std::span<const std::span<const std::uint32_t>> stops = {}, std::span<std::uint32_t> keep = {}) {
+        stage_mixed_slots(lanes, tokens, top, reads_scores, stops, keep);
+    }
+
+    void stage_resident_slot_rows(std::span<const ::strix::session::SlotRows> lanes, std::span<std::uint32_t> tokens,
+                                  std::span<std::uint32_t> top, std::span<const std::span<const std::uint32_t>> stops,
+                                  std::span<std::uint32_t> keep, std::span<std::uint32_t> usable) {
+        stage_mixed_slots(lanes, tokens, top, false, stops, keep, usable, tokens);
+    }
+
+private:
+    void stage_mixed_slots(std::span<const ::strix::session::SlotRows> lanes, std::span<const std::uint32_t> tokens,
+                           std::span<std::uint32_t> top, bool reads_scores,
+                           std::span<const std::span<const std::uint32_t>> stops, std::span<std::uint32_t> keep,
+                           std::span<std::uint32_t> usable = {}, std::span<std::uint32_t> accepted = {}) {
         std::size_t total = 0;
         for (const auto& lane : lanes) {
             if (lane.rows == 0U || lane.rows > max_slot_window()) throw std::invalid_argument("invalid Mini mixed lane");
@@ -712,6 +731,9 @@ public:
             throw std::invalid_argument("Mini mixed verify cannot retain score rows");
         if ((!stops.empty() || !keep.empty()) && (reads_scores || stops.size() != lanes.size() || keep.size() != lanes.size()))
             throw std::invalid_argument("Mini mixed verify needs one greedy prefix output and stop set per lane");
+        if (!usable.empty() && (!speculative_round_draft_ || usable.size() != keep.size() ||
+                                accepted.size() != tokens.size() || total > max_mixed_rows()))
+            throw std::invalid_argument("invalid Mini resident draft round");
         if (staged_window_) throw std::logic_error("Mini mixed verify: a window is staged");
         speculative_round_keeps_.clear();
         last_logit_rows_ = 0U;
@@ -744,7 +766,7 @@ public:
                 mixed_pass(lanes.subspan(lane, end - lane), tokens.subspan(row, rows), top.subspan(row, rows),
                            reads_scores, keep.empty() ? stops : stops.subspan(lane, end - lane),
                            keep.empty() ? keep : keep.subspan(lane, end - lane), scores,
-                           lane == 0U && end == lanes.size());
+                           lane == 0U && end == lanes.size(), usable, accepted);
                 lane = end;
                 row += rows;
             }
@@ -759,6 +781,7 @@ public:
         }
         if (reads_scores) last_logit_rows_ = static_cast<unsigned>(total);
     }
+public:
     void commit_slot_rows(std::span<const ::strix::session::SlotRows> lanes, std::span<const std::uint32_t> tokens,
                           std::span<const std::uint32_t> keep) {
         if (keep.size() != lanes.size()) throw std::logic_error("invalid Mini mixed commit");
@@ -3222,7 +3245,9 @@ private:
     void mixed_pass(std::span<const ::strix::session::SlotRows> lanes, std::span<const std::uint32_t> ids,
                     std::span<std::uint32_t> top, [[maybe_unused]] bool reads_scores,
                     std::span<const std::span<const std::uint32_t>> stops, std::span<std::uint32_t> keep,
-                    std::span<float> retained_scores, bool whole_round) {
+                    std::span<float> retained_scores, bool whole_round,
+                    std::span<std::uint32_t> usable, std::span<std::uint32_t> accepted) {
+        const bool resident = !usable.empty();
         const auto rows = static_cast<unsigned>(ids.size());
         bool prefix = false;
         if (!keep.empty()) {
@@ -3265,7 +3290,7 @@ private:
             weights_.compact_head_bound() && backend_.lowbit_chunk());
 #endif
         MiniResidentForward forward(backend_, workspace());
-        const auto width = mixed_program_width(lanes, rows, kind);
+        const auto width = mixed_program_width(lanes, rows, kind, resident);
         const auto bucket = width == 0U ? rows : width;
         const auto cohort_width = width == 0U ? rows : 0U;
         auto* graphs = width == 0U ? nullptr : &backend_.mixed_graphs(mixed_verify_rows_);
@@ -3276,7 +3301,7 @@ private:
         bool repair_tapes = false;
         if (draft && !speculative_round_allocation_failed_ && admits_speculative_round()) {
             try {
-                draft_key = draft->prepare(lanes, ids);
+                draft_key = draft->prepare(lanes, ids, resident);
                 if (draft_key != 0U && bucket <= exec::kCohortTableMaxRows) {
                     if (!speculative_round_graph_)
                         speculative_round_graph_.emplace(stream_.get(), std::min(max_mixed_rows(), exec::kCohortTableMaxRows));
@@ -3289,7 +3314,7 @@ private:
             }
         }
         serve::SpeculativeRoundGraph::Submission speculative{};
-        const auto output = [&] {
+        const auto output = [&](const exec::CohortTableRow* resident_table = nullptr) {
             // Batched head (mixed_graph): the mixed pass's picks are read as tokens only (the shared decoder accepts on
             // ids), so every row picks through the lanes form of the EXACT screened head (one plane read for the pass,
             // each row bitwise its one-row token, as decode_cohort) instead of one full BF16 head read per row.
@@ -3313,17 +3338,17 @@ private:
 #endif
                 greedy_.enqueue_rows(logits, rows, kLogitPitch, stream_.get());
             }
-            if (prefix) mixed_greedy_prefix_->enqueue(lanes.size(), greedy_, stream_.get());
+            if (prefix) mixed_greedy_prefix_->enqueue(lanes.size(), greedy_, stream_.get(), resident_table);
         };
         MiniResidentSessionState::stage_batch(backend_, std::span<const MiniResidentSessionState::StagedGroup>(staged_groups_), [&] {
             if (draft_key != 0U) {
                 speculative = submit_speculative_round(lanes, ids, bucket, kind, cohort_width, lanes_screened,
-                    draft_key, repair_tapes, [&](const exec::CohortTableRow* table) {
+                    draft_key, repair_tapes, resident, [&](const exec::CohortTableRow* table) {
                         run_mixed_program(forward, bucket, kind, cohort_width, table);
                     }, output);
                 if (speculative.launched) {
                     greedy_.replayed(rows);
-                    draft->submitted();
+                    draft->submitted(resident);
                     return;
                 }
             }
@@ -3344,7 +3369,20 @@ private:
             }
         });
         for (unsigned r = 0; r < rows; ++r) top[r] = greedy_.token(r);
-        if (prefix) {
+        if (resident) {
+            if (speculative.launched) {
+                mixed_greedy_prefix_->read_resident(lanes, top, accepted, keep, usable);
+                if (repair_tapes) speculative_round_keeps_.assign(keep.begin(), keep.end());
+            } else {
+                std::ranges::fill(keep, 1U);
+                std::ranges::fill(usable, 1U);
+                if (draft_key != 0U) {
+                    resident_round_launch_failed_ = true;
+                    std::fprintf(stderr, "Inkling resident round inputs declined: target graph unavailable\n");
+                }
+            }
+            speculative_round_draft_->finish_resident_inputs(lanes, usable, speculative.launched);
+        } else if (prefix) {
             mixed_greedy_prefix_->read(keep);
             if (speculative.launched && repair_tapes) speculative_round_keeps_.assign(keep.begin(), keep.end());
         } else if (!keep.empty()) {
@@ -3369,8 +3407,8 @@ private:
             if (speculative.captured) ++mixed_slot_work_.captures;
             else ++mixed_slot_work_.replays;
             if (speculative_round_launches_++ == 0U)
-                std::fprintf(stderr, "Inkling %s speculative round lanes=%zu rows=%u bucket=%u\n",
-                             kMiniBuildBackend.data(), lanes.size(), rows, bucket);
+                std::fprintf(stderr, "Inkling %s speculative round lanes=%zu rows=%u bucket=%u resident_inputs=%u\n",
+                             kMiniBuildBackend.data(), lanes.size(), rows, bucket, resident ? 1U : 0U);
         }
         ++mixed_passes_;
         if (graphed) mixed_slot_work_.h2d_bytes += std::size_t{width} * sizeof(exec::CohortTableRow);
@@ -3383,11 +3421,12 @@ private:
     }
 
     [[nodiscard]] std::uint32_t mixed_program_width(std::span<const ::strix::session::SlotRows> lanes, unsigned rows,
-                                                    [[maybe_unused]] MiniAppendKind kind) const {
+                                                    [[maybe_unused]] MiniAppendKind kind,
+                                                    bool resident = false) const {
         if (!mixed_graphs_enabled_ || !backend_.cohort_step_graphs() ||
             lanes.size() < 2U || slot_directory_.span().empty() || eager_kv()) return 0U;
         static const bool pad_depth = serve::dynamic_draft_depth_enabled();
-        if (pad_depth && cohort_policy_.widths == exec::CohortWidths::classes) {
+        if (!resident && pad_depth && cohort_policy_.widths == exec::CohortWidths::classes) {
             auto capacity = mixed_verify_rows_;
 #if !defined(__HIPCC__)
             if (kind == MiniAppendKind::verify) capacity = std::min(capacity, kMaxVerifyRows);
@@ -3507,7 +3546,7 @@ private:
     serve::SpeculativeRoundGraph::Submission submit_speculative_round(
         std::span<const ::strix::session::SlotRows> lanes, std::span<const std::uint32_t> ids,
         unsigned width, MiniAppendKind kind, unsigned cohort_width, bool screened,
-        std::uint64_t draft_key, bool repair_tapes, Forward&& forward, Output&& output) {
+        std::uint64_t draft_key, bool repair_tapes, bool resident, Forward&& forward, Output&& output) {
         if (width > exec::kCohortTableMaxRows) return {};
         backend_.prepare_route(width, kind, cohort_width);
         const auto taped = describe_mixed_windows(lanes);
@@ -3518,26 +3557,30 @@ private:
         const exec::CohortProgramKey key{.width = width, .step = exec::CohortStepClass::mixed,
             .epilogue = screened ? exec::CohortEpilogue::picks : exec::CohortEpilogue::scores,
             .layout = (static_cast<std::uint64_t>(lanes.size()) << 32U) | taped,
-            .format = ((repair_tapes ? speculative_round_history_epoch_ : 0U) << 1U) |
+            .format = ((repair_tapes ? speculative_round_history_epoch_ : 0U) << 2U) |
+                      (static_cast<std::uint64_t>(resident) << 1U) |
                       static_cast<std::uint64_t>(backend_.lowbit_chunk()),
             .profile = (static_cast<std::uint64_t>(kind) << 32U) |
                        (static_cast<std::uint64_t>(ids.size()) << 16U) | cohort_width,
             .arena_epoch = draft_key, .capture_output = true};
-        return speculative_round_graph_->submit(submission.rows, key, [&](const auto* table, bool capturing) {
+        return speculative_round_graph_->submit(submission.rows, key, resident, [&](auto* table, bool capturing) {
+            auto& tail = *speculative_round_draft_;
+            if (resident)
+                speculative_round_graph_->enqueue_resident_inputs(tail.resident_inputs(), table, *mixed_greedy_prefix_,
+                                                                 lanes.size());
             auto lane_view = cohort_lanes(lanes.front().slot, width, table);
             if (records) {
                 lane_view.tape_group = taped;
                 lane_view.tape_base = reinterpret_cast<std::uintptr_t>(groups_[taped].state->convolution_tape_data());
             }
             backend_.with_speculative_round_lanes(lane_view, [&] { forward(table); });
-            output();
+            output(resident ? table : nullptr);
             if (repair_tapes)
                 for (unsigned i = 0U; i < lanes.size(); ++i)
                     speculative_round_histories_[lanes[i].slot].plan->enqueue(i, *mixed_greedy_prefix_, stream_.get());
-            auto& tail = *speculative_round_draft_;
-            tail.enqueue(*mixed_greedy_prefix_, greedy_);
+            tail.enqueue(*mixed_greedy_prefix_, greedy_, resident);
             speculative_round_graph_->enqueue_reply(backend_.resident_verify_flags(), capturing);
-            tail.enqueue_draft(capturing);
+            tail.enqueue_draft(capturing, resident);
         });
     }
 
@@ -3551,6 +3594,7 @@ private:
     std::vector<std::uint32_t> speculative_round_history_slots_, speculative_round_keeps_;
     std::uint64_t speculative_round_history_epoch_ = 0U;
     bool speculative_round_allocation_failed_ = false;
+    bool resident_round_launch_failed_ = false;
     std::optional<serve::SpeculativeRoundGraph> speculative_round_graph_;
     serve::SpeculativeRoundDraft* speculative_round_draft_ = nullptr;
     std::uint64_t speculative_round_launches_ = 0U;

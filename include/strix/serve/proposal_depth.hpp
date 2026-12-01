@@ -15,6 +15,31 @@ namespace strix::serve {
     return envcfg::flag("STRIX_SERVE_DYNAMIC_DRAFT_DEPTH", default_on);
 }
 
+[[nodiscard]] inline bool resident_round_inputs_enabled() {
+    static const bool enabled = envcfg::flag("STRIX_SERVE_RESIDENT_ROUND_INPUTS", true, EnvFlagMatch::exact);
+    return enabled;
+}
+
+// Resident offers share one physical forward. Reserve every anchor before
+// testing whether the already-priced draft grants fit that forward.
+[[nodiscard]] constexpr bool resident_round_fits(std::span<const std::uint32_t> rooms,
+                                                  std::uint32_t physical_rows) noexcept {
+    if (rooms.size() > physical_rows) return false;
+    auto spare = physical_rows - static_cast<std::uint32_t>(rooms.size());
+    for (const auto depth : rooms) {
+        if (depth > spare) return false;
+        spare -= depth;
+    }
+    return true;
+}
+
+// A pending proposal is an upper bound. The scheduler can spend a prefix
+// of it this step while the drafter plans the full requested K for the next.
+[[nodiscard]] constexpr std::uint32_t resident_proposal_depth(std::uint32_t requested,
+                                                              std::uint32_t prepared) noexcept {
+    return std::min(requested, prepared);
+}
+
 struct ProposalDepthLane {
     std::span<const double> tried;
     std::span<const double> kept;

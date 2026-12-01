@@ -2,6 +2,7 @@
 
 #include "core/cohort_greedy_prefix.hpp"
 #include "serve/speculative_graph.hpp"
+#include "spec/lane/resident_block_replies.hpp"
 #include "strix/exec/step_lanes.hpp"
 #include "strix/spec/round_frontier.hpp"
 #include "strix/spec/verify/draft_verify_runner.hpp"
@@ -73,10 +74,11 @@ struct AdvanceRoundDrafts {
     Picks picks;
     spec::RoundDraftNext* next;
     unsigned vocabulary;
+    const std::uint32_t* usable;
 
     __device__ void operator()(std::size_t lane) const {
         const auto& seed = seeds[lane];
-        const auto accepted = keep[seed.window];
+        const auto accepted = usable && usable[seed.window] != seed.width ? 0U : keep[seed.window];
         const auto id = accepted > 0U && accepted <= seed.width
             ? picks(seed.row + accepted - 1U) : vocabulary;
         bool stopped = false;
@@ -137,14 +139,54 @@ private:
     std::size_t stride_ = 0U;
 };
 
+struct ResidentRoundInputs {
+    const spec::RoundDraftTake* take_by_slot;
+    const spec::RoundDraftNext* frontiers;
+    const spec::resident_block_detail::Pick* picks;
+    unsigned stride;
+    unsigned vocabulary;
+};
+
+struct ApplyResidentRoundInputs {
+    ResidentRoundInputs inputs;
+    exec::CohortTableRow* table;
+    const core::GreedyPrefixPass* windows;
+    std::uint32_t* usable;
+
+    __device__ void operator()(std::size_t lane) const {
+        const auto start = windows->rows[lane];
+        const auto depth = windows->rows[lane + 1U] - start - 1U;
+        unsigned used = 0U;
+        if (depth != 0U) {
+            const auto& take = inputs.take_by_slot[table[start].slot];
+            if (depth <= inputs.stride && depth <= take.expected.depth &&
+                (!inputs.frontiers || spec::matches_round_draft(inputs.frontiers[take.index].frontier, take.expected, depth)) &&
+                table[start].position == take.expected.position && table[start].token == take.expected.anchor) {
+                const auto* picks = inputs.picks + std::size_t{take.index} * inputs.stride;
+                for (; used < depth; ++used) {
+                    const auto& pick = picks[used];
+                    if (pick.failure != 0U || pick.token >= inputs.vocabulary) break;
+                    table[start + used + 1U].token = pick.token;
+                }
+            }
+        }
+        // Unfilled rows still carry valid anchor placeholders. They are
+        // tentative and cannot extend the committed prefix.
+        usable[lane] = used + 1U;
+    }
+};
+
 class SpeculativeRoundDraft {
 public:
     virtual ~SpeculativeRoundDraft() = default;
     // A nonzero value identifies the launch bindings for this whole round.
-    virtual std::uint64_t prepare(std::span<const session::SlotRows>, std::span<const std::uint32_t>) = 0;
-    virtual void enqueue(const core::CohortGreedyPrefix&, const core::ResidentGreedy&) = 0;
-    virtual void enqueue_draft(bool capturing) = 0;
-    virtual void submitted() noexcept = 0;
+    virtual std::uint64_t prepare(std::span<const session::SlotRows>, std::span<const std::uint32_t>, bool resident) = 0;
+    [[nodiscard]] virtual ResidentRoundInputs resident_inputs() const = 0;
+    virtual void enqueue(const core::CohortGreedyPrefix&, const core::ResidentGreedy&, bool resident) = 0;
+    virtual void enqueue_draft(bool capturing, bool resident) = 0;
+    virtual void submitted(bool resident) noexcept = 0;
+    virtual void finish_resident_inputs(std::span<const session::SlotRows>, std::span<const std::uint32_t>,
+                                        bool consumed) = 0;
 };
 
 struct CollectRoundStatus {
@@ -161,6 +203,7 @@ class SpeculativeRoundGraph {
     struct Bucket {
         unsigned rows;
         exec::CohortProgramKey key;
+        bool resident;
         device::native::StepGraph graph;
     };
 
@@ -180,12 +223,12 @@ public:
     }
 
     template <class Work>
-    Submission submit(std::span<const exec::CohortTableRow> rows, const exec::CohortProgramKey& key, Work&& work) {
+    Submission submit(std::span<const exec::CohortTableRow> rows, const exec::CohortProgramKey& key,
+                      bool resident, Work&& work) {
         if (rows.empty() || rows.size() > table_.span().size() || rows.size() != key.width)
             throw std::invalid_argument("invalid speculative round bucket");
         const auto width = static_cast<unsigned>(rows.size());
-        const auto found = std::ranges::find(buckets_, width, [](const auto& entry) { return entry->rows; });
-        auto& bucket = found == buckets_.end() ? add_bucket(width, key) : **found;
+        auto& bucket = select_bucket(width, key, resident);
         if (bucket.key != key) {
             bucket.graph.reset();
             bucket.key = key;
@@ -199,6 +242,13 @@ public:
         }, static_cast<unsigned>(table_.span().size()));
         if (!ran) device::native::synchronize(stream_);
         return {ran, ran && bucket.graph.instantiations() != before};
+    }
+
+    void enqueue_resident_inputs(const ResidentRoundInputs& inputs, exec::CohortTableRow* table,
+                                 const core::CohortGreedyPrefix& prefix, std::size_t lanes) {
+        device::native::check(core::pointwise::elements(lanes,
+            ApplyResidentRoundInputs{inputs, table, prefix.device_batch(), prefix.device_usable()}, stream_),
+            "apply resident round proposals");
     }
 
     void enqueue_reply(std::span<const unsigned> flags, bool capturing) {
@@ -217,8 +267,21 @@ public:
     }
 
 private:
-    Bucket& add_bucket(unsigned rows, const exec::CohortProgramKey& key) {
-        auto bucket = std::unique_ptr<Bucket>(new Bucket{rows, key, {}});
+    Bucket& select_bucket(unsigned rows, const exec::CohortProgramKey& key, bool resident) {
+        const auto found = std::ranges::find_if(buckets_, [&](const auto& entry) {
+            return entry->resident == resident && entry->rows == rows && (!resident || entry->key == key);
+        });
+        if (found != buckets_.end()) {
+            if (!resident) return **found;
+            std::rotate(found, found + 1, buckets_.end());
+            return *buckets_.back();
+        }
+        // Bounded reuse across recurrent K and active-width changes.
+        constexpr std::ptrdiff_t resident_capacity = 8;
+        const auto is_resident = [](const auto& entry) { return entry->resident; };
+        if (resident && std::ranges::count_if(buckets_, is_resident) == resident_capacity)
+            buckets_.erase(std::ranges::find_if(buckets_, is_resident));
+        auto bucket = std::unique_ptr<Bucket>(new Bucket{rows, key, resident, {}});
         buckets_.push_back(std::move(bucket));
         return *buckets_.back();
     }

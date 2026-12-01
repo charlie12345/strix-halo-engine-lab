@@ -20,6 +20,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -303,6 +304,16 @@ public:
         propose(lane.lane, lane.room, tokens, probability);
     }
     // Round proposal: a drafter that serves N lanes in one pass (one draft forward per round instead of one per lane).
+    // Optionally narrow the requested rooms to prefixes of a prior resident
+    // proposal, using submission metadata alone. A successful offer is
+    // consumed by verify_resident_greedy; no foreground draft is needed.
+    virtual bool reserve_resident_round(std::span<CohortProposal>, std::size_t /*stop_ids*/) { return false; }
+    virtual void verify_resident_greedy(std::span<const CohortGroup>, std::span<const std::uint32_t>,
+        std::span<std::uint32_t>, std::span<const std::span<const std::uint32_t>>, std::span<std::uint32_t>,
+        std::span<std::uint32_t>) {
+        throw std::logic_error("cohort backend does not stage resident proposals");
+    }
+
     // When device_drafts() is true and the round asks at least one lane, the decoder calls propose_round ONCE per
     // decode round, before that round's propose calls, with every lane it will ask (greedy lanes with room > 0, in
     // the order of the propose calls, each with the room propose will receive). propose(lane, room) then hands out

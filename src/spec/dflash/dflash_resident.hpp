@@ -28,6 +28,7 @@
 #include "strix/spec/lane/block_batch.hpp"
 #include "strix/exec/draft_graph.hpp"
 #include "strix/serve/forward_graphs.hpp"
+#include "strix/serve/proposal_depth.hpp"
 #include "strix/attn/cache_rows.hpp"
 #include "strix/attn/prepared_lanes.hpp"
 #include "strix/profile/all_on_tier.hpp"
@@ -596,7 +597,7 @@ private:
 
 public:
     ~Resident() override {
-        if (round_drafts_ && round_drafts_->pending) {
+        if (round_drafts_ && (round_drafts_->pending || round_drafts_->foreground)) {
             try { device_ops::gpu::synchronize(stream_); } catch (...) {}
         }
         if (pending_lanes_ != 0U) discard_lane_drafts();
@@ -628,23 +629,104 @@ public:
 private:
     struct RoundDrafts {
         explicit RoundDrafts(unsigned capacity)
-            : seeds(capacity), next(capacity), input(capacity), host(capacity) { ready.reserve(); }
+            : seeds(capacity), next(capacity), input(capacity), host(capacity), offer_index(capacity, kMissing) {
+            ready.reserve();
+        }
 
+        static constexpr auto kMissing = std::numeric_limits<std::uint32_t>::max();
         serve::SpeculativeRoundHostBuffer<RoundDraftSeed> seeds;
         device_ops::gpu::Buffer<RoundDraftNext> next;
         device_ops::gpu::Buffer<device_ops::LaneInput> input;
         resident_block_detail::PinnedRows<RoundDraftNext> host;
+        std::optional<serve::SpeculativeRoundHostBuffer<RoundDraftTake>> takes;
         ResidentBlockReplies replies;
         serve::SpeculativeReplyFence ready;
         std::vector<LaneRequest> lanes;
-        std::vector<std::pair<unsigned, unsigned>> shape, next_shape;
+        std::vector<std::uint32_t> offer_index;
+        using Shape = std::vector<std::pair<unsigned, unsigned>>;
+        struct BoundShape {
+            Shape lanes;
+            std::uint64_t key;
+        };
+        Shape shape, next_shape;
+        std::vector<BoundShape> resident_shapes;
         std::uint64_t binding = 0U;
         bool pending = false;
+        bool host_reply_enqueued = false;
+        bool foreground = false;
     };
 
+    [[nodiscard]] bool covers_round_inputs(const RoundDrafts& round, std::span<const LaneRequest> lanes) const {
+        return round.pending && std::ranges::all_of(lanes, [&](const auto& lane) {
+            const auto index = round.offer_index[lane.slot];
+            if (index == RoundDrafts::kMissing) return false;
+            const auto& prior = round.lanes[index];
+            return lane.sequence == prior.sequence && lane.position > prior.position &&
+                   lane.position - prior.position <= c_.block && lane.taps.data() == prior.taps.data();
+        });
+    }
+
 public:
+    bool reserve_round_inputs(std::span<LaneRequest> lanes) {
+        if (!round_lookahead_ || !supports_captured_context() || failed_ || lanes.empty() || resident_inputs_declined_)
+            return false;
+        check_lanes(lanes);
+        try {
+            if (!round_drafts_) round_drafts_.emplace(lane_slots_);
+            if (!round_drafts_->takes) round_drafts_->takes.emplace(lane_slots_);
+        } catch (const std::runtime_error&) {
+            resident_inputs_declined_ = true;
+            return false;
+        }
+        auto& round = *round_drafts_;
+        const bool reuse = covers_round_inputs(round, lanes);
+        last_round_lanes_.assign(lanes.begin(), lanes.end());  // retain the full next-round request
+        const auto takes = round.takes->host();
+        std::ranges::fill(takes, RoundDraftTake{});
+        for (std::uint32_t i = 0; i < lanes.size(); ++i) {
+            auto& lane = lanes[i];
+            const auto index = reuse ? round.offer_index[lane.slot] : i;
+            if (reuse) lane.count = serve::resident_proposal_depth(lane.count, round.lanes[index].count);
+            takes[lane.slot] = {{lane.sequence, lane.position, lane.anchor, lane.count, true}, index};
+        }
+        if (reuse) {
+            for (const auto& prior : round.lanes) {
+                auto& context = lane_contexts_[prior.slot].frontier;
+                const auto& take = takes[prior.slot].expected;
+                if (take.depth != 0U) context.publish(take.position);
+                else context.reset();
+            }
+        }
+        round.pending = false;
+        round.foreground = !reuse;
+        return true;
+    }
+
+    [[nodiscard]] serve::ResidentRoundInputs resident_round_inputs() const {
+        const auto& round = *round_drafts_;
+        return {round.takes->device(), round.next.data(), round.replies.device_rows().data(), max_drafts(), vocab_out_};
+    }
+
+    void finish_resident_round_inputs(std::span<const ::strix::session::SlotRows> windows,
+                                      std::span<const std::uint32_t> usable) noexcept {
+        auto& round = *round_drafts_;
+        target_.side_stream().retire();
+        round.foreground = false;
+        auto& indices = round.offer_index;
+        const auto takes = round.takes->host();
+        for (std::size_t i = 0; i < windows.size(); ++i) {
+            const auto& window = windows[i];
+            if (takes[window.slot].expected.depth == 0U || usable[i] == window.rows) continue;
+            // A stale or bad prior reply may have skipped some tap stores.
+            // The foreground fallback will rebuild this lane from its taps.
+            if (window.slot < lane_contexts_.size()) lane_contexts_[window.slot].frontier.reset();
+            indices[window.slot] = RoundDrafts::kMissing;
+        }
+    }
+
     [[nodiscard]] std::uint64_t prepare_round_lookahead(
-        std::span<const ::strix::session::SlotRows> windows, std::span<const std::uint32_t> ids, unsigned tap_limit) {
+        std::span<const ::strix::session::SlotRows> windows, std::span<const std::uint32_t> ids, unsigned tap_limit,
+        bool resident) {
         if (!round_lookahead_ || !supports_captured_context() || windows.size() < 2U ||
             last_round_lanes_.empty() || last_round_lanes_.size() > windows.size() || tap_limit < c_.block || tap_limit > UINT32_MAX - c_.block)
             return 0U;
@@ -652,6 +734,7 @@ public:
         if (!round_drafts_) round_drafts_.emplace(lane_slots_);
         auto& round = *round_drafts_;
         if (round.pending) return 0U;
+        const bool foreground = resident && round.foreground;
 
         unsigned row = 0U;
         std::size_t next = 0U;
@@ -662,7 +745,7 @@ public:
                 const auto& lane = last_round_lanes_[next];
                 if (lane.sampler || window.rows > c_.block || row >= ids.size() || ids[row] != lane.anchor ||
                     lane.position > tap_limit || target_.lane_sequence(lane.slot) != lane.sequence ||
-                    lane_contexts_[lane.slot].frontier.position(lane.sequence) != lane.position)
+                    (!foreground && lane_contexts_[lane.slot].frontier.position(lane.sequence) != lane.position))
                     return 0U;
                 seeds[next++] = {{lane.taps.data(), lane.position, 0U, lane.position, lane.anchor},
                     {lane.sequence, lane.position, lane.anchor, lane.count, false}, tap_limit, row, window.rows, i};
@@ -671,30 +754,31 @@ public:
         }
         if (row != ids.size() || next != last_round_lanes_.size()) return 0U;
         round.replies.start_device(next, max_drafts(), lane_slots_);
-        round.replies.reserve_pinned();
+        if (!resident) round.replies.reserve_pinned();
+        if (foreground) enqueue_foreground_round(round, last_round_lanes_);
         round.lanes.assign(last_round_lanes_.begin(), last_round_lanes_.end());
+        std::ranges::fill(round.offer_index, RoundDrafts::kMissing);
+        for (std::uint32_t i = 0; i < round.lanes.size(); ++i) round.offer_index[round.lanes[i].slot] = i;
 
         round.next_shape.clear();
         for_each_block_batch(std::span<const LaneRequest>(round.lanes), batch_lanes_, [&](auto batch, std::size_t) {
             const auto depth = std::ranges::max(batch, {}, &LaneRequest::count).count;
             for (const auto& lane : batch) round.next_shape.emplace_back(lane.slot, depth);
         });
-        if (round.shape != round.next_shape || round.binding == 0U) {
-            round.binding = ++round_binding_;
-            round.shape.swap(round.next_shape);
-        }
-        return round.binding;
+        return bind_round_shape(round, resident);
     }
 
-    void enqueue_round_lookahead(const core::CohortGreedyPrefix& prefix, const core::ResidentGreedy& greedy) {
+    void enqueue_round_lookahead(const core::CohortGreedyPrefix& prefix, const core::ResidentGreedy& greedy,
+                                 bool resident) {
         auto& round = *round_drafts_;
         const auto* batch = prefix.device_batch();
         device_ops::transform(round.lanes.size(), serve::AdvanceRoundDrafts{
             round.seeds.device(), prefix.device_keeps(), batch->stops, batch->stop_offsets,
-            greedy.device_picks(), round.next.data(), vocab_out_}, stream_, "advance DFlash round frontiers");
+            greedy.device_picks(), round.next.data(), vocab_out_, resident ? prefix.device_usable() : nullptr},
+            stream_, "advance DFlash round frontiers");
     }
 
-    void enqueue_round_drafts(bool capturing) {
+    void enqueue_round_drafts(bool capturing, bool resident) {
         auto& round = *round_drafts_;
         struct PrepareInput {
             const RoundDraftNext* next;
@@ -713,13 +797,13 @@ public:
             forward_lane_blocks(lanes, depth, nullptr, false, round.input.data() + first, false, true);
             round.replies.enqueue(first, lanes.size(), depth, picks_.data(), confidence_.data(), failure_.data(), stream_);
         });
-        device_ops::gpu::copy(round.host.span().data(), round.next.data(),
-            round.lanes.size() * sizeof(RoundDraftNext), device_ops::gpu::device_to_host, stream_);
-        round.replies.enqueue_pinned_read(stream_);
-        round.ready.record(stream_, capturing);
+        if (!resident) enqueue_round_readback(round, capturing);
     }
 
-    void round_drafts_submitted() noexcept { round_drafts_->pending = true; }
+    void round_drafts_submitted(bool resident) noexcept {
+        round_drafts_->pending = true;
+        round_drafts_->host_reply_enqueued = !resident;
+    }
 
     bool reuse_round_drafts(std::span<const LaneRequest> lanes, std::span<LaneOffer> offers) {
         if (!round_drafts_ || !round_drafts_->pending) return false;
@@ -727,6 +811,7 @@ public:
         round.pending = false;
         // The target may have returned at the earlier event. Wait for the
         // proposal and its frontier together before exposing either.
+        if (!round.host_reply_enqueued) enqueue_round_readback(round, false);
         round.ready.wait();
         round.replies.publish_pinned_read();
         const auto next = round.host.span();
@@ -1097,6 +1182,57 @@ public:
     }
 
 private:
+    std::uint64_t bind_round_shape(RoundDrafts& round, bool resident) {
+        if (!resident) {
+            if (round.shape != round.next_shape || round.binding == 0U) {
+                round.binding = ++round_binding_;
+                round.shape.swap(round.next_shape);
+            }
+            return round.binding;
+        }
+        auto& shapes = round.resident_shapes;
+        const auto found = std::ranges::find(shapes, round.next_shape, &RoundDrafts::BoundShape::lanes);
+        if (found != shapes.end()) {
+            std::rotate(found, found + 1, shapes.end());
+        } else {
+            constexpr std::size_t shape_capacity = 8U;
+            if (shapes.size() == shape_capacity) shapes.erase(shapes.begin());
+            shapes.push_back({round.next_shape, ++round_binding_});
+        }
+        return shapes.back().key;
+    }
+
+    void enqueue_foreground_round(RoundDrafts& round, std::span<const LaneRequest> lanes) {
+        struct SeedForeground {
+            const RoundDraftTake* takes;
+            RoundDraftNext* next;
+            device_ops::LaneInput* inputs;
+            __device__ void operator()(std::size_t slot) const {
+                const auto& take = takes[slot];
+                const auto& offer = take.expected;
+                if (offer.depth == 0U) return;
+                next[take.index] = {{}, offer};
+                inputs[take.index] = {offer.anchor, offer.position, offer.depth};
+            }
+        };
+        resident_draft_transaction([&] {
+            lane_contexts_.resize(lane_slots_);
+            device_ops::transform(lane_slots_, SeedForeground{round.takes->device(), round.next.data(), round.input.data()},
+                                  stream_, "seed resident draft proposals");
+            for_each_block_batch(lanes, batch_lanes_, [&](auto batch, std::size_t first) {
+                draft_lane_pass(batch, first, false, round.input.data() + first, false, &round.replies);
+            });
+        }, [&] { discard_lane_drafts(); });
+    }
+
+    void enqueue_round_readback(RoundDrafts& round, bool capturing) {
+        if (!capturing) round.replies.reserve_pinned();
+        device_ops::gpu::copy(round.host.span().data(), round.next.data(),
+            round.lanes.size() * sizeof(RoundDraftNext), device_ops::gpu::device_to_host, stream_);
+        round.replies.enqueue_pinned_read(stream_);
+        round.ready.record(stream_, capturing);
+    }
+
     void check_lanes(std::span<const LaneRequest> lanes) {
         if (pending_lanes_ != 0U) throw std::logic_error("DFlash lane round is still outstanding");
         if (failed_) throw std::runtime_error("DFlash lane owner failed");
@@ -1115,7 +1251,10 @@ private:
     void discard_lane_drafts() noexcept {
         target_.side_stream().drain_on_error();
         last_round_lanes_.clear();
-        if (round_drafts_) round_drafts_->binding = 0U;
+        if (round_drafts_) {
+            round_drafts_->binding = 0U;
+            round_drafts_->resident_shapes.clear();
+        }
         try {
             device_ops::gpu::synchronize(stream_);
         } catch (...) {
@@ -1694,7 +1833,8 @@ private:
 
     // inputs: the batched proposal image (one launch per stage for every lane; never a lane graph replay).
     void draft_lane_pass(std::span<const LaneRequest> lanes, std::size_t first_lane, bool can_reuse_staging,
-                         const device_ops::LaneInput* inputs = nullptr, bool sampled = false) {
+                         const device_ops::LaneInput* inputs = nullptr, bool sampled = false,
+                         ResidentBlockReplies* replies = nullptr) {
         device_ops::gpu::clear(failure_.data(), sizeof(unsigned), stream_);
 #if !defined(__HIPCC__)
         projection_binding_frozen_ = true;
@@ -1721,8 +1861,8 @@ private:
             project_lane_context(lanes, inputs != nullptr);
             if (!graphed || !try_lane_graph(lanes, depth)) forward_lane_blocks(lanes, depth, nullptr, false, inputs, sampled);
         }
-        lane_replies_.enqueue(first_lane, static_cast<unsigned>(lanes.size()), depth, picks_.data(),
-                              confidence_.data(), failure_.data(), stream_);
+        (replies ? *replies : lane_replies_).enqueue(first_lane, static_cast<unsigned>(lanes.size()), depth,
+            picks_.data(), confidence_.data(), failure_.data(), stream_);
     }
 
     [[nodiscard]] const float* path_scores() const {
@@ -1893,6 +2033,7 @@ private:
     std::vector<LaneContext> lane_contexts_;
     std::vector<LaneRequest> last_round_lanes_;
     std::optional<RoundDrafts> round_drafts_;
+    bool resident_inputs_declined_ = false;
     std::uint64_t round_binding_ = 0U;
     std::uint64_t round_reused_drafts_ = 0U;
     std::vector<LaneTapRange> lane_tap_ranges_;

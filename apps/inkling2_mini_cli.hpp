@@ -165,9 +165,13 @@ inline Options parse(int argc, char** argv, const serve::SerialGenerationFamily&
             throw std::invalid_argument("logits output must differ from the DSpark sidecar");
     }
     if (options.dflash) {
-        if (gate || generation.tokenize_file || generation.speculation != serve::CliSpeculation::automatic ||
-            (token_sampling_enabled(generation.sampling) && !resident_sampling))
+        if (gate) {
+            if (options.gate_mode != session::HeadGateMode::decode || generation.speculation_requested)
+                throw std::invalid_argument("the DFlash gate requires --gate-mode decode without --speculation");
+        } else if (generation.tokenize_file || generation.speculation != serve::CliSpeculation::automatic ||
+                   (token_sampling_enabled(generation.sampling) && !resident_sampling)) {
             throw std::invalid_argument("--dflash requires --speculation auto and an admitted draft sampling route");
+        }
     }
     options.weights.lowbit_turbo = mini_lowbit_turbo(options.tier);
     if (native) apply_mini_lowbit_head(options.weights, options.tier, backend == "hip");

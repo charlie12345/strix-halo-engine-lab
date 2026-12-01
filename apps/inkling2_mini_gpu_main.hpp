@@ -347,6 +347,13 @@ inline void run_gate(const char* checkpoint, const Options& options, std::span<c
 ) {
     namespace fs = std::filesystem;
     const auto mode = *options.gate_mode;
+    const auto tensor_formats = mini_tensor_weights(options.weights.tier, kMiniHipSchedule, device, extent);
+    if (!options.dflash && tensor_formats.drafter != lowprec::TensorWeight::bf16)
+        throw std::invalid_argument("the tensor draft gate requires --dflash DIR");
+    if (options.dflash) {
+        if (const auto problem = mini_dflash_asset_problem(options.dflash); !problem.empty())
+            throw std::invalid_argument("--dflash " + std::string(options.dflash) + ": " + problem);
+    }
     const auto route_config = moe::route_tap_config_from_env();
     if (route_config.null_on)
         throw std::invalid_argument("use --gate-order-null for the Inkling evaluation-order null");
@@ -373,13 +380,12 @@ inline void run_gate(const char* checkpoint, const Options& options, std::span<c
     MiniDecoderLevers levers;
     auto resident = load_mini_weights(checkpoint, weights, options.tier.profile, options.weights, scope, extent, "cli",
                                      [&](MiniLowBitRows lowbit) {
-        const auto tensor_formats = mini_tensor_weights(options.weights.tier, kMiniHipSchedule, device, extent);
         if (tensor_formats.attention() && (mini_integer_selection(options.tier).active() ||
                                            mini_dense_a4w4(options.tier) != 0U))
             throw std::invalid_argument("choose one attention projection format");
         auto decoder = std::make_unique<MiniResidentDecoder>(checkpoint, positions, max_rows, options.generation.packed_decode,
             options.step_graphs.value_or(MiniResidentBackend::resolve_step_graphs()), weights.roles(),
-            0U, false, 1U, 0U, mini_experts_nvfp4(options.tier),
+            0U, options.dflash != nullptr, 1U, 0U, mini_experts_nvfp4(options.tier),
             mini_controller_one_plane(options.tier), false, lowbit, 0U, false, false, mini_kv_form(options.kv),
             options.kv_host_tail_rows, mini_experts_sp3(options.tier), 0U, 0U, options.kv_paged, tensor_formats,
             mini_expert_nvfp4_policy(options.tier).value_or(weight::microscaled::Nvfp4ScaleSearch::mse_radius2),
@@ -390,6 +396,11 @@ inline void run_gate(const char* checkpoint, const Options& options, std::span<c
         return decoder;
     });
     auto& decoder = *resident;
+    std::unique_ptr<MiniResidentDFlash> draft;
+    if (options.dflash) {
+        draft = std::make_unique<MiniResidentDFlash>(MiniDFlashTarget{decoder}, options.dflash, options.tier.profile);
+        std::cerr << "strix-dflash-gate/v1 scores first-proposal-preselector\n";
+    }
     if (mini_route_prune(options.tier)) std::cerr << "Inkling route_prune " << kMiniRoutePrune << '\n';
     std::cerr << "Inkling down_image " << mini_down_image_name(levers.down_image, mini_combine_image(options.tier)) << '\n';
     std::cerr << "Inkling prepared_round_fold "
@@ -441,12 +452,14 @@ inline void run_gate(const char* checkpoint, const Options& options, std::span<c
         // The null arm reverses the relative-bias order on the resident route (the CLI refuses the
         // step program with it); resetting per window makes the receipt count this window only.
         if (options.gate_order_null) decoder.set_gate_order_null(true);
+        if (draft)
+            session::run_draft_gate_window(decoder, *draft, window.ids, options.gate_rows, kOutputVocabulary, logits);
 #if defined(STRIX_INKLING2_STEP_PROGRAM)
-        if (program)
+        else if (program)
             session::run_head_gate_window(*program, window.ids, mode, options.gate_rows, kOutputVocabulary, logits);
-        else
 #endif
-        session::run_head_gate_window(decoder, window.ids, mode, options.gate_rows, kOutputVocabulary, logits);
+        else
+            session::run_head_gate_window(decoder, window.ids, mode, options.gate_rows, kOutputVocabulary, logits);
         set_tap(nullptr);
         if (!std::ranges::all_of(logits, [](float value) { return std::isfinite(value); }))
             throw std::runtime_error("non-finite gate logits for " + window.name);
@@ -703,16 +716,16 @@ int main(int argc, char** argv) {
         const char* grouped_prepare = strix::envcfg::text("STRIX_INKLING_K1BIND");
         const bool resident_k1 = grouped_prepare && std::string_view(grouped_prepare) == "1";
         const auto tensor_formats = mini_tensor_weights(options.tier, cli::kMiniHipSchedule);
-        const bool may_bind_target = tensor_formats.target() ||
+        const bool needs_resident = (options.gate_manifest && options.dflash) || tensor_formats.target() ||
             ((options.tier.profile == strix::profile::Name::fast || options.tier.profile == strix::profile::Name::turbo) &&
              std::ranges::any_of(kMiniTensorFormatBands, [&](const auto& band) {
                  return (band.lever == kMiniTensorHead || band.lever == kMiniTensorAttention) &&
                         band.device == early.scope.device_class;
              }));
-        if (may_bind_target && (program_options.requested || program_options.latency_forms_set ||
+        if (needs_resident && (program_options.requested || program_options.latency_forms_set ||
                                !program_options.epilogue_fusion))
-            throw std::invalid_argument("tensor weight measurements require the CUDA resident route");
-        const auto route = may_bind_target
+            throw std::invalid_argument("tensor weight measurements and the DFlash gate require the CUDA resident route");
+        const auto route = needs_resident
             ? cli::CudaStepRoute{false, options.generation.speculation, {}, false}
             : cli::resolve_cuda_step_route(options, program_options, weights.storage, resident_k1, integer.active(),
                                              resident_sampling);

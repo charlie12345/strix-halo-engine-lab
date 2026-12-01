@@ -733,6 +733,28 @@ public:
     void restart_sequence() noexcept { projected_ = 0U; }
     [[nodiscard]] bool failed() const noexcept { return failed_; }
 
+    // Full-vocabulary scores of the first proposal before top-k and
+    // predecessor correction. Only qualification reads them to the host.
+    void gate_logits(unsigned anchor, unsigned position, std::span<float> scores) {
+        if (failed_ || anchor >= c_.vocab || position > UINT32_MAX - c_.block || scores.size() != vocab_out_)
+            throw std::invalid_argument("invalid resident DFlash gate row");
+        try {
+            prepare_context(position);
+            forward_block(anchor, position, 1U);
+            unsigned failure = 0U;
+            device_ops::gpu::copy(scores.data(), logits_.data(), scores.size_bytes(),
+                                  device_ops::gpu::device_to_host, stream_);
+            device_ops::gpu::copy(&failure, failure_.data(), sizeof(failure),
+                                  device_ops::gpu::device_to_host, stream_);
+            device_ops::gpu::synchronize(stream_);
+            if (failure != 0U) throw std::runtime_error("DFlash gate forward failed");
+        } catch (...) {
+            failed_ = true;
+            try { device_ops::gpu::synchronize(stream_); } catch (...) {}
+            throw;
+        }
+    }
+
     void draft(std::span<const std::uint32_t> prefix, std::uint32_t count, std::vector<std::uint32_t>& out) override {
         if (failed_) throw std::logic_error("invalid resident DFlash session");
         try {

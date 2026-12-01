@@ -1,5 +1,7 @@
 #include "strix/session/resident_kv_pages.hpp"
 #include "strix/lowprec/kv_q.hpp"
+#include "strix/serve/paged_attention_metadata.hpp"
+#include "strix/session/kv_row_append.hpp"
 
 #include <array>
 #include <atomic>
@@ -127,10 +129,67 @@ void logical_masks_and_split() {
     assert(too_large.bytes() == 0U);
 }
 
+void step_metadata() {
+    namespace paged = strix::attn::kv_grouped_rows;
+    namespace serve = strix::serve;
+    struct Geometry { unsigned slots; unsigned block_bytes; };
+    struct Plan {
+        std::array<Geometry, 2> groups{{{512U, 4096U}, {256U, 4096U}}};
+        [[nodiscard]] bool paged() const { return true; }
+        [[nodiscard]] auto page_groups() const { return std::span(groups); }
+    };
+    struct Slot {
+        Plan layout;
+        std::array<std::array<std::uintptr_t, 4>, 2> pages;
+        [[nodiscard]] const Plan& plan() const { return layout; }
+        [[nodiscard]] auto paged_attention_table(std::size_t cache) const {
+            return std::pair{pages[cache].data(), std::span(pages[cache])};
+        }
+    };
+    struct Group { Slot* state; strix::session::KvAppendChunk chunk; };
+    std::array<std::uint8_t, 16U * 4096U> memory{};
+    const auto block = [&](unsigned i) { return reinterpret_cast<std::uintptr_t>(memory.data() + i * 4096U); };
+    Slot first{{}, {{{block(0U), block(1U), block(4U), block(5U)}, {block(6U), block(7U), 0U, 0U}}}};
+    Slot second{{}, {{{block(8U), block(9U), block(10U), block(11U)}, {block(12U), block(13U), 0U, 0U}}}};
+    const std::array groups{Group{&first, {255U, 2U}}, Group{&second, {127U, 1U}}};
+    const std::array phases{serve::AttentionPhase::prefill, serve::AttentionPhase::decode};
+    serve::PagedAttentionMetadata step;
+    assert(step.build(std::span<const Group>(groups), serve::AttentionPhase::verify, phases));
+    assert(step.rows() == 3U && step.query_offsets().size() == 3U);
+    assert(step.query_offsets()[0] == 0U && step.query_offsets()[1] == 2U && step.query_offsets()[2] == 3U);
+    assert(step.sequence_lengths()[0] == 257U && step.sequence_lengths()[1] == 128U);
+    assert(step.phases()[0] == serve::AttentionPhase::prefill && step.phases()[1] == serve::AttentionPhase::decode);
+    assert(step.prefill_rows() == 2U && step.decode_rows() == 1U);
+
+    const auto full = step.lanes(0U);
+    assert(full.size() == 3U && full[0].write_page == block(1U) && full[0].write_row == 127U && full[1].write_page == block(4U));
+    const auto ring = step.lanes(1U);
+    assert(ring[0].write_page == block(7U) && ring[1].write_page == block(6U) && ring[2].write_page == block(12U));
+    const paged::Pages legacy{first.pages[0].data(), 32U, 2048U};
+    const auto bound = step.bind(0U, 0U, legacy);
+    assert(bound.affine.blocks == 2U && bound.blocks == legacy.blocks);
+    for (unsigned pos = 0U; pos < 257U; ++pos) {
+        assert(bound.row(pos, false, 16U) == legacy.row(pos, false, 16U));
+        assert(bound.row(pos, true, 16U) == legacy.row(pos, true, 16U));
+    }
+    const paged::DeviceLaneBlock device{ring.data(), 16U, 2048U, 1U, 2U};
+    const auto lane = device[0];
+    assert(lane.position == 256U);
+    assert(lane.write(256U, true, 16U) == memory.data() + 6U * 4096U + 2048U);
+
+    second.pages[0][0] = 0U;
+    assert(!step.build(std::span<const Group>(groups), serve::AttentionPhase::verify));
+    assert(step.rows() == 0U && step.sequence_lengths().empty() && step.write_slots().empty());
+    second.pages[0][0] = block(14U);
+    assert(step.build(std::span<const Group>(groups), serve::AttentionPhase::verify));
+    assert(step.lanes(0U)[2].write_page == block(14U) && step.phases()[1] == serve::AttentionPhase::decode);
+}
+
 } // namespace
 
 int main() {
     exact_budget_and_pins();
     sliding_admission_and_concurrency();
     logical_masks_and_split();
+    step_metadata();
 }

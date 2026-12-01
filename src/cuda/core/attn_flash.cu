@@ -766,12 +766,12 @@ flash_paged_rows_kernel(AttentionDims d, PreparedBf16Flash prepared, const float
         first, rows, out, tiles, tiles * d.heads, 8U, prepared, view);
 }
 
-template <kv::Form F>
+template <kv::Form F, class Lanes>
 __global__ void __launch_bounds__(256, 1)
 flash_paged_lanes_kernel(AttentionDims d, PreparedBf16Flash shape, PreparedBf16LaneImages images,
-                         attn::kv_grouped_rows::LaneBlock block, const unsigned* failure) {
+                         Lanes block, const unsigned* failure) {
     if (*failure != 0U) return;
-    const auto lane = block.lanes[blockIdx.y];
+    const auto lane = block[blockIdx.y];
     const auto row = std::size_t{block.first_row} + blockIdx.y;
     const auto offset = row * d.heads * d.head_dim;
     if (images.relative_bias) shape.relative_bias = images.relative_bias + row * d.heads * shape.relative_extent;
@@ -1077,18 +1077,32 @@ cudaError_t flash_prepared_paged_rows(const AttentionDims& d, const PreparedBf16
     }, cudaErrorNotSupported);
 }
 
-cudaError_t flash_prepared_paged_lanes(const AttentionDims& d, const PreparedBf16Flash& shape,
-                                       const PreparedBf16LaneImages& images,
-                                       const attn::kv_grouped_rows::LaneBlock& block, kv::Form form,
-                                       const unsigned* failure, cudaStream_t stream) {
+template <class Lanes>
+static cudaError_t launch_paged_lanes(const AttentionDims& d, const PreparedBf16Flash& shape,
+                                     const PreparedBf16LaneImages& images, const Lanes& block,
+                                     kv::Form form, const unsigned* failure, cudaStream_t stream) {
     constexpr auto bytes = smem_bytes<PadLayoutShape<128>>();
     return attn::kv_grouped_rows::dispatch(form, [&]<kv::Form F>() {
-        const auto kernel = flash_paged_lanes_kernel<F>;
+        const auto kernel = flash_paged_lanes_kernel<F, Lanes>;
         const auto status = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
         if (status != cudaSuccess) return status;
         kernel<<<dim3(d.heads, block.count), 256U, bytes, stream>>>(d, shape, images, block, failure);
         return cudaGetLastError();
     }, cudaErrorNotSupported);
+}
+
+cudaError_t flash_prepared_paged_lanes(const AttentionDims& d, const PreparedBf16Flash& shape,
+                                       const PreparedBf16LaneImages& images,
+                                       const attn::kv_grouped_rows::LaneBlock& block, kv::Form form,
+                                       const unsigned* failure, cudaStream_t stream) {
+    return launch_paged_lanes(d, shape, images, block, form, failure, stream);
+}
+
+cudaError_t flash_prepared_paged_lanes(const AttentionDims& d, const PreparedBf16Flash& shape,
+                                       const PreparedBf16LaneImages& images,
+                                       const attn::kv_grouped_rows::DeviceLaneBlock& block, kv::Form form,
+                                       const unsigned* failure, cudaStream_t stream) {
+    return launch_paged_lanes(d, shape, images, block, form, failure, stream);
 }
 
 cudaError_t attention_prefill_flash(const AttentionDims& d, const float* q, const GroupedView& qv, const float* gate, const GroupedView& gv,

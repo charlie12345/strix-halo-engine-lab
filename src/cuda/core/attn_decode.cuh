@@ -91,5 +91,9 @@ cudaError_t flash_prepared_paged_lanes(const AttentionDims& dims, const Prepared
                                        const PreparedBf16LaneImages& images,
                                        const attn::kv_grouped_rows::LaneBlock& block, kv::Form form,
                                        const unsigned* failure, cudaStream_t stream);
+cudaError_t flash_prepared_paged_lanes(const AttentionDims& dims, const PreparedBf16Flash& shape,
+                                       const PreparedBf16LaneImages& images,
+                                       const attn::kv_grouped_rows::DeviceLaneBlock& block, kv::Form form,
+                                       const unsigned* failure, cudaStream_t stream);
 
 }  // namespace strix::cuda_core

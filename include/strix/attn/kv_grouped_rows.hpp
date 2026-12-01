@@ -52,14 +52,25 @@ STRIX_KV_GROUPED_HD constexpr unsigned physical_slot(unsigned position, unsigned
     return position % ring;
 }
 
+// A validated prefix of the device block table with affine addresses. A
+// discontinuous suffix (or a step without metadata) still uses the directory.
+struct PageRun {
+    std::uintptr_t base{};
+    unsigned stride{};
+    unsigned blocks{};
+};
+
 struct Pages {
     const std::uintptr_t* blocks{};
     std::size_t key_offset{};
     std::size_t value_offset{};
+    PageRun affine{};
 
     STRIX_KV_GROUPED_HD constexpr explicit operator bool() const { return blocks != nullptr; }
     STRIX_KV_GROUPED_HD std::uint8_t* block(unsigned slot) const {
-        return reinterpret_cast<std::uint8_t*>(blocks[slot / page_rows]);
+        const unsigned page = slot / page_rows;
+        const auto address = page < affine.blocks ? affine.base + std::uintptr_t{page} * affine.stride : blocks[page];
+        return reinterpret_cast<std::uint8_t*>(address);
     }
     STRIX_KV_GROUPED_HD std::uint8_t* row_in_block(std::uint8_t* page, unsigned row, bool value,
                                                   std::size_t stride) const {
@@ -73,6 +84,14 @@ struct Pages {
 struct Lane {
     Pages pages;
     unsigned position;
+    unsigned write_row{};
+    std::uintptr_t write_page{};
+
+    STRIX_KV_GROUPED_HD std::uint8_t* write(unsigned ring, bool value, std::size_t stride) const {
+        if (write_page)
+            return pages.row_in_block(reinterpret_cast<std::uint8_t*>(write_page), write_row, value, stride);
+        return pages.row(physical_slot(position, ring), value, stride);
+    }
 };
 
 inline constexpr unsigned lane_block_width = 64U;
@@ -82,6 +101,20 @@ struct LaneBlock {
     unsigned count;
 
     STRIX_KV_GROUPED_HD const Lane& operator[](unsigned index) const { return lanes[index]; }
+};
+
+// One visit's plane offsets bound to the step's device-resident lane table.
+struct DeviceLaneBlock {
+    const Lane* lanes;
+    std::size_t key_offset, value_offset;
+    unsigned first_row, count;
+
+    STRIX_KV_GROUPED_HD Lane operator[](unsigned index) const {
+        auto lane = lanes[first_row + index];
+        lane.pages.key_offset = key_offset;
+        lane.pages.value_offset = value_offset;
+        return lane;
+    }
 };
 
 inline LaneBlock lane_block(std::span<const Lane> lanes, unsigned first, unsigned limit = lane_block_width) {

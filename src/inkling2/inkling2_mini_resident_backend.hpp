@@ -8,6 +8,7 @@
 #include "strix/profiles/inkling2_mini.hpp"
 #include "strix/device/runtime.hpp"
 #include "strix/env_flags.hpp"
+#include "serve/paged_attention_device.hpp"
 #include "inkling2_mini_row_weights.hpp"
 #include "strix/lowprec/prefill_gemm.hpp"
 #include "inkling2_mini_calibration.hpp"
@@ -660,6 +661,7 @@ public:
         // Route capture/replay reads or writes host data synchronously. The step graph itself is
         // decided by try_step_graph; the route only picks the row geometry here.
         select_route(rows, kind, decode_cohort_width);
+        paged_attention_.clear();
         clear_flags();
     }
 
@@ -1154,6 +1156,41 @@ public:
         }
     }
 
+    void clear_paged_attention() noexcept { paged_attention_.clear(); }
+
+    // A paged program uses host-known positions in eager execution. A capture
+    // must keep its device-resolved directory and cannot freeze a step's map.
+    void prepare_paged_attention(std::span<const MiniResidentAppendGroup> groups) {
+        if (groups.empty() || !groups.front().state->plan().paged() || capture_position() || cohort_graphs_.capturing()
+#if !defined(__HIPCC__)
+            || cohort_lanes_
+#endif
+        ) {
+            paged_attention_.clear();
+            return;
+        }
+        using enum serve::AttentionPhase;
+        const auto phase = chunk_kind_ == MiniAppendKind::prefill ? prefill :
+                           chunk_kind_ == MiniAppendKind::verify ? verify : decode;
+        const bool pack = chunk_rows_ > 1U && (route_.attention_rows == 1U ||
+            std::ranges::all_of(groups, [](const auto& group) { return group.chunk.rows == 1U; }));
+        paged_attention_.prepare(groups, phase, pack, max_rows_, stream_);
+    }
+
+    void prepare_paged_attention(MiniResidentSessionState& state, MiniResidentChunk chunk) {
+        const MiniResidentAppendGroup group{&state, chunk};
+        prepare_paged_attention(std::span(&group, 1U));
+    }
+
+    unsigned bind_paged_attention(LayerVisit visit, const MiniResidentSessionState& state, std::size_t sequence,
+                                  MiniVisitKvCache& cache) {
+        const auto& step = paged_attention_.step();
+        if (!cache.pages || step.rows() == 0U) return 0U;
+        paged_attention_group_ = state.plan().visit(visit).page_group;
+        cache.pages = step.bind(paged_attention_group_, sequence, cache.pages);
+        return step.query_offset(sequence);
+    }
+
     void attention(LayerVisit visit, MiniResidentChunk chunk, MiniConstRows query,
                    MiniConstRows key, MiniConstRows value, const MiniResidentVisitState& state, MiniMutableRows output) {
         const MiniResidentAttentionGroup group{chunk, state};
@@ -1244,15 +1281,23 @@ private:
                 attended + base * kQueryWidth, group.chunk.first_position, group.chunk.rows,
             };
         };
-        const auto bind_paged_lanes = [&](std::span<const MiniResidentAttentionGroup> lanes) {
-            if (rows < 2U || !lanes.front().state.kv.pages ||
+        const auto& visit_pages = visits.front().state.kv.pages;
+        const unsigned paged_first = visits.front().paged_first_row;
+        const attn::kv_grouped_rows::DeviceLaneBlock metadata{
+            rows > 1U && visit_pages ? paged_attention_.device_rows(paged_attention_group_, paged_first) : nullptr,
+            visit_pages.key_offset, visit_pages.value_offset, 0U, rows};
+        const auto bind_paged_lanes = [&](std::span<const MiniResidentAttentionGroup> lanes)
+            -> std::span<const attn::kv_grouped_rows::Lane> {
+            if (metadata.lanes)
+                return paged_attention_.step().lanes(paged_attention_group_).subspan(paged_first, rows);
+            if (rows < 2U || !visit_pages ||
                 (route_.attention_rows != 1U &&
-                 !std::ranges::all_of(lanes, [](const auto& group) { return group.chunk.rows == 1U; }))) return false;
+                 !std::ranges::all_of(lanes, [](const auto& group) { return group.chunk.rows == 1U; }))) return {};
             page_lane_scratch_.clear();
             for (const auto& group : lanes)
                 for (unsigned row = 0U; row < group.chunk.rows; ++row)
                     page_lane_scratch_.push_back({group.state.kv.pages, group.chunk.first_position + row});
-            return true;
+            return page_lane_scratch_;
         };
 #if defined(__HIPCC__)
         const auto cache_of = [&](const MiniResidentAttentionGroup& group) {
@@ -1356,7 +1401,7 @@ private:
                 failure, stream_, attention_partials_.span());
         };
         const auto launch_visits = [&](std::span<const MiniResidentAttentionGroup> lanes) {
-            if (indirect) {
+            if (indirect && !metadata.lanes) {
                 auto packed = image_of(lanes.front(), 0U);
                 packed.count = rows;
                 const auto& kv = lanes.front().state.kv;
@@ -1383,11 +1428,11 @@ private:
                      kv.slots, kv.wrapped}, zero_padding_.data(), failure, stream_, attention_partials_.span()));
                 return;
             }
-            if (bind_paged_lanes(lanes)) {
+            if (const auto paged = bind_paged_lanes(lanes); !paged.empty()) {
                 auto image = image_of(lanes.front(), 0U);
                 image.count = rows;
-                check(enqueue_mini_hip_paged_lanes(visit, image, cache_of(lanes.front()), page_lane_scratch_,
-                    lanes.front().state.kv.form, failure, stream_, attention_partials_.span()));
+                check(enqueue_mini_hip_paged_lanes(visit, image, cache_of(lanes.front()), paged,
+                    lanes.front().state.kv.form, failure, stream_, attention_partials_.span(), metadata));
                 return;
             }
             if (decode_lanes || verify_lanes) {
@@ -1472,10 +1517,10 @@ private:
                 check(enqueue_mini_cuda_attention_step_lanes(visit, packed, step_lanes, stream_, failure));
                 return;
             }
-            if (bind_paged_lanes(lanes)) {
+            if (const auto paged = bind_paged_lanes(lanes); !paged.empty()) {
                 auto image = image_of(lanes.front(), 0U);
                 image.count = rows;
-                check(enqueue_mini_cuda_paged_lanes(visit, image, lanes.front().state.kv, page_lane_scratch_, stream_, failure));
+                check(enqueue_mini_cuda_paged_lanes(visit, image, lanes.front().state.kv, paged, stream_, failure, metadata));
                 return;
             }
             if (lanes.front().state.kv.pages || lanes.front().state.kv.form != kv::Form::bf16 || lanes.front().state.kv.host_keys) {
@@ -2393,6 +2438,8 @@ private:
     std::unique_ptr<exec::CohortTableGraphs> wide_mixed_graphs_;
 #endif
     std::vector<attn::kv_grouped_rows::Lane> page_lane_scratch_;
+    serve::ResidentPagedAttention paged_attention_;
+    unsigned paged_attention_group_{};
     std::optional<MiniCohortLanes> cohort_lanes_;  // set while a cohort is captured or submitted eagerly
 #if defined(__HIPCC__)
     exec::KeyedWidthStepGraphs<WindowBinding, exec::kWidthGraphCacheEntries> window_graphs_{

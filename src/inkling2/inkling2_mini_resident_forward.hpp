@@ -35,6 +35,7 @@ struct MiniResidentAttentionGroup {
     MiniResidentVisitState state;
     // For a staged paged visit, state.kv holds the slab plane bases.
     const lowprec::KvQRowSelection* kv_pages = nullptr;
+    unsigned paged_first_row{};
 };
 
 enum class MiniConvolutionStream : unsigned { key, value, attention, moe };
@@ -268,6 +269,18 @@ private:
         // rows in the arena for the seam and no head rows are produced.
         void run(MiniConstRows embeddings, MiniMutableRows output, unsigned first = 0U,
                  unsigned last = kLogicalVisits) {
+            struct ClearPagedAttention {
+                Backend& backend;
+                ~ClearPagedAttention() {
+                    if constexpr (requires { backend.clear_paged_attention(); }) backend.clear_paged_attention();
+                }
+            } clear_paged_attention{backend_};
+            if constexpr (Batched) {
+                if constexpr (requires { backend_.prepare_paged_attention(groups_); })
+                    backend_.prepare_paged_attention(groups_);
+            } else if constexpr (requires { backend_.prepare_paged_attention(*session_, chunk_); }) {
+                backend_.prepare_paged_attention(*session_, chunk_);
+            }
             if (first == 0U) {
                 backend_.copy(embeddings, hidden_);
             } else {
@@ -310,9 +323,17 @@ private:
             const auto previous = visit.pass == 0U ? std::span<const MiniConstRows>{} : std::span<const MiniConstRows>(bank);
             if constexpr (Batched) {
                 visit_groups_.clear();
-                for (const auto& group : groups_) visit_groups_.push_back({group.chunk, group.state->visit(visit)});
+                for (const auto& group : groups_) {
+                    auto state = group.state->visit(visit);
+                    unsigned row = 0U;
+                    if constexpr (requires { backend_.bind_paged_attention(visit, *group.state, 0U, state.kv); })
+                        row = backend_.bind_paged_attention(visit, *group.state, visit_groups_.size(), state.kv);
+                    visit_groups_.push_back({group.chunk, state, nullptr, row});
+                }
             } else {
                 visit_state_ = session_->visit(visit);
+                if constexpr (requires { backend_.bind_paged_attention(visit, *session_, 0U, visit_state_.kv); })
+                    backend_.bind_paged_attention(visit, *session_, 0U, visit_state_.kv);
             }
 
             if (physical != 0U) {

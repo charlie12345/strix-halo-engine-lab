@@ -443,7 +443,8 @@ struct PreparedBf16LaneImages {
 cudaError_t append_attention_prepared_paged_lanes(const AttentionDims& dims, const PreparedBf16Flash& shape,
                                                  const PreparedBf16LaneImages& images,
                                                  std::span<const attn::kv_grouped_rows::Lane> lanes, kv::Form form,
-                                                 cudaStream_t stream, unsigned* failure);
+                                                 cudaStream_t stream, unsigned* failure,
+                                                 attn::kv_grouped_rows::DeviceLaneBlock metadata = {});
 
 // Lane-batched prepared append + attend: for every lane, the result of append_attention_prepared_bf16
 // on that lane's row alone (rows = 1 at its first_position, its cache_slots and wrapped), issued as one

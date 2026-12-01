@@ -582,6 +582,15 @@ public:
     const Plan& plan() const { return plan_; }
     unsigned committed() const { return committed_; }
 
+    // Borrow the matching host and device directories after ensure_pages().
+    std::pair<const std::uintptr_t*, std::span<const std::uintptr_t>> paged_attention_table(std::size_t group) const {
+        const auto groups = plan_.page_groups();
+        if (!kv_.page_table || !kv_.host_page_table || group >= groups.size()) return {};
+        const auto geometry = groups[group];
+        const auto offset = geometry.directory_offset;
+        return {kv_.page_table + offset, {kv_.host_page_table + offset, geometry.blocks()}};
+    }
+
     // The caller has restored the mutable planes of this physical slot.
     // Append-only rows before the new frontier are already resident.
     void rewind_checkpoint(unsigned rows) {

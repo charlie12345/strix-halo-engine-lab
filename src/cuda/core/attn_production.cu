@@ -984,11 +984,12 @@ cudaError_t append_attention_prepared_paged(const AttentionDims& d, const Prepar
 cudaError_t append_attention_prepared_paged_lanes(const AttentionDims& d, const PreparedBf16Flash& shape,
                                                  const PreparedBf16LaneImages& images,
                                                  std::span<const attn::kv_grouped_rows::Lane> lanes, kv::Form form,
-                                                 cudaStream_t stream, unsigned* failure) {
+                                                 cudaStream_t stream, unsigned* failure,
+                                                 attn::kv_grouped_rows::DeviceLaneBlock metadata) {
     namespace grouped = attn::kv_grouped_rows;
     namespace pk = attn_core::paged_kv;
-    if (shape.bidirectional || !grouped::valid_lanes(lanes, d.max_positions, shape.wrapped, shape.window))
-        return cudaErrorInvalidValue;
+    if (shape.bidirectional || lanes.empty() || (metadata.lanes ? metadata.count != lanes.size() :
+        !grouped::valid_lanes(lanes, d.max_positions, shape.wrapped, shape.window))) return cudaErrorInvalidValue;
     const auto count = static_cast<unsigned>(lanes.size());
     const pk::Append stores{lanes.front().pages, images.k, images.v, 0U, count, d.kv_heads, d.head_dim,
                             d.max_positions, shape.wrapped, failure};
@@ -1004,15 +1005,20 @@ cudaError_t append_attention_prepared_paged_lanes(const AttentionDims& d, const 
                                                 images.out + offset, FlashPipe::pad2))
             return cudaErrorInvalidValue;
     }
-    for (unsigned first = 0U; first < count;) {
-        const auto block = grouped::lane_block(lanes, first);
-        auto status = grouped::dispatch(form, [&]<kv::Form F>() {
+    const auto launch = [&](const auto& block) {
+        const auto status = grouped::dispatch(form, [&]<kv::Form F>() {
             return pk::enqueue_lanes<F>(stores, block, stream);
         }, cudaErrorNotSupported);
         if (status != cudaSuccess) return status;
-        status = flash_prepared_paged_lanes(d, shape, images, block, form, failure, stream);
+        return flash_prepared_paged_lanes(d, shape, images, block, form, failure, stream);
+    };
+    for (unsigned first = 0U; first < count;) {
+        const auto width = std::min(count - first, grouped::lane_block_width);
+        metadata.first_row = first;
+        metadata.count = width;
+        const auto status = metadata.lanes ? launch(metadata) : launch(grouped::lane_block(lanes, first));
         if (status != cudaSuccess) return status;
-        first += block.count;
+        first += width;
     }
     return attn_core::enqueue_validate_prepared_finite(
         {images.q, images.k, images.v, images.relative_bias, images.sinks, images.out, 0U, count},

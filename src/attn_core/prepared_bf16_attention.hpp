@@ -425,12 +425,13 @@ struct PreparedBf16StepStores {
     }
 };
 
+template <class Lanes>
 struct PreparedPagedLaneTable {
-    attn::kv_grouped_rows::LaneBlock block;
+    Lanes block;
 
     template <class Policy>
     __host__ __device__ typename Policy::Args bind(const PreparedBf16Args& base, unsigned index) const {
-        const auto lane = block.lanes[index];
+        const auto lane = block[index];
         return {prepared_bf16_lane_args(base, {nullptr, nullptr, lane.position, base.cache_slots,
                     base.wrapped ? 1U : 0U}, block.first_row + index,
                     base.kv_heads * Policy::Shape::group, Policy::Shape::dim), lane.pages};
@@ -566,13 +567,15 @@ template <class Base, bool ProducersCheckBiasAndSinks = false>
 hipError_t append_prepared_paged_lanes(unsigned kv_heads, unsigned window, unsigned relative_extent,
                                        const PreparedGqaAttentionRows& image, const PreparedBf16Cache& cache,
                                        std::span<const attn::kv_grouped_rows::Lane> lanes, kv::Form form,
-                                       unsigned* failure, hipStream_t stream, std::span<float> workspace) {
+                                       unsigned* failure, hipStream_t stream, std::span<float> workspace,
+                                       attn::kv_grouped_rows::DeviceLaneBlock metadata = {}) {
     namespace grouped = attn::kv_grouped_rows;
     using Shape = typename Base::Shape;
     constexpr unsigned dim = Shape::dim;
     const unsigned heads = kv_heads * Shape::group;
-    if (image.count != lanes.size() || !grouped::valid_lanes(lanes, cache.slots, cache.wrapped, window) ||
-        !image.queries || !image.output) return hipErrorInvalidValue;
+    if (lanes.empty() || image.count != lanes.size() || !image.queries || !image.output ||
+        (metadata.lanes ? metadata.count != image.count :
+         !grouped::valid_lanes(lanes, cache.slots, cache.wrapped, window))) return hipErrorInvalidValue;
     const paged_kv::Append store{lanes.front().pages, image.keys, image.values, 0U, 1U,
                                  kv_heads, dim, cache.slots, cache.wrapped, failure};
     if (!paged_kv::valid(store)) return hipErrorInvalidValue;
@@ -591,23 +594,31 @@ hipError_t append_prepared_paged_lanes(unsigned kv_heads, unsigned window, unsig
             geometry.first_position = lane.position;
             if (!Policy::valid({geometry, lane.pages})) return hipErrorInvalidValue;
         }
-        for (unsigned first = 0U; first < count;) {
-            const PreparedPagedLaneTable table{grouped::lane_block(lanes, first, step)};
-            const auto width = table.block.count;
-            unsigned splits = 1U;
-            for (const auto& lane : lanes.subspan(first, width))
-                splits = std::max(splits, lane_key_splits(lane.position, window));
-            auto status = paged_kv::enqueue_lanes<F>(store, table.block, stream);
+        const auto launch = [&]<class Lanes>(const Lanes& block, unsigned splits) {
+            using Table = PreparedPagedLaneTable<Lanes>;
+            const Table table{block};
+            auto status = paged_kv::enqueue_lanes<F>(store, block, stream);
             if (status != hipSuccess) return status;
             auto* ws = splits > 1U ? workspace.data() : nullptr;
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (flash_lanes<Policy, PreparedPagedLaneTable>), dim3(width, kv_heads, splits),
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (flash_lanes<Policy, Table>), dim3(block.count, kv_heads, splits),
                                  dim3(Shape::threads), 0, stream, base, table, ws, lane_ws);
             if ((status = hipGetLastError()) != hipSuccess) return status;
             if (splits > 1U) {
-                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (combine_lanes<Policy, PreparedPagedLaneTable>), dim3(width, heads),
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (combine_lanes<Policy, Table>), dim3(block.count, heads),
                                      dim3(dim / 4U), 0, stream, base, table, static_cast<const float*>(ws), lane_ws);
                 if ((status = hipGetLastError()) != hipSuccess) return status;
             }
+            return hipSuccess;
+        };
+        for (unsigned first = 0U; first < count;) {
+            const auto width = std::min({count - first, step, grouped::lane_block_width});
+            unsigned splits = 1U;
+            for (const auto& lane : lanes.subspan(first, width))
+                splits = std::max(splits, lane_key_splits(lane.position, window));
+            metadata.first_row = first;
+            metadata.count = width;
+            const auto status = metadata.lanes ? launch(metadata, splits) : launch(grouped::lane_block(lanes, first, width), splits);
+            if (status != hipSuccess) return status;
             first += width;
         }
         if constexpr (!ProducersCheckBiasAndSinks) {

@@ -2,13 +2,14 @@
 #include "../../../device/hip_cost_identity.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/host_phase_timing.hpp"
-#include "strix/qwen35/mtp/hip_mtp_window_verifier.hpp"
+#include "strix/spec/mtp/hip_mtp_window_verifier.hpp"
+#include "strix/spec/mtp/hip_mtp_head_spec.hpp"
 #include "strix/mtp_payload_geometry.hpp"
 #include "strix/mtp_target_window_policy.hpp"
 #include "strix/mtp_window_controller.hpp"
 #include "strix/mtp_cost_table_session.hpp"
 #include "strix/model_content_hash.hpp"
-#include "strix/qwen35/mtp/hip_mtp_native_validation.hpp"
+#include "strix/spec/mtp/hip_mtp_native_validation.hpp"
 #include "strix/arithmetic_lineage.hpp"
 #include "strix/session_state_memory.hpp"
 #include "strix/serve/cohort_passes.hpp"
@@ -20,7 +21,6 @@
 #include <vector>
 #include "strix/hip_token_sampling_device.hpp"
 #include <hip/hip_runtime.h>
-#include "strix/env_flags.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
@@ -88,7 +88,7 @@ bool mtp_request_reset() noexcept {
 }
 }
 bool hip_mtp_survival_controller() noexcept {
-    static const bool enabled=[]{const char* v=std::getenv("STRIX_MTP_CONTROLLER");return v && std::string_view(v)=="survival";}();
+    static const bool enabled=[]{const char* v=envcfg::lookup_unrecorded("STRIX_MTP_CONTROLLER");return v && std::string_view(v)=="survival";}();
     return enabled;
 }
 namespace {
@@ -283,7 +283,7 @@ struct HipMtpWindowVerifier::Impl {
             const auto directory=cost_table_directory_resolve(cost_baseline).path;
             if(!directory) return;
             CostTableKey key;
-            key.engine="qwen-mtp-minp";
+            key.engine=hip_mtp_sidecar_head_spec().cost_engine;
             key.binary=cost_table_executable_identity();
             key.device=strix::device::hip_cost_device_identity();
             key.model=model_content_identity_hex(resources.model_weights->model_content_identity);
@@ -335,7 +335,7 @@ struct HipMtpWindowVerifier::Impl {
         });
         {
             // STRIX_MTP_WINDOW_COST=legacy: EMA cost estimates without re-probes (the D-022 behaviour before D-042).
-            const char* cost=std::getenv("STRIX_MTP_WINDOW_COST");
+            const char* cost=envcfg::lookup_unrecorded("STRIX_MTP_WINDOW_COST");
             const auto model=cost && std::string_view(cost)=="legacy"?MtpWindowCostEstimate::Model::legacy:MtpWindowCostEstimate::Model::robust;
             std::vector<std::uint32_t> rows;for(const auto& o:owners) rows.push_back(o.rows);
             minp=std::make_unique<MtpMinPWindowController>(std::move(rows),min_probability,model,64,timing_independent);
@@ -411,7 +411,7 @@ struct HipMtpWindowVerifier::Impl {
         // Every row's argmax runs on the window stream right after its head rows and lands in
         // host-mapped memory: one completion per window instead of a selector round trip per
         // row. STRIX_MTP_GREEDY_ROWS=0 keeps the per-row selectors.
-        const char* greedy_rows=std::getenv("STRIX_MTP_GREEDY_ROWS");
+        const char* greedy_rows=envcfg::lookup_unrecorded("STRIX_MTP_GREEDY_ROWS");
         if(!greedy_rows || std::string_view(greedy_rows)!="0") for(auto& o:owners) {
             const auto vocab=static_cast<std::uint32_t>(target->model().vocab_size);
             const auto bytes=hip_greedy_rows_scratch_bytes(o.rows,vocab);
@@ -517,7 +517,7 @@ struct HipMtpWindowVerifier::Impl {
         const auto now=std::chrono::steady_clock::now();
         if(last_end && emitted) {
             const auto ms=std::chrono::duration<double,std::milli>(now-*last_end).count();
-            static const bool log_cycles=std::getenv("STRIX_CYCLE_LOG")!=nullptr;
+            static const bool log_cycles=envcfg::lookup_unrecorded("STRIX_CYCLE_LOG")!=nullptr;
             if(log_cycles) std::fprintf(stderr,"cycle rows=%u emitted=%zu ms=%.2f draft_ms=%.2f drafts=%u\n",
                 option?option->active:1U,emitted,ms,chain_ms,chain_steps);
             constexpr double alpha=0.25;
@@ -573,7 +573,7 @@ struct HipMtpWindowVerifier::Impl {
     // Wall time between consecutive verified cycles, attributed to this cycle's choice.
     void observe(Owner* owner,std::size_t emitted) {
         const auto now=std::chrono::steady_clock::now();
-        static const bool log_cycles=std::getenv("STRIX_CYCLE_LOG")!=nullptr;
+        static const bool log_cycles=envcfg::lookup_unrecorded("STRIX_CYCLE_LOG")!=nullptr;
         if(log_cycles && emitted) {
             // Per window (diagnostics): rows, emitted tokens, wall ms (-1 = first cycle, untimed), draft steps, the
             // controller's cost in use for this option before this sample, its own samples, live table priors.

@@ -44,7 +44,7 @@
 #include "strix/spec/wide_window.hpp"
 #include "strix/mtp_depth_window_controller.hpp"
 #include "strix/spec/mtp/mtp_decode_policy.hpp"
-#include "strix/qwen35/mtp/hip_mtp_draft_head.hpp"
+#include "strix/spec/mtp/hip_mtp_draft_head.hpp"
 #include <cerrno>
 #include <charconv>
 #include <fstream>

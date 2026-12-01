@@ -5327,19 +5327,19 @@ int main() { return 0; }"
         src/hip_moe_route_launcher.hip
         src/hip_moe_experts_launcher.hip
         src/hip_ple_launcher.hip
-        src/qwen35/hip/mtp/hip_mtp_resources.hip
+        src/spec/mtp/hip/hip_mtp_resources.hip
         src/core/cycle_pack.hip
-        src/qwen35/hip/mtp/hip_mtp_runtime.hip
+        src/spec/mtp/hip/hip_mtp_runtime.hip
         src/core/mtp/hip_mtp_draft_head.hip
         src/core/mtp/hip_mtp_fast_draft.hip
-        src/qwen35/hip/mtp/hip_mtp_target_window.hip
-        src/qwen35/hip/mtp/hip_mtp_target_checkpoint.hip
-        src/qwen35/hip/mtp/hip_mtp_window_verifier.hip
-        src/qwen35/hip/mtp/hip_mtp_target_hidden.hip
-        src/qwen35/hip/mtp/hip_mtp_greedy_runtime.hip
-        src/qwen35/hip/mtp/hip_mtp_asset_loader.hip
+        src/spec/mtp/hip/hip_mtp_target_window.hip
+        src/spec/mtp/hip/hip_mtp_target_checkpoint.hip
+        src/spec/mtp/hip/hip_mtp_window_verifier.hip
+        src/spec/mtp/hip/hip_mtp_target_hidden.hip
+        src/spec/mtp/hip/hip_mtp_greedy_runtime.hip
+        src/qwen35/mtp/hip_mtp_asset_loader.hip
         src/core/mtp/hip_mtp_input_fusion.hip
-        src/qwen35/hip/mtp/hip_mtp_forward_replay.hip
+        src/spec/mtp/hip/hip_mtp_forward_replay.hip
         src/hip_embedding_launcher.hip
         src/hip_gdn_launcher.hip
         src/hip_known_prefix_window.hip

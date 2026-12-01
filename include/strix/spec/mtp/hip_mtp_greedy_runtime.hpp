@@ -1,5 +1,5 @@
 #pragma once
-#include "strix/qwen35/mtp/hip_mtp_runtime.hpp"
+#include "strix/spec/mtp/hip_mtp_runtime.hpp"
 #include "strix/mtp_selection_transaction.hpp"
 #include "strix/mtp_context_draft.hpp"
 #include "strix/mtp_ngram_draft.hpp"

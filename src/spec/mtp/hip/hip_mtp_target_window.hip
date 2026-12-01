@@ -1,5 +1,5 @@
 #include "strix/hip_check.hpp"
-#include "strix/qwen35/mtp/hip_mtp_target_window.hpp"
+#include "strix/spec/mtp/hip_mtp_target_window.hpp"
 #include "strix/mtp_payload_geometry.hpp"
 #include "strix/hip_generation_output.hpp"
 #include "strix/hip_token_sampling.hpp"

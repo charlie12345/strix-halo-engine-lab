@@ -1,5 +1,5 @@
 #include "strix/hip_check.hpp"
-#include "strix/qwen35/mtp/hip_mtp_forward_replay.hpp"
+#include "strix/spec/mtp/hip_mtp_forward_replay.hpp"
 #include "strix/mtp_payload_geometry.hpp"
 #include "strix/model_content_hash.hpp"
 #include "strix/mtp_forward_golden_file.hpp"

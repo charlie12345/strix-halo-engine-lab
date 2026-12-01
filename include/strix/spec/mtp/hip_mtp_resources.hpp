@@ -5,7 +5,7 @@
 #include "strix/hip_runtime_allocator.hpp"
 #include "strix/indexed_attention_workspace.hpp"
 #include "strix/mtp_draft_state_memory.hpp"
-#include "strix/qwen35/mtp/hip_mtp_input_fusion.hpp"
+#include "strix/spec/mtp/hip_mtp_input_fusion.hpp"
 #include <array>
 #include <memory>
 #include <utility>

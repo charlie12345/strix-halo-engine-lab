@@ -3,7 +3,7 @@
 #include "strix/model_contract.hpp"
 #include "strix/model_manifest.hpp"
 #include "strix/spec/mtp/mtp_draft_tensor_audit.hpp"
-#include "strix/qwen35/mtp/mtp_sidecar_binding.hpp"
+#include "strix/spec/mtp/mtp_sidecar_binding.hpp"
 
 #include <cstdint>
 

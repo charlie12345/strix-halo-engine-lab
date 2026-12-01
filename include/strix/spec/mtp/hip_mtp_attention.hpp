@@ -1,6 +1,6 @@
 #pragma once
 #include <span>
-#include "strix/qwen35/mtp/hip_mtp_resources.hpp"
+#include "strix/spec/mtp/hip_mtp_resources.hpp"
 namespace strix {
 // Complete metadata admission for BOTH stages, before any proposal enqueue.
 // Uses the incumbent BF16 indexer/Q8 attention kernels and independent MTP KV

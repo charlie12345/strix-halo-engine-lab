@@ -1,16 +1,16 @@
 #include "strix/env_flags.hpp"
-#include "strix/spec/resident_runtime.hpp"
+#include "strix/spec/mtp/resident_causal.hpp"
 #include "strix/cohort_step_plan.hpp"
 #include "strix/mtp_cohort_partition.hpp"
 #include "strix/cohort_small_plan.hpp"
 #include "strix/known_window_cohort.hpp"
 #include "strix/host_phase_timing.hpp"
 #include "strix/prompt_terminal_diagnostics.hpp"
-#include "strix/qwen35/mtp/hip_mtp_greedy_runtime.hpp"
-#include "strix/qwen35/mtp/mtp_sidecar_binding.hpp"
-#include "strix/qwen35/mtp/hip_mtp_window_verifier.hpp"
+#include "strix/spec/mtp/hip_mtp_greedy_runtime.hpp"
+#include "strix/spec/mtp/mtp_sidecar_binding.hpp"
+#include "strix/spec/mtp/hip_mtp_window_verifier.hpp"
 #include "strix/mtp_batch_window_controller.hpp"
-#include "strix/qwen35/mtp/hip_mtp_fast_draft.hpp"
+#include "strix/spec/mtp/hip_mtp_fast_draft.hpp"
 #include "strix/serve/cycle_receipt.hpp"
 #include "strix/session/cycle_pack.hpp"
 #include <hip/hip_runtime.h>
@@ -42,12 +42,12 @@ struct ServeDraftScope {
 };
 // STRIX_COHORT_MAX_ROWS=2|4|8 and STRIX_COHORT_ROWS=16|32 (cohort_cycle below documents both).
 std::uint32_t cohort_max_rows_override() {
-    static const std::uint32_t rows=[]{const char* v=std::getenv("STRIX_COHORT_MAX_ROWS");
+    static const std::uint32_t rows=[]{const char* v=envcfg::lookup_unrecorded("STRIX_COHORT_MAX_ROWS");
         const auto n=v?std::atoi(v):0;return n==2||n==4||n==8?static_cast<std::uint32_t>(n):0U;}();
     return rows;
 }
 std::uint32_t cohort_budget_rows() {
-    static const std::uint32_t rows=[]{const char* v=std::getenv("STRIX_COHORT_ROWS");
+    static const std::uint32_t rows=[]{const char* v=envcfg::lookup_unrecorded("STRIX_COHORT_ROWS");
         const auto n=v?std::atoi(v):(strix::cohort_auto()?16:0);return n==16||n==32?static_cast<std::uint32_t>(n):0U;}();
     return rows;
 }
@@ -112,7 +112,7 @@ struct HipMtpGreedyRuntime::Impl {
     bool pack_reconcile=false; // STRIX_SERVE_CYCLE_PACK: this cycle's reconcile completion is packed by the cohort
     bool cohort_external=false; // a cohort extension set the verifier's external rows (cleared at finish_cycle)
     // STRIX_MTP_DRAFT_DEPTH_MAX=N (opt-in, drafts only) or set_draft_depth_max: predictor drafts per cycle at most.
-    std::uint32_t depth_max=[]{const char* v=std::getenv("STRIX_MTP_DRAFT_DEPTH_MAX");
+    std::uint32_t depth_max=[]{const char* v=envcfg::lookup_unrecorded("STRIX_MTP_DRAFT_DEPTH_MAX");
         const auto n=v?std::atoi(v):0;return n>0?static_cast<std::uint32_t>(n):0U;}();
     Impl(std::shared_ptr<HipMtpRuntime> m,QualifiedMtpDraftPlan q,ActivatedMtpDraftPlan a,
          std::shared_ptr<HipMtpTargetHidden> t,SerialSessionContext& s,const ExecutionRuntimeResources& r,
@@ -239,12 +239,7 @@ std::uint32_t HipMtpGreedyRuntime::begin_cycle_draft(const HipMtpTargetHiddenTic
     std::uint32_t max_candidates,std::uint32_t budget,std::span<const std::uint32_t> eos,bool cost_model) {
     ServeDraftScope serve_draft;
     const auto depth=draft_begin(initial,max_candidates,budget,eos,cost_model);
-    if (spec::resident_runtime_enabled()) {
-        spec::run_resident_draft_chain(*this);
-    } else if (drafting()) {
-        while (draft_launch_step() && draft_after_step()) {}
-        draft_end();
-    }
+    spec::run_resident_draft_chain(*this);
     return depth;
 }
 std::uint32_t HipMtpGreedyRuntime::draft_begin(const HipMtpTargetHiddenTicket& initial,
@@ -466,7 +461,7 @@ void HipMtpGreedyRuntime::draft_end() {
             }
         }
         host_phase_mark("2 draft chain");
-        if(full_chain && std::getenv("STRIX_CYCLE_LOG"))
+        if(full_chain && envcfg::lookup_unrecorded("STRIX_CYCLE_LOG"))
             std::fprintf(stderr,"draft_cost at=%llu depth=%zu ms=%.6f\n",
                 static_cast<unsigned long long>(i.session->next_position-1U),i.candidates.size(),
                 std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-i.ds.start).count());
@@ -549,7 +544,7 @@ void HipMtpGreedyRuntime::fail_cycle() noexcept {
 namespace {
 // STRIX_MTP_DRAFT_LOG=1: the cycle's outcome after its draft lines (source position, window rows, drafts, accepted, emitted ids).
 void log_cycle(const HipMtpTargetHiddenTicket& initial,const HipMtpGreedyCycleResult& out) {
-    static const bool log_cycles=std::getenv("STRIX_MTP_DRAFT_LOG")!=nullptr;
+    static const bool log_cycles=envcfg::lookup_unrecorded("STRIX_MTP_DRAFT_LOG")!=nullptr;
     if(!log_cycles) return;
     std::fprintf(stderr,"cycle at=%llu rows=%u proposed=%u accepted=%u emitted=",static_cast<unsigned long long>(initial.source_position()),
         out.target_window_rows,out.proposed_candidates,out.accepted_candidates);
@@ -737,9 +732,7 @@ HipMtpGreedyCycleResult HipMtpGreedyRuntime::cycle(const HipMtpTargetHiddenTicke
             return out;
         };
         const auto cancel = [&] { if (drafting()) fail_cycle(); };
-        if (spec::resident_runtime_enabled()) return spec::settle_resident_draft(verify, commit, cancel);
-        auto verified = spec::resident_draft_transaction(verify, cancel);
-        return commit(std::move(verified));
+        return spec::settle_resident_draft(verify, commit, cancel);
     }
     static_cast<void>(depth);
     HipMtpGreedyCycleResult out;
@@ -986,7 +979,7 @@ namespace {
 // Cohort context rows (opt-in through the request's context source, see extend_cohort_drafts): the chain gate,
 // STRIX_BATCH_NGRAM_GATE (default 0.9): a context row joins a cohort window only at this learned acceptance.
 double cohort_context_gate() {
-    static const double gate=[]{const char* v=std::getenv("STRIX_BATCH_NGRAM_GATE");
+    static const double gate=[]{const char* v=envcfg::lookup_unrecorded("STRIX_BATCH_NGRAM_GATE");
         const double g=v && *v?std::atof(v):0.9;return g>=0.0 && g<=1.0?g:0.9;}();
     return gate;
 }
@@ -1004,11 +997,11 @@ bool draft_batch_enabled(std::span<const HipMtpGreedyCohortMember> members,bool 
     }) >= 2;
 }
 bool draft_batch_verify() {
-    static const bool on=[]{const char* v=std::getenv("STRIX_MTP_DRAFT_BATCH_VERIFY");return v && (v[0]=='1' || v[0]=='2');}();
+    static const bool on=[]{const char* v=envcfg::lookup_unrecorded("STRIX_MTP_DRAFT_BATCH_VERIFY");return v && (v[0]=='1' || v[0]=='2');}();
     return on;
 }
 bool draft_batch_verify_strict() {
-    static const bool on=[]{const char* v=std::getenv("STRIX_MTP_DRAFT_BATCH_VERIFY");return v && v[0]=='2';}();
+    static const bool on=[]{const char* v=envcfg::lookup_unrecorded("STRIX_MTP_DRAFT_BATCH_VERIFY");return v && v[0]=='2';}();
     return on;
 }
 struct DraftBatchStream {
@@ -1122,41 +1115,46 @@ std::vector<MtpSharedExecutionCycle> cohort_drafts(std::span<const HipMtpGreedyC
     for(const auto m:batch) in_batch[m]=true;
     using clock=std::chrono::steady_clock;
     const bool timing=batch_enabled && draft_batch_ab();
-    for(bool any=true;any;) {
-        any=false;
-        const auto t0=timing?clock::now():clock::time_point{};
-        std::vector<bool> launched(members.size(),false);
-        std::vector<HipMtpRuntime*> rows;
-        for(std::size_t b=0;b<batch.size();++b) if(stepping[batch[b]]) {rows.push_back(runtimes[b]);launched[batch[b]]=true;}
-        if(rows.size()>=1U) {
-            HipMtpRuntime::draft_batch_launch(rows,stream,*shared);
-            ++counters.steps;counters.rows+=rows.size();++counters.live[rows.size()];
-            if(stats) stats->shared.draft_launch(rows.size());
-            for(const auto m:batch) if(launched[m]) {
-                auto& w=witness[m];
-                w.draft_shared_steps+=rows.size()>=2U?1U:0U;
-                w.draft_max_rows=std::max(w.draft_max_rows,static_cast<std::uint32_t>(rows.size()));
+    clock::time_point t0{}, t1{};
+    spec::run_resident_draft_round_steps<HipMtpRuntime*>(stepping, spec::causal_resident_runtime_enabled(),
+        [&](const std::vector<bool>& active, spec::ResidentDraftStep<HipMtpRuntime*>& step) {
+            if (timing) t0=clock::now();
+            auto& rows=step.batch;
+            auto& launched=step.launched;
+            for (std::size_t b=0;b<batch.size();++b) if (active[batch[b]]) {
+                rows.push_back(runtimes[b]);
+                launched[batch[b]]=true;
             }
-            if(draft_batch_verify()) HipMtpRuntime::draft_batch_verify_step(runtimes,rows,stream);
-        }
-        for(std::size_t m=0;m<members.size();++m) if(stepping[m] && !in_batch[m]) {
-            launched[m]=members[m].runtime->draft_launch_step();
-            if(batch_enabled && launched[m]) ++counters.solo_rows;
-        }
-        const auto t1=timing?clock::now():clock::time_point{};
-        if(executed) for(std::size_t m=0;m<members.size();++m) (*executed)[m]+=launched[m]?1U:0U;
-        for(std::size_t m=0;m<members.size();++m) witness[m].draft_steps+=launched[m]?1U:0U;
-        for(std::size_t m=0;m<members.size();++m) {
-            if(!stepping[m]) continue;
-            stepping[m]=launched[m] && members[m].runtime->draft_after_step();
-            any=any || stepping[m];
-        }
-        if(timing) {
+            if (!rows.empty()) {
+                HipMtpRuntime::draft_batch_launch(rows,stream,*shared);
+                ++counters.steps;counters.rows+=rows.size();++counters.live[rows.size()];
+                if(stats) stats->shared.draft_launch(rows.size());
+                for(const auto m:batch) if(launched[m]) {
+                    auto& w=witness[m];
+                    w.draft_shared_steps+=rows.size()>=2U?1U:0U;
+                    w.draft_max_rows=std::max(w.draft_max_rows,static_cast<std::uint32_t>(rows.size()));
+                }
+                if(draft_batch_verify()) HipMtpRuntime::draft_batch_verify_step(runtimes,rows,stream);
+            }
+            for (std::size_t m=0;m<members.size();++m) if (active[m] && !in_batch[m]) {
+                launched[m]=members[m].runtime->draft_launch_step();
+                if (batch_enabled && launched[m]) ++counters.solo_rows;
+            }
+            if (timing) t1=clock::now();
+            for (std::size_t m=0;m<members.size();++m) {
+                if (!launched[m]) continue;
+                if (executed) ++(*executed)[m];
+                ++witness[m].draft_steps;
+            }
+        }, [&](std::size_t member, bool launched) {
+            return launched && members[member].runtime->draft_after_step();
+        }, [&] {
+            if (!timing) return;
             auto& ab=draft_batch_ab_timing();
             ab.pending_launch+=std::chrono::duration<double,std::milli>(t1-t0).count();
-            ab.pending_wait+=std::chrono::duration<double,std::milli>(clock::now()-t1).count();++ab.pending_steps;
-        }
-    }
+            ab.pending_wait+=std::chrono::duration<double,std::milli>(clock::now()-t1).count();
+            ++ab.pending_steps;
+        });
     // The running totals every 8 cycles, every cycle when verifying (the exit summary needs an orderly shutdown).
     if(batch_enabled && DraftBatchCounters::log() && ((counters.cycles&7U)==0U || draft_batch_verify())) counters.print();
     if(!runtimes.empty() && draft_batch_verify()) {
@@ -1246,7 +1244,7 @@ std::vector<HipMtpGreedyCycleResult> joint_cycle(std::span<const HipMtpGreedyCoh
         // slot:position:limit:remaining budget:planned rows/predictor steps launched/predictor drafts retained
         // before extension/predictor drafts kept after it/all candidates/verified rows/accepted/emitted, the
         // phase times (plan, chain, extension, choose, verification) and each member's draft probabilities.
-        static const int log=[] {const char* v=std::getenv("STRIX_MTP_BATCH_LOG");return v && (v[0]=='1' || v[0]=='2')?v[0]-'0':0;}();
+        static const int log=[] {const char* v=envcfg::lookup_unrecorded("STRIX_MTP_BATCH_LOG");return v && (v[0]=='1' || v[0]=='2')?v[0]-'0':0;}();
         if(log==2) {
             const auto& info=controller.last_plan();
             const auto ms=[](clock::time_point a,clock::time_point b){return std::chrono::duration<double,std::milli>(b-a).count();};
@@ -1310,7 +1308,7 @@ std::vector<HipMtpGreedyCycleResult> hip_mtp_greedy_cohort_cycle(std::span<const
         return out;
     }
     ++known_window_cohort_cycle();
-    static const bool log=[] {const char* v=std::getenv("STRIX_MTP_BATCH_LOG");return v && (v[0]=='1' || v[0]=='2');}();
+    static const bool log=[] {const char* v=envcfg::lookup_unrecorded("STRIX_MTP_BATCH_LOG");return v && (v[0]=='1' || v[0]=='2');}();
     if(joint || (!known_window_cohort_ab() && log)) {
         const auto start=std::chrono::steady_clock::now();
         const auto before=stats?*stats:HipMtpGreedyCohortStats{};
@@ -1447,52 +1445,19 @@ std::vector<HipMtpGreedyCycleResult> cohort_cycle(std::span<const HipMtpGreedyCo
 std::vector<bool> hip_mtp_greedy_cohort_draft(std::span<const HipMtpGreedyCohortMember> members,std::uint32_t cap,
     HipMtpGreedyCohortStats* stats,bool full_batches) {
     require(cap>=1U,"MTP cohort draft needs at least the pending row");
-    if (spec::resident_runtime_enabled()) {
-        const bool split = full_batches && draft_batch_enabled(members, true) &&
-                           members.size() > hip_mtp_draft_batch_rows;
-        if (split) {
-            for (std::size_t m = 0; m < members.size(); ++m)
-                for (std::size_t other = 0; other < m; ++other)
-                    require(members[m].runtime != members[other].runtime,
-                            "MTP cohort cycle requires distinct sessions");
-        }
-        const auto capacity = split ? hip_mtp_draft_batch_rows : std::numeric_limits<unsigned>::max();
-        return spec::open_resident_draft_round(members, capacity, spec::DraftPassPacking::balanced,
-            [&](auto part, auto& open) {
-                static_cast<void>(cohort_draft_phase(part, cap, open, stats, full_batches));
-            }, [](const auto& member) { member.runtime->fail_cycle(); });
+    const bool split = full_batches && draft_batch_enabled(members, true) &&
+                       members.size() > hip_mtp_draft_batch_rows;
+    if (split) {
+        for (std::size_t m = 0; m < members.size(); ++m)
+            for (std::size_t other = 0; other < m; ++other)
+                require(members[m].runtime != members[other].runtime,
+                        "MTP cohort cycle requires distinct sessions");
     }
-    std::vector<bool> open(members.size(),false);
-    try {
-        if (!full_batches || !draft_batch_enabled(members, true) || members.size() <= hip_mtp_draft_batch_rows) {
-            static_cast<void>(cohort_draft_phase(members,cap,open,stats,full_batches));
-        } else {
-            for (std::size_t m = 0; m < members.size(); ++m)
-                for (std::size_t other = 0; other < m; ++other)
-                    require(members[m].runtime != members[other].runtime, "MTP cohort cycle requires distinct sessions");
-            // The predictor scratch belongs to one native pass. Balance the
-            // passes so a round just above the cap has no stranded single lane.
-            const auto passes = (members.size() + hip_mtp_draft_batch_rows - 1U) / hip_mtp_draft_batch_rows;
-            std::size_t first = 0;
-            for (std::size_t pass = 0; pass < passes; ++pass) {
-                const auto size = members.size() / passes + (pass < members.size() % passes ? 1U : 0U);
-                std::vector<bool> pass_open(size, false);
-                const auto part = members.subspan(first, size);
-                try {
-                    static_cast<void>(cohort_draft_phase(part, cap, pass_open, stats, true));
-                } catch (...) {
-                    std::copy(pass_open.begin(), pass_open.end(), open.begin() + static_cast<std::ptrdiff_t>(first));
-                    throw;
-                }
-                std::copy(pass_open.begin(), pass_open.end(), open.begin() + static_cast<std::ptrdiff_t>(first));
-                first += size;
-            }
-        }
-    } catch(...) {
-        for(std::size_t m=0;m<members.size();++m) if(open[m]) members[m].runtime->fail_cycle();
-        throw;
-    }
-    return open;
+    const auto capacity = split ? hip_mtp_draft_batch_rows : std::numeric_limits<unsigned>::max();
+    return spec::open_resident_draft_round(members, capacity, spec::DraftPassPacking::balanced,
+        [&](auto part, auto& open) {
+            static_cast<void>(cohort_draft_phase(part, cap, open, stats, full_batches));
+        }, [](const auto& member) { member.runtime->fail_cycle(); });
 }
 std::vector<HipMtpGreedyCycleResult> hip_mtp_greedy_cohort_finish(std::span<const HipMtpGreedyCohortMember> members,
     std::vector<HipMtpVerifiedTargetRows> verified) {
@@ -1513,13 +1478,15 @@ double hip_mtp_take_serve_draft_ms() noexcept {
     return ms;
 }
 std::vector<HipMtpServeLever> hip_mtp_serve_levers() {
-    const auto raw=[](const char* name){const char* v=std::getenv(name);return std::string(v&&*v?v:"unset");};
+    const auto raw=[](const char* name){const char* v=envcfg::lookup_unrecorded(name);return std::string(v&&*v?v:"unset");};
     const bool interleave=strix::envcfg::flag("STRIX_COHORT_DRAFT_INTERLEAVE", true);
     const bool joint=strix::envcfg::flag("STRIX_MTP_BATCH_JOINT", false);
+    const bool resident_runtime=spec::causal_resident_runtime_enabled();
     return {
+        {"resident_draft_runtime","STRIX_SPEC_RESIDENT_RUNTIME",resident_runtime,resident_runtime?"1":"0"},
         {"cohort_rows","STRIX_COHORT_ROWS",cohort_budget_rows()!=0U,std::to_string(cohort_budget_rows())},
         {"cohort_max_rows","STRIX_COHORT_MAX_ROWS",cohort_max_rows_override()!=0U,std::to_string(cohort_max_rows_override())},
-        {"cohort_step_rows","STRIX_COHORT_STEP_ROWS",std::getenv("STRIX_COHORT_STEP_ROWS")!=nullptr,raw("STRIX_COHORT_STEP_ROWS")},
+        {"cohort_step_rows","STRIX_COHORT_STEP_ROWS",envcfg::lookup_unrecorded("STRIX_COHORT_STEP_ROWS")!=nullptr,raw("STRIX_COHORT_STEP_ROWS")},
         {"draft_interleave","STRIX_COHORT_DRAFT_INTERLEAVE",interleave,interleave?"1":"0"},
         {"draft_batch","STRIX_MTP_DRAFT_BATCH",draft_batch_enabled(),draft_batch_enabled()?"1":"0"},
         {"joint_window","STRIX_MTP_BATCH_JOINT",joint || mtp_serve_row_budget_enabled(),joint || mtp_serve_row_budget_enabled()?"1":"0"},

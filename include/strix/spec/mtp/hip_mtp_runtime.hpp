@@ -2,9 +2,9 @@
 #include <string>
 #include <utility>
 #include <optional>
-#include "strix/qwen35/mtp/hip_mtp_draft_head.hpp"
-#include "strix/qwen35/mtp/hip_mtp_resources.hpp"
-#include "strix/qwen35/mtp/hip_mtp_target_hidden.hpp"
+#include "strix/spec/mtp/hip_mtp_draft_head.hpp"
+#include "strix/spec/mtp/hip_mtp_resources.hpp"
+#include "strix/spec/mtp/hip_mtp_target_hidden.hpp"
 #include "strix/mtp_shared_execution_witness.hpp"
 #include "strix/qualified_mtp_forward_runtime.hpp"
 #include "strix/token_sampling.hpp"

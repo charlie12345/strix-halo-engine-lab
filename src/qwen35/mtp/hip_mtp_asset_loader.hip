@@ -1,7 +1,11 @@
 #include "strix/qwen35/mtp/hip_mtp_asset_loader.hpp"
+#include "strix/hip_qwen_rotary_table.hpp"
+#include "strix/spec/mtp/hip_mtp_head_spec.hpp"
 #include <algorithm>
+#include <array>
 #include <istream>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <streambuf>
 #include <utility>
@@ -21,6 +25,68 @@ public:
     }
 };
 void require(bool ok,const char* message) {if(!ok)throw std::invalid_argument(message);}
+
+constexpr std::array native_steps{
+    MtpDraftPlanStep::input_fusion,
+    MtpDraftPlanStep::attention_hyper_mix,
+    MtpDraftPlanStep::qsa_indexer,
+    MtpDraftPlanStep::sparse_attention,
+    MtpDraftPlanStep::attention_combine,
+    MtpDraftPlanStep::mlp_hyper_mix,
+    MtpDraftPlanStep::routed_and_shared_moe,
+    MtpDraftPlanStep::mlp_combine,
+    MtpDraftPlanStep::publish_next_state,
+    MtpDraftPlanStep::output_head_mix,
+    MtpDraftPlanStep::lm_head,
+};
+
+MtpNativeTensorViews bind_tensors(const ModelManifest& sidecar, const ModelRuntimeBinding& sidecar_runtime,
+    const ModelManifest& target, const ModelRuntimeBinding& target_runtime, const MtpSharedTargetBinding& shared) {
+    const auto tensor = [&](std::string_view suffix) -> MtpTensorView {
+        std::optional<std::uint32_t> selected;
+        for (std::uint32_t i=0; i<sidecar.tensors.size(); ++i) {
+            if (!std::string_view(sidecar.tensors[i].name).ends_with(suffix)) continue;
+            require(!selected,"MTP native tensor role is ambiguous");
+            selected=i;
+        }
+        require(selected.has_value(),"MTP native tensor role is missing");
+        const auto* runtime=find_runtime_tensor_binding(sidecar_runtime,*selected);
+        require(runtime!=nullptr,"MTP native tensor has no actual runtime binding");
+        return {&sidecar.tensors[*selected],runtime};
+    };
+    const auto target_tensor = [&](std::uint32_t index) -> MtpTensorView {
+        return {&target.tensors[index],find_runtime_tensor_binding(target_runtime,index)};
+    };
+    return {
+        target_tensor(shared.target_embedding_tensor_index),
+        tensor("nextn.enorm.weight"), tensor("nextn.hnorm.weight"), tensor("nextn.eh_proj.weight"),
+        tensor("hc_attn_norm.weight"), tensor("hc_attn_down.weight"), tensor("hc_attn_up.weight"), tensor("hc_attn_inject.weight"),
+        tensor("attn_q.weight"), tensor("attn_k.weight"), tensor("attn_v.weight"), tensor("attn_output.weight"),
+        tensor("attn_q_norm.weight"), tensor("attn_k_norm.weight"),
+        tensor("indexer.q_proj.weight"), tensor("indexer.k_proj.weight"), tensor("indexer.q_norm.weight"), tensor("indexer.k_norm.weight"),
+        tensor("hc_ffn_norm.weight"), tensor("hc_ffn_down.weight"), tensor("hc_ffn_up.weight"), tensor("hc_ffn_inject.weight"),
+        tensor("ffn_gate_inp.weight"), tensor("ffn_gate_exps.weight"), tensor("ffn_up_exps.weight"), tensor("ffn_down_exps.weight"),
+        tensor("ffn_gate_shexp.weight"), tensor("ffn_up_shexp.weight"), tensor("ffn_down_shexp.weight"), tensor("ffn_gate_inp_shexp.weight"),
+        tensor("nextn.hc_head_norm.weight"), tensor("nextn.hc_head_down.weight"), tensor("nextn.hc_head_up.weight"),
+        target_tensor(shared.target_output_tensor_index),
+    };
+}
+void validate_rotary(const ModelContract& model, bool require_device_payload) {
+    if (require_device_payload) require_qwen_rotary_device_payload(model.rotary_identity(),model.qwen_rotary_table.get());
+    if (model.qwen_rotary_table) validate_qwen_rotary_reader(*model.qwen_rotary_table,nullptr);
+}
+void validate_fast_moe(const ModelContract& model) {
+    require(model.hidden_size==2560U && model.moe_intermediate_size==640U && model.shared_expert_intermediate_size==640U &&
+        model.num_experts==512U && model.num_experts_per_token==10U,"MTP fast draft MoE requires the canonical sidecar geometry");
+}
+void validate_fast_hyper_mix(const ModelContract& model) {
+    require(model.hc_count==4U && model.hc_lowrank==320U,"MTP fast draft HC mix requires the canonical sidecar geometry");
+}
+}
+const HipMtpHeadSpec& hip_mtp_sidecar_head_spec() noexcept {
+    static const HipMtpHeadSpec spec{native_steps,"qwen-mtp-minp",bind_tensors,validate_rotary,
+        validate_fast_moe,validate_fast_hyper_mix};
+    return spec;
 }
 struct HipMtpAssets::Impl {
     ModelContract model;

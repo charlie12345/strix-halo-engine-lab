@@ -1,8 +1,8 @@
-#include "strix/qwen35/mtp/hip_mtp_target_checkpoint.hpp"
+#include "strix/spec/mtp/hip_mtp_target_checkpoint.hpp"
 #include "strix/hip_indexed_attention_launcher.hpp"
 #include "strix/hip_launch_context.hpp"
 #include "strix/hip_session_snapshot_transfer.hpp"
-#include "strix/qwen35/mtp/hip_mtp_target_window.hpp"
+#include "strix/spec/mtp/hip_mtp_target_window.hpp"
 #include "strix/indexed_attention_state.hpp"
 #include "strix/hip_check.hpp"
 #include <limits>

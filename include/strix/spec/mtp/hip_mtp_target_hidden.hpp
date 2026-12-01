@@ -1,5 +1,5 @@
 #pragma once
-#include "strix/qwen35/mtp/hip_mtp_resources.hpp"
+#include "strix/spec/mtp/hip_mtp_resources.hpp"
 #include "strix/launch_dispatch.hpp"
 #include "strix/serial_session.hpp"
 #include "strix/token_sampling.hpp"

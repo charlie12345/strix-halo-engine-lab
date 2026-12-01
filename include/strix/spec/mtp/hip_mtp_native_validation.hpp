@@ -1,5 +1,5 @@
 #pragma once
-#include "strix/qwen35/mtp/hip_mtp_resources.hpp"
+#include "strix/spec/mtp/hip_mtp_resources.hpp"
 #include <hip/hip_runtime_api.h>
 #include <algorithm>
 #include <initializer_list>

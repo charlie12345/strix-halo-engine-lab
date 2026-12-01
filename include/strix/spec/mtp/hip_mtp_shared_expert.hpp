@@ -1,5 +1,5 @@
 #pragma once
-#include "strix/qwen35/mtp/hip_mtp_resources.hpp"
+#include "strix/spec/mtp/hip_mtp_resources.hpp"
 #include <string_view>
 namespace strix {
 inline constexpr std::string_view mtp_shared_q8_profile_v1=

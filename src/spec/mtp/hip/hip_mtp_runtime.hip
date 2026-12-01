@@ -1,19 +1,20 @@
 #include "strix/env_flags.hpp"
-#include "strix/spec/resident_runtime.hpp"
+#include "strix/spec/mtp/resident_causal.hpp"
 #include "strix/hip_check.hpp"
 #include "strix/host_phase_timing.hpp"
 #include "strix/model_content_hash.hpp"
-#include "strix/qwen35/mtp/hip_mtp_runtime.hpp"
+#include "strix/spec/mtp/hip_mtp_runtime.hpp"
+#include "strix/spec/mtp/hip_mtp_head_spec.hpp"
 #include "strix/hip_indexed_attention_launcher.hpp"
 #include "strix/hip_token_sampling.hpp"
 #include "strix/hip_token_sampling_device.hpp"
 #include <chrono>
-#include "strix/qwen35/mtp/hip_mtp_attention.hpp"
-#include "strix/qwen35/mtp/hip_mtp_projection.hpp"
-#include "strix/qwen35/mtp/hip_mtp_native_validation.hpp"
-#include "strix/qwen35/mtp/hip_mtp_shared_expert.hpp"
-#include "strix/qwen35/mtp/hip_mtp_fast_draft.hpp"
-#include "strix/qwen35/mtp/hip_mtp_prime_rows.hpp"
+#include "strix/spec/mtp/hip_mtp_attention.hpp"
+#include "strix/spec/mtp/hip_mtp_projection.hpp"
+#include "strix/spec/mtp/hip_mtp_native_validation.hpp"
+#include "strix/spec/mtp/hip_mtp_shared_expert.hpp"
+#include "strix/spec/mtp/hip_mtp_fast_draft.hpp"
+#include "strix/spec/mtp/hip_mtp_prime_rows.hpp"
 #include "strix/hip_embedding_launcher.hpp"
 #include "strix/hip_moe_route_launcher.hpp"
 #include "strix/hip_shared_expert_launcher.hpp"
@@ -22,7 +23,7 @@
 #include "strix/hip_generation_output.hpp"
 #include "strix/hip_launch_context.hpp"
 #include "strix/hip_ple_launcher.hpp"
-#include "strix/qwen35/mtp/mtp_sidecar_binding.hpp"
+#include "strix/spec/mtp/mtp_sidecar_binding.hpp"
 #include <cstring>
 #include <cstdio>
 #include <hip/hip_runtime.h>
@@ -39,10 +40,6 @@
 
 namespace strix {
 namespace {
-constexpr std::array<MtpDraftPlanStep,11> native_steps{MtpDraftPlanStep::input_fusion,MtpDraftPlanStep::attention_hyper_mix,
-    MtpDraftPlanStep::qsa_indexer,MtpDraftPlanStep::sparse_attention,MtpDraftPlanStep::attention_combine,
-    MtpDraftPlanStep::mlp_hyper_mix,MtpDraftPlanStep::routed_and_shared_moe,MtpDraftPlanStep::mlp_combine,
-    MtpDraftPlanStep::publish_next_state,MtpDraftPlanStep::output_head_mix,MtpDraftPlanStep::lm_head};
 void require(bool ok,const char* message) {if(!ok) throw std::invalid_argument(message);}
 using strix::hip_check_message;
 bool same_session(const SerialSessionContext& a,const SerialSessionContext& b) {
@@ -104,7 +101,7 @@ void require_chain(const HipMtpTargetHiddenTicket& a,const HipMtpTargetHiddenTic
 namespace {
 enum class DraftCacheProfile {mixed,fast,teacher};
 DraftCacheProfile configured_draft_cache_profile() {
-    const char* v=std::getenv("STRIX_MTP_DRAFT_CACHE");
+    const char* v=envcfg::lookup_unrecorded("STRIX_MTP_DRAFT_CACHE");
     if(!v || !*v || std::strcmp(v,"mixed")==0)return DraftCacheProfile::mixed;
     if(std::strcmp(v,"fast")==0)return DraftCacheProfile::fast;
     if(std::strcmp(v,"teacher")==0)return DraftCacheProfile::teacher;
@@ -113,6 +110,8 @@ DraftCacheProfile configured_draft_cache_profile() {
 }
 struct HipMtpRuntime::Impl {
     std::shared_ptr<HipMtpResources> owner;
+    const HipMtpHeadSpec& head_spec=hip_mtp_sidecar_head_spec();
+    const std::span<const MtpDraftPlanStep,11U> native_steps=head_spec.steps;
     std::unique_ptr<HipGreedyOutput> selector;
     std::unique_ptr<HipMtpDraftHead> draft;
     std::unique_ptr<float,void(*)(float*)> fast_workspace{nullptr,[](float* p){(void)hipFree(p);}};
@@ -313,7 +312,7 @@ struct HipMtpRuntime::Impl {
         try {if(source) copy(owner->view(HipMtpBuffer::wide_current),source->view());} catch(...) {failure();throw;}
     }
     std::uint32_t finish() {
-        require(active && !cache_only_active && step==native_steps.size(),"MTP native output requested before all eleven steps");
+        require(active && !cache_only_active && step==native_steps.size(),"MTP native output requested before all admitted steps");
         try {
             owner->complete();const auto logits=owner->view(HipMtpBuffer::logits);
             const auto token=selector->select(ExecutionBufferAddress{{},logits.address,logits.bytes,logits.allocation_generation},
@@ -377,9 +376,8 @@ struct HipMtpRuntime::Impl {
         // The only caller is reconciliation after its full metadata admission.
         // The proof is private and minted after the first full proposal row's
         // native completion and finite selector, never by predicted-token match.
-        require(checkpoint.first_cache_reusable && checkpoint.anchor && !broken && !active && !validation &&
-            row.hidden.same_commit(*checkpoint.anchor) && row.hidden.source_position()==checkpoint.position &&
-            row.hidden.view()==checkpoint.anchor->view() && row.next_input_token==checkpoint.pending && next_source==checkpoint.position,
+        require(!broken && !active && !validation && next_source==checkpoint.position &&
+            spec::resident_first_cache_matches(checkpoint,row.hidden,row.next_input_token),
             "MTP first cache reuse lacks its actual completed proposal source proof");
         validate_ticket(row.hidden);
         if(last_target) {
@@ -446,7 +444,7 @@ struct HipMtpRuntime::Impl {
     std::vector<std::uint32_t> chain(std::uint32_t depth,float min_probability,
         const std::function<bool(std::span<const float>)>& keep_drafting) {
         if(!chain_begin(depth,min_probability,keep_drafting)) return {};
-        while(chain_launch_step() && chain_after_step()) {}
+        spec::run_resident_draft_chain_steps([&] { return chain_launch_step(); }, [&] { return chain_after_step(); });
         return chain_finish();
     }
     // False: nothing to draft (depth 0).
@@ -567,7 +565,7 @@ struct HipMtpRuntime::Impl {
             for(std::uint32_t k=0;k<depth;++k) {probabilities[k]=draft->probability(k);runner_ups[k]=draft->runner_up_probability(k);}
             // STRIX_MTP_DRAFT_LOG=1: every proposal (chain start position, step, token, probability bits and
             // runner-up probability bits, zero unless the head reduces runner-ups) on stderr.
-            static const bool log_drafts=std::getenv("STRIX_MTP_DRAFT_LOG")!=nullptr;
+            static const bool log_drafts=envcfg::lookup_unrecorded("STRIX_MTP_DRAFT_LOG")!=nullptr;
             // With STRIX_MTP_DRAFT_TOP2=1 each line also carries the step's runner-up token and probability.
             if(log_drafts) for(std::uint32_t k=0;k<depth;++k) {
                 std::uint32_t bits=0,bits2=0;std::memcpy(&bits,&probabilities[k],sizeof(bits));std::memcpy(&bits2,&runner_ups[k],sizeof(bits2));
@@ -677,9 +675,13 @@ struct HipMtpRuntime::Impl {
     }
     void hyper(const MtpNativeContext& c,MtpHyperRole role,void* stream) const {
         if(draft_exact) {launch_hip_mtp_hyper_mix(c,role,stream);return;}
-        constexpr std::uint64_t inject=4U*10240U;
+        const auto inject=hyper_injection_elements();
         launch_hip_mtp_hyper_mix_draft(c,role,role==MtpHyperRole::attention?hc_inject.get():
             role==MtpHyperRole::mlp?hc_inject.get()+inject:nullptr,stream);
+    }
+    std::uint64_t hyper_injection_elements() const noexcept {
+        const auto& m=owner->model();
+        return m.hc_count*m.hc_count*m.hidden_size;
     }
     HipMtpFastMoeViews fast_moe() const {
         const auto& t=owner->tensors();const auto address=[](MtpTensorView v){return reinterpret_cast<const void*>(v.runtime->address);};
@@ -848,13 +850,12 @@ void HipMtpRuntime::enable_draft_chain(HipMtpDraftHeadConfig config,bool exact) 
     p.draft_exact=exact;
     if(!exact) {
         // The fast MoE is specialized to the canonical sidecar; preflight keeps the exact tensor checks.
-        require(m.hidden_size==2560U && m.moe_intermediate_size==640U && m.shared_expert_intermediate_size==640U &&
-            m.num_experts==512U && m.num_experts_per_token==10U,"MTP fast draft MoE requires the canonical sidecar geometry");
+        p.head_spec.validate_fast_moe(m);
         float* workspace=nullptr;
         hip_check_message(hipMalloc(reinterpret_cast<void**>(&workspace),hip_mtp_fast_moe_workspace_floats*sizeof(float)),"MTP fast draft workspace");
         p.fast_workspace.reset(workspace);
-        require(m.hc_count==4U && m.hc_lowrank==320U,"MTP fast draft HC mix requires the canonical sidecar geometry");
-        constexpr std::uint64_t inject=4U*10240U;float* hc=nullptr;
+        p.head_spec.validate_fast_hyper_mix(m);
+        const auto inject=p.hyper_injection_elements();float* hc=nullptr;
         hip_check_message(hipMalloc(reinterpret_cast<void**>(&hc),2U*inject*sizeof(float)),"MTP draft HC injection copies");
         p.hc_inject.reset(hc);
         launch_hip_mtp_dequantize_q8(reinterpret_cast<const void*>(p.owner->tensors().attention_hc_inject.runtime->address),inject,hc,p.owner->stream());
@@ -862,7 +863,7 @@ void HipMtpRuntime::enable_draft_chain(HipMtpDraftHeadConfig config,bool exact) 
         // The draft's dense and expert projections read Q4_0 copies (proposals only; verification
         // is unchanged). With {2,4,8} windows the cheaper deep drafts win: 46.8 -> 47.9 tok/s.
         // STRIX_MTP_DRAFT_Q4_ALL=0 keeps the Q8 sidecar.
-        const char* q4_all=std::getenv("STRIX_MTP_DRAFT_Q4_ALL");
+        const char* q4_all=envcfg::lookup_unrecorded("STRIX_MTP_DRAFT_Q4_ALL");
         if(!q4_all || q4_all[0]!='0') {
             const auto& t=p.owner->tensors();
             for(const auto* v:{&t.eh_projection,&t.query,&t.key,&t.value,&t.attention_output,&t.expert_gate,&t.expert_up,
@@ -1261,7 +1262,7 @@ void HipMtpRuntime::draft_batch_launch(std::span<HipMtpRuntime* const> rows,void
             heads[r]=p.draft.get();hidden[r]=p.cs.hidden;
         }
         const auto& lead=*rows.front()->impl_;
-        constexpr std::uint64_t inject=4U*10240U;
+        const auto inject=lead.hyper_injection_elements();
         const auto* hc=lead.hc_inject.get();
         // Step k of every row, in the one-token chain's order (chain_launch_step, fast greedy branch).
         // STRIX_MTP_DRAFT_BATCH_VERIFY: each stage's per-row state against the member's own chain at that stage.
@@ -1338,7 +1339,7 @@ std::uint32_t HipMtpRuntime::read_greedy_token(const QualifiedMtpDraftPlan& plan
         require_qualified_mtp_draft_plan(plan);
         require(plan.base.plan_identity==p.owner->plan().plan_identity && p.checkpoint.live() && index==p.candidates.size() && same_input(input,p.current) &&
             plan.native_arithmetic_profile_identity==p.profile &&
-            result.completed_steps==native_steps.size() && result.next_state_published && result.logits_published,
+            result.completed_steps==p.native_steps.size() && result.next_state_published && result.logits_published,
             "MTP token read does not match a complete pending native forward");
         const auto token=p.finish();
         if(index==0U) p.checkpoint.first_cache_reusable=p.checkpoint.anchor && p.current.hidden_source_position==p.checkpoint.position &&
@@ -1394,36 +1395,20 @@ void HipMtpRuntime::reconcile_after_target(const QualifiedMtpDraftPlan& plan,con
         const auto invalidate = [&](std::uint64_t first) {
             if (p.owner->qsa_pool()) p.owner->qsa_pool()->invalidate(true, first);
         };
-        if (spec::resident_runtime_enabled()) {
-            p.checkpoint.rewind(p.next_source, p.last_target, p.last_teacher_next_input, invalidate);
-        } else {
-            invalidate(p.checkpoint.position);
-            p.next_source=p.checkpoint.position;
-            p.last_target=p.checkpoint.previous_target;p.last_teacher_next_input=p.checkpoint.previous_input;
-        }
-        std::size_t first=0;
-        if(p.draft) {
-            if((p.draft_exact || p.cache_profile!=DraftCacheProfile::teacher) &&
-               !p.checkpoint.replay.empty() && p.checkpoint.first_cache_reusable && p.checkpoint.replay[0].hidden.same_commit(*p.checkpoint.anchor) &&
-               p.checkpoint.replay[0].hidden.source_position()==p.checkpoint.position && p.checkpoint.replay[0].hidden.view()==p.checkpoint.anchor->view() &&
-               p.checkpoint.replay[0].next_input_token==p.checkpoint.pending) {p.reuse_first_teacher_cache(p.checkpoint.replay[0]);first=1;}
-            host_phase_mark("9c reuse first cache");
-            p.teacher_cache_rows(std::span<const HipMtpReplayRow>(p.checkpoint.replay).subspan(first),
-                !p.draft_exact && p.cache_profile==DraftCacheProfile::fast,defer);
-            host_phase_mark("9d teacher cache rows (gpu+sync)");
-            p.draft->observe(emitted);first=p.checkpoint.replay.size();
-            host_phase_mark("9e draft observe");
-        }
-        for(std::size_t i=first;i<p.checkpoint.replay.size();++i) {
-            const auto& row=p.checkpoint.replay[i];
-            const bool reuse=i==0U && p.checkpoint.first_cache_reusable && p.checkpoint.anchor &&
-                row.hidden.same_commit(*p.checkpoint.anchor) && row.hidden.source_position()==p.checkpoint.position &&
-                row.hidden.view()==p.checkpoint.anchor->view() && row.next_input_token==p.checkpoint.pending;
-            if(reuse)p.reuse_first_teacher_cache(row);
-            else p.teacher_cache(row.hidden,row.next_input_token);
-        }
-        require(p.next_source==p.checkpoint.final_target->source_position(),"MTP replay did not reach the actual committed target frontier");
-        p.checkpoint.finish();
+        const bool admit_first_cache = !p.draft || p.draft_exact || p.cache_profile!=DraftCacheProfile::teacher;
+        spec::reconcile_resident_causal_draft(p.checkpoint, p.next_source, p.last_target, p.last_teacher_next_input,
+            admit_first_cache, invalidate, [&](const HipMtpReplayRow& row) { p.reuse_first_teacher_cache(row); },
+            [&](std::span<const HipMtpReplayRow> rows) {
+                if (!p.draft) {
+                    for (const auto& row : rows) p.teacher_cache(row.hidden,row.next_input_token);
+                    return;
+                }
+                host_phase_mark("9c reuse first cache");
+                p.teacher_cache_rows(rows,!p.draft_exact && p.cache_profile==DraftCacheProfile::fast,defer);
+                host_phase_mark("9d teacher cache rows (gpu+sync)");
+                p.draft->observe(emitted);
+                host_phase_mark("9e draft observe");
+            });
         p.candidates.clear();
         // Diagnostic only: compare the occupied proposer prefix across schedules.
         static const bool audit=strix::envcfg::flag("STRIX_MTP_CACHE_AUDIT", false);

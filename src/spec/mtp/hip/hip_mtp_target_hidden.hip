@@ -1,10 +1,10 @@
 #include "strix/env_flags.hpp"
 #include "strix/hip_check.hpp"
-#include "strix/qwen35/mtp/hip_mtp_target_hidden.hpp"
+#include "strix/spec/mtp/hip_mtp_target_hidden.hpp"
 #include "strix/mtp_payload_geometry.hpp"
 #include "strix/hip_indexed_attention_launcher.hpp"
-#include "strix/hip_qwen_rotary_table.hpp"
-#include "strix/qwen35/mtp/hip_mtp_target_window.hpp"
+#include "strix/spec/mtp/hip_mtp_head_spec.hpp"
+#include "strix/spec/mtp/hip_mtp_target_window.hpp"
 #include "strix/mtp_target_window_policy.hpp"
 #include "strix/hip_launch_context.hpp"
 #include "strix/hip_generation_output.hpp"
@@ -12,7 +12,7 @@
 #include "strix/serial_host_state_shadow.hpp"
 #include "strix/hip_setup_quiescence.hpp"
 #include "strix/dispatch_resources.hpp"
-#include "strix/qwen35/mtp/hip_mtp_native_validation.hpp"
+#include "strix/spec/mtp/hip_mtp_native_validation.hpp"
 #include "strix/session_executor_handoff.hpp"
 #include "strix/hip_token_sampling.hpp"
 #include "strix/hip_token_sampling_device.hpp"
@@ -227,7 +227,7 @@ std::shared_ptr<HipMtpTargetHidden> HipMtpTargetHidden::create(
     std::shared_ptr<const HipModelResidency> weights,
     std::shared_ptr<HipRuntimeAllocator> allocator,std::uint32_t rows,std::uint64_t budget,HipMtpTargetDeferredConfig deferred) {
     require_rotary_producer_identity(c.rotary_table?c.rotary_table->identity():RotaryIdentity{},m.rotary_identity());
-    if(m.qwen_rotary_table) validate_qwen_rotary_reader(*m.qwen_rotary_table,nullptr);
+    hip_mtp_sidecar_head_spec().validate_rotary(m,false);
     if(!m.validate().empty() || !memory || !weights || !allocator || !rows ||
        !c.execution_identity || m.vocab_size>std::numeric_limits<std::uint32_t>::max() || c.logical_rows!=1 || c.request_concurrency!=1 ||
        !weights->binding().model_content_identity.valid())

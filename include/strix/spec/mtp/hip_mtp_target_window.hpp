@@ -1,5 +1,5 @@
 #pragma once
-#include "strix/qwen35/mtp/hip_mtp_resources.hpp"
+#include "strix/spec/mtp/hip_mtp_resources.hpp"
 #include "strix/mtp_target_window_payload.hpp"
 #include "strix/hip_launch_context.hpp"
 #include "strix/speculative_verify_runtime.hpp"

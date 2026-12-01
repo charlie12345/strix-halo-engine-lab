@@ -14,7 +14,7 @@ struct DecodeLaneTile {
 
     template <unsigned SegmentRows = rows, class ContinuesWindow>
 #if defined(__CUDACC__) || defined(__HIPCC__)
-    __host__ __device__
+    __device__
 #endif
     static constexpr unsigned count(unsigned first, unsigned limit, ContinuesWindow continues_window) {
         static_assert(SegmentRows > 0U);

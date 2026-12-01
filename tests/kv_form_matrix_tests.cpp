@@ -530,6 +530,52 @@ void paged_resident_slots() {
     }
 }
 
+// The attention tile loaders (CUDA flash, HIP prepared paged) read compressed rows through read_piece. Its one-word
+// path must give the same BF16 bits as the per-value Row::read for every code, scale and head, aligned or not.
+void grouped_read_pieces() {
+    namespace grouped = strix::attn::kv_grouped_rows;
+    using Form = strix::kv::Form;
+    struct U4 {
+        std::uint32_t x, y, z, w;
+    };
+    std::mt19937 gen(20261201U);
+    for (const auto form : {Form::e4m3_e8m0_g32, Form::int8_token, Form::int4_g16, Form::nvfp4_g16_row}) {
+        grouped::dispatch(form, [&]<Form F>() {
+            const grouped::Row<F> layout{8U, 128U};
+            constexpr unsigned rows = 64U;
+            std::vector<std::uint64_t> storage((layout.bytes() * rows + 7U) / 8U);
+            auto* const base = reinterpret_cast<std::uint8_t*>(storage.data());
+            for (std::size_t i = 0; i < layout.bytes() * rows; ++i) base[i] = static_cast<std::uint8_t>(gen() & 255U);
+            std::uniform_int_distribution<int> exponent(-12, 12);
+            std::uniform_real_distribution<float> magnitude(-4.0F, 4.0F);
+            for (unsigned r = 0; r < rows; ++r) {
+                auto* const row = base + r * layout.bytes();
+                for (unsigned head = 0; head < layout.heads; ++head) {
+                    if constexpr (F == Form::int8_token)
+                        *reinterpret_cast<float*>(layout.scales(row, head)) = std::ldexp(magnitude(gen), exponent(gen));
+                    if constexpr (F == Form::nvfp4_g16_row) *layout.outer(row, head) = std::ldexp(1.0F, exponent(gen));
+                }
+            }
+            bool same = true;
+            for (unsigned r = 0; r < rows; ++r) {
+                const auto* const row = base + r * layout.bytes();
+                for (unsigned head = 0; head < layout.heads; ++head) {
+                    for (unsigned col = 0; col + 8U <= layout.dim; col += (r % 2U == 0U ? 8U : 3U)) {
+                        const auto piece = grouped::read_piece<U4>(layout, row, head, col);
+                        const std::uint32_t words[]{piece.x, piece.y, piece.z, piece.w};
+                        for (unsigned i = 0; i < 8U; ++i)
+                            same = same && static_cast<std::uint16_t>(words[i / 2U] >> (16U * (i % 2U))) ==
+                                               layout.read(row, head, col + i);
+                    }
+                }
+            }
+            check(same, std::string("read_piece one-word decode equals Row::read bits for ") +
+                            std::string(strix::kv::name(F)));
+            return 0;
+        }, 0);
+    }
+}
+
 void paged_inkling_policy() {
     using strix::inkling2::resolve_mini_kv;
     using strix::profile::Name;
@@ -546,8 +592,8 @@ void paged_inkling_policy() {
                     const auto selected = resolve_mini_kv(tier, explicit_form, backend, true);
                     accepted = selected.precision == format && selected.changes_output();
                 } catch (const kvp::RequestError&) {}
-                check(accepted == (tier != Name::standard && (backend == "cuda" || format != kvp::Precision::nvfp4)),
-                      "paged KV precision only widens the supported device's non-exact tiers");
+                check(accepted == (tier != Name::standard),
+                      "paged KV precision only widens the non-exact tiers on both devices");
             }
         }
     }
@@ -574,6 +620,7 @@ int main() {
     grouped_fp8_layout();
     mapped_host_tail();
     paged_resident_slots();
+    grouped_read_pieces();
     paged_inkling_policy();
     if (failures != 0) {
         std::fprintf(stderr, "strix-kv-form-matrix-tests: %d failure(s)\n", failures);

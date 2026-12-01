@@ -1702,8 +1702,8 @@ private:
                                      [[maybe_unused]] bool paged) {
 #if defined(__HIPCC__)
         require_mini_kv_host_tail(kv_host_tail_rows, "hip");
-        if ((!paged && form != kv::Form::bf16) || form == kv::Form::nvfp4_g16_row)
-            throw std::invalid_argument("Inkling HIP compact KV requires the paged FP8, INT8 or INT4 binding");
+        if (!paged && form != kv::Form::bf16)
+            throw std::invalid_argument("Inkling HIP compact KV requires the paged FP8, INT8, INT4 or NVFP4 binding");
 #endif
         return form;
     }

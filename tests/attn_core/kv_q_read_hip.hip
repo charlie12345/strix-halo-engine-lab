@@ -235,7 +235,7 @@ int main(int argc, char** argv) {
     if (bench && !native) return 77;
     if (native) {
         using strix::kv::Form;
-        for (const auto form : {Form::bf16, Form::e4m3_e8m0_g32, Form::int8_token, Form::int4_g16}) {
+        for (const auto form : {Form::bf16, Form::e4m3_e8m0_g32, Form::int8_token, Form::int4_g16, Form::nvfp4_g16_row}) {
             if (!prepared_row_pages(form, bench)) {
                 std::fprintf(stderr, "prepared page fixture differs for %s\n", strix::kv::name(form).data());
                 return 1;

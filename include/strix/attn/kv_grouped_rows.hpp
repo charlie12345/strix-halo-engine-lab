@@ -209,19 +209,59 @@ struct Row {
             }
         }
     }
+    // Eight values from an 8-column boundary of a head whose dimension is a
+    // multiple of 8. They share one scale group in every compressed form, so
+    // the codes load as one aligned word and the scale and outer load and
+    // decode once. Each value is the product read() forms, in its order.
+    STRIX_KV_GROUPED_HD void read8(const std::uint8_t* row, unsigned head, unsigned col, Bits (&out)[8]) const {
+        namespace sf = weight::scalar_float;
+        const auto* const code = codes(row, head);
+        const auto* const scale = scales(row, head);
+        if constexpr (Form == kv::Form::bf16) {
+            for (unsigned i = 0; i < 8U; ++i) out[i] = reinterpret_cast<const Bits*>(code)[col + i];
+        } else if constexpr (Form == kv::Form::e4m3_e8m0_g32 || Form == kv::Form::int8_token) {
+            const auto word = *reinterpret_cast<const std::uint64_t*>(code + col);
+            const auto byte = [&](unsigned i) { return static_cast<std::uint8_t>(word >> (8U * i)); };
+            if constexpr (Form == kv::Form::e4m3_e8m0_g32) {
+                const float s = sf::e8m0(scale[col / group]);
+                for (unsigned i = 0; i < 8U; ++i) out[i] = sf::bf16_encode(sf::e4m3(byte(i)) * s);
+            } else {
+                const float s = *reinterpret_cast<const float*>(scale);
+                for (unsigned i = 0; i < 8U; ++i)
+                    out[i] = sf::bf16_encode(static_cast<float>(static_cast<std::int8_t>(byte(i))) * s);
+            }
+        } else {
+            const auto word = *reinterpret_cast<const std::uint32_t*>(code + col / 2U);
+            const auto nibble = [&](unsigned i) { return static_cast<unsigned>(word >> (4U * i)) & 15U; };
+            if constexpr (Form == kv::Form::int4_g16) {
+                using I4 = cache_shadow::Int4G16;
+                const auto s = cache_shadow::f16_decode(reinterpret_cast<const Bits*>(scale)[col / group]);
+                for (unsigned i = 0; i < 8U; ++i) out[i] = sf::bf16_encode(I4::decode(I4::widen(nibble(i)), s));
+            } else {
+                const float block = sf::e4m3(scale[col / group]);
+                const float outer_scale = reinterpret_cast<const float*>(row + outer_offset())[head];
+                for (unsigned i = 0; i < 8U; ++i)
+                    out[i] = sf::bf16_encode((sf::e2m1(static_cast<std::uint8_t>(nibble(i))) * block) * outer_scale);
+            }
+        }
+    }
 };
 
 // Decode one 16-byte BF16 load cooperatively with the consumer's existing
-// tile shape. CUDA and HIP supply their shared-memory vector types.
+// tile shape. CUDA and HIP supply their shared-memory vector types. Pieces on
+// an 8-column boundary take the one-word path (read8), others read per value.
 template <class Vector, kv::Form F>
 STRIX_KV_GROUPED_HD Vector read_piece(Row<F> layout, const std::uint8_t* row, unsigned head, unsigned col) {
     if constexpr (F == kv::Form::bf16) {
         return *reinterpret_cast<const Vector*>(layout.codes(row, head) + 2U * col);
     } else {
-        const auto pair = [&](unsigned i) {
-            return std::uint32_t{layout.read(row, head, col + i)} |
-                   std::uint32_t{layout.read(row, head, col + i + 1U)} << 16U;
-        };
+        typename Row<F>::Bits values[8]{};
+        if (col % 8U == 0U && layout.dim % 8U == 0U) {
+            layout.read8(row, head, col, values);
+        } else {
+            for (unsigned i = 0; i < 8U; ++i) values[i] = layout.read(row, head, col + i);
+        }
+        const auto pair = [&](unsigned i) { return std::uint32_t{values[i]} | std::uint32_t{values[i + 1U]} << 16U; };
         return Vector{pair(0U), pair(2U), pair(4U), pair(6U)};
     }
 }

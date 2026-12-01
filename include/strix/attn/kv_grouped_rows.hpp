@@ -191,7 +191,7 @@ struct Row {
                 const auto outer_scale = reinterpret_cast<const float*>(row + outer_offset())[head];
                 // Multiply the code by the block scale first. Combined scales
                 // can overflow even when a particular code decodes finitely.
-                return sf::bf16_encode((sf::e2m1(nibble) * sf::e4m3(scale[col / group])) * outer_scale);
+                return sf::bf16_encode((sf::e2m1(static_cast<std::uint8_t>(nibble)) * sf::e4m3(scale[col / group])) * outer_scale);
             }
         }
     }

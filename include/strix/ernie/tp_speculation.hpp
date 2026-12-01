@@ -61,11 +61,14 @@ public:
         if (!first) throw std::logic_error("ernie tp: the prompt runs as one call");
         if (lead_) throw std::logic_error("ernie tp: one request per slot");
         device_.reset();
+        const auto rows = static_cast<std::uint32_t>(prompt.size());
         // The drafter observes the prompt rows (its taps), so it starts before the prompt runs.
-        model_ready_ = model_requested_ && draft_.start && draft_.start(static_cast<std::uint32_t>(prompt.size()));
+        model_ready_ = model_requested_ && draft_.start && draft_.start(rows);
         live_ = model_ready_;
         const std::uint32_t id = device_.step(prompt, 0U);
-        target_ = std::make_unique<TpTarget<Device>>(device_, static_cast<std::uint32_t>(prompt.size()));
+        // Commit the captured prompt taps before the first proposal at this frontier, as on the layer-cut follower.
+        if (live_ && draft_.keep) draft_.keep(0U, rows);
+        target_ = std::make_unique<TpTarget<Device>>(device_, rows);
         lead_ = std::make_unique<spec::pair_round::PairVerifyLeader>(*target_, exchange_,
                                                                      [this] { return std::uint64_t{target_->position()}; });
         return id;

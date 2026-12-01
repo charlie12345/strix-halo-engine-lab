@@ -1105,8 +1105,8 @@ private:
 };
 
 // A slot owns a stable device table and commits backing memory in append-sized
-// batches. The upload callback copies a range to the table and completes that
-// copy before returning. Only the logical frontier exposes rows to attention.
+// batches. The upload callback takes a snapshot of the host directory before
+// returning and orders publication before its first device consumer.
 template <class Plan, template <class> class Buffer>
 class ResidentRowPages {
 public:
@@ -1123,8 +1123,8 @@ public:
             group.allocations.clear();
             group.mapped = 0U;
         }
+        std::ranges::fill(host_, std::uintptr_t{});
         mapped_through_page_ = 0U;
-        // Every used entry is republished before any read of the new slot.
     }
 
     void ensure(unsigned end) {
@@ -1142,17 +1142,17 @@ public:
                 checked_cache_bytes(last - state.mapped, group.block_bytes));
             auto allocation = std::make_unique<Buffer<std::uint8_t>>(bytes);
             auto* const base = allocation->span().data();
+            state.allocations.push_back(std::move(allocation));
             const auto count = last - state.mapped;
             const auto offset = group.directory_offset + state.mapped;
             const auto table = std::span(host_).subspan(offset, count);
             for (unsigned j = 0; j < count; ++j)
                 table[j] = reinterpret_cast<std::uintptr_t>(base + j * group.block_bytes);
-            // Retain the allocation if an upload reports a device error after
-            // submission. The next attempt publishes a new valid range.
-            state.allocations.push_back(std::move(allocation));
-            upload_(table, directory_.span().subspan(offset, count));
             state.mapped = last;
         }
+        // Keep all mapped blocks in place if publication fails. A retry can
+        // publish the same complete snapshot without reallocating those blocks.
+        upload_(host_, directory_.span());
         mapped_through_page_ = needed;
     }
 

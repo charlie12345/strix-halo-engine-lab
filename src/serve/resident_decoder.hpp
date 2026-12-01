@@ -5,6 +5,7 @@
 #endif
 #include "strix/serve/prefill_group_rows.hpp"
 #include "serve/resident_forward_programs.hpp"
+#include "strix/serve/resident_kv.hpp"
 #include "strix/weight/formats/microscaled_encode.hpp"
 #include "strix/engine_profile.hpp"
 
@@ -191,7 +192,7 @@ public:
                                              : max_rows_,
                   Model::kv_form(kv_form, kv_host_tail_rows, paged_kv),
                   kv_host_tail_rows, paged_kv ? Model::head_width : 0U, serve_ring_capacity(wide_serve_, kv_host_tail_rows)),
-          resident_draft_window_(resident_draft_window && !eager_kv() && cold_layers == 0U),
+          resident_draft_window_(resident_draft_window && kv_windows_supported() && cold_layers == 0U),
           weight_plan_(Model::read_weight_plan(checkpoint, storage, lowbit, narrow_experts, sp3_experts,
                                               cold_layers, tensor_formats, narrow_policy, affine_dir)),
           weight_storage_(weight_plan_),
@@ -240,7 +241,7 @@ public:
         }
 #endif
 #if !defined(__HIPCC__)
-        if (eager_kv()) cohort_policy_.enabled = false;
+        if (!replayable_kv()) cohort_policy_.enabled = false;
 #endif
         cohort_context_ = max_positions;
         allocate_slots(1U);
@@ -468,14 +469,17 @@ public:
     void allocate_slots(unsigned slots) {
         if (slots == 0U || slots > slot_capacity_) throw std::invalid_argument("invalid resident slot count");
         slots_.reserve(slots);
-        typename Slot::PageUpload upload;
-        if (layout_.paged()) {
-            upload = [this](std::span<const std::uintptr_t> host, std::span<std::uintptr_t> device) {
-                device::native::copy(device.data(), host.data(), host.size_bytes(), device::native::host_to_device, stream_.get());
-                device::native::synchronize(stream_.get());
-            };
+        while (slots_.size() < slots) {
+            typename Slot::PageUpload upload;
+            if (layout_.paged()) {
+                auto staging = std::make_shared<ResidentUpload<std::uintptr_t>>(layout_.page_entries(), stream_.get());
+                upload = [staging = std::move(staging)](std::span<const std::uintptr_t> host,
+                                                       std::span<std::uintptr_t> device) {
+                    staging->publish(host, device.data());
+                };
+            }
+            slots_.push_back(std::make_unique<Slot>(layout_, std::move(upload)));
         }
-        while (slots_.size() < slots) slots_.push_back(std::make_unique<Slot>(layout_, upload));
         while (cohort_tap_rows_ != 0U && slot_draft_taps_.size() + 1U < slots_.size())
             slot_draft_taps_.push_back(std::make_unique<device::native::Buffer<std::uint16_t>>(
                 TapPlan::elements(cohort_tap_rows_)));
@@ -872,7 +876,7 @@ public:
     }
     void set_co_forward(bool enabled) {
         co_forward_enabled_ = enabled && served_cli_route_ &&
-            decode_rows_ > 1U && prefill_rows_ > 1U && !eager_kv() && !lowbit_timing_ && !backend_.integer_prefill() &&
+            decode_rows_ > 1U && prefill_rows_ > 1U && kv_windows_supported() && !lowbit_timing_ && !backend_.integer_prefill() &&
             !backend_.lowbit_applies(ResidentAppendKind::decode, 1U) &&
             !backend_.lowbit_applies(ResidentAppendKind::prefill, prefill_rows_);
         co_forward_decode_first_ = co_forward_enabled_ && serve::unified_token_budget_enabled();
@@ -1208,7 +1212,7 @@ public:
     // proves every stage of the captured window equal to
     // the eager verify pass for the EXACT levers; the owner (the CUDA CLI) turns them on for that profile. Off, every
     // staged verify window runs eagerly.
-    void set_window_programs(bool enabled) noexcept { window_programs_ = enabled && !eager_kv(); }
+    void set_window_programs(bool enabled) noexcept { window_programs_ = enabled && kv_windows_supported(); }
     [[nodiscard]] bool window_programs() const noexcept { return window_programs_; }
     // Capture the verify window program of every width 2..max_verify_rows() before the first request (load time, slot 0
     // empty): the first window of a width otherwise captures inside the timed decode (+18..+28 ms per width on the RTX
@@ -1811,7 +1815,7 @@ public:
     bool set_combine_image(bool selected) { return backend_.set_combine_image(selected); }
     // Resolved projected-bias attention lever; set once after construction.
     void set_attention_projected_bias(bool enabled) {
-        backend_.set_attention_projected_bias(enabled && !eager_kv());
+        backend_.set_attention_projected_bias(enabled && !layout_.paged() && kv_windows_supported());
     }
     // Resolved verify rows level; set once after construction, before any append.
     // Admitted on HIP when verify windows of two or more rows exist: a window's score rows take the pitched rows head
@@ -1891,16 +1895,17 @@ private:
     friend class spec::ResidentDFlashTarget<ResidentDecoder>;
     friend class spec::ResidentDSparkTarget<ResidentDecoder>;
 
-    [[nodiscard]] bool eager_kv() const {
-        return layout_.paged() || layout_.kv_form() != kv::Form::bf16 || layout_.host_kv_elements_per_plane() != 0U;
+    [[nodiscard]] bool kv_windows_supported() const {
+        return resident_kv_windows_supported(layout_.kv_form(), layout_.paged(),
+                                             layout_.host_kv_elements_per_plane() != 0U);
     }
 
     [[nodiscard]] bool replayable_kv() const {
 #if defined(__HIPCC__)
-        return layout_.kv_form() == kv::Form::bf16 && layout_.host_kv_elements_per_plane() == 0U;
-#else
-        return !eager_kv();
+        // OFF retains the incumbent BF16 paged single-step and cohort replay.
+        if (layout_.kv_form() == kv::Form::bf16 && layout_.host_kv_elements_per_plane() == 0U) return true;
 #endif
+        return kv_windows_supported();
     }
 
 #if defined(__HIPCC__)
@@ -1931,6 +1936,11 @@ private:
                 entry(kResidentLaneDraftTaps, taps.data(), static_cast<unsigned>(taps.size() / TapPlan::width));
             // The slot's convolution tape (staged windows of a mixed step record their inputs there); 0 = none bound.
             if (const auto* tape = slots_[slot]->convolution_tape_data()) entry(kResidentLaneTape, tape, cohort_context_);
+        }
+        if (layout_.paged()) {
+            if (!slot_directory_upload_) slot_directory_upload_.emplace(slot_directory_.span().size(), stream_.get());
+            slot_directory_upload_->publish(slot_directory_host_, slot_directory_.data());
+            return;
         }
         device::native::copy(slot_directory_.data(), slot_directory_host_.data(),
                        slot_directory_host_.size() * sizeof(state::SlotEntry), device::native::host_to_device, stream_.get());
@@ -3255,7 +3265,7 @@ private:
                                                     [[maybe_unused]] ResidentAppendKind kind,
                                                     bool resident = false) const {
         if (!mixed_graphs_enabled_ || !backend_.programs().cohort_step_graphs() ||
-            lanes.size() < 2U || slot_directory_.span().empty() || eager_kv()) return 0U;
+            lanes.size() < 2U || slot_directory_.span().empty() || !kv_windows_supported()) return 0U;
         static const bool pad_depth = serve::dynamic_draft_depth_enabled();
         if (!resident && pad_depth && cohort_policy_.widths == exec::CohortWidths::classes) {
             auto capacity = mixed_verify_rows_;
@@ -3526,6 +3536,7 @@ private:
 #else
     device::native::Buffer<state::SlotEntry> slot_directory_{std::size_t{kResidentLaneStates} * slot_capacity_};
 #endif
+    std::optional<ResidentUpload<state::SlotEntry>> slot_directory_upload_;
     std::vector<exec::CohortLane> cohort_lanes_;
     serve::CohortVerifyWork decode_slot_work_{};
     exec::CohortProgramPolicy cohort_policy_{exec::resolve_cohort_programs(backend_.packed_decode())};

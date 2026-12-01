@@ -477,15 +477,27 @@ void paged_resident_slots() {
               plan.device_kv_bytes() == plan.page_entries() * sizeof(std::uintptr_t) +
                   (2U * 768U + 256U) * row_bytes * 2U, "page geometry charges every visit and plane");
 
-        std::size_t uploaded = 0U;
+        unsigned uploads = 0U;
+        bool fail_upload = false;
+        std::vector<std::uintptr_t> failed_snapshot;
         Slot slot(plan, [&](std::span<const std::uintptr_t> host, std::span<std::uintptr_t> device) {
-            uploaded += host.size();
+            ++uploads;
+            check(host.size() == plan.page_entries() && host.size() == device.size(),
+                  "one publication covers all geometries");
             std::ranges::copy(host, device.begin());
+            if (fail_upload) {
+                failed_snapshot.assign(host.begin(), host.end());
+                throw std::runtime_error("injected paged publication failure");
+            }
+            if (!failed_snapshot.empty()) {
+                check(std::ranges::equal(host, failed_snapshot), "publication retry reuses mapped pointers");
+                failed_snapshot.clear();
+            }
         });
         const auto reset = [&] { slot.reset([](std::span<float> h) { std::ranges::fill(h, 0.0F); }); };
         reset();
         auto& state = slot.state();
-        check(slot.planes().keys.empty() && uploaded == 0U, "empty paged slot has no payload");
+        check(slot.planes().keys.empty() && uploads == 0U, "empty paged slot has no payload");
         std::vector<float> history(plan.convolution_elements());
         std::vector<std::uint16_t> backup(plan.kv_checkpoint_elements());
         TestAppendBackend backend;
@@ -503,10 +515,21 @@ void paged_resident_slots() {
                 }
             }, [] {}, nullptr, staged);
         };
-        append(0U, 128U, false);
-        check(uploaded == 2U, "one device block for each geometry on first append");
+        append(0U, 1U, false);
+        append(1U, 127U, false);
+        check(uploads == 1U, "first append publishes once and a same-page append does not publish");
+        fail_upload = true;
+        bool failed = false;
+        try {
+            append(128U, 128U, false);
+        } catch (const std::runtime_error&) {
+            failed = true;
+        }
+        check(failed && uploads == 2U && state.committed() == 128U, "failed publication keeps the frontier");
+        fail_upload = false;
         append(128U, 128U, false);
-        check(uploaded == 4U, "grows only at a page boundary");
+        check(uploads == 3U, "one complete publication retries the boundary");
+
         const auto dense = state.visit(0U).kv;
         const auto ring = state.visit(1U).kv;
         const auto second = state.visit(2U).kv;
@@ -514,7 +537,7 @@ void paged_resident_slots() {
                   dense.pages.key_offset != second.pages.key_offset, "visits share only compatible block tables");
         const auto previous = *ring.pages.row(127U, true, row_bytes);
         append(256U, 128U, true);
-        check(state.committed() == 256U && uploaded == 5U && *ring.pages.row(127U, true, row_bytes) != previous,
+        check(state.committed() == 256U && uploads == 4U && *ring.pages.row(127U, true, row_bytes) != previous,
               "staged append grows dense pages but wraps the existing ring");
         state.commit_staged(backend, 0U, [](unsigned) {});
         check(state.committed() == 256U && *ring.pages.row(127U, true, row_bytes) == previous,
@@ -526,7 +549,13 @@ void paged_resident_slots() {
         reset();
         check(slot.state().committed() == 0U, "slot reset discards the frontier");
         append(0U, 1U, false);
-        check(uploaded == 7U && slot.state().committed() == 1U, "new generation publishes its own blocks");
+        check(uploads == 5U && slot.state().committed() == 1U, "new generation publishes its own blocks");
+        for (const auto& group : plan.page_groups()) {
+            const auto directory = slot.planes().page_table + group.directory_offset;
+            check(directory[0] != 0U && std::ranges::all_of(
+                std::span(directory + 1U, group.blocks() - 1U), [](auto address) { return address == 0U; }),
+                "republication clears unallocated entries of the previous generation");
+        }
     }
 }
 

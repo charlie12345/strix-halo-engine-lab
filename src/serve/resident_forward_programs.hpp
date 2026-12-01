@@ -64,7 +64,7 @@ public:
     template <class Group>
     void prepare_paged_attention(std::span<const Group> groups, ResidentAppendKind kind, bool one_row_body,
                                  unsigned rows, unsigned capacity) {
-        if (groups.empty() || !groups.front().state->plan().paged() || capture_position() || cohort_graphs_.capturing()
+        if (groups.empty() || !groups.front().state->plan().paged() || capture_position() || cohort_capturing()
 #if !defined(__HIPCC__)
             || cohort_lanes_
 #endif

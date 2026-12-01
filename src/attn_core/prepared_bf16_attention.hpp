@@ -4,6 +4,7 @@
 #include "strix/hip/legacy_launch.hpp"
 #include "dense_flash_prefill.hpp"
 #include "attn_core/paged_prepared_kv.hpp"
+#include "strix/attn/paged_step_lanes.hpp"
 #include "masks.hpp"
 #include "prepared_bf16_lanes_plan.hpp"
 #include "prepared_gqa_attention.hpp"
@@ -281,6 +282,7 @@ struct PreparedPagedRowPolicy : Base {
     struct Args : Base::Args {
         attn::kv_grouped_rows::Pages pages;
     };
+    static constexpr auto kv_form = F;
     static constexpr bool kKvStoreCanSkip = F != kv::Form::bf16;
 
     __host__ __device__ static bool valid(const Args& a) {
@@ -361,7 +363,7 @@ hipError_t append_prepared_paged_rows(unsigned kv_heads, unsigned window, unsign
                 if (status != hipSuccess) return status;
                 return launch_prepared_bf16<Policy>(args, stream, workspace, splits);
             }
-            if constexpr (F == kv::Form::bf16 && !DenseProjectedBias<Base>) {
+            if constexpr (!DenseProjectedBias<Base>) {
                 const unsigned bound = window == 0U ? cache.slots : std::min(window, cache.slots);
                 const unsigned max_splits = small_row_key_splits(bound - 1U, 1U, window);
                 if (!can_launch_prepared_bf16<Policy>(args, workspace.size(), max_splits))
@@ -443,16 +445,14 @@ struct PreparedPagedLaneTable {
 struct PreparedPagedStepLanes {
     state::LaneView view;
     state::LanePlane table;
-    std::size_t key_offset, value_offset;
+    attn::kv_grouped_rows::Pages geometry;
     unsigned cache_slots;
     bool wrapped;
     unsigned first_lane = 0U;
 
     __device__ bool writes(unsigned index) const { return state::lane_writes(view, first_lane + index); }
     __device__ attn::kv_grouped_rows::Lane operator[](unsigned index) const {
-        const unsigned lane = first_lane + index;
-        return {{state::lane_plane<const std::uintptr_t>(view, table, lane), key_offset, value_offset},
-                state::lane_position(view, lane)};
+        return attn::PagedStepLanes{view, table, geometry, first_lane, 0U}[index];
     }
 
     template <class Policy>
@@ -476,6 +476,17 @@ template <class Policy, class Lanes = PreparedBf16LaneTable>
 __global__ __launch_bounds__(Policy::Shape::threads) __attribute__((amdgpu_waves_per_eu(waves_per_eu<Policy>())))
 void flash_lanes(PreparedBf16Args base, Lanes table, float* ws, std::size_t lane_ws) {
     const unsigned index = blockIdx.x;
+    if constexpr (std::is_same_v<Lanes, PreparedPagedStepLanes>) {
+        if (!table.writes(index)) {
+            if (blockIdx.y == 0U && blockIdx.z == 0U) {
+                constexpr unsigned width = Policy::Shape::group * Policy::Shape::dim;
+                auto* out = base.output + std::size_t{index} * base.kv_heads * width;
+                for (unsigned col = threadIdx.x; col < base.kv_heads * width; col += blockDim.x)
+                    out[col] = 0.0F;
+            }
+            return;
+        }
+    }
     const auto a = prepared_lane_args<Policy>(base, table, index);
     const unsigned splits = lane_key_splits(a.first_position, a.window);
     if (blockIdx.z >= splits) return;
@@ -486,6 +497,9 @@ template <class Policy, class Lanes = PreparedBf16LaneTable>
 __global__ __launch_bounds__(Policy::Shape::dim / 4U)
 void combine_lanes(PreparedBf16Args base, Lanes table, const float* ws, std::size_t lane_ws) {
     const unsigned index = blockIdx.x;
+    if constexpr (std::is_same_v<Lanes, PreparedPagedStepLanes>) {
+        if (!table.writes(index)) return;
+    }
     const auto a = prepared_lane_args<Policy>(base, table, index);
     const unsigned splits = lane_key_splits(a.first_position, a.window);
     if (splits <= 1U) return;
@@ -661,7 +675,9 @@ hipError_t append_prepared_bf16_step_lanes(unsigned kv_heads, unsigned window, u
             if constexpr (std::is_same_v<Lanes, PreparedPagedStepLanes>) {
                 const paged_kv::Append store{{}, image.keys, image.values, 0U, count, kv_heads, dim,
                                              lanes.cache_slots, lanes.wrapped, failure};
-                return paged_kv::enqueue_bf16(store, lanes, begin, count, stream);
+                return paged_kv::enqueue_lanes<Policy::kv_form>(store,
+                    attn::PagedStepLanes{lanes.view, lanes.table, lanes.geometry, begin, count},
+                    stream);
             } else {
                 constexpr unsigned kBlock = 128U;
                 cache_rows::store_lanes_kernel<kBlock><<<dim3(count, 2U), dim3(kBlock), 0, stream>>>(
@@ -682,6 +698,17 @@ hipError_t append_prepared_bf16_step_lanes(unsigned kv_heads, unsigned window, u
         }
     }
     return hipSuccess;
+}
+
+template <class Base>
+hipError_t append_prepared_paged_step_lanes(unsigned kv_heads, unsigned window, unsigned relative_extent,
+                                           const PreparedGqaAttentionRows& image, PreparedPagedStepLanes lanes,
+                                           kv::Form form, const std::uint16_t* zero_padding, unsigned* failure,
+                                           hipStream_t stream, std::span<float> workspace, unsigned eager_splits = 0U) {
+    return attn::kv_grouped_rows::dispatch(form, [&]<kv::Form F>() {
+        return append_prepared_bf16_step_lanes<PreparedPagedRowPolicy<Base, F>>(
+            kv_heads, window, relative_extent, image, lanes, zero_padding, failure, stream, workspace, eager_splits);
+    }, hipErrorNotSupported);
 }
 
 // append_prepared_bf16 for a projected-bias policy: prefill rows with one split (no key-split workspace, no

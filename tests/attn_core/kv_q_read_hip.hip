@@ -104,64 +104,66 @@ bool prepared_row_pages(strix::kv::Form form, bool bench, unsigned slots = 512U)
         reference(image(first + row, 1U, row, b.get()));
     Runtime::synchronize();
     if (*failure.get() != 0U || std::memcmp(a.get(), b.get(), decode_rows * width * sizeof(float)) != 0) return false;
-    if (form == strix::kv::Form::bf16 && slots == 512U) {
-        using Paged = dense::PreparedPagedRowPolicy<PreparedPolicy, strix::kv::Form::bf16>;
-        kv_q_cases::Buffer<Runtime, unsigned> descriptor(6U);
+    if (!bench && slots == 512U &&
+        (form == strix::kv::Form::bf16 || form == strix::kv::Form::nvfp4_g16_row)) {
+        kv_q_cases::Buffer<Runtime, unsigned> descriptor(9U);
         auto* const pos = descriptor.get();
-        auto* const slot = pos + 2U;
-        auto* const writes = slot + 2U;
+        auto* const slot = pos + 3U;
+        auto* const writes = slot + 3U;
         slot[0] = slot[1] = 0U;
         writes[0] = writes[1] = strix::state::kLaneWrites;
+        pos[2] = slot[2] = UINT32_MAX;
+        writes[2] = 0U;
         kv_q_cases::Buffer<Runtime, strix::state::SlotEntry> entry(2U);
         entry.get()[0] = {reinterpret_cast<std::uintptr_t>(batch_table.get()), 0U, 0U, blocks, 0U};
         entry.get()[1] = {reinterpret_cast<std::uintptr_t>(solo_table.get()), 0U, 0U, blocks, 0U};
-        const dense::PreparedPagedStepLanes step{{pos, slot, writes, entry.get(), 1U, 2U, 2U},
-            {0U, 0U}, batch_pages.key_offset, batch_pages.value_offset, slots, true};
-        const unsigned frontier = first + decode_rows;
+        const dense::PreparedPagedStepLanes step{{pos, slot, writes, entry.get(), 1U, 2U, 3U},
+            {0U, 0U}, batch_pages, slots, true};
         const auto copy_slot = [&](unsigned index) {
             for (const bool value : {false, true})
                 std::memcpy(solo_pages.row(index, value, stride), batch_pages.row(index, value, stride), stride);
         };
+        for (unsigned index = 0U; index < slots; ++index) copy_slot(index);
         bool identical = true;
         for (const bool cohort : {false, true}) {
-            if (cohort) {
-                for (unsigned index = 0U; index < slots; ++index) copy_slot(index);
-            }
             hipStream_t stream{};
             hipGraph_t graph{};
             hipGraphExec_t executable{};
             Runtime::check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
             Runtime::check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal));
             const unsigned count = cohort ? 2U : 1U;
-            const auto prepared = image(frontier, count, 0U, a.get());
+            const auto prepared = image(first, cohort ? 3U : 1U, 0U, a.get());
             if (cohort) {
-                Runtime::check(dense::append_prepared_bf16_step_lanes<Paged>(1U, window, extent, prepared, step,
-                    zero.get(), failure.get(), stream, workspace));
+                Runtime::check(dense::append_prepared_paged_step_lanes<PreparedPolicy>(1U, window, extent,
+                    prepared, step, form, zero.get(), failure.get(), stream, workspace));
             } else {
                 Runtime::check(dense::append_prepared_paged_rows<PreparedPolicy, true>(1U, window, extent,
                     prepared, cache, batch_pages, form, failure.get(), stream, workspace,
-                    dense::lane_key_splits(frontier, window), pos));
+                    dense::lane_key_splits(first, window), pos));
             }
             Runtime::check(hipStreamEndCapture(stream, &graph));
             Runtime::check(hipGraphInstantiate(&executable, graph, nullptr, nullptr, 0U));
             for (unsigned repeat = 0U; repeat < 2U; ++repeat) {
-                pos[0] = frontier + (cohort ? 2U : 0U) + repeat * count;
-                pos[1] = pos[0] + 1U;
+                const unsigned at = first + repeat * grouped::page_rows;
+                pos[0] = at;
+                pos[1] = at + 1U;
                 slot[0] = slot[1] = cohort ? repeat : 0U;
+                const auto eager_pages = slot[0] == 0U ? solo_pages : batch_pages;
+                std::fill_n(a.get() + 2U * width, width, -99.0F);
                 Runtime::check(hipGraphLaunch(executable, stream));
                 Runtime::check(hipStreamSynchronize(stream));
-                for (unsigned row = 0U; row < count; ++row) reference(image(pos[row], 1U, row, b.get()));
+                for (unsigned row = 0U; row < count; ++row)
+                    append(image(at + row, 1U, row, b.get()), eager_pages);
                 Runtime::synchronize();
                 identical = identical && *failure.get() == 0U &&
                     std::memcmp(a.get(), b.get(), count * width * sizeof(float)) == 0;
-                const auto pages = slot[0] == 0U ? batch_pages : solo_pages;
-                for (unsigned row = 0U; row < count; ++row) {
-                    const unsigned index = pos[row] % slots;
-                    identical = identical && std::memcmp(pages.row(index, false, stride), cache.keys + index * 128U,
-                        stride) == 0 && std::memcmp(pages.row(index, true, stride), cache.values + index * 128U,
-                        stride) == 0;
-                    if (cohort && repeat == 0U) copy_slot(index);
-                }
+                if (cohort)
+                    identical = identical && std::all_of(a.get() + 2U * width, a.get() + 3U * width,
+                                                         [](float value) { return value == 0.0F; });
+                for (unsigned row = 0U; row < slots; ++row)
+                    for (const bool value : {false, true})
+                        identical = identical && std::memcmp(batch_pages.row(row, value, stride),
+                            solo_pages.row(row, value, stride), stride) == 0;
             }
             Runtime::check(hipGraphExecDestroy(executable));
             Runtime::check(hipGraphDestroy(graph));

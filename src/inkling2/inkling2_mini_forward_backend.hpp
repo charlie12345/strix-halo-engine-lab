@@ -994,7 +994,7 @@ private:
         const auto admit = [&](const MiniResidentAttentionGroup& group, std::size_t base) {
             const auto attention = image_of(group, base);
             if (group.state.kv.pages) {
-                const bool replay = group.state.kv.form == kv::Form::bf16 && (indirect || (step && device_position));
+                const bool replay = indirect || (step && device_position);
                 if ((!replay && !host_attention_positions()) || !valid_mini_hip_attention_rows(visit, attention))
                     check(hipErrorInvalidValue);
                 return;
@@ -1076,7 +1076,6 @@ private:
                 packed.count = rows;
                 const auto& kv = lanes.front().state.kv;
                 if (kv.pages) {
-                    using Policy = dense::PreparedPagedRowPolicy<detail::MiniHipAttentionPolicy, strix::kv::Form::bf16>;
                     const unsigned window = mini_prepared_gqa_window(visit);
                     unsigned eager_splits = 0U;
                     if (host_attention_positions()) {
@@ -1085,11 +1084,11 @@ private:
                             eager_splits = std::max(eager_splits, dense::lane_key_splits(last, window));
                         }
                     }
-                    check(dense::append_prepared_bf16_step_lanes<Policy>(
+                    check(dense::append_prepared_paged_step_lanes<detail::MiniHipAttentionPolicy>(
                         kKvHeads, window, kRelativeExtent, packed,
                         dense::PreparedPagedStepLanes{indirect->lanes, indirect->plane(kResidentLaneKeys, kv.pages.blocks),
-                            kv.pages.key_offset, kv.pages.value_offset, kv.slots, kv.wrapped},
-                        zero_padding_.data(), failure, stream_, attention_partials_.span(), eager_splits));
+                            kv.pages, kv.slots, kv.wrapped},
+                        kv.form, zero_padding_.data(), failure, stream_, attention_partials_.span(), eager_splits));
                     return;
                 }
                 check(attn_core::dense::append_prepared_bf16_step_lanes<detail::MiniHipAttentionPolicy>(
@@ -1164,26 +1163,19 @@ private:
         // independent of the other lanes). Multi-row windows and device-position steps keep the
         // per-window launch.
         const auto launch_visits = [&](std::span<const MiniResidentAttentionGroup> lanes) {
-            if (programs_.active_window_lanes()) {
-                // Captured verify window: its rows are lanes of one sequence (all stored, then each attends up to its
-                // own position), resolved on the device: the bind_lane / flash_body of the eager host-lane launch
-                // below, so every row keeps its bits while the graph replays at any position.
+            const auto* replay = programs_.active_window_lanes() ? programs_.active_window_lanes() : cohort;
+            if (replay) {
                 auto packed = image_of(lanes.front(), 0U);
                 packed.count = rows;
                 const auto& kv = lanes.front().state.kv;
-                const cuda_core::PreparedBf16StepLanes step_lanes{programs_.active_window_lanes()->lanes,
-                    programs_.active_window_lanes()->plane(kResidentLaneKeys, kv.keys), programs_.active_window_lanes()->plane(kResidentLaneValues, kv.values),
-                    kv.slots, kv.wrapped ? 1U : 0U};
-                check(enqueue_mini_cuda_attention_step_lanes(visit, packed, step_lanes, stream_, failure));
-                return;
-            }
-            if (cohort) {
-                // Lane mode: lane 0's visit caches give the plane offsets; the device resolves every lane.
-                auto packed = image_of(lanes.front(), 0U);
-                packed.count = rows;
-                const auto& kv = lanes.front().state.kv;
-                const cuda_core::PreparedBf16StepLanes step_lanes{cohort->lanes, cohort->plane(kResidentLaneKeys, kv.keys),
-                    cohort->plane(kResidentLaneValues, kv.values), kv.slots, kv.wrapped ? 1U : 0U};
+                if (kv.pages) {
+                    const attn::PagedStepLanes page_lanes{replay->lanes, replay->plane(kResidentLaneKeys, kv.pages.blocks),
+                        kv.pages, 0U, rows};
+                    check(enqueue_mini_cuda_paged_step_lanes(visit, packed, kv, page_lanes, stream_, failure));
+                    return;
+                }
+                const cuda_core::PreparedBf16StepLanes step_lanes{replay->lanes, replay->plane(kResidentLaneKeys, kv.keys),
+                    replay->plane(kResidentLaneValues, kv.values), kv.slots, kv.wrapped ? 1U : 0U};
                 check(enqueue_mini_cuda_attention_step_lanes(visit, packed, step_lanes, stream_, failure));
                 return;
             }

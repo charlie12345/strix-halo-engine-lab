@@ -255,7 +255,7 @@ cudaError_t append_attention_prepared_paged(const AttentionDims& dims, const Pre
                                            const float* q, const float* k, const float* v,
                                            attn::kv_grouped_rows::Pages pages, kv::Form form,
                                            std::uint32_t first, std::uint32_t rows, float* out,
-                                           cudaStream_t stream, unsigned* failure);
+                                           cudaStream_t stream, unsigned* failure, const std::uint32_t* device_position = nullptr);
 
 // DECODE schedule of the prepared D128 GQA binding (FAST class, NOT bitwise equal to attention_prefill_prepared_bf16):
 // one row at the DEVICE position *device_position, same operands, mask, relative bias and sink as the prepared flash.

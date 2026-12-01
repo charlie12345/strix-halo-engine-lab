@@ -1,6 +1,6 @@
 #include "cuda/core/lowprec/kv_q_pack.cuh"
 #include "cuda/core/lowprec/kv_q_read.cuh"
-#include "strix/cuda_core/attention.hpp"
+#include "strix/cuda_core/attention_step_lanes.hpp"
 
 #include <algorithm>
 #include <array>
@@ -323,6 +323,72 @@ void prepared_row_pages(kv::Form form, cudaStream_t stream, bool bench = false) 
                     std::memcmp(batch_pages.row(row, true, stride), linear_values.data + row * kv_width, stride) == 0,
                     "physical page permutation changed BF16 cache bits");
         }
+    }
+    if (!bench && (form == kv::Form::bf16 || form == kv::Form::nvfp4_g16_row)) {
+        // Start both arms with identical live storage and distinct page order.
+        for (unsigned row = 0U; row < slots; ++row)
+            for (const bool value : {false, true})
+                std::memcpy(solo_pages.row(row, value, stride), batch_pages.row(row, value, stride), stride);
+        Managed<strix::state::SlotEntry> directory(2U);
+        directory.data[0] = {reinterpret_cast<std::uintptr_t>(batch_table.data), 0U, 0U, slots, 0U};
+        directory.data[1] = {reinterpret_cast<std::uintptr_t>(solo_table.data), 0U, 0U, slots, 0U};
+        Managed<unsigned> positions(3U), slot_ids(3U), valid(3U);
+        const auto capture = [&](auto work) {
+            check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+            work();
+            cudaGraph_t graph{};
+            check(cudaStreamEndCapture(stream, &graph));
+            cudaGraphExec_t executable{};
+            check(cudaGraphInstantiate(&executable, graph, 0U));
+            check(cudaGraphDestroy(graph));
+            return executable;
+        };
+        const auto compare = [&](unsigned count) {
+            check(cudaStreamSynchronize(stream));
+            require(*failed.data == 0U, "prepared paged replay failed");
+            require(std::memcmp(batch_out.data, solo_out.data, count * width * sizeof(float)) == 0,
+                    "prepared paged replay changed output bits");
+            for (unsigned row = 0U; row < slots; ++row)
+                for (const bool value : {false, true})
+                    require(std::memcmp(batch_pages.row(row, value, stride), solo_pages.row(row, value, stride),
+                                        stride) == 0, "prepared paged replay changed cache bytes");
+        };
+        const auto single = capture([&] {
+            check(core::append_attention_prepared_paged(dims, policy(0U), q.data, k.data, v.data,
+                batch_pages, form, 0U, 1U, batch_out.data, stream, failed.data, positions.data));
+        });
+        constexpr unsigned single_position = first_decode + 1U;
+        *positions.data = single_position;
+        check(cudaGraphLaunch(single, stream));
+        append(solo_pages, single_position, 1U, 0U, solo_out.data);
+        compare(1U);
+        check(cudaGraphExecDestroy(single));
+
+        const strix::attn::PagedStepLanes replay{
+            {positions.data, slot_ids.data, valid.data, directory.data, 1U, 2U, 3U},
+            {0U, 0U}, batch_pages, 0U, 3U};
+        const auto batched = capture([&] {
+            check(core::append_attention_prepared_paged_step_lanes(dims, policy(0U), images, replay, form,
+                                                                   stream, failed.data));
+        });
+        valid.data[0] = valid.data[1] = strix::state::kLaneWrites;
+        valid.data[2] = 0U;
+        positions.data[2] = slot_ids.data[2] = UINT32_MAX;
+        for (unsigned slot = 0U; slot < 2U; ++slot) {
+            const unsigned position = first_decode + slot * grouped::page_rows;
+            positions.data[0] = position;
+            positions.data[1] = position + 1U;
+            slot_ids.data[0] = slot_ids.data[1] = slot;
+            std::fill_n(batch_out.data + 2U * width, width, -99.0F);
+            const auto reference = slot == 0U ? solo_pages : batch_pages;
+            check(cudaGraphLaunch(batched, stream));
+            append(reference, position, 1U, 0U, solo_out.data);
+            append(reference, position + 1U, 1U, 1U, solo_out.data);
+            compare(2U);
+            require(std::all_of(batch_out.data + 2U * width, batch_out.data + 3U * width,
+                                [](float value) { return value == 0.0F; }), "padding read an invalid paged slot");
+        }
+        check(cudaGraphExecDestroy(batched));
     }
     const auto name = kv::name(form);
     std::printf("prepared paged %.*s prefill and %u-row ring wrap OK\n",

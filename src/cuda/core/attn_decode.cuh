@@ -1,6 +1,7 @@
 #pragma once
 
 #include "attn_core/decode_plan.hpp"
+#include "strix/attn/paged_step_lanes.hpp"
 #include "strix/cuda_core/attention.hpp"
 
 #include <cuda_bf16.h>
@@ -85,8 +86,12 @@ bool can_launch_prepared_flash_geometry(const AttentionDims& dims, const Prepare
 
 cudaError_t flash_prepared_paged_rows(const AttentionDims& dims, const PreparedBf16Flash& prepared, const float* q,
                                       attn::kv_grouped_rows::Pages pages, kv::Form form, std::uint32_t first,
-                                      std::uint32_t rows, float* out, const unsigned* failure, cudaStream_t stream);
+                                      std::uint32_t rows, float* out, const unsigned* failure, cudaStream_t stream,
+                                      const std::uint32_t* device_position);
 
+cudaError_t flash_prepared_paged_lanes(const AttentionDims& dims, const PreparedBf16Flash& shape,
+                                       const PreparedBf16LaneImages& images, const attn::PagedStepLanes& block,
+                                       kv::Form form, const unsigned* failure, cudaStream_t stream);
 cudaError_t flash_prepared_paged_lanes(const AttentionDims& dims, const PreparedBf16Flash& shape,
                                        const PreparedBf16LaneImages& images,
                                        const attn::kv_grouped_rows::LaneBlock& block, kv::Form form,

@@ -24,9 +24,11 @@ struct AppendRows {
     rows::Pages pages;
     unsigned first;
     const std::uint32_t* device_position;
+    unsigned first_row;
+    unsigned count;
 
     __device__ rows::Lane operator[](unsigned index) const {
-        return {pages, device_position ? *device_position : first + index};
+        return {pages, (device_position ? *device_position : first) + index};
     }
 };
 
@@ -84,6 +86,9 @@ __global__ void store(Append a) {
 
 template <kv::Form Form, bool Write, class Lanes>
 __global__ void store_lanes(Append a, Lanes block) {
+    if constexpr (requires { block.writes(blockIdx.y); }) {
+        if (!block.writes(blockIdx.y)) return;
+    }
     store_row<Form, Write>(a, block.first_row + blockIdx.y, block[blockIdx.y]);
 }
 
@@ -114,14 +119,18 @@ Error enqueue_bf16(Append a, Lanes lanes, unsigned first_row, unsigned count, St
     return last_error();
 }
 
+template <kv::Form Form, class Lanes>
+Error enqueue_lanes(Append a, const Lanes& block, Stream stream);
+
 template <kv::Form Form>
 Error enqueue(Append a, Stream stream, const std::uint32_t* device_position = nullptr) {
     if (!valid(a)) return invalid;
+    if (device_position && a.count != 1U) return invalid;
     if constexpr (Form == kv::Form::bf16) {
-        if (device_position && a.count != 1U) return invalid;
-        return enqueue_bf16(a, AppendRows{a.pages, a.first, device_position}, 0U, a.count, stream);
+        return enqueue_bf16(a, AppendRows{a.pages, a.first, device_position, 0U, a.count}, 0U, a.count, stream);
     } else {
-        if (device_position) return invalid;
+        if (device_position)
+            return enqueue_lanes<Form>(a, AppendRows{a.pages, a.first, device_position, 0U, a.count}, stream);
         const dim3 grid(a.heads, a.count, 2U);
         store<Form, false><<<grid, 32U, 0U, stream>>>(a);
         if (const auto status = last_error(); status != success) return status;

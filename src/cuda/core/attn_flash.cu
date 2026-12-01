@@ -759,8 +759,10 @@ template <kv::Form F>
 __global__ void __launch_bounds__(256, 1)
 flash_paged_rows_kernel(AttentionDims d, PreparedBf16Flash prepared, const float* q,
                         attn::kv_grouped_rows::Pages pages, std::uint32_t first, std::uint32_t rows,
-                        float* out, std::uint32_t tiles, const unsigned* failure) {
+                        float* out, std::uint32_t tiles, const unsigned* failure,
+                        const std::uint32_t* device_position) {
     if (*failure != 0U) return;
+    if (device_position) first = *device_position;
     const FlashPagedRows<F> view{pages, d.max_positions, prepared.wrapped};
     flash_body<PadLayoutShape<128>, true, false, false, FlashPagedRows<F>>(
         d, q, {rows, d.heads, d.head_dim}, nullptr, {}, nullptr, nullptr,
@@ -772,9 +774,17 @@ __global__ void __launch_bounds__(256, 1)
 flash_paged_lanes_kernel(AttentionDims d, PreparedBf16Flash shape, PreparedBf16LaneImages images,
                          Lanes block, const unsigned* failure) {
     if (*failure != 0U) return;
-    const auto lane = block[blockIdx.y];
     const auto row = std::size_t{block.first_row} + blockIdx.y;
     const auto offset = row * d.heads * d.head_dim;
+    if constexpr (requires { block.writes(blockIdx.y); }) {
+        if (!block.writes(blockIdx.y)) {
+            const auto head_offset = offset + blockIdx.x * d.head_dim;
+            for (unsigned col = threadIdx.x; col < d.head_dim; col += blockDim.x)
+                images.out[head_offset + col] = 0.0F;
+            return;
+        }
+    }
+    const auto lane = block[blockIdx.y];
     if (images.relative_bias) shape.relative_bias = images.relative_bias + row * d.heads * shape.relative_extent;
     if (images.sinks) shape.sinks = images.sinks + row * d.heads;
     const FlashPagedRows<F> view{lane.pages, d.max_positions, shape.wrapped};
@@ -1066,14 +1076,15 @@ cudaError_t flash_prepared_kv_view(const AttentionDims& d, const PreparedBf16Fla
 
 cudaError_t flash_prepared_paged_rows(const AttentionDims& d, const PreparedBf16Flash& prepared, const float* q,
                                       attn::kv_grouped_rows::Pages pages, kv::Form form, std::uint32_t first,
-                                      std::uint32_t rows, float* out, const unsigned* failure, cudaStream_t stream) {
+                                      std::uint32_t rows, float* out, const unsigned* failure, cudaStream_t stream,
+                                      const std::uint32_t* device_position) {
     constexpr auto bytes = smem_bytes<PadLayoutShape<128>>();
     const auto tiles = (rows + QB - 1U) / QB;
     return attn::kv_grouped_rows::dispatch(form, [&]<kv::Form F>() {
         const auto kernel = flash_paged_rows_kernel<F>;
         const auto status = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
         if (status != cudaSuccess) return status;
-        kernel<<<tiles * d.heads, 256U, bytes, stream>>>(d, prepared, q, pages, first, rows, out, tiles, failure);
+        kernel<<<tiles * d.heads, 256U, bytes, stream>>>(d, prepared, q, pages, first, rows, out, tiles, failure, device_position);
         return cudaGetLastError();
     }, cudaErrorNotSupported);
 }
@@ -1103,6 +1114,12 @@ cudaError_t flash_prepared_paged_lanes(const AttentionDims& d, const PreparedBf1
                                        const PreparedBf16LaneImages& images,
                                        const attn::kv_grouped_rows::DeviceLaneBlock& block, kv::Form form,
                                        const unsigned* failure, cudaStream_t stream) {
+    return launch_paged_lanes(d, shape, images, block, form, failure, stream);
+}
+
+cudaError_t flash_prepared_paged_lanes(const AttentionDims& d, const PreparedBf16Flash& shape,
+                                       const PreparedBf16LaneImages& images, const attn::PagedStepLanes& block,
+                                       kv::Form form, const unsigned* failure, cudaStream_t stream) {
     return launch_paged_lanes(d, shape, images, block, form, failure, stream);
 }
 

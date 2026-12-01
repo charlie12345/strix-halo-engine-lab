@@ -12,6 +12,7 @@
 #include "strix/device/gate.hpp"
 #include "strix/serve/fixed_kv_cohort.hpp"
 #include "strix/serve/prefill_chunk_fallback.hpp"
+#include "strix/serve/resident_kv.hpp"
 #include "strix/serve/row_budget.hpp"
 #include "strix/spec/drafter_source.hpp"
 
@@ -161,8 +162,9 @@ inline MiniServeCohort make_mini_device_cohort(
             if (calibrated && weight_selection.per_request && !route)
                 throw std::runtime_error("request weight residency requires the admitted CLI prefill route");
             const bool wants_windows = opt.speculation && !spec_blocked;
-            const bool resident_draft = wants_windows && draft_taps && cold_layers == 0U &&
-                !opt.kv_paged && !opt.kv.changes_output() && opt.kv_host_tail_rows == 0U &&
+            const bool kv_windows = serve::resident_kv_windows_supported(mini_kv_form(opt.kv), opt.kv_paged,
+                                                                         opt.kv_host_tail_rows != 0U);
+            const bool resident_draft = wants_windows && draft_taps && cold_layers == 0U && kv_windows &&
                 exec::resident_draft_verify_requested(mini_resident_sampling_tier(opt.tier));
             const bool step_graphs = MiniForwardBackend::resolve_step_graphs() ||
                 (resident_draft && exec::resident_draft_verify_requested());
@@ -246,8 +248,7 @@ inline MiniServeCohort make_mini_device_cohort(
             // Verify window programs for the staged windows: the command line's rule (on by default,
             // STRIX_INKLING_WINDOW_PROGRAMS=0 turns them off) and its proven levers (identity fixture q52r: EXACT levers only), so a served window runs the command
             // line's window arithmetic and wall.
-            window_programs = cold_layers == 0U && windows && !integer.active() && !opt.kv_paged && !opt.kv.changes_output() &&
-                              opt.kv_host_tail_rows == 0U && mini_window_programs_requested();
+            window_programs = cold_layers == 0U && windows && !integer.active() && kv_windows && mini_window_programs_requested();
             // The fold the backend runs (levers), not the request: CUDA declines the default-on fold.
             if (window_programs && !mini_window_programs_proven(opt.combine_image, levers.prepared_round_fold,
                                                                 opt.experts_nvfp4, opt.controller_one_plane,

@@ -586,6 +586,36 @@ void test_mixed_sampling() {
     check(ops.ctx[0].size() == 3U && ops.ctx[1].size() == 3U, "mixed sampling and draft rollback commit independently");
 }
 
+void test_sampled_window_offsets() {
+    struct SamplingOps : FakeOps {
+        using FakeOps::FakeOps;
+        std::uint32_t sample(std::uint32_t row, strix::TokenSampler&, std::uint64_t) { return row; }
+        std::uint32_t sample_window_row(std::uint32_t row, strix::TokenSampler&, std::uint64_t position) {
+            check(position == row + 1U, "read the physical score row at the lane's output position");
+            return row + 7U;
+        }
+    } ops(2U);
+    auto backend = ds::make_ds41_cohort(ops, config(2U, 1U));
+    const Rows prompt{1U, 2U};
+    backend->prefill(0U, prompt, true);
+    const auto anchor0 = backend->prefill_top(0U);
+    backend->prefill(1U, prompt, true);
+    const auto anchor1 = backend->prefill_top(1U);
+    const std::array groups{sv::CohortGroup{0U, 2U, false}, sv::CohortGroup{1U, 2U, true}};
+    const std::array inputs{anchor0, 0U, anchor1, 0U};
+    std::array<std::uint32_t, 4> top{};
+    check(backend->reads_mixed_window_rows(), "the packed target exposes sampled draft windows");
+    backend->verify(groups, inputs, top);
+    strix::TokenSamplingPolicy policy;
+    policy.temperature = 0.6F;
+    strix::TokenSampler sampler(policy);
+    check(backend->sample_row(1U, 0U, sampler, 3U) == 9U, "sample an anchor after a different lane's draft window");
+    check(backend->sample_row(1U, 1U, sampler, 4U) == 10U, "sample the staged draft row at its packed offset");
+    const std::array keep{1U, 2U};
+    backend->commit(keep);
+    check(ops.ctx[0].size() == 3U && ops.ctx[1].size() == 4U, "independent commits for greedy and sampled windows");
+}
+
 #ifdef STRIX_DS41_TEST_PAIR
 void test_dspark_pair(unsigned requests, std::uint32_t ranks) {
     auto [lead, follow] = strix::dist::memory_pair();
@@ -636,6 +666,7 @@ int main() {
     test_dspark_binding();
     test_served_width_policy();
     test_mixed_sampling();
+    test_sampled_window_offsets();
 #ifdef STRIX_DS41_TEST_PAIR
     for (const auto requests : {1U, 2U, 4U, 8U, 16U}) {
         test_dspark_pair(requests, 2U);

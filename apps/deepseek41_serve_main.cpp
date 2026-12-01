@@ -4341,7 +4341,10 @@ struct CohortEngineOps {
     std::uint32_t sample(std::uint32_t row, strix::TokenSampler& sampler, std::uint64_t position) {
         auto* lead_sampler = rank == 0U ? &sampler : nullptr;
         if (!prefill_logits.empty()) return fwd.sample_prefill_token(prefill_logits.at(row), position, lead_sampler);
-        return fwd.sample_decode_token(sample_rows.at(row), position, lead_sampler);
+        return sample_window_row(sample_rows.at(row), sampler, position);
+    }
+    std::uint32_t sample_window_row(std::uint32_t row, strix::TokenSampler& sampler, std::uint64_t position) {
+        return fwd.sample_decode_token(row, position, rank == 0U ? &sampler : nullptr);
     }
 
     void reserve(std::uint32_t slot) {

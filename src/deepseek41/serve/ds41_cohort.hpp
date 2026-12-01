@@ -88,6 +88,24 @@ public:
         return ops_.sample(row, sampler, position);
     }
 
+    static constexpr bool stage_window_scores = requires(Ops& ops, TokenSampler& sampler) {
+        ops.sample_window_row(0U, sampler, 0U);
+    };
+
+    [[nodiscard]] bool mixed_slot_scores_supported() const noexcept { return stage_window_scores; }
+    std::uint32_t sample_slot_window_row(std::uint32_t slot, std::uint32_t offset,
+                                        TokenSampler& sampler, std::uint64_t position)
+        requires(stage_window_scores) {
+        if (!staged_) throw std::logic_error("DeepSeek cohort decoder: no sampled verify pass");
+        const auto first = std::ranges::find(rows_, slot, &CohortRow::slot);
+        const auto at = static_cast<std::size_t>(first - rows_.begin()) + offset;
+        if (at >= rows_.size() || rows_[at].slot != slot)
+            throw std::invalid_argument("DeepSeek cohort decoder: sampled row outside its window");
+        const auto token = ops_.sample_window_row(static_cast<std::uint32_t>(at), sampler, position);
+        if (device_drafts()) staged_top_[at] = token;
+        return token;
+    }
+
     Ds41CohortDecoder(Ops& ops, CohortDecoderConfig config) : ops_(ops), cfg_(config) {
         if (cfg_.slots == 0U || cfg_.capacity == 0U || cfg_.window_rows == 0U || cfg_.row_limit < cfg_.window_rows ||
             cfg_.slots > cfg_.row_limit)
@@ -187,7 +205,7 @@ public:
     [[nodiscard]] std::uint32_t max_mixed_rows() const { return cfg_.row_limit; }
 
     void stage_slot_rows(std::span<const SlotRows> lanes, std::span<const std::uint32_t> tokens,
-                         std::span<std::uint32_t> top) {
+                         std::span<std::uint32_t> top, bool /*reads_scores*/ = false) {
         if (staged_) throw std::logic_error("DeepSeek cohort decoder: a staged pass is still open");
         ::strix::serve::check_slot_windows(kWho, lanes, tokens.size(), top.size(), limits());
         rows_.clear();
@@ -232,8 +250,7 @@ public:
     }
 
     // CohortDecoder owns selection, room, row prices, acceptance and stop handling.
-    // The pair replica only sends (slot, room) for proposals, so use the last
-    // committed target pick and position, which the same verify supplied on both ranks.
+    // A scheduled proposal includes the authoritative anchor, including a sampled first token after prefill.
     [[nodiscard]] bool device_drafts() const { return cfg_.draft_ranks != 0U; }
     [[nodiscard]] bool proposes_in_round() const { return device_drafts(); }
     [[nodiscard]] bool propose_slot_local(std::uint32_t, std::uint32_t) const { return true; }
@@ -261,10 +278,10 @@ public:
                 const auto& lane = lanes[i];
                 check_slot(lane.lane);
                 require_usable(lane.lane);
-                inputs[i] = {lane.lane, pending_[lane.lane], pos_[lane.lane], std::min(lane.room, dspark::block_size)};
-                if (lane.position != 0U &&
-                    (lane.pending != inputs[i].anchor || lane.position != inputs[i].position))
+                if (lane.position != 0U && lane.position != pos_[lane.lane])
                     throw std::logic_error("DeepSeek cohort decoder: DSpark frontier is out of step");
+                const auto anchor = lane.position == 0U ? pending_[lane.lane] : lane.pending;
+                inputs[i] = {lane.lane, anchor, pos_[lane.lane], std::min(lane.room, dspark::block_size)};
             }
             if (cfg_.draft_ranks == 2U) {
                 spec::pair_round::draft_from_slot_owners<words_per_lane, batch>(
@@ -439,6 +456,7 @@ private:
     ::strix::serve::CohortConfig config;
     config.context_draft = c.context_draft && c.max_draft != 0U;
     config.max_draft = c.max_draft;
+    config.sampled_drafts = c.max_draft != 0U;
     config.price_mixed_rows = c.price_mixed_rows;
     // Let the drafts arm measure an actual depth-one pass. The round selector
     // can then choose plain or lookup-only when DSpark costs more than it saves.

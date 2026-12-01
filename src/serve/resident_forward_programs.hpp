@@ -129,7 +129,7 @@ public:
     void finish_speculative_round(Wait&& wait) {
         if (decode_overlap_) decode_overlap_->prepare_next();
         const auto status = wait();
-        model_.validate_finish(std::span(&status, 1U), 0U);
+        model_.validate_finish(std::span<const unsigned>(&status, 1U), 0U);
     }
 
 #if defined(__HIPCC__)
@@ -368,7 +368,7 @@ public:
         head();
         std::array<unsigned, Model::inline_status_words> storage{};
         if (active > storage.size() && host_flags_.size() < active) host_flags_.resize(active);
-        const auto flags = active > storage.size() ? std::span(host_flags_).first(active) : std::span(storage).first(active);
+        const auto flags = active > storage.size() ? std::span<unsigned>(host_flags_).first(active) : std::span<unsigned>(storage).first(active);
         device::native::copy(flags.data(), status.data(), flags.size_bytes(), device::native::device_to_host, stream_);
         unsigned auxiliary_failure = 0U;
         if (const auto* auxiliary = model_.auxiliary_status())

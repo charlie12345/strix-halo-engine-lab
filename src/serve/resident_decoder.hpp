@@ -1549,7 +1549,7 @@ public:
 #if defined(__HIPCC__)
     [[nodiscard]] bool samples_on_device() const { return true; }
     std::uint32_t decode_sampled(std::uint32_t token, TokenSampler& sampler, std::uint64_t position) {
-        (void)append(slots_.front()->state(), std::span(&token, 1), true, {}, ResidentAppendKind::decode, {}, nullptr, true);
+        (void)append(slots_.front()->state(), std::span<const unsigned>(&token, 1), true, {}, ResidentAppendKind::decode, {}, nullptr, true);
         last_logit_rows_ = 1U;
         return sample_slot_row(0U, sampler, position);
     }
@@ -1723,7 +1723,7 @@ public:
     void commit(unsigned rows) {
         auto& state = slots_.front()->state();
         state.commit_staged(backend_.programs(), rows, [&](unsigned keep) {
-            (void)append(state, std::span(verify_ids_).first(keep), keep == 1U, {}, ResidentAppendKind::verify);
+            (void)append(state, std::span<const unsigned>(verify_ids_).first(keep), keep == 1U, {}, ResidentAppendKind::verify);
         });
     }
 

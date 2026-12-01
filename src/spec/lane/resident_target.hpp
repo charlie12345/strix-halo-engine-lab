@@ -37,7 +37,7 @@ public:
     [[nodiscard]] const std::uint16_t* embed_norm() const { return Model::embed_norm(target_->weights_).data(); }
     [[nodiscard]] static float embed_eps() { return Model::draft_embed_epsilon; }
     void head(const float* rows, unsigned count, float* logits) {
-        target_->project_head(rows, std::span(logits, std::size_t{count} * Model::output_vocabulary), false, count);
+        target_->project_head(rows, std::span<float>(logits, std::size_t{count} * Model::output_vocabulary), false, count);
     }
 #if defined(__HIPCC__)
     [[nodiscard]] q6p::Tensor prepare_selector_w6() {

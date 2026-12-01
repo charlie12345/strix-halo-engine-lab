@@ -689,11 +689,10 @@ void CohortDecoder::admit() {
             lane->result.sampling = "sampling-v1";
             if (config_.sampled_drafts && can_sample_round_drafts(backend_, lane->sampler->options().acceptance)) {
                 lane->sampled_drafts = true;
-                lane->tried.assign(config_.max_draft, 0.0);
-                lane->kept.assign(config_.max_draft, 0.0);
             }
-        } else if ((!lazy_draft || token_limit(lane->request) > 1U) &&
-                   (config_.context_draft || backend_.device_drafts())) {
+        }
+        if ((!lane->sampler || lane->sampled_drafts) && (!lazy_draft || token_limit(lane->request) > 1U) &&
+            (config_.context_draft || backend_.device_drafts() || lane->sampled_drafts)) {
             if (config_.context_draft) {
                 lane->drafter = std::make_unique<MtpContextDraft>(config_.draft);
                 if (!lazy_draft) lane->index_draft_prompt();
@@ -1416,7 +1415,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     const bool block_offers = batch_speculate && !backend_.device_drafts();
     const auto start_speculator = [&](Lane& l, std::uint32_t id) -> LaneSpeculator& {
         auto& sp = l.speculator;
-        if (!sp) sp = std::make_unique<LaneSpeculator>(backend_, id, config_.lane_speculation, lane_spec_rows_);
+        if (!sp) sp = std::make_unique<LaneSpeculator>(backend_, id, config_.lane_speculation, lane_spec_rows_, l.sampler.get());
         if (!sp->active()) {
             // the stream is the prompt then the emitted ids; its last token is the pending one (not committed)
             std::vector<std::uint32_t> stream = l.request.prompt;
@@ -1445,13 +1444,14 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         Lane& l = *lanes_[id];
         l.decoded = true;  // a decode pass (round or speculator step) runs for it in this step
         const bool greedy = !l.sampler && !l.request.selection;
-        if (block_offers && greedy) {
+        const bool coupled_window = l.sampled_drafts && l.sampler && l.sampler->coupled();
+        if (block_offers && (greedy || (coupled_window && backend_.reads_mixed_window_rows()))) {
             decode_ids.push_back(id);
             continue;
         }
         const bool try_resident = resident_scope && (!l.sampler || config_.sampled_drafts) &&
             backend_.resident_draft_available(l.sampler != nullptr);
-        if (speculate && !batch_policy && !l.request.selection && (greedy || try_resident)) {
+        if (speculate && !batch_policy && !l.request.selection && (greedy || try_resident || coupled_window)) {
             const double s0 = now_ms();
             const std::uint64_t left = token_limit(l.request) - l.result.ids.size();
             const std::uint64_t room_pos = backend_.max_positions() - l.position;
@@ -1467,7 +1467,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
                     continue;
                 }
             }
-            if (native.keep != 0U || greedy) {
+            if (native.keep != 0U || greedy || coupled_window) {
                 spec::StepRecord record{};
                 std::vector<std::uint32_t> legacy_ids;
                 std::span<const std::uint32_t> out;
@@ -1731,8 +1731,9 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         const Lane& l = *run[k];
         const std::uint64_t left = token_limit(l.request) - l.result.ids.size();
         const std::uint64_t room_pos = backend_.max_positions() - l.position - 1U;
-        const bool one_row = (l.request.selection && l.request.selection_reads_logits) ||
-                             (batch_speculate && (l.sampler || l.request.selection));
+        const bool score_window = l.sampled_drafts && (n == 1U || backend_.reads_mixed_window_rows());
+        const bool one_row = (l.request.selection && (l.request.selection_reads_logits || batch_speculate)) ||
+                             (l.sampler && !score_window);
         const auto window = backend_.max_window(decode_ids[k]);
         const auto window_cap = batch_speculate
             ? std::min(window, backend_.max_batch_verify_rows()) : window;
@@ -1757,7 +1758,9 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         for (std::size_t k = 0; block_offers && k < n; ++k) {
             auto& temp = round.decode[k];
             temp.offer.reset();
-            if (run[k]->sampler || run[k]->request.selection) continue;
+            if ((run[k]->sampler && (!run[k]->sampled_drafts || !run[k]->sampler->coupled() ||
+                                     !backend_.reads_mixed_window_rows())) ||
+                run[k]->request.selection) continue;
             Lane& l = *run[k];
             if (l.speculator && l.speculator->active() && l.speculator->chained() &&
                 !backend_.lane_speculation_ready(decode_ids[k])) {
@@ -1815,7 +1818,9 @@ void CohortDecoder::step(std::uint64_t external_queued) {
             drafts = temp.offered_block.drafts;
         } else {
             if (drafts_on_device && (!l.sampler || l.sampled_drafts) && room != 0) {
-                backend_.propose(decode_ids[k], static_cast<std::uint32_t>(room), device, device_p);
+                backend_.propose({decode_ids[k], static_cast<std::uint32_t>(room), l.order + 1U,
+                                  l.position, l.pending, l.sampler ? CohortOutput::sampled : CohortOutput::greedy},
+                                 device, device_p);
                 if (device.size() > room) device.resize(room);
             }
             device_acc.resize(device.size());
@@ -2081,12 +2086,19 @@ void CohortDecoder::step(std::uint64_t external_queued) {
                     } else {
                         // Sampled drafts (coupled): row r is decided as without a draft at its position, so a draft row is
                         // kept while it equals the id before it; rows after a rejection or a stop id are not decided.
-                        a = 0;
-                        do {
-                            top[base + a] = sample_window_row(backend_, groups[k].lane, a, *sampler, l.position + 1U + a);
-                            ++a;
-                        } while (a < rows && tokens[base + a] == top[base + a - 1U] &&
-                                 std::ranges::find(l.request.stop, top[base + a - 1U]) == l.request.stop.end());
+                        const auto inputs = std::span<const std::uint32_t>(tokens).subspan(base, rows);
+                        const auto picks = std::span(top).subspan(base, rows);
+                        if (!sampler->rng_digest() && backend_.sample_window(groups[k].lane, *sampler, l.position + 1U, picks)) {
+                            a = greedy_window_keep(inputs, picks, l.request.stop);
+                            for (const auto token : picks.first(a)) sampler->count(TokenDecision{token});
+                        } else {
+                            a = 0;
+                            do {
+                                picks[a] = sample_window_row(backend_, groups[k].lane, a, *sampler, l.position + 1U + a);
+                                ++a;
+                            } while (a < rows && inputs[a] == picks[a - 1U] &&
+                                     std::ranges::find(l.request.stop, picks[a - 1U]) == l.request.stop.end());
+                        }
                     }
                 } else {
                     a = greedy_window_keep(std::span<const std::uint32_t>(tokens).subspan(base, rows),

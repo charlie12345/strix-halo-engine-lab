@@ -98,6 +98,7 @@ public:
     // with collective_reads read_row_logits and sample_row are calls (rank 1 makes the same read or decision and
     // discards it), else rank 0 queries.
     [[nodiscard]] bool reads_window_rows() const override;
+    [[nodiscard]] bool reads_mixed_window_rows() const override;
     std::span<const float> read_row_logits(std::uint32_t lane, std::uint32_t row) override;
     std::uint32_t sample_row(std::uint32_t lane, std::uint32_t row, TokenSampler& sampler,
                              std::uint64_t position) override;
@@ -128,8 +129,9 @@ public:
     [[nodiscard]] bool device_drafts() const override;
     void propose(std::uint32_t lane, std::uint32_t room, std::vector<std::uint32_t>& tokens,
                  std::vector<double>& probability) override;
-    // The round's drafter pass follows propose: with collective_reads ONE call carrying every (lane, room), else a rank
-    // 0 query.
+    void propose(const CohortProposal& lane, std::vector<std::uint32_t>& tokens,
+                 std::vector<double>& probability) override;
+    // The round's drafter pass follows propose: one call for the lanes on a collective backend.
     void propose_round(std::span<const CohortProposal> lanes) override;
     [[nodiscard]] bool proposes_in_round() const override;
     [[nodiscard]] bool proposal_is_local(std::uint32_t lane, std::uint32_t room) const override;

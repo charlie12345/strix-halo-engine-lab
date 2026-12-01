@@ -158,6 +158,7 @@ public:
         }
     }
     Engine& engine() { return e_; }
+    void bind_device_sampler(TokenSampler* sampler) { device_sampler_ = sampler; }
 
 private:
     // Sampled verification reads every row's scores (read_tokens), and an observer may: an engine that names that
@@ -199,18 +200,20 @@ private:
         greedy.resize(rows);
         if constexpr (has_logits) {
             if (rule_.sampled()) {
+                if constexpr (requires { e_.sample_logits_rows(out, *device_sampler_, first, std::span(greedy)); }) {
+                    if (device_sampler_ && depth.empty() &&
+                        e_.sample_logits_rows(out, *device_sampler_, first, std::span(greedy))) return;
+                }
                 const auto vocab = static_cast<std::uint32_t>(e_.vocab());
                 if (vocab == 0) throw std::logic_error("engine verify target: sampled rows require a non-empty vocabulary");
                 logits_.resize(static_cast<std::size_t>(rows) * vocab);
                 e_.read_logits_rows(out, rows, logits_.data());
-                for (std::uint32_t r = 0; r < rows; ++r) {
+                const auto select = [&](std::uint32_t r) {
                     const auto row = std::span<const float>(logits_).subspan(static_cast<std::size_t>(r) * vocab, vocab);
-                    greedy[r] = rule_.row_token(row, first + (depth.empty() ? r : depth[r]));
-                    if (depth.empty() && r + 1U < rows && r + 1U < inputs.size() && greedy[r] != inputs[r + 1U]) {
-                        std::fill(greedy.begin() + static_cast<std::ptrdiff_t>(r) + 1, greedy.end(), greedy[r]);
-                        break;
-                    }
-                }
+                    return rule_.row_token(row, first + (depth.empty() ? r : depth[r]));
+                };
+                if (depth.empty() && !inputs.empty()) select_linear_rows(inputs.subspan(1), greedy, select);
+                else for (std::uint32_t r = 0; r < rows; ++r) greedy[r] = select(r);
                 return;
             }
         }
@@ -218,6 +221,7 @@ private:
     }
 
     Engine& e_;
+    TokenSampler* device_sampler_ = nullptr;
     Observer observer_;
     bool observer_reads_scores_ = true;
     RowRule rule_;

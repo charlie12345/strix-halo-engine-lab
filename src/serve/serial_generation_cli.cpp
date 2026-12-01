@@ -20,6 +20,7 @@
 #include "strix/spec/greedy_continuation.hpp"
 #include "strix/spec/probe_policy.hpp"
 #include "strix/spec/verify_cost_table.hpp"
+#include "strix/serve/sampling_cli.hpp"
 #include "strix/token_sampling.hpp"
 #include "strix/token_sampling_device.hpp"
 
@@ -101,14 +102,6 @@ std::optional<CostTableCache> open_verify_cost_table(const SerialGenerationFamil
                   spec::verify_cost_table_options());
     (void)table->load();
     return table;
-}
-
-template <class Number>
-Number parse_number(std::string_view value, const char* error) {
-    Number result{};
-    const auto [end, code] = std::from_chars(value.data(), value.data() + value.size(), result);
-    if (code != std::errc{} || end != value.data() + value.size()) throw std::invalid_argument(error);
-    return result;
 }
 
 // The --logits file. The dump has no name until the run succeeds: on Linux it is an unnamed file (O_TMPFILE) of the
@@ -417,7 +410,7 @@ SerialGenerationOptions parse_serial_generation_cli(int argc, char** argv, const
     bool grouped_decode = false, no_mtp = false;
     options.prefill_chunk = family.default_prefill_chunk;
     if (family.supports_speculation) options.speculation = family.default_speculation;
-    std::optional<float> temperature;
+    SamplingCli sampling;
     std::string_view scl_text;
     QgateCli qgate;
     for (int i = 2; i < argc; ++i) {
@@ -450,14 +443,8 @@ SerialGenerationOptions parse_serial_generation_cli(int argc, char** argv, const
             else if (mode == "lookup") options.speculation = CliSpeculation::lookup;
             else throw std::invalid_argument("--speculation must be off, auto, verify or lookup");
         }
-        else if (argument == "--temperature" || argument == "--top-k" || argument == "--top-p" ||
-                 argument == "--min-p" || argument == "--seed") {
+        else if (sampling.read(argument, value)) {
             options.sampling_requested = true;
-            if (argument == "--temperature") temperature = parse_number<float>(value(), "invalid temperature");
-            else if (argument == "--top-k") options.sampling.top_k = core::parse_u32(value());
-            else if (argument == "--top-p") options.sampling.top_p = parse_number<float>(value(), "invalid top-p");
-            else if (argument == "--min-p") options.sampling.min_p = parse_number<float>(value(), "invalid min-p");
-            else options.sampling.seed = parse_number<std::uint64_t>(value(), "invalid seed");
         }
         else if (family.load_tokenizer && argument == "--prompt") options.text = value();
         else if (family.render_messages && argument == "--messages") options.messages = value();
@@ -490,9 +477,7 @@ SerialGenerationOptions parse_serial_generation_cli(int argc, char** argv, const
     if (options.tokenizer && !options.text && !options.messages && !options.tokenize_file)
         throw std::invalid_argument("--tokenizer requires --prompt, --messages or --tokenize");
     options.packed_decode = resolve_decode_form(options.packed_decode, grouped_decode, family.packed_decode_default);
-    options.sampling.temperature = temperature.value_or(omitted_token_sampling_temperature(
-        options.sampling.top_k, options.sampling.top_p, options.sampling.min_p));
-    validate_token_sampling_policy(options.sampling);
+    options.sampling = sampling.policy();
     if ((options.speculation == CliSpeculation::verify || options.speculation == CliSpeculation::lookup) &&
         token_sampling_enabled(options.sampling) && !family.sampled_speculation)
         throw std::invalid_argument("--speculation " + std::string(speculation_name(options.speculation)) +

@@ -248,6 +248,10 @@ public:
     [[nodiscard]] virtual bool device_drafts() const { return false; }
     virtual void propose(std::uint32_t lane, std::uint32_t room, std::vector<std::uint32_t>& tokens,
                          std::vector<double>& probability);
+    virtual void propose(const CohortProposal& lane, std::vector<std::uint32_t>& tokens,
+                         std::vector<double>& probability) {
+        propose(lane.lane, lane.room, tokens, probability);
+    }
     // Round proposal: a drafter that serves N lanes in one pass (one draft forward per round instead of one per lane).
     // When device_drafts() is true and the round asks at least one lane, the decoder calls propose_round ONCE per
     // decode round, before that round's propose calls, with every lane it will ask (greedy lanes with room > 0, in
@@ -278,6 +282,10 @@ public:
     // (same draws and count). A lane's rows after the first are asked only in order and only while the draft row before
     // them was kept. Default false: never called.
     [[nodiscard]] virtual bool reads_window_rows() const { return false; }
+    [[nodiscard]] virtual bool reads_mixed_window_rows() const { return reads_window_rows(); }
+    // Decide all rows in a single native call when the last window's scores remain resident.
+    // The caller publishes only the accepted prefix and counts only the rows it uses.
+    virtual bool sample_window(std::uint32_t, TokenSampler&, std::uint64_t, std::span<std::uint32_t>) { return false; }
     virtual std::span<const float> read_row_logits(std::uint32_t lane, std::uint32_t row);
     virtual std::uint32_t sample_row(std::uint32_t lane, std::uint32_t row, TokenSampler& sampler,
                                      std::uint64_t position);

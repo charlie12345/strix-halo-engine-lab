@@ -1,6 +1,7 @@
 #pragma once
 // Home: shared
 
+#include <algorithm>
 #include <cstdint>
 #include <span>
 
@@ -21,11 +22,28 @@ public:
                                             std::uint64_t position) const;
     // Zero for greedy; otherwise identifies the seed, request and sampling transform.
     [[nodiscard]] std::uint64_t identity() const;
+    [[nodiscard]] TokenSampler make_sampler() const;
 
 private:
     TokenSamplingPolicy policy_{};
     SpeculationRngIdentity rng_{};
+    std::uint64_t request_identity_ = 0;
     bool sampled_ = false;
 };
+
+// Draw a target row only while its preceding proposal matched the serial draw.
+// The verifier consumes only the matching prefix and the correction or bonus row.
+template<class Select>
+void select_linear_rows(std::span<const std::uint32_t> proposals, std::span<std::uint32_t> selected,
+                        Select&& select, std::span<const std::uint32_t> stops = {}) {
+    for (std::size_t row = 0; row < selected.size(); ++row) {
+        const auto token = selected[row] = select(static_cast<std::uint32_t>(row));
+        if ((row < proposals.size() && token != proposals[row]) ||
+            std::ranges::find(stops, token) != stops.end()) {
+            std::ranges::fill(selected.subspan(row + 1U), token);
+            break;
+        }
+    }
+}
 
 }  // namespace strix::spec

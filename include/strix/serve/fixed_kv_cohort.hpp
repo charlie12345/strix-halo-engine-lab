@@ -412,9 +412,9 @@ public:
                 if constexpr (!kWindows) throw std::logic_error("fixed KV cohort requires one decode row per lane");
                 if (group.rows == 0U || group.rows > max_window(group.lane) || !windows_.empty())
                     throw std::logic_error("fixed KV cohort: one verify window of at most max_slot_window() rows");
-                if (group.reads_scores && (!whole_round_staged() || group.rows != 1U))
+                if (group.reads_scores && !kWindowLogits)
                     throw std::logic_error("fixed KV cohort: a verify window is greedy-only (no readable scores)");
-                windows_.push_back({group.lane, group.lane, static_cast<std::uint32_t>(offset), group.rows});
+                windows_.push_back({group.lane, group.lane, static_cast<std::uint32_t>(offset), group.rows, group.reads_scores});
                 groups_.push_back(0U);
             }
             offset += group.rows;
@@ -432,7 +432,10 @@ public:
                 for (const auto& w : windows_) {
                     const auto rows = tokens.subspan(w.offset, w.rows);
                     window_tokens_.assign(rows.begin(), rows.end());
-                    decoder_->stage_slot_window(w.slot, rows, top.subspan(w.offset, w.rows));
+                    if constexpr (kStageScoredWindow)
+                        decoder_->stage_slot_window(w.slot, rows, top.subspan(w.offset, w.rows), w.reads_scores);
+                    else
+                        decoder_->stage_slot_window(w.slot, rows, top.subspan(w.offset, w.rows));
                     staged_ = true;  // resolved by commit(), else discarded before the next backend work
                     staged_slot_ = w.slot;
                 }
@@ -621,6 +624,15 @@ public:
             CohortBackend::propose(lane, room, tokens, probability);
         }
     }
+    void propose(const CohortProposal& lane, std::vector<std::uint32_t>& tokens,
+                 std::vector<double>& probability) override {
+        if constexpr (requires(Decoder& d) { d.propose_slot(lane, tokens, probability); }) {
+            before_work();
+            decoder_->propose_slot(lane, tokens, probability);
+        } else {
+            propose(lane.lane, lane.room, tokens, probability);
+        }
+    }
     [[nodiscard]] bool proposes_in_round() const override {
         if constexpr (kRoundProposes && requires(const Decoder& view) { { view.proposes_in_round() } -> std::convertible_to<bool>; })
             return std::as_const(*decoder_).proposes_in_round();
@@ -761,6 +773,38 @@ public:
         if constexpr (kSamples) return decoder_->samples_on_device();
         else return false;
     }
+    [[nodiscard]] bool reads_window_rows() const override { return kWindowLogits || kWindowSamples; }
+    [[nodiscard]] bool reads_mixed_window_rows() const override {
+        if constexpr (kWindowSamples)
+            return decoder_->mixed_slot_scores_supported() && max_round_verify_rows() == max_batch_verify_rows();
+        return kWindowLogits && kStageWholeRound;
+    }
+    std::span<const float> read_row_logits(std::uint32_t lane, std::uint32_t row) override {
+        if constexpr (kWindowLogits) {
+            require_prefill_idle();
+            const auto window = std::ranges::find(windows_, lane, &Window::lane);
+            if (window == windows_.end() && row == 0U) return read_final_logits(lane);
+            if (window == windows_.end() || row >= window->rows || !window->reads_scores)
+                throw std::logic_error("fixed KV cohort: no scored verify row for the lane");
+            logits_.resize(decoder_->logit_width());
+            decoder_->read_slot_window_logits(window->slot, row, logits_);
+            return logits_;
+        }
+        return CohortBackend::read_row_logits(lane, row);
+    }
+    std::uint32_t sample_row(std::uint32_t lane, std::uint32_t row, TokenSampler& sampler,
+                             std::uint64_t position) override {
+        if constexpr (kWindowSamples) {
+            require_prefill_idle();
+            const auto window = std::ranges::find(windows_, lane, &Window::lane);
+            if (window == windows_.end() && row == 0U) return sample_final(lane, sampler, position);
+            if (window == windows_.end() || row >= window->rows || !window->reads_scores)
+                throw std::logic_error("fixed KV cohort: no sampled verify row for the lane");
+            return decoder_->sample_slot_window_row(window->slot, row, sampler, position);
+        }
+        if constexpr (kWindowLogits) return sampler.decide(read_row_logits(lane, row), position, nullptr).token;
+        return CohortBackend::sample_row(lane, row, sampler, position);
+    }
     std::uint32_t sample_final(std::uint32_t lane, TokenSampler& sampler, std::uint64_t position) override {
         if constexpr (kSamples) {
             require_prefill_idle();
@@ -837,7 +881,7 @@ private:
     };
     // A mixed pass may keep its full packed score rows for one-row consumers.
     // This also leaves the plain decode and the dedicated lone window in place.
-    static constexpr bool kMixedScoreReads = kMixed && kReadsLogits &&
+    static constexpr bool kMixedScoreReads = kMixed &&
         requires(Decoder& decoder, const Decoder& view, std::span<const SlotRows> lanes,
                  std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top) {
             { view.mixed_slot_scores_supported() } -> std::convertible_to<bool>;
@@ -847,6 +891,18 @@ private:
     // lane together, including one-row sampled and plain lanes.
     static constexpr bool kStageWholeRound = kMixed && requires {
         requires Decoder::stage_whole_round;
+    };
+    static constexpr bool kStageScoredWindow = kWindows &&
+        requires(Decoder& decoder, std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top) {
+            decoder.stage_slot_window(std::uint32_t{}, tokens, top, true);
+        };
+    static constexpr bool kWindowLogits = kReadsLogits && (kStageScoredWindow || kStageWholeRound) &&
+        requires(Decoder& decoder, std::span<float> logits) {
+            decoder.read_slot_window_logits(std::uint32_t{}, std::uint32_t{}, logits);
+        };
+    static constexpr bool kWindowSamples = kMixedScoreReads && requires(Decoder& decoder, TokenSampler& sampler) {
+        { decoder.sample_slot_window_row(std::uint32_t{}, std::uint32_t{}, sampler, std::uint64_t{}) }
+            -> std::convertible_to<std::uint32_t>;
     };
     // The same value as a run-time call: mixed conditions with lane state stay non-constant (MSVC C4127 under /WX).
     [[nodiscard]] static bool whole_round_staged() noexcept { return kStageWholeRound; }
@@ -1121,11 +1177,11 @@ private:
                 window_rows_.push_back(offset);
                 groups_.push_back(kOneRow);
             } else {
-                if (group.reads_scores && (!stage_scores || group.rows != 1U))
+                if (group.reads_scores && (!stage_scores || (group.rows != 1U && !(kWindowSamples && packed_scores) && !(kWindowLogits && kStageWholeRound))))
                     throw std::logic_error("fixed KV cohort: a verify window is greedy-only (no readable scores)");
                 reads_scores = reads_scores || group.reads_scores;
                 groups_.push_back(static_cast<std::uint32_t>(windows_.size()));
-                windows_.push_back({group.lane, group.lane, static_cast<std::uint32_t>(offset), group.rows});
+                windows_.push_back({group.lane, group.lane, static_cast<std::uint32_t>(offset), group.rows, group.reads_scores});
                 mixed_lanes_.push_back({group.lane, group.rows});
                 const auto rows = tokens.subspan(offset, group.rows);
                 window_tokens_.insert(window_tokens_.end(), rows.begin(), rows.end());
@@ -1225,6 +1281,7 @@ private:
     // The one-lane verify window (kWindows): its lane (kNoLane once released), slot, first token index and rows.
     struct Window {
         std::uint32_t lane, slot, offset, rows;
+        bool reads_scores = false;
     };
     static constexpr std::uint32_t kOneRow = ~std::uint32_t{0};
     std::vector<std::size_t> window_rows_;      // token index of each one-row lane of window_

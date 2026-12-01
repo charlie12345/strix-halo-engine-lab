@@ -80,7 +80,7 @@ void row_weights(std::span<const float> logits,const TokenSamplingPolicy& policy
 bool token_sampling_enabled(const TokenSamplingPolicy& policy) noexcept {return policy.temperature>0.0F;}
 
 void validate_token_sampling_policy(const TokenSamplingPolicy& policy) {
-    require(std::isfinite(policy.temperature) && policy.temperature>=0.0F && policy.temperature<=100.0F,
+    require(std::isfinite(policy.temperature) && policy.temperature>=0.0F && policy.temperature<=kMaxSamplingTemperature,
         "sampling temperature must be finite in [0, 100]");
     require(std::isfinite(policy.top_p) && policy.top_p>0.0F && policy.top_p<=1.0F,"sampling top-p must lie in (0, 1]");
     require(std::isfinite(policy.min_p) && policy.min_p>=0.0F && policy.min_p<1.0F,"sampling min-p must lie in [0, 1)");

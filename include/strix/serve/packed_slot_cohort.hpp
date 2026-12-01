@@ -58,6 +58,9 @@ struct NoSlotDrafts {
 template <class Engine, class Drafts = NoSlotDrafts>
 class PackedSlotCohort final : public CohortBackend {
     static constexpr bool kDrafts = !std::is_same_v<Drafts, NoSlotDrafts>;
+    static constexpr bool kDeviceSamples = requires(Engine& engine, TokenSampler& sampler) {
+        { engine.sample_slot_row(std::uint32_t{}, sampler, std::uint64_t{}) } -> std::convertible_to<std::uint32_t>;
+    };
     static constexpr bool kLogits = requires(Engine& engine, std::span<float> output) {
         engine.read_slot_logits(std::uint32_t{}, output);
     };
@@ -110,7 +113,24 @@ public:
     [[nodiscard]] std::uint32_t max_positions() const override { return context_; }
     [[nodiscard]] bool prefill_emits_first() const override { return emits_first_; }
     [[nodiscard]] bool supports_final_logits() const override { return kLogits; }
-    [[nodiscard]] bool reads_window_rows() const override { return true; }
+    [[nodiscard]] bool reads_window_rows() const override { return kLogits; }
+    [[nodiscard]] bool samples_on_device() const override { return kDeviceSamples; }
+    bool sample_window(std::uint32_t lane, TokenSampler& sampler, std::uint64_t first,
+                       std::span<std::uint32_t> ids) override {
+        if constexpr (requires { engine_.sample_slot_window(std::uint32_t{}, sampler, first, ids); }) {
+            if (ids.size() != widths_.at(lane)) throw std::invalid_argument("packed cohort sampled window dimensions");
+            return engine_.sample_slot_window(row(lane, 0U), sampler, first, ids);
+        }
+        return false;
+    }
+    std::uint32_t sample_final(std::uint32_t lane, TokenSampler& sampler, std::uint64_t position) override {
+        return sample_row(lane, widths_.at(lane) - 1U, sampler, position);
+    }
+    std::uint32_t sample_row(std::uint32_t lane, std::uint32_t offset,
+                             TokenSampler& sampler, std::uint64_t position) override {
+        if constexpr (kDeviceSamples) return engine_.sample_slot_row(row(lane, offset), sampler, position);
+        return CohortBackend::sample_row(lane, offset, sampler, position);
+    }
     [[nodiscard]] ForwardPromptRows forward_prompt_rows() const override {
         if (!ride_) return {};
         return {row_limit_, 0, 0, context_, chunked_ ? row_limit_ : 0U};

@@ -85,16 +85,35 @@ spec::StepRecord LaneSpeculator::Linear::finish(std::span<const std::uint32_t> g
 void CohortLaneTarget::verify(std::span<const std::uint32_t> tokens, std::vector<std::uint32_t>& greedy) {
     if (tokens.empty()) throw std::logic_error("cohort lane target: a verify needs the anchor row");
     if (rows_ != 0U) throw std::logic_error("cohort lane target: verify over an uncommitted window");
-    const CohortGroup group{lane_, static_cast<std::uint32_t>(tokens.size()), false};
+    const CohortGroup group{lane_, static_cast<std::uint32_t>(tokens.size()), sampler_ != nullptr};
     greedy.assign(tokens.size(), 0U);
     backend_.verify(std::span<const CohortGroup>(&group, 1U), tokens, greedy);
     rows_ = group.rows;
+    if (sampler_) {
+        try {
+            device_selected_ = !sampler_->rng_digest() && backend_.sample_window(lane_, *sampler_, first_position_, greedy);
+            if (device_selected_) return;
+            spec::select_linear_rows(tokens.subspan(1), greedy, [&](std::uint32_t row) {
+                const auto position = first_position_ + row;
+                if (backend_.samples_on_device()) return backend_.sample_row(lane_, row, *sampler_, position);
+                return sampler_->decide(backend_.read_row_logits(lane_, row), position, nullptr).token;
+            });
+        } catch (...) {
+            try { backend_.discard_verify(); } catch (...) {}
+            rows_ = 0;
+            throw;
+        }
+    }
 }
 
 void CohortLaneTarget::commit(std::uint32_t k) {
     if (rows_ == 0U || k < 1U || k > rows_) throw std::logic_error("cohort lane target: commit outside the verified window");
     const std::uint32_t keep[1] = {k};
     backend_.commit(keep);
+    if (device_selected_) {
+        for (std::uint32_t i = 0; i < k; ++i) sampler_->count(TokenDecision{});
+        device_selected_ = false;
+    }
     rows_ = 0;
 }
 
@@ -165,8 +184,10 @@ std::uint32_t validate_lane_speculation(const CohortBackend& backend, const Coho
 }
 
 LaneSpeculator::LaneSpeculator(CohortBackend& backend, std::uint32_t lane, const CohortConfig::LaneSpeculation& config,
-                               std::uint32_t max_rows)
-    : backend_(backend), lane_(lane), config_(config), max_rows_(max_rows), target_(backend, lane) {}
+                               std::uint32_t max_rows, TokenSampler* sampler)
+    : backend_(backend), lane_(lane), config_(config), max_rows_(max_rows),
+      row_rule_(sampler ? spec::RowRule(sampler->policy(), sampler->options().request_identity) : spec::RowRule{}),
+      target_(backend, lane, sampler) {}
 
 bool LaneSpeculator::chained() const noexcept {
     if (selector_) return std::ranges::any_of(arms_, [](const auto& arm) { return arm->chain.engine() != nullptr; });
@@ -197,7 +218,7 @@ void LaneSpeculator::reset() {
 void LaneSpeculator::build(bool with_chain) {
     reset();
     (void)spec::make_block_drafter(drafter_, lane_setup(backend_, config_, max_rows_, with_chain ? &chain_ : nullptr));
-    speculator_.emplace(*drafter_, target_);
+    speculator_.emplace(*drafter_, target_, row_rule_);
 }
 
 void LaneSpeculator::build_arms(const std::vector<spec::ChainArm>& offered) {
@@ -222,7 +243,7 @@ void LaneSpeculator::build_arms(const std::vector<spec::ChainArm>& offered) {
         if (offer.base) selector_->set_base(index);
         if (!offer.base && (offer.retired || offer.expired)) selector_->on_retire(index, offer.retired, offer.expired);
     }
-    speculator_.emplace(*selector_, target_);
+    speculator_.emplace(*selector_, target_, row_rule_);
 }
 
 bool LaneSpeculator::same_arms(const std::vector<spec::ChainArm>& offered) const {

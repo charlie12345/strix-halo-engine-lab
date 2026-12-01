@@ -385,6 +385,59 @@ void check_chain_joint() {
     }
 }
 
+void check_filtered_logits_against_plain() {
+    using namespace strix;
+    constexpr std::array target{0.3F, 0.1F, 0.7F, 0.0F, -0.5F, -0.8F, -1.0F, -1.6F};
+    constexpr std::array proposal{0.4F, 0.9F, -0.2F, -0.1F, 0.5F};
+    constexpr std::array<std::uint32_t, proposal.size()> proposal_ids{0, 1, 2, 4, 6};
+    constexpr std::uint64_t trials = 40'000;
+    constexpr std::array<TokenSamplingPolicy, 5> filters{
+        TokenSamplingPolicy{}, {.top_k = 5}, {.top_p = 0.85F}, {.min_p = 0.20F},
+        {.top_k = 6, .top_p = 0.90F, .min_p = 0.15F},
+    };
+    for (const float temperature : {0.6F, 1.0F}) {
+        for (auto policy : filters) {
+            policy.temperature = temperature;
+            policy.seed = 0x7d27ce11U;
+            TokenSampler serial(policy, {});
+            TokenSampler speculative(policy, {});
+            std::array<std::uint32_t, target.size()> plain_counts{}, spec_counts{};
+            for (std::uint64_t i = 0; i < trials; ++i) {
+                // Disjoint positions give independent samples for the two-sample Pearson test.
+                const auto position = 2U * i;
+                ++plain_counts[serial.decide(target, position + 1U, nullptr).token];
+                const std::array drafts{speculative.draft(proposal, proposal_ids, position)};
+                const auto decisions = speculative.decide_rows(1, position, drafts, {},
+                    [&](std::uint32_t) { return std::span<const float>(target); });
+                ++spec_counts[decisions.front().token];
+            }
+            const auto distribution = make_token_distribution(target, {}, policy);
+            double chi_square = 0.0;
+            for (std::uint32_t token = 0; token < target.size(); ++token) {
+                if (distribution.probability(token) == 0.0) {
+                    expect(plain_counts[token] == 0 && spec_counts[token] == 0, "filtered token has no mass");
+                    continue;
+                }
+                const double pooled = static_cast<double>(plain_counts[token]) + spec_counts[token];
+                expect(pooled >= 10.0, "filtered chi-square bin count");
+                if (pooled >= 10.0) {
+                    const double delta = static_cast<double>(plain_counts[token]) - spec_counts[token];
+                    chi_square += delta * delta / pooled;
+                }
+            }
+            const auto& stats = speculative.stats();
+            expect(stats.accepted > 0 && stats.rejected > 0 && stats.accepted + stats.rejected == trials,
+                   "filtered verification exercised acceptance and residual sampling");
+            std::cout << "Filtered logits T=" << temperature << " k=" << policy.top_k
+                      << " p=" << policy.top_p << " min_p=" << policy.min_p
+                      << " chi-square=" << chi_square << " df=" << distribution.tokens().size() - 1U
+                      << " accepted=" << stats.accepted << '/' << trials << '\n';
+            // Conservative across the ten test cases, even at the largest df (7).
+            expect(chi_square < 32.0, "rejection sampling matches the serial sampler's token frequencies");
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -523,6 +576,7 @@ int main() {
 
     check_chain_joint();
     check_resident_sparse_distribution();
+    check_filtered_logits_against_plain();
     check_filtered_compact_distribution();
     check_resident_default_policy();
     print_coupling_table();

@@ -34,6 +34,7 @@ namespace strix::serve {
 #include <new>
 #include <stdexcept>
 #include <type_traits>
+#include <utility>
 
 #if defined(__HIPCC__)
 #define STRIX_FORWARD_GRAPH_RT(name) hip##name
@@ -50,23 +51,40 @@ public:
     ForwardGraph() = default;
     ForwardGraph(const ForwardGraph&) = delete;
     ForwardGraph& operator=(const ForwardGraph&) = delete;
+    ForwardGraph(ForwardGraph&& other) noexcept
+        : executable_(std::exchange(other.executable_, nullptr)), nodes_(std::exchange(other.nodes_, 0U)) {}
+    ForwardGraph& operator=(ForwardGraph&& other) noexcept {
+        if (this != &other) {
+            reset();
+            executable_ = std::exchange(other.executable_, nullptr);
+            nodes_ = std::exchange(other.nodes_, 0U);
+        }
+        return *this;
+    }
     ~ForwardGraph() { reset(); }
 
     template <class Work>
-    bool record(Stream stream, bool& capturing, Work& work) {
+    bool record(Stream stream, bool& capturing, Work& work, bool allow_events = false) {
         reset();
         const auto graph = device::native::record_step_graph(stream, capturing, work);
         if (!graph) return false;
-        std::size_t count = 0U;
-        const bool installed = device::native::inspect_raw_step_graph(graph, count) &&
-            device::native::instantiate_step_graph(&executable_, graph) == STRIX_FORWARD_GRAPH_RT(Success);
+        const auto status = install(graph, allow_events);
         (void)STRIX_FORWARD_GRAPH_RT(GraphDestroy)(graph);
-        if (!installed) {
-            reset();
-            return false;
-        }
-        nodes_ = count;
-        return true;
+        return status == STRIX_FORWARD_GRAPH_RT(Success);
+    }
+
+    // Some stateful adapters retain their own recording scope and failure
+    // policy. They can install its graph without taking ownership of the raw
+    // recording, and use the same validated executable as the lazy cache.
+    device::native::Status install(STRIX_FORWARD_GRAPH_RT(Graph_t) graph, bool allow_events = false) noexcept {
+        reset();
+        std::size_t count = 0U;
+        if (!device::native::inspect_raw_step_graph(graph, count, allow_events))
+            return STRIX_FORWARD_GRAPH_RT(ErrorInvalidValue);
+        const auto status = device::native::instantiate_step_graph(&executable_, graph);
+        if (status == STRIX_FORWARD_GRAPH_RT(Success)) nodes_ = count;
+        else reset();
+        return status;
     }
 
     void launch(Stream stream) const {
@@ -104,9 +122,12 @@ public:
         std::unique_ptr<Stage[]> stages;
     };
 
-    explicit ForwardGraphs(std::size_t stages = 1U) : stages_(stages) {}
+    ForwardGraphs() = default;
+    explicit ForwardGraphs(std::size_t stages, bool allow_events = false) : stages_(stages), allow_events_(allow_events) {}
     ForwardGraphs(const ForwardGraphs&) = delete;
     ForwardGraphs& operator=(const ForwardGraphs&) = delete;
+    ForwardGraphs(ForwardGraphs&&) noexcept = default;
+    ForwardGraphs& operator=(ForwardGraphs&&) noexcept = default;
 
     [[nodiscard]] Programs* programs(const Key& key) {
         auto& result = cache_.touch(key);
@@ -116,10 +137,18 @@ public:
 
     template <class Work, class Publish>
     bool try_launch(Programs& programs, std::size_t stage, Stream stream, Work&& work, Publish&& publish) {
+        return try_launch_on(programs, stage, stream, stream, std::forward<Work>(work),
+                             std::forward<Publish>(publish));
+    }
+
+    template <class Work, class Publish>
+    bool try_launch_on(Programs& programs, std::size_t stage, Stream recording, Stream stream,
+                       Work&& work, Publish&& publish) {
+        if (stage >= stages_) throw std::out_of_range("forward graph stage");
         auto& program = programs.stages[stage];
         if (program.failed) return false;
         const bool ran = exec::submit_graph(!program.graph.installed(), [&] {
-            if (!program.graph.record(stream, capturing_, work)) return false;
+            if (!program.graph.record(recording, capturing_, work, allow_events_)) return false;
             ++instantiations_;
             return true;
         }, publish, [&] {
@@ -144,6 +173,17 @@ public:
         return candidate && try_launch(*candidate, 0U, stream, work);
     }
 
+    template <class Work>
+    void run(Programs* programs, std::size_t stage, Stream stream, Work&& work) {
+        if (!programs || !try_launch(*programs, stage, stream, work)) work();
+    }
+
+    template <class Work>
+    bool try_launch_on(const Key& key, Stream recording, Stream stream, Work&& work) {
+        auto* candidate = programs(key);
+        return candidate && try_launch_on(*candidate, 0U, recording, stream, work, [] { return true; });
+    }
+
     template <class Predicate>
     [[nodiscard]] std::size_t nodes(Predicate matches) const noexcept {
         const auto* programs = cache_.most_recent_if(matches);
@@ -157,7 +197,8 @@ public:
 
 private:
     exec::WidthGraphLru<Key, Programs, Capacity> cache_;
-    std::size_t stages_;
+    std::size_t stages_ = 1U;
+    bool allow_events_ = false;
     bool capturing_ = false;
     unsigned instantiations_ = 0U;
     std::uint64_t runs_ = 0U;

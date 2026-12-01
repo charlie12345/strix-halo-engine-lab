@@ -1,7 +1,7 @@
 // Qwen3.8-27B dense family (`qwen35`) CUDA engine over the shared cuda_core. See include/strix/qwen35/cuda_engine.hpp.
 // Home: specific (model layer composition); all arithmetic is in src/cuda_core (shared).
 #include "strix/attn/kv_nvfp4_decode.hpp"
-#include "strix/device/graph_inspection.hpp"
+#include "strix/serve/forward_graphs.hpp"
 #include "strix/qwen35/cuda_engine.hpp"
 #include "strix/session/slot_book.hpp"
 #include "strix/qwen/prefill_allocation.hpp"
@@ -365,11 +365,8 @@ struct CudaEngine::Impl {
     std::vector<cudaEvent_t> last_chunk_ends;  // prefill(): end event of each queued chunk (SubmitWindow input)
     std::uint32_t last_window_waits = 0;       // host waits the bounded submission issued in the last prefill
     bool graphs_on = true;
-    struct Graph {
-        cc::UniqueHandle<cudaGraphExec_t, cudaGraphExecDestroy> exec;
-        std::uint64_t nodes = 0;
-    };
-    std::unordered_map<std::uint32_t, Graph> graphs;
+    using RowGraphs = ::strix::serve::ForwardGraphs<std::uint32_t, 32>;
+    RowGraphs graphs{1U, true};
 #ifdef STRIX_QWEN27_STEP_PROGRAM
     struct StepProgram {
         exec::CudaRecipeProgram recipe;
@@ -381,7 +378,7 @@ struct CudaEngine::Impl {
     std::uint64_t last_nodes = 0;
     // A one-row MTP graph captures both the hidden input and the session's cache.
     using MtpGraphKey = std::pair<const float*, const __nv_bfloat16*>;
-    std::vector<std::pair<MtpGraphKey, Graph>> mtp_graphs;
+    std::vector<std::pair<MtpGraphKey, ::strix::serve::ForwardGraph>> mtp_graphs;
     std::vector<MtpGraphKey> mtp_eager;
 
     template <class T>
@@ -913,34 +910,10 @@ struct CudaEngine::Impl {
     RowsOut run_rows(std::uint32_t rows, LogitRows want) {
         if (shadow_on() && d8_end != committed) throw std::logic_error("forward_rows: decode shadow (decode_attn8 / decode_nvfp4) behind the committed prefix (window_prologue not run)");
         const std::uint32_t key = rows * 4 + static_cast<std::uint32_t>(want) + (tree_mode ? 1u << 16 : 0u);  // tree graphs keyed apart
-        if (graphs_on) {
-            auto it = graphs.find(key);
-            if (it == graphs.end()) {
-                cc::UniqueHandle<cudaGraph_t, cudaGraphDestroy> g;
-                CK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
-                try {
-                    trunk(rows, want);
-                } catch (...) {
-                    cudaGraph_t dummy = nullptr;
-                    cudaStreamEndCapture(s, &dummy);
-                    if (dummy) cudaGraphDestroy(dummy);
-                    throw;
-                }
-                CK(cudaStreamEndCapture(s, g.put()));
-                Graph gr;
-                CK(::strix::device::native::instantiate_segment_graph(gr.exec.put(), g.get(), 0));
-                std::size_t n = 0;
-                CK(cudaGraphGetNodes(g.get(), nullptr, &n));
-                gr.nodes = n;
-
-                it = graphs.emplace(key, std::move(gr)).first;
-            }
-            last_nodes = it->second.nodes;
-            CK(cudaGraphLaunch(it->second.exec.get(), s));
-        } else {
-            trunk(rows, want);
-            last_nodes = 0;
-        }
+        const auto enqueue = [&] { trunk(rows, want); };
+        const bool replay = graphs_on && ::strix::serve::forward_graphs_enabled() && graphs.try_launch(key, s, enqueue);
+        if (!replay) enqueue();
+        last_nodes = replay ? graphs.nodes([&](auto candidate) { return candidate == key; }) : 0U;
         last_rows = rows;
         RowsOut o;
         o.logits = want == LogitRows::none ? nullptr : logits;
@@ -998,7 +971,7 @@ struct CudaEngine::Impl {
         std::uint32_t eager_groups = 0;
         strix::session::SlotBook book;  // lengths, batch layout, per-group commit (shared: strix/session/slot_book.hpp)
         std::vector<cc::GdnCommitLayer> cl;
-        std::unordered_map<std::uint32_t, Graph> graphs;
+        RowGraphs graphs{1U, true};
         __nv_bfloat16 *mtp_k = nullptr, *mtp_v = nullptr;
         std::size_t kv_stride = 0, conv_stride = 0, delta_stride = 0;
     } ss;
@@ -1217,36 +1190,14 @@ struct CudaEngine::Impl {
         CK(si::enqueue(&d_step->step, si::Slots{&d_step->groups, ss.dev.ids, ss.dev.pos, ss.dev.slot,
                                                 ss.dev.g_row0, ss.dev.g_rows, ss.dev.g_slot}, s));
         const std::uint32_t key = rows | (n << 8) | (static_cast<std::uint32_t>(want) << 16) | (auto_commit ? 1u << 20 : 0u);
-        if (graphs_on) {
-            auto it = ss.graphs.find(key);
-            if (it == ss.graphs.end()) {
-                cc::UniqueHandle<cudaGraph_t, cudaGraphDestroy> gr;
-                // Slot forwards capture without the NVFP4 weight read-ahead (measured loss there; cuda_core/nvfp4.hpp).
-                const cc::Nvfp4ReadaheadScope no_readahead(0);
-                CK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
-                try {
-                    trunk_slots(rows, n, want, auto_commit);
-                } catch (...) {
-                    cudaGraph_t dummy = nullptr;
-                    cudaStreamEndCapture(s, &dummy);
-                    if (dummy) cudaGraphDestroy(dummy);
-                    throw;
-                }
-                CK(cudaStreamEndCapture(s, gr.put()));
-                Graph ge;
-                CK(::strix::device::native::instantiate_segment_graph(ge.exec.put(), gr.get(), 0));
-                std::size_t nn = 0;
-                CK(cudaGraphGetNodes(gr.get(), nullptr, &nn));
-                ge.nodes = nn;
-
-                it = ss.graphs.emplace(key, std::move(ge)).first;
-            }
-            last_nodes = it->second.nodes;
-            CK(cudaGraphLaunch(it->second.exec.get(), s));
-        } else {
-            trunk_slots(rows, n, want, auto_commit);
-            last_nodes = 0;
-        }
+        const auto enqueue = [&] { trunk_slots(rows, n, want, auto_commit); };
+        const bool replay = graphs_on && ::strix::serve::forward_graphs_enabled() && ss.graphs.try_launch(key, s, [&] {
+            // The slot graph's existing organization uses the same no-read-ahead binding.
+            const cc::Nvfp4ReadaheadScope no_readahead(0);
+            enqueue();
+        });
+        if (!replay) enqueue();
+        last_nodes = replay ? ss.graphs.nodes([&](auto candidate) { return candidate == key; }) : 0U;
         if (eager_groups != 0U) {
             std::array<std::uint32_t, RM> keep{};
             for (std::uint32_t i = 0; i < eager_groups; ++i) keep[i] = plan[i].rows;
@@ -2056,7 +2007,7 @@ struct CudaEngine::Impl {
     // are device-side, as in the verify graph, so the same operands run without ~24 stream-ordered launch gaps. The first call
     // per pointer runs eagerly (any lazy workspace growth happens outside a capture); flush chunks (rows > 1) stay eager.
     void mtp_body_launch(const float* hidden_dev, std::uint32_t rows) {
-        if (!graphs_on || rows != 1) {
+        if (!graphs_on || !::strix::serve::forward_graphs_enabled() || rows != 1) {
             mtp_body(hidden_dev, rows);
             return;
         }
@@ -2064,7 +2015,8 @@ struct CudaEngine::Impl {
         const auto sessions = std::size_t{ss.n} + 1U;
         for (auto& [p, g] : mtp_graphs)
             if (p == key) {
-                CK(cudaGraphLaunch(g.exec.get(), s));
+                if (g.installed()) g.launch(s);
+                else mtp_body(hidden_dev, rows);
                 return;
             }
         if (std::find(mtp_eager.begin(), mtp_eager.end(), key) == mtp_eager.end()) {
@@ -2073,25 +2025,17 @@ struct CudaEngine::Impl {
             mtp_body(hidden_dev, rows);
             return;
         }
-        cc::UniqueHandle<cudaGraph_t, cudaGraphDestroy> g;
-        CK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
-        try {
-            mtp_body(hidden_dev, rows);
-        } catch (...) {
-            cudaGraph_t dummy = nullptr;
-            cudaStreamEndCapture(s, &dummy);
-            if (dummy) cudaGraphDestroy(dummy);
-            throw;
-        }
-        CK(cudaStreamEndCapture(s, g.put()));
-        Graph gr;
-        CK(::strix::device::native::instantiate_segment_graph(gr.exec.put(), g.get(), 0));
-        std::size_t n = 0;
-        CK(cudaGraphGetNodes(g.get(), nullptr, &n));
-        gr.nodes = n;
+        ::strix::serve::ForwardGraph graph;
+        bool capturing = false;
+        const auto enqueue = [&] { mtp_body(hidden_dev, rows); };
+        const bool recorded = graph.record(s, capturing, enqueue, true);
         if (mtp_graphs.size() >= 4U * sessions) mtp_graphs.erase(mtp_graphs.begin());
-        mtp_graphs.emplace_back(key, std::move(gr));
-        CK(cudaGraphLaunch(mtp_graphs.back().second.exec.get(), s));
+        mtp_graphs.emplace_back(key, std::move(graph));
+        if (recorded) mtp_graphs.back().second.launch(s);
+        else {
+            (void)cudaGetLastError();
+            enqueue();
+        }
     }
     // Runner-up slot of a feed slot (nullptr stays nullptr).
     std::uint32_t* feed2(std::uint32_t* feed_out) const { return feed_out ? feed_out + CudaEngine::kMtpFeedSlots : nullptr; }

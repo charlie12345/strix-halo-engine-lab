@@ -5,6 +5,7 @@
 // hip_gdn_decode_step_dims (R1 GDN launcher path, swish gated norm).
 // Home: specific = layer composition; every kernel is shared.
 #include "strix/serve/device_sampled_windows.hpp"
+#include "strix/serve/forward_graphs.hpp"
 #include "strix/hip_token_sampling_device.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
@@ -732,8 +733,16 @@ struct HipEngine::Impl {
         }
     } lp;
 
+    struct FfnBinding {
+        unsigned rows, last_layer;
+        bool fused, prepared;
+        bool operator==(const FfnBinding&) const = default;
+    };
+    std::optional<::strix::serve::ForwardGraphs<FfnBinding, 16>> ffn_graphs;
+
     ~Impl() {
         if (stream) (void)hipStreamSynchronize(stream);
+        ffn_graphs.reset();
         auto fr = [](auto* p) { if (p) (void)hipFree(p); };
         if (mtp_home_k) {  // a slot's MTP cache may be selected: MtpData frees the lone one
             mtp.blk.k_cache = mtp_home_k;
@@ -2391,6 +2400,10 @@ struct HipEngine::Impl {
         _Float16* const xh_pre = pre ? iu4.xh : nullptr;
         const float* carry = nullptr;  // the previous MLP output, not yet added to x
         const core::NullSite* null_site = packed.empty() ? dense_null_site(cfg.layers, H) : nullptr;
+        const bool use_programs = ::strix::serve::forward_graphs_enabled() && !null_site && n <= kMaxRows &&
+            !last_kv_only && (!packed.empty() || defer || n == 1U);
+        if (use_programs && !ffn_graphs) ffn_graphs.emplace(cfg.layers);
+        auto* programs = use_programs ? ffn_graphs->programs({n, last, fuse, pre}) : nullptr;
         unsigned attn_layer = 0;
         for (unsigned l = first; l < last; ++l) {
             auto& y = L[l];
@@ -2481,16 +2494,21 @@ struct HipEngine::Impl {
                 }
                 linear(y.o, ctx, proj, n, stream, wide, iu4);
             }
-            if (fuse) {
-                rmsnorm_fused(x, proj, y.post_norm, H, cfg.rms_eps, xn, n, xh_pre, stream);
-            } else {
-                STRIX_HIP_LAUNCH(Rdna3Layout, core::pointwise::elements_kernel<false><<<nb, 256, 0, stream>>>(n * H, core::pointwise::Add{x, proj, x}));
-                rmsnorm(x, y.post_norm, H, cfg.rms_eps, xn, n, stream);
-            }
-            if (pre) mlp_ready(y.gate, y.up, y.down, xn, gu, proj, n, stream, wide, iu4);
-            else mlp(y.gate, y.up, y.down, xn, gu, proj, n, stream, wide, iu4);
-            if (fuse && l + 1U < last) carry = proj;  // added by the next layer's input norm (a range end flushes it)
-            else STRIX_HIP_LAUNCH(Rdna3Layout, core::pointwise::elements_kernel<false><<<nb, 256, 0, stream>>>(n * H, core::pointwise::Add{x, proj, x}));
+            const auto enqueue_ffn = [&] {
+                if (fuse) {
+                    rmsnorm_fused(x, proj, y.post_norm, H, cfg.rms_eps, xn, n, xh_pre, stream);
+                } else {
+                    STRIX_HIP_LAUNCH(Rdna3Layout, core::pointwise::elements_kernel<false><<<nb, 256, 0, stream>>>(n * H, core::pointwise::Add{x, proj, x}));
+                    rmsnorm(x, y.post_norm, H, cfg.rms_eps, xn, n, stream);
+                }
+                if (pre) mlp_ready(y.gate, y.up, y.down, xn, gu, proj, n, stream, wide, iu4);
+                else mlp(y.gate, y.up, y.down, xn, gu, proj, n, stream, wide, iu4);
+                if (!(fuse && l + 1U < last)) STRIX_HIP_LAUNCH(Rdna3Layout, core::pointwise::elements_kernel<false><<<nb, 256, 0, stream>>>(n * H, core::pointwise::Add{x, proj, x}));
+            };
+            if (programs) ffn_graphs->run(programs, l, stream, enqueue_ffn);
+            else enqueue_ffn();
+            if (fuse && l + 1U < last) carry = proj;
+
         }
         HipRowsOut out;
         if (mtp.ok && last == cfg.layers) {  // trunk hidden of every row for the MTP chain (same final norm as the logits path)

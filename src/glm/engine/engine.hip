@@ -698,9 +698,19 @@ struct Engine::Impl {
         unsigned* flags;
         unsigned rows;
         unsigned flag_stride;
+        std::uint64_t workspace;
         bool operator==(const HeadGraphBinding&) const = default;
     };
-    serve::ForwardGraphs<HeadGraphBinding, 4U * decode_rows> head_graphs;
+    ::strix::serve::ForwardGraphs<HeadGraphBinding, 4U * decode_rows> head_graphs;
+    struct LayerGraphBinding {
+        const float* residual;
+        const float* norm;
+        std::uint64_t workspace;
+        unsigned rows;
+        bool r1b, verify, producer_publish;
+        bool operator==(const LayerGraphBinding&) const = default;
+    };
+    ::strix::serve::ForwardGraphs<LayerGraphBinding, 4U * decode_rows> layer_graphs{2U * kLayers};
     const bool head_graph_stats = strix::envcfg::flag("STRIX_DECODE_GRAPH_STATS", false);
     using IdReply = std::array<std::uint32_t, decode_rows>;
     struct DecodeInputs {
@@ -2602,7 +2612,26 @@ struct Engine::Impl {
             layers_forward_pipeline(rows, n_layers);
             return;
         }
-        const CallCtx c{&lib, rows, slot_d, pos_d, flag, stream, !pfc, sp};
+        CallCtx c{&lib, rows, slot_d, pos_d, flag, stream, !pfc, sp};
+        const bool capture = ::strix::serve::forward_graphs_enabled() &&
+            (kind == ForwardKind::Plain || kind == ForwardKind::Verify) && native_step_paths &&
+            !profiling && !layer_dump && null_layer < 0 && !route_log && !kv_shard &&
+            !strix::moe_core::route_tap_active();
+        const bool producer_publish = boundary_fused && xb_publish_on() && xch == decode_xch;
+        const float* const step_residual = X;
+        const auto select_programs = [&] {
+            return capture ? layer_graphs.programs(
+                {step_residual, xn, lib.workspace_generation(), R, r1b, sp != nullptr, producer_publish}) : nullptr;
+        };
+        auto workspace = lib.workspace_generation();
+        auto* programs = select_programs();
+        const auto refresh_programs = [&] {
+            if (workspace != lib.workspace_generation()) {
+                workspace = lib.workspace_generation();
+                programs = select_programs();
+            }
+        };
+        const auto captures_before = layer_graphs.instantiations();
         unsigned* const c1 = sp ? sp->row_flag : flag;  // C1 per row in spec mode
         const unsigned c1_stride = sp ? 1U : 0U;
         const bool mixnorm = pfc && glm::pf::hc_mix_norm_enabled();
@@ -2644,9 +2673,13 @@ struct Engine::Impl {
         for (unsigned li = l0; li < l1; ++li) {
             LayerW& w = layers[li];
             cur_layer = li;
+            c.graph_stage = capture ? li : ~0U;
             const float* attn_produced = nullptr;  // the attention partial when its producer wrote the TX slot
-            norm_site(w.hc_attn, w.in_norm);
-            mark(segHc);
+            refresh_programs();
+            layer_graphs.run(programs, 2U * li, stream, [&] {
+                norm_site(w.hc_attn, w.in_norm);
+                mark(segHc);
+            });
             if (pfc) {
                 for_slot_runs(c.rows, [&](unsigned r0, unsigned n) {  // per slot run, as in the seqpar column calls
                     const CallCtx cs = n == R ? c : CallCtx{&lib, c.rows.subspan(r0, n), slot_d + r0, pos_d + r0, flag, stream, false, nullptr};
@@ -2704,8 +2737,23 @@ struct Engine::Impl {
             }
             mark(w.kda ? segKda : segDsa);
             boundary(c1, c1_stride, R, pfc, attn_produced);
-            norm_site(w.hc_ffn, w.post_norm);
-            mark(segHc);
+            refresh_programs();
+            layer_graphs.run(programs, 2U * li + 1U, stream, [&] {
+                norm_site(w.hc_ffn, w.post_norm);
+                mark(segHc);
+                // A wide decode routes per decode_rows slice in its MoE branch below.
+                if (!pfc && w.moe && !wide_decode) router_route(xn, w.moew, R);
+                if (!pfc && !w.moe) {
+                    for (unsigned first = 0; first < R; first += decode_rows) {
+                        const auto n = std::min(decode_rows, R - first);
+                        const auto offset = std::size_t{first} * kHidden;
+                        lib.run(w.dense.gate, xn + offset, dg, n, stream);
+                        lib.run(w.dense.up, xn + offset, du, n, stream);
+                        D::swiglu(dg, du, da, std::size_t{n} * dense_i, stream);
+                        lib.run(w.dense.down, da, part + offset, n, stream);
+                    }
+                }
+            });
             const float* produced = nullptr;  // the FFN partial when its producer wrote the TX slot
             if (w.moe) {
                 if (pfc) {  // chunk rows: the row-tiled router chain (== decode bits) + R14 route
@@ -2733,7 +2781,6 @@ struct Engine::Impl {
                         moe->forward(w.moew, tile, xn + offset, ids, wts, part + offset);
                     }
                 } else {
-                    router_route(xn, w.moew, R);
                     if (boundary_fused && xb_publish_on() && moe->publishes()) {
                         // The down kernel writes the partial into the TX slot and publishes it (pair/producer_publish).
                         if (split_on && moe->publishes_split(w.moew)) {  // head + tail parts, down_kernel on the group halves
@@ -2763,15 +2810,6 @@ struct Engine::Impl {
                 }
             } else if (pfc) {
                 pf->dense(w.dense, c, xn, dense_i, part);
-            } else {
-                for (unsigned first = 0; first < R; first += decode_rows) {
-                    const auto n = std::min(decode_rows, R - first);
-                    const auto offset = std::size_t{first} * kHidden;
-                    lib.run(w.dense.gate, xn + offset, dg, n, stream);
-                    lib.run(w.dense.up, xn + offset, du, n, stream);
-                    D::swiglu(dg, du, da, std::size_t{n} * dense_i, stream);
-                    lib.run(w.dense.down, da, part + offset, n, stream);
-                }
             }
             mark(w.moe ? segMoe : segDense);
             boundary(c1, c1_stride, R, pfc, produced);
@@ -2792,6 +2830,9 @@ struct Engine::Impl {
                         hip_ok(hipStreamSynchronize(stream), "null flip sync");
                     }
         }
+        if (head_graph_stats && captures_before != layer_graphs.instantiations())
+            std::fprintf(stderr, "strix-decode-graph/v1 model=glm5 rank=%u route=%s width=%u captures=%u\n",
+                         opt.rank, sp ? "verify-trunk" : "decode-trunk", R, layer_graphs.instantiations());
         // Plain steps check the layers' checkpoints together with the head's (step), without a host round trip mid-step:
         // the flag is sticky and travels inside the head's argmax exchange, so a layer checkpoint on either rank throws on
         // both ranks after that one exchange and before any token is returned.
@@ -2802,7 +2843,7 @@ struct Engine::Impl {
     // remains stream-ordered after the graph so it can publish its next epoch.
     void enqueue_head(unsigned rows, unsigned* flags, unsigned flag_stride, bool draft = false) {
         const HeadGraphBinding key{draft ? nullptr : X, draft ? nullptr : hfin, draft ? m_h : hidden,
-                                   flags, rows, flag_stride};
+                                   flags, rows, flag_stride, lib.workspace_generation()};
         const auto work = [&] {
             if (key.residual) {
                 D::hc_final(key.residual, key.final, rows, stream);
@@ -2815,7 +2856,7 @@ struct Engine::Impl {
             D::argmax(logits, vocab_n, vocab0, amv, ami, flags, rows, stream, flag_stride);
         };
         const auto captures = head_graphs.instantiations();
-        if (profiling || !serve::forward_graphs_enabled() || !head_graphs.try_launch(key, stream, work)) {
+        if (profiling || !::strix::serve::forward_graphs_enabled() || !head_graphs.try_launch(key, stream, work)) {
             work();
             return;
         }

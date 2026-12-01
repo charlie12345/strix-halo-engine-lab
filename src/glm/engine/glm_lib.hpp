@@ -258,6 +258,7 @@ public:
             hip_ok(hipMalloc(&ws_, bytes + (guard ? kGuard : 0)), "workspace");
             alloc_log(ws_, bytes + (guard ? kGuard : 0), "strix workspace");
             ws_bytes_ = bytes;
+            ++ws_generation_;
             if (guard) hip_ok(hipMemset(static_cast<char*>(ws_) + bytes, 0xA5, kGuard), "guard");
         }
         d.workspace = bytes ? ws_ : nullptr;
@@ -327,7 +328,9 @@ public:
         }
         ws_ = fresh;
         ws_bytes_ = bytes;
+        ++ws_generation_;
     }
+    [[nodiscard]] std::uint64_t workspace_generation() const noexcept override { return ws_generation_; }
     void reserve(std::uint64_t bytes) const override { reserve(bytes, 0); }
     // Largest strix_matmul_workspace_bytes of any prepared linear at 1..rows rows (the GEMV calls of decode, of the
     // gemv-mode prefill and of the head), computed once per rows value (host-only queries).
@@ -382,6 +385,7 @@ public:
             if (ws_) hip_ok(hipFree(ws_), "free");
             hip_ok(hipMalloc(&ws_, bytes), "workspace");
             ws_bytes_ = bytes;
+            ++ws_generation_;
         }
         d.workspace = bytes ? ws_ : nullptr;
         d.workspace_bytes = bytes ? ws_bytes_ : 0;
@@ -593,6 +597,7 @@ private:
     strix_stream st_{};
     mutable void* ws_ = nullptr;
     mutable std::uint64_t ws_bytes_ = 0;
+    mutable std::uint64_t ws_generation_ = 0;
     mutable unsigned bound_rows_ = 0;
     mutable std::uint64_t bound_ = 0;
     std::uint8_t* stage_ = nullptr;

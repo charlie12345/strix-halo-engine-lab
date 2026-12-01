@@ -6,6 +6,7 @@
 #include "strix/hip_token_sampling.hpp"
 #include "strix/hip_token_sampling_device.hpp"
 #include "strix/serve/batch_sampling.hpp"
+#include "strix/serve/forward_graphs.hpp"
 
 #include "strix/deepseek41_attention_host.hpp"
 #include "strix/deepseek41_plan.hpp"
@@ -482,6 +483,18 @@ struct BatchForward::Impl {
     // STRIX_DS41_TRELLIS_HEADOUT (as DeviceForward): a step of R > 1 rows writes the head to head_rows ([slice k][max_rows]
     // [count], in place, R5..7 as 8 rows; not in the workspace bytes, like the trellis weights), R1 writes logits in place
     bool headout = false, head_rows_valid = false;
+    struct HeadBinding {
+        const float* stream_rows;
+        const float* residual;
+        const float* sub;
+        const float* low;
+        const float* high;
+        const ds41::HcMix* expand;
+        unsigned rows;
+        bool fused;
+        bool operator==(const HeadBinding&) const = default;
+    };
+    ::strix::serve::ForwardGraphs<HeadBinding, 16> head_graphs;
     [[nodiscard]] std::pair<const float*, std::size_t> logits_rows(std::uint32_t first, std::uint32_t vocab) const {
         if (head_rows_valid)
             for (std::size_t k = 0; k < trellis_head.size(); ++k)
@@ -704,6 +717,7 @@ struct BatchForward::Impl {
         s.position = 0;
     }
     ~Impl() {
+        head_graphs.clear();
         trellis_oa.reset();
         trellis.reset();
     }
@@ -2229,7 +2243,8 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
         stored_post();
     };
     const auto enqueue_site = [&](const Step* mix, ds41::HcMix* mixes_out, const ds41::HcMix* collapse_mixes, const float* norm_weight,
-                                  float* out, std::int8_t* codes, float* deltas, std::int32_t* sums) {
+                                  float* out, std::int8_t* codes, float* deltas, std::int32_t* sums,
+                                  bool retire_post = true) {
         ds41::HcSiteView v;
         v.rows = R;
         v.hidden = H;
@@ -2263,7 +2278,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
         v.a8_stride = H;
         const bool stored = post.on;
         ds41::enqueue_hc_site(v, st);
-        if (stored) stored_post();
+        if (stored && retire_post) stored_post();
     };
     // the weights of the steps after `from` (whole tensors in step order, the last one cut), up to prefetch_bytes;
     // the routed experts (which rows are unknown) and the embedding tables are skipped
@@ -3328,46 +3343,55 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
             break;
         }
         case Op::head: {
-            if (fuse_hc) {
-                enqueue_site(nullptr, nullptr, m.identity_pre ? nullptr : m.mix_ffn.p, m.devf("output_norm.weight"), m.h.p, m.site_codes.p,
-                             m.site_deltas.p, m.site_sums.p);
-            } else {
-                ds41::enqueue_hc_collapse(stream_now(), m.identity_pre ? nullptr : m.mix_ffn.p, R, H, m.h.p, st);
-                ds41::enqueue_rms_norm(m.h.p, m.devf("output_norm.weight"), R, H, H, 1e-20F, m.h.p, st);
-                ds41::enqueue_quantize_a8(m.h.p, H, R, m.site_codes.p, m.site_deltas.p, m.site_sums.p, st);
-            }
-            if (!m.trellis_head.empty() && m.headout) {  // same rows and bits, no staging (R1 in place, R > 1 to head_rows)
-                m.head_rows_valid = R > 1U;
-                for (std::size_t k = 0; k < m.trellis_head.size(); ++k) {
-                    const auto& [sl, site] = m.trellis_head[k];
-                    float* y = m.head_rows_valid ? m.head_rows.p + k * W * sl.count : m.logits.p + sl.first;
-                    ds41::enqueue_trellis_linear_rows(*site, m.h.p, y, R, H, m.head_rows_valid ? sl.count : V, W, 5U, st);
+            m.head_rows_valid = !m.trellis_head.empty() && m.headout && R > 1U;
+            const Impl::HeadBinding key{stream_now(), post.on ? post.residual : nullptr, post.on ? post.sub : nullptr,
+                post.on ? post.sub_low : nullptr, post.on ? post.sub_high : nullptr, post.on ? post.mixes : nullptr,
+                R, fuse_hc};
+            const auto enqueue_head = [&] {
+                if (fuse_hc) {
+                    enqueue_site(nullptr, nullptr, m.identity_pre ? nullptr : m.mix_ffn.p, m.devf("output_norm.weight"), m.h.p, m.site_codes.p,
+                                 m.site_deltas.p, m.site_sums.p, false);
+                } else {
+                    ds41::enqueue_hc_collapse(stream_now(), m.identity_pre ? nullptr : m.mix_ffn.p, R, H, m.h.p, st);
+                    ds41::enqueue_rms_norm(m.h.p, m.devf("output_norm.weight"), R, H, H, 1e-20F, m.h.p, st);
+                    ds41::enqueue_quantize_a8(m.h.p, H, R, m.site_codes.p, m.site_deltas.p, m.site_sums.p, st);
                 }
-                // gate runs (gather) and world-1 kept logits read [row][vocab]: the rows go to logits too
-                if (m.head_rows_valid && (m.options.gather_logits || (m.options.slice_logits && !m.distributed())))
-                    for (const auto& [sl, site] : m.trellis_head) {
-                        const auto [rp, rs] = m.logits_rows(sl.first, V);
-                        check(hipMemcpy2DAsync(m.logits.p + sl.first, std::size_t{V} * 4U, rp, rs * 4U, std::size_t{sl.count} * 4U, R,
-                                               hipMemcpyDeviceToDevice, st),
-                              "head rows");
+                if (!m.trellis_head.empty() && m.headout) {  // same rows and bits, no staging (R1 in place, R > 1 to head_rows)
+                    for (std::size_t k = 0; k < m.trellis_head.size(); ++k) {
+                        const auto& [sl, site] = m.trellis_head[k];
+                        float* y = m.head_rows_valid ? m.head_rows.p + k * W * sl.count : m.logits.p + sl.first;
+                        ds41::enqueue_trellis_linear_rows(*site, m.h.p, y, R, H, m.head_rows_valid ? sl.count : V, W, 5U, st);
                     }
-            } else if (!m.trellis_head.empty()) {  // trellis head (ds41-trellis-k5-v1:head): logits[row][slice] from F32 h
-                for (const auto& [sl, site] : m.trellis_head) ds41::enqueue_trellis_linear(*site, m.h.p, m.logits.p + sl.first, R, H, V, false, st);
-            } else {
-                ds41::Q8A8View v;
-                m.site_weight(v, "output.weight");  // this rank's vocabulary slice
-                v.width = H;
-                v.first = 0;
-                v.count = m.head_slice.count;
-                v.per_group = m.head_slice.count;
-                v.codes = m.site_codes.p;
-                v.deltas = m.site_deltas.p;
-                v.rows = R;
-                v.x_stride = H;
-                v.out_stride = V;
-                v.out = m.logits.p + m.head_slice.first;
-                ds41::enqueue_q8_0_a8(v, st);
-            }
+                    // gate runs (gather) and world-1 kept logits read [row][vocab]: the rows go to logits too
+                    if (m.head_rows_valid && (m.options.gather_logits || (m.options.slice_logits && !m.distributed())))
+                        for (const auto& [sl, site] : m.trellis_head) {
+                            const auto [rp, rs] = m.logits_rows(sl.first, V);
+                            check(hipMemcpy2DAsync(m.logits.p + sl.first, std::size_t{V} * 4U, rp, rs * 4U, std::size_t{sl.count} * 4U, R,
+                                                   hipMemcpyDeviceToDevice, st),
+                                  "head rows");
+                        }
+                } else if (!m.trellis_head.empty()) {  // trellis head (ds41-trellis-k5-v1:head): logits[row][slice] from F32 h
+                    for (const auto& [sl, site] : m.trellis_head) ds41::enqueue_trellis_linear(*site, m.h.p, m.logits.p + sl.first, R, H, V, false, st);
+                } else {
+                    ds41::Q8A8View v;
+                    m.site_weight(v, "output.weight");  // this rank's vocabulary slice
+                    v.width = H;
+                    v.first = 0;
+                    v.count = m.head_slice.count;
+                    v.per_group = m.head_slice.count;
+                    v.codes = m.site_codes.p;
+                    v.deltas = m.site_deltas.p;
+                    v.rows = R;
+                    v.x_stride = H;
+                    v.out_stride = V;
+                    v.out = m.logits.p + m.head_slice.first;
+                    ds41::enqueue_q8_0_a8(v, st);
+                }
+            };
+            auto* programs = ::strix::serve::forward_graphs_enabled() && !tr && !m.options.layer_timing && capture_at < 0
+                ? m.head_graphs.programs(key) : nullptr;
+            m.head_graphs.run(programs, 0U, st, enqueue_head);
+            if (fuse_hc && post.on) stored_post();
             if (m.options.gather_logits) {  // gate runs: every row's slices exchanged so both ranks hold every logit
                 const auto other = ds41::vocab_slice(c.vocab_size, 2U, 1U - m.options.rank);
                 for (std::uint32_t r = 0; r < R; ++r)

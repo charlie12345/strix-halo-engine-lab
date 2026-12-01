@@ -1,5 +1,6 @@
 #include "strix/exec/cohort_limits.hpp"
 #include "strix/serve/slot_windows.hpp"
+#include "strix/serve/forward_graphs.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "minimax/engine/route_identity.hpp"
@@ -308,7 +309,7 @@ public:
         load_.reset();
     }
     // out[t][N] = in[t][I] @ W; gemv (the decode entry point) when `gemv`, else gemm.
-    void mm(const Lin& l, const float* in, float* out, std::uint64_t t, bool gemv) {
+    void mm(const Lin& l, const float* in, float* out, std::uint64_t t, bool gemv, hipStream_t stream = nullptr) {
         if (t == 0) return;
         strix_matmul_desc d{};
         strix_matmul_desc_init(&d);
@@ -327,11 +328,16 @@ public:
             if (ws_) hip_ok(hipFree(ws_), "free");
             hip_ok(hipMalloc(&ws_, bytes), "workspace");
             ws_bytes_ = bytes;
+            ++ws_generation_;
         }
         d.workspace = bytes ? ws_ : nullptr;
         d.workspace_bytes = bytes ? ws_bytes_ : 0;
-        lib_ok(gemv ? strix_gemv(ctx_, &d, &st_) : strix_gemm(ctx_, &d, &st_), gemv ? "gemv" : "gemm");
+        auto st = st_;
+        st.hip_stream = stream;
+        lib_ok(gemv ? strix_gemv(ctx_, &d, &st) : strix_gemm(ctx_, &d, &st), gemv ? "gemv" : "gemm");
     }
+
+    [[nodiscard]] std::uint64_t workspace_generation() const noexcept { return ws_generation_; }
 
     // The largest workspace mm(l, in, out, t, .) needs for t = 1..t_max (host-only queries on the given buffers, which
     // must hold t_max rows of l.cols / l.rows floats).
@@ -357,6 +363,7 @@ public:
             if (ws_) hip_ok(hipFree(ws_), "free");
             hip_ok(hipMalloc(&ws_, bytes), "workspace");
             ws_bytes_ = bytes;
+            ++ws_generation_;
         }
         reserved_ = true;
     }
@@ -521,6 +528,7 @@ private:
     strix_stream st_{};
     void* ws_ = nullptr;
     std::uint64_t ws_bytes_ = 0;
+    std::uint64_t ws_generation_ = 0;
     std::unique_ptr<Load> load_;
     std::deque<Pending> pending_;
     std::uint64_t raw_seq_ = 0;
@@ -873,11 +881,22 @@ struct Engine::Impl {
     }
     static std::size_t tmark_at(unsigned L, unsigned phase) { return 1 + std::size_t{L} * StepTrace::kPhases + phase; }
 
+    struct HeadBinding {
+        const float* input;
+        std::uint64_t workspace;
+        std::size_t rows;
+        bool sp4;
+        bool operator==(const HeadBinding&) const = default;
+    };
+    std::optional<device::native::StreamOwner> head_capture_stream;
+    ::strix::serve::ForwardGraphs<HeadBinding, 16> head_graphs;
+
     // The events and streams created once per Engine (decode 13:52: ~154 runtime signals left at exit otherwise; one
     // Engine per process made it harmless, re-created Engines would leak). Device buffers stay with the process.
     ~Impl() {
         if (pf_comm_inflight) comm.cancel_pending("MiniMax destroyed during grouped prefill");
         (void)hipDeviceSynchronize();
+        head_graphs.clear();
         for (auto& bank : pf_fences) {
             for (auto ev : bank.last_r_use) if (ev) (void)hipEventDestroy(ev);
             for (auto ev : bank.p_free) if (ev) (void)hipEventDestroy(ev);
@@ -2988,8 +3007,9 @@ struct Engine::Impl {
         std::fflush(stdout);
     }
     // One grouped small-M SP4 launch over `count` projections of the same input (<= 8 rows, FP16 group-scale form).
-    void sp4_launch(const float* x, unsigned width, unsigned rows, std::span<const strix::core::ResidentRowProjection> pr) {
-        const auto st = strix::core::enqueue_resident_q8_projections<4>(x, width, rows, pr, nullptr,
+    void sp4_launch(const float* x, unsigned width, unsigned rows, std::span<const strix::core::ResidentRowProjection> pr,
+                    hipStream_t stream = nullptr) {
+        const auto st = strix::core::enqueue_resident_q8_projections<4>(x, width, rows, pr, stream,
                                                                         strix::core::LowBitArithmetic::f16_group_scale);
         if (st != hipSuccess) throw std::runtime_error("decode sp4: launch refused (geometry or alignment)");
     }
@@ -2997,19 +3017,35 @@ struct Engine::Impl {
         const strix::core::ResidentRowProjection pr[3] = {{s.q, kQLocal, qo}, {s.k, kKVLocal, ko}, {s.v, kKVLocal, vo}};
         sp4_launch(x, kHidden, rows, pr);
     }
-    void sp4_one(const strix::weight::ResidentMatrixView& m, unsigned outputs, const float* x, unsigned rows, float* out) {
+    void sp4_one(const strix::weight::ResidentMatrixView& m, unsigned outputs, const float* x, unsigned rows, float* out,
+                 hipStream_t stream = nullptr) {
         const strix::core::ResidentRowProjection pr[1] = {{m, outputs, out}};
-        sp4_launch(x, static_cast<unsigned>(m.columns), rows, pr);
+        sp4_launch(x, static_cast<unsigned>(m.columns), rows, pr, stream);
     }
     // The head of a decode call (rows <= 8): SP4 rows when bound, else the trellis library's gemv as always.
     void head_decode(const float* rows_in, std::size_t n) {
-        for (std::size_t first = 0; first < n; first += kMaxStepRows) {
-            const auto count = std::min<std::size_t>(kMaxStepRows, n - first);
-            const auto* x = rows_in + first * kHidden;
-            auto* y = logits + first * vn;
-            if (sp4_head_on) sp4_one(sp4_head, static_cast<unsigned>(vn), x, static_cast<unsigned>(count), y);
-            else lib.mm(head, x, y, count, true);
+        const auto enqueue = [&](hipStream_t stream) {
+            for (std::size_t first = 0; first < n; first += kMaxStepRows) {
+                const auto count = std::min<std::size_t>(kMaxStepRows, n - first);
+                const auto* x = rows_in + first * kHidden;
+                auto* y = logits + first * vn;
+                if (sp4_head_on) sp4_one(sp4_head, static_cast<unsigned>(vn), x, static_cast<unsigned>(count), y, stream);
+                else lib.mm(head, x, y, count, true, stream);
+            }
+        };
+        // One graph per head call of at most one step of rows; a wider call runs its slices eagerly.
+        if (gemv && !profiling && !tracing() && !mom_on && n <= kMaxStepRows && ::strix::serve::forward_graphs_enabled()) {
+            if (!head_capture_stream) {
+                try { head_capture_stream.emplace(); }
+                catch (const std::runtime_error&) { (void)hipGetLastError(); }
+            }
+            if (head_capture_stream) {
+                const HeadBinding key{rows_in, lib.workspace_generation(), n, sp4_head_on};
+                const auto recording = head_capture_stream->get();
+                if (head_graphs.try_launch_on(key, recording, nullptr, [&] { enqueue(recording); })) return;
+            }
         }
+        enqueue(nullptr);
     }
 
     // Head on `n` rows of hn (this rank's vocabulary half), then the global argmax of each row through the shared

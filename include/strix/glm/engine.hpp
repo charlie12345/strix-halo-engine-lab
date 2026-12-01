@@ -166,6 +166,7 @@ public:
     }
     // Grow the shared matmul workspace to >= bytes now (so no call allocates later); default: no workspace to reserve.
     virtual void reserve(std::uint64_t workspace_bytes) const { (void)workspace_bytes; }
+    virtual std::uint64_t workspace_generation() const noexcept { return 0U; }
 };
 // One slot's window inside a multi-slot verify call: rows row0 .. row0 + n - 1 of the call (consecutive positions).
 struct SpecSeg {
@@ -208,6 +209,7 @@ struct CallCtx {
     void (*split_mid)(void*) = nullptr;
     void* split_mid_ctx = nullptr;
     unsigned flag_stride = 0;  // drafter: per-row flags when several slots share DSA
+    unsigned graph_stage = ~0U;  // native decode layer, or eager
 };
 
 // ---------------------------------------------------------------- seams

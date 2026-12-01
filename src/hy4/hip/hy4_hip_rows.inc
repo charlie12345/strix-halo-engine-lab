@@ -74,12 +74,12 @@ struct VrowsGraphKey {
     bool operator==(const VrowsGraphKey&) const = default;
 };
 
-using VrowsGraphs = strix::exec::KeyedWidthGraphs<VrowsGraphKey, strix::exec::kWidthGraphCacheEntries>;
+using VrowsGraphs = strix::serve::ForwardGraphs<VrowsGraphKey, strix::exec::kWidthGraphCacheEntries>;
 // One FFN stage per local layer and one output stage, using the same verify arena.
 std::optional<VrowsGraphs> vrows_graphs;
 
 void allocate_verify() {
-    if (strix::envcfg::flag("STRIX_HY4_WIDTH_GRAPHS", false))
+    if (strix::serve::forward_graphs_enabled() && strix::envcfg::flag("STRIX_HY4_WIDTH_GRAPHS", true))
         vrows_graphs.emplace(std::size_t{last - first} + 1U);
     const std::size_t R = vr.max, h = c.hidden, hmax = 64U * c.v_head, row = c.kv_lora + c.qk_rope, K = c.top_k, L = c.latent;
     const std::size_t qmax = 64U * std::size_t{c.qk_head()};
@@ -803,7 +803,8 @@ void enqueue_vrows_site(std::uint32_t l, const char* prefix, const char* norm_na
 
 template <class Work>
 void run_vrows_stage(VrowsGraphs::Programs* programs, std::size_t stage_index, Work&& work) {
-    if (!programs || !vrows_graphs->try_launch(*programs, stage_index, s, work)) work();
+    if (!programs) work();
+    else vrows_graphs->run(programs, stage_index, s, work);
 }
 
 // One verify pass: rows r = 0 .. R-1 = tokens[r] at positions pos + r; greedy id per row (vr.greedy), logits rows on the

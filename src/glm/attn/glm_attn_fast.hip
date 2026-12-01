@@ -1154,6 +1154,7 @@ bool dense_lane_forced() {
 // Auto (attention, default when nothing is forced): staged when the caller bounds n <= 1024 and rows <= 4 - measured
 // three measurements on the pair, ctx 1024: R1 26.3/25.7/25.7 vs lane 35.0/34.5/34.5 us, R2 -1.5..-2.7, R4 -3.4..-4.5 us; lane
 // stays faster at R8 and at n = 2048. Unknown bound (0) = lane.
+std::atomic<std::uint64_t> g_launch_generation{0U};
 std::atomic<int> g_scores_schedule{-1};  // -1: not read yet; 0 staged; 1 lane; 2 auto
 bool scores_staged(unsigned max_tokens, unsigned rows) {
     int v = g_scores_schedule.load(std::memory_order_relaxed);
@@ -1197,12 +1198,18 @@ void f16_table(float* out, hipStream_t s) {
     f16_table_kernel<<<256, 256, 0, s>>>(out);
     ok(hipGetLastError(), "glm fast f16_table");
 }
-void set_dense_schedule(DenseSchedule d) { g_dense_schedule.store(d == DenseSchedule::kLane ? 1 : 0); }
+std::uint64_t launch_generation() noexcept { return g_launch_generation.load(std::memory_order_relaxed); }
+
+void set_dense_schedule(DenseSchedule d) {
+    g_dense_schedule.store(d == DenseSchedule::kLane ? 1 : 0);
+    g_launch_generation.fetch_add(1U, std::memory_order_relaxed);
+}
 void set_scores_schedule(DenseSchedule d) { g_scores_schedule.store(d == DenseSchedule::kLane ? 1 : 0); }
 void set_scores_auto() { g_scores_schedule.store(2); }
 void set_dense_tile(unsigned outputs) {
     if (outputs != 8 && outputs != 16) throw std::invalid_argument("set_dense_tile: 8 or 16");
     g_dense_tile.store(outputs);
+    g_launch_generation.fetch_add(1U, std::memory_order_relaxed);
 }
 
 void dense_f16(const DenseJob* jobs, unsigned njobs, unsigned rows, hipStream_t s) {
@@ -1464,22 +1471,27 @@ void dsa_store(const DsaRows& d, const float* latent, const float* key, const fl
     dsa_pool_kernel<<<d.rows, 128, 0, s>>>(d, w, flag, flag_stride);
     ok(hipGetLastError(), "glm fast dsa_store");
 }
-void indexer_score(const DsaRows& d, const float* qI, const float* wraw, std::uint32_t* keys, unsigned key_stride,
-                   std::uint32_t* hist0, unsigned p_bound, hipStream_t s, bool same_slot) {
-    check_rows(d.rows);
-    if (p_bound == 0) return;
-    const unsigned tiles = (p_bound + kScoreThreads - 1) / kScoreThreads;
+IndexerScoreLaunch indexer_score_launch(unsigned rows, unsigned p_bound, bool same_slot) {
+    if (p_bound == 0U) return {};
     unsigned rg = indexer_score_rows();
     // Auto (6, default; attention measurement node 1 00:54, gate 17/17 bitwise; same-slot rows = a spec verify window, which the
     // caller states): us rg1 / rk1 (5) / rk2 (3): 8K (2,048 pools) R2 16.8 / 15.5 / 24.0, R4 26.3 / 16.0 / 23.9,
     // R8 49.3 / 22.9 / 33.6; 32K (8,192 pools) R2 62.6 / 93.5 / 49.4, R4 91.7 / 168.9 / 81.3, R8 163.9 / 307.9 / 182.6;
     // R1 and separate slots: rg1. Between 2,048 and 8,192 pools unmeasured -> rg1. Same bits either way.
-    if (rg == 6) rg = (same_slot && d.rows >= 2) ? (p_bound <= 2048U ? 5U : (p_bound >= 8192U && d.rows <= 4 ? 3U : 1U)) : 1U;
-    const unsigned rk_tiles = (p_bound + 2 * kScoreThreads - 1) / (2 * kScoreThreads);
+    if (rg == 6) rg = (same_slot && rows >= 2) ? (p_bound <= 2048U ? 5U : (p_bound >= 8192U && rows <= 4 ? 3U : 1U)) : 1U;
+    const unsigned width = (rg == 3 || rg == 5) ? 2 * kScoreThreads : kScoreThreads;
+    return {rg, (p_bound + width - 1) / width};
+}
+
+void indexer_score(const DsaRows& d, const float* qI, const float* wraw, std::uint32_t* keys, unsigned key_stride,
+                   std::uint32_t* hist0, unsigned p_bound, hipStream_t s, bool same_slot) {
+    check_rows(d.rows);
+    const auto [rg, tiles] = indexer_score_launch(d.rows, p_bound, same_slot);
+    if (tiles == 0U) return;
     if (rg == 3)
-        gscan::score_rk_kernel<GlmScan, 2><<<dim3(rk_tiles, (d.rows + 1) / 2), kScoreThreads, 0, s>>>(d, qI, wraw, keys, key_stride, hist0);
+        gscan::score_rk_kernel<GlmScan, 2><<<dim3(tiles, (d.rows + 1) / 2), kScoreThreads, 0, s>>>(d, qI, wraw, keys, key_stride, hist0);
     else if (rg == 5)
-        gscan::score_rk_kernel<GlmScan, 1><<<dim3(rk_tiles, d.rows), kScoreThreads, 0, s>>>(d, qI, wraw, keys, key_stride, hist0);
+        gscan::score_rk_kernel<GlmScan, 1><<<dim3(tiles, d.rows), kScoreThreads, 0, s>>>(d, qI, wraw, keys, key_stride, hist0);
     else if (rg == 1)
         gscan::score_kernel<GlmScan><<<dim3(tiles, d.rows), kScoreThreads, 0, s>>>(d, qI, wraw, keys, key_stride, hist0);
     else  // RG=4 requests use RG=2 to stay within the LDS budget.
@@ -1499,6 +1511,10 @@ void mla_absorb(const float* q, const std::uint16_t* kv_b, unsigned heads, float
     by_rows<AbsorbGo>(rows, q, kv_b, heads, qt, mkey, s);
     ok(hipGetLastError(), "glm fast mla_absorb");
 }
+bool mla_scores_staged(unsigned max_tokens, unsigned rows) {
+    return scores_staged(max_tokens, rows);
+}
+
 template <class Policy, class... Context>
 void mla_scores_policy(const DsaRows& d, const std::uint32_t* tokens, const std::uint32_t* n, const float* qt, unsigned heads,
                        float* sc, std::uint32_t* mkey, hipStream_t s, unsigned max_tokens, Context... context) {
@@ -1526,6 +1542,7 @@ void mla_softmax(const std::uint32_t* n, const float* sc, const std::uint32_t* m
 void set_mla_pv_variant(unsigned v) {
     if (v > 2) throw std::invalid_argument("set_mla_pv_variant: 0, 1 or 2");
     g_mla_pv_variant.store(static_cast<int>(v));
+    g_launch_generation.fetch_add(1U, std::memory_order_relaxed);
 }
 template <class Policy, class... Context>
 void mla_pv_policy(const DsaRows& d, const std::uint32_t* tokens, const std::uint32_t* n, const float* p, unsigned heads,

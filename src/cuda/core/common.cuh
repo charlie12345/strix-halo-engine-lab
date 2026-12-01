@@ -8,6 +8,9 @@
 #include <cstdint>
 #if defined(STRIX_CUDA_CHECK_PDL_IMAGE)
 #include "../arch/capability.hpp"
+
+#include <array>
+#include <unordered_map>
 #endif
 
 namespace strix::cuda_core {
@@ -78,14 +81,31 @@ private:
     bool previous_;
 };
 
+#if defined(STRIX_CUDA_CHECK_PDL_IMAGE)
+inline bool pdl_image_supported(const void* kernel) {
+    // CUDA runtime images for one host stub can differ across devices.
+    // Submission threads retain their own cache and never contend on a launch.
+    static thread_local std::array<std::unordered_map<const void*, bool>, 64> images;
+    int device = -1;
+    if (cudaGetDevice(&device) != cudaSuccess || device < 0 ||
+        static_cast<std::size_t>(device) >= images.size()) return false;
+    auto& kernels = images[static_cast<std::size_t>(device)];
+    if (const auto found = kernels.find(kernel); found != kernels.end()) return found->second;
+
+    cudaFuncAttributes attr{};
+    if (cudaFuncGetAttributes(&attr, kernel) != cudaSuccess) return false;
+    // A newer device can JIT an older virtual image without a dependency wait.
+    const bool supported = attr.binaryVersion >= 90 && attr.ptxVersion >= 90;
+    kernels.emplace(kernel, supported);
+    return supported;
+}
+#endif
+
 template <class Kernel>
 bool pdl_enabled_for(Kernel kernel) {
     if (explicit_graph_edges || !pdl_enabled()) return false;
 #if defined(STRIX_CUDA_CHECK_PDL_IMAGE)
-    if (!cuda::arch::has_pdl()) return false;
-    // A newer device can JIT an older virtual image that has no PDL wait.
-    cudaFuncAttributes attr{};
-    return cudaFuncGetAttributes(&attr, kernel) == cudaSuccess && attr.ptxVersion >= 90;
+    return pdl_image_supported(reinterpret_cast<const void*>(kernel));
 #else
     (void)kernel;
     return true;

@@ -911,7 +911,8 @@ struct CudaEngine::Impl {
         if (shadow_on() && d8_end != committed) throw std::logic_error("forward_rows: decode shadow (decode_attn8 / decode_nvfp4) behind the committed prefix (window_prologue not run)");
         const std::uint32_t key = rows * 4 + static_cast<std::uint32_t>(want) + (tree_mode ? 1u << 16 : 0u);  // tree graphs keyed apart
         const auto enqueue = [&] { trunk(rows, want); };
-        const bool replay = graphs_on && ::strix::serve::forward_graphs_enabled() && graphs.try_launch(key, s, enqueue);
+        const bool replay = ::strix::serve::capture_eligible({.route_supported = graphs_on}) &&
+            graphs.try_launch(key, s, enqueue);
         if (!replay) enqueue();
         last_nodes = replay ? graphs.nodes([&](auto candidate) { return candidate == key; }) : 0U;
         last_rows = rows;
@@ -1191,7 +1192,7 @@ struct CudaEngine::Impl {
                                                 ss.dev.g_row0, ss.dev.g_rows, ss.dev.g_slot}, s));
         const std::uint32_t key = rows | (n << 8) | (static_cast<std::uint32_t>(want) << 16) | (auto_commit ? 1u << 20 : 0u);
         const auto enqueue = [&] { trunk_slots(rows, n, want, auto_commit); };
-        const bool replay = graphs_on && ::strix::serve::forward_graphs_enabled() && ss.graphs.try_launch(key, s, [&] {
+        const bool replay = ::strix::serve::capture_eligible({.route_supported = graphs_on}) && ss.graphs.try_launch(key, s, [&] {
             // The slot graph's existing organization uses the same no-read-ahead binding.
             const cc::Nvfp4ReadaheadScope no_readahead(0);
             enqueue();
@@ -2007,7 +2008,7 @@ struct CudaEngine::Impl {
     // are device-side, as in the verify graph, so the same operands run without ~24 stream-ordered launch gaps. The first call
     // per pointer runs eagerly (any lazy workspace growth happens outside a capture); flush chunks (rows > 1) stay eager.
     void mtp_body_launch(const float* hidden_dev, std::uint32_t rows) {
-        if (!graphs_on || !::strix::serve::forward_graphs_enabled() || rows != 1) {
+        if (!::strix::serve::capture_eligible({.route_supported = graphs_on && rows == 1U})) {
             mtp_body(hidden_dev, rows);
             return;
         }

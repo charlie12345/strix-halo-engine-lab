@@ -1,12 +1,40 @@
 #pragma once
 
-#include "strix/device/runtime.hpp"
-#include "strix/serve/forward_graphs.hpp"
 #include "strix/spec/verify/pair_verify.hpp"
+
+#include <bit>
+#include <span>
+#include <stdexcept>
+
+namespace strix::serve {
+
+// Interpret the reply after the caller has retired its transport and stream.
+template <class Out, class Control, unsigned MaxRows>
+[[nodiscard]] Out reply_to_verify(const spec::PairVerifyReply<Control, MaxRows>& reply,
+                                  unsigned rows, Control& control) {
+    if (reply.mismatch) throw std::runtime_error("spec control word mismatch between ranks (cycle / step / kind)");
+    if (rows == 0U || rows > MaxRows) throw std::invalid_argument("invalid pair verify reply row count");
+    control = reply.control;
+    const auto has_bits = [](float value) { return std::bit_cast<std::uint32_t>(value) != 0U; };
+    if (has_bits(control.mtp_max) || has_bits(control.mtp_sum) || has_bits(reply.rank1_max) || has_bits(reply.rank1_sum))
+        spec::merge_pair_verify_normalizer(control, reply.rank1_max, reply.rank1_sum);
+    Out out;
+    out.replay_flag = control.replay_flag != 0;
+    out.id.reserve(rows);
+    out.flag.reserve(rows);
+    for (const auto& pick : std::span<const spec::PairVerifyPick>(reply.picks, rows)) {
+        out.id.push_back(pick.id);
+        out.flag.push_back(pick.flag);
+    }
+    return out;
+}
+
+}  // namespace strix::serve
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
 
-#include <stdexcept>
+#include "strix/device/runtime.hpp"
+#include "strix/serve/forward_graphs.hpp"
 
 #if defined(__HIPCC__)
 #include "strix/pair/producer_publish_hip.hpp"

@@ -3388,7 +3388,8 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                     ds41::enqueue_q8_0_a8(v, st);
                 }
             };
-            auto* programs = ::strix::serve::forward_graphs_enabled() && !tr && !m.options.layer_timing && capture_at < 0
+            auto* programs = ::strix::serve::capture_eligible({
+                .profiling = m.options.layer_timing, .tracing = static_cast<bool>(tr), .layer_dump = capture_at >= 0})
                 ? m.head_graphs.programs(key) : nullptr;
             m.head_graphs.run(programs, 0U, st, enqueue_head);
             if (fuse_hc && post.on) stored_post();

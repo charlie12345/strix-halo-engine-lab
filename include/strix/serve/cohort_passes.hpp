@@ -68,6 +68,35 @@ void for_each_keep_pass(std::span<const Keep> keeps, bool batch, std::uint32_t t
     });
 }
 
+// Fixed scratch tiles retain their original row order and keep the short final tile.
+template <class Run>
+void for_each_row_tile(unsigned rows, unsigned tile_rows, Run&& run) {
+    if (tile_rows == 0U) throw std::invalid_argument("row tile capacity must be positive");
+    for (unsigned first = 0; first < rows;) {
+        const auto count = std::min(tile_rows, rows - first);
+        run(first, count);
+        first += count;
+    }
+}
+
+// Wide verify keeps each speculative window intact. The binding supplies the
+// window descriptor type and its flags for the shared row partition.
+template <class Spec, class Run>
+void for_each_row_tile(unsigned rows, unsigned tile_rows, const Spec* spec, Run&& run) {
+    if (rows <= tile_rows) {
+        run(0U, rows, spec);
+    } else if (spec) {
+        for (unsigned i = 0; i < spec->nseg; ++i) {
+            const auto& segment = spec->seg[i];
+            const Spec window{segment.slot, segment.n_rep, segment.cur, spec->row_flag + segment.row0,
+                              spec->replay_flag};
+            run(segment.row0, segment.n, &window);
+        }
+    } else {
+        for_each_row_tile(rows, tile_rows, [&](unsigned first, unsigned count) { run(first, count, spec); });
+    }
+}
+
 struct CohortPasses {
     unsigned count = 0U;
     unsigned base = 0U;

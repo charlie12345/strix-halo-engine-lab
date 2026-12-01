@@ -7,9 +7,11 @@
 #include <array>
 #include <atomic>
 #include <cstddef>
+#include <cstdio>
 #include <cstdint>
 #include <span>
 #include <stdexcept>
+#include <string_view>
 
 namespace strix::serve {
 
@@ -84,6 +86,56 @@ private:
     static const bool enabled = envcfg::flag("STRIX_SERVE_FORWARD_GRAPHS", true, EnvFlagMatch::exact);
     return enabled;
 }
+
+struct ForwardGraphDiagnostics {
+    bool route_supported = true;
+    bool capturing = false;
+    bool profiling = false;
+    bool tracing = false;
+    bool layer_dump = false;
+    bool null_site = false;
+    bool route_log = false;
+    bool route_tap = false;
+    bool workspace_guard = false;
+};
+
+[[nodiscard]] inline bool capture_eligible(const ForwardGraphDiagnostics& state) {
+    return state.route_supported && !state.capturing && !state.profiling && !state.tracing &&
+           !state.layer_dump && !state.null_site && !state.route_log && !state.route_tap &&
+           !state.workspace_guard && forward_graphs_enabled();
+}
+
+class DecodeGraphStats {
+public:
+    DecodeGraphStats(std::string_view model, unsigned rank)
+        : model_(model), rank_(rank), enabled_(envcfg::flag("STRIX_DECODE_GRAPH_STATS", false)) {}
+
+    void capture(const char* route, unsigned width, unsigned before, unsigned captures) const {
+        if (enabled_ && before != captures)
+            std::fprintf(stderr, "strix-decode-graph/v1 model=%.*s rank=%u route=%s width=%u captures=%u\n",
+                         static_cast<int>(model_.size()), model_.data(), rank_, route, width, captures);
+    }
+
+    void pair_capture(bool verify, unsigned width, unsigned messages, unsigned before,
+                      unsigned captures, std::uint64_t runs) const {
+        if (enabled_ && before != captures)
+            std::fprintf(stderr, "strix-decode-graph/v1 model=%.*s rank=%u route=pair-%s width=%u exchanges=%u captures=%u replays=%llu\n",
+                         static_cast<int>(model_.size()), model_.data(), rank_, verify ? "verify" : "decode",
+                         width, messages, captures, static_cast<unsigned long long>(runs));
+    }
+
+    void pair_summary(unsigned captures, std::uint64_t runs) const {
+        if (enabled_ && runs != 0U)
+            std::fprintf(stderr, "strix-decode-graph/v1 model=%.*s rank=%u route=pair-summary captures=%u replays=%llu\n",
+                         static_cast<int>(model_.size()), model_.data(), rank_, captures,
+                         static_cast<unsigned long long>(runs));
+    }
+
+private:
+    std::string_view model_;
+    unsigned rank_;
+    bool enabled_;
+};
 
 [[nodiscard]] inline bool mixed_forward_graphs_enabled(bool enabled_by_default) {
     return envcfg::flag("STRIX_INKLING_MIXED_PROGRAM", enabled_by_default);

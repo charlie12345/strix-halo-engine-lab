@@ -2411,8 +2411,9 @@ struct HipEngine::Impl {
         _Float16* const xh_pre = pre ? iu4.xh : nullptr;
         const float* carry = nullptr;  // the previous MLP output, not yet added to x
         const core::NullSite* null_site = packed.empty() ? dense_null_site(cfg.layers, H) : nullptr;
-        const bool use_programs = ::strix::serve::forward_graphs_enabled() && !null_site && n <= kMaxRows &&
-            !last_kv_only && (!packed.empty() || defer || n == 1U);
+        const bool use_programs = ::strix::serve::capture_eligible({
+            .route_supported = n <= kMaxRows && !last_kv_only && (!packed.empty() || defer || n == 1U),
+            .null_site = null_site != nullptr});
         if (use_programs && !ffn_graphs) ffn_graphs.emplace(cfg.layers);
         auto* programs = use_programs ? ffn_graphs->programs({
             ffn_workspace_generation, x, xn, gu, proj, xh_pre,

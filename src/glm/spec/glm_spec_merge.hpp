@@ -29,10 +29,6 @@ static_assert(std::is_standard_layout_v<MergeRow> && std::is_standard_layout_v<M
 inline constexpr std::size_t kMergeBytes = strix::spec::pair_verify_bytes<MergeCtl>(8U);
 static_assert(kMergeBytes == 168);
 
-// The device target path resolves the default zero normalizer itself. This
-// helper retains the original host arithmetic for callers carrying scores.
-void merge_mtp_normalizer(MergeCtl& rank0, float rank1_max, float rank1_sum);
-
 // Candidates are NaN-free (the head's C5 checkpoint owns non-finite detection).
 void merge_rank_order(std::span<MergeRow> mine, MergeCtl& ctl, std::span<const MergeRow> peer,
                       const MergeCtl& peer_ctl, std::uint32_t rank);

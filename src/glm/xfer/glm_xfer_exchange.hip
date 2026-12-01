@@ -408,8 +408,7 @@ void XferExchange::merge_batch(std::span<MergeRow> rows, std::span<MergeCtl> con
     const auto merge = [&](auto mine, auto& ctl, auto peer, const auto& pc) {
         spec::merge_rank_order(mine, ctl, peer, pc, rank_);
     };
-    if (rows.size() <= 8U) pair::exchange_segmented_merge<8>(rows, controls, ends, exchange, merge);
-    else pair::exchange_segmented_merge<exec::kCohortTableMaxRows>(rows, controls, ends, exchange, merge);
+    pair::exchange_segmented_merge(rows, controls, ends, exchange, merge);
     ++step_;
     layer_ = 0;
 }

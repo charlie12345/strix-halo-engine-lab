@@ -1,5 +1,6 @@
 #include <hip/hip_runtime.h>
 
+#include "strix/serve/cohort_passes.hpp"
 #include "strix/serve/pair_forward_graph.hpp"
 #include "serve/pair_verify_device.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
@@ -24,6 +25,7 @@
 // Weights: O_DIRECT reads through one pinned staging buffer (MiniMax DirectLoader pattern), rank slices per
 // tools/glm/split_plan.py (H128-aligned EXL3 slices, plain tensors by rows).
 #include "strix/glm/engine.hpp"
+#include "strix/model_data/glm_5_3_flash.hpp"
 #include "strix/pair/segmented_merge.hpp"
 #include "strix/pair/argmax_status.hpp"
 #include "strix/plan/rank_split.hpp"
@@ -529,8 +531,7 @@ public:
         const auto merge = [&](auto mine, auto& ctl, auto peer, const auto& pc) {
             spec::merge_rank_order(mine, ctl, peer, pc, rank_);
         };
-        if (rows.size() <= 8U) pair::exchange_segmented_merge<8>(rows, controls, ends, exchange, merge);
-        else pair::exchange_segmented_merge<exec::kCohortTableMaxRows>(rows, controls, ends, exchange, merge);
+        pair::exchange_segmented_merge(rows, controls, ends, exchange, merge);
     }
 
 private:
@@ -731,15 +732,11 @@ struct Engine::Impl {
                    std::equal(attention.data(), attention.data() + tiles, other.attention.data());
         }
     };
-    struct PairGraphRound {
-        PairGraphRound() noexcept : producer_publications(0) {}
-        xfer::XferExchange::ForwardReplay wire;
-        std::uint64_t producer_publications;
-    };
+    using PairGraphRound = ::strix::serve::PairForwardRound<xfer::XferExchange::ForwardReplay>;
     ::strix::serve::PairVerifyIo<Exchange::MergeCtl, exec::kCohortTableMaxRows> pair_verify;
     ::strix::serve::PairForwardGraph<PairGraphBinding, PairGraphRound, 16> pair_graphs;
     bool pair_moe_warm = false;
-    const bool head_graph_stats = strix::envcfg::flag("STRIX_DECODE_GRAPH_STATS", false);
+    const ::strix::serve::DecodeGraphStats decode_graph_stats{model_data::glm_5_3_flash::name, opt.rank};
     using IdReply = std::array<std::uint32_t, decode_rows>;
     struct DecodeInputs {
         IdReply tokens, slots;
@@ -2555,24 +2552,6 @@ struct Engine::Impl {
                                                  piece.rows, stream);
     }
 
-    // The local operators keep their native tiles. For a wide verify the
-    // KDA replay bank and the DSA launches are each chosen per window.
-    template <class Tile>
-    static void for_attention_tiles(unsigned rows, const SpecRows* spec, Tile&& tile) {
-        if (rows <= decode_rows) {
-            tile(0U, rows, spec);
-        } else if (spec) {
-            for (unsigned i = 0; i < spec->nseg; ++i) {
-                const auto& g = spec->seg[i];
-                const SpecRows window{g.slot, g.n_rep, g.cur, spec->row_flag + g.row0, spec->replay_flag};
-                tile(g.row0, g.n, &window);
-            }
-        } else {
-            for (unsigned first = 0; first < rows; first += decode_rows)
-                tile(first, std::min(decode_rows, rows - first), nullptr);
-        }
-    }
-
     void enqueue_pair_verify(xfer::XferExchange& exchange, unsigned rows, const SpecRows& spec) {
         const auto frame = exchange.verify_frame(stream);
         pair_verify.enqueue(frame.local, amv, ami, spec.row_flag, spec.replay_flag, rows, opt.rank, stream,
@@ -2580,84 +2559,55 @@ struct Engine::Impl {
                             [&](std::size_t bytes) { return exchange.exchange_verify(bytes, stream); });
     }
 
-    template <class Enqueue>
-    bool try_pair_forward(xfer::XferExchange& exchange, std::span<const Row> rows, unsigned layers_count,
-                          const SpecRows* spec, Enqueue&& enqueue) {
-        if (!native_step_paths || !moe_fast || !boundary_fused || units.active ||
-            profiling || layer_dump || null_layer >= 0 || route_log || kv_shard || strix::moe_core::route_tap_active() ||
-            strix::envcfg::lookup_unrecorded("STRIX_GLM_WS_GUARD") != nullptr)
-            return false;
-        const bool verify = spec != nullptr;
-        if (!verify && !defer_layer_flag) return false;
-        if (!pair_moe_warm) {
-            pair_moe_warm = std::ranges::none_of(layers, [&](const LayerW& w) {
-                return !w.mtp && w.moe && moe->warm_bytes(w.moew) != 0;
-            });
-            if (!pair_moe_warm) return false;
-        }
-        const auto phase = exchange.forward_replay_phase(stream);
-        if (!phase) return false;
+    bool bind_pair_forward_key(PairGraphBinding& key, unsigned phase, std::span<const Row> rows,
+                               const SpecRows* spec) {
         const auto width = static_cast<unsigned>(rows.size());
         const bool narrow = width <= decode_rows;
-        PairGraphBinding key{{.workspace = lib.workspace_generation(), .width = width,
-                              .ring_phase = *phase, .verify = verify, .r1b = strix::glm::r1b::active(),
-                              .producer = narrow && xb_publish_on(),
-                              .split = narrow && width >= 2 && split_policy().on(width),
-                              .fold = xfer::XferExchange::fold_enabled()}};
+        key.shape = {.workspace = lib.workspace_generation(), .width = width,
+                     .ring_phase = phase, .verify = spec != nullptr, .r1b = strix::glm::r1b::active(),
+                     .producer = narrow && xb_publish_on(),
+                     .split = narrow && width >= 2 && split_policy().on(width),
+                     .fold = xfer::XferExchange::fold_enabled()};
         bool valid_shape = true;
-        for_attention_tiles(width, spec, [&](unsigned first, unsigned count, const SpecRows* window) {
+        ::strix::serve::for_each_row_tile(width, decode_rows, spec, [&](unsigned first, unsigned count, const SpecRows* window) {
             const auto shape = attn->pair_graph_shape(rows.subspan(first, count), window != nullptr);
             if (shape) key.attention[key.tiles++] = *shape;
             else valid_shape = false;
         });
         if (!valid_shape) return false;
         key.layout.bind(rows, spec);
-        const unsigned reductions = 2U * layers_count;
-        const unsigned messages = reductions * exchange.reduction_messages(width) + 1U;
-        const auto captures_before = pair_graphs.instantiations();
-        bool prepared = false;
-        bool ran = false;
-        try {
-            ran = pair_graphs.try_run(key, stream, [&](PairGraphRound& round) {
-                struct Restore {
-                    Impl& model;
-                    float *x, *x2;
-                    unsigned layer;
-                    std::uint64_t publications;
-                    ~Restore() {
-                        model.lib.recording_forward(false);
-                        model.X = x;
-                        model.X2 = x2;
-                        model.cur_layer = layer;
-                        model.xb_publish_count = publications;
-                    }
-                } restore{*this, X, X2, cur_layer, xb_publish_count};
-                lib.recording_forward(true);
-                exchange.record_forward(round.wire, messages, [&] {
-                    enqueue();
-                    enqueue_head(width, verify ? spec->row_flag : flag, verify ? 1U : 0U);
-                    if (verify) enqueue_pair_verify(exchange, width, *spec);
-                    else exchange.enqueue_argmax(amv, ami, flag, width, stream);
-                });
-                round.producer_publications = xb_publish_count - restore.publications;
-            }, [&](const PairGraphRound& round) {
-                prepared = exchange.prepare_forward(round.wire, messages);
-                return prepared;
-            }, [&](const PairGraphRound& round) {
-                exchange.submit_forward(round.wire, reductions);
-                xb_publish_count += round.producer_publications;
-            });
-        } catch (...) {
-            if (prepared) exchange.fail_forward();
-            throw;
-        }
-        if (!ran) return false;
-        cur_layer = layers_count - 1U;
-        if (head_graph_stats && captures_before != pair_graphs.instantiations())
-            std::fprintf(stderr, "strix-decode-graph/v1 model=glm5 rank=%u route=pair-%s width=%u exchanges=%u captures=%u replays=%llu\n",
-                         opt.rank, verify ? "verify" : "decode", width, messages, pair_graphs.instantiations(),
-                         static_cast<unsigned long long>(pair_graphs.runs()));
         return true;
+    }
+
+    [[nodiscard]] ::strix::serve::ForwardGraphDiagnostics forward_diagnostics(bool route_supported) const {
+        return {.route_supported = route_supported, .capturing = pair_graphs.capturing(), .profiling = profiling,
+                .layer_dump = layer_dump != nullptr, .null_site = null_layer >= 0, .route_log = route_log,
+                .route_tap = strix::moe_core::route_tap_active()};
+    }
+
+    template <class Enqueue>
+    bool try_pair_forward(xfer::XferExchange& exchange, std::span<const Row> rows, unsigned layers_count,
+                          const SpecRows* spec, Enqueue&& enqueue) {
+        auto diagnostics = forward_diagnostics(native_step_paths && moe_fast && boundary_fused && !units.active && !kv_shard);
+        diagnostics.workspace_guard = strix::envcfg::lookup_unrecorded("STRIX_GLM_WS_GUARD") != nullptr;
+        const auto width = static_cast<unsigned>(rows.size());
+        return ::strix::serve::run_pair_forward(pair_graphs, exchange, stream, diagnostics,
+            {width, layers_count, spec != nullptr, defer_layer_flag}, {X, X2, cur_layer, xb_publish_count}, decode_graph_stats,
+            [&] {
+                if (!pair_moe_warm)
+                    pair_moe_warm = std::ranges::none_of(layers, [&](const LayerW& w) {
+                        return !w.mtp && w.moe && moe->warm_bytes(w.moew) != 0;
+                    });
+                return pair_moe_warm;
+            },
+            [&](PairGraphBinding& key, unsigned phase) { return bind_pair_forward_key(key, phase, rows, spec); },
+            [&](bool active) { lib.recording_forward(active); },
+            enqueue,
+            [&] {
+                enqueue_head(width, spec ? spec->row_flag : flag, spec ? 1U : 0U);
+                if (spec) enqueue_pair_verify(exchange, width, *spec);
+                else exchange.enqueue_argmax(amv, ami, flag, width, stream);
+            });
     }
 
     // sp != nullptr: speculative verify rows (one slot): checkpoints go to sp->row_flag[r], nothing throws here.
@@ -2782,10 +2732,8 @@ struct Engine::Impl {
             return;
         }
         CallCtx c{&lib, rows, slot_d, pos_d, flag, stream, !pfc, sp};
-        const bool capture = !pair_graphs.capturing() && ::strix::serve::forward_graphs_enabled() &&
-            (kind == ForwardKind::Plain || kind == ForwardKind::Verify) && native_step_paths &&
-            !profiling && !layer_dump && null_layer < 0 && !route_log && !kv_shard &&
-            !strix::moe_core::route_tap_active();
+        const bool capture = ::strix::serve::capture_eligible(
+            forward_diagnostics((kind == ForwardKind::Plain || kind == ForwardKind::Verify) && native_step_paths && !kv_shard));
         const bool producer_publish = boundary_fused && xb_publish_on() && xch == decode_xch;
         const float* const step_residual = X;
         const auto select_programs = [&] {
@@ -2823,8 +2771,7 @@ struct Engine::Impl {
             }
             // The decode HC kernels reuse one tile of scratch. Keep each
             // launch on that reduction and write its result into the wide image.
-            for (unsigned row = 0; row < R; row += decode_rows) {
-                const auto n = std::min(decode_rows, R - row);
+            ::strix::serve::for_each_row_tile(R, decode_rows, [&](unsigned row, unsigned n) {
                 const auto hidden_offset = std::size_t{row} * kHidden;
                 const auto mix_offset = std::size_t{row} * kHcMix;
                 const auto* x = X + hidden_offset * kHc;
@@ -2837,7 +2784,7 @@ struct Engine::Impl {
                     D::GlmNorm::run(xc + hidden_offset, norm, D::WType::BF16, kHidden, kEps,
                                     xn + hidden_offset, n, stream);
                 }
-            }
+            });
         };
         for (unsigned li = l0; li < l1; ++li) {
             LayerW& w = layers[li];
@@ -2866,7 +2813,7 @@ struct Engine::Impl {
                     if (w.kda) attn->kda(w.kdaw, w.kst, tile, xn + offset, part + offset);
                     else attn->dsa(w.dsaw, w.dst, tile, xn + offset, part + offset);
                 };
-                for_attention_tiles(R, sp, attend);
+                ::strix::serve::for_each_row_tile(R, decode_rows, sp, attend);
             } else {
                 CallCtx ca = c;
                 float* out = part;
@@ -2904,14 +2851,13 @@ struct Engine::Impl {
                 // A wide decode routes per decode_rows slice in its MoE branch below.
                 if (!pfc && w.moe && !wide_decode) router_route(xn, w.moew, R);
                 if (!pfc && !w.moe) {
-                    for (unsigned first = 0; first < R; first += decode_rows) {
-                        const auto n = std::min(decode_rows, R - first);
+                    ::strix::serve::for_each_row_tile(R, decode_rows, [&](unsigned first, unsigned n) {
                         const auto offset = std::size_t{first} * kHidden;
                         lib.run(w.dense.gate, xn + offset, dg, n, stream);
                         lib.run(w.dense.up, xn + offset, du, n, stream);
                         D::swiglu(dg, du, da, std::size_t{n} * dense_i, stream);
                         lib.run(w.dense.down, da, part + offset, n, stream);
-                    }
+                    });
                 }
             });
             const float* produced = nullptr;  // the FFN partial when its producer wrote the TX slot
@@ -2922,24 +2868,23 @@ struct Engine::Impl {
                     strix::moe_core::route_tap(w.index, R, kTopE, kExperts, ids, wts, stream);
                     if (pf->moe_by_row()) {  // the engine's MoE seam, blocks of <= 8 rows: the decode identity (batch invariant)
                         const unsigned B = std::clamp(pf->moe_row_block(), 1U, 8U);
-                        for (unsigned q = 0; q < R; q += B) {
-                            const CallCtx cq{&lib, c.rows.subspan(q, std::min(B, R - q)), slot_d + q, pos_d + q, flag, stream, false, nullptr};
+                        ::strix::serve::for_each_row_tile(R, B, [&](unsigned q, unsigned n) {
+                            const CallCtx cq{&lib, c.rows.subspan(q, n), slot_d + q, pos_d + q, flag, stream, false, nullptr};
                             moe->forward(w.moew, cq, xn + static_cast<std::size_t>(q) * kHidden, ids + static_cast<std::size_t>(q) * kTopE,
                                          wts + static_cast<std::size_t>(q) * kTopE, part + static_cast<std::size_t>(q) * kHidden);
-                        }
+                        });
                     } else {
                         pf->moe(w.moew, c, xn, ids, wts, part);
                     }
                 } else if (wide_decode) {
-                    for (unsigned first = 0; first < R; first += decode_rows) {
-                        const auto n = std::min(decode_rows, R - first);
+                    ::strix::serve::for_each_row_tile(R, decode_rows, [&](unsigned first, unsigned n) {
                         const auto offset = std::size_t{first} * kHidden;
                         const CallCtx tile{&lib, c.rows.subspan(first, n), slot_d + first, pos_d + first,
                                            flag, stream, true, nullptr};
                         if (first == 0U) router_route(xn + offset, w.moew, n);
                         else router_route_impl(xn + offset, w.moew, n);
                         moe->forward(w.moew, tile, xn + offset, ids, wts, part + offset);
-                    }
+                    });
                 } else {
                     if (boundary_fused && xb_publish_on() && moe->publishes()) {
                         // The down kernel writes the partial into the TX slot and publishes it (pair/producer_publish).
@@ -2990,9 +2935,7 @@ struct Engine::Impl {
                         hip_ok(hipStreamSynchronize(stream), "null flip sync");
                     }
         }
-        if (head_graph_stats && captures_before != layer_graphs.instantiations())
-            std::fprintf(stderr, "strix-decode-graph/v1 model=glm5 rank=%u route=%s width=%u captures=%u\n",
-                         opt.rank, sp ? "verify-trunk" : "decode-trunk", R, layer_graphs.instantiations());
+        decode_graph_stats.capture(sp ? "verify-trunk" : "decode-trunk", R, captures_before, layer_graphs.instantiations());
         // Plain steps check the layers' checkpoints together with the head's (step), without a host round trip mid-step:
         // the flag is sticky and travels inside the head's argmax exchange, so a layer checkpoint on either rank throws on
         // both ranks after that one exchange and before any token is returned.
@@ -3010,19 +2953,18 @@ struct Engine::Impl {
                 D::GlmNorm::run(key.final, final_norm, D::WType::BF16, kHidden, kEps, key.input, rows, stream);
             }
             // The head workspace holds decode_rows rows; a wider verify runs it in row slices.
-            for (unsigned first = 0; first < rows; first += decode_rows)
-                lib.run(head, key.input + std::size_t{first} * kHidden, logits + std::size_t{first} * vocab_n,
-                        std::min(decode_rows, rows - first), stream);
+            ::strix::serve::for_each_row_tile(rows, decode_rows, [&](unsigned first, unsigned count) {
+                lib.run(head, key.input + std::size_t{first} * kHidden, logits + std::size_t{first} * vocab_n, count, stream);
+            });
             D::argmax(logits, vocab_n, vocab0, amv, ami, flags, rows, stream, flag_stride);
         };
         const auto captures = head_graphs.instantiations();
-        if (profiling || pair_graphs.capturing() || !::strix::serve::forward_graphs_enabled() || !head_graphs.try_launch(key, stream, work)) {
+        if (!::strix::serve::capture_eligible({.capturing = pair_graphs.capturing(), .profiling = profiling}) ||
+            !head_graphs.try_launch(key, stream, work)) {
             work();
             return;
         }
-        if (head_graph_stats && captures != head_graphs.instantiations())
-            std::fprintf(stderr, "strix-decode-graph/v1 model=glm5 rank=%u route=%s width=%u captures=%u\n",
-                         opt.rank, draft ? "draft-head" : "target-head", rows, head_graphs.instantiations());
+        decode_graph_stats.capture(draft ? "draft-head" : "target-head", rows, captures, head_graphs.instantiations());
     }
 
     std::vector<std::uint32_t> step(std::span<const Row> rows) {
@@ -3864,20 +3806,7 @@ struct Engine::Impl {
                 throw;
             }
             hip_ok(hipStreamSynchronize(stream), "pair verify reply");
-            const auto& reply = pair_verify.reply();
-            if (reply.mismatch) throw std::runtime_error("spec control word mismatch between ranks (cycle / step / kind)");
-            ctl = reply.control;
-            if (std::bit_cast<std::uint32_t>(ctl.mtp_max) != 0U || std::bit_cast<std::uint32_t>(ctl.mtp_sum) != 0U ||
-                std::bit_cast<std::uint32_t>(reply.rank1_max) != 0U || std::bit_cast<std::uint32_t>(reply.rank1_sum) != 0U)
-                spec::merge_mtp_normalizer(ctl, reply.rank1_max, reply.rank1_sum);
-            Engine::VerifyOut out;
-            out.replay_flag = ctl.replay_flag != 0;
-            out.id.reserve(R);
-            out.flag.reserve(R);
-            for (const auto& pick : std::span(reply.picks).first(R)) {
-                out.id.push_back(pick.id);
-                out.flag.push_back(pick.flag);
-            }
+            auto out = ::strix::serve::reply_to_verify<Engine::VerifyOut>(pair_verify.reply(), R, ctl);
             ++prof.calls;
             return out;
         }
@@ -4019,10 +3948,7 @@ struct Engine::Impl {
 
 Engine::Engine(Options options, dist::Communicator* comm) : impl_(std::make_unique<Impl>(std::move(options), comm)) {}
 Engine::~Engine() {
-    if (impl_->head_graph_stats && impl_->pair_graphs.runs() != 0)
-        std::fprintf(stderr, "strix-decode-graph/v1 model=glm5 rank=%u route=pair-summary captures=%u replays=%llu\n",
-                     impl_->opt.rank, impl_->pair_graphs.instantiations(),
-                     static_cast<unsigned long long>(impl_->pair_graphs.runs()));
+    impl_->decode_graph_stats.pair_summary(impl_->pair_graphs.instantiations(), impl_->pair_graphs.runs());
 }
 LoadReport Engine::load(const std::function<unsigned(const mem::LoadAdmission&)>& select_max_rows,
                         const std::function<void(const mem::LoadAdmission&)>& admit_prefill,

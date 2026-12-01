@@ -3,6 +3,7 @@
 // shadow mirrors the committed prefix (after a big prefill, which advances committed alone, and after reset) before any
 // window reads it, outside graph capture and before the window's input kernel; run_rows refuses an entry that skipped it.
 #include "strix/qwen35/cuda_engine.hpp"
+#include "strix/serve/forward_graphs.hpp"
 #include "../../src/core/dense_linear.hpp"
 #include <cstdint>
 #include <cstdio>
@@ -95,10 +96,6 @@ void fed_rows_kernel(FedPack in, const std::uint32_t* feed, std::uint32_t* pos, 
     *pos = in.pos0;
     for (std::uint32_t i = 0; i < cc::kMaxRows; ++i) ids[i] = in.slot[i] == kFeedHostRow ? in.ids[i] : feed[in.slot[i]];
 }
-
-namespace strix::serve {
-inline bool forward_graphs_enabled() { return true; }
-}  // namespace strix::serve
 
 struct Impl {
     using LogitRows = q::LogitRows;

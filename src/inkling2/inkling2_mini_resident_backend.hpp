@@ -944,8 +944,16 @@ public:
         else forward();
     }
 
-    void finish() {
+    [[nodiscard]] serve::DeviceSideStream& side_stream() noexcept { return decode_readback_.side_stream(); }
+
+    void finish() { finish_after([] {}); }
+
+    // The head reads the final hidden rows and owns its own reply/status.
+    // Layer flags can travel while that independent epilogue runs.
+    template <class Head>
+    void finish_after(Head head) {
         if (window_program_ && window_program_->resident_finish) {
+            head();
             (*window_program_->resident_finish)();
             return;
         }
@@ -960,10 +968,11 @@ public:
                 [&](auto staging, auto copy) {
                     copy(staging.first(active), flags_.data());
                     if (fp8_failure) copy(staging.last(1U), fp8_failure);
-                });
+                }, head);
             validate_finish(reply.first(active), fp8_failure ? reply.back() : 0U);
             return;
         }
+        head();
         std::array<unsigned, (1U + kMiniMaxVerifyRows) * kLogicalVisits> storage{};
         // Packed cohort rows (served route lever) can route more rows than the verify window: a host copy that grows
         // once to the widest routed call.
@@ -990,6 +999,11 @@ public:
     void set_wide_served_rows(bool enabled) noexcept { wide_served_rows_ = enabled; }
 
     void dense(const float* input, unsigned width, unsigned rows, std::span<const Projection> projections) {
+        dense(input, width, rows, projections, stream_);
+    }
+
+    void dense(const float* input, unsigned width, unsigned rows, std::span<const Projection> projections,
+               mini_gpu::Stream stream) {
 #if defined(__HIPCC__)
         const bool wide_decode = wide_served_rows_ && chunk_kind_ != MiniAppendKind::prefill;
         const bool wide_verify = route_.packed_moe && rows > core::gemv_rows::max_rows &&
@@ -1001,9 +1015,9 @@ public:
             core::image_routes_order_free(input, width, rows, projections, true);
         if (wide_decode && wide_verify && !admitted)
             throw std::invalid_argument("Inkling packed decode: wide dense rows require disjoint projections");
-        check(enqueue_mini_hip_dense_rows(input, width, rows, projections, stream_, admitted));
+        check(enqueue_mini_hip_dense_rows(input, width, rows, projections, stream, admitted));
 #else
-        check(enqueue_mini_cuda_dense_rows(input, width, rows, projections, stream_,
+        check(enqueue_mini_cuda_dense_rows(input, width, rows, projections, stream,
                                           cuda_core::DenseArith::mma3, dense_context(),
                                           core::Bf16Operand::fp32, nullptr, wide_short_rows(),
                                           wide_short_rows() ? step_projection_profile() : nullptr));

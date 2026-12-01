@@ -18,9 +18,11 @@ public:
     [[nodiscard]] lowprec::TensorWeight draft_tensor_format() const { return target_->tensor_formats_.drafter; }
     [[nodiscard]] mini_gpu::Stream stream() const { return target_->stream_.get(); }
     [[nodiscard]] unsigned max_rows() const { return target_->max_rows_; }
-    void dense(const float* input, unsigned width, unsigned rows, std::span<const core::Bf16RowProjection> projections) {
-        target_->backend_.dense(input, width, rows, projections);
+    void dense(const float* input, unsigned width, unsigned rows, std::span<const core::Bf16RowProjection> projections,
+               mini_gpu::Stream stream) {
+        target_->backend_.dense(input, width, rows, projections, stream);
     }
+    [[nodiscard]] serve::DeviceSideStream& side_stream() const noexcept { return target_->backend_.side_stream(); }
     [[nodiscard]] const std::uint16_t* embed_table() const { return target_->weights_.bf16("embed.weight").data(); }
     [[nodiscard]] const std::uint16_t* embed_norm() const { return target_->weights_.bf16("embed_norm.weight").data(); }
     [[nodiscard]] static float embed_eps() { return 1e-6F; }  // the token rows' embedding norm (as the DSpark block)

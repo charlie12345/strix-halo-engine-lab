@@ -443,6 +443,8 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config) : back
         config_.prompt_group.route_lookahead, 0U, 64U);
     // Each running lane holds one certain row in the logical round.
     config_.unified_token_budget = unified_token_budget_enabled(config_.unified_token_budget);
+    config_.adaptive_prefill = config_.unified_token_budget && config_.adaptive_prefill &&
+        envcfg::flag("STRIX_SERVE_ADAPTIVE_PREFILL", true, EnvFlagMatch::exact);
     if (config_.unified_token_budget) {
         config_.max_num_batched_tokens = envcfg::number<std::uint32_t>("STRIX_SERVE_MAX_NUM_BATCHED_TOKENS",
             config_.max_num_batched_tokens, 0U, std::numeric_limits<std::uint32_t>::max());
@@ -1159,6 +1161,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     const bool fill_after_verify = config_.unified_token_budget && chunked_step &&
         (fwd.decode_windows || fwd.unified_verify_rows != 0U) &&
         std::ranges::any_of(step_lanes, [](const StepLane& lane) { return !lane.prompt; });
+    limits.adaptive_prefill = config_.adaptive_prefill;
     limits.prompt_row_budget = fill_after_verify ? 1U : fwd.rows;
     if (!chunked_step) limits.prompt_units = units;
     limits.prompt_share = config_.prompt_share;

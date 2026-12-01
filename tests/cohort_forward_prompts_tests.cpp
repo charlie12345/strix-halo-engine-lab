@@ -4,6 +4,7 @@
 // last row: prefill_emits_first); every forward stays within rows_per_forward and the backend's prompt limits; while a
 // lane decodes, a short prompt takes no pass of its own (its rows ride in decode forwards, after every decoding lane's
 // certain row); a prompt above the limit keeps the prompt passes for all its rows; a riding prompt rides to its end.
+#include "strix/env_flags.hpp"
 #include "strix/recur/slot_commit.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/packed_slot_cohort.hpp"
@@ -288,7 +289,7 @@ void unified_token_budget() {
     }
 }
 
-void wide_unified_token_budget() {
+void wide_unified_token_budget(bool adaptive) {
     constexpr std::uint32_t sequences = 64U, budget = 512U;
     MixBackend be(sequences, budget, {budget, budget, 0U, 4096U, budget, sequences, true,
                                      budget, 8U, true}, true);
@@ -296,6 +297,7 @@ void wide_unified_token_budget() {
     CohortConfig cfg;
     cfg.max_num_batched_tokens = budget;
     cfg.max_num_seqs = sequences;
+    cfg.adaptive_prefill = adaptive;
     cfg.max_draft = 7U;
     cfg.verify_first_device_draft = true;
     cfg.context_draft = false;
@@ -312,7 +314,11 @@ void wide_unified_token_budget() {
     dec.step();
     check(be.last_mixed_decode_lanes == sequences - 1U && be.last_mixed_verify_rows >= 2U * (sequences - 1U),
           "C64 issues every decoding lane and its first draft beside prefill");
-    check(be.max_mixed_rows == budget, "C64 fills the 512-token mixed budget without overshoot");
+    const auto spare = be.last_mixed_verify_rows < budget ? budget - be.last_mixed_verify_rows : 0U;
+    const bool pace = adaptive && strix::env_flag_default_on("STRIX_SERVE_ADAPTIVE_PREFILL");
+    const auto grant = pace ? (spare * spare + budget - 1U) / budget : spare;
+    check(grant != 0U && be.max_mixed_rows == be.last_mixed_verify_rows + grant,
+          "C64 grants the planned adaptive or full prompt tail without overshoot");
     dec.run();
     const auto results = dec.take_finished();
     check(results.size() == sequences, "all C64 slots drain");
@@ -611,7 +617,8 @@ int main() {
     chunked_prompt_only_and_failure();
     chunked_sampled_identity();
     unified_token_budget();
-    wide_unified_token_budget();
+    wide_unified_token_budget(false);
+    wide_unified_token_budget(true);
     packed_binding();
     packed_recurrent_rollback();
     reuse_kv_block();

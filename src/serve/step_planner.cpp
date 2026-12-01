@@ -117,8 +117,12 @@ void StepPlanner::plan(std::span<const StepLane> lanes, const StepLimits& limits
         // The head first, then the other prompts in arrival order, until the forward is full.
         const bool whole_forward = limits.prompt_units.empty() && unit == 0;
         const auto reserved = std::max<std::size_t>(limits.decode_rows, out.decode_lanes.size());
-        std::uint64_t room = limits.rows_per_forward > reserved ? limits.rows_per_forward - reserved : 0U;
-        if (limits.prompt_row_budget != 0U) room = std::min<std::uint64_t>(room, limits.prompt_row_budget);
+        const std::uint64_t spare = limits.rows_per_forward > reserved ? limits.rows_per_forward - reserved : 0U;
+        std::uint64_t room = limits.prompt_row_budget == 0U ? spare : std::min<std::uint64_t>(spare, limits.prompt_row_budget);
+        // Scale the add-on work with unused target capacity. Round up so any
+        // positive budget keeps moving the head prompt under sustained decode.
+        if (limits.adaptive_prefill && room > 1U)
+            room = (room * spare + limits.rows_per_forward - 1U) / limits.rows_per_forward;
         const auto older = [&](std::size_t a, std::size_t b) {
             return lanes[a].order == lanes[b].order ? a < b : lanes[a].order < lanes[b].order;
         };

@@ -29,6 +29,7 @@
 #include "strix/serve/forward_graphs.hpp"
 #include "strix/attn/cache_rows.hpp"
 #include "strix/profile/all_on_tier.hpp"
+#include "strix/serve/device_side_stream.hpp"
 #include "attn_core/dense_flash_keysplit.hpp"
 #include "attn_core/prepared_gqa_attention.hpp"
 #include "strix/spec/block/block_parallel.hpp"
@@ -70,6 +71,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace strix::spec::dflash {
@@ -403,7 +405,8 @@ struct BlockSplitQualification {
 // Target adapter concept (the only model code):
 //   gpu::Stream stream();                             the target's stream (the drafter is ordered after its commit)
 //   unsigned max_rows();                              rows of one dense launch
-//   void dense(const float* in, unsigned width, unsigned rows, std::span<const core::Bf16RowProjection>);
+//   void dense(const float* in, unsigned width, unsigned rows, std::span<const core::Bf16RowProjection>, gpu::Stream);
+//   serve::DeviceSideStream& side_stream();           shared with the target's reply transport
 //   const std::uint16_t* embed_table();               BF16 [vocab][hidden]
 //   const std::uint16_t* embed_norm();                BF16 gain of the embedding boundary (nullptr: none)
 //   float embed_eps();
@@ -536,7 +539,9 @@ public:
                 lane_replies_.read(stream_);
                 for (std::size_t i = 0; i < lanes.size(); ++i) publish(i, lanes[i]);
             }
+            target_.side_stream().retire();
         }, [&] {
+            target_.side_stream().drain_on_error();
             try { device_ops::gpu::synchronize(stream_); } catch (...) {}
             lane_graphs_.invalidate();
             lane_contexts_.clear();
@@ -875,7 +880,7 @@ private:
                     return find_row_weight(projection, rows, width) != row_weights_.end();
                 });
                 const auto count = static_cast<std::size_t>(first - projections.begin());
-                if (count != 0U) target_.dense(input, width, rows, projections.first(count));
+                if (count != 0U) target_.dense(input, width, rows, projections.first(count), stream_);
                 projections = projections.subspan(count);
                 if (projections.empty()) return;
                 const auto& projection = projections.front();
@@ -894,7 +899,7 @@ private:
             return;
         }
 #endif
-        target_.dense(input, width, rows, projections);
+        target_.dense(input, width, rows, projections, stream_);
     }
 
 #if !defined(__HIPCC__)
@@ -949,15 +954,21 @@ private:
         });
     }
 
-    void project_lane_context(std::span<const LaneRequest> lanes) {
+    [[nodiscard]] bool stage_lane_context(std::span<const LaneRequest> lanes) {
         lane_tap_ranges_.clear();
+        bool pending = false;
         for (const auto& lane : lanes) {
             auto& context = lane_contexts_[lane.slot];
             if (context.rings.empty()) context.rings = make_rings();
             context.frontier.bind(lane.sequence, lane.position, true);
             const auto append = plan_.context_append(context.frontier.position(), lane.position);
             lane_tap_ranges_.push_back({append.begin, append.end});
+            pending |= append.begin < append.end;
         }
+        return pending;
+    }
+
+    void project_lane_context(std::span<const LaneRequest> lanes) {
         const auto tw = c_.tap_width();
         for_each_tap_batch(lane_tap_ranges_, context_chunk(), [&](auto slices, unsigned rows) {
             for (const auto& slice : slices) {
@@ -1183,8 +1194,7 @@ private:
             device_ops::transform<true>(count, score, stream_, "DFlash selector scores");
     }
 
-    void forward_lane_blocks(std::span<const LaneRequest> lanes, unsigned depth,
-                             const device_ops::LaneGraphInput* device_lanes = nullptr) {
+    void embed_lane_blocks(std::span<const LaneRequest> lanes, const device_ops::LaneGraphInput* device_lanes) {
         const auto blocks = static_cast<unsigned>(lanes.size());
         const auto rows = blocks * c_.block;
         const auto hidden_elements = std::size_t{c_.block} * c_.hidden;
@@ -1199,6 +1209,15 @@ private:
         }
         if (const auto* gain = target_.embed_norm())
             device_ops::rms(x_.data(), gain, x_.data(), rows, c_.hidden, target_.embed_eps(), stream_);
+    }
+
+    // embedded: the lane embedding already ran (beside the context projection on the side stream).
+    void forward_lane_blocks(std::span<const LaneRequest> lanes, unsigned depth,
+                             const device_ops::LaneGraphInput* device_lanes = nullptr, bool embedded = false) {
+        const auto blocks = static_cast<unsigned>(lanes.size());
+        const auto rows = blocks * c_.block;
+        const auto hidden_elements = std::size_t{c_.block} * c_.hidden;
+        if (!embedded) embed_lane_blocks(lanes, device_lanes);
         for (unsigned l = 0U; l < c_.layers; ++l) run_layer(l, 0U, nullptr, lanes, device_lanes);
         device_ops::rms(x_.data(), weights_.get("norm.weight"), n_.data(), rows, c_.hidden, c_.eps, stream_);
 
@@ -1219,10 +1238,15 @@ private:
         }
     }
 
+    [[nodiscard]] bool lane_graph_eligible(std::size_t lanes) const {
+        if constexpr (requires(const Target& target) { target.graph_identity(); })
+            return graph_enabled_ && lanes <= exec::kCohortTableMaxRows / c_.block && supports_captured_context();
+        return false;
+    }
+
     bool try_lane_graph(std::span<const LaneRequest> lanes, unsigned depth) {
         if constexpr (requires(const Target& target) { target.graph_identity(); }) {
-            if (!graph_enabled_ || lanes.size() > exec::kCohortTableMaxRows / c_.block ||
-                !supports_captured_context()) return false;
+            if (!lane_graph_eligible(lanes.size())) return false;
             LaneGraphInputs input{};
             LaneGraphKey key{static_cast<unsigned>(lanes.size()), depth, target_.graph_identity()};
             for (std::size_t lane = 0U; lane < lanes.size(); ++lane) {
@@ -1241,9 +1265,28 @@ private:
 #if !defined(__HIPCC__)
         projection_binding_frozen_ = true;
 #endif
-        project_lane_context(lanes);
+        const bool context_pending = stage_lane_context(lanes);
         const auto depth = std::ranges::max(lanes, {}, &LaneRequest::count).count;
-        if (!can_reuse_staging || !try_lane_graph(lanes, depth)) forward_lane_blocks(lanes, depth);
+        const bool graphed = can_reuse_staging && lane_graph_eligible(lanes.size());
+        // An eager pass embeds its blocks beside the committed-context projection
+        // (shared side stream). A replayable pass projects first, then replays.
+        const auto embed = [&] { embed_lane_blocks(lanes, nullptr); };
+        const auto context = [&](device_ops::gpu::Stream stream) {
+            // All context kernels, including the target's dense binding, use
+            // this stream until the committed rows are in the drafter's rings.
+            struct RestoreStream {
+                device_ops::gpu::Stream& stream;
+                device_ops::gpu::Stream previous;
+                ~RestoreStream() { stream = previous; }
+            } restore{stream_, std::exchange(stream_, stream)};
+            project_lane_context(lanes);
+        };
+        if (!graphed && context_pending && target_.side_stream().run(stream_, context, embed)) {
+            forward_lane_blocks(lanes, depth, nullptr, true);
+        } else {
+            project_lane_context(lanes);
+            if (!graphed || !try_lane_graph(lanes, depth)) forward_lane_blocks(lanes, depth);
+        }
         lane_replies_.enqueue(first_lane, static_cast<unsigned>(lanes.size()), depth, picks_.data(),
                               confidence_.data(), failure_.data(), stream_);
     }

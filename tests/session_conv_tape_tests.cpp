@@ -349,7 +349,7 @@ void staged_batch_equals_lone() {
         bool failed = false;
         try {
             State::stage_batch(a, std::span<const State::StagedGroup>(ok), [] { throw std::runtime_error("device"); },
-                               [] {});
+                               [] {}, {}, [] { check(false, "failed work skips the successful completion callback"); });
         } catch (const std::runtime_error&) { failed = true; }
         check(failed && a.state.poisoned() && b.state.poisoned(), "staged batch: a failed work retires every lane");
     }
@@ -363,15 +363,22 @@ void certain_and_staged_batch() {
         decode.state.bind_convolution_tape(decode.tape, 8U);
         const State::StagedGroup verify[] = {{&decode.state, {0U, 3U}, decode.history_backup, decode.kv_backup}};
         const State::AppendGroup certain[] = {{&prompt.state, {0U, 5U}}};
+        bool submitted = false;
         const auto work = [&] {
             decode.forward(0U, 3U);
             prompt.forward(0U, 5U);
+            submitted = true;
         };
         bool failed = false;
         try {
             State::stage_batch(decode, verify, work, [&] {
+                check(decode.finishes == 1U, "reply validation waits for successful completion");
                 if (fail) throw std::runtime_error("injected reply validation failure");
-            }, certain);
+            }, certain, [&] {
+                check(submitted && decode.state.committed() == 0U && prompt.state.committed() == 0U,
+                      "completion follows work and precedes publication of either lane");
+                decode.finish();
+            });
         } catch (const std::runtime_error&) { failed = true; }
         check(failed == fail, "mixed append preserves the reply validation error");
         check(decode.finishes == 1U, "certain and staged groups share one completion");

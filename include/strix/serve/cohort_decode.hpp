@@ -685,6 +685,8 @@ struct CohortConfig {
     // Zero lets the backend's admitted capacity set that limit.
     std::uint32_t max_num_batched_tokens = 0;
     std::uint32_t max_num_seqs = 0;
+    // Pace the prompt tail of a unified forward using the remaining target capacity.
+    bool adaptive_prefill = true;
     // One stderr line per step (CohortDecoder::step): the prompt rows and wall of the step's prefill call, the decode
     // lanes and wall of its decode round, the scheduler's idle time before it, the prompts waiting and the decode
     // time owed (prompt_share). Diagnostic only: no schedule or bits change.

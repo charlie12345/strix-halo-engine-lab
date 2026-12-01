@@ -470,9 +470,11 @@ public:
     // wrote only scratch (nothing published, no lane changed); a failed work, finish or validation retires every lane
     // of the batch, as append_batch does. Optional certain lanes share the work
     // and publish their complete chunks while the verify lanes stay staged.
-    template <class Backend, class Work, class Validate>
+    // A caller can supply the successful completion boundary when independent
+    // epilogue work can overlap readback. Failed work still drains the backend.
+    template <class Backend, class Work, class Validate, class Complete = std::nullptr_t>
     static void stage_batch(Backend& backend, std::span<const StagedGroup> groups, Work work, Validate validate,
-                            std::span<const AppendGroup> certain = {}) {
+                            std::span<const AppendGroup> certain = {}, Complete complete = nullptr) {
         if (groups.empty()) throw std::invalid_argument("empty resident staged batch");
         if (!certain.empty()) require_batch(certain);
         for (std::size_t i = 0; i < groups.size(); ++i) {
@@ -542,7 +544,8 @@ public:
                 groups[i].state->taping_ = taken[i].tape ? groups[i].chunk.rows : 0U;
             work();
             for (const auto& group : groups) group.state->taping_ = 0U;
-            backend.finish();
+            if constexpr (std::is_same_v<Complete, std::nullptr_t>) backend.finish();
+            else complete();
             completed = true;
             validate();
         } catch (...) {

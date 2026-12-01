@@ -301,6 +301,41 @@ void co_forward_equivalence_tests() {
           "co-forward: no unit fills the forward");
 }
 
+void adaptive_mixed_prefill_tests() {
+    StepPlanner planner;
+    const std::array<StepLane, 3> lanes{{{0, false}, {1, true, 200, 1, 0, 3}, {2, true, 200, 2}}};
+    StepLimits limits;
+    limits.co_forward = true;
+    limits.rows_per_forward = 64U;
+    limits.prompt_row_budget = 32U;
+    limits.adaptive_prefill = true;
+    auto plan = planner.plan(lanes, limits);
+    check(plan.decode_lanes.size() == 1 && plan.prompt.size() == 2 &&
+          plan.prompt[0].lane == 1 && plan.prompt[0].rows == 3 && plan.prompt[1].rows == 29,
+          "adaptive: light decode preserves the cap and the oldest lane's certified limit");
+
+    limits.decode_rows = 48U;
+    plan = planner.plan(lanes, limits);
+    check(plan.prompt.size() == 2 && plan.prompt[0].rows == 3 && plan.prompt[1].rows == 1,
+          "adaptive: purchased verify rows reduce the prompt add-on");
+    limits.decode_rows = 63U;
+    plan = planner.plan(lanes, limits);
+    check(plan.prompt.size() == 1 && plan.prompt.front().rows == 1,
+          "adaptive: round up to one row under heavy verify pressure");
+    limits.decode_rows = 64U;
+    check(planner.plan(lanes, limits).prompt.empty(), "adaptive: full decode budget leaves no prompt rows");
+
+    limits.decode_rows = 0U;
+    plan = planner.plan(std::span(lanes).subspan(1), limits);
+    check(plan.prompt.size() == 2 && plan.prompt[1].rows == 29,
+          "adaptive: prefill-only uses the full prompt budget");
+    limits.decode_rows = 48U;
+    limits.adaptive_prefill = false;
+    plan = planner.plan(lanes, limits);
+    check(plan.prompt.size() == 2 && plan.prompt[1].rows == 13,
+          "adaptive off: all remaining rows remain available");
+}
+
 // ---- Bounded prompt slices ----------------------------------------------------------------------------------
 void decode_gap_tests() {
     const std::array<std::uint32_t, 4> units{64, 256, 1024, 4096};
@@ -446,7 +481,7 @@ void debt_tests() {
 int main() {
     time_slice_equivalence_tests(); short_first_equivalence_tests(); starvation_tests(); co_forward_equivalence_tests();
     longest_prompt_tests();
-    decode_gap_tests(); gap_simulation_tests(); debt_tests();
+    adaptive_mixed_prefill_tests(); decode_gap_tests(); gap_simulation_tests(); debt_tests();
     std::cout << "step planner failures: " << failures << '\n';
     return failures ? 1 : 0;
 }

@@ -864,6 +864,8 @@ public:
             forward.run_batch(groups_, rows, embeddings, hidden, [&] {
                 embed(pass_ids_, embeddings, rows, MiniAppendKind::prefill);
             });
+        };
+        const auto head = [&] {
             if (scored == 0U) return;
 #if defined(__HIPCC__)
             // Every embedding row has been consumed. Reuse its arena for the compact head input.
@@ -882,11 +884,20 @@ public:
         const auto validate = [&] {
             for (std::size_t i = 0; i < picks.size(); ++i) picks[i] = checked_token(greedy_, i);
         };
-        if (staged_members != 0U)
+        if (staged_members != 0U) {
             MiniResidentSessionState::stage_batch(backend_, std::span(staged_groups_), work, validate,
-                                                 std::span(groups_).subspan(staged_members));
-        else
-            MiniResidentSessionState::append_batch(groups_, [&] { backend_.finish(); }, work, validate);
+                                                 std::span(groups_).subspan(staged_members),
+                                                 [&] { backend_.finish_after(head); });
+        } else {
+            bool head_due = false;
+            MiniResidentSessionState::append_batch(groups_, [&] {
+                if (std::exchange(head_due, false)) backend_.finish_after(head);
+                else backend_.finish();
+            }, [&] {
+                work();
+                head_due = scored != 0U;
+            }, validate);
+        }
         last_logit_rows_ = scored;
     }
 
@@ -1247,7 +1258,7 @@ public:
         select_lowbit_cohort(groups_, rows);
         MiniResidentForward forward(backend_, workspace());
         const auto batch = [&] {
-            forward.append_batch(groups_, rows, embeddings, hidden, [&] {
+            forward.append_batch<true>(groups_, rows, embeddings, hidden, [&] {
                 embed(ids, embeddings, rows, kind, rows);
             }, [&](MiniConstRows output) {
 #if defined(__HIPCC__)
@@ -1338,7 +1349,7 @@ public:
             MiniResidentForward forward(backend_, workspace());
             auto physical_rows = rows;
             const auto pass = [&] {
-                forward.append_batch(groups, rows,
+                forward.append_batch<true>(groups, rows,
                                      embeddings, hidden, [&] {
                     embed(pass_ids, embeddings, rows, kind, lanes);
                 }, [&](MiniConstRows output) {
@@ -2055,7 +2066,11 @@ private:
             };
             const auto captures = graphs.instantiations();
             const bool had_failed = graphs.policy().failed(width);
-            MiniResidentSessionState::append_batch(groups_, [&] { backend_.finish(); }, [&] {
+            bool head_due = false;
+            MiniResidentSessionState::append_batch(groups_, [&] {
+                if (std::exchange(head_due, false)) backend_.finish_after(output);
+                else backend_.finish();
+            }, [&] {
                 const auto program_rows = std::size_t{width} * kHiddenWidth;
                 const auto program = [&] {
                     padded_groups_.assign(groups_.begin(), groups_.end());
@@ -2076,7 +2091,7 @@ private:
                     forward.run_batch(groups_, rows, embeddings_.span().first(eager_rows), hidden_.span().first(eager_rows),
                                       [&] { embed(ids, embeddings_.span().first(eager_rows), rows, kind_of(rows)); });
                 }
-                if (!launched || !capture_output) output();
+                if (!launched || !capture_output) head_due = true;
                 else greedy_.replayed(rows);
             }, [&] {
                 for (std::size_t row = 0; row < top.size(); ++row) (void)checked_token(greedy_, row);

@@ -18,6 +18,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace strix::inkling2 {
@@ -200,7 +201,7 @@ public:
 
     // Packed independent lanes reuse the exact same model stage walk and
     // row-wise projections. Only the stateful operator bindings split by lane.
-    template <class Start, class Finalize, class Validate, class Submit = std::nullptr_t>
+    template <bool IndependentHead = false, class Start, class Finalize, class Validate, class Submit = std::nullptr_t>
     void append_batch(std::span<const MiniResidentAppendGroup> groups, unsigned rows,
                       MiniConstRows embeddings, MiniMutableRows output, Start start,
                       Finalize finalize, Validate validate, Submit submit = nullptr) {
@@ -215,11 +216,21 @@ public:
             remaining -= group.chunk.rows;
         }
         if (remaining) throw std::invalid_argument("incomplete Mini batch rows");
-        MiniResidentSessionState::append_batch(groups, [&] { backend_.finish(); }, [&] {
+        [[maybe_unused]] bool head_due = false;
+        MiniResidentSessionState::append_batch(groups, [&] {
+            if constexpr (IndependentHead) {
+                if (std::exchange(head_due, false)) {
+                    backend_.finish_after([&] { finalize(MiniConstRows(output)); });
+                    return;
+                }
+            }
+            backend_.finish();
+        }, [&] {
             const auto work = [&] { run_batch(groups, rows, embeddings, output, start); };
             if constexpr (std::is_same_v<Submit, std::nullptr_t>) work();
             else submit(work);
-            finalize(MiniConstRows(output));
+            if constexpr (IndependentHead) head_due = true;
+            else finalize(MiniConstRows(output));
         }, validate);
     }
 

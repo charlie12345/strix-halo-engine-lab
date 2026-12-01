@@ -2,6 +2,7 @@
 
 #include "strix/device/runtime.hpp"
 #include "strix/serve/async_decode.hpp"
+#include "strix/serve/device_side_stream.hpp"
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
 #if defined(__HIPCC__)
@@ -18,8 +19,8 @@
 
 namespace strix::serve {
 
-// One pinned reply per serial forward owner. The event covers the reply DMA
-// and all preceding producers on the same stream, including mapped HIP picks.
+// One pinned reply per serial forward owner. The completion event covers
+// the reply DMA and compute, including mapped HIP picks.
 // A failed setup leaves the caller's ordinary completion path available.
 class DeviceDecodeReadback {
 public:
@@ -28,6 +29,7 @@ public:
     DeviceDecodeReadback& operator=(const DeviceDecodeReadback&) = delete;
 
     ~DeviceDecodeReadback() {
+        side_.drain_on_error();
         if (event_) (void)STRIX_SERVE_RT(EventDestroy)(event_);
         if (storage_) unpin(storage_);
     }
@@ -61,26 +63,41 @@ public:
         return true;
     }
 
-    template <class Enqueue>
+    [[nodiscard]] DeviceSideStream& side_stream() noexcept { return side_; }
+
+    template <class Enqueue, class MainWork>
     [[nodiscard]] std::span<const std::uint32_t> receive(device::native::Stream stream, DecodeOverlap& overlap,
-                                                       std::size_t words, Enqueue&& enqueue) {
+                                                       std::size_t words, Enqueue enqueue, MainWork main_work) {
         if (!storage_ || words > words_) throw std::logic_error("decode readback: incomplete staging storage");
         const auto reply = std::span(storage_, words);
-        const auto copy = [stream](std::span<std::uint32_t> field, const void* source) {
-            device::native::copy(field.data(), source, field.size_bytes(), device::native::device_to_host, stream);
+        const auto transfer = [&](device::native::Stream lane) {
+            enqueue(reply, [lane](std::span<std::uint32_t> field, const void* source) {
+                device::native::copy(field.data(), source, field.size_bytes(), device::native::device_to_host, lane);
+            });
         };
         try {
-            enqueue(reply, copy);
+            if (!side_.run(stream, transfer, main_work)) {
+                main_work();
+                transfer(stream);
+            }
             device::native::check(STRIX_SERVE_RT(EventRecord)(event_, stream), "record decode reply");
             overlap.prepare_next();
             device::native::check(STRIX_SERVE_RT(EventSynchronize)(event_), "wait for decode reply");
+            side_.retire();
         } catch (...) {
+            side_.drain_on_error();
             // A transfer may still own the address. Retain it when a failed
             // stream cannot confirm retirement, as for other pinned replies.
             if (STRIX_SERVE_RT(StreamSynchronize)(stream) != STRIX_SERVE_RT(Success)) storage_ = nullptr;
             throw;
         }
         return reply;
+    }
+
+    template <class Enqueue>
+    [[nodiscard]] std::span<const std::uint32_t> receive(device::native::Stream stream, DecodeOverlap& overlap,
+                                                       std::size_t words, Enqueue enqueue) {
+        return receive(stream, overlap, words, enqueue, [] {});
     }
 
 private:
@@ -92,6 +109,7 @@ private:
 #endif
     }
 
+    DeviceSideStream side_;
     STRIX_SERVE_RT(Event_t) event_{};
     std::uint32_t* storage_ = nullptr;
     std::size_t words_ = 0;

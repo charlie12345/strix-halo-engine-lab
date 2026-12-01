@@ -241,11 +241,11 @@ public:
                 enqueue_greedy(width);
                 resident_block_detail::decide_greedy(verify, metadata_.data(), greedy_tokens(), output_.data(), stream_);
             }
-            device::native::check(core::pointwise::elements(1U,
+            device::native::check(core::pointwise::resident_elements(1U,
                 resident_block_detail::CheckVerifyFlags{flags.data(), flags.size(), output_.data()}, stream_),
                 "check resident target flags");
             if (history_stride_ != 0U)
-                device::native::check(core::pointwise::elements(history_stride_ * host_history_.size(),
+                device::native::check(core::pointwise::resident_elements(history_stride_ * host_history_.size(),
                     resident_block_detail::RebuildHistory{history_->data(), output_.data(), history_stride_, width},
                     stream_), "rebuild resident verify history");
         };

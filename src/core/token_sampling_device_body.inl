@@ -1,5 +1,6 @@
 // Included by the HIP and CUDA sampling translation units.
 #include "strix/token_sampling_timing.hpp"
+#include "strix/serve/resident_tail.hpp"
 #include "strix/session/draft_verify_runner.hpp"
 
 #include <algorithm>
@@ -9,6 +10,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace strix {
 namespace {
@@ -79,6 +81,14 @@ struct Scratch {
 };
 struct Result { std::uint32_t token, flags; };
 
+__device__ __forceinline__ void enter_sample_tail(bool early) {
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+    if (early) cuda_core::resident_tail::enter();
+#else
+    (void)early;
+#endif
+}
+
 struct SampleWindow {
     unsigned offset = 0, rows = 0, stops = 0;
     bool coupled = false;
@@ -109,7 +119,14 @@ __global__ void finish_sample_windows_kernel(SampleWindows batch, const Result* 
 }
 
 __global__ void resident_sample_rows_kernel(ResidentSampleRows args, RowArgs* rows, std::uint32_t* valid,
-    std::uint32_t vocabulary, SampledAcceptance acceptance) {
+    std::uint32_t vocabulary, SampledAcceptance acceptance, RowState* reset_state, Result* reset_results) {
+    enter_sample_tail(reset_state != nullptr);
+    // Each lane owns its clear. Only lane zero initializes and fills RowArgs.
+    if (reset_state && threadIdx.x < args.width) {
+        reset_state[threadIdx.x] = {};
+        reset_results[threadIdx.x] = {};
+    }
+    if (threadIdx.x != 0U) return;
     const auto& input = *args.input;
     const auto& metadata = *args.metadata;
     *valid = 0U;
@@ -150,9 +167,11 @@ __global__ void resident_sample_rows_kernel(ResidentSampleRows args, RowArgs* ro
 }
 
 __global__ void finish_resident_sample_kernel(ResidentSampleRows args, const Result* results,
-    const std::uint32_t* valid, SampledAcceptance acceptance) {
+    const std::uint32_t* valid, SampledAcceptance acceptance, const RowState* state) {
+    enter_sample_tail(state != nullptr);
     session::ResidentVerifyPick picks[exec::kResidentDraftVerifyRows]{};
     for (std::uint32_t i = 0; i < *valid; ++i) {
+        if (state && (state[i].flags & flag_nonfinite) != 0U) break;
         const auto result = results[i];
         if ((result.flags & (flag_nonfinite | flag_host | flag_bad_draft)) != 0U ||
             (result.flags & flag_done) == 0U) break;
@@ -236,9 +255,10 @@ __device__ std::uint32_t block_exclusive(std::uint32_t value, std::uint32_t* lds
 template <class RowSet>
 __global__ __launch_bounds__(kThreads) void sample_max_kernel(RowSet rows, Policy policy, Scratch s) {
     const auto row = blockIdx.y;
-    const RowArgs& a = rows[row];
     std::uint32_t begin, end;
     thread_range(policy.vocab, blockIdx.x, threadIdx.x, begin, end);
+    if constexpr (std::is_same_v<RowSet, ResidentRows>) enter_sample_tail(true);
+    const RowArgs& a = rows[row];
     float m = -INFINITY;
     bool bad = false;
     for (auto i = begin; i < end; ++i) { const float v = logit_at(a, i); bad = bad || !isfinite(v); m = fmaxf(m, v); }
@@ -529,13 +549,14 @@ __global__ __launch_bounds__(kSmallThreads) void sample_small_decide_kernel(RowS
 template <class RowSet>
 __global__ __launch_bounds__(kThreads) void topk_block_kernel(RowSet rows, Policy policy, Scratch s) {
     const auto row = blockIdx.y;
-    const RowArgs& a = rows[row];
     std::uint32_t begin, end;
     thread_range(policy.vocab, blockIdx.x, threadIdx.x, begin, end);
     __shared__ std::uint32_t hist[256];
     __shared__ std::uint32_t prefix, mask, remaining, all;
     __shared__ std::uint32_t lds[kThreads];
     if (threadIdx.x == 0U) { prefix = 0U; mask = 0U; remaining = policy.top_k; all = 0U; }
+    if constexpr (std::is_same_v<RowSet, ResidentRows>) enter_sample_tail(true);
+    const RowArgs& a = rows[row];
     bool bad = false;
     for (unsigned shift = 24U, round = 0U; round < 4U; ++round, shift -= 8U) {
         hist[threadIdx.x] = 0U;
@@ -1196,21 +1217,29 @@ struct Engine {
     // by value or by addressing storage written by the preceding device node.
     template <class RowSet>
     void enqueue_rows(const RowSet& r, unsigned count, std::uint32_t vocab, const TokenSamplingPolicy& policy,
-                      Result* results, bool drafts, Stream stream) {
+                      Result* results, bool drafts, Stream stream, bool fused_resident = false) {
         Policy p;
         p.vocab = vocab; p.top_k = policy.top_k; p.top_p_active = policy.top_p < 1.0F ? 1U : 0U; p.rows = count;
         p.temperature = policy.temperature; p.top_p = policy.top_p;
         // sampling-v1 step 2: the cutoff of z.
         p.cutoff = -40.0;
         if (policy.min_p > 0.0F) p.cutoff = std::max(p.cutoff, std::log(static_cast<double>(policy.min_p)));
-        check(STRIX_SAMPLE_RT(MemsetAsync)(scratch.state, 0, sizeof(RowState) * count, stream), "device sampler state reset");
+        if (!fused_resident)
+            check(STRIX_SAMPLE_RT(MemsetAsync)(scratch.state, 0, sizeof(RowState) * count, stream),
+                  "device sampler state reset");
         const dim3 grid(kBlocks, count);
         if (p.top_k > 0U && p.top_k <= kTopkOnePass) {
             // Small top-k: one pass over the logits and one merging workgroup per row.
-            STRIX_SAMPLE_LAUNCH(topk_block_kernel<RowSet>, grid, dim3(kThreads), 0, stream, r, p, scratch);
+            if constexpr (std::is_same_v<RowSet, ResidentRows>)
+                STRIX_SAMPLE_TAIL_LAUNCH(topk_block_kernel<RowSet>, grid, dim3(kThreads), stream, r, p, scratch);
+            else
+                STRIX_SAMPLE_LAUNCH(topk_block_kernel<RowSet>, grid, dim3(kThreads), 0, stream, r, p, scratch);
             STRIX_SAMPLE_LAUNCH(topk_merge_kernel<RowSet>, dim3(count), dim3(kSmallThreads), 0, stream, r, p, scratch, results);
         } else {
-            STRIX_SAMPLE_LAUNCH(sample_max_kernel<RowSet>, grid, dim3(kThreads), 0, stream, r, p, scratch);
+            if constexpr (std::is_same_v<RowSet, ResidentRows>)
+                STRIX_SAMPLE_TAIL_LAUNCH(sample_max_kernel<RowSet>, grid, dim3(kThreads), stream, r, p, scratch);
+            else
+                STRIX_SAMPLE_LAUNCH(sample_max_kernel<RowSet>, grid, dim3(kThreads), 0, stream, r, p, scratch);
             STRIX_SAMPLE_LAUNCH(sample_count_kernel<RowSet>, grid, dim3(kThreads), 0, stream, r, p, scratch);
             STRIX_SAMPLE_LAUNCH(sample_after_count_kernel, dim3(count), dim3(1), 0, stream, p, scratch);
             if (p.top_k) {
@@ -1252,7 +1281,8 @@ struct Engine {
                 }
             }
         }
-        STRIX_SAMPLE_LAUNCH(sample_nonfinite_kernel, dim3(1), dim3(count), 0, stream, scratch, results, count);
+        if (!fused_resident)
+            STRIX_SAMPLE_LAUNCH(sample_nonfinite_kernel, dim3(1), dim3(count), 0, stream, scratch, results, count);
         check(STRIX_SAMPLE_RT(GetLastError)(), "device token sampling launch");
     }
 };
@@ -1339,15 +1369,18 @@ void STRIX_SAMPLE_TARGET::enqueue_resident(const TokenSamplingPolicy& policy, Sa
             args.stride <= (std::numeric_limits<std::size_t>::max() - engine.capacity) / width,
             "invalid resident sampling binding");
     const auto native = static_cast<Stream>(stream);
-    check(STRIX_SAMPLE_RT(MemsetAsync)(engine.resident_results, 0, sizeof(Result) * width, native),
-          "reset resident sampler results");
-    STRIX_SAMPLE_LAUNCH(resident_sample_rows_kernel, dim3(1), dim3(1), 0, native, args, engine.resident_rows,
-                        engine.resident_valid, engine.capacity, acceptance);
+    const bool fused = serve::resident_tail_overlap_enabled();
+    auto* const state = fused ? engine.scratch.state : nullptr;
+    if (!fused)
+        check(STRIX_SAMPLE_RT(MemsetAsync)(engine.resident_results, 0, sizeof(Result) * width, native),
+              "reset resident sampler results");
+    STRIX_SAMPLE_TAIL_LAUNCH(resident_sample_rows_kernel, dim3(1), dim3(fused ? width : 1U), native, args,
+        engine.resident_rows, engine.resident_valid, engine.capacity, acceptance, state,
+        fused ? engine.resident_results : nullptr);
     engine.enqueue_rows(ResidentRows{engine.resident_rows}, width, engine.capacity, policy, engine.resident_results,
-                        args.proposals && acceptance == SampledAcceptance::rejection, native);
-    STRIX_SAMPLE_LAUNCH(finish_resident_sample_kernel, dim3(1), dim3(1), 0, native, args, engine.resident_results,
-                        engine.resident_valid, acceptance);
-    check(STRIX_SAMPLE_RT(GetLastError)(), "resident token sampling launch");
+                        args.proposals && acceptance == SampledAcceptance::rejection, native, fused);
+    STRIX_SAMPLE_TAIL_LAUNCH(finish_resident_sample_kernel, dim3(1), dim3(1), native, args, engine.resident_results,
+                            engine.resident_valid, acceptance, state);
 }
 
 TokenDraft STRIX_SAMPLE_HOST_DRAFT(const TokenDraft& draft, void* stream) {
@@ -1707,7 +1740,8 @@ TokenDraft STRIX_SAMPLE_TEST_DRAFT(std::span<const float> logits, std::span<cons
 namespace strix {
 namespace {
 
-__global__ void prepare_resident_verify_kernel(ResidentVerify args) {
+__global__ void prepare_resident_verify_kernel(ResidentVerify args, bool early) {
+    enter_sample_tail(early);
     auto& metadata = *args.metadata;
     const auto& input = *args.input;
     metadata = {};
@@ -1727,7 +1761,9 @@ __global__ void prepare_resident_verify_kernel(ResidentVerify args) {
 }
 
 __global__ void decide_resident_greedy_kernel(const exec::ResidentDraftVerifyInput* input,
-    const session::ResidentVerifyMetadata* metadata, const std::uint32_t* tokens, exec::ResidentDraftVerifyOutput* output) {
+    const session::ResidentVerifyMetadata* metadata, const std::uint32_t* tokens, exec::ResidentDraftVerifyOutput* output,
+    bool early) {
+    enter_sample_tail(early);
     session::ResidentVerifyPick picks[exec::kResidentDraftVerifyRows]{};
     if (exec::same_resident_pass(input->lease, metadata->lease)) {
         for (std::uint32_t i = 0U; i < exec::kResidentDraftVerifyRows && exec::step_row_valid(metadata->step, i); ++i) {
@@ -1743,8 +1779,8 @@ __global__ void decide_resident_greedy_kernel(const exec::ResidentDraftVerifyInp
 void STRIX_PREPARE_RESIDENT_VERIFY(const ResidentVerify& args, void* stream) {
     if (!args.input || !args.metadata || (args.sampled_proposals && args.greedy_proposals))
         throw std::invalid_argument("invalid resident verify binding");
-    STRIX_SAMPLE_LAUNCH(prepare_resident_verify_kernel, dim3(1), dim3(1), 0, static_cast<Stream>(stream), args);
-    check(STRIX_SAMPLE_RT(GetLastError)(), "prepare resident verify");
+    STRIX_SAMPLE_TAIL_LAUNCH(prepare_resident_verify_kernel, dim3(1), dim3(1), static_cast<Stream>(stream), args,
+                            serve::resident_tail_overlap_enabled());
 }
 
 void STRIX_DECIDE_RESIDENT_GREEDY(const exec::ResidentDraftVerifyInput* input,
@@ -1752,9 +1788,8 @@ void STRIX_DECIDE_RESIDENT_GREEDY(const exec::ResidentDraftVerifyInput* input,
     exec::ResidentDraftVerifyOutput* output, void* stream) {
     if (!input || !metadata || !target_tokens || !output)
         throw std::invalid_argument("invalid resident greedy verify binding");
-    STRIX_SAMPLE_LAUNCH(decide_resident_greedy_kernel, dim3(1), dim3(1), 0, static_cast<Stream>(stream),
-                        input, metadata, target_tokens, output);
-    check(STRIX_SAMPLE_RT(GetLastError)(), "decide resident greedy verify");
+    STRIX_SAMPLE_TAIL_LAUNCH(decide_resident_greedy_kernel, dim3(1), dim3(1), static_cast<Stream>(stream),
+                            input, metadata, target_tokens, output, serve::resident_tail_overlap_enabled());
 }
 
 } // namespace strix

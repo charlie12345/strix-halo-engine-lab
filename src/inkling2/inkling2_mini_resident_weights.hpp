@@ -1,5 +1,7 @@
 #pragma once
 
+#include <filesystem>
+#include "strix/weight/formats/affine4_slab.hpp"
 #include "inkling2_mini_checkpoint.hpp"
 #include "inkling2_mini_moe_dispatch.hpp"
 #include "inkling2_mini_attention_operands.hpp"
@@ -62,7 +64,7 @@ public:
         bool narrow_experts = false, const weight::LowbitPack* pack = nullptr, bool keep_bf16 = false,
         weight::microscaled::Nvfp4ScaleSearch narrow_policy = weight::microscaled::Nvfp4ScaleSearch::mse_radius2,
         bool sp3_experts = false, unsigned cold_layers = 0U,
-        std::span<const std::string> replaced = {});
+        std::span<const std::string> replaced = {}, const std::filesystem::path& affine_dir = {});
     [[nodiscard]] unsigned prepacked() const noexcept { return prepacked_; }
     [[nodiscard]] const weight::ResidentSlicePlan& slices() const { return slices_; }
     [[nodiscard]] std::size_t bytes() const { return slices_.bytes(); }
@@ -76,8 +78,9 @@ public:
     };
     [[nodiscard]] bool narrow_experts() const { return narrow_experts_; }
     [[nodiscard]] bool sp3_experts() const { return sp3_experts_; }
+    [[nodiscard]] bool affine_experts() const { return !affine_banks_.empty(); }
     [[nodiscard]] bool replaces_experts(unsigned physical) const {
-        return sp3_experts_ || (narrow_experts_ && narrowed(physical));
+        return sp3_experts_ || ((narrow_experts_ || affine_experts()) && narrowed(physical));
     }
     [[nodiscard]] static bool narrowed(unsigned physical) {
         return mini_expert_format(physical) != weight::microscaled::MatrixFormat::nvfp4;
@@ -89,6 +92,9 @@ public:
         return narrow_ranges_.at(physical).at(projection == MiniExpertProjection::gate_up ? 0U : 1U);
     }
     [[nodiscard]] std::size_t narrow_bytes() const { return narrow_bytes_; }
+    [[nodiscard]] weight::microscaled::Affine4SlabLayout affine_layout(unsigned physical, MiniExpertProjection projection) const;
+    [[nodiscard]] weight::Status stage_affine(unsigned physical, MiniExpertProjection projection,
+                                              weight::microscaled::Affine4Slab& slab) const;
     [[nodiscard]] std::string_view narrow_pack_identity() const {
         return narrow_experts_ ? weight::microscaled::nvfp4_pack_identity(narrow_policy_) : std::string_view{};
     }
@@ -96,6 +102,10 @@ public:
                                               weight::microscaled::Nvfp4Slab& slab, unsigned threads = 0U,
                                               std::istream* cached = nullptr, std::ostream* output = nullptr,
                                               weight::Digest256* fingerprint = nullptr) const;
+    [[nodiscard]] weight::Status stage_narrow_cached(unsigned physical, MiniExpertProjection projection,
+                                                     weight::microscaled::Nvfp4Slab& slab,
+                                                     const std::filesystem::path& directory,
+                                                     bool require_cache = false) const;
     [[nodiscard]] std::size_t cold_bytes() const { return cold_bytes_; }
     [[nodiscard]] const auto& cold_layer(unsigned layer) const { return cold_layers_.at(layer); }
 
@@ -108,6 +118,7 @@ private:
     std::array<std::array<MiniExpertLayerView, 2>, kPhysicalLayers> slabs_;
     bool narrow_experts_ = false, sp3_experts_ = false;
     weight::microscaled::Nvfp4ScaleSearch narrow_policy_ = weight::microscaled::Nvfp4ScaleSearch::mse_radius2;
+    std::vector<std::array<weight::microscaled::Affine4SlabSource, 2>> affine_banks_;
     std::array<std::array<NarrowRange, 2>, kPhysicalLayers> narrow_ranges_{};
     std::size_t narrow_bytes_ = 0;
     std::array<std::optional<weight::ResidentSlicePlan>, kPhysicalLayers> cold_layers_;
@@ -144,14 +155,19 @@ public:
     // layers are bound by attach_narrow, never from the resident slices.
     [[nodiscard]] bool narrow_experts() const { return narrow_; }
     [[nodiscard]] bool sp3_experts() const { return sp3_; }
+    [[nodiscard]] bool affine_experts() const { return affine_; }
     [[nodiscard]] weight::microscaled::MatrixFormat expert_format(unsigned physical) const {
         using weight::microscaled::MatrixFormat;
         if (sp3_) return MatrixFormat::sp3;
+        if (affine_ && MiniResidentWeightPlan::narrowed(physical)) return MatrixFormat::affine4;
         return narrow_ ? MatrixFormat::nvfp4 : mini_expert_format(physical);
     }
     // Binds the device copy (`codes`, `scales`: the bytes of `slab`) of a narrowed layer's projection.
     void attach_narrow(unsigned physical, MiniExpertProjection projection, const weight::microscaled::Nvfp4Slab& slab,
                        std::span<const std::uint8_t> codes, std::span<const std::uint8_t> scales);
+    void attach_affine(unsigned physical, MiniExpertProjection projection,
+                       const weight::microscaled::Affine4SlabLayout& layout,
+                       std::span<const std::uint8_t> codes, std::span<const std::uint8_t> aux);
     void attach_sp3(unsigned physical, MiniExpertProjection projection,
                     const moe_core::grouped_strixpack::Sp3Site& site, std::span<const std::int8_t> bases,
                     std::span<const std::uint8_t> resident);
@@ -183,7 +199,7 @@ private:
     weight::ResidentSlices slices_;
     std::vector<MiniMoeExpert> experts_;
     std::optional<weight::ResidentMatrixView> head_;
-    bool narrow_ = false, sp3_ = false;
+    bool narrow_ = false, sp3_ = false, affine_ = false;
     weight::microscaled::Nvfp4ScaleSearch narrow_policy_ = weight::microscaled::Nvfp4ScaleSearch::mse_radius2;
     bool compact_attention_ = false, bf16_kept_ = false;
     std::array<attn_core::ResidentPreparedGqaWeights, kPhysicalLayers> attention_{};

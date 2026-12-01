@@ -1073,13 +1073,17 @@ inline std::unique_ptr<serve::SerialGenerationDecoder> load_mini_cuda_program(co
                                                                               bool attn_projected_bias,
                                                                               bool screened_head, bool decode_split,
                                                                               weight::RoleStorage storage,
-                                                                              const MiniLowBitRows& lowbit) {
+                                                                              const MiniLowBitRows& lowbit,
+                                                                              std::optional<weight::microscaled::Nvfp4ScaleSearch> narrow_policy) {
     using Activations = moe_core::grouped_w4a4::Activations;
     struct Decoder final : serve::SerialGenerationDecoder {
         Decoder(const serve::SerialGenerationLoad& input, Activations w4a4, bool one_plane, bool projected_bias,
-                bool screened, bool split, weight::RoleStorage roles, const MiniLowBitRows& pack)
+                bool screened, bool split, weight::RoleStorage roles, const MiniLowBitRows& pack,
+                std::optional<weight::microscaled::Nvfp4ScaleSearch> policy)
             : resident(input.checkpoint, input.positions, input.prefill_chunk, input.packed_decode, false,
-                       roles, 0U, false, 1U, 0U, false, one_plane, false, pack),
+                       roles, 0U, false, 1U, 0U, policy.has_value(), one_plane, false, pack, 0U, false, false,
+                       kv::Form::bf16, 0U, false, 0U,
+                       policy.value_or(weight::microscaled::Nvfp4ScaleSearch::mse_radius2)),
               program(with_levers(resident, w4a4, projected_bias, screened), EpilogueFusion,
                       mini_latency_forms(LatencyForms)),
               projected_bias_(projected_bias) {
@@ -1114,7 +1118,7 @@ inline std::unique_ptr<serve::SerialGenerationDecoder> load_mini_cuda_program(co
         bool projected_bias_;
     };
     return std::make_unique<Decoder>(load, moe_w4a4, controller_one_plane, attn_projected_bias, screened_head,
-                                     decode_split, storage, lowbit);
+                                     decode_split, storage, lowbit, narrow_policy);
 }
 #endif
 

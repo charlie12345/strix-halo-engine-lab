@@ -317,7 +317,7 @@ inline CudaStepRoute resolve_cuda_step_route(const Options& options, const StepP
                 verifying && storage == weight::kBf16WeightStorage && !resident_k1 && !options.gate_order_null &&
                     !route_prune};
     }
-    require_mini_expert_consumer(options.tier, false);
+    require_mini_expert_consumer(options.tier, true, false);
     if (options.gate_order_null)
         throw std::invalid_argument("--gate-order-null requires resident replay with --step-graph or --no-step-graph");
     if (options.dspark || options.dflash)

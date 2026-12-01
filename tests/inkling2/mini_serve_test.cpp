@@ -1396,8 +1396,12 @@ void profile_parity() {
     const auto cuda_route = [](const mini::cli::Options& options) {
         return mini::cli::resolve_cuda_step_route(options, {}, strix::weight::kBf16WeightStorage, false);
     };
-    require(refuses([&] { (void)cuda_route(parse_cli("fast", "cuda", {"1", "--generate", "2", "--speculation", "off"})); }, consumer_error),
-            "CUDA step program must refuse an image it cannot load");
+    for (const char* value : {"1", "optimal21"}) {
+        set_expert_env(value);
+        const auto candidate = parse_cli("fast", "cuda", {"1", "--generate", "2", "--speculation", "off"});
+        require(cuda_route(candidate).program && mini::mini_experts_nvfp4(candidate.tier),
+                "CUDA step program must admit the same narrow image as resident decode");
+    }
     // The auto speculation row takes the verifying route (resident replay), which keeps the narrow image.
     const auto automatic = parse_cli("fast", "cuda");
     require(!cuda_route(automatic).program && mini::mini_experts_nvfp4(automatic.tier),

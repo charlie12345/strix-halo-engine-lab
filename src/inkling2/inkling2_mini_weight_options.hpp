@@ -2,6 +2,8 @@
 
 #include "strix/lowprec/tensor_projection.hpp"
 
+#include "strix/weight/formats/microscaled_encode.hpp"
+
 #include "inkling2_mini_integer_policy.hpp"
 #include "core/resident_row_plan.hpp"
 #include "core/sp4_mma1_rows.hpp"
@@ -410,11 +412,17 @@ inline bool mini_prepared_round_fold(const profile::Resolution& tier) {
 }
 
 // Resolved state of the narrow expert image lever (true: the checkpoint's MXFP8 expert layers load as NVFP4).
-inline bool mini_experts_nvfp4(const profile::Resolution& tier) {
+inline std::optional<weight::microscaled::Nvfp4ScaleSearch> mini_expert_nvfp4_policy(const profile::Resolution& tier) {
+    using Search = weight::microscaled::Nvfp4ScaleSearch;
     const auto* entry = tier.find(kMiniExpertsNvfp4);
-    if (entry == nullptr || entry->value == "0") return false;
-    if (entry->value == "1") return true;
-    throw std::invalid_argument("STRIX_MOE_EXPERTS_NVFP4 must be 0 or 1");
+    if (entry == nullptr || entry->value == "0") return std::nullopt;
+    if (entry->value == "1") return Search::mse_radius2;
+    if (entry->value == "optimal21") return Search::mse_optimal21;
+    throw std::invalid_argument("STRIX_MOE_EXPERTS_NVFP4 must be 0, 1 or optimal21");
+}
+
+inline bool mini_experts_nvfp4(const profile::Resolution& tier) {
+    return mini_expert_nvfp4_policy(tier).has_value();
 }
 
 inline bool mini_experts_sp3(const profile::Resolution& tier) {
@@ -424,20 +432,43 @@ inline bool mini_experts_sp3(const profile::Resolution& tier) {
     throw std::invalid_argument("STRIX_MOE_EXPERTS_SP3 must be 0 or 1");
 }
 
-inline void require_mini_expert_consumer(const profile::Resolution& tier, bool supports_narrow_experts) {
+inline bool mini_experts_affine4(const profile::Resolution& tier) {
+    const auto* entry = tier.find(kMiniExpertsAffine4);
+    if (entry == nullptr || entry->value == "0") return false;
+    if (entry->value == "1") return true;
+    throw std::invalid_argument("STRIX_MOE_EXPERTS_C1 must be 0 or 1");
+}
+
+inline std::filesystem::path mini_expert_affine4_dir(const profile::Resolution& tier, std::string_view checkpoint) {
+    if (!mini_experts_affine4(tier)) return {};
+    if (const char* path = envcfg::text("STRIX_MOE_EXPERTS_C1_DIR"); path && *path) return path;
+    return std::filesystem::path(checkpoint).parent_path() / "coda-c1";
+}
+
+inline void require_mini_expert_consumer(const profile::Resolution& tier, bool supports_narrow_experts,
+                                         bool supports_hip_images = true) {
+    if (mini_experts_affine4(tier)) {
+        if (tier.profile != profile::Name::fast && tier.profile != profile::Name::turbo)
+            throw std::invalid_argument("STRIX_MOE_EXPERTS_C1=1 requires --profile fast or turbo");
+        if (!supports_narrow_experts || !supports_hip_images)
+            throw std::invalid_argument("STRIX_MOE_EXPERTS_C1=1 requires native HIP model execution");
+        if (mini_experts_nvfp4(tier) || mini_experts_sp3(tier))
+            throw std::invalid_argument("STRIX_MOE_EXPERTS_C1=1 conflicts with NVFP4 and SP3 expert images");
+    }
     if (mini_experts_sp3(tier)) {
         if (tier.profile != profile::Name::fast && tier.profile != profile::Name::turbo)
             throw std::invalid_argument("STRIX_MOE_EXPERTS_SP3=1 requires --profile fast or turbo");
-        if (!supports_narrow_experts)
+        if (!supports_narrow_experts || !supports_hip_images)
             throw std::invalid_argument("STRIX_MOE_EXPERTS_SP3=1 requires native HIP model execution");
         if (mini_experts_nvfp4(tier))
             throw std::invalid_argument("STRIX_MOE_EXPERTS_SP3=1 requires STRIX_MOE_EXPERTS_NVFP4=0");
     }
     if (!mini_experts_nvfp4(tier)) return;
     if (tier.profile == profile::Name::standard)
-        throw std::invalid_argument("STRIX_MOE_EXPERTS_NVFP4=1 is forbidden under --profile exact");
+        throw std::invalid_argument("STRIX_MOE_EXPERTS_NVFP4 is forbidden under --profile exact");
     if (!supports_narrow_experts)
-        throw std::invalid_argument("STRIX_MOE_EXPERTS_NVFP4=1 requires native resident model execution");
+        throw std::invalid_argument("STRIX_MOE_EXPERTS_NVFP4=" + tier.find(kMiniExpertsNvfp4)->value +
+                                    " requires native resident model execution");
 }
 
 // Resolved state of the exact down-image lever (true: the HIP resident prefill stores the BF16 down image on the qualified

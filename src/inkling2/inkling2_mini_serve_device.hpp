@@ -166,7 +166,8 @@ inline MiniServeCohort make_mini_device_cohort(
                 opt.experts_nvfp4, opt.controller_one_plane, route, lowbit, slot_cap,
                 wants_windows && mini_verify_limit(packed_decode) == kMiniWideVerifyRows,
                 kServeHip && packed_decode, mini_kv_form(opt.kv), opt.kv_host_tail_rows, opt.experts_sp3,
-                cold_layers, mixed_verify_rows, opt.kv_paged, tensor_formats);
+                cold_layers, mixed_verify_rows, opt.kv_paged, tensor_formats, opt.expert_nvfp4_policy,
+                opt.expert_affine4_dir);
             decoder->set_integer_projection(integer, opt.tier);
             decoder->set_wide_grouped_decode(wide_grouped_moe);
             if (!mini_decode_only_pack_route_ok(calibrated, decode_only_pack, decoder->prefill_emits_first())) {
@@ -424,7 +425,7 @@ inline MiniServeCohort make_mini_device_cohort(
               << " down_image " << mini_down_image_name(levers.down_image, opt.combine_image)
               << " dense_a4w4 " << (levers.dense_a4w4 ? opt.dense_a4w4 : 0U)
               << " head " << mini_head_field(levers.head)
-              << " experts " << (opt.experts_sp3 ? "sp3" : opt.experts_nvfp4 ? "nvfp4" : "checkpoint")
+              << " experts " << (!opt.expert_affine4_dir.empty() ? "affine4" : opt.experts_sp3 ? "sp3" : opt.experts_nvfp4 ? "nvfp4" : "checkpoint")
               << " speculation " << (windows ? "auto" : opt.speculation_requested ? "declined" : "off")
               << " verify_window_rows " << cohort->max_window(0U)
               << " prefill_route " << (cohort->prefill_emits_first() ? "emits-first" : "plain")

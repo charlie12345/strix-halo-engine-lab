@@ -148,7 +148,9 @@ public:
                         bool wide_verify = false, bool explicit_packed_cohort = false,
                         kv::Form kv_form = kv::Form::bf16, unsigned kv_host_tail_rows = 0U, bool sp3_experts = false,
                         unsigned cold_layers = 0U, unsigned mixed_verify_rows = 0U, bool paged_kv = false,
-                        MiniTensorWeights tensor_formats = {})
+                        MiniTensorWeights tensor_formats = {},
+                        weight::microscaled::Nvfp4ScaleSearch narrow_policy = weight::microscaled::Nvfp4ScaleSearch::mse_radius2,
+                        const std::filesystem::path& affine_dir = {})
         : prefill_rows_(MiniResidentBackend::checked_chunk_rows(max_chunk_rows)),
           tail_rows_((admits_served_route(served_route) ? admitted_tail_capacity : admitted_tail_rows)(
               prefill_rows_, tail_rows <= std::numeric_limits<unsigned>::max() - prefill_rows_
@@ -162,7 +164,8 @@ public:
                               decode_rows_, mixed_verify_rows_})),
           layout_(max_positions, max_rows_, resident_kv_form(kv_form, kv_host_tail_rows, paged_kv),
                   kv_host_tail_rows, paged_kv ? kHeadWidth : 0U),
-          weight_plan_(read_plan(checkpoint, storage, lowbit, narrow_experts, sp3_experts, cold_layers, tensor_formats)),
+          weight_plan_(read_plan(checkpoint, storage, lowbit, narrow_experts, sp3_experts, cold_layers, tensor_formats,
+                                   narrow_policy, affine_dir)),
           weight_storage_(weight_plan_.bytes()), narrow_storage_(weight_plan_.narrow_bytes()),
           cold_storage_(weight_plan_.cold_bytes()),
           activations_(mini_resident_activation_elements(max_rows_)),
@@ -1987,13 +1990,19 @@ private:
     [[nodiscard]] static MiniResidentWeightPlan read_plan(const std::string& path, weight::RoleStorage storage,
                                                           const MiniLowBitRows& lowbit, bool narrow_experts,
                                                           bool sp3_experts, unsigned cold_layers,
-                                                          MiniTensorWeights tensor_formats) {
+                                                          MiniTensorWeights tensor_formats,
+                                                          weight::microscaled::Nvfp4ScaleSearch narrow_policy,
+                                                          const std::filesystem::path& affine_dir) {
         if ((tensor_formats.attention() && (storage.attention != weight::kBf16WeightStorage ||
                                             storage.gate != weight::kBf16WeightStorage)) ||
             (tensor_formats.head != lowprec::TensorWeight::bf16 && storage.head != weight::kBf16WeightStorage))
             throw std::invalid_argument("tensor formats require BF16 source storage for the selected roles");
 #if !defined(__HIPCC__)
-        if (sp3_experts) throw std::invalid_argument("Inkling 2 Mini: SP3 expert decode requires HIP");
+        if (sp3_experts || !affine_dir.empty()) throw std::invalid_argument("Inkling 2 Mini: SP3/affine4 expert decode requires HIP");
+#else
+        if (!affine_dir.empty() && !lowprec::supports_moe_projection(mini_integer::device_caps(),
+                {weight::microscaled::MatrixFormat::affine4, lowprec::MoeProjectionBody::packed_bf16}))
+            throw std::invalid_argument("Inkling 2 Mini: affine4 expert decode requires an RDNA WMMA device");
 #endif
         MiniTextWeights source;
         const auto status = source.open(path);
@@ -2001,8 +2010,8 @@ private:
         const auto* pack = lowbit.admitted.get();
         auto plan = MiniResidentWeightPlan::make(source, storage, MiniResidentBackend::resident_row_pitch_rule(),
                                                  narrow_experts, pack, lowbit.decode_only,
-                                                 weight::microscaled::Nvfp4ScaleSearch::mse_radius2, sp3_experts, cold_layers,
-                                                 mini_replaced_tensor_weights(tensor_formats));
+                                                 narrow_policy, sp3_experts, cold_layers,
+                                                 mini_replaced_tensor_weights(tensor_formats), affine_dir);
         if (pack) {
             std::cerr << "strix-lowbit-pack/v2 calibrated identity " << hex_prefix(pack->identity(), 32U)
                       << " matrices " << plan.prepacked() << '/' << pack->entries().size();
@@ -2067,6 +2076,7 @@ private:
 #endif
         if (weight_plan_.narrow_experts()) upload_narrow_experts(weights);
         if (weight_plan_.sp3_experts()) upload_sp3_experts(weights);
+        if (weight_plan_.affine_experts()) upload_affine_experts(weights);
         return weights;
     }
 
@@ -2076,13 +2086,15 @@ private:
     void upload_narrow_experts(MiniResidentWeights& weights) {
         namespace ms = weight::microscaled;
         const auto start = std::chrono::steady_clock::now();
+        const char* cache = envcfg::text("STRIX_MOE_EXPERTS_NVFP4_CACHE_DIR");
+        const std::filesystem::path cache_dir = cache ? cache : "";
         ms::PackError total;
         unsigned slabs = 0;
         for (unsigned layer = 0; layer < kPhysicalLayers; ++layer) {
             if (!MiniResidentWeightPlan::narrowed(layer)) continue;
             for (const auto projection : {MiniExpertProjection::gate_up, MiniExpertProjection::down}) {
                 ms::Nvfp4Slab slab;
-                if (const auto status = ms::transcode_slab_to_nvfp4(weight_plan_.expert_slab(layer, projection), slab);
+                if (const auto status = weight_plan_.stage_narrow_cached(layer, projection, slab, cache_dir);
                     !status)
                     throw std::runtime_error("Inkling 2 Mini: narrow expert transcode: " + status.detail);
                 const auto range = weight_plan_.narrow_range(layer, projection);
@@ -2100,7 +2112,31 @@ private:
         }
         const auto ms_elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
         std::cerr << "strix-experts-nvfp4 slabs " << slabs << " relative_rms " << total.relative() << " max_abs "
-                  << total.max_abs << " bytes " << weight_plan_.narrow_bytes() << " transcode_ms " << ms_elapsed << '\n';
+                  << total.max_abs << " bytes " << weight_plan_.narrow_bytes() << " pack " << weight_plan_.narrow_pack_identity() << " transcode_ms " << ms_elapsed << '\n';
+    }
+
+    void upload_affine_experts(MiniResidentWeights& weights) {
+        namespace ms = weight::microscaled;
+        unsigned slabs = 0U;
+        for (unsigned layer = 0; layer < kPhysicalLayers; ++layer) {
+            if (!MiniResidentWeightPlan::narrowed(layer)) continue;
+            for (const auto projection : {MiniExpertProjection::gate_up, MiniExpertProjection::down}) {
+                ms::Affine4Slab slab;
+                if (const auto status = weight_plan_.stage_affine(layer, projection, slab); !status)
+                    throw std::runtime_error("Inkling 2 Mini: affine4 expert bank: " + status.detail);
+                const auto range = weight_plan_.narrow_range(layer, projection);
+                auto* codes = narrow_storage_.data() + range.codes;
+                auto* aux = narrow_storage_.data() + range.scales;
+                mini_gpu::copy(codes, slab.codes.data(), slab.codes.size(), mini_gpu::host_to_device, stream_.get());
+                mini_gpu::copy(aux, slab.aux.data(), slab.aux.size(), mini_gpu::host_to_device, stream_.get());
+                mini_gpu::synchronize(stream_.get());
+                weights.attach_affine(layer, projection, weight_plan_.affine_layout(layer, projection),
+                                       {codes, slab.codes.size()}, {aux, slab.aux.size()});
+                ++slabs;
+            }
+        }
+        std::cerr << "strix-experts-affine4 slabs " << slabs << " bytes " << weight_plan_.narrow_bytes()
+                  << " pack " << ms::kAffine4PackedIdentity << '\n';
     }
 
     void upload_sp3_experts(MiniResidentWeights& weights) {

@@ -143,9 +143,9 @@ void test_wide_grouped_decode() {
 
 void test_row() {
     require(mini::kMiniProfile.table.size() == mini::kMiniLevers.size(), "Inkling lever table bound to the engine");
-    require(mini::kMiniProfile.table.size() == 29U + 3U,
-            "W4A4, down image, prepared round fold, narrow experts, controller planes, projected-bias, served route, "
-            "screened head, calibrated low-bit, verify rows, speculation, image recipe, block-candidate, three StrixPack rows, folded scale, rows-select, the SP4 fixed-table head, the CUDA decode split and the FP8 prompt, route-prune and CUDA SP4 candidates; the four integer measurement rows, the dense A4W4 row and three tensor format rows");
+    require(mini::kMiniProfile.table.size() == 29U + 3U + 1U,
+            "W4A4, down image, prepared round fold, narrow experts, affine experts, controller planes, projected-bias, served route, "
+            "screened head, calibrated low-bit, verify rows, speculation, image recipe, block-candidate, three StrixPack rows, folded scale, rows-select, the SP4 fixed-table head, the CUDA decode split and the FP8 prompt, route-prune and CUDA SP4 candidates; the four integer measurement rows and the dense A4W4 row");
     require(mini::kMiniLevers[11].name == mini::kMiniVisionRecipe, "image recipe sits before the block-candidate row");
     require(mini::kMiniLevers[12].name == strix::spec::kBlockDraftLever.name &&
                 mini::kMiniLevers[13].name == strix::weight::kAttentionHeadSP4Lever.name &&
@@ -957,8 +957,9 @@ void test_narrow_experts() {
     const auto& lever = mini::kMiniProfile.table[3];
     require(lever.name == mini::kMiniExpertsNvfp4 && lever.name == "moe.experts.mxfp8-nvfp4@1", "narrow identity");
     require(lever.env == "STRIX_MOE_EXPERTS_NVFP4" && lever.off == "0" && lever.builtin == "0", "narrow off switch");
-    require(lever.kind == profile::Kind::bit_changing && lever.value[0].empty() && lever.value[3] == "1",
-            "narrow: exact off, turbo target on");
+    require(lever.kind == profile::Kind::bit_changing && lever.value[0].empty() &&
+            lever.value[1] == "optimal21" && lever.value[3] == "optimal21",
+            "narrow: exact off, optimal21 is the pending FAST/TURBO target");
     for (std::size_t column = 0; column < profile::kProfileColumns; ++column)
         require(!lever.ready[column] && !lever.provisional[column], "narrow row stays opt-in until measured");
     require(!mini::mini_experts_nvfp4(profile::resolve(mini::kMiniProfile, inputs(profile::Name::standard))),
@@ -983,6 +984,12 @@ void test_narrow_experts() {
         require(opted.qualification() == "unqualified: " + std::string(mini::kMiniExpertsNvfp4),
                 "explicit narrow opt-in is unqualified");
         require(!mini::mini_moe_w4a4(opted), "the narrow switch leaves the W4A4 lever alone");
+        using Search = strix::weight::microscaled::Nvfp4ScaleSearch;
+        require(mini::mini_expert_nvfp4_policy(opted) == Search::mse_radius2, "legacy switch keeps its search policy");
+        options.tier = inputs(tier, nullptr, nullptr, nullptr, "optimal21");
+        const auto optimal = mini::resolve_mini_profile(options, true);
+        require(mini::mini_expert_nvfp4_policy(optimal) == Search::mse_optimal21 &&
+                optimal.qualification() == opted.qualification(), "optimal21 has its own pending switch value");
         options.tier = inputs(tier, nullptr, nullptr, nullptr, "0");
         require(!mini::mini_experts_nvfp4(mini::resolve_mini_profile(options, true)), "narrow off switch");
     }
@@ -994,6 +1001,19 @@ void test_narrow_experts() {
         refused = true;
     }
     require(refused, "malformed narrow switch must be refused");
+
+    options.tier = inputs(profile::Name::fast, nullptr, nullptr, nullptr, nullptr);
+    options.tier.env = [](const char* key) { return std::strcmp(key, "STRIX_MOE_EXPERTS_C1") == 0 ? "1" : nullptr; };
+    const auto affine = mini::resolve_mini_profile(options, true);
+    require(mini::mini_experts_affine4(affine) && !mini::mini_experts_nvfp4(affine),
+            "affine banks have a separate explicit selection");
+    bool refused_cuda = false;
+    try {
+        mini::require_mini_expert_consumer(affine, true, false);
+    } catch (const std::invalid_argument&) {
+        refused_cuda = true;
+    }
+    require(refused_cuda, "CUDA must refuse HIP affine expert banks");
 }
 // r65 #1162.1 and the text-only property: with the image recipe unset, every profile resolves to exactly what the
 // table without the row resolves (receipt, notice, qualification, fingerprint), so a text run's identity is unchanged,

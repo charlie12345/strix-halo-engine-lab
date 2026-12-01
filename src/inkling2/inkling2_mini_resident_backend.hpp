@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strix/lowprec/moe_projection.hpp"
 #include "core/resident_q8_rows.hpp"
 #include "core/row_transforms.hpp"
 #include "strix/profiles/inkling2_mini.hpp"
@@ -461,6 +462,9 @@ public:
     // whose experts pass admission gets a rotated image of both projections here (load time; ~13 GB at Inkling 2 Mini
     // shapes) and multi-row prefill chunks run it; the NVFP4 classes are CUDA values (ignored). CUDA declines iu4_rot.
     void set_integer_projection(MiniIntegerSelection selection, lowprec::Tier tier) {
+        if (weights_.affine_experts() && (selection.moe(MiniAppendKind::prefill) != MiniIntegerMode::off ||
+                                         selection.moe(MiniAppendKind::decode) != MiniIntegerMode::off))
+            throw std::invalid_argument("Inkling 2 Mini: affine4 expert banks cannot bind integer expert projections");
         if (selection.active()) integer_.emplace(selection, tier, weights_, matrices_.data(), max_rows_, stream_);
     }
 
@@ -477,24 +481,32 @@ public:
         // Images are built on the first iu4 selection and kept; each selection (per prompt under the ladder) turns the
         // class on or off for the chunks that follow. Narrow (NVFP4-transcoded) experts keep the BF16 tile: the images
         // are built from the checkpoint's own matrices.
-        const bool iu4 = activations == moe_core::grouped_w4a4::Activations::iu4_rot && !weights_.narrow_experts() && !weights_.sp3_experts();
+        const bool iu4 = activations == moe_core::grouped_w4a4::Activations::iu4_rot && !weights_.narrow_experts() && !weights_.sp3_experts() && !weights_.affine_experts();
         if (iu4 && !moe_iu4_) build_iu4_images();
         iu4_on_ = iu4 && moe_iu4_;
 #else
         namespace grouped = moe_core::grouped_w4a4;
         const bool mx = grouped::uses_mxfp8(activations);
-        if (mx && (!cuda_core::dense_big_fast8_supported() || weights_.narrow_experts() || weights_.compact() ||
+        if (mx && (!cuda_core::dense_big_fast8_supported() || weights_.compact() ||
                    weights_.attention_certificate().route(core::Bf16Operand::bf16_exact) != core::Bf16Operand::bf16_exact))
-            throw std::invalid_argument("STRIX_INK_PREFILL_FP8=1 requires sm120, checkpoint experts and BF16 attention weights");
+            throw std::invalid_argument("STRIX_INK_PREFILL_FP8=1 requires sm120 and BF16 attention weights");
         const bool enabled = mx || moe_core::grouped_w4a4::w4a4_gate_up(activations);
         if (enabled) {
+            const auto caps = mini_integer::device_caps();
+            if (!mini_grouped::CudaBackend::native_mxfp8_supported())
+                throw std::invalid_argument("Inkling 2 Mini: block-scaled expert projection requires native SM120 support");
             std::array<bool, kPhysicalLayers> admitted{};
             for (unsigned layer = 0; layer < kPhysicalLayers; ++layer) {
                 const auto experts = weights_.experts(layer);
-                const auto kind = grouped::for_weight_format(activations, weights_.expert_format(layer));
+                const auto format = weights_.expert_format(layer);
+                const auto kind = grouped::for_weight_format(activations, format);
                 const bool mx_layer = kind == grouped::Activations::mxfp8;
-                admitted[layer] = mx_layer ? mini_grouped::admit_mxfp8<MiniMoeConfig>(layer, experts)
-                    : grouped::w4a4_gate_up(kind) && mini_grouped::admit_w4a4<MiniMoeConfig>(layer, experts);
+                const bool supported = lowprec::supports_moe_projection(caps, {format, lowprec::MoeProjectionBody::block_scaled});
+                const bool fits_nvfp4 = grouped::w4a4_gate_up(kind) && (weights_.narrow_experts()
+                    ? mini_grouped::admit_w4a4<MiniMoeNarrowConfig>(layer, experts)
+                    : mini_grouped::admit_w4a4<MiniMoeConfig>(layer, experts));
+                admitted[layer] = supported && (mx_layer ? mini_grouped::admit_mxfp8<MiniMoeConfig>(layer, experts)
+                                                         : fits_nvfp4);
                 if (mx_layer && !admitted[layer])
                     throw std::invalid_argument("Inkling 2 Mini: MXFP8 expert bank does not fit the prefill tile");
             }
@@ -1781,6 +1793,10 @@ private:
             check(enqueue_mini_hip_resident_moe_for<MiniMoeSp3Config>(layer, rows, input, logits, bias, output, buffers,
                                                                       matrices, csr, planned, workspace, stream_,
                                                                       gate_route_tap_));
+        else if (weights_.expert_format(layer) == weight::microscaled::MatrixFormat::affine4)
+            check(enqueue_mini_hip_resident_moe_for<MiniMoeAffine4Config>(layer, rows, input, logits, bias, output,
+                                                                        buffers, matrices, csr, planned, workspace,
+                                                                        stream_, gate_route_tap_));
         else if (weights_.narrow_experts())
             check(enqueue_mini_hip_resident_moe_for<MiniMoeNarrowConfig>(layer, rows, input, logits, bias, output, buffers,
                                                                          matrices, csr, planned, workspace, stream_,
@@ -2107,6 +2123,7 @@ private:
         const auto launch = [&]<class Fn>(const Fn& run) {
 #if defined(__HIPCC__)
             if (format == MatrixFormat::sp3) return run.template operator()<MatrixFormat::sp3>();
+            if (format == MatrixFormat::affine4) return run.template operator()<MatrixFormat::affine4>();
 #endif
             if (format == MatrixFormat::nvfp4) return run.template operator()<MatrixFormat::nvfp4>();
             return run.template operator()<MatrixFormat::mxfp8>();
@@ -2129,7 +2146,8 @@ private:
             return;
         }
 #endif
-        if (verify_union_chunk_ && format != MatrixFormat::sp3 && !moe_verify_union_.span().empty() &&
+        if (verify_union_chunk_ && (format == MatrixFormat::nvfp4 || format == MatrixFormat::mxfp8) &&
+            !moe_verify_union_.span().empty() &&
             moe_bf16_.span().size() >= std::size_t{rows} * TopK * kExpertWidth) {
             if (format == MatrixFormat::nvfp4)
                 check(decode::launch_verify_union<MatrixFormat::nvfp4, TopK>(

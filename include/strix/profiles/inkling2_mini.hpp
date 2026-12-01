@@ -199,11 +199,11 @@ inline weight::WeightLoadPlan resolve_mini_weight_load(
 // (decode, other devices, unmeasured prompt sizes) resolves to the FAST cell, so CUDA keeps its BF16 tile.
 inline constexpr std::string_view kMiniMoeW4a4 = "inkling2-mini-moe-w4a4@1";
 // Narrow expert image: the checkpoint's MXFP8 expert layers are transcoded to NVFP4 at load (shared
-// weight/formats/microscaled_encode.hpp, mse@2 block scales, one outer scale per expert) and every expert consumer
-// reads them as NVFP4 (4.5 instead of 8.25 bits per weight). The checkpoint's NVFP4 layers are untouched. Bit-changing,
-// every regime (prefill, decode, verify, served), HIP and the CUDA resident route (the CUDA step program refuses it).
-// Pending: gate v2 quality against BF16 and a served receipt decide FAST or TURBO. Off switch: STRIX_MOE_EXPERTS_NVFP4=0.
+// weight/formats/microscaled_encode.hpp, one outer scale per expert) and every expert consumer
+// reads them as NVFP4 (4.5 instead of 8.25 bits per weight). The checkpoint's NVFP4 layers keep their bytes.
+// The optimal21 pack and the legacy value 1 (mse@2) each require their own Gate v2 and speed receipts.
 inline constexpr std::string_view kMiniExpertsNvfp4 = "moe.experts.mxfp8-nvfp4@1";
+inline constexpr std::string_view kMiniExpertsAffine4 = "moe.experts.affine4-g16@1";
 
 // Exact lever, opt-in: the grouped MoE down projection of the HIP resident prefill stores a BF16 image of its sums and the
 // combine reads it (moe_core grouped_rows combine, ImageOperand), with a sticky NaN word sending NaN sums to the FP32 sum:
@@ -343,7 +343,7 @@ constexpr profile::Lever mini_tensor_format_lever(std::string_view name, std::st
             .omit_builtin_ladder = true};
 }
 
-inline constexpr std::array<profile::Lever, 32> kMiniLevers{{
+inline constexpr std::array<profile::Lever, 33> kMiniLevers{{
     {kMiniMoeW4a4, "STRIX_INK_MOE_W4A4", "", {"", "r2", "", ""}, "0", profile::Kind::bit_changing,
      {false, true, false, true}, {false, true, false, true}, "r2", "0",
      "FAST r2 (CUDA sm_120, prompt prefill) in the regimes of its sealed promotion band (kMiniLadder); elsewhere the tier "
@@ -367,10 +367,10 @@ inline constexpr std::array<profile::Lever, 32> kMiniLevers{{
                "256 tokens, 5 alternated pairs with the wide decode projection group): greedy ids equal, on faster in "
                "every pair",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "v1"}}}},
-    {kMiniExpertsNvfp4, "STRIX_MOE_EXPERTS_NVFP4", "", {"", "", "", "1"}, "0", profile::Kind::bit_changing,
-     {}, {false, true, false, true}, "1", "0",
-     "waits for gate v2 (decode and prefill, quality against BF16) and a served B=1 / C8 / C16 receipt",
-     false, {}, true, {}, {{{"0", "v1"}, {"1", "v1"}}}},
+    {kMiniExpertsNvfp4, "STRIX_MOE_EXPERTS_NVFP4", "", {"", "optimal21", "", "optimal21"}, "0", profile::Kind::bit_changing,
+     {}, {false, true, false, true}, "optimal21", "0",
+     "waits for gate v2 against checkpoint MXFP8 and served performance receipts",
+     false, {}, true, {}, {{{"0", "v1"}, {"1", "v1"}, {"optimal21", "v1"}}}},
     {kMiniControllerPlanes, "STRIX_INK_CONTROLLER_PLANES", "--controller-planes", {}, "3", profile::Kind::bit_changing,
      {}, {false, true, false, true}, "1", "3", "awaits CUDA device identity and model qualification",
      true, {}, true, {}, {{{"3", "v1"}, {"1", "v1"}}}},
@@ -497,6 +497,11 @@ inline constexpr std::array<profile::Lever, 32> kMiniLevers{{
     mini_tensor_format_lever(kMiniTensorHead, "STRIX_INK_TENSOR_HEAD"),
     mini_tensor_format_lever(kMiniTensorAttention, "STRIX_INK_TENSOR_ATTENTION"),
     mini_tensor_format_lever(kMiniTensorDraft, "STRIX_INK_TENSOR_DRAFT"),
+    {.name = kMiniExpertsAffine4, .env = "STRIX_MOE_EXPERTS_C1", .option = "",
+     .value = {}, .builtin = "0", .kind = profile::Kind::bit_changing, .ready = {},
+     .runnable = {false, true, false, true}, .target = "", .off = "0",
+     .source = "HIP affine group-16 expert banks; requires Gate v2 and served performance receipts",
+     .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "v1"}}}, .omit_builtin_ladder = true},
 }};
 
 // The iu4 cell left the TURBO column on 2026-12-01 (ink_gate2): held-out gate v2 decode on gfx1151 (36 windows of real

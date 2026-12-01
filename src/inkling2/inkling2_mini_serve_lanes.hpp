@@ -41,6 +41,7 @@ public:
     // Every healthy model drafter is offered alongside the lookup arm.
     [[nodiscard]] std::vector<spec::ChainArm> chain_arms(std::uint32_t lane, std::uint32_t anchor,
                                                          std::uint64_t position) override {
+        resident_owner_.discard_lookahead();
         if (!restart(lane, position)) return {};
         auto* sidecar = dspark_ && !dspark_->failed() ? &*dspark_ : nullptr;
         auto* block = dflash_ && !dflash_->failed() ? &*dflash_ : nullptr;
@@ -51,6 +52,7 @@ public:
     // One drafter (the command line's chain_drafter: the block drafter when bound, else the sidecar).
     [[nodiscard]] spec::ChainDrafter* chain_drafter(std::uint32_t lane, std::uint32_t anchor,
                                                     std::uint64_t position) override {
+        resident_owner_.discard_lookahead();
         if (!restart(lane, position)) return nullptr;
         if (dflash_ && !dflash_->failed()) {
             dflash_->start(anchor, static_cast<std::uint32_t>(position));
@@ -93,6 +95,7 @@ public:
     }
 
     void propose_round(std::span<const serve::CohortProposal> lanes) override {
+        resident_owner_.discard_lookahead();
         for (auto& offer : sidecar_proposals_) {
             offer.ids.clear();
             offer.probability.clear();

@@ -659,6 +659,18 @@ public:
                                          supports_captured_context() ? context : nullptr);
     }
 
+    [[nodiscard]] ResidentProposals resident_proposal_view() const {
+        return {picks_.data(), failure_.data(), nullptr};
+    }
+
+    // The target and the speculative projection use the same stream. The
+    // owner may publish the ordered tap range once the selected prefix is known.
+    void publish_resident_lookahead(unsigned first, unsigned end) {
+        if (first != projected_ || end < first || end - first > c_.block)
+            throw std::logic_error("stale DFlash lookahead frontier");
+        projected_ = end;
+    }
+
     // Owners of a joint draft/verify graph stage this metadata alongside
     // the validated request. Advance the draft frontier only on submission.
     [[nodiscard]] exec::DraftGraphInput stage_captured_context(const exec::ResidentDraftVerifyInput& input,

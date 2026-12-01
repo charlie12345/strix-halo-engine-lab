@@ -10,13 +10,17 @@
 // Every wait is bounded by the channel timeout (5 s here), so a hang fails the test instead of blocking it.
 #include <hip/hip_runtime.h>
 
+#include "glm/spec/glm_spec_merge.hpp"
 #include "glm/xfer/glm_traits.hpp"
 #include "xport/channel_device.hpp"
 #include "xport/channel_impl.hip"
 #include "strix/dist/communicator.hpp"
+#include "strix/serve/pair_forward_exchange.hpp"
 #include "strix/serve/pair_forward_graph.hpp"
+#include "serve/pair_verify_device.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -278,6 +282,131 @@ void test_replay_round() {
                rank, "both fixed ring phases should replay");
     });
 }
+void test_wide_verify_round() {
+    pair_run([](Chan& x, hipStream_t stream, unsigned rank, void* dbuf) {
+        using Control = glm::spec::MergeCtl;
+        using Row = spec::PairVerifyRow;
+        constexpr unsigned capacity = 512;
+        constexpr unsigned slab = serve::pair_forward_frame_rows(capacity, glm::xfer::kRowF32);
+        static_assert(slab == 256);
+        static_assert(2U * Traits::Schedule::kLayers * serve::PairForwardChunks{capacity, slab}.count() + 1U
+                      < xport::kChannelHostJobs);
+        struct Inputs {
+            float values[capacity];
+            std::uint32_t ids[capacity];
+            unsigned flags[capacity];
+            unsigned replay;
+        } host{};
+        auto* const device = static_cast<Inputs*>(dbuf);
+        serve::PairVerifyIo<Control, capacity> reply;
+        serve::PairForwardGraph<unsigned, Chan::Replay, 16> graphs;
+        const auto candidate = [](unsigned side, unsigned row, unsigned round) -> Row {
+            return {static_cast<float>((row + round + side * (row % 3U)) % 5U),
+                    1000U * round + 2U * row + (1U - side),
+                    ((row + round + side) % 4U == 0U) ? (1U << side) : 0U};
+        };
+
+        // Odd-sized final slabs, full capacity, and already-hot replay phases.
+        constexpr unsigned widths[] = {9, 32, 64, 256, 257, 512, 257, 512, 257, 512, 257, 512, 257, 512};
+        std::uint64_t total_messages = 0;
+        for (unsigned round = 0; round < std::size(widths); ++round) {
+            const unsigned rows = widths[round];
+            const serve::PairForwardChunks chunks{rows, slab};
+            constexpr unsigned layers = Traits::Schedule::kLayers;
+            const unsigned messages = 2U * layers * chunks.count() + 1U;
+            const std::uint64_t step = 200U + round;
+            Control control{};
+            control.cycle = round;
+            control.step = 2U * round + 1U;
+            control.kind = 1U;
+            const bool mismatch = round + 1U == std::size(widths);
+            if (mismatch && rank == 1U) ++control.step;
+            control.table_version = 3U * round + rank;
+            host.replay = 2U << rank;
+            for (unsigned r = 0; r < rows; ++r) {
+                const auto c = candidate(rank, r, round);
+                host.values[r] = c.value;
+                host.ids[r] = c.id;
+                host.flags[r] = c.flag;
+            }
+            hip_ok(hipMemcpyAsync(device, &host, sizeof(host), hipMemcpyHostToDevice, stream), "verify inputs");
+            reply.stage(control);
+            const auto body = [&] {
+                for (unsigned reduction = 0; reduction < 2U * layers; ++reduction) {
+                    const Tag tag{(reduction % 2U == 0U) ? Kind::attn_sum : Kind::ffn_sum, reduction / 2U, step};
+                    chunks.each([&](unsigned first, unsigned count) {
+                        x.send_copy(device->ids + first, std::size_t{count} * sizeof(std::uint32_t), tag);
+                        (void)x.recv();
+                    });
+                }
+            };
+            const Tag tag{Kind::control, layers, step};
+            const auto enqueue = [&] {
+                body();
+                auto* frame = static_cast<std::byte*>(x.tx());
+                reply.enqueue(frame, device->values, device->ids, device->flags, &device->replay, rows, rank,
+                              stream, serve::PairVerifyPublish{x.producer_target()}, [&](std::size_t bytes) {
+                    x.send(bytes, tag, xport::Publish::producer);
+                    return static_cast<const std::byte*>(x.recv());
+                });
+            };
+            // A wide host-control fallback must match an already replaying
+            // peer, including the deferred CRC seal for the last frame.
+            const bool host_fallback = rank == 0U && round == 5U;
+            const auto key = (rows + (host_fallback ? capacity : 0U)) * x.options().depth + x.replay_phase();
+            const bool ran = graphs.try_run(key, stream,
+                [&](Chan::Replay& replay) {
+                    x.record_replay(replay, messages, [&] {
+                        if (host_fallback) throw std::runtime_error("decline wide verify recording");
+                        enqueue();
+                    });
+                }, [&](const Chan::Replay& replay) {
+                    expect(x.sent() == total_messages, rank, "wide recording posted an exchange");
+                    return x.prepare_replay(replay, messages);
+                }, [&](const Chan::Replay& replay) {
+                    x.submit_replay(replay, step);
+                });
+            expect(ran != host_fallback, rank, "unexpected wide verify admission");
+            if (host_fallback) {
+                body();
+                std::array<std::byte, spec::pair_verify_bytes<Control>(capacity)> mine{}, peer{};
+                control.replay_flag = host.replay;
+                std::memcpy(mine.data(), &control, sizeof(control));
+                for (unsigned r = 0; r < rows; ++r) {
+                    const auto row = candidate(rank, r, round);
+                    std::memcpy(mine.data() + sizeof(control) + r * sizeof(row), &row, sizeof(row));
+                }
+                x.exchange_host(mine.data(), peer.data(), spec::pair_verify_bytes<Control>(rows), tag);
+                Control peer_control{};
+                std::memcpy(&peer_control, peer.data(), sizeof(peer_control));
+                expect(spec::pair_verify_control_matches(control, peer_control) && peer_control.replay_flag == 4U,
+                       rank, "device verify frame differs from host control ABI");
+                Row last{};
+                std::memcpy(&last, peer.data() + sizeof(control) + (rows - 1U) * sizeof(last), sizeof(last));
+                expect(last.id == candidate(1U, rows - 1U, round).id, rank, "wide verify frame lost its last row");
+            } else {
+                if (!ran) enqueue();
+                x.drain();
+                hip_ok(hipStreamSynchronize(stream), "wide verify reply");
+                const auto& got = reply.reply();
+                expect(got.mismatch == (mismatch ? 1U : 0U) && got.control.cycle == round &&
+                           got.control.step == 2U * round + 1U && got.control.replay_flag == 6U &&
+                           got.control.table_version == 3U * round,
+                       rank, "wide verify control changed");
+                bool picks = true;
+                for (unsigned r = 0; r < rows; ++r) {
+                    const auto wanted = spec::merge_pair_verify_row(candidate(0U, r, round), candidate(1U, r, round), 0U);
+                    picks = picks && got.picks[r].id == wanted.id && got.picks[r].flag == wanted.flag;
+                }
+                expect(picks, rank, "wide verify picks or flags changed");
+            }
+            total_messages += messages;
+            expect(x.sent() == total_messages, rank, "wide verify sequence drifted");
+        }
+        expect(graphs.runs() > graphs.instantiations(), rank, "wide verify graphs did not replay");
+    });
+}
+
 }  // namespace
 
 int main() {
@@ -287,6 +416,7 @@ int main() {
         test_corrupt_fails();
         test_stream_ordered_host();
         test_replay_round();
+        test_wide_verify_round();
     } catch (const std::exception& e) {
         std::printf("FAIL: %s\n", e.what());
         return 1;

@@ -388,7 +388,7 @@ struct Options {
     // Split-producer chunk frames of the decode exchanges (xport::SplitFramePolicy, resolved once by apps/glm_rank_defaults.hpp
     // for CLI and serve): mode 0 automatic (rows >= split_frame_crossover), 1 off (default), 2 on.
     unsigned split_frame_mode = 1, split_frame_crossover = 4;
-    bool decode_xfer = true;             // TP2: Plain/Verify/MTP with 1..8 rows can borrow its transport.
+    bool decode_xfer = true;             // TP2 decode/verify transport, including wide replay.
                                          // STRIX_GLM_DECODE_XCH=comm|xfer overrides this option on both ranks.
                                          // STRIX_GLM_SPEC_XCH=comm keeps Verify/MTP on Comm (default xfer).
     std::uint64_t host_budget = 0;      // host bytes the caller keeps in this process (the server's prefix cache):

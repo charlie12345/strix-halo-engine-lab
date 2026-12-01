@@ -848,6 +848,22 @@ void old_inline_merge(std::span<MergeRow> rows, MergeCtl& ctl, std::span<const M
 }
 
 void test_merge_rank_order() {
+    // A wide target is still one control and a single packed row span.
+    std::array<MergeRow, 512> wide0{}, wide1{};
+    for (unsigned row = 0; row < wide0.size(); ++row) {
+        wide0[row] = {1.0F, 2U * row + 1U, 2U};
+        wide1[row] = {1.0F, 2U * row, 4U};
+    }
+    MergeCtl c0_wide{}, c1_wide{};
+    c0_wide.replay_flag = 1U;
+    c1_wide.replay_flag = 2U;
+    auto oracle_wide = wide0;
+    auto expected_ctl = c0_wide;
+    old_inline_merge(oracle_wide, expected_ctl, wide1, c1_wide, 0U);
+    merge_rank_order(wide0, c0_wide, wide1, c1_wide, 0U);
+    check(std::memcmp(wide0.data(), oracle_wide.data(), sizeof(wide0)) == 0 &&
+          std::memcmp(&c0_wide, &expected_ctl, sizeof(c0_wide)) == 0, "wide target merge inline oracle");
+
     // All candidates are NaN-free; infinities are excluded here too (head checkpoint owns C5).
     const std::array<MergeRow, 8> r0{{{1, 9, 1}, {2, 8, 2}, {3, 7, 4}, {0.0F, 5, 8},
                                     {-0.0F, 6, 16}, {-4, 3, 32}, {0.0F, 2, 64}, {-0.0F, 1, 128}}};

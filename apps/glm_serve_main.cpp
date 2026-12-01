@@ -71,6 +71,7 @@
 #include "strix/dist/communicator_hip.hpp"
 #include "glm_route_levers.hpp"
 #include "strix/glm/engine.hpp"
+#include "strix/serve/pair_forward_graph.hpp"
 #include "strix/serve/cohort_passes.hpp"
 #include "strix/serve/api.hpp"
 #include "strix/serve/prefill_admission.hpp"
@@ -1486,7 +1487,9 @@ int main(int argc, char** argv) {
                 (prefill_chunk_mtp ? 4U : 0U) | (!import_listen.empty() ? 8U : 0U) |
                 (import_dsa_once ? 16U : 0U) | (import_index_tail ? 32U : 0U) | (cohort_route ? 64U : 0U) |
                 (batch_mtp_catchup ? 128U : 0U) | (sparse_g2 ? 256U : 0U) |
-                (static_cast<std::uint64_t>(lane_spec) << 9U) | (std::uint64_t{mtp_cycles} << 32U);
+                (static_cast<std::uint64_t>(lane_spec) << 9U) |
+                (sv::pair_forward_graph_enabled() ? (1ULL << 16U) : 0U) |
+                (std::uint64_t{mtp_cycles} << 32U);
             turbo_prefill_device = rd::agree_glm_pair(*transport, opt, eff, true, opened.direct != nullptr,
                 strix::dist::all_transport_capabilities, 0U, serving_contract, turbo_prefill_device);
             if (!receipt.empty()) std::printf("transport: %s\n", receipt.c_str());

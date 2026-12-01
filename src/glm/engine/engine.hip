@@ -1,6 +1,7 @@
 #include <hip/hip_runtime.h>
 
 #include "strix/serve/pair_forward_graph.hpp"
+#include "serve/pair_verify_device.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include <atomic>
@@ -614,7 +615,7 @@ struct Engine::Impl {
     std::shared_ptr<MoePath> moe;
     std::shared_ptr<Exchange> xch;          // active for the entire forward, including its head / merge
     std::shared_ptr<Exchange> fallback_xch; // installed seam (CommExchange unless explicitly overridden)
-    std::shared_ptr<Exchange> decode_xch;   // borrowed transport; only automatic plain decode uses this
+    std::shared_ptr<Exchange> decode_xch;   // borrowed transport for decode, verify, and MTP
     std::shared_ptr<PrefillPath> pf;
     bool pf_seqpar = false;  // ordinary decode/verify never use it
     // Set only inside prefill_mtp_group's second forward: rows a solo prefill runs as legacy pieces (odd tails, 1-row
@@ -714,18 +715,29 @@ struct Engine::Impl {
     };
     ::strix::serve::ForwardGraphs<LayerGraphBinding, 4U * decode_rows> layer_graphs{2U * kLayers};
     struct PairGraphBinding {
-        std::array<SpecSeg, decode_rows> layout{};
-        AttnPath::PairGraphShape attention{};
-        std::uint64_t workspace = 0;
-        unsigned width = 0, ring_phase = 0;
-        bool verify = false, r1b = false, producer = false, split = false, fold = false;
-        bool operator==(const PairGraphBinding&) const = default;
+        struct Shape {
+            std::uint64_t workspace;
+            unsigned width, ring_phase;
+            bool verify, r1b, producer, split, fold;
+            bool operator==(const Shape&) const = default;
+        };
+        Shape shape;
+        unsigned windows = 0, tiles = 0;
+        std::array<SpecSeg, exec::kCohortTableMaxRows> layout{};
+        std::array<AttnPath::PairGraphShape, exec::kCohortTableMaxRows> attention{};
+
+        bool operator==(const PairGraphBinding& other) const {
+            return shape == other.shape && windows == other.windows && tiles == other.tiles &&
+                   std::equal(layout.data(), layout.data() + windows, other.layout.data()) &&
+                   std::equal(attention.data(), attention.data() + tiles, other.attention.data());
+        }
     };
     struct PairGraphRound {
         PairGraphRound() noexcept : producer_publications(0) {}
         xfer::XferExchange::ForwardReplay wire;
         std::uint64_t producer_publications;
     };
+    ::strix::serve::PairVerifyIo<Exchange::MergeCtl, exec::kCohortTableMaxRows> pair_verify;
     ::strix::serve::PairForwardGraph<PairGraphBinding, PairGraphRound, 16> pair_graphs;
     bool pair_moe_warm = false;
     const bool head_graph_stats = strix::envcfg::flag("STRIX_DECODE_GRAPH_STATS", false);
@@ -982,8 +994,11 @@ struct Engine::Impl {
             opt.decode_xfer = kind == "xfer";
         }
         // Attention can borrow an idle Channel while TP uses the communicator.
-        if (opt.world == 2 && comm != nullptr && !opt.external_exchange && opt.decode_xfer)
-            decode_xch = std::make_shared<xfer::XferExchange>(comm->transport(), opt.rank, 8U);
+        if (opt.world == 2 && comm != nullptr && !opt.external_exchange && opt.decode_xfer) {
+            const unsigned rows = ::strix::serve::pair_forward_graph_enabled()
+                ? std::clamp(opt.step_rows, decode_rows, exec::kCohortTableMaxRows) : decode_rows;
+            decode_xch = std::make_shared<xfer::XferExchange>(comm->transport(), opt.rank, rows);
+        }
         if (kv_shard) bind_shard_exchange();
         pf = reference_prefill();
     }
@@ -1006,13 +1021,14 @@ struct Engine::Impl {
     }
 
     enum class ForwardKind { Plain, Verify, Mtp, Gate, Prefill };
-    void select_exchange(ForwardKind kind, unsigned rows) {
+    void select_exchange(ForwardKind kind, unsigned rows, bool pair_target = false) {
         const char* env = std::getenv("STRIX_GLM_SPEC_XCH");
         const std::string mode = env == nullptr || *env == '\0' ? "xfer" : env;
         if (mode != "xfer" && mode != "comm") throw std::invalid_argument("STRIX_GLM_SPEC_XCH must be xfer or comm");
         const bool fast = kind == ForwardKind::Plain ||
                           ((kind == ForwardKind::Verify || kind == ForwardKind::Mtp) && mode == "xfer");
-        switch_exchange(decode_xch && fast && rows > 0 && rows <= 8 ? decode_xch : fallback_xch);
+        const auto capacity = pair_target ? opt.step_rows : decode_rows;
+        switch_exchange(decode_xch && fast && rows > 0 && rows <= capacity ? decode_xch : fallback_xch);
     }
 
     std::string L(unsigned l) const { return kP + "layers." + std::to_string(l) + "."; }
@@ -2540,40 +2556,72 @@ struct Engine::Impl {
                                                  piece.rows, stream);
     }
 
+    // The local operators keep their native tiles. For a wide verify the
+    // KDA replay bank and the DSA launches are each chosen per window.
+    template <class Tile>
+    static void for_attention_tiles(unsigned rows, const SpecRows* spec, Tile&& tile) {
+        if (rows <= decode_rows) {
+            tile(0U, rows, spec);
+        } else if (spec) {
+            for (unsigned i = 0; i < spec->nseg; ++i) {
+                const auto& g = spec->seg[i];
+                const SpecRows window{g.slot, g.n_rep, g.cur, spec->row_flag + g.row0, spec->replay_flag};
+                tile(g.row0, g.n, &window);
+            }
+        } else {
+            for (unsigned first = 0; first < rows; first += decode_rows)
+                tile(first, std::min(decode_rows, rows - first), nullptr);
+        }
+    }
+
+    void enqueue_pair_verify(xfer::XferExchange& exchange, unsigned rows, const SpecRows& spec) {
+        const auto frame = exchange.verify_frame(stream);
+        pair_verify.enqueue(frame.local, amv, ami, spec.row_flag, spec.replay_flag, rows, opt.rank, stream,
+                            ::strix::serve::PairVerifyPublish{frame.publish},
+                            [&](std::size_t bytes) { return exchange.exchange_verify(bytes, stream); });
+    }
+
     template <class Enqueue>
-    bool try_pair_forward(std::span<const Row> rows, unsigned layers_count, ForwardKind kind, const SpecRows* spec,
-                          Enqueue&& enqueue) {
-        auto* exchange = dynamic_cast<xfer::XferExchange*>(xch.get());
-        if (!exchange || !native_step_paths || !moe_fast || !boundary_fused || units.active ||
+    bool try_pair_forward(xfer::XferExchange& exchange, std::span<const Row> rows, unsigned layers_count,
+                          const SpecRows* spec, Enqueue&& enqueue) {
+        if (!native_step_paths || !moe_fast || !boundary_fused || units.active ||
             profiling || layer_dump || null_layer >= 0 || route_log || kv_shard || strix::moe_core::route_tap_active() ||
             strix::envcfg::lookup_unrecorded("STRIX_GLM_WS_GUARD") != nullptr)
             return false;
-        const bool verify = kind == ForwardKind::Verify;
-        if ((!verify && !defer_layer_flag) || (spec && spec->nseg > decode_rows)) return false;
-        const auto shape = attn->pair_graph_shape(rows, verify);
-        if (!shape) return false;
+        const bool verify = spec != nullptr;
+        if (!verify && !defer_layer_flag) return false;
         if (!pair_moe_warm) {
             pair_moe_warm = std::ranges::none_of(layers, [&](const LayerW& w) {
                 return !w.mtp && w.moe && moe->warm_bytes(w.moew) != 0;
             });
             if (!pair_moe_warm) return false;
         }
-        const auto phase = exchange->forward_replay_phase(stream);
+        const auto phase = exchange.forward_replay_phase(stream);
         if (!phase) return false;
         const auto width = static_cast<unsigned>(rows.size());
-        PairGraphBinding key{.attention = *shape, .workspace = lib.workspace_generation(), .width = width,
-                             .ring_phase = *phase, .verify = verify, .r1b = strix::glm::r1b::active(),
-                             .producer = xb_publish_on(), .split = width >= 2 && split_policy().on(width),
-                             .fold = xfer::XferExchange::fold_enabled()};
+        const bool narrow = width <= decode_rows;
+        PairGraphBinding key{{.workspace = lib.workspace_generation(), .width = width,
+                              .ring_phase = *phase, .verify = verify, .r1b = strix::glm::r1b::active(),
+                              .producer = narrow && xb_publish_on(),
+                              .split = narrow && width >= 2 && split_policy().on(width),
+                              .fold = xfer::XferExchange::fold_enabled()}};
+        bool valid_shape = true;
+        for_attention_tiles(width, spec, [&](unsigned first, unsigned count, const SpecRows* window) {
+            const auto shape = attn->pair_graph_shape(rows.subspan(first, count), window != nullptr);
+            if (shape) key.attention[key.tiles++] = *shape;
+            else valid_shape = false;
+        });
+        if (!valid_shape) return false;
         if (spec && spec->seg && spec->nseg > 1U) {
             std::copy_n(spec->seg, spec->nseg, key.layout.begin());
+            key.windows = spec->nseg;
         } else if (spec) {
-            key.layout.front() = {spec->slot, spec->n_rep, spec->cur, 0U, width};
+            key.layout[key.windows++] = {spec->slot, spec->n_rep, spec->cur, 0U, width};
         } else {
-            for (unsigned i = 0; i < width; ++i) key.layout[i].slot = rows[i].slot;
+            for (const auto& row : rows) key.layout[key.windows++].slot = row.slot;
         }
         const unsigned reductions = 2U * layers_count;
-        const unsigned messages = reductions + (verify ? 0U : 1U);
+        const unsigned messages = reductions * exchange.reduction_messages(width) + 1U;
         const auto captures_before = pair_graphs.instantiations();
         bool prepared = false;
         bool ran = false;
@@ -2593,21 +2641,22 @@ struct Engine::Impl {
                     }
                 } restore{*this, X, X2, cur_layer, xb_publish_count};
                 lib.recording_forward(true);
-                exchange->record_forward(round.wire, messages, [&] {
+                exchange.record_forward(round.wire, messages, [&] {
                     enqueue();
-                    enqueue_head(width, spec ? spec->row_flag : flag, verify ? 1U : 0U);
-                    if (!verify) exchange->enqueue_argmax(amv, ami, flag, width, stream);
+                    enqueue_head(width, verify ? spec->row_flag : flag, verify ? 1U : 0U);
+                    if (verify) enqueue_pair_verify(exchange, width, *spec);
+                    else exchange.enqueue_argmax(amv, ami, flag, width, stream);
                 });
                 round.producer_publications = xb_publish_count - restore.publications;
             }, [&](const PairGraphRound& round) {
-                prepared = exchange->prepare_forward(round.wire, messages);
+                prepared = exchange.prepare_forward(round.wire, messages);
                 return prepared;
             }, [&](const PairGraphRound& round) {
-                exchange->submit_forward(round.wire, reductions);
+                exchange.submit_forward(round.wire, reductions);
                 xb_publish_count += round.producer_publications;
             });
         } catch (...) {
-            if (prepared) exchange->fail_forward();
+            if (prepared) exchange.fail_forward();
             throw;
         }
         if (!ran) return false;
@@ -2625,7 +2674,8 @@ struct Engine::Impl {
     // [l0, l1) (prefill units): one layer range of a prefill piece; the residual X and the rows' slot / position
     // arrays stay in the piece's row buffers between ranges (embedding only at l0 == 0). Default: all n_layers.
     bool layers_forward(std::span<const Row> rows, unsigned n_layers, ForwardKind kind, const SpecRows* sp = nullptr,
-                        unsigned l0 = 0, unsigned l1 = ~0U, DecodeInputs* pinned = nullptr, bool pair_head = false) {
+                        unsigned l0 = 0, unsigned l1 = ~0U, DecodeInputs* pinned = nullptr, bool pair_head = false,
+                        const Exchange::MergeCtl* verify_control = nullptr) {
         const bool pfc = kind == ForwardKind::Prefill;
         if (rows.empty()) throw std::invalid_argument("layers_forward: rows must be nonempty");
         if (!pfc && rows.size() > opt.step_rows)
@@ -2682,14 +2732,31 @@ struct Engine::Impl {
         hip_ok(hipMemcpyAsync(tok_d, tk, R * 4, hipMemcpyHostToDevice, stream), "tokens");
         hip_ok(hipMemcpyAsync(slot_d, sl, R * 4, hipMemcpyHostToDevice, stream), "slots");
         hip_ok(hipMemcpyAsync(pos_d, ps, R * 8, hipMemcpyHostToDevice, stream), "pos");
-        const bool pair_candidate = pair_head && R <= decode_rows && l0 == 0 && l1 == n_layers && n_layers == kLayers &&
+        const bool pair_candidate = pair_head && l0 == 0 && l1 == n_layers && n_layers == kLayers &&
                                     (kind == ForwardKind::Plain || kind == ForwardKind::Verify) && opt.world == 2 &&
                                     ::strix::serve::pair_forward_graph_enabled();
-        if (pair_candidate) select_exchange(kind, R);
+        if (pair_candidate) select_exchange(kind, R, true);
+        auto* exchange = pair_candidate ? dynamic_cast<xfer::XferExchange*>(xch.get()) : nullptr;
+        bool device_verify = exchange && verify_control;
+        if (device_verify) {
+            try {
+                pair_verify.stage(*verify_control);
+            } catch (const std::runtime_error&) {
+                // Both paths speak the same control frame, including on an
+                // asymmetric resource refusal or rejected capture.
+                (void)hipGetLastError();
+                device_verify = false;
+            }
+        }
         const auto enqueue = [&] { enqueue_layer_body(rows, n_layers, kind, sp, l0, l1, seqpar, pair_candidate); };
-        if (pair_candidate && try_pair_forward(rows, n_layers, kind, sp, enqueue)) return true;
+        if (exchange && (kind == ForwardKind::Plain || device_verify) &&
+            try_pair_forward(*exchange, rows, n_layers, sp, enqueue))
+            return true;
         enqueue();
-        return false;
+        if (!device_verify) return false;
+        enqueue_head(R, sp->row_flag, 1U);
+        enqueue_pair_verify(*exchange, R, *sp);
+        return true;
     }
 
     void enqueue_layer_body(std::span<const Row> rows, unsigned n_layers, ForwardKind kind, const SpecRows* sp,
@@ -2807,16 +2874,7 @@ struct Engine::Impl {
                     if (w.kda) attn->kda(w.kdaw, w.kst, tile, xn + offset, part + offset);
                     else attn->dsa(w.dsaw, w.dst, tile, xn + offset, part + offset);
                 };
-                if (sp) {
-                    for (unsigned i = 0; i < sp->nseg; ++i) {
-                        const auto& g = sp->seg[i];
-                        const SpecRows window{g.slot, g.n_rep, g.cur, sp->row_flag + g.row0, sp->replay_flag};
-                        attend(g.row0, g.n, &window);
-                    }
-                } else {
-                    for (unsigned first = 0; first < R; first += decode_rows)
-                        attend(first, std::min(decode_rows, R - first), nullptr);
-                }
+                for_attention_tiles(R, sp, attend);
             } else {
                 CallCtx ca = c;
                 float* out = part;
@@ -2949,8 +3007,8 @@ struct Engine::Impl {
         if (sp == nullptr && !(kind == ForwardKind::Plain && defer_layer_flag)) check_flag("layers");
     }
 
-    // The rank-local head consumes stable row images. The paired exchange
-    // remains stream-ordered after the graph so it can publish its next epoch.
+    // The rank-local head consumes stable row images. A paired forward
+    // binds this work and its vocabulary exchange to the same executable.
     void enqueue_head(unsigned rows, unsigned* flags, unsigned flag_stride, bool draft = false) {
         const HeadGraphBinding key{draft ? nullptr : X, draft ? nullptr : hfin, draft ? m_h : hidden,
                                    flags, rows, flag_stride, lib.workspace_generation()};
@@ -3010,13 +3068,13 @@ struct Engine::Impl {
             }
             run_ahead->submit_and_retire(enqueue_layers, enqueue_local_head);
             if (decode_overlap) decode_overlap->prepare_next();
-            ahead_xch->retire_argmax();
+            ahead_xch->retire_forward();
             if (first) std::fprintf(stderr, "glm hip run-ahead active rank=%u\n", opt.rank);
         } else {
             enqueue_layers();
             if (!paired_graph) enqueue_local_head();
             if (decode_overlap) decode_overlap->prepare_next();
-            if (paired_graph) static_cast<xfer::XferExchange&>(*xch).retire_argmax();
+            if (paired_graph) static_cast<xfer::XferExchange&>(*xch).retire_forward();
             else xch->argmax(amv, ami, flag, R, stream);  // the sticky flag travels with the head exchange
         }
         std::vector<std::uint32_t> out(R);
@@ -3803,8 +3861,35 @@ struct Engine::Impl {
     // The verify forward + head + merge (rows prepared by verify / verify_multi, flags cleared).
     Engine::VerifyOut verify_rows(std::span<const Row> rows, const SpecRows& sp, Exchange::MergeCtl& ctl) {
         const auto R = static_cast<unsigned>(rows.size());
-        if (!layers_forward(rows, opt.layers, ForwardKind::Verify, &sp, 0U, ~0U, nullptr, true))
-            enqueue_head(R, row_flag, 1U);
+        if (layers_forward(rows, opt.layers, ForwardKind::Verify, &sp, 0U, ~0U, nullptr, true, &ctl)) {
+            if (decode_overlap) decode_overlap->prepare_next();
+            try {
+                static_cast<xfer::XferExchange&>(*xch).retire_forward();
+            } catch (...) {
+                // Transport failure releases the device wait. Retire the
+                // captured host reply buffer before unwinding the round.
+                (void)hipStreamSynchronize(stream);
+                throw;
+            }
+            hip_ok(hipStreamSynchronize(stream), "pair verify reply");
+            const auto& reply = pair_verify.reply();
+            if (reply.mismatch) throw std::runtime_error("spec control word mismatch between ranks (cycle / step / kind)");
+            ctl = reply.control;
+            if (std::bit_cast<std::uint32_t>(ctl.mtp_max) != 0U || std::bit_cast<std::uint32_t>(ctl.mtp_sum) != 0U ||
+                std::bit_cast<std::uint32_t>(reply.rank1_max) != 0U || std::bit_cast<std::uint32_t>(reply.rank1_sum) != 0U)
+                spec::merge_mtp_normalizer(ctl, reply.rank1_max, reply.rank1_sum);
+            Engine::VerifyOut out;
+            out.replay_flag = ctl.replay_flag != 0;
+            out.id.reserve(R);
+            out.flag.reserve(R);
+            for (const auto& pick : std::span(reply.picks).first(R)) {
+                out.id.push_back(pick.id);
+                out.flag.push_back(pick.flag);
+            }
+            ++prof.calls;
+            return out;
+        }
+        enqueue_head(R, row_flag, 1U);
         std::vector<Exchange::MergeRow> m(R);
         if (decode_overlap && R <= decode_rows) {
             const auto reply = decode_readback.receive(stream, *decode_overlap, 3U * R + 1U,

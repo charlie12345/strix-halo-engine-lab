@@ -1,9 +1,11 @@
 #pragma once
 
+#include "strix/attn/cache_shadow.hpp"
 #include "strix/session/kv_row_codec.hpp"
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
 #define STRIX_KV_GROUPED_HD __host__ __device__
@@ -35,6 +37,180 @@ struct Fp8 {
         return sf::bf16_encode(sf::e4m3(code) * sf::e8m0(scale));
     }
 };
+
+// A block contains row-major K and V for each visit. Each visit uses its own
+// offsets into the block, while visits of equal ring geometry share the table.
+inline constexpr unsigned page_rows = 128U;
+
+struct Pages {
+    const std::uintptr_t* blocks{};
+    std::size_t key_offset{};
+    std::size_t value_offset{};
+
+    STRIX_KV_GROUPED_HD constexpr explicit operator bool() const { return blocks != nullptr; }
+    STRIX_KV_GROUPED_HD std::uint8_t* row(unsigned slot, bool value, std::size_t stride) const {
+        auto* const page = reinterpret_cast<std::uint8_t*>(blocks[slot / page_rows]);
+        return page + (value ? value_offset : key_offset) + (slot % page_rows) * stride;
+    }
+};
+
+struct Lane {
+    Pages pages;
+    unsigned position;
+};
+
+inline constexpr unsigned lane_block_width = 64U;
+struct LaneBlock {
+    Lane lanes[lane_block_width];
+    unsigned first_row;
+    unsigned count;
+};
+
+inline LaneBlock lane_block(std::span<const Lane> lanes, unsigned first, unsigned limit = lane_block_width) {
+    LaneBlock block{};
+    block.first_row = first;
+    if (first >= lanes.size()) return block;
+    if (limit > lane_block_width) limit = lane_block_width;
+    const auto count = lanes.size() - first;
+    block.count = count < limit ? static_cast<unsigned>(count) : limit;
+    for (unsigned i = 0; i < block.count; ++i) block.lanes[i] = lanes[first + i];
+    return block;
+}
+
+// Adjacent views of the same cache can share one store only when their
+// positions are consecutive and the full visible interval fits in its ring.
+inline bool valid_lanes(std::span<const Lane> lanes, unsigned slots, bool wrapped, unsigned window) {
+    if (lanes.empty() || lanes.size() > UINT32_MAX || slots == 0U || (wrapped && window == 0U)) return false;
+    for (std::size_t first = 0; first < lanes.size();) {
+        const auto cache = lanes[first].pages;
+        const auto position = lanes[first].position;
+        if (!cache || position == UINT32_MAX || (!wrapped && position >= slots)) return false;
+        for (std::size_t prior = 0; prior < first; ++prior)
+            if (lanes[prior].pages.blocks == cache.blocks) return false;
+        auto end = first + 1U;
+        while (end < lanes.size() && lanes[end].pages.blocks == cache.blocks) {
+            const auto& lane = lanes[end];
+            if (lane.position != std::uint64_t{position} + end - first || lane.position == UINT32_MAX ||
+                (!wrapped && lane.position >= slots) ||
+                lane.pages.key_offset != cache.key_offset || lane.pages.value_offset != cache.value_offset)
+                return false;
+            ++end;
+        }
+        const unsigned prior_rows = wrapped && window > 1U ?
+            (position < window - 1U ? position : window - 1U) : 0U;
+        if (wrapped && std::uint64_t{prior_rows} + end - first > slots) return false;
+        first = end;
+    }
+    return true;
+}
+
+inline constexpr bool supported(kv::Form form) {
+    using enum kv::Form;
+    return form == bf16 || form == e4m3_e8m0_g32 || form == int8_token ||
+           form == int4_g16 || form == nvfp4_g16_row;
+}
+
+template <class Run, class Status>
+Status dispatch(kv::Form form, Run run, Status unsupported) {
+    switch (form) {
+        case kv::Form::bf16: return run.template operator()<kv::Form::bf16>();
+        case kv::Form::e4m3_e8m0_g32: return run.template operator()<kv::Form::e4m3_e8m0_g32>();
+        case kv::Form::int8_token: return run.template operator()<kv::Form::int8_token>();
+        case kv::Form::int4_g16: return run.template operator()<kv::Form::int4_g16>();
+        case kv::Form::nvfp4_g16_row: return run.template operator()<kv::Form::nvfp4_g16_row>();
+        default: return unsupported;
+    }
+}
+
+inline constexpr std::size_t stride(kv::Form form, unsigned width, unsigned head_dim) {
+    if (!supported(form) || head_dim == 0U || width == 0U || width % head_dim != 0U) return 0U;
+    const auto bytes = kv::bytes_per_token(form, {width / head_dim, head_dim}) / 2U;
+    return static_cast<std::size_t>((bytes + 15U) & ~std::uint64_t{15U});
+}
+
+template <kv::Form Form>
+struct Row {
+    static constexpr auto form = Form;
+    // Keep the existing FP8 layout: all heads' codes followed by E8M0.
+    unsigned heads;
+    unsigned dim;
+    using Bits = std::uint16_t;
+
+    static constexpr unsigned group = Form == kv::Form::e4m3_e8m0_g32 ? 32U : 16U;
+
+    STRIX_KV_GROUPED_HD constexpr std::size_t codes_per_head() const {
+        if constexpr (Form == kv::Form::bf16) return std::size_t{dim} * 2U;
+        if constexpr (Form == kv::Form::nvfp4_g16_row || Form == kv::Form::int4_g16) return dim / 2U;
+        return dim;
+    }
+    STRIX_KV_GROUPED_HD constexpr std::size_t scales_per_head() const {
+        if constexpr (Form == kv::Form::bf16) return 0U;
+        if constexpr (Form == kv::Form::int8_token) return sizeof(float);
+        if constexpr (Form == kv::Form::int4_g16) return dim / group * sizeof(Bits);
+        return dim / group;
+    }
+    STRIX_KV_GROUPED_HD constexpr std::size_t scales_end() const {
+        return heads * (codes_per_head() + scales_per_head());
+    }
+    STRIX_KV_GROUPED_HD constexpr std::size_t outer_offset() const {
+        return (scales_end() + 3U) & ~std::size_t{3U};
+    }
+    STRIX_KV_GROUPED_HD constexpr std::size_t bytes() const {
+        const auto n = Form == kv::Form::nvfp4_g16_row ? outer_offset() + heads * sizeof(float) : scales_end();
+        return (n + 15U) & ~std::size_t{15U};
+    }
+    STRIX_KV_GROUPED_HD constexpr auto* codes(auto* row, unsigned head) const {
+        return row + head * codes_per_head();
+    }
+    STRIX_KV_GROUPED_HD constexpr auto* scales(auto* row, unsigned head) const {
+        return row + heads * codes_per_head() + head * scales_per_head();
+    }
+    STRIX_KV_GROUPED_HD float* outer(std::uint8_t* row, unsigned head) const {
+        if constexpr (Form == kv::Form::nvfp4_g16_row)
+            return reinterpret_cast<float*>(row + outer_offset()) + head;
+        return nullptr;
+    }
+    STRIX_KV_GROUPED_HD Bits read(const std::uint8_t* row, unsigned head, unsigned col) const {
+        namespace sf = weight::scalar_float;
+        const auto* const code = codes(row, head);
+        const auto* const scale = scales(row, head);
+        if constexpr (Form == kv::Form::bf16) {
+            return reinterpret_cast<const Bits*>(code)[col];
+        } else if constexpr (Form == kv::Form::e4m3_e8m0_g32) {
+            return Fp8::decode(code[col], scale[col / group]);
+        } else if constexpr (Form == kv::Form::int8_token) {
+            return sf::bf16_encode(static_cast<float>(static_cast<std::int8_t>(code[col])) *
+                                   *reinterpret_cast<const float*>(scale));
+        } else {
+            const unsigned nibble = (code[col / 2U] >> (4U * (col % 2U))) & 15U;
+            if constexpr (Form == kv::Form::int4_g16) {
+                using I4 = cache_shadow::Int4G16;
+                return sf::bf16_encode(I4::decode(I4::widen(nibble),
+                    cache_shadow::f16_decode(reinterpret_cast<const Bits*>(scale)[col / group])));
+            } else {
+                const auto outer_scale = reinterpret_cast<const float*>(row + outer_offset())[head];
+                // Multiply the code by the block scale first. Combined scales
+                // can overflow even when a particular code decodes finitely.
+                return sf::bf16_encode((sf::e2m1(nibble) * sf::e4m3(scale[col / group])) * outer_scale);
+            }
+        }
+    }
+};
+
+// Decode one 16-byte BF16 load cooperatively with the consumer's existing
+// tile shape. CUDA and HIP supply their shared-memory vector types.
+template <class Vector, kv::Form F>
+STRIX_KV_GROUPED_HD Vector read_piece(Row<F> layout, const std::uint8_t* row, unsigned head, unsigned col) {
+    if constexpr (F == kv::Form::bf16) {
+        return *reinterpret_cast<const Vector*>(layout.codes(row, head) + 2U * col);
+    } else {
+        const auto pair = [&](unsigned i) {
+            return std::uint32_t{layout.read(row, head, col + i)} |
+                   std::uint32_t{layout.read(row, head, col + i + 1U)} << 16U;
+        };
+        return Vector{pair(0U), pair(2U), pair(4U), pair(6U)};
+    }
+}
 
 }  // namespace strix::attn::kv_grouped_rows
 

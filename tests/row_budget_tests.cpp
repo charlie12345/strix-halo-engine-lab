@@ -376,6 +376,10 @@ void drafting_lane_tests() {
 void plane_slot_tests() {
     // Without a plane: 300 free of 1000 -> 3 slots of 100 bytes.
     check(resident_kv_slots(300, 1000, 0, 0, 100, 5) == 3, "plane: incumbent budget");
+    check(resident_kv_slots(300, 1000, 0, 0, 100, 5, false) == 2,
+          "paged: slot zero still needs its maximum backing allocation");
+    const auto lazy_plane = resident_kv_slots_with_plane(300, 1000, 0, 0, 100, 5, 50, false);
+    check(lazy_plane.slots == 3 && !lazy_plane.keep_plane, "paged: removing a plane uses the same lazy budget");
     const auto none = resident_kv_slots_with_plane(300, 1000, 0, 0, 100, 5, 0);
     check(none.slots == 3 && !none.keep_plane, "plane: no plane is the incumbent budget");
     const auto cheap = resident_kv_slots_with_plane(300, 1000, 0, 0, 100, 5, 10);  // without it 310 free: 3 slots

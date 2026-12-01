@@ -15,27 +15,28 @@ std::uint32_t fixed_kv_slots(std::uint64_t budget, std::uint64_t slot_bytes, std
 }
 
 std::uint32_t resident_kv_slots(std::uint64_t free, std::uint64_t total, std::uint64_t device_limit,
-                               std::uint64_t kv_limit, std::uint64_t slot_bytes, std::uint32_t rows) {
-    if (free > total || slot_bytes > total - free) return 0;
+                               std::uint64_t kv_limit, std::uint64_t slot_bytes, std::uint32_t rows,
+                               bool first_slot_charged) {
+    if (free > total || (first_slot_charged && slot_bytes > total - free)) return 0;
     if (device_limit != 0U && device_limit < total) {
         const auto used = total - free;
         if (used > device_limit) return 0;
         free = device_limit - used;
     }
-    // The first slot was already charged in 'used', so add it back for the
-    // total slot count. The explicit KV cap includes that first slot.
-    const auto slot_budget = free - free / 8U + slot_bytes;
+    // Include the first slot in the returned capacity. Its bytes may already
+    // be charged in 'used'. The explicit KV cap covers every admitted slot.
+    const auto slot_budget = free - free / 8U + (first_slot_charged ? slot_bytes : 0U);
     return fixed_kv_slots(kv_limit == 0U ? slot_budget : std::min(kv_limit, slot_budget), slot_bytes, rows);
 }
 
 PlaneKvSlots resident_kv_slots_with_plane(std::uint64_t free, std::uint64_t total, std::uint64_t device_limit,
                                           std::uint64_t kv_limit, std::uint64_t slot_bytes, std::uint32_t rows,
-                                          std::uint64_t plane_bytes) {
-    const auto with_plane = resident_kv_slots(free, total, device_limit, kv_limit, slot_bytes, rows);
+                                          std::uint64_t plane_bytes, bool first_slot_charged) {
+    const auto with_plane = resident_kv_slots(free, total, device_limit, kv_limit, slot_bytes, rows, first_slot_charged);
     if (plane_bytes == 0U) return {with_plane, false};
     const auto used = total - std::min(free, total);
     const auto without = resident_kv_slots(free + std::min(plane_bytes, used), total, device_limit, kv_limit,
-                                           slot_bytes, rows);
+                                           slot_bytes, rows, first_slot_charged);
     return without > with_plane ? PlaneKvSlots{without, false} : PlaneKvSlots{with_plane, true};
 }
 

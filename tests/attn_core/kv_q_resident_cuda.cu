@@ -3,6 +3,7 @@
 #include "strix/cuda_core/attention.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -240,9 +241,113 @@ void bf16_position_parity(cudaStream_t stream, bool wide) {
             "BF16 paged split changed output bits");
 }
 
+void prepared_row_pages(kv::Form form, cudaStream_t stream, bool bench = false) {
+    namespace core = strix::cuda_core;
+    namespace grouped = strix::attn::kv_grouped_rows;
+    constexpr unsigned dim = 128U, heads = 4U, kv_heads = 2U, slots = 256U, extent = 24U;
+    constexpr unsigned width = heads * dim, kv_width = kv_heads * dim, first_decode = 255U, decode_rows = 64U;
+    constexpr core::AttentionDims dims{heads, kv_heads, dim, 0.125F, slots};
+    const auto stride = grouped::stride(form, kv_width, dim);
+    const auto plane_bytes = stride * grouped::page_rows;
+    Managed<std::uint8_t> batch_storage(4U * plane_bytes), solo_storage(4U * plane_bytes);
+    Managed<std::uintptr_t> batch_table(2U), solo_table(2U);
+    batch_table.data[0] = reinterpret_cast<std::uintptr_t>(batch_storage.data + 2U * plane_bytes);
+    batch_table.data[1] = reinterpret_cast<std::uintptr_t>(batch_storage.data);
+    solo_table.data[0] = reinterpret_cast<std::uintptr_t>(solo_storage.data);
+    solo_table.data[1] = reinterpret_cast<std::uintptr_t>(solo_storage.data + 2U * plane_bytes);
+    const grouped::Pages batch_pages{batch_table.data, 0U, plane_bytes};
+    const grouped::Pages solo_pages{solo_table.data, 0U, plane_bytes};
+    Managed<float> q(128U * width), k(128U * kv_width), v(128U * kv_width);
+    Managed<float> bias(128U * heads * extent), sink(128U * heads);
+    Managed<float> batch_out(128U * width), solo_out(128U * width);
+    Managed<__nv_bfloat16> linear_keys(slots * kv_width), linear_values(slots * kv_width);
+    Managed<unsigned> failed(1U);
+    *failed.data = 0U;
+    const auto fill = [](float* data, unsigned count, unsigned period, float scale) {
+        for (unsigned i = 0; i < count; ++i)
+            data[i] = static_cast<float>(static_cast<int>(i % period) - static_cast<int>(period / 2U)) * scale;
+    };
+    fill(q.data, 128U * width, 43U, 0.03125F);
+    fill(k.data, 128U * kv_width, 31U, 0.0625F);
+    fill(v.data, 128U * kv_width, 39U, 0.03125F);
+    fill(bias.data, 128U * heads * extent, 17U, 0.0078125F);
+    fill(sink.data, 128U * heads, 5U, 0.015625F);
+    const auto policy = [&](unsigned row) {
+        return core::PreparedBf16Flash{bias.data + row * heads * extent, sink.data + row * heads,
+                                       extent, 65U, true};
+    };
+    const auto append = [&](grouped::Pages pages, unsigned first, unsigned count, unsigned row, float* out) {
+        check(core::append_attention_prepared_paged(dims, policy(row), q.data + row * width,
+            k.data + row * kv_width, v.data + row * kv_width, pages, form, first, count,
+            out + row * width, stream, failed.data));
+    };
+    unsigned bound = 0U;
+    for (const unsigned count : {128U, first_decode - 128U}) {
+        append(batch_pages, bound, count, 0U, batch_out.data);
+        if (form == kv::Form::bf16) {
+            check(core::append_attention_prepared_bf16(dims, policy(0U), q.data, k.data, v.data,
+                linear_keys.data, linear_values.data, bound, count, solo_out.data, stream,
+                core::FlashPipe::pad2, failed.data));
+        } else {
+            append(solo_pages, bound, count, 0U, solo_out.data);
+        }
+        check(cudaStreamSynchronize(stream));
+        require(*failed.data == 0U, "prepared paged prefill failed");
+        require(std::memcmp(batch_out.data, solo_out.data, count * width * sizeof(float)) == 0,
+                "prepared paged prefill changed output for the same operands");
+        bound += count;
+    }
+    std::array<grouped::Lane, decode_rows> lanes{};
+    for (unsigned row = 0U; row < decode_rows; ++row) lanes[row] = {batch_pages, first_decode + row};
+    const core::PreparedBf16LaneImages images{q.data, k.data, v.data, bias.data, sink.data, batch_out.data};
+    const auto run_batch = [&] {
+        check(core::append_attention_prepared_paged_lanes(dims, policy(0U), images, lanes, form, stream, failed.data));
+    };
+    run_batch();
+    for (unsigned row = 0U; row < decode_rows; ++row) {
+        if (form == kv::Form::bf16) {
+            check(core::append_attention_prepared_bf16(dims, policy(row), q.data + row * width,
+                k.data + row * kv_width, v.data + row * kv_width, linear_keys.data, linear_values.data,
+                first_decode + row, 1U, solo_out.data + row * width, stream, core::FlashPipe::pad2, failed.data));
+        } else {
+            append(solo_pages, first_decode + row, 1U, row, solo_out.data);
+        }
+    }
+    check(cudaStreamSynchronize(stream));
+    require(*failed.data == 0U, "prepared paged wide verify failed");
+    require(std::memcmp(batch_out.data, solo_out.data, decode_rows * width * sizeof(float)) == 0,
+            "prepared paged batch changed output across ring wrap");
+    if (form == kv::Form::bf16) {
+        for (unsigned row = 0U; row < slots; ++row) {
+            require(std::memcmp(batch_pages.row(row, false, stride), linear_keys.data + row * kv_width, stride) == 0 &&
+                    std::memcmp(batch_pages.row(row, true, stride), linear_values.data + row * kv_width, stride) == 0,
+                    "physical page permutation changed BF16 cache bits");
+        }
+    }
+    const auto name = kv::name(form);
+    std::printf("prepared paged %.*s prefill and %u-row ring wrap OK\n",
+                static_cast<int>(name.size()), name.data(), decode_rows);
+    if (bench) {
+        constexpr unsigned repeats = 32U;
+        cudaEvent_t start{}, stop{};
+        check(cudaEventCreate(&start));
+        check(cudaEventCreate(&stop));
+        check(cudaEventRecord(start, stream));
+        for (unsigned i = 0U; i < repeats; ++i) run_batch();
+        check(cudaEventRecord(stop, stream));
+        check(cudaEventSynchronize(stop));
+        float ms = 0.0F;
+        check(cudaEventElapsedTime(&ms, start, stop));
+        check(cudaEventDestroy(start));
+        check(cudaEventDestroy(stop));
+        std::printf("prepared paged %.*s: %.3f us / %u rows, window 65\n",
+                    static_cast<int>(name.size()), name.data(), static_cast<double>(ms) * 1000.0 / repeats, decode_rows);
+    }
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) return 77;
     cudaDeviceProp device{};
@@ -250,6 +355,7 @@ int main() {
     if (device.major < 8) return 77;
     cudaStream_t stream{};
     check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    const bool bench = argc == 2 && std::strcmp(argv[1], "--bench-prepared-paged") == 0;
     for (const bool native : {false, true}) {
         fixture(kv::Form::int8_token, 128U, 3U, native, stream);
         fixture(kv::Form::e4m3_e8m0_g32, 128U, 3U, native, stream);
@@ -257,5 +363,8 @@ int main() {
     }
     bf16_position_parity(stream, false);
     bf16_position_parity(stream, true);
+    for (const auto form : {kv::Form::bf16, kv::Form::e4m3_e8m0_g32, kv::Form::int8_token,
+                            kv::Form::int4_g16, kv::Form::nvfp4_g16_row})
+        prepared_row_pages(form, stream, bench);
     check(cudaStreamDestroy(stream));
 }

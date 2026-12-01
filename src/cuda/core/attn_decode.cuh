@@ -79,4 +79,17 @@ cudaError_t flash_prepared_kv_view(const AttentionDims& dims, const PreparedBf16
                                   float* out, const unsigned* failure, cudaStream_t stream, PreparedKvTail tail,
                                   bool fp8);
 
+bool can_launch_prepared_flash_geometry(const AttentionDims& dims, const PreparedBf16Flash& prepared,
+                                         const float* q, std::uint32_t first, std::uint32_t rows,
+                                         float* out, FlashPipe pipe);
+
+cudaError_t flash_prepared_paged_rows(const AttentionDims& dims, const PreparedBf16Flash& prepared, const float* q,
+                                      attn::kv_grouped_rows::Pages pages, kv::Form form, std::uint32_t first,
+                                      std::uint32_t rows, float* out, const unsigned* failure, cudaStream_t stream);
+
+cudaError_t flash_prepared_paged_lanes(const AttentionDims& dims, const PreparedBf16Flash& shape,
+                                       const PreparedBf16LaneImages& images,
+                                       const attn::kv_grouped_rows::LaneBlock& block, kv::Form form,
+                                       const unsigned* failure, cudaStream_t stream);
+
 }  // namespace strix::cuda_core

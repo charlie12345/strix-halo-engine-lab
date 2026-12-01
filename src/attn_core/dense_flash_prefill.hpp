@@ -303,7 +303,8 @@ __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsign
     [[maybe_unused]] const unsigned read_begin = window_lo(pos_first, window);
     const auto fetch = [&](unsigned kt) {
         constexpr bool paged = requires { P::read_kv_tile(a, kt, kvh, pos_last + 1U); };
-        static_assert(!paged || (VRows && !Two && KR == 0U));
+        constexpr bool packed = requires { P::read_kv_piece(a, kt, kvh, 0U, false); };
+        static_assert(!(paged || packed) || (VRows && !Two && KR == 0U));
         [[maybe_unused]] const auto page = [&] {
             if constexpr (paged) return P::read_kv_tile(a, kt, kvh, pos_last + 1U);
             else return 0U;
@@ -313,7 +314,9 @@ __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsign
             const unsigned idx = tid + i * T;
             if (S::pieces % T == 0 || idx < S::pieces) {
                 const unsigned key = idx / (D / 8U), c = idx % (D / 8U);
-                if constexpr (paged) {
+                if constexpr (packed) {
+                    kreg[i] = P::read_kv_piece(a, kt + key, kvh, 8U * c, false);
+                } else if constexpr (paged) {
                     kreg[i] = *reinterpret_cast<const U4*>(page.key(key) + 8U * c);
                 } else if constexpr (KR != 0U) {  // MLA: the head's own columns, then the rope key every head shares
                     const std::uint16_t* kp = 8U * c < KN ? P::key(a, kt + key, kvh) + 8U * c : P::rope_key(a, kt + key) + (8U * c - KN);
@@ -325,7 +328,9 @@ __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsign
                     }
                     kreg[i] = *reinterpret_cast<const U4*>(k + 8U * c);
                 }
-                if constexpr (VRows) {  // piece = 8 columns of one key row; consecutive threads = consecutive keys
+                if constexpr (packed) {
+                    vreg[i] = P::read_kv_piece(a, kt + idx % 16U, kvh, 8U * (idx / 16U), true);
+                } else if constexpr (VRows) {  // piece = 8 columns of one key row; consecutive threads = consecutive keys
                     const unsigned row = idx % 16U;
                     const auto* v = [&] {
                         if constexpr (paged) return page.value(row);
@@ -773,6 +778,9 @@ __global__ __launch_bounds__(P::Shape::threads) __attribute__((amdgpu_waves_per_
 template <class P>
 __device__ __forceinline__ void combine_body(const typename P::Args& a, const float* ws, unsigned splits, unsigned row,
                                              unsigned head, unsigned heads, unsigned nonempty_splits = 0U) {
+    if constexpr (requires { a.pages; }) {
+        if (*P::failure(a) != 0U) return;
+    }
     constexpr unsigned D = P::Shape::dim;
     const unsigned rows = P::rows(a), d = threadIdx.x * 4U;
     const float* st = ws + std::size_t(splits) * rows * heads * D;

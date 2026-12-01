@@ -7,6 +7,7 @@
 #include "attn_core/prepared_step.hpp"
 #include "attn_lanes.cuh"
 #include "lowprec/kv_q_pack_head.cuh"
+#include "attn_core/paged_prepared_kv.hpp"
 #include "strix/attn/kv_grouped_rows.hpp"
 #include "strix/session/kv_pages.hpp"
 
@@ -957,6 +958,65 @@ cudaError_t append_attention_prepared_bf16_tail(const AttentionDims& d, const Pr
         if (status != cudaSuccess) return status;
     }
     return finish_kv_view(d, prepared, q, k, v, keys, values, first, rows, out, stream, failure, tail, false);
+}
+
+cudaError_t append_attention_prepared_paged(const AttentionDims& d, const PreparedBf16Flash& prepared,
+                                           const float* q, const float* k, const float* v,
+                                           attn::kv_grouped_rows::Pages pages, kv::Form form,
+                                           std::uint32_t first, std::uint32_t rows, float* out,
+                                           cudaStream_t stream, unsigned* failure) {
+    namespace pk = attn_core::paged_kv;
+    const pk::Append append{pages, k, v, first, rows, d.kv_heads, d.head_dim, d.max_positions, prepared.wrapped, failure};
+    if (!pk::valid(append) || prepared.bidirectional ||
+        !can_launch_prepared_flash_geometry(d, prepared, q, first, rows, out, FlashPipe::pad2))
+        return cudaErrorInvalidValue;
+    auto status = attn::kv_grouped_rows::dispatch(form, [&]<kv::Form F>() {
+        return pk::enqueue<F>(append, stream);
+    }, cudaErrorNotSupported);
+    if (status != cudaSuccess) return status;
+    status = flash_prepared_paged_rows(d, prepared, q, pages, form, first, rows, out, failure, stream);
+    if (status != cudaSuccess) return status;
+    return attn_core::enqueue_validate_prepared_finite(
+        {q, k, v, prepared.relative_bias, prepared.sinks, out, first, rows},
+        d.heads, d.kv_heads, d.head_dim, prepared.relative_extent, failure, stream);
+}
+
+cudaError_t append_attention_prepared_paged_lanes(const AttentionDims& d, const PreparedBf16Flash& shape,
+                                                 const PreparedBf16LaneImages& images,
+                                                 std::span<const attn::kv_grouped_rows::Lane> lanes, kv::Form form,
+                                                 cudaStream_t stream, unsigned* failure) {
+    namespace grouped = attn::kv_grouped_rows;
+    namespace pk = attn_core::paged_kv;
+    if (shape.bidirectional || !grouped::valid_lanes(lanes, d.max_positions, shape.wrapped, shape.window))
+        return cudaErrorInvalidValue;
+    const auto count = static_cast<unsigned>(lanes.size());
+    const pk::Append stores{lanes.front().pages, images.k, images.v, 0U, count, d.kv_heads, d.head_dim,
+                            d.max_positions, shape.wrapped, failure};
+    auto geometry = stores;
+    geometry.count = 1U;
+    if (!pk::valid(geometry) || !images.q || !images.out) return cudaErrorInvalidValue;
+    auto prepared = shape;
+    for (unsigned row = 0; row < count; ++row) {
+        const auto offset = std::size_t{row} * d.heads * d.head_dim;
+        prepared.relative_bias = images.relative_bias;
+        prepared.sinks = images.sinks;
+        if (!can_launch_prepared_flash_geometry(d, prepared, images.q + offset, lanes[row].position, 1U,
+                                                images.out + offset, FlashPipe::pad2))
+            return cudaErrorInvalidValue;
+    }
+    for (unsigned first = 0U; first < count;) {
+        const auto block = grouped::lane_block(lanes, first);
+        auto status = grouped::dispatch(form, [&]<kv::Form F>() {
+            return pk::enqueue_lanes<F>(stores, block, stream);
+        }, cudaErrorNotSupported);
+        if (status != cudaSuccess) return status;
+        status = flash_prepared_paged_lanes(d, shape, images, block, form, failure, stream);
+        if (status != cudaSuccess) return status;
+        first += block.count;
+    }
+    return attn_core::enqueue_validate_prepared_finite(
+        {images.q, images.k, images.v, images.relative_bias, images.sinks, images.out, 0U, count},
+        d.heads, d.kv_heads, d.head_dim, shape.relative_extent, failure, stream);
 }
 
 cudaError_t append_attention_prepared_fp8(const AttentionDims& d, const PreparedBf16Flash& prepared,

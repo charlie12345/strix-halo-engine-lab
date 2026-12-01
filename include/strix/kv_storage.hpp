@@ -30,7 +30,7 @@
 
 namespace strix::kv {
 
-enum class Form : std::uint32_t { bf16 = 0, int8_token = 1, e4m3_token = 2, e4m3_e8m0_g32 = 3, nvfp4_g16_row = 4 };
+enum class Form : std::uint32_t { bf16 = 0, int8_token = 1, e4m3_token = 2, e4m3_e8m0_g32 = 3, nvfp4_g16_row = 4, int4_g16 = 5 };
 enum class Role : std::uint32_t { target = 0, draft = 1 };
 
 struct Shape {
@@ -46,6 +46,7 @@ struct Shape {
         case Form::int8_token: return {Format::int8, {token_head, ScaleEncoding::fp32}};
         case Form::e4m3_token: return {Format::fp8_e4m3, {token_head, ScaleEncoding::fp32}};
         case Form::e4m3_e8m0_g32: return {Format::fp8_e4m3, {group, ScaleEncoding::e8m0, 32U}};
+        case Form::int4_g16: return {Format::int4, {group, ScaleEncoding::fp16, 16U}};
         case Form::nvfp4_g16_row: {
             lowprec::Operand op{Format::nvfp4};
             op.scales.outer = row;
@@ -69,7 +70,8 @@ struct HeadRowBytes {
     const auto count = op.scales.granularity == ScaleGranularity::group
                            ? 1U + (dim - 1U) / op.scales.group_size : 1U;
     const auto scale_bytes = op.scales.encoding == ScaleEncoding::none ? 0U :
-                             op.scales.encoding == ScaleEncoding::fp32 ? sizeof(float) : 1U;
+                             op.scales.encoding == ScaleEncoding::fp32 ? sizeof(float) :
+                             op.scales.encoding == ScaleEncoding::fp16 ? sizeof(std::uint16_t) : 1U;
     return {(std::uint64_t{dim} * info.bits_per_value + 7U) / 8U, count * scale_bytes,
             op.scales.outer == ScaleGranularity::row ? sizeof(float) : 0U};
 }
@@ -110,8 +112,10 @@ struct PlaneLayout {
     if (row.codes == 0U || n == 0U || n > (limit - 2U * (alignment - 1U)) / row.payload()) return std::nullopt;
     const auto align = [](std::uint64_t end) { return (end + alignment - 1U) / alignment * alignment; };
     const auto end_codes = n * row.codes;
-    const auto scale_offset = row.scales == sizeof(float) && operand(f).scales.encoding == lowprec::ScaleEncoding::fp32
-                                  ? align(end_codes) : end_codes;
+    const auto encoding = operand(f).scales.encoding;
+    const auto scale_alignment = encoding == lowprec::ScaleEncoding::fp32 ? sizeof(float)
+                               : encoding == lowprec::ScaleEncoding::fp16 ? sizeof(std::uint16_t) : 1U;
+    const auto scale_offset = (end_codes + scale_alignment - 1U) / scale_alignment * scale_alignment;
     const auto end_scales = scale_offset + n * row.scales;
     const auto outer_offset = row.outer != 0U ? align(end_scales) : end_scales;
     return PlaneLayout{f, s, rows, row, scale_offset, outer_offset, outer_offset + n * row.outer};
@@ -131,6 +135,7 @@ struct PlaneLayout {
     switch (f) {
         case Form::bf16: return "bf16";
         case Form::int8_token: return "kv-int8-tok-v1";
+        case Form::int4_g16: return "kv-int4-g16-f16-v1";
         case Form::e4m3_token: return "kv-e4m3-tok-v1";
         case Form::e4m3_e8m0_g32: return "kv-e4m3-e8m0-g32-pow2-v1";
         case Form::nvfp4_g16_row: return "kv-nvfp4-g16-row-pow2-v1";

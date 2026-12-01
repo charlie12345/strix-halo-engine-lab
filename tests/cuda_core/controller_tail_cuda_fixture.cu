@@ -161,8 +161,7 @@ void grouped_identity(const Weights& weights, cudaStream_t stream) {
         auto args = mix::detail::fused_controller_args(plan, views, rows, {raw.data, elements},
             nullptr, nullptr, message.data, raw.data, {fused_scratch.data, fused_scratch.count});
         args.norm_epsilon = plan.epsilon;
-        check(strix::cuda_core::controller_block_down(args, stream), "grouped controller down");
-        check(strix::cuda_core::controller_block_gate(args, stream), "grouped controller epilogue");
+        check(strix::cuda_core::enqueue_controller_block(args, stream), "grouped controller");
         check(cudaStreamSynchronize(stream), "grouped controller sync");
         const auto expected = reference.get(), actual = raw.get();
         if (std::memcmp(expected.data(), actual.data(), elements * sizeof(float)) != 0)

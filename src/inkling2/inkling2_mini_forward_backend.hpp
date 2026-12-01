@@ -779,8 +779,7 @@ public:
 #else
         args.norm_epsilon = kMiniController.epsilon;
         if (!cuda_core::controller_block_admits(args)) return false;
-        check(cuda_core::controller_block_down(args, stream_));
-        check(cuda_core::controller_block_gate(args, stream_));
+        check(cuda_core::enqueue_controller_block(args, stream_));
 #endif
         return true;
     }

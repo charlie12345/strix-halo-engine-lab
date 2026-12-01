@@ -58,6 +58,28 @@ void coverage() {
     }
 }
 
+void wide_forward() {
+    using strix::serve::run_cohort_passes;
+    std::vector<unsigned> tokens(512U), snapshot, picks;
+    for (unsigned row = 0; row < tokens.size(); ++row) tokens[row] = row;
+    unsigned calls = 0;
+    run_cohort_passes(tokens, tokens, 512U, snapshot, picks, [&](unsigned first, unsigned rows, auto ids, auto out) {
+        ++calls;
+        check(first == 0U && rows == 512U, "64 eight-row windows share one forward", rows, 512U);
+        for (unsigned r = 0; r < rows; ++r) out[r] = ids[r] + 1U;
+    }, [] { throw std::logic_error("unexpected retirement"); });
+    check(calls == 1U && tokens.front() == 1U && tokens.back() == 512U && snapshot.empty(),
+          "wide pass publishes all picks after the forward", 512U, 512U);
+    bool retired = false;
+    try {
+        run_cohort_passes(tokens, tokens, 512U, snapshot, picks, [](unsigned, unsigned, auto, auto out) {
+            out[0] = 0U;
+            throw std::runtime_error("device failure");
+        }, [&] { retired = true; });
+    } catch (const std::runtime_error&) {}
+    check(retired && tokens.front() == 1U, "failed wide pass retires before any pick publishes", 512U, 512U);
+}
+
 void chunk_coverage() {
     using strix::serve::plan_cohort_chunk_passes;
     // An eight-lane chunk can share its narrower operators. Two such chunks
@@ -118,6 +140,7 @@ void active_row_coverage() {
 
 int main() {
     coverage();
+    wide_forward();
     chunk_coverage();
     active_row_coverage();
     if (failures) {

@@ -126,7 +126,7 @@ struct FakeEngine {
         taps = on;
         trace.push_back(std::string("T ") + (on ? "1" : "0"));
     }
-    void retire(std::uint32_t mask) { trace.push_back("X " + std::to_string(mask)); }
+    void retire(std::uint64_t mask) { trace.push_back("X " + std::to_string(mask)); }
     // The drafter's block from the anchor at pos: the greedy chain, wrong where (position % 6) == 5. A two-rank call.
     void draft(std::uint32_t slot, std::uint32_t anchor, std::uint64_t pos, std::vector<std::uint32_t>& tokens,
                std::vector<double>& probability) {
@@ -243,8 +243,9 @@ struct FakeEngine {
         last = {{slot, p}};
         return greedy_at(cache[slot], p);
     }
-    std::vector<std::uint32_t> step(std::span<const mm::Row> rows, std::uint32_t append) {
-        if (rows.empty() || rows.size() > 8U) throw std::logic_error("fake engine: a step holds 1 .. 8 rows");
+    std::uint32_t target_rows = mc::kStepRows;
+    std::vector<std::uint32_t> step(std::span<const mm::Row> rows, std::uint64_t append) {
+        if (rows.empty() || rows.size() > target_rows) throw std::logic_error("fake engine: a step exceeds its target workspace");
         if (append != 0U && (!has_drafter || !taps)) throw std::logic_error("fake engine: context appends without taps");
         std::string call = append != 0U ? "S/" + std::to_string(append) : "S";
         for (std::size_t i = 0; i < rows.size(); ++i) {
@@ -436,6 +437,49 @@ void wide_pair_drafts() {
                   off.results[r.id - 1U].error.empty() && off.results[r.id - 1U].ids == ids,
                   band + ": lane " + std::to_string(r.id) + " ids == solo in both arms");
         }
+    }
+}
+
+void wide_target() {
+    constexpr std::uint32_t slots = 64U, width = 8U, rows = slots * width;
+    std::vector<strix::session::SlotRows> windows;
+    for (std::uint32_t slot = 0; slot < slots; ++slot) windows.push_back({slot, width});
+    for (const auto cap : {mc::kStepRows, rows}) {
+        FakeEngine native(0, false, nullptr, 128U, slots);
+        native.target_rows = cap;
+        auto options = opts(native.cap, false);
+        options.lane_spec = sv::PairLaneSpec::speculate;
+        options.step_rows = cap;
+        mc::Decoder decoder(native, options);
+        decoder.allocate_slots(slots);
+        std::vector<std::uint32_t> tokens(rows), pick(rows), expected;
+        for (std::uint32_t slot = 0; slot < slots; ++slot) {
+            const std::uint32_t prompt[] = {slot % 16U};
+            (void)decoder.prefill_slot_first(slot, prompt, true);
+            auto cache = native.cache.at(slot);
+            for (std::uint32_t row = 0; row < width; ++row) {
+                const auto token = (slot + row) % 16U;
+                tokens[slot * width + row] = token;
+                cache[1U + row] = token;
+                expected.push_back(greedy_at(cache, 1U + row));
+            }
+        }
+        // Split arm uses the legacy 2x-slots logical round budget. Cover the
+        // same windows in successive deterministic rounds.
+        for (std::uint32_t first = 0; first < slots;) {
+            const auto count = std::min(slots - first, decoder.max_mixed_round_rows() / width);
+            const auto batch = std::span(windows).subspan(first, count);
+            const auto input = std::span(tokens).subspan(first * width, count * width);
+            const auto output = std::span(pick).subspan(first * width, count * width);
+            decoder.stage_slot_rows(batch, input, output);
+            const std::vector<std::uint32_t> keep(count, width);
+            decoder.commit_slot_rows(batch, input, keep);
+            first += count;
+        }
+        check(native.step_rows.size() == rows / cap &&
+                  std::ranges::all_of(native.step_rows, [=](auto n) { return n == cap; }),
+              "MiniMax C64x8 uses one target forward with 512 reserved rows");
+        check(pick == expected, "MiniMax wide and split picks equal solo");
     }
 }
 
@@ -960,6 +1004,7 @@ void default_route_by_slots() {
 }  // namespace
 
 int main() {
+    wide_target();
     default_route_by_slots();
     decoder_contract();
     pair_grouped();

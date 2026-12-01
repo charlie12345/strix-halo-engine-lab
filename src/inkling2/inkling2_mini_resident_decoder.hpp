@@ -118,9 +118,9 @@ public:
     static constexpr unsigned kCohortPassRows = core::gemv_rows::max_rows;
     static_assert(kCohortPassRows <= moe_core::microscaled_r1::kMaxLaunchRows);
     static constexpr unsigned kMixedVerifyPassLimit = kCohortPassRows;
-    static constexpr unsigned kMixedVerifyWidePassLimit = kMixedVerifyPassLimit;
+    static constexpr unsigned kMixedVerifyWidePassLimit = exec::kCohortTableMaxRows;
 #else
-    static constexpr unsigned kMixedVerifyPassLimit = std::min(cuda_core::kMaxRows, exec::kStepMaxRows);
+    static constexpr unsigned kMixedVerifyPassLimit = std::min(cuda_core::kMaxShortRows, exec::kStepMaskRows);
     static constexpr unsigned kMixedVerifyWidePassLimit = exec::kCohortTableMaxRows;
 #endif
     // Multi-row score buffers (cohort lanes, verify rows) start every row on the shared head pitch.
@@ -640,7 +640,7 @@ public:
     [[nodiscard]] std::uint32_t max_mixed_round_rows() const noexcept {
         if (!backend_.packed_decode() || max_mixed_rows() == 0U) return max_mixed_rows();
         const auto window = std::min(max_slot_window(), max_mixed_rows());
-        return std::max(max_mixed_rows(), slot_capacity_ * window);
+        return std::max(max_mixed_rows(), serve::cohort_window_rows(slot_capacity_, window, exec::kStepMaxRows));
     }
     [[nodiscard]] bool mixed_slot_scores_supported() const noexcept {
 #if defined(__HIPCC__)
@@ -1317,7 +1317,8 @@ public:
         const auto lanes = static_cast<unsigned>(ids.size());
         MiniResidentSessionState::require_batch(groups_);
         bool screened = false;
-        ::strix::serve::run_cohort_passes(ids, top, mini_cohort_pass_cap(backend_.packed_decode(), kCohortPassRows),
+        const auto limit = wide_served_rows_ ? decode_rows_ : kCohortPassRows;
+        ::strix::serve::run_cohort_passes(ids, top, mini_cohort_pass_cap(backend_.packed_decode(), limit),
                                           pass_ids_, pass_picks_,
                                           [&](unsigned first, unsigned rows, std::span<const unsigned> pass_ids,
                                               std::span<unsigned> picks) {
@@ -1694,6 +1695,11 @@ public:
     // Resolved operand class of the FAST W4A4 expert lever (mini_moe_w4a4_class; bf16 = off); set once after
     // construction. No bool form: a bool would drop the class and run nearest@1 for mse / mse-gate-up.
     void set_moe_w4a4(moe_core::grouped_w4a4::Activations activations) { backend_.set_moe_w4a4(activations); }
+    void set_wide_served_rows(bool enabled) noexcept {
+        wide_served_rows_ = enabled;
+        backend_.set_wide_served_rows(enabled);
+    }
+
     void set_wide_grouped_decode(lowprec::GroupedDecodeCapability caps) { backend_.set_wide_grouped_decode(caps); }
     void set_prompt_fp8_attention(bool selected) { backend_.set_prompt_fp8_attention(selected); }
     void set_integer_projection(MiniIntegerSelection selection, profile::Name tier) {
@@ -1879,7 +1885,7 @@ private:
                     else ++decode_slot_work_.replays;
                 }
             };
-            if (width > exec::kStepMaxRows) {
+            if (width > exec::kStepMaskRows) {
                 cohort_table_.resize(width);
                 const auto input = exec::fill_cohort_decode_table(cohort_table_, cohort_lanes_, slot_count,
                                                                  cohort_context_);
@@ -1892,7 +1898,7 @@ private:
         }
         if (!ran) {
             const auto eager = [&] { work(rows); };
-            if (rows <= exec::kStepMaxRows) {
+            if (rows <= exec::kStepMaskRows) {
                 const auto input = exec::make_cohort_step(cohort_lanes_, rows, slot_count, cohort_context_);
                 backend_.run_eager_lanes(input, cohort_lanes(slots.front(), rows), eager);
             } else {
@@ -2081,11 +2087,11 @@ private:
                 if constexpr (std::is_same_v<Input, exec::CohortTableSubmission>)
                     descriptor_bytes = input.rows.size_bytes();
                 else
-                    descriptor_bytes = sizeof(input);
+                    descriptor_bytes = exec::step_block_bytes(input.h.rows);
             }
         };
         const auto slots_used = static_cast<std::uint32_t>(slots_.size());
-        if (width > exec::kStepMaxRows) {
+        if (width > exec::kStepMaskRows) {
             cohort_table_.resize(width);
             const auto table = exec::fill_cohort_decode_table(cohort_table_, cohort_lanes_, slots_used,
                                                               cohort_context_);
@@ -3319,6 +3325,7 @@ private:
     // STRIX_INKLING_SERVED_HEAD_WIDE=0 keeps it at one pass-1 group (wider served passes take the pitched rows head).
     const bool served_head_wide_{strix::envcfg::flag("STRIX_INKLING_SERVED_HEAD_WIDE", true)};
 #endif
+    bool wide_served_rows_ = false;
     bool screened_graph_{false};
     MiniHead head_{};                  // the effective greedy head (set_screened_head / release_screen)
     std::uint64_t screened_picks_{};  // greedy picks that ran screened (note_screened_pick)
@@ -3349,7 +3356,7 @@ private:
 #if !defined(__HIPCC__)
     mini_gpu::Buffer<float> split_scores_{slot_capacity_ > decode_rows_ ? std::size_t{slot_capacity_} * kLogitPitch : 0U};
     unsigned split_score_rows_ = 0U;
-    mini_gpu::Buffer<std::uint32_t> lane_ids_{std::max({exec::kStepMaxRows, decode_rows_, mixed_verify_rows_})};
+    mini_gpu::Buffer<std::uint32_t> lane_ids_{std::max({exec::kStepMaskRows, decode_rows_, mixed_verify_rows_})};
     mini_gpu::Buffer<std::uint32_t> lane_anchor_{1U};
     std::bitset<exec::kCohortTableMaxRows> reported_cohort_replays_;
     std::bitset<exec::kCohortTableMaxRows> reported_padded_cohort_replays_;

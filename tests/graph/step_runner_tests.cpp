@@ -328,6 +328,21 @@ void dry_arguments() {
 }
 }  // namespace
 
+void wide_descriptor() {
+    static_assert(ex::kStepMaxRows == 512U);
+    std::array<ex::CohortWindow, 64> windows{};
+    std::array<std::uint32_t, 512> ids{};
+    for (std::uint32_t i = 0; i < windows.size(); ++i) windows[i] = {i, 1U, 8U, true};
+    auto block = ex::make_cohort_window_step(windows, ids, 512U, 64U, 20U);
+    ex::validate_graph_rows(block);
+    check(ex::step_active_rows(block) == 512U, "wide step active rows");
+    check(ex::step_row_valid(block, 31U) && ex::step_row_valid(block, 32U) && ex::step_row_valid(block, 511U), "wide step validity");
+    check(block.row[511].slot == 63U && block.row[511].position == 8U && block.row[511].parent == 510U, "last wide window row");
+    block = ex::make_cohort_window_step(std::span(windows).first(63), std::span(ids).first(504), 512U, 64U, 20U);
+    ex::validate_graph_rows(block);
+    check(ex::step_active_rows(block) == 504U && !ex::step_row_valid(block, 511U), "wide step padding");
+}
+
 int main() try {
     native_inventory();
     count_submissions();

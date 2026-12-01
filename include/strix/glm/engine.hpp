@@ -358,6 +358,7 @@ struct Options {
     std::uint32_t slots = 1;
     std::uint64_t capacity = 8192;       // positions per slot (multiple of 4)
     bool auto_rows = false;             // recheck admission after communication growth, before weights
+    unsigned step_rows = 8;          // target-forward rows reserved by serving
     unsigned exchange_rows = 0;         // 0 uses max_rows; startup may grow Comm buffers after selection
     std::uint32_t max_rows = 1024;       // rows per forward call (prefill chunk)
     bool prefill_iu4 = false;             // Explicit FAST/TURBO pilot on kPrefillIu4Layer
@@ -432,7 +433,8 @@ public:
     // refuses it). With two ranks both must be given the same splice. The device staging (rows of one chunk, 2 bytes
     // per element) is allocated here, never inside a prefill.
     void set_embed_rows(session::EmbedSplice splice);
-    // One decode step of up to 8 rows; returns each row's greedy token (identical on both ranks).
+    // One target forward within the loaded workspace; returns each row's merged greedy token.
+    [[nodiscard]] std::uint32_t max_step_rows() const;
     std::vector<std::uint32_t> step(std::span<const Row> rows);
     void with_decode_overlap(::strix::serve::DecodeOverlap& overlap, const std::function<void()>& forward);
     // Reset a slot (sequence start): token caches emptied, KDA / conv state zeroed.

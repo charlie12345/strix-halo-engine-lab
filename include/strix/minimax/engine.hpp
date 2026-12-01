@@ -45,6 +45,7 @@ struct Options {
     // Prefill unit cap in max_rows chunks; group width can cap it further and units may cross layer-cut blocks.
     // 0 = STRIX_MM_PF_GROUP. Bit-neutral: chunk bits do not depend on the unit (strix/pair/prefill_group.hpp).
     std::uint32_t unit_chunks = 0;
+    std::uint32_t step_rows = 8;    // serving target rows, within max_rows
 };
 
 struct LoadReport {
@@ -184,6 +185,7 @@ public:
     void exchange_device(const void* local, void* remote, std::size_t bytes, void* stream);
     [[nodiscard]] std::uint64_t capacity() const;
     [[nodiscard]] std::uint32_t slots() const;
+    [[nodiscard]] std::uint32_t max_step_rows() const;
     // Copy positions [0, positions) of every layer's caches from slot `src` to slot `dst` (no exchange).
     void copy_slot(std::uint32_t dst, std::uint32_t src, std::uint64_t positions);
     // Prompt-state hand-off (RTX PRO prefill): this rank's cache rows of positions [pos0, pos0 + n)

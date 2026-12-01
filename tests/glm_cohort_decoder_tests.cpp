@@ -60,7 +60,7 @@ struct FakeGlm {
     std::uint32_t chunk_rows;
     std::vector<gs::WireRow> staged;
     std::vector<std::string> log;
-    unsigned draft_batches = 0;
+    unsigned draft_batches = 0, target_rows = gs::kMaxRows;
     std::uint64_t accepted_drafts = 0, prefill_calls = 0, last_flags = 0, step_calls = 0, verify_calls = 0;
     bool chunk_ok = true;
 
@@ -104,7 +104,7 @@ struct FakeGlm {
         st.conf.push_back(0.7F);
     }
     std::vector<std::uint32_t> step(std::span<const gs::WireRow> rows) {
-        if (rows.size() > gs::kMaxRows) throw std::logic_error("step exceeds the physical row budget");
+        if (rows.size() > target_rows) throw std::logic_error("step exceeds the physical row budget");
         ++step_calls;
         std::string s = "step";
         std::vector<std::uint32_t> out;
@@ -141,7 +141,7 @@ struct FakeGlm {
         for (const auto slot : slots) (void)spec_draft(slot);
     }
     gs::SpecStageOut spec_stage(std::span<const gs::WireRow> rows) {
-        if (rows.size() > gs::kMaxRows) throw std::logic_error("verify exceeds the physical row budget");
+        if (rows.size() > target_rows) throw std::logic_error("verify exceeds the physical row budget");
         ++verify_calls;
         std::string s = "verify";
         gs::SpecStageOut out;
@@ -727,8 +727,54 @@ void run_pacing() {
     check(!admits_after_one_round(1.0), name + ": (contrast) a share of 1 holds it while 320 ms are owed");
 }
 
+void wide_target() {
+    constexpr std::uint32_t slots = 64U, width = 8U, rows = slots * width;
+    for (const auto cap : {gs::kMaxRows, rows}) {
+        FakeGlm native(slots, 0U);
+        native.target_rows = cap;
+        gs::CohortDecoderConfig cfg;
+        cfg.slots = slots;
+        cfg.capacity = 32U;
+        cfg.mtp = true;
+        cfg.kmax = width - 1U;
+        cfg.batch_mtp = true;
+        cfg.lane_spec = sv::PairLaneSpec::speculate;
+        cfg.step_rows = cap;
+        gs::GlmCohortDecoder decoder(native, cfg);
+        std::vector<strix::session::SlotRows> windows;
+        std::vector<std::uint32_t> tokens, expected, pick(rows), keep(slots, width);
+        for (std::uint32_t slot = 0; slot < slots; ++slot) {
+            const std::uint32_t prompt[] = {slot % kVocab};
+            auto next = decoder.prefill_slot_first(slot, prompt, true);
+            std::vector<std::uint32_t> ctx{prompt[0]};
+            windows.push_back({slot, width});
+            for (std::uint32_t row = 0; row < width; ++row) {
+                tokens.push_back(next);
+                ctx.push_back(next);
+                next = next_id(ctx);
+                expected.push_back(next);
+            }
+        }
+        for (std::uint32_t first = 0; first < slots;) {
+            const auto count = std::min(slots - first, decoder.max_mixed_round_rows() / width);
+            const auto batch = std::span(windows).subspan(first, count);
+            const auto input = std::span(tokens).subspan(first * width, count * width);
+            const auto output = std::span(pick).subspan(first * width, count * width);
+            decoder.stage_slot_rows(batch, input, output);
+            decoder.commit_slot_rows(batch, input, std::span(keep).first(count));
+            const auto work = decoder.mixed_slot_work();
+            check(work.physical_rows == count * width && work.passes == count * width / cap && work.max_pass_rows == cap,
+                  "GLM target stages every window in the admitted physical passes");
+            first += count;
+        }
+        check(native.verify_calls == rows / cap && pick == expected, "GLM C64x8 wide and split picks equal solo");
+        for (const auto& ctx : native.ctx) check(ctx.size() == width + 1U, "GLM wide window commits the slot frontier");
+    }
+}
+
 int main() {
     try {
+        wide_target();
         run_pacing();
         run_sampled_pair(1U, strix::SampledAcceptance::coupled);
         run_sampled_pair(16U, strix::SampledAcceptance::coupled);

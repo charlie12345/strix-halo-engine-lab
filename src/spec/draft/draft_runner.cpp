@@ -56,7 +56,7 @@ void DraftRunner::configure_graph(const ProgramKey& key) {
             throw std::invalid_argument("invalid chain draft declaration");
         break;
     case spec::DraftKind::block:
-        if (decl_.block < 2 || decl_.block > kStepMaxRows)
+        if (decl_.block < 2 || decl_.block > kStepMaskRows)
             throw std::invalid_argument("invalid draft block width");
         block_.block = decl_.block;
         block_.fill_token = decl_.noise_token;
@@ -103,7 +103,7 @@ const Program* DraftRunner::run(Phase phase, std::span<const StepRow> rows, std:
     if (device_) {
         StepBlock step{};
         step.h.rows = key.rows;
-        step.h.valid_mask = ~std::uint32_t{0} >> (kStepMaxRows - key.rows);
+        step.h.valid_mask = ~std::uint32_t{0} >> (kStepMaskRows - key.rows);
         std::ranges::copy(rows, step.row);
         for (auto& pick : picks) pick = {spec::kNoToken, 0.0F, 0.0F, RowStatus::masked};
         device_->submit(key, step, picks, confidence);
@@ -198,11 +198,11 @@ void DraftRunner::forward(const spec::BlockRequest& req, std::vector<std::uint32
     if (req.anchor_pos != position_ || req.ids.front() != *anchor_)
         throw std::invalid_argument("draft block request has the wrong anchor");
 
-    std::array<StepRow, kStepMaxRows> rows{};
-    std::array<RowOut, kStepMaxRows> picks{};
+    std::array<StepRow, kStepMaskRows> rows{};
+    std::array<RowOut, kStepMaskRows> picks{};
     const auto count = static_cast<std::uint32_t>(req.ids.size());
     const auto first = spec::proposal_row(block_, req.prefix);
-    const auto full_mask = ~std::uint32_t{0} >> (kStepMaxRows - count);
+    const auto full_mask = ~std::uint32_t{0} >> (kStepMaskRows - count);
     for (std::uint32_t i = 0; i < count; ++i) {
         const auto bit = std::uint32_t{1} << i;
         const auto visible = block_.mask == spec::BlockMask::bidirectional ? full_mask ^ bit : bit - 1U;
@@ -214,7 +214,7 @@ void DraftRunner::forward(const spec::BlockRequest& req, std::vector<std::uint32
     std::vector<std::uint32_t> tokens;
     std::vector<float> scores;
     tokens.reserve(req.k);
-    std::array<float, kStepMaxRows> row_scores{};
+    std::array<float, kStepMaskRows> row_scores{};
     const auto has_confidence = !decl_.confidence.empty();
     const auto score_rows = std::span(row_scores).first(device_ && has_confidence ? count : 0U);
     if (has_confidence) scores.reserve(req.k);

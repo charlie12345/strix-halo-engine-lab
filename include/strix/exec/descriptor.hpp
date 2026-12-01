@@ -1,8 +1,11 @@
 #pragma once
 
+#include "strix/exec/cohort_limits.hpp"
 #include "strix/session/step_replay.hpp"
 
+#include <bit>
 #include <cstddef>
+#include <limits>
 #include <cstdint>
 #include <span>
 #include <type_traits>
@@ -16,8 +19,9 @@
 namespace strix::exec {
 
 // Captured graphs and program bindings must agree on this ABI.
-inline constexpr char kStepLayoutId[] = "strix.exec.step.v1";
-inline constexpr std::uint32_t kStepMaxRows = 32;
+inline constexpr char kStepLayoutId[] = "strix.exec.step.v2";
+inline constexpr std::uint32_t kStepMaxRows = kCohortTableMaxRows;
+inline constexpr std::uint32_t kStepMaskRows = std::numeric_limits<std::uint32_t>::digits;
 inline constexpr std::uint32_t kStepMaxStops = 4;
 inline constexpr std::uint32_t kStepNoParent = 0xffffffffU;
 
@@ -43,7 +47,7 @@ struct StepRow {
 
 struct StepHeader {
     std::uint32_t rows;  // Program width, including padding.
-    std::uint32_t valid_mask, step, feed_mask;
+    std::uint32_t valid_mask, step, feed_mask; // Masks cover the first kStepMaskRows rows.
     std::uint32_t sampling_policy;
     // The reserved words carry the count and device address in a fixed word layout.
     std::uint32_t stop_count, stop_table_lo, stop_table_hi;
@@ -138,7 +142,7 @@ static_assert(offsetof(StepHeader, rows) == 0 && offsetof(StepHeader, valid_mask
               offsetof(StepHeader, sampling_policy) == 16 && offsetof(StepHeader, stop_count) == 20 &&
               offsetof(StepHeader, stop_table_lo) == 24 && offsetof(StepHeader, stop_table_hi) == 28);
 static_assert(std::is_standard_layout_v<StepBlock> && std::is_trivial_v<StepBlock> &&
-              sizeof(StepBlock) == 1056 && alignof(StepBlock) == 4);
+              sizeof(StepBlock) == sizeof(StepHeader) + kStepMaxRows * sizeof(StepRow) && alignof(StepBlock) == 4);
 static_assert(offsetof(StepBlock, h) == 0 && offsetof(StepBlock, row) == 32);
 static_assert(std::is_standard_layout_v<StepStopTable> && std::is_trivial_v<StepStopTable> &&
               sizeof(StepStopTable) == 16 && alignof(StepStopTable) == 4 && offsetof(StepStopTable, ids) == 0);
@@ -146,6 +150,16 @@ static_assert(std::is_standard_layout_v<RowOut> && std::is_trivial_v<RowOut> &&
               sizeof(RowOut) == 16 && alignof(RowOut) == 4);
 static_assert(offsetof(RowOut, id) == 0 && offsetof(RowOut, top1) == 4 &&
               offsetof(RowOut, top2) == 8 && offsetof(RowOut, status) == 12);
+
+// Ancestor masks and chained replay still use the short geometry. For wide
+// independent rows the device reads the validity flag directly.
+[[nodiscard]] STRIX_EXEC_STEP_HD constexpr std::uint32_t step_mask_bit(std::size_t row) noexcept {
+    return row < kStepMaskRows ? std::uint32_t{1} << row : 0U;
+}
+
+[[nodiscard]] constexpr std::size_t step_block_bytes(std::size_t rows) noexcept {
+    return sizeof(StepHeader) + rows * sizeof(StepRow);
+}
 
 // Launch geometry supplies an index within the block. A padded row can be
 // read, but state writes and picks must first pass step_row_valid().
@@ -157,8 +171,15 @@ static_assert(offsetof(RowOut, id) == 0 && offsetof(RowOut, top1) == 4 &&
 [[nodiscard]] STRIX_EXEC_STEP_HD constexpr bool step_row_valid(const StepBlock& block,
                                                               std::uint32_t index) noexcept {
     return index < kStepMaxRows && index < block.h.rows &&
-           (block.h.valid_mask & (std::uint32_t{1} << index)) != 0 &&
+           (index >= kStepMaskRows || (block.h.valid_mask & step_mask_bit(index)) != 0U) &&
            (step_row(block, index).flags & step_valid) != 0;
+}
+
+[[nodiscard]] constexpr unsigned step_active_rows(const StepBlock& block) noexcept {
+    unsigned active = static_cast<unsigned>(std::popcount(block.h.valid_mask));
+    for (auto row = kStepMaskRows; row < block.h.rows && row < kStepMaxRows; ++row)
+        active += (block.row[row].flags & step_valid) != 0U;
+    return active;
 }
 
 [[nodiscard]] STRIX_EXEC_STEP_HD constexpr session::StepDescriptor step_input(const StepRow& row) noexcept {

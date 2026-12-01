@@ -8,7 +8,7 @@ namespace strix::exec {
 
 StepAdvance advance_step(const StepBlock& current, std::span<const RowOut> picks, const StepStopTable& host_stops) {
     const auto& header = current.h;
-    if (!std::has_single_bit(header.rows) || header.rows > kStepMaxRows || picks.size() != header.rows)
+    if (!std::has_single_bit(header.rows) || header.rows > kStepMaskRows || picks.size() != header.rows)
         throw std::invalid_argument("invalid step descriptor width or readback size");
     if (header.stop_count > kStepMaxStops) throw std::invalid_argument("invalid step stop count");
 

@@ -257,7 +257,7 @@ cudaError_t by_rows(const MultiArgs& ma, std::uint32_t oro, const void* w1, cons
 }
 
 bool valid(const DenseWeight& w, std::uint32_t rows) {
-    if (w.data == nullptr || rows == 0 || rows > kMaxRows || w.out == 0) return false;
+    if (w.data == nullptr || rows == 0 || rows > kMaxShortRows || w.out == 0) return false;
     return w.format == WeightFormat::q8_0 ? (w.in % 32 == 0) : (w.in % 8 == 0);
 }
 
@@ -520,7 +520,7 @@ cudaError_t embedding_rows(const DenseWeight& table, const std::uint32_t* ids, f
 
 cudaError_t argmax_rows(const float* logits, std::uint32_t vocab, std::uint32_t rows, std::uint32_t* out, void* workspace,
                         cudaStream_t stream) {
-    if (workspace == nullptr || rows == 0 || rows > kMaxRows) return cudaErrorInvalidValue;
+    if (workspace == nullptr || rows == 0 || rows > kMaxShortRows) return cudaErrorInvalidValue;
     namespace hp = strix::cuda::core::head_argmax;  // the shared head pick (strix/head_argmax.hpp)
     hp::View v;
     v.logits = logits;
@@ -532,7 +532,7 @@ cudaError_t argmax_rows(const float* logits, std::uint32_t vocab, std::uint32_t 
 
 cudaError_t argmax2_rows(const float* logits, std::uint32_t vocab, std::uint32_t rows, std::uint32_t* out, std::uint32_t* out2,
                          void* workspace, cudaStream_t stream, float* gap) {
-    if (workspace == nullptr || out2 == nullptr || rows == 0 || rows > kMaxRows) return cudaErrorInvalidValue;
+    if (workspace == nullptr || out2 == nullptr || rows == 0 || rows > kMaxShortRows) return cudaErrorInvalidValue;
     namespace hp = strix::cuda::core::head_argmax;  // runner-up trait of the same shared head pick
     hp::View v;
     v.logits = logits;
@@ -545,7 +545,7 @@ cudaError_t argmax2_rows(const float* logits, std::uint32_t vocab, std::uint32_t
 cudaError_t dense_fp32_rows_grid(const DenseWeight& w, const float* x, float* y, std::uint32_t rows,
                                 cudaStream_t stream) {
     if (w.format != WeightFormat::bf16 && w.format != WeightFormat::f32) return cudaErrorInvalidValue;
-    if (rows <= kMaxRows) return dense_rows(w, x, y, rows, nullptr, stream, DenseArith::fp32);
+    if (rows <= kMaxShortRows) return dense_rows(w, x, y, rows, nullptr, stream, DenseArith::fp32);
     if (rows > kFp32GridMaxRows || !valid(w, 1) || w.in == 0 || !x || !y) return cudaErrorInvalidValue;
     MultiArgs ma{};
     ma.n = 1;

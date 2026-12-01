@@ -1017,7 +1017,7 @@ struct NarrowRows {
 cudaError_t narrow_rows_create(std::span<const NarrowWeight> weights, std::uint32_t max_rows,
                               cudaStream_t stream, NarrowRows** out) {
     using core::dense::Activation;
-    if (!out || weights.empty() || max_rows == 0 || max_rows > kMaxRows) return cudaErrorInvalidValue;
+    if (!out || weights.empty() || max_rows == 0 || max_rows > kMaxShortRows) return cudaErrorInvalidValue;
     std::unique_ptr<NarrowRows> plan(new NarrowRows{.fp4 = {}, .fp8 = {}, .max_rows = max_rows, .stream = stream});
     for (const auto& job : weights) {
         const auto& w = job.weight;

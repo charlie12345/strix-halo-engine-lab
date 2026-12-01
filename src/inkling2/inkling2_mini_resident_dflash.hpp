@@ -65,7 +65,7 @@ public:
 #if defined(__HIPCC__)
         return core::gemv_rows::max_rows;
 #else
-        return cuda_core::kMaxRows;
+        return cuda_core::kMaxShortRows;
 #endif
     }
     [[nodiscard]] std::uint64_t graph_identity() const { return target_->resident_draft_identity(); }

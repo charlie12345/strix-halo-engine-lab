@@ -671,6 +671,7 @@ struct CohortConfig {
     std::uint32_t burst_prefix_rows = 0;
     std::uint32_t burst_prefix_align = 0;
     std::uint64_t short_first_rows = 2048;
+    PromptOrder prompt_order = PromptOrder::short_class;
     // Grouped prompts: whole short prompts ready together share one backend pass when the backend's capacity admits
     // it. A group never carries more rows than one prompt slice, so it never widens the decode gap of a slice.
     PrefillGroupPolicy prompt_group{};

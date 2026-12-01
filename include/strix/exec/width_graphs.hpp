@@ -5,7 +5,7 @@
 // The program of width W reads every per-request operand (id, position, slot) from the device
 // StepBlock returned by block() and every per-session state address through a slot directory
 // (strix/exec/step_lanes.hpp, strix/state/lane_view.hpp), so it is captured once and replayed for any request set of width W:
-// one 1,056 B host-to-device copy and one graph launch per step instead of thousands of launches.
+// one descriptor upload and one graph launch per step.
 // A width whose capture fails stays eager until reset(); the caller then runs its eager path.
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
@@ -55,13 +55,15 @@ protected:
                 throw std::invalid_argument("graph table upload exceeds reserved capacity");
             std::memcpy(input_.staging(), input.rows.data(), input.rows.size_bytes());
         } else {
-            *input_.staging() = input;
+            if (input.h.rows == 0U || input.h.rows > kStepMaxRows)
+                throw std::invalid_argument("graph step upload exceeds descriptor capacity");
+            std::memcpy(input_.staging(), &input, step_block_bytes(input.h.rows));
         }
     }
 
     void enqueue_upload(Stream stream, const Input& input) {
         if constexpr (Table) input_.enqueue(stream, input.rows.size());
-        else input_.enqueue(stream, 1U);
+        else input_.enqueue_bytes(stream, step_block_bytes(input.h.rows));
     }
 
     std::uint32_t capacity_;
@@ -102,7 +104,7 @@ public:
             submissions_.submitted(nodes_for_key(binding.width), input.header.active_rows);
         } else {
             if (!runner_.run(*this, stream, enabled, stable_layout, input, binding, capture)) return false;
-            submissions_.submitted(nodes_for_key(input.h.rows), static_cast<unsigned>(std::popcount(input.h.valid_mask)));
+            submissions_.submitted(nodes_for_key(input.h.rows), step_active_rows(input));
         }
         return true;
     }
@@ -118,7 +120,7 @@ public:
         };
         if (!runner_.run_for_streams(*this, stream, enabled, stable_layout, input, binding, capture, active_streams))
             return false;
-        submissions_.submitted(nodes_for_key(active_streams), static_cast<unsigned>(std::popcount(input.h.valid_mask)));
+        submissions_.submitted(nodes_for_key(active_streams), step_active_rows(input));
         return true;
     }
 
@@ -202,7 +204,7 @@ public:
                 this->stage(input);
                 return true;
             })) return false;
-        submissions_.submitted(nodes(input.h.rows), static_cast<unsigned>(std::popcount(input.h.valid_mask)));
+        submissions_.submitted(nodes(input.h.rows), step_active_rows(input));
         return true;
     }
 

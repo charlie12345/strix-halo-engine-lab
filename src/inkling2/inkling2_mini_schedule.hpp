@@ -198,7 +198,7 @@ constexpr unsigned mini_prefill_tail_capacity(unsigned chunk, unsigned divisor, 
 // Served prompt pieces while another lane decodes (serve::CohortConfig::prompt_slice_decoding) cut a chunk only where
 // every row keeps its route forms (`cli_route`: the ADMITTED served route lever):
 // - a chunk-invariant backend (CUDA), either route: at multiples of kMiniCudaPieceRows from the chunk start, every
-//   piece longer than kMiniCudaPieceRows, so no piece takes the short-row dense body (rows <= cuda_core::kMaxRows = 32,
+//   piece longer than kMiniCudaPieceRows, so no piece takes the short-row dense body (rows <= cuda_core::kMaxShortRows = 32,
 //   plan_bf16_row_projection) or the one-row projected-bias image route (mini_cuda_bias_in_attention): every piece
 //   runs the forms of its whole chunk. Device evidence: the served_prefill fixture's held-back arms (incumbent 128-row
 //   calls == whole chunk == 2048-row calls == pieces beside a decoding lane: first id, scores, KV, histories) and its

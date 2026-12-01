@@ -1,3 +1,5 @@
+#include "strix/exec/cohort_limits.hpp"
+#include "strix/serve/slot_windows.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "minimax/engine/route_identity.hpp"
@@ -661,6 +663,12 @@ struct Engine::Impl {
     std::uint64_t* step_pos = nullptr;
     // fused MSA grouping of the current step: rows in distinct slots (seqs = n, 1 row each) or one slot's verify
     // window (1 sequence, n consecutive rows); 0 = mixed (per-row K1-K4 path)
+    struct DecodeTile {
+        std::size_t first, rows;
+        route::StepLayout layout;
+    };
+    std::vector<DecodeTile> decode_tiles;
+    std::size_t step_tile = 0, step_row = 0;
     std::uint32_t step_seqs = 0, step_rows_per_seq = 0;
     mx::Exchanger* xf = nullptr;  // exchange module (decode steps), set by the app
     bool xfer_on = false;         // STRIX_MM_XFER (runtime switch once an exchanger is set)
@@ -954,6 +962,8 @@ struct Engine::Impl {
             if (std::getenv(sw) == nullptr && ::setenv(sw, dv, 0) == 0) strix::envcfg::note_default_export(sw, dv);
         if (opt.rank >= kWorld) throw std::invalid_argument("rank must be 0 or 1");
         if (opt.max_rows < kMaxStepRows) throw std::invalid_argument("max_rows < 8");
+        if (opt.step_rows < kMaxStepRows || opt.step_rows > std::min(opt.max_rows, exec::kCohortTableMaxRows))
+            throw std::invalid_argument("MiniMax step rows exceed the resident workspace");
         moe::opt::set_prefill_mtfit(-1);
         moe::opt::set_prefill_core8(-1);
         moe::opt::set_prefill_pipe(-1);
@@ -1050,6 +1060,8 @@ struct Engine::Impl {
         linears_opt = lin == nullptr || std::string(lin) == "opt" || std::string(lin) == "on";  // =load: loaded, switched off
         const char* moe = std::getenv("STRIX_MM_MOE");
         moe_opt = moe == nullptr || std::string(moe) != "off";  // default ON (measurement: bitwise, decode -15.5 %, TTFT -10.5 %); =off
+        if (!linears_opt || !moe_opt || strix::moe_core::route_tap_active())
+            opt.step_rows = kMaxStepRows;
         if (const char* async_mode = std::getenv("STRIX_MM_PF_ASYNC_START")) pf_async_start = std::string(async_mode) != "0";
         if (const char* late_fence = std::getenv("STRIX_MM_PF_LATE_SRC_FENCE")) pf_late_src_fence = std::string(late_fence) != "0";
         pf_async_min_rows = defaults::pf_async_min_rows(std::getenv("STRIX_MM_PF_ASYNC_MIN_ROWS"));
@@ -1545,7 +1557,7 @@ struct Engine::Impl {
             hip_ok(hipEventCreateWithFlags(&pf_idx_join_device[i], flags), "prefill index device join");
         }
         {
-            const std::size_t tab = std::size_t{kLayers} * 3 * kMaxStepRows;
+            const std::size_t tab = std::size_t{kLayers} * 3 * kMaxStepRows * decode_table_tiles();
             hip_ok(hipHostMalloc(reinterpret_cast<void**>(&cache_tab_h), tab * sizeof(void*), hipHostMallocDefault), "cache table");
             cache_tab_d = dalloc<std::uint16_t*>(tab);
             ticket = dalloc<std::uint32_t>(16 * 2 * 4);
@@ -1554,12 +1566,12 @@ struct Engine::Impl {
             hip_ok(hipHostMalloc(reinterpret_cast<void**>(&pf_tab_h), std::size_t{kPfGroupMax} * kLayers * 3 * sizeof(void*), hipHostMallocDefault), "prefill table");
             pf_tab_d = dalloc<std::uint16_t*>(std::size_t{kPfGroupMax} * kLayers * 3);
             pf_heads_d = dalloc<float>(std::size_t{kMaxStepRows} * kHidden);
-            step_rope = dalloc<msa::RopeRow>(kMaxStepRows);
-            out_ids_d = dalloc<std::uint32_t>(kMaxStepRows);
-            step_pos = dalloc<std::uint64_t>(kMaxStepRows);
-            trace_ids_d = dalloc<std::uint32_t>(std::size_t{kLayers} * kMaxStepRows * kTopE);
-            hip_ok(hipMemset(trace_ids_d, 0, std::size_t{kLayers} * kMaxStepRows * kTopE * 4), "trace ids");
-            hip_ok(hipHostMalloc(reinterpret_cast<void**>(&trace_ids_h), std::size_t{kLayers} * kMaxStepRows * kTopE * 4,
+            step_rope = dalloc<msa::RopeRow>(opt.step_rows);
+            out_ids_d = dalloc<std::uint32_t>(opt.step_rows);
+            step_pos = dalloc<std::uint64_t>(opt.step_rows);
+            trace_ids_d = dalloc<std::uint32_t>(std::size_t{kLayers} * opt.step_rows * kTopE);
+            hip_ok(hipMemset(trace_ids_d, 0, std::size_t{kLayers} * opt.step_rows * kTopE * 4), "trace ids");
+            hip_ok(hipHostMalloc(reinterpret_cast<void**>(&trace_ids_h), std::size_t{kLayers} * opt.step_rows * kTopE * 4,
                                  hipHostMallocDefault), "trace ids host");
         }
         if (linears_loaded) {  // the largest call shape of each site (q+k+v, o, dense gate+up, dense down)
@@ -1606,9 +1618,9 @@ struct Engine::Impl {
             f32_map_d = dalloc<std::uint32_t>(3 * pairs);
         }
         ye = dalloc<float>(T * kHidden);
-        sav_h = dalloc<float>(kMaxStepRows * kHidden);
-        sav_hn = dalloc<float>(kMaxStepRows * kHidden);
-        sav_taps = dalloc<float>(kMaxStepRows * 5 * kHidden);
+        sav_h = dalloc<float>(std::size_t{opt.step_rows} * kHidden);
+        sav_hn = dalloc<float>(std::size_t{opt.step_rows} * kHidden);
+        sav_taps = dalloc<float>(std::size_t{opt.step_rows} * 5 * kHidden);
         route_d = dalloc<std::uint32_t>(2 * T * kTopE);
         pack_d = dalloc<std::uint32_t>(2 * T * kTopE);
         hip_ok(hipHostMalloc(reinterpret_cast<void**>(&route_h), 2 * T * kTopE * 4, hipHostMallocDefault), "route host");
@@ -1711,12 +1723,12 @@ struct Engine::Impl {
         }
         if (env_flag("STRIX_MM_PF_TIMELINE", false))
             timeline = std::make_unique<PrefillTimeline>(opt.capacity, opt.max_rows, kLayers, pf_msa_windows, pf_slabs);
-        logits = dalloc<float>(std::max<std::size_t>(kGatherRows, kMaxStepRows) * kVocabPad);
+        logits = dalloc<float>(std::max<std::size_t>(kGatherRows, opt.step_rows) * kVocabPad);
         rows_d = dalloc<std::uint32_t>(T);
         tok_d = dalloc<std::uint32_t>(T);
         hip_ok(hipHostMalloc(reinterpret_cast<void**>(&tok_h), T * sizeof(std::uint32_t), hipHostMallocDefault), "token staging");
-        am_local = dalloc<std::uint32_t>(2 * kMaxStepRows);
-        am_remote = dalloc<std::uint32_t>(2 * kMaxStepRows);
+        am_local = dalloc<std::uint32_t>(2U * opt.step_rows);
+        am_remote = dalloc<std::uint32_t>(2U * opt.step_rows);
         ctl_local = dalloc<std::uint8_t>(kControlBytes);
         ctl_remote = dalloc<std::uint8_t>(kControlBytes);
         std::vector<msa::RopeRow> rope(C);
@@ -1765,7 +1777,7 @@ struct Engine::Impl {
             add_mlp(y.shared);
             for (const Mlp& e : y.experts) add_mlp(e);
         }
-        add(head, hn, logits, std::min<std::uint64_t>(T, std::max<std::size_t>(kGatherRows, kMaxStepRows)));
+        add(head, hn, logits, std::min<std::uint64_t>(T, std::max<std::size_t>(kGatherRows, opt.step_rows)));
         if (bound_rows != 0 && most > lib.workspace_bytes())
             throw std::runtime_error("nested bank needs a larger matmul workspace");
         lib.reserve_workspace(std::max(lib.workspace_bytes(), most));
@@ -1808,7 +1820,9 @@ struct Engine::Impl {
     // STRIX_MM_XB_INPLACE applies to the decode module path with the optimized producers only (enqueue_linears o_proj /
     // dense down, enqueue_moe); no decode reader of the partial exists after its exchange (taps read h, tracing records
     // events and routes), so taps / tracing keep the in-place path.
-    bool xb_inplace_now() const { return xb_inplace && use_xfer() && !pf_active && linears_opt && moe_opt; }
+    bool xb_inplace_now() const {
+        return xb_inplace && use_xfer() && !pf_active && linears_opt && moe_opt && decode_tiles.empty();
+    }
 
     // STRIX_MM_XB_WARM: once the message `seq` is published (its TX flag), the side stream reads up to xb_warm_mb MB of
     // the weights the phase after this exchange streams first: after the attention exchange of layer L the router and
@@ -2198,26 +2212,48 @@ struct Engine::Impl {
         xb_layers = L1;
         xb_prepped = false;
         const bool i4_on = !gemv && model_fast_i4 && task.i4.on && mmoe::prefill_iu4();
+        const bool wide_decode = gemv && !decode_tiles.empty();
+        const auto run_tiles = [&](float* output, const auto& stage) {
+            float* const base = hn;
+            struct Restore { float*& dst; float* base; ~Restore() { dst = base; } } restore{hn, base};
+            for (std::size_t i = 0; i < decode_tiles.size(); ++i) {
+                const auto& tile = decode_tiles[i];
+                step_tile = i;
+                step_row = tile.first;
+                step_seqs = tile.layout.seqs;
+                step_rows_per_seq = tile.layout.rows_per_seq;
+                const auto offset = tile.first * kHidden;
+                hn = base + offset;
+                stage(tile.rows, rows.subspan(tile.first, tile.rows), output + offset);
+            }
+            step_tile = step_row = 0U;
+        };
         const bool pf_stats = !gemv && task.open;  // STATS are the prefill task's: decode steps and probes stay out
         if (i4_on) jit_begin();
         else if (pf_stats) jit_collect();
         for (unsigned L = L0; L < L1; ++L) {
             const Layer& y = layers[L];
             float* out = send_buffer(n);
-            stage_attn(L, n, rows, slot, pos0, out);
+            if (wide_decode)
+                run_tiles(out, [&](auto count, auto tile, auto* dst) { stage_attn(L, count, tile, slot, pos0, dst); });
+            else
+                stage_attn(L, n, rows, slot, pos0, out);
             const bool own_router = moe_opt && gemv;  // enqueue_moe routes itself (same route_row bits)
             exchange_post(n, L, 0, out, y.w_post, own_router ? nullptr : y.wr, y.wb);
             // FAST gate v2 route tap (shared STRIX_MOE_ROUTES_OUT / _IN / _ROUTE_NULL / _ROUTE_STATS; inactive: no copy)
             if (y.moe && !own_router) strix::moe_core::route_tap(L, static_cast<std::uint32_t>(n), kTopE, kExperts, ids_d, wts4_d, nullptr);
             tmark(tmark_at(L, 3));
             if (tracing() && y.moe && !own_router)  // the post-exchange router's ids (G4 chain)
-                hip_ok(hipMemcpyAsync(trace_ids_d + std::size_t{L} * kMaxStepRows * kTopE, ids_d, n * kTopE * 4,
+                hip_ok(hipMemcpyAsync(trace_ids_d + std::size_t{L} * opt.step_rows * kTopE, ids_d, n * kTopE * 4,
                                       hipMemcpyDeviceToDevice, nullptr), "trace ids");
             out = send_buffer(n);
             const auto* i4 = i4_on && i4_jit_layer(L) ? jit_acquire(L, L1) : nullptr;
             const strix::route::LayerScope route_layer(gemv || L < kFirstMoe ? ~0U : L, route_i4_reason(L, i4 != nullptr));
             if (i4 == nullptr && pf_stats && y.moe) jit_moe_begin(L);  // EXL3 timing does not depend on the row gate
-            stage_ffn(L, n, out, i4);
+            if (wide_decode)
+                run_tiles(out, [&](auto count, auto, auto* dst) { stage_ffn(L, count, dst); });
+            else
+                stage_ffn(L, n, out, i4);
             if (y.moe && pf_stats) jit_count(L, i4 != nullptr);
             if (i4 != nullptr) jit_release(L); else jit_moe_end(L);
             exchange_post(n, L, 1, out, y.w_next, nullptr, nullptr);
@@ -2507,7 +2543,7 @@ struct Engine::Impl {
                     mh::enqueue_attention({m, 2, q + r0 * kQLocal, kcl, vcl, pp, idx, cnt, partial, attn + r0 * kQLocal}, nullptr);
                 }
             } else if (attn_fused && step_seqs != 0) {  // all rows in two launches (one dense launch below 2048 positions)
-                std::uint16_t* const* tab = cache_tab_d + std::size_t{L} * 3 * kMaxStepRows;
+                std::uint16_t* const* tab = cache_tab_d + cache_table_offset(step_tile, L);
                 const bool dense = dense_step;  // every row's pos < kTopK * kBlock
                 mfused::DecodeView dv{};
                 dv.seqs = step_seqs;
@@ -2525,8 +2561,8 @@ struct Engine::Impl {
                 dv.k_w = y.norm[1];
                 dv.iq_w = y.norm[2];
                 dv.ik_w = y.norm[3];
-                dv.rope = step_rope;
-                dv.pos = step_pos;
+                dv.rope = step_rope + step_row;
+                dv.pos = step_pos + step_row;
                 dv.k_cache = tab;
                 dv.v_cache = tab + kMaxStepRows;
                 dv.ik_cache = tab + 2 * kMaxStepRows;
@@ -2707,7 +2743,7 @@ struct Engine::Impl {
                 mv.shared = y.shared_raw;
                 mv.out = out;
                 mv.ws = moe_ws;
-                if (tracing()) mv.ids = trace_ids_d + std::size_t{L} * kMaxStepRows * kTopE;  // optional output only
+                if (tracing()) mv.ids = trace_ids_d + (std::size_t{L} * opt.step_rows + step_row) * kTopE;  // optional output only
                 if (xb_pt.flag != nullptr && out == xb_tx) {  // STRIX_MM_XB_PUBLISH: the down/combine launch publishes
                     mv.pub = xb_pt;
                     xb_published = true;
@@ -2967,8 +3003,13 @@ struct Engine::Impl {
     }
     // The head of a decode call (rows <= 8): SP4 rows when bound, else the trellis library's gemv as always.
     void head_decode(const float* rows_in, std::size_t n) {
-        if (sp4_head_on && n <= kMaxStepRows) sp4_one(sp4_head, static_cast<unsigned>(vn), rows_in, static_cast<unsigned>(n), logits);
-        else lib.mm(head, rows_in, logits, n, true);
+        for (std::size_t first = 0; first < n; first += kMaxStepRows) {
+            const auto count = std::min<std::size_t>(kMaxStepRows, n - first);
+            const auto* x = rows_in + first * kHidden;
+            auto* y = logits + first * vn;
+            if (sp4_head_on) sp4_one(sp4_head, static_cast<unsigned>(vn), x, static_cast<unsigned>(count), y);
+            else lib.mm(head, x, y, count, true);
+        }
     }
 
     // Head on `n` rows of hn (this rank's vocabulary half), then the global argmax of each row through the shared
@@ -3322,7 +3363,7 @@ struct Engine::Impl {
 
     // Rows [0, min(rows of the open chunk, kMaxStepRows)) of h and hn (a group's member 0 uses the base buffers) and taps.
     std::size_t unit_width() const { return opt.unit_chunks >= 2 ? std::min<std::size_t>(pf_group, opt.unit_chunks) : pf_group; }
-    std::size_t saved_rows() const { return std::min<std::size_t>({kMaxStepRows, static_cast<std::size_t>(opt.max_rows), task.rows}); }
+    std::size_t saved_rows() const { return std::min<std::size_t>(opt.step_rows, task.rows); }
     void save_rows() {
         const std::size_t r = saved_rows();
         hip_ok(hipMemcpyAsync(sav_h, h, r * kHidden * 4, hipMemcpyDeviceToDevice, nullptr), "prefill pause");
@@ -3847,10 +3888,83 @@ struct Engine::Impl {
         return f;
     }
 
+    [[nodiscard]] std::size_t decode_table_tiles() const noexcept {
+        return opt.step_rows > kMaxStepRows ? std::max(1U, std::min(opt.slots, opt.step_rows)) : 1U;
+    }
+
+    [[nodiscard]] static std::size_t cache_table_offset(std::size_t tile, unsigned layer = 0U) noexcept {
+        return (tile * kLayers + layer) * 3U * kMaxStepRows;
+    }
+
+    void update_step_tables(std::span<const Row> rows) {
+        const auto n = rows.size();
+        if (n <= kMaxStepRows) {
+            const auto layout = route::step_layout(rows);
+            step_seqs = layout.seqs;
+            step_rows_per_seq = layout.rows_per_seq;
+            if (!attn_fused || step_seqs == 0U) return;
+            bool same = tab_valid && tab_seqs == step_seqs;
+            for (std::size_t i = 0; same && i < step_seqs; ++i) same = tab_slots[i] == rows[i].slot;
+            if (!same) {
+                tab_valid = false;
+                hip_ok(hipEventSynchronize(tab_free), "cache table free");
+                fill_step_table(0U, rows, step_seqs);
+                upload_step_tables(1U);
+                for (std::size_t i = 0; i < step_seqs; ++i) tab_slots[i] = rows[i].slot;
+                tab_seqs = step_seqs;
+                tab_valid = true;
+            }
+        } else {
+            // Tile the incumbent operators without splitting a causal slot window.
+            std::vector<strix::session::SlotRows> windows;
+            windows.reserve(std::min<std::size_t>(n, opt.slots));
+            for (const auto& row : rows) {
+                if (windows.empty() || windows.back().slot != row.slot) windows.push_back({row.slot, 0U});
+                ++windows.back().rows;
+            }
+            if (windows.size() > opt.slots) throw std::invalid_argument("MiniMax wide step requires grouped slot rows");
+            strix::serve::for_each_slot_pass(windows, kMaxStepRows, [&](std::size_t, std::size_t,
+                                                                       std::size_t offset, std::size_t count) {
+                decode_tiles.push_back({offset, count, route::step_layout(rows.subspan(offset, count))});
+            });
+            if (decode_tiles.size() > decode_table_tiles()) throw std::logic_error("MiniMax decode tiles exceed table capacity");
+            if (!attn_fused) return;
+            tab_valid = false;
+            hip_ok(hipEventSynchronize(tab_free), "cache table free");
+            for (std::size_t i = 0; i < decode_tiles.size(); ++i) {
+                const auto& tile = decode_tiles[i];
+                fill_step_table(i, rows.subspan(tile.first, tile.rows), tile.layout.seqs);
+            }
+            upload_step_tables(decode_tiles.size());
+        }
+        for (std::size_t i = 0; i < n; ++i) {
+            hip_ok(hipMemcpyAsync(step_rope + i, d_rope + rows[i].pos, sizeof(msa::RopeRow), hipMemcpyDeviceToDevice, nullptr), "rope");
+            hip_ok(hipMemcpyAsync(step_pos + i, d_pos + rows[i].pos, sizeof(std::uint64_t), hipMemcpyDeviceToDevice, nullptr), "pos");
+        }
+    }
+
+    void fill_step_table(std::size_t tile, std::span<const Row> rows, unsigned seqs) {
+        for (unsigned layer = 0; layer < kLayers; ++layer)
+            for (std::size_t i = 0; i < seqs; ++i) {
+                auto** t = cache_tab_h + cache_table_offset(tile, layer);
+                t[i] = cache_rows(kv::key, rows[i].slot, layer);
+                t[kMaxStepRows + i] = cache_rows(kv::value, rows[i].slot, layer);
+                t[2U * kMaxStepRows + i] = cache_rows(kv::index_key, rows[i].slot, layer);
+            }
+    }
+
+    void upload_step_tables(std::size_t tiles) {
+        hip_ok(hipMemcpyAsync(cache_tab_d, cache_tab_h, cache_table_offset(tiles) * sizeof(void*),
+                              hipMemcpyHostToDevice, nullptr), "cache table");
+        hip_ok(hipEventRecord(tab_free, nullptr), "cache table event");
+    }
+
     std::vector<std::uint32_t> step(std::span<const Row> rows) {
         if (parked.open && !child_bank) throw std::logic_error("step: parked bank must remain frozen");
         const std::size_t n = rows.size();
-        if (n == 0 || n > kMaxStepRows) throw std::invalid_argument("step: 1..8 rows");
+        if (n == 0 || n > opt.step_rows) throw std::invalid_argument("step: target row capacity");
+        if (n > kMaxStepRows && (!linears_opt || !moe_opt || strix::moe_core::route_tap_active()))
+            throw std::invalid_argument("MiniMax wide step requires the packed decode bodies");
         std::vector<std::uint32_t> toks(n);
         for (std::size_t r = 0; r < n; ++r) {
             if (rows[r].slot >= opt.slots || rows[r].pos >= opt.capacity) throw std::invalid_argument("step: bad row");
@@ -3867,38 +3981,15 @@ struct Engine::Impl {
         gemv = true;
         // Decide from this step, not gemv left by the preceding prefill.
         if (use_xfer() && comm.device_exchange()) comm.release_transport(nullptr);
-        const auto layout = route::step_layout(rows);
-        step_seqs = layout.seqs;
-        step_rows_per_seq = layout.rows_per_seq;
-        if (attn_fused && step_seqs != 0) {  // per-step tables of the fused MSA view: cache pointers, RoPE rows, positions
-            // The cache table depends only on the rows' slots (fixed cache bases): rebuilt and copied only when the slot
-            // set changes (decode keeps it across steps). No fence: the pinned table is rewritten only after the copy
-            // that read it retired (tab_free), and the null stream orders the copies before the layers.
-            bool same = tab_valid && tab_seqs == step_seqs;
-            for (std::size_t r = 0; same && r < step_seqs; ++r) same = tab_slots[r] == rows[r].slot;
-            if (!same) {
-                tab_valid = false;
-                hip_ok(hipEventSynchronize(tab_free), "cache table free");
-                for (unsigned L = 0; L < kLayers; ++L)
-                    for (std::size_t r = 0; r < step_seqs; ++r) {
-                        std::uint16_t** t = cache_tab_h + std::size_t{L} * 3 * kMaxStepRows;
-                        t[r] = cache_rows(kv::key, rows[r].slot, L);
-                        t[kMaxStepRows + r] = cache_rows(kv::value, rows[r].slot, L);
-                        t[2 * kMaxStepRows + r] = cache_rows(kv::index_key, rows[r].slot, L);
-                    }
-                hip_ok(hipMemcpyAsync(cache_tab_d, cache_tab_h, std::size_t{kLayers} * 3 * kMaxStepRows * sizeof(void*),
-                                      hipMemcpyHostToDevice, nullptr), "cache table");
-                hip_ok(hipEventRecord(tab_free, nullptr), "cache table event");
-                for (std::size_t r = 0; r < step_seqs; ++r) tab_slots[r] = rows[r].slot;
-                tab_seqs = step_seqs;
-                tab_valid = true;
+        struct RetireTiles {
+            Impl& self;
+            ~RetireTiles() {
+                self.decode_tiles.clear();
+                self.step_tile = self.step_row = 0U;
             }
-            for (std::size_t r = 0; r < n; ++r) {
-                hip_ok(hipMemcpyAsync(step_rope + r, d_rope + rows[r].pos, sizeof(msa::RopeRow), hipMemcpyDeviceToDevice, nullptr), "rope");
-                hip_ok(hipMemcpyAsync(step_pos + r, d_pos + rows[r].pos, 8, hipMemcpyDeviceToDevice, nullptr), "pos");
-            }
-        }
-        const bool ahead = use_xfer() && xf->options().run_ahead_jobs != 0U && moe_opt && !pf_active &&
+        } tile_owner{*this};
+        update_step_tables(rows);
+        const bool ahead = n <= kMaxStepRows && use_xfer() && xf->options().run_ahead_jobs != 0U && moe_opt && !pf_active &&
                            !profiling && !tracing() && !mom_on && !strix::moe_core::route_tap_active();
         auto enqueue_embed = [&] { embed_rows(toks.data(), n, ahead); };
         auto enqueue_layers = [&] { layers_forward(n, rows, 0, 0, kLayers); };
@@ -3961,10 +4052,10 @@ struct Engine::Impl {
             for (unsigned p = 0; p < StepTrace::kPhases; ++p) trace.layer_ms[L * StepTrace::kPhases + p] = ms(tmark_at(L, p) - 1, tmark_at(L, p));
         trace.head_ms = ms(tmark_at(kLayers, 0) - 1, tmark_at(kLayers, 0));
         trace.total_ms = ms(0, tmark_at(kLayers, 0));
-        hip_ok(hipMemcpy(trace_ids_h, trace_ids_d, std::size_t{kLayers} * kMaxStepRows * kTopE * 4, hipMemcpyDeviceToHost), "trace ids");
+        hip_ok(hipMemcpy(trace_ids_h, trace_ids_d, std::size_t{kLayers} * opt.step_rows * kTopE * 4, hipMemcpyDeviceToHost), "trace ids");
         trace.routes.assign(std::size_t{kLayers} * n * kTopE, 0U);
         for (unsigned L = kFirstMoe; L < kLayers; ++L)
-            std::memcpy(trace.routes.data() + std::size_t{L} * n * kTopE, trace_ids_h + std::size_t{L} * kMaxStepRows * kTopE, n * kTopE * 4);
+            std::memcpy(trace.routes.data() + std::size_t{L} * n * kTopE, trace_ids_h + std::size_t{L} * opt.step_rows * kTopE, n * kTopE * 4);
     }
 
     std::vector<float> gate_residual(std::span<const std::uint32_t> toks, unsigned n_layers) {
@@ -4429,7 +4520,7 @@ std::vector<float> Engine::gate_logits(std::span<const std::uint32_t> tokens, st
 std::uint32_t Engine::agree(std::uint32_t value) { return impl_->agree(value); }
 std::uint32_t Engine::peer(std::uint32_t value) { return impl_->peer(value); }
 std::vector<float> Engine::last_logits(std::size_t rows) const {
-    if (rows == 0 || rows > kMaxStepRows) throw std::invalid_argument("last_logits: 1..8 rows");
+    if (rows == 0 || rows > impl_->opt.step_rows) throw std::invalid_argument("last_logits: target row capacity");
     std::vector<float> out(rows * impl_->vn);
     hip_ok(hipMemcpy(out.data(), impl_->logits, out.size() * 4, hipMemcpyDeviceToHost), "last logits");
     return out;
@@ -4487,6 +4578,7 @@ void Engine::exchange_device(const void* local, void* remote, std::size_t bytes,
 }
 std::uint64_t Engine::capacity() const { return impl_->opt.capacity; }
 std::uint32_t Engine::slots() const { return impl_->opt.slots; }
+std::uint32_t Engine::max_step_rows() const { return impl_->opt.step_rows; }
 void Engine::copy_slot(std::uint32_t dst, std::uint32_t src, std::uint64_t positions) { impl_->copy_slot(dst, src, positions); }
 void Engine::export_rows(std::uint32_t slot, std::uint64_t pos0, std::uint64_t n, void* host) const {
     impl_->state_rows(slot, pos0, n, static_cast<std::uint8_t*>(host), true);

@@ -49,7 +49,7 @@ inline Bf16RowsPath bf16_rows_path(unsigned input_width, unsigned rows, std::spa
                                    unsigned max_outputs,
                                    Bf16RowsPurpose purpose = Bf16RowsPurpose::automatic) noexcept {
     constexpr auto max_elements = std::numeric_limits<std::size_t>::max() / sizeof(float);
-    if (purpose == Bf16RowsPurpose::verify && rows > rows::kWideVerifyRows) return Bf16RowsPath::refused;
+    if (purpose == Bf16RowsPurpose::verify && rows > exec::kCohortTableMaxRows) return Bf16RowsPath::refused;
     const bool tight = rows <= gemv_rows::max_rows || purpose == Bf16RowsPurpose::verify;
     const auto group_limit = tight ? dense_linear::kTightGroupMax : kGroupMax;
     if (rows > std::numeric_limits<unsigned>::max() - 128U || rows == 0U || input_width == 0U || input_width % 16U != 0U ||

@@ -264,7 +264,7 @@ __global__ void __launch_bounds__(256, 2) attn_scores_kernel(AttentionDims d, co
     pdl_trigger();
     pdl_wait();
     if (!valid_position(pos0p, rm)) return;
-    __shared__ std::uint32_t s_len[kMaxRows], s_walk[kMaxRows + 1];
+    __shared__ std::uint32_t s_len[kMaxShortRows], s_walk[kMaxShortRows + 1];
     __shared__ float wm[kScoreWalkRows][8][GT];  // running max per (row of the walk, warp, head)
     // Loads of kScoreBatch positions (p, p+8, ...) are issued together and the next batch is issued before the current one
     // is computed, so a warp waits for memory about once per batch. The batch is staged in shared memory (each lane reads
@@ -500,7 +500,7 @@ __global__ void __launch_bounds__(256, 2) attn_values_kernel(AttentionDims d, co
     pdl_wait();
     if (!valid_position(pos0p, rm)) return;
     constexpr std::uint32_t WR = kValueWalk<GT>;
-    __shared__ std::uint32_t s_len[kMaxRows], s_walk[kMaxRows + 1];
+    __shared__ std::uint32_t s_len[kMaxShortRows], s_walk[kMaxShortRows + 1];
     __shared__ float mg[kValuePairs];
     __shared__ float red[kValuePairs][8];
     __shared__ std::uint32_t lim[WR];
@@ -743,7 +743,7 @@ cudaError_t dispatch_split(const AttentionDims& d, const float* q, const Grouped
 }
 
 bool valid_decode_shape(const AttentionDims& d, std::uint32_t rows) {
-    return d.head_dim == 256 && rows > 0 && rows <= kMaxRows && d.kv_heads != 0 &&
+    return d.head_dim == 256 && rows > 0 && rows <= kMaxShortRows && d.kv_heads != 0 &&
            d.heads % d.kv_heads == 0 && d.heads / d.kv_heads <= 8;
 }
 

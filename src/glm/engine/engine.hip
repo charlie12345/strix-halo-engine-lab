@@ -25,6 +25,7 @@
 #include "strix/pair/argmax_status.hpp"
 #include "strix/plan/rank_split.hpp"
 #include "strix/hip_stream_readback.hpp"
+#include "strix/exec/cohort_limits.hpp"
 #include "strix/serve/device_decode_readback.hpp"
 #include <iostream>
 #include "strix/session/prefill_session.hpp"
@@ -513,8 +514,7 @@ public:
     }
     void merge_batch(std::span<MergeRow> rows, std::span<MergeCtl> controls,
                      std::span<const unsigned> ends, hipStream_t s) override {
-        pair::exchange_segmented_merge<8>(rows, controls, ends,
-            [&](std::span<const std::byte> mine, std::span<std::byte> peer) {
+        const auto exchange = [&](std::span<const std::byte> mine, std::span<std::byte> peer) {
                 hip_ok(hipMemcpy(merge_l_, mine.data(), mine.size(), hipMemcpyHostToDevice), "merge up");
                 dist::Tag tag;
                 tag.kind = static_cast<std::uint32_t>(dist::TagKind::argmax);
@@ -522,10 +522,12 @@ public:
                 comm_.exchange(s, merge_l_, merge_r_, mine.size(), tag);
                 hip_ok(hipMemcpyAsync(peer.data(), merge_r_, peer.size(), hipMemcpyDeviceToHost, s), "merge down");
                 hip_ok(hipStreamSynchronize(s), "merge sync");
-            },
-            [&](auto mine, auto& ctl, auto peer, const auto& pc) {
-                spec::merge_rank_order(mine, ctl, peer, pc, rank_);
-            });
+        };
+        const auto merge = [&](auto mine, auto& ctl, auto peer, const auto& pc) {
+            spec::merge_rank_order(mine, ctl, peer, pc, rank_);
+        };
+        if (rows.size() <= 8U) pair::exchange_segmented_merge<8>(rows, controls, ends, exchange, merge);
+        else pair::exchange_segmented_merge<exec::kCohortTableMaxRows>(rows, controls, ends, exchange, merge);
     }
 
 private:
@@ -541,7 +543,7 @@ private:
     CommStaging staging_channel_;
     CommStaging::Ticket pending_ticket_{}, held_ticket_{};
     CommStaging::SourceFence source_fence_[2]{};
-    static constexpr std::size_t kMergeBytes = pair::segmented_merge_bytes<8, MergeRow, MergeCtl>;
+    static constexpr std::size_t kMergeBytes = pair::segmented_merge_bytes<exec::kCohortTableMaxRows, MergeRow, MergeCtl>;
     std::uint64_t *am_l_, *am_r_;
     std::uint8_t *merge_l_, *merge_r_;
     std::uint64_t seq_ = 0;
@@ -1943,7 +1945,9 @@ struct Engine::Impl {
     }
 
     void alloc() {
-        const std::size_t R = 8;  // decode rows per call
+        opt.step_rows = std::clamp(opt.step_rows, decode_rows,
+                                   std::min(exec::kCohortTableMaxRows, std::max(decode_rows, opt.max_rows)));
+        const std::size_t R = opt.step_rows;
         const std::size_t RC = std::max<std::size_t>(R, opt.max_rows);  // chunked prefill rows (PrefillPath)
         // Options::prefill_units: R decode rows reserved above the RC prefill rows in every row buffer a forward
         // writes (the window decode runs in while a prefill piece is paused at a layer boundary; ~280 KB per row).
@@ -2063,7 +2067,7 @@ struct Engine::Impl {
     }
 
     void read_decisions(std::span<std::uint32_t> out, const std::uint32_t* source, const char* operation, const char* fence) {
-        if (id_reply) {
+        if (id_reply && out.size() <= decode_rows) {
             const auto reply = id_reply->receive(stream, [&](auto& staging, auto copy) {
                 copy(std::span(staging).first(out.size()), source, operation);
             }, fence);
@@ -2518,9 +2522,9 @@ struct Engine::Impl {
                         unsigned l0 = 0, unsigned l1 = ~0U, DecodeInputs* pinned = nullptr) {
         const bool pfc = kind == ForwardKind::Prefill;
         if (rows.empty()) throw std::invalid_argument("layers_forward: rows must be nonempty");
-        if (!pfc && rows.size() > decode_rows)
-            throw std::invalid_argument("layers_forward: decode calls take 1..8 rows");
-        if (rows.size() > std::max(decode_rows, opt.max_rows))
+        if (!pfc && rows.size() > opt.step_rows)
+            throw std::invalid_argument("layers_forward: decode rows exceed the target workspace");
+        if (rows.size() > std::max(opt.step_rows, opt.max_rows))
             throw std::invalid_argument("layers_forward: rows > max_rows");
         const auto R = static_cast<unsigned>(rows.size());
         const bool seqpar = pfc && pf_seqpar && !pf_force_legacy && xfer::seqpar_admits(R);
@@ -2529,8 +2533,8 @@ struct Engine::Impl {
             if (!pfc || !unit_pausable(R) || sp != nullptr || layer_dump != nullptr || null_layer >= 0 || l0 >= l1)
                 throw std::logic_error("layers_forward: a layer range needs a pausable prefill piece");
         }
-        if (units.paused && R > 8)
-            throw std::logic_error("layers_forward: a prefill piece is paused; only the decode row window (1..8 rows) is free");
+        if (units.paused && R > opt.step_rows)
+            throw std::logic_error("layers_forward: a prefill piece is paused; only the target row window is free");
         if (pfc && pf_seqpar && !seqpar && l0 == 0)
             std::fprintf(stderr, "glm prefill seqpar: rows=%u declined (requires even rows >= 2); legacy path\n", R);
         if (pfc && opt.pf_pipeline == 2) {
@@ -2606,22 +2610,42 @@ struct Engine::Impl {
         // other combination (comm exchange, pipe / core / fast_i4 MoE, prepared o) stays unsplit: the seams' splits_o /
         // publishes_split and Exchange::producer_slot_split decide it per layer, identically on both ranks.
         // R >= 2: the 1-row MoE launch (launch_rows_sg MaxR 1) has no split down form.
-        const bool split_on = !pfc && boundary_fused && xb_publish_on() && decode_xch != nullptr && R >= 2 && split_policy().on(R);
+        const bool wide_decode = !pfc && R > decode_rows;
+        const bool split_on = !wide_decode && !pfc && boundary_fused && xb_publish_on() && decode_xch != nullptr && R >= 2 && split_policy().on(R);
         SplitMid split_ctx{xch.get(), R, kSplitHead};
+        const auto norm_site = [&](const HcSite& site, const std::uint16_t* norm) {
+            if (mixnorm) {
+                glm::pf::hc_pre_rows_v2(X, site.fn, site.base, site.scale, F, hz, mix, norm, xn, R, stream);
+                return;
+            }
+            if (pfc) {
+                glm::pf::hc_pre_rows(X, site.fn, site.base, site.scale, F, hz, mix, xc, R, stream);
+                D::GlmNorm::run(xc, norm, D::WType::BF16, kHidden, kEps, xn, R, stream);
+                return;
+            }
+            // The decode HC kernels reuse one tile of scratch. Keep each
+            // launch on that reduction and write its result into the wide image.
+            for (unsigned row = 0; row < R; row += decode_rows) {
+                const auto n = std::min(decode_rows, R - row);
+                const auto hidden_offset = std::size_t{row} * kHidden;
+                const auto mix_offset = std::size_t{row} * kHcMix;
+                const auto* x = X + hidden_offset * kHc;
+                auto* f = F + hidden_offset * kHc;
+                if (r1b && strix::glm::r1b::hc_norm_enabled()) {
+                    strix::glm::r1b::hc_pre_norm(x, site.fn, site.base, site.scale, f, mix + mix_offset,
+                                              xc + hidden_offset, norm, xn + hidden_offset, n, stream);
+                } else {
+                    hc_pre(x, site.fn, site.base, site.scale, f, mix + mix_offset, xc + hidden_offset, n);
+                    D::GlmNorm::run(xc + hidden_offset, norm, D::WType::BF16, kHidden, kEps,
+                                    xn + hidden_offset, n, stream);
+                }
+            }
+        };
         for (unsigned li = l0; li < l1; ++li) {
             LayerW& w = layers[li];
             cur_layer = li;
             const float* attn_produced = nullptr;  // the attention partial when its producer wrote the TX slot
-            if (!pfc && r1b && strix::glm::r1b::hc_norm_enabled()) {
-                strix::glm::r1b::hc_pre_norm(X, w.hc_attn.fn, w.hc_attn.base, w.hc_attn.scale, F, mix, xc,
-                                          w.in_norm, xn, R, stream);
-            } else if (mixnorm) {
-                glm::pf::hc_pre_rows_v2(X, w.hc_attn.fn, w.hc_attn.base, w.hc_attn.scale, F, hz, mix, w.in_norm, xn, R, stream);
-            } else {
-                if (pfc) glm::pf::hc_pre_rows(X, w.hc_attn.fn, w.hc_attn.base, w.hc_attn.scale, F, hz, mix, xc, R, stream);
-                else hc_pre(X, w.hc_attn.fn, w.hc_attn.base, w.hc_attn.scale, F, mix, xc, R);
-                D::GlmNorm::run(xc, w.in_norm, D::WType::BF16, kHidden, kEps, xn, R, stream);
-            }
+            norm_site(w.hc_attn, w.in_norm);
             mark(segHc);
             if (pfc) {
                 for_slot_runs(c.rows, [&](unsigned r0, unsigned n) {  // per slot run, as in the seqpar column calls
@@ -2632,6 +2656,24 @@ struct Engine::Impl {
                     else if (kv_shard) kv_shard->prefill(*pf, w.dsaw, w.dst, cs, xs, ys);
                     else pf->dsa(w.dsaw, w.dst, cs, xs, ys);
                 });
+            } else if (wide_decode) {
+                const auto attend = [&](unsigned first, unsigned count, const SpecRows* window) {
+                    const auto offset = std::size_t{first} * kHidden;
+                    const CallCtx tile{&lib, c.rows.subspan(first, count), slot_d + first, pos_d + first,
+                                       flag, stream, true, window};
+                    if (w.kda) attn->kda(w.kdaw, w.kst, tile, xn + offset, part + offset);
+                    else attn->dsa(w.dsaw, w.dst, tile, xn + offset, part + offset);
+                };
+                if (sp) {
+                    for (unsigned i = 0; i < sp->nseg; ++i) {
+                        const auto& g = sp->seg[i];
+                        const SpecRows window{g.slot, g.n_rep, g.cur, sp->row_flag + g.row0, sp->replay_flag};
+                        attend(g.row0, g.n, &window);
+                    }
+                } else {
+                    for (unsigned first = 0; first < R; first += decode_rows)
+                        attend(first, std::min(decode_rows, R - first), nullptr);
+                }
             } else {
                 CallCtx ca = c;
                 float* out = part;
@@ -2662,16 +2704,7 @@ struct Engine::Impl {
             }
             mark(w.kda ? segKda : segDsa);
             boundary(c1, c1_stride, R, pfc, attn_produced);
-            if (!pfc && r1b && strix::glm::r1b::hc_norm_enabled()) {
-                strix::glm::r1b::hc_pre_norm(X, w.hc_ffn.fn, w.hc_ffn.base, w.hc_ffn.scale, F, mix, xc,
-                                          w.post_norm, xn, R, stream);
-            } else if (mixnorm) {
-                glm::pf::hc_pre_rows_v2(X, w.hc_ffn.fn, w.hc_ffn.base, w.hc_ffn.scale, F, hz, mix, w.post_norm, xn, R, stream);
-            } else {
-                if (pfc) glm::pf::hc_pre_rows(X, w.hc_ffn.fn, w.hc_ffn.base, w.hc_ffn.scale, F, hz, mix, xc, R, stream);
-                else hc_pre(X, w.hc_ffn.fn, w.hc_ffn.base, w.hc_ffn.scale, F, mix, xc, R);
-                D::GlmNorm::run(xc, w.post_norm, D::WType::BF16, kHidden, kEps, xn, R, stream);
-            }
+            norm_site(w.hc_ffn, w.post_norm);
             mark(segHc);
             const float* produced = nullptr;  // the FFN partial when its producer wrote the TX slot
             if (w.moe) {
@@ -2688,6 +2721,16 @@ struct Engine::Impl {
                         }
                     } else {
                         pf->moe(w.moew, c, xn, ids, wts, part);
+                    }
+                } else if (wide_decode) {
+                    for (unsigned first = 0; first < R; first += decode_rows) {
+                        const auto n = std::min(decode_rows, R - first);
+                        const auto offset = std::size_t{first} * kHidden;
+                        const CallCtx tile{&lib, c.rows.subspan(first, n), slot_d + first, pos_d + first,
+                                           flag, stream, true, nullptr};
+                        if (first == 0U) router_route(xn + offset, w.moew, n);
+                        else router_route_impl(xn + offset, w.moew, n);
+                        moe->forward(w.moew, tile, xn + offset, ids, wts, part + offset);
                     }
                 } else {
                     router_route(xn, w.moew, R);
@@ -2721,10 +2764,14 @@ struct Engine::Impl {
             } else if (pfc) {
                 pf->dense(w.dense, c, xn, dense_i, part);
             } else {
-                lib.run(w.dense.gate, xn, dg, R, stream);
-                lib.run(w.dense.up, xn, du, R, stream);
-                D::swiglu(dg, du, da, static_cast<std::size_t>(R) * dense_i, stream);
-                lib.run(w.dense.down, da, part, R, stream);
+                for (unsigned first = 0; first < R; first += decode_rows) {
+                    const auto n = std::min(decode_rows, R - first);
+                    const auto offset = std::size_t{first} * kHidden;
+                    lib.run(w.dense.gate, xn + offset, dg, n, stream);
+                    lib.run(w.dense.up, xn + offset, du, n, stream);
+                    D::swiglu(dg, du, da, std::size_t{n} * dense_i, stream);
+                    lib.run(w.dense.down, da, part + offset, n, stream);
+                }
             }
             mark(w.moe ? segMoe : segDense);
             boundary(c1, c1_stride, R, pfc, produced);
@@ -2761,7 +2808,10 @@ struct Engine::Impl {
                 D::hc_final(key.residual, key.final, rows, stream);
                 D::GlmNorm::run(key.final, final_norm, D::WType::BF16, kHidden, kEps, key.input, rows, stream);
             }
-            lib.run(head, key.input, logits, rows, stream);
+            // The head workspace holds decode_rows rows; a wider verify runs it in row slices.
+            for (unsigned first = 0; first < rows; first += decode_rows)
+                lib.run(head, key.input + std::size_t{first} * kHidden, logits + std::size_t{first} * vocab_n,
+                        std::min(decode_rows, rows - first), stream);
             D::argmax(logits, vocab_n, vocab0, amv, ami, flags, rows, stream, flag_stride);
         };
         const auto captures = head_graphs.instantiations();
@@ -2778,14 +2828,14 @@ struct Engine::Impl {
         if (kv_shard && (rows.size() != 1 || rows[0].slot != 0))
             throw std::invalid_argument("kvshard: one committed decode row in slot zero required");
         if (load_test) throw std::logic_error("STRIX_GLM_LOAD_TEST: load only");
-        if (rows.empty() || rows.size() > 8) throw std::invalid_argument("step: 1..8 rows");
+        if (rows.empty() || rows.size() > opt.step_rows) throw std::invalid_argument("step: target row capacity");
         if (opt.layers != kLayers && !smoke_head) throw std::logic_error("step needs all 45 layers (G3 uses gate_residual)");
         const auto R = static_cast<unsigned>(rows.size());
         if (opt.spec)  // mode change spec -> plain: apply the slots' pending KDA rows first (design notes section 1)
             for (const Row& r : rows)
                 if (pending.at(r.slot) > 0) flush(r.slot);
         xfer::XferExchange* ahead_xch = nullptr;
-        if (run_ahead_requested && decode_xch && native_step_paths && moe_fast && attn->publishes() && defer_layer_flag &&
+        if (R <= decode_rows && run_ahead_requested && decode_xch && native_step_paths && moe_fast && attn->publishes() && defer_layer_flag &&
             !profiling && !kv_shard && !layer_dump && null_layer < 0 && !strix::moe_core::route_tap_active() &&
             strix::envcfg::lookup_unrecorded("STRIX_GLM_KVSHARD_DUMP") == nullptr) {
             select_exchange(ForwardKind::Plain, R);  // hand off the preceding transport at the boundary
@@ -2818,7 +2868,7 @@ struct Engine::Impl {
         }
         std::vector<std::uint32_t> out(R);
         const char* where = defer_layer_flag ? "layers / head" : "head";
-        if (decode_overlap && !profiling) {
+        if (decode_overlap && !profiling && R <= decode_rows) {
             const auto reply = decode_readback.receive(stream, *decode_overlap, R + 1U,
                 [&](auto staging, auto copy) {
                     copy(staging.first(1U), flag);
@@ -3566,13 +3616,14 @@ struct Engine::Impl {
         if (!opt.spec) throw std::logic_error("verify needs Options::spec");
         if (opt.layers != kLayers && !smoke_head) throw std::logic_error("verify needs all 45 layers");
         const auto R = static_cast<unsigned>(rows.size());
-        if (R == 0 || R > 8) throw std::invalid_argument("verify_multi: 1..8 rows");
+        if (R == 0 || R > opt.step_rows) throw std::invalid_argument("verify_multi: target row capacity");
         std::vector<SpecSeg> seg;
         for (unsigned r = 0; r < R; ++r) {
             if (rows[r].slot >= opt.slots || rows[r].pos >= opt.capacity) throw std::out_of_range("verify_multi: slot / capacity");
             if (r > 0 && rows[r].slot == rows[r - 1].slot) {
                 if (rows[r].pos != rows[r - 1].pos + 1) throw std::invalid_argument("verify_multi: a slot's rows need consecutive positions");
-                ++seg.back().n;
+                if (++seg.back().n > decode_rows)
+                    throw std::invalid_argument("verify_multi: window exceeds its slot replay capacity");
                 continue;
             }
             if (r > 0 && rows[r].slot < rows[r - 1].slot) throw std::invalid_argument("verify_multi: rows not sorted by slot");
@@ -3602,7 +3653,7 @@ struct Engine::Impl {
         layers_forward(rows, opt.layers, ForwardKind::Verify, &sp);
         enqueue_head(R, row_flag, 1U);
         std::vector<Exchange::MergeRow> m(R);
-        if (decode_overlap) {
+        if (decode_overlap && R <= decode_rows) {
             const auto reply = decode_readback.receive(stream, *decode_overlap, 3U * R + 1U,
                 [&](auto staging, auto copy) {
                     copy(staging.first(R), amv);
@@ -3831,6 +3882,7 @@ bool Engine::prefill_units_admit(std::uint64_t rows) const { return impl_->prefi
 bool Engine::prefill_pieces_even() const { return impl_->pf_seqpar; }
 std::uint32_t Engine::prefill_units_total() const { return impl_->units.total; }
 bool Engine::prefill_units_active() const { return impl_->units.active; }
+std::uint32_t Engine::max_step_rows() const { return impl_->opt.step_rows; }
 std::vector<std::uint32_t> Engine::step(std::span<const Row> rows) { return impl_->step(rows); }
 void Engine::with_decode_overlap(::strix::serve::DecodeOverlap& overlap, const std::function<void()>& forward) {
     constexpr std::size_t kVerifyReplyWords = 3U * 8U + 1U;

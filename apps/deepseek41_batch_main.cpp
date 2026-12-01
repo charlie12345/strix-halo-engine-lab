@@ -229,7 +229,7 @@ RunResult run(BatchForward& fwd, const Args& a, const std::vector<std::vector<st
             }
         }
         const auto sampled = strix::serve::sampling_row_mask(plan.rows, plan.emits, samplers.views);
-        const auto& tokens = fwd.step(plan.rows, sampled, samplers.views);
+        const auto& tokens = fwd.step(plan.rows, strix::serve::sampling_row_wire_mask(sampled), samplers.views);
         const auto& st = fwd.last_stats();
         bool decode_only = plan.rows.size() == n;
         for (std::size_t r = 0; r < plan.rows.size(); ++r) {
@@ -783,7 +783,8 @@ bool spec_gate(BatchForward& fwd, strix::ds41::dspark::DeviceDrafter* drafter, c
         put_commits();
         pk.rows = static_cast<std::uint32_t>(plan.rows.size());
         for (std::size_t r = 0; r < plan.rows.size(); ++r) pk.row[r][0] = plan.rows[r].slot, pk.row[r][1] = plan.rows[r].token;
-        pk.sampled_rows = strix::serve::sampling_row_mask(plan.rows, plan.emits, samplers.views);
+        pk.sampled_rows = strix::serve::sampling_row_wire_mask(
+            strix::serve::sampling_row_mask(plan.rows, plan.emits, samplers.views));
         send(pk);
         const auto& tokens = step_rows(plan.rows, pk.sampled_rows);
         // the rows' records before finish() moves the positions; a window keeps its first rows (filtered below)

@@ -320,7 +320,7 @@ cudaError_t kv_shadow_nvfp4(const AttentionDims& d, const __nv_bfloat16* k_cache
 cudaError_t kv_shadow_nvfp4_rows(const AttentionDims& d, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache, const KvShadowNvfp4& sh,
                                  const std::uint32_t* pos0_dev, std::uint32_t rows, cudaStream_t stream, const RowMap& rm) {
     const auto lay = geometry_ok(d) ? layout_of(d, sh.int4) : std::nullopt;
-    if (!lay || rows > kMaxRows || sh.k == nullptr || sh.v == nullptr || sh.failure == nullptr) return cudaErrorInvalidValue;
+    if (!lay || rows > kMaxShortRows || sh.k == nullptr || sh.v == nullptr || sh.failure == nullptr) return cudaErrorInvalidValue;
     if (!detail::kPacked4KvRowMap.supports(rm)) return cudaErrorNotSupported;
     if (rows == 0) return cudaSuccess;
     shadow_kernel<<<rows * d.kv_heads * 2U, 32, 0, stream>>>(d, reinterpret_cast<const std::uint16_t*>(k_cache),
@@ -340,7 +340,7 @@ cudaError_t attention_decode_nvfp4(const AttentionDims& d, const float* q, const
                                    const std::uint32_t* pos0_dev, std::uint32_t rows, float* out, float* scratch, cudaStream_t stream,
                                    const RowMap& rm) {
     const auto lay = geometry_ok(d) ? layout_of(d, sh.int4) : std::nullopt;
-    if (!lay || rows == 0 || rows > kMaxRows || sh.k == nullptr || sh.v == nullptr || scratch == nullptr) return cudaErrorInvalidValue;
+    if (!lay || rows == 0 || rows > kMaxShortRows || sh.k == nullptr || sh.v == nullptr || scratch == nullptr) return cudaErrorInvalidValue;
     if (!detail::kPacked4KvRowMap.supports(rm)) return cudaErrorNotSupported;
     const DecodeRows rp{pos0_dev, rm.pos};
     const auto* kc = reinterpret_cast<const std::uint16_t*>(k_cache);

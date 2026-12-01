@@ -22,9 +22,11 @@ inline void validate_graph_rows(const StepBlock& block, GraphRows layout = Graph
         throw std::invalid_argument("invalid graph stop table");
     if (layout == GraphRows::single && block.h.rows != 1U)
         throw std::invalid_argument("single-row graph requires one row");
+    if (layout == GraphRows::inclusive_window && block.h.rows > kStepMaskRows)
+        throw std::invalid_argument("inclusive verify window exceeds its ancestor mask");
     std::uint32_t valid = 0;
     for (std::uint32_t i = 0; i < block.h.rows; ++i) {
-        const auto bit = std::uint32_t{1} << i;
+        const auto bit = step_mask_bit(i);
         const auto& row = block.row[i];
         if (row.flags & step_valid) valid |= bit;
         if (layout == GraphRows::inclusive_window &&
@@ -46,7 +48,7 @@ struct IndirectGraphBinding {
 // A qualified rectangular program for each active stream count. Entry B - 1 is the number
 // of consecutive rows of each stream, including its anchor. A zero entry has no program.
 struct StreamGraphPrograms {
-    std::array<std::uint32_t, kStepMaxRows> rows_per_stream{};
+    std::array<std::uint32_t, kStepMaskRows> rows_per_stream{};
 };
 
 // One serial owner per program family and stream. A runtime records work with capture(),
@@ -58,8 +60,8 @@ class StepGraphRunner {
 public:
     explicit StepGraphRunner(GraphRows layout = GraphRows::cohort) : layout_(layout) {}
     explicit StepGraphRunner(const StreamGraphPrograms& programs) : stream_programs_(programs) {
-        for (std::uint32_t streams = 1; streams <= kStepMaxRows; ++streams) {
-            if (programs.rows_per_stream[streams - 1U] > kStepMaxRows / streams)
+        for (std::uint32_t streams = 1; streams <= kStepMaskRows; ++streams) {
+            if (programs.rows_per_stream[streams - 1U] > kStepMaskRows / streams)
                 throw std::invalid_argument("stream graph program exceeds the descriptor width");
         }
     }

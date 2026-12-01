@@ -312,7 +312,7 @@ public:
             rows_profile_->units = static_cast<unsigned>(units);
             if (split_rows) rows_split_scratch_.emplace(std::size_t{kVocabulary} * cuda_core::kBf16RowsSplitChains);
         }
-        if (max_rows_ > cuda_core::kMaxRows) {
+        if (max_rows_ > cuda_core::kMaxShortRows) {
             big_context_.reset(cuda_core::dense_big_ctx_create());
             if (!big_context_) throw std::runtime_error("Inkling 2 Mini: could not allocate CUDA dense context");
             // Row-scaled device workspaces (cudaMalloc): an out-of-memory refusal is the typed device allocation
@@ -987,16 +987,20 @@ public:
         mini_gpu::copy(output.data(), input.data(), input.size_bytes(), mini_gpu::device_to_device, stream_);
     }
 
+    void set_wide_served_rows(bool enabled) noexcept { wide_served_rows_ = enabled; }
+
     void dense(const float* input, unsigned width, unsigned rows, std::span<const Projection> projections) {
 #if defined(__HIPCC__)
+        const bool wide_decode = wide_served_rows_ && chunk_kind_ != MiniAppendKind::prefill;
         const bool wide_verify = route_.packed_moe && rows > core::gemv_rows::max_rows &&
-                                 rows <= core::rows::kWideVerifyRows &&
-                                 env_flag_default_off("STRIX_DENSE_WIDE_VERIFY");
+            (wide_decode || (rows <= core::rows::kWideVerifyRows && env_flag_default_off("STRIX_DENSE_WIDE_VERIFY")));
         const auto purpose = core::fma_rows::Bf16RowsPurpose::verify;
         const bool admitted = wide_verify && core::fma_rows::bf16_rows_input_aligned(input) &&
             core::fma_rows::bf16_rows_path(width, rows, projections, kVocabulary, purpose) ==
                 core::fma_rows::Bf16RowsPath::tight_rows &&
             core::image_routes_order_free(input, width, rows, projections, true);
+        if (wide_decode && wide_verify && !admitted)
+            throw std::invalid_argument("Inkling packed decode: wide dense rows require disjoint projections");
         check(enqueue_mini_hip_dense_rows(input, width, rows, projections, stream_, admitted));
 #else
         check(enqueue_mini_cuda_dense_rows(input, width, rows, projections, stream_,
@@ -1349,7 +1353,9 @@ private:
                 check(hipErrorInvalidValue);
         };
         const detail::MiniResidentGqaBackend<detail::MiniPreparedHipA4w4<detail::MiniPreparedHipImageBackend>> adapter{
-            {{{{stream_}, prepared_round_fold_}, operand_image}, chunk_a4w4_ ? &a4w4_ : nullptr},
+            {{{{stream_}, prepared_round_fold_, wide_served_rows_ && route_.packed_moe &&
+                                            chunk_kind_ != MiniAppendKind::prefill}, operand_image},
+                 chunk_a4w4_ ? &a4w4_ : nullptr},
             gate_order_null_ ? &null_applications_ : nullptr, lowbit_arithmetic_, integer_dense,
             tensor_layer, tensor_workspace};
         const auto prepare_with = [&](const auto& body) { return body(adapter); };
@@ -1383,7 +1389,8 @@ private:
             return group.chunk.rows == 1U && !group.kv_pages && !group.state.kv.pages;
         });
         const bool verify_lanes = !step && route_.attention_rows == 1U &&
-            rows > 1U && rows <= attn_core::dense::kMaxPreparedBf16Lanes && (!single || verify_lanes_) &&
+            rows > 1U && (rows <= attn_core::dense::kMaxPreparedBf16Lanes || (wide_served_rows_ && !single)) &&
+            (!single || verify_lanes_) &&
             std::ranges::none_of(visits, [&](const auto& group) { return group.kv_pages || group.state.kv.pages || share_kv(group); });
         const auto launch_lanes = [&] {
             lanes_.clear();
@@ -2427,7 +2434,7 @@ private:
 #if !defined(__HIPCC__)
     // A packed decode pass keeps the short-row reduction even when the prefill workspace has a tall context.
     [[nodiscard]] bool wide_short_rows() const noexcept {
-        return route_.packed_moe && chunk_rows_ > cuda_core::kMaxRows;
+        return route_.packed_moe && chunk_rows_ > cuda_core::kMaxShortRows;
     }
     [[nodiscard]] cuda_core::BigCtx* dense_context() const noexcept {
         return wide_short_rows() ? nullptr : big_context_.get();
@@ -2474,6 +2481,7 @@ private:
     mini_gpu::Stream stream_;
     unsigned max_rows_;
     bool packed_decode_;
+    bool wide_served_rows_ = false;
     bool cohort_rows_;  // packed cohort decode passes of up to max_rows_ lanes (mini_packed_cohort_rows)
     bool grouped_prefill_ = false;  // keep_prefill_grouped (served held-back route, CUDA)
 #if !defined(__HIPCC__)

@@ -204,7 +204,13 @@ public:
     [[nodiscard]] Element* staging() const noexcept { return staging_; }
 
     void enqueue(device::native::Stream stream, std::size_t count) const {
-        device::native::copy(device_, staging_, count * sizeof(Element), device::native::host_to_device, stream);
+        enqueue_bytes(stream, count * sizeof(Element));
+    }
+
+    // A variable-length element (a step block sized by its rows) copies only its live prefix.
+    void enqueue_bytes(device::native::Stream stream, std::size_t bytes) const {
+        if (bytes > capacity_ * sizeof(Element)) throw std::invalid_argument("forward graph input copy exceeds capacity");
+        device::native::copy(device_, staging_, bytes, device::native::host_to_device, stream);
     }
 
 private:

@@ -50,13 +50,12 @@ inline MiniServeCohort make_mini_device_cohort(
     // The physical row cap of a CUDA pass: the explicit STRIX_CUDA_COHORT_ROWS override, else the cohort table cap.
     const auto cohort_override = exec::cuda_cohort_row_override();
     const auto row_limit = cohort_override != 0U ? cohort_override : exec::kCohortTableMaxRows;
-    // Reserve verify rows independently of the plain decode width. A wider
-    // CUDA pass uses the same table geometry as the wide decode programs.
-    const auto mixed_wide_rows = kServeHip || !packed_decode ? 0U :
+    const bool wide_rows = packed_decode && serve::wide_cohort_rows_enabled();
+    const auto mixed_override = !packed_decode || (kServeHip && !wide_rows) ? 0U :
         envcfg::number<unsigned>("STRIX_INKLING_MIXED_VERIFY_ROWS", 0U, 0U,
             std::min(row_limit, MiniResidentDecoder::kMixedVerifyWidePassLimit));
-    const auto mixed_pass_limit = std::max(MiniResidentDecoder::kMixedVerifyPassLimit, mixed_wide_rows);
-    const auto verify_pass = kServeHip ? rows : std::max(std::min(rows, exec::kStepMaxRows), mixed_wide_rows);
+    const auto mixed_pass_limit = std::max(MiniResidentDecoder::kMixedVerifyPassLimit, mixed_override);
+    const auto verify_pass = kServeHip ? rows : std::max(std::min(rows, exec::kStepMaskRows), mixed_override);
     // A split round can stage packed windows across physical passes.
     const bool mixed_requested = serve::mixed_rounds_enabled(opt.lane_max_live > 1U);
     const bool split_spec_default = (packed_decode && mixed_requested) ||
@@ -170,8 +169,12 @@ inline MiniServeCohort make_mini_device_cohort(
                 ? mini_verify_limit(packed_decode) : 0U;
 #endif
             const auto spec_limit = mini_serve_speculation_limit(opt, packed_decode, slot_cap);
+            // Use the activation workspace already admitted by this chunk.
+            // The common bound budgets actual verify rows, independently of plain decode lanes.
+            const auto verify_capacity = wide_rows && mixed_override == 0U
+                ? std::max(mixed_pass_limit, std::max(chunk, rows)) : mixed_pass_limit;
             const auto mixed_verify_rows = wants_windows && spec_limit > 1U
-                ? std::min(mixed_pass_limit, spec_limit * kMiniMaxVerifyRows) : 0U;
+                ? serve::cohort_window_rows(spec_limit, kMiniMaxVerifyRows, verify_capacity) : 0U;
             const auto tensor_formats = mini_tensor_weights(opt.weight_options.tier, kServeHip, scope.device_class, extent);
             if (tensor_formats.attention() && (integer.active() || opt.dense_a4w4 != 0U))
                 throw std::invalid_argument("choose one attention projection format");
@@ -204,6 +207,7 @@ inline MiniServeCohort make_mini_device_cohort(
                 });
             }
             decoder->set_integer_projection(integer, opt.tier);
+            decoder->set_wide_served_rows(wide_rows);
             decoder->set_wide_grouped_decode(wide_grouped_moe);
             if (!mini_decode_only_pack_route_ok(calibrated, decode_only_pack, decoder->prefill_emits_first())) {
                 if (weight_selection.per_request)
@@ -373,9 +377,10 @@ inline MiniServeCohort make_mini_device_cohort(
             // sizes the decoder's logical row images. A lone verify window has its own forward budget.
             auto decode_pass_rows = rows;
 #if defined(__HIPCC__)
-            if (packed_decode) decode_pass_rows = std::min(rows, MiniResidentDecoder::kCohortPassRows);
+            if (packed_decode && !wide_rows) decode_pass_rows = std::min(rows, MiniResidentDecoder::kCohortPassRows);
 #endif
-            const auto forward_rows = std::max<unsigned>(decode_pass_rows, windows ? decoder->max_slot_window() : 1U);
+            const auto forward_rows = std::max({decode_pass_rows, windows ? decoder->max_slot_window() : 1U,
+                                                decoder->max_mixed_rows()});
             const auto round_rows = std::max({forward_rows, lanes, decoder->max_mixed_round_rows()});
             auto candidate =
                 std::make_unique<Cohort>(std::move(decoder), opt.context, forward_rows, lanes, std::move(policy),
@@ -451,7 +456,7 @@ inline MiniServeCohort make_mini_device_cohort(
               << " weight_routing " << (cohort->live_decode_weight_routes() ? "live-width" : "instance")
               << " physical_rows " << cohort->rows_per_forward() << " round_rows " << cohort->rows_per_round()
               << " verify_rows " << cohort->max_batch_verify_rows()
-              << " wide_cohort " << (!kServeHip && std::min(rows, lanes) > exec::kStepMaxRows ? "on" : "off")
+              << " wide_cohort " << ((wide_rows || !kServeHip) && cohort->rows_per_forward() > exec::kStepMaskRows ? "on" : "off")
               << " slot_limit " << (lanes < slot_cap ? "resident-memory" : slot_cap < requested ? "geometry" : "requested")
               << " prefill_chunk " << chunk_rows
               << " co_forward_requested " << ((opt.co_forward_requested || cohort->forward_prompt_rows().enabled()) ? "on" : "off")

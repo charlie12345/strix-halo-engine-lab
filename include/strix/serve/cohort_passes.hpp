@@ -1,7 +1,11 @@
 #pragma once
 
+#include "strix/env_flags.hpp"
+#include "strix/exec/cohort_limits.hpp"
+
 #include <algorithm>
 #include <cstddef>
+#include <limits>
 #include <span>
 #include <stdexcept>
 #include <vector>
@@ -19,6 +23,16 @@
 //
 // Pure host arithmetic: no device types. The backend supplies the cap; the engine runs one append per pass.
 namespace strix::serve {
+
+// Only native routes whose arithmetic is width invariant bind this setting.
+[[nodiscard]] inline bool wide_cohort_rows_enabled() {
+    return envcfg::flag("STRIX_SERVE_WIDE_ROWS", true);
+}
+
+[[nodiscard]] constexpr unsigned cohort_window_rows(unsigned slots, unsigned rows_per_slot, unsigned capacity) noexcept {
+    const auto limit = std::min(capacity, exec::kCohortTableMaxRows);
+    return rows_per_slot != 0U && slots > limit / rows_per_slot ? limit : slots * rows_per_slot;
+}
 
 struct CohortPasses {
     unsigned count = 0U;
@@ -107,7 +121,7 @@ struct CohortRowOrder {
 }
 
 // One cohort decode step through its passes, the transaction every pass-splitting engine runs: the input ids are copied
-// into `snapshot` before the first pass (ids and top may overlap), `run_pass(first, rows, pass_ids, pass_picks)` writes
+// into `snapshot` for split passes (ids and top may overlap), `run_pass(first, rows, pass_ids, pass_picks)` writes
 // each pass's picks into `picks`, and `top` receives the picks only after the last pass finished. A pass that throws
 // calls `retire()` (the engine retires every lane of the cohort, as one batched forward would) and rethrows with `top`
 // untouched.
@@ -115,15 +129,21 @@ template <class RunPass, class Retire>
 void run_cohort_passes(std::span<const unsigned> ids, std::span<unsigned> top, unsigned cap,
                        std::vector<unsigned>& snapshot, std::vector<unsigned>& picks, RunPass&& run_pass,
                        Retire&& retire) {
-    snapshot.assign(ids.begin(), ids.end());
-    picks.assign(ids.size(), 0U);
+    if (ids.size() > top.size() || ids.size() > std::numeric_limits<unsigned>::max())
+        throw std::invalid_argument("cohort pass input and output sizes differ or exceed capacity");
     const auto passes = plan_cohort_passes(static_cast<unsigned>(ids.size()), cap);
+    picks.assign(ids.size(), 0U);
+    if (passes.count > 1U) snapshot.assign(ids.begin(), ids.end());
     try {
-        for (unsigned pass = 0; pass < passes.count; ++pass) {
-            const auto first = passes.first(pass);
-            const auto rows = passes.rows(pass);
-            run_pass(first, rows, std::span<const unsigned>(snapshot).subspan(first, rows),
-                     std::span<unsigned>(picks).subspan(first, rows));
+        if (passes.count == 1U) {
+            run_pass(0U, passes.base, ids, std::span<unsigned>(picks));
+        } else {
+            for (unsigned pass = 0; pass < passes.count; ++pass) {
+                const auto first = passes.first(pass);
+                const auto rows = passes.rows(pass);
+                run_pass(first, rows, std::span<const unsigned>(snapshot).subspan(first, rows),
+                         std::span<unsigned>(picks).subspan(first, rows));
+            }
         }
     } catch (...) {
         retire();

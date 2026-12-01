@@ -437,6 +437,8 @@ bool unified_token_budget_enabled(bool enabled_by_default) {
 }
 
 CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config) : backend_(backend), config_(std::move(config)) {
+    config_.prompt_order = static_cast<PromptOrder>(envcfg::choice(
+        "STRIX_SERVE_PROMPT_ORDER", {"short-class", "shortest", "longest"}, static_cast<int>(config_.prompt_order)));
     config_.prompt_group.route_lookahead = envcfg::number<std::uint32_t>("STRIX_SERVE_PREFILL_ROUTE_LOOKAHEAD",
         config_.prompt_group.route_lookahead, 0U, 64U);
     // Each running lane holds one certain row in the logical round.
@@ -1161,6 +1163,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     if (!chunked_step) limits.prompt_units = units;
     limits.prompt_share = config_.prompt_share;
     limits.short_first_rows = config_.short_first_rows;
+    limits.prompt_order = config_.prompt_order;
     auto& plan = round.plan;
     planner_.plan(step_lanes, limits, plan);
     if (!fill_after_verify)

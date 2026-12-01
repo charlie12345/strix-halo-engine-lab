@@ -93,7 +93,7 @@ cudaError_t embedding_rows(const DenseWeight& table, const std::uint32_t* ids, f
 // out[r] = first maximum of the finite logits of row r (lowest index wins ties; 0xffffffff when the row has no finite
 // logit): the shared head pick (strix/head_argmax.hpp). workspace: kArgmaxWorkspaceBytes of device memory, sized for the
 // runner-up trait (argmax2_rows, Pick2 partials) so one workspace serves both.
-constexpr std::size_t kArgmaxWorkspaceBytes = strix::head_argmax::workspace2_bytes(kMaxRows);
+constexpr std::size_t kArgmaxWorkspaceBytes = strix::head_argmax::workspace2_bytes(kMaxShortRows);
 cudaError_t argmax_rows(const float* logits, std::uint32_t vocab, std::uint32_t rows, std::uint32_t* out, void* workspace,
                         cudaStream_t stream);
 // Runner-up trait of the same shared head pick (Pick2): out[r] = the argmax_rows id (same comparisons in the same order),

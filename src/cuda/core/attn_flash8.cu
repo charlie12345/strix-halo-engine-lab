@@ -697,7 +697,7 @@ std::size_t attention_decode8_scratch_floats(const AttentionDims& d, std::uint32
 cudaError_t kv_shadow_e4m3_rows(const AttentionDims& d, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache, const KvShadowE4m3& sh,
                                 const std::uint32_t* pos0_dev, std::uint32_t rows, cudaStream_t stream, const RowMap& rm) {
     const auto plan = plan_for(d);
-    if (!plan || rows > kMaxRows) return cudaErrorInvalidValue;
+    if (!plan || rows > kMaxShortRows) return cudaErrorInvalidValue;
     if (!detail::kE4m3KvRowMap.supports(rm)) return cudaErrorNotSupported;
     if (rows == 0) return cudaSuccess;
     const std::uint32_t warps = rows * d.kv_heads;
@@ -710,7 +710,7 @@ cudaError_t attention_decode8(const AttentionDims& d, const float* q, const Grou
                               const KvShadowE4m3& sh, const std::uint32_t* pos0_dev, std::uint32_t rows, float* out, float* scratch,
                               cudaStream_t stream, const RowMap& rm) {
     const auto plan = plan_for(d);
-    if (!plan || rows == 0 || rows > kMaxRows || plan->scratch_floats(rows) == 0) return cudaErrorInvalidValue;
+    if (!plan || rows == 0 || rows > kMaxShortRows || plan->scratch_floats(rows) == 0) return cudaErrorInvalidValue;
     if (!detail::kE4m3KvRowMap.supports(rm)) return cudaErrorNotSupported;
     const auto kernel = rm.self ? flash8_decode_kernel<true> : flash8_decode_kernel<false>;
     if (auto e = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM); e != cudaSuccess) return e;

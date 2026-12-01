@@ -14,6 +14,7 @@ constexpr std::size_t kNone = static_cast<std::size_t>(-1);
 
 // True when a goes before b among lanes that are not aged. Arrival order breaks every tie.
 bool ahead(const StepLane& a, const StepLane& b, const StepLimits& limits) {
+    if (limits.prompt_order == PromptOrder::longest) return a.prompt_remaining > b.prompt_remaining;
     if (limits.prompt_order == PromptOrder::shortest) return a.prompt_remaining < b.prompt_remaining;
     const bool sa = a.prompt_remaining <= limits.short_first_rows, sb = b.prompt_remaining <= limits.short_first_rows;
     return sa && !sb;
@@ -23,7 +24,7 @@ bool ahead(const StepLane& a, const StepLane& b, const StepLimits& limits) {
 // run, nobody does, so its starvation bound holds.
 std::size_t head_position(std::span<const StepLane> lanes, const std::vector<std::size_t>& arrival, const StepLimits& limits) {
     if (arrival.empty()) return kNone;
-    if (limits.short_first_rows == 0) return lanes[arrival[0]].eligible ? 0 : kNone;  // oldest first
+    if (limits.short_first_rows == 0 && limits.prompt_order != PromptOrder::longest) return lanes[arrival[0]].eligible ? 0 : kNone;  // oldest first
     std::size_t best = kNone;
     for (std::size_t p = 0; p < arrival.size(); ++p) {
         const auto& lane = lanes[arrival[p]];
@@ -105,8 +106,9 @@ void StepPlanner::plan(std::span<const StepLane> lanes, const StepLimits& limits
         return clamp_rows(rows);
     };
 
+    const auto head_lane = arrival[head];
     if (!limits.co_forward) {
-        const auto& lane = lanes[arrival[head]];
+        const auto& lane = lanes[head_lane];
         const std::uint32_t rows = unit == 0 ? 0U : lane_rows(lane, unit);
         out.prompt.push_back({lane.lane, rows});
         out.prompt_before_decode = true;
@@ -117,17 +119,38 @@ void StepPlanner::plan(std::span<const StepLane> lanes, const StepLimits& limits
         const auto reserved = std::max<std::size_t>(limits.decode_rows, out.decode_lanes.size());
         std::uint64_t room = limits.rows_per_forward > reserved ? limits.rows_per_forward - reserved : 0U;
         if (limits.prompt_row_budget != 0U) room = std::min<std::uint64_t>(room, limits.prompt_row_budget);
-        const auto give = [&](const StepLane& lane) {
+        const auto older = [&](std::size_t a, std::size_t b) {
+            return lanes[a].order == lanes[b].order ? a < b : lanes[a].order < lanes[b].order;
+        };
+        std::size_t youngest = head_lane;
+        const auto give = [&](std::size_t index) {
+            const auto& lane = lanes[index];
             if (room == 0 || !lane.eligible) return;
             const std::uint32_t rows = lane_rows(lane, whole_forward ? room : std::min<std::uint64_t>(room, unit));
             if (rows == 0) return;
             out.prompt.push_back({lane.lane, rows});
             room -= rows;
             planned_rows_ += rows;
+            if (older(youngest, index)) youngest = index;
         };
-        give(lanes[arrival[head]]);
-        for (std::size_t p = 0; p < arrival.size(); ++p)
-            if (p != head) give(lanes[arrival[p]]);
+        give(head_lane);
+        if (limits.prompt_order == PromptOrder::longest) {
+            std::stable_sort(arrival.begin(), arrival.end(), [&](std::size_t a, std::size_t b) {
+                return ahead(lanes[a], lanes[b], limits);
+            });
+            for (const auto i : arrival)
+                if (i != head_lane) give(i);
+            // Any younger grant can overtake an older prompt omitted from the batch.
+            if (!out.prompt.empty())
+                for (const auto i : arrival)
+                    if (older(i, youngest) && std::ranges::none_of(out.prompt, [&](const auto& grant) {
+                            return grant.lane == lanes[i].lane;
+                        }))
+                        out.overtaken.push_back(lanes[i].lane);
+            return;
+        }
+        for (const auto i : arrival)
+            if (i != head_lane) give(i);
     }
     if (!out.prompt.empty())
         for (std::size_t p = 0; p < head; ++p) {

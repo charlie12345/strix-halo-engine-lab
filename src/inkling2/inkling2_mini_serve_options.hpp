@@ -140,7 +140,7 @@ inline exec::CohortDecodeCapacity mini_cuda_cohort_capacity(const MiniServeOptio
     // instead of a 32-row split: RTX PRO 6000 (tk_runner6, FAST, slots 64) C64 aggregate 253.7 -> 301.7 tok/s, ids
     // identical. Implicit reservations size their slots from the pass, so they keep the 32-row pass.
     return exec::cohort_decode_capacity(std::min(requested, serve::kCohortServingSlots),
-        split_reservation ? exec::kCohortTableMaxRows : exec::kStepMaxRows, split_reservation);
+        split_reservation ? exec::kCohortTableMaxRows : exec::kStepMaskRows, split_reservation);
 }
 
 // A mixed verify is admitted only when it matches the decode target. An

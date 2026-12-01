@@ -13,7 +13,7 @@
 
 namespace strix::serve {
 
-inline constexpr std::uint32_t kPairLaneSpecSlots = 32;
+inline constexpr std::uint32_t kPairLaneSpecSlots = kCohortServingSlots;
 
 enum class PairLaneSpec { legacy, plain, speculate };
 

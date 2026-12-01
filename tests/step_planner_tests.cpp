@@ -198,6 +198,30 @@ void starvation_tests() {
     }
 }
 
+void longest_prompt_tests() {
+    StepPlanner planner;
+    StepLimits limits;
+    limits.co_forward = true;
+    limits.rows_per_forward = 7U;
+    limits.prompt_order = PromptOrder::longest;
+    limits.short_first_rows = 0U;  // the short-class threshold has no effect on explicit LPT
+    std::vector<StepLane> lanes{
+        {0U, false, 0U, 0U}, {1U, true, 10U, 1U, 0U, 3U},
+        {2U, true, 40U, 2U, 0U, 3U}, {3U, true, 40U, 3U, 0U, 3U},
+        {4U, true, 80U, 4U, 0U, 3U}};
+    auto plan = planner.plan(lanes, limits);
+    check(plan.decode_lanes == std::vector<std::uint32_t>{0U}, "LPT keeps the decode row");
+    check(plan.prompt.size() == 2U && plan.prompt[0].lane == 4U && plan.prompt[1].lane == 2U &&
+          plan.prompt[0].rows == 3U && plan.prompt[1].rows == 3U, "LPT orders all grants with arrival ties");
+    check(plan.overtaken.size() == 2U, "LPT counts each omitted older prompt once");
+    lanes[1].overtakes = kMaxQueueOvertakes;
+    plan = planner.plan(lanes, limits);
+    check(plan.prompt.size() == 2U && plan.prompt[0].lane == 1U && plan.prompt[1].lane == 4U,
+          "LPT first serves the aged lane");
+    lanes[1].eligible = false;
+    check(planner.plan(lanes, limits).prompt.empty(), "LPT leaves the decode row when the aged lane is blocked");
+}
+
 // ---- Policy 3: row fill of one forward (decode rows first, prompt rows in the rows left) ----------------------
 struct FillSequence {
     std::uint32_t position;
@@ -421,6 +445,7 @@ void debt_tests() {
 
 int main() {
     time_slice_equivalence_tests(); short_first_equivalence_tests(); starvation_tests(); co_forward_equivalence_tests();
+    longest_prompt_tests();
     decode_gap_tests(); gap_simulation_tests(); debt_tests();
     std::cout << "step planner failures: " << failures << '\n';
     return failures ? 1 : 0;

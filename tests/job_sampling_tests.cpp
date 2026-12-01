@@ -32,7 +32,7 @@ void test_batch_rows() {
     const std::vector<bool> emits{true, true, true, true, false, true};
     const std::array samplers{sampler.get(), greedy.get(), sampler.get()};
     const auto mask = sampling_row_mask(rows, emits, samplers);
-    expect(mask == 0b100111U, "sample complete verify window and final prompt row");
+    expect(sampling_row_wire_mask(mask) == 0b100111U, "sample complete verify window and final prompt row");
     expect(sampled_position(884U, 0U) == 885U && sampled_position(884U, 2U) == 887U &&
                sampled_position(9U, 1U) == 11U, "positions include consumed prompt rows and use the next token offset");
     std::array<std::uint32_t, 6> best{1U, 2U, 3U, 4U, 5U, 6U};
@@ -41,27 +41,29 @@ void test_batch_rows() {
     apply_sampled_tokens(mask, rank0, write);
     const std::array<std::uint32_t, 6> expected{41U, 42U, 43U, 4U, 5U, 62U};
     expect(best == expected, "rank 0 tokens replace precisely the sampled rows");
-    // A 32-bit row mask must never silently wrap or shift by its width.
-    static_assert(sampling_row_bit(31U) == 0x80000000U);
     const auto rejects = [&](auto fn, const char* what) {
         bool rejected = false;
         try { fn(); } catch (const std::invalid_argument&) { rejected = true; }
         expect(rejected, what);
     };
-    rejects([&] { (void)sampling_row_bit(32U); }, "row 32 rejects before undefined shift");
-    std::vector<BatchRow> capacity_rows(31U, BatchRow{0U, 0U});
-    std::vector<bool> capacity_emits(31U, true);
     const std::array<strix::TokenSampler*, 1> capacity_samplers{sampler.get()};
-    expect(sampling_row_mask(capacity_rows, capacity_emits, capacity_samplers) == 0x7FFFFFFFU,
-           "31 sampled rows fit");
+    std::vector<BatchRow> capacity_rows(kSamplingRowCapacity, BatchRow{0U, 0U});
+    std::vector<bool> capacity_emits(kSamplingRowCapacity, false);
+    capacity_emits[31U] = true;
+    expect(sampling_row_wire_mask(sampling_row_mask(capacity_rows, capacity_emits, capacity_samplers)) ==
+           0x80000000U, "wire projection retains the last 32-bit row");
+    capacity_emits[32U] = capacity_emits[63U] = capacity_emits[511U] = true;
+    const auto wide = sampling_row_mask(capacity_rows, capacity_emits, capacity_samplers);
+    rejects([&] { (void)sampling_row_wire_mask(wide); }, "wire projection rejects selected rows above 31");
+    std::vector<std::pair<std::size_t, std::uint32_t>> written;
+    apply_sampled_tokens(wide, rank0, [&](auto row, auto token) { written.emplace_back(row, token); });
+    const std::vector<std::pair<std::size_t, std::uint32_t>> wide_expected{
+        {31U, 41U}, {32U, 42U}, {63U, 43U}, {511U, 62U}};
+    expect(written == wide_expected, "wide compact tokens retain row order across word boundaries");
     capacity_rows.emplace_back(BatchRow{0U, 0U});
-    capacity_emits.push_back(true);
-    expect(sampling_row_mask(capacity_rows, capacity_emits, capacity_samplers) == 0xFFFFFFFFU,
-           "32 sampled rows fit with the top bit set");
-    capacity_rows.emplace_back(BatchRow{0U, 0U});
-    capacity_emits.push_back(true);
+    capacity_emits.push_back(false);
     rejects([&] { (void)sampling_row_mask(capacity_rows, capacity_emits, capacity_samplers); },
-            "33 rows reject even when the high mask bit would wrap");
+            "513 rows reject before indexing");
     capacity_rows.resize(2U);
     capacity_emits.resize(1U);
     rejects([&] { (void)sampling_row_mask(capacity_rows, capacity_emits, capacity_samplers); },
@@ -82,7 +84,7 @@ void test_batch_rows() {
     const std::array<strix::TokenSampler*, 3> greedy_samplers{};
     const auto greedy_mask = sampling_row_mask(rows, emits, greedy_samplers);
     apply_sampled_tokens(greedy_mask, {}, write);
-    expect(greedy_mask == 0U && best == expected, "temperature zero leaves all decisions untouched");
+    expect(greedy_mask.none() && best == expected, "temperature zero leaves all decisions untouched");
 }
 
 strix::serve::SamplingParameters params(double t, std::uint64_t seed, std::uint32_t top_k = 0, double top_p = 1.0,

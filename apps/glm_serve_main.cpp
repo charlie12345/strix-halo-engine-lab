@@ -71,6 +71,7 @@
 #include "strix/dist/communicator_hip.hpp"
 #include "glm_route_levers.hpp"
 #include "strix/glm/engine.hpp"
+#include "strix/serve/cohort_passes.hpp"
 #include "strix/serve/api.hpp"
 #include "strix/serve/prefill_admission.hpp"
 #include "strix/serve/bpe_tokenizer.hpp"
@@ -301,12 +302,12 @@ struct EngineOps {
     }
     std::vector<std::uint32_t> step(std::span<const gs::WireRow> rows) {
         plain_call();
-        ge::Row r[gs::kMaxRows];
+        std::vector<ge::Row> r(rows.size());
         for (std::size_t i = 0; i < rows.size(); ++i) {
             r[i] = ge::Row{rows[i].slot, rows[i].token, rows[i].pos};
             spec.at(rows[i].slot) = {};  // its drafter seed no longer follows the slot's frontier
         }
-        return eng.step(std::span<const ge::Row>(r, rows.size()));
+        return eng.step(r);
     }
     void sample_outputs(gs::Channel& ch, std::uint32_t mask, std::span<const sv::PairSamplingRow> choices,
                         std::span<std::uint32_t> out) {
@@ -1386,6 +1387,7 @@ int main(int argc, char** argv) {
         if (wide_cohort) cohort_route = true;
         const bool batch_mtp_catchup = lane_spec == sv::PairLaneSpec::speculate ||
             strix::glm::pf::aux::enabled("STRIX_GLM_SERVE_G2_BATCH_CATCHUP");
+        const bool wide_targets = wide_cohort && sv::wide_cohort_rows_enabled();
         const auto slot_limit = wide_cohort ? sv::kPairLaneSpecSlots : gs::kMaxRows;
         if (opt.slots == 0 || opt.slots > slot_limit)
             throw std::invalid_argument("--slots must be 1.." + std::to_string(slot_limit));
@@ -1442,6 +1444,10 @@ int main(int argc, char** argv) {
         opt.auto_rows = rd::max_rows_auto(eff);
         // As the CLI: the exchange starts at the fallback and grows once the 8192-row candidate is admitted on both ranks.
         opt.exchange_rows = opt.auto_rows ? rd::kFallbackMaxRows : opt.max_rows;
+        if (wide_targets) {
+            const auto window = lane_spec == sv::PairLaneSpec::speculate ? eff.kmax + 1U : 1U;
+            opt.step_rows = std::max(gs::kMaxRows, sv::cohort_window_rows(opt.slots, window, opt.exchange_rows));
+        }
         // Prefill units (rd::resolve, serving-only): the decode row window is reserved at load, before admission.
         opt.prefill_units = mtp_on && eff.prefill == "gemv" && eff.prefill_units.value == "1";
         const std::string& id = eff.identity.value;
@@ -1575,7 +1581,7 @@ int main(int argc, char** argv) {
         hello.capacity = opt.capacity;
         hello.slots = opt.slots;
         hello.max_rows = opt.max_rows;
-        hello.step_rows = gs::kMaxRows;
+        hello.step_rows = eng.max_step_rows();
         hello.world = opt.world;
         hello.mtp = mtp_on ? 1U : 0U;
         hello.mtp_kmax = eff.kmax;
@@ -1764,6 +1770,7 @@ int main(int argc, char** argv) {
                     sv::device_sampled_windows_candidate(tier) && strix::device_token_sampling_enabled({}));
                 ops.sampling_vocab = ops.cohort_scores.pitch();
             }
+            cc.step_rows = eng.max_step_rows();
             auto local = gs::make_glm_cohort(ops, cc);
             sv::ReplicaOptions replica;
             // commit is rank-local bookkeeping: its engine work (kept rows + drafter catch-up) is settled by the next

@@ -42,7 +42,7 @@ struct CohortProgramPolicy {
     bool capture_output = false;
 
     [[nodiscard]] std::uint32_t width(std::uint32_t lanes, std::uint32_t capacity) const noexcept {
-        return enabled ? serve::forward_graph_width(lanes, std::min(capacity, kStepMaxRows),
+        return enabled ? serve::forward_graph_width(lanes, std::min(capacity, kStepMaskRows),
                                                     widths == CohortWidths::classes) : 0U;
     }
 

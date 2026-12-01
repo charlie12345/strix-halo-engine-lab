@@ -104,7 +104,7 @@ void step_block() {
     CHECK(throws([&] { (void)ex::make_cohort_step(lanes, 2, 6, 4096); }));   // wider than the program
     CHECK(ex::make_cohort_step(lanes, 6, 6, 4096).h.rows == 6U);              // an exact width
     CHECK(throws([&] { (void)ex::make_cohort_step(lanes, 0, 6, 4096); }));   // no width
-    CHECK(throws([&] { (void)ex::make_cohort_step(lanes, 64, 6, 4096); }));  // past the step ABI
+    CHECK(throws([&] { (void)ex::make_cohort_step(lanes, ex::kStepMaxRows + 1U, 6, 4096); }));  // past the step ABI
     CHECK(throws([&] { (void)ex::make_cohort_step(lanes, 4, 5, 4096); }));   // slot 5 outside 5 slots
     CHECK(throws([&] { (void)ex::make_cohort_step(lanes, 4, 6, 100); }));    // position 100 at the context
     const std::vector<ex::CohortLane> shared{{1, 3, 1}, {1, 9, 2}};

@@ -98,7 +98,7 @@ struct ResidentVerifyMetadata {
 [[nodiscard]] constexpr exec::StepBlock linear_verify_step(const LinearVerifyWindow& window,
                                                            std::span<const std::uint32_t> ids) {
     const auto valid = ids.size();
-    if (valid == 0U || valid > window.width || window.width > exec::kStepMaxRows ||
+    if (valid == 0U || valid > window.width || window.width > exec::kStepMaskRows ||
         window.first_position > std::numeric_limits<std::uint32_t>::max() - (valid - 1U))
         throw std::invalid_argument("linear verify window exceeds its width or position room");
     exec::StepBlock step{};

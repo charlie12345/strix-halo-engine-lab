@@ -369,7 +369,7 @@ __global__ void __launch_bounds__(128) conv_commit_kernel(CommitBatch b, std::ui
 __global__ void flip_kernel(std::uint32_t* p) { *p ^= 1u; }
 
 bool valid_window(const GdnDims& d, std::uint32_t rows) {
-    return d.key_dim == 128 && d.value_dim == 128 && d.conv_kernel == 4 && rows > 0 && rows <= kMaxRows;
+    return d.key_dim == 128 && d.value_dim == 128 && d.conv_kernel == 4 && rows > 0 && rows <= kMaxShortRows;
 }
 
 }  // namespace
@@ -418,7 +418,7 @@ using namespace strix::cuda_core;
 
 cudaError_t enqueue(const GdnDims& d, const GdnLayer& layer, const GdnState& state, const GdnWindow& win, const float* z,
                     float* out, float eps, std::uint32_t groups, const GdnSlotTable& t, cudaStream_t stream) {
-    if (d.key_dim != 128 || d.value_dim != 128 || d.conv_kernel != 4 || groups == 0 || groups > kMaxRows || !t.row0) return cudaErrorInvalidValue;
+    if (d.key_dim != 128 || d.value_dim != 128 || d.conv_kernel != 4 || groups == 0 || groups > kMaxShortRows || !t.row0) return cudaErrorInvalidValue;
     const std::uint32_t C = d.conv_channels();
     const float qscale = static_cast<float>(1.0 / std::sqrt(static_cast<double>(d.key_dim)));
     if (auto e = launch_pdl(conv_pre_kernel<false>, dim3(C / 128, groups), dim3(128), stream, layer.conv_w, state.conv, win.raw, win.qkv_c, C,
@@ -442,7 +442,7 @@ CommitBatch pack_layers(const GdnCommitLayer* layers, std::uint32_t n) {
 
 cudaError_t enqueue_commit(const GdnDims& d, const GdnCommitLayer* layers, std::uint32_t n, std::uint32_t groups,
                            const GdnSlotTable& t, const std::uint32_t* accept, bool partial, cudaStream_t stream) {
-    if (n == 0 || n > kMaxGdnLayers || groups == 0 || groups > kMaxRows || !t.row0 || (partial && !accept)) return cudaErrorInvalidValue;
+    if (n == 0 || n > kMaxGdnLayers || groups == 0 || groups > kMaxShortRows || !t.row0 || (partial && !accept)) return cudaErrorInvalidValue;
     const auto b = pack_layers(layers, n);
     const std::uint32_t C = d.conv_channels();
     if (partial) {
@@ -457,7 +457,7 @@ cudaError_t enqueue_commit(const GdnDims& d, const GdnCommitLayer* layers, std::
 
 cudaError_t enqueue_commit(const GdnDims& d, const GdnCommitLayer* layers, std::uint32_t n, std::uint32_t window_rows,
                            std::uint32_t end, std::uint32_t skip, bool replay, std::uint32_t* parity_dev, cudaStream_t stream) {
-    if (n == 0 || n > kMaxGdnLayers || end > window_rows || window_rows > kMaxRows) return cudaErrorInvalidValue;
+    if (n == 0 || n > kMaxGdnLayers || end > window_rows || window_rows > kMaxShortRows) return cudaErrorInvalidValue;
     if (end > 0 && (skip >> (end - 1) & 1u)) return cudaErrorInvalidValue;  // the path's last row is never skipped
     if (end == 0) return cudaSuccess;
     if (end < 32) skip &= (1u << end) - 1u;

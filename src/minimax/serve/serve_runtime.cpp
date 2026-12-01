@@ -14,6 +14,7 @@
 #include "minimax/xfer/minimax_xfer.hpp"
 #include "minimax/pfx/pf_startup.hpp"
 #include "strix/minimax/session_startup.hpp"
+#include "strix/serve/cohort_passes.hpp"
 #include "strix/serve/startup_phases.hpp"
 #include "strix/serve/cohort_session_cli.hpp"
 #include <csignal>
@@ -53,7 +54,7 @@ struct CohortNative {
     std::uint32_t slots() const { return run.eng.slots(); }
     bool drafter() const { return run.dd != nullptr; }
     void set_taps(bool on) { run.eng.set_taps(on); }
-    void retire(std::uint32_t mask) { run.retire_contexts(mask); }
+    void retire(std::uint64_t mask) { run.retire_contexts(mask); }
     std::uint32_t prefill(std::uint32_t slot, std::span<const std::uint32_t> tokens, std::uint64_t pos0, bool context) {
         // pos0 != 0: the slot's retained prefix (the decoder's restore, aligned to prefill_reuse_rows; the runner checks it
         // against the rows the slot's last prefill wrote)
@@ -77,7 +78,7 @@ struct CohortNative {
         const auto next = run.prefill_slots(members, generation0);
         std::copy(next.begin(), next.end(), firsts.begin());
     }
-    std::vector<std::uint32_t> step(std::span<const mm::Row> rows, std::uint32_t append) {
+    std::vector<std::uint32_t> step(std::span<const mm::Row> rows, std::uint64_t append) {
         auto next = run.step(rows, append);
         if (append != 0U) Runner::synchronize();  // as the private lead's step plan: appends complete before the next call
         return next;
@@ -223,11 +224,16 @@ public:
             cli.capacity = opt.capacity; cli.slots = opt.slots;
             deployment_plan = std::make_shared<const strix::deploy::Plan>(std::move(plan));
         }
+        if (wide_cohort && sv::wide_cohort_rows_enabled()) {
+            const auto window = lane_spec == sv::PairLaneSpec::speculate ? cohort::kStepRows : 1U;
+            opt.step_rows = std::max(cohort::kStepRows, sv::cohort_window_rows(opt.slots, window, opt.max_rows));
+        }
         strix::dist::Group group;
         group.transport_capabilities = capabilities;
         group.rank = opt.rank;
         group.world = 2;
         group.plan = 0x4d4d5331ULL;  // "MMS1"
+        if (opt.step_rows > cohort::kStepRows) group.plan ^= std::uint64_t{opt.step_rows} << 32U;
         if (deployment_plan) group.plan ^= std::stoull(deployment_plan->hash(),nullptr,16);
         const std::size_t max_bytes = std::max<std::size_t>(std::size_t{opt.max_rows} * 6144, 256 * 782 * 128) * sizeof(float);
         // exchange module for the decode steps (default on, STRIX_MM_XFER=off disables)
@@ -236,7 +242,7 @@ public:
         if (xfer_mode != md::DecodeExchange::off) {
             strix::minimax::xfer::Options xo;
             xo.rank = opt.rank;
-            xo.capacity = strix::minimax::xfer::MmSchedule::row_bytes(8);
+            xo.capacity = strix::minimax::xfer::MmSchedule::row_bytes(opt.step_rows);
             xo.stream = nullptr;
             xo.from_env();
             exchanger = std::make_unique<strix::minimax::xfer::Exchanger>(std::make_unique<Borrowed>(*transport), xo);
@@ -272,6 +278,14 @@ public:
         }
         const auto lr = eng.load();
         phases.mark("weights");
+        auto target_rows = eng.max_step_rows();
+        if (opt.step_rows > cohort::kStepRows) {
+            std::uint32_t peer_rows = 0;
+            eng.exchange_bytes(&target_rows, &peer_rows, sizeof(peer_rows));
+            if (peer_rows < cohort::kStepRows || peer_rows > opt.step_rows)
+                throw std::runtime_error("MiniMax pair: invalid target row capacity");
+            target_rows = std::min(target_rows, peer_rows);
+        }
         slot_draft = !wide_cohort && strix::envcfg::flag("STRIX_MM_SERVE_SLOT_DRAFT", false, strix::EnvFlagMatch::exact) &&
                      !strix::envcfg::flag("STRIX_MM_BASELINE", false, strix::EnvFlagMatch::exact) &&
                      !strix::envcfg::flag("STRIX_BASELINE", false, strix::EnvFlagMatch::exact);
@@ -447,12 +461,13 @@ public:
             cohort_options.capacity = eng.capacity();
             cohort_options.sampling = shared.sampling && (!wide_cohort || eng.slots() <= cohort::kStepRows);
             cohort_options.lane_spec = lane_spec;
+            cohort_options.step_rows = target_rows;
             cohort_options.drafter_inflight = drafter == nullptr || dspark_mode == ds::Mode::off || lane_spec == sv::PairLaneSpec::plain ? 0U :
                 dspark_mode == ds::Mode::automatic && !slot_draft && !wide_cohort ? std::min<std::uint32_t>(dspark_inflight, 1U) : dspark_inflight;
             if (wide_cohort)
                 std::printf("rank %u: MiniMax lane-spec=%s round-rows=%u verify-pass-rows=%u\n", opt.rank,
-                            sv::pair_lane_spec_name(lane_spec), sv::pair_round_rows(lane_spec, eng.slots(), cohort::kStepRows),
-                            cohort::kStepRows);
+                            sv::pair_lane_spec_name(lane_spec), sv::pair_round_rows(lane_spec, eng.slots(), cohort_options.step_rows),
+                            cohort_options.step_rows);
             cohort_options.taps_always = dspark_on;
             std::printf("rank %u: MiniMax serve: cohort route (shared multi-request decoder, %u lanes, sampling %s, "
                         "dspark %s, drafter contexts <= %u live)\n", opt.rank, eng.slots(),
@@ -559,7 +574,7 @@ public:
                     };
                 }
             }
-            auto cohort_config = cohort::config(eng.capacity(), true, eng.slots(), lane_spec);
+            auto cohort_config = cohort::config(eng.capacity(), true, eng.slots(), lane_spec, cohort_options.step_rows);
             const char* lookup_windows = lookup("STRIX_MM_LOOKUP");  // =0 drops the lookup windows, as on the Lead
             cohort_config.context_draft = lane_spec != sv::PairLaneSpec::plain &&
                 (lookup_windows == nullptr || std::strcmp(lookup_windows, "0") != 0);

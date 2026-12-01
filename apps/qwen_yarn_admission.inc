@@ -137,6 +137,8 @@ inline constexpr std::array yarn_environment_rules{
     YarnEnvironmentRule{"STRIX_Q6P", YarnEnvironmentClass::nonrotary, "0|1"},
     // Load-time Q6P32 copies of dense decode weights: weight values only, no rotation.
     YarnEnvironmentRule{"STRIX_QWEN_DECODE_Q6P", YarnEnvironmentClass::nonrotary, "0|1"},
+    YarnEnvironmentRule{"STRIX_QWEN_DECODE_Q4", YarnEnvironmentClass::off_switch, "0"},
+    YarnEnvironmentRule{"STRIX_QWEN_DECODE_Q4_TAP_DIR", YarnEnvironmentClass::refused, ""},
     YarnEnvironmentRule{"STRIX_QSA_DECODE_SELECT", YarnEnvironmentClass::nonrotary, ""},
     YarnEnvironmentRule{"STRIX_QSA_DECODE_FUSED_MAXIMA", YarnEnvironmentClass::nonrotary, ""},
     YarnEnvironmentRule{"STRIX_QSA_DECODE_ATTN_V2", YarnEnvironmentClass::nonrotary, ""},

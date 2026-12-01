@@ -50,6 +50,7 @@ struct Resolution {
     std::vector<Entry> entries;
     ::strix::profile::turbo::Weights weights{};  // weight toggle (native outside turbo)
     ::strix::onfly_i4::Resolved onfly{};
+    std::string decode_q4_pack_identity{};
     bool is_turbo() const { return profile == Name::turbo; }
     std::string versioned() const { return is_turbo() ? std::string(kTurboVersion) : std::string(name(profile)); }
     // Effective lever values (not how they were set), as in the shared strix::profile::Resolution::fingerprint().
@@ -57,7 +58,9 @@ struct Resolution {
         auto h = ::strix::host_fnv::field(::strix::host_fnv::offset64, versioned());
         h = ::strix::host_fnv::field(h, qualification());
         h = ::strix::host_fnv::field(h, weights.identity());
+        if (!decode_q4_pack_identity.empty()) h = ::strix::host_fnv::field(h, decode_q4_pack_identity);
         for (const auto& entry : entries) {
+            if (entry.lever->omit_builtin_ladder && entry.value == entry.lever->builtin) continue;
             h = ::strix::host_fnv::field(h, entry.lever->name);
             h = ::strix::host_fnv::field(h, entry.value);
         }
@@ -166,6 +169,7 @@ struct Inputs {
     bool preset = false;
     // Load-time decode copies are selected against the plain decode workload.
     std::optional<::strix::profile::Regime> decode_regime{};
+    std::optional<::strix::profile::Regime> decode_q4_regime{};
 };
 // CUDA engine (sm_120): onfly 4-bit = NVFP4 images of the dense Q8_0 roles (src/cuda/qwen_prefill_driver.cu
 // convert_onfly, shared core strix/cuda/core/nvfp4_a8.hpp); converted packs need the owner's OK (pending).
@@ -211,6 +215,8 @@ inline Resolution resolve(Name profile, const Inputs& inputs = {}, std::span<con
     namespace shared = ::strix::profile;
     const auto decode = inputs.decode_regime ? shared::measured_receipt_regime(*inputs.decode_regime, inputs.env)
                                             : shared::Regime{};
+    const auto decode_q4 = inputs.decode_q4_regime ? shared::measured_receipt_regime(*inputs.decode_q4_regime, inputs.env)
+                                                  : shared::Regime{};
     out.entries = shared::resolve_switches(rows, profile, regime, allow_pending, inputs.ladder, registered,
         admit_of, [&](const Lever& lever) -> std::optional<shared::SwitchSetting> {
             if (const auto* cli = shared::last_setting(inputs.cli, lever.name))
@@ -221,6 +227,7 @@ inline Resolution resolve(Name profile, const Inputs& inputs = {}, std::span<con
         }, {.omit_unselected = true, .keep_cli_provenance = true, .refuse_unrunnable_explicit = true,
             .admit_builtin_column = true},
         [&](const Lever& lever, const shared::Regime& fallback) -> const shared::Regime& {
+            if (inputs.decode_q4_regime && lever.name == "decode_q4") return decode_q4;
             return inputs.decode_regime && lever.name == "decode_q6p" ? decode : fallback;
         });
     return out;

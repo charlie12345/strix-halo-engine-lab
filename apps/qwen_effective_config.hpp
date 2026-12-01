@@ -608,6 +608,24 @@ inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request
        strix::onfly_i4::Source::native, result.options.product_profile.weights.pack);
     result.options.product_profile.onfly = result.options.turbo;
     validate_onfly_i4_routes(result.options);
+    auto& o = result.options;
+    if (const auto* row = o.product_profile.find("decode_q4"); row && row->value == "1") {
+        if (!o.product_profile.is_turbo() || !exact_defaults || !qwen_decode_q4_cli(o) ||
+            !o.turbo.converted() || !o.qwen_decode_q6p)
+            throw std::invalid_argument("decode_q4 requires the TURBO Q6P32 and converted GDN copies on native eager C1 CLI");
+        const auto pack = qwen_decode_q4_sidecar(o.model_path);
+        if (!std::filesystem::is_regular_file(pack)) throw std::invalid_argument("decode Q4 pack is missing: " + pack.string());
+        o.qwen_decode_q4_pack = pack.string();
+        if (o.product_profile.decode_q4_pack_identity.empty())
+            o.product_profile.decode_q4_pack_identity = model_content_identity_hex(pack_content_identity(pack));
+        result.environment[std::string(strix::profile::turbo::kCacheNamespaceEnv)] = o.product_profile.cache_namespace();
+    }
+    if (const auto it = request.environment.find("STRIX_QWEN_DECODE_Q4_TAP_DIR");
+        it != request.environment.end() && !it->second.empty()) {
+        if (!qwen_decode_q4_cli(o) || o.mtp.enabled || o.qwen_decode_q6p || o.turbo.active() || !o.qwen_decode_q4_pack.empty())
+            throw std::invalid_argument("decode Q4 calibration needs native Q8_0 and eager single-request serial decode");
+        o.qwen_decode_q4_tap = it->second;
+    }
     if (result.options.eager_code_load && !result.environment.contains("HIP_ENABLE_DEFERRED_LOADING"))
         result.environment["HIP_ENABLE_DEFERRED_LOADING"] = "0";
     result.prefill_option_mask = resolve_prefill_options([&](const char* name) -> const char* {

@@ -44,6 +44,7 @@
 #include "strix/hip_q6p_pack.hpp"
 #include "strix/hip_qwen_router_bf16.hpp"
 #include "strix/hip_qwen_onfly_i4.hpp"
+#include "strix/hip_lowbit_iu4_copies.hpp"
 #include "strix/hip_onfly_q6p.hpp"
 #include <map>
 #include "strix/qwen_router_bf16.hpp"
@@ -2711,7 +2712,11 @@ static int run_decode_entry(
     }
     // FAST decode dense weights (row decode_q6p): load-time Q6P32 copies of the Q8_0 dense decode projections and the head,
     // admitted against shared storage like the router copy, registered before any kernel plan. Prefill keeps Q8_0.
-    const strix::OnflyQ6pSelect q6p_select = options.qwen_decode_q6p ? &strix::qwen_onfly_q6p_candidate : nullptr;
+    const strix::OnflyQ6pSelect q6p_select = !options.qwen_decode_q4_pack.empty() ?
+        +[](const strix::ManifestTensor& tensor) noexcept {
+            return strix::qwen_onfly_q6p_candidate(tensor) || (strix::onfly_q6p_shape(tensor) &&
+                tensor.dimensions[0] == 320U && tensor.dimensions[1] == 10240U && strix::qwen_decode_q4_hc_up(tensor.name));
+        } : options.qwen_decode_q6p ? &strix::qwen_onfly_q6p_candidate : nullptr;
     if (const auto q6p_plan = strix::plan_onfly_q6p(manifest, q6p_select); q6p_plan.device_bytes) {
         (void)strix::plan_uma_reservation_growth(shared_model_inventory, q6p_plan.device_bytes, q6p_plan.setup_host_bytes,
             {options.model_retained_budget, options.model_setup_peak_budget});
@@ -2735,17 +2740,48 @@ static int run_decode_entry(
                   << onfly_q6p_owner->skipped << " already registered)\n";
     }
     // TURBO+ onfly INT4 g64 copies of the dense decode projections (--turbo-weights onfly): after the router copy, before any kernel plan.
+    auto decode_q4_pack = options.qwen_decode_q4_pack.empty() ? nullptr :
+        strix::lowbit_iu4::open_converted_pack(options.qwen_decode_q4_pack, options.model_path);
+    std::string decode_q4_sha;
+    if (decode_q4_pack) {
+        decode_q4_sha = strix::model_content_identity_hex(strix::pack_content_identity(options.qwen_decode_q4_pack));
+        if (decode_q4_sha != options.product_profile.decode_q4_pack_identity)
+            throw std::invalid_argument("decode Q4 pack changed after profile resolution");
+        const auto plan = strix::plan_qwen_decode_q4(manifest, options.turbo, *decode_q4_pack);
+        (void)strix::plan_uma_reservation_growth(shared_model_inventory, plan.device_bytes, plan.staging_bytes,
+            {options.model_retained_budget, options.model_setup_peak_budget});
+        strix::decode_cli::PrefillCapabilities caps;
+        const auto free = strix::decode_cli::observe_prefill_memory(caps);
+        if ((free.available && plan.device_bytes + plan.staging_bytes > *free.available) ||
+            (free.gtt_limit && free.gtt_used && (*free.gtt_used > *free.gtt_limit ||
+                plan.device_bytes > *free.gtt_limit - *free.gtt_used)))
+            throw std::runtime_error("decode Q4 copies exceed available UMA/GTT");
+    }
     const auto onfly_i4_owner = strix::load_hip_qwen_onfly_i4(manifest, model_residency.binding(), options.turbo,
-                                                                options.model_path);
+        options.model_path, decode_q4_pack.get(), options.qwen_decode_q4_tap);
     if (options.turbo.active()) {
         const auto inventory = onfly_i4_owner->owner_inventory(onfly_i4_owner);
         auto views = shared_model_inventory.pinned_views;
         views.insert(views.end(), inventory.pinned_views.begin(), inventory.pinned_views.end());
         shared_model_inventory = strix::build_uma_owner_inventory(views);
         optimization_profile_receipt += onfly_i4_owner->receipt_json();
-        std::cerr << "turbo-weights onfly " << onfly_i4_owner->resolved.identity() << ": " << onfly_i4_owner->copies.size() << " tensors, "
-                  << onfly_i4_owner->source_bytes << " Q8_0 bytes -> " << onfly_i4_owner->copy_bytes << " INT4 bytes in "
+        const auto extra = onfly_i4_owner->decode_q4_dense + onfly_i4_owner->decode_q4_head + onfly_i4_owner->decode_q4_hc;
+        std::cerr << "turbo-weights onfly " << onfly_i4_owner->resolved.identity() << ": " << onfly_i4_owner->copies.size() - extra << " tensors, "
+                  << onfly_i4_owner->source_bytes - onfly_i4_owner->decode_q4_source_bytes << " Q8_0 bytes -> "
+                  << onfly_i4_owner->copy_bytes - onfly_i4_owner->decode_q4_bytes << " INT4 bytes in "
                   << onfly_i4_owner->convert_seconds << " s (" << strix::onfly_i4::groups_text(options.turbo.groups) << ")\n";
+    }
+    if (decode_q4_pack) {
+        if (const auto status = decode_q4_pack->pack.verify_identity(); !status)
+            throw std::invalid_argument("decode Q4 pack changed during upload: " + status.detail);
+        const auto& q4 = *onfly_i4_owner;
+        const std::string fields = "\"pack_sha256\":\"" + decode_q4_sha + "\",\"dense\":" +
+            std::to_string(q4.decode_q4_dense) + ",\"head\":" + std::to_string(q4.decode_q4_head) +
+            ",\"hc_down\":" + std::to_string(q4.decode_q4_hc) + ",\"device_bytes\":" + std::to_string(q4.decode_q4_bytes) +
+            ",\"source_bytes\":" + std::to_string(q4.decode_q4_source_bytes);
+        optimization_profile_receipt += "  \"qwen_decode_q4\":{" + fields + "},\n";
+        std::cerr << "decode Q4 copies: {" << fields << "}\n";
+        decode_q4_pack.reset();
     }
     if (strix::envcfg::flag("STRIX_MTP_WEIGHT_LOG", false)) {
         // The family adapter supplies tensor names; registry ownership and the
@@ -2764,11 +2800,10 @@ static int run_decode_entry(
             std::string form = "native";
             if (const auto* packed = strix::q6p::find(address))
                 form = packed->kind == strix::q6p::Kind::bf16 ? "bf16-copy" : "q6p32-copy";
-            const bool copy = std::any_of(onfly_i4_owner->copies.begin(), onfly_i4_owner->copies.end(),
-                [&](const auto& c) { return c.original == address; });
-            if (copy && tensor.dimensions.size() == 2U) {
-                const auto g = tensor.dimensions[0] / 64U;
-                form = g == 32U || g == 40U || g == 64U || g == 96U ? options.turbo.identity() : "native-unused-i4-copy";
+            if (const auto copy = strix::q6p::iu4::find(address)) {
+                form = copy->count_decode_dispatch ? "decode-q4-g64-mixed-v1" : options.turbo.identity();
+            } else if (strix::q6p::iu4::find(address, strix::q6p::iu4::Layout::q4_g64)) {
+                form = "decode-q4-g64-mixed-v1";
             }
             const std::string key = name + " ggml=" + std::to_string(tensor.ggml_type) + " effective=" + form;
             auto& total = groups[key]; ++total.first; total.second += tensor.byte_size;

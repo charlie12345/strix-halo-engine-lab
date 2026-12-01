@@ -14,6 +14,12 @@
 #include <vector>
 
 namespace strix {
+namespace lowbit_iu4 { struct ConvertedPack; }
+struct QwenDecodeQ4Plan {
+    std::uint64_t device_bytes = 0, staging_bytes = 0;
+};
+[[nodiscard]] QwenDecodeQ4Plan plan_qwen_decode_q4(const ModelManifest&, const onfly_i4::Resolved&,
+    const lowbit_iu4::ConvertedPack&);
 class HipQwenOnflyI4 {
 public:
     struct Copy {
@@ -24,6 +30,8 @@ public:
     };
     std::vector<Copy> copies;
     std::uint64_t copy_bytes = 0, source_bytes = 0, skipped = 0;
+    std::uint64_t decode_q4_dense = 0, decode_q4_head = 0, decode_q4_hc = 0;
+    std::uint64_t decode_q4_bytes = 0, decode_q4_source_bytes = 0;
     std::uint64_t kept_q8 = 0;                         // converted: candidates the pack does not hold (stay Q8_0)
     std::array<std::uint8_t, 32> pack_identity{};      // converted: the pack's identity (SHA-256 of header and payloads)
     std::array<std::uint64_t, 4> group_tensors{}, group_copy_bytes{};  // indexed by log2(Group)
@@ -38,5 +46,6 @@ public:
 };
 // model_path: the GGUF file the binding maps (needed by a converted pack: checkpoint identity and source index).
 [[nodiscard]] std::shared_ptr<const HipQwenOnflyI4> load_hip_qwen_onfly_i4(
-    const ModelManifest&, const ModelRuntimeBinding&, const onfly_i4::Resolved&, const std::string& model_path = {});
+    const ModelManifest&, const ModelRuntimeBinding&, const onfly_i4::Resolved&, const std::string& model_path = {},
+    const lowbit_iu4::ConvertedPack* decode_q4 = nullptr, const std::string& decode_q4_tap = {});
 } // namespace strix

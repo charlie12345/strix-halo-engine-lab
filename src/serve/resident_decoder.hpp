@@ -3809,11 +3809,12 @@ private:
         const auto submission = exec::fill_cohort_window_table(speculative_round_table_, mixed_windows_, ids,
             static_cast<unsigned>(slots_.size()), cohort_context_);
         const auto rows = static_cast<unsigned>(ids.size());
+        const auto tape_base = records ? reinterpret_cast<std::uintptr_t>(groups_[taped].state->convolution_tape_data()) : 0U;
         const auto enqueue_target = [&](const exec::CohortTableRow* table) {
             auto lane_view = cohort_lanes(lanes.front().slot, width, table);
             if (records) {
                 lane_view.tape_group = taped;
-                lane_view.tape_base = reinterpret_cast<std::uintptr_t>(groups_[taped].state->convolution_tape_data());
+                lane_view.tape_base = tape_base;
             }
             backend_.programs().with_speculative_round_lanes(lane_view, [&] { forward(table); });
         };
@@ -3846,7 +3847,8 @@ private:
         bool submit_preview = false;
         if (resident && rows == width && repair_tapes && native_reply &&
             tail.resident_inputs().next_lanes == lanes.size() && reserve_mixed_preview(lanes)) {
-            submit_preview = mixed_preview_->record(key, mixed_greedy_prefix_->host_batch(), [&] {
+            const SpeculativeTargetPreview::Binding preview_binding{key, lanes.size(), lanes.front().slot, tape_base};
+            submit_preview = mixed_preview_->record(preview_binding, mixed_greedy_prefix_->host_batch(), [&] {
                 enqueue_target(mixed_preview_->table());
                 output(nullptr, true, false);
                 mixed_preview_->enqueue_reply(greedy_.device_picks(), backend_.resident_verify_flags(), rows, lanes.size());

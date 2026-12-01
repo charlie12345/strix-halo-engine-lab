@@ -4,6 +4,7 @@
 #include "strix/serve/forward_graphs.hpp"
 
 #include <algorithm>
+#include <cstdint>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -61,6 +62,14 @@ public:
         std::span<float> history;
     };
 
+    struct Binding {
+        exec::CohortProgramKey program;
+        std::size_t lanes;
+        unsigned first_slot;
+        std::uintptr_t tape;
+        bool operator==(const Binding&) const = default;
+    };
+
     SpeculativeTargetPreview(Stream stream, unsigned capacity)
         : stream_(stream), table_(capacity), reply_(1U + std::size_t{3U} * capacity),
           host_(reply_.span().size()), host_batch_(1U), batch_(1U) {
@@ -99,9 +108,9 @@ public:
     }
 
     template <class Work>
-    bool record(const exec::CohortProgramKey& key, const core::GreedyPrefixPass& batch, Work work) {
-        if (key_ != key) {
-            key_ = key;
+    bool record(const Binding& binding, const core::GreedyPrefixPass& batch, Work work) {
+        if (binding_ != binding) {
+            binding_ = binding;
             bool recording = false;
             if (!graph_.record(stream_, recording, work)) {
 #if defined(__HIPCC__)
@@ -225,7 +234,7 @@ private:
     std::unique_ptr<device::native::Buffer<float>> backup_;
     std::vector<std::size_t> offsets_;
     std::vector<Row> rows_;
-    std::optional<exec::CohortProgramKey> key_;
+    std::optional<Binding> binding_;
     ForwardGraph graph_;
     bool pending_ = false;
 };

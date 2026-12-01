@@ -50,6 +50,7 @@ struct StepLimits {
     double decode_round_ms = 0.0;
     std::uint64_t short_first_rows = 2048;          // 0 = oldest prompt first, no overtaking (an ineligible oldest lane blocks)
     PromptOrder prompt_order = PromptOrder::short_class;
+    std::uint32_t prompt_row_budget = 0;            // co_forward: sum of prompt rows (0 = all remaining rows)
     double prompt_row_ms = 0.0;                     // prior cost of one prompt row; the observed cost replaces it
 };
 

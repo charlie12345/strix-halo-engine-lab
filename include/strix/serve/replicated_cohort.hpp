@@ -145,6 +145,9 @@ public:
     void prefill_group(std::span<const CohortPrompt> members) override;
     // Prompt rows inside the decode forward: the limits are rank 0's backend's; the mixed forward runs on both ranks.
     [[nodiscard]] ForwardPromptRows forward_prompt_rows() const override;
+    [[nodiscard]] bool co_forward_prompt_eligible(const CohortPrefillScope& scope) const override {
+        return local_.co_forward_prompt_eligible(scope);
+    }
     void verify_with_prompts(std::span<const CohortPrompt> prompts, std::span<const CohortGroup> groups,
                              std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top) override;
     [[nodiscard]] bool prefill_emits_first() const override;

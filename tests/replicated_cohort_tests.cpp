@@ -293,6 +293,7 @@ public:
         for (const auto& m : prompts) {
             if (m.first) ctx_.at(m.lane).clear();
             ctx_.at(m.lane).insert(ctx_[m.lane].end(), m.tokens.begin(), m.tokens.end());
+            if (forward_limits.co_forward_rows != 0U) rec += m.final ? "end/" : "piece/";
             rec += std::to_string(m.lane) + (m.first ? "f:" : ":") + join(m.tokens) + ';';
         }
         log.push_back(rec);
@@ -833,12 +834,13 @@ void run_lane_home(bool local_ops) {
 
 // Prompt rows inside the decode forward replicate as ONE call per forward: rank 1 appends the same pieces and runs
 // the same verify rows; ids == solo, and the prompts that arrive while lanes decode take no prefill call.
-void run_forward_prompts(bool local_ops) {
-    const std::string name = std::string("forward prompts (") + (local_ops ? "local" : "sent") + ")";
+void run_forward_prompts(bool local_ops, bool chunked = false) {
+    const std::string name = std::string(chunked ? "chunked prompts (" : "forward prompts (") +
+                             (local_ops ? "local" : "sent") + ")";
     const std::uint32_t vocab = 23, lanes = 4, rows = 8;
     Pair link;
     FakeBackend be0(lanes, rows, vocab), be1(lanes, rows, vocab);
-    be0.forward_limits = be1.forward_limits = ForwardPromptRows{4U, 3U, 1U, 64U};
+    be0.forward_limits = be1.forward_limits = ForwardPromptRows{4U, 3U, 1U, 64U, chunked ? rows : 0U};
     ReplicaOptions options;
     options.local_ops = local_ops;
     options.frame_words = 5;
@@ -869,7 +871,13 @@ void run_forward_prompts(bool local_ops) {
         check(it != reqs.end() && r.error.empty() && r.ids == solo(*it, vocab), name + ": ids == solo for " + std::to_string(r.id));
     }
     check(be0.mixed > 0 && be0.mixed == be1.mixed, name + ": mixed forwards ran on both ranks");
-    check(be0.prefills == prefills_before, name + ": no prefill call for prompts that arrived while a lane decoded");
+    if (chunked) {
+        check(std::ranges::any_of(be0.log, [](const auto& line) { return line.find("piece/") != std::string::npos; }) &&
+              std::ranges::any_of(be0.log, [](const auto& line) { return line.find("end/") != std::string::npos; }),
+              name + ": both intermediate and final pieces crossed the wire");
+    } else {
+        check(be0.prefills == prefills_before, name + ": no prefill call for prompts that arrived while a lane decoded");
+    }
     check(be0.log == be1.log, name + ": rank 1 made exactly rank 0's backend calls");
     check(be0.state() == be1.state(), name + ": per-lane state equal on both ranks");
 }
@@ -1528,6 +1536,8 @@ int main() {
     run_hooks(false, false);
     run_forward_prompts(true);
     run_forward_prompts(false);
+    run_forward_prompts(true, true);
+    run_forward_prompts(false, true);
     run_hooks(true, true);
     run_hooks(false, true);
 #ifdef STRIX_TEST_LANE_HOME

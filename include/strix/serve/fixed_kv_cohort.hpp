@@ -317,34 +317,72 @@ public:
         else return rows;
     }
 
+    [[nodiscard]] ForwardPromptRows forward_prompt_rows() const override {
+        if constexpr (kCoForward) {
+            if (emits_first_ && lanes_ > 1U) return decoder_->co_forward_limits();
+        }
+        return {};
+    }
+
+    [[nodiscard]] bool co_forward_prompt_eligible(const CohortPrefillScope& scope) const override {
+        if constexpr (kCoForward) return decoder_->co_forward_prompt_eligible(scope);
+        return false;
+    }
+
+    // This binding runs only certain decode rows. The packed append commits every slot
+    // together, just as decode_slots commits its guaranteed rows in a plain round.
+    void verify_with_prompts(std::span<const CohortPrompt> prompts, std::span<const CohortGroup> groups,
+                             std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top) override {
+        if constexpr (kCoForward) {
+            const auto limits = forward_prompt_rows();
+            if (limits.enabled() && !prompts.empty()) {
+                before_work();
+                validate_decode_groups(groups, tokens, top);
+                std::size_t rows = 0;
+                for (const auto& member : prompts) {
+                    if (member.lane >= lanes_ || active_slots_[member.lane] != 0U || member.tokens.empty() ||
+                        member.tokens.size() > limits.piece(member.first) || member.tokens.size() > limits.rows - rows)
+                        throw std::invalid_argument("fixed KV cohort: invalid co-forward prompt group");
+                    active_slots_[member.lane] = 1U;
+                    rows += member.tokens.size();
+                    if (member.final) group_lanes_.push_back(member.lane);
+                }
+                if (rows + tokens.size() > limits.co_forward_rows ||
+                    (limits.members != 0U && prompts.size() + groups.size() > limits.members))
+                    throw std::invalid_argument("fixed KV cohort: co-forward exceeds its capacity");
+                for (const auto& group : groups) {
+                    if (group.rows != 1U) throw std::invalid_argument("fixed KV cohort: co-forward requires certain rows");
+                    window_.push_back(group.lane);
+                    groups_.push_back(kOneRow);
+                }
+                group_tops_.resize(group_lanes_.size());
+                auto lease = lease_co_forward(rows + tokens.size());
+                try {
+                    decoder_->forward_slots_with_prompts(prompts, groups, tokens, group_tops_, top);
+                    if (lease) lease->complete();
+                } catch (...) {
+                    withdraw();
+                    throw;
+                }
+                for (const auto& member : prompts)
+                    if (member.first) generations_[member.lane] = {};
+                co_forward_scores_ = static_cast<std::uint32_t>(group_lanes_.size());
+                verify_work_.physical_rows = static_cast<std::uint32_t>(rows + tokens.size());
+                verify_work_.max_pass_rows = verify_work_.physical_rows;
+                verify_work_.passes = verify_work_.eager = 1U;
+                verify_pending_ = !groups.empty();
+                return;
+            }
+        }
+        CohortBackend::verify_with_prompts(prompts, groups, tokens, top);
+    }
+
     void verify(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
                 std::span<std::uint32_t> top) override {
         require_prefill_idle();
         discard_staged();
         withdraw();
-        if (tokens.size() != top.size() || tokens.size() > round_rows_)
-            throw std::invalid_argument("fixed KV cohort: invalid verify row extent");
-        std::ranges::fill(active_slots_, typename decltype(active_slots_)::value_type{0});
-        std::size_t row_offset = 0;
-        for (const auto& group : groups) {
-            if (group.lane >= lanes_ || active_slots_[group.lane] != 0U ||
-                group.rows == 0U || group.rows > tokens.size() - row_offset)
-                throw std::invalid_argument("fixed KV cohort: invalid verify slot or window");
-            active_slots_[group.lane] = 1U;
-            if (group.generation != 0U) {
-                auto& slot = generations_[group.lane];
-                if (group.offset != row_offset || group.position >= context_ ||
-                    group.rows > context_ - group.position || group.generation < slot.latest ||
-                    (slot.live && slot.latest != group.generation) ||
-                    (!slot.live && slot.latest == group.generation))
-                    throw std::invalid_argument("fixed KV cohort: stale generation or invalid window metadata");
-            }
-            row_offset += group.rows;
-        }
-        if (row_offset != tokens.size())
-            throw std::invalid_argument("fixed KV cohort: verify tokens do not match the groups");
-        for (const auto& group : groups)
-            if (group.generation != 0U) generations_[group.lane] = {group.generation, true};
+        validate_decode_groups(groups, tokens, top);
         if constexpr (kMixed) {
             // A lone window (one group) keeps the decoder's window path when it has one (its window programs); any
             // verify of several lanes with a window takes the mixed pass.
@@ -833,6 +871,13 @@ private:
     static constexpr bool kPlainPrefill = requires(Decoder& decoder, std::span<const std::uint32_t> tokens) {
         decoder.prefill_slot(std::uint32_t{}, tokens, bool{});
     };
+    static constexpr bool kCoForward = requires(Decoder& decoder, const Decoder& view, const CohortPrefillScope& scope,
+                                                 std::span<const CohortPrompt> prompts, std::span<const CohortGroup> groups,
+                                                 std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top) {
+        { view.co_forward_limits() } -> std::same_as<ForwardPromptRows>;
+        { view.co_forward_prompt_eligible(scope) } -> std::same_as<bool>;
+        decoder.forward_slots_with_prompts(prompts, groups, tokens, top, top);
+    };
     static constexpr bool kPrefillArena = requires(Decoder& decoder, std::size_t tokens) {
         { decoder.prefill_scratch_capacity() } -> std::convertible_to<std::size_t>;
         { decoder.prefill_scratch_rows(tokens) } -> std::convertible_to<std::size_t>;
@@ -920,6 +965,16 @@ private:
         } else return std::nullopt;
     }
 
+    [[nodiscard]] std::optional<session::PrefillArena::Lease> lease_co_forward(std::size_t rows) {
+        if constexpr (kPrefillArena) {
+            auto members = std::views::iota(0U, lanes_) | std::views::filter([this](std::uint32_t lane) {
+                return active_slots_[lane] != 0U;
+            });
+            return lease_prefill_rows(members, rows);
+        }
+        return std::nullopt;
+    }
+
     void require_prefill_idle() {
         if (prefill_arena_ && !prefill_arena_->available())
             throw std::runtime_error("fixed KV cohort: prefill scratch still in flight");
@@ -933,12 +988,43 @@ private:
         withdraw();
     }
 
+    void validate_decode_groups(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
+                                std::span<std::uint32_t> top) {
+        if (tokens.size() != top.size() || tokens.size() > round_rows_)
+            throw std::invalid_argument("fixed KV cohort: invalid verify row extent");
+        std::ranges::fill(active_slots_, typename decltype(active_slots_)::value_type{0});
+        std::size_t row_offset = 0;
+        for (const auto& group : groups) {
+            if (group.lane >= lanes_ || active_slots_[group.lane] != 0U ||
+                group.rows == 0U || group.rows > tokens.size() - row_offset)
+                throw std::invalid_argument("fixed KV cohort: invalid verify slot or window");
+            active_slots_[group.lane] = 1U;
+            if (group.generation != 0U) {
+                auto& slot = generations_[group.lane];
+                if (group.offset != row_offset || group.position >= context_ ||
+                    group.rows > context_ - group.position || group.generation < slot.latest ||
+                    (slot.live && slot.latest != group.generation) ||
+                    (!slot.live && slot.latest == group.generation))
+                    throw std::invalid_argument("fixed KV cohort: stale generation or invalid window metadata");
+            }
+            row_offset += group.rows;
+        }
+        if (row_offset != tokens.size())
+            throw std::invalid_argument("fixed KV cohort: verify tokens do not match the groups");
+        for (const auto& group : groups)
+            if (group.generation != 0U) generations_[group.lane] = {group.generation, true};
+    }
+
     // The score row of `lane` that read_slot_logits / sample_slot_row serve: the emits-first prefill's row 0, else the
     // lane's row of the pending one-row window.
     [[nodiscard]] std::uint32_t final_row(std::uint32_t lane) const {
         if (lane != kNoLane && lane == prefill_lane_) return 0U;  // emits-first: the prefill's row 0
         if (const auto row = group_row(lane); row != kNoLane) return row;  // a group member's row
         if (verify_pending_ && lane != kNoLane) {
+            if (co_forward_scores_) {
+                const auto at = std::ranges::find(window_, lane);
+                if (at != window_.end()) return *co_forward_scores_ + static_cast<std::uint32_t>(at - window_.begin());
+            }
             if constexpr (kStageWholeRound) {
                 for (std::size_t group = 0; group < windows_.size(); ++group)
                     if (windows_[group].lane == lane) return static_cast<std::uint32_t>(group);
@@ -1091,6 +1177,7 @@ private:
 
     void withdraw() noexcept {
         verify_work_ = {};
+        co_forward_scores_.reset();
         mixed_scores_ready_ = false;
         window_.clear();
         window_rows_.clear();
@@ -1132,6 +1219,7 @@ private:
     std::vector<std::uint32_t> window_;
     bool verify_pending_ = false;
     CohortVerifyWork verify_work_{};
+    std::optional<std::uint32_t> co_forward_scores_;  // completed prompt scores precede the certain decode rows
     // The one-lane verify window (kWindows): its lane (kNoLane once released), slot, first token index and rows.
     struct Window {
         std::uint32_t lane, slot, offset, rows;

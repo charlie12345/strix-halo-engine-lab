@@ -42,7 +42,7 @@ enum Op : std::uint32_t {
     kOpRowLogits = 12,     // collective_reads: read_row_logits(arg, row = flag)
     kOpSampleRow = 13,     // collective_reads: sample_row(arg, row = flag, sampler, position); body = sample_words()
     // verify_with_prompts(members, groups, tokens): arg groups, flag members; body = lane, rows per group, then lane,
-    // first, rows per member, then the members' tokens, then the verify tokens
+    // first/final flags, rows per member, then the members' tokens, then the verify tokens
     kOpVerifyPrompts = 14,
     kOpLast = kOpVerifyPrompts,
 };
@@ -328,9 +328,10 @@ void ReplicatedCohort::verify_with_prompts(std::span<const CohortPrompt> prompts
     }
     if (rows != tokens.size() || top.size() != tokens.size())
         throw std::invalid_argument("cohort replica: verify rows, tokens and top disagree");
+    const bool chunked = local_.forward_prompt_rows().co_forward_rows != 0U;
     for (const auto& m : prompts) {
         body_.push_back(m.lane);
-        body_.push_back(m.first ? 1U : 0U);
+        body_.push_back((m.first ? 1U : 0U) | (chunked && !m.final ? 2U : 0U));
         body_.push_back(words_of(m.tokens.size(), "prompt member"));
     }
     for (const auto& m : prompts) body_.insert(body_.end(), m.tokens.begin(), m.tokens.end());
@@ -698,7 +699,9 @@ std::uint64_t follow_cohort(CohortBackend& local, dist::Transport& link, Replica
                 std::size_t at = 2U * n + 3U * m;
                 for (std::uint64_t k = 0; k < m; ++k) {
                     const std::size_t r = heads[3U * k + 2U];
-                    members.push_back({heads[3U * k], body.subspan(at, r), heads[3U * k + 1U] != 0U});
+                    const auto flags = heads[3U * k + 1U];
+                    if (flags > 3U) throw pair::ProtocolError("cohort replica: invalid mixed prompt flags");
+                    members.push_back({heads[3U * k], body.subspan(at, r), (flags & 1U) != 0U, 0U, (flags & 2U) == 0U});
                     at += r;
                 }
                 tokens = body.subspan(at);

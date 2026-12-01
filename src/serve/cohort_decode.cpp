@@ -985,10 +985,23 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         });
     const ForwardPromptRows fwd = config_.forward_prompts && !config_.uniform_verify_windows
         ? backend_.forward_prompt_rows() : ForwardPromptRows{};
+    const bool chunked_capable = fwd.enabled() && fwd.co_forward_rows != 0U;
+    const auto active_lanes = chunked_capable ? live() : 0U;
+    // Keep an indivisible prefix checkpoint or a different numerical route on the existing
+    // scheduler. Falling back for that step also guarantees that the ineligible prompt advances.
+    const bool chunked_step = chunked_capable && active_lanes > 1U &&
+        active_lanes <= fwd.co_forward_rows && (fwd.members == 0U || active_lanes <= fwd.members) &&
+        !backend_.live_decode_weight_routes() && config_.prompt_gap_ms == 0.0 && config_.lane_home == nullptr &&
+        std::ranges::all_of(lanes_, [&](const auto& lane) {
+            if (!lane || lane->prompt_left() == 0U) return true;
+            return !lane->needs_prefix_checkpoint() && lane->prompt_left() <= fwd.prompt_rows &&
+                backend_.co_forward_prompt_eligible({lane->request.prompt.size(), lane->result.weight_extent, false,
+                                                     active_lanes});
+        });
     auto& ride = round.ride;
     ride.assign(lanes_.size(), 0);
     bool any_ride = false;
-    if (fwd.enabled()) {
+    if (fwd.enabled() && !chunked_capable) {
         const bool decoder_live = std::any_of(lanes_.begin(), lanes_.end(), [](const auto& l) { return l && l->prompt_left() == 0; });
         for (std::size_t i = 0; i < lanes_.size(); ++i) {
             const auto& l = lanes_[i];
@@ -1014,6 +1027,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         s.prompt_remaining = l->prompt_left();
         s.order = l->order;
         s.overtakes = l->overtakes;
+        if (s.prompt && chunked_step) s.max_prompt_rows = fwd.piece(l->prompt_read == 0U);
         step_lanes.push_back(s);
     }
     // Regime: with a decoding lane the prompt grant is the decoding slice (prompt_slice_decoding), else the full slice.
@@ -1047,12 +1061,32 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     };
     const std::uint32_t units[1] = {bounded_regime ? busy : full_slice};
     StepLimits limits;
-    limits.prompt_units = units;
+    limits.co_forward = chunked_step;
+    limits.rows_per_forward = fwd.co_forward_rows;
+    limits.prompt_row_budget = fwd.rows;
+    if (!chunked_step) limits.prompt_units = units;
     limits.prompt_share = config_.prompt_share;
     limits.short_first_rows = config_.short_first_rows;
     auto& plan = round.plan;
     planner_.plan(step_lanes, limits, plan);
     for (const auto l : plan.overtaken) ++lanes_[l]->overtakes;
+    auto& riders = round.riders;
+    auto& rider_run = round.rider_run;
+    riders.clear();
+    rider_run.clear();
+    std::uint32_t rider_rows = 0;
+    const auto add_rider = [&](std::uint32_t slot, std::uint32_t count) {
+        Lane& l = *lanes_[slot];
+        riders.push_back({slot, std::span(l.request.prompt).subspan(static_cast<std::size_t>(l.prompt_read), count),
+                          l.prompt_read == 0U, l.result.weight_extent, count == l.prompt_left()});
+        rider_run.push_back(&l);
+        rider_rows += count;
+    };
+    if (chunked_step) {
+        for (const auto& grant : plan.prompt) add_rider(grant.lane, grant.rows);
+        plan.prompt.clear();
+        any_ride = !riders.empty();
+    }
     double prompt_ms = 0;
     std::uint64_t prompt_rows = 0;
     // Grouped prompts: when the planner's head is a whole short prompt, other whole short prompts that arrived after
@@ -1067,7 +1101,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         return entry.prompt || !lanes_[entry.lane]->decoded;
     });
     bool injected = false;  // the planner held the prompts for the decoders' debt: the oldest waiting prompt heads the group
-    if (burst_follow && plan.prompt.empty() && (capacity.passes > 1U || (burst_window && config_.burst_admission))) {
+    if (!chunked_step && burst_follow && plan.prompt.empty() && (capacity.passes > 1U || (burst_window && config_.burst_admission))) {
         std::int64_t oldest = -1;
         for (std::size_t i = 0; i < lanes_.size(); ++i) {
             const auto& c = lanes_[i];
@@ -1305,7 +1339,8 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         }
     }
     const auto& lane_speculation = config_.lane_speculation;
-    bool speculate = lane_speculation.enabled && live_lanes <= lane_speculation.max_live;
+    const bool co_forward = chunked_step && any_ride;
+    bool speculate = !co_forward && lane_speculation.enabled && live_lanes <= lane_speculation.max_live;
     // A surviving lane may still have a native round drafter after the
     // other requests drain, even when it has no solo drafter binding.
     const bool batch_policy = lane_speculation.enabled && lane_speculation.batch_verify &&
@@ -1469,39 +1504,31 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     auto& run = round.run;
     run.clear();
     for (const auto id : decode_ids) run.push_back(lanes_[id].get());
-    // The riding prompts' pieces, oldest first: after every decoding lane's certain row, before any draft row, within
-    // the backend's limits (the rows left after the certain rows; at least one while lanes <= rows_per_forward).
-    auto& riders = round.riders;
-    auto& rider_run = round.rider_run;
-    riders.clear();
-    rider_run.clear();
-    std::uint32_t rider_rows = 0;
-    if (any_ride) {
+    // Legacy riding fills the forward after the lane plan. Chunked service already got its grants from StepPlanner.
+    if (any_ride && !co_forward) {
         const std::uint32_t forward_rows = backend_.rows_per_forward();
         std::uint64_t room = std::min<std::uint64_t>(fwd.rows, forward_rows > run.size() ? forward_rows - run.size() : 0U);
+        auto& candidates = round.others;
+        candidates.clear();
         for (std::size_t i = 0; i < lanes_.size(); ++i)
-            if (ride[i] != 0) rider_run.push_back(lanes_[i].get());
-        std::sort(rider_run.begin(), rider_run.end(), [](const Lane* a, const Lane* b) { return a->order < b->order; });
-        std::size_t kept = 0;
-        for (Lane* l : rider_run) {
-            const std::uint64_t take = std::min<std::uint64_t>({fwd.piece(l->prompt_read == 0), l->prompt_left(), room});
+            if (ride[i] != 0) candidates.push_back(static_cast<std::uint32_t>(i));
+        std::sort(candidates.begin(), candidates.end(), [&](auto a, auto b) { return lanes_[a]->order < lanes_[b]->order; });
+        for (const auto slot : candidates) {
+            const Lane& l = *lanes_[slot];
+            const auto take = static_cast<std::uint32_t>(std::min<std::uint64_t>({fwd.piece(l.prompt_read == 0U),
+                                                                                l.prompt_left(), room}));
             if (take == 0U) continue;
-            const auto lane = static_cast<std::uint32_t>(std::find_if(lanes_.begin(), lanes_.end(), [&](const auto& p) {
-                                                             return p.get() == l;
-                                                         }) - lanes_.begin());
-            riders.push_back({lane, std::span<const std::uint32_t>(l->request.prompt.data() + l->prompt_read, take),
-                              l->prompt_read == 0});
-            rider_run[kept++] = l;
+            add_rider(slot, take);
             room -= take;
-            rider_rows += static_cast<std::uint32_t>(take);
         }
-        rider_run.resize(kept);
     }
     // After the forward: the riders' rows are committed (prefill semantics), then their first ids (emit_first).
     const auto advance_riders = [&](double start_ms, double duration_ms) {
         for (const auto& m : riders) {
             Lane& l = *lanes_[m.lane];
             l.riding = true;
+            // Legacy chunk bookkeeping describes the separate route's next unbroken call.
+            if (co_forward) l.region_end = l.chunk_end = 0U;
             l.prompt_read += m.tokens.size();
             l.position += m.tokens.size();
             timeline("prefill", l, m.tokens.size(), start_ms, duration_ms);
@@ -1533,8 +1560,8 @@ void CohortDecoder::step(std::uint64_t external_queued) {
                      format_cycle_receipt(receipt, steps_).c_str(), admission_ms, prompt_ms,
                      static_cast<unsigned long long>(prompt_rows), spec_ms, decision_ms, commit_ms,
                      static_cast<unsigned long long>(external_queued + waiting_.size()),
-                     static_cast<unsigned long long>(admission_blocked_ - blocked_before), backend_.rows_per_forward(),
-                     work.captures, work.replays, work.eager, work.max_pass_rows, static_cast<unsigned long long>(work.h2d_bytes),
+                     static_cast<unsigned long long>(admission_blocked_ - blocked_before),
+                     co_forward ? fwd.co_forward_rows : backend_.rows_per_forward(), work.captures, work.replays, work.eager, work.max_pass_rows, static_cast<unsigned long long>(work.h2d_bytes),
                      static_cast<unsigned long long>(work.d2h_bytes), static_cast<unsigned long long>(work.d2d_bytes));
     };
     const auto trace = [&](std::size_t decode_lanes, double decode_ms) {
@@ -1544,20 +1571,29 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         for (const auto& s : step_lanes) waiting += s.prompt ? 1U : 0U;
         std::fprintf(stderr,
                      "cohort-trace step %llu start_ms %.3f idle_ms %.3f prompt_rows %llu prompt_ms %.3f decode_lanes %zu "
-                     "decode_ms %.3f step_ms %.3f prompts_waiting %zu debt_ms %.3f mixed_prompt_rows %u grouped_members %zu\n",
+                     "decode_ms %.3f step_ms %.3f prompts_waiting %zu debt_ms %.3f mixed_prompt_rows %u grouped_members %zu mixed_prompt_members %zu\n",
                      static_cast<unsigned long long>(steps_), step_start_ms,
                      last_step_end_ms_ > 0.0 ? step_start_ms - last_step_end_ms_ : 0.0,
                      static_cast<unsigned long long>(prompt_rows), prompt_ms, decode_lanes, decode_ms,
-                     end - step_start_ms, waiting, planner_.debt_ms(), rider_rows, group.size() > 1U ? group.size() : 0U);
+                     end - step_start_ms, waiting, planner_.debt_ms(), rider_rows, group.size() > 1U ? group.size() : 0U, riders.size());
         last_step_end_ms_ = end;
     };
-    if (run.empty() && !riders.empty()) {  // no decode round this step (lone-lane speculation): the riders alone
+    if (run.empty() && !riders.empty()) {  // a prompt-only batch, or legacy riders beside lone-lane speculation
         const double r0 = now_ms();
         try {
-            backend_.verify_with_prompts(riders, std::span<const CohortGroup>(), std::span<const std::uint32_t>(),
-                                         std::span<std::uint32_t>());
+            backend_.verify_with_prompts(riders, {}, {}, {});
+            const double ms = now_ms() - r0;
+            prompt_ms += ms;
+            prompt_ms_ += ms;
+            prompt_rows += rider_rows;
+            if (co_forward) {
+                ++prefill_passes_;
+                work = backend_.verify_work();
+            }
+            advance_riders(r0, ms);
         } catch (const std::exception& ex) {
             const auto fail = [&] {
+                std::erase_if(done, [&](const auto& entry) { return std::ranges::find(rider_run, entry.first) != rider_run.end(); });
                 fail_lanes(rider_run, std::string("prefill: ") + ex.what());
                 for (auto& [l, error] : done) finish(*l, std::move(error));
                 done.clear();
@@ -1569,18 +1605,13 @@ void CohortDecoder::step(std::uint64_t external_queued) {
             fail();
             return;
         }
-        const double ms = now_ms() - r0;
-        prompt_ms += ms;
-        prompt_ms_ += ms;
-        prompt_rows += rider_rows;
-        advance_riders(r0, ms);
     }
     if (run.empty()) {
         end_lane_select(spec_ms);
         planner_.account(prompt_ms, spec_ms, 0.0, prompt_rows);
         trace(spec_lanes, spec_ms);
-        receipt.forwards = static_cast<std::uint32_t>(spec_lanes);
-        write_receipt(static_cast<std::uint32_t>(spec_lanes), spec_physical, 0.0, 0.0);
+        receipt.forwards = static_cast<std::uint32_t>(spec_lanes) + (co_forward ? std::max(1U, work.passes) : 0U);
+        write_receipt(static_cast<std::uint32_t>(spec_lanes), spec_physical + (co_forward ? rider_rows : 0U), 0.0, 0.0);
         for (auto& [l, error] : done) finish(*l, std::move(error));
         return;
     }
@@ -1590,7 +1621,8 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     const auto draft_begin = stamp();
     const bool price_mixed = config_.price_mixed_rows && n > 1U && riders.empty();
     const double proposal_begin_ms = price_mixed ? now_ms() : 0.0;
-    const auto backend_rows = batch_speculate ? joint_rows : backend_.rows_per_round();
+    const auto backend_rows = co_forward ? fwd.co_forward_rows
+        : batch_speculate ? joint_rows : backend_.rows_per_round();
     const auto batch_rows = config_.uniform_verify_windows
         ? std::min(backend_rows, backend_.max_batch_verify_rows()) : 0U;
     const bool uniform = batch_rows >= n;
@@ -1599,6 +1631,8 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         draft_cap = batch_speculate
             ? std::min({draft_cap, spec_rows - 1U, joint_rows - static_cast<std::uint32_t>(n)}) : 0U;
     }
+    if (co_forward)
+        draft_cap = fwd.decode_windows ? std::min(draft_cap, backend_rows - rider_rows - static_cast<std::uint32_t>(n)) : 0U;
     if (uniform) draft_cap = std::min(draft_cap, batch_rows / static_cast<std::uint32_t>(n) - 1U);
     // Round arms (CohortConfig::round_arms): 0 = drafts (device + context), 1 = context only, 2 = off.
     const bool device_on = backend_.device_drafts();
@@ -1869,8 +1903,9 @@ void CohortDecoder::step(std::uint64_t external_queued) {
             if (auto& selection = run[k]->request.selection) selection->discard();
         verification_ = std::move(scratch);
         cleanup_keeping_contract_error([&] { backend_.discard_verify(); });
-        fail_lanes(std::span<Lane* const>(run.data(), n), std::string(what) + ": " + ex.what());
-        if (!rider_run.empty()) fail_lanes(rider_run, std::string(what) + ": " + ex.what());
+        std::erase_if(done, [&](const auto& entry) { return std::ranges::find(rider_run, entry.first) != rider_run.end(); });
+        run.insert(run.end(), rider_run.begin(), rider_run.end());
+        fail_lanes(run, std::string(what) + ": " + ex.what());
         // Lanes that already finished in this step's speculator pass are not in `run`: finish them as well.
         for (auto& [l, error] : done) finish(*l, std::move(error));
         done.clear();
@@ -1880,6 +1915,9 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     try {
         if (riders.empty()) backend_.verify(groups, tokens, top);
         else backend_.verify_with_prompts(riders, groups, tokens, top);
+        receipt.verify_ms = millis(stamp() - verify_begin);
+        if (riders.empty() || co_forward) work = backend_.verify_work();
+        if (!riders.empty()) advance_riders(t0, config_.timeline ? timeline_now_ms() - t0 : 0.0);
     } catch (const std::logic_error& ex) {  // contract violations stay fatal after the cleanup
         cleanup_keeping_contract_error([&] { fail_forward("verify", ex); });
         throw;
@@ -1887,9 +1925,6 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         fail_forward("verify", ex);
         return;
     }
-    receipt.verify_ms = millis(stamp() - verify_begin);
-    if (riders.empty()) work = backend_.verify_work();
-    if (!riders.empty()) advance_riders(t0, config_.timeline ? timeline_now_ms() - t0 : 0.0);
     const auto decision_begin = stamp();
     const bool can_abort = backend_.aborts_verify_lanes();
     const auto cancel = [&](Lane& l) {
@@ -2055,7 +2090,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     const bool captured = riders.empty() && work.captures != 0U;
     const bool drafted = total_rows > static_cast<std::uint32_t>(n);
     const double target_ms = std::max(0.0, decode_ms - proposal_ms);
-    if (!captured && (!config_.price_mixed_rows || (riders.empty() && !drafted)))
+    if (!co_forward && !captured && (!config_.price_mixed_rows || (riders.empty() && !drafted)))
         observe_cost(total_rows, static_cast<std::uint32_t>(n), target_ms);
     if (regime != nullptr && riders.empty() && !captured) {
         const double per_lane = target_ms / static_cast<double>(n);
@@ -2081,7 +2116,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     // next round runs under the by-live draft cap, so a lone lane's long window must not shrink the next prompt's
     // grant. A round without drafts is recorded as measured, as in a cohort that never drafts.
     const std::uint32_t draft_rows = total_rows - static_cast<std::uint32_t>(n);
-    last_decode_ms_ = price_mixed ? (drafted ? row_cost.fixed_ms : target_ms) : draft_rows == 0U
+    if (!co_forward) last_decode_ms_ = price_mixed ? (drafted ? row_cost.fixed_ms : target_ms) : draft_rows == 0U
         ? decode_ms
         : std::max(0.0, decode_ms - static_cast<double>(draft_rows) *
                                         fitted_cost(sums_, config_, static_cast<std::uint32_t>(n)).row_ms);
@@ -2142,7 +2177,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         if (deliver(l, emitted, groups[k].lane)) done.emplace_back(&l, std::string());
     }
     receipt.forwards = static_cast<std::uint32_t>(spec_lanes) + std::max(1U, work.passes);
-    write_receipt(static_cast<std::uint32_t>(n + spec_lanes), total_rows - rider_rows + spec_physical,
+    write_receipt(static_cast<std::uint32_t>(n + spec_lanes), total_rows - (co_forward ? 0U : rider_rows) + spec_physical,
                   decision_ms, commit_ms);
     verification_ = std::move(scratch);
     for (auto& [l, error] : done) finish(*l, std::move(error));

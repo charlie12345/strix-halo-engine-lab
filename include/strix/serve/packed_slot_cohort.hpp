@@ -29,6 +29,7 @@ struct PackedPromptPasses {
     PromptPieceRule pieces{};  // optional bit-safe cuts of a lone prompt chunk
     bool emits_first = true;   // false holds back the prompt's last token for decode
     const char* group_reason = "packed-slot-rows";
+    bool chunked = false;  // the packed route is valid for arbitrary prompt cuts
 };
 
 // A wider native prefill window is optional. When the packed forward has the solo
@@ -95,6 +96,7 @@ public:
         prompt_members_ = passes.members != 0U ? passes.members : slots_;
         group_rows_ = passes.group_rows;
         ride_ = passes.ride;
+        chunked_ = passes.chunked;
         pieces_ = passes.pieces;
         emits_first_ = passes.emits_first;
         group_reason_ = passes.group_reason;
@@ -111,7 +113,7 @@ public:
     [[nodiscard]] bool reads_window_rows() const override { return true; }
     [[nodiscard]] ForwardPromptRows forward_prompt_rows() const override {
         if (!ride_) return {};
-        return {row_limit_, 0, 0, context_};
+        return {row_limit_, 0, 0, context_, chunked_ ? row_limit_ : 0U};
     }
     [[nodiscard]] PromptPieceRule prompt_piece_rule() const override { return pieces_; }
     [[nodiscard]] PrefillGroupCapacity prompt_group_capacity() const override {
@@ -272,7 +274,7 @@ private:
     std::uint32_t slots_, row_limit_, context_;
     std::uint32_t prompt_rows_ = row_limit_, prompt_members_ = slots_, group_rows_ = 0;
     const char* group_reason_ = "packed-slot-rows";
-    bool ride_ = true, emits_first_ = true;
+    bool ride_ = true, emits_first_ = true, chunked_ = false;
     PromptPieceRule pieces_{};
     std::vector<std::uint32_t> starts_, widths_, picks_, ids_;
     std::vector<float> logits_;

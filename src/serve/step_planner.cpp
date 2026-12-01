@@ -71,7 +71,7 @@ void StepPlanner::plan(std::span<const StepLane> lanes, const StepLimits& limits
     out.prompt.clear();
     out.overtaken.clear();
     out.prompt_before_decode = false;
-    share_ = limits.prompt_share > 0.0 ? limits.prompt_share : 0.0;
+    share_ = !limits.co_forward && limits.prompt_share > 0.0 ? limits.prompt_share : 0.0;
     fixed_ms_ = limits.prompt_pass_fixed_ms > 0.0 ? limits.prompt_pass_fixed_ms : 0.0;
     planned_rows_ = 0;
 
@@ -88,7 +88,7 @@ void StepPlanner::plan(std::span<const StepLane> lanes, const StepLimits& limits
         debt_ms_ = 0.0;
         return;
     }
-    if (decoding && debt_ms_ > 0.0) return;  // the decoders are owed time
+    if (decoding && !limits.co_forward && debt_ms_ > 0.0) return;  // the decoders are owed time
     // Arrival ties keep the input order.
     std::sort(arrival.begin(), arrival.end(), [&](std::size_t a, std::size_t b) {
         return lanes[a].order == lanes[b].order ? a < b : lanes[a].order < lanes[b].order;
@@ -115,6 +115,7 @@ void StepPlanner::plan(std::span<const StepLane> lanes, const StepLimits& limits
         // The head first, then the other prompts in arrival order, until the forward is full.
         const bool whole_forward = limits.prompt_units.empty() && unit == 0;
         std::uint64_t room = limits.rows_per_forward > out.decode_lanes.size() ? limits.rows_per_forward - out.decode_lanes.size() : 0;
+        if (limits.prompt_row_budget != 0U) room = std::min<std::uint64_t>(room, limits.prompt_row_budget);
         const auto give = [&](const StepLane& lane) {
             if (room == 0 || !lane.eligible) return;
             const std::uint32_t rows = lane_rows(lane, whole_forward ? room : std::min<std::uint64_t>(room, unit));
@@ -128,7 +129,11 @@ void StepPlanner::plan(std::span<const StepLane> lanes, const StepLimits& limits
             if (p != head) give(lanes[arrival[p]]);
     }
     if (!out.prompt.empty())
-        for (std::size_t p = 0; p < head; ++p) out.overtaken.push_back(lanes[arrival[p]].lane);
+        for (std::size_t p = 0; p < head; ++p) {
+            const auto older = lanes[arrival[p]].lane;
+            if (!limits.co_forward || std::ranges::none_of(out.prompt, [older](const auto& grant) { return grant.lane == older; }))
+                out.overtaken.push_back(older);
+        }
 }
 
 void StepPlanner::account(double prompt_ms, double decode_ms, double suspended_ms, std::uint64_t prompt_rows) {

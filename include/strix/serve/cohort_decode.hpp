@@ -87,6 +87,7 @@ struct CohortPrompt {
     std::span<const std::uint32_t> tokens = {};
     bool first = true;
     std::uint64_t positions = 0;  // prompt plus generation budget
+    bool final = true;          // this piece contains the final prompt row
 };
 
 struct CohortPrefillScope {
@@ -106,6 +107,11 @@ struct ForwardPromptRows {
     std::uint32_t lane_rows = 0;
     std::uint32_t first_rows = 0;
     std::uint64_t prompt_rows = 0;
+    // Nonzero opts into chunked scheduling, including partially read and prompt-only batches.
+    // This is the total physical width of a mixed pass. It can exceed the decode-only width.
+    std::uint32_t co_forward_rows = 0;
+    std::uint32_t members = 0;  // combined prompt and decode lanes (0 = all admitted lanes)
+    bool decode_windows = true; // false admits only the pending row per decoding lane
     [[nodiscard]] constexpr bool enabled() const noexcept { return rows != 0U && prompt_rows != 0U; }
     [[nodiscard]] constexpr std::uint32_t piece(bool first) const noexcept {
         const std::uint32_t lane = lane_rows != 0U && lane_rows < rows ? lane_rows : rows;
@@ -310,6 +316,8 @@ public:
     // after the call, before commit. Default: the prefills, then the verify (no shared pass; a prefill_emits_first
     // backend that declares limits overrides it).
     [[nodiscard]] virtual ForwardPromptRows forward_prompt_rows() const { return {}; }
+    // A backend may decline a prompt whose scoped numerical route cannot share the current forward.
+    [[nodiscard]] virtual bool co_forward_prompt_eligible(const CohortPrefillScope&) const { return true; }
     virtual void verify_with_prompts(std::span<const CohortPrompt> prompts, std::span<const CohortGroup> groups,
                                      std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top);
     // First token from the prefill. Default false: the last prompt token is the lane's first decode row. True: the

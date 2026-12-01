@@ -75,6 +75,65 @@ struct LogitsDecoder : GreedyDecoder {
     }
 };
 
+struct CoForwardDecoder : LogitsDecoder {
+    unsigned calls = 0;
+    bool fail = false;
+
+    std::uint32_t prefill_slot_first(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool) {
+        last_slots = {lane};
+        return tokens.back();
+    }
+    [[nodiscard]] strix::serve::ForwardPromptRows co_forward_limits() const {
+        return {.rows = 8U, .prompt_rows = 64U, .co_forward_rows = 8U, .members = 3U, .decode_windows = false};
+    }
+    [[nodiscard]] bool co_forward_prompt_eligible(const strix::serve::CohortPrefillScope&) const { return true; }
+    void forward_slots_with_prompts(std::span<const strix::serve::CohortPrompt> prompts,
+                                    std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
+                                    std::span<std::uint32_t> prompt_top, std::span<std::uint32_t> top) {
+        ++calls;
+        if (fail) throw std::runtime_error("injected resident error");
+        last_slots.clear();
+        std::size_t scored = 0;
+        for (const auto& member : prompts) {
+            if (!member.final) continue;
+            last_slots.push_back(member.lane);
+            prompt_top[scored++] = member.tokens.back();
+        }
+        for (std::size_t i = 0; i < groups.size(); ++i) {
+            last_slots.push_back(groups[i].lane);
+            top[i] = tokens[i];
+        }
+    }
+};
+
+void test_co_forward() {
+    auto decoder = std::make_unique<CoForwardDecoder>();
+    auto& engine = *decoder;
+    FixedKvCohort<CoForwardDecoder> cohort(std::move(decoder), 64U, 3U, 3U);
+    const std::uint32_t chunk[] = {7U, 8U, 9U}, pending[] = {10U};
+    const strix::serve::CohortPrompt prompts[] = {{2U, chunk, true, 0U, false}, {0U, chunk, true}};
+    const CohortGroup groups[] = {{1U, 1U}};
+    std::uint32_t top[1] = {};
+    cohort.verify_with_prompts(prompts, groups, pending, top);
+    check(engine.calls == 1U && cohort.verify_work().physical_rows == 7U && top[0] == 10U,
+          "the fixed cohort uses one wider native forward");
+    check(cohort.prefill_top(0U) == 9U && cohort.read_final_logits(0U)[1] == 0.0F &&
+          cohort.read_final_logits(1U)[1] == 1.0F && throws([&] { (void)cohort.prefill_top(2U); }),
+          "only final prompts have picks and prompt/decode logits stay in lane order");
+    const std::uint32_t discard[] = {0U};
+    cohort.release(0U);
+    cohort.commit_or_abort(discard);
+    check(throws([&] { (void)cohort.read_final_logits(1U); }), "the decode score window closes with commit");
+
+    engine.fail = true;
+    check(throws([&] { cohort.verify_with_prompts(prompts, groups, pending, top); }) &&
+          throws([&] { cohort.commit_or_abort(discard); }), "a failed native pass leaves no pending commit");
+    engine.fail = false;
+    cohort.verify_with_prompts(prompts, {}, {}, {});
+    check(cohort.prefill_top(0U) == 9U && throws([&] { cohort.commit({}); }),
+          "a prompt-only forward exposes its scores without opening a decode window");
+}
+
 void test_geometry() {
     check(throws([] { FixedKvCohort<GreedyDecoder>(nullptr, 64U, 4U, 2U); }), "null decoder refused");
     check(throws([] { FixedKvCohort<GreedyDecoder>(std::make_unique<GreedyDecoder>(), 0U, 4U, 2U); }),
@@ -1564,6 +1623,7 @@ int main() {
     test_round_slot_hooks();
     test_prompt_tail();
     test_geometry();
+    test_co_forward();
     test_greedy_window();
     test_sampled_logits();
     test_score_reads();

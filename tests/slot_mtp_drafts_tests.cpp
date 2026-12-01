@@ -109,6 +109,7 @@ struct MtpPart {
     std::vector<float> out_h;
     std::vector<std::uint32_t> out_top;
     unsigned passes = 0, round_passes = 0;
+    std::uint32_t round_rows_max = 16;
     const Cfg& config() const { return cfg; }
     bool has_mtp() const { return true; }
     void select_mtp_slot(std::uint32_t slot) { selected = slot; }
@@ -133,6 +134,7 @@ struct MtpPart {
     static constexpr std::uint32_t kMtpRoundFeed = 256;
     std::uint32_t feed[kMtpRoundFeed]{};
     void mtp_slot_rows(const MtpSlotRow* rows, std::uint32_t n, bool) {
+        SB_CHECK(n <= round_rows_max, "MTP pass has %u rows, cap %u", n, round_rows_max);
         std::vector<std::uint32_t> top(n);
         std::vector<float> h(n);
         for (std::uint32_t r = 0; r < n; ++r) {
@@ -157,9 +159,11 @@ struct MtpPart {
 struct SlotEngine : MtpPart {
     se::SlotBook book;
     std::vector<float> hid;
+    std::uint32_t slot_rows_max = 16;
+    std::uint32_t widest_verify = 0;
     std::uint32_t vocab() const { return kV; }
     std::uint32_t slot_prompt_rows() const { return 32; }  // a lone prompt window may be wider than a packed forward
-    void configure_slots(std::uint32_t n) { book.configure(n, 4096, 16); }
+    void configure_slots(std::uint32_t n) { book.configure(n, 4096, slot_rows_max); }
     void reset_slot(std::uint32_t s) { book.reset(s); }
     void release_slot(std::uint32_t s) { book.set_committed(s, 0); }
     void forward_slots(std::span<const se::SlotRows> groups, std::span<const std::uint32_t> tokens, std::uint32_t eager,
@@ -167,6 +171,7 @@ struct SlotEngine : MtpPart {
         const auto limit = eager != groups.size() ? 0U : groups.size() == 1U ? slot_prompt_rows() : 64U;
         const auto& plan = book.plan(groups, limit);
         SB_CHECK(book.planned_rows() == tokens.size() && top.size() == tokens.size(), "forward covers the tokens");
+        if (eager == 0U) widest_verify = std::max(widest_verify, book.planned_rows());
         book.discard();
         hid.assign(tokens.size() * kH, 0.0F);
         for (const auto& g : plan)
@@ -360,6 +365,73 @@ void grouped_wide_prompt_window() {
     }
 }
 
+void wide_draft_round() {
+    constexpr std::uint32_t count = 32;
+    SlotEngine engine;
+    Drafts drafts(engine, count, {16, kArms, true});
+    std::vector<Lane> lanes(count);
+    std::vector<sv::CohortProposal> proposals;
+    for (std::uint32_t slot = 0; slot < count; ++slot) {
+        auto& lane = lanes[slot];
+        lane.ids = {slot + 20U, slot + 70U, slot + 230U};
+        lane.pending = trunk_pick(lane.ids.back(), 2U);
+        std::array<float, 3 * kH> hidden{};
+        for (std::uint32_t pos = 0; pos < lane.ids.size(); ++pos)
+            hidden[pos * kH] = trunk_hid(lane.ids[pos], pos);
+        drafts.prompt(slot, true, FakeRows{nullptr, hidden.data(), hidden.data()}, lane.ids);
+        proposals.push_back({.lane = slot, .room = 2U + slot % 3U, .position = lane.ids.size(),
+                             .pending = lane.pending});
+    }
+    drafts.propose_round(proposals);
+    SB_CHECK(engine.round_passes > 1 && engine.passes == 0, "C32 packed MTP uses multiple native passes");
+    for (const auto& proposal : proposals) {
+        std::vector<std::uint32_t> ids;
+        std::vector<double> probability;
+        drafts.propose(proposal.lane, proposal.room, ids, probability);
+        SB_CHECK(ids == lone_drafts(proposal.lane, lanes[proposal.lane], proposal.room),
+                 "C32 lane %u drafts == solo", proposal.lane);
+    }
+    std::printf("C32 packed MTP rounds: bounded passes, every lane's IDs == solo\n");
+}
+
+void wide_packed_ids_equal_solo() {
+    constexpr std::uint32_t width = 32;
+    constexpr std::uint32_t rows = 64;
+    SlotEngine engine;
+    engine.slot_rows_max = rows;
+    sv::PackedSlotCohort<SlotEngine, Drafts> backend(engine, width, rows, 4096, Drafts::Declared{16, kArms, true});
+    sv::CohortConfig config;
+    config.context_draft = false;
+    config.burst_admission = true;
+    config.forward_prompts = false;
+    config.round_arms.enabled = false;
+    config.max_draft = 3;
+    config.learn_cost = false;
+    config.prior = {1000.0, 0.0, 0.0, 0.0, 0.0, {}};
+    config.price_mixed_rows = true;
+    sv::CohortDecoder decoder(backend, config);
+    for (std::uint32_t slot = 0; slot < width; ++slot) {
+        sv::CohortRequest request;
+        request.id = slot;
+        request.prompt = {10U + slot, 600U + slot};
+        request.max_tokens = 20;
+        decoder.submit(std::move(request));
+    }
+    decoder.run();
+    const auto results = decoder.take_finished();
+    SB_CHECK(results.size() == width && engine.widest_verify > width && engine.round_passes != 0U,
+             "all C32 lanes complete and verify more than one anchor per lane pass");
+    for (const auto& result : results) {
+        SB_CHECK(result.error.empty() && result.ids.size() == 20U, "lane %llu finished",
+                 static_cast<unsigned long long>(result.id));
+        auto token = static_cast<std::uint32_t>(600U + result.id);
+        for (std::uint32_t position = 1U; position <= result.ids.size(); ++position) {
+            token = trunk_pick(token, position);
+            SB_CHECK(token == result.ids.at(position - 1U), "C32 packed verify IDs == solo");
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -367,5 +439,7 @@ int main() {
     packed_cohort_drafts_equal_lone();
     wide_lone_prompt_window();
     grouped_wide_prompt_window();
+    wide_draft_round();
+    wide_packed_ids_equal_solo();
     return 0;
 }

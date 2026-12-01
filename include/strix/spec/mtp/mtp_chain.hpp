@@ -267,7 +267,8 @@ public:
     // (no prefix), so a chain's state after the round is the state its own draft would leave. Returns false (nothing
     // run) when the engine has no round hook, a chain drafts sampled (host logits) or the ids would not fit the feed.
     static bool draft_round(Engine& e, std::span<MtpChain* const> chains, std::span<const std::uint32_t> slots,
-                            std::span<const std::uint32_t> k, std::span<std::vector<std::uint32_t>> out) {
+                            std::span<const std::uint32_t> k, std::span<std::vector<std::uint32_t>> out,
+                            bool bounded_depth_passes = false) {
         if constexpr (MtpRoundEngine<Engine>) {
             using Row = typename Engine::MtpSlotRow;
             const std::size_t n = chains.size();
@@ -333,6 +334,7 @@ public:
                     rows.push_back(row);
                     ++c.calls_;
                     ++c.rows_;
+                    if (bounded_depth_passes && rows.size() == rows_max) run(post);
                 }
                 run(post);
             }
@@ -363,6 +365,7 @@ public:
             (void)slots;
             (void)k;
             (void)out;
+            (void)bounded_depth_passes;
             return false;
         }
     }

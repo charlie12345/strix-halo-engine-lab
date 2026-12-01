@@ -527,8 +527,7 @@ int main(int argc, char** argv) {
                      "\n"
                      "       MODEL.safetensors --tokenize FILE [--tokenizer FILE]\n"
                      "       --profile exact|fast|turbo (default fast) [--kv native|bf16|fp8]"
-                     " [--kv-host-tail ROWS] [--qualify-q8 | --no-weight-q8]
-"
+                     " [--kv-host-tail ROWS] [--qualify-q8 | --no-weight-q8]\n"
                      "       --controller-planes 3|1 (default 3; 1 is a CUDA FAST/TURBO candidate)\n";
         return 2;
     }

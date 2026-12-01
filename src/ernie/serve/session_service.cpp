@@ -330,10 +330,8 @@ const char* usage() {
            "  --max-tokens N            default reply cap (default 64)\n"
            "  --prompt-u32 FILE         run one greedy request using this server's route and exit\n"
            "  --slots N                 resident pair lanes (1..8, auto: 8 through 16K context, else 1); match both ranks\n"
-           "  --pair-decode-batch on|off  pack decode rows into one forward per rank, match both ranks (default off)
-"
-           "  --profile exact|fast|turbo fast is the default
-"
+           "  --pair-decode-batch on|off  pack decode rows into one forward per rank, match both ranks (default off)\n"
+           "  --profile exact|fast|turbo fast is the default\n"
            "  --prefill-window ROWS     fixed width fallback, 2048 by default\n"
            "  --draft MODE              auto (default), lookup, dspark or off; greedy requests only (also --no-mtp or STRIX_MTP=0)\n"
            "  --draft-depth N           maximum draft tokens (0 disables drafting; default 7)\n"

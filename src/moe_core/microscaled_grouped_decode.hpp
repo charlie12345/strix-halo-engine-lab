@@ -82,7 +82,7 @@ void project_grouped_decode(Args args, grouped_decode::Routes routes, float* ter
             constexpr unsigned columns = kGroupedGeometry.down_columns;
             const unsigned col = gate_first_column(blockIdx.x, threadIdx.x / kWarp, columns);
             if (col >= args.hidden) return;
-            const unsigned live = min(columns, args.hidden - col);
+            const unsigned rest = static_cast<unsigned>(args.hidden - col), live = rest < columns ? rest : columns;
             const unsigned lane = threadIdx.x % kWarp;
             project_grouped_down<Format, columns, Inputs, true>(
                 args, tile.expert, col, live, lane, assignments,

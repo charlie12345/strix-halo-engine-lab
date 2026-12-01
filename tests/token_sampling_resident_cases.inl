@@ -57,7 +57,7 @@ void resident_joint_pass_cases() {
             const exec::ResidentDraftVerifyInput input{.lease = {1U, reject + 1U, 0U},
                 .frontier = 16U + reject, .anchor = 4U, .context = 64U, .remaining = width};
             pass.submit({input, {}}, width, width, &ids, 0U, nullptr, failure.span(),
-                [&](const auto*, spec::ResidentBlockProposalStorage) {
+                [&](const auto*, const auto*, spec::ResidentBlockProposalStorage) {
                     return spec::ResidentBlockProposals{ids.data(), failure.data(), nullptr};
                 }, [&] {
                     gpu::check(core::pointwise::elements(width,

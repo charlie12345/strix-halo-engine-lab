@@ -120,6 +120,38 @@ void test_forward_pipeline() {
     require(restored == 2.0F, "discard restores the last published recurrent state");
 }
 
+struct CopyWord {
+    const unsigned* input;
+    unsigned* output;
+    __device__ void operator()(std::size_t) const { *output = *input; }
+};
+
+void test_recorded_reply_dependency() {
+    using namespace strix;
+    gpu::StreamOwner producer;
+    gpu::Buffer<unsigned> input{1U}, result{1U};
+    serve::SpeculativeRoundHostBuffer<unsigned> host{1U};
+    serve::SpeculativeReplyFence ready;
+    serve::SpeculativeReplyCopy copy;
+    gpu::StepGraph graph;
+    ready.reserve();
+    for (const unsigned word : {271U, 314U}) {
+        host.host().front() = 0U;
+        gpu::copy(input.data(), &word, sizeof(word), gpu::host_to_device, producer.get());
+        const auto forward = [&] {
+            gpu::check(core::pointwise::elements(1U, CopyWord{input.data(), result.data()}, producer.get()),
+                       "write fixture speculative reply");
+            ready.record(producer.get(), graph.capturing());
+        };
+        require(graph.try_launch_resident(producer.get(), 1U, forward), "capture fixture reply event");
+        copy.submit(ready, [&](auto transfer) {
+            gpu::copy(host.host().data(), result.data(), sizeof(word), gpu::device_to_host, transfer);
+        });
+        copy.wait();
+        require(host.host().front() == word, "copy stream observed the current graph event");
+    }
+}
+
 void test_draft_packing() {
     using namespace strix;
     gpu::StreamOwner stream;
@@ -181,6 +213,7 @@ void test_draft_packing() {
 int main() {
     try {
         test_forward_pipeline();
+        test_recorded_reply_dependency();
         test_draft_packing();
         std::cout << "resident async decode: PASS\n";
         return 0;

@@ -15,7 +15,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
 #define STRIX_DFLASH_HD __host__ __device__
@@ -27,6 +26,10 @@ namespace strix::spec::dflash::row_ops {
 
 inline constexpr unsigned kMaxTopK = resident_draft_max_support;
 inline constexpr unsigned kTopChunks = 1024U;  // first top-k stage: interleaved chunks per row (coalesced reads)
+
+STRIX_DFLASH_HD inline float negative_infinity() {
+    return weight::scalar_float::u2f(0xff800000U);
+}
 
 STRIX_DFLASH_HD inline bool finite(float value) {
     return value - value == 0.0F;
@@ -116,7 +119,7 @@ STRIX_DFLASH_HD inline std::uint32_t rank_id(std::uint64_t key) {
 }
 
 STRIX_DFLASH_HD inline float rank_value(std::uint64_t key) {
-    if (key == 0U) return -std::numeric_limits<float>::infinity();
+    if (key == 0U) return negative_infinity();
     const auto ordered = static_cast<std::uint32_t>(key >> 32U);
     return weight::scalar_float::u2f((ordered & 0x80000000U) != 0U ? ordered ^ 0x80000000U : ~ordered);
 }
@@ -127,7 +130,7 @@ struct TopList {
     std::uint32_t id[K];
     STRIX_DFLASH_HD void clear() {
         for (unsigned i = 0; i < K; ++i) {
-            value[i] = -std::numeric_limits<float>::infinity();
+            value[i] = negative_infinity();
             id[i] = 0xffffffffU;
         }
     }
@@ -228,7 +231,7 @@ struct EdgeScores {
     STRIX_DFLASH_HD void operator()(std::size_t i) const {
         const auto c = static_cast<unsigned>(i % K), p = static_cast<unsigned>((i / K) % K), j = static_cast<unsigned>(i / (K * K));
         if (j == 0U && p != 0U) {
-            scores[i] = -std::numeric_limits<float>::infinity();
+            scores[i] = negative_infinity();
             return;
         }
         const std::uint32_t prev = j == 0U ? (anchor < vocab ? anchor : vocab - 1U) : cand[std::size_t{j - 1U} * K + p];
@@ -237,7 +240,7 @@ struct EdgeScores {
         // sentinel id (or an invalid predecessor) to address the codebooks.
         if (prev >= vocab || next >= vocab) {
             reject(failure);
-            scores[i] = -std::numeric_limits<float>::infinity();
+            scores[i] = negative_infinity();
             return;
         }
         const std::uint16_t* a = pred + std::size_t{prev} * rank;

@@ -124,7 +124,8 @@ Error enqueue_lanes(Append a, const Lanes& block, Stream stream);
 
 template <kv::Form Form>
 Error enqueue(Append a, Stream stream, const std::uint32_t* device_position = nullptr) {
-    if (!valid(a)) return invalid;
+    if (!valid(a) || (Form == kv::Form::nvfp4_g16_paged && a.dim % kv::nvfp4_paged_head_alignment != 0U))
+        return invalid;
     if (device_position && a.count != 1U) return invalid;
     if constexpr (Form == kv::Form::bf16) {
         return enqueue_bf16(a, AppendRows{a.pages, a.first, device_position, 0U, a.count}, 0U, a.count, stream);
@@ -141,6 +142,8 @@ Error enqueue(Append a, Stream stream, const std::uint32_t* device_position = nu
 
 template <kv::Form Form, class Lanes>
 Error enqueue_lanes(Append a, const Lanes& block, Stream stream) {
+    if constexpr (Form == kv::Form::nvfp4_g16_paged)
+        if (a.dim == 0U || a.dim % kv::nvfp4_paged_head_alignment != 0U) return invalid;
     if constexpr (Form == kv::Form::bf16) {
         return enqueue_bf16(a, block, block.first_row, block.count, stream);
     } else {

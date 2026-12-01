@@ -9,6 +9,7 @@
 //   - --kv binding: bind_main strips the option, refuses a contract-only form with the table note, keeps native.
 #include "strix/session/kv_form_matrix.hpp"
 #include "strix/session/kv_row_append.hpp"
+#include "strix/serve/paged_attention_metadata.hpp"
 
 #include "strix/deepseek41_pair_defaults.hpp"
 #include "strix/profiles/ds41_rtx.hpp"
@@ -605,6 +606,73 @@ void grouped_read_pieces() {
     }
 }
 
+struct CompactPagedTraits : PagedTraits {
+    static constexpr auto layout(Visit visit, unsigned context, unsigned chunk) {
+        return strix::session::make_visit_cache_layout(context, chunk, 128U, visit == 1U ? 129U : 0U,
+                                                       std::array{4U}, 2U);
+    }
+};
+
+void compact_paged_nvfp4() {
+    namespace ss = strix::session;
+    namespace grouped = strix::attn::kv_grouped_rows;
+    constexpr auto form = strix::kv::Form::nvfp4_g16_paged;
+    constexpr auto block_rows = grouped::page_rows_for(form);
+    using Plan = ss::VisitCachePlan<CompactPagedTraits>;
+    using Slot = ss::ResidentRowSlot<Plan, TestBuffer>;
+    const Plan plan(257U, 16U, form, 0U, 128U);
+    constexpr grouped::Row<form> row{1U, 128U};
+    static_assert(block_rows == 16U && row.bytes() == 72U);
+    check(plan.page_groups()[0].blocks() == 17U && plan.page_groups()[0].block_bytes == 4U * block_rows * row.bytes(),
+          "physical paging charges 72 bytes per head, token and plane");
+    std::size_t uploaded = 0U;
+    Slot slot(plan, [&](std::span<const std::uintptr_t> host, std::span<std::uintptr_t> device) {
+        uploaded += host.size();
+        std::ranges::copy(host, device.begin());
+    });
+    slot.reset([](std::span<float> h) { std::ranges::fill(h, 0.0F); });
+    const auto planes = slot.planes();
+    planes.ensure_pages(planes.page_owner, 16U);
+    check(uploaded == 2U, "page 0 allocated for both geometries");
+    planes.ensure_pages(planes.page_owner, 17U);
+    check(uploaded == 4U, "position 16 allocates a new page in both geometries");
+
+    auto& state = slot.state();
+    const auto ordinary = state.visit(0U).kv;
+    auto* before = ordinary.host_pages.row(15U, false, row.bytes(), block_rows);
+    auto* after = ordinary.host_pages.row(16U, false, row.bytes(), block_rows);
+    check(before != after && ordinary.host_pages.row(16U, true, row.bytes(), block_rows) == after + 16U * row.bytes(),
+          "cross-page addresses and K/V plane offsets");
+    const auto [table, host] = state.paged_attention_table(0U);
+    check(table && host[0] + 15U * row.bytes() == reinterpret_cast<std::uintptr_t>(before) &&
+              host[1] == reinterpret_cast<std::uintptr_t>(after), "exact page and row address");
+    row.codes(after, 0U)[0] = 0x97U;
+    row.scales(after, 0U)[0] = 0x38U;
+    std::uint16_t out[8]{};
+    row.read8(after, 0U, 0U, out);
+    check(out[0] == bf16_bits(6.0F) && out[1] == bf16_bits(-0.5F) &&
+              out[1] == row.read(after, 0U, 1U), "reader decodes packed E2M1 and E4M3 directly");
+
+    using State = std::remove_reference_t<decltype(state)>;
+    struct Group {
+        State* state;
+        ss::KvAppendChunk chunk;
+    };
+    const std::array<Group, 1U> groups{{{&state, {15U, 2U}}}};
+    strix::serve::PagedAttentionMetadata metadata;
+    check(metadata.build(std::span<const Group>(groups), strix::serve::AttentionPhase::verify),
+          "metadata accepts rows crossing a 16-token page");
+    const auto lanes = metadata.lanes(0U);
+    check(lanes.size() == 2U && lanes[0].write_row == 15U && lanes[0].write_page == host[0] &&
+              lanes[1].write_row == 0U && lanes[1].write_page == host[1], "metadata binds the compact writes");
+    unsigned regions = 0U;
+    ss::visit_page_regions(ordinary.host_pages, 15U, 2U, false, row.bytes(), [&](auto bytes) {
+        check(bytes.size() == row.bytes(), "checkpoint is split at the 16-token boundary");
+        ++regions;
+    }, block_rows);
+    check(regions == 2U, "checkpoint visits both pages separately");
+}
+
 void paged_inkling_policy() {
     using strix::inkling2::resolve_mini_kv;
     using strix::profile::Name;
@@ -620,6 +688,18 @@ void paged_inkling_policy() {
                 try {
                     const auto selected = resolve_mini_kv(tier, explicit_form, backend, true);
                     accepted = selected.precision == format && selected.changes_output();
+                    if (format == kvp::Precision::nvfp4) {
+                        using strix::kv::Form;
+                        const bool enabled = strix::envcfg::flag("STRIX_SERVE_KV_NVFP4_COMPACT", false,
+                                                                 strix::EnvFlagMatch::exact);
+                        const auto expected = enabled ? Form::nvfp4_g16_paged : Form::nvfp4_g16_row;
+                        check(strix::inkling2::mini_kv_form(selected) == expected &&
+                                  selected.form == strix::kv::name(expected),
+                              "CLI and serve bind the resolved NVFP4 form");
+                        check(strix::serve::resident_kv_layout_name(selected, true) ==
+                                  (enabled ? "paged16" : "paged128"), "KV page width is reported");
+                        check((selected.identity() != "kv=nvfp4") == enabled, "compact KV identity is distinct");
+                    }
                 } catch (const kvp::RequestError&) {}
                 check(accepted == (tier != Name::standard),
                       "paged KV precision only widens the non-exact tiers on both devices");
@@ -660,6 +740,7 @@ int main() {
     paged_resident_slots();
     grouped_read_pieces();
     paged_inkling_policy();
+    compact_paged_nvfp4();
     if (failures != 0) {
         std::fprintf(stderr, "strix-kv-form-matrix-tests: %d failure(s)\n", failures);
         return 1;

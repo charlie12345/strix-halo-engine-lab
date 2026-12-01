@@ -19,7 +19,7 @@ inline bool paged_prefix_enabled() {
 constexpr unsigned resident_page_rows(bool paged, kv::Form form, bool serving) noexcept {
     if (!paged) return 0U;
     return form == kv::Form::bf16 && serving ? attn::kv_grouped_rows::prefix_page_rows
-                                            : attn::kv_grouped_rows::page_rows;
+                                            : attn::kv_grouped_rows::page_rows_for(form);
 }
 
 inline std::string resident_kv_layout(unsigned page_rows) {

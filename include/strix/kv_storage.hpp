@@ -12,6 +12,7 @@
 //               cuda_core::KvShadowE4m3: attn8 prefill, attention_decode8 through attention_decode_kv).
 //   e4m3_e8m0_g32     E4M3 codes with a power-of-two exponent for each group of 32.
 //   nvfp4_g16_row     E2M1 codes with one E4M3 scale per group of 16 and an outer FP32 power of two per row/head.
+//   nvfp4_g16_paged   E2M1 codes with one E4M3 scale per group of 16 in 16-token pages.
 //
 // Role decides what a non-BF16 form may change. A TARGET cache feeds the logits: its form is part of the arithmetic identity
 // and is a FAST lever behind the quality gate. A DRAFT cache feeds only a drafter whose proposals pass exact verification
@@ -30,7 +31,12 @@
 
 namespace strix::kv {
 
-enum class Form : std::uint32_t { bf16 = 0, int8_token = 1, e4m3_token = 2, e4m3_e8m0_g32 = 3, nvfp4_g16_row = 4, int4_g16 = 5 };
+enum class Form : std::uint32_t {
+    bf16 = 0, int8_token = 1, e4m3_token = 2, e4m3_e8m0_g32 = 3, nvfp4_g16_row = 4, int4_g16 = 5,
+    nvfp4_g16_paged = 6
+};
+inline constexpr unsigned nvfp4_paged_head_alignment = 128U;
+inline constexpr unsigned nvfp4_page_rows = 16U;
 enum class Role : std::uint32_t { target = 0, draft = 1 };
 
 struct Shape {
@@ -47,6 +53,7 @@ struct Shape {
         case Form::e4m3_token: return {Format::fp8_e4m3, {token_head, ScaleEncoding::fp32}};
         case Form::e4m3_e8m0_g32: return {Format::fp8_e4m3, {group, ScaleEncoding::e8m0, 32U}};
         case Form::int4_g16: return {Format::int4, {group, ScaleEncoding::fp16, 16U}};
+        case Form::nvfp4_g16_paged: return {Format::nvfp4};
         case Form::nvfp4_g16_row: {
             lowprec::Operand op{Format::nvfp4};
             op.scales.outer = row;
@@ -63,7 +70,8 @@ struct HeadRowBytes {
 
 [[nodiscard]] constexpr HeadRowBytes head_row_bytes(Form f, std::uint32_t dim) noexcept {
     const auto op = operand(f);
-    if (dim == 0U || !lowprec::valid(op)) return {};
+    if (dim == 0U || !lowprec::valid(op) ||
+        (f == Form::nvfp4_g16_paged && dim % nvfp4_paged_head_alignment != 0U)) return {};
     const auto info = lowprec::format_info(op.format);
     using lowprec::ScaleEncoding;
     using lowprec::ScaleGranularity;
@@ -127,7 +135,7 @@ struct PlaneLayout {
 // Whether a tier admits the form for the role: exact tiers take only forms that cannot change the output.
 [[nodiscard]] constexpr bool allowed(Form f, Role r, bool fast_tier) noexcept {
     if (fast_tier) return true;
-    if (f == Form::e4m3_e8m0_g32 || f == Form::nvfp4_g16_row) return false;
+    if (f == Form::e4m3_e8m0_g32 || f == Form::nvfp4_g16_row || f == Form::nvfp4_g16_paged) return false;
     return !changes_output(f, r); // Published token-scale draft identities retain their admission contract.
 }
 
@@ -139,6 +147,7 @@ struct PlaneLayout {
         case Form::e4m3_token: return "kv-e4m3-tok-v1";
         case Form::e4m3_e8m0_g32: return "kv-e4m3-e8m0-g32-pow2-v1";
         case Form::nvfp4_g16_row: return "kv-nvfp4-g16-row-pow2-v1";
+        case Form::nvfp4_g16_paged: return "kv-nvfp4-g16-paged16-mae-v1";
     }
     return "?";
 }

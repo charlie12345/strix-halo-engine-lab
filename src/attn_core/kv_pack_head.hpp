@@ -15,7 +15,8 @@ namespace strix::attn_core::kv_pack {
 
 namespace codec = ::strix::kv::row_codec;
 
-__device__ inline unsigned exchange(unsigned value, int delta) {
+template <class T>
+__device__ inline T exchange(T value, int delta) {
 #if defined(__HIPCC__)
     return __shfl_xor(value, delta, 32);
 #else
@@ -27,6 +28,45 @@ __device__ inline unsigned warp_max(unsigned value) {
     for (int delta = 16; delta > 0; delta /= 2)
         value = max(value, exchange(value, delta));
     return value;
+}
+
+// Eight lanes own the pairs of a group. The warp writes four independent
+// groups per pass and chooses the E4M3 scale after measuring reconstruction.
+template <bool Write>
+__device__ void pack_paged_nvfp4(const auto& source, unsigned width, std::uint8_t* codes,
+                                 std::uint8_t* scales, unsigned* failure) {
+    namespace group = strix::attn::nvfp4_group;
+    constexpr unsigned pairs = group::width / 2U;
+    const unsigned pair = threadIdx.x % pairs;
+    for (unsigned start = 0; start < width; start += 64U) {
+        const unsigned group_start = start + threadIdx.x / pairs * group::width;
+        const unsigned col = group_start + pair * 2U;
+        const auto lo = source[col];
+        const auto hi = source[col + 1U];
+        if constexpr (!Write) {
+            if (!codec::finite(codec::magnitude(lo)) || !codec::finite(codec::magnitude(hi)))
+                atomicOr(failure, 1U);
+        } else {
+            unsigned maximum = max(codec::magnitude(lo), codec::magnitude(hi));
+            for (int delta = 4; delta > 0; delta >>= 1)
+                maximum = max(maximum, exchange(maximum, delta));
+            const auto scale_bits = group::pack_scales(group::scale_candidates(codec::sf::u2f(maximum << 16U)));
+            const auto scale = group::unpack_scales(scale_bits);
+            const group::Pair input{codec::sf::u2f(unsigned{lo} << 16U), codec::sf::u2f(unsigned{hi} << 16U)};
+            const auto low = group::quantize(input, scale.low);
+            const auto high = group::quantize(input, scale.high);
+            float low_error = group::error(input, low, scale.low);
+            float high_error = group::error(input, high, scale.high);
+            for (int delta = 4; delta > 0; delta >>= 1) {
+                low_error += exchange(low_error, delta);
+                high_error += exchange(high_error, delta);
+            }
+            const bool use_high = high_error < low_error;
+            codes[col / 2U] = use_high ? high : low;
+            if (pair == 0U)
+                scales[group_start / group::width] = static_cast<std::uint8_t>(use_high ? scale_bits >> 8U : scale_bits);
+        }
+    }
 }
 
 template <kv::Form F, bool Write, bool Rne = false>
@@ -45,6 +85,8 @@ __device__ void pack_head(const auto& source, unsigned width, std::uint8_t* code
             for (unsigned i = lane; i < width; i += 32U)
                 if (!codec::finite(codec::magnitude(source[i]))) atomicOr(failure, 1U);
         }
+    } else if constexpr (F == kv::Form::nvfp4_g16_paged) {
+        pack_paged_nvfp4<Write>(source, width, codes, scales, failure);
     } else if constexpr (F == kv::Form::int8_token) {
         namespace i8 = strix::attn::kv_int8_token;
         unsigned maximum = 0;

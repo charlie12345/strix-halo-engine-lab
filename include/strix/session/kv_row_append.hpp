@@ -162,14 +162,15 @@ public:
             layout.kv_form = form;
             layout.head_dim = paged_head_dim;
             if (paged_head_dim != 0U) {
-                if (layout.kv.width == 0U || layout.kv.width % paged_head_dim != 0U)
+                if (layout.kv_row_words() == 0U)
                     throw std::invalid_argument("invalid paged KV head geometry");
                 unsigned group = 0U;
                 while (group < page_groups_ && pages_[group].slots != layout.kv_rows) ++group;
                 auto& page = pages_[group];
                 if (group == page_groups_) {
                     page.slots = layout.kv_rows;
-                    page.block_rows = block_rows;
+                    page.block_rows = form == kv::Form::nvfp4_g16_paged ? attn::kv_grouped_rows::page_rows_for(form)
+                                                                        : block_rows;
                     page.directory_offset = page_entries_;
                     page_entries_ += page.blocks();
                     ++page_groups_;
@@ -177,7 +178,7 @@ public:
                 layout.page_group = group;
                 layout.page_key_offset = page.block_bytes;
                 page.block_bytes = add_cache_bytes(page.block_bytes, checked_cache_bytes(
-                    block_rows, layout.kv_row_words() * 2U * sizeof(std::uint16_t)));
+                    page.block_rows, layout.kv_row_words() * 2U * sizeof(std::uint16_t)));
             }
             layout.placement = plan_kv_host_tail(layout.kv_rows, host_tail_rows, layout.window != 0U);
             layout.kv_offset = kv_elements_;

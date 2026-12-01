@@ -639,7 +639,7 @@ int main(int argc, char** argv) {
         auto options = cli::parse(argc, argv, family, kMiniBuildBackend);
 #endif
         strix::session::kv_precision::emit_receipt(options.kv);
-        std::cerr << "kv_layout=" << (options.kv_paged ? "paged128" : "linear") << '\n';
+        std::cerr << "kv_layout=" << serve::resident_kv_layout_name(options.kv, options.kv_paged) << '\n';
         if (options.kv_paged || options.kv.changes_output() || options.kv_host_tail_rows != 0U)
             std::cerr << "Inkling KV schedule=eager-resident\n";
         require_mini_expert_consumer(options.tier, true, cli::kMiniHipSchedule);

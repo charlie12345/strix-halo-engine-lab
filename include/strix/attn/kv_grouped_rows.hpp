@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/attn/cache_shadow.hpp"
+#include "strix/attn/nvfp4_group_codec.hpp"
 #include "strix/session/kv_row_codec.hpp"
 
 #include <cstddef>
@@ -46,6 +47,10 @@ struct Fp8 {
 // offsets into the block, while visits of equal ring geometry share the table.
 inline constexpr unsigned page_rows = 128U;
 inline constexpr unsigned prefix_page_rows = 16U;
+STRIX_KV_GROUPED_HD constexpr unsigned page_rows_for(kv::Form form) {
+    return form == kv::Form::nvfp4_g16_paged ? kv::nvfp4_page_rows : page_rows;
+}
+static_assert(kv::nvfp4_page_rows == prefix_page_rows, "compact NVFP4 pages use the prefix page width");
 
 STRIX_KV_GROUPED_HD constexpr unsigned physical_slot(unsigned position, unsigned ring) {
     if (ring == 0U) return position;
@@ -162,7 +167,7 @@ inline bool valid_lanes(std::span<const Lane> lanes, unsigned slots, bool wrappe
 inline constexpr bool supported(kv::Form form) {
     using enum kv::Form;
     return form == bf16 || form == e4m3_e8m0_g32 || form == int8_token ||
-           form == int4_g16 || form == nvfp4_g16_row;
+           form == int4_g16 || form == nvfp4_g16_row || form == nvfp4_g16_paged;
 }
 
 template <class Run, class Status>
@@ -173,6 +178,7 @@ Status dispatch(kv::Form form, Run run, Status unsupported) {
         case kv::Form::int8_token: return run.template operator()<kv::Form::int8_token>();
         case kv::Form::int4_g16: return run.template operator()<kv::Form::int4_g16>();
         case kv::Form::nvfp4_g16_row: return run.template operator()<kv::Form::nvfp4_g16_row>();
+        case kv::Form::nvfp4_g16_paged: return run.template operator()<kv::Form::nvfp4_g16_paged>();
         default: return unsupported;
     }
 }
@@ -180,12 +186,13 @@ Status dispatch(kv::Form form, Run run, Status unsupported) {
 inline constexpr std::size_t stride(kv::Form form, unsigned width, unsigned head_dim) {
     if (!supported(form) || head_dim == 0U || width == 0U || width % head_dim != 0U) return 0U;
     const auto bytes = kv::bytes_per_token(form, {width / head_dim, head_dim}) / 2U;
-    return static_cast<std::size_t>((bytes + 15U) & ~std::uint64_t{15U});
+    return static_cast<std::size_t>(form == kv::Form::nvfp4_g16_paged ? bytes : (bytes + 15U) & ~std::uint64_t{15U});
 }
 
 template <kv::Form Form>
 struct Row {
     static constexpr auto form = Form;
+    static constexpr auto block_rows = page_rows_for(Form);
     // Keep the existing FP8 layout: all heads' codes followed by E8M0.
     unsigned heads;
     unsigned dim;
@@ -195,7 +202,8 @@ struct Row {
 
     STRIX_KV_GROUPED_HD constexpr std::size_t codes_per_head() const {
         if constexpr (Form == kv::Form::bf16) return std::size_t{dim} * 2U;
-        if constexpr (Form == kv::Form::nvfp4_g16_row || Form == kv::Form::int4_g16) return dim / 2U;
+        if constexpr (Form == kv::Form::nvfp4_g16_row || Form == kv::Form::nvfp4_g16_paged ||
+                      Form == kv::Form::int4_g16) return dim / 2U;
         return dim;
     }
     STRIX_KV_GROUPED_HD constexpr std::size_t scales_per_head() const {
@@ -212,6 +220,7 @@ struct Row {
     }
     STRIX_KV_GROUPED_HD constexpr std::size_t bytes() const {
         const auto n = Form == kv::Form::nvfp4_g16_row ? outer_offset() + heads * sizeof(float) : scales_end();
+        if constexpr (Form == kv::Form::nvfp4_g16_paged) return n;
         return (n + 15U) & ~std::size_t{15U};
     }
     STRIX_KV_GROUPED_HD constexpr auto* codes(auto* row, unsigned head) const {
@@ -242,6 +251,8 @@ struct Row {
                 using I4 = cache_shadow::Int4G16;
                 return sf::bf16_encode(I4::decode(I4::widen(nibble),
                     cache_shadow::f16_decode(reinterpret_cast<const Bits*>(scale)[col / group])));
+            } else if constexpr (Form == kv::Form::nvfp4_g16_paged) {
+                return sf::bf16_encode(sf::e2m1(static_cast<std::uint8_t>(nibble)) * sf::e4m3(scale[col / group]));
             } else {
                 const auto outer_scale = reinterpret_cast<const float*>(row + outer_offset())[head];
                 // Multiply the code by the block scale first. Combined scales
@@ -278,6 +289,14 @@ struct Row {
                 using I4 = cache_shadow::Int4G16;
                 const auto s = cache_shadow::f16_decode(reinterpret_cast<const Bits*>(scale)[col / group]);
                 for (unsigned i = 0; i < 8U; ++i) out[i] = sf::bf16_encode(I4::decode(I4::widen(nibble(i)), s));
+            } else if constexpr (Form == kv::Form::nvfp4_g16_paged) {
+                const float block = nvfp4_group::unpack_scales(scale[col / group]).low;
+                for (unsigned i = 0; i < 4U; ++i) {
+                    const auto decoded = nvfp4_group::decode_bf16_pair(
+                        static_cast<std::uint8_t>(word >> (8U * i)), block);
+                    out[2U * i] = static_cast<Bits>(decoded);
+                    out[2U * i + 1U] = static_cast<Bits>(decoded >> 16U);
+                }
             } else {
                 const float block = sf::e4m3(scale[col / group]);
                 const float outer_scale = reinterpret_cast<const float*>(row + outer_offset())[head];

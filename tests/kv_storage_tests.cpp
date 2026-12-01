@@ -1,5 +1,6 @@
 // Host tests of strix/kv_storage.hpp: bytes, role / tier policy, the quantiser layouts behind the forms, and the draft-cache
 // invariant (a drafter reading a quantised cache changes acceptance, never the ids emitted by exact verification).
+#include "strix/attn/nvfp4_group_codec.hpp"
 #include "strix/kv_storage.hpp"
 #include "strix/model_contract.hpp"
 #include "strix/session/kv_row_codec.hpp"
@@ -357,6 +358,30 @@ void test_compact_row_images() {
           chunks == image, "chunk, replay and batch produce identical bytes");
 }
 
+void test_compact_nvfp4() {
+    namespace group = strix::attn::nvfp4_group;
+    namespace kv = strix::kv;
+    constexpr auto form = Form::nvfp4_g16_paged;
+    constexpr auto head = kv::head_row_bytes(form, 128U);
+    static_assert(head.codes == 64U && head.scales == 8U && head.outer == 0U);
+    static_assert(kv::bytes_per_token(form, {3U, 128U}) == 2U * 3U * 72U);
+    static_assert(!kv::allowed(form, Role::target, false) && kv::allowed(form, Role::target, true));
+    check(kv::head_row_bytes(form, 32U).payload() == 0U, "compact KV rejects unsupported head geometry");
+
+    check(group::pack_pair({0.75F, -3.0F}) == 0xd2U, "E2M1 round-to-even and pair order");
+    check(group::quantize({0.0F, -0.00001F}, 0.0F) == 0x80U, "zero scale preserves signed zero");
+    const auto exact = group::unpack_pair(0x9eU);
+    check(exact.low == -4.0F && exact.high == -0.5F, "E2M1 pair unpack order");
+    check(group::decode_bf16_pair(0x87U, 1.0F) == 0x800040c0U, "BF16 pair preserves E2M1 signed zero");
+    const auto limits = group::unpack_scales(group::pack_scales({5000.0F, 0x1p-9F}));
+    check(limits.low == 448.0F && limits.high == 0x1p-9F, "E4M3 finite saturation and subnormal scale");
+    const auto scales = group::unpack_scales(group::pack_scales(group::scale_candidates(4.0F)));
+    const group::Pair input{4.0F, -1.0F};
+    check(group::error(input, group::quantize(input, scales.high), scales.high) <
+              group::error(input, group::quantize(input, scales.low), scales.low),
+          "4-range can improve reconstruction over the 6-range");
+}
+
 }  // namespace
 
 int main() {
@@ -365,6 +390,7 @@ int main() {
     test_layouts();
     test_draft_cache_exact();
     test_compact_row_images();
+    test_compact_nvfp4();
     if (failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", failures);
         return 1;

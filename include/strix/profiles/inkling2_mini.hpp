@@ -4,6 +4,7 @@
 #include "strix/env_flags.hpp"
 #include "strix/model_data/inkling2_mini.hpp"
 #include "strix/session/kv_form_matrix.hpp"
+#include "strix/serve/resident_kv_format.hpp"
 #include "strix/spec/block_draft_policy.hpp"
 #include "strix/weight/levers.hpp"
 #include "strix/weight/lowbit_folded_scale_profile.hpp"
@@ -25,7 +26,7 @@ namespace strix::inkling2 {
         case fp8: return kv::Form::e4m3_e8m0_g32;
         case int8: return kv::Form::int8_token;
         case int4: return kv::Form::int4_g16;
-        case nvfp4: return kv::Form::nvfp4_g16_row;
+        case nvfp4: return serve::resident_nvfp4_form(resolution);
         default: return kv::Form::bf16;
     }
 }
@@ -48,6 +49,7 @@ namespace strix::inkling2 {
         }
     }
     if (result.precision == kvp::Precision::int4) result.form = kv::name(mini_kv_form(result));
+    serve::resolve_resident_kv_layout(result, pages);
     return result;
 }
 

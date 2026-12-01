@@ -241,7 +241,7 @@ struct FlashPagedRows {
         const std::uint8_t* value;
         if constexpr (SharePageAddress) {
             auto* const page = pages.block(slot);
-            const auto row = slot % attn::kv_grouped_rows::page_rows;
+            const auto row = pages.row_index(slot);
             key = pages.row_in_block(page, row, false, layout.bytes());
             value = pages.row_in_block(page, row, true, layout.bytes());
         } else {

@@ -64,7 +64,7 @@ public:
                 const auto [device, host] = group.state->paged_attention_table(cache);
                 const unsigned end = sequence_lengths_[seq];
                 const unsigned first = group.chunk.first_position;
-                if (geom.slots == 0U) return decline();
+                if (geom.slots == 0U || geom.block_rows == 0U) return decline();
                 const auto blocks = 1U + (std::min(end, geom.slots) - 1U) / geom.block_rows;
                 if (!device || host.size() < blocks) return decline();
                 const attn::kv_grouped_rows::Pages pages{device, 0U, 0U,

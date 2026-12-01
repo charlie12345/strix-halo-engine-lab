@@ -248,15 +248,18 @@ void prepared_row_pages(kv::Form form, cudaStream_t stream, bool bench = false) 
     constexpr unsigned width = heads * dim, kv_width = kv_heads * dim, first_decode = 255U, decode_rows = 64U;
     constexpr core::AttentionDims dims{heads, kv_heads, dim, 0.125F, slots};
     const auto stride = grouped::stride(form, kv_width, dim);
-    const auto plane_bytes = stride * grouped::page_rows;
-    Managed<std::uint8_t> batch_storage(4U * plane_bytes), solo_storage(4U * plane_bytes);
-    Managed<std::uintptr_t> batch_table(2U), solo_table(2U);
-    batch_table.data[0] = reinterpret_cast<std::uintptr_t>(batch_storage.data + 2U * plane_bytes);
-    batch_table.data[1] = reinterpret_cast<std::uintptr_t>(batch_storage.data);
-    solo_table.data[0] = reinterpret_cast<std::uintptr_t>(solo_storage.data);
-    solo_table.data[1] = reinterpret_cast<std::uintptr_t>(solo_storage.data + 2U * plane_bytes);
-    const grouped::Pages batch_pages{batch_table.data, 0U, plane_bytes};
-    const grouped::Pages solo_pages{solo_table.data, 0U, plane_bytes};
+    const auto block_rows = grouped::page_rows_for(form);
+    const auto blocks = 1U + (slots - 1U) / block_rows;
+    const auto plane_bytes = stride * block_rows;
+    Managed<std::uint8_t> batch_storage(2U * blocks * plane_bytes), solo_storage(2U * blocks * plane_bytes);
+    Managed<std::uintptr_t> batch_table(blocks), solo_table(blocks);
+    for (unsigned block = 0U; block < blocks; ++block) {
+        batch_table.data[block] = reinterpret_cast<std::uintptr_t>(
+            batch_storage.data + 2U * (blocks - 1U - block) * plane_bytes);
+        solo_table.data[block] = reinterpret_cast<std::uintptr_t>(solo_storage.data + 2U * block * plane_bytes);
+    }
+    const grouped::Pages batch_pages{batch_table.data, 0U, plane_bytes, {}, block_rows};
+    const grouped::Pages solo_pages{solo_table.data, 0U, plane_bytes, {}, block_rows};
     Managed<float> q(128U * width), k(128U * kv_width), v(128U * kv_width);
     Managed<float> bias(128U * heads * extent), sink(128U * heads);
     Managed<float> batch_out(128U * width), solo_out(128U * width);
@@ -430,7 +433,7 @@ int main(int argc, char** argv) {
     bf16_position_parity(stream, false);
     bf16_position_parity(stream, true);
     for (const auto form : {kv::Form::bf16, kv::Form::e4m3_e8m0_g32, kv::Form::int8_token,
-                            kv::Form::int4_g16, kv::Form::nvfp4_g16_row})
+                            kv::Form::int4_g16, kv::Form::nvfp4_g16_row, kv::Form::nvfp4_g16_paged})
         prepared_row_pages(form, stream, bench);
     check(cudaStreamDestroy(stream));
 }

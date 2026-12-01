@@ -37,17 +37,19 @@ bool prepared_row_pages(strix::kv::Form form, bool bench, unsigned slots = 512U)
     namespace grouped = strix::attn::kv_grouped_rows;
     constexpr unsigned width = 256U, heads = 2U, extent = 24U, decode_rows = 64U;
     constexpr unsigned rows_per_prefill = 128U, window = 257U;
-    const unsigned first = slots - 1U, blocks = 1U + first / grouped::page_rows;
+    const auto block_rows = grouped::page_rows_for(form);
+    const unsigned first = slots - 1U, blocks = 1U + first / block_rows;
     using strix::attn_core::PreparedGqaAttentionRows;
     const auto stride = grouped::stride(form, 128U, 128U);
-    const auto plane_bytes = stride * grouped::page_rows;
+    const auto plane_bytes = stride * block_rows;
     kv_q_cases::Buffer<Runtime, std::uint8_t> batch_storage(2U * blocks * plane_bytes), solo_storage(2U * blocks * plane_bytes);
     kv_q_cases::Buffer<Runtime, std::uintptr_t> batch_table(blocks), solo_table(blocks);
     for (unsigned block = 0U; block < blocks; ++block) {
         batch_table[block] = reinterpret_cast<std::uintptr_t>(batch_storage.get() + 2U * (blocks - 1U - block) * plane_bytes);
         solo_table[block] = reinterpret_cast<std::uintptr_t>(solo_storage.get() + 2U * block * plane_bytes);
     }
-    const grouped::Pages batch_pages{batch_table.get(), 0U, plane_bytes}, solo_pages{solo_table.get(), 0U, plane_bytes};
+    const grouped::Pages batch_pages{batch_table.get(), 0U, plane_bytes, {}, block_rows},
+        solo_pages{solo_table.get(), 0U, plane_bytes, {}, block_rows};
     kv_q_cases::Buffer<Runtime, float> q(rows_per_prefill * width), k(rows_per_prefill * 128U), v(rows_per_prefill * 128U),
         bias(rows_per_prefill * heads * extent), sink(rows_per_prefill * heads),
         a(rows_per_prefill * width), b(rows_per_prefill * width);
@@ -237,7 +239,8 @@ int main(int argc, char** argv) {
     if (bench && !native) return 77;
     if (native) {
         using strix::kv::Form;
-        for (const auto form : {Form::bf16, Form::e4m3_e8m0_g32, Form::int8_token, Form::int4_g16, Form::nvfp4_g16_row}) {
+        for (const auto form : {Form::bf16, Form::e4m3_e8m0_g32, Form::int8_token, Form::int4_g16,
+                                Form::nvfp4_g16_row, Form::nvfp4_g16_paged}) {
             if (!prepared_row_pages(form, bench)) {
                 std::fprintf(stderr, "prepared page fixture differs for %s\n", strix::kv::name(form).data());
                 return 1;

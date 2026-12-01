@@ -11,6 +11,7 @@
 #include "strix/serve/step_planner.hpp"
 
 #include <algorithm>
+#include <array>
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
@@ -340,6 +341,207 @@ private:
     int rank_;
 };
 
+constexpr std::size_t kShard = (kVocab + 1U) / 2U;
+
+std::array<float, 2U * kShard> sample_scores(std::uint32_t top) {
+    std::array<float, 2U * kShard> scores{};
+    scores.fill(-10.0F);
+    scores[top] = 2.0F;
+    scores[(top + 9U) % kVocab] = 1.8F;
+    return scores;
+}
+
+struct ScoredEngine : GroupEngine {
+    ScoredEngine(std::uint32_t slots, QueueTransport& wire, bool lead)
+        : GroupEngine(slots, 32U), link(wire), selecting(lead) {}
+
+    QueueTransport& link;
+    bool selecting, device_candidate = true;
+    sv::PairScoreRows gather;
+    std::vector<gs::WireRow> retained;
+    std::vector<std::uint32_t> ids;
+    std::vector<float> shard;
+    std::span<const float> scores;
+    std::uint32_t max_retained = 0, batches = 0, max_batched = 0, reseeded = 0;
+
+    gs::SpecStageOut spec_stage(std::span<const gs::WireRow> rows) {
+        auto out = FakeGlm::spec_stage(rows);
+        ids = out.id;
+        return out;
+    }
+    void begin_cohort_scores(std::size_t rows, std::size_t scored) {
+        retained.resize(rows);
+        shard.assign(scored * kShard, 0.0F);
+        max_retained = std::max(max_retained, static_cast<std::uint32_t>(rows));
+    }
+    void save_cohort_pass(std::uint32_t offset, std::uint32_t rows, std::span<const sv::ScoreRowCopy> copies) {
+        std::ranges::copy(std::span(staged).first(rows), retained.begin() + offset);
+        for (const auto& copy : copies) {
+            for (std::uint32_t i = 0; i < copy.rows; ++i) {
+                const auto row = sample_scores(ids.at(copy.source + i));
+                const auto slice = std::span(row).subspan(selecting ? 0U : kShard, kShard);
+                auto dest = std::span(shard).subspan((copy.destination + i) * kShard, kShard);
+                std::ranges::copy(slice, dest.begin());
+            }
+        }
+    }
+    void finish_cohort_scores() {
+        // A frame deliberately ends inside a vocabulary row.
+        scores = gather.gather(shard, kShard, true, selecting, 37U, [&](auto send, auto receive) {
+            link.exchange(std::as_bytes(send), std::as_writable_bytes(receive));
+        });
+    }
+    [[nodiscard]] std::uint32_t cohort_vocabulary() const { return kVocab; }
+    [[nodiscard]] std::span<const float> cohort_score_row(std::uint32_t row) const {
+        return scores.subspan(row * 2U * kShard, kVocab);
+    }
+    [[nodiscard]] bool cohort_device_sampling() const { return device_candidate; }
+    void sample_cohort_windows(std::span<sv::CohortSampleWindow> windows) {
+        if (!selecting) throw std::logic_error("follower must not select from a lead-only score image");
+        ++batches;
+        max_batched = std::max(max_batched, static_cast<std::uint32_t>(windows.size()));
+        for (auto& window : windows) {
+            // Host stand-in for the device's compact prefix reply. No counters belong to the fake selector.
+            for (std::size_t r = 0;; ++r) {
+                const bool proposed = r < window.drafts.size();
+                const auto position = window.position + r;
+                const auto row = cohort_score_row(window.lane + static_cast<std::uint32_t>(r));
+                strix::TokenDraft proposal;
+                if (proposed) {
+                    const double mass = 1.0;
+                    proposal.position = position;
+                    proposal.token = window.drafts[r];
+                    proposal.distribution = strix::make_token_distribution_from_probabilities(
+                        std::span(&proposal.token, 1U), std::span(&mass, 1U));
+                }
+                auto pick = window.sampler->decide_uncounted(row, position, proposed ? &proposal : nullptr);
+                const bool stop = std::ranges::find(window.stop, pick.token) != window.stop.end();
+                if (!proposed || !pick.accepted || stop) {
+                    if (window.sampler->coupled()) pick = strix::TokenDecision{pick.token};
+                    window.result = {static_cast<std::uint32_t>(r + 1U), pick};
+                    break;
+                }
+            }
+        }
+    }
+    std::uint32_t sample_cohort_first(std::uint32_t slot, std::uint32_t greedy, strix::TokenSampler& sampler,
+                                      std::uint64_t position) {
+        const auto row = sample_scores(greedy);
+        const auto logits = std::span(row).subspan(selecting ? 0U : kShard, kShard);
+        const auto result = sv::decide_pair_window(selecting, kShard, kVocab, selecting ? &sampler : nullptr,
+            position, {}, 1U, [&](auto) { return logits; },
+            [&](auto send, auto receive) { link.exchange(std::as_bytes(send), std::as_writable_bytes(receive)); },
+            [&](auto send, auto receive) { link.exchange(std::as_bytes(send), std::as_writable_bytes(receive)); });
+        const auto token = result.tokens.at(0);
+        if (token != greedy) {
+            ++reseeded;
+            seed(slot, token);
+            pending_.at(slot) = token;
+        }
+        note("sample first " + std::to_string(slot) + " " + std::to_string(token));
+        return token;
+    }
+    void spec_keep_batch(std::span<const gs::SpecKeep> keeps) {
+        if (keeps.front().retained_pass_end == 0U) {
+            FakeGlm::spec_keep_batch(keeps);
+            return;
+        }
+        staged.swap(retained);
+        FakeGlm::spec_keep_batch(keeps);
+        staged.swap(retained);
+        for (const auto& keep : keeps)
+            note("sample commit " + std::to_string(keep.slot) + " " + std::to_string(keep.catch_up.back()));
+    }
+};
+
+std::vector<std::uint32_t> solo_sampled(const sv::CohortRequest& request) {
+    strix::TokenSampler sampler(request.sampling, request.sampler_options);
+    auto context = request.prompt;
+    std::vector<std::uint32_t> output;
+    while (output.size() < request.max_tokens) {
+        const auto row = sample_scores(next_id(context));
+        const auto token = sampler.decide(std::span(row).first(kVocab), context.size(), nullptr).token;
+        output.push_back(token);
+        context.push_back(token);
+        if (std::ranges::find(request.stop, token) != request.stop.end()) break;
+    }
+    return output;
+}
+
+void run_sampled_pair(std::uint32_t n, strix::SampledAcceptance acceptance, bool device_candidate = true) {
+    const std::string name = "scored pair n=" + std::to_string(n) +
+        (acceptance == strix::SampledAcceptance::coupled ? " coupled" : " rejection") +
+        (device_candidate ? " device fixture" : " host fallback");
+    std::cerr << name << '\n';
+    auto wire = std::make_shared<Wire>();
+    QueueTransport t0(wire, 0), t1(wire, 1);
+    ScoredEngine e0(n, t0, true), e1(n, t1, false);
+    e0.device_candidate = e1.device_candidate = device_candidate;
+    auto cc = config(3U, 32U);
+    cc.slots = n;
+    cc.lane_spec = sv::PairLaneSpec::speculate;
+    cc.batch_mtp = true;
+    cc.sparse_drafts = true;
+    cc.sampled_windows = true;
+    auto b0 = gs::make_glm_cohort(e0, cc);
+    auto b1 = gs::make_glm_cohort(e1, cc);
+    sv::ReplicaOptions options;
+    options.collective_reads = true;
+    options.window_scores_on_lead = true;
+    std::string follower_error;
+    std::thread follower([&] {
+        try {
+            (void)sv::follow_cohort(*b1, t1, options);
+        } catch (const std::exception& e) {
+            follower_error = e.what();
+        }
+    });
+
+    auto reqs = requests(n);
+    for (std::size_t i = 0; i < reqs.size(); ++i) {
+        if (i % 5U == 4U) continue;  // greedy and sampled windows share a physical pass
+        auto& r = reqs[i];
+        r.sampling = {0.6F, 2U, 1.0F, 0.0F, i + 41U};
+        r.sampler_options.acceptance = acceptance;
+        if (!device_candidate && acceptance == strix::SampledAcceptance::coupled)
+            r.sampler_options.force_reject_row = 0U;
+        if (i % 3U == 1U) r.stop = {next_id(r.prompt)};
+    }
+    std::vector<sv::CohortResult> results;
+    try {
+        sv::ReplicatedCohort rep(*b0, t0, options);
+        auto schedule = gs::glm_cohort_scheduling(cc);
+        schedule.max_draft_by_live.assign(n, 2U);
+        sv::CohortDecoder dec(rep, std::move(schedule));
+        for (const auto& r : reqs) dec.submit(r);
+        dec.run();
+        results = dec.take_finished();
+        rep.close();
+    } catch (const std::exception& e) {
+        check(false, name + ": rank 0 threw " + e.what());
+        t0.abort("rank 0 failed");
+    }
+    follower.join();
+    check(follower_error.empty(), name + ": rank 1 finished cleanly (" + follower_error + ")");
+    check(results.size() == reqs.size(), name + ": every request finished");
+    for (const auto& result : results) {
+        const auto& r = reqs.at(static_cast<std::size_t>(result.id - 100U));
+        check(result.error.empty() && !result.ids.empty(), name + ": request succeeded (" + result.error + ")");
+        if (r.sampling.temperature == 0.0F)
+            check(result.ids == solo(r), name + ": greedy ids match the reference");
+        else if (acceptance == strix::SampledAcceptance::coupled)
+            check(result.ids == solo_sampled(r), name + ": seeded sampled ids match serial sampling");
+    }
+    check(e0.log == e1.log && e0.ctx == e1.ctx, name + ": logits and commit inputs replayed on both ranks");
+    check((e0.batches != 0U) == device_candidate && e1.batches == 0U, name + ": only rank 0 submits batched selection");
+    if (n > gs::kMaxRows) {
+        check(e0.max_retained > gs::kMaxRows, name + ": scores retained across physical passes");
+        const bool batch_enabled = strix::envcfg::flag("STRIX_SERVE_BATCH_SAMPLED_WINDOWS", true);
+        check((e0.max_batched > 1U) == (device_candidate && batch_enabled), name + ": A/B flag controls the selector's submission width");
+        check(e0.reseeded > 0U && e0.reseeded == e1.reseeded, name + ": the sampled prompt token reseeds both ranks");
+    }
+}
+
 // Returns the messages rank 1 handled. local = the served options (commit / release ride in the next call's frame).
 std::uint64_t run_pair(std::uint32_t n, std::uint32_t kmax, bool local = true, bool eager = true, bool batch = false,
                        sv::PairLaneSpec lane_spec = sv::PairLaneSpec::legacy) {
@@ -528,6 +730,11 @@ void run_pacing() {
 int main() {
     try {
         run_pacing();
+        run_sampled_pair(1U, strix::SampledAcceptance::coupled);
+        run_sampled_pair(16U, strix::SampledAcceptance::coupled);
+        run_sampled_pair(16U, strix::SampledAcceptance::rejection);
+        run_sampled_pair(16U, strix::SampledAcceptance::coupled, false);
+        run_sampled_pair(16U, strix::SampledAcceptance::rejection, false);
         for (const auto n : {1U, 2U, 4U, 8U, 16U, 32U}) {
             (void)run_pair(n, 3U, true, true, true, sv::PairLaneSpec::speculate);
             (void)run_pair(n, 0U, true, true, false, sv::PairLaneSpec::plain);

@@ -494,6 +494,7 @@ public:
     // The rank's logits slice of the last step's / verify's rows, device [rows][vocab_slice()] (gates: per-row logits
     // of spec vs plain); valid until the next call.
     [[nodiscard]] const float* last_logits() const;
+    [[nodiscard]] hipStream_t execution_stream() const;
     [[nodiscard]] std::uint32_t vocab_slice() const;
     // One vocabulary slice, allocated/planned with MTP: preserve bootstrap trunk logits across the seed drafter.
     void save_trunk_logits();

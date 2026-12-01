@@ -3929,6 +3929,7 @@ void Engine::commit(std::uint32_t slot, unsigned rows, std::uint64_t p) { impl_-
 void Engine::flush(std::uint32_t slot) { impl_->flush(slot); }
 const float* Engine::last_hidden() const { return impl_->hidden; }
 const float* Engine::last_logits() const { return impl_->logits; }
+hipStream_t Engine::execution_stream() const { return impl_->stream; }
 std::uint32_t Engine::vocab_slice() const { return impl_->vocab_n; }
 void Engine::save_trunk_logits() {
     if (!impl_->trunk_logits) throw std::logic_error("save_trunk_logits requires MTP");

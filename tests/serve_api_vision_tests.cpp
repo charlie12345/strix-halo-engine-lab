@@ -380,7 +380,7 @@ void capabilities() {
     CHECK(number(b, {"vision", "max_rows_per_item"}) == 64.0);
     const auto id = [](const sv::Json& j) { return at(j, {"capabilities_id"}).as_string(); };
     CHECK(id(a) != id(b) && id(b) != id(c) && id(a) != id(c) && id(d) != id(b));
-    CHECK(at(a, {"declined_levers"}).as_array().empty());
+    CHECK(a.find("declined_levers") == nullptr);
     {
         namespace profile = strix::profile;
         std::ostringstream startup;
@@ -394,6 +394,7 @@ void capabilities() {
         CHECK(declines.size() == 1U && at(declines.front(), {"lever"}).as_string() == "test-route");
         CHECK(declines.size() == 1U && at(declines.front(), {"regime"}).as_string().find("rank=0") != std::string::npos);
         CHECK(id(updated) != id(a) && startup.str().find("reservation failed") != std::string::npos);
+        CHECK(id(doc(plain)) == id(a));
     }
     // another media kind is one more registered adapter: its own capability and member, no front door edit
     CHECK(at(d, {"audio_input"}).as_bool());
